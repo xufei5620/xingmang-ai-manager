@@ -964,7 +964,10 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // yoyo 11-23「Antigravity 免核签名」：装好的 Antigravity.exe 本身没有签名（只有安装包有），打开前不核
     // 程序签名；装的时候安装包照核。交给资源管理器打开（不带星芒的权限），其余校验不动。
     const shell = windowsShell()
-    await launchProcess({ executable: shell.explorer, argv: [executable], cwd: shell.systemRoot, env: commandEnvironment(env), windowsHide: true })
+    // 资源管理器多半把这次打开转给已经开着的那个（它换上了刚通知的新环境）；万一另起一个，用的是这里交的环境，
+    // 官方账号时把星芒自己启动时继承来的旧设置剔掉。
+    const launchEnv = official ? withoutManagedAntigravityEnvironment(commandEnvironment(env)) : commandEnvironment(env)
+    await launchProcess({ executable: shell.explorer, argv: [executable], cwd: shell.systemRoot, env: launchEnv, windowsHide: true })
     if (processes !== null) windowsSettingsWrittenAt = null
     log('info', 'antigravity.desktop.opened', '已打开 Antigravity', { running, outcome, official })
     return { opened: true }

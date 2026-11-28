@@ -1242,13 +1242,17 @@ describe('createAntigravityService on the official account', () => {
   })
 
   it('opens the Windows app through Explorer without a key, after taking away settings the app wrote', async () => {
-    const h = officialHarness({ files: [windowsDesktop], stored: writtenEnvironment })
+    // Xingmang itself was started while the old settings were still there: Explorer must not be handed them.
+    const h = officialHarness({ files: [windowsDesktop], stored: writtenEnvironment,
+      overrides: { env: { LOCALAPPDATA: windowsLocalAppData, PATH: 'C:\\Windows\\System32', ...writtenEnvironment } } })
     const resolver = vi.fn(resolveKey)
     await expect(h.service.openDesktop(resolver)).resolves.toEqual({ opened: true })
     expect(resolver).not.toHaveBeenCalled()
     expect(h.writes).toEqual([])
     expect(h.clears).toEqual([writtenEnvironment])
     expect(h.launches).toEqual([expect.objectContaining({ executable: 'C:\\Windows\\explorer.exe', argv: [windowsDesktop] })])
+    expect(Object.keys(h.launches[0].env).filter((name) => name.startsWith('AGY_'))).toEqual([])
+    expect(h.launches[0].env.LOCALAPPDATA).toBe(windowsLocalAppData)
   })
 
   it('asks to close a Windows app that was started with the relay settings before they were taken away', async () => {
