@@ -10784,6 +10784,8 @@ describe('IPC channel log and account policies', () => {
       'antigravity:inspect',
       'antigravity:open-cli',
       'antigravity:open-desktop',
+      // 改用当前账号要按当前账号签密钥、写设置。
+      'antigravity:switch-source',
       // 「添加到画布」：图片和项目都按当前账号认，抄进的是当前账号的项目。
       'canvas:add-project-image',
       // 「新建画布」：建在当前账号名下。
