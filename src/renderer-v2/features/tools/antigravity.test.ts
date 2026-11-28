@@ -18,6 +18,14 @@ describe('renderer-v2 Antigravity cards', () => {
     ])
   })
 
+  it('marks both cards as on the official account together, since they read one set of settings', () => {
+    expect(presentAntigravity(status).map((card) => card.official)).toEqual([false, false])
+    expect(presentAntigravity({ ...status, configured: false, official: true }).map((card) => [card.id, card.official, card.configured])).toEqual([
+      ['antigravityCli', true, false],
+      ['antigravity', true, false],
+    ])
+  })
+
   it('keys each job by its card so progress lands on the card that was clicked', () => {
     expect(antigravityJobKey('cli')).toBe('antigravityCli')
     expect(antigravityJobKey('desktop')).toBe('antigravity')
@@ -38,9 +46,16 @@ describe('renderer-v2 Antigravity cards', () => {
       .toEqual({ text: 'Antigravity 已安装。服务暂时不可用，请稍后重试', tone: 'warn' })
   })
 
+  it('tells someone on their own Google account to sign in after opening instead of claiming the current account', () => {
+    const official = { ...status, configured: false, official: true as const }
+    expect(antigravityInstallNotice('desktop', { status: official })).toEqual({ text: 'Antigravity 已安装，打开后请使用您自己的 Google 账号登录', tone: 'ok' })
+    expect(antigravityInstallNotice('cli', { status: official })).toEqual({ text: 'Antigravity 命令行已安装，打开后请使用您自己的 Google 账号登录', tone: 'ok' })
+    expect(antigravityInstallNotice('cli', { status })).toEqual({ text: 'Antigravity 命令行已安装，并已关联当前账号', tone: 'ok' })
+  })
+
   it('never names an environment variable, a site or a key in what it shows', () => {
     const shown = [antigravityCloseFirstNotice, antigravityWorkspaceGoneNotice, ...(['downloading', 'verifying', 'installing', 'configuring'] as const).map((phase) => antigravityProgressLabel({ phase })),
-      antigravityInstallNotice('cli', {}).text]
+      antigravityInstallNotice('cli', {}).text, antigravityInstallNotice('desktop', { status: { official: true } }).text]
     for (const text of shown) expect(text).not.toMatch(/环境变量|AGY_|solov|Key|密钥/)
   })
 })

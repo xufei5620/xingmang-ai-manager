@@ -44,8 +44,8 @@ import type {
 export type { ExternalToolConfigOptions, ExternalToolConfigSaveResult, ExternalToolId } from './external-tool-config'
 import type { DesktopAppUpdateRequest, ExternalClientConfigRequest, ExternalClientConfigResult, ExternalClientScanOptions, ExternalClientSourceSwitchResult, ExternalClientStatus, ExternalClientInstallProgress, ExternalClientLaunchProgress, ExternalClientLaunchResult } from './external-client-contract'
 import type { ExternalClientCheckResult } from './external-client-connection'
-import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravityProgress, AntigravityStatus, AntigravityTarget } from './antigravity-service'
-export type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravityProgress, AntigravityStatus, AntigravityTarget } from './antigravity-service'
+import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravityProgress, AntigravitySourceSwitchResult, AntigravityStatus, AntigravityTarget } from './antigravity-service'
+export type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravityProgress, AntigravitySourceSwitchResult, AntigravityStatus, AntigravityTarget } from './antigravity-service'
 export type { ExternalClientCheckResult } from './external-client-connection'
 export type { DesktopAppUpdateRequest, ExternalClientConfigRequest, ExternalClientConfigResult, ExternalClientCredential, ExternalClientScanOptions, ExternalClientSourceSwitchResult, ExternalClientStatus, ExternalClientRuntimeStatus, ExternalClientConnectionStatus, ExternalClientInstallProgress, ExternalClientLaunchProgress, ExternalClientLaunchResult } from './external-client-contract'
 import type {
@@ -1204,6 +1204,11 @@ export interface XingmangInvokeContract {
   /** 写好设置，在选的文件夹里开一个终端跑 agy；workspace 缺省用记住的那个工作目录。 */
   openAntigravityCli: IpcInvokeDefinition<'antigravity:open-cli', [workspace?: string], void>
   /**
+   * 首页 Antigravity 卡上的「切回官方账号 / 改用当前账号」：两张卡共用一份设置，一起切。official 撤掉星芒写的设置，
+   * Antigravity 回到谷歌登录；account 按当前账号签一把写下去。回两张卡的新状态和一句提示（不带密钥，I3）。
+   */
+  switchAntigravitySource: IpcInvokeDefinition<'antigravity:switch-source', [target: AccountSourceTarget], AntigravitySourceSwitchResult>
+  /**
    * 首页 Claude Desktop 卡上的一键切换：只改它登录页那个选择（官方登录 / 第三方），星芒那份配置留着。
    * 只有 Claude Desktop 支持；切回当前账号时那份用不上了回 reconnect，界面接着打开配置窗口。
    */
@@ -1959,6 +1964,7 @@ export const ipcInvokeChannels = {
   installAntigravity: 'antigravity:install',
   openAntigravityDesktop: 'antigravity:open-desktop',
   openAntigravityCli: 'antigravity:open-cli',
+  switchAntigravitySource: 'antigravity:switch-source',
   switchExternalClientSource: 'external-clients:switch-source',
   switchToOfficialAccount: 'config:switch-to-official-account',
   switchAccountSource: 'config:switch-account-source',

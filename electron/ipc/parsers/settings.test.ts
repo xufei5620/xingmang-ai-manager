@@ -43,6 +43,11 @@ describe('parseSettingsUpdate', () => {
     expect(parseSettingsUpdate({ version: 2, standingInstructions: '回答简短一点' })).toEqual({ version: 2 })
   })
 
+  // Antigravity 用哪个账号只经 antigravity:switch-source 改，那条通道同时撤掉或写好它的设置；这里收了就会只记不改。
+  it('never lets the general settings save switch Antigravity to the official account', () => {
+    expect(parseSettingsUpdate({ version: 2, antigravityOfficial: true })).toEqual({ version: 2 })
+  })
+
   it('rejects a workspace path with a NUL byte', () => {
     expect(() => parseSettingsUpdate({ version: 2, workspace: '/home/user\0/etc' }, 'linux')).toThrow('项目文件夹路径格式错误')
     expect(() => parseSettingsUpdate({ version: 2, workspace: 'C:\\Users\0\\peaker' }, 'win32')).toThrow('项目文件夹路径格式错误')

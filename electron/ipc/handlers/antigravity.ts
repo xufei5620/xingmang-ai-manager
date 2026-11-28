@@ -1,6 +1,7 @@
-// 主窗口业务通道的处理器：Antigravity（命令行 agy 和桌面端）的检测、一键装、带着设置打开。
+// 主窗口业务通道的处理器：Antigravity（命令行 agy 和桌面端）的检测、一键装、带着设置打开、切换账号。
 // 密钥在这里按需签（手里有账号的只有这一层），交给 antigravity-service.ts 去写；明文不回渲染层（I3）。
 import { resolveAntigravityManagedKey, type AntigravityManagedKey } from '../../account-cli-provisioner'
+import type { AccountSourceTarget } from '../../account-source-switch'
 import type { QueuedAccountWork } from '../../account-work-gate'
 import type { AntigravityProgress, AntigravityService, AntigravityTarget } from '../../antigravity-service'
 import { runWhenOn } from '../../remote-feature-gate'
@@ -13,6 +14,11 @@ const signInFirstMessage = '请先登录账号，再设置 Antigravity'
 
 export function parseAntigravityTarget(value: unknown): AntigravityTarget {
   if (value !== 'cli' && value !== 'desktop') throw new Error('未知的 Antigravity 安装项')
+  return value
+}
+
+export function parseAntigravitySourceTarget(value: unknown): AccountSourceTarget {
+  if (value !== 'account' && value !== 'official') throw new Error('未知的账号来源')
   return value
 }
 
@@ -63,6 +69,13 @@ export function registerAntigravityHandlers(ctx: IpcHandlerContext): () => void 
   registerTrustedHandler('antigravity:open-desktop', () => forClickedAccount(async (accountWork) => (
     runWhenOn(options.remoteFeatures, 'launch:antigravityDesktop', toolLaunchOffMessage(antigravityNames.desktop), () => antigravity().openDesktop(resolveKey, accountWork))
   )))
+
+  // 切回官方账号不用登录星芒（不签密钥）；改用当前账号要先登录，同 Claude Desktop 卡上的切换。
+  registerTrustedHandler('antigravity:switch-source', (_event, target: unknown) => {
+    const parsed = parseAntigravitySourceTarget(target)
+    if (parsed === 'account' && !accountService.getSessionState().account?.userId) throw new Error('请先登录账号，再改用当前账号')
+    return antigravity().switchSource(parsed, resolveKey)
+  })
 
   registerTrustedHandler('antigravity:open-cli', (_event, workspace: unknown) => {
     const target = parseWorkspace(workspace, service.readStoredConfig().workspace, process.platform)

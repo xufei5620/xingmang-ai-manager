@@ -121,12 +121,14 @@ const externalStatuses: ExternalClientStatus[] = (['workbuddy', 'claudeDesktop',
   ...(query.get('externalPristine') === tool ? { pristine: true } : {}),
 }))
 const externalOwnerSite = session.siteId ?? 'solov'
-// ?antigravity=missing|installed|unconfigured|closeFirst：首页 Antigravity 两张卡（同主进程 antigravity-service.ts）。
+// ?antigravity=missing|installed|unconfigured|closeFirst|official：首页 Antigravity 两张卡（同主进程 antigravity-service.ts）。
 // 没带就同 Linux：这台电脑不摆这两张卡，别的用例的首页照旧。closeFirst = 都装着、桌面端开着拿不到新设置。
+// official = 都装着、客户切回了官方账号（用自己的 Google 账号登录，星芒不写设置）。
 const antigravityMode = query.get('antigravity')
 const antigravityStatus: AntigravityStatus = { supported: antigravityMode !== null,
   cliInstalled: antigravityMode !== null && antigravityMode !== 'missing', desktopInstalled: antigravityMode !== null && antigravityMode !== 'missing',
-  configured: antigravityMode === 'installed' || antigravityMode === 'closeFirst' }
+  configured: antigravityMode === 'installed' || antigravityMode === 'closeFirst',
+  ...(antigravityMode === 'official' ? { official: true as const } : {}) }
 const configValue = { exists: true, hasApiKey: true, matchesRelay: true, configurationOwnership: 'account' as const, baseUrl: 'https://xm.solov.cc/v1', actualBaseUrl: 'https://xm.solov.cc/v1', model: 'fixture-model', apiKeyPreview: 'sk-***', dataDirectory: 'C:\\Fixture', dataDirectoryExists: true, files: [], updatedAt: null }
 const config: AppConfigSummary = { workspace: settings.workspace, providers: { claude: { ...configValue }, codex: { ...configValue }, gemini: { ...configValue }, grok: { ...configValue } } }
 if (query.has('restoreDirectRoute')) {
@@ -737,12 +739,23 @@ const methods = {
     return { status: structuredClone(antigravityStatus) }
   },
   openAntigravityDesktop: async () => {
-    antigravityStatus.configured = true
+    if (!antigravityStatus.official) antigravityStatus.configured = true
     return antigravityMode === 'closeFirst' ? { opened: false, closeFirst: true as const } : { opened: true }
   },
   openAntigravityCli: async (workspace) => {
     if (workspace === fixtureGoneWorkspace) throw new Error('项目文件夹不存在，请重新选择')
+    if (!antigravityStatus.official) antigravityStatus.configured = true
+  },
+  // 同主进程 switchSource：切回官方撤掉星芒写的设置，改用当前账号重新写；两张卡共用这一份。
+  switchAntigravitySource: async (target) => {
+    if (target === 'official') {
+      antigravityStatus.configured = false
+      antigravityStatus.official = true
+      return { status: structuredClone(antigravityStatus), message: '已切回官方账号。下次打开 Antigravity 时请使用您自己的 Google 账号登录；如 Antigravity 正在运行，请完全退出后重新打开。' }
+    }
+    delete antigravityStatus.official
     antigravityStatus.configured = true
+    return { status: structuredClone(antigravityStatus), message: '已改用当前账号。如 Antigravity 正在运行，请完全退出后重新打开以生效。' }
   },
   installExternalClient: async (tool) => {
     window.v2Test.emit('onExternalClientInstallProgress', { tool, phase: 'downloading', message: '正在下载安装包', percent: 36 })

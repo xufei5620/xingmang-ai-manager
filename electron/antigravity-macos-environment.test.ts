@@ -15,6 +15,7 @@ import {
   buildAntigravityFishSettingsFile,
   buildAntigravityPosixSettingsFile,
   buildAntigravityShellProfileBlock,
+  clearMacosAntigravityEnvironment,
   parseAntigravityPosixSettingsFile,
   planAntigravityShellProfileAppend,
   readMacosAntigravityEnvironment,
@@ -312,6 +313,42 @@ describe('the macOS-only guard', () => {
       .rejects.toThrow('只有 macOS 上')
     await expect(readMacosAntigravityEnvironment({ platform: 'linux', homeDirectory: homeDirectory() }))
       .rejects.toThrow('只有 macOS 上')
+    await expect(clearMacosAntigravityEnvironment({ platform: 'win32', homeDirectory: homeDirectory() }))
+      .rejects.toThrow('只有 macOS 上')
+  })
+})
+
+describe.runIf(process.platform !== 'win32')('clearMacosAntigravityEnvironment', () => {
+  it('removes both settings files and leaves the startup file exactly as it was', async () => {
+    const home = homeDirectory()
+    fs.writeFileSync(path.join(home, '.zprofile'), 'export EDITOR=vim\n')
+    await write(home, '/bin/zsh')
+    const profile = fs.readFileSync(path.join(home, '.zprofile'), 'utf8')
+    await expect(clearMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })).resolves.toBe('removed')
+    expect(fs.existsSync(settingsPath(home, 'gateway.sh'))).toBe(false)
+    expect(fs.existsSync(settingsPath(home, 'gateway.fish'))).toBe(false)
+    expect(fs.readFileSync(path.join(home, '.zprofile'), 'utf8')).toBe(profile)
+    await expect(readMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })).resolves.toEqual({})
+  })
+
+  it('answers unchanged when there is nothing to remove, before and after', async () => {
+    const home = homeDirectory()
+    await expect(clearMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })).resolves.toBe('unchanged')
+    expect(fs.readdirSync(home)).toEqual([])
+    await write(home, '/bin/zsh')
+    await clearMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })
+    await expect(clearMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })).resolves.toBe('unchanged')
+  })
+
+  it('refuses a settings file that is a link instead of removing what it points at', async () => {
+    const home = homeDirectory()
+    await write(home, '/bin/zsh')
+    const elsewhere = path.join(home, 'elsewhere.sh')
+    fs.writeFileSync(elsewhere, 'keep me\n')
+    fs.rmSync(settingsPath(home, 'gateway.sh'))
+    fs.symlinkSync(elsewhere, settingsPath(home, 'gateway.sh'))
+    await expect(clearMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })).rejects.toThrow('Antigravity 的设置')
+    expect(fs.readFileSync(elsewhere, 'utf8')).toBe('keep me\n')
   })
 })
 
@@ -378,6 +415,17 @@ describe.runIf(process.platform !== 'win32')('a new login shell after the write'
     const gone = runLoginShell(bash ?? '', home, 'printenv AGY_LLM_GATEWAY_URL; echo ok')
     expect(gone.stdout, gone.stderr).toBe('ok\n')
     expect(gone.stderr).toBe('')
+  })
+
+  it.runIf(bash !== null)('bash sees none of the four once the settings were cleared, and still finds agy\'s folder', async () => {
+    const home = homeDirectory()
+    await write(home, '/bin/bash')
+    await clearMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })
+    const { stdout, stderr } = runLoginShell(bash ?? '', home, `${printAll}; echo ok; printenv PATH`)
+    expect(stderr).toBe('')
+    const [marker, pathValue] = stdout.split('\n')
+    expect(marker).toBe('ok')
+    expect(agyFolderEntries(pathValue, home)).toEqual({ count: 1, last: true })
   })
 
   it.runIf(bash !== null)('bash puts agy\'s folder last on PATH, and never lists it twice', async () => {

@@ -3,6 +3,7 @@ import { promisify } from 'node:util'
 import {
   antigravityGatewayVariableNames,
   assertCompleteAntigravityEnvironment,
+  type AntigravityEnvironmentClearOutcome,
   type AntigravityEnvironmentValues,
   type AntigravityEnvironmentWriteOutcome,
   type AntigravityGatewayEnvironment,
@@ -103,6 +104,66 @@ export function buildWriteWindowsAntigravityEnvironmentScript(): string {
   ].join('\n')
 }
 
+/** 撤设置时「这个变量现在该是什么」也经子进程的环境变量交给脚本（I1），和写的那一组分开名字。 */
+export function antigravityEnvironmentClearVariable(name: AntigravityGatewayVariableName): string {
+  return `XINGMANG_CLEAR_${name}`
+}
+
+const powerShellExpectedList = antigravityGatewayVariableNames.map((name) => `$env:${antigravityEnvironmentClearVariable(name)}`).join(', ')
+
+function buildClearConstrainedStatements(): string[] {
+  return [
+    buildPowerShellModuleImportStatement(antigravityEnvironmentConstrainedModules),
+    ...powerShellReadEnvironmentValueFunction,
+    `$names = @(${powerShellNameList})`,
+    `$expected = @(${powerShellExpectedList})`,
+    "foreach ($value in $expected) { if (-not $value) { throw 'Missing value' } }",
+    '$changed = $false',
+    'for ($i = 0; $i -lt $names.Count; $i++) {',
+    `  if ((Read-XingmangEnvironmentValue '${powerShellUserEnvironmentKey}' $names[$i]) -cne $expected[$i]) { continue }`,
+    `  Remove-ItemProperty -LiteralPath '${powerShellUserEnvironmentKey}' -Name $names[$i]`,
+    '  $changed = $true',
+    '}',
+    'if (-not $changed) { "unchanged"; return }',
+    ...buildPowerShellEnvironmentBroadcastStatements(),
+    '"removed"',
+  ]
+}
+
+/**
+ * 客户切回官方账号时撤掉星芒写的那四个变量：只删现在的值和 `$env:XINGMANG_CLEAR_AGY_LLM_GATEWAY_*`
+ * （调用方刚读到、认出是星芒写的那一份）一字不差的那几个，中间被客户改过的那一个照旧留着，别的变量一个不碰。
+ * 删了就通知一次系统，资源管理器换上没有这几个变量的环境，之后它开的 Antigravity 回到谷歌登录；一个都没删答 unchanged。
+ * 受限语言模式下改走注册表命令和 setx，结果一样。
+ */
+export function buildClearWindowsAntigravityEnvironmentScript(): string {
+  return [
+    '$ErrorActionPreference = "Stop"',
+    ...buildPowerShellConstrainedLanguageBranch(buildClearConstrainedStatements()),
+    '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+    `$names = @(${powerShellNameList})`,
+    `$expected = @(${powerShellExpectedList})`,
+    "foreach ($value in $expected) { if (-not $value) { throw 'Missing value' } }",
+    '$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)',
+    'if ($null -eq $key) { "unchanged"; return }',
+    '$changed = $false',
+    'try {',
+    '  for ($i = 0; $i -lt $names.Count; $i++) {',
+    '    $current = $key.GetValue($names[$i])',
+    '    if (-not (($current -is [string]) -and ($current -ceq $expected[$i]))) { continue }',
+    '    $key.DeleteValue($names[$i], $false)',
+    '    $changed = $true',
+    '  }',
+    '} finally {',
+    '  $key.Close()',
+    '}',
+    'if (-not $changed) { "unchanged"; return }',
+    // Only for its WM_SETTINGCHANGE broadcast, as in the write script.
+    '[Environment]::SetEnvironmentVariable("XINGMANG_ENVIRONMENT_REFRESH", $null, "User")',
+    '"removed"',
+  ].join('\n')
+}
+
 function buildReadConstrainedStatements(): string[] {
   return [
     buildPowerShellModuleImportStatement(antigravityEnvironmentConstrainedModules),
@@ -142,6 +203,12 @@ export function parseWriteAntigravityEnvironmentOutput(stdout: string): Antigrav
   const last = lastLine(stdout)
   if (last === 'written' || last === 'unchanged') return last
   throw new Error('无法确认 Antigravity 的连接设置是否已写入，请重试')
+}
+
+export function parseClearAntigravityEnvironmentOutput(stdout: string): AntigravityEnvironmentClearOutcome {
+  const last = lastLine(stdout)
+  if (last === 'removed' || last === 'unchanged') return last
+  throw new Error('无法确认 Antigravity 的连接设置是否已撤除，请重试')
 }
 
 export function parseReadAntigravityEnvironmentOutput(stdout: string): AntigravityEnvironmentValues {
@@ -207,6 +274,27 @@ export async function writeWindowsAntigravityEnvironment(
     ...trustedCommandEnvironment(),
     ...values,
     // 只有受限模式那一段用它（I14：System32 里那一份的绝对路径）。
+    XINGMANG_SETX_EXE: windowsSystemExecutable('setx.exe'),
+  }))
+}
+
+/**
+ * 撤掉当前用户环境变量里星芒写的那份网关设置。expected 是刚读到、认出是星芒写的那一份（四个都得在）：
+ * 只删和它一字不差的变量，少一个就什么都不删。答 removed / unchanged，日志里只记这一个词，不记值。
+ */
+export async function clearWindowsAntigravityEnvironment(
+  expected: AntigravityEnvironmentValues,
+  options: WindowsAntigravityEnvironmentOptions = {},
+): Promise<AntigravityEnvironmentClearOutcome> {
+  assertWindows(options.platform ?? process.platform)
+  assertCompleteAntigravityEnvironment(expected)
+  const values: NodeJS.ProcessEnv = {}
+  for (const name of antigravityGatewayVariableNames) values[antigravityEnvironmentClearVariable(name)] = expected[name]
+  const run = options.run ?? runPowerShell
+  return parseClearAntigravityEnvironmentOutput(await run(buildClearWindowsAntigravityEnvironmentScript(), {
+    ...trustedCommandEnvironment(),
+    ...values,
+    // 只有受限模式那一段用它广播（I14：System32 里那一份的绝对路径）。
     XINGMANG_SETX_EXE: windowsSystemExecutable('setx.exe'),
   }))
 }

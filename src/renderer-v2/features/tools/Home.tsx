@@ -15,7 +15,7 @@ import type { ToolJob } from './useToolbox'
 import { accountKeyChangeInProgress, accountKeyChangePending, bootstrapOnlyFollowedRoute, type AccountBootstrapProgress, type AccountBootstrapResult } from './account-bootstrap'
 import type { PageId } from '../../registry/pages'
 import { macDesktopTutorialTopic, macRuntimeTutorialTopic, otherAppsAnchor } from '../../registry/business'
-import { antigravityInstalledMeta, homeToolBlurbs, homeToolOrder, officialAccountNames, shortcutTools, tools as toolRegistry } from '../../registry/tools'
+import { antigravityInstalledMeta, antigravityOfficialMeta, homeToolBlurbs, homeToolOrder, officialAccountNames, shortcutTools, tools as toolRegistry } from '../../registry/tools'
 import { statuses } from '../../registry/status'
 import { FirstRunSteps } from './FirstRun'
 import { bootstrapErrorText, isAccountNotEnabledFailure, keySyncFailureText, networkBlockedNotice } from './key-sync-failure'
@@ -137,6 +137,11 @@ export interface HomeProps {
   onInstallAntigravity?(target: AntigravityTarget): void
   /** chooseFolder：命令行那张卡「…」里的「选择其他文件夹…」，不用记住的那个文件夹。 */
   onOpenAntigravity?(target: AntigravityTarget, chooseFolder?: boolean): void
+  /**
+   * Antigravity 在当前账号和客户自己的 Google 账号之间切换（两张卡共用一份设置，一起切；card 是点的那一张，进度挂在它上面）。
+   * 缺省 = 来源牌照旧不可点、「…」里没有这一项（旧行为）。
+   */
+  onSwitchAntigravitySource?(card: AntigravityTarget, target: AccountSourceTarget): void
   /** 一键安装用不了时打开客户端官网下载页；缺省 = 不给这颗按钮，仍是「暂不支持」（旧行为）。 */
   onOpenExternalDownload?(url: string): void
   onCodexModels(): void
@@ -1144,24 +1149,42 @@ export function Home(props: HomeProps) {
       ] : undefined} menuLabel={`${spacedName(tool.name)}更多操作`} testId={`tool-row-${tool.id}`} />
   }
 
+  /** Antigravity 卡上的来源牌：同 Claude Desktop 那块，只给当前账号和 Google 账号两项；两张卡共用一份设置，菜单里说一句。 */
+  function antigravitySourceMenu(card: AntigravityPresentation): ReactNode {
+    const items = buildSourceMenuItems({ tool: card.id, provider: 'antigravity',
+      account: { checked: !card.official, onSelect: () => { if (card.official) props.onSwitchAntigravitySource?.(card.target, 'account') } },
+      official: { checked: card.official, onSelect: () => { if (!card.official) props.onSwitchAntigravitySource?.(card.target, 'official') } } })
+    return <SourceMenu tool={card.id} name={card.name} chip={sourceChipLabels[card.official ? 'official' : 'account']} items={items} />
+  }
+
   /**
-   * Antigravity 两张卡只有「安装」「打开」两件事。打开时主进程现签密钥、现写设置，所以没关联当前账号的
-   * 照样给「打开」，角标写「待连接」；关联上了写「当前账号」，同外接客户端那块。
+   * Antigravity 两张卡：「安装」「打开」，装好以后还能在当前账号和客户自己的 Google 账号之间切换。打开时主进程现签密钥、
+   * 现写设置，所以没关联当前账号的照样给「打开」，角标写「待连接」；关联上了写「当前账号」，切回官方账号的写「官方账号」，
+   * 两种都能点开换，同外接客户端那块。两张卡读同一份设置，一张在切时另一张的按钮也先停着。
    */
   function renderAntigravity(card: AntigravityPresentation) {
-    const installJob = jobs[card.id], launchJob = jobs[`launch:${card.id}`], job = launchJob ?? installJob
-    const meta = job?.label ?? (card.installed ? antigravityInstalledMeta : homeToolBlurbs[card.id])
+    const installJob = jobs[card.id], launchJob = jobs[`launch:${card.id}`], switchJob = jobs[`switch:${card.id}`], job = launchJob ?? switchJob ?? installJob
+    const switching = antigravityCards.some((other) => Boolean(jobs[`switch:${other.id}`]))
+    const meta = job?.label ?? (card.installed ? card.official ? antigravityOfficialMeta : antigravityInstalledMeta : homeToolBlurbs[card.id])
     const remembered = card.target === 'cli' ? snapshot?.config.rememberedWorkspace : undefined
+    const switchable = card.installed && !job && !switching && Boolean(props.onSwitchAntigravitySource)
     const badge = installJob ? typeof installJob.percent === 'number' ? undefined : <span className="v2-tool-card-busy" role="status"><Spinner label={installJob.label} /></span>
       : !card.installed ? <span className="v2-tool-card-off">{statuses.tool.missing[0]}</span>
+      : switchable && (card.official || card.configured) ? antigravitySourceMenu(card)
+      : card.official ? <span className="v2-source-chip is-static" title="使用您自己的 Google 账号登录" data-testid={`tool-${card.id}-source`}>{sourceChipLabels.official}</span>
       : card.configured ? <span className="v2-source-chip is-static" title="费用从当前账号余额中扣除" data-testid={`tool-${card.id}-source`}>{sourceChipLabels.account}</span>
         : <Pill tone={statuses.tool.unconfigured[1]} dot><span title={statuses.tool.unconfigured[0]}>{statuses.tool.unconfigured[0]}</span></Pill>
     const actions = installJob ? null
-      : <Button size="sm" variant={card.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={Boolean(job)}
+      : <Button size="sm" variant={card.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={Boolean(job) || switching}
         title={card.installed && remembered ? `在 ${remembered} 打开` : undefined} icon={card.installed ? undefined : Download}
         onClick={() => card.installed ? props.onOpenAntigravity?.(card.target) : props.onInstallAntigravity?.(card.target)} testId={`tool-${card.id}-primary`}>{launchJob ? '打开中' : card.installed ? '打开' : '安装'}</Button>
-    const menu = card.target === 'cli' && card.installed && !job
-      ? [{ label: chooseWorkspaceLabel, testId: `tool-${card.id}-choose-workspace`, onSelect: () => props.onOpenAntigravity?.(card.target, true) }] : undefined
+    const menuItems = card.installed && !job ? [
+      ...(card.target === 'cli' ? [{ label: chooseWorkspaceLabel, testId: `tool-${card.id}-choose-workspace`, onSelect: () => props.onOpenAntigravity?.(card.target, true) }] : []),
+      ...(props.onSwitchAntigravitySource ? [card.official
+        ? { label: useAccountLabel, disabled: switching, testId: `tool-${card.id}-switch-account`, onSelect: () => props.onSwitchAntigravitySource?.(card.target, 'account') }
+        : { label: '切回官方账号', disabled: switching, testId: `tool-${card.id}-switch-official`, onSelect: () => props.onSwitchAntigravitySource?.(card.target, 'official') }] : []),
+    ] : []
+    const menu = menuItems.length ? menuItems : undefined
     return <ToolCard key={card.id} tool={card.id} off={!card.installed && !installJob} meta={meta} metaTitle={meta} badge={badge} actions={actions}
       progress={typeof installJob?.percent === 'number' ? installJob.percent : undefined} menu={menu} menuLabel={`${spacedName(card.name)}更多操作`} testId={`tool-row-${card.id}`} />
   }
