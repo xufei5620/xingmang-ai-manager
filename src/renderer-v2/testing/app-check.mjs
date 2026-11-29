@@ -4885,6 +4885,51 @@ test('the start page line stays on one line at the design size and in the small 
   } finally { await page.close() }
 })
 
+// 起始页在三档之间切换（点上面三个入口或输入框下面的切换），以前整页上下跳：切到智能对话多出两行例句，把「进阶创作」那组卡
+// 往下推八十多像素；切到图片、视频输入框又高出一行，下面那排切换跟着往上跳（yoyo 11-30「撕裂感」）。现在例句不露时照样
+// 占着地方，出图、出视频的几项选择排在输入框同一行右边：三档的卡、输入框和下面那排一个像素都不挪，打了字也不挪。
+test('switching between the three start modes or typing moves neither the cards nor the composer', async () => {
+  const page = await openCreate('chatImage=1&chatVideo=1')
+  try {
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('create-start').waitFor()
+    await page.getByTestId('chat-example-1').waitFor()
+    const layout = () => page.evaluate(() => {
+      const box = (selector) => { const rect = document.querySelector(selector).getBoundingClientRect(); return { top: rect.top, bottom: rect.bottom } }
+      const edge = (testId) => { const rect = document.querySelector(`[data-testid="${testId}"]`).getBoundingClientRect(); return { top: rect.top, left: rect.left, right: rect.right } }
+      // 模型名和右边那组按钮随档变宽变窄，只比它们站的那一排和靠的那一边。
+      const model = edge('chat-model')
+      return { modes: box('[data-testid="chat-start-modes"]'), cards: box('[data-testid="create-start"]'), composer: box('.chat-compose-box'), input: box('#chatIn'), mode: edge('chat-mode'), model: { top: model.top, left: model.left }, send: { top: edge('chat-send').top, right: edge('chat-send').right }, scrolled: document.querySelector('.chat-messages').scrollTop }
+    })
+    const text = await layout()
+    await page.getByTestId('chat-start-mode-image').click()
+    await page.getByTestId('chat-image-size').waitFor()
+    assert.deepEqual(await layout(), text, 'image')
+    // 例句是问答，出图时不露，也点不到、读屏软件读不到。
+    assert.equal(await page.getByTestId('chat-example-1').isVisible(), false)
+    assert.equal(await page.getByTestId('chat-empty').getByRole('button', { name: '帮我把这段话改得更通顺' }).count(), 0)
+    // 几项选择跟输入框在同一行。
+    const sameRow = (testId) => page.evaluate((id) => {
+      const option = document.querySelector(`[data-testid="${id}"]`).getBoundingClientRect()
+      const input = document.querySelector('#chatIn').getBoundingClientRect()
+      return option.top < input.bottom && option.bottom > input.top && option.left >= input.right
+    }, testId)
+    assert.equal(await sameRow('chat-image-resolution'), true)
+    await page.getByTestId('chat-mode').getByRole('button', { name: '视频生成', exact: true }).click()
+    await page.getByTestId('chat-video-aspect').waitFor()
+    assert.deepEqual(await layout(), text, 'video')
+    assert.equal(await sameRow('chat-video-seconds'), true)
+    await page.getByTestId('chat-start-mode-text').click()
+    await page.getByTestId('chat-example-1').waitFor()
+    assert.deepEqual(await layout(), text, 'back to text')
+    // 打了字例句就收起来（再点一颗会把打的字换掉），地方照占。
+    await page.getByTestId('chat-composer-input').fill('你好')
+    await page.getByTestId('chat-example-1').waitFor({ state: 'hidden' })
+    assert.deepEqual(await layout(), text, 'typed')
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('an account with nothing made before is not told about the merge, now or after it has made something', async () => {
   const page = await openCreate()
   try {
