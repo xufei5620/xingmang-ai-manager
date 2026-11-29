@@ -936,6 +936,29 @@ describe('createRelayLineFetch and endpoints line 2 does not serve', () => {
     expect(sentUrls(base)).toEqual(['https://xm-direct.solov.cc/api/user/models?group=image', 'https://xm.solov.cc/api/user/models?group=image'])
   })
 
+  it('logs one block for requests that were on line 2 together, and still sends each of them on line 1', async () => {
+    // 0.2.25：对话页一次读三个分组的模型，三个请求都在头一个被挡回来之前走上了线路2，同一秒记了三条「线路2没放行」。
+    const { router, reports } = fakeRouter('direct')
+    const log = vi.fn()
+    const base = vi.fn<typeof fetch>(async (input) => new URL(String(input)).host === 'xm-direct.solov.cc' ? page(404) : json(200, { success: true, data: [] }))
+    const routed = createRelayLineFetch(router, base, { log })
+
+    const responses = await Promise.all(['image', 'video', 'text'].map((group) => routed(`https://xm.solov.cc/api/user/models?group=${group}`)))
+
+    expect(responses.map((response) => response.status)).toEqual([200, 200, 200])
+    expect(responses.map((response) => requestDiagnosticsOf(response))).toEqual(Array(3).fill({ line: 'primary' }))
+    expect(sentUrls(base).filter((url) => url.startsWith('https://xm-direct.solov.cc/'))).toHaveLength(3)
+    expect(sentUrls(base).filter((url) => url.startsWith('https://xm.solov.cc/'))).toHaveLength(3)
+    expect(blockedLogs(log)).toEqual([
+      ['warn', 'relay.line.blocked', expect.any(String), { siteId: 'solov', line: 'direct', method: 'GET', path: '/api/user/models' }],
+    ])
+    expect(reports).toEqual([])
+
+    // 别的接口被挡照样各记一条。
+    await routed('https://xm.solov.cc/api/user/self/groups')
+    expect(blockedLogs(log)).toHaveLength(2)
+  })
+
   it('remembers line 2 blocking a write, and a block met while falling back from line 1', async () => {
     const write = fakeRouter('direct')
     const writeBase = vi.fn<typeof fetch>().mockResolvedValueOnce(page(404)).mockResolvedValue(json(200))
