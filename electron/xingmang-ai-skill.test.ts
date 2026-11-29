@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as TOML from '@iarna/toml'
 import { IMAGE_GROUP_MODEL_ORDER, IMAGE_SKILL_GROUP_NAMES } from './ai-chat-protocol'
 import { managedCliKeyProfiles, providerBaseUrls } from './catalog'
+import { codexImagegenSkillPath } from './codex-builtin-imagegen'
 import { writeCodexDesktopLocale } from './codex-desktop-locale'
 import { classifyCodexConfigProfile, codexConfigSnapshotPaths, saveProviderConfig, switchProviderToOfficialAccount } from './config-files'
 import type { ManagedSkillKeys, StoredManagedCliKey } from './managed-cli-key-store'
@@ -61,6 +62,11 @@ async function temporaryHome(): Promise<string> {
 afterEach(async () => {
   await Promise.all(temporaryRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
 })
+
+// 用当前账号时登录同步另外关掉 Codex 自带的 imagegen（codex-builtin-imagegen.ts），那一条接在文件末尾。
+function imagegenOffBlock(codexHome: string): string {
+  return `\n[[skills.config]]\npath = ${JSON.stringify(codexImagegenSkillPath(codexHome))}\nenabled = false\n`
+}
 
 function loggedInAccount(options: {
   groups?: Array<{ name: string }>
@@ -888,7 +894,7 @@ describe('xingmang-ai-skill', () => {
         officialCodex: false,
         codexHome: path.dirname(configPath),
       })).resolves.toMatchObject({ warnings: [] })
-      expect(await readFile(configPath, 'utf8')).toBe(userOff)
+      expect(await readFile(configPath, 'utf8')).toBe(userOff + imagegenOffBlock(path.dirname(configPath)))
     }
     expect(JSON.parse(await readFile(path.join(userHome, '.codex', XINGMANG_AI_CODEX_SKILL_STATE_FILE), 'utf8')))
       .toEqual({ version: 1, offByXingmang: false })
@@ -1422,6 +1428,8 @@ describe('xingmang-ai-skill folder rename to images', () => {
         skills: { config: [
           { path: skillPath, enabled: false },
           { path: path.join(userHome, '.agents', 'skills', 'other', 'SKILL.md'), enabled: false },
+          // Only the config in use gets Codex's own imagegen turned off for the account.
+          ...(file === paths.active ? [{ path: codexImagegenSkillPath(roots.codexHome), enabled: false }] : []),
         ] },
       })
     }
@@ -1455,7 +1463,7 @@ describe('xingmang-ai-skill folder rename to images', () => {
 
     await installXingmangAiSkillFiles(bundledRoot, userHome, { officialCodex: false, renameLegacyDirectory: true })
 
-    expect(await readFile(configPath, 'utf8')).toBe(theirs)
+    expect(await readFile(configPath, 'utf8')).toBe(theirs + imagegenOffBlock(path.dirname(configPath)))
   })
 })
 
