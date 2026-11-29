@@ -118,7 +118,7 @@
 
   给界面看的版本会剥掉 apiKey（I3）
 - `xingmang-ai-mcp.ts` — 星芒画图 MCP（`xingmang-image`）写进各工具 MCP 配置的那一段：启动方式、Codex / Grok 的 TOML 写法、Claude / Gemini 的 JSON 写法、Claude 的工具权限。只有从星芒技能目录（`images` 或改名前的「星芒AI」）启动随包脚本的条目才算自己的，同名的别的条目不碰。Codex 选着 ChatGPT 账号时的 config.toml 和存着的两份配置里，登记过的那条只换位置、不新登记。密钥不进 MCP 配置，脚本按路径去读技能的 `config.json`
-- `codex-builtin-imagegen.ts` — 用当前账号时在 Codex 的 config.toml 里按路径关掉 Codex 自带的画图技能 imagegen（它只会用 ChatGPT 登录才有的内置画图，没有时让客户去配 OPENAI_API_KEY，又常常抢在 images 前面被选中）。只在没有任何关于 imagegen 的条目时加，客户写的不动；旁边的 `xingmang-codex-imagegen-state.json` 记这条是不是星芒写的。切回 ChatGPT 账号时，`config-files.ts` 的 `stripCodexRelayFromConfig` 按这份记录拿掉星芒写的那条，imagegen 在官方账号下照常能用
+- `codex-builtin-imagegen.ts` — 用当前账号时在 Codex 的 config.toml 里按路径关掉 Codex 自带的画图技能 imagegen（它只会用 ChatGPT 登录才有的内置画图，没有时让客户去配 OPENAI_API_KEY，又常常抢在 images 前面被选中）。只在 config.toml 用的是星芒的中转、又没有任何关于 imagegen 的条目时加，客户写的、别家服务的配置不动；旁边的 `xingmang-codex-imagegen-state.json` 记这条是不是星芒写的。切回 ChatGPT 账号时，`config-files.ts` 的 `stripCodexRelayFromConfig` 按这份记录拿掉星芒写的那条，imagegen 在官方账号下照常能用
 
 ## 官方账号（不是星芒账号）
 - `official-account-identity.ts` — 从 Codex `auth.json` 里的 JWT 解码出邮箱和套餐名，只用来显示，不验签（这不是认证决定）。令牌本身不出主进程（I3）

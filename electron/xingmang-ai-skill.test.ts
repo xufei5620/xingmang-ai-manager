@@ -63,11 +63,6 @@ afterEach(async () => {
   await Promise.all(temporaryRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
 })
 
-// 用当前账号时登录同步另外关掉 Codex 自带的 imagegen（codex-builtin-imagegen.ts），那一条接在文件末尾。
-function imagegenOffBlock(codexHome: string): string {
-  return `\n[[skills.config]]\npath = ${JSON.stringify(codexImagegenSkillPath(codexHome))}\nenabled = false\n`
-}
-
 function loggedInAccount(options: {
   groups?: Array<{ name: string }>
   provision?: ReturnType<typeof vi.fn>
@@ -894,10 +889,28 @@ describe('xingmang-ai-skill', () => {
         officialCodex: false,
         codexHome: path.dirname(configPath),
       })).resolves.toMatchObject({ warnings: [] })
-      expect(await readFile(configPath, 'utf8')).toBe(userOff + imagegenOffBlock(path.dirname(configPath)))
+      expect(await readFile(configPath, 'utf8')).toBe(userOff)
     }
     expect(JSON.parse(await readFile(path.join(userHome, '.codex', XINGMANG_AI_CODEX_SKILL_STATE_FILE), 'utf8')))
       .toEqual({ version: 1, offByXingmang: false })
+  })
+
+  it('turns Codex\'s own imagegen off at startup only when Codex is on a Xingmang relay', async () => {
+    const userHome = await temporaryHome()
+    const codexHome = path.join(userHome, '.codex')
+    const configPath = path.join(codexHome, 'config.toml')
+    await mkdir(codexHome, { recursive: true })
+    const custom = 'model = "smoke-custom"\n\n[profiles.smoke]\nmodel_context_window = 128000\n'
+    await writeFile(configPath, custom, 'utf8')
+
+    await installXingmangAiSkillFiles(bundledRoot, userHome, { officialCodex: false, codexHome })
+    expect(await readFile(configPath, 'utf8')).toBe(custom)
+
+    saveProviderConfig('codex', 'sk-relay', 'gpt-5.5', 'reset', { userHome, codexHome }, {}, providerBaseUrls)
+    await installXingmangAiSkillFiles(bundledRoot, userHome, { officialCodex: false, codexHome })
+    expect(TOML.parse(await readFile(configPath, 'utf8'))).toMatchObject({
+      skills: { config: [{ path: codexImagegenSkillPath(codexHome), enabled: false }] },
+    })
   })
 
   it('treats an off left on the ChatGPT account by an older version as its own', async () => {
@@ -1428,8 +1441,6 @@ describe('xingmang-ai-skill folder rename to images', () => {
         skills: { config: [
           { path: skillPath, enabled: false },
           { path: path.join(userHome, '.agents', 'skills', 'other', 'SKILL.md'), enabled: false },
-          // Only the config in use gets Codex's own imagegen turned off for the account.
-          ...(file === paths.active ? [{ path: codexImagegenSkillPath(roots.codexHome), enabled: false }] : []),
         ] },
       })
     }
@@ -1463,7 +1474,7 @@ describe('xingmang-ai-skill folder rename to images', () => {
 
     await installXingmangAiSkillFiles(bundledRoot, userHome, { officialCodex: false, renameLegacyDirectory: true })
 
-    expect(await readFile(configPath, 'utf8')).toBe(theirs + imagegenOffBlock(path.dirname(configPath)))
+    expect(await readFile(configPath, 'utf8')).toBe(theirs)
   })
 })
 

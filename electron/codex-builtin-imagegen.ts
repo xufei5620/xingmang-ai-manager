@@ -2,6 +2,7 @@ import path from 'node:path'
 import * as TOML from '@iarna/toml'
 import { editTomlArrayTableText, mutateCodexConfigToml } from './codex-config-toml'
 import { isRecord } from './input-guards'
+import { relayProviderBaseUrlMatches, relaySites } from './relay-sites'
 import { ensureSafeDataDirectory, readSafeUtf8File, readSafeUtf8FileSync, writeAtomicSafeUtf8File } from './safe-local-data'
 
 // Codex 自带的画图技能 imagegen（装在 CODEX_HOME/skills/.system 下）。它的默认做法是调 Codex 的内置画图，
@@ -15,6 +16,9 @@ import { ensureSafeDataDirectory, readSafeUtf8File, readSafeUtf8FileSync, writeA
 // 只按路径写，不按名字写：0.110 及以前的 Codex 里这一项只认 path、而且必填，写 name 会让整份配置读不了，
 // Codex 打不开；按路径写的老版本照样认。路径在 Codex 里两边都会规范化后再比（AbsolutePathBuf 的
 // canonicalize），盘符大小写、搬过家的联接都对得上。
+//
+// 只改星芒的配置：config.toml 当前用的不是星芒的中转（客户自己接的别家服务、星芒从没写过的配置）就一个字
+// 都不动，打包冒烟里那份客户自定义配置首次打开以后必须原样。
 //
 // 切回 ChatGPT 账号时它能用了，要打开：config-files.ts 从当前账号的配置做出 ChatGPT 配置的那两处
 // （stripCodexRelayFromConfig）按记录拿掉星芒写的这一条，客户自己写的不动。存着的 ChatGPT 配置是离开
@@ -34,6 +38,17 @@ export function codexImagegenSkillPath(codexHome: string): string {
 function pathKey(value: string): string {
   const resolved = path.resolve(value)
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+// 认法和 config-files.ts 的 classifyCodexConfigProfile 一样：model_provider 指向的那条 base_url 是星芒
+// 某个站点的某条线路。拿站点的主地址去比，同一站点的别的线路也认得出（relayProviderBaseUrlMatches）。
+// 不 import config-files.ts：它反过来 import 本文件。
+function usesXingmangRelay(config: Record<string, unknown>): boolean {
+  const providerName = typeof config.model_provider === 'string' ? config.model_provider.trim() : ''
+  const providers = config.model_providers
+  const entry = providerName && isRecord(providers) ? providers[providerName] : null
+  const baseUrl = isRecord(entry) && typeof entry.base_url === 'string' ? entry.base_url : ''
+  return baseUrl !== '' && relaySites.some((site) => relayProviderBaseUrlMatches('codex', baseUrl, site.providerBaseUrls.codex))
 }
 
 /** [[skills.config]] 的那几条；没有这一节是空数组，写得不对（不是表、不是数组）是 null，不替它改。 */
@@ -141,15 +156,15 @@ export interface CodexImagegenSyncResult {
 }
 
 /**
- * 登录同步、开机恢复登录、切换账号以后各跑一次。用当前账号时：config.toml 里还没有关于 imagegen 的条目
- * 就加一条关掉它，并记下是星芒写的；已经有的不动（不是星芒写的，记录跟着改成「不是」）。用 ChatGPT 账号
+ * 登录同步、开机恢复登录、切换账号以后各跑一次。用当前账号、config.toml 用的是星芒的中转时：里面还没有
+ * 关于 imagegen 的条目就加一条关掉它，并记下是星芒写的；已经有的不动（不是星芒写的，记录跟着改成「不是」）。用 ChatGPT 账号
  * 时什么都不做：切换那一步已经按记录拿掉了星芒的那条，这里再动就可能拿掉客户切过去以后自己关的。
  *
  * 星芒写的那条被拿掉了（Codex 的技能页里点「打开」就是删掉这一条，备份页恢复出老配置、重置配置也会没有），
  * 下次同步会再加上：用当前账号时 imagegen 只会让客户去配密钥，打开它没有用处。真想留着它的，在星芒技能页
  * 里打开（写成 enabled = true），这里就不再动。
  *
- * 尽力而为：config.toml 不在、读不懂、skills 写得不对都不改也不报错，写不进去由调用方吞掉，不该拦住登录。
+ * 尽力而为：config.toml 不在、读不懂、不是星芒的中转、skills 写得不对都不改也不报错，写不进去由调用方吞掉，不该拦住登录。
  */
 export async function syncCodexImagegenForAccount(options: {
   codexHome: string
@@ -176,12 +191,13 @@ export async function syncCodexImagegenForAccount(options: {
     if (offByXingmang && !stillOurs) await writeRecord(codexHome, false)
     return { changed: false }
   }
+  if (!usesXingmangRelay(parsed)) return { changed: false }
   // 先记再写：写进了配置、记录却没写成，切到 ChatGPT 账号时就认不出这条是星芒的，imagegen 会一直关着。
   if (!offByXingmang) await writeRecord(codexHome, true)
   const result = mutateCodexConfigToml(configPath, {
     label: 'Codex config.toml',
     unreadable: 'skip',
-    mutate: (config) => applyCodexImagegenOff(config, codexHome),
+    mutate: (config) => usesXingmangRelay(config) && applyCodexImagegenOff(config, codexHome),
     editText: (source, before, after) => editTomlArrayTableText(source, ['skills', 'config'], before, after),
   })
   return { changed: result.changed }

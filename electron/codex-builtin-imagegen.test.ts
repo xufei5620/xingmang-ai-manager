@@ -6,6 +6,7 @@ import fc from 'fast-check'
 import * as TOML from '@iarna/toml'
 import { afterEach, describe, expect, it } from 'vitest'
 import { providerBaseUrls } from './catalog'
+import { relaySiteProviderBaseUrlVariants, relaySites } from './relay-sites'
 import {
   applyCodexImagegenOff,
   CODEX_IMAGEGEN_STATE_FILE,
@@ -45,6 +46,19 @@ function skillEntries(text: string): SkillEntry[] {
 function imagegenOff(text: string, codexHome: string): boolean {
   const skillPath = codexImagegenSkillPath(codexHome)
   return skillEntries(text).some((entry) => path.resolve(entry.path ?? '') === skillPath && entry.enabled === false)
+}
+
+// A config.toml on a Xingmang relay line, the only kind the sync turns imagegen off in.
+function relayConfig(baseUrl: string = providerBaseUrls.codex) {
+  return {
+    model: 'gpt-5.5',
+    model_provider: 'xingmang',
+    model_providers: { xingmang: { name: 'xingmang', base_url: baseUrl, wire_api: 'responses' } },
+  }
+}
+
+function relayConfigText(head = ''): string {
+  return `${head}${TOML.stringify(relayConfig())}`
 }
 
 describe('codex-builtin-imagegen config edits', () => {
@@ -175,7 +189,7 @@ describe('syncCodexImagegenForAccount', () => {
   it('turns imagegen off for the account and records that it did', async () => {
     const { codexHome } = await temporaryCodexHome()
     const configPath = path.join(codexHome, 'config.toml')
-    await writeFile(configPath, '# mine\nmodel = "gpt-5.5"\n', 'utf8')
+    await writeFile(configPath, relayConfigText('# mine\n'), 'utf8')
 
     await expect(syncCodexImagegenForAccount({ codexHome, officialCodex: false })).resolves.toEqual({ changed: true })
     const text = await readFile(configPath, 'utf8')
@@ -210,14 +224,44 @@ describe('syncCodexImagegenForAccount', () => {
     expect(readCodexImagegenOffRecordSync(codexHome)).toBe(false)
   })
 
+  it('recognises every line of every Xingmang site', async () => {
+    for (const site of relaySites) {
+      for (const variant of relaySiteProviderBaseUrlVariants(site.id, 'codex')) {
+        const { codexHome } = await temporaryCodexHome()
+        const configPath = path.join(codexHome, 'config.toml')
+        await writeFile(configPath, TOML.stringify(relayConfig(variant.baseUrl)), 'utf8')
+        await expect(syncCodexImagegenForAccount({ codexHome, officialCodex: false })).resolves.toEqual({ changed: true })
+        expect(imagegenOff(await readFile(configPath, 'utf8'), codexHome)).toBe(true)
+      }
+    }
+  })
+
+  it('leaves a Codex config that is not on a Xingmang relay untouched', async () => {
+    const { codexHome } = await temporaryCodexHome()
+    const configPath = path.join(codexHome, 'config.toml')
+    for (const content of [
+      // What the packaged smoke writes before the first launch: the customer's own config.
+      'model = "smoke-custom"\n\n[profiles.smoke]\nmodel_context_window = 128000\n',
+      'model = "gpt-5"\n',
+      TOML.stringify(relayConfig('https://api.example.com/v1')),
+      TOML.stringify({ ...relayConfig(), model_provider: 'missing' }),
+      TOML.stringify({ model: 'gpt-5.5', model_providers: relayConfig().model_providers }),
+    ]) {
+      await writeFile(configPath, content, 'utf8')
+      await expect(syncCodexImagegenForAccount({ codexHome, officialCodex: false })).resolves.toEqual({ changed: false })
+      expect(await readFile(configPath, 'utf8')).toBe(content)
+    }
+    expect(fs.existsSync(path.join(codexHome, CODEX_IMAGEGEN_STATE_FILE))).toBe(false)
+  })
+
   it('keeps the customer\'s own imagegen entry and never claims it', async () => {
     const { codexHome } = await temporaryCodexHome()
     const configPath = path.join(codexHome, 'config.toml')
     const skillPath = codexImagegenSkillPath(codexHome)
     for (const content of [
-      TOML.stringify({ skills: { config: [{ path: skillPath, enabled: false }] } }),
-      TOML.stringify({ skills: { config: [{ path: skillPath, enabled: true }] } }),
-      TOML.stringify({ skills: { config: [{ name: 'imagegen', enabled: true }] } }),
+      TOML.stringify({ ...relayConfig(), skills: { config: [{ path: skillPath, enabled: false }] } }),
+      TOML.stringify({ ...relayConfig(), skills: { config: [{ path: skillPath, enabled: true }] } }),
+      TOML.stringify({ ...relayConfig(), skills: { config: [{ name: 'imagegen', enabled: true }] } }),
     ]) {
       await writeFile(configPath, content, 'utf8')
       await expect(syncCodexImagegenForAccount({ codexHome, officialCodex: false })).resolves.toEqual({ changed: false })
@@ -229,11 +273,11 @@ describe('syncCodexImagegenForAccount', () => {
   it('hands imagegen over to the customer once they switch it on explicitly', async () => {
     const { codexHome } = await temporaryCodexHome()
     const configPath = path.join(codexHome, 'config.toml')
-    await writeFile(configPath, 'model = "gpt-5.5"\n', 'utf8')
+    await writeFile(configPath, relayConfigText(), 'utf8')
     await syncCodexImagegenForAccount({ codexHome, officialCodex: false })
 
     // What the skills page in this app writes when the customer switches imagegen on.
-    const switchedOn = TOML.stringify({ model: 'gpt-5.5', skills: { config: [{ path: codexImagegenSkillPath(codexHome), enabled: true }] } })
+    const switchedOn = TOML.stringify({ ...relayConfig(), skills: { config: [{ path: codexImagegenSkillPath(codexHome), enabled: true }] } })
     await writeFile(configPath, switchedOn, 'utf8')
 
     await expect(syncCodexImagegenForAccount({ codexHome, officialCodex: false })).resolves.toEqual({ changed: false })
@@ -244,10 +288,10 @@ describe('syncCodexImagegenForAccount', () => {
   it('turns imagegen off again after its entry disappeared, because it cannot work on the account', async () => {
     const { codexHome } = await temporaryCodexHome()
     const configPath = path.join(codexHome, 'config.toml')
-    await writeFile(configPath, 'model = "gpt-5.5"\n', 'utf8')
+    await writeFile(configPath, relayConfigText(), 'utf8')
     await syncCodexImagegenForAccount({ codexHome, officialCodex: false })
     // Codex's own skills page switches a skill on by deleting its entry; a reset rebuilds the file.
-    await writeFile(configPath, 'model = "gpt-5.5"\n', 'utf8')
+    await writeFile(configPath, relayConfigText(), 'utf8')
 
     await expect(syncCodexImagegenForAccount({ codexHome, officialCodex: false })).resolves.toEqual({ changed: true })
     expect(imagegenOff(await readFile(configPath, 'utf8'), codexHome)).toBe(true)
