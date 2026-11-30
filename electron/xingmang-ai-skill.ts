@@ -11,6 +11,7 @@ import type { RelayBackendClient } from './relay-backend'
 import { relayProviderBaseUrlEquals, relaySiteEndpointIdForBaseUrl } from './relay-sites'
 import { rewriteJsonStrings } from './tool-route-rewrite'
 import { editTomlArrayTableText, mutateCodexConfigToml } from './codex-config-toml'
+import { syncCodexImagegenForAccount } from './codex-builtin-imagegen'
 import {
   assertNoReparseComponents,
   assertSafeDataFile,
@@ -562,6 +563,16 @@ async function applyXingmangAiSkillCodexAvailabilitySafely(
     await (options.serializeConfigWrite ? options.serializeConfigWrite(sync) : sync())
   } catch (error) {
     warnings.push(directoryFailureMessage(error))
+  }
+  // 用当前账号时关掉 Codex 自带的 imagegen，AI 才会用这个技能（codex-builtin-imagegen.ts）。
+  const imagegen = () => syncCodexImagegenForAccount({
+    codexHome: options.codexHome ?? path.join(userHome, '.codex'),
+    officialCodex,
+  })
+  try {
+    await (options.serializeConfigWrite ? options.serializeConfigWrite(imagegen) : imagegen())
+  } catch {
+    // 尽力而为，不进提示：客户在这里什么也做不了，下次登录同步再试。
   }
 }
 
