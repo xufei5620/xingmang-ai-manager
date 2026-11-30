@@ -1016,9 +1016,10 @@ npm 上 0.171.0 之后只有 0.172.0，没有 0.171.x 补丁。release note 照�
 
 「接对话」那条规矩照「谁来跑：每周巡检」的做法在两版上跑过：`thread/settings/update` 两版都收，再接一次答回来的
 `developer_instructions` 一字不差，客户端的核对两版都会放行。但这次多看了一眼下一句真发出去的请求，**两版都一样地**只在 `gpt-5.5`
-上带着这段规矩；`gpt-6.2-sol`、`gpt-6.1-sol` 下一句的请求里没有它（随包名单里 GPT-6 系列都是 `multi_agent_version = "v2"`，
-`gpt-5.5` 没有这一项，推测跟这个有关）。新开的对话走 `thread/start` 的 `developerInstructions`，GPT-6 系列上照样带着。
-所以这不是 0.172.0 带来的，不挡这次抬版本；客户端「接上就核」只核得到 Codex 答回来的设置，核不到模型有没有收到，另开线程处理。
+上带着这段规矩；`gpt-6.2-sol`、`gpt-6.1-sol` 下一句的请求里没有它。根因（「修手机遥控接旧对话丢规矩」线程查到，随包名单上核过）：型号名单里带
+`model_messages.collaboration_modes.default` 的型号，Codex 用这段顶掉 `collaborationMode.settings.developer_instructions`（catalog 优先），
+随包名单里 7 个 GPT-6 型号都带这段，`gpt-5.5`、`gpt-5.6-*` 都不带；跟 `multi_agent_version` 无关（`gpt-5.6-sol` 也是 v2，却照样带着规矩）。新开的对话走 `thread/start` 的 `developerInstructions`，GPT-6 系列上照样带着。
+所以这不是 0.172.0 带来的，不挡这次抬版本；客户端「接上就核」只核得到 Codex 答回来的设置，核不到模型有没有收到，修法在那个线程里（接着的对话每句 `turn/start` 另带 `additionalContext`）。
 11-23 那次写的「下一句发给模型的请求里也带着它」应当是在没有 `multi_agent_version` 的型号上跑的。
 
 中转实测：Codex 0.172.0 2026-11-30 `cli-relay-probe` 在 `solov` 上用默认型号真跑通过，`solov-api` 照 11-09 的决定不测。没做的：Grok 这周没动，不测。
