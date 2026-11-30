@@ -1131,6 +1131,13 @@
 - 「插件」页合并收尾（#1993 之后）：`registry/tutorials.ts` 的「外接工具」「技能」「插件」三章按新页面重写（章 id 和 `page` 别名不变），
   `TutorialIllustration.tsx` 三张示意图跟着换；反馈页「去外接工具」、首页 Python 那行、卸载插件 / 添加插件提醒、连接「更新状态」里的旧名字改掉。
   产品负责人 2026-11-20 回「插件教程改」，逐字对照在项目文件 `0.2.25-方案/扩展合并/教程改字.md`。
+- Claude Code 2.1.330 的 `plugin list --available --json` 连带列出内置的整份插件目录（`anthropic-plugin-directory`，
+  2026-11-29 实测 3784 条、2.27MB，一个市场都没加时也有），超过 2MB 命令输出上限，`list('claude')` 整张插件列表
+  连已装的一起报「命令输出过多，已中止」。改成已装的用 `plugin list --json` 读，可装的按 `plugin marketplace list --json`
+  给的位置读各个已加市场自己的清单（`claudePluginListWithMarketplaces`，`readBoundedUtf8File` 有界读、不跟符号链接），
+  内置目录不再进来；某个市场读不到只少这一个市场、另记一条提醒。官方市场 317 条跟 `--available` 逐条一致，已装的照
+  CLI 的做法不再算进可装（不拿清单版本比「可更新」）。上限没动（#2227；yoyo 11-30 回「插件提示」并「赶进」）。
+  这一版给客户看的已满 60 句，客户那句并进「精选、外接工具、技能和插件合并为「插件」页面」那一句。
 - 首页「打开」先进设置页刚换的项目文件夹（0.2.25 总单 Q1）：设置页「更换」经 `settings:save` 带 `workspaceChosen`，
   主进程按自己的时钟记成 `AppSettings.workspaceChosenAt`（渲染层给不出时间）；`workspace` 被首页「选择其他文件夹…」、
   新建项目文件夹换成另一个文件夹时去掉。`config:get` 与 `cli:launch` 的结果多带 `rememberedWorkspaceChosenAt`，
