@@ -105,6 +105,7 @@ import {
   repointXingmangImageMcpInToml,
   type XingmangImageMcpInvocation,
 } from './xingmang-ai-mcp'
+import { readCodexImagegenOffRecordSync, removeCodexImagegenOff } from './codex-builtin-imagegen'
 
 // ~/.claude.json 会随会话历史一起长，2MB 上限会误伤正常用户。
 // 与 provider-extensions.ts 读同一份文件时用的上限保持一致。
@@ -1334,6 +1335,9 @@ export function inspectCodexDaemonAutoStart(
 function stripCodexRelayFromConfig(
   parsed: Record<string, unknown>,
   siteBaseUrl: string,
+  // config.toml 所在的目录。有它时一并拿掉星芒替当前账号关掉的 Codex 自带画图技能（codex-builtin-imagegen.ts）：
+  // ChatGPT 账号有内置画图，那个技能在那边能用。
+  codexHome?: string,
 ): void {
   const providerName = typeof parsed.model_provider === 'string' ? parsed.model_provider.trim() : ''
   const providers = parsed.model_providers
@@ -1352,6 +1356,7 @@ function stripCodexRelayFromConfig(
   removeCodexCliNotify(parsed)
   restoreCodexAnalytics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
+  if (codexHome && readCodexImagegenOffRecordSync(codexHome)) removeCodexImagegenOff(parsed, codexHome)
 }
 
 function applyCodexRelayConfig(
@@ -1464,6 +1469,7 @@ function snapshotOfficialCodexConfigText(
   currentText: string,
   currentParsed: Record<string, unknown>,
   siteBaseUrl: string,
+  codexHome: string,
 ): string {
   if (classifyCodexConfigProfile(currentParsed, siteBaseUrl) === 'official') {
     if (!isManagedCodexModelCatalogSetting(currentParsed.model_catalog_json)) return withTrailingNewline(currentText)
@@ -1474,7 +1480,7 @@ function snapshotOfficialCodexConfigText(
     return tomlContent(official)
   }
   const cleaned = cloneTomlRecord(currentParsed)
-  stripCodexRelayFromConfig(cleaned, siteBaseUrl)
+  stripCodexRelayFromConfig(cleaned, siteBaseUrl, codexHome)
   return tomlContent(cleaned)
 }
 
@@ -1527,7 +1533,7 @@ function createCodexRelayConfigPlans(
   if (currentText && currentParsed && (currentKind === 'official' || !fs.existsSync(paths.chatgpt))) {
     plans.push({
       path: paths.chatgpt,
-      content: snapshotOfficialCodexConfigText(currentText, currentParsed, siteBaseUrls.codex),
+      content: snapshotOfficialCodexConfigText(currentText, currentParsed, siteBaseUrls.codex, path.dirname(paths.active)),
     })
   }
 
@@ -1610,7 +1616,7 @@ function createCodexOfficialConfigPlans(
     return plans
   }
   const cleaned = cloneTomlRecord(currentParsed)
-  stripCodexRelayFromConfig(cleaned, siteBaseUrls.codex)
+  stripCodexRelayFromConfig(cleaned, siteBaseUrls.codex, path.dirname(paths.active))
   const cleanContent = tomlContent(cleaned)
   // Older versions could have stored another Xingmang site as the official
   // snapshot. Replace that polluted copy in the same file transaction.
