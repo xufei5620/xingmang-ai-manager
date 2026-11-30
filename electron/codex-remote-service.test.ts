@@ -28,6 +28,7 @@ import {
   buildApprovalRequest,
   buildFileChangeSummary,
   buildRemoteMcpServerOverrides,
+  buildRemoteRulesContext,
   buildRemoteSandboxPolicy,
   buildThreadStartParams,
   configuredCodexModel,
@@ -54,6 +55,7 @@ import {
   readCodexVersion,
   readListedConversations,
   readResumedThread,
+  remoteRulesContextKey,
   remoteRulesInEffect,
   resolveChosenConversation,
   resumedPermissionFits,
@@ -4851,6 +4853,20 @@ function resumeReply(threadId: string, cwd: string, permission: Record<string, u
   }
 }
 
+/**
+ * turn/start 带上的遥控规矩（additionalContext 里 remoteRulesContextKey 那一项，要是 application 这一种，Codex 才当
+ * developer 消息发给模型）；没带是 null。
+ */
+function turnRules(params: unknown): string | null {
+  if (!params || typeof params !== 'object') return null
+  const context = (params as { additionalContext?: unknown }).additionalContext
+  if (!context || typeof context !== 'object') return null
+  const entry = (context as Record<string, unknown>)[remoteRulesContextKey]
+  if (!entry || typeof entry !== 'object' || (entry as { kind?: unknown }).kind !== 'application') return null
+  const value = (entry as { value?: unknown }).value
+  return typeof value === 'string' ? value : null
+}
+
 /** thread/settings/update 写进去的规矩（collaborationMode.settings.developer_instructions）；没带是 null。 */
 function sentRules(params: Record<string, unknown>): string | null {
   const mode = params.collaborationMode
@@ -4994,11 +5010,16 @@ describe('codex-remote-service continuing a Codex conversation from the phone', 
     expect(first).not.toHaveProperty('approvalPolicy')
     expect(first).not.toHaveProperty('sandboxPolicy')
     expect(first).not.toHaveProperty('collaborationMode')
+    // GPT-6 系列的随包名单自带「对话模式」那段说明，会顶掉 collaborationMode 里写的规矩（2026-11-30 巡检，Codex 0.171、0.172
+    // 实测）：每一句都把规矩作为附加说明带上，跟新开对话时的 developerInstructions 一字不差。
+    const rules = String(buildThreadStartParams(other).developerInstructions)
+    expect(turnRules(first)).toBe(rules)
     codex.notify('turn/completed', { threadId: threadB, turn: { id: 'tu-1', status: 'completed', error: null } })
     await vi.waitFor(async () => expect((await s.service.snapshot()).task).toBe('idle'))
     channel.handlers?.onInbound(text(alice, '再看一下'))
     await codex.requestedUntil('turn/start', 2)
     expect(codex.requests('turn/start')[1].params).not.toHaveProperty('collaborationMode')
+    expect(turnRules(codex.requests('turn/start')[1].params)).toBe(rules)
     expect(codex.requests('thread/settings/update')).toHaveLength(1)
     expect(channel.texts().filter((line) => line.includes('当前为新对话'))).toHaveLength(0)
   })
@@ -5112,6 +5133,8 @@ describe('codex-remote-service continuing a Codex conversation from the phone', 
     channel.handlers?.onInbound(text(alice, '跑一下测试'))
     await s.codex[0].requestedUntil('turn/start', 1)
     expect(s.codex[0].requests('thread/start')).toHaveLength(1)
+    // 新开的对话规矩在 thread/start 的 developerInstructions 里，不再另带一份。
+    expect(s.codex[0].requests('turn/start')[0].params).not.toHaveProperty('additionalContext')
   })
 })
 
@@ -5158,6 +5181,7 @@ describe('codex-remote-service choosing the phone conversation on the computer',
     expect(codex.requests('thread/settings/update')[0].params).toMatchObject({ threadId: threadB, collaborationMode: { mode: 'default' } })
     expect(codex.requests('turn/start')[0].params).toMatchObject({ threadId: threadB })
     expect(codex.requests('turn/start')[0].params).not.toHaveProperty('collaborationMode')
+    expect(turnRules(codex.requests('turn/start')[0].params)).toBe(String(buildThreadStartParams(other).developerInstructions))
     expect(channel.texts()).toContain('已收到，Codex 开始处理。')
   })
 
@@ -5297,6 +5321,15 @@ describe('codex-remote-service conversation helpers', () => {
     expect(remoteRulesInEffect(resumeReply(threadA, workspace).result)).toBe(false)
     expect(remoteRulesInEffect({ thread: { id: threadA } })).toBe(false)
     expect(remoteRulesInEffect(null)).toBe(false)
+  })
+
+  it('hands the resumed conversation the same rules as a new one, as application context Codex sends to the model whole', () => {
+    const rules = String(buildThreadStartParams(workspace).developerInstructions)
+    expect(buildRemoteRulesContext()).toEqual({ [remoteRulesContextKey]: { value: rules, kind: 'application' } })
+    // Codex 用 key 当标签名包住这段（<key>…</key>），只认得字母、数字和下划线最稳妥。
+    expect(remoteRulesContextKey).toMatch(/^[a-z0-9_]+$/)
+    // Codex 把超过 1000 个 token（按 4 字节一个估）的附加说明从中间截掉，规矩得整段送到。
+    expect(Buffer.byteLength(rules, 'utf8')).toBeLessThan(1000 * 4)
   })
 
   it('tells a request Codex refuses apart from one it never answered', () => {

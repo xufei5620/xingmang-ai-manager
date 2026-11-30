@@ -147,9 +147,10 @@ export class CodexAppServerClient {
     const result = await this.request('initialize', {
       clientInfo: { name: 'xingmang_remote', title: '星芒手机遥控', version: this.options.clientVersion },
       capabilities: {
-        // 接着电脑上已有的对话时，遥控的规矩只能靠试验方法 thread/settings/update 的 collaborationMode 写进去（Codex 0.169
-        // 实测，resume 带 developerInstructions 不生效）。开了只是让 Codex 认试验字段、多发几样字段，遥控只在接已有对话时
-        // 用那一个，用完再接一次核过 Codex 真套上了（codex-remote-service 的 applyRemoteRules），别的照旧。
+        // 接着电脑上已有的对话时，遥控的规矩只能靠试验字段写进去（Codex 0.169 实测，resume 带 developerInstructions 不生效）：
+        // thread/settings/update 的 collaborationMode 写一次、再接一次核过 Codex 认它（codex-remote-service 的 applyRemoteRules），
+        // 之后每句 turn/start 的 additionalContext 带上规矩（buildRemoteRulesContext，GPT-6 系列上只有这一路送得到模型）。
+        // 开了只是让 Codex 认试验字段、多发几样字段，遥控只在接已有对话时用这两个，别的照旧。
         experimentalApi: true,
         requestAttestation: false,
         optOutNotificationMethods: [...appServerOptOutNotifications],
