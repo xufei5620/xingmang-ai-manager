@@ -378,14 +378,15 @@ Key 走的型号菜单）不用抬。
 
 | 工具 | `recommended` | `blocked` | 依据 |
 |---|---|---|---|
-| Claude Code | `2.1.330`（2026-11-23） | `[2.1.265, 2.1.268)`、`[2.1.275, 2.1.277)`、`[2.1.304, 2.1.305)` | 上游 changelog 三条网关回归；抬到 2.1.281、2.1.289、2.1.291、2.1.296、2.1.302、2.1.310、2.1.319、2.1.326、2.1.330 的依据见下文（2.1.303、2.1.316 那两次核过、没合，分别并进 2.1.310、2.1.319） |
-| Codex CLI | `0.171.0`（2026-11-23） | `[0.155.0, 0.155.1)` | 上游 release note 与 PR #46467（见上一节）；抬到 0.156.1、0.160.0、0.160.1、0.162.1、0.164.0、0.167.0、0.169.0、0.171.0 的依据见下文（0.163.0、0.166.0 核过、没合） |
+| Claude Code | `2.1.332`（2026-11-30） | `[2.1.265, 2.1.268)`、`[2.1.275, 2.1.277)`、`[2.1.304, 2.1.305)` | 上游 changelog 三条网关回归；抬到 2.1.281、2.1.289、2.1.291、2.1.296、2.1.302、2.1.310、2.1.319、2.1.326、2.1.330、2.1.332 的依据见下文（2.1.303、2.1.316 那两次核过、没合，分别并进 2.1.310、2.1.319） |
+| Codex CLI | `0.172.0`（2026-11-30） | `[0.155.0, 0.155.1)` | 上游 release note 与 PR #46467（见上一节）；抬到 0.156.1、0.160.0、0.160.1、0.162.1、0.164.0、0.167.0、0.169.0、0.171.0、0.172.0 的依据见下文（0.163.0、0.166.0 核过、没合） |
 | Gemini CLI | `0.62.0`（2026-10-05） | 无 | 当前 npm `latest`；抬到 0.61.0、0.62.0 的依据见下文。**2026-10-14 下线**：星芒不再装、不再显示它，这一条留着只因为名单要覆盖全部 `ProviderId`（`catalog.ts` 的退役名单），不再抬 |
 | Grok CLI | `1.0.92`（2026-11-23） | 无 | 当前 npm `latest` 且是 xAI stable；本地假接口核过接当前账号的四项配置（1.0.44、1.0.46、1.0.52、1.0.62、1.0.70、1.0.77、1.0.92 各一遍，见下文；1.0.62 核过、没合） |
 
 仓库 secret `XINGMANG_CLI_PATROL_KEY` 2026-11-09 配上了。那天真跑的结果：Codex 0.167.0、Claude Code 2.1.319 都在 `solov` 上通过，当时这两条的 `verifiedSites` 是 `['solov']`；Grok、Gemini 两条还是空数组。
 - 2026-11-17 抬到 Claude Code 2.1.326、Codex 0.169.0：`cli-relay-probe` 在 `solov` 上两家都通过（Claude 用 `XINGMANG_CLI_PATROL_KEY_CLAUDE`），`verifiedSites` 照旧是 `['solov']`；`solov-api` 照旧不测。
 - 2026-11-23 抬到 Claude Code 2.1.330、Codex 0.171.0、Grok 1.0.92：`cli-relay-probe` 在 `solov` 上 Claude、Codex 都通过，这两条的 `verifiedSites` 是 `['solov']`；Grok 不在探测范围里，照旧空数组；`solov-api` 照旧不测。同一次的「中转收不收结构化输出」报了「没测出」：2.1.326 之后的版本调试日志不再写钩子回答的原文（2.1.330 上核过，只写「Hooks: Prompt hook condition was met」这类判定），探测脚本认的那一行没了，这次 PR 一起让它也认判定那几行。
+- 2026-11-30 抬到 Claude Code 2.1.332、Codex 0.172.0：等 `cli-relay-probe` 在 `solov` 上跑完再填 `verifiedSites`；Grok 这周没动；`solov-api` 照旧不测。
 - Claude Code 第一次用共用那把 Key（GPT 分组），中转答「分组 GPT 下模型 claude-opus-5-5 无可用渠道」；换成 Claude 分组的 `XINGMANG_CLI_PATROL_KEY_CLAUDE` 后通过。
 - `solov-api` 上两家都是 401（Codex 看到的是 `INVALID_API_KEY`）。那是历史账号站 `api.solov.cc`，星芒账号签的 Key 在那边本来就认不了。yoyo 同日定「历史站不测」：探测跳过它（`scripts/probe-cli-relay.cjs` 的 `UNPROBED_SITES`），summary 里写明「未在中转实测」。
 - Grok 不在探测范围里。
@@ -700,6 +701,28 @@ npm `latest` 是 2.1.330；2.1.327～2.1.330 逐条读过（`CHANGELOG.md`）。
 tmux 里开交互模式看第一屏：两版一样，都是早就有的那道「Make auto mode your default permission mode?」，没有新弹窗或英文提醒。
 中转实测：2026-11-23 `cli-relay-probe` 在 `solov` 上真跑通过，`solov-api` 照 11-09 的决定不测。
 
+**2.1.330 → 2.1.332（2026-11-30 每周巡检）：没有网关回归，代理把响应弄坏或限请求大小时更好过了。**
+npm `latest` 是 2.1.332；2.1.331、2.1.332 逐条读过（`CHANGELOG.md`）。和接中转有关的：
+
+- 2.1.332：*Improved the error when a proxy or gateway cuts or damages a compressed response: a turn now ends in plain words
+  instead of raw "ZlibError fetching" text*。2.1.331 同时加了 `CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION`，要求不压缩的回答。我们不写它；
+  哪天客户那边常见这类中断，再考虑写进配置。
+- 2.1.332：长对话在限请求大小的代理或网关后面，每句话和 `/compact` 都报 413 的情况能恢复了。
+- 2.1.332：`--model default` 和菜单里的 Default 在该型号不可用时退到旧一档型号，不再直接报错。我们写的是具体型号，碰不到。
+- 2.1.332：`--fallback-model` 写家族名（如 `sonnet`）而 `availableModels` 只放行旧版时不再丢掉它。我们写的是具体型号的数组。
+- Bedrock / Agent Platform / Foundry 的别名与默认型号改动、Claude Desktop 的 Code 标签页忽略不以 `claude` 开头的型号，都不涉及命令行。
+- 2.1.332 新加 `PreSkillShellCommand` 钩子事件（2.1.331 及更早的版本读到它会在启动时弹框）。我们不写这个钩子。
+
+没碰我们写的配置：`permissions`、`skipWebFetchPreflight`、`effortLevel`、`statusLine`、`DISABLE_AUTOUPDATER`、`fallbackModel`、
+`ANTHROPIC_DEFAULT_MODEL`、`modelPicker` 都没有相关条目。`install.cjs` 与 2.1.330 逐字相同，包里的文件也一样。
+
+沙箱（做法同上，2.1.330 一起重跑当对照，逐项相同；跑 CLI 时用 `env -i` 起一个干净的环境，免得云端容器自己的 `ANTHROPIC_BASE_URL`
+盖过 `settings.json`）：`claude -p "hi"` 拿到回复、只带 `Authorization`，请求体字段与 beta 头一样；
+假接口对工具搜索一律回 400 时被拒三次、第四次不带它拿到回复，退出码 0；`--model haiku` 仍发 `claude-haiku-5-5`；
+`claude-fable-5-1` 原样发出；`/context` 是 `1m`；主型号回 503 时换到备用的 Sonnet 5.5。
+tmux 里开交互模式（`timeout` 要加 `--foreground`，不然 CLI 读不到终端、整屏空白）：两版的信任文件夹提示、进去后的主界面、答一句之后的画面逐字相同。
+中转实测：等 `cli-relay-probe` 跑完补上。
+
 **Codex 0.155.1 → 0.156.1（2026-09-23）：为了 GPT-6 Sol / Luna。** OpenAI 9 月 22 日发布
 `gpt-6-sol` 与 `gpt-6-luna`。Codex 按自带的模型目录（`codex-rs/models-manager/models.json`）决定
 每个模型用哪套系统提示词、哪些工具、支持哪些推理档位，`/model` 菜单也只列这份目录；这两个模型
@@ -973,6 +996,33 @@ Grok：没有可读的变更记录。npm 上 1.0.78～1.0.93 都发了（1.0.93 
 中转实测：Codex 0.171.0 2026-11-23 `cli-relay-probe` 在 `solov` 上用默认型号真跑通过，`solov-api` 照 11-09 的决定不测。没做的：Grok 没有中转上的真实请求；Grok 1.0.92 的 Windows 包在沙箱里
 核不了（`x.ai` 被代理拦），Windows 版挑哪个 shell 也没重读二进制字符串。
 
+**Codex 0.171.0 → 0.172.0（2026-11-30 每周巡检）。** Grok 这周 npm `latest` 与 xAI stable 都还是 1.0.92，不动（`alpha` 是 1.0.94）。
+
+npm 上 0.171.0 之后只有 0.172.0，没有 0.171.x 补丁。release note 照旧从 tag 指向的发布提交里读（`3d86e43b075adeba2193ec5c22ac92f55afd82e6`）：
+
+- 可选的 stdio MCP 服务默认用到时才启动（#62366）；可以按工具单独指定审批人（#62360）；app-server 支持 Bedrock Runtime（#62222）。
+- `codex exec resume` 恢复原来的沙箱设置（#62194）；服务商的报错一到就报出来，并写明是哪一级的额度用完（#62329、#62356）；远程会话的路径保持。
+- Code Mode 改走 gRPC；配置里给凭据权限表留了位置（#62358）。
+
+都没有改自定义 `model_providers` 的 `base_url` / `wire_api` / `requires_openai_auth` / `auth.json` 的读法。
+
+随包型号名单：`rust-v0.172.0` 的 `models.json` 与 `rust-v0.171.0` 逐字相同（sha256 `d50b6749…3068` 不变），`LICENSE`、`NOTICE` 也一样，
+只换 tag 与提交号。`openai_models.rs` 只加了可选的 `daybreak_availability`（缺省 `Default`），必填字段与枚举不变。
+
+沙箱（做法同上，0.171.0 一起重跑当对照，只测 HTTP 一路）：两版 `codex debug models` 都列出 14 个型号，输出逐字相同；`codex exec` 与
+`codex --no-daemon exec` 用 `gpt-6.1-sol`、`gpt-6.2-sol` 都拿到回复，假接口只收到一次 `POST /v1/responses`（带 `Authorization`，
+请求字段两版一样）；手机遥控那一路（`app-server`）的 `initialize` → `config/read` → `thread/start` → `turn/start` 两版都走到
+`turn/completed`，收到的通知也一样。tmux 里开交互模式看第一屏：两版逐字相同。
+
+「接对话」那条规矩照「谁来跑：每周巡检」的做法在两版上跑过：`thread/settings/update` 两版都收，再接一次答回来的
+`developer_instructions` 一字不差，客户端的核对两版都会放行。但这次多看了一眼下一句真发出去的请求，**两版都一样地**只在 `gpt-5.5`
+上带着这段规矩；`gpt-6.2-sol`、`gpt-6.1-sol` 下一句的请求里没有它（随包名单里 GPT-6 系列都是 `multi_agent_version = "v2"`，
+`gpt-5.5` 没有这一项，推测跟这个有关）。新开的对话走 `thread/start` 的 `developerInstructions`，GPT-6 系列上照样带着。
+所以这不是 0.172.0 带来的，不挡这次抬版本；客户端「接上就核」只核得到 Codex 答回来的设置，核不到模型有没有收到，另开线程处理。
+11-23 那次写的「下一句发给模型的请求里也带着它」应当是在没有 `multi_agent_version` 的型号上跑的。
+
+中转实测：等 `cli-relay-probe` 跑完补上。没做的：Grok 这周没动，不测。
+
 **Gemini CLI 0.60.0 → 0.61.0（2026-09-24）：型号不再被偷换，但换了一种偷换。** 0.60.0 → 0.61.0
 上游只有 8 个提交，和中转有关的是两条：
 
@@ -1035,7 +1085,7 @@ bundle：`DEFAULT_MODEL_CONFIGS` 整个对象逐字相同，出网前改名的 `
 - **它不做什么**：不自己合并。抬版本的 PR 一律留给人复核——中转实测没跑过、或者跑红了，都不许合。
 - **抬 Codex 推荐版本时顺手换随包型号名单**（`bundled-catalog/codex-models/models.json`，步骤见同目录 README）：桌面端菜单靠它列出中转开着的新 GPT 型号，名单停在旧 tag 上，新型号就进不了菜单。
 - **抬任一家推荐版本前看一眼按编号续接的参数还在**（0.2.25 起记录页每条都能「继续对话」）：`codex resume <UUID>`、`claude --resume <UUID>`、`grok --resume <UUID>`，`--help` 里各有一行（2026-11-25 在 Codex 0.171.0、Claude Code 2.1.330、Grok CLI 1.0.92 上核过）。参数由 `tool-installation.ts` 的 `cliResumeArgv` 写死，编号只放 UUID；哪家改了名字，记录页的「继续对话」就打不开那一家，先改这里再抬。
-- **抬 Codex 推荐版本前在沙箱里重核手机遥控的「接对话」**：接着电脑上已有的对话时，遥控的规矩（不发密钥和密码、回复简洁、别出这个文件夹）靠 Codex 的试验字段 `collaborationMode` 写进去。客户端不按版本号放行，每次接上都当场核一遍（`codex-remote-service.ts` 的 `applyRemoteRules`）：核不上就对手机和电脑页说「当前 Codex 版本暂不支持继续已有对话」，不会悄悄没了规矩，但客户也就用不上这个功能了。所以抬之前先照它的做法跑一遍，免得推荐版一抬这个功能就关了：起新版的 `codex app-server --listen stdio://`（`initialize` 带 `experimentalApi: true`，模型指本机假接口），开一段对话聊一句；换一个进程 `thread/resume` 它，发 `thread/settings/update` 带 `collaborationMode.settings.developer_instructions`；再 `thread/resume` 一次，答回来的 `collaborationMode.settings.developer_instructions` 应当一字不差；再发一句，假接口收到的请求里应当有这段话（developer 消息）。哪一步对不上就先别抬，在 PR 里写清楚变了什么。2026-11-23 在 0.169.0 和 0.171.0 上照这个跑过，两版结果一样（换型号后规矩也还在，重开进程再接也还在）；把 `collaborationMode` 写错名字时 Codex 照样回成功，再接答回来的就没有这段话，客户端就是靠这一点认出来的。
+- **抬 Codex 推荐版本前在沙箱里重核手机遥控的「接对话」**：接着电脑上已有的对话时，遥控的规矩（不发密钥和密码、回复简洁、别出这个文件夹）靠 Codex 的试验字段 `collaborationMode` 写进去。客户端不按版本号放行，每次接上都当场核一遍（`codex-remote-service.ts` 的 `applyRemoteRules`）：核不上就对手机和电脑页说「当前 Codex 版本暂不支持继续已有对话」，不会悄悄没了规矩，但客户也就用不上这个功能了。所以抬之前先照它的做法跑一遍，免得推荐版一抬这个功能就关了：起新版的 `codex app-server --listen stdio://`（`initialize` 带 `experimentalApi: true`，模型指本机假接口），开一段对话聊一句；换一个进程 `thread/resume` 它，发 `thread/settings/update` 带 `collaborationMode.settings.developer_instructions`；再 `thread/resume` 一次，答回来的 `collaborationMode.settings.developer_instructions` 应当一字不差；再发一句，假接口收到的请求里应当有这段话（developer 消息）。哪一步对不上就先别抬，在 PR 里写清楚变了什么。2026-11-23 在 0.169.0 和 0.171.0 上照这个跑过，两版结果一样（换型号后规矩也还在，重开进程再接也还在）；2026-11-30 在 0.171.0 和 0.172.0 上重跑，前几步两版都对得上，但最后一步只有 `gpt-5.5` 的请求里带着这段，GPT-6 系列两版都不带（见「Codex 0.171.0 → 0.172.0」一节），跑这一步要换着型号各看一次；把 `collaborationMode` 写错名字时 Codex 照样回成功，再接答回来的就没有这段话，客户端就是靠这一点认出来的。
 
 npm 上的 `stable` 这个 dist-tag **不能用作判断依据**：它曾经指向 `2.1.267`，而那个版本正落在名单里 2.1.265–2.1.268 那条不兼容区间内。只看 `latest`。
 
