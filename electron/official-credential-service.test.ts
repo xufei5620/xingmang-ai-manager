@@ -1,9 +1,11 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import * as TOML from '@iarna/toml'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
 import { providerBaseUrls } from './catalog'
+import { codexImagegenSkillPath } from './codex-builtin-imagegen'
 import { saveProviderConfig } from './config-files'
 import { createOfficialCredentialService, relayModelBeforeOfficialSwitch } from './official-credential-service'
 import { createRelayEndpointRoutingSnapshot, relayProviderBaseUrls, relaySiteEndpointChoices, relaySites } from './relay-sites'
@@ -104,6 +106,23 @@ describe('official credential service', () => {
     await store.write(withoutMemo)
     expect(store.read()).not.toHaveProperty('relayModelsBeforeOfficial')
     expect(service.relayModelBeforeOfficial('codex')).toBe('gpt-5.4-mini')
+  })
+
+  it('turns Codex\'s own imagegen off on the account and lets it back on with the official account', async () => {
+    const { roots, service } = createService()
+    saveProviderConfig('codex', 'sk-relay', 'gpt-5.5', 'merge', roots, {}, providerBaseUrls)
+    const configPath = path.join(roots.codexHome, 'config.toml')
+    const imagegenPath = codexImagegenSkillPath(roots.codexHome)
+    function imagegenOff(): boolean {
+      const parsed = TOML.parse(fs.readFileSync(configPath, 'utf8')) as { skills?: { config?: Array<{ path?: string, enabled?: boolean }> } }
+      return (parsed.skills?.config ?? []).some((entry) => entry.path === imagegenPath && entry.enabled === false)
+    }
+
+    await service.applyXingmangAiSkillForCodexAccount(false)
+    expect(imagegenOff()).toBe(true)
+
+    await service.switchToOfficialAccount('codex')
+    expect(imagegenOff()).toBe(false)
   })
 
   it('still finishes the official switch when the model cannot be remembered', async () => {

@@ -22,6 +22,7 @@ import { relayProviderBaseUrlMatches, type RelaySite } from './relay-sites'
 import type { ConfigSavePayload } from './system-service'
 import type { ServiceContext } from './system-service-context'
 import type { ToolConfigOwnership } from './tool-config-ownership'
+import { syncCodexImagegenForAccount } from './codex-builtin-imagegen'
 import { adoptRestoredXingmangAiSkillOff, syncXingmangAiSkillCodexAvailability } from './xingmang-ai-skill'
 
 /**
@@ -316,6 +317,12 @@ export function createOfficialCredentialService(context: ServiceContext) {
     } catch {
       // Account switch already committed. Skill toggle is best-effort so a
       // locked or unreadable config.toml cannot roll back the user's choice.
+    }
+    try {
+      // 切到当前账号时关掉 Codex 自带的 imagegen；切到官方账号时切换那一步已经把它打开了。
+      await syncCodexImagegenForAccount({ codexHome: providerRoots.codexHome, officialCodex: official })
+    } catch {
+      // Same as above: best-effort after a committed switch.
     }
   }
 
