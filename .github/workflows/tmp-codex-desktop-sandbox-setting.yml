@@ -15,7 +15,7 @@ jobs:
     steps:
       - name: Download official Windows package
         run: |
-          set -euo pipefail
+          set -eu
           mkdir -p /tmp/probe && cd /tmp/probe
           curl -fsSL --max-time 60 https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json -o manifest.json || true
           head -c 1500 manifest.json || true; echo
@@ -35,7 +35,7 @@ jobs:
 
       - name: Search settings page sandbox logic
         run: |
-          set -euo pipefail
+          set -eu
           cd /tmp/probe
           cat > search.py <<'PY'
           import os, re, sys, json
