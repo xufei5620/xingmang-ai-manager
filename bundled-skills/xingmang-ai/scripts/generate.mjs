@@ -152,6 +152,56 @@ export function isModelUnavailable(status, code, message) {
   return status === 404 || MODEL_UNAVAILABLE_CODES.has(code) || MODEL_UNAVAILABLE_PATTERN.test(typeof message === 'string' ? message : '')
 }
 
+// 图片服务报错时给 AI 和客户的那句话（优化需求 D4）。以前把上游的话原样交出去，客户看到过整段写给 AI 的英文、
+// `No available compatible accounts` 这样的内部说法。型号用不了、内容审核不通过各有固定说法；中文原话保留（去掉
+// 末尾的请求编号）；没有中文的不交给 AI 转述，按是哪一类换成固定的一句。与画图工具一致，测试钉住。
+const MODERATION_PATTERN = /moderation|content[_ ]policy|content[_ ]filter|safety system|safety_violations|sensitive_words|审核|违规|敏感词|安全策略/i
+const HAS_CHINESE_PATTERN = /[\u4e00-\u9fff]/
+const REQUEST_ID_SUFFIX_PATTERN = /\s*[（(]\s*request id[:：][^)）]*[)）]\s*$/i
+const ALREADY_ADVISES_PATTERN = /修改|调整|更换|换一/
+const PROMPT_TOO_LONG_PATTERN = /prompt.{0,40}too long|too long.{0,40}prompt|maximum.{0,20}(?:length|characters)/i
+const TIMEOUT_MESSAGE = '已等待 5 分钟仍未完成。本次可能已扣费，请先在管理工具的用量记录中确认，再决定是否重新生成。'
+
+export function isModerationRefusal(code, message) {
+  return MODERATION_PATTERN.test(`${code} ${typeof message === 'string' ? message : ''}`)
+}
+
+export function describeUpstreamFailure(status, code, message, model, family) {
+  const said = redactUpstream(message).replace(REQUEST_ID_SUFFIX_PATTERN, '').trim()
+  const chinese = HAS_CHINESE_PATTERN.test(said)
+  if (isModelUnavailable(status, code, message)) {
+    return family === 'openai' ? `${model} 目前无法使用，请稍后再试。` : `${model} 目前无法使用，可以换回默认的 GPT 图片模型再试一次。`
+  }
+  if (isModerationRefusal(code, message)) {
+    if (!chinese) return '内容审核未通过，可修改描述后重试。'
+    // 原话已经说了怎么办的，不再补一句。
+    return ALREADY_ADVISES_PATTERN.test(said) ? said : `${said.replace(/[。.！!\s]+$/, '')}。可修改描述后重试。`
+  }
+  if (chinese) return said
+  if (PROMPT_TOO_LONG_PATTERN.test(said)) return '描述过长，请缩短后重试。'
+  if (status === 429) return '请求过于频繁，请稍后再试。'
+  if (status === 401 || status === 403) return '当前账号的密钥未被接受，请打开管理工具重新登录当前账号后重试。'
+  // 4xx 是这次请求本身没被接受，原样再发一次结果一样。
+  if (status >= 400 && status < 500) return '图片服务未接受本次请求，图片未生成。请调整描述或参数后重试。'
+  return '本次未能生成图片，可以再试一次。'
+}
+
+// 换过别的型号也都用不了时，说清原来要用的是哪个、换过哪些，不只报最后试的那一个。与画图工具一致，测试钉住。
+export function allModelsUnavailableMessage(requested, tried) {
+  const others = tried.filter((model) => model !== requested)
+  return `${requested} 目前无法使用，改用 ${others.join('、')} 后仍未成功。请稍后再试。`
+}
+
+// Nano Banana 没出图时：它自己说了话就照转（那是模型回给用户的话，不是报错）；只给了一个结束原因的，
+// 审核类的说审核没过，别的不把 SAFETY、OTHER 这样的代号交给客户。与画图工具一致，测试钉住。
+const GEMINI_BLOCKED_REASON_PATTERN = /SAFETY|PROHIBITED|BLOCKLIST|RECITATION|SPII/i
+
+export function geminiNoImageMessage(said, reason) {
+  if (said) return redactUpstream(`图片服务没有返回图片：${said}`)
+  if (GEMINI_BLOCKED_REASON_PATTERN.test(typeof reason === 'string' ? reason : '')) return '内容审核未通过，可修改描述后重试。'
+  return '图片服务没有返回图片，可以再试一次。'
+}
+
 // 请求一个字节都没发出去就失败了：这条命令连不上网络。AI 在命令沙箱里跑脚本时多半是这种情况，以前只打一句
 // 「fetch failed」，AI 看不出原因，接着换各种办法试上几分钟。
 class NetworkError extends GenerateError {
@@ -693,7 +743,7 @@ function redactUpstream(text) {
 async function readResponseLimited(response) {
   if (!response.body) {
     const buffer = Buffer.from(await response.arrayBuffer())
-    if (buffer.length > MAX_RESPONSE_BYTES) fail('上游响应过大')
+    if (buffer.length > MAX_RESPONSE_BYTES) fail('图片服务响应过大')
     return buffer
   }
   const chunks = []
@@ -705,7 +755,7 @@ async function readResponseLimited(response) {
     total += value.byteLength
     if (total > MAX_RESPONSE_BYTES) {
       await reader.cancel().catch(() => undefined)
-      fail('上游响应过大')
+      fail('图片服务响应过大')
     }
     chunks.push(Buffer.from(value))
   }
@@ -726,7 +776,7 @@ async function send(url, init, timeoutMessage, helper = null) {
     const response = await (upload ? upload.run(request) : request())
     if (response.status >= 300 && response.status < 400) {
       await response.body?.cancel().catch(() => undefined)
-      throw new GenerateError('上游返回了重定向，已拒绝')
+      throw new GenerateError('图片服务返回了重定向，已拒绝')
     }
     return { status: response.status, ok: response.ok, bytes: await readResponseLimited(response) }
   } catch (error) {
@@ -744,15 +794,15 @@ async function send(url, init, timeoutMessage, helper = null) {
 function parseJsonObject(bytes) {
   try {
     const parsed = JSON.parse(bytes.toString('utf8'))
-    if (!parsed || typeof parsed !== 'object') throw new GenerateError('上游返回了无法解析的 JSON')
+    if (!parsed || typeof parsed !== 'object') throw new GenerateError('图片服务没有返回有效图片')
     return parsed
   } catch (error) {
     if (error instanceof GenerateError) throw error
-    throw new GenerateError('上游返回了无法解析的 JSON')
+    throw new GenerateError('图片服务没有返回有效图片')
   }
 }
 
-function upstreamFailure(result) {
+function upstreamFailure(result, context) {
   let payload = null
   try {
     payload = JSON.parse(result.bytes.toString('utf8'))
@@ -772,10 +822,15 @@ function upstreamFailure(result) {
   if (typeof message !== 'string' || isUnexplainedUpstreamMessage(message)) {
     return new GenerateError(`图片服务没说原因（HTTP ${result.status}）`, switchKey, modelUnavailable, true)
   }
-  return new GenerateError(redactUpstream(message), switchKey, modelUnavailable)
+  // 内容审核不通过，换 Key 结果一样，还多发一次请求。
+  return new GenerateError(
+    describeUpstreamFailure(result.status, code, message, context.model, context.family),
+    switchKey && !isModerationRefusal(code, message),
+    modelUnavailable,
+  )
 }
 
-function extractImagePayload(payload) {
+function extractImagePayload(payload, context) {
   const first = Array.isArray(payload.data) ? payload.data[0] : null
   if (first && typeof first.b64_json === 'string' && first.b64_json) {
     return { kind: 'b64', value: first.b64_json }
@@ -784,10 +839,11 @@ function extractImagePayload(payload) {
     return { kind: 'url', value: first.url }
   }
 
-  const message = typeof payload.error === 'string'
-    ? payload.error
-    : payload.error?.message || payload.message || '上游没有返回图片'
-  throw new GenerateError(redactUpstream(message))
+  // 回了 200 却没有图：带着原因的按报错那一套换成一句话，没带的说一句固定的。
+  const message = typeof payload.error === 'string' ? payload.error : payload.error?.message || payload.message
+  if (typeof message !== 'string' || isUnexplainedUpstreamMessage(message)) throw new GenerateError('图片服务没有返回图片，可以再试一次。')
+  const rawCode = payload.error?.code ?? payload.code
+  throw new GenerateError(describeUpstreamFailure(200, typeof rawCode === 'string' ? rawCode : '', message, context.model, context.family))
 }
 
 // Gemini 原生接口把图放在 candidates[].content.parts[].inlineData 里；没图时把它说的那句话交回去。
@@ -799,7 +855,7 @@ function extractGeminiImage(payload) {
   }
   const said = (Array.isArray(parts) ? parts : []).map((part) => part?.text).filter((text) => typeof text === 'string').join(' ')
   const reason = payload.promptFeedback?.blockReason || payload.candidates?.[0]?.finishReason
-  throw new GenerateError(redactUpstream(`没有返回图片${said ? `：${said}` : reason ? `（${reason}）` : ''}`))
+  throw new GenerateError(geminiNoImageMessage(said, reason))
 }
 
 async function downloadImage(url) {
@@ -873,33 +929,33 @@ function multipart(fields, images) {
   return form
 }
 
-async function requestOpenAiStyle(origin, apiKey, fields, images, helper = null) {
+async function requestOpenAiStyle(origin, apiKey, fields, images, context, helper = null) {
   const result = images.length
     ? await send(`${origin}/v1/images/edits`, {
       method: 'POST',
       redirect: 'manual',
       headers: { Authorization: `Bearer ${apiKey}` },
       body: multipart(fields, images),
-    }, '请求超时（300 秒）', helper)
+    }, TIMEOUT_MESSAGE, helper)
     : await send(`${origin}/v1/images/generations`, {
       method: 'POST',
       redirect: 'manual',
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify(fields),
-    }, '请求超时（300 秒）')
-  if (!result.ok) throw upstreamFailure(result)
-  const payload = extractImagePayload(parseJsonObject(result.bytes))
+    }, TIMEOUT_MESSAGE)
+  if (!result.ok) throw upstreamFailure(result, context)
+  const payload = extractImagePayload(parseJsonObject(result.bytes), context)
   return payload.kind === 'b64' ? decodeImage(payload.value) : downloadImage(payload.value)
 }
 
-async function requestGemini(origin, apiKey, model, body, helper = null) {
+async function requestGemini(origin, apiKey, model, body, context, helper = null) {
   const result = await send(`${origin}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST',
     redirect: 'manual',
     headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  }, '请求超时（300 秒）', helper)
-  if (!result.ok) throw upstreamFailure(result)
+  }, TIMEOUT_MESSAGE, helper)
+  if (!result.ok) throw upstreamFailure(result, context)
   return decodeImage(extractGeminiImage(parseJsonObject(result.bytes)))
 }
 
@@ -960,16 +1016,19 @@ async function main() {
   if (limitProblem) fail(limitProblem)
 
   async function generateWithKey(model, apiKey) {
-    if (family === 'gemini') return requestGemini(origin, apiKey, model, buildGeminiBody(options, size, images), helper)
+    const context = { model, family }
+    if (family === 'gemini') return requestGemini(origin, apiKey, model, buildGeminiBody(options, size, images), context, helper)
     const fields = family === 'grok' ? buildGrokFields(options, model) : buildOpenAiFields(options, model, size)
-    return requestOpenAiStyle(origin, apiKey, fields, images, helper)
+    return requestOpenAiStyle(origin, apiKey, fields, images, context, helper)
   }
 
   let bytes
   let usedModel
   let lastError
   let lastModel
+  const tried = []
   for (const model of models) {
+    tried.push(model)
     for (let index = 0; index < keys.length; index += 1) {
       try {
         bytes = await generateWithKey(model, keys[index].apiKey)
@@ -984,6 +1043,9 @@ async function main() {
       }
     }
     if (bytes || !(lastError instanceof GenerateError) || !lastError.modelUnavailable) break
+  }
+  if (!bytes && lastError instanceof GenerateError && lastError.modelUnavailable && tried.length > 1) {
+    fail(allModelsUnavailableMessage(requested, tried))
   }
   if (!bytes && lastError instanceof GenerateError && lastError.unexplained) {
     fail(unexplainedFailureMessage(lastModel, family, images.length > 0))
