@@ -3,6 +3,7 @@ import path from 'node:path'
 import {
   antigravityGatewayVariableNames,
   assertCompleteAntigravityEnvironment,
+  type AntigravityEnvironmentClearOutcome,
   type AntigravityEnvironmentValues,
   type AntigravityEnvironmentWriteOutcome,
   type AntigravityGatewayEnvironment,
@@ -19,8 +20,10 @@ import {
 import { managedProductRoot } from './managed-cli-paths'
 import {
   appendSafeUtf8File,
+  assertSafeDataFile,
   ensureSafeDataDirectory,
   readSafeUtf8File,
+  removeSafeDataFile,
   writeAtomicSafeUtf8File,
 } from './safe-local-data'
 import { quotePosixArgument } from './terminal-launcher-files'
@@ -312,4 +315,30 @@ export async function readMacosAntigravityEnvironment(
   const directory = settingsDirectory(resolveHomeDirectory(options))
   const content = await readSafeUtf8File(path.posix.join(directory, posixSettingsFileName), 'Antigravity 的设置', maximumSettingsBytes)
   return content === null ? {} : parseAntigravityPosixSettingsFile(content)
+}
+
+/**
+ * Removes both settings files, for a user who went back to their own Google
+ * account. The block in the login shell's startup file stays where it is: it
+ * still puts agy on PATH, and it reads the settings file only when it is there
+ * (buildAntigravityShellProfileBlock), so a new terminal simply gets no gateway
+ * settings and agy asks for a Google sign-in again. Nothing in the user's own
+ * files is rewritten. Each file goes through safe-local-data (I8): one that is a
+ * link or has another name is refused, not followed. Answers removed when
+ * either file was there.
+ */
+export async function clearMacosAntigravityEnvironment(
+  options: Pick<MacosAntigravityEnvironmentOptions, 'platform' | 'homeDirectory'> = {},
+): Promise<AntigravityEnvironmentClearOutcome> {
+  assertMacos(options.platform ?? process.platform)
+  const directory = settingsDirectory(resolveHomeDirectory(options))
+  const label = 'Antigravity 的设置'
+  let removed = false
+  for (const name of [posixSettingsFileName, fishSettingsFileName]) {
+    const filePath = path.posix.join(directory, name)
+    if (!assertSafeDataFile(filePath, label)) continue
+    await removeSafeDataFile(filePath, label)
+    removed = true
+  }
+  return removed ? 'removed' : 'unchanged'
 }

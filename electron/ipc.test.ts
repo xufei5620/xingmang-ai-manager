@@ -75,7 +75,7 @@ import { parseRunningToolsProviders } from './ipc/parsers/tools'
 import { videoStudioMusicName } from './ipc/handlers/ai-video'
 import { createRemoteFeatureGate } from './remote-feature-gate'
 import type { AntigravityKeyResolver, AntigravityService } from './antigravity-service'
-import { parseAntigravityTarget } from './ipc/handlers/antigravity'
+import { parseAntigravitySourceTarget, parseAntigravityTarget } from './ipc/handlers/antigravity'
 
 // cli:launch、settings:save 只收这台电脑认得的完整路径。用例沿用 Windows 的写法；在 Windows 上原样不动，照样按
 // Windows 的规矩验，在别的平台上换成 / 开头的同一个路径，不然那里会被当成相对路径拒掉。
@@ -10784,6 +10784,8 @@ describe('IPC channel log and account policies', () => {
       'antigravity:inspect',
       'antigravity:open-cli',
       'antigravity:open-desktop',
+      // 改用当前账号要按当前账号签密钥、写设置。
+      'antigravity:switch-source',
       // 「添加到画布」：图片和项目都按当前账号认，抄进的是当前账号的项目。
       'canvas:add-project-image',
       // 「新建画布」：建在当前账号名下。
@@ -11117,6 +11119,7 @@ describe('Antigravity channels', () => {
       inspect: vi.fn(async () => ({ supported: true, cliInstalled: false, desktopInstalled: true, configured: false })),
       install: vi.fn(async () => ({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })),
       configure: vi.fn(async () => ({ supported: true, cliInstalled: true, desktopInstalled: false, configured: true })),
+      switchSource: vi.fn(async () => ({ status: { supported: true, cliInstalled: true, desktopInstalled: true, configured: false, official: true as const }, message: '已切回官方账号。' })),
       openDesktop: vi.fn(async () => ({ opened: true })),
       openCli: vi.fn(async () => undefined),
       bindFollowKey: vi.fn(),
@@ -11146,7 +11149,7 @@ describe('Antigravity channels', () => {
     expect(antigravity.install).not.toHaveBeenCalled()
   })
 
-  it.each(['antigravity:inspect', 'antigravity:install', 'antigravity:open-desktop', 'antigravity:open-cli'])('rejects an untrusted sender for %s', (channel) => {
+  it.each(['antigravity:inspect', 'antigravity:install', 'antigravity:open-desktop', 'antigravity:open-cli', 'antigravity:switch-source'])('rejects an untrusted sender for %s', (channel) => {
     const { service, antigravity } = withAntigravity()
     register(service)
     expect(() => electronMocks.handlers.get(channel)!(trustedEvent('https://untrusted.example/'), 'cli')).toThrow('已拒绝')
@@ -11154,6 +11157,36 @@ describe('Antigravity channels', () => {
     expect(antigravity.install).not.toHaveBeenCalled()
     expect(antigravity.openDesktop).not.toHaveBeenCalled()
     expect(antigravity.openCli).not.toHaveBeenCalled()
+    expect(antigravity.switchSource).not.toHaveBeenCalled()
+  })
+
+  it('accepts only the two account sources for the switch', () => {
+    expect(parseAntigravitySourceTarget('account')).toBe('account')
+    expect(parseAntigravitySourceTarget('official')).toBe('official')
+    for (const input of [undefined, null, {}, ['official'], 'OFFICIAL', 'manual', 'desktop', 'official --force']) {
+      expect(() => parseAntigravitySourceTarget(input)).toThrow('未知的账号来源')
+    }
+  })
+
+  it('switches back to the official account without a signed-in account, and never signs a key for it', async () => {
+    const { service, antigravity } = withAntigravity()
+    const accountService = accountServiceStub()
+    register(service, undefined, undefined, accountService)
+    await expect(electronMocks.handlers.get('antigravity:switch-source')!(trustedEvent(), 'official')).resolves.toMatchObject({ status: { official: true } })
+    expect(antigravity.switchSource).toHaveBeenCalledWith('official', expect.any(Function))
+    expect(accountService.provisionCliKey).not.toHaveBeenCalled()
+  })
+
+  it('asks for sign-in before switching to the current account, and refuses an unknown source before the service hears of it', async () => {
+    const { service, antigravity } = withAntigravity()
+    const accountService = accountServiceStub()
+    register(service, undefined, undefined, accountService)
+    await expect(async () => electronMocks.handlers.get('antigravity:switch-source')!(trustedEvent(), 'account')).rejects.toThrow('请先登录账号，再改用当前账号')
+    await expect(async () => electronMocks.handlers.get('antigravity:switch-source')!(trustedEvent(), 'manual')).rejects.toThrow('未知的账号来源')
+    expect(antigravity.switchSource).not.toHaveBeenCalled()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 7 } } as never)
+    await electronMocks.handlers.get('antigravity:switch-source')!(trustedEvent(), 'account')
+    expect(antigravity.switchSource).toHaveBeenCalledWith('account', expect.any(Function))
   })
 
   it('says so when the service has no Antigravity cluster', async () => {

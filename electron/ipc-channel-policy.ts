@@ -73,6 +73,8 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'antigravity:install': { label: 'Antigravity 安装', log: 'normal', account: 'none' },
   'antigravity:open-desktop': { label: 'Antigravity 桌面端打开', log: 'normal', account: 'scoped-queued' },
   'antigravity:open-cli': { label: 'Antigravity 命令行打开', log: 'normal', account: 'scoped-queued' },
+  // 同 Claude Desktop 卡上的切换（external-clients:switch-source）：改用当前账号要签密钥，跑完时账号换了就作废。
+  'antigravity:switch-source': { label: 'Antigravity 账号切换', log: 'normal', account: 'scoped' },
   'config:switch-to-official-account': { log: 'normal', account: 'scoped' },
   'config:switch-account-source': { log: 'normal', account: 'scoped' },
   'config:repair-cli-hooks': { log: 'normal', account: 'scoped' },

@@ -17,4 +17,9 @@ describe('system-service Antigravity wiring', () => {
     expect(antigravityLogSource('antigravity.settings.followed')).toBe('config')
     expect(antigravityLogSource('antigravity.settings.follow-failed')).toBe('config')
   })
+
+  it('files switching to the official account and back under settings', () => {
+    expect(antigravityLogSource('antigravity.settings.official')).toBe('config')
+    expect(antigravityLogSource('antigravity.settings.account')).toBe('config')
+  })
 })

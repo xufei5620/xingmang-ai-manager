@@ -2436,6 +2436,47 @@ describe('renderer-v2 home Antigravity cards', () => {
     expect(desktop).toContain('打开时自动使用当前账号')
   })
 
+  it('lets an installed card switch between the current account and the official account once something can handle it', () => {
+    const account = { supported: true, cliInstalled: true, desktopInstalled: true, configured: true }
+    const before = row(render({}, undefined, { antigravity: account }), 'antigravity')
+    expect(before).toContain('v2-source-chip is-static')
+    const markup = render({}, undefined, { antigravity: account, onSwitchAntigravitySource: noop })
+    for (const id of ['antigravityCli', 'antigravity']) {
+      expect(row(markup, id)).toContain('正在使用当前账号，点击切换')
+      expect(row(markup, id)).not.toContain('v2-source-chip is-static')
+    }
+    // 待连接的那张照旧写「待连接」，切换在「…」菜单里。
+    expect(row(render({}, undefined, { antigravity: { ...account, configured: false }, onSwitchAntigravitySource: noop }), 'antigravity')).toContain('待连接')
+  })
+
+  it('shows both cards on the official account with the sign-in line instead of the current-account one', () => {
+    const official = { supported: true, cliInstalled: true, desktopInstalled: true, configured: false, official: true as const }
+    const markup = render({}, undefined, { antigravity: official, onSwitchAntigravitySource: noop })
+    for (const id of ['antigravityCli', 'antigravity']) {
+      const card = row(markup, id)
+      expect(card).toContain('正在使用官方账号，点击切换')
+      expect(card).toContain('打开后使用 Google 账号登录')
+      expect(card).not.toContain('打开时自动使用当前账号')
+      expect(card).not.toContain('待连接')
+      expect(card).toContain('<span>打开</span></button>')
+    }
+    const fixed = row(render({}, undefined, { antigravity: official }), 'antigravity')
+    expect(fixed).toContain('v2-source-chip is-static')
+    expect(fixed).toContain('官方账号')
+  })
+
+  it('holds both cards while one of them is switching, since they share the settings', () => {
+    const label = '正在切回官方账号'
+    const markup = render({ 'switch:antigravityCli': { label, log: [label] } }, undefined, {
+      antigravity: { supported: true, cliInstalled: true, desktopInstalled: true, configured: true }, onSwitchAntigravitySource: noop, onOpenAntigravity: noop,
+    })
+    const cli = row(markup, 'antigravityCli')
+    expect(cli).toContain(label)
+    const desktop = row(markup, 'antigravity')
+    expect(desktop).toMatch(/<button[^>]*disabled=""[^>]*data-testid="tool-antigravity-primary"|<button[^>]*data-testid="tool-antigravity-primary"[^>]*disabled=""/)
+    expect(desktop).toContain('v2-source-chip is-static')
+  })
+
   it('shows the install progress on the card that is installing', () => {
     const label = '正在校验下载文件的完整性…'
     const cli = row(render({ antigravityCli: { label, percent: 42, log: [label] } }, undefined, { antigravity: { supported: true, cliInstalled: false, desktopInstalled: false, configured: false } }), 'antigravityCli')

@@ -44,6 +44,17 @@ describe('home which-account menu', () => {
     expect(words(items).at(-1)).toMatchObject({ disabled: true })
   })
 
+  it('names the Google account on both Antigravity cards, says they share settings and offers no settings window', () => {
+    for (const tool of ['antigravityCli', 'antigravity']) {
+      const items = buildSourceMenuItems({ tool, provider: 'antigravity', account: { checked: false, onSelect: noop }, official: { checked: true, onSelect: noop } })
+      expect(words(items)).toEqual([
+        { label: '当前账号', description: '按用量从当前账号扣费', checked: false, disabled: undefined, testId: `tool-${tool}-source-account` },
+        { label: 'Google 账号', description: '使用您自己的 Google 账号登录', checked: true, disabled: undefined, testId: `tool-${tool}-source-official` },
+        { note: 'Antigravity 与 Antigravity 命令行共用此设置' },
+      ])
+    }
+  })
+
   it('describes a signed-in official account by who it is and falls back to how to sign in', () => {
     const signedIn = buildSourceMenuItems(input({ official: { checked: true, signedIn: 'chatgpt@example.test，Plus', onSelect: noop } }))
     expect(words(signedIn)[1]).toMatchObject({ description: 'chatgpt@example.test，Plus', checked: true })
