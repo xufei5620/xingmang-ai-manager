@@ -48,6 +48,15 @@ function fastRequestLimitSource(limitMs) {
   return shortTimerSource(300000, limitMs)
 }
 
+// A link that is not ready yet is asked again after 2, 5, 10 and 20 seconds. Same stand-in, for those delays.
+function fastDownloadRetrySource(delayMs) {
+  return `const realSetTimeout = globalThis.setTimeout
+globalThis.setTimeout = function (callback, delay, ...rest) {
+  return realSetTimeout(callback, [2000, 5000, 10000, 20000].includes(delay) ? ${delayMs} : delay, ...rest)
+}
+`
+}
+
 function shortTimerSource(realMs, testMs) {
   return `const realSetTimeout = globalThis.setTimeout
 globalThis.setTimeout = function (callback, delay, ...rest) {
@@ -90,6 +99,11 @@ async function withServer(config, respond, run, options = {}) {
       // A test that returns nothing drops the connection without an answer.
       if (!reply) return void req.socket.destroy()
       function send() {
+        // `raw` is an answer that is not JSON: the image behind a link, or a redirect with its own headers.
+        if (reply.raw) {
+          res.writeHead(reply.status, reply.headers ?? {})
+          return void res.end(reply.raw)
+        }
         res.writeHead(reply.status, { 'content-type': 'application/json' })
         res.end(JSON.stringify(reply.body))
       }
@@ -116,6 +130,11 @@ async function withServer(config, respond, run, options = {}) {
   if (options.requestLimitMs) {
     const timerPath = path.join(root, 'fast-request-limit.mjs')
     await writeFile(timerPath, fastRequestLimitSource(options.requestLimitMs))
+    argv.unshift('--import', pathToFileURL(timerPath).href)
+  }
+  if (options.downloadRetryMs) {
+    const timerPath = path.join(root, 'fast-download-retry.mjs')
+    await writeFile(timerPath, fastDownloadRetrySource(options.downloadRetryMs))
     argv.unshift('--import', pathToFileURL(timerPath).href)
   }
   if (options.mockFetch) {
@@ -1066,6 +1085,11 @@ async function runGenerate(config, respond, args, options = {}) {
       // A test that returns nothing drops the connection without an answer.
       if (!reply) return void req.socket.destroy()
       function send() {
+        // `raw` is an answer that is not JSON: the image behind a link, or a redirect with its own headers.
+        if (reply.raw) {
+          res.writeHead(reply.status, reply.headers ?? {})
+          return void res.end(reply.raw)
+        }
         res.writeHead(reply.status, { 'content-type': 'application/json' })
         res.end(JSON.stringify(reply.body))
       }
@@ -1102,6 +1126,11 @@ globalThis.fetch = function (input, init) {
     if (options.requestLimitMs) {
       const timerPath = path.join(root, 'fast-request-limit.mjs')
       await writeFile(timerPath, fastRequestLimitSource(options.requestLimitMs))
+      preloads.push('--import', pathToFileURL(timerPath).href)
+    }
+    if (options.downloadRetryMs) {
+      const timerPath = path.join(root, 'fast-download-retry.mjs')
+      await writeFile(timerPath, fastDownloadRetrySource(options.downloadRetryMs))
       preloads.push('--import', pathToFileURL(timerPath).href)
     }
     const child = spawn(process.execPath, [
@@ -1956,6 +1985,7 @@ test('bundled image skill names neither the brand nor a site address where the A
   const expectedAddresses = {
     'generate.mjs': ['https://xm.solov.cc'],
     'mcp-server.mjs': ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc'],
+    'image-download.mjs': null,
     'image-preview.mjs': null,
     'reference-images.mjs': null,
   }
@@ -2508,4 +2538,213 @@ test('reference picture helper holds the limits exactly, agrees with both script
     [...helperSource.matchAll(/^import .* from '([^']+)'$/gm)].map((match) => match[1]),
     ['node:async_hooks', 'node:diagnostics_channel'],
   )
+})
+
+const imageDownloadPath = path.join(scriptsRoot, 'image-download.mjs')
+const downloadFailedSentence = '图片已生成，但下载失败。本次可能已扣费，请先在管理工具的用量记录中确认，请勿立即重新生成。'
+const linkedImage = 'https://images.example.com/out/a.png'
+
+function linkAnswer(url = linkedImage) {
+  return { status: 200, body: { data: [{ url }] } }
+}
+
+// The fake relay sees only the path of a request, so the image behind a link is told apart by its path.
+function relayWithLink(image, link = linkedImage) {
+  return function respond(request) {
+    if (request.url.startsWith('/v1/')) return linkAnswer(link)
+    return typeof image === 'function' ? image(request) : image
+  }
+}
+
+test('MCP server fetches the image when the relay answers with a link instead of image data', async () => {
+  const picture = rampPng(64, 48)
+  const config = { apiKey: 'sk-test-not-real', baseUrl: 'https://xm.solov.cc' }
+  await withServer(config, relayWithLink({ status: 200, raw: picture, headers: { 'content-type': 'image/png' } }), async ({ call, requests }) => {
+    const drawn = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(drawn.result.isError, undefined, JSON.stringify(drawn.result))
+    assert.ok((await readFile(savedPath(drawn.result.content[1].text))).equals(picture))
+    assert.deepEqual(requests.map((request) => request.originalUrl), ['https://xm.solov.cc/v1/images/generations', linkedImage])
+    // The key goes to the image service and nowhere else.
+    assert.equal(requests[0].authorization, 'Bearer sk-test-not-real')
+    assert.equal(requests[1].authorization, undefined)
+    assert.equal(requests[1].googleKey, undefined)
+  }, { mockFetch: true })
+
+  // A redirect is followed by hand, to another public https host name and no further than that.
+  function redirected(request) {
+    if (request.url === '/out/a.png') return { status: 302, raw: Buffer.alloc(0), headers: { location: 'https://cdn.example.net/real.jpg' } }
+    return { status: 200, raw: Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('jpeg-body')]) }
+  }
+  await withServer(config, relayWithLink(redirected), async ({ call, requests }) => {
+    const drawn = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(drawn.result.isError, undefined, JSON.stringify(drawn.result))
+    assert.match(savedPath(drawn.result.content[1].text), /\.jpg$/)
+    assert.deepEqual(requests.slice(1).map((request) => request.originalUrl), [linkedImage, 'https://cdn.example.net/real.jpg'])
+  }, { mockFetch: true })
+})
+
+test('MCP server asks again for a link that is not ready yet and never draws a second time', async () => {
+  const picture = rampPng(32, 32)
+  // Two keys and a second model are there to be tried; a download that fails must use none of them.
+  const config = {
+    codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', baseUrl: 'https://xm.solov.cc',
+    model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'],
+  }
+  let asked = 0
+  function readyOnTheThirdTry() {
+    asked += 1
+    return asked < 3 ? { status: 404, raw: Buffer.from('not yet') } : { status: 200, raw: picture }
+  }
+  await withServer(config, relayWithLink(readyOnTheThirdTry), async ({ call, requests }) => {
+    const drawn = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(drawn.result.isError, undefined, JSON.stringify(drawn.result))
+    assert.ok((await readFile(savedPath(drawn.result.content[1].text))).equals(picture))
+    assert.deepEqual(requests.map((request) => request.url), ['/v1/images/generations', '/out/a.png', '/out/a.png', '/out/a.png'])
+  }, { mockFetch: true, downloadRetryMs: 5 })
+
+  await withServer(config, relayWithLink({ status: 404, raw: Buffer.from('gone') }), async ({ call, requests, child }) => {
+    let log = ''
+    child.stderr.on('data', (chunk) => { log += chunk })
+    const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(failed.result.isError, true)
+    assert.equal(failed.result.content[0].text, downloadFailedSentence)
+    // Drawn once and paid for once: the link is asked five times, the image service only the first time.
+    assert.deepEqual(requests.map((request) => request.url), ['/v1/images/generations', ...Array(5).fill('/out/a.png')])
+    // Why it failed is for the log; the link itself carries a signature, so only its host is written down.
+    assert.match(log, /图片链接下载失败（images\.example\.com，共 5 次）：HTTP 404/)
+    assert.doesNotMatch(log, /out\/a\.png/)
+  }, { mockFetch: true, downloadRetryMs: 5 })
+})
+
+test('MCP server takes nothing from a link it should not follow or that holds no image', async () => {
+  const config = { apiKey: 'sk-test-not-real', baseUrl: 'https://xm.solov.cc' }
+  // Not fetched at all: the address in the answer is not a public https host name.
+  for (const link of [
+    'http://images.example.com/out/a.png',
+    'https://user:secret@images.example.com/out/a.png',
+    'https://127.0.0.1/out/a.png',
+    'https://192.168.1.10/out/a.png',
+    'https://2130706433/out/a.png',
+    'https://[::1]/out/a.png',
+    'https://localhost/out/a.png',
+    'https://intranet/out/a.png',
+    'file:///etc/passwd',
+    'not a link',
+  ]) {
+    await withServer(config, relayWithLink({ status: 200, raw: rampPng(8, 8) }, link), async ({ call, requests }) => {
+      const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+      assert.equal(failed.result.isError, true, link)
+      assert.equal(failed.result.content[0].text, downloadFailedSentence, link)
+      assert.equal(requests.length, 1, link)
+    }, { mockFetch: true })
+  }
+  // Fetched once and not kept: a page instead of an image, more than 32MB, a redirect away from https.
+  for (const answer of [
+    { status: 200, raw: Buffer.from('<html>sign in</html>'), headers: { 'content-type': 'text/html' } },
+    { status: 200, raw: rampPng(8, 8), headers: { 'content-length': String(33 * 1024 * 1024) } },
+    { status: 302, raw: Buffer.alloc(0), headers: { location: 'http://images.example.com/out/a.png' } },
+    { status: 302, raw: Buffer.alloc(0), headers: { location: 'https://10.0.0.8/a.png' } },
+    { status: 401, raw: Buffer.from('no') },
+  ]) {
+    await withServer(config, relayWithLink(answer), async ({ call, requests }) => {
+      const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+      assert.equal(failed.result.isError, true, JSON.stringify(answer.headers))
+      assert.equal(failed.result.content[0].text, downloadFailedSentence)
+      assert.deepEqual(requests.map((request) => request.url), ['/v1/images/generations', '/out/a.png'])
+    }, { mockFetch: true, downloadRetryMs: 5 })
+  }
+  // A folder that lost the helper: the image exists and is paid for, so it says so instead of drawing again.
+  await withServer(config, relayWithLink({ status: 200, raw: rampPng(8, 8) }), async ({ call, requests }) => {
+    const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(failed.result.content[0].text, downloadFailedSentence)
+    assert.equal(requests.length, 1)
+  }, { mockFetch: true, withoutHelpers: true })
+})
+
+test('generate script fetches the image behind a link, asks again when it is not ready, and never draws twice', async () => {
+  const picture = rampPng(64, 48)
+  function saved(root) {
+    return readFile(path.join(root, 'out.png')).catch(() => null)
+  }
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  let asked = 0
+  function readyOnTheSecondTry() {
+    asked += 1
+    return asked < 2 ? { status: 404, raw: Buffer.from('not yet') } : { status: 200, raw: picture }
+  }
+  const drawn = await runGenerate(config, relayWithLink(readyOnTheSecondTry), [], { downloadRetryMs: 5, inspect: saved })
+  assert.equal(drawn.code, 0, drawn.stderr)
+  assert.ok(drawn.inspected.equals(picture))
+  assert.deepEqual(drawn.requests.map((request) => request.url), ['/v1/images/generations', '/out/a.png', '/out/a.png'])
+  // The key goes to the image service and nowhere else.
+  assert.deepEqual(drawn.requests.map((request) => request.authorization), ['Bearer sk-codex-not-real', undefined, undefined])
+  assert.match(drawn.stderr, /已用 gpt-image-2\.6-flare 出图，64x48/)
+
+  const gone = await runGenerate(config, relayWithLink({ status: 404, raw: Buffer.from('gone') }), [], { downloadRetryMs: 5, inspect: saved })
+  // An ordinary failure, not the "no network" exit code that makes the AI ask for network and draw again.
+  assert.equal(gone.code, 1)
+  assert.equal(gone.stdout, '')
+  assert.equal(gone.stderr.trim(), downloadFailedSentence)
+  assert.equal(gone.inspected, null)
+  assert.deepEqual(gone.requests.map((request) => request.url), ['/v1/images/generations', ...Array(5).fill('/out/a.png')])
+
+  const plain = await runGenerate(config, relayWithLink({ status: 200, raw: picture }, 'http://images.example.com/out/a.png'), [])
+  assert.equal(plain.code, 1)
+  assert.equal(plain.stderr.trim(), downloadFailedSentence)
+  assert.equal(plain.requests.length, 1)
+
+  const lost = await runGenerate(config, relayWithLink({ status: 200, raw: picture }), [], { onlyGenerate: true })
+  assert.equal(lost.code, 1)
+  assert.equal(lost.stderr.trim(), downloadFailedSentence)
+  assert.equal(lost.requests.length, 1)
+})
+
+test('image link helper takes only public https host names, and both scripts say the same sentence when it fails', async () => {
+  const { parseImageLink, MAX_DOWNLOAD_BYTES } = await import(pathToFileURL(imageDownloadPath).href)
+  assert.equal(MAX_DOWNLOAD_BYTES, 32 * 1024 * 1024)
+  for (const link of ['https://images.example.com/out/a.png', 'https://cdn.example.net:8443/a?sig=abc&exp=1', 'https://例子.测试/图.png']) {
+    assert.ok(parseImageLink(link) instanceof URL, link)
+  }
+  for (const link of [
+    '', null, undefined, 42, 'not a link', 'http://images.example.com/a.png', 'ftp://images.example.com/a.png',
+    'https://user@images.example.com/a.png', 'https://user:secret@images.example.com/a.png',
+    'https://127.0.0.1/a.png', 'https://0x7f.1/a.png', 'https://2130706433/a.png', 'https://169.254.169.254/latest',
+    'https://[::1]/a.png', 'https://[fd00::1]/a.png', 'https://localhost/a.png', 'https://printer.localhost/a.png',
+    'https://intranet/a.png', `https://images.example.com/${'a'.repeat(4096)}`,
+  ]) {
+    assert.equal(parseImageLink(link), null, String(link))
+  }
+  const generate = await readFile(generatePath, 'utf8')
+  const server = await readFile(serverPath, 'utf8')
+  const sentence = `const IMAGE_DOWNLOAD_FAILED_MESSAGE = '${downloadFailedSentence}'`
+  assert.ok(generate.includes(sentence))
+  assert.ok(server.includes(sentence))
+})
+
+test('image link helper never accepts an address, credentials or anything but https with random inputs', async () => {
+  const fc = require('fast-check')
+  const { parseImageLink } = await import(pathToFileURL(imageDownloadPath).href)
+  const hosts = fc.oneof(
+    fc.domain(),
+    fc.ipV4(),
+    fc.ipV4Extended(),
+    fc.ipV6().map((address) => `[${address}]`),
+    fc.constantFrom('localhost', 'intranet', 'a.localhost', '0', '0x7f000001', '017700000001'),
+  )
+  const links = fc.record({
+    scheme: fc.constantFrom('https', 'http', 'HTTPS', 'file', 'ftp', 'javascript', 'data'),
+    credentials: fc.constantFrom('', 'user@', 'user:secret@', ':secret@'),
+    host: hosts,
+    port: fc.constantFrom('', ':443', ':8443'),
+    path: fc.webPath(),
+  }).map(({ scheme, credentials, host, port, path: linkPath }) => `${scheme}://${credentials}${host}${port}${linkPath}`)
+  fc.assert(fc.property(fc.oneof(links, fc.webUrl(), fc.string()), (link) => {
+    const parsed = parseImageLink(link)
+    if (parsed === null) return
+    assert.equal(parsed.protocol, 'https:', link)
+    assert.equal(parsed.username + parsed.password, '', link)
+    // What is left is a host name with a dot in it: not an IPv4 or IPv6 address in any spelling, not a bare name.
+    assert.doesNotMatch(parsed.hostname, /^\[|^\d+(?:\.\d+){3}$|^localhost$|\.localhost$/, link)
+    assert.ok(parsed.hostname.includes('.'), link)
+  }), { numRuns: 500 })
 })

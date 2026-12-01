@@ -858,29 +858,24 @@ function extractGeminiImage(payload) {
   throw new GenerateError(geminiNoImageMessage(said, reason))
 }
 
+// 图片服务只回了一条图片链接、最后没能按链接把图取回来时的那句话（优化需求 C3）。与画图工具一致，测试钉住。
+const IMAGE_DOWNLOAD_FAILED_MESSAGE = '图片已生成，但下载失败。本次可能已扣费，请先在管理工具的用量记录中确认，请勿立即重新生成。'
+
+// 按链接取图的做法在 image-download.mjs 里（只收 https 的域名地址、取不到隔一会儿再试、32MB 上限、按文件头认图片），
+// 回包里只有链接时才读它。图已经画出来、钱已经扣了：取不回来按普通失败退出，不能按「连不上」退出，那会让 AI 申请
+// 联网后重画一张。为什么没取回来不打出来：这里的 stderr 是 AI 读的。
 async function downloadImage(url) {
-  let parsed
   try {
-    parsed = new URL(url)
+    const helper = await import('./image-download.mjs')
+    return await helper.downloadImageLink(url)
   } catch {
-    throw new GenerateError('上游返回了无效图片地址')
+    throw new GenerateError(IMAGE_DOWNLOAD_FAILED_MESSAGE)
   }
-  if (parsed.protocol !== 'https:') throw new GenerateError('图片地址必须是 https')
-  let result
-  try {
-    result = await send(parsed.href, { method: 'GET', redirect: 'follow' }, '下载图片超时')
-  } catch (error) {
-    // 图已经画出来、钱已经扣了：不能按「连不上」退出，那会让 AI 申请联网后重画一张。
-    if (error instanceof NetworkError) throw new GenerateError('图片已经生成，但下载失败。这次已经扣费，请不要立即重新生成。')
-    throw error
-  }
-  if (!result.ok) throw new GenerateError(`下载图片失败：HTTP ${result.status}`)
-  return result.bytes
 }
 
 function decodeImage(encoded) {
   const bytes = Buffer.from(encoded, 'base64')
-  if (bytes.length === 0) throw new GenerateError('上游没有返回有效图片')
+  if (bytes.length === 0) throw new GenerateError('图片服务没有返回有效图片')
   return bytes
 }
 
