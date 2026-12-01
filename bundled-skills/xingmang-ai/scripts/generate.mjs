@@ -3,7 +3,8 @@
 
 import { Buffer } from 'node:buffer'
 import diagnosticsChannel from 'node:diagnostics_channel'
-import { open, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -477,6 +478,49 @@ export function outputPathFor(out, bytes) {
 }
 
 /**
+ * 发请求之前先把保存位置的文件夹建好，并真建一个空文件确认写得进去：画完才发现写不了，钱已经扣了、文件却没有。
+ * 命令沙箱只许写工作区的时候，也是在这里拦下来，一个请求都不发。
+ */
+export async function ensureOutputWritable(out) {
+  const outputPath = path.resolve(out)
+  const directory = path.dirname(outputPath)
+  const existing = await stat(outputPath).catch(() => null)
+  if (existing?.isDirectory()) {
+    fail(`--out 需要写到文件名，${outputPath} 是一个文件夹。尚未开始生成，未产生扣费；请改成文件路径后重新运行。`)
+  }
+  // 探针文件用独占方式新建：同名的东西已经在那里（包括别人放的链接）就算写不了，不顺着它写出去。
+  const probe = path.join(directory, `.image-write-check-${process.pid}-${Date.now()}`)
+  try {
+    await mkdir(directory, { recursive: true })
+    await (await open(probe, 'wx')).close()
+  } catch {
+    fail(`保存位置无法写入：${directory}。尚未开始生成，未产生扣费；请把 --out 换成可以写入的位置后重新运行。`)
+  }
+  await rm(probe, { force: true }).catch(() => {})
+}
+
+/**
+ * 图已经画好、钱已经扣了，这时原定位置才写不进去（磁盘满了、文件被占用、文件夹中途没了）：改存到系统临时目录，
+ * 把实际路径交出去，不丢图。返回实际写进去的那个路径。
+ */
+export async function saveImage(finalPath, bytes) {
+  try {
+    await writeFile(finalPath, bytes)
+    return finalPath
+  } catch {
+    // mkdtemp 建的是只有本人能进的新文件夹，里面不会有别人预先放好的同名文件。
+    try {
+      const fallbackPath = path.join(await mkdtemp(path.join(os.tmpdir(), 'ai-image-')), path.basename(finalPath))
+      await writeFile(fallbackPath, bytes)
+      process.stderr.write(`原保存位置写入失败，图片已保存到备用位置：${fallbackPath}\n`)
+      return fallbackPath
+    } catch {
+      return fail('图片已生成，但原保存位置和备用位置均写入失败。本次已扣费，请勿立即重新生成；请先确认磁盘空间和保存位置。')
+    }
+  }
+}
+
+/**
  * 读出图片的宽高（PNG 读 IHDR，JPEG 找 SOF 段，WebP 读画布大小），认不出返回 null。只看文件头，不解码。
  * 与画图工具 mcp-server.mjs 的同名函数同一套。
  */
@@ -849,6 +893,9 @@ async function main() {
     process.stderr.write('Grok 不能指定尺寸和比例，按它自己的默认尺寸出图。\n')
   }
 
+  // 本机能查的都查完了，最后确认图能存下来，再发请求。
+  await ensureOutputWritable(options.out)
+
   async function generateWithKey(model, apiKey) {
     if (family === 'gemini') return requestGemini(origin, apiKey, model, buildGeminiBody(options, size, images))
     const fields = family === 'grok' ? buildGrokFields(options, model) : buildOpenAiFields(options, model, size)
@@ -882,9 +929,8 @@ async function main() {
   if (!bytes) throw lastError ?? new GenerateError('生成失败')
   if (usedModel !== requested) process.stderr.write(`${requested} 目前无法使用，已改用 ${usedModel}。\n`)
 
-  const finalPath = outputPathFor(options.out, bytes)
-  await writeFile(finalPath, bytes)
-  process.stdout.write(`${finalPath}\n`)
+  const savedPath = await saveImage(outputPathFor(options.out, bytes), bytes)
+  process.stdout.write(`${savedPath}\n`)
   process.stderr.write(`已用 ${usedModel} 出图\n`)
 }
 
