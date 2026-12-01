@@ -199,6 +199,25 @@ export function applyXingmangImageMcpToJson(
 }
 
 /**
+ * 配置里那一条现在是什么样（只读，检查报告用，「星芒画图 skill 优化需求」A4）：
+ * registered = 是我们登记的那条；disabled = 是我们那条，但 Codex、Grok 里被关掉了（enabled = false，客户的选择）；
+ * foreign = 这个名字下是别人的条目，登记时不会去动它；missing = 没有这一条。
+ */
+export type XingmangImageMcpEntryState = 'registered' | 'disabled' | 'foreign' | 'missing'
+
+export function inspectXingmangImageMcpEntry(parsed: Record<string, unknown>, format: 'toml' | 'json'): XingmangImageMcpEntryState {
+  const servers = format === 'toml' ? parsed.mcp_servers : parsed.mcpServers
+  if (servers === undefined) return 'missing'
+  // 这一节被写成了别的东西（不是一张表）：登记时同样不去动它。
+  if (!isRecord(servers)) return 'foreign'
+  const existing = servers[XINGMANG_IMAGE_MCP_NAME]
+  if (existing === undefined) return 'missing'
+  if (!isRecord(existing) || !isManagedXingmangImageMcpEntry(existing)) return 'foreign'
+  // Claude Code 的条目没有这个开关。
+  return format === 'toml' && existing.enabled === false ? 'disabled' : 'registered'
+}
+
+/**
  * 收回本软件登记的那一条（Gemini CLI 下线时用）。同名但不是我们那份脚本的条目归客户，
  * 不动；收完 mcpServers 空了就一并拿掉，星芒登记前多半就没有这一节。返回是否改动。
  */
