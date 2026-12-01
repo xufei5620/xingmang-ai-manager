@@ -43,6 +43,35 @@ const GPT_IMAGE_MAX_SIDE = 3840
 // 上限停在 2K：1K、2K 同价，4K 多收钱，要 4K 得写明 --size 4K。比 1K 还小的原图照旧按 1K 出。
 const EDIT_MIN_LONG_SIDE = 1024
 const EDIT_MAX_LONG_SIDE = 2048
+// 自己写宽x高时本机先查（gpt-image-2 系列）：宽高都是 16 的倍数，单边在 256 到 4096 之间，和管理工具里画图用的是同一条
+// （ai-chat-protocol.ts 的型号表）。上限是 2026-11-26 实测的，上游原话「最大支持 4096×4096」；以前只查 16 的倍数，
+// 3504x4960 要连同参考图传完才被拒，换型号又传一遍。换上游时要重测。1K、2K、4K 档位换出来的宽高不受影响。
+// 与画图工具 mcp-server.mjs 一致，测试钉住。
+const CUSTOM_SIZE_MIN_SIDE = 256
+const CUSTOM_SIZE_MAX_SIDE = 4096
+
+/**
+ * 离写的宽高最近、能用的那一个：超了上限的等比缩到长边 4096，再把两边凑成 16 的倍数。
+ */
+export function nearestUsableSize(width, height) {
+  const scale = Math.min(1, CUSTOM_SIZE_MAX_SIDE / Math.max(width, height, 1))
+  function fit(side) {
+    return Math.min(CUSTOM_SIZE_MAX_SIDE, Math.max(CUSTOM_SIZE_MIN_SIDE, Math.round(side * scale / 16) * 16))
+  }
+  return { width: fit(width), height: fit(height) }
+}
+
+/**
+ * 写的宽高 gpt-image-2 系列收不收：收返回空串，不收返回给 AI 和客户的那句话，里面带上能用的最近尺寸。
+ */
+export function customSizeProblem(width, height) {
+  function usable(side) {
+    return side >= CUSTOM_SIZE_MIN_SIDE && side <= CUSTOM_SIZE_MAX_SIDE && side % 16 === 0
+  }
+  if (usable(width) && usable(height)) return ''
+  const nearest = nearestUsableSize(width, height)
+  return `${width}x${height} 不可用：宽和高均须为 16 的倍数，且在 ${CUSTOM_SIZE_MIN_SIDE} 到 ${CUSTOM_SIZE_MAX_SIDE} 之间。可改用 ${nearest.width}x${nearest.height}。尚未开始生成，未产生扣费。`
+}
 const QUALITIES = ['low', 'medium', 'high', 'auto']
 const BACKGROUNDS = ['opaque', 'transparent', 'auto']
 
@@ -283,7 +312,7 @@ function printUsage() {
     '',
     '选项：',
     '  --model       默认用登录时按当前账号挑好的 OpenAI 图片模型；也可以点名 Nano Banana、Grok（只走图片模型分组）',
-    '  --size        1K|2K|4K，或 宽x高（gpt-image-2 系列宽高须为 16 的倍数）。画新图默认 1K；改图不传就跟第一张原图的清晰度（长边最多 2048）',
+    '  --size        1K|2K|4K，或 宽x高（gpt-image-2 系列宽高须为 16 的倍数，单边 256 到 4096）。画新图默认 1K；改图不传就跟第一张原图的清晰度（长边最多 2048）',
     '  --aspect      16:9|9:16|1:1|4:3|3:4|3:2|2:3，配 1K/2K/4K 用；--size 已经写了宽高时不用传。画新图默认 1:1；改图不传就跟第一张原图的比例',
     `  --quality     low|medium|high|auto，仅 gpt-image，默认 ${DEFAULT_QUALITY}`,
     '  --background  opaque|transparent|auto，仅 gpt-image；要透明底传 transparent',
@@ -442,6 +471,11 @@ function sizeMatchesAspect(width, height, aspect) {
 
 function isGptImage2(model) {
   return /^gpt-image-2(?:[.-]|$)/i.test(model)
+}
+
+// 这个尺寸拿这个型号画，本机就能看出不行的原因；没问题返回空串。别的系列的规矩不知道，交给服务端判断。
+function sizeProblemFor(size, model) {
+  return isGptImage2(model) && size.width ? customSizeProblem(size.width, size.height) : ''
 }
 
 // 这个型号现在用不了时换哪些：默认型号按账号列表里有的顺序往下退；点名的 GPT 图片型号（这个账号没有它、站上下线了）
@@ -878,11 +912,10 @@ async function main() {
   const images = []
   for (const filePath of options.images) images.push(await readInputImage(filePath))
   const size = resolveImageSize(family, options.size, options.aspect, images.length ? originalDimensions(images[0].bytes) : null)
-  const models = modelsToTry(requested, family, defaultModelChain(config), (model) => {
-    return !isGptImage2(model) || (size.width % 16 === 0 && size.height % 16 === 0)
-  })
-  if (family === 'openai' && models.some(isGptImage2) && (size.width % 16 !== 0 || size.height % 16 !== 0)) {
-    fail('gpt-image-2 系列的宽高必须是 16 的倍数')
+  const models = modelsToTry(requested, family, defaultModelChain(config), (model) => !sizeProblemFor(size, model))
+  for (const model of models) {
+    const problem = sizeProblemFor(size, model)
+    if (problem) fail(problem)
   }
   // Nano Banana 和 Grok 只在图片模型分组里有，Codex Key 一定被拒，不白试。
   const keys = family === 'openai' ? config.keys : config.keys.filter((entry) => entry.source === 'image')
@@ -931,7 +964,9 @@ async function main() {
 
   const savedPath = await saveImage(outputPathFor(options.out, bytes), bytes)
   process.stdout.write(`${savedPath}\n`)
-  process.stderr.write(`已用 ${usedModel} 出图\n`)
+  // 写明实际出的宽高：AI 照着告诉客户，不用再打开文件去量。
+  const drawn = readImageDimensions(bytes)
+  process.stderr.write(`已用 ${usedModel} 出图${drawn ? `，${drawn.width}x${drawn.height}` : ''}\n`)
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {

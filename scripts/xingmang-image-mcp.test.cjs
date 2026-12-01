@@ -508,11 +508,39 @@ test('MCP server still switches keys when only the first key hit its own spendin
   })
 })
 
-test('MCP server rejects gpt-image-2 sizes that are not multiples of 16', async () => {
-  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests }) => {
-    const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: '1000x1000' } })
-    assert.equal(refused.result.isError, true)
+function sizeRefusal(written, usable) {
+  return `${written} 不可用：宽和高均须为 16 的倍数，且在 256 到 4096 之间。可改用 ${usable}。尚未开始生成，未产生扣费。`
+}
+
+// Sizes the AI wrote in real conversations. The oversized one used to be refused by the relay only after the
+// reference image had been uploaded, and then uploaded again for the next model.
+const refusedSizes = [
+  ['1000x1000', '1008x1008'],
+  ['3504x4960', '2896x4096'],
+  ['4112x1024', '4096x1024'],
+  ['128x128', '256x256'],
+]
+
+test('MCP server refuses a written size gpt-image-2 cannot draw before sending anything and names the nearest one', async () => {
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  await withServer(config, ok, async ({ call, requests, root }) => {
+    const imagePath = path.join(root, 'source.png')
+    await writeFile(imagePath, pngBytes)
+    for (const [written, usable] of refusedSizes) {
+      const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: written } })
+      assert.equal(refused.result.isError, true)
+      assert.deepEqual(refused.result.content, [{ type: 'text', text: sizeRefusal(written, usable) }])
+      const edit = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: written, images: [imagePath] } })
+      assert.deepEqual(edit.result.content, [{ type: 'text', text: sizeRefusal(written, usable) }])
+    }
     assert.equal(requests.length, 0)
+
+    // The largest size the relay takes goes out as written.
+    const largest = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: '4096x4096' } })
+    assert.ok(!largest.result.isError, JSON.stringify(largest.result))
+    const tall = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: '2048x2896' } })
+    assert.ok(!tall.result.isError, JSON.stringify(tall.result))
+    assert.deepEqual(requests.map((request) => jsonBody(request).size), ['4096x4096', '2048x2896'])
   })
 })
 
@@ -1346,6 +1374,83 @@ test('generate script converts size tiers, aspect ratios and background', async 
   const odd = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, ['--size', '1000x1000'])
   assert.equal(odd.code, 1)
   assert.match(odd.stderr, /16 的倍数/)
+})
+
+test('generate script refuses a written size gpt-image-2 cannot draw before sending anything and names the nearest one', async () => {
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  for (const [written, usable] of refusedSizes) {
+    const refused = await runGenerate(config, ok, async (root) => {
+      await writeFile(path.join(root, 'a.png'), pngBytes)
+      return ['--size', written, '--image', path.join(root, 'a.png')]
+    })
+    assert.equal(refused.code, 1)
+    assert.equal(refused.stdout, '')
+    assert.equal(refused.stderr.trim(), sizeRefusal(written, usable))
+    assert.equal(refused.requests.length, 0)
+  }
+  const largest = await runGenerate(config, ok, ['--size', '4096x4096'])
+  assert.equal(largest.code, 0, largest.stderr)
+  assert.deepEqual(largest.requests.map((request) => jsonBody(request).size), ['4096x4096'])
+
+  // A series this script has no rules for is left to the relay, and the gpt-image-2 defaults the size does not fit are skipped.
+  function nothingAvailable() {
+    return { status: 503, body: { error: { message: 'No available compatible accounts' } } }
+  }
+  const other = await runGenerate(config, nothingAvailable, ['--model', 'gpt-image-4', '--size', '5000x5000'])
+  assert.equal(other.code, 1)
+  // Once with each key, and never with the defaults.
+  assert.deepEqual(requestedModels(other.requests), ['gpt-image-4', 'gpt-image-4'])
+})
+
+test('generate script names the size it actually drew next to the model', async () => {
+  const drawn = await runGenerate({ apiKey: 'sk-test-not-real' }, respondWithImage(pngHeader(2048, 1152)), ['--size', '2K', '--aspect', '16:9'])
+  assert.equal(drawn.code, 0, drawn.stderr)
+  assert.equal(drawn.stderr.trim().split('\n').at(-1), '已用 gpt-image-2 出图，2048x1152')
+  // Bytes whose size cannot be read still finish; the line just leaves the size out.
+  const unreadable = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, [])
+  assert.equal(unreadable.code, 0, unreadable.stderr)
+  assert.equal(unreadable.stderr.trim().split('\n').at(-1), '已用 gpt-image-2 出图')
+})
+
+test('generate script and the MCP server agree on which written sizes gpt-image-2 takes', async () => {
+  const { nearestUsableSize, customSizeProblem } = await import(pathToFileURL(generatePath).href)
+  for (const [written, usable] of refusedSizes) {
+    const [width, height] = written.split('x').map(Number)
+    assert.equal(customSizeProblem(width, height), sizeRefusal(written, usable))
+  }
+  for (const [width, height] of [[256, 256], [1024, 1024], [2048, 2896], [4096, 4096], [3840, 2160], [4096, 256]]) {
+    assert.equal(customSizeProblem(width, height), '', `${width}x${height}`)
+    assert.deepEqual(nearestUsableSize(width, height), { width, height })
+  }
+  const generate = await readFile(generatePath, 'utf8')
+  const server = await readFile(serverPath, 'utf8')
+  for (const shared of [
+    'const CUSTOM_SIZE_MIN_SIDE = 256',
+    'const CUSTOM_SIZE_MAX_SIDE = 4096',
+    'const scale = Math.min(1, CUSTOM_SIZE_MAX_SIDE / Math.max(width, height, 1))',
+    'return Math.min(CUSTOM_SIZE_MAX_SIDE, Math.max(CUSTOM_SIZE_MIN_SIDE, Math.round(side * scale / 16) * 16))',
+    'return side >= CUSTOM_SIZE_MIN_SIDE && side <= CUSTOM_SIZE_MAX_SIDE && side % 16 === 0',
+    'return `${width}x${height} 不可用：宽和高均须为 16 的倍数，且在 ${CUSTOM_SIZE_MIN_SIDE} 到 ${CUSTOM_SIZE_MAX_SIDE} 之间。可改用 ${nearest.width}x${nearest.height}。尚未开始生成，未产生扣费。`',
+  ]) {
+    assert.ok(generate.includes(shared), shared)
+    assert.ok(server.includes(shared), shared)
+  }
+  // The same rule the app itself draws by, so a size refused in one place is not accepted in the other.
+  const protocol = await readFile(path.resolve(__dirname, '..', 'electron', 'ai-chat-protocol.ts'), 'utf8')
+  assert.match(protocol, /const GPT_IMAGE_2_POLICY: ImageSizePolicy = \{\s+kind: 'divisible',\s+divisor: 16,\s+min: 256,\s+max: 4096,/)
+})
+
+test('generate script always suggests a size gpt-image-2 takes with random inputs', async () => {
+  const fc = require('fast-check')
+  const { nearestUsableSize, customSizeProblem } = await import(pathToFileURL(generatePath).href)
+  fc.assert(fc.property(fc.integer({ min: 0, max: 99999 }), fc.integer({ min: 0, max: 99999 }), (width, height) => {
+    const nearest = nearestUsableSize(width, height)
+    // Whatever was written, the suggestion itself passes the check, so following it never loops.
+    assert.equal(customSizeProblem(nearest.width, nearest.height), '')
+    // A size that already passes is never moved.
+    if (!customSizeProblem(width, height)) assert.deepEqual(nearest, { width, height })
+    else assert.ok(customSizeProblem(width, height).includes(`可改用 ${nearest.width}x${nearest.height}。`))
+  }))
 })
 
 test('generate script edits with several reference images as image[]', async () => {
