@@ -28,6 +28,8 @@ const valueImportable = [
   'electron/ai-chat-protocol',
   // 作品文件在外面被删了时三个作品库说的那几句，主进程抛、聊天和视频剪辑照它认出「文件没了」（D37）；文件本身什么都不 import。
   'electron/ai-asset-missing',
+  // 出图扣过费却没下下来时那几句话，主进程抛、创作页照它认出能不能「重新下载」共用一份；文件本身什么都不 import。
+  'electron/ai-image-download-messages',
   // 视频交出去却没拿到任务号时那句话，主进程报错、视频剪辑页照它认出「结果不明」共用一份（#1489 N2）；文件本身什么都不 import。
   'electron/ai-video-submission',
   'electron/catalog',

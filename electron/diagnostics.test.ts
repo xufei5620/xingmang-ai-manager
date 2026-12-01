@@ -610,6 +610,42 @@ describe('diagnostics', () => {
     expect((await codexItem())?.details).not.toHaveProperty('daemonAutoStart')
   })
 
+  // 长连接时 Codex 每轮只传新增的那段；关着或没写时每轮都重新上传整段对话。客户说 Codex 慢、上传多时客服先看这一行。
+  // 跟后台服务那行一样只进报告，检查页照常通过；不是星芒自己那张连接表时不说。
+  it('notes in the report whether Codex may use the relay websocket for the current model', async () => {
+    const home = fs.realpathSync.native(temporaryHome())
+    const input = dependencies(home)
+    const codexItem = async () => (await runDiagnostics(input)).items.find((entry) => entry.code === 'PROVIDER_CODEX')
+    const configPath = path.join(home, '.codex', 'config.toml')
+    const relayConfig = (model: string, websockets: string) => [
+      `model = "${model}"`,
+      'model_provider = "XingmangAI"',
+      '[model_providers.XingmangAI]',
+      'name = "OpenAI"',
+      'base_url = "https://xm.solov.cc/v1"',
+      'wire_api = "responses"',
+      ...(websockets ? [`supports_websockets = ${websockets}`] : []),
+      '',
+    ].join('\n')
+
+    expect((await codexItem())?.details).not.toHaveProperty('responsesWebsocket')
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true })
+    fs.writeFileSync(configPath, relayConfig('gpt-5.6-sol', 'true'))
+    expect(await codexItem()).toMatchObject({ state: 'pass', details: { responsesWebsocket: '开' } })
+    fs.writeFileSync(configPath, relayConfig('gpt-5.6-sol', 'false'))
+    expect((await codexItem())?.details?.responsesWebsocket).toBe('关（当前是 GPT 型号：每轮都会重新上传整段对话）')
+    fs.writeFileSync(configPath, relayConfig('gpt-5.6-sol', ''))
+    expect((await codexItem())?.details?.responsesWebsocket).toBe('未设置（命令行当关处理：每轮都会重新上传整段对话）')
+    fs.writeFileSync(configPath, relayConfig('claude-opus-5-5', 'false'))
+    expect((await codexItem())?.details?.responsesWebsocket).toBe('关（当前不是 GPT 型号，本来就不走长连接）')
+    fs.writeFileSync(configPath, relayConfig('gpt-5.6-sol', 'true').replace('https://xm.solov.cc/v1', 'https://other-relay.example/v1'))
+    expect((await codexItem())?.details).not.toHaveProperty('responsesWebsocket')
+
+    fs.writeFileSync(configPath, relayConfig('gpt-5.6-sol', 'true'))
+    input.inspectProvider = (provider) => ({ ...inspection(provider, home, 'sk-test'), matchesRelay: provider !== 'codex' })
+    expect((await codexItem())?.details).not.toHaveProperty('responsesWebsocket')
+  })
+
   it('rejects failed relay responses and refuses automatic redirects', async () => {
     const home = temporaryHome()
     const fetchImpl = vi.fn(async () => new Response(null, { status: 503 }))

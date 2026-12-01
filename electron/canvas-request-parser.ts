@@ -654,6 +654,19 @@ export function parseCanvasAssetQuery(value: unknown): CanvasAssetQuery {
   }
 }
 
+/**
+ * 「重新下载」只带运行和节点两个编号：链接、请求号、项目都由主进程按当前登录和当前项目定，
+ * 画布被投毒也只能让主进程把一张已经付过钱的图再下一次，存进这个项目自己的素材库。
+ */
+export function parseCanvasImageDownloadRetryInput(value: unknown): { runId: string; nodeId: string } {
+  if (!isRecord(value)) throw new Error('重新下载请求格式错误')
+  assertOnlyFields(value, ['runId', 'nodeId'], '重新下载请求')
+  return {
+    runId: requiredCanvasString(value.runId, '画布运行标识', 256),
+    nodeId: requiredCanvasString(value.nodeId, '画布节点标识', 256),
+  }
+}
+
 export function parseCanvasAssetId(value: unknown): string {
   const assetId = requiredCanvasString(value, '画布资产标识', 64)
   if (!assetIdPattern.test(assetId)) throw new Error('画布资产标识格式错误')

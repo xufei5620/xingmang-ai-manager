@@ -428,22 +428,7 @@ export class CanvasRunStore {
       if (existing >= 0) state.runs.splice(existing, 1)
       state.runs.unshift(copy)
       state.runs = state.runs.slice(0, this.runRetention)
-      for (const node of copy.nodes) {
-        for (const attempt of node.attempts) {
-          for (const candidate of attempt.candidates) {
-            this.recordAssetInState(state, candidate.asset, candidate.createdAt, attempt.cached ? undefined : {
-              origin: 'generated',
-              runId: copy.runId,
-              graphRevision: copy.graphRevision,
-              nodeId: node.nodeId,
-              attemptId: attempt.attemptId,
-              candidateId: candidate.candidateId,
-              ...(copy.projectId ? { projectId: copy.projectId } : {}),
-              sourceAssetIds: [...(attempt.inputAssetIds ?? [])],
-            })
-          }
-        }
-      }
+      this.recordRunAssetsInState(state, copy)
       // Only a state that is kept in memory can wait; one read from a file
       // that could not be cached (a failed identity check, a corrupt file just
       // set aside) would lose the update, so it is written now as before.
@@ -456,6 +441,50 @@ export class CanvasRunStore {
         await this.writeState(userId, state)
       }
     })
+  }
+
+  /**
+   * Changes one finished run where it stands, read and written in one turn of
+   * this user's queue, so a write that read the run earlier (the charge check,
+   * which reads usage records in between) cannot undo it, nor it undo that
+   * one. Used by 重新下载, which fills in a picture a failed attempt paid for.
+   * Resolves to the saved run, or null when there is no such run or `change`
+   * left it alone.
+   */
+  async updateRun(userId: number, runId: string, change: (run: CanvasRunRecord) => boolean): Promise<CanvasRunRecord | null> {
+    return this.enqueue(userId, async () => {
+      if (!safeIdentifier(runId)) throw new Error('画布运行标识格式错误')
+      const state = await this.readState(userId)
+      const index = state.runs.findIndex((entry) => entry.runId === runId)
+      if (index < 0) return null
+      const copy = structuredClone(state.runs[index])
+      if (!change(copy)) return null
+      if (copy.runId !== runId || !safeRunRecord(copy, userId)) throw new Error('画布运行记录格式错误')
+      delete copy.imagePreparations
+      state.runs[index] = copy
+      this.recordRunAssetsInState(state, copy)
+      await this.writeState(userId, state)
+      return structuredClone(copy)
+    })
+  }
+
+  private recordRunAssetsInState(state: CanvasRunStateFile, copy: CanvasRunRecord): void {
+    for (const node of copy.nodes) {
+      for (const attempt of node.attempts) {
+        for (const candidate of attempt.candidates) {
+          this.recordAssetInState(state, candidate.asset, candidate.createdAt, attempt.cached ? undefined : {
+            origin: 'generated',
+            runId: copy.runId,
+            graphRevision: copy.graphRevision,
+            nodeId: node.nodeId,
+            attemptId: attempt.attemptId,
+            candidateId: candidate.candidateId,
+            ...(copy.projectId ? { projectId: copy.projectId } : {}),
+            sourceAssetIds: [...(attempt.inputAssetIds ?? [])],
+          })
+        }
+      }
+    }
   }
 
   /** Writes every deferred progress save now, instead of when its timer fires. */

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { aiImageKeptInMemoryMessage, aiImageKeptUnsavedMessage, buildImageDownloadFailureLog, chargedAfterStopAssetTag, createAiImageService, type AiImageAssetWriter, type AiImageDownloadFailureLog } from './ai-image-service'
+import { aiImageKeptInMemoryMessage, aiImageKeptUnsavedMessage, buildImageDownloadFailureLog, chargedAfterStopAssetTag, createAiImageService, type AiImageAssetWriter, type AiImageDownloadFailureLog, type GeneratedAiAsset } from './ai-image-service'
+import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { networkFailureMessages } from './network-failure'
 import { relayQuotaFailureMessages } from './relay-quota-failure'
 
@@ -29,6 +30,7 @@ function setup(
     timeoutMs?: number
     backend?: 'new-api' | 'sub2api'
     onRemoteDownloadFailed?: (entry: AiImageDownloadFailureLog) => void
+    now?: () => number
   } = {},
 ) {
   const credentials = {
@@ -300,6 +302,134 @@ describe('AI image service', () => {
     await expect(service.generate(4, {
       requestId: 'remote-log-throws', group: '生图分组', model: 'gpt-image-2', prompt: '图',
     })).rejects.toThrow(/已生成但下载失败/)
+  })
+
+  // 「重新下载」（yoyo 2026-12-01 回「重下按钮改」）：扣过费没下下来的链接记在主进程里，按请求号再下一次。
+  function linkDownloadFailure(status?: number): Error {
+    return Object.assign(new Error(status ? `图片下载失败，服务返回 ${status}` : '图片下载超时'), {
+      code: 'AI_IMAGE_DOWNLOAD_FAILED', attempts: 5, host: 'download.example', ...(status ? { httpStatus: status } : {}),
+    })
+  }
+
+  it('keeps a paid link that did not download and downloads it again without a new paid request', async () => {
+    const fetchImpl = vi.fn(async () => response({ data: [{ url: 'https://download.example/a.png?token=signed', revised_prompt: '改写' }] })) as unknown as typeof fetch
+    const logged: AiImageDownloadFailureLog[] = []
+    const { service, assets } = setup(fetchImpl, { onRemoteDownloadFailed: (entry) => logged.push(entry) })
+    vi.mocked(assets.storeRemoteUrl).mockRejectedValueOnce(linkDownloadFailure())
+
+    await expect(service.generate(4, {
+      requestId: 'chat-image-1', group: '图片模型', model: 'gpt-image-2', prompt: '一只猫',
+    })).rejects.toThrow(aiImageDownloadMessages.failed)
+    expect(service.hasHeldDownload(7, 'chat-image-1')).toBe(true)
+    // Another account, another project or another request never sees it.
+    expect(service.hasHeldDownload(8, 'chat-image-1')).toBe(false)
+    expect(service.hasHeldDownload(7, 'chat-image-1', 'project-a')).toBe(false)
+    expect(service.hasHeldDownload(7, 'chat-image-2')).toBe(false)
+
+    const assetsBack = await service.retryDownload(7, 'chat-image-1')
+
+    expect(assetsBack).toEqual([expect.objectContaining({ assetId: 'asset-url' })])
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(assets.storeRemoteUrl).toHaveBeenLastCalledWith(7, 'https://download.example/a.png?token=signed', { revisedPrompt: '改写', prompt: '一只猫' })
+    expect(service.hasHeldDownload(7, 'chat-image-1')).toBe(false)
+    await expect(service.retryDownload(7, 'chat-image-1')).rejects.toThrow(aiImageDownloadMessages.expired)
+    expect(logged).toHaveLength(1)
+  })
+
+  it('keeps the link through a failure that may clear up and lets go of it once the server says it is gone', async () => {
+    const fetchImpl = vi.fn(async () => response({ data: [{ url: 'https://download.example/a.png' }] })) as unknown as typeof fetch
+    const logged: AiImageDownloadFailureLog[] = []
+    const { service, assets } = setup(fetchImpl, { onRemoteDownloadFailed: (entry) => logged.push(entry) })
+    vi.mocked(assets.storeRemoteUrl).mockRejectedValueOnce(linkDownloadFailure(404))
+    await expect(service.generate(4, { requestId: 'r-held', group: '图片模型', model: 'gpt-image-2', prompt: '图' })).rejects.toThrow(aiImageDownloadMessages.failed)
+
+    vi.mocked(assets.storeRemoteUrl).mockRejectedValueOnce(linkDownloadFailure())
+    await expect(service.retryDownload(7, 'r-held')).rejects.toThrow(aiImageDownloadMessages.retryFailed)
+    expect(service.hasHeldDownload(7, 'r-held')).toBe(true)
+
+    vi.mocked(assets.storeRemoteUrl).mockRejectedValueOnce(linkDownloadFailure(410))
+    await expect(service.retryDownload(7, 'r-held')).rejects.toThrow(aiImageDownloadMessages.expired)
+    expect(service.hasHeldDownload(7, 'r-held')).toBe(false)
+    expect(logged.map((entry) => entry.manualRetry)).toEqual([undefined, true, true])
+    expect(JSON.stringify(logged)).not.toContain('a.png')
+  })
+
+  it('refuses another account and shares one download between two clicks', async () => {
+    const fetchImpl = vi.fn(async () => response({ data: [{ url: 'https://download.example/a.png' }] })) as unknown as typeof fetch
+    const { service, assets } = setup(fetchImpl)
+    vi.mocked(assets.storeRemoteUrl).mockRejectedValueOnce(linkDownloadFailure())
+    await expect(service.edit(4, {
+      requestId: 'canvas-run:attempt-1', group: '图片模型', model: 'gpt-image-2', prompt: '换姿势', sourceAssetIds: ['a'.repeat(43)], projectId: 'project-a',
+    })).rejects.toThrow(aiImageDownloadMessages.failed)
+
+    await expect(service.retryDownload(8, 'canvas-run:attempt-1', 'project-a')).rejects.toThrow(aiImageDownloadMessages.accountChanged)
+    await expect(service.retryDownload(7, 'canvas-run:attempt-1')).rejects.toThrow(aiImageDownloadMessages.expired)
+
+    let release!: () => void
+    vi.mocked(assets.storeRemoteUrl).mockImplementationOnce(async (_userId, _url, metadata) => {
+      await new Promise<void>((resolve) => { release = resolve })
+      return { assetId: 'asset-again', localUrl: 'xingmang-asset://image/asset-again', mimeType: 'image/png', fileName: 'c.png', ...metadata }
+    })
+    const first = service.retryDownload(7, 'canvas-run:attempt-1', 'project-a')
+    const second = service.retryDownload(7, 'canvas-run:attempt-1', 'project-a')
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    release()
+    await expect(first).resolves.toEqual([expect.objectContaining({ assetId: 'asset-again', projectId: 'project-a' })])
+    await expect(second).resolves.toEqual(await first)
+    expect(assets.storeRemoteUrl).toHaveBeenCalledTimes(2)
+  })
+
+  it('hands back the whole set once the last held link of an answer downloads', async () => {
+    const fetchImpl = vi.fn(async () => response({ data: [{ url: 'https://download.example/1.png' }, { url: 'https://download.example/2.png' }, { url: 'https://download.example/3.png' }] })) as unknown as typeof fetch
+    const { service, assets } = setup(fetchImpl)
+    let stored = 0
+    function storedAsset(): GeneratedAiAsset {
+      stored += 1
+      return { assetId: `asset-${stored}`, localUrl: `xingmang-asset://image/asset-${stored}`, mimeType: 'image/png', fileName: `${stored}.png` }
+    }
+    vi.mocked(assets.storeRemoteUrl)
+      .mockImplementationOnce(async () => storedAsset())
+      .mockRejectedValueOnce(linkDownloadFailure())
+    await expect(service.generate(4, { requestId: 'r-set', group: '图片模型', model: 'gpt-image-2', prompt: '图' })).rejects.toThrow(aiImageDownloadMessages.failed)
+
+    vi.mocked(assets.storeRemoteUrl)
+      .mockImplementationOnce(async () => storedAsset())
+      .mockRejectedValueOnce(linkDownloadFailure())
+    await expect(service.retryDownload(7, 'r-set')).rejects.toThrow(aiImageDownloadMessages.retryFailed)
+
+    vi.mocked(assets.storeRemoteUrl).mockImplementationOnce(async () => storedAsset())
+    await expect(service.retryDownload(7, 'r-set')).resolves.toEqual([
+      expect.objectContaining({ assetId: 'asset-1' }),
+      expect.objectContaining({ assetId: 'asset-2' }),
+      expect.objectContaining({ assetId: 'asset-3' }),
+    ])
+    expect(vi.mocked(assets.storeRemoteUrl).mock.calls.map((call) => call[1])).toEqual([
+      'https://download.example/1.png', 'https://download.example/2.png', 'https://download.example/2.png', 'https://download.example/3.png', 'https://download.example/3.png',
+    ])
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('forgets a held link after a day', async () => {
+    let clock = 1_000
+    const fetchImpl = vi.fn(async () => response({ data: [{ url: 'https://download.example/a.png' }] })) as unknown as typeof fetch
+    const { service, assets } = setup(fetchImpl, { now: () => clock })
+    vi.mocked(assets.storeRemoteUrl).mockRejectedValueOnce(linkDownloadFailure())
+    await expect(service.generate(4, { requestId: 'r-day', group: '图片模型', model: 'gpt-image-2', prompt: '图' })).rejects.toThrow(aiImageDownloadMessages.failed)
+
+    clock += 24 * 60 * 60 * 1000 - 1
+    expect(service.hasHeldDownload(7, 'r-day')).toBe(true)
+    clock += 1
+    expect(service.hasHeldDownload(7, 'r-day')).toBe(false)
+    await expect(service.retryDownload(7, 'r-day')).rejects.toThrow(aiImageDownloadMessages.expired)
+    expect(assets.storeRemoteUrl).toHaveBeenCalledTimes(1)
+  })
+
+  it('holds nothing for an output write failure, which is not a download', async () => {
+    const fetchImpl = vi.fn(async () => response({ data: [{ url: 'https://download.example/a.png' }] })) as unknown as typeof fetch
+    const { service, assets } = setup(fetchImpl)
+    vi.mocked(assets.storeRemoteUrl).mockRejectedValueOnce(new Error('无法写入 output 目录'))
+    await expect(service.generate(4, { requestId: 'r-write', group: '图片模型', model: 'gpt-image-2', prompt: '图' })).rejects.toThrow(/本地保存失败/)
+    expect(service.hasHeldDownload(7, 'r-write')).toBe(false)
   })
 
   it('tells the person not to regenerate when the paid image was set aside (S-1)', async () => {

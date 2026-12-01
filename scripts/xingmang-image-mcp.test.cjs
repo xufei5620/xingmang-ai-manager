@@ -508,11 +508,39 @@ test('MCP server still switches keys when only the first key hit its own spendin
   })
 })
 
-test('MCP server rejects gpt-image-2 sizes that are not multiples of 16', async () => {
-  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests }) => {
-    const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: '1000x1000' } })
-    assert.equal(refused.result.isError, true)
+function sizeRefusal(written, usable) {
+  return `${written} 不可用：宽和高均须为 16 的倍数，且在 256 到 4096 之间。可改用 ${usable}。尚未开始生成，未产生扣费。`
+}
+
+// Sizes the AI wrote in real conversations. The oversized one used to be refused by the relay only after the
+// reference image had been uploaded, and then uploaded again for the next model.
+const refusedSizes = [
+  ['1000x1000', '1008x1008'],
+  ['3504x4960', '2896x4096'],
+  ['4112x1024', '4096x1024'],
+  ['128x128', '256x256'],
+]
+
+test('MCP server refuses a written size gpt-image-2 cannot draw before sending anything and names the nearest one', async () => {
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  await withServer(config, ok, async ({ call, requests, root }) => {
+    const imagePath = path.join(root, 'source.png')
+    await writeFile(imagePath, pngBytes)
+    for (const [written, usable] of refusedSizes) {
+      const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: written } })
+      assert.equal(refused.result.isError, true)
+      assert.deepEqual(refused.result.content, [{ type: 'text', text: sizeRefusal(written, usable) }])
+      const edit = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: written, images: [imagePath] } })
+      assert.deepEqual(edit.result.content, [{ type: 'text', text: sizeRefusal(written, usable) }])
+    }
     assert.equal(requests.length, 0)
+
+    // The largest size the relay takes goes out as written.
+    const largest = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: '4096x4096' } })
+    assert.ok(!largest.result.isError, JSON.stringify(largest.result))
+    const tall = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: '2048x2896' } })
+    assert.ok(!tall.result.isError, JSON.stringify(tall.result))
+    assert.deepEqual(requests.map((request) => jsonBody(request).size), ['4096x4096', '2048x2896'])
   })
 })
 
@@ -912,7 +940,9 @@ globalThis.fetch = function (input, init) {
     child.stdout.on('data', (chunk) => { stdout += chunk })
     child.stderr.on('data', (chunk) => { stderr += chunk })
     const code = await new Promise((resolve) => child.once('close', resolve))
-    return { code, stdout, stderr, requests }
+    // The throwaway root is gone once this returns: a test that needs to look inside does it here.
+    const inspected = options.inspect ? await options.inspect(root) : undefined
+    return { code, stdout, stderr, requests, inspected }
   } finally {
     await new Promise((resolve) => httpServer.close(resolve))
     await rm(root, { recursive: true, force: true })
@@ -1065,6 +1095,101 @@ test('generate script exits with code 3 and a fixed diagnosis when the command c
   // Every other failure keeps exit code 1.
   const refused = await runGenerate(config, () => ({ status: 400, body: { error: { message: 'bad prompt' } } }), [])
   assert.equal(refused.code, 1)
+})
+
+test('generate script creates the output folder before drawing', async () => {
+  const done = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, (root) => {
+    return ['--out', path.join(root, 'outputs', 'today', 'cat.png')]
+  }, {
+    async inspect(root) {
+      return {
+        image: await readFile(path.join(root, 'outputs', 'today', 'cat.png')),
+        names: await readdir(path.join(root, 'outputs', 'today')),
+      }
+    },
+  })
+  assert.equal(done.code, 0, done.stderr)
+  assert.match(done.stdout.trim(), /outputs[\\/]today[\\/]cat\.png$/)
+  assert.deepEqual(done.inspected.image, Buffer.from(fixture, 'base64'))
+  // The empty file that proved the folder takes writes is gone again.
+  assert.deepEqual(done.inspected.names, ['cat.png'])
+  assert.equal(done.requests.length, 1)
+})
+
+test('generate script refuses a location it cannot save to before any request is sent', async () => {
+  // A plain file where the folder should be: making the folder fails on every platform, and for root too.
+  const blocked = await runGenerate({ codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'taken'), 'not a folder')
+    return ['--out', path.join(root, 'taken', 'cat.png')]
+  })
+  assert.equal(blocked.code, 1)
+  assert.equal(blocked.stdout, '')
+  assert.match(blocked.stderr.trim(), /^保存位置无法写入：.*taken。尚未开始生成，未产生扣费；请把 --out 换成可以写入的位置后重新运行。$/)
+  assert.equal(blocked.requests.length, 0)
+
+  const folder = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await mkdir(path.join(root, 'album'))
+    return ['--out', path.join(root, 'album')]
+  })
+  assert.equal(folder.code, 1)
+  assert.equal(folder.stdout, '')
+  assert.match(folder.stderr.trim(), /^--out 需要写到文件名，.*album 是一个文件夹。尚未开始生成，未产生扣费；请改成文件路径后重新运行。$/)
+  assert.equal(folder.requests.length, 0)
+})
+
+test('generate script refuses a folder the sandbox made read-only before any request is sent', {
+  // Root writes through the mode bits, and Windows does not take write access away with chmod.
+  skip: process.platform === 'win32' || process.getuid() === 0,
+}, async () => {
+  const blocked = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await mkdir(path.join(root, 'locked'), { mode: 0o555 })
+    return ['--out', path.join(root, 'locked', 'cat.png')]
+  })
+  assert.equal(blocked.code, 1)
+  assert.match(blocked.stderr, /^保存位置无法写入：/)
+  assert.equal(blocked.requests.length, 0)
+})
+
+test('generate script keeps a drawn image in the temp folder when the chosen location stops taking it', async () => {
+  // The folder passed the check before the request; the file name the image ends up with (--out plus
+  // the extension of what came back) is taken by a folder, so the write after drawing fails.
+  const tempHome = await realpath(await mkdtemp(path.join(os.tmpdir(), 'xingmang-image-fallback-')))
+  try {
+    const done = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+      await mkdir(path.join(root, 'cat.png'))
+      return ['--out', path.join(root, 'cat')]
+    }, { env: { TMPDIR: tempHome, TEMP: tempHome, TMP: tempHome } })
+    assert.equal(done.code, 0, done.stderr)
+    assert.equal(done.requests.length, 1)
+    const saved = done.stdout.trim()
+    assert.equal(path.basename(saved), 'cat.png')
+    assert.equal(path.dirname(path.dirname(await realpath(saved))), tempHome)
+    assert.deepEqual(await readFile(saved), Buffer.from(fixture, 'base64'))
+    assert.ok(done.stderr.includes(`原保存位置写入失败，图片已保存到备用位置：${saved}`), done.stderr)
+    assert.match(done.stderr, /已用 gpt-image-2 出图/)
+  } finally {
+    await rm(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('generate script says the image was charged when it can be saved nowhere', async () => {
+  // The temp folder itself is a plain file, so the spare location fails as well.
+  const tempHome = await realpath(await mkdtemp(path.join(os.tmpdir(), 'xingmang-image-fallback-')))
+  try {
+    const blockedTemp = path.join(tempHome, 'not-a-folder')
+    await writeFile(blockedTemp, 'x')
+    const failed = await runGenerate({ codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', fallbackModels: ['gpt-image-2.5-flare'] }, ok, async (root) => {
+      await mkdir(path.join(root, 'cat.png'))
+      return ['--out', path.join(root, 'cat')]
+    }, { env: { TMPDIR: blockedTemp, TEMP: blockedTemp, TMP: blockedTemp } })
+    assert.equal(failed.code, 1)
+    assert.equal(failed.stdout, '')
+    assert.equal(failed.stderr.trim(), '图片已生成，但原保存位置和备用位置均写入失败。本次已扣费，请勿立即重新生成；请先确认磁盘空间和保存位置。')
+    // Drawn once: a failed save never asks the relay for the picture again.
+    assert.equal(failed.requests.length, 1)
+  } finally {
+    await rm(tempHome, { recursive: true, force: true })
+  }
 })
 
 test('generate script turns a relay error without a reason into a plain sentence', async () => {
@@ -1249,6 +1374,83 @@ test('generate script converts size tiers, aspect ratios and background', async 
   const odd = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, ['--size', '1000x1000'])
   assert.equal(odd.code, 1)
   assert.match(odd.stderr, /16 的倍数/)
+})
+
+test('generate script refuses a written size gpt-image-2 cannot draw before sending anything and names the nearest one', async () => {
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  for (const [written, usable] of refusedSizes) {
+    const refused = await runGenerate(config, ok, async (root) => {
+      await writeFile(path.join(root, 'a.png'), pngBytes)
+      return ['--size', written, '--image', path.join(root, 'a.png')]
+    })
+    assert.equal(refused.code, 1)
+    assert.equal(refused.stdout, '')
+    assert.equal(refused.stderr.trim(), sizeRefusal(written, usable))
+    assert.equal(refused.requests.length, 0)
+  }
+  const largest = await runGenerate(config, ok, ['--size', '4096x4096'])
+  assert.equal(largest.code, 0, largest.stderr)
+  assert.deepEqual(largest.requests.map((request) => jsonBody(request).size), ['4096x4096'])
+
+  // A series this script has no rules for is left to the relay, and the gpt-image-2 defaults the size does not fit are skipped.
+  function nothingAvailable() {
+    return { status: 503, body: { error: { message: 'No available compatible accounts' } } }
+  }
+  const other = await runGenerate(config, nothingAvailable, ['--model', 'gpt-image-4', '--size', '5000x5000'])
+  assert.equal(other.code, 1)
+  // Once with each key, and never with the defaults.
+  assert.deepEqual(requestedModels(other.requests), ['gpt-image-4', 'gpt-image-4'])
+})
+
+test('generate script names the size it actually drew next to the model', async () => {
+  const drawn = await runGenerate({ apiKey: 'sk-test-not-real' }, respondWithImage(pngHeader(2048, 1152)), ['--size', '2K', '--aspect', '16:9'])
+  assert.equal(drawn.code, 0, drawn.stderr)
+  assert.equal(drawn.stderr.trim().split('\n').at(-1), '已用 gpt-image-2 出图，2048x1152')
+  // Bytes whose size cannot be read still finish; the line just leaves the size out.
+  const unreadable = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, [])
+  assert.equal(unreadable.code, 0, unreadable.stderr)
+  assert.equal(unreadable.stderr.trim().split('\n').at(-1), '已用 gpt-image-2 出图')
+})
+
+test('generate script and the MCP server agree on which written sizes gpt-image-2 takes', async () => {
+  const { nearestUsableSize, customSizeProblem } = await import(pathToFileURL(generatePath).href)
+  for (const [written, usable] of refusedSizes) {
+    const [width, height] = written.split('x').map(Number)
+    assert.equal(customSizeProblem(width, height), sizeRefusal(written, usable))
+  }
+  for (const [width, height] of [[256, 256], [1024, 1024], [2048, 2896], [4096, 4096], [3840, 2160], [4096, 256]]) {
+    assert.equal(customSizeProblem(width, height), '', `${width}x${height}`)
+    assert.deepEqual(nearestUsableSize(width, height), { width, height })
+  }
+  const generate = await readFile(generatePath, 'utf8')
+  const server = await readFile(serverPath, 'utf8')
+  for (const shared of [
+    'const CUSTOM_SIZE_MIN_SIDE = 256',
+    'const CUSTOM_SIZE_MAX_SIDE = 4096',
+    'const scale = Math.min(1, CUSTOM_SIZE_MAX_SIDE / Math.max(width, height, 1))',
+    'return Math.min(CUSTOM_SIZE_MAX_SIDE, Math.max(CUSTOM_SIZE_MIN_SIDE, Math.round(side * scale / 16) * 16))',
+    'return side >= CUSTOM_SIZE_MIN_SIDE && side <= CUSTOM_SIZE_MAX_SIDE && side % 16 === 0',
+    'return `${width}x${height} 不可用：宽和高均须为 16 的倍数，且在 ${CUSTOM_SIZE_MIN_SIDE} 到 ${CUSTOM_SIZE_MAX_SIDE} 之间。可改用 ${nearest.width}x${nearest.height}。尚未开始生成，未产生扣费。`',
+  ]) {
+    assert.ok(generate.includes(shared), shared)
+    assert.ok(server.includes(shared), shared)
+  }
+  // The same rule the app itself draws by, so a size refused in one place is not accepted in the other.
+  const protocol = await readFile(path.resolve(__dirname, '..', 'electron', 'ai-chat-protocol.ts'), 'utf8')
+  assert.match(protocol, /const GPT_IMAGE_2_POLICY: ImageSizePolicy = \{\s+kind: 'divisible',\s+divisor: 16,\s+min: 256,\s+max: 4096,/)
+})
+
+test('generate script always suggests a size gpt-image-2 takes with random inputs', async () => {
+  const fc = require('fast-check')
+  const { nearestUsableSize, customSizeProblem } = await import(pathToFileURL(generatePath).href)
+  fc.assert(fc.property(fc.integer({ min: 0, max: 99999 }), fc.integer({ min: 0, max: 99999 }), (width, height) => {
+    const nearest = nearestUsableSize(width, height)
+    // Whatever was written, the suggestion itself passes the check, so following it never loops.
+    assert.equal(customSizeProblem(nearest.width, nearest.height), '')
+    // A size that already passes is never moved.
+    if (!customSizeProblem(width, height)) assert.deepEqual(nearest, { width, height })
+    else assert.ok(customSizeProblem(width, height).includes(`可改用 ${nearest.width}x${nearest.height}。`))
+  }))
 })
 
 test('generate script edits with several reference images as image[]', async () => {

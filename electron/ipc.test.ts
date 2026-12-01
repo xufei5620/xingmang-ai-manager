@@ -1195,6 +1195,7 @@ describe('registerIpcHandlers', () => {
     const imageService = {
       generate: vi.fn(async () => []),
       edit: vi.fn(async () => []),
+      retryDownload: vi.fn(async () => []),
       cancel: vi.fn(() => ({ canceled: true, mayStillComplete: true })),
       cancelSender: vi.fn(() => 0),
       cancelUser: vi.fn(() => 0),
@@ -1279,6 +1280,17 @@ describe('registerIpcHandlers', () => {
       expect(() => generateImage(trustedEvent(undefined, 17), { ...base, sourceAssetIds })).toThrow('生图参考图格式错误')
     }
     expect(imageService.edit).not.toHaveBeenCalled()
+
+    // 重新下载 names only the request: the link stays in the main process and
+    // is looked up for the account signed in now, never one the page names.
+    const retryDownload = electronMocks.handlers.get('chat:retry-image-download')!
+    await expect(retryDownload(trustedEvent(undefined, 17), 'image-1')).resolves.toEqual([])
+    expect(imageService.retryDownload).toHaveBeenCalledWith(7, 'image-1')
+    expect(() => retryDownload(trustedEvent('https://attacker.example/', 9), 'image-1')).toThrow('已拒绝来自非应用页面的操作请求')
+    for (const requestId of ['', 42, { requestId: 'image-1' }, 'x'.repeat(161)]) {
+      expect(() => retryDownload(trustedEvent(undefined, 17), requestId)).toThrow('生图请求标识')
+    }
+    expect(imageService.retryDownload).toHaveBeenCalledOnce()
 
     const cancel = electronMocks.handlers.get('chat:cancel')!
     expect(cancel(trustedEvent(undefined, 22), 'request-1')).toEqual({

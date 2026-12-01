@@ -1366,6 +1366,52 @@ export function inspectCodexDaemonAutoStart(
   }
 }
 
+/**
+ * 当前 model_provider 那张星芒连接表上的 supports_websockets（Codex 长连接开关），连同当前型号算不算 GPT
+ * （codexModelUsesRelayWebsockets：星芒按型号写这个开关，GPT 写 true、别家写 false）。
+ * 'unset' = 那张表上没写这个键：命令行和 VS Code 插件把自定义连接表当关处理，桌面端不看这个键。
+ * 不是布尔值的也算 'unset'：Codex 读不进来。
+ *
+ * 一键检测拿它告诉客服，客户的 Codex 每轮都重新上传整段对话，是开关卡在关、根本没写，还是线路停在
+ * Cloudflare（服务端对线路1 的 WebSocket 握手回 426，开着也会退回普通请求）。
+ */
+export type CodexRelayWebsockets = 'on' | 'off' | 'unset'
+
+export interface CodexRelayWebsocketsInspection {
+  setting: CodexRelayWebsockets
+  gptModel: boolean
+}
+
+/** 当前连接表不是星芒自己那张（没有、别家中转、官方登录）时是 null：那不是星芒能说的事。 */
+export function codexRelayWebsocketsSetting(
+  parsed: Record<string, unknown>,
+  siteBaseUrl: string,
+): CodexRelayWebsocketsInspection | null {
+  const providerName = typeof parsed.model_provider === 'string' ? parsed.model_provider.trim() : ''
+  const providers = isJsonRecord(parsed.model_providers) ? parsed.model_providers : {}
+  const entry = providerName ? providers[providerName] : undefined
+  if (!isJsonRecord(entry) || !isOwnCodexRelayEntry(entry, siteBaseUrl)) return null
+  const value = entry.supports_websockets
+  return {
+    setting: value === true ? 'on' : value === false ? 'off' : 'unset',
+    gptModel: typeof parsed.model === 'string' && codexModelUsesRelayWebsockets(parsed.model),
+  }
+}
+
+/** 只读不改；没有这份配置、读不了或读不懂时是 null，配置坏没坏由 Codex 那一项自己去说。 */
+export function inspectCodexRelayWebsockets(
+  siteBaseUrl: string,
+  rootsInput: ProviderConfigRoots = defaultProviderConfigRoots(),
+): CodexRelayWebsocketsInspection | null {
+  const configPath = codexConfigSnapshotPaths(normalizeProviderConfigRoots(rootsInput)).active
+  try {
+    const content = readTrustConfigText(configPath, path.dirname(configPath), '现有 Codex config.toml')
+    return content === null ? null : codexRelayWebsocketsSetting(TOML.parse(content), siteBaseUrl)
+  } catch {
+    return null
+  }
+}
+
 function stripCodexRelayFromConfig(
   parsed: Record<string, unknown>,
   siteBaseUrl: string,

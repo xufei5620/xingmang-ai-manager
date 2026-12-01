@@ -6,7 +6,13 @@
 import { activeProviderIds, cliCatalog, type ProviderId } from './catalog'
 import type { ProviderConfigRoots } from './codex-home'
 import { runCommand, trustedCommandEnvironment } from './command-runner'
-import { inspectCodexDaemonAutoStart, type CodexDaemonAutoStart, type NativeConfigInspection } from './config-files'
+import {
+  inspectCodexDaemonAutoStart,
+  inspectCodexRelayWebsockets,
+  type CodexDaemonAutoStart,
+  type CodexRelayWebsocketsInspection,
+  type NativeConfigInspection,
+} from './config-files'
 import type { CheckDefinition, CheckOutcome, DiagnosticItem, DiagnosticToolStatus } from './diagnostics'
 import { relayLineNames, scannedCodexDesktopStatus, type DiagnosticsContext } from './diagnostics-context'
 import { pathForDisplay, pathOrIdentifierForDisplay, safeUrlForDisplay } from './diagnostics-redaction'
@@ -94,6 +100,15 @@ const codexDaemonAutoStartNames: Readonly<Record<CodexDaemonAutoStart, string>> 
   on: '开',
   off: '关',
   default: '未设置（0.157 起默认开启）',
+}
+
+// 同一份报告里的「Codex 长连接」：长连接时 Codex 每轮只传新增的那段，普通请求每轮都把整段对话重新上传。
+// 客户的 Codex 慢、上传多时，客服先看这一行是开关卡在关、没写，还是开着（那就看线路：线路1 由服务端回 426 退回普通请求）。
+// 跟后台服务那行一样只进报告、不改检查结果：别家型号写关是星芒按型号写的，本来就对。
+function codexRelayWebsocketsName({ setting, gptModel }: CodexRelayWebsocketsInspection): string {
+  if (setting === 'on') return gptModel ? '开' : '开（当前不是 GPT 型号，长连接可能连不上）'
+  if (setting === 'off') return gptModel ? '关（当前是 GPT 型号：每轮都会重新上传整段对话）' : '关（当前不是 GPT 型号，本来就不走长连接）'
+  return gptModel ? '未设置（命令行当关处理：每轮都会重新上传整段对话）' : '未设置'
 }
 
 function providerOutcome(provider: ProviderId, inspection: NativeConfigInspection, roots: ProviderConfigRoots, current?: ProviderRelayLine): CheckOutcome {
@@ -237,7 +252,16 @@ export function buildToolChecks(context: DiagnosticsContext): CheckDefinition[] 
         const outcome = providerOutcome(provider, inspection, displayRoots, current)
         if (provider !== 'codex' || outcome.state !== 'pass') return outcome
         const daemon = inspectCodexDaemonAutoStart(providerRoots)
-        return daemon ? { ...outcome, details: { ...outcome.details, daemonAutoStart: codexDaemonAutoStartNames[daemon] } } : outcome
+        const websockets = inspectCodexRelayWebsockets(toolSite.providerBaseUrls.codex, providerRoots)
+        if (!daemon && !websockets) return outcome
+        return {
+          ...outcome,
+          details: {
+            ...outcome.details,
+            ...(daemon ? { daemonAutoStart: codexDaemonAutoStartNames[daemon] } : {}),
+            ...(websockets ? { responsesWebsocket: codexRelayWebsocketsName(websockets) } : {}),
+          },
+        }
       },
     })),
   ]
