@@ -27,7 +27,7 @@ jobs:
           ASAR=$(unzip -Z1 pkg.msix | grep -E '(^|/)resources/app\.asar$' | head -1)
           echo "asar path: $ASAR"
           unzip -o -q pkg.msix "$ASAR" -d x
-          npx --yes @electron/asar@3.2.17 extract "x/$ASAR" out
+          npx --yes @electron/asar@3.2.17 extract "x/$ASAR" out 2>&1 | grep -v "^ *at " | tail -5 || true
           find out -maxdepth 3 -type d | head -40
           find out -name '*.js' -size +200k | head -40
           grep -rho '"version": *"[^"]*"' out/package.json || true
