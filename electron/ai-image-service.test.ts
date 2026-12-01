@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { aiImageKeptInMemoryMessage, aiImageKeptUnsavedMessage, buildImageDownloadFailureLog, chargedAfterStopAssetTag, createAiImageService, type AiImageAssetWriter, type AiImageDownloadFailureLog } from './ai-image-service'
+import { aiImageKeptInMemoryMessage, aiImageKeptUnsavedMessage, buildImageDownloadFailureLog, chargedAfterStopAssetTag, createAiImageService, type AiImageAssetWriter, type AiImageDownloadFailureLog, type GeneratedAiAsset } from './ai-image-service'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { networkFailureMessages } from './network-failure'
 import { relayQuotaFailureMessages } from './relay-quota-failure'
@@ -377,6 +377,36 @@ describe('AI image service', () => {
     await expect(first).resolves.toEqual([expect.objectContaining({ assetId: 'asset-again', projectId: 'project-a' })])
     await expect(second).resolves.toEqual(await first)
     expect(assets.storeRemoteUrl).toHaveBeenCalledTimes(2)
+  })
+
+  it('hands back the whole set once the last held link of an answer downloads', async () => {
+    const fetchImpl = vi.fn(async () => response({ data: [{ url: 'https://download.example/1.png' }, { url: 'https://download.example/2.png' }, { url: 'https://download.example/3.png' }] })) as unknown as typeof fetch
+    const { service, assets } = setup(fetchImpl)
+    let stored = 0
+    function storedAsset(): GeneratedAiAsset {
+      stored += 1
+      return { assetId: `asset-${stored}`, localUrl: `xingmang-asset://image/asset-${stored}`, mimeType: 'image/png', fileName: `${stored}.png` }
+    }
+    vi.mocked(assets.storeRemoteUrl)
+      .mockImplementationOnce(async () => storedAsset())
+      .mockRejectedValueOnce(linkDownloadFailure())
+    await expect(service.generate(4, { requestId: 'r-set', group: '图片模型', model: 'gpt-image-2', prompt: '图' })).rejects.toThrow(aiImageDownloadMessages.failed)
+
+    vi.mocked(assets.storeRemoteUrl)
+      .mockImplementationOnce(async () => storedAsset())
+      .mockRejectedValueOnce(linkDownloadFailure())
+    await expect(service.retryDownload(7, 'r-set')).rejects.toThrow(aiImageDownloadMessages.retryFailed)
+
+    vi.mocked(assets.storeRemoteUrl).mockImplementationOnce(async () => storedAsset())
+    await expect(service.retryDownload(7, 'r-set')).resolves.toEqual([
+      expect.objectContaining({ assetId: 'asset-1' }),
+      expect.objectContaining({ assetId: 'asset-2' }),
+      expect.objectContaining({ assetId: 'asset-3' }),
+    ])
+    expect(vi.mocked(assets.storeRemoteUrl).mock.calls.map((call) => call[1])).toEqual([
+      'https://download.example/1.png', 'https://download.example/2.png', 'https://download.example/2.png', 'https://download.example/3.png', 'https://download.example/3.png',
+    ])
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
   })
 
   it('forgets a held link after a day', async () => {

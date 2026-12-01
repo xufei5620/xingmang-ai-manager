@@ -2,6 +2,7 @@ import { StrictMode, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { AiChatAsset, AiChatGroupSummary, AiChatHistoryFlushRequest, AiChatHistorySnapshot, AiChatHistoryWrite, AiChatPreparedGroup, AiChatStreamEvent, AiChatTextFile, AiVideoClip, AiVideoGenerateInput, AiVideoProgressEvent, XingmangApi } from '../../../../electron/ipc-contract'
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
+import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { assetThumbnailUrl } from '../../../../electron/asset-thumbnail'
 import type { ChatBridge, ChatVideoBridge } from './api'
 import { writeSharedImageSettings, type SharedImageSettings } from './image-settings'
@@ -156,6 +157,10 @@ async function savedWorkspace(scope = 'xm-account:7') {
 }
 // 选文字文件框每次交回什么由测试排好（chatHarness.queueTextFiles），排空了就当客户点了取消。
 const textFilePicks: Array<AiChatTextFile[] | Error> = []
+// 「重新下载」每点一次交回什么由测试排好（chatHarness.queueDownloadRetry）：ok 交回图，hold 一直不回（看「正在重新下载…」），
+// 其余是主进程那几句没成的话。排空了就当下成了。
+const downloadRetries: string[] = []
+let releaseDownloadRetry: (() => void) | undefined
 const bridge: ChatBridge = {
   listAiChatGroups: async () => {
     record('groups')
@@ -169,6 +174,13 @@ const bridge: ChatBridge = {
   prepareAiChatGroup: async (group) => { record('prepare', group); if (failingPreparation === group || failingPreparation === 'all') throw new Error('network error'); if (query.has('deferPreparation') && group === 'group-a') return new Promise<AiChatPreparedGroup>((resolve) => { preparations.push({ group, resolve }) }); const models = query.has('preferredGroup') && group === (query.has('sub2api') ? 'Codex_pro' : 'GPT') ? ['other-model', 'gpt-5.6-sol'] : group === 'group-a' ? ['gpt-test', 'gpt-image-2', 'gpt-image-1.5', 'gemini-3.1-flash-image', 'claude-test', ...(videoFeature ? ['grok-imagine-video-1.5', 'minimax-h3-base'] : [])] : ['other-model', 'grok-imagine-image']; return { group, models, keyCreated: false } },
   startAiChat: async (input) => { record('start', input); return { accepted: true, requestId: input.requestId } },
   generateAiImage: async (input) => { record('image', input); return new Promise<AiChatAsset[]>((resolve, reject) => { images.set(input.requestId, { resolve, reject }) }) },
+  retryAiImageDownload: async (requestId) => {
+    record('retry-download', requestId)
+    const outcome = downloadRetries.shift() ?? 'ok'
+    if (outcome === 'hold') await new Promise<void>((resolve) => { releaseDownloadRetry = resolve })
+    else if (outcome !== 'ok') throw new Error(`Error invoking remote method 'chat:retry-image-download': Error: ${outcome}`)
+    return [{ ...imageAsset, assetId: `d${String(calls.length).padStart(42, '0')}`, fileName: 'redownloaded.png' }]
+  },
   cancelAiChat: async (requestId) => { record('cancel', requestId); if (query.has('cancelReject')) { images.get(requestId)?.reject(new Error('request canceled')); await Promise.resolve() } return { canceled: true, mayStillComplete: images.has(requestId) } },
   onAiChatStream: (listener) => { listeners.add(listener); return () => { listeners.delete(listener) } },
   copyAiChatAsset: async (assetId) => { record('copy-asset', assetId); if (assetGone) throw assetGoneError('chat:copy-asset') },
@@ -205,7 +217,7 @@ function askBeforeQuit(requestId: string): Promise<void> {
   })
 }
 declare global {
-  interface Window { chatHarness: { shareImageSettings: (settings: SharedImageSettings) => void; calls: typeof calls; askBeforeQuit: typeof askBeforeQuit; emit: (event: AiChatStreamEvent) => void; completeImage: (requestId: string) => void; failImage: (requestId: string) => void; finishPreparation: () => void; switchScope: (id: number) => void; resetGroupFailure: () => void; setActive: (active: boolean) => void; setGroups: (names: string[]) => void; failGroupList: () => void; failPreparation: (group: string | null) => void; deferGroupList: () => void; releaseGroupList: () => void; savedWorkspace: typeof savedWorkspace; breakConversation: typeof breakConversation; asideFiles: typeof asideFiles; failHistoryWrites: (fail: boolean) => void; failHistoryReads: (fail: boolean) => void; releaseHistoryReads: () => void; openParameters: () => void; queueTextFiles: (files: AiChatTextFile[] | string) => void; videoProgress: (event: AiVideoProgressEvent) => void; completeVideo: (requestId: string) => void; failVideo: (requestId: string, message: string) => void; holdVideoUnsent: (requestId: string) => void; finishVideoResume: (requestId: string, outcome: string) => void; waitingVideos: () => { jobs: string[]; resumes: string[] } } }
+  interface Window { chatHarness: { shareImageSettings: (settings: SharedImageSettings) => void; calls: typeof calls; askBeforeQuit: typeof askBeforeQuit; emit: (event: AiChatStreamEvent) => void; completeImage: (requestId: string) => void; failImage: (requestId: string) => void; failImageDownload: (requestId: string) => void; queueDownloadRetry: (...outcomes: string[]) => void; releaseDownloadRetry: () => void; finishPreparation: () => void; switchScope: (id: number) => void; resetGroupFailure: () => void; setActive: (active: boolean) => void; setGroups: (names: string[]) => void; failGroupList: () => void; failPreparation: (group: string | null) => void; deferGroupList: () => void; releaseGroupList: () => void; savedWorkspace: typeof savedWorkspace; breakConversation: typeof breakConversation; asideFiles: typeof asideFiles; failHistoryWrites: (fail: boolean) => void; failHistoryReads: (fail: boolean) => void; releaseHistoryReads: () => void; openParameters: () => void; queueTextFiles: (files: AiChatTextFile[] | string) => void; videoProgress: (event: AiVideoProgressEvent) => void; completeVideo: (requestId: string) => void; failVideo: (requestId: string, message: string) => void; holdVideoUnsent: (requestId: string) => void; finishVideoResume: (requestId: string, outcome: string) => void; waitingVideos: () => { jobs: string[]; resumes: string[] } } }
 }
 function Fixture() {
   const [scope, setScope] = useState(query.has('sub2api') ? 'api-account:7' : 'xm-account:7')
@@ -214,7 +226,11 @@ function Fixture() {
   const [openParameters, setOpenParameters] = useState(query.has('openParameters'))
   // context.setOffline() 翻的是 navigator.onLine；App 里同一个信号交给 OnlineStatusContext。
   const online = useBrowserOnline()
-  window.chatHarness = { calls, askBeforeQuit, emit: (event) => { for (const listener of listeners) listener(event) }, completeImage: (id) => images.get(id)?.resolve([imageAsset]), failImage: (id) => images.get(id)?.reject(new Error('network error')), finishPreparation: () => { for (const item of preparations) item.resolve({ group: item.group, models: ['gpt-test', 'gpt-image-2'], keyCreated: false }) }, switchScope: (id) => { userId = id; setScope(`xm-account:${id}`) }, resetGroupFailure: () => { failedGroupList = false }, setActive,
+  window.chatHarness = { calls, askBeforeQuit, emit: (event) => { for (const listener of listeners) listener(event) }, completeImage: (id) => images.get(id)?.resolve([imageAsset]), failImage: (id) => images.get(id)?.reject(new Error('network error')),
+    failImageDownload: (id) => images.get(id)?.reject(new Error(`Error invoking remote method 'chat:generate-image': Error: ${aiImageDownloadMessages.failed}`)),
+    queueDownloadRetry: (...outcomes) => { downloadRetries.push(...outcomes) },
+    releaseDownloadRetry: () => { releaseDownloadRetry?.(); releaseDownloadRetry = undefined },
+    finishPreparation: () => { for (const item of preparations) item.resolve({ group: item.group, models: ['gpt-test', 'gpt-image-2'], keyCreated: false }) }, switchScope: (id) => { userId = id; setScope(`xm-account:${id}`) }, resetGroupFailure: () => { failedGroupList = false }, setActive,
     setGroups: (names) => { groupOverride = names.map((name) => ({ name, description: name, ratio: 1 })) },
     failGroupList: () => { failedGroupList = true },
     failPreparation: (group) => { failingPreparation = group },

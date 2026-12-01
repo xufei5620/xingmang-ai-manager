@@ -132,6 +132,8 @@ interface HeldImageDownload {
   projectId?: string
   /** 还没存下的链接，按回包里的次序；存下一张去掉一张。 */
   entries: Array<{ url: string; metadata?: AiImageStoreMetadata }>
+  /** 这一单已经存下的图（出图当时存下的、上次重新下载存下的），全部下完时连同它们一起交回，那条回复显示整组。 */
+  recovered: GeneratedAiAsset[]
   heldUntil: number
   /** 正在重新下载的那一次：连点两下共用它，不会同时下两遍。 */
   retrying?: Promise<GeneratedAiAsset[]>
@@ -514,6 +516,7 @@ export function createAiImageService(options: {
                 entries: entries.slice(index).flatMap((pending) => pending.url && !pending.b64Json
                   ? [{ url: pending.url, ...(metadataFor(pending) ? { metadata: metadataFor(pending) } : {}) }]
                   : []),
+                recovered: [...results],
                 heldUntil: now() + HELD_DOWNLOAD_TTL_MS,
               })
               throw new Error(aiImageDownloadMessages.failed, { cause: error })
@@ -699,11 +702,10 @@ export function createAiImageService(options: {
   }
 
   async function downloadHeld(held: HeldImageDownload): Promise<GeneratedAiAsset[]> {
-    const results: GeneratedAiAsset[] = []
     while (held.entries.length > 0) {
       const [entry] = held.entries
       try {
-        results.push(await options.assets.storeRemoteUrl(held.userId, entry.url, entry.metadata))
+        held.recovered.push(await options.assets.storeRemoteUrl(held.userId, entry.url, entry.metadata))
         held.entries.shift()
       } catch (error) {
         if (isAssetDownloadError(error)) {
@@ -724,7 +726,7 @@ export function createAiImageService(options: {
         if (held.entries.length === 0) heldDownloads.delete(held.requestId)
       }
     }
-    return results
+    return [...held.recovered]
   }
 
   // The request is already out and paid for, so the stop only releases the
