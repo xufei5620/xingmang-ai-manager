@@ -26,21 +26,31 @@ jobs:
           New-Item -ItemType Directory -Force -Path C:\probe | Out-Null
           Set-Location C:\probe
           & curl.exe -fsSL --max-time 900 https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix -o pkg.msix
-          (Get-Item pkg.msix).Length
           [System.Environment]::OSVersion.VersionString
+          'EnableLUA ' + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
           Add-AppxPackage -Path C:\probe\pkg.msix -ErrorAction Stop
-          Get-AppxPackage -Name 'OpenAI.Codex*' | Format-List PackageFullName, Status
+          Get-AppxPackage -Name 'OpenAI.Codex*' | Format-List PackageFullName, PackageFamilyName, Status
           Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Format-List Name, State, StartMode, ProcessId
-          # The reset under a limited token runs this file; it reports into limited-<label>.txt.
           $script = @'
-          param([string]$Label)
-          $out = 'C:\probe\limited-' + $Label + '.txt'
+          param([string]$Label, [switch]$Register)
+          $out = 'C:\probe\out-' + $Label + '.txt'
           function Say([string]$t) { Add-Content -LiteralPath $out -Value $t -Encoding UTF8 }
           try {
             Import-Module Appx -ErrorAction Stop
+            Say ('user: ' + [System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
             Say ('groups: ' + ((whoami.exe /groups | Select-String 'Mandatory Label|S-1-5-32-544') -join ' | '))
+            if ($Register) {
+              $t = Get-Date
+              try {
+                Add-AppxPackage -RegisterByFamilyName -MainPackage 'OpenAI.Codex_2p2nqsd0c76g0' -ErrorAction Stop
+                Say ('REGISTER ' + $Label + ': ok in ' + [int]((Get-Date) - $t).TotalSeconds + ' s')
+              } catch {
+                Say ('REGISTER ' + $Label + ': failed 0x' + ('{0:X8}' -f $_.Exception.HResult) + ' ' + ($_.Exception.Message -replace '\s+', ' '))
+              }
+            }
             $pkg = Get-AppxPackage -Name 'OpenAI.Codex*' | Select-Object -First 1
             Say ('package: ' + $pkg.PackageFullName)
+            if (-not $pkg) { Say 'DONE'; exit 0 }
             $svc = Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1
             Say ('service before: ' + $svc.State)
             $t = Get-Date
@@ -52,56 +62,53 @@ jobs:
               Say ('hresult 0x' + ('{0:X8}' -f $_.Exception.HResult))
               Say ('message ' + ($_.Exception.Message -replace '\s+', ' '))
             }
+            Start-Sleep -Seconds 4
             $svc = Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1
             Say ('service after: ' + $svc.State)
+            Say ('package after: ' + (Get-AppxPackage -Name 'OpenAI.Codex*' | Select-Object -First 1).Status)
           } catch { Say ('script failed: ' + $_.Exception.Message) }
           Say 'DONE'
           '@
-          Set-Content -LiteralPath C:\probe\reset-limited.ps1 -Value $script -Encoding UTF8
-          & runas.exe /showtrustlevels
+          Set-Content -LiteralPath C:\probe\probe.ps1 -Value $script -Encoding UTF8
 
-      - name: Limited token reset while the service runs
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $t = Get-Date
-          & runas.exe /trustlevel:0x20000 "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\probe\reset-limited.ps1 running"
-          $out = 'C:\probe\limited-running.txt'
-          $deadline = (Get-Date).AddMinutes(4)
-          while ((Get-Date) -lt $deadline -and -not ((Test-Path $out) -and ((Get-Content $out -Raw) -match 'DONE'))) { Start-Sleep -Seconds 2 }
-          Get-Content $out -ErrorAction SilentlyContinue
-          Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Level = 2, 3; StartTime = $t } -MaxEvents 8 -ErrorAction SilentlyContinue | ForEach-Object { '' + $_.Id + ' ' + ($_.Message -replace '\s+', ' ') }
-          Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Format-List Name, State
-
-      - name: Limited token reset after an elevated stop
+      - name: Standard account registers then resets while the service runs
         run: |
           $ErrorActionPreference = 'Continue'
           $svc = Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1
-          if ($svc -and $svc.State -eq 'Running') { Stop-Service -Name $svc.Name -Force; 'stopped by admin' }
-          Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Format-List Name, State
+          'service ' + $svc.State
+          $name = 'xmprobe'
+          $bytes = New-Object byte[] 24
+          [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+          $secure = ConvertTo-SecureString ('Aa1!' + [Convert]::ToBase64String($bytes)) -AsPlainText -Force
+          New-LocalUser -Name $name -Password $secure -AccountNeverExpires | Out-Null
+          & icacls.exe C:\probe /grant ($name + ':(OI)(CI)M') | Out-Null
+          $cred = New-Object System.Management.Automation.PSCredential ($name, $secure)
           $t = Get-Date
-          & runas.exe /trustlevel:0x20000 "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\probe\reset-limited.ps1 stopped"
-          $out = 'C:\probe\limited-stopped.txt'
-          $deadline = (Get-Date).AddMinutes(4)
-          while ((Get-Date) -lt $deadline -and -not ((Test-Path $out) -and ((Get-Content $out -Raw) -match 'DONE'))) { Start-Sleep -Seconds 2 }
-          Get-Content $out -ErrorAction SilentlyContinue
-          Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Level = 2, 3; StartTime = $t } -MaxEvents 8 -ErrorAction SilentlyContinue | ForEach-Object { '' + $_.Id + ' ' + ($_.Message -replace '\s+', ' ') }
+          try {
+            $p = Start-Process -FilePath "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\probe\probe.ps1', 'standard', '-Register' -Credential $cred -LoadUserProfile -WorkingDirectory C:\probe -PassThru -Wait
+            'standard process exit ' + $p.ExitCode
+          } catch { 'could not start as standard user: ' + $_.Exception.Message }
+          Get-Content C:\probe\out-standard.txt -ErrorAction SilentlyContinue
+          Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Level = 2; StartTime = $t } -MaxEvents 8 -ErrorAction SilentlyContinue | ForEach-Object { '' + $_.Id + ' ' + ($_.Message -replace '\s+', ' ') }
           Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Format-List Name, State
 
-      - name: Elevated reset while the service runs
+      - name: Same admin account under a limited token (scheduled task, RunLevel Limited)
         run: |
           $ErrorActionPreference = 'Continue'
           $svc = Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1
           if ($svc -and $svc.State -ne 'Running') { Start-Service -Name $svc.Name; Start-Sleep -Seconds 3 }
-          Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Format-List Name, State
-          $pkg = Get-AppxPackage -Name 'OpenAI.Codex*' | Select-Object -First 1
+          'service ' + (Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1).State
+          $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+          $action = New-ScheduledTaskAction -Execute "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\probe\probe.ps1 limited'
+          $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
           $t = Get-Date
           try {
-            Reset-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop
-            'RESET ELEVATED: ok in ' + [int]((Get-Date) - $t).TotalSeconds + ' s'
-          } catch {
-            'RESET ELEVATED: failed in ' + [int]((Get-Date) - $t).TotalSeconds + ' s'
-            'hresult 0x' + ('{0:X8}' -f $_.Exception.HResult)
-            'message ' + ($_.Exception.Message -replace '\s+', ' ')
-          }
-          foreach ($i in 1..10) { $s = Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1; 'after +' + $i + 's: ' + $(if ($s) { $s.State } else { 'missing' }); Start-Sleep -Seconds 1 }
-          Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Level = 2, 3; StartTime = $t } -MaxEvents 8 -ErrorAction SilentlyContinue | ForEach-Object { '' + $_.Id + ' ' + ($_.Message -replace '\s+', ' ') }
+            Register-ScheduledTask -TaskName xmprobe-limited -Action $action -Principal $principal -ErrorAction Stop | Out-Null
+            Start-ScheduledTask -TaskName xmprobe-limited -ErrorAction Stop
+          } catch { 'task failed: ' + $_.Exception.Message }
+          $out = 'C:\probe\out-limited.txt'
+          $deadline = (Get-Date).AddMinutes(4)
+          while ((Get-Date) -lt $deadline -and -not ((Test-Path $out) -and ((Get-Content $out -Raw) -match 'DONE'))) { Start-Sleep -Seconds 2 }
+          Get-Content $out -ErrorAction SilentlyContinue
+          Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Level = 2; StartTime = $t } -MaxEvents 8 -ErrorAction SilentlyContinue | ForEach-Object { '' + $_.Id + ' ' + ($_.Message -replace '\s+', ' ') }
+          Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Format-List Name, State
