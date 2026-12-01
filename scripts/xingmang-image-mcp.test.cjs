@@ -80,6 +80,7 @@ async function withServer(config, respond, run, options = {}) {
   await mkdir(home)
   await mkdir(work)
   const requests = []
+  const held = []
   const httpServer = http.createServer((req, res) => {
     // A relay that never reads the upload: the sockets fill up and the body cannot be sent in full.
     if (options.stall) return void requests.push({ url: req.url })
@@ -95,9 +96,13 @@ async function withServer(config, respond, run, options = {}) {
         body: Buffer.concat(chunks),
       }
       requests.push(request)
+      // The server gave up on this request before it was answered: what a cancelled call looks like from the relay.
+      res.on('close', () => { if (!res.writableFinished) request.dropped = true })
       const reply = respond(request)
       // A test that returns nothing drops the connection without an answer.
       if (!reply) return void req.socket.destroy()
+      // `never` keeps the connection open without ever answering: an image that is still being drawn.
+      if (reply.never) return
       function send() {
         // `raw` is an answer that is not JSON: the image behind a link, or a redirect with its own headers.
         if (reply.raw) {
@@ -107,7 +112,12 @@ async function withServer(config, respond, run, options = {}) {
         res.writeHead(reply.status, { 'content-type': 'application/json' })
         res.end(JSON.stringify(reply.body))
       }
-      if (options.replyDelayMs) setTimeout(send, options.replyDelayMs)
+      if (options.holdUntil) {
+        // Nothing is answered until this many requests are waiting: only a server that draws them at the
+        // same time ever gets there.
+        held.push(send)
+        if (held.length >= options.holdUntil) for (const release of held.splice(0)) release()
+      } else if (options.replyDelayMs) setTimeout(send, options.replyDelayMs)
       else send()
     })
   })
@@ -135,6 +145,16 @@ async function withServer(config, respond, run, options = {}) {
   if (options.downloadRetryMs) {
     const timerPath = path.join(root, 'fast-download-retry.mjs')
     await writeFile(timerPath, fastDownloadRetrySource(options.downloadRetryMs))
+    argv.unshift('--import', pathToFileURL(timerPath).href)
+  }
+  if (options.progressEveryMs) {
+    // Progress goes out every 10 seconds. A test gets an interval that turns exactly that period into a short one.
+    const timerPath = path.join(root, 'fast-progress.mjs')
+    await writeFile(timerPath, `const realSetInterval = globalThis.setInterval
+globalThis.setInterval = function (callback, delay, ...rest) {
+  return realSetInterval(callback, delay === 10000 ? ${options.progressEveryMs} : delay, ...rest)
+}
+`)
     argv.unshift('--import', pathToFileURL(timerPath).href)
   }
   if (options.mockFetch) {
@@ -2747,4 +2767,112 @@ test('image link helper never accepts an address, credentials or anything but ht
     assert.doesNotMatch(parsed.hostname, /^\[|^\d+(?:\.\d+){3}$|^localhost$|\.localhost$/, link)
     assert.ok(parsed.hostname.includes('.'), link)
   }), { numRuns: 500 })
+})
+
+function sendLine(child, message) {
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
+}
+
+// Waits for something another process does. Checked every few milliseconds, given up on after five seconds.
+async function until(check, what) {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    if (check()) return
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.fail(`timed out waiting for ${what}`)
+}
+
+function drawCall(id, prompt, meta) {
+  return { id, method: 'tools/call', params: { name: 'generate_image', arguments: { prompt }, ...(meta ? { _meta: meta } : {}) } }
+}
+
+test('MCP server drops the request when the host cancels the call, tries nothing else and sends no answer for it', async () => {
+  // Two keys and a second model are there to be tried; a cancelled call must use none of them.
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  function respond(request) {
+    return jsonBody(request).prompt === 'slow' ? { never: true } : ok()
+  }
+  await withServer(config, respond, async ({ call, child, next, requests }) => {
+    sendLine(child, drawCall('slow-1', 'slow'))
+    await until(() => requests.length === 1, 'the slow request to reach the relay')
+    // Another call made meanwhile is drawn and answered while the first is still waiting.
+    sendLine(child, drawCall('fast-1', 'fast'))
+    const finished = await next()
+    assert.equal(finished.id, 'fast-1')
+    assert.equal(finished.result.isError, undefined)
+    assert.equal(requests[0].dropped, undefined)
+
+    // A cancellation for a call that is not there, or without a number, changes nothing.
+    sendLine(child, { method: 'notifications/cancelled', params: { requestId: 'no-such-call' } })
+    sendLine(child, { method: 'notifications/cancelled' })
+    assert.deepEqual((await call('ping')).result, {})
+    assert.equal(requests[0].dropped, undefined)
+
+    sendLine(child, { method: 'notifications/cancelled', params: { requestId: 'slow-1', reason: 'the user pressed stop' } })
+    await until(() => requests[0].dropped, 'the relay to see the connection closed')
+    // The cancelled call is not answered: the next line the server writes is the answer to this ping.
+    const pong = await call('ping')
+    assert.deepEqual(pong.result, {})
+    assert.deepEqual(requests.map((request) => jsonBody(request).prompt), ['slow', 'fast'])
+  })
+})
+
+test('MCP server draws several images at the same time', async () => {
+  // The relay answers nobody until all four requests are waiting. A server that drew one at a time would
+  // never get past the first.
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ child, next, requests }) => {
+    for (const id of ['a', 'b', 'c', 'd']) sendLine(child, drawCall(id, `picture ${id}`))
+    const answered = []
+    for (let index = 0; index < 4; index += 1) {
+      const line = await next()
+      assert.equal(line.result.isError, undefined, JSON.stringify(line))
+      answered.push(line.id)
+    }
+    assert.deepEqual(answered.sort(), ['a', 'b', 'c', 'd'])
+    assert.equal(requests.length, 4)
+  }, { holdUntil: 4 })
+})
+
+test('MCP server reports how long it has waited every ten seconds, only to a host that asked for progress', async () => {
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, child, next }) => {
+    sendLine(child, drawCall('with-token', 'a cat', { progressToken: 'tok-1' }))
+    for (const seconds of [10, 20]) {
+      assert.deepEqual(await next(), {
+        jsonrpc: '2.0',
+        method: 'notifications/progress',
+        params: { progressToken: 'tok-1', progress: seconds, message: `已等待 ${seconds} 秒` },
+      })
+    }
+    // A second call that did not ask: once it arrives the relay answers both. Every progress line until then
+    // belongs to the first call and keeps counting up.
+    sendLine(child, drawCall('without-token', 'a dog'))
+    const answered = []
+    let last = 20
+    while (answered.length < 2) {
+      const line = await next()
+      if (line.method === 'notifications/progress') {
+        assert.equal(line.params.progressToken, 'tok-1')
+        assert.equal(line.params.progress, last + 10)
+        last = line.params.progress
+      } else {
+        assert.equal(line.result.isError, undefined, JSON.stringify(line))
+        answered.push(line.id)
+      }
+    }
+    assert.deepEqual(answered.sort(), ['with-token', 'without-token'])
+    // Nothing more once the calls are answered: after several more periods the next line is the answer to a ping.
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.deepEqual((await call('ping')).result, {})
+  }, { holdUntil: 2, progressEveryMs: 20 })
+})
+
+test('bundled image skill tells the AI to say how long drawing takes and to draw several images at once', async () => {
+  const skill = await readFile(path.resolve(scriptsRoot, '..', 'SKILL.md'), 'utf8')
+  assert.match(skill, /调用前先告诉用户「正在生成，大约需要 1 分钟」/)
+  assert.match(skill, /同时发起多次调用/)
+  assert.match(skill, /同时运行多条命令，每条用不同的 `--out`/)
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call }) => {
+    const listed = await call('tools/list')
+    assert.match(listed.result.tools[0].description, /一张图大约需要 1 分钟，调用前先告诉用户；需要多张时同时发起多次调用，不要逐张等待。/)
+  })
 })

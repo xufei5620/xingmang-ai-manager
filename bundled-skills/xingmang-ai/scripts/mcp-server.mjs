@@ -114,6 +114,10 @@ class ImageError extends Error {
   }
 }
 
+// 宿主取消了这次调用（客户点了停止，优化需求 B4）：正在等的请求立刻断开，不换 Key、不换型号，也不再回这次调用的
+// 结果。以前取消通知被直接丢掉，客户点了停止，请求照样跑完、照样扣费。
+class CancelledError extends Error {}
+
 function writeMessage(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`)
 }
@@ -343,7 +347,7 @@ function schema(model) {
 function toolList(model) {
   return [{
     name: 'generate_image',
-    description: '用当前账号画图或改图。用户要画一张图、生成图片，或者修改、编辑一张已有图片时调用；改图时把原图的完整路径放进 images；手里没有原图的文件路径时，先请用户提供图片文件，不要只凭文字重新画一张。图片会保存成文件，结果里给出文件路径和一张预览图。不要自己写脚本或命令去调图片接口。',
+    description: '用当前账号画图或改图。用户要画一张图、生成图片，或者修改、编辑一张已有图片时调用；改图时把原图的完整路径放进 images；手里没有原图的文件路径时，先请用户提供图片文件，不要只凭文字重新画一张。图片会保存成文件，结果里给出文件路径和一张预览图。一张图大约需要 1 分钟，调用前先告诉用户；需要多张时同时发起多次调用，不要逐张等待。不要自己写脚本或命令去调图片接口。',
     inputSchema: schema(model),
   }]
 }
@@ -686,10 +690,16 @@ function encodedImage(payload, family) {
   return payload?.data?.[0]?.b64_json
 }
 
-async function requestImage(origin, apiKey, input, images, helper = null) {
+async function requestImage(origin, apiKey, input, images, helper = null, cancelled = null) {
+  if (cancelled?.aborted) throw new CancelledError()
   const request = requestBody(input, images, apiKey)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  // 宿主取消时把连接断开。断开以后图片服务还画不画、扣不扣费由服务端决定，这里能做的是不再等、不再发别的请求。
+  function cancel() {
+    controller.abort()
+  }
+  cancelled?.addEventListener('abort', cancel, { once: true })
   // 带参考图的请求另有一道：60 秒还没传完就中断，不让客户等满 300 秒。
   const upload = images.length && helper ? helper.createUploadWatch(() => controller.abort()) : null
   function send() {
@@ -712,6 +722,7 @@ async function requestImage(origin, apiKey, input, images, helper = null) {
     bytes = await readLimited(response)
   } catch (error) {
     if (error instanceof ImageError) throw error
+    if (cancelled?.aborted) throw new CancelledError()
     // 传不完同样不换 Key、不换型号：换了还得从头再传一遍。
     if (upload?.stalled()) throw new ImageError(helper.UPLOAD_STALLED_MESSAGE)
     // 超时不换 Key、不换型号，也不叫 AI 调参数再试：图可能已经画好并扣费了。
@@ -721,6 +732,7 @@ async function requestImage(origin, apiKey, input, images, helper = null) {
   } finally {
     clearTimeout(timer)
     upload?.stop()
+    cancelled?.removeEventListener('abort', cancel)
   }
   let payload
   try { payload = JSON.parse(bytes.toString('utf8')) } catch { payload = null }
@@ -1039,7 +1051,7 @@ async function loadReferenceHelper() {
   }
 }
 
-async function generateImage(argumentsValue) {
+async function generateImage(argumentsValue, cancelled = null) {
   const input = parseArguments(argumentsValue)
   const config = await readConfig()
   const requested = input.model ?? config.chain[0]
@@ -1065,13 +1077,14 @@ async function generateImage(argumentsValue) {
     tried.push(model)
     for (let index = 0; index < keys.length; index += 1) {
       try {
-        const image = await requestImage(config.origin, keys[index].value, { ...input, model, family, resolved }, images, helper)
+        const image = await requestImage(config.origin, keys[index].value, { ...input, model, family, resolved }, images, helper, cancelled)
         const notes = [
           model === requested ? '' : `${requested} 目前无法使用，已改用 ${model}。`,
           resolved.ignored ? 'Grok 不能指定尺寸和比例，这张图按它的默认尺寸生成。' : '',
         ]
         return { content: await finishedContent(image, model, notes.join('')) }
       } catch (error) {
+        if (error instanceof CancelledError) throw error
         lastError = error
         if (!(error instanceof ImageError) || !error.switchKey) break
       }
@@ -1084,8 +1097,29 @@ async function generateImage(argumentsValue) {
   throw lastError ?? new ImageError('画图失败')
 }
 
+const PROGRESS_INTERVAL_MS = 10_000
+
+// 宿主给了 progressToken 才报进度：每 10 秒一条「已等待 N 秒」，出图要 1 分钟上下，客户不用对着没有动静的界面等。
+function startProgress(token) {
+  if (typeof token !== 'string' && typeof token !== 'number') return { stop() {} }
+  let seconds = 0
+  const timer = setInterval(() => {
+    seconds += PROGRESS_INTERVAL_MS / 1000
+    writeMessage({
+      jsonrpc: '2.0',
+      method: 'notifications/progress',
+      params: { progressToken: token, progress: seconds, message: `已等待 ${seconds} 秒` },
+    })
+  }, PROGRESS_INTERVAL_MS)
+  return { stop() { clearInterval(timer) } }
+}
+
+// 正在画的调用，按请求编号记着，取消通知来了好找到它。几次调用同时在画是常事（客户要多张时 AI 一起发）。
+const inFlight = new Map()
+
 async function handle(message) {
   if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string') return
+  if (message.method === 'notifications/cancelled') return void inFlight.get(message.params?.requestId)?.abort()
   if (message.method.startsWith('notifications/')) return
   if (message.method === 'ping') return resultMessage(message.id, {})
   if (message.method === 'initialize') {
@@ -1098,13 +1132,21 @@ async function handle(message) {
   if (message.method === 'tools/list') return resultMessage(message.id, { tools: toolList(await defaultModel()) })
   if (message.method !== 'tools/call') return errorMessage(message.id, '不支持的图片 MCP 方法')
   if (message.params?.name !== 'generate_image') return errorMessage(message.id, '不支持的图片工具')
+  const controller = new AbortController()
+  inFlight.set(message.id, controller)
+  const progress = startProgress(message.params?._meta?.progressToken)
   try {
-    return resultMessage(message.id, await generateImage(message.params.arguments))
+    return resultMessage(message.id, await generateImage(message.params.arguments, controller.signal))
   } catch (error) {
+    // 按 MCP 的约定，被取消的调用不再回结果。
+    if (error instanceof CancelledError) return
     return resultMessage(message.id, {
       isError: true,
       content: [{ type: 'text', text: error instanceof Error ? error.message : '画图失败' }],
     })
+  } finally {
+    progress.stop()
+    if (inFlight.get(message.id) === controller) inFlight.delete(message.id)
   }
 }
 
