@@ -84,6 +84,12 @@ const MAX_GIT_PACKED_REFS_BYTES = 8 * 1024 * 1024
 const CLAUDE_OFFICIAL_MARKETPLACE_NAME = 'claude-plugins-official'
 const CLAUDE_OFFICIAL_MARKETPLACE_SOURCE = 'anthropics/claude-plugins-official'
 /**
+ * Claude Code 2.1.332 起 `plugin list --json` 把它自带的插件跟客户装的列在一起，ID 都是「名字@builtin」（2026-12-01
+ * 沙箱实测 2.1.332、2.1.333 各 3 个，随账号和功能开关还会多几个；2.1.331 及更早不列）。它们打包在 CLI 里，不是客户装的，
+ * 卸载只回「not found in installed plugins」。「builtin」是 Claude Code 留给自带插件的市场名，加别的市场叫这个名字会被拒。
+ */
+const CLAUDE_BUILTIN_PLUGIN_SUFFIX = '@builtin'
+/**
  * The CLI gives its own cache refresh and its own clone 120 seconds each, in
  * sequence. A shorter budget here would kill it mid-clone and replace its
  * explanation with a generic timeout.
@@ -1207,6 +1213,10 @@ function pluginKey(provider: ProviderId, value: Record<string, unknown>): string
   return marketplace ? `${name}@${marketplace}` : name
 }
 
+export function isClaudeBuiltinPluginId(provider: ProviderId, id: string | null | undefined): boolean {
+  return provider === 'claude' && typeof id === 'string' && id.endsWith(CLAUDE_BUILTIN_PLUGIN_SUFFIX)
+}
+
 function pluginItem(
   provider: ProviderId,
   installedValue: Record<string, unknown> | null,
@@ -1305,23 +1315,29 @@ function pluginItemsFromList(
   const addInstalled = (entry: Record<string, unknown>) => {
     if (!pluginEntryAppliesHere(entry, repositoryRoot)) return
     const key = pluginKey(provider, entry)
+    // Claude Code 自带的插件不是客户装的：不列，也就不会给它「移除」「停用」（见 CLAUDE_BUILTIN_PLUGIN_SUFFIX）。
+    if (isClaudeBuiltinPluginId(provider, key)) return
     const scopes = installed.get(key) ?? new Map<string, Record<string, unknown>>()
     scopes.set(text(entry.scope).toLowerCase(), entry)
     installed.set(key, scopes)
+  }
+  const addAvailable = (entry: Record<string, unknown>) => {
+    const key = pluginKey(provider, entry)
+    if (!isClaudeBuiltinPluginId(provider, key)) available.set(key, entry)
   }
   if (isRecord(parsed)) {
     for (const entry of Array.isArray(parsed.installed) ? parsed.installed : []) {
       if (isRecord(entry)) addInstalled(entry)
     }
     for (const entry of Array.isArray(parsed.available) ? parsed.available : []) {
-      if (isRecord(entry)) available.set(pluginKey(provider, entry), entry)
+      if (isRecord(entry)) addAvailable(entry)
     }
   } else if (Array.isArray(parsed)) {
     for (const entry of parsed) {
       if (!isRecord(entry)) continue
       const status = text(entry.status).toLowerCase()
       if (status === 'installed' || entry.installed === true) addInstalled(entry)
-      else if (status === 'available' || entry.installed === false) available.set(pluginKey(provider, entry), entry)
+      else if (status === 'available' || entry.installed === false) addAvailable(entry)
       else addInstalled(entry)
     }
   } else {
@@ -2609,6 +2625,11 @@ export class ProviderExtensionService {
     const id = input.action === 'install' && input.kind !== 'mcp'
       ? input.id ? safeIdentifier(input.id, '扩展 ID') : null
       : safeIdentifier(input.id, '扩展 ID')
+    // 插件页不列 Claude Code 自带的插件，这里兜底：渲染层送来的也不交给 CLI 去卸、去启停（I5）。
+    if (input.kind === 'plugin'
+      && (isClaudeBuiltinPluginId(input.provider, id) || isClaudeBuiltinPluginId(input.provider, input.source))) {
+      throw new Error('当前 Provider 不支持该原生操作')
+    }
     const scope = normalizeScope(input.provider, input.scope, input.kind)
 
     if (input.kind === 'mcp') {
