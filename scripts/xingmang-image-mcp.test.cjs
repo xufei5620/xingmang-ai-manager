@@ -912,7 +912,9 @@ globalThis.fetch = function (input, init) {
     child.stdout.on('data', (chunk) => { stdout += chunk })
     child.stderr.on('data', (chunk) => { stderr += chunk })
     const code = await new Promise((resolve) => child.once('close', resolve))
-    return { code, stdout, stderr, requests }
+    // The throwaway root is gone once this returns: a test that needs to look inside does it here.
+    const inspected = options.inspect ? await options.inspect(root) : undefined
+    return { code, stdout, stderr, requests, inspected }
   } finally {
     await new Promise((resolve) => httpServer.close(resolve))
     await rm(root, { recursive: true, force: true })
@@ -1065,6 +1067,101 @@ test('generate script exits with code 3 and a fixed diagnosis when the command c
   // Every other failure keeps exit code 1.
   const refused = await runGenerate(config, () => ({ status: 400, body: { error: { message: 'bad prompt' } } }), [])
   assert.equal(refused.code, 1)
+})
+
+test('generate script creates the output folder before drawing', async () => {
+  const done = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, (root) => {
+    return ['--out', path.join(root, 'outputs', 'today', 'cat.png')]
+  }, {
+    async inspect(root) {
+      return {
+        image: await readFile(path.join(root, 'outputs', 'today', 'cat.png')),
+        names: await readdir(path.join(root, 'outputs', 'today')),
+      }
+    },
+  })
+  assert.equal(done.code, 0, done.stderr)
+  assert.match(done.stdout.trim(), /outputs[\\/]today[\\/]cat\.png$/)
+  assert.deepEqual(done.inspected.image, Buffer.from(fixture, 'base64'))
+  // The empty file that proved the folder takes writes is gone again.
+  assert.deepEqual(done.inspected.names, ['cat.png'])
+  assert.equal(done.requests.length, 1)
+})
+
+test('generate script refuses a location it cannot save to before any request is sent', async () => {
+  // A plain file where the folder should be: making the folder fails on every platform, and for root too.
+  const blocked = await runGenerate({ codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'taken'), 'not a folder')
+    return ['--out', path.join(root, 'taken', 'cat.png')]
+  })
+  assert.equal(blocked.code, 1)
+  assert.equal(blocked.stdout, '')
+  assert.match(blocked.stderr.trim(), /^保存位置无法写入：.*taken。尚未开始生成，未产生扣费；请把 --out 换成可以写入的位置后重新运行。$/)
+  assert.equal(blocked.requests.length, 0)
+
+  const folder = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await mkdir(path.join(root, 'album'))
+    return ['--out', path.join(root, 'album')]
+  })
+  assert.equal(folder.code, 1)
+  assert.equal(folder.stdout, '')
+  assert.match(folder.stderr.trim(), /^--out 需要写到文件名，.*album 是一个文件夹。尚未开始生成，未产生扣费；请改成文件路径后重新运行。$/)
+  assert.equal(folder.requests.length, 0)
+})
+
+test('generate script refuses a folder the sandbox made read-only before any request is sent', {
+  // Root writes through the mode bits, and Windows does not take write access away with chmod.
+  skip: process.platform === 'win32' || process.getuid() === 0,
+}, async () => {
+  const blocked = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await mkdir(path.join(root, 'locked'), { mode: 0o555 })
+    return ['--out', path.join(root, 'locked', 'cat.png')]
+  })
+  assert.equal(blocked.code, 1)
+  assert.match(blocked.stderr, /^保存位置无法写入：/)
+  assert.equal(blocked.requests.length, 0)
+})
+
+test('generate script keeps a drawn image in the temp folder when the chosen location stops taking it', async () => {
+  // The folder passed the check before the request; the file name the image ends up with (--out plus
+  // the extension of what came back) is taken by a folder, so the write after drawing fails.
+  const tempHome = await realpath(await mkdtemp(path.join(os.tmpdir(), 'xingmang-image-fallback-')))
+  try {
+    const done = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+      await mkdir(path.join(root, 'cat.png'))
+      return ['--out', path.join(root, 'cat')]
+    }, { env: { TMPDIR: tempHome, TEMP: tempHome, TMP: tempHome } })
+    assert.equal(done.code, 0, done.stderr)
+    assert.equal(done.requests.length, 1)
+    const saved = done.stdout.trim()
+    assert.equal(path.basename(saved), 'cat.png')
+    assert.equal(path.dirname(path.dirname(await realpath(saved))), tempHome)
+    assert.deepEqual(await readFile(saved), Buffer.from(fixture, 'base64'))
+    assert.ok(done.stderr.includes(`原保存位置写入失败，图片已保存到备用位置：${saved}`), done.stderr)
+    assert.match(done.stderr, /已用 gpt-image-2 出图/)
+  } finally {
+    await rm(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('generate script says the image was charged when it can be saved nowhere', async () => {
+  // The temp folder itself is a plain file, so the spare location fails as well.
+  const tempHome = await realpath(await mkdtemp(path.join(os.tmpdir(), 'xingmang-image-fallback-')))
+  try {
+    const blockedTemp = path.join(tempHome, 'not-a-folder')
+    await writeFile(blockedTemp, 'x')
+    const failed = await runGenerate({ codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', fallbackModels: ['gpt-image-2.5-flare'] }, ok, async (root) => {
+      await mkdir(path.join(root, 'cat.png'))
+      return ['--out', path.join(root, 'cat')]
+    }, { env: { TMPDIR: blockedTemp, TEMP: blockedTemp, TMP: blockedTemp } })
+    assert.equal(failed.code, 1)
+    assert.equal(failed.stdout, '')
+    assert.equal(failed.stderr.trim(), '图片已生成，但原保存位置和备用位置均写入失败。本次已扣费，请勿立即重新生成；请先确认磁盘空间和保存位置。')
+    // Drawn once: a failed save never asks the relay for the picture again.
+    assert.equal(failed.requests.length, 1)
+  } finally {
+    await rm(tempHome, { recursive: true, force: true })
+  }
 })
 
 test('generate script turns a relay error without a reason into a plain sentence', async () => {
