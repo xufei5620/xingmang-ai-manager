@@ -2751,6 +2751,14 @@ if (!hasSingleInstanceLock) {
       },
       log: runtimeLog,
     })
+    // 画图工具的登记和画图脚本的启动入口用同一份 Node：电脑上装的，没有就用 Codex 桌面端自带的那份。
+    async function resolveImageNode() {
+      return resolveXingmangImageNodeExecutable({
+        userHome: os.homedir(),
+        findSystemNode: () => findExecutable('node', { env: process.env }),
+        isExecutableFile: async (filePath) => Boolean(await findExecutable(filePath, { env: process.env })),
+      })
+    }
     const unregisterIpcHandlers = registerIpcHandlers({
       storageUsage,
       acceleration: userAcceleration,
@@ -2938,13 +2946,11 @@ if (!hasSingleInstanceLock) {
       xingmangAiSkill: {
         bundledRoot: bundledXingmangAiSkillRoot,
         userHome: os.homedir(),
+        // 画图脚本的启动入口用的 Node 和画图工具登记的是同一份找法。
+        resolveScriptNode: async () => (await resolveImageNode())?.executable ?? null,
         syncImageMcp: async (input) => {
           // 电脑上没装 Node.js 时改用 Codex 桌面端自带的那份；登录和每次开机恢复登录都会走到这里重新找一遍。
-          const node = await resolveXingmangImageNodeExecutable({
-            userHome: os.homedir(),
-            findSystemNode: () => findExecutable('node', { env: process.env }),
-            isExecutableFile: async (filePath) => Boolean(await findExecutable(filePath, { env: process.env })),
-          })
+          const node = await resolveImageNode()
           if (!node) return [XINGMANG_IMAGE_MCP_NO_NODE_WARNING]
           if (node.source !== 'system') {
             runtimeLog.log('info', 'account', 'xingmang-ai-skill.image-mcp.node', '画图工具改用 Codex 桌面端自带的 Node', { source: node.source })

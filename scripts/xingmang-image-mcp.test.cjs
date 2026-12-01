@@ -1861,6 +1861,31 @@ test('bundled image skill gives Codex the exact call to copy and says how to han
   assert.doesNotMatch(skill, /直接显示在对话里/)
 })
 
+test('bundled image skill tells the AI how to start the script, ask for network once and wait long enough', async () => {
+  const skill = await readFile(path.resolve(__dirname, '..', 'bundled-skills', 'xingmang-ai', 'SKILL.md'), 'utf8')
+  const script = skill.slice(skill.indexOf('## 第二步：没有画图工具时运行脚本'), skill.indexOf('## 模型怎么选'))
+  for (const expected of [
+    // The launcher the app writes at the sync finds a node by itself; plain node stays as the way on Windows.
+    '"<本技能目录>/scripts/run" --prompt "一只橙色猫咪坐在窗台上，电影感光线" --out "./cat.png"',
+    'node "<本技能目录>/scripts/generate.mjs" --prompt "一只橙色猫咪坐在窗台上，电影感光线" --out "./cat.png"',
+    '`<本技能目录>\\scripts\\node-path.txt`',
+    // The form Codex accepts for running one command outside its sandbox. An AI left to work this out by itself
+    // wrote its own Python around the key and was turned down by Codex's reviewer.
+    '`sandbox_permissions: "require_escalated"`',
+    '`justification: "调用用户自己配置的生图服务出图"`',
+    '`prefix_rule: ["<本技能目录>/scripts/run"]`',
+    '`["node", "<本技能目录>/scripts/generate.mjs"]`',
+    '只为这一个脚本申请，不要为别的命令申请联网，也不要改沙箱设置。',
+    // A picture takes up to two minutes; hosts cut commands at 60 or 120 seconds by default.
+    '命令的超时设到 300 秒以上',
+    '`timeout` 设为 `300000`（毫秒）以上',
+  ]) {
+    assert.ok(script.includes(expected), expected)
+  }
+  // No batch launcher is promised: cmd.exe would parse the prompt text as commands.
+  assert.doesNotMatch(skill, /run\.cmd|\.bat\b|\.ps1\b/)
+})
+
 test('bundled image skill tells the AI how to write the prompt and when to ask before drawing', async () => {
   const skill = await readFile(path.resolve(__dirname, '..', 'bundled-skills', 'xingmang-ai', 'SKILL.md'), 'utf8')
   // The prompt is written by the AI in Codex or Claude Code; the tool and the script send it unchanged.
