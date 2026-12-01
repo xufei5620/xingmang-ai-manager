@@ -348,3 +348,55 @@ click stall evidence, taken 7004ms after the click started (each probe waits at 
 - 生成器里刻意排除的输入，旁边都写了为什么（比如命令行参数名里不抽 `sk` 这一段，`--sk-api-key` 会先被密钥形状那条规则藏掉名字）。修那个缺口时先把排除去掉，旧代码当场红，就是 `AGENTS.md` 第 8 节「先写一条在旧代码上会红的用例」。带转义引号的密钥字段、结尾是 `-` 的 `sk-` 密钥原来也排除着，2026-11-17 都修好放开了；前者现在值里多抽引号和反斜杠，按 JSON 的写法转义后再查。
 - 想多找几轮：临时把 `numRuns` 调到几万，加 `--testTimeout 900000` 单跑那个文件，别提交。CI 上每条控制在几百轮，整个文件一秒上下。
 - 只有一种情况可以改生成器：反例根本不在那句话管的范围里，而代码对它的处理是有意的。这时先用一条手写例子把代码对这个输入的处理钉住，再在生成器里排除，旁边写明为什么。例子：`third-party-user-agent.test.ts` 那句是「认得出的自家地址一定拿到完整的那串」，标签生成器造出 `xn--a.solov.cc`（「xn--」开头却解不出国际化域名，`new URL` 报 `Invalid URL`），代码按认不出的网址当外人看，这是有意的；2026-11-24 把它钉进「unreadable address」那条，自家主机的生成器排除「xn--」开头的标签（#2153 的 macos-test 撞过一次）。造主机名的生成器都留意这一点：`ab--c`、能解出来的 `xn--fiqs8s` 都没事，解不出的 `xn--` 开头标签会让整个网址作废。
+
+## CI 红了先看什么，和记账以前修掉的那几条（2026-12-01 从云端项目记忆搬来）
+
+2026-11-17 起偶发红记在 `docs/CI-RERUN-LEDGER.md`。这一节补的是那之前查清的：当时只记在云端项目的记忆里，别的会话读不到。标「12-01 验」的是这天实际跑过或对着代码读过；标「沿用」的是当时查的结论，这次只核了 PR 确实合了、修法还在代码里，没有重新让它红一遍。
+
+### 读失败输出的几个小处
+
+- **`node --test` 一次给几个文件，`not ok N` 的 N 是全部文件连着数的**（12-01 验：两个文件各两条，编号是 1 到 4）。拿编号去某一个文件里数第 N 条会找错，按用例名找。
+- **`execFile` 被时限杀掉，报错里没有「超时」两个字**（12-01 验：`execFile('sleep', ['5'], { timeout: 300 })`）。`message` 只有 `Command failed: sleep 5`，`stderr` 是空的，`killed: true`、`signal: 'SIGTERM'`、`code: null`。见到 `Command failed: <命令行>` 后面什么都没有，先当超时看。
+- **说「机器慢」要拿同一步的用时比**（沿用 09-22、10-01）。把红的那一轮里跟失败无关的步骤（冒烟日志里 `waiting for the welcome page` 花了多久、`npm ci` 花了多久）跟 main 上绿的同一步比，再看同一时段 main 和别的 PR 的 Windows 作业是不是也在红。各步都按差不多的倍数慢才算机器慢；只有一条慢，去查那一条。
+- **一条用例的 fetch 桩收到它自己没发过的请求**（沿用 09-22，#333）。去找前面哪条用例留下了带重试或备用源的在飞请求。漏过来的往往不是挂住的那一次，是它失败以后才发的下一跳，所以落在前一条用例结束之后。写这类用例时把挂起请求的 reject 句柄留住，断言完自己打掉，再核请求数不涨。
+- `test`、`quality-gate` 红只是转述别的作业；作业结论是 `cancelled` 时去读步骤而不是日志。这两条和 `gh api` 的写法在 `docs/CLOUD-SANDBOX.md` 第 6 节。
+
+### 装东西那一步红的，一条用例都没跑
+
+这两种跟 PR 的改动无关，但照记账规矩第 6 条一样要记：同一步两周内第二次，就该查缓存或重试是不是坏了。
+
+- **Linux 作业的「Install Chromium's system libraries」**，报 `apt could not install Chromium's system libraries after 3 bounded attempts`（沿用 10-26、11-20）。两种原因都见过：那台 runner 下包只有几十 KB/s；那台 runner 的 apt 没刷到 Ubuntu 的源（`E: Unable to locate package …`）。#1448 起这些 .deb 存在 Actions 缓存里，日志里看四句就知道缓存起没起作用：`Cache restored from key: chromium-apt-…`、`Seeded apt's download folder with N of M cached .deb files`、apt 自己的 `Need to get …`、`Kept N .deb files`（缓存键和 `Seeded…`、`Kept…` 两句 12-01 对过 `quality.yml` 和 `scripts/ci-install-chromium-deps.sh`，还在）。没命中多半是 runner 镜像或 Playwright 刚升级、main 还没存上新的一份：只有推到 main 的那一轮 linux-test 才存，PR 只读。脚本三次尝试各限 360、240、180 秒。
+- **`linux-package` 打包那一步**，报 `Response code 504 (Gateway Time-out) for https://github.com/electron/electron/releases/download/…/electron-…-linux-<arch>.zip`（沿用 11-09，#1587 两个架构各一次）。electron-builder 从 GitHub 下 Electron 的压缩包没下到，还没碰到改动的代码。
+
+### 记账以前修掉的：指纹 → 修在哪
+
+再见到同样的报错，先确认修法还在代码里。还在，那就不是老毛病，照新问题查，别当「老偶发」重跑。表里的 PR 12-01 都核过确实合了，「现在」一栏是这天对着代码看到的。
+
+| 指纹 | 根因 | 修在哪 | 现在 |
+|---|---|---|---|
+| 跑 `e2e/window-close-smoke.mjs` 的那一步十来分钟没输出，被时限取消 | 收尾的 `ElectronApplication.close()` 没有时限，前面失败的断言出不来 | #151 | 冒烟共用 `e2e/smoke-runtime.mjs` 的 `createSmokeRuntime`：每步 60 秒、整条 240 秒，到点自己报卡在哪一步 |
+| app-check 等「配置保存成功」这类提示 30 秒超时，同组别的用例几秒就过 | 提示条 2.4 秒后自己消失，慢的时候用例还没看它就没了 | #198、#914 | 等提示用 `e2e/toast-recording.mjs` 的 `waitForToast`，认提示记录，不认屏幕上那一条 |
+| 原生冒烟点 `welcome-motion` 30 秒超时，日志里有 `data-testid="operation-error"` 的对话框 `intercepts pointer events` | 开机自己跑的检查失败，用模态框挡住了欢迎页 | #274 | 改成右上角通知（`features/app/StartupNotices.tsx`）；`e2e/renderer-v2-native.mjs` 断言没有挡人的对话框，再弹会把正文写进失败信息 |
+| 一条断言 `fetch` 没被调过的安装用例，收到几条 `/latest` 请求 | 前一条用例的最新版探测，预算到点以后才发的备用源那一跳 | #333 | 预算到点就不再启动备用源（`abandonedSignal`） |
+| `features/chat/storage.test.ts`「merges into the saved files and survives a reopen」 | 夹具连着建两个对话都取 `Date.now()`，两次之间跨过一毫秒时排序就反了 | #763 | 用例里的时间写死 |
+| `Electron failed to install correctly` | 装依赖时 Electron 的二进制没下到 | #803 | CI 先跑 `scripts/ci-ensure-electron-binary.cjs`：限时重试、按版本缓存 |
+| `e2e/windows-powershell-probes-smoke.mjs` 的「Codex 调试端口」「系统代理」两项超时 | 前一项 `Get-NetTCPConnection` 慢，后一项每次现编 C#、第一次调用慢 | #825、#807 | 前一项改读 `netstat.exe`，后一项在内存里声明 WinInet。这两项再超时不是冷启动，去查改动 |
+| `scripts/*.test.cjs` 里真起 PowerShell 的检查撞 30 秒 | runner 上起一次 PowerShell 就可能很慢 | #912 | 真 PowerShell 的检查挪进打包作业 |
+| `e2e/realm-account-smoke.mjs` 报 `Resulting promise was garbage collected` | 见下一小节 | #949 | 主进程读数用 `mainProcessCallInOwnTask` 包 |
+| 同一个冒烟等不到「切换账号」 | 点了「稍后继续」，引导没真的收起 | #953 | 点完确认引导收起了，没收起接着点 |
+| `electron/provider-sessions.test.ts` 的 `afterEach` 删目录报 `ENOTEMPTY` | 列完会话以后后台才写探测缓存，用例没等它 | #1477 | 用到缓存文件的用例结尾等它写完（`probeCacheWrite`）；新加的用例照做 |
+| `Number of calls: 0`，整条一秒出头 | `vi.waitFor` 只等 1 秒，等的东西前面有真写盘 | #1538、#1540、#1551 | 写法见上面「看落盘的文件，要等写盘本身」 |
+| 升级冒烟的辅助测试报「app.asar 里…的位置超出了文件」 | 打完包没等文件写完就读 | #1703 | 等写完再读 |
+| 画布冒烟「填写并插入」或前一步填字报 detached、30 秒超时 | 画布内核的模板弹窗开着时，画布一重画就跳回模板库，填的字也丢 | 在 xingmang-canvas 修的，已同步进来 | `canvas-v2/src/components/TemplateCatalog.tsx` 那个 effect 只依赖 `[initialTemplateId, open]` |
+
+### 主进程读数丢回答（`Resulting promise was garbage collected`）
+
+Playwright 的 `ElectronApplication.evaluate` 报这句（V8 原话 `Promise was collected`），冒烟日志里是 `the inspector promise was collected on attempt N/4`。
+
+- 根因（沿用 10-08，当时查过 V8 源码、在容器里复现过）：V8 15.1 及以前，调试口对「等这个 promise」只挂弱引用；主进程正在跑启动的 JS 时来一次垃圾回收，就把它收走了。函数体其实跑了，丢的只是回答。跟 Defender、跟「主进程卡死」都无关。
+- 两种扛法都在 `e2e/fixture-readiness.mjs`（12-01 对过代码）：`mainProcessCallInOwnTask` 另起一轮任务跑函数体，是根治，`realm-account-smoke`、`canvas-kernel-smoke`、`verify-app` 在用；`replayCollectedPromise` 是丢了重放，`electron-ci-smoke`、`onboarding-smoke`、`renderer-v2-native`、`renderer-v2-native-close-race` 在用。
+- 仓库现在的 Electron 45.4.1 带的是 V8 15.6（12-01 验：`ELECTRON_RUN_AS_NODE=1` 下读 `process.versions.v8`）。照当时的结论，15.2 起改成了强引用，这个红应该不会再有。**这一句是推测**，12-01 没有重新去撞它。再见到就不是老原因，重新查，不要加重放次数。
+
+### 红过一次、没查清的一条
+
+`src/renderer-v2/ui/browser-check.mjs`「Toast keeps three unique items and expires」（10-06，Windows 浏览器第 1 片，PR #915 的 CI 上）：提示条 2.4 秒该消失，用例等 4 秒没等到；当时量过没被鼠标压住，重跑过了。账里没有它（12-01 用 `npm run ci:rerun-ledger -- "Toast keeps three"` 查的），用例现在还是真等 4 秒。再红就照记账规矩办；要改的话方向是用 Playwright 的 `page.clock` 拨时钟，不靠真等。
