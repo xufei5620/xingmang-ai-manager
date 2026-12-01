@@ -14,6 +14,7 @@ import {
 } from './canvas-image-tools'
 import { canvasRunImageToolNodeLabels, type CanvasImagePreparation, type CanvasRouterStrategy, type CanvasRunAsset, type CanvasRunGraphNode } from './canvas-run-contract'
 import { canvasImageReferenceRolePrompt } from './canvas-reference-order'
+import { canvasRunImageRequestId } from './canvas-run-download-recovery'
 import {
   assertCanvasCommerceOutputSize,
   assertCanvasCommerceTargetSizeSupported,
@@ -265,7 +266,8 @@ export function createCanvasNodeExecutors(options: {
     const prompt = picturePrompt(node, typed, '请输入图像提示词或连接上游文本节点')
     if (context.sceneSourceChecks?.length) await checkSceneSources(context, [])
     const group = node.data.group || options.imageGroup || '图片模型'
-    const requestId = `canvas-run:${attemptId}`
+    // 「重新下载」按同一个请求号找回没下下来的链接（canvas-run-download-recovery.ts）。
+    const requestId = canvasRunImageRequestId(attemptId)
     throwIfCancelled(signal)
     const onAbort = () => { options.imageService.cancel(ownerId, requestId) }
     signal.addEventListener('abort', onAbort, { once: true })
@@ -324,7 +326,8 @@ export function createCanvasNodeExecutors(options: {
     if (target) assertCanvasCommerceTargetSizeSupported(node.data.model, target)
     if (context.sceneSourceChecks?.length) await checkSceneSources(context, sourceAssetIds)
     const group = node.data.group || options.imageGroup || '图片模型'
-    const requestId = `canvas-run:${attemptId}`
+    // 「重新下载」按同一个请求号找回没下下来的链接（canvas-run-download-recovery.ts）。
+    const requestId = canvasRunImageRequestId(attemptId)
     throwIfCancelled(signal)
     const onAbort = () => { options.imageService.cancel(ownerId, requestId) }
     signal.addEventListener('abort', onAbort, { once: true })

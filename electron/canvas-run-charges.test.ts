@@ -153,7 +153,7 @@ describe('canvas run charge settlement', () => {
 })
 
 describe('canvas run charge checker', () => {
-  function fixture(options: { records?: CanvasRunRecord[]; logs?: { requestId: string; quota: number; model: string; type?: number }[]; readUsage?: () => Promise<CanvasRunUsagePage>; quotaPerUnit?: number | null } = {}) {
+  function fixture(options: { records?: CanvasRunRecord[]; logs?: { requestId: string; quota: number; model: string; type?: number }[]; readUsage?: () => Promise<CanvasRunUsagePage>; quotaPerUnit?: number | null; updateInPlace?: boolean } = {}) {
     const state = {
       clock: startedAt + 6_000,
       account: { userId: 7, key: 'r1:7' } as { userId: number; key: string } | null,
@@ -169,6 +169,15 @@ describe('canvas run charge checker', () => {
       }
     }))
     const saveRun = vi.fn(async (_userId: number, record: CanvasRunRecord) => { state.records.set(record.runId, structuredClone(record)) })
+    // CanvasRunStore.updateRun: the change sees the run as stored at the moment of writing.
+    const updateRun = vi.fn(async (_userId: number, runId: string, change: (record: CanvasRunRecord) => boolean) => {
+      const stored = state.records.get(runId)
+      if (!stored) return null
+      const copy = structuredClone(stored)
+      if (!change(copy)) return null
+      state.records.set(runId, copy)
+      return structuredClone(copy)
+    })
     const published: { event: CanvasRunChargeEvent; userId: number; ownerId: number }[] = []
     const checker = createCanvasRunChargeChecker({
       current: () => state.account,
@@ -176,6 +185,7 @@ describe('canvas run charge checker', () => {
       readQuotaPerUnit: async () => options.quotaPerUnit === undefined ? 500_000 : options.quotaPerUnit,
       getRun: async (_userId, runId) => structuredClone(state.records.get(runId) ?? null),
       saveRun,
+      ...(options.updateInPlace ? { updateRun } : {}),
       publish: (event, userId, ownerId) => { published.push({ event, userId, ownerId }) },
       now: () => state.clock,
       setTimer: (callback, delayMs) => {
@@ -195,7 +205,7 @@ describe('canvas run charge checker', () => {
         await checker.whenIdle()
       }
     }
-    return { state, checker, readUsage, saveRun, published, advance }
+    return { state, checker, readUsage, saveRun, updateRun, published, advance }
   }
 
   it('waits a few seconds, checks runs that end together in one batch and writes the charge into each record', async () => {
@@ -340,6 +350,55 @@ describe('canvas run charge checker', () => {
     reading()
     await checking
     expect(saveRun).not.toHaveBeenCalled()
+    expect(published).toEqual([])
+  })
+
+  it('keeps a picture filled in by 重新下载 while the records were being read', async () => {
+    const record = run('r1', [
+      { nodeId: 'a', attempts: [attempt('a1', { relayBilling: { requestIds: ['req-1'] } })] },
+      { nodeId: 'b', attempts: [attempt('b1', { state: 'failed', errorMessage: '图片已生成但下载失败', relayBilling: { requestIds: ['req-2'] } })] },
+    ])
+    let reading!: () => void
+    const { state, checker, saveRun, updateRun, published, advance } = fixture({
+      records: [record],
+      updateInPlace: true,
+      readUsage: () => new Promise((resolve) => {
+        reading = () => resolve({ records: [{ requestId: 'req-1', quota: 30_000, type: 2 }, { requestId: 'req-2', quota: 30_000, type: 2 }], total: 2 })
+      }),
+    })
+    checker.schedule(record, 3)
+    const checking = advance(canvasRunChargeFirstCheckMs)
+    await vi.waitFor(() => expect(reading).toBeTypeOf('function'))
+    const stored = state.records.get('r1')!
+    stored.nodes[1].attempts[0] = { ...stored.nodes[1].attempts[0], state: 'succeeded', errorMessage: undefined, candidates: [{ candidateId: 'c-back', attemptId: 'b1', createdAt: checkedAt, asset: { kind: 'image', assetId: 'b'.repeat(43), localUrl: `xingmang-asset://image/${'b'.repeat(43)}`, mimeType: 'image/png' } }] }
+    reading()
+    await checking
+
+    expect(saveRun).not.toHaveBeenCalled()
+    expect(updateRun).toHaveBeenCalledOnce()
+    expect(state.records.get('r1')).toMatchObject({
+      charge: { state: 'settled', usd: 0.12 },
+      nodes: [{ attempts: [{ charge: { state: 'settled' } }] }, { attempts: [{ state: 'succeeded', candidates: [{ candidateId: 'c-back' }], charge: { state: 'settled' } }] }],
+    })
+    expect(published.map((entry) => entry.event.type)).toEqual(['run-charge'])
+  })
+
+  it('leaves alone a charge that reached the run while the records were being read', async () => {
+    const record = run('r1', [{ nodeId: 'a', attempts: [attempt('a1', { relayBilling: { requestIds: ['req-1'] } })] }])
+    let reading!: () => void
+    const { state, checker, updateRun, published, advance } = fixture({
+      records: [record],
+      updateInPlace: true,
+      readUsage: () => new Promise((resolve) => { reading = () => resolve({ records: [{ requestId: 'req-1', quota: 90_000, type: 2 }], total: 1 }) }),
+    })
+    checker.schedule(record, 3)
+    const checking = advance(canvasRunChargeFirstCheckMs)
+    await vi.waitFor(() => expect(reading).toBeTypeOf('function'))
+    state.records.get('r1')!.charge = { state: 'settled', usd: 0.06, unmatchedAttempts: 0, checkedAt }
+    reading()
+    await checking
+    expect(updateRun).toHaveBeenCalledOnce()
+    expect(state.records.get('r1')?.charge).toEqual({ state: 'settled', usd: 0.06, unmatchedAttempts: 0, checkedAt })
     expect(published).toEqual([])
   })
 })

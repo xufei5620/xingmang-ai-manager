@@ -621,6 +621,73 @@ test('says the picture is gone from the computer, instead of asking to retry, wh
   } finally { await page.close() }
 })
 
+// 「重新下载」（yoyo 2026-12-01 回「重下按钮改」）：字一字不差照确认过的那版。
+async function sendImage(page, prompt, nth) {
+  await page.getByTestId('chat-composer-input').fill(prompt)
+  await page.getByTestId('chat-send').click()
+  await page.waitForFunction((nth) => window.chatHarness.calls.filter((item) => item.method === 'image').length === nth, nth)
+  return (await calls(page, 'image')).at(-1).input
+}
+test('a paid picture that did not download offers 重新下载 under its reply and fills the reply in without a new paid request', async () => {
+  const failed = '图片已生成但下载失败，本次可能已扣费，请勿立即重复提交；请先检查网络，稍后再重新生成'
+  const page = await open()
+  try {
+    await ready(page)
+    await allPrepared(page)
+    await page.getByTestId('chat-mode').getByRole('button', { name: '图片生成' }).click()
+
+    // An ordinary failure offers nothing to download.
+    const plain = await sendImage(page, 'A plain failure', 1)
+    await page.evaluate((id) => window.chatHarness.failImage(id), plain.requestId)
+    await page.locator('.chat-message-error').first().waitFor()
+    assert.equal(await page.getByTestId('chat-error-redownload').count(), 0)
+    assert.equal(await page.getByTestId('chat-error-redownload-note').count(), 0)
+
+    const request = await sendImage(page, 'A paid scene', 2)
+    await page.evaluate((id) => window.chatHarness.failImageDownload(id), request.requestId)
+    const reply = page.locator('.chat-message[data-status="error"]').last()
+    const button = reply.getByTestId('chat-error-redownload')
+    const note = reply.getByTestId('chat-error-redownload-note')
+    await button.waitFor()
+    assert.equal(await reply.locator('.chat-message-error').evaluate((line) => line.firstChild.textContent), failed)
+    assert.equal(await button.innerText(), '重新下载')
+    assert.equal(await note.innerText(), '图片仍可重新下载，不会再次产生扣费')
+    await page.screenshot({ path: path.join(output, 'chat-image-redownload.png') })
+
+    // Not this time, but the link may still work: the button stays.
+    await page.evaluate(() => window.chatHarness.queueDownloadRetry('重新下载未成功，请检查网络后重试', 'hold'))
+    await button.click()
+    await page.waitForFunction(() => [...document.querySelectorAll('[data-testid=chat-error-redownload-note]')].at(-1)?.textContent === '重新下载未成功，请检查网络后重试')
+    assert.equal(await button.isVisible(), true)
+
+    await button.click()
+    await page.waitForFunction(() => [...document.querySelectorAll('[data-testid=chat-error-redownload]')].at(-1)?.textContent === '正在重新下载…')
+    assert.equal(await button.isDisabled(), true)
+    assert.equal(await note.innerText(), '图片仍可重新下载，不会再次产生扣费')
+    await page.evaluate(() => window.chatHarness.releaseDownloadRetry())
+
+    const recovered = page.locator(`[data-testid^="chat-message-"][data-status="complete"]`).last()
+    await recovered.getByRole('button', { name: '查看生成图片' }).waitFor()
+    assert.equal(await page.getByTestId('chat-error-redownload').count(), 0)
+    assert.equal(await page.getByTestId('chat-error-redownload-note').count(), 0)
+    assert.equal(await page.getByText(failed, { exact: true }).count(), 0)
+    assert.deepEqual((await calls(page, 'retry-download')).map((call) => call.input), [request.requestId, request.requestId])
+    assert.equal((await calls(page, 'image')).length, 2)
+    await waitSaved(page, (workspace) => workspace.conversations.some((conversation) => conversation.messages.some((message) => message.status === 'complete' && message.assets?.[0]?.fileName === 'redownloaded.png' && !message.error)))
+
+    // The link is gone: only the explanation is left.
+    const expired = await sendImage(page, 'An expired link', 3)
+    await page.evaluate((id) => window.chatHarness.failImageDownload(id), expired.requestId)
+    const lastReply = page.locator('.chat-message[data-status="error"]').last()
+    await lastReply.getByTestId('chat-error-redownload').waitFor()
+    await page.evaluate(() => window.chatHarness.queueDownloadRetry('下载链接已失效，无法取回该图片。如已扣费，请联系客服核对'))
+    await lastReply.getByTestId('chat-error-redownload').click()
+    await page.waitForFunction(() => [...document.querySelectorAll('[data-testid=chat-error-redownload-note]')].at(-1)?.textContent === '下载链接已失效，无法取回该图片。如已扣费，请联系客服核对')
+    assert.equal(await lastReply.getByTestId('chat-error-redownload').count(), 0)
+    assert.equal(await lastReply.locator('.chat-message-error').evaluate((line) => line.firstChild.textContent), failed)
+  } finally { await page.close() }
+})
+
 test('canceling paid image work requires acknowledgement and ignores a late asset result', async () => {
   const page = await open('cancelReject=1')
   try {

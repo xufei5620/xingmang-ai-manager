@@ -11,16 +11,17 @@ const allMethods = {
   listProjectHistory: method, readProjectRevision: method, restoreProjectRevision: method, inspectProjectRestore: method,
   previewProjectExport: method, exportProjectPackage: method, cancelProjectExport: method,
   createProjectInDefaultFolder: method, relinkProjectFolder: method, deleteProject: method, getAccountSummary: method, getPriceSnapshot: method,
+  retryImageDownload: method,
 }
 
 describe('canvas host entry points', () => {
   it('offers none of them to a desktop without the methods or the switches', () => {
     // The 000f913 desktop bridge has none of these methods and declares nothing.
-    expect(Object.values(canvasHostEntryPoints({}, v2EquivalentCapabilities))).toEqual(Array(16).fill(false))
+    expect(Object.values(canvasHostEntryPoints({}, v2EquivalentCapabilities))).toEqual(Array(17).fill(false))
   })
 
   it('offers all of them to a host with every method and switch', () => {
-    expect(Object.values(canvasHostEntryPoints(allMethods, fullCanvasCapabilityProfile))).toEqual(Array(16).fill(true))
+    expect(Object.values(canvasHostEntryPoints(allMethods, fullCanvasCapabilityProfile))).toEqual(Array(17).fill(true))
   })
 
   it('turns off every entry that reads complete asset records when that method is missing', () => {
@@ -28,7 +29,7 @@ describe('canvas host entry points', () => {
     expect(canvasHostEntryPoints(rest, fullCanvasCapabilityProfile)).toEqual({
       batchAdd: false, batchDownload: true, assetOrigin: true, runResultCollection: false,
       imageAnnotation: false, videoFrames: false, menuPaste: true, pageDownload: true, projectHistory: true, projectPackageExport: true,
-      projectDefaultFolder: true, projectFolderRelink: true, projectDelete: true, accountSummary: true, quote: true, maskAssetSave: true,
+      projectDefaultFolder: true, projectFolderRelink: true, projectDelete: true, accountSummary: true, quote: true, maskAssetSave: true, imageDownloadRetry: true,
     })
   })
 
@@ -95,8 +96,17 @@ describe('canvas host entry points', () => {
 
   it('drops the node annotation and frame selection handlers the host cannot serve and keeps the rest', () => {
     const handlers = { onAnnotateImage: vi.fn(), onSelectVideoFrame: vi.fn(), onRename: vi.fn() }
-    expect(withoutUnavailableNodeEntries(handlers, { imageAnnotation: false, videoFrames: false })).toEqual({ onAnnotateImage: undefined, onSelectVideoFrame: undefined, onRename: handlers.onRename })
-    expect(withoutUnavailableNodeEntries(handlers, { imageAnnotation: true, videoFrames: false })).toEqual({ ...handlers, onSelectVideoFrame: undefined })
-    expect(withoutUnavailableNodeEntries(handlers, { imageAnnotation: true, videoFrames: true })).toEqual(handlers)
+    expect(withoutUnavailableNodeEntries(handlers, { imageAnnotation: false, videoFrames: false, imageDownloadRetry: true })).toEqual({ onAnnotateImage: undefined, onSelectVideoFrame: undefined, onRename: handlers.onRename })
+    expect(withoutUnavailableNodeEntries(handlers, { imageAnnotation: true, videoFrames: false, imageDownloadRetry: true })).toEqual({ ...handlers, onSelectVideoFrame: undefined })
+    expect(withoutUnavailableNodeEntries(handlers, { imageAnnotation: true, videoFrames: true, imageDownloadRetry: true })).toEqual(handlers)
+  })
+
+  it('offers 重新下载 on a node only where the host can fetch the kept link again', () => {
+    const { retryImageDownload: _retry, ...withoutRetry } = allMethods
+    expect(canvasHostEntryPoints(withoutRetry, fullCanvasCapabilityProfile).imageDownloadRetry).toBe(false)
+    expect(canvasHostEntryPoints(allMethods, v2EquivalentCapabilities).imageDownloadRetry).toBe(true)
+    const handlers = { onRetryImageDownload: vi.fn(), onRename: vi.fn() }
+    expect(withoutUnavailableNodeEntries(handlers, { imageAnnotation: true, videoFrames: true, imageDownloadRetry: false })).toEqual({ onRetryImageDownload: undefined, onRename: handlers.onRename })
+    expect(withoutUnavailableNodeEntries(handlers, { imageAnnotation: true, videoFrames: true, imageDownloadRetry: true }).onRetryImageDownload).toBe(handlers.onRetryImageDownload)
   })
 })

@@ -443,6 +443,18 @@ export type CanvasRunPreparationCompletion =
   | { runId: string; operationId: string; kind: 'image'; outcome: 'completed'; pngs: Blob[] }
   | { runId: string; operationId: string; kind: 'frame' | 'image'; outcome: 'failed' }
 
+/**
+ * What 「重新下载」 came to. recovered: pictures came back (a batch may still be
+ * missing some). busy: this run or the same node is still going; try once it
+ * ends. failed: nothing came back; retryable false means the link is gone (or
+ * the picture is already set aside, or the account changed), so the button
+ * goes. message is the host's own words for the user.
+ */
+export type CanvasImageDownloadRetryResult =
+  | { outcome: 'recovered' }
+  | { outcome: 'busy'; message: string }
+  | { outcome: 'failed'; message: string; retryable: boolean }
+
 export interface CanvasRunRecord {
   /** Set by the server from the owner/project-bound Agent turn record. */
   purpose?: 'agent-plan' | 'agent-execution'
@@ -489,6 +501,12 @@ export interface CanvasRunRecord {
     latestProgressMode?: 'determinate' | 'indeterminate'
     latestHealth?: 'normal' | 'delayed'
     errorMessage?: string
+    /**
+     * The host still holds the link of a paid picture this failed node did not
+     * download, and retryImageDownload can fetch it again without a new paid
+     * request. Only on records the host reads out; it never outlives the host.
+     */
+    recoverableDownload?: true
     attempts: Array<{
       attemptId: string
       /** Each item is one independently submitted n=1 request, indexed from 1. */
@@ -810,6 +828,12 @@ export interface CanvasHostBridge {
   readRunHistory?(runId: string, signal?: AbortSignal): Promise<CanvasRunRecord>
   /** Owner-scoped original inputs, without credentials or runtime outputs. */
   getRunInputGraph?(runId: string): Promise<CanvasRunGraph>
+  /**
+   * 「重新下载」: fetch again the paid picture a failed node did not download,
+   * from the link the host kept, and write it into that run's record. No new
+   * paid request. Only the run and node ids cross; the link never does.
+   */
+  retryImageDownload?(input: { runId: string; nodeId: string }): Promise<CanvasImageDownloadRetryResult>
   exportProject(suggestedName: string, content: string, options?: { projectId?: string }): Promise<{ savedPath: string } | null>
   previewProjectExport?(content: string): Promise<ProjectExportPreview>
   exportProjectPackage?(previewId: string, options: { allowExternalReferences: boolean }, onProgress?: (progress: ProjectExportProgress) => void): Promise<ProjectExportResult>
