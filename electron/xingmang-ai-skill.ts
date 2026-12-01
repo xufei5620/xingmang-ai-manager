@@ -61,6 +61,9 @@ export const XINGMANG_AI_BUNDLED_FILES = [
   'SKILL.md',
   'references.md',
   path.join('scripts', 'generate.mjs'),
+  // 图片服务只回图片链接时按链接取图用的（「星芒画图 skill 优化需求」C3），两个脚本回包里只有链接时才去读；读不到就说明
+  // 「图片已生成，但下载失败」，不重画。
+  path.join('scripts', 'image-download.mjs'),
   // 画图工具做预览图用的，mcp-server.mjs 用到时才去读它；读不到只是没有预览，图照样存成文件。
   path.join('scripts', 'image-preview.mjs'),
   path.join('scripts', 'mcp-server.mjs'),

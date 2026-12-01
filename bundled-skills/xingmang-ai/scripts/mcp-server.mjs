@@ -200,6 +200,33 @@ function geminiNoImageMessage(said, reason) {
   return '图片服务没有返回图片，可以再试一次。'
 }
 
+// 图片服务只回了一条图片链接、最后没能按链接把图取回来时的那句话（优化需求 C3）。与生图技能脚本一致，测试钉住。
+const IMAGE_DOWNLOAD_FAILED_MESSAGE = '图片已生成，但下载失败。本次可能已扣费，请先在管理工具的用量记录中确认，请勿立即重新生成。'
+
+function imageLink(payload, family) {
+  const url = family === 'gemini' ? undefined : payload?.data?.[0]?.url
+  return typeof url === 'string' && url ? url : null
+}
+
+// 按链接取图的做法在 image-download.mjs 里，回包里只有链接时才读它。走到这里图已经画好、扣过费：取不回来不换 Key、
+// 不换型号、不重画，原因只进日志（链接带着签名，只记域名）。
+async function downloadLinkedImage(link) {
+  let helper
+  try {
+    helper = await import('./image-download.mjs')
+  } catch {
+    process.stderr.write('图片链接的下载功能未能载入，图片没有取回。\n')
+    throw new ImageError(IMAGE_DOWNLOAD_FAILED_MESSAGE)
+  }
+  try {
+    return await helper.downloadImageLink(link)
+  } catch (error) {
+    const failure = error instanceof helper.ImageDownloadFailure ? error : null
+    process.stderr.write(`图片链接下载失败（${failure?.host || '链接无效'}，共 ${failure?.attempts ?? 1} 次）：${failure?.message ?? '原因不明'}\n`)
+    throw new ImageError(IMAGE_DOWNLOAD_FAILED_MESSAGE)
+  }
+}
+
 function relayErrorCode(payload) {
   const code = payload?.error?.code ?? payload?.code
   return typeof code === 'string' ? code : ''
@@ -723,6 +750,12 @@ async function requestImage(origin, apiKey, input, images, helper = null) {
     throw new ImageError(described, switchKey && !isModerationRefusal(code, message), modelUnavailable)
   }
   const encoded = encodedImage(payload, input.family)
+  // 没有图片数据、只有链接：不带后缀的 gpt-image-2.5、gpt-image-2.6 改图时上游还会这样回。
+  const link = typeof encoded === 'string' && encoded ? null : imageLink(payload, input.family)
+  if (link) {
+    const bytes = await downloadLinkedImage(link)
+    return { encoded: bytes.toString('base64'), mimeType: imageMimeType(bytes) ?? 'image/png' }
+  }
   if (typeof encoded !== 'string' || !encoded || encoded.length > MAX_RESPONSE_BYTES
     || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
     throw new ImageError('图片服务没有返回有效图片')
