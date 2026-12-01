@@ -10683,6 +10683,7 @@ describe('plaintext IPC channels registered under AGENTS.md I3', () => {
     'account:reset-password',
     'account:reveal-key',
     'account:set-remembered-login',
+    'config:check-deepseek-key',
     'config:reveal-api-key',
   ]
 
@@ -10707,9 +10708,11 @@ describe('plaintext IPC channels registered under AGENTS.md I3', () => {
       copiedPassword: 'i3-copied-reset-secret',
       rememberedPassword: 'i3-remembered-secret',
       typedPassword: 'i3-typed-remember-secret',
+      deepSeekKey: 'sk-i3deepseekchecksecret0123456789',
     }
     const service = serviceStub()
     vi.mocked(service.revealApiKey).mockReturnValue(secrets.apiKey)
+    service.checkCodexDeepSeekKey = vi.fn(async () => ({ models: ['deepseek-flash' as const] }))
     const accountService = accountServiceStub()
     vi.mocked(accountService.revealKey).mockResolvedValue(secrets.accountKey)
     vi.mocked(accountService.resetPassword).mockResolvedValue({ newPassword: secrets.resetPassword })
@@ -10744,6 +10747,10 @@ describe('plaintext IPC channels registered under AGENTS.md I3', () => {
         'account:set-remembered-login': async () => {
           await invoke('account:set-remembered-login', { identifier: 'boss@example.test', password: secrets.typedPassword })
           expect(accountCredentials.save).toHaveBeenCalledWith('boss@example.test', secrets.typedPassword)
+        },
+        'config:check-deepseek-key': async () => {
+          expect(await invoke('config:check-deepseek-key', secrets.deepSeekKey)).toEqual({ models: ['deepseek-flash'] })
+          expect(service.checkCodexDeepSeekKey).toHaveBeenCalledWith(secrets.deepSeekKey)
         },
       }
       expect(Object.keys(successes).sort()).toEqual(plaintextChannels)
