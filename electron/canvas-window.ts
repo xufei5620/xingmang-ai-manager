@@ -33,7 +33,8 @@ import type { RuntimeLogStore } from './runtime-log'
 import { createExternalShellLauncher, type ExternalShellLauncher } from './system-shell'
 import { createRendererCrashRecovery, type RendererCrashRecovery } from './renderer-crash-recovery'
 import { createWindowResponsivenessGuard, rendererProcessIsOwn } from './window-responsiveness'
-import { canvasHostChannels, type CanvasAccountSummary, type CanvasAppearance, type CanvasPriceSnapshot, type CanvasProjectDeleteResult, type CanvasProjectImportResult } from './canvas-contract'
+import { canvasHostChannels, type CanvasAccountSummary, type CanvasAppearance, type CanvasImageDownloadRetryResult, type CanvasPriceSnapshot, type CanvasProjectDeleteResult, type CanvasProjectImportResult } from './canvas-contract'
+import { aiImageDownloadMessages } from './ai-image-download-messages'
 import {
   createLinuxRendererSandboxGate,
   linuxRendererSandboxRefusalMessage,
@@ -46,6 +47,7 @@ import {
   parseCanvasAssetQuery,
   parseCanvasAssetId,
   parseCanvasCreateProjectContent,
+  parseCanvasImageDownloadRetryInput,
   parseCanvasImageEditInput,
   parseCanvasImageGenerateInput,
   parseCanvasPromptPresetId,
@@ -104,6 +106,7 @@ export const canvasHostGenerateImageChannel = canvasHostChannels.generateImage
 export const canvasHostEditImageChannel = canvasHostChannels.editImage
 export const canvasHostGenerateVideoChannel = canvasHostChannels.generateVideo
 export const canvasHostResumeVideoTaskChannel = canvasHostChannels.resumeVideoTask
+export const canvasHostRetryImageDownloadChannel = canvasHostChannels.retryImageDownload
 export const canvasHostCancelRequestChannel = canvasHostChannels.cancelRequest
 export const canvasHostCopyAssetChannel = canvasHostChannels.copyAsset
 export const canvasHostSaveAssetChannel = canvasHostChannels.saveAsset
@@ -1058,6 +1061,27 @@ export function createCanvasWindowController(
       : await options.videoService.resumeVideoTask(event.sender.id, userId, taskId)
     assertCanvasUserUnchanged(userId)
     return asset
+  })
+
+  // 「重新下载」：出图扣过费却没下下来的那张，照主进程记着的链接再下一次，补进那次运行的记录。不发生图请求，
+  // 不扣费；画布只给运行和节点编号，链接和项目都不经过它（I15）。画布照结果重新读一次运行记录就看到图。
+  registerCanvasHandler(canvasHostRetryImageDownloadChannel, async (event, input) => {
+    const { runId, nodeId } = parseCanvasImageDownloadRetryInput(input)
+    const userId = authenticatedCanvasUserId()
+    const projectId = activeProjectId(event.sender.id, userId)
+    const result = await options.canvasRuns.recoverImageDownload({
+      userId,
+      ownerId: event.sender.id,
+      ...(projectId ? { projectId } : {}),
+      runId,
+      nodeId,
+    })
+    // 下载期间换了账号：说定好的那句话、把按钮拿掉。链接按账号记着，这个账号点不了；图要是已经补回来，存在原账号的素材库和运行记录里。
+    const session = options.accountService.getSessionState()
+    if (!session.authenticated || session.account?.userId !== userId) {
+      return { outcome: 'failed', message: aiImageDownloadMessages.accountChanged, retryable: false } satisfies CanvasImageDownloadRetryResult
+    }
+    return result
   })
 
   registerCanvasHandler(canvasHostCancelRequestChannel, (event, requestIdInput) => {

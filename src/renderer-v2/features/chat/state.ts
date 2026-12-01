@@ -7,6 +7,7 @@ import { redactSecretPatterns } from '../../../../electron/redaction-patterns'
 import { matchRelayQuotaFailureMessage, relayQuotaFailureMessages } from '../../../../electron/relay-quota-failure'
 import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
 import { rawErrorMessage, speaksChinese, userFacingErrorMessage } from '../../business-common'
+import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { canEditImages, canReadImages, canStartVideoFromImage, chatLimits, inspectModel, noImageEditModelMessage } from './api'
 import { redactPersistentChatText } from './storage'
 
@@ -664,6 +665,39 @@ export function applyStreamEvent(state: ChatWorkspace, event: AiChatStreamEvent)
 }
 export function completeImages(state: ChatWorkspace, requestId: string, assets: AiChatAsset[]): ChatWorkspace {
   return updateRequest(state, requestId, (message) => message.status === 'pending' || message.status === 'streaming' ? { ...message, status: 'complete', assets } : message)
+}
+
+/**
+ * 「重新下载」（yoyo 2026-12-01 回「重下按钮改」）：出图扣过费、照链接没下下来的那条回复，主进程按请求号留着链接。
+ * 这一次打开星芒里哪几条还能点，按请求号记在页面上，不进对话记录：重开星芒以后链接就不在了，只剩原来那行红字。
+ * offered：按钮还在不在；note：按钮旁那句说明，没有时说「图片仍可重新下载，不会再次产生扣费」。
+ */
+export interface ChatImageDownloadRetry { offered: boolean; busy?: boolean; note?: string }
+
+/** 出图失败的那句话是「已生成但下载失败」时主进程留着链接，那条回复下放「重新下载」。 */
+export function offersImageDownloadRetry(message: string | undefined): boolean {
+  return message === aiImageDownloadMessages.failed
+}
+
+/** 点了「重新下载」没成：说明换成哪句、按钮还留不留。 */
+export function chatImageDownloadRetryFailure(error: unknown): ChatImageDownloadRetry {
+  const message = rawErrorMessage(error)
+  if (message === aiImageDownloadMessages.expired || message === aiImageDownloadMessages.accountChanged) return { offered: false, note: message }
+  if (message === aiImageDownloadMessages.retryFailed) return { offered: true, note: message }
+  // 图下下来了，只是存不进作品库：主进程那句说清了已经暂存、腾出空间会自动存进去，再点也没有东西可下。
+  if (/请勿重新生成|先别重新生成/.test(message)) return { offered: false, note: message }
+  // 别的原因（存不进去、没登录）照主进程的原话说，按钮留着：腾出空间、登录回来还能再点。
+  return { offered: true, note: chatErrorMessage(error) }
+}
+
+/** 重新下载成了：那条回复跟当时就下成了一样，红字去掉，图放进去。 */
+export function recoverImages(state: ChatWorkspace, requestId: string, assets: AiChatAsset[]): ChatWorkspace {
+  if (!assets.length) return state
+  return updateRequest(state, requestId, (message) => {
+    if (message.status !== 'error') return message
+    const { error: _error, ...rest } = message
+    return { ...rest, status: 'complete', assets }
+  })
 }
 
 export function shouldSendOnEnter(input: { key: string; shiftKey: boolean; isComposing: boolean; keyCode?: number }, composing = false): boolean {

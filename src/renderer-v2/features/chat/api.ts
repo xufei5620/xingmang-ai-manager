@@ -2,7 +2,7 @@ import type { AiChatHistoryWrite, AiChatImageInput, AiChatStartInput, AiChatUpsc
 import { AI_CHAT_LIMITS, buildChatCompletionsRequest, buildImageGenerationRequest, resolveAiModelCapability, supportsChatImageInput } from '../../../../electron/ai-chat-protocol'
 import { chatHistoryLogger } from './storage'
 
-export type ChatBridge = Pick<XingmangApi, 'listAiChatGroups' | 'prepareAiChatGroup' | 'startAiChat' | 'generateAiImage' | 'cancelAiChat' | 'onAiChatStream' | 'copyAiChatAsset' | 'saveAiChatAsset' | 'upscaleAiChatAsset' | 'showAiChatAssetMenu' | 'pickAiChatImages' | 'pickAiChatTextFiles' | 'pasteAiChatImage' | 'readAiChatHistory' | 'writeAiChatHistory' | 'exportAiChatConversation' | 'getAccountSession' | 'reportRendererError'>
+export type ChatBridge = Pick<XingmangApi, 'listAiChatGroups' | 'prepareAiChatGroup' | 'startAiChat' | 'generateAiImage' | 'retryAiImageDownload' | 'cancelAiChat' | 'onAiChatStream' | 'copyAiChatAsset' | 'saveAiChatAsset' | 'upscaleAiChatAsset' | 'showAiChatAssetMenu' | 'pickAiChatImages' | 'pickAiChatTextFiles' | 'pasteAiChatImage' | 'readAiChatHistory' | 'writeAiChatHistory' | 'exportAiChatConversation' | 'getAccountSession' | 'reportRendererError'>
 // 「生成视频」那一档用的通道（融合第 2 步），都是视频工作台已经在用的那几条。只有「创作」页给得出；
 // 单独摆着的聊天页（夹具）没有，那一档就不出现。
 export type ChatVideoBridge = Pick<XingmangApi, 'generateAiVideo' | 'resumeAiVideo' | 'cancelAiVideo' | 'onAiVideoProgress' | 'openAiVideo' | 'saveAiVideo'>
@@ -17,6 +17,8 @@ export function createChatApi(bridge: ChatBridge & Partial<ChatVideoBridge>) {
     prepareGroup: (group: string) => bridge.prepareAiChatGroup(group),
     start: (input: AiChatStartInput) => { buildChatCompletionsRequest(input); return bridge.startAiChat(input) },
     generateImage: (input: AiChatImageInput) => { buildImageGenerationRequest(input); if (input.sourceAssetIds?.length && !canEditImages(input.model)) throw new Error(noImageEditModelMessage); return bridge.generateAiImage(input) },
+    // 「重新下载」：出图扣过费没下下来时，主进程按这次出图的请求号照留着的链接再下一次，不发生图请求、不扣费。
+    retryImageDownload: (requestId: string) => bridge.retryAiImageDownload(requestId),
     cancel: (requestId: string) => bridge.cancelAiChat(requestId),
     subscribe: (listener: Parameters<ChatBridge['onAiChatStream']>[0]) => bridge.onAiChatStream(listener),
     copyAsset: (assetId: string) => bridge.copyAiChatAsset(assetId),

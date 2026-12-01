@@ -33,7 +33,7 @@ function fixture(options: { save?: () => Promise<void>; closeProject?: (projectI
     queueProjectSave: vi.fn(async () => { calls.push('save'); await options.save?.() }),
     serializeWorkflow: () => '{}', workflowSnapshot: () => ({}),
     closeProjectForHost, hostBridge: () => host,
-    runsRequestRevisionRef: { current: 0 }, runInputGraphsRef: { current: new Map() }, activeRunsRef: { current: new Map() },
+    runsRequestRevisionRef: { current: 0 }, runInputGraphsRef: { current: new Map() }, replaceDownloadRecoveries: vi.fn(), activeRunsRef: { current: new Map() },
     runPreparationsRef: { current: { stopAll: vi.fn() } }, runWaitingBannerRef: { current: null }, setRunning: vi.fn(),
     projectEpochRef: { current: 1 }, activeProjectIdRef: { current: 'project-a' as string | null },
     setActiveProject: vi.fn((project: unknown) => { calls.push(`active:${project === null ? 'none' : 'project'}`) }),
@@ -67,6 +67,8 @@ describe('actual App return to the project center', () => {
     await f.run()
     expect(f.calls).toEqual(['save', 'close:project-a', 'active:none'])
     expect(f.e.activeProjectIdRef.current).toBeNull()
+    // 「重新下载」只在这次打开的项目里有效，回到项目中心就一起清掉。
+    expect(f.e.replaceDownloadRecoveries).toHaveBeenCalledWith(new Map())
   })
 
   it('keeps the project open and the host untouched when the last save fails', async () => {

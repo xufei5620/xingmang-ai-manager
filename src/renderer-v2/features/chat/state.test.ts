@@ -3,8 +3,9 @@ import type { AiChatAsset, AiChatTextFile } from '../../../../electron/ipc-contr
 import { networkFailureMessages } from '../../../../electron/network-failure'
 import { relayQuotaFailureMessages } from '../../../../electron/relay-quota-failure'
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
+import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { buildChatCompletionsRequest, IMAGE_GROUP_MODEL_ORDER } from '../../../../electron/ai-chat-protocol'
-import { activeConversation, isGeneratingImage, addDraftImages, applyStreamEvent, attachmentErrorMessage, autoConversationTitle, buildChatCatalog, chatAssetSaveErrorMessage, chatCutOffNotice, chatCutOffNotices, chatErrorAction, chatErrorMessage, chatExampleDraft, chatExamples, chatModelVendor, chatModelVendors, continueInNewConversation, conversationContextShare, conversationDay, conversationReplyTooLongMessage, conversationTooLongMessage, createConversation, createWorkspace, DEFAULT_CHAT_GROUP, DEFAULT_CHAT_MODEL, draftLengthError, DEFAULT_IMAGE_MODELS, defaultChatSettings, filterConversations, groupConversationList, groupConversationsByDay, MAX_CONVERSATION_TITLE_LENGTH, renameConversation, setConversationPinned, isConversationTooLongMessage, noImageModelMessage, pendingChatGroups, pickChatGroup, planTurn, recommendedChatGroup, removeDraftImage, resolveChatModel, resolveDefaultChatModel, saveConversation, settleChatModel, shouldPasteScreenshot, shouldSendOnEnter, shouldShowLengthNotice, type ChatMessage, type ChatSettings, type ChatWorkspace, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, imageModeFilesMessage, messageWithFiles, removeDraftFile, shouldShowOfflineReplyNotice, offlineReplyNotice, addChatPhrase, draftWithPhrase, removeChatPhrase, MAX_CHAT_PHRASES, MAX_CHAT_PHRASE_LENGTH, customImageSizeRule, imageSizeFits } from './state'
+import { activeConversation, isGeneratingImage, addDraftImages, applyStreamEvent, attachmentErrorMessage, autoConversationTitle, buildChatCatalog, chatAssetSaveErrorMessage, chatImageDownloadRetryFailure, offersImageDownloadRetry, recoverImages, chatCutOffNotice, chatCutOffNotices, chatErrorAction, chatErrorMessage, chatExampleDraft, chatExamples, chatModelVendor, chatModelVendors, continueInNewConversation, conversationContextShare, conversationDay, conversationReplyTooLongMessage, conversationTooLongMessage, createConversation, createWorkspace, DEFAULT_CHAT_GROUP, DEFAULT_CHAT_MODEL, draftLengthError, DEFAULT_IMAGE_MODELS, defaultChatSettings, filterConversations, groupConversationList, groupConversationsByDay, MAX_CONVERSATION_TITLE_LENGTH, renameConversation, setConversationPinned, isConversationTooLongMessage, noImageModelMessage, pendingChatGroups, pickChatGroup, planTurn, recommendedChatGroup, removeDraftImage, resolveChatModel, resolveDefaultChatModel, saveConversation, settleChatModel, shouldPasteScreenshot, shouldSendOnEnter, shouldShowLengthNotice, type ChatMessage, type ChatSettings, type ChatWorkspace, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, imageModeFilesMessage, messageWithFiles, removeDraftFile, shouldShowOfflineReplyNotice, offlineReplyNotice, addChatPhrase, draftWithPhrase, removeChatPhrase, MAX_CHAT_PHRASES, MAX_CHAT_PHRASE_LENGTH, customImageSizeRule, imageSizeFits } from './state'
 import { createParameterDraft, parseParameters } from './parameters'
 import { historyKey, importLegacyHistory, parseHistorySnapshot, planHistoryWrite, readWorkspace } from './storage'
 import { canEditImages, chatLimits, inspectModel, noImageEditModelMessage, validateImageRequest } from './api'
@@ -324,6 +325,38 @@ describe('v2 chat request transitions', () => {
     const inMemory = '图片已生成并已扣费，但本机暂时无法保存，已临时保存在星芒中，退出后将丢失。请勿重新生成，也请暂勿退出星芒，释放部分空间后将自动存入作品库。'
     expect(chatErrorMessage(new Error(`Error invoking remote method 'chat:generate-image': Error: ${inMemory}`))).toBe(inMemory)
     expect(chatErrorMessage(inMemory)).toBe(inMemory)
+  })
+  it('offers 重新下载 only for a paid picture that did not download, and says why a click did not bring it back', () => {
+    expect(offersImageDownloadRetry(aiImageDownloadMessages.failed)).toBe(true)
+    expect(offersImageDownloadRetry(chatErrorMessage(new Error(`Error invoking remote method 'chat:generate-image': Error: ${aiImageDownloadMessages.failed}`)))).toBe(true)
+    for (const other of [undefined, '', '生图请求超时；服务端可能仍在生成图片，请勿立即重复提交', '本次请求未完成，已保留内容，请稍后重试']) {
+      expect(offersImageDownloadRetry(other)).toBe(false)
+    }
+    function ipc(message: string): Error { return new Error(`Error invoking remote method 'chat:retry-image-download': Error: ${message}`) }
+    expect(chatImageDownloadRetryFailure(ipc(aiImageDownloadMessages.retryFailed))).toEqual({ offered: true, note: aiImageDownloadMessages.retryFailed })
+    expect(chatImageDownloadRetryFailure(ipc(aiImageDownloadMessages.expired))).toEqual({ offered: false, note: aiImageDownloadMessages.expired })
+    expect(chatImageDownloadRetryFailure(ipc(aiImageDownloadMessages.accountChanged))).toEqual({ offered: false, note: aiImageDownloadMessages.accountChanged })
+    // Downloaded but set aside: the main process saves it on its own, so there is nothing left to download.
+    const kept = '图片已生成并已扣费，但未能存入作品库，已为您临时保存。请勿重新生成，释放部分空间后将自动存入作品库。'
+    expect(chatImageDownloadRetryFailure(ipc(kept))).toEqual({ offered: false, note: kept })
+    // Not written to disk: the main process's reason, and the button stays for once there is room.
+    const unsaved = '图片已生成但本地保存失败，本次可能已扣费，请勿立即重复提交；请先检查保存位置所在磁盘的可用空间'
+    expect(chatImageDownloadRetryFailure(ipc(unsaved))).toEqual({ offered: true, note: unsaved })
+    expect(chatImageDownloadRetryFailure(new Error('boom'))).toEqual({ offered: true, note: '本次请求未完成，已保留内容，请稍后重试' })
+  })
+  it('fills a failed picture reply in once its picture is downloaded again, as if it had come back the first time', () => {
+    const plan = planTurn({ ...readyConversation(), settings: { ...readyConversation().settings, mode: 'image', model: 'gpt-image-2' } }, { prompt: '一只猫', requestId: 'image-1', assistantId: 'assistant-1', userMessageId: 'user-1' })
+    let state = saveConversation(createWorkspace('owner:7'), plan.conversation)
+    state = applyStreamEvent(state, { type: 'error', requestId: 'image-1', message: aiImageDownloadMessages.failed })
+    const asset: AiChatAsset = { assetId: 'r'.repeat(43), localUrl: `xingmang-asset://image/${'r'.repeat(43)}`, mimeType: 'image/png', fileName: 'r.png' }
+    const recovered = recoverImages(state, 'image-1', [asset])
+    const reply = activeConversation(recovered).messages.at(-1)!
+    expect(reply).toMatchObject({ id: 'assistant-1', status: 'complete', assets: [asset] })
+    expect(reply).not.toHaveProperty('error')
+    // Nothing back, another request, or a reply no longer failed: left alone.
+    expect(recoverImages(state, 'image-1', [])).toBe(state)
+    expect(activeConversation(recoverImages(state, 'image-2', [asset])).messages).toEqual(activeConversation(state).messages)
+    expect(activeConversation(recoverImages(recovered, 'image-1', [{ ...asset, assetId: 's'.repeat(43) }])).messages.at(-1)?.assets).toEqual([asset])
   })
   it('shows the network reason the main process gave when an image request never left', () => {
     for (const reason of ['offline', 'dns', 'proxy', 'refused', 'intercepted'] as const) {

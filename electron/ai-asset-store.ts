@@ -417,6 +417,8 @@ export interface AiAssetDownloadFailureDetail {
   attempts: number
   host?: string
   networkCode?: string
+  /** 最后一次对方回的状态码；连不上、超时这类没有。「重新下载」靠它认链接是不是已经失效（404、410）。 */
+  httpStatus?: number
 }
 
 // Failures marked here may clear up on their own; everything else is final.
@@ -447,18 +449,26 @@ function downloadFailure(error: unknown, url: string, attempts: number): Error {
   const host = remoteHostOf(url)
   const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined
   const networkCode = typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : undefined
-  const detail: AiAssetDownloadFailureDetail = { attempts, ...(host ? { host } : {}), ...(networkCode ? { networkCode } : {}) }
+  const status = error && typeof error === 'object' ? (error as { httpStatus?: unknown }).httpStatus : undefined
+  const httpStatus = typeof status === 'number' && Number.isSafeInteger(status) && status >= 100 && status <= 599 ? status : undefined
+  const detail: AiAssetDownloadFailureDetail = {
+    attempts,
+    ...(host ? { host } : {}),
+    ...(networkCode ? { networkCode } : {}),
+    ...(httpStatus ? { httpStatus } : {}),
+  }
   return Object.assign(failure, { code: AI_ASSET_DOWNLOAD_ERROR_CODE, ...detail })
 }
 
 /** 生图那边记日志时取：不是下载失败返回 null。 */
 export function describeAiAssetDownloadFailure(error: unknown): AiAssetDownloadFailureDetail | null {
   if (!error || typeof error !== 'object' || (error as { code?: unknown }).code !== AI_ASSET_DOWNLOAD_ERROR_CODE) return null
-  const { attempts, host, networkCode } = error as { attempts?: unknown; host?: unknown; networkCode?: unknown }
+  const { attempts, host, networkCode, httpStatus } = error as { attempts?: unknown; host?: unknown; networkCode?: unknown; httpStatus?: unknown }
   return {
     attempts: typeof attempts === 'number' && Number.isSafeInteger(attempts) && attempts > 0 ? attempts : 1,
     ...(typeof host === 'string' ? { host } : {}),
     ...(typeof networkCode === 'string' ? { networkCode } : {}),
+    ...(typeof httpStatus === 'number' ? { httpStatus } : {}),
   }
 }
 
@@ -590,7 +600,7 @@ async function fetchRemoteImage(
     })
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined)
-      const failure = new Error(`图片下载失败，服务返回 ${response.status}`)
+      const failure = Object.assign(new Error(`图片下载失败，服务返回 ${response.status}`), { httpStatus: response.status })
       throw RETRYABLE_DOWNLOAD_STATUSES.has(response.status) || response.status >= 500 ? retryableDownloadFailure(failure) : failure
     }
     const contentType = normalizeDeclaredMime(response.headers.get('content-type'))

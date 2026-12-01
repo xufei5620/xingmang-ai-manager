@@ -3,9 +3,10 @@ import { platformApi } from '../../platform-api'
 import { chatTextFileFullMessage } from '../../../../electron/ai-chat-protocol'
 import type { AiChatAsset, AiChatGroupSummary, AiVideoClip, AiVideoGenerateInput } from '../../../../electron/ipc-contract'
 import { chatLimits, inspectModel, validateChatRequest, validateImageRequest, type ChatApi } from './api'
-import { activeConversation, addDraftImages, applyStreamEvent, attachmentErrorMessage, autoConversationTitle, buildChatCatalog, changeConversation, chatErrorMessage, completeImages, continueInNewConversation, createConversation, createId, isConversationTooLongMessage, isGenerating, offlineSendMessage, pendingChatGroups, pickChatGroup, planTurn, removeDraftImage, renameConversation, saveConversation, setConversationPinned, settleChatModel, updateRequest, type ChatMessage, type ChatMode, type ChatSettings, type ChatSite, type ChatWorkspace, type Conversation, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, removeDraftFile, addChatPhrase, removeChatPhrase, pastedNothingMessage, customImageSizeRule, videoStartImageLimitMessage } from './state'
+import { activeConversation, addDraftImages, applyStreamEvent, attachmentErrorMessage, chatImageDownloadRetryFailure, offersImageDownloadRetry, recoverImages, type ChatImageDownloadRetry, autoConversationTitle, buildChatCatalog, changeConversation, chatErrorMessage, completeImages, continueInNewConversation, createConversation, createId, isConversationTooLongMessage, isGenerating, offlineSendMessage, pendingChatGroups, pickChatGroup, planTurn, removeDraftImage, renameConversation, saveConversation, setConversationPinned, settleChatModel, updateRequest, type ChatMessage, type ChatMode, type ChatSettings, type ChatSite, type ChatWorkspace, type Conversation, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, removeDraftFile, addChatPhrase, removeChatPhrase, pastedNothingMessage, customImageSizeRule, videoStartImageLimitMessage } from './state'
 import { autosaveDelay, ChatStorageError, conversationLimitMessage, createHistoryWriter, MAX_CONVERSATIONS, registerHistoryFlusher, unreadableConversationsNotice, type LoadedChatHistory } from './storage'
 import { useLatestRequest } from '../../latest-request'
+import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { videoStudioErrorMessage } from '../video-studio/useVideoStudio'
 import { buildChatVideoRequest, chatVideoBilledNotice, chatVideoBusyMessage, chatVideoFailedMessage, chatVideoRetry, chatVideoSecondsFor, completeChatVideo, maxParallelChatVideos, pendingChatVideos, settleChatVideo, type ChatVideoProgress } from './video'
 import { useOnlineStatus } from '../shell/useOnlineStatus'
@@ -56,6 +57,9 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
   const videoRuns = useRef(new Map<string, VideoRun>())
   // 进度只在这一次打开时有，不进对话记录：一秒一跳的数字不该每跳都去存一次盘。
   const [videoProgress, setVideoProgress] = useState<Record<string, ChatVideoProgress>>({})
+  // 出图扣过费没下下来、还能「重新下载」的那几条回复，按请求号记（state.ts 的 ChatImageDownloadRetry）。同样不进对话记录。
+  const [imageDownloads, setImageDownloads] = useState<Record<string, ChatImageDownloadRetry>>({})
+  const imageDownloadsRef = useRef(imageDownloads)
   const prepareAttempts = useRef(new Map<string, number>())
   const groupAttempt = useLatestRequest()
   const groupsRef = useRef<AiChatGroupSummary[]>([])
@@ -74,6 +78,34 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
     const next = change(stateRef.current)
     stateRef.current = next
     setState(next)
+  }
+  const setImageDownload = (requestId: string, entry: ChatImageDownloadRetry | null) => {
+    const { [requestId]: _previous, ...rest } = imageDownloadsRef.current
+    imageDownloadsRef.current = entry ? { ...rest, [requestId]: entry } : rest
+    setImageDownloads(imageDownloadsRef.current)
+  }
+  // 出图失败的那条回复上屏。是「已生成但下载失败」那句的，主进程留着链接，下面放「重新下载」。
+  const failRequest = (requestId: string, mode: ChatMode, reason: unknown) => {
+    const message = chatErrorMessage(reason)
+    commit((workspace) => applyStreamEvent(workspace, { requestId, type: 'error', message }))
+    if (mode === 'image' && offersImageDownloadRetry(message)) setImageDownload(requestId, { offered: true })
+  }
+  // 点了「重新下载」：主进程照留着的链接再下一次，不发生图请求、不扣费。成了那条回复显示图，没成按原因换说明。
+  const retryImageDownload = async (requestId: string) => {
+    const entry = imageDownloadsRef.current[requestId]
+    if (!entry?.offered || entry.busy) return
+    const owner = epoch.capture()
+    setImageDownload(requestId, { offered: true, busy: true })
+    try {
+      const assets = await api.retryImageDownload(requestId)
+      if (!alive.current || !owner()) return
+      if (!assets.length) throw new Error(aiImageDownloadMessages.retryFailed)
+      commit((workspace) => recoverImages(workspace, requestId, assets))
+      setImageDownload(requestId, null)
+    } catch (reason) {
+      if (!alive.current || !owner()) return
+      setImageDownload(requestId, chatImageDownloadRetryFailure(reason))
+    }
   }
   const setPreparation = (group: string, preparation: GroupPreparation) => {
     preparationsRef.current = { ...preparationsRef.current, [group]: preparation }
@@ -475,7 +507,7 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
         if (alive.current && owner() && requests.current.has(plan.requestId)) {
           const request = requests.current.get(plan.requestId)!
           if (request.cancelRequested) { request.failureDuringCancel = reason; return }
-          commit((workspace) => applyStreamEvent(workspace, { requestId: plan.requestId, type: 'error', message: chatErrorMessage(reason) }))
+          failRequest(plan.requestId, plan.settings.mode, reason)
           requests.current.delete(plan.requestId)
         }
       }
@@ -513,7 +545,7 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
       } else {
         request.cancelRequested = false
         if ('failureDuringCancel' in request) {
-          commit((workspace) => applyStreamEvent(workspace, { requestId, type: 'error', message: chatErrorMessage(request.failureDuringCancel) }))
+          failRequest(requestId, request.mode, request.failureDuringCancel)
           requests.current.delete(requestId)
         }
         setNotice('任务已结束或正在返回结果，请稍候确认最后状态')
@@ -522,7 +554,7 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
       request.cancelRequested = false
       if (alive.current && owner()) {
         if ('failureDuringCancel' in request) {
-          commit((workspace) => applyStreamEvent(workspace, { requestId, type: 'error', message: chatErrorMessage(request.failureDuringCancel) }))
+          failRequest(requestId, request.mode, request.failureDuringCancel)
           requests.current.delete(requestId)
         }
         setError('停止请求失败，请检查任务最终状态后重试')
@@ -617,7 +649,7 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
   const deleteFrom = (id: string) => { if (!isGenerating(activeConversation(stateRef.current))) updateActive((item) => { const index = item.messages.findIndex((message) => message.id === id); return index < 0 ? item : { ...item, messages: item.messages.slice(0, index) } }) }
   // 以前的记录没读出来：这一回不往本机写，免得空记录盖掉原文件；页面上给「重新读取」。
   const historyUnreadable = Boolean(initial.warning)
-  return { site, attaching, sizeRule, sizeRuleRevealed, revealSizeRule: () => setSizeRuleRevealed(true), pickImages, pasteImage, reuseImage, animateImage, removeImage, videoProgress, state, conversation, groups, groupsLoaded, groupLoading, groupError, preparations, error, notice, storageError, historyUnreadable, setError, setNotice, changeSettings, selectModel, selectMode, refreshGroups, refreshModels, refreshOnInteraction, newConversation, continueInNew, retryOfflineSend, clearAllConversations, dismissLengthNotice, openConversation, removeConversation, renameConversation: renameSavedConversation, pinConversation, clearConversation, deleteFrom, send, stop, setDraft: (draft: string) => updateActive((item) => ({ ...item, draft })), updateConversation: updateActive, pickFiles, removeFile, savePhrase, removePhrase }
+  return { site, attaching, sizeRule, sizeRuleRevealed, revealSizeRule: () => setSizeRuleRevealed(true), pickImages, pasteImage, reuseImage, animateImage, removeImage, videoProgress, imageDownloads, retryImageDownload, state, conversation, groups, groupsLoaded, groupLoading, groupError, preparations, error, notice, storageError, historyUnreadable, setError, setNotice, changeSettings, selectModel, selectMode, refreshGroups, refreshModels, refreshOnInteraction, newConversation, continueInNew, retryOfflineSend, clearAllConversations, dismissLengthNotice, openConversation, removeConversation, renameConversation: renameSavedConversation, pinConversation, clearConversation, deleteFrom, send, stop, setDraft: (draft: string) => updateActive((item) => ({ ...item, draft })), updateConversation: updateActive, pickFiles, removeFile, savePhrase, removePhrase }
 }
 
 function normalizeModel(settings: ChatSettings): ChatSettings {
