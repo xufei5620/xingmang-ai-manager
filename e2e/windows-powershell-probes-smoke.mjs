@@ -904,7 +904,9 @@ const { buildEnsureUserPathScript, buildRemoveUserPathScript } = compiled('windo
 const { buildClearUserProxyScript } = compiled('stale-proxy-environment')
 const { buildClearProviderOverridesScript } = compiled('diagnostic-fixes')
 const {
+  antigravityEnvironmentClearVariable,
   antigravityEnvironmentValueVariable,
+  buildClearWindowsAntigravityEnvironmentScript,
   buildReadWindowsAntigravityEnvironmentScript,
   buildWriteWindowsAntigravityEnvironmentScript,
 } = compiled('antigravity-windows-environment')
@@ -972,6 +974,13 @@ checks.push(['the user environment scripts leave the same registry values behind
     AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai',
     AGY_LLM_GATEWAY_MODELS: models,
   }).map(([name, value]) => [antigravityEnvironmentValueVariable(name), value]))
+  // What the app read back and recognized as its own, handed to the clean-up the same way.
+  const antigravityExpected = (models) => Object.fromEntries(Object.entries({
+    AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc',
+    AGY_LLM_GATEWAY_API_KEY: 'sk-smoke0123456789',
+    AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai',
+    AGY_LLM_GATEWAY_MODELS: models,
+  }).map(([name, value]) => [antigravityEnvironmentClearVariable(name), value]))
   fs.mkdirSync(target, { recursive: true })
   // [label, setup, script, extra environment, watched values]
   const steps = [
@@ -1008,6 +1017,15 @@ checks.push(['the user environment scripts leave the same registry values behind
     ['write the same Antigravity settings again', null, buildWriteWindowsAntigravityEnvironmentScript(), antigravityValues('gemini-3.8-flash,gemini-4-argon-high'), watchedAntigravity],
     ['change the Antigravity menu', null, buildWriteWindowsAntigravityEnvironmentScript(), antigravityValues('gemini-3.8-flash'), watchedAntigravity],
     ['read the Antigravity settings', null, buildReadWindowsAntigravityEnvironmentScript(), {}, []],
+    // Going back to the official account: the four go, the user's own header stays.
+    ['clear the Antigravity settings', null, buildClearWindowsAntigravityEnvironmentScript(), antigravityExpected('gemini-3.8-flash'), watchedAntigravity],
+    ['clear the Antigravity settings again', null, buildClearWindowsAntigravityEnvironmentScript(), antigravityExpected('gemini-3.8-flash'), watchedAntigravity],
+    ['leave an Antigravity value the user changed', async () => {
+      await setUserEnvironmentValue('AGY_LLM_GATEWAY_URL', 'REG_SZ', 'https://xm.solov.cc')
+      await setUserEnvironmentValue('AGY_LLM_GATEWAY_API_KEY', 'REG_SZ', 'sk-smoke0123456789')
+      await setUserEnvironmentValue('AGY_LLM_GATEWAY_WIRE_PROTOCOL', 'REG_SZ', 'genai')
+      await setUserEnvironmentValue('AGY_LLM_GATEWAY_MODELS', 'REG_SZ', 'my-own-model')
+    }, buildClearWindowsAntigravityEnvironmentScript(), antigravityExpected('gemini-3.8-flash'), watchedAntigravity],
   ]
   const original = await readUserEnvironment()
   const outcomes = { full: [], constrained: [] }
@@ -1076,6 +1094,20 @@ checks.push(['the user environment scripts leave the same registry values behind
     AGY_LLM_GATEWAY_API_KEY: 'sk-smoke0123456789',
     AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai',
     AGY_LLM_GATEWAY_MODELS: 'gemini-3.8-flash',
+  })
+  const cleared = {
+    AGY_LLM_GATEWAY_URL: null,
+    AGY_LLM_GATEWAY_API_KEY: null,
+    AGY_LLM_GATEWAY_WIRE_PROTOCOL: null,
+    AGY_LLM_GATEWAY_MODELS: null,
+    AGY_LLM_GATEWAY_HEADERS: { kind: 'REG_SZ', value: 'X-Team: 中文' },
+  }
+  assert.deepEqual(byLabel.get('clear the Antigravity settings'), { label: 'clear the Antigravity settings', answer: ['removed'], state: cleared })
+  assert.deepEqual(byLabel.get('clear the Antigravity settings again'), { label: 'clear the Antigravity settings again', answer: ['unchanged'], state: cleared })
+  assert.deepEqual(byLabel.get('leave an Antigravity value the user changed'), {
+    label: 'leave an Antigravity value the user changed',
+    answer: ['removed'],
+    state: { ...cleared, AGY_LLM_GATEWAY_MODELS: { kind: 'REG_SZ', value: 'my-own-model' } },
   })
   assert.deepEqual(byLabel.get('clear the provider overrides'), {
     label: 'clear the provider overrides',

@@ -732,6 +732,35 @@ test('when the main process moves Antigravity onto the new account, home rereads
   } finally { await page.close() }
 })
 
+// Antigravity 切回官方账号（yoyo 11-28 报「无法切换官方账号」）：桌面端卡的来源牌点开选 Google 账号，两张卡一起换成
+// 「官方账号」，打开照样能点；命令行那张「…」里再改用当前账号，两张卡一起回到「当前账号」。
+test('Antigravity switches both cards to the official account from the source chip and back from the menu', async () => {
+  const page = await open('antigravity=installed')
+  const switches = () => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'switchAntigravitySource').map((entry) => entry.args))
+  try {
+    const desktop = page.getByTestId('tool-row-antigravity'), cli = page.getByTestId('tool-row-antigravityCli')
+    await expect(desktop.getByTestId('tool-antigravity-source')).toHaveText('当前账号')
+    await desktop.getByTestId('tool-antigravity-source').click()
+    await page.getByTestId('tool-antigravity-source-menu').getByText('Antigravity 与 Antigravity 命令行共用此设置', { exact: true }).waitFor()
+    await page.getByTestId('tool-antigravity-source-official').click()
+    await waitForToast(page, '已切回官方账号。下次打开 Antigravity 时请使用您自己的 Google 账号登录；如 Antigravity 正在运行，请完全退出后重新打开。')
+    await expect(desktop.getByTestId('tool-antigravity-source')).toHaveText('官方账号')
+    await expect(cli.getByTestId('tool-antigravityCli-source')).toHaveText('官方账号')
+    await cli.getByText('打开后使用 Google 账号登录', { exact: true }).waitFor()
+    assert.deepEqual(await switches(), [['official']])
+    await page.getByTestId('tool-antigravity-primary').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'openAntigravityDesktop'))
+    await expect(desktop.getByTestId('tool-antigravity-source')).toHaveText('官方账号')
+    await cli.getByRole('button', { name: 'Antigravity 命令行更多操作', exact: true }).click()
+    await page.getByTestId('tool-antigravityCli-switch-account').click()
+    await waitForToast(page, '已改用当前账号。如 Antigravity 正在运行，请完全退出后重新打开以生效。')
+    await expect(desktop.getByTestId('tool-antigravity-source')).toHaveText('当前账号')
+    await expect(cli.getByTestId('tool-antigravityCli-source')).toHaveText('当前账号')
+    assert.deepEqual(await switches(), [['official'], ['account']])
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('opening Claude Desktop says it is preparing the program while it downloads, then opens', async () => {
   const page = await open('externalInstalled=1&externalReady=claudeDesktop&externalLaunchPending=1')
   try {

@@ -314,7 +314,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     accountKeysReady: accountBootstrap?.scope === scope && accountBootstrap.result !== undefined,
     runAccountBootstrap, refreshRecent, navigate, setAuth, setConfirmation, setOperationError, setExternalClient,
   })
-  const { installAntigravity, openAntigravity } = useAntigravityActions({ toolsApi, toolbox, toast, session, mounted, accountEpoch, setAuth })
+  const { installAntigravity, openAntigravity, switchAntigravitySource } = useAntigravityActions({ toolsApi, toolbox, toast, session, mounted, accountEpoch, setAuth })
   // Mac 上桌面端的「可更新到 v…」（yoyo 2026-10-27「桌面端更新改」）：星芒关掉的那一份更新完走首页同一个「打开」。
   const { desktopUpdateTargets, desktopUpdateFailures, requestDesktopUpdate, showDesktopUpdateFailure } = useDesktopAppUpdate({
     toolsApi, toolbox, toast, offline, mounted, accountEpoch, setConfirmation, setOperationError,
@@ -488,6 +488,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       onOpenConfigDirectory={(id) => void perform('打开配置文件夹', () => toolsApi.openConfigDirectory(id))}
       antigravity={toolbox.antigravity} onInstallAntigravity={(target) => void perform(target === 'cli' ? '安装工具' : '安装客户端', () => installAntigravity(target))}
       onOpenAntigravity={(target, chooseFolder) => void perform(target === 'cli' ? '打开工具' : '打开客户端', () => openAntigravity(target, chooseFolder))}
+      onSwitchAntigravitySource={(card, target) => void perform(target === 'account' ? '改用当前账号' : '切回官方账号', () => switchAntigravitySource(card, target))}
       onInstallExternal={(id) => void perform('安装客户端', () => installExternal(id))} onCancelInstallExternal={(id) => void perform('取消安装', () => cancelInstall(id))} onLaunchExternal={(id) => void perform('打开客户端', () => launchExternal(id))}
       onSwitchExternalSource={(id, target) => void perform(target === 'account' ? '改用当前账号' : '切回官方账号', () => switchExternalSource(id, target))} onOpenExternalDownload={(url) => void perform('打开下载页', () => app.openExternal(url))}
       onConfigureExternal={setExternalClient} onCodexModels={() => { setCodexModelFilter('non-gpt'); setConfigTool(platform?.codexDesktop.launch ? 'codexDesktop' : 'codex') }}

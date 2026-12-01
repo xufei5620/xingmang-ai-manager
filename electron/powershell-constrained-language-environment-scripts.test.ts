@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildClearWindowsAntigravityEnvironmentScript,
   buildReadWindowsAntigravityEnvironmentScript,
   buildWriteWindowsAntigravityEnvironmentScript,
 } from './antigravity-windows-environment'
@@ -28,6 +29,7 @@ const scripts: Array<[string, string]> = [
   ['provider override clean-up', buildClearProviderOverridesScript()],
   ['Antigravity settings writer', buildWriteWindowsAntigravityEnvironmentScript()],
   ['Antigravity settings reader', buildReadWindowsAntigravityEnvironmentScript()],
+  ['Antigravity settings clean-up', buildClearWindowsAntigravityEnvironmentScript()],
 ]
 const writingScripts = scripts.filter(([name]) => !name.endsWith(' reader'))
 

@@ -13,6 +13,8 @@ export function presentAntigravity(status: AntigravityStatus | null) {
     ...definition,
     installed: definition.target === 'cli' ? status.cliInstalled : status.desktopInstalled,
     configured: status.configured,
+    // 两张卡读同一份设置，切回官方账号是一起切的。
+    official: status.official === true,
   }))
 }
 
@@ -46,8 +48,13 @@ export function antigravityProgressLabel(progress: Pick<AntigravityProgress, 'ph
  * 装完那一句。设置没写成（没登录、服务暂时不可用）时程序照样装好了，只是还连不上：
  * 把主进程那句原因接在后面，用提醒的颜色。
  */
-export function antigravityInstallNotice(target: AntigravityTarget, result: Pick<AntigravityInstallResult, 'configureError'>): { text: string; tone: 'ok' | 'warn' } {
+export function antigravityInstallNotice(
+  target: AntigravityTarget,
+  result: Pick<AntigravityInstallResult, 'configureError'> & { status?: Partial<AntigravityStatus> },
+): { text: string; tone: 'ok' | 'warn' } {
   const name = spacedName(antigravityName(target))
+  // 选了官方账号：主进程装好就完，没写设置，打开后客户自己登录谷歌账号。
+  if (result.status?.official) return { text: `${name}已安装，打开后请使用您自己的 Google 账号登录`, tone: 'ok' }
   if (result.configureError) return { text: `${name}已安装。${result.configureError}`, tone: 'warn' }
   return { text: `${name}已安装，并已关联当前账号`, tone: 'ok' }
 }

@@ -1200,6 +1200,9 @@ export function createSystemService(
     accountOwner: () => serviceOptions.getExternalClientAccountId?.() ?? null,
     ...(readCurrentManagedCliKeys ? { cachedAccountKeys: async () => antigravityAccountKeys(await readCurrentManagedCliKeys()) } : {}),
     onFollowed: () => serviceOptions.onAntigravityFollowed?.(),
+    // 首页卡上选的账号（切回官方账号 / 改用当前账号），同命令行工具的 officialProviders 落在设置文件里。
+    accountSource: () => store.read().antigravityOfficial === true ? 'official' : 'account',
+    saveAccountSource: async (source) => { await store.update({ version: 2, antigravityOfficial: source === 'official' }) },
     terminalEnvironment: (env) => interactiveTerminalEnvironment(env, sameUserTerminalEnvironment),
     fetch: downloadFetch,
     runCommand: executeCommand,
