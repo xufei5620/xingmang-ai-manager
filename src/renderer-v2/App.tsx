@@ -118,6 +118,8 @@ const pageLoading = <PageLoading />
  */
 function guideSource(source: ToolSource): GuideToolState['source'] {
   if (source === 'missing') return 'none'
+  // DeepSeek 开放平台在引导里就是「自己的密钥」：不扣当前账号余额，引导不另起一套说法。
+  if (source === 'deepseek') return 'manual'
   return source === 'changed' ? 'unknown' : source
 }
 
@@ -175,8 +177,10 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   const [legal, setLegal] = useState<LegalDocumentKind | null>(null)
   const [configTool, setConfigTool] = useState<ToolId | null>(null)
   const [codexModelFilter, setCodexModelFilter] = useState<'all' | 'non-gpt'>('all')
+  // 首页来源菜单点「DeepSeek 开放平台」进来的，配置框先选好那张卡。
+  const [configSource, setConfigSource] = useState<'deepseek' | null>(null)
   const [externalClient, setExternalClient] = useState<ExternalToolId | null>(null)
-  const openToolConfig = (tool: ToolId) => { setCodexModelFilter('all'); setConfigTool(tool) }
+  const openToolConfig = (tool: ToolId, source?: 'deepseek') => { setCodexModelFilter('all'); setConfigSource(source ?? null); setConfigTool(tool) }
   const [help, setHelp] = useState(false)
   const [accelerationHelp, setAccelerationHelp] = useState(false)
   const [switcher, setSwitcher] = useState(false)
@@ -491,7 +495,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       onSwitchAntigravitySource={(card, target) => void perform(target === 'account' ? '改用当前账号' : '切回官方账号', () => switchAntigravitySource(card, target))}
       onInstallExternal={(id) => void perform('安装客户端', () => installExternal(id))} onCancelInstallExternal={(id) => void perform('取消安装', () => cancelInstall(id))} onLaunchExternal={(id) => void perform('打开客户端', () => launchExternal(id))}
       onSwitchExternalSource={(id, target) => void perform(target === 'account' ? '改用当前账号' : '切回官方账号', () => switchExternalSource(id, target))} onOpenExternalDownload={(url) => void perform('打开下载页', () => app.openExternal(url))}
-      onConfigureExternal={setExternalClient} onCodexModels={() => { setCodexModelFilter('non-gpt'); setConfigTool(platform?.codexDesktop.launch ? 'codexDesktop' : 'codex') }}
+      onConfigureExternal={setExternalClient} onCodexModels={() => { setCodexModelFilter('non-gpt'); setConfigSource(null); setConfigTool(platform?.codexDesktop.launch ? 'codexDesktop' : 'codex') }}
       onRuntime={(runtime) => void perform('准备环境', () => installRuntime(runtime))} onNavigate={navigate} onGuide={() => setGuide(true)} onBootstrapRetry={() => { if (session.account) void runAccountBootstrap(session.account.userId, 'login', true) }} onHelp={() => setHelp(true)} />}</AccountBalanceSelect>
       : null}
     {(Object.keys(visitedPages) as PageId[]).filter((id) => visitedPages[id] === scope || id === page).map((id) => <div key={id === 'settings' ? `settings:${settingsRequest}` : id === 'health' ? `health:${healthRequest}` : id} hidden={page !== id} inert={page !== id}>
@@ -622,7 +626,8 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       liveConfig={toolbox.failures.some((failure) => failure.partition === 'config') ? null : toolbox.snapshot?.config ?? null}
       ready={externalClientReady(toolbox.externalClients, externalClient)} version={toolbox.externalClients.find((client) => client.tool === externalClient)?.version ?? null}
       codeSeeded={platform?.platform === 'windows' || platform?.platform === 'macos'} onClose={() => setExternalClient(null)} onSaved={finishExternalConfigSave} />}
-    {configTool && toolbox.snapshot && <ConfigDialog key={`${scope}:${configTool}:${codexModelFilter}`} api={toolsApi} tool={configTool} config={toolbox.snapshot.config} signedIn={session.authenticated} initialModelFilter={codexModelFilter}
+    {configTool && toolbox.snapshot && <ConfigDialog key={`${scope}:${configTool}:${codexModelFilter}:${configSource ?? ''}`} api={toolsApi} tool={configTool} config={toolbox.snapshot.config} signedIn={session.authenticated} initialModelFilter={codexModelFilter}
+      initialSource={configSource ?? undefined}
       strictKeyFormat={siteId === 'solov'} onOfficialQuota={() => setOfficialQuotaOpen(true)} onBackups={() => navigate('backups')}
       onClose={() => setConfigTool(null)} onRepair={(id) => repairBrokenConfig(id)} onRefresh={() => toolbox.refresh(true)} onSaved={finishConfigSave} onKeyWritten={confirmToolKeyWritten} onLogin={() => setAuth('login')} onKeys={() => { setConfigTool(null); navigate('account', 'keys') }} onHelp={() => setHelp(true)}
       accountName={session.account?.username ?? null}

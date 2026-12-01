@@ -97,6 +97,7 @@ export function ipcLogDetail(channel: string, args: unknown[], result: unknown, 
   if (channel === 'config:save' && isRecord(first)) {
     detail.mode = first.mode
     detail.model = first.model
+    if (first.source === 'deepseek') detail.source = 'deepseek'
   }
   if (channel === 'desktop:launch-codex') detail.mode = first
   if (channel === 'settings:save' && isRecord(first)) detail.theme = first.theme

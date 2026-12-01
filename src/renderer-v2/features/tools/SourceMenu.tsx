@@ -8,7 +8,7 @@ import { spacedName } from './model'
 // 和 Antigravity 的卡原来各抄一份字，改个说法得记着改几处（#1073 评论第 2 条），现在都从这里拿。
 
 /** 来源牌上写的字。 */
-export const sourceChipLabels = { account: '当前账号', official: '官方账号', manual: '自己的密钥' } as const
+export const sourceChipLabels = { account: '当前账号', official: '官方账号', manual: '自己的密钥', deepseek: 'DeepSeek 开放平台' } as const
 
 export interface SourceMenuChoice {
   checked: boolean
@@ -30,6 +30,8 @@ export interface SourceMenuInput {
   official: SourceMenuChoice & { signedIn?: string | null }
   /** 「手动填写密钥」只有命令行工具有；缺省 = 不给这一项。 */
   manual?: SourceMenuChoice
+  /** 「DeepSeek 开放平台」（客户自己的 DeepSeek 密钥）只有 Codex 有；缺省 = 不给这一项。 */
+  deepseek?: SourceMenuChoice
   /** 「更多配置…」：Antigravity 没有配置窗口，缺省 = 不给这一项，连同它上面那条分隔线。 */
   more?: { disabled?: boolean; onSelect(): void }
 }
@@ -47,7 +49,7 @@ function officialChoiceWords(provider: SourceMenuInput['provider']): { label: st
 }
 
 export function buildSourceMenuItems(input: SourceMenuInput): Array<MenuItem | MenuNote | 'divider'> {
-  const { tool, account, official, manual, more } = input
+  const { tool, account, official, manual, deepseek, more } = input
   const officialWords = officialChoiceWords(input.provider)
   const note = sharedSourceNotes[input.provider]
   return [
@@ -57,6 +59,8 @@ export function buildSourceMenuItems(input: SourceMenuInput): Array<MenuItem | M
       checked: official.checked, disabled: official.disabled, testId: `tool-${tool}-source-official`, onSelect: official.onSelect },
     ...(manual ? [{ label: '手动填写密钥', description: '粘贴在星芒创建的密钥', checked: manual.checked, disabled: manual.disabled,
       testId: `tool-${tool}-source-manual`, onSelect: manual.onSelect }] : []),
+    ...(deepseek ? [{ label: sourceChipLabels.deepseek, description: '使用您的 DeepSeek 密钥', checked: deepseek.checked, disabled: deepseek.disabled,
+      testId: `tool-${tool}-source-deepseek`, onSelect: deepseek.onSelect }] : []),
     ...(note ? [{ note }] : []),
     ...(more ? ['divider' as const, { label: '更多配置…', disabled: more.disabled, onSelect: more.onSelect }] : []),
   ]

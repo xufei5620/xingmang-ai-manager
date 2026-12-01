@@ -4,12 +4,32 @@ import {
   parseCliInstallVersion,
   parseResumeRecordId,
   parseConfigSavePayload,
+  parseConfigSaveRequest,
   parseRunningToolsProviders,
   parseWorkspace,
 } from './tools'
 
 const sessionUuid = '0f8fad5b-d9cb-469f-a165-70867728950e'
 const recordHash = 'a'.repeat(32) + '0123456789abcdef'.repeat(2)
+
+describe('parseConfigSaveRequest', () => {
+  it('passes an ordinary save through the old parser and only five known fields for the DeepSeek platform', () => {
+    expect(parseConfigSaveRequest({ provider: 'codex', apiKey: ' sk-test ', model: 'gpt-6-astra', mode: 'merge' }))
+      .toEqual({ provider: 'codex', apiKey: ' sk-test ', model: 'gpt-6-astra', mode: 'merge' })
+    expect(parseConfigSaveRequest({ provider: 'codex', source: 'deepseek', apiKey: ' sk-key ', model: 'deepseek-v4-pro', mode: 'reset' }))
+      .toEqual({ provider: 'codex', source: 'deepseek', apiKey: ' sk-key ', model: 'deepseek-v4-pro', mode: 'reset' })
+  })
+
+  it('turns away any other tool, source, extra field, model or mode before the service sees it', () => {
+    const base = { provider: 'codex', source: 'deepseek', apiKey: 'sk-key', model: 'deepseek-flash', mode: 'merge' }
+    for (const payload of [{ ...base, provider: 'claude' }, { ...base, source: 'chatgpt' }, { ...base, source: null }, { ...base, baseUrl: 'https://evil.example' }]) {
+      expect(() => parseConfigSaveRequest(payload)).toThrow('配置请求格式错误')
+    }
+    expect(() => parseConfigSaveRequest({ ...base, model: 'gpt-6-astra' })).toThrow('请选择 DeepSeek 开放平台提供的模型')
+    expect(() => parseConfigSaveRequest({ ...base, apiKey: 42 })).toThrow('DeepSeek 密钥格式不正确')
+    expect(() => parseConfigSaveRequest({ ...base, mode: 'repair' })).toThrow('配置保存方式错误')
+  })
+})
 
 describe('parseConfigSavePayload', () => {
   it('forwards the key exactly as typed for an active tool', () => {

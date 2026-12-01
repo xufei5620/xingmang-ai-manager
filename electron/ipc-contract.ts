@@ -10,6 +10,7 @@ import type { SavedAccountSummary } from './saved-accounts'
 import type { WeixinLoginPollInput, WeixinLoginSnapshot } from './codex-remote-weixin-login-state'
 import type { StaleProxyClearResult } from './stale-proxy-environment'
 import type { DiagnosticFixKind, DiagnosticFixResult } from './diagnostic-fixes'
+import type { DeepSeekKeyCheckResult } from './deepseek-platform'
 export type { StaleProxyClearResult } from './stale-proxy-environment'
 export type { DiagnosticFixKind, DiagnosticFixResult } from './diagnostic-fixes'
 import type {
@@ -132,6 +133,7 @@ import type {
   CodexDesktopLaunchResult as MainCodexDesktopLaunchResult,
   CodexReadinessStatus as MainCodexReadinessStatus,
   CodexSetupStatus as MainCodexSetupStatus,
+  CodexDeepSeekSavePayload,
   ConfigSavePayload,
   DesktopAppStatus as MainDesktopAppStatus,
   OfficialChatGptAccount as MainOfficialChatGptAccount,
@@ -1176,7 +1178,14 @@ export interface XingmangInvokeContract {
   getCodexReadiness: IpcInvokeDefinition<'startup:codex-readiness', [], CodexReadinessStatus>
   getConfig: IpcInvokeDefinition<'config:get', [], AppConfigSummary>
   revealApiKey: IpcInvokeDefinition<'config:reveal-api-key', [provider: ProviderId], string>
-  saveConfig: IpcInvokeDefinition<'config:save', [payload: ConfigSavePayload & { mode: ConfigSaveMode }], ConfigSaveResult>
+  /** Codex 选「DeepSeek 开放平台」时传 CodexDeepSeekSavePayload（source: 'deepseek'），别的照旧。 */
+  saveConfig: IpcInvokeDefinition<'config:save', [payload: (ConfigSavePayload & { mode: ConfigSaveMode }) | CodexDeepSeekSavePayload], ConfigSaveResult>
+  /**
+   * 「验证密钥」（Codex 的 DeepSeek 开放平台来源）：主进程替客户问一次 DeepSeek 这把密钥能不能用（地址写死、10 秒超时、
+   * 响应体上限、不跟跳转，见 deepseek-key-check.ts）。入参是密钥明文，I3 登记的专用通道之一，成功不记日志；空串 =
+   * 现在本来就接着 DeepSeek，验证存着的那把。出错时的话就是配置框要显示的那五句之一。
+   */
+  checkCodexDeepSeekKey: IpcInvokeDefinition<'config:check-deepseek-key', [apiKey: string], DeepSeekKeyCheckResult>
   /**
    * 在资源管理器 / 访达里打开这个工具自己的配置目录（Claude 是 ~/.claude，
    * Codex 以软件注入的 CODEX_HOME 为准）。只打开目录，不碰里面任何文件，
@@ -1954,6 +1963,7 @@ export const ipcInvokeChannels = {
   getConfig: 'config:get',
   revealApiKey: 'config:reveal-api-key',
   saveConfig: 'config:save',
+  checkCodexDeepSeekKey: 'config:check-deepseek-key',
   openProviderConfigDirectory: 'config:open-directory',
   configureExternalTool: 'config:configure-external-tool',
   scanExternalClients: 'external-clients:scan',

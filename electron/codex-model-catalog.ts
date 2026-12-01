@@ -48,6 +48,18 @@ import { isNewerVersion } from './versions'
 /** 写在 CODEX_HOME 里、config.toml 旁边。配置里用相对名字，Codex 按 config.toml 所在目录解析。 */
 export const codexModelCatalogFileName = 'xingmang-models.json'
 
+/**
+ * 用客户自己的 DeepSeek 密钥（DeepSeek 开放平台来源）时写的那份，只有 DeepSeek 的两个型号。跟当前账号那份分开放：
+ * 存着的当前账号配置指着 xingmang-models.json，切回去时看不出这台电脑上的 Codex 是哪一版、名单这次原样不动的话，
+ * 同一个文件要是被换成了 DeepSeek 的，当前账号的菜单里就只剩 DeepSeek。
+ */
+export const codexDeepSeekModelCatalogFileName = 'xingmang-deepseek-models.json'
+
+/** 只认本软件写的 DeepSeek 那一行，同 isManagedCodexModelCatalogSetting。 */
+export function isManagedCodexDeepSeekModelCatalogSetting(value: unknown): boolean {
+  return value === codexDeepSeekModelCatalogFileName
+}
+
 /** 随包那份官方名单从哪来。换版本时整份照拷、三项一起改，测试按 sha256 钉住。 */
 export const bundledCodexModelCatalogSource = Object.freeze({
   repository: 'openai/codex',

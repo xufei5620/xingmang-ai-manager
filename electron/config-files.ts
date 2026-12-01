@@ -88,11 +88,14 @@ import { projectInstructionsDigest } from './project-instructions'
 import { withoutStandingInstructions } from './standing-instructions'
 import {
   applyCodexRelayModelCatalog,
+  codexDeepSeekModelCatalogFileName,
   codexModelCatalogFileName,
   codexRelayModelCatalogOutdated,
+  isManagedCodexDeepSeekModelCatalogSetting,
   isManagedCodexModelCatalogSetting,
   removeCodexRelayModelCatalog,
 } from './codex-model-catalog'
+import { deepSeekKeyMessages, deepSeekPlatformBaseUrl, isDeepSeekCodexModel, isDeepSeekPlatformBaseUrl } from './deepseek-platform'
 import {
   assertNoReparseComponents,
   ensureSafeDataDirectory,
@@ -144,6 +147,12 @@ export interface NativeConfigInspection {
   codexAuthMode?: 'apikey' | 'chatgpt' | null
   /** Codex config.toml 的 `model_provider`（连接名）；只给 Codex，没写时为 null。 */
   codexProviderName?: string | null
+  /**
+   * Codex 正在用的那张表接的是 DeepSeek 开放平台（客户自带 DeepSeek 密钥，isDeepSeekPlatformBaseUrl）。这份配置
+   * 不是星芒写的中转配置（matchesRelay 照旧是 false），也不是外来的别家密钥：首页按「DeepSeek 开放平台」显示，
+   * 打开照常放行，自动写入一律不碰。只给 Codex；缺省 = 不是。
+   */
+  codexDeepSeek?: boolean
   /**
    * 连接名是 Codex 内置的保留名（openai 等），而那张表写的又是已登记站点的地址：
    * Codex 会忽略这张表、按内置定义去连官方，带着当前账号的 Key 一跑就 401。
@@ -1105,6 +1114,8 @@ export const codexChatGptAuthSnapshotName = 'xingmang-auth-chatgpt.json'
 export const codexApiKeyAuthSnapshotName = 'xingmang-auth-apikey.json'
 export const codexChatGptConfigSnapshotName = 'xingmang-config-chatgpt.toml'
 export const codexRelayConfigSnapshotName = 'xingmang-config-relay.toml'
+/** 离开 DeepSeek 开放平台来源时存的那份，切回来时先恢复它（客户在那边改过的设置）。密钥不存，切回来要重新填。 */
+export const codexDeepSeekConfigSnapshotName = 'xingmang-config-deepseek.toml'
 
 export function codexAuthSnapshotPaths(
   rootsInput: ProviderConfigRoots = defaultProviderConfigRoots(),
@@ -1119,12 +1130,13 @@ export function codexAuthSnapshotPaths(
 
 export function codexConfigSnapshotPaths(
   rootsInput: ProviderConfigRoots = defaultProviderConfigRoots(),
-): { active: string, chatgpt: string, relay: string } {
+): { active: string, chatgpt: string, relay: string, deepseek: string } {
   const root = providerConfigRoot('codex', normalizeProviderConfigRoots(rootsInput))
   return {
     active: path.join(root, 'config.toml'),
     chatgpt: path.join(root, codexChatGptConfigSnapshotName),
     relay: path.join(root, codexRelayConfigSnapshotName),
+    deepseek: path.join(root, codexDeepSeekConfigSnapshotName),
   }
 }
 
@@ -1147,16 +1159,38 @@ export function codexModelCatalogTargetUsable(rootsInput: ProviderConfigRoots = 
   }
 }
 
+/** 本软件写的 DeepSeek 型号名单在 config.toml 旁边的位置（只有 DeepSeek 开放平台来源用它）。 */
+export function codexDeepSeekModelCatalogPath(rootsInput: ProviderConfigRoots = defaultProviderConfigRoots()): string {
+  return path.join(providerConfigRoot('codex', normalizeProviderConfigRoots(rootsInput)), codexDeepSeekModelCatalogFileName)
+}
+
+/** 同 codexModelCatalogTargetUsable：被换成链接时不经它写。 */
+export function codexDeepSeekModelCatalogTargetUsable(rootsInput: ProviderConfigRoots = defaultProviderConfigRoots()): boolean {
+  const roots = normalizeProviderConfigRoots(rootsInput)
+  try {
+    assertSafeConfigPath(codexDeepSeekModelCatalogPath(roots), providerConfigRoot('codex', roots), 'file')
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 这份 Codex 配置接的是谁：relay = 星芒的某个站点（哪条线路都算）；deepseek = DeepSeek 开放平台（客户自带的
+ * DeepSeek 密钥，见 isDeepSeekPlatformBaseUrl）；其余都算 official（ChatGPT 登录，或客户自己接的别家服务）。
+ * deepseek 单独一类：以前它落在 official 里，切回当前账号时会被当成 ChatGPT 配置存进那份快照。
+ */
 export function classifyCodexConfigProfile(
   parsed: Record<string, unknown> | null,
   siteBaseUrl: string,
-): 'relay' | 'official' | 'empty' {
+): 'relay' | 'official' | 'deepseek' | 'empty' {
   if (!parsed || Object.keys(parsed).length === 0) return 'empty'
   const providerName = typeof parsed.model_provider === 'string' ? parsed.model_provider.trim() : ''
   const providers = parsed.model_providers
   const entry = providerName && isJsonRecord(providers) ? providers[providerName] : null
   const baseUrl = isJsonRecord(entry) && typeof entry.base_url === 'string' ? entry.base_url : ''
   if (isKnownCodexRelayBaseUrl(baseUrl, siteBaseUrl)) return 'relay'
+  if (isDeepSeekPlatformBaseUrl(baseUrl)) return 'deepseek'
   return 'official'
 }
 
@@ -1344,7 +1378,8 @@ function stripCodexRelayFromConfig(
   if (providerName && isJsonRecord(providers)) {
     const entry = providers[providerName]
     const entryBaseUrl = isJsonRecord(entry) && typeof entry.base_url === 'string' ? entry.base_url : ''
-    if (isKnownCodexRelayBaseUrl(entryBaseUrl, siteBaseUrl)) {
+    // 用着 DeepSeek 开放平台来源时那张表同样拿掉（isOwnCodexDeepSeekEntry 说明为什么）。
+    if (isKnownCodexRelayBaseUrl(entryBaseUrl, siteBaseUrl) || isOwnCodexDeepSeekEntry(entry)) {
       delete providers[providerName]
     }
     if (Object.keys(providers).length === 0) delete parsed.model_providers
@@ -1353,6 +1388,7 @@ function stripCodexRelayFromConfig(
   delete parsed.model
   delete parsed.review_model
   removeCodexRelayModelCatalog(parsed)
+  removeCodexDeepSeekModelCatalog(parsed)
   removeCodexCliNotify(parsed)
   restoreCodexAnalytics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
@@ -1465,6 +1501,251 @@ function buildCodexRelayConfigTemplate(
   ].join('\n')
 }
 
+// ---------------------------------------------------------------------------
+// DeepSeek 开放平台来源（客户自带 DeepSeek 密钥，2026-12-01 yoyo 定）
+//
+// 照 DeepSeek「接入 Codex」文档接：自定义连接，base_url 是 https://api.deepseek.com，走 Responses。密钥
+// 不按 DeepSeek 一键脚本写进 config.toml，跟当前账号的密钥一样写进 auth.json（两阶段提交，I9）。来源这一层
+// 照 ChatGPT 账号那套：离开哪个来源就把那份 config.toml 存成它的快照，回到那个来源时先拿快照。DeepSeek 的
+// 密钥不存快照：从别的来源切回来要重新填（配置框里那一格本来就要填）。
+// ---------------------------------------------------------------------------
+
+/** DeepSeek 开放平台来源用的连接名；被客户自己带凭据的表占着时往后加 -2、-3。 */
+export const defaultCodexDeepSeekProvider = 'deepseek'
+
+/** 桌面端左下角显示的连接名。不叫 OpenAI：那是 Codex 认作自家服务的名字，压缩对话会改去 OpenAI 的接口。 */
+export const codexDeepSeekDisplayName = 'DeepSeek'
+
+/**
+ * DeepSeek 两个型号认的推理档位（随包 DeepSeek 型号资料的 supported_reasoning_levels，测试按那份文件钉住）。
+ * 从别的来源的配置换过来时，档位不在里面（当前账号模板写的 xhigh 这类）就换成 DeepSeek 自己的默认档 high。
+ */
+export const codexDeepSeekReasoningEfforts: readonly string[] = ['low', 'high', 'max']
+const defaultCodexDeepSeekReasoningEffort = 'high'
+
+/**
+ * 地址是 DeepSeek 开放平台、又不另带凭据（只拿 auth.json 里那把密钥）的表。星芒写的就是这种。离开这个来源
+ * 时必须拿掉它：auth.json 换成当前账号的密钥以后，Codex 接着在 DeepSeek 下开的旧对话会按这张表把当前账号
+ * 的密钥发去 DeepSeek。客户照 DeepSeek 一键脚本写的、密钥写在表里的那种不算，一个字不动。
+ */
+function isOwnCodexDeepSeekEntry(entry: unknown): entry is Record<string, unknown> {
+  return isCodexDeepSeekEntry(entry) && !carriesCodexProviderCredentials(entry)
+}
+
+/** 地址是 DeepSeek 开放平台的表，不管带不带自己的凭据。 */
+function isCodexDeepSeekEntry(entry: unknown): entry is Record<string, unknown> {
+  return isJsonRecord(entry) && typeof entry.base_url === 'string' && isDeepSeekPlatformBaseUrl(entry.base_url)
+}
+
+/** 本软件写的 DeepSeek 型号名单那一行；客户自己设的 model_catalog_json 不动。 */
+function removeCodexDeepSeekModelCatalog(parsed: Record<string, unknown>): void {
+  if (isManagedCodexDeepSeekModelCatalogSetting(parsed.model_catalog_json)) delete parsed.model_catalog_json
+}
+
+/**
+ * 写或收回 DeepSeek 型号名单那一行，返回最终是否指向本软件的 DeepSeek 名单（调用方据此写文件）。catalog：全文 =
+ * 指向它；null = 收回；undefined = 看不出这台电脑上的 Codex 是哪一版，已经指向 DeepSeek 名单的照留，指着当前
+ * 账号那份的收回（那份是当前账号的型号，DeepSeek 用不了）。客户自己设的原样留着。
+ */
+function applyCodexDeepSeekModelCatalog(parsed: Record<string, unknown>, catalog: string | null | undefined): boolean {
+  const current = parsed.model_catalog_json
+  if (current !== undefined && !isManagedCodexModelCatalogSetting(current) && !isManagedCodexDeepSeekModelCatalogSetting(current)) return false
+  if (typeof catalog === 'string') {
+    parsed.model_catalog_json = codexDeepSeekModelCatalogFileName
+    return true
+  }
+  if (catalog === undefined && isManagedCodexDeepSeekModelCatalogSetting(current)) return false
+  delete parsed.model_catalog_json
+  return false
+}
+
+/**
+ * 这份配置用哪张表接 DeepSeek。现在用的就是 DeepSeek 开放平台的表（不另带凭据）就沿用它的名字（旧对话按名字认）；
+ * 否则用 deepseek，被别的表占着时往后加 -2、-3。带着客户自己凭据的同名表不接管，同 codexRelayProviderFor。
+ */
+function codexDeepSeekProviderFor(parsed: Record<string, unknown>): string {
+  const active = typeof parsed.model_provider === 'string' ? parsed.model_provider.trim() : ''
+  const providers = isJsonRecord(parsed.model_providers) ? parsed.model_providers : {}
+  if (active && !reservedCodexProviders.has(active) && isOwnCodexDeepSeekEntry(providers[active])) return active
+  for (let suffix = 1; ; suffix += 1) {
+    const candidate = suffix === 1 ? defaultCodexDeepSeekProvider : `${defaultCodexDeepSeekProvider}-${suffix}`
+    if (!Object.prototype.hasOwnProperty.call(providers, candidate) || isOwnCodexDeepSeekEntry(providers[candidate])) return candidate
+  }
+}
+
+/**
+ * 星芒切官方账号时给旧对话留的那张表（officialCodexAliasEntry，一字不差的才算星芒的）。它不写地址，按 auth.json
+ * 去连 OpenAI：DeepSeek 来源下 auth.json 里是 DeepSeek 的密钥，接着开以前的对话就会把它发给 OpenAI。换到 DeepSeek
+ * 时拿掉，切回官方账号时 withOfficialCodexAlias 再加回来。
+ */
+function dropOfficialCodexAliases(parsed: Record<string, unknown>): void {
+  const providers = parsed.model_providers
+  if (!isJsonRecord(providers)) return
+  const alias = officialCodexAliasEntry()
+  for (const [name, entry] of Object.entries(providers)) {
+    if (isJsonRecord(entry) && Object.keys(entry).length === Object.keys(alias).length
+      && Object.entries(alias).every(([key, value]) => entry[key] === value)) {
+      delete providers[name]
+    }
+  }
+  if (Object.keys(providers).length === 0) delete parsed.model_providers
+}
+
+/**
+ * 把一份配置改成接 DeepSeek 开放平台。机器那几项缺省（不弹管理员框、不让电脑睡、关使用统计）跟当前账号一样补，
+ * 都只补没写过的；登录方式那两项同 applyCodexRelayConfig：不然钥匙串里的 ChatGPT 登录或公司配置的
+ * forced_login_method 会顶掉 auth.json 里的 DeepSeek 密钥。
+ */
+function applyCodexDeepSeekConfig(parsed: Record<string, unknown>, model: string, providerName: string): void {
+  parsed.model = model
+  parsed.review_model = model
+  parsed.model_provider = providerName
+  parsed.check_for_update_on_startup = false
+  disableCodexRelayAnalytics(parsed)
+  dropDeprecatedCodexConfigKeys(parsed)
+  leaveCodexDesktopChatGptWorkMode(parsed)
+  dropOfficialCodexAliases(parsed)
+  const providerEntry = ensureRecord(ensureRecord(parsed, 'model_providers'), providerName)
+  providerEntry.name = typeof providerEntry.name === 'string' && providerEntry.name.trim()
+    ? providerEntry.name
+    : codexDeepSeekDisplayName
+  providerEntry.base_url = deepSeekPlatformBaseUrl
+  providerEntry.wire_api = 'responses'
+  providerEntry.requires_openai_auth = true
+  // DeepSeek 文档没说收 Responses WebSocket（它那份型号资料 prefer_websockets 也是 false）。
+  if (providerEntry.supports_websockets === undefined) providerEntry.supports_websockets = false
+  if (parsed.approval_policy === undefined) parsed.approval_policy = 'on-request'
+  if (parsed.sandbox_mode === undefined) parsed.sandbox_mode = 'workspace-write'
+  applyCodexRelayMachineDefaults(parsed)
+  if (parsed.cli_auth_credentials_store !== undefined && parsed.cli_auth_credentials_store !== 'file') {
+    parsed.cli_auth_credentials_store = 'file'
+  }
+  allowCodexApiKeyLogin(parsed)
+}
+
+/** 从别的来源的配置换过来时，DeepSeek 不认的推理档位换成它的默认档（codexDeepSeekReasoningEfforts）。 */
+function fitCodexReasoningEffortToDeepSeek(parsed: Record<string, unknown>): void {
+  const effort = parsed.model_reasoning_effort
+  if (effort !== undefined && (typeof effort !== 'string' || !codexDeepSeekReasoningEfforts.includes(effort))) {
+    parsed.model_reasoning_effort = defaultCodexDeepSeekReasoningEffort
+  }
+}
+
+function buildCodexDeepSeekConfigTemplate(
+  model: string,
+  providerName: string,
+  cliHook?: CliHookInvocation,
+  withModelCatalog = false,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const notifyLine = cliHook
+    ? [`notify = [${[cliHook.nodeExecutable, cliHook.scriptPath, 'codex', cliHook.eventsDirectory].map(tomlString).join(', ')}]`]
+    : []
+  const catalogLine = withModelCatalog ? [`model_catalog_json = ${tomlString(codexDeepSeekModelCatalogFileName)}`] : []
+  const windowsTable = platform === 'win32' ? ['[windows]', 'sandbox = "unelevated"', ''] : []
+  return [
+    `model_provider = ${tomlString(providerName)}`,
+    `model = ${tomlString(model)}`,
+    `review_model = ${tomlString(model)}`,
+    `model_reasoning_effort = ${tomlString(defaultCodexDeepSeekReasoningEffort)}`,
+    'approval_policy = "on-request"',
+    'sandbox_mode = "workspace-write"',
+    'check_for_update_on_startup = false',
+    'suppress_unstable_features_warning = true',
+    ...catalogLine,
+    ...notifyLine,
+    '',
+    `[model_providers.${tomlTableKey(providerName)}]`,
+    `name = ${tomlString(codexDeepSeekDisplayName)}`,
+    `base_url = ${tomlString(deepSeekPlatformBaseUrl)}`,
+    'wire_api = "responses"',
+    'requires_openai_auth = true',
+    'supports_websockets = false',
+    '',
+    '[features]',
+    'goals = true',
+    'prevent_idle_sleep = true',
+    'daemon_auto_start = false',
+    'instant_interrupt = false',
+    'defer_mailbox_preemption = true',
+    '',
+    ...windowsTable,
+    '[analytics]',
+    'enabled = false',
+    '',
+  ].join('\n')
+}
+
+/**
+ * DeepSeek 开放平台来源的 config.toml。现在的配置要是别的来源的，先存成那个来源的快照（同切官方账号）：当前账号的
+ * 原样存进 xingmang-config-relay.toml，ChatGPT 的存进 xingmang-config-chatgpt.toml。然后按这个顺序找底子：重置 =
+ * 模板；现在就是 DeepSeek = 在它上面改；存过 DeepSeek 的快照 = 拿快照；都没有 = 拿现在这份去掉别的来源那几处。
+ */
+function createCodexDeepSeekConfigPlans(
+  model: string,
+  roots: ProviderConfigRoots,
+  siteBaseUrls: Record<ProviderId, string>,
+  mode: NativeConfigSaveMode,
+  cliHook?: CliHookInvocation,
+  modelCatalog?: string | null,
+): FilePlan[] {
+  const paths = codexConfigSnapshotPaths(roots)
+  const plans: FilePlan[] = []
+  const catalog = typeof modelCatalog === 'string' && !codexDeepSeekModelCatalogTargetUsable(roots) ? null : modelCatalog
+  const currentText = fs.existsSync(paths.active) ? requireConfigText(paths.active, '现有 Codex config.toml') : null
+  let currentParsed: Record<string, unknown> | null = null
+  if (currentText) {
+    try {
+      currentParsed = TOML.parse(currentText)
+    } catch (error) {
+      if (mode !== 'reset') throw new Error(describeBrokenConfig('Codex', tomlErrorLocation(error)))
+    }
+  }
+  const currentKind = classifyCodexConfigProfile(currentParsed, siteBaseUrls.codex)
+  if (currentText && currentParsed && currentKind === 'relay') {
+    plans.push({ path: paths.relay, content: withTrailingNewline(currentText) })
+  } else if (currentText && currentParsed && currentKind === 'official') {
+    plans.push({
+      path: paths.chatgpt,
+      content: snapshotOfficialCodexConfigText(currentText, currentParsed, siteBaseUrls.codex, path.dirname(paths.active)),
+    })
+  }
+
+  const storedDeepSeek = mode === 'merge' && currentKind !== 'deepseek'
+    ? readStoredCodexConfig(paths.deepseek, '已保存的 DeepSeek Codex 配置') : null
+  let catalogInUse = false
+  let nextContent: string
+  if (mode === 'reset' || !currentParsed && !storedDeepSeek) {
+    catalogInUse = typeof catalog === 'string'
+    nextContent = buildCodexDeepSeekConfigTemplate(model, defaultCodexDeepSeekProvider, cliHook, catalogInUse)
+  } else {
+    let base: Record<string, unknown>
+    if (currentKind === 'deepseek' && currentParsed) {
+      base = currentParsed
+    } else if (storedDeepSeek) {
+      base = TOML.parse(storedDeepSeek)
+    } else {
+      base = cloneTomlRecord(currentParsed as Record<string, unknown>)
+      // 别的来源那几处拿掉（imagegen 那条照留：DeepSeek 也画不了图）。存着的官方型号名单那一行也一起收回。
+      stripCodexRelayFromConfig(base, siteBaseUrls.codex)
+      fitCodexReasoningEffortToDeepSeek(base)
+    }
+    applyCodexDeepSeekConfig(base, model, codexDeepSeekProviderFor(base))
+    if (cliHook) applyCodexCliNotify(base, cliHook)
+    catalogInUse = applyCodexDeepSeekModelCatalog(base, catalog)
+    nextContent = tomlContent(base)
+  }
+
+  // 同 createCodexRelayConfigPlans：名单文件先落盘，再写指向它的配置；内容没变不重写。
+  if (catalogInUse && typeof catalog === 'string') {
+    const catalogPath = codexDeepSeekModelCatalogPath(roots)
+    if (readText(catalogPath) !== catalog) plans.unshift({ path: catalogPath, content: catalog })
+  }
+  plans.push({ path: paths.deepseek, content: nextContent })
+  plans.push({ path: paths.active, content: nextContent })
+  return plans
+}
+
 function snapshotOfficialCodexConfigText(
   currentText: string,
   currentParsed: Record<string, unknown>,
@@ -1536,8 +1817,12 @@ function createCodexRelayConfigPlans(
       content: snapshotOfficialCodexConfigText(currentText, currentParsed, siteBaseUrls.codex, path.dirname(paths.active)),
     })
   }
+  // 从 DeepSeek 开放平台来源切过来：那份原样存成它的快照，下次选回 DeepSeek 先拿它。
+  if (currentText && currentParsed && currentKind === 'deepseek') {
+    plans.push({ path: paths.deepseek, content: withTrailingNewline(currentText) })
+  }
 
-  const storedRelay = mode === 'merge' && currentKind === 'official'
+  const storedRelay = mode === 'merge' && (currentKind === 'official' || currentKind === 'deepseek')
     ? readStoredCodexConfig(paths.relay, '已保存的星芒 Codex 配置') : null
   const templateCatalog = typeof catalog === 'string'
   let catalogInUse = false
@@ -1552,6 +1837,12 @@ function createCodexRelayConfigPlans(
     if (catalog !== undefined) catalogInUse = applyCodexRelayModelCatalog(stored, templateCatalog)
     nextContent = tomlContent(stored)
   } else if (currentParsed) {
+    // 没存过当前账号那份、现在接着 DeepSeek 开放平台：先去掉 DeepSeek 那几处（那张表、型号、DeepSeek 名单），
+    // DeepSeek 才有的 max 档换回模板的 xhigh，再按当前账号写。
+    if (currentKind === 'deepseek') {
+      stripCodexRelayFromConfig(currentParsed, siteBaseUrls.codex)
+      if (currentParsed.model_reasoning_effort === 'max') currentParsed.model_reasoning_effort = 'xhigh'
+    }
     applyCodexRelayConfig(currentParsed, model, codexRelayProviderFor(currentParsed, siteBaseUrls.codex, true), siteBaseUrls.codex)
     if (cliHook) applyCodexCliNotify(currentParsed, cliHook)
     if (catalog !== undefined) catalogInUse = applyCodexRelayModelCatalog(currentParsed, templateCatalog)
@@ -1591,8 +1882,12 @@ function createCodexOfficialConfigPlans(
   const currentParsed = !currentText ? null
     : mode === 'reset' ? parseTomlOrNull(currentText)
       : requireToml(paths.active, '现有 Codex config.toml')
-  if (currentText && classifyCodexConfigProfile(currentParsed, siteBaseUrls.codex) === 'relay') {
+  const currentKind = classifyCodexConfigProfile(currentParsed, siteBaseUrls.codex)
+  if (currentText && currentKind === 'relay') {
     plans.push({ path: paths.relay, content: withTrailingNewline(currentText) })
+  }
+  if (currentText && currentKind === 'deepseek') {
+    plans.push({ path: paths.deepseek, content: withTrailingNewline(currentText) })
   }
   // 用当前账号聊过的旧对话记着这张表的名字，官方配置里得留一张同名走官方登录的（见 officialCodexAliasEntry）。
   // 已经在官方账号上重置时，名字从星芒存的那份当前账号配置里找。
@@ -1770,12 +2065,36 @@ function createCodexRelayAuthPlans(apiKey: string, roots: ProviderConfigRoots, m
 // required for chatgpt authentication」，桌面端多半停在「无法加载组织设置」，也不会叫人重新登录。
 const codexAuthLeftovers: ReadonlySet<string> = new Set(['tokens', 'last_refresh'])
 
+/**
+ * DeepSeek 开放平台来源的 auth.json：只有 OPENAI_API_KEY，写的是客户的 DeepSeek 密钥。里面原来要是 ChatGPT 登录，
+ * 照接当前账号时一样先存进快照，切回 ChatGPT 账号时整份换回。
+ */
+function createCodexDeepSeekAuthPlans(apiKey: string, roots: ProviderConfigRoots, mode: NativeConfigSaveMode): FilePlan[] {
+  const paths = codexAuthSnapshotPaths(roots)
+  const plans: FilePlan[] = []
+  const chatgpt = snapshotCodexChatGptAuth(readCodexAuthForSave(paths.active, mode))
+  if (chatgpt) plans.push({ path: paths.chatgpt, content: jsonContent(chatgpt) })
+  plans.push({ path: paths.active, content: jsonContent(buildCodexApiKeyAuth(apiKey)) })
+  return plans
+}
+
+/** config.toml 现在接的是 DeepSeek 开放平台（读不了、读不懂都算不是）。 */
+function codexConfigUsesDeepSeek(roots: ProviderConfigRoots): boolean {
+  try {
+    const text = readConfigText(codexConfigSnapshotPaths(roots).active)
+    return text !== null && classifyCodexConfigProfile(parseTomlOrNull(text), '') === 'deepseek'
+  } catch {
+    return false
+  }
+}
+
 function createCodexOfficialAuthPlans(roots: ProviderConfigRoots, mode: NativeConfigSaveMode): FilePlan[] {
   const paths = codexAuthSnapshotPaths(roots)
   const current = readCodexAuthForSave(paths.active, mode)
   const plans: FilePlan[] = []
   const currentKey = typeof current?.OPENAI_API_KEY === 'string' ? current.OPENAI_API_KEY.trim() : ''
-  if (currentKey) {
+  // 存当前账号密钥的那份快照不收 DeepSeek 的密钥：DeepSeek 来源的密钥一律不另存。
+  if (currentKey && !codexConfigUsesDeepSeek(roots)) {
     plans.push({ path: paths.apikey, content: jsonContent(buildCodexApiKeyAuth(currentKey)) })
   }
   const chatgptFromCurrent = snapshotCodexChatGptAuth(current)
@@ -1804,7 +2123,7 @@ function createCodexOfficialAuthPlans(roots: ProviderConfigRoots, mode: NativeCo
 function readCodexProviderSelection(
   paths: string[],
   siteBaseUrl: string,
-): Pick<NativeConfigInspection, 'codexProviderName' | 'codexProviderShadowed'> {
+): Pick<NativeConfigInspection, 'codexProviderName' | 'codexProviderShadowed' | 'codexDeepSeek'> {
   const parsed = readToml(paths[0])
   const name = nestedString(parsed, ['model_provider']).trim()
   if (!parsed || !name) return { codexProviderName: null, codexProviderShadowed: false }
@@ -1813,6 +2132,7 @@ function readCodexProviderSelection(
   return {
     codexProviderName: name,
     codexProviderShadowed: reservedCodexProviders.has(name) && isOwnCodexRelayEntry(entry, siteBaseUrl),
+    ...(classifyCodexConfigProfile(parsed, siteBaseUrl) === 'deepseek' ? { codexDeepSeek: true } : {}),
   }
 }
 
@@ -1910,15 +2230,20 @@ export function inspectCodexModelCatalogOnDisk(
   const providerRoot = providerConfigRoot('codex', roots)
   const [configPath] = providerConfigPaths('codex', roots)
   assertSafeConfigPath(configPath, providerRoot, 'file')
-  if (!isManagedCodexModelCatalogSetting(requireToml(configPath, '现有 Codex config.toml').model_catalog_json)) {
-    return { managed: false, content: null }
+  const setting = requireToml(configPath, '现有 Codex config.toml').model_catalog_json
+  if (isManagedCodexModelCatalogSetting(setting)) {
+    return { managed: true, content: codexModelCatalogTargetUsable(roots) ? readText(codexModelCatalogPath(roots)) : null }
   }
-  return { managed: true, content: codexModelCatalogTargetUsable(roots) ? readText(codexModelCatalogPath(roots)) : null }
+  // DeepSeek 开放平台来源写的那份同一套：文件丢了、读不进，或读它的命令行 / 桌面端太旧，Codex 一样起不来。
+  if (isManagedCodexDeepSeekModelCatalogSetting(setting)) {
+    return { managed: true, content: codexDeepSeekModelCatalogTargetUsable(roots) ? readText(codexDeepSeekModelCatalogPath(roots)) : null }
+  }
+  return { managed: false, content: null }
 }
 
-const managedCodexModelCatalogLine = new RegExp(
-  `^\\s*model_catalog_json\\s*=\\s*(["'])${codexModelCatalogFileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\1\\s*(?:#.*)?$`,
-)
+function managedCodexModelCatalogLine(fileName: string): RegExp {
+  return new RegExp(`^\\s*model_catalog_json\\s*=\\s*(["'])${fileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\1\\s*(?:#.*)?$`)
+}
 
 /** 两份 TOML 读出来的值逐项相同（大整数读出来是 BigInt，JSON.stringify 不认，换成文本比）。 */
 function sameTomlValue(left: unknown, right: unknown): boolean {
@@ -1929,23 +2254,24 @@ function sameTomlValue(left: unknown, right: unknown): boolean {
 }
 
 /**
- * 去掉本软件写的那一行，其余一个字不动（注释、顺序、每一行的换行符都留着）；没有那一行
- * 返回 null。按行删不干净（写法少见）时才退回整份重新排版。
+ * 去掉本软件写的那一行（指向 fileName 的那一行，fileName 是本软件那两份名单之一），其余一个字不动（注释、
+ * 顺序、每一行的换行符都留着）；没有那一行返回 null。按行删不干净（写法少见）时才退回整份重新排版。
  */
-function withoutManagedCodexModelCatalogLine(text: string, label: string): string | null {
+function withoutManagedCodexModelCatalogLine(text: string, label: string, fileName: string): string | null {
   let parsed: Record<string, unknown>
   try {
     parsed = TOML.parse(text)
   } catch (error) {
     throw new Error(`${label} 无法解析，未执行修改${tomlErrorLocation(error)}`)
   }
-  if (!isManagedCodexModelCatalogSetting(parsed.model_catalog_json)) return null
-  removeCodexRelayModelCatalog(parsed)
+  if (parsed.model_catalog_json !== fileName) return null
+  delete parsed.model_catalog_json
   // 每一行连着它自己的换行符切开，删掉那一行再原样拼回。
   const lines = text.split(/(?<=\n)/)
   const firstTable = lines.findIndex((line) => /^\s*\[/.test(line))
   const topLevelEnd = firstTable === -1 ? lines.length : firstTable
-  const index = lines.slice(0, topLevelEnd).findIndex((line) => managedCodexModelCatalogLine.test(line.replace(/\r?\n$/, '')))
+  const pattern = managedCodexModelCatalogLine(fileName)
+  const index = lines.slice(0, topLevelEnd).findIndex((line) => pattern.test(line.replace(/\r?\n$/, '')))
   if (index !== -1) {
     const next = [...lines.slice(0, index), ...lines.slice(index + 1)].join('')
     try {
@@ -1959,17 +2285,29 @@ function withoutManagedCodexModelCatalogLine(text: string, label: string): strin
   return tomlContent(parsed)
 }
 
-function codexConfigWithoutManagedCatalog(filePath: string, label: string, providerRoot: string): FilePlan | null {
+function codexConfigWithoutManagedCatalog(filePath: string, label: string, providerRoot: string, fileName: string): FilePlan | null {
   assertSafeConfigPath(filePath, providerRoot, 'file')
   const text = requireConfigText(filePath, label)
-  const next = text ? withoutManagedCodexModelCatalogLine(text, label) : null
+  const next = text ? withoutManagedCodexModelCatalogLine(text, label, fileName) : null
   return next === null ? null : { path: filePath, content: next }
 }
 
+/** 正在用的 config.toml 指着本软件写的 DeepSeek 名单（读不了、读不懂都算没指着，交给后面照常报错）。 */
+function activeCodexConfigUsesDeepSeekCatalog(activePath: string, providerRoot: string): boolean {
+  try {
+    assertSafeConfigPath(activePath, providerRoot, 'file')
+    const text = readConfigText(activePath)
+    return text !== null && isManagedCodexDeepSeekModelCatalogSetting(parseTomlOrNull(text)?.model_catalog_json)
+  } catch {
+    return false
+  }
+}
+
 /**
- * 只收回本软件写的 model_catalog_json 那一行（正在用的 config.toml 与切回星芒时用的那份），
+ * 只收回本软件写的 model_catalog_json 那一行（正在用的 config.toml 与切回这个来源时用的那份快照），
  * 不看账号、不联网：命令行退回旧版、桌面端太旧时，名单读不进 Codex 就起不来，这一步
- * 不能等账号核对。名单文件留着。什么都没改返回 null。
+ * 不能等账号核对。名单文件留着。什么都没改返回 null。正在用的指着 DeepSeek 那份（DeepSeek 开放平台来源）
+ * 就收 DeepSeek 那一行和 DeepSeek 的快照，当前账号那份快照不碰；否则照旧收当前账号那一行。
  */
 export function takeBackCodexModelCatalog(
   rootsInput: ProviderConfigRoots = defaultProviderConfigRoots(),
@@ -1978,14 +2316,18 @@ export function takeBackCodexModelCatalog(
   const roots = normalizeProviderConfigRoots(rootsInput)
   const providerRoot = providerConfigRoot('codex', roots)
   const paths = codexConfigSnapshotPaths(roots)
+  const deepSeek = activeCodexConfigUsesDeepSeekCatalog(paths.active, providerRoot)
+  const fileName = deepSeek ? codexDeepSeekModelCatalogFileName : codexModelCatalogFileName
   const plans: FilePlan[] = []
   try {
-    const relay = codexConfigWithoutManagedCatalog(paths.relay, '已保存的星芒 Codex 配置', providerRoot)
-    if (relay) plans.push(relay)
+    const snapshot = deepSeek
+      ? codexConfigWithoutManagedCatalog(paths.deepseek, '已保存的 DeepSeek Codex 配置', providerRoot, fileName)
+      : codexConfigWithoutManagedCatalog(paths.relay, '已保存的星芒 Codex 配置', providerRoot, fileName)
+    if (snapshot) plans.push(snapshot)
   } catch {
-    // 切回星芒用的那份快照读不了、或被换成了链接：留着不碰，不挡住收回 Codex 正在读的这份。
+    // 切回这个来源用的那份快照读不了、或被换成了链接：留着不碰，不挡住收回 Codex 正在读的这份。
   }
-  const active = codexConfigWithoutManagedCatalog(paths.active, '现有 Codex config.toml', providerRoot)
+  const active = codexConfigWithoutManagedCatalog(paths.active, '现有 Codex config.toml', providerRoot, fileName)
   if (active) plans.push(active)
   if (plans.length === 0) return null
   assertNoReparseComponents(path.dirname(providerRoot), 'Provider 配置根目录')
@@ -2306,7 +2648,8 @@ function codexRelayProviderFor(parsed: Record<string, unknown>, siteBaseUrl: str
   }
   // Keep a usable active name as is: Codex's resume picker filters sessions by
   // model_provider, so renaming it would hide the customer's earlier chats.
-  if (active && !reservedCodexProviders.has(active) && adoptable(active)) return active
+  // A DeepSeek Open Platform table is not reused: its chats belong to DeepSeek.
+  if (active && !reservedCodexProviders.has(active) && adoptable(active) && !isCodexDeepSeekEntry(providers[active])) return active
   // 切官方时留下的那张走官方登录的表：旧对话记的就是这个名字，切回来接着用它，那些对话才跟着回来。
   const alias = active ? undefined
     : Object.keys(providers).find((key) => !reservedCodexProviders.has(key) && isOfficialCodexAliasEntry(providers[key]) && adoptable(key))
@@ -3463,7 +3806,7 @@ export function planProviderPickerRefresh(
       if (codexModelCatalog === undefined || (setting !== undefined && !isManagedCodexModelCatalogSetting(setting))) return { status: 'current' }
       if (codexModelCatalog === null) {
         if (setting === undefined) return { status: 'current' }
-        const next = withoutManagedCodexModelCatalogLine(text, '现有 Codex config.toml')
+        const next = withoutManagedCodexModelCatalogLine(text, '现有 Codex config.toml', codexModelCatalogFileName)
         return next === null ? { status: 'current' } : { status: 'rewrite', file, original, content: `${byteOrderMark}${next}` }
       }
       // 名单的位置被换成了链接：resolveCodexModelCatalog 那时就该给 null，这里再拦一道。
@@ -4080,26 +4423,28 @@ export function restoreManagedCliHooks(
 // 双向都走同一套两阶段提交 + .bak(I9),切回星芒 = 现有 saveProviderConfig。
 // ---------------------------------------------------------------------------
 
-export type ProviderAccountMode = 'relay' | 'official' | 'unknown'
+export type ProviderAccountMode = 'relay' | 'official' | 'deepseek' | 'unknown'
 
 /**
  * 当前这个 CLI 在用谁的账号。`unknown` = 配了 Key 但 base URL 不是星芒
  * (用户自己接了别家中转),此时切换会拒绝执行,免得把别人的配置抹掉。
+ * `deepseek` = Codex 接着 DeepSeek 开放平台（客户自带的 DeepSeek 密钥，codexDeepSeek）。
  */
 export function providerAccountMode(
-  inspection: Pick<NativeConfigInspection, 'hasApiKey' | 'matchesRelay'>,
+  inspection: Pick<NativeConfigInspection, 'hasApiKey' | 'matchesRelay' | 'codexDeepSeek'>,
 ): ProviderAccountMode {
   if (inspection.matchesRelay) return 'relay'
+  if (inspection.codexDeepSeek === true) return 'deepseek'
   if (!inspection.hasApiKey) return 'official'
   return 'unknown'
 }
 
-/** 星芒中转和官方账号都能启动；自定义第三方地址不行。 */
+/** 星芒中转、官方账号和 DeepSeek 开放平台都能启动；别的自定义第三方地址不行。 */
 export function canLaunchManagedProvider(
-  inspection: Pick<NativeConfigInspection, 'hasApiKey' | 'matchesRelay'>,
+  inspection: Pick<NativeConfigInspection, 'hasApiKey' | 'matchesRelay' | 'codexDeepSeek'>,
 ): boolean {
   const mode = providerAccountMode(inspection)
-  return mode === 'relay' || mode === 'official'
+  return mode === 'relay' || mode === 'official' || mode === 'deepseek'
 }
 
 export function managedProviderLaunchBlockedMessage(provider: ProviderId): string {
@@ -4262,6 +4607,8 @@ export function switchProviderToOfficialAccount(
   const brokenChatgptLogin = provider === 'codex' && saveMode === 'reset'
     && inspection.configBroken === true && inspection.codexAuthMode === 'chatgpt'
   const mode = knownCodexRelay ? 'relay' : brokenChatgptLogin ? 'official' : providerAccountMode(inspection)
+  // DeepSeek 开放平台来源切回 ChatGPT 账号跟当前账号一样走下面的计划：那份存成 DeepSeek 的快照，DeepSeek 那张表、
+  // 型号和名单拿掉，auth.json 换回存着的 ChatGPT 登录（createCodexOfficialConfigPlans）。
   // 工具自己读不了的文件，读出来的「没有 Key」不说明在用官方账号（Claude Code 的 settings.json
   // 坏了以前就被说成「无需切换」）。只更新要照着原文件改，指去重置；认得出是星芒中转的照常往下走，
   // 读不懂的那一份由下面的计划报同一句。
@@ -4280,6 +4627,40 @@ export function switchProviderToOfficialAccount(
       : createOfficialAccountPlans(provider, roots, siteBaseUrlsInput, saveMode)
   if (plans.length === 0) throw new Error('没有找到可切换的配置文件')
 
+  assertNoReparseComponents(path.dirname(providerRoot), 'Provider 配置根目录')
+  ensureSafeDataDirectory(providerRoot, 'Provider 配置根目录')
+  return executeFilePlans(plans, hooks, providerRoot)
+}
+
+/**
+ * 把 Codex 切到 DeepSeek 开放平台来源（客户自带的 DeepSeek 密钥），或在这个来源下换型号、换密钥。返回值与
+ * saveProviderConfig 同形。密钥由调用方验过（deepseek-key-check.ts）；这里只拦空的、带换行的和不认得的型号。
+ * 只有 Codex 有这个来源，命令行和桌面端共用这一份。
+ */
+export function saveCodexDeepSeekConfig(
+  apiKeyInput: string,
+  modelInput: string,
+  mode: NativeConfigSaveMode,
+  rootsInput: ProviderConfigRoots = defaultProviderConfigRoots(),
+  hooks: NativeConfigWriteHooks = {},
+  siteBaseUrlsInput: Record<ProviderId, string> = providerBaseUrls,
+  cliHook?: CliHookInvocation,
+  // 本软件写的 DeepSeek 型号名单全文：null = 收回那一行；缺省 = 看不出 Codex 是哪一版，已有的照留。
+  modelCatalog?: string | null,
+  seeded: SeededToolDefaults = {},
+): NativeConfigSaveResult {
+  const apiKey = apiKeyInput.trim()
+  const model = modelInput.trim()
+  if (!apiKey || /\r|\n/.test(apiKey)) throw new Error(deepSeekKeyMessages.format)
+  if (!isDeepSeekCodexModel(model)) throw new Error('请选择 DeepSeek 开放平台提供的模型')
+  const roots = normalizeProviderConfigRoots(rootsInput)
+  const providerRoot = providerConfigRoot('codex', roots)
+  for (const filePath of providerConfigPaths('codex', roots)) assertSafeConfigPath(filePath, providerRoot, 'file')
+  const plans = [
+    ...createCodexDeepSeekConfigPlans(model, roots, siteBaseUrlsInput, mode, cliHook, modelCatalog),
+    ...createCodexDeepSeekAuthPlans(apiKey, roots, mode),
+    ...globalResponseLanguagePlans('codex', roots, seeded),
+  ]
   assertNoReparseComponents(path.dirname(providerRoot), 'Provider 配置根目录')
   ensureSafeDataDirectory(providerRoot, 'Provider 配置根目录')
   return executeFilePlans(plans, hooks, providerRoot)

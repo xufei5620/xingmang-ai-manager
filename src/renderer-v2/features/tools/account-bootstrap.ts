@@ -364,7 +364,8 @@ export function accountBootstrapPlan(
       })
       continue
     }
-    if (source === 'manual') {
+    // DeepSeek 开放平台的密钥也是客户自己填的：登录、换账号时一样不碰，按「手动填写」那一档跳过。
+    if (source === 'manual' || source === 'deepseek') {
       skipped.push({
         provider,
         reason: 'manual',

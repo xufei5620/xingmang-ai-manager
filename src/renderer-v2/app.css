@@ -147,13 +147,14 @@
 .v2-field-label { display: block; margin-bottom: 6px; font-size: var(--font-small); font-weight: 500; }
 .v2-field-note { margin: 0; color: var(--text-2); font-size: var(--font-small); line-height: 1.6; }
 .v2-config-key, .v2-config-model { display: grid; gap: 6px; min-width: 0; }
-.v2-config-key > .xm-btn { justify-self: start; }
+.v2-config-key > .xm-btn, .v2-config-key > .v2-link-button { justify-self: start; }
 .v2-config-model-row { display: flex; align-items: flex-end; gap: 8px; }
 .v2-config-model-row > .xm-field { flex: 1; min-width: 0; }
 .v2-ok-line { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--ok-tx); font-size: var(--font-small); }
 .v2-ok-line > svg { flex: none; }
 .v2-radio-cards { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px; }
 .v2-radio-cards.is-stack { grid-auto-flow: row; }
+.v2-radio-cards.is-grid { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .v2-radio-card { display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 11px 12px; border: 0; border-radius: 12px; corner-shape: squircle; background: var(--panel); box-shadow: inset 0 0 0 1px var(--line-2); color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: box-shadow var(--duration-fast) var(--ease-standard), background var(--duration-fast) var(--ease-standard); }
 .v2-radio-card:hover:not(:disabled) { box-shadow: inset 0 0 0 1px var(--line-3); }
 .v2-radio-card[aria-checked='true'] { background: var(--soft); box-shadow: inset 0 0 0 1.5px var(--gold); }

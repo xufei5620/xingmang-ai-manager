@@ -3855,6 +3855,64 @@ describe('registerIpcHandlers', () => {
     expect(service.saveConfig).not.toHaveBeenCalled()
   })
 
+  // Codex「DeepSeek 开放平台」来源：保存走同一条 config:save，带 source 的只收那五个字段；「验证密钥」是新加的
+  // config:check-deepseek-key。两条入参都带密钥明文，日志里一个字都不能有（I3、I13）。
+  it('routes a DeepSeek platform save to its own service call, backing up first on reset, and keeps the key out of the log', async () => {
+    const service = serviceStub()
+    const create = vi.fn(() => ({ id: 'backup-1' }))
+    service.saveCodexDeepSeek = vi.fn(async () => ({ backups: [], files: [] }))
+    const { runtimeLog } = register(service, undefined, undefined, undefined, undefined, undefined, {}, {
+      backupStore: { list: vi.fn(), create, inspect: vi.fn(), restore: vi.fn() } as never,
+    })
+    const handler = electronMocks.handlers.get('config:save')!
+    const key = 'sk-deepseekfixture0123456789abcdef'
+    const base = { provider: 'codex', source: 'deepseek', apiKey: key, model: 'deepseek-flash' }
+
+    await expect(handler(trustedEvent(), { ...base, mode: 'merge' })).resolves.toEqual({ backups: [], files: [] })
+    expect(service.saveCodexDeepSeek).toHaveBeenCalledWith({ ...base, mode: 'merge' }, false)
+    expect(service.saveConfig).not.toHaveBeenCalled()
+    expect(create).not.toHaveBeenCalled()
+    expect(runtimeLog.log).toHaveBeenCalledWith('info', 'ipc', 'config:save', expect.any(String),
+      expect.objectContaining({ provider: 'codex', model: 'deepseek-flash', mode: 'merge', source: 'deepseek' }))
+
+    await handler(trustedEvent(), { ...base, mode: 'reset' })
+    expect(create).toHaveBeenCalledWith('codex', 'pre-save', undefined, null)
+    expect(create.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(service.saveCodexDeepSeek!).mock.invocationCallOrder[1])
+    expect(JSON.stringify(runtimeLog.log.mock.calls)).not.toContain(key)
+
+    for (const payload of [
+      { ...base, mode: 'merge', provider: 'claude' },
+      { ...base, mode: 'merge', source: 'other' },
+      { ...base, mode: 'merge', baseUrl: 'https://evil.example' },
+      { ...base, mode: 'repair' },
+    ]) expect(() => handler(trustedEvent(), payload)).toThrow()
+    expect(() => handler(trustedEvent(), { ...base, mode: 'merge', model: 'gpt-5.6-sol' })).toThrow('请选择 DeepSeek 开放平台提供的模型')
+    expect(() => handler(trustedEvent(), { ...base, mode: 'merge', apiKey: 'k'.repeat(4_097) })).toThrow('DeepSeek 密钥格式不正确，请复制完整的密钥')
+    expect(service.saveCodexDeepSeek).toHaveBeenCalledTimes(2)
+  })
+
+  it('checks a DeepSeek key through the service, only for a bounded string, logging failures without the key', async () => {
+    const service = serviceStub()
+    const key = 'sk-deepseekfixture0123456789abcdef'
+    service.checkCodexDeepSeekKey = vi.fn(async () => ({ models: ['deepseek-flash' as const] }))
+    const { runtimeLog } = register(service)
+    const handler = electronMocks.handlers.get('config:check-deepseek-key')!
+
+    await expect(handler(trustedEvent(), key)).resolves.toEqual({ models: ['deepseek-flash'] })
+    expect(service.checkCodexDeepSeekKey).toHaveBeenCalledWith(key)
+    // 成功不记（quiet-success）。
+    expect(runtimeLog.log.mock.calls.some((call) => call[2] === 'config:check-deepseek-key')).toBe(false)
+
+    for (const value of [42, null, { apiKey: key }, 'k'.repeat(4_097)]) {
+      await expect(Promise.resolve().then(() => handler(trustedEvent(), value))).rejects.toThrow('DeepSeek 密钥格式不正确，请复制完整的密钥')
+    }
+    vi.mocked(service.checkCodexDeepSeekKey!).mockRejectedValueOnce(new Error('DeepSeek 密钥无效，请前往 DeepSeek 开放平台核对后重新输入'))
+    await expect(handler(trustedEvent(), key)).rejects.toThrow('DeepSeek 密钥无效')
+    expect(runtimeLog.log).toHaveBeenCalledWith('error', 'ipc', 'config:check-deepseek-key', expect.stringContaining('DeepSeek 密钥验证失败'), expect.anything())
+    expect(JSON.stringify(runtimeLog.log.mock.calls)).not.toContain(key)
+    expect(service.checkCodexDeepSeekKey).toHaveBeenCalledTimes(2)
+  })
+
   // 首页「配置文件坏了」的「立即修复」和配置里「重置为初始状态」选官方账号都走这条：
   // 答应过先备份，备份页里就得找得回来（以前只留配置旁边会被挤掉的 .bak）。
   it('keeps a restorable backup before an official reset and refuses to reset without one', async () => {
@@ -10875,6 +10933,7 @@ describe('IPC channel log and account policies', () => {
         'codex-remote:start-pairing',
         'codex-remote:weixin-login-poll',
         'codex-remote:weixin-login-start',
+        'config:check-deepseek-key',
         'config:get',
         'config:reveal-api-key',
         'desktop:codex-locale-status',

@@ -49,6 +49,9 @@ const valueImportable = [
   'electron/config-link-refusal',
   // 写工具配置没权限时主进程查出来的两种情况（设置文件夹归管理员、文件被设成只读），主进程拼、错误框照它认出来配整句（D15）；文件本身什么都不 import。
   'electron/config-write-blocker',
+  // Codex「DeepSeek 开放平台」来源的地址、两个型号、创建密钥那一页、密钥格式和五句报错，主进程和配置框共用一份；
+  // 只 import 零依赖的 pasted-api-key。
+  'electron/deepseek-platform',
   // 更新因磁盘空间不够没下时那句话，系统通知与首页气泡、更新页共用一份（第二十二批 2）。
   'electron/disk-space-copy',
   // 注册验证码去空白、换半角、6 位十六进制转小写，注册框提交前与主进程收注册请求共用一份（表单 F8）；文件本身什么都不 import。

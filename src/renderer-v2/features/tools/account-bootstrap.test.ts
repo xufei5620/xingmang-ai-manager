@@ -569,6 +569,18 @@ describe('account managed Key bootstrap', () => {
     expect(plan.skipped).toContainEqual(expect.objectContaining({ provider: 'codex', reason }))
   })
 
+  // Codex 用的是客户自己的 DeepSeek 开放平台密钥：登录、开机恢复、点名重写都不碰，按「手动填写」那一档跳过。
+  it('leaves Codex on the DeepSeek platform alone however the bootstrap runs', () => {
+    const current = config()
+    current.providers.codex = { ...current.providers.codex, exists: true, hasApiKey: true, matchesRelay: false, actualBaseUrl: 'https://api.deepseek.com', model: 'deepseek-flash',
+      codexDeepSeek: true, configurationOwnership: 'manual' }
+    for (const mode of ['login', 'restore', 'rewrite'] as const) {
+      const plan = accountBootstrapPlan(system(['codex']), current, settings, mode, null)
+      expect(plan.targets).toEqual([])
+      expect(plan.skipped).toContainEqual(expect.objectContaining({ provider: 'codex', reason: 'manual' }))
+    }
+  })
+
   it('does not treat an unowned matched Codex config as a repair when Codex reads it fine', () => {
     const current = config()
     current.providers.codex = { ...current.providers.codex, exists: true, hasApiKey: true, matchesRelay: true, actualBaseUrl: current.providers.codex.baseUrl, model: 'gpt-model',

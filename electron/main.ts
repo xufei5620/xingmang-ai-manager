@@ -227,6 +227,7 @@ import { createCodexRemote } from './bootstrap/codex-remote'
 import { createCodexRemoteKeepAwake } from './codex-remote-keep-awake'
 import { remoteChannelsReadyToEnable, type CodexRemoteReleaseAction } from './codex-remote-service'
 import { feishuDeveloperConsoleUrl, type CodexRemoteSnapshot } from './codex-remote-channel'
+import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
 
 guardProcessOutputStreams()
 // GitHub Actions 里起的星芒，请求的 UA 末尾带「 ci」，服务端数装机量时剔掉（ci-user-agent.ts）。
@@ -260,6 +261,9 @@ const nonSiteExternalUrlAllowlist = [
   // 手机遥控卡飞书那块的「打开飞书开放平台」（YF-4，yoyo 2026-11-11 北京 20:47 亲手打字「飞书网址加」）：
   // 只这一条，带别的路径、参数的照样拦下。
   feishuDeveloperConsoleUrl,
+  // Codex 配置框选「DeepSeek 开放平台」时的「前往 DeepSeek 开放平台创建密钥」（yoyo 2026-12-01「DS正式文案确认」）：
+  // 只这一条，配置框读同一个常量，带别的路径、参数的照样拦下。
+  deepSeekPlatformApiKeysUrl,
 ] as const
 
 // Every relay site's own destinations (marketing and keys pages) is derived
@@ -1435,6 +1439,9 @@ if (!hasSingleInstanceLock) {
       // 只由主进程自己读，随 app.asar 走即可，不必像上面两个脚本那样拷进 extraResources。
       bundledCodexModelCatalogPath: resolveBundledCodexModelCatalogPath(app.getAppPath()),
       bundledDeepSeekCodexModelCatalogPath: resolveBundledDeepSeekCodexModelCatalogPath(app.getAppPath()),
+      // 「验证密钥」问 DeepSeek 走 Chromium，跟客户的浏览器同一个代理、认这台电脑装的证书；跳转照 Node 那样交回来，
+      // deepseek-key-check.ts 一律当连不上。
+      deepSeekFetch: sessionFetch,
       // 同上，Antigravity 桌面端的中文词表也只由主进程读。
       antigravityChinesePackPath: resolveBundledAntigravityChinesePackPath(app.getAppPath()),
       ...rootedOptions.system,

@@ -404,6 +404,25 @@ describe('diagnostics', () => {
     expect(createDiagnosticsExport(report, { userHome: home })).toContain('"file1NotUtf8": true')
   })
 
+  // Codex 选了「DeepSeek 开放平台」（客户自带的 DeepSeek 密钥）：不算「地址不属于当前账号」，检查页照常通过；
+  // 别的工具指去同一个地址照旧算不对。
+  it('passes Codex on the DeepSeek platform as the source the customer chose', async () => {
+    const home = temporaryHome()
+    const input = dependencies(home)
+    input.inspectProvider = (provider) => ({
+      ...inspection(provider, home, 'sk-test'),
+      ...(provider === 'codex' || provider === 'claude' ? { matchesRelay: false, actualBaseUrl: 'https://api.deepseek.com' } : {}),
+      ...(provider === 'codex' ? { codexDeepSeek: true } : {}),
+    })
+
+    const report = await runDiagnostics(input)
+
+    expect(report.items.find((item) => item.code === 'PROVIDER_CODEX'))
+      .toMatchObject({ state: 'pass', summary: 'DeepSeek 开放平台', details: { source: 'deepseek' } })
+    expect(report.items.find((item) => item.code === 'PROVIDER_CLAUDE')).toMatchObject({ state: 'fail', summary: '连接地址不属于当前账号' })
+    expect(createDiagnosticsExport(report, { userHome: home })).not.toContain('sk-test')
+  })
+
   // #941 第 2 节：工具配置里写的地址和星芒这会儿走的线路对不上时，导出的报告里写清两边各是哪条。两条线路连的
   // 是同一个账号，所以检查页照常算通过，不提醒（yoyo 10-8：线路的事不要太多提示）。
   describe('tool connection settings against the current line', () => {

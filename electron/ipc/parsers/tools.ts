@@ -5,7 +5,8 @@ import type { NativeConfigSaveMode } from '../../config-files'
 import { isRecord } from '../../input-guards'
 import { pastedApiKeyFormatMessage } from '../../pasted-api-key'
 import type { ChooseWorkspaceOptions } from '../../ipc-contract'
-import type { CliLaunchMode, CliUninstallOptions, CodexDesktopLaunchMode, ConfigSavePayload } from '../../system-service'
+import type { CliLaunchMode, CliUninstallOptions, CodexDeepSeekSavePayload, CodexDesktopLaunchMode, ConfigSavePayload } from '../../system-service'
+import { deepSeekKeyMessages, isDeepSeekCodexModel } from '../../deepseek-platform'
 import { isCliSessionUuid } from '../../tool-installation'
 import { isExactCliVersion } from '../../versions'
 import { requiredWorkspacePath } from './common'
@@ -43,6 +44,22 @@ export function parseConfigSavePayload(payload: unknown): ConfigSavePayload {
     model: input.model,
     mode: input.mode as NativeConfigSaveMode,
   }
+}
+
+/**
+ * config:save 的入参：带 source 的只能是 Codex 的 DeepSeek 开放平台来源（CodexDeepSeekSavePayload），别的键一个不收；
+ * 不带的照旧是 parseConfigSavePayload。
+ */
+export function parseConfigSaveRequest(payload: unknown): ConfigSavePayload | CodexDeepSeekSavePayload {
+  if (!isRecord(payload) || payload.source === undefined) return parseConfigSavePayload(payload)
+  const allowed = new Set(['provider', 'source', 'apiKey', 'model', 'mode'])
+  if (payload.source !== 'deepseek' || payload.provider !== 'codex' || Object.keys(payload).some((key) => !allowed.has(key))) {
+    throw new Error('配置请求格式错误')
+  }
+  if (typeof payload.apiKey !== 'string' || payload.apiKey.length > 4_096) throw new Error(deepSeekKeyMessages.format)
+  if (typeof payload.model !== 'string' || !isDeepSeekCodexModel(payload.model)) throw new Error('请选择 DeepSeek 开放平台提供的模型')
+  if (payload.mode !== 'merge' && payload.mode !== 'reset') throw new Error('配置保存方式错误')
+  return { provider: 'codex', source: 'deepseek', apiKey: payload.apiKey, model: payload.model, mode: payload.mode }
 }
 
 export function parseChooseWorkspaceOptions(value: unknown): ChooseWorkspaceOptions {

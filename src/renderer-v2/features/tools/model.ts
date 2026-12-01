@@ -19,7 +19,8 @@ export type ToolId = ActiveProviderId | 'codexDesktop'
  * 当前账号写的，之后被改动过。其余判不准的仍旧是 `unknown`，两者在能不能自动
  * 改写这件事上一模一样，区别只在首页说哪句话、给不给修复入口。
  */
-export type ToolSource = 'account' | 'official' | 'manual' | 'unknown' | 'changed' | 'missing'
+/** deepseek：Codex 用客户自己在 DeepSeek 开放平台买的密钥（只有 Codex 有，主进程按地址认出 codexDeepSeek）。 */
+export type ToolSource = 'account' | 'official' | 'manual' | 'deepseek' | 'unknown' | 'changed' | 'missing'
 export interface ToolboxSnapshot {
   system: SystemSnapshot
   config: AppConfigSummary
@@ -225,6 +226,8 @@ export function sourceFor(
   if (provider === 'codex' && config.codexAuthMode === 'chatgpt') {
     return config.actualBaseUrl && relayProviderBaseUrlMatches(provider, config.actualBaseUrl, config.baseUrl) ? 'changed' : 'official'
   }
+  // 客户在配置框里选的 DeepSeek 开放平台：地址不是当前账号的站，但不是「别处的配置」，不提示改用当前账号。
+  if (provider === 'codex' && config.codexDeepSeek === true && config.hasApiKey) return 'deepseek'
   if (config.hasApiKey && config.matchesRelay) {
     if (config.configurationOwnership === 'account' || config.configurationOwnership === 'manual') return config.configurationOwnership
     if (readManualSourceMarker(storage, config.baseUrl, provider)) return 'manual'
@@ -253,6 +256,8 @@ export function accountSwitchTarget(tool: Pick<ToolPresentation, 'source' | 'sta
   // 主进程先备份、再写入、再自检，连不上就恢复原样。
   if (tool.source === 'official' || tool.source === 'unknown') return 'account'
   if (tool.source === 'account' || tool.source === 'manual' || tool.source === 'changed') return 'official'
+  // DeepSeek 开放平台切回来只给「改用当前账号」：切到 ChatGPT 账号要先在 Codex 里登录，走配置框。
+  if (tool.source === 'deepseek') return 'account'
   return null
 }
 
@@ -375,7 +380,7 @@ export function connectionReady(
   const source = sourceFor(config, provider, storage)
   if (source === 'official') return true
   if (codexNeedsRepair(config, provider)) return false
-  return (source === 'account' || source === 'manual' || ((source === 'unknown' || source === 'changed') && config.hasApiKey && config.matchesRelay)) && Boolean(config.model.trim())
+  return (source === 'account' || source === 'manual' || source === 'deepseek' || ((source === 'unknown' || source === 'changed') && config.hasApiKey && config.matchesRelay)) && Boolean(config.model.trim())
 }
 
 /**
