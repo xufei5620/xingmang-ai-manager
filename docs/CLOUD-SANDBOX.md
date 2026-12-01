@@ -61,6 +61,8 @@ npm run selfcheck                                # 提 PR 前的四道自查，�
 - **容器里没有 zsh**（11-11 验），`electron/macos-platform.test.ts` 里真跑 zsh 的那批用例会自动跳过，不算失败。想让它们在容器里真跑，`apt-get install -y zsh`。（沿用 11-10）
 - **只在 Mac 上跑的用例（`it.runIf(process.platform === 'darwin')`）可以先在容器里粗跑一遍**（11-19 验）。写一个 setup 文件，里面只有 `Object.defineProperty(process, 'platform', { value: 'darwin' })`；再写一个 vitest 配置，`root` 指向仓库、`include` 列要跑的测试文件、`setupFiles` 指向它。两个文件都放仓库外面（草稿目录），配置里别 `import 'vitest/config'`（仓库外解析不到），直接 `export default ({ root, test: { … } })`，再 `npx vitest run --config <那个配置>`。`electron/macos-grok.test.ts`、`tool-installation.test.ts`、`macos-codex.test.ts` 这样跑 134 条全过。它只对注入了假 `codesign` 的用例有意义，真去调 `/usr/bin/codesign`、`open` 的过不了也不该当真；结论以 PR 上 Mac 作业为准，PR 里写明是这样跑的。
 - **首页卡片要配图时，现成的夹具截不到**（11-19 验）。`scripts/audit/v2-page-screenshot.mjs` 只收 `e2e/` 下的 `*-fixture.html`，而 `e2e/v2-business-fixture` 只渲染业务页，不渲染首页。临时在 `e2e/` 下放一对 `*-fixture.html` / `.tsx`：照 `src/renderer-v2/main.tsx` 引那几份样式（再加 `business.css`），用 `Shell` 包 `Home`，假数据照 `Home.test.tsx` 的 `render()` 写，`api` 用一个所有方法都回 `null` 的 `Proxy`。截完把这对文件删掉，别提交。
+- **往项目共享文件夹（`/mnt/project-files/`）放 PNG，文件会被改**（12-01 验）。把仓库的 `build/dmg-background.png`（55628 字节）拷进去，十几秒后再读是 61398 字节：图像数据原样，多了一个 5758 字节的 `caBX` 块（C2PA 内容凭证），SHA-256 对不上。给 yoyo 看的截图不受影响；要跟仓库逐字节一致的图（下载页的图、安装包图标这类上线前要比哈希的）先 `zip -X` 打包再放，zip 和解压出来的文件哈希都不变（同一次验的）。11-14 记过 `.ico`、`.html`、`.css` 也不会被改，这次没重试。
+- **容器里 apt 装完包就把下载的 .deb 删掉**：容器是 Docker 镜像，带着 `/etc/apt/apt.conf.d/docker-clean`（12-01 验：文件在）。要在容器里演 CI 那套「把 .deb 存进缓存」（`scripts/ci-install-chromium-deps.sh`），先把这个文件临时挪开，演完放回；GitHub 的 runner 是虚拟机，没有它（沿用 10-26，没重演）。
 - **容器里你是 root**（11-11 验）。Linux 版客户端拒绝以 root 启动，真开客户端要先处理这个（见第 7 节）。
 - **容器自带的 Claude Code（`/opt/node22/bin/claude`）以前让 `npm test` 红 29 条装工具的用例，已修**（11-18 验）：`electron/system-service.{certificate-trust,disk-space,download-stall,install-cancel}.test.ts` 的夹具现在把 PATH 换成夹具自己的目录，不再读容器的 PATH。直接跑 `npm test` / `npm run selfcheck` 就是 0 失败，不用再把那份挪出 PATH。自己写装 CLI 的用例时照同样写，见 `docs/TEST-BASELINE.md`「装命令行工具的用例：夹具要连 PATH 一起换掉」。
 
@@ -87,29 +89,38 @@ Linux 目录包把 `--win` 换成 `--linux dir`、加 `XINGMANG_LINUX_PACKAGE=1`
 
 ## 5. 容器能连哪些网站
 
-出网都经过一个代理，只放行一部分主机。（下表 11-11 用 `curl -I` 各试过一次）
+出网都经过一个代理，只放行一部分主机。（下表 11-11 用 `curl -I` 各试过一次，12-01 又试了一遍，两次一样的不另标）
 
 | 能连 | 连不上 |
 |---|---|
 | `registry.npmjs.org`（npm 官方源） | `registry.npmmirror.com`（国内 npm 镜像） |
 | `github.com` 的克隆和发布包下载 | `cdn.jsdelivr.net` |
-| `raw.githubusercontent.com` | `xm.solov.cc`（星芒的账号和中转站点） |
-| `api.github.com` 上本仓库的接口 | |
-| `nodejs.org/dist` | |
-| `storage.googleapis.com` | |
+| `raw.githubusercontent.com` | `xm.solov.cc`（星芒的账号和中转站点）、`dl.solov.cc`（下载注册页，12-01） |
+| `api.github.com` 上本仓库的接口 | `github.com`、`api.github.com` 上别的仓库的网页和接口（回 403，12-01） |
+| `nodejs.org/dist` | `persistent.oaistatic.com`（Codex 桌面端的官方下载站，12-01） |
+| `storage.googleapis.com` | `sentry.io`、`x.ai`（12-01） |
 
-- 连不上生产站点正好：自动化测试本来就不许对它发真实请求，一律 mock（`AGENTS.md` 第 1 节）。
-- 以前记过还连不上的有历史账号站 `api.solov.cc`、更新服务器、OpenAI 下载站、别的仓库的 GitHub 网页（沿用 10-27，11-11 没逐个试）。
-- 想在容器里真跑仓库里某段下载代码，Node 自带的 `fetch` 默认不走代理，要加 `NODE_USE_ENV_PROXY=1 NODE_EXTRA_CA_CERTS=/root/.ccr/ca-bundle.crt`。（沿用 10-27）
+- 连不上生产站点正好：自动化测试本来就不许对它发真实请求，一律 mock（`AGENTS.md` 第 1 节）。**星芒自己的站点（`*.solov.cc`）不用再从容器去试连不连得上**，照表里写的当连不上就行；万一哪天镜像放开了，试的那一下就真发到线上了。
+- 历史账号站 `api.solov.cc` 和更新服务器以前记的也是连不上（沿用 10-27），照上一条没去试。`claude.com`、`www.anthropic.com` 10-26 记的是连不上，12-01 试是能连的。
+- 想在容器里真跑仓库里某段下载代码，Node 自带的 `fetch` 默认不走代理，要加 `NODE_USE_ENV_PROXY=1 NODE_EXTRA_CA_CERTS=/root/.ccr/ca-bundle.crt`。主进程的单个模块先用 esbuild 打成一个文件再跑：`npx esbuild electron/<模块>.ts --bundle --platform=node --format=cjs --external:electron --outfile=<草稿目录>/x.cjs`。（沿用 10-27；12-01 只核了 esbuild 还在 `node_modules/.bin/` 里）
+- Node 官方包的签名容器里能验（12-01 验，容器自带 `gpgv`）：`curl -fsSO https://raw.githubusercontent.com/nodejs/release-keys/main/gpg/pubring.kbx`，`curl -fsSO https://nodejs.org/dist/<版本>/SHASUMS256.txt.asc`，再 `gpgv --keyring ./pubring.kbx SHASUMS256.txt.asc`，看到 `Good signature` 才信里面的哈希。抬代装的 Node 版本时用。
 - 代理的说明在容器的 `/root/.ccr/README.md`，连不上时先看它，不要关掉证书校验。
 
 ## 6. 看 CI
 
 - **CI 测的不是你推上去的那个提交，是它和 main 试合出来的树。** `quality.yml` 挂在 `pull_request` 上（11-11 验）。分支落后 main 时，CI 可能红在你根本没改的文件上。最省事的识别办法：把报错栈里的行号拿去和本地文件对，对不上就是落后了。先 `git fetch origin main` 看落后多少，合进来，四道在合并后的树上重跑，再推。别把「同一个失败最多重跑一次」的额度花在这上面。（沿用 09-19）
 - **PR 有合并冲突时，CI 根本不会触发**，也不留任何记录，看起来像 GitHub 排队慢。推完两三分钟还没看到 `quality` 运行，先看 PR 是不是有冲突，有就合 main 解掉再推。不要推空提交去催。（沿用 09-19）
+- **CI 跑着的时候 PR 才变成有冲突的，也没有任何提醒**：这一轮照样跑完、全绿，但开着的自动合并不会合，看起来像「绿了却卡着」。#1774 就是这样（11-11）：等 CI 的两个小时里，main 上另一个 PR 也往 `package.json` 的 `posttest:scripts` 加了一条脚本测试，那是一整行，两边各加一条就撞。绿了没合，先看 PR 的 `mergeable_state` 是不是 `dirty`；是就合 main、两边加的都留下、重跑快的几道再推。加了 `scripts/*.test.cjs` 的 PR 尤其留意。
+- **`test` 和 `quality-gate` 红只是转述。** 这两个作业自己不跑测试，只读前面各作业的结果（`quality.yml` 里的 `JOB_RESULTS`，12-01 验）；先找真正红的那个作业，这两个不用单独查。看到 `quality-gate` 红还要核对它是哪个提交上的，旧提交上的红不算现在这个 PR 头的结果（沿用 09 月）。
 - **`quality` 运行偶尔停在 queued、一个作业都没派出来，等多久都不会动。** 跟没冲突、没被取消是两回事：运行在列表里、`jobs` 是空的，后来推的别的 PR 都照常跑。这时取消回 409「has not been queued yet」，重跑回 403「already running」，两条路都走不通。办法只有往分支上推一个真改动（合进 main 的新提交，或者把这次踩到的坑补进文档），新的那次照常派作业；不要推空提交，也不要关了 PR 再开。#1806 碰到过，推完 1 小时还是这样，靠补这一条重新推起来的。（11-12）
-- **作业日志用 GitHub 工具的 `get_job_logs` 加 `return_content: true` 看。** 它给的下载链接在容器里被代理拦。最多只回最后 5000 行，`macos-test` 这种更长的日志前半段取不到。（沿用 10-05、10-06）
-- **Actions 运行产物（artifact）容器里下不了。** `download_workflow_run_artifact` 给的链接在 `productionresultssa*.blob.core.windows.net`，代理拒连（403 connect_rejected）。要把产物交给人，就给运行页上那个 artifact 的链接（`https://github.com/<仓库>/actions/runs/<运行号>/artifacts/<产物号>`），对方登录 GitHub 才能下；哈希从作业日志里取。（11-18）
+- **GitHub 上的东西用 `gh api` 读**（12-01 验）。12-01 这个容器里已经没有 GitHub 工具（`mcp__github__*`）了，只有 `gh`，而且只有走 REST 的 `gh api` 能用；`gh pr` 这类走 GraphQL 的会被拒（试的是 `gh pr list`），报错里写着该换成哪条 `gh api`。常用的几条（`<仓库>` 是 `xufei5620/xingmang-ai-manager`）：
+  - 某个提交上各检查的结果：`gh api "repos/<仓库>/commits/<提交>/check-runs?per_page=100"`。
+  - 一次运行里的作业：`gh api "repos/<仓库>/actions/runs/<运行号>/jobs?filter=all&per_page=100"`。带 `filter=all` 才连重跑前的那几次一起列出来。
+  - 作业日志：`gh api repos/<仓库>/actions/jobs/<作业号>/logs`，整份都给（一份 linux-test 的日志 11494 行，一行没少）。存成文件再搜，按 `FAIL`、`not ok` 找。
+  - 作业结论是 `cancelled`、不是 `failure`，多半是整步卡死被作业时限收掉：`gh api repos/<仓库>/actions/jobs/<作业号> --jq '.steps'` 看停在哪一步。这种作业的日志以前记过取不到（回 404，沿用 09-19，没重演）。
+
+  别的线程的容器要是还有 GitHub 工具：`get_job_logs` 要加 `return_content: true`（它给的下载链接被代理拦），而且最多只回最后 5000 行，`macos-test` 这种更长的日志前半段取不到（沿用 10-05、10-06）。
+- **Actions 运行产物（artifact）容器里下不了。** 下载链接在 `productionresultssa*.blob.core.windows.net`，代理拒连；`gh api repos/<仓库>/actions/artifacts/<产物号>/zip` 也是跳到那里，一样拿不到（12-01 验）。产物有哪些、多大能列出来：`gh api repos/<仓库>/actions/runs/<运行号>/artifacts`。要把产物交给人，就给运行页上那个 artifact 的链接（`https://github.com/<仓库>/actions/runs/<运行号>/artifacts/<产物号>`），对方登录 GitHub 才能下；哈希从作业日志里取。（11-18）
 - **只在 Windows 上跑的用例（`it.runIf(process.platform === 'win32')`）容器里跑不到。** 想确认它在 CI 上真跑了，看 Windows 作业日志里那个测试文件的那一行，形如 `✓ legacy electron/xxx.test.ts (9 tests | 2 skipped)`，拿跳过数对一下。（沿用 10-06）
 
 ## 7. 在容器里真开客户端走一遍
@@ -168,6 +179,32 @@ CI 的 Windows（`windows-package`）和 Mac（`macos-test`）作业每个 PR �
 2. 摆一个假的 `win-unpacked`：主程序 `星芒AI管理工具.exe`（随便一个 exe）、`resources/`、`locales/` 和几个文件就行。
 3. 安装程序要 `!include` 打包时写出的名单 `build/installer-package-entries.nsh`（D05），`--prepackaged` 不跑 afterPack，先手动写：`node -e "require('./scripts/windows-installer-package-entries.cjs').writePackageEntriesInclude({appOutDir:'<假目录>',buildResourcesDir:'build',executableName:'星芒AI管理工具.exe'})"`。这份文件不进仓库，编完删掉。
 4. 写一个小脚本：先 `require('electron-builder')`（先引 `app-builder-lib` 里的单个文件会报循环依赖），把 `app-builder-lib/out/vm/WineVm` 的 `WineVmManager.prototype.exec` 换成「往 `<安装包名>__uninstaller.exe` 拷一个随便的 exe」，再调 `build({ config: require('./electron-builder.config.cjs'), targets: Platform.WINDOWS.createTarget(['nsis'], Arch.x64), prepackaged: '<假目录>', publish: 'never' })`，环境带 `XINGMANG_LOCAL_BUILD=1 CSC_IDENTITY_AUTO_DISCOVERY=false XINGMANG_OUTPUT_DIR=<临时目录>`。卸载程序那一遍先编，假装 wine 跑完以后接着编安装程序那一遍。想看生成的整份脚本，同样换掉 `NsisTarget.prototype.executeMakensis` 把第三个参数存下来。
+
+### 7.3 复现「系统代理指着一个关掉的代理软件」
+
+客户电脑上常见的情形：代理软件关了，系统代理还指着它。容器里能用真 Electron 把它做出来（11-12 修付款窗口不跟着改直连时用的，#1823）。
+
+- Linux 上 Chromium 把代理环境变量当系统代理。起 Electron 时给 `https_proxy=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9`（9 号端口没人听），外面套 `xvfb-run -a`，带 `--no-sandbox` 和 `LANG=C.UTF-8`。12-01 验：`session.defaultSession.resolveProxy('https://192.0.2.2:8443/')` 回 `PROXY 127.0.0.1:9`。
+- **目标地址不能用 `127.0.0.1` 或 `localhost`**，它们不走代理，同一次里回的是 `DIRECT`（12-01 验），结果看着像「没受影响」。用容器网卡的地址（`hostname -I`，12-01 是 `192.0.2.2`）起一个自签证书的 https 服务，主进程加 `app.commandLine.appendSwitch('ignore-certificate-errors')`。
+- 容器自己的环境里本来就设着代理变量（指向出网代理）。要一个「没有系统代理」的对照，起 Electron 时把 `https_proxy`、`HTTPS_PROXY`、`http_proxy`、`HTTP_PROXY`、`all_proxy`、`ALL_PROXY` 都去掉，这时四个地址都回 `DIRECT`（12-01 验）。
+- 结论两样一起看：`resolveProxy` 回的是什么，页面真加载出来没有。
+- 沿用 11-12、这次没重演的三条：`app` 就绪后马上 `setProxy({ mode: 'direct' })` 再问，偶尔还回 `PROXY …`，等 1 秒再设就稳；每种情形单独起一个 Electron，同一个进程里连着试曾经报 `ERR_FAILED` 后崩；要对比改之前的代码，把 `git show origin/main:<文件>` 临时写成 `electron/` 下另一个名字，照第 5 节的写法用 esbuild 打包，打完删掉。
+- 11-12 记的还有一条「容器的 `NODE_OPTIONS=--use-openssl-ca` Electron 不认，要去掉」。12-01 用 Electron 45.4.1 试，留着它也照常跑、没有报错，这一条现在对不上。
+
+### 7.4 一份 config.toml Codex 读不读得了：装真 Codex 当裁判
+
+改 `electron/codex-config-syntax.ts`（哪些报错算「Codex 也读不了」）时，别只凭 `@iarna/toml` 的报错下结论：它只懂 TOML 0.5，Codex 读的是 TOML 1.1。往名单里加一句报错、或者判断某种写法算不算坏之前，正反例都拿真 Codex 跑一遍再写用例（11-20 #1946 用过，12-01 用 0.171.0 重验）。
+
+```bash
+# 在草稿目录里装，不要装进仓库；版本用 electron/cli-verified-versions.ts 里现在推荐的那个
+npm init -y && npm install --registry=https://registry.npmjs.org/ @openai/codex@<推荐版>    # 约 7 秒
+mkdir home && cp <要判的那份> home/config.toml
+env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=$PWD/home CODEX_HOME=$PWD/home ./node_modules/.bin/codex features list
+```
+
+- 读得了退出码 0；读不了退出码 1，报错里有 `config.toml:行:列: 原因`（两个同名的键报 `config.toml:2:1: duplicate key`）。不连网，一次约 0.05 秒。
+- 12-01 验的一对：跨行、带注释的内联表，`@iarna/toml` 报 `Unterminated inline array`，Codex 退出码 0。这正是那份名单把这句单独放一组的原因。
+- `env -i` 是为了不带容器里那批 `ANTHROPIC_*`、`CLAUDE_*` 变量（见上面第 7 节）。它会多打一行 `could not create PATH aliases` 的警告，因为草稿目录在 `/tmp` 下，不影响结果。
 
 ## 8. 仓库里的规则，云端线程读到哪些
 

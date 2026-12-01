@@ -1834,8 +1834,8 @@ test('a video is priced before it is sent, shows how far it is and ends as a cli
     assert.equal(await page.getByTestId('chat-video-aspect').textContent(), '横屏 16:9')
     assert.equal(await page.getByTestId('chat-video-seconds').textContent(), '5 秒')
     assert.equal(await page.getByTestId('chat-cost-note').textContent(), '生成一段视频需要几分钟，按段计费，发送前将显示预计费用。')
-    // 这一档多了两个小菜单，窗口默认那么宽时一行放不下：右边那一组（常用、添加开头图、发送）整组换到下一行、还靠右，
-    // 发送按钮不会一个人掉到左下角。
+    // 画面、时长两个小菜单排在输入框那一行；窗口窄到下面那排放不下时，右边那一组（常用、添加开头图、发送）整组换到
+    // 下一行、还靠右，发送按钮不会一个人掉到左下角。
     const wide = page.viewportSize()
     await page.setViewportSize({ width: 820, height: wide.height })
     assert.deepEqual(await page.evaluate(() => {

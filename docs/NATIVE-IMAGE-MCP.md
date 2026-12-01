@@ -4,6 +4,14 @@
 
 Codex 自带的 `image_gen.imagegen` 只对 ChatGPT 登录开放：`codex-rs/core/src/tools/spec_plan.rs` 的 `image_generation_available` 要求 `requires_openai_auth` **且** `AuthManager::current_auth_uses_codex_backend`，星芒写给客户的是 API Key，从 0.156.1 到上游最新都过不了这道门（2026-09-29 读 rust-v0.156.1 / v0.159.1 源码核实）。绕开只能伪造 ChatGPT 登录，不做。Claude Code 本身不出图。
 
+Codex 还自带一个画图技能 `imagegen`（装在 `$CODEX_HOME/skills/.system/imagegen/`），它的默认做法正是调上面那个只给 ChatGPT 登录的内置画图；内置画图用不了时，它的规矩是先问齐参数，再告诉客户另有命令行办法、要配 `OPENAI_API_KEY`，客户明确同意才走（2026-11-29 读上游 main 的 SKILL.md 核实）。它的说明和我们的 `images` 差不多，AI 常常先选它：yoyo 11-29 在 Codex 桌面端说「帮我生成一个电商产品图」，Codex 先反问产品、风格、文字、尺寸四项，再要求配 `OPENAI_API_KEY`，回「继续」仍然要，点名「用这个images技能」才改用我们的。所以用当前账号时星芒在 config.toml 里只把它关掉（`codex-builtin-imagegen.ts`）：
+
+- 写法是 `[[skills.config]]` 里 `path = "<CODEX_HOME>/skills/.system/imagegen/SKILL.md"`、`enabled = false`。只按路径写、不按名字写：0.110 及以前的 Codex 这一项只认 `path` 而且必填，写 `name` 会让整份配置读不了、Codex 打不开（读 rust-v0.100.0 / v0.110.0 源码核实）；按路径写的从老版本到上游最新都认，Codex 两边都规范化路径后再比。
+- 只改星芒的配置：config.toml 当前的 `model_provider` 指向星芒某个站点的某条线路时才加，客户自己接别家服务的、星芒没写过的配置一个字都不动（打包冒烟 `e2e/packaged-hardening-smoke.mjs` 首次打开后核对客户自定义配置原样，第一版没判这一条，CI 在这里红过）。也只在配置里还没有任何关于 imagegen 的条目（按路径或按名字，开或关）时加。客户自己写的、在星芒技能页里打开的（写成 `enabled = true`）都不动。Codex 自己的技能页「打开」一个技能是删掉那一条，删掉以后下次同步会再加上：当前账号下 imagegen 只会让客户去配密钥，留着没有用处。
+- 登录同步、开机恢复登录、保存 Codex 配置、切换账号以后各跑一次（`installXingmangAiSkillFiles` 和 `official-credential-service.ts` 的 `applyXingmangAiSkillForCodexAccount`）。
+- 切回 ChatGPT 官方账号时 imagegen 能用了，要打开：`config-files.ts` 从当前账号的配置做出 ChatGPT 配置的那两处（首次切过去、没存过 ChatGPT 配置时保存当前账号配置）都经 `stripCodexRelayFromConfig`，按旁边的 `xingmang-codex-imagegen-state.json` 拿掉星芒写的那一条。记录读不了按「不是星芒写的」算，宁可官方账号下少打开一次，也不拿掉客户的关。存着的 ChatGPT 配置是离开 ChatGPT 那一刻原样存的，里面不会有星芒的这一条；用 ChatGPT 账号时同步什么都不做，客户切过去以后自己关的不会被拿掉。
+- 我们的 `images` 技能在 ChatGPT 账号下本来就关着（`syncXingmangAiSkillCodexAvailability`），所以两边各用各的：当前账号用 `images`，官方账号用 imagegen。
+
 原来的生图技能是让 AI 在终端里跑 `node generate.mjs`，这条命令受 Codex 沙箱管：星芒给 Codex 写的是 `sandbox_mode = "workspace-write"`、不放行联网，所以在 Codex 里画图或改图会被断网或自动审核拦下。
 
 ## 现在怎么做
