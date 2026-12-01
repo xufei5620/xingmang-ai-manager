@@ -5,7 +5,7 @@
 | 项 | 值 |
 | --- | --- |
 | 仓库 | <https://github.com/openai/codex> |
-| tag | `rust-v0.171.0`（提交 `ccf9be8cc458bd6b8336fe84d68d8893f2691a5e`） |
+| tag | `rust-v0.172.0`（提交 `3d86e43b075adeba2193ec5c22ac92f55afd82e6`） |
 | 路径 | `codex-rs/models-manager/models.json` |
 | sha256 | `d50b6749506d97e5f334dbabcb666eb1689f423cf3e88cfabdcf3c536b873068` |
 | 许可 | Apache-2.0，`LICENSE` 与 `NOTICE` 原样拷自同一 tag 的仓库根目录 |
