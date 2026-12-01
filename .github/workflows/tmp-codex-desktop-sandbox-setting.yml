@@ -33,7 +33,7 @@ jobs:
           grep -rho '"version": *"[^"]*"' out/package.json || true
           ls out/node_modules/@openai 2>/dev/null || true
 
-      - name: Dump lock reason helper and app-server extra args
+      - name: Dump config write path
         run: |
           set -eu
           cd /tmp/probe
@@ -48,10 +48,15 @@ jobs:
                   print('---', path, pat, m.start())
                   print(b[s:e].replace('\n', ' '))
           f = glob.glob('out/webview/assets/async/181649.*.js')[0]
-          show(f, r'function eY\(|eY=function|eY=\(', before=200, after=2500)
-          show(f, r'function eF\(|eF=function', before=100, after=1800)
+          show(f, r'\[q,X\]|q,X\]=', before=1500, after=600, limit=2)
+          show(f, r'H=n\("[^"]+"\)|,H=n\(', before=100, after=200, limit=2)
+          for g in glob.glob('out/webview/assets/**/*.js', recursive=True):
+              b = open(g, encoding='utf-8', errors='replace').read()
+              if 'projectWrite' in b and 'expectedVersion' in b and g != f:
+                  show(g, r'projectWrite', before=2500, after=2500, limit=2)
+              if '"config/value/write"' in b:
+                  show(g, r'"config/value/write"', before=1200, after=1200, limit=2)
           for g in glob.glob('out/.vite/build/*.js'):
-              show(g, r'getAppServerArgs', before=300, after=2500, limit=3)
-              show(g, r'sandbox_workspace_write\.network_access|sandbox_mode=|"--config"|"-c",', before=900, after=900, limit=4)
+              show(g, r'"config/value/write"|"config/batchWrite"', before=1500, after=1500, limit=3)
           PY
-          python3 -I dump.py | head -c 600000
+          python3 -I dump.py | head -c 700000
