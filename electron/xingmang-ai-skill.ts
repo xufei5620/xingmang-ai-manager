@@ -63,7 +63,10 @@ export const XINGMANG_AI_BUNDLED_FILES = [
   path.join('scripts', 'generate.mjs'),
   // 画图工具做预览图用的，mcp-server.mjs 用到时才去读它；读不到只是没有预览，图照样存成文件。
   path.join('scripts', 'image-preview.mjs'),
+  // 改图的参考图上传前缩小用的两份（「星芒画图 skill 优化需求」B2），两个脚本带了参考图才去读；读不到就照旧原样上传。
+  path.join('scripts', 'jpeg-decode.mjs'),
   path.join('scripts', 'mcp-server.mjs'),
+  path.join('scripts', 'reference-images.mjs'),
 ] as const
 
 /**

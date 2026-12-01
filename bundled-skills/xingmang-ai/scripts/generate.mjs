@@ -14,7 +14,9 @@ const DEFAULT_QUALITY = 'high'
 const DEFAULT_TIMEOUT_MS = 300_000
 const MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 const MAX_INPUT_IMAGES = 4
+// 上传的参考图单张最多 20MB。读进来准备缩小的原图放宽到 64MB：缩小和上传前的检查在 reference-images.mjs 里。
 const MAX_INPUT_IMAGE_BYTES = 20 * 1024 * 1024
+const MAX_SOURCE_IMAGE_BYTES = 64 * 1024 * 1024
 // 这条命令连不上网络时用这个退出码，和别的失败（1）分开：AI 只在看到它时申请联网后重跑一次。
 const NETWORK_EXIT_CODE = 3
 
@@ -558,7 +560,7 @@ export async function saveImage(finalPath, bytes) {
  * 读出图片的宽高（PNG 读 IHDR，JPEG 找 SOF 段，WebP 读画布大小），认不出返回 null。只看文件头，不解码。
  * 与画图工具 mcp-server.mjs 的同名函数同一套。
  */
-function readImageDimensions(bytes) {
+export function readImageDimensions(bytes) {
   const mimeType = imageMimeType(bytes)
   if (mimeType === 'image/png' && bytes.length >= 24 && bytes.toString('latin1', 12, 16) === 'IHDR') {
     return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) }
@@ -597,7 +599,7 @@ function readImageDimensions(bytes) {
 /**
  * JPEG 里 Exif 记的拍摄方向（1～8），没有或读不出就是 1。只看 SOS 之前的 APP1 段，不解码。
  */
-function jpegOrientation(bytes) {
+export function jpegOrientation(bytes) {
   let offset = 2
   while (offset + 4 <= bytes.length) {
     if (bytes[offset] !== 0xff) return 1
@@ -661,7 +663,7 @@ async function readInputImage(filePath) {
     handle = await open(filePath, 'r')
     const info = await handle.stat()
     if (!info.isFile()) throw new Error('not a file')
-    if (info.size > MAX_INPUT_IMAGE_BYTES) fail(`参考图太大（超过 20MB）：${name}`)
+    if (info.size > MAX_SOURCE_IMAGE_BYTES) fail(`参考图「${name}」超过 64MB，无法读取。尚未开始生成，未产生扣费；请将图片缩小后重试。`)
     const bytes = await handle.readFile()
     const mimeType = imageMimeType(bytes)
     if (!mimeType) throw new Error('not an image')
@@ -705,12 +707,17 @@ async function readResponseLimited(response) {
 }
 
 // 超时管到读完响应体为止：只管到响应头的话，上游慢慢吐数据能拖过 300 秒。
-async function send(url, init, timeoutMessage) {
+// helper 是 reference-images.mjs（带参考图的请求才传）：60 秒还没传完就中断，不让客户等满 300 秒。
+async function send(url, init, timeoutMessage, helper = null) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS)
+  const upload = helper ? helper.createUploadWatch(() => controller.abort()) : null
   const sentBefore = requestHeadersSent
+  function request() {
+    return fetch(url, { ...init, signal: controller.signal })
+  }
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal })
+    const response = await (upload ? upload.run(request) : request())
     if (response.status >= 300 && response.status < 400) {
       await response.body?.cancel().catch(() => undefined)
       throw new GenerateError('上游返回了重定向，已拒绝')
@@ -718,11 +725,13 @@ async function send(url, init, timeoutMessage) {
     return { status: response.status, ok: response.ok, bytes: await readResponseLimited(response) }
   } catch (error) {
     if (error instanceof GenerateError) throw error
+    if (upload?.stalled()) throw new GenerateError(helper.UPLOAD_STALLED_MESSAGE)
     if (error && error.name === 'AbortError') throw new GenerateError(timeoutMessage)
     if (requestHeadersSent === sentBefore) throw new NetworkError()
     throw new GenerateError('与图片服务的连接中途断开，这次请求可能已经送达并扣费。请先在管理工具的用量记录中确认，再决定是否重新生成。')
   } finally {
     clearTimeout(timer)
+    upload?.stop()
   }
 }
 
@@ -858,14 +867,14 @@ function multipart(fields, images) {
   return form
 }
 
-async function requestOpenAiStyle(origin, apiKey, fields, images) {
+async function requestOpenAiStyle(origin, apiKey, fields, images, helper = null) {
   const result = images.length
     ? await send(`${origin}/v1/images/edits`, {
       method: 'POST',
       redirect: 'manual',
       headers: { Authorization: `Bearer ${apiKey}` },
       body: multipart(fields, images),
-    }, '请求超时（300 秒）')
+    }, '请求超时（300 秒）', helper)
     : await send(`${origin}/v1/images/generations`, {
       method: 'POST',
       redirect: 'manual',
@@ -877,15 +886,55 @@ async function requestOpenAiStyle(origin, apiKey, fields, images) {
   return payload.kind === 'b64' ? decodeImage(payload.value) : downloadImage(payload.value)
 }
 
-async function requestGemini(origin, apiKey, model, body) {
+async function requestGemini(origin, apiKey, model, body, helper = null) {
   const result = await send(`${origin}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST',
     redirect: 'manual',
     headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  }, '请求超时（300 秒）')
+  }, '请求超时（300 秒）', helper)
   if (!result.ok) throw upstreamFailure(result)
   return decodeImage(extractGeminiImage(parseJsonObject(result.bytes)))
+}
+
+// 参考图的缩小、上传前的检查和上传看护都在 reference-images.mjs 里，带了参考图才读它。读不到（这个文件夹被删过、
+// 改过）就照旧原样上传，只留单张 20MB 的上限。
+async function loadReferenceHelper() {
+  try {
+    return await import('./reference-images.mjs')
+  } catch {
+    process.stderr.write('参考图的缩小功能未能载入，按原图上传。\n')
+    return null
+  }
+}
+
+// 输出是 4K（长边超过 2048）时参考图留到 4096，其余缩到 2048。与画图工具 mcp-server.mjs 的同名函数同一个意思。
+function referenceMaxSide(size, helper) {
+  const large = size.width
+    ? Math.max(size.width, size.height) > helper.REFERENCE_MAX_SIDE
+    : size.imageSize === '4K'
+  return large ? helper.REFERENCE_MAX_SIDE_4K : helper.REFERENCE_MAX_SIDE
+}
+
+/**
+ * 读进来的参考图换成实际要传的那几份：过大的缩小，缩不了的按上游的限制先查，过不了就不发请求。
+ * XINGMANG_IMAGE_KEEP_REFERENCE_SIZE=1 时不缩小、只查限制，验收和排查时用。
+ */
+async function prepareImages(sources, size, helper) {
+  if (!helper) {
+    for (const image of sources) {
+      if (image.bytes.length > MAX_INPUT_IMAGE_BYTES) fail(`参考图太大（超过 20MB）：${image.name}`)
+    }
+    return sources
+  }
+  const prepared = await helper.prepareReferenceImages(sources, {
+    maxSide: referenceMaxSide(size, helper),
+    probe: { dimensions: readImageDimensions, orientation: jpegOrientation },
+    shrink: process.env.XINGMANG_IMAGE_KEEP_REFERENCE_SIZE !== '1',
+  })
+  if (prepared.problem) fail(prepared.problem)
+  if (prepared.shrunk) process.stderr.write(`${helper.REFERENCE_SHRUNK_NOTE}\n`)
+  return prepared.images
 }
 
 async function main() {
@@ -908,10 +957,10 @@ async function main() {
 
   const requested = options.model || config.model || DEFAULT_MODEL
   const family = modelFamily(requested)
-  // 先读原图：改图时没写的 --size、--aspect 要跟第一张走。
-  const images = []
-  for (const filePath of options.images) images.push(await readInputImage(filePath))
-  const size = resolveImageSize(family, options.size, options.aspect, images.length ? originalDimensions(images[0].bytes) : null)
+  // 先读原图：改图时没写的 --size、--aspect 要跟第一张走（看的是原图，不是缩小以后的那一份）。
+  const sources = []
+  for (const filePath of options.images) sources.push(await readInputImage(filePath))
+  const size = resolveImageSize(family, options.size, options.aspect, sources.length ? originalDimensions(sources[0].bytes) : null)
   const models = modelsToTry(requested, family, defaultModelChain(config), (model) => !sizeProblemFor(size, model))
   for (const model of models) {
     const problem = sizeProblemFor(size, model)
@@ -928,11 +977,14 @@ async function main() {
 
   // 本机能查的都查完了，最后确认图能存下来，再发请求。
   await ensureOutputWritable(options.out)
+  // 参考图放在最后处理：缩小要花几秒，前面哪一步不行就不白做。
+  const helper = sources.length ? await loadReferenceHelper() : null
+  const images = sources.length ? await prepareImages(sources, size, helper) : sources
 
   async function generateWithKey(model, apiKey) {
-    if (family === 'gemini') return requestGemini(origin, apiKey, model, buildGeminiBody(options, size, images))
+    if (family === 'gemini') return requestGemini(origin, apiKey, model, buildGeminiBody(options, size, images), helper)
     const fields = family === 'grok' ? buildGrokFields(options, model) : buildOpenAiFields(options, model, size)
-    return requestOpenAiStyle(origin, apiKey, fields, images)
+    return requestOpenAiStyle(origin, apiKey, fields, images, helper)
   }
 
   let bytes

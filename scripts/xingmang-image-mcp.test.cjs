@@ -6,12 +6,14 @@ const path = require('node:path')
 const { spawn } = require('node:child_process')
 const { pathToFileURL } = require('node:url')
 const test = require('node:test')
+const zlib = require('node:zlib')
 // Independent decoders for the previews the server makes with its own encoders. These two come with
 // Playwright (already a dev dependency) through an internal path; if a Playwright upgrade moves it,
 // the require fails loudly here rather than the previews going unchecked.
 const { PNG, jpegjs } = require('playwright-core/lib/utilsBundle')
 
-const serverPath = path.resolve(__dirname, '..', 'bundled-skills', 'xingmang-ai', 'scripts', 'mcp-server.mjs')
+const scriptsRoot = path.resolve(__dirname, '..', 'bundled-skills', 'xingmang-ai', 'scripts')
+const serverPath = path.join(scriptsRoot, 'mcp-server.mjs')
 const fixture = Buffer.from('fixture-image').toString('base64')
 const pngBytes = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('fake-png-body')])
 
@@ -36,6 +38,16 @@ function createLineReader(child) {
   }
 }
 
+// A reference picture gets 60 seconds to upload. A test cannot wait that long, so the child process
+// gets a setTimeout that turns exactly that delay into a short one; every other timer is untouched.
+function fastUploadLimitSource(limitMs) {
+  return `const realSetTimeout = globalThis.setTimeout
+globalThis.setTimeout = function (callback, delay, ...rest) {
+  return realSetTimeout(callback, delay === 60000 ? ${limitMs} : delay, ...rest)
+}
+`
+}
+
 /**
  * Starts a fake relay and the MCP server against it. `respond` receives the
  * request and decides the reply, so each test can script its own relay.
@@ -52,6 +64,8 @@ async function withServer(config, respond, run, options = {}) {
   await mkdir(work)
   const requests = []
   const httpServer = http.createServer((req, res) => {
+    // A relay that never reads the upload: the sockets fill up and the body cannot be sent in full.
+    if (options.stall) return void requests.push({ url: req.url })
     const chunks = []
     req.on('data', (chunk) => chunks.push(chunk))
     req.on('end', () => {
@@ -67,14 +81,30 @@ async function withServer(config, respond, run, options = {}) {
       const reply = respond(request)
       // A test that returns nothing drops the connection without an answer.
       if (!reply) return void req.socket.destroy()
-      res.writeHead(reply.status, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(reply.body))
+      function send() {
+        res.writeHead(reply.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(reply.body))
+      }
+      if (options.replyDelayMs) setTimeout(send, options.replyDelayMs)
+      else send()
     })
   })
   await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve))
   const port = httpServer.address().port
   await writeFile(configPath, JSON.stringify({ baseUrl: `http://127.0.0.1:${port}`, ...config }))
-  const argv = [serverPath]
+  let entry = serverPath
+  if (options.withoutHelpers) {
+    // A skill folder that holds the server alone, as after a customer deleted or edited the other scripts.
+    await mkdir(path.join(root, 'scripts'))
+    entry = path.join(root, 'scripts', 'mcp-server.mjs')
+    await copyFile(serverPath, entry)
+  }
+  const argv = [entry]
+  if (options.uploadLimitMs) {
+    const timerPath = path.join(root, 'fast-upload-limit.mjs')
+    await writeFile(timerPath, fastUploadLimitSource(options.uploadLimitMs))
+    argv.unshift('--import', pathToFileURL(timerPath).href)
+  }
   if (options.mockFetch) {
     // Intercept every fetch before loading the MCP module. Production-looking
     // test origins must never reach DNS, TLS or a real account backend.
@@ -140,6 +170,8 @@ globalThis.Date = class extends RealDate {
   } finally {
     child.kill()
     await closed
+    // A stalled upload leaves a connection nobody is reading; close() alone would wait for it.
+    httpServer.closeAllConnections()
     await new Promise((resolve) => httpServer.close(resolve))
     await rm(root, { recursive: true, force: true })
   }
@@ -624,34 +656,37 @@ function pngHeader(width, height) {
   return Buffer.concat([pngBytes.subarray(0, 8), header, Buffer.from('fake-png-body')])
 }
 
+// The Exif APP1 segment a phone writes: one tag, the orientation.
+function exifSegment(orientation, byteOrder = 'MM') {
+  const tiff = Buffer.alloc(26)
+  const little = byteOrder === 'II'
+  function short(value, at) {
+    if (little) tiff.writeUInt16LE(value, at)
+    else tiff.writeUInt16BE(value, at)
+  }
+  function long(value, at) {
+    if (little) tiff.writeUInt32LE(value, at)
+    else tiff.writeUInt32BE(value, at)
+  }
+  tiff.write(byteOrder, 0, 'latin1')
+  short(42, 2)
+  long(8, 4)
+  short(1, 8)
+  short(0x0112, 10)
+  short(3, 12)
+  long(1, 14)
+  short(orientation, 18)
+  long(0, 22)
+  const payload = Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff])
+  const marker = Buffer.from([0xff, 0xe1, 0, 0])
+  marker.writeUInt16BE(payload.length + 2, 2)
+  return Buffer.concat([marker, payload])
+}
+
 // A JPEG as a phone writes it: an Exif APP1 segment with the orientation tag (when given) before the frame header.
 function jpegHeader(width, height, orientation, byteOrder = 'MM') {
   const parts = [Buffer.from([0xff, 0xd8])]
-  if (orientation) {
-    const tiff = Buffer.alloc(26)
-    const little = byteOrder === 'II'
-    function short(value, at) {
-      if (little) tiff.writeUInt16LE(value, at)
-      else tiff.writeUInt16BE(value, at)
-    }
-    function long(value, at) {
-      if (little) tiff.writeUInt32LE(value, at)
-      else tiff.writeUInt32BE(value, at)
-    }
-    tiff.write(byteOrder, 0, 'latin1')
-    short(42, 2)
-    long(8, 4)
-    short(1, 8)
-    short(0x0112, 10)
-    short(3, 12)
-    long(1, 14)
-    short(orientation, 18)
-    long(0, 22)
-    const payload = Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff])
-    const marker = Buffer.from([0xff, 0xe1, 0, 0])
-    marker.writeUInt16BE(payload.length + 2, 2)
-    parts.push(marker, payload)
-  }
+  if (orientation) parts.push(exifSegment(orientation, byteOrder))
   const frame = Buffer.alloc(19)
   frame[0] = 0xff
   frame[1] = 0xc0
@@ -893,6 +928,8 @@ async function runGenerate(config, respond, args, options = {}) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'xingmang-image-generate-')))
   const requests = []
   const httpServer = http.createServer((req, res) => {
+    // A relay that never reads the upload: the sockets fill up and the body cannot be sent in full.
+    if (options.stall) return void requests.push({ url: req.url })
     const chunks = []
     req.on('data', (chunk) => chunks.push(chunk))
     req.on('end', () => {
@@ -907,15 +944,23 @@ async function runGenerate(config, respond, args, options = {}) {
       const reply = respond(request)
       // A test that returns nothing drops the connection without an answer.
       if (!reply) return void req.socket.destroy()
-      res.writeHead(reply.status, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(reply.body))
+      function send() {
+        res.writeHead(reply.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(reply.body))
+      }
+      if (options.replyDelayMs) setTimeout(send, options.replyDelayMs)
+      else send()
     })
   })
   await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve))
   const port = httpServer.address().port
   try {
     await mkdir(path.join(root, 'scripts'))
-    await copyFile(generatePath, path.join(root, 'scripts', 'generate.mjs'))
+    // The skill folder as it is installed: the script next to the helpers it loads when it needs them.
+    // `onlyGenerate` stands for a folder a customer deleted or edited the other scripts in.
+    for (const file of options.onlyGenerate ? ['generate.mjs'] : await readdir(scriptsRoot)) {
+      await copyFile(path.join(scriptsRoot, file), path.join(root, 'scripts', file))
+    }
     await writeFile(path.join(root, 'config.json'), JSON.stringify({ baseUrl: 'https://xm.solov.cc', ...config }))
     const preloadPath = path.join(root, 'mock-fetch.mjs')
     await writeFile(preloadPath, `const originalFetch = globalThis.fetch
@@ -927,8 +972,14 @@ globalThis.fetch = function (input, init) {
     const extra = typeof args === 'function' ? await args(root) : args
     // Nothing listens on the port any more: the same refusal a command sandbox without network gives.
     if (options.unreachable) await new Promise((resolve) => httpServer.close(resolve))
+    const preloads = ['--import', pathToFileURL(preloadPath).href]
+    if (options.uploadLimitMs) {
+      const timerPath = path.join(root, 'fast-upload-limit.mjs')
+      await writeFile(timerPath, fastUploadLimitSource(options.uploadLimitMs))
+      preloads.push('--import', pathToFileURL(timerPath).href)
+    }
     const child = spawn(process.execPath, [
-      '--import', pathToFileURL(preloadPath).href,
+      ...preloads,
       path.join(root, 'scripts', 'generate.mjs'),
       '--prompt', 'a cat', '--out', path.join(root, 'out.png'), ...extra,
     ], {
@@ -944,6 +995,7 @@ globalThis.fetch = function (input, init) {
     const inspected = options.inspect ? await options.inspect(root) : undefined
     return { code, stdout, stderr, requests, inspected }
   } finally {
+    httpServer.closeAllConnections()
     await new Promise((resolve) => httpServer.close(resolve))
     await rm(root, { recursive: true, force: true })
   }
@@ -1620,6 +1672,8 @@ test('bundled image skill names neither the brand nor a site address where the A
     'generate.mjs': ['https://xm.solov.cc'],
     'mcp-server.mjs': ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc'],
     'image-preview.mjs': null,
+    'jpeg-decode.mjs': null,
+    'reference-images.mjs': null,
   }
   // No exception for the folder the finished images go to: its name ends up in the path the customer
   // is given, so it does not carry the brand either (yoyo, 2026-11-26).
@@ -1925,4 +1979,525 @@ test('MCP server carries the short form of the prompt rules for an AI that never
     assert.match(prompt, /不添加用户没提的人物、品牌和文字/)
     assert.match(prompt, /改图时只写要改的地方，并写明其余保持不变/)
   })
+})
+
+// ---------------------------------------------------------------------------
+// B2: reference pictures are made smaller before the upload, checked against the three upstream
+// limits when they cannot be, and an upload that is still going after a minute is given up on.
+
+const referenceHelperPath = path.join(scriptsRoot, 'reference-images.mjs')
+const jpegDecoderPath = path.join(scriptsRoot, 'jpeg-decode.mjs')
+const UPLOAD_STALLED = '参考图上传太慢，已中断。尚未开始生成，未产生扣费；请检查网络后重试。'
+
+/**
+ * A photo-like picture with landmarks: a red block in the top-left corner and a blue one in the
+ * bottom-right, over a ramp with a little noise so the file is not a few flat bytes.
+ */
+function sceneJpeg(width, height, quality = 90) {
+  const data = Buffer.alloc(width * height * 4)
+  let seed = 20261201
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff
+      const noise = (seed >> 16) & 0x1f
+      const red = x < width / 4 && y < height / 4
+      const blue = x >= (width * 3) / 4 && y >= (height * 3) / 4
+      const base = (y * width + x) * 4
+      data[base] = red ? 235 : blue ? 20 : 60 + Math.floor((x / width) * 120) + noise
+      data[base + 1] = red || blue ? 20 : 60 + Math.floor((y / height) * 120) + noise
+      data[base + 2] = blue ? 235 : red ? 20 : 90 + noise
+      data[base + 3] = 255
+    }
+  }
+  return jpegjs.encode({ data, width, height }, quality).data
+}
+
+// The same file as a phone held sideways writes it: the pixels stay, an Exif tag says how to turn them.
+function withOrientation(jpeg, orientation) {
+  return Buffer.concat([jpeg.subarray(0, 2), exifSegment(orientation), jpeg.subarray(2)])
+}
+
+// A file that passes for a WebP by its header and says how large it is. Nothing here can decode
+// WebP, so it stands for every picture that cannot be made smaller.
+function fakeWebp(byteLength, width, height) {
+  const bytes = Buffer.alloc(byteLength, 0x61)
+  bytes.write('RIFF', 0, 'latin1')
+  bytes.writeUInt32LE(byteLength - 8, 4)
+  bytes.write('WEBPVP8X', 8, 'latin1')
+  bytes.fill(0, 16, 24)
+  bytes.writeUIntLE(width - 1, 24, 3)
+  bytes.writeUIntLE(height - 1, 27, 3)
+  return bytes
+}
+
+// The file parts of a multipart upload, in order.
+function multipartFiles(request) {
+  const boundary = Buffer.from(`--${/boundary=(.+)$/.exec(request.contentType)[1]}`)
+  const files = []
+  let start = request.body.indexOf(boundary)
+  while (start >= 0) {
+    const next = request.body.indexOf(boundary, start + boundary.length)
+    if (next < 0) break
+    const part = request.body.subarray(start + boundary.length + 2, next - 2)
+    const headEnd = part.indexOf('\r\n\r\n')
+    const match = /name="([^"]*)"; filename="([^"]*)"\r\nContent-Type: (\S+)/.exec(part.subarray(0, headEnd).toString('utf8'))
+    if (match) files.push({ field: match[1], filename: match[2], type: match[3], bytes: part.subarray(headEnd + 4) })
+    start = next
+  }
+  return files
+}
+
+function crc32(bytes) {
+  let crc = 0xffffffff
+  for (const byte of bytes) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+// A PNG iCCP chunk holding `profile`, as a screenshot from a wide-gamut display carries.
+function iccChunk(profile) {
+  const body = Buffer.concat([Buffer.from('iCCP'), Buffer.from('display\0\0', 'latin1'), zlib.deflateSync(profile)])
+  const chunk = Buffer.alloc(body.length + 8)
+  chunk.writeUInt32BE(body.length - 4, 0)
+  body.copy(chunk, 4)
+  chunk.writeUInt32BE(crc32(body), body.length + 4)
+  return chunk
+}
+
+// A JPEG APP2 segment holding `profile`, as a phone photo carries.
+function iccSegment(profile) {
+  const head = Buffer.alloc(18)
+  head[0] = 0xff
+  head[1] = 0xe2
+  head.writeUInt16BE(profile.length + 16, 2)
+  head.write('ICC_PROFILE\0', 4, 'latin1')
+  head[16] = 1
+  head[17] = 1
+  return Buffer.concat([head, profile])
+}
+
+test('MCP server makes a large photo smaller before uploading it and says so', async () => {
+  const photo = sceneJpeg(2600, 1950)
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    const imagePath = path.join(root, 'photo.jpg')
+    await writeFile(imagePath, photo)
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'make it night', images: [imagePath] } })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+    assert.match(edited.result.content.at(-1).text, /参考图已缩小后上传。/)
+    const [file] = multipartFiles(requests[0])
+    assert.deepEqual([file.field, file.filename, file.type], ['image', 'photo.jpg', 'image/jpeg'])
+    assert.ok(file.bytes.length < photo.length, `${file.bytes.length} < ${photo.length}`)
+    const sent = jpegjs.decode(file.bytes, { useTArray: true })
+    assert.deepEqual([sent.width, sent.height], [2048, 1536])
+    // Still the same picture the right way round, not a crop and not garbage.
+    assert.ok(channelMean(sent, 0, 0, 0, 0.2, 0.2) > 200, 'red block stays top-left')
+    assert.ok(channelMean(sent, 2, 0.8, 0.8, 1, 1) > 200, 'blue block stays bottom-right')
+    assert.ok(channelMean(sent, 0, 0.8, 0.8, 1, 1) < 60)
+    // The size the AI left out still follows the picture the customer gave, not the smaller copy.
+    assert.equal(multipartField(requests[0], 'size'), '2048x1536')
+  })
+})
+
+test('MCP server turns a phone photo upright when it makes it smaller', async () => {
+  // Re-encoding drops the Exif tag that told viewers to turn the picture; the pixels have to be turned instead.
+  const sideways = withOrientation(sceneJpeg(2600, 1950), 6)
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    const imagePath = path.join(root, 'phone.jpg')
+    await writeFile(imagePath, sideways)
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [imagePath] } })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+    const [file] = multipartFiles(requests[0])
+    const sent = jpegjs.decode(file.bytes, { useTArray: true })
+    assert.deepEqual([sent.width, sent.height], [1536, 2048])
+    // Orientation 6 means "turn a quarter clockwise to view": the stored top-left ends up top-right.
+    assert.ok(channelMean(sent, 0, 0.8, 0, 1, 0.2) > 200, 'red block is top-right once upright')
+    assert.ok(channelMean(sent, 2, 0, 0.8, 0.2, 1) > 200, 'blue block is bottom-left once upright')
+    assert.equal(multipartField(requests[0], 'size'), '1536x2048')
+  })
+})
+
+test('MCP server keeps a transparent picture a PNG and transparent, and turns a heavy opaque PNG into a JPEG', async () => {
+  const sticker = rampPng(2600, 1300, { transparent: true })
+  const heavy = rampPng(1500, 1500)
+  assert.ok(heavy.length > 4 * 1024 * 1024, `the opaque fixture has to be over 4MB, got ${heavy.length}`)
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    await writeFile(path.join(root, 'sticker.png'), sticker)
+    await writeFile(path.join(root, 'heavy.png'), heavy)
+    const edited = await call('tools/call', {
+      name: 'generate_image',
+      arguments: { prompt: 'x', images: [path.join(root, 'sticker.png'), path.join(root, 'heavy.png')] },
+    })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+    const [first, second] = multipartFiles(requests[0])
+    assert.deepEqual([first.filename, first.type], ['sticker.png', 'image/png'])
+    assert.ok(first.bytes.length < sticker.length)
+    const small = PNG.sync.read(first.bytes)
+    assert.deepEqual([small.width, small.height], [2048, 1024])
+    assert.equal(small.data[3], 0, 'the corner is still fully transparent')
+    assert.equal(small.data[(512 * 2048 + 1024) * 4 + 3], 255, 'the middle is still opaque')
+    // Already within 2048, so only the format changes; the name follows the new format.
+    assert.deepEqual([second.filename, second.type], ['heavy.jpg', 'image/jpeg'])
+    assert.ok(second.bytes.length < 4 * 1024 * 1024)
+    const converted = jpegjs.decode(second.bytes, { useTArray: true })
+    assert.deepEqual([converted.width, converted.height], [1500, 1500])
+  })
+})
+
+test('MCP server keeps a reference picture up to 4096 when the output is 4K', async () => {
+  const wide = sceneJpeg(4200, 600)
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    const imagePath = path.join(root, 'wide.jpg')
+    await writeFile(imagePath, wide)
+    await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [imagePath] } })
+    await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [imagePath], size: '4K' } })
+    await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [imagePath], size: '3840x1280' } })
+    const sent = requests.map((request) => jpegjs.decode(multipartFiles(request)[0].bytes, { useTArray: true }))
+    assert.deepEqual(sent.map((image) => [image.width, image.height]), [[2048, 293], [4096, 585], [4096, 585]])
+  })
+})
+
+test('MCP server uploads a picture as it is when there is nothing to gain', async () => {
+  const small = sceneJpeg(800, 600)
+  // Already saved so hard that a smaller copy at a sensible quality would be the larger file.
+  const crushed = sceneJpeg(2600, 1950, 3)
+  const webp = fakeWebp(1024 * 1024, 3000, 2000)
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    for (const [name, bytes] of [['small.jpg', small], ['crushed.jpg', crushed], ['photo.webp', webp]]) {
+      await writeFile(path.join(root, name), bytes)
+      const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, name)] } })
+      assert.equal(edited.result.isError, undefined, name)
+      assert.doesNotMatch(edited.result.content.at(-1).text, /参考图已缩小/, name)
+      assert.ok(multipartFiles(requests.at(-1))[0].bytes.equals(bytes), name)
+    }
+  })
+  // The switch for acceptance and troubleshooting: nothing is made smaller, the limits still apply.
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    const photo = sceneJpeg(2600, 1950)
+    await writeFile(path.join(root, 'photo.jpg'), photo)
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, 'photo.jpg')] } })
+    assert.equal(edited.result.isError, undefined)
+    assert.ok(multipartFiles(requests[0])[0].bytes.equals(photo))
+  }, { env: () => ({ XINGMANG_IMAGE_KEEP_REFERENCE_SIZE: '1' }) })
+})
+
+// What the three upstream limits say when a picture cannot be made smaller. Both the MCP server and the
+// generate script run this table.
+const megabyte = 1024 * 1024
+const uploadLimitCases = [
+  {
+    name: 'more pixels than the upstream takes',
+    files: [['huge.jpg', () => jpegHeader(9000, 9000)]],
+    said: '参考图「huge.jpg」为 9000x9000（约 8100 万像素），超过单张 6000 万像素的上限 2100 万像素，且无法自动缩小。尚未开始生成，未产生扣费。请将图片缩小后重试。',
+  },
+  {
+    name: 'one file over 20MB',
+    files: [['big.webp', () => fakeWebp(21 * megabyte, 3000, 2000)]],
+    said: '参考图「big.webp」为 21.0MB，超过单张 20MB 的上限 1.0MB，且无法自动缩小。尚未开始生成，未产生扣费。请将图片缩小或另存为 JPEG 后重试。',
+  },
+  {
+    name: 'together over 45MB',
+    files: ['a.webp', 'b.webp', 'c.webp'].map((name) => [name, () => fakeWebp(16 * megabyte, 3000, 2000)]),
+    said: '3 张参考图合计 48.0MB，超过合计 45MB 的上限 3.0MB。尚未开始生成，未产生扣费。请减少参考图的张数，或将图片缩小后重试。',
+  },
+]
+
+test('MCP server refuses a picture it cannot shrink that breaks an upstream limit, before sending anything', async () => {
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    for (const item of uploadLimitCases) {
+      const images = []
+      for (const [name, make] of item.files) {
+        await writeFile(path.join(root, name), make())
+        images.push(path.join(root, name))
+      }
+      const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images } })
+      assert.equal(refused.result.isError, true, item.name)
+      assert.equal(refused.result.content[0].text, item.said, item.name)
+    }
+    // Past 64MB the file is not even read.
+    await writeFile(path.join(root, 'film.webp'), fakeWebp(65 * megabyte, 3000, 2000))
+    const unread = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, 'film.webp')] } })
+    assert.equal(unread.result.content[0].text, '原图「film.webp」超过 64MB，无法读取。尚未开始生成，未产生扣费；请将图片缩小后重试。')
+    assert.equal(requests.length, 0)
+  })
+})
+
+test('MCP server gives up on an upload that is still going after the limit, and only on that', async () => {
+  // Two files the relay never reads: far more than the sockets between them can hold.
+  await withServer({ codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }, ok, async ({ call, requests, root }) => {
+    const images = []
+    for (const name of ['a.webp', 'b.webp']) {
+      await writeFile(path.join(root, name), fakeWebp(19 * megabyte, 3000, 2000))
+      images.push(path.join(root, name))
+    }
+    const stalled = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images } })
+    assert.equal(stalled.result.isError, true)
+    assert.equal(stalled.result.content[0].text, UPLOAD_STALLED)
+    // The other key and the other models would have to upload the same files again.
+    assert.equal(requests.length, 1)
+  }, { stall: true, uploadLimitMs: 400 })
+
+  // The limit is on the upload alone. A picture that went up at once and takes far longer than the
+  // limit to come back (drawing takes a minute or two) is not touched.
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, root }) => {
+    await writeFile(path.join(root, 'photo.webp'), fakeWebp(3 * megabyte, 3000, 2000))
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, 'photo.webp')] } })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+  }, { replyDelayMs: 1500, uploadLimitMs: 300 })
+})
+
+test('MCP server still edits from a folder that lost the reference picture helper', async () => {
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    const photo = sceneJpeg(2600, 1950)
+    await writeFile(path.join(root, 'photo.jpg'), photo)
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, 'photo.jpg')] } })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+    assert.ok(multipartFiles(requests[0])[0].bytes.equals(photo), 'uploaded as it is, the way it was before')
+    await writeFile(path.join(root, 'big.webp'), fakeWebp(21 * megabyte, 3000, 2000))
+    const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, 'big.webp')] } })
+    assert.equal(refused.result.content[0].text, '原图太大（超过 20MB）：big.webp')
+    assert.equal(requests.length, 1)
+  }, { withoutHelpers: true })
+})
+
+test('generate script makes reference pictures smaller, says so, and applies the same limits', async () => {
+  const photo = withOrientation(sceneJpeg(2600, 1950), 6)
+  const edited = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'phone.jpg'), photo)
+    return ['--image', path.join(root, 'phone.jpg')]
+  })
+  assert.equal(edited.code, 0, edited.stderr)
+  assert.match(edited.stderr, /^参考图已缩小后上传。$/m)
+  const [file] = multipartFiles(edited.requests[0])
+  assert.deepEqual([file.filename, file.type], ['phone.jpg', 'image/jpeg'])
+  assert.ok(file.bytes.length < photo.length)
+  const sent = jpegjs.decode(file.bytes, { useTArray: true })
+  assert.deepEqual([sent.width, sent.height], [1536, 2048])
+  assert.ok(channelMean(sent, 0, 0.8, 0, 1, 0.2) > 200, 'red block is top-right once upright')
+  assert.equal(multipartField(edited.requests[0], 'size'), '1536x2048')
+
+  const fourK = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'wide.jpg'), sceneJpeg(4200, 600))
+    return ['--image', path.join(root, 'wide.jpg'), '--size', '4K']
+  })
+  assert.equal(fourK.code, 0, fourK.stderr)
+  const kept = jpegjs.decode(multipartFiles(fourK.requests[0])[0].bytes, { useTArray: true })
+  assert.deepEqual([kept.width, kept.height], [4096, 585])
+
+  for (const item of uploadLimitCases) {
+    const refused = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+      const args = []
+      for (const [name, make] of item.files) {
+        await writeFile(path.join(root, name), make())
+        args.push('--image', path.join(root, name))
+      }
+      return args
+    })
+    assert.equal(refused.code, 1, item.name)
+    assert.equal(refused.stderr.trim(), item.said, item.name)
+    assert.equal(refused.requests.length, 0, item.name)
+  }
+
+  const asIs = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'phone.jpg'), photo)
+    return ['--image', path.join(root, 'phone.jpg')]
+  }, { env: { XINGMANG_IMAGE_KEEP_REFERENCE_SIZE: '1' } })
+  assert.equal(asIs.code, 0, asIs.stderr)
+  assert.doesNotMatch(asIs.stderr, /参考图已缩小/)
+  assert.ok(multipartFiles(asIs.requests[0])[0].bytes.equals(photo))
+})
+
+test('generate script gives up on an upload that is still going after the limit, and only on that', async () => {
+  const stalled = await runGenerate({ codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }, ok, async (root) => {
+    const args = []
+    for (const name of ['a.webp', 'b.webp']) {
+      await writeFile(path.join(root, name), fakeWebp(19 * megabyte, 3000, 2000))
+      args.push('--image', path.join(root, name))
+    }
+    return args
+  }, { stall: true, uploadLimitMs: 400 })
+  // Not the "no network" exit code: asking for network access and running again would not help.
+  assert.equal(stalled.code, 1)
+  assert.equal(stalled.stderr.trim(), UPLOAD_STALLED)
+  assert.equal(stalled.stdout, '')
+  assert.equal(stalled.requests.length, 1)
+
+  const slowReply = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'photo.webp'), fakeWebp(3 * megabyte, 3000, 2000))
+    return ['--image', path.join(root, 'photo.webp')]
+  }, { replyDelayMs: 1500, uploadLimitMs: 300 })
+  assert.equal(slowReply.code, 0, slowReply.stderr)
+})
+
+test('generate script still edits from a folder that lost the reference picture helper', async () => {
+  const photo = sceneJpeg(2600, 1950)
+  const edited = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'photo.jpg'), photo)
+    return ['--image', path.join(root, 'photo.jpg')]
+  }, { onlyGenerate: true })
+  assert.equal(edited.code, 0, edited.stderr)
+  assert.match(edited.stderr, /^参考图的缩小功能未能载入，按原图上传。$/m)
+  assert.ok(multipartFiles(edited.requests[0])[0].bytes.equals(photo))
+
+  const refused = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'big.webp'), fakeWebp(21 * megabyte, 3000, 2000))
+    return ['--image', path.join(root, 'big.webp')]
+  }, { onlyGenerate: true })
+  assert.equal(refused.code, 1)
+  assert.match(refused.stderr, /参考图太大（超过 20MB）：big\.webp/)
+  assert.equal(refused.requests.length, 0)
+})
+
+test('reference picture helper carries the colour profile over and agrees with both scripts on the limits', async () => {
+  const helper = await import(pathToFileURL(referenceHelperPath).href)
+  const { readImageDimensions, jpegOrientation } = await import(pathToFileURL(generatePath).href)
+  const probe = { dimensions: readImageDimensions, orientation: jpegOrientation }
+  // A phone photo or a Mac screenshot is usually Display P3. Without the profile the upstream reads the
+  // numbers as sRGB and the edit comes back washed out.
+  const profile = Buffer.alloc(600, 0x5a)
+  const photo = sceneJpeg(2600, 1950)
+  const tagged = Buffer.concat([photo.subarray(0, 2), iccSegment(profile), photo.subarray(2)])
+  const smallerPhoto = await helper.shrinkReferenceImage({ bytes: tagged, mimeType: 'image/jpeg', name: 'p.jpg' }, 2048, probe)
+  assert.equal(smallerPhoto.mimeType, 'image/jpeg')
+  assert.ok(smallerPhoto.bytes.includes(iccSegment(profile)), 'JPEG to JPEG keeps the APP2 segment')
+  assert.equal(jpegjs.decode(smallerPhoto.bytes, { useTArray: true }).width, 2048)
+
+  function tagPng(png) {
+    return Buffer.concat([png.subarray(0, 33), iccChunk(profile), png.subarray(33)])
+  }
+  const sticker = tagPng(rampPng(2600, 1300, { transparent: true }))
+  const smallerSticker = await helper.shrinkReferenceImage({ bytes: sticker, mimeType: 'image/png', name: 's.png' }, 2048, probe)
+  assert.equal(smallerSticker.mimeType, 'image/png')
+  assert.ok(smallerSticker.bytes.includes(iccChunk(profile)), 'PNG to PNG keeps the iCCP chunk')
+  assert.equal(PNG.sync.read(smallerSticker.bytes).width, 2048)
+
+  const heavy = tagPng(rampPng(1500, 1500))
+  const converted = await helper.shrinkReferenceImage({ bytes: heavy, mimeType: 'image/png', name: 'h.png' }, 2048, probe)
+  assert.deepEqual([converted.mimeType, converted.name], ['image/jpeg', 'h.jpg'])
+  assert.ok(converted.bytes.includes(iccSegment(profile)), 'PNG to JPEG rewrites the profile as an APP2 segment')
+  assert.equal(jpegjs.decode(converted.bytes, { useTArray: true }).width, 1500)
+
+  // Each script checks the two byte limits on its own before the helper is loaded; the numbers are one set.
+  const server = await readFile(serverPath, 'utf8')
+  const generate = await readFile(generatePath, 'utf8')
+  for (const source of [server, generate]) {
+    assert.ok(source.includes('const MAX_INPUT_IMAGE_BYTES = 20 * 1024 * 1024'))
+    assert.ok(source.includes('const MAX_SOURCE_IMAGE_BYTES = 64 * 1024 * 1024'))
+  }
+  assert.equal(helper.UPLOAD_MAX_IMAGE_BYTES, 20 * megabyte)
+  assert.equal(helper.SOURCE_MAX_IMAGE_BYTES, 64 * megabyte)
+  assert.equal(helper.UPLOAD_LIMIT_MS, 60_000)
+  assert.equal(helper.UPLOAD_STALLED_MESSAGE, UPLOAD_STALLED)
+  assert.equal(helper.uploadLimitProblem([{ bytes: photo, name: 'p.jpg' }, { bytes: sticker, name: 's.png' }], probe), '')
+})
+
+// Tiny 20x13 JPEGs written by Pillow (libjpeg-turbo) in the forms the test encoder above cannot make:
+// progressive, restart intervals, 4:2:2, greyscale. `rgb` is Pillow's own decode of the same file, kept
+// for the forms where two correct decoders agree to the last digit (no chroma upsampling to differ on).
+const jpegFixtures = {
+  progressive420: {
+    jpeg: '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wgARCAANABQDASIAAhEBAxEB/8QAFwAAAwEAAAAAAAAAAAAAAAAAAAUGB//EABcBAAMBAAAAAAAAAAAAAAAAAAIEBQb/2gAMAwEAAhADEAAAAZVtYOEgjTRydrf/xAAbEAACAwADAAAAAAAAAAAAAAACAwABBBETIf/aAAgBAQABBQJGRYgnHRQcPic4cKzhU6QGv//EAB8RAAEEAAcAAAAAAAAAAAAAAAIAAQMFBAYREkFRof/aAAgBAwEBPwGtzOEmHCIY9CbnvxBdntZf/8QAIBEAAQIFBQAAAAAAAAAAAAAAAQIDAAURIXEGEjFB8P/aAAgBAgEBPwF+YLaWXCqxHHVz7EOahZbVtWo1xWP/xAAcEAABAwUAAAAAAAAAAAAAAAAAAhEhASIxYaH/2gAIAQEABj8CuQQmDHRymxj/xAAdEAEBAQABBQEAAAAAAAAAAAABEQAxIWGBkbHw/9oACAEBAAE/IZ8lvc6ackPgzTfhvz77xwngYKi0vBv/2gAMAwEAAgADAAAAEKsP/8QAGBEBAQEBAQAAAAAAAAAAAAAAAREAMVH/2gAIAQMBAT8QHXLSlgbSPR68zUN//8QAGxEBAQEAAgMAAAAAAAAAAAAAAREhADFhcYH/2gAIAQIBAT8QRy2VUEDK4uZq8bxecOyI+zffP//EAB0QAQEAAwACAwAAAAAAAAAAAAERACExQVFhgZH/2gAIAQEAAT8QrOaE8IJLzvcC94MnZw2muvnIhBCRD/DLLHU4bbAuIOJWoBA+03y4IgOAp8cc/9k=',
+  },
+  progressiveRestart444: {
+    jpeg: '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wgARCAANABQDAREAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAABQYC/8QAGQEAAwADAAAAAAAAAAAAAAAAAgQGBQcI/90ABAAC/9oADAMBAAIQAxAAAAGVGgWJz//Q0GwWlee//9G0msSqhSf/xAAbEAACAwADAAAAAAAAAAAAAAACAwABBBETIf/aAAgBAQABBQJGRYgnHRT/0Bw+Jzhx/9FWcKnSA1//xAAgEQABBQAABwAAAAAAAAAAAAADAAECBBEFBiIxQWHR/9oACAEDAQE/AeVgAu1XKRtfc7+mR7Ea9qQ4+Pi//9AXEOlU7M9xf//RpWZugnlKK//EACgRAAECBQMBCQAAAAAAAAAAAAIBEQADBCExBUHRE0JRUmFicaGx4f/aAAgBAgEBPwHUtRnyi6comFu5vu7e8Sa9SkiM3fnwjdUtld4//9AqwsErN6kH4SDqC6BT1/VunavjyaP/0Z9QskRHYnxZOVS+His1WZQkgM7o+3Cx/8QAHBAAAQMFAAAAAAAAAAAAAAAAAAIRIQEiMWGh/9oACAEBAAY/ArkEJg//0MdHP//RpsY//8QAHRABAQEAAQUBAAAAAAAAAAAAAREAMSFhgZGx8P/aAAgBAQABPyGfJb3OmnJD4N//0Gm/Dfn33v/ROE8DBUWl4N//2gAMAwEAAgADAAAAEKv/0N//0U//xAAfEQACAQQCAwAAAAAAAAAAAAABEQAhMUFRYZGh0fD/2gAIAQMBAT8QSdTZrAmCBmUEQmdgbk8z/9CiR8OJPnU//9Eo9R/9z//EAB4RAQEAAgICAwAAAAAAAAAAAAERITEAUUFhcYGR/9oACAECAQE/EDtAGBDRHS15FFuJONAPtpy2HQIBX3//0ANqARbq5KDndVJ8C6WE0oSBVVHkUUSYP//Rf4I4YEAzKjJUP5AeBoBCqQrQm1Xvvn//xAAdEAEBAAMAAgMAAAAAAAAAAAABEQAhMUFRYYGR/9oACAEBAAE/EKzmhPCCS873AveDJ2cNprr5z//QiEEJEP8ADLLHU4bbAuP/0YOJWoBA+03y4IgOAp8cc//Z',
+    rgb: 'BgATJwIjCwNZFwZ2Kg2ESwCqZADoSggAcwBOcwE/fQKBkQ5+nwC5tQDnxQAdyAQO0QZI5QSE+QOm/wDCABRTFhGJARKeOQ/sPQblPhElWBk2XxJ4bAxjjR2jgBS3mA7olRgolxM6wBdYvRaI2xah7Q3f/AXp/yQBAD6nFR/ZMzQA3jYF/zIN/ycA9x0e+iUV+jAi5ScXlR4ioiZsqC55rS6X0SjJzyTuyi8D3SxA8Sxa+i5RADYQDjo5LjBW9SsT/x0u+y0W8yYh/zUC/zQK6SULmkKQkjyhlzPhrT7aukAXxkE62EBX5z5/+Dm9/jbUAGBxBmCsGVOl8S8U+Bsi+C4Y+yIb/ygW7SQQ9SUlo1HZlFcEmVIcuWNSv09zxVOZ3VC26Ubh9mgS/VsqBGjYBmDbE3Ug/SUa/yUX+DUV8CgH6i4A/y0n/yoIeHAoiGtLmnN4pmynvWnlw2/oy3IK2m017mRz/GptCnYGFno8JINj/y4d9SYe9iUP/xgX/yYj/yEe/yURg3yooXzcsXjjrXwAxnUK4HNc1oRs5Xyl9oSd/4DdAKF9Co/HHo6+9yoL8yoO/isg/yMa6CwH6CwJ/iwdjpPki5UBmI45sptlsZGEvqGl3o7v5ofh8KEi+JNFBKfyFajuD6sjIaNDNqdvSbGATqS7X6nmXqwAeLYjhKlbi6Vona6Kr6fOxKHZxLYA0ago4KxG7qxw+aiVALk0FMpTHMGJLcyUNMK2Q637S8YTYMMrbbxjebd2irSeqMTQr738pM0Htb4xzbxi3seE5by48r3N/77vANRuDtKiHcbZMr//M+UfQd5TTNVtXNiCfte7f8rGe9caidU9ltdFqNB3xtC32Naw4b3X49kf7tgj/dRUBOT9B/8SFfQdKeleL95/Sem5U+fFXt//WekAc/Q3guxwlvB+oeqRve29xtzquOcb0PUs2etl6uKa+OWZDP1WCPRsFPyEJf+6L/vYTv/wVf8VYPw3bPpme/+NhPixnPzOl/8Np/sfwP9Jzv9p2/937f/C+fja9/8F',
+  },
+  baselineRestart422: {
+    jpeg: '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAANABQDASEAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/90ABAAB/9oADAMBAAIRAxEAPwDyzQfCGmWtjsu7JWctkEbk+XAGMZ6detdXovg2C4CPDbqsL/cXkjrjoOSOOp71L4gxLzGtRqyXskmkrcqSuraJc/Lr8KfNJaSerP0zKvq2D4ewWYU1adRq7u3e6k+rt0P/0JbXwM3kqGjIIGMGQIfyFFYyziV2pVLNafx1B6aawStF90tmf0NR4h9xa/gf/9HudG8O2PkGcg8Y6D5jyAMtXX6T4dsYkiXaCJM8KuAMAfiRz0zXx2eZjUhBVnr7ql/4HPltd3d2/enL4pOyvFKx+TcGZnWvFH//0vpJdEs7WNIwoYMu7hFGPboaK/Dcdx1ictxEsKoX5NL+4vw9m/zfqfRUMbVnTjK/5/5n/9k=',
+  },
+  greyProgressive: {
+    jpeg: '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/wgALCAANABQBAREA/8QAFQABAQAAAAAAAAAAAAAAAAAABQb/2gAIAQEAAAABlVlmmFf/xAAbEAACAwADAAAAAAAAAAAAAAACAwABBBETIf/aAAgBAQABBQJGRYgnHRQcPic4cKzhU6QGv//EABwQAAEDBQAAAAAAAAAAAAAAAAACESEBIjFhof/aAAgBAQAGPwK5BCYMdHKbGP/EAB0QAQEBAAEFAQAAAAAAAAAAAAERADEhYYGRsfD/2gAIAQEAAT8hnyW9zppyQ+DNN+G/PvvHCeBgqLS8G//aAAgBAQAAABCz/8QAHRABAQADAAIDAAAAAAAAAAAAAREAITFBUWGBkf/aAAgBAQABPxCs5oTwgkvO9wL3gydnDaa6+ciEEJEP8MssdThtsC4g4lagED7TfLgiA4Cnxxz/2Q==',
+    rgb: 'AAAAERERDw8PGBgYIyMjJycnMzMzGhoaJycnKioqNTU1QkJCQkJCT09PPT09QEBASkpKVlZWX19fX19fFRUVICAgHR0dNTU1MDAwISEhLy8vNTU1MzMzTk5OR0dHUFBQPz8/Pz8/UVFRVVVVYWFhaGhoaWlpYmJiNjY2MTExLS0tY2Njbm5uY2NjXl5eY2Nja2trXl5eQkJCU1NTW1tbYGBgbW1tbm5uWFhYY2NjbGxsb29vHh4eLS0tNDQ0ZWVlZWVlaGhoY2NjbGxsbW1tXV1dZWVlYWFhZWVlcXFxYGBgaGhocHBweHh4gYGBhISEQ0NDTk5OS0tLZmZmXl5eaGhoYmJiaWlpXl5eY2NjeXl5YGBgYWFhe3t7dXV1fX19hoaGiIiIiYmJhoaGV1dXU1NTTk5OZGRkZWVlbGxsYGBgYWFhbGxsZmZmampqcHBwf39/hISEkJCQlpaWgYGBh4eHj4+PlpaWSUlJVVVVY2Nja2trY2NjYWFhYGBgampqY2NjZmZmg4ODkpKSlZWVfHx8gYGBkZGRmpqaoKCgqampsrKyampqbm5ucnJyZGRkY2NjaWlpZmZmYGBgYGBgaWlpm5ubgYGBh4eHnJycmZmZqqqqsbGxrq6uqqqqqKiof39/hISEbW1tcXFxf39/jIyMjY2NmpqagYGBk5OTlZWVlpaWpaWlrq6usrKypaWlpqamsLCwubm5vr6+cnJyhoaGiYmJlpaWlpaWlpaWjY2NlJSUmpqanZ2dpaWlvb29wMDAqqqqq6urt7e3xsbGyMjIz8/P2NjYh4eHkpKSlpaWn5+fmZmZn5+foKCgqampubm5s7Ozpqamra2ts7Ozurq6ysrK0tLSy8vLx8fHysrK0tLSpKSknJycmZmZoKCgn5+ftLS0t7e3vb29oqKiuLi4vr6+yMjIysrK2dnZ19fXwsLC09PT1tbW3Nzc4uLioqKinp6eqampuLi4urq6ycnJurq6t7e3v7+/y8vLzc3N2traxcXFycnJ2dnZ4+Pj6urq9fX19fX16Ojo',
+  },
+  baseline444: {
+    jpeg: '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAANABQDAREAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyzQfCGmWtjsu7JWctkEbk+XAGMZ6detZ8S8R4/C1Vh8LU5abinZQUU7pp/EudxfVSdm76WsfoPhbgMDnWVTxeIhzTU3G/M9lGL6NLqdXovg2C4CPDbqsL/cXkjrjoOSOOp71rgs+nUwdOnimnzd9n7z3p01zSj7ukpNJSv8/Xx2YU8uzSph6Wijbr3inu35nW2vgZvJUNGQQMYMgQ/kKxqZxUT5Kk3FxSVnVjSe19YRVk9d7ttW9F9VheIf3as/wudpo3h2x8gzkHjHQfMeQBlq8utmNV4Gpj5X0a2bU5Jyileo+Z3iusVG6umraL/PjJ8zrcyj/X3HX6T4dsYkiXaCJM8KuAMAfiRz0zXx+PzGeCpUqTScaqlpH3YqyS1teUovmu4uVn91v1nJczrSd+x1S6JZ2saRhQwZd3CKMe3Q14OccVYjIqsKCipKUebRQSV21ZXhJ2Vt22+/c/ScFj6tWlf/M//9k=',
+    rgb: 'BgATJwIjCwNZFwZ2Kg2ESwCqZADoSggAcwBOcwE/fQKBkQ5+nwC5tQDnxQAdyAQO0QZI5QSE+QOm/wDCABRTFhGJARKeOQ/sPQblPhElWBk2XxJ4bAxjjR2jgBS3mA7olRgolxM6wBdYvRaI2xah7Q3f/AXp/yQBAD6nFR/ZMzQA3jYF/zIN/ycA9x0e+iUV+jAi5ScXlR4ioiZsqC55rS6X0SjJzyTuyi8D3SxA8Sxa+i5RADYQDjo5LjBW9SsT/x0u+y0W8yYh/zUC/zQK6SULmkKQkjyhlzPhrT7aukAXxkE62EBX5z5/+Dm9/jbUAGBxBmCsGVOl8S8U+Bsi+C4Y+yIb/ygW7SQQ9SUlo1HZlFcEmVIcuWNSv09zxVOZ3VC26Ubh9mgS/VsqBGjYBmDbE3Ug/SUa/yUX+DUV8CgH6i4A/y0n/yoIeHAoiGtLmnN4pmynvWnlw2/oy3IK2m017mRz/GptCnYGFno8JINj/y4d9SYe9iUP/xgX/yYj/yEe/yURg3yooXzcsXjjrXwAxnUK4HNc1oRs5Xyl9oSd/4DdAKF9Co/HHo6+9yoL8yoO/isg/yMa6CwH6CwJ/iwdjpPki5UBmI45sptlsZGEvqGl3o7v5ofh8KEi+JNFBKfyFajuD6sjIaNDNqdvSbGATqS7X6nmXqwAeLYjhKlbi6Vona6Kr6fOxKHZxLYA0ago4KxG7qxw+aiVALk0FMpTHMGJLcyUNMK2Q637S8YTYMMrbbxjebd2irSeqMTQr738pM0Htb4xzbxi3seE5by48r3N/77vANRuDtKiHcbZMr//M+UfQd5TTNVtXNiCfte7f8rGe9caidU9ltdFqNB3xtC32Naw4b3X49kf7tgj/dRUBOT9B/8SFfQdKeleL95/Sem5U+fFXt//WekAc/Q3guxwlvB+oeqRve29xtzquOcb0PUs2etl6uKa+OWZDP1WCPRsFPyEJf+6L/vYTv/wVf8VYPw3bPpme/+NhPixnPzOl/8Np/sfwP9Jzv9p2/937f/C+fja9/8F',
+  },
+}
+
+function decodeToRgb(decodeJpegRows, bytes) {
+  let width = 0
+  let height = 0
+  let rgb = null
+  let rows = 0
+  decodeJpegRows(bytes, (header) => {
+    width = header.width
+    height = header.height
+    rgb = Buffer.alloc(width * height * 3)
+  }, (y, row) => {
+    assert.equal(y, rows, 'rows arrive top to bottom, one each')
+    rgb.set(row, y * width * 3)
+    rows += 1
+  })
+  assert.equal(rows, height)
+  return { width, height, rgb }
+}
+
+function largestDifference(left, right) {
+  let largest = 0
+  for (let index = 0; index < left.length; index += 1) largest = Math.max(largest, Math.abs(left[index] - right[index]))
+  return largest
+}
+
+test('bundled JPEG decoder reads baseline, progressive, restart-interval, subsampled and greyscale files', async () => {
+  const { decodeJpegRows } = await import(pathToFileURL(jpegDecoderPath).href)
+  for (const [name, fixture] of Object.entries(jpegFixtures)) {
+    const bytes = Buffer.from(fixture.jpeg, 'base64')
+    const decoded = decodeToRgb(decodeJpegRows, bytes)
+    assert.deepEqual([decoded.width, decoded.height], [20, 13], name)
+    if (fixture.rgb) {
+      assert.ok(largestDifference(decoded.rgb, Buffer.from(fixture.rgb, 'base64')) <= 1, `${name} against Pillow`)
+    } else {
+      // Subsampled chroma: Pillow smooths it, this decoder and Playwright's repeat it, so compare with the latter.
+      const reference = jpegjs.decode(bytes, { useTArray: true, formatAsRGBA: false })
+      assert.ok(largestDifference(decoded.rgb, reference.data) <= 4, `${name} against the reference decoder`)
+    }
+  }
+  // A full-size picture from the other encoder, every colour block where it was put.
+  const photo = decodeToRgb(decodeJpegRows, sceneJpeg(403, 301))
+  const reference = jpegjs.decode(sceneJpeg(403, 301), { useTArray: true, formatAsRGBA: false })
+  assert.deepEqual([photo.width, photo.height], [403, 301])
+  assert.ok(largestDifference(photo.rgb, reference.data) <= 4)
+})
+
+test('bundled JPEG decoder refuses what it cannot read instead of guessing', async () => {
+  const { decodeJpegRows, JpegDecodeError } = await import(pathToFileURL(jpegDecoderPath).href)
+  function ignore() {}
+  assert.throws(() => decodeJpegRows(pngBytes, ignore, ignore), JpegDecodeError)
+  assert.throws(() => decodeJpegRows(Buffer.alloc(0), ignore, ignore), JpegDecodeError)
+  // A frame header alone, as the header-only fixtures above: there is no picture to decode.
+  assert.throws(() => decodeJpegRows(jpegHeader(9000, 9000), ignore, ignore), JpegDecodeError)
+  const whole = Buffer.from(jpegFixtures.baseline444.jpeg, 'base64')
+  // Four-channel (CMYK) frames are left alone: guessing the ink colours would upload a different picture.
+  const frame = whole.indexOf(Buffer.from([0xff, 0xc0]))
+  const cmyk = Buffer.from(whole)
+  cmyk[frame + 9] = 4
+  assert.throws(() => decodeJpegRows(cmyk, ignore, ignore), JpegDecodeError)
+})
+
+test('bundled JPEG decoder ends in a picture or a refusal for random damage', async () => {
+  // The files come from the customer's disk and are read before anything is uploaded. Whatever is in
+  // them, the decoder may only finish or refuse: any other error, or a loop, would stop the edit.
+  const { decodeJpegRows, JpegDecodeError } = await import(pathToFileURL(jpegDecoderPath).href)
+  const fc = require('fast-check')
+  const originals = Object.values(jpegFixtures).map((fixture) => Buffer.from(fixture.jpeg, 'base64'))
+  function ignore() {}
+  fc.assert(fc.property(
+    fc.constantFrom(...originals),
+    fc.array(fc.tuple(fc.nat(), fc.integer({ min: 0, max: 255 })), { maxLength: 8 }),
+    fc.nat(),
+    fc.boolean(),
+    (original, edits, cut, truncate) => {
+      let bytes = Buffer.from(original)
+      for (const [at, value] of edits) bytes[at % bytes.length] = value
+      if (truncate) bytes = bytes.subarray(0, cut % bytes.length)
+      try {
+        decodeJpegRows(bytes, ignore, ignore)
+      } catch (error) {
+        return error instanceof JpegDecodeError
+      }
+      return true
+    },
+  ), { numRuns: 2000 })
 })
