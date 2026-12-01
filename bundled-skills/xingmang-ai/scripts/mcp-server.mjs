@@ -150,6 +150,56 @@ function unexplainedFailureMessage(model, family, editing) {
   return `${model} 这次没能${action}，图片服务没说原因。${next}`
 }
 
+// 图片服务报错时给 AI 和客户的那句话（优化需求 D4）。以前把上游的话原样交出去，客户看到过整段写给 AI 的英文、
+// `No available compatible accounts` 这样的内部说法。型号用不了、内容审核不通过各有固定说法；中文原话保留（去掉
+// 末尾的请求编号）；没有中文的不交给 AI 转述，按是哪一类换成固定的一句。与生图技能脚本一致，测试钉住。
+const MODERATION_PATTERN = /moderation|content[_ ]policy|content[_ ]filter|safety system|safety_violations|sensitive_words|审核|违规|敏感词|安全策略/i
+const HAS_CHINESE_PATTERN = /[\u4e00-\u9fff]/
+const REQUEST_ID_SUFFIX_PATTERN = /\s*[（(]\s*request id[:：][^)）]*[)）]\s*$/i
+const ALREADY_ADVISES_PATTERN = /修改|调整|更换|换一/
+const PROMPT_TOO_LONG_PATTERN = /prompt.{0,40}too long|too long.{0,40}prompt|maximum.{0,20}(?:length|characters)/i
+const TIMEOUT_MESSAGE = '已等待 5 分钟仍未完成。本次可能已扣费，请先在管理工具的用量记录中确认，再决定是否重新生成。'
+
+function isModerationRefusal(code, message) {
+  return MODERATION_PATTERN.test(`${code} ${typeof message === 'string' ? message : ''}`)
+}
+
+function describeUpstreamFailure(status, code, message, model, family) {
+  const said = redactUpstream(message).replace(REQUEST_ID_SUFFIX_PATTERN, '').trim()
+  const chinese = HAS_CHINESE_PATTERN.test(said)
+  if (isModelUnavailable(status, code, message)) {
+    return family === 'openai' ? `${model} 目前无法使用，请稍后再试。` : `${model} 目前无法使用，可以换回默认的 GPT 图片模型再试一次。`
+  }
+  if (isModerationRefusal(code, message)) {
+    if (!chinese) return '内容审核未通过，可修改描述后重试。'
+    // 原话已经说了怎么办的，不再补一句。
+    return ALREADY_ADVISES_PATTERN.test(said) ? said : `${said.replace(/[。.！!\s]+$/, '')}。可修改描述后重试。`
+  }
+  if (chinese) return said
+  if (PROMPT_TOO_LONG_PATTERN.test(said)) return '描述过长，请缩短后重试。'
+  if (status === 429) return '请求过于频繁，请稍后再试。'
+  if (status === 401 || status === 403) return '当前账号的密钥未被接受，请打开管理工具重新登录当前账号后重试。'
+  // 4xx 是这次请求本身没被接受，原样再发一次结果一样。
+  if (status >= 400 && status < 500) return '图片服务未接受本次请求，图片未生成。请调整描述或参数后重试。'
+  return '本次未能生成图片，可以再试一次。'
+}
+
+// 换过别的型号也都用不了时，说清原来要用的是哪个、换过哪些，不只报最后试的那一个。与生图技能脚本一致，测试钉住。
+function allModelsUnavailableMessage(requested, tried) {
+  const others = tried.filter((model) => model !== requested)
+  return `${requested} 目前无法使用，改用 ${others.join('、')} 后仍未成功。请稍后再试。`
+}
+
+// Nano Banana 没出图时：它自己说了话就照转（那是模型回给用户的话，不是报错）；只给了一个结束原因的，
+// 审核类的说审核没过，别的不把 SAFETY、OTHER 这样的代号交给客户。与生图技能脚本一致，测试钉住。
+const GEMINI_BLOCKED_REASON_PATTERN = /SAFETY|PROHIBITED|BLOCKLIST|RECITATION|SPII/i
+
+function geminiNoImageMessage(said, reason) {
+  if (said) return redactUpstream(`图片服务没有返回图片：${said}`)
+  if (GEMINI_BLOCKED_REASON_PATTERN.test(typeof reason === 'string' ? reason : '')) return '内容审核未通过，可修改描述后重试。'
+  return '图片服务没有返回图片，可以再试一次。'
+}
+
 function relayErrorCode(payload) {
   const code = payload?.error?.code ?? payload?.code
   return typeof code === 'string' ? code : ''
@@ -604,7 +654,7 @@ function encodedImage(payload, family) {
     }
     const said = (Array.isArray(parts) ? parts : []).map((part) => part?.text).filter((text) => typeof text === 'string').join(' ')
     const reason = payload?.promptFeedback?.blockReason || payload?.candidates?.[0]?.finishReason
-    throw new ImageError(redactUpstream(`图片服务没有返回图片${said ? `：${said}` : reason ? `（${reason}）` : ''}`))
+    throw new ImageError(geminiNoImageMessage(said, reason))
   }
   return payload?.data?.[0]?.b64_json
 }
@@ -637,7 +687,8 @@ async function requestImage(origin, apiKey, input, images, helper = null) {
     if (error instanceof ImageError) throw error
     // 传不完同样不换 Key、不换型号：换了还得从头再传一遍。
     if (upload?.stalled()) throw new ImageError(helper.UPLOAD_STALLED_MESSAGE)
-    if (error?.name === 'AbortError') throw new ImageError('画图超时（300 秒），可以把画质调低再试')
+    // 超时不换 Key、不换型号，也不叫 AI 调参数再试：图可能已经画好并扣费了。
+    if (error?.name === 'AbortError') throw new ImageError(TIMEOUT_MESSAGE)
     // 连不上不换 Key 也不换型号：换了一样连不上。
     throw new ImageError('连不上图片服务，请检查网络后再试')
   } finally {
@@ -663,7 +714,13 @@ async function requestImage(origin, apiKey, input, images, helper = null) {
       process.stderr.write(`画图失败，图片服务回了 HTTP ${response.status}：${said}\n`)
       throw new ImageError(unexplainedFailureMessage(input.model, input.family, images.length > 0), switchKey, modelUnavailable)
     }
-    throw new ImageError(redactUpstream(message), switchKey, modelUnavailable)
+    const described = describeUpstreamFailure(response.status, code, message, input.model, input.family)
+    // 换过说法的，原话只进日志。
+    if (described !== redactUpstream(message)) {
+      process.stderr.write(`画图失败，图片服务回了 HTTP ${response.status}：${redactUpstream(message)}\n`)
+    }
+    // 内容审核不通过，换 Key 结果一样，还多发一次请求。
+    throw new ImageError(described, switchKey && !isModerationRefusal(code, message), modelUnavailable)
   }
   const encoded = encodedImage(payload, input.family)
   if (typeof encoded !== 'string' || !encoded || encoded.length > MAX_RESPONSE_BYTES
@@ -970,7 +1027,9 @@ async function generateImage(argumentsValue) {
   const problem = helper ? helper.uploadLimitProblem(images, readImageDimensions) : ''
   if (problem) throw new ImageError(problem)
   let lastError = null
+  const tried = []
   for (const model of models) {
+    tried.push(model)
     for (let index = 0; index < keys.length; index += 1) {
       try {
         const image = await requestImage(config.origin, keys[index].value, { ...input, model, family, resolved }, images, helper)
@@ -985,6 +1044,9 @@ async function generateImage(argumentsValue) {
       }
     }
     if (!(lastError instanceof ImageError) || !lastError.modelUnavailable) break
+  }
+  if (lastError instanceof ImageError && lastError.modelUnavailable && tried.length > 1) {
+    throw new ImageError(allModelsUnavailableMessage(requested, tried))
   }
   throw lastError ?? new ImageError('画图失败')
 }
