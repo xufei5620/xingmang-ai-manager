@@ -33,27 +33,22 @@ jobs:
           grep -rho '"version": *"[^"]*"' out/package.json || true
           ls out/node_modules/@openai 2>/dev/null || true
 
-      - name: Dump query client online handling
+      - name: Dump Chinese strings for permission controls
         run: |
           set -eu
           cd /tmp/probe
+          ls out/webview/assets/locales | head -50
           cat > dump.py <<'PY'
           import os, re, glob
-          files = [g for g in glob.glob('out/webview/assets/**/*.js', recursive=True)]
-          def show(pat, before=500, after=900, limit=8):
-              n = 0
-              for g in files:
-                  b = open(g, encoding='utf-8', errors='replace').read()
-                  for m in re.finditer(pat, b):
-                      s = max(0, m.start() - before); e = min(len(b), m.end() + after)
-                      print('---', g, pat, m.start())
-                      print(b[s:e].replace('\n', ' '))
-                      n += 1
-                      if n >= limit:
-                          return
-          show(r'networkMode', before=400, after=400, limit=12)
-          show(r'setOnline\(', before=900, after=600, limit=6)
-          show(r'new [A-Za-z_$][\w$]*\(\{defaultOptions:', before=200, after=1200, limit=4)
-          show(r'navigator\.onLine', before=600, after=600, limit=6)
+          cands = [g for g in glob.glob('out/webview/assets/locales/**/*', recursive=True) if os.path.isfile(g) and ('zh' in os.path.basename(g).lower() or 'zh' in g.lower())]
+          print('zh files:', cands[:20])
+          for g in cands[:6]:
+              b = open(g, encoding='utf-8', errors='replace').read()
+              for pat in [r'fullAccess', r'full-access', r'FullAccess', r'configuration\.control\.managed', r'configuration\.sandbox\.', r'configuration\.network\.', r'agentMode', r'permissionMode', r'composer\.permission']:
+                  for i, m in enumerate(re.finditer(pat, b)):
+                      if i >= 6:
+                          break
+                      s = max(0, m.start() - 80); e = min(len(b), m.end() + 220)
+                      print('---', os.path.basename(g), pat, b[s:e].replace('\n', ' '))
           PY
-          python3 -I dump.py | head -c 500000
+          python3 -I dump.py | head -c 200000
