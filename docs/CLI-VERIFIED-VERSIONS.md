@@ -387,7 +387,7 @@ Key 走的型号菜单）不用抬。
 - 2026-11-17 抬到 Claude Code 2.1.326、Codex 0.169.0：`cli-relay-probe` 在 `solov` 上两家都通过（Claude 用 `XINGMANG_CLI_PATROL_KEY_CLAUDE`），`verifiedSites` 照旧是 `['solov']`；`solov-api` 照旧不测。
 - 2026-11-23 抬到 Claude Code 2.1.330、Codex 0.171.0、Grok 1.0.92：`cli-relay-probe` 在 `solov` 上 Claude、Codex 都通过，这两条的 `verifiedSites` 是 `['solov']`；Grok 不在探测范围里，照旧空数组；`solov-api` 照旧不测。同一次的「中转收不收结构化输出」报了「没测出」：2.1.326 之后的版本调试日志不再写钩子回答的原文（2.1.330 上核过，只写「Hooks: Prompt hook condition was met」这类判定），探测脚本认的那一行没了，这次 PR 一起让它也认判定那几行。
 - 2026-11-30 抬到 Claude Code 2.1.332、Codex 0.172.0：`cli-relay-probe` 在 `solov` 上两家都通过，「中转收不收结构化输出」报「收」，这两条的 `verifiedSites` 是 `['solov']`；Grok 这周没动；`solov-api` 照旧不测。
-- 2026-12-01 合并前 Claude Code 出了 2.1.333，npm `latest` 不再是 2.1.332，同一次改钉 2.1.333（Codex 0.172.0 仍是 `latest`，不动）：Claude 那条的 `verifiedSites` 先清空，等这次的 `cli-relay-probe` 在 `solov` 上跑过再填回。
+- 2026-12-01 合并前 Claude Code 出了 2.1.333，npm `latest` 不再是 2.1.332，同一次改钉 2.1.333（Codex 0.172.0 仍是 `latest`，不动）：`cli-relay-probe` 在 `solov` 上 Claude Code 2.1.333、Codex 0.172.0 都通过，「中转收不收结构化输出」报「收」，两条的 `verifiedSites` 是 `['solov']`；`solov-api` 照旧不测。
 - Claude Code 第一次用共用那把 Key（GPT 分组），中转答「分组 GPT 下模型 claude-opus-5-5 无可用渠道」；换成 Claude 分组的 `XINGMANG_CLI_PATROL_KEY_CLAUDE` 后通过。
 - `solov-api` 上两家都是 401（Codex 看到的是 `INVALID_API_KEY`）。那是历史账号站 `api.solov.cc`，星芒账号签的 Key 在那边本来就认不了。yoyo 同日定「历史站不测」：探测跳过它（`scripts/probe-cli-relay.cjs` 的 `UNPROBED_SITES`），summary 里写明「未在中转实测」。
 - Grok 不在探测范围里。
@@ -747,6 +747,7 @@ tmux 里开交互模式（`timeout` 要加 `--foreground`，不然 CLI 读不到
 `--model haiku` 仍发 `claude-haiku-5-5`；`claude-fable-5-1` 原样发出；`/context` 是 `23.1k / 1m`；主型号回 503 时换到备用的 Sonnet 5.5。
 tmux 里开交互模式，空 HOME 走完选配色、安全须知、信任文件夹、主界面、答一句，五屏两版逐字相同，只差答完后随机的那个结束语
 （2.1.333 把转圈旁边的词挪进了一个自带插件，词表照旧随机）。
+中转实测：2026-12-01 `cli-relay-probe` 在 `solov` 上真跑 2.1.333 通过，结构化输出也收；`solov-api` 照 11-09 的决定不测。
 
 顺带看到的（不是这一版带来的）：`claude plugin list --json` 在空 HOME 下 2.1.332 就列出 4 个 `@builtin` 的自带插件（`scope` 是
 `user`），2.1.333 多一个 `cc-plugin-verbs@builtin`，并给每条加了 `displayName`、`summary`、`category`、`defaultEnabled`。
