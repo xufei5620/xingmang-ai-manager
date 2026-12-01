@@ -371,6 +371,17 @@ export interface CanvasAssetFacets {
 
 export type CanvasPromptPresetDto = CanvasPromptPreset
 
+/**
+ * 「重新下载」交回画布的结果。画布不认主进程的原话，只看 outcome：
+ * recovered 是这次补回了图，busy 是这次运行或同一节点还在跑、等它结束再点，
+ * failed 是没补回；retryable 为 false 时链接已经没了（或图已暂存、换了账号），按钮不再给。
+ * message 是给客户看的原话，画布照着上屏。
+ */
+export type CanvasImageDownloadRetryResult =
+  | { outcome: 'recovered' }
+  | { outcome: 'busy'; message: string }
+  | { outcome: 'failed'; message: string; retryable: boolean }
+
 export interface CanvasStartRunInput {
   graph: CanvasRunGraph
   scope: CanvasRunScope

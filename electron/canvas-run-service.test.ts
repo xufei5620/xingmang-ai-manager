@@ -2,6 +2,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { aiImageDownloadMessages } from './ai-image-download-messages'
+import { aiImageKeptUnsavedMessage } from './ai-image-service'
 import { computeCanvasGraphRevision } from './canvas-fingerprint'
 import { parseCanvasStartRunInput } from './canvas-request-parser'
 import { canvasRunChargeFirstCheckMs, createCanvasRunChargeChecker } from './canvas-run-charges'
@@ -796,7 +798,7 @@ describe('canvas run download recovery', () => {
       // Never written to the run file: the link does not outlive the app.
       expect(JSON.stringify(await store.getRun(7, failed.runId))).not.toContain('recoverableDownload')
 
-      await service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'image' })
+      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'image' })).resolves.toEqual({ outcome: 'recovered' })
 
       expect(image).toHaveBeenCalledTimes(1)
       const attemptId = failed.nodes.find((node) => node.nodeId === 'image')!.attempts[0].attemptId
@@ -811,7 +813,7 @@ describe('canvas run download recovery', () => {
       // The next run of the same node reuses the picture instead of paying again.
       await expect(store.resolveCache(7, node.attempts[0].fingerprint)).resolves.toMatchObject({ candidate: { asset: { assetId: pictureId } } })
       await expect(store.getAssetLineage(7, [pictureId])).resolves.toMatchObject({ [pictureId]: { runId: failed.runId, nodeId: 'image', attemptId } })
-      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'image' })).rejects.toThrow('下载链接已失效')
+      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'image' })).resolves.toEqual({ outcome: 'failed', message: aiImageDownloadMessages.expired, retryable: false })
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
@@ -821,16 +823,23 @@ describe('canvas run download recovery', () => {
     const { root, store, heldDownloads, service, failedRun } = fixture()
     try {
       const failed = await failedRun()
-      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId: '33333333-3333-4333-8333-333333333333', runId: failed.runId, nodeId: 'image' })).rejects.toThrow('下载链接已失效')
-      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'prompt' })).rejects.toThrow('下载链接已失效')
-      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: 'missing-run', nodeId: 'image' })).rejects.toThrow('下载链接已失效')
+      const gone = { outcome: 'failed', message: aiImageDownloadMessages.expired, retryable: false }
+      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId: '33333333-3333-4333-8333-333333333333', runId: failed.runId, nodeId: 'image' })).resolves.toEqual(gone)
+      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'prompt' })).resolves.toEqual(gone)
+      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: 'missing-run', nodeId: 'image' })).resolves.toEqual(gone)
       expect(heldDownloads.retryDownload).not.toHaveBeenCalled()
 
       const before = await store.getRun(7, failed.runId)
-      heldDownloads.retryDownload.mockRejectedValueOnce(new Error('重新下载未成功，请检查网络后重试'))
-      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'image' })).rejects.toThrow('重新下载未成功')
+      heldDownloads.retryDownload.mockRejectedValueOnce(new Error(aiImageDownloadMessages.retryFailed))
+      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'image' })).resolves.toEqual({ outcome: 'failed', message: aiImageDownloadMessages.retryFailed, retryable: true })
       expect(await store.getRun(7, failed.runId)).toEqual(before)
       expect((await service.listRuns(7, projectId))[0].nodes.find((node) => node.nodeId === 'image')).toMatchObject({ recoverableDownload: true })
+      // Downloaded but set aside: the main process saves it itself, nothing is left to download.
+      heldDownloads.retryDownload.mockRejectedValueOnce(new Error(aiImageKeptUnsavedMessage))
+      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'image' })).resolves.toEqual({ outcome: 'failed', message: aiImageKeptUnsavedMessage, retryable: false })
+      // Anything else reaches the canvas as it was said.
+      heldDownloads.retryDownload.mockRejectedValueOnce(new Error('图片已生成但本地保存失败'))
+      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'image' })).rejects.toThrow('图片已生成但本地保存失败')
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
@@ -851,8 +860,9 @@ describe('canvas run download recovery', () => {
     })
     const graph = workflow()
     const handle = await service.start({ userId: 7, ownerId: 9, graphRevision: computeCanvasGraphRevision(graph), graph, scope: { kind: 'all' } })
-    await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, runId: handle.runId, nodeId: 'text' })).rejects.toThrow('请等待当前运行结束后再重新下载')
-    await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, runId: 'older-run', nodeId: 'text' })).rejects.toThrow('请等待当前运行结束后再重新下载')
+    const busy = { outcome: 'busy', message: '请等待当前运行结束后再重新下载' }
+    await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, runId: handle.runId, nodeId: 'text' })).resolves.toEqual(busy)
+    await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, runId: 'older-run', nodeId: 'text' })).resolves.toEqual(busy)
     // A running run is never marked, whatever is held.
     expect((await service.listRuns(7))[0].nodes[0]).not.toHaveProperty('recoverableDownload')
     await vi.waitFor(() => expect(release).toBeTypeOf('function'))

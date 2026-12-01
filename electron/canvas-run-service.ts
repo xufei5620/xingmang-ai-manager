@@ -7,7 +7,8 @@ import type {
   CanvasRunRecord,
   CanvasRunScope,
 } from './canvas-run-contract'
-import { computeCanvasGraphRevision } from './canvas-fingerprint'
+import type { CanvasImageDownloadRetryResult } from './canvas-contract'
+import { canvasImageCandidateCacheKey, computeCanvasGraphRevision } from './canvas-fingerprint'
 import {
   canvasRunDescendants,
   canvasRunDesktopUnsupportedReason,
@@ -19,7 +20,7 @@ import {
 import type { CanvasRunStore } from './canvas-run-store'
 import type { CanvasRunPreparationBroker, CanvasRunPreparationCompletion } from './canvas-run-preparations'
 import type { CanvasRunChargeChecker } from './canvas-run-charges'
-import type { AiImageService } from './ai-image-service'
+import { aiImageKeptInMemoryMessage, aiImageKeptUnsavedMessage, type AiImageService } from './ai-image-service'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
 import {
   applyRecoveredImageDownload,
@@ -28,7 +29,6 @@ import {
   heldImageDownloadAttempts,
   markRecoverableImageDownloads,
 } from './canvas-run-download-recovery'
-import { canvasImageCandidateCacheKey } from './canvas-fingerprint'
 
 export interface CanvasRunServiceOptions {
   store: Pick<CanvasRunStore, 'initializeUser' | 'listRuns' | 'getRun' | 'getAssetLineage' | 'listAssetIdsByLineage' | 'saveRun' | 'resolveCache' | 'storeCache' | 'resolveAssetOrigin' | 'reconcileAssets'>
@@ -87,6 +87,20 @@ interface ActiveRun {
 
 /** 画布这次运行还有节点没跑完时点「重新下载」（yoyo 2026-12-01 回「重下按钮改」确认的字）。 */
 export const canvasRunRecoveryBusyMessage = '请等待当前运行结束后再重新下载'
+
+/**
+ * 没补回来的原因换成画布认的结果：网断了这类还能再点；链接没了、换了账号、图已经暂存着（主进程会自己存进去）
+ * 都不用再点。认不出的原样抛出去，画布照原话说、按钮留着。
+ */
+export function canvasImageDownloadRetryFailure(error: unknown): CanvasImageDownloadRetryResult {
+  const message = error instanceof Error ? error.message : ''
+  if (message === canvasRunRecoveryBusyMessage) return { outcome: 'busy', message }
+  if (message === aiImageDownloadMessages.retryFailed) return { outcome: 'failed', message, retryable: true }
+  if ([aiImageDownloadMessages.expired, aiImageDownloadMessages.accountChanged, aiImageKeptUnsavedMessage, aiImageKeptInMemoryMessage].includes(message)) {
+    return { outcome: 'failed', message, retryable: false }
+  }
+  throw error
+}
 
 export interface CanvasRunRecoveryInput {
   userId: number
@@ -284,8 +298,11 @@ export function createCanvasRunService(options: CanvasRunServiceOptions) {
   }
 
   // 只有这个进程里、同一个账号出的图才可能还记着链接；记录文件里读出来的标记一律去掉再按内存重标。
+  // Marked once the record is terminal, not once the run has left `active`:
+  // the canvas reads the run on its terminal event, which can arrive before
+  // that, and a click in between is told to wait (recoverOnce).
   function withRecoverableDownloads(run: CanvasRunRecord, userId: number): CanvasRunRecord {
-    return run.status === 'running' || active.has(run.runId) ? run : markRecoverableImageDownloads(run, isHeldFor(userId, run.projectId))
+    return run.status === 'running' ? run : markRecoverableImageDownloads(run, isHeldFor(userId, run.projectId))
   }
 
   // One recovery at a time per run: two nodes of one run filled in at once
@@ -296,14 +313,19 @@ export function createCanvasRunService(options: CanvasRunServiceOptions) {
    * 「重新下载」：照记着的链接把这个节点没下下来的图再下一次，补进那次运行的记录。不发生图请求，不扣费。
    * 运行还没结束、或这个节点正被另一次运行占着时不动，免得跟正在写的记录互相覆盖。
    */
-  async function recoverImageDownload(input: CanvasRunRecoveryInput): Promise<void> {
+  async function recoverImageDownload(input: CanvasRunRecoveryInput): Promise<CanvasImageDownloadRetryResult> {
     const key = JSON.stringify([input.userId, input.runId])
     const previous = recoveries.get(key) ?? Promise.resolve()
     const current = previous.catch(() => undefined).then(() => recoverOnce(input))
     const settled = current.catch(() => undefined)
     recoveries.set(key, settled)
     void settled.then(() => { if (recoveries.get(key) === settled) recoveries.delete(key) })
-    return current
+    try {
+      await current
+      return { outcome: 'recovered' }
+    } catch (error) {
+      return canvasImageDownloadRetryFailure(error)
+    }
   }
 
   async function recoverOnce(input: CanvasRunRecoveryInput): Promise<void> {

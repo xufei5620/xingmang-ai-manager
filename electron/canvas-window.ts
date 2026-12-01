@@ -1063,12 +1063,12 @@ export function createCanvasWindowController(
   })
 
   // 「重新下载」：出图扣过费却没下下来的那张，照主进程记着的链接再下一次，补进那次运行的记录。不发生图请求，
-  // 不扣费；画布只给运行和节点编号，链接和项目都不经过它（I15）。成功后画布重新读一次运行记录就看到图。
+  // 不扣费；画布只给运行和节点编号，链接和项目都不经过它（I15）。画布照结果重新读一次运行记录就看到图。
   registerCanvasHandler(canvasHostRetryImageDownloadChannel, async (event, input) => {
     const { runId, nodeId } = parseCanvasImageDownloadRetryInput(input)
     const userId = authenticatedCanvasUserId()
     const projectId = activeProjectId(event.sender.id, userId)
-    await options.canvasRuns.recoverImageDownload({
+    const result = await options.canvasRuns.recoverImageDownload({
       userId,
       ownerId: event.sender.id,
       ...(projectId ? { projectId } : {}),
@@ -1076,6 +1076,7 @@ export function createCanvasWindowController(
       nodeId,
     })
     assertCanvasUserUnchanged(userId)
+    return result
   })
 
   registerCanvasHandler(canvasHostCancelRequestChannel, (event, requestIdInput) => {
