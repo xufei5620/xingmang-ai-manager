@@ -8,6 +8,7 @@ import { canvasRunStatusLabel, mergeCanvasRunEvent } from './run-events'
 import { mergeCanvasRunChargeEvent } from './run-charge'
 import { matchingCanvasRunNodeIds, matchingRunRecordNodes } from './run-input-matching'
 import { autoFixedDownstreamNodeIds, projectRunRecordToNodes } from './run-projection'
+import { withRunDownloadRecoveries, type CanvasDownloadRecovery } from './download-recovery'
 
 const source = ts.createSourceFile('App.tsx', readFileSync(new URL('../App.tsx', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
 const callbacks = new Map<string, string>()
@@ -57,7 +58,9 @@ function fixture(options: { submitted?: CanvasRunGraph; nodes?: WorkflowNode[]; 
   const confirmedRunGroups = actual<() => typeof runGroupsRef.current>('confirmedRunGroups', { groupsRef, runGroupsRef })
   const nodeSourceCatalogRef: { current: CanvasNodeSourceCatalog } = { current: {} }
   const runPreparationsRef = { current: { update: vi.fn(), resume: vi.fn(), finish: vi.fn(), stopAll: vi.fn() } }
-  const environment = { awaitingCanvasFixedVideoSources, nodeSourceCatalogRef, runPreparationsRef, projectCanRunRef: { current: true }, hostBridge: () => ({ listRuns }), window: { xingmangCanvasHost: {}, setTimeout }, activeRunsRef, runWaitingBannerRef, projectEpochRef, activeProjectIdRef, runsRequestRevisionRef, graphRef, pendingRunProjectionIdsRef, runInputGraphsRef, groupsLoadedRef, groupsRef, runGroupsRef, confirmedRunGroups, setBanner, setRunRecords, forgetActiveRun, rememberActiveRun, setRunsError, setRunsLoading, setSelectedRunId, selectedRunId: 'run-1', setNodes, setDirtyNodeIds, matchingCanvasRunNodeIds, toCanvasRunGraph, matchingRunRecordNodes, projectRunRecordToNodes, autoFixedDownstreamNodeIds, isDramaAssetNodeType: () => false, canvasRunStatusLabel, mergeCanvasRunEvent, mergeCanvasRunChargeEvent, refreshAssets, patchNodeData, setAccountSummarySignal, assetQuery: {} }
+  const downloadRecoveriesRef: { current: ReadonlyMap<string, CanvasDownloadRecovery> } = { current: new Map() }, recoveryInputGraphsRef = { current: new Map<string, CanvasRunGraph>() }
+  const replaceDownloadRecoveries = actual<(next: ReadonlyMap<string, CanvasDownloadRecovery>) => void>('replaceDownloadRecoveries', { downloadRecoveriesRef, recoveryInputGraphsRef, setDownloadRecoveryState: vi.fn() })
+  const environment = { awaitingCanvasFixedVideoSources, nodeSourceCatalogRef, runPreparationsRef, projectCanRunRef: { current: true }, hostBridge: () => ({ listRuns }), window: { xingmangCanvasHost: {}, setTimeout }, activeRunsRef, runWaitingBannerRef, projectEpochRef, activeProjectIdRef, runsRequestRevisionRef, graphRef, pendingRunProjectionIdsRef, runInputGraphsRef, groupsLoadedRef, groupsRef, runGroupsRef, confirmedRunGroups, setBanner, setRunRecords, forgetActiveRun, rememberActiveRun, setRunsError, setRunsLoading, setSelectedRunId, selectedRunId: 'run-1', setNodes, setDirtyNodeIds, matchingCanvasRunNodeIds, toCanvasRunGraph, matchingRunRecordNodes, projectRunRecordToNodes, autoFixedDownstreamNodeIds, isDramaAssetNodeType: () => false, withRunDownloadRecoveries, downloadRecoveriesRef, recoveryInputGraphsRef, replaceDownloadRecoveries, canvasRunStatusLabel, mergeCanvasRunEvent, mergeCanvasRunChargeEvent, refreshAssets, patchNodeData, setAccountSummarySignal, assetQuery: {} }
   const refresh = actual<(runId?: string) => Promise<void>>('refreshRuns', { ...environment, outputPlacementCoordinator: { accept: vi.fn() } })
   const refreshRuns = (runId?: string) => { const promise = refresh(runId); refreshes.push(promise); return promise }
   const event = actual<(event: CanvasRunEvent) => void>('runEvent', { ...environment, refreshRuns })
@@ -351,5 +354,40 @@ describe('actual App delayed video source catalog restoration', () => {
     expect(f.nodes()[0].data.outputText).toBe('complete text')
     expect(f.pendingRunProjectionIdsRef.current.size).toBe(0)
     expect(f.setRunsError).toHaveBeenCalledExactlyOnceWith(null)
+  })
+})
+
+describe('actual App 重新下载 offer at the end of a run', () => {
+  const node: WorkflowNode = { id: 'image', kind: 'image-generate', position: { x: 0, y: 0 }, data: { prompt: 'cat', model: 'gpt-image-2', status: 'running' } }
+  const submitted: CanvasRunGraph = { nodes: [{ id: node.id, kind: node.kind, definitionVersion: 1, data: { prompt: node.data.prompt, model: node.data.model } }], edges: [] }
+  function failed(status: CanvasRunRecord['status'], recoverableDownload: boolean): CanvasRunRecord {
+    return { ...record('run-1', status), nodes: [{ nodeId: node.id, kind: node.kind, state: status === 'running' ? 'running' : 'failed', errorMessage: '图片已生成但下载失败', ...(recoverableDownload ? { recoverableDownload: true as const } : {}), attempts: [] }] }
+  }
+
+  it('offers it on a failed image node the host marked and keeps the submitted inputs for it', async () => {
+    const f = fixture({ nodes: [node], submitted })
+    const read = f.refreshRuns(); f.reads[0].resolve([failed('partial', true)]); await read
+    expect([...f.downloadRecoveriesRef.current]).toEqual([['image', { runId: 'run-1', offered: true }]])
+    expect(f.recoveryInputGraphsRef.current.get('run-1')).toBe(submitted)
+    expect(f.runInputGraphsRef.current.has('run-1')).toBe(false)
+    expect(f.nodes()[0].data.status).toBe('failed')
+  })
+
+  it('offers nothing and keeps no inputs when the host did not mark the node or the run is still going', async () => {
+    for (const [status, mark] of [['partial', false], ['running', true]] as const) {
+      const f = fixture({ nodes: [node], submitted })
+      const read = f.refreshRuns(); f.reads[0].resolve([failed(status, mark)]); await read
+      expect(f.downloadRecoveriesRef.current.size).toBe(0)
+      expect(f.recoveryInputGraphsRef.current.size).toBe(0)
+    }
+  })
+
+  it('takes the button away and forgets the kept inputs when the node runs again', async () => {
+    const f = fixture({ nodes: [node], submitted })
+    const read = f.refreshRuns(); f.reads[0].resolve([failed('partial', true)]); await read
+    f.activeRunsRef.current.set('run-2', { graphRevision: 'graph-1', projectId: 'project-1' }); f.pendingRunProjectionIdsRef.current.add('run-2'); f.runInputGraphsRef.current.set('run-2', submitted)
+    const again = f.refreshRuns(); f.reads[1].resolve([{ ...failed('running', false), runId: 'run-2' }]); await again
+    expect(f.downloadRecoveriesRef.current.size).toBe(0)
+    expect(f.recoveryInputGraphsRef.current.size).toBe(0)
   })
 })
