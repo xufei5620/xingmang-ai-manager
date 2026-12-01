@@ -729,3 +729,136 @@ describe('createCanvasRunService charges', () => {
     await expect(handle.promise).resolves.toMatchObject({ status: 'succeeded' })
   })
 })
+
+// 「重新下载」（yoyo 2026-12-01 回「重下按钮改」）：扣过费没下下来的那张，补回运行记录。
+describe('canvas run download recovery', () => {
+  const projectId = '22222222-2222-4222-8222-222222222222'
+  const pictureId = 'r'.repeat(43)
+
+  function pictureWorkflow(): CanvasRunGraph {
+    return {
+      nodes: [
+        { id: 'prompt', kind: 'text', definitionVersion: 1, data: { prompt: '一只猫', model: '' } },
+        { id: 'image', kind: 'image-generate', definitionVersion: 1, data: { prompt: '', model: 'gpt-image-2', group: '图片模型' } },
+      ],
+      edges: [{ id: 'e-1', source: 'prompt', sourceHandle: 'out:text', target: 'image', targetHandle: 'in:text' }],
+    }
+  }
+
+  function fixture() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-canvas-recovery-'))
+    const owned = new Map<string, CanvasRunAsset>()
+    const store = new CanvasRunStore({
+      rootDirectory: root,
+      assets: {
+        readOwned: async (_userId, assetId) => {
+          const stored = owned.get(assetId)
+          if (!stored) throw new Error('missing')
+          const { kind: _kind, ...rest } = stored
+          return { asset: rest }
+        },
+      },
+    })
+    const held = new Set<string>()
+    const heldDownloads = {
+      hasHeldDownload: vi.fn((userId: number, requestId: string, expectedProjectId?: string) => userId === 7 && expectedProjectId === projectId && held.has(requestId)),
+      retryDownload: vi.fn(async (_userId: number, requestId: string) => {
+        held.delete(requestId)
+        owned.set(pictureId, { kind: 'image', assetId: pictureId, localUrl: `xingmang-asset://image/${pictureId}`, mimeType: 'image/png' })
+        return [{ assetId: pictureId, localUrl: `xingmang-asset://image/${pictureId}`, mimeType: 'image/png' as const, fileName: 'a.png', width: 1024, height: 1024 }]
+      }),
+    }
+    const image = vi.fn(async (context: CanvasNodeExecutionContext) => {
+      held.add(`canvas-run:${context.attemptId}`)
+      throw new Error('图片已生成但下载失败，本次可能已扣费，请勿立即重复提交；请先检查网络，稍后再重新生成')
+    })
+    const service = createCanvasRunService({
+      store,
+      heldDownloads,
+      executors: { text: async ({ node }) => ({ outputText: node.data.prompt }), image, video: async () => ({ assets: [] }) },
+    })
+    async function failedRun(): Promise<CanvasRunRecord> {
+      const graph = pictureWorkflow()
+      const handle = await service.start({ userId: 7, ownerId: 9, projectId, graphRevision: computeCanvasGraphRevision(graph), graph, scope: { kind: 'all' } })
+      return handle.promise
+    }
+    return { root, store, held, heldDownloads, image, service, failedRun }
+  }
+
+  it('marks the node whose paid link is still held and fills its picture in without a new paid request', async () => {
+    const { root, store, heldDownloads, image, service, failedRun } = fixture()
+    try {
+      const failed = await failedRun()
+      expect(failed.status).toBe('partial')
+      const listed = (await service.listRuns(7, projectId))[0]
+      expect(listed.nodes.find((node) => node.nodeId === 'image')).toMatchObject({ state: 'failed', recoverableDownload: true })
+      expect(listed.nodes.find((node) => node.nodeId === 'prompt')).not.toHaveProperty('recoverableDownload')
+      // Never written to the run file: the link does not outlive the app.
+      expect(JSON.stringify(await store.getRun(7, failed.runId))).not.toContain('recoverableDownload')
+
+      await service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'image' })
+
+      expect(image).toHaveBeenCalledTimes(1)
+      const attemptId = failed.nodes.find((node) => node.nodeId === 'image')!.attempts[0].attemptId
+      expect(heldDownloads.retryDownload).toHaveBeenCalledWith(7, `canvas-run:${attemptId}`, projectId)
+      const recovered = await service.getRun(7, failed.runId)
+      expect(recovered).toMatchObject({ status: 'succeeded', outcome: { failed: [], succeeded: expect.arrayContaining(['prompt', 'image']) } })
+      const node = recovered!.nodes.find((entry) => entry.nodeId === 'image')!
+      expect(node).toMatchObject({ state: 'succeeded', attempts: [{ attemptId, state: 'succeeded', candidates: [{ asset: { assetId: pictureId, width: 1024 }, group: '图片模型', model: 'gpt-image-2' }] }] })
+      expect(node).not.toHaveProperty('recoverableDownload')
+      expect(node.errorMessage).toBeUndefined()
+      expect(recovered!.events.at(-1)).toMatchObject({ type: 'node-state', nodeId: 'image', state: 'succeeded', candidateIds: [node.attempts[0].candidates[0].candidateId] })
+      // The next run of the same node reuses the picture instead of paying again.
+      await expect(store.resolveCache(7, node.attempts[0].fingerprint)).resolves.toMatchObject({ candidate: { asset: { assetId: pictureId } } })
+      await expect(store.getAssetLineage(7, [pictureId])).resolves.toMatchObject({ [pictureId]: { runId: failed.runId, nodeId: 'image', attemptId } })
+      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'image' })).rejects.toThrow('下载链接已失效')
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses another project, a node with nothing held and keeps the record when the download fails again', async () => {
+    const { root, store, heldDownloads, service, failedRun } = fixture()
+    try {
+      const failed = await failedRun()
+      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId: '33333333-3333-4333-8333-333333333333', runId: failed.runId, nodeId: 'image' })).rejects.toThrow('下载链接已失效')
+      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'prompt' })).rejects.toThrow('下载链接已失效')
+      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: 'missing-run', nodeId: 'image' })).rejects.toThrow('下载链接已失效')
+      expect(heldDownloads.retryDownload).not.toHaveBeenCalled()
+
+      const before = await store.getRun(7, failed.runId)
+      heldDownloads.retryDownload.mockRejectedValueOnce(new Error('重新下载未成功，请检查网络后重试'))
+      await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, projectId, runId: failed.runId, nodeId: 'image' })).rejects.toThrow('重新下载未成功')
+      expect(await store.getRun(7, failed.runId)).toEqual(before)
+      expect((await service.listRuns(7, projectId))[0].nodes.find((node) => node.nodeId === 'image')).toMatchObject({ recoverableDownload: true })
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('waits for a run of the same nodes to end before touching its record', async () => {
+    const store = { ...memoryStore(), updateRun: vi.fn(async () => null) }
+    let release!: () => void
+    const heldDownloads = { hasHeldDownload: vi.fn(() => true), retryDownload: vi.fn(async () => []) }
+    const service = createCanvasRunService({
+      store,
+      heldDownloads,
+      executors: {
+        text: () => new Promise((resolve) => { release = () => resolve({ outputText: 'x' }) }),
+        image: async () => ({ assets: [] }),
+        video: async () => ({ assets: [] }),
+      },
+    })
+    const graph = workflow()
+    const handle = await service.start({ userId: 7, ownerId: 9, graphRevision: computeCanvasGraphRevision(graph), graph, scope: { kind: 'all' } })
+    await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, runId: handle.runId, nodeId: 'text' })).rejects.toThrow('请等待当前运行结束后再重新下载')
+    await expect(service.recoverImageDownload({ userId: 7, ownerId: 9, runId: 'older-run', nodeId: 'text' })).rejects.toThrow('请等待当前运行结束后再重新下载')
+    // A running run is never marked, whatever is held.
+    expect((await service.listRuns(7))[0].nodes[0]).not.toHaveProperty('recoverableDownload')
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    release()
+    await handle.promise
+    expect(heldDownloads.retryDownload).not.toHaveBeenCalled()
+    expect(store.updateRun).not.toHaveBeenCalled()
+  })
+})

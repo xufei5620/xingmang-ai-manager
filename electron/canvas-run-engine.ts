@@ -634,7 +634,18 @@ export function appendCanvasRunTimelineEvent(
   if (overflow > 0) events.splice(0, overflow)
 }
 
-function runStatus(outcome: CanvasRunOutcome): Exclude<CanvasRunStatus, 'running'> {
+/** What each node of a finished run came to; 重新下载 recomputes it after filling in a picture. */
+export function canvasRunOutcomeOf(record: Pick<CanvasRunRecord, 'nodes'>): CanvasRunOutcome {
+  return {
+    succeeded: record.nodes.filter((node) => node.state === 'succeeded').map((node) => node.nodeId),
+    failed: record.nodes.filter((node) => node.state === 'failed').map((node) => node.nodeId),
+    skipped: record.nodes.filter((node) => node.state === 'skipped').map((node) => node.nodeId),
+    cancelled: record.nodes.filter((node) => node.state === 'cancelled').map((node) => node.nodeId),
+    cached: record.nodes.filter((node) => node.state === 'cached').map((node) => node.nodeId),
+  }
+}
+
+export function canvasRunStatusOf(outcome: CanvasRunOutcome): Exclude<CanvasRunStatus, 'running'> {
   if (outcome.cancelled.length > 0) return 'cancelled'
   if (outcome.failed.length > 0 && outcome.succeeded.length + outcome.cached.length > 0) return 'partial'
   if (outcome.failed.length > 0) return 'failed'
@@ -1587,13 +1598,7 @@ export async function executeCanvasRun(options: CanvasRunEngineOptions): Promise
   await Promise.all(settled.values())
   await cancellationProjection
   options.signal.removeEventListener('abort', projectCancellation)
-  const outcome: CanvasRunOutcome = {
-    succeeded: record.nodes.filter((node) => node.state === 'succeeded').map((node) => node.nodeId),
-    failed: record.nodes.filter((node) => node.state === 'failed').map((node) => node.nodeId),
-    skipped: record.nodes.filter((node) => node.state === 'skipped').map((node) => node.nodeId),
-    cancelled: record.nodes.filter((node) => node.state === 'cancelled').map((node) => node.nodeId),
-    cached: record.nodes.filter((node) => node.state === 'cached').map((node) => node.nodeId),
-  }
+  const outcome = canvasRunOutcomeOf(record)
   for (const { attempt, recorder } of relayBillings) {
     const relayBilling = recorder.snapshot()
     if (relayBilling) attempt.relayBilling = relayBilling
@@ -1603,7 +1608,7 @@ export async function executeCanvasRun(options: CanvasRunEngineOptions): Promise
   imagePreparations.clear()
   delete record.framePreparations
   const completedAt = now()
-  record.status = runStatus(outcome)
+  record.status = canvasRunStatusOf(outcome)
   record.completedAt = completedAt.toISOString()
   record.durationMs = Math.max(0, completedAt.getTime() - startedAt.getTime())
   record.outcome = outcome

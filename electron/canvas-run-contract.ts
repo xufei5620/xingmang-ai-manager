@@ -375,6 +375,12 @@ export interface CanvasRunNodeRecord {
   latestHealth?: 'normal' | 'delayed'
   attempts: CanvasRunAttempt[]
   errorMessage?: string
+  /**
+   * 这个节点出的图扣过费却没下下来，链接还记着，页面可以放「重新下载」（canvas-host:retry-image-download）。
+   * Added from memory when the run is read (canvas-run-service.ts) and never
+   * written to the run file: the link does not outlive this run of the app.
+   */
+  recoverableDownload?: true
 }
 
 interface CanvasRunEventBase {

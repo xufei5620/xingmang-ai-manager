@@ -56,6 +56,12 @@ export function registerAiChatHandlers(ctx: IpcHandlerContext): void {
       ? options.imageService.edit(event.sender.id, { ...request, sourceAssetIds })
       : options.imageService.generate(event.sender.id, request)
   })
+  // 出图扣过费却没下下来时的「重新下载」：只认这次出图的请求号，链接一直在主进程里；存进当前登录的那个账号，
+  // 换过账号由生图服务拒掉。不发生图请求，不扣费。
+  registerTrustedHandler('chat:retry-image-download', (_event, requestId: unknown) => {
+    if (!options.imageService) throw new Error('生图服务未就绪')
+    return options.imageService.retryDownload(currentChatUserId(), requiredString(requestId, '生图请求标识', 160))
+  })
   registerTrustedHandler('chat:cancel', (event, requestId: unknown) => {
     const id = requiredString(requestId, 'AI聊天请求标识', 160)
     const chatCanceled = options.chatService?.cancel(event.sender.id, id) ?? false

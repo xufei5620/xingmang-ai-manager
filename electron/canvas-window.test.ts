@@ -126,6 +126,7 @@ import {
   canvasHostGenerateImageChannel,
   canvasHostGenerateVideoChannel,
   canvasHostResumeVideoTaskChannel,
+  canvasHostRetryImageDownloadChannel,
   canvasHostListGroupsChannel,
   canvasHostListAssetsChannel,
   canvasHostGetAssetDetailChannel,
@@ -373,6 +374,7 @@ describe('createCanvasWindowController', () => {
       canvasHostGenerateImageChannel,
       canvasHostGenerateVideoChannel,
       canvasHostResumeVideoTaskChannel,
+      canvasHostRetryImageDownloadChannel,
       canvasHostListAssetsChannel,
       canvasHostGetAssetDetailChannel,
       canvasHostMarkAssetUsedChannel,
@@ -2720,6 +2722,24 @@ describe('createCanvasWindowController', () => {
     expect(videoService.resumeVideoTask).toHaveBeenCalledTimes(1)
     expect(videoService.resumeVideoTask).toHaveBeenCalledWith(41, 7, 'video_resume_1')
     expect(videoService.generate).not.toHaveBeenCalled()
+  })
+
+  it('downloads a paid picture again from only a run and node id, for the current account', async () => {
+    const recoverImageDownload = vi.fn(async () => undefined)
+    const controller = createCanvasWindowController(controllerOptions({
+      canvasRuns: { ...controllerOptions().canvasRuns, recoverImageDownload } as never,
+    }))
+    await controller.open()
+    const handler = electronMocks.handlers.get(canvasHostRetryImageDownloadChannel)!
+
+    await expect(handler(trustedEvent(), { runId: 'run-1', nodeId: 'node-1' })).resolves.toBeUndefined()
+    expect(recoverImageDownload).toHaveBeenCalledWith({ userId: 7, ownerId: 41, runId: 'run-1', nodeId: 'node-1' })
+    // The link, the request id and the project are the main process's own: the
+    // canvas cannot hand any of them in.
+    await expect(handler(trustedEvent(), { runId: 'run-1', nodeId: 'node-1', url: 'https://download.example/a.png' })).rejects.toThrow('重新下载请求包含未知字段')
+    await expect(handler(trustedEvent(), { runId: 'run-1', nodeId: 'node-1', projectId: 'other' })).rejects.toThrow('重新下载请求包含未知字段')
+    await expect(handler(trustedEvent(), 'run-1')).rejects.toThrow('重新下载请求格式错误')
+    expect(recoverImageDownload).toHaveBeenCalledTimes(1)
   })
 
   it('does not return a resumed video asset after the active account changes', async () => {

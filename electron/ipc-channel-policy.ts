@@ -300,6 +300,8 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'chat:prepare-group': { log: 'silent', account: 'scoped' },
   'chat:start': { log: 'silent', account: 'scoped' },
   'chat:generate-image': { log: 'silent', account: 'scoped' },
+  // 只带请求号、回的是作品编号，链接不过这条通道；成功、失败都记，客服看得到客户点过「重新下载」。
+  'chat:retry-image-download': { label: '出图重新下载', log: 'normal', account: 'scoped' },
   'chat:cancel': { log: 'quiet-success', account: 'scoped' },
   'chat:copy-asset': { log: 'quiet-success', account: 'scoped' },
   'chat:save-asset': { log: 'quiet-success', account: 'scoped' },

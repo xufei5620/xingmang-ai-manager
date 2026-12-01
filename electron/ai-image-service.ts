@@ -10,6 +10,7 @@ import {
   type BoundedOperationHandle,
 } from './bounded-operation-queue'
 import { AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE, AI_IMAGE_KEPT_UNSAVED_ERROR_CODE, describeAiAssetDownloadFailure, inspectAiImage, type AiAssetDownloadFailureDetail } from './ai-asset-store'
+import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { readBoundedResponseBytes } from './bounded-response'
 import type { ChatCredentialCoordinator } from './chat-credential-coordinator'
 import type { AiOperationProgressObserver, AiOperationProgressStage } from './ai-operation-progress'
@@ -28,6 +29,12 @@ const MAXIMUM_EDIT_SOURCE_BYTES = 64 * 1024 * 1024
 const MAXIMUM_EDIT_SOURCE_IMAGES = 4
 const ASSET_ID_PATTERN = /^[A-Za-z0-9_-]{43}$/
 const AI_ASSET_DOWNLOAD_ERROR_CODE = 'AI_IMAGE_DOWNLOAD_FAILED'
+// 没下下来的链接记多久、记几单，「重新下载」靠它们。链接多久失效由对方定，过了一天多半早就失效了；
+// 一单只是一两条链接，记 32 单足够，再多丢最早的。只在内存里：链接带签名，不写盘、不交给页面。
+const HELD_DOWNLOAD_TTL_MS = 24 * 60 * 60 * 1000
+const MAXIMUM_HELD_DOWNLOADS = 32
+// 「重新下载」时对方回这两个，链接就是没了：出图那一刻已经隔着 2、5、10、20 秒等过一轮，不会再是「图还没放好」。
+const EXPIRED_DOWNLOAD_STATUSES = new Set([404, 410])
 /** 停止以后才收到的图，钱已经扣了，存好后在素材栏里带着这个标签（#1394 第 6 条）。素材标签最多 32 字。 */
 export const chargedAfterStopAssetTag = '已停止，但已扣费'
 
@@ -97,6 +104,8 @@ export interface AiImageDownloadFailureLog extends AiAssetDownloadFailureDetail 
   requestId: string
   relayRequestId?: string
   reason: string
+  /** 客户点「重新下载」那一次没下下来；出图当时那一次不带。 */
+  manualRetry?: true
 }
 
 /** 下载失败的错误换成日志那一条；原因里万一带了链接，换成占位。不是下载失败返回 null。 */
@@ -115,6 +124,20 @@ export function buildImageDownloadFailureLog(
     reason: raw.replace(/https?:\/\/\S+/gi, '[远程地址]').slice(0, 300),
   }
 }
+
+/** 出图扣过费、照链接没下下来时记着的那一单，「重新下载」照它再下一次。 */
+interface HeldImageDownload {
+  requestId: string
+  userId: number
+  projectId?: string
+  /** 还没存下的链接，按回包里的次序；存下一张去掉一张。 */
+  entries: Array<{ url: string; metadata?: AiImageStoreMetadata }>
+  heldUntil: number
+  /** 正在重新下载的那一次：连点两下共用它，不会同时下两遍。 */
+  retrying?: Promise<GeneratedAiAsset[]>
+}
+
+type AiImageStoreMetadata = { revisedPrompt?: string; projectId?: string; prompt?: string }
 
 /** 停止后还在收的那张图最后怎样了，只进日志。 */
 export type AiImageAfterStopOutcome =
@@ -230,6 +253,26 @@ export const aiImageKeptUnsavedMessage = '图片已生成并已扣费，但未�
  */
 export const aiImageKeptInMemoryMessage = '图片已生成并已扣费，但本机暂时无法保存，已临时保存在星芒中，退出后将丢失。请勿重新生成，也请暂勿退出星芒，释放部分空间后将自动存入作品库。'
 
+/**
+ * 图已经下下来（或本来就在回包里）、往作品库写那一步没成时给客户的那句话。
+ * 出图当时和「重新下载」时是同一套说法。
+ */
+function paidImageStoreFailure(error: unknown): Error {
+  if ((error as { code?: unknown } | null)?.code === AI_IMAGE_KEPT_UNSAVED_ERROR_CODE) {
+    return new Error(aiImageKeptUnsavedMessage, { cause: error })
+  }
+  if ((error as { code?: unknown } | null)?.code === AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE) {
+    return new Error(aiImageKeptInMemoryMessage, { cause: error })
+  }
+  // 原因挂在 cause 上：界面只说这一句，运行日志（ipc.ts 记失败时连 cause 一起写）里要看得到是盘满、没权限还是被占用（深查 S-1）。
+  return new Error('图片已生成但本地保存失败，本次可能已扣费，请勿立即重复提交；请先检查保存位置所在磁盘的可用空间', { cause: error })
+}
+
+function isKeptPaidImage(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code
+  return code === AI_IMAGE_KEPT_UNSAVED_ERROR_CODE || code === AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE
+}
+
 function ambiguousImageSubmission(): Error {
   return new Error('生图提交结果不明确，服务端可能仍在生成图片，请勿立即重复提交')
 }
@@ -313,6 +356,8 @@ export function createAiImageService(options: {
   onFinishedAfterStop?(outcome: AiImageAfterStopOutcome): void
   /** 扣过费的图照链接下载、重试完仍没下来时调一次，只用来记日志。 */
   onRemoteDownloadFailed?(entry: AiImageDownloadFailureLog): void
+  /** 测试用：记着的链接到没到期按它算。 */
+  now?: () => number
 }) {
   const baseUrl = new URL(options.baseUrl)
   if (baseUrl.protocol !== 'https:' || baseUrl.username || baseUrl.password) {
@@ -320,7 +365,12 @@ export function createAiImageService(options: {
   }
   const fetchImpl = options.fetchImpl ?? fetch
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const now = options.now ?? Date.now
   const active = new Map<string, ActiveImageRequest>()
+  // Paid pictures whose link did not download, by request id. The request id
+  // is the caller's own (the page's, or canvas-run:<attempt>), so the page
+  // can ask for its picture again without ever seeing the signed link.
+  const heldDownloads = new Map<string, HeldImageDownload>()
   // Requests whose queued work is still running for a caller. It outlives
   // `active`, which a stop empties before the aborted work has wound down.
   const ownedWork = new Set<ActiveImageRequest>()
@@ -434,8 +484,7 @@ export function createAiImageService(options: {
         clearTimeout(timeout)
         const results: GeneratedAiAsset[] = []
         await reportStage('saving')
-        for (const entry of entries) {
-          if (signal.aborted) throw signal.reason
+        function metadataFor(entry: (typeof entries)[number]): AiImageStoreMetadata | undefined {
           const metadata = {
             ...(entry.revisedPrompt ? { revisedPrompt: entry.revisedPrompt } : {}),
             ...(input.projectId ? { projectId: input.projectId } : {}),
@@ -443,7 +492,11 @@ export function createAiImageService(options: {
             // what they will search for months later.
             ...(input.prompt ? { prompt: input.prompt } : {}),
           }
-          const storedMetadata = Object.keys(metadata).length > 0 ? metadata : undefined
+          return Object.keys(metadata).length > 0 ? metadata : undefined
+        }
+        for (const [index, entry] of entries.entries()) {
+          if (signal.aborted) throw signal.reason
+          const storedMetadata = metadataFor(entry)
           try {
             results.push(entry.b64Json
               ? await options.assets.storeBase64(credential.userId, entry.b64Json, storedMetadata)
@@ -453,16 +506,19 @@ export function createAiImageService(options: {
             if (!entry.b64Json && isAssetDownloadError(error)) {
               const logEntry = buildImageDownloadFailureLog(error, requestId, readRelayRequestId(response.headers))
               try { if (logEntry) options.onRemoteDownloadFailed?.(logEntry) } catch { /* logging is best effort */ }
-              throw new Error('图片已生成但下载失败，本次可能已扣费，请勿立即重复提交；请先检查网络，稍后再重新生成', { cause: error })
+              // 这张和回包里后面还没下的链接都记着，客户点「重新下载」时再下，不用再花一次钱。
+              holdDownload({
+                requestId,
+                userId: credential.userId,
+                ...(input.projectId ? { projectId: input.projectId } : {}),
+                entries: entries.slice(index).flatMap((pending) => pending.url && !pending.b64Json
+                  ? [{ url: pending.url, ...(metadataFor(pending) ? { metadata: metadataFor(pending) } : {}) }]
+                  : []),
+                heldUntil: now() + HELD_DOWNLOAD_TTL_MS,
+              })
+              throw new Error(aiImageDownloadMessages.failed, { cause: error })
             }
-            if ((error as { code?: unknown } | null)?.code === AI_IMAGE_KEPT_UNSAVED_ERROR_CODE) {
-              throw new Error(aiImageKeptUnsavedMessage, { cause: error })
-            }
-            if ((error as { code?: unknown } | null)?.code === AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE) {
-              throw new Error(aiImageKeptInMemoryMessage, { cause: error })
-            }
-            // 原因挂在 cause 上：界面只说这一句，运行日志（ipc.ts 记失败时连 cause 一起写）里要看得到是盘满、没权限还是被占用（深查 S-1）。
-            throw new Error('图片已生成但本地保存失败，本次可能已扣费，请勿立即重复提交；请先检查保存位置所在磁盘的可用空间', { cause: error })
+            throw paidImageStoreFailure(error)
           }
         }
         return results
@@ -594,6 +650,83 @@ export function createAiImageService(options: {
     }, progress)
   }
 
+  function holdDownload(held: HeldImageDownload): void {
+    heldDownloads.delete(held.requestId)
+    while (heldDownloads.size >= MAXIMUM_HELD_DOWNLOADS) {
+      const oldest = heldDownloads.keys().next().value
+      if (oldest === undefined) break
+      heldDownloads.delete(oldest)
+    }
+    heldDownloads.set(held.requestId, held)
+  }
+
+  // Drops a held download once it is past its day, so an expired link reads
+  // the same as one this run of the app never held.
+  function heldDownload(requestId: string): HeldImageDownload | undefined {
+    const held = heldDownloads.get(requestId)
+    if (held && held.heldUntil <= now() && !held.retrying) {
+      heldDownloads.delete(requestId)
+      return undefined
+    }
+    return held
+  }
+
+  /** 这一单的链接还记着没有：画布运行记录据此告诉页面，这个节点能不能「重新下载」。 */
+  function hasHeldDownload(userId: number, requestIdInput: string, expectedProjectId?: string): boolean {
+    let requestId: string
+    try {
+      requestId = requiredRequestId(requestIdInput)
+    } catch {
+      return false
+    }
+    const held = heldDownload(requestId)
+    return Boolean(held && held.userId === userId && held.projectId === expectedProjectId && held.entries.length > 0)
+  }
+
+  /**
+   * 客户点「重新下载」：照记着的链接再下一次，存进出图时那个账号、那个项目。不发生图请求，不扣费。
+   * 对方说链接没了（404、410）就不再记着；连不上、超时这类留着，还能再点。
+   */
+  async function retryDownload(userId: number, requestIdInput: string, expectedProjectId?: string): Promise<GeneratedAiAsset[]> {
+    const requestId = requiredRequestId(requestIdInput)
+    const held = heldDownload(requestId)
+    if (!held || held.projectId !== expectedProjectId || held.entries.length === 0) {
+      throw new Error(aiImageDownloadMessages.expired)
+    }
+    if (held.userId !== userId) throw new Error(aiImageDownloadMessages.accountChanged)
+    held.retrying ??= downloadHeld(held).finally(() => { held.retrying = undefined })
+    return held.retrying
+  }
+
+  async function downloadHeld(held: HeldImageDownload): Promise<GeneratedAiAsset[]> {
+    const results: GeneratedAiAsset[] = []
+    while (held.entries.length > 0) {
+      const [entry] = held.entries
+      try {
+        results.push(await options.assets.storeRemoteUrl(held.userId, entry.url, entry.metadata))
+        held.entries.shift()
+      } catch (error) {
+        if (isAssetDownloadError(error)) {
+          const logEntry = buildImageDownloadFailureLog(error, held.requestId, null)
+          try { if (logEntry) options.onRemoteDownloadFailed?.({ ...logEntry, manualRetry: true }) } catch { /* logging is best effort */ }
+          const status = describeAiAssetDownloadFailure(error)?.httpStatus
+          if (status !== undefined && EXPIRED_DOWNLOAD_STATUSES.has(status)) {
+            heldDownloads.delete(held.requestId)
+            throw new Error(aiImageDownloadMessages.expired, { cause: error })
+          }
+          throw new Error(aiImageDownloadMessages.retryFailed, { cause: error })
+        }
+        // Downloaded but set aside by the store: it saves the picture itself
+        // later, so there is nothing left to download.
+        if (isKeptPaidImage(error)) held.entries.shift()
+        throw paidImageStoreFailure(error)
+      } finally {
+        if (held.entries.length === 0) heldDownloads.delete(held.requestId)
+      }
+    }
+    return results
+  }
+
   // The request is already out and paid for, so the stop only releases the
   // caller. The work runs on under its own timeout and stores the picture for
   // the account that paid (the credential was resolved before dispatch), and it
@@ -687,7 +820,7 @@ export function createAiImageService(options: {
   }
 
   return {
-    generate, edit, cancel, cancelSender, cancelUser, cancelAll, shutdown,
+    generate, edit, cancel, cancelSender, cancelUser, cancelAll, shutdown, retryDownload, hasHeldDownload,
     whenIdle: () => options.finishDispatchedAfterStop ? whenOwnedWorkIdle() : queue.whenIdle(),
     // 还有图没收完，含停止以后接着收的那几张（它们不在 active、ownedWork 里，只在队列里跑）：
     // 这时重启，已经扣了费的图就收不回来了（D10）。

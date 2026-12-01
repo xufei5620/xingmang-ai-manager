@@ -13,6 +13,7 @@ export const canvasHostChannels = {
   editImage: 'canvas-host:edit-image',
   generateVideo: 'canvas-host:generate-video',
   resumeVideoTask: 'canvas-host:resume-video-task',
+  retryImageDownload: 'canvas-host:retry-image-download',
   cancelRequest: 'canvas-host:cancel-request',
   copyAsset: 'canvas-host:copy-asset',
   saveAsset: 'canvas-host:save-asset',

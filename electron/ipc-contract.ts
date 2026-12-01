@@ -1714,6 +1714,8 @@ export interface XingmangInvokeContract {
   prepareAiChatGroup: IpcInvokeDefinition<'chat:prepare-group', [group: string], AiChatPreparedGroup>
   startAiChat: IpcInvokeDefinition<'chat:start', [input: AiChatStartInput], { requestId: string; accepted: true }>
   generateAiImage: IpcInvokeDefinition<'chat:generate-image', [input: AiChatImageInput], AiChatAsset[]>
+  /** 出图扣过费、照链接没下下来时，按这次出图的请求号再下一次；链接只在主进程里，不过来。 */
+  retryAiImageDownload: IpcInvokeDefinition<'chat:retry-image-download', [requestId: string], AiChatAsset[]>
   cancelAiChat: IpcInvokeDefinition<'chat:cancel', [requestId: string], AiChatCancelResult>
   copyAiChatAsset: IpcInvokeDefinition<'chat:copy-asset', [assetId: string], void>
   saveAiChatAsset: IpcInvokeDefinition<'chat:save-asset', [assetId: string], { saved: boolean }>
@@ -2141,6 +2143,7 @@ export const ipcInvokeChannels = {
   prepareAiChatGroup: 'chat:prepare-group',
   startAiChat: 'chat:start',
   generateAiImage: 'chat:generate-image',
+  retryAiImageDownload: 'chat:retry-image-download',
   cancelAiChat: 'chat:cancel',
   copyAiChatAsset: 'chat:copy-asset',
   saveAiChatAsset: 'chat:save-asset',
