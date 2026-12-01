@@ -1775,7 +1775,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       if ((serviceOptions.getExternalClientAccountId?.() ?? null) !== owner) throw new Error('账号已变化，请重新配置')
     }
     const model = payload.model.trim()
-    if (!isDeepSeekCodexModel(model)) throw new Error('请选择 DeepSeek 开放平台提供的模型')
+    if (!isDeepSeekCodexModel(model)) throw new Error('请选择默认模型。')
     return serializeConfigWrite(async () => {
       assertOwner()
       const before = inspectNativeProviderConfig('codex')

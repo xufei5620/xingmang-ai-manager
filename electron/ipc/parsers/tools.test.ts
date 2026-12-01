@@ -25,7 +25,7 @@ describe('parseConfigSaveRequest', () => {
     for (const payload of [{ ...base, provider: 'claude' }, { ...base, source: 'chatgpt' }, { ...base, source: null }, { ...base, baseUrl: 'https://evil.example' }]) {
       expect(() => parseConfigSaveRequest(payload)).toThrow('配置请求格式错误')
     }
-    expect(() => parseConfigSaveRequest({ ...base, model: 'gpt-6-astra' })).toThrow('请选择 DeepSeek 开放平台提供的模型')
+    expect(() => parseConfigSaveRequest({ ...base, model: 'gpt-6-astra' })).toThrow('请选择默认模型。')
     expect(() => parseConfigSaveRequest({ ...base, apiKey: 42 })).toThrow('DeepSeek 密钥格式不正确')
     expect(() => parseConfigSaveRequest({ ...base, mode: 'repair' })).toThrow('配置保存方式错误')
   })

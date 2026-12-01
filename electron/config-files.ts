@@ -4652,7 +4652,7 @@ export function saveCodexDeepSeekConfig(
   const apiKey = apiKeyInput.trim()
   const model = modelInput.trim()
   if (!apiKey || /\r|\n/.test(apiKey)) throw new Error(deepSeekKeyMessages.format)
-  if (!isDeepSeekCodexModel(model)) throw new Error('请选择 DeepSeek 开放平台提供的模型')
+  if (!isDeepSeekCodexModel(model)) throw new Error('请选择默认模型。')
   const roots = normalizeProviderConfigRoots(rootsInput)
   const providerRoot = providerConfigRoot('codex', roots)
   for (const filePath of providerConfigPaths('codex', roots)) assertSafeConfigPath(filePath, providerRoot, 'file')

@@ -269,7 +269,7 @@ describe('the DeepSeek platform source for Codex', () => {
     const before = providerConfigPaths('codex', roots).map((file) => fs.readFileSync(file, 'utf8'))
     expect(() => saveCodexDeepSeekConfig('  ', 'deepseek-flash', 'merge', roots, {}, providerBaseUrls)).toThrow(deepSeekKeyMessages.format)
     expect(() => saveCodexDeepSeekConfig(`${deepSeekKey}\nother`, 'deepseek-flash', 'merge', roots, {}, providerBaseUrls)).toThrow(deepSeekKeyMessages.format)
-    expect(() => saveCodexDeepSeekConfig(deepSeekKey, 'gpt-5.5', 'merge', roots, {}, providerBaseUrls)).toThrow('请选择 DeepSeek 开放平台提供的模型')
+    expect(() => saveCodexDeepSeekConfig(deepSeekKey, 'gpt-5.5', 'merge', roots, {}, providerBaseUrls)).toThrow('请选择默认模型。')
     expect(providerConfigPaths('codex', roots).map((file) => fs.readFileSync(file, 'utf8'))).toEqual(before)
   })
 

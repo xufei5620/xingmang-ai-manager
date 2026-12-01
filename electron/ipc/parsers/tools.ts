@@ -57,7 +57,7 @@ export function parseConfigSaveRequest(payload: unknown): ConfigSavePayload | Co
     throw new Error('配置请求格式错误')
   }
   if (typeof payload.apiKey !== 'string' || payload.apiKey.length > 4_096) throw new Error(deepSeekKeyMessages.format)
-  if (typeof payload.model !== 'string' || !isDeepSeekCodexModel(payload.model)) throw new Error('请选择 DeepSeek 开放平台提供的模型')
+  if (typeof payload.model !== 'string' || !isDeepSeekCodexModel(payload.model)) throw new Error('请选择默认模型。')
   if (payload.mode !== 'merge' && payload.mode !== 'reset') throw new Error('配置保存方式错误')
   return { provider: 'codex', source: 'deepseek', apiKey: payload.apiKey, model: payload.model, mode: payload.mode }
 }

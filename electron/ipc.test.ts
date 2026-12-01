@@ -3886,7 +3886,7 @@ describe('registerIpcHandlers', () => {
       { ...base, mode: 'merge', baseUrl: 'https://evil.example' },
       { ...base, mode: 'repair' },
     ]) expect(() => handler(trustedEvent(), payload)).toThrow()
-    expect(() => handler(trustedEvent(), { ...base, mode: 'merge', model: 'gpt-5.6-sol' })).toThrow('请选择 DeepSeek 开放平台提供的模型')
+    expect(() => handler(trustedEvent(), { ...base, mode: 'merge', model: 'gpt-5.6-sol' })).toThrow('请选择默认模型。')
     expect(() => handler(trustedEvent(), { ...base, mode: 'merge', apiKey: 'k'.repeat(4_097) })).toThrow('DeepSeek 密钥格式不正确，请复制完整的密钥')
     expect(service.saveCodexDeepSeek).toHaveBeenCalledTimes(2)
   })

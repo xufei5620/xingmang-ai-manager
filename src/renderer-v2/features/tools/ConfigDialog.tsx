@@ -595,7 +595,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
       : draft.source === 'deepseek' ? <>
         <div className="v2-config-key"><Input label="DeepSeek 密钥" password mono autoComplete="off" testId="tool-deepseek-secret" value={draft.secret} error={secretError || undefined}
           onChange={(event) => change({ secret: event.target.value })} placeholder={reusableDeepSeekKey && native.apiKeyPreview ? native.apiKeyPreview : '请粘贴 DeepSeek 开放平台密钥（以 sk- 开头）'} />
-          <button type="button" className="v2-link-button" data-testid="tool-deepseek-keys" onClick={() => void run('前往 DeepSeek 开放平台', async () => { await api.openDeepSeekKeys() })}>前往 DeepSeek 开放平台创建密钥</button></div>
+          <button type="button" className="v2-link-button" data-testid="tool-deepseek-keys" onClick={() => void run('前往 DeepSeek 开放平台创建密钥', async () => { await api.openDeepSeekKeys() })}>前往 DeepSeek 开放平台创建密钥</button></div>
         <div className="xm-field v2-config-model">
           <div className="v2-config-model-row"><Select label="默认模型" testId="tool-deepseek-model" value={draft.model} options={deepSeekModelOptions} onChange={(event) => change({ model: event.target.value })} />
             <Button icon={RefreshCw} testId="tool-deepseek-verify" loading={busy === '验证密钥'} onClick={() => void verifyDeepSeek()}>{busy === '验证密钥' ? '正在验证' : '验证密钥'}</Button></div>
