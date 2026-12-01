@@ -7,6 +7,7 @@ import {
   geminiCliCompatibleModel,
   codexAuthSnapshotPaths,
   codexConfigSnapshotPaths,
+  codexRelayWebsocketsSetting,
   defaultCodexRelayProvider,
   codexRelayDisplayName,
   ensureCodexPermissionDefaultsInConfigText,
@@ -1102,4 +1103,32 @@ describe('native CLI configuration files', () => {
       expect(inspection.files.every((file) => file.exists === false)).toBe(true)
     },
   )
+})
+
+describe('codexRelayWebsocketsSetting', () => {
+  const site = relayProviderBaseUrls('solov').codex
+  const config = (table: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+    model: 'gpt-5.6-sol',
+    model_provider: 'XingmangAI',
+    model_providers: { XingmangAI: { name: 'OpenAI', base_url: site, wire_api: 'responses', ...table } },
+    ...extra,
+  })
+
+  it('reads the websocket switch on our own Codex table together with whether the model is GPT', () => {
+    expect(codexRelayWebsocketsSetting(config({ supports_websockets: true }), site)).toEqual({ setting: 'on', gptModel: true })
+    expect(codexRelayWebsocketsSetting(config({ supports_websockets: false }), site)).toEqual({ setting: 'off', gptModel: true })
+    expect(codexRelayWebsocketsSetting(config({}), site)).toEqual({ setting: 'unset', gptModel: true })
+    expect(codexRelayWebsocketsSetting(config({ supports_websockets: false }, { model: 'claude-opus-5-5' }), site))
+      .toEqual({ setting: 'off', gptModel: false })
+  })
+
+  it('treats a value Codex cannot read as unset', () => {
+    expect(codexRelayWebsocketsSetting(config({ supports_websockets: 'true' }), site)?.setting).toBe('unset')
+  })
+
+  it('says nothing about a table that is not ours', () => {
+    expect(codexRelayWebsocketsSetting(config({ base_url: 'https://other-relay.example/v1', supports_websockets: true }), site)).toBeNull()
+    expect(codexRelayWebsocketsSetting(config({ supports_websockets: true }, { model_provider: 'openai' }), site)).toBeNull()
+    expect(codexRelayWebsocketsSetting({ model: 'gpt-5.6-sol' }, site)).toBeNull()
+  })
 })
