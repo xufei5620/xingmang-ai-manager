@@ -390,7 +390,11 @@ async function main() {
     }
   } finally {
     await relay.close()
-    fs.rmSync(workRoot, { recursive: true, force: true })
+    // Codex runs `notify` (our hook script) without waiting for it, so the hook can
+    // still be writing its event file under the temporary home after `codex exec`
+    // has exited; a one-shot removal then fails with ENOTEMPTY and turns a fully
+    // passing run red (CI on #2229). rmSync retries ENOTEMPTY/EBUSY with backoff.
+    fs.rmSync(workRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
   }
 
   const failed = runs.filter((run) => run.problems.length > 0)
