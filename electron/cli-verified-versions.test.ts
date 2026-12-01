@@ -110,9 +110,10 @@ describe('cliVerifiedVersions coverage', () => {
     // hitting a context length error every turn; 2.1.327-2.1.330 add no gateway
     // regression either (2.1.329 dropped the max_tokens retry and 2.1.330 restored
     // it); 2.1.331-2.1.332 only make proxies that cut compressed responses or cap
-    // request size easier to live with; 2.1.332 behaves the same there.
-    expect(cliVerifiedVersions.claude.recommended?.version).toBe('2.1.332')
-    expect(findBlockedCliVersion('claude', '2.1.332')).toBeNull()
+    // request size easier to live with; 2.1.333 fixes one more proxy decompression
+    // error and adds no gateway regression; 2.1.333 behaves the same there.
+    expect(cliVerifiedVersions.claude.recommended?.version).toBe('2.1.333')
+    expect(findBlockedCliVersion('claude', '2.1.333')).toBeNull()
     expect(findBlockedCliVersion('claude', '2.1.276')?.fixed).toBe('2.1.277')
     expect(findBlockedCliVersion('claude', '2.1.304')?.fixed).toBe('2.1.305')
     expect(findBlockedCliVersion('claude', '2.1.305')).toBeNull()
