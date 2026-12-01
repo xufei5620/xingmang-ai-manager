@@ -59,6 +59,9 @@ import { mcpCopyConfig } from './mcp-copy'
 const DEFAULT_TIMEOUT_MS = 30_000
 const MUTATION_TIMEOUT_MS = 120_000
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+// 官方市场的清单 2026-11-29 是 190KB（317 个插件）；一个市场一份，跟命令输出同一个上限。
+const MAX_CLAUDE_MARKETPLACE_MANIFEST_BYTES = MAX_OUTPUT_BYTES
+const CLAUDE_MARKETPLACE_READ_CONCURRENCY = 4
 const MAX_TEXT_LENGTH = 4_096
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024
 const MAX_CLAUDE_ROOT_CONFIG_BYTES = 16 * 1024 * 1024
@@ -1285,7 +1288,16 @@ export function parseProviderPluginList(
   defaultScope: ProviderExtensionScope | null = null,
   repositoryRoot?: string | null,
 ): ProviderExtensionItem[] {
-  const parsed = parseJson(output, `${cliCatalog[provider].name} 扩展列表`)
+  return pluginItemsFromList(provider, parseJson(output, `${cliCatalog[provider].name} 扩展列表`), checkedAt, defaultScope, repositoryRoot)
+}
+
+function pluginItemsFromList(
+  provider: ProviderId,
+  parsed: unknown,
+  checkedAt: string,
+  defaultScope: ProviderExtensionScope | null,
+  repositoryRoot: string | null | undefined,
+): MutableExtensionItem[] {
   // 同一个插件可以在 user 与 project 各装一份，CLI 会各列一条。按 ID 合并会丢掉
   // 其中一条，之后的停用/移除就可能落到另一层去（#488），所以按 ID + scope 分开。
   const installed = new Map<string, Map<string, Record<string, unknown>>>()
@@ -1349,7 +1361,8 @@ export async function describeCodexCatalogPlugins(items: MutableExtensionItem[],
 
 function pluginListArgv(provider: ProviderId): string[] {
   if (provider === 'codex') return ['plugin', 'list', '--available', '--json']
-  if (provider === 'claude') return ['plugin', 'list', '--available', '--json']
+  // 只列已经装了的；还没装的从各市场自己的清单读（claudePluginListWithMarketplaces）。
+  if (provider === 'claude') return ['plugin', 'list', '--json']
   if (provider === 'gemini') return ['extensions', 'list', '--output-format', 'json']
   return ['plugin', 'list', '--available', '--json']
 }
@@ -1362,15 +1375,135 @@ export function claudeOfficialMarketplaceAddArgv(): string[] {
   return ['plugin', 'marketplace', 'add', CLAUDE_OFFICIAL_MARKETPLACE_SOURCE]
 }
 
-export function parseClaudeMarketplaceNames(output: string): string[] {
+/** `plugin marketplace list --json` 里的一个市场：名字、来源种类，和 Claude Code 把它的清单放在哪。 */
+export interface ClaudeMarketplaceLocation {
+  name: string
+  /** github、git、directory、file、url……原样小写。 */
+  source: string
+  installLocation: string | null
+  /** directory、file 来源是登记时给的绝对路径；Git 来源是清单在仓库里的相对位置。 */
+  path: string | null
+}
+
+export function parseClaudeMarketplaces(output: string): ClaudeMarketplaceLocation[] {
   const parsed = parseJson(output, 'Claude Code 插件市场列表')
   const entries = Array.isArray(parsed)
     ? parsed
     : isRecord(parsed) && Array.isArray(parsed.marketplaces) ? parsed.marketplaces : null
   if (!entries) throw new Error('Claude Code 插件市场列表格式不受支持')
-  return entries
-    .map((entry) => (isRecord(entry) ? text(entry.name).trim() : ''))
-    .filter((name) => name.length > 0)
+  return entries.flatMap((entry) => {
+    if (!isRecord(entry)) return []
+    const name = text(entry.name).trim()
+    if (!name) return []
+    return [{
+      name,
+      source: text(entry.source).trim().toLowerCase(),
+      installLocation: nullableText(entry.installLocation),
+      path: nullableText(entry.path),
+    }]
+  })
+}
+
+export function parseClaudeMarketplaceNames(output: string): string[] {
+  return parseClaudeMarketplaces(output).map((entry) => entry.name)
+}
+
+/**
+ * 一个市场的插件清单在哪，照 Claude Code 2.1.330 自己的找法（2026-11-29 在沙箱里逐种来源加过一遍）：file 来源就是
+ * 登记的那个文件；Git 来源可以在仓库里另指一个位置；别的先找 <installLocation>/.claude-plugin/marketplace.json，
+ * url 来源的 installLocation 本身就是下载下来的那份清单。不是绝对路径的、相对位置跑出仓库的一律不认。
+ */
+export function claudeMarketplaceManifestCandidates(marketplace: ClaudeMarketplaceLocation): string[] {
+  const declared = marketplace.path
+  if (marketplace.source === 'file') return declared && path.isAbsolute(declared) ? [path.normalize(declared)] : []
+  const location = marketplace.installLocation
+  if (!location || !path.isAbsolute(location)) return []
+  const root = path.normalize(location)
+  if ((marketplace.source === 'git' || marketplace.source === 'github') && declared) {
+    if (path.isAbsolute(declared)) return []
+    const manifest = path.resolve(root, declared)
+    const relative = path.relative(root, manifest)
+    const inside = relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
+    return inside ? [manifest] : []
+  }
+  return [path.join(root, '.claude-plugin', 'marketplace.json'), root]
+}
+
+async function readClaudeMarketplaceManifest(marketplace: ClaudeMarketplaceLocation): Promise<string> {
+  for (const candidate of claudeMarketplaceManifestCandidates(marketplace)) {
+    let stats: fs.Stats
+    try {
+      stats = await fs.promises.lstat(candidate)
+    } catch {
+      continue
+    }
+    if (stats.isDirectory()) continue
+    return readBoundedUtf8File(candidate, MAX_CLAUDE_MARKETPLACE_MANIFEST_BYTES, '插件市场清单')
+  }
+  throw new Error('未找到插件清单')
+}
+
+// 插件名进了插件 ID，装、卸、启停都把它当参数交给 CLI：以 - 开头、带 @ 或空白控制字符的不收。
+const claudeMarketplacePluginName = /^[^\s@\x00-\x1F\x7F-][^\s@\x00-\x1F\x7F]{0,127}$/
+
+/**
+ * 市场清单（.claude-plugin/marketplace.json）里的插件，排成 `plugin list --available --json` 那样的条目，只取插件页
+ * 用得到的名字、说明、版本、来源。官方市场 2026-11-29 那份 317 条，跟 2.1.330 `--available` 列出来的逐条一致。
+ */
+export function parseClaudeMarketplaceManifest(marketplace: string, output: string): Record<string, unknown>[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(output)
+  } catch {
+    throw new Error('插件清单格式无法识别')
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.plugins)) throw new Error('插件清单格式无法识别')
+  return parsed.plugins.flatMap((plugin) => {
+    if (!isRecord(plugin) || typeof plugin.name !== 'string' || !claudeMarketplacePluginName.test(plugin.name)) return []
+    return [{
+      pluginId: `${plugin.name}@${marketplace}`,
+      name: plugin.name,
+      marketplaceName: marketplace,
+      ...(typeof plugin.description === 'string' ? { description: plugin.description } : {}),
+      ...(typeof plugin.version === 'string' ? { version: plugin.version } : {}),
+      ...(plugin.source !== undefined ? { source: plugin.source } : {}),
+    }]
+  })
+}
+
+/**
+ * Claude Code 已装的插件（`plugin list --json`）配上客户加了的各个市场里还没装的（各市场自己的清单），拼成
+ * `plugin list --available --json` 那样的一份。
+ *
+ * 不再让 CLI 自己列可装的：2.1.330 的 `--available` 连带列出内置的整份插件目录（anthropic-plugin-directory，
+ * 2026-11-29 实测 3784 条，一个市场都没加时也有），光它就 2.27MB，超过命令输出上限，整张插件列表连已装的一起
+ * 读不出来；这份目录也不是客户加的市场，插件页本来就不列。某个市场的清单读不到，只少这一个市场，另记一条提醒。
+ */
+export async function claudePluginListWithMarketplaces(
+  installedOutput: string,
+  marketplaces: readonly ClaudeMarketplaceLocation[],
+): Promise<{ list: { installed: unknown[]; available: Record<string, unknown>[] }; warnings: string[] }> {
+  const parsed = parseJson(installedOutput, 'Claude Code 扩展列表')
+  const listed = Array.isArray(parsed) ? parsed : isRecord(parsed) && Array.isArray(parsed.installed) ? parsed.installed : null
+  if (!listed) throw new Error('Claude Code 扩展列表格式不受支持')
+  const installed = listed.filter((entry) => !isRecord(entry)
+    || (text(entry.status).toLowerCase() !== 'available' && entry.installed !== false))
+  const installedIds = new Set(installed.filter(isRecord).map((entry) => pluginKey('claude', entry)))
+  const catalogs = await mapWithConcurrency(marketplaces, CLAUDE_MARKETPLACE_READ_CONCURRENCY, async (marketplace) => {
+    try {
+      return { entries: parseClaudeMarketplaceManifest(marketplace.name, await readClaudeMarketplaceManifest(marketplace)), warning: null }
+    } catch (error) {
+      return { entries: [], warning: `Claude Code 插件市场「${marketplace.name}」的插件清单读取失败：${errorDetail(error)}` }
+    }
+  })
+  // CLI 的 --available 不列已经装了的（2.1.330 实测），这里照做：不然清单里写的版本会被当成「最新版」拿去比，
+  // Git 来源的插件版本号一不同就报「可更新」。
+  const available = catalogs.flatMap((catalog) => catalog.entries)
+    .filter((entry) => !installedIds.has(pluginKey('claude', entry)))
+  return {
+    list: { installed, available },
+    warnings: catalogs.flatMap((catalog) => (catalog.warning ? [catalog.warning] : [])),
+  }
 }
 
 /**
@@ -2093,15 +2226,21 @@ export class ProviderExtensionService {
     return false
   }
 
-  private async inspectClaudeMarketplaces(): Promise<{ names: string[]; reason: string | null }> {
+  private async inspectClaudeMarketplaces(): Promise<{
+    names: string[]
+    marketplaces: ClaudeMarketplaceLocation[]
+    reason: string | null
+  }> {
     try {
       const output = await this.invoke('claude', claudeMarketplaceListArgv(), {
         maxOutputBytes: MAX_OUTPUT_BYTES,
       })
-      return { names: parseClaudeMarketplaceNames(output), reason: null }
+      const marketplaces = parseClaudeMarketplaces(output)
+      return { names: marketplaces.map((entry) => entry.name), marketplaces, reason: null }
     } catch (error) {
       return {
         names: readClaudeSettingsMarketplaceNames(this.homeDirectory),
+        marketplaces: [],
         reason: `Claude Code 插件市场列表读取失败：${errorDetail(error)}`,
       }
     }
@@ -2273,15 +2412,25 @@ export class ProviderExtensionService {
       warnings.push(`${cliCatalog[provider].name} ${reason}`)
     }
 
+    // Claude Code 的市场列表，列插件和报市场状态都要用，只问一次。
+    const claudeMarketplaces = provider === 'claude' ? await this.inspectClaudeMarketplaces() : null
     if (!codexWithoutCli) {
       try {
         const output = await this.invoke(provider, pluginListArgv(provider), {
           cwd: provider === 'gemini' ? this.repositoryRoot ?? undefined : undefined,
           maxOutputBytes: MAX_OUTPUT_BYTES,
         })
-        const plugins = parseProviderPluginList(
+        let listed: unknown
+        if (claudeMarketplaces) {
+          const combined = await claudePluginListWithMarketplaces(output, claudeMarketplaces.marketplaces)
+          listed = combined.list
+          warnings.push(...combined.warnings)
+        } else {
+          listed = parseJson(output, `${cliCatalog[provider].name} 扩展列表`)
+        }
+        const plugins = pluginItemsFromList(
           provider,
-          output,
+          listed,
           checkedAt,
           // Gemini 的扩展装在用户目录下，启停不带 scope 时 CLI 也按 user 算；
           // 这里如实标 user，免得界面带着猜出来的 workspace 去启停（#488）。
@@ -2299,15 +2448,14 @@ export class ProviderExtensionService {
       }
     }
 
-    // 没有官方市场时 `plugin list --available` 只会返回空清单，界面必须能分辨
+    // 没有官方市场时可装的清单是空的，界面必须能分辨
     // 「这里没有可装的」和「市场还没加进来」。
     let marketplace: ProviderExtensionMarketplaceState | undefined
-    if (provider === 'claude') {
-      const inspection = await this.inspectClaudeMarketplaces()
+    if (claudeMarketplaces) {
       marketplace = {
         name: CLAUDE_OFFICIAL_MARKETPLACE_NAME,
-        registered: inspection.names.includes(CLAUDE_OFFICIAL_MARKETPLACE_NAME),
-        reason: inspection.reason,
+        registered: claudeMarketplaces.names.includes(CLAUDE_OFFICIAL_MARKETPLACE_NAME),
+        reason: claudeMarketplaces.reason,
       }
     } else if (provider === 'codex') {
       marketplace = {

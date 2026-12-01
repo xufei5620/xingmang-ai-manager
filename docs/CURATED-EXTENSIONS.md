@@ -125,9 +125,11 @@ Windows 上 npm 装出来的 `npx` / `npm` / `pnpm` / `yarn` 是 `.cmd` 批处�
 mkdir -p /tmp/probe && cd /tmp/probe && npm install --no-save @anthropic-ai/claude-code@<名单里的版本>
 export HOME=/tmp/probe/fakehome && mkdir -p $HOME
 ./node_modules/.bin/claude plugin marketplace add anthropics/claude-plugins-official
-./node_modules/.bin/claude plugin list --available --json   # 每条带 name / description / source / installCount
+cat $HOME/.claude/plugins/marketplaces/claude-plugins-official/.claude-plugin/marketplace.json   # 官方市场那份清单，每条带 name / description / source
 git -C $HOME/.claude/plugins/marketplaces/claude-plugins-official rev-parse HEAD   # 这就是 marketplaceCommit
 ```
+
+别用 `plugin list --available --json` 看官方市场：2.1.330 起它连带列出内置的整份插件目录（`anthropic-plugin-directory`，2026-11-29 实测 3784 条、2.27MB），官方市场那 317 条淹在里面；星芒的插件页也因此不再用它，见 `provider-extensions.ts` 的 `claudePluginListWithMarketplaces`。
 
 逐条看 `$HOME/.claude/plugins/marketplaces/claude-plugins-official/plugins/<名字>/` 下有没有 `hooks/`、`.mcp.json` 或脚本——有就不收，理由同上。
 

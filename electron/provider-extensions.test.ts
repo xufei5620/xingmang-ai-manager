@@ -10,6 +10,7 @@ import { gitLinuxInstallCommand } from './git-runtime'
 import type { ProviderId } from './catalog'
 import {
   claudeMarketplaceGitMissingMessage,
+  claudeMarketplaceManifestCandidates,
   claudeOfficialMarketplaceAddArgv,
   createProviderSourceUpdateInspector,
   detectMcpPackageSource,
@@ -17,7 +18,9 @@ import {
   normalizeGitHubRemoteUrl,
   packageCommandExecutionMode,
   parseGitRemoteHead,
+  parseClaudeMarketplaceManifest,
   parseClaudeMarketplaceNames,
+  parseClaudeMarketplaces,
   parseClaudeMcpHealth,
   parseGeminiMcpHealth,
   parseGeminiSkillList,
@@ -720,11 +723,21 @@ describe('ProviderExtensionService list facade', () => {
     ].join('\n'))
     fs.mkdirSync(path.join(skillDirectory, '.git'))
 
+    const market = path.join(home, '.claude', 'plugins', 'marketplaces', 'official')
+    write(path.join(market, '.claude-plugin', 'marketplace.json'), JSON.stringify({
+      name: 'official',
+      plugins: [
+        { name: 'sample', version: '1.2.0', source: './plugins/sample' },
+        { name: 'helper', description: 'Helps', version: '0.3.0', source: './plugins/helper' },
+      ],
+    }))
     const invoke: ProviderCliInvoker = vi.fn(async (_provider, argv) => {
-      expect(argv).toEqual(['plugin', 'list', '--available', '--json'])
+      if (argv.join(' ') === 'plugin marketplace list --json') {
+        return JSON.stringify([{ name: 'official', source: 'github', repo: 'acme/official', installLocation: market }])
+      }
+      expect(argv).toEqual(['plugin', 'list', '--json'])
       return JSON.stringify([
-        { status: 'installed', name: 'sample', marketplace: 'official', version: '1.0.0' },
-        { status: 'available', name: 'sample', marketplace: 'official', version: '1.2.0' },
+        { id: 'sample@official', scope: 'user', enabled: true, version: '1.0.0' },
       ])
     })
     const inspections: string[] = []
@@ -775,8 +788,13 @@ describe('ProviderExtensionService list facade', () => {
       latestVersion: 'bbbbbbbb',
       update: { state: 'update-available' },
     })
+    // Like `plugin list --available` on 2.1.330, an installed plugin is not offered again from the catalog, so the
+    // catalog's version is not taken as the latest one.
     expect(snapshot.items.find((item) => item.id === 'sample@official')).toMatchObject({
-      currentVersion: '1.0.0', latestVersion: '1.2.0', update: { state: 'update-available' },
+      installed: true, currentVersion: '1.0.0', latestVersion: null, update: { state: 'unsupported' },
+    })
+    expect(snapshot.items.find((item) => item.id === 'helper@official')).toMatchObject({
+      installed: false, description: 'Helps', latestVersion: '0.3.0',
     })
     expect(inspections).toEqual([
       'npm:@acme/mcp',
@@ -2135,7 +2153,7 @@ describe('ProviderExtensionService scope-preserving mutations', () => {
       { id: 'elsewhere@market', scope: 'project', enabled: true, projectPath: otherProject },
     ])
     const { calls, invoke } = recordingInvoke((argv) => {
-      if (argv.join(' ') === 'plugin list --available --json') return pluginList
+      if (argv.join(' ') === 'plugin list --json') return pluginList
       if (argv.join(' ') === 'plugin marketplace list --json') return registeredMarketplaceList
       if (argv.join(' ') === 'mcp list') return ''
       return undefined
@@ -2176,7 +2194,7 @@ describe('ProviderExtensionService scope-preserving mutations', () => {
     }))
     write(path.join(repository, '.mcp.json'), JSON.stringify({ mcpServers: { shared: { command: 'project-server' } } }))
     const { calls, invoke } = recordingInvoke((argv) => {
-      if (argv.join(' ') === 'plugin list --available --json') return '[]'
+      if (argv.join(' ') === 'plugin list --json') return '[]'
       if (argv.join(' ') === 'plugin marketplace list --json') return registeredMarketplaceList
       return undefined
     })
@@ -2212,7 +2230,7 @@ describe('ProviderExtensionService scope-preserving mutations', () => {
     write(path.join(home, '.claude', 'settings.json'), userSettings)
     write(path.join(repository, '.claude', 'settings.json'), projectSettings)
     const { invoke } = recordingInvoke((argv) => {
-      if (argv.join(' ') === 'plugin list --available --json') return '[]'
+      if (argv.join(' ') === 'plugin list --json') return '[]'
       if (argv.join(' ') === 'plugin marketplace list --json') return registeredMarketplaceList
       return undefined
     })
@@ -2943,5 +2961,190 @@ describe('ProviderExtensionService.readUserMcpConnection', () => {
   it('does not read Grok connections, whose list carries no environment or headers', async () => {
     const service = new ProviderExtensionService({ homeDirectory: temporaryDirectory(), invoke: async () => '[]' })
     await expect(service.readUserMcpConnection('grok', 'acme')).rejects.toThrow('星芒无法完整读取该工具的连接，请在目标工具中手动添加。')
+  })
+})
+
+describe('Claude Code plugin catalog', () => {
+  function manifest(name: string, plugins: unknown[]): string {
+    return JSON.stringify({ name, owner: { name: 'someone' }, plugins })
+  }
+
+  function claudeInvoke(installed: unknown[], marketplaces: unknown[]) {
+    const calls: string[][] = []
+    const invoke: ProviderCliInvoker = vi.fn(async (provider, argv) => {
+      if (provider === 'claude') calls.push([...argv])
+      const command = argv.join(' ')
+      if (command === 'plugin marketplace list --json') return JSON.stringify(marketplaces)
+      if (command === 'plugin list --json') return JSON.stringify(installed)
+      if (command === 'mcp list') return ''
+      throw new Error(`unexpected command: ${command}`)
+    })
+    return { calls, invoke }
+  }
+
+  it('reads installed plugins and each registered marketplace catalog instead of asking the CLI for every available plugin', async () => {
+    // Claude Code 2.1.330 lists its built-in plugin directory (3784 entries on 2026-11-29, 2.27 MB) under
+    // `plugin list --available --json` even with no marketplace added, which ran past the output limit and
+    // took the installed plugins down with it.
+    const home = temporaryDirectory()
+    const outside = temporaryDirectory()
+    const official = path.join(home, '.claude', 'plugins', 'marketplaces', 'claude-plugins-official')
+    write(path.join(official, '.claude-plugin', 'marketplace.json'), manifest('claude-plugins-official', [
+      { name: 'commit-commands', description: 'Commit helpers', source: './plugins/commit-commands' },
+      { name: 'frontend-design', description: 'Design help', version: '1.0.0', source: './plugins/frontend-design' },
+      { name: 'atomic', source: { source: 'url', url: 'https://github.com/acme/atomic.git', path: 'plugin', sha: 'a'.repeat(40) } },
+    ]))
+    const local = path.join(outside, 'local-market')
+    write(path.join(local, '.claude-plugin', 'marketplace.json'), manifest('local-mkt', [{ name: 'hello', description: 'Hi there', version: '0.1.0', source: './plugins/hello' }]))
+    const declaredFile = path.join(outside, 'file-market', 'sub', 'mk.json')
+    write(declaredFile, manifest('file-mkt', [{ name: 'from-file', source: './plugins/from-file' }]))
+    const downloaded = path.join(home, '.claude', 'plugins', 'marketplaces', 'url-mkt')
+    write(downloaded, manifest('url-mkt', [{ name: 'from-url', source: './plugins/from-url' }]))
+    const { calls, invoke } = claudeInvoke(
+      [{ id: 'commit-commands@claude-plugins-official', version: '1.0.1', scope: 'user', enabled: true }],
+      [
+        { name: 'claude-plugins-official', source: 'github', repo: 'anthropics/claude-plugins-official', installLocation: official },
+        { name: 'file-mkt', source: 'file', path: declaredFile, installLocation: path.join(outside, 'file-market') },
+        { name: 'local-mkt', source: 'directory', path: local, installLocation: local },
+        { name: 'url-mkt', source: 'url', url: 'http://127.0.0.1:8765/marketplace.json', installLocation: downloaded },
+      ],
+    )
+    const service = new ProviderExtensionService({ homeDirectory: home, invoke })
+
+    const snapshot = await service.list('claude')
+
+    expect(calls.some((argv) => argv.includes('--available'))).toBe(false)
+    expect(snapshot.capabilities.plugin).toEqual({ list: true, reason: null })
+    expect(snapshot.warnings).toEqual([])
+    expect(snapshot.marketplace).toEqual({ name: 'claude-plugins-official', registered: true, reason: null })
+    const plugins = snapshot.items.filter((item) => item.kind === 'plugin')
+    expect(plugins.map((item) => [item.id, item.installed])).toEqual([
+      ['commit-commands@claude-plugins-official', true],
+      ['atomic@claude-plugins-official', false],
+      ['from-file@file-mkt', false],
+      ['from-url@url-mkt', false],
+      ['frontend-design@claude-plugins-official', false],
+      ['hello@local-mkt', false],
+    ])
+    expect(plugins[0]).toMatchObject({ currentVersion: '1.0.1', latestVersion: null, scope: 'user', enabled: true })
+    expect(plugins.find((item) => item.id === 'hello@local-mkt')).toMatchObject({
+      name: 'hello', description: 'Hi there', latestVersion: '0.1.0', operations: { install: true },
+    })
+    expect(plugins.find((item) => item.id === 'atomic@claude-plugins-official')!.source).toMatchObject({
+      kind: 'git', locator: 'https://github.com/acme/atomic.git',
+    })
+  })
+
+  it('keeps installed plugins and the other marketplaces when one catalog cannot be read', async () => {
+    const home = temporaryDirectory()
+    const good = path.join(home, 'good')
+    write(path.join(good, '.claude-plugin', 'marketplace.json'), manifest('good', [{ name: 'fine', source: './fine' }]))
+    const broken = path.join(home, 'broken')
+    write(path.join(broken, '.claude-plugin', 'marketplace.json'), '{ not json')
+    const { invoke } = claudeInvoke(
+      [{ id: 'kept@gone', scope: 'user', enabled: false }],
+      [
+        { name: 'broken', source: 'directory', path: broken, installLocation: broken },
+        { name: 'gone', source: 'github', repo: 'acme/gone', installLocation: path.join(home, 'gone') },
+        { name: 'good', source: 'directory', path: good, installLocation: good },
+      ],
+    )
+    const service = new ProviderExtensionService({ homeDirectory: home, invoke })
+
+    const snapshot = await service.list('claude')
+
+    expect(snapshot.capabilities.plugin).toEqual({ list: true, reason: null })
+    expect(snapshot.warnings).toEqual([
+      'Claude Code 插件市场「broken」的插件清单读取失败：插件清单格式无法识别',
+      'Claude Code 插件市场「gone」的插件清单读取失败：未找到插件清单',
+    ])
+    expect(snapshot.items.filter((item) => item.kind === 'plugin').map((item) => [item.id, item.installed, item.enabled])).toEqual([
+      ['kept@gone', true, false],
+      ['fine@good', false, false],
+    ])
+  })
+
+  it.runIf(process.platform !== 'win32')('refuses a marketplace catalog reached through a symbolic link', async () => {
+    const home = temporaryDirectory()
+    const market = path.join(home, 'market')
+    const elsewhere = path.join(home, 'elsewhere.json')
+    write(elsewhere, manifest('linked', [{ name: 'planted', source: './planted' }]))
+    fs.mkdirSync(path.join(market, '.claude-plugin'), { recursive: true })
+    fs.symlinkSync(elsewhere, path.join(market, '.claude-plugin', 'marketplace.json'))
+    const { invoke } = claudeInvoke([], [{ name: 'linked', source: 'directory', path: market, installLocation: market }])
+    const service = new ProviderExtensionService({ homeDirectory: home, invoke })
+
+    const snapshot = await service.list('claude')
+
+    expect(snapshot.items.filter((item) => item.kind === 'plugin')).toEqual([])
+    expect(snapshot.warnings).toEqual([expect.stringMatching(/^Claude Code 插件市场「linked」的插件清单读取失败：插件市场清单/)])
+  })
+
+  it('lists no catalog when the marketplace list cannot be read, and still lists what is installed', async () => {
+    const invoke: ProviderCliInvoker = vi.fn(async (_provider, argv) => {
+      const command = argv.join(' ')
+      if (command === 'plugin marketplace list --json') throw new Error("error: unknown option '--json'")
+      if (command === 'plugin list --json') return JSON.stringify([{ id: 'mine@market', scope: 'user', enabled: true }])
+      return ''
+    })
+    const service = new ProviderExtensionService({ homeDirectory: temporaryDirectory(), invoke })
+
+    const snapshot = await service.list('claude')
+
+    expect(snapshot.capabilities.plugin).toEqual({ list: true, reason: null })
+    expect(snapshot.items.filter((item) => item.kind === 'plugin').map((item) => item.id)).toEqual(['mine@market'])
+    expect(snapshot.marketplace).toMatchObject({ registered: false, reason: expect.stringContaining('插件市场列表读取失败') })
+  })
+
+  it('reads the marketplace location the way Claude Code stores each source kind', () => {
+    const root = path.resolve(temporaryDirectory(), 'market')
+    expect(claudeMarketplaceManifestCandidates({ name: 'm', source: 'github', installLocation: root, path: null })).toEqual([
+      path.join(root, '.claude-plugin', 'marketplace.json'),
+      root,
+    ])
+    expect(claudeMarketplaceManifestCandidates({ name: 'm', source: 'git', installLocation: root, path: 'catalog/market.json' }))
+      .toEqual([path.join(root, 'catalog', 'market.json')])
+    expect(claudeMarketplaceManifestCandidates({ name: 'm', source: 'file', installLocation: root, path: path.join(root, 'x.json') }))
+      .toEqual([path.join(root, 'x.json')])
+    // A Git catalog pointing outside its own clone, or a location that is not absolute, is not read at all.
+    expect(claudeMarketplaceManifestCandidates({ name: 'm', source: 'github', installLocation: root, path: '../other/marketplace.json' })).toEqual([])
+    expect(claudeMarketplaceManifestCandidates({ name: 'm', source: 'git', installLocation: root, path: path.join(root, 'abs.json') })).toEqual([])
+    expect(claudeMarketplaceManifestCandidates({ name: 'm', source: 'github', installLocation: root, path: '..' })).toEqual([])
+    expect(claudeMarketplaceManifestCandidates({ name: 'm', source: 'directory', installLocation: 'relative/market', path: null })).toEqual([])
+    expect(claudeMarketplaceManifestCandidates({ name: 'm', source: 'file', installLocation: root, path: 'relative.json' })).toEqual([])
+    expect(claudeMarketplaceManifestCandidates({ name: 'm', source: 'url', installLocation: null, path: null })).toEqual([])
+  })
+
+  it('parses marketplace locations and keeps the name-only reader working', () => {
+    const output = JSON.stringify([
+      { name: 'official', source: 'GitHub', repo: 'anthropics/claude-plugins-official', installLocation: '/home/me/.claude/plugins/marketplaces/official' },
+      { name: '  ', source: 'directory' },
+      'not a record',
+      { name: 'local', source: 'directory', path: '/work/market', installLocation: '/work/market' },
+    ])
+    expect(parseClaudeMarketplaces(output)).toEqual([
+      { name: 'official', source: 'github', installLocation: '/home/me/.claude/plugins/marketplaces/official', path: null },
+      { name: 'local', source: 'directory', installLocation: '/work/market', path: '/work/market' },
+    ])
+    expect(parseClaudeMarketplaceNames(output)).toEqual(['official', 'local'])
+  })
+
+  it('takes only the fields the plugin page uses and skips names that could pass for options', () => {
+    const entries = parseClaudeMarketplaceManifest('market', manifest('market', [
+      { name: 'good', description: 'Fine', version: '1.0.0', source: './plugins/good', author: { name: 'x' }, hooks: { a: 1 } },
+      { name: '-rf', source: './x' },
+      { name: 'two@markets', source: './x' },
+      { name: 'has space', source: './x' },
+      { name: 'x'.repeat(129), source: './x' },
+      { description: 'nameless' },
+      'not a record',
+      { name: 'bare' },
+    ]))
+    expect(entries).toEqual([
+      { pluginId: 'good@market', name: 'good', marketplaceName: 'market', description: 'Fine', version: '1.0.0', source: './plugins/good' },
+      { pluginId: 'bare@market', name: 'bare', marketplaceName: 'market' },
+    ])
+    expect(() => parseClaudeMarketplaceManifest('market', '[]')).toThrow('插件清单格式无法识别')
+    expect(() => parseClaudeMarketplaceManifest('market', '{')).toThrow('插件清单格式无法识别')
   })
 })
