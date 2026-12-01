@@ -545,11 +545,29 @@ function conversationTitle(value: unknown): string | null {
 
 /**
  * 接着已有对话时套上的遥控规矩：Codex 的试验字段 collaborationMode（initialize 要开 experimentalApi），由
- * thread/settings/update 写进这份对话，之后每一句都作为一段 developer 消息带上，电脑上接着聊也还在（yoyo 2026-11-22
- * 知道并同意，接对话第 10、20 句）。mode 用 default（普通对话，不是计划模式）；型号、推理强度照原对话的，不另改。
+ * thread/settings/update 写进这份对话，Codex 记着、再接时原样报回来，applyRemoteRules 靠这一点核这一版认不认试验字段。
+ * mode 用 default（普通对话，不是计划模式）；型号、推理强度照原对话的，不另改。
+ *
+ * 它只在型号自己没带「对话模式」说明时才会发给模型：Codex 先用型号名单里的 model_messages.collaboration_modes，
+ * 没有才用这里写的（codex-rs core/src/context/world_state/collaboration_mode.rs）。随包名单里 GPT-6 系列都带着，所以
+ * 真正把规矩送到模型的是 buildRemoteRulesContext。
  */
 export function buildRemoteCollaborationMode(model: string, reasoningEffort: string | null): Record<string, unknown> {
   return { mode: 'default', settings: { model, reasoning_effort: reasoningEffort, developer_instructions: developerInstructions } }
+}
+
+/** Codex 把附加说明包成 <key>…</key> 发给模型，同一个 key 同一段字只发一次。 */
+export const remoteRulesContextKey = 'xingmang_remote_rules'
+
+/**
+ * 接着已有对话时每一句 turn/start 带上的遥控规矩：Codex 的试验字段 additionalContext（同样要 experimentalApi），
+ * application 这一种作为一段 developer 消息发给模型，留在这份对话的记录里，电脑上接着聊也还在（yoyo 2026-11-22 知道并
+ * 同意，接对话第 10、20 句）。2026-11-30 巡检查出 collaborationMode 里的规矩在 GPT-6 系列上被型号自带的说明顶掉、
+ * 模型收不到；这一项 Codex 0.169.0、0.171.0、0.172.0 在沙箱里用 gpt-6.2-sol 和 gpt-5.5 都实测送到了，同一段每句都带
+ * 也只发一次，Codex 重开以后电脑上再接，记录里也还在。
+ */
+export function buildRemoteRulesContext(): Record<string, { value: string; kind: 'application' }> {
+  return { [remoteRulesContextKey]: { value: developerInstructions, kind: 'application' } }
 }
 
 /** 「手机端的对话」选的那段还算不算数：它所在的文件夹得是正在用的那个，换了文件夹就回到新对话。 */
@@ -1074,6 +1092,11 @@ interface ChannelRuntime {
    * 比这一档宽（startedSandboxExceeds），第一句就降下来。
    */
   threadPermission: RemotePermission | 'exceeds'
+  /**
+   * 这份对话是接着电脑上已有的那段（resumeConversation）：每一句的 turn/start 都带上遥控规矩的附加说明
+   * （buildRemoteRulesContext）。跟 threadModel 一样，只在 threadId 有值时算数。新开的对话规矩在 thread/start 里，不另带。
+   */
+  threadResumed: boolean
   /** 手机上最近一次发「对话」列出来的那几段，「对话 N」照这个次序认；还没列过是 null。 */
   conversationChoices: ListedConversation[] | null
   /** 手机上最近一次发「文件夹」列出来的那几个（M18），「文件夹 N」照这份认；还没列过是 null，照电脑上现在的单子认。 */
@@ -1165,6 +1188,7 @@ function emptyRuntime(id: RemoteChannelId): ChannelRuntime {
     threadId: null,
     threadModel: null,
     threadPermission: 'default',
+    threadResumed: false,
     conversationChoices: null,
     folderChoices: null,
     threadLost: false,
@@ -3415,6 +3439,7 @@ export class CodexRemoteService {
     // null = 不另选型号：照原对话的；「手机端使用的模型」单独选了的，下一句照常带上（turnModel）。
     runtime.threadModel = null
     runtime.threadPermission = fits ? permission : 'exceeds'
+    runtime.threadResumed = true
     runtime.threadLost = false
     return fits ? null : permission
   }
@@ -3425,8 +3450,9 @@ export class CodexRemoteService {
    * 先用 thread/settings/update 写进这份对话，再接一次（同一份 Codex 里接的就是开着的这份，不重读记录），看 Codex
    * 答回来的 collaborationMode 是不是这一段。不是，或者 Codex 明着不认这个请求，就是这一版接不了：手机上的话一句都
    * 不交给它，记下这一版，之后列对话、选对话都直接说不支持。等不到回执、Codex 停了这类一时的错照原样抛，按「接不上」说。
-   * Codex 0.169.0 和 0.171.0 在沙箱里实测过：写进去以后再接答回来的就是这一段，下一句发给模型的请求里也带着它，
-   * 换了型号也还在；字段名写错时 Codex 照样回成功，再接答回来的没有这一段。
+   * Codex 0.169.0、0.171.0、0.172.0 在沙箱里实测过：写进去以后再接答回来的就是这一段；字段名写错时 Codex 照样回成功，
+   * 再接答回来的没有这一段。答回来对得上只说明这一版认试验字段，不说明模型收到了：GPT-6 系列上这段会被型号自带的说明
+   * 顶掉，送到模型靠的是每句 turn/start 带的 buildRemoteRulesContext（2026-11-30 巡检查出）。
    */
   private async applyRemoteRules(client: CodexAppServerClient, params: Record<string, unknown>, resumed: ResumedThread): Promise<void> {
     try {
@@ -3748,6 +3774,7 @@ export class CodexRemoteService {
         runtime.threadId = thread
         runtime.threadModel = wantedModel
         runtime.threadPermission = exceeds ? 'exceeds' : wantedPermission
+        runtime.threadResumed = false
         runtime.threadLost = false
       }
       const threadId = runtime.threadId
@@ -3762,6 +3789,8 @@ export class CodexRemoteService {
         input: [{ type: 'text', text, text_elements: [] }, ...images.map((image) => ({ type: 'localImage', path: image }))],
         ...(model ? { model } : {}),
         ...(permissionChanged ? { approvalPolicy: remoteApprovalPolicy, approvalsReviewer: 'user', sandboxPolicy: buildRemoteSandboxPolicy(wantedPermission) } : {}),
+        // 接着的已有对话：规矩靠 collaborationMode 送不到 GPT-6 系列（见 buildRemoteRulesContext），每一句都带上，Codex 自己去重。
+        ...(runtime.threadResumed ? { additionalContext: buildRemoteRulesContext() } : {}),
       })
       awaitingTurnStart = null
       if (runtime.threadId === threadId) {
