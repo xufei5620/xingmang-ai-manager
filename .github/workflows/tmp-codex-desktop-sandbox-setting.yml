@@ -33,30 +33,27 @@ jobs:
           grep -rho '"version": *"[^"]*"' out/package.json || true
           ls out/node_modules/@openai 2>/dev/null || true
 
-      - name: Dump config write path
+      - name: Dump query client online handling
         run: |
           set -eu
           cd /tmp/probe
           cat > dump.py <<'PY'
           import os, re, glob
-          def show(path, pat, before=600, after=2600, limit=4):
-              b = open(path, encoding='utf-8', errors='replace').read()
-              for i, m in enumerate(re.finditer(pat, b)):
-                  if i >= limit:
-                      break
-                  s = max(0, m.start() - before); e = min(len(b), m.end() + after)
-                  print('---', path, pat, m.start())
-                  print(b[s:e].replace('\n', ' '))
-          f = glob.glob('out/webview/assets/async/181649.*.js')[0]
-          show(f, r'\[q,X\]|q,X\]=', before=1500, after=600, limit=2)
-          show(f, r'H=n\("[^"]+"\)|,H=n\(', before=100, after=200, limit=2)
-          for g in glob.glob('out/webview/assets/**/*.js', recursive=True):
-              b = open(g, encoding='utf-8', errors='replace').read()
-              if 'projectWrite' in b and 'expectedVersion' in b and g != f:
-                  show(g, r'projectWrite', before=2500, after=2500, limit=2)
-              if '"config/value/write"' in b:
-                  show(g, r'"config/value/write"', before=1200, after=1200, limit=2)
-          for g in glob.glob('out/.vite/build/*.js'):
-              show(g, r'"config/value/write"|"config/batchWrite"', before=1500, after=1500, limit=3)
+          files = [g for g in glob.glob('out/webview/assets/**/*.js', recursive=True)]
+          def show(pat, before=500, after=900, limit=8):
+              n = 0
+              for g in files:
+                  b = open(g, encoding='utf-8', errors='replace').read()
+                  for m in re.finditer(pat, b):
+                      s = max(0, m.start() - before); e = min(len(b), m.end() + after)
+                      print('---', g, pat, m.start())
+                      print(b[s:e].replace('\n', ' '))
+                      n += 1
+                      if n >= limit:
+                          return
+          show(r'networkMode', before=400, after=400, limit=12)
+          show(r'setOnline\(', before=900, after=600, limit=6)
+          show(r'new [A-Za-z_$][\w$]*\(\{defaultOptions:', before=200, after=1200, limit=4)
+          show(r'navigator\.onLine', before=600, after=600, limit=6)
           PY
-          python3 -I dump.py | head -c 700000
+          python3 -I dump.py | head -c 500000
