@@ -87,6 +87,11 @@ node node_modules/electron/install.js
 照上面的办法把 `electron-v$V-win32-x64.zip` 用 curl 下进同一个缓存目录再打，打包器照样按 `checksums.json` 核对。
 Linux 目录包把 `--win` 换成 `--linux dir`、加 `XINGMANG_LINUX_PACKAGE=1`。Mac 包不在容器里打（项目规矩）。
 
+**抬只在打包时用的依赖（比如 overrides 里的 minimatch）时怎么比打包前后**（12-02 验）：
+- 改完 `package.json` 的 overrides 版本号，`npm install --package-lock-only` 可能留着某一份旧的嵌套副本不换（12-02 抬 minimatch 时 `node_modules/app-builder-lib/node_modules/minimatch` 一直是旧版，`npm update` 也不动，`audit:ci` 照样红）。从锁文件里删掉那一条再跑一次 `npm install --package-lock-only`，它就按新版本重新放；改完用 `npm ls <包> --package-lock-only` 看每份都对。
+- 先 `npm run compile` 一次，旧依赖、新依赖各 `npm ci` 一遍，用同一份编好的产物各打一次 Linux、Windows 目录包（`XINGMANG_OUTPUT_DIR` 分开放），逐文件比 SHA-256，`resources/app.asar` 用 `@electron/asar` 的 `extractAll` 解开再比。正常只差包里 `package.json` 的 overrides 那几行，以及 Windows 主程序里跟着变的 asar 校验值。
+- Mac 那半：打包时 `NODE_OPTIONS=--require <记录脚本>` 把 electron-builder 每次 `new Minimatch(规则, 选项)` 记下来，再加上 Mac 自己的 `extraResources` 过滤（`macos-system-proxy-${arch}` 展开成 arm64、x64），拿新旧两版在 `platform` 为 darwin、linux、win32 下对仓库里的全部路径各判一遍（目录另判 `partial`），结果一条不差才算。12-02 抬到 11.0.9 时 32 条规则、2 万多个路径、394 万次判断 0 差别。
+
 ## 5. 容器能连哪些网站
 
 出网都经过一个代理，只放行一部分主机。（下表 11-11 用 `curl -I` 各试过一次，12-01 又试了一遍，两次一样的不另标）
