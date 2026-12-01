@@ -149,6 +149,16 @@
   再经浏览器级 CDP 连接往它自己的界面页面挂新文档脚本并换当前页（`electron/antigravity-desktop-cdp.ts`）。连接一直挂着，
   刷新和新窗口接着换；没换成照旧英文、只记日志，不加界面文字。Windows 上经资源管理器打开带不上参数，这一半没接。
 - 跟首页加 Antigravity 两张卡同一件事：客户那句并进本版「首页新增 Antigravity 命令行和 Antigravity 桌面端……」，更新页仍是 60 句。
+- Antigravity 能切回官方账号了（#2223，yoyo 11-28 报「antigravity 无法切换官方账号」，12-01「现在已知的问题都修复到0.2.25」赶进 0.2.25）。原来没有账号来源这一说：首页两张卡没有切换入口，
+  星芒写的四个 `AGY_LLM_GATEWAY_*` 变量也从来不撤，每次「安装」「打开」都重写一遍，换账号、换线路后 `follow` 还会重签重写，
+  Windows 上客户自己从开始菜单打开的也一直是中转。现在设置里记一个 `antigravityOfficial`（两张卡共用），新通道
+  `antigravity:switch-source`（`ipc-contract.ts` / `preload.ts` / `ipc-channel-policy.ts`）。切回官方：先记下，再撤掉星芒写的那份
+  （Windows 只删跟写进去的一字不差的值，删了才通知系统，受限语言模式走注册表命令；Mac 删 `gateway.sh` / `gateway.fish`，启动文件那段留着），
+  客户自己接的网关不碰；记着官方时不签密钥、不写设置，安装不配，`follow` 不跟，检测不读环境，打开前再撤一遍，
+  起它时把星芒自己环境里继承来的那四个变量剔掉；写设置那一步碰上官方直接拒绝，排在队里的打开不会替官方写回去。
+  改用当前账号走点「打开」时那一套（要先登录）。界面：装好以后来源牌能点开（当前账号 / Google 账号），「…」里有「改用当前账号 / 切回官方账号」，
+  两张卡一起换。
+- 跟上一条同一件事：客户那句并进本版「首页新增 Antigravity 命令行和 Antigravity 桌面端……」（yoyo 11-29 回「都确认」），更新页仍是 60 句。
 - `backups.test.ts`「restores the oldest backup even when pruning runs at the retention limit」占满 200 份配额时，
   只整份复制要恢复的那一份，其余 199 份建空文件夹（prune 只按文件夹名数配额），再断言第二旧的那份被清掉。
   以前 200 份都整份复制，Windows runner 上这一段偶尔慢十几倍，11-22 在 main 上撞了 30 秒（#2084）。
