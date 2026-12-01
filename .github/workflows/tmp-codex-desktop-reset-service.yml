@@ -1,0 +1,125 @@
+# 临时：核 Codex 桌面端新版自带的后台服务会不会挡住「重置 Codex」（Reset-AppxPackage），核完就删
+name: tmp-codex-desktop-reset-service
+
+on:
+  push:
+    branches: [claude/project-thread-npr8sc]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Download official package and read its manifest
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path C:\probe | Out-Null
+          Set-Location C:\probe
+          & curl.exe -fsSL --max-time 60 https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json -o manifest.json
+          Get-Content manifest.json -Raw | Select-Object -First 1
+          & curl.exe -fsSL --max-time 900 https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix -o pkg.msix
+          (Get-Item pkg.msix).Length
+          & tar.exe -xf pkg.msix AppxManifest.xml
+          Get-Content AppxManifest.xml -Raw
+          [System.Environment]::OSVersion.VersionString
+          (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').ProductName
+
+      - name: Install and look at the packaged service
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location C:\probe
+          $t = Get-Date
+          Add-AppxPackage -Path C:\probe\pkg.msix -ErrorAction Stop
+          'install took ' + [int]((Get-Date) - $t).TotalSeconds + ' s'
+          Get-AppxPackage -Name 'OpenAI.Codex*' | Format-List Name, PackageFullName, PackageFamilyName, Status, SignatureKind, InstallLocation
+          Get-CimInstance Win32_Service -Filter "Name LIKE '%Codex%'" | Format-List Name, DisplayName, State, StartMode, StartName, PathName, ProcessId
+          foreach ($s in @(Get-CimInstance Win32_Service -Filter "Name LIKE '%Codex%'")) {
+            '--- sc qc ' + $s.Name
+            & sc.exe qc $s.Name
+            '--- sc sdshow ' + $s.Name
+            & sc.exe sdshow $s.Name
+            '--- sc qtriggerinfo ' + $s.Name
+            & sc.exe qtriggerinfo $s.Name
+          }
+
+      - name: Reset while the service runs
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $pkg = Get-AppxPackage -Name 'OpenAI.Codex*' | Select-Object -First 1
+          $svc = Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1
+          if (-not $svc) { 'no CodexSandboxService in this package'; exit 0 }
+          if ($svc.State -ne 'Running') {
+            'service was ' + $svc.State + ' after install, starting it'
+            try { Start-Service -Name $svc.Name -ErrorAction Stop } catch { 'start failed: ' + $_.Exception.Message }
+            Start-Sleep -Seconds 3
+          }
+          Get-CimInstance Win32_Service -Filter ("Name='" + $svc.Name + "'") | Format-List Name, State, ProcessId
+          Get-CimInstance Win32_Process -Filter "Name LIKE '%codex%' OR Name='ChatGPT.exe'" | Format-List ProcessId, Name, ExecutablePath
+          $t = Get-Date
+          try {
+            Reset-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop
+            'RESET WITH SERVICE RUNNING: ok in ' + [int]((Get-Date) - $t).TotalSeconds + ' s'
+          } catch {
+            'RESET WITH SERVICE RUNNING: failed in ' + [int]((Get-Date) - $t).TotalSeconds + ' s'
+            'type ' + $_.Exception.GetType().FullName
+            'hresult 0x' + ('{0:X8}' -f $_.Exception.HResult)
+            'message ' + $_.Exception.Message
+            'fqid ' + $_.FullyQualifiedErrorId
+          }
+          Get-CimInstance Win32_Service -Filter ("Name='" + $svc.Name + "'") | Format-List Name, State, ProcessId
+          Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Level = 2, 3; StartTime = $t.AddSeconds(-5) } -MaxEvents 12 -ErrorAction SilentlyContinue | ForEach-Object { '' + $_.Id + ' ' + ($_.Message -replace '\s+', ' ') }
+
+      - name: Reset after stopping the service
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $pkg = Get-AppxPackage -Name 'OpenAI.Codex*' | Select-Object -First 1
+          $svc = Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1
+          if (-not $svc) { exit 0 }
+          if ($svc.State -ne 'Running') {
+            try { Start-Service -Name $svc.Name -ErrorAction Stop; Start-Sleep -Seconds 3 } catch { 'start failed: ' + $_.Exception.Message }
+          }
+          $t = Get-Date
+          try { Stop-Service -Name $svc.Name -Force -ErrorAction Stop; 'stop took ' + [int]((Get-Date) - $t).TotalSeconds + ' s' } catch { 'stop failed: ' + $_.Exception.Message }
+          Get-CimInstance Win32_Service -Filter ("Name='" + $svc.Name + "'") | Format-List Name, State, ProcessId
+          $t = Get-Date
+          try {
+            Reset-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop
+            'RESET AFTER STOP: ok in ' + [int]((Get-Date) - $t).TotalSeconds + ' s'
+          } catch {
+            'RESET AFTER STOP: failed in ' + [int]((Get-Date) - $t).TotalSeconds + ' s'
+            'hresult 0x' + ('{0:X8}' -f $_.Exception.HResult)
+            'message ' + $_.Exception.Message
+          }
+          Get-CimInstance Win32_Service -Filter ("Name='" + $svc.Name + "'") | Format-List Name, State, StartMode, ProcessId
+          Get-AppxPackage -Name 'OpenAI.Codex*' | Format-List PackageFullName, Status
+
+      - name: Can a standard user stop the service
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $svc = Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1
+          if (-not $svc) { exit 0 }
+          if ($svc.State -ne 'Running') { try { Start-Service -Name $svc.Name -ErrorAction Stop; Start-Sleep -Seconds 3 } catch { 'start failed: ' + $_.Exception.Message } }
+          $name = 'xmprobe'
+          $bytes = New-Object byte[] 24
+          [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+          $plain = 'Aa1!' + [Convert]::ToBase64String($bytes)
+          $secure = ConvertTo-SecureString $plain -AsPlainText -Force
+          New-LocalUser -Name $name -Password $secure -AccountNeverExpires | Out-Null
+          $cred = New-Object System.Management.Automation.PSCredential ($name, $secure)
+          $out = 'C:\probe\stdstop.txt'
+          New-Item -ItemType File -Force -Path $out | Out-Null
+          icacls.exe $out /grant ($name + ':F') | Out-Null
+          $cmd = "& sc.exe stop '" + $svc.Name + "' *> '" + $out + "'; 'exit ' + `$LASTEXITCODE | Add-Content '" + $out + "'; whoami /groups | Select-String 'Mandatory|BUILTIN' | Add-Content '" + $out + "'"
+          try {
+            $p = Start-Process -FilePath "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList '-NoProfile', '-NonInteractive', '-Command', $cmd -Credential $cred -LoadUserProfile -WorkingDirectory C:\probe -PassThru -Wait
+            'standard user process exit ' + $p.ExitCode
+          } catch { 'could not start as standard user: ' + $_.Exception.Message }
+          Get-Content $out -ErrorAction SilentlyContinue
+          Get-CimInstance Win32_Service -Filter ("Name='" + $svc.Name + "'") | Format-List Name, State
+          Remove-LocalUser -Name $name -ErrorAction SilentlyContinue
