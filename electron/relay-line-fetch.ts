@@ -373,7 +373,9 @@ export function createRelayLineFetch(router: RelayLineRouter, base: typeof fetch
     }
   }
   function blockedOnDirectLine(siteId: RelayRouteSiteId, path: string): boolean {
-    if (primaryOnlyPaths[siteId]?.has(path)) return true
+    return Boolean(primaryOnlyPaths[siteId]?.has(path)) || rememberedBlocked(siteId, path)
+  }
+  function rememberedBlocked(siteId: RelayRouteSiteId, path: string): boolean {
     const key = blockedKey(siteId, path)
     const at = blockedOnDirect.get(key)
     if (at === undefined) return false
@@ -419,9 +421,12 @@ export function createRelayLineFetch(router: RelayLineRouter, base: typeof fetch
       log('info', 'relay.line.fallback', '走着的那条线路这次没走通，改走另一条重发', { siteId, from: line, to: other, reason, method, path })
     }
     // 线路2的白名单挡下了这个接口：记日志，也记下来，之后一阵子这个接口直接走线路1（relayLineBlockedMemoryMs）。
+    // 一起出发的几个请求（对话页一次读三个分组的模型）在头一个被挡回来之前都走上了线路2，会各被挡一次：照样各自
+    // 改走线路1，日志只记头一个，不然同一秒刷好几条一样的。
     function noteBlocked(message: string): void {
+      const known = rememberedBlocked(siteId, path)
       rememberBlocked(siteId, path)
-      log('warn', 'relay.line.blocked', message, { siteId, line: 'direct', method, path })
+      if (!known) log('warn', 'relay.line.blocked', message, { siteId, line: 'direct', method, path })
     }
     // 退到的是直连，直连回的却是白名单 404：那张网页只说明直连不放行这个接口，盖掉的是走着那条真正的错
     // （连接被切断、网关错误页），客户看到「HTTP 404」会和客服一起找错方向。交回走着那条的结果（#1157 第 2 条）。
