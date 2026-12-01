@@ -1135,7 +1135,8 @@
   存着的记录不带。创作页的红字、按钮、说明在 `features/chat/ChatPage.tsx` 的 `ErrorLine`，状态在 `useChatController` 的 `imageDownloads`
   （换账号、重读历史作废），渲染层按 `ai-image-download-messages.ts` 的原文认是哪种失败。画布那半在 xingmang-canvas 内核里做完再同步进来
   （`runtime/download-recovery.ts`、节点「生成失败」框）。用例：`ai-image-service`、`canvas-run-download-recovery`、`canvas-run-service`、
-  `canvas-run-store`、`canvas-run-charges`、`canvas-request-parser`、`canvas-window`、`ipc` 的单测，创作页 `state.test.ts` 和浏览器回归。
+  `canvas-run-store`、`canvas-run-charges`、`canvas-request-parser`、`canvas-window`、`ipc` 的单测，创作页 `state.test.ts` 和浏览器回归。这一版给客户看的已满 60 句，客户那句按 yoyo 12-01 回的「重下并句」
+  并进「生成的图片未能存入作品库时」那一句。
 - 构建依赖审计里 picomatch（GHSA-fc5q-39xc-vjpf）的临时放行删掉（原定北京 12-15 到期）。GitHub 11-18 撤回了这条公告，
   picomatch 维护者在 micromatch/picomatch#235 说不收不可信的 glob 规则就不是漏洞，npm audit 从此不再报它；
   picomatch 没发新版，树里还是 4.0.5，依赖不动。放行表现在是空的，npm audit 报出任何一条公告都会让审计变红。
