@@ -479,6 +479,14 @@ function imageMimeType(bytes) {
   return null
 }
 
+// 上游单张最多收约 24MB，本机按 20MB 拦，超过的不读进来。写明超了多少，客户才知道要缩到多小。
+// 与技能脚本 generate.mjs 的同名函数同一句话。
+function inputImageTooLarge(name, size) {
+  const megabyte = 1024 * 1024
+  const over = size - MAX_INPUT_IMAGE_BYTES
+  return `参考图「${name}」为 ${(Math.ceil((size / megabyte) * 10) / 10).toFixed(1)}MB，超过单张 20MB 的上限 ${(Math.ceil((over / megabyte) * 10) / 10).toFixed(1)}MB。尚未开始生成，未产生扣费。请将图片缩小或另存为 JPEG 后重试。`
+}
+
 /**
  * Only a real image the user pointed at goes out. The content check (not the
  * extension) keeps a prompt-injected "edit ~/.ssh/id_rsa" from uploading an
@@ -494,9 +502,9 @@ async function readInputImage(filePath) {
     handle = await open(filePath, 'r')
     const info = await handle.stat()
     if (!info.isFile() || info.ino !== linkInfo.ino || info.dev !== linkInfo.dev) throw new Error('changed')
-    if (info.size > MAX_INPUT_IMAGE_BYTES) throw new ImageError(`原图太大（超过 20MB）：${path.basename(filePath)}`)
+    if (info.size > MAX_INPUT_IMAGE_BYTES) throw new ImageError(inputImageTooLarge(path.basename(filePath), info.size))
     const bytes = await handle.readFile()
-    if (bytes.length > MAX_INPUT_IMAGE_BYTES) throw new ImageError(`原图太大（超过 20MB）：${path.basename(filePath)}`)
+    if (bytes.length > MAX_INPUT_IMAGE_BYTES) throw new ImageError(inputImageTooLarge(path.basename(filePath), bytes.length))
     const mimeType = imageMimeType(bytes)
     if (!mimeType) throw new Error('not an image')
     return { bytes, mimeType, name: path.basename(filePath) }
@@ -601,20 +609,25 @@ function encodedImage(payload, family) {
   return payload?.data?.[0]?.b64_json
 }
 
-async function requestImage(origin, apiKey, input, images) {
+async function requestImage(origin, apiKey, input, images, helper = null) {
   const request = requestBody(input, images, apiKey)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
-  let response
-  let bytes
-  try {
-    response = await fetch(`${origin}${request.pathname}`, {
+  // 带参考图的请求另有一道：60 秒还没传完就中断，不让客户等满 300 秒。
+  const upload = images.length && helper ? helper.createUploadWatch(() => controller.abort()) : null
+  function send() {
+    return fetch(`${origin}${request.pathname}`, {
       method: 'POST',
       redirect: 'manual',
       signal: controller.signal,
       headers: request.headers,
       body: request.body,
     })
+  }
+  let response
+  let bytes
+  try {
+    response = await (upload ? upload.run(send) : send())
     if (response.status >= 300 && response.status < 400) {
       await response.body?.cancel().catch(() => undefined)
       throw new ImageError('图片服务返回了重定向，已拒绝')
@@ -622,11 +635,14 @@ async function requestImage(origin, apiKey, input, images) {
     bytes = await readLimited(response)
   } catch (error) {
     if (error instanceof ImageError) throw error
+    // 传不完同样不换 Key、不换型号：换了还得从头再传一遍。
+    if (upload?.stalled()) throw new ImageError(helper.UPLOAD_STALLED_MESSAGE)
     if (error?.name === 'AbortError') throw new ImageError('画图超时（300 秒），可以把画质调低再试')
     // 连不上不换 Key 也不换型号：换了一样连不上。
     throw new ImageError('连不上图片服务，请检查网络后再试')
   } finally {
     clearTimeout(timer)
+    upload?.stop()
   }
   let payload
   try { payload = JSON.parse(bytes.toString('utf8')) } catch { payload = null }
@@ -922,6 +938,17 @@ async function finishedContent(image, model, notes) {
   ]
 }
 
+// 上传前另外两道检查和上传看护都在 reference-images.mjs 里，带了参考图才读它。读不到（这个文件夹被删过、改过）
+// 就照旧上传，只留读文件时那道单张 20MB。
+async function loadReferenceHelper() {
+  try {
+    return await import('./reference-images.mjs')
+  } catch {
+    process.stderr.write('参考图上传前的检查未能载入，按原样上传。\n')
+    return null
+  }
+}
+
 async function generateImage(argumentsValue) {
   const input = parseArguments(argumentsValue)
   const config = await readConfig()
@@ -938,11 +965,15 @@ async function generateImage(argumentsValue) {
   if (keys.length === 0) {
     throw new ImageError(`${requested} 只能用图片模型分组画图，当前账号还没有这个分组的 Key。请打开管理工具重新登录；账号还没开通图片模型分组的，先开通再登录`)
   }
+  // 上游对参考图的另外两道限制（单张像素、多张合计）在发请求之前查：过不了的传完才被拒，白等也白传。
+  const helper = images.length ? await loadReferenceHelper() : null
+  const problem = helper ? helper.uploadLimitProblem(images, readImageDimensions) : ''
+  if (problem) throw new ImageError(problem)
   let lastError = null
   for (const model of models) {
     for (let index = 0; index < keys.length; index += 1) {
       try {
-        const image = await requestImage(config.origin, keys[index].value, { ...input, model, family, resolved }, images)
+        const image = await requestImage(config.origin, keys[index].value, { ...input, model, family, resolved }, images, helper)
         const notes = [
           model === requested ? '' : `${requested} 目前无法使用，已改用 ${model}。`,
           resolved.ignored ? 'Grok 不能指定尺寸和比例，这张图按它的默认尺寸生成。' : '',

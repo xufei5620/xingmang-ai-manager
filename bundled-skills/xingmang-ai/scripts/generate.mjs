@@ -654,6 +654,14 @@ export function originalDimensions(bytes) {
   return dimensions
 }
 
+// 上游单张最多收约 24MB，本机按 20MB 拦，超过的不读进来。写明超了多少，客户才知道要缩到多小。
+// 与画图工具 mcp-server.mjs 的同名函数同一句话。
+function inputImageTooLarge(name, size) {
+  const megabyte = 1024 * 1024
+  const over = size - MAX_INPUT_IMAGE_BYTES
+  return `参考图「${name}」为 ${(Math.ceil((size / megabyte) * 10) / 10).toFixed(1)}MB，超过单张 20MB 的上限 ${(Math.ceil((over / megabyte) * 10) / 10).toFixed(1)}MB。尚未开始生成，未产生扣费。请将图片缩小或另存为 JPEG 后重试。`
+}
+
 async function readInputImage(filePath) {
   const name = path.basename(filePath)
   let handle
@@ -661,7 +669,7 @@ async function readInputImage(filePath) {
     handle = await open(filePath, 'r')
     const info = await handle.stat()
     if (!info.isFile()) throw new Error('not a file')
-    if (info.size > MAX_INPUT_IMAGE_BYTES) fail(`参考图太大（超过 20MB）：${name}`)
+    if (info.size > MAX_INPUT_IMAGE_BYTES) fail(inputImageTooLarge(name, info.size))
     const bytes = await handle.readFile()
     const mimeType = imageMimeType(bytes)
     if (!mimeType) throw new Error('not an image')
@@ -705,12 +713,17 @@ async function readResponseLimited(response) {
 }
 
 // 超时管到读完响应体为止：只管到响应头的话，上游慢慢吐数据能拖过 300 秒。
-async function send(url, init, timeoutMessage) {
+// helper 是 reference-images.mjs（带参考图的请求才传）：60 秒还没传完就中断，不让客户等满 300 秒。
+async function send(url, init, timeoutMessage, helper = null) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS)
+  const upload = helper ? helper.createUploadWatch(() => controller.abort()) : null
   const sentBefore = requestHeadersSent
+  function request() {
+    return fetch(url, { ...init, signal: controller.signal })
+  }
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal })
+    const response = await (upload ? upload.run(request) : request())
     if (response.status >= 300 && response.status < 400) {
       await response.body?.cancel().catch(() => undefined)
       throw new GenerateError('上游返回了重定向，已拒绝')
@@ -718,11 +731,13 @@ async function send(url, init, timeoutMessage) {
     return { status: response.status, ok: response.ok, bytes: await readResponseLimited(response) }
   } catch (error) {
     if (error instanceof GenerateError) throw error
+    if (upload?.stalled()) throw new GenerateError(helper.UPLOAD_STALLED_MESSAGE)
     if (error && error.name === 'AbortError') throw new GenerateError(timeoutMessage)
     if (requestHeadersSent === sentBefore) throw new NetworkError()
     throw new GenerateError('与图片服务的连接中途断开，这次请求可能已经送达并扣费。请先在管理工具的用量记录中确认，再决定是否重新生成。')
   } finally {
     clearTimeout(timer)
+    upload?.stop()
   }
 }
 
@@ -858,14 +873,14 @@ function multipart(fields, images) {
   return form
 }
 
-async function requestOpenAiStyle(origin, apiKey, fields, images) {
+async function requestOpenAiStyle(origin, apiKey, fields, images, helper = null) {
   const result = images.length
     ? await send(`${origin}/v1/images/edits`, {
       method: 'POST',
       redirect: 'manual',
       headers: { Authorization: `Bearer ${apiKey}` },
       body: multipart(fields, images),
-    }, '请求超时（300 秒）')
+    }, '请求超时（300 秒）', helper)
     : await send(`${origin}/v1/images/generations`, {
       method: 'POST',
       redirect: 'manual',
@@ -877,15 +892,26 @@ async function requestOpenAiStyle(origin, apiKey, fields, images) {
   return payload.kind === 'b64' ? decodeImage(payload.value) : downloadImage(payload.value)
 }
 
-async function requestGemini(origin, apiKey, model, body) {
+async function requestGemini(origin, apiKey, model, body, helper = null) {
   const result = await send(`${origin}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST',
     redirect: 'manual',
     headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-  }, '请求超时（300 秒）')
+  }, '请求超时（300 秒）', helper)
   if (!result.ok) throw upstreamFailure(result)
   return decodeImage(extractGeminiImage(parseJsonObject(result.bytes)))
+}
+
+// 上传前另外两道检查和上传看护都在 reference-images.mjs 里，带了参考图才读它。读不到（这个文件夹被删过、改过）
+// 就照旧上传，只留读文件时那道单张 20MB。
+async function loadReferenceHelper() {
+  try {
+    return await import('./reference-images.mjs')
+  } catch {
+    process.stderr.write('参考图上传前的检查未能载入，按原样上传。\n')
+    return null
+  }
 }
 
 async function main() {
@@ -928,11 +954,15 @@ async function main() {
 
   // 本机能查的都查完了，最后确认图能存下来，再发请求。
   await ensureOutputWritable(options.out)
+  // 上游对参考图的另外两道限制（单张像素、多张合计）在发请求之前查：过不了的传完才被拒，白等也白传。
+  const helper = images.length ? await loadReferenceHelper() : null
+  const limitProblem = helper ? helper.uploadLimitProblem(images, readImageDimensions) : ''
+  if (limitProblem) fail(limitProblem)
 
   async function generateWithKey(model, apiKey) {
-    if (family === 'gemini') return requestGemini(origin, apiKey, model, buildGeminiBody(options, size, images))
+    if (family === 'gemini') return requestGemini(origin, apiKey, model, buildGeminiBody(options, size, images), helper)
     const fields = family === 'grok' ? buildGrokFields(options, model) : buildOpenAiFields(options, model, size)
-    return requestOpenAiStyle(origin, apiKey, fields, images)
+    return requestOpenAiStyle(origin, apiKey, fields, images, helper)
   }
 
   let bytes

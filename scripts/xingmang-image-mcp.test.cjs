@@ -11,7 +11,8 @@ const test = require('node:test')
 // the require fails loudly here rather than the previews going unchecked.
 const { PNG, jpegjs } = require('playwright-core/lib/utilsBundle')
 
-const serverPath = path.resolve(__dirname, '..', 'bundled-skills', 'xingmang-ai', 'scripts', 'mcp-server.mjs')
+const scriptsRoot = path.resolve(__dirname, '..', 'bundled-skills', 'xingmang-ai', 'scripts')
+const serverPath = path.join(scriptsRoot, 'mcp-server.mjs')
 const fixture = Buffer.from('fixture-image').toString('base64')
 const pngBytes = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('fake-png-body')])
 
@@ -36,6 +37,16 @@ function createLineReader(child) {
   }
 }
 
+// A reference picture gets 60 seconds to upload. A test cannot wait that long, so the child process
+// gets a setTimeout that turns exactly that delay into a short one; every other timer is untouched.
+function fastUploadLimitSource(limitMs) {
+  return `const realSetTimeout = globalThis.setTimeout
+globalThis.setTimeout = function (callback, delay, ...rest) {
+  return realSetTimeout(callback, delay === 60000 ? ${limitMs} : delay, ...rest)
+}
+`
+}
+
 /**
  * Starts a fake relay and the MCP server against it. `respond` receives the
  * request and decides the reply, so each test can script its own relay.
@@ -52,6 +63,8 @@ async function withServer(config, respond, run, options = {}) {
   await mkdir(work)
   const requests = []
   const httpServer = http.createServer((req, res) => {
+    // A relay that never reads the upload: the sockets fill up and the body cannot be sent in full.
+    if (options.stall) return void requests.push({ url: req.url })
     const chunks = []
     req.on('data', (chunk) => chunks.push(chunk))
     req.on('end', () => {
@@ -67,14 +80,30 @@ async function withServer(config, respond, run, options = {}) {
       const reply = respond(request)
       // A test that returns nothing drops the connection without an answer.
       if (!reply) return void req.socket.destroy()
-      res.writeHead(reply.status, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(reply.body))
+      function send() {
+        res.writeHead(reply.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(reply.body))
+      }
+      if (options.replyDelayMs) setTimeout(send, options.replyDelayMs)
+      else send()
     })
   })
   await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve))
   const port = httpServer.address().port
   await writeFile(configPath, JSON.stringify({ baseUrl: `http://127.0.0.1:${port}`, ...config }))
-  const argv = [serverPath]
+  let entry = serverPath
+  if (options.withoutHelpers) {
+    // A skill folder that holds the server alone, as after a customer deleted or edited the other scripts.
+    await mkdir(path.join(root, 'scripts'))
+    entry = path.join(root, 'scripts', 'mcp-server.mjs')
+    await copyFile(serverPath, entry)
+  }
+  const argv = [entry]
+  if (options.uploadLimitMs) {
+    const timerPath = path.join(root, 'fast-upload-limit.mjs')
+    await writeFile(timerPath, fastUploadLimitSource(options.uploadLimitMs))
+    argv.unshift('--import', pathToFileURL(timerPath).href)
+  }
   if (options.mockFetch) {
     // Intercept every fetch before loading the MCP module. Production-looking
     // test origins must never reach DNS, TLS or a real account backend.
@@ -140,6 +169,8 @@ globalThis.Date = class extends RealDate {
   } finally {
     child.kill()
     await closed
+    // A stalled upload leaves a connection nobody is reading; close() alone would wait for it.
+    httpServer.closeAllConnections()
     await new Promise((resolve) => httpServer.close(resolve))
     await rm(root, { recursive: true, force: true })
   }
@@ -893,6 +924,8 @@ async function runGenerate(config, respond, args, options = {}) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'xingmang-image-generate-')))
   const requests = []
   const httpServer = http.createServer((req, res) => {
+    // A relay that never reads the upload: the sockets fill up and the body cannot be sent in full.
+    if (options.stall) return void requests.push({ url: req.url })
     const chunks = []
     req.on('data', (chunk) => chunks.push(chunk))
     req.on('end', () => {
@@ -907,15 +940,23 @@ async function runGenerate(config, respond, args, options = {}) {
       const reply = respond(request)
       // A test that returns nothing drops the connection without an answer.
       if (!reply) return void req.socket.destroy()
-      res.writeHead(reply.status, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(reply.body))
+      function send() {
+        res.writeHead(reply.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(reply.body))
+      }
+      if (options.replyDelayMs) setTimeout(send, options.replyDelayMs)
+      else send()
     })
   })
   await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve))
   const port = httpServer.address().port
   try {
     await mkdir(path.join(root, 'scripts'))
-    await copyFile(generatePath, path.join(root, 'scripts', 'generate.mjs'))
+    // The skill folder as it is installed: the script next to the helpers it loads when it needs them.
+    // `onlyGenerate` stands for a folder a customer deleted or edited the other scripts in.
+    for (const file of options.onlyGenerate ? ['generate.mjs'] : await readdir(scriptsRoot)) {
+      await copyFile(path.join(scriptsRoot, file), path.join(root, 'scripts', file))
+    }
     await writeFile(path.join(root, 'config.json'), JSON.stringify({ baseUrl: 'https://xm.solov.cc', ...config }))
     const preloadPath = path.join(root, 'mock-fetch.mjs')
     await writeFile(preloadPath, `const originalFetch = globalThis.fetch
@@ -927,8 +968,14 @@ globalThis.fetch = function (input, init) {
     const extra = typeof args === 'function' ? await args(root) : args
     // Nothing listens on the port any more: the same refusal a command sandbox without network gives.
     if (options.unreachable) await new Promise((resolve) => httpServer.close(resolve))
+    const preloads = ['--import', pathToFileURL(preloadPath).href]
+    if (options.uploadLimitMs) {
+      const timerPath = path.join(root, 'fast-upload-limit.mjs')
+      await writeFile(timerPath, fastUploadLimitSource(options.uploadLimitMs))
+      preloads.push('--import', pathToFileURL(timerPath).href)
+    }
     const child = spawn(process.execPath, [
-      '--import', pathToFileURL(preloadPath).href,
+      ...preloads,
       path.join(root, 'scripts', 'generate.mjs'),
       '--prompt', 'a cat', '--out', path.join(root, 'out.png'), ...extra,
     ], {
@@ -944,6 +991,7 @@ globalThis.fetch = function (input, init) {
     const inspected = options.inspect ? await options.inspect(root) : undefined
     return { code, stdout, stderr, requests, inspected }
   } finally {
+    httpServer.closeAllConnections()
     await new Promise((resolve) => httpServer.close(resolve))
     await rm(root, { recursive: true, force: true })
   }
@@ -1620,6 +1668,7 @@ test('bundled image skill names neither the brand nor a site address where the A
     'generate.mjs': ['https://xm.solov.cc'],
     'mcp-server.mjs': ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc'],
     'image-preview.mjs': null,
+    'reference-images.mjs': null,
   }
   // No exception for the folder the finished images go to: its name ends up in the path the customer
   // is given, so it does not carry the brand either (yoyo, 2026-11-26).
@@ -1925,4 +1974,249 @@ test('MCP server carries the short form of the prompt rules for an AI that never
     assert.match(prompt, /不添加用户没提的人物、品牌和文字/)
     assert.match(prompt, /改图时只写要改的地方，并写明其余保持不变/)
   })
+})
+
+// ---------------------------------------------------------------------------
+// B2: reference pictures are checked against the three upstream limits before the upload, and an
+// upload that is still going after a minute is given up on. Nothing here decodes a picture: what the
+// customer gave goes up byte for byte.
+
+const referenceHelperPath = path.join(scriptsRoot, 'reference-images.mjs')
+const UPLOAD_STALLED = '参考图上传太慢，已中断。尚未开始生成，未产生扣费；请检查网络后重试。'
+const megabyte = 1024 * 1024
+
+// A file that passes for a WebP by its header and says how large it is.
+function fakeWebp(byteLength, width, height) {
+  const bytes = Buffer.alloc(byteLength, 0x61)
+  bytes.write('RIFF', 0, 'latin1')
+  bytes.writeUInt32LE(byteLength - 8, 4)
+  bytes.write('WEBPVP8X', 8, 'latin1')
+  bytes.fill(0, 16, 24)
+  bytes.writeUIntLE(width - 1, 24, 3)
+  bytes.writeUIntLE(height - 1, 27, 3)
+  return bytes
+}
+
+// A file that passes for a phone photo by its header: 6000x4000, 5MB. Large enough that a script which
+// re-encoded reference pictures would not send it as it is.
+function fakePhoto() {
+  return Buffer.concat([jpegHeader(6000, 4000), Buffer.alloc(5 * megabyte, 0x5a)])
+}
+
+// The file parts of a multipart upload, in order.
+function multipartFiles(request) {
+  const boundary = Buffer.from(`--${/boundary=(.+)$/.exec(request.contentType)[1]}`)
+  const files = []
+  let start = request.body.indexOf(boundary)
+  while (start >= 0) {
+    const next = request.body.indexOf(boundary, start + boundary.length)
+    if (next < 0) break
+    const part = request.body.subarray(start + boundary.length + 2, next - 2)
+    const headEnd = part.indexOf('\r\n\r\n')
+    const match = /name="([^"]*)"; filename="([^"]*)"\r\nContent-Type: (\S+)/.exec(part.subarray(0, headEnd).toString('utf8'))
+    if (match) files.push({ field: match[1], filename: match[2], type: match[3], bytes: part.subarray(headEnd + 4) })
+    start = next
+  }
+  return files
+}
+
+// What each of the three upstream limits says. Both the MCP server and the generate script run this table.
+const uploadLimitCases = [
+  {
+    name: 'more pixels than the upstream takes',
+    files: [['huge.jpg', () => jpegHeader(9000, 9000)]],
+    said: '参考图「huge.jpg」为 9000x9000（约 8100 万像素），超过单张 6000 万像素的上限 2100 万像素。尚未开始生成，未产生扣费。请将图片缩小后重试。',
+  },
+  {
+    name: 'one file over 20MB',
+    files: [['big.webp', () => fakeWebp(21 * megabyte, 3000, 2000)]],
+    said: '参考图「big.webp」为 21.0MB，超过单张 20MB 的上限 1.0MB。尚未开始生成，未产生扣费。请将图片缩小或另存为 JPEG 后重试。',
+  },
+  {
+    name: 'together over 45MB',
+    files: ['a.webp', 'b.webp', 'c.webp'].map((name) => [name, () => fakeWebp(16 * megabyte, 3000, 2000)]),
+    said: '3 张参考图合计 48.0MB，超过合计 45MB 的上限 3.0MB。尚未开始生成，未产生扣费。请减少参考图的张数，或将图片缩小后重试。',
+  },
+]
+
+test('MCP server refuses reference pictures that break an upstream limit, before sending anything', async () => {
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    for (const item of uploadLimitCases) {
+      const images = []
+      for (const [name, make] of item.files) {
+        await writeFile(path.join(root, name), make())
+        images.push(path.join(root, name))
+      }
+      const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images } })
+      assert.equal(refused.result.isError, true, item.name)
+      assert.equal(refused.result.content[0].text, item.said, item.name)
+    }
+    assert.equal(requests.length, 0)
+  })
+})
+
+test('MCP server uploads a reference picture within the limits byte for byte', async () => {
+  const photo = fakePhoto()
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    const imagePath = path.join(root, 'photo.jpg')
+    await writeFile(imagePath, photo)
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'make it night', images: [imagePath] } })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+    const [file] = multipartFiles(requests[0])
+    assert.deepEqual([file.field, file.filename, file.type], ['image', 'photo.jpg', 'image/jpeg'])
+    assert.ok(file.bytes.equals(photo), 'the file goes up as the customer gave it')
+  })
+})
+
+test('MCP server gives up on an upload that is still going after the limit, and only on that', async () => {
+  // Two files the relay never reads: far more than the sockets between them can hold.
+  await withServer({ codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }, ok, async ({ call, requests, root }) => {
+    const images = []
+    for (const name of ['a.webp', 'b.webp']) {
+      await writeFile(path.join(root, name), fakeWebp(19 * megabyte, 3000, 2000))
+      images.push(path.join(root, name))
+    }
+    const stalled = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images } })
+    assert.equal(stalled.result.isError, true)
+    assert.equal(stalled.result.content[0].text, UPLOAD_STALLED)
+    // The other key and the other models would have to upload the same files again.
+    assert.equal(requests.length, 1)
+  }, { stall: true, uploadLimitMs: 400 })
+
+  // The limit is on the upload alone. A picture that went up at once and takes far longer than the
+  // limit to come back (drawing takes a minute or two) is not touched.
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, root }) => {
+    await writeFile(path.join(root, 'photo.webp'), fakeWebp(3 * megabyte, 3000, 2000))
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, 'photo.webp')] } })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+  }, { replyDelayMs: 1500, uploadLimitMs: 300 })
+})
+
+test('MCP server still edits from a folder that lost the reference picture helper', async () => {
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    const photo = fakePhoto()
+    await writeFile(path.join(root, 'photo.jpg'), photo)
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, 'photo.jpg')] } })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+    assert.ok(multipartFiles(requests[0])[0].bytes.equals(photo))
+    // The 20MB limit is in the server itself and still holds; the other two go with the helper.
+    await writeFile(path.join(root, 'big.webp'), fakeWebp(21 * megabyte, 3000, 2000))
+    const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, 'big.webp')] } })
+    assert.equal(refused.result.content[0].text, uploadLimitCases[1].said)
+    assert.equal(requests.length, 1)
+    await writeFile(path.join(root, 'huge.jpg'), jpegHeader(9000, 9000))
+    const unchecked = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, 'huge.jpg')] } })
+    assert.equal(unchecked.result.isError, undefined, JSON.stringify(unchecked.result))
+    assert.equal(requests.length, 2)
+  }, { withoutHelpers: true })
+})
+
+test('generate script applies the same limits and uploads what fits byte for byte', async () => {
+  const photo = fakePhoto()
+  const edited = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'photo.jpg'), photo)
+    return ['--image', path.join(root, 'photo.jpg')]
+  })
+  assert.equal(edited.code, 0, edited.stderr)
+  const [file] = multipartFiles(edited.requests[0])
+  assert.deepEqual([file.filename, file.type], ['photo.jpg', 'image/jpeg'])
+  assert.ok(file.bytes.equals(photo), 'the file goes up as the customer gave it')
+
+  for (const item of uploadLimitCases) {
+    const refused = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+      const args = []
+      for (const [name, make] of item.files) {
+        await writeFile(path.join(root, name), make())
+        args.push('--image', path.join(root, name))
+      }
+      return args
+    })
+    assert.equal(refused.code, 1, item.name)
+    assert.equal(refused.stderr.trim(), item.said, item.name)
+    assert.equal(refused.requests.length, 0, item.name)
+  }
+})
+
+test('generate script gives up on an upload that is still going after the limit, and only on that', async () => {
+  const stalled = await runGenerate({ codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }, ok, async (root) => {
+    const args = []
+    for (const name of ['a.webp', 'b.webp']) {
+      await writeFile(path.join(root, name), fakeWebp(19 * megabyte, 3000, 2000))
+      args.push('--image', path.join(root, name))
+    }
+    return args
+  }, { stall: true, uploadLimitMs: 400 })
+  // Not the "no network" exit code: asking for network access and running again would not help.
+  assert.equal(stalled.code, 1)
+  assert.equal(stalled.stderr.trim(), UPLOAD_STALLED)
+  assert.equal(stalled.stdout, '')
+  assert.equal(stalled.requests.length, 1)
+
+  const slowReply = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'photo.webp'), fakeWebp(3 * megabyte, 3000, 2000))
+    return ['--image', path.join(root, 'photo.webp')]
+  }, { replyDelayMs: 1500, uploadLimitMs: 300 })
+  assert.equal(slowReply.code, 0, slowReply.stderr)
+})
+
+test('generate script still edits from a folder that lost the reference picture helper', async () => {
+  const photo = fakePhoto()
+  const edited = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'photo.jpg'), photo)
+    return ['--image', path.join(root, 'photo.jpg')]
+  }, { onlyGenerate: true })
+  assert.equal(edited.code, 0, edited.stderr)
+  assert.match(edited.stderr, /^参考图上传前的检查未能载入，按原样上传。$/m)
+  assert.ok(multipartFiles(edited.requests[0])[0].bytes.equals(photo))
+
+  const refused = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'big.webp'), fakeWebp(21 * megabyte, 3000, 2000))
+    return ['--image', path.join(root, 'big.webp')]
+  }, { onlyGenerate: true })
+  assert.equal(refused.code, 1)
+  assert.ok(refused.stderr.includes(uploadLimitCases[1].said), refused.stderr)
+  assert.equal(refused.requests.length, 0)
+})
+
+test('reference picture helper holds the limits exactly, agrees with both scripts, and decodes nothing', async () => {
+  const helper = await import(pathToFileURL(referenceHelperPath).href)
+  const sizes = new Map()
+  function picture(name, byteLength, width, height) {
+    const bytes = Buffer.alloc(byteLength)
+    sizes.set(bytes, { width, height })
+    return { name, bytes }
+  }
+  function dimensionsOf(bytes) {
+    return sizes.get(bytes) ?? null
+  }
+  // Exactly at a limit passes; one step past it does not.
+  assert.equal(helper.uploadLimitProblem([picture('edge.jpg', 10, 10_000, 6000)], dimensionsOf), '')
+  assert.match(helper.uploadLimitProblem([picture('over.jpg', 10, 10_000, 6001)], dimensionsOf), /^参考图「over\.jpg」为 10000x6001（约 6001 万像素），超过单张 6000 万像素的上限 1 万像素。/)
+  const fifteen = ['a', 'b', 'c'].map((name) => picture(`${name}.jpg`, 15 * megabyte, 3000, 2000))
+  assert.equal(helper.uploadLimitProblem(fifteen, dimensionsOf), '')
+  assert.match(helper.uploadLimitProblem([...fifteen, picture('d.jpg', 1, 10, 10)], dimensionsOf), /^4 张参考图合计 45\.1MB，超过合计 45MB 的上限 0\.1MB。/)
+  // A picture whose size cannot be read from its header is not held back for its pixels.
+  assert.equal(helper.uploadLimitProblem([{ name: 'odd.webp', bytes: Buffer.alloc(10) }], dimensionsOf), '')
+  assert.equal(helper.UPLOAD_MAX_IMAGE_PIXELS, 60_000_000)
+  assert.equal(helper.UPLOAD_MAX_TOTAL_BYTES, 45 * megabyte)
+  assert.equal(helper.UPLOAD_LIMIT_MS, 60_000)
+  assert.equal(helper.UPLOAD_STALLED_MESSAGE, UPLOAD_STALLED)
+
+  // The 20MB limit sits where each script reads the file, so a larger one is never read; one number, one sentence.
+  const server = await readFile(serverPath, 'utf8')
+  const generate = await readFile(generatePath, 'utf8')
+  const tooLarge = /function inputImageTooLarge\(name, size\) \{[\s\S]*?\n\}/
+  for (const source of [server, generate]) {
+    assert.ok(source.includes('const MAX_INPUT_IMAGE_BYTES = 20 * 1024 * 1024'))
+    assert.match(source, /if \(info\.size > MAX_INPUT_IMAGE_BYTES\)/)
+  }
+  assert.equal(tooLarge.exec(server)[0], tooLarge.exec(generate)[0])
+
+  // Reference pictures go up as the customer gave them. Decoding a customer's file needs a decoder that
+  // is proven on every kind of file customers have; until one is chosen this file reads no picture data.
+  const helperSource = await readFile(referenceHelperPath, 'utf8')
+  assert.deepEqual(
+    [...helperSource.matchAll(/^import .* from '([^']+)'$/gm)].map((match) => match[1]),
+    ['node:async_hooks', 'node:diagnostics_channel'],
+  )
 })
