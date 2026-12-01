@@ -104,6 +104,7 @@ Linux 目录包把 `--win` 换成 `--linux dir`、加 `XINGMANG_LINUX_PACKAGE=1`
 - 历史账号站 `api.solov.cc` 和更新服务器以前记的也是连不上（沿用 10-27），照上一条没去试。`claude.com`、`www.anthropic.com` 10-26 记的是连不上，12-01 试是能连的。
 - 想在容器里真跑仓库里某段下载代码，Node 自带的 `fetch` 默认不走代理，要加 `NODE_USE_ENV_PROXY=1 NODE_EXTRA_CA_CERTS=/root/.ccr/ca-bundle.crt`。主进程的单个模块先用 esbuild 打成一个文件再跑：`npx esbuild electron/<模块>.ts --bundle --platform=node --format=cjs --external:electron --outfile=<草稿目录>/x.cjs`。（沿用 10-27；12-01 只核了 esbuild 还在 `node_modules/.bin/` 里）
 - Node 官方包的签名容器里能验（12-01 验，容器自带 `gpgv`）：`curl -fsSO https://raw.githubusercontent.com/nodejs/release-keys/main/gpg/pubring.kbx`，`curl -fsSO https://nodejs.org/dist/<版本>/SHASUMS256.txt.asc`，再 `gpgv --keyring ./pubring.kbx SHASUMS256.txt.asc`，看到 `Good signature` 才信里面的哈希。抬代装的 Node 版本时用。
+- `npm audit signatures` 在容器里报 `Failed to download`（12-01 验）：它先去 `tuf-repo-cdn.sigstore.dev` 取 sigstore 的根数据，代理回 403。只核某一个包的 npm 源签名能绕开它：`https://registry.npmjs.org/-/npm/v1/keys` 能连，取 `https://registry.npmjs.org/<包>/<版本>` 里 `dist.signatures` 的 `sig`，按 keyid 找到公钥（base64 的 SPKI DER），用 Node 的 `crypto.verify('sha256', Buffer.from('<包>@<版本>:<dist.integrity>'), 公钥, sig)` 验，得 `true` 才算（12-01 用 cross-spawn 7.1.2 验过）。依赖修复时用来确认新版本确实是 npm 源签过的；带出处证明（provenance）的包，出处那一半在容器里验不了。
 - 代理的说明在容器的 `/root/.ccr/README.md`，连不上时先看它，不要关掉证书校验。
 
 ## 6. 看 CI
