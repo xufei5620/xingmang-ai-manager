@@ -99,6 +99,13 @@ Nano Banana（`nano-banana-2` / `gemini-3.1-flash-image`、`nano-banana-pro`）�
 - `SKILL.md` 的「失败时」：余额不足不重试不换型号；退出码 3 申请联网后只重跑一次；没有画图工具也跑不了脚本时直接告诉客户去管理工具里处理；不读 `config.json`、不自己写代码调接口、不装包、不换别的画图服务、不建定时任务。`references.md` 开头写明它只是接口说明。「没有 Node 时再手写请求」那句删了，它和「禁止读取 `config.json`」自相矛盾，AI 正是照它去读 Key、自己写脚本的。
 - 我们不放开 Codex 沙箱的全局联网（`sandbox_mode`、`network_access` 都不动）。
 
+脚本在 Codex 里走得通（B1）：
+
+- `SKILL.md` 的「第二步」写明 Codex 里跑脚本的固定写法：`exec_command` 带 `sandbox_permissions: "require_escalated"`、`justification: "调用用户自己配置的生图服务出图"`、`prefix_rule`（启动入口，或 `["node", "<技能目录>/scripts/generate.mjs"]`），第一次就申请、只为这一个脚本申请。真实数据里有客户的 AI 自己摸索出这个写法、当天画了 22 张；没摸索出来的那位，AI 提权去跑自己写的 Python，被 Codex 的自动审核拒了。另写明命令超时设到 300 秒以上（出图最长约 2 分钟，Claude Code 的命令默认 2 分钟超时）。
+- 启动入口不随包带，登录同步时按这台电脑现写进每个写好配置的技能文件夹（`xingmang-ai-skill.ts` 的 `writeSkillLauncher`，Node 的找法和画图工具登记用的是同一份：电脑上装的，没有就用 Codex 桌面端自带的）。macOS、Linux 是 `scripts/run`：一个 sh 脚本，先用终端里的 `node`，没有就用同步时找到的那一份，`exec … "$@"` 把参数原样交给 `generate.mjs`；两样都没有时说一句去首页「运行环境」里装，退出码 1。内容没变就不重写。
+- **Windows 不写 `run.cmd`，只写 `scripts\node-path.txt`**（一行，那份 Node 的完整路径，UTF-8 无 BOM）；找不到 Node 时把上次写的删掉。批处理会把参数当命令文本再解析一遍：描述里有 `"R&D"` 这样的引号加 `&`，引号一断后半句就当命令执行了。客户对这个入口点过「以后都允许」以后，这就是一条由描述文字触发、在沙箱外执行命令的路。直接起 `node.exe` 没有这一层，所以 Windows 上说明让 AI 照旧用 `node`，提示找不到时读这个文件、用里面的路径代替。
+- 这两个文件算我们自己的：收掉没动过的旧文件夹时一起删，不拿它们判断客户改没改过。
+
 自己写的宽高本机先查（B3，画图工具和脚本同一条）：
 
 - AI 经常自己写 `宽x高`（真实数据里有 2048x2896、4096x4096、3504x4960）。以前本机只查是不是 16 的倍数，3504x4960 要连同参考图传完才被上游拒「最大支持 4096×4096」，换型号又传一遍；说明里写的上限（长边 3840、总像素 829 万）也和上游对不上，4096x4096 实际是能出的。
@@ -113,6 +120,8 @@ Nano Banana（`nano-banana-2` / `gemini-3.1-flash-image`、`nano-banana-pro`）�
 
 ## 待真机确认
 
+- B1 的固定写法：没有画图工具的 Codex 桌面端里，AI 第一次跑脚本是否弹出带理由的确认、点允许后出图、选「以后都允许」后不再弹；Codex 的自动审核放不放行这条命令（Windows、macOS 各一台）。Windows 上 `prefix_rule` 对 `node` 加脚本路径认不认，没看过。
+- 没装 Node.js 的 Mac 上用 `scripts/run` 能不能跑起脚本；Windows 上 AI 能不能照说明读 `node-path.txt` 换掉 `node`。
 - Codex 桌面端第一次调用是否还会弹「允许吗」（源码 `mcp_tool_call.rs` 里 `approve` 直接跳过确认，但桌面端的自动审核有没有另一道没实测）。
 - 没装 Node 的电脑：现在会改用 Codex 桌面端自带的那份。Windows 上那份 `node.exe` 到底在 `bin\` 里还是上一层、能不能正常跑脚本、Codex 升级后路径变不变，都没在真机上看过。两处都没有时登记照旧跳过并在日志里写「这台电脑上没有找到 Node.js」。
 - Codex 桌面端把图片显示成图的体积上限（现在按约 1MB 估，预览压到 300KB 以内）；有条件的话找一台还在 0.169 或更早版本的电脑对比老版本怎么显示大图。

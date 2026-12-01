@@ -351,6 +351,8 @@ export interface IpcRegistrationOptions {
     bundledRoot: string
     userHome: string
     syncImageMcp?: (input: { skillDirectory: string; officialCodex: boolean }) => Promise<string[]>
+    /** 能跑画图脚本的 Node，给技能文件夹里的启动入口用；缺省 = 不写启动入口。 */
+    resolveScriptNode?: () => Promise<string | null>
   }
 }
 

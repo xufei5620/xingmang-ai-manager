@@ -1,6 +1,7 @@
+import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -24,7 +25,9 @@ import {
   XINGMANG_AI_DEFAULT_IMAGE_MODEL,
   XINGMANG_AI_IMAGE_MODEL_FALLBACKS,
   XINGMANG_AI_IMAGE_MODEL_PREFERENCE,
+  XINGMANG_AI_LAUNCHER_FILE,
   XINGMANG_AI_LEGACY_SKILL_DIRECTORY,
+  XINGMANG_AI_NODE_PATH_FILE,
   XINGMANG_AI_SKILL_DIRECTORY,
   XINGMANG_AI_SKILL_KEY_NAME,
   XINGMANG_IMAGE_MCP_NO_NODE_WARNING,
@@ -32,6 +35,7 @@ import {
   applyXingmangAiSkillEnabledFlag,
   assertBundledXingmangAiSkill,
   buildXingmangAiSkillConfig,
+  buildXingmangAiSkillLauncher,
   clearXingmangAiSkillSecrets,
   followXingmangAiSkillRoute,
   describeImageMcpWarnings,
@@ -1356,7 +1360,8 @@ describe('xingmang-ai-skill folder rename to images', () => {
   it('clears an untouched old copy an older version installed again beside images', async () => {
     const userHome = await temporaryHome()
     const { accountService } = loggedInAccount()
-    await syncXingmangAiSkill({ accountService, bundledRoot, userHome })
+    // The launcher written at the sync is ours as well: it does not make the old copy look edited.
+    await syncXingmangAiSkill({ accountService, bundledRoot, userHome, resolveScriptNode: async () => process.execPath })
     // Going back to an older version puts the old folder back next to images.
     await copyDirectory(currentDirectory(userHome), legacyDirectory(userHome))
     const skillPath = path.join(legacyDirectory(userHome), 'SKILL.md')
@@ -1681,5 +1686,175 @@ describe('followXingmangAiSkillRoute', () => {
     await writeFile(file, elsewhere)
     expect(await followXingmangAiSkillRoute({ userHome, siteId: 'solov', baseUrl: directOrigin, ownedKeyIds: new Set([7]) })).toBe(0)
     expect(await readFile(file, 'utf8')).toBe(elsewhere)
+  })
+})
+
+describe('xingmang-ai-skill script launcher', () => {
+  const quote = "'"
+
+  async function exists(target: string): Promise<boolean> {
+    return stat(target).then(() => true, () => false)
+  }
+
+  function runLauncher(launcher: string, args: string[], env: NodeJS.ProcessEnv): Promise<{ code: number; stdout: string; stderr: string }> {
+    return new Promise((resolve) => {
+      execFile('/bin/sh', [launcher, ...args], { env }, (error, stdout, stderr) => {
+        resolve({ code: error ? Number(error.code ?? 1) : 0, stdout, stderr })
+      })
+    })
+  }
+
+  // A skill folder whose script only echoes what it was handed, and a PATH that holds nothing but dirname,
+  // so the launcher cannot find a node there however this machine is set up.
+  async function seedLauncher(nodeExecutable: string | null): Promise<{ launcher: string; emptyPath: string; nodePath: string }> {
+    const root = await temporaryHome()
+    const scripts = path.join(root, 'skill with space', 'scripts')
+    await mkdir(scripts, { recursive: true })
+    await writeFile(path.join(scripts, 'generate.mjs'), 'process.stdout.write(JSON.stringify(process.argv.slice(2)))\n', 'utf8')
+    const launcher = path.join(scripts, 'run')
+    await writeFile(launcher, buildXingmangAiSkillLauncher(nodeExecutable), 'utf8')
+    await chmod(launcher, 0o755)
+    const emptyPath = path.join(root, 'bin-without-node')
+    await mkdir(emptyPath)
+    for (const candidate of ['/usr/bin/dirname', '/bin/dirname']) {
+      if (await exists(candidate)) {
+        await symlink(candidate, path.join(emptyPath, 'dirname'))
+        break
+      }
+    }
+    const nodePath = path.join(root, 'bin-with-node')
+    await mkdir(nodePath)
+    await symlink(process.execPath, path.join(nodePath, 'node'))
+    return { launcher, emptyPath, nodePath: `${nodePath}${path.delimiter}${emptyPath}` }
+  }
+
+  // Text an image prompt really carries: quotes, an ampersand, a dollar sign, a backtick and a line break.
+  // The command after the semicolon is harmless on purpose: a launcher that ever parsed it must not cost
+  // whoever runs the tests anything.
+  const awkward = ['--prompt', 'a sign saying "R&D" for $5 `now`\nit' + quote + 's 100% done; echo injected | cat', '--out', './my cat.png']
+
+  it('writes a launcher that tries the node on PATH first and then the one found at the sync', () => {
+    const launcher = buildXingmangAiSkillLauncher('/Applications/Codex.app/Contents/Resources/node')
+    expect(launcher.startsWith('#!/bin/sh\n')).toBe(true)
+    expect(launcher).toContain('exec node "$script_dir/generate.mjs" "$@"')
+    expect(launcher).toContain(`fallback_node=${quote}/Applications/Codex.app/Contents/Resources/node${quote}`)
+    expect(launcher.indexOf('exec node ')).toBeLessThan(launcher.indexOf('exec "$fallback_node"'))
+    expect(launcher).toContain('未找到 Node.js，无法运行画图脚本。请在管理工具首页的「运行环境」中完成安装后重新运行。')
+    // The AI and the customer read this file: same rule as the scripts, no brand and no address.
+    expect(launcher).not.toMatch(/星芒|https?:/)
+  })
+
+  it('never lets the path it was handed end the quotes it sits in', () => {
+    const launcher = buildXingmangAiSkillLauncher(`/Users/o${quote}brien/bin/node; touch /tmp/pwned`)
+    expect(launcher).toContain(`fallback_node=${quote}/Users/o${quote}\\${quote}${quote}brien/bin/node; touch /tmp/pwned${quote}`)
+    // A path with a line break could start a new line of the script, so it is left out altogether.
+    for (const broken of ['/usr/bin/node\ntouch /tmp/pwned', '/usr/bin/node\rx', '/usr/bin/no\0de', '']) {
+      const without = buildXingmangAiSkillLauncher(broken)
+      expect(without).not.toContain('fallback_node')
+      expect(without).not.toContain('pwned')
+    }
+    expect(buildXingmangAiSkillLauncher(null)).not.toContain('fallback_node')
+  })
+
+  it.runIf(process.platform !== 'win32')('hands every argument to the script untouched, with the node on PATH', async () => {
+    const { launcher, nodePath } = await seedLauncher(null)
+    const ran = await runLauncher(launcher, awkward, { PATH: nodePath })
+    expect(ran.stderr).toBe('')
+    expect(JSON.parse(ran.stdout)).toEqual(awkward)
+    expect(ran.code).toBe(0)
+  })
+
+  it.runIf(process.platform !== 'win32')('falls back to the node found at the sync when PATH has none', async () => {
+    const { launcher, emptyPath } = await seedLauncher(process.execPath)
+    const ran = await runLauncher(launcher, awkward, { PATH: emptyPath })
+    expect(ran.stderr).toBe('')
+    expect(JSON.parse(ran.stdout)).toEqual(awkward)
+    expect(ran.code).toBe(0)
+  })
+
+  it.runIf(process.platform !== 'win32')('says where to install the runtime when there is no node at all', async () => {
+    const gone = await seedLauncher('/nonexistent/xingmang-test/node')
+    const none = await seedLauncher(null)
+    for (const { launcher, emptyPath } of [gone, none]) {
+      const ran = await runLauncher(launcher, awkward, { PATH: emptyPath })
+      expect(ran.code).toBe(1)
+      expect(ran.stdout).toBe('')
+      expect(ran.stderr.trim()).toBe('未找到 Node.js，无法运行画图脚本。请在管理工具首页的「运行环境」中完成安装后重新运行。')
+    }
+  })
+
+  it('writes the launcher into every skill folder it configured on macOS and Linux', async () => {
+    const userHome = await temporaryHome()
+    await seedOptionalToolHomes(userHome)
+    const { accountService } = loggedInAccount()
+    const resolveScriptNode = vi.fn(async () => '/opt/node/bin/node')
+
+    const result = await syncXingmangAiSkill({ accountService, bundledRoot, userHome, resolveScriptNode, platform: 'darwin' })
+
+    expect(result.configured).toBe(3)
+    expect(result.directoryWarnings).toBeUndefined()
+    // Looked up once for the whole sync, not once per folder.
+    expect(resolveScriptNode).toHaveBeenCalledTimes(1)
+    for (const directory of resolveXingmangAiSkillDirectories(userHome)) {
+      const launcher = path.join(directory, XINGMANG_AI_LAUNCHER_FILE)
+      expect(await readFile(launcher, 'utf8')).toBe(buildXingmangAiSkillLauncher('/opt/node/bin/node'))
+      if (process.platform !== 'win32') expect((await stat(launcher)).mode & 0o777).toBe(0o755)
+      expect(await exists(path.join(directory, XINGMANG_AI_NODE_PATH_FILE))).toBe(false)
+    }
+  })
+
+  it('still writes the launcher when no node was found, and leaves the files alone when nothing changed', async () => {
+    const userHome = await temporaryHome()
+    const { accountService } = loggedInAccount()
+    const resolveScriptNode = vi.fn(async (): Promise<string | null> => { throw new Error('lookup failed') })
+    await syncXingmangAiSkill({ accountService, bundledRoot, userHome, resolveScriptNode, platform: 'linux' })
+    const launcher = path.join(resolveXingmangAiSkillDirectories(userHome)[0], XINGMANG_AI_LAUNCHER_FILE)
+    expect(await readFile(launcher, 'utf8')).toBe(buildXingmangAiSkillLauncher(null))
+
+    const before = (await stat(launcher)).mtimeMs
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await syncXingmangAiSkill({ accountService, bundledRoot, userHome, resolveScriptNode, platform: 'linux' })
+    expect((await stat(launcher)).mtimeMs).toBe(before)
+  })
+
+  it('leaves only the path of a usable node on Windows, and takes a stale one away', async () => {
+    const userHome = await temporaryHome()
+    const { accountService } = loggedInAccount()
+    const windowsNode = 'C:\\Users\\张三\\AppData\\Local\\Programs\\Codex\\resources\\node.exe'
+    await syncXingmangAiSkill({ accountService, bundledRoot, userHome, resolveScriptNode: async () => windowsNode, platform: 'win32' })
+    const directory = resolveXingmangAiSkillDirectories(userHome)[0]
+    const nodePathFile = path.join(directory, XINGMANG_AI_NODE_PATH_FILE)
+    // One line, UTF-8 without a byte order mark: the AI reads the file and pastes the path in place of node.
+    expect(await readFile(nodePathFile)).toEqual(Buffer.from(`${windowsNode}\n`, 'utf8'))
+    // No batch launcher: cmd.exe would parse the prompt text as commands.
+    expect(await exists(path.join(directory, XINGMANG_AI_LAUNCHER_FILE))).toBe(false)
+    expect((await readdir(path.join(directory, 'scripts'))).filter((name) => /\.(cmd|bat|ps1)$/i.test(name))).toEqual([])
+
+    await syncXingmangAiSkill({ accountService, bundledRoot, userHome, resolveScriptNode: async () => null, platform: 'win32' })
+    expect(await exists(nodePathFile)).toBe(false)
+  })
+
+  it('writes no launcher when it is not told how to find a node', async () => {
+    const userHome = await temporaryHome()
+    const { accountService } = loggedInAccount()
+    await syncXingmangAiSkill({ accountService, bundledRoot, userHome })
+    const directory = resolveXingmangAiSkillDirectories(userHome)[0]
+    expect(await exists(path.join(directory, XINGMANG_AI_LAUNCHER_FILE))).toBe(false)
+    expect(await exists(path.join(directory, XINGMANG_AI_NODE_PATH_FILE))).toBe(false)
+  })
+
+  it('only logs a launcher it could not write and still reports the skill as ready', async () => {
+    const userHome = await temporaryHome()
+    const { accountService } = loggedInAccount()
+    await syncXingmangAiSkill({ accountService, bundledRoot, userHome })
+    // A folder where the launcher should be: the write fails, the config next to it is already in place.
+    await mkdir(path.join(resolveXingmangAiSkillDirectories(userHome)[0], XINGMANG_AI_LAUNCHER_FILE))
+
+    const result = await syncXingmangAiSkill({ accountService, bundledRoot, userHome, resolveScriptNode: async () => '/opt/node/bin/node', platform: 'linux' })
+
+    expect(result.ready).toBe(true)
+    expect(result.configured).toBe(1)
+    expect(result.directoryWarnings).toHaveLength(1)
+    expect(result.directoryWarnings?.[0]).toMatch(/^画图脚本的启动入口没写成：/)
   })
 })

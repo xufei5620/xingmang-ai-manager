@@ -66,6 +66,20 @@ export const XINGMANG_AI_BUNDLED_FILES = [
   path.join('scripts', 'mcp-server.mjs'),
 ] as const
 
+/**
+ * 没有画图工具时 AI 在终端里跑脚本，以前要它自己找 node：电脑上没装 Node.js、或者 node 不在它那个终端的 PATH 里
+ * 就跑不起来（「星芒画图 skill 优化需求」B1）。这两个文件不随包带，登录同步时按这台电脑找到的 Node 现写：
+ * macOS、Linux 是一个 sh 启动入口，Windows 只留一份 Node 的完整路径。
+ *
+ * Windows deliberately gets no run.cmd. A batch file re-parses its arguments as command text: a prompt such as
+ * `a sign saying "R&D"` breaks out of its quotes and the rest runs as a command. Once the customer has allowed
+ * this launcher to run outside the command sandbox, that would be command execution driven by prompt text.
+ * node.exe started directly takes its arguments as an argv array, so the AI is handed the path instead.
+ */
+export const XINGMANG_AI_LAUNCHER_FILE = path.join('scripts', 'run')
+export const XINGMANG_AI_NODE_PATH_FILE = path.join('scripts', 'node-path.txt')
+const XINGMANG_AI_GENERATED_SCRIPT_FILES = [XINGMANG_AI_LAUNCHER_FILE, XINGMANG_AI_NODE_PATH_FILE] as const
+
 export interface XingmangAiSkillConfig {
   baseUrl: string
   group: string
@@ -138,6 +152,13 @@ export interface XingmangAiSkillSyncOptions {
   syncImageMcp?: (input: { skillDirectory: string; officialCodex: boolean }) => Promise<string[]>
   /** 第一次登记失败后隔多久自动再试一次；缺省 1.5 秒，测试传 0。 */
   imageMcpRetryDelayMs?: number
+  /**
+   * 找一份能跑画图脚本的 Node（电脑上装的，没有就用 Codex 桌面端自带的），找不到返回 null。给了它，
+   * 每个写好配置的技能文件夹里就按它写启动入口（见 XINGMANG_AI_LAUNCHER_FILE）。缺省 = 不写。
+   */
+  resolveScriptNode?: () => Promise<string | null>
+  /** 启动入口按哪个系统的写法写；缺省 = 这台电脑，测试才传。 */
+  platform?: NodeJS.Platform
   /**
    * 查这把 Key 在站上能用哪些模型（GET /v1/models），用来挑画图默认的 OpenAI 图片模型。
    * 缺省 = 不查，config.json 不写 model，画图照旧用 gpt-image-2。
@@ -901,7 +922,7 @@ async function removeEarlyLegacySkillCopies(userHome: string, bundledRoot: strin
 }
 
 const LEGACY_SKILL_TOP_LEVEL = new Set(['SKILL.md', 'references.md', 'scripts', XINGMANG_AI_CONFIG_FILE, XINGMANG_AI_MANAGED_MANIFEST_FILE])
-const LEGACY_SKILL_SCRIPTS = new Set(XINGMANG_AI_BUNDLED_FILES
+const LEGACY_SKILL_SCRIPTS = new Set([...XINGMANG_AI_BUNDLED_FILES, ...XINGMANG_AI_GENERATED_SCRIPT_FILES]
   .filter((relative) => path.dirname(relative) === 'scripts')
   .map((relative) => path.basename(relative)))
 
@@ -913,7 +934,13 @@ async function removeUntouchedLegacySkill(directory: string, bundledRoot: string
   try {
     assertNoReparseComponents(directory, '星芒AI Skill 旧文件夹')
     if (!legacySkillHoldsOnlyOurFiles(directory)) return
-    const ownFiles = [...XINGMANG_AI_BUNDLED_FILES, XINGMANG_AI_CONFIG_FILE, XINGMANG_AI_MANAGED_MANIFEST_FILE]
+    const ownFiles = [
+      ...XINGMANG_AI_BUNDLED_FILES,
+      // 同步时现写的启动入口也是我们的：内容每台电脑不一样，不拿来判断客户改没改过，收的时候一起删。
+      ...XINGMANG_AI_GENERATED_SCRIPT_FILES,
+      XINGMANG_AI_CONFIG_FILE,
+      XINGMANG_AI_MANAGED_MANIFEST_FILE,
+    ]
     // 先把每个都核一遍（单链接普通文件），再动手删：删到一半才发现一个硬链接，就剩下半个技能。
     for (const relative of ownFiles) assertSafeDataFile(path.join(directory, relative), '星芒AI Skill 旧文件')
     const manifest = await readManagedManifest(directory)
@@ -1086,6 +1113,62 @@ async function writeSkillConfig(targetDirectory: string, config: XingmangAiSkill
   await writeAtomicSafeUtf8File(filePath, content, '星芒AI Skill 配置')
 }
 
+// 写进 sh 单引号里、或者单独占一行交给 AI 照抄的路径：带换行和 NUL 的不要，免得一个怪路径把启动入口写坏。
+function isPlainExecutablePath(value: string | null): value is string {
+  return Boolean(value) && !/[\0\r\n]/.test(value ?? '')
+}
+
+function shellSingleQuoted(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+/**
+ * macOS、Linux 上的启动入口：先用终端里的 node，没有就用同步时找到的那一份，参数原样交给脚本（exec 加 "$@"，
+ * 不经过第二次解析）。两样都没有时说一句去哪里装，退出码 1。
+ */
+export function buildXingmangAiSkillLauncher(nodeExecutable: string | null): string {
+  return [
+    '#!/bin/sh',
+    '# 由管理工具在同步时生成，下次同步会重写，请勿修改。',
+    '# 运行画图脚本：先用系统里的 node，没有就用管理工具找到的那一份。参数原样交给脚本。',
+    'script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 1',
+    'if command -v node >/dev/null 2>&1; then',
+    '  exec node "$script_dir/generate.mjs" "$@"',
+    'fi',
+    ...(isPlainExecutablePath(nodeExecutable) ? [
+      `fallback_node=${shellSingleQuoted(nodeExecutable)}`,
+      'if [ -x "$fallback_node" ]; then',
+      '  exec "$fallback_node" "$script_dir/generate.mjs" "$@"',
+      'fi',
+    ] : []),
+    "echo '未找到 Node.js，无法运行画图脚本。请在管理工具首页的「运行环境」中完成安装后重新运行。' >&2",
+    'exit 1',
+    '',
+  ].join('\n')
+}
+
+// 内容跟这次一样就不重写，理由同 writeSkillConfig。
+async function writeGeneratedSkillFile(filePath: string, content: string, mode: number): Promise<void> {
+  const existing = await readSafeUtf8File(filePath, '星芒AI Skill 启动入口', MAX_SKILL_CONFIG_BYTES).catch(() => null)
+  if (existing === content) return
+  await writeAtomicSafeUtf8File(filePath, content, '星芒AI Skill 启动入口', { mode })
+}
+
+/**
+ * 在一个技能文件夹里写好这台电脑用的启动入口。Windows 上找不到 Node 时把上次写的路径删掉：
+ * 留着一个已经不在的路径，AI 照着跑只会再失败一次。
+ */
+async function writeSkillLauncher(targetDirectory: string, nodeExecutable: string | null, platform: NodeJS.Platform): Promise<void> {
+  ensureSafeDataDirectory(path.join(targetDirectory, 'scripts'), '星芒AI Skill 脚本目录')
+  if (platform !== 'win32') {
+    await writeGeneratedSkillFile(path.join(targetDirectory, XINGMANG_AI_LAUNCHER_FILE), buildXingmangAiSkillLauncher(nodeExecutable), 0o755)
+    return
+  }
+  const nodePathFile = path.join(targetDirectory, XINGMANG_AI_NODE_PATH_FILE)
+  if (!isPlainExecutablePath(nodeExecutable)) return removeSafeDataFile(nodePathFile, '星芒AI Skill 启动入口')
+  await writeGeneratedSkillFile(nodePathFile, `${nodeExecutable}\n`, 0o644)
+}
+
 async function provisionSkillKey(
   accountService: SkillAccountService,
   input: { name: string; group: string },
@@ -1213,6 +1296,8 @@ export async function syncXingmangAiSkill(
     } : {}),
   }
 
+  // 找不到、找的时候出错都按没有 Node 写：启动入口照样先试终端里的 node。
+  const scriptNode = options.resolveScriptNode ? await options.resolveScriptNode().catch(() => null) : null
   let configured = 0
   let mcpDirectory: string | null = null
   for (const directory of skillDirectoriesForConfig(options.userHome)) {
@@ -1224,6 +1309,14 @@ export async function syncXingmangAiSkill(
       }
     } catch (error) {
       warnings.push(directoryFailureMessage(error))
+      continue
+    }
+    if (!options.resolveScriptNode) continue
+    // 只进日志：启动入口没写成不影响画图工具，脚本也还能直接用 node 跑。
+    try {
+      await writeSkillLauncher(directory, scriptNode, options.platform ?? process.platform)
+    } catch (error) {
+      warnings.push(`画图脚本的启动入口没写成：${directoryFailureMessage(error)}`)
     }
   }
   if (configured === 0) {
