@@ -250,6 +250,17 @@ function unsupportedModelMessage(model) {
   return `${reason}能用的有：\n${SUPPORTED_MODELS_HINT}`
 }
 
+// 发给图片服务的请求带上是哪个脚本、管理工具是哪一版（优化需求 E1）：以前 User-Agent 只是 node，服务端分不清请求是
+// 画图工具还是命令行脚本发的，客户说「画不出来」时也难确认他那边有没有发出过请求。版本号是管理工具登录同步时写进
+// config.json 的，只认数字版本号的写法；老版本写的配置里没有，就写 unknown。不带任何账号信息。与生图技能脚本一致，测试钉住。
+const CLIENT_VERSION_PATTERN = /^\d{1,4}\.\d{1,4}\.\d{1,5}(?:-[0-9A-Za-z.]{1,32})?$/
+const USER_AGENT_PRODUCT = 'xingmang-image-mcp'
+
+function clientVersionOf(parsed) {
+  const version = parsed?.clientVersion
+  return typeof version === 'string' && CLIENT_VERSION_PATTERN.test(version) ? version : 'unknown'
+}
+
 function configPath() {
   const value = process.env.XINGMANG_IMAGE_CONFIG_PATH?.trim()
   if (!value) throw new ImageError('画图工具还没有完成账号同步，请打开管理工具重新登录当前账号')
@@ -289,7 +300,7 @@ async function readConfig() {
     if (value.startsWith('sk-') && !keys.some((entry) => entry.value === value)) keys.push({ source, value })
   }
   if (keys.length === 0) throw new ImageError('当前账号还没有可以画图的 Key，请打开管理工具登录')
-  return { origin, keys, chain: defaultModelChain(parsed) }
+  return { origin, keys, chain: defaultModelChain(parsed), clientVersion: clientVersionOf(parsed) }
 }
 
 function configuredModel(value) {
@@ -315,6 +326,15 @@ async function defaultModel() {
     return (await readConfig()).chain[0]
   } catch {
     return DEFAULT_MODEL
+  }
+}
+
+// 自报的版本号跟管理工具走，不再写死一个数。
+async function serverVersion() {
+  try {
+    return (await readConfig()).clientVersion
+  } catch {
+    return 'unknown'
   }
 }
 
@@ -690,7 +710,7 @@ function encodedImage(payload, family) {
   return payload?.data?.[0]?.b64_json
 }
 
-async function requestImage(origin, apiKey, input, images, helper = null, cancelled = null) {
+async function requestImage(relay, apiKey, input, images, helper = null, cancelled = null) {
   if (cancelled?.aborted) throw new CancelledError()
   const request = requestBody(input, images, apiKey)
   const controller = new AbortController()
@@ -703,11 +723,11 @@ async function requestImage(origin, apiKey, input, images, helper = null, cancel
   // 带参考图的请求另有一道：60 秒还没传完就中断，不让客户等满 300 秒。
   const upload = images.length && helper ? helper.createUploadWatch(() => controller.abort()) : null
   function send() {
-    return fetch(`${origin}${request.pathname}`, {
+    return fetch(`${relay.origin}${request.pathname}`, {
       method: 'POST',
       redirect: 'manual',
       signal: controller.signal,
-      headers: request.headers,
+      headers: { ...request.headers, 'User-Agent': `${USER_AGENT_PRODUCT}/${relay.clientVersion}` },
       body: request.body,
     })
   }
@@ -1077,7 +1097,7 @@ async function generateImage(argumentsValue, cancelled = null) {
     tried.push(model)
     for (let index = 0; index < keys.length; index += 1) {
       try {
-        const image = await requestImage(config.origin, keys[index].value, { ...input, model, family, resolved }, images, helper, cancelled)
+        const image = await requestImage(config, keys[index].value, { ...input, model, family, resolved }, images, helper, cancelled)
         const notes = [
           model === requested ? '' : `${requested} 目前无法使用，已改用 ${model}。`,
           resolved.ignored ? 'Grok 不能指定尺寸和比例，这张图按它的默认尺寸生成。' : '',
@@ -1126,7 +1146,7 @@ async function handle(message) {
     return resultMessage(message.id, {
       protocolVersion: '2024-11-05',
       capabilities: { tools: {} },
-      serverInfo: { name: 'xingmang-image', version: '1.4.0' },
+      serverInfo: { name: 'xingmang-image', version: await serverVersion() },
     })
   }
   if (message.method === 'tools/list') return resultMessage(message.id, { tools: toolList(await defaultModel()) })

@@ -103,6 +103,11 @@ export interface XingmangAiSkillConfig {
   codexKeyId?: number
   codexKeyName?: string
   codexApiKey?: string
+  /**
+   * 写这份配置的管理工具版本号（「星芒画图 skill 优化需求」E1）。两个画图脚本放进请求的 User-Agent，服务端才分得清请求是
+   * 哪个脚本、哪一版发的。缺省 = 老版本写的配置，脚本写 unknown。
+   */
+  clientVersion?: string
 }
 
 export interface XingmangAiSkillInstallResult {
@@ -185,6 +190,8 @@ export interface XingmangAiSkillSyncOptions {
    * 缺省 = 不查，config.json 不写 model，画图照旧用 gpt-image-2。
    */
   fetchAvailableModels?: (apiKey: string) => Promise<string[]>
+  /** 管理工具自己的版本号，写进 config.json 的 clientVersion；缺省 = 不写。 */
+  clientVersion?: string
   /**
    * 服务状态文件里的分组对照（managed-cli-groups.ts）。画图和 Codex 两把 Key 放哪个分组先看它，
    * 站上改了本名也跟得上；缺省或读不到 = 照旧按名单和名字里的词认。
@@ -772,6 +779,7 @@ export function parseXingmangAiSkillConfig(raw: unknown): XingmangAiSkillConfig 
   const codexApiKey = optionalSecretKey(record.codexApiKey, 'Codex API Key')
   const codexKeyId = optionalPositiveId(record.codexKeyId)
   const codexKeyName = optionalShortName(record.codexKeyName)
+  const clientVersion = optionalClientVersion(record.clientVersion)
   return {
     baseUrl,
     group,
@@ -784,6 +792,7 @@ export function parseXingmangAiSkillConfig(raw: unknown): XingmangAiSkillConfig 
     ...(codexKeyId ? { codexKeyId } : {}),
     ...(codexKeyName ? { codexKeyName } : {}),
     ...(codexApiKey ? { codexApiKey } : {}),
+    ...(clientVersion ? { clientVersion } : {}),
   }
 }
 
@@ -808,6 +817,13 @@ function optionalSecretKey(value: unknown, label: string): string | undefined {
 
 function optionalPositiveId(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined
+}
+
+// 这个值会原样进 HTTP 请求头，所以只认数字版本号的写法（两个画图脚本读的时候按同一条再查一遍）。
+const CLIENT_VERSION_PATTERN = /^\d{1,4}\.\d{1,4}\.\d{1,5}(?:-[0-9A-Za-z.]{1,32})?$/
+
+function optionalClientVersion(value: unknown): string | undefined {
+  return typeof value === 'string' && CLIENT_VERSION_PATTERN.test(value) ? value : undefined
 }
 
 function optionalShortName(value: unknown): string | undefined {
@@ -1453,6 +1469,7 @@ export async function syncXingmangAiSkill(
       codexKeyName: codex.name,
       codexApiKey: codex.key,
     } : {}),
+    ...(options.clientVersion ? { clientVersion: options.clientVersion } : {}),
   }
 
   // 找不到、找的时候出错都按没有 Node 写：启动入口照样先试终端里的 node。

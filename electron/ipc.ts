@@ -353,6 +353,8 @@ export interface IpcRegistrationOptions {
     syncImageMcp?: (input: { skillDirectory: string; officialCodex: boolean }) => Promise<string[]>
     /** 能跑画图脚本的 Node，给技能文件夹里的启动入口用；缺省 = 不写启动入口。 */
     resolveScriptNode?: () => Promise<string | null>
+    /** 管理工具的版本号，画图脚本放进请求的 User-Agent；缺省 = 不写。 */
+    clientVersion?: string
   }
 }
 

@@ -91,6 +91,7 @@ async function withServer(config, respond, run, options = {}) {
         url: req.url,
         authorization: req.headers.authorization,
         googleKey: req.headers['x-goog-api-key'],
+        userAgent: req.headers['user-agent'],
         originalUrl: req.headers['x-test-original-url'],
         contentType: req.headers['content-type'] || '',
         body: Buffer.concat(chunks),
@@ -1097,6 +1098,7 @@ async function runGenerate(config, respond, args, options = {}) {
         url: req.url,
         authorization: req.headers.authorization,
         googleKey: req.headers['x-goog-api-key'],
+        userAgent: req.headers['user-agent'],
         contentType: req.headers['content-type'] || '',
         body: Buffer.concat(chunks),
       }
@@ -2875,4 +2877,126 @@ test('bundled image skill tells the AI to say how long drawing takes and to draw
     const listed = await call('tools/list')
     assert.match(listed.result.tools[0].description, /一张图大约需要 1 分钟，调用前先告诉用户；需要多张时同时发起多次调用，不要逐张等待。/)
   })
+})
+
+const versionPatternLine = 'const CLIENT_VERSION_PATTERN = /^\\d{1,4}\\.\\d{1,4}\\.\\d{1,5}(?:-[0-9A-Za-z.]{1,32})?$/'
+// What a config written by hand, by an older version or by something hostile could hold in place of a version.
+const notVersions = [undefined, '', 'latest', 25, ' 0.2.25', '0.2.25 ', '0.2', '0.2.25\r\nx-injected: yes', '0.2.25/extra', '1.2.3-' + 'a'.repeat(33)]
+
+test('MCP server tells the image service which script and which app version sent the request', async () => {
+  await withServer({ apiKey: 'sk-test-not-real', clientVersion: '0.2.25' }, ok, async ({ call, requests, root }) => {
+    const initialized = await call('initialize')
+    assert.equal(initialized.result.serverInfo.version, '0.2.25')
+    const imagePath = path.join(root, 'photo.png')
+    await writeFile(imagePath, pngBytes)
+    const drawn = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(drawn.result.isError, undefined, JSON.stringify(drawn.result))
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat', images: [imagePath] } })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+    assert.deepEqual(requests.map((request) => request.url), ['/v1/images/generations', '/v1/images/edits'])
+    assert.deepEqual(requests.map((request) => request.userAgent), ['xingmang-image-mcp/0.2.25', 'xingmang-image-mcp/0.2.25'])
+  })
+  await withServer({ apiKey: 'sk-test-not-real', clientVersion: '0.2.26-beta.1' }, geminiOk, async ({ call, requests }) => {
+    const drawn = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat', model: 'nano-banana-2' } })
+    assert.equal(drawn.result.isError, undefined, JSON.stringify(drawn.result))
+    assert.match(requests[0].url, /^\/v1beta\/models\/nano-banana-2:generateContent/)
+    assert.equal(requests[0].userAgent, 'xingmang-image-mcp/0.2.26-beta.1')
+  })
+})
+
+test('MCP server says the version is unknown when the config has none or one that is not a version', async () => {
+  for (const clientVersion of notVersions) {
+    await withServer({ apiKey: 'sk-test-not-real', clientVersion }, ok, async ({ call, requests }) => {
+      const initialized = await call('initialize')
+      assert.equal(initialized.result.serverInfo.version, 'unknown', String(clientVersion))
+      const drawn = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+      // A value that is not a version never stops the image from being drawn and never reaches the header.
+      assert.equal(drawn.result.isError, undefined, JSON.stringify(drawn.result))
+      assert.equal(requests[0].userAgent, 'xingmang-image-mcp/unknown', String(clientVersion))
+    })
+  }
+  // Before the account is synced there is no config to read a version from; the server still starts.
+  await withServer({}, ok, async ({ call }) => {
+    const initialized = await call('initialize')
+    assert.equal(initialized.result.serverInfo.name, 'xingmang-image')
+    assert.equal(initialized.result.serverInfo.version, 'unknown')
+  })
+})
+
+test('generate script tells the image service which script and which app version sent the request', async () => {
+  const drawn = await runGenerate({ apiKey: 'sk-test-not-real', clientVersion: '0.2.25' }, ok, [])
+  assert.equal(drawn.code, 0, drawn.stderr)
+  assert.equal(drawn.requests[0].url, '/v1/images/generations')
+  assert.equal(drawn.requests[0].userAgent, 'xingmang-image-skill/0.2.25')
+
+  const edited = await runGenerate({ apiKey: 'sk-test-not-real', clientVersion: '0.2.25' }, ok, async (root) => {
+    await writeFile(path.join(root, 'a.png'), pngBytes)
+    return ['--image', path.join(root, 'a.png')]
+  })
+  assert.equal(edited.code, 0, edited.stderr)
+  assert.equal(edited.requests[0].url, '/v1/images/edits')
+  assert.equal(edited.requests[0].userAgent, 'xingmang-image-skill/0.2.25')
+
+  const banana = await runGenerate({ apiKey: 'sk-test-not-real', clientVersion: '0.2.25' }, geminiOk, ['--model', 'nano-banana-2'])
+  assert.equal(banana.code, 0, banana.stderr)
+  assert.match(banana.requests[0].url, /^\/v1beta\/models\/nano-banana-2:generateContent/)
+  assert.equal(banana.requests[0].userAgent, 'xingmang-image-skill/0.2.25')
+
+  for (const clientVersion of [undefined, 'latest', '0.2.25\r\nx-injected: yes']) {
+    const unknown = await runGenerate({ apiKey: 'sk-test-not-real', clientVersion }, ok, [])
+    assert.equal(unknown.code, 0, unknown.stderr)
+    assert.equal(unknown.requests[0].userAgent, 'xingmang-image-skill/unknown', String(clientVersion))
+  }
+})
+
+test('the app version goes to the image service only, never to the host behind an image link', async () => {
+  const picture = rampPng(16, 16)
+  const config = { apiKey: 'sk-test-not-real', baseUrl: 'https://xm.solov.cc', clientVersion: '0.2.25' }
+  await withServer(config, relayWithLink({ status: 200, raw: picture }), async ({ call, requests }) => {
+    const drawn = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(drawn.result.isError, undefined, JSON.stringify(drawn.result))
+    assert.equal(requests[0].userAgent, 'xingmang-image-mcp/0.2.25')
+    assert.equal(requests[1].originalUrl, linkedImage)
+    assert.doesNotMatch(String(requests[1].userAgent), /xingmang|0\.2\.25/)
+  }, { mockFetch: true })
+  const fetched = await runGenerate(config, relayWithLink({ status: 200, raw: picture }), [])
+  assert.equal(fetched.code, 0, fetched.stderr)
+  assert.equal(fetched.requests[0].userAgent, 'xingmang-image-skill/0.2.25')
+  assert.equal(fetched.requests[1].url, '/out/a.png')
+  assert.doesNotMatch(String(fetched.requests[1].userAgent), /xingmang|0\.2\.25/)
+})
+
+test('both scripts and the app agree on what a version looks like, and each script names itself', async () => {
+  const { clientVersionOf } = await import(pathToFileURL(generatePath).href)
+  assert.equal(clientVersionOf({ clientVersion: '0.2.25' }), '0.2.25')
+  assert.equal(clientVersionOf({ clientVersion: '12.0.3-rc.1' }), '12.0.3-rc.1')
+  for (const clientVersion of notVersions) assert.equal(clientVersionOf({ clientVersion }), 'unknown', String(clientVersion))
+  assert.equal(clientVersionOf(null), 'unknown')
+
+  const generate = (await readFile(generatePath, 'utf8')).replace(/^export function /gm, 'function ')
+  const server = await readFile(serverPath, 'utf8')
+  assert.equal(functionSource(generate, 'clientVersionOf'), functionSource(server, 'clientVersionOf'))
+  // The app writes the value and both scripts read it: one rule in three places, or a version the app wrote is
+  // dropped by a script.
+  const app = await readFile(path.resolve(__dirname, '..', 'electron', 'xingmang-ai-skill.ts'), 'utf8')
+  for (const source of [generate, server, app]) assert.ok(source.includes(versionPatternLine))
+  assert.ok(server.includes("const USER_AGENT_PRODUCT = 'xingmang-image-mcp'"))
+  assert.ok(generate.includes("const USER_AGENT_PRODUCT = 'xingmang-image-skill'"))
+})
+
+test('nothing but a plain version ever reaches the request header with random inputs', async () => {
+  const fc = require('fast-check')
+  const { clientVersionOf } = await import(pathToFileURL(generatePath).href)
+  // Whatever config.json holds, the header value is the word unknown or digits, dots, letters and one hyphen:
+  // no space, no line break, no slash, nothing that could add a header or name an account.
+  const anything = fc.oneof(
+    fc.anything(),
+    fc.string(),
+    fc.stringMatching(/^[0-9.\-a-z\r\n :/]{0,24}$/),
+    fc.tuple(fc.nat(99999), fc.nat(99999), fc.nat(999999), fc.string({ maxLength: 40 })).map(([major, minor, patch, tail]) => `${major}.${minor}.${patch}${tail}`),
+  )
+  fc.assert(fc.property(anything, (clientVersion) => {
+    const version = clientVersionOf({ clientVersion })
+    return version === 'unknown' || (version === clientVersion && /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?$/.test(version) && version.length <= 48)
+  }), { numRuns: 2000 })
 })
