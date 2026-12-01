@@ -3,11 +3,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, it } from 'vitest'
+import { cliVerifiedVersions } from './cli-verified-versions'
 import {
+  appendCodexModelCatalog,
   applyCodexRelayModelCatalog,
   borrowCodexModelEntry,
   buildCodexRelayModelCatalog,
   bundledCodexModelCatalogSource,
+  bundledDeepSeekCodexModelCatalogSource,
   codexCliAcceptsModelCatalog,
   codexDesktopAcceptsModelCatalog,
   codexModelCatalogContent,
@@ -24,10 +27,17 @@ import {
   readBundledCodexModelCatalog,
   removeCodexRelayModelCatalog,
   resolveBundledCodexModelCatalogPath,
+  resolveBundledDeepSeekCodexModelCatalogPath,
 } from './codex-model-catalog'
+import { isNewerVersion } from './versions'
 
 const repositoryRoot = path.resolve(__dirname, '..')
 const bundledPath = resolveBundledCodexModelCatalogPath(repositoryRoot)
+const deepSeekPath = resolveBundledDeepSeekCodexModelCatalogPath(repositoryRoot)
+
+function readDeepSeekCatalog() {
+  return readBundledCodexModelCatalog(deepSeekPath, bundledDeepSeekCodexModelCatalogSource.sha256)
+}
 const temporaryDirectories: string[] = []
 
 function temporaryDirectory(): string {
@@ -101,6 +111,82 @@ describe('bundled Codex model catalog', () => {
     const oversized = path.join(directory, 'big.json')
     fs.writeFileSync(oversized, Buffer.alloc(2 * 1024 * 1024 + 1, 0x20))
     expect(() => readBundledCodexModelCatalog(oversized)).toThrow('大小异常')
+  })
+})
+
+describe('bundled DeepSeek model metadata for Codex', () => {
+  it('is the file DeepSeek publishes for Codex byte for byte, as pinned by its source record', () => {
+    const digest = createHash('sha256').update(fs.readFileSync(deepSeekPath)).digest('hex')
+    expect(digest).toBe(bundledDeepSeekCodexModelCatalogSource.sha256)
+    expect(bundledDeepSeekCodexModelCatalogSource.url).toBe('https://api-docs.deepseek.com/quick_start/agent_integrations/codex')
+  })
+
+  it('loads both DeepSeek models with the patch tool, and only Flash takes images', () => {
+    const catalog = readDeepSeekCatalog()
+    expect(catalog.rejected).toEqual([])
+    expect(catalog.models.map((model) => model.slug)).toEqual(['deepseek-flash', 'deepseek-v4-pro'])
+    for (const model of catalog.models) {
+      expect(model).toMatchObject({ visibility: 'list', supported_in_api: true, apply_patch_tool_type: 'freeform', shell_type: 'shell_command' })
+    }
+    expect(catalog.models.map((model) => model.input_modalities)).toEqual([['text', 'image'], ['text']])
+  })
+
+  it('needs no newer Codex CLI than the recommended one', () => {
+    const required = codexModelCatalogRequiredCliVersion(readDeepSeekCatalog())
+    expect(required).toBe('0.164.0')
+    expect(isNewerVersion(cliVerifiedVersions.codex.recommended?.version ?? '0.0.0', required)).toBe(false)
+  })
+
+  it('carries the OpenAI Codex prompt from the bundled catalog, which is where its license comes from', () => {
+    // README 里「许可」那一行的依据：两项的提示词就是随包官方名单里 gpt-5.6-sol 那段，只差一处标题大小写。
+    const official = readBundledCodexModelCatalog(bundledPath).models.find((model) => model.slug === 'gpt-5.6-sol')
+    const template = (official?.model_messages as { instructions_template: string }).instructions_template
+    for (const model of readDeepSeekCatalog().models) {
+      expect(model.base_instructions).toBe(template.replace('# Destructive actions', '# Destructive Actions'))
+    }
+  })
+
+  it('refuses a DeepSeek copy that differs from the pinned one', () => {
+    const changed = path.join(temporaryDirectory(), 'models.json')
+    fs.writeFileSync(changed, fs.readFileSync(deepSeekPath, 'utf8').replace('"deepseek-v4-pro"', '"deepseek-v5-pro"'), 'utf8')
+    expect(() => readBundledCodexModelCatalog(changed, bundledDeepSeekCodexModelCatalogSource.sha256)).toThrow('与发布时不一致')
+    // 不带第二个参数时照旧按官方名单的 sha256 核，DeepSeek 那份过不了。
+    expect(() => readBundledCodexModelCatalog(deepSeekPath)).toThrow('与发布时不一致')
+  })
+
+  it('joins the official catalog after it, and the official entry wins a repeated name', () => {
+    const official = { models: [entry('gpt-5.5'), entry('deepseek-flash', { display_name: 'official' })], rejected: [] }
+    const vendor = { models: [entry('deepseek-flash'), entry('deepseek-v4-pro')], rejected: [{ slug: 'odd', reason: 'slug 无效' }] }
+    const joined = appendCodexModelCatalog(official, vendor)
+    expect(joined.models.map((model) => model.slug)).toEqual(['gpt-5.5', 'deepseek-flash', 'deepseek-v4-pro'])
+    expect(joined.models[1]).toBe(official.models[1])
+    expect(joined.rejected).toEqual([{ slug: 'odd', reason: 'slug 无效' }, { slug: 'deepseek-flash', reason: '重复的 slug' }])
+  })
+
+  it('puts the DeepSeek models the account offers in the menu next to the GPT ones, unchanged', () => {
+    const joined = appendCodexModelCatalog(readBundledCodexModelCatalog(bundledPath), readDeepSeekCatalog())
+    expect(joined.rejected).toEqual([])
+    // 中转（new-api 的 DeepSeek 渠道）还会列出 -max、-low 这类带推理档位后缀的名字，DeepSeek 那份里没有，不进菜单。
+    const built = buildCodexRelayModelCatalog(joined, ['gpt-6.1-sol', 'deepseek-v4-pro', 'deepseek-flash', 'deepseek-flash-max'])
+    expect(built?.models.map((model) => model.slug)).toEqual(['gpt-6.1-sol', 'deepseek-flash', 'deepseek-v4-pro'])
+    expect(built?.borrowed).toEqual([])
+    expect(built?.models[1]).toBe(joined.models.find((model) => model.slug === 'deepseek-flash'))
+    expect(codexModelCatalogListsModel(built!, 'deepseek-flash')).toBe(true)
+    expect(parseCodexModelCatalog(codexModelCatalogContent(built!)).rejected).toEqual([])
+  })
+
+  it('gives the old DeepSeek Flash names the Flash entry, which DeepSeek still serves them with', () => {
+    const joined = appendCodexModelCatalog(readBundledCodexModelCatalog(bundledPath), readDeepSeekCatalog())
+    const flash = joined.models.find((model) => model.slug === 'deepseek-flash')!
+    const built = buildCodexRelayModelCatalog(joined, ['deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'])
+    expect(built?.models.map((model) => model.slug)).toEqual(['deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'])
+    expect(built?.borrowed).toEqual([
+      { slug: 'deepseek-v4-flash', from: 'deepseek-flash' },
+      { slug: 'deepseek-v4-flash-vision-exp', from: 'deepseek-flash' },
+    ])
+    expect(built?.models[0]).toEqual({ ...flash, slug: 'deepseek-v4-flash', display_name: 'DeepSeek-V4-Flash' })
+    // 不带 DeepSeek 那份时没有可借的，照旧不写。
+    expect(buildCodexRelayModelCatalog(readBundledCodexModelCatalog(bundledPath), ['deepseek-v4-flash'])).toBeNull()
   })
 })
 
@@ -209,6 +295,7 @@ describe('Codex relay model catalog', () => {
     it('spells display names the way the official catalog does', () => {
       expect(codexModelDisplayName('gpt-6.3-sol')).toBe('GPT-6.3-Sol')
       expect(codexModelDisplayName('gpt-7-astra')).toBe('GPT-7-Astra')
+      expect(codexModelDisplayName('deepseek-v4-flash')).toBe('DeepSeek-V4-Flash')
       expect(borrowCodexModelEntry(entry('gpt-6.2-sol'), 'gpt-6.3-sol')).toMatchObject({ slug: 'gpt-6.3-sol', display_name: 'GPT-6.3-Sol' })
     })
 

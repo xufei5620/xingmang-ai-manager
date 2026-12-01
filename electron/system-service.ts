@@ -886,6 +886,11 @@ export interface SystemServiceOptions {
    */
   bundledCodexModelCatalogPath?: string
   /**
+   * 随包的 DeepSeek 给 Codex 的型号资料，接在官方名单后面一起按账号挑（codex-model-catalog.ts）。
+   * 缺省 = 名单里不带 DeepSeek，与从前一致。
+   */
+  bundledDeepSeekCodexModelCatalogPath?: string
+  /**
    * 随包的 Antigravity 中文词表（antigravity-desktop-chinese.ts）。缺省 = 从星芒打开 Antigravity 桌面端时不开调试口、
    * 照旧英文，与从前一致。
    */

@@ -314,6 +314,9 @@ module.exports = {
     // 官方 Codex 型号名单（原样拷自 openai/codex，Apache-2.0，LICENSE / NOTICE 同目录）。
     // 主进程按账号挑出能用的型号写给 Codex，见 electron/codex-model-catalog.ts。
     'bundled-catalog/codex-models/**/*',
+    // DeepSeek 给 Codex 的型号资料（原样拷自 DeepSeek「接入 Codex」文档，来源见同目录 README），
+    // 接在上面那份后面一起按账号挑。
+    'bundled-catalog/deepseek-codex-models/**/*',
     // 「变清晰」的本机放大模型（Real-ESRGAN，BSD-3，manifest.json 记着来源）。只带模型本身；
     // 许可进 THIRD-PARTY-NOTICES.txt，转换脚本和说明留在仓库里。
     'bundled-catalog/image-upscale/realesr-general-x4v3.onnx',
