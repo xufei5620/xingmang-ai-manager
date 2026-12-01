@@ -40,6 +40,8 @@ import {
   fitCodexModelCatalogToCli,
   parseCodexModelCatalog,
   type ParsedCodexModelCatalog,
+  appendCodexModelCatalog,
+  bundledDeepSeekCodexModelCatalogSource,
   readBundledCodexModelCatalog,
 } from './codex-model-catalog'
 import {
@@ -562,12 +564,27 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       })
       return null
     }
+    bundledCodexModelCatalog = withBundledDeepSeekCodexModels(bundledCodexModelCatalog)
     if (bundledCodexModelCatalog.rejected.length) {
       runtimeLog?.log('warn', 'config', 'codex-model-catalog.bundled-rejected', '随包的 Codex 型号名单里有 Codex 读不进去的型号，已经剔掉', {
         rejected: bundledCodexModelCatalog.rejected,
       })
     }
     return bundledCodexModelCatalog
+  }
+
+  // DeepSeek 那份只是加几个型号：读不成只少了 DeepSeek，官方名单照用，GPT 的菜单不受连累。
+  function withBundledDeepSeekCodexModels(official: ParsedCodexModelCatalog): ParsedCodexModelCatalog {
+    const filePath = serviceOptions.bundledDeepSeekCodexModelCatalogPath
+    if (!filePath) return official
+    try {
+      return appendCodexModelCatalog(official, readBundledCodexModelCatalog(filePath, bundledDeepSeekCodexModelCatalogSource.sha256))
+    } catch (error) {
+      runtimeLog?.log('warn', 'config', 'codex-model-catalog.deepseek-unreadable', '随包的 DeepSeek 型号资料读不出来，这次运行 Codex 名单里不带 DeepSeek', {
+        reason: credentialFailureReason(error),
+      })
+      return official
+    }
   }
 
   // 读 xingmang-models.json 的不只命令行，还有桌面端自带的那份 Codex：两边是哪一版都在本机

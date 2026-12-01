@@ -40,7 +40,7 @@ import {
   saveProviderConfig,
   type NativeConfigInspection,
 } from './config-files'
-import { resolveBundledCodexModelCatalogPath, type CodexDesktopCatalogProbe } from './codex-model-catalog'
+import { resolveBundledCodexModelCatalogPath, resolveBundledDeepSeekCodexModelCatalogPath, type CodexDesktopCatalogProbe } from './codex-model-catalog'
 import type { CliModelHints } from './cli-model-defaults'
 import type { MacosCodexAppInspection } from './macos-codex-app'
 import { managedCliPackageDirectory, probeRunningCliProcesses } from './cli-process-probe'
@@ -887,6 +887,7 @@ describe('createSystemService', () => {
     const service = createSystemService(new AppSettingsStore(path.join(root, 'settings.json'), root), {
       providerRoots: roots,
       bundledCodexModelCatalogPath: resolveBundledCodexModelCatalogPath(path.resolve(__dirname, '..')),
+      bundledDeepSeekCodexModelCatalogPath: resolveBundledDeepSeekCodexModelCatalogPath(path.resolve(__dirname, '..')),
       resolveCliInstallation: async () => {
         if (cli.installation instanceof Error) throw cli.installation
         return cli.installation
@@ -946,6 +947,34 @@ describe('createSystemService', () => {
     expect(f.catalogSetting()).toBe('xingmang-models.json')
     const written = JSON.parse(fs.readFileSync(f.catalogPath, 'utf8')) as { models: Array<{ slug: string }> }
     expect(written.models.map((model) => model.slug)).toEqual(['gpt-6.1-sol', 'gpt-5.5'])
+  })
+
+  // 中转上了 DeepSeek，客户在「换用别家模型」选上它：以前默认型号不在名单里，名单整份不写，Codex 退回
+  // 通用资料、不发改文件的 apply_patch 工具。现在带着 DeepSeek 给的资料写进名单，GPT 那几个照旧在。
+  it('writes DeepSeek\'s own entries when the customer switches Codex to a DeepSeek model the account offers', async () => {
+    const f = codexCatalogFixture()
+    f.account.models = ['gpt-5.5', 'gpt-6.1-sol', 'deepseek-flash', 'deepseek-v4-pro', 'deepseek-flash-max']
+    f.installCodexCli('0.171.0')
+
+    await f.save('deepseek-flash')
+
+    expect(f.catalogSetting()).toBe('xingmang-models.json')
+    expect(f.catalogSlugs()).toEqual(['gpt-6.1-sol', 'gpt-5.5', 'deepseek-flash', 'deepseek-v4-pro'])
+    const written = JSON.parse(fs.readFileSync(f.catalogPath, 'utf8')) as { models: Array<Record<string, unknown>> }
+    expect(written.models[2]).toMatchObject({ slug: 'deepseek-flash', display_name: 'DeepSeek-Flash', apply_patch_tool_type: 'freeform' })
+    const config = asTomlRecord(TOML.parse(fs.readFileSync(providerConfigPaths('codex', f.roots)[0], 'utf8')))
+    expect(config.model).toBe('deepseek-flash')
+    expect(asTomlRecord(asTomlRecord(config.model_providers)[defaultCodexRelayProvider]).supports_websockets).toBe(false)
+  })
+
+  it('leaves the DeepSeek entries out when the installed Codex CLI is older than DeepSeek asks for', async () => {
+    const f = codexCatalogFixture()
+    f.account.models = ['gpt-5.5', 'deepseek-v4-pro']
+    f.installCodexCli('0.160.0')
+
+    await f.save('gpt-5.5')
+
+    expect(f.catalogSlugs()).toEqual(['gpt-5.5'])
   })
 
   it('puts GPT-6.2 Sol and Astra in the Codex menu when the account offers them and the CLI is recent enough', async () => {
