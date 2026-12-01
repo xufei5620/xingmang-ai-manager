@@ -5,6 +5,7 @@ import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, 
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import fc from 'fast-check'
 import * as TOML from '@iarna/toml'
 import { IMAGE_GROUP_MODEL_ORDER, IMAGE_SKILL_GROUP_NAMES } from './ai-chat-protocol'
 import { managedCliKeyProfiles, providerBaseUrls } from './catalog'
@@ -28,6 +29,7 @@ import {
   XINGMANG_AI_LAUNCHER_FILE,
   XINGMANG_AI_LEGACY_SKILL_DIRECTORY,
   XINGMANG_AI_NODE_PATH_FILE,
+  XINGMANG_AI_SKILL_BACKUP_SUFFIX,
   XINGMANG_AI_SKILL_DIRECTORY,
   XINGMANG_AI_SKILL_KEY_NAME,
   XINGMANG_IMAGE_MCP_NO_NODE_WARNING,
@@ -39,6 +41,8 @@ import {
   clearXingmangAiSkillSecrets,
   followXingmangAiSkillRoute,
   describeImageMcpWarnings,
+  describeXingmangAiSkillStaleCopy,
+  inspectXingmangAiSkillStaleCopies,
   parseXingmangAiSkillConfig,
   publicXingmangAiSkillConfig,
   installXingmangAiSkillFiles,
@@ -52,6 +56,8 @@ import {
   selectXingmangAiImageModels,
   syncXingmangAiSkill,
   syncXingmangAiSkillCodexAvailability,
+  updateStaleXingmangAiSkillCopies,
+  xingmangAiSkillStaleFingerprint,
 } from './xingmang-ai-skill'
 
 const bundledRoot = resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..'))
@@ -351,6 +357,8 @@ describe('xingmang-ai-skill', () => {
     await expect(installXingmangAiSkillFiles(bundledRoot, userHome)).resolves.toEqual({
       installed: 0,
       warnings: [],
+      // Left as the user wrote it, and reported so the home page can offer the update.
+      staleCopies: [{ directory, kind: 'modified', files: ['SKILL.md'] }],
     })
     expect(await readFile(path.join(directory, 'SKILL.md'), 'utf8')).toBe(customized)
   })
@@ -409,6 +417,7 @@ describe('xingmang-ai-skill', () => {
     await expect(installXingmangAiSkillFiles(bundledRoot, userHome)).resolves.toEqual({
       installed: 1,
       warnings: [],
+      staleCopies: [{ directory, kind: 'modified', files: ['SKILL.md'] }],
     })
     expect(await readFile(path.join(directory, 'SKILL.md'), 'utf8')).toContain('name: partial')
     expect(await readFile(path.join(directory, 'references.md'), 'utf8')).toContain('生图接口说明')
@@ -1322,8 +1331,13 @@ describe('xingmang-ai-skill folder rename to images', () => {
     // The image tool is registered from the renamed folder in the same sync.
     expect(syncImageMcp).toHaveBeenCalledWith({ skillDirectory: currentDirectory(userHome), officialCodex: false })
 
-    // Later startups install into images and leave the old name alone.
-    await expect(installXingmangAiSkillFiles(bundledRoot, userHome)).resolves.toEqual({ installed: 0, warnings: [] })
+    // Later startups install into images and leave the old name alone. The references the user rewrote
+    // stay theirs, and are reported so the home page can offer the update.
+    await expect(installXingmangAiSkillFiles(bundledRoot, userHome)).resolves.toEqual({
+      installed: 0,
+      warnings: [],
+      staleCopies: [{ directory: currentDirectory(userHome), kind: 'modified', files: ['references.md'] }],
+    })
     expect(await exists(legacyDirectory(userHome))).toBe(false)
   })
 
@@ -1491,6 +1505,255 @@ describe('xingmang-ai-skill folder rename to images', () => {
 
 // 0.2.24 深查 R1：取明文跟登录共用按出口 IP 的严格限流，以前每次开机都给两把各取一次。现在把这台电脑已经
 // 知道明文的几把交给签发那一步认，自己写进技能配置的两把也记下来，下次开机认得出就不再取。
+// 「星芒画图 skill 优化需求」A3. Folders without a manifest were only recognized when they held the
+// 0.1.28 files; every other version looked edited and was kept as it was, old group names included.
+describe('xingmang-ai-skill versions shipped before this one', () => {
+  const historyRoot = path.join(__dirname, 'test-fixtures', 'xingmang-ai-skill-history')
+  const sharedRoot = ['.agents', 'skills'] as const
+
+  function legacyDirectory(userHome: string, root: readonly string[] = sharedRoot): string {
+    return path.join(userHome, ...root, XINGMANG_AI_LEGACY_SKILL_DIRECTORY)
+  }
+
+  function currentDirectory(userHome: string, root: readonly string[] = sharedRoot): string {
+    return path.join(userHome, ...root, XINGMANG_AI_SKILL_DIRECTORY)
+  }
+
+  // The files exactly as that version shipped them, under the old folder name and with no manifest:
+  // what 0.1.28 and 0.1.29 wrote, and what a folder copied from elsewhere looks like.
+  async function seedShippedVersion(directory: string, version: string, transform: (content: string) => string = (content) => content): Promise<void> {
+    await copyDirectory(path.join(historyRoot, version), directory)
+    for (const relative of ['SKILL.md', 'references.md', path.join('scripts', 'generate.mjs'), path.join('scripts', 'mcp-server.mjs')]) {
+      const filePath = path.join(directory, relative)
+      if (fs.existsSync(filePath)) await writeFile(filePath, transform(await readFile(filePath, 'utf8')), 'utf8')
+    }
+  }
+
+  async function expectCurrentVersion(directory: string): Promise<void> {
+    for (const relative of ['SKILL.md', 'references.md', path.join('scripts', 'generate.mjs'), path.join('scripts', 'mcp-server.mjs')]) {
+      expect(await readFile(path.join(directory, relative), 'utf8'), relative).toBe(await readFile(path.join(bundledRoot, relative), 'utf8'))
+    }
+    expect(isXingmangAiSkillInstalled(directory)).toBe(true)
+  }
+
+  it.each(['2026-09-02', '2026-09-03', '2026-09-30'])('brings a folder from %s without a manifest up to this version under the new name', async (version) => {
+    const userHome = await temporaryHome()
+    await seedShippedVersion(legacyDirectory(userHome), version)
+    const { accountService } = loggedInAccount()
+
+    const result = await syncXingmangAiSkill({ accountService, bundledRoot, userHome })
+
+    expect(result).toMatchObject({ ready: true, configured: 1 })
+    expect(result.staleCopies).toBeUndefined()
+    expect(fs.existsSync(legacyDirectory(userHome))).toBe(false)
+    await expectCurrentVersion(currentDirectory(userHome))
+    expect(inspectXingmangAiSkillStaleCopies(bundledRoot, userHome)).toEqual([])
+  })
+
+  it('also upgrades such a folder at startup, before any login renames it', async () => {
+    const userHome = await temporaryHome()
+    await seedShippedVersion(legacyDirectory(userHome), '2026-09-03')
+
+    await expect(installXingmangAiSkillFiles(bundledRoot, userHome)).resolves.toEqual({ installed: 1, warnings: [] })
+
+    expect(await readFile(path.join(legacyDirectory(userHome), 'references.md'), 'utf8'))
+      .toBe(await readFile(path.join(bundledRoot, 'references.md'), 'utf8'))
+    expect(await readFile(path.join(legacyDirectory(userHome), 'SKILL.md'), 'utf8')).not.toContain('GPT-中转/订阅')
+  })
+
+  it('counts a shipped file whose line endings became CRLF as untouched', async () => {
+    const userHome = await temporaryHome()
+    await seedShippedVersion(legacyDirectory(userHome), '2026-09-03', (content) => content.replace(/\n/g, '\r\n'))
+    const { accountService } = loggedInAccount()
+
+    const result = await syncXingmangAiSkill({ accountService, bundledRoot, userHome })
+
+    expect(result.staleCopies).toBeUndefined()
+    await expectCurrentVersion(currentDirectory(userHome))
+  })
+
+  it('clears an untouched copy of any shipped version left in the Codex skills folder', async () => {
+    const userHome = await temporaryHome()
+    const early = legacyDirectory(userHome, ['.codex', 'skills'])
+    await seedShippedVersion(early, '2026-09-03')
+    await seedShippedVersion(legacyDirectory(userHome), '2026-09-30')
+    const { accountService } = loggedInAccount()
+
+    const result = await syncXingmangAiSkill({ accountService, bundledRoot, userHome })
+
+    // One picture skill is left for Codex to list.
+    expect(result.staleCopies).toBeUndefined()
+    expect(fs.existsSync(early)).toBe(false)
+    expect(fs.existsSync(legacyDirectory(userHome))).toBe(false)
+    await expectCurrentVersion(currentDirectory(userHome))
+  })
+
+  it('keeps an old folder changed by one character, reports it, and replaces it only when asked', async () => {
+    const userHome = await temporaryHome()
+    await seedShippedVersion(legacyDirectory(userHome), '2026-09-03')
+    const skillPath = path.join(legacyDirectory(userHome), 'SKILL.md')
+    const customized = (await readFile(skillPath, 'utf8')).replace('# 星芒AI', '# 星芒AI！')
+    expect(customized).toContain('# 星芒AI！')
+    await writeFile(skillPath, customized, 'utf8')
+    const { accountService } = loggedInAccount()
+
+    const result = await syncXingmangAiSkill({ accountService, bundledRoot, userHome })
+
+    const directory = currentDirectory(userHome)
+    expect(result).toMatchObject({ ready: true, staleCopies: [{ directory, kind: 'modified', files: ['SKILL.md'] }] })
+    // Not a failure: nothing here goes where the reasons a sync did not finish go.
+    expect(result.directoryWarnings).toBeUndefined()
+    expect(await readFile(path.join(directory, 'SKILL.md'), 'utf8')).toBe(customized)
+    // The files the user never touched are current all the same.
+    expect(await readFile(path.join(directory, 'scripts', 'generate.mjs'), 'utf8'))
+      .toBe(await readFile(path.join(bundledRoot, 'scripts', 'generate.mjs'), 'utf8'))
+
+    await expect(updateStaleXingmangAiSkillCopies(bundledRoot, userHome)).resolves.toEqual({ updated: 1, warnings: [], remaining: [] })
+
+    await expectCurrentVersion(directory)
+    expect(await readFile(path.join(directory, `SKILL.md${XINGMANG_AI_SKILL_BACKUP_SUFFIX}`), 'utf8')).toBe(customized)
+    // The copy kept aside is not counted as an edit, and the key written at the sync is still there.
+    expect((await syncXingmangAiSkill({ accountService, bundledRoot, userHome })).staleCopies).toBeUndefined()
+    expect(parseXingmangAiSkillConfig(JSON.parse(await readFile(path.join(directory, XINGMANG_AI_CONFIG_FILE), 'utf8'))).apiKey)
+      .toBe('sk-test-image-group-secret-12345678')
+  })
+
+  it('takes a changed old folder beside images out of use only when asked, and keeps what the user wrote', async () => {
+    const userHome = await temporaryHome()
+    const { accountService } = loggedInAccount()
+    await syncXingmangAiSkill({ accountService, bundledRoot, userHome })
+    const legacy = legacyDirectory(userHome)
+    await seedShippedVersion(legacy, '2026-09-03')
+    const customized = '// 我改过\n'
+    await writeFile(path.join(legacy, 'scripts', 'generate.mjs'), customized, 'utf8')
+    const oldSkill = await readFile(path.join(legacy, 'SKILL.md'), 'utf8')
+
+    const result = await syncXingmangAiSkill({ accountService, bundledRoot, userHome })
+
+    expect(result.staleCopies).toEqual([{ directory: legacy, kind: 'duplicate', files: [] }])
+    expect(await readFile(path.join(legacy, 'SKILL.md'), 'utf8')).toBe(oldSkill)
+    expect(fs.existsSync(path.join(legacy, XINGMANG_AI_CONFIG_FILE))).toBe(true)
+
+    await expect(updateStaleXingmangAiSkillCopies(bundledRoot, userHome)).resolves.toEqual({ updated: 1, warnings: [], remaining: [] })
+
+    // Without a SKILL.md no tool lists it, and it no longer holds a key.
+    expect(fs.existsSync(path.join(legacy, 'SKILL.md'))).toBe(false)
+    expect(fs.existsSync(path.join(legacy, XINGMANG_AI_CONFIG_FILE))).toBe(false)
+    expect(await readFile(path.join(legacy, `SKILL.md${XINGMANG_AI_SKILL_BACKUP_SUFFIX}`), 'utf8')).toBe(oldSkill)
+    expect(await readFile(path.join(legacy, 'scripts', 'generate.mjs'), 'utf8')).toBe(customized)
+    await expectCurrentVersion(currentDirectory(userHome))
+
+    // Later syncs neither bring it back nor write a key into it again.
+    const later = await syncXingmangAiSkill({ accountService, bundledRoot, userHome })
+    expect(later).toMatchObject({ ready: true, configured: 1 })
+    expect(later.staleCopies).toBeUndefined()
+    expect(fs.existsSync(path.join(legacy, 'SKILL.md'))).toBe(false)
+    expect(fs.existsSync(path.join(legacy, XINGMANG_AI_CONFIG_FILE))).toBe(false)
+    expect(resolveXingmangAiSkillDirectories(userHome)).toEqual([currentDirectory(userHome)])
+  })
+
+  it('does the same for a changed copy in the Codex skills folder', async () => {
+    const userHome = await temporaryHome()
+    const early = legacyDirectory(userHome, ['.codex', 'skills'])
+    await seedShippedVersion(early, '2026-09-03')
+    await writeFile(path.join(early, 'references.md'), '# 我自己的参考\n', 'utf8')
+    const { accountService } = loggedInAccount()
+
+    const result = await syncXingmangAiSkill({ accountService, bundledRoot, userHome })
+
+    expect(result.staleCopies).toEqual([{ directory: early, kind: 'duplicate', files: [] }])
+    await updateStaleXingmangAiSkillCopies(bundledRoot, userHome)
+    expect(fs.existsSync(path.join(early, 'SKILL.md'))).toBe(false)
+    expect(await readFile(path.join(early, 'references.md'), 'utf8')).toBe('# 我自己的参考\n')
+    expect(inspectXingmangAiSkillStaleCopies(bundledRoot, userHome)).toEqual([])
+  })
+
+  it('leaves an images skill the user made out of all this', async () => {
+    const userHome = await temporaryHome()
+    const theirs = currentDirectory(userHome)
+    await mkdir(path.join(theirs, 'scripts'), { recursive: true })
+    await writeFile(path.join(theirs, 'SKILL.md'), '---\nname: images\ndescription: 我自己的图片技能\n---\n', 'utf8')
+    await writeFile(path.join(theirs, 'scripts', 'generate.mjs'), '// 我自己的脚本\n', 'utf8')
+    const { accountService } = loggedInAccount()
+
+    const result = await syncXingmangAiSkill({ accountService, bundledRoot, userHome })
+
+    expect(result.staleCopies).toBeUndefined()
+    await expect(updateStaleXingmangAiSkillCopies(bundledRoot, userHome)).resolves.toEqual({ updated: 0, warnings: [], remaining: [] })
+    expect(await readFile(path.join(theirs, 'scripts', 'generate.mjs'), 'utf8')).toBe('// 我自己的脚本\n')
+    expect(fs.existsSync(path.join(theirs, `SKILL.md${XINGMANG_AI_SKILL_BACKUP_SUFFIX}`))).toBe(false)
+  })
+
+  it('stops before replacing a changed file it cannot keep a copy of', async () => {
+    const userHome = await temporaryHome()
+    await installXingmangAiSkillFiles(bundledRoot, userHome)
+    const directory = currentDirectory(userHome)
+    const huge = `# 我改过\n${'很长的一段'.repeat(400_000)}`
+    await writeFile(path.join(directory, 'references.md'), huge, 'utf8')
+    expect(inspectXingmangAiSkillStaleCopies(bundledRoot, userHome)).toEqual([{ directory, kind: 'modified', files: ['references.md'] }])
+
+    const result = await updateStaleXingmangAiSkillCopies(bundledRoot, userHome)
+
+    expect(result.updated).toBe(0)
+    expect(result.warnings).toHaveLength(1)
+    expect(result.remaining).toEqual([{ directory, kind: 'modified', files: ['references.md'] }])
+    expect(await readFile(path.join(directory, 'references.md'), 'utf8')).toBe(huge)
+  })
+
+  it('describes what it found for the log without the home folder in it', async () => {
+    const userHome = await temporaryHome()
+    const modified = describeXingmangAiSkillStaleCopy({ directory: currentDirectory(userHome), kind: 'modified', files: ['SKILL.md', 'scripts/generate.mjs'] }, userHome)
+    const duplicate = describeXingmangAiSkillStaleCopy({ directory: legacyDirectory(userHome, ['.codex', 'skills']), kind: 'duplicate', files: [] }, userHome)
+
+    expect(modified).toBe('画图技能没有更新到这一版：~/.agents/skills/images 里有改过的文件（SKILL.md、scripts/generate.mjs），留着没动')
+    expect(duplicate).toBe('画图技能有两份：~/.codex/skills/星芒AI 是改过的旧文件夹，和新的一份并排')
+    expect(`${modified}${duplicate}`).not.toContain(userHome)
+  })
+
+  it('gives each state its own fingerprint, so a dismissed notice comes back only when something changed', async () => {
+    const userHome = await temporaryHome()
+    const directory = currentDirectory(userHome)
+    const one = [{ directory, kind: 'modified' as const, files: ['SKILL.md'] }]
+    const two = [{ directory, kind: 'modified' as const, files: ['SKILL.md', 'references.md'] }]
+
+    const fingerprint = xingmangAiSkillStaleFingerprint(bundledRoot, one)
+    expect(fingerprint).toMatch(/^[a-f0-9]{32}$/)
+    expect(xingmangAiSkillStaleFingerprint(bundledRoot, [...one])).toBe(fingerprint)
+    expect(xingmangAiSkillStaleFingerprint(bundledRoot, two)).not.toBe(fingerprint)
+
+    // A release that ships different skill files asks once more.
+    const nextRelease = path.join(userHome, 'next-release')
+    await copyDirectory(bundledRoot, nextRelease)
+    await writeFile(path.join(nextRelease, 'references.md'), `${await readFile(path.join(bundledRoot, 'references.md'), 'utf8')}\n下一版多了一行\n`, 'utf8')
+    expect(xingmangAiSkillStaleFingerprint(nextRelease, one)).not.toBe(fingerprint)
+  })
+
+  describe('with random inputs', () => {
+    // 客户的值不动：不管改了哪里、改成什么，只要不是发过的某一版的原样，装文件那一步就一个字不碰它。
+    it('never replaces a shipped file once anything in it was edited', async () => {
+      const shipped = await readFile(path.join(historyRoot, '2026-09-03', 'SKILL.md'), 'utf8')
+      const edit = fc.record({
+        at: fc.nat({ max: shipped.length }),
+        remove: fc.nat({ max: 12 }),
+        // A lone \r in front of a \n would only turn that line ending into CRLF, which counts as untouched.
+        insert: fc.string({ maxLength: 12 }).map((text) => text.replace(/\r/g, '')),
+      }).map(({ at, remove, insert }) => `${shipped.slice(0, at)}${insert}${shipped.slice(at + remove)}`)
+        .filter((edited) => edited.replace(/\r\n/g, '\n') !== shipped)
+      await fc.assert(fc.asyncProperty(edit, async (edited) => {
+        const userHome = await temporaryHome()
+        const directory = legacyDirectory(userHome)
+        await seedShippedVersion(directory, '2026-09-03')
+        await writeFile(path.join(directory, 'SKILL.md'), edited, 'utf8')
+
+        const result = await installXingmangAiSkillFiles(bundledRoot, userHome)
+
+        expect(await readFile(path.join(directory, 'SKILL.md'), 'utf8')).toBe(edited)
+        expect(result.staleCopies).toEqual([{ directory, kind: 'modified', files: ['SKILL.md'] }])
+      }), { numRuns: 40 })
+    })
+  })
+})
+
 describe('xingmang-ai-skill reusing plaintexts this machine already holds', () => {
   const codexTool: StoredManagedCliKey = {
     id: 7,

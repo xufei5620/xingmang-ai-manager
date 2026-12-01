@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import * as TOML from '@iarna/toml'
@@ -22,6 +21,7 @@ import {
   writeAtomicSafeUtf8File,
 } from './safe-local-data'
 import { isRecord } from './input-guards'
+import { isShippedXingmangAiSkillFile, xingmangAiSkillFileDigest as skillFileDigest } from './xingmang-ai-skill-history'
 
 const MAX_CODEX_CONFIG_BYTES = 2 * 1024 * 1024
 
@@ -105,6 +105,19 @@ export interface XingmangAiSkillConfig {
 export interface XingmangAiSkillInstallResult {
   installed: number
   warnings: string[]
+  /** 这一轮装完还没跟上这一版的那几份（客户改过，没有自动换掉）；缺省 = 没有。 */
+  staleCopies?: XingmangAiSkillStaleCopy[]
+}
+
+/**
+ * 一份没跟上这一版的画图技能（「星芒画图 skill 优化需求」A3）。modified = 正在用的那份里有客户改过的文件，
+ * 没换成新版；duplicate = 新的一份已经装好，旁边还留着客户改过的旧名文件夹，AI 工具里两份并排。
+ */
+export interface XingmangAiSkillStaleCopy {
+  directory: string
+  kind: 'modified' | 'duplicate'
+  /** modified 时是没换成新版的那几个文件（正斜杠）；duplicate 时为空。 */
+  files: string[]
 }
 
 export interface XingmangAiSkillSyncResult {
@@ -119,6 +132,8 @@ export interface XingmangAiSkillSyncResult {
    * 单独留一份，是让界面能换成客户看得懂的一句话；缺省 = 登记成功或这次没登记。
    */
   imageMcpWarnings?: string[]
+  /** 同 XingmangAiSkillInstallResult.staleCopies；不算进 directoryWarnings（那里只放没做成的事）。缺省 = 没有。 */
+  staleCopies?: XingmangAiSkillStaleCopy[]
 }
 
 /** main.ts 找不到 node 时 syncImageMcp 返回的那一句；没装好运行环境再重试也没用，界面也要换一种说法。 */
@@ -856,7 +871,7 @@ export async function installXingmangAiSkillFiles(
   const root = path.resolve(bundledRoot)
   assertBundledXingmangAiSkill(root)
   const warnings: string[] = []
-  const installed = await serializeSkillDirectoryWork(async () => {
+  const { installed, staleCopies } = await serializeSkillDirectoryWork(async () => {
     let count = 0
     for (const skillRoot of resolveXingmangAiSkillRoots(userHome)) {
       try {
@@ -869,10 +884,148 @@ export async function installXingmangAiSkillFiles(
       }
     }
     if (options.renameLegacyDirectory) await removeEarlyLegacySkillCopies(userHome, root, warnings)
-    return count
+    // 和装文件排在同一队里看：这时能换的都换过了，还对不上的就是客户改过、留着没动的。
+    return { installed: count, staleCopies: inspectXingmangAiSkillStaleCopies(root, userHome) }
   })
   await applyXingmangAiSkillCodexAvailabilitySafely(userHome, options, warnings)
-  return { installed, warnings }
+  return { installed, warnings, ...(staleCopies.length ? { staleCopies } : {}) }
+}
+
+const MAX_STALE_SKILL_FILE_BYTES = 4 * 1024 * 1024
+/** 「更新」时客户改过的那份另存成同名加这个后缀：名字不再是 SKILL.md，AI 工具不会把它当成一个技能。 */
+export const XINGMANG_AI_SKILL_BACKUP_SUFFIX = '.bak'
+
+/**
+ * 找出没跟上这一版的画图技能，只看不改。装文件那一轮之后调用才有意义：没改过的那时都已经换成新版，
+ * 剩下对不上的才是客户改过的。读不出来的文件不算（装文件那一步已经把原因记进日志）。
+ */
+export function inspectXingmangAiSkillStaleCopies(bundledRoot: string, userHome: string): XingmangAiSkillStaleCopy[] {
+  const root = path.resolve(bundledRoot)
+  const stale: XingmangAiSkillStaleCopy[] = []
+  try {
+    for (const skillRoot of resolveXingmangAiSkillRoots(userHome)) {
+      const active = resolveXingmangAiSkillDirectoryInRoot(skillRoot)
+      const files = modifiedSkillFiles(root, active)
+      if (files.length) stale.push({ directory: active, kind: 'modified', files })
+      const legacy = path.join(skillRoot, XINGMANG_AI_LEGACY_SKILL_DIRECTORY)
+      // 新的一份是我们装的、旧名文件夹还带着 SKILL.md：没动过的上面已经收掉，留到这里的是客户改过的。
+      if (active !== legacy && isOwnedSkillDirectory(active) && bundledSkillFileExists(path.join(legacy, 'SKILL.md'))) {
+        stale.push({ directory: legacy, kind: 'duplicate', files: [] })
+      }
+    }
+    // Codex 同时读 ~/.codex/skills 和 ~/.agents/skills：早期留在前一处的那份和新的一份并排。
+    const shared = resolveXingmangAiCodexSkillPath(userHome)
+    if (legacyCodexSkillPath(shared) !== null && isXingmangAiSkillInstalled(path.dirname(shared))) {
+      const [codexCopy] = earlyXingmangAiSkillDirectories(userHome)
+      if (bundledSkillFileExists(path.join(codexCopy, 'SKILL.md'))) stale.push({ directory: codexCopy, kind: 'duplicate', files: [] })
+    }
+  } catch {
+    // 只是给首页一句提示用的，看不了就当没有；真装不上的原因在装文件那一步的日志里。
+  }
+  return stale
+}
+
+function modifiedSkillFiles(bundledRoot: string, directory: string): string[] {
+  const files: string[] = []
+  for (const relative of XINGMANG_AI_BUNDLED_FILES) {
+    const filePath = path.join(directory, relative)
+    try {
+      const stats = fs.lstatSync(filePath)
+      if (!stats.isFile() || stats.isSymbolicLink()) continue
+      const bundled = bundledSkillContentFor(directory, relative, readBundledUtf8(path.join(bundledRoot, relative)))
+      if (stats.size > MAX_STALE_SKILL_FILE_BYTES || fs.readFileSync(filePath, 'utf8') !== bundled) files.push(managedFileKey(relative))
+    } catch {
+      continue
+    }
+  }
+  return files
+}
+
+/** 进日志的那一句：哪个文件夹、哪几个文件。路径写成 ~ 开头，不带用户名。 */
+export function describeXingmangAiSkillStaleCopy(copy: XingmangAiSkillStaleCopy, userHome: string): string {
+  const relative = path.relative(path.resolve(userHome), copy.directory)
+  const where = relative && !relative.startsWith('..') && !path.isAbsolute(relative)
+    ? `~/${relative.split(path.sep).join('/')}`
+    : path.basename(copy.directory)
+  return copy.kind === 'modified'
+    ? `画图技能没有更新到这一版：${where} 里有改过的文件（${copy.files.join('、')}），留着没动`
+    : `画图技能有两份：${where} 是改过的旧文件夹，和新的一份并排`
+}
+
+/**
+ * 每一版、每一种没跟上的情况各不相同的一串字：首页那句提示点过「不再显示」以后，下一版技能文件又有更新、
+ * 或者客户又改了别的文件，才再提示一次。
+ */
+export function xingmangAiSkillStaleFingerprint(bundledRoot: string, copies: readonly XingmangAiSkillStaleCopy[]): string {
+  const root = path.resolve(bundledRoot)
+  const shipped = XINGMANG_AI_BUNDLED_FILES.map((relative) => skillFileDigest(readBundledUtf8(path.join(root, relative))))
+  const found = copies.map((copy) => [copy.kind, copy.directory, ...copy.files].join('\n')).sort()
+  return skillFileDigest(JSON.stringify([shipped, found])).slice(0, 32)
+}
+
+export interface XingmangAiSkillUpdateResult {
+  /** 处理好的份数。 */
+  updated: number
+  /** 没处理成的原因（一份一句）。 */
+  warnings: string[]
+  /** 处理完还剩下没跟上的；空 = 都好了。 */
+  remaining: XingmangAiSkillStaleCopy[]
+}
+
+/**
+ * 客户点了「更新」才做（A3）：正在用的那份里改过的文件换成这一版，原来的另存成同名加 .bak；旁边那份改过的
+ * 旧名文件夹不再生效（SKILL.md 改存成 SKILL.md.bak，我们写的 config.json 拿掉），别的文件一个不动。
+ * 一个文件不删客户写的内容。
+ */
+export async function updateStaleXingmangAiSkillCopies(bundledRoot: string, userHome: string): Promise<XingmangAiSkillUpdateResult> {
+  const root = path.resolve(bundledRoot)
+  assertBundledXingmangAiSkill(root)
+  return serializeSkillDirectoryWork(async () => {
+    const warnings: string[] = []
+    let updated = 0
+    for (const copy of inspectXingmangAiSkillStaleCopies(root, userHome)) {
+      try {
+        if (copy.kind === 'modified') await replaceModifiedSkillFiles(root, copy.directory, copy.files)
+        else await retireDuplicateSkill(copy.directory)
+        updated += 1
+      } catch (error) {
+        warnings.push(directoryFailureMessage(error))
+      }
+    }
+    return { updated, warnings, remaining: inspectXingmangAiSkillStaleCopies(root, userHome) }
+  })
+}
+
+async function replaceModifiedSkillFiles(bundledRoot: string, directory: string, files: readonly string[]): Promise<void> {
+  ensureSafeDataDirectory(directory, '星芒AI Skill 目录')
+  await claimSkillDirectory(directory)
+  const manifest = await readManagedManifest(directory)
+  for (const relative of XINGMANG_AI_BUNDLED_FILES) {
+    const key = managedFileKey(relative)
+    if (!files.includes(key)) continue
+    const destination = path.join(directory, relative)
+    const content = bundledSkillContentFor(directory, relative, readBundledUtf8(path.join(bundledRoot, relative)))
+    // 先存好客户那份再换：存不成（太大、不是普通文件）就整个停下，不拿新版盖掉它。
+    const existing = await readSafeUtf8File(destination, '星芒AI Skill 文件', MAX_STALE_SKILL_FILE_BYTES)
+    if (existing !== null && existing !== content) {
+      await writeAtomicSafeUtf8File(`${destination}${XINGMANG_AI_SKILL_BACKUP_SUFFIX}`, existing, '星芒AI Skill 备份')
+    }
+    await writeAtomicSafeUtf8File(destination, content, '星芒AI Skill 文件')
+    manifest.files[key] = skillFileDigest(content)
+  }
+  await writeManagedManifest(directory, manifest)
+}
+
+async function retireDuplicateSkill(directory: string): Promise<void> {
+  assertNoReparseComponents(directory, '星芒AI Skill 旧文件夹')
+  const skillPath = path.join(directory, 'SKILL.md')
+  const existing = await readSafeUtf8File(skillPath, '星芒AI Skill 旧文件', MAX_STALE_SKILL_FILE_BYTES)
+  if (existing !== null) {
+    await writeAtomicSafeUtf8File(`${skillPath}${XINGMANG_AI_SKILL_BACKUP_SUFFIX}`, existing, '星芒AI Skill 备份')
+    await removeSafeDataFile(skillPath, '星芒AI Skill 旧文件')
+  }
+  // 这份不再生效了，密钥留着只会每次同步再写一遍、退出登录再清一遍；它是我们写的，拿掉。
+  await removeSafeDataFile(path.join(directory, XINGMANG_AI_CONFIG_FILE), '星芒AI Skill 配置')
 }
 
 // 改名、装文件、刷新和清掉 config.json 排成一队：开机那次装文件和登录同步可能同时跑，一边刚把老文件夹
@@ -930,7 +1083,7 @@ const LEGACY_SKILL_SCRIPTS = new Set([...XINGMANG_AI_BUNDLED_FILES, ...XINGMANG_
   .map((relative) => path.basename(relative)))
 
 /**
- * 只收一份从没动过的旧技能：里面只有我们装的文件，每个都还是装进去时的样子（对得上清单、早期版本的
+ * 只收一份从没动过的旧技能：里面只有我们装的文件，每个都还是装进去时的样子（对得上清单、发过的某一版的
  * 原样，或这一版装成旧名时的样子）。多一个文件、改过一个字，就整个留着，只是还会跟着刷新密钥。
  */
 async function removeUntouchedLegacySkill(directory: string, bundledRoot: string, warnings: string[]): Promise<void> {
@@ -950,10 +1103,11 @@ async function removeUntouchedLegacySkill(directory: string, bundledRoot: string
     for (const relative of XINGMANG_AI_BUNDLED_FILES) {
       const filePath = path.join(directory, relative)
       if (!bundledSkillFileExists(filePath)) continue
-      const digest = skillFileDigest(fs.readFileSync(filePath, 'utf8'))
+      const existing = fs.readFileSync(filePath, 'utf8')
+      const digest = skillFileDigest(existing)
       const key = managedFileKey(relative)
       const shipped = skillFileDigest(bundledSkillContentFor(directory, relative, readBundledUtf8(path.join(bundledRoot, relative))))
-      if (digest !== manifest.files[key] && digest !== LEGACY_MANAGED_SKILL_DIGESTS[key] && digest !== shipped) return
+      if (digest !== manifest.files[key] && digest !== shipped && !isShippedSkillFile(key, existing)) return
     }
     for (const relative of ownFiles) {
       await removeSafeDataFile(path.join(directory, relative), '星芒AI Skill 旧文件')
@@ -1011,18 +1165,16 @@ interface ManagedSkillManifest {
   files: Record<string, string>
 }
 
-const LEGACY_MANAGED_SKILL_DIGESTS: Record<string, string> = {
-  'SKILL.md': 'b950e78089aa6c35a86c1b71c7c55e96e0a54cc29aa1c3b48d139e1999f77db8',
-  'references.md': '02d7c44693f21073aa8590a104e6b80f49c3ae435284a841319910feeefcf831',
-  'scripts/generate.mjs': '0d0ad10b80bddbc4f5b2fc668c00af773a70f3b97649181204a4e12f4080aef8',
-}
-
 function managedFileKey(relative: string): string {
   return relative.replace(/\\/g, '/')
 }
 
-function skillFileDigest(content: string): string {
-  return createHash('sha256').update(content, 'utf8').digest('hex')
+/** 发过的某一版的原样（xingmang-ai-skill-history.ts 的名单）：没有清单的旧文件夹靠它认出「没改过」。 */
+function isShippedSkillFile(key: string, content: string): boolean {
+  return isShippedXingmangAiSkillFile(key, content, {
+    from: XINGMANG_AI_LEGACY_SKILL_DIRECTORY,
+    to: XINGMANG_AI_SKILL_DIRECTORY,
+  })
 }
 
 function emptyManagedManifest(): ManagedSkillManifest {
@@ -1059,7 +1211,10 @@ async function writeManagedManifest(directory: string, manifest: ManagedSkillMan
   )
 }
 
+// 换不换看这个文件还是不是我们的原样：对得上清单里上次装的那一版，或者对得上发过的任何一版。
+// 以前没有清单的只认 0.1.28 那一版，别的版本都被当成客户改过，一直升不上来（A3）。
 function shouldReplaceManagedSkillFile(
+  key: string,
   existing: string | null,
   bundledDigest: string,
   previousDigest: string | undefined,
@@ -1067,7 +1222,7 @@ function shouldReplaceManagedSkillFile(
   if (existing === null) return true
   const existingDigest = skillFileDigest(existing)
   if (existingDigest === bundledDigest) return false
-  return Boolean(previousDigest && existingDigest === previousDigest)
+  return existingDigest === previousDigest || isShippedSkillFile(key, existing)
 }
 
 async function installBundledSkill(bundledRoot: string, targetDirectory: string): Promise<boolean> {
@@ -1083,11 +1238,7 @@ async function installBundledSkill(bundledRoot: string, targetDirectory: string)
     const bundledDigest = skillFileDigest(content)
     const key = managedFileKey(relative)
     const existing = bundledSkillFileExists(destination) ? fs.readFileSync(destination, 'utf8') : null
-    if (shouldReplaceManagedSkillFile(
-      existing,
-      bundledDigest,
-      manifest.files[key] ?? LEGACY_MANAGED_SKILL_DIGESTS[key],
-    )) {
+    if (shouldReplaceManagedSkillFile(key, existing, bundledDigest, manifest.files[key])) {
       await writeAtomicSafeUtf8File(destination, content, '星芒AI Skill 文件')
       wrote = true
     }
@@ -1233,13 +1384,14 @@ export async function syncXingmangAiSkill(
     revision: options.accountService.getSessionRevision?.(),
   }
   const bundledRoot = path.resolve(options.bundledRoot)
-  const { installed, warnings } = await installXingmangAiSkillFiles(bundledRoot, options.userHome, {
+  const { installed, warnings, staleCopies = [] } = await installXingmangAiSkillFiles(bundledRoot, options.userHome, {
     officialCodex: options.officialCodex,
     codexHome: options.codexHome,
     serializeConfigWrite: options.serializeConfigWrite,
     // 下面登记画图工具时会换到改名后的位置，所以只在这里改名。
     renameLegacyDirectory: true,
   })
+  const stale = staleCopies.length ? { staleCopies } : {}
 
   const [groups, hints] = await Promise.all([
     options.accountService.listUsableGroups(),
@@ -1274,6 +1426,7 @@ export async function syncXingmangAiSkill(
       installed,
       reason: imageGroup ? '星芒AI 生图密钥未完成初始化' : '当前账号没有可用的 Codex 或图片模型密钥',
       ...(warnings.length ? { directoryWarnings: warnings } : {}),
+      ...stale,
     }
   }
 
@@ -1330,6 +1483,7 @@ export async function syncXingmangAiSkill(
       configured,
       reason: warnings[0] || '星芒AI Skill 配置未能写入本机',
       ...(warnings.length ? { directoryWarnings: warnings } : {}),
+      ...stale,
     }
   }
   // 只进日志：放在上面那个 reason 之后，免得没写成配置时把真正的原因挤掉。
@@ -1361,6 +1515,7 @@ export async function syncXingmangAiSkill(
     configured,
     ...(warnings.length ? { directoryWarnings: warnings } : {}),
     ...(imageMcpWarnings.length ? { imageMcpWarnings } : {}),
+    ...stale,
   }
 }
 
