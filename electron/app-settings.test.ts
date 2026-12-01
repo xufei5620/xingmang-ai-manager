@@ -876,6 +876,21 @@ describe('UI and window preferences', () => {
     expect(readAppSettings(filePath)).not.toHaveProperty('claudeCommandConfirmationAnswered')
   })
 
+  it('remembers the official account for Antigravity until it is switched back, and ignores anything but true', async () => {
+    const filePath = temporarySettingsPath()
+    await writeAppSettings(filePath, settings())
+    expect(readAppSettings(filePath)).not.toHaveProperty('antigravityOfficial')
+    await updateAppSettings(filePath, { version: 2, antigravityOfficial: true })
+    expect(readAppSettings(filePath)).toMatchObject({ antigravityOfficial: true })
+    // A save that does not mention it (the settings page) keeps it.
+    await updateAppSettings(filePath, { version: 2, theme: 'dark' })
+    expect(readAppSettings(filePath)).toMatchObject({ antigravityOfficial: true })
+    await updateAppSettings(filePath, { version: 2, antigravityOfficial: false })
+    expect(readAppSettings(filePath)).not.toHaveProperty('antigravityOfficial')
+    fs.writeFileSync(filePath, JSON.stringify({ ...settings(), antigravityOfficial: 'yes' }), 'utf8')
+    expect(readAppSettings(filePath)).not.toHaveProperty('antigravityOfficial')
+  })
+
   it('keeps the usage stats notice marker once set', async () => {
     const filePath = temporarySettingsPath()
     await writeAppSettings(filePath, settings())

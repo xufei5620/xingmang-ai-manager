@@ -103,6 +103,8 @@ export const homeToolBlurbs: Record<HomeToolId, string> = {
 // Antigravity 两张卡装好以后中间那行：别的工具这里写「型号 · 版本」，Antigravity 星芒读不到这两样；打开时主进程现签密钥、
 // 现写设置，连没连好点「打开」都用当前账号，所以两种情况都是这一句（yoyo 2026-11-26「谷歌卡介绍改」）。没装时照旧用上面的介绍。
 export const antigravityInstalledMeta = '打开时自动使用当前账号';
+// 切回官方账号以后：星芒不写设置，Antigravity 打开后要客户自己登录谷歌账号。
+export const antigravityOfficialMeta = '打开后使用 Google 账号登录';
 
 // 欢迎页星轨上的几颗，按这个次序每隔 90° 一个（yoyo 2026-10-16：照 0.2.18 摆四颗）。
 // Gemini CLI 已下线、星芒不再装它（2026-10-14），但当前账号照样能用 Gemini 模型，所以星轨上留着它：

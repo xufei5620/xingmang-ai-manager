@@ -886,6 +886,11 @@ export interface SystemServiceOptions {
    */
   bundledCodexModelCatalogPath?: string
   /**
+   * 随包的 DeepSeek 给 Codex 的型号资料，接在官方名单后面一起按账号挑（codex-model-catalog.ts）。
+   * 缺省 = 名单里不带 DeepSeek，与从前一致。
+   */
+  bundledDeepSeekCodexModelCatalogPath?: string
+  /**
    * 随包的 Antigravity 中文词表（antigravity-desktop-chinese.ts）。缺省 = 从星芒打开 Antigravity 桌面端时不开调试口、
    * 照旧英文，与从前一致。
    */
@@ -1200,6 +1205,9 @@ export function createSystemService(
     accountOwner: () => serviceOptions.getExternalClientAccountId?.() ?? null,
     ...(readCurrentManagedCliKeys ? { cachedAccountKeys: async () => antigravityAccountKeys(await readCurrentManagedCliKeys()) } : {}),
     onFollowed: () => serviceOptions.onAntigravityFollowed?.(),
+    // 首页卡上选的账号（切回官方账号 / 改用当前账号），同命令行工具的 officialProviders 落在设置文件里。
+    accountSource: () => store.read().antigravityOfficial === true ? 'official' : 'account',
+    saveAccountSource: async (source) => { await store.update({ version: 2, antigravityOfficial: source === 'official' }) },
     terminalEnvironment: (env) => interactiveTerminalEnvironment(env, sameUserTerminalEnvironment),
     fetch: downloadFetch,
     runCommand: executeCommand,

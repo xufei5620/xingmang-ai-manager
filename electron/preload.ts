@@ -29,6 +29,7 @@ const ipcInvokeChannels = {
   installAntigravity: 'antigravity:install',
   openAntigravityDesktop: 'antigravity:open-desktop',
   openAntigravityCli: 'antigravity:open-cli',
+  switchAntigravitySource: 'antigravity:switch-source',
   switchExternalClientSource: 'external-clients:switch-source',
   switchToOfficialAccount: 'config:switch-to-official-account',
   switchAccountSource: 'config:switch-account-source',
@@ -342,6 +343,7 @@ const xingmangApi: XingmangApi = {
   installAntigravity: (target) => invoke('installAntigravity', target),
   openAntigravityDesktop: () => invoke('openAntigravityDesktop'),
   openAntigravityCli: (workspace) => workspace === undefined ? invoke('openAntigravityCli') : invoke('openAntigravityCli', workspace),
+  switchAntigravitySource: (target) => invoke('switchAntigravitySource', target),
   switchExternalClientSource: (tool, target) => invoke('switchExternalClientSource', tool, target),
   switchToOfficialAccount: (provider, mode) => mode === undefined
     ? invoke('switchToOfficialAccount', provider)

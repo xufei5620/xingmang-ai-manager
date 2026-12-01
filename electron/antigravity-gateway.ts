@@ -22,6 +22,9 @@ export type AntigravityGatewayEnvironment = Readonly<Record<AntigravityGatewayVa
 /** 写设置那一步的结果：四个都已经是这个值时什么都不写、也不通知系统，答 unchanged。 */
 export type AntigravityEnvironmentWriteOutcome = 'written' | 'unchanged'
 
+/** 撤设置那一步的结果：撤掉了星芒写的那一份（removed），或者本来就没有、已经不是那一份了（unchanged）。 */
+export type AntigravityEnvironmentClearOutcome = 'removed' | 'unchanged'
+
 /** 读回来的设置：只有是字符串的那几个，没有的不出现。值里有密钥，只在主进程里用，不进日志、不过 IPC（I3）。 */
 export type AntigravityEnvironmentValues = Partial<Record<AntigravityGatewayVariableName, string>>
 
@@ -99,7 +102,7 @@ export function buildAntigravityGatewayEnvironment(input: AntigravityGatewayInpu
  * 写之前再核一遍整份：四个都在、都不空、都不跨行。调用方本该只拿 buildAntigravityGatewayEnvironment 的结果来，
  * 这里挡的是别的路子拼出来的半份，免得留下一半新一半旧的设置。
  */
-export function assertCompleteAntigravityEnvironment(environment: AntigravityGatewayEnvironment): void {
+export function assertCompleteAntigravityEnvironment(environment: AntigravityEnvironmentValues): asserts environment is AntigravityGatewayEnvironment {
   for (const name of antigravityGatewayVariableNames) {
     const value: unknown = environment[name]
     if (typeof value !== 'string' || !value || /[\0\r\n]/.test(value)) {
