@@ -6,7 +6,7 @@ import { ManagedKeyReplacementUnreadableError, managedKeyReplacementUnreadableRe
 import { configureManagedClis, syncManagedCliKeySummary } from '../../account-cli-provisioner'
 import { resolveAccountKeyOptions } from '../../account-key-options'
 import { loadAccountGroupHints, loadManagedCliGroups } from '../../managed-cli-groups'
-import { XINGMANG_IMAGE_MCP_NO_NODE_WARNING, describeImageMcpWarnings, syncXingmangAiSkill } from '../../xingmang-ai-skill'
+import { XINGMANG_IMAGE_MCP_NO_NODE_WARNING, describeImageMcpWarnings, describeXingmangAiSkillStaleCopy, syncXingmangAiSkill } from '../../xingmang-ai-skill'
 import type { AccountKey, AccountKeysPage } from '../../ipc-contract'
 import {
   parseAccountKeyCliConfigurationInput,
@@ -75,6 +75,10 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
       })
       for (const warning of skill.directoryWarnings ?? []) {
         options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.sync', warning)
+      }
+      // 客户改过、没自动换成新版的那几份（A3）：客服看日志就知道这台电脑上的画图技能为什么还是旧的。
+      for (const copy of skill.staleCopies ?? []) {
+        options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.stale', describeXingmangAiSkillStaleCopy(copy, options.xingmangAiSkill.userHome))
       }
       // 技能写进去了、画图工具却没登记上，以前只进日志：客户说「画一张」AI 不会，首页一个字没有。
       // 这里换成一句人话交给首页，那张提示自带「重新同步」，点了就整轮再登记一次。

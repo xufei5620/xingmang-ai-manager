@@ -2515,6 +2515,41 @@ describe('registerIpcHandlers', () => {
     }
   })
 
+  it('logs a picture skill it left alone because the user changed it', async () => {
+    const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
+    const directory = path.join(userHome, '.agents', 'skills', 'images')
+    fs.mkdirSync(directory, { recursive: true })
+    // The manifest marks the folder as installed by this app; the SKILL.md in it is not one it ever shipped.
+    fs.writeFileSync(path.join(directory, '.xingmang-managed.json'), '{"version":1,"files":{}}\n')
+    fs.writeFileSync(path.join(directory, 'SKILL.md'), '---\nname: images\n---\n我改过\n')
+    const service = serviceStub()
+    vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://xm.solov.cc/v1' } } } as never)
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 9 } } as never)
+    vi.mocked(accountService.listUsableGroups).mockResolvedValue([
+      { name: '图片模型-中转/订阅', description: '', ratio: 1 },
+    ])
+    vi.mocked(accountService.provisionCliKey).mockImplementation(async (input) => ({
+      id: 7, name: input?.name ?? 'key', key: 'sk-ipc-image-key-1234567890',
+    }))
+    const { runtimeLog } = register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, {
+      read: vi.fn(async () => []), save: vi.fn(), remove: vi.fn(), captureRevision: vi.fn(() => 1),
+    }, {
+      xingmangAiSkill: { bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..')), userHome },
+    })
+
+    try {
+      const summary = await electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent()) as { imageSkillWarning?: string }
+      // Kept on purpose, so it is no reason to tell the customer the sync went wrong.
+      expect(summary.imageSkillWarning).toBeUndefined()
+      expect(fs.readFileSync(path.join(directory, 'SKILL.md'), 'utf8')).toBe('---\nname: images\n---\n我改过\n')
+      expect(runtimeLog.log).toHaveBeenCalledWith('warn', 'account', 'xingmang-ai-skill.stale',
+        '画图技能没有更新到这一版：~/.agents/skills/images 里有改过的文件（SKILL.md），留着没动')
+    } finally {
+      fs.rmSync(userHome, { recursive: true, force: true })
+    }
+  })
+
   it.each([
     { active: 'primary' as const, pending: 'direct' as const, baseUrl: 'https://xm.solov.cc/v1', origin: 'https://xm.solov.cc' },
     { active: 'direct' as const, pending: 'primary' as const, baseUrl: 'https://xm-direct.solov.cc/v1', origin: 'https://xm-direct.solov.cc' },
