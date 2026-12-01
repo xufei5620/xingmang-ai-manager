@@ -33,52 +33,30 @@ jobs:
           grep -rho '"version": *"[^"]*"' out/package.json || true
           ls out/node_modules/@openai 2>/dev/null || true
 
-      - name: Search settings page sandbox logic
+      - name: Dump settings component and app-server launch flags
         run: |
           set -eu
           cd /tmp/probe
-          cat > search.py <<'PY'
-          import os, re, sys, json
-          root = 'out'
-          files = []
-          for d, _, fs in os.walk(root):
-              if 'node_modules' in d:
-                  continue
-              for f in fs:
-                  if f.endswith(('.js', '.json', '.mjs', '.cjs')):
-                      p = os.path.join(d, f)
-                      try:
-                          files.append((p, open(p, encoding='utf-8', errors='replace').read()))
-                      except Exception:
-                          pass
-          def show(label, pattern, ctx=700, per_file=4, total=14):
-              print('=' * 30, label, repr(pattern))
-              n = 0
-              for p, t in files:
-                  k = 0
-                  for m in re.finditer(pattern, t):
-                      s = max(0, m.start() - ctx); e = min(len(t), m.end() + ctx)
-                      print('--- %s @%d' % (p, m.start()))
-                      print(t[s:e].replace('\n', ' '))
-                      k += 1; n += 1
-                      if k >= per_file or n >= total:
+          cat > dump.py <<'PY'
+          import os, re, glob
+          f = glob.glob('out/webview/assets/async/181649.*.js')[0]
+          t = open(f, encoding='utf-8', errors='replace').read()
+          print('== settings component region', f, len(t))
+          print(t[60000:76500])
+          print('== tp/ty/tf/tb definitions')
+          for name in ['ty', 'tp', 'tf', 'tb', 'e1', 'eK', 'q']:
+              for m in re.finditer(r'[,{ (]' + name + r'=', t[40000:80000]):
+                  s = 40000 + m.start()
+                  print('--', name, s, t[s:s+400].replace('\n', ' '))
+          print('== main process: how app-server is started')
+          for g in glob.glob('out/.vite/build/*.js'):
+              b = open(g, encoding='utf-8', errors='replace').read()
+              for pat in [r'sandbox_mode', r'sessionFlags', r'windows\.sandbox', r'"app-server"', r'danger-full-access']:
+                  for i, m in enumerate(re.finditer(pat, b)):
+                      if i >= 4:
                           break
-                  if n >= total:
-                      break
-              print('matches shown:', n)
-          # 1) find i18n ids for the Chinese / English labels on that page
-          ids = set()
-          for label in ['沙盒设置', '允许网络访问', '工作空间写入', '完整访问', 'Sandbox settings', 'Allow network access']:
-              for p, t in files:
-                  for m in re.finditer(r'"([A-Za-z0-9_.\-]+)"\s*:\s*"' + re.escape(label) + r'"', t):
-                      ids.add(m.group(1))
-                  for m in re.finditer(r'id:\s*"([A-Za-z0-9_.\-]+)"\s*,\s*defaultMessage:\s*"' + re.escape(label), t):
-                      ids.add(m.group(1))
-          print('IDS:', sorted(ids))
-          for i in sorted(ids)[:12]:
-              show('id usage', re.escape('"' + i + '"'), ctx=1500, per_file=3, total=6)
-          for pat in [r'allowedSandboxModes', r'allowedWindowsSandboxImplementations', r'Sandbox settings', r'Allow network access',
-                      r'windowsSandbox', r'sandbox_workspace_write', r'"danger-full-access"']:
-              show('pattern', pat, ctx=900, per_file=4, total=10)
+                      s = max(0, m.start() - 700); e = min(len(b), m.end() + 700)
+                      print('---', g, pat, m.start())
+                      print(b[s:e].replace('\n', ' '))
           PY
-          python3 -I search.py | head -c 900000
+          python3 -I dump.py | head -c 600000
