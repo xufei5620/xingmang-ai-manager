@@ -1,4 +1,4 @@
-# 临时：核 Codex 桌面端新版自带的后台服务会不会挡住「重置 Codex」（Reset-AppxPackage），核完就删
+# 临时：核 Codex 桌面端新版自带的后台服务会不会挡住「重置 Codex」「卸载」，核完就删
 name: tmp-codex-desktop-reset-service
 
 on:
@@ -20,95 +20,80 @@ jobs:
       run:
         shell: powershell
     steps:
-      - name: Download and install official package
+      - name: Download and install official package, create a standard account
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path C:\probe | Out-Null
           Set-Location C:\probe
           & curl.exe -fsSL --max-time 900 https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix -o pkg.msix
           [System.Environment]::OSVersion.VersionString
-          'EnableLUA ' + (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
           Add-AppxPackage -Path C:\probe\pkg.msix -ErrorAction Stop
-          Get-AppxPackage -Name 'OpenAI.Codex*' | Format-List PackageFullName, PackageFamilyName, Status
-          Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Format-List Name, State, StartMode, ProcessId
+          Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Format-List Name, State
           $script = @'
-          param([string]$Label, [switch]$Register)
+          param([string]$Label, [string]$Action)
           $out = 'C:\probe\out-' + $Label + '.txt'
           function Say([string]$t) { Add-Content -LiteralPath $out -Value $t -Encoding UTF8 }
           try {
             Import-Module Appx -ErrorAction Stop
-            Say ('user: ' + [System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
-            Say ('groups: ' + ((whoami.exe /groups | Select-String 'Mandatory Label|S-1-5-32-544') -join ' | '))
-            if ($Register) {
-              $t = Get-Date
-              try {
-                Add-AppxPackage -RegisterByFamilyName -MainPackage 'OpenAI.Codex_2p2nqsd0c76g0' -ErrorAction Stop
-                Say ('REGISTER ' + $Label + ': ok in ' + [int]((Get-Date) - $t).TotalSeconds + ' s')
-              } catch {
-                Say ('REGISTER ' + $Label + ': failed 0x' + ('{0:X8}' -f $_.Exception.HResult) + ' ' + ($_.Exception.Message -replace '\s+', ' '))
-              }
-            }
-            $pkg = Get-AppxPackage -Name 'OpenAI.Codex*' | Select-Object -First 1
-            Say ('package: ' + $pkg.PackageFullName)
-            if (-not $pkg) { Say 'DONE'; exit 0 }
-            $svc = Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1
-            Say ('service before: ' + $svc.State)
+            Say ('groups: ' + ((whoami.exe /groups | Select-String 'Mandatory Label') -join ' | '))
             $t = Get-Date
             try {
-              Reset-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop
-              Say ('RESET ' + $Label + ': ok in ' + [int]((Get-Date) - $t).TotalSeconds + ' s')
+              if ($Action -eq 'register') {
+                Add-AppxPackage -RegisterByFamilyName -MainPackage 'OpenAI.Codex_2p2nqsd0c76g0' -ErrorAction Stop
+              } else {
+                $pkg = Get-AppxPackage -Name 'OpenAI.Codex*' | Select-Object -First 1
+                Say ('service before: ' + (Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1).State)
+                Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop
+              }
+              Say ($Action.ToUpper() + ' ' + $Label + ': ok in ' + [int]((Get-Date) - $t).TotalSeconds + ' s')
             } catch {
-              Say ('RESET ' + $Label + ': failed in ' + [int]((Get-Date) - $t).TotalSeconds + ' s')
-              Say ('hresult 0x' + ('{0:X8}' -f $_.Exception.HResult))
-              Say ('message ' + ($_.Exception.Message -replace '\s+', ' '))
+              Say ($Action.ToUpper() + ' ' + $Label + ': failed 0x' + ('{0:X8}' -f $_.Exception.HResult) + ' ' + ($_.Exception.Message -replace '\s+', ' '))
             }
-            Start-Sleep -Seconds 4
-            $svc = Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1
-            Say ('service after: ' + $svc.State)
-            Say ('package after: ' + (Get-AppxPackage -Name 'OpenAI.Codex*' | Select-Object -First 1).Status)
+            Start-Sleep -Seconds 3
+            Say ('package for me after: ' + (Get-AppxPackage -Name 'OpenAI.Codex*' | Select-Object -First 1).PackageFullName)
+            Say ('service after: ' + (Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1).State)
           } catch { Say ('script failed: ' + $_.Exception.Message) }
           Say 'DONE'
           '@
           Set-Content -LiteralPath C:\probe\probe.ps1 -Value $script -Encoding UTF8
-
-      - name: Standard account registers then resets while the service runs
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $svc = Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1
-          'service ' + $svc.State
-          $name = 'xmprobe'
           $bytes = New-Object byte[] 24
           [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-          $secure = ConvertTo-SecureString ('Aa1!' + [Convert]::ToBase64String($bytes)) -AsPlainText -Force
-          New-LocalUser -Name $name -Password $secure -AccountNeverExpires | Out-Null
-          & icacls.exe C:\probe /grant ($name + ':(OI)(CI)M') | Out-Null
-          $cred = New-Object System.Management.Automation.PSCredential ($name, $secure)
-          $t = Get-Date
-          try {
-            $p = Start-Process -FilePath "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\probe\probe.ps1', 'standard', '-Register' -Credential $cred -LoadUserProfile -WorkingDirectory C:\probe -PassThru -Wait
-            'standard process exit ' + $p.ExitCode
-          } catch { 'could not start as standard user: ' + $_.Exception.Message }
-          Get-Content C:\probe\out-standard.txt -ErrorAction SilentlyContinue
-          Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Level = 2; StartTime = $t } -MaxEvents 8 -ErrorAction SilentlyContinue | ForEach-Object { '' + $_.Id + ' ' + ($_.Message -replace '\s+', ' ') }
-          Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Format-List Name, State
+          $plain = 'Aa1!' + [Convert]::ToBase64String($bytes)
+          New-LocalUser -Name xmprobe -Password (ConvertTo-SecureString $plain -AsPlainText -Force) -AccountNeverExpires | Out-Null
+          & icacls.exe C:\probe /grant 'xmprobe:(OI)(CI)M' | Out-Null
+          # Kept only on the runner's disk for the later steps; never printed.
+          Set-Content -LiteralPath C:\probe\cred.txt -Value $plain
+          & icacls.exe C:\probe\cred.txt /inheritance:r /grant:r 'Administrators:F' | Out-Null
 
-      - name: Same admin account under a limited token (scheduled task, RunLevel Limited)
+      - name: Standard account uninstalls while another account still has it
         run: |
           $ErrorActionPreference = 'Continue'
-          $svc = Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1
-          if ($svc -and $svc.State -ne 'Running') { Start-Service -Name $svc.Name; Start-Sleep -Seconds 3 }
-          'service ' + (Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1).State
-          $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-          $action = New-ScheduledTaskAction -Execute "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\probe\probe.ps1 limited'
-          $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
+          $cred = New-Object System.Management.Automation.PSCredential ('xmprobe', (ConvertTo-SecureString (Get-Content C:\probe\cred.txt) -AsPlainText -Force))
+          function RunAs([string]$label, [string]$action) {
+            $p = Start-Process -FilePath "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\probe\probe.ps1', $label, $action -Credential $cred -LoadUserProfile -WorkingDirectory C:\probe -PassThru -Wait
+            Get-Content ('C:\probe\out-' + $label + '.txt') -ErrorAction SilentlyContinue
+          }
+          RunAs 'reg1' 'register'
           $t = Get-Date
-          try {
-            Register-ScheduledTask -TaskName xmprobe-limited -Action $action -Principal $principal -ErrorAction Stop | Out-Null
-            Start-ScheduledTask -TaskName xmprobe-limited -ErrorAction Stop
-          } catch { 'task failed: ' + $_.Exception.Message }
-          $out = 'C:\probe\out-limited.txt'
-          $deadline = (Get-Date).AddMinutes(4)
-          while ((Get-Date) -lt $deadline -and -not ((Test-Path $out) -and ((Get-Content $out -Raw) -match 'DONE'))) { Start-Sleep -Seconds 2 }
-          Get-Content $out -ErrorAction SilentlyContinue
-          Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Level = 2; StartTime = $t } -MaxEvents 8 -ErrorAction SilentlyContinue | ForEach-Object { '' + $_.Id + ' ' + ($_.Message -replace '\s+', ' ') }
-          Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Format-List Name, State
+          RunAs 'shared' 'remove'
+          Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Level = 2; StartTime = $t } -MaxEvents 6 -ErrorAction SilentlyContinue | ForEach-Object { '' + $_.Id + ' ' + ($_.Message -replace '\s+', ' ') }
+          Get-AppxPackage -AllUsers -Name 'OpenAI.Codex*' | ForEach-Object { 'all users: ' + $_.PackageFullName + ' / ' + (($_.PackageUserInformation | ForEach-Object { $_.UserSecurityId.Username + '=' + $_.InstallState }) -join ', ') }
+
+      - name: Standard account uninstalls as the last account that has it
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $cred = New-Object System.Management.Automation.PSCredential ('xmprobe', (ConvertTo-SecureString (Get-Content C:\probe\cred.txt) -AsPlainText -Force))
+          function RunAs([string]$label, [string]$action) {
+            $p = Start-Process -FilePath "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'C:\probe\probe.ps1', $label, $action -Credential $cred -LoadUserProfile -WorkingDirectory C:\probe -PassThru -Wait
+            Get-Content ('C:\probe\out-' + $label + '.txt') -ErrorAction SilentlyContinue
+          }
+          RunAs 'reg2' 'register'
+          $pkg = Get-AppxPackage -Name 'OpenAI.Codex*' | Select-Object -First 1
+          try { Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop; 'admin removed its own copy' } catch { 'admin remove failed: ' + $_.Exception.Message }
+          Get-AppxPackage -AllUsers -Name 'OpenAI.Codex*' | ForEach-Object { 'all users: ' + $_.PackageFullName + ' / ' + (($_.PackageUserInformation | ForEach-Object { $_.UserSecurityId.Username + '=' + $_.InstallState }) -join ', ') }
+          'service ' + (Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1).State
+          $t = Get-Date
+          RunAs 'last' 'remove'
+          Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-AppXDeploymentServer/Operational'; Level = 2; StartTime = $t } -MaxEvents 6 -ErrorAction SilentlyContinue | ForEach-Object { '' + $_.Id + ' ' + ($_.Message -replace '\s+', ' ') }
+          Get-AppxPackage -AllUsers -Name 'OpenAI.Codex*' | ForEach-Object { 'all users: ' + $_.PackageFullName + ' / ' + (($_.PackageUserInformation | ForEach-Object { $_.UserSecurityId.Username + '=' + $_.InstallState }) -join ', ') }
+          'service ' + (Get-CimInstance Win32_Service -Filter "Name LIKE 'CodexSandboxService%'" | Select-Object -First 1).State
