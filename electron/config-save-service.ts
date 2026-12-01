@@ -50,6 +50,7 @@ import {
   claudeFallbackModelMissing,
   claudeModelPickerNeedsRefresh,
   codexModelCatalogNeedsRefresh,
+  codexDeepSeekModelCatalogTargetUsable,
   codexModelCatalogTargetUsable,
   codexOfficialAliasPending,
   fillRelayTemplateDefaults,
@@ -73,7 +74,9 @@ import {
   restoreManagedCliHooks,
   type RetiredGeminiIntegrations,
   rewriteManagedCliHooks,
+  saveCodexDeepSeekConfig,
   saveProviderConfig,
+  type NativeConfigSaveResult,
   type SeededToolDefaults,
   takeBackCodexModelCatalog,
   toNativeConfigSummary,
@@ -97,7 +100,9 @@ import {
   replaceRemovedCliHooks,
 } from './removed-cli-hooks'
 import { emptyRunningToolsReport, type RunningToolsReport } from './running-tools'
-import type { AppConfigSummary, CodexReadinessStatus, ConfigSavePayload, ToolStatus } from './system-service'
+import type { AppConfigSummary, CodexDeepSeekSavePayload, CodexReadinessStatus, ConfigSavePayload, ToolStatus } from './system-service'
+import { checkDeepSeekKey, DeepSeekKeyCheckError } from './deepseek-key-check'
+import { deepSeekKeyMessages, type DeepSeekKeyCheckResult, isDeepSeekCodexModel, normalizeDeepSeekKey } from './deepseek-platform'
 import type { ClaudeToggleResult } from './ipc-contract'
 import { modelAccessCacheKey, sameNativeConfigSnapshot, type ServiceContext } from './system-service-context'
 import type { ToolConfigOwnership, ToolTemplateFillResult } from './tool-config-ownership'
@@ -575,16 +580,27 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
 
   // DeepSeek 那份只是加几个型号：读不成只少了 DeepSeek，官方名单照用，GPT 的菜单不受连累。
   function withBundledDeepSeekCodexModels(official: ParsedCodexModelCatalog): ParsedCodexModelCatalog {
+    const vendor = loadBundledDeepSeekCodexModelCatalog()
+    return vendor ? appendCodexModelCatalog(official, vendor) : official
+  }
+
+  // 随包的 DeepSeek 型号资料：接在当前账号那份名单后面，DeepSeek 开放平台来源单独用它。同一次运行里只读一次。
+  let bundledDeepSeekCodexModelCatalog: ParsedCodexModelCatalog | null | undefined
+
+  function loadBundledDeepSeekCodexModelCatalog(): ParsedCodexModelCatalog | null {
+    if (bundledDeepSeekCodexModelCatalog !== undefined) return bundledDeepSeekCodexModelCatalog
+    bundledDeepSeekCodexModelCatalog = null
     const filePath = serviceOptions.bundledDeepSeekCodexModelCatalogPath
-    if (!filePath) return official
+    if (!filePath) return null
     try {
-      return appendCodexModelCatalog(official, readBundledCodexModelCatalog(filePath, bundledDeepSeekCodexModelCatalogSource.sha256))
+      bundledDeepSeekCodexModelCatalog = readBundledCodexModelCatalog(filePath, bundledDeepSeekCodexModelCatalogSource.sha256)
     } catch (error) {
       runtimeLog?.log('warn', 'config', 'codex-model-catalog.deepseek-unreadable', '随包的 DeepSeek 型号资料读不出来，这次运行 Codex 名单里不带 DeepSeek', {
         reason: credentialFailureReason(error),
       })
-      return official
+      return null
     }
+    return bundledDeepSeekCodexModelCatalog
   }
 
   // 读 xingmang-models.json 的不只命令行，还有桌面端自带的那份 Codex：两边是哪一版都在本机
@@ -681,6 +697,35 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       runtimeLog?.log('info', 'config', 'codex-model-catalog.reader-unknown', '看不出 Codex 命令行或桌面端是哪一版，型号名单这次不动', detail)
       return undefined
     }
+    if (verdict === 'too-old') {
+      runtimeLog?.log('info', 'config', 'codex-model-catalog.reader-too-old', '这台电脑上的 Codex 命令行或桌面端太旧，读不进型号名单，这次不写', detail)
+      return null
+    }
+    return codexModelCatalogContent(catalog)
+  }
+
+  /**
+   * DeepSeek 开放平台来源要写的型号名单（只有随包 DeepSeek 那份里的两个型号），口径同 resolveCodexModelCatalog：
+   * 全文 = 照写；null = 收回那一行（命令行够不上、默认型号不在里面、位置被换成了链接、读它的 Codex 太旧）；
+   * undefined = 没有随包资料或看不出 Codex 是哪一版，已经写着的照留。
+   */
+  async function resolveCodexDeepSeekModelCatalog(model: string): Promise<string | null | undefined> {
+    const bundled = loadBundledDeepSeekCodexModelCatalog()
+    if (!bundled) return undefined
+    const cli = await codexCliForModelCatalog.read()
+    const catalog = fitCodexModelCatalogToCli({ models: bundled.models }, cli)
+    if (!catalog || !codexModelCatalogListsModel(catalog, model)) {
+      runtimeLog?.log('info', 'config', 'codex-model-catalog.deepseek-not-listed', '这台电脑上的 Codex 命令行够不上 DeepSeek 的型号资料，这次不写', {
+        model, cliVersion: cli?.version ?? null,
+      })
+      return null
+    }
+    if (!codexDeepSeekModelCatalogTargetUsable(providerRoots)) {
+      runtimeLog?.log('warn', 'config', 'codex-model-catalog.target-unsafe', 'Codex 型号名单的位置被换成了链接，这次不写型号名单')
+      return null
+    }
+    const { verdict, detail } = await codexModelCatalogReadersVerdict(catalog, 'all')
+    if (verdict === 'unknown') return undefined
     if (verdict === 'too-old') {
       runtimeLog?.log('info', 'config', 'codex-model-catalog.reader-too-old', '这台电脑上的 Codex 命令行或桌面端太旧，读不进型号名单，这次不写', detail)
       return null
@@ -1674,5 +1719,108 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     return pending.length ? { filled: result.filled, pending } : { filled: result.filled }
   }
 
-  return { refreshGrokHooksForShellChange, addMissingGrokHooks, takeBackUnreadableCodexModelCatalog, forgetCodexModelCatalogReaders, rememberedWorkspaceFor, repairGrokHooksBeforeLaunch, buildConfigSummary, inspectCodexReadiness, revealApiKey, saveConfig, repairCliHooks, setClaudeWriteBoundary, setClaudeCommitAttribution, saveStandingInstructions, autoRepairStaleCliHooks, restoreCliHooksRemovedByUninstall, toolModelChecker, guardCodexModelCatalogAtStartup, reclaimRetiredToolIntegrations, fillToolTemplateDefaultsThenSyncPickers, stopTemplateFillWaits }
+  /**
+   * 「验证密钥」与保存 DeepSeek 开放平台来源前那一问（deepseek-key-check.ts）。日志只记结果、状态码和连不上的类别，
+   * 密钥和 DeepSeek 的原话都不记（I13）。
+   */
+  async function verifyDeepSeekKey(apiKey: string, purpose: 'check' | 'save'): Promise<DeepSeekKeyCheckResult> {
+    try {
+      const result = await checkDeepSeekKey(apiKey, serviceOptions.deepSeekFetch)
+      runtimeLog?.log('info', 'config', 'deepseek.key-checked', 'DeepSeek 密钥验证通过', { purpose, models: result.models })
+      return result
+    } catch (error) {
+      const failure = error instanceof DeepSeekKeyCheckError ? error : new DeepSeekKeyCheckError('unreachable', null, error)
+      runtimeLog?.log('warn', 'config', 'deepseek.key-check-failed', 'DeepSeek 密钥没验证通过', {
+        purpose,
+        failure: failure.failure,
+        status: failure.status,
+        network: failure.networkReason,
+        code: failure.networkCode,
+      })
+      throw failure
+    }
+  }
+
+  /**
+   * 配置框里填的那串：有字就按 DeepSeek 密钥的样子收拾一遍，格式不对报那一句；空着时，现在本来就接着 DeepSeek
+   * 开放平台、密钥读得出来就沿用那把（明文不回渲染层，配置框里那一格从来是空的），否则报「请输入」。
+   */
+  function deepSeekKeyFromInput(input: string): string {
+    if (input.trim()) {
+      const key = normalizeDeepSeekKey(input)
+      if (!key) throw new Error(deepSeekKeyMessages.format)
+      return key
+    }
+    const current = inspectNativeProviderConfig('codex')
+    if (current.codexDeepSeek === true && current.hasApiKey && current.configBroken !== true) return current.apiKey
+    throw new Error(deepSeekKeyMessages.empty)
+  }
+
+  async function checkCodexDeepSeekKey(apiKeyInput: string): Promise<DeepSeekKeyCheckResult> {
+    return verifyDeepSeekKey(deepSeekKeyFromInput(apiKeyInput), 'check')
+  }
+
+  /**
+   * 把 Codex 切到 DeepSeek 开放平台来源（或在这个来源下换型号、换密钥）。先问 DeepSeek 密钥能不能用，再写。来源记成
+   * 「手动」：登录签密钥、换账号、换线路、开机补设置、型号下架这些自动写入只认「当前账号」的配置，都不会碰它。
+   */
+  async function saveCodexDeepSeek(
+    payload: CodexDeepSeekSavePayload,
+    previewOnboarding: boolean,
+    assertBeforeWrite?: () => void,
+  ): Promise<NativeConfigSaveResult> {
+    const owner = serviceOptions.getExternalClientAccountId?.() ?? null
+    const assertOwner = () => {
+      assertBeforeWrite?.()
+      if ((serviceOptions.getExternalClientAccountId?.() ?? null) !== owner) throw new Error('账号已变化，请重新配置')
+    }
+    const model = payload.model.trim()
+    if (!isDeepSeekCodexModel(model)) throw new Error('请选择默认模型。')
+    return serializeConfigWrite(async () => {
+      assertOwner()
+      const before = inspectNativeProviderConfig('codex')
+      const apiKey = deepSeekKeyFromInput(payload.apiKey)
+      await verifyDeepSeekKey(apiKey, 'save')
+      const cliHook = await resolveCliHookInvocation()
+      if (previewOnboarding) return { backups: [], files: [] }
+      const codexModelCatalog = await resolveCodexDeepSeekModelCatalog(model)
+      const assertUnchanged = () => {
+        assertOwner()
+        if (!sameNativeConfigSnapshot(before, inspectNativeProviderConfig('codex'))) {
+          throw new Error('工具配置在验证期间发生变化，已保留现有配置，请重新保存')
+        }
+      }
+      assertUnchanged()
+      const restoreOwnership = configOwnership.remember('codex', before)
+      await configOwnership.write('codex', before, 'manual', owner)
+      let result: NativeConfigSaveResult
+      try {
+        assertUnchanged()
+        result = saveCodexDeepSeekConfig(apiKey, model, payload.mode, providerRoots, {}, activeRelaySite().providerBaseUrls, cliHook, codexModelCatalog, seededFor('codex'))
+      } catch (error) {
+        // 同 saveConfig：没写成、配置一点没动时把来源记录原样放回。
+        const sameOwner = (serviceOptions.getExternalClientAccountId?.() ?? null) === owner
+        if (restoreOwnership && sameOwner && untouchedSince('codex', before)) {
+          await restoreOwnership().catch((restoreError: unknown) => {
+            runtimeLog?.log('warn', 'config', 'ownership.restore-failed', '保存没成功，工具配置的来源记录也没能原样放回', {
+              provider: 'codex',
+              reason: credentialFailureReason(restoreError),
+            })
+          })
+        }
+        throw error
+      }
+      await configOwnership.write('codex', inspectNativeProviderConfig('codex'), 'manual', owner)
+      await noteSeededToolDefaults('codex')
+      accountRouteFollowed.delete('codex')
+      runtimeLog?.log('info', 'config', 'deepseek.saved', 'Codex 已改用 DeepSeek 开放平台', { model, mode: payload.mode, catalog: typeof codexModelCatalog === 'string' })
+      assertOwner()
+      // 不是官方账号，也不是当前账号：「选了官方账号」的记号清掉；星芒AI技能照当前账号那样开着（DeepSeek 没有自带画图）。
+      await store.setOfficialProvider('codex', false)
+      await applyXingmangAiSkillForCodexAccount(false)
+      return result
+    })
+  }
+
+  return { refreshGrokHooksForShellChange, addMissingGrokHooks, takeBackUnreadableCodexModelCatalog, forgetCodexModelCatalogReaders, rememberedWorkspaceFor, repairGrokHooksBeforeLaunch, buildConfigSummary, inspectCodexReadiness, revealApiKey, saveConfig, checkCodexDeepSeekKey, saveCodexDeepSeek, repairCliHooks, setClaudeWriteBoundary, setClaudeCommitAttribution, saveStandingInstructions, autoRepairStaleCliHooks, restoreCliHooksRemovedByUninstall, toolModelChecker, guardCodexModelCatalogAtStartup, reclaimRetiredToolIntegrations, fillToolTemplateDefaultsThenSyncPickers, stopTemplateFillWaits }
 }

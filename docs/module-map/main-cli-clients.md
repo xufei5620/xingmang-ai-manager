@@ -55,6 +55,8 @@
 - `editor-claude-login-prompt.ts` — VS Code、Cursor 用户设置里的 `claudeCode.disableLoginPrompt`：写 Claude Code 配置时、开机补设置那一轮顺手补上，编辑器里的 Claude Code 插件就不再先要登录 Anthropic 账号；编辑器没打开过不建，客户写过的不动，设置文件按 JSONC 原样只插这一行，经 `config-files.ts` 同一套两阶段提交写入（I8、I9）
 - `claude-model-picker.ts` — Claude Code 的 `/model` 菜单：接当前账号时按 Key 实际可用的模型生成 `modelPicker` 与 `ANTHROPIC_DEFAULT_MODEL`，认得出本软件写的菜单，切回官方时收回
 - `codex-model-catalog.ts` — Codex（命令行与桌面端共用）的型号名单：随包官方名单（`bundled-catalog/codex-models`，按 sha256 钉住）按账号挑出能用的型号，写成 `CODEX_HOME/xingmang-models.json` 并在 `config.toml` 顶层指向它；这个文件坏了命令行起不来，所以本机命令行或桌面端太旧、默认型号不在名单里就不写，写了的收回
+- `deepseek-platform.ts` — Codex「DeepSeek 开放平台」来源（客户自带 DeepSeek 密钥，2026-12-01）主进程和渲染层共用的常量（在 `valueImportable` 名单上，不碰 Node）：DeepSeek 的接口地址、两个型号、yoyo 确认过的五句报错原字（改一个字都要回去问），以及收拾粘贴进来的密钥、认 DeepSeek 地址的两个纯函数
+- `deepseek-key-check.ts` — 「验证密钥」只问 DeepSeek 的 `/models`：10 秒超时、256 KB 上限、不跟重定向、回来的地址要对得上（I10），密钥只在 `Authorization` 头里；结果只分「无效 / 余额不足 / 无法连接」三类加状态码，不带对方原话
 - `tool-model-check.ts` — 打开工具前每天核一次账号能用的型号：默认型号下架了交给界面问，Claude Code 菜单与 Codex 型号名单悄悄刷新；两站都下架的型号开机那轮直接换掉；核对失败绝不挡打开
 - `cli-config-health.ts` — 判断 Claude Code、Gemini CLI 自己读不读得了 `settings.json`，Codex 读不读得了 `auth.json`（读不了时首页写「配置文件坏了」）。本软件自己的读法比这几个工具都宽，读得出 Key 不代表工具读得了；每条都拿真工具试过，没试过的写法不下结论
 - `tool-config-ownership.ts` — 记每份工具配置「是不是本软件替当前账号写的」的指纹（account / manual / unknown / missing / changed）和写时用的模板版本；判不准一律落到 unknown，那一侧的路径都受「来源未确认就不自动改写」保护，开机补模板缺省项也只补自己写的

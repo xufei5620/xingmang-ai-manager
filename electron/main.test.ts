@@ -4,6 +4,7 @@ import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 import { directCallPositions, enclosingFunction, innerFunction, mainWiringFiles, moduleFunction, parseWiringFile, readMainWiringSource, startupCallback } from './bootstrap/main-source.test-support'
 import { feishuDeveloperConsoleUrl } from './codex-remote-channel'
+import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
 import { ipcEventChannels } from './ipc-contract'
 import { isAllowedExternalUrl } from './security'
 
@@ -585,6 +586,19 @@ describe('main process external links', () => {
     const allowlist = [feishuDeveloperConsoleUrl]
     expect(isAllowedExternalUrl('https://open.feishu.cn/app', allowlist)).toBe(true)
     for (const other of ['https://open.feishu.cn/', 'https://open.feishu.cn/app/cli_a1b2c3', 'https://open.feishu.cn/app?lang=zh-CN', 'https://open.feishu.cn.evil.example/app', 'http://open.feishu.cn/app']) {
+      expect(isAllowedExternalUrl(other, allowlist)).toBe(false)
+    }
+  })
+
+  // Codex「DeepSeek 开放平台」来源的「前往 DeepSeek 开放平台创建密钥」（2026-12-01 yoyo 回「DS正式文案确认」）：只多
+  // DeepSeek 创建密钥那一页，DeepSeek 别的页面、带参数的、长得像的主机照样拦下。
+  it('lets only the exact DeepSeek platform API keys page through for the configuration dialog', () => {
+    const { source } = mainSource()
+    expect(nonSiteAllowlistEntries(source)).toContain('deepSeekPlatformApiKeysUrl')
+    expect(deepSeekPlatformApiKeysUrl).toBe('https://platform.deepseek.com/api_keys')
+    const allowlist = [deepSeekPlatformApiKeysUrl]
+    expect(isAllowedExternalUrl('https://platform.deepseek.com/api_keys', allowlist)).toBe(true)
+    for (const other of ['https://platform.deepseek.com/', 'https://platform.deepseek.com/usage', 'https://platform.deepseek.com/api_keys?x=1', 'https://platform.deepseek.com.evil.example/api_keys', 'http://platform.deepseek.com/api_keys', 'https://api.deepseek.com/models']) {
       expect(isAllowedExternalUrl(other, allowlist)).toBe(false)
     }
   })

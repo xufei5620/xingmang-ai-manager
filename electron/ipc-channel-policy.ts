@@ -58,6 +58,10 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   // channels registered under I3; its success must never reach the log (I13).
   'config:reveal-api-key': { label: 'API Key 明文读取', log: 'quiet-success', account: 'scoped' },
   'config:save': { label: '工具配置保存', log: 'normal', account: 'scoped' },
+  // 入参是客户的 DeepSeek 密钥明文（I3 登记的专用通道之一）：成功不记，失败只记那五句之一，原因类别另由
+  // config-save-service.ts 的 deepseek.key-check-failed 记。跟账号无关，但跟保存配置排同一个账号工作，免得换账号时
+  // 配置框还在验。
+  'config:check-deepseek-key': { label: 'DeepSeek 密钥验证', log: 'quiet-success', account: 'scoped' },
   'config:open-directory': { label: '工具配置目录打开', log: 'normal', account: 'scoped' },
   'config:configure-external-tool': { log: 'normal', account: 'scoped' },
   // 开机先摆上次结果的那一读（第二个参数 cachedOnly: true）只读本机一个文件，不等账号；

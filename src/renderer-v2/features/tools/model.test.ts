@@ -45,6 +45,22 @@ describe('renderer tool source', () => {
     expect(sourceFor({ ...blank, grokLoginMode: 'oidc' }, 'grok', storage)).toBe('official')
   })
 
+  // Codex 的「DeepSeek 开放平台」来源（客户自己的 DeepSeek 密钥）：地址不是当前账号的站，但不是「别家的密钥」。
+  it('reads the DeepSeek platform as its own ready source for Codex only, never as a foreign key', () => {
+    const storage = memoryStorage()
+    const deepSeek = { ...relayConfig(), matchesRelay: false, actualBaseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', codexDeepSeek: true, configurationOwnership: 'manual' as const }
+    expect(sourceFor(deepSeek, 'codex', storage)).toBe('deepseek')
+    expect(connectionReady(deepSeek, 'codex', storage)).toBe(true)
+    expect(connectionReady({ ...deepSeek, model: ' ' }, 'codex', storage)).toBe(false)
+    expect(foreignKeyKind(deepSeek, 'deepseek')).toBeNull()
+    expect(ccSwitchLeftoverFor({ ...deepSeek, ccSwitchLeftover: 'provider' }, 'codex', 'deepseek', storage)).toBeNull()
+    // 没有密钥的、别的工具带着这个标记的（不会有），都不算。
+    expect(sourceFor({ ...deepSeek, hasApiKey: false }, 'codex', storage)).not.toBe('deepseek')
+    expect(sourceFor(deepSeek, 'claude', storage)).toBe('unknown')
+    // ChatGPT 登录顶掉了 auth.json：照旧按 ChatGPT 那一支判。
+    expect(sourceFor({ ...deepSeek, codexAuthMode: 'chatgpt' }, 'codex', storage)).toBe('official')
+  })
+
   it('keeps the account source but not readiness when Codex ignores the relay table', () => {
     const storage = memoryStorage()
     const shadowed = { ...relayConfig(), configurationOwnership: 'account' as const, codexProviderShadowed: true }
@@ -757,6 +773,8 @@ describe('renderer one-click account switch entry', () => {
   it('offers the current account for a key it cannot confirm, but nothing for missing or uninstalled tools', () => {
     // 别家的 Key、同一个站上别的账号的 Key：一键改用当前账号（方案盘查 2026-09-25）。
     expect(accountSwitchTarget({ source: 'unknown', status: installed })).toBe('account')
+    // DeepSeek 开放平台一键改回当前账号；切 ChatGPT 账号要先在 Codex 里登录，走配置框。
+    expect(accountSwitchTarget({ source: 'deepseek', status: installed })).toBe('account')
     expect(accountSwitchTarget({ source: 'missing', status: installed })).toBeNull()
     expect(accountSwitchTarget({ source: 'official', status: { installed: false } as ToolPresentation['status'] })).toBeNull()
     expect(accountSwitchTarget({ source: 'unknown', status: { installed: false } as ToolPresentation['status'] })).toBeNull()

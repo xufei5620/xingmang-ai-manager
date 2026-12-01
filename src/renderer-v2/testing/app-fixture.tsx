@@ -17,6 +17,7 @@ import { assetThumbnailUrl } from '../../../electron/asset-thumbnail'
 import { serializeVideoStudioItem, type VideoStudioItem } from '../features/video-studio/library'
 import { createVideoStudioProject, defaultVideoStudioSettings, serializeVideoStudioProject, videoStudioDraftsStorageKey, videoStudioStorageKey, type VideoStudioProject } from '../features/video-studio/project'
 import { relayProviderBaseUrlMatches, relayProviderBaseUrls } from '../../../electron/relay-sites'
+import type { DeepSeekCodexModel } from '../../../electron/deepseek-platform'
 import '../styles/tokens.css'
 import '../styles/components.css'
 import '../styles/shell.css'
@@ -180,6 +181,8 @@ if (query.has('official')) { config.providers.codex.hasApiKey = false; config.pr
 // ?officialEmail=1：读得出 ChatGPT 登录的邮箱和套餐（配置里的官方账号那一栏、「查看 ChatGPT 账号额度」）。
 if (query.has('officialEmail')) { config.providers.codex.officialAccountEmail = 'chatgpt@example.test'; config.providers.codex.officialAccountPlan = 'Plus' }
 if (query.has('unknown')) { config.providers.codex.matchesRelay = false; config.providers.codex.actualBaseUrl = 'https://other.example.test/v1' }
+// ?codexDeepSeek：Codex 已经在用客户自己的 DeepSeek 开放平台密钥（主进程按地址认出 codexDeepSeek）。
+if (query.has('codexDeepSeek')) config.providers.codex = { ...config.providers.codex, codexDeepSeek: true, matchesRelay: false, actualBaseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', apiKeyPreview: 'sk-de••••cdef', configurationOwnership: 'manual' }
 // ?codexBroken：Codex 自己读不了 config.toml（主进程 configBroken），重置之后才好。
 if (query.has('codexBroken')) config.providers.codex.configBroken = true
 // ?codexUnreadable：同上，再照真机那样星芒也读不出中转地址和型号（2026-11-18 客户：中文用户名吃掉了反斜杠），
@@ -1038,7 +1041,9 @@ const methods = {
     }
     // 真实的切换遇到工具读不了的文件改走重置，切完文件就好了。
     config.providers[provider] = { ...config.providers[provider], hasApiKey: true, matchesRelay: true, actualBaseUrl: config.providers[provider].baseUrl,
-      configurationOwnership: 'account', configBroken: false, codexAuthBroken: false, ...(provider === 'codex' ? { codexAuthMode: 'apikey' as const } : {}) }
+      configurationOwnership: 'account', configBroken: false, codexAuthBroken: false, ...(provider === 'codex' ? { codexAuthMode: 'apikey' as const, codexDeepSeek: false } : {}),
+      // 从 DeepSeek 开放平台切回来，型号换回当前账号那边的。
+      ...(provider === 'codex' && config.providers.codex.codexDeepSeek ? { model: 'fixture-model' } : {}) }
     return { provider, target, backupId: 'fixture-backup', verified: true, loginRequired: false, message: '已改用当前账号，连接自检通过。',
       ...(query.has('runningTools') ? { runningTools: fixtureRunningTools([provider]) } : {}) }
   },
@@ -1133,6 +1138,12 @@ const methods = {
   },
   saveConfig: async (input) => {
     const current = config.providers[input.provider]
+    if ('source' in input) {
+      // DeepSeek 开放平台：主进程写的是 DeepSeek 的地址，认出来是 codexDeepSeek，不是当前账号的站。
+      config.providers.codex = { ...current, codexDeepSeek: true, configurationOwnership: 'manual', exists: true, hasApiKey: true, matchesRelay: false,
+        actualBaseUrl: 'https://api.deepseek.com', model: input.model, codexAuthMode: 'apikey' }
+      return { backups: [], files: [] }
+    }
     config.providers[input.provider] = {
       ...current,
       configurationOwnership: input.apiKey ? 'manual' : current.configurationOwnership,
@@ -1141,10 +1152,12 @@ const methods = {
       matchesRelay: true,
       actualBaseUrl: current.baseUrl,
       model: input.model,
-      ...(input.provider === 'codex' ? { codexAuthMode: 'apikey' as const } : {}),
+      ...(input.provider === 'codex' ? { codexAuthMode: 'apikey' as const, codexDeepSeek: false } : {}),
     }
     return { backups: [], files: [] }
   },
+  // 「验证密钥」：两个型号都在；要它没过就用 v2Test.fail 带上主进程那几句。
+  checkCodexDeepSeekKey: async () => ({ models: ['deepseek-flash', 'deepseek-v4-pro'] as DeepSeekCodexModel[] }),
   refreshOfficialChatGptUsage: async () => ({ planLabel: 'Plus', renewsAt: null, resetCredits: null, windows: [{ id: 'weekly', label: '周限额', remainingPercent: 72, resetAt: null }], checkedAt: new Date().toISOString() }),
   listAiChatGroups: async () => [{ name: 'fixture-group', description: '本地测试分组', ratio: 1 }],
   openCanvasWindow: async () => undefined,

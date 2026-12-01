@@ -4,7 +4,7 @@ import { Button, useDialogClose, type ButtonProps } from '../../ui'
 export interface RadioCardOption { value: string; label: ReactNode; badge?: ReactNode; description?: ReactNode; disabled?: boolean; testId?: string }
 
 /**
- * v4 原型的单选卡片：配置弹窗的三种来源横排，「换用别家模型」的模型列表竖排。
+ * v4 原型的单选卡片：配置弹窗的三种来源横排（Codex 四种时两行两列），「换用别家模型」的模型列表竖排。
  * 和系统的单选按钮一样，一组只有一格能 Tab 进去，方向键换选中项。
  */
 export function RadioCards({ label, value, options, onChange, layout = 'row', testId }: {
@@ -12,7 +12,7 @@ export function RadioCards({ label, value, options, onChange, layout = 'row', te
   value: string
   options: RadioCardOption[]
   onChange(value: string): void
-  layout?: 'row' | 'stack'
+  layout?: 'row' | 'stack' | 'grid'
   testId?: string
 }) {
   const refs = useRef<Array<HTMLButtonElement | null>>([])
@@ -28,7 +28,7 @@ export function RadioCards({ label, value, options, onChange, layout = 'row', te
     refs.current[next]?.focus()
     onChange(options[next].value)
   }
-  return <div className={layout === 'row' ? 'v2-radio-cards' : 'v2-radio-cards is-stack'} role="radiogroup" aria-label={label} data-testid={testId}>
+  return <div className={layout === 'row' ? 'v2-radio-cards' : `v2-radio-cards is-${layout}`} role="radiogroup" aria-label={label} data-testid={testId}>
     {options.map((option, index) => <button key={option.value} ref={(node) => { refs.current[index] = node }} type="button" role="radio"
       className="v2-radio-card" aria-checked={option.value === value} tabIndex={index === entry ? 0 : -1} disabled={option.disabled}
       data-testid={option.testId} onClick={() => { if (option.value !== value) onChange(option.value) }} onKeyDown={(event) => move(event, index)}>

@@ -106,7 +106,8 @@ export interface HomeProps {
    * 建不成说一句再弹目录选择器。
    */
   onLaunchInNewFolder?(tool: ToolId, firstOpen?: boolean): void
-  onConfigure(tool: ToolId): void
+  /** source：打开时先选好哪张来源卡（来源菜单里的「DeepSeek 开放平台」）；缺省 = 按工具现在的来源。 */
+  onConfigure(tool: ToolId, source?: 'deepseek'): void
   /** 配置被改动过时按当前账号重写这一个工具的 Key；缺省 = 不给这颗按钮（旧行为）。 */
   onRewriteKey?(tool: ToolId): void
   /** 配置被改动过时认下现在这份配置，以后不再提；缺省 = 不给这个菜单项（旧行为）。 */
@@ -740,7 +741,7 @@ export function Home(props: HomeProps) {
   const routeTexts = toolRouteHomeTexts(props.toolRouteStatus, routeClock)
   const launchWaitingForAccount = useCallback((provider: ProviderId): boolean => {
     const tool = tools.find((entry) => entry.provider === provider)
-    if (!tool || tool.source === 'official' || tool.source === 'manual') return false
+    if (!tool || tool.source === 'official' || tool.source === 'manual' || tool.source === 'deepseek') return false
     return accountKeyChangeInProgress(props.bootstrap ?? null, provider)
   }, [props.bootstrap, tools])
   // 命令行工具和 Codex 桌面端的「打开」一次只放一个（useToolLaunch 的 launchRequest）。外接客户端的打开不算：
@@ -862,7 +863,7 @@ export function Home(props: HomeProps) {
     const officialPending = tool.provider === 'codex' && config?.codexAuthMode !== 'chatgpt' && !config?.officialAccountPlan
     // 配置里实际写的星芒线路（xm 三线路 C12）；codexDesktop 读的是 Codex 那份配置，标签跟着一起显示。
     const routeLabel = config && !broken && !ownershipPending ? toolRouteLabel(config, tool.source) : null
-    const sourceLabel = sourceChipLabels[tool.source === 'official' || tool.source === 'manual' ? tool.source : 'account']
+    const sourceLabel = sourceChipLabels[tool.source === 'official' || tool.source === 'manual' || tool.source === 'deepseek' ? tool.source : 'account']
     return { installJob, launchJob, switchJob, repairJob, job, config, configUnavailable, status, zeroBalance, broken, ccSwitch, foreignKey, shadowed, unrecognized, openable,
       hooksStale, hooksDetail, hooksAutoRepaired, hooksMissing, installFailure, updateFailure, opensWorkspace, workspaces, lastWorkspace, startsFresh, manualInstall,
       elevationHint, waitingForScan, waitingForAccount, primaryLabel, primary, primaryDisabled, officialLine, officialPending, routeLabel, sourceLabel,
@@ -891,6 +892,8 @@ export function Home(props: HomeProps) {
         signedIn: config?.officialAccountEmail ? [config.officialAccountEmail, config.officialAccountPlan].filter(Boolean).join('，') : null,
         onSelect: () => { if (tool.source !== 'official') props.onSwitchAccount?.(tool.id, 'official') } },
       manual: { checked: tool.source === 'manual', onSelect: () => props.onConfigure(tool.id) },
+      // DeepSeek 开放平台要先填密钥、验证，点了打开配置框并选好这一张卡。
+      ...(tool.provider === 'codex' ? { deepseek: { checked: tool.source === 'deepseek', onSelect: () => props.onConfigure(tool.id, 'deepseek') } } : {}),
       more: { onSelect: () => props.onConfigure(tool.id) } })
     return <SourceMenu tool={tool.id} name={name} chip={state.sourceLabel} items={items} />
   }
@@ -1311,7 +1314,7 @@ export function Home(props: HomeProps) {
   if (props.restart && restartPending) statusNotices.push(<RestartNotice key="restart" restart={props.restart} />)
   if (props.bootstrap && !props.bootstrap.result && !props.bootstrap.error && !props.bootstrap.quiet) {
     // 写的是哪几家：装着、用当前账号（或还没连上）的命令行工具。Codex 两行共用一份配置，算一个。
-    const targets = tools.filter((tool) => tool.status.installed && tool.source !== 'official' && tool.source !== 'manual').map((tool) => tool.provider)
+    const targets = tools.filter((tool) => tool.status.installed && tool.source !== 'official' && tool.source !== 'manual' && tool.source !== 'deepseek').map((tool) => tool.provider)
     // 一个要写的工具都没有（新客户还没装，或装着的都用官方账号、自己的密钥）时，不说「正在给 工具写入密钥」（#1104 第 7 条）。
     const progressText = targets.length ? `正在为 ${spacedName(keyTargetsLabel(targets))}写入密钥` : '正在准备账号密钥'
     statusNotices.push(<HomeNotice key="bootstrap" busy testId="home-bootstrap-progress" icon={<Spinner />}>{`${progressText}（${props.bootstrap.percent}%）`}</HomeNotice>)

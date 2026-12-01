@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Archive, Check, Copy, Eye, FolderOpen, KeyRound, RefreshCw, Save, ShieldCheck } from 'lucide-react'
 import type { AccountKey, AccountSourceSwitchResult, AppConfigSummary, CliModelHints, CodexDesktopLocaleStatus, CodexWorkspacePermissionStatus } from '../../../../electron/ipc-contract'
 import { resolveCliModelDefault, resolveDefaultCliModel } from '../../../../electron/cli-model-defaults'
+import { defaultDeepSeekCodexModel, deepSeekKeyIssue, deepSeekKeyMessages, isDeepSeekCodexModel, type DeepSeekCodexModel } from '../../../../electron/deepseek-platform'
 import { BrandIcon, Button, Dialog, Input, Pill, Segment, Select, useToast } from '../../ui'
 import { officialAccountNames, officialAccountNotes, tools } from '../../registry/tools'
 import { brokenConfigDetails, brokenConfigOf, brokenConfigRepairTarget, codexNeedsRepair, foreignKeyKind, isToolId, providerFor, sourceFor, switchAccountLabel, type ToolId } from './model'
@@ -18,13 +19,19 @@ import { errorMessage, FailureReason, failureWithDetail } from '../../business-c
 import { useLatestRequest } from '../../latest-request'
 import { currentWindowOs } from '../app/window-os'
 
-type SourceChoice = 'account' | 'official' | 'manual' | 'unknown'
+type SourceChoice = 'account' | 'official' | 'manual' | 'deepseek' | 'unknown'
 // 保存这类操作失败时连原话一起留着，红字和页顶红条一个认法（FailureReason）：认得出是「工具正在
 // 运行」这类原因就先说原因，原来那句跟在后面。没过前置检查的提示还是一句话。
 type DialogError = string | ReturnType<typeof failureWithDetail> | KeyGroupRejection
 interface ConfigDraft { source: SourceChoice; keyId: string; secret: string; model: string; validatedSecret: string; dirty: boolean }
 /** 保存成功后页顶那句按哪种说：重置、换成官方账号，还是一般的保存。 */
 export type ConfigSaveOutcome = 'saved' | 'reset' | 'official'
+/** DeepSeek 开放平台的两个型号在界面上的写法（DeepSeek 官方的写法，跟 Codex 里显示的一样）。 */
+const deepSeekModelNames: Record<DeepSeekCodexModel, string> = { 'deepseek-flash': 'DeepSeek-Flash', 'deepseek-v4-pro': 'DeepSeek-V4-Pro' }
+const deepSeekModelOptions = [
+  { value: 'deepseek-flash', label: 'DeepSeek-Flash（推荐，支持图片识别）' },
+  { value: 'deepseek-v4-pro', label: 'DeepSeek-V4-Pro' },
+]
 export interface ConfigDialogProps {
   api: ToolsApi
   tool: ToolId
@@ -32,6 +39,8 @@ export interface ConfigDialogProps {
   signedIn: boolean
   /** 'non-gpt' = Codex 首页「换用别家模型」进来的，开的是那个小弹窗，不是整份配置。 */
   initialModelFilter?: CodexModelFilter
+  /** 'deepseek' = 首页来源菜单点「DeepSeek 开放平台」进来的，先选好那张卡（只认 Codex）。缺省 = 按工具现在的来源。 */
+  initialSource?: 'deepseek'
   /** 只有星芒的密钥确定是 sk- 开头，填密钥时才按这个格式拦；缺省 = 只拦空的（旧行为）。 */
   strictKeyFormat?: boolean
   /**
@@ -78,7 +87,7 @@ export function ConfigDialog(props: ConfigDialogProps) {
   return <RegisteredToolConfigDialog {...props} />
 }
 
-function RegisteredToolConfigDialog({ api, tool, config, signedIn, strictKeyFormat = false, onOfficialQuota, onClose, onRepair, onRefresh, onSaved, onKeyWritten, onLogin, onKeys, onBackups, accountName = null, onSwitchAccount }: ConfigDialogProps) {
+function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource: requestedSource, strictKeyFormat = false, onOfficialQuota, onClose, onRepair, onRefresh, onSaved, onKeyWritten, onLogin, onKeys, onBackups, accountName = null, onSwitchAccount }: ConfigDialogProps) {
   const [edited, setEdited] = useState<ConfigDraft | null>(null)
   const [keys, setKeys] = useState<AccountKey[]>([])
   // 账号现在能用的分组：分组用不了的密钥不列。null = 没读到，照旧全列。
@@ -100,6 +109,8 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, strictKeyForm
   const [metadataLoading, setMetadataLoading] = useState(false)
   const [error, setError] = useState<DialogError>('')
   const [secretError, setSecretError] = useState('')
+  // DeepSeek 开放平台「验证密钥」通过的是哪一串（空串 = Codex 里现在那把）；改了密钥就不算。
+  const [deepSeekChecked, setDeepSeekChecked] = useState<string | null>(null)
   const [warning, setWarning] = useState('')
   const [busy, setBusy] = useState('')
   const [resetAsk, setResetAsk] = useState(false)
@@ -126,12 +137,22 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, strictKeyForm
   // 会用的那边，展开「高级」点重置就和点「立即修复」一样；读得出官方登录的照旧是官方账号。
   const broken = brokenConfigOf(native, provider)
   const initialSource = currentSource === 'official' && broken && brokenConfigRepairTarget(broken, native) === 'account' ? 'account' : currentSource
-  const draft: ConfigDraft = edited ?? {
+  // DeepSeek 开放平台只有 Codex 有。它的型号和另外几种来源不通用：进这张卡用 Codex 里现在的 DeepSeek 型号或默认的，
+  // 离开这张卡回到当前账号那边的型号。
+  const offersDeepSeek = provider === 'codex'
+  const startSource: SourceChoice = requestedSource === 'deepseek' && offersDeepSeek ? 'deepseek'
     // 「被改过」在这个对话框里和「来源未确认」走同一条路：都要先让用户挑一个来源，
     // 挑完保存就把所有权重新写清楚。
-    source: initialSource === 'missing' ? 'account' : initialSource === 'changed' ? 'unknown' : initialSource,
-    keyId: initialKeyChoice(native), secret: '', model: native.model || resolveCliModelDefault(provider, modelHints), validatedSecret: '', dirty: false,
+    : initialSource === 'missing' ? 'account' : initialSource === 'changed' ? 'unknown' : initialSource
+  const deepSeekStartModel = currentSource === 'deepseek' && isDeepSeekCodexModel(native.model) ? native.model : defaultDeepSeekCodexModel
+  const relayStartModel = (currentSource !== 'deepseek' && native.model) || resolveCliModelDefault(provider, modelHints)
+  // 已经在用 DeepSeek 开放平台时密钥那一格可以空着，沿用 Codex 里现在那把。
+  const reusableDeepSeekKey = currentSource === 'deepseek' && native.hasApiKey
+  const draft: ConfigDraft = edited ?? {
+    source: startSource,
+    keyId: initialKeyChoice(native), secret: '', model: startSource === 'deepseek' ? deepSeekStartModel : relayStartModel, validatedSecret: '', dirty: false,
   }
+  const deepSeekVerified = draft.source === 'deepseek' && deepSeekChecked === draft.secret
   const selectedKey = keys.find((key) => String(key.id) === draft.keyId && key.status === 1)
   const usingCurrentKey = draft.keyId === CURRENT_KEY
   const usingAutomaticKey = draft.keyId === AUTOMATIC_KEY
@@ -149,6 +170,13 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, strictKeyForm
     setWarning('')
     setNotice('')
     setResetAsk(false)
+  }
+  /** 换来源卡。DeepSeek 开放平台的密钥、型号跟另外几种不通用：进出这一张时密钥清空，型号换成那一边的。 */
+  function changeSource(source: Exclude<SourceChoice, 'unknown'>) {
+    if (source === draft.source) return
+    if (source === 'deepseek') change({ source, secret: '', validatedSecret: '', model: deepSeekStartModel })
+    else if (draft.source === 'deepseek') change({ source, secret: '', validatedSecret: '', model: relayStartModel })
+    else change({ source })
   }
   useEffect(() => { active.current = true; return () => { active.current = false } }, [])
   useEffect(() => {
@@ -187,6 +215,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, strictKeyForm
     setModelsDetected(false)
     setDetectTried(false)
     setAutoDetect(null)
+    setDeepSeekChecked(null)
     setError('')
   }, [draft.source, draft.keyId, draft.secret])
   // 下拉框里只有已选的那一个型号时，客户会以为只能用它（「为什么没有 6.1 Sol」）。
@@ -284,6 +313,38 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, strictKeyForm
     catch (cause) { if (active.current) setError(failureWithDetail(cause, `${label}失败`)) }
     finally { locked.current = false; if (active.current) setBusy('') }
   }
+  /** DeepSeek 开放平台那一格的前置检查：空着时只有 Codex 里本来就有一把 DeepSeek 密钥才放过。 */
+  function deepSeekSecretIssue(secret: string): string | null {
+    return !secret.trim() && reusableDeepSeekKey ? null : deepSeekKeyIssue(secret)
+  }
+  /**
+   * 主进程报回来的是那五句里的哪一句：密钥本身的问题标在输入框下面，余额、连不上放在底下的红框里。
+   * 认得出返回 true；认不出的交给调用方按一般失败说。
+   */
+  function showDeepSeekFailure(cause: unknown): boolean {
+    const message = errorMessage(cause, '')
+    const known = Object.values(deepSeekKeyMessages).find((text) => message.includes(text))
+    if (!known) return false
+    if (known === deepSeekKeyMessages.balance || known === deepSeekKeyMessages.unreachable) setError(known)
+    else setSecretError(known)
+    return true
+  }
+  // 「验证密钥」：主进程替客户问 DeepSeek 一次这把密钥能不能用（列型号，不扣钱），密钥明文不回渲染层。
+  async function verifyDeepSeek() {
+    if (locked.current) return
+    const secret = draft.secret
+    const issue = deepSeekSecretIssue(secret)
+    if (issue) { setSecretError(issue); return }
+    locked.current = true
+    const id = request.begin()
+    setBusy('验证密钥'); setError(''); setSecretError(''); setWarning(''); setNotice('')
+    try {
+      await api.checkDeepSeekKey(secret)
+      if (active.current && id()) setDeepSeekChecked(secret)
+    } catch (cause) {
+      if (active.current && id() && !showDeepSeekFailure(cause)) setError(deepSeekKeyMessages.unreachable)
+    } finally { locked.current = false; if (active.current) setBusy('') }
+  }
   // 一键改用当前账号：成功后留在对话框里说一句结果（一闪而过的提示容易看漏），
   // 草稿跟着新配置重来；失败由调用方弹统一的错误框。
   async function switchAccount() {
@@ -316,6 +377,11 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, strictKeyForm
       const issue = manualKeyIssue(target.secret, strictKeyFormat)
       if (issue) { setSecretError(issue); return false }
       if (target.validatedSecret !== target.secret || !detected.includes(target.model)) { setError('请先检测该密钥的可用模型，再选择模型并保存。'); return false }
+    }
+    if (target.source === 'deepseek') {
+      const issue = deepSeekSecretIssue(target.secret)
+      if (issue) { setSecretError(issue); return false }
+      if (!isDeepSeekCodexModel(target.model)) { setError('请选择默认模型。'); return false }
     }
     setError('')
     return true
@@ -375,6 +441,16 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, strictKeyForm
       else if (target.source === 'manual') {
         await api.saveManual({ provider, apiKey: target.secret, model: target.model, mode })
         markerWarning = applyManualSourceMarker(sourceStorage, native.baseUrl, provider, true)
+      }
+      else if (target.source === 'deepseek') {
+        if (!isDeepSeekCodexModel(target.model)) throw new Error('请选择默认模型。')
+        // 主进程保存前还会再问 DeepSeek 一次：没过的照那五句说，配置一点没动。
+        try { await api.saveDeepSeek({ apiKey: target.secret, model: target.model, mode }) }
+        catch (cause) { if (active.current && showDeepSeekFailure(cause)) return; throw cause }
+        // DeepSeek 开放平台不靠本机的「手动」标记认（主进程按地址认），顺手清掉，免得切回当前账号时被认成手填。
+        markerWarning = applyManualSourceMarker(sourceStorage, native.baseUrl, provider, false)
+        // 空着 = 沿用原来那把，没换密钥。
+        keyWritten = Boolean(target.secret.trim())
       }
       else if (target.keyId === CURRENT_KEY) {
         // Empty is the main-process reuse sentinel. It never reveals or
@@ -441,6 +517,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, strictKeyForm
     { value: 'account', label: '当前账号', badge: <Pill tone="accent">推荐</Pill>, description: '按用量从当前账号扣费', testId: 'tool-source-account' },
     ...(definition.sources.includes('official') ? [{ value: 'official', label: officialName, description: officialEmail ? officialPlan ? `已登录 ${officialPlan}` : '已登录' : '使用您的官方订阅', testId: 'tool-source-official' }] : []),
     { value: 'manual', label: '手动填写密钥', description: '粘贴星芒创建的密钥', testId: 'tool-manual-key' },
+    ...(offersDeepSeek ? [{ value: 'deepseek', label: 'DeepSeek 开放平台', description: '使用您在 DeepSeek 开放平台创建的密钥，费用由 DeepSeek 结算', testId: 'tool-source-deepseek' }] : []),
   ]
   const keyDescription = draft.source === 'manual'
     ? { name: '手动填写', group: '分组未确认', preview: manualKeyPreview(draft.secret) }
@@ -462,19 +539,23 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, strictKeyForm
   const detectedForDraft = modelsDetected && (draft.source !== 'manual' || draft.validatedSecret === draft.secret)
   const detecting = busy === '检测模型' || autoDetect !== null
   const modelCount = new Set(models.filter(Boolean)).size
-  const settledSource = currentSource === 'account' || currentSource === 'official' || currentSource === 'manual'
+  const settledSource = currentSource === 'account' || currentSource === 'official' || currentSource === 'manual' || currentSource === 'deepseek'
   // 没改动、来源也清楚的，底栏就是「完成」：点了只是关上，不再写一遍。工具里还没配模型、
   // 下拉框先替他填了默认的那个，也算要保存的改动，否则点「完成」默认模型就没写进去。
-  const done = !draft.dirty && settledSource && !broken && !codexNeedsRepair(native, provider)
+  // 从来源菜单点「DeepSeek 开放平台」进来、还没保存过的，卡是替他选好的，不算没改动。
+  const done = !draft.dirty && settledSource && draft.source === currentSource && !broken && !codexNeedsRepair(native, provider)
     && (draft.source === 'official' || draft.model === native.model)
   // 自动准备的密钥要先保存才查得到模型；已有密钥的检测没读成，可以照旧直接保存。
-  const needsDetect = draft.source !== 'official' && draft.source !== 'unknown' && !detectedForDraft
-    && !(detectTried && draft.source === 'account' && !usingAutomaticKey)
+  // DeepSeek 开放平台没验证过的，保存时主进程先验证（底栏照旧写「保存并检测」）。
+  const needsDetect = draft.source === 'deepseek' ? !deepSeekVerified
+    : draft.source !== 'official' && draft.source !== 'unknown' && !detectedForDraft
+      && !(detectTried && draft.source === 'account' && !usingAutomaticKey)
   const saving = busy === '保存配置' || busy === '保存并检测'
   const primaryLabel = saving ? '正在保存' : done ? '完成' : needsDetect ? '保存并检测' : '保存配置'
   function primary() {
     if (done) { onClose(); return }
-    if (draft.source === 'account' && usingAutomaticKey && needsDetect) void saveAndDetectModels()
+    if (draft.source === 'deepseek') { if (readyToSave(draft, models)) commit('merge', draft) }
+    else if (draft.source === 'account' && usingAutomaticKey && needsDetect) void saveAndDetectModels()
     else if (needsDetect) void detectThenSave()
     else if (readyToSave(draft, models)) commit('merge', draft)
   }
@@ -482,7 +563,8 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, strictKeyForm
   const errorText = typeof error === 'string' ? error : isKeyGroupRejection(error) ? null : <FailureReason error={error.message} detail={error.detail} target="config" />
   // 分组被拒时「更换可用密钥」= 换成「自动准备」：保存时替他在能用的分组里准备好。账号信息还没读到、读不到就不给按钮。
   const automaticReady = signedIn && Boolean(metadata) && !metadataLoading && !metadataError && !(draft.source === 'account' && usingAutomaticKey)
-  const saveSummary = <div data-testid="tool-save-summary">{draft.source === 'official' ? <p>来源：{officialName}</p> : <><p>密钥：{keyDescription.name}</p><p>分组：{keyDescription.group}</p><p>预览：{keyDescription.preview}</p><p>模型：{draft.model || '使用该分组默认模型'}</p></>}</div>
+  const saveSummary = <div data-testid="tool-save-summary">{draft.source === 'official' ? <p>来源：{officialName}</p>
+    : draft.source === 'deepseek' ? <><p>来源：DeepSeek 开放平台</p><p>模型：{isDeepSeekCodexModel(draft.model) ? deepSeekModelNames[draft.model] : draft.model}</p></> : <><p>密钥：{keyDescription.name}</p><p>分组：{keyDescription.group}</p><p>预览：{keyDescription.preview}</p><p>模型：{draft.model || '使用该分组默认模型'}</p></>}</div>
   const permissionText = !permission ? '' : permission.error ? permission.error
     : permission.trustLevel === 'trusted' ? 'Codex 已信任该文件夹，可直接修改其中的文件'
       : permission.trustLevel === 'untrusted' ? 'Codex 未信任该文件夹' : 'Codex 尚未对该文件夹作出选择'
@@ -504,11 +586,23 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, strictKeyForm
       ? <Button variant="primary" icon={KeyRound} loading={busy === '改用当前账号'} onClick={() => void switchAccount()} testId="tool-switch-account">{signedIn ? switchLabel : '登录后改用我的账号'}</Button>
       : <Button onClick={() => change({ source: 'account' })}>{switchLabel}</Button>}</div></>}
       {/* 来源没确认时三张卡都不选中：一键改用当前账号最省事，没登录的人还能挑「手动填写密钥」。 */}
-      <div className="xm-field"><span className="v2-field-label">用哪个账号的额度</span><RadioCards label="用哪个账号的额度" testId="tool-source" value={draft.source} options={sourceCards} onChange={(value) => {
-        if (value === 'account' || value === 'manual' || value === 'official') change({ source: value })
-      }} />{officialNote && <p data-testid="tool-source-note">{officialNote}</p>}</div>
+      <div className="xm-field"><span className="v2-field-label">用哪个账号的额度</span><RadioCards label="用哪个账号的额度" testId="tool-source" value={draft.source} options={sourceCards}
+        layout={sourceCards.length > 3 ? 'grid' : 'row'} onChange={(value) => {
+          if (value === 'account' || value === 'manual' || value === 'official' || value === 'deepseek') changeSource(value)
+        }} />{officialNote && <p data-testid="tool-source-note">{officialNote}</p>}</div>
       {draft.source === 'unknown' ? null : draft.source === 'official' ? <><div className="v2-official-summary"><BrandIcon tool={tool} /><div><strong>{officialEmail || `使用 ${officialName}`}</strong><p>{officialEmail ? [officialPlan, '不扣当前账号余额'].filter(Boolean).join('，') : `尚未登录。保存后请打开 ${definition.name}，按提示登录官方账号`}</p></div><Pill tone={officialEmail ? 'ok' : 'warn'}>{officialEmail ? '已登录' : '待登录'}</Pill></div>
-        {provider === 'codex' && officialEmail && onOfficialQuota && <div><DialogExitLink after={onOfficialQuota} testId="tool-official-quota">查看 ChatGPT 账号额度</DialogExitLink></div>}</> : <>
+        {provider === 'codex' && officialEmail && onOfficialQuota && <div><DialogExitLink after={onOfficialQuota} testId="tool-official-quota">查看 ChatGPT 账号额度</DialogExitLink></div>}</>
+      : draft.source === 'deepseek' ? <>
+        <div className="v2-config-key"><Input label="DeepSeek 密钥" password mono autoComplete="off" testId="tool-deepseek-secret" value={draft.secret} error={secretError || undefined}
+          onChange={(event) => change({ secret: event.target.value })} placeholder={reusableDeepSeekKey && native.apiKeyPreview ? native.apiKeyPreview : '请粘贴 DeepSeek 开放平台密钥（以 sk- 开头）'} />
+          <button type="button" className="v2-link-button" data-testid="tool-deepseek-keys" onClick={() => void run('前往 DeepSeek 开放平台创建密钥', async () => { await api.openDeepSeekKeys() })}>前往 DeepSeek 开放平台创建密钥</button></div>
+        <div className="xm-field v2-config-model">
+          <div className="v2-config-model-row"><Select label="默认模型" testId="tool-deepseek-model" value={draft.model} options={deepSeekModelOptions} onChange={(event) => change({ model: event.target.value })} />
+            <Button icon={RefreshCw} testId="tool-deepseek-verify" loading={busy === '验证密钥'} onClick={() => void verifyDeepSeek()}>{busy === '验证密钥' ? '正在验证' : '验证密钥'}</Button></div>
+          {deepSeekVerified && <p className="v2-ok-line" data-testid="tool-deepseek-ok"><Check size={13} aria-hidden="true" />密钥验证通过，可使用 DeepSeek-Flash 与 DeepSeek-V4-Pro</p>}
+          <p className="v2-field-note" data-testid="tool-deepseek-note">此方式不扣除当前账号余额，费用由 DeepSeek 按实际用量从您的 DeepSeek 账户扣除。</p>
+        </div>
+      </> : <>
         {draft.source === 'account' ? <div className="v2-config-key">
           <OptionPicker label="密钥" testId="tool-key-select" value={draft.keyId} options={keyOptions} disabled={!signedIn} onOpen={() => refreshKeyOptions()} onChange={(value) => change({ keyId: value })}
             aside={<span className="v2-option-picker-aside"><Button variant="ghost" size="sm" icon={RefreshCw} aria-label="刷新密钥" title="刷新密钥" testId="tool-key-refresh" loading={keysLoading || metadataLoading} onClick={() => refreshKeyOptions(true)} disabled={!signedIn} /><DialogExitLink after={onKeys}>管理密钥</DialogExitLink></span>} />
@@ -540,7 +634,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, strictKeyForm
         <div className="v2-inline-actions"><Button size="sm" icon={FolderOpen} onClick={() => void run('打开配置文件夹', async () => { await api.openConfigDirectory(tool) })}>打开配置文件夹</Button>
           {onBackups && <DialogExitButton size="sm" icon={Archive} after={onBackups}>查看配置备份</DialogExitButton>}</div>
         {draft.source !== 'unknown' && saveSummary}
-        {provider === 'codex' && <p className="v2-save-profile-note">星芒与 ChatGPT 各自保留一份配置；切换来源时，优先恢复该来源上次保存的自定义设置。</p>}
+        {provider === 'codex' && <p className="v2-save-profile-note">当前账号、ChatGPT 与 DeepSeek 开放平台各自保留独立配置；切换来源时，将优先恢复该来源上次保存的自定义设置。</p>}
         {draft.source !== 'unknown' && <div className="v2-reset-box"><div><strong>重置为初始状态</strong><small>将先备份，再按上方所选账号重新生成配置，历史会话将保留。</small></div>
           {resetAsk ? <><span className="v2-reset-warn" role="status">该工具中自行修改过的设置也将重置</span><Button size="sm" onClick={() => setResetAsk(false)}>取消</Button><Button size="sm" variant="danger" testId="tool-save-reset-confirm" onClick={() => commit('reset', draft)}>确认重置</Button></>
             : <Button size="sm" variant="ghost" testId="tool-save-reset" onClick={requestReset}>重置</Button>}</div>}

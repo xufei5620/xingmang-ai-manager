@@ -8656,6 +8656,7 @@ test('the which-account menus on the CLI and Claude Desktop cards keep every wor
         sourceChoice(tool, 'account', '当前账号', '按用量从当前账号扣费', true),
         sourceChoice(tool, 'official', 'ChatGPT 账号', '使用您的官方订阅登录', false),
         sourceChoice(tool, 'manual', '手动填写密钥', '粘贴在星芒创建的密钥', false),
+        sourceChoice(tool, 'deepseek', 'DeepSeek 开放平台', '使用您的 DeepSeek 密钥', false),
         codexSharedNote,
       ]))
     }
@@ -8682,6 +8683,7 @@ test('the which-account menus on the CLI and Claude Desktop cards keep every wor
         sourceChoice('codex', 'account', '当前账号', '按用量从当前账号扣费', false),
         sourceChoice('codex', 'official', 'ChatGPT 账号', officialDescription, true),
         sourceChoice('codex', 'manual', '手动填写密钥', '粘贴在星芒创建的密钥', false),
+        sourceChoice('codex', 'deepseek', 'DeepSeek 开放平台', '使用您的 DeepSeek 密钥', false),
         codexSharedNote,
       ]))
       await clean(page)
@@ -9954,6 +9956,154 @@ test('configuration keeps the current local key by default and saves through the
     assert.equal(actions.some((entry) => ['configureManagedCliKeys', 'saveConfigWithAccountKey', 'revealApiKey', 'listAccountKeyModels'].includes(entry.method)), false)
     assert.deepEqual(actions.find((entry) => entry.method === 'listConfiguredModels').args, ['codex'])
     assert.equal(await page.evaluate(() => localStorage.getItem(`xingmang-v2:provider-source:v1:${encodeURIComponent('https://xm.solov.cc')}:codex`)), null)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// Codex 第四种来源「DeepSeek 开放平台」（2026-12-01 yoyo 回「DS正式文案确认」）：四张卡两行两列；密钥先在本机按格式拦，
+// 再由主进程替客户问 DeepSeek；保存发的是带 source 的那一种，首页来源牌跟着换。
+test('Codex switches to the DeepSeek platform with the customer key once the host has verified it', async () => {
+  const page = await open('allInstalled=1')
+  try {
+    await openToolConfiguration(page)
+    const dialog = page.getByTestId('config-dialog')
+    assert.match(await page.getByTestId('tool-source').getAttribute('class'), /\bis-grid\b/)
+    assert.match(await page.getByTestId('tool-source-deepseek').innerText(), /^DeepSeek 开放平台\s+使用您在 DeepSeek 开放平台创建的密钥，费用由 DeepSeek 结算$/)
+    await page.getByTestId('tool-source-deepseek').click()
+    assert.equal(await page.getByTestId('tool-source-deepseek').getAttribute('aria-checked'), 'true')
+    const secret = page.getByTestId('tool-deepseek-secret')
+    assert.equal(await secret.getAttribute('placeholder'), '请粘贴 DeepSeek 开放平台密钥（以 sk- 开头）')
+    assert.equal(await secret.getAttribute('type'), 'password')
+    assert.equal((await page.getByTestId('tool-deepseek-keys').innerText()).trim(), '前往 DeepSeek 开放平台创建密钥')
+    const model = page.getByTestId('tool-deepseek-model')
+    assert.equal(await model.inputValue(), 'deepseek-flash')
+    assert.deepEqual(await model.locator('option').evaluateAll((options) => options.map((option) => [option.value, option.textContent])),
+      [['deepseek-flash', 'DeepSeek-Flash（推荐，支持图片识别）'], ['deepseek-v4-pro', 'DeepSeek-V4-Pro']])
+    assert.equal((await page.getByTestId('tool-deepseek-note').innerText()).trim(), '此方式不扣除当前账号余额，费用由 DeepSeek 按实际用量从您的 DeepSeek 账户扣除。')
+    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '保存并检测')
+
+    // 没填、格式不对：本机就拦下，不去问 DeepSeek。
+    await page.getByTestId('tool-save-config').click()
+    await dialog.getByText('请输入 DeepSeek 密钥', { exact: true }).waitFor()
+    await secret.fill('sk-short')
+    await page.getByTestId('tool-deepseek-verify').click()
+    await dialog.getByText('DeepSeek 密钥格式不正确，请复制完整的密钥', { exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => ['checkCodexDeepSeekKey', 'saveConfig'].includes(entry.method))), false)
+
+    const key = 'sk-fixturedeepseek0123456789abcdef'
+    await secret.fill(`  ${key}​ `)
+    await page.getByTestId('tool-deepseek-verify').click()
+    await expect(page.getByTestId('tool-deepseek-ok')).toHaveText('密钥验证通过，可使用 DeepSeek-Flash 与 DeepSeek-V4-Pro')
+    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '保存配置')
+    // 改了密钥就不算验证过。
+    await secret.fill(`${key}x`)
+    assert.equal(await page.getByTestId('tool-deepseek-ok').count(), 0)
+    await secret.fill(key)
+    await page.getByTestId('tool-deepseek-verify').click()
+    await page.getByTestId('tool-deepseek-ok').waitFor()
+    await model.selectOption('deepseek-v4-pro')
+    await page.getByTestId('tool-deepseek-ok').waitFor()
+
+    await page.getByTestId('tool-deepseek-keys').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'openExternal'))
+    assert.equal(await dialog.isVisible(), true)
+
+    await openConfigAdvanced(page)
+    assert.match(await page.getByTestId('tool-save-summary').innerText(), /^来源：DeepSeek 开放平台\s+模型：DeepSeek-V4-Pro$/)
+    await dialog.getByText('当前账号、ChatGPT 与 DeepSeek 开放平台各自保留独立配置；切换来源时，将优先恢复该来源上次保存的自定义设置。', { exact: true }).waitFor()
+    assert.doesNotMatch(await dialog.innerText(), /星芒与 ChatGPT/)
+
+    await page.getByTestId('tool-save-config').click()
+    await waitForSavedConfiguration(page)
+    const calls = await page.evaluate(() => window.v2Test.calls)
+    assert.deepEqual(calls.filter((entry) => entry.method === 'checkCodexDeepSeekKey').map((entry) => entry.args), [[`  ${key}​ `], [key]])
+    assert.deepEqual(calls.filter((entry) => entry.method === 'openExternal').map((entry) => entry.args), [['https://platform.deepseek.com/api_keys']])
+    assert.deepEqual(calls.filter((entry) => entry.method === 'saveConfig').map((entry) => entry.args[0]), [
+      { provider: 'codex', source: 'deepseek', apiKey: key, model: 'deepseek-v4-pro', mode: 'merge' },
+    ])
+    assert.equal(calls.some((entry) => ['configureManagedCliKeys', 'saveConfigWithAccountKey', 'revealApiKey', 'listModels'].includes(entry.method)), false)
+    for (const tool of ['codex', 'codexDesktop']) await expect(page.getByTestId(`tool-${tool}-source`)).toHaveText('DeepSeek 开放平台')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('a DeepSeek key the host turns down says why where it belongs and saves nothing', async () => {
+  const page = await open('allInstalled=1')
+  try {
+    await openToolConfiguration(page)
+    const dialog = page.getByTestId('config-dialog')
+    await page.getByTestId('tool-source-deepseek').click()
+    await page.getByTestId('tool-deepseek-secret').fill('sk-fixturedeepseek0123456789abcdef')
+    // 经 IPC 过桥后带着通道前缀，认的是主进程那几句原话。
+    await page.evaluate(() => {
+      window.v2Test.fail = 'checkCodexDeepSeekKey'
+      window.v2Test.failMessage = "Error invoking remote method 'config:check-deepseek-key': DeepSeekKeyCheckError: DeepSeek 密钥无效，请前往 DeepSeek 开放平台核对后重新输入"
+    })
+    await page.getByTestId('tool-deepseek-verify').click()
+    await page.getByTestId('tool-deepseek-secret').evaluate((input) => input.getAttribute('aria-invalid')).then((value) => assert.equal(value, 'true'))
+    await dialog.getByText('DeepSeek 密钥无效，请前往 DeepSeek 开放平台核对后重新输入', { exact: true }).waitFor()
+    assert.equal(await page.getByTestId('tool-deepseek-ok').count(), 0)
+    // 余额不足、连不上不是密钥本身的问题，放在底下的红框里；保存时主进程再问一次没过，配置不动、窗口不关。
+    await page.evaluate(() => {
+      window.v2Test.fail = 'saveConfig'
+      window.v2Test.failMessage = "Error invoking remote method 'config:save': DeepSeekKeyCheckError: DeepSeek 账户余额不足，请前往 DeepSeek 开放平台充值"
+    })
+    await page.getByTestId('tool-save-config').click()
+    await expect(dialog.getByRole('alert').filter({ hasText: 'DeepSeek 账户余额不足' })).toHaveText('DeepSeek 账户余额不足，请前往 DeepSeek 开放平台充值')
+    assert.equal(await dialog.isVisible(), true)
+    await expect(page.getByTestId('tool-codex-source')).toHaveText('当前账号')
+    await page.evaluate(() => { window.v2Test.fail = '' })
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 首页来源菜单里那一项：没在用的点了打开配置框、替他选好那张卡（还没保存过，底栏不是「完成」）；已经在用的，
+// 来源牌写 DeepSeek 开放平台，密钥那一格空着就沿用原来那把，「…」里能一键改回当前账号。
+test('the DeepSeek platform item on the home menu opens the configuration on that card and keeps the key in use', async () => {
+  let page = await open('allInstalled=1')
+  try {
+    await page.getByTestId('tool-codex-source').click()
+    await page.getByTestId('tool-codex-source-deepseek').click()
+    await page.getByTestId('config-dialog').waitFor()
+    assert.equal(await page.getByTestId('tool-source-deepseek').getAttribute('aria-checked'), 'true')
+    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '保存并检测')
+    await page.getByTestId('config-dialog').getByRole('button', { name: '取消', exact: true }).click()
+    await page.getByTestId('config-dialog').waitFor({ state: 'hidden' })
+    // Claude Code 没有这一项。
+    await page.getByTestId('tool-claude-source').click()
+    await page.getByTestId('tool-claude-source-manual').waitFor()
+    assert.equal(await page.getByTestId('tool-claude-source-deepseek').count(), 0)
+    await page.keyboard.press('Escape')
+    await clean(page)
+  } finally { await page.close() }
+
+  page = await open('allInstalled=1&codexDeepSeek=1')
+  try {
+    await expect(page.getByTestId('tool-codex-source')).toHaveText('DeepSeek 开放平台')
+    // 不是「别家的密钥」：不挂「无法打开」「其他来源配置」，照常能打开。
+    for (const badge of ['无法打开', '其他来源配置']) assert.equal(await page.getByTestId('tool-row-codex').getByText(badge, { exact: true }).count(), 0)
+    await expect(page.getByTestId('tool-codex-primary')).toHaveText('打开')
+    await openToolConfiguration(page)
+    assert.equal(await page.getByTestId('tool-source-deepseek').getAttribute('aria-checked'), 'true')
+    assert.equal(await page.getByTestId('tool-deepseek-secret').getAttribute('placeholder'), 'sk-de••••cdef')
+    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '完成')
+    // 不填密钥也能验证、换型号保存：空着交给主进程沿用 Codex 里那把，明文不回界面。
+    await page.getByTestId('tool-deepseek-verify').click()
+    await page.getByTestId('tool-deepseek-ok').waitFor()
+    await page.getByTestId('tool-deepseek-model').selectOption('deepseek-v4-pro')
+    await page.getByTestId('tool-save-config').click()
+    await waitForSavedConfiguration(page)
+    const calls = await page.evaluate(() => window.v2Test.calls)
+    assert.deepEqual(calls.filter((entry) => entry.method === 'checkCodexDeepSeekKey').map((entry) => entry.args), [['']])
+    assert.deepEqual(calls.filter((entry) => entry.method === 'saveConfig').map((entry) => entry.args[0]), [
+      { provider: 'codex', source: 'deepseek', apiKey: '', model: 'deepseek-v4-pro', mode: 'merge' },
+    ])
+    assert.equal(calls.some((entry) => entry.method === 'revealApiKey'), false)
+    // 「…」里一键改回当前账号，来源牌跟着换回。
+    await page.getByTestId('tool-row-codex').getByRole('button', { name: '更多操作' }).click()
+    await page.getByTestId('tool-codex-switch-account').click()
+    await expect(page.getByTestId('tool-codex-source')).toHaveText('当前账号')
+    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'switchAccountSource').map((entry) => entry.args)), [['codex', 'account']])
     await clean(page)
   } finally { await page.close() }
 })

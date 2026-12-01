@@ -137,6 +137,12 @@ function providerOutcome(provider: ProviderId, inspection: NativeConfigInspectio
     return { state: 'pass', summary: '已连接当前账号', details }
   }
   if (!inspection.exists) return { state: 'warn', summary: '尚无连接设置', details }
+  // Codex 选了「DeepSeek 开放平台」（客户自带的 DeepSeek 密钥）：是客户自己选的来源，不算毛病。摘要就用来源牌那几个字，
+  // 不另起一句；能不能用由配置框的「验证密钥」问 DeepSeek，这里不联网。
+  if (provider === 'codex' && inspection.codexDeepSeek === true && inspection.hasApiKey) {
+    details.source = 'deepseek'
+    return { state: 'pass', summary: 'DeepSeek 开放平台', details }
+  }
   if (!inspection.hasApiKey) return { state: 'fail', summary: '连接设置中没有密钥', details }
   return { state: 'fail', summary: '连接地址不属于当前账号', details }
 }

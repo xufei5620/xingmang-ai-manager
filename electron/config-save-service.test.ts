@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
 import { providerBaseUrls, type ProviderId } from './catalog'
 import { resolveGrokWindowsShell } from './cli-hooks'
-import { inspectProviderConfig, providerConfigPaths, saveProviderConfig, type NativeConfigInspection } from './config-files'
+import { codexConfigSnapshotPaths, inspectProviderConfig, providerConfigPaths, saveCodexDeepSeekConfig, saveProviderConfig, type NativeConfigInspection } from './config-files'
 import { createConfigSaveService, grokShellEnvironment, recoverBrokenConfigOwnership } from './config-save-service'
 import { resolveEditorSettingsLocations } from './editor-claude-login-prompt'
 import type { SystemServiceOptions, ToolStatus } from './system-service'
@@ -115,6 +115,95 @@ describe('config save service', () => {
     expect(service.guardCodexModelCatalogAtStartup()).toBe(first)
     await first
     expect(dependencies.inspectCliTool).not.toHaveBeenCalled()
+  })
+})
+
+// Codex「DeepSeek 开放平台」来源：先问 DeepSeek 再写，来源记成「手动」（自动写入只认当前账号的配置）。
+// DeepSeek 一律是假的 fetch，不发真请求。
+describe('the DeepSeek platform source for Codex', () => {
+  const key = 'sk-deepseekfixture0123456789abcdef'
+  const modelList = { object: 'list', data: [{ id: 'deepseek-flash' }, { id: 'deepseek-v4-pro' }] }
+
+  function deepSeekService(deepSeekFetch: typeof fetch) {
+    const log = vi.fn()
+    const created = createService({ deepSeekFetch, runtimeLog: { log } as never })
+    const roots = { userHome: created.userHome, codexHome: path.join(created.root, 'codex') }
+    saveProviderConfig('codex', 'sk-relay', 'gpt-fixture', 'reset', roots, {}, providerBaseUrls)
+    return { ...created, roots, log }
+  }
+
+  it('asks DeepSeek before writing, marks the config as entered by hand and keeps the key out of the log', async () => {
+    const deepSeekFetch = vi.fn<typeof fetch>(async () => Response.json(modelList))
+    const { store, roots, log, dependencies, service } = deepSeekService(deepSeekFetch)
+    await store.setOfficialProvider('codex', true)
+
+    await service.saveCodexDeepSeek!({ provider: 'codex', source: 'deepseek', apiKey: ` ${key}\u200b`, model: 'deepseek-v4-pro', mode: 'merge' }, false)
+
+    expect(deepSeekFetch).toHaveBeenCalledTimes(1)
+    expect(deepSeekFetch.mock.calls[0][0]).toBe('https://api.deepseek.com/models')
+    expect((deepSeekFetch.mock.calls[0][1]?.headers as Record<string, string>).Authorization).toBe(`Bearer ${key}`)
+    expect(inspectProviderConfig('codex', roots, providerBaseUrls)).toMatchObject({ codexDeepSeek: true, hasApiKey: true, matchesRelay: false, model: 'deepseek-v4-pro' })
+    expect(service.buildConfigSummary(false).providers.codex.configurationOwnership).toBe('manual')
+    expect(store.read().officialProviders ?? []).not.toContain('codex')
+    expect(dependencies.applyXingmangAiSkillForCodexAccount).toHaveBeenCalledWith(false)
+    expect(log).toHaveBeenCalledWith('info', 'config', 'deepseek.key-checked', expect.any(String), expect.objectContaining({ purpose: 'save' }))
+    expect(JSON.stringify(log.mock.calls)).not.toContain(key)
+  })
+
+  it('writes nothing when DeepSeek turns the key down or cannot be reached', async () => {
+    for (const [answer, message] of [
+      [() => new Response('{"error":"bad"}', { status: 401 }), 'DeepSeek 密钥无效，请前往 DeepSeek 开放平台核对后重新输入'],
+      [() => new Response('{"error":"pay"}', { status: 402 }), 'DeepSeek 账户余额不足，请前往 DeepSeek 开放平台充值'],
+      [() => { throw new TypeError('fetch failed') }, '无法连接 DeepSeek 服务，请检查网络连接后重试'],
+    ] as const) {
+      const deepSeekFetch = vi.fn<typeof fetch>(async () => answer())
+      const { roots, log, service } = deepSeekService(deepSeekFetch)
+      const before = providerConfigPaths('codex', roots).map((file) => fs.readFileSync(file, 'utf8'))
+      await expect(service.saveCodexDeepSeek!({ provider: 'codex', source: 'deepseek', apiKey: key, model: 'deepseek-flash', mode: 'merge' }, false)).rejects.toThrow(message)
+      expect(providerConfigPaths('codex', roots).map((file) => fs.readFileSync(file, 'utf8'))).toEqual(before)
+      expect(service.buildConfigSummary(false).providers.codex.configurationOwnership).not.toBe('manual')
+      expect(log).toHaveBeenCalledWith('warn', 'config', 'deepseek.key-check-failed', expect.any(String), expect.objectContaining({ purpose: 'save' }))
+      expect(JSON.stringify(log.mock.calls)).not.toContain(key)
+    }
+  })
+
+  it('uses the key already in Codex for an empty box only while Codex is on the DeepSeek platform', async () => {
+    const deepSeekFetch = vi.fn<typeof fetch>(async () => Response.json(modelList))
+    const { roots, service } = deepSeekService(deepSeekFetch)
+
+    await expect(service.checkCodexDeepSeekKey!('  ')).rejects.toThrow('请输入 DeepSeek 密钥')
+    await expect(service.checkCodexDeepSeekKey!('sk-short')).rejects.toThrow('DeepSeek 密钥格式不正确，请复制完整的密钥')
+    expect(deepSeekFetch).not.toHaveBeenCalled()
+
+    await service.saveCodexDeepSeek!({ provider: 'codex', source: 'deepseek', apiKey: key, model: 'deepseek-flash', mode: 'merge' }, false)
+    await expect(service.checkCodexDeepSeekKey!('')).resolves.toEqual({ models: ['deepseek-flash', 'deepseek-v4-pro'] })
+    await service.saveCodexDeepSeek!({ provider: 'codex', source: 'deepseek', apiKey: '', model: 'deepseek-v4-pro', mode: 'merge' }, false)
+    expect(deepSeekFetch.mock.calls.map((call) => (call[1]?.headers as Record<string, string>).Authorization)).toEqual([`Bearer ${key}`, `Bearer ${key}`, `Bearer ${key}`])
+    expect(inspectProviderConfig('codex', roots, providerBaseUrls)).toMatchObject({ codexDeepSeek: true, model: 'deepseek-v4-pro' })
+  })
+
+  it('takes back the DeepSeek catalog line at startup when its file is gone, so Codex still opens', async () => {
+    const log = vi.fn()
+    const { root, userHome, service } = createService({ bundledCodexModelCatalogPath: path.join(os.tmpdir(), 'bundled-models.json'), runtimeLog: { log } as never })
+    const roots = { userHome, codexHome: path.join(root, 'codex') }
+    saveCodexDeepSeekConfig(key, 'deepseek-flash', 'merge', roots, {}, providerBaseUrls, undefined, '{"models":[]}\n')
+    fs.rmSync(path.join(roots.codexHome, 'xingmang-deepseek-models.json'))
+
+    await service.guardCodexModelCatalogAtStartup()
+
+    const config = fs.readFileSync(codexConfigSnapshotPaths(roots).active, 'utf8')
+    expect(config).not.toContain('model_catalog_json')
+    expect(config).toContain('model_provider = "deepseek"')
+    expect(log).toHaveBeenCalledWith('info', 'config', 'codex-model-catalog.taken-back', expect.any(String), expect.objectContaining({ trigger: 'startup', reason: 'missing' }))
+  })
+
+  it('only checks the key in the onboarding preview and writes nothing', async () => {
+    const deepSeekFetch = vi.fn<typeof fetch>(async () => Response.json(modelList))
+    const { roots, service } = deepSeekService(deepSeekFetch)
+    const before = providerConfigPaths('codex', roots).map((file) => fs.readFileSync(file, 'utf8'))
+    await expect(service.saveCodexDeepSeek!({ provider: 'codex', source: 'deepseek', apiKey: key, model: 'deepseek-flash', mode: 'merge' }, true)).resolves.toEqual({ backups: [], files: [] })
+    expect(deepSeekFetch).toHaveBeenCalledTimes(1)
+    expect(providerConfigPaths('codex', roots).map((file) => fs.readFileSync(file, 'utf8'))).toEqual(before)
   })
 })
 

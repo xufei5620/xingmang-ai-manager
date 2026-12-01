@@ -71,6 +71,16 @@ CLI 和桌面端使用同一个有效 Codex 配置目录。正式版优先使用
 
 随包名单要跟着上游换：抬 Codex 推荐版本时（每周巡检），把同一个 tag 的 `models.json` 整份拷过来，换掉 `bundledCodexModelCatalogSource` 里的 tag 与 sha256，步骤见 `bundled-catalog/codex-models/README.md`；上游只出了加型号的补丁版时也可以单独换（2026-11-18 为 GPT-6.2 换到 `rust-v0.169.1`）。中转开了随包名单里还没有的新 GPT 型号，在下一版带上新名单之前，借同系列的资料进菜单（见上）；认不出系列的照旧看不到。DeepSeek 那份跟 DeepSeek 文档走，怎么换见 `bundled-catalog/deepseek-codex-models/README.md`。
 
+## DeepSeek 开放平台：客户自带 DeepSeek 密钥
+
+2026-12-01 起 Codex 有第四个来源「DeepSeek 开放平台」：客户在 DeepSeek 开放平台自己买的密钥，费用由 DeepSeek 结算，不扣当前账号余额。只有 Codex 命令行和 Codex 桌面端有（两者共用同一份配置）。入口是 Codex 配置框的第四张来源卡，或首页来源菜单「手动填写密钥」下的「DeepSeek 开放平台」（打开配置框并预选这张卡）。界面字以 yoyo 12-01 回「DS正式文案确认」的那版为准，常量在 `electron/deepseek-platform.ts`（`deepSeekKeyMessages`），改一个字都要回去问。
+
+- **验证密钥**：新通道 `config:check-deepseek-key`（入参是密钥明文，照 AGENTS.md I3 登记，成功不记日志）。主进程只问 `GET https://api.deepseek.com/models`（`electron/deepseek-key-check.ts`）：10 秒超时、响应体 256 KB 上限、不跟重定向、回来的地址必须还是这一个，密钥只放在 `Authorization` 头里。401、403 叫「密钥无效」，402 叫「余额不足」，其余（含超时、断网、重定向、读不懂的回答）一律「无法连接」；错误里只留状态码和网络错误的类别，不带对方原话。名单里两个型号一个都没有也算通过（DeepSeek 改了型号名不该把能用的密钥挡在外面）。
+- **保存**：`config:save` 带 `source: 'deepseek'`。主进程写之前再验一次密钥，不信界面那次。密钥框留空只在现在就是 DeepSeek 来源时复用 `auth.json` 里那把，别的来源下留空拒绝（当前账号的密钥不会被当成 DeepSeek 密钥发出去）。
+- **写什么**：`config.toml` 照 DeepSeek「接入 Codex」文档接一张自定义连接表（默认叫 `deepseek`，被客户自己带凭据的表占着时往后加 `-2`、`-3`）：`base_url = "https://api.deepseek.com"`、`wire_api = "responses"`、`requires_openai_auth = true`、`supports_websockets = false`；`model` / `review_model` 是选的型号（`deepseek-flash` 或 `deepseek-v4-pro`）。密钥不按 DeepSeek 一键脚本写进 `config.toml`，跟当前账号一样写进 `auth.json` 的 `OPENAI_API_KEY`，两阶段提交（I9）。推理档位只认 `low` / `high` / `max`，从别的来源换过来时档位不在里面（模板的 `xhigh` 这类）换成 `high`；没存过当前账号那份、从 DeepSeek 切回时 `max` 换回 `xhigh`。随包的 DeepSeek 型号资料写成 `xingmang-deepseek-models.json`、顶层 `model_catalog_json` 指向它，跟当前账号那份 `xingmang-models.json` 分开放；版本门槛和链接检查同上一节。开机、装完、打开前那几次本机检查也看这份：文件丢了、读不进，或读它的命令行 / 桌面端太旧，只收回 `config.toml` 和 DeepSeek 快照里指向它的那一行，当前账号那份快照不碰（`takeBackCodexModelCatalog`）。
+- **来源快照**：同切 ChatGPT 账号那套。离开哪个来源就把那份 `config.toml` 存成它的快照，回到那个来源时先拿快照：离开 DeepSeek 存 `xingmang-config-deepseek.toml`，离开当前账号存 `xingmang-config-relay.toml`，离开 ChatGPT 存 `xingmang-config-chatgpt.toml`，切走前的 ChatGPT 登录照旧存进 `xingmang-auth-chatgpt.json`。DeepSeek 的密钥不另存：`xingmang-auth-apikey.json` 不收它，切回 DeepSeek 要重新填。离开 DeepSeek 时本软件写的那张 DeepSeek 表和 DeepSeek 名单那一行一起拿掉（不然 `auth.json` 换成当前账号的密钥后，接着开 DeepSeek 下的旧对话会把当前账号的密钥发去 DeepSeek）；换到 DeepSeek 时也拿掉切官方账号留下的那张走 OpenAI 的同名表，理由相同、方向相反。客户照 DeepSeek 一键脚本写的、密钥写在表里的那张一个字不动。
+- **认出来源**：`classifyCodexConfigProfile` 按当前连接表的地址认（`isDeepSeekPlatformBaseUrl`：只认 `https://api.deepseek.com`，可带 `/` 或 `/v1`，别的端口、用户名、查询串都不算），检查结果带 `codexDeepSeek`，首页按「DeepSeek 开放平台」显示。来源记作「手动填写」：登录、换账号、线路跟随、开机补设置、换掉下线型号这些自动写入一律跳过它；首页「…」菜单的「改用 当前账号」照常能切回去。诊断里 Codex 接着 DeepSeek 开放平台算正常，别的工具指向 DeepSeek 照旧报不是当前账号。
+
 ## 重置范围
 
 重置仍使用面板选定的账号来源、密钥和模型，重建该来源的配置。它不是清空账号、密钥、聊天记录或整个用户目录。
@@ -78,6 +88,7 @@ CLI 和桌面端使用同一个有效 Codex 配置目录。正式版优先使用
 | 来源/工具 | 初始配置 |
 | --- | --- |
 | 星芒 Codex | 使用项目现有初始模板：选定模型及 provider、`xhigh` 推理、`on-request` 审批、`workspace-write` 沙箱、网络开启及 `features.goals` 等；不预设上下文窗口和自动压缩阈值；覆盖当前配置和星芒配置快照。 |
+| DeepSeek 开放平台 Codex | 选定 DeepSeek 型号、`high` 推理、`on-request` 审批、`workspace-write` 沙箱，连接表指向 DeepSeek 开放平台，密钥写进 `auth.json`；同步替换 DeepSeek 配置快照，保留当前账号和 ChatGPT 的快照与官方登录凭据。 |
 | ChatGPT Codex | `approval_policy = "on-request"`、`sandbox_mode = "workspace-write"`，模型由官方客户端默认值决定。同步替换官方配置快照，避免以后切换把旧设置恢复回来；保留星芒快照和官方登录凭据。保存后仍会同步星芒AI技能禁用项。 |
 | 星芒 Claude / Gemini / Grok | 使用各工具既有星芒初始模板，写入选定 Key、模型和中转地址。 |
 | 官方 Claude / Gemini | Claude 重建最小 `settings.json`；Gemini 重建 OAuth 登录方式并清空原配置 `.env`。官方登录凭据独立保留。Grok 不提供官方账号来源。 |
@@ -102,7 +113,7 @@ CLI 和桌面端使用同一个有效 Codex 配置目录。正式版优先使用
 
 ## 一次性上下文配置迁移
 
-包含本次修复的版本首次启动时，在恢复账号和显示主界面前，检查有效 Codex 目录下的 `config.toml` 和两份账号来源配置快照，删除根级、且值仍是旧模板所写的 `model_context_window = 1000000`、`model_auto_compact_token_limit = 900000`。用户自己设成其他值的保留（#834 F04），其余配置值保留，不修改认证文件；有改动的文件沿用备份和事务回滚机制，避免账号切换后恢复旧限制。
+包含本次修复的版本首次启动时，在恢复账号和显示主界面前，检查有效 Codex 目录下的 `config.toml` 和各份账号来源配置快照，删除根级、且值仍是旧模板所写的 `model_context_window = 1000000`、`model_auto_compact_token_limit = 900000`。用户自己设成其他值的保留（#834 F04），其余配置值保留，不修改认证文件；有改动的文件沿用备份和事务回滚机制，避免账号切换后恢复旧限制。
 
 检查成功（包括文件不存在或没有这两个字段）后，在工具箱用户数据目录的 `migrations/` 中按 Codex 目录记录固定迁移标记。以后启动和版本升级不再检查该目录；用户随后自行添加的字段会保留。读取、解析或写入失败会记录日志，不阻止启动，也不标记完成，下次启动重试。自定义 `CODEX_HOME` 与开发环境隔离目录分别记录。
 
