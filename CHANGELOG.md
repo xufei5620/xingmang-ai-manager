@@ -1122,6 +1122,20 @@
 - 重试完仍没下来时写一条运行日志 `image.download.failed`（对话页记在 `chat`，画布记在 `canvas`）：试了几次、链接的域名、
   底层网络错误码、中转用量记录的请求编号和失败原因（`ai-image-service.ts` 的 `buildImageDownloadFailureLog`）。
   不记完整链接（里面带签名），原因里万一带了链接也换成占位。以前画布这条路失败时只留界面上那句话，查不出是 404 还是连不上。
+- 出图扣过费、照链接重试完仍没下下来时，创作页和画布给「重新下载」按钮（yoyo 12-01 回「重下按钮改」，#2201 留下的那一半）：
+  按钮旁写「图片仍可重新下载，不会再次产生扣费」，点了照原链接再下一次，不重新生成。两个出图服务（对话 `imageService`、画布
+  `canvasImageService`）把没下下来的链接按请求编号记在主进程内存里（`ai-image-service.ts` 的 `holdDownload`：24 小时、最多 32 条、
+  按账号和项目核对，明文链接不出主进程、不落盘、不进日志），一批几张时已下好的那几张一起记着，补全后整批交回；手动重下时 404、410
+  当链接失效。新通道两条：主窗口 `chat:retry-image-download`（入参只有请求编号）、画布 `canvas-host:retry-image-download`（入参只有
+  `runId`、`nodeId`，字段白名单在 `canvas-request-parser.ts`，链接、请求编号、项目都由主进程自己找）。画布那条交回结构化结果
+  `CanvasImageDownloadRetryResult`（`recovered` / `busy` / `failed` 带 `retryable`），内核不认字；下载期间换了账号回「登录账号已变化，
+  无法重新下载该图片」并拿掉按钮。补回来的图写进原运行记录（`canvas-run-download-recovery.ts`：那次尝试改成功、节点和整次运行的结果
+  重算、补一条 `node-state` 事件，被它连累跳过的下游照旧跳过），写的时候跟实扣核对走同一个 `CanvasRunStore.updateRun`（读和写在同一轮队列里，
+  谁也不盖掉谁的），图同时存进出图缓存。`listRuns` / `getRun` 交给画布的副本上给还能补的失败节点标 `recoverableDownload: true`，
+  存着的记录不带。创作页的红字、按钮、说明在 `features/chat/ChatPage.tsx` 的 `ErrorLine`，状态在 `useChatController` 的 `imageDownloads`
+  （换账号、重读历史作废），渲染层按 `ai-image-download-messages.ts` 的原文认是哪种失败。画布那半在 xingmang-canvas 内核里做完再同步进来
+  （`runtime/download-recovery.ts`、节点「生成失败」框）。用例：`ai-image-service`、`canvas-run-download-recovery`、`canvas-run-service`、
+  `canvas-run-store`、`canvas-run-charges`、`canvas-request-parser`、`canvas-window`、`ipc` 的单测，创作页 `state.test.ts` 和浏览器回归。
 - 构建依赖审计里 picomatch（GHSA-fc5q-39xc-vjpf）的临时放行删掉（原定北京 12-15 到期）。GitHub 11-18 撤回了这条公告，
   picomatch 维护者在 micromatch/picomatch#235 说不收不可信的 glob 规则就不是漏洞，npm audit 从此不再报它；
   picomatch 没发新版，树里还是 4.0.5，依赖不动。放行表现在是空的，npm audit 报出任何一条公告都会让审计变红。

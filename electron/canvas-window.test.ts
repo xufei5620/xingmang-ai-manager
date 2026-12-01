@@ -2742,6 +2742,24 @@ describe('createCanvasWindowController', () => {
     expect(recoverImageDownload).toHaveBeenCalledTimes(1)
   })
 
+  it('says the account changed and offers no second try when the account switches during the download', async () => {
+    let activeUserId = 7
+    const recoverImageDownload = vi.fn(async () => {
+      activeUserId = 8
+      return { outcome: 'recovered' as const }
+    })
+    const controller = createCanvasWindowController(controllerOptions({
+      accountService: { getSessionState: vi.fn(() => ({ authenticated: true, account: { userId: activeUserId } })) } as never,
+      canvasRuns: { ...controllerOptions().canvasRuns, recoverImageDownload } as never,
+    }))
+    await controller.open()
+
+    await expect(electronMocks.handlers.get(canvasHostRetryImageDownloadChannel)!(trustedEvent(), { runId: 'run-1', nodeId: 'node-1' })).resolves.toEqual({
+      outcome: 'failed', message: '登录账号已变化，无法重新下载该图片', retryable: false,
+    })
+    expect(recoverImageDownload).toHaveBeenCalledWith(expect.objectContaining({ userId: 7 }))
+  })
+
   it('does not return a resumed video asset after the active account changes', async () => {
     let activeUserId = 7
     let release!: (value: unknown) => void
