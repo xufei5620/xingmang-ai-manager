@@ -375,10 +375,10 @@ describe('xingmang-ai-skill', () => {
   })
 
   it('adds the helper scripts to a skill an earlier version installed without them', async () => {
-    // 0.2.24 shipped no image-preview.mjs, and nothing before 0.2.25 shipped the two files that make
-    // reference pictures smaller. The scripts load them when they need them, so an upgrade has to bring
-    // them along and leave everything else alone.
-    const helpers = ['image-preview.mjs', 'jpeg-decode.mjs', 'reference-images.mjs']
+    // 0.2.24 shipped no image-preview.mjs, and nothing before 0.2.25 shipped the file that checks
+    // reference pictures before the upload. The scripts load them when they need them, so an upgrade
+    // has to bring them along and leave everything else alone.
+    const helpers = ['image-preview.mjs', 'reference-images.mjs']
     const userHome = await temporaryHome()
     await installXingmangAiSkillFiles(bundledRoot, userHome)
     const directory = resolveXingmangAiSkillDirectories(userHome)[0]

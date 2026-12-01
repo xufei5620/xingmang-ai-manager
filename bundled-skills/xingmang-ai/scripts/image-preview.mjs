@@ -10,7 +10,7 @@
 
 import { Buffer } from 'node:buffer'
 import { promisify } from 'node:util'
-import { createInflate, deflate, inflate } from 'node:zlib'
+import { deflate, inflate } from 'node:zlib'
 
 const inflateAsync = promisify(inflate)
 const deflateAsync = promisify(deflate)
@@ -19,8 +19,6 @@ const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0
 // 上游最大出 4096x4096（1,677 万像素）。再大的不解：解出来的原始数据按 4 字节一个像素算要上百 MB。
 const MAX_SOURCE_PIXELS = 25_000_000
 const MAX_SOURCE_SIDE = 16_384
-// 一行一行解的那条路不整张放进内存，边长只按格式本身的上限拦一道，像素总数由调用方定。
-const MAX_ROW_SOURCE_SIDE = 65_535
 export const PREVIEW_MAX_SIDE = 1024
 export const PREVIEW_MAX_BYTES = 300 * 1024
 // 不透明的图压成 JPEG：先在最长边 1024 上把质量一档档往下降，还放不下再缩小边长。
@@ -167,11 +165,32 @@ function createAccumulator(sourceWidth, sourceHeight, maxSide) {
 }
 
 /**
- * 把一行已经还原的 PNG 数据换成每像素 4 字节的 RGBA。返回的函数把结果写进 output，调色板下标越界时返回 false。
+ * 解 PNG 并按区域平均缩到最长边不超过 maxSide。返回 { width, height, sourceWidth, sourceHeight, rgba, transparent }，
+ * rgba 每像素 4 字节，transparent 表示原图里有没有不是完全不透明的像素。
+ * 不是 PNG、隔行扫描、尺寸过大或数据坏了返回 null。
  */
-function createPngRowConverter(parsed) {
-  const { width, bitDepth, colorType } = parsed.header
+export async function decodePngScaled(bytes, maxSide = PREVIEW_MAX_SIDE) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 8 || !bytes.subarray(0, 8).equals(PNG_SIGNATURE)) return null
+  const parsed = parsePngChunks(bytes)
+  if (!parsed) return null
+  const { width, height, bitDepth, colorType, interlace } = parsed.header
   const channels = CHANNELS_BY_COLOR_TYPE[colorType]
+  if (!channels || !BIT_DEPTHS_BY_COLOR_TYPE[colorType].includes(bitDepth) || interlace !== 0) return null
+  if (width < 1 || height < 1 || width > MAX_SOURCE_SIDE || height > MAX_SOURCE_SIDE || width * height > MAX_SOURCE_PIXELS) return null
+  if (colorType === 3 && (!parsed.palette || parsed.palette.length < 3)) return null
+
+  const stride = Math.ceil((width * channels * bitDepth) / 8)
+  const expected = height * (stride + 1)
+  let raw
+  try {
+    raw = await inflateAsync(parsed.data, { maxOutputLength: expected + 1024 })
+  } catch {
+    return null
+  }
+  if (raw.length < expected) return null
+
+  const accumulator = createAccumulator(width, height, maxSide)
+  const bytesPerPixel = Math.max(1, (channels * bitDepth) / 8)
   const sampleMax = (1 << bitDepth) - 1
   // 8 位照原样，其余位深换算到 0～255。
   const toByte = bitDepth === 8 ? null : 255 / sampleMax
@@ -182,7 +201,14 @@ function createPngRowConverter(parsed) {
   const keyColor = colorType === 2 && transparency?.length >= 6
     ? [transparency.readUInt16BE(0), transparency.readUInt16BE(2), transparency.readUInt16BE(4)]
     : null
-  return function convert(row, output) {
+  let previous = Buffer.alloc(stride)
+
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * (stride + 1)
+    const row = raw.subarray(rowStart + 1, rowStart + 1 + stride)
+    if (!unfilterRow(raw[rowStart], row, previous, bytesPerPixel)) return null
+    previous = row
+    const rowOffset = accumulator.rowOffset(y)
     for (let x = 0; x < width; x += 1) {
       let red
       let green
@@ -190,7 +216,7 @@ function createPngRowConverter(parsed) {
       let alpha = 255
       if (colorType === 3) {
         const entry = readSample(row, x, bitDepth)
-        if (entry * 3 + 2 >= palette.length) return false
+        if (entry * 3 + 2 >= palette.length) return null
         red = palette[entry * 3]
         green = palette[entry * 3 + 1]
         blue = palette[entry * 3 + 2]
@@ -218,120 +244,10 @@ function createPngRowConverter(parsed) {
           alpha = 0
         }
       }
-      const base = x * 4
-      output[base] = red
-      output[base + 1] = green
-      output[base + 2] = blue
-      output[base + 3] = alpha
-    }
-    return true
-  }
-}
-
-/**
- * 解 PNG 并按区域平均缩到最长边不超过 maxSide。返回 { width, height, sourceWidth, sourceHeight, rgba, transparent }，
- * rgba 每像素 4 字节，transparent 表示原图里有没有不是完全不透明的像素。
- * 不是 PNG、隔行扫描、尺寸过大或数据坏了返回 null。
- */
-export async function decodePngScaled(bytes, maxSide = PREVIEW_MAX_SIDE) {
-  if (!Buffer.isBuffer(bytes) || bytes.length < 8 || !bytes.subarray(0, 8).equals(PNG_SIGNATURE)) return null
-  const parsed = parsePngChunks(bytes)
-  if (!parsed) return null
-  const { width, height, bitDepth, colorType, interlace } = parsed.header
-  const channels = CHANNELS_BY_COLOR_TYPE[colorType]
-  if (!channels || !BIT_DEPTHS_BY_COLOR_TYPE[colorType].includes(bitDepth) || interlace !== 0) return null
-  if (width < 1 || height < 1 || width > MAX_SOURCE_SIDE || height > MAX_SOURCE_SIDE || width * height > MAX_SOURCE_PIXELS) return null
-  if (colorType === 3 && (!parsed.palette || parsed.palette.length < 3)) return null
-
-  const stride = Math.ceil((width * channels * bitDepth) / 8)
-  const expected = height * (stride + 1)
-  let raw
-  try {
-    raw = await inflateAsync(parsed.data, { maxOutputLength: expected + 1024 })
-  } catch {
-    return null
-  }
-  if (raw.length < expected) return null
-
-  const accumulator = createAccumulator(width, height, maxSide)
-  const bytesPerPixel = Math.max(1, (channels * bitDepth) / 8)
-  const convert = createPngRowConverter(parsed)
-  const pixels = Buffer.alloc(width * 4)
-  let previous = Buffer.alloc(stride)
-
-  for (let y = 0; y < height; y += 1) {
-    const rowStart = y * (stride + 1)
-    const row = raw.subarray(rowStart + 1, rowStart + 1 + stride)
-    if (!unfilterRow(raw[rowStart], row, previous, bytesPerPixel)) return null
-    previous = row
-    if (!convert(row, pixels)) return null
-    const rowOffset = accumulator.rowOffset(y)
-    for (let x = 0; x < width; x += 1) {
-      const base = x * 4
-      accumulator.add(rowOffset, x, pixels[base], pixels[base + 1], pixels[base + 2], pixels[base + 3])
+      accumulator.add(rowOffset, x, red, green, blue, alpha)
     }
   }
   return { ...accumulator.finish(), sourceWidth: width, sourceHeight: height }
-}
-
-/**
- * 一行一行地解 PNG：每还原一行就换成 RGBA 交给 onRow(y, pixels)，pixels 在下一行会被覆盖。解压是流式的，
- * 上亿像素的图也只占几行的内存（参考图上传前缩小用，见 reference-images.mjs）。
- * onHeader({ width, height }) 返回 false 就不往下解。不是 PNG、隔行扫描、数据坏了、onHeader 不要，都返回 false；
- * 整张解完返回 true。
- */
-export async function readPngRows(bytes, onHeader, onRow) {
-  if (!Buffer.isBuffer(bytes) || bytes.length < 8 || !bytes.subarray(0, 8).equals(PNG_SIGNATURE)) return false
-  const parsed = parsePngChunks(bytes)
-  if (!parsed) return false
-  const { width, height, bitDepth, colorType, interlace } = parsed.header
-  const channels = CHANNELS_BY_COLOR_TYPE[colorType]
-  if (!channels || !BIT_DEPTHS_BY_COLOR_TYPE[colorType].includes(bitDepth) || interlace !== 0) return false
-  if (width < 1 || height < 1 || width > MAX_ROW_SOURCE_SIDE || height > MAX_ROW_SOURCE_SIDE) return false
-  if (colorType === 3 && (!parsed.palette || parsed.palette.length < 3)) return false
-  if (onHeader({ width, height }) === false) return false
-
-  const stride = Math.ceil((width * channels * bitDepth) / 8)
-  const bytesPerPixel = Math.max(1, (channels * bitDepth) / 8)
-  const convert = createPngRowConverter(parsed)
-  const pixels = Buffer.alloc(width * 4)
-  let previous = Buffer.alloc(stride)
-  let current = Buffer.alloc(stride)
-  let filter = -1
-  let filled = 0
-  let y = 0
-  const inflater = createInflate()
-  inflater.end(parsed.data)
-  try {
-    for await (const chunk of inflater) {
-      let offset = 0
-      while (offset < chunk.length && y < height) {
-        // 每行开头一个字节是这一行用的过滤方式。
-        if (filter < 0) {
-          filter = chunk[offset]
-          offset += 1
-          continue
-        }
-        const take = Math.min(stride - filled, chunk.length - offset)
-        chunk.copy(current, filled, offset, offset + take)
-        filled += take
-        offset += take
-        if (filled < stride) break
-        if (!unfilterRow(filter, current, previous, bytesPerPixel) || !convert(current, pixels)) return false
-        onRow(y, pixels)
-        y += 1
-        const spare = previous
-        previous = current
-        current = spare
-        filled = 0
-        filter = -1
-      }
-      if (y >= height) break
-    }
-  } catch {
-    return false
-  }
-  return y === height
 }
 
 /**

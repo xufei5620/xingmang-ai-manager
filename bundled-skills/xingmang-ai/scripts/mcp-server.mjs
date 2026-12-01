@@ -14,9 +14,7 @@ import path from 'node:path'
 const MAX_LINE_BYTES = 256 * 1024
 const MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 const MAX_INPUT_IMAGES = 4
-// 上传的参考图单张最多 20MB。读进来准备缩小的原图放宽到 64MB：缩小和上传前的检查在 reference-images.mjs 里。
 const MAX_INPUT_IMAGE_BYTES = 20 * 1024 * 1024
-const MAX_SOURCE_IMAGE_BYTES = 64 * 1024 * 1024
 const REQUEST_TIMEOUT_MS = 300_000
 const DEFAULT_MODEL = 'gpt-image-2'
 const DEFAULT_QUALITY = 'high'
@@ -249,7 +247,7 @@ function schema(model) {
         type: 'array',
         items: { type: 'string' },
         maxItems: MAX_INPUT_IMAGES,
-        description: '改图时填参考图（PNG、JPEG 或 WebP）的完整路径，可以给多张；画新图时不填。过大的参考图上传前会自动缩小，不用先压缩',
+        description: '改图时填参考图（PNG、JPEG 或 WebP）的完整路径，可以给多张；画新图时不填',
       },
       model: {
         type: 'string',
@@ -481,6 +479,14 @@ function imageMimeType(bytes) {
   return null
 }
 
+// 上游单张最多收约 24MB，本机按 20MB 拦，超过的不读进来。写明超了多少，客户才知道要缩到多小。
+// 与技能脚本 generate.mjs 的同名函数同一句话。
+function inputImageTooLarge(name, size) {
+  const megabyte = 1024 * 1024
+  const over = size - MAX_INPUT_IMAGE_BYTES
+  return `参考图「${name}」为 ${(Math.ceil((size / megabyte) * 10) / 10).toFixed(1)}MB，超过单张 20MB 的上限 ${(Math.ceil((over / megabyte) * 10) / 10).toFixed(1)}MB。尚未开始生成，未产生扣费。请将图片缩小或另存为 JPEG 后重试。`
+}
+
 /**
  * Only a real image the user pointed at goes out. The content check (not the
  * extension) keeps a prompt-injected "edit ~/.ssh/id_rsa" from uploading an
@@ -489,7 +495,6 @@ function imageMimeType(bytes) {
 async function readInputImage(filePath) {
   if (!path.isAbsolute(filePath)) throw new ImageError('原图要写完整路径')
   const failure = `读不到这张原图，或它不是 PNG、JPEG、WebP 图片：${path.basename(filePath)}`
-  const tooLarge = `原图「${path.basename(filePath)}」超过 64MB，无法读取。尚未开始生成，未产生扣费；请将图片缩小后重试。`
   let handle
   try {
     const linkInfo = await lstat(filePath)
@@ -497,9 +502,9 @@ async function readInputImage(filePath) {
     handle = await open(filePath, 'r')
     const info = await handle.stat()
     if (!info.isFile() || info.ino !== linkInfo.ino || info.dev !== linkInfo.dev) throw new Error('changed')
-    if (info.size > MAX_SOURCE_IMAGE_BYTES) throw new ImageError(tooLarge)
+    if (info.size > MAX_INPUT_IMAGE_BYTES) throw new ImageError(inputImageTooLarge(path.basename(filePath), info.size))
     const bytes = await handle.readFile()
-    if (bytes.length > MAX_SOURCE_IMAGE_BYTES) throw new ImageError(tooLarge)
+    if (bytes.length > MAX_INPUT_IMAGE_BYTES) throw new ImageError(inputImageTooLarge(path.basename(filePath), bytes.length))
     const mimeType = imageMimeType(bytes)
     if (!mimeType) throw new Error('not an image')
     return { bytes, mimeType, name: path.basename(filePath) }
@@ -933,44 +938,15 @@ async function finishedContent(image, model, notes) {
   ]
 }
 
-// 参考图的缩小、上传前的检查和上传看护都在 reference-images.mjs 里，带了参考图才读它。读不到（这个文件夹被删过、
-// 改过）就照旧原样上传，只留单张 20MB 的上限。
+// 上传前另外两道检查和上传看护都在 reference-images.mjs 里，带了参考图才读它。读不到（这个文件夹被删过、改过）
+// 就照旧上传，只留读文件时那道单张 20MB。
 async function loadReferenceHelper() {
   try {
     return await import('./reference-images.mjs')
   } catch {
-    process.stderr.write('参考图的缩小功能未能载入，按原图上传。\n')
+    process.stderr.write('参考图上传前的检查未能载入，按原样上传。\n')
     return null
   }
-}
-
-// 输出是 4K（长边超过 2048）时参考图留到 4096，其余缩到 2048。与技能脚本 generate.mjs 的同名函数同一个意思。
-function referenceMaxSide(resolved, helper) {
-  const dimensions = /^(\d+)x(\d+)$/.exec(resolved.size ?? '')
-  const large = dimensions
-    ? Math.max(Number(dimensions[1]), Number(dimensions[2])) > helper.REFERENCE_MAX_SIDE
-    : resolved.imageSize === '4K'
-  return large ? helper.REFERENCE_MAX_SIDE_4K : helper.REFERENCE_MAX_SIDE
-}
-
-/**
- * 读进来的原图换成实际要传的那几份：过大的缩小，缩不了的按上游的限制先查，过不了就不发请求。
- * XINGMANG_IMAGE_KEEP_REFERENCE_SIZE=1 时不缩小、只查限制，验收和排查时用。
- */
-async function prepareImages(sources, resolved, helper) {
-  if (!helper) {
-    for (const image of sources) {
-      if (image.bytes.length > MAX_INPUT_IMAGE_BYTES) throw new ImageError(`原图太大（超过 20MB）：${image.name}`)
-    }
-    return { images: sources, shrunk: 0 }
-  }
-  const prepared = await helper.prepareReferenceImages(sources, {
-    maxSide: referenceMaxSide(resolved, helper),
-    probe: { dimensions: readImageDimensions, orientation: jpegOrientation },
-    shrink: process.env.XINGMANG_IMAGE_KEEP_REFERENCE_SIZE !== '1',
-  })
-  if (prepared.problem) throw new ImageError(prepared.problem)
-  return prepared
 }
 
 async function generateImage(argumentsValue) {
@@ -978,10 +954,10 @@ async function generateImage(argumentsValue) {
   const config = await readConfig()
   const requested = input.model ?? config.chain[0]
   const family = modelFamily(requested)
-  // 先读原图：改图时没写的尺寸和比例要跟第一张走（看的是原图，不是缩小以后的那一份）。
-  const sources = []
-  for (const filePath of input.images) sources.push(await readInputImage(filePath))
-  const resolved = resolveImageSize(family, input.size, input.aspect, sources.length ? originalDimensions(sources[0].bytes) : null)
+  // 先读原图：改图时没写的尺寸和比例要跟第一张走。
+  const images = []
+  for (const filePath of input.images) images.push(await readInputImage(filePath))
+  const resolved = resolveImageSize(family, input.size, input.aspect, images.length ? originalDimensions(images[0].bytes) : null)
   const models = modelsToTry(requested, family, config.chain, (model) => !sizeProblemFor(resolved.size, model))
   for (const model of models) assertSizeFitsModel(resolved.size, model)
   // Nano Banana 和 Grok 只在图片模型分组里有，Codex Key 一定被拒，不白试。
@@ -989,9 +965,10 @@ async function generateImage(argumentsValue) {
   if (keys.length === 0) {
     throw new ImageError(`${requested} 只能用图片模型分组画图，当前账号还没有这个分组的 Key。请打开管理工具重新登录；账号还没开通图片模型分组的，先开通再登录`)
   }
-  // 别的都查完了再动参考图：缩小要花几秒，前面哪一步不行就不白做。
-  const helper = sources.length ? await loadReferenceHelper() : null
-  const { images, shrunk } = sources.length ? await prepareImages(sources, resolved, helper) : { images: sources, shrunk: 0 }
+  // 上游对参考图的另外两道限制（单张像素、多张合计）在发请求之前查：过不了的传完才被拒，白等也白传。
+  const helper = images.length ? await loadReferenceHelper() : null
+  const problem = helper ? helper.uploadLimitProblem(images, readImageDimensions) : ''
+  if (problem) throw new ImageError(problem)
   let lastError = null
   for (const model of models) {
     for (let index = 0; index < keys.length; index += 1) {
@@ -1000,7 +977,6 @@ async function generateImage(argumentsValue) {
         const notes = [
           model === requested ? '' : `${requested} 目前无法使用，已改用 ${model}。`,
           resolved.ignored ? 'Grok 不能指定尺寸和比例，这张图按它的默认尺寸生成。' : '',
-          shrunk ? helper.REFERENCE_SHRUNK_NOTE : '',
         ]
         return { content: await finishedContent(image, model, notes.join('')) }
       } catch (error) {

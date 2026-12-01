@@ -14,9 +14,7 @@ const DEFAULT_QUALITY = 'high'
 const DEFAULT_TIMEOUT_MS = 300_000
 const MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 const MAX_INPUT_IMAGES = 4
-// 上传的参考图单张最多 20MB。读进来准备缩小的原图放宽到 64MB：缩小和上传前的检查在 reference-images.mjs 里。
 const MAX_INPUT_IMAGE_BYTES = 20 * 1024 * 1024
-const MAX_SOURCE_IMAGE_BYTES = 64 * 1024 * 1024
 // 这条命令连不上网络时用这个退出码，和别的失败（1）分开：AI 只在看到它时申请联网后重跑一次。
 const NETWORK_EXIT_CODE = 3
 
@@ -560,7 +558,7 @@ export async function saveImage(finalPath, bytes) {
  * 读出图片的宽高（PNG 读 IHDR，JPEG 找 SOF 段，WebP 读画布大小），认不出返回 null。只看文件头，不解码。
  * 与画图工具 mcp-server.mjs 的同名函数同一套。
  */
-export function readImageDimensions(bytes) {
+function readImageDimensions(bytes) {
   const mimeType = imageMimeType(bytes)
   if (mimeType === 'image/png' && bytes.length >= 24 && bytes.toString('latin1', 12, 16) === 'IHDR') {
     return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) }
@@ -599,7 +597,7 @@ export function readImageDimensions(bytes) {
 /**
  * JPEG 里 Exif 记的拍摄方向（1～8），没有或读不出就是 1。只看 SOS 之前的 APP1 段，不解码。
  */
-export function jpegOrientation(bytes) {
+function jpegOrientation(bytes) {
   let offset = 2
   while (offset + 4 <= bytes.length) {
     if (bytes[offset] !== 0xff) return 1
@@ -656,6 +654,14 @@ export function originalDimensions(bytes) {
   return dimensions
 }
 
+// 上游单张最多收约 24MB，本机按 20MB 拦，超过的不读进来。写明超了多少，客户才知道要缩到多小。
+// 与画图工具 mcp-server.mjs 的同名函数同一句话。
+function inputImageTooLarge(name, size) {
+  const megabyte = 1024 * 1024
+  const over = size - MAX_INPUT_IMAGE_BYTES
+  return `参考图「${name}」为 ${(Math.ceil((size / megabyte) * 10) / 10).toFixed(1)}MB，超过单张 20MB 的上限 ${(Math.ceil((over / megabyte) * 10) / 10).toFixed(1)}MB。尚未开始生成，未产生扣费。请将图片缩小或另存为 JPEG 后重试。`
+}
+
 async function readInputImage(filePath) {
   const name = path.basename(filePath)
   let handle
@@ -663,7 +669,7 @@ async function readInputImage(filePath) {
     handle = await open(filePath, 'r')
     const info = await handle.stat()
     if (!info.isFile()) throw new Error('not a file')
-    if (info.size > MAX_SOURCE_IMAGE_BYTES) fail(`参考图「${name}」超过 64MB，无法读取。尚未开始生成，未产生扣费；请将图片缩小后重试。`)
+    if (info.size > MAX_INPUT_IMAGE_BYTES) fail(inputImageTooLarge(name, info.size))
     const bytes = await handle.readFile()
     const mimeType = imageMimeType(bytes)
     if (!mimeType) throw new Error('not an image')
@@ -897,44 +903,15 @@ async function requestGemini(origin, apiKey, model, body, helper = null) {
   return decodeImage(extractGeminiImage(parseJsonObject(result.bytes)))
 }
 
-// 参考图的缩小、上传前的检查和上传看护都在 reference-images.mjs 里，带了参考图才读它。读不到（这个文件夹被删过、
-// 改过）就照旧原样上传，只留单张 20MB 的上限。
+// 上传前另外两道检查和上传看护都在 reference-images.mjs 里，带了参考图才读它。读不到（这个文件夹被删过、改过）
+// 就照旧上传，只留读文件时那道单张 20MB。
 async function loadReferenceHelper() {
   try {
     return await import('./reference-images.mjs')
   } catch {
-    process.stderr.write('参考图的缩小功能未能载入，按原图上传。\n')
+    process.stderr.write('参考图上传前的检查未能载入，按原样上传。\n')
     return null
   }
-}
-
-// 输出是 4K（长边超过 2048）时参考图留到 4096，其余缩到 2048。与画图工具 mcp-server.mjs 的同名函数同一个意思。
-function referenceMaxSide(size, helper) {
-  const large = size.width
-    ? Math.max(size.width, size.height) > helper.REFERENCE_MAX_SIDE
-    : size.imageSize === '4K'
-  return large ? helper.REFERENCE_MAX_SIDE_4K : helper.REFERENCE_MAX_SIDE
-}
-
-/**
- * 读进来的参考图换成实际要传的那几份：过大的缩小，缩不了的按上游的限制先查，过不了就不发请求。
- * XINGMANG_IMAGE_KEEP_REFERENCE_SIZE=1 时不缩小、只查限制，验收和排查时用。
- */
-async function prepareImages(sources, size, helper) {
-  if (!helper) {
-    for (const image of sources) {
-      if (image.bytes.length > MAX_INPUT_IMAGE_BYTES) fail(`参考图太大（超过 20MB）：${image.name}`)
-    }
-    return sources
-  }
-  const prepared = await helper.prepareReferenceImages(sources, {
-    maxSide: referenceMaxSide(size, helper),
-    probe: { dimensions: readImageDimensions, orientation: jpegOrientation },
-    shrink: process.env.XINGMANG_IMAGE_KEEP_REFERENCE_SIZE !== '1',
-  })
-  if (prepared.problem) fail(prepared.problem)
-  if (prepared.shrunk) process.stderr.write(`${helper.REFERENCE_SHRUNK_NOTE}\n`)
-  return prepared.images
 }
 
 async function main() {
@@ -957,10 +934,10 @@ async function main() {
 
   const requested = options.model || config.model || DEFAULT_MODEL
   const family = modelFamily(requested)
-  // 先读原图：改图时没写的 --size、--aspect 要跟第一张走（看的是原图，不是缩小以后的那一份）。
-  const sources = []
-  for (const filePath of options.images) sources.push(await readInputImage(filePath))
-  const size = resolveImageSize(family, options.size, options.aspect, sources.length ? originalDimensions(sources[0].bytes) : null)
+  // 先读原图：改图时没写的 --size、--aspect 要跟第一张走。
+  const images = []
+  for (const filePath of options.images) images.push(await readInputImage(filePath))
+  const size = resolveImageSize(family, options.size, options.aspect, images.length ? originalDimensions(images[0].bytes) : null)
   const models = modelsToTry(requested, family, defaultModelChain(config), (model) => !sizeProblemFor(size, model))
   for (const model of models) {
     const problem = sizeProblemFor(size, model)
@@ -977,9 +954,10 @@ async function main() {
 
   // 本机能查的都查完了，最后确认图能存下来，再发请求。
   await ensureOutputWritable(options.out)
-  // 参考图放在最后处理：缩小要花几秒，前面哪一步不行就不白做。
-  const helper = sources.length ? await loadReferenceHelper() : null
-  const images = sources.length ? await prepareImages(sources, size, helper) : sources
+  // 上游对参考图的另外两道限制（单张像素、多张合计）在发请求之前查：过不了的传完才被拒，白等也白传。
+  const helper = images.length ? await loadReferenceHelper() : null
+  const limitProblem = helper ? helper.uploadLimitProblem(images, readImageDimensions) : ''
+  if (limitProblem) fail(limitProblem)
 
   async function generateWithKey(model, apiKey) {
     if (family === 'gemini') return requestGemini(origin, apiKey, model, buildGeminiBody(options, size, images), helper)
