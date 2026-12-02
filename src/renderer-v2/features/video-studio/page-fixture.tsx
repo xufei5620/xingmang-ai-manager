@@ -34,6 +34,9 @@ const clips = new Map<string, { input: AiVideoGenerateInput, resolve: (clip: AiV
 const resumes = new Map<string, Array<{ resolve: (clip: AiVideoClip | null) => void, reject: (reason: Error) => void }>>()
 // 还没交给服务端的请求：停下时主进程回「不会照样出」。没列在这里的，停下时都当已经交出去、钱扣了。
 const unsent = new Set<string>()
+// 放慢 cancelAiVideo 应答或把 generate 的报错延后到 cancel 应答之后：测连点「停止生成」时的重入竞态。
+let holdCancelMode: 'none' | 'reply' | 'reject' = 'none'
+const heldCancelActions: Array<() => void> = []
 const library = new Map<string, ArrayBuffer>()
 // 「AI 生成图片」发出去、还没回的画图请求。
 const drawings = new Map<string, { input: AiChatImageInput, resolve: (assets: AiChatAsset[]) => void, reject: (reason: Error) => void }>()
@@ -126,7 +129,19 @@ const bridge: VideoStudioBridge & VideoStudioPriceBridge & VideoStudioLibraryBri
     const clip = clips.get(requestId)
     if (clip && unsent.has(requestId)) { clips.delete(requestId); clip.reject(new Error("Error invoking remote method 'video:generate': Error: 已取消视频请求")); return { canceled: true, mayStillComplete: false } }
     // 主进程的原话（electron/ai-video-service.ts）：交出去了、还没拿到任务号时是「提交结果不明确」，拿到了是「已停止等待」。
-    if (clip) { clips.delete(requestId); clip.reject(new Error("Error invoking remote method 'video:generate': Error: 视频提交结果不明确，服务端可能已创建任务，请勿立即重复提交")); return { canceled: true, mayStillComplete: true } }
+    if (clip) {
+      clips.delete(requestId)
+      const rejectClip = () => clip.reject(new Error("Error invoking remote method 'video:generate': Error: 视频提交结果不明确，服务端可能已创建任务，请勿立即重复提交"))
+      if (holdCancelMode === 'reply') {
+        rejectClip()
+        await new Promise<void>((resolve) => { heldCancelActions.push(resolve) })
+      } else if (holdCancelMode === 'reject') {
+        heldCancelActions.push(rejectClip)
+      } else {
+        rejectClip()
+      }
+      return { canceled: true, mayStillComplete: true }
+    }
     return { canceled: false, mayStillComplete: false }
   },
   onAiVideoProgress: (listener) => { listeners.add(listener); return () => { listeners.delete(listener) } },
@@ -215,6 +230,8 @@ declare global {
       finishClip(requestId: string, color: string, sound?: boolean, seconds?: number): Promise<string>
       failClip(requestId: string, message: string): void
       unsent(requestId: string): void
+      holdCancel(mode: 'none' | 'reply' | 'reject'): void
+      releaseCancel(): void
       progress(event: AiVideoProgressEvent): void
       exported(): ArrayBuffer | null
       forget(assetId: string): void
@@ -257,6 +274,8 @@ window.videoStudioPage = {
   finishClip,
   failClip: (requestId, message) => { const clip = clips.get(requestId); clips.delete(requestId); clip?.reject(new Error(`Error invoking remote method 'video:generate': Error: ${message}`)) },
   unsent: (requestId) => { unsent.add(requestId) },
+  holdCancel: (mode) => { holdCancelMode = mode },
+  releaseCancel: () => { for (const release of heldCancelActions.splice(0)) release() },
   progress: (event) => { for (const listener of listeners) listener(event) },
   exported: () => exported,
   forget: (assetId) => { library.delete(assetId) },
