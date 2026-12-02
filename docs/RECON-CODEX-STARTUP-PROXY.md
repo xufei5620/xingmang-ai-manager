@@ -48,7 +48,18 @@ localeOverride = "zh-CN"
 
 前端 `enable_i18n` gate 只能在运行时绕过，所以 `--remote-debugging-port` 启动的 CDP 注入每次冷启动都要重来一次；而这个端口在 Codex 整个进程生命周期都开着，loopback 上没有认证（`--remote-allow-origins` 只约束带 Origin 头的握手）。因此**不能**把 `config.toml` 里的 `localeOverride = "zh-CN"` 当成用户同意开这个端口 —— 那个值是本程序自己写的默认值。
 
-现在的规则：是否带调试端口启动，只看 `settings.json` 的 `codexDesktopChineseRuntimePatch`。它是三态：`'enabled'` 才带端口，`'disabled'` 是用户明确拒绝，**缺省表示还没问过**。缺省时同样不带端口，但 Windows 上第一次打开 Codex 会弹一次询问（`src/renderer-v2/features/tools/chinese-runtime-choice.ts` 判定），答案写进设置后不再问；包里没有中文资源或探测失败时不问也不记，留到下次。`localeOverride` 仍会为新装自动写成 `zh-CN`，因为原生菜单链路不需要任何端口就能吃到它。
+2026-09-18 到 12-03 的规则：是否带调试端口启动，只看 `settings.json` 的 `codexDesktopChineseRuntimePatch`。它是三态：`'enabled'` 才带端口，`'disabled'` 是用户明确拒绝，**缺省表示还没问过**。缺省时同样不带端口，但 Windows 上第一次打开 Codex 会弹一次询问，答案写进设置后不再问。12-03 起缺省改成默认打补丁，见下一节。`localeOverride` 仍会为新装自动写成 `zh-CN`，因为原生菜单链路不需要任何端口就能吃到它。
+
+### 改成默认打补丁（2026-12-03，yoyo 亲手打字同意「同意 Codex 默认开调试口」）
+
+起因：Codex 读到 Statsig 开关以后，用密钥、没登 ChatGPT 的客户一打开它的设置，`hostId=durable` 那条「云端对话」连接每秒失败重连上百次（报 `Sign in to ChatGPT to start a durable thread.`），界面卡死 3～8 分钟，「配置」「个性化」点不开。读不到开关就不卡。干净 Windows 机器上真装官方 Codex 26.1120 / 26.1123 复现，过程和数字见项目文件「Codex桌面端设置页卡住/结论.md」。
+
+现在的规则（只 Windows）：
+- `codexDesktopChineseRuntimePatch` 缺省（没回答过）时，Codex 带官方中文资源、语言是中文或还没设，就默认打补丁（`shouldDefaultToCodexDesktopChineseRuntimePatch`）；不再弹那次询问，答案也不替客户写。`'disabled'`（以前点过「暂不使用」、或者选了「跟随系统语言」）照旧不开端口。
+- 这次要打补丁时，`codex-desktop-startup-route.ts` 不换票、不走代取，直接让开关请求立刻失败（`chineseByRuntimePatch`），开着梯子本来连得上的也一样；中文全靠补丁。干净机器上实测：中文、第一屏 11 秒（接通开关那一轮 10 秒）、补丁 9 秒打上、打开设置 0 次重连。
+- 状态文件关掉 `codex-desktop-chinese` 时不打补丁，开关请求照旧走代取（回到改之前的样子）；只是默认打补丁的客户不弹「中文界面已暂时停用」那句，自己点过「启用中文界面」的照旧提醒。OpenAI 修好那条重连以后，用这个开关就能撤回。
+- 试过不管用的：`config.toml` 加 `forced_login_method = "api"` 照样卡；Codex 主进程里那条连接的地址写死（`wss://codex-cloud-backend.chatgpt.com/`），没有能关它的配置或环境变量。
+- Mac 不变：Mac 上没有这个补丁，照旧代取。Mac 上同样会卡（推测，没测）。
 
 本机原生菜单链路不同：`.vite\build\main-C8LNyWut.js` 读取 `localeOverride` 后调用原生 Intl；`.vite\build\window-all-closed-BKkx4ypf.js` 从 `native-menu-locales/<locale>.json` 加载菜单，相关实现没有上述前端 gate，并监听偏好变化。因此这个版本的原生菜单可能仅靠偏好即可中文，仍需目标平台视觉验收。
 

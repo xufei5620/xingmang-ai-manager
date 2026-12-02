@@ -223,28 +223,46 @@ describe('system-service Codex Desktop locale workflow', () => {
     expect(fixture.readConfig()).toBe(savedConfig)
   })
 
-  it('automatically saves Chinese only for an unset preference with complete local resources', async () => {
+  it('automatically saves Chinese for an unset preference and opens with the runtime patch by default', async () => {
     const fixture = createFixture({ running: false })
 
     await fixture.service.launchCodexDesktop('open', fixture.target)
 
     expect(readCodexDesktopLocale(fixture.readConfig())).toBe('zh-CN')
     expect(fixture.readConfig()).toContain('base_url = "https://example.invalid/v1"')
-    // The saved override drives the native menus on its own. It must not also
-    // start Codex with a debugging port: nobody asked for the runtime patch.
-    expect(fixture.launch).toHaveBeenCalledWith('open', fixture.target, expect.objectContaining({ injectChinese: false }))
+    // yoyo typed his consent to the debugging port by default on 2026-12-03:
+    // without the patch, Chinese depends on Codex's Statsig gate, which makes
+    // its Settings window freeze for API-key users. The unanswered choice is
+    // not written back, so a later 「跟随系统语言」 still records a refusal.
+    expect(fixture.launch).toHaveBeenCalledWith('open', fixture.target, expect.objectContaining({ injectChinese: true, chineseByDefault: true }))
+    expect(fixture.store.read().codexDesktopChineseRuntimePatch).toBeUndefined()
   })
 
-  it('never derives runtime-patch consent from a zh-CN value already present in config.toml', async () => {
+  it('keeps the debugging port closed for an explicit refusal even when config.toml says zh-CN', async () => {
     const fixture = createFixture({
       running: false,
       config: customConfig.replace('theme = "dark" # 保留自定义主题', 'theme = "dark"\nlocaleOverride = "zh-CN"'),
     })
+    await fixture.store.update({ version: 2, codexDesktopChineseRuntimePatch: 'disabled' })
 
     await fixture.service.launchCodexDesktop('open', fixture.target)
 
     expect(readCodexDesktopLocale(fixture.readConfig())).toBe('zh-CN')
     expect(fixture.launch).toHaveBeenCalledWith('open', fixture.target, expect.objectContaining({ injectChinese: false }))
+  })
+
+  it('does not default the runtime patch on for another configured language or a package without Chinese resources', async () => {
+    const systemLocale = createFixture({
+      running: false,
+      config: customConfig.replace('theme = "dark" # 保留自定义主题', 'theme = "dark"\nlocaleOverride = "system"'),
+    })
+    await systemLocale.service.launchCodexDesktop('open', systemLocale.target)
+    expect(systemLocale.launch).toHaveBeenCalledWith('open', systemLocale.target, expect.objectContaining({ injectChinese: false }))
+    expect(readCodexDesktopLocale(systemLocale.readConfig())).toBe('system')
+
+    const noResources = createFixture({ running: false, resources: false })
+    await noResources.service.launchCodexDesktop('open', noResources.target)
+    expect(noResources.launch).toHaveBeenCalledWith('open', noResources.target, expect.objectContaining({ injectChinese: false }))
   })
 
   it('stops opening the debugging port once the user switches back to the system language', async () => {
@@ -253,6 +271,8 @@ describe('system-service Codex Desktop locale workflow', () => {
     await fixture.service.setCodexDesktopLocale('zh-CN', fixture.target)
     await fixture.service.launchCodexDesktop('open', fixture.target)
     expect(fixture.launch).toHaveBeenLastCalledWith('open', fixture.target, expect.objectContaining({ injectChinese: true }))
+    // An explicit 「启用中文界面」 keeps the old restart reminder for a Codex that is already open.
+    expect(fixture.launch.mock.lastCall?.[2]).not.toHaveProperty('chineseByDefault')
 
     await fixture.service.setCodexDesktopLocale('system', fixture.target)
     await fixture.service.launchCodexDesktop('open', fixture.target)
@@ -273,6 +293,22 @@ describe('system-service Codex Desktop locale workflow', () => {
     await fixture.service.launchCodexDesktop('open', fixture.target)
     expect(fixture.launch).toHaveBeenLastCalledWith('open', fixture.target, expect.objectContaining({ injectChinese: true }))
     expect(fixture.launch.mock.lastCall?.[2]).not.toHaveProperty('chineseSuspended')
+  })
+
+  it('rolls a default-only patch back silently while the status file has the Chinese patch switched off', async () => {
+    let off = true
+    const fixture = createFixture({ running: false, remoteFeatureOff: (feature) => off && feature === 'codex-desktop-chinese' })
+
+    await fixture.service.launchCodexDesktop('open', fixture.target)
+    // The customer never asked for the patch, so the switch puts back the
+    // pre-2026-12-03 launch without the 「中文界面已暂时停用」 reminder.
+    expect(fixture.launch).toHaveBeenLastCalledWith('open', fixture.target, expect.objectContaining({ injectChinese: false }))
+    expect(fixture.launch.mock.lastCall?.[2]).not.toHaveProperty('chineseSuspended')
+    expect(fixture.launch.mock.lastCall?.[2]).not.toHaveProperty('chineseByDefault')
+
+    off = false
+    await fixture.service.launchCodexDesktop('open', fixture.target)
+    expect(fixture.launch).toHaveBeenLastCalledWith('open', fixture.target, expect.objectContaining({ injectChinese: true, chineseByDefault: true }))
   })
 
   it('persists the runtime-patch consent so a later app start still knows what the user chose', async () => {

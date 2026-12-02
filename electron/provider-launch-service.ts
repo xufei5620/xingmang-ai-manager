@@ -15,6 +15,7 @@ import {
   type CodexDesktopLocaleStatus,
   inspectCodexDesktopLocale as inspectCodexDesktopLocaleStatus,
   shouldAutoConfigureCodexDesktopChineseLocale,
+  shouldDefaultToCodexDesktopChineseRuntimePatch,
   writeCodexDesktopLocale,
 } from './codex-desktop-locale'
 import type { CodexDesktopService } from './codex-desktop-service'
@@ -391,17 +392,30 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     // 照旧，那一步不碰调试端口。
     const chineseOff = serviceOptions.remoteFeatureOff?.('codex-desktop-chinese') === true
     let injectChinese = launchOptions.injectChinese
+    // 这次的补丁只是默认给的（客户没回答过）：关掉时悄悄回到 12-03 以前的样子（不打补丁，开关照旧代取，多半
+    // 照样是中文），不说「中文界面已暂时停用」。OpenAI 修好设置页卡住那条重连以后就靠这一下撤回。
+    let patchByDefault = false
     if (injectChinese === undefined && platform === 'win32') {
       // The runtime patch is the only reason this app ever starts Codex with a
       // remote debugging port, and that port then stays open -- unauthenticated
-      // on loopback -- for the whole Codex session. Consent therefore comes
-      // from the stored setting written by the explicit 「启用中文界面」 action,
-      // never from config.toml: `localeOverride = "zh-CN"` is a value this
-      // program writes by itself, so reading it as consent made the debugging
-      // port the default path for every Chinese customer (E-S3).
-      injectChinese = store.read().codexDesktopChineseRuntimePatch === 'enabled'
+      // on loopback -- for the whole Codex session. E-S3 made it opt-in behind a
+      // one-time question. yoyo typed his consent to opening it by default on
+      // 2026-12-03: without the patch the Chinese UI needs Codex's own Statsig
+      // gate, and once that gate is readable an API-key user who opens Settings
+      // freezes the window for minutes (a reconnect storm on Codex's `durable`
+      // host). An explicit 'disabled' -- the old 「暂不使用」 answer or 「跟随系统
+      // 语言」 -- is still honoured and keeps the port closed. config.toml is
+      // still never read as consent by itself: the default only applies to a
+      // Chinese (or not yet chosen) locale, see
+      // shouldDefaultToCodexDesktopChineseRuntimePatch.
+      const storedChoice = store.read().codexDesktopChineseRuntimePatch
+      injectChinese = storedChoice === 'enabled'
       try {
         const locale = await inspectCodexDesktopLocale()
+        if (storedChoice === undefined) {
+          injectChinese = shouldDefaultToCodexDesktopChineseRuntimePatch(locale)
+          patchByDefault = injectChinese
+        }
         if (shouldAutoConfigureCodexDesktopChineseLocale(locale)) {
           // Installations created before the locale flow have no override at
           // all. Persisting the Chinese default still costs nothing: the native
@@ -416,11 +430,12 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
         // unavailable; config.toml will still be honored by Codex itself.
       }
     }
-    const chineseSuspended = chineseOff && injectChinese === true
+    const chineseSuspended = chineseOff && injectChinese === true && !patchByDefault
     return launchCodexDesktopOperation(effectiveLaunchMode, target, {
       ...launchOptions,
-      injectChinese: chineseSuspended ? false : injectChinese,
+      injectChinese: chineseOff && injectChinese === true ? false : injectChinese,
       ...(chineseSuspended ? { chineseSuspended } : {}),
+      ...(patchByDefault && !chineseOff ? { chineseByDefault: true } : {}),
       repairPermissionModeVisibility,
     })
   }
