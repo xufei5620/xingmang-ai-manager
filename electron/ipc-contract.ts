@@ -531,6 +531,17 @@ export type AccountLoginSession = NewApiLoginSession
 export type AccountRevokeLoginSessionResult = NewApiRevokeLoginSessionResult
 export type AccountRevokeOtherLoginSessionsResult = NewApiRevokeOtherLoginSessionsResult
 export type AccountManagedCliKeysResult = ManagedCliKeySyncSummary
+
+/** 首页「画图技能为旧版本」那句点「更新」的结果（「星芒画图 skill 优化需求」A3）。 */
+export interface AccountImageSkillUpdateResult {
+  /** 客户改过的文件都已另存备份并换成这一版。 */
+  updated: boolean
+  /**
+   * 没换成时：是不是文件正被别的程序占着。给客户看的话由界面按这一项挑固定的一句；主进程的原话带着本机路径，
+   * 只进运行日志，不过这条通道。缺省 = 不是这个原因。
+   */
+  busy?: boolean
+}
 export type AccountManagedCliConfigurationResult = ManagedCliConfigurationOutcome
 export type LegalDocumentKind = NewApiLegalDocumentKind
 export type LegalDocument = NewApiLegalDocument
@@ -1625,6 +1636,7 @@ export interface XingmangInvokeContract {
     AccountSubscriptionPurchaseResult
   >
   syncManagedCliKeys: IpcInvokeDefinition<'account:sync-managed-cli-keys', [], AccountManagedCliKeysResult>
+  updateImageSkill: IpcInvokeDefinition<'account:update-image-skill', [], AccountImageSkillUpdateResult>
   configureManagedCliKeys: IpcInvokeDefinition<
     'account:configure-managed-clis',
     [input: AccountManagedCliConfigurationInput],
@@ -2121,6 +2133,7 @@ export const ipcInvokeChannels = {
   createAccountSubscriptionPayment: 'account:create-subscription-payment',
   purchaseAccountSubscriptionWithBalance: 'account:purchase-subscription-balance',
   syncManagedCliKeys: 'account:sync-managed-cli-keys',
+  updateImageSkill: 'account:update-image-skill',
   configureManagedCliKeys: 'account:configure-managed-clis',
   registerAccount: 'account:register',
   sendVerificationCode: 'account:send-verification-code',

@@ -178,6 +178,11 @@ export interface AccountBootstrapResult {
    * 首页运行环境卡对 Node.js 的说法走（Home 的 homeBootstrapWarnings）。缺省 = 没这回事。
    */
   drawingNeedsNode?: string
+  /**
+   * 画图技能里有客户改过、没自动换成新版的文件时主进程给的那串字（「星芒画图 skill 优化需求」A3）。不放进 warnings：
+   * 它不是这一轮没做成的事，首页单独出一句带「更新」的提示（image-skill-stale.ts）。缺省 = 没有。
+   */
+  imageSkillStale?: string
 }
 
 export type AccountBootstrapBridge = Pick<
@@ -666,6 +671,7 @@ export async function bootstrapAccountTools(
     ...(synchronized?.imageMcpWarning && synchronized.imageMcpNeedsNode
       ? { drawingNeedsNode: synchronized.imageMcpWarning }
       : {}),
+    ...(synchronized?.imageSkillStale ? { imageSkillStale: synchronized.imageSkillStale } : {}),
   }
 }
 
