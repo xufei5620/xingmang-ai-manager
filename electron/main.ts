@@ -2810,6 +2810,7 @@ if (!hasSingleInstanceLock) {
       audioAssets,
       mediaAssets,
       worksTransfer,
+      worksTransferForSite: (siteId) => ensureBusiness(siteId).worksTransfer,
       accountAssets: canvasProjectAssets,
       chatHistory: chatHistoryStore,
       videoStudioProjects: videoStudioProjectStore,

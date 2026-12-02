@@ -1,6 +1,6 @@
 // 主窗口业务通道的处理器：导出这段对话、「迁移到新电脑」的导出与导入。
 // #1070 第 7 步从 ipc.ts 原样搬来：按域一个文件，ipc.ts 只管组装，各域共用的东西在 context.ts。
-import { dialog } from 'electron'
+import { BrowserWindow, dialog, type IpcMainInvokeEvent, type OpenDialogOptions, type SaveDialogOptions } from 'electron'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
@@ -43,6 +43,19 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
       return null
     }
   }
+  function showOpenDialogForEvent(event: IpcMainInvokeEvent, dialogOptions: OpenDialogOptions) {
+    const parentWindow = BrowserWindow.fromWebContents(event.sender) ?? undefined
+    return parentWindow ? dialog.showOpenDialog(parentWindow, dialogOptions) : dialog.showOpenDialog(dialogOptions)
+  }
+  function showSaveDialogForEvent(event: IpcMainInvokeEvent, dialogOptions: SaveDialogOptions) {
+    const parentWindow = BrowserWindow.fromWebContents(event.sender) ?? undefined
+    return parentWindow ? dialog.showSaveDialog(parentWindow, dialogOptions) : dialog.showSaveDialog(dialogOptions)
+  }
+  interface ExportAccountIdentity {
+    userId: number
+    siteId: string
+    revision: number | null
+  }
   // 作品按账号分开存，带作品的导出、导入都要先登录。
   function currentUserId(): number {
     const session = accountService.getSessionState()
@@ -50,16 +63,37 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
     if (!userId) throw new Error('请先登录星芒账号')
     return userId
   }
+  function currentExportAccount(): ExportAccountIdentity {
+    const userId = currentUserId()
+    const siteId = accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
+    const revision = accountService.getSessionRevision?.() ?? null
+    return { userId, siteId, revision }
+  }
+  function assertSameExportAccount(expected: ExportAccountIdentity): void {
+    const session = accountService.getSessionState()
+    const userId = session.authenticated ? session.account?.userId : undefined
+    const siteId = accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
+    const revision = accountService.getSessionRevision?.() ?? null
+    if (!userId || userId !== expected.userId || siteId !== expected.siteId || revision !== expected.revision) {
+      throw new Error('账号会话已变更，请重新导出')
+    }
+  }
   function worksTransfer() {
     if (!options.worksTransfer) throw new Error('作品库未就绪')
     return options.worksTransfer
   }
+  function worksTransferForSite(siteId: string) {
+    if (options.worksTransferForSite && (siteId === 'solov' || siteId === 'solov-api')) {
+      return options.worksTransferForSite(siteId)
+    }
+    return worksTransfer()
+  }
   // 最近一次「导入」选的那份文件旁边的作品和画布项目：路径只留在这里，渲染层拿 token 来导，交不进别的位置。
   // 只认最近一次，导一次就作废。
   let pendingWorks: { token: string; folder: string; manifest: ParsedWorksManifest; canvas?: CanvasProjectsImportSource } | null = null
-  registerTrustedHandler('chat-history:export-text', async (_event, input: unknown) => {
+  registerTrustedHandler('chat-history:export-text', async (event, input: unknown) => {
     const { title, text } = parseChatConversationExport(input)
-    const result = await dialog.showSaveDialog({
+    const result = await showSaveDialogForEvent(event, {
       title: '导出这段对话',
       defaultPath: path.join(downloadsDirectory(), conversationFileName(title)),
       filters: [{ name: '文本文件', extensions: ['txt'] }],
@@ -78,18 +112,19 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
   })
   // 「迁移到新电脑」：设置由这里自己从 settings.json 和系统界面设置里挑，渲染层只交对话和视频；文件里没有 Key、
   // 密码和登录状态（data-transfer.ts）。带作品时作品是哪些由这里按当前账号找，渲染层只说要不要。
-  registerTrustedHandler('data-transfer:export', async (_event, input: unknown) => {
+  registerTrustedHandler('data-transfer:export', async (event, input: unknown) => {
     const exportInput = parseDataTransferExportInput(input)
     const now = new Date()
     const settings = service.readStoredConfig()
     const anonymousUsage = anonymousUsageHere()
     const counts = { conversations: exportInput.conversations.length, videoProjects: exportInput.videoProjects?.length ?? 0 }
     if (exportInput.includeWorks) {
-      const userId = currentUserId()
-      const transfer = worksTransfer()
+      // 选文件夹前先验证账号未在切换并锁定当前站点实例；选文件夹期间不占用 accountWork，免得阻塞账号切换 quiesce。
+      const starting = options.accountWork ? options.accountWork.run(() => currentExportAccount()) : currentExportAccount()
+      const transfer = worksTransferForSite(starting.siteId)
       // 对话太多、一份文件放不下的，选位置之前就说。
       buildDataTransferFile(settings, exportInput, now, anonymousUsage, summarizeAccountWorks([]))
-      const picked = await dialog.showOpenDialog({
+      const picked = await showOpenDialogForEvent(event, {
         title: '选择导出位置',
         buttonLabel: '保存到此处',
         defaultPath: downloadsDirectory(),
@@ -97,11 +132,16 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
       })
       const parentDirectory = picked.canceled ? undefined : picked.filePaths[0]
       if (!parentDirectory) return null
-      const written = await transfer.exportTo(userId, {
-        parentDirectory,
-        folderName: dataTransferFolderName(now),
-        dataContent: (works) => buildDataTransferFile(settings, exportInput, now, anonymousUsage, works),
-      })
+      // 真正复制落盘放进 accountWork，并再次核对站点、账号与会话版本：弹窗期间切站或换号时绝不串号导出。
+      const runExport = async () => {
+        assertSameExportAccount(starting)
+        return transfer.exportTo(starting.userId, {
+          parentDirectory,
+          folderName: dataTransferFolderName(now),
+          dataContent: (works) => buildDataTransferFile(settings, exportInput, now, anonymousUsage, works),
+        })
+      }
+      const written = options.accountWork ? await options.accountWork.run(runExport) : await runExport()
       // 读不了、没导出的那几件（被别的程序占着、导出途中被改过）客户那句不说，客服看日志知道。
       if (written.skipped) options.runtimeLog.log('warn', 'data-transfer', 'works.export.skipped', '有几件作品读不了，没有导出', { skipped: written.skipped })
       rememberExportedFile(written.dataFilePath)
@@ -112,7 +152,7 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
       }
     }
     const content = buildDataTransferFile(settings, exportInput, now, anonymousUsage)
-    const result = await dialog.showSaveDialog({
+    const result = await showSaveDialogForEvent(event, {
       title: '导出聊天记录和设置',
       defaultPath: path.join(downloadsDirectory(), dataTransferFileName(now)),
       filters: [{ name: '星芒聊天记录与设置', extensions: ['json'] }],
@@ -125,9 +165,9 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
   // 只读、只解析，什么都不写：对话、视频交给渲染层逐条校验后合并，设置由渲染层走 settings:save（匿名使用统计
   // 走系统界面设置那条，长期嘱咐走保存嘱咐那条），改过的那几项先问用户。作品在这里只看旁边有没有「作品」文件夹、清单读不读得出来，
   // 导不导等渲染层把对话和设置弄完再走 data-transfer:import-works。
-  registerTrustedHandler('data-transfer:import', async () => {
+  registerTrustedHandler('data-transfer:import', async (event) => {
     pendingWorks = null
-    const result = await dialog.showOpenDialog({
+    const result = await showOpenDialogForEvent(event, {
       title: '选择导出的聊天记录和设置',
       properties: ['openFile'],
       filters: [{ name: '星芒聊天记录与设置', extensions: ['json'] }],
