@@ -1,0 +1,49 @@
+# 临时：找星芒这边能不能让 Codex 桌面端设置页不卡（云端对话那条连接不狂重连），核完就删
+name: tmp-codex-desktop-settings-loading
+
+on:
+  push:
+    branches: [claude/project-thread-qj4avq]
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download official Windows package
+        run: |
+          set -eu
+          mkdir -p /tmp/probe && cd /tmp/probe
+          curl -fsSL --max-time 900 https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix -o pkg.msix
+          ASAR=$(unzip -Z1 pkg.msix | grep -E '(^|/)resources/app\.asar$' | head -1)
+          unzip -o -q pkg.msix "$ASAR" -d x
+          npx --yes @electron/asar@3.2.17 extract "x/$ASAR" out 2>&1 | grep -v "^ *at " | tail -5 || true
+      - name: Analyze
+        run: python3 -I "$GITHUB_WORKSPACE/.github/probe-tmp/analyze.py" /tmp/probe/out | head -c 600000
+
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, forcedapi]
+    runs-on: windows-2025
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install CDP client
+        shell: pwsh
+        run: |
+          Set-Location .github/probe-tmp
+          npm init -y | Out-Null
+          npm install --no-audit --no-fund playwright-core@1.62.0
+      - name: Install, open settings, count durable reconnects
+        shell: powershell
+        run: ./.github/probe-tmp/win-run.ps1 -Net open -Launch plain -Rounds 1 -Variant ${{ matrix.variant }}
