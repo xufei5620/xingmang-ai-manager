@@ -5,6 +5,7 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 
 const round = process.argv[2] ?? '1'
+setTimeout(() => { console.log('[driver] watchdog exit'); process.exit(0) }, 17 * 60 * 1000).unref()
 const port = Number(process.argv[3] ?? '9229')
 const started = Date.now()
 function t() {
@@ -158,6 +159,96 @@ async function openSettings() {
   return null
 }
 
+
+// 浏览器那一层的跟踪：取样在别的线程，界面主线程卡死也录得到
+const bcdp = await browser.newBrowserCDPSession()
+let tracingOn = false
+let tracingStartedAt = 0
+async function startTracing() {
+  try {
+    await bcdp.send('Tracing.start', { transferMode: 'ReturnAsStream', traceConfig: { recordMode: 'recordContinuously', includedCategories: ['disabled-by-default-v8.cpu_profiler', 'toplevel', 'v8.execute'] } })
+    tracingOn = true
+    tracingStartedAt = Date.now()
+    log('tracing started')
+  } catch (error) { log('tracing start failed', squash(error.message, 200)) }
+}
+async function stopTracingAndSummarize() {
+  if (!tracingOn) return
+  tracingOn = false
+  try {
+    const complete = new Promise((res) => bcdp.once('Tracing.tracingComplete', res))
+    await bcdp.send('Tracing.end')
+    const { stream } = await complete
+    const parts = []
+    for (;;) {
+      const r = await bcdp.send('IO.read', { handle: stream, size: 4 << 20 })
+      parts.push(r.base64Encoded ? Buffer.from(r.data, 'base64').toString('utf8') : r.data)
+      if (r.eof) break
+    }
+    await bcdp.send('IO.close', { handle: stream }).catch(() => {})
+    const raw = parts.join('')
+    log('trace bytes', raw.length)
+    const parsed = JSON.parse(raw)
+    const events = Array.isArray(parsed) ? parsed : parsed.traceEvents
+    const names = new Map()
+    for (const ev of events) if (ev.name === 'process_name' || ev.name === 'thread_name') names.set(`${ev.pid}:${ev.name === 'thread_name' ? ev.tid : ''}`, ev.args?.name)
+    // top-level task time per pid/thread
+    const busy = new Map()
+    const byName = new Map()
+    for (const ev of events) {
+      if (ev.ph !== 'X' || typeof ev.dur !== 'number') continue
+      if (ev.name === 'ThreadControllerImpl::RunTask' || ev.name === 'RunTask') {
+        const k = `${ev.pid}:${ev.tid}`
+        busy.set(k, (busy.get(k) ?? 0) + ev.dur)
+      }
+      if (['FunctionCall', 'EvaluateScript', 'v8.run', 'Layout', 'UpdateLayoutTree', 'Paint', 'PrePaint', 'Layerize', 'ParseHTML', 'MinorGC', 'MajorGC', 'V8.GC_SCAVENGER', 'V8.GC_MARK_COMPACTOR', 'TimerFire', 'EventDispatch', 'FireAnimationFrame', 'v8.callFunction', 'V8.Execute'].includes(ev.name)) {
+        const k = `${ev.pid} ${ev.name}`
+        byName.set(k, (byName.get(k) ?? 0) + ev.dur)
+      }
+    }
+    for (const [k, v] of [...busy.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6)) log('TRACE busy', k, names.get(`${k.split(':')[0]}:`) ?? '', names.get(k) ?? '', Math.round(v / 1000), 'ms')
+    for (const [k, v] of [...byName.entries()].sort((a, b) => b[1] - a[1]).slice(0, 14)) log('TRACE kind', k, Math.round(v / 1000), 'ms')
+    // CPU samples
+    const nodes = new Map()
+    const counts = new Map()
+    for (const ev of events) {
+      if (ev.name !== 'ProfileChunk') continue
+      const prof = ev.args?.data?.cpuProfile
+      if (!prof) continue
+      const base = `${ev.pid}:${ev.id}`
+      for (const n of prof.nodes ?? []) nodes.set(`${base}:${n.id}`, { cf: n.callFrame, parent: n.parent == null ? null : `${base}:${n.parent}`, pid: ev.pid })
+      for (const sid of prof.samples ?? []) { const key = `${base}:${sid}`; counts.set(key, (counts.get(key) ?? 0) + 1) }
+    }
+    const perPid = new Map()
+    for (const [k, c] of counts) { const pid = k.split(':')[0]; perPid.set(pid, (perPid.get(pid) ?? 0) + c) }
+    log('TRACE samples per pid', JSON.stringify([...perPid.entries()]))
+    const top = [...perPid.entries()].sort((a, b) => b[1] - a[1])[0]
+    if (!top) return
+    const [pid, total] = top
+    const self = new Map()
+    const incl = new Map()
+    const label = (cf) => `${cf.functionName || '(anon)'} ${String(cf.url || '').split('/').pop()}:${cf.lineNumber}:${cf.columnNumber}`
+    for (const [k, c] of counts) {
+      if (!k.startsWith(`${pid}:`)) continue
+      const n = nodes.get(k)
+      if (!n) continue
+      self.set(label(n.cf), (self.get(label(n.cf)) ?? 0) + c)
+      const seen = new Set()
+      let cur = n
+      let depth = 0
+      while (cur && depth < 200) {
+        const l = label(cur.cf)
+        if (!seen.has(l)) { seen.add(l); incl.set(l, (incl.get(l) ?? 0) + c) }
+        cur = cur.parent ? nodes.get(cur.parent) : null
+        depth += 1
+      }
+    }
+    for (const [k, v] of [...self.entries()].sort((a, b) => b[1] - a[1]).slice(0, 25)) log('TRACE self', pid, `${(100 * v / total).toFixed(1)}%`, k)
+    for (const [k, v] of [...incl.entries()].sort((a, b) => b[1] - a[1]).slice(0, 45)) log('TRACE incl', pid, `${(100 * v / total).toFixed(1)}%`, k)
+  } catch (error) { log('tracing summarize failed', squash(error.message, 300)) }
+}
+
+await startTracing()
 const how = await openSettings()
 log('settings opened via', how, 'url', page.url())
 log('clickables in settings', squash((await clickables()).join(' | '), 2000))
@@ -218,7 +309,6 @@ function cpu() {
 async function diagnose(label) {
   log('DIAG', label, 'eval', await evalLatency())
   log('DIAG', label, 'cpu', cpu())
-  for (const line of await profileRenderer(6)) log('DIAG', label, 'profile', line)
   for (const line of codexLogTail(40)) log('DIAG', label, 'log', squash(line, 420))
 }
 
@@ -232,8 +322,8 @@ for (const [name, pattern] of [['config', '^(配置|Configuration)$'], ['persona
   let sawLoading = false
   let last = ''
   let doneAt = null
-  const diagAt = [20_000, 90_000, 200_000]
-  while (Date.now() - clickedAt < 300_000) {
+  const diagAt = [30_000, 100_000]
+  while (Date.now() - clickedAt < 150_000) {
     const text = await Promise.race([bodyText(), new Promise((res) => setTimeout(() => res('<<bodyText timeout 20s>>'), 20000))])
     if (text !== last) {
       log(name, '|', text.slice(-700))
@@ -241,13 +331,14 @@ for (const [name, pattern] of [['config', '^(配置|Configuration)$'], ['persona
     }
     if (loadingPattern.test(text) || text.startsWith('<<')) sawLoading = true
     else if (Date.now() - clickedAt > 3000) { doneAt = Date.now(); break }
+    if (tracingOn && Date.now() - tracingStartedAt > 120_000) await stopTracingAndSummarize()
     if (diagAt.length && Date.now() - clickedAt > diagAt[0]) {
       diagAt.shift()
       await diagnose(`${name}@${Math.round((Date.now() - clickedAt) / 1000)}s`)
     }
     await new Promise((r) => setTimeout(r, 1000))
   }
-  log(name, 'RESULT', doneAt ? 'loaded' : 'STILL LOADING after 300s', 'sawLoading', sawLoading, 'ms', (doneAt ?? Date.now()) - clickedAt)
+  log(name, 'RESULT', doneAt ? 'loaded' : 'STILL LOADING after 150s', 'sawLoading', sawLoading, 'ms', (doneAt ?? Date.now()) - clickedAt)
   if (!doneAt) {
     log('retry: click 常规 then', name, 'again')
     await clickExact('^(常规|General)$')
@@ -257,5 +348,6 @@ for (const [name, pattern] of [['config', '^(配置|Configuration)$'], ['persona
     log(name, 'after retry |', (await bodyText()).slice(-700))
   }
 }
+await stopTracingAndSummarize()
 await browser.close().catch(() => {})
 log('driver done')

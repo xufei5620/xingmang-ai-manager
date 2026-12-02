@@ -140,7 +140,7 @@ foreach ($round in 1..$Rounds) {
   "args $launchArgs"
   $launchedPid = [ProbeActivation]::Activate($aumid, $launchArgs)
   "pid $launchedPid"
-  cmd /c "node `"$probe\win-driver.mjs`" $round $port 2>&1"
+  cmd /c "node --max-old-space-size=6144 `"$probe\win-driver.mjs`" $round $port 2>&1"
   Write-Host "== processes"
   Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($pkg.InstallLocation, [StringComparison]::OrdinalIgnoreCase) } | Select-Object Name, Id, StartTime | Format-Table -AutoSize | Out-String
   Write-Host "== runtime cache"
