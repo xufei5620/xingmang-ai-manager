@@ -14,9 +14,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { net: slow, launch: plain }
+          - { net: open, launch: plain, rounds: 3 }
     runs-on: windows-2025
-    timeout-minutes: 50
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,4 +29,4 @@ jobs:
           npm install --no-audit --no-fund playwright-core@1.62.0
       - name: Install, open twice, time settings pages
         shell: powershell
-        run: ./.github/probe-tmp/win-run.ps1 -Net ${{ matrix.net }} -Launch ${{ matrix.launch }}
+        run: ./.github/probe-tmp/win-run.ps1 -Net ${{ matrix.net }} -Launch ${{ matrix.launch }} -Rounds ${{ matrix.rounds }}

@@ -1,5 +1,5 @@
 # 临时探测：在干净的 Windows 机器上装官方 Codex 桌面端，按星芒的样子写好配置，打开两次，计时设置里两页。核完就删。
-param([string]$Net = 'open', [string]$Launch = 'plain')
+param([string]$Net = 'open', [string]$Launch = 'plain', [int]$Rounds = 2)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $probe = Join-Path $env:GITHUB_WORKSPACE '.github\probe-tmp'
@@ -132,7 +132,7 @@ function Stop-Codex {
   Start-Sleep -Seconds 3
 }
 
-foreach ($round in 1, 2) {
+foreach ($round in 1..$Rounds) {
   Write-Host "== round $round launch"
   $port = 9229 + $round
   $launchArgs = "--remote-debugging-port=$port --remote-debugging-address=127.0.0.1 --remote-allow-origins=http://127.0.0.1:$port --lang=zh-CN"

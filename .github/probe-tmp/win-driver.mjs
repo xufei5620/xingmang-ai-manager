@@ -1,5 +1,8 @@
 // 临时探测：连上刚打开的 Codex 桌面端（调试口），打开设置里的「配置」「个性化」，记下多久能读出来。核完就删。
 import { chromium } from 'playwright-core'
+import fs from 'node:fs'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
 
 const round = process.argv[2] ?? '1'
 const port = Number(process.argv[3] ?? '9229')
@@ -160,6 +163,65 @@ log('settings opened via', how, 'url', page.url())
 log('clickables in settings', squash((await clickables()).join(' | '), 2000))
 const loadingPattern = /Loading settings|正在加载设置|加载设置|加载中|Loading/
 
+function codexLogTail(maxLines) {
+  try {
+    const pk = path.join(process.env.LOCALAPPDATA, 'Packages')
+    const files = []
+    for (const d of fs.readdirSync(pk).filter((n) => n.startsWith('OpenAI.Codex'))) {
+      const root = path.join(pk, d, 'LocalCache', 'Local', 'Codex', 'Logs')
+      const walk = (dir) => { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const f = path.join(dir, e.name); if (e.isDirectory()) walk(f); else files.push(f) } }
+      if (fs.existsSync(root)) walk(root)
+    }
+    const lines = []
+    for (const f of files) {
+      for (const line of fs.readFileSync(f, 'utf8').split(/\r?\n/)) if (line) lines.push(line)
+    }
+    lines.sort()
+    return lines.filter((l) => !/hostId=durable|remote_connections\.manager_state_set|windows_core_runtime_component/.test(l)).slice(-maxLines)
+  } catch (error) {
+    return [`<<log read failed ${error.message}>>`]
+  }
+}
+async function evalLatency() {
+  const t0 = Date.now()
+  const r = await Promise.race([page.evaluate(() => 1 + 1).then(() => 'ok'), new Promise((res) => setTimeout(() => res('TIMEOUT>15s'), 15000))])
+  return `${r} ${Date.now() - t0}ms`
+}
+async function profileRenderer(seconds) {
+  try {
+    const cdp = await page.context().newCDPSession(page)
+    await cdp.send('Profiler.enable')
+    await cdp.send('Profiler.start')
+    await new Promise((r) => setTimeout(r, seconds * 1000))
+    const { profile } = await cdp.send('Profiler.stop')
+    const total = profile.samples.length || 1
+    const agg = new Map()
+    for (const n of profile.nodes) {
+      const cf = n.callFrame
+      const key = `${cf.functionName || '(anon)'} ${cf.url.split('/').pop()}:${cf.lineNumber}:${cf.columnNumber}`
+      agg.set(key, (agg.get(key) ?? 0) + (n.hitCount ?? 0))
+    }
+    const top = [...agg.entries()].sort((a, b) => b[1] - a[1]).slice(0, 15).map(([k, v]) => `${(100 * v / total).toFixed(1)}% ${k}`)
+    await cdp.detach().catch(() => {})
+    return top
+  } catch (error) {
+    return [`<<profile failed ${squash(error.message, 200)}>>`]
+  }
+}
+function cpu() {
+  try {
+    return execFileSync('powershell', ['-NoProfile', '-Command', "Get-Process | Where-Object { $_.Path -like '*OpenAI.Codex*' } | Sort-Object CPU -Descending | Select-Object -First 8 Name,Id,@{n='CPU';e={[int]$_.CPU}},@{n='MB';e={[int]($_.WS/1MB)}} | Format-Table -HideTableHeaders | Out-String -Width 200"], { encoding: 'utf8', timeout: 20000 }).trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean).join(' ; ')
+  } catch (error) {
+    return `<<cpu failed ${error.message}>>`
+  }
+}
+async function diagnose(label) {
+  log('DIAG', label, 'eval', await evalLatency())
+  log('DIAG', label, 'cpu', cpu())
+  for (const line of await profileRenderer(6)) log('DIAG', label, 'profile', line)
+  for (const line of codexLogTail(40)) log('DIAG', label, 'log', squash(line, 420))
+}
+
 for (const [name, pattern] of [['config', '^(配置|Configuration)$'], ['personalization', '^(个性化|Personali[sz]ation)$']]) {
   const clickedAt = Date.now()
   const hit = await clickExact(pattern)
@@ -170,17 +232,30 @@ for (const [name, pattern] of [['config', '^(配置|Configuration)$'], ['persona
   let sawLoading = false
   let last = ''
   let doneAt = null
-  while (Date.now() - clickedAt < 420_000) {
-    const text = await bodyText()
+  const diagAt = [20_000, 90_000, 200_000]
+  while (Date.now() - clickedAt < 300_000) {
+    const text = await Promise.race([bodyText(), new Promise((res) => setTimeout(() => res('<<bodyText timeout 20s>>'), 20000))])
     if (text !== last) {
-      log(name, '|', text)
+      log(name, '|', text.slice(-700))
       last = text
     }
-    if (loadingPattern.test(text)) sawLoading = true
+    if (loadingPattern.test(text) || text.startsWith('<<')) sawLoading = true
     else if (Date.now() - clickedAt > 3000) { doneAt = Date.now(); break }
+    if (diagAt.length && Date.now() - clickedAt > diagAt[0]) {
+      diagAt.shift()
+      await diagnose(`${name}@${Math.round((Date.now() - clickedAt) / 1000)}s`)
+    }
     await new Promise((r) => setTimeout(r, 1000))
   }
-  log(name, 'RESULT', doneAt ? 'loaded' : 'STILL LOADING after 420s', 'sawLoading', sawLoading, 'ms', (doneAt ?? Date.now()) - clickedAt)
+  log(name, 'RESULT', doneAt ? 'loaded' : 'STILL LOADING after 300s', 'sawLoading', sawLoading, 'ms', (doneAt ?? Date.now()) - clickedAt)
+  if (!doneAt) {
+    log('retry: click 常规 then', name, 'again')
+    await clickExact('^(常规|General)$')
+    await new Promise((r) => setTimeout(r, 3000))
+    await clickExact(pattern)
+    await new Promise((r) => setTimeout(r, 8000))
+    log(name, 'after retry |', (await bodyText()).slice(-700))
+  }
 }
 await browser.close().catch(() => {})
 log('driver done')
