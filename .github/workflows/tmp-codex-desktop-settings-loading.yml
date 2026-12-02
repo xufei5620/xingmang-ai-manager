@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   static:
+    if: contains(github.event.head_commit.message, '[static]')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -28,6 +29,7 @@ jobs:
         run: python3 -I "$GITHUB_WORKSPACE/.github/probe-tmp/analyze.py" /tmp/probe/out | head -c 600000
 
   probe:
+    if: contains(github.event.head_commit.message, '[win]')
     strategy:
       fail-fast: false
       matrix:
