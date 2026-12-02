@@ -14,11 +14,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { net: open, launch: plain }
-          - { net: blocked, launch: plain }
-          - { net: blocked, launch: fastfail }
+          - { net: slow, launch: plain }
     runs-on: windows-2025
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with:

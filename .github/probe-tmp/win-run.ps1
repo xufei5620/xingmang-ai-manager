@@ -74,13 +74,24 @@ XINGMANG_IMAGE_CONFIG_PATH = "$cfgPath"
 [System.IO.File]::WriteAllText("$codexHome\auth.json", '{"OPENAI_API_KEY":"sk-probe-not-a-real-key"}', [System.Text.UTF8Encoding]::new($false))
 Get-Content "$codexHome\config.toml"
 
-if ($Net -eq 'blocked') {
-  Write-Host "== blackhole hosts (like a network that cannot reach these)"
-  $names = @('chatgpt.com','ab.chatgpt.com','www.chatgpt.com','api.openai.com','auth.openai.com','openai.com','cdn.openai.com','persistent.oaistatic.com','cdn.oaistatic.com','statsigcdn.openai.com','api.oaistatsig.com','featureassets.org','prodregistryv2.org','api.statsig.com','events.statsigapi.net','statsigapi.net','featuregates.org','github.com','raw.githubusercontent.com','objects.githubusercontent.com','codeload.github.com','release-assets.githubusercontent.com','registry.npmjs.org','o207216.ingest.sentry.io','sentry.io')
+$blockNames = @('chatgpt.com','www.chatgpt.com','api.openai.com','auth.openai.com','openai.com','cdn.openai.com','cdn.oaistatic.com','github.com','raw.githubusercontent.com','objects.githubusercontent.com','codeload.github.com','release-assets.githubusercontent.com','registry.npmjs.org','sentry.io')
+$statsigNames = @('ab.chatgpt.com','statsigcdn.openai.com','api.oaistatsig.com','featureassets.org','prodregistryv2.org','api.statsig.com','events.statsigapi.net','statsigapi.net','featuregates.org')
+if ($Net -eq 'blocked' -or $Net -eq 'slow') {
+  $names = $blockNames
+  if ($Net -eq 'blocked') { $names = $names + $statsigNames + @('persistent.oaistatic.com') }
+  Write-Host "== blackhole hosts: $($names -join ', ')"
+  if ($Net -eq 'slow') {
+    $real = ([System.Net.Dns]::GetHostAddresses('persistent.oaistatic.com') | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1).IPAddressToString
+    "persistent.oaistatic.com real address $real, throttled to 40 KB/s"
+    $slow = Start-Process -FilePath node -ArgumentList "`"$probe\slow-relay.mjs`" $real 40000" -PassThru -NoNewWindow -RedirectStandardOutput "$work\slow.out" -RedirectStandardError "$work\slow.err"
+    Start-Sleep -Seconds 2
+    Add-Content -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Value '127.0.0.1 persistent.oaistatic.com'
+  }
   $lines = $names | ForEach-Object { "192.0.2.1 $_" }
   Add-Content -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Value $lines
   ipconfig /flushdns | Out-Null
   try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 8 -Uri 'https://chatgpt.com/' | Out-Null; 'chatgpt.com still reachable?!' } catch { "chatgpt.com blocked: $($_.Exception.Message)" }
+  if ($Net -eq 'slow') { $sw = [Diagnostics.Stopwatch]::StartNew(); try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 20 -Uri 'https://persistent.oaistatic.com/codex-primary-runtime/latest/win32-x64/LATEST.json' | Select-Object -ExpandProperty Content } catch { "slow check failed: $($_.Exception.Message)" }; "slow check took $($sw.ElapsedMilliseconds) ms" }
 }
 
 Add-Type -TypeDefinition @'

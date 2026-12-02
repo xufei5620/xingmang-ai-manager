@@ -170,7 +170,7 @@ for (const [name, pattern] of [['config', '^(配置|Configuration)$'], ['persona
   let sawLoading = false
   let last = ''
   let doneAt = null
-  while (Date.now() - clickedAt < 240_000) {
+  while (Date.now() - clickedAt < 420_000) {
     const text = await bodyText()
     if (text !== last) {
       log(name, '|', text)
@@ -180,7 +180,7 @@ for (const [name, pattern] of [['config', '^(配置|Configuration)$'], ['persona
     else if (Date.now() - clickedAt > 3000) { doneAt = Date.now(); break }
     await new Promise((r) => setTimeout(r, 1000))
   }
-  log(name, 'RESULT', doneAt ? 'loaded' : 'STILL LOADING after 240s', 'sawLoading', sawLoading, 'ms', (doneAt ?? Date.now()) - clickedAt)
+  log(name, 'RESULT', doneAt ? 'loaded' : 'STILL LOADING after 420s', 'sawLoading', sawLoading, 'ms', (doneAt ?? Date.now()) - clickedAt)
 }
 await browser.close().catch(() => {})
 log('driver done')
