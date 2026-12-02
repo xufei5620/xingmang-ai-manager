@@ -238,6 +238,9 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'account:create-subscription-payment': { log: 'normal', account: 'scoped' },
   'account:purchase-subscription-balance': { log: 'normal', account: 'scoped' },
   'account:sync-managed-cli-keys': { label: '四组 CLI Key 初始化', log: 'quiet-success', account: 'scoped' },
+  // 换的是本机技能文件夹里的文件，可同一个文件夹里还放着当前账号的画图密钥，换账号那一轮同步也要写它：
+  // 跟上面那条同步一样算账号工作，换账号等它换完再动手。
+  'account:update-image-skill': { label: '画图技能更新', log: 'normal', account: 'scoped' },
   'account:configure-managed-clis': { label: '四组 CLI 配置写入', log: 'quiet-success', account: 'scoped' },
   'account:register': { label: '星芒账号注册', log: 'normal', account: 'none' },
   'account:send-verification-code': { label: '星芒账号邮箱验证码发送', log: 'normal', account: 'none' },

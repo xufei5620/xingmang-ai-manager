@@ -355,6 +355,7 @@ let nextInstallHeld = false
 let releaseInstall: (error?: string) => void = () => undefined
 // 同主进程：Node.js 按 runtime:node 一个键排队，没装完时再要一次拿到的是同一次（installation-queue.ts）。
 let nodeInstallInFlight: ReturnType<XingmangApi['installNodeRuntime']> | null = null
+let imageSkillUpdated = false
 let nextNodeInstallHeld = false
 let releaseNodeInstall: () => void = () => undefined
 // ?chatImport：聊天记录存在内存里（读写同主进程那份的规矩），「迁移到新电脑」导入的文件里有一个旧电脑上的对话（R28-2）。
@@ -1104,9 +1105,20 @@ const methods = {
     // 同主进程：已下线的 Gemini CLI 不再领 Key。
     const providers = ['claude', 'codex', 'grok'] as ProviderId[]
     const regrouped = providers.filter((provider) => query.get('regrouped') === provider)
-    const result = { ready: providers.map((provider) => ({ provider, group: `${provider}-group`, name: `${provider}-key` })), failed: [], ...(regrouped.length ? { regrouped } : {}) }
+    // ?imageSkillStale：画图技能里有客户改过的文件、没自动换成新版，首页出带「更新」的那句；点过「更新」换好以后不再带。
+    const imageSkillStale = query.has('imageSkillStale') && !imageSkillUpdated ? { imageSkillStale: '0123456789abcdef0123456789abcdef' } : {}
+    const result = { ready: providers.map((provider) => ({ provider, group: `${provider}-group`, name: `${provider}-key` })), failed: [], ...(regrouped.length ? { regrouped } : {}), ...imageSkillStale }
     if (!query.has('bootstrapPending')) return result
     return new Promise<typeof result>((resolve) => { releaseBootstrap = () => resolve(result) })
+  },
+  // ?imageSkillUpdate=busy：文件被占着没换成；=failed：别的原因没换成；=throw：主进程直接报错。缺省 = 换好了。
+  updateImageSkill: async () => {
+    const outcome = query.get('imageSkillUpdate')
+    if (outcome === 'throw') throw new Error("EPERM: operation not permitted, open 'C:\\Users\\fixture\\.claude\\skills\\images\\SKILL.md'")
+    if (outcome === 'busy') return { updated: false, busy: true }
+    if (outcome === 'failed') return { updated: false }
+    imageSkillUpdated = true
+    return { updated: true }
   },
   configureManagedCliKeys: async (input) => {
     const configured: ProviderId[] = []

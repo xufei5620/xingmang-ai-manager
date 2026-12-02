@@ -315,6 +315,29 @@ describe('account managed Key bootstrap', () => {
     expect(result.networkBlocked).toBe(false)
   })
 
+  it('hands the stale picture skill mark to the home page without calling it a warning', async () => {
+    const current = config()
+    const mark = '0123456789abcdef0123456789abcdef'
+    const api: AccountBootstrapBridge = {
+      getAccountSession: vi.fn(async () => ({ authenticated: true, account: { userId: 17, username: 'member', quota: 0, usedQuota: 0, group: 'default', role: 1 } })),
+      syncManagedCliKeys: vi.fn(async () => ({ ready: [], failed: [], imageSkillStale: mark })),
+      scanSystem: vi.fn(async () => system([])),
+      getSettings: vi.fn(async () => settings),
+      getConfig: vi.fn(async () => structuredClone(current)),
+      configureManagedCliKeys: vi.fn(async () => ({ configured: [], failed: [] })),
+    }
+
+    const result = await bootstrapAccountTools(api, 17, undefined, 'restore', undefined, memoryStorage())
+
+    // The customer changed those files on purpose: nothing went wrong this round, so no warning and no retry button.
+    expect(result.imageSkillStale).toBe(mark)
+    expect(result.warnings).toEqual([])
+    expect(result.networkBlocked).toBe(false)
+
+    const quiet = await bootstrapAccountTools({ ...api, syncManagedCliKeys: vi.fn(async () => ({ ready: [], failed: [] })) }, 17, undefined, 'restore', undefined, memoryStorage())
+    expect('imageSkillStale' in quiet).toBe(false)
+  })
+
   it('keeps key sync failures of tools that are not installed off the home banner', async () => {
     const current = config()
     const api: AccountBootstrapBridge = {

@@ -73,6 +73,7 @@ import { accelerationStateLogKey } from './ipc/handler-log'
 import { parseAppUninstallRequest, parseDiagnosticsRunOptions, parseExternalClientScanOptions, parseNodeRuntimeInstallRequest, parseUpdateDownloadOptions } from './ipc/parsers/system'
 import { parseRunningToolsProviders } from './ipc/parsers/tools'
 import { videoStudioMusicName } from './ipc/handlers/ai-video'
+import { describeImageSkillUpdate, staleImageSkillMark } from './ipc/handlers/account-keys'
 import { createRemoteFeatureGate } from './remote-feature-gate'
 import type { AntigravityKeyResolver, AntigravityService } from './antigravity-service'
 import { parseAntigravitySourceTarget, parseAntigravityTarget } from './ipc/handlers/antigravity'
@@ -2539,15 +2540,92 @@ describe('registerIpcHandlers', () => {
     })
 
     try {
-      const summary = await electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent()) as { imageSkillWarning?: string }
+      const summary = await electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent()) as { imageSkillWarning?: string; imageSkillStale?: string }
       // Kept on purpose, so it is no reason to tell the customer the sync went wrong.
       expect(summary.imageSkillWarning).toBeUndefined()
+      // The home page gets a mark instead: no path, no file name, nothing the customer wrote.
+      expect(summary.imageSkillStale).toMatch(/^[0-9a-f]{32}$/)
       expect(fs.readFileSync(path.join(directory, 'SKILL.md'), 'utf8')).toBe('---\nname: images\n---\n我改过\n')
       expect(runtimeLog.log).toHaveBeenCalledWith('warn', 'account', 'xingmang-ai-skill.stale',
         '画图技能没有更新到这一版：~/.agents/skills/images 里有改过的文件（SKILL.md），留着没动')
     } finally {
       fs.rmSync(userHome, { recursive: true, force: true })
     }
+  })
+
+  it('replaces the edited picture skill only when the customer asks, keeps their copy, and stops reporting it', async () => {
+    const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
+    const bundledRoot = resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..'))
+    const directory = path.join(userHome, '.agents', 'skills', 'images')
+    fs.mkdirSync(directory, { recursive: true })
+    fs.writeFileSync(path.join(directory, '.xingmang-managed.json'), '{"version":1,"files":{}}\n')
+    const edited = '---\nname: images\n---\n我改过\n'
+    fs.writeFileSync(path.join(directory, 'SKILL.md'), edited)
+    const service = serviceStub()
+    vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://xm.solov.cc/v1' } } } as never)
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 9 } } as never)
+    vi.mocked(accountService.listUsableGroups).mockResolvedValue([
+      { name: '图片模型-中转/订阅', description: '', ratio: 1 },
+    ])
+    vi.mocked(accountService.provisionCliKey).mockImplementation(async (input) => ({
+      id: 7, name: input?.name ?? 'key', key: 'sk-ipc-image-key-1234567890',
+    }))
+    const { runtimeLog } = register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, {
+      read: vi.fn(async () => []), save: vi.fn(), remove: vi.fn(), captureRevision: vi.fn(() => 1),
+    }, {
+      xingmangAiSkill: { bundledRoot, userHome },
+    })
+
+    try {
+      const sync = electronMocks.handlers.get('account:sync-managed-cli-keys')!
+      const before = await sync(trustedEvent()) as { imageSkillStale?: string }
+      expect(before.imageSkillStale).toMatch(/^[0-9a-f]{32}$/)
+      // The channel takes no arguments: which folders, which files and what goes into them are the main
+      // process's to decide (I5). Whatever a compromised page passes along is not read.
+      const result = await electronMocks.handlers.get('account:update-image-skill')!(
+        trustedEvent(), { directory: path.join(userHome, '..'), files: ['../../.ssh/authorized_keys'], content: 'pwned' },
+      )
+      expect(result).toEqual({ updated: true })
+      expect(fs.readFileSync(path.join(directory, 'SKILL.md'), 'utf8')).toBe(fs.readFileSync(path.join(bundledRoot, 'SKILL.md'), 'utf8'))
+      expect(fs.readFileSync(path.join(directory, 'SKILL.md.bak'), 'utf8')).toBe(edited)
+      expect(runtimeLog.log).toHaveBeenCalledWith('info', 'account', 'xingmang-ai-skill.update', '画图技能按客户的要求更新：处理了 1 份，还剩 0 份没跟上')
+      const after = await sync(trustedEvent()) as { imageSkillStale?: string }
+      expect(after.imageSkillStale).toBeUndefined()
+    } finally {
+      fs.rmSync(userHome, { recursive: true, force: true })
+    }
+  })
+
+  it('does not touch any skill folder from the update channel when the build carries no picture skill', async () => {
+    register(serviceStub())
+    await expect(electronMocks.handlers.get('account:update-image-skill')!(trustedEvent())).resolves.toEqual({ updated: false })
+  })
+
+  it('tells the page only whether the files were busy when an update of the picture skill did not go through', () => {
+    const remaining = [{ directory: '/home/someone/.claude/skills/images', kind: 'modified' as const, files: ['SKILL.md'] }]
+    expect(describeImageSkillUpdate({ updated: 1, warnings: [], remaining: [] })).toEqual({ updated: true })
+    // A warning for one folder does not make it a failure once nothing is left behind.
+    expect(describeImageSkillUpdate({ updated: 1, warnings: ['星芒AI Skill 文件写入被系统占用，请稍后重试'], remaining: [] })).toEqual({ updated: true })
+    for (const warning of [
+      '星芒AI Skill 文件写入被系统占用，请稍后重试',
+      "EBUSY: resource busy or locked, rename 'C:\\Users\\someone\\.claude\\skills\\images\\SKILL.md'",
+      "EPERM: operation not permitted, open '/home/someone/.claude/skills/images/SKILL.md'",
+      "EACCES: permission denied, open '/home/someone/.claude/skills/images/SKILL.md'",
+    ]) {
+      // The sentence with the customer's path stays in the runtime log; the page gets a flag and nothing else.
+      expect(describeImageSkillUpdate({ updated: 0, warnings: [warning], remaining })).toEqual({ updated: false, busy: true })
+    }
+    expect(describeImageSkillUpdate({ updated: 0, warnings: ['星芒AI Skill 文件超过 4096 KB 安全上限'], remaining })).toEqual({ updated: false })
+    expect(describeImageSkillUpdate({ updated: 0, warnings: [], remaining })).toEqual({ updated: false })
+  })
+
+  it('hands the home page no mark when there is nothing stale or the mark cannot be worked out', () => {
+    const bundledRoot = resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..'))
+    const copies = [{ directory: path.join(os.tmpdir(), 'images'), kind: 'modified' as const, files: ['SKILL.md'] }]
+    expect(staleImageSkillMark(bundledRoot, [])).toBeNull()
+    expect(staleImageSkillMark(bundledRoot, copies)?.imageSkillStale).toMatch(/^[0-9a-f]{32}$/)
+    expect(staleImageSkillMark(path.join(os.tmpdir(), 'xingmang-no-such-bundle'), copies)).toBeNull()
   })
 
   it.each([

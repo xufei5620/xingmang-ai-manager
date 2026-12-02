@@ -111,7 +111,7 @@
 - `xingmang-ai-skill.ts` — 生图技能（文件夹和技能名都叫 `images`，0.2.20 及以前叫「星芒AI」），管这几件事：
   - 安装：把随包的技能文件装进 `~/.agents/skills/images`；Claude、Grok 的目录本来就有时，各自再复制一份
   - 改名：登录同步时把老的「星芒AI」文件夹原地改名成 images；客户自己有 images 的地方一直用旧名；退回旧版又装出来的、早期装进 `~/.codex/skills` 的旧名文件夹，没动过就收掉；Codex 里改名前写的开关条目跟着换到新路径
-  - 认旧版：文件还是不是我们装的原样，先看文件夹里的清单，没有清单的看 `xingmang-ai-skill-history.ts` 的名单（发过的每一版）；对得上就升级、收掉，对不上的是客户改过的，留着不动，由 `inspectXingmangAiSkillStaleCopies` 报出来（进日志）。`updateStaleXingmangAiSkillCopies` 是客户点了「更新」才做的那一步：改过的文件换成这一版、原来的另存成 `.bak`，并排的旧名文件夹不再生效
+  - 认旧版：文件还是不是我们装的原样，先看文件夹里的清单，没有清单的看 `xingmang-ai-skill-history.ts` 的名单（发过的每一版）；对得上就升级、收掉，对不上的是客户改过的，留着不动，由 `inspectXingmangAiSkillStaleCopies` 报出来（进日志）。`updateStaleXingmangAiSkillCopies` 是客户点了「更新」才做的那一步：改过的文件换成这一版、原来的另存成 `.bak`，并排的旧名文件夹不再生效；首页那句提示凭同步结果里的 `imageSkillStale`（`xingmangAiSkillStaleFingerprint`，一串不带路径的字）出，「更新」走不带参数的 `account:update-image-skill`（`ipc/handlers/account-keys.ts`），没换成的原话只进日志
   - 登录后：把地址、分组、画图模型（先 gpt-image-2.5-flare，没有再用 gpt-image-2）和密钥写进技能的 `config.json`
   - 换线路：只改 baseUrl（`followXingmangAiSkillRoute`）
   - Codex 切到 ChatGPT 官方账号时关掉技能，切回来只打开自己关的那一次

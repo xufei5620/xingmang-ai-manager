@@ -64,6 +64,7 @@
 - `features/tools/RuntimeRestartDialog.tsx` — Node.js 装完 Windows 要重启（MSI 3010）时的框和常驻提醒：只给「现在重启」一颗按钮，焦点先落在说明上，防一次回车就重启。
 - `features/tools/RuntimeInstallHint.tsx` / `features/tools/runtime-install-guide.ts` — 运行环境装法：Windows 由软件代装，Mac/Linux 的 Node.js 由软件准备，Python 在 Mac/Linux 只把命令讲清、让客户自己粘进终端（本程序从不代跑终端命令、在这两个平台从不提权）。
 - `features/tools/FirstRun.tsx` / `features/tools/first-run-dismissal.ts` — 装好后的「试试第一条命令」卡（启动命令 + 一句中文提示词，剪贴板失败也有回音）和关掉后的本机记录（localStorage，读回一律当坏数据校验）。
+- `features/tools/image-skill-stale.ts` — 首页「画图技能为旧版本」那句提示（「星芒画图 skill 优化需求」A3）：主进程给的那串字要不要出提示、点「×」后的本机记录（localStorage，读回来按 32 位十六进制校验）、「更新」成功和没成的三句固定的话。
 - `features/tools/OfficialQuotaDialog.tsx` — ChatGPT 账号额度弹窗，首页卡片和配置弹窗共用这一个。
 
 账号 → 工具写 Key 链：

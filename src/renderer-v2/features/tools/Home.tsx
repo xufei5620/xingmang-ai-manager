@@ -20,6 +20,7 @@ import { statuses } from '../../registry/status'
 import { FirstRunSteps } from './FirstRun'
 import { bootstrapErrorText, isAccountNotEnabledFailure, keySyncFailureText, networkBlockedNotice } from './key-sync-failure'
 import { dismissFirstRun, getFirstRunStorage, readFirstRunDismissals } from './first-run-dismissal'
+import { dismissImageSkillStale, getImageSkillStaleStorage, imageSkillStaleNoticeMark, imageSkillStaleText, imageSkillUpdateFailedText, imageSkillUpdatedText, readImageSkillStaleDismissal } from './image-skill-stale'
 import { formatRecentTime, recentReplacedHint, recentResumeHint, recentSessionSubtitle } from './recent-display'
 import { chooseWorkspaceLabel, conversationsMenuLabel, latestSessionIdsByWorkspace, launchWorkspaces, newWorkspaceLabel, opensUntouchedStarterWorkspace, resumeLaunchChoice, resumeNeedsRecheck, resumeStillLatest, startsInNewFolder, type CliLaunchChoice } from './recent-workspaces'
 import { dollars as money, errorMessage } from '../../business-common'
@@ -530,6 +531,10 @@ export function Home(props: HomeProps) {
   const [resumeReplaced, setResumeReplaced] = useState('')
   // 卡片「…」里「接着之前的对话…」开着的那个工具；null = 窗口没开。
   const [conversationsTool, setConversationsTool] = useState<ToolId | null>(null)
+  // 「画图技能为旧版本」那句：点过「不再显示」的那一串、这一次已经更新好的那一串都不再出（image-skill-stale.ts）。
+  const [staleSkillDismissed, setStaleSkillDismissed] = useState(() => readImageSkillStaleDismissal(getImageSkillStaleStorage()))
+  const [staleSkillUpdated, setStaleSkillUpdated] = useState<string | null>(null)
+  const [staleSkillUpdating, setStaleSkillUpdating] = useState(false)
   const [usage, setUsage] = useState<BalanceUsage | null>(() => cachedUsage(props.api, props.accountScope))
   // 跟着余额重读用量时要看「这一刻卡片上摆着的」，那时首页不一定重画过，所以另记一份。
   const usageShown = useRef(usage)
@@ -601,6 +606,25 @@ export function Home(props: HomeProps) {
   async function openRecentDirectory(sessionId: string) {
     try { await props.api.openSessionDirectory(sessionId) }
     catch (cause) { if (active.current) toast.show(errorMessage(cause, '无法打开该记录所在的文件夹。'), 'warn') }
+  }
+  /** 「画图技能为旧版本」那句的「更新」（A3）。换好了那句收起；没换成说明原因，那句留着可以再点。 */
+  async function updateImageSkill(mark: string) {
+    setStaleSkillUpdating(true)
+    try {
+      const result = await props.api.updateImageSkill()
+      if (!active.current) return
+      if (result.updated) {
+        setStaleSkillUpdated(mark)
+        toast.show(imageSkillUpdatedText, 'ok')
+      } else {
+        toast.show(imageSkillUpdateFailedText(result.busy), 'warn')
+      }
+    } catch {
+      // 原因在主进程的日志里（带着本机路径），这里只说没成。
+      if (active.current) toast.show(imageSkillUpdateFailedText(false), 'warn')
+    } finally {
+      if (active.current) setStaleSkillUpdating(false)
+    }
   }
   /**
    * 「继续对话」点下去先对一次「最近」（已知4）。窗口回到前面时的那次重读是异步的：从终端直接点回星芒，
@@ -1325,6 +1349,16 @@ export function Home(props: HomeProps) {
   if (moneyNotice) {
     statusNotices.push(<HomeNotice key="money" tone="warn" testId={moneyNotice.renew && subscription ? 'home-subscription-warning' : 'home-low-balance'} icon={<TriangleAlert size={15} aria-hidden="true" />}
       action={<Button size="xs" variant="secondary" onClick={() => props.onNavigate('account', 'recharge')}>{moneyNotice.renew ? '前往续费' : '前往充值'}</Button>}>{moneyNotice.text}</HomeNotice>)
+  }
+  // 画图技能里有客户改过的文件、没自动换成新版（A3）：换不换由他定，点「×」这一版就不再提。
+  const staleSkillMark = imageSkillStaleNoticeMark(bootstrapResult?.imageSkillStale, staleSkillDismissed, staleSkillUpdated)
+  if (staleSkillMark) {
+    statusNotices.push(<HomeNotice key="image-skill-stale" testId="home-image-skill-stale" icon={<Info size={15} aria-hidden="true" />}
+      action={<>
+        <Button size="xs" variant="secondary" loading={staleSkillUpdating} onClick={() => void updateImageSkill(staleSkillMark)} testId="home-image-skill-update">更新</Button>
+        <Button variant="ghost" size="xs" icon={X} aria-label="不再显示" title="不再显示" disabled={staleSkillUpdating} testId="home-image-skill-dismiss"
+          onClick={() => setStaleSkillDismissed(dismissImageSkillStale(getImageSkillStaleStorage(), staleSkillMark))} />
+      </>}>{imageSkillStaleText}</HomeNotice>)
   }
   if (routeTexts.quiet) statusNotices.push(<HomeNotice key="route-quiet" testId="home-route-server-switching" icon={<Info size={15} aria-hidden="true" />}>{routeTexts.quiet}</HomeNotice>)
   if (routeTexts.hijack) statusNotices.push(<HomeNotice key="route-hijack" testId="home-route-hijack" icon={<Info size={15} aria-hidden="true" />}>{routeTexts.hijack}</HomeNotice>)
