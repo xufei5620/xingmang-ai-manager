@@ -109,6 +109,7 @@
 .auth-message, .auth-note { background: var(--panel); color: var(--text-2); box-shadow: inset 0 0 0 1px var(--line); font-size: 12.5px; }
 .auth-error > svg, .auth-message > svg, .auth-note > svg { flex: none; margin-top: 2px; }
 .auth-error > span, .auth-message > span, .auth-note > span { min-width: 0; }
+.auth-register-turnstile > div { display: grid; gap: 8px; min-width: 0; }
 .auth-error .auth-link { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
 .auth-status-error { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .auth-status-error > .auth-error { align-self: stretch; }
@@ -207,5 +208,9 @@
 .auth-guide-ready-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .auth-guide-recharge { display: contents; }
 .auth-guide-exits { flex-wrap: wrap; }
-.auth-splash { width: 100%; height: 100%; min-height: 460px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; background: var(--bg); color: var(--text); }
+.auth-splash { width: 100%; height: 100%; min-height: min(460px, 100%); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; background: var(--bg); color: var(--text); }
 .auth-splash h1 { margin: 0; font-size: 15px; font-weight: 500; text-align: center; }.auth-splash p { margin: 6px 0 0; font-size: 12px; color: var(--text-2); text-align: center; }.auth-splash > .xm-progress { width: 240px; }
+@media (max-width: 1040px) {
+  .auth-welcome-hero { padding: 8px 32px 16px; }
+  .auth-welcome-foot { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 24px; padding: 18px 32px 24px; }
+}

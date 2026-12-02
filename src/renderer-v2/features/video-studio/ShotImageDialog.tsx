@@ -11,7 +11,7 @@ import { ImageOptionMenus } from '../chat/ImageOptions'
 import { fitImageOptions, readSharedImageSettings, writeSharedImageSettings, type ImageOptionValues } from '../chat/image-settings'
 import { chatModelVendor, chatModelVendors, customImageSizeRule, pickChatGroup, type ChatCatalogEntry } from '../chat/state'
 import { videoStudioImageModelChoice, videoStudioImageOptions, videoStudioImageSettingsToShare, videoStudioPlainText, type VideoStudioImageDraft, type VideoStudioSettings } from './project'
-import { videoStudioPerCallUsd, videoStudioQuoteText } from './prices'
+import { formatModelPriceHint, videoStudioPerCallUsd, videoStudioQuoteText } from './prices'
 import { videoStudioErrorMessage, type VideoStudioController } from './useVideoStudio'
 
 export interface ShotImageDialogProps {
@@ -79,7 +79,11 @@ export function ShotImageDialog({ index, prompt, redrawing, settings, accountSco
   }
   const vendors = chatModelVendors.map((vendor) => ({ vendor, entries: catalog.filter((entry) => chatModelVendor(entry.model) === vendor) })).filter((section) => section.entries.length > 0)
   const sections = vendors.length
-    ? vendors.map(({ vendor, entries }) => ({ label: vendor, value: model, options: entries.map((entry) => ({ value: entry.model, label: entry.model, hint: `${billing(entry)}分组` })), onChange: selectModel }))
+    ? vendors.map(({ vendor, entries }) => ({ label: vendor, value: model, options: entries.map((entry) => {
+      const groupName = billing(entry)
+      const priceHint = formatModelPriceHint(prices, entry.model, groupName)
+      return { value: entry.model, label: entry.model, hint: priceHint ? `${groupName}分组 · ${priceHint}` : `${groupName}分组` }
+    }), onChange: selectModel }))
     : [{ label: '模型', value: '', options: [], empty: preparing ? '正在读取模型' : studio.catalogError || '暂无可用的图片模型', onChange: () => undefined }]
 
   const canEdit = Boolean(model) && canEditImages(model)

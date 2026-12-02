@@ -467,7 +467,6 @@ export const settingsItems: readonly SettingsItem[] = [
   { id: 'theme', group: 'appearance', label: '主题', keywords: ['深色', '浅色', '夜间', '暗色', '白色', '配色', '皮肤', '跟随系统', '黑金深色', '晨曦金浅色'] },
   { id: 'ui-scale', group: 'appearance', section: 'text-scale', label: '界面缩放', keywords: ['缩放', '放大', '缩小', '太大', '太小'] },
   { id: 'large-text', group: 'appearance', section: 'text-scale', label: '大字', keywords: ['字体', '字号', '字太小', '看不清'] },
-  { id: 'language', group: 'appearance', section: 'text-scale', label: '界面语言', keywords: ['中文'] },
   { id: 'high-contrast', group: 'appearance', section: 'display', label: '高对比度', keywords: ['看不清'] },
   { id: 'reduced-motion', group: 'appearance', section: 'display', label: '减少动画', keywords: ['动效'] },
   { id: 'hardware-acceleration', group: 'appearance', section: 'display', label: '使用显卡加速显示', keywords: ['用显卡加速显示', '黑屏', '花屏', '闪烁', '闪退', '显卡'] },
@@ -483,8 +482,6 @@ export const settingsItems: readonly SettingsItem[] = [
   // 一段话写进三家工具各自的全局说明里星芒那一段（总单 Q4 C5），客户自己写的不动，换回官方账号也照样有效。
   { id: 'standing-instructions', group: 'tools', label: '给 AI 的长期嘱咐', keywords: ['嘱咐', '长期', '每次都', '记住', '全局说明', '规矩', 'CLAUDE.md', 'AGENTS.md', '提示词', '说话方式'] },
   { id: 'latest-cli', group: 'tools', label: '命令行工具始终安装最新版本', keywords: ['总是装最新版', '最新版', '推荐版本'] },
-  { id: 'install-location', group: 'tools', label: '安装位置', keywords: ['装在哪'] },
-  { id: 'terminal', group: 'tools', label: '终端', keywords: ['命令行'] },
   { id: 'acceleration', group: 'network', label: '网络加速', keywords: ['加速', '游戏', '延迟', '卡顿', '免费时长', '加速线路'], when: 'acceleration', card: true },
   ...connectionRouteSettings.map((route): SettingsItem => ({ id: route.id, group: 'network', section: 'routes', label: route.label, keywords: ['线路', '线路1', '线路2', '直连', '洛杉矶', 'CF', '备用', '重启', '连不上'] })),
   { id: 'tool-route-restart-hints', group: 'network', section: 'routes', label: '切换线路后提醒重新打开工具', keywords: ['换线路后提醒我重开工具', '线路', '重开', '需重开生效'] },

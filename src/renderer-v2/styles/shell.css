@@ -9,8 +9,9 @@ textarea, input, [contenteditable] { text-wrap-style: auto; }
    Windows/Linux 的窗口按钮由系统画在顶栏右上角，和顶栏一样高、底色跟顶栏走；Mac 的红黄绿三个点落在侧栏顶上。 */
 .v2-root { width: 100%; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
 /* 登录前那几屏（欢迎、引导、启动）没有侧栏和顶栏，只留一条窗口条，和窗口按钮一样高。 */
-.v2-titlebar { height: var(--titlebar-height); flex: none; display: flex; align-items: center; gap: 8px; padding: 0 150px 0 14px; background: var(--bg); color: var(--text-2); box-shadow: inset 0 -1px 0 var(--line); font-size: var(--font-small-compact); -webkit-app-region: drag; }
-.v2-root[data-os='mac'] .v2-titlebar { height: 46px; padding-left: 84px; }
+.v2-titlebar { height: var(--titlebar-height); flex: none; display: flex; align-items: center; gap: 8px; padding: 0 14px; background: var(--bg); color: var(--text-2); box-shadow: inset 0 -1px 0 var(--line); font-size: var(--font-small-compact); -webkit-app-region: drag; }
+.v2-root:not([data-os='mac']) .v2-titlebar { padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 150px)) + 10px); }
+.v2-root[data-os='mac'] .v2-titlebar { height: 46px; padding-left: 84px; padding-right: 14px; }
 .v2-shell { display: grid; grid-template-columns: var(--sidebar-expanded) minmax(0, 1fr); flex: 1; min-height: 0; }
 .v2-shell.sidebar-collapsed { grid-template-columns: var(--sidebar-collapsed) minmax(0, 1fr); }
 .v2-sidebar { position: relative; display: flex; flex-direction: column; padding: 10px; min-height: 0; background: var(--rail); box-shadow: inset -1px 0 0 var(--line); -webkit-app-region: drag; }
@@ -117,7 +118,7 @@ textarea, input, [contenteditable] { text-wrap-style: auto; }
 .v2-topbar :is(button, a, input) { -webkit-app-region: no-drag; }
 .v2-crumb { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; color: var(--text-3); font-size: 13px; }
 .v2-crumb strong { overflow: hidden; text-overflow: ellipsis; color: var(--text); font-weight: 600; }
-.v2-command-trigger { display: flex; align-items: center; gap: 8px; width: 300px; height: 30px; padding: 0 6px 0 10px; border: 0; border-radius: 8px; background: var(--kbd-bg); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-3); cursor: pointer; font-size: 13px; transition: box-shadow var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
+.v2-command-trigger { display: flex; align-items: center; gap: 8px; width: min(300px, 100%); height: 30px; padding: 0 6px 0 10px; border: 0; border-radius: 8px; background: var(--kbd-bg); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-3); cursor: pointer; font-size: 13px; transition: box-shadow var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
 .v2-command-trigger:hover { box-shadow: inset 0 0 0 1px var(--line-3); color: var(--text-2); }
 .v2-command-trigger span { flex: 1; text-align: left; }
 .v2-command-trigger kbd, .v2-command-esc, .v2-command-hint kbd { font: var(--font-micro) var(--font); padding: 1px 6px; border-radius: 5px; background: var(--panel-hover); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-2); }
@@ -134,8 +135,9 @@ textarea, input, [contenteditable] { text-wrap-style: auto; }
 .v2-content-extensions { padding: 0; overflow: hidden; }
 .v2-content-extensions .v2-page-host, .v2-content-extensions .v2-page-host > div:not([hidden]) { height: 100%; min-height: 0; }
 .v2-chat-host[hidden] { display: none; }
-.v2-statusbar { flex: none; height: var(--statusbar-height); display: flex; align-items: center; gap: 16px; padding: 0 14px; box-shadow: inset 0 1px 0 var(--line); background: var(--status); color: var(--text-3); font-size: var(--font-small-compact); white-space: nowrap; }
+.v2-statusbar { flex: none; height: var(--statusbar-height); overflow: hidden; display: flex; align-items: center; gap: 16px; padding: 0 14px; box-shadow: inset 0 1px 0 var(--line); background: var(--status); color: var(--text-3); font-size: var(--font-small-compact); white-space: nowrap; }
 .v2-statusbar > span, .v2-statusbar > button { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.v2-statusbar .v2-status-version { flex: none; }
 .v2-statusbar > button:hover:not(:disabled) { color: var(--text-2); }
 .v2-status-spacer { flex: 1; }
 /* 历史账号没有用户名时这里写邮箱（最长 256 字）。最宽 220、放不下先省略它，全文在悬停说明里；
@@ -155,14 +157,13 @@ textarea, input, [contenteditable] { text-wrap-style: auto; }
 .v2-dot.is-warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
 .v2-dot.is-bad { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
 .v2-dot.is-accent { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-.v2-notification { position: absolute; right: 20px; bottom: 44px; width: 420px; z-index: 18; }
+.v2-notification { position: absolute; right: 20px; bottom: calc(var(--statusbar-height) + 12px); width: 420px; max-width: calc(100% - 40px); z-index: var(--z-notice); }
 .v2-notification > .xm-notice { box-shadow: var(--shadow); }
 /* 启动期后台检查的提示（v4）放在正文左下角、状态栏上面：标题栏并进顶栏以后，右上角是顶栏的三个图标键和
    Windows 的系统键，往下一点就是各页页头右边那颗主按钮（检查页的「重新检查」、备份页的「重新加载」这些），
    提示卡没关掉之前点不到；右下角是短提示和更新通知。左边跟着侧栏走（外壳量好写在 --v2-content-left）。
-   容器不吃指针事件，只有卡片那一摞和「还有 N 条」才吃，否则这条「不挡路」的提示会挡住它上面那一片界面。
-   卡片区有高度上限、超出就在区内滚：小屏或「大字」下展开全部时，最后一张的按钮也够得着。 */
-.v2-startup-notices { position: fixed; left: calc(var(--v2-content-left, var(--sidebar-expanded)) + 20px); bottom: calc(var(--statusbar-height) + 12px); width: 380px; max-width: calc(100vw - var(--v2-content-left, var(--sidebar-expanded)) - 40px); max-height: calc(100vh - var(--topbar-height) - var(--statusbar-height) - 40px); z-index: 30; display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 8px; pointer-events: none; }
+   层级低于浮出侧栏（--z-drawer: 15），避免窄窗点开侧栏时挡住底部账号卡与充值设置入口。 */
+.v2-startup-notices { position: fixed; left: calc(var(--v2-content-left, var(--sidebar-expanded)) + 20px); bottom: calc(var(--statusbar-height) + 12px); width: 380px; max-width: calc(100vw - var(--v2-content-left, var(--sidebar-expanded)) - 40px); max-height: calc(100vh - var(--topbar-height) - var(--statusbar-height) - 40px); z-index: 12; display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 8px; pointer-events: none; }
 /* 滚动区往外多留一圈再用负边距抵回去，给卡片的投影留地方。投影只用卡片那一档：
    弹框那一档（24px 偏移、64px 模糊）比这一圈大得多，会被滚动区裁成卡片后面一整块半透明方块。 */
 .v2-startup-notices-list { display: grid; gap: 8px; align-content: start; min-height: 0; margin: -4px -12px -14px; padding: 4px 12px 14px; overflow-y: auto; overscroll-behavior: contain; pointer-events: auto; }
@@ -187,6 +188,7 @@ textarea, input, [contenteditable] { text-wrap-style: auto; }
 .v2-command-results button > svg:first-child { flex: none; color: var(--text-3); }
 .v2-command-results button > svg:last-child { flex: none; color: var(--text-3); opacity: 0; }
 .v2-command-results button span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v2-command-results .v2-command-shortcut { flex: 0 0 auto; font: var(--font-micro) var(--mono); padding: 1px 6px; border-radius: 5px; background: var(--panel-hover); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-3); }
 .v2-command-results [aria-selected='true'] { background: var(--panel-hover); }
 .v2-command-results [aria-selected='true'] > svg:last-child { opacity: 1; }
 [data-testid='command-palette'] > .xm-modal-content > .xm-dialog-body > p[role] { margin: 0; padding: 8px 18px; font-size: var(--font-small-compact); }
@@ -237,3 +239,10 @@ textarea, input, [contenteditable] { text-wrap-style: auto; }
 .v2-announcement-row-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .v2-announcement-popover .v2-announcement-title { font-size: 13.5px; font-weight: 600; }
 .v2-announcement-preview { display: block; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: var(--font-small-compact); }
+/* 窄窗或开启缩放与大字时优先隐藏次要静态信息，保住最右侧版本/更新入口不被裁。 */
+@media (max-width: 1020px) {
+  .v2-statusbar { gap: 10px; }
+  .v2-statusbar [data-testid='statusbar-node'],
+  .v2-statusbar [data-testid='statusbar-tools'] { display: none; }
+}
+:is([data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(.v2-nav-item, .v2-account-entry, .v2-command-trigger, .v2-topbar-icon) { transition: none; }

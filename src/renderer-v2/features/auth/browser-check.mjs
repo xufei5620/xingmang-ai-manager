@@ -825,7 +825,7 @@ test('a real backup and a verified switch appear after account switching, and a 
     await page.evaluate(() => window.authHarness.setTool('codexDesktop', { installed: false }))
     await page.getByTestId('guide-result-install').filter({ hasText: '尚未安装' }).waitFor()
     assert.equal(await page.getByTestId('guide-open-tool').isDisabled(), true)
-    assert.equal(await page.getByTestId('guide-home').isDisabled(), true)
+    assert.equal(await page.getByTestId('guide-home').isDisabled(), false)
     assert.equal((await calls(page)).some((entry) => entry.method === 'launch'), false)
   } finally { await page.close() }
 })

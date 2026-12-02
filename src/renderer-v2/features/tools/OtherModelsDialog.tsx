@@ -85,10 +85,12 @@ export function OtherModelsDialog({ api, tool, config, signedIn, onClose, onSave
   const listIssue = detected && issue && !choices.some((model) => model !== codexDefault) ? issue : ''
   return <Dialog open title="Codex 切换模型服务" subtitle="用量从当前账号余额中扣除。" width={480} onClose={onClose} busy={Boolean(busy)} dirty={picked} testId="codex-other-models-dialog"
     footer={<><DialogExitButton disabled={Boolean(busy)}>取消</DialogExitButton>{reusable
-      ? <Button variant="primary" icon={Save} loading={busy === '保存'} disabled={Boolean(busy) || loading || Boolean(issue)} aria-describedby={listIssue ? statusId : undefined} onClick={() => void save()} testId="tool-save-config">保存</Button>
-      : <Button variant="primary" icon={KeyRound} loading={busy === '改用当前账号'} disabled={Boolean(busy) || !onSwitchAccount} onClick={() => void switchAccount()} testId="tool-switch-account">改用当前账号并保存</Button>}</>}>
+      ? <Button variant="primary" icon={Save} loading={busy === '保存'} disabled={Boolean(busy) || loading || Boolean(issue)} title={!pick && !busy && !loading ? '请先选择一个模型' : undefined} aria-describedby={listIssue ? statusId : undefined} onClick={() => void save()} testId="tool-save-config">保存</Button>
+      : <Button variant="primary" icon={KeyRound} loading={busy === '改用当前账号'} disabled={Boolean(busy) || !onSwitchAccount} onClick={() => void switchAccount()} testId="tool-switch-account">改用当前账号并加载模型</Button>}</>}>
     <fieldset className="v2-config-controls" disabled={Boolean(busy)}>
-      {official && <p className="v2-callout is-warn" data-testid="tool-model-filter-official">Codex 当前使用 ChatGPT 账号。如需使用其他模型，请先改用当前账号，原有配置将先行备份。</p>}
+      {official
+        ? <p className="v2-callout is-warn" data-testid="tool-model-filter-official">Codex 当前使用 ChatGPT 账号。如需使用其他模型，请先改用当前账号，原有配置将先行备份。</p>
+        : !reusable && <p className="v2-callout is-warn" data-testid="tool-model-filter-unconfigured">Codex 当前尚未使用星芒账号的密钥，无法读取可用模型列表。请先改用当前账号（原配置会自动备份），系统将为您加载模型。</p>}
       {reusable && <>
         {choices.length > 0 && <RadioCards label="模型" layout="stack" testId="tool-codex-model-filter" value={pick} onChange={(value) => { setPick(value); setPicked(true); setError('') }}
           options={choices.map((model) => ({ value: model, label: <span className="v2-model-name">{model}</span>, description: model === codexDefault ? 'Codex 默认' : undefined }))} />}

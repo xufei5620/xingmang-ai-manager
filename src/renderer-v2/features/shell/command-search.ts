@@ -7,11 +7,12 @@ export type CommandGroup = 'page' | 'tool' | 'action' | 'account' | 'settings' |
 /** 不只是跳页的那几条：开始检查、切换深浅色、打开帮助与客服、退出登录，「工具」组的打开、安装、配置。 */
 export type CommandAction = 'check' | 'theme' | 'help' | 'logout' | 'openTool' | 'installTool' | 'configureTool'
 
-/** 「工具」组按它列：装了的给「打开」「配置」，没装的给「安装」（v4 批 04）。 */
+/** 「工具」组按它列：装了的给「打开」「配置」，没装的给「安装」（v4 批 04）；configurable=false 只给「打开」。 */
 export interface CommandTool {
   id: string
   name: string
   installed: boolean
+  configurable?: boolean
 }
 
 /** 聊天页的「参数设置」对话框；App 收到这个 section 时让聊天页把它打开。 */
@@ -126,7 +127,9 @@ function actionEntries(options: CommandSearchOptions): Entry[] {
 function toolEntries(options: CommandSearchOptions): Entry[] {
   return (options.tools ?? []).flatMap(tool => {
     const entry = (action: CommandAction, label: string): Entry => ({ result: { key: `tool:${action}:${tool.id}`, group: 'tool', label, page: 'home', action, tool: tool.id }, label, keywords: [tool.id, tool.name] })
-    return tool.installed ? [entry('openTool', `打开 ${tool.name}`), entry('configureTool', `${tool.name} 配置`)] : [entry('installTool', `安装 ${tool.name}`)]
+    return tool.installed
+      ? [entry('openTool', `打开 ${tool.name}`), ...(tool.configurable === false ? [] : [entry('configureTool', `${tool.name} 配置`)])]
+      : [entry('installTool', `安装 ${tool.name}`)]
   })
 }
 

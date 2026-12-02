@@ -156,6 +156,30 @@ function invoke(channel: string, ...args: unknown[]): Promise<unknown> {
   })
 }
 
+function applyCanvasAccessibilityDom(highContrast: boolean, largeText: boolean): void {
+  if (typeof document === 'undefined') return
+  const apply = () => {
+    const root = document.documentElement
+    if (!root) return
+    root.dataset.contrast = highContrast ? 'high' : 'normal'
+    root.classList.toggle('hc', highContrast)
+    root.dataset.largeText = String(largeText)
+  }
+  apply()
+  if (typeof window !== 'undefined' && document.readyState === 'loading') {
+    window.addEventListener('DOMContentLoaded', apply, { once: true })
+  }
+}
+
+try {
+  if (typeof location !== 'undefined') {
+    const initialParams = new URLSearchParams(location.search)
+    applyCanvasAccessibilityDom(initialParams.get('hc') === '1', initialParams.get('largeText') === '1')
+  }
+} catch {
+  // Ignore preload DOM bootstrap errors in mocked unit test environments without location/document.
+}
+
 function subscribeCloseRequest(channel: string, listener: (request: { requestId: string }) => void) {
   const wrapped = (_event: unknown, payload: unknown) => {
     if (!payload || typeof payload !== 'object') return
@@ -319,13 +343,20 @@ contextBridge.exposeInMainWorld('xingmangCanvasHost', {
   cancelCloseTasks: (requestId: string) => invoke(channels.cancelCloseTasks, requestId),
   onCloseRequested: (listener: (request: { requestId: string }) => void) => subscribeCloseRequest(channels.closeRequested, listener),
   onCloseCancelled: (listener: (request: { requestId: string }) => void) => subscribeCloseRequest(channels.closeCancelled, listener),
-  onAppearanceChange: (listener: (appearance: { theme: 'light' | 'dark'; uiSkin?: 'dawn' | 'obsidian' | 'mist' | 'aurora'; reducedMotion?: boolean }) => void) => {
+  onAppearanceChange: (listener: (appearance: { theme: 'light' | 'dark'; uiSkin?: 'dawn' | 'obsidian' | 'mist' | 'aurora'; reducedMotion?: boolean; highContrast?: boolean; largeText?: boolean }) => void) => {
     const wrapped = (_event: unknown, payload: unknown) => {
       if (!payload || typeof payload !== 'object') return
       const value = payload as Record<string, unknown>
       if (value.theme !== 'light' && value.theme !== 'dark') return
+      applyCanvasAccessibilityDom(value.highContrast === true, value.largeText === true)
       const uiSkin = value.uiSkin === 'dawn' || value.uiSkin === 'obsidian' || value.uiSkin === 'mist' || value.uiSkin === 'aurora' ? value.uiSkin : undefined
-      listener({ theme: value.theme, ...(uiSkin ? { uiSkin } : {}), reducedMotion: value.reducedMotion === true })
+      listener({
+        theme: value.theme,
+        ...(uiSkin ? { uiSkin } : {}),
+        reducedMotion: value.reducedMotion === true,
+        ...(value.highContrast ? { highContrast: true } : {}),
+        ...(value.largeText ? { largeText: true } : {}),
+      })
     }
     ipcRenderer.on(channels.appearanceChanged, wrapped)
     return () => ipcRenderer.removeListener(channels.appearanceChanged, wrapped)

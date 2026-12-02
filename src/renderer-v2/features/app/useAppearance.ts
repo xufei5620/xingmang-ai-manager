@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, type Dispatch, type Se
 import type { AppSettingsV2, XingmangApi } from '../../../../electron/ipc-contract'
 import { errorMessage } from '../../business-common'
 import { bindPlatformAppearance, platformApi } from '../../platform-api'
+import { syncThemeColorMeta } from './initial-theme'
 import { startupCheckFailure, type StartupNotice } from './startup-notice'
 import { nextUiScale, type UiScaleShortcut } from './ui-scale-shortcut'
 import type { WindowOs } from './window-os'
@@ -27,6 +28,7 @@ export function useAppearance({ native, app, boot, settings, setSettings, os, no
     document.documentElement.dataset.reducedMotion = String(settings.reducedMotion === true)
     document.documentElement.dataset.largeText = String(settings.largeText === true)
     document.documentElement.style.colorScheme = settings.theme
+    syncThemeColorMeta(document, settings.theme, document.documentElement.classList.contains('hc'))
   }, [settings])
   useEffect(() => {
     const system = platformApi()

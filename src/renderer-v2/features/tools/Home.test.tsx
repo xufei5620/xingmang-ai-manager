@@ -2317,22 +2317,28 @@ describe('renderer-v2 home v4 top cards', () => {
     expect(hero).toContain('data-testid="home-hero-pick-folder"')
   })
 
-  it('offers to install Claude Code on the big card when no command-line tool is installed', () => {
+  it('offers to install the recommended tool on the big card when no tool is installed, or picks the installed desktop tool', () => {
     const missing = { ...cliStatus, installed: false, version: null, path: null, installDirectory: null }
-    const markup = render({}, undefined, { snapshot: managed({ claude: missing, codex: missing, grok: missing, gemini: missing }) })
+    const desktopOnly = render({}, undefined, { snapshot: managed({ claude: missing, codex: missing, grok: missing, gemini: missing }) })
+    expect(desktopOnly).toContain('<h2>Codex 桌面端</h2>')
+    const base = managed({ claude: missing, codex: missing, grok: missing, gemini: missing })
+    const allMissing = { ...base, system: { ...base.system, desktopApps: { codex: { ...missing, appVersion: null } } } } as unknown as ToolboxSnapshot
+    const markup = render({}, undefined, { snapshot: allMissing })
     expect(markup).toContain('data-testid="home-setup"')
     expect(markup).toContain('未安装。安装后可在此一键打开')
-    expect(markup).toMatch(/data-testid="home-hero-install"[^>]*>(?:<[^>]+>)*安装 Claude Code/)
+    expect(markup).toMatch(/data-testid="home-hero-install"[^>]*>(?:<[^>]+>)*安装 Codex 桌面端/)
   })
 
-  it('lists every tool as a card in vendor order, installed or not', () => {
+  it('groups installed tools first and missing tools under available section while preserving vendor order', () => {
     const claudeDesktop = {
       tool: 'claudeDesktop', installed: false, version: null, path: null, installDirectory: null, running: false,
       installSupported: true, launchSupported: false, detectionError: null, installHint: null,
     } as unknown as HomeProps['externalClients'][number]
     const markup = render({}, undefined, { snapshot: managed({ claude: cliStatus, codex: cliStatus, grok: cliStatus, gemini: cliStatus }), externalClients: [claudeDesktop] })
     const order = [...markup.matchAll(/data-testid="tool-row-([a-zA-Z]+)"/g)].map((match) => match[1])
-    expect(order).toEqual(['claude', 'claudeDesktop', 'codex', 'codexDesktop', 'grok'])
+    expect(order).toEqual(['claude', 'codex', 'codexDesktop', 'grok', 'claudeDesktop'])
+    expect(markup).toContain('data-testid="home-tools-installed"')
+    expect(markup).toContain('data-testid="home-tools-available"')
     expect(markup).toContain('data-testid="home-tools-request"')
   })
 
@@ -2455,8 +2461,9 @@ describe('renderer-v2 home Antigravity cards', () => {
     // 装好以后中间那行不再是没装时的介绍（yoyo 2026-11-26「谷歌卡介绍改」）。
     expect(desktop).toContain('打开时自动使用当前账号')
     expect(desktop).not.toContain('可使用当前账号')
-    expect(markup.indexOf('tool-row-codexDesktop')).toBeLessThan(markup.indexOf('tool-row-antigravityCli'))
+    expect(markup.indexOf('tool-row-codexDesktop')).toBeLessThan(markup.indexOf('tool-row-antigravity"'))
     expect(markup.indexOf('tool-row-antigravity"')).toBeLessThan(markup.indexOf('tool-row-grok'))
+    expect(markup.indexOf('tool-row-grok')).toBeLessThan(markup.indexOf('tool-row-antigravityCli'))
   })
 
   it('still offers open when the settings are not the current account, since opening writes them', () => {
@@ -2513,5 +2520,28 @@ describe('renderer-v2 home Antigravity cards', () => {
     expect(cli).toContain(label)
     expect(cli).toContain('42%')
     expect(cli).not.toContain('tool-antigravityCli-primary')
+  })
+
+  it('distinguishes uninstalling state from installing state when job.kind is uninstall', () => {
+    const markup = render({ claude: { label: '正在卸载 Claude Code', kind: 'uninstall', log: ['正在卸载 Claude Code'] } })
+    const claude = row(markup, 'claude')
+    expect(claude).toContain('正在卸载 Claude Code')
+    expect(claude).not.toContain('tool-claude-cancel')
+    const hero = markup.slice(markup.indexOf('data-testid="home-hero"'), markup.indexOf('data-testid="home-recent-card"'))
+    expect(hero).toContain('卸载中')
+  })
+
+  it('shows active install label and cancel action on hero card during installation', () => {
+    const missing = { ...cliStatus, installed: false, version: null, path: null, installDirectory: null }
+    const base = snapshot({ claude: missing, codex: missing, grok: missing, gemini: missing })
+    const allMissing = {
+      ...base,
+      platform: { platform: 'windows', cliInstall: { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' }, codexDesktop: { install: 'managed', launch: true, uninstall: true } },
+      system: { ...base.system, desktopApps: { codex: { ...missing, appVersion: null } } },
+    } as unknown as ToolboxSnapshot
+    const markup = render({ claude: { label: '正在安装 Claude Code…', cancellable: true, log: [] } }, undefined, { snapshot: allMissing })
+    const hero = markup.slice(markup.indexOf('data-testid="home-hero"'), markup.indexOf('data-testid="home-recent-card"'))
+    expect(hero).toContain('正在安装 Claude Code…')
+    expect(hero).toContain('data-testid="home-hero-cancel"')
   })
 })

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Check, Info, TriangleAlert, X, XCircle } from 'lucide-react';
 import { Progress } from './core';
 import { useUiText, type BaseProps, type Icon, type Tone } from './shared';
@@ -33,12 +33,28 @@ export function toastDurationMs(text: string, tone: Tone = 'neutral', withAction
   return Math.min(toastMaxMs, toastBaseMs + Math.max(0, characters - toastBaseCharacters) * toastPerCharacterMs);
 }
 export function ToastProvider({ children, testId }: BaseProps & { children: ReactNode }) {
-  const [items, setItems] = useState<ToastItem[]>([]); const sequence = useRef(0);
+  const [items, setItems] = useState<ToastItem[]>([]); const sequence = useRef(0); const hostRef = useRef<HTMLDivElement>(null);
   const show = useCallback((text: string, tone: Tone = 'neutral', action?: ToastAction) => {
     const id = ++sequence.current; setItems(current => [...current.slice(-2), { id, text, tone, action }]);
   }, []);
   const dismiss = useCallback((id: number) => { setItems(current => current.filter(item => item.id !== id)); }, []);
-  return <ToastContext.Provider value={{ show }}>{children}<div className="xm-toasts" data-testid={testId} aria-live="polite" aria-atomic="false">{items.map(item => <TimedToast key={item.id} id={item.id} text={item.text} tone={item.tone} action={item.action} onDismiss={dismiss} />)}</div></ToastContext.Provider>;
+  useLayoutEffect(() => {
+    const element = hostRef.current;
+    if (!element) return;
+    if (typeof element.showPopover !== 'function' || typeof element.hidePopover !== 'function') return;
+    if (items.length > 0) {
+      element.setAttribute('popover', 'manual');
+      if (element.matches(':popover-open')) element.hidePopover();
+      element.showPopover();
+    } else if (element.matches(':popover-open')) {
+      element.hidePopover();
+    }
+  }, [items]);
+  useEffect(() => () => {
+    const element = hostRef.current;
+    if (element && typeof element.hidePopover === 'function' && element.matches(':popover-open')) element.hidePopover();
+  }, []);
+  return <ToastContext.Provider value={{ show }}>{children}<div ref={hostRef} className="xm-toasts" data-testid={testId} aria-live="polite" aria-atomic="false">{items.map(item => <TimedToast key={item.id} id={item.id} text={item.text} tone={item.tone} action={item.action} onDismiss={dismiss} />)}</div></ToastContext.Provider>;
 }
 // Each toast owns its countdown so hovering one pauses only that one; the
 // remaining time survives the pause instead of restarting from the full length.

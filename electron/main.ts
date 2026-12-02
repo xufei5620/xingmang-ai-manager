@@ -7,6 +7,7 @@ import {
   dialog,
   Menu,
   nativeImage,
+  nativeTheme,
   net,
   powerMonitor,
   powerSaveBlocker,
@@ -141,6 +142,7 @@ import { RuntimeLogStore } from './runtime-log'
 import { hostNotifier } from './platform/host-notification-bridge'
 import { hiddenWindowNotification, hostNotificationMessage, type PlatformHostNotification } from './platform/notifications'
 import { attachPrivacyChangeListener } from './platform/privacy-change-bridge'
+import { attachAppearanceChangeListener } from './platform/appearance-change-bridge'
 import { attachProxyBypassState } from './platform/proxy-bypass-bridge'
 import { attachTrayAvailability } from './platform/tray-availability-bridge'
 import { networkSettingsTarget } from './proxy-bypass'
@@ -389,9 +391,17 @@ function setWindowMode(contents: WebContents, _mode: AppWindowMode): void {
   windowPreferenceAppliers.get(contents)?.()
 }
 
+let resolveInitialWindowAppearance: (fallbackTheme: AppTheme) => {
+  theme: AppTheme
+  highContrast: boolean
+  largeText: boolean
+  reducedMotion: boolean
+} = (theme) => ({ theme, highContrast: false, largeText: false, reducedMotion: false })
+
 function setWindowTheme(contents: WebContents, theme: AppTheme): void {
   const target = windowForContents(contents)
-  const palette = resolveWindowPalette(theme)
+  const resolved = resolveInitialWindowAppearance(theme)
+  const palette = resolveWindowPalette(theme, resolved.highContrast)
   applyWindowTheme(target, palette, process.platform)
   windowPreferenceAppliers.get(contents)?.()
 }
@@ -417,8 +427,9 @@ function createWindow(
   revealOnReady: () => boolean,
 ): BrowserWindow {
   const stored = systemService.readStoredConfig()
+  const initialAppearance = resolveInitialWindowAppearance(stored.theme)
   const placement = resolveWindowPlacement(stored.windowState, screen.getAllDisplays(), screen.getPrimaryDisplay().id)
-  const palette = resolveWindowPalette(stored.theme)
+  const palette = resolveWindowPalette(initialAppearance.theme, initialAppearance.highContrast)
   const windowIcon = path.join(app.getAppPath(), 'assets', 'brand', 'v3', windowIconFileName(process.platform))
   const window = new BrowserWindow({
     ...placement.bounds,
@@ -631,7 +642,11 @@ function resolveMainWindowUrl(theme: AppTheme): string {
   const previewDashboard = !app.isPackaged && process.env.XINGMANG_DASHBOARD_PREVIEW === '1'
   const devServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
   const url = devServerUrl ? new URL(devServerUrl) : new URL('index.html', packagedApplicationBaseUrl)
-  url.searchParams.set('theme', theme)
+  const initial = resolveInitialWindowAppearance(theme)
+  url.searchParams.set('theme', initial.theme)
+  if (initial.highContrast) url.searchParams.set('hc', '1')
+  if (initial.largeText) url.searchParams.set('largeText', '1')
+  if (initial.reducedMotion) url.searchParams.set('reducedMotion', '1')
   if (previewOnboarding) url.searchParams.set('onboardingPreview', '1')
   if (previewDashboard) url.searchParams.set('dashboardPreview', '1')
   return url.toString()
@@ -1734,6 +1749,26 @@ if (!hasSingleInstanceLock) {
     // 匿名使用统计的开关是设置「隐私数据」里的「匿名使用统计」，存在系统界面设置那份文件里；读不出来按关算，
     // 同崩溃上报。放在这里是因为反馈报告「匿名使用统计：开/关」那一行（D61）也问它，报告接上时它得已经在。
     const platformPreferencesPath = path.join(app.getPath('userData'), 'platform-settings.json')
+    resolveInitialWindowAppearance = (fallbackTheme) => {
+      const storedAppearance = systemService.readStoredConfig()
+      let highContrast = Boolean(nativeTheme?.shouldUseHighContrastColors)
+      let resolvedTheme: AppTheme = fallbackTheme
+      try {
+        const prefs = new PlatformSettingsStore(platformPreferencesPath, fallbackTheme === 'dark' ? 'dark' : 'light').read()
+        resolvedTheme = prefs.themePreference === 'system'
+          ? (nativeTheme?.shouldUseDarkColors ? 'dark' : 'light')
+          : prefs.themePreference
+        highContrast = Boolean(prefs.highContrast || nativeTheme?.shouldUseHighContrastColors)
+      } catch {
+        // 平台外观文件不可读时退回 AppSettingsStore 的主题。
+      }
+      return {
+        theme: resolvedTheme,
+        highContrast,
+        largeText: storedAppearance.largeText === true,
+        reducedMotion: storedAppearance.reducedMotion === true,
+      }
+    }
     const usageStatsEnabled = (): boolean => {
       let preference: boolean | undefined
       try {
@@ -2207,6 +2242,18 @@ if (!hasSingleInstanceLock) {
     // 设置里一关就删掉本机攒的计数（方案第 5 节「关掉后立刻停，计数文件一起删掉」），不等最多 6 小时后的那次定时检查。
     const detachPrivacyListener = attachPrivacyChangeListener((kind, enabled) => {
       if (kind === 'anonymousUsage' && !enabled) void usageStats.discard()
+    })
+    const detachAppearanceListener = attachAppearanceChangeListener((appearance) => {
+      if (managedMainWindow && !managedMainWindow.isDestroyed()) {
+        applyWindowTheme(managedMainWindow, resolveWindowPalette(appearance.theme, appearance.highContrast), process.platform)
+      }
+      const storedConfig = systemService.readStoredConfig()
+      canvasController.setAppearance({
+        theme: appearance.theme,
+        reducedMotion: storedConfig.reducedMotion,
+        highContrast: appearance.highContrast,
+        largeText: storedConfig.largeText === true,
+      })
     })
     // 只在星芒有窗口在前台时量主进程卡没卡住：后台被系统放慢的不算，也不在后台空转。
     // 卡住时上报卡在哪（hang-report.ts）：这次打开第一次卡住 2 秒以上才起后台线程，等下一回卡 5 秒以上时抓。
@@ -2925,7 +2972,13 @@ if (!hasSingleInstanceLock) {
       setWindowTheme: (contents, theme) => {
         setWindowTheme(contents, theme)
         const appearance = systemService.readStoredConfig()
-        canvasController.setAppearance({ theme, reducedMotion: appearance.reducedMotion })
+        const resolved = resolveInitialWindowAppearance(theme)
+        canvasController.setAppearance({
+          theme,
+          reducedMotion: appearance.reducedMotion,
+          highContrast: resolved.highContrast,
+          largeText: appearance.largeText === true,
+        })
       },
       openCanvasWindow: () => canvasController.open(),
       listCanvasProjects: () => canvasController.listProjects(),
@@ -3555,6 +3608,7 @@ if (!hasSingleInstanceLock) {
       detachRendererDelivery(deliverWhenRendererReady)
     })
     quitCleanup.add('renderer-release', () => {
+      detachAppearanceListener()
       releasedWatch.stop()
       rendererRelease.dispose()
       detachRendererDelivery(deliverWhenRendererReady)
