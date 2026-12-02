@@ -279,6 +279,8 @@ export function createToolsApi(bridge: XingmangApi) {
     openConfigDirectory: (tool: ToolId) => bridge.openProviderConfigDirectory(providerFor(tool)),
     // 只传会话 id：工作目录由主进程从记录里取并校验，渲染层不传任意路径。
     openSessionDirectory: (sessionId: string) => bridge.openProviderSessionDirectory(sessionId),
+    /** 首页「画图技能为旧版本」那句的「更新」：不带参数，换哪几份由主进程照随包的文件定。 */
+    updateImageSkill: () => bridge.updateImageSkill(),
     saveManual: (input: Parameters<XingmangApi['saveConfig']>[0]) => bridge.saveConfig(input),
     saveAccountKey: (input: Parameters<XingmangApi['saveConfigWithAccountKey']>[0]) => bridge.saveConfigWithAccountKey(input),
     // Codex 的「DeepSeek 开放平台」来源。验证由主进程替客户问 DeepSeek 一次（列型号，不扣钱）；保存时主进程还会再问

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import * as TOML from '@iarna/toml'
 import { IMAGE_SKILL_GROUP_NAMES } from './ai-chat-protocol'
-import { cliCatalog, managedCliKeyProfiles, providerIds } from './catalog'
+import { cliCatalog, managedCliKeyProfiles, providerIds, type ProviderId } from './catalog'
 import { resolveManagedCliGroup, resolveMappedGroup, type AccountGroupHints } from './managed-cli-groups'
 import { sameManagedSkillKey, type ManagedSkillKeys, type StoredManagedCliKey } from './managed-cli-key-store'
 import type { NewApiKnownCliKey } from './new-api-client'
@@ -66,10 +66,15 @@ export const XINGMANG_AI_BUNDLED_FILES = [
   path.join('scripts', 'image-download.mjs'),
   // 画图工具做预览图用的，mcp-server.mjs 用到时才去读它；读不到只是没有预览，图照样存成文件。
   path.join('scripts', 'image-preview.mjs'),
+  // 改图的参考图上传前缩小要解 JPEG，用的是开源库 jpeg-js 0.4.4 的解码器，原样没改（yoyo 2026-12-02 回「这些都按照建议」，建议的是带现成的开源解码库），
+  // 许可随它一起放进客户的技能文件夹。怎么核对它没被改过见 docs/NATIVE-IMAGE-MCP.md「随技能带的第三方代码」。
+  path.join('scripts', 'jpeg-js-LICENSE.txt'),
+  path.join('scripts', 'jpeg-js-decoder.cjs'),
   path.join('scripts', 'mcp-server.mjs'),
-  // 改图的参考图上传前按上游的限制先查、上传太慢就中断用的（「星芒画图 skill 优化需求」B2），两个脚本带了参考图才去读；
-  // 读不到就照旧上传，只留单张 20MB。
+  // 改图的参考图上传前先缩小、缩不了的按上游的限制先查、上传太慢就中断（「星芒画图 skill 优化需求」B2），两个脚本带了
+  // 参考图才去读 reference-images.mjs，它再起一个进程跑 reference-shrink.mjs；读不到就照旧原样上传，只留单张 20MB。
   path.join('scripts', 'reference-images.mjs'),
+  path.join('scripts', 'reference-shrink.mjs'),
 ] as const
 
 /**
@@ -140,8 +145,19 @@ export interface XingmangAiSkillSyncResult {
    * 单独留一份，是让界面能换成客户看得懂的一句话；缺省 = 登记成功或这次没登记。
    */
   imageMcpWarnings?: string[]
+  /**
+   * 这一次同步才登记上星芒画图的那几家工具（原来没有这一条）。首页据此说一句「画图工具已安装至…」
+   * （「星芒画图 skill 优化需求」A4）。缺省 = 这次没有新登记的。
+   */
+  imageMcpRegistered?: ProviderId[]
   /** 同 XingmangAiSkillInstallResult.staleCopies；不算进 directoryWarnings（那里只放没做成的事）。缺省 = 没有。 */
   staleCopies?: XingmangAiSkillStaleCopy[]
+}
+
+/** syncImageMcp 交回来的：没登记上的原因，和这一次才登记上的那几家。只回一个数组时就是原因，没有新登记的。 */
+export interface XingmangImageMcpReport {
+  warnings: string[]
+  registered?: readonly ProviderId[]
 }
 
 /** main.ts 找不到 node 时 syncImageMcp 返回的那一句；没装好运行环境再重试也没用，界面也要换一种说法。 */
@@ -173,9 +189,10 @@ export interface XingmangAiSkillSyncOptions {
   serializeConfigWrite?: XingmangAiSkillInstallOptions['serializeConfigWrite']
   /**
    * Registers the 星芒画图 MCP tool once a skill directory holds both the fresh
-   * config and the bundled server script. Returns warnings to surface in the log.
+   * config and the bundled server script. Returns warnings to surface in the log,
+   * optionally with the tools it registered for the first time.
    */
-  syncImageMcp?: (input: { skillDirectory: string; officialCodex: boolean }) => Promise<string[]>
+  syncImageMcp?: (input: { skillDirectory: string; officialCodex: boolean }) => Promise<string[] | XingmangImageMcpReport>
   /** 第一次登记失败后隔多久自动再试一次；缺省 1.5 秒，测试传 0。 */
   imageMcpRetryDelayMs?: number
   /**
@@ -1512,20 +1529,25 @@ export async function syncXingmangAiSkill(
   }
   // 工具读的 config.json 必须是这次真写成功的那一份，所以只从刚写过的目录里挑。
   let imageMcpWarnings: string[] = []
+  // 第一次和再试的那一次各登记上几家都算：第一次登记上的，再试时已经在了，不会再报一遍。
+  const imageMcpRegistered = new Set<ProviderId>()
   if (options.syncImageMcp && mcpDirectory) {
-    imageMcpWarnings = await registerImageMcp(options.syncImageMcp, {
+    let report = await registerImageMcp(options.syncImageMcp, {
       skillDirectory: mcpDirectory,
       officialCodex: options.officialCodex === true,
     })
+    for (const provider of report.registered ?? []) imageMcpRegistered.add(provider)
     // 配置文件被正在运行的工具占着、杀毒软件刚好在扫，隔一会儿往往就好了；
     // 先替客户自己再试一次，还不行才去界面上说。没装运行环境的那种再试也一样，不白等。
-    if (imageMcpWarnings.length && !imageMcpWarnings.includes(XINGMANG_IMAGE_MCP_NO_NODE_WARNING)) {
+    if (report.warnings.length && !report.warnings.includes(XINGMANG_IMAGE_MCP_NO_NODE_WARNING)) {
       await delay(options.imageMcpRetryDelayMs ?? IMAGE_MCP_RETRY_DELAY_MS)
-      imageMcpWarnings = await registerImageMcp(options.syncImageMcp, {
+      report = await registerImageMcp(options.syncImageMcp, {
         skillDirectory: mcpDirectory,
         officialCodex: options.officialCodex === true,
       })
+      for (const provider of report.registered ?? []) imageMcpRegistered.add(provider)
     }
+    imageMcpWarnings = report.warnings
     warnings.push(...imageMcpWarnings.map((warning) => `images 工具未登记：${warning}`))
   }
   return {
@@ -1535,6 +1557,7 @@ export async function syncXingmangAiSkill(
     configured,
     ...(warnings.length ? { directoryWarnings: warnings } : {}),
     ...(imageMcpWarnings.length ? { imageMcpWarnings } : {}),
+    ...(imageMcpRegistered.size ? { imageMcpRegistered: providerIds.filter((provider) => imageMcpRegistered.has(provider)) } : {}),
     ...stale,
   }
 }
@@ -1542,11 +1565,12 @@ export async function syncXingmangAiSkill(
 async function registerImageMcp(
   syncImageMcp: NonNullable<XingmangAiSkillSyncOptions['syncImageMcp']>,
   input: { skillDirectory: string; officialCodex: boolean },
-): Promise<string[]> {
+): Promise<XingmangImageMcpReport> {
   try {
-    return await syncImageMcp(input)
+    const report = await syncImageMcp(input)
+    return Array.isArray(report) ? { warnings: report } : report
   } catch (error) {
-    return [directoryFailureMessage(error)]
+    return { warnings: [directoryFailureMessage(error)] }
   }
 }
 

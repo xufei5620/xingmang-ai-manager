@@ -3486,6 +3486,102 @@ test('an empty wallet turns the main button on the tool cards into 去充值 and
     assert.deepEqual(await page.evaluate(() => window.v2Test.errors), [])
   } finally { await page.close() }
 })
+// 「星芒画图 skill 优化需求」A3：画图技能里有客户改过的文件、没自动换成新版，首页一句带「更新」的提示。
+test('the stale picture skill notice updates when asked, says why it could not, and stays dismissed', async () => {
+  const staleText = '画图技能为旧版本，其中有修改过的文件，未自动更新。点击「更新」将替换为最新版本，修改过的文件另存为备份。'
+  const updates = (page) => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'updateImageSkill').map((entry) => entry.args))
+  let page = await open('imageSkillStale=1')
+  try {
+    const notice = page.getByTestId('home-image-skill-stale')
+    await notice.waitFor()
+    assert.ok((await notice.innerText()).includes(staleText))
+    // Nothing is replaced until the customer asks for it.
+    assert.deepEqual(await updates(page), [])
+    await page.getByTestId('home-image-skill-update').click()
+    await waitForToast(page, '画图技能已更新至最新版本，修改过的文件已另存为备份。')
+    await expect(notice).toHaveCount(0)
+    // The channel carries no arguments: which files, and what goes into them, is the main process's call.
+    assert.deepEqual(await updates(page), [[]])
+    await clean(page)
+  } finally { await page.close() }
+
+  for (const [outcome, sentence] of [
+    ['busy', '画图技能未能更新：文件正被其他程序占用。请关闭正在使用的 AI 工具后重试。'],
+    ['failed', '画图技能未能更新：部分文件未能替换。请稍后重试。'],
+    // The main process threw a sentence with the customer's path in it: none of it reaches the screen.
+    ['throw', '画图技能未能更新：部分文件未能替换。请稍后重试。'],
+  ]) {
+    page = await open(`imageSkillStale=1&imageSkillUpdate=${outcome}`)
+    try {
+      const notice = page.getByTestId('home-image-skill-stale')
+      await notice.waitFor()
+      await page.getByTestId('home-image-skill-update').click()
+      await waitForToast(page, sentence)
+      // Still there, and the button can be pressed again once the tool holding the file is closed.
+      await expect(notice).toBeVisible()
+      await expect(page.getByTestId('home-image-skill-update')).toBeEnabled()
+      const shown = await page.evaluate(() => window.__v2Toasts.entries.map((entry) => entry.text))
+      assert.deepEqual(shown.filter((text) => /SKILL\.md|Users|EPERM/.test(text)), [], `${outcome}: no path or error code on screen`)
+    } finally { await page.close() }
+  }
+
+  page = await open('imageSkillStale=1')
+  try {
+    const notice = page.getByTestId('home-image-skill-stale')
+    await notice.waitFor()
+    await page.getByTestId('home-image-skill-dismiss').click()
+    await expect(notice).toHaveCount(0)
+    assert.deepEqual(await updates(page), [])
+    // The customer changed those files on purpose: the same notice does not return on the next start.
+    await page.reload()
+    await page.waitForFunction(() => window.v2Test?.calls.some((entry) => entry.method === 'syncManagedCliKeys'))
+    await page.getByTestId('home-hero').waitFor()
+    await page.getByTestId('tool-row-claude').locator('.xm-tool-card-actions > .xm-btn').first().waitFor()
+    assert.equal(await page.getByTestId('home-image-skill-stale').count(), 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+// 「星芒画图 skill 优化需求」A4：画图工具这一轮才登记进某个工具时，首页说一句要重新打开它。
+test('the picture tool installed notice names the tools, survives leaving the home page, and stays closed', async () => {
+  let page = await open('imageToolInstalled=claude,codex')
+  try {
+    const notice = page.getByTestId('home-image-tool-installed')
+    await notice.waitFor()
+    assert.ok((await notice.innerText()).includes('画图工具已安装至 Claude Code、Codex。重新打开上述工具后，输入「画一张图」即可使用。'))
+    // Away and back: the home page is mounted again and the notice is still there to be read.
+    await page.getByTestId('nav-settings').click()
+    await page.getByTestId('page-settings').waitFor()
+    await page.getByTestId('nav-home').click()
+    await notice.waitFor()
+    await page.getByTestId('home-image-tool-installed-dismiss').click()
+    await expect(notice).toHaveCount(0)
+    // Closed stays closed while the same sync result is still in hand.
+    await page.getByTestId('nav-settings').click()
+    await page.getByTestId('page-settings').waitFor()
+    await page.getByTestId('nav-home').click()
+    await page.getByTestId('home-hero').waitFor()
+    await page.getByTestId('tool-row-claude').locator('.xm-tool-card-actions > .xm-btn').first().waitFor()
+    assert.equal(await page.getByTestId('home-image-tool-installed').count(), 0)
+    await clean(page)
+  } finally { await page.close() }
+
+  page = await open('imageToolInstalled=codex')
+  try {
+    const notice = page.getByTestId('home-image-tool-installed')
+    await notice.waitFor()
+    assert.ok((await notice.innerText()).includes('画图工具已安装至 Codex。重新打开 Codex 后，输入「画一张图」即可使用。'))
+    await clean(page)
+  } finally { await page.close() }
+
+  // Nothing newly registered: the home page says nothing about it.
+  page = await open()
+  try {
+    await page.getByTestId('home-hero').waitFor()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'syncManagedCliKeys'))
+    await page.getByTestId('tool-row-claude').locator('.xm-tool-card-actions > .xm-btn').first().waitFor()
+    assert.equal(await page.getByTestId('home-image-tool-installed').count(), 0)
+  } finally { await page.close() }
+})
 // 深查 F1：钱包 $0、订阅还没读到（或读失败）时，不知道他是不是靠订阅在用，不能先叫他去充值。
 test('an empty wallet whose subscription could not be read is not called empty anywhere', async () => {
   const page = await open('emptyWallet=1&subscriptionReadFail=1')

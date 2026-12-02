@@ -396,9 +396,17 @@ describe('xingmang-ai-skill', () => {
 
   it('adds the helper scripts to a skill an earlier version installed without them', async () => {
     // 0.2.24 shipped no image-preview.mjs, and nothing before 0.2.25 shipped the files that fetch a
-    // picture by its link and check reference pictures before the upload. The scripts load them when
-    // they need them, so an upgrade has to bring them along and leave everything else alone.
-    const helpers = ['image-download.mjs', 'image-preview.mjs', 'reference-images.mjs']
+    // picture by its link and that check and shrink reference pictures before the upload (the JPEG
+    // decoder among them is third-party and comes with its licence). The scripts load them when they
+    // need them, so an upgrade has to bring them along and leave everything else alone.
+    const helpers = [
+      'image-download.mjs',
+      'image-preview.mjs',
+      'jpeg-js-LICENSE.txt',
+      'jpeg-js-decoder.cjs',
+      'reference-images.mjs',
+      'reference-shrink.mjs',
+    ]
     const userHome = await temporaryHome()
     await installXingmangAiSkillFiles(bundledRoot, userHome)
     const directory = resolveXingmangAiSkillDirectories(userHome)[0]
@@ -536,6 +544,49 @@ describe('xingmang-ai-skill', () => {
     expect(syncImageMcp).toHaveBeenCalledTimes(2)
     expect(result.directoryWarnings).toBeUndefined()
     expect(result.imageMcpWarnings).toBeUndefined()
+  })
+
+  // 「星芒画图 skill 优化需求」A4：首页那句「画图工具已安装至…」要知道这一次才登记上的是哪几家。
+  it('passes on the tools the image tool was registered in for the first time, across the retry too', async () => {
+    const userHome = await temporaryHome()
+    const { accountService } = loggedInAccount()
+    const syncImageMcp = vi.fn(async (_input: { skillDirectory: string; officialCodex: boolean }) => (
+      { warnings: [] as string[], registered: ['grok'] as Array<'codex' | 'grok'> }
+    ))
+    // First attempt: Codex is registered, Grok's config is held by something else. The retry then finds Codex
+    // already there and registers Grok; both are new to the customer.
+    syncImageMcp.mockResolvedValueOnce({ warnings: ['grok：配置被占用'], registered: ['codex'] })
+
+    const result = await syncXingmangAiSkill({ accountService, bundledRoot, userHome, syncImageMcp, imageMcpRetryDelayMs: 0 })
+
+    expect(syncImageMcp).toHaveBeenCalledTimes(2)
+    expect(result.imageMcpWarnings).toBeUndefined()
+    expect(result.imageMcpRegistered).toEqual(['codex', 'grok'])
+  })
+
+  it('reports no newly registered tool when the hook returns warnings only or registered nothing new', async () => {
+    const userHome = await temporaryHome()
+    const { accountService } = loggedInAccount()
+
+    const legacy = await syncXingmangAiSkill({
+      accountService, bundledRoot, userHome, imageMcpRetryDelayMs: 0,
+      syncImageMcp: async () => [] as string[],
+    })
+    expect('imageMcpRegistered' in legacy).toBe(false)
+
+    const settled = await syncXingmangAiSkill({
+      accountService, bundledRoot, userHome, imageMcpRetryDelayMs: 0,
+      syncImageMcp: async () => ({ warnings: [], registered: [] }),
+    })
+    expect('imageMcpRegistered' in settled).toBe(false)
+
+    // A failed registration is still reported as a warning, and whatever did get registered is still named.
+    const partial = await syncXingmangAiSkill({
+      accountService, bundledRoot, userHome, imageMcpRetryDelayMs: 0,
+      syncImageMcp: async () => ({ warnings: ['grok：配置读不懂'], registered: ['claude' as const] }),
+    })
+    expect(partial.imageMcpWarnings).toEqual(['grok：配置读不懂'])
+    expect(partial.imageMcpRegistered).toEqual(['claude'])
   })
 
   it('does not retry the image tool registration when the runtime is missing', async () => {

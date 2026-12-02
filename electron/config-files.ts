@@ -3018,7 +3018,15 @@ export interface XingmangImageMcpSyncOptions {
 export interface XingmangImageMcpSyncResult {
   changed: ProviderId[]
   warnings: string[]
+  /**
+   * 这一次才登记上的：原来没有这一条，现在写进去了（「星芒画图 skill 优化需求」A4，首页据此说一句「已安装至…」）。
+   * 只是跟着换了位置的（Node、技能文件夹挪了地方）不算，那几家早就登记过。
+   */
+  registered: ProviderId[]
 }
+
+/** 一家工具这一次登记的结果：none = 没动；updated = 原来就有、跟着改了几项；registered = 原来没有、这次才写进去。 */
+type XingmangImageMcpWrite = 'none' | 'updated' | 'registered'
 
 function existingDirectory(directory: string): boolean {
   try {
@@ -3043,22 +3051,24 @@ function syncXingmangImageMcpToml(
   providerRoot: string,
   invocation: XingmangImageMcpInvocation,
   mode: 'register' | 'repoint' = 'register',
-): boolean {
+): XingmangImageMcpWrite {
   assertSafeConfigPath(configPath, providerRoot, 'file')
   const label = provider === 'codex' ? '现有 Codex config.toml' : '现有 Grok config.toml'
   const current = requireConfigText(configPath, label)
-  if (current === null) return false
+  if (current === null) return 'none'
   const parsed = parseTomlForMcp(current, label)
+  // 改之前先看：改完以后这一条一定在，分不出是这次才写的还是原来就有。
+  const fresh = inspectXingmangImageMcpEntry(parsed, 'toml') === 'missing'
   const changed = mode === 'register'
     ? applyXingmangImageMcpToToml(parsed, invocation, provider)
     : repointXingmangImageMcpInToml(parsed, invocation)
-  if (!changed) return false
+  if (!changed) return 'none'
   assertNoReparseComponents(path.dirname(providerRoot), 'Provider 配置根目录')
   executeFilePlans([{ path: configPath, content: tomlContent(parsed) }], {}, providerRoot)
-  return true
+  return fresh ? 'registered' : 'updated'
 }
 
-function syncXingmangImageMcpClaude(roots: ProviderConfigRoots, invocation: XingmangImageMcpInvocation): boolean {
+function syncXingmangImageMcpClaude(roots: ProviderConfigRoots, invocation: XingmangImageMcpInvocation): XingmangImageMcpWrite {
   const root = roots.userHome
   const claudeRoot = providerConfigRoot('claude', roots)
   const rootConfigPath = path.join(root, '.claude.json')
@@ -3069,8 +3079,12 @@ function syncXingmangImageMcpClaude(roots: ProviderConfigRoots, invocation: Xing
   const rootCurrent = requireConfigText(rootConfigPath, rootLabel, MAX_CLAUDE_ROOT_CONFIG_BYTES)
   const rootParsed = requireWorkspaceTrustJson(rootCurrent, rootLabel)
   const plans: FilePlan[] = []
+  // 同上：改之前先看原来有没有这一条。只补了 settings.json 里那条调用许可的不算这次才登记。
+  let fresh = inspectXingmangImageMcpEntry(rootParsed, 'json') === 'missing'
   if (applyXingmangImageMcpToJson(rootParsed, invocation, 'claude')) {
     plans.push({ path: rootConfigPath, content: jsonContent(rootParsed) })
+  } else {
+    fresh = false
   }
   const settingsLabel = '现有 Claude Code settings.json'
   const settingsCurrent = requireConfigText(settingsPath, settingsLabel)
@@ -3080,11 +3094,11 @@ function syncXingmangImageMcpClaude(roots: ProviderConfigRoots, invocation: Xing
       plans.push({ path: settingsPath, content: jsonContent(settingsParsed) })
     }
   }
-  if (plans.length === 0) return false
+  if (plans.length === 0) return 'none'
   assertNoReparseComponents(path.dirname(root), '用户主目录')
   // 两份文件一起提交：只登记了服务器、没放行调用，客户每次都会被问一遍。
   executeFilePlans(plans, {}, root)
-  return true
+  return fresh ? 'registered' : 'updated'
 }
 
 /**
@@ -3114,35 +3128,40 @@ export function syncXingmangImageMcpConfigs(
 ): XingmangImageMcpSyncResult {
   const roots = normalizeProviderConfigRoots(rootsInput)
   const changed: ProviderId[] = []
+  const registered: ProviderId[] = []
   const warnings: string[] = []
-  const steps: Array<[ProviderId, () => boolean]> = [
+  const steps: Array<[ProviderId, () => XingmangImageMcpWrite]> = [
     ['codex', () => {
-      if (!existingDirectory(roots.codexHome)) return false
+      if (!existingDirectory(roots.codexHome)) return 'none'
       const snapshots = codexConfigSnapshotPaths(roots)
       if (!options.codex) {
         // ChatGPT 账号不登记，可从星芒配置整份带过来的那条还在用：只换位置。
         repointXingmangImageMcpInCodexFiles([snapshots.active, snapshots.relay, snapshots.chatgpt], roots.codexHome, invocation)
-        return false
+        return 'none'
       }
       repointXingmangImageMcpInCodexFiles([snapshots.relay, snapshots.chatgpt], roots.codexHome, invocation)
       return syncXingmangImageMcpToml('codex', snapshots.active, roots.codexHome, invocation)
     }],
     ['claude', () => existingDirectory(providerConfigRoot('claude', roots))
-      && syncXingmangImageMcpClaude(roots, invocation)],
+      ? syncXingmangImageMcpClaude(roots, invocation)
+      : 'none'],
     ['grok', () => {
       const providerRoot = providerConfigRoot('grok', roots)
       return existingDirectory(providerRoot)
-        && syncXingmangImageMcpToml('grok', path.join(providerRoot, 'config.toml'), providerRoot, invocation)
+        ? syncXingmangImageMcpToml('grok', path.join(providerRoot, 'config.toml'), providerRoot, invocation)
+        : 'none'
     }],
   ]
   for (const [provider, step] of steps) {
     try {
-      if (step()) changed.push(provider)
+      const outcome = step()
+      if (outcome !== 'none') changed.push(provider)
+      if (outcome === 'registered') registered.push(provider)
     } catch (error) {
       warnings.push(`${provider}：${error instanceof Error ? error.message : String(error)}`)
     }
   }
-  return { changed, warnings }
+  return { changed, warnings, registered }
 }
 
 /**

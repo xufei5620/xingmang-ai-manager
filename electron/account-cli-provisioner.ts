@@ -61,6 +61,16 @@ export interface ManagedCliKeySyncSummary {
    * 一个命令行工具都没装时那一行写 Node.js「可选」，这句就不上首页（yoyo 10-8）。缺省 = 不是这个原因。
    */
   imageMcpNeedsNode?: boolean
+  /**
+   * 画图技能里有客户改过、没自动换成新版的文件（「星芒画图 skill 优化需求」A3）时的一串字，首页凭它出带「更新」的那句提示。
+   * 客户点过「不再显示」的那一串不再出；下一版技能文件有更新、或者又改了别的文件，这串字就变。缺省 = 没有。
+   */
+  imageSkillStale?: string
+  /**
+   * 这一次同步才登记上画图工具的那几家（原来没有这一条）。首页据此说一句「画图工具已安装至…」，客户才知道要
+   * 重新打开那个工具（「星芒画图 skill 优化需求」A4）。缺省 = 这次没有新登记的。
+   */
+  imageToolInstalled?: ProviderId[]
 }
 
 export interface ManagedCliConfigurationOutcome {

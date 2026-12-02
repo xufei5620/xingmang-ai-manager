@@ -6,8 +6,16 @@ import { ManagedKeyReplacementUnreadableError, managedKeyReplacementUnreadableRe
 import { configureManagedClis, syncManagedCliKeySummary } from '../../account-cli-provisioner'
 import { resolveAccountKeyOptions } from '../../account-key-options'
 import { loadAccountGroupHints, loadManagedCliGroups } from '../../managed-cli-groups'
-import { XINGMANG_IMAGE_MCP_NO_NODE_WARNING, describeImageMcpWarnings, describeXingmangAiSkillStaleCopy, syncXingmangAiSkill } from '../../xingmang-ai-skill'
-import type { AccountKey, AccountKeysPage } from '../../ipc-contract'
+import {
+  XINGMANG_IMAGE_MCP_NO_NODE_WARNING,
+  describeImageMcpWarnings,
+  describeXingmangAiSkillStaleCopy,
+  syncXingmangAiSkill,
+  updateStaleXingmangAiSkillCopies,
+  xingmangAiSkillStaleFingerprint,
+} from '../../xingmang-ai-skill'
+import type { XingmangAiSkillStaleCopy, XingmangAiSkillUpdateResult } from '../../xingmang-ai-skill'
+import type { AccountImageSkillUpdateResult, AccountKey, AccountKeysPage } from '../../ipc-contract'
 import {
   parseAccountKeyCliConfigurationInput,
   parseAccountKeyCreateInput,
@@ -17,6 +25,28 @@ import {
   parseManagedCliConfigurationInput,
 } from '../parsers/account-keys'
 import type { IpcHandlerContext } from './context'
+
+/** 文件被占着时的几种原话：safe-local-data 重试用尽的那句，和系统直接报的三个错误码。 */
+const imageSkillBusyPattern = /占用|\bEBUSY\b|\bEPERM\b|\bEACCES\b/
+
+/** 没跟上这一版的那几份交给首页的标记；算不出来就当没有，原因已经在日志里。 */
+export function staleImageSkillMark(bundledRoot: string, copies: readonly XingmangAiSkillStaleCopy[]): { imageSkillStale: string } | null {
+  if (!copies.length) return null
+  try {
+    return { imageSkillStale: xingmangAiSkillStaleFingerprint(bundledRoot, copies) }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 「更新」点完交给界面的结果：还有没跟上的就算没成。原话（带着本机路径）已经进了运行日志，交给界面的只有
+ * 「是不是文件被占着」这一项，界面按它挑固定的一句。
+ */
+export function describeImageSkillUpdate(result: XingmangAiSkillUpdateResult): AccountImageSkillUpdateResult {
+  if (!result.remaining.length) return { updated: true }
+  return result.warnings.some((warning) => imageSkillBusyPattern.test(warning)) ? { updated: false, busy: true } : { updated: false }
+}
 
 export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   const {
@@ -81,20 +111,36 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
       for (const copy of skill.staleCopies ?? []) {
         options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.stale', describeXingmangAiSkillStaleCopy(copy, options.xingmangAiSkill.userHome))
       }
+      // 同一件事交给首页一句带「更新」的提示：自动的那一轮不动客户改过的文件，要换得他自己点。
+      const stale = staleImageSkillMark(options.xingmangAiSkill.bundledRoot, skill.staleCopies ?? [])
       // 技能写进去了、画图工具却没登记上，以前只进日志：客户说「画一张」AI 不会，首页一个字没有。
       // 这里换成一句人话交给首页，那张提示自带「重新同步」，点了就整轮再登记一次。
       const imageMcpWarning = describeImageMcpWarnings(skill.imageMcpWarnings ?? [])
       // 缺 Node.js 的那句要不要上首页，渲染层跟着运行环境卡对 Node.js 的说法定，这里只把原因带过去。
       const imageMcpNeedsNode = (skill.imageMcpWarnings ?? []).includes(XINGMANG_IMAGE_MCP_NO_NODE_WARNING)
-      if (skill.ready) return imageMcpWarning ? { ...summary, imageMcpWarning, ...(imageMcpNeedsNode ? { imageMcpNeedsNode } : {}) } : summary
+      if (skill.ready) {
+        // 这一次才登记上的那几家：只有名字，首页说一句「已安装至…」，客户才知道要重新打开它（A4）。
+        const installed = skill.imageMcpRegistered?.length ? { imageToolInstalled: skill.imageMcpRegistered } : null
+        if (!imageMcpWarning) return stale || installed ? { ...summary, ...stale, ...installed } : summary
+        return { ...summary, ...stale, ...installed, imageMcpWarning, ...(imageMcpNeedsNode ? { imageMcpNeedsNode } : {}) }
+      }
       const imageSkillWarning = skill.reason || '星芒AI 生图密钥未完成初始化'
       options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.sync', imageSkillWarning)
-      return { ...summary, imageSkillWarning }
+      return { ...summary, ...stale, imageSkillWarning }
     } catch (error) {
       const imageSkillWarning = error instanceof Error ? error.message : '星芒AI Skill 同步失败'
       options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.sync', imageSkillWarning)
       return { ...summary, imageSkillWarning }
     }
+  })
+  // 首页「画图技能为旧版本」那句的「更新」（「星芒画图 skill 优化需求」A3）。不带参数：换哪几份、换成什么，都由主进程
+  // 照这一版随包的文件定，界面给不了路径也给不了内容。客户改过的那份先另存成同名加 .bak 再换，存不成就不换。
+  registerTrustedHandler('account:update-image-skill', async () => {
+    if (!options.xingmangAiSkill || options.previewOnboarding) return { updated: false }
+    const result = await updateStaleXingmangAiSkillCopies(options.xingmangAiSkill.bundledRoot, options.xingmangAiSkill.userHome)
+    for (const warning of result.warnings) options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.update', warning)
+    options.runtimeLog.log('info', 'account', 'xingmang-ai-skill.update', `画图技能按客户的要求更新：处理了 ${result.updated} 份，还剩 ${result.remaining.length} 份没跟上`)
+    return describeImageSkillUpdate(result)
   })
   registerTrustedHandler('account:configure-managed-clis', (_event, input: unknown) => {
     const parsed = parseManagedCliConfigurationInput(input)

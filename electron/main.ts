@@ -2958,9 +2958,13 @@ if (!hasSingleInstanceLock) {
           }
           const invocation = buildXingmangImageMcpInvocation(node.executable, input.skillDirectory)
           // 改的是 Codex、Grok 的 config.toml 和 Claude 的 settings.json、.claude.json，和保存配置排同一队（#1061 第 1 条）。
-          const register = async () => syncXingmangImageMcpConfigs(rootedOptions.system.providerRoots, invocation, {
-            codex: !input.officialCodex,
-          }).warnings
+          // 连同这一次才登记上的那几家一起交回去：首页据此说一句「画图工具已安装至…」（A4）。
+          const register = async () => {
+            const { warnings, registered } = syncXingmangImageMcpConfigs(rootedOptions.system.providerRoots, invocation, {
+              codex: !input.officialCodex,
+            })
+            return { warnings, registered }
+          }
           return systemService.serializeToolConfigWrite ? systemService.serializeToolConfigWrite(register) : register()
         },
       },

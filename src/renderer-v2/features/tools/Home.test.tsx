@@ -697,6 +697,36 @@ describe('renderer-v2 home account key bootstrap notice', () => {
   }
   const offline = '当前网络不可用，已安装的工具可正常使用；联网后将自动写入密钥。'
 
+  it('offers 更新 next to the stale picture skill notice and keeps it out of the sync warnings', () => {
+    const mark = '0123456789abcdef0123456789abcdef'
+    const synced = { phase: 'verifying' as const, label: 'Key 同步完成', percent: 100, scope: 'scope' }
+    const markup = render({}, undefined, { bootstrap: { ...synced, result: bootstrapResult({ imageSkillStale: mark }) } })
+    expect(markup).toContain('data-testid="home-image-skill-stale"')
+    expect(markup).toContain('画图技能为旧版本，其中有修改过的文件，未自动更新。点击「更新」将替换为最新版本，修改过的文件另存为备份。')
+    expect(markup).toMatch(/data-testid="home-image-skill-update"[^>]*>(?:<[^>]+>)*更新</)
+    expect(markup).toMatch(/data-testid="home-image-skill-dismiss"[^>]*aria-label="不再显示"|aria-label="不再显示"[^>]*data-testid="home-image-skill-dismiss"/)
+    // Nothing failed this round: the customer edited those files on purpose, so there is nothing to re-sync.
+    expect(markup).not.toContain('>重新同步<')
+    // Without a mark, or with something that is not one, the home page says nothing about the skill.
+    expect(render({}, undefined, { bootstrap: { ...synced, result: bootstrapResult() } })).not.toContain('home-image-skill-stale')
+    expect(render({}, undefined, { bootstrap: { ...synced, result: bootstrapResult({ imageSkillStale: '../not-a-mark' }) } })).not.toContain('home-image-skill-stale')
+  })
+
+  it('says which tools the picture tool was just installed into and to reopen them', () => {
+    const synced = { phase: 'verifying' as const, label: 'Key 同步完成', percent: 100, scope: 'scope', finishedAt: 1_700_000_000_000 }
+    const markup = render({}, undefined, { bootstrap: { ...synced, result: bootstrapResult({ imageToolInstalled: ['codex'] }) } })
+    expect(markup).toContain('data-testid="home-image-tool-installed"')
+    expect(markup).toContain('画图工具已安装至 Codex。重新打开 Codex 后，输入「画一张图」即可使用。')
+    expect(markup).toMatch(/data-testid="home-image-tool-installed-dismiss"[^>]*aria-label="关闭"|aria-label="关闭"[^>]*data-testid="home-image-tool-installed-dismiss"/)
+    // Good news, not something to fix: no 重新同步 next to it.
+    expect(markup).not.toContain('>重新同步<')
+    const several = render({}, undefined, { bootstrap: { ...synced, result: bootstrapResult({ imageToolInstalled: ['grok', 'claude'] }) } })
+    expect(several).toContain('画图工具已安装至 Claude Code、Grok CLI。重新打开上述工具后，输入「画一张图」即可使用。')
+    // A round that registered nothing new says nothing.
+    expect(render({}, undefined, { bootstrap: { ...synced, result: bootstrapResult() } })).not.toContain('home-image-tool-installed')
+    expect(render({}, undefined, { bootstrap: { ...synced, result: bootstrapResult({ imageToolInstalled: ['gemini'] }) } })).not.toContain('home-image-tool-installed')
+  })
+
   it('tells the user the client will write the keys itself once the network returns', () => {
     const markup = render({}, undefined, {
       bootstrap: {
