@@ -47,7 +47,7 @@ page.on('pageerror', (err) => log('pageerror', squash(err.message, 300)))
 
 async function bodyText() {
   try {
-    return squash(await page.evaluate(() => document.body?.innerText ?? ''), 900)
+    return squash(await page.evaluate(() => document.body?.innerText ?? ''), 2500)
   } catch (error) {
     return `<<evaluate failed: ${squash(error.message, 120)}>>`
   }
@@ -84,51 +84,83 @@ async function watch(label, seconds, stopWhen) {
   }
 }
 log('url now', page.url())
-const labels = await page.evaluate(() => [...document.querySelectorAll('button,[role=button],a,[role=link],[role=tab],[role=menuitem]')]
-  .map((el) => (el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim())
-  .filter(Boolean).slice(0, 80))
-log('clickables', squash(labels.join(' | '), 1500))
 
+async function clickables() {
+  return await page.evaluate(() => [...document.querySelectorAll('button,[role=button],a,[role=link],[role=tab],[role=menuitem],[role=option],[role=radio],label')]
+    .filter((el) => el.getClientRects().length > 0)
+    .map((el) => (el.getAttribute('aria-label') || el.textContent || '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean).slice(0, 120))
+}
+// 在看得见的元素里找自己那段字正好是 pattern 的那一个，点它
+async function clickExact(source) {
+  const marked = await page.evaluate((src) => {
+    const re = new RegExp(src)
+    document.querySelectorAll('[data-probe-target]').forEach((el) => el.removeAttribute('data-probe-target'))
+    const all = [...document.querySelectorAll('button,[role=button],a,[role=link],[role=tab],[role=menuitem],[role=option],[role=radio],label,li,span,div')]
+    const hit = all.find((el) => el.getClientRects().length > 0 && re.test((el.textContent || '').replace(/\s+/g, ' ').trim()))
+    if (!hit) return null
+    const target = hit.closest('button,[role=button],a,[role=link],[role=tab],[role=menuitem],[role=option],[role=radio],label') || hit
+    target.setAttribute('data-probe-target', '1')
+    return (target.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60)
+  }, source)
+  if (!marked) return null
+  await page.locator('[data-probe-target="1"]').first().click({ timeout: 5000 }).catch((error) => log('click failed', squash(error.message, 200)))
+  return marked
+}
+
+// 新装第一次打开有一套问卷：能跳过就跳过，不能就选一项再继续，最多 12 步
+for (let step = 0; step < 12; step += 1) {
+  const text = await bodyText()
+  const hit = await clickExact('^(跳过|Skip|稍后|Not now|以后再说)$')
+    ?? ((/工程|Engineering/.test(text) ? (await clickExact('^(工程|Engineering)$'), await clickExact('^(继续|Continue)$')) : null))
+    ?? await clickExact('^(继续|Continue|下一步|Next|开始使用|Get started|完成|Done)$')
+  if (!hit) break
+  log('onboarding click', hit)
+  await new Promise((r) => setTimeout(r, 2500))
+  log('onboarding now |', await bodyText())
+}
+log('clickables before settings', squash((await clickables()).join(' | '), 1500))
+
+const settingsNav = /^(配置|Configuration)$/
+async function settingsOpen() {
+  return (await clickables()).some((label) => settingsNav.test(label))
+}
 async function openSettings() {
   await page.keyboard.press('Control+Comma')
   await new Promise((r) => setTimeout(r, 2000))
-  let text = await bodyText()
-  if (/个性化|Personali[sz]ation/.test(text)) return 'shortcut'
-  const candidate = page.locator('button[aria-label*="设置"], button[aria-label*="Settings"], [role=button][aria-label*="设置"], [role=button][aria-label*="Settings"]').first()
-  if (await candidate.count()) {
-    await candidate.click({ timeout: 5000 }).catch(() => {})
-    await new Promise((r) => setTimeout(r, 2000))
-    text = await bodyText()
-    if (/个性化|Personali[sz]ation/.test(text)) return 'aria'
-  }
-  const byText = page.getByText(/^(设置|Settings)$/).first()
-  if (await byText.count()) {
-    await byText.click({ timeout: 5000 }).catch(() => {})
-    await new Promise((r) => setTimeout(r, 2000))
-    text = await bodyText()
-    if (/个性化|Personali[sz]ation/.test(text)) return 'text'
-  }
+  if (await settingsOpen()) return 'shortcut'
+  const hit = await clickExact('^(设置|Settings)$')
+  await new Promise((r) => setTimeout(r, 2000))
+  if (hit && await settingsOpen()) return 'button'
   return null
 }
 
 const how = await openSettings()
 log('settings opened via', how, 'url', page.url())
-const loadingPattern = /Loading settings|正在加载设置|加载设置|加载中/
+log('clickables in settings', squash((await clickables()).join(' | '), 2000))
+const loadingPattern = /Loading settings|正在加载设置|加载设置|加载中|Loading/
 
-for (const [name, pattern] of [['config', /^(配置|Configuration|Config)$/], ['personalization', /^(个性化|Personali[sz]ation)$/]]) {
-  const item = page.getByText(pattern).first()
-  if (!(await item.count())) {
+for (const [name, pattern] of [['config', '^(配置|Configuration)$'], ['personalization', '^(个性化|Personali[sz]ation)$']]) {
+  const clickedAt = Date.now()
+  const hit = await clickExact(pattern)
+  if (!hit) {
     log(name, 'nav item not found')
     continue
   }
-  const clickedAt = Date.now()
-  await item.click({ timeout: 5000 }).catch((error) => log(name, 'click failed', squash(error.message, 200)))
   let sawLoading = false
-  const done = await watch(name, 240, (text) => {
+  let last = ''
+  let doneAt = null
+  while (Date.now() - clickedAt < 240_000) {
+    const text = await bodyText()
+    if (text !== last) {
+      log(name, '|', text)
+      last = text
+    }
     if (loadingPattern.test(text)) sawLoading = true
-    return Date.now() - clickedAt > 3000 && !loadingPattern.test(text)
-  })
-  log(name, 'RESULT', done ? 'loaded' : 'STILL LOADING after 240s', 'sawLoading', sawLoading, 'ms', Date.now() - clickedAt)
+    else if (Date.now() - clickedAt > 3000) { doneAt = Date.now(); break }
+    await new Promise((r) => setTimeout(r, 1000))
+  }
+  log(name, 'RESULT', doneAt ? 'loaded' : 'STILL LOADING after 240s', 'sawLoading', sawLoading, 'ms', (doneAt ?? Date.now()) - clickedAt)
 }
 await browser.close().catch(() => {})
 log('driver done')

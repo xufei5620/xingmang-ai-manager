@@ -13,7 +13,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        net: [open, blocked]
+        include:
+          - { net: open, launch: plain }
+          - { net: blocked, launch: plain }
+          - { net: blocked, launch: fastfail }
     runs-on: windows-2025
     timeout-minutes: 40
     steps:
@@ -28,4 +31,4 @@ jobs:
           npm install --no-audit --no-fund playwright-core@1.62.0
       - name: Install, open twice, time settings pages
         shell: powershell
-        run: ./.github/probe-tmp/win-run.ps1 -Net ${{ matrix.net }}
+        run: ./.github/probe-tmp/win-run.ps1 -Net ${{ matrix.net }} -Launch ${{ matrix.launch }}

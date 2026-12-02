@@ -1,5 +1,5 @@
 # 临时探测：在干净的 Windows 机器上装官方 Codex 桌面端，按星芒的样子写好配置，打开两次，计时设置里两页。核完就删。
-param([string]$Net = 'open')
+param([string]$Net = 'open', [string]$Launch = 'plain')
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $probe = Join-Path $env:GITHUB_WORKSPACE '.github\probe-tmp'
@@ -125,6 +125,8 @@ foreach ($round in 1, 2) {
   Write-Host "== round $round launch"
   $port = 9229 + $round
   $launchArgs = "--remote-debugging-port=$port --remote-debugging-address=127.0.0.1 --remote-allow-origins=http://127.0.0.1:$port --lang=zh-CN"
+  if ($Launch -eq 'fastfail') { $launchArgs = "$launchArgs --host-resolver-rules=`"MAP ab.chatgpt.com 127.0.0.1:1`"" }
+  "args $launchArgs"
   $launchedPid = [ProbeActivation]::Activate($aumid, $launchArgs)
   "pid $launchedPid"
   cmd /c "node `"$probe\win-driver.mjs`" $round $port 2>&1"
