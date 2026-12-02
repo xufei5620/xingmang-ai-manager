@@ -98,7 +98,8 @@
     "katex": "$katex",
     "minimatch@^9.0.3": "11.0.9",
     "minimatch@^10.2.5": "11.0.9",
-    "shell-quote": "1.12.0"
+    "shell-quote": "1.12.0",
+    "tar": "8.0.4"
   },
   "devDependencies": {
     "@electron/asar": "^3.4.1",
