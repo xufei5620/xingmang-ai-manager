@@ -41,6 +41,7 @@ import {
 } from './diagnostics'
 import type { NodeTlsOutcome } from './certificate-trust-probe'
 import { decodeShellSettingsBytes } from './diagnostics-override-checks'
+import { imageToolRegistrationName } from './diagnostics-tool-checks'
 import { readProjectInstructionsTemplate } from './project-instructions'
 import { launchExcludedEnvironmentVariables, macosShellOverrideVariables } from './system-service'
 import { valueReferences } from './type-only-imports.test-support'
@@ -644,6 +645,48 @@ describe('diagnostics', () => {
     fs.writeFileSync(configPath, relayConfig('gpt-5.6-sol', 'true'))
     input.inspectProvider = (provider) => ({ ...inspection(provider, home, 'sk-test'), matchesRelay: provider !== 'codex' })
     expect((await codexItem())?.details).not.toHaveProperty('responsesWebsocket')
+  })
+
+  // 客户说「AI 不会画图」时客服先看这一行：画图工具在这家工具里登记上没有、没登记是为什么（「星芒画图 skill 优化需求」A4）。
+  // 跟上面两行一样只进导出的报告，检查结果不跟着变；这家工具没装过（没有配置文件夹）时不写。
+  it('notes in the report whether the image tool is registered in each tool, and why not', async () => {
+    const home = fs.realpathSync.native(temporaryHome())
+    const input = dependencies(home)
+    const item = async (provider: ProviderId) => (await runDiagnostics(input)).items.find((entry) => entry.code === `PROVIDER_${provider.toUpperCase()}`)
+    const script = path.join(home, '.agents', 'skills', 'images', 'scripts', 'mcp-server.mjs')
+    const entry = `[mcp_servers.xingmang-image]\ncommand = ${JSON.stringify(path.join(home, 'node'))}\nargs = [${JSON.stringify(script)}]\n`
+
+    for (const provider of activeProviderIds) expect((await item(provider))?.details, provider).not.toHaveProperty('imageTool')
+
+    fs.mkdirSync(path.join(home, '.codex'))
+    fs.mkdirSync(path.join(home, '.claude'))
+    fs.mkdirSync(path.join(home, '.grok'))
+    expect(await item('codex')).toMatchObject({ state: 'pass', details: { imageTool: '未登记：该工具还没有配置文件' } })
+    expect(await item('claude')).toMatchObject({ state: 'pass', details: { imageTool: '未登记' } })
+
+    const codexConfig = path.join(home, '.codex', 'config.toml')
+    fs.writeFileSync(codexConfig, 'model = "gpt-5.6-sol"\n')
+    expect((await item('codex'))?.details?.imageTool).toBe('未登记')
+    fs.writeFileSync(codexConfig, `model = "gpt-5.6-sol"\n${entry}`)
+    expect(await item('codex')).toMatchObject({ state: 'pass', details: { imageTool: '已登记' } })
+    fs.writeFileSync(codexConfig, `model = "gpt-5.6-sol"\n${entry}enabled = false\n`)
+    expect((await item('codex'))?.details?.imageTool).toBe('已登记，但在该工具的设置里被关闭')
+    fs.writeFileSync(codexConfig, 'model = "gpt-5.6-sol"\n[mcp_servers.xingmang-image]\ncommand = "npx"\nargs = ["some-image-server"]\n')
+    expect((await item('codex'))?.details?.imageTool).toBe('未登记：已有同名条目，不是本软件写入的')
+    fs.writeFileSync(path.join(home, '.grok', 'config.toml'), 'model = [unclosed\n')
+    expect((await item('grok'))?.details?.imageTool).toBe('未登记：配置文件无法读取或解析')
+    fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify({ mcpServers: { 'xingmang-image': { type: 'stdio', command: path.join(home, 'node'), args: [script] } } }))
+    expect((await item('claude'))?.details?.imageTool).toBe('已登记')
+
+    // 说得出为什么写不进去的两种（D15），用的就是那半句原话。
+    expect(imageToolRegistrationName({ state: 'missing', blocker: 'readOnly' })).toBe('未登记：该文件已被设为只读')
+    expect(imageToolRegistrationName({ state: 'missing', blocker: 'adminOwned' })).toBe('未登记：该工具的设置文件夹归电脑管理员所有')
+    expect(imageToolRegistrationName({ state: 'notInstalled' })).toBeNull()
+    expect(imageToolRegistrationName(null)).toBeNull()
+
+    // 连接设置对不上当前账号时照样写：画图工具登记没登记和接的是哪个账号是两回事。
+    input.inspectProvider = (provider) => ({ ...inspection(provider, home, 'sk-test'), matchesRelay: false })
+    expect(await item('claude')).toMatchObject({ state: 'fail', details: { imageTool: '已登记' } })
   })
 
   it('rejects failed relay responses and refuses automatic redirects', async () => {

@@ -34,6 +34,16 @@ Codex 还自带一个画图技能 `imagegen`（装在 `$CODEX_HOME/skills/.syste
 - 用哪份 Node 启动（`xingmang-ai-mcp.ts` 的 `resolveXingmangImageNodeExecutable`，0.2.25，A1）：先找电脑上自己装的（含首页「运行环境」装的）；没有再看 Codex 桌面端自带的那份，`~/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/` 下的 `bin/node`（Windows 上 `bin\node.exe`、`node.exe` 两处都试）；都没有才报「这台电脑上没有找到 Node.js」。**不拿本软件自己的程序当 Node 用**：发布包里 RunAsNode 是关着的（`electron-builder.config.cjs` 的 `electronFuses`），开着就等于谁都能拿签过名的本软件跑任意脚本。
 - 什么时候登记：登录同步时，以及已登录时每次打开本软件恢复登录时（渲染层 `useAccountBootstrap` 的 `restore` 也会调 `account:sync-managed-cli-keys`，一路走到 `syncImageMcp`）。登录以后才装的 Codex，重新打开本软件就会补上。卸载本软件时不清这条登记：技能文件和它的配置卸载后也留着，登记照样能用。
 
+## 没登记上时怎么知道（0.2.25，A4）
+
+登记失败以前就有两条去处：首页一句提示（`describeImageMcpWarnings`，自带「重新同步」，点了整轮再登记一次），原话进运行日志（`images 工具未登记：codex：…`）。缺的是客服那一头：客户说「AI 不会画图」，不让他导出日志就不知道画图工具到底登记上没有。
+
+- 一键检测的「〈工具〉连接设置」三行（Codex、Claude Code、Grok）在导出的报告里多一个 `imageTool`：`已登记`、`已登记，但在该工具的设置里被关闭`（Codex、Grok 的 `enabled = false`，客户的选择）、`未登记`、`未登记：该工具还没有配置文件`（Codex、Grok 要等它们自己写出 `config.toml`）、`未登记：配置文件无法读取或解析`、`未登记：已有同名条目，不是本软件写入的`，以及查得出为什么写不进去的两种（D15 的原话）`未登记：该文件已被设为只读`、`未登记：该工具的设置文件夹归电脑管理员所有`。这家工具没装过（没有配置文件夹）不写这一行。
+- 只进报告：检查页详情不认这个键、不上屏，检查结果不跟着变。跟「Codex 后台服务」「Codex 长连接」那两行是同一种做法。
+- 只读不改（`config-files.ts` 的 `inspectXingmangImageMcpRegistration`，条目本身的判断在 `xingmang-ai-mcp.ts` 的 `inspectXingmangImageMcpEntry`，跟登记用的是同一个「是不是我们那条」）。不去看条目里登记的 Node 和脚本还在不在：那两个路径来自客户可改的配置文件，每次登录同步本来就会对齐。
+- 需求验收「把 Codex 的 `config.toml` 设成只读」有用例：Windows 上登记报「该文件已被设为只读」、原文件不动、首页那句照出，恢复后再同步登记上；Mac、Linux 上只读属性挡不住改名替换，换成文件夹不可写来演同一件事（管理员身份下跳过）。
+- 需求里另外三条这次没做：「缺运行环境那句可以去掉」先留着（没装 Node.js 又没装 Codex 桌面端的电脑上它还会出现）；按钮本来就有；登记成功后的那句正向提示是新的界面文字，等 yoyo 回「装好提示」。
+
 ## 画好以后交回什么（0.2.25，C1）
 
 以前把整张原图以 base64 放进工具结果（单张中位 3.5MB，最大 21MB）。两个后果：

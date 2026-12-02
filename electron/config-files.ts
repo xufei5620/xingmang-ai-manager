@@ -35,9 +35,11 @@ import {
   readText,
   requireConfigText,
   requireRawConfigText,
+  resolveConfigWriteBlocker,
   trustedFolderKey,
   withoutByteOrderMark,
 } from './config-files-context'
+import type { ConfigWriteBlocker } from './config-write-blocker'
 import {
   applyGeminiRelayModelOverrides,
   buildGeminiRelayModelOverrides,
@@ -105,7 +107,9 @@ import {
   applyXingmangImageMcpToJson,
   applyXingmangImageMcpToToml,
   applyXingmangImagePermissionToClaudeSettings,
+  inspectXingmangImageMcpEntry,
   repointXingmangImageMcpInToml,
+  type XingmangImageMcpEntryState,
   type XingmangImageMcpInvocation,
 } from './xingmang-ai-mcp'
 import { readCodexImagegenOffRecordSync, removeCodexImagegenOff } from './codex-builtin-imagegen'
@@ -3139,6 +3143,79 @@ export function syncXingmangImageMcpConfigs(
     }
   }
   return { changed, warnings }
+}
+
+/**
+ * 画图工具在某一家工具里登记上没有（「星芒画图 skill 优化需求」A4）。客户说「AI 不会画图」时，客服以前只能从日志里
+ * 猜；一键检测把这个写进导出的报告。条目本身的四种见 XingmangImageMcpEntryState，另外三种是文件这一层的：
+ * notInstalled = 这家工具的配置文件夹不存在（没装过，登记时也不会凭空建）；noConfig = 文件夹在、配置文件不在
+ * （Codex、Grok 要等它们自己写出 config.toml 才登记）；unreadable = 配置文件读不了或读不懂。
+ */
+export type XingmangImageMcpRegistrationState = XingmangImageMcpEntryState | 'notInstalled' | 'noConfig' | 'unreadable'
+
+export interface XingmangImageMcpRegistration {
+  state: XingmangImageMcpRegistrationState
+  /** 没登记上、而且查得出为什么写不进去（D15 那两种：文件被设成只读、文件夹归管理员）时才有。 */
+  blocker?: ConfigWriteBlocker
+}
+
+function inspectXingmangImageMcpFile(
+  directory: string,
+  configPath: string,
+  configRoot: string,
+  label: string,
+  format: 'toml' | 'json',
+  maximumBytes?: number,
+  alsoWritten: readonly string[] = [],
+): XingmangImageMcpRegistration {
+  if (!existingDirectory(directory)) return { state: 'notInstalled' }
+  let parsed: unknown
+  try {
+    const content = readTrustConfigText(configPath, configRoot, label, maximumBytes)
+    // Claude Code 的 ~/.claude.json 不在时登记会新建一份；Codex、Grok 的 config.toml 不在时不登记。
+    if (content === null) return { state: format === 'toml' ? 'noConfig' : 'missing' }
+    parsed = format === 'toml' ? TOML.parse(content) : content.trim() ? JSON.parse(content) : {}
+  } catch {
+    return { state: 'unreadable' }
+  }
+  if (!isJsonRecord(parsed)) return { state: 'unreadable' }
+  const state = inspectXingmangImageMcpEntry(parsed, format)
+  if (state !== 'missing') return { state }
+  const blocker = resolveConfigWriteBlocker([configPath, ...alsoWritten], configRoot, 'write')
+  return blocker ? { state, blocker } : { state }
+}
+
+/** 只读不改，不抛错。下线的 Gemini CLI 不登记，是 null。 */
+export function inspectXingmangImageMcpRegistration(
+  provider: ProviderId,
+  rootsInput: ProviderConfigRoots = defaultProviderConfigRoots(),
+): XingmangImageMcpRegistration | null {
+  const roots = normalizeProviderConfigRoots(rootsInput)
+  switch (provider) {
+    case 'codex': {
+      const configPath = codexConfigSnapshotPaths(roots).active
+      return inspectXingmangImageMcpFile(roots.codexHome, configPath, roots.codexHome, '现有 Codex config.toml', 'toml')
+    }
+    case 'claude': {
+      const claudeRoot = providerConfigRoot('claude', roots)
+      return inspectXingmangImageMcpFile(
+        claudeRoot,
+        path.join(roots.userHome, '.claude.json'),
+        roots.userHome,
+        '现有 Claude Code ~/.claude.json',
+        'json',
+        MAX_CLAUDE_ROOT_CONFIG_BYTES,
+        // 登记时连调用许可一起写（syncXingmangImageMcpClaude），那一份写不进去同样登记不上。
+        [path.join(claudeRoot, 'settings.json')],
+      )
+    }
+    case 'grok': {
+      const providerRoot = providerConfigRoot('grok', roots)
+      return inspectXingmangImageMcpFile(providerRoot, path.join(providerRoot, 'config.toml'), providerRoot, '现有 Grok config.toml', 'toml')
+    }
+    case 'gemini':
+      return null
+  }
 }
 
 /**
