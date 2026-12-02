@@ -24,12 +24,11 @@ def windows_for(group, needle, before, after, limit=2, files_limit=4):
             break
 
 
-# 「云端对话」(durable) 那条连接：谁开它、靠什么开关、失败后多久重连
-everything = {**main, **web}
-windows_for(everything, 'Sign in to ChatGPT to start a durable thread', 1500, 600, limit=2, files_limit=3)
-windows_for(everything, 'hostId:"durable"', 800, 800, limit=3, files_limit=3)
-windows_for(everything, '"durable"', 500, 500, limit=6, files_limit=4)
-windows_for(main, 'reconnect_scheduled', 1500, 400, limit=2, files_limit=2)
-windows_for(web, 'host_connection_snapshot', 1200, 800, limit=3, files_limit=2)
-windows_for(web, 'manager_state_set', 800, 800, limit=2, files_limit=2)
-windows_for(everything, 'remoteControlConnectionsEnabled', 600, 600, limit=3, files_limit=3)
+# 设置里「配置」「个性化」两页按哪台主机读：列主机的那段、云端主机什么时候算进来
+windows_for(web, 'Configuration scope', 2500, 1500, limit=2, files_limit=3)
+windows_for(web, 'Configure how Codex manages memory for', 2500, 1500, limit=1, files_limit=3)
+windows_for(web, 'settings.panel.loading', 2500, 800, limit=3, files_limit=3)
+windows_for(web, 'Sign in to ChatGPT to start a durable thread', 800, 800, limit=2, files_limit=3)
+windows_for(main, 'Starting app-server connection', 1200, 600, limit=2, files_limit=2)
+windows_for(main, 'cause:"stop_process"', 1500, 300, limit=3, files_limit=2)
+windows_for(main, '"stop_process"', 1500, 300, limit=3, files_limit=2)
