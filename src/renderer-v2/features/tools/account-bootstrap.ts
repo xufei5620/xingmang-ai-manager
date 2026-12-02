@@ -183,6 +183,11 @@ export interface AccountBootstrapResult {
    * 它不是这一轮没做成的事，首页单独出一句带「更新」的提示（image-skill-stale.ts）。缺省 = 没有。
    */
   imageSkillStale?: string
+  /**
+   * 这一轮同步才登记上画图工具的那几家（「星芒画图 skill 优化需求」A4）。首页据此说一句「画图工具已安装至…」
+   * （image-tool-installed.ts）；不是没做成的事，不放进 warnings。缺省 = 这一轮没有新登记的。
+   */
+  imageToolInstalled?: ProviderId[]
 }
 
 export type AccountBootstrapBridge = Pick<
@@ -672,6 +677,7 @@ export async function bootstrapAccountTools(
       ? { drawingNeedsNode: synchronized.imageMcpWarning }
       : {}),
     ...(synchronized?.imageSkillStale ? { imageSkillStale: synchronized.imageSkillStale } : {}),
+    ...(synchronized?.imageToolInstalled?.length ? { imageToolInstalled: synchronized.imageToolInstalled } : {}),
   }
 }
 

@@ -356,6 +356,7 @@ let releaseInstall: (error?: string) => void = () => undefined
 // 同主进程：Node.js 按 runtime:node 一个键排队，没装完时再要一次拿到的是同一次（installation-queue.ts）。
 let nodeInstallInFlight: ReturnType<XingmangApi['installNodeRuntime']> | null = null
 let imageSkillUpdated = false
+let imageToolInstalledReported = false
 let nextNodeInstallHeld = false
 let releaseNodeInstall: () => void = () => undefined
 // ?chatImport：聊天记录存在内存里（读写同主进程那份的规矩），「迁移到新电脑」导入的文件里有一个旧电脑上的对话（R28-2）。
@@ -1107,7 +1108,11 @@ const methods = {
     const regrouped = providers.filter((provider) => query.get('regrouped') === provider)
     // ?imageSkillStale：画图技能里有客户改过的文件、没自动换成新版，首页出带「更新」的那句；点过「更新」换好以后不再带。
     const imageSkillStale = query.has('imageSkillStale') && !imageSkillUpdated ? { imageSkillStale: '0123456789abcdef0123456789abcdef' } : {}
-    const result = { ready: providers.map((provider) => ({ provider, group: `${provider}-group`, name: `${provider}-key` })), failed: [], ...(regrouped.length ? { regrouped } : {}), ...imageSkillStale }
+    // ?imageToolInstalled=codex 或 claude,codex：画图工具这一轮才登记进这几家。同主进程：只有登记上的那一轮带，后面几轮不带。
+    const installedNow = imageToolInstalledReported ? [] : providers.filter((provider) => (query.get('imageToolInstalled') ?? '').split(',').includes(provider))
+    imageToolInstalledReported = true
+    const imageToolInstalled = installedNow.length ? { imageToolInstalled: installedNow } : {}
+    const result = { ready: providers.map((provider) => ({ provider, group: `${provider}-group`, name: `${provider}-key` })), failed: [], ...(regrouped.length ? { regrouped } : {}), ...imageSkillStale, ...imageToolInstalled }
     if (!query.has('bootstrapPending')) return result
     return new Promise<typeof result>((resolve) => { releaseBootstrap = () => resolve(result) })
   },

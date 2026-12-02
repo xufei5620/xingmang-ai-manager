@@ -25,6 +25,7 @@ import type { ProviderConfigRoots } from './codex-home'
 import type { UpdateSnapshot, UpdaterService } from './updater'
 import type { RelayBackendClient, RelayNotice } from './relay-backend'
 import type { AccountGroupHints } from './managed-cli-groups'
+import type { XingmangImageMcpReport } from './xingmang-ai-skill'
 import type { CliModelHints } from './cli-model-defaults'
 import type { RemoteFeatureGate } from './remote-feature-gate'
 import type { AiAssetStore } from './ai-asset-store'
@@ -350,7 +351,7 @@ export interface IpcRegistrationOptions {
   xingmangAiSkill?: {
     bundledRoot: string
     userHome: string
-    syncImageMcp?: (input: { skillDirectory: string; officialCodex: boolean }) => Promise<string[]>
+    syncImageMcp?: (input: { skillDirectory: string; officialCodex: boolean }) => Promise<string[] | XingmangImageMcpReport>
     /** 能跑画图脚本的 Node，给技能文件夹里的启动入口用；缺省 = 不写启动入口。 */
     resolveScriptNode?: () => Promise<string | null>
     /** 管理工具的版本号，画图脚本放进请求的 User-Agent；缺省 = 不写。 */
