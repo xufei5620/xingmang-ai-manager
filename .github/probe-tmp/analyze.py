@@ -24,7 +24,13 @@ def windows_for(group, needle, before, after, limit=2, files_limit=4):
             break
 
 
-# 云端主机状态一变就重置「云端偏好」查询：确认 fI 就是 durable、S2 是什么、谁在设置里用它
-windows_for(web, '85172(e,t,n){', 0, 1600, limit=1, files_limit=2)
-windows_for(web, 'function nh(e,{error:t,hostId:n', 3000, 200, limit=1, files_limit=1)
-windows_for(web, 'daybreakPreferences', 600, 600, limit=8, files_limit=6)
+# 云端主机状态一变就重置「云端偏好」查询：确认常量就是 durable、查询键是什么、谁在设置里用它
+everything = {**main, **web}
+print('files', len(main), len(web))
+try:
+    print(open(os.path.join(root, 'package.json'), encoding='utf-8').read()[:300])
+except Exception as e:
+    print('no package.json', e)
+windows_for(everything, 'queryClient.getQueryCache().findAll({queryKey:t})', 1800, 1200, limit=2, files_limit=2)
+windows_for(everything, 'daybreakPreferences', 500, 500, limit=6, files_limit=6)
+windows_for(web, '="durable"', 300, 1500, limit=2, files_limit=4)
