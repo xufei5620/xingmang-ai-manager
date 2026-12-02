@@ -12,6 +12,7 @@
 import { Buffer } from 'node:buffer'
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { inflateSync } from 'node:zlib'
 import { encodeJpeg, encodePng, readPngRows, transformForJpeg } from './image-preview.mjs'
@@ -273,6 +274,29 @@ function jpegMemoryNeeded(frame) {
   return blocks * 320 + frame.width * frame.height * (frame.sampling.length + 3)
 }
 
+// 扫描 SOS 之前的 Adobe APP14 段，取出色彩变换码：3 分量里 0 表示原始 RGB、1 表示 YCbCr。
+// jpeg-js 0.4.4 把 transformCode === 0 当成了假值，未传 colorTransform 时仍按 YCbCr 解码导致 RGB JPEG 偏色；
+// 这里读出后显式传 colorTransform: false 即可绕开该上游缺陷，不改动原版解码库。
+function jpegAdobeTransformCode(bytes) {
+  let code = null
+  let offset = 2
+  while (offset + 4 <= bytes.length && bytes[offset] === 0xff) {
+    const marker = bytes[offset + 1]
+    if (marker === 0xff) {
+      offset += 1
+      continue
+    }
+    if (marker === 0xda || marker === 0xd9) break
+    const length = bytes.readUInt16BE(offset + 2)
+    if (length < 2 || offset + 2 + length > bytes.length) break
+    if (marker === 0xee && length >= 14 && bytes.toString('latin1', offset + 4, offset + 10) === 'Adobe\0') {
+      code = bytes[offset + 15]
+    }
+    offset += 2 + length
+  }
+  return code
+}
+
 let jpegDecoder = null
 
 /**
@@ -290,6 +314,7 @@ export function decodeJpegRgb(bytes) {
     throw new Error('unsupported JPEG')
   }
   if (jpegMemoryNeeded(frame) > JPEG_MEMORY_BUDGET_MB * 1024 * 1024) throw new Error('JPEG too large to decode')
+  const adobeTransform = frame.sampling.length === 3 ? jpegAdobeTransformCode(bytes) : null
   jpegDecoder ??= createRequire(import.meta.url)('./jpeg-js-decoder.cjs')
   const decoded = jpegDecoder(bytes, {
     useTArray: true,
@@ -297,6 +322,7 @@ export function decodeJpegRgb(bytes) {
     tolerantDecoding: false,
     maxResolutionInMP: JPEG_MAX_MEGAPIXELS,
     maxMemoryUsageInMB: JPEG_MEMORY_BUDGET_MB,
+    ...(adobeTransform === 0 ? { colorTransform: false } : {}),
   })
   if (decoded.width !== frame.width || decoded.height !== frame.height || decoded.data.length !== frame.width * frame.height * 3) {
     throw new Error('unexpected JPEG size')
@@ -365,6 +391,27 @@ export async function shrinkReferenceImage(image, maxSide, facts) {
   return { bytes, mimeType, name }
 }
 
+async function writeStreamChunks(stream, parts) {
+  for (const part of parts) {
+    if (part.length === 0) continue
+    if (!stream.write(part)) {
+      await new Promise((resolve, reject) => {
+        const onDrain = () => { cleanup(); resolve() }
+        const onError = (error) => { cleanup(); reject(error) }
+        const onClose = () => { cleanup(); resolve() }
+        function cleanup() {
+          stream.off('drain', onDrain)
+          stream.off('error', onError)
+          stream.off('close', onClose)
+        }
+        stream.once('drain', onDrain)
+        stream.once('error', onError)
+        stream.once('close', onClose)
+      })
+    }
+  }
+}
+
 // 当缩图进程用：从标准输入收一张图，缩好了从标准输出交回去，缩不了交回一句「没缩」，然后就结束。
 async function runShrinkChild() {
   let reply = packShrinkMessage({ shrunk: false })
@@ -386,19 +433,39 @@ async function runShrinkChild() {
   } catch {
     // 解不了、内存不够都按缩不了算。
   }
-  // 不调 process.exit：写完了进程自己结束，几 MB 的结果不会被截断。
-  for (const part of reply) process.stdout.write(part)
+  // 不调 process.exit，并等待管道背压排空：几 MB 的结果不会被截断。
+  try {
+    await writeStreamChunks(process.stdout, reply)
+  } catch {
+    // 父进程已关闭管道（超时取消等），正常退出即可。
+  }
+}
+
+/**
+ * 核对入口路径是不是本脚本：先用 realpathSync.native 穿透目录联接（如用户目录搬到其他盘），
+ * Windows 上忽略盘符与路径大小写差异。
+ */
+export function isSameScriptEntry(
+  entryPath,
+  moduleUrl,
+  platform = process.platform,
+  resolveRealPath = realpathSync.native ?? realpathSync,
+) {
+  if (typeof entryPath !== 'string' || !entryPath) return false
+  const windows = platform === 'win32'
+  const modulePath = fileURLToPath(moduleUrl, { windows })
+  const normalize = (value) => (windows ? value.toLowerCase() : value)
+  const resolve = windows ? path.win32.resolve : path.posix.resolve
+  try {
+    return normalize(resolveRealPath(entryPath)) === normalize(resolveRealPath(modulePath))
+  } catch {
+    return normalize(resolve(entryPath)) === normalize(resolve(modulePath))
+  }
 }
 
 // 只有被直接当成入口、并且带着那个参数起起来的，才是缩图进程；被别的脚本 import 进去的不是。
-// 两边都换成实际位置再比：技能文件夹在搬过家的用户目录里时，Node 给入口的是实际位置，参数里是搬家前的。
 function startedAsShrinkChild() {
-  if (process.argv[2] !== SHRINK_CHILD_FLAG || !process.argv[1]) return false
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
-  } catch {
-    return false
-  }
+  return process.argv[2] === SHRINK_CHILD_FLAG && isSameScriptEntry(process.argv[1], import.meta.url)
 }
 
 if (startedAsShrinkChild()) await runShrinkChild()

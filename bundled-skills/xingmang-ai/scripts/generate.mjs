@@ -3,10 +3,11 @@
 
 import { Buffer } from 'node:buffer'
 import diagnosticsChannel from 'node:diagnostics_channel'
+import { realpathSync } from 'node:fs'
 import { mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 
 const DEFAULT_BASE_URL = 'https://xm.solov.cc'
 const DEFAULT_MODEL = 'gpt-image-2'
@@ -1097,7 +1098,26 @@ async function main() {
   process.stderr.write(`已用 ${usedModel} 出图${drawn ? `，${drawn.width}x${drawn.height}` : ''}\n`)
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+// 入口核对：穿透目录联接（用户目录搬家）并在 Windows 上忽略盘符与路径大小写差异，避免静默空退。
+export function isSameGenerateEntry(
+  entryPath,
+  moduleUrl,
+  platform = process.platform,
+  resolveRealPath = realpathSync.native ?? realpathSync,
+) {
+  if (typeof entryPath !== 'string' || !entryPath) return false
+  const windows = platform === 'win32'
+  const modulePath = fileURLToPath(moduleUrl, { windows })
+  const normalize = (value) => (windows ? value.toLowerCase() : value)
+  const resolve = windows ? path.win32.resolve : path.posix.resolve
+  try {
+    return normalize(resolveRealPath(entryPath)) === normalize(resolveRealPath(modulePath))
+  } catch {
+    return normalize(resolve(entryPath)) === normalize(resolve(modulePath))
+  }
+}
+
+if (isSameGenerateEntry(process.argv[1], import.meta.url)) {
   main().catch((error) => {
     process.stderr.write(`${error instanceof Error ? error.message : '生成失败'}\n`)
     process.exitCode = error instanceof NetworkError ? NETWORK_EXIT_CODE : 1
