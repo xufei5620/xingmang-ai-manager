@@ -1,4 +1,4 @@
-# 临时：在干净的 Windows 机器上装官方 Codex 桌面端，按星芒的配置打开，在最新版上再分段数一次云端对话重连，核完就删
+# 临时：核 Codex 桌面端（Windows 官方包）设置里「配置」「个性化」两页第一次打开等的是什么，核完就删
 name: tmp-codex-desktop-settings-loading
 
 on:
@@ -9,24 +9,20 @@ permissions:
   contents: read
 
 jobs:
-  probe:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { net: open, launch: plain, rounds: 1 }
-    runs-on: windows-2025
-    timeout-minutes: 55
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install CDP client
-        shell: pwsh
+      - name: Download official Windows package
         run: |
-          Set-Location .github/probe-tmp
-          npm init -y | Out-Null
-          npm install --no-audit --no-fund playwright-core@1.62.0
-      - name: Install latest, count durable reconnects by stage
-        shell: powershell
-        run: ./.github/probe-tmp/win-run.ps1 -Net ${{ matrix.net }} -Launch ${{ matrix.launch }} -Rounds ${{ matrix.rounds }}
+          set -eu
+          mkdir -p /tmp/probe && cd /tmp/probe
+          curl -fsSL --max-time 900 https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix -o pkg.msix
+          ASAR=$(unzip -Z1 pkg.msix | grep -E '(^|/)resources/app\.asar$' | head -1)
+          unzip -o -q pkg.msix "$ASAR" -d x
+          npx --yes @electron/asar@3.2.17 extract "x/$ASAR" out 2>&1 | grep -v "^ *at " | tail -5 || true
+      - name: Analyze
+        run: python3 -I "$GITHUB_WORKSPACE/.github/probe-tmp/analyze.py" /tmp/probe/out | head -c 400000

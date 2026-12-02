@@ -24,13 +24,9 @@ def windows_for(group, needle, before, after, limit=2, files_limit=4):
             break
 
 
-# 云端主机状态一变就重置「云端偏好」查询：确认常量就是 durable、查询键是什么、谁在设置里用它
+# 云端主机（durable）什么时候建：durableThreadHostConfig 的来历，有没有能关的开关
 everything = {**main, **web}
-print('files', len(main), len(web))
-try:
-    print(open(os.path.join(root, 'package.json'), encoding='utf-8').read()[:300])
-except Exception as e:
-    print('no package.json', e)
-windows_for(everything, 'queryClient.getQueryCache().findAll({queryKey:t})', 1800, 1200, limit=2, files_limit=2)
-windows_for(everything, 'daybreakPreferences', 500, 500, limit=6, files_limit=6)
-windows_for(web, '="durable"', 300, 1500, limit=2, files_limit=4)
+windows_for(everything, 'durableThreadHostConfig=', 1200, 1500, limit=3, files_limit=3)
+windows_for(everything, 'durableThreadHostConfig', 300, 600, limit=8, files_limit=3)
+windows_for(everything, 'forcedLoginMethod', 300, 300, limit=4, files_limit=3)
+windows_for(everything, 'daybreakPreferences=', 800, 1200, limit=2, files_limit=3)
