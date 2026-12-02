@@ -2090,6 +2090,47 @@
   不在任何一条公告范围里，照旧。选 11.0.9 不选首个修复版 11.0.8：11.0.9 另修了 `*(...)` / `!(...)` 里带 `{1..100}` 范围时
   匹配结果不对；11.0.10 是公告出来前一天才发的，只多了选项对象 `__proto__` 键的加固，先不追。11.0.9 由 isaacs/minimatch 的
   发布工作流按 tag v11.0.9 发出（npm 可信发布，带出处证明），npm 源签名单核过。
+- 画图技能：客户改过技能文件、自动更新不动它们时，首页给一句带「更新」的提示（「星芒画图 skill 优化需求」A3 的界面那一半，
+  yoyo 12-02 回「这些都按照建议」）。`account:sync-managed-cli-keys` 的结果新加 `imageSkillStale`：32 位十六进制的一串字
+  （`xingmangAiSkillStaleFingerprint`，这一版随包的文件加上哪几个文件夹的哪几个文件对不上），不带路径、文件名和客户写的内容；
+  首页凭它在提示区出一句（`features/tools/image-skill-stale.ts`），右边「更新」和「×」。点「×」把这串字记进 localStorage，
+  同一串不再出；下一版技能文件有更新、或者他又改了别的文件，这串字变了才再提示一次。**新加一条主窗口通道
+  `account:update-image-skill`，不带参数**：换哪几份、换成什么都由主进程照随包的文件定（`updateStaleXingmangAiSkillCopies`，
+  #2247 已经在 main 上），界面给不了路径也给不了内容；算账号工作（同一个文件夹里放着当前账号的画图密钥）。结果只有
+  `updated` 和 `busy` 两项：没换成的原话带着本机路径，只进运行日志（`xingmang-ai-skill.update`），界面按「是不是文件被占着」
+  挑固定的两句之一。
+- 画图技能：画图工具这一次才登记进某个工具时，首页说一句要重新打开它（「星芒画图 skill 优化需求」A4 的界面那一半，
+  yoyo 12-02 回「这些都按照建议」）。客户以前不知道登记上以后要重新打开 Codex 才看得到。`syncXingmangImageMcpConfigs` 的结果
+  新加 `registered`：只列这一次才写进条目的那几家，改之前先看原来有没有这一条；只是跟着换了位置的、只补了 Claude Code
+  调用许可的不算。经 `syncImageMcp`（返回值可以带 `registered`，只回数组的照旧）→ `syncXingmangAiSkill` 的
+  `imageMcpRegistered`（第一次和自动再试的那一次合在一起）→ `account:sync-managed-cli-keys` 结果的 `imageToolInstalled`
+  （只有工具名）。首页提示区出一句「画图工具已安装至 Codex。重新打开 Codex 后，输入「画一张图」即可使用。」，右边「×」；
+  记在 sessionStorage（`features/tools/image-tool-installed.ts`），后面几轮同步不会把它顶掉，点「×」或关掉星芒就没有了。
+  没有新加通道，各家配置文件里写的内容一个字没变。
+- 画图技能：改图的参考图上传前先缩小（「星芒画图 skill 优化需求」B2 的另一半，yoyo 12-02 回「这些都按照建议」，做法选的是
+  决策卡上的「带现成的开源解码库」）。最长边超过 2048 的等比缩到 2048（输出 4K 时 4096），超过约 4MB 的不透明图转成 JPEG，
+  透明底的保持 PNG，结果里说一句「参考图已缩小后上传。」；照 Exif 方向把像素摆正，色彩配置原样带过去；缩不了的照旧按上游的
+  三道限制先查。读进来的原图上限从 20MB 放宽到 64MB（上传的上限仍是 20MB）。
+  **随技能带了一份第三方代码**：`scripts/jpeg-js-decoder.cjs` 是 npm 包 jpeg-js 0.4.4 的解码器，原样没改，许可
+  `scripts/jpeg-js-LICENSE.txt` 一起带；两份的 SHA-256 钉在 `scripts/xingmang-image-mcp.test.cjs` 里。PNG 用 Node 自带的
+  zlib 加 `image-preview.mjs` 新加的流式 `readPngRows`，没有带第二个库。
+  **缩小单开一个 Node 进程跑**（新文件 `scripts/reference-shrink.mjs`，`process.execPath` 加参数数组，图走标准输入输出）：
+  库解大图要几百 MB 内存，放在画图工具自己的进程里用完收不回去；单开的进程 30 秒没交结果就停掉，环境变量里去掉
+  `XINGMANG_IMAGE_*` 和 `NODE_OPTIONS`。库的内存预算是它的默认值 512MB：约 3700 万像素以上的照片不缩小，照旧原样上传或提示
+  客户自己缩小。三个新文件已加进 `XINGMANG_AI_BUNDLED_FILES`；只缺它们时参考图不缩小，上传前的检查照旧。细节和待真机确认的点见
+  `docs/NATIVE-IMAGE-MCP.md`「参考图上传前先缩小」「随技能带的第三方代码」。
+- 构建依赖审计在 main 上变红（北京 12-02 11:36 起）：tar 新出一批公告（GHSA-3wwj-8j6r-q339、GHSA-4pf9-5fpx-xmr6、GHSA-7c32-79xj-j3jp、
+  GHSA-ffhw-4r4q-5cwv、GHSA-gvrf-jx37-rjv5、GHSA-hqgx-p3r3-2cfg、GHSA-jmj2-9c5q-vw73、GHSA-mhqm-9wj8-w7r4、GHSA-mpg7-vg3p-wc3m、
+  GHSA-p96f-8xj2-g85p、GHSA-ph3c-p786-j4rp、GHSA-qv2w-fc3h-pm27、GHSA-rgjp-p5j7-w36x、GHSA-wpwg-r92p-fjjh 等，多数是解包时符号链接
+  逃出目标目录、PAX 头解析不一致），范围大多是 `<8.0.0`，GHSA-7c32 到 `<8.0.2`：tar 7.x 没有一版干净。树里只有一份 7.5.21，
+  app-builder-lib（`^7.5.7`）和 node-gyp（`^7.5.4`，经 @electron/rebuild）用，只在打包时；它们的最新版仍要 7.x。`package.json`
+  的 overrides 加 `"tar": "8.0.4"`，锁文件少了 tar 7 带的 minipass、minizlib、@isaacs/fs-minipass、chownr、yallist 5（tar 8 没有依赖），
+  不动审计规则和放行表。tar 8 要 Node 22，CI 和容器都是 22。选 8.0.4：8.0.5 是公告出来前几个钟头才发的，只多了几条解析加固。
+  tar 8 是新接口，打包器用得到的两处（electronGet 的 `extract({ file, cwd, strip })`、archive 目标的 `create({ file, … }, [目录])`）
+  新旧两版跑出来一样；Linux、Windows 打包时对 tar 的调用记下来是 0 次，目录包前后逐文件一致，只差包里 `package.json` 多一行 overrides。
+  node-gyp 下载 Node 头文件那段把 `tar.extract()` 当流接，在 tar 8 下会解出空目录：现在生产依赖没有原生模块、走不到，
+  哪天要加原生模块先看 `docs/BUILD-DOWNLOAD-COMPAT.md` 里这一段。8.0.4 由 isaacs/node-tar 的发布工作流按 tag v8.0.4 可信发布，带出处证明，
+  npm 源签名单核过。
 
 ## 0.2.24 - 2026-11-18
 
