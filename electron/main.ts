@@ -1985,6 +1985,10 @@ if (!hasSingleInstanceLock) {
       return phase === 'active' || phase === 'connecting' || phase === 'stopping'
     }
     const createAccountClient = createAccountClientFactory({ vault, routes: networkRoutes, runtimeLog })
+    // 画布控制器与本机变清晰服务在下面才创建；用句柄接给 quiesce，既避免 TDZ，又保证切账号时能立即解除关闭确认等待与终止后台放大线程。
+    let cancelPendingCanvasClose: (() => void) | undefined
+    let cancelImageUpscale: (() => void) | undefined
+    let waitForImageUpscaleIdle: (() => Promise<void>) | undefined
     const accounts = createRealmAccountService({
       vault,
       createClient: createAccountClient,
@@ -1995,6 +1999,9 @@ if (!hasSingleInstanceLock) {
       quiesce: async () => {
         // 排在安装后面还没轮到的「打开」当场出队，不陪前面的安装等到超时（#1085）。
         accountWork.abortQueued()
+        // 主窗口正等画布关闭确认（canvas:open-project / openProjectFile）时立即取消该确认，不陪它等满 60 秒。
+        cancelPendingCanvasClose?.()
+        cancelImageUpscale?.()
         await acceleration?.stopAll()
         const previous = businesses.get(accounts.getSiteId())
         previous?.chatService.cancelAll()
@@ -2009,10 +2016,14 @@ if (!hasSingleInstanceLock) {
         // 晚一步才开始的那次也不等（system-service.ts 的 stopTemplateFillWaits）。
         const resumeTemplateFill = systemService.stopTemplateFillWaits?.()
         try {
-          await Promise.all([accountWork.whenIdle(), ...(previous ? [previous.chatService.whenIdle(),
-            previous.imageService.whenIdle(), previous.canvasImageService.whenIdle(), previous.videoService.whenIdle(),
-            previous.chatVideoService.whenIdle(),
-            previous.canvasRuns.whenIdle()] : [])])
+          await Promise.all([
+            accountWork.whenIdle(),
+            ...(waitForImageUpscaleIdle ? [waitForImageUpscaleIdle()] : []),
+            ...(previous ? [previous.chatService.whenIdle(),
+              previous.imageService.whenIdle(), previous.canvasImageService.whenIdle(), previous.videoService.whenIdle(),
+              previous.chatVideoService.whenIdle(),
+              previous.canvasRuns.whenIdle()] : []),
+          ])
         } finally {
           resumeTemplateFill?.()
         }
@@ -2383,6 +2394,7 @@ if (!hasSingleInstanceLock) {
     // constructed. Seed its ownership record so the first real account
     // transition is delivered to an already-open canvas window exactly once.
     canvasController.setAccountUser(accountService.getSessionState().account?.userId ?? null)
+    cancelPendingCanvasClose = () => canvasController.cancelPendingClose('星芒账号正在切换，已取消画布关闭确认')
     // 付款窗口、开票窗口打开前都按它设一次连法。星芒整个改了直连（系统代理指着关掉的代理软件），这两个页面也直连；
     // 只是连星芒站点那一路直连时，付款商、开票中心的页面照旧经代理走，代理软件还开着、只是不转发星芒。
     function externalPageProxyMode(): PaymentWindowProxyMode {
@@ -2669,6 +2681,8 @@ if (!hasSingleInstanceLock) {
       },
       log: (level, event, message, detail) => runtimeLog.log(level, 'ai-chat', event, message, detail),
     })
+    cancelImageUpscale = () => { imageUpscale.cancelAll?.('账号正在切换，已取消图片变清晰') }
+    waitForImageUpscaleIdle = () => imageUpscale.whenIdle?.() ?? Promise.resolve()
     // 下载中大约每秒一份更新快照，界面照收；日志只在阶段、版本、错误变了或进度过了
     // 一档 10% 时记，不然一次下载就把反馈报告附的 600 条挤满（第二十六批 B）。
     const shouldLogUpdateState = createUpdateStateLogFilter()
@@ -3038,6 +3052,7 @@ if (!hasSingleInstanceLock) {
         business.chatVideoService.cancelAll()
         business.canvasRuns.shutdown()
       }
+      imageUpscale.cancelAll?.('应用正在退出')
     })
     quitCleanup.add('asset-protocol-and-windows', () => {
       protocol.unhandle('xingmang-asset')

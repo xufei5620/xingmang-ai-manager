@@ -3117,6 +3117,40 @@ describe('canvas close confirmation', () => {
     expect(cancelTasks(trustedEvent(), requestId)).toBe(false)
   })
 
+  it('cancels a pending close immediately and lets close acknowledgements bypass accountWork during account transitions', async () => {
+    let busy = false
+    const accountWork = {
+      run: vi.fn((operation: () => unknown) => {
+        if (busy) throw new Error('BUSY')
+        return operation()
+      }),
+    }
+    const options = controllerOptions({ accountWork: accountWork as never })
+    const controller = createCanvasWindowController(options)
+    await controller.open()
+
+    // cancelPendingClose unblocks requestClose() immediately without waiting for the 60s timeout.
+    const firstClose = controller.requestClose()
+    const firstId = latestRequestId()
+    controller.cancelPendingClose('星芒账号正在切换，已取消画布关闭确认')
+    expect(await firstClose).toBe(false)
+    expect(electronMocks.latestWebContents!.send).toHaveBeenCalledWith(canvasHostChannels.closeCancelled, { requestId: firstId })
+
+    // Even when accountWork is rejecting new work (quiesce in progress), close acknowledgements from the canvas window succeed
+    // while untrusted senders are still rejected (I4).
+    const secondClose = controller.requestClose()
+    const secondId = latestRequestId()
+    busy = true
+    const finish = electronMocks.handlers.get(canvasHostChannels.finishClose)!
+    const cancelTasks = electronMocks.handlers.get(canvasHostChannels.cancelCloseTasks)!
+    expect(() => finish(foreignEvent(), secondId, false)).toThrow('非画布页面')
+    expect(() => cancelTasks(foreignEvent(), secondId)).toThrow('非画布页面')
+    expect(cancelTasks(trustedEvent(), secondId)).toBe(true)
+    expect(finish(trustedEvent(), secondId, false)).toBe(true)
+    expect(await secondClose).toBe(false)
+    expect(accountWork.run).not.toHaveBeenCalled()
+  })
+
   it('destroys a canvas page that does not answer when the app quits, instead of waiting out the close handshake', async () => {
     vi.useFakeTimers()
     try {

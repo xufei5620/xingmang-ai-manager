@@ -99,6 +99,13 @@ export interface AiAssetMetadata {
   revisedPrompt?: string
 }
 
+export interface AiRemoteDownloadOptions {
+  /** 缺省 = true（按 downloadRetryDelaysMs 自动重试）；false = 手动「重新下载」只试一次，失效链接不再空等 37 秒。 */
+  retry?: boolean
+  /** 切账号、停止或退出时立即中止下载与重试等待。 */
+  signal?: AbortSignal
+}
+
 export interface AiOwnedAssetRead {
   asset: AiStoredAsset
   bytes: Buffer
@@ -472,10 +479,30 @@ export function describeAiAssetDownloadFailure(error: unknown): AiAssetDownloadF
   }
 }
 
-function waitBeforeDownloadRetry(delayMs: number): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, delayMs)
+function abortDownloadError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason
+  return Object.assign(new Error(typeof signal.reason === 'string' && signal.reason ? signal.reason : '图片下载已取消'), { name: 'AbortError' })
+}
+
+function waitBeforeDownloadRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, delayMs)
+      timer.unref?.()
+    })
+  }
+  if (signal.aborted) return Promise.reject(abortDownloadError(signal))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(abortDownloadError(signal))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, delayMs)
     timer.unref?.()
+    signal.addEventListener('abort', onAbort, { once: true })
   })
 }
 
@@ -580,9 +607,17 @@ async function fetchRemoteImage(
   dnsLookup: AiAssetDnsLookup,
   maximumBytes: number,
   timeoutMs: number,
+  externalSignal?: AbortSignal,
 ): Promise<{ bytes: Buffer; declaredMime: string | null }> {
+  if (externalSignal?.aborted) throw abortDownloadError(externalSignal)
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let timedOut = false
+  const onExternalAbort = () => controller.abort(externalSignal?.reason)
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
   timer.unref?.()
   try {
     const response = await fetchWithRedirectAllowlist(sourceUrl, {
@@ -616,15 +651,18 @@ async function fetchRemoteImage(
         requireNonEmpty: { missingBodyMessage: '图片下载响应没有内容', emptyMessage: '图片下载响应为空' },
       })
     } catch (error) {
+      if (externalSignal?.aborted) throw abortDownloadError(externalSignal)
       // 读到一半断了、内容还是空的：过一会儿再要。太大是图本身的事，再要也一样大。
       throw error === oversize ? error : retryableDownloadFailure(error)
     }
     return { bytes, declaredMime: contentType }
   } catch (error) {
-    if (controller.signal.aborted) throw retryableDownloadFailure(new Error('图片下载超时'))
+    if (externalSignal?.aborted) throw abortDownloadError(externalSignal)
+    if (timedOut && controller.signal.aborted) throw retryableDownloadFailure(new Error('图片下载超时'))
     throw error
   } finally {
     clearTimeout(timer)
+    externalSignal?.removeEventListener('abort', onExternalAbort)
   }
 }
 
@@ -751,9 +789,14 @@ export class AiAssetStore {
     return this.persistPaid(userId, source.bytes, source.declaredMime, meta)
   }
 
-  async storeRemoteUrl(userId: number, url: string, meta?: AiAssetMetadata): Promise<AiStoredAsset> {
+  async storeRemoteUrl(
+    userId: number,
+    url: string,
+    meta?: AiAssetMetadata,
+    downloadOptions?: AiRemoteDownloadOptions,
+  ): Promise<AiStoredAsset> {
     assertUserId(userId)
-    const source = await this.downloadRemoteImage(url)
+    const source = await this.downloadRemoteImage(url, downloadOptions)
     return this.persistPaid(userId, source.bytes, source.declaredMime, meta)
   }
 
@@ -765,9 +808,14 @@ export class AiAssetStore {
    * attempt could, and failures the server or our own checks state plainly
    * (a private address, an unsupported type, an oversized picture) end at once.
    */
-  private async downloadRemoteImage(url: string): Promise<Awaited<ReturnType<typeof fetchRemoteImage>>> {
+  private async downloadRemoteImage(
+    url: string,
+    options: AiRemoteDownloadOptions = {},
+  ): Promise<Awaited<ReturnType<typeof fetchRemoteImage>>> {
     const deadline = Date.now() + this.downloadTimeoutMs
+    const signal = options.signal
     for (let attempt = 1; ; attempt += 1) {
+      if (signal?.aborted) throw abortDownloadError(signal)
       try {
         return await fetchRemoteImage(
           url,
@@ -776,13 +824,15 @@ export class AiAssetStore {
           this.dnsLookup,
           this.maximumImageBytes,
           Math.max(1, deadline - Date.now()),
+          signal,
         )
       } catch (error) {
-        const delay = this.downloadRetryDelaysMs[attempt - 1]
+        if (signal?.aborted) throw abortDownloadError(signal)
+        const delay = options.retry === false ? undefined : this.downloadRetryDelaysMs[attempt - 1]
         if (!isRetryableDownloadFailure(error) || delay === undefined || Date.now() + delay >= deadline) {
           throw downloadFailure(error, url, attempt)
         }
-        await waitBeforeDownloadRetry(delay)
+        await waitBeforeDownloadRetry(delay, signal)
       }
     }
   }

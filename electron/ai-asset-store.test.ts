@@ -797,6 +797,44 @@ describe('AiAssetStore remote image retries', () => {
     expect(describeAiAssetDownloadFailure(null)).toBeNull()
     expect(describeAiAssetDownloadFailure(Object.assign(new Error('x'), { code: 'AI_IMAGE_DOWNLOAD_FAILED' }))).toEqual({ attempts: 1 })
   })
+
+  it('skips retry delays when retry is disabled for a manual redownload', async () => {
+    const fetchImpl = sequenceFetch(() => new Response(null, { status: 404 }))
+    const store = new AiAssetStore({ ...storeOptions(), fetchImpl, downloadRetryDelaysMs: [5_000, 10_000] })
+
+    const startedAt = Date.now()
+    const error = await failureOf(store.storeRemoteUrl(42, link, undefined, { retry: false }))
+
+    expect(Date.now() - startedAt).toBeLessThan(1_000)
+    expect(fetchImpl).toHaveBeenCalledOnce()
+    expect(describeAiAssetDownloadFailure(error)).toEqual({ attempts: 1, host: 'download.example', httpStatus: 404 })
+  })
+
+  it('aborts an in-flight download or retry pause immediately when signal aborts', async () => {
+    const pauseController = new AbortController()
+    const fetchOnPause = sequenceFetch(() => new Response(null, { status: 404 }))
+    const pauseStore = new AiAssetStore({ ...storeOptions(), fetchImpl: fetchOnPause, downloadRetryDelaysMs: [30_000] })
+    const pausePromise = pauseStore.storeRemoteUrl(42, link, undefined, { signal: pauseController.signal })
+    await vi.waitFor(() => expect(fetchOnPause).toHaveBeenCalledOnce())
+    pauseController.abort(new Error('账号已切换'))
+    const pauseError = await failureOf(pausePromise)
+    expect((pauseError as Error).message).toBe('账号已切换')
+    expect(describeAiAssetDownloadFailure(pauseError)).toBeNull()
+    expect(fetchOnPause).toHaveBeenCalledOnce()
+
+    const fetchController = new AbortController()
+    const slowFetch = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true })
+    }))
+    const fetchStore = new AiAssetStore({ ...storeOptions(), fetchImpl: slowFetch, downloadRetryDelaysMs: [30_000] })
+    const fetchPromise = fetchStore.storeRemoteUrl(42, link, undefined, { signal: fetchController.signal })
+    await vi.waitFor(() => expect(slowFetch).toHaveBeenCalledOnce())
+    fetchController.abort(new Error('停止等待'))
+    const fetchError = await failureOf(fetchPromise)
+    expect((fetchError as Error).message).toBe('停止等待')
+    expect(describeAiAssetDownloadFailure(fetchError)).toBeNull()
+    expect(slowFetch).toHaveBeenCalledOnce()
+  })
 })
 
 describe('AiAssetStore native operations', () => {
