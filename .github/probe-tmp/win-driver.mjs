@@ -267,8 +267,48 @@ async function stage(label, ms) {
   log('STAGE', label, 'durableStarts', durableStarts(t0, t1), 'in', Math.round((t1 - t0) / 1000), 's | eval', await evalLatency(), '| cpu', cpu())
 }
 await stage('home idle', 45000)
+if (process.env.PROBE_DROP_DURABLE === '1') {
+  log('bridge', await page.evaluate(() => {
+    const d = Object.getOwnPropertyDescriptor(window, 'electronBridge')
+    const b = window.electronBridge
+    return JSON.stringify({ keys: b ? Object.keys(b) : null, writable: d?.writable, configurable: d?.configurable, frozen: b ? Object.isFrozen(b) : null })
+  }).catch((error) => `<<${error.message}>>`))
+  log('drop install', await page.evaluate(() => {
+    const st = globalThis.__probeDrop = { portSeen: 0, portDropped: 0, bridgeSeen: 0, bridgeDropped: 0, samples: [], bridgeWrapped: [] }
+    const text = (value) => { try { return typeof value === 'string' ? value : JSON.stringify(value) } catch { return '' } }
+    const origPost = MessagePort.prototype.postMessage
+    MessagePort.prototype.postMessage = function (message, ...rest) {
+      st.portSeen += 1
+      const t = text(message)
+      if (st.samples.length < 10) st.samples.push('port ' + String(t).slice(0, 260))
+      if (t && t.includes('"durable"')) { st.portDropped += 1; return }
+      return origPost.call(this, message, ...rest)
+    }
+    const b = window.electronBridge
+    if (b) {
+      for (const key of Object.keys(b)) {
+        const fn = b[key]
+        if (typeof fn !== 'function') continue
+        try {
+          b[key] = function (...args) {
+            st.bridgeSeen += 1
+            const t = text(args)
+            if (st.samples.length < 20) st.samples.push('bridge ' + key + ' ' + String(t).slice(0, 260))
+            if (t && t.includes('"durable"')) { st.bridgeDropped += 1; return undefined }
+            return fn.apply(this, args)
+          }
+          if (b[key] !== fn) st.bridgeWrapped.push(key)
+        } catch (error) { st.samples.push('wrap failed ' + key + ' ' + error.message) }
+      }
+    }
+    return 'installed'
+  }).catch((error) => `<<${error.message}>>`))
+  await new Promise((r) => setTimeout(r, 8000))
+  log('drop stats home', await page.evaluate(() => JSON.stringify(globalThis.__probeDrop)).catch((error) => `<<${error.message}>>`))
+}
 const how = await openSettings()
 await stage('settings general page', 30000)
+if (process.env.PROBE_DROP_DURABLE === '1') log('drop stats settings', await Promise.race([page.evaluate(() => JSON.stringify({ ...globalThis.__probeDrop, samples: globalThis.__probeDrop?.samples?.slice(-12) })), new Promise((res) => setTimeout(() => res('<<timeout>>'), 15000))]).catch((error) => `<<${error.message}>>`))
 log('settings opened via', how, 'url', page.url())
 log('clickables in settings', squash((await clickables()).join(' | '), 2000))
 const loadingPattern = /Loading settings|正在加载设置|加载设置|加载中|Loading/

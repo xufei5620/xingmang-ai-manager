@@ -33,6 +33,7 @@ $script = "$skillDir\scripts\mcp-server.mjs".Replace('\', '/')
 $cfgPath = "$skillDir\config.json".Replace('\', '/')
 $extraTop = ""
 if ($Variant -eq 'forcedapi') { $extraTop = 'forced_login_method = "api"' }
+# patchfastfail: 星芒不接通界面开关（让它立刻失败），中文改用星芒自己的中文补丁；dropdurable: 界面开关照通，打开设置前在界面里拦掉发往云端对话主机的消息
 Write-Host "== variant $Variant"
 $toml = @"
 model_provider = "xingmang"
@@ -140,11 +141,17 @@ foreach ($round in 1..$Rounds) {
   Write-Host "== round $round launch"
   $port = 9229 + $round
   $launchArgs = "--remote-debugging-port=$port --remote-debugging-address=127.0.0.1 --remote-allow-origins=http://127.0.0.1:$port --lang=zh-CN"
-  if ($Launch -eq 'fastfail') { $launchArgs = "$launchArgs --host-resolver-rules=`"MAP ab.chatgpt.com 127.0.0.1:1`"" }
+  if ($Launch -eq 'fastfail' -or $Variant -eq 'patchfastfail') { $launchArgs = "$launchArgs --host-resolver-rules=`"MAP ab.chatgpt.com 127.0.0.1:1`"" }
+  if ($Variant -eq 'dropdurable') { $env:PROBE_DROP_DURABLE = '1' }
   "args $launchArgs"
   $launchedPid = [ProbeActivation]::Activate($aumid, $launchArgs)
   "pid $launchedPid"
+  $inject = $null
+  if ($Variant -eq 'patchfastfail') {
+    $inject = Start-Process -FilePath node -ArgumentList "`"$probe\inject.mjs`" $port $launchedPid" -PassThru -NoNewWindow -RedirectStandardOutput "$work\inject.out" -RedirectStandardError "$work\inject.err"
+  }
   cmd /c "node --max-old-space-size=6144 `"$probe\win-driver.mjs`" $round $port 2>&1"
+  if ($inject) { Write-Host "== inject output"; Get-Content "$work\inject.out","$work\inject.err" -ErrorAction SilentlyContinue }
   Write-Host "== processes"
   Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($pkg.InstallLocation, [StringComparison]::OrdinalIgnoreCase) } | Select-Object Name, Id, StartTime | Format-Table -AutoSize | Out-String
   Write-Host "== runtime cache"

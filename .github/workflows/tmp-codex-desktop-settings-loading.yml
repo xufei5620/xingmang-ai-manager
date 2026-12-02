@@ -1,4 +1,4 @@
-# 临时：找星芒这边能不能让 Codex 桌面端设置页不卡（云端对话那条连接不狂重连），核完就删
+# 临时：找星芒这边能不能让 Codex 桌面端设置页不卡（云端对话那条连接不狂重连）：试不接通界面开关改用星芒中文补丁、试在界面里拦掉云端主机的消息，核完就删
 name: tmp-codex-desktop-settings-loading
 
 on:
@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [baseline, forcedapi]
+        variant: [patchfastfail, dropdurable]
     runs-on: windows-2025
     timeout-minutes: 55
     steps:
@@ -46,6 +46,7 @@ jobs:
           Set-Location .github/probe-tmp
           npm init -y | Out-Null
           npm install --no-audit --no-fund playwright-core@1.62.0
+          npx --yes esbuild@0.25.0 ../../electron/codex-desktop-cdp.ts --bundle --platform=node --format=esm --external:electron --outfile=cdp-bundle.mjs
       - name: Install, open settings, count durable reconnects
         shell: powershell
         run: ./.github/probe-tmp/win-run.ps1 -Net open -Launch plain -Rounds 1 -Variant ${{ matrix.variant }}
