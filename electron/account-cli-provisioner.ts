@@ -66,6 +66,11 @@ export interface ManagedCliKeySyncSummary {
    * 客户点过「不再显示」的那一串不再出；下一版技能文件有更新、或者又改了别的文件，这串字就变。缺省 = 没有。
    */
   imageSkillStale?: string
+  /**
+   * 这一次同步才登记上画图工具的那几家（原来没有这一条）。首页据此说一句「画图工具已安装至…」，客户才知道要
+   * 重新打开那个工具（「星芒画图 skill 优化需求」A4）。缺省 = 这次没有新登记的。
+   */
+  imageToolInstalled?: ProviderId[]
 }
 
 export interface ManagedCliConfigurationOutcome {

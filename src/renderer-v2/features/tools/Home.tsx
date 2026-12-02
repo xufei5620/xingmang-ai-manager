@@ -21,6 +21,7 @@ import { FirstRunSteps } from './FirstRun'
 import { bootstrapErrorText, isAccountNotEnabledFailure, keySyncFailureText, networkBlockedNotice } from './key-sync-failure'
 import { dismissFirstRun, getFirstRunStorage, readFirstRunDismissals } from './first-run-dismissal'
 import { dismissImageSkillStale, getImageSkillStaleStorage, imageSkillStaleNoticeMark, imageSkillStaleText, imageSkillUpdateFailedText, imageSkillUpdatedText, readImageSkillStaleDismissal } from './image-skill-stale'
+import { dismissImageToolInstalled, getImageToolInstalledStorage, imageToolInstalledShown, imageToolInstalledText, noteImageToolInstalled, readImageToolInstalledNote } from './image-tool-installed'
 import { formatRecentTime, recentReplacedHint, recentResumeHint, recentSessionSubtitle } from './recent-display'
 import { chooseWorkspaceLabel, conversationsMenuLabel, latestSessionIdsByWorkspace, launchWorkspaces, newWorkspaceLabel, opensUntouchedStarterWorkspace, resumeLaunchChoice, resumeNeedsRecheck, resumeStillLatest, startsInNewFolder, type CliLaunchChoice } from './recent-workspaces'
 import { dollars as money, errorMessage } from '../../business-common'
@@ -535,6 +536,8 @@ export function Home(props: HomeProps) {
   const [staleSkillDismissed, setStaleSkillDismissed] = useState(() => readImageSkillStaleDismissal(getImageSkillStaleStorage()))
   const [staleSkillUpdated, setStaleSkillUpdated] = useState<string | null>(null)
   const [staleSkillUpdating, setStaleSkillUpdating] = useState(false)
+  // 「画图工具已安装至…」那句：登记上的那一轮出现，点「×」或关掉星芒才没有（image-tool-installed.ts）。
+  const [imageToolNote, setImageToolNote] = useState(() => readImageToolInstalledNote(getImageToolInstalledStorage()))
   const [usage, setUsage] = useState<BalanceUsage | null>(() => cachedUsage(props.api, props.accountScope))
   // 跟着余额重读用量时要看「这一刻卡片上摆着的」，那时首页不一定重画过，所以另记一份。
   const usageShown = useRef(usage)
@@ -700,6 +703,13 @@ export function Home(props: HomeProps) {
   const walletEmpty = homeWalletEmpty(dollars, subscription, props.supportsBilling !== false, subscriptionUnknown)
   const toolRequest = homeToolRequest(Boolean(account), props.supportsKeys)
   const bootstrapResult = props.bootstrap?.result
+  const bootstrapFinishedAt = props.bootstrap?.finishedAt
+  // 手上这一轮新登记上画图工具的那几家先算进来再画，下面的 effect 把它记下，后一轮同步不会把这句顶掉。
+  const imageToolFresh = bootstrapResult?.imageToolInstalled
+  const imageToolHosts = imageToolInstalledShown(imageToolNote, imageToolFresh, bootstrapFinishedAt)
+  useEffect(() => {
+    setImageToolNote((current) => noteImageToolInstalled(getImageToolInstalledStorage(), current, imageToolFresh, bootstrapFinishedAt))
+  }, [imageToolFresh, bootstrapFinishedAt])
   const bootstrapFailed = bootstrapResult?.failed ?? []
   const bootstrapWarnings = bootstrapResult ? homeBootstrapWarnings(bootstrapResult, tools) : []
   // 只是跟着连接线路换了地址的那一轮不说「已给…配好密钥」（yoyo 10-8），没写成、有要留意的照常说。
@@ -1359,6 +1369,12 @@ export function Home(props: HomeProps) {
         <Button variant="ghost" size="xs" icon={X} aria-label="不再显示" title="不再显示" disabled={staleSkillUpdating} testId="home-image-skill-dismiss"
           onClick={() => setStaleSkillDismissed(dismissImageSkillStale(getImageSkillStaleStorage(), staleSkillMark))} />
       </>}>{imageSkillStaleText}</HomeNotice>)
+  }
+  // 画图工具这一次才登记进某个工具（A4）：要重新打开它才看得到，说一句；看过了点「×」收起。
+  if (imageToolHosts.length) {
+    statusNotices.push(<HomeNotice key="image-tool-installed" testId="home-image-tool-installed" icon={<Info size={15} aria-hidden="true" />}
+      action={<Button variant="ghost" size="xs" icon={X} aria-label="关闭" title="关闭" testId="home-image-tool-installed-dismiss"
+        onClick={() => setImageToolNote((current) => dismissImageToolInstalled(getImageToolInstalledStorage(), current, bootstrapFinishedAt))} />}>{imageToolInstalledText(imageToolHosts)}</HomeNotice>)
   }
   if (routeTexts.quiet) statusNotices.push(<HomeNotice key="route-quiet" testId="home-route-server-switching" icon={<Info size={15} aria-hidden="true" />}>{routeTexts.quiet}</HomeNotice>)
   if (routeTexts.hijack) statusNotices.push(<HomeNotice key="route-hijack" testId="home-route-hijack" icon={<Info size={15} aria-hidden="true" />}>{routeTexts.hijack}</HomeNotice>)

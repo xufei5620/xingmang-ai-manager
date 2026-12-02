@@ -2516,6 +2516,41 @@ describe('registerIpcHandlers', () => {
     }
   })
 
+  it('names the tools the image tool was just registered in so the home page can say to reopen them', async () => {
+    const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
+    const service = serviceStub()
+    vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://xm.solov.cc/v1' } } } as never)
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 9 } } as never)
+    vi.mocked(accountService.listUsableGroups).mockResolvedValue([
+      { name: '图片模型-中转/订阅', description: '', ratio: 1 },
+    ])
+    vi.mocked(accountService.provisionCliKey).mockImplementation(async (input) => ({
+      id: 7, name: input?.name ?? 'key', key: 'sk-ipc-image-key-1234567890',
+    }))
+    // The first sync writes the entries; after that they are already there.
+    const syncImageMcp = vi.fn(async () => ({ warnings: [] as string[], registered: [] as Array<'codex' | 'claude'> }))
+    syncImageMcp.mockResolvedValueOnce({ warnings: [], registered: ['codex', 'claude'] })
+    register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, {
+      read: vi.fn(async () => []), save: vi.fn(), remove: vi.fn(), captureRevision: vi.fn(() => 1),
+    }, {
+      xingmangAiSkill: { bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..')), userHome, syncImageMcp },
+    })
+
+    try {
+      const sync = electronMocks.handlers.get('account:sync-managed-cli-keys')!
+      const first = await sync(trustedEvent()) as { imageToolInstalled?: string[]; imageMcpWarning?: string }
+      // Tool ids only: no path, no key, nothing from the customer's config files.
+      expect(first.imageToolInstalled).toEqual(['claude', 'codex'])
+      expect(first.imageMcpWarning).toBeUndefined()
+      // Registered already: the next sync has nothing new to say.
+      const second = await sync(trustedEvent()) as { imageToolInstalled?: string[] }
+      expect('imageToolInstalled' in second).toBe(false)
+    } finally {
+      fs.rmSync(userHome, { recursive: true, force: true })
+    }
+  })
+
   it('logs a picture skill it left alone because the user changed it', async () => {
     const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
     const directory = path.join(userHome, '.agents', 'skills', 'images')

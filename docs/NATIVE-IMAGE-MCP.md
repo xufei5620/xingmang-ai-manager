@@ -42,7 +42,8 @@ Codex 还自带一个画图技能 `imagegen`（装在 `$CODEX_HOME/skills/.syste
 - 只进报告：检查页详情不认这个键、不上屏，检查结果不跟着变。跟「Codex 后台服务」「Codex 长连接」那两行是同一种做法。
 - 只读不改（`config-files.ts` 的 `inspectXingmangImageMcpRegistration`，条目本身的判断在 `xingmang-ai-mcp.ts` 的 `inspectXingmangImageMcpEntry`，跟登记用的是同一个「是不是我们那条」）。不去看条目里登记的 Node 和脚本还在不在：那两个路径来自客户可改的配置文件，每次登录同步本来就会对齐。
 - 需求验收「把 Codex 的 `config.toml` 设成只读」有用例：Windows 上登记报「该文件已被设为只读」、原文件不动、首页那句照出，恢复后再同步登记上；Mac、Linux 上只读属性挡不住改名替换，换成文件夹不可写来演同一件事（管理员身份下跳过）。
-- 需求里另外三条这次没做：「缺运行环境那句可以去掉」先留着（没装 Node.js 又没装 Codex 桌面端的电脑上它还会出现）；按钮本来就有；登记成功后的那句正向提示是新的界面文字，等 yoyo 回「装好提示」。
+- 需求里另外两条没做：「缺运行环境那句可以去掉」先留着（没装 Node.js 又没装 Codex 桌面端的电脑上它还会出现）；按钮本来就有。
+- 登记成功后的那句正向提示（yoyo 12-02 回「这些都按照建议」）：`syncXingmangImageMcpConfigs` 的结果多一个 `registered`，只列这一次才写进条目的那几家（改之前先看原来有没有；只是跟着 Node、技能文件夹换了位置的，或者只补了 Claude Code 那条调用许可的，不算）。它经 `syncImageMcp` → `syncXingmangAiSkill` 的 `imageMcpRegistered`（第一次和自动再试的那一次合在一起）→ 同步结果的 `imageToolInstalled`（只有工具名）交给首页。首页提示区说「画图工具已安装至 Codex。重新打开 Codex 后，输入「画一张图」即可使用。」（几家一起时列出名字、写「重新打开上述工具后」；Codex CLI 和 Codex 桌面端共用一份配置，只说「Codex」），右边「×」。这句只在登记上的那一次出现：记在 `sessionStorage`（`features/tools/image-tool-installed.ts`），后面几轮同步不会把它顶掉，点「×」或关掉星芒就没有了。Codex 选着 ChatGPT 账号时不登记，也就不说。
 
 ## 画好以后交回什么（0.2.25，C1）
 

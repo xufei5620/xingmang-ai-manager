@@ -119,8 +119,10 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
       // 缺 Node.js 的那句要不要上首页，渲染层跟着运行环境卡对 Node.js 的说法定，这里只把原因带过去。
       const imageMcpNeedsNode = (skill.imageMcpWarnings ?? []).includes(XINGMANG_IMAGE_MCP_NO_NODE_WARNING)
       if (skill.ready) {
-        if (!imageMcpWarning) return stale ? { ...summary, ...stale } : summary
-        return { ...summary, ...stale, imageMcpWarning, ...(imageMcpNeedsNode ? { imageMcpNeedsNode } : {}) }
+        // 这一次才登记上的那几家：只有名字，首页说一句「已安装至…」，客户才知道要重新打开它（A4）。
+        const installed = skill.imageMcpRegistered?.length ? { imageToolInstalled: skill.imageMcpRegistered } : null
+        if (!imageMcpWarning) return stale || installed ? { ...summary, ...stale, ...installed } : summary
+        return { ...summary, ...stale, ...installed, imageMcpWarning, ...(imageMcpNeedsNode ? { imageMcpNeedsNode } : {}) }
       }
       const imageSkillWarning = skill.reason || '星芒AI 生图密钥未完成初始化'
       options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.sync', imageSkillWarning)
