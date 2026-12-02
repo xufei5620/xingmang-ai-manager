@@ -1,4 +1,4 @@
-# 临时探测脚本：只读解开的 Codex 桌面端包，打印首次启动「准备工作区」（primary runtime）相关的代码片段。核完就删。
+# 临时探测脚本：只读解开的 Codex 桌面端包，打印首次启动时界面请求排队、准备工作区与服务进程启动的代码片段。核完就删。
 import glob, os, re, sys
 
 root = sys.argv[1]
@@ -9,33 +9,38 @@ def load(pattern):
     return out
 web = load('webview/assets/**/*.js')
 main = load('.vite/build/**/*.js')
-print('main files:', sorted((k, len(v)) for k, v in main.items())[:60])
 
-def ctx(body, i, before=300, after=500):
-    return body[max(0, i - before):i + after].replace('\n', ' ')
+def pick(group, prefix):
+    for k in group:
+        if os.path.basename(k).startswith(prefix):
+            return k
+    return None
 
-def dump(group, needles, limit=3, before=500, after=800, per_file=2):
-    for n in needles:
-        total = 0
-        for name, body in group.items():
-            hits = [m.start() for m in re.finditer(re.escape(n), body)]
-            if not hits:
-                continue
-            print(f'--- {name} :: {n!r} x{len(hits)}')
-            for i in hits[:per_file]:
-                print('    @', i, ctx(body, i, before, after))
-            total += 1
-            if total >= limit:
-                break
+def window(group, fname, needle, before, after, nth=0):
+    body = group[fname]
+    hits = [m.start() for m in re.finditer(re.escape(needle), body)]
+    print(f'\n=== {fname} :: {needle!r} hit {nth + 1}/{len(hits)} ===')
+    if len(hits) > nth:
+        i = hits[nth]
+        print(body[max(0, i - before):i + after].replace('\n', ' '))
 
-print('\n######## MAIN PROCESS ########')
-dump(main, ['primaryRuntime', 'primary-runtime', 'primary_runtime', 'diagnoseDependencies', 'bundleVersion', 'dependencies-bundle', 'codex-primary-runtime', 'runtimeInstall', 'Setting up your workspace'], limit=3)
-urls = {}
-for name, body in main.items():
-    for m in re.finditer(r'https://[A-Za-z0-9.\-]+(?:/[A-Za-z0-9._\-/{}$]*)?', body):
-        urls.setdefault(m.group(0)[:120], set()).add(os.path.basename(name))
-print('\n######## MAIN URLS ########')
-for u in sorted(urls):
-    print(u, sorted(urls[u])[:3])
-print('\n######## WEBVIEW ########')
-dump(web, ['primaryRuntime', 'primaryRuntimeInstallStatus', 'settings.panel.loading', 'diagnoseDependencies'], limit=4, before=600, after=900)
+big = pick(web, '49792.')
+# 1. 界面这一侧的请求调度：同时能发几个、谁排在谁后面、超时多久。
+window(web, big, 'class F{hostId;dispatchMessage;useHostRequestScheduler', 200, 9000)
+window(web, big, 'enqueueRequest(', 300, 2500, 1)
+window(web, big, 'noncriticalRequestCount', 200, 1500, 3)
+window(web, big, 'backgroundYieldsInProgress', 200, 1500, 2)
+
+boot = pick(main, 'early-bootstrap-824-')
+host = pick(main, 'app-server-host.js')
+# 2. 准备工作区（primary runtime）的清单从哪里取、取不到等多久。
+for n in ['function z(', 'latestManifestUrl', 'fetchManifest', 'AbortSignal.timeout', 'timeoutMs']:
+    window(main, boot, n, 400, 1200)
+# 3. 服务进程什么时候起、起之前等不等准备工作区。
+for g, f in [(main, host), (main, pick(main, 'early-bootstrap-7-')), (main, pick(main, 'early-bootstrap-916-'))]:
+    if not f:
+        continue
+    for n in ['primaryRuntime', 'ensurePrimaryRuntime', 'waitForPrimaryRuntime', '"app-server"', 'app-server"', 'spawnAppServer', 'runtimeInstall']:
+        body = g[f]
+        if n in body:
+            window(g, f, n, 700, 1300)
