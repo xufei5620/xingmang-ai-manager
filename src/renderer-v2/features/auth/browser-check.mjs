@@ -886,6 +886,42 @@ test('official login remains pending and a denied first-task copy offers selecta
   } finally { await page.close() }
 })
 
+// yoyo 2026-12-02 真机：点了「安装」以后徽标还是「未安装」、按钮只是变灰，客户看不出已经在装；
+// 不带百分比的那句（弹授权窗口前那句）也要在引导里看得到。
+test('an install in progress says so on the tool row and names the current stage', async () => {
+  const notice = '接下来 Windows 将弹出授权窗口，显示「Windows PowerShell」，这是星芒在调用系统自带的安装工具，请点击「是」继续。'
+  const page = await open(`scenario=guide&pending=install&jobLabel=${encodeURIComponent(notice)}`)
+  try {
+    await page.getByTestId('guide-route-codexDesktop').check()
+    await page.getByTestId('guide-next').click()
+    assert.equal(await page.getByTestId('guide-tool-status').textContent(), '未安装')
+    assert.equal(await page.getByTestId('guide-progress-text').count(), 0)
+    await page.getByTestId('guide-install').click()
+    await page.getByTestId('guide-tool-status').filter({ hasText: '安装中' }).waitFor()
+    assert.equal(await page.getByTestId('guide-install').textContent(), '安装中')
+    assert.equal(await page.getByTestId('guide-install').getAttribute('aria-busy'), 'true')
+    assert.equal(await page.getByTestId('guide-progress-text').textContent(), notice)
+    await page.evaluate(() => window.authHarness.release('install'))
+    await page.locator('[data-guide-step="connect"]').waitFor()
+    assert.equal(await page.getByTestId('guide-progress-text').count(), 0)
+  } finally { await page.close() }
+})
+
+test('an update in progress says so on the tool row', async () => {
+  const page = await open('scenario=guide&installed=1&connected=1&runtime=1&outdated=1&pending=install')
+  try {
+    await page.getByTestId('guide-route-claude').check()
+    await page.getByTestId('guide-next').click()
+    await page.getByTestId('guide-update').click()
+    await page.getByTestId('guide-tool-status').filter({ hasText: '更新中' }).waitFor()
+    assert.equal(await page.getByTestId('guide-update').textContent(), '更新中')
+    assert.equal(await page.getByTestId('guide-update').getAttribute('aria-busy'), 'true')
+    assert.match(await page.locator('.auth-guide-checklist').textContent(), /正在更新…/)
+    await page.evaluate(() => window.authHarness.release('install'))
+    await page.getByTestId('guide-tool-status').filter({ hasText: '已安装' }).waitFor()
+  } finally { await page.close() }
+})
+
 // 全面检测 Q50：找到的版本比推荐的旧时不能只说「已经装好」。给一句建议和一颗
 // 「更新」，但「下一步」照常能点；更完留在这一步，让人看到已经换成新版。
 test('an old installed version is flagged with an update button that never blocks the next step', async () => {
