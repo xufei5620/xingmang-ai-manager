@@ -1,0 +1,42 @@
+# 临时：核 Codex 桌面端（Windows 官方包）设置里「配置」「个性化」两页第一次打开等的是什么，核完就删
+name: tmp-codex-desktop-settings-loading
+
+on:
+  push:
+    branches: [claude/project-thread-qj4avq]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Download official Windows package
+        run: |
+          set -eu
+          mkdir -p /tmp/probe && cd /tmp/probe
+          curl -fsSL --max-time 900 https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix -o pkg.msix
+          ls -l pkg.msix
+          unzip -o -q pkg.msix AppxManifest.xml
+          grep -o '<Identity[^>]*>' AppxManifest.xml
+          ASAR=$(unzip -Z1 pkg.msix | grep -E '(^|/)resources/app\.asar$' | head -1)
+          unzip -o -q pkg.msix "$ASAR" -d x
+          npx --yes @electron/asar@3.2.17 extract "x/$ASAR" out 2>&1 | grep -v "^ *at " | tail -5 || true
+          grep -rho '"version": *"[^"]*"' out/package.json || true
+          du -sh out/webview out/.vite 2>/dev/null || true
+
+      - name: Pack renderer and main-process scripts
+        run: |
+          set -eu
+          cd /tmp/probe
+          mkdir -p pack
+          (cd out && find webview .vite -type f \( -name '*.js' -o -name '*.codex-gzip' -o -name '*.json' \) -print0 | tar --null -czf ../pack/codex-desktop-js.tgz --files-from=-)
+          ls -l pack
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codex-desktop-js
+          path: /tmp/probe/pack/codex-desktop-js.tgz
+          retention-days: 1
