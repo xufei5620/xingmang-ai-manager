@@ -2972,8 +2972,13 @@ test('reference pictures are shrunk in a process of their own that is told nothi
   process.env.NODE_OPTIONS = '--max-old-space-size=64'
   try {
     const env = helper.shrinkChildEnvironment()
-    assert.deepEqual(Object.keys(env).filter((key) => /^XINGMANG_IMAGE_|^NODE_OPTIONS$/i.test(key)), [])
-    assert.equal(env.PATH, process.env.PATH)
+    const dropped = (key) => /^XINGMANG_IMAGE_|^NODE_OPTIONS$/i.test(key)
+    assert.deepEqual(Object.keys(env).filter(dropped), [])
+    // Everything else goes through as it is. Compared whole instead of by one name: on Windows the search
+    // path is spelled `Path`, and a copy of process.env does not find it under `PATH` the way process.env does.
+    const kept = Object.fromEntries(Object.entries(process.env).filter(([key]) => !dropped(key)))
+    assert.ok(Object.keys(kept).length > 0)
+    assert.deepEqual(env, kept)
   } finally {
     for (const key of ['XINGMANG_IMAGE_CONFIG_PATH', 'XINGMANG_IMAGE_KEEP_REFERENCE_SIZE', 'NODE_OPTIONS']) {
       if (key in before) process.env[key] = before[key]
