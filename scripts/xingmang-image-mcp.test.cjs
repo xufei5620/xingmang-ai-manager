@@ -2935,6 +2935,44 @@ test('bundled JPEG decoder reads baseline, progressive, restart-interval, subsam
   assert.ok(corner[2] > 200 && corner[0] < 60 && corner[1] < 60, `bottom-right is blue: ${corner}`)
 })
 
+test('bundled JPEG decoder preserves RGB channels on Adobe APP14 transformCode=0 JPEGs and handles Windows entry path casing/junctions', async () => {
+  const { decodeJpegRgb, isSameScriptEntry } = await import(pathToFileURL(referenceShrinkPath).href)
+  const { isSameGenerateEntry } = await import(pathToFileURL(generatePath).href)
+  const base = sceneJpeg(32, 32)
+  function withAdobeApp14(jpegBytes, transformCode) {
+    // APP14 marker (0xFF 0xEE), length 14 (2 + 12 bytes payload: 'Adobe\0' + version + flags0 + flags1 + transformCode).
+    const app14 = Buffer.from([
+      0xff, 0xee, 0x00, 0x0e,
+      0x41, 0x64, 0x6f, 0x62, 0x65, 0x00,
+      0x64, 0x00, 0x00, 0x00, 0x00, transformCode,
+    ])
+    return Buffer.concat([jpegBytes.subarray(0, 2), app14, jpegBytes.subarray(2)])
+  }
+
+  // In sceneJpeg(32, 32), top-left is pure red encoded as YCbCr ≈ (76, 85, 255).
+  // Marked as Adobe transformCode=0 (RGB), those raw channel values must NOT be YCbCr-transformed into (255, 0, 0).
+  const adobeRgb = decodeJpegRgb(withAdobeApp14(base, 0))
+  const rgbPixel = [...adobeRgb.data.subarray(0, 3)]
+  assert.ok(rgbPixel[0] < 100 && rgbPixel[1] < 110 && rgbPixel[2] > 230, `Adobe RGB raw channels kept: ${rgbPixel}`)
+
+  // Marked as Adobe transformCode=1 (YCbCr), standard YCbCr->RGB conversion still applies.
+  const adobeYcc = decodeJpegRgb(withAdobeApp14(base, 1))
+  const yccPixel = [...adobeYcc.data.subarray(0, 3)]
+  assert.ok(yccPixel[0] > 200 && yccPixel[1] < 60 && yccPixel[2] < 60, `Adobe YCbCr converted to red: ${yccPixel}`)
+
+  // Entry guards tolerate Windows drive-letter casing and relocated directory junctions, and never throw on missing argv[1].
+  const moduleUrl = 'file:///C:/Users/Alice/skills/images/scripts/reference-shrink.mjs'
+  const junctionResolver = (candidate) => candidate.replace(/^[cC]:\\Users\\Alice/i, 'D:\\Relocated\\Alice')
+  for (const check of [isSameScriptEntry, isSameGenerateEntry]) {
+    assert.equal(check(undefined, moduleUrl, 'win32', junctionResolver), false)
+    assert.equal(check('', moduleUrl, 'win32', junctionResolver), false)
+    assert.equal(check('c:\\users\\alice\\skills\\images\\scripts\\reference-shrink.mjs', moduleUrl, 'win32', junctionResolver), true)
+    assert.equal(check('d:\\relocated\\alice\\skills\\images\\scripts\\reference-shrink.mjs', moduleUrl, 'win32', junctionResolver), true)
+    assert.equal(check('/Users/Alice/skills/images/scripts/reference-shrink.mjs', 'file:///Users/Alice/skills/images/scripts/reference-shrink.mjs', 'darwin', (p) => p), true)
+    assert.equal(check('/users/alice/skills/images/scripts/reference-shrink.mjs', 'file:///Users/Alice/skills/images/scripts/reference-shrink.mjs', 'linux', (p) => p), false)
+  }
+})
+
 test('bundled JPEG decoder refuses what it cannot read well instead of guessing', async () => {
   const { decodeJpegRgb } = await import(pathToFileURL(referenceShrinkPath).href)
   assert.throws(() => decodeJpegRgb(pngBytes), /unsupported JPEG/)
