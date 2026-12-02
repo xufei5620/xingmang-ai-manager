@@ -1,4 +1,4 @@
-# 临时探测脚本：只读解开的 Codex 桌面端包，打印首次启动时界面请求排队、准备工作区与服务进程启动的代码片段。核完就删。
+# 临时探测脚本：只读解开的 Codex 桌面端包，打印日志落在哪、界面请求排队上限、服务进程起之前等什么。核完就删。
 import glob, os, re, sys
 
 root = sys.argv[1]
@@ -17,6 +17,8 @@ def pick(group, prefix):
     return None
 
 def window(group, fname, needle, before, after, nth=0):
+    if not fname:
+        return
     body = group[fname]
     hits = [m.start() for m in re.finditer(re.escape(needle), body)]
     print(f'\n=== {fname} :: {needle!r} hit {nth + 1}/{len(hits)} ===')
@@ -25,22 +27,16 @@ def window(group, fname, needle, before, after, nth=0):
         print(body[max(0, i - before):i + after].replace('\n', ' '))
 
 big = pick(web, '49792.')
-# 1. 界面这一侧的请求调度：同时能发几个、谁排在谁后面、超时多久。
-window(web, big, 'class F{hostId;dispatchMessage;useHostRequestScheduler', 200, 9000)
-window(web, big, 'enqueueRequest(', 300, 2500, 1)
-window(web, big, 'noncriticalRequestCount', 200, 1500, 3)
-window(web, big, 'backgroundYieldsInProgress', 200, 1500, 2)
-
-boot = pick(main, 'early-bootstrap-824-')
-host = pick(main, 'app-server-host.js')
-# 2. 准备工作区（primary runtime）的清单从哪里取、取不到等多久。
-for n in ['function z(', 'latestManifestUrl', 'fetchManifest', 'AbortSignal.timeout', 'timeoutMs']:
-    window(main, boot, n, 400, 1200)
-# 3. 服务进程什么时候起、起之前等不等准备工作区。
-for g, f in [(main, host), (main, pick(main, 'early-bootstrap-7-')), (main, pick(main, 'early-bootstrap-916-'))]:
-    if not f:
-        continue
-    for n in ['primaryRuntime', 'ensurePrimaryRuntime', 'waitForPrimaryRuntime', '"app-server"', 'app-server"', 'spawnAppServer', 'runtimeInstall']:
-        body = g[f]
+# 1. 界面这一侧排队：pumpQueue 同时放几个出去。
+window(web, big, 'pumpQueue(){', 100, 3500)
+window(web, big, 'enqueueRequest(e,t,n,r', 100, 3000)
+# 2. 日志写到哪个文件夹。
+for f in main:
+    body = main[f]
+    for n in ['getPath("logs")', "getPath('logs')", 'setAppLogsPath', '.log"', 'codex-desktop-', 'log-file', 'logsDir', 'logDirectory']:
         if n in body:
-            window(g, f, n, 700, 1300)
+            window(main, f, n, 400, 600)
+# 3. 本机服务进程连上之前，界面发出去的请求怎么处理；连接断了 / 重启时挂着的请求是不是一起失败。
+host = pick(main, 'app-server-host.js')
+for n in ['mcp-request-abandon', 'rejectAllPending', 'pendingRequests', 'app_server_restart', 'restartAppServer', 'onExit', 'exited']:
+    window(main, host, n, 400, 900)
