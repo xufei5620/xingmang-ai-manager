@@ -11,7 +11,14 @@ export type InstallKeepAwakeReason = 'install' | 'update-download'
 
 const EXPIRY_CHECK_MS = 60_000
 
-const holdingInstallKeys = new Set(['runtime:node', 'runtime:python', 'runtime:git', 'desktop:codex:install'])
+const holdingInstallKeys = new Set([
+  'runtime:node',
+  'runtime:python',
+  'runtime:git',
+  'desktop:codex:install',
+  'antigravity:install:cli',
+  'antigravity:install:desktop',
+])
 const holdingInstallPrefixes = ['cli:install:', 'external-client:install:']
 
 /**

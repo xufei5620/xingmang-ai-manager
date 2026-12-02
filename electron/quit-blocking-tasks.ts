@@ -32,6 +32,8 @@ function describeInstallTask(key: string): string | null {
   if (key === 'runtime:python') return '正在安装 Python 运行环境'
   if (key === 'runtime:git') return '正在安装 Git'
   if (key === 'desktop:codex:install') return '正在安装 Codex 桌面端'
+  if (key === 'antigravity:install:cli') return '正在安装 Antigravity 命令行'
+  if (key === 'antigravity:install:desktop') return '正在安装 Antigravity'
   if (key.startsWith(externalClientInstallPrefix)) {
     const tool = key.slice(externalClientInstallPrefix.length)
     return isExternalToolId(tool) ? `正在安装 ${externalClientNames[tool]}` : null
