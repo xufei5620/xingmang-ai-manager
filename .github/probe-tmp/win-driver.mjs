@@ -111,7 +111,8 @@ async function clickExact(source) {
 // 新装第一次打开有一套问卷：能跳过就跳过，不能就选一项再继续，最多 12 步
 for (let step = 0; step < 12; step += 1) {
   const text = await bodyText()
-  const hit = await clickExact('^(跳过|Skip|稍后|Not now|以后再说)$')
+  const hit = await clickExact('^(前往 ChatGPT|Go to ChatGPT|Take me to ChatGPT)$')
+    ?? await clickExact('^(跳过|Skip|稍后|Not now|以后再说)$')
     ?? ((/工程|Engineering/.test(text) ? (await clickExact('^(工程|Engineering)$'), await clickExact('^(继续|Continue)$')) : null))
     ?? await clickExact('^(继续|Continue|下一步|Next|开始使用|Get started|完成|Done)$')
   if (!hit) break
@@ -125,13 +126,32 @@ const settingsNav = /^(配置|Configuration)$/
 async function settingsOpen() {
   return (await clickables()).some((label) => settingsNav.test(label))
 }
+async function clickByAria(source) {
+  const marked = await page.evaluate((src) => {
+    const re = new RegExp(src, 'i')
+    document.querySelectorAll('[data-probe-target]').forEach((el) => el.removeAttribute('data-probe-target'))
+    const hit = [...document.querySelectorAll('[aria-label]')].find((el) => el.getClientRects().length > 0 && re.test(el.getAttribute('aria-label')))
+    if (!hit) return null
+    hit.setAttribute('data-probe-target', '1')
+    return hit.getAttribute('aria-label')
+  }, source)
+  if (!marked) return null
+  await page.locator('[data-probe-target="1"]').first().click({ timeout: 5000 }).catch((error) => log('click failed', squash(error.message, 200)))
+  return marked
+}
 async function openSettings() {
-  await page.keyboard.press('Control+Comma')
-  await new Promise((r) => setTimeout(r, 2000))
-  if (await settingsOpen()) return 'shortcut'
-  const hit = await clickExact('^(设置|Settings)$')
-  await new Promise((r) => setTimeout(r, 2000))
-  if (hit && await settingsOpen()) return 'button'
+  for (const opener of ['profile|个人资料|个人', '^(File|文件)$']) {
+    const menu = opener.startsWith('^') ? await clickExact(opener) : await clickByAria(opener)
+    log('menu opener', opener, '->', menu)
+    await new Promise((r) => setTimeout(r, 1500))
+    log('menu items', squash((await clickables()).join(' | '), 1500))
+    const hit = await clickExact('^(设置|Settings)(…|\\.\\.\\.)?\\s*(Ctrl.*)?$')
+    log('settings item ->', hit)
+    await new Promise((r) => setTimeout(r, 2500))
+    if (await settingsOpen()) return opener
+    await page.keyboard.press('Escape')
+    await new Promise((r) => setTimeout(r, 800))
+  }
   return null
 }
 
