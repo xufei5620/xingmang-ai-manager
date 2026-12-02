@@ -118,7 +118,7 @@ textarea, input, [contenteditable] { text-wrap-style: auto; }
 .v2-topbar :is(button, a, input) { -webkit-app-region: no-drag; }
 .v2-crumb { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; color: var(--text-3); font-size: 13px; }
 .v2-crumb strong { overflow: hidden; text-overflow: ellipsis; color: var(--text); font-weight: 600; }
-.v2-command-trigger { display: flex; align-items: center; gap: 8px; width: min(300px, 100%); height: 30px; padding: 0 6px 0 10px; border: 0; border-radius: 8px; background: var(--kbd-bg); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-3); cursor: pointer; font-size: 13px; transition: box-shadow var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
+.v2-command-trigger { display: flex; align-items: center; gap: 8px; width: 300px; height: 30px; padding: 0 6px 0 10px; border: 0; border-radius: 8px; background: var(--kbd-bg); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-3); cursor: pointer; font-size: 13px; transition: box-shadow var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
 .v2-command-trigger:hover { box-shadow: inset 0 0 0 1px var(--line-3); color: var(--text-2); }
 .v2-command-trigger span { flex: 1; text-align: left; }
 .v2-command-trigger kbd, .v2-command-esc, .v2-command-hint kbd { font: var(--font-micro) var(--font); padding: 1px 6px; border-radius: 5px; background: var(--panel-hover); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-2); }
