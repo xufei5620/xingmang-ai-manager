@@ -248,8 +248,27 @@ async function stopTracingAndSummarize() {
   } catch (error) { log('tracing summarize failed', squash(error.message, 300)) }
 }
 
-await startTracing()
+function durableStarts(t0, t1) {
+  try {
+    const pk = path.join(process.env.LOCALAPPDATA, 'Packages')
+    let n = 0
+    for (const d of fs.readdirSync(pk).filter((x) => x.startsWith('OpenAI.Codex'))) {
+      const root = path.join(pk, d, 'LocalCache', 'Local', 'Codex', 'Logs')
+      const walk = (dir) => { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const f = path.join(dir, e.name); if (e.isDirectory()) walk(f); else for (const line of fs.readFileSync(f, 'utf8').split(/\r?\n/)) { if (!line.includes('Starting app-server connection hostId=durable')) continue; const t = Date.parse(line.slice(0, 24)); if (t >= t0 && t <= t1) n += 1 } } }
+      if (fs.existsSync(root)) walk(root)
+    }
+    return n
+  } catch (error) { return `err ${error.message}` }
+}
+async function stage(label, ms) {
+  const t0 = Date.now()
+  await new Promise((r) => setTimeout(r, ms))
+  const t1 = Date.now()
+  log('STAGE', label, 'durableStarts', durableStarts(t0, t1), 'in', Math.round((t1 - t0) / 1000), 's | eval', await evalLatency(), '| cpu', cpu())
+}
+await stage('home idle', 45000)
 const how = await openSettings()
+await stage('settings general page', 30000)
 log('settings opened via', how, 'url', page.url())
 log('clickables in settings', squash((await clickables()).join(' | '), 2000))
 const loadingPattern = /Loading settings|正在加载设置|加载设置|加载中|Loading/
@@ -348,6 +367,12 @@ for (const [name, pattern] of [['config', '^(配置|Configuration)$'], ['persona
     log(name, 'after retry |', (await bodyText()).slice(-700))
   }
 }
-await stopTracingAndSummarize()
+for (const [name, pattern] of [['connections', '^(连接|Connections)$'], ['environments', '^(环境|Environments)$']]) {
+  const hit = await clickExact(pattern)
+  await new Promise((r) => setTimeout(r, 4000))
+  const text = await Promise.race([bodyText(), new Promise((res) => setTimeout(() => res('<<bodyText timeout 20s>>'), 20000))])
+  log(name, hit ? 'opened' : 'not found', '|', text.slice(-900))
+}
+await stage('after pages', 20000)
 await browser.close().catch(() => {})
 log('driver done')
