@@ -585,6 +585,62 @@ test('stops a storyboard and the clips not yet sent, and keeps waiting for the o
   await page.close()
 })
 
+// 连点「停止生成」：取消在途期间按钮禁用，且取消回复早于生成请求报错返回时再次点击，也不得重复发 cancelAiVideo 把已扣费状态覆盖成失败。
+test('ignores duplicate stop clicks while cancel is in flight or before generate settles, and still resumes billed clips', async () => {
+  const { page, errors } = await openStudio()
+  await writeStoryboard(page, '雨夜街头', { title: '雨夜', shots: [{ prompt: '路灯' }, { prompt: '积水' }] })
+  await page.getByTestId('video-generate-all').click()
+  await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
+  await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 2)
+  const [first, second] = await page.evaluate(() => window.videoStudioPage.pendingClips())
+
+  // 场景 1：cancelAiVideo 尚在途时，同帧连续触发两次点击，按钮进入禁用态且每段只发一次 cancelAiVideo。
+  await page.evaluate(() => window.videoStudioPage.holdCancel('reply'))
+  await page.evaluate(() => {
+    const button = document.querySelector('[data-testid=video-generate-stop]')
+    button?.click()
+    button?.click()
+  })
+  await page.waitForFunction(() => document.querySelector('[data-testid=video-generate-stop]')?.disabled === true)
+  assert.deepEqual((await studioCalls(page, 'cancel')).sort(), [first.requestId, second.requestId].sort())
+
+  await page.evaluate(() => window.videoStudioPage.releaseCancel())
+  await page.getByTestId('video-notice').getByText('已停止。其中 2 段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后自动放回对应镜头。').waitFor()
+  await page.waitForFunction(() => document.querySelector('[data-testid=video-generate-stop]')?.disabled === false)
+  await page.waitForFunction(() => window.videoStudioPage.pendingResumes().length === 2)
+  assert.deepEqual((await studioCalls(page, 'resume')).sort(), [first.requestId, second.requestId].sort())
+  await page.evaluate((requestId) => window.videoStudioPage.finishResume(requestId, '#22aa44'), first.requestId)
+  await page.evaluate((requestId) => window.videoStudioPage.finishResume(requestId, '#2266dd'), second.requestId)
+  await page.getByTestId('video-shot-0').getByText('已生成').waitFor()
+  await page.getByTestId('video-shot-1').getByText('已生成').waitFor()
+
+  // 场景 2：cancelAiVideo 已返回 mayStillComplete=true、按钮恢复可点，但 generateAiVideo 报错晚一拍才回来；
+  // 此时再点一次「停止生成」，必须复用已有取消结果而不重发 cancelAiVideo，最终仍能接回已扣费片段而非标为失败。
+  await page.getByTestId('video-shot-generate-0').click()
+  await page.getByTestId('video-confirm').getByRole('button', { name: '重新生成' }).click()
+  await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 1)
+  const [retry] = await page.evaluate(() => window.videoStudioPage.pendingClips())
+  const cancelsBefore = (await studioCalls(page, 'cancel')).length
+  await page.evaluate(() => window.videoStudioPage.holdCancel('reject'))
+  await page.getByTestId('video-generate-stop').click()
+  await page.getByTestId('video-notice').getByText(/其中 1 段已提交至服务端/).waitFor()
+  assert.equal((await studioCalls(page, 'cancel')).length, cancelsBefore + 1)
+
+  await page.getByTestId('video-notice').getByRole('button', { name: '关闭' }).click()
+  await page.getByTestId('video-generate-stop').click()
+  await page.getByTestId('video-notice').getByText(/其中 1 段已提交至服务端/).waitFor()
+  assert.equal((await studioCalls(page, 'cancel')).length, cancelsBefore + 1)
+
+  await page.evaluate(() => window.videoStudioPage.releaseCancel())
+  await page.waitForFunction((requestId) => window.videoStudioPage.pendingResumes().includes(requestId), retry.requestId)
+  await page.getByTestId('video-shot-0').getByText('生成中').waitFor()
+  assert.equal(await page.getByTestId('video-shot-0').getByRole('alert').count(), 0)
+  await page.evaluate((requestId) => window.videoStudioPage.finishResume(requestId, '#ee8822'), retry.requestId)
+  await page.getByTestId('video-shot-0').getByText('已生成').waitFor()
+  assert.deepEqual(errors, [])
+  await page.close()
+})
+
 // #1406 P1-1：停下时刚交出去、主进程拿不到结果的那一段，按主进程那句报错算失败，不悄悄变回「还没生成」。
 test('marks a clip stopped mid-submission as failed when nothing comes back', async () => {
   const { page, errors } = await openStudio()
