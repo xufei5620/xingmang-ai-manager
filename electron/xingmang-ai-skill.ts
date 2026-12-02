@@ -66,10 +66,15 @@ export const XINGMANG_AI_BUNDLED_FILES = [
   path.join('scripts', 'image-download.mjs'),
   // 画图工具做预览图用的，mcp-server.mjs 用到时才去读它；读不到只是没有预览，图照样存成文件。
   path.join('scripts', 'image-preview.mjs'),
+  // 改图的参考图上传前缩小要解 JPEG，用的是开源库 jpeg-js 0.4.4 的解码器，原样没改（yoyo 2026-12-02 回「这些都按照建议」，建议的是带现成的开源解码库），
+  // 许可随它一起放进客户的技能文件夹。怎么核对它没被改过见 docs/NATIVE-IMAGE-MCP.md「随技能带的第三方代码」。
+  path.join('scripts', 'jpeg-js-LICENSE.txt'),
+  path.join('scripts', 'jpeg-js-decoder.cjs'),
   path.join('scripts', 'mcp-server.mjs'),
-  // 改图的参考图上传前按上游的限制先查、上传太慢就中断用的（「星芒画图 skill 优化需求」B2），两个脚本带了参考图才去读；
-  // 读不到就照旧上传，只留单张 20MB。
+  // 改图的参考图上传前先缩小、缩不了的按上游的限制先查、上传太慢就中断（「星芒画图 skill 优化需求」B2），两个脚本带了
+  // 参考图才去读 reference-images.mjs，它再起一个进程跑 reference-shrink.mjs；读不到就照旧原样上传，只留单张 20MB。
   path.join('scripts', 'reference-images.mjs'),
+  path.join('scripts', 'reference-shrink.mjs'),
 ] as const
 
 /**
