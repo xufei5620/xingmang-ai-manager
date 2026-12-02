@@ -292,7 +292,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
     locked.current = true
     const id = request.begin()
     setModelsDetected(false)
-    setBusy('保存并检测'); setError(''); setWarning(''); setNotice('')
+    setBusy('检测并保存'); setError(''); setWarning(''); setNotice('')
     let result: string[] | null = null
     try { result = await listModels(target) }
     catch (cause) { if (active.current && id()) { setError(modelCheckFailure(cause, '模型检测未完成')); setDetectTried(true) } }
@@ -393,7 +393,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
     locked.current = true
     const id = request.begin()
     setModelsDetected(false)
-    setBusy('保存并检测'); setError(''); setWarning(''); setNotice('')
+    setBusy('检测并保存'); setError(''); setWarning(''); setNotice('')
     let saved = false
     try {
       const outcome = await api.configureManaged(tool, draft.model || undefined, 'merge')
@@ -422,7 +422,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
     } catch (cause) {
       if (!active.current || !id()) return
       // 写进去了就要说清楚，否则用户会以为什么都没改、再去点一遍。
-      setError(saved ? `配置已保存，但模型列表暂时无法获取：${errorMessage(cause, '请稍后重试')}` : failureWithDetail(cause, '保存并检测失败'))
+      setError(saved ? `配置已保存，但模型列表暂时无法获取：${errorMessage(cause, '请稍后重试')}` : failureWithDetail(cause, '检测并保存失败'))
     }
     finally { locked.current = false; if (active.current) setBusy('') }
   }
@@ -550,8 +550,8 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
   const needsDetect = draft.source === 'deepseek' ? !deepSeekVerified
     : draft.source !== 'official' && draft.source !== 'unknown' && !detectedForDraft
       && !(detectTried && draft.source === 'account' && !usingAutomaticKey)
-  const saving = busy === '保存配置' || busy === '保存并检测'
-  const primaryLabel = saving ? '正在保存' : done ? '完成' : needsDetect ? '保存并检测' : '保存配置'
+  const saving = busy === '保存配置' || busy === '检测并保存'
+  const primaryLabel = saving ? '正在保存' : done ? '完成' : needsDetect ? '检测并保存' : '保存配置'
   function primary() {
     if (done) { onClose(); return }
     if (draft.source === 'deepseek') { if (readyToSave(draft, models)) commit('merge', draft) }
@@ -572,10 +572,17 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
     <div className="v2-config-model-row"><Select label="默认模型" testId="tool-default-model" value={draft.model} options={[...(!draft.model ? [{ value: '', label: '请先检测模型', disabled: true }] : []), ...modelChoices.options]} onChange={(event) => change({ model: event.target.value })} />
       {!(draft.source === 'account' && usingAutomaticKey) && <Button icon={RefreshCw} testId="tool-detect-models" loading={detecting} onClick={() => void detectModels()} disabled={draft.source === 'manual' && !draft.secret}>{detecting ? '检测中' : '检测模型'}</Button>}</div>
     {detectedForDraft && draft.model && models.includes(draft.model) && <p className="v2-ok-line" data-testid="tool-model-ok"><Check size={13} aria-hidden="true" />该密钥可用 {modelCount} 个模型，{draft.model} 可用</p>}
-    {notice && <p role="status" data-testid="tool-save-detect-notice">{notice}</p>}
   </div>
+  const dialogNotice = (error || warning || notice) ? <>
+    {notice && <p className="v2-callout is-ok" role="status" data-testid="tool-save-detect-notice">{notice}</p>}
+    {isKeyGroupRejection(error)
+      ? <KeyGroupRejectedNotice failure={error} onSwitch={automaticReady ? () => change({ source: 'account', keyId: AUTOMATIC_KEY }) : undefined}
+        testId="tool-key-group-rejected" switchTestId="tool-key-group-switch" />
+      : error && <p className="v2-callout is-bad" role="alert">{errorText}</p>}
+    {warning && <p className="v2-callout is-warn" role="status">{warning}</p>}
+  </> : undefined
   return <Dialog open title={`${definition.name} 配置`} subtitle={provider === 'codex' ? 'Codex CLI 与 Codex 桌面端共用此配置，在任一端修改效果相同' : undefined} width={640}
-    onClose={onClose} busy={Boolean(busy)} dirty={draft.dirty} testId="config-dialog"
+    onClose={onClose} busy={Boolean(busy)} dirty={draft.dirty} testId="config-dialog" notice={dialogNotice}
     footer={<><span className="v2-dialog-footer-start v2-config-foot-note">仅修改账号、密钥和模型，修改前将自动备份。</span><DialogExitButton disabled={Boolean(busy)}>取消</DialogExitButton>
       <Button variant="primary" icon={done ? undefined : Save} loading={saving} disabled={Boolean(busy) || (!done && draft.source === 'unknown')} onClick={primary} testId="tool-save-config">{primaryLabel}</Button></>}>
     <fieldset className="v2-config-controls" disabled={Boolean(busy)}>
@@ -614,6 +621,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
             {native.hasApiKey && <Button size="sm" variant="ghost" icon={Eye} onClick={() => void run('读取密钥', async () => { const secret = await api.reveal(tool); if (active.current) change({ secret, validatedSecret: '' }) })}>读取当前密钥</Button>}</div>}
         {modelField}
       </>}
+    <div className="v2-config-divider"><span>立即生效（改完直接应用，无需保存）</span></div>
     <Input label="打开工具时进入的文件夹" readOnly mono value={config.workspace} error={config.workspace ? undefined : '请选择打开工具时进入的文件夹'}
       addon={<Button size="sm" onClick={() => void run('选择文件夹', async () => { if (await api.chooseWorkspace()) await onRefresh() })}>选择文件夹</Button>} />
     {tool === 'codexDesktop' && <details className="v2-config-disclosure" data-testid="tool-config-language" onToggle={(event) => { if (event.currentTarget.open) loadDesktopState() }}>
@@ -640,9 +648,5 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
             : <Button size="sm" variant="ghost" testId="tool-save-reset" onClick={requestReset}>重置</Button>}</div>}
       </div></details>
     </fieldset>
-    {isKeyGroupRejection(error)
-      ? <KeyGroupRejectedNotice failure={error} onSwitch={automaticReady ? () => change({ source: 'account', keyId: AUTOMATIC_KEY }) : undefined}
-        testId="tool-key-group-rejected" switchTestId="tool-key-group-switch" />
-      : error && <p className="v2-callout is-bad" role="alert">{errorText}</p>}{warning && <p className="v2-callout is-warn" role="status">{warning}</p>}
   </Dialog>
 }

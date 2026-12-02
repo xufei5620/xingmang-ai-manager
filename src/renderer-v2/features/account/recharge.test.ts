@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest'
 import type { AccountSubscriptionPlan, AccountSubscriptionSelf } from '../../../../electron/ipc-contract'
 import {
   balancePurchaseLine,
+  balancePurchaseShortfallUsd,
   billingPreferenceNote,
   followPurchasePlan,
   invoicePortalOpenedText,
   invoicePortalOpenFailed,
   isSubscriptionTradeNo,
+  nextTopupBonusIncentive,
   orderPaidText,
   ordersSearchEmpty,
   orderTail,
@@ -199,6 +201,19 @@ describe('recharge', () => {
     expect(balancePurchaseLine(10, { priceAmount: 10, currency: 'USD' })).toEqual({ text: '余额 $10.00，扣除后剩余 $0.00', short: false })
     expect(balancePurchaseLine(100, { priceAmount: 68, currency: 'CNY' })).toEqual({ text: null, short: false })
     expect(balancePurchaseLine(null, { priceAmount: 10, currency: 'USD' })).toEqual({ text: null, short: false })
+  })
+
+  it('computes the integer topup shortfall for USD plans when balance is short, and the next bonus tier gap', () => {
+    expect(balancePurchaseShortfallUsd(8.5, { priceAmount: 10, currency: 'USD' })).toBe(2)
+    expect(balancePurchaseShortfallUsd(8, { priceAmount: 10, currency: 'USD' })).toBe(2)
+    expect(balancePurchaseShortfallUsd(10, { priceAmount: 10, currency: 'USD' })).toBeNull()
+    expect(balancePurchaseShortfallUsd(null, { priceAmount: 10, currency: 'USD' })).toBeNull()
+    expect(balancePurchaseShortfallUsd(10, { priceAmount: 68, currency: 'CNY' })).toBeNull()
+
+    expect(nextTopupBonusIncentive(10, { discounts: { 20: 0.8, 100: 0.7 } })).toEqual({ targetAmount: 20, gap: 10, percent: 25 })
+    expect(nextTopupBonusIncentive(20, { discounts: { 20: 0.8, 100: 0.7 } })).toEqual({ targetAmount: 100, gap: 80, percent: 43 })
+    expect(nextTopupBonusIncentive(100, { discounts: { 20: 0.8, 100: 0.7 } })).toBeNull()
+    expect(nextTopupBonusIncentive(10, { creditMultiplier: 1.2, discounts: { 20: 0.8 } })).toBeNull()
   })
 
   it('follows the plan in an open purchase dialog to what the server lists now', () => {

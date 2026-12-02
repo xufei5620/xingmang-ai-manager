@@ -6,7 +6,7 @@ import './tutorial-illustration.css'
 const illustrationDescriptions: Record<TutorialIllustrationId, { title: string; description: string; hint: string }> = {
   'desktop-home': { title: '点击「打开」，进入 Codex 桌面端', description: '在星芒首页找到 Codex 桌面端卡片，点击打开。随后将出现独立的 Codex 桌面窗口，在新窗口中输入问题即可。', hint: '打开后，请在新出现的 Codex 窗口中提问。' },
   'desktop-install': { title: '确认卡片为「Codex 桌面端」', description: '在星芒首页找到 Codex 桌面端，未安装时点击安装，Windows 与 Mac 操作相同。已安装过的用户请先点击首页的重新检测。', hint: '图示为 Windows 安装；Mac 上同样点击「安装」，安装后在「应用程序」中名为 ChatGPT。' },
-  'desktop-config': { title: '使用默认选择，保存配置', description: '在 Codex 桌面端配置中选择当前账号，密钥选择自动准备，默认模型保留自动选择的结果，然后点击保存并检测。', hint: '保存仅修改账号、密钥和模型，其他设置保持不变。' },
+  'desktop-config': { title: '使用默认选择，保存配置', description: '在 Codex 桌面端配置中选择当前账号，密钥选择自动准备，默认模型保留自动选择的结果，然后点击检测并保存。', hint: '保存仅修改账号、密钥和模型，其他设置保持不变。' },
   'desktop-message': { title: '发送一条消息，查看回复', description: '在独立的 Codex 桌面窗口中输入一个简单的中文问题，例如请用中文告诉我你能帮我做什么，再发送并等待回复。简单提问无需选择项目文件夹。图中回复仅为示意。', hint: '收到回复后，即可开始提出您的问题。' },
   'desktop-project': { title: '处理文件时，选择本地项目', description: '需要处理本地文件时，在 Codex 桌面端中选择项目文件夹，再输入具体任务，等待并阅读回复。简单提问可以直接新建对话。示例问题要求先说明项目内容，不修改文件；图中回复仅为示意。', hint: '建议先用练习项目熟悉操作；允许修改文件前，请先确认其准备执行的操作。' },
   home: { title: '先认识三个常用入口', description: '首页工具区用于安装、配置和打开工具；左侧创作可以直接提问；左下角账号入口用于登录和查看余额。', hint: '首页管理工具，创作可直接使用，左下角管理账号。' },
@@ -59,7 +59,7 @@ function Diagram({ kind }: { kind: TutorialIllustrationId }) {
         <div className="tutorial-illustration-row"><Monitor size={19} /><strong>Codex 桌面端</strong><Control primary><Marker>1</Marker>当前账号</Control></div>
         <div className="tutorial-illustration-field"><span>密钥</span><span><KeyRound size={14} />自动准备（推荐）<ChevronDown size={14} /></span></div>
         <div className="tutorial-illustration-field"><span>默认模型</span><span>保留自动选择的模型<ChevronDown size={14} /></span></div>
-        <div className="tutorial-illustration-row tutorial-illustration-save"><span>无需手动填写密钥</span><Control primary><Marker>2</Marker>保存并检测<ArrowRight size={14} /></Control></div>
+        <div className="tutorial-illustration-row tutorial-illustration-save"><span>无需手动填写密钥</span><Control primary><Marker>2</Marker>检测并保存<ArrowRight size={14} /></Control></div>
       </div>
     case 'desktop-message':
       return <Pane title={<><Monitor size={17} />Codex 桌面端 · 新打开的窗口</>}>

@@ -1,5 +1,5 @@
-import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { ArrowUpRight, Brush, Clapperboard, Download, Film, FolderOpen, Image as ImageIcon, Infinity as InfinityIcon, MessageSquare, Play, Plus, RefreshCw } from 'lucide-react'
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { ArrowUpRight, Brush, Clapperboard, Copy, Download, Film, FolderOpen, Image as ImageIcon, Infinity as InfinityIcon, MessageSquare, Play, Plus, RefreshCw } from 'lucide-react'
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
 import type { AiChatAsset, AiLibraryEntry } from '../../../../electron/ipc-contract'
 import { Button, Chips, Dialog, Menu, SearchInput, Skeleton } from '../../ui'
@@ -101,6 +101,7 @@ export interface CreateLibraryActions {
   openCanvasProject: (id: string) => void
   reuseImage: (asset: AiChatAsset) => void
   animateImage: (asset: AiChatAsset, prompt: string) => void
+  copyImage?: (assetId: string) => void
   saveImage: (assetId: string) => void
   saveVideo: (assetId: string, suggestedName: string) => void
   openVideo: (assetId: string) => void
@@ -123,15 +124,16 @@ export interface CreateLibraryPaneProps {
   /** 「添加到画布」菜单里列的画布项目；不给就没有这个按钮。 */
   canvasProjects?: readonly CanvasIntakeProject[]
   actions: CreateLibraryActions
+  headerLeading?: ReactNode
 }
 
 /** 右边的作品库：对话里出的图和视频、视频里的片段和成片、画布项目里生成的图和视频，按时间新的在前。 */
-export function CreateLibraryPane({ library, conversations, films, videoReady, videoFilms, canvasProjects, actions }: CreateLibraryPaneProps) {
+export function CreateLibraryPane({ library, conversations, films, videoReady, videoFilms, canvasProjects, actions, headerLeading }: CreateLibraryPaneProps) {
   const origins = useMemo(() => buildLibraryOrigins(conversations, films), [conversations, films])
   const filmIds = useMemo(() => new Set(libraryFilmAssetIds(films)), [films])
   const [opened, setOpened] = useState<AiLibraryEntry | null>(null)
   return <div className="chat-conversation create-pane" data-testid="create-library-pane">
-    <header className="chat-bar"><strong>作品库</strong><div className="chat-bar-actions"><Button icon={FolderOpen} variant="ghost" size="sm" onClick={actions.openFolder} testId="create-library-folder">打开文件夹</Button></div></header>
+    <header className="chat-bar">{headerLeading}<strong>作品库</strong><div className="chat-bar-actions"><Button icon={FolderOpen} variant="ghost" size="sm" onClick={actions.openFolder} testId="create-library-folder">打开文件夹</Button></div></header>
     <div className="create-library">
       <LibraryBrowser library={library} origins={origins} films={filmIds} kinds onSelect={setOpened} testId="create-library" />
       <p className="create-quiet">对话、视频和画布中生成的图片、片段和成片均显示在此处。对话和视频的文件位于本机的 AI 作品文件夹，画布的文件位于各项目的工作文件夹。</p>
@@ -184,6 +186,7 @@ export function LibraryDetail({ entry, origin, film, originLink = true, videoRea
       {asset && videoReady && <Button icon={Clapperboard} onClick={() => { onClose(); actions.animateImage(asset, prompt) }} testId="create-library-animate">用此图生成视频</Button>}
       {canvasProjects && <AddToCanvasMenu projects={canvasProjects} onPick={(projectId) => actions.addToCanvas(projectId, entry.assetId, prompt)} testId="create-library-canvas" />}
       <ImageUpscaleMenu assetId={entry.assetId} prompt={prompt} control={actions.upscale} testId="create-library-upscale" />
+      {actions.copyImage && <Button icon={Copy} onClick={() => actions.copyImage?.(entry.assetId)} testId="create-library-copy-image">复制图片</Button>}
       <Button icon={Download} onClick={() => actions.saveImage(entry.assetId)} testId="create-library-save-image">另存图片</Button>
     </>
   return <Dialog open title={title} subtitle={libraryDetailLine(entry, origin, recorded?.width && recorded.height ? recorded : measured)} width={640} onClose={onClose} footer={footer} testId="create-library-detail">

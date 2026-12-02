@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { BarChart3, Copy, ListX, RefreshCw } from 'lucide-react'
-import { Button, Card, Dialog, Empty, Notice, Pill, Segment, Select, Table } from '../../ui'
+import { Button, Card, Dialog, Empty, Notice, Pill, SearchInput, Segment, Select, Table } from '../../ui'
 import {
   ClockTime,
   displayDate,
@@ -276,13 +276,37 @@ function AccountPrices({ api, refreshRequest, switcher }: { api: V2Bridge; refre
   const load = useCallback(() => api.getAccountPriceList(), [api])
   const resource = useResource(load)
   useRefreshRequest(refreshRequest, () => void resource.reload())
+  const [priceQuery, setPriceQuery] = useState('')
+  const [priceGroup, setPriceGroup] = useState('')
   const rows = resource.data?.rows ?? []
+  const groups = Array.from(new Set(rows.map((row) => row.group)))
+  const effectiveGroup = priceGroup && groups.includes(priceGroup) ? priceGroup : ''
+  const needle = priceQuery.trim().toLowerCase()
+  const filteredRows = rows.filter((row) => {
+    if (effectiveGroup && row.group !== effectiveGroup) return false
+    if (needle && !row.model.toLowerCase().includes(needle) && !row.group.toLowerCase().includes(needle)) return false
+    return true
+  })
   const unreadable = !resource.loading && (Boolean(resource.error) || !rows.length)
   return (
     <>
       <div className="v2-usage-toolbar">
         {switcher}
         <span className="v2-usage-toolbar-gap" />
+        {!unreadable && rows.length > 0 && (
+          <div className="v2-usage-price-filters">
+            <SearchInput value={priceQuery} onChange={setPriceQuery} placeholder="搜索模型" testId="account-prices-search" />
+            {groups.length > 1 && (
+              <Select
+                aria-label="按分组筛选"
+                value={effectiveGroup}
+                options={[{ value: '', label: '全部分组' }, ...groups.map((item) => ({ value: item, label: item }))]}
+                onChange={(event) => setPriceGroup(event.target.value)}
+                testId="account-prices-group"
+              />
+            )}
+          </div>
+        )}
         <span className="v2-usage-price-caption">价格表 · 美元 / 每百万 Token</span>
       </div>
       <Card padding="none">
@@ -296,9 +320,9 @@ function AccountPrices({ api, refreshRequest, switcher }: { api: V2Bridge; refre
               { key: 'input', label: '输入' },
               { key: 'output', label: '输出' },
             ]}
-            rows={rows.map((row) => ({ id: `${row.group}\u0000${row.model}`, model: <span className="v2-usage-mono">{row.model}</span>, group: row.group, ...priceListCells(row) }))}
+            rows={filteredRows.map((row) => ({ id: `${row.group}\u0000${row.model}`, model: <span className="v2-usage-mono">{row.model}</span>, group: row.group, ...priceListCells(row) }))}
             rowKey={(row) => String(row.id)}
-            empty="正在读取价格表…"
+            empty={rows.length > 0 ? '未找到匹配的模型' : '正在读取价格表…'}
             label="价格表 · 美元 / 每百万 Token"
             testId="account-prices-table"
           />
@@ -456,8 +480,8 @@ function AccountCalls({
                 label: `${displayDate(row.createdAt)} ${row.modelName}`,
                 // 时间、Token、花费三列不折行：模型名长时被挤成「9月12 / 日」就认不出了（#1133 第 2 条）。
                 when: <span className="v2-usage-nowrap"><ClockTime value={row.createdAt} /></span>,
-                model: <span className="v2-usage-mono">{row.modelName}</span>,
-                key: row.tokenName || '—',
+                model: <span className="v2-usage-mono v2-usage-cell-ellipsis" title={row.modelName}>{row.modelName}</span>,
+                key: <span className="v2-usage-cell-ellipsis" title={row.tokenName || undefined}>{row.tokenName || '—'}</span>,
                 tokens: <span className="v2-usage-nowrap">{`${row.promptTokens.toLocaleString('en-US')} / ${row.completionTokens.toLocaleString('en-US')}`}</span>,
                 amount: <span className="v2-usage-nowrap">{usageCostShown(row) ? usageQuotaCost(row.quota, balance) : '—'}</span>,
                 status: <Pill tone={status.tone}>{status.label}</Pill>,

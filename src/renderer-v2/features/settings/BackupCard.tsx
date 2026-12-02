@@ -59,6 +59,8 @@ export function brokenBackupDescription(provider: string | null | undefined): st
   return isActiveProviderId(provider) ? `${providerName(provider)} 配置，此备份不可用，可删除` : '此备份不可用，可删除'
 }
 
+const backupPreviewLimit = 5
+
 /**
  * 列表上摆哪几份：还在用的工具的，加上校验没过、连工具都认不出来的（R2-2，原来一并被筛掉，坏的那份
  * 看不见也删不掉）。已下线的工具（Gemini）照旧不列；认不出工具的只在「全部工具」里。
@@ -142,6 +144,7 @@ export function BackupCard({ api, active, onRestored, navigate, installedProvide
   // 恢复写的是工具的配置文件，没权限时说「写不进配置文件」（已知29）；建备份、删备份写的是星芒自己的备份文件夹，照旧。
   const restoreFailureTarget = operation.failed === 'restore' ? 'config' : undefined
   const [provider, setProvider] = useState<Provider | 'all'>('all')
+  const [showAllBackups, setShowAllBackups] = useState(false)
   const [preview, setPreview] = useState<Preview | null>(null)
   const [restoring, setRestoring] = useState<Backup | null>(null)
   const [deletion, setDeletion] = useState<Backup | null>(null)
@@ -161,6 +164,8 @@ export function BackupCard({ api, active, onRestored, navigate, installedProvide
     if (sequence()) setRestoreCheck(next)
   }
   const list = visibleBackups(resource.data ?? [], provider)
+  const hiddenBackups = Math.max(0, list.length - backupPreviewLimit)
+  const displayedList = showAllBackups || hiddenBackups === 0 ? list : list.slice(0, backupPreviewLimit)
   const installedTools = backupTools.filter((tool) => !installedProviders || installedProviders.includes(tool.id))
   function create(targets: readonly Provider[]) {
     void operation.execute(
@@ -214,6 +219,7 @@ export function BackupCard({ api, active, onRestored, navigate, installedProvide
           value={provider}
           onChange={(next) => {
             if (next === 'all' || isActiveProviderId(next)) setProvider(next)
+            setShowAllBackups(false)
             operation.clear()
           }}
         />
@@ -232,7 +238,7 @@ export function BackupCard({ api, active, onRestored, navigate, installedProvide
         emptyTitle={provider === 'all' ? '暂无备份' : `${providerName(provider)} 暂无备份`}
         emptyDescription="请点击「立即备份」保存当前的工具配置。"
       >
-        {list.map((backup) => (
+        {displayedList.map((backup) => (
           <ListRow
             key={backup.id}
             leading={<BrandIcon tool={backup.provider ?? ''} size={18} />}
@@ -250,6 +256,16 @@ export function BackupCard({ api, active, onRestored, navigate, installedProvide
             testId={`backups-row-${backup.id}`}
           />
         ))}
+        {hiddenBackups > 0 && (
+          <button
+            type="button"
+            className="v2-backup-more"
+            onClick={() => setShowAllBackups((current) => !current)}
+            data-testid="backups-toggle-all"
+          >
+            {showAllBackups ? '收起较早备份' : `展开其余 ${hiddenBackups} 份备份`}
+          </button>
+        )}
       </ListState>
       {/* 预览从抽屉换成弹窗（v4 不用抽屉），testId 沿用。 */}
       <Dialog

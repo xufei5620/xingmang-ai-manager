@@ -80,3 +80,6 @@
 .v2-tutorial-support { display: flex; align-items: center; gap: 8px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--text-2); font-size: var(--font-small); }
 /* 搜索命中的字：浅黄底，字色不变。 */
 .v2-tutorial-hit { padding: 0 1px; border-radius: 3px; background: color-mix(in srgb, var(--xm-gold) 32%, transparent); color: inherit; }
+@media (max-width: 760px) {
+  .v2-tutorial-grid, .v2-tutorial-step-links { grid-template-columns: minmax(0, 1fr); }
+}

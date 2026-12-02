@@ -56,7 +56,7 @@ describe('saved account switch desktop clients', () => {
       expect(hint).toContain('星芒账号与历史账号互切时除外')
       expect(hint).toContain('自行填写的密钥不会更换')
       expect(hint).toContain('「配置…」')
-      expect(hint).toContain('「保存并检测」')
+      expect(hint).toContain('「检测并保存」')
     }
   })
   it('says nothing on Linux, where the home page does not list those clients', () => {

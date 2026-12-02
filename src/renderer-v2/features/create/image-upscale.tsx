@@ -47,12 +47,12 @@ export interface ImageUpscaleControl {
  * 交出去的对象只在「正在变清晰的那几张」变了时才换，对话里一行行 memo 过的消息不会因为打一个字全部重画。
  * 换账号时这一页整个换掉（按账号挂的 key），上一个账号那张的结果不再上屏。
  */
-export function useImageUpscale(upscale: (input: AiChatUpscaleInput) => Promise<AiChatAsset>, onSaved: () => void): ImageUpscaleControl {
+export function useImageUpscale(upscale: (input: AiChatUpscaleInput) => Promise<AiChatAsset>, onSaved: () => void, openLibrary?: () => void): ImageUpscaleControl {
   const toast = useToast()
   const owner = useLatestRequest()
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set())
-  const latest = useRef({ upscale, onSaved, toast, busy })
-  latest.current = { upscale, onSaved, toast, busy }
+  const latest = useRef({ upscale, onSaved, openLibrary, toast, busy })
+  latest.current = { upscale, onSaved, openLibrary, toast, busy }
   const run = useCallback((assetId: string, scale: ImageUpscaleScale, prompt?: string) => {
     if (latest.current.busy.has(assetId)) return
     const ticket = owner.capture()
@@ -61,7 +61,8 @@ export function useImageUpscale(upscale: (input: AiChatUpscaleInput) => Promise<
     const description = imageUpscalePrompt(prompt)
     latest.current.upscale({ assetId, scale, ...(description ? { prompt: description } : {}) }).then(() => {
       if (!ticket()) return
-      latest.current.toast.show(imageUpscaleWording.done, 'ok')
+      const library = latest.current.openLibrary
+      latest.current.toast.show(imageUpscaleWording.done, 'ok', library ? { label: '在作品库查看', onSelect: (dismiss) => { dismiss(); library() } } : undefined)
       latest.current.onSaved()
     }, (reason: unknown) => {
       if (ticket()) latest.current.toast.show(imageUpscaleErrorMessage(reason), 'bad')

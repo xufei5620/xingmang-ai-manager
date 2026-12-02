@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AccountPriceList } from '../../../../electron/ipc-contract'
-import { createVideoStudioPriceCache, videoStudioPerCallUsd, videoStudioPriceListMaxAgeMs, videoStudioPriceListRetryMs, videoStudioQuoteText } from './prices'
+import { createVideoStudioPriceCache, formatModelPriceHint, videoStudioPerCallUsd, videoStudioPriceListMaxAgeMs, videoStudioPriceListRetryMs, videoStudioQuoteText } from './prices'
 
 const list: AccountPriceList = { rows: [
   { model: 'grok-imagine-video-1.5', group: '图片模型', kind: 'call', perCall: 0.8 },
@@ -49,6 +49,17 @@ describe('video studio prices', () => {
     expect(videoStudioQuoteText(null, 2, true)).toBeNull()
     expect(videoStudioQuoteText(0.8, 0, true)).toBeNull()
     expect(videoStudioQuoteText(0.8, 1.5, true)).toBeNull()
+  })
+
+  it('formats per-call and per-token unit hints for a matched model and group', () => {
+    expect(formatModelPriceHint(list, 'grok-imagine-video-1.5', '图片模型')).toBe('$0.80/次')
+    expect(formatModelPriceHint(list, 'grok-imagine-video-1.5', 'VIP')).toBe('$0.40/次')
+    expect(formatModelPriceHint({ rows: [{ model: 'm', group: 'g', kind: 'call', perCall: 0.004 }] }, 'm', 'g')).toBe('不到 $0.01/次')
+    expect(formatModelPriceHint(list, 'gpt-image-2', '图片模型')).toBe('$10/$40 每百万字')
+    expect(formatModelPriceHint({ rows: [{ model: 'm', group: 'g', kind: 'token', input: 0.0025 }] }, 'm', 'g')).toBe('$0.0025/百万字')
+    expect(formatModelPriceHint(list, 'minimax-h3-base', '图片模型')).toBeNull()
+    expect(formatModelPriceHint(list, 'missing', '图片模型')).toBeNull()
+    expect(formatModelPriceHint(null, 'gpt-image-2', '图片模型')).toBeNull()
   })
 
   it('reads once for every confirmation within the cache window and again once it is stale', async () => {

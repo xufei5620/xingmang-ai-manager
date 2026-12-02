@@ -121,5 +121,12 @@ span.v2-hub-act { color: var(--text-3); }
   .v2-hub-grid { grid-template-columns: minmax(0, 1fr); }
   .v2-hub-tools .xm-search { width: 160px; }
 }
+@media (max-width: 860px) {
+  .v2-hub { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .v2-hub-side { flex-direction: row; align-items: center; gap: 12px; padding: 10px 16px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .v2-hub-nav { flex-direction: row; gap: 4px; }
+  .v2-hub-nav button { width: auto; }
+  .v2-hub-side-label, .v2-hub-installed, .v2-hub-side-empty { display: none; }
+}
 .v2-hub-path-row { display: flex; align-items: flex-end; gap: 8px; }
 .v2-hub-path-row > .xm-field { flex: 1; min-width: 0; }

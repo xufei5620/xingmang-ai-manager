@@ -25,6 +25,7 @@ export interface ThemeableWindow {
 export interface WindowChrome {
   titleBarHeight: number
   palettes: Record<'light' | 'dark', WindowThemePalette>
+  highContrastPalettes?: Record<'light' | 'dark', WindowThemePalette>
 }
 
 export const legacyWindowChrome: WindowChrome = {
@@ -41,6 +42,10 @@ export const v4WindowChrome: WindowChrome = {
     dark: { background: '#0D0E12', titleBar: '#101116', symbol: '#A9AFBA' },
     light: { background: '#F6F3EC', titleBar: '#FBFAF6', symbol: '#46566E' },
   },
+  highContrastPalettes: {
+    dark: { background: '#030304', titleBar: '#07080A', symbol: '#E6E8EC' },
+    light: { background: '#FFFFFF', titleBar: '#FFFFFF', symbol: '#17243A' },
+  },
 }
 
 // 新界面在 desktop-entry 里、主窗口建出来之前换过来；只跑旧回滚界面时一直是旧的那套。
@@ -50,7 +55,8 @@ export function setWindowChrome(chrome: WindowChrome): void {
   windowChrome = chrome
 }
 
-export function resolveWindowPalette(theme: 'light' | 'dark'): WindowThemePalette {
+export function resolveWindowPalette(theme: 'light' | 'dark', highContrast = false): WindowThemePalette {
+  if (highContrast && windowChrome.highContrastPalettes) return windowChrome.highContrastPalettes[theme]
   return windowChrome.palettes[theme]
 }
 
