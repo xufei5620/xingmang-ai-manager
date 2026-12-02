@@ -61,6 +61,7 @@ import {
   nextTopupBonusIncentive,
   orderPaidText,
   ordersSearchEmpty,
+  shortfallTopupAmount,
   orderStateFor,
   orderTail,
   orderTitle,
@@ -562,7 +563,7 @@ export function AccountRecharge({
   }
   const purchaseShortfall = purchase ? balancePurchaseShortfallUsd(balanceUsd, purchase) : null
   function topupForShortfall(shortfall: number) {
-    const target = Math.max(shortfall, topupMinimum)
+    const target = shortfallTopupAmount(shortfall, topupMinimum, multiplier)
     setPurchase(null)
     if (presetAmounts.includes(target)) {
       setPresetValue(target)
@@ -868,7 +869,7 @@ export function AccountRecharge({
             </div>
             {bonusNext && (
               <div className="v2-recharge-incentive" data-testid="account-recharge-incentive">
-                <span>再充 {multiplier !== undefined ? `¥${bonusNext.gap}` : `$${bonusNext.gap}`} 可享多送 {bonusNext.percent}%</span>
+                <span>{`再充 $${bonusNext.gap} 可享多送 ${bonusNext.percent}%`}</span>
                 <button
                   type="button"
                   className="v2-fb-link"

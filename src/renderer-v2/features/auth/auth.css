@@ -210,7 +210,3 @@
 .auth-guide-exits { flex-wrap: wrap; }
 .auth-splash { width: 100%; height: 100%; min-height: min(460px, 100%); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; background: var(--bg); color: var(--text); }
 .auth-splash h1 { margin: 0; font-size: 15px; font-weight: 500; text-align: center; }.auth-splash p { margin: 6px 0 0; font-size: 12px; color: var(--text-2); text-align: center; }.auth-splash > .xm-progress { width: 240px; }
-@media (max-width: 1040px) {
-  .auth-welcome-hero { padding: 8px 32px 16px; }
-  .auth-welcome-foot { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 24px; padding: 18px 32px 24px; }
-}

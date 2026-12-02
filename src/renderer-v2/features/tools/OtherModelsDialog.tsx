@@ -90,7 +90,7 @@ export function OtherModelsDialog({ api, tool, config, signedIn, onClose, onSave
     <fieldset className="v2-config-controls" disabled={Boolean(busy)}>
       {official
         ? <p className="v2-callout is-warn" data-testid="tool-model-filter-official">Codex 当前使用 ChatGPT 账号。如需使用其他模型，请先改用当前账号，原有配置将先行备份。</p>
-        : !reusable && <p className="v2-callout is-warn" data-testid="tool-model-filter-unconfigured">Codex 当前尚未使用星芒账号的密钥，无法读取可用模型列表。请先改用当前账号（原配置会自动备份），系统将为您加载模型。</p>}
+        : !reusable && <p className="v2-callout is-warn" data-testid="tool-model-filter-unconfigured">Codex 当前尚未使用当前账号的密钥，无法读取可用模型列表。请先改用当前账号（原配置会自动备份），系统将为您加载模型。</p>}
       {reusable && <>
         {choices.length > 0 && <RadioCards label="模型" layout="stack" testId="tool-codex-model-filter" value={pick} onChange={(value) => { setPick(value); setPicked(true); setError('') }}
           options={choices.map((model) => ({ value: model, label: <span className="v2-model-name">{model}</span>, description: model === codexDefault ? 'Codex 默认' : undefined }))} />}

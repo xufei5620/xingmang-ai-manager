@@ -21,6 +21,7 @@ import { offlineActionMessage } from './online-status'
 import { useOnlineStatus } from './useOnlineStatus'
 import { commandGroupLabels, searchCommands, type CommandAction, type CommandResult, type CommandTool } from './command-search'
 import { tutorialTopicsFor } from '../../registry/tutorials'
+import { shortcutTools } from '../../registry/tools'
 import { accelerationBonusSeconds, isAccelerationBonusCode, type AccelerationRedemptionResult } from '../../../../electron/acceleration-contract'
 
 interface AccountView extends BalanceStatusView {
@@ -132,12 +133,13 @@ function pageSearchField(main: HTMLElement | null) {
   return focusable(main).find((element): element is HTMLInputElement => element instanceof HTMLInputElement && element.matches('input[type="search"], input[aria-label*="搜索"]')) ?? null
 }
 
-function commandShortcutHint(item: CommandResult, platform: 'win' | 'mac' | 'linux'): string | undefined {
+export function commandShortcutHint(item: CommandResult, platform: 'win' | 'mac' | 'linux'): string | undefined {
   const mod = platform === 'mac' ? '⌘' : 'Ctrl+'
   if (item.action === 'configureTool') return undefined
   if (item.action === 'openTool') {
-    const index = ['claude', 'codex', 'gemini', 'grok'].indexOf(item.tool ?? '')
-    return index >= 0 ? `${mod}${index + 1}` : undefined
+    // 跟真正的 Ctrl/⌘+数字同一份次序（useAppEntryPoints 按 shortcutTools 开工具），平台不同次序不同。
+    const index = shortcutTools(platform).findIndex((tool) => tool.id === item.tool)
+    return index >= 0 && index < 9 ? `${mod}${index + 1}` : undefined
   }
   if (item.key === 'page:settings') return `${mod},`
   return undefined

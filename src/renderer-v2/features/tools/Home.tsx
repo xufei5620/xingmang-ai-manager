@@ -1136,10 +1136,11 @@ export function Home(props: HomeProps) {
     return <SourceMenu tool={tool.id} name={tool.name} chip={sourceChipLabels[official ? 'official' : 'account']} items={items} />
   }
 
-  function renderExternal(tool: ExternalPresentation) {
-    const installJob = jobs[tool.id], launchJob = jobs[`launch:${tool.id}`], switchJob = jobs[`switch:${tool.id}`], job = launchJob ?? switchJob ?? installJob
-    const status = installJob ? 'installing' as const : tool.status.detectionError ? 'detectionFailed' as const : !tool.status.installed ? 'missing' as const
-      : tool.configurationStatus
+  /**
+   * 外接客户端那颗主按钮：工具区的卡片和顶上大卡共用这一份，写的字、点了做什么、能不能点两边一样。
+   */
+  function externalPrimary(tool: ExternalPresentation) {
+    const installJob = jobs[tool.id], launchJob = jobs[`launch:${tool.id}`], switchJob = jobs[`switch:${tool.id}`]
     // macOS 上没有核对得了的官方 Mac 包的（主进程 macos-desktop-app-installer.ts 那张表之外，
     // installSupported 为假）要客户自己下载。原来按钮写「暂不支持」且点不动，客户看到的是
     // 死路一条；现在带他去教程里那一章（第七批 3）。表里有的照常「安装」。
@@ -1148,9 +1149,20 @@ export function Home(props: HomeProps) {
     // Windows 上缺系统安装组件时一键安装不了，与其留一颗点不动的「暂不支持」，
     // 不如直接把人送到官网下载页（网址由主进程给，白名单逐条收录）。
     const downloadUrl = tool.action === 'install' && tool.disabled && !manualInstall && props.onOpenExternalDownload ? tool.status.officialDownloadUrl ?? null : null
-    const primaryLabel = launchJob ? '打开中' : installJob ? '安装中' : tool.action === 'scan' ? '重新检测' : tool.action === 'install' ? manualInstall ? '安装指南' : downloadUrl ? '前往官网下载' : tool.disabled ? '暂不支持' : '安装' : tool.action === 'launch' ? '打开' : '确认连接'
-    const primary = () => manualInstall ? props.onNavigate('tutorial', macDesktopTutorialTopic) : downloadUrl ? props.onOpenExternalDownload?.(downloadUrl) : tool.action === 'scan' ? props.onScan() : tool.action === 'install' ? props.onInstallExternal(tool.id) : tool.action === 'launch' ? props.onLaunchExternal(tool.id) : props.onConfigureExternal(tool.id)
     const unsupported = tool.disabled && !manualInstall && !downloadUrl
+    const label = launchJob ? '打开中' : installJob ? '安装中' : tool.action === 'scan' ? '重新检测' : tool.action === 'install' ? manualInstall ? '安装指南' : downloadUrl ? '前往官网下载' : tool.disabled ? '暂不支持' : '安装' : tool.action === 'launch' ? '打开' : '确认连接'
+    const run = () => manualInstall ? props.onNavigate('tutorial', macDesktopTutorialTopic) : downloadUrl ? props.onOpenExternalDownload?.(downloadUrl) : tool.action === 'scan' ? props.onScan() : tool.action === 'install' ? props.onInstallExternal(tool.id) : tool.action === 'launch' ? props.onLaunchExternal(tool.id) : props.onConfigureExternal(tool.id)
+    return { installJob, launchJob, switchJob, manualInstall, downloadUrl, unsupported, label, run,
+      disabled: externalBusy || unsupported || Boolean(switchJob),
+      title: unsupported ? tool.status.installHint ?? '本机不支持' : undefined,
+      installs: tool.action === 'install' && !unsupported && !manualInstall }
+  }
+
+  function renderExternal(tool: ExternalPresentation) {
+    const { installJob, launchJob, switchJob, downloadUrl, unsupported, label: primaryLabel, run: primary, disabled: primaryDisabled, title: primaryTitle, installs } = externalPrimary(tool)
+    const job = launchJob ?? switchJob ?? installJob
+    const status = installJob ? 'installing' as const : tool.status.detectionError ? 'detectionFailed' as const : !tool.status.installed ? 'missing' as const
+      : tool.configurationStatus
     // Mac 上星芒换得了、存储桶里有更新的那一版：同命令行工具，卡片下面一行「可更新到 v…」。
     const updateTarget = !job && props.onUpdateDesktopApp ? externalUpdateTarget(tool.status) : null
     const updateFailed = !job && tool.status.installed && !tool.status.detectionError && props.desktopUpdateFailures?.[tool.id] !== undefined
@@ -1172,8 +1184,8 @@ export function Home(props: HomeProps) {
     const actions = installJob?.cancellable && props.onCancelInstallExternal
       ? <Button variant="ghost" size="sm" icon={X} loading={installJob.cancelling} onClick={() => props.onCancelInstallExternal?.(tool.id)} testId={`tool-${tool.id}-cancel`}>{installJob.cancelling ? '正在停止' : '取消'}</Button>
       : installJob ? null
-        : <Button size="sm" variant={tool.status.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={externalBusy || unsupported || Boolean(switchJob)} title={unsupported ? tool.status.installHint ?? '本机不支持' : undefined}
-          icon={tool.action === 'install' && !unsupported && !manualInstall ? Download : undefined} onClick={primary} testId={tool.action === 'configure' ? `home-client-${tool.id}` : `tool-${tool.id}-primary`}>{primaryLabel}</Button>
+        : <Button size="sm" variant={tool.status.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={primaryDisabled} title={primaryTitle}
+          icon={installs ? Download : undefined} onClick={primary} testId={tool.action === 'configure' ? `home-client-${tool.id}` : `tool-${tool.id}-primary`}>{primaryLabel}</Button>
     const link = updateTarget ? <button type="button" className="xm-tool-card-link" onClick={() => props.onUpdateDesktopApp?.(tool.id, updateTarget)} data-testid={`tool-${tool.id}-update`}>
       <RefreshCw size={12} aria-hidden="true" /><span>{`可更新到 ${versionText(updateTarget)}`}</span></button> : undefined
     return <ToolCard key={tool.id} tool={tool.id} off={!tool.status.installed && !installJob && !tool.status.detectionError} meta={meta} metaTone={metaTone} metaTitle={meta}
@@ -1203,11 +1215,21 @@ export function Home(props: HomeProps) {
    * 现写设置，所以没关联当前账号的照样给「打开」，角标写「待连接」；关联上了写「当前账号」，切回官方账号的写「官方账号」，
    * 两种都能点开换，同外接客户端那块。两张卡读同一份设置，一张在切时另一张的按钮也先停着。
    */
-  function renderAntigravity(card: AntigravityPresentation) {
+  /** Antigravity 那颗主按钮：卡片和顶上大卡共用，同 externalPrimary。 */
+  function antigravityPrimary(card: AntigravityPresentation) {
     const installJob = jobs[card.id], launchJob = jobs[`launch:${card.id}`], switchJob = jobs[`switch:${card.id}`], job = launchJob ?? switchJob ?? installJob
     const switching = antigravityCards.some((other) => Boolean(jobs[`switch:${other.id}`]))
-    const meta = job?.label ?? (card.installed ? card.official ? antigravityOfficialMeta : antigravityInstalledMeta : homeToolBlurbs[card.id])
     const remembered = card.target === 'cli' ? snapshot?.config.rememberedWorkspace : undefined
+    return { installJob, launchJob, switchJob, job, switching, remembered,
+      label: launchJob ? '打开中' : card.installed ? '打开' : '安装',
+      run: () => card.installed ? props.onOpenAntigravity?.(card.target) : props.onInstallAntigravity?.(card.target),
+      disabled: Boolean(job) || switching,
+      title: card.installed && remembered ? `在 ${remembered} 打开` : undefined }
+  }
+
+  function renderAntigravity(card: AntigravityPresentation) {
+    const { installJob, launchJob, job, switching, label: primaryLabel, run: primary, disabled: primaryDisabled, title: primaryTitle } = antigravityPrimary(card)
+    const meta = job?.label ?? (card.installed ? card.official ? antigravityOfficialMeta : antigravityInstalledMeta : homeToolBlurbs[card.id])
     const switchable = card.installed && !job && !switching && Boolean(props.onSwitchAntigravitySource)
     const badge = installJob ? typeof installJob.percent === 'number' ? undefined : <span className="v2-tool-card-busy" role="status"><Spinner label={installJob.label} /></span>
       : !card.installed ? <span className="v2-tool-card-off">{statuses.tool.missing[0]}</span>
@@ -1216,9 +1238,9 @@ export function Home(props: HomeProps) {
       : card.configured ? <span className="v2-source-chip is-static" title="费用从当前账号余额中扣除" data-testid={`tool-${card.id}-source`}>{sourceChipLabels.account}</span>
         : <Pill tone={statuses.tool.unconfigured[1]} dot><span title={statuses.tool.unconfigured[0]}>{statuses.tool.unconfigured[0]}</span></Pill>
     const actions = installJob ? null
-      : <Button size="sm" variant={card.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={Boolean(job) || switching}
-        title={card.installed && remembered ? `在 ${remembered} 打开` : undefined} icon={card.installed ? undefined : Download}
-        onClick={() => card.installed ? props.onOpenAntigravity?.(card.target) : props.onInstallAntigravity?.(card.target)} testId={`tool-${card.id}-primary`}>{launchJob ? '打开中' : card.installed ? '打开' : '安装'}</Button>
+      : <Button size="sm" variant={card.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={primaryDisabled}
+        title={primaryTitle} icon={card.installed ? undefined : Download}
+        onClick={primary} testId={`tool-${card.id}-primary`}>{primaryLabel}</Button>
     const menuItems = card.installed && !job ? [
       ...(card.target === 'cli' ? [{ label: chooseWorkspaceLabel, testId: `tool-${card.id}-choose-workspace`, onSelect: () => props.onOpenAntigravity?.(card.target, true) }] : []),
       ...(props.onSwitchAntigravitySource ? [
@@ -1266,53 +1288,36 @@ export function Home(props: HomeProps) {
   const heroAntigravity = !heroCli && !heroExternal ? antigravityCards.find((card) => card.id === heroToolId) : undefined
   function renderHero(): ReactNode {
     if (heroExternal) {
-      const installJob = jobs[heroExternal.id], launchJob = jobs[`launch:${heroExternal.id}`]
-      if (!heroExternal.status.installed && !heroExternal.status.detectionError) {
-        const manualInstall = heroExternal.action === 'install' && heroExternal.disabled && snapshot?.platform.isMac === true
-        const downloadUrl = heroExternal.action === 'install' && heroExternal.disabled && !manualInstall && props.onOpenExternalDownload ? heroExternal.status.officialDownloadUrl ?? null : null
-        const unsupported = heroExternal.disabled && !manualInstall && !downloadUrl
-        return <div className="v2-home-hero-main" data-testid="home-setup">
-          <BrandIcon tool={heroExternal.id} size={52} variant="tile" />
-          <div className="v2-home-hero-copy"><h2>{heroExternal.name}</h2><p>{installJob ? installJob.label : '未安装。安装后可在此一键打开'}</p>
-            <div className="v2-home-hero-actions">{installJob
-              ? <>{typeof installJob.percent === 'number' ? <div className="v2-home-hero-progress"><Progress value={installJob.percent} /><span>{`${Math.round(installJob.percent)}%`}</span></div> : <Spinner label={installJob.label} />}
-                {installJob.cancellable && props.onCancelInstallExternal && <Button variant="ghost" size="sm" icon={X} loading={installJob.cancelling} onClick={() => props.onCancelInstallExternal?.(heroExternal.id)} testId="home-hero-cancel">{installJob.cancelling ? '正在停止' : '取消'}</Button>}</>
-              : <Button variant="primary" icon={Download} disabled={externalBusy || unsupported} onClick={() => manualInstall ? props.onNavigate('tutorial', macDesktopTutorialTopic) : downloadUrl ? props.onOpenExternalDownload?.(downloadUrl) : props.onInstallExternal(heroExternal.id)} testId="home-hero-install">{manualInstall ? '安装指南' : downloadUrl ? '前往官网下载' : `安装 ${heroExternal.name}`}</Button>}</div></div>
-        </div>
-      }
-      return <div className="v2-home-hero-main">
+      const primary = externalPrimary(heroExternal)
+      const installJob = primary.installJob
+      // 大卡上的按钮写全名（「安装 Claude Desktop」「打开 Claude Desktop」），其余跟卡片那颗一字不差。
+      const label = primary.label === '安装' || primary.label === '打开' ? `${primary.label} ${heroExternal.name}` : primary.label
+      const missing = !heroExternal.status.installed && !heroExternal.status.detectionError
+      return <div className="v2-home-hero-main" data-testid={missing ? 'home-setup' : undefined}>
         <BrandIcon tool={heroExternal.id} size={52} variant="tile" />
-        <div className="v2-home-hero-copy"><h2>{heroExternal.name}</h2><p>{heroExternal.detail}</p>
-          <div className="v2-home-hero-actions">
-            <Button variant="primary" icon={heroExternal.action === 'launch' ? Play : undefined} loading={Boolean(launchJob)} disabled={externalBusy || Boolean(jobs[`switch:${heroExternal.id}`])}
-              onClick={() => heroExternal.action === 'launch' ? props.onLaunchExternal(heroExternal.id) : heroExternal.action === 'scan' ? props.onScan() : props.onConfigureExternal(heroExternal.id)} testId="home-hero-open">
-              {launchJob ? '打开中' : heroExternal.action === 'launch' ? `打开 ${heroExternal.name}` : heroExternal.action === 'scan' ? '重新检测' : '确认连接'}
-            </Button>
-          </div></div>
+        <div className="v2-home-hero-copy"><h2>{heroExternal.name}</h2><p>{installJob ? installJob.label : missing ? '未安装。安装后可在此一键打开' : heroExternal.detail}</p>
+          <div className="v2-home-hero-actions">{installJob
+            ? <>{typeof installJob.percent === 'number' ? <div className="v2-home-hero-progress"><Progress value={installJob.percent} /><span>{`${Math.round(installJob.percent)}%`}</span></div> : <Spinner label={installJob.label} />}
+              {installJob.cancellable && props.onCancelInstallExternal && <Button variant="ghost" size="sm" icon={X} loading={installJob.cancelling} onClick={() => props.onCancelInstallExternal?.(heroExternal.id)} testId="home-hero-cancel">{installJob.cancelling ? '正在停止' : '取消'}</Button>}</>
+            : <Button variant="primary" icon={primary.installs ? Download : heroExternal.action === 'launch' ? Play : undefined} loading={Boolean(primary.launchJob)} disabled={primary.disabled} title={primary.title}
+              onClick={primary.run} testId={missing ? 'home-hero-install' : 'home-hero-open'}>{label}</Button>}</div></div>
       </div>
     }
     if (heroAntigravity) {
-      const installJob = jobs[heroAntigravity.id], launchJob = jobs[`launch:${heroAntigravity.id}`]
-      const switching = antigravityCards.some((other) => Boolean(jobs[`switch:${other.id}`]))
-      if (!heroAntigravity.installed) {
-        return <div className="v2-home-hero-main" data-testid="home-setup">
-          <BrandIcon tool={heroAntigravity.id} size={52} variant="tile" />
-          <div className="v2-home-hero-copy"><h2>{heroAntigravity.name}</h2><p>{installJob ? installJob.label : '未安装。安装后可在此一键打开'}</p>
-            <div className="v2-home-hero-actions">{installJob
-              ? typeof installJob.percent === 'number' ? <div className="v2-home-hero-progress"><Progress value={installJob.percent} /><span>{`${Math.round(installJob.percent)}%`}</span></div> : <Spinner label={installJob.label} />
-              : <Button variant="primary" icon={Download} disabled={switching} onClick={() => props.onInstallAntigravity?.(heroAntigravity.target)} testId="home-hero-install">{`安装 ${heroAntigravity.name}`}</Button>}</div></div>
-        </div>
-      }
-      const remembered = heroAntigravity.target === 'cli' ? snapshot?.config.rememberedWorkspace : undefined
-      return <div className="v2-home-hero-main">
+      const primary = antigravityPrimary(heroAntigravity)
+      const installJob = primary.installJob
+      const label = primary.label === '安装' || primary.label === '打开' ? `${primary.label} ${heroAntigravity.name}` : primary.label
+      return <div className="v2-home-hero-main" data-testid={heroAntigravity.installed ? undefined : 'home-setup'}>
         <BrandIcon tool={heroAntigravity.id} size={52} variant="tile" />
-        <div className="v2-home-hero-copy"><h2>{heroAntigravity.name}</h2><p title={remembered ? `在 ${remembered} 打开` : undefined}>{heroAntigravity.official ? antigravityOfficialMeta : antigravityInstalledMeta}</p>
-          <div className="v2-home-hero-actions">
-            <Button variant="primary" icon={Play} loading={Boolean(launchJob)} disabled={Boolean(launchJob) || switching} title={remembered ? `在 ${remembered} 打开` : undefined}
-              onClick={() => props.onOpenAntigravity?.(heroAntigravity.target)} testId="home-hero-open">{launchJob ? '打开中' : `打开 ${heroAntigravity.name}`}</Button>
-            {heroAntigravity.target === 'cli' && <Button variant="secondary" icon={FolderOpen} disabled={Boolean(launchJob) || switching}
-              onClick={() => props.onOpenAntigravity?.(heroAntigravity.target, true)} testId="home-hero-pick-folder">{chooseWorkspaceLabel}</Button>}
-          </div></div>
+        <div className="v2-home-hero-copy"><h2>{heroAntigravity.name}</h2><p title={primary.title}>{installJob ? installJob.label : !heroAntigravity.installed ? '未安装。安装后可在此一键打开' : heroAntigravity.official ? antigravityOfficialMeta : antigravityInstalledMeta}</p>
+          <div className="v2-home-hero-actions">{installJob
+            ? typeof installJob.percent === 'number' ? <div className="v2-home-hero-progress"><Progress value={installJob.percent} /><span>{`${Math.round(installJob.percent)}%`}</span></div> : <Spinner label={installJob.label} />
+            : <>
+              <Button variant="primary" icon={heroAntigravity.installed ? Play : Download} loading={Boolean(primary.launchJob)} disabled={primary.disabled} title={primary.title}
+                onClick={primary.run} testId={heroAntigravity.installed ? 'home-hero-open' : 'home-hero-install'}>{label}</Button>
+              {heroAntigravity.installed && heroAntigravity.target === 'cli' && <Button variant="secondary" icon={FolderOpen} disabled={primary.disabled}
+                onClick={() => props.onOpenAntigravity?.(heroAntigravity.target, true)} testId="home-hero-pick-folder">{chooseWorkspaceLabel}</Button>}
+            </>}</div></div>
       </div>
     }
     const heroTool = heroCli

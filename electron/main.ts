@@ -142,7 +142,7 @@ import { RuntimeLogStore } from './runtime-log'
 import { hostNotifier } from './platform/host-notification-bridge'
 import { hiddenWindowNotification, hostNotificationMessage, type PlatformHostNotification } from './platform/notifications'
 import { attachPrivacyChangeListener } from './platform/privacy-change-bridge'
-import { attachAppearanceChangeListener } from './platform/appearance-change-bridge'
+import { attachAppearanceChangeListener, type PlatformAppearanceSnapshot } from './platform/appearance-change-bridge'
 import { attachProxyBypassState } from './platform/proxy-bypass-bridge'
 import { attachTrayAvailability } from './platform/tray-availability-bridge'
 import { networkSettingsTarget } from './proxy-bypass'
@@ -1749,10 +1749,21 @@ if (!hasSingleInstanceLock) {
     // 匿名使用统计的开关是设置「隐私数据」里的「匿名使用统计」，存在系统界面设置那份文件里；读不出来按关算，
     // 同崩溃上报。放在这里是因为反馈报告「匿名使用统计：开/关」那一行（D61）也问它，报告接上时它得已经在。
     const platformPreferencesPath = path.join(app.getPath('userData'), 'platform-settings.json')
+    // 平台服务起来以后它推过来的外观就是最新的，切主题时用它，不再每次同步读一遍设置文件；
+    // 主窗口第一次开出来那会儿平台服务还没起，才去读文件。
+    let latestPlatformAppearance: PlatformAppearanceSnapshot | null = null
     resolveInitialWindowAppearance = (fallbackTheme) => {
       const storedAppearance = systemService.readStoredConfig()
       let highContrast = Boolean(nativeTheme?.shouldUseHighContrastColors)
       let resolvedTheme: AppTheme = fallbackTheme
+      if (latestPlatformAppearance) {
+        return {
+          theme: latestPlatformAppearance.theme,
+          highContrast: latestPlatformAppearance.highContrast || highContrast,
+          largeText: storedAppearance.largeText === true,
+          reducedMotion: storedAppearance.reducedMotion === true,
+        }
+      }
       try {
         const prefs = new PlatformSettingsStore(platformPreferencesPath, fallbackTheme === 'dark' ? 'dark' : 'light').read()
         resolvedTheme = prefs.themePreference === 'system'
@@ -2244,6 +2255,7 @@ if (!hasSingleInstanceLock) {
       if (kind === 'anonymousUsage' && !enabled) void usageStats.discard()
     })
     const detachAppearanceListener = attachAppearanceChangeListener((appearance) => {
+      latestPlatformAppearance = appearance
       if (managedMainWindow && !managedMainWindow.isDestroyed()) {
         applyWindowTheme(managedMainWindow, resolveWindowPalette(appearance.theme, appearance.highContrast), process.platform)
       }

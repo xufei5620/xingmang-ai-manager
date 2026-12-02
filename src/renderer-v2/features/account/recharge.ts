@@ -331,6 +331,17 @@ export function balancePurchaseShortfallUsd(balanceUsd: number | null, plan: Pic
 }
 
 /**
+ * 「去充值差额」往充值框里填的数。不带倍数的账号（星芒账号）档位就是到账美元，差多少填多少；
+ * 带倍数的账号（历史账号）档位是人民币实付、到账 = 实付 × 倍数，要按倍数折回去再向上取整，
+ * 否则倍数小于 1 时充完还是不够。不低于这个渠道的最低充值额。
+ */
+export function shortfallTopupAmount(shortfallUsd: number, minimum: number, creditMultiplier?: number): number {
+  // 先按分取整再向上取整，免得 2 ÷ 0.5 这类算出 4.0000001 被抬成 5。
+  const needed = creditMultiplier === undefined ? shortfallUsd : Math.ceil(Math.round(shortfallUsd / creditMultiplier * 100) / 100)
+  return Math.max(Math.ceil(needed), minimum)
+}
+
+/**
  * 当后台按充值档位配置了阶梯赠送时，找出比当前输入金额更高、且赠送比例严格更高一级的最小档位，
  * 用于在「本次充值」摘要下方提示用户差一点即可享受更高赠送。
  */

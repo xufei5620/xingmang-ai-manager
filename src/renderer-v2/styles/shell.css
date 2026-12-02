@@ -239,10 +239,4 @@ textarea, input, [contenteditable] { text-wrap-style: auto; }
 .v2-announcement-row-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .v2-announcement-popover .v2-announcement-title { font-size: 13.5px; font-weight: 600; }
 .v2-announcement-preview { display: block; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: var(--font-small-compact); }
-/* 窄窗或开启缩放与大字时优先隐藏次要静态信息，保住最右侧版本/更新入口不被裁。 */
-@media (max-width: 1020px) {
-  .v2-statusbar { gap: 10px; }
-  .v2-statusbar [data-testid='statusbar-node'],
-  .v2-statusbar [data-testid='statusbar-tools'] { display: none; }
-}
 :is([data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(.v2-nav-item, .v2-account-entry, .v2-command-trigger, .v2-topbar-icon) { transition: none; }

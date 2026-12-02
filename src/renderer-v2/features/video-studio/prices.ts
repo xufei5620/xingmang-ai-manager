@@ -58,9 +58,9 @@ export function formatModelPriceHint(list: AccountPriceList | null, model: strin
     if (typeof row.input !== 'number' || !Number.isFinite(row.input) || row.input < 0) return null
     const inputText = formatTokenUsd(row.input)
     if (typeof row.output === 'number' && Number.isFinite(row.output) && row.output >= 0) {
-      return `${inputText}/${formatTokenUsd(row.output)} 每百万字`
+      return `${inputText}/${formatTokenUsd(row.output)} 每百万 Token`
     }
-    return `${inputText}/百万字`
+    return `${inputText} 每百万 Token`
   }
   return null
 }

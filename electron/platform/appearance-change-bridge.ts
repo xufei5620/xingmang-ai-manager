@@ -8,6 +8,9 @@ export interface PlatformAppearanceSnapshot {
 type AppearanceChangeListener = (appearance: PlatformAppearanceSnapshot) => void
 
 let listener: AppearanceChangeListener | null = null
+// 平台服务每变一样（通知、隐私开关这些）都会推一次整份状态；外观没变时不再叫主进程重刷标题栏、
+// 也不再给画布窗口重发一遍外观。
+let lastDelivered: PlatformAppearanceSnapshot | null = null
 
 /** 返回摘掉自己的函数；只摘得掉自己，后接上的那个不受影响。 */
 export function attachAppearanceChangeListener(next: AppearanceChangeListener): () => void {
@@ -18,5 +21,7 @@ export function attachAppearanceChangeListener(next: AppearanceChangeListener): 
 }
 
 export function notifyAppearanceChanged(appearance: PlatformAppearanceSnapshot): void {
+  if (lastDelivered && lastDelivered.theme === appearance.theme && lastDelivered.highContrast === appearance.highContrast) return
+  lastDelivered = { theme: appearance.theme, highContrast: appearance.highContrast }
   listener?.(appearance)
 }

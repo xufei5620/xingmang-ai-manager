@@ -24,6 +24,7 @@ import {
   purchasePlanNotice,
   rechargeRunwayText,
   redeemSuccessText,
+  shortfallTopupAmount,
   subscriptionResetSuffix,
   topupCreditedUsd,
   topupGift,
@@ -214,6 +215,17 @@ describe('recharge', () => {
     expect(nextTopupBonusIncentive(20, { discounts: { 20: 0.8, 100: 0.7 } })).toEqual({ targetAmount: 100, gap: 80, percent: 43 })
     expect(nextTopupBonusIncentive(100, { discounts: { 20: 0.8, 100: 0.7 } })).toBeNull()
     expect(nextTopupBonusIncentive(10, { creditMultiplier: 1.2, discounts: { 20: 0.8 } })).toBeNull()
+  })
+
+  it('fills the topup box with enough to cover a shortfall, dividing by the credit multiplier for legacy accounts', () => {
+    // 星芒账号：档位就是到账美元。
+    expect(shortfallTopupAmount(2, 1)).toBe(2)
+    expect(shortfallTopupAmount(2, 10)).toBe(10)
+    // 历史账号：到账 = 实付 × 倍数，倍数小于 1 时要多充才够。
+    expect(shortfallTopupAmount(2, 1, 0.5)).toBe(4)
+    expect(shortfallTopupAmount(3, 1, 0.7)).toBe(5)
+    expect(shortfallTopupAmount(11, 1, 1.1)).toBe(10)
+    expect(shortfallTopupAmount(2, 5, 1.1)).toBe(5)
   })
 
   it('follows the plan in an open purchase dialog to what the server lists now', () => {
