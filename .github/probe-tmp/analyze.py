@@ -1,4 +1,4 @@
-# 临时探测脚本：只读解开的 Codex 桌面端包，打印日志根目录和主进程那一侧的请求调度。核完就删。
+# 临时探测脚本：只读解开的 Codex 桌面端包，打印主进程那一侧请求排队、换账号丢回复这两段。核完就删。
 import glob, os, re, sys
 
 root = sys.argv[1]
@@ -23,13 +23,16 @@ def windows_for(group, needle, before, after, limit=2, files_limit=4):
         if shown >= files_limit:
             break
 
-# 日志根目录
-windows_for(main, '[file-logger]', 1500, 600, limit=1)
-windows_for(main, 'function SI(', 200, 1500, limit=1)
-windows_for(main, 'getPath("logs")', 300, 300)
-windows_for(main, 'LOCALAPPDATA', 300, 300)
-# 主进程那一侧是否接管排队，以及并发上限
-windows_for(web, 'useHostRequestScheduler:', 600, 600)
-windows_for(main, '"mcp-request"', 600, 1500)
-windows_for(main, 'host_request_scheduler', 600, 900)
-windows_for(main, 'useHostRequestScheduler', 600, 900)
+# 主进程那一侧：换账号时丢掉的回复、排队类、没准备好就拒的请求
+host = {k: v for k, v in main.items() if 'app-server-host' in k}
+windows_for(host, 'requestAccountGenerations', 800, 800, limit=6, files_limit=1)
+windows_for(host, 'accountGeneration+=', 1200, 600, limit=4, files_limit=1)
+windows_for(host, 'accountGeneration++', 1200, 600, limit=4, files_limit=1)
+windows_for(host, 'finishAccountChange(', 600, 900, limit=3, files_limit=1)
+windows_for(host, 'beginAccountChange', 600, 900, limit=3, files_limit=1)
+windows_for(host, 'hasCoalescedWaiters(', 1500, 1500, limit=2, files_limit=1)
+windows_for(host, 'clientRequestQueue=new', 300, 600, limit=2, files_limit=1)
+windows_for(host, 'Host manager is not ready', 2500, 300, limit=2, files_limit=1)
+windows_for(host, '"config/read"', 800, 800, limit=8, files_limit=1)
+windows_for(host, 'maxInFlight', 600, 600, limit=4, files_limit=1)
+windows_for(web, 'useHostRequestScheduler', 800, 800, limit=4)
