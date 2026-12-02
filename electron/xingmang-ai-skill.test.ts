@@ -221,6 +221,18 @@ describe('xingmang-ai-skill', () => {
     expect(parseXingmangAiSkillConfig({ ...base, model: 42 }).model).toBeUndefined()
   })
 
+  it('keeps an app version in the config and drops anything that is not one', () => {
+    const base = { baseUrl: XINGMANG_AI_DEFAULT_BASE_URL, group: IMAGE_SKILL_GROUP_NAMES[0] }
+    expect(parseXingmangAiSkillConfig({ ...base, clientVersion: '0.2.25' }).clientVersion).toBe('0.2.25')
+    expect(parseXingmangAiSkillConfig({ ...base, clientVersion: '0.2.26-beta.1' }).clientVersion).toBe('0.2.26-beta.1')
+    // The scripts put this value into a request header, so a line break or a space never gets through.
+    for (const clientVersion of ['latest', ' 0.2.25', '0.2.25\r\nx-injected: yes', '0.2', 25, null]) {
+      expect(parseXingmangAiSkillConfig({ ...base, clientVersion }).clientVersion).toBeUndefined()
+    }
+    expect(buildXingmangAiSkillConfig({ ...base, clientVersion: '0.2.25' })).toContain('"clientVersion": "0.2.25"')
+    expect(buildXingmangAiSkillConfig(base)).not.toContain('clientVersion')
+  })
+
   it('keeps the fallback chain as listed OpenAI models only and drops it without a default model', () => {
     const base = { baseUrl: XINGMANG_AI_DEFAULT_BASE_URL, group: IMAGE_SKILL_GROUP_NAMES[0] }
     expect(parseXingmangAiSkillConfig({
@@ -480,6 +492,22 @@ describe('xingmang-ai-skill', () => {
       expect(await readFile(path.join(directory, 'SKILL.md'), 'utf8')).toContain('name: images')
       expect(path.basename(directory)).toBe(XINGMANG_AI_SKILL_DIRECTORY)
     }
+  })
+
+  it('writes the app version it is handed into every skill config and leaves it out otherwise', async () => {
+    const userHome = await temporaryHome()
+    await seedOptionalToolHomes(userHome)
+    await syncXingmangAiSkill({ accountService: loggedInAccount().accountService, bundledRoot, userHome, clientVersion: '0.2.25' })
+    for (const directory of resolveXingmangAiSkillDirectories(userHome)) {
+      expect(JSON.parse(await readFile(path.join(directory, XINGMANG_AI_CONFIG_FILE), 'utf8')).clientVersion).toBe('0.2.25')
+    }
+    // The next version rewrites it at its own login sync.
+    await syncXingmangAiSkill({ accountService: loggedInAccount().accountService, bundledRoot, userHome, clientVersion: '0.2.26' })
+    expect(JSON.parse(await readInstalledConfig(userHome)).clientVersion).toBe('0.2.26')
+
+    const other = await temporaryHome()
+    await syncXingmangAiSkill({ accountService: loggedInAccount().accountService, bundledRoot, userHome: other })
+    expect(await readInstalledConfig(other)).not.toContain('clientVersion')
   })
 
   it('registers the image tool from a directory whose config was just written', async () => {
@@ -1955,6 +1983,16 @@ describe('followXingmangAiSkillRoute', () => {
     await writeFile(file, elsewhere)
     expect(await followXingmangAiSkillRoute({ userHome, siteId: 'solov', baseUrl: directOrigin, ownedKeyIds: new Set([7]) })).toBe(0)
     expect(await readFile(file, 'utf8')).toBe(elsewhere)
+  })
+
+  it('keeps the app version when it moves or fills in the address', async () => {
+    const userHome = await temporaryHome()
+    const file = await writeSkillConfig(userHome, JSON.stringify({ baseUrl: XINGMANG_AI_DEFAULT_BASE_URL, group: '图片模型-中转/订阅', keyId: 7, clientVersion: '0.2.25' }))
+    expect(await followXingmangAiSkillRoute({ userHome, siteId: 'solov', baseUrl: directOrigin, ownedKeyIds: new Set([7]) })).toBe(1)
+    expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ baseUrl: directOrigin, clientVersion: '0.2.25' })
+    await writeFile(file, JSON.stringify({ group: '图片模型-中转/订阅', keyId: 7, clientVersion: '0.2.25' }))
+    expect(await followXingmangAiSkillRoute({ userHome, siteId: 'solov', baseUrl: directOrigin, ownedKeyIds: new Set([7]) })).toBe(1)
+    expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({ baseUrl: directOrigin, clientVersion: '0.2.25' })
   })
 })
 

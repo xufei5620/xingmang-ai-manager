@@ -260,6 +260,17 @@ function configuredModel(value) {
   return modelFamily(model) === 'openai' ? model : ''
 }
 
+// 发给图片服务的请求带上是哪个脚本、管理工具是哪一版（优化需求 E1）：以前 User-Agent 只是 node，服务端分不清请求是
+// 画图工具还是命令行脚本发的，客户说「画不出来」时也难确认他那边有没有发出过请求。版本号是管理工具登录同步时写进
+// config.json 的，只认数字版本号的写法；老版本写的配置里没有，就写 unknown。不带任何账号信息。与画图工具一致，测试钉住。
+const CLIENT_VERSION_PATTERN = /^\d{1,4}\.\d{1,4}\.\d{1,5}(?:-[0-9A-Za-z.]{1,32})?$/
+const USER_AGENT_PRODUCT = 'xingmang-image-skill'
+
+export function clientVersionOf(parsed) {
+  const version = parsed?.clientVersion
+  return typeof version === 'string' && CLIENT_VERSION_PATTERN.test(version) ? version : 'unknown'
+}
+
 async function readSkillConfig(skillRoot) {
   const filePath = path.join(skillRoot, 'config.json')
   let raw
@@ -291,7 +302,7 @@ async function readSkillConfig(skillRoot) {
   const fallbackModels = Array.isArray(parsed.fallbackModels)
     ? parsed.fallbackModels.map(configuredModel).filter(Boolean)
     : null
-  return { keys, baseUrl, model, fallbackModels }
+  return { keys, baseUrl, model, fallbackModels, clientVersion: clientVersionOf(parsed) }
 }
 
 /**
@@ -929,13 +940,13 @@ async function requestOpenAiStyle(origin, apiKey, fields, images, context, helpe
     ? await send(`${origin}/v1/images/edits`, {
       method: 'POST',
       redirect: 'manual',
-      headers: { Authorization: `Bearer ${apiKey}` },
+      headers: { Authorization: `Bearer ${apiKey}`, 'User-Agent': context.userAgent },
       body: multipart(fields, images),
     }, TIMEOUT_MESSAGE, helper)
     : await send(`${origin}/v1/images/generations`, {
       method: 'POST',
       redirect: 'manual',
-      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', 'User-Agent': context.userAgent },
       body: JSON.stringify(fields),
     }, TIMEOUT_MESSAGE)
   if (!result.ok) throw upstreamFailure(result, context)
@@ -947,7 +958,7 @@ async function requestGemini(origin, apiKey, model, body, context, helper = null
   const result = await send(`${origin}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST',
     redirect: 'manual',
-    headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
+    headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json', 'User-Agent': context.userAgent },
     body: JSON.stringify(body),
   }, TIMEOUT_MESSAGE, helper)
   if (!result.ok) throw upstreamFailure(result, context)
@@ -1011,7 +1022,7 @@ async function main() {
   if (limitProblem) fail(limitProblem)
 
   async function generateWithKey(model, apiKey) {
-    const context = { model, family }
+    const context = { model, family, userAgent: `${USER_AGENT_PRODUCT}/${config.clientVersion}` }
     if (family === 'gemini') return requestGemini(origin, apiKey, model, buildGeminiBody(options, size, images), context, helper)
     const fields = family === 'grok' ? buildGrokFields(options, model) : buildOpenAiFields(options, model, size)
     return requestOpenAiStyle(origin, apiKey, fields, images, context, helper)

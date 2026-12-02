@@ -2946,6 +2946,7 @@ if (!hasSingleInstanceLock) {
       xingmangAiSkill: {
         bundledRoot: bundledXingmangAiSkillRoot,
         userHome: os.homedir(),
+        clientVersion: app.getVersion(),
         // 画图脚本的启动入口用的 Node 和画图工具登记的是同一份找法。
         resolveScriptNode: async () => (await resolveImageNode())?.executable ?? null,
         syncImageMcp: async (input) => {
