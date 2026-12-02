@@ -89,6 +89,7 @@ export interface ImageUpscaleRequest {
   width?: number
   height?: number
   scale: ImageUpscaleScale
+  signal?: AbortSignal
 }
 
 export interface ImageUpscaleResult {
@@ -99,6 +100,10 @@ export interface ImageUpscaleResult {
 
 export interface ImageUpscaleService {
   upscale(request: ImageUpscaleRequest): Promise<ImageUpscaleResult>
+  /** 切账号或退出时立即终止正在运行与排队中的放大任务，不让切账号等满 30 秒超时。 */
+  cancelAll?(reason?: string): number
+  /** 等待所有已入队的放大任务落定。 */
+  whenIdle?(): Promise<void>
 }
 
 export function imageUpscaleWorkerPath(): string {
@@ -137,6 +142,13 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
   // One picture at a time: two at once would only split the same cores and
   // double the memory, and the second person-visible result would come no sooner.
   let queue: Promise<unknown> = Promise.resolve()
+  const activeControllers = new Set<AbortController>()
+  const pendingPromises = new Set<Promise<unknown>>()
+
+  function cancelError(signal: AbortSignal): Error {
+    if (signal.reason instanceof Error) return signal.reason
+    return new Error(typeof signal.reason === 'string' && signal.reason ? signal.reason : '已取消图片变清晰')
+  }
 
   async function readVerifiedModel(): Promise<Buffer> {
     let bytes: Buffer
@@ -154,15 +166,18 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
     return bytes
   }
 
-  function runWorker(job: ImageUpscaleJob): Promise<ImageUpscaleResult> {
+  function runWorker(job: ImageUpscaleJob, signal: AbortSignal): Promise<ImageUpscaleResult> {
+    if (signal.aborted) return Promise.reject(cancelError(signal))
     return new Promise((resolve, reject) => {
       let settled = false
       let timer: NodeJS.Timeout | undefined
       const worker = createWorker({ kind: 'xingmang-image-upscale', ortModuleDirectory: options.ortModuleDirectory, threads })
+      const onAbort = () => finish(() => reject(cancelError(signal)))
       const finish = (outcome: () => void) => {
         if (settled) return
         settled = true
         if (timer) clearTimeout(timer)
+        signal.removeEventListener('abort', onAbort)
         void worker.terminate().catch(() => undefined)
         outcome()
       }
@@ -170,6 +185,7 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
         if (timer) clearTimeout(timer)
         timer = setTimeout(() => finish(() => reject(failure(imageUpscaleMessages.failed, new Error('后台线程长时间没有进展')))), stallTimeoutMs)
       }
+      signal.addEventListener('abort', onAbort, { once: true })
       worker.on('message', (value: unknown) => {
         if (!isImageUpscaleWorkerMessage(value)) return
         const message = value
@@ -190,9 +206,11 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
     })
   }
 
-  async function run(request: ImageUpscaleRequest): Promise<ImageUpscaleResult> {
+  async function run(request: ImageUpscaleRequest, signal: AbortSignal): Promise<ImageUpscaleResult> {
+    if (signal.aborted) throw cancelError(signal)
     const startedAt = now()
     const model = await readVerifiedModel()
+    if (signal.aborted) throw cancelError(signal)
     let decoded: ImageUpscaleDecoded | null
     try {
       decoded = options.decode(request.bytes)
@@ -212,12 +230,18 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
         height: decoded.height,
         bgra: ownArrayBuffer(decoded.bgra),
         scale: request.scale,
-      })
+      }, signal)
       log('info', 'image-upscale.done', '图片已在本机变清晰', {
         width: decoded.width, height: decoded.height, scale: request.scale, threads, durationMs: now() - startedAt, bytes: result.png.byteLength,
       })
       return result
     } catch (error) {
+      if (signal.aborted) {
+        log('info', 'image-upscale.cancelled', '已取消图片本机变清晰', {
+          width: decoded.width, height: decoded.height, scale: request.scale, durationMs: now() - startedAt,
+        })
+        throw error
+      }
       log('error', 'image-upscale.failed', '图片本机变清晰失败', {
         width: decoded.width, height: decoded.height, scale: request.scale, threads, durationMs: now() - startedAt,
         reason: error instanceof Error && error.cause instanceof Error ? error.cause.message : String(error),
@@ -234,9 +258,33 @@ export function createImageUpscaleService(options: ImageUpscaleServiceOptions): 
         const inspected = inspectImageUpscalePlan(request.width, request.height, request.scale)
         if ('refusal' in inspected) return Promise.reject(failure(imageUpscaleRefusalMessage(inspected.refusal, request.width, request.height, request.scale)))
       }
-      const next = queue.then(() => run(request))
-      queue = next.catch(() => undefined)
-      return next
+      if (request.signal?.aborted) return Promise.reject(cancelError(request.signal))
+      const controller = new AbortController()
+      const onRequestAbort = () => controller.abort(request.signal?.reason)
+      request.signal?.addEventListener('abort', onRequestAbort, { once: true })
+      activeControllers.add(controller)
+      const next = queue.then(() => run(request, controller.signal))
+      const tracked = next.finally(() => {
+        activeControllers.delete(controller)
+        pendingPromises.delete(tracked)
+        request.signal?.removeEventListener('abort', onRequestAbort)
+      })
+      pendingPromises.add(tracked)
+      queue = tracked.catch(() => undefined)
+      return tracked
+    },
+    cancelAll(reason) {
+      const error = new Error(reason ?? '已取消图片变清晰')
+      let canceled = 0
+      for (const controller of activeControllers) {
+        if (controller.signal.aborted) continue
+        controller.abort(error)
+        canceled += 1
+      }
+      return canceled
+    },
+    async whenIdle() {
+      while (pendingPromises.size > 0) await Promise.allSettled([...pendingPromises])
     },
   }
 }

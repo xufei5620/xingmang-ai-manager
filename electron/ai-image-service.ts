@@ -9,7 +9,14 @@ import {
   BoundedOperationQueue,
   type BoundedOperationHandle,
 } from './bounded-operation-queue'
-import { AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE, AI_IMAGE_KEPT_UNSAVED_ERROR_CODE, describeAiAssetDownloadFailure, inspectAiImage, type AiAssetDownloadFailureDetail } from './ai-asset-store'
+import {
+  AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE,
+  AI_IMAGE_KEPT_UNSAVED_ERROR_CODE,
+  describeAiAssetDownloadFailure,
+  inspectAiImage,
+  type AiAssetDownloadFailureDetail,
+  type AiRemoteDownloadOptions,
+} from './ai-asset-store'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { readBoundedResponseBytes } from './bounded-response'
 import type { ChatCredentialCoordinator } from './chat-credential-coordinator'
@@ -53,7 +60,7 @@ export interface AiImageAssetWriter {
   /** 发请求前试写一次保存位置；写不进就在扣费之前停下（见 AiAssetStore.assertWritable）。 */
   assertWritable?(userId: number, projectId?: string): Promise<void>
   storeBase64(userId: number, value: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }): Promise<GeneratedAiAsset>
-  storeRemoteUrl(userId: number, url: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }): Promise<GeneratedAiAsset>
+  storeRemoteUrl(userId: number, url: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }, downloadOptions?: AiRemoteDownloadOptions): Promise<GeneratedAiAsset>
   readOwned(userId: number, assetId: string, projectId?: string): Promise<{ asset: GeneratedAiAsset; bytes: Buffer }>
   /** 给刚存好的图追加一个标签，客户自己加的不动。只有画布那份实现。 */
   addTag?(userId: number, assetIds: readonly string[], tag: string, projectId?: string): Promise<void>
@@ -137,6 +144,13 @@ interface HeldImageDownload {
   heldUntil: number
   /** 正在重新下载的那一次：连点两下共用它，不会同时下两遍。 */
   retrying?: Promise<GeneratedAiAsset[]>
+}
+
+interface ActiveRetryDownload {
+  userId: number
+  controller: AbortController
+  promise: Promise<GeneratedAiAsset[]>
+  cancelMessage?: string
 }
 
 type AiImageStoreMetadata = { revisedPrompt?: string; projectId?: string; prompt?: string }
@@ -373,6 +387,9 @@ export function createAiImageService(options: {
   // is the caller's own (the page's, or canvas-run:<attempt>), so the page
   // can ask for its picture again without ever seeing the signed link.
   const heldDownloads = new Map<string, HeldImageDownload>()
+  // 正在进行的「重新下载」：切账号、退出时通过 cancelUser / cancelAll / shutdown 立即中止，
+  // 并纳入 whenIdle，避免在途重试把账号切换卡到 30 秒超时。
+  const activeRetries = new Set<ActiveRetryDownload>()
   // Requests whose queued work is still running for a caller. It outlives
   // `active`, which a stop empties before the aborted work has wound down.
   const ownedWork = new Set<ActiveImageRequest>()
@@ -502,7 +519,9 @@ export function createAiImageService(options: {
           try {
             results.push(entry.b64Json
               ? await options.assets.storeBase64(credential.userId, entry.b64Json, storedMetadata)
-              : await options.assets.storeRemoteUrl(credential.userId, entry.url!, storedMetadata))
+              : options.finishDispatchedAfterStop
+                ? await options.assets.storeRemoteUrl(credential.userId, entry.url!, storedMetadata)
+                : await options.assets.storeRemoteUrl(credential.userId, entry.url!, storedMetadata, { signal }))
           } catch (error) {
             if (signal.aborted) throw signal.reason
             if (!entry.b64Json && isAssetDownloadError(error)) {
@@ -697,17 +716,37 @@ export function createAiImageService(options: {
       throw new Error(aiImageDownloadMessages.expired)
     }
     if (held.userId !== userId) throw new Error(aiImageDownloadMessages.accountChanged)
-    held.retrying ??= downloadHeld(held).finally(() => { held.retrying = undefined })
+    if (!held.retrying) {
+      const entry: ActiveRetryDownload = { userId: held.userId, controller: new AbortController(), promise: Promise.resolve([]) }
+      const promise = downloadHeld(held, entry).finally(() => {
+        activeRetries.delete(entry)
+        if (held.retrying === promise) held.retrying = undefined
+      })
+      entry.promise = promise
+      activeRetries.add(entry)
+      held.retrying = promise
+    }
     return held.retrying
   }
 
-  async function downloadHeld(held: HeldImageDownload): Promise<GeneratedAiAsset[]> {
+  async function downloadHeld(held: HeldImageDownload, retry: ActiveRetryDownload): Promise<GeneratedAiAsset[]> {
     while (held.entries.length > 0) {
+      if (retry.controller.signal.aborted) {
+        throw new Error(retry.cancelMessage ?? '已取消重新下载')
+      }
       const [entry] = held.entries
       try {
-        held.recovered.push(await options.assets.storeRemoteUrl(held.userId, entry.url, entry.metadata))
+        // 手动「重新下载」时出图那轮已做过 2/5/10/20s 重试，这里只试一次（retry: false），
+        // 失效链接（404/410）立即返回过期提示，不再让客户白等 37 秒；同时接入 AbortSignal 响应切账号取消。
+        held.recovered.push(await options.assets.storeRemoteUrl(held.userId, entry.url, entry.metadata, {
+          retry: false,
+          signal: retry.controller.signal,
+        }))
         held.entries.shift()
       } catch (error) {
+        if (retry.controller.signal.aborted) {
+          throw new Error(retry.cancelMessage ?? '已取消重新下载', { cause: error })
+        }
         if (isAssetDownloadError(error)) {
           const logEntry = buildImageDownloadFailureLog(error, held.requestId, null)
           try { if (logEntry) options.onRemoteDownloadFailed?.({ ...logEntry, manualRetry: true }) } catch { /* logging is best effort */ }
@@ -793,13 +832,25 @@ export function createAiImageService(options: {
     return canceled
   }
 
+  function cancelRetries(message: string, userId?: number): number {
+    let canceled = 0
+    for (const retry of activeRetries) {
+      if (userId !== undefined && retry.userId !== userId) continue
+      if (retry.controller.signal.aborted) continue
+      retry.cancelMessage = message
+      retry.controller.abort(new Error(message))
+      canceled += 1
+    }
+    return canceled
+  }
+
   function cancelUser(userId: number): number {
     let canceled = 0
     for (const operation of active.values()) {
       if (operation.userId !== userId) continue
       if (cancelOperation(operation, 'account', '账号已切换').canceled) canceled += 1
     }
-    return canceled
+    return canceled + cancelRetries('账号已切换，已取消重新下载', userId)
   }
 
   function cancelAll(): number {
@@ -807,12 +858,12 @@ export function createAiImageService(options: {
     for (const operation of active.values()) {
       if (cancelOperation(operation, 'application', '应用正在退出').canceled) canceled += 1
     }
-    return canceled
+    return canceled + cancelRetries('已取消重新下载')
   }
 
   function shutdown(): number {
     for (const operation of active.values()) operation.cancelReason = 'shutdown'
-    return queue.shutdown(new Error('操作队列已关闭'))
+    return queue.shutdown(new Error('操作队列已关闭')) + cancelRetries('已取消重新下载')
   }
 
   // A request finishing after a stop must not hold up an account switch: it
@@ -821,9 +872,18 @@ export function createAiImageService(options: {
     while (ownedWork.size > 0) await Promise.all([...ownedWork].map((operation) => operation.ownedWorkDone))
   }
 
+  async function whenRetriesIdle(): Promise<void> {
+    while (activeRetries.size > 0) await Promise.allSettled([...activeRetries].map((entry) => entry.promise))
+  }
+
   return {
     generate, edit, cancel, cancelSender, cancelUser, cancelAll, shutdown, retryDownload, hasHeldDownload,
-    whenIdle: () => options.finishDispatchedAfterStop ? whenOwnedWorkIdle() : queue.whenIdle(),
+    whenIdle: async () => {
+      await Promise.all([
+        options.finishDispatchedAfterStop ? whenOwnedWorkIdle() : queue.whenIdle(),
+        whenRetriesIdle(),
+      ])
+    },
     // 还有图没收完，含停止以后接着收的那几张（它们不在 active、ownedWork 里，只在队列里跑）：
     // 这时重启，已经扣了费的图就收不回来了（D10）。
     hasPendingWork: () => {

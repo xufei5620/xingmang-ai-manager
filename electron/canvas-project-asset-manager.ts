@@ -1,5 +1,5 @@
 import path from 'node:path'
-import type { AiAssetMetadata, AiAssetStore, AiOwnedAssetRead, AiStoredAsset } from './ai-asset-store'
+import type { AiAssetMetadata, AiAssetStore, AiOwnedAssetRead, AiRemoteDownloadOptions, AiStoredAsset } from './ai-asset-store'
 import type { AiAudioAssetStore, AiAudioOwnedAssetRead } from './ai-audio-asset-store'
 import type { AiAssetMetadataStore } from './ai-asset-metadata-store'
 import {
@@ -199,10 +199,10 @@ export class CanvasProjectAssetManager {
     return asset
   }
 
-  async storeRemoteUrl(userId: number, url: string, metadata?: CanvasProjectImageMetadata): Promise<AiStoredAsset> {
+  async storeRemoteUrl(userId: number, url: string, metadata?: CanvasProjectImageMetadata, downloadOptions?: AiRemoteDownloadOptions): Promise<AiStoredAsset> {
     const projectId = this.requiredMetadataProjectId(metadata)
     const context = await this.forProject(userId, projectId)
-    const asset = await context.images.storeRemoteUrl(userId, url, this.imageMetadata(metadata))
+    const asset = await context.images.storeRemoteUrl(userId, url, this.imageMetadata(metadata), downloadOptions)
     await this.markGenerated(context, userId, asset.assetId, metadata?.prompt)
     this.libraryFolderSnapshots.delete(`${userId}:${projectId}`)
     this.remember(userId, 'image', asset.assetId, projectId, context)

@@ -291,6 +291,7 @@ describe('main process quit cleanup', () => {
         'business.videoService.cancelAll()',
         'business.chatVideoService.cancelAll()',
         'business.canvasRuns.shutdown()',
+        "imageUpscale.cancelAll?.('应用正在退出')",
       ],
       'asset-protocol-and-windows': ["protocol.unhandle('xingmang-asset')", 'paymentWindow.destroy()', 'invoicePortalWindow.destroy()', 'canvasController.dispose()'],
       updater: ['updaterService.dispose()'],

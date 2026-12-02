@@ -337,6 +337,8 @@ export interface CanvasWindowController {
   setAccountUser(userId: number | null): void
   /** Resolves only after renderer confirmation and the native closed event. */
   requestClose(): Promise<boolean>
+  /** Cancels any pending close confirmation immediately so account switching does not wait 60s. */
+  cancelPendingClose(reason?: string): void
   /**
    * requestClose() for quitting the app: a canvas page that does not answer at
    * all is destroyed and counts as closed, so a hung canvas cannot hold the quit.
@@ -695,15 +697,20 @@ export function createCanvasWindowController(
   function registerCanvasHandler(
     channel: string,
     handler: (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown,
+    handlerOptions: { bypassAccountWork?: boolean } = {},
   ): void {
     handleChannels.push(channel)
     ipcMain.handle(channel, (event, ...args) => {
       assertTrustedCanvasSender(event)
       const operation = () => handler(event, ...args)
-      return options.accountWork ? options.accountWork.run(operation) : operation()
+      return options.accountWork && !handlerOptions.bypassAccountWork
+        ? options.accountWork.run(operation)
+        : operation()
     })
   }
 
+  // 关闭确认回执不读写任何账号数据，且外层 openProject / openProjectFile 本身已占用 accountWork；
+  // 若包进 accountWork，切账号 quiesce 期间会直接被 BUSY 拒绝导致死锁。仍经 assertTrustedCanvasSender 校验（I4）。
   registerCanvasHandler(canvasHostChannels.finishClose, (event, requestIdInput, allowed) => {
     const requestId = requiredCanvasString(requestIdInput, '画布关闭请求标识', 64)
     if (typeof allowed !== 'boolean') throw new Error('画布关闭回执格式错误')
@@ -716,7 +723,7 @@ export function createCanvasWindowController(
       return false
     }
     return true
-  })
+  }, { bypassAccountWork: true })
 
   registerCanvasHandler(canvasHostChannels.cancelCloseTasks, (event, requestIdInput) => {
     const requestId = requiredCanvasString(requestIdInput, '画布关闭请求标识', 64)
@@ -725,7 +732,7 @@ export function createCanvasWindowController(
     options.videoService.cancelSender(event.sender.id)
     options.canvasRuns.cancelOwner(event.sender.id)
     return true
-  })
+  }, { bypassAccountWork: true })
 
   registerCanvasHandler(canvasHostSaveFileChannel, async (event, suggestedNameInput, contentInput) => {
     const suggestedName = canvasSaveFileName(suggestedNameInput, '保存文件名', defaultCanvasProjectFileName)
@@ -2061,6 +2068,9 @@ export function createCanvasWindowController(
     },
     setAccountUser,
     requestClose,
+    cancelPendingClose(reason) {
+      if (pendingClose) finishPendingClose(false, reason ?? '星芒账号正在切换，已取消画布关闭确认')
+    },
     requestCloseForQuit,
     closeIfOpen() {
       void requestClose()

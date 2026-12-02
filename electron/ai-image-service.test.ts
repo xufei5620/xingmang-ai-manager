@@ -188,7 +188,7 @@ describe('AI image service', () => {
     const [url, init] = vi.mocked(fetchImpl).mock.calls[0]
     expect(String(url)).toBe('https://xm.solov.cc/v1/images/generations')
     expect(JSON.parse(String(init?.body))).toEqual({ model: 'doubao-seedream-4-0-250828', prompt: '海边', n: 1 })
-    expect(assets.storeRemoteUrl).toHaveBeenCalledWith(7, 'https://images.example/seedream.jpeg', { prompt: '海边' })
+    expect(assets.storeRemoteUrl).toHaveBeenCalledWith(7, 'https://images.example/seedream.jpeg', { prompt: '海边' }, expect.objectContaining({ signal: expect.any(AbortSignal) }))
     // These go out as plain generations only: an edit is refused before anything is sent.
     await expect(service.edit(4, {
       requestId: 'seedream-edit', group: '图片模型', model: 'doubao-seedream-4-0-250828', prompt: '改成夜景',
@@ -220,7 +220,7 @@ describe('AI image service', () => {
     expect(body).not.toHaveProperty('size')
     expect(body).not.toHaveProperty('response_format')
     expect(body.extra_fields).toEqual({ width: 1024, height: 1024 })
-    expect(assets.storeRemoteUrl).toHaveBeenCalledWith(7, 'https://images.example/result.jpg', { prompt: '一张图' })
+    expect(assets.storeRemoteUrl).toHaveBeenCalledWith(7, 'https://images.example/result.jpg', { prompt: '一张图' }, expect.objectContaining({ signal: expect.any(AbortSignal) }))
   })
 
   it('requests inline Grok output and accepts a data URL returned through the url field', async () => {
@@ -330,7 +330,12 @@ describe('AI image service', () => {
 
     expect(assetsBack).toEqual([expect.objectContaining({ assetId: 'asset-url' })])
     expect(fetchImpl).toHaveBeenCalledTimes(1)
-    expect(assets.storeRemoteUrl).toHaveBeenLastCalledWith(7, 'https://download.example/a.png?token=signed', { revisedPrompt: '改写', prompt: '一只猫' })
+    expect(assets.storeRemoteUrl).toHaveBeenLastCalledWith(
+      7,
+      'https://download.example/a.png?token=signed',
+      { revisedPrompt: '改写', prompt: '一只猫' },
+      expect.objectContaining({ retry: false, signal: expect.any(AbortSignal) }),
+    )
     expect(service.hasHeldDownload(7, 'chat-image-1')).toBe(false)
     await expect(service.retryDownload(7, 'chat-image-1')).rejects.toThrow(aiImageDownloadMessages.expired)
     expect(logged).toHaveLength(1)
@@ -430,6 +435,29 @@ describe('AI image service', () => {
     vi.mocked(assets.storeRemoteUrl).mockRejectedValueOnce(new Error('无法写入 output 目录'))
     await expect(service.generate(4, { requestId: 'r-write', group: '图片模型', model: 'gpt-image-2', prompt: '图' })).rejects.toThrow(/本地保存失败/)
     expect(service.hasHeldDownload(7, 'r-write')).toBe(false)
+  })
+
+  it('aborts an in-flight manual redownload on cancelAll and settles whenIdle without dropping the held link', async () => {
+    const fetchImpl = vi.fn(async () => response({ data: [{ url: 'https://download.example/a.png' }] })) as unknown as typeof fetch
+    const logged: AiImageDownloadFailureLog[] = []
+    const { service, assets } = setup(fetchImpl, { onRemoteDownloadFailed: (entry) => logged.push(entry) })
+    vi.mocked(assets.storeRemoteUrl).mockRejectedValueOnce(linkDownloadFailure())
+    await expect(service.generate(4, { requestId: 'r-cancel-retry', group: '图片模型', model: 'gpt-image-2', prompt: '图' })).rejects.toThrow(aiImageDownloadMessages.failed)
+
+    let seenOptions: { retry?: boolean; signal?: AbortSignal } | undefined
+    vi.mocked(assets.storeRemoteUrl).mockImplementationOnce((_userId, _url, _metadata, downloadOptions) => new Promise((_resolve, reject) => {
+      seenOptions = downloadOptions
+      downloadOptions?.signal?.addEventListener('abort', () => reject(downloadOptions.signal?.reason ?? new Error('aborted')), { once: true })
+    }))
+
+    const retrying = service.retryDownload(7, 'r-cancel-retry')
+    await vi.waitFor(() => expect(seenOptions?.signal).toBeInstanceOf(AbortSignal))
+    expect(seenOptions?.retry).toBe(false)
+    expect(service.cancelAll()).toBe(1)
+    await expect(retrying).rejects.toThrow('已取消重新下载')
+    await service.whenIdle()
+    expect(service.hasHeldDownload(7, 'r-cancel-retry')).toBe(true)
+    expect(logged).toHaveLength(1)
   })
 
   it('tells the person not to regenerate when the paid image was set aside (S-1)', async () => {

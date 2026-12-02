@@ -550,7 +550,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       assets: {
         assertWritable: (userId) => assetStore.assertWritable(userId),
         storeBase64: (userId, value, metadata) => assetStore.storeBase64(userId, value, metadata),
-        storeRemoteUrl: (userId, url, metadata) => assetStore.storeRemoteUrl(userId, url, metadata),
+        storeRemoteUrl: (userId, url, metadata, downloadOptions) => assetStore.storeRemoteUrl(userId, url, metadata, downloadOptions),
         readOwned: readHeldImage,
       },
     })
@@ -571,7 +571,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         prepareProject: (userId, projectId) => canvasProjectAssets.prepareProject(userId, projectId),
         assertWritable: (userId, projectId) => canvasProjectAssets.assertWritable(userId, projectId),
         storeBase64: (userId, value, metadata) => canvasProjectAssets.storeBase64(userId, value, metadata),
-        storeRemoteUrl: (userId, url, metadata) => canvasProjectAssets.storeRemoteUrl(userId, url, metadata),
+        storeRemoteUrl: (userId, url, metadata, downloadOptions) => canvasProjectAssets.storeRemoteUrl(userId, url, metadata, downloadOptions),
         readOwned: (userId, assetId, projectId) => canvasProjectAssets.readImageOwned(userId, assetId, projectId),
         addTag: (userId, assetIds, tag, projectId) => canvasProjectAssets.addImageTag(userId, assetIds, tag, projectId),
       },

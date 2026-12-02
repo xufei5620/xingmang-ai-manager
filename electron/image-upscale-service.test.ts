@@ -209,4 +209,21 @@ describe('image upscale service', () => {
     worker.emit('message', { type: 'done', png: png(), width: 8, height: 6 })
     await expect(pending).resolves.toMatchObject({ width: 8 })
   })
+
+  it('cancels the running worker and queued jobs on cancelAll and settles whenIdle immediately', async () => {
+    const { service, workers, log } = createService()
+    const first = service.upscale({ bytes: Buffer.from('one'), scale: 2 })
+    const second = service.upscale({ bytes: Buffer.from('two'), scale: 2 })
+    const worker = await nextWorker(workers)
+
+    expect(service.cancelAll?.('账号正在切换，已取消图片变清晰')).toBe(2)
+    await expect(first).rejects.toThrow('账号正在切换，已取消图片变清晰')
+    await expect(second).rejects.toThrow('账号正在切换，已取消图片变清晰')
+    await service.whenIdle?.()
+
+    expect(worker.terminated).toBe(1)
+    expect(workers).toHaveLength(1)
+    expect(log).toHaveBeenCalledWith('info', 'image-upscale.cancelled', '已取消图片本机变清晰', expect.objectContaining({ scale: 2 }))
+    expect(log).not.toHaveBeenCalledWith('error', 'image-upscale.failed', expect.anything(), expect.anything())
+  })
 })
