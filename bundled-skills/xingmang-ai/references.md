@@ -18,13 +18,15 @@
 
 | 模型 | 价格 | 接口 |
 |---|---|---|
-| `gpt-image-2.6-flare`、`gpt-image-2.5-flare`、`gpt-image-2` | 1K、2K ¥0.2，4K ¥0.3；low/medium/high 同价 | Images API |
+| `gpt-image-2.6-flare`、`gpt-image-2.5-flare`、`gpt-image-2` | 1K、2K $0.2，4K $0.3；low/medium/high 同价 | Images API |
 | `gpt-image-2.6-sunburst`、`gpt-image-2.5-sunburst` | 同上 | Images API |
-| `gpt-image-2.6`、`gpt-image-2.5`（不带后缀） | 同上 | Images API，只在图片模型分组有 |
-| `nano-banana-2`（= `gemini-3.1-flash-image`） | ¥0.2 | Gemini 原生接口 |
-| `nano-banana-pro` | ¥0.3，4K ¥0.4 | Gemini 原生接口（`gemini-3-pro-image` 这个名字站上还没有渠道） |
-| `grok-imagine-image` | ¥0.2 | Images API |
-| `grok-imagine-image-2.0`、`grok-imagine-image-quality` | ¥0.5 | Images API |
+| `gpt-image-2.6`、`gpt-image-2.5`（不带后缀） | 同上 | Images API。只在图片模型分组有，用 Codex Key 会被拒（503）；一般不要点名，用带 `-flare` 的 |
+| `nano-banana-2`（= `gemini-3.1-flash-image`） | $0.2 | Gemini 原生接口 |
+| `nano-banana-pro` | $0.3，4K $0.4 | Gemini 原生接口（`gemini-3-pro-image` 这个名字站上还没有渠道） |
+| `grok-imagine-image` | $0.2 | Images API |
+| `grok-imagine-image-2.0`、`grok-imagine-image-quality` | $0.5 | Images API |
+
+价格单位是美元（$），与管理工具里余额和用量记录的单位一致；实际扣费以用量记录为准。
 
 默认用 `config.json` 的 `model`（登录时按当前账号挑好的）；只有这个型号目前无法使用（404、`model_not_found`、无可用渠道）时才按 `fallbackModels` 依次换，其余报错直接返回；点名的 gpt-image 型号目前无法使用时同样改用这一串，点名 Nano Banana、Grok 的不换；都没有就 `gpt-image-2`。`gpt-image-1` 官方已下线，`gpt-image-1.5` 站上调不通，都不要用。
 

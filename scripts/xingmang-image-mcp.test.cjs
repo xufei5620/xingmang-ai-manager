@@ -3000,3 +3000,29 @@ test('nothing but a plain version ever reaches the request header with random in
     return version === 'unknown' || (version === clientVersion && /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?$/.test(version) && version.length <= 48)
   }), { numRuns: 2000 })
 })
+
+test('bundled image skill tells the AI to leave its own files alone, prices in dollars and how to describe an edit', async () => {
+  const skillRoot = path.resolve(scriptsRoot, '..')
+  const skill = await readFile(path.join(skillRoot, 'SKILL.md'), 'utf8')
+  const references = await readFile(path.join(skillRoot, 'references.md'), 'utf8')
+  // The AI is the reader. Told it may edit the skill, it edits a script to get past an error, and a folder that
+  // was changed is never refreshed again.
+  assert.doesNotMatch(skill, /你可以改这个技能/)
+  assert.match(skill, /不要修改本技能目录里的文件。/)
+  assert.match(skill.slice(skill.indexOf('无论哪种失败，都不要')), /修改本技能目录里的脚本或说明/)
+  // The app shows the balance and the usage records in dollars; the same number under another sign reads as
+  // another price.
+  for (const [file, text] of [['SKILL.md', skill], ['references.md', references]]) {
+    assert.doesNotMatch(text, /[¥￥]|人民币|\d\s*元/, file)
+    assert.match(text, /1K、2K \$0\.2，4K \$0\.3/, file)
+    assert.match(text, /价格单位是美元（\$）/, file)
+  }
+  const edit = skill.slice(skill.indexOf('### 改图怎么写描述'), skill.indexOf('## 第一步：用画图工具'))
+  for (const rule of ['只写要改的地方，并写明其余保持不变', '不要把原图从头描述一遍', '「第一张」「第二张」', '不填 `size`、`aspect`']) {
+    assert.ok(edit.includes(rule), rule)
+  }
+  // Defaults, not questions about what the customer never mentioned.
+  assert.match(skill, /不要追问尺寸、比例、画质、风格这类用户没有提到的选项/)
+  // The names without a suffix are refused for the Codex key: the reference no longer lists them as an ordinary choice.
+  assert.match(references, /`gpt-image-2\.6`、`gpt-image-2\.5`（不带后缀）.*一般不要点名/)
+})
