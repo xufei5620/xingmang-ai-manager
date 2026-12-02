@@ -1968,6 +1968,169 @@
 - 测试：纯函数用随机输入核分块拼接和 PNG 编码（自带一个独立的 PNG 解码器对照）；后台线程有真运行库加真模型的用例，服务用真模型字节核哈希；
   `stage-image-upscale-runtime.test.cjs` 在新进程里加载挑出来的那份运行库并真开模型（onnxruntime-common 的 `dist/cjs/package.json`
   少了，Node 会把那几个 CommonJS 文件当 ES 模块读，打包版第一次点就失败）；渲染层浏览器回归覆盖对话和作品库两个入口。
+- 插件页不再把 Claude Code 自带的插件列成客户装的。Claude Code 2.1.332 起 `plugin list --json` 把打包在 CLI 里的插件
+  （ID 都是「名字@builtin」）跟客户装的列在一起：2026-12-01 沙箱实测 2.1.332、2.1.333 各 3 个（agents-md、plugin-authoring、
+  privacy，随账号和功能开关还会多几个），2.1.331 及更早不列。#2227 改读 `plugin list --json` 以后它们就会出现在「已安装」里，
+  点「移除」CLI 只回英文的「not found in installed plugins」。`provider-extensions.ts` 的 `pluginItemsFromList` 现在跳过
+  Claude Code 的 `@builtin` 条目（`isClaudeBuiltinPluginId`），`mutationArgv` 兜底不替它们发装、卸、启停、更新命令。
+  「builtin」是 Claude Code 留给自带插件的市场名，加市场时叫这个名字会被拒，不会误伤客户自己的市场；别家 CLI 不受影响。
+  0.2.24 的插件页 Claude Code 那块因输出过多整块读不出来，客户没见过这几行，所以不写客户说明。
+- Codex 用当前账号走中转的 DeepSeek 时带上 DeepSeek 自己给的型号资料：以前在「换用别家模型」选
+  `deepseek-flash` / `deepseek-v4-pro`，Codex 名单里没有这个型号，报 `Model metadata ... not found`、
+  退回通用资料、不发 `apply_patch` 改文件工具，默认型号不在名单里我们也就不写 `xingmang-models.json`。
+  现在随包带 `bundled-catalog/deepseek-codex-models/models.json`（原样拷自 DeepSeek「接入 Codex」文档，
+  sha256 钉住，`bundledDeepSeekCodexModelCatalogSource`），由 `appendCodexModelCatalog` 接在官方名单后面
+  一起按账号挑；旧名字 `deepseek-v4-flash`、`deepseek-v4-flash-vision-exp` 借 `deepseek-flash` 那份。
+  读不成只是这次运行不带 DeepSeek。Codex 0.171.0、0.172.0 连本机假接口实测：两个型号都进名单、不再报找不到资料、
+  请求里带 `apply_patch`。要 xm 站在 Codex 密钥的分组里上架这两个型号才看得见（服务端，不归本仓）。
+- Codex 加第四个来源「DeepSeek 开放平台」：客户自带 DeepSeek 开放平台的密钥，费用由 DeepSeek 结算、不扣当前账号余额
+  （界面字 yoyo 12-01 回「DS正式文案确认」）。配置框第四张卡（四张卡两行两列）和首页来源菜单「手动填写密钥」下一项；
+  新通道 `config:check-deepseek-key` 只问 `https://api.deepseek.com/models`（10 秒超时、256 KB 上限、不跟重定向、
+  回来的地址要对得上，密钥只在 `Authorization` 头里），入参是密钥明文，照 I3 登记、成功不记日志；`config:save`
+  加 `source: 'deepseek'`，主进程写之前再验一次。照 DeepSeek「接入 Codex」文档接自定义连接（Responses），密钥写进
+  `auth.json`，来源快照多一份 `xingmang-config-deepseek.toml`、型号名单多一份 `xingmang-deepseek-models.json`
+  （开机、装完、打开前的本机检查同样会收回它）；离开 DeepSeek 时拿掉本软件写的 DeepSeek 表，换到 DeepSeek 时拿掉
+  切官方账号留下的同名表，免得旧对话把密钥发错地方。来源记成「手动填写」，登录、换账号、线路跟随、开机补设置这些
+  自动写入都跳过它。细节见 `docs/CODEX-ACCOUNT-CONFIG.md`。
+- 手机遥控接着电脑上已有的对话时，遥控规矩（不发密钥和密码、回复简洁、别出这个文件夹）在 GPT-6 系列型号上没有发给模型：
+  Codex 先用型号名单里的 `model_messages.collaboration_modes.default`，有就顶掉 `thread/settings/update` 写进
+  `collaborationMode` 的规矩，随包名单里 7 个 GPT-6 型号都带这段（2026-11-30 每周巡检查出，`gpt-5.5` 不受影响）。
+  现在接着的对话每一句 `turn/start` 另带试验字段 `additionalContext`（`xingmang_remote_rules`，`application` 这一种，
+  `codex-remote-service.ts` 的 `buildRemoteRulesContext`），Codex 作为 developer 消息发给模型、同一段只发一次，
+  电脑上接着聊也还在记录里，跟 2026-11-22 定的一样。沙箱里 Codex 0.169.0、0.171.0、0.172.0 用 `gpt-6.2-sol` 和
+  `gpt-5.5` 实测都送到。`collaborationMode` 的写入和核对照旧，只用来核这一版认不认试验字段；新开的对话不变。
+  巡检步骤改成两种型号各看一次假接口收到的请求（`docs/CLI-VERIFIED-VERSIONS.md`）。
+- 一键检测导出的报告里，「Codex 连接设置」那一项多一行「Codex 长连接」（details.responsesWebsocket）：
+  读当前 model_provider 那张星芒连接表上的 supports_websockets，连同当前型号算不算 GPT 一起说
+  （开 / 关 / 未设置，GPT 型号关着或没写时注明「每轮都会重新上传整段对话」）。只读不改、不影响检查结果，
+  不是星芒自己那张连接表时不出这一行。新函数 `codexRelayWebsocketsSetting` / `inspectCodexRelayWebsockets`
+  在 `electron/config-files.ts`，写法照 `inspectCodexDaemonAutoStart`。
+- 起因：服务端 12-01 统计，xm 的 Codex 请求约 21% 还在走普通请求（每轮全量上传），其中多数是直连线路上的
+  会话，客服需要一眼分清是开关卡在关 / 没写，还是线路或会话退回了普通请求。
+- 构建依赖审计在 main bc2ec2d 上变红：新出严重级公告 GHSA-ghv9-86vm-4v8m（cross-spawn 在 Windows 上经 cmd.exe 跑 `.bat` / `.cmd`
+  时参数能注入命令，范围 `>=7.0.0 <7.1.0` 和 `<6.0.7`）。树里只有一份 cross-spawn 7.0.6，cross-env、electron-builder 的 builder-util、
+  @electron/rebuild（经 @malept/cross-spawn-promise）都要 `^7.0.x`，所以 `npm update cross-spawn` 只改锁文件三行到 7.1.2，
+  不加 overrides、不动审计规则和放行表。它只在开发依赖里，安装包里没有（`audit:production` 本来就是 0 条）。
+  选 7.1.2 不选首个修复版 7.1.0：7.1.1 补上了命令名带引号或空格时仍会落到批处理的缺口；7.1.2 修了 7.1.0 起把 PATH 里找到的
+  批处理按带引号的名字去跑、`%~dp0` 变成当前目录的回归，npm 在 `node_modules/.bin` 里生成的 `.cmd` 正是靠 `%~dp0` 找脚本，
+  停在 7.1.0 / 7.1.1 会让 Windows 上 `cross-env … vite build` 这类脚本找不到文件。7.0.6 到 7.1.2 的包内差异逐行看过，
+  只动 `lib/parse.js`、`lib/util/escape.js`、`lib/util/readShebang.js`、`lib/util/resolveCommand.js`，没有安装脚本、没有新依赖，
+  发布者仍是原维护者。
+- 画图技能：没有清单的旧版文件夹也能升级、收掉（「星芒画图 skill 优化需求」A3）。以前认「这个文件还是我们装的原样」，
+  没有清单时只认 0.1.28 那一版，别的版本都被当成客户改过：文件升不上来（说明里还写着早就删掉的分组名），留在
+  `~/.codex/skills` 的旧名文件夹也收不掉，Codex 里新旧两个画图技能并排。新加 `electron/xingmang-ai-skill-history.ts`：
+  09-02 的 0.1.28 到 11-27 合进 main 的每一版文件的摘要（SKILL.md 12 版、references.md 8 版、generate.mjs 9 版、
+  mcp-server.mjs 12 版、image-preview.mjs 1 版），换行只差 CRLF、装在旧名文件夹里 name 一行写旧名的也算原样。
+  真被客户改过的照旧不动，`syncXingmangAiSkill` 的结果新加 `staleCopies` 报出来，同步时写进运行日志
+  （`xingmang-ai-skill.stale`）。另加 `updateStaleXingmangAiSkillCopies`（客户点「更新」才做：改过的文件换成这一版、
+  原来的另存成 `.bak`；并排的旧名文件夹把 SKILL.md 改存成 `SKILL.md.bak`、拿掉我们写的 config.json，别的不动），
+  首页的提示和按钮等界面文字确认后再接。用例拿 9 月三版的真文件（`electron/test-fixtures/xingmang-ai-skill-history/`）。
+- 画图技能：一键检测导出的报告里写明画图工具在每家工具里登记上没有、没登记是为什么（「星芒画图 skill 优化需求」A4）。
+  「〈工具〉连接设置」三行的详情多一个 `imageTool`（已登记 / 已登记但被关闭 / 未登记及原因，查得出时写明是文件被设成
+  只读还是文件夹归管理员），只进报告、不上屏，检查结果不变。补了需求验收的用例：Codex 的 `config.toml` 设成只读时登记
+  报错、原文件不动、首页提示照出，恢复后再同步登记上。界面文字没有改动。
+- 画图技能的脚本在 Codex 里走得通（「星芒画图 skill 优化需求」B1）：`SKILL.md` 写明 Codex 里跑脚本的固定写法
+  （`exec_command` 带 `sandbox_permissions: "require_escalated"`、`justification`、`prefix_rule`，第一次就申请、只为这一个脚本申请）
+  和命令超时设到 300 秒以上。登录同步时在每个写好配置的技能文件夹里现写启动入口（`xingmang-ai-skill.ts` 的 `writeSkillLauncher`，
+  同步选项 `resolveScriptNode`）：macOS、Linux 是 `scripts/run`，先用终端里的 `node`、没有就用同步时找到的那一份（电脑上装的，或 Codex 桌面端自带的），
+  参数用 `exec … "$@"` 原样交给脚本；Windows 不写 `run.cmd`（批处理会把描述里的引号和 `&` 当命令再解析一遍），只写一行 Node 完整路径的
+  `scripts\node-path.txt`，说明让 AI 在找不到 `node` 时用它代替。两个文件算我们自己的，收旧文件夹时一起删。
+- 画图技能：改图的参考图上传前按上游的三道限制先查，上传太慢就中断（「星芒画图 skill 优化需求」B2 里不解码图片的那一半）。
+  画图工具和技能脚本共用新加的 `scripts/reference-images.mjs`：单张 6000 万像素、合计 45MB 在发请求之前查，过不了不发请求、
+  写明超了哪一道多少；单张 20MB 仍在读文件的地方查，提示改成写明多大、超了多少、未产生扣费；请求头发出去 60 秒请求体
+  还没发完就中断，回「参考图上传太慢，已中断」。新文件已加进 `XINGMANG_AI_BUNDLED_FILES`，读不到时照旧上传。
+  这个改动本身不缩小参考图（自己写的解码器不够稳，没有采用）；自动缩小是后面单独的一条，见 `image-skill-b2-reference-shrink.md`。
+  合计超过 45MB 的以前能传上去（由订阅账号慢慢出、尺寸不对），现在上传前就拦下。细节见 `docs/NATIVE-IMAGE-MCP.md`。
+- 画图技能里自己写的宽高本机先查（「星芒画图 skill 优化需求」B3）：gpt-image-2 系列的 `宽x高` 须都是 16 的倍数、单边在 256 到 4096 之间，
+  和管理工具里画图用的是同一条（`GPT_IMAGE_2_POLICY`）；不符合的画图工具和脚本都不发请求，直接给出能用的最近尺寸
+  （`nearestUsableSize` / `customSizeProblem`，两个脚本各一份、测试钉住一致）。以前只查 16 的倍数，3504x4960 要连同参考图传完才被上游拒，
+  换型号又传一遍；说明里写的上限（长边 3840、总像素 829 万）改成实测的单边 4096。档位换算和价格档位没动。
+  脚本 stderr 最后一行写明实际宽高（「已用 <模型> 出图，<宽>x<高>」）。结果里的价格没加：服务器的计价规则还没定，本机算出来的会和用量记录对不上。
+- 画图技能：等待的这一分钟有交代，点了停止请求真的停（「星芒画图 skill 优化需求」B4）。画图工具 `mcp-server.mjs` 以前把
+  `notifications/` 开头的消息一律丢掉：客户点了停止，请求照样跑完、照样扣费。现在收到 `notifications/cancelled` 按
+  `requestId` 把那次调用正在等的请求断开，不换 Key、不换型号，也不再回这次调用的结果（MCP 的约定）；取消到的时候回包
+  已经收下的照常存文件、回结果。调用带了 `_meta.progressToken` 的，每 10 秒发一条 `notifications/progress`
+  （「已等待 20 秒」），调用结束就停。几次调用同时画本来就行，补了用例钉住。`SKILL.md` 和工具说明写明：调用前先告诉客户
+  「正在生成，大约需要 1 分钟」，客户要多张时同时发起多次调用（脚本是同时运行多条命令、各用各的 `--out`）。
+- 画图技能的脚本 `generate.mjs` 先确认能保存再画（「星芒画图 skill 优化需求」C2）：发请求之前把 `--out` 所在的文件夹建好，
+  并用独占方式新建一个空文件确认写得进去（`ensureOutputWritable`），写不进去或 `--out` 是个文件夹时直接报错、不发请求；
+  以前画完才写文件、也不建文件夹，位置不存在或在沙箱可写范围之外时图画了、钱扣了、文件没有。画完以后原定位置才写不进去的，
+  改存到系统临时目录并在 stdout 打出实际路径（`saveImage`），两处都失败时明说已扣费、不要立即重新生成。
+  `SKILL.md` 的脚本一节补一句怎么处理，`docs/NATIVE-IMAGE-MCP.md` 记了做法。
+- 画图技能：图片服务只回图片链接时也能出图（「星芒画图 skill 优化需求」C3）。以前画图工具只认回包里的 `b64_json`，只有
+  `url` 就报「没有返回有效图片」，钱扣了图没有；脚本会下载，但只试一次、跟着重定向走。新加 `scripts/image-download.mjs`
+  （两个脚本回包里只有链接时才读），照画布 #2201 的做法：取不到隔 2、5、10、20 秒再试，整个过程不超过 60 秒；只取公开的
+  https 域名地址（带账号密码的、写成 IP 的、localhost 的不取），重定向自己跟、每一跳同样查、最多 3 跳；最多 32MB，按文件头
+  认 PNG、JPEG、WebP；账号的 Key 不发给链接。最后取不回来说「图片已生成，但下载失败。本次可能已扣费，请先在管理工具的
+  用量记录中确认，请勿立即重新生成。」不换 Key、不换型号、不重画；画图工具把原因和域名写进 stderr，脚本不打。
+  `XINGMANG_AI_BUNDLED_FILES` 加上这个文件，升级时补进老的技能文件夹。
+- 画图技能：图片服务报错时不再把原话交给 AI，超时提示改对（「星芒画图 skill 优化需求」D4）。以前客户看到过
+  `No available compatible accounts`，也看到过上游写给 AI 的整段英文；超时那句叫客户「把画质调低再试」，可各档画质
+  耗时相近，而且这时图可能已经画好并扣费。`mcp-server.mjs` 和 `generate.mjs` 新加同一份 `describeUpstreamFailure`
+  （测试钉住一致）：型号用不了说「〈型号〉目前无法使用」，换过别的也不行时写明原来要用的和换过的；内容审核不通过
+  保留中文原话、补一句「可修改描述后重试」，只发一个请求（不换 Key）；别的中文原话照留、去掉末尾的请求编号；没有中文
+  的按类别换成固定的一句。换过说法的，画图工具把原话写进 stderr（宿主的日志），脚本不打。Nano Banana 的结束原因
+  代号（`SAFETY`、`OTHER`）不再交给客户。超时改成「已等待 5 分钟仍未完成。本次可能已扣费，请先在管理工具的用量记录
+  中确认，再决定是否重新生成。」`generate.mjs` 里三句带「上游」的报错改成跟画图工具同一个说法。`SKILL.md` 的
+  「失败时」补两条（超时不自动重画、审核不通过不改写描述去绕过），`references.md` 的「超时」同步。
+- 画图技能：发给图片服务的请求带上是哪个脚本、管理工具是哪一版（「星芒画图 skill 优化需求」E1）。以前 `User-Agent` 只是
+  `node`，服务端分不清请求是画图工具还是命令行脚本发的。现在画图工具带 `xingmang-image-mcp/<版本>`，脚本带
+  `xingmang-image-skill/<版本>`；版本号是管理工具登录同步时写进技能 `config.json` 的 `clientVersion`，只认数字版本号的
+  写法，没有或不对就是 `unknown`，不带任何账号信息，按图片链接取图的那一次不带。画图工具自报的 `serverInfo.version`
+  也从写死的 `1.4.0` 改成跟管理工具的版本走。
+- 画图技能：说明里几句 AI 读了会做错事的话改掉（「星芒画图 skill 优化需求」E2）。「你可以改这个技能的说明和脚本」改成
+  「不要修改本技能目录里的文件」：AI 为了绕过报错改过文件以后，这位客户的技能就不再跟着更新。价格单位从 ¥ 改成 $
+  （数字没变，和管理工具里余额、用量记录的单位一致）。加一小节「改图怎么写描述」。`references.md` 里不带后缀的型号
+  补一句「一般不要点名，用带 `-flare` 的」。脚本没动。
+- 构建依赖审计在 main 上变红（北京 12-02 04:07 起）：minimatch 新出三条公告 GHSA-cf2h-pxjq-68xw（高，`>=11.0.0 <=11.0.6`，
+  11.0.0 引入的长通配符编译时间平方增长）、GHSA-c859-jr93-m5j4（中，`>=7.4.0 <=11.0.7`，`minimatch.escape()` 转义不全）、
+  GHSA-hqmv-qgp3-jx75（中，`>=11.0.3 <=11.0.7`，全局缓存留住大展开吃内存），都打在 `package.json` overrides 钉的 11.0.5 上
+  （app-builder-lib 和 @electron/universal 用，只在打包时跑）。两条 overrides 从 11.0.5 抬到 11.0.9，不动审计规则和放行表。
+  锁文件里两份嵌套的 11.0.5 合成一份提到顶层的 11.0.9；glob 7、@electron/asar、dir-compare 用的 3.1.5 和 filelist 用的 5.1.9
+  不在任何一条公告范围里，照旧。选 11.0.9 不选首个修复版 11.0.8：11.0.9 另修了 `*(...)` / `!(...)` 里带 `{1..100}` 范围时
+  匹配结果不对；11.0.10 是公告出来前一天才发的，只多了选项对象 `__proto__` 键的加固，先不追。11.0.9 由 isaacs/minimatch 的
+  发布工作流按 tag v11.0.9 发出（npm 可信发布，带出处证明），npm 源签名单核过。
+- 画图技能：客户改过技能文件、自动更新不动它们时，首页给一句带「更新」的提示（「星芒画图 skill 优化需求」A3 的界面那一半，
+  yoyo 12-02 回「这些都按照建议」）。`account:sync-managed-cli-keys` 的结果新加 `imageSkillStale`：32 位十六进制的一串字
+  （`xingmangAiSkillStaleFingerprint`，这一版随包的文件加上哪几个文件夹的哪几个文件对不上），不带路径、文件名和客户写的内容；
+  首页凭它在提示区出一句（`features/tools/image-skill-stale.ts`），右边「更新」和「×」。点「×」把这串字记进 localStorage，
+  同一串不再出；下一版技能文件有更新、或者他又改了别的文件，这串字变了才再提示一次。**新加一条主窗口通道
+  `account:update-image-skill`，不带参数**：换哪几份、换成什么都由主进程照随包的文件定（`updateStaleXingmangAiSkillCopies`，
+  #2247 已经在 main 上），界面给不了路径也给不了内容；算账号工作（同一个文件夹里放着当前账号的画图密钥）。结果只有
+  `updated` 和 `busy` 两项：没换成的原话带着本机路径，只进运行日志（`xingmang-ai-skill.update`），界面按「是不是文件被占着」
+  挑固定的两句之一。
+- 画图技能：画图工具这一次才登记进某个工具时，首页说一句要重新打开它（「星芒画图 skill 优化需求」A4 的界面那一半，
+  yoyo 12-02 回「这些都按照建议」）。客户以前不知道登记上以后要重新打开 Codex 才看得到。`syncXingmangImageMcpConfigs` 的结果
+  新加 `registered`：只列这一次才写进条目的那几家，改之前先看原来有没有这一条；只是跟着换了位置的、只补了 Claude Code
+  调用许可的不算。经 `syncImageMcp`（返回值可以带 `registered`，只回数组的照旧）→ `syncXingmangAiSkill` 的
+  `imageMcpRegistered`（第一次和自动再试的那一次合在一起）→ `account:sync-managed-cli-keys` 结果的 `imageToolInstalled`
+  （只有工具名）。首页提示区出一句「画图工具已安装至 Codex。重新打开 Codex 后，输入「画一张图」即可使用。」，右边「×」；
+  记在 sessionStorage（`features/tools/image-tool-installed.ts`），后面几轮同步不会把它顶掉，点「×」或关掉星芒就没有了。
+  没有新加通道，各家配置文件里写的内容一个字没变。
+- 画图技能：改图的参考图上传前先缩小（「星芒画图 skill 优化需求」B2 的另一半，yoyo 12-02 回「这些都按照建议」，做法选的是
+  决策卡上的「带现成的开源解码库」）。最长边超过 2048 的等比缩到 2048（输出 4K 时 4096），超过约 4MB 的不透明图转成 JPEG，
+  透明底的保持 PNG，结果里说一句「参考图已缩小后上传。」；照 Exif 方向把像素摆正，色彩配置原样带过去；缩不了的照旧按上游的
+  三道限制先查。读进来的原图上限从 20MB 放宽到 64MB（上传的上限仍是 20MB）。
+  **随技能带了一份第三方代码**：`scripts/jpeg-js-decoder.cjs` 是 npm 包 jpeg-js 0.4.4 的解码器，原样没改，许可
+  `scripts/jpeg-js-LICENSE.txt` 一起带；两份的 SHA-256 钉在 `scripts/xingmang-image-mcp.test.cjs` 里。PNG 用 Node 自带的
+  zlib 加 `image-preview.mjs` 新加的流式 `readPngRows`，没有带第二个库。
+  **缩小单开一个 Node 进程跑**（新文件 `scripts/reference-shrink.mjs`，`process.execPath` 加参数数组，图走标准输入输出）：
+  库解大图要几百 MB 内存，放在画图工具自己的进程里用完收不回去；单开的进程 30 秒没交结果就停掉，环境变量里去掉
+  `XINGMANG_IMAGE_*` 和 `NODE_OPTIONS`。库的内存预算是它的默认值 512MB：约 3700 万像素以上的照片不缩小，照旧原样上传或提示
+  客户自己缩小。三个新文件已加进 `XINGMANG_AI_BUNDLED_FILES`；只缺它们时参考图不缩小，上传前的检查照旧。细节和待真机确认的点见
+  `docs/NATIVE-IMAGE-MCP.md`「参考图上传前先缩小」「随技能带的第三方代码」。
+- 构建依赖审计在 main 上变红（北京 12-02 11:36 起）：tar 新出一批公告（GHSA-3wwj-8j6r-q339、GHSA-4pf9-5fpx-xmr6、GHSA-7c32-79xj-j3jp、
+  GHSA-ffhw-4r4q-5cwv、GHSA-gvrf-jx37-rjv5、GHSA-hqgx-p3r3-2cfg、GHSA-jmj2-9c5q-vw73、GHSA-mhqm-9wj8-w7r4、GHSA-mpg7-vg3p-wc3m、
+  GHSA-p96f-8xj2-g85p、GHSA-ph3c-p786-j4rp、GHSA-qv2w-fc3h-pm27、GHSA-rgjp-p5j7-w36x、GHSA-wpwg-r92p-fjjh 等，多数是解包时符号链接
+  逃出目标目录、PAX 头解析不一致），范围大多是 `<8.0.0`，GHSA-7c32 到 `<8.0.2`：tar 7.x 没有一版干净。树里只有一份 7.5.21，
+  app-builder-lib（`^7.5.7`）和 node-gyp（`^7.5.4`，经 @electron/rebuild）用，只在打包时；它们的最新版仍要 7.x。`package.json`
+  的 overrides 加 `"tar": "8.0.4"`，锁文件少了 tar 7 带的 minipass、minizlib、@isaacs/fs-minipass、chownr、yallist 5（tar 8 没有依赖），
+  不动审计规则和放行表。tar 8 要 Node 22，CI 和容器都是 22。选 8.0.4：8.0.5 是公告出来前几个钟头才发的，只多了几条解析加固。
+  tar 8 是新接口，打包器用得到的两处（electronGet 的 `extract({ file, cwd, strip })`、archive 目标的 `create({ file, … }, [目录])`）
+  新旧两版跑出来一样；Linux、Windows 打包时对 tar 的调用记下来是 0 次，目录包前后逐文件一致，只差包里 `package.json` 多一行 overrides。
+  node-gyp 下载 Node 头文件那段把 `tar.extract()` 当流接，在 tar 8 下会解出空目录：现在生产依赖没有原生模块、走不到，
+  哪天要加原生模块先看 `docs/BUILD-DOWNLOAD-COMPAT.md` 里这一段。8.0.4 由 isaacs/node-tar 的发布工作流按 tag v8.0.4 可信发布，带出处证明，
+  npm 源签名单核过。
 
 ## 0.2.24 - 2026-11-18
 
