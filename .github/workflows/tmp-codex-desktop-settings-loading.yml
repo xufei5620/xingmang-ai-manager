@@ -13,6 +13,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Download official Windows package
         run: |
           set -eu
@@ -27,16 +31,7 @@ jobs:
           grep -rho '"version": *"[^"]*"' out/package.json || true
           du -sh out/webview out/.vite 2>/dev/null || true
 
-      - name: Pack renderer and main-process scripts
+      - name: Analyze settings pages
         run: |
           set -eu
-          cd /tmp/probe
-          mkdir -p pack
-          (cd out && find webview .vite -type f \( -name '*.js' -o -name '*.codex-gzip' -o -name '*.json' \) -print0 | tar --null -czf ../pack/codex-desktop-js.tgz --files-from=-)
-          ls -l pack
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: codex-desktop-js
-          path: /tmp/probe/pack/codex-desktop-js.tgz
-          retention-days: 1
+          python3 -I "$GITHUB_WORKSPACE/.github/probe-tmp/analyze.py" /tmp/probe/out | head -c 400000
