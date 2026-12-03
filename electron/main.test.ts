@@ -2,7 +2,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
+import { appReleaseDownloadUrl, appReleaseDownloadUrlFor } from './app-download-page'
 import { directCallPositions, enclosingFunction, innerFunction, mainWiringFiles, moduleFunction, parseWiringFile, readMainWiringSource, startupCallback } from './bootstrap/main-source.test-support'
+import { claudeDesktopOfflinePackagesUrl, claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'
 import { feishuDeveloperConsoleUrl } from './codex-remote-channel'
 import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
 import { ipcEventChannels } from './ipc-contract'
@@ -572,10 +574,29 @@ describe('main process external links', () => {
     // 外链白名单是全等匹配（I12）：漏了这一条，错误框里的「下载离线安装包」点了只会报不允许打开（D64）。
     const { source } = mainSource()
     const entries = nonSiteAllowlistEntries(source)
-    expect(entries).toContain('claudeDesktopOfflinePackagesUrl')
+    // 历史站那套包换成历史站教程页的同一节：每套包只放行自己那一条，仍是全等匹配。
+    expect(entries).toContain('claudeDesktopOfflinePackagesUrlFor(packageSite)')
     // 「前往 Claude 官网」打开的 claude.com/download 经它收进来。
     expect(entries).toContain('...Object.values(externalClientOfficialDownloadUrls)')
-    expect(source.getText()).toContain("import { claudeDesktopOfflinePackagesUrl } from './claude-desktop-install-failure'")
+    expect(source.getText()).toContain("import { claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'")
+  })
+
+  it('lets each package site through only its own download page and offline packages page', () => {
+    const { source } = mainSource()
+    const entries = nonSiteAllowlistEntries(source)
+    expect(entries).toContain('appReleaseDownloadUrlFor(packageSite)')
+    expect(source.getText()).toContain("import { appReleaseDownloadUrlFor } from './app-download-page'")
+    // The site comes from the integrity-protected package.json marker only; a missing or unknown value means the 星芒站 package.
+    expect(source.getText()).toContain('const packageSite = resolvePackageSite(applicationPackage.xingmangPackageSite)')
+    expect(appReleaseDownloadUrlFor('xm')).toBe(appReleaseDownloadUrl)
+    expect(appReleaseDownloadUrlFor(undefined)).toBe(appReleaseDownloadUrl)
+    expect(appReleaseDownloadUrlFor('api')).toBe('https://docs-sub.solov.cc/guide/manager#download-installers')
+    expect(claudeDesktopOfflinePackagesUrlFor('xm')).toBe(claudeDesktopOfflinePackagesUrl)
+    expect(claudeDesktopOfflinePackagesUrlFor(undefined)).toBe(claudeDesktopOfflinePackagesUrl)
+    expect(claudeDesktopOfflinePackagesUrlFor('api')).toBe('https://docs-sub.solov.cc/guide/manager#offline-packages')
+    // A 星芒站 package must not let the history site's page through, and the other way round.
+    expect(isAllowedExternalUrl(appReleaseDownloadUrlFor('api'), [appReleaseDownloadUrlFor('xm'), claudeDesktopOfflinePackagesUrlFor('xm')])).toBe(false)
+    expect(isAllowedExternalUrl(appReleaseDownloadUrlFor('xm'), [appReleaseDownloadUrlFor('api'), claudeDesktopOfflinePackagesUrlFor('api')])).toBe(false)
   })
 
   // YF-4：yoyo 2026-11-11 亲手打字「飞书网址加」，白名单只多这一个网址；飞书别的页面、带参数的照样拦下。
