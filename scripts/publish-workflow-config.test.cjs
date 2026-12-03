@@ -81,18 +81,26 @@ test('the manifests are published last, after the installers are proven download
 
 test('every platform gets its published feed re-verified end to end', () => {
   // 只复核 Windows 那一半的话，一次传坏的 latest-mac.yml 要等客户点更新才暴露。
+  // 0.2.26 起 Windows、macOS 两个站各一份，各复核各的目录；Linux 只有星芒站那套。
   const feeds = publishJob.steps.filter((step) => /update:verify-feed/.test(String(step.run || '')))
   assert.deepEqual(
     feeds.map((step) => String(step.run).trim()),
     [
-      'npm run update:verify-feed -- --platform=windows',
-      'npm run update:verify-feed -- --platform=macos',
-      'npm run update:verify-feed -- --platform=linux',
+      'npm run update:verify-feed -- --platform=windows --site=xm',
+      'npm run update:verify-feed -- --platform=windows --site=api',
+      'npm run update:verify-feed -- --platform=macos --site=xm',
+      'npm run update:verify-feed -- --platform=macos --site=api',
+      'npm run update:verify-feed -- --platform=linux --site=xm',
     ],
   )
+  // 历史站那份跟着同一个出包结果走：出了包就两个站都查。
+  assert.equal(feeds[0].if, "${{ needs.windows-build.result == 'success' }}")
+  assert.equal(feeds[1].if, feeds[0].if)
+  assert.equal(feeds[2].if, "${{ needs.macos-build.result == 'success' }}")
+  assert.equal(feeds[3].if, feeds[2].if)
   // Linux 只在开关打开、这次真的发了 Linux 时复核；关着时线上没有 Linux 清单，复核
   // 必然 404。
-  assert.equal(feeds[2].if, "${{ vars.XINGMANG_PUBLISH_LINUX == 'true' && needs.linux-build.result == 'success' }}")
+  assert.equal(feeds[4].if, "${{ vars.XINGMANG_PUBLISH_LINUX == 'true' && needs.linux-build.result == 'success' }}")
 })
 
 test('uploading is gated on the release environment, which is where the owner approves', () => {
@@ -197,21 +205,38 @@ test('provenance is attested for exactly what an approved publish shipped, by a 
     if (step.uses) assert.match(step.uses, /^actions\/(?:download-artifact|attest)@[0-9a-f]{40}$/, step.uses)
     for (const line of commandLines(step.run)) assert.doesNotMatch(line, /^\s*(?:npm|npx|yarn|pnpm|corepack|node)\b/, line)
   }
-  // 下哪几个平台的产物和 cos-sync 一字不差，也就和 publish 实际发的一致：Linux 照 publish 当时
-  // 实际下没下，不看开关。
+  // 星芒站那套下哪几个平台的产物和 cos-sync 一字不差，也就和 publish 实际发的一致：Linux 照 publish
+  // 当时实际下没下，不看开关。历史站那套（0.2.26 起）和 publish 下的那两份一字不差，排在后面。
   const downloads = (job) => job.steps.filter((step) => /actions\/download-artifact@/.test(String(step.uses || '')))
-  assert.deepEqual(downloads(attestJob), downloads(cosJob))
+  const publishHistory = downloads(publishJob).filter((step) => step.with.path === 'release-artifacts-api')
+  assert.equal(publishHistory.length, 2)
+  assert.deepEqual(downloads(attestJob), [...downloads(cosJob), ...publishHistory])
   assert.doesNotMatch(YAML.stringify(attestJob), /XINGMANG_PUBLISH_LINUX/)
-  // 签的是 publish 上传、逐字节复核过的那组安装包（blockmap 只是增量下载的索引，不签）。
-  const attest = attestJob.steps.find((step) => /^actions\/attest@/.test(String(step.uses || '')))
-  assert.ok(attestJob.steps.indexOf(attest) > Math.max(...downloads(attestJob).map((step) => attestJob.steps.indexOf(step))))
-  const subjects = String(attest.with['subject-path']).trim().split('\n').map((line) => line.trim())
+  // 签的是 publish 上传、逐字节复核过的那组安装包（blockmap 只是增量下载的索引，不签）。两套包的文件
+  // 同名，分两份证明签。
+  const attests = attestJob.steps.filter((step) => /^actions\/attest@/.test(String(step.uses || '')))
+  assert.equal(attests.length, 2)
+  for (const attest of attests) {
+    assert.ok(attestJob.steps.indexOf(attest) > Math.max(...downloads(attestJob).map((step) => attestJob.steps.indexOf(step))))
+  }
+  const subjectsOf = (step) => String(step.with['subject-path']).trim().split('\n').map((line) => line.trim())
   const upload = publishJob.steps.find((step) => /Upload the installers and their blockmaps/.test(step.name || ''))
   const uploaded = /for file in ([^;]+); do/.exec(upload.run)[1].trim().split(/\s+/)
-  assert.deepEqual(subjects, uploaded.filter((pattern) => !pattern.endsWith('.blockmap')))
+    .filter((pattern) => !pattern.endsWith('.blockmap'))
+    .map((pattern) => pattern.replace(/^"\$dir"\//, ''))
+  assert.deepEqual(uploaded, ['*Setup.exe', '*.dmg', '*.zip', '*.deb'])
+  const subjects = subjectsOf(attests[0])
+  assert.deepEqual(subjects, uploaded.map((pattern) => `release-artifacts/${pattern}`))
+  assert.equal(attests[0].if, undefined)
+  // 历史站那套没有 Linux；只发 Linux 时没有它。
+  const historySubjects = subjectsOf(attests[1])
+  assert.deepEqual(historySubjects, uploaded.filter((pattern) => pattern !== '*.deb').map((pattern) => `release-artifacts-api/${pattern}`))
+  assert.equal(attests[1].if, "${{ needs.windows-build.result == 'success' || needs.macos-build.result == 'success' }}")
   const listing = attestJob.steps.find((step) => /List what gets a provenance attestation/.test(step.name || ''))
-  assert.ok(attestJob.steps.indexOf(listing) < attestJob.steps.indexOf(attest))
-  assert.ok(String(listing.run).includes(`files=(${subjects.join(' ')})`))
+  assert.ok(attestJob.steps.indexOf(listing) < attestJob.steps.indexOf(attests[0]))
+  const listed = String(listing.run).split('\n').map((line) => line.trim())
+  assert.ok(listed.includes(`files=(${subjects.join(' ')})`))
+  assert.ok(listed.includes(`api_files=(${historySubjects.join(' ')})`))
   // 只签证明，不碰仓库：写不了 tag 和 Release，也不进写更新目录的并发组。
   assert.equal(attestJob.permissions.contents, 'read')
   assert.equal(attestJob.concurrency, undefined)
@@ -395,10 +420,17 @@ test('the macOS signing keychain is always torn down, even when the build fails'
 test('the macOS packages are signed with the published identity, never an ephemeral one', () => {
   // 一次性身份签出来的包进了更新源，老用户的机器不认它会拒绝更新，新装用户拿到的
   // 又是一个没人认得的发布者。package-for-testing 才是那条路径。
-  const build = macosJob.steps.find((step) => /dist:mac:free/.test(String(step.run || '')))
-  assert.doesNotMatch(String(build.run), /--ci-temporary-signing/)
-  assert.match(String(build.run), /--acceleration-arm64/)
-  assert.match(String(build.run), /--acceleration-x64/)
+  // 两套包（0.2.26 起）都是：同一张已发布的证书。
+  const builds = macosJob.steps.filter((step) => /dist:mac:free/.test(String(step.run || '')))
+  assert.equal(builds.length, 2)
+  for (const build of builds) {
+    assert.doesNotMatch(String(build.run), /--ci-temporary-signing/)
+    assert.match(String(build.run), /--acceleration-arm64/)
+    assert.match(String(build.run), /--acceleration-x64/)
+    assert.equal(build.env.CSC_NAME, '${{ secrets.CSC_NAME }}')
+    assert.equal(build.env.XINGMANG_MAC_SIGNING_SHA256, '${{ secrets.XINGMANG_MAC_SIGNING_SHA256 }}')
+  }
+  assert.equal(builds[0].run, builds[1].run)
   // 排练开关把台账对账的对象换成一张一次性证书。它在 PR 上是必要的，在这条工作流
   // 里出现就等于把「换证书会断掉全部已装 Mac 客户的自动更新」那道核对拆掉。
   // createRehearsalSigningLedger 已经拒绝真指纹，这一条挡的是别的写法。
@@ -454,6 +486,86 @@ test('the build goes through the same release gate as a local release, with the 
   const macosPrepare = macosJob.steps.find((step) => /prepare-acceleration-bundle\.cjs/.test(String(step.run || '')))
   assert.match(String(macosPrepare.run), /--target darwin-arm64/)
   assert.match(String(macosPrepare.run), /--target darwin-x64/)
+})
+
+// 0.2.26 起每版两套包（yoyo 2026-12-03 选「两包」）：两套只靠出包那一步的 XINGMANG_PACKAGE_SITE 分开。
+test('Windows builds one set per site side by side and checks which site each set belongs to', () => {
+  assert.equal(windowsJob.strategy['fail-fast'], true)
+  assert.deepEqual(windowsJob.strategy.matrix.include, [
+    { site: 'xm', artifact: 'windows-release' },
+    { site: 'api', artifact: 'windows-release-api' },
+  ])
+  const index = (pattern) => stepIndex(windowsJob, pattern)
+  const build = windowsJob.steps[index(/release:build:unsigned/)]
+  assert.equal(build.env.XINGMANG_PACKAGE_SITE, '${{ matrix.site }}')
+  const confirm = windowsJob.steps[index(/Confirm the package belongs to the site this leg builds for/)]
+  assert.deepEqual(confirm.env, { PACKAGE_SITE: '${{ matrix.site }}', PACKAGE_VERSION: '${{ steps.metadata.outputs.version }}' })
+  assert.equal(confirm.run, 'node scripts/verify-package-site.cjs --site "$env:PACKAGE_SITE" --version "$env:PACKAGE_VERSION" --resources "release-$env:PACKAGE_VERSION/win-unpacked/resources"')
+  const uploads = windowsJob.steps.filter((step) => /actions\/upload-artifact@/.test(String(step.uses || '')))
+  const release = uploads.find((step) => /release-\$\{\{ steps\.metadata\.outputs\.version \}\}\/latest\.yml/.test(String(step.with.path)))
+  assert.equal(release.with.name, '${{ matrix.artifact }}-${{ steps.metadata.outputs.version }}')
+  assert.ok(index(/release:build:unsigned/) < windowsJob.steps.indexOf(confirm) && windowsJob.steps.indexOf(confirm) < windowsJob.steps.indexOf(release))
+  // 两套编出来的 JS 一模一样，对照表只从星芒站那条腿传一份（Sentry 下载的名字不带站）。
+  const maps = uploads.find((step) => step.with.path === 'dist-sourcemaps/')
+  assert.equal(maps.if, "${{ matrix.site == 'xm' }}")
+  // publish 两套都下，各放各的目录。
+  const downloads = publishJob.steps.filter((step) => /actions\/download-artifact@/.test(String(step.uses || '')) && /windows-build/.test(String(step.if)))
+  assert.deepEqual(downloads.map((step) => [step.with.name, step.with.path]), [
+    ['windows-release-${{ needs.windows-build.outputs.version }}', 'release-artifacts'],
+    ['windows-release-api-${{ needs.windows-build.outputs.version }}', 'release-artifacts-api'],
+  ])
+})
+
+test('macOS builds the history-site set after the xm set, launches it too and checks both sets', () => {
+  const commands = macosJob.steps.map((step) => String(step.run || ''))
+  const builds = macosJob.steps.filter((step) => /npm run dist:mac:free/.test(String(step.run || '')))
+  assert.equal(builds[0].env.XINGMANG_PACKAGE_SITE, undefined)
+  assert.equal(builds[0].env.XINGMANG_OUTPUT_DIR, undefined)
+  assert.equal(builds[1].env.XINGMANG_PACKAGE_SITE, 'api')
+  assert.equal(builds[1].env.XINGMANG_OUTPUT_DIR, 'release-free-api-${{ steps.metadata.outputs.version }}')
+  const { XINGMANG_PACKAGE_SITE, XINGMANG_OUTPUT_DIR, ...historyEnv } = builds[1].env
+  assert.deepEqual(historyEnv, builds[0].env)
+  const second = macosJob.steps.indexOf(builds[1])
+  const hostLaunch = commands.indexOf('node e2e/macos-launch-smoke.mjs "release-free-api-$PACKAGE_VERSION"')
+  const intelLaunch = commands.indexOf('node e2e/macos-launch-smoke.mjs "release-free-api-$PACKAGE_VERSION" --arch x64')
+  const xmIntelLaunch = commands.indexOf('node e2e/macos-launch-smoke.mjs "release-free-$PACKAGE_VERSION" --arch x64')
+  const confirm = stepIndex(macosJob, /Confirm each set of macOS packages belongs to its own site/)
+  const revoke = commands.findIndex((command) => command.includes('macos-release-keychain.cjs --release'))
+  const uploads = macosJob.steps.filter((step) => /actions\/upload-artifact@/.test(String(step.uses || '')))
+  const historyUpload = uploads.find((step) => step.with.name === 'macos-release-api-${{ steps.metadata.outputs.version }}')
+  // 星芒站那套启动完才出第二套；第二套也两种芯片都启动过，再拆开核对两套各是哪个站的，最后才上传。
+  assert.ok(xmIntelLaunch < second && second < hostLaunch && hostLaunch < intelLaunch && intelLaunch < confirm)
+  assert.ok(confirm < revoke)
+  for (const upload of uploads) assert.ok(confirm < macosJob.steps.indexOf(upload), upload.with.name)
+  assert.match(commands[confirm], /for site in xm api; do/)
+  assert.match(commands[confirm], /node scripts\/verify-package-site\.cjs --site "\$site" --version "\$PACKAGE_VERSION" --resources "\$app\/Contents\/Resources"/)
+  for (const index of [second, hostLaunch, intelLaunch]) assert.ok(macosJob.steps[index]['timeout-minutes'] > 0)
+  assert.deepEqual(String(historyUpload.with.path).trim().split('\n').map((line) => line.trim()), [
+    'release-free-api-${{ steps.metadata.outputs.version }}/*.dmg',
+    'release-free-api-${{ steps.metadata.outputs.version }}/*.zip',
+    'release-free-api-${{ steps.metadata.outputs.version }}/*.blockmap',
+    'release-free-api-${{ steps.metadata.outputs.version }}/latest-mac.yml',
+  ])
+  // 作业总时长装得下两次出包。
+  assert.ok(macosJob['timeout-minutes'] >= builds[1]['timeout-minutes'] * 2, String(macosJob['timeout-minutes']))
+  const downloads = publishJob.steps.filter((step) => /actions\/download-artifact@/.test(String(step.uses || '')) && /macos-build/.test(String(step.if)))
+  assert.deepEqual(downloads.map((step) => [step.with.name, step.with.path]), [
+    ['macos-release-${{ needs.macos-build.outputs.version }}', 'release-artifacts'],
+    ['macos-release-api-${{ needs.macos-build.outputs.version }}', 'release-artifacts-api'],
+  ])
+})
+
+test('the history-site upload prefix is the directory history-site packages update from', () => {
+  // 两处各写一份，对不上就是传上去的东西客户读不到；发版时那一步也会核（Resolve the address…）。
+  const { resolveUpdateUrlForVersion } = require('./update-release-utils.cjs')
+  const version = require('../package.json').version
+  assert.equal(new URL(resolveUpdateUrlForVersion(version, 'api')).pathname, `/${publishJob.env.API_OBJECT_PREFIX}/`)
+  assert.equal(new URL(resolveUpdateUrlForVersion(version)).pathname, `/${publishJob.env.OBJECT_PREFIX}/`)
+  const feed = publishJob.steps.find((step) => step.id === 'feed')
+  assert.equal(feed.env.BOTH_SITES, "${{ needs.windows-build.result == 'success' || needs.macos-build.result == 'success' }}")
+  for (const step of publishJob.steps) {
+    if (/\$SITES/.test(String(step.run || ''))) assert.equal(step.env.SITES, '${{ steps.feed.outputs.sites }}', step.name)
+  }
 })
 
 test('the Linux debs go through their own release gate, one native runner per architecture', () => {
@@ -955,13 +1067,16 @@ function runPlanStep({
   releasesFail = false,
   live = {},
   liveCodes = {},
+  // 历史站目录（0.2.26 起）里线上的文件。
+  historyLive = {},
   fragments = [],
 } = {}) {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-publish-plan-'))
   const binDirectory = path.join(workspace, 'bin')
   const served = path.join(workspace, 'served')
+  const historyServed = path.join(workspace, 'served-api')
   const changes = path.join(workspace, 'changes', 'unreleased')
-  for (const directory of [binDirectory, served, changes]) fs.mkdirSync(directory, { recursive: true })
+  for (const directory of [binDirectory, served, historyServed, changes]) fs.mkdirSync(directory, { recursive: true })
   fs.writeFileSync(path.join(workspace, 'package.json'), JSON.stringify({ version }))
   // 和仓库里一样，说明和模板一直在，它们不算分片。
   for (const name of ['README.md', 'TEMPLATE.md.example', ...fragments]) {
@@ -969,6 +1084,7 @@ function runPlanStep({
   }
   fs.symlinkSync(copyScriptsWithoutDependencies(), path.join(workspace, 'scripts'))
   for (const [name, text] of Object.entries(live)) fs.writeFileSync(path.join(served, name), text)
+  for (const [name, text] of Object.entries(historyLive)) fs.writeFileSync(path.join(historyServed, name), text)
   const logPath = path.join(workspace, 'commands.log')
   const outputPath = path.join(workspace, 'github-output')
   // matching-refs 按前缀匹配：v0.2.150 也会被列出来，只能认完整的 ref 名。
@@ -993,8 +1109,8 @@ case "$*" in
 esac
 exit 0
 `
-  // 最后一个参数是地址；liveCodes 里点了名的文件回那个状态码，其余按文件名去 served
-  // 目录里找，没有就是 404。
+  // 最后一个参数是地址；liveCodes 里点了名的文件回那个状态码，其余按目录分站、按文件名去
+  // served（历史站是 served-api）里找，没有就是 404。
   const forced = Object.entries(liveCodes)
     .map(([name, code]) => `  ${JSON.stringify(name)}) printf '<html>%s</html>' ${code} > "$output"; printf ${code}; exit 0 ;;`)
   const curlStub = `#!/bin/bash
@@ -1008,8 +1124,12 @@ name=$(basename "$1")
 case "$name" in
 ${forced.join('\n')}
 esac
-if [ -f ${JSON.stringify(served)}/"$name" ]; then
-  cp ${JSON.stringify(served)}/"$name" "$output"
+case "$1" in
+  */xingmang-manager-api/*) directory=${JSON.stringify(historyServed)} ;;
+  *) directory=${JSON.stringify(served)} ;;
+esac
+if [ -f "$directory/$name" ]; then
+  cp "$directory/$name" "$output"
   printf 200
 else
   printf '<!doctype html><html><body>404 Not Found</body></html>' > "$output"
@@ -1259,6 +1379,40 @@ test('anything the plan cannot read stops it instead of being read as nothing th
   assert.notEqual(status.status, 0)
   assert.match(status.output, /::error::读取线上 service-status\.json 失败（HTTP 500）/)
   for (const run of [lookup, releases, manifest, status]) assert.equal(run.outputs.action, undefined)
+})
+
+// 0.2.26 起历史站那套有自己的目录：这一版只要在那边撤回过、已经更高或者已经是它，一样停在占 tag 之前。
+test('the tag plan reads the history-site feed too and refuses what shipped or was withdrawn there', () => {
+  const plan = (options) => planReleaseTag({ version: '0.2.26', shippedSha: SHIPPED, ...options })
+  assert.deepEqual(plan({ apiLiveManifests: {}, apiStatusText: null }), { action: 'create' })
+  assert.deepEqual(plan({ apiLiveManifests: { 'latest.yml': manifestText('0.2.25', 'api windows') } }), { action: 'create' })
+  assert.throws(() => plan({ apiLiveManifests: {}, apiStatusText: JSON.stringify({ badVersions: ['0.2.26'] }) }), /0\.2\.26 已经在历史站被撤回/)
+  assert.throws(() => plan({ apiLiveManifests: { 'latest-mac.yml': manifestText('0.2.27', 'api mac', 'XingMang-AI-Manager-0.2.27-arm64-mac.zip') } }), /历史站线上的 latest-mac\.yml 已经是更高的 0\.2\.27/)
+  assert.throws(() => plan({ apiLiveManifests: { 'latest.yml': manifestText('0.2.26', 'api windows') } }), /历史站线上的 latest\.yml 已经是 0\.2\.26，仓库里却没有 v0\.2\.26/)
+  assert.throws(() => plan({ apiLiveManifests: { 'latest.yml': '<!doctype html>' } }), /历史站线上的 latest\.yml 读回来看不懂/)
+  assert.throws(() => plan({ apiLiveManifests: {}, apiStatusText: '<html>' }), /历史站线上的 service-status\.json 读回来看不懂/)
+  // 同一个提交上重跑：两个站都已经是这一版也照样留着。
+  assert.deepEqual(plan({ tagTarget: SHIPPED, apiLiveManifests: { 'latest.yml': manifestText('0.2.26', 'api windows') } }), { action: 'keep' })
+  // 星芒站撤回的话还是原来那句。
+  assert.throws(() => plan({ statusText: JSON.stringify({ badVersions: ['0.2.26'] }), apiLiveManifests: {} }), /0\.2\.26 已经被撤回/)
+})
+
+test('the tag plan step reads the history-site directory whenever Windows or macOS ships', posixOnly, () => {
+  const withdrawn = runPlanStep({ version: '0.2.26', platforms: 'all', historyLive: { 'service-status.json': JSON.stringify({ badVersions: ['0.2.26'] }) } })
+  assert.notEqual(withdrawn.status, 0)
+  assert.match(withdrawn.output, /0\.2\.26 已经在历史站被撤回/)
+  assert.match(withdrawn.log, /https:\/\/updatesnew\.shenfengwl\.fun\/xingmang-manager-api\/latest\.yml/)
+  assert.doesNotMatch(withdrawn.log, /--method/)
+
+  const first = runPlanStep({ version: '0.2.26', platforms: 'macos' })
+  assert.equal(first.status, 0, first.output)
+  assert.equal(first.outputs.action, 'create')
+  assert.match(first.log, /xingmang-manager-api\/service-status\.json/)
+
+  // 只出 Linux：没有历史站那套，不读它的目录。
+  const linux = runPlanStep({ version: '0.2.26', platforms: 'linux', publishLinux: 'true', historyLive: { 'service-status.json': JSON.stringify({ badVersions: ['0.2.26'] }) } })
+  assert.equal(linux.status, 0, linux.output)
+  assert.doesNotMatch(linux.log, /xingmang-manager-api/)
 })
 
 // 动手的那一步：gh 桩记着 tag 现在指向哪里（空串是没有），建、删都会改它，后面的查询
@@ -1698,17 +1852,17 @@ test('the finish never moves, deletes or retargets the release tag', () => {
 
 
 // #493：往更新目录写任何东西之前先确认这一版可以发。
-const { PublishGuardError, assertNotWithdrawn, assessPublish } = require('./publish-guard.cjs')
+const { PublishGuardError, assertNotWithdrawn, assertSitesDiffer, assessPublish } = require('./publish-guard.cjs')
 
 function manifestText(version, bytes, name = `XingMang-AI-Manager-${version}-Setup.exe`) {
   const sha512 = require('node:crypto').createHash('sha512').update(bytes).digest('base64')
   return YAML.stringify({ version, files: [{ url: name, sha512, size: Buffer.byteLength(bytes) }], path: name, sha512, releaseDate: '2026-09-24T00:00:00.000Z' })
 }
 
-// 上传与逐字节复核两步真的跑一遍：aws 桩把文件放进一个本地「桶」目录并记下类型，
-// curl 桩从那个目录取回。两步的通配符只要有一边漏了 deb，开关打开时就会出现清单
-// 指向一个没传、或者传了没核过的安装包。
-function runUploadAndVerify(artifacts) {
+// 上传与逐字节复核两步真的跑一遍：aws 桩把文件按「前缀/文件名」放进一个本地「桶」目录并记下类型，
+// curl 桩按地址里的「目录/文件名」从那个目录取回。两步的通配符只要有一边漏了 deb，开关打开时就会出现
+// 清单指向一个没传、或者传了没核过的安装包；两个站只要有一边传错目录，同名的安装文件就互相覆盖。
+function runUploadAndVerify(artifacts, historyArtifacts = null, { corrupt = null } = {}) {
   const upload = publishJob.steps.find((entry) => /Upload the installers and their blockmaps/.test(entry.name || ''))
   const verify = publishJob.steps.find((entry) => /Verify the uploaded files are downloadable/.test(entry.name || ''))
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-publish-upload-'))
@@ -1716,6 +1870,10 @@ function runUploadAndVerify(artifacts) {
   const bucket = path.join(workspace, 'bucket')
   for (const directory of [binDirectory, bucket, path.join(workspace, 'release-artifacts')]) fs.mkdirSync(directory)
   for (const [name, text] of Object.entries(artifacts)) fs.writeFileSync(path.join(workspace, 'release-artifacts', name), text)
+  if (historyArtifacts) {
+    fs.mkdirSync(path.join(workspace, 'release-artifacts-api'))
+    for (const [name, text] of Object.entries(historyArtifacts)) fs.writeFileSync(path.join(workspace, 'release-artifacts-api', name), text)
+  }
   const logPath = path.join(workspace, 'uploads.log')
   const awsStub = `#!/bin/bash
 type=''
@@ -1723,9 +1881,11 @@ args=("$@")
 for ((i = 0; i < \${#args[@]}; i++)); do
   if [ "\${args[$i]}" = '--content-type' ]; then type=\${args[$((i + 1))]}; fi
 done
-name=$(basename "$4")
-cp "$3" ${JSON.stringify(bucket)}/"$name"
-printf '%s %s\\n' "$name" "$type" >> ${JSON.stringify(logPath)}
+key=\${4#s3://*/}
+mkdir -p ${JSON.stringify(bucket)}/"$(dirname "$key")"
+cp "$3" ${JSON.stringify(bucket)}/"$key"
+${corrupt ? `[ "$key" = ${JSON.stringify(corrupt)} ] && printf 'tampered' > ${JSON.stringify(bucket)}/"$key"` : ':'}
+printf '%s %s\\n' "$key" "$type" >> ${JSON.stringify(logPath)}
 `
   const curlStub = `#!/bin/bash
 output=''
@@ -1733,9 +1893,9 @@ while [ "$#" -gt 1 ]; do
   if [ "$1" = '--output' ]; then output=$2; shift; fi
   shift
 done
-name=$(basename "$1")
-[ -f ${JSON.stringify(bucket)}/"$name" ] || exit 22
-cp ${JSON.stringify(bucket)}/"$name" "$output"
+key=\${1#https://*/}
+[ -f ${JSON.stringify(bucket)}/"$key" ] || exit 22
+cp ${JSON.stringify(bucket)}/"$key" "$output"
 `
   for (const [name, body] of [['aws', awsStub], ['curl', curlStub]]) {
     const executable = path.join(binDirectory, name)
@@ -1747,9 +1907,12 @@ cp ${JSON.stringify(bucket)}/"$name" "$output"
     HOME: workspace,
     RUNNER_TEMP: workspace,
     OBJECT_PREFIX: 'xingmang-manager',
+    API_OBJECT_PREFIX: 'xingmang-manager-api',
     R2_ACCOUNT_ID: 'stub',
     R2_BUCKET: 'stub',
     PUBLIC_BASE: 'https://updates.example.test/xingmang-manager',
+    API_PUBLIC_BASE: 'https://updates.example.test/xingmang-manager-api',
+    SITES: historyArtifacts ? 'xm api' : 'xm',
   }
   const uploaded = spawnSync(SHELL_PATH, ['-c', upload.run], { cwd: workspace, encoding: 'utf8', env })
   const verified = spawnSync(SHELL_PATH, ['-c', verify.run], { cwd: workspace, encoding: 'utf8', env })
@@ -1770,8 +1933,8 @@ test('with Linux on, both debs are uploaded and checked byte for byte before any
   })
   assert.equal(run.uploaded.status, 0, run.uploaded.stderr)
   assert.equal(run.verified.status, 0, run.verified.stdout + run.verified.stderr)
-  assert.match(run.log, /^xingmang-ai-manager_0\.2\.11_amd64\.deb application\/vnd\.debian\.binary-package$/m)
-  assert.match(run.log, /^xingmang-ai-manager_0\.2\.11_arm64\.deb application\/vnd\.debian\.binary-package$/m)
+  assert.match(run.log, /^xingmang-manager\/xingmang-ai-manager_0\.2\.11_amd64\.deb application\/vnd\.debian\.binary-package$/m)
+  assert.match(run.log, /^xingmang-manager\/xingmang-ai-manager_0\.2\.11_arm64\.deb application\/vnd\.debian\.binary-package$/m)
   // 清单不在这一步传：它们只能由最后那一步动。
   assert.doesNotMatch(run.log, /latest/)
   assert.match(run.verified.stdout, /已逐字节复核 4 个产物/)
@@ -1789,12 +1952,46 @@ test('with Linux on, both debs are uploaded and checked byte for byte before any
   assert.equal(withoutLinux.uploaded.status, 0, withoutLinux.uploaded.stderr)
   assert.equal(withoutLinux.verified.status, 0, withoutLinux.verified.stdout + withoutLinux.verified.stderr)
   assert.deepEqual(withoutLinux.log.trim().split('\n').sort(), [
-    'XingMang-AI-Manager-0.2.11-Apple-Silicon-arm64.dmg application/x-apple-diskimage',
-    'XingMang-AI-Manager-0.2.11-Apple-Silicon-arm64.zip application/zip',
-    'XingMang-AI-Manager-0.2.11-Setup.exe application/vnd.microsoft.portable-executable',
-    'XingMang-AI-Manager-0.2.11-Setup.exe.blockmap application/octet-stream',
+    'xingmang-manager/XingMang-AI-Manager-0.2.11-Apple-Silicon-arm64.dmg application/x-apple-diskimage',
+    'xingmang-manager/XingMang-AI-Manager-0.2.11-Apple-Silicon-arm64.zip application/zip',
+    'xingmang-manager/XingMang-AI-Manager-0.2.11-Setup.exe application/vnd.microsoft.portable-executable',
+    'xingmang-manager/XingMang-AI-Manager-0.2.11-Setup.exe.blockmap application/octet-stream',
   ])
   assert.match(withoutLinux.verified.stdout, /已逐字节复核 4 个产物/)
+})
+
+test('the history-site set goes into its own directory and is checked byte for byte there', posixOnly, () => {
+  const xm = {
+    'XingMang-AI-Manager-0.2.26-Setup.exe': 'xm installer',
+    'XingMang-AI-Manager-0.2.26-Setup.exe.blockmap': 'xm blockmap',
+    'XingMang-AI-Manager-0.2.26-Apple-Silicon-arm64.zip': 'xm zip',
+    'latest.yml': 'manifest',
+    'latest-mac.yml': 'manifest',
+  }
+  const history = {
+    'XingMang-AI-Manager-0.2.26-Setup.exe': 'api installer',
+    'XingMang-AI-Manager-0.2.26-Setup.exe.blockmap': 'api blockmap',
+    'XingMang-AI-Manager-0.2.26-Apple-Silicon-arm64.zip': 'api zip',
+    'latest.yml': 'manifest',
+    'latest-mac.yml': 'manifest',
+  }
+  const run = runUploadAndVerify(xm, history)
+  assert.equal(run.uploaded.status, 0, run.uploaded.stderr)
+  assert.equal(run.verified.status, 0, run.verified.stdout + run.verified.stderr)
+  // 同名的文件各落各的目录，谁也没盖掉谁（逐字节复核比的就是各自的本地那份）。
+  assert.deepEqual(run.log.trim().split('\n').filter((line) => /Setup\.exe /.test(line)), [
+    'xingmang-manager/XingMang-AI-Manager-0.2.26-Setup.exe application/vnd.microsoft.portable-executable',
+    'xingmang-manager-api/XingMang-AI-Manager-0.2.26-Setup.exe application/vnd.microsoft.portable-executable',
+  ])
+  assert.doesNotMatch(run.log, /latest/)
+  assert.match(run.verified.stdout, /星芒站：已逐字节复核 3 个产物/)
+  assert.match(run.verified.stdout, /历史站：已逐字节复核 3 个产物/)
+
+  // 历史站目录里那份跟本地对不上：停在换清单之前，并说清是哪个站。
+  const corrupted = runUploadAndVerify(xm, history, { corrupt: 'xingmang-manager-api/XingMang-AI-Manager-0.2.26-Apple-Silicon-arm64.zip' })
+  assert.equal(corrupted.uploaded.status, 0, corrupted.uploaded.stderr)
+  assert.notEqual(corrupted.verified.status, 0)
+  assert.match(corrupted.verified.stdout, /::error::历史站的 XingMang-AI-Manager-0\.2\.26-Apple-Silicon-arm64\.zip 上传后的内容与本地产物不一致/)
 })
 
 test('the publish guard runs before the first upload', () => {
@@ -1815,7 +2012,9 @@ test('the Windows manifest is signed before anything is checked or uploaded, and
   assert.ok(live > manifest, '线上清单的签名复核必须排在清单发布之后')
   const step = publishJob.steps[sign]
   assert.equal(step.if, "${{ needs.windows-build.result == 'success' }}")
-  assert.match(String(step.run), /--manifest release-artifacts\/latest\.yml$/)
+  // 两个站的 latest.yml 都签（两套包内置同一把公钥）。
+  assert.match(String(step.run), /^\s*for directory in release-artifacts release-artifacts-api; do$/m)
+  assert.match(String(step.run), /update-manifest-signature\.cjs sign --manifest "\$directory\/latest\.yml"$/m)
   // macOS 不签：由 Squirrel.Mac 按钉住的发布证书验签。
   assert.doesNotMatch(String(step.run), /latest-mac/)
   assert.deepEqual(Object.keys(step.env), ['XINGMANG_UPDATE_SIGNING_KEY'])
@@ -1905,7 +2104,9 @@ test('the publish guard allows a first release, an upgrade and a rerun of the sa
   assert.throws(() => assessPublish(linux, null, 'latest-linux-ia32.yml'), PublishGuardError)
 })
 
-function runGuardStep({ existingTagSha = null, tagLookupFails = false, createFails = false, live = {}, artifacts }) {
+// 两个站（0.2.26 起）：historyArtifacts 是历史站那套（release-artifacts-api），historyLive 是历史站目录
+// 里线上的文件。不给 historyArtifacts 就是只发 Linux 那种只有星芒站的发布。
+function runGuardStep({ existingTagSha = null, tagLookupFails = false, createFails = false, live = {}, artifacts, historyArtifacts = null, historyLive = {}, historyFeedDown = false, sites = historyArtifacts ? 'xm api' : 'xm' }) {
   const step = publishJob.steps.find((entry) => /Refuse to overwrite a version that already shipped/.test(entry.name || ''))
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-publish-guard-'))
   const binDirectory = path.join(workspace, 'bin')
@@ -1914,9 +2115,16 @@ function runGuardStep({ existingTagSha = null, tagLookupFails = false, createFai
   fs.symlinkSync(path.join(root, 'scripts'), path.join(workspace, 'scripts'))
   fs.symlinkSync(path.join(root, 'node_modules'), path.join(workspace, 'node_modules'))
   for (const [name, text] of Object.entries(artifacts)) fs.writeFileSync(path.join(workspace, 'release-artifacts', name), text)
+  if (historyArtifacts) {
+    fs.mkdirSync(path.join(workspace, 'release-artifacts-api'))
+    for (const [name, text] of Object.entries(historyArtifacts)) fs.writeFileSync(path.join(workspace, 'release-artifacts-api', name), text)
+  }
   const liveDirectory = path.join(workspace, 'live')
+  const historyLiveDirectory = path.join(workspace, 'live-api')
   fs.mkdirSync(liveDirectory)
+  fs.mkdirSync(historyLiveDirectory)
   for (const [name, text] of Object.entries(live)) fs.writeFileSync(path.join(liveDirectory, name), text)
+  for (const [name, text] of Object.entries(historyLive)) fs.writeFileSync(path.join(historyLiveDirectory, name), text)
   const logPath = path.join(workspace, 'commands.log')
   const ghStub = `#!/bin/bash
 printf 'gh %s\\n' "$*" >> ${JSON.stringify(logPath)}
@@ -1929,7 +2137,7 @@ case "$*" in
 esac
 exit 0
 `
-  // 最后一个参数是地址；按文件名去 live 目录里找，没有就是 404。
+  // 最后一个参数是地址；按目录分站、按文件名去对应的 live 目录里找，没有就是 404。
   const curlStub = `#!/bin/bash
 printf 'curl %s\\n' "$*" >> ${JSON.stringify(logPath)}
 output=''
@@ -1937,9 +2145,14 @@ while [ "$#" -gt 1 ]; do
   if [ "$1" = '--output' ]; then output=$2; shift; fi
   shift
 done
+case "$1" in
+  */xingmang-manager-api/*) served=${JSON.stringify(historyLiveDirectory)} ;;
+  */xingmang-manager/*) served=${JSON.stringify(liveDirectory)} ;;
+  *) printf 500; exit 0 ;;
+esac
 name=$(basename "$1")
-if [ -f ${JSON.stringify(liveDirectory)}/"$name" ]; then
-  cp ${JSON.stringify(liveDirectory)}/"$name" "$output"
+if [ -f "$served/$name" ]; then
+  cp "$served/$name" "$output"
   printf 200
 else
   printf 404
@@ -1960,6 +2173,9 @@ fi
       PACKAGE_VERSION: '0.2.11',
       SHIPPED_SHA: 'a'.repeat(40),
       PUBLIC_BASE: 'https://updates.example.test/xingmang-manager',
+      // 桩只认两个站的目录，别的一律回 500。
+      API_PUBLIC_BASE: historyFeedDown ? 'https://updates.example.test/unreachable' : 'https://updates.example.test/xingmang-manager-api',
+      SITES: sites,
       GH_TOKEN: 'stub',
       GITHUB_REPOSITORY: 'xufei5620/xingmang-ai-manager',
     },
@@ -2099,6 +2315,120 @@ test('re-running the publish of a withdrawn version after a rollback stops befor
   assert.match(noStatus.output, /没有撤回名单/)
 })
 
+// 0.2.26 起每版两套包（yoyo 2026-12-03 选「两包」）：两个站各读各的清单和撤回名单，另外两套之间互相比。
+test('the two sets must be two different builds of the same version', () => {
+  const xm = manifestText('0.2.26', 'xm build')
+  assert.doesNotThrow(() => assertSitesDiffer(manifestText('0.2.26', 'api build'), xm, 'latest.yml'))
+  // 出包那一步漏了开关：两套一个字节都不差。
+  assert.throws(() => assertSitesDiffer(xm, xm, 'latest.yml'), /两套包出成了同一套/)
+  assert.throws(() => assertSitesDiffer(manifestText('0.2.25', 'api build'), xm, 'latest.yml'), /两个站的 latest\.yml 版本不一样/)
+  assert.throws(() => assertSitesDiffer(xm, xm, 'latest-linux-ia32.yml'), PublishGuardError)
+  // --other-site 只给历史站那份；--site 拼错不能当成星芒站。
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-publish-guard-cli-'))
+  try {
+    const local = path.join(workspace, 'latest.yml')
+    fs.writeFileSync(local, xm)
+    const guard = (...args) => spawnSync(process.execPath, [path.join(__dirname, 'publish-guard.cjs'), '--local', local, '--name', 'latest.yml', ...args], { encoding: 'utf8' })
+    assert.match(guard('--site', 'xm', '--other-site', local).stderr, /--other-site 只给历史站那份用/)
+    assert.match(guard('--site', 'API').stderr, /不认识的站：API/)
+    const labelled = guard('--site', 'api')
+    assert.equal(labelled.status, 0, labelled.stderr)
+    assert.match(labelled.stdout, /^历史站：线上还没有 latest\.yml/)
+    assert.match(guard().stdout, /^线上还没有 latest\.yml/)
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
+test('both sites are checked on their own feed before anything is uploaded', posixOnly, () => {
+  const xmWindows = manifestText('0.2.26', 'xm windows')
+  const xmMac = manifestText('0.2.26', 'xm mac', 'XingMang-AI-Manager-0.2.26-arm64-mac.zip')
+  const apiWindows = manifestText('0.2.26', 'api windows')
+  const apiMac = manifestText('0.2.26', 'api mac', 'XingMang-AI-Manager-0.2.26-arm64-mac.zip')
+  const artifacts = { 'latest.yml': xmWindows, 'latest-mac.yml': xmMac }
+  const historyArtifacts = { 'latest.yml': apiWindows, 'latest-mac.yml': apiMac }
+
+  // 第一次发历史站：它的目录里什么都没有，算第一次发布；星芒站那边照常比线上的旧版本。
+  const first = runGuardStep({
+    existingTagSha: SHIPPED,
+    live: { 'latest.yml': manifestText('0.2.25', 'old windows') },
+    artifacts,
+    historyArtifacts,
+  })
+  assert.equal(first.status, 0, first.output)
+  assert.match(first.output, /星芒站：latest\.yml：线上是旧版本，可以发/)
+  assert.match(first.output, /星芒站：线上还没有 latest-mac\.yml/)
+  assert.match(first.output, /历史站：线上还没有 latest\.yml/)
+  assert.match(first.output, /历史站线上还没有 service-status\.json，没有撤回名单/)
+  // 历史站读的是它自己的目录。
+  assert.match(first.log, /https:\/\/updates\.example\.test\/xingmang-manager-api\/latest\.yml/)
+  assert.match(first.log, /https:\/\/updates\.example\.test\/xingmang-manager-api\/service-status\.json/)
+
+  // 只在历史站撤回过这一版：照样停下，说清是哪个站。
+  const withdrawn = runGuardStep({
+    existingTagSha: SHIPPED,
+    artifacts,
+    historyArtifacts,
+    historyLive: { 'service-status.json': JSON.stringify({ badVersions: ['0.2.26'] }) },
+  })
+  assert.notEqual(withdrawn.status, 0)
+  assert.match(withdrawn.output, /历史站：.*0\.2\.26 已经被撤回/)
+
+  // 历史站目录里已经是另一批 0.2.26：不能换内容。
+  const replaced = runGuardStep({
+    existingTagSha: SHIPPED,
+    artifacts,
+    historyArtifacts,
+    historyLive: { 'latest.yml': manifestText('0.2.26', 'another api windows') },
+  })
+  assert.notEqual(replaced.status, 0)
+  assert.match(replaced.output, /历史站：.*不能换内容/)
+
+  // 历史站读不到（不是 404）：当成不能发。
+  const unreadable = runGuardStep({ existingTagSha: SHIPPED, artifacts, historyArtifacts, historyFeedDown: true })
+  assert.notEqual(unreadable.status, 0)
+  assert.match(unreadable.output, /::error::读取历史站线上 service-status\.json 失败（HTTP 500）/)
+})
+
+test('a history-site set that is missing, extra or the xm set again stops before any upload', posixOnly, () => {
+  const xmWindows = manifestText('0.2.26', 'xm windows')
+  const xmMac = manifestText('0.2.26', 'xm mac', 'XingMang-AI-Manager-0.2.26-arm64-mac.zip')
+  const artifacts = { 'latest.yml': xmWindows, 'latest-mac.yml': xmMac }
+
+  // 两套一模一样：出包时漏了开关。tag 不在也不补建。
+  const same = runGuardStep({ artifacts, historyArtifacts: artifacts })
+  assert.notEqual(same.status, 0)
+  assert.match(same.output, /::error::历史站：历史站的 XingMang-AI-Manager-0\.2\.26-Setup\.exe 和星芒站那套一个字节都不差/)
+  assert.doesNotMatch(same.log, /--method/)
+
+  // 历史站那套少了 Mac。
+  const missing = runGuardStep({ artifacts, historyArtifacts: { 'latest.yml': manifestText('0.2.26', 'api windows') } })
+  assert.notEqual(missing.status, 0)
+  assert.match(missing.output, /::error::星芒站那套有 latest-mac\.yml、历史站那套没有/)
+  assert.doesNotMatch(missing.output, /可以发|第一次发布/)
+
+  // 历史站那套多出一份星芒站没有的。
+  const extra = runGuardStep({
+    artifacts: { 'latest.yml': xmWindows },
+    historyArtifacts: { 'latest.yml': manifestText('0.2.26', 'api windows'), 'latest-mac.yml': manifestText('0.2.26', 'api mac', 'XingMang-AI-Manager-0.2.26-arm64-mac.zip') },
+  })
+  assert.notEqual(extra.status, 0)
+  assert.match(extra.output, /::error::历史站那套有 latest-mac\.yml、星芒站那套没有/)
+
+  // Linux 只发星芒站。
+  const linux = runGuardStep({
+    artifacts: { 'latest.yml': xmWindows },
+    historyArtifacts: { 'latest.yml': manifestText('0.2.26', 'api windows'), 'latest-linux.yml': manifestText('0.2.26', 'deb', 'xingmang-ai-manager_0.2.26_amd64.deb') },
+  })
+  assert.notEqual(linux.status, 0)
+  assert.match(linux.output, /::error::历史站那套里有 latest-linux\.yml，Linux 只发星芒站那套/)
+
+  // 说好两个站、历史站那套却一份都没下来。
+  const absent = runGuardStep({ artifacts, sites: 'xm api' })
+  assert.notEqual(absent.status, 0)
+  assert.match(absent.output, /::error::星芒站那套有 latest\.yml、历史站那套没有/)
+})
+
 // 发布的 macos-build 跑在 Apple 芯片上，原来那次启动冒烟只挑本机架构的 M 芯片版。
 // 直到 0.2.19，Intel 版发出去之前一次都没被启动过（2026-10-17 查客户 Intel Mac
 // 装不上时发现）。两份要发出去的包都得先启动过，而且都在上传 artifact 之前。
@@ -2146,15 +2476,17 @@ test('the rollout is written by the publish job itself, after the installers che
   assert.ok(sign > decide && upload > sign, '算好、签上、再传')
   assert.equal(signRolloutStep.if, uploadRolloutStep.if)
   assert.deepEqual(Object.keys(signRolloutStep.env), ['XINGMANG_UPDATE_SIGNING_KEY'])
-  assert.equal(signRolloutStep.run, 'node scripts/service-status-signature.cjs sign --file "$RUNNER_TEMP/rollout-status.json"')
+  // 两个站各一份（0.2.26 起）：算出来要改的那几份都签。
+  assert.match(signRolloutStep.run, /^\s*for file in "\$RUNNER_TEMP\/rollout-status\.json" "\$RUNNER_TEMP\/rollout-status-api\.json"; do$/m)
+  assert.match(signRolloutStep.run, /node scripts\/service-status-signature\.cjs sign --file "\$file"$/m)
   assert.equal(decideRolloutStep.env.ROLLOUT, '${{ inputs.rollout }}')
-  assert.match(decideRolloutStep.run, /node scripts\/release-rollout\.cjs plan --version "\$PACKAGE_VERSION" --rollout "\$ROLLOUT"/)
-  // 只在算出来要改时才上传；上传的只有状态文件，传完核对客户读到的就是这一份。
+  assert.match(decideRolloutStep.run, /node scripts\/release-rollout\.cjs plan --version "\$PACKAGE_VERSION" --rollout "\$ROLLOUT" --site "\$site"/)
+  // 只在算出来要改时才上传；上传的只有状态文件，传进各站自己的目录，传完核对客户读到的就是这一份。
   assert.equal(uploadRolloutStep.if, "${{ steps.rollout.outputs.write == 'true' }}")
   const uploads = commandLines(uploadRolloutStep.run).filter((line) => /aws s3 cp/.test(line))
   assert.equal(uploads.length, 1)
-  assert.match(uploadRolloutStep.run, /"s3:\/\/\$R2_BUCKET\/\$OBJECT_PREFIX\/service-status\.json"/)
-  assert.match(uploadRolloutStep.run, /cmp -s "\$RUNNER_TEMP\/rollout-status\.json" "\$RUNNER_TEMP\/rollout-published\.json"/)
+  assert.match(uploadRolloutStep.run, /"s3:\/\/\$R2_BUCKET\/\$prefix\/service-status\.json"/)
+  assert.match(uploadRolloutStep.run, /cmp -s "\$RUNNER_TEMP\/rollout-status\$suffix\.json" "\$RUNNER_TEMP\/rollout-published\$suffix\.json"/)
   // 算的那一步只读：碰不到凭据，也不往线上写。
   assert.doesNotMatch(JSON.stringify(decideRolloutStep), /secrets\.|aws s3/)
 })
@@ -2174,13 +2506,22 @@ test('the run page shows how far the release will reach before either approval',
 // 算放量、传状态文件两步真的跑一遍：curl 桩从一个本地「更新目录」取文件，aws 桩把文件写回那个目录
 // （就像传上去马上读得到），并记下传了什么。
 // 状态文件签名用测试那把钥匙（service-status-signature.test-support.cjs）：临时目录里只钉它的公钥。
-function runRolloutSteps({ rollout = '20: 先推给两成电脑（平时都选这个）', artifacts = ['latest.yml', 'latest-mac.yml'], live = {}, statusCode = null, stale = false }) {
+// 两个站（0.2.26 起）：historyArtifacts 是历史站那套要发的清单名，historyLive 是历史站目录里线上的文件；
+// served 下按前缀分目录，跟桶里一样。
+function runRolloutSteps({ rollout = '20: 先推给两成电脑（平时都选这个）', artifacts = ['latest.yml', 'latest-mac.yml'], live = {}, historyArtifacts = null, historyLive = {}, statusCode = null, stale = false }) {
   const workspace = createPinnedWorkspace('xingmang-publish-rollout-', [rolloutSigner.publicKey])
   const binDirectory = path.join(workspace, 'bin')
-  const served = path.join(workspace, 'served')
-  for (const directory of [binDirectory, served, path.join(workspace, 'release-artifacts')]) fs.mkdirSync(directory)
+  const servedRoot = path.join(workspace, 'served')
+  const served = path.join(servedRoot, 'xingmang-manager')
+  const historyServed = path.join(servedRoot, 'xingmang-manager-api')
+  for (const directory of [binDirectory, servedRoot, served, historyServed, path.join(workspace, 'release-artifacts')]) fs.mkdirSync(directory)
   for (const name of artifacts) fs.writeFileSync(path.join(workspace, 'release-artifacts', name), manifestText('0.2.23', name))
   for (const [name, text] of Object.entries(live)) fs.writeFileSync(path.join(served, name), text)
+  if (historyArtifacts) {
+    fs.mkdirSync(path.join(workspace, 'release-artifacts-api'))
+    for (const name of historyArtifacts) fs.writeFileSync(path.join(workspace, 'release-artifacts-api', name), manifestText('0.2.23', `api ${name}`))
+  }
+  for (const [name, text] of Object.entries(historyLive)) fs.writeFileSync(path.join(historyServed, name), text)
   const logPath = path.join(workspace, 'commands.log')
   const outputPath = path.join(workspace, 'github-output')
   // 带 --write-out 的取法照真的 curl 打出状态码；不带的（--fail）取不到就以非 0 退出。
@@ -2192,10 +2533,11 @@ while [ "$#" -gt 1 ]; do
   if [ "$1" = '--write-out' ]; then writeout=1; shift; fi
   shift
 done
-name=$(basename "$1")
+key=\${1#https://*/}
+name=$(basename "$key")
 ${statusCode ? `if [ "$name" = 'service-status.json' ]; then printf '<html>busy</html>' > "$output"; printf ${statusCode}; exit 0; fi` : ''}
-if [ -f ${JSON.stringify(served)}/"$name" ]; then
-  cp ${JSON.stringify(served)}/"$name" "$output"
+if [ -f ${JSON.stringify(servedRoot)}/"$key" ]; then
+  cp ${JSON.stringify(servedRoot)}/"$key" "$output"
   ${stale ? `[ "$name" = 'service-status.json' ] && printf '{"cached":true}' > "$output"` : ':'}
   if [ -n "$writeout" ]; then printf 200; fi
 elif [ -n "$writeout" ]; then
@@ -2206,7 +2548,7 @@ fi
 `
   const awsStub = `#!/bin/bash
 printf 'aws %s\\n' "$*" >> ${JSON.stringify(logPath)}
-cp "$3" ${JSON.stringify(served)}/"$(basename "$4")"
+cp "$3" ${JSON.stringify(servedRoot)}/"\${4#s3://*/}"
 `
   for (const [name, body] of [['curl', curlStub], ['aws', awsStub]]) {
     const executable = path.join(binDirectory, name)
@@ -2221,9 +2563,12 @@ cp "$3" ${JSON.stringify(served)}/"$(basename "$4")"
     GITHUB_STEP_SUMMARY: path.join(workspace, 'summary.md'),
     PACKAGE_VERSION: '0.2.23',
     OBJECT_PREFIX: 'xingmang-manager',
+    API_OBJECT_PREFIX: 'xingmang-manager-api',
     R2_ACCOUNT_ID: 'stub',
     R2_BUCKET: 'stub',
     PUBLIC_BASE: 'https://updates.example.test/xingmang-manager',
+    API_PUBLIC_BASE: 'https://updates.example.test/xingmang-manager-api',
+    SITES: historyArtifacts ? 'xm api' : 'xm',
     ROLLOUT: rollout,
     NODE_OPTIONS: PRESERVE_SYMLINKS.join(' '),
   }
@@ -2235,11 +2580,17 @@ cp "$3" ${JSON.stringify(served)}/"$(basename "$4")"
   const uploaded = signed?.status === 0
     ? spawnSync(SHELL_PATH, ['-c', uploadRolloutStep.run], { cwd: workspace, encoding: 'utf8', env })
     : null
-  const statusPath = path.join(served, 'service-status.json')
-  const status = fs.existsSync(statusPath) ? JSON.parse(fs.readFileSync(statusPath, 'utf8')) : null
+  function readStatus(directory) {
+    const statusPath = path.join(directory, 'service-status.json')
+    return fs.existsSync(statusPath) ? JSON.parse(fs.readFileSync(statusPath, 'utf8')) : null
+  }
+  const status = readStatus(served)
+  const historyStatus = readStatus(historyServed)
+  const summaryPath = path.join(workspace, 'summary.md')
+  const summary = fs.existsSync(summaryPath) ? fs.readFileSync(summaryPath, 'utf8') : ''
   const log = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : ''
   fs.rmSync(workspace, { recursive: true, force: true })
-  return { decided, signed, uploaded, outputs, status, log }
+  return { decided, signed, uploaded, outputs, status, historyStatus, summary, log }
 }
 
 function signedForRollout(status) {
@@ -2310,12 +2661,215 @@ test('a rerun leaves the rollout alone, and anything unreadable stops before the
 
   const busy = runRolloutSteps({ statusCode: 503 })
   assert.notEqual(busy.decided.status, 0)
-  assert.match(busy.decided.stdout, /::error::读取线上 service-status\.json 失败（HTTP 503）/)
+  assert.match(busy.decided.stdout, /::error::读取星芒站线上 service-status\.json 失败（HTTP 503）/)
   assert.equal(busy.log, '')
 
   // 传上去了，客户会用的地址读回来的却不是这一份（缓存）：停下，不往下换清单。
   const stale = runRolloutSteps({ stale: true, live: { 'service-status.json': signedForRollout({}) } })
   assert.equal(stale.decided.status, 0, stale.decided.stdout + stale.decided.stderr)
   assert.notEqual(stale.uploaded.status, 0)
-  assert.match(stale.uploaded.stdout, /::error::分批放量传上去了，但客户会用的地址读到的不是这一份/)
+  assert.match(stale.uploaded.stdout, /::error::星芒站的分批放量传上去了，但客户会用的地址读到的不是这一份/)
+})
+
+// 0.2.26 起两个站各有一份状态文件：同一个比例，按站各算、各签、各传进自己的目录。
+test('each site gets its own rollout in its own status file, at the same share', posixOnly, () => {
+  const run = runRolloutSteps({
+    live: {
+      'latest.yml': manifestText('0.2.22', 'windows'),
+      'service-status.json': JSON.stringify({ badVersions: ['0.2.10'], minimumVersion: '0.2.22', maintenance: { active: true } }),
+    },
+    historyArtifacts: ['latest.yml', 'latest-mac.yml'],
+  })
+  assert.equal(run.decided.status, 0, run.decided.stdout + run.decided.stderr)
+  assert.equal(run.outputs.write, 'true')
+  assert.equal(run.signed.status, 0, run.signed.stdout + run.signed.stderr)
+  assert.equal(run.uploaded.status, 0, run.uploaded.stdout + run.uploaded.stderr)
+  assert.deepEqual(run.status.rollout, { version: '0.2.23', percent: 20 })
+  assert.deepEqual(run.status.badVersions, ['0.2.10'])
+  // 历史站目录里原来没有状态文件：照星芒站线上那份整份抄过来再写放量（#2272：过桥的星芒包读历史站目录时
+  // 维护提示、远程开关这些全按这一份）。
+  assert.deepEqual(run.historyStatus.rollout, { version: '0.2.23', percent: 20 })
+  assert.deepEqual(run.historyStatus.badVersions, ['0.2.10'])
+  assert.equal(run.historyStatus.minimumVersion, '0.2.22')
+  assert.deepEqual(run.historyStatus.maintenance, { active: true })
+  assert.match(run.decided.stdout, /历史站线上还没有 service-status\.json，照星芒站线上那份抄一份/)
+  assert.equal(inspectStatusSignature(run.status, [rolloutSigner.publicKey]), 'signed')
+  assert.equal(inspectStatusSignature(run.historyStatus, [rolloutSigner.publicKey]), 'signed')
+  assert.match(run.log, /^aws s3 cp \S+\/rollout-status\.json s3:\/\/stub\/xingmang-manager\/service-status\.json /m)
+  assert.match(run.log, /^aws s3 cp \S+\/rollout-status-api\.json s3:\/\/stub\/xingmang-manager-api\/service-status\.json /m)
+  assert.match(run.summary, /### 分批放量（星芒站那套包）/)
+  assert.match(run.summary, /### 分批放量（历史站那套包）/)
+  assert.match(run.uploaded.stdout, /历史站：客户会用的地址已经读到新的分批放量/)
+
+  // 历史站已经有自己那份：只叠在它自己那份上。
+  const own = runRolloutSteps({
+    live: { 'latest.yml': manifestText('0.2.22', 'windows'), 'service-status.json': JSON.stringify({ badVersions: ['0.2.10'], minimumVersion: '0.2.22' }) },
+    historyArtifacts: ['latest.yml'],
+    historyLive: { 'service-status.json': signedForRollout({ badVersions: ['0.2.5'] }) },
+  })
+  assert.equal(own.uploaded.status, 0, own.uploaded.stdout + own.uploaded.stderr)
+  assert.deepEqual(own.historyStatus.badVersions, ['0.2.5'])
+  assert.equal(own.historyStatus.minimumVersion, undefined)
+
+  // 快修选 100、星芒站那份已经签好不用动：历史站照样整份抄过去、签上再传，历史站目录里不能没有状态文件。
+  const quickFix = runRolloutSteps({
+    rollout: '100',
+    live: { 'latest.yml': manifestText('0.2.22', 'windows'), 'service-status.json': signedForRollout({ badVersions: ['0.2.10'] }) },
+    historyArtifacts: ['latest.yml'],
+  })
+  assert.equal(quickFix.outputs.write, 'true')
+  assert.equal(quickFix.uploaded.status, 0, quickFix.uploaded.stdout + quickFix.uploaded.stderr)
+  assert.deepEqual(quickFix.historyStatus.badVersions, ['0.2.10'])
+  assert.equal(inspectStatusSignature(quickFix.historyStatus, [rolloutSigner.publicKey]), 'signed')
+  assert.match(quickFix.log, /xingmang-manager-api\/service-status\.json/)
+  assert.doesNotMatch(quickFix.log, /s3:\/\/stub\/xingmang-manager\/service-status\.json/)
+})
+
+test('a site whose status file needs nothing is left alone while the other one is written', posixOnly, () => {
+  // 星芒站这边是重跑（线上清单已是这一版、放量已经停在 0），历史站那边第一次发。
+  const paused = signedForRollout({ rollout: { version: '0.2.23', percent: 0 } })
+  const run = runRolloutSteps({
+    live: { 'latest.yml': manifestText('0.2.23', 'windows'), 'latest-mac.yml': manifestText('0.2.23', 'mac'), 'service-status.json': paused },
+    historyArtifacts: ['latest.yml', 'latest-mac.yml'],
+  })
+  assert.equal(run.decided.status, 0, run.decided.stdout + run.decided.stderr)
+  assert.equal(run.outputs.write, 'true')
+  assert.equal(run.uploaded.status, 0, run.uploaded.stdout + run.uploaded.stderr)
+  assert.deepEqual(run.status, JSON.parse(paused))
+  assert.deepEqual(run.historyStatus.rollout, { version: '0.2.23', percent: 20 })
+  const uploads = run.log.trim().split('\n')
+  assert.equal(uploads.length, 1, run.log)
+  assert.match(uploads[0], /s3:\/\/stub\/xingmang-manager-api\/service-status\.json/)
+
+  // 历史站读不到：两个站都停在换清单之前，星芒站也不传。
+  const busy = runRolloutSteps({ historyArtifacts: ['latest.yml'], historyLive: {}, statusCode: 503 })
+  assert.notEqual(busy.decided.status, 0)
+  assert.equal(busy.log, '')
+})
+
+// 换清单那一步真的跑一遍（两个站）：aws 桩按先后记下每一次写，curl 桩按目录从「线上」取。两个站的
+// 备份都做完才开始换；各站的备份、新清单都落在各自的目录。
+function runManifestStep({ artifacts, historyArtifacts = null, live = {}, historyLive = {} }) {
+  const step = publishJob.steps.find((entry) => /Publish the update manifests/.test(entry.name || ''))
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-publish-manifests-'))
+  const binDirectory = path.join(workspace, 'bin')
+  const servedRoot = path.join(workspace, 'served')
+  fs.mkdirSync(binDirectory)
+  fs.symlinkSync(path.join(root, 'scripts'), path.join(workspace, 'scripts'))
+  fs.symlinkSync(path.join(root, 'node_modules'), path.join(workspace, 'node_modules'))
+  for (const [directory, files] of [['release-artifacts', artifacts], ['release-artifacts-api', historyArtifacts], ['served/xingmang-manager', live], ['served/xingmang-manager-api', historyLive]]) {
+    if (files === null) continue
+    fs.mkdirSync(path.join(workspace, directory), { recursive: true })
+    for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(workspace, directory, name), text)
+  }
+  const logPath = path.join(workspace, 'writes.log')
+  const curlStub = `#!/bin/bash
+output=''
+while [ "$#" -gt 1 ]; do
+  if [ "$1" = '--output' ]; then output=$2; shift; fi
+  shift
+done
+key=\${1#https://*/}
+if [ -f ${JSON.stringify(servedRoot)}/"$key" ]; then cp ${JSON.stringify(servedRoot)}/"$key" "$output"; printf 200; else printf 404; fi
+`
+  const awsStub = `#!/bin/bash
+printf '%s <- %s\\n' "\${4#s3://*/}" "$(head -c 200 "$3" | grep -m1 '^version:' || true)" >> ${JSON.stringify(logPath)}
+`
+  for (const [name, body] of [['curl', curlStub], ['aws', awsStub]]) {
+    const executable = path.join(binDirectory, name)
+    fs.writeFileSync(executable, body)
+    fs.chmodSync(executable, 0o755)
+  }
+  const result = spawnSync(SHELL_PATH, ['-c', step.run], {
+    cwd: workspace,
+    encoding: 'utf8',
+    env: {
+      PATH: `${binDirectory}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+      HOME: workspace,
+      RUNNER_TEMP: workspace,
+      PACKAGE_VERSION: '0.2.26',
+      OBJECT_PREFIX: 'xingmang-manager',
+      API_OBJECT_PREFIX: 'xingmang-manager-api',
+      R2_ACCOUNT_ID: 'stub',
+      R2_BUCKET: 'stub',
+      PUBLIC_BASE: 'https://updates.example.test/xingmang-manager',
+      API_PUBLIC_BASE: 'https://updates.example.test/xingmang-manager-api',
+      SITES: historyArtifacts ? 'xm api' : 'xm',
+    },
+  })
+  const writes = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').trim().split('\n') : []
+  fs.rmSync(workspace, { recursive: true, force: true })
+  return { status: result.status, output: result.stdout + result.stderr, writes }
+}
+
+test('both sites are backed up before either site switches its manifests', posixOnly, () => {
+  const run = runManifestStep({
+    artifacts: { 'latest.yml': manifestText('0.2.26', 'xm windows') },
+    historyArtifacts: { 'latest.yml': manifestText('0.2.26', 'api windows') },
+    live: { 'latest.yml': manifestText('0.2.25', 'xm old') },
+  })
+  assert.equal(run.status, 0, run.output)
+  assert.deepEqual(run.writes, [
+    'xingmang-manager/manifests/0.2.25/latest.yml <- version: 0.2.25',
+    'xingmang-manager/manifests/0.2.26/latest.yml <- version: 0.2.26',
+    'xingmang-manager-api/manifests/0.2.26/latest.yml <- version: 0.2.26',
+    'xingmang-manager/latest.yml <- version: 0.2.26',
+    'xingmang-manager-api/latest.yml <- version: 0.2.26',
+  ])
+  assert.match(run.output, /已备份星芒站线上的 latest\.yml（0\.2\.25）/)
+  assert.match(run.output, /历史站线上还没有 latest\.yml，这次不用备份/)
+
+  // 历史站读不到旧清单：星芒站那边一份都不换。
+  const workspaceBroken = runManifestStep({
+    artifacts: { 'latest.yml': manifestText('0.2.26', 'xm windows') },
+    historyArtifacts: { 'latest.yml': manifestText('0.2.26', 'api windows') },
+    historyLive: { 'latest.yml': '<!doctype html><html></html>' },
+  })
+  assert.notEqual(workspaceBroken.status, 0)
+  assert.ok(workspaceBroken.writes.every((line) => line.includes('/manifests/')), workspaceBroken.writes.join('\n'))
+})
+
+test('the publish job only goes on with both sites when the history-site set actually arrived', posixOnly, () => {
+  const feed = publishJob.steps.find((step) => step.id === 'feed')
+  function run({ bothSites, history = true, apiPrefix = publishJob.env.API_OBJECT_PREFIX }) {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-publish-feed-'))
+    try {
+      for (const name of ['scripts', 'node_modules', 'package.json']) fs.symlinkSync(path.join(root, name), path.join(workspace, name))
+      if (history) {
+        fs.mkdirSync(path.join(workspace, 'release-artifacts-api'))
+        fs.writeFileSync(path.join(workspace, 'release-artifacts-api', 'latest-mac.yml'), 'version: 0.2.26\n')
+      }
+      const outputPath = path.join(workspace, 'github-output')
+      const result = spawnSync(SHELL_PATH, ['-c', feed.run], {
+        cwd: workspace,
+        encoding: 'utf8',
+        env: {
+          PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`,
+          HOME: workspace,
+          GITHUB_OUTPUT: outputPath,
+          OBJECT_PREFIX: publishJob.env.OBJECT_PREFIX,
+          API_OBJECT_PREFIX: apiPrefix,
+          BOTH_SITES: String(bothSites),
+        },
+      })
+      return { status: result.status, output: result.stdout + result.stderr, outputs: readOutputs(outputPath) }
+    } finally {
+      fs.rmSync(workspace, { recursive: true, force: true })
+    }
+  }
+  const both = run({ bothSites: true })
+  assert.equal(both.status, 0, both.output)
+  assert.equal(both.outputs.sites, 'xm api')
+  assert.equal(both.outputs.base, 'https://updatesnew.shenfengwl.fun/xingmang-manager')
+  assert.equal(both.outputs.api_base, 'https://updatesnew.shenfengwl.fun/xingmang-manager-api')
+  // 只发 Linux：只有星芒站。
+  assert.equal(run({ bothSites: false, history: false }).outputs.sites, 'xm')
+  // 出了 Windows / macOS 的包，历史站那套却没下来：停下。
+  const missing = run({ bothSites: true, history: false })
+  assert.notEqual(missing.status, 0)
+  assert.match(missing.output, /::error::这次出了 Windows 或 macOS 的包，却没有历史站那套/)
+  // 上传前缀跟客户端认的目录对不上：停下。
+  const mismatch = run({ bothSites: true, apiPrefix: 'xingmang-manager-history' })
+  assert.notEqual(mismatch.status, 0)
+  assert.match(mismatch.output, /::error::更新目录.*和上传用的前缀.*对不上/)
 })

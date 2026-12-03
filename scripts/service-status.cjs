@@ -881,8 +881,10 @@ function escapeWorkflowCommand(text) {
  * 开跑之前：只打在发布作业里的提示，批的人点下去以后才看得到。预览不碰凭据、不写线上，先跑完，
  * 批的人在同一个页面上看到「批了以后线上是什么样」和提示，再决定批不批。
  */
-function buildApprovalSummary(lines, warnings) {
-  const parts = ['### 批准以后，线上的状态文件会是这样', '']
+function buildApprovalSummary(lines, warnings, siteLabel = null) {
+  // 0.2.26 起两个站各一份状态文件，按站各算一遍（--site），摘要里分开写。
+  const heading = siteLabel === null ? '### 批准以后，线上的状态文件会是这样' : `### 批准以后，${siteLabel}那套包的状态文件会是这样`
+  const parts = [heading, '']
   for (const line of lines) parts.push(`- ${line}`)
   parts.push('', '按现在线上那一份算的。批之前要是别的运行改过它，发布时会照改过的重算一遍。')
   if (warnings.length) {
@@ -905,23 +907,36 @@ function parseArguments(argv) {
   return options
 }
 
+const SITE_LABELS = Object.freeze({ xm: '星芒站', api: '历史站' })
+
 function main(argv) {
-  const options = parseArguments(argv)
-  if (!options.current || !options.output) throw new StatusInputError('用法：service-status.cjs --current <file> --output <file> [--maintenance on|off|keep] [--message …] [--until …] [--bad-versions …] [--rollout …] [--minimum-version …] [--published-versions …] [--published-dates …] [--tool-route-rewrite keep|targeted|merge] [--account-groups …] [--cli-models …] [--known-issue …] [--known-issue-scope …] [--payment-methods-off …] [--features-off …] [--summary <file>]')
-  // 工作流只在线上返回 404 时删掉这个文件；文件在就必须读得懂。
-  const currentText = fs.existsSync(options.current) ? fs.readFileSync(options.current, 'utf8') : null
-  const now = new Date()
-  const current = parseCurrentStatus(currentText)
-  const next = applyStatusChanges(current, options, now)
-  fs.writeFileSync(options.output, `${JSON.stringify(next, null, 2)}\n`)
-  const lines = describeStatus(next)
-  for (const line of lines) console.log(line)
-  const warnings = describeStatusWarnings(current, next, options, now)
-  // 线上那份撤回名单那几项没签名或签名对不上：这次签上就等于替它们背书，批之前要知道（D85）。
-  const signatureWarning = describeLiveSignatureWarning(currentText === null ? null : current, readPinnedPublicKeys())
-  if (signatureWarning) warnings.push(signatureWarning)
-  for (const warning of warnings) console.log(`::warning::${escapeWorkflowCommand(warning)}`)
-  if (options.summary) fs.appendFileSync(options.summary, buildApprovalSummary(lines, warnings))
+  const { site, ...options } = parseArguments(argv)
+  if (!options.current || !options.output) throw new StatusInputError('用法：service-status.cjs --current <file> --output <file> [--maintenance on|off|keep] [--message …] [--until …] [--bad-versions …] [--rollout …] [--minimum-version …] [--published-versions …] [--published-dates …] [--tool-route-rewrite keep|targeted|merge] [--account-groups …] [--cli-models …] [--known-issue …] [--known-issue-scope …] [--payment-methods-off …] [--features-off …] [--summary <file>] [--site xm|api]')
+  // 0.2.26 起两个站各一份状态文件（yoyo 2026-12-03 选「两包」），工作流按站各跑一遍；--site 只是让说的话、
+  // 提示和摘要带上是哪个站，算法一样。不带 --site 时和分站以前一字不差。
+  if (site !== undefined && !Object.hasOwn(SITE_LABELS, site)) throw new StatusInputError(`不认识的站：${site}（只认 xm 或 api）`)
+  const label = site === undefined ? null : SITE_LABELS[site]
+  const prefix = label === null ? '' : `${label}：`
+  try {
+    // 工作流只在线上返回 404 时删掉这个文件；文件在就必须读得懂。
+    const currentText = fs.existsSync(options.current) ? fs.readFileSync(options.current, 'utf8') : null
+    const now = new Date()
+    const current = parseCurrentStatus(currentText)
+    const next = applyStatusChanges(current, options, now)
+    fs.writeFileSync(options.output, `${JSON.stringify(next, null, 2)}\n`)
+    const lines = describeStatus(next)
+    if (label !== null) console.log(`== ${label}那套包`)
+    for (const line of lines) console.log(line)
+    const warnings = describeStatusWarnings(current, next, options, now)
+    // 线上那份撤回名单那几项没签名或签名对不上：这次签上就等于替它们背书，批之前要知道（D85）。
+    const signatureWarning = describeLiveSignatureWarning(currentText === null ? null : current, readPinnedPublicKeys())
+    if (signatureWarning) warnings.push(signatureWarning)
+    for (const warning of warnings) console.log(`::warning::${escapeWorkflowCommand(`${prefix}${warning}`)}`)
+    if (options.summary) fs.appendFileSync(options.summary, buildApprovalSummary(lines, warnings, label))
+  } catch (error) {
+    if (prefix && error instanceof StatusInputError) throw new StatusInputError(`${prefix}${error.message}`)
+    throw error
+  }
 }
 
 if (require.main === module) {
