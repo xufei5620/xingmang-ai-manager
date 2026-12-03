@@ -138,6 +138,18 @@ test('beforePack only lets a marked Linux build through, local or unsigned relea
   }
 })
 
+test('the history-site package is built for Windows and macOS only for now', () => {
+  const linux = runBeforePack('linux', { XINGMANG_LINUX_PACKAGE: '1', XINGMANG_LOCAL_BUILD: '1', XINGMANG_PACKAGE_SITE: 'api' })
+  assert.notEqual(linux.status, 0)
+  assert.match(linux.stderr, /Linux 安装包暂时只出星芒站那套/)
+  const mainSite = runBeforePack('linux', { XINGMANG_LINUX_PACKAGE: '1', XINGMANG_LOCAL_BUILD: '1', XINGMANG_PACKAGE_SITE: 'xm' })
+  assert.equal(mainSite.status, 0, mainSite.stderr)
+  for (const platform of ['win32', 'darwin']) {
+    const other = runBeforePack(platform, { XINGMANG_LOCAL_BUILD: '1', XINGMANG_PACKAGE_SITE: 'api' })
+    assert.equal(other.status, 0, `${platform}: ${other.stderr}`)
+  }
+})
+
 test('afterPack takes group and other write off the Linux payload only', { skip: process.platform === 'win32' }, (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-linux-after-pack-'))
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }))

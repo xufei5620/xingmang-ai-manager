@@ -116,7 +116,8 @@
 - `update-install-prompt.ts` — 这次运行里在后台下好的新版本先跳框问要不要现在装（默认按钮「稍后再说」，等几秒没人打字再弹，每个版本每次运行最多问一次）；没装的 Mac 在装的时候不弹窗口时，等电脑 10 分钟没人碰或锁屏、窗口都缩着、没在装工具、工具没在干活、加速没开时自己装，借打开时装那条「试过了」记录每版只试一次；不含 Electron 依赖
 - `installed-release.ts` — 「这次启动是不是刚更新完 / 这一版改了什么」：记住上次运行的版本，升了就带一次性标记，更新说明读打包时写进的 `dist-electron/release-notes.json`（断网也能显示）；装回旧版不算更新
 - `update-state-log.ts` — 更新状态那条日志只在阶段、版本、错误变了或下载进度跨过 10% 一档时才记，免得一次下载刷掉反馈报告里的几百条（第二十六批 B）
-- `app-download-page.ts` — 星芒安装包手动下载页的唯一常量，自动更新走不通时给的退路；主进程外链白名单与渲染层都读它（I12 全等匹配），所以零运行时依赖
+- `app-download-page.ts` — 星芒安装包手动下载页的唯一常量，自动更新走不通时给的退路；主进程外链白名单与渲染层都读它（I12 全等匹配），所以零运行时依赖。历史站那套包去 docs-sub 的同一节（`appReleaseDownloadUrlFor`）
+- `package-site.ts` — 这一包是哪个站的（`XINGMANG_PACKAGE_SITE` 打包时写进 package.json 的 `xingmangPackageSite`，只有历史站那套写）：认包里那一项、登录框默认的账号来源；主进程读它换外链白名单里的两条教程页，经 `platform:get-capabilities` 的 `packageSite` 告诉界面。零运行时依赖
 
 ## 设置与本地数据
 - `app-settings.ts` — 应用设置 `settings.json` 的类型、默认值、解析、合并与原子写入（读写走 safe-local-data，I8）：主题、缩放、关闭行为、下载源顺序、线路偏好、Codex 汉化等；新字段遵守「缺省 = 旧行为」，启动时只在格式真变了才重写；被 main、ipc、system-service、画布窗口等十来处引用

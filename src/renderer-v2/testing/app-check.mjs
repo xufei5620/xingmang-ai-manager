@@ -258,6 +258,34 @@ for (const [label, query, url] of [
   } finally { await page.close() }
 })
 
+// 历史站那套包（yoyo 2026-12-03 选「两包」，主进程读包里的 xingmangPackageSite）：没登录时的客服、登录框默认的
+// 账号来源、下载页都换成历史站的；两种账号照样都能登，登了星芒账号以后客服照旧按账号走。
+test('a history-site package defaults signed-out support, the login source and the download page to the history site', async () => {
+  const opened = (page) => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'openExternal').map((entry) => entry.args[0]))
+  const page = await open('guest=1&apiPackage=1')
+  try {
+    await checkSupportQr(page, page.getByTestId('welcome-support'), historicalSupportUrl)
+    await page.getByTestId('welcome-help').click()
+    const dialog = await checkSupportDialog(page, historicalSupportUrl)
+    await dialog.getByTestId('support-more-download').click()
+    await expect.poll(() => opened(page)).toEqual([historicalSupportUrl, 'https://docs-sub.solov.cc/guide/manager#download-installers'])
+    await page.getByTestId('welcome-login').click()
+    const source = page.getByTestId('auth-source')
+    await expect(source.getByRole('button', { name: '历史账号', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.getByTestId('login-account')).toHaveAttribute('placeholder', '输入历史账号的注册邮箱')
+    await source.getByRole('button', { name: '星芒账号', exact: true }).click()
+    await expect(source.getByRole('button', { name: '星芒账号', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.getByTestId('login-account')).toHaveAttribute('placeholder', '注册时填写的用户名或邮箱')
+    await clean(page)
+  } finally { await page.close() }
+  const signedIn = await open('apiPackage=1')
+  try {
+    await signedIn.getByTestId('shell-topbar').getByRole('button', { name: '帮助与客服', exact: true }).click()
+    await checkSupportDialog(signedIn, defaultSupportUrl)
+    await clean(signedIn)
+  } finally { await signedIn.close() }
+})
+
 // 账号没开通某个工具（签密钥时服务端说分组不可用）：横幅和卡片都给「联系客服」，开的是帮助框里的客服二维码，
 // 不再把人送进帮不上忙的配置框（0.2.22 打磨 B5，主路卡点 F5）。
 test('a tool the account has not enabled sends the customer to support from the banner and the card', async () => {
@@ -7720,6 +7748,24 @@ for (const [label, code, reason] of [
     await bubble.getByRole('button', { name: '打开下载页', exact: true }).click()
     await expect.poll(opened).toEqual([downloadPage, downloadPage])
     assert.equal(await page.getByRole('dialog', { name: '重启并安装更新？' }).count(), 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 历史站那套包：版本更新卡的「打开下载页」去历史站教程页的同一节（设置页自己读平台能力）。
+test('a history-site package sends the version card download page to the history site', async () => {
+  const page = await open('updateCheckFail=1&apiPackage=1')
+  try {
+    const updates = await openVersionCard(page)
+    await page.evaluate(() => window.v2Test.emit('onUpdateState', {
+      phase: 'error', currentVersion: '0.1.31', availableVersion: '0.1.32', releaseName: null, releaseNotesText: null,
+      checkedAt: new Date().toISOString(), progress: null, failedStep: 'download',
+      error: { code: 'UPDATE_DOWNLOAD_STALLED', message: '连接更新服务器超时，请检查网络后重试。' }, development: true,
+    }))
+    const notice = updates.getByTestId('updates-failure-download')
+    await notice.getByRole('button', { name: '打开下载页', exact: true }).click()
+    const opened = () => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'openExternal').map((entry) => entry.args[0]))
+    await expect.poll(opened).toEqual(['https://docs-sub.solov.cc/guide/manager#download-installers'])
     await clean(page)
   } finally { await page.close() }
 })

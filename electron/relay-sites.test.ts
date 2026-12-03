@@ -48,6 +48,13 @@ describe('relay site registry', () => {
     expect(resolveSupportServiceUrl({ authenticated: true, siteId: 'solov-api' })).toBe(sub2ApiSupportServiceUrl)
     expect(resolveSupportServiceUrl({ authenticated: true, realmId: 'api-account' })).toBe(sub2ApiSupportServiceUrl)
   })
+  it('sends signed-out customers of the history-site package to the history-site support, and keeps signed-in ones on their account', () => {
+    expect(resolveSupportServiceUrl(null, 'api')).toBe(sub2ApiSupportServiceUrl)
+    expect(resolveSupportServiceUrl({ authenticated: false, siteId: 'solov', realmId: 'xm-account' }, 'api')).toBe(sub2ApiSupportServiceUrl)
+    expect(resolveSupportServiceUrl(null, 'xm')).toBe(supportServiceUrl)
+    expect(resolveSupportServiceUrl({ authenticated: true, siteId: 'solov' }, 'api')).toBe(supportServiceUrl)
+    expect(resolveSupportServiceUrl({ authenticated: true, siteId: 'solov-api' }, 'xm')).toBe(sub2ApiSupportServiceUrl)
+  })
   it('registers one entry per real relay and routes the explicit api site to its own origin', () => {
     // D-10 dropped the 'sub2api' entry, a field-for-field duplicate of
     // 'solov'. One entry per distinct relay from here on: a second entry

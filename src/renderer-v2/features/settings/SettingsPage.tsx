@@ -78,6 +78,7 @@ import { useBackgroundWork } from '../../background-work'
 import type { V2Bridge } from '../../types'
 import type { ClaudeToggleResult, DataTransferImportPreview, DataTransferWorksSummary } from '../../../../electron/ipc-contract'
 import type { PlatformSystemState } from '../../../../electron/platform/contract'
+import type { PackageSite } from '../../../../electron/package-site'
 import { platformApi } from '../../platform-api'
 import type { BusinessActions } from '../../business-actions'
 
@@ -289,6 +290,8 @@ export function SettingsPage({
   const [accelerationAvailable, setAccelerationAvailable] = useState(false)
   // 同上，读回来之前不给「打开系统通知设置」，免得 Linux 上先出一颗点了没用的按钮。
   const [notificationSettingsOpenable, setNotificationSettingsOpenable] = useState(false)
+  // 这一包是哪个站的：版本卡的「打开下载页」去那个站的教程页。读回来之前按星芒站算（旧行为）。
+  const [packageSite, setPackageSite] = useState<PackageSite | undefined>(undefined)
   useEffect(() => {
     let current = true
     // 读不到平台就照旧显示工具的安装卸载，不出「卸载星芒」。
@@ -299,6 +302,7 @@ export function SettingsPage({
         setIsLinux(capability.platform === 'linux')
         setAccelerationAvailable(capability.acceleration !== false)
         setNotificationSettingsOpenable(canOpenNotificationSettings(capability.platform))
+        setPackageSite(capability.packageSite)
       })
       .catch(() => undefined)
     return () => { current = false }
@@ -771,6 +775,7 @@ export function SettingsPage({
         api={api}
         navigate={navigate}
         autoUpdate={(settings ?? appSettings)?.autoUpdate !== false}
+        packageSite={packageSite}
       />
     ),
   }

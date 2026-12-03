@@ -11,6 +11,7 @@ const fc = require('fast-check')
 const YAML = require('yaml')
 const { BUILD_MODE_ENVIRONMENT_NAMES } = require('./run-macos-free-build.cjs')
 const {
+  API_SITE_UPDATE_URL,
   DEFAULT_UPDATE_URL,
   LEGACY_UPDATE_URL,
   NEW_UPDATE_URL,
@@ -27,6 +28,8 @@ const {
   readRemoteManifest,
   resolveEmptyReleaseOutputDirectory,
   safeRelativeArtifactPath,
+  resolvePackageSite,
+  resolvePackageUpdateUrl,
   resolveUpdateUrlForVersion,
   validateLocalLinuxRelease,
   validateLocalRelease,
@@ -365,6 +368,47 @@ test('keeps legacy clients on the old bucket and sends 0.1.3+ builds to the new 
     XINGMANG_UPDATE_URL: 'https://updates.example.test/beta',
   }, '0.1.13').updateUrl, 'https://updates.example.test/beta/')
   assert.throws(() => resolveUpdateUrlForVersion('not-a-version'), { code: 'RELEASE_VERSION_INVALID' })
+})
+
+test('reads the package site strictly and treats an unset switch as the main site', () => {
+  for (const value of [undefined, '', 'xm']) assert.equal(resolvePackageSite({ XINGMANG_PACKAGE_SITE: value }), 'xm')
+  assert.equal(resolvePackageSite({}), 'xm')
+  assert.equal(resolvePackageSite({ XINGMANG_PACKAGE_SITE: 'api' }), 'api')
+  for (const value of ['API', ' api', 'api ', 'sub2api', 'solov-api', '1', 'true']) {
+    assert.throws(() => resolvePackageSite({ XINGMANG_PACKAGE_SITE: value }), { code: 'PACKAGE_SITE_INVALID' })
+  }
+})
+
+test('the history-site package gets its own update directory next to the main one', () => {
+  assert.equal(API_SITE_UPDATE_URL, 'https://updatesnew.shenfengwl.fun/xingmang-manager-api/')
+  assert.equal(new URL(API_SITE_UPDATE_URL).origin, new URL(NEW_UPDATE_URL).origin)
+  assert.equal(normalizeUpdateBaseUrl(API_SITE_UPDATE_URL), API_SITE_UPDATE_URL)
+  assert.equal(resolveUpdateUrlForVersion('0.2.26', 'api'), API_SITE_UPDATE_URL)
+  assert.equal(resolveUpdateUrlForVersion('0.2.26', 'xm'), NEW_UPDATE_URL)
+  assert.equal(resolveUpdateUrlForVersion('0.2.26'), NEW_UPDATE_URL)
+  assert.throws(() => resolveUpdateUrlForVersion('0.2.26', 'sub2api'), { code: 'PACKAGE_SITE_INVALID' })
+  assert.throws(() => resolveUpdateUrlForVersion('not-a-version', 'api'), { code: 'RELEASE_VERSION_INVALID' })
+
+  assert.equal(resolvePackageUpdateUrl({}, '0.2.26'), NEW_UPDATE_URL)
+  assert.equal(resolvePackageUpdateUrl({ XINGMANG_PACKAGE_SITE: 'api' }, '0.2.26'), API_SITE_UPDATE_URL)
+  assert.equal(resolvePackageUpdateUrl({ XINGMANG_PACKAGE_SITE: 'api', XINGMANG_UPDATE_URL: 'https://updates.example.test/beta' }, '0.2.26'), 'https://updates.example.test/beta/')
+  assert.equal(resolvePackageUpdateUrl({ XINGMANG_PACKAGE_SITE: 'api', XINGMANG_UPDATE_URL: 'http://127.0.0.1:8123' }, '0.2.26', { allowLocalHttp: true }), 'http://127.0.0.1:8123/')
+
+  assert.equal(validateReleaseEnvironment({ XINGMANG_PACKAGE_SITE: 'api' }, '0.2.26').updateUrl, API_SITE_UPDATE_URL)
+  assert.equal(validateReleaseEnvironment({ XINGMANG_PACKAGE_SITE: 'api' }).updateUrl, API_SITE_UPDATE_URL)
+  assert.equal(validateReleaseEnvironment({ XINGMANG_PACKAGE_SITE: 'xm' }, '0.2.26').updateUrl, NEW_UPDATE_URL)
+  assert.throws(() => validateReleaseEnvironment({ XINGMANG_PACKAGE_SITE: 'sub2api' }, '0.2.26'), { code: 'PACKAGE_SITE_INVALID' })
+})
+
+test('neither package can be pointed at the other site\'s update directory', () => {
+  for (const updateUrl of [NEW_UPDATE_URL, LEGACY_UPDATE_URL, NEW_UPDATE_URL.replace(/\/$/, ''), 'https://UPDATESNEW.shenfengwl.fun/xingmang-manager/']) {
+    assert.throws(() => resolvePackageUpdateUrl({ XINGMANG_PACKAGE_SITE: 'api', XINGMANG_UPDATE_URL: updateUrl }, '0.2.26'), { code: 'PACKAGE_SITE_UPDATE_URL_MISMATCH' })
+    assert.throws(() => validateReleaseEnvironment({ XINGMANG_PACKAGE_SITE: 'api', XINGMANG_UPDATE_URL: updateUrl }, '0.2.26'), { code: 'PACKAGE_SITE_UPDATE_URL_MISMATCH' })
+  }
+  for (const env of [{ XINGMANG_UPDATE_URL: API_SITE_UPDATE_URL }, { XINGMANG_PACKAGE_SITE: 'xm', XINGMANG_UPDATE_URL: API_SITE_UPDATE_URL.replace(/\/$/, '') }]) {
+    assert.throws(() => resolvePackageUpdateUrl(env, '0.2.26'), { code: 'PACKAGE_SITE_UPDATE_URL_MISMATCH' })
+    assert.throws(() => validateReleaseEnvironment(env, '0.2.26'), { code: 'PACKAGE_SITE_UPDATE_URL_MISMATCH' })
+  }
 })
 
 test('fails formal release preflight without a certificate and fixed publisher', () => {

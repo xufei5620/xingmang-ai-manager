@@ -199,6 +199,16 @@ npm view electron time --json --registry=https://registry.npmjs.org/ | Select-St
 $env:XINGMANG_UPDATE_URL = 'https://updatesnew.shenfengwl.fun/xingmang-manager/'
 ```
 
+### 哪个站的包（`XINGMANG_PACKAGE_SITE`）
+
+yoyo 2026-12-03 定：0.2.26 起每版出两套包，星芒站一套、历史站一套。打包时用 `XINGMANG_PACKAGE_SITE` 选，只认 `xm` 和 `api`，不写就是 `xm`，拼错直接不出包。
+
+- **星芒站那套（不写或 `xm`）**：跟加这个开关以前完全一样，包里一个字节都不差（`scripts/macos-build-config.test.cjs` 钉住）。
+- **历史站那套（`api`）**：更新地址是 `https://updatesnew.shenfengwl.fun/xingmang-manager-api/`（同一个桶、另一个目录，`latest.yml`、`latest-mac.yml`、`service-status.json` 各一份）；包里的 `package.json` 多一项 `xingmangPackageSite: 'api'`，主进程据此让登录框默认历史账号、没登录时的客服用历史站的、「打开下载页」和 Claude 桌面端「下载离线安装包」去 docs-sub（`electron/package-site.ts`）。Windows 线路2 的洛杉矶镜像只放行星芒站目录里的文件，历史站那套不换镜像，一律走线路1。
+- 两套的应用身份、名字、图标、安装文件名、Mac 签名证书都一样：一台电脑上只有一个星芒，装另一套直接覆盖，账号和设置都留着。两套都能登两种账号，这一条不能拿掉：0.2.25 及以前的客户端只认星芒站目录的 `latest.yml`，老的历史账号客户都挂在上面。
+- 显式给的 `XINGMANG_UPDATE_URL` 是另一个站的标准目录时拒绝出包（`resolvePackageUpdateUrl`），发布前置检查读的也是这一包要发去的那个目录。Linux 暂时只出星芒站那套。
+- `npm run release:build:unsigned`、`npm run dist:mac:free` 都认这个变量；publish-release 出两套、上传历史站目录、COS 同步和教程站另做，做好前历史站目录还是空的。
+
 ## 4. 静态更新目录
 
 当前静态源使用 Cloudflare R2，按版本分为两个更新桶：
