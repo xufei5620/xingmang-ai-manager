@@ -3370,6 +3370,7 @@ describe('registerIpcHandlers', () => {
       isMac: process.platform === 'darwin',
     })
     expect(handler(trustedEvent())).not.toHaveProperty('processElevated')
+    expect(handler(trustedEvent())).not.toHaveProperty('packageSite')
     expect(() => handler(trustedEvent('https://attacker.example/'))).toThrow(
       '已拒绝来自非应用页面的操作请求',
     )
@@ -3380,7 +3381,31 @@ describe('registerIpcHandlers', () => {
     const handler = electronMocks.handlers.get('platform:get-capabilities')!
 
     expect(handler(trustedEvent())).toMatchObject({ architecture: process.arch, processElevated: true })
+    expect(handler(trustedEvent())).not.toHaveProperty('packageSite')
     expect(Object.isFrozen(handler(trustedEvent()))).toBe(true)
+  })
+
+  it('tells the renderer it runs the history-site package, and says nothing for the default package', () => {
+    register(serviceStub(), undefined, undefined, undefined, undefined, undefined, {}, { packageSite: 'api' })
+    const handler = electronMocks.handlers.get('platform:get-capabilities')!
+
+    expect(handler(trustedEvent())).toMatchObject({ architecture: process.arch, packageSite: 'api' })
+    expect(handler(trustedEvent())).not.toHaveProperty('processElevated')
+    expect(Object.isFrozen(handler(trustedEvent()))).toBe(true)
+  })
+
+  it('reports both the elevated process and the history-site package when both hold', () => {
+    register(serviceStub(), undefined, undefined, undefined, undefined, undefined, {}, { windowsProcessElevated: true, packageSite: 'api' })
+    const handler = electronMocks.handlers.get('platform:get-capabilities')!
+
+    expect(handler(trustedEvent())).toMatchObject({ processElevated: true, packageSite: 'api' })
+  })
+
+  it('treats an explicit default-site package exactly like an unmarked one', () => {
+    register(serviceStub(), undefined, undefined, undefined, undefined, undefined, {}, { packageSite: 'xm' })
+    const handler = electronMocks.handlers.get('platform:get-capabilities')!
+
+    expect(handler(trustedEvent())).not.toHaveProperty('packageSite')
   })
 
   it('routes Python 3.12 installation through the trusted service and runtime log', async () => {

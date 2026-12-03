@@ -200,7 +200,7 @@ import {
 import type { UpdateSnapshot } from './updater'
 import { buildUpdateStateLogDetail, createUpdateStateLogFilter } from './update-state-log'
 import { createLastRunVersionStore, hasPriorRunRecord, readBundledReleaseNotes, resolveInstalledRelease } from './installed-release'
-import { appReleaseDownloadUrl } from './app-download-page'
+import { appReleaseDownloadUrlFor } from './app-download-page'
 import { createReleaseGuardStore } from './release-guard-store'
 import { resolveCliModelHints } from './cli-model-hints-store'
 import type { AccountGroupHints } from './managed-cli-groups'
@@ -222,7 +222,8 @@ import {
 import { buildStartupFailureDialog, classifyStorageFailure, dataDriveLetter } from './startup-failure'
 import { installMainWindowFrameNavigationGuard } from './platform/frame-navigation'
 import { codexDesktopStoreUrl } from './codex-desktop-install-failure'
-import { claudeDesktopOfflinePackagesUrl } from './claude-desktop-install-failure'
+import { claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'
+import { resolvePackageSite } from './package-site'
 import { createCodexRemote } from './bootstrap/codex-remote'
 import { createCodexRemoteKeepAwake } from './codex-remote-keep-awake'
 import { remoteChannelsReadyToEnable, type CodexRemoteReleaseAction } from './codex-remote-service'
@@ -242,7 +243,10 @@ const applicationPackage = require('../package.json') as {
   xingmangLocalBuild?: unknown
   xingmangTestingBuild?: unknown
   xingmangUnsignedRelease?: unknown
+  xingmangPackageSite?: unknown
 }
+// 哪个站的包（package-site.ts）：只有历史站那套在包里写了这一项，读不到就是星芒站，跟以前一样。
+const packageSite = resolvePackageSite(applicationPackage.xingmangPackageSite)
 
 const nonSiteExternalUrlAllowlist = [
   'https://nodejs.org/',
@@ -255,9 +259,10 @@ const nonSiteExternalUrlAllowlist = [
   // Codex 桌面端装不上时错误框里的「前往微软商店安装」（第十九批 5）。
   codexDesktopStoreUrl,
   // Claude Desktop 装不上时错误框里的「下载离线安装包」：教程站「备用安装包」那一节（D64）。
-  claudeDesktopOfflinePackagesUrl,
-  // 「必须更新」那层提示里自动更新走不通时的「打开下载页」。
-  appReleaseDownloadUrl,
+  // 历史站那套包换成历史站教程页的同一节，每套包只放行自己那一条。
+  claudeDesktopOfflinePackagesUrlFor(packageSite),
+  // 「必须更新」那层提示里自动更新走不通时的「打开下载页」，同上按这一包是哪个站的。
+  appReleaseDownloadUrlFor(packageSite),
   // 手机遥控卡飞书那块的「打开飞书开放平台」（YF-4，yoyo 2026-11-11 北京 20:47 亲手打字「飞书网址加」）：
   // 只这一条，带别的路径、参数的照样拦下。
   feishuDeveloperConsoleUrl,
@@ -2837,6 +2842,7 @@ if (!hasSingleInstanceLock) {
       },
       // 自带 Administrator、关了 UAC、右键以管理员身份运行：装东西不弹授权窗口，界面别说会弹（已知19）。
       windowsProcessElevated: windowsCliExecution.highIntegrity === true,
+      packageSite,
       getWindowCapabilities: () => ({
         tray: applicationTray?.available ?? false,
         notifications: desktopNotifications.getCapability().supported,

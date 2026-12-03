@@ -10,6 +10,7 @@
  * 这个模块同时给主进程和渲染层用（渲染层靠 claudeDesktopInstallFailedPrefix 认出
  * 这一类），所以和 codex-desktop-install-failure.ts 一样不许引 Node。
  */
+import type { PackageSite } from './package-site'
 
 /**
  * Claude 官网的下载页：首页「去官网下载」和错误框「前往 Claude 官网」打开的都是它。
@@ -23,6 +24,14 @@ export const claudeDesktopDownloadPageUrl = 'https://claude.com/download'
  * main.ts 的外链白名单按全等匹配收录这一条（I12），锚点是教程站页面上现成的。
  */
 export const claudeDesktopOfflinePackagesUrl = 'https://docs-new.solov.cc/guide/manager#offline-packages'
+
+/** 历史站那套包（package-site.ts）的「下载离线安装包」：历史站教程页的同一节。 */
+export const apiSiteClaudeDesktopOfflinePackagesUrl = 'https://docs-sub.solov.cc/guide/manager#offline-packages'
+
+/** 这一包的「下载离线安装包」去哪：星芒站那套（缺省）照旧是 claudeDesktopOfflinePackagesUrl。 */
+export function claudeDesktopOfflinePackagesUrlFor(site: PackageSite | undefined): string {
+  return site === 'api' ? apiSiteClaudeDesktopOfflinePackagesUrl : claudeDesktopOfflinePackagesUrl
+}
 
 /** 安装失败那句话的开头；渲染层 operation-error.ts 按它归到 claudeDesktopInstallFailed。 */
 export const claudeDesktopInstallFailedPrefix = 'Claude Desktop 未能安装'

@@ -43,6 +43,12 @@ describe('resolveDirectUpdateFeed', () => {
     }
   })
 
+  it('keeps the history-site package on its own update directory: the mirror only carries the main one', () => {
+    // 历史站那套包（XINGMANG_PACKAGE_SITE=api）写进 app-update.yml 的是另一个目录，镜像白名单里没有它。
+    const historyConfig = 'provider: generic\nurl: https://updatesnew.shenfengwl.fun/xingmang-manager-api/\nupdaterCacheDirName: xingmang-ai-manager-updater\n'
+    expect(resolveDirectUpdateFeed(historyConfig, directWindows)).toBeNull()
+  })
+
   it('preserves explicit build-time update URLs and every non-default channel configuration', () => {
     for (const url of [
       'https://updatesnew.shenfengwl.fun/xingmang-manager/beta/',
