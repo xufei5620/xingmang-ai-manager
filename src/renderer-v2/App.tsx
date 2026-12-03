@@ -171,6 +171,9 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   const featuresOff: readonly RemoteFeatureId[] = update?.featuresOff ?? []
   const [workspaceEntered, setWorkspaceEntered] = useState(false)
   const [tourOpen, setTourOpen] = useState(false)
+  // 引导最后一步点了「打开」：工具窗口这时在最前面，导览这一刻不弹，只记成待看。客户切回星芒
+  //（窗口离开过再拿回焦点）或下次打开软件时，回到首页再接着弹（yoyo 2026-12-03「导览延后」）。
+  const [tourDeferred, setTourDeferred] = useState(false)
   const [auth, setAuth] = useState<AuthMode | null>(null)
   // 登录框要预先对准的保存账号（#480）；只有「重新登录该账号」给，关框就清。
   const [authTarget, setAuthTarget] = useState<LoginTarget | null>(null)
@@ -298,7 +301,14 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     chineseSuspended: featuresOff.includes('codex-desktop-chinese') })
   const closeAccountDialogs = useCallback(() => { setConfigTool(null); setExternalClient(null) }, [])
   const leaveWorkspace = useCallback(() => { setGuide(false); setPage('home'); setWorkspaceEntered(false) }, [setPage])
-  const finishGuide = (id: GuideRoute, landing: GuideLanding) => { if (!writeLocalPreference(`xingmang-v2-guide:${scope}`, id)) toast.show('工具已就绪，但引导偏好保存失败。', 'warn'); setWorkspaceEntered(true); rememberTourPending(scope); setTourOpen(true); navigate(landing) }
+  const finishGuide = (id: GuideRoute, landing: GuideLanding, options?: { launched?: boolean }) => {
+    if (!writeLocalPreference(`xingmang-v2-guide:${scope}`, id)) toast.show('工具已就绪，但引导偏好保存失败。', 'warn')
+    setWorkspaceEntered(true)
+    rememberTourPending(scope)
+    if (options?.launched) setTourDeferred(true)
+    else setTourOpen(true)
+    navigate(landing)
+  }
   // 等会话换成登好的那个账号再走完：登录回调里那一刻的 navigate 还当没登录，会再弹一次登录框。
   useEffect(() => {
     if (!guideCreateAfterLogin.current || !session.authenticated) return
@@ -384,11 +394,14 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   // 顶部搜索的「工具」组，按首页卡片的顺序；还没检测完时不列。
   const presentedTools = toolbox.snapshot ? presentTools(toolbox.snapshot) : []
   const shownClients = visibleExternalClients(os, toolbox.externalClients)
+  const antigravityTools = toolbox.snapshot ? presentAntigravity(toolbox.antigravity) : []
   const commandTools = toolbox.snapshot ? homeToolOrder.flatMap((id) => {
     const cli = presentedTools.find((tool) => tool.id === id)
     if (cli) return [{ id, name: tools.find((tool) => tool.id === id)?.name ?? cli.name, installed: cli.status.installed }]
     const client = shownClients.find((tool) => tool.tool === id)
-    return client ? [{ id, name: clientConnections.find((tool) => tool.id === id)?.name ?? id, installed: client.installed }] : []
+    if (client) return [{ id, name: clientConnections.find((tool) => tool.id === id)?.name ?? id, installed: client.installed }]
+    const antigravityCard = antigravityTools.find((card) => card.id === id)
+    return antigravityCard ? [{ id, name: antigravityCard.name, installed: antigravityCard.installed, configurable: false }] : []
   }) : undefined
   // 密钥管理「配置到工具」下拉：哪些命令行工具装了、哪些现在用官方账号登录。
   const accountKeyTools = useMemo(() => {
@@ -415,8 +428,21 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     { id: 'relaunch', label: '重开软件', icon: RotateCcw, run: () => void perform('重开软件', async () => { await app.relaunch() }) },
   ]
   useEffect(() => {
-    if (workspaceVisible && page === 'home' && tourReplayPending(scope)) setTourOpen(true)
-  }, [workspaceVisible, page, scope])
+    if (!tourDeferred) return
+    // 打开工具时窗口可能已经让出焦点：那样下一次拿回焦点就算回来了。
+    let left = !document.hasFocus()
+    const onBlur = () => { left = true }
+    const onFocus = () => { if (left) setTourDeferred(false) }
+    window.addEventListener('blur', onBlur)
+    window.addEventListener('focus', onFocus)
+    return () => {
+      window.removeEventListener('blur', onBlur)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [tourDeferred])
+  useEffect(() => {
+    if (workspaceVisible && page === 'home' && !tourDeferred && tourReplayPending(scope)) setTourOpen(true)
+  }, [workspaceVisible, page, scope, tourDeferred])
   const { showUpdate, dismissUpdate, updateRetrying, retryUpdate, autoUpdateToggle, autoUpdateOn, updateDiskText, offerInstall, offerDownload, openInstallConfirm, installConfirmOpen, closeInstallConfirm, downloadUpdate, maintenance, launchInstall, maintenanceDismissed, dismissMaintenance } = useUpdateBubble({
     native, update, setUpdate, settings, page, settingsGroup, perform,
   })
@@ -566,12 +592,14 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
             tools: commandTools,
             openTool: (id: string) => {
               if (isToolId(id)) { void requestLaunchInLastWorkspace(id); return }
+              if (id === 'antigravity' || id === 'antigravityCli') { void perform(id === 'antigravityCli' ? '打开工具' : '打开客户端', () => openAntigravity(id === 'antigravityCli' ? 'cli' : 'desktop')); return }
               const client = clientConnections.find((tool) => tool.id === id)
               if (client) void perform('打开客户端', () => launchExternal(client.id))
             },
             installTool: (id: string) => {
               navigate('home')
               if (isToolId(id)) { installFromHome(id); return }
+              if (id === 'antigravity' || id === 'antigravityCli') { void perform(id === 'antigravityCli' ? '安装工具' : '安装客户端', () => installAntigravity(id === 'antigravityCli' ? 'cli' : 'desktop')); return }
               const client = clientConnections.find((tool) => tool.id === id)
               if (client) void perform('安装客户端', () => installExternal(client.id))
             },

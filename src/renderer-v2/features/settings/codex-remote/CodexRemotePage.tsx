@@ -578,6 +578,11 @@ export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate,
             <LastRequestRow snapshot={snapshot} api={api} busy={busy} run={run} navigate={navigate} now={now} />
           </Card>
         )}
+        <ol className="v2-remote-steps" data-testid="remote-quick-steps">
+          <li><strong>1. 连接机器人</strong><span>选择飞书或微信并完成登录</span></li>
+          <li><strong>2. 选定文件夹</strong><span>在下方选好工作文件夹并开启遥控</span></li>
+          <li><strong>3. 配对使用</strong><span>点击配对，将配对码私聊发给机器人</span></li>
+        </ol>
         <Card title={text.methodsTitle} meta={text.methodsMeta} padding="none" testId="remote-methods">
           <MethodPicker snapshot={snapshot} method={method} onSelect={setMethod} />
           <div role="tabpanel" id="remote-method-panel" aria-labelledby={`remote-method-${method}`}>

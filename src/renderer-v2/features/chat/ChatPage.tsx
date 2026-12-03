@@ -1,5 +1,5 @@
 import { Fragment, isValidElement, memo, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react'
-import { ArrowUp, ArrowUpRight, Brush, Check, ChevronDown, Clapperboard, Copy, Download, FileText, Image as ImageIcon, ImagePlus, Images, Infinity as InfinityIcon, MessageSquare, MoreHorizontal, Pencil, Pin, PinOff, Plus, RefreshCw, SlidersHorizontal, Square, Trash2, Video, X, Paperclip, Bookmark, type LucideIcon } from 'lucide-react'
+import { ArrowUp, ArrowUpRight, Brush, Check, ChevronDown, Clapperboard, Copy, Download, FileText, Image as ImageIcon, ImagePlus, Images, Infinity as InfinityIcon, MessageSquare, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Pin, PinOff, Plus, RefreshCw, SlidersHorizontal, Square, Trash2, Video, X, Paperclip, Bookmark, type LucideIcon } from 'lucide-react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { AiChatAsset, AiChatTextFile, XingmangApi } from '../../../../electron/ipc-contract'
@@ -65,6 +65,8 @@ export interface ChatPageCreate {
   actions: ChatPageCreateActions
   /** 右边那一块。selected 不是 null 时摆它，对话那一块只藏不卸（回复照收）。 */
   pane: ReactNode
+  /** 带左栏折叠钮的顶栏渲染（用于视频与画布项目页）。 */
+  renderPane?: (headerLeading: ReactNode) => ReactNode
   /** 起始页三个入口和示例下面那组「进阶创作」的卡。 */
   cards?: ReactNode
   /** 起始页最上面那条只出现一次的提示；拿到现在存着几段对话。 */
@@ -117,6 +119,8 @@ export interface ChatLibraryContext {
   canAnimate: boolean
   /** 「变清晰」：对话里的图和作品库里点开的图共用一份，哪张正在做两边看到的一样。 */
   upscale: ImageUpscaleControl
+  /** 作品库 / 画布项目顶栏的左栏折叠钮。 */
+  headerLeading?: ReactNode
 }
 /** 「生成视频」那一档要「创作」页给的东西：这个账号用不用得了、价目和余额、做过的视频。 */
 export interface ChatPageVideo {
@@ -201,6 +205,7 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   const [reloading, setReloading] = useState(false)
   const [parametersOpen, setParametersOpen] = useState(false)
   const [phrasesOpen, setPhrasesOpen] = useState(false)
+  const [listCollapsed, setListCollapsed] = useState(false)
   const composing = useRef(false)
   const latestState = useRef(chat.state)
   latestState.current = chat.state
@@ -211,8 +216,9 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   const scrolls = useRef(new Map<string, number>())
   const stickToBottom = useRef(true)
   const owner = useLatestRequest()
-  // 清晰版存进作品库：左下角那个数和开着的作品库跟着再数一遍。
-  const upscale = useImageUpscale(api.upscaleAsset, () => create?.library?.refresh())
+  // 清晰版存进作品库：左下角那个数和开着的作品库跟着再数一遍；作品库未打开时挂一条直达跳转。
+  const libraryOnOpen = create?.library && !create.library.open ? create.library.onOpen : undefined
+  const upscale = useImageUpscale(api.upscaleAsset, () => create?.library?.refresh(), libraryOnOpen)
   useEffect(() => {
     if (!active) return
     const frame = requestAnimationFrame(() => {
@@ -450,10 +456,22 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
     reuseImage: (asset) => { if (pending) chat.newConversation(); create?.actions.leave(); void chat.reuseImage(asset); focusComposer() },
     animateImage: (asset, prompt) => { if (pending) chat.newConversation(); create?.actions.leave(); chat.animateImage(asset, prompt); focusComposer() },
   }
+  const sidebarToggle = (
+    <Button
+      icon={listCollapsed ? PanelLeftOpen : PanelLeftClose}
+      variant="ghost"
+      size="sm"
+      aria-label={listCollapsed ? '展开左侧列表' : '收起左侧列表'}
+      title={listCollapsed ? '展开左侧列表' : '收起左侧列表'}
+      aria-expanded={!listCollapsed}
+      onClick={() => setListCollapsed((current) => !current)}
+      testId="chat-sidebar-toggle"
+    />
+  )
   const libraryContext = useMemo<ChatLibraryContext>(() => ({
-    conversations: chat.state.conversations, canAnimate: videoReady, upscale,
+    conversations: chat.state.conversations, canAnimate: videoReady, upscale, headerLeading: sidebarToggle,
     openConversation: (id) => latestLibraryActions.current?.openConversation(id), reuseImage: (asset) => latestLibraryActions.current?.reuseImage(asset), animateImage: (asset, prompt) => latestLibraryActions.current?.animateImage(asset, prompt),
-  }), [chat.state.conversations, videoReady, upscale])
+  }), [chat.state.conversations, videoReady, upscale, listCollapsed])
   const renamingFrom = renaming ? chat.state.conversations.find((item) => item.id === renaming.id)?.title : undefined
   const renameReady = Boolean(renaming && renaming.text.trim() && renaming.text.trim() !== renamingFrom)
   const saveRename = () => { if (!renaming || !renameReady) return; chat.renameConversation(renaming.id, renaming.text); setRenaming(null) }
@@ -513,8 +531,8 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   // 换账号会停掉对话页正在出的图：「切换账号」框按这个先问一句（D44）。
   useChatImageWork(chat.state.conversations.some(isGeneratingImage) || isGeneratingImage(chat.state.draftConversation))
   const searchText = search.trim()
-  return <section ref={surface} className="chat-page" hidden={!active} data-testid="page-chat" data-page-id="ai-chat" data-account-scope={scope} onKeyDownCapture={(event) => { if (!active) { event.preventDefault(); event.stopPropagation() } }} onScrollCapture={(event) => { if (active && event.target instanceof HTMLElement && event.target.classList.contains('chat-conversation-list')) navigationScroll.current = event.target.scrollTop }}>
-    <aside className="chat-conversations" aria-label="做过的东西">
+  return <section ref={surface} className="chat-page" hidden={!active} data-list-collapsed={listCollapsed ? 'true' : undefined} data-testid="page-chat" data-page-id="ai-chat" data-account-scope={scope} onKeyDownCapture={(event) => { if (!active) { event.preventDefault(); event.stopPropagation() } }} onScrollCapture={(event) => { if (active && event.target instanceof HTMLElement && event.target.classList.contains('chat-conversation-list')) navigationScroll.current = event.target.scrollTop }}>
+    <aside className="chat-conversations" aria-label="做过的东西" hidden={listCollapsed}>
       <div className="chat-conversations-top"><Button icon={Plus} onClick={startNew} testId="chat-conversation-new">新建</Button>{newCanvas && <Button icon={InfinityIcon} title="新建空白画布项目，并在独立窗口中打开" loading={newCanvas.creating} onClick={newCanvas.onCreate} testId="create-new-canvas">新建画布</Button>}</div>
       <div className="chat-conversation-search"><SearchInput value={search} onChange={setSearch} placeholder="搜索做过的东西" testId="chat-conversation-search" /></div>
       {filterOptions.length > 2 && <div className="chat-conversation-kinds"><Chips label="只看哪一类" value={filter} onChange={(value) => setKind(filterOptions.find((option) => option.value === value)?.value ?? 'all')} options={filterOptions} testId="create-filter" /></div>}
@@ -528,10 +546,10 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
       {library && <div className="chat-library-foot"><button type="button" className="chat-library-entry" data-active={library.open} aria-current={library.open ? 'page' : undefined} onClick={library.onOpen} data-testid="create-library-open"><span className="chat-conversation-kind" data-kind="library"><Images size={15} aria-hidden="true" /></span><strong>作品库</strong>{library.count ? <b data-testid="create-library-count">{library.count}</b> : null}</button></div>}
       {chat.state.conversations.length > 1 && <div className="chat-conversations-foot"><Button variant="ghost" size="xs" icon={Trash2} disabled={anyGenerating} onClick={() => setConfirmation({ kind: 'clear-all' })} testId="chat-conversations-clear">清空全部对话</Button></div>}
     </aside>
-    {create?.pane}
+    {create?.renderPane ? create.renderPane(sidebarToggle) : create?.pane}
     {library?.render(libraryContext)}
     <div className="chat-conversation" hidden={paneCovered}>
-      <header className="chat-bar"><strong title={startPage ? undefined : conversation.title}>{startPage ? '新建' : conversation.title}</strong><div className="chat-bar-actions"><Button icon={SlidersHorizontal} variant="ghost" size="sm" aria-label="参数设置" title="参数设置" onClick={() => setParametersOpen(true)} testId="chat-parameters-open" /><Button icon={Trash2} variant="ghost" size="sm" aria-label="清空对话" title="清空对话" disabled={pending || !conversation.messages.length} onClick={() => setConfirmation({ kind: 'clear' })} testId="chat-conversation-clear" /><Button icon={FileText} variant="ghost" size="sm" aria-label="导出此对话" title="导出此对话" disabled={pending || !conversation.messages.length} onClick={() => void exportConversation(conversation.id)} testId="chat-conversation-export" /></div></header>
+      <header className="chat-bar">{sidebarToggle}<strong title={startPage ? undefined : conversation.title}>{startPage ? '新建' : conversation.title}</strong><div className="chat-bar-actions"><Button icon={SlidersHorizontal} variant="ghost" size="sm" aria-label="参数设置" title="参数设置" onClick={() => setParametersOpen(true)} testId="chat-parameters-open" /><Button icon={Trash2} variant="ghost" size="sm" aria-label="清空对话" title="清空对话" disabled={pending || !conversation.messages.length} onClick={() => setConfirmation({ kind: 'clear' })} testId="chat-conversation-clear" /><Button icon={FileText} variant="ghost" size="sm" aria-label="导出此对话" title="导出此对话" disabled={pending || !conversation.messages.length} onClick={() => void exportConversation(conversation.id)} testId="chat-conversation-export" /></div></header>
       {(chat.groupError || chat.error || chat.notice || chat.storageError || preparationWarning) && <div className="chat-banner" data-tone={chat.groupError || chat.error || chat.storageError ? 'bad' : 'neutral'} role={chat.groupError || chat.error || chat.storageError ? 'alert' : 'status'}><span>{chat.storageError || chat.groupError || chat.error || chat.notice || preparationWarning}</span>{chat.historyUnreadable && chat.storageError && <Button size="xs" icon={RefreshCw} loading={reloading} disabled={running} onClick={() => void reloadHistory()} testId="chat-history-reload">重新读取</Button>}{chat.groupError && <Button size="xs" icon={RefreshCw} onClick={() => void chat.refreshGroups()} testId="chat-groups-retry">重试</Button>}{!chat.groupError && !chat.storageError && chat.error === offlineSendMessage && <Button size="xs" icon={RefreshCw} disabled={pending} onClick={() => void chat.retryOfflineSend()} testId="chat-send-retry">重试</Button>}{!chat.groupError && !chat.storageError && isConversationTooLongMessage(chat.error) && <Button size="xs" variant="primary" icon={Plus} onClick={chat.continueInNew} testId="chat-continue-new">带着这句话开新对话</Button>}{!chat.groupError && !chat.storageError && !preparationWarning && <Button variant="ghost" size="xs" icon={X} aria-label="关闭提示" title="关闭提示" onClick={() => { chat.setError(''); chat.setNotice('') }} />}</div>}
       <div className="chat-messages" ref={list} aria-label="消息记录" onScroll={(event) => { if (!active) return; const element = event.currentTarget; stickToBottom.current = !conversation.messages.length || element.scrollHeight - element.scrollTop - element.clientHeight < 80; scrolls.current.set(conversation.id, element.scrollTop) }}>
         {!conversation.messages.length && create?.intro?.(chat.state.conversations.length)}

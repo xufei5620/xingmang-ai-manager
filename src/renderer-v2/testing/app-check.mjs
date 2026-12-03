@@ -348,7 +348,7 @@ test('v2 home places clients in installed ToolRows and saves and opens through t
         const call = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureExternalTool').at(-1))
         assert.deepEqual(call.args, [tool, { credential: { kind: 'configured', provider: tool === 'claudeDesktop' ? 'claude' : 'codex' }, model, ...(tool === 'opencode' ? { protocol: 'chat-completions' } : {}) }])
         await page.screenshot({ path: path.join(artifacts, `${tool}-config-${theme}.png`) })
-        await dialog.getByRole('button', { name: '完成', exact: true }).click()
+        await dialog.getByRole('button', { name: '完成并关闭', exact: true }).click()
         await row.getByRole('button', { name: '打开', exact: true }).click()
         await row.getByText(/运行中/).waitFor()
         const opened = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'launchExternalClient').at(-1))
@@ -1288,7 +1288,7 @@ test('client save errors retain the selected model and never show a success noti
     assert.equal(await page.getByTestId('external-client-result').count(), 0)
     await pickOption(page, 'external-client-source', 'account:202')
     // A new key has no detected models yet: the footer offers to detect first.
-    await expect(page.getByTestId('external-client-save')).toHaveText('保存并检测')
+    await expect(page.getByTestId('external-client-save')).toHaveText('检测并保存')
     await page.getByTestId('external-client-detect').click()
     await page.getByTestId('external-client-model').selectOption('fixture-other')
     await page.getByTestId('external-client-save').click()
@@ -1312,7 +1312,7 @@ test('a replaced manual client key cannot save the previous key first detected m
     await expect(page.getByTestId('external-client-model')).toBeFocused()
     await page.getByTestId('external-client-secret').fill('sk-fixture-second-key-0002')
     assert.equal(await page.getByTestId('external-client-pick-model').count(), 0)
-    await expect(page.getByTestId('external-client-save')).toHaveText('保存并检测')
+    await expect(page.getByTestId('external-client-save')).toHaveText('检测并保存')
     await page.getByTestId('external-client-save').click()
     // 换了密钥，上一把替他填的第一项不算「原来就配着的」：检测完照旧停下让他自己挑。
     await expect(page.getByTestId('external-client-save')).toHaveText('保存配置')
@@ -3209,6 +3209,29 @@ test('the guide opens a used CLI in the folder its home card shows, and can stil
     calls = await page.evaluate(() => window.v2Test.calls)
     assert.deepEqual(calls.filter((entry) => entry.method === 'chooseWorkspace').map((entry) => entry.args), [[]])
     assert.deepEqual(calls.filter((entry) => entry.method === 'launchCli').at(-1).args, ['codex', 'C:\\Selected Project'])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// yoyo 2026-12-03「导览延后」：引导最后一步点了「打开」，工具窗口在最前面，首页导览这一刻不弹；
+// 客户切回星芒（窗口离开过再拿回焦点）以后，回到首页再弹，不是从此不弹。
+test('the interface tour waits until the user comes back after the guide opens a tool', async () => {
+  const page = await open('allInstalled=1&recentWorkspaces=1')
+  try {
+    await page.waitForFunction(() => document.querySelector('[data-testid="tool-claude-primary"]')?.getAttribute('title') === '在 C:\\work\\my-app 打开')
+    await guideReadyFor(page, 'claude')
+    await page.getByTestId('guide-open-tool').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'launchCli'))
+    await page.getByTestId('start-guide').waitFor({ state: 'detached' })
+    await page.getByTestId('page-home').waitFor()
+    const tour = page.getByTestId('shell-guide-tip')
+    await page.waitForTimeout(300)
+    assert.equal(await tour.count(), 0)
+    await page.evaluate(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')) })
+    await tour.waitFor()
+    await expect(tour.locator('small')).toHaveText('1 / 3')
+    for (const label of ['下一步', '下一步', '知道了']) await tour.getByRole('button', { name: label, exact: true }).click()
+    await tour.waitFor({ state: 'detached' })
     await clean(page)
   } finally { await page.close() }
 })
@@ -5279,7 +5302,7 @@ test('a picture opened from the library is shown at full size and goes back into
     await detail.getByRole('heading', { name: '双 11 主图', exact: true }).waitFor()
     await detail.getByText('今天 11:30 · 40 × 30', { exact: true }).waitFor()
     assert.equal(await detail.getByTestId('create-library-image').getAttribute('src'), `xingmang-asset://image/${libraryPoster}`)
-    assert.deepEqual(await detail.locator('footer').getByRole('button').allTextContents(), ['基于此图继续编辑', '用此图生成视频', '添加到画布', '变清晰', '另存图片'])
+    assert.deepEqual(await detail.locator('footer').getByRole('button').allTextContents(), ['基于此图继续编辑', '用此图生成视频', '添加到画布', '变清晰', '复制图片', '另存图片'])
     // 哪段对话、哪条视频都没记着它：不出「查看对话」。
     assert.equal(await detail.getByTestId('create-library-origin').count(), 0)
     assert.equal(await detail.getByText('放进画布').count(), 0)
@@ -5522,13 +5545,12 @@ test('a shot takes its start picture or a ready-made clip from the library', asy
     await page.getByTestId('create-item-video-fixture-film-cat').click()
     await page.getByTestId('video-shot-1').waitFor()
     const shot = page.getByTestId('video-shot-1')
-    assert.equal(await shot.getByTestId('video-shot-library-image-1').textContent(), '从作品库选图')
-    assert.equal(await shot.getByTestId('video-shot-library-image-1').getAttribute('title'), '从作品库选择一张图片作为开头图')
-    assert.equal(await shot.getByTestId('video-shot-library-clip-1').textContent(), '使用已有片段')
-    assert.equal(await shot.getByTestId('video-shot-library-clip-1').getAttribute('title'), '使用作品库中已有的视频片段，无需生成')
+    await shot.getByTestId('video-shot-image-1').click()
+    assert.equal(await page.getByTestId('video-shot-library-image-1').textContent(), '从作品库选图')
+    assert.equal(await page.getByTestId('video-shot-library-clip-1').textContent(), '使用已有片段')
 
     // 「从作品库选图」：只列图片，单选；选好以后这一镜左边那格换成这张图。
-    await shot.getByTestId('video-shot-library-image-1').click()
+    await page.getByTestId('video-shot-library-image-1').click()
     const picker = page.getByTestId('create-library-picker')
     await picker.getByRole('heading', { name: '选择图片', exact: true }).waitFor()
     await picker.getByTestId('create-library-picker-grid').waitFor()
@@ -5544,14 +5566,16 @@ test('a shot takes its start picture or a ready-made clip from the library', asy
     await page.waitForFunction((id) => document.querySelector('[data-testid="video-shot-image-thumb-1"] img')?.getAttribute('src') === `xingmang-asset://image/${id}`, libraryPoster)
 
     // 点了「取消」什么都不变。
-    await shot.getByTestId('video-shot-library-clip-1').click()
+    await shot.getByTestId('video-shot-image-menu-1').click()
+    await page.getByTestId('video-shot-library-clip-1').click()
     await picker.getByRole('heading', { name: '选择片段', exact: true }).waitFor()
     await page.getByTestId('create-library-picker-cancel').click()
     await picker.waitFor({ state: 'detached' })
     assert.equal(await shot.locator('.video-studio-shot-side .xm-pill').textContent(), '尚未生成')
 
     // 「使用已有片段」：这一镜直接挂上那一段，不生成；牌子、按钮跟着换。
-    await shot.getByTestId('video-shot-library-clip-1').click()
+    await shot.getByTestId('video-shot-image-menu-1').click()
+    await page.getByTestId('video-shot-library-clip-1').click()
     await picker.getByTestId('create-library-picker-grid').waitFor()
     assert.deepEqual(await libraryTiles(picker), [libraryFilm, libraryClip])
     await picker.getByTestId(`create-library-item-${libraryClip}`).click()
@@ -5574,7 +5598,8 @@ test('a shot takes its start picture or a ready-made clip from the library', asy
     await page.waitForFunction(() => document.querySelector('[data-testid="create-item-video-fixture-film-cat"]')?.textContent === '橘猫回家2 个镜头 · 已生成 1 段')
 
     // 切到别的页面，开着的选择框关掉，回来不挡着。
-    await shot.getByTestId('video-shot-library-clip-1').click()
+    await shot.getByTestId('video-shot-image-menu-1').click()
+    await page.getByTestId('video-shot-library-clip-1').click()
     await picker.waitFor()
     await page.keyboard.press('Escape')
     await picker.waitFor({ state: 'detached' })
@@ -6129,7 +6154,7 @@ test('partial Key configuration keeps successful tools and retries recoverably',
   } finally { await page.close() }
 })
 
-// 总单 17：写密钥那一轮没写成的工具，客户自己点「确认连接」→「保存并检测」→「完成」连好以后，首页那条黄条
+// 总单 17：写密钥那一轮没写成的工具，客户自己点「确认连接」→「检测并保存」→「完成」连好以后，首页那条黄条
 // 跟着收起。以前要重开软件才消失，标题下面却已经写着「都配好了」。
 test('connecting a tool by hand after the key round failed takes its line off the home banner', async () => {
   const page = await open('claudeUnconfigured=1&bootstrapPartial=1')
@@ -6140,7 +6165,7 @@ test('connecting a tool by hand after the key round failed takes its line off th
     const dialog = page.getByTestId('config-dialog')
     await dialog.waitFor()
     const primary = dialog.getByTestId('tool-save-config')
-    await expect(primary).toHaveText('保存并检测')
+    await expect(primary).toHaveText('检测并保存')
     await primary.click()
     await expect(primary).toHaveText('完成')
     await primary.click()
@@ -10076,7 +10101,7 @@ test('Codex switches to the DeepSeek platform with the customer key once the hos
     assert.deepEqual(await model.locator('option').evaluateAll((options) => options.map((option) => [option.value, option.textContent])),
       [['deepseek-flash', 'DeepSeek-Flash（推荐，支持图片识别）'], ['deepseek-v4-pro', 'DeepSeek-V4-Pro']])
     assert.equal((await page.getByTestId('tool-deepseek-note').innerText()).trim(), '此方式不扣除当前账号余额，费用由 DeepSeek 按实际用量从您的 DeepSeek 账户扣除。')
-    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '保存并检测')
+    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '检测并保存')
 
     // 没填、格式不对：本机就拦下，不去问 DeepSeek。
     await page.getByTestId('tool-save-config').click()
@@ -10118,7 +10143,7 @@ test('Codex switches to the DeepSeek platform with the customer key once the hos
       { provider: 'codex', source: 'deepseek', apiKey: key, model: 'deepseek-v4-pro', mode: 'merge' },
     ])
     assert.equal(calls.some((entry) => ['configureManagedCliKeys', 'saveConfigWithAccountKey', 'revealApiKey', 'listModels'].includes(entry.method)), false)
-    for (const tool of ['codex', 'codexDesktop']) await expect(page.getByTestId(`tool-${tool}-source`)).toHaveText('DeepSeek 开放平台')
+    for (const tool of ['codex', 'codexDesktop']) await expect(page.getByTestId(`tool-${tool}-source`)).toHaveText('DeepSeek')
     await clean(page)
   } finally { await page.close() }
 })
@@ -10162,7 +10187,7 @@ test('the DeepSeek platform item on the home menu opens the configuration on tha
     await page.getByTestId('tool-codex-source-deepseek').click()
     await page.getByTestId('config-dialog').waitFor()
     assert.equal(await page.getByTestId('tool-source-deepseek').getAttribute('aria-checked'), 'true')
-    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '保存并检测')
+    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '检测并保存')
     await page.getByTestId('config-dialog').getByRole('button', { name: '取消', exact: true }).click()
     await page.getByTestId('config-dialog').waitFor({ state: 'hidden' })
     // Claude Code 没有这一项。
@@ -10175,7 +10200,7 @@ test('the DeepSeek platform item on the home menu opens the configuration on tha
 
   page = await open('allInstalled=1&codexDeepSeek=1')
   try {
-    await expect(page.getByTestId('tool-codex-source')).toHaveText('DeepSeek 开放平台')
+    await expect(page.getByTestId('tool-codex-source')).toHaveText('DeepSeek')
     // 不是「别家的密钥」：不挂「无法打开」「其他来源配置」，照常能打开。
     for (const badge of ['无法打开', '其他来源配置']) assert.equal(await page.getByTestId('tool-row-codex').getByText(badge, { exact: true }).count(), 0)
     await expect(page.getByTestId('tool-codex-primary')).toHaveText('打开')
@@ -10422,7 +10447,7 @@ test('explicit automatic key configuration shows the right group and adopts the 
     await openConfigAdvanced(page)
     assert.match(await page.getByTestId('tool-save-summary').innerText(), /xingmang-desktop-codex[\s\S]*Codex_pro[\s\S]*保存时自动准备/)
     // The automatic key has no models to list until it is written, so the one button saves and then lists them.
-    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '保存并检测')
+    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '检测并保存')
     await page.getByTestId('tool-save-config').click()
     await page.getByTestId('tool-save-detect-notice').waitFor()
     await page.getByTestId('config-dialog').getByRole('button', { name: '取消', exact: true }).click()
@@ -12217,9 +12242,9 @@ test('the check page lists problems first, folds the passing items into their na
     await page.getByTestId('nav-health').click()
     const health = page.getByTestId('page-health')
     await health.getByTestId('health-row-CLI_CODEX').waitFor()
-    // 页头：先「导出检查报告」，再主按钮「重新检查」；页底不再有导出。
+    // 页头：先「导出检查报告」，再主按钮「重新检查」，完成后附「带着检查结果找客服」；页底不再有导出。
     const head = await health.locator('.xm-page-head button').evaluateAll((buttons) => buttons.map((button) => button.textContent.trim()))
-    assert.deepEqual(head, ['导出检查报告', '重新检查'])
+    assert.deepEqual(head, ['导出检查报告', '重新检查', '带着检查结果找客服'])
     assert.equal(await health.getByRole('button', { name: '导出检查报告', exact: true }).count(), 1)
     // 结论一行：几项需要处理，什么时候查的、一共几项。
     const summary = health.getByTestId('health-summary')

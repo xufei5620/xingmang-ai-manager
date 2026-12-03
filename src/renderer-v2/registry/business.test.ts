@@ -134,9 +134,6 @@ describe('renderer-v2 settings rows registry', () => {
     expect(groupOf('transfer')).toBe('backup');
     expect(groupOf('legal')).toBe('privacy');
     expect(settingsItemLabel('workspace')).toBe('工作文件夹');
-    expect(settingsItemLabel('language')).toBe('界面语言');
-    expect(settingsItemLabel('terminal')).toBe('终端');
-    expect(settingsItemLabel('install-location')).toBe('安装位置');
     expect(settingsItemLabel('proxy')).toBe('连接方式');
     expect(settingsItemLabel('logs')).toBe('运行日志');
     expect(settingsItemLabel('usage-stats')).toBe('匿名使用统计');
@@ -162,7 +159,7 @@ describe('renderer-v2 settings rows registry', () => {
     const shape = (group: Parameters<typeof buildSettingsBlocks>[0]) => buildSettingsBlocks(group).map(block => [block.section?.label ?? null, block.items.map(item => item.id)]);
     expect(shape('appearance')).toEqual([
       [null, ['theme']],
-      ['文字与缩放', ['ui-scale', 'large-text', 'language']],
+      ['文字与缩放', ['ui-scale', 'large-text']],
       ['辅助与显示', ['high-contrast', 'reduced-motion', 'hardware-acceleration', 'restore-appearance']],
     ]);
     // 游戏加速、工具配置备份、版本卡是整张卡（v4 批09），各占一块、不和别的行挤进同一张卡。
@@ -172,7 +169,7 @@ describe('renderer-v2 settings rows registry', () => {
       ['下载与连接', ['mirror', 'proxy', 'network-check', 'certificate']],
     ]);
     expect(shape('notifications').map(([label]) => label)).toEqual([null, '提醒事项']);
-    expect(shape('tools')).toEqual([[null, ['workspace', 'claude-write-boundary', 'claude-commit-attribution', 'standing-instructions', 'latest-cli', 'install-location', 'terminal']]]);
+    expect(shape('tools')).toEqual([[null, ['workspace', 'claude-write-boundary', 'claude-commit-attribution', 'standing-instructions', 'latest-cli']]]);
     expect(shape('backup')).toEqual([
       [null, ['backups']],
       ['迁移到新电脑', ['transfer', 'transfer-import']],

@@ -21,6 +21,7 @@ import { offlineActionMessage } from './online-status'
 import { useOnlineStatus } from './useOnlineStatus'
 import { commandGroupLabels, searchCommands, type CommandAction, type CommandResult, type CommandTool } from './command-search'
 import { tutorialTopicsFor } from '../../registry/tutorials'
+import { shortcutTools } from '../../registry/tools'
 import { accelerationBonusSeconds, isAccelerationBonusCode, type AccelerationRedemptionResult } from '../../../../electron/acceleration-contract'
 
 interface AccountView extends BalanceStatusView {
@@ -132,6 +133,18 @@ function pageSearchField(main: HTMLElement | null) {
   return focusable(main).find((element): element is HTMLInputElement => element instanceof HTMLInputElement && element.matches('input[type="search"], input[aria-label*="搜索"]')) ?? null
 }
 
+export function commandShortcutHint(item: CommandResult, platform: 'win' | 'mac' | 'linux'): string | undefined {
+  const mod = platform === 'mac' ? '⌘' : 'Ctrl+'
+  if (item.action === 'configureTool') return undefined
+  if (item.action === 'openTool') {
+    // 跟真正的 Ctrl/⌘+数字同一份次序（useAppEntryPoints 按 shortcutTools 开工具），平台不同次序不同。
+    const index = shortcutTools(platform).findIndex((tool) => tool.id === item.tool)
+    return index >= 0 && index < 9 ? `${mod}${index + 1}` : undefined
+  }
+  if (item.key === 'page:settings') return `${mod},`
+  return undefined
+}
+
 function useNarrowWindow() {
   const [narrow, setNarrow] = useState(() => typeof matchMedia !== 'undefined' && matchMedia(narrowWindowQuery).matches)
   useEffect(() => {
@@ -215,21 +228,55 @@ export function Shell({ activePage, accountTab, account, platform, adapter, them
   const bonusFlight = useRef<object | null>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const resultsRef = useRef<HTMLDivElement>(null)
+  const notificationRef = useRef<HTMLDivElement>(null)
+  const recentPagesRef = useRef<PageId[]>([])
   const viewport = useRef<HTMLElement>(null)
   const scroll = useRef(new Map<PageId, number>())
   const shownPage = useRef<PageId | null>(null)
   const [pageAnnouncement, setPageAnnouncement] = useState('')
-  const results = searchCommands(query, {
+  useEffect(() => {
+    recentPagesRef.current = [activePage, ...recentPagesRef.current.filter((id) => id !== activePage)].slice(0, 4)
+  }, [activePage])
+  useLayoutEffect(() => {
+    const rootStyle = document.documentElement.style
+    const box = notificationRef.current
+    if (!notification || !box) { rootStyle.removeProperty('--v2-notification-offset'); return }
+    function measure() {
+      if (!box) return
+      rootStyle.setProperty('--v2-notification-offset', `${Math.ceil(box.getBoundingClientRect().height + 10)}px`)
+    }
+    measure()
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null
+    observer?.observe(box)
+    return () => {
+      observer?.disconnect()
+      rootStyle.removeProperty('--v2-notification-offset')
+    }
+  }, [notification])
+  const rawResults = searchCommands(query, {
     accountTabVisible: adapter.accountTabVisible, pageVisible: adapter.pageVisible, settingsItemVisible: adapter.settingsItemVisible,
     theme: adapter.toggleTheme ? theme : undefined, signedIn: account.signedIn && Boolean(adapter.logout), tools: adapter.tools,
   }, tutorialTopicsFor(platform))
+  // 空查询时在「页面」组内部把最近打开的页面排在前面（不拆第 3 个分组标题，保证键盘导航分组不变）。
+  const results = !query.trim() && recentPagesRef.current.length
+    ? (() => {
+      const recent = recentPagesRef.current
+      const nonPages = rawResults.filter((item) => item.group !== 'page')
+      const pages = rawResults.filter((item) => item.group === 'page').sort((left, right) => {
+        const leftOrder = recent.indexOf(left.page)
+        const rightOrder = recent.indexOf(right.page)
+        return (leftOrder === -1 ? 99 : leftOrder) - (rightOrder === -1 ? 99 : rightOrder)
+      })
+      return [...nonPages, ...pages]
+    })()
+    : rawResults
   const bonusAction = Boolean(adapter.redeemAccelerationCode && isAccelerationBonusCode(query))
   const resultCount = bonusAction ? 1 : results.length
   useEffect(() => () => { bonusFlight.current = null }, [])
-  // 结果比列表高时，用方向键选到下面的项也要滚进来。
+  // 结果比列表高时，用方向键选到下面的项或搜索词改变时同步滚动到当前选中项。
   useEffect(() => {
     resultsRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' })
-  }, [selection])
+  }, [selection, query])
   function openCommand() {
     commandEpoch.invalidate()
     setCommand(true); setQuery(''); setSelection(0); setBonusFeedback(null)
@@ -534,7 +581,7 @@ export function Shell({ activePage, accountTab, account, platform, adapter, them
           {installedCount !== undefined && <button type="button" onClick={() => adapter.navigate?.('home')} data-testid="statusbar-tools">已装 {installedCount} 个工具</button>}
           <button type="button" className={`v2-status-version${update ? ' has-update' : ''}`} onClick={update === 'ready' ? adapter.installUpdate ?? adapter.openUpdates : adapter.openUpdates} data-testid="statusbar-version">{versionLabel}</button>
         </footer>
-        {notification && <div className="v2-notification">{notification}</div>}
+        {notification && <div ref={notificationRef} className="v2-notification">{notification}</div>}
       </div>
     </div>
     {/* 没有标题行（读屏照样念「搜索或跳转」）；框顶钉在窗口约六分之一处，打字时不跳。 */}
@@ -543,6 +590,8 @@ export function Shell({ activePage, accountTab, account, platform, adapter, them
         if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
         if (event.key === 'ArrowDown') { event.preventDefault(); setSelection((current) => resultCount ? (current + 1) % resultCount : 0) }
         else if (event.key === 'ArrowUp') { event.preventDefault(); setSelection((current) => resultCount ? (current + resultCount - 1) % resultCount : 0) }
+        else if (event.key === 'Home' && resultCount) { event.preventDefault(); setSelection(0) }
+        else if (event.key === 'End' && resultCount) { event.preventDefault(); setSelection(resultCount - 1) }
         else if (event.key === 'Enter' && bonusAction) { event.preventDefault(); void redeemBonus() }
         else if (event.key === 'Enter' && results[selection]) { event.preventDefault(); openResult(results[selection]) }
       }} /><kbd className="v2-command-esc" aria-hidden="true">Esc</kbd></div>
@@ -553,10 +602,11 @@ export function Shell({ activePage, accountTab, account, platform, adapter, them
         : results.map((item, index) => {
           const Icon = item.action === 'theme' ? theme === 'dark' ? Sun : Moon : actionIcons[item.key] ?? (item.action && toolActionIcons[item.action]) ?? pageRegistry.find((page) => page.id === item.page)!.icon
           const heading = index === 0 || results[index - 1].group !== item.group
+          const shortcut = commandShortcutHint(item, platform)
           // 分组标题只给看的人；读屏在每一项的名字里听到它属于哪一组。
           return <div className="v2-command-entry" key={item.key}>
             {heading && <p className="v2-command-group" aria-hidden="true" data-testid={`command-group-${item.group}`}>{commandGroupLabels[item.group]}</p>}
-            <button role="option" aria-selected={index === selection} aria-label={item.group === 'page' ? item.label : `${commandGroupLabels[item.group]} · ${item.label}`} type="button" data-testid={`command-result-${item.key}`} onClick={() => openResult(item)}><Icon size={15} aria-hidden="true" /><span>{item.label}</span><ArrowRight size={14} aria-hidden="true" /></button>
+            <button role="option" aria-selected={index === selection} aria-label={item.group === 'page' ? item.label : `${commandGroupLabels[item.group]} · ${item.label}`} type="button" data-testid={`command-result-${item.key}`} onMouseMove={() => { if (selection !== index) setSelection(index) }} onClick={() => openResult(item)}><Icon size={15} aria-hidden="true" /><span>{item.label}</span>{shortcut && <kbd className="v2-command-shortcut" aria-hidden="true">{shortcut}</kbd>}<ArrowRight size={14} aria-hidden="true" /></button>
           </div>
         })}</div>
       {bonusFeedback && <p role={bonusFeedback.error ? 'alert' : 'status'} data-testid="command-acceleration-feedback">{bonusFeedback.text}</p>}

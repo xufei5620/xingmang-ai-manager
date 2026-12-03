@@ -23,9 +23,13 @@ const DialogCloseContext = createContext<(after?: () => void) => void>(() => und
 // owns an Esc that lands outside every dialog.
 const openDialogs: HTMLElement[] = [];
 export function useDialogClose() { return useContext(DialogCloseContext); }
-export type ModalProps = BaseProps & { open: boolean; title: ReactNode; subtitle?: ReactNode; onClose: () => void; footer?: ReactNode; dirty?: boolean; initialFocus?: RefObject<HTMLElement | null>; children?: ReactNode; busy?: boolean; headless?: boolean; closeTestId?: string };
-function Modal({ open, title, subtitle, onClose, footer, dirty, initialFocus, children, testId, busy, headless, closeTestId, kind, width = 480 }: ModalProps & { kind: 'dialog' | 'drawer'; width?: 480 | 640 }) {
-  const ref = useRef<HTMLElement | null>(null); const returnFocus = useRef<HTMLElement | null>(null); const content = useRef<HTMLDivElement>(null);
+export type ModalProps = BaseProps & { open: boolean; title: ReactNode; subtitle?: ReactNode; onClose: () => void; notice?: ReactNode; footer?: ReactNode; dirty?: boolean; initialFocus?: RefObject<HTMLElement | null>; children?: ReactNode; busy?: boolean; headless?: boolean; closeTestId?: string };
+function outsideDialogBounds(element: HTMLElement, clientX: number, clientY: number) {
+  const bounds = element.getBoundingClientRect();
+  return clientX < bounds.left || clientX > bounds.right || clientY < bounds.top || clientY > bounds.bottom;
+}
+function Modal({ open, title, subtitle, onClose, notice, footer, dirty, initialFocus, children, testId, busy, headless, closeTestId, kind, width = 480 }: ModalProps & { kind: 'dialog' | 'drawer'; width?: 480 | 640 }) {
+  const ref = useRef<HTMLElement | null>(null); const returnFocus = useRef<HTMLElement | null>(null); const content = useRef<HTMLDivElement>(null); const backdropDown = useRef(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false); const [nudge, setNudge] = useState(0); const titleId = useId(); const subtitleId = useId(); const t = useUiText();
   const current = useRef({ onClose, dirty, busy, confirmDiscard }); current.current = { onClose, dirty, busy, confirmDiscard };
   const modal = kind === 'dialog'; const setNode = useCallback((node: HTMLElement | null) => { ref.current = node; }, []);
@@ -124,7 +128,7 @@ function Modal({ open, title, subtitle, onClose, footer, dirty, initialFocus, ch
     document.addEventListener('keydown', escape);
     return () => document.removeEventListener('keydown', escape);
   }, [open, modal, requestClose, cancelDiscard]);
-  useEffect(() => { if (!open) { setConfirmDiscard(false); setNudge(0); pendingAfter.current = null; } }, [open]);
+  useEffect(() => { if (!open) { setConfirmDiscard(false); setNudge(0); pendingAfter.current = null; backdropDown.current = false; } }, [open]);
   useLayoutEffect(() => {
     if (confirmDiscard) ref.current?.querySelector<HTMLButtonElement>('[data-keep-editing]')?.focus();
     else if (refocusForm.current) { refocusForm.current = false; (initialFocus?.current ?? (content.current && focusable(content.current)[0]) ?? ref.current)?.focus(); }
@@ -135,15 +139,18 @@ function Modal({ open, title, subtitle, onClose, footer, dirty, initialFocus, ch
   const inner = <>
     {headless ? <h2 id={titleId} className="xm-visually-hidden">{title}</h2> : <header><h2 id={titleId}>{title}</h2><button type="button" data-modal-close="true" className="xm-icon-btn" aria-label={t('close')} onClick={() => requestClose()} disabled={busy} data-testid={closeTestId}><X size={16} aria-hidden="true" /></button></header>}
     {!headless && subtitle && <p id={subtitleId} className="xm-dialog-sub">{subtitle}</p>}
-    <div ref={content} className="xm-modal-content"><div className="xm-dialog-body">{children}</div>{footer && <footer hidden={confirmDiscard}>{footer}</footer>}</div>
+    <div ref={content} className="xm-modal-content"><div className="xm-dialog-body">{children}</div>{notice && <div className="xm-dialog-notice">{notice}</div>}{footer && <footer hidden={confirmDiscard}>{footer}</footer>}</div>
     {confirmDiscard && <div key={nudge} className={'xm-leave-bar' + (nudge ? ' is-nudged' : '')} role="alert"><TriangleAlert size={15} aria-hidden="true" /><span>{t('discardTitle')}</span><Button size="sm" variant="secondary" data-keep-editing="true" onClick={cancelDiscard}>{t('keepEditing')}</Button><Button size="sm" variant="danger" onClick={discard}>{t('discard')}</Button></div>}
   </>;
   const provided = <DialogCloseContext.Provider value={requestClose}>{inner}</DialogCloseContext.Provider>;
   if (!modal) return <div ref={setNode} role="dialog" className={className} data-testid={testId} tabIndex={-1} aria-labelledby={titleId} aria-describedby={subtitle ? subtitleId : undefined}>{provided}</div>;
-  return <dialog ref={setNode} className={className} data-testid={testId} tabIndex={-1} aria-modal="true" aria-labelledby={titleId} aria-describedby={subtitle ? subtitleId : undefined} onCancel={event => { event.preventDefault(); if (confirmDiscard) cancelDiscard(); else requestClose(); }} onClick={event => {
-    if (event.target !== event.currentTarget || busy) return;
-    const bounds = event.currentTarget.getBoundingClientRect();
-    if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) requestClose();
+  return <dialog ref={setNode} className={className} data-testid={testId} tabIndex={-1} aria-modal="true" aria-labelledby={titleId} aria-describedby={subtitle ? subtitleId : undefined} onCancel={event => { event.preventDefault(); if (confirmDiscard) cancelDiscard(); else requestClose(); }} onPointerDown={event => {
+    backdropDown.current = event.target === event.currentTarget && !busy && outsideDialogBounds(event.currentTarget, event.clientX, event.clientY);
+  }} onClick={event => {
+    const startedOutside = backdropDown.current;
+    backdropDown.current = false;
+    if (!startedOutside || event.target !== event.currentTarget || busy) return;
+    if (outsideDialogBounds(event.currentTarget, event.clientX, event.clientY)) requestClose();
   }} onKeyDown={event => {
     // Chromium lets a page veto only so many Esc close requests in a row; past that the cancel event
     // can no longer be prevented and the <dialog> closes behind React's back, dropping the draft and
