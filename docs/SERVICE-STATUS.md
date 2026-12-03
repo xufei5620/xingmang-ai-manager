@@ -25,6 +25,12 @@ https://updatesnew.shenfengwl.fun/xingmang-manager/service-status.json
 （`https://xm-direct.solov.cc/xingmang-manager/service-status.json`，见 `electron/update-feed-route.ts`）。
 那边给的应该是同一份内容，我们只改上面那份；改完两边都打开看一眼，对不上就请服务端查那边有没有缓存（推测：没核实过那边会不会缓存）。
 
+0.2.26 起历史站那套包（`XINGMANG_PACKAGE_SITE=api`，见 `docs/RELEASING.md`）读的是自己目录里的那份：
+`https://updatesnew.shenfengwl.fun/xingmang-manager-api/service-status.json`。星芒站那套 0.2.26 起带「过桥」：
+电脑上只存了历史账号的，清单和这份文件一起改读历史站目录（`electron/update-feed-route.ts` 的 `createUpdateFeedRouter`）。
+所以历史站目录里那份要是**完整的一份**（维护提示、远程开关、分组对照、型号表都在里面，不只是撤回和放量），
+过桥的电脑这些都按它来。历史站目录里没有这份文件（404）时，过桥的电脑这一次清单和状态文件都退回星芒站目录。
+
 ## 客户端怎么用它
 
 - 启动时在后台读一次，之后每 15 分钟读一次；正在维护时改成每 5 分钟一次，好让维护一结束提示就消失。
