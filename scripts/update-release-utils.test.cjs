@@ -604,6 +604,34 @@ test('verify-update-feed reports both platform versions and the verified scope',
   )
 })
 
+// 0.2.26 起两个站各有一个更新目录，发版复核时带 --site 说清复核的是哪一个，留在环境里的地址不算数。
+test('verify-update-feed labels the site it verified and ignores a leftover update URL for a site', async (t) => {
+  const fixture = await createReleaseFixture(t)
+  const baseUrl = await serveFixtureDirectory(t, fixture.directory)
+  const history = await runNodeScript(path.join(__dirname, 'verify-update-feed.cjs'), [
+    baseUrl,
+    '--allow-local',
+    '--metadata-only',
+    '--platform=windows',
+    '--site=api',
+  ])
+  assert.equal(history.status, 0, history.stderr)
+  assert.match(history.stdout, /更新源校验通过：历史站：Windows v1\.2\.3（Windows 元数据）/)
+
+  const typo = await runNodeScript(path.join(__dirname, 'verify-update-feed.cjs'), [baseUrl, '--allow-local', '--site=API'])
+  assert.equal(typo.status, 1)
+  assert.match(typo.stderr, /更新源校验失败 \[PACKAGE_SITE_INVALID\]：不认识的站：API/)
+
+  // 环境里留着一个地址：带 --site 时不用它，复核的是那个站自己的目录（只算地址，不发请求）。
+  const { resolveVerifyTarget } = require('./verify-update-feed.cjs')
+  const leftover = { XINGMANG_UPDATE_URL: 'https://updatesnew.shenfengwl.fun/xingmang-manager/' }
+  assert.deepEqual(resolveVerifyTarget(['--site=api'], leftover, '0.2.26'), { site: 'api', baseUrl: 'https://updatesnew.shenfengwl.fun/xingmang-manager-api/' })
+  assert.deepEqual(resolveVerifyTarget(['--site=xm'], { XINGMANG_UPDATE_URL: 'https://example.test/feed/' }, '0.2.26'), { site: 'xm', baseUrl: 'https://updatesnew.shenfengwl.fun/xingmang-manager/' })
+  // 不带 --site 时和以前一样：环境里的地址优先。
+  assert.deepEqual(resolveVerifyTarget([], { XINGMANG_UPDATE_URL: 'https://example.test/feed/' }, '0.2.26'), { site: null, baseUrl: 'https://example.test/feed/' })
+  assert.deepEqual(resolveVerifyTarget(['https://example.test/explicit/', '--site=api'], leftover, '0.2.26'), { site: 'api', baseUrl: 'https://example.test/explicit/' })
+})
+
 test('remote feed verification requires latest-mac.yml even without asset verification', async (t) => {
   const fixture = await createReleaseFixture(t)
   await fs.promises.rm(path.join(fixture.directory, 'latest-mac.yml'))

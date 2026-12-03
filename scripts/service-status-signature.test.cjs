@@ -126,6 +126,38 @@ test('the signing script loads without any installed package, so the preview job
   assert.ok(topLevel.every((line) => !/require\('yaml'\)/.test(line)), topLevel.join('\n'))
 })
 
+// 0.2.26 起两个站各一份（xingmang-manager/、xingmang-manager-api/），上传和签名都在按站的循环里：把循环变量换成
+// 它能取的每个值，下面比的是一个个具体的文件。
+const STATUS_SITES = ['xm', 'api']
+
+function expandStatusPaths(pathText, run) {
+  let paths = [pathText]
+  if (pathText.includes('$suffix')) {
+    const suffixes = [...run.matchAll(/\bsuffix=('?)([^'\s;]*)\1/g)].map((match) => match[2])
+    assert.ok(suffixes.length > 0, `no suffix values for ${pathText}`)
+    paths = paths.flatMap((item) => suffixes.map((suffix) => item.replaceAll('$suffix', suffix)))
+  }
+  if (paths.some((item) => item.includes('$site'))) {
+    assert.match(run, /for site in \$SITES; do/)
+    paths = paths.flatMap((item) => STATUS_SITES.map((site) => item.replaceAll('$site', site)))
+  }
+  return paths
+}
+
+function signedStatusFiles(run) {
+  const files = []
+  for (const match of run.matchAll(/node scripts\/service-status-signature\.cjs sign --file "([^"]+)"/g)) {
+    if (match[1] !== '$file') {
+      files.push(...expandStatusPaths(match[1], run))
+      continue
+    }
+    const loop = /for file in ((?:"[^"]+"\s*)+); do/.exec(run)
+    assert.ok(loop, 'a sign --file "$file" must sit in a for-file loop over literal paths')
+    files.push(...[...loop[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]))
+  }
+  return files
+}
+
 // D85：0.2.25 起的客户端不认没签名的撤回名单、放量、最低版本。往更新目录写状态文件的每一个作业，都要在上传前
 // 签上，签的就是传上去的那个文件；私钥只给签名那一步（或者签名就在上传那一步里），别的步骤看不到。
 test('every job that uploads the status file signs exactly that file first', () => {
@@ -136,27 +168,31 @@ test('every job that uploads the status file signs exactly that file first', () 
     for (const [id, job] of Object.entries(workflow.jobs || {})) {
       const steps = job.steps || []
       steps.forEach((step, index) => {
-        const upload = /aws s3 cp "([^"]+)" \\\s*\n\s*"s3:\/\/\$R2_BUCKET\/\$OBJECT_PREFIX\/service-status\.json"/.exec(String(step.run || ''))
+        const run = String(step.run || '')
+        const upload = /aws s3 cp "([^"]+)" \\\s*\n\s*"s3:\/\/\$R2_BUCKET\/\$(?:OBJECT_PREFIX|prefix)\/service-status\.json"/.exec(run)
         if (!upload) return
         uploaders.push(`${file}#${id}`)
-        const source = upload[1]
-        const signing = steps.slice(0, index + 1).filter((candidate) => String(candidate.run || '').includes(`node scripts/service-status-signature.cjs sign --file "${source}"`))
-        assert.equal(signing.length, 1, `${file}#${id} must sign ${source} once before uploading it`)
-        const [signStep] = signing
-        assert.equal(signStep.env?.XINGMANG_UPDATE_SIGNING_KEY, '${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}')
-        if (signStep !== step) {
-          // 单独一步签名：只拿私钥，别的什么都不拿；跟上传那步同一个条件，上传了就一定签过。
-          assert.deepEqual(Object.keys(signStep.env), ['XINGMANG_UPDATE_SIGNING_KEY'])
-          assert.equal(signStep.if, step.if)
-        } else {
-          const lines = String(step.run).split('\n')
-          const signLine = lines.findIndex((line) => line.includes('service-status-signature.cjs sign'))
-          const uploadLine = lines.findIndex((line) => line.includes('aws s3 cp'))
-          assert.ok(signLine >= 0 && signLine < uploadLine, `${file}#${id} must sign before the upload line`)
-        }
-        // 签完到上传之间不许再改这个文件。
-        for (const between of steps.slice(steps.indexOf(signStep) + 1, index)) {
-          assert.doesNotMatch(String(between.run || ''), new RegExp(`--output "${source.replace(/[$]/g, '\\$')}"`), `${file}#${id} rewrites the status file after signing it`)
+        for (const source of expandStatusPaths(upload[1], run)) {
+          const signing = steps.slice(0, index + 1).filter((candidate) => signedStatusFiles(String(candidate.run || '')).includes(source))
+          assert.equal(signing.length, 1, `${file}#${id} must sign ${source} once before uploading it`)
+          const [signStep] = signing
+          assert.equal(signStep.env?.XINGMANG_UPDATE_SIGNING_KEY, '${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}')
+          if (signStep !== step) {
+            // 单独一步签名：只拿私钥，别的什么都不拿；跟上传那步同一个条件，上传了就一定签过。
+            assert.deepEqual(Object.keys(signStep.env), ['XINGMANG_UPDATE_SIGNING_KEY'])
+            assert.equal(signStep.if, step.if)
+          } else {
+            const lines = run.split('\n')
+            const signLine = lines.findIndex((line) => line.includes('service-status-signature.cjs sign'))
+            const uploadLine = lines.findIndex((line) => line.includes('aws s3 cp'))
+            assert.ok(signLine >= 0 && signLine < uploadLine, `${file}#${id} must sign before the upload line`)
+          }
+          // 签完到上传之间不许再改这个文件。
+          for (const between of steps.slice(steps.indexOf(signStep) + 1, index)) {
+            for (const written of [source, upload[1]]) {
+              assert.doesNotMatch(String(between.run || ''), new RegExp(`--output "${written.replace(/[$]/g, '\\$')}"`), `${file}#${id} rewrites the status file after signing it`)
+            }
+          }
         }
       })
     }
