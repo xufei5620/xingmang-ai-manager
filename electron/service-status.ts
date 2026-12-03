@@ -752,6 +752,11 @@ export interface ServiceStatusReaderOptions extends ServiceStatusParseOptions {
   retryWithoutProxy?: () => Promise<void>
   /** 直连那次读完（成没成都调）把会话改回跟随系统代理；和 retryWithoutProxy 配对。 */
   restoreProxy?: () => Promise<void>
+  /**
+   * 那头回了 404（目录里没有这份文件）时调一下，照样返回 null。别的读不到（没联网、超时、5xx）不调：过桥那份
+   * 只在历史站目录确实还没备好时才退回星芒站目录（bootstrap/updates.ts）。不传＝旧行为。
+   */
+  notFound?: () => void
 }
 
 /**
@@ -796,6 +801,7 @@ async function readServiceStatusOnce(options: ServiceStatusReaderOptions): Promi
     })
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined)
+      if (response.status === 404) options.notFound?.()
       return null
     }
     const text = await readBoundedResponseText(response, maxStatusBytes, '服务状态文件').catch(() => null)
