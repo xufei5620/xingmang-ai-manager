@@ -97,7 +97,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
   // 服务状态文件里的型号表：没设型号的工具预选哪个、检测完替他挑哪个，跟登录自动配置一个口径（#1154 附录）。
   // 读到之前（和读不到）按程序自带的那份。
   const [modelHints, setModelHints] = useState<CliModelHints | null>(null)
-  // 「保存并检测」的检测这一步没读成：已有密钥的照旧能直接保存，按钮换回「保存配置」。
+  // 「检测并保存」的检测这一步没读成：已有密钥的照旧能直接保存，按钮换回「保存配置」。
   const [detectTried, setDetectTried] = useState(false)
   // 打开时自动读的那一次，null = 没在读。只清自己那次：先发的那次晚到时，关不掉后发那次的转圈。
   const [autoDetect, setAutoDetect] = useState<object | null>(null)
@@ -284,7 +284,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
     }
     finally { locked.current = false; if (active.current) setBusy('') }
   }
-  // 底栏「保存并检测」：先列出这把密钥能用的模型，选中的型号能用就接着保存；不能用就停在
+  // 底栏「检测并保存」：先列出这把密钥能用的模型，选中的型号能用就接着保存；不能用就停在
   // 这里让用户自己挑，按钮跟着变回「保存配置」。
   async function detectThenSave() {
     if (locked.current || !readyToDetect(draft)) return
@@ -546,7 +546,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
   const done = !draft.dirty && settledSource && draft.source === currentSource && !broken && !codexNeedsRepair(native, provider)
     && (draft.source === 'official' || draft.model === native.model)
   // 自动准备的密钥要先保存才查得到模型；已有密钥的检测没读成，可以照旧直接保存。
-  // DeepSeek 开放平台没验证过的，保存时主进程先验证（底栏照旧写「保存并检测」）。
+  // DeepSeek 开放平台没验证过的，保存时主进程先验证（底栏照旧写「检测并保存」）。
   const needsDetect = draft.source === 'deepseek' ? !deepSeekVerified
     : draft.source !== 'official' && draft.source !== 'unknown' && !detectedForDraft
       && !(detectTried && draft.source === 'account' && !usingAutomaticKey)

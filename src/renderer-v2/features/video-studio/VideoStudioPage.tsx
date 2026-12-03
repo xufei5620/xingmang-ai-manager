@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react'
 import { ArrowDown, ArrowUp, ArrowUpRight, Brush, ChevronDown, Clapperboard, Download, Film, FolderOpen, ImagePlus, Images, Music, Play, Plus, RefreshCw, Sparkles, Square, Trash2, Wand2, X } from 'lucide-react'
-import type { AccountPriceList } from '../../../../electron/ipc-contract'
 import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
 import { BrandIcon, Button, Card, ChoiceMenu, Confirm, Dialog, Empty, Input, Menu, Notice, Pill, Progress, Select, Switch, Textarea } from '../../ui'
 import { dollars } from '../../business-common'
@@ -32,7 +31,7 @@ import {
   type VideoStudioTrimSide,
 } from './project'
 import { videoClipPlayUrl } from './clip'
-import { formatModelPriceHint, useVideoStudioPriceList, videoStudioPerCallUsd, videoStudioQuoteText, type VideoStudioPriceBridge } from './prices'
+import { useVideoStudioPriceList, videoStudioPerCallUsd, videoStudioQuoteText, type VideoStudioPriceBridge } from './prices'
 import { formatVideoStudioDuration, isVideoStudioAspect, isVideoStudioFit, isVideoStudioResolution, isVideoStudioTransition, videoStudioAspects, videoStudioFits, videoStudioResolutions, videoStudioTransitions } from './timeline'
 import { ShotImageDialog } from './ShotImageDialog'
 import { useVideoStudio, type VideoStudioBridge, type VideoStudioController, type VideoStudioOptions } from './useVideoStudio'
@@ -155,8 +154,8 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, onOpenAccoun
           <div className="video-studio-switch"><Switch label="加字幕" description="每个镜头配一句字幕，直接印在画面上" checked={settings.captions} disabled={studio.planning || composing} onChange={(captions) => studio.changeSettings({ captions })} testId="video-captions" /></div>
         </div>
         <div className="video-studio-models">
-          <ModelPicker studio={studio} kind="text" prices={prices.list} />
-          <ModelPicker studio={studio} kind="video" prices={prices.list} />
+          <ModelPicker studio={studio} kind="text" />
+          <ModelPicker studio={studio} kind="video" />
         </div>
       </div>
       <div className="video-studio-actions">
@@ -262,7 +261,7 @@ const modelPickerNames: Record<'text' | 'video', { title: string, menu: string, 
   video: { title: '生成视频', menu: '生成视频的模型', empty: '暂无可用的视频模型' },
 }
 
-function ModelPicker({ studio, kind, prices }: { studio: VideoStudioController, kind: 'text' | 'video', prices: AccountPriceList | null }) {
+function ModelPicker({ studio, kind }: { studio: VideoStudioController, kind: 'text' | 'video' }) {
   const { settings } = studio.project
   const catalog: ChatCatalogEntry[] = studio.catalogs[kind]
   const model = kind === 'text' ? settings.textModel : settings.videoModel
@@ -281,11 +280,7 @@ function ModelPicker({ studio, kind, prices }: { studio: VideoStudioController, 
   }
   const empty = preparing ? '正在读取模型' : studio.catalogError || names.empty
   const sections = vendors.length
-    ? vendors.map(({ vendor, entries }) => ({ label: vendor, value: model, options: entries.map((entry) => {
-      const groupName = billing(entry)
-      const priceHint = formatModelPriceHint(prices, entry.model, groupName)
-      return { value: entry.model, label: entry.model, hint: priceHint ? `${groupName}分组 · ${priceHint}` : `${groupName}分组` }
-    }), onChange: select }))
+    ? vendors.map(({ vendor, entries }) => ({ label: vendor, value: model, options: entries.map((entry) => ({ value: entry.model, label: entry.model, hint: `${billing(entry)}分组` })), onChange: select }))
     : [{ label: '模型', value: '', options: [], empty, onChange: () => undefined }]
   return <div className="video-studio-model">
     <span>{names.title}</span>

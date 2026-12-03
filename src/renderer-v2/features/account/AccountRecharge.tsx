@@ -749,7 +749,6 @@ export function AccountRecharge({
                         onClick={() => { setPresetValue(value); setCustom(''); dropQuote() }}
                       >
                         {tier.bonus && <span className="v2-recharge-tier-gift">{tier.bonus}</span>}
-                        {value === 100 && <span className="v2-recharge-tier-rec" aria-hidden="true">推荐</span>}
                         <span className="v2-recharge-tier-credited"><small>到账</small>{tier.credited}</span>
                         {tier.paid !== null ? (
                           <span className="v2-recharge-tier-paid">实付 {tier.paid}</span>

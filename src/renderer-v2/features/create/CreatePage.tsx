@@ -403,8 +403,6 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
       hasEarlierWork={conversationCount > 0 || library.items.length > 0 || canvas.projects.length > 0}
       onDecide={(show) => { rememberIntroSeen(); setIntro(show ? 'shown' : 'gone') }} onDismiss={() => setIntro('gone')} />,
     notes: [...(videosListed && library.status === 'unreadable' ? [{ text: '历史视频读取失败', retry: library.reload }] : []), ...(canvas.status === 'unreadable' ? [{ text: '画布项目读取失败' }] : [])],
-    priceList: prices.list,
-    refreshPrices: prices.refresh,
     video: {
       access: videoAccess,
       quote: (model, group) => videoStudioQuoteText(videoStudioPerCallUsd(prices.list, model, group), 1, true),

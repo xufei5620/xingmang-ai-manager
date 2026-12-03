@@ -393,7 +393,7 @@ export function useToolInstall(options: ToolInstallOptions) {
     if (!result || !mounted.current || !epoch()) return
     if (result.outcome === 'reconnect') {
       // 弹框前先说一句为什么弹（#1111 第 1 条）：客户点的是「改用当前账号」，看到的却是一个配置框。
-      // 不点按钮名：配置框的主按钮会跟着检测结果在「保存并检测」「保存配置」之间变。
+      // 不点按钮名：配置框的主按钮会跟着检测结果在「检测并保存」「保存配置」之间变。
       toast.show('原连接已不可用，请在弹出的窗口中保存一次，即可改用当前账号', 'neutral')
       setExternalClient(id)
     } else toast.show(result.message, 'ok')

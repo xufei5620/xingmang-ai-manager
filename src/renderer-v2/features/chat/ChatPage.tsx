@@ -2,7 +2,7 @@ import { Fragment, isValidElement, memo, useEffect, useMemo, useRef, useState, t
 import { ArrowUp, ArrowUpRight, Brush, Check, ChevronDown, Clapperboard, Copy, Download, FileText, Image as ImageIcon, ImagePlus, Images, Infinity as InfinityIcon, MessageSquare, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Pin, PinOff, Plus, RefreshCw, SlidersHorizontal, Square, Trash2, Video, X, Paperclip, Bookmark, type LucideIcon } from 'lucide-react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import type { AccountPriceList, AiChatAsset, AiChatTextFile, XingmangApi } from '../../../../electron/ipc-contract'
+import type { AiChatAsset, AiChatTextFile, XingmangApi } from '../../../../electron/ipc-contract'
 import { AI_CHAT_TEXT_FILE_LIMITS } from '../../../../electron/ai-chat-protocol'
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
 import { formatDownloadBytes } from '../../registry/business'
@@ -26,7 +26,6 @@ import { useOnlineStatus } from '../shell/useOnlineStatus'
 import { inspectChatLink, plainText } from './links'
 import { prepareChatMath, readChatMath, renderChatMath, type ChatMath } from './math'
 import { conversationExport, loadChatHistory, mergeSessionIntoHistory, type LoadedChatHistory } from './storage'
-import { formatModelPriceHint } from '../video-studio/prices'
 import { videoStudioAspectNames, videoStudioUnconfirmedWarning, type VideoStudioClipSource } from '../video-studio/project'
 import { videoStudioAspects } from '../video-studio/timeline'
 import { videoStudioErrorMessage } from '../video-studio/useVideoStudio'
@@ -68,9 +67,6 @@ export interface ChatPageCreate {
   pane: ReactNode
   /** 带左栏折叠钮的顶栏渲染（用于视频与画布项目页）。 */
   renderPane?: (headerLeading: ReactNode) => ReactNode
-  /** 账号价格表与按需刷新：只在切到图片/视频模式或打开模型菜单时读取，不打扰默认聊天进页。 */
-  priceList?: AccountPriceList | null
-  refreshPrices?: () => void
   /** 起始页三个入口和示例下面那组「进阶创作」的卡。 */
   cards?: ReactNode
   /** 起始页最上面那条只出现一次的提示；拿到现在存着几段对话。 */
@@ -267,9 +263,9 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   const videoReady = videoFeature?.access === 'ready' && Boolean(api.video)
   const videoAspect = chatVideoAspect(conversation.settings)
   const videoSeconds = chatVideoSecondsFor(conversation.settings)
-  // 切到「生成图片」「生成视频」或打开模型菜单时再按需读取价目，默认进对话不额外多问一次。
-  const refreshPrices = create?.refreshPrices ?? videoFeature?.refreshPrices
-  useEffect(() => { if (active && ((videoMode && videoReady) || conversation.settings.mode === 'image')) refreshPrices?.() }, [active, videoMode, videoReady, conversation.settings.mode, refreshPrices])
+  // 切到「生成视频」那一档就把价目读好，确认框打开时已经在手上（放久了的，打开确认框时再读一次）。
+  const refreshVideoPrices = videoFeature?.refreshPrices
+  useEffect(() => { if (active && videoMode && videoReady) refreshVideoPrices?.() }, [active, videoMode, videoReady, refreshVideoPrices])
   // 文件只在聊天时带；换到「生成图片」「生成视频」时卡片还留着，说清要先去掉，发送按钮灰着。
   const filesBlocked = draftFiles.length > 0 && !textMode
   const filesFull = draftFiles.length >= AI_CHAT_TEXT_FILE_LIMITS.filesPerMessage
@@ -500,20 +496,8 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   const modelsEmpty = !chat.groupsLoaded && chat.groupLoading ? '正在读取模型' : pendingGroups.size ? '正在准备模型' : allGroupsFailed ? '未获取到模型，请点击「刷新模型」' : !chat.groups.length ? '暂无可用模型' : `暂无可用的${modelKind}模型`
   // 同一个模型几个分组都有时，小字写的是选它以后按哪个分组计费；正选着的就是对话现在用的那个。
   const billingGroup = (entry: (typeof catalog)[number]) => entry.model === conversation.settings.model && entry.groups.includes(conversation.settings.group) ? conversation.settings.group : pickChatGroup(entry.groups, { current: conversation.settings.group, mode: conversation.settings.mode, groups: chat.groups, site: chat.site })
-  const priceList = create?.priceList ?? null
   const vendorSections = chatModelVendors.map((vendor) => ({ vendor, entries: catalog.filter((entry) => chatModelVendor(entry.model) === vendor) })).filter((section) => section.entries.length > 0)
-  const modelSections = vendorSections.length ? vendorSections.map(({ vendor, entries }) => ({
-    label: vendor,
-    value: conversation.settings.model,
-    options: entries.map((entry) => {
-      const groupName = billingGroup(entry)
-      const priceHint = formatModelPriceHint(priceList, entry.model, groupName)
-      return { value: entry.model, label: entry.model, hint: priceHint ? `${groupName}分组 · ${priceHint}` : `${groupName}分组` }
-    }),
-    onChange: (model: string) => { chat.selectModel(model); setCustomSize(false) },
-    testId: `chat-model-vendor-${chatModelVendors.indexOf(vendor)}`,
-  })) : [{ label: '模型', value: '', options: [], empty: modelsEmpty, onChange: () => undefined, testId: 'chat-model-options' }]
-  const imageCostHint = conversation.settings.mode === 'image' ? formatModelPriceHint(priceList, conversation.settings.model, conversation.settings.group) : null
+  const modelSections = vendorSections.length ? vendorSections.map(({ vendor, entries }) => ({ label: vendor, value: conversation.settings.model, options: entries.map((entry) => ({ value: entry.model, label: entry.model, hint: `${billingGroup(entry)}分组` })), onChange: (model: string) => { chat.selectModel(model); setCustomSize(false) }, testId: `chat-model-vendor-${chatModelVendors.indexOf(vendor)}` })) : [{ label: '模型', value: '', options: [], empty: modelsEmpty, onChange: () => undefined, testId: 'chat-model-options' }]
   const refreshModels = async () => {
     const ticket = owner.capture()
     const prepared = await chat.refreshModels()
@@ -597,7 +581,7 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
           {/* 切走时菜单跟着关，同上。 */}
           <div className="chat-compose-bar" key={active ? 'active' : 'hidden'}>
             <Segment options={[{ value: 'text', label: chatModeNames.text }, { value: 'image', label: chatModeNames.image }, ...(videoFeature ? [{ value: 'video', label: chatModeNames.video, disabled: !videoReady, title: videoFeature.access === 'unsupported' ? '当前账号不支持生成视频' : videoFeature.access === 'suspended' ? '生成视频暂时停用' : undefined }] : [])]} value={conversation.settings.mode} onChange={onModeChange} testId="chat-mode" />
-            <span className="chat-model-picker"><ChoiceMenu label="模型" align="start" onOpen={() => { chat.refreshOnInteraction(); refreshPrices?.() }} anchor={<Button variant="ghost" size="sm" iconRight={ChevronDown} title={[conversation.settings.group, conversation.settings.model].filter(Boolean).join(' · ') || undefined} disabled={!chat.groupsLoaded && chat.groupLoading} data-group={conversation.settings.group} data-model={conversation.settings.model} data-preparing={preparing} testId="chat-model"><span aria-hidden="true"><BrandIcon model={conversation.settings.model} size={16} /></span><span className="chat-model-name">{modelLabel}</span></Button>} sections={modelSections} actions={[{ label: '刷新模型', icon: RefreshCw, loading: preparing, keepOpen: true, onSelect: () => void refreshModels(), testId: 'chat-group-prepare' }]} /></span>
+            <span className="chat-model-picker"><ChoiceMenu label="模型" align="start" onOpen={chat.refreshOnInteraction} anchor={<Button variant="ghost" size="sm" iconRight={ChevronDown} title={[conversation.settings.group, conversation.settings.model].filter(Boolean).join(' · ') || undefined} disabled={!chat.groupsLoaded && chat.groupLoading} data-group={conversation.settings.group} data-model={conversation.settings.model} data-preparing={preparing} testId="chat-model"><span aria-hidden="true"><BrandIcon model={conversation.settings.model} size={16} /></span><span className="chat-model-name">{modelLabel}</span></Button>} sections={modelSections} actions={[{ label: '刷新模型', icon: RefreshCw, loading: preparing, keepOpen: true, onSelect: () => void refreshModels(), testId: 'chat-group-prepare' }]} /></span>
             {/* 右边这几个按钮是一组：一行放不下时整组换到下一行、还靠右，不会只剩发送按钮掉到左下角。 */}
             <span className="chat-compose-actions">
             <Button variant="ghost" size="sm" icon={Bookmark} title="保存常用语，点击即可填入输入框" onClick={() => setPhrasesOpen(true)} testId="chat-phrases-open">常用</Button>
@@ -609,7 +593,7 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
         </div>
         {draftTooLong && <p className="chat-message-error" id="chatInTooLong" role="status" data-testid="chat-draft-too-long">{draftTooLong}</p>}
         {showSizeRule && <p className="chat-message-error" id="chatImageSizeRule" role="status" data-testid="chat-image-size-rule">{chat.sizeRule}</p>}
-        <div className="chat-compose-foot">{videoMode ? <span data-testid="chat-cost-note">生成一段视频需要几分钟，按段计费，发送前将显示预计费用。</span> : <span data-testid="chat-compose-note">{textMode ? '回答由模型生成，可能有误，重要内容请核对。' : '图片由模型生成，'}<span data-testid="chat-cost-note">{draftImages.length ? textMode ? '按实际用量计费，带图片的提问会更贵一些。' : '按实际用量计费，带参考图的会更贵一些。' : textMode ? '按实际用量计费，回复越长花得越多。' : '按实际用量计费。'}{!textMode && imageCostHint ? `（参考价格 ${imageCostHint}）` : ''}</span></span>}{pending && <Pill tone="accent">正在生成</Pill>}</div>
+        <div className="chat-compose-foot">{videoMode ? <span data-testid="chat-cost-note">生成一段视频需要几分钟，按段计费，发送前将显示预计费用。</span> : <span data-testid="chat-compose-note">{textMode ? '回答由模型生成，可能有误，重要内容请核对。' : '图片由模型生成，'}<span data-testid="chat-cost-note">{draftImages.length ? textMode ? '按实际用量计费，带图片的提问会更贵一些。' : '按实际用量计费，带参考图的会更贵一些。' : textMode ? '按实际用量计费，回复越长花得越多。' : '按实际用量计费。'}</span></span>}{pending && <Pill tone="accent">正在生成</Pill>}</div>
       </div>
     </div>
     {confirmation && <Confirm title={confirmTitle} body={confirmation.kind === 'video' ? <><p>{videoAskLine}</p><p>{videoWaitNote}</p></>

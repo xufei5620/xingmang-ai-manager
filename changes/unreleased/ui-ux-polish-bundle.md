@@ -1,13 +1,19 @@
 ## 用户
 
-- 优化整体界面视觉与高对比度主题同步：高对比度模式与系统颜色变化可同步到主界面及无限画布，弹窗关闭增加防误触保护，无障碍焦点高亮与加载图标细节更统一。
-- 优化首页、引导与登录体验：统一推荐工具、拆分已安装与可安装工具列表、完善卸载中状态反馈与多账号提示；新手引导分步引导更明确；注册页提前提示人机验证并支持官网直达；统一配置弹窗与「检测并保存」交互。
-- 优化对话创作、作品库与视频工作台：对话与创作左侧栏支持收起与展开，图片与视频生成模型列表展示单价提示；变清晰后支持一键直达作品库，作品库图片详情新增「复制图片」；视频工作台镜头首帧按钮精简、支持窗口内视频预览，并补全重新生成确认信息。
-- 优化账号充值、用量、检查与设置支持页：充值档位规整为 8 档并标记常用推荐与满赠差额提示，自定义金额标注币种并支持差额一键跳转充值；价格表新增搜索与分组筛选；「检查」支持带着结果一键预填反馈；合并重复预览按钮、精简设置占位项、折叠较早备份，并补全窄屏自适应布局。
+- 首页工具分为「已安装」与「更多可安装工具」两组，顶部大卡优先显示最近使用的工具，卸载过程中工具卡会显示进度。
+- 新手引导最后一步可随时进入首页，在引导中直接打开工具后，首页导览改为回到本软件时再显示。
+- 工具配置窗口的主按钮改为「检测并保存」，外接工具保存成功后可一键「完成并关闭」。
+- 创作页左侧列表可以收起，作品库中的图片可直接复制，图片变清晰后可一键前往作品库查看。
+- 分镜视频可在窗口内直接预览片段，镜头的首帧图操作收进同一个菜单，重新生成前会写明模型、段数、时长与当前余额。
+- 充值页标明自定义金额的币种并提示再充多少可享更多赠送，余额不足以购买套餐时可一键前往充值差额，价格表支持搜索与按分组筛选。
+- 「检查」页可带着检查结果直接联系客服，遥控页新增三步使用说明，设置页去掉三项无法修改的显示，备份较多时默认只列最近 5 份。
+- 开启系统高对比度后，主窗口标题栏与无限画布同步使用高对比度配色。
 
 ## 开发
 
-- **UI-01 / UI-03（外壳与主题体系）**：`electron/platform/appearance-change-bridge.ts`、`electron/window-presentation.ts`、`electron/main.ts` 及画布预加载桥接实现系统/用户高对比度与主题变更实时广播；重构 `src/renderer-v2/styles/tokens.css` 与 `contrast.css` 使桌面端高对比度覆盖稳定生效；`ToastProvider` 改用 Top Layer `popover="manual"`；`Dialog` 增加按压源校验防止框内拖选误关，`Dialog` 支持顶部 `notice` 槽位。
-- **UX-01 / UX-02（首页、引导、登录、配置弹窗）**：`Home.tsx`、`StartGuide.tsx`、`AuthFlow.tsx`、`ConfigDialog.tsx`、`ExternalClientDialog.tsx`、`OtherModelsDialog.tsx`、`SourceMenu.tsx`、`command-search.ts` 等；规范已安装与可安装列表区块、补充 `uninstalling` 状态与卸载中态、Antigravity 命令搜索与账号切换引导、登录注册 Turnstile 前置说明，并将「保存并检测」统一为「检测并保存」。
-- **UI-04 / UX-03 / UX-04（对话创作、作品库、视频台）**：`ChatPage.tsx`、`CreatePage.tsx`、`CreateLibrary.tsx`、`image-upscale.tsx`、`ShotImageDialog.tsx`、`VideoStudioPage.tsx`、`prices.ts`、`chat.css`、`video-studio.css`；新增左侧栏折叠、`formatModelPriceHint` 价格透出、变清晰 Toast 直达作品库、作品库复制图片、视频台弹窗 `<video>` 预览及镜头首帧控件收拢（另注：`UI-02` / `UX-06` 属 `canvas-v2/src/` SHA-256 锁定内核，留待 `xingmang-canvas` 上游仓库同步处理）。
-- **UI-05 / UI-06 / UX-05 / UX-07（账号、检查反馈、设置、遥控、窄屏）**：`AccountRecharge.tsx`、`recharge.ts`、`AccountUsage.tsx`、`SessionsPage.tsx`、`HealthPage.tsx`、`FeedbackPage.tsx`、`feedback-draft-intent.ts`、`SettingsPage.tsx`、`registry/business.ts`、`BackupCard.tsx`、`PluginsHub.tsx`、`CodexRemotePage.tsx`、`WeixinRemoteSection.tsx`、`business.css`、`extensions.css`、`tutorial.css`。
+- 接手 #2269（Antigravity 在 Windows 上开的界面综合优化包），从 main 切分支带上原提交再修，界面取舍与改字按 yoyo 2026-12-03 回的确认词：「大卡跟最近」「检测在前」「工具分两段」「引导可出」「导览延后」「去掉三行」及六组改字照做；「保留标价」「百元推荐」没回，出图前的单价提示（创作页、分镜视频、首帧图出图框的模型菜单与输入框下的参考价格，连同 `formatModelPriceHint`）和 100 美元档的「推荐」角标撤回。
+- 外壳与主题：`electron/platform/appearance-change-bridge.ts` 把系统设置层的主题、高对比度变化通知主进程，刷新标题栏按钮调色板（`window-presentation.ts` 的 `highContrastPalettes`）并经 `canvas-preload.ts` 已有通道把 `highContrast` / `largeText` 带给画布；只在主题或高对比度真变了时才通知，切主题时用最近一次的平台外观、不再重读设置文件（`main.ts`）。`ToastProvider` 改用 Top Layer，`Dialog` 校验按压起点防框内拖选误关、增加顶部 `notice` 槽。
+- 首页与引导：`Home.tsx` 的大卡与工具卡共用 `externalPrimary` / `antigravityPrimary` 两个判断，新增卸载中状态与「已安装 / 更多可安装工具」分段；`StartGuide.tsx` 第 4 步「进入首页」不再受工具就绪限制；引导里直接打开工具后，`App.tsx` 把导览记成待看并延到窗口离开过再拿回焦点或下次启动（`tourDeferred`）。顶部搜索的工具快捷键提示改按 `shortcutTools(os)` 算（`Shell.tsx` 的 `commandShortcutHint`）。
+- 创作与视频：`ChatPage.tsx` 左栏折叠，`image-upscale.tsx` 变清晰完成后的提示带「在作品库查看」，作品库「复制图片」，`VideoStudioPage.tsx` 窗内 `<video>` 预览与首帧图菜单。
+- 账号与支持页：`recharge.ts` 新增 `shortfallTopupAmount`，历史账号（带倍数）按差额 ÷ 倍数向上取整再填，删掉走不到的人民币激励文案；价格表搜索与分组筛选；检查页带结果找客服（`feedback-draft-intent.ts`）；设置页去三行只读、备份折叠、读取失败可重试；遥控页三步说明。
+- 去掉原 PR 新加的四个窗口断点（1020 / 1040 / 860 / 760，v4 只许 1280 宽、660 高两个），视频剪辑镜头的容器断点保留；顶部搜索框宽度改回 300（原 PR 的 `min(300px, 100%)` 在按内容定宽的格子里会缩成一半）。

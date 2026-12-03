@@ -162,6 +162,8 @@ textarea, input, [contenteditable] { text-wrap-style: auto; }
 /* 启动期后台检查的提示（v4）放在正文左下角、状态栏上面：标题栏并进顶栏以后，右上角是顶栏的三个图标键和
    Windows 的系统键，往下一点就是各页页头右边那颗主按钮（检查页的「重新检查」、备份页的「重新加载」这些），
    提示卡没关掉之前点不到；右下角是短提示和更新通知。左边跟着侧栏走（外壳量好写在 --v2-content-left）。
+   容器不吃指针事件，只有卡片那一摞和「还有 N 条」才吃，否则这条「不挡路」的提示会挡住它上面那一片界面。
+   卡片区有高度上限、超出就在区内滚：小屏或「大字」下展开全部时，最后一张的按钮也够得着。
    层级低于浮出侧栏（--z-drawer: 15），避免窄窗点开侧栏时挡住底部账号卡与充值设置入口。 */
 .v2-startup-notices { position: fixed; left: calc(var(--v2-content-left, var(--sidebar-expanded)) + 20px); bottom: calc(var(--statusbar-height) + 12px); width: 380px; max-width: calc(100vw - var(--v2-content-left, var(--sidebar-expanded)) - 40px); max-height: calc(100vh - var(--topbar-height) - var(--statusbar-height) - 40px); z-index: 12; display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 8px; pointer-events: none; }
 /* 滚动区往外多留一圈再用负边距抵回去，给卡片的投影留地方。投影只用卡片那一档：

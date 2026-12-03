@@ -35,36 +35,6 @@ export function videoStudioQuoteText(perCallUsd: number | null, count: number, a
   return `预计${money}${approximate ? '（估算）' : ''}`
 }
 
-function formatTokenUsd(value: number): string {
-  if (value === 0) return '$0'
-  if (value < 0.01) return `$${value.toFixed(4).replace(/0+$/, '').replace(/\.$/, '')}`
-  if (Number.isInteger(value)) return `$${value}`
-  return `$${value.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}`
-}
-
-/**
- * Format a compact unit-price hint for a model+group from the shared account price list.
- * Returns null when the list is absent, the pair is not listed, or the model is tiered.
- */
-export function formatModelPriceHint(list: AccountPriceList | null, model: string, group: string): string | null {
-  if (!list || !model || !group) return null
-  const row = list.rows.find((item) => item.model === model && item.group === group)
-  if (!row) return null
-  if (row.kind === 'call') {
-    if (typeof row.perCall !== 'number' || !Number.isFinite(row.perCall) || row.perCall < 0) return null
-    return row.perCall > 0 && row.perCall < 0.005 ? '不到 $0.01/次' : `${dollars(row.perCall)}/次`
-  }
-  if (row.kind === 'token') {
-    if (typeof row.input !== 'number' || !Number.isFinite(row.input) || row.input < 0) return null
-    const inputText = formatTokenUsd(row.input)
-    if (typeof row.output === 'number' && Number.isFinite(row.output) && row.output >= 0) {
-      return `${inputText}/${formatTokenUsd(row.output)} 每百万 Token`
-    }
-    return `${inputText} 每百万 Token`
-  }
-  return null
-}
-
 export interface VideoStudioPriceCache {
   /** The list last read while this account was signed in; null before the first answer or for another account. */
   current(scope: string): AccountPriceList | null

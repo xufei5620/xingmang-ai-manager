@@ -1160,7 +1160,6 @@ dl.v2-health-more dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap
 .v2-recharge-tier.is-selected .v2-recharge-tier-credited { color: var(--gold-tx); }
 .v2-recharge-tier-paid { color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .v2-recharge-tier-gift { position: absolute; top: -9px; left: 10px; height: 18px; padding: 0 6px; border-radius: 6px; background: var(--pop); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 45%, transparent); color: var(--ok-tx); font-size: 11px; font-weight: 600; line-height: 18px; white-space: nowrap; }
-.v2-recharge-tier-rec { position: absolute; top: -9px; right: 10px; height: 18px; padding: 0 6px; border-radius: 6px; background: var(--soft); box-shadow: inset 0 0 0 1px var(--gold); color: var(--gold-tx); font-size: 11px; font-weight: 600; line-height: 18px; white-space: nowrap; }
 .v2-recharge-incentive { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border-radius: var(--radius-input); background: var(--soft); color: var(--text-2); font-size: var(--font-small-compact); }
 .v2-recharge-shortfall { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 10px; padding: 10px 12px; border-radius: var(--radius-input); background: var(--warn-soft); color: var(--warn-tx); font-size: var(--font-small-compact); }
 .v2-recharge-pay { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }

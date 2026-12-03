@@ -3213,6 +3213,29 @@ test('the guide opens a used CLI in the folder its home card shows, and can stil
   } finally { await page.close() }
 })
 
+// yoyo 2026-12-03「导览延后」：引导最后一步点了「打开」，工具窗口在最前面，首页导览这一刻不弹；
+// 客户切回星芒（窗口离开过再拿回焦点）以后，回到首页再弹，不是从此不弹。
+test('the interface tour waits until the user comes back after the guide opens a tool', async () => {
+  const page = await open('allInstalled=1&recentWorkspaces=1')
+  try {
+    await page.waitForFunction(() => document.querySelector('[data-testid="tool-claude-primary"]')?.getAttribute('title') === '在 C:\\work\\my-app 打开')
+    await guideReadyFor(page, 'claude')
+    await page.getByTestId('guide-open-tool').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'launchCli'))
+    await page.getByTestId('start-guide').waitFor({ state: 'detached' })
+    await page.getByTestId('page-home').waitFor()
+    const tour = page.getByTestId('shell-guide-tip')
+    await page.waitForTimeout(300)
+    assert.equal(await tour.count(), 0)
+    await page.evaluate(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')) })
+    await tour.waitFor()
+    await expect(tour.locator('small')).toHaveText('1 / 3')
+    for (const label of ['下一步', '下一步', '知道了']) await tour.getByRole('button', { name: label, exact: true }).click()
+    await tour.waitFor({ state: 'detached' })
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // 11-18 复核 N11：「不建议在此文件夹中打开」那一问里点「暂不打开」，工具没起来，引导以前照样当做完、整个关掉。
 test('the guide stays on its last step when the user declines to open the folder (N11)', async () => {
   const page = await open('allInstalled=1&recentWorkspaces=1&launchDeclined=1')
@@ -6131,7 +6154,7 @@ test('partial Key configuration keeps successful tools and retries recoverably',
   } finally { await page.close() }
 })
 
-// 总单 17：写密钥那一轮没写成的工具，客户自己点「确认连接」→「保存并检测」→「完成」连好以后，首页那条黄条
+// 总单 17：写密钥那一轮没写成的工具，客户自己点「确认连接」→「检测并保存」→「完成」连好以后，首页那条黄条
 // 跟着收起。以前要重开软件才消失，标题下面却已经写着「都配好了」。
 test('connecting a tool by hand after the key round failed takes its line off the home banner', async () => {
   const page = await open('claudeUnconfigured=1&bootstrapPartial=1')

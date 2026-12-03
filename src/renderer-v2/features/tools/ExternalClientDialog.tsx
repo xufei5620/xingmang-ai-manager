@@ -67,7 +67,7 @@ export function ExternalClientDialog({ api, tool, signedIn, ready = false, versi
   const [keyError, setKeyError] = useState('')
   const [dirty, setDirty] = useState(false)
   const [result, setResult] = useState<ExternalClientConfigResult | null>(null)
-  // 「保存并检测」检测完了但替客户挑不了模型，停在这里还没保存：说一句，焦点放到「默认模型」上（#1104 第 6 条）。
+  // 「检测并保存」检测完了但替客户挑不了模型，停在这里还没保存：说一句，焦点放到「默认模型」上（#1104 第 6 条）。
   const [pickModel, setPickModel] = useState(false)
   const modelField = useRef<HTMLDivElement>(null)
   const alive = useRef(true)
@@ -170,7 +170,7 @@ export function ExternalClientDialog({ api, tool, signedIn, ready = false, versi
     } catch (cause) { if (alive.current) setError(errorMessage(cause)) }
     finally { finish(); lock.current = false; if (alive.current) setBusy('') }
   }
-  // 「保存并检测」：先检测，选中的型号拿得准（原来就配着的、Claude Desktop 认得出的 Claude）
+  // 「检测并保存」：先检测，选中的型号拿得准（原来就配着的、Claude Desktop 认得出的 Claude）
   // 就接着保存；拿不准就停下让用户自己挑，按钮跟着变成「保存配置」。
   async function detectThenSave() {
     const listed = await detect()
