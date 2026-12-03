@@ -300,7 +300,7 @@ describe('main process quit cleanup', () => {
         "screen.removeListener('display-metrics-changed', onDisplaysChanged)",
       ],
       'update-install-prompt': ['unsubscribeUpdateInstallPrompt()', 'updateInstallPrompter.dispose()'],
-      'renderer-release': ['releasedWatch.stop()', 'rendererRelease.dispose()', 'detachRendererDelivery(deliverWhenRendererReady)'],
+      'renderer-release': ['detachAppearanceListener()', 'releasedWatch.stop()', 'rendererRelease.dispose()', 'detachRendererDelivery(deliverWhenRendererReady)'],
       'power-off-watch': ["powerMonitor.off('shutdown', onPowerOff)"],
       'unexpected-exit-flag': ['appWillQuit = true'],
       'unexpected-exit-handler': ["process.off('uncaughtException', onUnexpectedException)"],

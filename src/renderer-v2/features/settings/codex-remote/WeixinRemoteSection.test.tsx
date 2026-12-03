@@ -70,7 +70,7 @@ describe('weixin login view helpers', () => {
   })
 
   it('points a first login at the switch before pairing, and tells a rescan that kept its person not to pair again', () => {
-    expect(weixinLoginHeadline('confirmed', false)).toBe('微信已登录。请开启下方「打开遥控」，再点击「开始配对」，在微信 ClawBot 对话中发送配对码。')
+    expect(weixinLoginHeadline('confirmed', false)).toBe('微信已登录。请开启下方「打开遥控」，再点击「开始配对」，在微信 ClawBot（微信里的机器人对话）中发送配对码。')
     expect(weixinLoginHeadline('confirmed', true)).toBe('微信已登录，绑定用户未变更，无需重新配对。')
     // YF-5：这次扫码过了手机上那串数字，扫码的人直接绑上，不用配对码；快照里这时也绑着人，不能说成「没变」。
     expect(weixinLoginHeadline('confirmed', true, true)).toBe('微信已登录并已绑定当前微信。请开启下方「打开遥控」。')
@@ -124,7 +124,7 @@ describe('WeixinLoginDialogBody', () => {
 
   it('uses the card snapshot to word the login that just finished', () => {
     const view = { loginId: 'a', phase: 'confirmed' as const, retryAfterMs: 0 }
-    expect(renderToStaticMarkup(<WeixinLoginDialogBody hasBoundPeer={false} view={view} code="" onCodeChange={noop} onSubmitCode={noop} busy={false} />)).toContain('<p>微信已登录。请开启下方「打开遥控」，再点击「开始配对」，在微信 ClawBot 对话中发送配对码。</p>')
+    expect(renderToStaticMarkup(<WeixinLoginDialogBody hasBoundPeer={false} view={view} code="" onCodeChange={noop} onSubmitCode={noop} busy={false} />)).toContain('<p>微信已登录。请开启下方「打开遥控」，再点击「开始配对」，在微信 ClawBot（微信里的机器人对话）中发送配对码。</p>')
     expect(renderToStaticMarkup(<WeixinLoginDialogBody hasBoundPeer view={view} code="" onCodeChange={noop} onSubmitCode={noop} busy={false} />)).toContain('<p>微信已登录，绑定用户未变更，无需重新配对。</p>')
   })
 

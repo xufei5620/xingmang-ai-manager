@@ -839,11 +839,6 @@ export function SettingsPage({
           testId="settings-large-text"
         />,
       ),
-      language: row(
-        'language',
-        null,
-        <span className="v2-settings-value">简体中文</span>,
-      ),
       'high-contrast': row(
         'high-contrast',
         systemState?.appearance.systemHighContrast
@@ -1093,17 +1088,6 @@ export function SettingsPage({
             void update({ alwaysInstallLatestCli })
           }
         />,
-      ),
-      'install-location': row(
-        'install-location',
-        null,
-        <span className="v2-settings-value">跟随系统</span>,
-      ),
-      // 不写死 Windows Terminal：没装它的 Windows 会退回别的窗口。
-      terminal: row(
-        'terminal',
-        null,
-        <span className="v2-settings-value">{isMac ? '终端' : '系统默认'}</span>,
       ),
       ...Object.fromEntries(
         connectionRouteSettings.map((route) => [
@@ -1458,8 +1442,15 @@ export function SettingsPage({
     setGroup(value)
   }
   let content: ReactNode = (
-    <Card padding="none">
-      <p role="status">{resource.error ? '设置暂时无法获取' : '正在读取设置…'}</p>
+    <Card>
+      <div className="v2-settings-status">
+        <p role="status">{resource.error ? '设置暂时无法获取' : '正在读取设置…'}</p>
+        {resource.error && (
+          <Button size="sm" icon={RefreshCw} onClick={() => void resource.reload()} testId="settings-fallback-retry">
+            重新读取
+          </Button>
+        )}
+      </div>
     </Card>
   )
   if (settings && searching) {

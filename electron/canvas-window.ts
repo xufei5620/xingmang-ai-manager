@@ -1738,6 +1738,8 @@ export function createCanvasWindowController(
     canvasUrl.searchParams.set('theme', currentTheme)
     if (options.accountService.getActiveSiteId) canvasUrl.searchParams.set('siteId', options.accountService.getActiveSiteId())
     if (currentAppearance.reducedMotion) canvasUrl.searchParams.set('reducedMotion', '1')
+    if (currentAppearance.highContrast) canvasUrl.searchParams.set('hc', '1')
+    if (currentAppearance.largeText) canvasUrl.searchParams.set('largeText', '1')
     // 内核开机时读 ?project= 直接打开这个项目（canvas-v2 App.tsx 的 initialRoute），双击项目文件就靠它。
     if (launch.projectId) canvasUrl.searchParams.set('project', launch.projectId)
     // 内核在项目中心直接弹出只读素材库（主窗口「看全部作品」）；带了项目时内核按项目开，不看它。
@@ -2054,7 +2056,12 @@ export function createCanvasWindowController(
     },
     setAppearance(appearance) {
       currentTheme = appearance.theme
-      currentAppearance = { theme: appearance.theme, reducedMotion: appearance.reducedMotion === true }
+      currentAppearance = {
+        theme: appearance.theme,
+        reducedMotion: appearance.reducedMotion === true,
+        ...(appearance.highContrast ? { highContrast: true } : {}),
+        ...(appearance.largeText ? { largeText: true } : {}),
+      }
       if (!canvasWindow || canvasWindow.isDestroyed()) return
       canvasWindow.setBackgroundColor(canvasWindowBackgroundForAppearance(currentAppearance))
       canvasWindow.webContents.send(canvasHostAppearanceChangedChannel, currentAppearance)

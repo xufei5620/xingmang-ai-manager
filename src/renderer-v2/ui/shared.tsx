@@ -37,6 +37,6 @@ export function useReducedMotion() {
 }
 
 export function focusable(root: HTMLElement): HTMLElement[] {
-  return Array.from(root.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, [tabindex]'))
+  return Array.from(root.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, details > summary:first-of-type, [tabindex]'))
     .filter(el => !el.matches(':disabled, [tabindex="-1"]') && !el.closest('[hidden], [inert]') && el.getClientRects().length > 0);
 }

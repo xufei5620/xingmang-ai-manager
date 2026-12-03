@@ -217,6 +217,10 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     return { id, title: videoStudioItemName(library.get(id) ?? item) }
   }
   // 作品库里要这一页办的几件事。另存、打开的结果用右下角那条提示说：对话那一块这时藏着，它顶上的横条看不到。
+  const copyImage = (assetId: string) => {
+    const ticket = owner.capture()
+    bridge.copyAiChatAsset(assetId).then(() => { if (ticket()) toast.show('图片已复制', 'ok') }, (reason) => { if (ticket()) toast.show(chatAssetSaveErrorMessage(reason), 'bad') })
+  }
   const saveImage = (assetId: string) => {
     const ticket = owner.capture()
     bridge.saveAiChatAsset(assetId).then((result) => { if (ticket() && result.saved) toast.show('图片已保存', 'ok') }, (reason) => { if (ticket()) toast.show(chatAssetSaveErrorMessage(reason), 'bad') })
@@ -364,18 +368,20 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   useEffect(() => { if (!active && pickingRef.current) closePicking() }, [active])
   useEffect(() => () => settlePicking(pickingRef.current), [])
 
-  const pane = <>
-    {openItem && <div className="chat-conversation create-pane" hidden={!videoShown} data-testid="create-video-pane">
-      <header className="chat-bar"><strong title={openName} data-testid="create-video-name">{openName}</strong><div className="chat-bar-actions">
-        <Button icon={Pencil} variant="ghost" size="sm" aria-label="重命名" title="重命名" onClick={() => startRename(openItem.id)} testId="create-video-rename" />
-        <Button icon={Trash2} variant="ghost" size="sm" aria-label="删除此视频" title="删除此视频" disabled={session.busy} onClick={() => setRemoving(openItem.id)} testId="create-video-remove" />
-      </div></header>
-      <div className="create-studio"><Suspense fallback={<PageLoading />}>
-        <VideoStudioPage key={`${openItem.id}:${library.revision(openItem.id)}`} bridge={bridge} accountScope={accountScope} site={site} access={videoAccess} active={active && videoShown}
-          source={library.source(openItem.id)} onBusyChange={session.setBusy} onOpenAccount={chat.onOpenAccount} library={studioLibrary} options={studioOptions} />
-      </Suspense></div>
-    </div>}
-  </>
+  function renderVideoPane(headerLeading?: ReactNode) {
+    return <>
+      {openItem && <div className="chat-conversation create-pane" hidden={!videoShown} data-testid="create-video-pane">
+        <header className="chat-bar">{headerLeading}<strong title={openName} data-testid="create-video-name">{openName}</strong><div className="chat-bar-actions">
+          <Button icon={Pencil} variant="ghost" size="sm" aria-label="重命名" title="重命名" onClick={() => startRename(openItem.id)} testId="create-video-rename" />
+          <Button icon={Trash2} variant="ghost" size="sm" aria-label="删除此视频" title="删除此视频" disabled={session.busy} onClick={() => setRemoving(openItem.id)} testId="create-video-remove" />
+        </div></header>
+        <div className="create-studio"><Suspense fallback={<PageLoading />}>
+          <VideoStudioPage key={`${openItem.id}:${library.revision(openItem.id)}`} bridge={bridge} accountScope={accountScope} site={site} access={videoAccess} active={active && videoShown}
+            source={library.source(openItem.id)} onBusyChange={session.setBusy} onOpenAccount={chat.onOpenAccount} library={studioLibrary} options={studioOptions} />
+        </Suspense></div>
+      </div>}
+    </>
+  }
 
   const create: ChatPageCreate = {
     items: stableItems,
@@ -389,7 +395,8 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
       removeVideo: setRemoving,
       openCanvas: openCanvasProject,
     },
-    pane,
+    pane: renderVideoPane(),
+    renderPane: renderVideoPane,
     // 第三张卡要作品库里有视频才出：一段都没有时点进去是个空框。
     cards: <CreateStartCards video={videoAccess === 'ready'} clips={videoAccess === 'ready' && (assets.counts?.video ?? 0) > 0} onVideo={startVideo} onCanvas={onOpenCanvas} onClips={startClipFilm} />,
     intro: (conversationCount) => <CreateIntro state={intro} ready={active && library.status !== 'loading' && canvas.status !== 'loading'}
@@ -413,13 +420,13 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
       onOpen: showLibrary,
       refresh: assets.refresh,
       render: (context) => {
-        const actions: CreateLibraryActions = { openFolder, openConversation: context.openConversation, openFilm: showVideo, openCanvasProject: showCanvasProject, reuseImage: context.reuseImage, animateImage: context.animateImage, saveImage, saveVideo, openVideo: openVideoFile, addClip: addLibraryClip, addToCanvas: addImageToCanvas, upscale: context.upscale }
+        const actions: CreateLibraryActions = { openFolder, openConversation: context.openConversation, openFilm: showVideo, openCanvasProject: showCanvasProject, reuseImage: context.reuseImage, animateImage: context.animateImage, copyImage, saveImage, saveVideo, openVideo: openVideoFile, addClip: addLibraryClip, addToCanvas: addImageToCanvas, upscale: context.upscale }
         return <>
         {/* 画布项目那一块也由这里摆：它下面「此项目中的作品」点开以后要用对话这边的东西（把图放进输入框）。 */}
-        {project && <CanvasProjectPane project={project} opening={opening === project.id} onOpen={() => openCanvasProject(project.id)}>
+        {project && <CanvasProjectPane project={project} opening={opening === project.id} onOpen={() => openCanvasProject(project.id)} headerLeading={context.headerLeading}>
           <CanvasProjectWorks key={project.id} bridge={bridge} active={active} projectId={project.id} conversations={context.conversations} films={videos} videoReady={context.canAnimate} videoFilms={films} canvasProjects={canvasTargets} actions={actions} />
         </CanvasProjectPane>}
-        {libraryOpen && <CreateLibraryPane library={assets} conversations={context.conversations} films={videos} videoReady={context.canAnimate} videoFilms={films} canvasProjects={canvasTargets} actions={actions} />}
+        {libraryOpen && <CreateLibraryPane library={assets} conversations={context.conversations} films={videos} videoReady={context.canAnimate} videoFilms={films} canvasProjects={canvasTargets} actions={actions} headerLeading={context.headerLeading} />}
         {active && picking && <LibraryPicker key={picking.kind} bridge={bridge} kind={picking.kind === 'image' ? 'image' : 'video'} limit={picking.kind === 'film' ? videoStudioPlanLimits.maximumShots : 1}
           conversations={context.conversations} films={videos} onPick={finishPicking} onClose={closePicking} />}
         </>
@@ -511,9 +518,9 @@ export function CreateStartCards({ video, clips = false, onVideo, onCanvas, onCl
  * 点了一个画布项目：封面、名字、什么时候改过、「打开画布」，下面是这个项目里做出来的（children，融合第 5 步）。
  * 项目名是画布那边写的，这里只当一行字显示；封面只拿到一个作品编号，图由主进程按当前账号认过才给。
  */
-export function CanvasProjectPane({ project, opening, onOpen, now, children }: { project: CanvasProjectListEntry, opening: boolean, onOpen: () => void, now?: number, children?: ReactNode }) {
+export function CanvasProjectPane({ project, opening, onOpen, now, headerLeading, children }: { project: CanvasProjectListEntry, opening: boolean, onOpen: () => void, now?: number, headerLeading?: ReactNode, children?: ReactNode }) {
   return <div className="chat-conversation create-pane" data-testid="create-canvas-pane">
-    <header className="chat-bar"><strong title={project.name}>{project.name}</strong></header>
+    <header className="chat-bar">{headerLeading}<strong title={project.name}>{project.name}</strong></header>
     <div className="create-canvas">
       <div className="create-canvas-card">
         <CanvasProjectCover key={project.cover?.assetId ?? ''} cover={project.cover} />

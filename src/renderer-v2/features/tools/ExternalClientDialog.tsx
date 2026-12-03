@@ -67,7 +67,7 @@ export function ExternalClientDialog({ api, tool, signedIn, ready = false, versi
   const [keyError, setKeyError] = useState('')
   const [dirty, setDirty] = useState(false)
   const [result, setResult] = useState<ExternalClientConfigResult | null>(null)
-  // 「保存并检测」检测完了但替客户挑不了模型，停在这里还没保存：说一句，焦点放到「默认模型」上（#1104 第 6 条）。
+  // 「检测并保存」检测完了但替客户挑不了模型，停在这里还没保存：说一句，焦点放到「默认模型」上（#1104 第 6 条）。
   const [pickModel, setPickModel] = useState(false)
   const modelField = useRef<HTMLDivElement>(null)
   const alive = useRef(true)
@@ -170,7 +170,7 @@ export function ExternalClientDialog({ api, tool, signedIn, ready = false, versi
     } catch (cause) { if (alive.current) setError(errorMessage(cause)) }
     finally { finish(); lock.current = false; if (alive.current) setBusy('') }
   }
-  // 「保存并检测」：先检测，选中的型号拿得准（原来就配着的、Claude Desktop 认得出的 Claude）
+  // 「检测并保存」：先检测，选中的型号拿得准（原来就配着的、Claude Desktop 认得出的 Claude）
   // 就接着保存；拿不准就停下让用户自己挑，按钮跟着变成「保存配置」。
   async function detectThenSave() {
     const listed = await detect()
@@ -192,12 +192,26 @@ export function ExternalClientDialog({ api, tool, signedIn, ready = false, versi
   const usableSource = isKeyGroupRejection(error)
     ? alternativeClientSource(tool, definition.preferredProvider, clientKeySources, config?.providers ?? null, keys, claudeCodeKey, source)
     : null
+  const savedDone = Boolean(result) && !dirty
+  const dialogNotice = (error || result) ? <>
+    {isKeyGroupRejection(error)
+      ? <KeyGroupRejectedNotice failure={error} onSwitch={usableSource ? () => switchToUsable(usableSource) : undefined}
+        stuckText="该密钥所属的分组在当前账号下已不可用。请在「访问密钥」中更换密钥后点击「检测模型」。"
+        testId="external-client-group-rejected" switchTestId="external-client-group-switch" />
+      : error && <p className="v2-callout is-bad" role="alert">{error}</p>}
+    {result && <Notice tone={externalClientSavedTone(connectionView)} title="配置已保存" body={<><p>{result.message}</p>
+      {connectionView
+        ? <><p data-testid="external-client-connection">连接自检：{connectionView.statusLabel} · {connectionView.title}</p><p>{connectionView.body}</p></>
+        : <p data-testid="external-client-connection">连接自检：本次检测未完成。配置已写入，可前往「检查」页点击「测试连接」。</p>}
+      <details className="v2-client-config-path" data-testid="external-client-path"><summary>查看详情</summary><p>{result.path}</p></details>{result.backups.length > 0 && <p>已保留 {result.backups.length} 份备份。</p>}</>} testId="external-client-result" />}
+  </> : undefined
   return <Dialog open title={ready ? `${definition.name} 配置` : `连接 ${definition.name}`} width={640}
-    onClose={onClose} busy={Boolean(busy)} dirty={dirty} testId="external-client-dialog"
-    footer={<><DialogExitButton disabled={Boolean(busy)}>{result ? '完成' : '取消'}</DialogExitButton><Button variant="primary" icon={Save} loading={busy === 'save'} disabled={Boolean(busy) || (detected ? !model || !models.includes(model) : source === 'manual' && !secret.trim())}
-      onClick={() => void (detected ? save(model, models) : detectThenSave())} testId="external-client-save">{detected ? '保存配置' : '保存并检测'}</Button></>}>
+    onClose={onClose} busy={Boolean(busy)} dirty={dirty} testId="external-client-dialog" notice={dialogNotice}
+    footer={<>{!savedDone && <DialogExitButton disabled={Boolean(busy)}>取消</DialogExitButton>}<Button variant="primary" icon={savedDone ? Check : Save} loading={busy === 'save'} disabled={Boolean(busy) || (!savedDone && (detected ? !model || !models.includes(model) : source === 'manual' && !secret.trim()))}
+      onClick={() => savedDone ? onClose() : void (detected ? save(model, models) : detectThenSave())} testId="external-client-save">{savedDone ? '完成并关闭' : detected ? '保存配置' : '检测并保存'}</Button></>}>
     <div className="v2-client-head"><BrandIcon tool={tool} /><strong>{definition.name}</strong>{version && <span>v{version.replace(/^v/, '')}</span>}</div>
     <p className="v2-field-note">{externalClientHint(tool, codeSeeded)}</p>
+    {busy === 'load' && <p className="v2-loading-hint" role="status" data-testid="external-client-loading"><RefreshCw size={16} className="xm-spin" aria-hidden="true" /><span>正在读取工具配置与可用密钥…</span></p>}
     <fieldset className="v2-config-controls" disabled={Boolean(busy)}>
       <div className="v2-config-key"><OptionPicker label="访问密钥" value={source} options={sourceOptions} onChange={changeSource} testId="external-client-source" />
         {keyError && <p role="status">{accountKeyListFailureText(keyError)}</p>}
@@ -214,15 +228,5 @@ export function ExternalClientDialog({ api, tool, signedIn, ready = false, versi
       </div>
       {tool === 'opencode' && <div className="xm-field"><Select label="模型类型" value={protocol} options={[{ value: 'responses', label: 'Codex / GPT 系列模型' }, { value: 'chat-completions', label: '其他模型' }]} onChange={(event) => { setProtocol(event.target.value as typeof protocol); setDirty(true); setResult(null) }} testId="external-client-protocol" /><p className="v2-field-note">请根据上方所选模型选择；如不确定，请选择与模型名称对应的选项。</p></div>}
     </fieldset>
-    {isKeyGroupRejection(error)
-      ? <KeyGroupRejectedNotice failure={error} onSwitch={usableSource ? () => switchToUsable(usableSource) : undefined}
-        stuckText="该密钥所属的分组在当前账号下已不可用。请在「访问密钥」中更换密钥后点击「检测模型」。"
-        testId="external-client-group-rejected" switchTestId="external-client-group-switch" />
-      : error && <p className="v2-callout is-bad" role="alert">{error}</p>}
-    {result && <Notice tone={externalClientSavedTone(connectionView)} title="配置已保存" body={<><p>{result.message}</p>
-      {connectionView
-        ? <><p data-testid="external-client-connection">连接自检：{connectionView.statusLabel} · {connectionView.title}</p><p>{connectionView.body}</p></>
-        : <p data-testid="external-client-connection">连接自检：本次检测未完成。配置已写入，可前往「检查」页点击「测试连接」。</p>}
-      <details className="v2-client-config-path" data-testid="external-client-path"><summary>查看详情</summary><p>{result.path}</p></details>{result.backups.length > 0 && <p>已保留 {result.backups.length} 份备份。</p>}</>} testId="external-client-result" />}
   </Dialog>
 }
