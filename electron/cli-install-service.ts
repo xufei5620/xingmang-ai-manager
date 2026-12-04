@@ -1235,7 +1235,8 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       }
 
       // 代装的那份 Node.js 旧了，先换成钉的那版再找 npm（D86），这次装工具就用上新的。Windows 上什么都不做。
-      // 换的时候没人在用：工具的安装、卸载、打开都排在同一个队列里，这会儿只有这一个任务在跑。
+      // 换的时候没人在用它：单独装 Node.js、装卸别的命令行工具都跟这一项排在同一条道上（npm、runtime）。别的工具
+      // 这时可能正在打开（打开不等别家的安装），但交给终端的 PATH 里没有代装的这一份，换的那一下又是目录整体改名。
       await refreshOutdatedManagedNodeRuntime(cancellation?.signal)
       cancellation?.throwIfCancelled()
       // Mac 上客户自己那份 Node.js 太旧时用代下的那份装：npm 用它自带的，跑 npm 的环境也把它
@@ -1954,7 +1955,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     // 剩下的只会是更早的。排在队列末尾，不拖慢这次安装的完成提示。
     void finished.then(() => cleanupInstallLeftovers(), () => undefined)
     // Windows 上 Claude Code 靠 Git 自带的 bash 跑技能和插件里的命令。Claude Code 自己
-    // 那一项出队之后才排 Git：队列是全局串行的，在队列任务里再入队会互相等死。
+    // 那一项出队之后才排 Git：Git 跟装 Claude Code 在队列里占同一条道（npm、runtime），在队列任务里再入队会互相等死。
     if (provider !== 'claude' || platform !== 'win32') return finished.finally(() => cancellation.release())
     return finishClaudeInstallWithGit(finished, cancellation, () => installGitAlongsideClaude(
       () => installGitRuntime(target, (progress) => sendInstallProgress(

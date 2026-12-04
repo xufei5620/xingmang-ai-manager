@@ -326,7 +326,7 @@ describe('external desktop client lifecycle', () => {
     expect((error as Error).message).toBe('OpenCode 安装已取消')
     expect(progress.map((event) => event.phase)).toEqual(['queued', 'error'])
     expect(progress.at(-1)).toMatchObject({ phase: 'error', message: 'OpenCode 安装已取消' })
-    expect(queue.snapshot()).toEqual({ activeKey: 'existing-runtime-install', pendingKeys: [] })
+    expect(queue.snapshot()).toEqual({ activeKeys: ['existing-runtime-install'], pendingKeys: [] })
     expect(f.execute).not.toHaveBeenCalled()
     expect(f.runtime.cancelInstall('opencode')).toEqual({ cancelled: false, reason: '该工具当前没有正在进行的安装。' })
     blocker.resolve()
@@ -939,7 +939,7 @@ describe('external desktop client lifecycle', () => {
     f.setInventory([appx()])
     await f.runtime.launch('claudeDesktop')
     expect(f.launchProcess).toHaveBeenCalledWith(expect.objectContaining({ executable: explorer, argv: ['shell:AppsFolder\\Claude_pzs8sxrjxfjjc!Claude'] }))
-    expect(queue.snapshot()).toEqual({ activeKey: 'cli:install:claude', pendingKeys: [] })
+    expect(queue.snapshot()).toEqual({ activeKeys: ['cli:install:claude'], pendingKeys: [] })
     gate.resolve()
     await otherInstall
   })

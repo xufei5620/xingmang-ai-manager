@@ -4,7 +4,7 @@ import type { LatestRequest } from '../../latest-request'
 import type { AuthMode } from '../auth'
 import type { AppToast, Toolbox, ToolsApi } from '../app/runtime-context'
 import { antigravityCloseFirstNotice, antigravityInstallNotice, antigravityJobKey, antigravityPreparingLabel, antigravityWorkspaceGoneNotice, openAntigravityCliIn } from './antigravity'
-import { launchWaitLabel } from './launch-notice'
+import { cliLaunchWaitsOn, desktopLaunchWaitsOn, launchWaitLabel } from './launch-notice'
 import { jobToolName } from './tool-jobs'
 
 interface AntigravityActionsOptions {
@@ -53,7 +53,7 @@ export function useAntigravityActions(options: AntigravityActionsOptions) {
       if (target === 'cli') {
         const opened = await openAntigravityCliIn(chooseFolder ? undefined : toolbox.snapshot?.config.rememberedWorkspace, {
           choose: () => toolsApi.chooseWorkspace(),
-          open: (workspace) => toolbox.run(key, launchWaitLabel(toolbox.jobs, jobToolName), () => toolsApi.openAntigravityCli(workspace)),
+          open: (workspace) => toolbox.run(key, launchWaitLabel(toolbox.jobs, jobToolName, cliLaunchWaitsOn(antigravityJobKey('cli'))), () => toolsApi.openAntigravityCli(workspace)),
           current,
           missing: () => toast.show(antigravityWorkspaceGoneNotice, 'warn'),
           // 主进程选完就记下了，首页手上那份配置里还是旧的（多半就是刚才那个不在的）：重读一次，
@@ -64,7 +64,7 @@ export function useAntigravityActions(options: AntigravityActionsOptions) {
         return
       }
       const outcome: { result?: AntigravityDesktopLaunchResult } = {}
-      const opened = await toolbox.run(key, launchWaitLabel(toolbox.jobs, jobToolName), async () => { outcome.result = await toolsApi.openAntigravityDesktop() })
+      const opened = await toolbox.run(key, launchWaitLabel(toolbox.jobs, jobToolName, desktopLaunchWaitsOn(antigravityJobKey('desktop'))), async () => { outcome.result = await toolsApi.openAntigravityDesktop() })
       if (!opened || !mounted.current) return
       void toolbox.refreshAntigravity()
       if (epoch() && outcome.result?.closeFirst) toast.show(antigravityCloseFirstNotice, 'warn')

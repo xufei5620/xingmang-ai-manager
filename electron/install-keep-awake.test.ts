@@ -41,9 +41,11 @@ describe('isKeepAwakeInstallKey', () => {
   })
 
   it('also holds when an install is only waiting behind a launch', () => {
-    expect(resolveInstallQueueKeepAwake({ activeKey: 'desktop:codex:launch:new:default', pendingKeys: ['runtime:node'] })).toBe(true)
-    expect(resolveInstallQueueKeepAwake({ activeKey: 'cli:uninstall:grok', pendingKeys: [] })).toBe(false)
-    expect(resolveInstallQueueKeepAwake({ activeKey: null, pendingKeys: [] })).toBe(false)
+    expect(resolveInstallQueueKeepAwake({ activeKeys: ['desktop:codex:launch:new:default'], pendingKeys: ['runtime:node'] })).toBe(true)
+    expect(resolveInstallQueueKeepAwake({ activeKeys: ['cli:uninstall:grok'], pendingKeys: [] })).toBe(false)
+    expect(resolveInstallQueueKeepAwake({ activeKeys: [], pendingKeys: [] })).toBe(false)
+    // 互不相干的同时在做：打开排在前面，后面那个安装照样算。
+    expect(resolveInstallQueueKeepAwake({ activeKeys: ['cli:launch:claude:new:/work', 'desktop:codex:install'], pendingKeys: [] })).toBe(true)
   })
 
   it('holds for an update only while it is downloading', () => {
@@ -58,12 +60,12 @@ describe('createInstallKeepAwake', () => {
   it('blocks automatic sleep while installing and releases when the queue is done', () => {
     const { blocker, running, calls } = fakeBlocker()
     const keepAwake = createInstallKeepAwake({ blocker, now: () => 0 })
-    keepAwake.observeQueue({ activeKey: 'desktop:codex:install', pendingKeys: [] })
+    keepAwake.observeQueue({ activeKeys: ['desktop:codex:install'], pendingKeys: [] })
     expect(keepAwake.holding()).toBe(true)
     expect(calls).toEqual(['start:prevent-app-suspension'])
-    keepAwake.observeQueue({ activeKey: 'desktop:codex:install', pendingKeys: ['cli:install:codex'] })
+    keepAwake.observeQueue({ activeKeys: ['desktop:codex:install'], pendingKeys: ['cli:install:codex'] })
     expect(calls).toHaveLength(1)
-    keepAwake.observeQueue({ activeKey: null, pendingKeys: [] })
+    keepAwake.observeQueue({ activeKeys: [], pendingKeys: [] })
     expect(keepAwake.holding()).toBe(false)
     expect(running.size).toBe(0)
   })
@@ -72,10 +74,10 @@ describe('createInstallKeepAwake', () => {
     const { blocker, running, calls } = fakeBlocker()
     const keepAwake = createInstallKeepAwake({ blocker, now: () => 0 })
     keepAwake.observeUpdate({ phase: 'downloading' })
-    keepAwake.observeQueue({ activeKey: 'runtime:node', pendingKeys: [] })
+    keepAwake.observeQueue({ activeKeys: ['runtime:node'], pendingKeys: [] })
     keepAwake.observeUpdate({ phase: 'downloaded' })
     expect(keepAwake.holding()).toBe(true)
-    keepAwake.observeQueue({ activeKey: null, pendingKeys: [] })
+    keepAwake.observeQueue({ activeKeys: [], pendingKeys: [] })
     expect(keepAwake.holding()).toBe(false)
     expect(calls).toEqual(['start:prevent-app-suspension', 'stop:1'])
     expect(running.size).toBe(0)
@@ -92,7 +94,7 @@ describe('createInstallKeepAwake', () => {
   it('does not hold for launches', () => {
     const { blocker, calls } = fakeBlocker()
     const keepAwake = createInstallKeepAwake({ blocker, now: () => 0 })
-    keepAwake.observeQueue({ activeKey: 'external-client:launch:cherry', pendingKeys: [] })
+    keepAwake.observeQueue({ activeKeys: ['external-client:launch:cherry'], pendingKeys: [] })
     expect(keepAwake.holding()).toBe(false)
     expect(calls).toEqual([])
   })
@@ -102,18 +104,18 @@ describe('createInstallKeepAwake', () => {
     let clock = 0
     const { blocker, running } = fakeBlocker()
     const keepAwake = createInstallKeepAwake({ blocker, now: () => clock, maxHoldMs: 10 * 60_000 })
-    keepAwake.observeQueue({ activeKey: 'runtime:git', pendingKeys: [] })
+    keepAwake.observeQueue({ activeKeys: ['runtime:git'], pendingKeys: [] })
     expect(keepAwake.holding()).toBe(true)
     clock = 10 * 60_000
     vi.advanceTimersByTime(60_000)
     expect(keepAwake.holding()).toBe(false)
     expect(running.size).toBe(0)
     // 卡住的这一次还在报「还在装」，不能借此重新挡两小时。
-    keepAwake.observeQueue({ activeKey: 'runtime:git', pendingKeys: ['cli:install:gemini'] })
+    keepAwake.observeQueue({ activeKeys: ['runtime:git'], pendingKeys: ['cli:install:gemini'] })
     expect(keepAwake.holding()).toBe(false)
     // 真的结束以后，下一次安装照常挡。
-    keepAwake.observeQueue({ activeKey: null, pendingKeys: [] })
-    keepAwake.observeQueue({ activeKey: 'cli:install:gemini', pendingKeys: [] })
+    keepAwake.observeQueue({ activeKeys: [], pendingKeys: [] })
+    keepAwake.observeQueue({ activeKeys: ['cli:install:gemini'], pendingKeys: [] })
     expect(keepAwake.holding()).toBe(true)
     keepAwake.dispose()
   })
@@ -121,7 +123,7 @@ describe('createInstallKeepAwake', () => {
   it('stops holding on dispose and ignores later events', () => {
     const { blocker, running } = fakeBlocker()
     const keepAwake = createInstallKeepAwake({ blocker, now: () => 0 })
-    keepAwake.observeQueue({ activeKey: 'runtime:python', pendingKeys: [] })
+    keepAwake.observeQueue({ activeKeys: ['runtime:python'], pendingKeys: [] })
     keepAwake.dispose()
     expect(running.size).toBe(0)
     keepAwake.observeUpdate({ phase: 'downloading' })
@@ -135,7 +137,7 @@ describe('createInstallKeepAwake', () => {
       now: () => 0,
       log,
     })
-    expect(() => keepAwake.observeQueue({ activeKey: 'runtime:node', pendingKeys: [] })).not.toThrow()
+    expect(() => keepAwake.observeQueue({ activeKeys: ['runtime:node'], pendingKeys: [] })).not.toThrow()
     expect(keepAwake.holding()).toBe(false)
     expect(log).toHaveBeenCalledWith('warn', 'install.keep-awake.start-failed', expect.any(String), expect.any(Object))
   })
@@ -162,17 +164,17 @@ describe('createInstallKeepAwake', () => {
     const onChange = vi.fn()
     const keepAwake = createInstallKeepAwake({ blocker, now: () => 0, onChange })
     expect(keepAwake.reasons()).toEqual([])
-    keepAwake.observeQueue({ activeKey: 'runtime:node', pendingKeys: [] })
+    keepAwake.observeQueue({ activeKeys: ['runtime:node'], pendingKeys: [] })
     expect(keepAwake.reasons()).toEqual(['install'])
     expect(onChange).toHaveBeenCalledTimes(1)
-    keepAwake.observeQueue({ activeKey: 'runtime:node', pendingKeys: ['cli:install:claude'] })
+    keepAwake.observeQueue({ activeKeys: ['runtime:node'], pendingKeys: ['cli:install:claude'] })
     expect(onChange).toHaveBeenCalledTimes(1)
     keepAwake.observeUpdate({ phase: 'downloading' })
     // Download progress keeps reporting the same phase; the tray line stays put.
     keepAwake.observeUpdate({ phase: 'downloading' })
     expect(keepAwake.reasons()).toEqual(['install', 'update-download'])
     expect(onChange).toHaveBeenCalledTimes(2)
-    keepAwake.observeQueue({ activeKey: null, pendingKeys: [] })
+    keepAwake.observeQueue({ activeKeys: [], pendingKeys: [] })
     expect(keepAwake.reasons()).toEqual(['update-download'])
     expect(onChange).toHaveBeenCalledTimes(3)
     keepAwake.observeUpdate({ phase: 'downloaded' })
@@ -186,7 +188,7 @@ describe('createInstallKeepAwake', () => {
     const { blocker } = fakeBlocker()
     const onChange = vi.fn()
     const keepAwake = createInstallKeepAwake({ blocker, now: () => clock, maxHoldMs: 10 * 60_000, onChange })
-    keepAwake.observeQueue({ activeKey: 'runtime:git', pendingKeys: [] })
+    keepAwake.observeQueue({ activeKeys: ['runtime:git'], pendingKeys: [] })
     expect(keepAwake.reasons()).toEqual(['install'])
     clock = 10 * 60_000
     vi.advanceTimersByTime(60_000)
@@ -209,7 +211,7 @@ describe('createInstallKeepAwake', () => {
     const log = vi.fn()
     const { blocker } = fakeBlocker()
     const keepAwake = createInstallKeepAwake({ blocker, now: () => 0, log, onChange: () => { throw new Error('tray gone') } })
-    expect(() => keepAwake.observeQueue({ activeKey: 'runtime:node', pendingKeys: [] })).not.toThrow()
+    expect(() => keepAwake.observeQueue({ activeKeys: ['runtime:node'], pendingKeys: [] })).not.toThrow()
     expect(keepAwake.holding()).toBe(true)
     expect(log).toHaveBeenCalledWith('warn', 'install.keep-awake.notify-failed', expect.any(String), expect.any(Object))
     keepAwake.dispose()

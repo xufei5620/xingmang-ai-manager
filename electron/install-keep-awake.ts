@@ -22,8 +22,7 @@ export function isKeepAwakeInstallKey(key: string): boolean {
 }
 
 export function resolveInstallQueueKeepAwake(snapshot: InstallationQueueSnapshot): boolean {
-  if (snapshot.activeKey && isKeepAwakeInstallKey(snapshot.activeKey)) return true
-  return snapshot.pendingKeys.some(isKeepAwakeInstallKey)
+  return snapshot.activeKeys.some(isKeepAwakeInstallKey) || snapshot.pendingKeys.some(isKeepAwakeInstallKey)
 }
 
 export function resolveUpdateKeepAwake(snapshot: Pick<UpdateSnapshot, 'phase'>): boolean {

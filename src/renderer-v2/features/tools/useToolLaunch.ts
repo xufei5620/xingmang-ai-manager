@@ -9,7 +9,7 @@ import { accountKeyChangeInProgress } from './account-bootstrap'
 import { brokenConfigLaunchMessages } from './broken-config-launch'
 import { offersCodexDesktopRestartOnOpen } from './codex-desktop-open'
 import { resolveToolKeySyncFailure } from './key-sync-failure'
-import { launchDeclined, launchWaitLabel, launchWarning } from './launch-notice'
+import { cliLaunchWaitsOn, desktopLaunchWaitsOn, launchDeclined, launchWaitLabel, launchWarning } from './launch-notice'
 import { waitWhileAccountConnectionPending } from './launch-wait'
 import { brokenConfigOf, codexNeedsRepair, presentTools, providerFor, readyOnceRepaired, type ToolId, type ToolSource } from './model'
 import { modelSwapOffer, type ModelSwapChoice, type ModelSwapOffer } from './model-check'
@@ -201,7 +201,9 @@ export function useToolLaunch(options: ToolLaunchOptions) {
    * （cancelPendingLaunchDialogs）。
    */
   function holdLaunch(id: ToolId, work: () => Promise<void>): Promise<boolean> {
-    return toolbox.run(`launch:${id}`, launchWaitLabel(toolbox.jobs, jobToolName), () => new Promise<void>((resolve, reject) => {
+    // 主进程里只有它自己在装、卸，或者命令行工具碰上运行环境在装时才要等（安装队列按工具分道，yoyo 2026-12-04）。
+    const waitsOn = id === 'codexDesktop' ? desktopLaunchWaitsOn(id) : cliLaunchWaitsOn(id)
+    return toolbox.run(`launch:${id}`, launchWaitLabel(toolbox.jobs, jobToolName, waitsOn), () => new Promise<void>((resolve, reject) => {
       const release = () => resolve()
       preparingLaunches.current.set(id, release)
       work().then(resolve, reject).finally(() => { if (preparingLaunches.current.get(id) === release) preparingLaunches.current.delete(id) })

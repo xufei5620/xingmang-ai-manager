@@ -1,5 +1,6 @@
 export interface InstallationQueueSnapshot {
-  activeKey: string | null
+  /** 正在做的那几项，按开始的先后。互不冲突的（见 resolveInstallationQueueClaims）可以同时做。 */
+  activeKeys: string[]
   pendingKeys: string[]
 }
 
@@ -11,8 +12,32 @@ export interface InstallationQueueEntryOptions {
   signal?: AbortSignal
 }
 
+/**
+ * 一项任务要占的一样东西。两项任务占同一样东西、而且有一边是 exclusive，就得一前一后；
+ * 两边都是 shared 的可以同时做。resource 为 '*' 的 exclusive 跟任何任务都冲突。
+ */
+export interface InstallationQueueClaim {
+  resource: string
+  mode: 'exclusive' | 'shared'
+}
+
+export interface InstallationQueueClaims {
+  claims: readonly InstallationQueueClaim[]
+  /**
+   * 后台的事（清理以前没装完留下的下载）：跟它冲突的都做完才开始，开始以后照样挡住跟它冲突的；
+   * 但排着队时不挡后来的，后来的不冲突就先做。所以它可能一直排到闲下来才轮到，正合适。
+   */
+  background?: boolean
+}
+
+export interface InstallationQueueOptions {
+  /** 每个 key 要占的东西。缺省 = 每一项都跟所有项冲突，排成一条队（I11 原来的样子）。 */
+  claimsOf?: (key: string) => InstallationQueueClaims
+}
+
 interface QueueEntry<T> {
   key: string
+  claims: InstallationQueueClaims
   task: () => Promise<T> | T
   resolve: (value: T | PromiseLike<T>) => void
   reject: (reason?: unknown) => void
@@ -21,16 +46,97 @@ interface QueueEntry<T> {
   detach: () => void
 }
 
+function exclusive(resource: string): InstallationQueueClaim {
+  return { resource, mode: 'exclusive' }
+}
+
+function shared(resource: string): InstallationQueueClaim {
+  return { resource, mode: 'shared' }
+}
+
+const everything: InstallationQueueClaims = { claims: [exclusive('*')] }
+
+function claimsConflict(left: InstallationQueueClaims, right: InstallationQueueClaims): boolean {
+  for (const a of left.claims) {
+    for (const b of right.claims) {
+      if ((a.resource === '*' && a.mode === 'exclusive') || (b.resource === '*' && b.mode === 'exclusive')) return true
+      if (a.resource === b.resource && (a.mode === 'exclusive' || b.mode === 'exclusive')) return true
+    }
+  }
+  return false
+}
+
+const runtimeInstallKeys = new Set(['runtime:node', 'runtime:python', 'runtime:git'])
+const codexDesktopChangeKeys = new Set(['desktop:codex:install', 'desktop:codex:uninstall', 'desktop:codex:reset'])
+const leftoverCleanupKeys = new Set(['maintenance:install-leftovers', 'maintenance:install-leftovers-manual'])
+
+/**
+ * 星芒自己那条安装队列里每一项要占的东西（I11）。以前所有装、卸、打开排成一条队：Codex 桌面端
+ * 下十几分钟，别的工具既打不开也装不了（yoyo 2026-12-04 真机）。现在只让真会撞上的排队：
+ *
+ * - `tool:<工具>`：同一个工具的装、卸、打开一次只做一件，打开不会从换了一半的目录起。
+ * - `runtime`：命令行工具跑在上面的 Node.js、Git、Python。单独装它们时谁都不能用；装、卸命令行工具和
+ *   打开命令行工具只是在用它（shared）。
+ * - `npm`：星芒替命令行工具管的那份全局目录和缓存，外加装工具时可能顺手装、换 Node.js（同一个
+ *   nodeRuntimeInstall 标记）。装、卸命令行工具和装运行环境一次只做一件。
+ * - `setup`：交给系统安装程序的那一步（winget、msiexec、各家的安装程序）。Windows Installer 同一时刻
+ *   只认一个 MSI，winget 并发也不稳，所以运行环境、Codex 桌面端、三个桌面客户端、Antigravity 桌面端的装
+ *   一次只做一件，后点的自动排在后面。
+ * - `downloads`：装工具时用的临时目录。清理以前没装完留下的那一步（后台）独占它，别的装、卸都只是在用。
+ *
+ * 认不出的 key 跟谁都冲突，跟以前一样排成一条队：新加一种任务忘了登记，最多是慢，不会撞。
+ * WorkBuddy、Claude Desktop、OpenCode 的「打开」本来就不进这条队（I11 的登记例外）。
+ */
+export function resolveInstallationQueueClaims(key: string): InstallationQueueClaims {
+  if (runtimeInstallKeys.has(key)) {
+    return { claims: [exclusive('runtime'), exclusive('npm'), exclusive('setup'), shared('downloads')] }
+  }
+  const cliChange = /^cli:(?:install|uninstall|clean-leftovers):([^:]+)$/.exec(key)
+  if (cliChange) {
+    return { claims: [exclusive(`tool:${cliChange[1]}`), exclusive('npm'), shared('runtime'), shared('downloads')] }
+  }
+  // 各家命令行工具、手机遥控起的 Codex、Antigravity 命令行的「打开」都是 cli:launch:<工具>:…。
+  const cliLaunch = /^cli:launch:([^:]+)(?::|$)/.exec(key)
+  if (cliLaunch) return { claims: [exclusive(`tool:${cliLaunch[1]}`), shared('runtime')] }
+  if (codexDesktopChangeKeys.has(key)) {
+    return { claims: [exclusive('tool:codexDesktop'), exclusive('setup'), shared('downloads')] }
+  }
+  if (key.startsWith('desktop:codex:launch:')) return { claims: [exclusive('tool:codexDesktop')] }
+  const externalClientInstall = /^external-client:install:([^:]+)$/.exec(key)
+  if (externalClientInstall) {
+    return { claims: [exclusive(`tool:${externalClientInstall[1]}`), exclusive('setup'), shared('downloads')] }
+  }
+  // Antigravity 命令行是一个下好、核过签名就放进去的程序，不经过系统安装程序；桌面端要跑谷歌的安装程序。
+  // 命令行的「打开」是 cli:launch:antigravity:…，和这里的命令行占同一个 tool:antigravity。
+  if (key === 'antigravity:install:cli') return { claims: [exclusive('tool:antigravity'), shared('downloads')] }
+  if (key === 'antigravity:install:desktop') {
+    return { claims: [exclusive('tool:antigravityDesktop'), exclusive('setup'), shared('downloads')] }
+  }
+  if (key === 'antigravity:launch:desktop') return { claims: [exclusive('tool:antigravityDesktop')] }
+  if (leftoverCleanupKeys.has(key)) return { claims: [exclusive('downloads')], background: true }
+  return everything
+}
+
 /**
  * Serializes machine-wide installation writes and operations that must not
  * observe an installation half-way through an atomic replacement. Entries
  * with the same key share one promise so double clicks cannot duplicate work.
+ *
+ * Entries whose claims do not conflict run side by side. An entry only starts
+ * once it conflicts with nothing running and with no non-background entry
+ * queued ahead of it, so conflicting entries keep their submission order and
+ * an exclusive entry cannot be starved by a stream of shared ones.
  */
 export class InstallationQueue {
-  private active: QueueEntry<unknown> | null = null
+  private readonly active: QueueEntry<unknown>[] = []
   private readonly pending: QueueEntry<unknown>[] = []
   private changes = 0
   private readonly listeners = new Set<(snapshot: InstallationQueueSnapshot) => void>()
+  private readonly claimsOf: (key: string) => InstallationQueueClaims
+
+  constructor(options: InstallationQueueOptions = {}) {
+    this.claimsOf = options.claimsOf ?? (() => everything)
+  }
 
   enqueue<T>(key: string, task: () => Promise<T> | T, options: InstallationQueueEntryOptions = {}): Promise<T> {
     if (!key.trim()) throw new TypeError('安装队列操作名不能为空')
@@ -46,20 +152,20 @@ export class InstallationQueue {
       resolve = promiseResolve
       reject = promiseReject
     })
-    const entry: QueueEntry<T> = { key, task, resolve, reject, promise, detach: () => undefined }
+    const entry: QueueEntry<T> = { key, claims: this.claimsOf(key), task, resolve, reject, promise, detach: () => undefined }
     if (signal) {
       const leave = () => this.leave(entry as QueueEntry<unknown>, signal.reason)
       signal.addEventListener('abort', leave, { once: true })
       entry.detach = () => signal.removeEventListener('abort', leave)
     }
     this.pending.push(entry as QueueEntry<unknown>)
-    void this.pump()
+    this.startReady()
     return promise
   }
 
   snapshot(): InstallationQueueSnapshot {
     return {
-      activeKey: this.active?.key ?? null,
+      activeKeys: this.active.map((entry) => entry.key),
       pendingKeys: this.pending.map((entry) => entry.key),
     }
   }
@@ -81,45 +187,76 @@ export class InstallationQueue {
   }
 
   get busy(): boolean {
-    return this.active !== null || this.pending.length > 0
+    return this.active.length > 0 || this.pending.length > 0
   }
 
   private findExisting<T>(key: string): Promise<T> | null {
-    if (this.active?.key === key) return this.active.promise as Promise<T>
-    const pending = this.pending.find((entry) => entry.key === key)
-    return pending ? pending.promise as Promise<T> : null
+    const entry = this.active.find((candidate) => candidate.key === key) ?? this.pending.find((candidate) => candidate.key === key)
+    return entry ? entry.promise as Promise<T> : null
   }
 
-  private async pump(): Promise<void> {
-    if (this.active || this.pending.length === 0) return
-    this.active = this.pending.shift() ?? null
-    const entry = this.active
-    if (!entry) return
-    entry.detach()
-    this.changes++
+  /** 排着的这一项现在能不能开始：跟正在做的都不冲突，也不越过排在它前面、跟它冲突的。 */
+  private ready(entry: QueueEntry<unknown>, index: number): boolean {
+    if (this.active.some((running) => claimsConflict(running.claims, entry.claims))) return false
+    for (let ahead = 0; ahead < index; ahead++) {
+      const earlier = this.pending[ahead]
+      if (!earlier.claims.background && claimsConflict(earlier.claims, entry.claims)) return false
+    }
+    return true
+  }
+
+  /** 把现在能开始的都开始。挑完再统一通知、再交出任务，监听方看到的是挑完以后的样子。 */
+  private takeReady(): QueueEntry<unknown>[] {
+    const started: QueueEntry<unknown>[] = []
+    let index = 0
+    while (index < this.pending.length) {
+      const entry = this.pending[index]
+      if (!this.ready(entry, index)) {
+        index++
+        continue
+      }
+      this.pending.splice(index, 1)
+      entry.detach()
+      this.active.push(entry)
+      this.changes++
+      started.push(entry)
+    }
+    return started
+  }
+
+  private startReady(): void {
+    const started = this.takeReady()
+    if (started.length === 0) return
     this.notify()
+    for (const entry of started) void this.run(entry)
+  }
+
+  private async run(entry: QueueEntry<unknown>): Promise<void> {
     try {
       entry.resolve(await entry.task())
     } catch (error) {
       entry.reject(error)
     } finally {
       this.changes++
-      this.active = null
+      const index = this.active.indexOf(entry)
+      if (index !== -1) this.active.splice(index, 1)
       // 先接上下一项再通知：一项接一项排着装时，中间不会出现一瞬间的「空了」。
-      void this.pump()
-      if (!this.active) this.notify()
+      const started = this.takeReady()
+      this.notify()
+      for (const next of started) void this.run(next)
     }
   }
 
   /**
    * 排着队时取消的那一项出队。它没开始过，机器上什么都没动，所以 revision 不变，
-   * 也不通知（通知只报开始和结束）。
+   * 也不通知（通知只报开始和结束）。它出队以后，排在它后面、原来被它挡着的可能可以开始了。
    */
   private leave(entry: QueueEntry<unknown>, reason: unknown): void {
     const index = this.pending.indexOf(entry)
     if (index === -1) return
     this.pending.splice(index, 1)
     entry.reject(reason)
+    this.startReady()
   }
 
   private notify(): void {

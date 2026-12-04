@@ -38,7 +38,7 @@ import type { DownloadAccelerationLease } from './download-acceleration'
 import { ExternalClientOwnershipStore } from './external-client-ownership'
 import { installGitRuntime as installGitForWindows } from './git-runtime-install'
 import { InstallCancellationRegistry } from './install-cancellation'
-import { InstallationQueue } from './installation-queue'
+import { InstallationQueue, resolveInstallationQueueClaims } from './installation-queue'
 import { installLinuxNodeRuntime } from './linux-node-runtime'
 import { launchLinuxTerminal } from './linux-terminal'
 import { managedCliRoot, managedNpmPrefix } from './managed-cli-paths'
@@ -244,7 +244,8 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   let acceleratedDownloads = 0
   const resolveWindowsMachinePathsForService = serviceOptions.resolveWindowsMachinePaths ?? resolveWindowsMachinePaths
   const installing = new Set<ProviderId>()
-  const installationQueue = new InstallationQueue()
+  // 互不相干的装、卸、打开同时做（resolveInstallationQueueClaims）：装着 Codex 桌面端也能打开、装别的工具。
+  const installationQueue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
   const installCancellations = new InstallCancellationRegistry()
   // 登记着取消句柄的那次 CLI 安装点名的版本（undefined = 没点名）。只在句柄还登记着时读，
   // 每次登记句柄都会先覆盖它，所以句柄放掉以后留着旧值也不会被读到。

@@ -250,6 +250,23 @@ describe('renderer-v2 home install cancellation', () => {
     expect(buttonTag(clientOpening, 'tool-claude-primary')).not.toContain('disabled')
   })
 
+  // yoyo 2026-12-04：一个工具在打开（以前还会在主进程里干等别的安装），别的工具的「安装」也跟着灰掉。
+  it('keeps 安装 clickable on a missing command-line tool while another tool is opening, and still holds the other 打开', () => {
+    function buttonTag(markup: string, testId: string): string {
+      const tag = new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>`).exec(markup)?.[0]
+      expect(tag, `没有渲染出 ${testId}`).toBeDefined()
+      return tag ?? ''
+    }
+    const missing = { ...cliStatus, installed: false, version: null, path: null, installDirectory: null }
+    const base = snapshot({ claude: cliStatus, codex: cliStatus, grok: missing, gemini: cliStatus })
+    const platform = { ...base.platform, cliInstall: { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' } }
+    const markup = render({ 'launch:codex': { label: '正在打开工具', log: [] } }, undefined, { snapshot: { ...base, platform } as ToolboxSnapshot })
+    expect(markup).toMatch(/data-testid="tool-grok-primary"[^>]*>(?:<[^>]+>)*安装/)
+    expect(buttonTag(markup, 'tool-grok-primary')).not.toContain('disabled')
+    // 「打开」照旧一次只放一个。
+    expect(buttonTag(markup, 'tool-claude-primary')).toContain('disabled')
+  })
+
   it('offers 取消 on a desktop client row while its install can still be stopped', () => {
     const noop = () => undefined
     const markup = render({ claudeDesktop: { label: '正在从 Claude 官网下载离线安装包（42%）', log: [], cancellable: true } }, undefined, {

@@ -139,8 +139,9 @@ renderer-v2 还直接从一批 `electron/*` 模块导入运行时值。真正守
 
 **I11. 安装/卸载/启动类操作必须过 `InstallationQueue`。**
 这些操作会原子替换机器级目录，并发会互相看到半完成状态。同 key 复用同一 Promise，双击天然幂等。
+队列按 `installation-queue.ts` 的 `resolveInstallationQueueClaims` 分道（2026-12-04 起，yoyo 真机报「某个在安装的时候，其他的都无法打开或者安装」）：同一个工具的装、卸、打开一前一后；单独装 Node.js / Git / Python 时命令行工具都等它；装卸命令行工具（共用星芒管的 npm 目录，还可能顺手装、换 Node.js）一次一个；交给系统安装程序的（winget、msiexec、各家安装程序：运行环境、Codex 桌面端、三个桌面客户端、Antigravity 桌面端）一次一个；清理安装残留等装的都做完。不相干的同时做。**新加一种任务的 key 要在那张表里登记**，没登记的跟谁都冲突（照旧排成一条队，只是慢）；别为了快把会碰同一份目录、同一个系统安装程序的两样分到不同道上。
 
-*已登记的例外*：WorkBuddy、Claude Desktop、OpenCode 三个桌面客户端的「打开」（`external-client-runtime.ts` 的 `launch`，2026-10-16 yoyo 真机报「装着 Claude Code 点 Claude Desktop 全卡住」）。它只读这一家自己的安装位置和签名、交给资源管理器（Mac 上是 `open`），别的工具装到一半碰不到它，开机盘点这三家本来也不排队；所以不进队列，只等同一家正在装的那一次，反过来点安装前已经在打开的，安装等它交出去再动手（两边都只等先来的那一次，不会互相等死）。命令行工具和 Codex 桌面端的「打开」照旧排队，它们读的正是安装会原子替换的目录。不要把这个例外扩到它们身上。
+*已登记的例外*：WorkBuddy、Claude Desktop、OpenCode 三个桌面客户端的「打开」（`external-client-runtime.ts` 的 `launch`，2026-10-16 yoyo 真机报「装着 Claude Code 点 Claude Desktop 全卡住」）。它只读这一家自己的安装位置和签名、交给资源管理器（Mac 上是 `open`），别的工具装到一半碰不到它，开机盘点这三家本来也不排队；所以不进队列，只等同一家正在装的那一次，反过来点安装前已经在打开的，安装等它交出去再动手（两边都只等先来的那一次，不会互相等死）。命令行工具和 Codex 桌面端的「打开」照旧排队（只等它自己那一家，命令行工具另等运行环境），它们读的正是安装会原子替换的目录。不要把这个例外扩到它们身上。
 
 **I12. 渲染进程导航与外链必须过白名单，外链要 `href` 全等匹配。**
 刻意做全等而非前缀匹配，因为前缀匹配会被 `https://xm.solov.cc.evil.com` 绕过。画布窗口同样受此约束（`canvas-window.ts` 的 `will-navigate` / `setWindowOpenHandler` 都过白名单）。充值不开外部浏览器：在个人中心下单，付款页由 `payment-window.ts` 的独立窗口打开（见 I15），`/wallet` 不在外链白名单里。

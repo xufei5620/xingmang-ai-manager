@@ -892,7 +892,10 @@ export function Home(props: HomeProps) {
       // 账号没开通的，「确认连接」点进去是配置框，帮不上忙：换成去找客服（主路卡点 F5）。
       : !openable ? status === 'notEnabled' && props.onHelp ? props.onHelp() : props.onConfigure(tool.id)
       : startsFresh ? props.onLaunchInNewFolder?.(tool.id, true) : props.onLaunch(tool.id, lastWorkspace?.path)
-    const primaryDisabled = Boolean(switchJob || repairJob || uninstallJob) || waitingForScan || waitingForAccount || launchBusy || (bootstrapBusy && !tool.configured && !configUnavailable)
+    // 别的工具正在打开时只拦「打开」（一次只放一个，见 launchBusy）：「安装」「重新检测」这几样不跟它抢，
+    // 以前也跟着灰掉，客户看到的是一个在开、别的都装不了（yoyo 2026-12-04）。
+    const primaryLaunches = !unrecognized && !configUnavailable && !tool.error && tool.status.installed && openable
+    const primaryDisabled = Boolean(switchJob || repairJob || uninstallJob) || waitingForScan || waitingForAccount || (launchBusy && primaryLaunches) || (bootstrapBusy && !tool.configured && !configUnavailable)
     // 文件坏了时读出来的来源不作数（见 brokenConfigOf），不说成官方账号。
     const officialLine = tool.source === 'official' && !broken && config ? officialAccountSubtitle(config, Date.now()) : null
     // Codex 用官方账号却还没用 ChatGPT 登录：写「官方账号待登录」，别让人以为已经能用。

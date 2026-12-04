@@ -2406,7 +2406,7 @@ describe('Codex Desktop install on macOS', () => {
     expect(isInstallCancelledError(error)).toBe(true)
     expect((error as Error).message).toBe('Codex 桌面端安装已取消')
     expect(f.progress()).toEqual([['error', null, 'Codex 桌面端安装已取消']])
-    expect(queue.snapshot()).toEqual({ activeKey: 'cli:install:claude', pendingKeys: [] })
+    expect(queue.snapshot()).toEqual({ activeKeys: ['cli:install:claude'], pendingKeys: [] })
     expect(f.installMacosDesktopApp).not.toHaveBeenCalled()
     expect(f.service.cancelCodexDesktopInstall().cancelled).toBe(false)
     release()
