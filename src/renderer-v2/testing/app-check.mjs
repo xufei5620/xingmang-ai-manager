@@ -10611,50 +10611,18 @@ test('Chinese locale can be retried after a runtime failure without mistaking th
   } finally { await page.close() }
 })
 
-test('asks once before opening Codex with the Chinese runtime patch and remembers the refusal', async () => {
-  const page = await open('chineseAsk=1')
+// 2026-12-02 yoyo 亲手同意 Codex 默认开调试口：没回答过的不再问，直接打开（主进程按中文补丁默认打上）。
+test('opens Codex straight away without asking about the Chinese runtime patch when it was never answered', async () => {
+  const page = await open('chineseUnanswered=1')
   try {
     await page.getByTestId('tool-codexDesktop-primary').click()
-    await page.getByRole('heading', { name: '是否将 Codex 界面显示为中文？' }).waitFor()
-    assert.equal(await page.evaluate(() => window.v2Test.calls.filter((call) => call.method === 'launchCodexDesktop').length), 0)
-    // 开端口是安全取舍：焦点落在「先不用」，两个按钮都不是主按钮。
-    const decline = page.getByTestId('codex-chinese-decline')
-    await page.waitForFunction(() => document.activeElement?.getAttribute('data-testid') === 'codex-chinese-decline')
-    assert.equal(await decline.innerText(), '暂不使用')
-    assert.equal(await page.getByTestId('codex-chinese-enable').innerText(), '显示中文')
-    for (const button of [decline, page.getByTestId('codex-chinese-enable')]) {
-      assert.equal(await button.evaluate((element) => element.classList.contains('xm-btn-primary')), false)
-    }
-    const question = await page.getByRole('dialog', { name: '是否将 Codex 界面显示为中文？' }).innerText()
-    assert.doesNotMatch(question, /调试端口/)
-    assert.match(question, /Codex 关闭时通道随之关闭。/)
-    // 照实说同机别的程序和账户也连得上（#1067），共用电脑的劝先不用。
-    assert.match(question, /通道开启期间，本机其他程序和用户也可连接并控制 Codex；多人共用电脑时，建议选择「暂不使用」。中文界面仅在从星芒打开时生效，直接点击 Codex 图标打开仍为英文。/)
-    assert.doesNotMatch(question, /只有这台电脑自己能连/)
-
-    await decline.click()
     await page.waitForFunction(() => window.v2Test.calls.some((call) => call.method === 'launchCodexDesktop'))
-    assert.deepEqual(await page.evaluate(() => window.v2Test.calls
-      .filter((call) => call.method === 'saveSettings' && call.args[0]?.codexDesktopChineseRuntimePatch !== undefined)
-      .map((call) => call.args[0].codexDesktopChineseRuntimePatch)), ['disabled'])
-    await page.getByRole('heading', { name: '是否将 Codex 界面显示为中文？' }).waitFor({ state: 'hidden' })
-
-    await page.getByTestId('tool-codexDesktop-primary').click()
-    await page.waitForFunction(() => window.v2Test.calls.filter((call) => call.method === 'launchCodexDesktop').length === 2)
     assert.equal(await page.getByRole('heading', { name: '是否将 Codex 界面显示为中文？' }).count(), 0)
-    await clean(page)
-  } finally { await page.close() }
-})
-
-test('turns the Chinese runtime patch on through the locale path when the one-time question is accepted', async () => {
-  const page = await open('chineseAsk=1')
-  try {
-    await page.getByTestId('tool-codexDesktop-primary').click()
-    await page.getByRole('button', { name: '显示中文', exact: true }).click()
-    await page.waitForFunction(() => window.v2Test.calls.some((call) => call.method === 'launchCodexDesktop'))
-    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((call) => call.method === 'setCodexDesktopLocale').map((call) => call.args)), [['zh-CN']])
+    assert.equal(await page.getByTestId('codex-chinese-decline').count(), 0)
+    // 不替客户写答案：没回答过的留着没回答，以后点「跟随系统语言」才记成关。
     assert.equal(await page.evaluate(() => window.v2Test.calls
       .some((call) => call.method === 'saveSettings' && call.args[0]?.codexDesktopChineseRuntimePatch !== undefined)), false)
+    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((call) => call.method === 'setCodexDesktopLocale').map((call) => call.args)), [])
     await clean(page)
   } finally { await page.close() }
 })

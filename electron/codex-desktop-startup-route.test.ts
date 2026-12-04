@@ -315,6 +315,33 @@ function coordinatorFixture(overrides: Partial<CodexDesktopStartupRouteOptions> 
 }
 
 describe('createCodexDesktopStartupRouteCoordinator', () => {
+  it('fails the startup config request at once when Chinese comes from the runtime patch, even when the host is reachable', async () => {
+    // Reading the gate is what makes Codex's Settings freeze for API-key users
+    // (durable-host reconnect storm, 2026-12-02); the patch supplies Chinese.
+    const f = coordinatorFixture({ probeDirect: vi.fn(async () => true), resolveSystemProxy: vi.fn(async () => 'PROXY 127.0.0.1:7890') })
+
+    const route = await f.coordinator.prepare({ launchArgumentsUsable: true, chineseByRuntimePatch: true })
+
+    expect(route).toEqual({ kind: 'fast-fail', hostResolverRules: 'MAP ab.chatgpt.com 127.0.0.1:1' })
+    expect(f.issueTicket).not.toHaveBeenCalled()
+    expect(f.openTunnel).not.toHaveBeenCalled()
+    expect(f.ensureAccelerated).not.toHaveBeenCalled()
+    expect(f.log).toHaveBeenCalledWith('info', 'codex-desktop.startup-route.runtime-patch', expect.any(String), undefined)
+  })
+
+  it('keeps the old route for the runtime patch where fast-fail is unsupported, for ChatGPT sign-ins, or when Codex is already running', async () => {
+    const mac = coordinatorFixture({ fastFailSupported: false })
+    await expect(mac.coordinator.prepare({ launchArgumentsUsable: true, chineseByRuntimePatch: true })).resolves.toMatchObject({ kind: 'tunnel' })
+
+    const chatgpt = coordinatorFixture({ onlyNeededAtStartup: () => false })
+    await expect(chatgpt.coordinator.prepare({ launchArgumentsUsable: true, chineseByRuntimePatch: true })).resolves.toEqual({ kind: 'none' })
+    expect(chatgpt.ensureAccelerated).toHaveBeenCalled()
+
+    const running = coordinatorFixture()
+    await expect(running.coordinator.prepare({ launchArgumentsUsable: false, chineseByRuntimePatch: true })).resolves.toEqual({ kind: 'none' })
+    expect(running.issueTicket).not.toHaveBeenCalled()
+  })
+
   it('routes the startup request through the tunnel without touching acceleration', async () => {
     const f = coordinatorFixture({ issueTicket: vi.fn(async () => ticketOf(90)) })
 

@@ -65,6 +65,20 @@ export function shouldAutoConfigureCodexDesktopChineseLocale(
     && status.chineseResources.available
 }
 
+/**
+ * 没回答过要不要中文补丁的 Windows 客户，打开 Codex 时默认打上（yoyo 2026-12-03 亲手同意默认开调试口）。
+ * 只在这份 Codex 带着官方中文资源、配置读得出来、语言是中文或者还没设过（会替他写成中文，见上一条）时打：
+ * 客户自己在配置里写了别的语言（包括 system）就不动。
+ */
+export function shouldDefaultToCodexDesktopChineseRuntimePatch(
+  status: Pick<CodexDesktopLocaleStatus, 'installed' | 'configuredLocale' | 'error' | 'chineseResources'>,
+): boolean {
+  return status.installed
+    && status.error === null
+    && status.chineseResources.available
+    && (status.configuredLocale === null || status.configuredLocale === 'zh-CN')
+}
+
 export function codexDesktopLocaleNeedsChange(
   configuredLocale: string | null,
   target: CodexDesktopLocale,

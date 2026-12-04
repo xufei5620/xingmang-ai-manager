@@ -1949,6 +1949,12 @@ describe('initialCodexDesktopChineseLocale', () => {
     expect(initialCodexDesktopChineseLocale({ injectChinese: true }, true)?.status).toBe('failed')
     expect(initialCodexDesktopChineseLocale({ injectChinese: true }, false)?.status).toBe('restart-required')
   })
+
+  it('does not ask to restart an already open Codex when the patch was only given by default', () => {
+    // Most often 星芒 patched it on the previous open; a reminder on every click would only nag.
+    expect(initialCodexDesktopChineseLocale({ injectChinese: true, chineseByDefault: true }, false)).toBeUndefined()
+    expect(initialCodexDesktopChineseLocale({ injectChinese: true, chineseByDefault: true }, true)?.status).toBe('failed')
+  })
 })
 
 describe('Codex Desktop launch acceleration', () => {

@@ -60,9 +60,9 @@ function timelineFixture() {
     { id: `newapi-${'c'.repeat(64)}`, type: 'ongoing' as const, publishedAt: new Date(now - 30 * 24 * hour).toISOString(), extra: '', content: '**开票中心上线测试**\n测试阶段可能存在问题。' },
   ]
 }
-// The Chinese runtime patch defaults to an answered 'enabled' here: an
-// ordinary launch must not be interrupted by the one-time question, which
-// `chineseAsk` exercises on its own.
+// The Chinese runtime patch defaults to an answered 'enabled' here.
+// `chineseUnanswered` leaves it unanswered like a fresh install, which since
+// 2026-12-02 opens Codex straight away (the patch is on by default).
 // ?antigravityWorkspaceGone：主进程记着的项目文件夹（上次选的）已经被删了，打开 Antigravity 命令行时报
 // 「项目文件夹不存在」（antigravity-service.ts 的 openCli）。这时 getConfig 同主进程，回的是记着的那个
 // （rememberedWorkspaceFor），选过新的以后回新选的那个（launch.ts 的 rememberWorkspace）。
@@ -70,7 +70,7 @@ const fixtureGoneWorkspace = 'C:\\work\\deleted-project'
 const rememberStoredWorkspace = query.has('antigravityWorkspaceGone')
 let settings: AppSettingsV2 = { version: 2, workspace: rememberStoredWorkspace ? fixtureGoneWorkspace : 'C:\\Fixture', theme: query.get('theme') === 'dark' ? 'dark' : 'light', runDiagnosticsOnStartup: query.has('diagnostics'), checkUpdatesOnStartup: query.has('startupUpdate'),
   ...(query.has('crashNotice') ? {} : { crashReportingNoticeShown: true as const }),
-  ...(query.has('chineseAsk') ? {} : { codexDesktopChineseRuntimePatch: 'enabled' as const }) }
+  ...(query.has('chineseUnanswered') ? {} : { codexDesktopChineseRuntimePatch: 'enabled' as const }) }
 // ?longUsername：历史账号没有用户名时界面上写的是邮箱，用一个真实长度的（42 字）。
 const account = { userId: 17, username: query.has('longUsername') ? 'zhangwei.developer2026@company-mail.com.cn' : 'fixture-user', group: 'default', role: 1, quota: 6_200_000, usedQuota: 0 }
 let inviteLinkTaken = false
