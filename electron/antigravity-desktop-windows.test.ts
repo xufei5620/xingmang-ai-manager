@@ -502,6 +502,21 @@ describe('installAntigravityDesktopWindows from the bucket', () => {
     expect(h.ran).toEqual([])
     expect(fs.existsSync(cache)).toBe(false)
   })
+  it('stages a same-user Windows install in a user temp directory without requiring administrator privileges', async () => {
+    let stagedDirectory = ''
+    const h = harness('windows-x64', {
+      createTemporaryDirectory: undefined,
+      verifyInstaller: async (filePath) => {
+        stagedDirectory = path.dirname(filePath)
+        const data = fs.readFileSync(filePath)
+        return { size: data.length, sha256Hex: sha('sha256', data) }
+      },
+    })
+    await expect(installAntigravityDesktopWindows(h.options)).resolves.toEqual({ version: '2.34.0', executablePath })
+    expect(path.dirname(stagedDirectory)).toBe(os.tmpdir())
+    expect(path.basename(stagedDirectory)).toMatch(/^xingmang-antigravity-desktop-[A-Za-z0-9]{6}$/)
+    expect(fs.existsSync(stagedDirectory)).toBe(false)
+  })
 })
 
 describe('installAntigravityDesktopWindows with random inputs', () => {
