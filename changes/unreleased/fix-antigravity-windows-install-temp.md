@@ -1,6 +1,6 @@
 ## 用户
 
-- 修复 Windows 上点「安装」装 Antigravity 命令行或 Antigravity 时提示没有管理员权限、无法装上的问题，现在不需要管理员权限也能直接装好。
+- 修复了 Windows 上安装 Antigravity 命令行和 Antigravity 桌面端时提示没有管理员权限、无法安装的问题。
 
 ## 开发
 
