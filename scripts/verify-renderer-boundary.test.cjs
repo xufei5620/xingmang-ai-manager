@@ -76,6 +76,8 @@ const valueImportable = [
   'electron/network-failure',
   // npm 没装成那句里「整句自己说清了下一步」的几类错误码，主进程拼、错误框照它认（#1100 第 1 条）。
   'electron/npm-failure-reasons',
+  // 这一包是哪个站的（yoyo 2026-12-03「两包」）：登录框默认的账号来源按它定，主进程读包里那一项也用它；文件本身什么都不 import。
+  'electron/package-site',
   // 粘贴的密钥去掉夹着的空格和零宽字符，页面查格式与主进程检测、保存共用一份（J7）；文件本身什么都不 import。
   'electron/pasted-api-key',
   // 改密码发出去却没等到准话时那句话，主进程报错、改密码框照它认出「可能已经改好了」（N6）；文件本身什么都不 import。

@@ -1381,6 +1381,118 @@ describe('update feed line', () => {
     service.dispose()
   })
 
+  it('waits for an asynchronous feed choice before it reads the status file of that feed', async () => {
+    // 星芒站那套包的「过桥」：先看一眼账号库才知道读哪个目录，状态文件要读选好的那个目录里的。
+    const client = new FakeUpdater()
+    const order: string[] = []
+    client.checkForUpdates.mockImplementation(async () => {
+      order.push('check')
+      client.emit('update-not-available', updateInfo('1.0.0'))
+    })
+    const service = createUpdaterService(client, {
+      currentVersion: '1.0.0',
+      isPackaged: true,
+      refreshServiceStatus: async () => {
+        order.push('status')
+        return null
+      },
+      feedRoute: {
+        prepare: async () => {
+          order.push('prepare')
+          await new Promise((resolve) => setTimeout(resolve, 5))
+          order.push('chosen')
+        },
+        fallBack: () => false,
+      },
+    })
+
+    await service.check()
+
+    expect(order).toEqual(['prepare', 'chosen', 'status', 'check'])
+    service.dispose()
+  })
+
+  it('re-arms the downgrade guard after every feed switch, including the retry on the default feed', async () => {
+    // 换地址那一步（不管是 prepare 选目录，还是没查通退回默认目录）哪怕顺手打开了降级（electron-updater 设 channel
+    // 就会），真去查的那一刻也要按撤回名单重设：过桥那个目录的版本可能比本机旧，不能被当成「新版本」装回去。
+    const client = new FakeUpdater()
+    const seen: boolean[] = []
+    client.checkForUpdates.mockImplementationOnce(async () => {
+      seen.push(client.allowDowngrade)
+      throw Object.assign(new Error('Cannot find channel "latest.yml" update info'), { code: 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND' })
+    })
+    client.checkForUpdates.mockImplementationOnce(async () => {
+      seen.push(client.allowDowngrade)
+      client.emit('update-not-available', updateInfo('1.0.0'))
+    })
+    const service = createUpdaterService(client, {
+      currentVersion: '1.0.0',
+      isPackaged: true,
+      feedRoute: {
+        prepare: async () => { client.allowDowngrade = true },
+        fallBack: () => {
+          client.allowDowngrade = true
+          return true
+        },
+      },
+    })
+
+    await expect(service.check()).resolves.toMatchObject({ phase: 'not-available', error: null })
+    expect(seen).toEqual([false, false])
+    service.dispose()
+  })
+
+  it('still allows the downgrade off a withdrawn version on both feeds', async () => {
+    const client = new FakeUpdater()
+    const seen: boolean[] = []
+    client.checkForUpdates.mockImplementationOnce(async () => {
+      seen.push(client.allowDowngrade)
+      throw Object.assign(new Error('HttpError: 404'), { statusCode: 404 })
+    })
+    client.checkForUpdates.mockImplementationOnce(async () => {
+      seen.push(client.allowDowngrade)
+      client.emit('update-available', updateInfo('0.9.0'))
+    })
+    const service = createUpdaterService(client, {
+      currentVersion: '1.0.0',
+      isPackaged: true,
+      refreshServiceStatus: async () => ({ maintenance: null, badVersions: ['1.0.0'], rollout: null }),
+      feedRoute: {
+        prepare: async () => { client.allowDowngrade = false },
+        fallBack: () => {
+          client.allowDowngrade = false
+          return true
+        },
+      },
+    })
+
+    await expect(service.check()).resolves.toMatchObject({ phase: 'available', availableVersion: '0.9.0', rollback: true })
+    expect(seen).toEqual([true, true])
+    service.dispose()
+  })
+
+  it('re-arms the downgrade guard when it checks again before comparing what it already downloaded', async () => {
+    const client = new FakeUpdater()
+    const seen: boolean[] = []
+    client.checkForUpdates.mockImplementation(async () => {
+      seen.push(client.allowDowngrade)
+      client.emit('update-not-available', updateInfo('1.1.0'))
+    })
+    const service = createUpdaterService(client, {
+      currentVersion: '1.0.0',
+      isPackaged: true,
+      feedRoute: { prepare: async () => { client.allowDowngrade = true }, fallBack: () => false },
+    })
+    client.emit('update-available', updateInfo('1.1.0'))
+    client.emit('update-downloaded', updateInfo('1.1.0'))
+
+    await service.scheduledCheck()
+
+    expect(seen).toEqual([false])
+    expect(service.getState()).toMatchObject({ phase: 'downloaded', availableVersion: '1.1.0' })
+    service.dispose()
+  })
+
   it('checks once more on the default feed when the host takes the failure as the direct line\'s', async () => {
     const client = new FakeUpdater()
     const failure = new Error('net::ERR_CONNECTION_REFUSED')

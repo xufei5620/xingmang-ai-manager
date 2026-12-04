@@ -7,6 +7,7 @@ import {
   dialog,
   Menu,
   nativeImage,
+  nativeTheme,
   net,
   powerMonitor,
   powerSaveBlocker,
@@ -121,6 +122,7 @@ import { CodexExtensionService, isCodexCliInstalled, sumSkillImportLeftoverSweep
 import { CodexSessionsService } from './codex-sessions'
 import type { NewApiCodexStartupTicket } from './new-api-client'
 import { buildAccountIdentity, createAccountIdentityTracker } from './account-identity-tracker'
+import type { AccountRealmId } from './realm-account'
 import { createRealmAccountService } from './realm-account-service'
 import { isRegularFile, resolveLinuxPasswordStore } from './linux-password-store'
 import { resolveLinuxImeSwitches } from './linux-ime'
@@ -141,6 +143,7 @@ import { RuntimeLogStore } from './runtime-log'
 import { hostNotifier } from './platform/host-notification-bridge'
 import { hiddenWindowNotification, hostNotificationMessage, type PlatformHostNotification } from './platform/notifications'
 import { attachPrivacyChangeListener } from './platform/privacy-change-bridge'
+import { attachAppearanceChangeListener, type PlatformAppearanceSnapshot } from './platform/appearance-change-bridge'
 import { attachProxyBypassState } from './platform/proxy-bypass-bridge'
 import { attachTrayAvailability } from './platform/tray-availability-bridge'
 import { networkSettingsTarget } from './proxy-bypass'
@@ -200,7 +203,7 @@ import {
 import type { UpdateSnapshot } from './updater'
 import { buildUpdateStateLogDetail, createUpdateStateLogFilter } from './update-state-log'
 import { createLastRunVersionStore, hasPriorRunRecord, readBundledReleaseNotes, resolveInstalledRelease } from './installed-release'
-import { appReleaseDownloadUrl } from './app-download-page'
+import { appReleaseDownloadUrlFor } from './app-download-page'
 import { createReleaseGuardStore } from './release-guard-store'
 import { resolveCliModelHints } from './cli-model-hints-store'
 import type { AccountGroupHints } from './managed-cli-groups'
@@ -222,7 +225,8 @@ import {
 import { buildStartupFailureDialog, classifyStorageFailure, dataDriveLetter } from './startup-failure'
 import { installMainWindowFrameNavigationGuard } from './platform/frame-navigation'
 import { codexDesktopStoreUrl } from './codex-desktop-install-failure'
-import { claudeDesktopOfflinePackagesUrl } from './claude-desktop-install-failure'
+import { claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'
+import { resolvePackageSite } from './package-site'
 import { createCodexRemote } from './bootstrap/codex-remote'
 import { createCodexRemoteKeepAwake } from './codex-remote-keep-awake'
 import { remoteChannelsReadyToEnable, type CodexRemoteReleaseAction } from './codex-remote-service'
@@ -242,7 +246,10 @@ const applicationPackage = require('../package.json') as {
   xingmangLocalBuild?: unknown
   xingmangTestingBuild?: unknown
   xingmangUnsignedRelease?: unknown
+  xingmangPackageSite?: unknown
 }
+// 哪个站的包（package-site.ts）：只有历史站那套在包里写了这一项，读不到就是星芒站，跟以前一样。
+const packageSite = resolvePackageSite(applicationPackage.xingmangPackageSite)
 
 const nonSiteExternalUrlAllowlist = [
   'https://nodejs.org/',
@@ -255,9 +262,10 @@ const nonSiteExternalUrlAllowlist = [
   // Codex 桌面端装不上时错误框里的「前往微软商店安装」（第十九批 5）。
   codexDesktopStoreUrl,
   // Claude Desktop 装不上时错误框里的「下载离线安装包」：教程站「备用安装包」那一节（D64）。
-  claudeDesktopOfflinePackagesUrl,
-  // 「必须更新」那层提示里自动更新走不通时的「打开下载页」。
-  appReleaseDownloadUrl,
+  // 历史站那套包换成历史站教程页的同一节，每套包只放行自己那一条。
+  claudeDesktopOfflinePackagesUrlFor(packageSite),
+  // 「必须更新」那层提示里自动更新走不通时的「打开下载页」，同上按这一包是哪个站的。
+  appReleaseDownloadUrlFor(packageSite),
   // 手机遥控卡飞书那块的「打开飞书开放平台」（YF-4，yoyo 2026-11-11 北京 20:47 亲手打字「飞书网址加」）：
   // 只这一条，带别的路径、参数的照样拦下。
   feishuDeveloperConsoleUrl,
@@ -389,9 +397,17 @@ function setWindowMode(contents: WebContents, _mode: AppWindowMode): void {
   windowPreferenceAppliers.get(contents)?.()
 }
 
+let resolveInitialWindowAppearance: (fallbackTheme: AppTheme) => {
+  theme: AppTheme
+  highContrast: boolean
+  largeText: boolean
+  reducedMotion: boolean
+} = (theme) => ({ theme, highContrast: false, largeText: false, reducedMotion: false })
+
 function setWindowTheme(contents: WebContents, theme: AppTheme): void {
   const target = windowForContents(contents)
-  const palette = resolveWindowPalette(theme)
+  const resolved = resolveInitialWindowAppearance(theme)
+  const palette = resolveWindowPalette(theme, resolved.highContrast)
   applyWindowTheme(target, palette, process.platform)
   windowPreferenceAppliers.get(contents)?.()
 }
@@ -417,8 +433,9 @@ function createWindow(
   revealOnReady: () => boolean,
 ): BrowserWindow {
   const stored = systemService.readStoredConfig()
+  const initialAppearance = resolveInitialWindowAppearance(stored.theme)
   const placement = resolveWindowPlacement(stored.windowState, screen.getAllDisplays(), screen.getPrimaryDisplay().id)
-  const palette = resolveWindowPalette(stored.theme)
+  const palette = resolveWindowPalette(initialAppearance.theme, initialAppearance.highContrast)
   const windowIcon = path.join(app.getAppPath(), 'assets', 'brand', 'v3', windowIconFileName(process.platform))
   const window = new BrowserWindow({
     ...placement.bounds,
@@ -631,7 +648,11 @@ function resolveMainWindowUrl(theme: AppTheme): string {
   const previewDashboard = !app.isPackaged && process.env.XINGMANG_DASHBOARD_PREVIEW === '1'
   const devServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
   const url = devServerUrl ? new URL(devServerUrl) : new URL('index.html', packagedApplicationBaseUrl)
-  url.searchParams.set('theme', theme)
+  const initial = resolveInitialWindowAppearance(theme)
+  url.searchParams.set('theme', initial.theme)
+  if (initial.highContrast) url.searchParams.set('hc', '1')
+  if (initial.largeText) url.searchParams.set('largeText', '1')
+  if (initial.reducedMotion) url.searchParams.set('reducedMotion', '1')
   if (previewOnboarding) url.searchParams.set('onboardingPreview', '1')
   if (previewDashboard) url.searchParams.set('dashboardPreview', '1')
   return url.toString()
@@ -1633,6 +1654,8 @@ if (!hasSingleInstanceLock) {
     let updateAccount: WindowsElevationCapability | null = null
     // 退出时自动装写下的「试过了」：Mac 关机抢在安装器装完之前时撤回（见 onPowerOff）。
     let quitInstallAttempt: QuitInstallAttempt | null = null
+    // 账号库比更新服务建得晚（见下面 createAccountStorage），先占个位。更新只问它存着的账号各是哪个站的（「过桥」）。
+    let storedAccounts: { list(): Promise<readonly { realmId: AccountRealmId }[]> } | null = null
     const { updaterService, serviceStatusMonitor, accelerationNodes, cliModelsAtLaunch, hiddenPaymentMethods } = updateFeed.createUpdater({
       managerDataDirectory,
       runtimeLog,
@@ -1645,6 +1668,7 @@ if (!hasSingleInstanceLock) {
       releaseGuardAtLaunch,
       updateQuitHandoff: () => updateQuitHandoff,
       setToolRouteRewriteMode: (mode) => { toolRouteRewriteMode = mode },
+      storedAccountRealms: async () => storedAccounts ? (await storedAccounts.list()).map((account) => account.realmId) : null,
     })
     // 分组对照跟着服务状态文件走：正在读就等这一次读完，不为它另发请求；这次没读到就用上一次读成功的那份。
     async function readAccountGroupHints(): Promise<AccountGroupHints | null> {
@@ -1734,6 +1758,37 @@ if (!hasSingleInstanceLock) {
     // 匿名使用统计的开关是设置「隐私数据」里的「匿名使用统计」，存在系统界面设置那份文件里；读不出来按关算，
     // 同崩溃上报。放在这里是因为反馈报告「匿名使用统计：开/关」那一行（D61）也问它，报告接上时它得已经在。
     const platformPreferencesPath = path.join(app.getPath('userData'), 'platform-settings.json')
+    // 平台服务起来以后它推过来的外观就是最新的，切主题时用它，不再每次同步读一遍设置文件；
+    // 主窗口第一次开出来那会儿平台服务还没起，才去读文件。
+    let latestPlatformAppearance: PlatformAppearanceSnapshot | null = null
+    resolveInitialWindowAppearance = (fallbackTheme) => {
+      const storedAppearance = systemService.readStoredConfig()
+      let highContrast = Boolean(nativeTheme?.shouldUseHighContrastColors)
+      let resolvedTheme: AppTheme = fallbackTheme
+      if (latestPlatformAppearance) {
+        return {
+          theme: latestPlatformAppearance.theme,
+          highContrast: latestPlatformAppearance.highContrast || highContrast,
+          largeText: storedAppearance.largeText === true,
+          reducedMotion: storedAppearance.reducedMotion === true,
+        }
+      }
+      try {
+        const prefs = new PlatformSettingsStore(platformPreferencesPath, fallbackTheme === 'dark' ? 'dark' : 'light').read()
+        resolvedTheme = prefs.themePreference === 'system'
+          ? (nativeTheme?.shouldUseDarkColors ? 'dark' : 'light')
+          : prefs.themePreference
+        highContrast = Boolean(prefs.highContrast || nativeTheme?.shouldUseHighContrastColors)
+      } catch {
+        // 平台外观文件不可读时退回 AppSettingsStore 的主题。
+      }
+      return {
+        theme: resolvedTheme,
+        highContrast,
+        largeText: storedAppearance.largeText === true,
+        reducedMotion: storedAppearance.reducedMotion === true,
+      }
+    }
     const usageStatsEnabled = (): boolean => {
       let preference: boolean | undefined
       try {
@@ -1968,6 +2023,7 @@ if (!hasSingleInstanceLock) {
       linuxPasswordStore,
       mainWindow: () => managedMainWindow,
     })
+    storedAccounts = vault
     const accountIdentity = createAccountIdentityTracker()
     let acceleration: ReturnType<typeof createAccelerationService> | undefined
     // 加速宿主建好才有（见下面 createAccelerationHostLoader），多数时候这次运行里一直是空的。
@@ -2207,6 +2263,19 @@ if (!hasSingleInstanceLock) {
     // 设置里一关就删掉本机攒的计数（方案第 5 节「关掉后立刻停，计数文件一起删掉」），不等最多 6 小时后的那次定时检查。
     const detachPrivacyListener = attachPrivacyChangeListener((kind, enabled) => {
       if (kind === 'anonymousUsage' && !enabled) void usageStats.discard()
+    })
+    const detachAppearanceListener = attachAppearanceChangeListener((appearance) => {
+      latestPlatformAppearance = appearance
+      if (managedMainWindow && !managedMainWindow.isDestroyed()) {
+        applyWindowTheme(managedMainWindow, resolveWindowPalette(appearance.theme, appearance.highContrast), process.platform)
+      }
+      const storedConfig = systemService.readStoredConfig()
+      canvasController.setAppearance({
+        theme: appearance.theme,
+        reducedMotion: storedConfig.reducedMotion,
+        highContrast: appearance.highContrast,
+        largeText: storedConfig.largeText === true,
+      })
     })
     // 只在星芒有窗口在前台时量主进程卡没卡住：后台被系统放慢的不算，也不在后台空转。
     // 卡住时上报卡在哪（hang-report.ts）：这次打开第一次卡住 2 秒以上才起后台线程，等下一回卡 5 秒以上时抓。
@@ -2837,6 +2906,7 @@ if (!hasSingleInstanceLock) {
       },
       // 自带 Administrator、关了 UAC、右键以管理员身份运行：装东西不弹授权窗口，界面别说会弹（已知19）。
       windowsProcessElevated: windowsCliExecution.highIntegrity === true,
+      packageSite,
       getWindowCapabilities: () => ({
         tray: applicationTray?.available ?? false,
         notifications: desktopNotifications.getCapability().supported,
@@ -2925,7 +2995,13 @@ if (!hasSingleInstanceLock) {
       setWindowTheme: (contents, theme) => {
         setWindowTheme(contents, theme)
         const appearance = systemService.readStoredConfig()
-        canvasController.setAppearance({ theme, reducedMotion: appearance.reducedMotion })
+        const resolved = resolveInitialWindowAppearance(theme)
+        canvasController.setAppearance({
+          theme,
+          reducedMotion: appearance.reducedMotion,
+          highContrast: resolved.highContrast,
+          largeText: appearance.largeText === true,
+        })
       },
       openCanvasWindow: () => canvasController.open(),
       listCanvasProjects: () => canvasController.listProjects(),
@@ -3555,6 +3631,7 @@ if (!hasSingleInstanceLock) {
       detachRendererDelivery(deliverWhenRendererReady)
     })
     quitCleanup.add('renderer-release', () => {
+      detachAppearanceListener()
       releasedWatch.stop()
       rendererRelease.dispose()
       detachRendererDelivery(deliverWhenRendererReady)

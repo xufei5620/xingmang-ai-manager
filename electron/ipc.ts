@@ -9,6 +9,7 @@ import type { AnnouncementReadStore } from './announcement-read-store'
 import type { AnnouncementImageReader } from './announcement-image'
 import { accelerationFailureReason, type AccelerationApi, type AccelerationPreferenceApi } from './acceleration-contract'
 import type { ProviderId } from './catalog'
+import type { PackageSite } from './package-site'
 import type { ManagedKeyReplacementStore } from './managed-key-replacement-store'
 import type { ManagedCliKeyStoreLike } from './account-cli-provisioner'
 import { requestDiagnosticsOf } from './request-diagnostics'
@@ -224,6 +225,11 @@ export interface IpcRegistrationOptions {
    * platform:get-capabilities 叠上 processElevated，界面不再说会弹授权窗口。缺省 = 不是（旧行为）。
    */
   windowsProcessElevated?: boolean
+  /**
+   * 这一包是哪个站的（package-site.ts，读自包里的 package.json）。为 'api' 时 platform:get-capabilities
+   * 叠上 packageSite，界面换成历史站的几样默认值。缺省 = 星芒站那套（旧行为）。
+   */
+  packageSite?: PackageSite
   /** 见 electron/proxy-bypass.ts；不传 = 不绕（测试与旧调用方）。 */
   bypassBrokenProxy?(): Promise<ProxyBypassOutcome>
   openNetworkSettings?(kind: NetworkSettingsKind): Promise<boolean>

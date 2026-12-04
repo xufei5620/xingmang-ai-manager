@@ -366,10 +366,19 @@ test('writes a storyboard, generates every shot and joins them into one film', a
   // 这里的缩略图地址出不来，和 Linux 上主进程取不到视频封面一样：不留裂图，镜头上照样有播放键和镜头号。
   await page.waitForFunction(() => document.querySelectorAll('.video-studio-thumb img').length === 0)
   for (const index of [0, 1, 2]) {
-    const thumb = page.getByTestId(`video-shot-${index}`).getByRole('button', { name: `用播放器打开第 ${index + 1} 段` })
+    const thumb = page.getByTestId(`video-shot-${index}`).getByRole('button', { name: `预览第 ${index + 1} 段` })
     assert.equal(await thumb.locator('b').textContent(), String(index + 1))
     assert.equal(await thumb.locator('svg').count(), 1)
   }
+
+  // 点击镜头缩略图先在窗口内弹窗预览，再点「用播放器打开」交给外部播放器。
+  await page.getByTestId('video-shot-0').getByRole('button', { name: '预览第 1 段' }).click()
+  const clipPreview = page.getByTestId('video-clip-preview')
+  await clipPreview.waitFor()
+  const previewSrc = await clipPreview.getByTestId('video-clip-preview-player').getAttribute('src')
+  assert.equal(previewSrc?.startsWith('xingmang-asset://video/'), true)
+  await clipPreview.locator('footer').getByRole('button', { name: '关闭', exact: true }).click()
+  await clipPreview.waitFor({ state: 'detached' })
 
   await page.getByTestId('video-compose').click()
   // 真的在后台线程里拼三段，慢机器上要好一会儿；用和冷启动同一份的宽限，不另写一个数。
@@ -859,7 +868,7 @@ test('quotes the price of the chosen model and group before the balance, from on
   await page.getByTestId('video-shot-0').getByText('已生成').waitFor()
   await page.getByTestId('video-shot-generate-0').click()
   await confirm.getByText('是否重新生成此片段？').waitFor()
-  await confirm.getByText('将再次扣费，预计约 $0.80（估算）。新片段生成后将替换当前片段，原片段仍保留在作品库中。', { exact: true }).waitFor()
+  await confirm.getByText('用「grok-imagine-video-1.5」重新生成 1 段（每段 6 秒），将再次扣费，预计约 $0.80（估算）。当前余额 $12.50。新片段生成后将替换当前片段，原片段仍保留在作品库中。', { exact: true }).waitFor()
   await confirm.getByRole('button', { name: '取消' }).click()
 
   assert.equal((await studioCalls(page, 'prices')).length, reads, 'opening the dialogs again within ten minutes does not read the price list again')
@@ -979,12 +988,14 @@ test('starts shots from pictures picked on the computer and keeps them after reo
   assert.equal(await page.getByTestId('video-shot-image-thumb-0').count(), 1)
   assert.equal(await page.getByTestId('video-shot-image-2').textContent(), '用一张图开头')
   for (const index of [0, 1]) {
-    const row = page.getByTestId(`video-shot-${index}`)
-    assert.equal(await row.getByTestId(`video-shot-image-change-${index}`).textContent(), '更换图片')
-    assert.equal(await row.getByTestId(`video-shot-image-remove-${index}`).textContent(), '不使用此图')
+    await page.getByTestId(`video-shot-image-menu-${index}`).click()
+    assert.equal(await page.getByTestId(`video-shot-image-change-${index}`).textContent(), '更换图片')
+    assert.equal(await page.getByTestId(`video-shot-image-remove-${index}`).textContent(), '不使用此图')
+    await page.keyboard.press('Escape')
   }
 
   // 第二镜不用了，回到「用一张图开头」。
+  await page.getByTestId('video-shot-image-menu-1').click()
   await page.getByTestId('video-shot-image-remove-1').click()
   await page.getByTestId('video-shot-image-1').waitFor()
   assert.equal(await page.getByTestId('video-shot-image-thumb-1').count(), 0)
@@ -995,7 +1006,7 @@ test('starts shots from pictures picked on the computer and keeps them after reo
   const requests = await studioCalls(page, 'generate')
   assert.deepEqual(requests.map((input) => input.imageAssetIds ?? null), [[first], null, null])
   // 生成的时候换不了图，免得出来的片段和镜头上的图对不上。
-  assert.equal(await page.getByTestId('video-shot-image-change-0').isDisabled(), true)
+  assert.equal(await page.getByTestId('video-shot-image-menu-0').isDisabled(), true)
 
   await page.evaluate((requestId) => window.videoStudioPage.finishClip(requestId, '#ff0000'), requests[0].requestId)
   await page.getByTestId('video-shot-0').getByText('已生成').waitFor()

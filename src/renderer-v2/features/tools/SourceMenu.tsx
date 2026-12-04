@@ -8,7 +8,7 @@ import { spacedName } from './model'
 // 和 Antigravity 的卡原来各抄一份字，改个说法得记着改几处（#1073 评论第 2 条），现在都从这里拿。
 
 /** 来源牌上写的字。 */
-export const sourceChipLabels = { account: '当前账号', official: '官方账号', manual: '自己的密钥', deepseek: 'DeepSeek 开放平台' } as const
+export const sourceChipLabels = { account: '当前账号', official: '官方账号', manual: '自己的密钥', deepseek: 'DeepSeek' } as const
 
 export interface SourceMenuChoice {
   checked: boolean
@@ -59,7 +59,7 @@ export function buildSourceMenuItems(input: SourceMenuInput): Array<MenuItem | M
       checked: official.checked, disabled: official.disabled, testId: `tool-${tool}-source-official`, onSelect: official.onSelect },
     ...(manual ? [{ label: '手动填写密钥', description: '粘贴在星芒创建的密钥', checked: manual.checked, disabled: manual.disabled,
       testId: `tool-${tool}-source-manual`, onSelect: manual.onSelect }] : []),
-    ...(deepseek ? [{ label: sourceChipLabels.deepseek, description: '使用您的 DeepSeek 密钥', checked: deepseek.checked, disabled: deepseek.disabled,
+    ...(deepseek ? [{ label: 'DeepSeek 开放平台', description: '使用您的 DeepSeek 密钥', checked: deepseek.checked, disabled: deepseek.disabled,
       testId: `tool-${tool}-source-deepseek`, onSelect: deepseek.onSelect }] : []),
     ...(note ? [{ note }] : []),
     ...(more ? ['divider' as const, { label: '更多配置…', disabled: more.disabled, onSelect: more.onSelect }] : []),
@@ -67,9 +67,9 @@ export function buildSourceMenuItems(input: SourceMenuInput): Array<MenuItem | M
 }
 
 /** 来源牌本身：写着现在用的是哪个，点开是上面那份菜单。name 是工具名，空格这里补。 */
-export function SourceMenu({ tool, name, chip, items }: { tool: string; name: string; chip: string; items: Array<MenuItem | MenuNote | 'divider'> }) {
-  const label = `${spacedName(name)}正在使用${chip}，点击切换`
+export function SourceMenu({ tool, name, chip, chipTitle, items }: { tool: string; name: string; chip: string; chipTitle?: string; items: Array<MenuItem | MenuNote | 'divider'> }) {
+  const label = `${spacedName(name)}正在使用${chipTitle ?? chip}，点击切换`
   return <Menu align="start" heading="用哪个账号使用 AI" label={label} testId={`tool-${tool}-source-menu`} items={items}
-    anchor={<button type="button" className="v2-source-chip" data-testid={`tool-${tool}-source`} aria-label={label}>
+    anchor={<button type="button" className="v2-source-chip" data-testid={`tool-${tool}-source`} aria-label={label} title={chipTitle}>
       <span>{chip}</span><ChevronDown size={13} aria-hidden="true" /></button>} />
 }

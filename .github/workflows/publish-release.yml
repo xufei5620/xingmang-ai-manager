@@ -28,6 +28,26 @@
 # runner 现场生成的一次性身份（见 package-for-testing.yml）**绝不能**进更新源：老用户的
 # 机器不认它会拒绝更新，新装用户拿到的又是一个没人认得的发布者。本工作流不走那条路径。
 #
+# ## 两个站，两套包（0.2.26 起）
+#
+# yoyo 2026-12-03 选「两包」：每一版 Windows 和 macOS 都出两套。星芒站那套跟原来一样；历史站那套
+# （XINGMANG_PACKAGE_SITE=api）打开默认历史账号，读它自己的更新目录 xingmang-manager-api/。两套的
+# 安装文件同名，所以各进各的目录，各有一份清单、一份 service-status.json（撤回、放量、最低版本各管各的）。
+#
+# 批准次数不变，还是上面那两次：Windows 两套是同一个出包作业的两条腿，不读 secret、不挂环境；Mac 两套
+# 在同一个 macos-build 作业里先后出（另开一个挂 release 环境的作业就得多批一次）；上传还是一个 publish
+# 作业，按站各做一遍。顺序照旧「先安装包 → 逐字节核对 → 放量 → 最后换清单」，每一步两个站都过了才进
+# 下一步，所以一个站停下时另一个站的客户也还看不到新版本。Linux 还没有历史站那套
+# （electron-builder.config.cjs 不让出），只进星芒站的目录。
+#
+# 两套包只靠出包那一步的一个环境变量分开，产物校验照同一个变量算期望值：少写一行就出成两套星芒站
+# 的包，校验照样全绿。所以每套包出完都拆开看一眼更新地址和包里写的站（scripts/verify-package-site.cjs），
+# 上传前再逐个比一遍两套安装文件的 SHA-512（scripts/publish-guard.cjs 的 --other-site），有一个一样就不传。
+#
+# GitHub 发布页、COS 同步（教程页的国内下载）和 Sentry 对照表还只认星芒站那套：两套文件同名，发布页
+# 挂不下两份；两套的 JS 是同一份源码同样编出来的，对照表一份就够；历史站那套进 COS 另做
+# （docs/RELEASING.md「两个站」）。出处证明两套都签。
+#
 # ## Linux：先出包，开关打开才对外发
 #
 # 选 all 或 linux 时，Linux 的 x64 与 arm64 两个 deb 跟着出包、过门禁、真装真开，
@@ -230,29 +250,47 @@ jobs:
             # 打断，pipefail 下整个判断算「没有」，tag 就会被当成没发过挪走。
             if grep -Fxq -- "$tag" <<< "$releases"; then release_exists=true; fi
           fi
-          base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version)")
-          base=${base%/}
-          live="$RUNNER_TEMP/release-tag-live"
-          mkdir -p "$live"
-          for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
-            code=$(curl --silent --show-error --max-time 60 --output "$live/$manifest" \
-              --write-out '%{http_code}' "$base/$manifest")
+          # 读一个更新目录里的几份清单和状态文件：200 留着，404 当没有，别的一律停下。
+          read_feed() {
+            local base=$1 directory=$2 where=$3 manifest code
+            mkdir -p "$directory"
+            for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
+              code=$(curl --silent --show-error --max-time 60 --output "$directory/$manifest" \
+                --write-out '%{http_code}' "$base/$manifest")
+              case "$code" in
+                200) ;;
+                404) rm -f "$directory/$manifest" ;;
+                *) echo "::error::读取${where}线上 $manifest 失败（HTTP $code），确认不了这个版本有没有发过；什么都没动"; exit 1 ;;
+              esac
+            done
+            code=$(curl --silent --show-error --max-time 30 --output "$directory/service-status.json" \
+              --write-out '%{http_code}' "$base/service-status.json")
             case "$code" in
               200) ;;
-              404) rm -f "$live/$manifest" ;;
-              *) echo "::error::读取线上 $manifest 失败（HTTP $code），确认不了这个版本有没有发过；什么都没动"; exit 1 ;;
+              404) rm -f "$directory/service-status.json" ;;
+              *) echo "::error::读取${where}线上 service-status.json 失败（HTTP $code），确认不了这个版本有没有被撤回；什么都没动"; exit 1 ;;
             esac
-          done
+          }
+          base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version)")
+          live="$RUNNER_TEMP/release-tag-live"
+          read_feed "${base%/}" "$live" ''
           status_file=''
-          code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/release-tag-status.json" \
-            --write-out '%{http_code}' "$base/service-status.json")
-          case "$code" in
-            200) status_file="$RUNNER_TEMP/release-tag-status.json" ;;
-            404) ;;
-            *) echo "::error::读取线上 service-status.json 失败（HTTP $code），确认不了这个版本有没有被撤回；什么都没动"; exit 1 ;;
-          esac
-          plan=$(node scripts/release-tag-plan.cjs --version "$version" --shipped "$SHIPPED_SHA" \
-            --tag-target "$existing" --release-exists "$release_exists" --live-dir "$live" --status "$status_file")
+          if [ -f "$live/service-status.json" ]; then status_file="$live/service-status.json"; fi
+          # 历史站那套（开头「两个站，两套包」）在它自己的目录里：这一版在那边撤回过、清单已经更高或者已经是它，
+          # 一样停下。只出 Linux 时没有历史站那套，不看它。
+          if [ "$PLATFORMS" = 'linux' ]; then
+            plan=$(node scripts/release-tag-plan.cjs --version "$version" --shipped "$SHIPPED_SHA" \
+              --tag-target "$existing" --release-exists "$release_exists" --live-dir "$live" --status "$status_file")
+          else
+            api_base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version, 'api')")
+            api_live="$RUNNER_TEMP/release-tag-live-api"
+            read_feed "${api_base%/}" "$api_live" '历史站'
+            api_status_file=''
+            if [ -f "$api_live/service-status.json" ]; then api_status_file="$api_live/service-status.json"; fi
+            plan=$(node scripts/release-tag-plan.cjs --version "$version" --shipped "$SHIPPED_SHA" \
+              --tag-target "$existing" --release-exists "$release_exists" --live-dir "$live" --status "$status_file" \
+              --api-live-dir "$api_live" --api-status "$api_status_file")
+          fi
           printf '%s\n' "$plan"
           printf '%s\n' "$plan" >> "$GITHUB_OUTPUT"
 
@@ -379,6 +417,17 @@ jobs:
     # 这个作业不读任何 secret，也不挂 environment：它只是出包。凭据集中在 publish
     # 作业里，那里才有需要保护的东西。
     timeout-minutes: 120
+    # 两个站各出一套（开头「两个站，两套包」），两条腿同时跑。一条红了另一条也停：只有一个站的
+    # Windows 包，这一版就不该往外发，publish 要的是整个作业成功。
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - site: xm
+            artifact: windows-release
+          - site: api
+            artifact: windows-release-api
+    name: windows-build (${{ matrix.site }})
     outputs:
       version: ${{ steps.metadata.outputs.version }}
     steps:
@@ -436,12 +485,21 @@ jobs:
       - name: Build the installer through the full release gate
         env:
           XINGMANG_ACCELERATION_BUNDLE_DIR: ${{ runner.temp }}\acceleration-win32-x64
+          XINGMANG_PACKAGE_SITE: ${{ matrix.site }}
         run: npm run release:build:unsigned
+
+      # 拆开装好以后的那份看一眼：更新地址和包里写的站都得是这条腿的站。出包那一步只靠上面那个环境变量
+      # 分站，产物校验也照它算期望值，它没传到时校验照样全绿（开头「两个站，两套包」）。
+      - name: Confirm the package belongs to the site this leg builds for
+        env:
+          PACKAGE_SITE: ${{ matrix.site }}
+          PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
+        run: node scripts/verify-package-site.cjs --site "$env:PACKAGE_SITE" --version "$env:PACKAGE_VERSION" --resources "release-$env:PACKAGE_VERSION/win-unpacked/resources"
 
       - name: Upload the release artifacts for the publish job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-release-${{ steps.metadata.outputs.version }}
+          name: ${{ matrix.artifact }}-${{ steps.metadata.outputs.version }}
           path: |
             release-${{ steps.metadata.outputs.version }}/*Setup.exe
             release-${{ steps.metadata.outputs.version }}/*.blockmap
@@ -472,6 +530,7 @@ jobs:
         timeout-minutes: 50
         env:
           RELEASE_VERSION: ${{ steps.metadata.outputs.version }}
+          RELEASE_ARTIFACT: ${{ matrix.artifact }}-${{ steps.metadata.outputs.version }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $mpCmdRun = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
@@ -604,7 +663,7 @@ jobs:
 
           if ($flagged.Count -gt 0) {
             $names = @($flagged | ForEach-Object { $_.Name }) -join '、'
-            Write-Host "::error title=微软自带杀毒报毒了，这一版不发::$($names) 被 Defender 报毒。被报的安装包留在这次运行的 Artifacts（windows-release-$($env:RELEASE_VERSION)）里，可以下下来交给微软复核误报：https://www.microsoft.com/wdsi/filesubmission"
+            Write-Host "::error title=微软自带杀毒报毒了，这一版不发::$($names) 被 Defender 报毒。被报的安装包留在这次运行的 Artifacts（$($env:RELEASE_ARTIFACT)）里，可以下下来交给微软复核误报：https://www.microsoft.com/wdsi/filesubmission"
             $lines = @('### 微软自带杀毒：报毒了，这一版不发', '', "病毒库 $($signature)", '')
             foreach ($item in $flagged) {
               $lines += "**$($item.Name)**"
@@ -635,7 +694,9 @@ jobs:
 
       # G06：这次编译出来的对照表（source map），发版通过以后由 sentry-sourcemaps 作业传给 Sentry。
       # 单独一个 artifact：publish 和 cos-sync 下的是安装包那一个，对照表进不了更新目录和发布页。
+      # 只传星芒站那条腿的：两套是同一份源码同样编出来的，同名的 artifact 两条腿各传一份会撞车。
       - name: Upload the source maps for the Sentry job
+        if: ${{ matrix.site == 'xm' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sourcemaps-windows-${{ steps.metadata.outputs.version }}
@@ -650,6 +711,10 @@ jobs:
     runs-on: macos-15
     # 这个作业要读发布证书的 .p12，所以也挂 release 环境，也就同样停下来等批准。
     # 批准它放行的只是「用真证书出一份包」，产物仍然只进 Actions artifact。
+    #
+    # 两个站的 Mac 包都在这个作业里先后出（开头「两个站，两套包」），不拆成两条腿：每条挂 release
+    # 环境的腿都要单独批一次。一套出完大约 27 分钟（0.2.25：类型检查、全部测试、编译、两个架构各打一次），
+    # 两套一小时左右，上限 150 照旧够；每次出包那一步各有自己 75 分钟的上限。
     environment: release
     timeout-minutes: 150
     outputs:
@@ -755,6 +820,62 @@ jobs:
           PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
         run: node e2e/macos-launch-smoke.mjs "release-free-$PACKAGE_VERSION" --arch x64
 
+      # 历史站那套：同一把临时钥匙串、同一张已发布的证书（一台电脑上只有一个星芒，两套是同一个应用身份），
+      # 门禁从头再跑一遍，出到另一个目录，两套不会混。XINGMANG_PACKAGE_SITE 只认精确的 xm 或 api，拼错了
+      # 出包脚本直接拒绝，不会悄悄出成星芒站的。
+      - name: Build and verify the history-site macOS packages with the published identity
+        timeout-minutes: 75
+        env:
+          CSC_NAME: ${{ secrets.CSC_NAME }}
+          XINGMANG_MAC_SIGNING_SHA256: ${{ secrets.XINGMANG_MAC_SIGNING_SHA256 }}
+          ACCELERATION_ARM64: ${{ runner.temp }}/acceleration-darwin-arm64
+          ACCELERATION_X64: ${{ runner.temp }}/acceleration-darwin-x64
+          XINGMANG_PACKAGE_SITE: api
+          XINGMANG_OUTPUT_DIR: release-free-api-${{ steps.metadata.outputs.version }}
+        run: npm run dist:mac:free -- --acceleration-arm64 "$ACCELERATION_ARM64" --acceleration-x64 "$ACCELERATION_X64"
+
+      - name: Launch the packaged history-site macOS app and require it to stay alive
+        timeout-minutes: 6
+        env:
+          PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
+        run: node e2e/macos-launch-smoke.mjs "release-free-api-$PACKAGE_VERSION"
+
+      - name: Launch the history-site Intel package through Rosetta and require it to stay alive
+        timeout-minutes: 6
+        env:
+          PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
+        run: node e2e/macos-launch-smoke.mjs "release-free-api-$PACKAGE_VERSION" --arch x64
+
+      # 两套都出完、启动过了，拆开各自要发出去的 zip（自动更新装的就是它，跟 dmg 里是同一个 .app）看一眼：
+      # 更新地址和包里写的站都得是这一套的站。出包那一步只靠 XINGMANG_PACKAGE_SITE 分站，产物校验也照它算
+      # 期望值，它没传到时校验照样全绿（开头「两个站，两套包」）。
+      - name: Confirm each set of macOS packages belongs to its own site
+        env:
+          PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for site in xm api; do
+            if [ "$site" = api ]; then directory="release-free-api-$PACKAGE_VERSION"; else directory="release-free-$PACKAGE_VERSION"; fi
+            checked=0
+            for zip in "$directory"/*.zip; do
+              unpacked=$(mktemp -d "$RUNNER_TEMP/package-site.XXXXXX")
+              ditto -x -k "$zip" "$unpacked"
+              app=$(find "$unpacked" -mindepth 1 -maxdepth 1 -name '*.app' -print -quit)
+              if [ -z "$app" ]; then
+                echo "::error::$zip 里解不出 .app"
+                exit 1
+              fi
+              node scripts/verify-package-site.cjs --site "$site" --version "$PACKAGE_VERSION" --resources "$app/Contents/Resources"
+              rm -rf "$unpacked"
+              checked=$((checked + 1))
+            done
+            if [ "$checked" -eq 0 ]; then
+              echo "::error::$directory 里没有 zip，核对不了这一套是哪个站的"
+              exit 1
+            fi
+          done
+
       - name: Revoke the signing keychain and its trust setting
         # 失败、取消都要走到这里：用户 keychain 搜索列表是全局状态，不能停在指向一个
         # 已被回收的 keychain 上。
@@ -771,6 +892,13 @@ jobs:
           PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
         run: cat "release-free-$PACKAGE_VERSION/SHA256SUMS"
 
+      # 单独一步：两套文件同名，混在上面那一步里，发布者照 docs/RELEASING.md 把那一步的输出交给 dl:publish
+      # 核对时，同一个名字会有两个 SHA-256。
+      - name: Print the history-site artifact checksums
+        env:
+          PACKAGE_VERSION: ${{ steps.metadata.outputs.version }}
+        run: cat "release-free-api-$PACKAGE_VERSION/SHA256SUMS"
+
       - name: Upload the macOS release artifacts for the publish job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -780,6 +908,18 @@ jobs:
             release-free-${{ steps.metadata.outputs.version }}/*.zip
             release-free-${{ steps.metadata.outputs.version }}/*.blockmap
             release-free-${{ steps.metadata.outputs.version }}/latest-mac.yml
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload the history-site macOS release artifacts for the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-release-api-${{ steps.metadata.outputs.version }}
+          path: |
+            release-free-api-${{ steps.metadata.outputs.version }}/*.dmg
+            release-free-api-${{ steps.metadata.outputs.version }}/*.zip
+            release-free-api-${{ steps.metadata.outputs.version }}/*.blockmap
+            release-free-api-${{ steps.metadata.outputs.version }}/latest-mac.yml
           retention-days: 14
           if-no-files-found: error
 
@@ -1081,6 +1221,10 @@ jobs:
       PACKAGE_VERSION: ${{ needs.windows-build.outputs.version || needs.macos-build.outputs.version || needs.linux-build.outputs.version }}
       # R2 桶里的前缀，也是 R2 凭据被限制到的那个前缀。
       OBJECT_PREFIX: xingmang-manager
+      # 历史站那套包的前缀（0.2.26 起，见文件开头「两个站，两套包」）。R2 凭据也得放行它，
+      # 见 docs/RELEASING.md「两个站，两套包」。和客户端认的历史站更新目录对得上，由下面
+      # 「Resolve the address clients will actually fetch from」那一步核。
+      API_OBJECT_PREFIX: xingmang-manager-api
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1130,6 +1274,21 @@ jobs:
           merge-multiple: true
           path: release-artifacts
 
+      # 历史站那套：Windows、macOS 出包作业每次都出两套，历史站那套下到 release-artifacts-api，下面
+      # 每一步按站各做一遍、传进它自己的目录。Linux 只出星芒站那套。排在 Linux 后面：前三次下载
+      # 照旧是星芒站那套，cos-sync 同步的就是这三份（历史站那套进 COS 是下一步的事）。
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.windows-build.result == 'success' }}
+        with:
+          name: windows-release-api-${{ needs.windows-build.outputs.version }}
+          path: release-artifacts-api
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.macos-build.result == 'success' }}
+        with:
+          name: macos-release-api-${{ needs.macos-build.outputs.version }}
+          path: release-artifacts-api
+
       # 往更新目录写任何东西之前，先给 Windows 清单签名（更新包签名，见
       # electron/update-package-signature.ts）。Windows 安装包没有 Authenticode 签名，
       # latest.yml 又和安装包同放在 R2：只凭 SHA-512，拿到上传密钥的人换掉两者照样
@@ -1137,11 +1296,16 @@ jobs:
       # 放在同版本检查之前：重跑同一次发布时签出的字节一模一样（Ed25519 是确定性的），
       # 检查照样认得出是同一批文件。脚本会先确认这把私钥对得上客户端内置的公钥。
       # macOS 不签：Squirrel.Mac 已经按钉住的发布证书验苹果签名，理由见脚本开头。
+      # 两个站的 latest.yml 都签：两套包内置的是同一把公钥，历史站那套缺签名一样拒装。
       - name: Sign the Windows update manifest
         if: ${{ needs.windows-build.result == 'success' }}
         env:
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
-        run: node scripts/update-manifest-signature.cjs sign --manifest release-artifacts/latest.yml
+        run: |
+          set -euo pipefail
+          for directory in release-artifacts release-artifacts-api; do
+            node scripts/update-manifest-signature.cjs sign --manifest "$directory/latest.yml"
+          done
 
       # Linux 的两份清单同理：deb 由系统安装程序以 root 装，dpkg 自己不验签，清单又和 deb
       # 同放在 R2。客户端从第一次对外发的那一版起就缺签名拒装（bootstrap/updates.ts），所以
@@ -1160,17 +1324,48 @@ jobs:
 
       - name: List what is about to be published
         run: |
-          ls -l release-artifacts
-          sha256sum release-artifacts/*
+          set -euo pipefail
+          for directory in release-artifacts release-artifacts-api; do
+            [ -d "$directory" ] || continue
+            echo "== $directory"
+            ls -l "$directory"
+            sha256sum "$directory"/*
+          done
 
       - name: Resolve the address clients will actually fetch from
         id: feed
         # 更新地址随版本迁移过一次（update-release-utils.cjs 的 resolveUpdateUrlForVersion），
         # 在这里抄一份字面量就等于埋下「下次迁移后复核的是旧地址」。
+        #
+        # sites 是这次要发的站，下面每一步按它挨个做：Windows 或 macOS 出了包就是两个站（出包作业
+        # 每次都出两套），只发 Linux 时只有星芒站。两个目录也核一遍跟上传用的前缀对得上：对不上
+        # 就是一边改了另一边没改，传上去的东西客户读不到。
+        env:
+          BOTH_SITES: ${{ needs.windows-build.result == 'success' || needs.macos-build.result == 'success' }}
         run: |
           set -euo pipefail
           base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version)")
-          echo "base=${base%/}" >> "$GITHUB_OUTPUT"
+          api_base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version, 'api')")
+          base=${base%/}
+          api_base=${api_base%/}
+          if [ "${base##*/}" != "$OBJECT_PREFIX" ] || [ "${api_base##*/}" != "$API_OBJECT_PREFIX" ]; then
+            echo "::error::更新目录（$base、$api_base）和上传用的前缀（$OBJECT_PREFIX、$API_OBJECT_PREFIX）对不上，线上什么都没改"
+            exit 1
+          fi
+          if [ "$BOTH_SITES" = true ]; then
+            if [ ! -f release-artifacts-api/latest.yml ] && [ ! -f release-artifacts-api/latest-mac.yml ]; then
+              echo "::error::这次出了 Windows 或 macOS 的包，却没有历史站那套，线上什么都没改"
+              exit 1
+            fi
+            sites='xm api'
+          else
+            sites='xm'
+          fi
+          {
+            echo "base=$base"
+            echo "api_base=$api_base"
+            echo "sites=$sites"
+          } >> "$GITHUB_OUTPUT"
 
       # 第零步：往更新目录写任何东西之前，确认这一版可以发（#493）。放在上传前而不是
       # 收尾：只发 Mac 时原来要到最后打 tag 才发现版本号撞车，线上的 Mac 包那时已经被
@@ -1185,11 +1380,18 @@ jobs:
       #      发布会把清单又指回坏版本，停下。这里只读状态文件，不改它。
       # 任何一样查不清（GitHub 接口报错、线上文件读不到）都当成「不能发」，不当成
       # 「没有」（#493）：此刻线上还是旧版本，停下没有代价。
+      #
+      # 两个站（0.2.26 起）：2、3 两件按站各查一遍，各读各的清单和撤回名单。另外两件只在两个站之间查：
+      # 两套包要发的平台得一样（星芒站有 latest-mac.yml、历史站没有，就是历史站那套漏下了）；历史站的
+      # 每份清单都和星芒站同名的那份比一遍（publish-guard.cjs 的 --other-site），引用的安装文件有一个
+      # 字节不差就停下，那是两套出成了同一套。
       - name: Refuse to overwrite a version that already shipped
         env:
           GH_TOKEN: ${{ github.token }}
           SHIPPED_SHA: ${{ github.sha }}
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
+          API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
+          SITES: ${{ steps.feed.outputs.sites }}
         run: |
           set -euo pipefail
           tag="v$PACKAGE_VERSION"
@@ -1217,22 +1419,6 @@ jobs:
             echo "::error::$tag 已存在且指向 $existing，与本次出包的 $SHIPPED_SHA 不一致；同一个版本号不能从别的 commit 再发，请先提升版本号。线上什么都没改"
             exit 1
           fi
-          # 不用数组传参：macOS 自带的 bash 3.2 在 set -u 下把空数组当成未定义变量。
-          status_file=''
-          code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/guard-service-status.json" \
-            --write-out '%{http_code}' "$PUBLIC_BASE/service-status.json")
-          case "$code" in
-            200) status_file="$RUNNER_TEMP/guard-service-status.json" ;;
-            404) echo "线上还没有 service-status.json，没有撤回名单" ;;
-            *) echo "::error::读取线上 service-status.json 失败（HTTP $code），确认不了这一版有没有被撤回，线上什么都没改"; exit 1 ;;
-          esac
-          guard() {
-            if [ -n "$status_file" ]; then
-              node scripts/publish-guard.cjs "$@" --status "$status_file"
-            else
-              node scripts/publish-guard.cjs "$@"
-            fi
-          }
           # Linux 两个架构同一次发布：只有一份清单，说明另一个架构的包没到，宁可停下也
           # 不要让一半的 Linux 客户看到新版本、另一半看不到。
           linux_manifests=0
@@ -1243,22 +1429,62 @@ jobs:
             echo "::error::产物里只有一个架构的 Linux 更新清单，x64 与 arm64 必须一起发，线上什么都没改"
             exit 1
           fi
-          checked=0
-          for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
-            [ -f "release-artifacts/$manifest" ] || continue
-            code=$(curl --silent --show-error --max-time 60 --output "$RUNNER_TEMP/guard-live-$manifest" \
-              --write-out '%{http_code}' "$PUBLIC_BASE/$manifest")
-            case "$code" in
-              200) guard --local "release-artifacts/$manifest" --name "$manifest" --live "$RUNNER_TEMP/guard-live-$manifest" ;;
-              404) guard --local "release-artifacts/$manifest" --name "$manifest" ;;
-              *) echo "::error::读取线上 $manifest 失败（HTTP $code），确认不了会不会覆盖已发布的版本，线上什么都没改"; exit 1 ;;
+          # 两套包要发的平台一样：Windows、macOS 两个站都有，Linux 只有星芒站。
+          case " $SITES " in
+            *' api '*)
+              for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
+                if [ -f "release-artifacts-api/$manifest" ]; then
+                  case "$manifest" in
+                    latest-linux*) echo "::error::历史站那套里有 $manifest，Linux 只发星芒站那套，线上什么都没改"; exit 1 ;;
+                  esac
+                  [ -f "release-artifacts/$manifest" ] || { echo "::error::历史站那套有 $manifest、星芒站那套没有，两个站要一起发，线上什么都没改"; exit 1; }
+                else
+                  case "$manifest" in
+                    latest-linux*) ;;
+                    *) [ ! -f "release-artifacts/$manifest" ] || { echo "::error::星芒站那套有 $manifest、历史站那套没有，两个站要一起发，线上什么都没改"; exit 1; } ;;
+                  esac
+                fi
+              done
+              ;;
+          esac
+          # 不用数组传参：macOS 自带的 bash 3.2 在 set -u 下把空数组当成未定义变量。可选的参数用
+          # ${x:+…}，没有值时整个不出现。
+          for site in $SITES; do
+            case "$site" in
+              xm) dir=release-artifacts; base=$PUBLIC_BASE; label=星芒站 ;;
+              api) dir=release-artifacts-api; base=$API_PUBLIC_BASE; label=历史站 ;;
+              *) echo "::error::不认识的站：$site，线上什么都没改"; exit 1 ;;
             esac
-            checked=$((checked + 1))
+            status_file=''
+            code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/guard-$site-service-status.json" \
+              --write-out '%{http_code}' "$base/service-status.json")
+            case "$code" in
+              200) status_file="$RUNNER_TEMP/guard-$site-service-status.json" ;;
+              404) echo "${label}线上还没有 service-status.json，没有撤回名单" ;;
+              *) echo "::error::读取${label}线上 service-status.json 失败（HTTP $code），确认不了这一版有没有被撤回，线上什么都没改"; exit 1 ;;
+            esac
+            checked=0
+            for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
+              [ -f "$dir/$manifest" ] || continue
+              live=''
+              code=$(curl --silent --show-error --max-time 60 --output "$RUNNER_TEMP/guard-$site-live-$manifest" \
+                --write-out '%{http_code}' "$base/$manifest")
+              case "$code" in
+                200) live="$RUNNER_TEMP/guard-$site-live-$manifest" ;;
+                404) ;;
+                *) echo "::error::读取${label}线上 $manifest 失败（HTTP $code），确认不了会不会覆盖已发布的版本，线上什么都没改"; exit 1 ;;
+              esac
+              other=''
+              if [ "$site" = api ]; then other="release-artifacts/$manifest"; fi
+              node scripts/publish-guard.cjs --site "$site" --local "$dir/$manifest" --name "$manifest" \
+                ${live:+--live "$live"} ${status_file:+--status "$status_file"} ${other:+--other-site "$other"}
+              checked=$((checked + 1))
+            done
+            if [ "$checked" -eq 0 ]; then
+              echo "::error::${label}那套产物里没有任何更新清单，线上什么都没改"
+              exit 1
+            fi
           done
-          if [ "$checked" -eq 0 ]; then
-            echo "::error::产物里没有任何更新清单，线上什么都没改"
-            exit 1
-          fi
           # 都过了才补建 tag：停在上面的，不该把别人删掉的 tag 又建回来。
           if [ -z "$existing" ]; then
             if ! gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
@@ -1270,6 +1496,8 @@ jobs:
           fi
 
       # 第一步：安装包与 blockmap。这些文件先落地，客户端此刻还不知道有新版本。
+      # 两个站各传进各的目录（两套包的文件同名，传错目录就是互相覆盖）。下面每一步都要两个站都
+      # 做完才往下走：哪个站在哪一步停下，两个站的清单都还没换。
       - name: Upload the installers and their blockmaps
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -1277,22 +1505,30 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
+          SITES: ${{ steps.feed.outputs.sites }}
         run: |
           set -euo pipefail
           # 只发一个平台时另一半的通配符不该展开成字面量再被 aws 当成文件名。
           shopt -s nullglob
           endpoint="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
-          for file in release-artifacts/*Setup.exe release-artifacts/*.dmg release-artifacts/*.zip release-artifacts/*.blockmap release-artifacts/*.deb; do
-            case "$file" in
-              *Setup.exe) type=application/vnd.microsoft.portable-executable ;;
-              *.dmg) type=application/x-apple-diskimage ;;
-              *.zip) type=application/zip ;;
-              *.deb) type=application/vnd.debian.binary-package ;;
-              *) type=application/octet-stream ;;
+          for site in $SITES; do
+            case "$site" in
+              xm) dir=release-artifacts; prefix=$OBJECT_PREFIX ;;
+              api) dir=release-artifacts-api; prefix=$API_OBJECT_PREFIX ;;
+              *) echo "::error::不认识的站：$site，已停在覆盖更新清单之前"; exit 1 ;;
             esac
-            aws s3 cp "$file" "s3://$R2_BUCKET/$OBJECT_PREFIX/$(basename "$file")" \
-              --endpoint-url "$endpoint" \
-              --content-type "$type"
+            for file in "$dir"/*Setup.exe "$dir"/*.dmg "$dir"/*.zip "$dir"/*.blockmap "$dir"/*.deb; do
+              case "$file" in
+                *Setup.exe) type=application/vnd.microsoft.portable-executable ;;
+                *.dmg) type=application/x-apple-diskimage ;;
+                *.zip) type=application/zip ;;
+                *.deb) type=application/vnd.debian.binary-package ;;
+                *) type=application/octet-stream ;;
+              esac
+              aws s3 cp "$file" "s3://$R2_BUCKET/$prefix/$(basename "$file")" \
+                --endpoint-url "$endpoint" \
+                --content-type "$type"
+            done
           done
 
       # 第二步：确认它们真的能从客户会用的那个地址下载下来，而且字节一致。R2 写入
@@ -1300,65 +1536,96 @@ jobs:
       - name: Verify the uploaded files are downloadable and byte-identical
         env:
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
+          API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
+          SITES: ${{ steps.feed.outputs.sites }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          checked=0
-          for file in release-artifacts/*Setup.exe release-artifacts/*.dmg release-artifacts/*.zip release-artifacts/*.blockmap release-artifacts/*.deb; do
-            name=$(basename "$file")
-            curl --fail --silent --show-error --location --max-time 900 \
-              --output "$RUNNER_TEMP/$name" "$PUBLIC_BASE/$name"
-            if ! cmp -s "$file" "$RUNNER_TEMP/$name"; then
-              echo "::error::$name 上传后的内容与本地产物不一致，已停在覆盖更新清单之前"
+          for site in $SITES; do
+            case "$site" in
+              xm) dir=release-artifacts; base=$PUBLIC_BASE; label=星芒站 ;;
+              api) dir=release-artifacts-api; base=$API_PUBLIC_BASE; label=历史站 ;;
+              *) echo "::error::不认识的站：$site，已停在覆盖更新清单之前"; exit 1 ;;
+            esac
+            mkdir -p "$RUNNER_TEMP/downloaded-$site"
+            checked=0
+            for file in "$dir"/*Setup.exe "$dir"/*.dmg "$dir"/*.zip "$dir"/*.blockmap "$dir"/*.deb; do
+              name=$(basename "$file")
+              curl --fail --silent --show-error --location --max-time 900 \
+                --output "$RUNNER_TEMP/downloaded-$site/$name" "$base/$name"
+              if ! cmp -s "$file" "$RUNNER_TEMP/downloaded-$site/$name"; then
+                echo "::error::${label}的 $name 上传后的内容与本地产物不一致，已停在覆盖更新清单之前"
+                exit 1
+              fi
+              checked=$((checked + 1))
+            done
+            # 一个都没核到，说明产物目录是空的或者名字变了，绝不能继续去覆盖清单。
+            if [ "$checked" -eq 0 ]; then
+              echo "::error::${label}没有任何产物通过下载复核，已停在覆盖更新清单之前"
               exit 1
             fi
-            checked=$((checked + 1))
+            echo "${label}：已逐字节复核 $checked 个产物"
           done
-          # 一个都没核到，说明产物目录是空的或者名字变了，绝不能继续去覆盖清单。
-          if [ "$checked" -eq 0 ]; then
-            echo "::error::没有任何产物通过下载复核，已停在覆盖更新清单之前"
-            exit 1
-          fi
-          echo "已逐字节复核 $checked 个产物"
 
       # 换清单之前写好分批放量（「上传以后先推给多少」，scripts/release-rollout.cjs 开头）。这一步只读：取回
       # 线上的状态文件和各份清单，算出要不要改、改成什么，要改就写出新的一份交给下一步。线上那份读不到
       # （404 以外）或者读不懂就停下：此刻线上还是旧版本，停下没有代价，硬写会抹掉撤回名单、最低版本这些。
       # 同一次发布重跑时（这次要发的清单线上已经是这一版）不改放量：这期间可能已经有人填过 0 停住。
+      # 两个站各有一份状态文件，按站各算一份（星芒站写 rollout-status.json，历史站写
+      # rollout-status-api.json），比例是同一个；哪个站要改就传哪个站的。历史站目录里还没有状态文件时
+      # （第一次两站一起发），照星芒站线上那份整份抄过来再写放量：过桥的星芒包读历史站目录时，维护提示、
+      # 远程开关、分组对照、型号表全按这一份（#2272），只写放量的半份不行。星芒站排在前面，它那份先读到。
       - name: Decide how far this release reaches before the manifests switch
         id: rollout
         env:
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
+          API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
+          SITES: ${{ steps.feed.outputs.sites }}
           ROLLOUT: ${{ inputs.rollout }}
         run: |
           set -euo pipefail
-          live="$RUNNER_TEMP/rollout-live"
-          mkdir -p "$live"
-          for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
-            code=$(curl --silent --show-error --max-time 60 --output "$live/$manifest" \
-              --write-out '%{http_code}' "$PUBLIC_BASE/$manifest")
+          write=false
+          for site in $SITES; do
+            case "$site" in
+              xm) dir=release-artifacts; base=$PUBLIC_BASE; label=星芒站; suffix='' ;;
+              api) dir=release-artifacts-api; base=$API_PUBLIC_BASE; label=历史站; suffix=-api ;;
+              *) echo "::error::不认识的站：$site，已停在覆盖清单之前"; exit 1 ;;
+            esac
+            live="$RUNNER_TEMP/rollout-live$suffix"
+            current="$RUNNER_TEMP/rollout-current$suffix.json"
+            output="$RUNNER_TEMP/rollout-status$suffix.json"
+            mkdir -p "$live"
+            for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
+              code=$(curl --silent --show-error --max-time 60 --output "$live/$manifest" \
+                --write-out '%{http_code}' "$base/$manifest")
+              case "$code" in
+                200) ;;
+                404) rm -f "$live/$manifest" ;;
+                *) echo "::error::读取${label}线上 $manifest 失败（HTTP $code），算不清分批放量，已停在覆盖清单之前"; exit 1 ;;
+              esac
+            done
+            code=$(curl --silent --show-error --max-time 30 --output "$current" \
+              --write-out '%{http_code}' "$base/service-status.json")
+            seed=''
             case "$code" in
               200) ;;
-              404) rm -f "$live/$manifest" ;;
-              *) echo "::error::读取线上 $manifest 失败（HTTP $code），算不清分批放量，已停在覆盖清单之前"; exit 1 ;;
+              404)
+                rm -f "$current"
+                if [ "$site" = api ] && [ -f "$RUNNER_TEMP/rollout-current.json" ]; then
+                  seed="$RUNNER_TEMP/rollout-current.json"
+                  echo "${label}线上还没有 service-status.json，照星芒站线上那份抄一份"
+                else
+                  echo "${label}线上还没有 service-status.json，从空白开始"
+                fi ;;
+              *) echo "::error::读取${label}线上 service-status.json 失败（HTTP $code），为免抹掉别的开关，已停在覆盖清单之前"; exit 1 ;;
             esac
+            rm -f "$output"
+            node scripts/release-rollout.cjs plan --version "$PACKAGE_VERSION" --rollout "$ROLLOUT" --site "$site" \
+              --artifacts "$dir" --live "$live" --current "$current" ${seed:+--seed "$seed"} \
+              --output "$output" --summary "$GITHUB_STEP_SUMMARY"
+            if [ -f "$output" ]; then write=true; fi
           done
-          code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/rollout-current.json" \
-            --write-out '%{http_code}' "$PUBLIC_BASE/service-status.json")
-          case "$code" in
-            200) ;;
-            404) echo "线上还没有 service-status.json，从空白开始"; rm -f "$RUNNER_TEMP/rollout-current.json" ;;
-            *) echo "::error::读取线上 service-status.json 失败（HTTP $code），为免抹掉别的开关，已停在覆盖清单之前"; exit 1 ;;
-          esac
-          rm -f "$RUNNER_TEMP/rollout-status.json"
-          node scripts/release-rollout.cjs plan --version "$PACKAGE_VERSION" --rollout "$ROLLOUT" \
-            --artifacts release-artifacts --live "$live" --current "$RUNNER_TEMP/rollout-current.json" \
-            --output "$RUNNER_TEMP/rollout-status.json" --summary "$GITHUB_STEP_SUMMARY"
-          if [ -f "$RUNNER_TEMP/rollout-status.json" ]; then
-            echo 'write=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'write=false' >> "$GITHUB_OUTPUT"
-          fi
+          echo "write=$write" >> "$GITHUB_OUTPUT"
 
       # 撤回名单、分批放量、最低版本签上发布者签名再传（D85，scripts/service-status-signature.cjs 开头）：
       # 0.2.25 起的客户端只认签过名的这几项。线上那份还没签过时，上一步就算放量不用改也会照原样重写一份交到这里，
@@ -1367,7 +1634,12 @@ jobs:
         if: ${{ steps.rollout.outputs.write == 'true' }}
         env:
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
-        run: node scripts/service-status-signature.cjs sign --file "$RUNNER_TEMP/rollout-status.json"
+        run: |
+          set -euo pipefail
+          for file in "$RUNNER_TEMP/rollout-status.json" "$RUNNER_TEMP/rollout-status-api.json"; do
+            [ -f "$file" ] || continue
+            node scripts/service-status-signature.cjs sign --file "$file"
+          done
 
       # 传上去、确认客户会用的地址读到的就是这一份，才往下换清单。读到的不是（缓存）就停在换清单之前，
       # 过几分钟用 Re-run failed jobs 重跑：上传前那道关认得出同一批文件，会放行。洛杉矶那份
@@ -1381,19 +1653,30 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
+          API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
+          SITES: ${{ steps.feed.outputs.sites }}
         run: |
           set -euo pipefail
-          aws s3 cp "$RUNNER_TEMP/rollout-status.json" \
-            "s3://$R2_BUCKET/$OBJECT_PREFIX/service-status.json" \
-            --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
-            --content-type 'application/json; charset=utf-8' \
-            --cache-control 'no-cache'
-          curl --fail --silent --show-error --max-time 30 --output "$RUNNER_TEMP/rollout-published.json" "$PUBLIC_BASE/service-status.json"
-          if ! cmp -s "$RUNNER_TEMP/rollout-status.json" "$RUNNER_TEMP/rollout-published.json"; then
-            echo "::error::分批放量传上去了，但客户会用的地址读到的不是这一份（可能是缓存），已停在覆盖清单之前；过几分钟用 Re-run failed jobs 重跑"
-            exit 1
-          fi
-          echo "客户会用的地址已经读到新的分批放量，可以换清单了"
+          for site in $SITES; do
+            case "$site" in
+              xm) prefix=$OBJECT_PREFIX; base=$PUBLIC_BASE; label=星芒站; suffix='' ;;
+              api) prefix=$API_OBJECT_PREFIX; base=$API_PUBLIC_BASE; label=历史站; suffix=-api ;;
+              *) echo "::error::不认识的站：$site，已停在覆盖清单之前"; exit 1 ;;
+            esac
+            [ -f "$RUNNER_TEMP/rollout-status$suffix.json" ] || continue
+            aws s3 cp "$RUNNER_TEMP/rollout-status$suffix.json" \
+              "s3://$R2_BUCKET/$prefix/service-status.json" \
+              --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
+              --content-type 'application/json; charset=utf-8' \
+              --cache-control 'no-cache'
+            curl --fail --silent --show-error --max-time 30 --output "$RUNNER_TEMP/rollout-published$suffix.json" "$base/service-status.json"
+            if ! cmp -s "$RUNNER_TEMP/rollout-status$suffix.json" "$RUNNER_TEMP/rollout-published$suffix.json"; then
+              echo "::error::${label}的分批放量传上去了，但客户会用的地址读到的不是这一份（可能是缓存），已停在覆盖清单之前；过几分钟用 Re-run failed jobs 重跑"
+              exit 1
+            fi
+            echo "${label}：客户会用的地址已经读到新的分批放量"
+          done
+          echo "可以换清单了"
 
       # 第三步，且必须是最后一步：更新清单。到这里为止线上仍是旧版本，随时可以放弃。
       # 每份清单都在这一步，别的步骤一律不许碰它们 —— 顺手 cp 一次就让上面这道顺序
@@ -1404,6 +1687,9 @@ jobs:
       # 备份退回去（docs/SERVICE-STATUS.md「坏版本回退」）。线上读不到（404，第一次发
       # 这个平台）就不备份；别的读取失败一律停下——此刻线上还是旧版本，停下没有代价，
       # 而丢了备份就等于放弃了这一版的回退能力。
+      #
+      # 两个站：先把两个站的备份都做完，再一起换。备份在哪个站停下，两个站的清单都还是旧的；
+      # 各站的备份放在各自目录的 manifests/ 下，rollback-release 按站退。
       - name: Publish the update manifests
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -1412,39 +1698,54 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
+          API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
+          SITES: ${{ steps.feed.outputs.sites }}
         run: |
           set -euo pipefail
           endpoint="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
-          for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
-            [ -f "release-artifacts/$manifest" ] || continue
-            code=$(curl --silent --show-error --max-time 60 --output "$RUNNER_TEMP/live-$manifest" \
-              --write-out '%{http_code}' "$PUBLIC_BASE/$manifest")
-            case "$code" in
-              200)
-                live=$(node scripts/rollback-release.cjs version --manifest "$RUNNER_TEMP/live-$manifest" --name "$manifest")
-                aws s3 cp "$RUNNER_TEMP/live-$manifest" \
-                  "s3://$R2_BUCKET/$OBJECT_PREFIX/manifests/$live/$manifest" \
-                  --endpoint-url "$endpoint" \
-                  --content-type text/yaml \
-                  --cache-control 'no-cache'
-                echo "已备份线上的 $manifest（$live）"
-                ;;
-              404) echo "线上还没有 $manifest，这次不用备份" ;;
-              *) echo "::error::读取线上 $manifest 失败（HTTP $code），没能备份，已停在覆盖清单之前"; exit 1 ;;
+          for site in $SITES; do
+            case "$site" in
+              xm) dir=release-artifacts; prefix=$OBJECT_PREFIX; base=$PUBLIC_BASE; label=星芒站 ;;
+              api) dir=release-artifacts-api; prefix=$API_OBJECT_PREFIX; base=$API_PUBLIC_BASE; label=历史站 ;;
+              *) echo "::error::不认识的站：$site，已停在覆盖清单之前"; exit 1 ;;
             esac
-            aws s3 cp "release-artifacts/$manifest" \
-              "s3://$R2_BUCKET/$OBJECT_PREFIX/manifests/$PACKAGE_VERSION/$manifest" \
-              --endpoint-url "$endpoint" \
-              --content-type text/yaml \
-              --cache-control 'no-cache'
+            for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
+              [ -f "$dir/$manifest" ] || continue
+              code=$(curl --silent --show-error --max-time 60 --output "$RUNNER_TEMP/live-$site-$manifest" \
+                --write-out '%{http_code}' "$base/$manifest")
+              case "$code" in
+                200)
+                  live=$(node scripts/rollback-release.cjs version --manifest "$RUNNER_TEMP/live-$site-$manifest" --name "$manifest")
+                  aws s3 cp "$RUNNER_TEMP/live-$site-$manifest" \
+                    "s3://$R2_BUCKET/$prefix/manifests/$live/$manifest" \
+                    --endpoint-url "$endpoint" \
+                    --content-type text/yaml \
+                    --cache-control 'no-cache'
+                  echo "已备份${label}线上的 $manifest（$live）"
+                  ;;
+                404) echo "${label}线上还没有 $manifest，这次不用备份" ;;
+                *) echo "::error::读取${label}线上 $manifest 失败（HTTP $code），没能备份，已停在覆盖清单之前"; exit 1 ;;
+              esac
+              aws s3 cp "$dir/$manifest" \
+                "s3://$R2_BUCKET/$prefix/manifests/$PACKAGE_VERSION/$manifest" \
+                --endpoint-url "$endpoint" \
+                --content-type text/yaml \
+                --cache-control 'no-cache'
+            done
           done
-          for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
-            [ -f "release-artifacts/$manifest" ] || continue
-            aws s3 cp "release-artifacts/$manifest" \
-              "s3://$R2_BUCKET/$OBJECT_PREFIX/$manifest" \
-              --endpoint-url "$endpoint" \
-              --content-type text/yaml \
-              --cache-control 'no-cache'
+          for site in $SITES; do
+            case "$site" in
+              xm) dir=release-artifacts; prefix=$OBJECT_PREFIX ;;
+              api) dir=release-artifacts-api; prefix=$API_OBJECT_PREFIX ;;
+            esac
+            for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
+              [ -f "$dir/$manifest" ] || continue
+              aws s3 cp "$dir/$manifest" \
+                "s3://$R2_BUCKET/$prefix/$manifest" \
+                --endpoint-url "$endpoint" \
+                --content-type text/yaml \
+                --cache-control 'no-cache'
+            done
           done
 
       - name: Re-verify the published Windows update feed end to end
@@ -1452,27 +1753,38 @@ jobs:
         # 这一步失败就意味着线上处于半发布状态，必须立刻按 RELEASING.md 第 8 节
         # 恢复旧的清单。
         if: ${{ needs.windows-build.result == 'success' }}
-        run: npm run update:verify-feed -- --platform=windows
+        run: npm run update:verify-feed -- --platform=windows --site=xm
+
+      - name: Re-verify the published history-site Windows update feed end to end
+        if: ${{ needs.windows-build.result == 'success' }}
+        run: npm run update:verify-feed -- --platform=windows --site=api
 
       - name: Re-verify the publisher signature on the live Windows manifest
-        # 线上那份必须就是签过名的那份：少了签名，新客户端会全部拒装这一版。
+        # 线上那份必须就是签过名的那份：少了签名，新客户端会全部拒装这一版。两个站都查。
         if: ${{ needs.windows-build.result == 'success' }}
         env:
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
+          API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
         run: |
           set -euo pipefail
           curl --fail --silent --show-error --max-time 60 --output "$RUNNER_TEMP/live-signed-latest.yml" "$PUBLIC_BASE/latest.yml"
           node scripts/update-manifest-signature.cjs verify --manifest "$RUNNER_TEMP/live-signed-latest.yml"
+          curl --fail --silent --show-error --max-time 60 --output "$RUNNER_TEMP/live-signed-api-latest.yml" "$API_PUBLIC_BASE/latest.yml"
+          node scripts/update-manifest-signature.cjs verify --manifest "$RUNNER_TEMP/live-signed-api-latest.yml"
 
       - name: Re-verify the published macOS update feed end to end
         if: ${{ needs.macos-build.result == 'success' }}
-        run: npm run update:verify-feed -- --platform=macos
+        run: npm run update:verify-feed -- --platform=macos --site=xm
+
+      - name: Re-verify the published history-site macOS update feed end to end
+        if: ${{ needs.macos-build.result == 'success' }}
+        run: npm run update:verify-feed -- --platform=macos --site=api
 
       - name: Re-verify the published Linux update feed end to end
         # 两个架构一起查：同一次发布、同一次回滚，只查一个的话另一个架构的客户拿到
         # 半发布的清单要等他们点更新才暴露。
         if: ${{ vars.XINGMANG_PUBLISH_LINUX == 'true' && needs.linux-build.result == 'success' }}
-        run: npm run update:verify-feed -- --platform=linux
+        run: npm run update:verify-feed -- --platform=linux --site=xm
 
       - name: Re-verify the publisher signature on the live Linux manifests
         # 和 Windows 那一步一样：线上少了签名，所有 Linux 客户端都会拒装这一版。
@@ -1726,6 +2038,20 @@ jobs:
           merge-multiple: true
           path: release-artifacts
 
+      # 历史站那套（0.2.26 起）：publish 照样传、照样逐字节复核过，出处证明也签。和 publish 一样排在
+      # 前三次下载后面。
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.windows-build.result == 'success' }}
+        with:
+          name: windows-release-api-${{ needs.windows-build.outputs.version }}
+          path: release-artifacts-api
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.macos-build.result == 'success' }}
+        with:
+          name: macos-release-api-${{ needs.macos-build.outputs.version }}
+          path: release-artifacts-api
+
       # 和 publish 上传、复核的是同一组文件（安装包和 Mac 的更新 zip）。清单和 blockmap 不签：清单在
       # publish 里加了发布者签名、和这里下到的不是同一份字节，blockmap 只是增量下载的索引。
       - name: List what gets a provenance attestation
@@ -1738,6 +2064,11 @@ jobs:
             exit 1
           fi
           sha256sum "${files[@]}"
+          api_files=(release-artifacts-api/*Setup.exe release-artifacts-api/*.dmg release-artifacts-api/*.zip)
+          if [ "${#api_files[@]}" -gt 0 ]; then
+            echo "== 历史站那套"
+            sha256sum "${api_files[@]}"
+          fi
 
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -1746,6 +2077,16 @@ jobs:
             release-artifacts/*.dmg
             release-artifacts/*.zip
             release-artifacts/*.deb
+
+      # 两套包的安装文件同名、字节不同，分开签两份证明：一份证明里两个同名的不同文件，查证明时说不清
+      # 哪个对哪个。只发 Linux 时没有历史站那套，这一步跳过。
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: ${{ needs.windows-build.result == 'success' || needs.macos-build.result == 'success' }}
+        with:
+          subject-path: |
+            release-artifacts-api/*Setup.exe
+            release-artifacts-api/*.dmg
+            release-artifacts-api/*.zip
 
   # 把这一版的对照表（source map）传给 Sentry（商业级差距报告 G06）。传上去以后，Sentry 后台里这一版的
   # 报错直接显示 electron/*.ts、src/renderer-v2/*.tsx 的行号，不再是压缩后的「第 1 行第 3 万多列」。

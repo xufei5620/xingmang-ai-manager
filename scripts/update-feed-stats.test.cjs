@@ -2,6 +2,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const test = require('node:test')
+const { spawnSync } = require('node:child_process')
 const YAML = require('yaml')
 const {
   StatsError,
@@ -911,6 +912,62 @@ test('the stats workflow only reads, on demand or once a day, with the read-only
   assert.equal(run.env.DAYS, "${{ github.event_name == 'schedule' && '1' || inputs.days }}")
   assert.match(run.run, /--days "\$DAYS"/)
   assert.match(run.run, /GITHUB_STEP_SUMMARY/)
+  // 0.2.26 起两个站各一个目录：按站各数一次，一个站红了另一个照数，两个站轮流查。
+  assert.deepEqual(job.strategy, { 'fail-fast': false, 'max-parallel': 1, matrix: { site: ['xm', 'api'] } })
+  assert.equal(run.env.SITE, '${{ matrix.site }}')
+  assert.match(run.run, /--site "\$SITE"/)
+})
+
+test('the history site is counted from its own directory and leaves the check-ins to the xm report', async () => {
+  const hour = (value) => `2026-10-08T${value}:00:00Z`
+  const apiRow = (file, clientIP, datetimeHour, count = 3) => ({ count, avg: { sampleInterval: 1 }, dimensions: { clientRequestPath: `/xingmang-manager-api/${file}`, clientIP, datetimeHour } })
+  const cloudflare = createCloudflare({
+    limits: statusCodeSettings,
+    groups: (filter) => {
+      if (filter.datetime_geq !== '2026-10-07T12:00:00Z') return []
+      if (filter.edgeResponseStatus_geq === 400) return [{ count: 2, avg: { sampleInterval: 1 }, dimensions: { clientRequestPath: '/xingmang-manager-api/latest.yml', edgeResponseStatus: 404 } }]
+      if (filter.clientRequestPath_like === '/xingmang-manager-api/latest%.yml') return [apiRow('latest.yml', '198.51.100.7', hour('09'))]
+      if (filter.clientRequestPath_like) return [apiRow('XingMang-AI-Manager-0.2.19-Setup.exe', '198.51.100.7', hour('09'))]
+      return [hourRow(windows18, '198.51.100.7', hour('08')), hourRow(windows19, '198.51.100.7', hour('10'))]
+    },
+    usage: () => { throw new Error('the history-site report must not count check-ins') },
+  })
+  const report = await collectUpdateFeedStats({ token: TOKEN, days: 1, now, fetchImpl: cloudflare.fetchImpl, site: 'api' })
+  const filters = cloudflare.calls.slice(2).map((call) => JSON.parse(call.init.body).variables.filter)
+  assert.ok(filters.some((filter) => filter.clientRequestPath === '/xingmang-manager-api/service-status.json'))
+  assert.ok(filters.some((filter) => filter.clientRequestPath_like === '/xingmang-manager-api/XingMang-AI-Manager-%'))
+  assert.ok(filters.some((filter) => filter.clientRequestPath_like === '/xingmang-manager-api/%' && filter.edgeResponseStatus_geq === 400))
+  // 星芒站的目录一个也不查，打卡也不查。
+  assert.ok(filters.every((filter) => !String(filter.clientRequestPath ?? filter.clientRequestPath_like).startsWith('/xingmang-manager/')))
+  assert.match(report, /^## 星芒各版本的占比（历史站那套包，更新目录 \/xingmang-manager-api\/）$/m)
+  // 历史站目录里的安装包、清单照样认得出来。
+  assert.match(report, /### 下过 0\.2\.19 安装包的电脑后来怎样/)
+  assert.match(report, /\| Windows 更新清单（latest\.yml） \| 40\.0% \| 404（100\.0%） \|/)
+  assert.match(report, /两套包的每天打卡都发到星芒站那个目录下面，历史站那套包的电脑也在星芒站那一份里数，这里不另数。/)
+  assert.doesNotMatch(report, /198\.51\.100/)
+
+  // 星芒站那一份照旧数打卡，写明是两套合在一起的。
+  const xm = createCloudflare({ limits: hourlySettings })
+  const xmReport = await collectUpdateFeedStats({ token: TOKEN, days: 1, now, fetchImpl: xm.fetchImpl, site: 'xm' })
+  assert.match(xmReport, /^## 星芒各版本的占比（星芒站那套包，更新目录 \/xingmang-manager\/）$/m)
+  assert.match(xmReport, /这一节的台数是星芒站、历史站两套包的电脑合在一起的/)
+  assert.ok(xm.calls.slice(2).some((call) => JSON.parse(call.init.body).variables.filter.clientRequestPath_like === USAGE_FILTER))
+  await assert.rejects(collectUpdateFeedStats({ token: TOKEN, days: 1, now, fetchImpl: xm.fetchImpl, site: 'both' }), /不认识的站：both/)
+})
+
+test('the command line takes the site next to the days and refuses anything else', () => {
+  function run(...args) {
+    return spawnSync(process.execPath, [path.join(__dirname, 'update-feed-stats.cjs'), ...args], { encoding: 'utf8', env: { PATH: process.env.PATH } })
+  }
+  // 参数认对了才轮到令牌：没给令牌就停在这里，一个请求都不发。
+  for (const args of [['--site', 'api', '--days', '3'], ['--days', '3', '--site', 'xm'], []]) {
+    const result = run(...args)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /::error::.*CLOUDFLARE_ANALYTICS_TOKEN/, args.join(' '))
+  }
+  assert.match(run('--site', 'both').stderr, /::error::不认识的站：both/)
+  assert.match(run('--site', 'api', '--site', 'xm').stderr, /::error::用法：/)
+  assert.match(run('--days').stderr, /::error::用法：/)
 })
 
 // The daily counts are the one place the report holds machine counts (yoyo, 2026-11-21: on the run page, unsealed).

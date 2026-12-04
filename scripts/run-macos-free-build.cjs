@@ -4,9 +4,9 @@ const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const {
-  normalizeUpdateBaseUrl,
   resolveEmptyReleaseOutputDirectory,
-  resolveUpdateUrlForVersion,
+  resolvePackageSite,
+  resolvePackageUpdateUrl,
 } = require('./update-release-utils.cjs')
 const { verifyFreeMacSigningIdentity } = require('./verify-macos-free-signing.cjs')
 const { verifyMacosFreeArtifacts } = require('./verify-macos-free-artifacts.cjs')
@@ -50,6 +50,10 @@ const BUILD_MODE_ENVIRONMENT_NAMES = new Set([
   // macOS 测试包只认一次性身份签名（electron-builder.config.cjs 的 testingBuildMode）；
   // 继承进来的这个标记会把正式发布的 Mac 包标成测试包，客户的崩溃报告就看不见了。
   'XINGMANG_TESTING_BUILD',
+  // 哪个站的包：先删掉，再照这次解析出的结果写回（resolveFreeMacBuildOptions），更新地址和出包核对
+  // 跟 electron-builder 看到的是同一个站。各个加载打包配置的测试也靠这张表清环境：历史站那套的
+  // 发布门禁带着 XINGMANG_PACKAGE_SITE=api 跑 npm test，不清的话那些用例看到的就是历史站的配置。
+  'XINGMANG_PACKAGE_SITE',
 ])
 
 function normalizeFingerprint(value, byteLength = 32) {
@@ -325,9 +329,8 @@ function resolveFreeMacBuildOptions(options = {}) {
       keychainPath: path.resolve(rawKeychainPath),
     }
   }
-  const expectedUpdateUrl = normalizeUpdateBaseUrl(
-    environment.XINGMANG_UPDATE_URL?.trim() || resolveUpdateUrlForVersion(packageVersion),
-  )
+  const packageSite = resolvePackageSite(environment)
+  const expectedUpdateUrl = resolvePackageUpdateUrl(environment, packageVersion)
   const outputRequest = options.outputDirectory ?? environment.XINGMANG_OUTPUT_DIR ?? `release-free-${packageVersion}`
   const outputDirectory = resolveEmptyReleaseOutputDirectory(projectRoot, packageVersion, outputRequest)
 
@@ -352,6 +355,8 @@ function resolveFreeMacBuildOptions(options = {}) {
     XINGMANG_MAC_FREE_RELEASE: '1',
     XINGMANG_OUTPUT_DIR: outputDirectory,
     XINGMANG_UPDATE_URL: expectedUpdateUrl,
+    // 星芒站那套不写，环境跟加这个开关以前一样。
+    ...(packageSite === 'api' ? { XINGMANG_PACKAGE_SITE: packageSite } : {}),
     CSC_IDENTITY_AUTO_DISCOVERY: 'false',
     // 排练跑在 pull_request 事件上，而 electron-builder 在 PR 上默认整段跳过 macOS
     // 签名，跳得还很安静：包照样出，只是没签。不打开这一条，排练就会"通过"一个

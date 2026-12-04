@@ -2,7 +2,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
+import { appReleaseDownloadUrl, appReleaseDownloadUrlFor } from './app-download-page'
 import { directCallPositions, enclosingFunction, innerFunction, mainWiringFiles, moduleFunction, parseWiringFile, readMainWiringSource, startupCallback } from './bootstrap/main-source.test-support'
+import { claudeDesktopOfflinePackagesUrl, claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'
 import { feishuDeveloperConsoleUrl } from './codex-remote-channel'
 import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
 import { ipcEventChannels } from './ipc-contract'
@@ -300,7 +302,7 @@ describe('main process quit cleanup', () => {
         "screen.removeListener('display-metrics-changed', onDisplaysChanged)",
       ],
       'update-install-prompt': ['unsubscribeUpdateInstallPrompt()', 'updateInstallPrompter.dispose()'],
-      'renderer-release': ['releasedWatch.stop()', 'rendererRelease.dispose()', 'detachRendererDelivery(deliverWhenRendererReady)'],
+      'renderer-release': ['detachAppearanceListener()', 'releasedWatch.stop()', 'rendererRelease.dispose()', 'detachRendererDelivery(deliverWhenRendererReady)'],
       'power-off-watch': ["powerMonitor.off('shutdown', onPowerOff)"],
       'unexpected-exit-flag': ['appWillQuit = true'],
       'unexpected-exit-handler': ["process.off('uncaughtException', onUnexpectedException)"],
@@ -572,10 +574,29 @@ describe('main process external links', () => {
     // 外链白名单是全等匹配（I12）：漏了这一条，错误框里的「下载离线安装包」点了只会报不允许打开（D64）。
     const { source } = mainSource()
     const entries = nonSiteAllowlistEntries(source)
-    expect(entries).toContain('claudeDesktopOfflinePackagesUrl')
+    // 历史站那套包换成历史站教程页的同一节：每套包只放行自己那一条，仍是全等匹配。
+    expect(entries).toContain('claudeDesktopOfflinePackagesUrlFor(packageSite)')
     // 「前往 Claude 官网」打开的 claude.com/download 经它收进来。
     expect(entries).toContain('...Object.values(externalClientOfficialDownloadUrls)')
-    expect(source.getText()).toContain("import { claudeDesktopOfflinePackagesUrl } from './claude-desktop-install-failure'")
+    expect(source.getText()).toContain("import { claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'")
+  })
+
+  it('lets each package site through only its own download page and offline packages page', () => {
+    const { source } = mainSource()
+    const entries = nonSiteAllowlistEntries(source)
+    expect(entries).toContain('appReleaseDownloadUrlFor(packageSite)')
+    expect(source.getText()).toContain("import { appReleaseDownloadUrlFor } from './app-download-page'")
+    // The site comes from the integrity-protected package.json marker only; a missing or unknown value means the 星芒站 package.
+    expect(source.getText()).toContain('const packageSite = resolvePackageSite(applicationPackage.xingmangPackageSite)')
+    expect(appReleaseDownloadUrlFor('xm')).toBe(appReleaseDownloadUrl)
+    expect(appReleaseDownloadUrlFor(undefined)).toBe(appReleaseDownloadUrl)
+    expect(appReleaseDownloadUrlFor('api')).toBe('https://docs-sub.solov.cc/guide/manager#download-installers')
+    expect(claudeDesktopOfflinePackagesUrlFor('xm')).toBe(claudeDesktopOfflinePackagesUrl)
+    expect(claudeDesktopOfflinePackagesUrlFor(undefined)).toBe(claudeDesktopOfflinePackagesUrl)
+    expect(claudeDesktopOfflinePackagesUrlFor('api')).toBe('https://docs-sub.solov.cc/guide/manager#offline-packages')
+    // A 星芒站 package must not let the history site's page through, and the other way round.
+    expect(isAllowedExternalUrl(appReleaseDownloadUrlFor('api'), [appReleaseDownloadUrlFor('xm'), claudeDesktopOfflinePackagesUrlFor('xm')])).toBe(false)
+    expect(isAllowedExternalUrl(appReleaseDownloadUrlFor('xm'), [appReleaseDownloadUrlFor('api'), claudeDesktopOfflinePackagesUrlFor('api')])).toBe(false)
   })
 
   // YF-4：yoyo 2026-11-11 亲手打字「飞书网址加」，白名单只多这一个网址；飞书别的页面、带参数的照样拦下。
@@ -728,13 +749,14 @@ describe('main process startup order', () => {
   })
 
   it('picks the update feed before it builds the updater, and reads service status once the updater exists', () => {
-    // 包里那份还是直连那份更新目录开机就定（签名校验也在这时装上）；更新服务要等版本记录读好才建，
+    // 包里那份还是直连那份更新目录开机就定（签名校验也在这时装上），过桥那份（只存了历史账号时读的历史站目录）
+    // 开机只认包里写的是不是标准目录，每次检查前才看账号库；更新服务要等版本记录读好才建，
     // 服务状态文件读到的结果要交给它，所以监视器建在它后面。记在本地的远程开关在第一次读之前就摆上（D83），
     // 开机头几秒点的那一下也照它拦。
     const { source } = parseWiringFile(path.join(__dirname, 'bootstrap', 'updates.ts'))
     const feed = moduleFunction(source, 'createUpdateFeed')
     const orders: Array<[ts.FunctionDeclaration, string[]]> = [
-      [feed, ['installStrictUpdateCodeSignatureVerifier', 'locateDirectUpdateFeed', 'useUpdateFeedLine']],
+      [feed, ['installStrictUpdateCodeSignatureVerifier', 'locateDirectUpdateFeed', 'locateHistorySiteBridgeFeed', 'createUpdateFeedRouter', 'feedRouter.use']],
       [innerFunction(feed, 'createUpdater'), ['createUpdateRequestGuard', 'createUpdaterService', 'updaterService.restoreServiceSwitches', 'createServiceStatusMonitor', 'serviceStatusMonitor?.start']],
     ]
     for (const [owner, order] of orders) {
@@ -743,6 +765,23 @@ describe('main process startup order', () => {
       const started = calls.map(({ callee, positions }) => ({ callee, at: positions[0] }))
       expect([...started].sort((a, b) => a.at - b.at).map(({ callee }) => callee)).toEqual(order)
     }
+  })
+
+  it('switches update feeds without touching the updater channel, and shows the bridge only which site each stored account is on', () => {
+    // electron-updater 的 channel setter 会顺手把 allowDowngrade 打开；换地址一律走 setFeedURL（update-feed-route.ts 的 setFeed）。
+    const sourceText = readMainWiringSource()
+    expect(sourceText).not.toMatch(/autoUpdater\.channel\s*=/)
+    expect(sourceText).not.toMatch(/autoUpdater\.allowDowngrade\s*=/)
+    // 过桥只要「存着的账号各是哪个站的」：交给更新的是站点，不是账号记录（I3）。
+    const { source } = mainSource()
+    const wiring: string[] = []
+    function visit(node: ts.Node): void {
+      if (ts.isPropertyAssignment(node) && node.name.getText(source) === 'storedAccountRealms') wiring.push(node.initializer.getText(source))
+      ts.forEachChild(node, visit)
+    }
+    visit(source)
+    expect(wiring).toEqual(['async () => storedAccounts ? (await storedAccounts.list()).map((account) => account.realmId) : null'])
+    expect(source.getText()).toMatch(/\n {4}storedAccounts = vault\n/)
   })
 
   it('wires acceleration in the order each piece reads the one before it', () => {

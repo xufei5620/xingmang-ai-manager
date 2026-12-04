@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { Shell } from './Shell'
+import { Shell, commandShortcutHint } from './Shell'
 
 function render(updatableCount?: number): string {
   return renderToStaticMarkup(createElement(Shell, {
@@ -331,5 +331,18 @@ describe('renderer-v2 sidebar pages per computer', () => {
   it('shows the interface tour only on the home page', () => {
     expect(renderShell({ tourOpen: true })).toContain('data-testid="shell-guide-tip"')
     for (const activePage of ['chat', 'account', 'settings'] as const) expect(renderShell({ tourOpen: true, activePage })).not.toContain('data-testid="shell-guide-tip"')
+  })
+})
+
+describe('command palette shortcut hints', () => {
+  it('shows the same Ctrl/Cmd number the app shortcut launches, per platform', () => {
+    const open = (tool: string) => ({ key: `tool:openTool:${tool}`, group: 'tool' as const, label: tool, page: 'home' as const, action: 'openTool' as const, tool })
+    expect(commandShortcutHint(open('claude'), 'win')).toBe('Ctrl+1')
+    expect(commandShortcutHint(open('codexDesktop'), 'win')).toBe('Ctrl+3')
+    expect(commandShortcutHint(open('grok'), 'mac')).toBe('⌘4')
+    // Linux has no Codex desktop, so Grok moves up to 3.
+    expect(commandShortcutHint(open('grok'), 'linux')).toBe('Ctrl+3')
+    expect(commandShortcutHint(open('gemini'), 'win')).toBeUndefined()
+    expect(commandShortcutHint(open('opencode'), 'win')).toBeUndefined()
   })
 })

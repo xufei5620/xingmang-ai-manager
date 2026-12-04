@@ -40,6 +40,7 @@ import {
 import { feedbackTabs, type FeedbackTabValue } from '../../registry/business'
 import { useBackgroundWork } from '../../background-work'
 import { feedbackMessageTypes, isFeedbackMessageType, type FeedbackMessageType } from '../../../../electron/feedback-message'
+import { subscribeFeedbackDraftIntent, takeFeedbackDraftIntent } from '../app/feedback-draft-intent'
 import { SupportIdentity } from '../app/SupportIdentity'
 import {
   anyRuntimeLogValue,
@@ -147,6 +148,22 @@ export function FeedbackPage({
     setOnlyCurrentBoot(false)
     setSource(feedbackRequest.installLog ? installRuntimeLogArea : anyRuntimeLogValue)
   }, [feedbackRequest])
+  useEffect(() => {
+    const consumeDraft = () => {
+      const draft = takeFeedbackDraftIntent()
+      if (!draft) return
+      setTab('form')
+      setType('bug')
+      setDescriptionError('')
+      setDescription((current) => {
+        if (!current.trim()) return draft
+        if (current.includes(draft)) return current
+        return `${current.trimEnd()}\n\n${draft}`
+      })
+    }
+    consumeDraft()
+    return subscribeFeedbackDraftIntent(consumeDraft)
+  }, [active])
   // 「再显示 100 条」点到第几页；换了筛选条件就从头的 100 条重新开始，改回原来的条件也不接着上次的页数。
   const filterKey = JSON.stringify([level, source, query, onlyCurrentBoot])
   const [shown, setShown] = useState({ key: filterKey, count: runtimeLogPage })
@@ -248,11 +265,12 @@ export function FeedbackPage({
         <div className="v2-fb-attach">
           <div className="v2-fb-attach-text">
             <strong id="feedback-attach-label">附带反馈报告</strong>
-            <p>已自动隐去密钥和个人路径<button type="button" className="v2-fb-link" onClick={preview} data-testid="feedback-attach-preview">预览反馈报告</button></p>
+            <p>已自动隐去密钥和个人路径<button type="button" className="v2-fb-link" onClick={preview} disabled={operation.busy === 'preview'} data-testid="feedback-preview">预览反馈报告</button></p>
           </div>
           <Switch checked={attachReport} onChange={setAttachReport} aria-label="附带反馈报告" testId="feedback-attach" />
         </div>
         <div className="v2-fb-submit">
+          <span className="v2-fb-submit-hint">点击后将复制内容并打开客服页，粘贴发送即可。</span>
           <Button
             variant="primary"
             icon={Copy}
@@ -278,15 +296,6 @@ export function FeedbackPage({
               </div>
             </div>
             <SupportIdentity line={support.identity} lastFailure={support.lastFailure} onCopy={support.copyIdentity} testIdPrefix="feedback-support" />
-            <button
-              type="button"
-              className="v2-fb-link"
-              onClick={preview}
-              disabled={operation.busy === 'preview'}
-              data-testid="feedback-preview"
-            >
-              预览反馈报告
-            </button>
           </section>
         )}
         <section className="v2-acct-well v2-fb-try" data-testid="feedback-try">

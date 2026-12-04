@@ -10,15 +10,17 @@ import { createCliModelHintsStore } from '../cli-model-hints-store'
 import { runWithTrustedWindowsProcessEnvironment, trustedCommandEnvironment } from '../command-runner'
 import { readDiskSpace, tightestDiskSpace, updateDownloadProbeTargets } from '../disk-space'
 import type { InstalledRelease } from '../installed-release'
+import { resolvePackageSite } from '../package-site'
 import { platformCapabilitiesFor } from '../platform-capabilities'
 import { openWithSystemInstaller, readLinuxPackageType, resolveLinuxInstallMethod, resolveSystemPackageOpener, systemInstallerEnvironment, systemInstallerFailureMessage, type SystemInstallerError } from '../linux-deb-update'
+import type { AccountRealmId } from '../realm-account'
 import type { ReleaseGuardStore } from '../release-guard-store'
 import type { RelayEndpointId } from '../relay-sites'
 import type { RuntimeLogStore } from '../runtime-log'
 import { createServiceStatusMonitor, locateServiceStatusUrl, pickServiceSwitches, readServiceStatus, resolveHiddenPaymentMethodsFor, resolveReleasePlatforms } from '../service-status'
 import { createServiceSwitchesStore } from '../service-switches-store'
 import type { SystemService } from '../system-service'
-import { classifyDirectFeedDownloadFailure, classifyDirectFeedFailure, locateDirectUpdateFeed, packagedUpdateFeed, updateFeedLineFor } from '../update-feed-route'
+import { classifyDirectFeedDownloadFailure, classifyDirectFeedFailure, createUpdateFeedRouter, locateDirectUpdateFeed, locateHistorySiteBridgeFeed, updateFeedLineFor } from '../update-feed-route'
 import { verifyUpdatePackageDigest } from '../update-package-digest'
 import { shouldVerifyUpdateSignature, verifyUpdateEntrySignature } from '../update-package-signature'
 import { createUpdateRequestGuard } from '../update-request-guard'
@@ -31,7 +33,7 @@ import { createWindowsUpdateHandoff, createWindowsUpdateHandoffRecordStore, read
 import type { NetworkRoutes } from './network-routes'
 
 export interface UpdateFeedOptions {
-  applicationPackage: { xingmangLocalBuild?: unknown }
+  applicationPackage: { xingmangLocalBuild?: unknown; xingmangPackageSite?: unknown }
   routes: Pick<NetworkRoutes, 'relayRouteController' | 'readRouteStatus' | 'latestRouteStatus'>
   runtimeLog: RuntimeLogStore
 }
@@ -50,6 +52,11 @@ export interface UpdaterWiringOptions {
   updateQuitHandoff: () => { prepare(): Promise<void> | undefined; abort(): void } | null
   /** 换线路时工具配置怎么改跟着服务状态文件走（R6），记在 main.ts 交给系统服务的那个开关上。 */
   setToolRouteRewriteMode: (mode: 'targeted' | 'merge') => void
+  /**
+   * 电脑上存着的账号各是哪个站的（星芒站那套包的「过桥」要看）。账号库比更新服务建得晚，还没建好、读不出来时给 null。
+   * 只交站点，不交账号本身（I3）。
+   */
+  storedAccountRealms: () => Promise<readonly AccountRealmId[] | null>
 }
 
 // Windows 正式版的更新安装交接（S01）：脚本在安装目录的 resources 里（只有管理员能改），PowerShell 和
@@ -110,14 +117,14 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
     isPackaged: app.isPackaged,
     localBuild,
   })
-  let updateFeedLine: RelayEndpointId = 'primary'
-  // setFeedURL only changes transport. Keep configOnDisk intact: electron-updater
-  // still reads publisherName and updaterCacheDirName there when verifying/installing.
-  function useUpdateFeedLine(line: RelayEndpointId): void {
-    if (!directUpdateFeed || line === updateFeedLine) return
-    autoUpdater.setFeedURL((line === 'direct' ? directUpdateFeed : packagedUpdateFeed()).feed)
-    updateFeedLine = line
-  }
+  // 星芒站那套包的「过桥」（update-feed-route.ts 的 resolveHistorySiteBridgeFeed）：电脑上只存了历史账号时改读历史站目录。
+  // 只有星芒站那套的标准 Windows、Mac 正式包有它；每次检查前看一眼账号库再选（feedRoute.prepare）。
+  const historySiteFeed = locateHistorySiteBridgeFeed(updateConfigPath, {
+    packageSite: resolvePackageSite(applicationPackage.xingmangPackageSite),
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    localBuild,
+  })
   // 应用线路在洛杉矶、可状态文件说那个域名这会儿指向香港：更新改用包里那份（C15，updateFeedLineFor）。
   // 状态文件只在这里顺手刷新（10 分钟缓存），读到的下一次检查才用上；读不到照旧。
   function currentUpdateFeedLine(): RelayEndpointId {
@@ -125,12 +132,25 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
     if (directUpdateFeed && line === 'direct') void readRouteStatus({ fresh: false }).catch(() => null)
     return updateFeedLineFor(line, latestRouteStatus()?.status ?? null)
   }
-  useUpdateFeedLine(currentUpdateFeedLine())
+  const feedRouter = createUpdateFeedRouter({
+    direct: directUpdateFeed,
+    historySite: historySiteFeed,
+    // setFeedURL only changes transport. Keep configOnDisk intact: electron-updater
+    // still reads publisherName and updaterCacheDirName there when verifying/installing.
+    // Never set autoUpdater.channel here: its setter also turns allowDowngrade on.
+    setFeed: (feed) => autoUpdater.setFeedURL(feed),
+    line: currentUpdateFeedLine,
+    noteHistorySite: (event, reason) => {
+      if (event === 'entered') runtimeLog.log('info', 'updater', 'feed.history-site', '这台电脑只存了历史账号，更新改读历史站的更新目录')
+      else runtimeLog.log('info', 'updater', 'feed.history-site-fallback', '历史站的更新目录这次没走通，改读星芒站的更新目录', { reason })
+    },
+  })
+  feedRouter.use(currentUpdateFeedLine())
   // 更新服务建在版本记录、待装记录读好之后（下载完成那一刻就要用它们），比上面晚，由 main.ts 在原来的位置建。
   function createUpdater(wiring: UpdaterWiringOptions) {
     const {
       managerDataDirectory, systemService, chromiumSessionFetch, installedRelease, unsignedChannel, pendingUpdateAtLaunch,
-      releaseGuardStore, releaseGuardAtLaunch, updateQuitHandoff, setToolRouteRewriteMode,
+      releaseGuardStore, releaseGuardAtLaunch, updateQuitHandoff, setToolRouteRewriteMode, storedAccountRealms,
     } = wiring
     let previousAutoInstallFailureReported = false
     const windowsHandoffRecords = process.platform === 'win32' && app.isPackaged
@@ -301,28 +321,31 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
       reportBackgroundError: (error) => runtimeLog.exception('updater', 'download.background.failed', error),
       retryWithoutProxy: updateSessionDirectRetry.retryWithoutProxy,
       restoreProxy: updateSessionDirectRetry.restoreProxy,
-      feedRoute: directUpdateFeed
+      feedRoute: directUpdateFeed || historySiteFeed
         ? {
-            prepare: () => useUpdateFeedLine(currentUpdateFeedLine()),
+            // 先定星芒站目录这会儿的线路，再看要不要过桥。账号库读不出、超时（resolveUpdateFeedChoice 限时）都照旧读星芒站目录。
+            prepare: () => feedRouter.prepare(storedAccountRealms),
             // 「自动」时直连那份没查通：换回包里那份当场再查一次。连不上一类的报给线路那边再查直连；
-            // 白名单 404 只是那一个文件的事，下次检查照样先走直连。
+            // 白名单 404 只是那一个文件的事，下次检查照样先走直连。过桥那份没查通退回星芒站目录，不报给线路那边。
             fallBack: (error) => {
-              if (updateFeedLine !== 'direct' || !relayRouteController.route('solov').automatic) return false
+              if (feedRouter.current() === 'history-site') return feedRouter.leaveHistorySiteAfterCheck(error)
+              if (feedRouter.current() !== 'direct' || !relayRouteController.route('solov').automatic) return false
               const failure = classifyDirectFeedFailure(error)
               if (!failure) return false
               if (failure.lineFailure) relayRouteController.reportFailure('solov', 'direct', failure.reason)
-              useUpdateFeedLine('primary')
+              feedRouter.use('primary')
               runtimeLog.log('info', 'updater', 'feed.fallback', '更新检查在线路2上没走通，改走线路1再查一次', { reason: failure.reason })
               return true
             },
             // 安装包同理（D84）：「自动」时在直连那份上下不动、半路断了，换回包里那份再查一次、再下一次。手动选了
             // 线路2 的不换，选它的人可能就是不想走线路1。只换这一次：下次检查照样按这会儿的线路选。
             fallBackDownload: (error, stalled) => {
-              if (updateFeedLine !== 'direct' || !relayRouteController.route('solov').automatic) return false
+              if (feedRouter.current() === 'history-site') return feedRouter.leaveHistorySiteAfterDownload(error, stalled)
+              if (feedRouter.current() !== 'direct' || !relayRouteController.route('solov').automatic) return false
               const failure = classifyDirectFeedDownloadFailure(error, stalled)
               if (!failure) return false
               if (failure.lineFailure) relayRouteController.reportFailure('solov', 'direct', failure.reason)
-              useUpdateFeedLine('primary')
+              feedRouter.use('primary')
               runtimeLog.log('info', 'updater', 'feed.download-fallback', '更新包在线路2上没下成，改走线路1再下一次', { reason: failure.reason })
               return true
             },
@@ -347,14 +370,16 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
     if (serviceSwitchesAtLaunch) updaterService.restoreServiceSwitches(serviceSwitchesAtLaunch)
     const serviceStatusMonitor = serviceStatusUrl
       ? createServiceStatusMonitor({
-        // 状态文件和更新目录在一起：更新走直连那份时，状态文件也读直连上的那份。
+        // 状态文件和更新目录在一起：更新走直连那份时，状态文件也读直连上的那份；过桥时读历史站目录那份，那边还没有
+        // 就连清单一起退回星芒站目录（feedRouter.readServiceStatus）。
         // 系统代理指着已经关掉的代理软件时也照检查更新那样改直连再读一次：强制更新、撤回名单、远程开关都在这份文件里。
-        read: () => readServiceStatus({
-          url: directUpdateFeed && updateFeedLine === 'direct' ? directUpdateFeed.serviceStatusUrl : serviceStatusUrl,
+        read: () => feedRouter.readServiceStatus((url, notFound) => readServiceStatus({
+          url,
           fetch: chromiumSessionFetch(autoUpdater.netSession),
           retryWithoutProxy: updateSessionDirectRetry.retryWithoutProxy,
           restoreProxy: updateSessionDirectRetry.restoreProxy,
-        }),
+          notFound,
+        }), serviceStatusUrl),
         onChange: (status) => {
           updaterService.setServiceStatus(status)
           const toolRouteRewriteMode = status?.toolRouteRewrite === 'merge' ? 'merge' : 'targeted'
@@ -425,7 +450,9 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
       ...(updateInstallMethod ? { installMethod: updateInstallMethod } : {}),
       signatureVerification: unsignedChannel ? 'none' : 'strict',
       requestGuard: updateRequests !== null,
-      updateFeedRoute: directUpdateFeed ? updateFeedLine : 'packaged',
+      updateFeedRoute: directUpdateFeed ? feedRouter.current() : 'packaged',
+      // 星芒站那套的标准正式包才有：只存了历史账号时改读历史站目录（过桥）。
+      ...(historySiteFeed ? { historySiteBridge: true } : {}),
       // 开机时有没有上次记下的撤回名单和分批放量：状态文件读不到时，客服靠这一项看出还拦着没有。
       storedReleaseGuard: releaseGuardAtLaunch !== null,
       // 同上，远程关功能、已知问题提示、充值方式开关有没有上次记下的那份（D83）。

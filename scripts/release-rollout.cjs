@@ -180,6 +180,12 @@ function describeResign(current, pinnedKeys) {
   return `线上状态文件的撤回名单、分批放量、最低版本${reason}，0.2.25 起的客户端不认它们。这次照原样重写一份、签上再传，内容不变。`
 }
 
+function siteLabel(site) {
+  if (site === 'xm') return '星芒站'
+  if (site === 'api') return '历史站'
+  throw new RolloutInputError(`不认识的站：${site}（只认 xm 或 api）`)
+}
+
 function parseArguments(argv) {
   const [command, ...rest] = argv
   const options = {}
@@ -202,11 +208,18 @@ function main(argv) {
   }
   if (command === 'plan') {
     if (!options.version || !options.artifacts || !options.current || !options.output) {
-      throw new RolloutInputError('用法：release-rollout.cjs plan --version <版本> --rollout <比例> --artifacts <产物目录> --live <线上清单目录> --current <状态文件> --output <新状态文件> [--summary <file>]')
+      throw new RolloutInputError('用法：release-rollout.cjs plan --version <版本> --rollout <比例> --artifacts <产物目录> --live <线上清单目录> --current <状态文件> --output <新状态文件> [--summary <file>] [--site xm|api] [--seed <星芒站线上那份>]')
     }
+    // 0.2.26 起两个站各有一份状态文件，按站各算一遍（--site xm|api），说的话和作业摘要里带上是哪个站。
+    const label = options.site === undefined ? null : siteLabel(options.site)
+    if (options.seed !== undefined && options.site !== 'api') throw new RolloutInputError('--seed 只给历史站（--site api）用：它线上还没有状态文件时照星芒站线上那份抄')
     // 工作流只在线上返回 404 时删掉这个文件；文件在就必须读得懂，读不懂就停在换清单之前。
     const currentText = fs.existsSync(options.current) ? fs.readFileSync(options.current, 'utf8') : null
-    const current = parseCurrentStatus(currentText)
+    // 历史站目录里还没有状态文件时（第一次两站一起发），照星芒站线上那份整份抄过来再写放量：过桥的星芒包（#2272）
+    // 读历史站目录时，维护提示、远程开关、分组对照、型号表全按这一份，只写了放量的半份会把它们都丢掉。
+    // 星芒站那份也没有（--seed 指的文件不在）才从空白开始。抄过来的这份不管放量改不改都要写。
+    const seedText = currentText === null && options.seed !== undefined && fs.existsSync(options.seed) ? fs.readFileSync(options.seed, 'utf8') : null
+    const current = parseCurrentStatus(currentText ?? seedText)
     const plan = planReleaseRollout({
       version: options.version,
       percent: parseRolloutChoice(options.rollout),
@@ -215,10 +228,12 @@ function main(argv) {
       live: readLiveVersions(options.live),
     })
     const resign = currentText !== null && plan.input === null ? describeResign(current, readPinnedPublicKeys()) : null
-    const message = resign ? `${plan.message}\n\n${resign}` : plan.message
-    console.log(message)
-    if (options.summary) fs.appendFileSync(options.summary, `### 分批放量\n\n${message}\n`)
-    if (plan.input === null && !resign) return
+    const seeded = seedText === null ? null : '线上还没有状态文件，照星芒站线上那份整份抄过来（维护提示、远程开关、分组对照、型号表、撤回名单、最低版本都跟它一样），再在上面写分批放量。'
+    const message = [seeded, plan.message, resign].filter(Boolean).join('\n\n')
+    const heading = label === null ? '### 分批放量' : `### 分批放量（${label}那套包）`
+    console.log(label === null ? message : `${label}：${message}`)
+    if (options.summary) fs.appendFileSync(options.summary, `${heading}\n\n${message}\n`)
+    if (plan.input === null && !resign && !seeded) return
     const next = applyStatusChanges(current, plan.input === null ? {} : { rollout: plan.input })
     fs.writeFileSync(options.output, `${JSON.stringify(next, null, 2)}\n`)
     for (const line of describeStatus(next)) console.log(line)

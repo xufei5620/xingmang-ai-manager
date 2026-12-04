@@ -52,13 +52,16 @@ import { paymentMethodLabel } from './payment-method-label'
 import { creditedMoney, describeTopupTier, isQuotableAmount, payableSymbol, sameTopupInfo, useTopupQuotes } from './topup-tier'
 import {
   balancePurchaseLine,
+  balancePurchaseShortfallUsd,
   billingPreferenceNote,
   buildSubscriptionPaymentInput,
   followPurchasePlan,
   invoicePortalOpenedText,
   invoicePortalOpenFailed,
+  nextTopupBonusIncentive,
   orderPaidText,
   ordersSearchEmpty,
+  shortfallTopupAmount,
   orderStateFor,
   orderTail,
   orderTitle,
@@ -157,7 +160,7 @@ function channelChoice(method: PaymentMethod): PayChoice {
   return {
     value: method.type,
     label: paymentMethodLabel(method),
-    description: '支付金额以渠道页面为准',
+    description: method.provider === 'epay' ? '人民币支付，实付以渠道页面为准' : '支付金额以渠道页面为准',
     leading: <PaymentMethodIcon method={method} />,
   }
 }
@@ -282,8 +285,9 @@ export function AccountRecharge({
     quoteRequest.invalidate()
     setQuote(null)
   }
-  const [purchase, setPurchase] = useState<Plan | null>(null)
+  const [purchase, setPurchase] = useState<(Plan & { renewing?: boolean }) | null>(null)
   const [purchaseMethod, setPurchaseMethod] = useState('balance')
+  const rechargeCardRef = useRef<HTMLDivElement>(null)
   // 框开着时后台改了这个套餐（价格、内容）或者下架了：框顶那条说清楚；下架了付款按钮灰着（N3）。
   const [purchaseNotice, setPurchaseNotice] = useState<{ title: string; body: string; gone: boolean } | null>(null)
   const [redeemOpen, setRedeemOpen] = useState(false)
@@ -386,7 +390,7 @@ export function AccountRecharge({
     info.data?.minTopup ?? 1,
     paymentMethod?.minTopup ?? 0,
   )
-  const presetAmounts = info.data?.amountOptions ?? [10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
+  const presetAmounts = info.data?.amountOptions ?? [10, 20, 50, 100, 200, 500, 1000, 2000]
   const amountText = custom !== '' ? custom : String(presetValue)
   const amountValue = isQuotableAmount(Number(amountText), topupMinimum) ? Number(amountText) : null
   // 框里填的不对，或者没填而默认那档低于这个渠道的最低额（渠道是自动选上的，没走下面换渠道时的重置），
@@ -416,6 +420,10 @@ export function AccountRecharge({
   const chosenTier = amountValue === null || !info.data ? null : tierView(amountValue)
   const chosenCredited = amountValue === null ? null : topupCreditedUsd(amountValue, multiplier)
   const chosenGift = amountValue === null || !info.data ? null : topupGift(amountValue, info.data)
+  const bonusNext = amountValue !== null && info.data ? nextTopupBonusIncentive(amountValue, info.data) : null
+  const customConversionHint = !amountBad && custom !== '' && amountValue !== null
+    ? (multiplier !== undefined && chosenCredited !== null ? `预计到账 ${creditedMoney(chosenCredited)}` : chosenTier?.paid ? `预计实付 ${chosenTier.paid}` : undefined)
+    : undefined
   const balanceUsd = balance ? balance.displayAmount : null
   const afterUsd = balanceUsd !== null && chosenCredited !== null ? Math.round((balanceUsd + chosenCredited) * 100) / 100 : null
   const runway = afterUsd === null ? null : buildBalanceRunway({
@@ -545,13 +553,26 @@ export function AccountRecharge({
   function dialogFailure(name: string) {
     return operation.failed === name ? { error: operation.error, detail: operation.detail } : {}
   }
-  function openPurchase(plan: Plan) {
+  function openPurchase(plan: Plan, renewing = false) {
     const channels = subscriptionPaymentMethods(plan, methods, info.data ?? undefined)
     const short = balancePurchaseLine(balanceUsd, plan).short
     operation.clear()
     setPurchaseNotice(null)
-    setPurchase(plan)
+    setPurchase({ ...plan, renewing })
     setPurchaseMethod(purchaseMethodFor(plan, channels, short))
+  }
+  const purchaseShortfall = purchase ? balancePurchaseShortfallUsd(balanceUsd, purchase) : null
+  function topupForShortfall(shortfall: number) {
+    const target = shortfallTopupAmount(shortfall, topupMinimum, multiplier)
+    setPurchase(null)
+    if (presetAmounts.includes(target)) {
+      setPresetValue(target)
+      setCustom('')
+    } else {
+      setCustom(String(target))
+    }
+    dropQuote()
+    rechargeCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
   }
   function openRedeem() {
     setCodeError('')
@@ -670,7 +691,7 @@ export function AccountRecharge({
           }
         />
       )}
-      <div className="v2-recharge-grid">
+      <div className="v2-recharge-grid" ref={rechargeCardRef}>
         <Card
           title="充值到账号余额"
           meta={balance ? `当前余额 ${dollars(balance.displayAmount)}` : undefined}
@@ -739,13 +760,14 @@ export function AccountRecharge({
                   })}
                 </div>
                 <Input
-                  label="自定义金额"
+                  label={multiplier !== undefined ? '自定义金额（人民币）' : '自定义金额（美元）'}
                   type="number"
                   min={topupMinimum}
                   step="1"
                   inputMode="numeric"
                   placeholder={`最低 ${topupMinimum}，请输入整数`}
                   value={custom !== '' ? custom : presetAmounts.includes(presetValue) ? '' : String(presetValue)}
+                  hint={customConversionHint}
                   error={amountBad ? topupAmountError(topupMinimum) : undefined}
                   onChange={(event) => {
                     setCustom(event.target.value)
@@ -844,6 +866,24 @@ export function AccountRecharge({
                 <Row label="按近期用量"><span>{rechargeRunwayText(runway.days)}</span></Row>
               )}
             </div>
+            {bonusNext && (
+              <div className="v2-recharge-incentive" data-testid="account-recharge-incentive">
+                <span>{`再充 $${bonusNext.gap} 可享多送 ${bonusNext.percent}%`}</span>
+                <button
+                  type="button"
+                  className="v2-fb-link"
+                  onClick={() => {
+                    if (presetAmounts.includes(bonusNext.targetAmount)) {
+                      setPresetValue(bonusNext.targetAmount)
+                      setCustom('')
+                    } else setCustom(String(bonusNext.targetAmount))
+                    dropQuote()
+                  }}
+                >
+                  切到此档
+                </button>
+              </div>
+            )}
             <Button
               variant="primary"
               icon={CreditCard}
@@ -923,8 +963,8 @@ export function AccountRecharge({
                   <div className="v2-recharge-plan-foot">
                     <span className="v2-acct-muted">{own ? planUsageText(own, balance?.quotaPerUnit) : ''}</span>
                     {canBuy(plan) && (
-                      <Button icon={CreditCard} size="sm" disabled={Boolean(payment)} onClick={() => openPurchase(plan)}>
-                        购买
+                      <Button icon={CreditCard} size="sm" disabled={Boolean(payment)} onClick={() => openPurchase(plan, Boolean(own))}>
+                        {own ? '续费' : '购买'}
                       </Button>
                     )}
                   </div>
@@ -1026,7 +1066,7 @@ export function AccountRecharge({
       </Dialog>
       <Dialog
         open={Boolean(purchase)}
-        title={`购买${purchase?.title ?? '订阅'}`}
+        title={`${purchase?.renewing ? '续费' : '购买'}${purchase?.title ?? '订阅'}`}
         onClose={() => setPurchase(null)}
         busy={operation.busy === 'subscribe'}
         footer={
@@ -1055,6 +1095,14 @@ export function AccountRecharge({
         )}
         <div className="v2-recharge-label">支付方式</div>
         <PayChoices name="account-subscription-payment" choices={purchaseChoices} value={purchaseMethod} onChange={setPurchaseMethod} stacked />
+        {purchaseLine?.short && purchaseShortfall !== null && !noMethods && Boolean(info.data) && (
+          <div className="v2-recharge-shortfall">
+            <span>当前余额不足，可先充值至少 ${purchaseShortfall} 后再用余额支付</span>
+            <Button size="sm" onClick={() => topupForShortfall(purchaseShortfall)} testId="account-subscription-topup-shortfall">
+              去充值差额
+            </Button>
+          </div>
+        )}
         <ResultNotice {...dialogFailure('subscribe')} />
       </Dialog>
     </>
