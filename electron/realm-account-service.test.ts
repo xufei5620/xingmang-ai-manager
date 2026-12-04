@@ -1510,23 +1510,26 @@ describe('realm account service in a package that takes one account kind', () =>
       expect(result.siteId).toBe(accountSite)
     })
 
-    it(`keeps a stored ${otherSite} account untouched and says so instead of restoring it in the ${accountSite} package`, async () => {
+    it(`keeps a stored ${otherSite} account untouched and stays signed out instead of restoring it in the ${accountSite} package`, async () => {
       const f = fixture()
       await f.vault.activate(saved(otherSite, '42'))
       const before = f.content()
       const restarted = createRealmAccountService({ ...f.options, accountSite })
       expect(await restarted.restoreActive()).toBe(false)
       // No request at all: a refresh would rotate the stored credential, and the record must stay
-      // exactly as it was for the bridge to recognise it and for the other package to pick it up.
+      // exactly as it was for the other package to pick it up.
       expect(f.clients.filter((item) => item.restore.mock.calls.length > 0)).toEqual([])
       expect(f.content()).toBe(before)
       expect((await f.vault.active())?.userId).toBe('42')
       expect(restarted.stalledAccount()).toBeNull()
-      expect(restarted.client.getSessionState()).toMatchObject({ authenticated: false, otherPackage: { siteId: otherSite } })
+      // Nothing in the session names the stored account or its kind: the screen is the ordinary welcome page.
+      const state = restarted.client.getSessionState()
+      expect(state).toMatchObject({ authenticated: false, account: null, siteId: accountSite })
+      expect(state).not.toHaveProperty('restoring')
       expect(await restarted.listSavedAccounts()).toEqual([])
     })
 
-    it(`clears the notice once the ${accountSite} package signs in an account it takes, and keeps the other record`, async () => {
+    it(`signs in an account the ${accountSite} package takes next to a stored ${otherSite} one, and keeps the other record`, async () => {
       const f = fixture()
       await f.vault.activate(saved(otherSite, '42'))
       const restarted = createRealmAccountService({ ...f.options, accountSite })
@@ -1534,7 +1537,6 @@ describe('realm account service in a package that takes one account kind', () =>
       await restarted.login({ ...login, siteId: accountSite })
       const state = restarted.client.getSessionState()
       expect(state.authenticated).toBe(true)
-      expect(state).not.toHaveProperty('otherPackage')
       expect((await f.vault.list()).map((entry) => entry.realmId).sort()).toEqual(['api-account', 'xm-account'])
       expect((await restarted.listSavedAccounts()).map((entry) => entry.origin)).toEqual([accountSite === 'solov' ? 'https://xm.solov.cc' : 'https://api.solov.cc'])
     })
@@ -1564,6 +1566,6 @@ describe('realm account service in a package that takes one account kind', () =>
     await f.vault.activate(saved('solov-api', '42'))
     const restarted = createRealmAccountService(f.options)
     expect(await restarted.restoreActive()).toBe(true)
-    expect(restarted.client.getSessionState()).not.toHaveProperty('otherPackage')
+    expect(restarted.client.getSessionState()).toMatchObject({ authenticated: true, siteId: 'solov-api' })
   })
 })

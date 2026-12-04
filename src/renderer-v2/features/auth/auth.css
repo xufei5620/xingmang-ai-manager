@@ -43,7 +43,7 @@
 .auth-welcome-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; font-size: 13px; }
 .auth-welcome-links > button { padding: 0; border: 0; background: none; color: var(--text-3); font: inherit; cursor: pointer; }
 .auth-welcome-links > button:hover { color: var(--text-2); }
-.auth-welcome-links > .auth-welcome-steps { color: var(--gold-tx); font-weight: 600; }
+.auth-welcome-links > button:first-child { color: var(--gold-tx); font-weight: 600; }
 .auth-welcome-links > button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
 /* 星轨跟着这一栏的宽度走：最大 440 见方，窗口窄时一起缩，几个工具的位置按百分比算，缩了也还在圈上。 */
 .auth-orbit-scene { position: relative; justify-self: center; width: min(440px, 100%); aspect-ratio: 1; }

@@ -1637,33 +1637,6 @@ test('welcome offers the theme switch in its window bar and never names or point
   } finally { await history.close() }
 })
 
-test('welcome asks for this package account without naming the stored one when that belongs to the other package', async () => {
-  for (const [query, title, body, signIn, other] of [
-    ['', '请登录\n星芒账号', '本机之前登录的账号无法在本软件中使用，请登录星芒账号后继续；如有疑问，请联系客服。', '登录星芒账号', /历史|专用版|下载/],
-    ['&packageSite=api', '请登录\n历史账号', '本机之前登录的账号无法在本软件中使用，请登录历史账号后继续；如有疑问，请联系客服。', '登录历史账号', /星芒账号|专用版|下载/],
-  ]) {
-    const page = await open(`scenario=welcome&otherPackage=1${query}`)
-    try {
-      await page.getByTestId('welcome-orbit-scene').waitFor()
-      assert.equal(await page.getByTestId('welcome-other-package').innerText(), title)
-      assert.equal(await page.getByTestId('welcome-steps').count(), 0)
-      assert.equal(await page.getByTestId('welcome-other-download').count(), 0)
-      assert.equal(await page.getByTestId('welcome-register').count(), 0)
-      // The notice is the main action, so the steps link no longer leads the row in gold.
-      assert.notEqual(await page.getByTestId('welcome-terms').evaluate((element) => getComputedStyle(element).fontWeight), '600')
-      assert.equal(await page.locator('.auth-welcome-lead').innerText(), body)
-      assert.equal(await page.getByTestId('welcome-other-package-support').innerText(), '联系客服')
-      await page.getByTestId('welcome-other-package-support').click()
-      assert.equal(await page.getByTestId('welcome-login').innerText(), signIn)
-      await page.getByTestId('welcome-login').click()
-      assert.deepEqual(await calls(page), [{ method: 'help' }, { method: 'login-entry' }])
-      const text = await page.locator('.auth-welcome').innerText()
-      assert.doesNotMatch(text, other)
-      assert.doesNotMatch(text, /Sub2API|NewAPI|new-api|api\.solov|xm\.solov|站点/i)
-    } finally { await page.close() }
-  }
-})
-
 test('auth and guide default surfaces fit the fixed desktop frame in both themes', async () => {
   for (const theme of ['light', 'dark']) for (const scenario of ['login', 'register', 'recovery', 'guide', 'splash']) {
     const page = await open(`scenario=${scenario}&theme=${theme}`)

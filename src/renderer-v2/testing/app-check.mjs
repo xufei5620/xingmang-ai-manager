@@ -298,34 +298,6 @@ test('a history-site package defaults signed-out support and the download page t
   } finally { await signedIn.close() }
 })
 
-// 本机存的是另一种账号（老历史客户升到星芒站 0.2.27 就是这样）：主进程不恢复它，欢迎页换成只请他登录这一套账号的那一屏，
-// 不说存着的是哪种账号、也不指去另一套（yoyo 2026-12-04「星芒站点不要再有历史站的任何信息」「历史站也不用引导星芒站」）。
-for (const [label, query, title, body, signIn, other] of [
-  ['main', 'guest=1&otherPackage=1', '请登录\n星芒账号', '本机之前登录的账号无法在本软件中使用，请登录星芒账号后继续；如有疑问，请联系客服。', '登录星芒账号', /历史|专用版|下载/],
-  ['history', 'guest=1&otherPackage=1&apiPackage=1', '请登录\n历史账号', '本机之前登录的账号无法在本软件中使用，请登录历史账号后继续；如有疑问，请联系客服。', '登录历史账号', /星芒账号|专用版|下载/],
-]) test(`the ${label} package asks a customer whose stored account belongs to the other package to sign in without naming it`, async () => {
-  const page = await open(query)
-  try {
-    const notice = page.getByTestId('welcome-other-package')
-    await notice.waitFor()
-    assert.equal(await notice.innerText(), title)
-    await expect(page.locator('.auth-welcome-lead')).toHaveText(body)
-    await expect(page.getByTestId('welcome-steps')).toHaveCount(0)
-    await expect(page.getByTestId('welcome-other-download')).toHaveCount(0)
-    await expect(page.getByTestId('welcome-register')).toHaveCount(0)
-    const text = await page.locator('.auth-welcome').innerText()
-    assert.doesNotMatch(text, other)
-    assert.doesNotMatch(text, /Sub2API|NewAPI|new-api|api\.solov|xm\.solov|站点/i)
-    await page.getByTestId('welcome-other-package-support').click()
-    await checkSupportDialog(page, label === 'main' ? defaultSupportUrl : historicalSupportUrl)
-    await expect(page.getByTestId('welcome-login')).toHaveText(signIn)
-    await page.getByTestId('welcome-login').click()
-    await page.getByTestId('login-dialog').waitFor()
-    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'openExternal').map((entry) => entry.args[0])), [])
-    await clean(page)
-  } finally { await page.close() }
-})
-
 // 两套包互不提对方：设置页和顶部搜索里的线路只有这一套认的那种账号那一行。
 for (const [label, query, own, other] of [['main', '', '星芒账号线路', '历史账号线路'], ['history', 'apiPackage=1&sub2api=1', '历史账号线路', '星芒账号线路']]) {
   test(`the ${label} package lists only its own account line in settings`, async () => {

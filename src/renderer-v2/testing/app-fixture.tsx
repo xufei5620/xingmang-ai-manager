@@ -80,9 +80,7 @@ if (query.has('sub2api')) session = { ...session, ...sub2ApiMetadata }
 // 开机账号恢复超过启动画面的等待上限：会话先答「正在恢复 17 号账号」（restoring=solov-api 恢复的是历史账号）。
 if (query.has('restoring')) session = { authenticated: false, account: null, restoring: { account: { siteId: query.get('restoring') === 'solov-api' ? 'solov-api' : 'solov', userId: account.userId } } }
 // 两套包各认一种账号（yoyo 2026-12-04，同主进程 realm-account-service 的 accountSite）：?apiPackage 只认历史账号，不带只认星芒账号。
-// ?otherPackage：本机存的是另一种账号，主进程不恢复它，会话答「没登录」并带上那种账号，欢迎页换成「请登录」那一屏（不提那种账号）。
 const fixtureAccountSite = query.has('apiPackage') ? 'solov-api' as const : 'solov' as const
-if (query.has('otherPackage')) session = { authenticated: false, account: null, otherPackage: { siteId: fixtureAccountSite === 'solov' ? 'solov-api' : 'solov' } }
 // Settings deliberately retain the historical site: active session owns routing.
 settings.relaySiteId = 'solov'
 // ?mergeRoute：服务状态把换线路切回老办法（R6 merge），星芒账号换线路照旧由界面整份写入；不带时由主进程定点改地址（xm 三线路 C9），界面不迁。

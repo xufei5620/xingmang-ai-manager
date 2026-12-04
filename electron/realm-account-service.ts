@@ -20,11 +20,6 @@ export interface RealmAccountSessionState extends NewApiSessionState {
   sessionOnly?: true
   /** 只在开机恢复因为联不上而搁着时出现：登录还在本机，等下一次重试。 */
   restoring?: { account: { siteId: RealmAccountSiteId; userId: number }; retrying: true }
-  /**
-   * 本机当前那个账号是另一套包才认的那种（见 accountSite）：没恢复它的登录，记录照旧留在账号库里。
-   * 界面据此换成「请登录……」那一屏（不提存着的是哪种账号，yoyo 2026-12-04 两套互不提对方）。登上这套包认的账号以后就没有了。
-   */
-  otherPackage?: { siteId: RealmAccountSiteId }
 }
 export interface RealmAccountLoginResult extends NewApiLoginResult {
   siteId: RealmAccountSiteId
@@ -121,7 +116,6 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
   let migration: Promise<void> | undefined
   let restoring: { siteId: RealmAccountSiteId; userId: number } | null = null
   let stalled: { siteId: RealmAccountSiteId; userId: number } | null = null
-  let otherPackage: RealmAccountSiteId | null = null
   // At most one password-verified login waits for its second factor. A new
   // login attempt, a sign-out or the flow's own expiry drops it.
   let twoFactor: { siteId: RealmAccountSiteId; identifier: string; flowToken: string; expiresAt: number } | null = null
@@ -159,12 +153,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     const state = { ...active.client.getSessionState(), ...metadata() }
     // 界面据此留在首页、说「暂时连不上，登录还在」，而不是当成没登录退回欢迎页。
     if (stalled && !state.authenticated) return { ...state, restoring: { account: { ...stalled }, retrying: true } }
-    return otherPackage && !state.authenticated ? { ...state, otherPackage: { siteId: otherPackage } } : state
-  }
-  function markOtherPackage(value: RealmAccountSiteId | null): void {
-    if (otherPackage === value) return
-    otherPackage = value
-    requestChanged()
+    return state
   }
   function markStalled(value: typeof stalled): void {
     if (stalled?.siteId === value?.siteId && stalled?.userId === value?.userId) return
@@ -331,7 +320,6 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     handle.saved = saved
     active = handle
     stalled = null
-    otherPackage = null
     if (fresh) {
       // The running client holds the freshest (possibly rotated) credential of
       // the replaced session; the vault copy only covers a signed-out or
@@ -445,13 +433,12 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     if (stalled && !busy) return retryStalled()
     return transition(async () => {
       const saved = await options.vault.active()
-      if (!saved) { markStalled(null); markOtherPackage(null); return false }
+      if (!saved) { markStalled(null); return false }
       const userId = Number(saved.userId)
       const owner = Number.isSafeInteger(userId) && userId > 0 ? { siteId: savedSite(saved), userId } : null
       // 另一套包的账号：不连服务、不续期、不删记录（续期会换掉库里的令牌，删了客户以后装回那一套也接不上），
-      // 只记下来让界面请他登录这一套认的账号。
-      if (!accepts(savedSite(saved))) { markStalled(null); markOtherPackage(savedSite(saved)); return false }
-      markOtherPackage(null)
+      // 当作没登录，界面照平常显示欢迎页（yoyo 2026-12-04「照办」：不加提示屏，两套里都看不到对方的任何信息）。
+      if (!accepts(savedSite(saved))) { markStalled(null); return false }
       restoring = owner
       try {
         try { if (await restoreAllowingOneTimeout(saved)) return true } catch (error) {

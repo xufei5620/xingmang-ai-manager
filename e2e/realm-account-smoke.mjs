@@ -263,11 +263,11 @@ const generationRoute = /images\/generations|chat\/completions|\/responses|\/vid
 // number in it is read back out of the fixture.
 // 2026-12-04 起两套包各认一种账号（yoyo 定），一个程序里不再登两种账号、也不再在两种账号之间切换，
 // 原来的 explicit-source-selection、saved-switch、remembered-routing 三项随之换成 package-bound-login、
-// other-package-refused、other-package-notice：每套包只连它认的那个账号后端，另一种账号登不进去，
-// 本机存着另一种账号时不恢复它、欢迎页换成只请他登录这一套账号的那一屏（不提另一种账号）。
+// other-package-refused、other-package-not-restored：每套包只连它认的那个账号后端，另一种账号登不进去，
+// 本机存着另一种账号时不恢复它、照平常显示欢迎页（yoyo 2026-12-04「照办」：不加提示屏，不提另一种账号）。
 const expectedAssertions = ['dual-realm-login', 'package-bound-login', 'identical-credentials',
   'no-fallback-on-rejection', 'two-factor-preserves-session', 'source-bound-recovery', 'other-package-refused',
-  'other-package-notice', 'platform-details-hidden', 'key-stores-separated', 'canvas-realm-events', 'restore-and-logout']
+  'other-package-not-restored', 'platform-details-hidden', 'key-stores-separated', 'canvas-realm-events', 'restore-and-logout']
 const passedAssertions = []
 
 // Each restart launches a fresh Electron process with a fresh fixture, so the
@@ -551,6 +551,14 @@ async function assertCustomerUi(page) {
   customerUiScans++
   recordPass('platform-details-hidden')
 }
+// 本机存着另一种账号时照平常显示欢迎页：标题、按钮跟没登录过一样，一个字都不提另一种账号（yoyo 2026-12-04「照办」）。
+async function assertOrdinaryWelcome(page, other) {
+  const welcome = page.getByTestId('welcome-page')
+  await welcome.waitFor({ timeout: fixtureReadyTimeoutMs })
+  assert.equal(await welcome.locator('h1').innerText(), '安装即用的\nAI 编程工具')
+  assert.equal(await page.getByTestId('welcome-login').innerText(), '登录')
+  assert.doesNotMatch(await welcome.innerText(), other)
+}
 // 每套包的登录框只登它认的那种账号，没有账号来源可选（yoyo 2026-12-04）。
 async function assertPackageLoginForm(page, siteId) {
   await page.getByTestId('login-dialog').getByRole('heading', { name: siteId === 'solov' ? '登录星芒账号' : '登录历史账号', exact: true })
@@ -693,16 +701,14 @@ async function main() {
 
     beginStage('history package with the main account stored')
     page = await start('api')
-    // The stored main account is not restored here: the welcome page asks for a
-    // history account without naming the stored one, and the record stays.
-    await page.getByTestId('welcome-other-package').waitFor({ timeout: fixtureReadyTimeoutMs })
-    assert.equal(await page.getByTestId('welcome-other-package').innerText(), '请登录\n历史账号')
-    assert.doesNotMatch(await page.locator('.auth-welcome').innerText(), /星芒账号|专用版|下载/)
+    // The stored main account is not restored here: the ordinary welcome page
+    // shows, nothing on it names the stored account, and the record stays.
+    await assertOrdinaryWelcome(page, /星芒账号|专用版|下载/)
     await expect.poll(() => evaluateInRenderer(page, 'session with the other package account stored', () => window.xingmang.getAccountSession()),
-      { timeout: fixtureReadyTimeoutMs }).toMatchObject({ authenticated: false, otherPackage: { siteId: 'solov' } })
+      { timeout: fixtureReadyTimeoutMs }).toMatchObject({ authenticated: false, account: null, siteId: 'solov-api' })
     assert.deepEqual(await evaluateInRenderer(page, 'saved accounts the history package lists', () => window.xingmang.listSavedAccounts()), [])
     await assertCustomerUi(page)
-    recordPass('other-package-notice')
+    recordPass('other-package-not-restored')
     const historyCanvasOpened = application.waitForEvent('window')
     await evaluateInRenderer(page, 'open the canvas window signed out', () => window.xingmang.openCanvasWindow())
     const historyCanvas = await withDeadline('canvas window', stepBudgetMs, () => historyCanvasOpened)
@@ -792,11 +798,9 @@ async function main() {
     // historical account is not restored, and the stored main account is not
     // promoted in its place either.
     page = await start()
-    await page.getByTestId('welcome-other-package').waitFor({ timeout: fixtureReadyTimeoutMs })
-    assert.equal(await page.getByTestId('welcome-other-package').innerText(), '请登录\n星芒账号')
-    assert.doesNotMatch(await page.locator('.auth-welcome').innerText(), /历史|专用版|下载/)
+    await assertOrdinaryWelcome(page, /历史|专用版|下载/)
     await expect.poll(() => evaluateInRenderer(page, 'main package session with the historical account active', () => window.xingmang.getAccountSession()),
-      { timeout: fixtureReadyTimeoutMs }).toMatchObject({ authenticated: false, otherPackage: { siteId: 'solov-api' } })
+      { timeout: fixtureReadyTimeoutMs }).toMatchObject({ authenticated: false, account: null, siteId: 'solov' })
     const mainSaved = await evaluateInRenderer(page, 'saved accounts the main package lists', () => window.xingmang.listSavedAccounts())
     assert.deepEqual(mainSaved.map((entry) => entry.origin), ['https://xm.solov.cc'])
     await assertCustomerUi(page)
@@ -810,7 +814,6 @@ async function main() {
     page = await start('api')
     const afterLogoutSession = await evaluateInRenderer(page, 'session after logout', () => window.xingmang.getAccountSession())
     assert.equal(afterLogoutSession.authenticated, false)
-    assert.equal(afterLogoutSession.otherPackage, undefined)
     assert.deepEqual(await evaluateInRenderer(page, 'saved accounts after logout', () => window.xingmang.listSavedAccounts()), [])
     recordPass('restore-and-logout')
     beginStage('preferred backend after logout and restart')
