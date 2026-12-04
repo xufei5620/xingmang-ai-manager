@@ -31,10 +31,23 @@ const execFileAsync = promisify(execFile)
 // 星芒带着它不比别的程序多知道什么。所以星芒打开 Antigravity 时不靠自己的环境（可能是旧的，或者还没有），
 // 由打开的那一步把这次写下的设置另外交给它（antigravity-service.ts 的 withAntigravityEnvironment，同名的整组换掉）。
 
-export type PowerShellRunner = (script: string, env: NodeJS.ProcessEnv) => Promise<string>
+/** timeoutMs 缺省 = antigravityEnvironmentPowerShellTimeoutMs（写、撤、读那一档）。 */
+export type PowerShellRunner = (script: string, env: NodeJS.ProcessEnv, timeoutMs?: number) => Promise<string>
 
 // 写完要等 setx / SetEnvironmentVariable 通知完所有顶层窗口，有窗口卡着时会多等几秒。
+// 通知是挨个窗口发的，每个窗口最多等一秒（.NET 的 SetEnvironmentVariable 不跳过卡住的窗口），电脑上不回话的窗口多时
+// 这 20 秒先到，脚本被掐断报错，可值其实已经写进去了（12-04 yoyo 真机：装好 Antigravity 弹红框、卡上却已是「当前账号」，
+// 同 #2277）。所以写、撤报错时再读一遍，以读到的为准，没发完的那声通知另补（announceWindowsAntigravityEnvironment）。
 export const antigravityEnvironmentPowerShellTimeoutMs = 20_000
+
+// 补发的那声通知：不挡客户点的那一步，在后面慢慢发。一个窗口最多一秒，两分钟够挨个问完一屏卡着的程序。
+export const antigravityEnvironmentAnnounceTimeoutMs = 120_000
+
+// 写、撤、读这几步起不来、被掐断、读完也对不上时上屏的话（同 parse* 里认不出回答时那几句）。PowerShell 的原话
+// 是整条命令行加系统语言的 stderr，不上屏，挂在 cause 上进日志。
+const writeUnconfirmedMessage = '无法确认 Antigravity 的连接设置是否已写入，请重试'
+const clearUnconfirmedMessage = '无法确认 Antigravity 的连接设置是否已撤除，请重试'
+const readFailedMessage = '无法读取 Antigravity 的设置'
 
 // 受限语言模式那一段读、写、通知系统都要 Microsoft.PowerShell.Management；读的那条还要 Utility 出 JSON
 // （buildPowerShellModuleImportStatement 总会带上 Utility）。普通模式下读的那条同样先导入，理由同 stale-proxy-environment.ts。
@@ -202,17 +215,21 @@ function lastLine(stdout: string): string | undefined {
 export function parseWriteAntigravityEnvironmentOutput(stdout: string): AntigravityEnvironmentWriteOutcome {
   const last = lastLine(stdout)
   if (last === 'written' || last === 'unchanged') return last
-  throw new Error('无法确认 Antigravity 的连接设置是否已写入，请重试')
+  throw new Error(writeUnconfirmedMessage)
 }
 
 export function parseClearAntigravityEnvironmentOutput(stdout: string): AntigravityEnvironmentClearOutcome {
   const last = lastLine(stdout)
   if (last === 'removed' || last === 'unchanged') return last
-  throw new Error('无法确认 Antigravity 的连接设置是否已撤除，请重试')
+  throw new Error(clearUnconfirmedMessage)
+}
+
+export function parseAnnounceAntigravityEnvironmentOutput(stdout: string): void {
+  if (lastLine(stdout) !== 'announced') throw new Error('无法确认系统是否已收到 Antigravity 设置变化的通知')
 }
 
 export function parseReadAntigravityEnvironmentOutput(stdout: string): AntigravityEnvironmentValues {
-  const failure = '无法读取 Antigravity 的设置'
+  const failure = readFailedMessage
   const last = lastLine(stdout)
   if (!last) throw new Error(failure)
   let parsed: unknown
@@ -232,7 +249,41 @@ export function parseReadAntigravityEnvironmentOutput(stdout: string): Antigravi
   return values
 }
 
-async function runPowerShell(script: string, env: NodeJS.ProcessEnv): Promise<string> {
+function buildAnnounceConstrainedStatements(): string[] {
+  return [
+    buildPowerShellModuleImportStatement(antigravityEnvironmentConstrainedModules),
+    ...buildPowerShellEnvironmentBroadcastStatements(),
+    '"announced"',
+  ]
+}
+
+/**
+ * 只通知系统「环境变了」，一个值也不改：写、撤那一步的通知被时限掐断时补发这一声，资源管理器收到才换上新设置，
+ * 之后经它打开的 Antigravity 才带着。普通模式下同写、撤那两条，借 SetEnvironmentVariable 删一个本来就没有的值发通知；
+ * 受限语言模式下改走 setx，结果一样（Windows 冒烟两种模式各跑一遍）。
+ */
+export function buildAnnounceWindowsAntigravityEnvironmentScript(): string {
+  return [
+    '$ErrorActionPreference = "Stop"',
+    ...buildPowerShellConstrainedLanguageBranch(buildAnnounceConstrainedStatements()),
+    '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+    // Only for its WM_SETTINGCHANGE broadcast, as in the write script.
+    '[Environment]::SetEnvironmentVariable("XINGMANG_ENVIRONMENT_REFRESH", $null, "User")',
+    '"announced"',
+  ].join('\n')
+}
+
+/** 读回来的四个值和要写的那份一字不差（大小写也算）：写那一步报错了，值其实已经写进去。 */
+export function isAntigravityEnvironmentWritten(values: AntigravityEnvironmentValues, environment: AntigravityGatewayEnvironment): boolean {
+  return antigravityGatewayVariableNames.every((name) => values[name] === environment[name])
+}
+
+/** 读回来的四个值没有一个还和要撤的那份一字不差：撤那一步报错了，该撤的其实已经撤掉（被客户改过的本来就不撤）。 */
+export function isAntigravityEnvironmentCleared(values: AntigravityEnvironmentValues, expected: AntigravityGatewayEnvironment): boolean {
+  return antigravityGatewayVariableNames.every((name) => values[name] !== expected[name])
+}
+
+async function runPowerShell(script: string, env: NodeJS.ProcessEnv, timeoutMs = antigravityEnvironmentPowerShellTimeoutMs): Promise<string> {
   const { stdout } = await execFileAsync(resolveWindowsPowerShellExecutable(), [
     '-NoLogo',
     '-NoProfile',
@@ -242,7 +293,7 @@ async function runPowerShell(script: string, env: NodeJS.ProcessEnv): Promise<st
   ], {
     env,
     windowsHide: true,
-    timeout: antigravityEnvironmentPowerShellTimeoutMs,
+    timeout: timeoutMs,
     maxBuffer: 64 * 1024,
   })
   return stdout
@@ -251,6 +302,12 @@ async function runPowerShell(script: string, env: NodeJS.ProcessEnv): Promise<st
 export interface WindowsAntigravityEnvironmentOptions {
   platform?: NodeJS.Platform
   run?: PowerShellRunner
+  /**
+   * 写、撤那一步报错了（多半是通知窗口拖过时限被掐断），再读一遍发现值其实已经改好：照常答 written / removed，
+   * 再叫这一声，交来原来那个错。那声通知没发完，资源管理器可能还是旧设置，调用方另补一次
+   * （announceWindowsAntigravityEnvironment）。缺省 = 不补。
+   */
+  unannounced?(error: unknown): void
 }
 
 function assertWindows(platform: NodeJS.Platform): void {
@@ -270,12 +327,23 @@ export async function writeWindowsAntigravityEnvironment(
   const values: NodeJS.ProcessEnv = {}
   for (const name of antigravityGatewayVariableNames) values[antigravityEnvironmentValueVariable(name)] = environment[name]
   const run = options.run ?? runPowerShell
-  return parseWriteAntigravityEnvironmentOutput(await run(buildWriteWindowsAntigravityEnvironmentScript(), {
-    ...trustedCommandEnvironment(),
-    ...values,
-    // 只有受限模式那一段用它（I14：System32 里那一份的绝对路径）。
-    XINGMANG_SETX_EXE: windowsSystemExecutable('setx.exe'),
-  }))
+  try {
+    return parseWriteAntigravityEnvironmentOutput(await run(buildWriteWindowsAntigravityEnvironmentScript(), {
+      ...trustedCommandEnvironment(),
+      ...values,
+      // 只有受限模式那一段用它（I14：System32 里那一份的绝对路径）。
+      XINGMANG_SETX_EXE: windowsSystemExecutable('setx.exe'),
+    }))
+  } catch (error) {
+    // 先写值、后通知窗口：通知那一下拖过时限被掐掉时，值其实已经写了。再读一遍，四个都和要写的一字不差就算写成
+    // （同 stale-proxy-environment.ts 清旧代理那一步）；读不出来、对不上的报那句中文，原来的错挂在 cause 上进日志。
+    const after = await readValues(run).catch(() => null)
+    if (after && isAntigravityEnvironmentWritten(after, environment)) {
+      options.unannounced?.(error)
+      return 'written'
+    }
+    throw new Error(writeUnconfirmedMessage, { cause: error })
+  }
 }
 
 /**
@@ -291,12 +359,48 @@ export async function clearWindowsAntigravityEnvironment(
   const values: NodeJS.ProcessEnv = {}
   for (const name of antigravityGatewayVariableNames) values[antigravityEnvironmentClearVariable(name)] = expected[name]
   const run = options.run ?? runPowerShell
-  return parseClearAntigravityEnvironmentOutput(await run(buildClearWindowsAntigravityEnvironmentScript(), {
+  try {
+    return parseClearAntigravityEnvironmentOutput(await run(buildClearWindowsAntigravityEnvironmentScript(), {
+      ...trustedCommandEnvironment(),
+      ...values,
+      // 只有受限模式那一段用它广播（I14：System32 里那一份的绝对路径）。
+      XINGMANG_SETX_EXE: windowsSystemExecutable('setx.exe'),
+    }))
+  } catch (error) {
+    // 同写那一步：先删值、后通知，被掐断时值多半已经删了。再读一遍，一个都不再和要撤的一样就算撤掉。
+    const after = await readValues(run).catch(() => null)
+    if (after && isAntigravityEnvironmentCleared(after, expected)) {
+      options.unannounced?.(error)
+      return 'removed'
+    }
+    throw new Error(clearUnconfirmedMessage, { cause: error })
+  }
+}
+
+/**
+ * 补发一声「环境变了」，不改任何值（buildAnnounceWindowsAntigravityEnvironmentScript）。时限两分钟：调用方不让客户等它，
+ * 只在打开桌面端之前等。发不完报错，调用方只记日志。
+ */
+export async function announceWindowsAntigravityEnvironment(
+  options: Pick<WindowsAntigravityEnvironmentOptions, 'platform' | 'run'> = {},
+): Promise<void> {
+  assertWindows(options.platform ?? process.platform)
+  const run = options.run ?? runPowerShell
+  parseAnnounceAntigravityEnvironmentOutput(await run(buildAnnounceWindowsAntigravityEnvironmentScript(), {
     ...trustedCommandEnvironment(),
-    ...values,
     // 只有受限模式那一段用它广播（I14：System32 里那一份的绝对路径）。
     XINGMANG_SETX_EXE: windowsSystemExecutable('setx.exe'),
-  }))
+  }, antigravityEnvironmentAnnounceTimeoutMs))
+}
+
+async function readValues(run: PowerShellRunner): Promise<AntigravityEnvironmentValues> {
+  let stdout: string
+  try {
+    stdout = await run(buildReadWindowsAntigravityEnvironmentScript(), trustedCommandEnvironment())
+  } catch (error) {
+    throw new Error(readFailedMessage, { cause: error })
+  }
+  return parseReadAntigravityEnvironmentOutput(stdout)
 }
 
 /** 读当前用户那四个变量。答回来的值里有密钥，只在主进程里用，不进日志、不过 IPC（I3）。 */
@@ -304,6 +408,5 @@ export async function readWindowsAntigravityEnvironment(
   options: WindowsAntigravityEnvironmentOptions = {},
 ): Promise<AntigravityEnvironmentValues> {
   assertWindows(options.platform ?? process.platform)
-  const run = options.run ?? runPowerShell
-  return parseReadAntigravityEnvironmentOutput(await run(buildReadWindowsAntigravityEnvironmentScript(), trustedCommandEnvironment()))
+  return readValues(options.run ?? runPowerShell)
 }
