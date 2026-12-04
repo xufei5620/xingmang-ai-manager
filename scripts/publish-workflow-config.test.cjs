@@ -81,7 +81,7 @@ test('the manifests are published last, after the installers are proven download
 
 test('every platform gets its published feed re-verified end to end', () => {
   // 只复核 Windows 那一半的话，一次传坏的 latest-mac.yml 要等客户点更新才暴露。
-  // 0.2.26 起 Windows、macOS 两个站各一份，各复核各的目录；Linux 只有星芒站那套。
+  // 0.2.27 起 Windows、macOS 两个站各一份，各复核各的目录；Linux 只有星芒站那套。
   const feeds = publishJob.steps.filter((step) => /update:verify-feed/.test(String(step.run || '')))
   assert.deepEqual(
     feeds.map((step) => String(step.run).trim()),
@@ -206,7 +206,7 @@ test('provenance is attested for exactly what an approved publish shipped, by a 
     for (const line of commandLines(step.run)) assert.doesNotMatch(line, /^\s*(?:npm|npx|yarn|pnpm|corepack|node)\b/, line)
   }
   // 星芒站那套下哪几个平台的产物和 cos-sync 一字不差，也就和 publish 实际发的一致：Linux 照 publish
-  // 当时实际下没下，不看开关。历史站那套（0.2.26 起）和 publish 下的那两份一字不差，排在后面。
+  // 当时实际下没下，不看开关。历史站那套（0.2.27 起）和 publish 下的那两份一字不差，排在后面。
   const downloads = (job) => job.steps.filter((step) => /actions\/download-artifact@/.test(String(step.uses || '')))
   const publishHistory = downloads(publishJob).filter((step) => step.with.path === 'release-artifacts-api')
   assert.equal(publishHistory.length, 2)
@@ -420,7 +420,7 @@ test('the macOS signing keychain is always torn down, even when the build fails'
 test('the macOS packages are signed with the published identity, never an ephemeral one', () => {
   // 一次性身份签出来的包进了更新源，老用户的机器不认它会拒绝更新，新装用户拿到的
   // 又是一个没人认得的发布者。package-for-testing 才是那条路径。
-  // 两套包（0.2.26 起）都是：同一张已发布的证书。
+  // 两套包（0.2.27 起）都是：同一张已发布的证书。
   const builds = macosJob.steps.filter((step) => /dist:mac:free/.test(String(step.run || '')))
   assert.equal(builds.length, 2)
   for (const build of builds) {
@@ -488,7 +488,7 @@ test('the build goes through the same release gate as a local release, with the 
   assert.match(String(macosPrepare.run), /--target darwin-x64/)
 })
 
-// 0.2.26 起每版两套包（yoyo 2026-12-03 选「两包」）：两套只靠出包那一步的 XINGMANG_PACKAGE_SITE 分开。
+// 0.2.27 起每版两套包（yoyo 2026-12-03 选「两包」）：两套只靠出包那一步的 XINGMANG_PACKAGE_SITE 分开。
 test('Windows builds one set per site side by side and checks which site each set belongs to', () => {
   assert.equal(windowsJob.strategy['fail-fast'], true)
   assert.deepEqual(windowsJob.strategy.matrix.include, [
@@ -1067,7 +1067,7 @@ function runPlanStep({
   releasesFail = false,
   live = {},
   liveCodes = {},
-  // 历史站目录（0.2.26 起）里线上的文件。
+  // 历史站目录（0.2.27 起）里线上的文件。
   historyLive = {},
   fragments = [],
 } = {}) {
@@ -1381,7 +1381,7 @@ test('anything the plan cannot read stops it instead of being read as nothing th
   for (const run of [lookup, releases, manifest, status]) assert.equal(run.outputs.action, undefined)
 })
 
-// 0.2.26 起历史站那套有自己的目录：这一版只要在那边撤回过、已经更高或者已经是它，一样停在占 tag 之前。
+// 0.2.27 起历史站那套有自己的目录：这一版只要在那边撤回过、已经更高或者已经是它，一样停在占 tag 之前。
 test('the tag plan reads the history-site feed too and refuses what shipped or was withdrawn there', () => {
   const plan = (options) => planReleaseTag({ version: '0.2.26', shippedSha: SHIPPED, ...options })
   assert.deepEqual(plan({ apiLiveManifests: {}, apiStatusText: null }), { action: 'create' })
@@ -2104,7 +2104,7 @@ test('the publish guard allows a first release, an upgrade and a rerun of the sa
   assert.throws(() => assessPublish(linux, null, 'latest-linux-ia32.yml'), PublishGuardError)
 })
 
-// 两个站（0.2.26 起）：historyArtifacts 是历史站那套（release-artifacts-api），historyLive 是历史站目录
+// 两个站（0.2.27 起）：historyArtifacts 是历史站那套（release-artifacts-api），historyLive 是历史站目录
 // 里线上的文件。不给 historyArtifacts 就是只发 Linux 那种只有星芒站的发布。
 function runGuardStep({ existingTagSha = null, tagLookupFails = false, createFails = false, live = {}, artifacts, historyArtifacts = null, historyLive = {}, historyFeedDown = false, sites = historyArtifacts ? 'xm api' : 'xm' }) {
   const step = publishJob.steps.find((entry) => /Refuse to overwrite a version that already shipped/.test(entry.name || ''))
@@ -2315,7 +2315,7 @@ test('re-running the publish of a withdrawn version after a rollback stops befor
   assert.match(noStatus.output, /没有撤回名单/)
 })
 
-// 0.2.26 起每版两套包（yoyo 2026-12-03 选「两包」）：两个站各读各的清单和撤回名单，另外两套之间互相比。
+// 0.2.27 起每版两套包（yoyo 2026-12-03 选「两包」）：两个站各读各的清单和撤回名单，另外两套之间互相比。
 test('the two sets must be two different builds of the same version', () => {
   const xm = manifestText('0.2.26', 'xm build')
   assert.doesNotThrow(() => assertSitesDiffer(manifestText('0.2.26', 'api build'), xm, 'latest.yml'))
@@ -2476,7 +2476,7 @@ test('the rollout is written by the publish job itself, after the installers che
   assert.ok(sign > decide && upload > sign, '算好、签上、再传')
   assert.equal(signRolloutStep.if, uploadRolloutStep.if)
   assert.deepEqual(Object.keys(signRolloutStep.env), ['XINGMANG_UPDATE_SIGNING_KEY'])
-  // 两个站各一份（0.2.26 起）：算出来要改的那几份都签。
+  // 两个站各一份（0.2.27 起）：算出来要改的那几份都签。
   assert.match(signRolloutStep.run, /^\s*for file in "\$RUNNER_TEMP\/rollout-status\.json" "\$RUNNER_TEMP\/rollout-status-api\.json"; do$/m)
   assert.match(signRolloutStep.run, /node scripts\/service-status-signature\.cjs sign --file "\$file"$/m)
   assert.equal(decideRolloutStep.env.ROLLOUT, '${{ inputs.rollout }}')
@@ -2506,7 +2506,7 @@ test('the run page shows how far the release will reach before either approval',
 // 算放量、传状态文件两步真的跑一遍：curl 桩从一个本地「更新目录」取文件，aws 桩把文件写回那个目录
 // （就像传上去马上读得到），并记下传了什么。
 // 状态文件签名用测试那把钥匙（service-status-signature.test-support.cjs）：临时目录里只钉它的公钥。
-// 两个站（0.2.26 起）：historyArtifacts 是历史站那套要发的清单名，historyLive 是历史站目录里线上的文件；
+// 两个站（0.2.27 起）：historyArtifacts 是历史站那套要发的清单名，historyLive 是历史站目录里线上的文件；
 // served 下按前缀分目录，跟桶里一样。
 function runRolloutSteps({ rollout = '20: 先推给两成电脑（平时都选这个）', artifacts = ['latest.yml', 'latest-mac.yml'], live = {}, historyArtifacts = null, historyLive = {}, statusCode = null, stale = false }) {
   const workspace = createPinnedWorkspace('xingmang-publish-rollout-', [rolloutSigner.publicKey])
@@ -2671,7 +2671,7 @@ test('a rerun leaves the rollout alone, and anything unreadable stops before the
   assert.match(stale.uploaded.stdout, /::error::星芒站的分批放量传上去了，但客户会用的地址读到的不是这一份/)
 })
 
-// 0.2.26 起两个站各有一份状态文件：同一个比例，按站各算、各签、各传进自己的目录。
+// 0.2.27 起两个站各有一份状态文件：同一个比例，按站各算、各签、各传进自己的目录。
 test('each site gets its own rollout in its own status file, at the same share', posixOnly, () => {
   const run = runRolloutSteps({
     live: {

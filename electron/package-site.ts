@@ -1,9 +1,9 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
 
 /**
- * 这一包是哪个站的（yoyo 2026-12-03 选「两包」）：0.2.26 起每版出两套包，星芒站一套、历史站一套。
+ * 这一包是哪个站的（yoyo 2026-12-03 选「两包」）：0.2.27 起每版出两套包，星芒站一套、历史站一套。
  * 两套的应用身份、名字、图标、安装文件名、Mac 签名证书都一样，一台电脑上只有一个星芒，装另一套直接覆盖；
- * 两套都能登两种账号，这一条不能拿掉：老的历史账号客户还挂在星芒站的更新清单上（0.2.25 及以前只认那一份）。
+ * 两套都能登两种账号，这一条不能拿掉：老的历史账号客户还挂在星芒站的更新清单上（0.2.26 及以前只认那一份）。
  *
  * 打包时由 XINGMANG_PACKAGE_SITE 定（electron-builder.config.cjs），写进包里 package.json 的
  * xingmangPackageSite。只有历史站那套写这一项：不加开关打出来的包跟以前一个字节都不差，主进程读不到就是星芒站。

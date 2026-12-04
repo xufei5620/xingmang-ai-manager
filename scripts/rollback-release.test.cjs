@@ -57,7 +57,7 @@ test('publishing backs up the live manifests before any of them is overwritten',
   const script = String(step.run)
   const backup = script.indexOf('manifests/$live/$manifest')
   const ownCopy = script.indexOf('manifests/$PACKAGE_VERSION/$manifest')
-  // 0.2.26 起两个站各传各的目录（$prefix），两个站的备份都做完才开始覆盖。
+  // 0.2.27 起两个站各传各的目录（$prefix），两个站的备份都做完才开始覆盖。
   const overwrite = script.indexOf('"s3://$R2_BUCKET/$prefix/$manifest"')
   assert.ok(backup > 0 && ownCopy > backup && overwrite > ownCopy, '备份必须排在覆盖根目录清单之前')
   assert.match(script, /\*\) echo "::error::读取\$\{label\}线上 \$manifest 失败/)
@@ -153,7 +153,7 @@ test('the rollback workflow fully verifies every backup before it writes anythin
   const firstWrite = steps.findIndex((step) => /aws s3 cp/.test(String(step.run ?? '')))
   assert.ok(plan >= 0 && firstWrite > plan)
   const script = String(steps[plan].run)
-  // 0.2.26 起两个站各取各的备份：恢复目录按站分开，核对的是这个站自己的更新目录。
+  // 0.2.27 起两个站各取各的备份：恢复目录按站分开，核对的是这个站自己的更新目录。
   assert.match(script, /^\s*restore="\$RUNNER_TEMP\/restore\/\$site"$/m)
   assert.match(script, /node scripts\/rollback-release\.cjs verify --manifest "\$restore\/\$manifest"/)
   assert.match(script, /--base "\$base"/)
@@ -179,7 +179,7 @@ test('a platform already on the target version is skipped instead of blocking th
   assert.throws(() => planPlatform('0.2.10', '../0.2.9'), RollbackInputError)
 })
 
-// 星芒站那套在 xingmang-manager/，历史站那套在 xingmang-manager-api/（0.2.26 起，yoyo 2026-12-03 选「两包」）。
+// 星芒站那套在 xingmang-manager/，历史站那套在 xingmang-manager-api/（0.2.27 起，yoyo 2026-12-03 选「两包」）。
 // 缺省只退星芒站，跟加站以前的用例一样；history* 是历史站那边的线上清单和备份，它的备份缺省带签名。
 function runPlanStep({ live = {}, backups = {}, releaseAssets, signedBackups = false, sites = 'xm', historyLive = {}, historyBackups = {}, historySignedBackups = true }) {
   const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
@@ -461,7 +461,7 @@ test('a Windows rollback stops when GitHub Release holds a different installer, 
   assert.match(absent.outputs, /^platforms= latest\.yml$/m)
 })
 
-// 0.2.26 起每版两套包（yoyo 2026-12-03 选「两包」）：两个站各退各的，结论分开写。
+// 0.2.27 起每版两套包（yoyo 2026-12-03 选「两包」）：两个站各退各的，结论分开写。
 test('each site is rolled back from its own backups and reported separately', posixOnly, () => {
   const run = runPlanStep({
     sites: 'xm api',
@@ -520,7 +520,7 @@ test('the history site only takes backups signed at publish time and never asks 
 })
 
 test('a history-site rollback to a version older than its own directory leaves that site alone', posixOnly, () => {
-  // 历史站的备份从 0.2.26 起才有：退到更早的版本时那边报「没有备份」、保持不动，星芒站照退。
+  // 历史站的备份从 0.2.27 起才有：退到更早的版本时那边报「没有备份」、保持不动，星芒站照退。
   const before = runPlanStep({
     sites: 'xm api',
     live: { 'latest.yml': '0.2.11' },

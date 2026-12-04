@@ -604,7 +604,7 @@ test('verify-update-feed reports both platform versions and the verified scope',
   )
 })
 
-// 0.2.26 起两个站各有一个更新目录，发版复核时带 --site 说清复核的是哪一个，留在环境里的地址不算数。
+// 0.2.27 起两个站各有一个更新目录，发版复核时带 --site 说清复核的是哪一个，留在环境里的地址不算数。
 test('verify-update-feed labels the site it verified and ignores a leftover update URL for a site', async (t) => {
   const fixture = await createReleaseFixture(t)
   const baseUrl = await serveFixtureDirectory(t, fixture.directory)

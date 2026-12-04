@@ -24,7 +24,7 @@
 // Windows 走洛杉矶线路的也先发到这里，补上面数不到的那一块。按 IP 数的「电脑」会把一台算成好几台
 // （服务端 11-21 拿日志核过：走代理换出口、换网络都算新的一台），要台数只看打卡。
 //
-// 两个站（0.2.26 起，yoyo 2026-12-03 选「两包」）：星芒站那套包读 /xingmang-manager/，历史站那套读
+// 两个站（0.2.27 起，yoyo 2026-12-03 选「两包」）：星芒站那套包读 /xingmang-manager/，历史站那套读
 // /xingmang-manager-api/，文件名一样、只差目录。工作流按站各数一次（--site）。每天打卡两套包都发到
 // /xingmang-manager/stats/ 下面（electron/usage-stats.ts 的地址是写死的），只在星芒站那一份里数。
 const { compareReleaseVersions } = require('./update-release-utils.cjs')
@@ -1575,7 +1575,7 @@ function renderUsageSection(usage, stats = null, counts = null, feed = null) {
       + 'Windows 走线路2 的也先发到这里，和上面那几节不一样，数得到。要台数只看这一节，上面按来源 IP 数的会多算。',
   )
   if (feed) {
-    lines.push('', '0.2.26 起每版两套包，两套打卡用的是同一个地址、分不出来：这一节的台数是星芒站、历史站两套包的电脑合在一起的。'
+    lines.push('', '0.2.27 起每版两套包，两套打卡用的是同一个地址、分不出来：这一节的台数是星芒站、历史站两套包的电脑合在一起的。'
       + '上面那几节只数星芒站目录，历史站那套包的电脑在 update-feed-stats 的另一个作业（括号里是 api）里；下面「台数覆盖」的比例只按星芒站目录算，只能粗看。')
   }
   if (counts && stats && counts.daily.days.length) {
