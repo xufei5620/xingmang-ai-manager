@@ -55,6 +55,7 @@ import {
   type InstallLeftoverSweepResult,
 } from './install-leftovers'
 import type { InstallProgressStage } from './ipc-contract'
+import { installationQueueWaitingMessage } from './installation-queue-copy'
 import {
   runLinuxGrokPostInstallTransaction,
   verifyLinuxGrokPostInstall,
@@ -1942,7 +1943,14 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
         started = true
         return installCliOperation(provider, target, version, cancellation)
       },
-      { signal: cancellation.signal },
+      {
+        signal: cancellation.signal,
+        // 排在别的安装后面时卡片写「排队中」；轮到了先换成第一步那句，安装自己的进度随后接上。
+        waitNotice: {
+          waiting: () => sendInstallProgress(target, provider, 'output', installationQueueWaitingMessage),
+          started: () => sendInstallProgress(target, provider, 'output', '正在确认安装版本…', undefined, { stage: 'version' }),
+        },
+      },
     ).catch((error: unknown) => {
       if (started) throw error
       // 排着队时取消的那次直接出队，installCliOperation 没跑过：取消的那句和进度在这里补上，

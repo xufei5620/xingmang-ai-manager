@@ -23,6 +23,7 @@ import {
   type InstallCancellationHandle, type InstallCancellationOutcome,
 } from './install-cancellation'
 import { InstallationQueue } from './installation-queue'
+import { installationQueueWaitingMessage } from './installation-queue-copy'
 import { linuxLaunchRefusalNotice } from './linux-launch-guard'
 import { darwinDeepVerificationTimeoutMs, darwinDeveloperIdVerificationArgv, darwinGatekeeperAssessmentTimeoutMs } from './macos-code-signing'
 import { installMacosDesktopApp, macosDesktopAppInstallable } from './macos-desktop-app-installer'
@@ -1294,7 +1295,12 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
         report('error', errorText(error))
         throw error
       }
-    }, { signal: cancellation.signal })
+    }, {
+      signal: cancellation.signal,
+      // 同一时刻只能有一个系统安装程序在跑：排在别的安装后面时卡片写「排队中」。轮到了任务第一句就是
+      //「正在检测」，不用另外换回来。
+      waitNotice: { waiting: () => report('queued', installationQueueWaitingMessage) },
+    })
       // 排着队时点的取消让这一项直接出队，不用等前面那项装完。上面的任务没跑过，
       // 取消的那句在这里补上。
       .catch((error: unknown) => { throw started ? error : cancelled() })

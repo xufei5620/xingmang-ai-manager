@@ -9,6 +9,7 @@ import { inspectProviderConfig, providerConfigPaths, saveProviderConfig } from '
 import { isInstallCancelledError } from './install-cancellation'
 import type { InstallLeftoverSweepResult } from './install-leftovers'
 import type { InstallationQueueSnapshot } from './installation-queue'
+import { installationQueueWaitingMessage } from './installation-queue-copy'
 import type { MacosCodexAppInspection } from './macos-codex-app'
 import { createRelayEndpointRoutingSnapshot, relayProviderBaseUrls } from './relay-sites'
 import { createSystemService, type SystemServiceOptions } from './system-service'
@@ -403,6 +404,42 @@ describe('installation queue lanes', () => {
 
     leftovers.release()
     await cleanup
+  })
+
+  it('writes the queued sentence on every install card that has to wait, and nothing more once cancelled', async () => {
+    // yoyo 2026-12-04「排队字改」：排着队的那张卡以前照旧写「正在安装」，看不出是在等。
+    const leftovers = heldLeftoverSweep()
+    const { service } = createFixture({ sweepInstallLeftovers: leftovers.sweep })
+    const cleanup = service.cleanupInstallLeftovers()
+    await leftovers.started
+
+    const cliTarget = rendererTarget()
+    const desktopTarget = rendererTarget()
+    const clientTarget = rendererTarget()
+    const installs = [
+      service.installCli('grok', cliTarget).catch((error: unknown) => error),
+      service.installCodexDesktop(desktopTarget).catch((error: unknown) => error),
+      service.installExternalClient('opencode', clientTarget).catch((error: unknown) => error),
+    ]
+    expect(service.inspectInstallationQueue().pendingKeys).toEqual(['cli:install:grok', 'desktop:codex:install', 'external-client:install:opencode'])
+    expect(cliTarget.send).toHaveBeenLastCalledWith('cli:install-progress', {
+      provider: 'grok', state: 'output', message: installationQueueWaitingMessage, percent: undefined,
+    })
+    expect(desktopTarget.send).toHaveBeenLastCalledWith('desktop:codex-install-progress', {
+      phase: 'queued', percent: null, message: installationQueueWaitingMessage,
+    })
+    expect(clientTarget.send).toHaveBeenLastCalledWith('external-clients:install-progress', {
+      tool: 'opencode', phase: 'queued', message: installationQueueWaitingMessage, percent: null,
+    })
+
+    service.cancelCliInstall('grok')
+    service.cancelCodexDesktopInstall()
+    service.cancelExternalClientInstall('opencode')
+    for (const outcome of await Promise.all(installs)) expect(isInstallCancelledError(outcome)).toBe(true)
+    leftovers.release()
+    await cleanup
+    // 排着队时取消的那几个没跑过：最后一句是「已取消」，不会再冒出轮到了的那句。
+    expect(cliTarget.send.mock.calls.map(([, event]) => event.message)).toEqual([installationQueueWaitingMessage, 'Grok CLI 安装已取消'])
   })
 })
 

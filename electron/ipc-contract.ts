@@ -1128,7 +1128,7 @@ export interface CodexDesktopLaunchProgress {
 }
 
 export interface CodexDesktopInstallProgress {
-  phase: 'downloading' | 'validating' | 'closing' | 'installing' | 'completed' | 'error'
+  phase: 'queued' | 'downloading' | 'validating' | 'closing' | 'installing' | 'completed' | 'error'
   percent: number | null
   message: string
 }

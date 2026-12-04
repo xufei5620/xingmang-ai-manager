@@ -10,6 +10,19 @@ export interface InstallationQueueEntryOptions {
    * 也不用等前面那项做完。已经轮到它的不归队列管，由任务自己看这个信号。
    */
   signal?: AbortSignal
+  /** 这一项没能马上开始时告诉卡片（见 InstallationQueueWaitNotice）。 */
+  waitNotice?: InstallationQueueWaitNotice
+}
+
+/**
+ * 前面有跟它冲突的在做或在排，这一项只能等。以前卡片上照旧写「正在安装」，客户看不出是在等
+ * （yoyo 2026-12-04）。waiting 在 enqueue 返回之前同步调一次，卡片改写「排队中」（那句在 installation-queue-copy.ts）；排过队的这一项
+ * 轮到了、任务开始之前调 started，把那句换回正在做的样子。马上开始的、复用同 key 那一次的都不调。
+ * 两个回调出错都不影响队列和任务本身。
+ */
+export interface InstallationQueueWaitNotice {
+  waiting(): void
+  started?(): void
 }
 
 /**
@@ -44,6 +57,9 @@ interface QueueEntry<T> {
   promise: Promise<T>
   /** 轮到它时摘掉「排队时取消就出队」的监听；没传信号时什么都不做。 */
   detach: () => void
+  waitNotice?: InstallationQueueWaitNotice
+  /** 进队时没能马上开始、已经告诉过卡片在排队。 */
+  waited: boolean
 }
 
 function exclusive(resource: string): InstallationQueueClaim {
@@ -55,6 +71,15 @@ function shared(resource: string): InstallationQueueClaim {
 }
 
 const everything: InstallationQueueClaims = { claims: [exclusive('*')] }
+
+/** 卡片上的提示只是旁观，它出错不能让安装本身失败，也不能卡住队列。 */
+function notifyQuietly(notice: () => void): void {
+  try {
+    notice()
+  } catch {
+    // Ignored on purpose: see above.
+  }
+}
 
 function claimsConflict(left: InstallationQueueClaims, right: InstallationQueueClaims): boolean {
   for (const a of left.claims) {
@@ -142,7 +167,7 @@ export class InstallationQueue {
     if (!key.trim()) throw new TypeError('安装队列操作名不能为空')
     const existing = this.findExisting<T>(key)
     if (existing) return existing
-    const { signal } = options
+    const { signal, waitNotice } = options
     // 进队之前就取消了的，和排着队时取消一样：不进队列，直接拒绝。
     if (signal?.aborted) return Promise.reject(signal.reason)
 
@@ -152,7 +177,9 @@ export class InstallationQueue {
       resolve = promiseResolve
       reject = promiseReject
     })
-    const entry: QueueEntry<T> = { key, claims: this.claimsOf(key), task, resolve, reject, promise, detach: () => undefined }
+    const entry: QueueEntry<T> = {
+      key, claims: this.claimsOf(key), task, resolve, reject, promise, detach: () => undefined, waitNotice, waited: false,
+    }
     if (signal) {
       const leave = () => this.leave(entry as QueueEntry<unknown>, signal.reason)
       signal.addEventListener('abort', leave, { once: true })
@@ -160,6 +187,10 @@ export class InstallationQueue {
     }
     this.pending.push(entry as QueueEntry<unknown>)
     this.startReady()
+    if (waitNotice && this.pending.includes(entry as QueueEntry<unknown>)) {
+      entry.waited = true
+      notifyQuietly(() => waitNotice.waiting())
+    }
     return promise
   }
 
@@ -232,6 +263,7 @@ export class InstallationQueue {
   }
 
   private async run(entry: QueueEntry<unknown>): Promise<void> {
+    if (entry.waited) notifyQuietly(() => entry.waitNotice?.started?.())
     try {
       entry.resolve(await entry.task())
     } catch (error) {

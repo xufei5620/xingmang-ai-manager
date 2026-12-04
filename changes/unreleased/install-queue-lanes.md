@@ -1,6 +1,6 @@
 ## 用户
 
-- 某个工具正在安装时，其他工具可照常打开，也可同时安装；无法同时进行的安装将自动排队，依次完成。
+- 某个工具正在安装时，其他工具可照常打开，也可同时安装；无法同时进行的安装将自动排队，卡片上显示「排队中，前一项安装完成后自动开始」，依次完成。
 
 ## 开发
 
@@ -14,3 +14,7 @@
 - `InstallationQueueSnapshot.activeKey` 改成 `activeKeys`（按开始先后）：退出拦截、防睡、托盘释放、重启前确认都看全部正在做的。
 - 首页：「打开」等待时那一行只点名真挡着它的任务（`cliLaunchWaitsOn` / `desktopLaunchWaitsOn`，`launch-notice.ts`），
   不再说「正在等待 Codex 桌面端 安装完成」；别的工具正在打开时，没装的工具「安装」按钮不再变灰，只拦「打开」。
+- 排队提示（yoyo 2026-12-04 回「排队字改」）：`enqueue` 新增可选的 `waitNotice`，进队时没能马上开始就同步调 `waiting`，
+  排过队的轮到时、任务开始前调 `started`。命令行工具、Node.js / Python / Git、Codex 桌面端、三个桌面客户端、Antigravity 的安装
+  排队时卡片写「排队中，前一项安装完成后自动开始」（`installation-queue-copy.ts`，进了渲染层可值导入名单），轮到了换回第一步那句。
+  Codex 桌面端安装进度、Antigravity 进度各加了 `queued` 阶段，Antigravity 另加 `preparing`。

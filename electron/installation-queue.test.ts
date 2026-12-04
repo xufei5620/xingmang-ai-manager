@@ -314,6 +314,81 @@ describe('InstallationQueue lanes', () => {
   })
 })
 
+describe('InstallationQueue wait notice', () => {
+  it('tells only the entry that has to wait, before enqueue returns, and again right before it starts', async () => {
+    // yoyo 2026-12-04：排着队的那张卡照旧写「正在安装」，看不出是在等。
+    const queue = lanes()
+    const events: string[] = []
+    const desktop = gate()
+    const notice = (name: string) => ({
+      waiting: () => { events.push(`${name}:waiting`) },
+      started: () => { events.push(`${name}:started`) },
+    })
+    const codexDesktop = queue.enqueue('desktop:codex:install', async () => {
+      events.push('codex-desktop:run')
+      await desktop.opened
+    }, { waitNotice: notice('codex-desktop') })
+    const claudeDesktop = queue.enqueue('external-client:install:claudeDesktop', async () => {
+      events.push('claude-desktop:run')
+    }, { waitNotice: notice('claude-desktop') })
+    // 跟谁都不冲突的那一项马上开始，不说排队。
+    const grok = queue.enqueue('cli:install:grok', async () => { events.push('grok:run') }, { waitNotice: notice('grok') })
+    // waiting 在 enqueue 返回之前就调了，卡片不会先闪一下「正在安装」。
+    expect(events).toEqual(['codex-desktop:run', 'claude-desktop:waiting', 'grok:run'])
+
+    await grok
+    desktop.release()
+    await Promise.all([codexDesktop, claudeDesktop])
+    expect(events).toEqual(['codex-desktop:run', 'claude-desktop:waiting', 'grok:run', 'claude-desktop:started', 'claude-desktop:run'])
+  })
+
+  it('does not tell a repeated click, which shares the entry already queued', async () => {
+    const queue = lanes()
+    const held = gate()
+    const waiting = vi.fn()
+    const first = queue.enqueue('runtime:node', () => held.opened)
+    const queued = queue.enqueue('cli:install:claude', async () => undefined, { waitNotice: { waiting } })
+    const again = queue.enqueue('cli:install:claude', async () => undefined, { waitNotice: { waiting } })
+    expect(again).toBe(queued)
+    expect(waiting).toHaveBeenCalledTimes(1)
+    held.release()
+    await Promise.all([first, queued])
+  })
+
+  it('never says started for an entry cancelled while it waits', async () => {
+    const queue = lanes()
+    const held = gate()
+    const started = vi.fn()
+    const controller = new AbortController()
+    const first = queue.enqueue('runtime:node', () => held.opened)
+    const queued = queue.enqueue('cli:install:codex', async () => undefined, {
+      signal: controller.signal,
+      waitNotice: { waiting: () => undefined, started },
+    })
+    controller.abort(new Error('cancelled'))
+    await expect(queued).rejects.toThrow('cancelled')
+    held.release()
+    await first
+    expect(started).not.toHaveBeenCalled()
+  })
+
+  it('keeps installing when the card cannot be told', async () => {
+    const queue = lanes()
+    const held = gate()
+    const first = queue.enqueue('runtime:node', () => held.opened)
+    const queued = queue.enqueue('cli:install:codex', async () => 'installed', {
+      waitNotice: {
+        waiting: () => { throw new Error('window closed') },
+        started: () => { throw new Error('window closed') },
+      },
+    })
+    held.release()
+    await first
+    await expect(queued).resolves.toBe('installed')
+    expect(queue.busy).toBe(false)
+  })
+})
+
 describe('resolveInstallationQueueClaims', () => {
   function shape(claims: InstallationQueueClaims): string[] {
     return claims.claims.map((claim) => `${claim.mode === 'exclusive' ? 'X' : 'S'}:${claim.resource}`).sort()

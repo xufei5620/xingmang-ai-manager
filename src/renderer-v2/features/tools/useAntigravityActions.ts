@@ -19,7 +19,8 @@ interface AntigravityActionsOptions {
 
 /**
  * 首页 Antigravity 两张卡上的「安装」「打开」「切回官方账号 / 改用当前账号」。进度挂在卡片上（toolbox.run，编号同卡片）；
- * 安装、打开在主进程都排同一个队（I11），前面有人在装时「打开」那一行说在等谁。
+ * 安装、打开在主进程过安装队列（I11）：同一张卡的装和开一前一后，命令行那张另等运行环境；被挡着时「打开」那一行说在等谁，
+ * 桌面端的安装排在别的系统安装程序后面时卡片写「排队中」。
  */
 export function useAntigravityActions(options: AntigravityActionsOptions) {
   const { toolsApi, toolbox, toast, session, mounted, accountEpoch, setAuth } = options

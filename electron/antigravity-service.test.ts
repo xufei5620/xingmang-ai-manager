@@ -383,6 +383,26 @@ describe('createAntigravityService install', () => {
     expect(result).toEqual({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })
   })
 
+  it('says the install is queued while another installer runs, and goes back to preparing once its turn comes', async () => {
+    // yoyo 2026-12-04「排队字改」：桌面端要跑谷歌的安装程序，同一时刻只能有一个系统安装程序在跑。
+    const progress: AntigravityProgress[] = []
+    const h = harness({
+      files: [windowsDesktop],
+      overrides: {
+        enqueue: (_key, task, options) => {
+          options?.waitNotice?.waiting()
+          options?.waitNotice?.started?.()
+          return task()
+        },
+      },
+    })
+    await h.service.install('desktop', resolveKey, (event) => progress.push(event))
+    expect(progress.slice(0, 2)).toEqual([
+      { target: 'desktop', phase: 'queued', percent: null },
+      { target: 'desktop', phase: 'preparing', percent: null },
+    ])
+  })
+
   it('keeps a finished install when the key cannot be resolved', async () => {
     const h = harness({ files: [windowsDesktop] })
     const result = await h.service.install('desktop', () => Promise.reject(new Error('服务暂时不可用')))

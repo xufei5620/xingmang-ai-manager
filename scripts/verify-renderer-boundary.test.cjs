@@ -66,6 +66,8 @@ const valueImportable = [
   'electron/git-runtime',
   // isRecord 这类最基础的输入检查，主进程和渲染层共用一份（#1071 第 3 条）；文件本身什么都不 import。
   'electron/input-guards',
+  // 排在别的安装后面时卡片上那句，主进程发安装进度、Antigravity 卡按阶段配字共用一份；文件本身什么都不 import。
+  'electron/installation-queue-copy',
   'electron/ipc-contract',
   // Mac 装新版前提醒钥匙串密码框那句，设置页确认框、必须更新那层和主进程的跳框、通知共用一份；文件本身什么都不 import。
   'electron/mac-keychain-update-copy',

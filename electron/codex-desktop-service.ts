@@ -41,6 +41,7 @@ import {
   type NativeConfigInspection,
 } from './config-files'
 import type { InstallationQueue } from './installation-queue'
+import { installationQueueWaitingMessage } from './installation-queue-copy'
 import type { QueuedAccountWork } from './account-work-gate'
 import {
   InstallCancellationRegistry,
@@ -2059,6 +2060,7 @@ export function resolveCodexDesktopUnchangedOutcome(
 }
 
 export type CodexDesktopInstallPhase =
+  | 'queued'
   | 'downloading'
   | 'validating'
   | 'closing'
@@ -3528,7 +3530,15 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         started = true
         return installCodexDesktopOperationWithProgress(target, cancellation, request)
       },
-      { signal: cancellation.signal },
+      {
+        signal: cancellation.signal,
+        // 排在别的安装后面时（同一时刻只能有一个系统安装程序在跑）卡片写「排队中」；轮到了先换回
+        //「正在安装」，装之前那几秒的检测完了，下载进度随后接上。
+        waitNotice: {
+          waiting: () => sendCodexDesktopInstallProgress(target, { phase: 'queued', percent: null, message: installationQueueWaitingMessage }),
+          started: () => sendCodexDesktopInstallProgress(target, { phase: 'downloading', percent: null, message: '正在安装' }),
+        },
+      },
     ).catch((error: unknown) => {
       if (started) throw error
       // 排着队时取消的那次直接出队，不用等前面那项装完；它没跑过，取消的那句和进度在这里补上。

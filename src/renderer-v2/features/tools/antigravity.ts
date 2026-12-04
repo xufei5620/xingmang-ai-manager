@@ -1,4 +1,5 @@
 import type { AntigravityInstallResult, AntigravityProgress, AntigravityStatus, AntigravityTarget } from '../../../../electron/ipc-contract'
+import { installationQueueWaitingMessage } from '../../../../electron/installation-queue-copy'
 import { antigravityTools, type AntigravityToolId } from '../../registry/clients'
 import { spacedName } from './model'
 import { isMissingWorkspace } from './recent-workspaces'
@@ -32,8 +33,11 @@ function antigravityName(target: AntigravityTarget): string {
 /** 点了「安装」、主进程第一条进度回来之前那一句。 */
 export const antigravityPreparingLabel = '正在确认安装版本…'
 
-// 前三句和命令行工具装的时候同一套（install-stage-text.ts），只有写设置那一步是 Antigravity 自己的。
+// 下载、校验、装上那三句和命令行工具装的时候同一套（install-stage-text.ts），排队那句和别的安装同一句
+// （installation-queue-copy.ts），只有写设置那一步是 Antigravity 自己的。
 const phaseText: Record<AntigravityProgress['phase'], string> = {
+  queued: installationQueueWaitingMessage,
+  preparing: antigravityPreparingLabel,
   downloading: '正在下载，首次下载可能需要几分钟，请勿关闭窗口…',
   verifying: '正在校验下载文件的完整性…',
   installing: '正在装到电脑上…',
