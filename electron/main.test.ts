@@ -749,14 +749,13 @@ describe('main process startup order', () => {
   })
 
   it('picks the update feed before it builds the updater, and reads service status once the updater exists', () => {
-    // 包里那份还是直连那份更新目录开机就定（签名校验也在这时装上），过桥那份（只存了历史账号时读的历史站目录）
-    // 开机只认包里写的是不是标准目录，每次检查前才看账号库；更新服务要等版本记录读好才建，
+    // 包里那份还是直连那份更新目录开机就定（签名校验也在这时装上）；更新服务要等版本记录读好才建，
     // 服务状态文件读到的结果要交给它，所以监视器建在它后面。记在本地的远程开关在第一次读之前就摆上（D83），
     // 开机头几秒点的那一下也照它拦。
     const { source } = parseWiringFile(path.join(__dirname, 'bootstrap', 'updates.ts'))
     const feed = moduleFunction(source, 'createUpdateFeed')
     const orders: Array<[ts.FunctionDeclaration, string[]]> = [
-      [feed, ['installStrictUpdateCodeSignatureVerifier', 'locateDirectUpdateFeed', 'locateHistorySiteBridgeFeed', 'createUpdateFeedRouter', 'feedRouter.use']],
+      [feed, ['installStrictUpdateCodeSignatureVerifier', 'locateDirectUpdateFeed', 'useUpdateFeedLine']],
       [innerFunction(feed, 'createUpdater'), ['createUpdateRequestGuard', 'createUpdaterService', 'updaterService.restoreServiceSwitches', 'createServiceStatusMonitor', 'serviceStatusMonitor?.start']],
     ]
     for (const [owner, order] of orders) {
@@ -767,21 +766,11 @@ describe('main process startup order', () => {
     }
   })
 
-  it('switches update feeds without touching the updater channel, and shows the bridge only which site each stored account is on', () => {
-    // electron-updater 的 channel setter 会顺手把 allowDowngrade 打开；换地址一律走 setFeedURL（update-feed-route.ts 的 setFeed）。
+  it('switches update feeds without touching the updater channel', () => {
+    // electron-updater 的 channel setter 会顺手把 allowDowngrade 打开；换地址一律走 setFeedURL，降级开关只由 updater.ts 的 checkWatched 按撤回名单设。
     const sourceText = readMainWiringSource()
     expect(sourceText).not.toMatch(/autoUpdater\.channel\s*=/)
     expect(sourceText).not.toMatch(/autoUpdater\.allowDowngrade\s*=/)
-    // 过桥只要「存着的账号各是哪个站的」：交给更新的是站点，不是账号记录（I3）。
-    const { source } = mainSource()
-    const wiring: string[] = []
-    function visit(node: ts.Node): void {
-      if (ts.isPropertyAssignment(node) && node.name.getText(source) === 'storedAccountRealms') wiring.push(node.initializer.getText(source))
-      ts.forEachChild(node, visit)
-    }
-    visit(source)
-    expect(wiring).toEqual(['async () => storedAccounts ? (await storedAccounts.list()).map((account) => account.realmId) : null'])
-    expect(source.getText()).toMatch(/\n {4}storedAccounts = vault\n/)
   })
 
   it('wires acceleration in the order each piece reads the one before it', () => {

@@ -448,8 +448,8 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       if (!saved) { markStalled(null); markOtherPackage(null); return false }
       const userId = Number(saved.userId)
       const owner = Number.isSafeInteger(userId) && userId > 0 ? { siteId: savedSite(saved), userId } : null
-      // 另一套包的账号：不连服务、不续期、不删记录（续期会换掉库里的令牌，删了过桥就认不出、装上那一套也接不上），
-      // 只记下来让界面说该装哪一套。
+      // 另一套包的账号：不连服务、不续期、不删记录（续期会换掉库里的令牌，删了客户以后装回那一套也接不上），
+      // 只记下来让界面请他登录这一套认的账号。
       if (!accepts(savedSite(saved))) { markStalled(null); markOtherPackage(savedSite(saved)); return false }
       markOtherPackage(null)
       restoring = owner

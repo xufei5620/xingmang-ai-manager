@@ -316,8 +316,7 @@ export interface MacInstallHandoff {
 
 export interface UpdateFeedRouting {
   /**
-   * 可以是异步的（星芒站那套包要先看一眼账号库，见 bootstrap/updates.ts 的「过桥」），这里等它定好再读状态文件、
-   * 再查。宿主自己限时：它一直不答，检查就一直停在「正在检查」。
+   * 可以是异步的：这里等它定好再读状态文件、再查。宿主自己限时：它一直不答，检查就一直停在「正在检查」。
    */
   prepare(): void | Promise<void>
   fallBack(error: unknown): boolean
@@ -1971,7 +1970,7 @@ export function createUpdaterService(
     // 只有本机版本被撤回时才放开降级：平时 latest.yml 哪怕被误退回旧版本，也不能让全体用户跟着「更新」回去。
     // 每次真去查之前都按这会儿的撤回名单重设一遍，放在宿主换更新地址之后：先选目录（prepare）、读状态文件，没查通
     // 换地址（fallBack、fallBackDownload）以后再查也走这里。electron-updater 设 channel 会顺手把它打开
-    // （AppUpdater 的 channel setter），过桥那个目录更可能比本机旧，不能让换地址这一步带出一次降级。
+    // （AppUpdater 的 channel setter），不能让换地址这一步带出一次降级。
     client.allowDowngrade = isWithdrawn(runtime.currentVersion)
     const pending = client.checkForUpdates()
     // electron-updater 同时只查一次：上一次没收场时再调，交回来的就是那一次（开机检查超时以后

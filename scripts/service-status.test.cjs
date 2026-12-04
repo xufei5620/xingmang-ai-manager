@@ -814,7 +814,7 @@ test('the same change is applied to each site on top of its own live file', { sk
   })
   assert.equal(run.status, 0, run.output)
   assert.equal(run.outputs.feed.sites, 'xm api')
-  // 历史站目录里还没有状态文件：照星芒站线上那份整份抄过来再改（#2272）。
+  // 历史站目录里还没有状态文件：照星芒站线上那份整份抄过来再改。
   assert.deepEqual(run.files.xm.badVersions, ['0.2.10', '0.2.26'])
   assert.equal(run.files.xm.minimumVersion, '0.2.22')
   assert.deepEqual(run.files.api.badVersions, ['0.2.10', '0.2.26'])

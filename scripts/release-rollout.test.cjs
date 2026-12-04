@@ -212,7 +212,7 @@ test('the command line labels which site the rollout is for', () => {
   assert.equal(typo.next, null)
 })
 
-// #2272：过桥的星芒包读历史站目录时整份状态文件都按它来，历史站第一次写时不能只有放量那一项。
+// 历史站那套整份状态文件都按它来，历史站第一次写时不能只有放量那一项。
 test('a history site without a status file starts from a full copy of the live xm one', () => {
   const xm = JSON.stringify({ badVersions: ['0.2.10'], minimumVersion: '0.2.22', maintenance: { active: true }, rollout: { version: '0.2.22', percent: 20 } })
   const seeded = runPlan({ site: 'api', seed: xm })

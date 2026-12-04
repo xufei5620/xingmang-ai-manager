@@ -215,8 +215,8 @@ function main(argv) {
     if (options.seed !== undefined && options.site !== 'api') throw new RolloutInputError('--seed 只给历史站（--site api）用：它线上还没有状态文件时照星芒站线上那份抄')
     // 工作流只在线上返回 404 时删掉这个文件；文件在就必须读得懂，读不懂就停在换清单之前。
     const currentText = fs.existsSync(options.current) ? fs.readFileSync(options.current, 'utf8') : null
-    // 历史站目录里还没有状态文件时（第一次两站一起发），照星芒站线上那份整份抄过来再写放量：过桥的星芒包（#2272）
-    // 读历史站目录时，维护提示、远程开关、分组对照、型号表全按这一份，只写了放量的半份会把它们都丢掉。
+    // 历史站目录里还没有状态文件时（第一次两站一起发），照星芒站线上那份整份抄过来再写放量：历史站那套的
+    // 维护提示、远程开关、分组对照、型号表全按这一份，只写了放量的半份会把它们都丢掉。
     // 星芒站那份也没有（--seed 指的文件不在）才从空白开始。抄过来的这份不管放量改不改都要写。
     const seedText = currentText === null && options.seed !== undefined && fs.existsSync(options.seed) ? fs.readFileSync(options.seed, 'utf8') : null
     const current = parseCurrentStatus(currentText ?? seedText)
