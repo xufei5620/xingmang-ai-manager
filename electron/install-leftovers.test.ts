@@ -54,11 +54,10 @@ describe('install leftover names', () => {
     // Claude Desktop 官网离线安装包那一路（claude-desktop-msix-installer.ts）两种身份下建的目录。
     expect(isInstallLeftoverName('xingmang-claude-desktop-Ab12Cd', userTemporaryLeftoverPrefixes)).toBe(true)
     expect(isInstallLeftoverName('claude-desktop-Ab12Cd', trustedCacheLeftoverPrefixes)).toBe(true)
-    // Antigravity 命令行与桌面端安装时的临时下载目录（用户临时目录与 POSIX 受信缓存）。
+    // Windows 普通权限装 Antigravity 命令行与桌面端时在用户临时目录里建的（antigravity-cli-installer.ts、
+    // antigravity-desktop-windows.ts）。
     expect(isInstallLeftoverName('xingmang-antigravity-cli-Ab12Cd', userTemporaryLeftoverPrefixes)).toBe(true)
     expect(isInstallLeftoverName('xingmang-antigravity-desktop-Ab12Cd', userTemporaryLeftoverPrefixes)).toBe(true)
-    expect(isInstallLeftoverName('antigravity-cli-Ab12Cd', trustedCacheLeftoverPrefixes)).toBe(true)
-    expect(isInstallLeftoverName('antigravity-desktop-Ab12Cd', trustedCacheLeftoverPrefixes)).toBe(true)
   })
 })
 

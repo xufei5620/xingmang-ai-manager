@@ -36,8 +36,6 @@ export const trustedCacheLeftoverPrefixes: readonly string[] = [
   'grok-binary-',
   'codex-desktop-',
   'claude-desktop-',
-  'antigravity-cli-',
-  'antigravity-desktop-',
   'node-runtime-',
   'git-runtime-',
   'python-runtime-',

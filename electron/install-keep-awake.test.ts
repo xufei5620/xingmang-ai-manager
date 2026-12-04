@@ -32,10 +32,10 @@ function fakeBlocker() {
 
 describe('isKeepAwakeInstallKey', () => {
   it('holds for downloads and installs but not for launches, uninstalls or cleanup', () => {
-    for (const key of ['runtime:node', 'runtime:python', 'runtime:git', 'desktop:codex:install', 'antigravity:install:cli', 'antigravity:install:desktop', 'cli:install:claude', 'external-client:install:cherry']) {
+    for (const key of ['runtime:node', 'runtime:python', 'runtime:git', 'desktop:codex:install', 'cli:install:claude', 'external-client:install:cherry']) {
       expect(isKeepAwakeInstallKey(key)).toBe(true)
     }
-    for (const key of ['cli:uninstall:claude', 'desktop:codex:uninstall', 'desktop:codex:launch:new:zh-CN', 'antigravity:launch:desktop', 'cli:launch:antigravity:/work', 'antigravity:install:', 'external-client:launch:cherry', 'maintenance:install-leftovers', 'cli:launch:claude']) {
+    for (const key of ['cli:uninstall:claude', 'desktop:codex:uninstall', 'desktop:codex:launch:new:zh-CN', 'external-client:launch:cherry', 'maintenance:install-leftovers', 'cli:launch:claude']) {
       expect(isKeepAwakeInstallKey(key)).toBe(false)
     }
   })

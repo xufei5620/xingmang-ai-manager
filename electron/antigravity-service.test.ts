@@ -401,26 +401,6 @@ describe('createAntigravityService install', () => {
     expect(h.writes).toEqual([])
   })
 
-  it('forwards createTemporaryDirectory with the right label for Windows CLI and desktop installs', async () => {
-    const labels: string[] = []
-    const createTemporaryDirectory = vi.fn(async (label: 'antigravity-cli' | 'antigravity-desktop') => {
-      labels.push(label)
-      return `C:\\Temp\\xingmang-${label}-abc123`
-    })
-    const installCli = vi.fn(async (options: Parameters<NonNullable<AntigravityServiceDependencies['installCli']>>[0]) => {
-      await options.createTemporaryDirectory?.()
-      return { version: '1.5.15', executablePath: windowsCli, source: 'bucket' as const }
-    })
-    const installDesktopWindows = vi.fn(async (options: Parameters<NonNullable<AntigravityServiceDependencies['installDesktopWindows']>>[0]) => {
-      await options.createTemporaryDirectory?.()
-      return { version: '2.34.0', executablePath: windowsDesktop }
-    })
-    const h = harness({ files: [windowsCli, windowsDesktop], overrides: { createTemporaryDirectory, installCli, installDesktopWindows } })
-    await h.service.install('cli', resolveKey)
-    await h.service.install('desktop', resolveKey)
-    expect(labels).toEqual(['antigravity-cli', 'antigravity-desktop'])
-  })
-
   it('installs the Mac app through the desktop source table and maps its phases', async () => {
     const progress: AntigravityProgress[] = []
     const h = harness({ platform: 'darwin', architecture: 'x64', directories: [macBundle] })

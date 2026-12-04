@@ -56,18 +56,6 @@ describe('interruptible install tasks', () => {
     expect(descriptions).toEqual(['正在安装 WorkBuddy', '正在安装 Claude Desktop', '正在安装 OpenCode'])
   })
 
-  it('names Antigravity CLI and desktop installs, and ignores Antigravity launches', () => {
-    expect(resolveInterruptibleInstallTask(snapshot('antigravity:install:cli'))).toEqual({
-      key: 'antigravity:install:cli', description: '正在安装 Antigravity 命令行', count: 1,
-    })
-    expect(resolveInterruptibleInstallTask(snapshot('antigravity:install:desktop'))).toEqual({
-      key: 'antigravity:install:desktop', description: '正在安装 Antigravity', count: 1,
-    })
-    for (const key of ['antigravity:launch:desktop', 'cli:launch:antigravity:/work', 'antigravity:install:', 'antigravity:install:unknown']) {
-      expect(resolveInterruptibleInstallTask(snapshot(key))).toBeNull()
-    }
-  })
-
   it('ignores launches and uninstalls, which lose nothing when interrupted', () => {
     const keys = ['cli:launch:codex', 'desktop:codex:launch:new:default', 'cli:uninstall:gemini', 'desktop:codex:uninstall', 'external-client:launch:workbuddy']
     for (const key of keys) expect(resolveInterruptibleInstallTask(snapshot(key, keys))).toBeNull()
@@ -113,7 +101,6 @@ describe('interruptible install tasks', () => {
     const keys = [
       'runtime:node', 'runtime:python', 'runtime:git', 'maintenance:install-leftovers',
       'desktop:codex:install', 'desktop:codex:uninstall', 'desktop:codex:reset', 'desktop:codex:launch:new:zh-CN',
-      'antigravity:install:cli', 'antigravity:install:desktop', 'antigravity:launch:desktop', 'cli:launch:antigravity:/work',
       ...providerIds.flatMap((provider) => [`cli:install:${provider}`, `cli:uninstall:${provider}`, `cli:launch:${provider}:new:/work`]),
       ...externalToolIds.flatMap((tool) => [`external-client:install:${tool}`, `external-client:launch:${tool}`]),
     ]

@@ -1236,9 +1236,6 @@ export function createSystemService(
     runCommand: executeCommand,
     // 谷歌那一路在海外，同 OpenCode 临时接上下载线路；存储桶那一路国内直连，安装器自己不包。
     withVendorDownloadRoute: (operation) => withDownloadAcceleration(null, operation),
-    // Windows 上 Antigravity 只走普通用户权限，统一走 createInstallTemporaryDirectory 落在用户临时目录；
-    // macOS 留空，沿用 CLI 安装器自己的 0o700 属主校验缓存。
-    ...(platform === 'win32' ? { createTemporaryDirectory: (label) => createInstallTemporaryDirectory(label) } : {}),
     launchWindowsTerminal: context.launchCliPowerShellForService,
     launchMacosTerminal: context.launchMacosTerminalForService,
     ...(serviceOptions.antigravityChinesePackPath ? { desktopChinesePackPath: serviceOptions.antigravityChinesePackPath } : {}),

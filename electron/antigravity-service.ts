@@ -195,8 +195,6 @@ export interface AntigravityServiceDependencies {
   log?: AntigravityServiceLog
   /** 只包谷歌那一路（加速线路）；存储桶那一路国内直连，不包。 */
   withVendorDownloadRoute?<T>(operation: () => Promise<T>): Promise<T>
-  /** 安装时下载暂存用的临时目录（由系统服务统一创建与回收，缺省由安装器各自建）。 */
-  createTemporaryDirectory?(label: 'antigravity-cli' | 'antigravity-desktop'): Promise<string>
   runCommand?: typeof runCommand
   installCli?: typeof installAntigravityCli
   installDesktopWindows?: typeof installAntigravityDesktopWindows
@@ -683,7 +681,6 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   }
 
   async function installCliNow(onProgress?: (progress: AntigravityProgress) => void): Promise<void> {
-    const createTemp = deps.createTemporaryDirectory
     const installed = await (deps.installCli ?? installAntigravityCli)({
       executionMode: deps.executionMode,
       platform,
@@ -694,7 +691,6 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       onProgress: (progress) => onProgress?.({ target: 'cli', phase: 'downloading', percent: progress.percent }),
       bucket: { onFallback: (reason) => log('warn', 'antigravity.cli.bucket-fallback', 'Antigravity 命令行存储桶这一路没走通，改去谷歌下载', { reason }) },
       ...(deps.withVendorDownloadRoute ? { withVendorDownloadRoute: deps.withVendorDownloadRoute } : {}),
-      ...(createTemp ? { createTemporaryDirectory: () => createTemp('antigravity-cli') } : {}),
     })
     log('info', 'antigravity.cli.installed', 'Antigravity 命令行已装好', {
       version: installed.version,
@@ -707,7 +703,6 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // 两个平台都先从存储桶下；为什么没走通只进运行日志（detail 开头是桶里那个包的名字）。
     const bucket = { onFallback: (detail: string) => log('warn', 'antigravity.desktop.bucket-fallback', 'Antigravity 桌面端存储桶这一路没走通，改去谷歌下载', { detail }) }
     if (platform === 'win32') {
-      const createTemp = deps.createTemporaryDirectory
       const installed = await (deps.installDesktopWindows ?? installAntigravityDesktopWindows)({
         executionMode: deps.executionMode,
         platform,
@@ -718,7 +713,6 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
         onProgress: (progress) => onProgress?.({ target: 'desktop', phase: progress.phase, percent: progress.percent }),
         bucket,
         ...(deps.withVendorDownloadRoute ? { withVendorDownloadRoute: deps.withVendorDownloadRoute } : {}),
-        ...(createTemp ? { createTemporaryDirectory: () => createTemp('antigravity-desktop') } : {}),
       })
       log('info', 'antigravity.desktop.installed', 'Antigravity 已装好', { version: installed.version })
       return
