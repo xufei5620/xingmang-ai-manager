@@ -8,6 +8,7 @@ import {
   codexDesktopLocaleNeedsChange,
   inspectCodexDesktopLocale,
   shouldAutoConfigureCodexDesktopChineseLocale,
+  shouldDefaultToCodexDesktopChineseRuntimePatch,
   readCodexDesktopLocale,
   updateCodexDesktopLocaleContent,
   writeCodexDesktopLocale,
@@ -58,6 +59,18 @@ describe('Codex Desktop locale content', () => {
       error: null,
       chineseResources: { ...resources, available: false },
     })).toBe(false)
+  })
+
+  it('defaults the runtime patch on only for a Chinese or unset locale on a healthy install with Chinese resources', () => {
+    const resources = { available: true, frontendChunk: true, menuLocale: true, pakLocale: true, resourceRoot: 'C:\\Codex' }
+    const healthy = { installed: true, configuredLocale: null, error: null, chineseResources: resources }
+    expect(shouldDefaultToCodexDesktopChineseRuntimePatch(healthy)).toBe(true)
+    expect(shouldDefaultToCodexDesktopChineseRuntimePatch({ ...healthy, configuredLocale: 'zh-CN' })).toBe(true)
+    expect(shouldDefaultToCodexDesktopChineseRuntimePatch({ ...healthy, configuredLocale: 'system' })).toBe(false)
+    expect(shouldDefaultToCodexDesktopChineseRuntimePatch({ ...healthy, configuredLocale: 'en-US' })).toBe(false)
+    expect(shouldDefaultToCodexDesktopChineseRuntimePatch({ ...healthy, installed: false })).toBe(false)
+    expect(shouldDefaultToCodexDesktopChineseRuntimePatch({ ...healthy, error: '配置不可读' })).toBe(false)
+    expect(shouldDefaultToCodexDesktopChineseRuntimePatch({ ...healthy, chineseResources: { ...resources, available: false } })).toBe(false)
   })
 
   it('treats selecting the active locale as an idempotent no-op', () => {

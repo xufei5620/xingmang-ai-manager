@@ -31,7 +31,7 @@ import { grokInstallStrategyFor } from './platform-capabilities'
 import type { DeepSeekCodexModel, DeepSeekKeyCheckResult } from './deepseek-platform'
 import { activateCodexDesktopWithCdp, injectCodexDesktopChineseLocale, withCodexDesktopCdpFailureReport, withCodexDesktopLocaleFailureReport } from './codex-desktop-cdp'
 import type { ClaudeDesktopLaunchContext } from './claude-desktop-acceleration'
-import type { CodexDesktopStartupRoute } from './codex-desktop-startup-route'
+import type { CodexDesktopStartupRoute, CodexDesktopStartupRouteContext } from './codex-desktop-startup-route'
 import type { CodexRemoteReleaseAction } from './codex-remote-service'
 import {
   createCodexDesktopService,
@@ -879,7 +879,7 @@ export interface SystemServiceOptions {
    * 拉起 Codex 桌面端之前给它启动时读中文开关的那一下找条路（codex-desktop-startup-route.ts）。给了它
    * 就由它按需连加速，prepareCodexDesktopAcceleration 不再单独调。缺省 = 旧行为。
    */
-  prepareCodexDesktopStartupRoute?: (context: { launchArgumentsUsable: boolean }) => Promise<CodexDesktopStartupRoute>
+  prepareCodexDesktopStartupRoute?: (context: CodexDesktopStartupRouteContext) => Promise<CodexDesktopStartupRoute>
   /**
    * 从星芒打开 Claude Desktop 之前先在后台替他连上加速，好让它下得到 Claude Code 程序和 Cowork 工作区
    * （#1373，claude-desktop-acceleration.ts）。实现永不抛错；缺省 = 旧行为，直接打开。

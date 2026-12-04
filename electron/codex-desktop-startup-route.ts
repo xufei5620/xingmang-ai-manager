@@ -15,6 +15,10 @@
  *    端口，让那个请求当场失败：界面还是英文，但不再白屏等半分钟。先问系统代理、再探一次：开着自己的
  *    代理或者 TUN 模式梯子的客户本来拿得到中文，不能把他们弄成英文（#976 路 A）。
  *
+ * 这次要打星芒中文补丁时（chineseByRuntimePatch）三条都不试，直接让它立刻失败：开关一读到，用密钥、没登
+ * ChatGPT 的客户一打开 Codex 设置，它那条「云端对话」连接就每秒失败重连上百次，界面卡死几分钟（2026-12-02
+ * 干净 Windows 机器上实测，Codex 26.1120 / 26.1123 都这样）。读不到开关就不卡，中文交给补丁。
+ *
  * 只管「只在启动那一下要」的客户（用星芒 Key，见 codexDesktopNeedsAccelerationOnlyAtStartup）。登
  * ChatGPT 账号的整个使用过程都要连 chatgpt.com，照旧连加速，这里不碰。启动参数只有拉起新进程时才
  * 生效，Codex 已经开着时调用方会说（launchArgumentsUsable: false），那时也照旧连加速。
@@ -412,7 +416,16 @@ export interface CodexDesktopStartupRouteCoordinator {
    * 永不抛错：调用方拿到什么都要照常打开。launchArgumentsUsable = 这次要拉起新进程，启动参数生效；
    * Codex 已经开着时传 false，只照旧连加速。
    */
-  prepare(context: { launchArgumentsUsable: boolean }): Promise<CodexDesktopStartupRoute>
+  prepare(context: CodexDesktopStartupRouteContext): Promise<CodexDesktopStartupRoute>
+}
+
+export interface CodexDesktopStartupRouteContext {
+  launchArgumentsUsable: boolean
+  /**
+   * 这次拉起的进程会打星芒中文补丁：中文不靠开关，开关请求直接让它立刻失败（只在 fastFailSupported 的平台）。
+   * 缺省 = 旧行为。
+   */
+  chineseByRuntimePatch?: boolean
 }
 
 function withTimeout<T>(operation: Promise<T>, milliseconds: number): Promise<T> {
@@ -504,7 +517,7 @@ export function createCodexDesktopStartupRouteCoordinator(
     catch { return true }
   }
 
-  async function prepare(launchArgumentsUsable: boolean): Promise<CodexDesktopStartupRoute> {
+  async function prepare(launchArgumentsUsable: boolean, chineseByRuntimePatch: boolean): Promise<CodexDesktopStartupRoute> {
     if (!launchArgumentsUsable && options.skipAccelerationWhenRunning && await startupOnly()) {
       log('info', 'codex-desktop.startup-route.already-running', 'Codex 已经开着，中文开关在它启动时已经读过，不连加速')
       return noCodexDesktopStartupRoute
@@ -512,6 +525,11 @@ export function createCodexDesktopStartupRouteCoordinator(
     if (!launchArgumentsUsable || !options.launchArgumentsSupported || !await startupOnly()) {
       await accelerate()
       return noCodexDesktopStartupRoute
+    }
+    if (chineseByRuntimePatch && options.fastFailSupported) {
+      // 开着梯子、本来连得上的客户也一样：读到开关就会卡，见文件头。
+      log('info', 'codex-desktop.startup-route.runtime-patch', '这次中文由星芒补丁负责，让 Codex 启动时读开关的那一下立刻失败，免得打开设置时卡住')
+      return { kind: 'fast-fail', hostResolverRules: buildCodexStartupHostResolverRules(fastFailPort) }
     }
     const tunnel = await tryTunnel()
     if (tunnel) return tunnel
@@ -527,7 +545,7 @@ export function createCodexDesktopStartupRouteCoordinator(
 
   return {
     async prepare(context) {
-      try { return await prepare(context.launchArgumentsUsable) }
+      try { return await prepare(context.launchArgumentsUsable, context.chineseByRuntimePatch === true) }
       catch (error) {
         log('warn', 'codex-desktop.startup-route.failed', '准备 Codex 启动参数时出错，按普通方式打开', failureDetail(error))
         return noCodexDesktopStartupRoute
