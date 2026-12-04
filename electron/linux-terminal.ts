@@ -249,6 +249,17 @@ export interface LinuxTerminalScriptPlan {
    * 脚本再 unset 一次，免得命令窗口程序自己环境里的那份补上来；缺省 = 不 unset。
    */
   clearedEnvironmentKeys?: readonly string[]
+  /**
+   * 窗口里的几行固定说明：跑之前打的、成功退出和失败退出后打的。缺省＝打开 AI 工具的说法（cli-exit-hint.ts）；
+   * 装星芒新版本那一次换成自己的（linux-update-handoff.ts）。只收固定文案，原样经 printf 打出。
+   */
+  messages?: LinuxTerminalMessages
+}
+
+export interface LinuxTerminalMessages {
+  before?: readonly string[]
+  success: readonly string[]
+  failure: readonly string[]
 }
 
 export interface LinuxTerminalLaunchPlan extends Omit<LinuxTerminalScriptPlan, 'launcherPath'> {}
@@ -329,6 +340,11 @@ function printLines(lines: readonly string[], indent: string): string[] {
   return lines.map((line) => `${indent}printf '%s\\n' ${quotePosixArgument(line)}`)
 }
 
+// An if/else branch with no command in it is a syntax error in sh.
+function printBranch(lines: readonly string[]): string[] {
+  return lines.length ? printLines(lines, '  ') : ['  :']
+}
+
 /**
  * Only the listed variables are ever written, so only their values are checked.
  * Everything else, including names a shell cannot export such as the
@@ -364,6 +380,11 @@ function assertLinuxTerminalPlan(plan: LinuxTerminalLaunchPlan): void {
       throw new TypeError(`environment ${requiredKey} is required`)
     }
   }
+  const { before = [], success = [], failure = [] } = plan.messages ?? {}
+  // Same reason as the title: printf hands each line to the terminal verbatim.
+  if ([...before, ...success, ...failure].some((line) => /[\u0000-\u001f\u007f-\u009f]/.test(line))) {
+    throw new TypeError('messages must be printable text')
+  }
 }
 
 /** Builds the short-lived POSIX sh launcher that the terminal runs. */
@@ -376,6 +397,7 @@ export function buildLinuxTerminalScript(plan: LinuxTerminalScriptPlan): string 
   ]
   const environmentExports = exportedEnvironment(plan.env)
     .map(([key, value]) => `export ${key}=${quotePosixArgument(value)}`)
+  const messages = plan.messages ?? { success: cliExitHintLines.normal, failure: cliExitHintLines.unexpected }
 
   return [
     '#!/bin/sh',
@@ -399,13 +421,14 @@ export function buildLinuxTerminalScript(plan: LinuxTerminalScriptPlan): string 
     // 不 exec：工具退出后还要留在脚本里补一句中文，再等回车关窗口。trap 让 sh 在用户按
     // Ctrl+C 时不跟着工具一起被打断；它是处理函数不是忽略，工具照旧收到默认的 SIGINT。
     "trap ':' INT",
+    ...printLines(messages.before ?? [], ''),
     'cli_exit_code=0',
     `${[plan.executable, ...plan.argv].map(quotePosixArgument).join(' ')} || cli_exit_code=$?`,
     "printf '\\n'",
     'if [ "$cli_exit_code" -eq 0 ]; then',
-    ...printLines(cliExitHintLines.normal, '  '),
+    ...printBranch(messages.success),
     'else',
-    ...printLines(cliExitHintLines.unexpected, '  '),
+    ...printBranch(messages.failure),
     'fi',
     'xingmang_close_window',
     '',

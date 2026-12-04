@@ -196,6 +196,7 @@
 - `linux-terminal.ts` — Linux 上「打开」工具：找命令窗口程序（按桌面、系统默认、再按表，只搜 PATH 里的绝对目录）、写一次性 sh 启动脚本、等脚本删掉自己才算打开；启动脚本文件的写入与清理和 macOS 共用 `terminal-launcher-files.ts`（Linux 版拆分 ⑤）
 - `linux-grok.ts` — Grok 的 Linux 安装核对与卸载：没有 codesign，改为和 npm 官方锁校验过的平台包逐字节对账，再核版本；链接快照与回滚复用 `macos-grok.ts`（Linux 版拆分 ③）
 - `linux-deb-update.ts` — Linux 上星芒自己怎么更新：只有用 .deb 装的才自动更新，下好的包交给这台电脑自己的软件包安装器去装；不用 electron-updater 的 DebUpdater（它从 PATH 找 pkexec、拼 shell 以 root 跑 dpkg），星芒从头到尾不提权
+- `linux-update-handoff.ts` — Linux 上把下好的星芒新版本交出去（首发拦路项 S1）：先复制到「下载」里只有本人进得去的「星芒更新」文件夹、按签过名的 SHA-512 再核一遍，再问 xdg-mime 默认拿什么打开 .deb；是认得的安装程序就交给它，解压软件或问不出来就开命令窗口跑 `sudo apt install`（复用 `linux-terminal.ts`），都不行打开文件夹；交出去记一笔，下次打开版本没变就在更新卡上说清楚、改走命令窗口，装上了删掉复制的那份
 - `linux-password-store.ts` — Chromium 不认识的桌面（i3、LXQt、远程会话、deepin 新名字）会把 safeStorage 退成明文后端，登录就记不住；只在这时、且系统声明了 Secret Service 时改用 gnome-libsecret，已认识的桌面和 KDE 一律不换（换了会读不出以前加密的文件）
 - `linux-tray-host.ts` — 启动时问会话总线有没有托盘接收方（`org.kde.StatusNotifierWatcher`），只跑固定路径的 dbus-send / gdbus（I1、I14）；没有就不建托盘、关窗直接退出（Linux 版拆分 ⑩）
 - `linux-autostart.ts` — Linux 的开机自动启动：写 XDG autostart 里的 .desktop 文件，读写走 safe-local-data；用户在系统里停用了只报「登记了但没生效」，不替他改回来（Linux 版拆分 ⑩）

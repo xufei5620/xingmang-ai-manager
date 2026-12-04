@@ -445,7 +445,7 @@ export function quitInstallPrompt(version: string | null, installMethod: UpdateI
       message: rollbackVersion
         ? `建议回退的 ${rollbackVersion} 版已下载，是否立即安装？`
         : version ? `新版本 ${version} 已下载，是否立即安装？` : '新版本已下载，是否立即安装？',
-      detail: '星芒将先关闭，再打开系统安装窗口：请在其中点击「安装」并输入开机密码。安装完成后，请从应用菜单重新打开星芒。如暂不安装，下次退出时将再次询问。',
+      detail: '星芒将先关闭，再打开安装窗口：请按窗口中的提示操作并输入开机密码。安装完成后，请从应用菜单重新打开星芒。如暂不安装，下次退出时将再次询问。',
       buttons: ['关闭并安装', '退出，下次再安装'],
     }
   }

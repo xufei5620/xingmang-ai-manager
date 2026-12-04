@@ -6,6 +6,9 @@
  * `pkexec /bin/bash -c 'dpkg -i …'`，pkexec/sudo 是从 PATH 里找的，dpkg 失败还会以 root
  * 跑 `apt-get install -f -y`；同步执行，授权窗口弹着的时候整个界面卡住。系统安装程序
  * 自己弹窗确认、自己问开机密码，权限边界留在系统手里，星芒从头到尾不提权。
+ *
+ * 默认程序装不了 .deb（Ubuntu 24.04 原装交给解压软件）时，改为在命令窗口里让客户自己输密码跑
+ * `sudo apt install`，同样不经星芒提权，见 linux-update-handoff.ts。
  */
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import fs from 'node:fs'
@@ -76,11 +79,14 @@ function isRootControlled(stats: OpenerStats): boolean {
 }
 
 /**
- * 找到系统的「用默认程序打开」：解析到的文件和它所在的目录都必须归 root、别人改不了，
+ * 在几个固定的绝对路径里找一个系统程序：解析到的文件和它所在的目录都必须归 root、别人改不了，
  * 否则不用。找不到返回 null。
  */
-export function resolveSystemPackageOpener(fileSystem: OpenerFileSystem = nativeOpenerFileSystem): string | null {
-  for (const candidate of systemOpenerCandidates) {
+export function resolveRootControlledExecutable(
+  candidates: readonly string[],
+  fileSystem: OpenerFileSystem = nativeOpenerFileSystem,
+): string | null {
+  for (const candidate of candidates) {
     try {
       const resolved = fileSystem.realpathSync(candidate)
       if (!path.isAbsolute(resolved)) continue
@@ -94,6 +100,11 @@ export function resolveSystemPackageOpener(fileSystem: OpenerFileSystem = native
     }
   }
   return null
+}
+
+/** 找到系统的「用默认程序打开」（xdg-open），规矩见 resolveRootControlledExecutable。 */
+export function resolveSystemPackageOpener(fileSystem: OpenerFileSystem = nativeOpenerFileSystem): string | null {
+  return resolveRootControlledExecutable(systemOpenerCandidates, fileSystem)
 }
 
 // The opener is a same-user GUI launch, so the session's display, D-Bus and XDG
@@ -124,17 +135,22 @@ function installerError(code: SystemInstallerError['code'], message: string): Sy
 const packageMissingMessage = '未找到已下载的安装包，可能已被清理软件删除。请点击「重新下载」重试。'
 
 /**
+ * 安装窗口、命令窗口都没打开、替他打开了安装包所在文件夹时的那句（S1）。不让他双击：走到这一步多半是
+ * 系统默认拿解压软件打开安装包（Ubuntu 24.04 原装就是这样），双击还是解压窗口。
+ */
+export const systemInstallerRevealedMessage = '无法自动打开安装窗口，已为您打开安装包所在的文件夹。请右键点击其中的安装包，用「软件安装」或「应用中心」打开并完成安装；如仍无法安装，请联系客服。'
+
+/**
  * 没交出去时给客户的那句话。`revealed`＝已经替他打开了安装包所在的文件夹，这时给出
- * 一条自己就能走通的路：双击安装包。
+ * 一条自己就能走通的路（systemInstallerRevealedMessage）。
  */
 export function systemInstallerFailureMessage(code: SystemInstallerError['code'], revealed: boolean): string {
   if (code === 'UPDATE_PACKAGE_PATH_MISSING') return packageMissingMessage
+  if (revealed) return systemInstallerRevealedMessage
   const reason = code === 'UPDATE_SYSTEM_INSTALLER_MISSING'
     ? '本机未找到可安装 .deb 安装包的程序。'
     : '无法打开本机的安装程序。'
-  return revealed
-    ? `${reason}已为您打开安装包所在文件夹，请双击其中的安装包进行安装；如仍无法安装，请联系客服。`
-    : `${reason}请点击「重新安装」重试；如仍无法解决，请联系客服。`
+  return `${reason}请点击「重新安装」重试；如仍无法解决，请联系客服。`
 }
 
 /**
@@ -148,7 +164,7 @@ export function systemInstallerExitError(code: number | null): SystemInstallerEr
 }
 
 /** 安装包在交出去之前还得是那个普通文件：不是链接、只有一个硬链接、确实是 .deb。 */
-function assertHandoffPackage(packagePath: string, lstat: (target: string) => fs.Stats): void {
+export function assertHandoffPackage(packagePath: string, lstat: (target: string) => fs.Stats = fs.lstatSync): void {
   if (!path.isAbsolute(packagePath) || packagePath.includes('\0') || path.extname(packagePath).toLowerCase() !== '.deb') {
     throw installerError('UPDATE_SYSTEM_INSTALLER_FAILED', systemInstallerFailureMessage('UPDATE_SYSTEM_INSTALLER_FAILED', false))
   }
@@ -177,9 +193,10 @@ export interface OpenWithSystemInstallerOptions {
 }
 
 /**
- * 用系统默认程序打开安装包。安装程序在这个函数返回之前就已经拉起（同步 spawn）：退出
- * 确认里选了「安装并退出」时，软件紧接着就退了，等不到任何 await。返回的 Promise 在
- * 安装程序看起来起来了时 resolve，早早失败退出时 reject（SystemInstallerError）。
+ * 用系统默认程序打开安装包。安装程序在这个函数返回之前就已经拉起（同步 spawn）。返回的 Promise 在
+ * 安装程序看起来起来了时 resolve，早早失败退出时 reject（SystemInstallerError）。交给它之前要先复制、
+ * 复核、问默认程序（linux-update-handoff.ts），退出确认里选了「关闭并安装」的那次由 main.ts 等着交接
+ * 落定再退。
  */
 export function openWithSystemInstaller(options: OpenWithSystemInstallerOptions): Promise<void> {
   try {

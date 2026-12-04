@@ -518,12 +518,13 @@ export interface UpdaterRuntime {
   /** 见 UpdateInstallMethod。不传＝安装器接手退出（Windows、Mac 的旧行为）。 */
   installMethod?: UpdateInstallMethod
   /**
-   * 'system-installer' 通道：把下载时已经核对过 SHA-512 的安装包交给系统安装程序。
-   * 必须在返回之前就把安装程序拉起来（退出确认里选「安装并退出」时，紧接着软件就退了，
-   * 等不到任何 await）；返回的 Promise resolve＝安装窗口已经交出去，reject＝没交出去，
-   * 软件照常开着，报安装失败。
+   * 'system-installer' 通道：把下载时已经核对过 SHA-512 的安装包交给系统安装程序（Linux 上先复制到
+   * 「下载」里、按 sha512 再核一遍，再按系统默认程序决定交给安装窗口还是命令窗口，见
+   * linux-update-handoff.ts）。返回的 Promise resolve＝安装窗口已经交出去，reject＝没交出去，
+   * 软件照常开着，报安装失败；带 code UPDATE_PACKAGE_PATH_MISSING / UPDATE_PACKAGE_CHANGED 的回到重新下载。
+   * 退出确认里选「关闭并安装」的那次，宿主等这个结果落定再退（main.ts 的 installDownloadedUpdate）。
    */
-  openSystemInstaller?: (packagePath: string) => Promise<void>
+  openSystemInstaller?: (updatePackage: { path: string; sha512: string; version: string }) => Promise<void>
   /** 安装窗口交出去之后把软件关掉：安装包要替换的正是这个软件自己的文件。 */
   quitAfterSystemInstaller?: () => void
 }
@@ -1007,6 +1008,8 @@ export const updateInstallLaunchTimeoutCode = 'UPDATE_INSTALL_LAUNCH_TIMEOUT'
 export const updateHandoffQuitTimeoutCode = 'UPDATE_HANDOFF_QUIT_TIMEOUT'
 export const updateInstallCancelledMessage = '已取消安装。新版本已下载完成，可随时点击「重新安装」。'
 export const updatePackageChangedMessage = '安装包在安装前发生变化，为确保安全已停止安装。请点击「重新下载」。'
+// Linux 交出去以后星芒没自己关掉。交给的可能是系统安装窗口，也可能是命令窗口（S1），说法两种都对。
+export const systemInstallerNotQuitMessage = '安装窗口已打开，但星芒未能自动关闭。请按安装窗口中的提示操作并输入开机密码；安装完成后，请关闭星芒并重新打开。'
 export const updateInstallNotQuitMessage = '安装程序已准备就绪，但星芒未能自动关闭。请稍后点击「重新安装」重试。'
 export const updatePreviousInstallFailedMessage = '新版本上次未能安装完成。请点击「重新安装」重试；如仍失败，请联系客服。'
 const windowsInstallLaunchFailedMessage = '新版本安装失败：安装程序未能启动，可能是 Windows 授权窗口被关闭。请点击「重新安装」重试，授权窗口弹出时请点击「是」。'
@@ -1533,13 +1536,13 @@ export function createUpdaterService(
   // handed to the desktop's own package installer instead, which owns the
   // password prompt and the privilege boundary; this process stays unprivileged.
   const launchSystemInstaller = (): boolean => {
-    const packagePath = verifiedPackage?.path ?? null
+    const updatePackage = verifiedPackage
     // 安装包没了要重来的是下载：停在「已下载」只会让「重新安装」一遍遍撞同一堵墙。
     const packageMissing = () => {
       try { runtime.installQuitAborted?.() } catch { /* The rejection below is what the user needs to see. */ }
       rejectDownloadedUpdate('UPDATE_PACKAGE_PATH_MISSING', updatePackageMissingMessage)
     }
-    if (!packagePath) {
+    if (!updatePackage) {
       packageMissing()
       return false
     }
@@ -1548,19 +1551,30 @@ export function createUpdaterService(
       return false
     }
     const failed = (error: unknown) => {
-      if ((error as { code?: unknown } | null)?.code === 'UPDATE_PACKAGE_PATH_MISSING') packageMissing()
-      else reportInstallFailure(error)
+      const code = (error as { code?: unknown } | null)?.code
+      if (code === 'UPDATE_PACKAGE_PATH_MISSING') {
+        packageMissing()
+        return
+      }
+      // 交出去之前复核没过（S1 复制出来的那份跟签过名的 SHA-512 对不上）：跟 Windows 一样回到重新下载。
+      if (code === 'UPDATE_PACKAGE_CHANGED') {
+        try { runtime.installQuitAborted?.() } catch { /* The rejection below is what the user needs to see. */ }
+        const detail = (error as { detail?: unknown } | null)?.detail
+        rejectDownloadedUpdate('UPDATE_PACKAGE_CHANGED', updatePackageChangedMessage, typeof detail === 'string' ? detail : undefined)
+        return
+      }
+      reportInstallFailure(error)
     }
     let opening: Promise<void>
     try {
-      opening = runtime.openSystemInstaller(packagePath)
+      opening = runtime.openSystemInstaller({ path: updatePackage.path, sha512: updatePackage.sha512, version: updatePackage.version })
     } catch (error) {
       failed(error)
       return false
     }
     void opening.then(() => {
       if (disposed || !installRequested) return
-      startInstallWatchdog('安装窗口已打开，但星芒未能自动关闭。请在安装窗口中点击「安装」并输入开机密码；安装完成后，请关闭星芒并重新打开。')
+      startInstallWatchdog(systemInstallerNotQuitMessage)
       runtime.quitAfterSystemInstaller?.()
     }, (error: unknown) => {
       if (disposed || !installRequested) return
