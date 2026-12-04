@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { antigravityCliLaunchQueueKey, antigravityDesktopLaunchQueueKey, antigravityInstallQueueKey } from './antigravity-service'
 import type { SleepBlocker } from './cli-keep-awake'
 import {
   createInstallKeepAwake,
@@ -38,6 +39,14 @@ describe('isKeepAwakeInstallKey', () => {
     for (const key of ['cli:uninstall:claude', 'desktop:codex:uninstall', 'desktop:codex:launch:new:zh-CN', 'external-client:launch:cherry', 'maintenance:install-leftovers', 'cli:launch:claude']) {
       expect(isKeepAwakeInstallKey(key)).toBe(false)
     }
+  })
+
+  it('holds while Antigravity is downloading, but not while it is only being opened', () => {
+    expect(isKeepAwakeInstallKey(antigravityInstallQueueKey('cli'))).toBe(true)
+    expect(isKeepAwakeInstallKey(antigravityInstallQueueKey('desktop'))).toBe(true)
+    expect(isKeepAwakeInstallKey(antigravityDesktopLaunchQueueKey)).toBe(false)
+    expect(isKeepAwakeInstallKey(antigravityCliLaunchQueueKey('/work', 'darwin'))).toBe(false)
+    expect(isKeepAwakeInstallKey('antigravity:install:')).toBe(false)
   })
 
   it('also holds when an install is only waiting behind a launch', () => {
