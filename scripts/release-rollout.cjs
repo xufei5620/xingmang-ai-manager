@@ -210,7 +210,7 @@ function main(argv) {
     if (!options.version || !options.artifacts || !options.current || !options.output) {
       throw new RolloutInputError('用法：release-rollout.cjs plan --version <版本> --rollout <比例> --artifacts <产物目录> --live <线上清单目录> --current <状态文件> --output <新状态文件> [--summary <file>] [--site xm|api] [--seed <星芒站线上那份>]')
     }
-    // 0.2.26 起两个站各有一份状态文件，按站各算一遍（--site xm|api），说的话和作业摘要里带上是哪个站。
+    // 0.2.27 起两个站各有一份状态文件，按站各算一遍（--site xm|api），说的话和作业摘要里带上是哪个站。
     const label = options.site === undefined ? null : siteLabel(options.site)
     if (options.seed !== undefined && options.site !== 'api') throw new RolloutInputError('--seed 只给历史站（--site api）用：它线上还没有状态文件时照星芒站线上那份抄')
     // 工作流只在线上返回 404 时删掉这个文件；文件在就必须读得懂，读不懂就停在换清单之前。

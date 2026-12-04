@@ -6,7 +6,7 @@
 # 只改这次选了或填了的那几项，其余字段照线上原样保留。凭据与正式发布共用
 # release 环境（同一个 R2 前缀），所以每次运行都要产品所有者点一次 Approve。
 #
-# 两个站（0.2.26 起，yoyo 2026-12-03 选「两包」）：星芒站那套包读 xingmang-manager/service-status.json，
+# 两个站（0.2.27 起，yoyo 2026-12-03 选「两包」）：星芒站那套包读 xingmang-manager/service-status.json，
 # 历史站那套读 xingmang-manager-api/service-status.json，各是各的。「改哪套包」默认两套都改：这次填的
 # 改动分别套在两份上，两份各自没提到的字段照各自线上原样保留；最低版本各比各的更新清单。只想改一边
 # 就选那一边。批准还是一次。
@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       site:
-        description: 改哪套包的状态文件（0.2.26 起每版出星芒站、历史站两套包，各读各的）
+        description: 改哪套包的状态文件（0.2.27 起每版出星芒站、历史站两套包，各读各的）
         type: choice
         default: 'both: 两套包都改（平时选这个）'
         options:

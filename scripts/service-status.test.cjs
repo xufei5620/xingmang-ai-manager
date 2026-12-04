@@ -119,7 +119,7 @@ test('the workflow keeps free text out of the shell and publishes only the statu
   }
   const uploads = job.steps.filter((step) => /aws s3/.test(step.run ?? ''))
   assert.equal(uploads.length, 1)
-  // 0.2.26 起两个站各传各的目录：前缀只能是这两个之一，和 publish-release 一致。
+  // 0.2.27 起两个站各传各的目录：前缀只能是这两个之一，和 publish-release 一致。
   assert.match(uploads[0].run, /"s3:\/\/\$R2_BUCKET\/\$prefix\/service-status\.json"/)
   assert.match(uploads[0].run, /^\s*xm\) prefix=\$OBJECT_PREFIX ;;$/m)
   assert.match(uploads[0].run, /^\s*api\) prefix=\$API_OBJECT_PREFIX ;;$/m)
@@ -737,7 +737,7 @@ function describeFeaturesLine(status) {
   return describeStatus(status).at(-1)
 }
 
-// 0.2.26 起两个站各一份状态文件（yoyo 2026-12-03 选「两包」）：预览那几步真的跑一遍，curl 桩按目录分站。
+// 0.2.27 起两个站各一份状态文件（yoyo 2026-12-03 选「两包」）：预览那几步真的跑一遍，curl 桩按目录分站。
 function runPreview({ site = 'both: 两套包都改（平时选这个）', minimum = '', bad = '', live = {}, historyLive = {} }) {
   const workflow = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'service-status.yml'), 'utf8'))
   const steps = workflow.jobs.preview.steps.filter((step) => step.run)
