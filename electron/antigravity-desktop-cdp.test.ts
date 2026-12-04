@@ -1,12 +1,16 @@
 import fc from 'fast-check'
+import net from 'node:net'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildAntigravityDesktopDebugArguments,
   classifyAntigravityDebugPortOwnership,
+  isAntigravityDebugPortOpen,
   isAntigravityInterfacePage,
   parseAntigravityDebugPortListeners,
+  parseWindowsAntigravityDebugPortListeners,
   pickAntigravityDebugPort,
   resolveMacAntigravityDebugPortListeners,
+  resolveWindowsAntigravityDebugPortListeners,
   validateAntigravityBrowserEndpoint,
   watchAntigravityDesktopChinese,
   type AntigravityCdpSocket,
@@ -209,6 +213,77 @@ describe('Antigravity debugging port helpers', () => {
     await expect(resolveMacAntigravityDebugPortListeners(port, { env: {}, run: async (spec) => result(spec, 'n127.0.0.1:1\n') })).rejects.toThrow('看不懂')
   })
 
+  // netstat -a -n -o on a Simplified Chinese Windows: the header comes out in the console code page, which is
+  // mojibake through UTF-8, and the state column may be translated; only addresses and the PID are read.
+  const netstatTable = [
+    '',
+    '\uFFFD\uFFFD\uFFFD\uFFFD\uFFFD\uFFFD',
+    '',
+    '  \uFFFD\uFFFD\uFFFD\uFFFD  \uFFFD\uFFFD\uFFFD\uFFFD\uFFFD\uFFFD  \uFFFD\uFFFD\uFFFD\uFFFD\uFFFD\uFFFD  \uFFFD\uFFFD  PID',
+    '  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1100',
+    `  TCP    127.0.0.1:${port}        0.0.0.0:0              ABHÖREN         ${processId}`,
+    `  TCP    127.0.0.1:${port}        127.0.0.1:50999        ESTABLISHED     ${processId}`,
+    `  TCP    127.0.0.1:50999        127.0.0.1:${port}        ESTABLISHED     9`,
+    `  TCP    127.0.0.1:${port}        127.0.0.1:51000        TIME_WAIT       0`,
+    `  TCP    [::1]:${port}            [::]:0                 LISTENING       ${processId}`,
+    `  UDP    0.0.0.0:${port}          *:*                                    77`,
+  ].join('\r\n')
+
+  it('reads netstat into listeners on the port, whatever language the header and state are in', () => {
+    expect(parseWindowsAntigravityDebugPortListeners(netstatTable, port)).toEqual([
+      { processId, address: `127.0.0.1:${port}` },
+      { processId, address: `[::1]:${port}` },
+    ])
+    expect(classifyAntigravityDebugPortOwnership(parseWindowsAntigravityDebugPortListeners(netstatTable, port) ?? [], port, processId)).toBe('owned')
+    // Nobody on the port yet, while Windows still listens on its own ports.
+    expect(parseWindowsAntigravityDebugPortListeners('  TCP    0.0.0.0:135   0.0.0.0:0   LISTENING   1100', port)).toEqual([])
+  })
+
+  it('refuses a netstat table it cannot read rather than reading it as nobody listening', () => {
+    expect(parseWindowsAntigravityDebugPortListeners('', port)).toBeNull()
+    expect(parseWindowsAntigravityDebugPortListeners('Active Connections\r\n  Proto  Local Address  Foreign Address  State  PID', port)).toBeNull()
+    for (const pid of ['', '0', 'abc', '99999999999']) {
+      expect(parseWindowsAntigravityDebugPortListeners(`  TCP    127.0.0.1:${port}   0.0.0.0:0   LISTENING   ${pid}`, port)).toBeNull()
+    }
+  })
+
+  it('reports a second listener or one beyond loopback so the port is refused', () => {
+    const squatted = `  TCP    0.0.0.0:${port}   0.0.0.0:0   LISTENING   77\r\n  TCP    127.0.0.1:${port}   0.0.0.0:0   LISTENING   ${processId}`
+    const listeners = parseWindowsAntigravityDebugPortListeners(squatted, port) ?? []
+    expect(listeners).toEqual([{ processId: 77, address: `0.0.0.0:${port}` }, { processId, address: `127.0.0.1:${port}` }])
+    expect(classifyAntigravityDebugPortOwnership(listeners, port, processId)).toBe('refused')
+    const anyAddress = parseWindowsAntigravityDebugPortListeners(`  TCP    0.0.0.0:${port}   0.0.0.0:0   LISTENING   ${processId}`, port) ?? []
+    expect(classifyAntigravityDebugPortOwnership(anyAddress, port, processId)).toBe('refused')
+  })
+
+  it('asks the system netstat with the trusted environment', async () => {
+    const calls: Array<{ spec: CommandSpec, options: Parameters<typeof runCommand>[1] }> = []
+    const result = (spec: CommandSpec, stdout: string): CommandResult => ({ executable: spec.executable, argv: [...spec.argv], exitCode: 0, signal: null, stdout, stderr: '', outputBytes: stdout.length, durationMs: 1 })
+    const listing: typeof runCommand = async (spec, options) => {
+      calls.push({ spec, options })
+      return result(spec, netstatTable)
+    }
+    const netstatExecutable = 'C:\\Windows\\System32\\netstat.exe'
+    await expect(resolveWindowsAntigravityDebugPortListeners(port, { env: { PATH: 'C:\\evil', NODE_OPTIONS: '--require x' }, netstatExecutable, run: listing }))
+      .resolves.toEqual([{ processId, address: `127.0.0.1:${port}` }, { processId, address: `[::1]:${port}` }])
+    expect(calls[0].spec).toEqual({ executable: netstatExecutable, argv: ['-a', '-n', '-o'] })
+    expect(calls[0].options).toEqual(expect.objectContaining({ trustedOnly: true, windowsHide: true }))
+    expect(calls[0].options?.env?.NODE_OPTIONS).toBeUndefined()
+    await expect(resolveWindowsAntigravityDebugPortListeners(port, { env: {}, netstatExecutable, run: async (spec) => result(spec, '') })).rejects.toThrow('看不懂 netstat')
+  })
+
+  it('tells whether anyone listens on the loopback port without sending anything', async () => {
+    const received: Buffer[] = []
+    const server = net.createServer((socket) => { socket.on('data', (chunk) => received.push(chunk)) })
+    await new Promise<void>((resolve) => server.listen({ host: '127.0.0.1', port: 0 }, () => resolve()))
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('no port')
+    await expect(isAntigravityDebugPortOpen(address.port)).resolves.toBe(true)
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await expect(isAntigravityDebugPortOpen(address.port)).resolves.toBe(false)
+    expect(received).toEqual([])
+  })
+
   it('treats only Antigravity\'s own interface pages as places for the script', () => {
     const page = (url: string, type = 'page') => isAntigravityInterfacePage({ targetId: 'T', type, url })
     expect(page('https://127.0.0.1:50123/')).toBe(true)
@@ -275,6 +350,35 @@ describe('watchAntigravityDesktopChinese', () => {
     expect(evaluation?.params).toEqual({ expression: injection, returnByValue: true, awaitPromise: false })
     expect(logs).toContainEqual({ level: 'info', event: 'antigravity.desktop.chinese.applied', detail: { port, pages: 1, translated: 7, version: '1.0.3', depth: 'deep' } })
     expect(socket.closedByUs).toBe(false)
+  })
+
+  it('asks who owns the port only once someone listens on it', async () => {
+    let checks = 0
+    const resolveListeners = vi.fn(async () => [{ processId, address: `127.0.0.1:${port}` }])
+    const { watch } = start({ portOpen: async () => ++checks >= 3, resolveListeners })
+    await expect(watch.settled).resolves.toEqual(expect.objectContaining({ status: 'applied' }))
+    expect(checks).toBe(3)
+    expect(resolveListeners).toHaveBeenCalledTimes(1)
+  })
+
+  it('still refuses a squatted port that answers the cheap check', async () => {
+    const createWebSocket = vi.fn()
+    const { watch, fetch: fetchImpl } = start({
+      portOpen: async () => true,
+      resolveListeners: async () => [{ processId: 77, address: `127.0.0.1:${port}` }],
+      createWebSocket,
+    })
+    await expect(watch.settled).resolves.toEqual(expect.objectContaining({ status: 'skipped', reason: 'port-refused' }))
+    expect(fetchImpl).not.toHaveBeenCalled()
+    expect(createWebSocket).not.toHaveBeenCalled()
+  })
+
+  it('stops waiting once the deadline passes with nobody answering the cheap check', async () => {
+    let clock = 0
+    const resolveListeners = vi.fn(async () => [])
+    const { watch } = start({ portOpen: async () => false, resolveListeners, now: () => (clock += 10_000) })
+    await expect(watch.settled).resolves.toEqual({ status: 'skipped', reason: 'not-ready' })
+    expect(resolveListeners).not.toHaveBeenCalled()
   })
 
   it('gives up without connecting when another process listens on the port', async () => {
@@ -392,6 +496,28 @@ describe('watchAntigravityDesktopChinese', () => {
 })
 
 describe('Antigravity debugging port with random inputs', () => {
+  it('never lets a netstat table pass a port that a second process or a non-loopback address also listens on', () => {
+    const row = fc.record({
+      address: fc.constantFrom(`127.0.0.1:${port}`, `[::1]:${port}`, `0.0.0.0:${port}`, `[::]:${port}`, `10.0.0.2:${port}`, `127.0.0.1:${port + 1}`, '0.0.0.0:135'),
+      remote: fc.constantFrom('0.0.0.0:0', '[::]:0', `127.0.0.1:${port}`, '8.8.8.8:443'),
+      state: fc.constantFrom('LISTENING', 'ABHÖREN', 'ESTABLISHED', 'TIME_WAIT'),
+      pid: fc.oneof(fc.constant(processId), fc.integer({ min: 0, max: 100_000 })),
+    })
+    fc.assert(fc.property(fc.array(row, { maxLength: 8 }), (rows) => {
+      const table = rows.map((entry) => `  TCP    ${entry.address}   ${entry.remote}   ${entry.state}   ${entry.pid}`).join('\r\n')
+      const listeners = parseWindowsAntigravityDebugPortListeners(table, port)
+      if (listeners === null) return
+      if (classifyAntigravityDebugPortOwnership(listeners, port, processId) !== 'owned') return
+      for (const entry of rows) {
+        const listening = entry.remote === '0.0.0.0:0' || entry.remote === '[::]:0' || entry.state === 'LISTENING'
+        if (!listening || !entry.address.endsWith(`:${port}`)) continue
+        expect(entry.pid).toBe(processId)
+        expect([`127.0.0.1:${port}`, `[::1]:${port}`]).toContain(entry.address)
+      }
+    }))
+  })
+
+
   it('never counts a port as owned unless every listener is the started process on loopback and the same port', () => {
     const listener = fc.record({
       processId: fc.oneof(fc.constant(processId), fc.integer({ min: 1, max: 100_000 })),
