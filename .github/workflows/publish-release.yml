@@ -167,10 +167,9 @@ jobs:
           CONFIRM_VERSION: ${{ inputs.confirm_version }}
           PLATFORMS: ${{ inputs.platforms }}
           PUBLISH_LINUX: ${{ vars.XINGMANG_PUBLISH_LINUX }}
-          # 代码里的 Linux 暂停：非空时，仓库变量开着也不许这次带 Linux 对外发。代码只能把 Linux
-          # 关上、打不开它（打开仍只认仓库变量）。解除时删掉这一行，连同
-          # scripts/publish-workflow-config.test.cjs 里钉住它的那条。
-          LINUX_PUBLISH_HOLD: 'yoyo 2026-11-09 定「Linux先不发」，等 Ubuntu 上的自动更新修好、真机点过再发'
+          # 代码里的 Linux 暂停（LINUX_PUBLISH_HOLD）：在这里加一行非空的值，仓库变量开着也不许这次
+          # 带 Linux 对外发。代码只能把 Linux 关上、打不开它（打开仍只认仓库变量）。2026-11-09 yoyo
+          # 定「Linux先不发」时挂过，Linux 首发前解除；要再挂，照原来那样写一行理由。
           DISPATCH_REF: ${{ github.ref }}
           SHIPPED_SHA: ${{ github.sha }}
         run: |

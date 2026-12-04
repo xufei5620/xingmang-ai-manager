@@ -1179,12 +1179,11 @@ test('a Linux-only run with Linux publishing off neither checks nor reserves a t
 })
 
 test('while Linux is held back in code, a run that would ship Linux stops before any tag is looked at', posixOnly, () => {
-  // yoyo 2026-11-09「Linux先不发」。仓库变量只有能改仓库设置的人能动，代码里的这道暂停只能
-  // 把 Linux 关上：开关开着、这次又选了 Linux，就在占 tag、出包之前停下。解除暂停时删掉
-  // 工作流里那一行和这一条。
-  const hold = planStep.env.LINUX_PUBLISH_HOLD
-  assert.equal(typeof hold, 'string')
-  assert.match(hold, /Linux先不发/)
+  // 仓库变量只有能改仓库设置的人能动，代码里的这道暂停只能把 Linux 关上：开关开着、这次又选了
+  // Linux，就在占 tag、出包之前停下。2026-11-09 yoyo「Linux先不发」时在工作流里挂过一行，
+  // Linux 首发前解除了；机制留着，要再挂时在工作流里写回一行理由就生效，这里拿一句假的理由测它。
+  assert.match(planStep.run, /LINUX_PUBLISH_HOLD:-/)
+  const hold = '测试用的暂停理由'
   for (const platforms of ['all', 'linux']) {
     for (const publishLinux of ['true', 'TRUE']) {
       const run = runPlanStep({ platforms, publishLinux, linuxHold: hold })
