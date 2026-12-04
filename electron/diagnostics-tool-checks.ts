@@ -22,6 +22,7 @@ import { relayLineNames, scannedCodexDesktopStatus, type DiagnosticsContext } fr
 import { pathForDisplay, pathOrIdentifierForDisplay, safeUrlForDisplay } from './diagnostics-redaction'
 import { gitMissingImpact, gitMissingNotice } from './git-runtime'
 import { commandLineToolsShimNotice, xcodeLicensePendingNotice } from './macos-command-line-tools'
+import { platformCapabilitiesFor } from './platform-capabilities'
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 import { relayProviderBaseUrlEquals, relaySiteEndpointChoices, resolveRelaySite, type RelayEndpointId } from './relay-sites'
 import { resolveWindowsPowerShellExecutable } from './windows-elevation'
@@ -194,7 +195,10 @@ export function reconcileNodeRuntimeWithClis(items: DiagnosticItem[]): Diagnosti
 }
 
 export function buildToolChecks(context: DiagnosticsContext): CheckDefinition[] {
-  const { dependencies, displayRoots, platform, providerRoots, inspectProvider, toolSite, toolRoute, providerInspections, scanned, inspectTool } = context
+  const { dependencies, displayRoots, platform, arch, providerRoots, inspectProvider, toolSite, toolRoute, providerInspections, scanned, inspectTool } = context
+  // 这台电脑打不开 Codex 桌面端（Linux）时首页没有它那张卡（renderer-v2 的 presentTools 看的是同一个开关），
+  // 检查页再列「未安装 · 去处理」，点了跳到首页什么也找不到（Linux 首发盘点 C），所以不出这一项。
+  const desktopSupported = platformCapabilitiesFor(platform, arch).codexDesktop.launch
   const probeDesktop = dependencies.inspectCodexDesktop ?? defaultInspectCodexDesktop
   const inspectDesktop = (signal: AbortSignal): Promise<DiagnosticToolStatus> => {
     const known = scanned ? scannedCodexDesktopStatus(scanned) : null
@@ -255,10 +259,10 @@ export function buildToolChecks(context: DiagnosticsContext): CheckDefinition[] 
         }
       },
     })),
-    {
+    ...(desktopSupported ? [{
       code: 'CODEX_DESKTOP',
       title: 'Codex 桌面端',
-      run: async (signal) => {
+      run: async (signal: AbortSignal): Promise<CheckOutcome> => {
         const status = await inspectDesktop(signal)
         return {
           state: status.installed ? 'pass' : 'warn',
@@ -270,7 +274,7 @@ export function buildToolChecks(context: DiagnosticsContext): CheckDefinition[] 
           },
         }
       },
-    },
+    } satisfies CheckDefinition] : []),
     ...activeProviderIds.map<CheckDefinition>((provider) => ({
       code: `PROVIDER_${provider.toUpperCase()}`,
       title: `${cliCatalog[provider].name} 连接设置`,
