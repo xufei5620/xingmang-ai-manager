@@ -902,7 +902,7 @@ try { Get-ItemProperty -LiteralPath 'Registry::${key}' | Out-Null; 'read' } catc
 
 const { buildEnsureUserPathScript, buildRemoveUserPathScript } = compiled('windows-cli-shell-access')
 const { buildClearUserProxyScript } = compiled('stale-proxy-environment')
-const { buildClearProviderOverridesScript } = compiled('diagnostic-fixes')
+const { buildClearProviderOverridesScript, buildFindProviderOverridesScript } = compiled('diagnostic-fixes')
 const {
   antigravityEnvironmentClearVariable,
   antigravityEnvironmentValueVariable,
@@ -1007,6 +1007,10 @@ checks.push(['the user environment scripts leave the same registry values behind
       await setUserEnvironmentValue('OPENAI_BASE_URL', 'REG_EXPAND_SZ', 'http://%XINGMANG_SMOKE_HOST%:9')
       await setUserEnvironmentValue('CODEX_HOME', 'REG_DWORD', '1')
     }, buildClearProviderOverridesScript(), { XINGMANG_CLEAR_OVERRIDES: 'ANTHROPIC_BASE_URL;OPENAI_BASE_URL;CODEX_HOME;NOT_AN_OVERRIDE' }, watchedOverrides],
+    // What the clean-up looks at again after it fails: names only, and the same
+    // values count as set (a string kind; CODEX_HOME's DWORD does not).
+    ['find the provider overrides', () => setUserEnvironmentValue('ANTHROPIC_BASE_URL', 'REG_EXPAND_SZ', 'http://%XINGMANG_SMOKE_HOST%:9'),
+      buildFindProviderOverridesScript(), { XINGMANG_FIND_OVERRIDES: 'ANTHROPIC_BASE_URL;OPENAI_BASE_URL;CODEX_HOME;NOT_AN_OVERRIDE' }, watchedOverrides],
     ['write the Antigravity settings', async () => {
       await setUserEnvironmentValue('AGY_LLM_GATEWAY_URL', 'REG_EXPAND_SZ', 'https://%XINGMANG_SMOKE_HOST%')
       await setUserEnvironmentValue('AGY_LLM_GATEWAY_API_KEY', 'REG_DWORD', '1')
@@ -1113,6 +1117,11 @@ checks.push(['the user environment scripts leave the same registry values behind
     label: 'clear the provider overrides',
     answer: ['cleared:ANTHROPIC_BASE_URL;OPENAI_BASE_URL', 'machine:'],
     state: { ANTHROPIC_BASE_URL: null, OPENAI_BASE_URL: null, CODEX_HOME: { kind: 'REG_DWORD', value: '1' } },
+  })
+  assert.deepEqual(byLabel.get('find the provider overrides'), {
+    label: 'find the provider overrides',
+    answer: ['user:ANTHROPIC_BASE_URL', 'machine:'],
+    state: { ANTHROPIC_BASE_URL: { kind: 'REG_EXPAND_SZ', value: 'http://%XINGMANG_SMOKE_HOST%:9' }, OPENAI_BASE_URL: null, CODEX_HOME: { kind: 'REG_DWORD', value: '1' } },
   })
 }])
 
