@@ -9,6 +9,7 @@ import { inspectProviderConfig, providerConfigPaths, saveProviderConfig } from '
 import { isInstallCancelledError } from './install-cancellation'
 import type { InstallLeftoverSweepResult } from './install-leftovers'
 import type { InstallationQueueSnapshot } from './installation-queue'
+import { installationQueueWaitingMessage } from './installation-queue-copy'
 import type { MacosCodexAppInspection } from './macos-codex-app'
 import { createRelayEndpointRoutingSnapshot, relayProviderBaseUrls } from './relay-sites'
 import { createSystemService, type SystemServiceOptions } from './system-service'
@@ -138,7 +139,7 @@ describe('cancelCodexDesktopInstall', () => {
     await leftovers.started
     const target = rendererTarget()
     const install = service.installCodexDesktop(target).catch((error: unknown) => error)
-    expect(service.inspectInstallationQueue()).toEqual({ activeKey: 'maintenance:install-leftovers', pendingKeys: ['desktop:codex:install'] })
+    expect(service.inspectInstallationQueue()).toEqual({ activeKeys: ['maintenance:install-leftovers'], pendingKeys: ['desktop:codex:install'] })
 
     expect(service.cancelCodexDesktopInstall()).toEqual({ cancelled: true, reason: null })
     const error = await install
@@ -146,7 +147,7 @@ describe('cancelCodexDesktopInstall', () => {
     expect((error as Error).message).toBe('Codex 桌面端安装已取消')
     expect(target.send).toHaveBeenCalledWith('desktop:codex-install-progress', expect.objectContaining({ phase: 'error', message: 'Codex 桌面端安装已取消' }))
     // 出队了，排在前面的清理照旧挂着，再点一次就是没有在装的了。
-    expect(service.inspectInstallationQueue()).toEqual({ activeKey: 'maintenance:install-leftovers', pendingKeys: [] })
+    expect(service.inspectInstallationQueue()).toEqual({ activeKeys: ['maintenance:install-leftovers'], pendingKeys: [] })
     expect(service.cancelCodexDesktopInstall().cancelled).toBe(false)
 
     leftovers.release()
@@ -157,12 +158,12 @@ describe('cancelCodexDesktopInstall', () => {
 describe('resetCodexDesktop', () => {
   it.each(['darwin', 'linux'] as const)('refuses on %s inside the installation queue, since only Windows can reset the app', async (platform) => {
     const { service } = createFixture({ platform })
-    const activeKeys: Array<string | null> = []
-    service.onInstallationQueueChange((snapshot) => { activeKeys.push(snapshot.activeKey) })
+    const activeKeys: string[][] = []
+    service.onInstallationQueueChange((snapshot) => { activeKeys.push(snapshot.activeKeys) })
 
     await expect(service.resetCodexDesktop()).rejects.toThrow('仅 Windows 上的 Codex 桌面端支持一键重置')
     // 重置会动桌面端的安装，和安装、卸载排同一条队（I11）。
-    expect(activeKeys).toEqual(['desktop:codex:reset', null])
+    expect(activeKeys).toEqual([['desktop:codex:reset'], []])
   })
 })
 
@@ -379,10 +380,66 @@ describe('cancelExternalClientInstall', () => {
       tool: 'opencode', phase: 'error', message: (error as Error).message,
     }))
     // 只取消点的那一家。
-    expect(service.inspectInstallationQueue()).toEqual({ activeKey: 'maintenance:install-leftovers', pendingKeys: [] })
+    expect(service.inspectInstallationQueue()).toEqual({ activeKeys: ['maintenance:install-leftovers'], pendingKeys: [] })
 
     leftovers.release()
     await cleanup
+  })
+})
+
+describe('installation queue lanes', () => {
+  // yoyo 2026-12-04：别的事占着安装队列时，不相干的打开照样马上做；系统服务用的是分道的那条队列。
+  it('runs a Codex launch right away while an unrelated job holds the installation queue', async () => {
+    const leftovers = heldLeftoverSweep()
+    const { service } = createFixture({ sweepInstallLeftovers: leftovers.sweep })
+    const cleanup = service.cleanupInstallLeftovers()
+    await leftovers.started
+
+    await expect(service.enqueueCodexRemoteLaunch(async () => 'launched')).resolves.toBe('launched')
+    // 要往下载目录里放东西的照旧等清理做完。
+    const install = service.installExternalClient('opencode', rendererTarget()).catch((error: unknown) => error)
+    expect(service.inspectInstallationQueue()).toEqual({ activeKeys: ['maintenance:install-leftovers'], pendingKeys: ['external-client:install:opencode'] })
+    service.cancelExternalClientInstall('opencode')
+    await install
+
+    leftovers.release()
+    await cleanup
+  })
+
+  it('writes the queued sentence on every install card that has to wait, and nothing more once cancelled', async () => {
+    // yoyo 2026-12-04「排队字改」：排着队的那张卡以前照旧写「正在安装」，看不出是在等。
+    const leftovers = heldLeftoverSweep()
+    const { service } = createFixture({ sweepInstallLeftovers: leftovers.sweep })
+    const cleanup = service.cleanupInstallLeftovers()
+    await leftovers.started
+
+    const cliTarget = rendererTarget()
+    const desktopTarget = rendererTarget()
+    const clientTarget = rendererTarget()
+    const installs = [
+      service.installCli('grok', cliTarget).catch((error: unknown) => error),
+      service.installCodexDesktop(desktopTarget).catch((error: unknown) => error),
+      service.installExternalClient('opencode', clientTarget).catch((error: unknown) => error),
+    ]
+    expect(service.inspectInstallationQueue().pendingKeys).toEqual(['cli:install:grok', 'desktop:codex:install', 'external-client:install:opencode'])
+    expect(cliTarget.send).toHaveBeenLastCalledWith('cli:install-progress', {
+      provider: 'grok', state: 'output', message: installationQueueWaitingMessage, percent: undefined,
+    })
+    expect(desktopTarget.send).toHaveBeenLastCalledWith('desktop:codex-install-progress', {
+      phase: 'queued', percent: null, message: installationQueueWaitingMessage,
+    })
+    expect(clientTarget.send).toHaveBeenLastCalledWith('external-clients:install-progress', {
+      tool: 'opencode', phase: 'queued', message: installationQueueWaitingMessage, percent: null,
+    })
+
+    service.cancelCliInstall('grok')
+    service.cancelCodexDesktopInstall()
+    service.cancelExternalClientInstall('opencode')
+    for (const outcome of await Promise.all(installs)) expect(isInstallCancelledError(outcome)).toBe(true)
+    leftovers.release()
+    await cleanup
+    // 排着队时取消的那几个没跑过：最后一句是「已取消」，不会再冒出轮到了的那句。
+    expect(cliTarget.send.mock.calls.map(([, event]) => event.message)).toEqual([installationQueueWaitingMessage, 'Grok CLI 安装已取消'])
   })
 })
 
@@ -395,12 +452,12 @@ describe('onInstallationQueueChange', () => {
 
     const cleanup = service.cleanupInstallLeftovers()
     await leftovers.started
-    expect(snapshots).toEqual([{ activeKey: 'maintenance:install-leftovers', pendingKeys: [] }])
+    expect(snapshots).toEqual([{ activeKeys: ['maintenance:install-leftovers'], pendingKeys: [] }])
     leftovers.release()
     await cleanup
     expect(snapshots).toEqual([
-      { activeKey: 'maintenance:install-leftovers', pendingKeys: [] },
-      { activeKey: null, pendingKeys: [] },
+      { activeKeys: ['maintenance:install-leftovers'], pendingKeys: [] },
+      { activeKeys: [], pendingKeys: [] },
     ])
 
     unsubscribe()

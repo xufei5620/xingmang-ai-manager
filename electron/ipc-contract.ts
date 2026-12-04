@@ -8,10 +8,10 @@ export type { VideoStudioPlan, VideoStudioPlanAspect, VideoStudioPlanShot } from
 import type { ExternalDeepLink } from './external-deep-links'
 import type { SavedAccountSummary } from './saved-accounts'
 import type { WeixinLoginPollInput, WeixinLoginSnapshot } from './codex-remote-weixin-login-state'
-import type { StaleProxyClearResult } from './stale-proxy-environment'
+import type { ClosedProxyHint, StaleProxyClearResult } from './stale-proxy-environment'
 import type { DiagnosticFixKind, DiagnosticFixResult } from './diagnostic-fixes'
 import type { DeepSeekKeyCheckResult } from './deepseek-platform'
-export type { StaleProxyClearResult } from './stale-proxy-environment'
+export type { ClosedProxyHint, StaleProxyClearResult } from './stale-proxy-environment'
 export type { DiagnosticFixKind, DiagnosticFixResult } from './diagnostic-fixes'
 import type {
   ConfigBackupPreview as StoredConfigBackupPreview,
@@ -1128,7 +1128,7 @@ export interface CodexDesktopLaunchProgress {
 }
 
 export interface CodexDesktopInstallProgress {
-  phase: 'downloading' | 'validating' | 'closing' | 'installing' | 'completed' | 'error'
+  phase: 'queued' | 'downloading' | 'validating' | 'closing' | 'installing' | 'completed' | 'error'
   percent: number | null
   message: string
 }
@@ -1832,6 +1832,11 @@ export interface XingmangInvokeContract {
    */
   clearStaleProxySettings: IpcInvokeDefinition<'diagnostics:clear-stale-proxy', [], StaleProxyClearResult>
   /**
+   * 开机那张「电脑中的代理设置已失效」提示：本进程环境里指向没开的本机代理的那个端口，没有为 null。
+   * 没有入参；只读本进程环境、试连本机端口，不起子进程，只交端口不交原值。
+   */
+  getClosedProxyHint: IpcInvokeDefinition<'diagnostics:closed-proxy-hint', [], ClosedProxyHint | null>
+  /**
    * 检查页「打开文件夹」：「文档」不让写时，新项目或 AI 作品改放的那个文件夹。
    * 入参只是「哪一个」，路径由主进程自己算（I5）。返回 false = 没打开。
    */
@@ -2206,6 +2211,7 @@ export const ipcInvokeChannels = {
   checkExternalClientConnection: 'diagnostics:check-external-connection',
   getAccountKeyOptions: 'account:get-key-options',
   clearStaleProxySettings: 'diagnostics:clear-stale-proxy',
+  getClosedProxyHint: 'diagnostics:closed-proxy-hint',
   openDiagnosticFolder: 'diagnostics:open-folder',
   fixDiagnostic: 'diagnostics:fix',
   chooseExtensionDirectory: 'extensions:choose-directory',

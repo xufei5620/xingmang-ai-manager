@@ -4087,7 +4087,7 @@ describe.runIf(process.platform === 'linux')('Linux managed npm install', () => 
     await service.installCli('codex', { isDestroyed: () => false, send: vi.fn() })
     // The sweep queued after every successful install; it must be done before the later one is queued.
     await vi.waitFor(() => expect(sweep).toHaveBeenCalledTimes(1))
-    await vi.waitFor(() => expect(service.inspectInstallationQueue().activeKey).toBeNull())
+    await vi.waitFor(() => expect(service.inspectInstallationQueue().activeKeys).toEqual([]))
     rm.mockRestore()
 
     expect(runtimeLog.log).toHaveBeenCalledWith('warn', 'install', 'cli.install.transaction-cleanup-failed', expect.any(String), expect.objectContaining({ provider: 'codex' }))
@@ -5512,7 +5512,7 @@ describe('CLI launch queue key', () => {
     await install
     await expect(Promise.all([home, doubleClick, resume])).resolves.toEqual(['home', 'home', 'resume'])
     expect(ran).toEqual(['home', 'resume'])
-    expect(resolveInterruptibleInstallTask({ activeKey: buildCliLaunchQueueKey('codex', first, 'new'), pendingKeys: [] })).toBeNull()
+    expect(resolveInterruptibleInstallTask({ activeKeys: [buildCliLaunchQueueKey('codex', first, 'new')], pendingKeys: [] })).toBeNull()
   })
 })
 

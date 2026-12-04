@@ -6832,6 +6832,45 @@ test('startup environment check says nothing when every finding is only worth a 
   } finally { await page.close() }
 })
 
+// 12-04 yoyo 选的「开机提醒」：开机环境检查默认关着，装着 Codex 桌面端时顺手查一下电脑中的代理设置，指向本机、
+// 那个代理却没开就在角落说一句（字是他认过的），点进去落在检查页那一行；状态栏跟检查页一个数。
+test('a proxy setting that points at a closed local proxy gets a corner notice that lands on its row of the check page', async () => {
+  const page = await open('closedProxy=1')
+  try {
+    const notice = page.getByTestId('startup-notice-closed-proxy')
+    await notice.waitFor()
+    await notice.getByText('电脑中的代理设置已失效', { exact: true }).waitFor()
+    await notice.getByText('电脑中设置了一个代理（本机 7890 端口），但该代理当前未运行。Codex 桌面端等桌面软件将无法连接，建议清除这条旧设置。', { exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'getClosedProxyHint').length), 1)
+    await stubHealthReport(page, [
+      { code: 'XINGMANG_NETWORK', title: '星芒服务连接', state: 'pass', summary: '连接正常' },
+      { code: 'RUNTIME_PYTHON', title: 'Python', state: 'warn', summary: '还没装 Python', details: { installed: false } },
+      { code: 'PROXY_ENVIRONMENT', title: '电脑中的代理设置', state: 'warn', summary: '电脑中设置了一个代理（本机 7890 端口），但该代理当前未运行。', details: { fix: 'clear-user-proxy' } },
+    ])
+    await notice.getByRole('button', { name: '立即查看', exact: true }).click()
+    await page.getByTestId('page-health').waitFor()
+    await page.waitForFunction(() => document.querySelector('[data-testid="page-health"] [data-anchor="PROXY_ENVIRONMENT"]')?.getAttribute('data-anchor-focus') === 'true')
+    await page.getByTestId('health-summary').getByText('检查完成：1 项需要处理', { exact: true }).waitFor()
+    await expect.poll(() => page.getByTestId('statusbar-environment').textContent()).toBe('1 项需要处理')
+    await expect.poll(() => page.getByTestId('startup-notice-closed-proxy').count()).toBe(0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the closed proxy is not asked about when the startup check covers it or Codex desktop is not installed', async () => {
+  for (const query of ['closedProxy=1&diagnostics=1', 'closedProxy=1&desktopDetectionFailed=1']) {
+    const page = await open(query)
+    try {
+      await page.getByTestId('page-home').waitFor()
+      // 结论是异步落地的：给它一拍，免得在提示出现之前就断言「没有」。
+      await page.waitForTimeout(100)
+      assert.equal(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'getClosedProxyHint').length), 0, query)
+      assert.equal(await page.getByTestId('startup-notice-closed-proxy').count(), 0, query)
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
 test('a failed startup environment check stays out of the way while the manual one still reports', async () => {
   const page = await open('diagnostics=1&diagnosticsFail=1')
   try {

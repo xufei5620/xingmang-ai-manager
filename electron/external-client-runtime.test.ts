@@ -8,6 +8,7 @@ import { buildClaudeDesktopOtherVolumeMessage, buildExternalClientLaunchResult, 
 import type { ExternalToolId } from './external-tool-config'
 import { isInstallCancelledError } from './install-cancellation'
 import { InstallationQueue } from './installation-queue'
+import { installationQueueWaitingMessage } from './installation-queue-copy'
 import * as pathIdentity from './path-identity'
 import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } from './powershell-constrained-language'
 import * as safeLocalData from './safe-local-data'
@@ -324,9 +325,11 @@ describe('external desktop client lifecycle', () => {
     const error = await Promise.race([settled, Promise.resolve('still waiting for the install ahead')])
     expect(isInstallCancelledError(error)).toBe(true)
     expect((error as Error).message).toBe('OpenCode 安装已取消')
-    expect(progress.map((event) => event.phase)).toEqual(['queued', 'error'])
+    // 先是「已加入安装队列」，前面有人在装就接着写「排队中」（yoyo 2026-12-04「排队字改」），取消后最后一句是「已取消」。
+    expect(progress.map((event) => event.phase)).toEqual(['queued', 'queued', 'error'])
+    expect(progress[1]).toMatchObject({ phase: 'queued', message: installationQueueWaitingMessage })
     expect(progress.at(-1)).toMatchObject({ phase: 'error', message: 'OpenCode 安装已取消' })
-    expect(queue.snapshot()).toEqual({ activeKey: 'existing-runtime-install', pendingKeys: [] })
+    expect(queue.snapshot()).toEqual({ activeKeys: ['existing-runtime-install'], pendingKeys: [] })
     expect(f.execute).not.toHaveBeenCalled()
     expect(f.runtime.cancelInstall('opencode')).toEqual({ cancelled: false, reason: '该工具当前没有正在进行的安装。' })
     blocker.resolve()
@@ -939,7 +942,7 @@ describe('external desktop client lifecycle', () => {
     f.setInventory([appx()])
     await f.runtime.launch('claudeDesktop')
     expect(f.launchProcess).toHaveBeenCalledWith(expect.objectContaining({ executable: explorer, argv: ['shell:AppsFolder\\Claude_pzs8sxrjxfjjc!Claude'] }))
-    expect(queue.snapshot()).toEqual({ activeKey: 'cli:install:claude', pendingKeys: [] })
+    expect(queue.snapshot()).toEqual({ activeKeys: ['cli:install:claude'], pendingKeys: [] })
     gate.resolve()
     await otherInstall
   })

@@ -613,11 +613,19 @@ const methods = {
   downloadUpdate: async () => ({ phase: 'downloading' as const, currentVersion: '0.1.31', availableVersion: '0.1.32', releaseName: null, releaseNotesText: null, checkedAt: new Date().toISOString(), progress: null, error: null, development: true }),
   // 已知31：带 installPostponed 时当作还有工具在装、客户在主进程问的那一句里点了「继续安装」。
   installUpdate: async () => ({ accepted: true as const, ...(query.has('installPostponed') ? { postponed: true as const } : {}) }),
+  // 状态栏、侧栏角标和开机提示按检查页「需要处理」那一组数（diagnosticsCountsOf），所以几项跟三档的数对得上：
+  // ?diagnosticIssues 是「待处理」，?diagnosticWarnings 是没装的工具（归「可选」）。
   runDiagnostics: async () => {
     if (query.has('diagnosticsFail')) throw new Error('本机环境检查没有跑完')
     const fail = Number(query.get('diagnosticIssues') ?? 0)
     const warn = Number(query.get('diagnosticWarnings') ?? 0)
-    return { version: 1, generatedAt: new Date().toISOString(), durationMs: 1, counts: { pass: 1, warn: Number.isFinite(warn) ? warn : 0, fail: Number.isFinite(fail) ? fail : 0, error: 0 }, items: [] }
+    const failCount = Number.isFinite(fail) && fail > 0 ? fail : 0
+    const warnCount = Number.isFinite(warn) && warn > 0 ? warn : 0
+    const items = [
+      ...Array.from({ length: failCount }, (_, index) => ({ code: `FIXTURE_ISSUE_${index + 1}`, title: `示例问题 ${index + 1}`, state: 'fail' as const, summary: '本地测试里的一项待处理', durationMs: 1 })),
+      ...Array.from({ length: warnCount }, (_, index) => ({ code: `CLI_FIXTURE_${index + 1}`, title: `示例工具 ${index + 1}`, state: 'warn' as const, summary: '未安装', details: { installed: false }, durationMs: 1 })),
+    ]
+    return { version: 1, generatedAt: new Date().toISOString(), durationMs: 1, counts: { pass: 1, warn: warnCount, fail: failCount, error: 0 }, items }
   },
   reportRendererError: async () => undefined,
   // 三个工具各跑一遍：真实用户多半只配了一两个，所以夹具默认给出「两个能用、
@@ -1212,6 +1220,8 @@ const methods = {
   saveAiVideo: async () => ({ saved: true }),
   openAiVideo: async () => undefined,
   openDiagnosticFolder: async () => true,
+  // 开机那张失效代理提示（装着 Codex 桌面端、开机环境检查关着时才问）：?closedProxy 时电脑中有一条指向本机 7890、没开的代理。
+  getClosedProxyHint: async () => query.has('closedProxy') ? { port: 7890 } : null,
   // 视频工作台一打开就读一次价格表（确认框里那句「预计约」）；这里一行都没有，确认框照旧只报余额。?chatVideo 时有那个视频模型按次的价。
   getAccountPriceList: async () => ({ rows: query.has('chatVideo') ? [{ model: 'grok-imagine-video-1.5', group: 'fixture-group', kind: 'call' as const, perCall: 0.25 }] : [] }),
   listCanvasProjects: async () => structuredClone(canvasProjects),

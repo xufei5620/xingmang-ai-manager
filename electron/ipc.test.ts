@@ -141,7 +141,7 @@ function serviceStub(): SystemService {
     cachedExternalClients: vi.fn(async () => []),
     getLastExternalClients: vi.fn(() => null),
     checkExternalClientConnection: vi.fn() as never,
-    inspectInstallationQueue: vi.fn(() => ({ activeKey: null, pendingKeys: [] })),
+    inspectInstallationQueue: vi.fn(() => ({ activeKeys: [], pendingKeys: [] })),
     onInstallationQueueChange: vi.fn(() => () => undefined),
     enqueueCodexRemoteLaunch: vi.fn() as never,
     cleanupInstallLeftovers: vi.fn(async () => ({ removed: 0, freedBytes: 0, failed: 0 })),
@@ -8397,6 +8397,21 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
     })
   })
 
+  describe('diagnostics:closed-proxy-hint', () => {
+    // 开机那张失效代理提示：渲染层什么都不传，主进程只交回一个端口。
+    it('hands back only what the main process found, whatever the renderer sends', async () => {
+      const closedProxyHint = vi.fn(async () => ({ port: 7890 }))
+      register(serviceStub(), undefined, undefined, undefined, undefined, undefined, {}, {
+        diagnosticsService: {
+          run: vi.fn(), checkConnection: vi.fn(), checkExternalConnection: vi.fn(), exportLatest: vi.fn(), closedProxyHint,
+        },
+      })
+      const handler = electronMocks.handlers.get('diagnostics:closed-proxy-hint')!
+      await expect(handler(trustedEvent(), { HTTPS_PROXY: 'http://127.0.0.1:1' })).resolves.toEqual({ port: 7890 })
+      expect(closedProxyHint).toHaveBeenCalledExactlyOnceWith()
+    })
+  })
+
   describe('storage:inspect and storage:clean', () => {
     // 「星芒占用空间」那张卡只能说是哪一行、清哪一样，给不了路径（I5）。
     it('turns away anything but a known row or target before measuring or deleting', async () => {
@@ -11131,6 +11146,7 @@ describe('IPC channel log and account policies', () => {
         'desktop:codex-locale-status',
         'desktop:codex-permissions-status',
         'desktop:codex-status',
+        'diagnostics:closed-proxy-hint',
         'library:list',
         'repository:get-context',
         'runtime-logs:list',

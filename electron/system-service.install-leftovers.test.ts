@@ -150,10 +150,10 @@ describe('cleaning up downloads left by interrupted installs', () => {
 
     const pending = service.cleanupInstallLeftovers()
     await vi.waitFor(() => expect(sweep).toHaveBeenCalled())
-    expect(service.inspectInstallationQueue().activeKey).toBe('maintenance:install-leftovers')
+    expect(service.inspectInstallationQueue().activeKeys).toEqual(['maintenance:install-leftovers'])
     release()
     await pending
-    expect(service.inspectInstallationQueue().activeKey).toBeNull()
+    expect(service.inspectInstallationQueue().activeKeys).toEqual([])
   })
 
   it('swallows a failing sweep and records it for next time', async () => {
@@ -213,7 +213,7 @@ describe('the manual clean on the storage card', () => {
     const automatic = service.cleanupInstallLeftovers()
     await vi.waitFor(() => expect(sweep).toHaveBeenCalledTimes(1))
     const manual = service.cleanInstallLeftoversNow()
-    expect(service.inspectInstallationQueue()).toEqual({ activeKey: 'maintenance:install-leftovers', pendingKeys: ['maintenance:install-leftovers-manual'] })
+    expect(service.inspectInstallationQueue()).toEqual({ activeKeys: ['maintenance:install-leftovers'], pendingKeys: ['maintenance:install-leftovers-manual'] })
     release()
     await Promise.all([automatic, manual])
     expect(sweep.mock.calls[1]?.[1]).toEqual({ minimumAgeMs: 0 })

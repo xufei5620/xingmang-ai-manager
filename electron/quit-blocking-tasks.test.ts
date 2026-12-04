@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { antigravityCliLaunchQueueKey, antigravityDesktopLaunchQueueKey, antigravityInstallQueueKey } from './antigravity-service'
 import { providerIds } from './catalog'
 import { externalToolIds } from './external-client-contract'
 import { isKeepAwakeInstallKey } from './install-keep-awake'
@@ -24,7 +25,7 @@ import {
 import type { UpdateSnapshot } from './updater'
 
 function snapshot(activeKey: string | null, pendingKeys: string[] = []) {
-  return { activeKey, pendingKeys }
+  return { activeKeys: activeKey ? [activeKey] : [], pendingKeys }
 }
 
 describe('interruptible install tasks', () => {
@@ -35,6 +36,12 @@ describe('interruptible install tasks', () => {
   it('names the CLI whose installation is running', () => {
     expect(resolveInterruptibleInstallTask(snapshot('cli:install:claude'))).toEqual({
       key: 'cli:install:claude', description: '正在安装 Claude Code', count: 1,
+    })
+  })
+
+  it('finds an install running next to a launch, now that unrelated tasks run side by side', () => {
+    expect(resolveInterruptibleInstallTask({ activeKeys: ['cli:launch:claude:new:/work', 'desktop:codex:install'], pendingKeys: ['external-client:install:opencode'] })).toEqual({
+      key: 'desktop:codex:install', description: '正在安装 Codex 桌面端', count: 2,
     })
   })
 
@@ -54,6 +61,23 @@ describe('interruptible install tasks', () => {
     const descriptions = ['external-client:install:workbuddy', 'external-client:install:claudeDesktop', 'external-client:install:opencode']
       .map((key) => resolveInterruptibleInstallTask(snapshot(key))?.description)
     expect(descriptions).toEqual(['正在安装 WorkBuddy', '正在安装 Claude Desktop', '正在安装 OpenCode'])
+  })
+
+  it('names the Antigravity CLI and desktop installs the way their home cards do', () => {
+    expect(resolveInterruptibleInstallTask(snapshot(antigravityInstallQueueKey('cli')))).toEqual({
+      key: 'antigravity:install:cli', description: '正在安装 Antigravity 命令行', count: 1,
+    })
+    expect(resolveInterruptibleInstallTask(snapshot(antigravityInstallQueueKey('desktop')))).toEqual({
+      key: 'antigravity:install:desktop', description: '正在安装 Antigravity', count: 1,
+    })
+  })
+
+  it('does not block quitting while Antigravity is only being opened', () => {
+    const keys = [antigravityDesktopLaunchQueueKey, antigravityCliLaunchQueueKey('C:\\work', 'win32'), antigravityCliLaunchQueueKey('/work', 'darwin')]
+    for (const key of keys) expect(resolveInterruptibleInstallTask(snapshot(key, keys))).toBeNull()
+    for (const key of ['antigravity:install:', 'antigravity:install:__proto__', 'antigravity:install:CLI']) {
+      expect(resolveInterruptibleInstallTask(snapshot(key))).toBeNull()
+    }
   })
 
   it('ignores launches and uninstalls, which lose nothing when interrupted', () => {
@@ -101,6 +125,8 @@ describe('interruptible install tasks', () => {
     const keys = [
       'runtime:node', 'runtime:python', 'runtime:git', 'maintenance:install-leftovers',
       'desktop:codex:install', 'desktop:codex:uninstall', 'desktop:codex:reset', 'desktop:codex:launch:new:zh-CN',
+      antigravityInstallQueueKey('cli'), antigravityInstallQueueKey('desktop'),
+      antigravityDesktopLaunchQueueKey, antigravityCliLaunchQueueKey('/work', 'darwin'),
       ...providerIds.flatMap((provider) => [`cli:install:${provider}`, `cli:uninstall:${provider}`, `cli:launch:${provider}:new:/work`]),
       ...externalToolIds.flatMap((tool) => [`external-client:install:${tool}`, `external-client:launch:${tool}`]),
     ]

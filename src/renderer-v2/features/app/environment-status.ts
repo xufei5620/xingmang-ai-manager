@@ -7,7 +7,7 @@ export interface EnvironmentStatus {
   label: string
   /** 鼠标停上去写的各运行环境版本；扫描结果还没回来时不写。 */
   detail?: string
-  /** 检查页「待处理」有几项，侧栏「检查」后面的角标；没检查过算 0。 */
+  /** 检查页「需要处理」有几项，侧栏「检查」后面的角标；没检查过算 0。 */
   issues: number
   /** 状态栏上单列的那一项「Node.js 版本」；扫描结果还没回来时不写。 */
   node?: string
@@ -26,8 +26,8 @@ export interface EnvironmentRuntimes {
 }
 
 /**
- * 只认检查页的「待处理」：「需留意」多半是用不到的东西没装，数进去的话只用一家工具的
- * 客户永远看到橙点（同开机那条提示的口径）。没检查过就是灰点，不猜。
+ * 只认检查页的「需要处理」（diagnosticsIssueCount）：「可选」那一组是用不到的东西没装，数进去的话
+ * 只用一家工具的客户永远看到橙点（同开机那条提示的口径）。没检查过就是灰点，不猜。
  */
 export function buildEnvironmentStatus(counts: StartupDiagnosticsCounts | null, runtimes?: EnvironmentRuntimes): EnvironmentStatus {
   const detail = runtimes ? environmentRuntimeSummary(runtimes) : undefined
@@ -66,7 +66,7 @@ export function diagnosticsRevision(): number {
 export function publishDiagnosticsCounts(counts: StartupDiagnosticsCounts, startedAt = revision): void {
   // 查到一半，首页那边装完、改完了：这份数可能是改之前的，状态栏照旧摆灰点，等下一轮。
   if (startedAt !== revision) return
-  latestCounts = { warn: counts.warn, fail: counts.fail, error: counts.error }
+  latestCounts = { warn: counts.warn, fail: counts.fail, error: counts.error, ...(counts.problem !== undefined ? { problem: counts.problem } : {}) }
   notify()
 }
 

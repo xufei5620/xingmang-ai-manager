@@ -21,6 +21,8 @@ import type { NodeRuntimeInstallResult } from './node-runtime'
 import type { PythonRuntimeInstallResult } from './python-runtime'
 import { nodeReadsSystemCertificates } from './system-certificate-trust'
 import type { NetworkRegion, RendererMessageTarget, ToolStatus } from './system-service'
+import type { InstallationQueueWaitNotice } from './installation-queue'
+import { installationQueueWaitingMessage } from './installation-queue-copy'
 import { buildToolStatusFromSettled, type ServiceContext } from './system-service-context'
 import { compareVersionNumbers, parseNodeVersion } from './versions'
 import {
@@ -91,6 +93,20 @@ export function shouldRefreshManagedNodeRuntime(input: {
     [current.major, current.minor, current.patch],
     [pinned.major, pinned.minor, pinned.patch],
   ) < 0
+}
+
+/**
+ * 运行环境排在别的安装后面时（同一时刻只能有一个系统安装程序在跑）卡片写「排队中」；
+ * 轮到了先换回点下去时那句，检测完的进度随后接上。三样运行环境的进度长得一样。
+ */
+export function buildRuntimeWaitNotice(
+  startedMessage: string,
+  send: (progress: { phase: 'checking'; source: null; message: string; percent: null }) => void,
+): InstallationQueueWaitNotice {
+  return {
+    waiting: () => send({ phase: 'checking', source: null, message: installationQueueWaitingMessage, percent: null }),
+    started: () => send({ phase: 'checking', source: null, message: startedMessage, percent: null }),
+  }
 }
 
 /** 装运行环境要用、但归首页检测和工具钩子那两块管的几样，由 createSystemService 传进来。 */
@@ -304,7 +320,11 @@ export function createRuntimeInstallService(context: ServiceContext, dependencie
     // Windows 只在退到下安装包时借线路，见 installNodeRuntimeOperation 传下去的 withDownloadRoute。
     return installationQueue.enqueue('runtime:node', () => platform === 'win32'
       ? installNodeRuntimeOperation(target, request)
-      : withDownloadAcceleration(null, () => installNodeRuntimeOperation(target, request)))
+      : withDownloadAcceleration(null, () => installNodeRuntimeOperation(target, request)), {
+      waitNotice: buildRuntimeWaitNotice('正在准备运行环境', (progress) => {
+        if (!target.isDestroyed()) target.send('runtime:node-install-progress', progress)
+      }),
+    })
       .then(async (result) => {
         // 等补完再回，首页随后那次刷新就不再显示「启用」。它自己兜住所有错误，不影响装运行环境的结果。
         if (platform === 'win32') await addMissingGrokHooks('runtime-installed')
@@ -377,7 +397,11 @@ export function createRuntimeInstallService(context: ServiceContext, dependencie
   }
 
   function installPythonRuntime(target: RendererMessageTarget): Promise<PythonRuntimeInstallResult> {
-    return installationQueue.enqueue('runtime:python', () => installPythonRuntimeOperation(target))
+    return installationQueue.enqueue('runtime:python', () => installPythonRuntimeOperation(target), {
+      waitNotice: buildRuntimeWaitNotice('正在准备运行环境', (progress) => {
+        if (!target.isDestroyed()) target.send('runtime:python-install-progress', progress)
+      }),
+    })
   }
 
   async function installGitRuntimeOperation(
@@ -452,7 +476,13 @@ export function createRuntimeInstallService(context: ServiceContext, dependencie
   ): Promise<GitRuntimeInstallResult> {
     if (platform === 'darwin') return installMacGitRuntimeForService(target)
     return installationQueue.enqueue('runtime:git',
-      () => withDownloadAcceleration(null, () => installGitRuntimeOperation(target, onProgress)))
+      () => withDownloadAcceleration(null, () => installGitRuntimeOperation(target, onProgress)), {
+      // 跟着 Claude Code 装的那次，进度同时写在 Claude Code 那张卡上（onProgress），排队那句也一样。
+      waitNotice: buildRuntimeWaitNotice('正在准备安装 Git', (progress) => {
+        if (!target.isDestroyed()) target.send('runtime:git-install-progress', progress)
+        onProgress?.(progress)
+      }),
+    })
       .then((result) => {
         if (result.installed && result.action === 'installed') void refreshGrokHooksForShellChange()
         return result

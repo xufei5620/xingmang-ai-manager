@@ -4,7 +4,7 @@ import type { LatestRequest } from '../../latest-request'
 import type { AuthMode } from '../auth'
 import type { AppToast, Toolbox, ToolsApi } from '../app/runtime-context'
 import { antigravityCloseFirstNotice, antigravityInstallNotice, antigravityJobKey, antigravityPreparingLabel, antigravityWorkspaceGoneNotice, openAntigravityCliIn } from './antigravity'
-import { launchWaitLabel } from './launch-notice'
+import { cliLaunchWaitsOn, desktopLaunchWaitsOn, launchWaitLabel } from './launch-notice'
 import { jobToolName } from './tool-jobs'
 
 interface AntigravityActionsOptions {
@@ -19,7 +19,8 @@ interface AntigravityActionsOptions {
 
 /**
  * 首页 Antigravity 两张卡上的「安装」「打开」「切回官方账号 / 改用当前账号」。进度挂在卡片上（toolbox.run，编号同卡片）；
- * 安装、打开在主进程都排同一个队（I11），前面有人在装时「打开」那一行说在等谁。
+ * 安装、打开在主进程过安装队列（I11）：同一张卡的装和开一前一后，命令行那张另等运行环境；被挡着时「打开」那一行说在等谁，
+ * 桌面端的安装排在别的系统安装程序后面时卡片写「排队中」。
  */
 export function useAntigravityActions(options: AntigravityActionsOptions) {
   const { toolsApi, toolbox, toast, session, mounted, accountEpoch, setAuth } = options
@@ -53,7 +54,7 @@ export function useAntigravityActions(options: AntigravityActionsOptions) {
       if (target === 'cli') {
         const opened = await openAntigravityCliIn(chooseFolder ? undefined : toolbox.snapshot?.config.rememberedWorkspace, {
           choose: () => toolsApi.chooseWorkspace(),
-          open: (workspace) => toolbox.run(key, launchWaitLabel(toolbox.jobs, jobToolName), () => toolsApi.openAntigravityCli(workspace)),
+          open: (workspace) => toolbox.run(key, launchWaitLabel(toolbox.jobs, jobToolName, cliLaunchWaitsOn(antigravityJobKey('cli'))), () => toolsApi.openAntigravityCli(workspace)),
           current,
           missing: () => toast.show(antigravityWorkspaceGoneNotice, 'warn'),
           // 主进程选完就记下了，首页手上那份配置里还是旧的（多半就是刚才那个不在的）：重读一次，
@@ -64,7 +65,7 @@ export function useAntigravityActions(options: AntigravityActionsOptions) {
         return
       }
       const outcome: { result?: AntigravityDesktopLaunchResult } = {}
-      const opened = await toolbox.run(key, launchWaitLabel(toolbox.jobs, jobToolName), async () => { outcome.result = await toolsApi.openAntigravityDesktop() })
+      const opened = await toolbox.run(key, launchWaitLabel(toolbox.jobs, jobToolName, desktopLaunchWaitsOn(antigravityJobKey('desktop'))), async () => { outcome.result = await toolsApi.openAntigravityDesktop() })
       if (!opened || !mounted.current) return
       void toolbox.refreshAntigravity()
       if (epoch() && outcome.result?.closeFirst) toast.show(antigravityCloseFirstNotice, 'warn')

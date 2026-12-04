@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clientLaunchProgressLabel, clientLaunchWaitLabel, externalLaunchWarning, launchDeclined, launchWaitLabel, launchWarning, logoutJobsNote, resumeSessionNotice } from './launch-notice'
+import { clientLaunchProgressLabel, clientLaunchWaitLabel, cliLaunchWaitsOn, desktopLaunchWaitsOn, externalLaunchWarning, launchDeclined, launchWaitLabel, launchWarning, logoutJobsNote, resumeSessionNotice } from './launch-notice'
 import type { DesktopAppStatus } from '../../../../electron/ipc-contract'
 
 const status = { installed: true } as DesktopAppStatus
@@ -59,47 +59,59 @@ describe('resumeSessionNotice', () => {
 })
 
 describe('launchWaitLabel', () => {
-  const names: Record<string, string> = { claude: 'Claude Code', workbuddy: 'WorkBuddy' }
+  const names: Record<string, string> = { claude: 'Claude Code', codexDesktop: 'Codex 桌面端', workbuddy: 'WorkBuddy', antigravity: 'Antigravity' }
   const nameOf = (key: string) => names[key]
+  const everything = () => true
 
   it('keeps the plain wording when nothing is queued ahead', () => {
-    expect(launchWaitLabel({}, nameOf)).toBe('正在打开工具')
-    expect(launchWaitLabel({ 'launch:codex': { label: '正在打开工具' } }, nameOf)).toBe('正在打开工具')
+    expect(launchWaitLabel({}, nameOf, everything)).toBe('正在打开工具')
+    expect(launchWaitLabel({ 'launch:codex': { label: '正在打开工具' } }, nameOf, everything)).toBe('正在打开工具')
   })
 
   it('lets desktop clients keep their own wording when nothing is queued ahead', () => {
-    expect(launchWaitLabel({}, nameOf, '正在打开客户端')).toBe('正在打开客户端')
-    expect(launchWaitLabel({ 'launch:claude': { label: '正在打开工具' } }, nameOf, '正在打开客户端')).toBe('正在打开客户端')
+    expect(launchWaitLabel({}, nameOf, everything, '正在打开客户端')).toBe('正在打开客户端')
+    expect(launchWaitLabel({ 'launch:claude': { label: '正在打开工具' } }, nameOf, everything, '正在打开客户端')).toBe('正在打开客户端')
   })
 
-  it('names the install a desktop client launch is waiting behind', () => {
-    expect(launchWaitLabel({ claude: { label: '正在安装' } }, nameOf, '正在打开客户端')).toBe('正在等待 Claude Code 安装完成，完成后将立即打开')
-    expect(launchWaitLabel({ 'launch:opencode': { label: '正在打开客户端' }, workbuddy: { label: '正在安装' } }, nameOf, '正在打开客户端'))
+  it('names the install a launch is waiting behind', () => {
+    expect(launchWaitLabel({ claude: { label: '正在安装' } }, nameOf, everything, '正在打开客户端')).toBe('正在等待 Claude Code 安装完成，完成后将立即打开')
+    expect(launchWaitLabel({ 'launch:opencode': { label: '正在打开客户端' }, workbuddy: { label: '正在安装' } }, nameOf, everything, '正在打开客户端'))
       .toBe('正在等待 WorkBuddy 安装完成，完成后将立即打开')
+    expect(launchWaitLabel({ gemini: { label: '正在安装' } }, nameOf, everything)).toBe('正在等待 另一个工具 安装完成，完成后将立即打开')
   })
 
   it('does not claim to wait for account switches or reminder repairs, which never join the install queue', () => {
-    expect(launchWaitLabel({ 'switch:claude': { label: '正在改用当前账号' } }, nameOf)).toBe('正在打开工具')
-    expect(launchWaitLabel({ 'repair-hooks:codex': { label: '正在修提醒设置' } }, nameOf, '正在打开客户端')).toBe('正在打开客户端')
-    expect(launchWaitLabel({ 'repair-config:codex': { label: 'Codex 无法读取此配置，打开时将报错。修复前将先备份，历史会话保留' } }, nameOf)).toBe('正在打开工具')
-    expect(launchWaitLabel({ 'switch:claude': { label: '正在切回官方账号' }, workbuddy: { label: '正在安装' } }, nameOf))
+    expect(launchWaitLabel({ 'switch:claude': { label: '正在改用当前账号' } }, nameOf, everything)).toBe('正在打开工具')
+    expect(launchWaitLabel({ 'repair-hooks:codex': { label: '正在修提醒设置' } }, nameOf, everything, '正在打开客户端')).toBe('正在打开客户端')
+    expect(launchWaitLabel({ 'repair-config:codex': { label: 'Codex 无法读取此配置，打开时将报错。修复前将先备份，历史会话保留' } }, nameOf, everything)).toBe('正在打开工具')
+    expect(launchWaitLabel({ 'switch:claude': { label: '正在切回官方账号' }, workbuddy: { label: '正在安装' } }, nameOf, everything))
       .toBe('正在等待 WorkBuddy 安装完成，完成后将立即打开')
   })
 
-  it('names the install the launch is waiting behind', () => {
-    expect(launchWaitLabel({ claude: { label: '正在安装' } }, nameOf)).toBe('正在等待 Claude Code 安装完成，完成后将立即打开')
-    expect(launchWaitLabel({ workbuddy: { label: '正在安装' } }, nameOf)).toBe('正在等待 WorkBuddy 安装完成，完成后将立即打开')
-    expect(launchWaitLabel({ gemini: { label: '正在安装' } }, nameOf)).toBe('正在等待 另一个工具 安装完成，完成后将立即打开')
-  })
-
   it('says uninstall when an uninstall is ahead', () => {
-    expect(launchWaitLabel({ claude: { label: '正在卸载' } }, nameOf)).toBe('正在等待 Claude Code 卸载完成，完成后将立即打开')
+    expect(launchWaitLabel({ claude: { label: '正在卸载' } }, nameOf, cliLaunchWaitsOn('claude'))).toBe('正在等待 Claude Code 卸载完成，完成后将立即打开')
   })
 
   it('talks about the runtime rather than a tool while Node.js, Python or Git is being prepared', () => {
-    expect(launchWaitLabel({ node: { label: '正在准备运行环境' } }, nameOf)).toBe('正在等待运行环境准备完成，完成后将立即打开')
-    expect(launchWaitLabel({ python: { label: '正在准备运行环境' } }, nameOf, '正在打开客户端')).toBe('正在等待运行环境准备完成，完成后将立即打开')
-    expect(launchWaitLabel({ git: { label: '正在准备安装 Git' } }, nameOf)).toBe('正在等待运行环境准备完成，完成后将立即打开')
+    expect(launchWaitLabel({ node: { label: '正在准备运行环境' } }, nameOf, cliLaunchWaitsOn('codex'))).toBe('正在等待运行环境准备完成，完成后将立即打开')
+    expect(launchWaitLabel({ python: { label: '正在准备运行环境' } }, nameOf, cliLaunchWaitsOn('antigravityCli'))).toBe('正在等待运行环境准备完成，完成后将立即打开')
+    expect(launchWaitLabel({ git: { label: '正在准备安装 Git' } }, nameOf, cliLaunchWaitsOn('claude'))).toBe('正在等待运行环境准备完成，完成后将立即打开')
+  })
+
+  // yoyo 2026-12-04：Codex 桌面端在下载时点「打开 Claude Code」，以前要等它装完；主进程分道以后马上就开，
+  // 这一行也不能再说「正在等待 Codex 桌面端 安装完成」。
+  it('lets a command-line launch name only its own install and the runtimes, never another tool', () => {
+    const jobs = { codexDesktop: { label: '正在下载' }, workbuddy: { label: '正在安装' }, antigravity: { label: '正在安装' } }
+    expect(launchWaitLabel(jobs, nameOf, cliLaunchWaitsOn('claude'))).toBe('正在打开工具')
+    expect(launchWaitLabel({ ...jobs, claude: { label: '正在安装' } }, nameOf, cliLaunchWaitsOn('claude'))).toBe('正在等待 Claude Code 安装完成，完成后将立即打开')
+    expect(launchWaitLabel({ ...jobs, git: { label: '正在准备安装 Git' } }, nameOf, cliLaunchWaitsOn('codex'))).toBe('正在等待运行环境准备完成，完成后将立即打开')
+  })
+
+  it('lets a desktop app launch wait only for its own install, not for the runtimes or other tools', () => {
+    const jobs = { claude: { label: '正在安装' }, node: { label: '正在准备运行环境' }, git: { label: '正在准备安装 Git' } }
+    expect(launchWaitLabel(jobs, nameOf, desktopLaunchWaitsOn('codexDesktop'))).toBe('正在打开工具')
+    expect(launchWaitLabel(jobs, nameOf, desktopLaunchWaitsOn('antigravity'))).toBe('正在打开工具')
+    expect(launchWaitLabel({ ...jobs, codexDesktop: { label: '正在下载' } }, nameOf, desktopLaunchWaitsOn('codexDesktop'))).toBe('正在等待 Codex 桌面端 安装完成，完成后将立即打开')
   })
 })
 
