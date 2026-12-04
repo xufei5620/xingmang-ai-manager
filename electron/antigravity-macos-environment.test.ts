@@ -26,7 +26,7 @@ const key = 'sk-0123456789abcdefABCDEF'
 const environment = buildAntigravityGatewayEnvironment({
   baseUrl: 'https://xm.solov.cc',
   apiKey: key,
-  models: ['gemini-3.8-flash', 'gemini-4-argon-high'],
+  models: ['gemini-4-neon', 'gemini-4-argon'],
 })
 
 const temporaryDirectories: string[] = []
@@ -78,7 +78,7 @@ describe('the Antigravity settings files', () => {
       "export AGY_LLM_GATEWAY_URL='https://xm.solov.cc'",
       `export AGY_LLM_GATEWAY_API_KEY='${key}'`,
       "export AGY_LLM_GATEWAY_WIRE_PROTOCOL='genai'",
-      "export AGY_LLM_GATEWAY_MODELS='gemini-3.8-flash,gemini-4-argon-high'",
+      "export AGY_LLM_GATEWAY_MODELS='gemini-4-neon,gemini-4-argon'",
       '',
     ])
   })
@@ -89,7 +89,7 @@ describe('the Antigravity settings files', () => {
       "set -gx AGY_LLM_GATEWAY_URL 'https://xm.solov.cc'",
       `set -gx AGY_LLM_GATEWAY_API_KEY '${key}'`,
       "set -gx AGY_LLM_GATEWAY_WIRE_PROTOCOL 'genai'",
-      "set -gx AGY_LLM_GATEWAY_MODELS 'gemini-3.8-flash,gemini-4-argon-high'",
+      "set -gx AGY_LLM_GATEWAY_MODELS 'gemini-4-neon,gemini-4-argon'",
       '',
     ])
   })

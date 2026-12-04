@@ -28,8 +28,26 @@ export type AntigravityEnvironmentClearOutcome = 'removed' | 'unchanged'
 /** 读回来的设置：只有是字符串的那几个，没有的不出现。值里有密钥，只在主进程里用，不进日志、不过 IPC（I3）。 */
 export type AntigravityEnvironmentValues = Partial<Record<AntigravityGatewayVariableName, string>>
 
-/** yoyo 11-23 定的默认型号：菜单里有它就排第一，Antigravity 拿第一个当默认。 */
-export const antigravityDefaultModel = 'gemini-3.8-flash'
+/**
+ * Antigravity 自己菜单里的 Gemini 型号，次序照官方菜单（antigravity.google/docs/models，2026-12-04 读的企业版那一份；
+ * 个人版 11-30 起拿掉了 4 Argon 和 3.8 Flash，中转还有，留着）。官方另有 Orchestrator 和两个 Claude，走 Gemini 分组
+ * 进不来，不列。只列不带后缀的名字：Antigravity 认得它们，显示成官方名字、右边带思考强度的小箭头；中转把同一个型号的
+ * 各档思考强度拆成 -high、-max 这些名字，写进菜单只会多出同名的几行和原样显示的英文名（yoyo 12-04 截图）。
+ * 谷歌换了菜单就照官方改这里。
+ */
+export const antigravityOfficialModels: readonly string[] = [
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-4-hydrogen',
+  'gemini-4-argon',
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-3.6-flash',
+  'gemini-3.1-pro',
+]
+
+/** 默认型号：yoyo 12-04 回「反重力默认Neon」，跟官方一样。菜单里有它就排第一，Antigravity 拿第一个当默认。 */
+export const antigravityDefaultModel = 'gemini-4-neon'
 
 // genai 是 Gemini 原生接口，中转的 Gemini 分组走的就是它。另一种 openai 打 /v1/chat/completions，思考强度
 // 换成 reasoning_effort，型号名照样会被改写（第八轮实测），没有好处。
@@ -39,17 +57,21 @@ const antigravityWireProtocol = 'genai'
 const invalidGatewayUrlMessage = '连接地址无效，未修改 Antigravity 的设置'
 
 /**
- * 型号菜单就是 AGY_LLM_GATEWAY_MODELS：逗号隔开，整份就是菜单，第一个是默认。yoyo 11-23 定：这把密钥当时能用的
- * 型号全部放进去，不按能不能用筛，用了报错另说；默认 gemini-3.8-flash 排第一，列表里没有它就照列表原来的先后。
+ * 型号菜单就是 AGY_LLM_GATEWAY_MODELS：逗号隔开，整份就是菜单，第一个是默认。yoyo 12-04 问能不能跟官方展示的一样：
+ * 这把密钥当时列出的型号里，只留官方菜单里有的那几个（antigravityOfficialModels），照官方的先后排，默认排第一。
+ * 留下的不按能不能用再筛，用了报错另说（11-23 定的）。一个官方型号都没列出来时（别的站的分组型号名不一样）照旧整份放进去，
+ * 免得菜单是空的、设置写不成；默认在里面就排第一，其余照列表原来的先后。
  *
  * 名字原样进一份逗号分隔的列表，所以照 isCliModelName 收窄（I5）：带逗号、空白、引号的那一个丢掉。
  * Antigravity 认得的名字它自己会改写：-low/-medium/-high/-xhigh 拆成不带后缀的型号加思考强度，
- * gemini-3.1-pro-preview 发成 gemini-3.1-pro 等（第七到十轮实测，五种写法都绕不开）。这里不替它改名，菜单照列表写。
+ * gemini-3.1-pro-preview 发成 gemini-3.1-pro 等（第七到十轮实测，五种写法都绕不开）。这里不替它改名。
  */
 export function buildAntigravityModelMenu(models: readonly string[]): string[] {
   const usable = [...new Set(models.map((model) => model.trim()))].filter(isCliModelName)
-  if (!usable.includes(antigravityDefaultModel)) return usable
-  return [antigravityDefaultModel, ...usable.filter((model) => model !== antigravityDefaultModel)]
+  const official = antigravityOfficialModels.filter((model) => usable.includes(model))
+  const menu = official.length ? official : usable
+  if (!menu.includes(antigravityDefaultModel)) return menu
+  return [antigravityDefaultModel, ...menu.filter((model) => model !== antigravityDefaultModel)]
 }
 
 /**
