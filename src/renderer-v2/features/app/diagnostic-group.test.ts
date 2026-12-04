@@ -80,6 +80,13 @@ describe('groupDiagnostics with the connection settings of tools that are not in
     expect(groups.problem.map((item) => item.code)).toEqual(['PROVIDER_CODEX'])
   })
 
+  it('puts the missing Codex settings under 可选 where the computer lists no Codex desktop app at all', () => {
+    // Linux 上打不开 Codex 桌面端，主进程不出那一项（Linux 首发盘点 C）：没装 Codex CLI 时这行照旧归「可选」。
+    const groups = groupDiagnostics([cli('CODEX', false), noSettings('CODEX')])
+    expect(groups.problem.map((item) => item.code)).toEqual([])
+    expect(groups.optional.map((item) => item.code)).toEqual(['CLI_CODEX', 'PROVIDER_CODEX'])
+  })
+
   it('keeps half-written settings, and settings of a CLI whose check failed, under 需要处理', () => {
     const groups = groupDiagnostics([
       cli('GROK', false),

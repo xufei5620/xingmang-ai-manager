@@ -138,7 +138,7 @@
 - `claude-desktop-mac-code-seed.ts` — Mac 上打开 Claude Desktop 前从星芒存储桶放好带签名的 `claude.app` 程序包（核 SHA-256、自写 tar 解析、核 Mach-O 芯片）
 
 ## Antigravity（谷歌的 agy 命令行与桌面端）接中转
-- `antigravity-gateway.ts` — 算出写给 Antigravity 的四个「企业网关」变量（地址、密钥、`genai` 协议、型号菜单）：地址只收中转某条线路自己的 https 裸域，密钥不许带空白、引号、`%`、`$` 和控制字符，菜单是这把密钥当时列出的全部型号（照 `isCliModelName` 收窄），默认 `gemini-3.8-flash` 排第一；有一样不对整份不给。实测过的行为（它会改写认得的型号名、只认环境变量）写在文件开头
+- `antigravity-gateway.ts` — 算出写给 Antigravity 的四个「企业网关」变量（地址、密钥、`genai` 协议、型号菜单）：地址只收中转某条线路自己的 https 裸域，密钥不许带空白、引号、`%`、`$` 和控制字符，菜单只留这把密钥当时列出的型号里官方菜单也有的那几个（`antigravityOfficialModels`：4 Neon、4 Carbon、4 Hydrogen，照官方先后；Neon 和 Hydrogen 都在时补编排器 `gemini-pro-orchestrator`；一个都没有时照旧整份放进去，都照 `isCliModelName` 收窄），默认 `gemini-4-neon` 排第一；有一样不对整份不给。实测过的行为（它会改写认得的型号名、只认环境变量）写在文件开头
 - `antigravity-windows-environment.ts` — Windows 上把那四个变量写进当前用户的环境变量（`HKCU\Environment`，一律 REG_SZ，不提权）并通知系统；值经子进程环境交给 PowerShell（I1），四个都没变就不写也不通知，别的 `AGY_*` 不碰；受限语言模式走注册表命令和 setx。本进程的环境不跟着改，只管这一次运行：客户下次从开始菜单打开的星芒和别的程序一样从资源管理器继承到这几个变量，所以星芒打开 Antigravity 时总把这次的设置另外交给它，不靠自己的环境。切回官方账号时撤掉这四个变量（`clearWindowsAntigravityEnvironment`）：只撤跟星芒写进去的那一份一字不差的，客户自己改过的那个留着，删了才通知系统
 - `antigravity-macos-environment.ts` — Mac 上的对应：四个值放进产品目录 `Antigravity/` 下只有本人能读的 `gateway.sh` / `gateway.fish`（0600，内容没变不重写），登录 shell 的启动文件末尾只追加一段读它的标记（和「终端里敲 claude」那段分开标，选哪个文件、fish 的 conf.d 照 `macos-shell-profile.ts`），密钥不进 `~/.zprofile`；同一段还把 agy 的位置 `$HOME/.local/bin` 加在 PATH 最后（已有就不加）。文件都走 safe-local-data（I8），dotfiles 链接过来的启动文件拒绝不跟：打开命令行时整步报错（「终端」要从那里读设置），打开、安装桌面端时只记一笔照常往下走（`startupFileOptional`）。从程序坞打开的桌面端不读这些，由星芒打开时交给它。切回官方账号时删掉 `gateway.sh` / `gateway.fish`（`clearMacosAntigravityEnvironment`），启动文件那一段留着：读不到文件就什么都不设，PATH 那一半照旧有用
 - `antigravity-cli-release.ts` — agy 官方版本清单的读法：按平台和架构挑清单（Windows x64/arm64、Mac x64/arm64），只收 16 KB 以内、版本号和构建号形状对、下载地址与按版本拼出来的谷歌存储地址一字不差、SHA-512 是 128 位十六进制的清单。只是纯函数，下载、核签名、放进去在 `antigravity-cli-installer.ts`。`scripts/sync-antigravity-cli-cos.cjs` 定时把同一批谷歌签名的原件放进存储桶，读清单的规矩照抄这里（两处一起改）
@@ -196,6 +196,7 @@
 - `linux-terminal.ts` — Linux 上「打开」工具：找命令窗口程序（按桌面、系统默认、再按表，只搜 PATH 里的绝对目录）、写一次性 sh 启动脚本、等脚本删掉自己才算打开；启动脚本文件的写入与清理和 macOS 共用 `terminal-launcher-files.ts`（Linux 版拆分 ⑤）
 - `linux-grok.ts` — Grok 的 Linux 安装核对与卸载：没有 codesign，改为和 npm 官方锁校验过的平台包逐字节对账，再核版本；链接快照与回滚复用 `macos-grok.ts`（Linux 版拆分 ③）
 - `linux-deb-update.ts` — Linux 上星芒自己怎么更新：只有用 .deb 装的才自动更新，下好的包交给这台电脑自己的软件包安装器去装；不用 electron-updater 的 DebUpdater（它从 PATH 找 pkexec、拼 shell 以 root 跑 dpkg），星芒从头到尾不提权
+- `linux-update-handoff.ts` — Linux 上把下好的星芒新版本交出去（首发拦路项 S1）：先复制到「下载」里只有本人进得去的「星芒更新」文件夹、按签过名的 SHA-512 再核一遍，再问 xdg-mime 默认拿什么打开 .deb；是认得的安装程序就交给它，解压软件或问不出来就开命令窗口跑 `sudo apt install`（复用 `linux-terminal.ts`），都不行打开文件夹；交出去记一笔，下次打开版本没变就在更新卡上说清楚、改走命令窗口，装上了删掉复制的那份
 - `linux-password-store.ts` — Chromium 不认识的桌面（i3、LXQt、远程会话、deepin 新名字）会把 safeStorage 退成明文后端，登录就记不住；只在这时、且系统声明了 Secret Service 时改用 gnome-libsecret，已认识的桌面和 KDE 一律不换（换了会读不出以前加密的文件）
 - `linux-tray-host.ts` — 启动时问会话总线有没有托盘接收方（`org.kde.StatusNotifierWatcher`），只跑固定路径的 dbus-send / gdbus（I1、I14）；没有就不建托盘、关窗直接退出（Linux 版拆分 ⑩）
 - `linux-autostart.ts` — Linux 的开机自动启动：写 XDG autostart 里的 .desktop 文件，读写走 safe-local-data；用户在系统里停用了只报「登记了但没生效」，不替他改回来（Linux 版拆分 ⑩）

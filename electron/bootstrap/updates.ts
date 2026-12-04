@@ -12,7 +12,9 @@ import { readDiskSpace, tightestDiskSpace, updateDownloadProbeTargets } from '..
 import type { InstalledRelease } from '../installed-release'
 import { resolvePackageSite } from '../package-site'
 import { platformCapabilitiesFor } from '../platform-capabilities'
-import { openWithSystemInstaller, readLinuxPackageType, resolveLinuxInstallMethod, resolveSystemPackageOpener, systemInstallerEnvironment, systemInstallerFailureMessage, type SystemInstallerError } from '../linux-deb-update'
+import { openWithSystemInstaller, readLinuxPackageType, resolveLinuxInstallMethod, resolveRootControlledExecutable, resolveSystemPackageOpener, systemInstallerEnvironment } from '../linux-deb-update'
+import { launchLinuxTerminal } from '../linux-terminal'
+import { cleanupFinishedLinuxHandoff, createLinuxUpdateHandoffRecordStore, handOffLinuxUpdatePackage, linuxAptCandidates, linuxMimeQueryCandidates, linuxSudoCandidates, previousLinuxHandoffFailureMessage, queryDebDefaultHandler, resolveLinuxUpdateStagingDirectory, resolvePreviousLinuxHandoff } from '../linux-update-handoff'
 import type { AccountRealmId } from '../realm-account'
 import type { ReleaseGuardStore } from '../release-guard-store'
 import type { RelayEndpointId } from '../relay-sites'
@@ -163,6 +165,29 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
         packageType: app.isPackaged ? readLinuxPackageType(process.resourcesPath) : null,
       })
       : undefined
+    // 交出去的那一版记在这里：下次打开版本没变就说清楚，装上了就把复制到「星芒更新」里的那一份删掉（S1）。
+    const linuxHandoffRecords = updateInstallMethod === 'system-installer' && app.isPackaged
+      ? createLinuxUpdateHandoffRecordStore({ filePath: path.join(managerDataDirectory, 'linux-update-handoff.json') })
+      : null
+    // 「下载」（按 XDG 的下载目录，中文系统叫「下载」）在前，家目录兜底。
+    function linuxUpdateStagingDirectory(): string | null {
+      const bases: string[] = []
+      for (const name of ['downloads', 'home'] as const) {
+        try {
+          bases.push(app.getPath(name))
+        } catch {
+          // A folder Electron cannot name is one candidate fewer.
+        }
+      }
+      return resolveLinuxUpdateStagingDirectory(bases)
+    }
+    if (linuxHandoffRecords) {
+      void cleanupFinishedLinuxHandoff({ store: linuxHandoffRecords, currentVersion: app.getVersion(), stagingDirectory: linuxUpdateStagingDirectory })
+        .then((cleaned) => {
+          if (cleaned) runtimeLog.log('info', 'updater', 'install.handoff.cleaned', '上次交出去的版本已经装上，清掉了交接记录和「星芒更新」里留下的安装包')
+        })
+        .catch((cause: unknown) => runtimeLog.exception('updater', 'install.handoff.cleanup-failed', cause))
+    }
     // electron-updater 的请求在 Electron 里没有能用的超时，增量下载停住了也不认取消令牌，中途断网
     // 还会抛没人接的异常：包住它建请求的那一处，看门狗才看得到数据还来不来、停住时掐得断
     // （见 update-request-guard.ts）。httpExecutor 没写进 electron-updater 对外的类型，只能这样取；
@@ -175,27 +200,34 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
     const updaterService = createUpdaterService(autoUpdater, {
       installMethod: updateInstallMethod,
       openSystemInstaller: updateInstallMethod === 'system-installer'
-        ? async (packagePath) => {
+        ? async (updatePackage) => {
+          const env = systemInstallerEnvironment(process.env)
+          const opener = resolveSystemPackageOpener()
+          const sudo = resolveRootControlledExecutable(linuxSudoCandidates)
+          const apt = resolveRootControlledExecutable(linuxAptCandidates)
           try {
-            await openWithSystemInstaller({
-              packagePath,
-              opener: resolveSystemPackageOpener(),
-              env: systemInstallerEnvironment(process.env),
+            const route = await handOffLinuxUpdatePackage(updatePackage, {
+              currentVersion: app.getVersion(),
+              env,
+              stagingDirectory: linuxUpdateStagingDirectory(),
+              verifyDigest: verifyUpdatePackageDigest,
+              installerAvailable: opener !== null,
+              openWithInstaller: (packagePath) => openWithSystemInstaller({ packagePath, opener, env }),
+              queryDefaultHandler: () => queryDebDefaultHandler({ xdgMime: resolveRootControlledExecutable(linuxMimeQueryCandidates), env }),
+              terminalCommands: sudo && apt ? { sudo, apt } : null,
+              launchTerminal: (plan) => launchLinuxTerminal(plan),
+              // 安装窗口、命令窗口都没起来时替客户把安装包所在的文件夹打开。
+              revealInFolder: (packagePath) => {
+                shell.showItemInFolder(packagePath)
+                return true
+              },
+              records: linuxHandoffRecords,
+              log: (level, event, message, details) => runtimeLog.log(level, 'updater', event, message, details),
             })
-            runtimeLog.log('info', 'updater', 'install.system-installer.opened', '已把新版本安装包交给系统安装程序')
+            runtimeLog.log('info', 'updater', 'install.system-installer.opened', route === 'installer' ? '已把新版本安装包交给系统安装程序' : '已打开命令窗口安装新版本', { route })
           } catch (error) {
-            const code = (error as Partial<SystemInstallerError> | null)?.code ?? 'UPDATE_SYSTEM_INSTALLER_FAILED'
             runtimeLog.exception('updater', 'install.system-installer.failed', error)
-            if (code === 'UPDATE_PACKAGE_PATH_MISSING') throw error
-            // 安装程序没起来时替客户把安装包所在的文件夹打开，双击它照样能装。
-            let revealed = false
-            try {
-              shell.showItemInFolder(packagePath)
-              revealed = true
-            } catch (cause) {
-              runtimeLog.exception('updater', 'install.system-installer.reveal-failed', cause)
-            }
-            throw Object.assign(new Error(systemInstallerFailureMessage(code, revealed)), { code })
+            throw error
           }
         }
         : undefined,
@@ -232,6 +264,13 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
           previousAutoInstallFailureReported = true
           runtimeLog.log('warn', 'updater', 'install.handoff.previous-failed', `上次交给安装程序的 ${version} 没有装完`)
           return rollback ? previousAutoInstallFailureMessage(process.platform, version) : updatePreviousInstallFailedMessage
+        }
+        // Linux：上次交出去的就是这一版、本机版本却没变（S1）。上次走安装窗口的，这次点「安装新版本」改走命令窗口。
+        const previousLinuxRoute = linuxHandoffRecords ? resolvePreviousLinuxHandoff(linuxHandoffRecords.read(), version, app.getVersion()) : null
+        if (previousLinuxRoute) {
+          previousAutoInstallFailureReported = true
+          runtimeLog.log('warn', 'updater', 'install.handoff.previous-not-installed', `上次交出去的 ${version} 没有装上`, { route: previousLinuxRoute })
+          return previousLinuxHandoffFailureMessage(previousLinuxRoute, version, rollback)
         }
         const failed = resolvePreviousAutoInstallFailure(version, app.getVersion(), pendingUpdateAtLaunch)
         if (!failed) return null
