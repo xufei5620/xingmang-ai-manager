@@ -78,10 +78,32 @@ export function setAsideHomeProjectInstructions(home: string, now: Date = new Da
   return { kind: 'set-aside-home-agents-md', fixed: 1, machineRemaining: false }
 }
 
+// 「删除这些设置」那一步（删、出错后再查一遍）给的时间。删完要通知所有顶层窗口「设置变了」：每个窗口最多等一秒，
+// 有程序卡着时这一下就要好几秒（同 stale-proxy-environment.ts 清旧代理那一步的 20 秒）。以前用缺省的 8 秒，
+// 而且删一项通知一次，项多就拖过时限被掐、报「操作失败」，其实已经删掉了（同 #2277）。客户自己点的、等着转圈，多给几秒没有代价。
+export const clearProviderOverridesTimeoutMs = 20_000
+
 // 开着应用控制策略的电脑上 PowerShell 跑在受限语言模式里，下面这条的 [Environment]::...
 // 和设 UTF-8 输出那句都被拒，第二句就整条结束，检查页「删掉这几项」次次失败（2026-11-10
-// Windows CI 锁定实测）。受限模式下改走注册表命令，原来那几行一个字不动。
+// Windows CI 锁定实测）。受限模式下改走注册表命令。
 export const clearProviderOverridesConstrainedModules = ['Microsoft.PowerShell.Management'] as const
+
+/** 出错后再查一遍那条脚本在受限模式下用到的模块（读注册表）。 */
+export const findProviderOverridesConstrainedModules = ['Microsoft.PowerShell.Management'] as const
+
+const powerShellMachineEnvironmentSubKey = 'SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment'
+
+// What [Environment]::GetEnvironmentVariable(name, 'User' | 'Machine') counts
+// as set: a string value (REG_SZ, or REG_EXPAND_SZ). Asked through the value's
+// kind, so the value itself, which may be a key (I3), is never read, not even
+// into this process. Registry value names are case-insensitive, and so is -contains.
+const testStringValueFunction: readonly string[] = [
+  'function Test-XingmangStringValue($key, [string]$name) {',
+  '  if ($null -eq $key -or -not ($key.GetValueNames() -contains $name)) { return $false }',
+  '  $kind = $key.GetValueKind($name)',
+  '  return ($kind -eq [Microsoft.Win32.RegistryValueKind]::String -or $kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString)',
+  '}',
+]
 
 function buildClearProviderOverridesConstrainedStatements(allowed: string): string[] {
   return [
@@ -110,8 +132,11 @@ function buildClearProviderOverridesConstrainedStatements(allowed: string): stri
  * 删掉当前 Windows 账号下 `$env:XINGMANG_CLEAR_OVERRIDES` 列出的几个设置。名字经
  * 环境变量传入、不拼进脚本；脚本里再对照固定名单过一遍，名单外的一律不碰。只删
  * 「当前账号」那一份，整台电脑那一份要管理员，只报告它还在，不提权。
- * 值一律不读出来：ANTHROPIC_AUTH_TOKEN 这类的值本身就是一把 Key（I3、I13）；受限模式那段
- * 在 PowerShell 里读到值只看它在不在，同样不输出。
+ * 值一律不读出来：ANTHROPIC_AUTH_TOKEN 这类的值本身就是一把 Key（I3、I13）。普通模式只问值的类型，
+ * 连本进程里都不读值；受限模式那段在 PowerShell 里读到值只看它在不在，同样不输出。
+ * 直接删注册表里的值，删完只通知系统一次（同清旧代理、PATH、Antigravity 那几条脚本），之后新开的命令行
+ * 窗口就看不到它了；以前每删一项就调一次 SetEnvironmentVariable，每次都要挨个等所有窗口回话。
+ * 受限模式下删完由 setx 广播同一个消息。
  */
 export function buildClearProviderOverridesScript(): string {
   const allowed = environmentOverrideNames.map((name) => `"${name}"`).join(',')
@@ -119,20 +144,37 @@ export function buildClearProviderOverridesScript(): string {
     '$ErrorActionPreference = "Stop"',
     ...buildPowerShellConstrainedLanguageBranch(buildClearProviderOverridesConstrainedStatements(allowed)),
     '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+    ...testStringValueFunction,
     `$allowed = @(${allowed})`,
     '$cleared = @()',
     '$machine = @()',
-    'foreach ($name in ($env:XINGMANG_CLEAR_OVERRIDES -split ";")) {',
-    '  if (-not ($allowed -contains $name)) { continue }',
-    '  if ($null -ne [Environment]::GetEnvironmentVariable($name, "User")) {',
-    '    [Environment]::SetEnvironmentVariable($name, $null, "User")',
-    '    $cleared += $name',
+    '$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)',
+    `$machineKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("${powerShellMachineEnvironmentSubKey}")`,
+    'try {',
+    '  foreach ($name in ($env:XINGMANG_CLEAR_OVERRIDES -split ";")) {',
+    '    if (-not ($allowed -contains $name)) { continue }',
+    '    if (Test-XingmangStringValue $key $name) {',
+    '      $key.DeleteValue($name, $false)',
+    '      $cleared += $name',
+    '    }',
+    '    if (Test-XingmangStringValue $machineKey $name) { $machine += $name }',
     '  }',
-    '  if ($null -ne [Environment]::GetEnvironmentVariable($name, "Machine")) { $machine += $name }',
+    '} finally {',
+    '  if ($null -ne $key) { $key.Close() }',
+    '  if ($null -ne $machineKey) { $machineKey.Close() }',
     '}',
+    // Only for its WM_SETTINGCHANGE broadcast, as in the proxy and PATH
+    // scripts: the value does not exist, so nothing is removed.
+    'if ($cleared.Count -gt 0) { [Environment]::SetEnvironmentVariable("XINGMANG_ENVIRONMENT_REFRESH", $null, "User") }',
     '"cleared:" + ($cleared -join ";")',
     '"machine:" + ($machine -join ";")',
   ].join('\n')
+}
+
+function overrideNamesAfter(line: string, prefix: string): string[] {
+  return line.slice(prefix.length).split(';')
+    .map((entry) => entry.trim().toUpperCase())
+    .filter((entry) => environmentOverrideNames.includes(entry))
 }
 
 export function parseClearProviderOverridesOutput(stdout: string): { cleared: string[]; machine: string[] } {
@@ -140,10 +182,63 @@ export function parseClearProviderOverridesOutput(stdout: string): { cleared: st
   const cleared = lines.find((line) => line.startsWith('cleared:'))
   const machine = lines.find((line) => line.startsWith('machine:'))
   if (cleared === undefined || machine === undefined) throw new Error('无法确认这几项设置是否已删除')
-  const names = (line: string, prefix: string) => line.slice(prefix.length).split(';')
-    .map((entry) => entry.trim().toUpperCase())
-    .filter((entry) => environmentOverrideNames.includes(entry))
-  return { cleared: names(cleared, 'cleared:'), machine: names(machine, 'machine:') }
+  return { cleared: overrideNamesAfter(cleared, 'cleared:'), machine: overrideNamesAfter(machine, 'machine:') }
+}
+
+function buildFindProviderOverridesConstrainedStatements(allowed: string): string[] {
+  return [
+    buildPowerShellModuleImportStatement(findProviderOverridesConstrainedModules),
+    ...powerShellReadEnvironmentValueFunction,
+    `$allowed = @(${allowed})`,
+    '$user = @()',
+    '$machine = @()',
+    'foreach ($name in ($env:XINGMANG_FIND_OVERRIDES -split ";")) {',
+    '  if (-not ($allowed -contains $name)) { continue }',
+    `  if ($null -ne (Read-XingmangEnvironmentValue '${powerShellUserEnvironmentKey}' $name)) { $user += $name }`,
+    `  if ($null -ne (Read-XingmangEnvironmentValue '${powerShellMachineEnvironmentKey}' $name)) { $machine += $name }`,
+    '}',
+    '"user:" + ($user -join ";")',
+    '"machine:" + ($machine -join ";")',
+  ]
+}
+
+/**
+ * 删的那一步出错（含超时被掐）后再查一遍：`$env:XINGMANG_FIND_OVERRIDES` 列出的名字里，当前账号和整台电脑
+ * 各还设着哪几个。只答名字，不读值、不改任何东西；「设着」的认法和删的那条脚本一样（字符串类的值才算）。
+ */
+export function buildFindProviderOverridesScript(): string {
+  const allowed = environmentOverrideNames.map((name) => `"${name}"`).join(',')
+  return [
+    '$ErrorActionPreference = "Stop"',
+    ...buildPowerShellConstrainedLanguageBranch(buildFindProviderOverridesConstrainedStatements(allowed)),
+    '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
+    ...testStringValueFunction,
+    `$allowed = @(${allowed})`,
+    '$user = @()',
+    '$machine = @()',
+    '$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment")',
+    `$machineKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("${powerShellMachineEnvironmentSubKey}")`,
+    'try {',
+    '  foreach ($name in ($env:XINGMANG_FIND_OVERRIDES -split ";")) {',
+    '    if (-not ($allowed -contains $name)) { continue }',
+    '    if (Test-XingmangStringValue $key $name) { $user += $name }',
+    '    if (Test-XingmangStringValue $machineKey $name) { $machine += $name }',
+    '  }',
+    '} finally {',
+    '  if ($null -ne $key) { $key.Close() }',
+    '  if ($null -ne $machineKey) { $machineKey.Close() }',
+    '}',
+    '"user:" + ($user -join ";")',
+    '"machine:" + ($machine -join ";")',
+  ].join('\n')
+}
+
+export function parseFindProviderOverridesOutput(stdout: string): { user: string[]; machine: string[] } {
+  const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  const user = lines.find((line) => line.startsWith('user:'))
+  const machine = lines.find((line) => line.startsWith('machine:'))
+  if (user === undefined || machine === undefined) throw new Error('无法确认这几项设置是否还在')
+  return { user: overrideNamesAfter(user, 'user:'), machine: overrideNamesAfter(machine, 'machine:') }
 }
 
 export interface ClearProviderOverridesOptions {
@@ -160,12 +255,30 @@ export async function clearUserProviderOverrides(options: ClearProviderOverrides
   const targets = options.names.filter((name) => environmentOverrideNames.includes(name))
   if (!targets.length) return { kind: 'clear-user-overrides', fixed: 0, machineRemaining: false }
   const run = options.run ?? runPowerShell
-  const result = parseClearProviderOverridesOutput(await run(buildClearProviderOverridesScript(), {
-    ...trustedCommandEnvironment(),
-    XINGMANG_CLEAR_OVERRIDES: targets.join(';'),
-    // 只有受限模式那一段用它（I14：System32 里那一份的绝对路径）。
-    XINGMANG_SETX_EXE: windowsSystemExecutable('setx.exe'),
-  }))
+  let result: { cleared: string[]; machine: string[] }
+  let failed = false
+  let failure: unknown
+  try {
+    result = parseClearProviderOverridesOutput(await run(buildClearProviderOverridesScript(), {
+      ...trustedCommandEnvironment(),
+      XINGMANG_CLEAR_OVERRIDES: targets.join(';'),
+      // 只有受限模式那一段用它（I14：System32 里那一份的绝对路径）。
+      XINGMANG_SETX_EXE: windowsSystemExecutable('setx.exe'),
+    }, clearProviderOverridesTimeoutMs))
+  } catch (error) {
+    // 删设置在前、通知窗口在后：通知那一下拖过时限被掐掉时，设置其实已经删了。再查一遍哪些还在（只查在不在，
+    // 不读值），当前账号下已经没有的照常算删掉（本进程的环境也跟着改）；还在的才算没删掉，报原来那个错。
+    // 再查也查不出来的同样报原来那个错。名字是点下去那一刻按本进程环境算的，分不清当初是不是只有整台电脑那份：
+    // 那样的也算进删掉的，它在整台电脑那份里还在，下面照旧不动本进程里的它，界面也照旧提示要管理员。
+    failed = true
+    failure = error
+    const after = await run(buildFindProviderOverridesScript(), {
+      ...trustedCommandEnvironment(),
+      XINGMANG_FIND_OVERRIDES: targets.join(';'),
+    }, clearProviderOverridesTimeoutMs).then(parseFindProviderOverridesOutput).catch(() => null)
+    if (!after) throw error
+    result = { cleared: targets.filter((name) => !after.user.includes(name)), machine: after.machine }
+  }
   const processEnv = options.processEnv ?? process.env
   // 整台电脑那一份还在的，本进程里的值多半就是它，留着；只删只有当前账号那份的。
   for (const name of result.cleared.filter((entry) => !result.machine.includes(entry))) {
@@ -173,5 +286,6 @@ export async function clearUserProviderOverrides(options: ClearProviderOverrides
       if (key.toUpperCase() === name) delete processEnv[key]
     }
   }
+  if (failed && result.cleared.length < targets.length) throw failure
   return { kind: 'clear-user-overrides', fixed: result.cleared.length, machineRemaining: result.machine.length > 0 }
 }
