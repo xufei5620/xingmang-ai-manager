@@ -14,8 +14,9 @@ import type { V2Bridge } from '../../types'
 export const windowsConsentUpdateHint = 'Windows 将弹出授权窗口，请点击「是」；如点击「否」，本次将无法安装。'
 // 账号不在管理员组时那个窗口要的是管理员密码，只点「是」过不去。
 export const windowsAdminPasswordUpdateHint = 'Windows 将弹出授权窗口，请在其中输入管理员密码；如点击「否」，本次将无法安装。'
-// Linux 上星芒不提权，装这一步交给系统的安装窗口；它要开机密码，装完也不会替他重开星芒。
-export const systemInstallerUpdateHint = '星芒将关闭并打开安装窗口，请点击「安装」并输入开机密码。安装完成后从应用菜单重新打开星芒。'
+// Linux 上星芒不提权，装这一步交给系统的安装窗口，或者命令窗口（默认程序装不了时，见 electron/linux-update-handoff.ts）；
+// 两种都要开机密码，装完也不会替他重开星芒。
+export const systemInstallerUpdateHint = '星芒将关闭并打开安装窗口，请按窗口中的提示操作并输入开机密码。安装完成后从应用菜单重新打开星芒。'
 
 type Operation = ReturnType<typeof useOperation>
 
