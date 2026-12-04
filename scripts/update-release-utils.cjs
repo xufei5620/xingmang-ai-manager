@@ -15,6 +15,9 @@ const {
 
 const LEGACY_UPDATE_URL = 'https://updates.shenfengwl.fun/xingmang-manager/'
 const NEW_UPDATE_URL = 'https://updatesnew.shenfengwl.fun/xingmang-manager/'
+// 历史站那套包（XINGMANG_PACKAGE_SITE=api，yoyo 2026-12-03 选「两包」）的更新目录：同一个桶、同一个域名，
+// 另开一个目录。两套包的安装文件同名，放进同一个目录就互相覆盖，所以清单和 service-status.json 也各一份。
+const API_SITE_UPDATE_URL = 'https://updatesnew.shenfengwl.fun/xingmang-manager-api/'
 const UPDATE_MIGRATION_VERSION = '0.1.3'
 // Keep the old export name for callers that intentionally validate the legacy
 // feed or build fixtures for pre-migration packages.
@@ -232,9 +235,53 @@ function compareReleaseVersions(left, right) {
  * Versions before 0.1.3 stay on the legacy bucket; 0.1.3 and newer use the
  * new R2 route. Explicit XINGMANG_UPDATE_URL overrides this resolver.
  */
-function resolveUpdateUrlForVersion(version) {
+function resolveUpdateUrlForVersion(version, site = 'xm') {
   const comparison = compareReleaseVersions(version, UPDATE_MIGRATION_VERSION)
+  if (site === 'api') return API_SITE_UPDATE_URL
+  if (site !== 'xm') throw validationError('PACKAGE_SITE_INVALID', `不认识的站：${site}`)
   return comparison >= 0 ? NEW_UPDATE_URL : LEGACY_UPDATE_URL
+}
+
+/**
+ * 这一包是哪个站的（yoyo 2026-12-03 选「两包」）：XINGMANG_PACKAGE_SITE 只认精确的 xm 或 api，
+ * 不写算 xm，也就是星芒站那套，跟加这个开关以前打出来的包一样。拼错了不能悄悄当成星芒站：
+ * 历史站那套被打成星芒站的包，客户装上就默认星芒账号、读星芒站的更新目录。
+ */
+function resolvePackageSite(env = process.env) {
+  const raw = env.XINGMANG_PACKAGE_SITE
+  if (raw === undefined || raw === '' || raw === 'xm') return 'xm'
+  if (raw === 'api') return 'api'
+  throw validationError('PACKAGE_SITE_INVALID', 'XINGMANG_PACKAGE_SITE 只接受精确的 xm 或 api')
+}
+
+/**
+ * 显式给的更新地址（XINGMANG_UPDATE_URL）不能是另一个站的标准目录：历史站那套写进星芒站的目录，
+ * 两套同名的安装文件就落进同一份清单；星芒站那套写进历史站的目录也一样。本机测试用的假目录不受限。
+ */
+function assertUpdateUrlMatchesPackageSite(updateUrl, site) {
+  const otherSiteFeeds = site === 'api' ? [NEW_UPDATE_URL, LEGACY_UPDATE_URL] : [API_SITE_UPDATE_URL]
+  if (otherSiteFeeds.includes(updateUrl)) {
+    throw validationError(
+      'PACKAGE_SITE_UPDATE_URL_MISMATCH',
+      site === 'api'
+        ? `历史站的包不能用星芒站的更新目录：${updateUrl}`
+        : `星芒站的包不能用历史站的更新目录：${updateUrl}；打历史站的包请设 XINGMANG_PACKAGE_SITE=api`,
+    )
+  }
+}
+
+/**
+ * 打包时写进 app-update.yml 的更新地址：显式给的 XINGMANG_UPDATE_URL 优先，没给按版本和站推出来。
+ * electron-builder.config.cjs 和 Mac 的出包脚本都从这里取，出包后的核对拿同一个值去比。
+ */
+function resolvePackageUpdateUrl(env, version, { allowLocalHttp = false } = {}) {
+  const site = resolvePackageSite(env)
+  const updateUrl = normalizeUpdateBaseUrl(
+    env.XINGMANG_UPDATE_URL?.trim() || resolveUpdateUrlForVersion(version, site),
+    { allowLocalHttp },
+  )
+  assertUpdateUrlMatchesPackageSite(updateUrl, site)
+  return updateUrl
 }
 
 function assertRemoteReleaseIsOlder(remoteVersion, localVersion) {
@@ -909,10 +956,13 @@ async function readRemoteManifest({ baseUrl, metadataFile, allowLocalHttp = fals
 }
 
 function validateReleaseEnvironment(env = process.env, packageVersion = null) {
+  // 发布前置检查读的远端清单必须是这一包要发去的那个目录：历史站那套比的是历史站目录里的版本。
+  const site = resolvePackageSite(env)
   const defaultUrl = packageVersion
-    ? resolveUpdateUrlForVersion(packageVersion)
-    : DEFAULT_UPDATE_URL
+    ? resolveUpdateUrlForVersion(packageVersion, site)
+    : site === 'api' ? API_SITE_UPDATE_URL : DEFAULT_UPDATE_URL
   const updateUrl = normalizeUpdateBaseUrl(env.XINGMANG_UPDATE_URL?.trim() || defaultUrl)
+  assertUpdateUrlMatchesPackageSite(updateUrl, site)
   const releaseMode = env.XINGMANG_RELEASE === '1'
   // 产品决定(2026-09-05):Windows 对外发布暂时没有代码签名证书,固定走无签名
   // 模式。它与 XINGMANG_RELEASE 互斥(electron-builder.config.cjs 同样拒绝两者
@@ -1009,6 +1059,7 @@ function resolveEmptyReleaseOutputDirectory(rootDirectory, version, configuredPa
 }
 
 module.exports = {
+  API_SITE_UPDATE_URL,
   DEFAULT_UPDATE_URL,
   LEGACY_UPDATE_URL,
   NEW_UPDATE_URL,
@@ -1028,6 +1079,8 @@ module.exports = {
   readRemoteManifest,
   safeRelativeArtifactPath,
   resolveEmptyReleaseOutputDirectory,
+  resolvePackageSite,
+  resolvePackageUpdateUrl,
   resolveUpdateUrlForVersion,
   sha512File,
   validateLocalLinuxRelease,

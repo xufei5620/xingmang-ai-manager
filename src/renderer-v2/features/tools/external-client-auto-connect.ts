@@ -15,7 +15,7 @@ import { configuredSourceModel, detectedClientModel, initialClientSource } from 
 import { keysInUsableGroups, readAllAccountKeys } from './key-selection'
 
 // 决定单 D7（yoyo 2026-11-11「决定单照推荐」）：Claude Desktop、WorkBuddy、OpenCode 装好或登录以后，从没配置过、
-// 默认密钥和型号也定得下来的，替客户自动连一次，省掉「确认连接」→「保存并检测」那两下。挑密钥、挑型号跟
+// 默认密钥和型号也定得下来的，替客户自动连一次，省掉「确认连接」→「检测并保存」那两下。挑密钥、挑型号跟
 // 配置窗口打开时替他挑的是同一套（external-client-defaults.ts），挑不准就不连，照旧等他自己点。
 
 export type ExternalAutoConnectBridge = Pick<XingmangApi, 'getConfig' | 'getAccountKeys' | 'getAccountUsableGroups' | 'getAccountKeyOptions' | 'listConfiguredModels' | 'listAccountKeyModels' | 'configureExternalTool'>
@@ -84,7 +84,7 @@ export function externalAutoConnectSource(
 }
 
 /**
- * 自动连一次。型号照配置窗口「保存并检测」的规矩挑：原来就填着、这把密钥也能用的留着，Claude Desktop 再按
+ * 自动连一次。型号照配置窗口「检测并保存」的规矩挑：原来就填着、这把密钥也能用的留着，Claude Desktop 再按
  * Claude Code 那套在 Claude 型号里挑；挑不准就不保存。写之前主进程还会排在写配置的队里再核一遍「从没配置过、
  * 没开着」（automatic），客户这几秒里自己保存过的不会被盖掉。stillCurrent 为假（换了账号、退出登录）就停。
  * 永不抛错：没连成的原因放在结果里，调用方只记运行日志。

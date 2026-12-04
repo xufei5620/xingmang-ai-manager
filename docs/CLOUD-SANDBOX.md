@@ -44,7 +44,7 @@ npm run selfcheck                                # 提 PR 前的四道自查，�
 - `/opt/pw-browsers/chromium` 是容器自己放的链接，指向当前那个带版本号的目录（11-11 验）。**不要把带版本号的路径写进脚本或存好的指令里**，镜像一换就过期。
 - 不要跑 `npx playwright install`（容器设了 `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`），也不要自己在 `/opt/pw-browsers` 下造软链去凑版本号。
 - 不要为了让它过而改测试。门槛和别处一样：0 失败。
-- **11-24 的容器带的是 Chrome for Testing 158.0.8127.36，有三条浏览器用例在 main（`69455f4`）上同样红**，不是改动弄的：`e2e/maintenance-layout.test.mjs` 的 `Maintenance actions use the content column and wrap at narrow widths` 和 `src/renderer-v2/testing/app-check.mjs` 的 `full App preserves the fixed desktop columns…`（都是取到的对齐值是 `flow-start`、断言要 `flex-start`），以及 app-check 的 `a video opened from the library is laid out at its own shape…`（放视频时页面崩了，`Target crashed`）。拿 main 的 worktree 单跑同样三条红就是这个环境问题，PR 里注明、以 CI 上 Playwright 自己那份 Chromium 的结果为准；别的用例红照旧当回归查。
+- **11-24 的容器带的是 Chrome for Testing 158.0.8127.36，有三条浏览器用例在 main（`69455f4`）上同样红**，不是改动弄的：`e2e/maintenance-layout.test.mjs` 的 `Maintenance actions use the content column and wrap at narrow widths` 和 `src/renderer-v2/testing/app-check.mjs` 的 `full App preserves the fixed desktop columns…`（都是取到的对齐值是 `flow-start`、断言要 `flex-start`），以及 app-check 的 `a video opened from the library is laid out at its own shape…`（放视频时页面崩了，`Target crashed`）。拿 main 的 worktree 单跑同样三条红就是这个环境问题，PR 里注明、以 CI 上 Playwright 自己那份 Chromium 的结果为准；别的用例红照旧当回归查。12-03 的容器还是这一版，这三条照样红、红法一样。
 
 ## 3. 跑测试时别踩的
 
@@ -57,6 +57,7 @@ npm run selfcheck                                # 提 PR 前的四道自查，�
 - **别用 `pkill -f <脚本名>` 收拾卡住的命令。** 命令行里带这串字的 shell 自己也会被杀掉。用进程号杀。（沿用 10-03）
 - **停 `npm run selfcheck` 要停 `scripts/self-check.cjs` 那个进程，停外面那层没用**（11-21 踩过）。后台命令到时被收掉、或者杀掉 `npm run selfcheck` 那一层，里面的 `node scripts/self-check.cjs` 照样跑完四道，还往原来那个日志文件里写；这时再开一遍，两遍的输出搅在同一个文件里，汇总看不出是哪一遍的，三遍同时跑浏览器套件还冒出过跟改动无关的红（`ui/browser-check.mjs` 那条 busy Dialog 就这样红过一次，单跑是绿的）。重开之前先 `pgrep -fa scripts/self-check.cjs` 看有没有剩下的，按进程号杀掉它和它下面的 `vitest`、`node --test`。后台跑要给够时间：四道一遍在 4 核容器里一个多小时，后台命令的时限给满两小时，不然跑到第四道就被收掉。
 - **要截整个新界面（首页、工具卡、错误框）**（11-21 验）：`src/renderer-v2/testing/app.html` 渲染的是完整的 `App`（首页也在），`app-check.mjs` 用的就是它。在草稿目录写个 Playwright 脚本，照 `app-check.mjs` 的 `before` 用 `e2e/harness.mjs` 的 `createFixtureServer` 起服务、打开 `…/src/renderer-v2/testing/app.html?<夹具参数>`，参数的意思在 `app-fixture.tsx` 里找 `query.get` / `query.has`。比上一条临时造夹具省事，要的状态夹具里没有，就给 `app-fixture.tsx` 加一个参数，连同一条用例一起提交。暗色要在地址上加 `&theme=dark`：夹具的主题读的是这个参数，Playwright 的 `colorScheme: 'dark'` 不管用，截出来照样是亮的（11-26 踩过）。
+- **`npm test` 那三段是 `&&` 串起来的：`test:vitest` 红了，后面的 `test:scripts`、`test:browser` 根本没跑**（12-03 踩过）。`npm run selfcheck` 的汇总只打 vitest 那两行，看着像整道只红一条，其实后两段一条没跑。修好 vitest 那条以后，单独补跑 `npm run test:scripts` 和 `XINGMANG_E2E_CHROMIUM=/opt/pw-browsers/chromium npm run test:browser`（一共十分钟上下），两段结尾的汇总行都贴进 PR。
 - **`npm test` 和 `npm run test:v2` 可以在同一个目录里同时后台跑**，没冒过假红。（沿用 11-09）
 - **两个工作目录同时跑自查，别让两边同时跑到 `test:scripts`**（12-02 踩过）。`scripts/ci-install-chromium-deps.test.cjs` 的替身进程叫 `xmfakeaptget`，被测脚本和用例收尾都按这个名字全机找、全机杀，不分是哪一遍起的。两遍前后脚起跑，一边把另一边的替身杀了，另一边那条 `without the leftover cleanup the retry fails on the lock, as #695 did` 就红（期望退出码 1、实际 0），`npm test` 停在这里，后面的 `test:browser` 不跑。等另一边过了这一段，在红的那个目录单独重跑 `npm test`，是绿的。要并行跑，第二遍晚十分钟再起：`test:scripts` 排在 `test:vitest` 后面，那两条用例一共五秒上下。容器 4 核，同时跑两遍自查负载就满了，别开第三遍。
 - **容器里没有 zsh**（11-11 验），`electron/macos-platform.test.ts` 里真跑 zsh 的那批用例会自动跳过，不算失败。想让它们在容器里真跑，`apt-get install -y zsh`。（沿用 11-10）

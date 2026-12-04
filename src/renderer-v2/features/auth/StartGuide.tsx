@@ -121,7 +121,7 @@ export interface StartGuideProps {
    */
   onLaunch: (route: GuideRoute, chooseFolder?: boolean) => Promise<boolean | void>
   /** landing：走完以后进哪一页。「前往对话」进聊天页，「做图、做视频」进视频剪辑页，「进入首页」「打开 X」「前往充值」都先回首页。 */
-  onComplete: (route: GuideRoute, landing: GuideLanding) => void
+  onComplete: (route: GuideRoute, landing: GuideLanding, options?: { launched?: boolean }) => void
   onBack?: () => void
   onHelp?: () => void
   /** 账号、版本、系统；给了才在红字旁出「复制给客服」（和错误框同一份内容）。 */
@@ -515,7 +515,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
     switchAccount()
   }, [signedIn, locked, step, route])
   const move = (nextStep: GuideStep) => { setStep(nextStep); if (route) saveProgress(route, nextStep) }
-  const complete = (chosen: GuideRoute, landing: GuideLanding) => { clearGuideProgress(getGuideStorage(), resumeKey); onComplete(chosen, landing) }
+  const complete = (chosen: GuideRoute, landing: GuideLanding, options?: { launched?: boolean }) => { clearGuideProgress(getGuideStorage(), resumeKey); onComplete(chosen, landing, options) }
   // 去充值就算走完引导：否则下次登录引导又从头弹出来，客户以为刚才没弄好。
   const recharge = (chosen: GuideRoute) => { if (locked) return; complete(chosen, 'home'); onFailureAction?.('recharge') }
   const run = async (action: string, work: () => Promise<void>) => {
@@ -592,7 +592,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
     void run('打开工具', async () => {
       const ticket = owner.capture()
       const launched = await onLaunch(chosen, chooseFolder)
-      if (launched !== false && ticket()) complete(chosen, chosen === 'chat' ? 'chat' : 'home')
+      if (launched !== false && ticket()) complete(chosen, chosen === 'chat' ? 'chat' : 'home', chosen === 'chat' ? undefined : { launched: true })
     })
   }
   // Codex 桌面端自己管工作区，只有命令行工具打开时要选文件夹。
@@ -645,6 +645,9 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const walletFirst = Boolean(showRecharge && result?.walletEmpty && !unverifiedSwitch)
   // 第 3 步还没连好时「下一步」灰着，悬停说一句还差什么（W81）；正忙着的时候灰着是别的原因，不说这句。
   const connectPending = step === 'connect' && (!readiness.prepared || !readiness.connected)
+  const preparePending = step === 'prepare' && !readiness.prepared
+  const nextDisabled = locked || !route || preparePending || connectPending
+  const nextTitle = locked ? undefined : preparePending ? '请先完成运行环境与工具安装' : connectPending ? '请先完成上一项连接' : undefined
   const installing = pending === '安装工具'
   // 「安装指南」交给软件外面去装，按钮不转圈、徽标也不改「安装中」。
   const activity = installing && tool?.installMode !== 'external' ? 'install' : pending === '更新工具' ? 'update' : null
@@ -656,10 +659,10 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
     <span className="auth-footer-spacer" />
     <span className="auth-guide-count">第 {currentStep + 1} 步，共 4 步</span>
     {step !== 'choose' && <Button variant="secondary" disabled={locked} onClick={() => { setError(''); move(steps[currentStep - 1].id) }} testId="guide-back">上一步</Button>}
-    {step !== 'ready' && !(step === 'connect' && foreign === 'otherSite') && <Button variant="primary" disabled={locked || !route || (step === 'prepare' && !readiness.prepared) || connectPending} title={connectPending && !locked ? '请先完成上一项连接' : undefined} onClick={next} testId="guide-next">下一步</Button>}
+    {step !== 'ready' && !(step === 'connect' && foreign === 'otherSite') && <Button variant={nextDisabled ? 'secondary' : 'primary'} disabled={nextDisabled} title={nextTitle} onClick={next} testId="guide-next">下一步</Button>}
     {/* 最后一步的「打开」「进入首页」放在底栏，跟「上一步」排在一起，内容再长也不用往下翻（D46，新手流程 N5）。 */}
     {step === 'ready' && <>
-      <Button variant="secondary" disabled={locked || !route || !readyToOpen} onClick={() => { if (route) complete(route, 'home') }} testId="guide-home">进入首页</Button>
+      <Button variant="secondary" disabled={locked || !route} onClick={() => { if (route) complete(route, 'home') }} testId="guide-home">进入首页</Button>
       <Button variant={(signedIn || readyToOpen) && !walletFirst ? 'primary' : 'secondary'} icon={route === 'chat' ? MessageSquare : Play} loading={pending === '打开工具'} disabled={locked || !readyToOpen} onClick={() => launch()} testId={route === 'chat' ? 'guide-chat' : 'guide-open-tool'}>{route === 'chat' ? '前往创作' : `打开 ${name}`}</Button>
     </>}
   </>
@@ -674,13 +677,14 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
         {step === 'prepare' && isGuideToolRoute(route) && <>
           <p className="auth-guide-lead">{readiness.prepared ? update ? `${name} 已安装，但${update.knownIssue ? '该版本存在已知问题，使用时可能出错' : '版本较旧'}，建议先${update.manualHint ? '用它原来的方式更新' : `点击「${updateLabel}」`}。${update.knownIssue ? '' : '也可不更新，直接点击「下一步」。'}` : `${name} 已安装。` : oneButton ? '请点击「安装」，所需运行环境将一并安装。' : `核对 ${name} 的安装状态，再按顺序准备。`}</p>
           {!tool || tool.detectionError ? <p className="auth-error" role="alert">暂时无法确认工具是否已安装，请重新检测。</p> : <div className="auth-guide-checklist">
-            {guideNeedsNodeRuntime(route, tool) && <div className="auth-guide-check-row"><Terminal size={20} aria-hidden="true" /><div><strong>运行环境</strong><p>{tool.runtimeReady ? '运行环境已就绪' : oneButton ? '安装时将一并安装' : runtimeByApp ? '命令行工具需要运行环境' : '在应用外安装完成后回来重新检测'}</p></div><Pill tone={tool.runtimeReady ? 'ok' : oneButton ? 'neutral' : 'warn'}>{tool.runtimeReady ? '已就绪' : oneButton ? '自动准备' : '待准备'}</Pill>{!tool.runtimeReady && !oneButton && onInstallRuntime && <Button size="sm" icon={Download} disabled={locked} onClick={() => void run('准备环境', onInstallRuntime)} testId="guide-node">{runtimeByApp ? '一键安装' : '安装指南'}</Button>}</div>}
-            <div className="auth-guide-check-row"><BrandIcon tool={route} size={26} /><div><strong>{name}</strong><p>{installing ? signedIn ? '正在安装并配置账号…' : '正在安装…' : activity === 'update' ? '正在更新…' : tool.installed ? `已安装${tool.version ? ` v${tool.version}` : ''}${update?.target ? `，${update.newer ? '新版' : '推荐版本'}是 ${update.target}` : readiness.prepared ? '，可直接使用' : ''}` : '未安装'}</p></div><Pill tone={toolStatus.tone} testId="guide-tool-status">{toolStatus.label}</Pill>{update && !update.manualHint && <Button size="sm" icon={Download} loading={activity === 'update'} disabled={locked} onClick={updateTool} testId="guide-update">{activity === 'update' ? toolStatus.label : updateLabel}</Button>}{!tool.installed && tool.supported !== false && tool.installMode !== 'unavailable' && <Button size="sm" icon={Download} disabled={locked || (!oneButton && guideNeedsNodeRuntime(route, tool) && !tool.runtimeReady)} loading={activity === 'install'} onClick={install} testId="guide-install">{activity === 'install' ? toolStatus.label : tool.installMode === 'external' ? '安装指南' : '安装'}</Button>}</div>
+            {guideNeedsNodeRuntime(route, tool) && <div className="auth-guide-check-row"><Terminal size={20} aria-hidden="true" /><div><strong>运行环境</strong><p>{tool.runtimeReady ? '运行环境已就绪' : oneButton ? '安装时将一并安装' : runtimeByApp ? '命令行工具需要运行环境' : '在应用外安装完成后回来重新检测'}</p></div><Pill tone={tool.runtimeReady ? 'ok' : oneButton ? 'neutral' : 'warn'}>{tool.runtimeReady ? '已就绪' : oneButton ? '自动准备' : '待准备'}</Pill>{!tool.runtimeReady && !oneButton && onInstallRuntime && <Button variant="primary" size="sm" icon={Download} disabled={locked} onClick={() => void run('准备环境', onInstallRuntime)} testId="guide-node">{runtimeByApp ? '一键安装' : '安装指南'}</Button>}</div>}
+            <div className="auth-guide-check-row"><BrandIcon tool={route} size={26} /><div><strong>{name}</strong><p>{installing ? signedIn ? '正在安装并配置账号…' : '正在安装…' : activity === 'update' ? '正在更新…' : tool.installed ? `已安装${tool.version ? ` v${tool.version}` : ''}${update?.target ? `，${update.newer ? '新版' : '推荐版本'}是 ${update.target}` : readiness.prepared ? '，可直接使用' : ''}` : '未安装'}</p></div><Pill tone={toolStatus.tone} testId="guide-tool-status">{toolStatus.label}</Pill>{update && !update.manualHint && <Button size="sm" icon={Download} loading={activity === 'update'} disabled={locked} onClick={updateTool} testId="guide-update">{activity === 'update' ? toolStatus.label : updateLabel}</Button>}{!tool.installed && tool.supported !== false && tool.installMode !== 'unavailable' && <Button variant={!guideNeedsNodeRuntime(route, tool) || oneButton || tool.runtimeReady ? 'primary' : 'secondary'} size="sm" icon={Download} disabled={locked || (!oneButton && guideNeedsNodeRuntime(route, tool) && !tool.runtimeReady)} loading={activity === 'install'} onClick={install} testId="guide-install">{activity === 'install' ? toolStatus.label : tool.installMode === 'external' ? '安装指南' : '安装'}</Button>}</div>
             {update?.manualHint && <p className="auth-hint" data-testid="guide-update-manual">{update.manualHint}</p>}
             {(tool.supported === false || tool.installMode === 'unavailable') && <p className="auth-error">当前平台暂不支持该工具，请返回选择其他开始方式。</p>}
           </div>}
           <div><Button variant="ghost" size="sm" icon={RefreshCw} disabled={locked} onClick={() => void run('检测工具', onDetect)} testId="guide-installed-rescan">已安装，重新检测</Button></div>
         </>}
+        {step === 'prepare' && installing && walletEmpty && <p className="auth-guide-note" data-testid="guide-prepare-wallet-hint"><Info size={15} aria-hidden="true" /><span>当前账号余额为 $0，安装完成后前往「个人中心」充值即可开始使用。</span></p>}
         {step === 'prepare' && !signedIn && <p className="auth-guide-note"><Info size={15} aria-hidden="true" /><span>登录后会自动连接账号。</span></p>}
         {step === 'connect' && route === 'chat' && <>{signedIn ? <GuideStateCard tone="ok" icon={Check} title="账号已就绪">创作与各工具共用当前账号的余额。</GuideStateCard> : <GuideStateCard tone="off" icon={UserRound} title="登录后即可使用">登录后即可在「创作」中提问，无需任何配置。</GuideStateCard>}{!signedIn && <div className="auth-form-actions"><Button variant="primary" icon={LogIn} onClick={onLogin} testId="guide-login">登录账号</Button></div>}</>}
         {step === 'connect' && isGuideToolRoute(route) && readiness.prepared && <>

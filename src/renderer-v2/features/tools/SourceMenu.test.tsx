@@ -92,7 +92,7 @@ describe('home which-account menu', () => {
   })
 
   it('writes the chip and what a screen reader hears, spacing a Latin name from the sentence', () => {
-    expect(sourceChipLabels).toEqual({ account: '当前账号', official: '官方账号', manual: '自己的密钥', deepseek: 'DeepSeek 开放平台' })
+    expect(sourceChipLabels).toEqual({ account: '当前账号', official: '官方账号', manual: '自己的密钥', deepseek: 'DeepSeek' })
     const markup = renderToStaticMarkup(<SourceMenu tool="claude" name="Claude Code" chip="自己的密钥" items={[]} />)
     expect(markup).toContain('data-testid="tool-claude-source-menu"')
     expect(markup).toContain('data-testid="tool-claude-source"')

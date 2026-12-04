@@ -11,6 +11,7 @@ const fc = require('fast-check')
 const YAML = require('yaml')
 const { BUILD_MODE_ENVIRONMENT_NAMES } = require('./run-macos-free-build.cjs')
 const {
+  API_SITE_UPDATE_URL,
   DEFAULT_UPDATE_URL,
   LEGACY_UPDATE_URL,
   NEW_UPDATE_URL,
@@ -27,6 +28,8 @@ const {
   readRemoteManifest,
   resolveEmptyReleaseOutputDirectory,
   safeRelativeArtifactPath,
+  resolvePackageSite,
+  resolvePackageUpdateUrl,
   resolveUpdateUrlForVersion,
   validateLocalLinuxRelease,
   validateLocalRelease,
@@ -367,6 +370,47 @@ test('keeps legacy clients on the old bucket and sends 0.1.3+ builds to the new 
   assert.throws(() => resolveUpdateUrlForVersion('not-a-version'), { code: 'RELEASE_VERSION_INVALID' })
 })
 
+test('reads the package site strictly and treats an unset switch as the main site', () => {
+  for (const value of [undefined, '', 'xm']) assert.equal(resolvePackageSite({ XINGMANG_PACKAGE_SITE: value }), 'xm')
+  assert.equal(resolvePackageSite({}), 'xm')
+  assert.equal(resolvePackageSite({ XINGMANG_PACKAGE_SITE: 'api' }), 'api')
+  for (const value of ['API', ' api', 'api ', 'sub2api', 'solov-api', '1', 'true']) {
+    assert.throws(() => resolvePackageSite({ XINGMANG_PACKAGE_SITE: value }), { code: 'PACKAGE_SITE_INVALID' })
+  }
+})
+
+test('the history-site package gets its own update directory next to the main one', () => {
+  assert.equal(API_SITE_UPDATE_URL, 'https://updatesnew.shenfengwl.fun/xingmang-manager-api/')
+  assert.equal(new URL(API_SITE_UPDATE_URL).origin, new URL(NEW_UPDATE_URL).origin)
+  assert.equal(normalizeUpdateBaseUrl(API_SITE_UPDATE_URL), API_SITE_UPDATE_URL)
+  assert.equal(resolveUpdateUrlForVersion('0.2.26', 'api'), API_SITE_UPDATE_URL)
+  assert.equal(resolveUpdateUrlForVersion('0.2.26', 'xm'), NEW_UPDATE_URL)
+  assert.equal(resolveUpdateUrlForVersion('0.2.26'), NEW_UPDATE_URL)
+  assert.throws(() => resolveUpdateUrlForVersion('0.2.26', 'sub2api'), { code: 'PACKAGE_SITE_INVALID' })
+  assert.throws(() => resolveUpdateUrlForVersion('not-a-version', 'api'), { code: 'RELEASE_VERSION_INVALID' })
+
+  assert.equal(resolvePackageUpdateUrl({}, '0.2.26'), NEW_UPDATE_URL)
+  assert.equal(resolvePackageUpdateUrl({ XINGMANG_PACKAGE_SITE: 'api' }, '0.2.26'), API_SITE_UPDATE_URL)
+  assert.equal(resolvePackageUpdateUrl({ XINGMANG_PACKAGE_SITE: 'api', XINGMANG_UPDATE_URL: 'https://updates.example.test/beta' }, '0.2.26'), 'https://updates.example.test/beta/')
+  assert.equal(resolvePackageUpdateUrl({ XINGMANG_PACKAGE_SITE: 'api', XINGMANG_UPDATE_URL: 'http://127.0.0.1:8123' }, '0.2.26', { allowLocalHttp: true }), 'http://127.0.0.1:8123/')
+
+  assert.equal(validateReleaseEnvironment({ XINGMANG_PACKAGE_SITE: 'api' }, '0.2.26').updateUrl, API_SITE_UPDATE_URL)
+  assert.equal(validateReleaseEnvironment({ XINGMANG_PACKAGE_SITE: 'api' }).updateUrl, API_SITE_UPDATE_URL)
+  assert.equal(validateReleaseEnvironment({ XINGMANG_PACKAGE_SITE: 'xm' }, '0.2.26').updateUrl, NEW_UPDATE_URL)
+  assert.throws(() => validateReleaseEnvironment({ XINGMANG_PACKAGE_SITE: 'sub2api' }, '0.2.26'), { code: 'PACKAGE_SITE_INVALID' })
+})
+
+test('neither package can be pointed at the other site\'s update directory', () => {
+  for (const updateUrl of [NEW_UPDATE_URL, LEGACY_UPDATE_URL, NEW_UPDATE_URL.replace(/\/$/, ''), 'https://UPDATESNEW.shenfengwl.fun/xingmang-manager/']) {
+    assert.throws(() => resolvePackageUpdateUrl({ XINGMANG_PACKAGE_SITE: 'api', XINGMANG_UPDATE_URL: updateUrl }, '0.2.26'), { code: 'PACKAGE_SITE_UPDATE_URL_MISMATCH' })
+    assert.throws(() => validateReleaseEnvironment({ XINGMANG_PACKAGE_SITE: 'api', XINGMANG_UPDATE_URL: updateUrl }, '0.2.26'), { code: 'PACKAGE_SITE_UPDATE_URL_MISMATCH' })
+  }
+  for (const env of [{ XINGMANG_UPDATE_URL: API_SITE_UPDATE_URL }, { XINGMANG_PACKAGE_SITE: 'xm', XINGMANG_UPDATE_URL: API_SITE_UPDATE_URL.replace(/\/$/, '') }]) {
+    assert.throws(() => resolvePackageUpdateUrl(env, '0.2.26'), { code: 'PACKAGE_SITE_UPDATE_URL_MISMATCH' })
+    assert.throws(() => validateReleaseEnvironment(env, '0.2.26'), { code: 'PACKAGE_SITE_UPDATE_URL_MISMATCH' })
+  }
+})
+
 test('fails formal release preflight without a certificate and fixed publisher', () => {
   assert.throws(() => validateReleaseEnvironment({ XINGMANG_RELEASE: '1' }), {
     code: 'SIGNING_CERTIFICATE_MISSING',
@@ -558,6 +602,34 @@ test('verify-update-feed reports both platform versions and the verified scope',
     fullResult.stdout,
     /Windows v1\.2\.3；macOS v2\.3\.4（双平台元数据与引用文件、Windows blockmap、macOS 双架构 ZIP blockmap）/,
   )
+})
+
+// 0.2.26 起两个站各有一个更新目录，发版复核时带 --site 说清复核的是哪一个，留在环境里的地址不算数。
+test('verify-update-feed labels the site it verified and ignores a leftover update URL for a site', async (t) => {
+  const fixture = await createReleaseFixture(t)
+  const baseUrl = await serveFixtureDirectory(t, fixture.directory)
+  const history = await runNodeScript(path.join(__dirname, 'verify-update-feed.cjs'), [
+    baseUrl,
+    '--allow-local',
+    '--metadata-only',
+    '--platform=windows',
+    '--site=api',
+  ])
+  assert.equal(history.status, 0, history.stderr)
+  assert.match(history.stdout, /更新源校验通过：历史站：Windows v1\.2\.3（Windows 元数据）/)
+
+  const typo = await runNodeScript(path.join(__dirname, 'verify-update-feed.cjs'), [baseUrl, '--allow-local', '--site=API'])
+  assert.equal(typo.status, 1)
+  assert.match(typo.stderr, /更新源校验失败 \[PACKAGE_SITE_INVALID\]：不认识的站：API/)
+
+  // 环境里留着一个地址：带 --site 时不用它，复核的是那个站自己的目录（只算地址，不发请求）。
+  const { resolveVerifyTarget } = require('./verify-update-feed.cjs')
+  const leftover = { XINGMANG_UPDATE_URL: 'https://updatesnew.shenfengwl.fun/xingmang-manager/' }
+  assert.deepEqual(resolveVerifyTarget(['--site=api'], leftover, '0.2.26'), { site: 'api', baseUrl: 'https://updatesnew.shenfengwl.fun/xingmang-manager-api/' })
+  assert.deepEqual(resolveVerifyTarget(['--site=xm'], { XINGMANG_UPDATE_URL: 'https://example.test/feed/' }, '0.2.26'), { site: 'xm', baseUrl: 'https://updatesnew.shenfengwl.fun/xingmang-manager/' })
+  // 不带 --site 时和以前一样：环境里的地址优先。
+  assert.deepEqual(resolveVerifyTarget([], { XINGMANG_UPDATE_URL: 'https://example.test/feed/' }, '0.2.26'), { site: null, baseUrl: 'https://example.test/feed/' })
+  assert.deepEqual(resolveVerifyTarget(['https://example.test/explicit/', '--site=api'], leftover, '0.2.26'), { site: 'api', baseUrl: 'https://example.test/explicit/' })
 })
 
 test('remote feed verification requires latest-mac.yml even without asset verification', async (t) => {

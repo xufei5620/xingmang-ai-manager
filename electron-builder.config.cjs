@@ -1,6 +1,6 @@
 const {
-  resolveUpdateUrlForVersion,
-  normalizeUpdateBaseUrl,
+  resolvePackageSite,
+  resolvePackageUpdateUrl,
 } = require('./scripts/update-release-utils.cjs')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -17,10 +17,14 @@ const { NOTICES_FILE_NAME, OUTPUT_DIRECTORY_NAME: THIRD_PARTY_DIRECTORY, copyMac
 const macDmgLayout = require('./scripts/macos-dmg-layout.cjs')
 const accelerationBundle = resolveAccelerationBundleResources(process.env.XINGMANG_ACCELERATION_BUNDLE_DIR)
 
+// 哪个站的包（yoyo 2026-12-03 选「两包」）：不写是星芒站那套，跟以前一样；XINGMANG_PACKAGE_SITE=api 是历史站那套。
+// 两套的应用身份、名字、图标、安装文件名、Mac 签名都一样，一台电脑上只有一个星芒，两套都能登两种账号。
+// 历史站那套不一样的只有两处：更新目录（下面的 publish.url，另开一个目录），和写进包里的 xingmangPackageSite
+// （主进程据此把登录框默认的账号来源、没登录时的客服、下载页换成历史站的，见 electron/package-site.ts）。
+const packageSite = resolvePackageSite(process.env)
+
 function resolveUpdateUrl() {
-  const rawUrl = process.env.XINGMANG_UPDATE_URL?.trim() || resolveUpdateUrlForVersion(packageVersion)
-  const allowsLocalHttp = process.env.XINGMANG_UPDATE_DEV === '1'
-  return normalizeUpdateBaseUrl(rawUrl, { allowLocalHttp: allowsLocalHttp })
+  return resolvePackageUpdateUrl(process.env, packageVersion, { allowLocalHttp: process.env.XINGMANG_UPDATE_DEV === '1' })
 }
 
 // 更新清单里的说明只带这一版那一节，为什么见 scripts/extract-release-notes.cjs 的 feedReleaseNotes。
@@ -162,6 +166,10 @@ function assertLinuxPackageMode(electronPlatformName) {
   if (electronPlatformName !== 'linux' && linuxPackageMode) {
     throw new Error(`XINGMANG_LINUX_PACKAGE=1 只用于 Linux 安装包，不能用来构建 ${electronPlatformName}。`)
   }
+  // Linux 版还没对外发，历史站那套先只出 Windows、Mac：deb 的出包核对（verify-linux-deb.cjs）只认星芒站的更新目录。
+  if (electronPlatformName === 'linux' && packageSite !== 'xm') {
+    throw new Error('Linux 安装包暂时只出星芒站那套，不能带 XINGMANG_PACKAGE_SITE=api。')
+  }
   // Linux has no code signature, so its only release channel is the unsigned
   // one (npm run release:package:linux, docs/LINUX.md). XINGMANG_RELEASE=1
   // promises a Windows Authenticode signature and XINGMANG_MAC_FREE_RELEASE=1 a
@@ -280,6 +288,9 @@ module.exports = {
     // installer signature check (no publisherName below), and switches the
     // updater to user-confirmed download/install plus its own SHA-512 check.
     xingmangUnsignedRelease: unsignedReleaseMode,
+    // History-site packages only (electron/package-site.ts). The default
+    // package keeps its package.json exactly as it was before this switch.
+    ...(packageSite === 'api' ? { xingmangPackageSite: packageSite } : {}),
     ...(accelerationBundle.metadata ? { xingmangAccelerationBundle: accelerationBundle.metadata } : {}),
     // Linux packages only, so the Windows and macOS payloads stay byte-for-byte
     // what they were.

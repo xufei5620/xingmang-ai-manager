@@ -10,6 +10,7 @@ const YAML = require('yaml')
 const { spawnSync } = require('node:child_process')
 const { RollbackInputError, inspectBackup, manifestVersion, planPlatform, requirePlainVersion, verifyBackup } = require('./rollback-release.cjs')
 const { signManifestText, verifyManifestText } = require('./update-manifest-signature.cjs')
+const { SIGNATURE_FIELD } = require('./service-status-signature.cjs')
 
 const root = path.resolve(__dirname, '..')
 
@@ -56,9 +57,10 @@ test('publishing backs up the live manifests before any of them is overwritten',
   const script = String(step.run)
   const backup = script.indexOf('manifests/$live/$manifest')
   const ownCopy = script.indexOf('manifests/$PACKAGE_VERSION/$manifest')
-  const overwrite = script.indexOf('"s3://$R2_BUCKET/$OBJECT_PREFIX/$manifest"')
+  // 0.2.26 起两个站各传各的目录（$prefix），两个站的备份都做完才开始覆盖。
+  const overwrite = script.indexOf('"s3://$R2_BUCKET/$prefix/$manifest"')
   assert.ok(backup > 0 && ownCopy > backup && overwrite > ownCopy, '备份必须排在覆盖根目录清单之前')
-  assert.match(script, /\*\) echo "::error::读取线上 \$manifest 失败/)
+  assert.match(script, /\*\) echo "::error::读取\$\{label\}线上 \$manifest 失败/)
 })
 
 test('the rollback workflow checks everything first, withdraws the bad version, then restores', () => {
@@ -151,14 +153,18 @@ test('the rollback workflow fully verifies every backup before it writes anythin
   const firstWrite = steps.findIndex((step) => /aws s3 cp/.test(String(step.run ?? '')))
   assert.ok(plan >= 0 && firstWrite > plan)
   const script = String(steps[plan].run)
-  assert.match(script, /node scripts\/rollback-release\.cjs verify --manifest "\$RUNNER_TEMP\/restore\/\$manifest"/)
-  assert.match(script, /--base "\$PUBLIC_BASE"/)
+  // 0.2.26 起两个站各取各的备份：恢复目录按站分开，核对的是这个站自己的更新目录。
+  assert.match(script, /^\s*restore="\$RUNNER_TEMP\/restore\/\$site"$/m)
+  assert.match(script, /node scripts\/rollback-release\.cjs verify --manifest "\$restore\/\$manifest"/)
+  assert.match(script, /--base "\$base"/)
+  assert.match(script, /^\s*xm\) base=\$PUBLIC_BASE; label=''; key='' ;;$/m)
+  assert.match(script, /^\s*api\) base=\$API_PUBLIC_BASE; label='历史站'; key='api_' ;;$/m)
   // 只 HEAD 一下确认「在」正是 #494 那个缺口，别让它以别的写法回来。
   assert.doesNotMatch(script, /--head/)
   // 认签名的新客户端只装带签名的 Windows 包：恢复的 latest.yml 必须在写回之前验签，
   // 或对过 GitHub Release 后补签。
   const verifyAt = script.indexOf('rollback-release.cjs verify')
-  const signAt = script.indexOf('update-manifest-signature.cjs rollback --manifest "$RUNNER_TEMP/restore/$manifest"')
+  const signAt = script.indexOf('update-manifest-signature.cjs rollback --manifest "$restore/$manifest"')
   assert.ok(verifyAt >= 0 && signAt > verifyAt)
   assert.match(script, /gh release download "v\$target"/)
 })
@@ -173,16 +179,20 @@ test('a platform already on the target version is skipped instead of blocking th
   assert.throws(() => planPlatform('0.2.10', '../0.2.9'), RollbackInputError)
 })
 
-function runPlanStep({ live, backups, releaseAssets, signedBackups = false }) {
+// 星芒站那套在 xingmang-manager/，历史站那套在 xingmang-manager-api/（0.2.26 起，yoyo 2026-12-03 选「两包」）。
+// 缺省只退星芒站，跟加站以前的用例一样；history* 是历史站那边的线上清单和备份，它的备份缺省带签名。
+function runPlanStep({ live = {}, backups = {}, releaseAssets, signedBackups = false, sites = 'xm', historyLive = {}, historyBackups = {}, historySignedBackups = true }) {
   const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
   const step = workflow.jobs.rollback.steps.find((entry) => /Check the backups/.test(String(entry.name)))
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-rollback-plan-'))
   const bin = path.join(workspace, 'bin')
   const scripts = path.join(workspace, 'scripts')
-  const feed = path.join(workspace, 'feed')
+  const served = path.join(workspace, 'served')
+  const feed = path.join(served, 'xingmang-manager')
+  const historyFeed = path.join(served, 'xingmang-manager-api')
   const electron = path.join(workspace, 'electron')
   const assets = path.join(workspace, 'assets')
-  for (const directory of [bin, scripts, feed, electron, assets]) fs.mkdirSync(directory)
+  for (const directory of [bin, scripts, feed, historyFeed, electron, assets]) fs.mkdirSync(directory, { recursive: true })
   fs.symlinkSync(path.join(root, 'node_modules'), path.join(workspace, 'node_modules'))
   // Windows 和 Linux 的清单在 verify 之后要过更新包签名：真脚本照原样用，只把它读公钥的
   // 那个客户端源码换成一份只钉着本次临时公钥的，私钥经 secret 同名的环境变量交给它。
@@ -198,7 +208,9 @@ function runPlanStep({ live, backups, releaseAssets, signedBackups = false }) {
     .map(([name, version]) => [FIXTURE_INSTALLERS[name](version), version]))
   for (const [name, content] of Object.entries(published)) fs.writeFileSync(path.join(assets, name), content)
   const gh = path.join(bin, 'gh')
+  const ghLog = path.join(workspace, 'gh.log')
   fs.writeFileSync(gh, `#!/bin/bash
+printf '%s\\n' "$*" >> ${JSON.stringify(ghLog)}
 dir=''
 while [ "$#" -gt 0 ]; do
   if [ "$1" = '--dir' ]; then dir=$2; shift; fi
@@ -214,27 +226,31 @@ cp ${JSON.stringify(assets)}/* "$dir"/ 2> /dev/null || exit 1
 if (require.main !== module) { module.exports = require(real); return }
 const { spawnSync } = require('node:child_process')
 const args = process.argv.slice(2)
-if (args[0] === 'verify') { console.log('VERIFY ' + args[args.indexOf('--name') + 1]); process.exit(0) }
+if (args[0] === 'verify') { console.log('VERIFY ' + args[args.indexOf('--name') + 1] + ' ' + args[args.indexOf('--base') + 1]); process.exit(0) }
 const result = spawnSync(process.execPath, [real, ...args], { stdio: 'inherit' })
 process.exit(result.status ?? 1)
 `)
-  for (const [name, version] of Object.entries(live)) fs.writeFileSync(path.join(feed, name), fs.readFileSync(writeManifestFile(workspace, version, name)))
-  for (const [name, version] of Object.entries(backups)) {
-    fs.mkdirSync(path.join(feed, 'manifests', version), { recursive: true })
-    const text = fs.readFileSync(writeManifestFile(workspace, version, name), 'utf8')
-    // 接上签名以后发的版本，备份里存的就是发布时签过名的那一份。
-    const stored = signedBackups && name !== 'latest-mac.yml' ? signManifestText(text, privateKey, [pinned], name) : text
-    fs.writeFileSync(path.join(feed, 'manifests', version, name), stored)
+  for (const [directory, liveSet, backupSet, signed] of [[feed, live, backups, signedBackups], [historyFeed, historyLive, historyBackups, historySignedBackups]]) {
+    for (const [name, version] of Object.entries(liveSet)) fs.writeFileSync(path.join(directory, name), fs.readFileSync(writeManifestFile(workspace, version, name)))
+    for (const [name, version] of Object.entries(backupSet)) {
+      fs.mkdirSync(path.join(directory, 'manifests', version), { recursive: true })
+      const text = fs.readFileSync(writeManifestFile(workspace, version, name), 'utf8')
+      // 接上签名以后发的版本，备份里存的就是发布时签过名的那一份。
+      const stored = signed && name !== 'latest-mac.yml' ? signManifestText(text, privateKey, [pinned], name) : text
+      fs.writeFileSync(path.join(directory, 'manifests', version, name), stored)
+    }
   }
-  // 最后一个参数是地址，去掉更新目录前缀后在 feed 里找，没有就是 404。
+  // 最后一个参数是地址，去掉主机后在 served 里按目录找，没有就是 404；每个地址记一笔。
   const curl = path.join(bin, 'curl')
+  const curlLog = path.join(workspace, 'curl.log')
   fs.writeFileSync(curl, `#!/bin/bash
 output=''
 while [ "$#" -gt 1 ]; do
   if [ "$1" = '--output' ]; then output=$2; shift; fi
   shift
 done
-file=${JSON.stringify(feed)}/\${1#https://updates.example.test/xingmang-manager/}
+printf '%s\\n' "$1" >> ${JSON.stringify(curlLog)}
+file=${JSON.stringify(served)}/\${1#https://updates.example.test/}
 if [ -f "$file" ]; then cp "$file" "$output"; printf 200; else printf 404; fi
 `)
   fs.chmodSync(curl, 0o755)
@@ -246,7 +262,9 @@ if [ -f "$file" ]; then cp "$file" "$output"; printf 200; else printf 404; fi
       HOME: workspace,
       RUNNER_TEMP: workspace,
       GITHUB_OUTPUT: path.join(workspace, 'output'),
+      SITES: sites,
       PUBLIC_BASE: 'https://updates.example.test/xingmang-manager',
+      API_PUBLIC_BASE: 'https://updates.example.test/xingmang-manager-api',
       TO_VERSION: '0.2.10',
       GITHUB_REPOSITORY: 'xufei5620/xingmang-ai-manager',
       XINGMANG_UPDATE_SIGNING_KEY: privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'),
@@ -254,12 +272,17 @@ if [ -f "$file" ]; then cp "$file" "$output"; printf 200; else printf 404; fi
   })
   const outputs = fs.existsSync(path.join(workspace, 'output')) ? fs.readFileSync(path.join(workspace, 'output'), 'utf8') : ''
   const restoredFiles = {}
+  const historyRestoredFiles = {}
   for (const name of Object.keys(FIXTURE_INSTALLERS)) {
-    const restoredPath = path.join(workspace, 'restore', name)
-    if (fs.existsSync(restoredPath)) restoredFiles[name] = fs.readFileSync(restoredPath, 'utf8')
+    for (const [site, files] of [['xm', restoredFiles], ['api', historyRestoredFiles]]) {
+      const restoredPath = path.join(workspace, 'restore', site, name)
+      if (fs.existsSync(restoredPath)) files[name] = fs.readFileSync(restoredPath, 'utf8')
+    }
   }
+  const requests = fs.existsSync(curlLog) ? fs.readFileSync(curlLog, 'utf8') : ''
+  const ghCalls = fs.existsSync(ghLog) ? fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean) : []
   fs.rmSync(workspace, { recursive: true, force: true })
-  return { status: result.status, log: result.stdout + result.stderr, outputs, restored: restoredFiles['latest.yml'] ?? null, restoredFiles, pinned }
+  return { status: result.status, log: result.stdout + result.stderr, outputs, restored: restoredFiles['latest.yml'] ?? null, restoredFiles, historyRestoredFiles, requests, ghCalls, pinned }
 }
 
 const FIXTURE_INSTALLERS = {
@@ -340,7 +363,7 @@ test('the rollback plan rolls Linux back with the others and leaves it alone whe
   assert.match(firstLinux.outputs, /^platforms= latest\.yml$/m)
 })
 
-function runReverifyStep(platforms) {
+function runReverifyStep(platforms, { sites = 'xm', historyPlatforms = '' } = {}) {
   const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
   const step = workflow.jobs.rollback.steps.find((entry) => /Re-verify/.test(String(entry.name)))
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-rollback-reverify-'))
@@ -352,7 +375,7 @@ function runReverifyStep(platforms) {
   const result = spawnSync('/bin/bash', ['-c', step.run], {
     cwd: workspace,
     encoding: 'utf8',
-    env: { PATH: `${bin}:/usr/bin:/bin`, HOME: workspace, PLATFORMS: platforms },
+    env: { PATH: `${bin}:/usr/bin:/bin`, HOME: workspace, SITES: sites, PLATFORMS: platforms, API_PLATFORMS: historyPlatforms },
   })
   const calls = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : []
   fs.rmSync(workspace, { recursive: true, force: true })
@@ -361,11 +384,14 @@ function runReverifyStep(platforms) {
 }
 
 test('after a rollback each restored platform is re-verified, and Linux is never mistaken for Windows', posixOnly, () => {
-  const verify = (platform) => `run update:verify-feed -- --platform=${platform}`
+  const verify = (platform, site = 'xm') => `run update:verify-feed -- --platform=${platform} --site=${site}`
   assert.deepEqual(runReverifyStep(' latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml'), [verify('windows'), verify('macos'), verify('linux')])
   // 「latest-linux.yml」里没有「latest.yml」这个子串，只退回 Linux 时不该去复核 Windows。
   assert.deepEqual(runReverifyStep(' latest-linux.yml latest-linux-arm64.yml'), [verify('linux')])
   assert.deepEqual(runReverifyStep(' latest-mac.yml'), [verify('macos')])
+  // 两个站各复核各的：历史站只退了 Windows，就只复核历史站的 Windows。
+  assert.deepEqual(runReverifyStep(' latest.yml latest-mac.yml', { sites: 'xm api', historyPlatforms: ' latest.yml' }), [verify('windows'), verify('macos'), verify('windows', 'api')])
+  assert.deepEqual(runReverifyStep('', { sites: 'xm api', historyPlatforms: ' latest-mac.yml' }), [verify('macos', 'api')])
 })
 
 test('a Windows rollback to a pre-signature version is re-signed once GitHub Release has the same installer', posixOnly, () => {
@@ -433,4 +459,215 @@ test('a Windows rollback stops when GitHub Release holds a different installer, 
   assert.equal(absent.status, 0, absent.log)
   assert.match(absent.log, /::warning::GitHub Release 上找不到 XingMang-AI-Manager-0\.2\.10-Setup\.exe/)
   assert.match(absent.outputs, /^platforms= latest\.yml$/m)
+})
+
+// 0.2.26 起每版两套包（yoyo 2026-12-03 选「两包」）：两个站各退各的，结论分开写。
+test('each site is rolled back from its own backups and reported separately', posixOnly, () => {
+  const run = runPlanStep({
+    sites: 'xm api',
+    live: { 'latest.yml': '0.2.11', 'latest-mac.yml': '0.2.11' },
+    backups: { 'latest.yml': '0.2.10', 'latest-mac.yml': '0.2.10' },
+    signedBackups: true,
+    historyLive: { 'latest.yml': '0.2.11', 'latest-mac.yml': '0.2.10' },
+    historyBackups: { 'latest.yml': '0.2.10', 'latest-mac.yml': '0.2.10' },
+  })
+  assert.equal(run.status, 0, run.log)
+  assert.match(run.log, /^== 星芒站那套包$/m)
+  assert.match(run.log, /^== 历史站那套包$/m)
+  // 每个站的备份都在它自己的目录里核。
+  assert.match(run.log, /^VERIFY latest\.yml https:\/\/updates\.example\.test\/xingmang-manager$/m)
+  assert.match(run.log, /^VERIFY latest\.yml https:\/\/updates\.example\.test\/xingmang-manager-api$/m)
+  assert.match(run.log, /^历史站latest-mac\.yml：线上已经是 0\.2\.10，这个平台不用退回$/m)
+  assert.match(run.log, /^历史站latest\.yml：线上 0\.2\.11 → 退回 0\.2\.10$/m)
+  assert.match(run.outputs, /^platforms= latest\.yml latest-mac\.yml$/m)
+  assert.match(run.outputs, /^withdrawn=0\.2\.11 $/m)
+  assert.match(run.outputs, /^api_platforms= latest\.yml$/m)
+  assert.match(run.outputs, /^api_withdrawn=0\.2\.11 $/m)
+  assert.match(run.requests, /^https:\/\/updates\.example\.test\/xingmang-manager-api\/manifests\/0\.2\.10\/latest\.yml$/m)
+  // 写回历史站的是它自己那份签过名的备份，不是星芒站的。
+  assert.equal(verifyManifestText(run.historyRestoredFiles['latest.yml'], [run.pinned]), 1)
+  assert.equal(run.historyRestoredFiles['latest-mac.yml'], undefined)
+})
+
+test('the history site only takes backups signed at publish time and never asks GitHub Release', posixOnly, () => {
+  // 历史站那套的安装包不在 GitHub Release 上：没签名的备份补不了签，整次停下，两个站都不写结论。
+  const unsigned = runPlanStep({
+    sites: 'xm api',
+    live: { 'latest.yml': '0.2.11' },
+    backups: { 'latest.yml': '0.2.10' },
+    historyLive: { 'latest.yml': '0.2.11' },
+    historyBackups: { 'latest.yml': '0.2.10' },
+    historySignedBackups: false,
+  })
+  assert.notEqual(unsigned.status, 0)
+  assert.match(unsigned.log, /::error::latest\.yml 的 XingMang-AI-Manager-0\.2\.10-Setup\.exe 没有发布者签名/)
+  assert.equal(unsigned.outputs, '')
+  // 星芒站那边照旧对 GitHub Release 补签，历史站那边一次也不去问。
+  assert.equal(unsigned.ghCalls.length, 1)
+  assert.match(unsigned.log, /老版本备份已核对 GitHub Release 并补签/)
+
+  const signed = runPlanStep({
+    sites: 'api',
+    historyLive: { 'latest.yml': '0.2.11' },
+    historyBackups: { 'latest.yml': '0.2.10' },
+  })
+  assert.equal(signed.status, 0, signed.log)
+  assert.deepEqual(signed.ghCalls, [])
+  assert.match(signed.outputs, /^api_platforms= latest\.yml$/m)
+  // 只退一个站：另一个站连读都不读，也不写它的结论。
+  assert.doesNotMatch(signed.requests, /\/xingmang-manager\//)
+  assert.doesNotMatch(signed.outputs, /^platforms=/m)
+})
+
+test('a history-site rollback to a version older than its own directory leaves that site alone', posixOnly, () => {
+  // 历史站的备份从 0.2.26 起才有：退到更早的版本时那边报「没有备份」、保持不动，星芒站照退。
+  const before = runPlanStep({
+    sites: 'xm api',
+    live: { 'latest.yml': '0.2.11' },
+    backups: { 'latest.yml': '0.2.10' },
+    historyLive: { 'latest.yml': '0.2.11' },
+  })
+  assert.equal(before.status, 0, before.log)
+  assert.match(before.log, /::warning::历史站没有 0\.2\.10 的 latest\.yml 备份，这个平台保持线上的 0\.2\.11 不动/)
+  assert.match(before.outputs, /^platforms= latest\.yml$/m)
+  assert.match(before.outputs, /^api_platforms=$/m)
+
+  // 历史站还没发过（目录里什么都没有）：每个平台都跳过。
+  const never = runPlanStep({ sites: 'xm api', live: { 'latest.yml': '0.2.11' }, backups: { 'latest.yml': '0.2.10' } })
+  assert.equal(never.status, 0, never.log)
+  assert.match(never.log, /^历史站线上没有 latest\.yml，跳过这个平台$/m)
+
+  // 只退历史站、它又什么都退不了：照样停下，说清楚什么也没改。
+  const nothing = runPlanStep({ sites: 'api', historyLive: { 'latest.yml': '0.2.11' } })
+  assert.notEqual(nothing.status, 0)
+  assert.match(nothing.log, /::error::没有哪个平台需要退回到 0\.2\.10/)
+})
+
+function runWithdrawStep({ sites, withdrawn = '', historyWithdrawn = '', live = null, historyLive = null }) {
+  const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
+  const job = workflow.jobs.rollback
+  const step = job.steps.find((entry) => /Withdraw the live version/.test(String(entry.name)))
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-rollback-withdraw-'))
+  try {
+    const bin = path.join(workspace, 'bin')
+    const scripts = path.join(workspace, 'scripts')
+    const electron = path.join(workspace, 'electron')
+    const served = path.join(workspace, 'served')
+    const uploaded = path.join(workspace, 'uploaded')
+    for (const directory of [bin, scripts, electron, path.join(served, 'xingmang-manager'), path.join(served, 'xingmang-manager-api'), uploaded]) fs.mkdirSync(directory, { recursive: true })
+    fs.symlinkSync(path.join(root, 'node_modules'), path.join(workspace, 'node_modules'))
+    for (const name of ['service-status.cjs', 'service-status-signature.cjs', 'update-manifest-signature.cjs', 'update-release-utils.cjs', 'macos-artifact-names.cjs', 'linux-artifact-names.cjs']) {
+      fs.copyFileSync(path.join(root, 'scripts', name), path.join(scripts, name))
+    }
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+    const pinned = publicKey.export({ format: 'der', type: 'spki' }).toString('base64')
+    fs.writeFileSync(path.join(electron, 'update-package-signature.ts'), `// update-signing-keys:begin\nexport const keys = [\n  '${pinned}',\n]\n// update-signing-keys:end\n`)
+    if (live) fs.writeFileSync(path.join(served, 'xingmang-manager', 'service-status.json'), JSON.stringify(live))
+    if (historyLive) fs.writeFileSync(path.join(served, 'xingmang-manager-api', 'service-status.json'), JSON.stringify(historyLive))
+    fs.writeFileSync(path.join(bin, 'curl'), `#!/bin/bash
+output=''
+while [ "$#" -gt 1 ]; do
+  if [ "$1" = '--output' ]; then output=$2; shift; fi
+  shift
+done
+file=${JSON.stringify(served)}/\${1#https://updates.example.test/}
+if [ -f "$file" ]; then cp "$file" "$output"; printf 200; else printf 404; fi
+`)
+    // aws s3 cp <本地文件> s3://<桶>/<路径> …：照路径存一份，看传到了哪个目录。
+    fs.writeFileSync(path.join(bin, 'aws'), `#!/bin/bash
+key=\${4#s3://*/}
+mkdir -p ${JSON.stringify(uploaded)}/"$(dirname "$key")"
+cp "$3" ${JSON.stringify(uploaded)}/"$key"
+`)
+    for (const name of ['curl', 'aws']) fs.chmodSync(path.join(bin, name), 0o755)
+    const result = spawnSync('/bin/bash', ['-c', step.run], {
+      cwd: workspace,
+      encoding: 'utf8',
+      env: {
+        PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: workspace,
+        RUNNER_TEMP: workspace,
+        ...job.env,
+        R2_ACCOUNT_ID: 'account',
+        R2_BUCKET: 'bucket',
+        SITES: sites,
+        PUBLIC_BASE: 'https://updates.example.test/xingmang-manager',
+        API_PUBLIC_BASE: 'https://updates.example.test/xingmang-manager-api',
+        WITHDRAWN: withdrawn,
+        API_WITHDRAWN: historyWithdrawn,
+        XINGMANG_UPDATE_SIGNING_KEY: privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'),
+      },
+    })
+    const files = {}
+    for (const prefix of ['xingmang-manager', 'xingmang-manager-api']) {
+      const file = path.join(uploaded, prefix, 'service-status.json')
+      if (fs.existsSync(file)) files[prefix] = JSON.parse(fs.readFileSync(file, 'utf8'))
+    }
+    return { status: result.status, log: result.stdout + result.stderr, files }
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true })
+  }
+}
+
+test('each site withdraws the bad version in its own status file and a site with nothing to roll back is left alone', posixOnly, () => {
+  const live = { badVersions: ['0.2.5'], minimumVersion: '0.2.3' }
+  const one = runWithdrawStep({ sites: 'xm api', withdrawn: '0.2.11 ', historyWithdrawn: ' ', live, historyLive: { badVersions: ['0.2.4'] } })
+  assert.equal(one.status, 0, one.log)
+  assert.deepEqual(one.files['xingmang-manager'].badVersions, ['0.2.5', '0.2.11'])
+  assert.equal(typeof one.files['xingmang-manager'][SIGNATURE_FIELD], 'string')
+  assert.equal(one.files['xingmang-manager-api'], undefined)
+  assert.match(one.log, /历史站没有要退回的平台，它的状态文件不动/)
+
+  // 两边都退：各自叠在各自线上那份上，星芒站的最低版本不会抄到历史站去。
+  const both = runWithdrawStep({ sites: 'xm api', withdrawn: '0.2.11 ', historyWithdrawn: '0.2.11 ', live, historyLive: { badVersions: ['0.2.4'] } })
+  assert.equal(both.status, 0, both.log)
+  assert.deepEqual(both.files['xingmang-manager'].badVersions, ['0.2.5', '0.2.11'])
+  assert.deepEqual(both.files['xingmang-manager-api'].badVersions, ['0.2.4', '0.2.11'])
+  assert.equal(both.files['xingmang-manager-api'].minimumVersion, undefined)
+  assert.equal(typeof both.files['xingmang-manager-api'][SIGNATURE_FIELD], 'string')
+
+  // 历史站目录里还没有状态文件：照星芒站线上那份整份抄过来再撤（#2272）；星芒站也没有才从空白开始。
+  const seeded = runWithdrawStep({ sites: 'api', historyWithdrawn: '0.2.11 ', live })
+  assert.equal(seeded.status, 0, seeded.log)
+  assert.deepEqual(seeded.files['xingmang-manager-api'].badVersions, ['0.2.5', '0.2.11'])
+  assert.equal(seeded.files['xingmang-manager-api'].minimumVersion, '0.2.3')
+  assert.equal(seeded.files['xingmang-manager'], undefined)
+  assert.match(seeded.log, /历史站线上还没有状态文件，照星芒站线上那份抄一份再撤/)
+  const blank = runWithdrawStep({ sites: 'api', historyWithdrawn: '0.2.11 ' })
+  assert.equal(blank.status, 0, blank.log)
+  assert.deepEqual(blank.files['xingmang-manager-api'].badVersions, ['0.2.11'])
+})
+
+test('the rollback picks the site from its own input, defaulting to both', posixOnly, () => {
+  const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollback-release.yml'), 'utf8'))
+  const { site } = workflow.on.workflow_dispatch.inputs
+  assert.equal(site.type, 'choice')
+  assert.equal(site.default, 'both: 两套包都退（平时选这个）')
+  assert.deepEqual(site.options.map((option) => option.split(':')[0]), ['both', 'xm', 'api'])
+  assert.equal(workflow.jobs.rollback.env.API_OBJECT_PREFIX, 'xingmang-manager-api')
+  const feed = workflow.jobs.rollback.steps.find((entry) => entry.id === 'feed')
+  const run = (choice) => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-rollback-feed-'))
+    try {
+      const output = path.join(workspace, 'output')
+      const result = spawnSync('/bin/bash', ['-c', feed.run], {
+        cwd: root,
+        encoding: 'utf8',
+        env: { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, HOME: workspace, GITHUB_OUTPUT: output, SITE_CHOICE: choice },
+      })
+      return { status: result.status, log: result.stdout + result.stderr, outputs: fs.existsSync(output) ? fs.readFileSync(output, 'utf8') : '' }
+    } finally {
+      fs.rmSync(workspace, { recursive: true, force: true })
+    }
+  }
+  const both = run(site.default)
+  assert.equal(both.status, 0, both.log)
+  assert.match(both.outputs, /^sites=xm api$/m)
+  assert.match(both.outputs, /^base=https:\/\/[^\n]+\/xingmang-manager$/m)
+  assert.match(both.outputs, /^api_base=https:\/\/[^\n]+\/xingmang-manager-api$/m)
+  assert.match(run('api: 只退历史站那套包').outputs, /^sites=api$/m)
+  const typo = run('all')
+  assert.notEqual(typo.status, 0)
+  assert.match(typo.log, /::error::看不懂要退哪套包（all）/)
+  assert.equal(typo.outputs, '')
 })

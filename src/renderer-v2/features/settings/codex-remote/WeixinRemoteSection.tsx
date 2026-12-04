@@ -10,9 +10,9 @@ import type { RemoteChannelSectionProps } from './channel-sections'
 
 export const weixinRemoteText = {
   warningTitle: '实验功能，可能随时中断',
-  warningBody: '此通道由腾讯为 OpenClaw 提供，星芒借用该通道。腾讯可能随时限流或关闭，届时我们无法修复。长期使用建议选择飞书。',
+  warningBody: '此通道由腾讯为 OpenClaw（腾讯机器人通道）提供，星芒借用该通道。腾讯可能随时限流或关闭，届时我们无法修复。长期使用建议选择飞书。',
   rowTitle: '微信扫码登录',
-  description: '在手机微信的 ClawBot 对话中遥控本机的 Codex。',
+  description: '在手机微信的 ClawBot（微信里的机器人对话）中遥控本机的 Codex。',
   loggedIn: (label: string) => `已登录：${label}`,
   login: '扫码登录',
   relogin: '重新扫码',
@@ -24,7 +24,7 @@ export const weixinRemoteText = {
   codePlaceholder: '手机上的数字',
   confirmCode: '确认',
   wrongCode: '数字不正确，请对照手机上显示的数字重新输入',
-  confirmed: '微信已登录。请开启下方「打开遥控」，再点击「开始配对」，在微信 ClawBot 对话中发送配对码。',
+  confirmed: '微信已登录。请开启下方「打开遥控」，再点击「开始配对」，在微信 ClawBot（微信里的机器人对话）中发送配对码。',
   confirmedStillBound: '微信已登录，绑定用户未变更，无需重新配对。',
   confirmedBound: '微信已登录并已绑定当前微信。请开启下方「打开遥控」。',
   cancel: '取消',

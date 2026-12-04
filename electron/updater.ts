@@ -315,7 +315,11 @@ export interface MacInstallHandoff {
 }
 
 export interface UpdateFeedRouting {
-  prepare(): void
+  /**
+   * 可以是异步的（星芒站那套包要先看一眼账号库，见 bootstrap/updates.ts 的「过桥」），这里等它定好再读状态文件、
+   * 再查。宿主自己限时：它一直不答，检查就一直停在「正在检查」。
+   */
+  prepare(): void | Promise<void>
   fallBack(error: unknown): boolean
   /**
    * 安装包没下成（自动重下的那一次也算在内）时问一声（D84）：宿主认得出是直连那份更新地址的事、已经换回
@@ -1950,6 +1954,11 @@ export function createUpdaterService(
   // UpdateCheckAborted 让这次检查失败，同时丢掉它记着的那一次，下一次检查重新发请求。掐断以后
   // updateDownloadCancelWaitMs 还没收场（宿主掐不到请求）就不再等它，照样算挂住。
   function checkWatched(): Promise<unknown> {
+    // 只有本机版本被撤回时才放开降级：平时 latest.yml 哪怕被误退回旧版本，也不能让全体用户跟着「更新」回去。
+    // 每次真去查之前都按这会儿的撤回名单重设一遍，放在宿主换更新地址之后：先选目录（prepare）、读状态文件，没查通
+    // 换地址（fallBack、fallBackDownload）以后再查也走这里。electron-updater 设 channel 会顺手把它打开
+    // （AppUpdater 的 channel setter），过桥那个目录更可能比本机旧，不能让换地址这一步带出一次降级。
+    client.allowDowngrade = isWithdrawn(runtime.currentVersion)
     const pending = client.checkForUpdates()
     // electron-updater 同时只查一次：上一次没收场时再调，交回来的就是那一次（开机检查超时以后
     // 点「重试」就是这样）。后来的检查等同一个结果，不另起一个看门狗。
@@ -2067,12 +2076,10 @@ export function createUpdaterService(
     emit({ phase: 'checking', error: null, progress: null })
     // 先定这次走哪个更新地址，下面读的状态文件也在同一个目录里。换不了就照旧用上次那个地址，
     // 不能让选线路这一步变成查不了更新的原因。
-    try { runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
+    try { await runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
     await syncServiceStatus()
     if (disposed) return cloneSnapshot(snapshot)
-    // 只有本机版本被撤回时才放开降级：平时 latest.yml 哪怕被误退回旧版本，也不能
-    // 让全体用户跟着「更新」回去。
-    client.allowDowngrade = isWithdrawn(runtime.currentVersion)
+    // 降级开关在真去查的那一刻按撤回名单重设（checkWatched）。
     manualCheck = options.manual === true
     let result: unknown
     try {
@@ -2409,7 +2416,7 @@ export function createUpdaterService(
     refreshingDownloaded = true
     let withdrawn = false
     try {
-      try { runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
+      try { await runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
       await syncServiceStatus()
       if (disposed) return cloneSnapshot(snapshot)
       // 状态文件刚说手里这一版撤回了，withdrawOffer 已经把它收回：下面照平常那样查一次，换下替它的那一版。
@@ -2420,7 +2427,6 @@ export function createUpdaterService(
         if (disposed) return cloneSnapshot(snapshot)
         if (currentPhase() !== 'downloaded') withdrawn = true
         else if (mayReplaceDownloaded()) {
-          client.allowDowngrade = isWithdrawn(runtime.currentVersion)
           await checkWithFallback(() => undefined)
         }
       }

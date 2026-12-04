@@ -3,7 +3,8 @@ import { BookOpen, Download, ListChecks, MessageSquare, RotateCcw, Zap } from 'l
 import { flushSync } from 'react-dom'
 import type { AccountSessionState, AccountSourceSwitchResult, AccountSourceTarget, ExternalToolId, LegalDocumentKind, XingmangApi } from '../../electron/ipc-contract'
 import { resolveRelaySite } from '../../electron/relay-sites'
-import { appReleaseDownloadUrl } from '../../electron/app-download-page'
+import { appReleaseDownloadUrlFor } from '../../electron/app-download-page'
+import { defaultAccountSiteIdFor } from '../../electron/package-site'
 import type { RemoteFeatureId } from '../../electron/remote-features'
 import { Shell as AppFrame } from './features/shell/Shell'
 import { createChatTransfer } from './features/chat/transfer'
@@ -171,6 +172,9 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   const featuresOff: readonly RemoteFeatureId[] = update?.featuresOff ?? []
   const [workspaceEntered, setWorkspaceEntered] = useState(false)
   const [tourOpen, setTourOpen] = useState(false)
+  // 引导最后一步点了「打开」：工具窗口这时在最前面，导览这一刻不弹，只记成待看。客户切回星芒
+  //（窗口离开过再拿回焦点）或下次打开软件时，回到首页再接着弹（yoyo 2026-12-03「导览延后」）。
+  const [tourDeferred, setTourDeferred] = useState(false)
   const [auth, setAuth] = useState<AuthMode | null>(null)
   // 登录框要预先对准的保存账号（#480）；只有「重新登录该账号」给，关框就清。
   const [authTarget, setAuthTarget] = useState<LoginTarget | null>(null)
@@ -298,7 +302,14 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     chineseSuspended: featuresOff.includes('codex-desktop-chinese') })
   const closeAccountDialogs = useCallback(() => { setConfigTool(null); setExternalClient(null) }, [])
   const leaveWorkspace = useCallback(() => { setGuide(false); setPage('home'); setWorkspaceEntered(false) }, [setPage])
-  const finishGuide = (id: GuideRoute, landing: GuideLanding) => { if (!writeLocalPreference(`xingmang-v2-guide:${scope}`, id)) toast.show('工具已就绪，但引导偏好保存失败。', 'warn'); setWorkspaceEntered(true); rememberTourPending(scope); setTourOpen(true); navigate(landing) }
+  const finishGuide = (id: GuideRoute, landing: GuideLanding, options?: { launched?: boolean }) => {
+    if (!writeLocalPreference(`xingmang-v2-guide:${scope}`, id)) toast.show('工具已就绪，但引导偏好保存失败。', 'warn')
+    setWorkspaceEntered(true)
+    rememberTourPending(scope)
+    if (options?.launched) setTourDeferred(true)
+    else setTourOpen(true)
+    navigate(landing)
+  }
   // 等会话换成登好的那个账号再走完：登录回调里那一刻的 navigate 还当没登录，会再弹一次登录框。
   useEffect(() => {
     if (!guideCreateAfterLogin.current || !session.authenticated) return
@@ -335,7 +346,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   }
   const { openCodexDesktopStore, runOperationAction, runGuideFailureAction } = useFailureActions({
     app, toolsApi, toast, perform, navigate, operationError, setOperationError, rewriteAccountKeys, install, snapshot: toolbox.snapshot,
-    setConfirmation, setNodeReplace, setAuth, setHelp, repairBrokenConfig, requestComputerRestart,
+    setConfirmation, setNodeReplace, setAuth, setHelp, repairBrokenConfig, requestComputerRestart, packageSite: platform?.packageSite,
   })
   // 确认过的事没做成时，错误框里的「重试」直接再做一遍，不再问一次。卸载时工具还开着，
   // 错误框说「先关掉……再重试」，以前框里却没有「重试」可点。确认框一直开在错误框后面，
@@ -384,11 +395,14 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   // 顶部搜索的「工具」组，按首页卡片的顺序；还没检测完时不列。
   const presentedTools = toolbox.snapshot ? presentTools(toolbox.snapshot) : []
   const shownClients = visibleExternalClients(os, toolbox.externalClients)
+  const antigravityTools = toolbox.snapshot ? presentAntigravity(toolbox.antigravity) : []
   const commandTools = toolbox.snapshot ? homeToolOrder.flatMap((id) => {
     const cli = presentedTools.find((tool) => tool.id === id)
     if (cli) return [{ id, name: tools.find((tool) => tool.id === id)?.name ?? cli.name, installed: cli.status.installed }]
     const client = shownClients.find((tool) => tool.tool === id)
-    return client ? [{ id, name: clientConnections.find((tool) => tool.id === id)?.name ?? id, installed: client.installed }] : []
+    if (client) return [{ id, name: clientConnections.find((tool) => tool.id === id)?.name ?? id, installed: client.installed }]
+    const antigravityCard = antigravityTools.find((card) => card.id === id)
+    return antigravityCard ? [{ id, name: antigravityCard.name, installed: antigravityCard.installed, configurable: false }] : []
   }) : undefined
   // 密钥管理「配置到工具」下拉：哪些命令行工具装了、哪些现在用官方账号登录。
   const accountKeyTools = useMemo(() => {
@@ -411,12 +425,25 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       { id: 'health', label: '运行检查', icon: Zap, run: startCheck },
       { id: 'log', label: '运行日志', icon: ListChecks, run: () => navigate('feedback', 'log') },
     ] : []),
-    { id: 'download', label: '打开下载页', icon: Download, run: () => void perform('打开下载页', () => app.openExternal(appReleaseDownloadUrl)) },
+    { id: 'download', label: '打开下载页', icon: Download, run: () => void perform('打开下载页', () => app.openExternal(appReleaseDownloadUrlFor(platform?.packageSite))) },
     { id: 'relaunch', label: '重开软件', icon: RotateCcw, run: () => void perform('重开软件', async () => { await app.relaunch() }) },
   ]
   useEffect(() => {
-    if (workspaceVisible && page === 'home' && tourReplayPending(scope)) setTourOpen(true)
-  }, [workspaceVisible, page, scope])
+    if (!tourDeferred) return
+    // 打开工具时窗口可能已经让出焦点：那样下一次拿回焦点就算回来了。
+    let left = !document.hasFocus()
+    const onBlur = () => { left = true }
+    const onFocus = () => { if (left) setTourDeferred(false) }
+    window.addEventListener('blur', onBlur)
+    window.addEventListener('focus', onFocus)
+    return () => {
+      window.removeEventListener('blur', onBlur)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [tourDeferred])
+  useEffect(() => {
+    if (workspaceVisible && page === 'home' && !tourDeferred && tourReplayPending(scope)) setTourOpen(true)
+  }, [workspaceVisible, page, scope, tourDeferred])
   const { showUpdate, dismissUpdate, updateRetrying, retryUpdate, autoUpdateToggle, autoUpdateOn, updateDiskText, offerInstall, offerDownload, openInstallConfirm, installConfirmOpen, closeInstallConfirm, downloadUpdate, maintenance, launchInstall, maintenanceDismissed, dismissMaintenance } = useUpdateBubble({
     native, update, setUpdate, settings, page, settingsGroup, perform,
   })
@@ -458,7 +485,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   const notification = update && showUpdate && <Notice tone={update.error ? updateFailureTone(update) : updateDiskText ? 'warn' : 'accent'} title={update.error ? updateFailureLabel(update.failedStep).title : updateBubbleTitle(update)}
     body={update.error ? userFacingErrorMessage(update.error) : updateDiskText ?? autoUpdateBubbleBody(update.phase, autoUpdateOn, update.installMethod, update.installNeedsAdminPassword, update.idleInstall)} progress={update.progress?.percent} onDismiss={dismissUpdate}
     actions={<>{update.error && !updateNeedsManualReinstall(update) && <Button size="sm" variant="primary" testId="update-bubble-retry" loading={updateRetrying} onClick={retryUpdate}>{updateFailureLabel(update.failedStep).retry}</Button>}
-      {updateOffersDownloadPage(update) && <Button size="sm" variant={updateNeedsManualReinstall(update) ? 'primary' : 'secondary'} onClick={() => void perform('打开下载页', () => app.openExternal(appReleaseDownloadUrl))}>打开下载页</Button>}
+      {updateOffersDownloadPage(update) && <Button size="sm" variant={updateNeedsManualReinstall(update) ? 'primary' : 'secondary'} onClick={() => void perform('打开下载页', () => app.openExternal(appReleaseDownloadUrlFor(platform?.packageSite)))}>打开下载页</Button>}
       {offerInstall && <Button size="sm" variant="primary" testId="update-bubble-install" onClick={openInstallConfirm}>{updateInstallActionLabel(update.installMethod)}</Button>}
       {offerDownload && <Button size="sm" variant="primary" testId="update-bubble-download" loading={updateRetrying} onClick={downloadUpdate}>下载更新</Button>}
       {updateDiskText && <Button size="sm" onClick={() => navigate('tutorial', updatesTutorialTopic)}>怎么清理</Button>}<Button size="sm" onClick={() => navigate('updates')}>查看更新</Button>
@@ -566,12 +593,14 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
             tools: commandTools,
             openTool: (id: string) => {
               if (isToolId(id)) { void requestLaunchInLastWorkspace(id); return }
+              if (id === 'antigravity' || id === 'antigravityCli') { void perform(id === 'antigravityCli' ? '打开工具' : '打开客户端', () => openAntigravity(id === 'antigravityCli' ? 'cli' : 'desktop')); return }
               const client = clientConnections.find((tool) => tool.id === id)
               if (client) void perform('打开客户端', () => launchExternal(client.id))
             },
             installTool: (id: string) => {
               navigate('home')
               if (isToolId(id)) { installFromHome(id); return }
+              if (id === 'antigravity' || id === 'antigravityCli') { void perform(id === 'antigravityCli' ? '安装工具' : '安装客户端', () => installAntigravity(id === 'antigravityCli' ? 'cli' : 'desktop')); return }
               const client = clientConnections.find((tool) => tool.id === id)
               if (client) void perform('安装客户端', () => installExternal(client.id))
             },
@@ -608,7 +637,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       }}
       createAvailable={signedInSiteId(session) !== 'solov-api'} onCreateLogin={() => { guideCreateAfterLogin.current = true; setAuth('login') }}
       onComplete={finishGuide} onBack={() => setGuide(false)} onHelp={() => setHelp(true)} onRegister={() => setAuth('register')} />}
-    {auth && <AuthFlow api={authApi} initialMode={auth} initialInviteCode={inviteCode} initialSiteId={authTarget?.siteId} initialIdentifier={authTarget?.identifier} sessionOnly={session.sessionOnly === true} onClose={() => { guideCreateAfterLogin.current = false; setAuth(null); setAuthTarget(null) }} onHelp={() => setHelp(true)}
+    {auth && <AuthFlow api={authApi} initialMode={auth} initialInviteCode={inviteCode} initialSiteId={authTarget?.siteId ?? defaultAccountSiteIdFor(platform?.packageSite)} initialIdentifier={authTarget?.identifier} sessionOnly={session.sessionOnly === true} onClose={() => { guideCreateAfterLogin.current = false; setAuth(null); setAuthTarget(null) }} onHelp={() => setHelp(true)}
       onRelaunch={() => void perform('重开软件', async () => { await app.relaunch() })}
       connectionSettings={settings ? (onBusyChange) => <AuthConnectionRoutes api={app} settings={settings} onSettingsChanged={setSettings} onBusyChange={onBusyChange} /> : undefined}
       notice={maintenance ? <MaintenanceNotice maintenance={maintenance} testId="auth-maintenance-notice" /> : undefined} onAuthenticated={(result, options) => {
@@ -657,7 +686,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     </Dialog>}
     <RequiredUpdateGate update={update} windows={os === 'win'} linux={os === 'linux'} mac={os === 'mac'} actions={{
       check: () => native.checkForUpdates(), download: (options) => native.downloadUpdate(options), install: () => native.installUpdate({ askIfInstalling: true }),
-      openDownloadPage: () => void perform('打开下载页', () => app.openExternal(appReleaseDownloadUrl)), contactSupport: () => setHelp(true),
+      openDownloadPage: () => void perform('打开下载页', () => app.openExternal(appReleaseDownloadUrlFor(platform?.packageSite))), contactSupport: () => setHelp(true),
     }} />
     {/* 引导、导览开着时，登录后说一次的告知卡先等着（主路卡点 F11）。导览只在首页放，开在别的页上客户看不见它，
         那时不用等，否则一直待在聊天页的客户就一直看不到告知。 */}

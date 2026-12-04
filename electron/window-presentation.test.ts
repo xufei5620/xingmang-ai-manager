@@ -97,6 +97,8 @@ describe('window chrome per renderer', () => {
       expect(titleBarOverlayHeight(1.1)).toBe(48)
       expect(platformWindowOptions('win32', resolveWindowPalette('dark'), '/app/windows-icon.png').titleBarOverlay).toEqual({ color: '#101116', symbolColor: '#A9AFBA', height: 44 })
       expect(resolveWindowPalette('light')).toEqual({ background: '#F6F3EC', titleBar: '#FBFAF6', symbol: '#46566E' })
+      expect(resolveWindowPalette('dark', true)).toEqual({ background: '#030304', titleBar: '#07080A', symbol: '#E6E8EC' })
+      expect(resolveWindowPalette('light', true)).toEqual({ background: '#FFFFFF', titleBar: '#FFFFFF', symbol: '#17243A' })
     } finally {
       setWindowChrome(legacyWindowChrome)
     }

@@ -149,7 +149,7 @@ test('the plan refuses what it cannot reason about', () => {
 })
 
 // 发布作业里那样跑一遍命令行：产物目录、线上清单目录、线上状态文件，写出新的状态文件。
-function runPlan({ rollout = '20: 先推给两成电脑（平时都选这个）', artifacts = ['latest.yml'], liveManifests = {}, current = null }) {
+function runPlan({ rollout = '20: 先推给两成电脑（平时都选这个）', artifacts = ['latest.yml'], liveManifests = {}, current = null, site = null, seed = undefined }) {
   const workspace = createPinnedWorkspace('xingmang-release-rollout-', [signer.publicKey])
   const artifactsDirectory = path.join(workspace, 'release-artifacts')
   const liveDirectory = path.join(workspace, 'live')
@@ -161,12 +161,17 @@ function runPlan({ rollout = '20: 先推给两成电脑（平时都选这个）'
   if (current !== null) fs.writeFileSync(currentPath, current)
   const outputPath = path.join(workspace, 'next.json')
   const summaryPath = path.join(workspace, 'summary.md')
+  // seed：null 是给了 --seed 但那份文件不在（星芒站线上也没有），字符串是星芒站线上那份的内容。
+  const seedPath = path.join(workspace, 'seed.json')
+  if (typeof seed === 'string') fs.writeFileSync(seedPath, seed)
   const result = spawnSync(process.execPath, [
     ...PRESERVE_SYMLINKS,
     path.join(workspace, 'scripts', 'release-rollout.cjs'), 'plan',
     '--version', '0.2.23', '--rollout', rollout,
     '--artifacts', artifactsDirectory, '--live', liveDirectory,
     '--current', currentPath, '--output', outputPath, '--summary', summaryPath,
+    ...(site === null ? [] : ['--site', site]),
+    ...(seed === undefined ? [] : ['--seed', seedPath]),
   ], { encoding: 'utf8' })
   const next = fs.existsSync(outputPath) ? JSON.parse(fs.readFileSync(outputPath, 'utf8')) : null
   const summary = fs.existsSync(summaryPath) ? fs.readFileSync(summaryPath, 'utf8') : ''
@@ -189,6 +194,54 @@ test('the command line writes the new rollout and keeps every other switch as it
   const first = runPlan({})
   assert.equal(first.status, 0, first.output)
   assert.deepEqual(Object.keys(first.next).sort(), ['rollout', 'updatedAt'])
+})
+
+// 0.2.26 起两个站各算一份：说的话和作业摘要里带上是哪个站，内容照旧。
+test('the command line labels which site the rollout is for', () => {
+  const history = runPlan({ site: 'api' })
+  assert.equal(history.status, 0, history.output)
+  assert.deepEqual(history.next.rollout, { version: '0.2.23', percent: 20 })
+  assert.match(history.output, /^历史站：分批放量写成「0\.2\.23 20」/m)
+  assert.match(history.summary, /^### 分批放量（历史站那套包）$/m)
+  const xm = runPlan({ site: 'xm' })
+  assert.match(xm.summary, /^### 分批放量（星芒站那套包）$/m)
+  // 拼错的站在算之前就停下，不写新状态文件。
+  const typo = runPlan({ site: 'API' })
+  assert.notEqual(typo.status, 0)
+  assert.match(typo.output, /::error::不认识的站：API/)
+  assert.equal(typo.next, null)
+})
+
+// #2272：过桥的星芒包读历史站目录时整份状态文件都按它来，历史站第一次写时不能只有放量那一项。
+test('a history site without a status file starts from a full copy of the live xm one', () => {
+  const xm = JSON.stringify({ badVersions: ['0.2.10'], minimumVersion: '0.2.22', maintenance: { active: true }, rollout: { version: '0.2.22', percent: 20 } })
+  const seeded = runPlan({ site: 'api', seed: xm })
+  assert.equal(seeded.status, 0, seeded.output)
+  assert.deepEqual(seeded.next.badVersions, ['0.2.10'])
+  assert.equal(seeded.next.minimumVersion, '0.2.22')
+  assert.deepEqual(seeded.next.maintenance, { active: true })
+  assert.deepEqual(seeded.next.rollout, { version: '0.2.23', percent: 20 })
+  assert.match(seeded.output, /^历史站：线上还没有状态文件，照星芒站线上那份整份抄过来（维护提示、远程开关、分组对照、型号表、撤回名单、最低版本都跟它一样），再在上面写分批放量。$/m)
+  assert.match(seeded.summary, /照星芒站线上那份整份抄过来/)
+  // 全部放开、放量不用改，抄过来的这份照样要写（不然历史站目录里就没有状态文件）。
+  const full = runPlan({ site: 'api', seed: xm, rollout: '100' })
+  assert.equal(full.status, 0, full.output)
+  assert.deepEqual(full.next.badVersions, ['0.2.10'])
+  assert.equal(full.next.rollout, undefined)
+  // 历史站自己已经有一份：只看它自己的，星芒站那份不抄。
+  const own = runPlan({ site: 'api', seed: xm, current: JSON.stringify({ badVersions: ['0.2.5'] }) })
+  assert.deepEqual(own.next.badVersions, ['0.2.5'])
+  assert.equal(own.next.minimumVersion, undefined)
+  assert.doesNotMatch(own.output, /照星芒站线上那份/)
+  // 星芒站线上也没有：从空白开始。
+  const blank = runPlan({ site: 'api', seed: null })
+  assert.equal(blank.status, 0, blank.output)
+  assert.deepEqual(Object.keys(blank.next).sort(), ['rollout', 'updatedAt'])
+  // 只给历史站用。
+  const misuse = runPlan({ site: 'xm', seed: xm })
+  assert.notEqual(misuse.status, 0)
+  assert.match(misuse.output, /::error::--seed 只给历史站/)
+  assert.equal(misuse.next, null)
 })
 
 test('the command line adds the platform published later to a rollout scoped to other platforms', () => {

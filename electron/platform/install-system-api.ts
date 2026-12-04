@@ -20,6 +20,7 @@ import {
   type HostNotifier,
 } from './host-notification-bridge'
 import { notifyPrivacyChanged } from './privacy-change-bridge'
+import { notifyAppearanceChanged } from './appearance-change-bridge'
 import { proxyBypassActive, proxySiteDirectActive } from './proxy-bypass-bridge'
 import { deliverToMainRenderer } from './renderer-delivery-bridge'
 import { trayAvailability } from './tray-availability-bridge'
@@ -211,7 +212,16 @@ export function installPlatformSystemApi(
                 require('electron').shell as typeof import('electron').shell
               ).openExternal(url)),
         })
+        const initial = service.getState()
+        notifyAppearanceChanged({
+          theme: initial.appearance.theme,
+          highContrast: initial.appearance.highContrast,
+        })
         unsubscribe = service.subscribe((state) => {
+          notifyAppearanceChanged({
+            theme: state.appearance.theme,
+            highContrast: state.appearance.highContrast,
+          })
           if (
             !owner ||
             owner.isDestroyed() ||

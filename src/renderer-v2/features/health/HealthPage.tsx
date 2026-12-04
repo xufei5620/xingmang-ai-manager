@@ -8,6 +8,7 @@ import {
   Download,
   FolderOpen,
   Globe2,
+  HelpCircle,
   Info,
   KeyRound,
   PlugZap,
@@ -48,6 +49,7 @@ import { diagnosticNetworkSettings, networkSettingsUnavailableMessages, type Dia
 import { firstProblemAnchor, useRowFocus } from '../app/row-focus'
 import { diagnosticsRevision, publishDiagnosticsCounts, useDiagnosticsRevision } from '../app/environment-status'
 import { diagnosticFixConfirm, diagnosticFixKind, diagnosticFixLabel, diagnosticFixLabels, diagnosticFixMessage } from '../app/diagnostic-fix'
+import { setFeedbackDraftIntent } from '../app/feedback-draft-intent'
 import { canReplaceNode, nodeReplaceOffered } from '../tools/node-replace'
 import type { V2Bridge, V2Page } from '../../types'
 import type {
@@ -809,6 +811,18 @@ export function HealthPage({
   // 页头那颗按钮跟着下面的空状态走（UI 字表 W33）：一项结果都还没有时下面写「尚未进行完整检查」，
   // 这里就叫「开始检查」，不叫「重新」；查出结果以后才叫「重新检查」。重查时上一轮的结果还摆着，名字不跟着跳。
   const checked = diagnostics.length > 0
+  const contactSupportWithResults = () => {
+    if (!navigate) return
+    const issues = [...groups.problem, ...groups.optional].map((item) => `· ${item.title}（${diagnosticStateLabel(item.state)}）`)
+    const brokenConnections = (connections ?? []).filter((row) => !row.result || !row.result.ok).map((row) => `· ${row.name}：${row.result ? connectionCheckView(row.result).title : (row.error ?? '自检未完成')}`)
+    const lines = [
+      '我刚在「检查」页完成检查，需要协助排查以下情况：',
+      ...(issues.length ? ['异常或待处理检查项：', ...issues] : ['完整检查项目均显示正常。']),
+      ...(brokenConnections.length ? ['连接自检异常：', ...brokenConnections] : []),
+    ]
+    setFeedbackDraftIntent(lines.join('\n'))
+    navigate('feedback', 'form')
+  }
   return (
     <section
       ref={pageRef}
@@ -836,6 +850,17 @@ export function HealthPage({
             >
               {checked ? '重新检查' : '开始检查'}
             </Button>
+            {navigate && checked && (
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={HelpCircle}
+                onClick={contactSupportWithResults}
+                testId="health-contact-support"
+              >
+                带着检查结果找客服
+              </Button>
+            )}
           </>
         }
       />
@@ -885,7 +910,7 @@ export function HealthPage({
             <div className="xm-list-row v2-health-row" data-testid="health-codex-responses">
               <span className="v2-health-tile" aria-hidden="true"><Terminal size={15} /></span>
               <div className="xm-row-main">
-                <div className="xm-row-title">Codex 干活检查</div>
+                <div className="xm-row-title">Codex 运行验证</div>
                 <div className="xm-row-desc">让 Codex 执行一项简单任务，确认其运行正常，不会修改您的文件</div>
                 <label className="v2-health-consent" data-testid="health-codex-responses-consent">
                   <input

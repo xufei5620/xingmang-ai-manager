@@ -1253,6 +1253,30 @@ test('a stray rehearsal marker cannot decide how a release build signs', (t) => 
   assert.equal(inherited.builderEnvironment.XINGMANG_MAC_RELEASE_REHEARSAL, undefined)
 })
 
+test('the history-site Mac package is built against its own update directory, and the main one stays as it was', (t) => {
+  const env = (extra) => ({ PATH: '/usr/bin:/bin', CSC_NAME: 'XingMang Free Update Identity', XINGMANG_MAC_SIGNING_SHA256: fingerprint, ...extra })
+  const main = resolveFreeMacBuildOptions(validOptions(t))
+  assert.equal(main.expectedUpdateUrl, 'https://updatesnew.shenfengwl.fun/xingmang-manager/')
+  assert.equal('XINGMANG_PACKAGE_SITE' in main.builderEnvironment, false)
+
+  const history = resolveFreeMacBuildOptions(validOptions(t, { env: env({ XINGMANG_PACKAGE_SITE: 'api' }) }))
+  assert.equal(history.expectedUpdateUrl, 'https://updatesnew.shenfengwl.fun/xingmang-manager-api/')
+  assert.equal(history.builderEnvironment.XINGMANG_UPDATE_URL, history.expectedUpdateUrl)
+  assert.equal(history.builderEnvironment.XINGMANG_PACKAGE_SITE, 'api')
+  assert.equal('XINGMANG_PACKAGE_SITE' in history.baseEnvironment, false)
+
+  // 明说是星芒站跟不写一样：交给 electron-builder 的环境里不多这一项。
+  const explicitMain = resolveFreeMacBuildOptions(validOptions(t, { env: env({ XINGMANG_PACKAGE_SITE: 'xm' }) }))
+  assert.equal(explicitMain.expectedUpdateUrl, main.expectedUpdateUrl)
+  assert.equal('XINGMANG_PACKAGE_SITE' in explicitMain.builderEnvironment, false)
+
+  assert.throws(() => resolveFreeMacBuildOptions(validOptions(t, { env: env({ XINGMANG_PACKAGE_SITE: 'sub2api' }) })), /XINGMANG_PACKAGE_SITE 只接受精确的 xm 或 api/)
+  assert.throws(
+    () => resolveFreeMacBuildOptions(validOptions(t, { env: env({ XINGMANG_PACKAGE_SITE: 'api', XINGMANG_UPDATE_URL: 'https://updatesnew.shenfengwl.fun/xingmang-manager/' }) })),
+    /历史站的包不能用星芒站的更新目录/,
+  )
+})
+
 test('a kept CI package lands in a directory the workflow can name in advance', async (t) => {
   const projectRoot = temporaryProject(t)
   const removed = []

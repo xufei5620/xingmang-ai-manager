@@ -27,7 +27,7 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react'
-import { BrandIcon, Button, Dialog, Empty, Menu, Notice, PluginIcon, SearchInput, Switch, useToast } from '../../ui'
+import { BrandIcon, Button, Dialog, Empty, Menu, Notice, PluginIcon, SearchInput, Skeleton, Switch, useToast } from '../../ui'
 import { errorMessage, ResultNotice, useOperation, useReloadWhenShown, useResource } from '../../business-common'
 import { curatedDisclaimer, curatedExtensions, curatedRuntimeLabels, curatedNetworkLabels } from '../../registry/curated-extensions'
 import { extensionFamilies, extensionOfficialTerms, pluginCatalogTitles } from '../../registry/extensions'
@@ -651,7 +651,9 @@ export function PluginsHub({
             <Empty icon={Sparkles} title={`未找到「${query.trim()}」`} description="请尝试其他关键词。" action={<Button size="sm" onClick={() => setQuery('')} testId="hub-clear">清除搜索</Button>} testId="hub-search-empty" />
           ) : data ? (
             <p className="v2-hub-empty" data-testid="hub-skills-empty">暂未安装技能。获取技能文件夹后，请点击右上角「添加」导入。</p>
-          ) : null
+          ) : (
+            <Skeleton rows={3} testId="hub-skills-loading" />
+          )
         ) : null}
         {local.length > 0 && (
           <section className="v2-hub-section" data-testid="hub-section-skill">

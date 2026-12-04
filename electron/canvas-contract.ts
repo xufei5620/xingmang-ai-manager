@@ -176,6 +176,8 @@ export interface CanvasAppearance {
   theme: 'light' | 'dark'
   uiSkin?: 'dawn' | 'obsidian' | 'mist' | 'aurora'
   reducedMotion?: boolean
+  highContrast?: boolean
+  largeText?: boolean
 }
 
 /**

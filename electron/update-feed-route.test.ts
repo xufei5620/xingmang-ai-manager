@@ -1,17 +1,29 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import type { GenericServerOptions } from 'builder-util-runtime'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { AccountRealmId } from './realm-account'
+import type { RelayEndpointId } from './relay-sites'
+import type { RouteStatus } from './route-status-file'
+import { parseServiceStatus, type ServiceStatus } from './service-status'
 import {
   classifyDirectFeedDownloadFailure,
   classifyDirectFeedFailure,
+  classifyHistorySiteDownloadFailure,
+  classifyHistorySiteFeedFailure,
+  createUpdateFeedRouter,
   locateDirectUpdateFeed,
+  locateHistorySiteBridgeFeed,
   packagedUpdateFeed,
   resolveDirectUpdateFeed,
+  resolveHistorySiteBridgeFeed,
+  resolveUpdateFeedChoice,
+  storesOnlyHistoryAccounts,
   updateFeedLineFor,
+  type HistorySiteBridgeOptions,
   type UpdateFeedRouteOptions,
 } from './update-feed-route'
-import type { RouteStatus } from './route-status-file'
 
 const primaryUrl = 'https://updatesnew.shenfengwl.fun/xingmang-manager/'
 const directUrl = 'https://xm-direct.solov.cc/xingmang-manager/'
@@ -21,6 +33,9 @@ const directWindows: UpdateFeedRouteOptions = {
   platform: 'win32',
   isPackaged: true,
 }
+const historySiteUrl = 'https://updatesnew.shenfengwl.fun/xingmang-manager-api/'
+const historySiteConfig = `provider: generic\nurl: ${historySiteUrl}\nupdaterCacheDirName: xingmang-ai-manager-updater\n`
+const mainSiteWindows: HistorySiteBridgeOptions = { packageSite: 'xm', platform: 'win32', isPackaged: true }
 
 describe('resolveDirectUpdateFeed', () => {
   it('selects only the fixed HTTPS mirror and carries no credentials or signature options', () => {
@@ -41,6 +56,12 @@ describe('resolveDirectUpdateFeed', () => {
     ]) {
       expect(resolveDirectUpdateFeed(productionConfig, options)).toBeNull()
     }
+  })
+
+  it('keeps the history-site package on its own update directory: the mirror only carries the main one', () => {
+    // 历史站那套包（XINGMANG_PACKAGE_SITE=api）写进 app-update.yml 的是另一个目录，镜像白名单里没有它。
+    const historyConfig = 'provider: generic\nurl: https://updatesnew.shenfengwl.fun/xingmang-manager-api/\nupdaterCacheDirName: xingmang-ai-manager-updater\n'
+    expect(resolveDirectUpdateFeed(historyConfig, directWindows)).toBeNull()
   })
 
   it('preserves explicit build-time update URLs and every non-default channel configuration', () => {
@@ -211,5 +232,307 @@ describe('updateFeedLineFor', () => {
 
   it('uses the packaged feed when the Los Angeles name has moved to the Hong Kong entry', () => {
     expect(updateFeedLineFor('direct', status('hkg'))).toBe('primary')
+  })
+})
+
+// 星芒站那套包的「过桥」：电脑上只存了历史账号时改读历史站目录（yoyo 2026-12-03 选「两包」）。
+describe('resolveHistorySiteBridgeFeed', () => {
+  it('points the main-site Windows and Mac release at the history-site directory and its own status file', () => {
+    for (const platform of ['win32', 'darwin']) {
+      for (const config of [productionConfig, `${productionConfig}publisherName:\n  - XingMang\n`]) {
+        expect(resolveHistorySiteBridgeFeed(config, { ...mainSiteWindows, platform })).toEqual({
+          feed: { provider: 'generic', url: historySiteUrl },
+          serviceStatusUrl: `${historySiteUrl}service-status.json`,
+        })
+      }
+    }
+  })
+
+  it('has no bridge on the history-site package, Linux, local and development builds', () => {
+    for (const options of [
+      { ...mainSiteWindows, packageSite: 'api' as const },
+      { ...mainSiteWindows, platform: 'linux' },
+      { ...mainSiteWindows, isPackaged: false },
+      { ...mainSiteWindows, localBuild: true },
+    ]) {
+      expect(resolveHistorySiteBridgeFeed(productionConfig, options)).toBeNull()
+    }
+    // 历史站那套写进包里的就是历史站目录，本来就读它，不用过桥。
+    expect(resolveHistorySiteBridgeFeed(historySiteConfig, mainSiteWindows)).toBeNull()
+  })
+
+  it('leaves explicit build-time update URLs and extra feed settings exactly as packaged', () => {
+    for (const url of [
+      'https://updatesnew.shenfengwl.fun/xingmang-manager/beta/',
+      'https://updates.shenfengwl.fun/xingmang-manager/',
+      'http://127.0.0.1:8123/',
+      directUrl,
+    ]) {
+      expect(resolveHistorySiteBridgeFeed(`provider: generic\nurl: ${url}\n`, mainSiteWindows)).toBeNull()
+    }
+    for (const extra of ['channel: beta', 'requestHeaders:\n  Authorization: Bearer test']) {
+      expect(resolveHistorySiteBridgeFeed(`${productionConfig}${extra}\n`, mainSiteWindows)).toBeNull()
+    }
+    expect(resolveHistorySiteBridgeFeed(`${productionConfig}${'#'.repeat(16 * 1024)}`, mainSiteWindows)).toBeNull()
+  })
+})
+
+describe('locateHistorySiteBridgeFeed', () => {
+  const directories: string[] = []
+  afterEach(() => {
+    for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
+  })
+
+  it('reads the packaged configuration without touching it, and has no bridge when it is missing', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-update-feed-'))
+    directories.push(directory)
+    const filePath = path.join(directory, 'app-update.yml')
+    fs.writeFileSync(filePath, productionConfig)
+    expect(locateHistorySiteBridgeFeed(filePath, { ...mainSiteWindows, platform: 'darwin' })?.feed.url).toBe(historySiteUrl)
+    expect(fs.readFileSync(filePath, 'utf8')).toBe(productionConfig)
+    expect(locateHistorySiteBridgeFeed(path.join(directory, 'missing.yml'), mainSiteWindows)).toBeNull()
+  })
+})
+
+describe('storesOnlyHistoryAccounts', () => {
+  it('is true only when at least one account is stored and every one is a history-site account', () => {
+    expect(storesOnlyHistoryAccounts(['api-account'])).toBe(true)
+    expect(storesOnlyHistoryAccounts(['api-account', 'api-account'])).toBe(true)
+    expect(storesOnlyHistoryAccounts(['api-account', 'xm-account'])).toBe(false)
+    expect(storesOnlyHistoryAccounts(['xm-account'])).toBe(false)
+    expect(storesOnlyHistoryAccounts([])).toBe(false)
+    expect(storesOnlyHistoryAccounts(null)).toBe(false)
+  })
+})
+
+describe('resolveUpdateFeedChoice', () => {
+  function stored(realms: readonly AccountRealmId[] | null) {
+    return vi.fn(async () => realms)
+  }
+
+  it('keeps the main-site line for anyone who stores a main-site account or none at all', async () => {
+    for (const realms of [['xm-account'], ['api-account', 'xm-account'], [], null] as const) {
+      for (const line of ['primary', 'direct'] as const) {
+        expect(await resolveUpdateFeedChoice({ line, bridge: true, storedAccountRealms: stored(realms) })).toBe(line)
+      }
+    }
+  })
+
+  it('reads the history-site directory when only history-site accounts are stored, whatever the line', async () => {
+    for (const line of ['primary', 'direct'] as const) {
+      expect(await resolveUpdateFeedChoice({ line, bridge: true, storedAccountRealms: stored(['api-account']) })).toBe('history-site')
+    }
+  })
+
+  it('does not look at the account store on a package without the bridge', async () => {
+    const storedAccountRealms = stored(['api-account'])
+    expect(await resolveUpdateFeedChoice({ line: 'direct', bridge: false, storedAccountRealms })).toBe('direct')
+    expect(storedAccountRealms).not.toHaveBeenCalled()
+  })
+
+  it('keeps the main-site directory when the account store fails or does not answer in time', async () => {
+    expect(await resolveUpdateFeedChoice({
+      line: 'primary',
+      bridge: true,
+      storedAccountRealms: async () => { throw new Error('vault locked') },
+    })).toBe('primary')
+    expect(await resolveUpdateFeedChoice({
+      line: 'primary',
+      bridge: true,
+      storedAccountRealms: () => { throw new Error('vault not built yet') },
+    })).toBe('primary')
+    expect(await resolveUpdateFeedChoice({
+      line: 'direct',
+      bridge: true,
+      storedAccountRealms: () => new Promise(() => undefined),
+      timeoutMs: 5,
+    })).toBe('direct')
+  })
+})
+
+describe('classifyHistorySiteFeedFailure', () => {
+  function httpError(statusCode: number): Error {
+    return Object.assign(new Error(`HttpError: ${statusCode}`), { statusCode })
+  }
+
+  it('falls back when the history-site directory has no manifest yet', () => {
+    // electron-updater 6.8.9 GenericProvider：清单 404 改报这个代码，不带状态码。
+    const missingManifest = Object.assign(new Error('Cannot find channel "latest.yml" update info: HttpError: 404 Not Found'), {
+      code: 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND',
+    })
+    expect(classifyHistorySiteFeedFailure(missingManifest)).toBe('manifest-404')
+    expect(classifyHistorySiteFeedFailure(httpError(404))).toBe('http-404')
+  })
+
+  it('falls back on gateway errors and connection failures, which the main-site direct mirror may not share', () => {
+    expect(classifyHistorySiteFeedFailure(httpError(502))).toBe('http-502')
+    expect(classifyHistorySiteFeedFailure(new Error('net::ERR_CONNECTION_REFUSED'))).toBe('ERR_CONNECTION_REFUSED')
+  })
+
+  it('keeps the history-site directory for failures the other directory cannot fix', () => {
+    for (const status of [401, 403, 500]) expect(classifyHistorySiteFeedFailure(httpError(status))).toBeNull()
+    expect(classifyHistorySiteFeedFailure(new Error('sha512 checksum mismatch'))).toBeNull()
+    expect(classifyHistorySiteFeedFailure(new Error('net::ERR_PROXY_CONNECTION_FAILED'))).toBeNull()
+    expect(classifyHistorySiteFeedFailure(null)).toBeNull()
+  })
+})
+
+describe('classifyHistorySiteDownloadFailure', () => {
+  it('falls back for a missing, stalled or cut-short package and keeps the directory for local failures', () => {
+    expect(classifyHistorySiteDownloadFailure(Object.assign(new Error('HttpError: 404'), { statusCode: 404 }), false)).toBe('http-404')
+    expect(classifyHistorySiteDownloadFailure(new Error('update download stalled'), true)).toBe('stalled')
+    expect(classifyHistorySiteDownloadFailure(new Error('net::ERR_CONTENT_LENGTH_MISMATCH'), false)).toBe('ERR_CONTENT_LENGTH_MISMATCH')
+    expect(classifyHistorySiteDownloadFailure(Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' }), false)).toBeNull()
+    expect(classifyHistorySiteDownloadFailure(new Error('sha512 checksum mismatch'), false)).toBeNull()
+  })
+})
+
+describe('createUpdateFeedRouter', () => {
+  const directFeed = { feed: { provider: 'generic' as const, url: directUrl }, serviceStatusUrl: `${directUrl}service-status.json` }
+  const historySiteFeed = { feed: { provider: 'generic' as const, url: historySiteUrl }, serviceStatusUrl: `${historySiteUrl}service-status.json` }
+  const packagedStatusUrl = `${primaryUrl}service-status.json`
+  const missingManifest = Object.assign(new Error('Cannot find channel "latest-mac.yml" update info'), { code: 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND' })
+
+  function router(options: { direct?: boolean; historySite?: boolean; line?: RelayEndpointId } = {}) {
+    const fed: string[] = []
+    const notes: string[] = []
+    let line: RelayEndpointId = options.line ?? 'primary'
+    const feeds = createUpdateFeedRouter({
+      direct: options.direct === false ? null : directFeed,
+      historySite: options.historySite === false ? null : historySiteFeed,
+      setFeed: (feed: GenericServerOptions) => { fed.push(feed.url) },
+      line: () => line,
+      noteHistorySite: (event, reason) => { notes.push(reason ? `${event}:${reason}` : event) },
+    })
+    return { feeds, fed, notes, setLine: (next: RelayEndpointId) => { line = next } }
+  }
+
+  function status(): ServiceStatus {
+    return parseServiceStatus('{"maintenance":null}', new Date('2026-12-03T00:00:00Z'))
+  }
+
+  it('leaves a main-site account holder on the main-site line without touching the feed', async () => {
+    const { feeds, fed, notes } = router()
+    await feeds.prepare(async () => ['xm-account', 'api-account'])
+    expect(feeds.current()).toBe('primary')
+    expect(fed).toEqual([])
+    expect(notes).toEqual([])
+  })
+
+  it('switches a history-only computer to the history-site directory once, and notes it once per run', async () => {
+    const { feeds, fed, notes } = router({ line: 'direct' })
+    await feeds.prepare(async () => ['api-account'])
+    await feeds.prepare(async () => ['api-account'])
+    expect(feeds.current()).toBe('history-site')
+    expect(fed).toEqual([historySiteUrl])
+    expect(notes).toEqual(['entered'])
+  })
+
+  it('goes back to the main-site line as soon as a main-site account is stored', async () => {
+    const { feeds, fed } = router({ line: 'direct' })
+    await feeds.prepare(async () => ['api-account'])
+    await feeds.prepare(async () => ['api-account', 'xm-account'])
+    expect(feeds.current()).toBe('direct')
+    expect(fed).toEqual([historySiteUrl, directUrl])
+  })
+
+  it('returns to the packaged feed on a package without the direct mirror even while the app line is direct', async () => {
+    // Mac：星芒账号的线路可以是线路2，可 Mac 包没有直连那份。退回去的必须是包里那份，不能停在历史站目录上。
+    const { feeds, fed } = router({ direct: false, line: 'direct' })
+    await feeds.prepare(async () => ['xm-account'])
+    expect(feeds.current()).toBe('primary')
+    expect(fed).toEqual([])
+    await feeds.prepare(async () => ['api-account'])
+    expect(feeds.leaveHistorySiteAfterCheck(missingManifest)).toBe(true)
+    expect(feeds.current()).toBe('primary')
+    expect(fed).toEqual([historySiteUrl, primaryUrl])
+  })
+
+  it('never switches a package that has neither the mirror nor the bridge', async () => {
+    const { feeds, fed } = router({ direct: false, historySite: false, line: 'direct' })
+    await feeds.prepare(async () => ['api-account'])
+    feeds.use('direct')
+    feeds.use('history-site')
+    feeds.use('primary')
+    expect(feeds.current()).toBe('primary')
+    expect(fed).toEqual([])
+  })
+
+  it('falls back to the main-site line for this check when the history-site manifest is missing', async () => {
+    const { feeds, fed, notes } = router({ line: 'direct' })
+    await feeds.prepare(async () => ['api-account'])
+    expect(feeds.leaveHistorySiteAfterCheck(missingManifest)).toBe(true)
+    expect(feeds.current()).toBe('direct')
+    expect(notes).toEqual(['entered', 'left:manifest-404'])
+    // 下一次检查照样先试历史站目录。
+    await feeds.prepare(async () => ['api-account'])
+    expect(feeds.current()).toBe('history-site')
+    expect(fed).toEqual([historySiteUrl, directUrl, historySiteUrl])
+  })
+
+  it('keeps the history-site directory for a failure the main-site directory cannot fix, and ignores failures elsewhere', async () => {
+    const { feeds } = router()
+    expect(feeds.leaveHistorySiteAfterCheck(missingManifest)).toBe(false)
+    expect(feeds.leaveHistorySiteAfterDownload(new Error('stalled'), true)).toBe(false)
+    await feeds.prepare(async () => ['api-account'])
+    expect(feeds.leaveHistorySiteAfterCheck(new Error('sha512 checksum mismatch'))).toBe(false)
+    expect(feeds.leaveHistorySiteAfterDownload(Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }), false)).toBe(false)
+    expect(feeds.current()).toBe('history-site')
+    expect(feeds.leaveHistorySiteAfterDownload(new Error('update download stalled'), true)).toBe(true)
+    expect(feeds.current()).toBe('primary')
+  })
+
+  it('reads the status file of the directory in use', async () => {
+    const { feeds, setLine } = router()
+    const read = vi.fn(async (_url: string, _notFound?: () => void) => status())
+    await feeds.readServiceStatus(read, packagedStatusUrl)
+    setLine('direct')
+    await feeds.prepare(async () => [])
+    await feeds.readServiceStatus(read, packagedStatusUrl)
+    await feeds.prepare(async () => ['api-account'])
+    await feeds.readServiceStatus(read, packagedStatusUrl)
+    expect(read.mock.calls.map(([url]) => url)).toEqual([packagedStatusUrl, directFeed.serviceStatusUrl, historySiteFeed.serviceStatusUrl])
+  })
+
+  it('moves the manifest back with the status file when the history-site directory has no status file yet', async () => {
+    const { feeds, notes } = router()
+    await feeds.prepare(async () => ['api-account'])
+    const mainSiteStatus = status()
+    const read = vi.fn(async (url: string, notFound?: () => void) => {
+      if (url === historySiteFeed.serviceStatusUrl) {
+        notFound?.()
+        return null
+      }
+      return mainSiteStatus
+    })
+    expect(await feeds.readServiceStatus(read, packagedStatusUrl)).toBe(mainSiteStatus)
+    expect(read.mock.calls.map(([url]) => url)).toEqual([historySiteFeed.serviceStatusUrl, packagedStatusUrl])
+    expect(feeds.current()).toBe('primary')
+    expect(notes).toEqual(['entered', 'left:status-404'])
+  })
+
+  it('reads again for the directory chosen while a read for the previous one was still on its way', async () => {
+    // 开机时监视器按包里那份发出去的那一次还没回来，检查前就选了历史站目录：检查搭的是那次便车，要补读历史站那份。
+    const { feeds } = router()
+    const mainSiteStatus = status()
+    const historySiteStatus = parseServiceStatus('{"maintenance":{"message":"历史站维护"}}', new Date('2026-12-03T00:00:00Z'))
+    let answer: (value: ServiceStatus | null) => void = () => undefined
+    const read = vi.fn((url: string) => url === packagedStatusUrl
+      ? new Promise<ServiceStatus | null>((resolve) => { answer = resolve })
+      : Promise.resolve(historySiteStatus))
+    const pending = feeds.readServiceStatus(read, packagedStatusUrl)
+    await feeds.prepare(async () => ['api-account'])
+    answer(mainSiteStatus)
+    expect(await pending).toBe(historySiteStatus)
+    expect(read.mock.calls.map(([url]) => url)).toEqual([packagedStatusUrl, historySiteFeed.serviceStatusUrl])
+  })
+
+  it('stays on the history-site directory when its status file is only unreachable this time', async () => {
+    const { feeds } = router()
+    await feeds.prepare(async () => ['api-account'])
+    const read = vi.fn(async () => null)
+    expect(await feeds.readServiceStatus(read, packagedStatusUrl)).toBeNull()
+    expect(read).toHaveBeenCalledOnce()
+    expect(feeds.current()).toBe('history-site')
   })
 })
