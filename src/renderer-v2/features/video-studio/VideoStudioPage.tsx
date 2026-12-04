@@ -80,7 +80,7 @@ export function VideoStudioPage({ bridge, accountScope, site, access, active = t
         : access === 'suspended'
           // yoyo 2026-10-28 批的字（「停用改」）。
           ? <Empty icon={Clapperboard} title="视频剪辑暂时停用" description="您的工程均已保留，修复后将自动恢复。" testId="video-suspended" />
-          : <Empty icon={Clapperboard} title="当前账号无法使用视频剪辑" description="视频剪辑需使用星芒账号中的视频模型，历史账号不支持。请使用星芒账号登录后使用。" testId="video-unsupported" />}
+          : <Empty icon={Clapperboard} title="当前账号无法使用视频剪辑" description="当前账号暂不支持视频剪辑，如有疑问，请联系客服。" testId="video-unsupported" />}
     </section>
   }
   return <VideoStudioWorkspace bridge={bridge} accountScope={accountScope} site={site} active={active} onOpenAccount={onOpenAccount} source={source} onBusyChange={onBusyChange} library={library} options={options} />

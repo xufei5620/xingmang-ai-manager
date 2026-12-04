@@ -1382,7 +1382,7 @@ describe('update feed line', () => {
   })
 
   it('waits for an asynchronous feed choice before it reads the status file of that feed', async () => {
-    // 星芒站那套包的「过桥」：先看一眼账号库才知道读哪个目录，状态文件要读选好的那个目录里的。
+    // 宿主异步选好目录以后，状态文件要读选好的那个目录里的。
     const client = new FakeUpdater()
     const order: string[] = []
     client.checkForUpdates.mockImplementation(async () => {
@@ -1414,7 +1414,7 @@ describe('update feed line', () => {
 
   it('re-arms the downgrade guard after every feed switch, including the retry on the default feed', async () => {
     // 换地址那一步（不管是 prepare 选目录，还是没查通退回默认目录）哪怕顺手打开了降级（electron-updater 设 channel
-    // 就会），真去查的那一刻也要按撤回名单重设：过桥那个目录的版本可能比本机旧，不能被当成「新版本」装回去。
+    // 就会），真去查的那一刻也要按撤回名单重设：换过去的目录版本可能比本机旧，不能被当成「新版本」装回去。
     const client = new FakeUpdater()
     const seen: boolean[] = []
     client.checkForUpdates.mockImplementationOnce(async () => {

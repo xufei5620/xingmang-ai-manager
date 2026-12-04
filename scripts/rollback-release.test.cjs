@@ -626,7 +626,7 @@ test('each site withdraws the bad version in its own status file and a site with
   assert.equal(both.files['xingmang-manager-api'].minimumVersion, undefined)
   assert.equal(typeof both.files['xingmang-manager-api'][SIGNATURE_FIELD], 'string')
 
-  // 历史站目录里还没有状态文件：照星芒站线上那份整份抄过来再撤（#2272）；星芒站也没有才从空白开始。
+  // 历史站目录里还没有状态文件：照星芒站线上那份整份抄过来再撤；星芒站也没有才从空白开始。
   const seeded = runWithdrawStep({ sites: 'api', historyWithdrawn: '0.2.11 ', live })
   assert.equal(seeded.status, 0, seeded.log)
   assert.deepEqual(seeded.files['xingmang-manager-api'].badVersions, ['0.2.5', '0.2.11'])

@@ -1,6 +1,7 @@
 export * from './api'
 export * from './AuthFlow'
 export * from './LegalDocument'
+export * from './package-accounts'
 export * from './Splash'
 export * from './StartGuide'
 export * from './useGuideLaunch'

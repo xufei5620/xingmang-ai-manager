@@ -221,8 +221,8 @@ jobs:
               404) rm -f "${RUNNER_TEMP:?}/${site:?}/current.json" ;;
               *) echo "::error::读取${label}线上状态文件失败（HTTP $code），为免覆盖别的开关，这次不改"; exit 1 ;;
             esac
-            # 历史站目录里还没有状态文件：照星芒站线上那份整份抄过来再撤，跟 service-status 一样（#2272：过桥的
-            # 星芒包读历史站目录时维护提示、远程开关这些全按这一份）。
+            # 历史站目录里还没有状态文件：照星芒站线上那份整份抄过来再撤，跟 service-status 一样（历史站那套的
+            # 维护提示、远程开关这些全按这一份）。
             if [ "$code" = 404 ] && [ "$site" = api ]; then
               code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/api/current.json" --write-out '%{http_code}' "$PUBLIC_BASE/service-status.json")
               case "$code" in

@@ -50,7 +50,7 @@ import { StandingInstructionsField, standingInstructionsMissedLines } from './St
 import { VersionCard } from './VersionCard'
 import { RelayRouteRestartNotice, RelayRouteRow } from '../app/RelayRouteSettings'
 import { ThemeCards, type ThemeCardValue } from '../app/ThemeCards'
-import { connectionRouteSettings } from '../../registry/connection-routes'
+import { connectionRouteSettingsFor } from '../../registry/connection-routes'
 import { createSettingsQueue } from '../app/settings-queue'
 import { certificateDiagnosticCode } from '../app/certificate-trust'
 import { takeSettingsGroup } from '../app/settings-group-intent'
@@ -78,7 +78,7 @@ import { useBackgroundWork } from '../../background-work'
 import type { V2Bridge } from '../../types'
 import type { ClaudeToggleResult, DataTransferImportPreview, DataTransferWorksSummary } from '../../../../electron/ipc-contract'
 import type { PlatformSystemState } from '../../../../electron/platform/contract'
-import type { PackageSite } from '../../../../electron/package-site'
+import { accountSiteFor, type PackageSite } from '../../../../electron/package-site'
 import { platformApi } from '../../platform-api'
 import type { BusinessActions } from '../../business-actions'
 
@@ -292,6 +292,8 @@ export function SettingsPage({
   const [notificationSettingsOpenable, setNotificationSettingsOpenable] = useState(false)
   // 这一包是哪个站的：版本卡的「打开下载页」去那个站的教程页。读回来之前按星芒站算（旧行为）。
   const [packageSite, setPackageSite] = useState<PackageSite | undefined>(undefined)
+  // 读到这一包是哪个站以前不列线路：两套包各只列自己那种账号的线路（yoyo 2026-12-04），先按星芒站列会在历史站那套上闪一下。
+  const [packageSiteRead, setPackageSiteRead] = useState(false)
   useEffect(() => {
     let current = true
     // 读不到平台就照旧显示工具的安装卸载，不出「卸载星芒」。
@@ -303,8 +305,9 @@ export function SettingsPage({
         setAccelerationAvailable(capability.acceleration !== false)
         setNotificationSettingsOpenable(canOpenNotificationSettings(capability.platform))
         setPackageSite(capability.packageSite)
+        setPackageSiteRead(true)
       })
-      .catch(() => undefined)
+      .catch(() => { if (current) setPackageSiteRead(true) })
     return () => { current = false }
   }, [api])
   useEffect(() => {
@@ -1090,7 +1093,8 @@ export function SettingsPage({
         />,
       ),
       ...Object.fromEntries(
-        connectionRouteSettings.map((route) => [
+        // 两套包各认一种账号、互不提对方（yoyo 2026-12-04）：只列这一套认的那种账号的线路。
+        (packageSiteRead ? connectionRouteSettingsFor(accountSiteFor(packageSite)) : []).map((route) => [
           route.id,
           <RelayRouteRow
             key={route.id}

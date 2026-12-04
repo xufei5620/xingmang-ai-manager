@@ -122,7 +122,6 @@ import { CodexExtensionService, isCodexCliInstalled, sumSkillImportLeftoverSweep
 import { CodexSessionsService } from './codex-sessions'
 import type { NewApiCodexStartupTicket } from './new-api-client'
 import { buildAccountIdentity, createAccountIdentityTracker } from './account-identity-tracker'
-import type { AccountRealmId } from './realm-account'
 import { createRealmAccountService } from './realm-account-service'
 import { isRegularFile, resolveLinuxPasswordStore } from './linux-password-store'
 import { resolveLinuxImeSwitches } from './linux-ime'
@@ -226,7 +225,7 @@ import { buildStartupFailureDialog, classifyStorageFailure, dataDriveLetter } fr
 import { installMainWindowFrameNavigationGuard } from './platform/frame-navigation'
 import { codexDesktopStoreUrl } from './codex-desktop-install-failure'
 import { claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'
-import { resolvePackageSite } from './package-site'
+import { accountSiteFor, resolvePackageSite } from './package-site'
 import { createCodexRemote } from './bootstrap/codex-remote'
 import { createCodexRemoteKeepAwake } from './codex-remote-keep-awake'
 import { remoteChannelsReadyToEnable, type CodexRemoteReleaseAction } from './codex-remote-service'
@@ -1654,8 +1653,6 @@ if (!hasSingleInstanceLock) {
     let updateAccount: WindowsElevationCapability | null = null
     // 退出时自动装写下的「试过了」：Mac 关机抢在安装器装完之前时撤回（见 onPowerOff）。
     let quitInstallAttempt: QuitInstallAttempt | null = null
-    // 账号库比更新服务建得晚（见下面 createAccountStorage），先占个位。更新只问它存着的账号各是哪个站的（「过桥」）。
-    let storedAccounts: { list(): Promise<readonly { realmId: AccountRealmId }[]> } | null = null
     const { updaterService, serviceStatusMonitor, accelerationNodes, cliModelsAtLaunch, hiddenPaymentMethods } = updateFeed.createUpdater({
       managerDataDirectory,
       runtimeLog,
@@ -1668,7 +1665,6 @@ if (!hasSingleInstanceLock) {
       releaseGuardAtLaunch,
       updateQuitHandoff: () => updateQuitHandoff,
       setToolRouteRewriteMode: (mode) => { toolRouteRewriteMode = mode },
-      storedAccountRealms: async () => storedAccounts ? (await storedAccounts.list()).map((account) => account.realmId) : null,
     })
     // 分组对照跟着服务状态文件走：正在读就等这一次读完，不为它另发请求；这次没读到就用上一次读成功的那份。
     async function readAccountGroupHints(): Promise<AccountGroupHints | null> {
@@ -2023,7 +2019,6 @@ if (!hasSingleInstanceLock) {
       linuxPasswordStore,
       mainWindow: () => managedMainWindow,
     })
-    storedAccounts = vault
     const accountIdentity = createAccountIdentityTracker()
     let acceleration: ReturnType<typeof createAccelerationService> | undefined
     // 加速宿主建好才有（见下面 createAccelerationHostLoader），多数时候这次运行里一直是空的。
@@ -2044,6 +2039,8 @@ if (!hasSingleInstanceLock) {
     const accounts = createRealmAccountService({
       vault,
       createClient: createAccountClient,
+      // 两套包各认一种账号（yoyo 2026-12-04），另一种不登录、不恢复，保存的账号里也不列。
+      accountSite: accountSiteFor(packageSite),
       // The old files can only be read with the OS key; in session-only mode
       // there is nothing to import them into anyway.
       legacy: credentialPersistence === 'durable' ? { list: () => savedAccounts.list(), getSession: (id, origin) => savedAccounts.getSession(id, origin),

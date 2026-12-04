@@ -110,7 +110,7 @@
 - `update-package-signature.ts` — Windows 安装包没有 Authenticode，`latest.yml` 又和安装包同桶，拿到桶上传凭据就能连 SHA-512 一起换；所以每个清单条目再带发布者 Ed25519 签名（版本号也进签名，防旧包冒充新版），公钥钉在本文件、私钥只在 GitHub `release` 环境；发布脚本按两个标记读这张公钥表。只在未签名通道的 Windows 上启用（Linux deb 清单还没签）
 - `update-signature.ts` — Windows 上替换 electron-updater 的签名校验：用固定路径的 PowerShell（I14）和 `trustedCommandEnvironment`（I2）严格比对 Authenticode 发布者 DN，只靠 CN 对上时记警告；`main.ts` 只在 win32 安装
 - `update-package-digest.ts` — 下载完的更新包重算 SHA-512 与清单比对（base64 / hex 都认），同一个文件描述符读完、限大小；任何没法比对的情况都抛错，绝不把没验过的当成验过
-- `update-feed-route.ts` — 更新源的线路：标准 Windows 正式版在账号走直连线路时改用直连镜像（同一批文件、同一份撤回清单）；星芒站那套的标准 Windows、Mac 正式包在电脑上只存了历史账号时「过桥」改读历史站目录（清单和状态文件一起换，404、连不上就这一次退回星芒站目录，`createUpdateFeedRouter`）；自定义源与通道不动，不从账号 URL 派生、不带凭据；配置文件读取限大小
+- `update-feed-route.ts` — 更新源的线路：标准 Windows 正式版在账号走直连线路时改用直连镜像（同一批文件、同一份撤回清单），自定义源与通道不动，不从账号 URL 派生、不带凭据；配置文件读取限大小
 - `update-request-guard.ts` — 从外面补 electron-updater 6.8.9 在 Electron 43 上的三个缺口（请求超时不生效、增量下载停住不认取消、多段回应没挂 error 监听会变成主进程未捕获异常）：跟踪每个请求、给看门狗打时间戳、需要时全部中止
 - `auto-update-install.ts` — 「自动更新」下好的版本什么时候装：只在用户自己退出时、或下次刚打开时，每个版本各只自动试一次（先落盘「试过了」再装，防安装器起不来造成一开就关的死循环）；Windows 非管理员账号不自动装；记录读坏就当没有，最多少装一次
 - `update-install-prompt.ts` — 这次运行里在后台下好的新版本先跳框问要不要现在装（默认按钮「稍后再说」，等几秒没人打字再弹，每个版本每次运行最多问一次）；没装的 Mac 在装的时候不弹窗口时，等电脑 10 分钟没人碰或锁屏、窗口都缩着、没在装工具、工具没在干活、加速没开时自己装，借打开时装那条「试过了」记录每版只试一次；不含 Electron 依赖

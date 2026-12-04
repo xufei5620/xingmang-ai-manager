@@ -53,7 +53,7 @@ describe('saved account switch desktop clients', () => {
     for (const os of ['win', 'mac'] as const) {
       const hint = accountSwitchDesktopClientsHint(os)
       expect(hint).toContain('勾选该工具即同步更换')
-      expect(hint).toContain('星芒账号与历史账号互切时除外')
+      expect(hint).not.toContain('历史账号')
       expect(hint).toContain('自行填写的密钥不会更换')
       expect(hint).toContain('「配置…」')
       expect(hint).toContain('「检测并保存」')

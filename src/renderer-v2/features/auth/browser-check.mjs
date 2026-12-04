@@ -77,17 +77,7 @@ test('bootstrap diagnostics capture failed modules without fixture secrets or fi
   assert.equal(page.listenerCount('response'), 0)
   assert.equal(socket.listenerCount('framereceived'), 0)
 })
-// 「账号来源」默认收起：星芒账号不用点，历史账号先点底部那行（它会顺手选中历史账号）。
-async function chooseAccountSource(page, label) {
-  const segment = page.getByTestId('auth-source')
-  if (!await segment.count()) {
-    if (label === '星芒账号') return
-    await page.getByTestId('auth-source-expand').click()
-    await segment.waitFor()
-    return
-  }
-  await segment.getByRole('button', { name: label, exact: true }).click()
-}
+// 两套包各认一种账号、互不提对方（yoyo 2026-12-04）：历史账号的用例开历史站那套（packageSite=api），登录框里没有账号来源可选。
 async function calls(page) { return page.evaluate(() => JSON.parse(document.documentElement.dataset.calls || '[]')) }
 
 test('login preserves drafts through legal documents and only authenticates after explicit agreement', async () => {
@@ -1000,10 +990,11 @@ test('a failed detection from the previous account cannot lock or report an erro
   } finally { await page.close() }
 })
 
-test('the login form hides the historical source until asked and still logs in to the main account only', async () => {
+test('each package logs in only its own account kind and never names or points to the other one', async () => {
   const page = await open()
   try {
     assert.equal(await page.getByTestId('auth-source').count(), 0)
+    assert.equal(await page.getByTestId('auth-source-expand').count(), 0)
     assert.equal(await page.getByTestId('login-remember').isChecked(), false)
     assert.equal(await page.getByTestId('auth-agree').isChecked(), false)
     await page.getByTestId('login-account').fill('fixture-member')
@@ -1013,15 +1004,32 @@ test('the login form hides the historical source until asked and still logs in t
     await page.waitForFunction(() => document.documentElement.dataset.calls?.includes('authenticated'))
     assert.deepEqual((await calls(page)).find((item) => item.method === 'login').input, { username: 'fixture-member', password: 'fixture-password', siteId: 'solov' })
   } finally { await page.close() }
-  const history = await open()
+  const main = await open()
   try {
-    await history.getByTestId('auth-source-expand').click()
-    assert.equal(await history.getByTestId('auth-source').getByRole('button', { name: '历史账号' }).getAttribute('aria-pressed'), 'true')
+    assert.equal(await main.getByTestId('auth-other-download').count(), 0)
+    assert.doesNotMatch(await main.getByTestId('login-dialog').innerText(), /历史|专用版/)
+  } finally { await main.close() }
+  const history = await open('packageSite=api')
+  try {
+    assert.equal(await history.getByRole('heading', { name: '登录历史账号' }).count(), 1)
+    assert.equal(await history.getByTestId('auth-source').count(), 0)
     assert.equal(await history.getByTestId('auth-source-expand').count(), 0)
-    // Switching back keeps the picker open: the user already knows it is there.
-    await history.getByTestId('auth-source').getByRole('button', { name: '星芒账号' }).click()
-    assert.equal(await history.getByTestId('auth-source').count(), 1)
+    assert.equal(await history.getByTestId('login-register').count(), 0)
+    assert.equal(await history.getByTestId('auth-other-download').count(), 0)
+    assert.doesNotMatch(await history.getByTestId('login-dialog').innerText(), /星芒账号|专用版/)
+    await history.getByTestId('login-account').fill('same@example.test')
+    await history.getByTestId('login-password').fill('fixture-password')
+    await history.getByTestId('auth-agree').check()
+    await history.getByTestId('login-submit').click()
+    await history.waitForFunction(() => document.documentElement.dataset.calls?.includes('authenticated'))
+    assert.deepEqual((await calls(history)).find((item) => item.method === 'login').input, { username: 'same@example.test', password: 'fixture-password', siteId: 'solov-api' })
   } finally { await history.close() }
+  // The history package has no registration: a register entry lands on its login form.
+  const registration = await open('packageSite=api&scenario=register')
+  try {
+    await registration.getByTestId('login-account').waitFor()
+    assert.equal(await registration.getByTestId('register-email').count(), 0)
+  } finally { await registration.close() }
 })
 
 test('registration fills the username from the email until the user edits it', async () => {
@@ -1238,9 +1246,8 @@ test('a full-width at sign and full stop in a login email are corrected for both
     assert.deepEqual((await calls(page)).find((item) => item.method === 'login').input, { username: '123456@qq.com', password: 'fixture-password', siteId: 'solov' })
     assert.equal(await page.getByTestId('login-account').inputValue(), '123456@qq.com')
   } finally { await page.close() }
-  const history = await open()
+  const history = await open('packageSite=api')
   try {
-    await chooseAccountSource(history, '历史账号')
     await history.getByTestId('login-account').fill('abc﹫163．com')
     await history.getByTestId('login-password').fill('fixture-password')
     await history.getByTestId('auth-agree').check()
@@ -1604,7 +1611,7 @@ test('welcome holds its animations in place while the window is in the backgroun
   } finally { await page.close() }
 })
 
-test('welcome offers the theme switch in its window bar and a direct way into a history account', async () => {
+test('welcome offers the theme switch in its window bar and never names or points to the other package', async () => {
   const page = await open('scenario=welcome&theme=dark')
   try {
     await page.getByTestId('welcome-orbit-scene').waitFor()
@@ -1613,10 +1620,21 @@ test('welcome offers the theme switch in its window bar and a direct way into a 
     assert.equal(await page.getByTestId('window-titlebar').getByTestId('welcome-theme').count(), 1)
     assert.equal(await theme.evaluate((element) => getComputedStyle(element.parentElement).getPropertyValue('-webkit-app-region')), 'no-drag')
     await theme.click()
-    await page.getByTestId('welcome-history-login').click()
-    assert.deepEqual((await calls(page)).map((item) => item.method), ['theme', 'history-login-entry'])
+    assert.equal(await page.getByTestId('welcome-history-login').count(), 0)
+    assert.equal(await page.getByTestId('welcome-other-download').count(), 0)
+    assert.doesNotMatch(await page.locator('.auth-welcome').innerText(), /历史|专用版/)
+    assert.deepEqual(await calls(page), [{ method: 'theme' }])
     assert.equal(await page.locator('.auth-welcome h1').innerText(), '安装即用的\nAI 编程工具')
+    await page.getByTestId('welcome-register').click()
+    assert.equal((await calls(page)).at(-1).method, 'register-entry')
   } finally { await page.close() }
+  const history = await open('scenario=welcome&packageSite=api')
+  try {
+    await history.getByTestId('welcome-orbit-scene').waitFor()
+    assert.equal(await history.getByTestId('welcome-register').count(), 0)
+    assert.equal(await history.getByTestId('welcome-other-download').count(), 0)
+    assert.doesNotMatch(await history.locator('.auth-welcome').innerText(), /星芒账号|专用版/)
+  } finally { await history.close() }
 })
 
 test('auth and guide default surfaces fit the fixed desktop frame in both themes', async () => {
@@ -1637,12 +1655,9 @@ test('auth and guide default surfaces fit the fixed desktop frame in both themes
 })
 
 
-test('source selection restores only that source credentials and makes login explicit', async () => {
-  const page = await open('remembered=1&turnstile=1')
+test('the history package restores only history credentials and makes login explicit', async () => {
+  const page = await open('packageSite=api&remembered=1&turnstile=1')
   try {
-    await page.waitForFunction(() => document.querySelector('[data-testid="login-password"]')?.value === 'solov-remembered-password')
-    assert.equal(await page.getByTestId('login-account').inputValue(), 'same@example.test')
-    await chooseAccountSource(page, '历史账号')
     await page.waitForFunction(() => document.querySelector('[data-testid="login-password"]')?.value === 'solov-api-remembered-password')
     assert.doesNotMatch(await page.getByTestId('login-dialog').innerText(), /Sub2API|NewAPI|new-api|api\.solov|xm\.solov/i)
     await page.getByTestId('auth-agree').check()
@@ -1655,13 +1670,12 @@ test('source selection restores only that source credentials and makes login exp
   } finally { await page.close() }
 })
 
-test('late credentials from another source cannot overwrite a typed password', async () => {
-  const page = await open('remembered=1&pending=remembered-solov&pending=remembered-solov-api')
+test('late remembered credentials cannot overwrite a typed password', async () => {
+  const page = await open('packageSite=api&remembered=1&pending=remembered-solov-api')
   try {
-    await chooseAccountSource(page, '历史账号')
     await page.getByTestId('login-account').fill('typed@example.test')
     await page.getByTestId('login-password').fill('typed-password')
-    await page.evaluate(() => { window.authHarness.release('remembered-solov'); window.authHarness.release('remembered-solov-api') })
+    await page.evaluate(() => { window.authHarness.release('remembered-solov-api') })
     await page.getByTestId('auth-agree').check()
     await page.getByTestId('login-submit').click()
     await page.waitForFunction(() => document.documentElement.dataset.calls?.includes('authenticated'))
@@ -1669,22 +1683,20 @@ test('late credentials from another source cannot overwrite a typed password', a
   } finally { await page.close() }
 })
 
-test('a pending explicit login locks its source and 2FA retains its source without retrying elsewhere', async () => {
-  const page = await open('pending=login&twoFactor=1')
+test('a pending history login locks the form and 2FA keeps it on the history account without retrying elsewhere', async () => {
+  const page = await open('packageSite=api&pending=login&twoFactor=1')
   try {
-    await chooseAccountSource(page, '历史账号')
     await page.getByTestId('login-account').fill('same@example.test')
     await page.getByTestId('login-password').fill('test-password')
     await page.getByTestId('auth-agree').check()
     await page.getByTestId('login-submit').click()
-    assert.equal(await page.getByTestId('auth-source').getByRole('button', { name: '星芒账号' }).isDisabled(), true)
     assert.equal(await page.getByTestId('login-forgot').isDisabled(), true)
     assert.equal(await page.getByTestId('login-cancel').isDisabled(), true)
     await page.keyboard.press('Enter')
     await page.evaluate(() => window.authHarness.release('login'))
     await page.getByTestId('auth-error').filter({ hasText: '双重验证' }).waitFor()
     assert.equal(await page.getByTestId('login-password').inputValue(), 'test-password')
-    assert.equal(await page.getByTestId('auth-source').getByRole('button', { name: '历史账号' }).getAttribute('aria-pressed'), 'true')
+    assert.equal((await calls(page)).find((entry) => entry.method === 'login').input.siteId, 'solov-api')
     await page.getByTestId('auth-open-website').click()
     await page.waitForFunction(() => document.documentElement.dataset.calls?.includes('external'))
     assert.deepEqual((await calls(page)).map((entry) => entry.method), ['login', 'external'])
@@ -1743,9 +1755,8 @@ test('two-step verification offers a backup code and sends the user back to the 
 })
 
 test('historical account recovery opens its official source and never sends a reset to the primary source', async () => {
-  const page = await open()
+  const page = await open('packageSite=api')
   try {
-    await chooseAccountSource(page, '历史账号')
     await page.getByTestId('login-account').fill('same@example.test')
     await page.getByTestId('login-forgot').click()
     await page.getByTestId('forgot-official-help').waitFor()
@@ -1755,24 +1766,24 @@ test('historical account recovery opens its official source and never sends a re
     await page.waitForFunction(() => document.documentElement.dataset.calls?.includes('external'))
     assert.deepEqual(await calls(page), [{ method: 'external', input: 'https://api.solov.cc' }])
     await page.getByTestId('forgot-back-login').click()
-    assert.equal(await page.getByTestId('auth-source').getByRole('button', { name: '历史账号' }).getAttribute('aria-pressed'), 'true')
+    assert.equal(await page.getByRole('heading', { name: '登录历史账号' }).count(), 1)
     assert.equal(await page.getByTestId('login-account').inputValue(), 'same@example.test')
-    await page.getByTestId('login-forgot').click()
-    await chooseAccountSource(page, '星芒账号')
-    await page.getByTestId('forgot-send').click()
-    await page.getByTestId('forgot-token').waitFor()
-    assert.deepEqual((await calls(page)).at(-1), { method: 'send-reset', input: { email: 'same@example.test', siteId: 'solov' } })
-    await page.getByTestId('forgot-token').fill('old-source-token')
-    await chooseAccountSource(page, '历史账号')
-    await chooseAccountSource(page, '星芒账号')
-    assert.equal(await page.getByTestId('forgot-token').count(), 0)
-    assert.equal(await page.getByTestId('forgot-email').inputValue(), 'same@example.test')
+    assert.deepEqual((await calls(page)).filter((entry) => entry.method === 'send-reset'), [])
   } finally { await page.close() }
+  // The main package sends its reset to the main account only.
+  const main = await open()
+  try {
+    await main.getByTestId('login-account').fill('same@example.test')
+    await main.getByTestId('login-forgot').click()
+    await main.getByTestId('forgot-send').click()
+    await main.getByTestId('forgot-token').waitFor()
+    assert.deepEqual((await calls(main)).at(-1), { method: 'send-reset', input: { email: 'same@example.test', siteId: 'solov' } })
+  } finally { await main.close() }
 })
 
-test('the actual add-account flow preserves the current login on failure and accepts either explicit source', async () => {
+test('the actual add-account flow preserves the current login on failure and adds the account kind of its package', async () => {
   for (const target of ['solov-api', 'solov']) {
-    const page = await open(target === 'solov' ? 'sub2api=1' : '', true)
+    const page = await open(target === 'solov' ? '' : 'apiPackage=1&sub2api=1', true)
     try {
       await page.getByTestId('tool-row-codex').waitFor()
       const previous = await page.evaluate(() => window.xingmang.getAccountSession())
@@ -1780,7 +1791,7 @@ test('the actual add-account flow preserves the current login on failure and acc
       await page.getByTestId('sidebar-account-open').click()
       await page.getByTestId('account-switch').click()
       await page.getByRole('dialog', { name: '切换账号', exact: true }).getByTestId('account-add').click()
-      await chooseAccountSource(page, target === 'solov' ? '星芒账号' : '历史账号')
+      assert.equal(await page.getByTestId('auth-source').count(), 0)
       await page.getByTestId('login-account').fill('same@example.test')
       await page.getByTestId('login-password').fill('same-test-password')
       await page.getByTestId('auth-agree').check()
@@ -1800,37 +1811,21 @@ test('the actual add-account flow preserves the current login on failure and acc
   }
 })
 
-test('account settings follow the selected source so the verification entry matches that site', async () => {
+test('account settings follow the package account so the verification entry matches that site', async () => {
   const page = await open('turnstile=solov-api')
   try {
     await page.getByTestId('login-dialog').waitFor()
     await page.waitForFunction(() => document.documentElement.dataset.statusSites === 'solov')
     assert.equal(await page.getByTestId('auth-verification-help').count(), 0)
-    await chooseAccountSource(page, '历史账号')
-    await page.getByTestId('auth-verification-help').waitFor()
-    assert.equal(await page.evaluate(() => document.documentElement.dataset.statusSites), 'solov,solov-api')
-    assert.doesNotMatch(await page.getByTestId('login-dialog').innerText(), /Sub2API|NewAPI|new-api|api\.solov|xm\.solov|站点/i)
-    await page.getByTestId('auth-verification-help').click()
-    await page.waitForFunction(() => document.documentElement.dataset.calls?.includes('help'))
-    await chooseAccountSource(page, '星芒账号')
-    await page.waitForFunction(() => document.querySelector('[data-testid="auth-verification-help"]') === null)
   } finally { await page.close() }
-})
-
-test('a slow status read from the previous source cannot overwrite the selected one', async () => {
-  const page = await open('turnstile=solov&pending=status-solov')
+  const history = await open('packageSite=api&turnstile=solov-api')
   try {
-    await page.getByTestId('login-dialog').waitFor()
-    await chooseAccountSource(page, '历史账号')
-    await page.waitForFunction(() => document.documentElement.dataset.statusSites === 'solov,solov-api')
-    await page.evaluate(() => window.authHarness.release('status-solov'))
-    // A round trip through the legal document proves the released promise already settled.
-    await page.getByTestId('auth-terms').click()
-    await page.getByRole('heading', { name: 'Test Agreement' }).waitFor()
-    await page.getByTestId('legal-document-close').click()
-    await page.getByTestId('login-dialog').waitFor()
-    assert.equal(await page.getByTestId('auth-verification-help').count(), 0)
-  } finally { await page.close() }
+    await history.getByTestId('auth-verification-help').waitFor()
+    assert.equal(await history.evaluate(() => document.documentElement.dataset.statusSites), 'solov-api')
+    assert.doesNotMatch(await history.getByTestId('login-dialog').innerText(), /Sub2API|NewAPI|new-api|api\.solov|xm\.solov|站点/i)
+    await history.getByTestId('auth-verification-help').click()
+    await history.waitForFunction(() => document.documentElement.dataset.calls?.includes('help'))
+  } finally { await history.close() }
 })
 
 // Playwright's keyboard only tracks Shift/Control/Alt/Meta, so the lock has to be
@@ -1868,11 +1863,10 @@ test('password fields warn while Caps Lock is on and stop warning once it is off
   } finally { await page.close() }
 })
 
-test('the historical account source and the registration password carry the same Caps Lock warning', async () => {
-  const page = await open()
+test('the history package login and the registration password carry the same Caps Lock warning', async () => {
+  const page = await open('packageSite=api')
   try {
-    await chooseAccountSource(page, '历史账号')
-    // Switching the source refocuses the empty account field on the next frame;
+    // The form focuses the empty account field on the next frame;
     // focusing the password before that lands would lose the warning to the blur.
     await page.waitForFunction(() => document.activeElement?.getAttribute('data-testid') === 'login-account')
     await page.getByTestId('login-password').focus()

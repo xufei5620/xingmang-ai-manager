@@ -244,7 +244,7 @@ describe('renderer-v2 settings rows registry', () => {
   });
 
   it('only offers the rows this computer and this login have', () => {
-    const context = { mac: false, autoUpdate: false, acceleration: false };
+    const context: { mac: boolean; autoUpdate: boolean; acceleration: boolean; historyPackage?: boolean } = { mac: false, autoUpdate: false, acceleration: false };
     const visible = (id: string, overrides: Partial<typeof context> = {}) => {
       const item = settingsItems.find(entry => entry.id === id);
       if (!item) throw new Error(id);
@@ -259,6 +259,11 @@ describe('renderer-v2 settings rows registry', () => {
     expect(visible(notificationSettingsItemId('acceleration'))).toBe(false);
     expect(visible(notificationSettingsItemId('acceleration'), { acceleration: true })).toBe(true);
     expect(visible('theme')).toBe(true);
+    // 两套包互不提对方（yoyo 2026-12-04）：每套只有它认的那种账号的线路。
+    expect(visible('relay-route-solov')).toBe(true);
+    expect(visible('relay-route-solov-api')).toBe(false);
+    expect(visible('relay-route-solov', { historyPackage: true })).toBe(false);
+    expect(visible('relay-route-solov-api', { historyPackage: true })).toBe(true);
   });
 
   it('never names a site or an internal term in a row title or search word', () => {

@@ -11,4 +11,4 @@
   rollout-health、update-feed-stats 按站各跑一个作业，每天打卡两套包分不出来，只在星芒站那份里数并写明是合在一起的。
   第一次两站一起发之前要确认的三件事（R2 凭据能写新前缀、新目录回真 404、缓存规则）写在 `docs/RELEASING.md`「两个站，两套包」。
 - 历史站目录里还没有状态文件时，发版、service-status、rollback-release 都先照星芒站线上那份整份抄一份再改
-  （`release-rollout.cjs --seed`）：过桥的星芒包（#2272）读历史站目录时维护提示、远程开关、分组对照、型号表全按这一份。
+  （`release-rollout.cjs --seed`）：历史站那套的维护提示、远程开关、分组对照、型号表全按这一份。

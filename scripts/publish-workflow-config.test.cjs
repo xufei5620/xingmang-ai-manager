@@ -2686,7 +2686,7 @@ test('each site gets its own rollout in its own status file, at the same share',
   assert.equal(run.uploaded.status, 0, run.uploaded.stdout + run.uploaded.stderr)
   assert.deepEqual(run.status.rollout, { version: '0.2.23', percent: 20 })
   assert.deepEqual(run.status.badVersions, ['0.2.10'])
-  // 历史站目录里原来没有状态文件：照星芒站线上那份整份抄过来再写放量（#2272：过桥的星芒包读历史站目录时
+  // 历史站目录里原来没有状态文件：照星芒站线上那份整份抄过来再写放量（历史站那套的
   // 维护提示、远程开关这些全按这一份）。
   assert.deepEqual(run.historyStatus.rollout, { version: '0.2.23', percent: 20 })
   assert.deepEqual(run.historyStatus.badVersions, ['0.2.10'])

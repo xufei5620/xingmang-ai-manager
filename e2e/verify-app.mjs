@@ -110,7 +110,8 @@ async function prepareSandbox() {
     LOCALAPPDATA: path.join(sandbox, 'local-appdata'), XINGMANG_CODEX_HOME_OVERRIDE: path.join(userHome, '.codex'),
     XINGMANG_DISABLE_SINGLE_INSTANCE: '1', XINGMANG_RENDERER: '', VITE_DEV_SERVER_URL: '', NODE_OPTIONS: '',
     XINGMANG_ONBOARDING_PREVIEW: '', XINGMANG_DASHBOARD_PREVIEW: '', XINGMANG_UPDATE_DEV: '',
-    XINGMANG_VERIFY_APP_CONFIG: JSON.stringify({ userHome, userData, projectRoot, balance: plan.balance,
+    // 两套包各认一种账号（yoyo 2026-12-04）：看历史账号就开历史站那套。
+    XINGMANG_VERIFY_APP_CONFIG: JSON.stringify({ userHome, userData, projectRoot, balance: plan.balance, packageSite: plan.account === 'api' ? 'api' : 'xm',
       entry: path.join(projectRoot, 'dist-electron/platform/entry.js'), catalog: path.join(projectRoot, 'dist-electron/catalog.js') }) }
   delete env.ELECTRON_RUN_AS_NODE
   delete env.XINGMANG_VERIFY_APP_XVFB
@@ -316,11 +317,6 @@ async function signIn() {
   if (plan.account === 'none') return
   await mainWindow.getByTestId('welcome-login').click()
   await mainWindow.getByTestId('login-dialog').waitFor({ state: 'visible', timeout: fixtureReadyTimeoutMs })
-  if (plan.account === 'api') {
-    const segment = mainWindow.getByTestId('auth-source')
-    if (!await segment.count()) await mainWindow.getByTestId('auth-source-expand').click()
-    else await segment.getByRole('button', { name: '历史账号', exact: true }).click()
-  }
   await mainWindow.getByTestId('login-account').fill(loginAccount)
   await mainWindow.getByTestId('login-password').fill(loginPassword)
   await mainWindow.getByTestId('auth-agree').check()
