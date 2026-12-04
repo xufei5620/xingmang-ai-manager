@@ -24,7 +24,7 @@
 
 | 托盘 | 启动时问一次会话总线有没有人占着 `org.kde.StatusNotifierWatcher`（`linux-tray-host.ts`，固定路径的 `/usr/bin/dbus-send`，退到 `/usr/bin/gdbus`，1.5 秒超时）。有才建托盘；没有就不建，关窗直接退出，设置页「点击关闭按钮时」那一行说明原因，开机自启时直接弹窗 | 原版 GNOME（Debian 12、Fedora，以及关掉 AppIndicator 扩展的 Ubuntu）没有接收方，`new Tray()` 照样成功、图标却哪儿都看不见，关窗「缩到托盘」后窗口就找不回来了。只认 StatusNotifier，只支持老式 XEmbed 的面板也按没有算 |
 | 开机自启 | 写 `${XDG_CONFIG_HOME:-~/.config}/autostart/xingmang-ai-manager.desktop`（`linux-autostart.ts`），Exec 带 `--launched-at-login`；关掉开关就删掉。读写走 safe-local-data（I8）；用户在系统里停用了（`Hidden=true` / `X-GNOME-Autostart-enabled=false`）或文件指向别的程序时报「登记了但没生效」，不替他改回来 | Electron 在 Linux 上没有登录项接口（`getLoginItemSettings` 恒为 false），各家桌面认的是 XDG 这个约定 |
-| 菜单与窗口图标 | 不要应用菜单（`Menu.setApplicationMenu(null)`，按 Alt 也不弹英文菜单）；窗口图标用 `assets/brand/v3/app-icon.png` | Linux 上 Electron 默认菜单是英文的 File / Edit / View；`.ico` Linux 不认 |
+| 菜单与窗口图标 | 不要应用菜单（`Menu.setApplicationMenu(null)`，按 Alt 也不弹英文菜单）；窗口图标用 `assets/brand/v3/app-icon.png`；安装包装进 `/usr/share/icons/hicolor/` 的应用图标是 `build/linux/icons/` 下 16/32/48/64/128/256/512px 七张，`verify-linux-deb.cjs` 要求至少有 48 和 256、每张实际尺寸和所在目录对得上 | Linux 上 Electron 默认菜单是英文的 File / Edit / View；`.ico` Linux 不认。Ubuntu 的图标主题最大只认到 512，只给 1024 那一张时应用菜单和 Dock 找不到它，显示成通用图标 |
 | 中文输入法 | Wayland 会话（Ubuntu 22.04/24.04 默认）启动前加 `--enable-wayland-ime --wayland-text-input-version=3`（`linux-ime.ts`），命令行上已有的不重复加；X11 会话不加 | 不加的话 Wayland 下输入框收不到输入法（沙箱里用嵌套 weston 实测：两个开关都加才建出 text-input 对象）。真机上各输入法框架的表现还没验 |
 | 加速 | 平台能力 `acceleration: false`：侧栏、搜索、托盘菜单、设置里的加速提醒都不出现，也不发加速相关请求 | 计划里第一版不带加速（⑫） |
 | 桌面端与外部客户端 | Codex 桌面端那一行在维护页不显示，检测时也不查它的版本、不记「更新检测失败」（`codex-desktop-service.ts` 的 `inspectCodexDesktop` 只回「没查」）；首页外部客户端（Claude Desktop 等）一行都不列，教程里删掉讲桌面端的章节和句子 | 这几个都没有 Linux 版 |

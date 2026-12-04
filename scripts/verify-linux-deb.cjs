@@ -54,6 +54,13 @@ const ALLOWED_PAYLOAD_ROOTS = Object.freeze([
 ])
 // Parent directories every payload root needs; they are listed as entries too.
 const ALLOWED_PAYLOAD_DIRECTORIES = Object.freeze(['./', './opt/', './usr/', './usr/share/', './usr/share/applications/', './usr/share/icons/', './usr/share/doc/', './usr/share/mime/', './usr/share/mime/packages/'])
+// The menu entry says Icon=<package name>; GTK looks that name up in the
+// hicolor theme's size directories, and Ubuntu's theme indexes none above
+// 512px, so a package that only ships 1024x1024 shows the generic icon. 48px
+// is the classic menu size and 256px the large one docks and app grids scale
+// from; scripts/generate-app-icons.mjs ships seven sizes, these two are the floor.
+const ICON_FILE_PATTERN = new RegExp(`^\\./usr/share/icons/hicolor/(\\d+)x(\\d+)/apps/${PACKAGE_NAME}\\.png$`)
+const REQUIRED_ICON_SIZES = Object.freeze([48, 256])
 const REQUIRED_PAYLOAD_FILES = Object.freeze([
   `.${INSTALL_DIRECTORY}/${PACKAGE_NAME}`,
   `.${INSTALL_DIRECTORY}/chrome-sandbox`,
@@ -177,6 +184,50 @@ function assertPayloadEntries(entries) {
   const executable = entries.find((entry) => entry.path === `.${INSTALL_DIRECTORY}/${PACKAGE_NAME}`)
   if (executable.type !== '-' || executable.permissions[2] !== 'x') {
     throw new Error('deb 里的主程序不是可执行的普通文件')
+  }
+}
+
+// Returns the size each app icon claims through its directory, so the caller
+// can hold the extracted file to it.
+function assertIconEntries(entries) {
+  const icons = []
+  for (const entry of entries) {
+    const match = ICON_FILE_PATTERN.exec(entry.path)
+    if (!match) continue
+    const size = Number(match[1])
+    if (match[1] !== match[2]) throw new Error(`${entry.path} 的图标目录不是正方形尺寸`)
+    if (entry.type !== '-') throw new Error(`${entry.path} 不是普通文件`)
+    icons.push({ path: entry.path, size })
+  }
+  for (const size of REQUIRED_ICON_SIZES) {
+    if (!icons.some((icon) => icon.size === size)) {
+      throw new Error(`deb 里缺少 ${size}x${size} 的应用图标（/usr/share/icons/hicolor/${size}x${size}/apps/${PACKAGE_NAME}.png），Ubuntu 的应用菜单和 Dock 会显示成通用图标`)
+    }
+  }
+  return icons
+}
+
+// Width and height from the IHDR chunk, which the PNG format requires first.
+function pngDimensions(bytes) {
+  const buffer = Buffer.from(bytes)
+  if (buffer.length < 24 || buffer.readUInt32BE(0) !== 0x89504e47 || buffer.readUInt32BE(4) !== 0x0d0a1a0a) {
+    throw new Error('不是 PNG 文件')
+  }
+  if (buffer.toString('ascii', 12, 16) !== 'IHDR') throw new Error('PNG 文件头缺少 IHDR')
+  return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) }
+}
+
+// A theme directory only promises a size; GTK scales whatever file is there,
+// so a mislabelled icon would install cleanly and render blurred or cropped.
+function assertIconFile(icon, bytes) {
+  let dimensions
+  try {
+    dimensions = pngDimensions(bytes)
+  } catch (error) {
+    throw new Error(`${icon.path} ${error.message}`)
+  }
+  if (dimensions.width !== icon.size || dimensions.height !== icon.size) {
+    throw new Error(`${icon.path} 实际是 ${dimensions.width}x${dimensions.height}，和所在目录的 ${icon.size}x${icon.size} 对不上`)
   }
 }
 
@@ -334,7 +385,9 @@ function resolveDebPath(releaseDirectory, version, arch) {
 async function verifyLinuxDeb(releaseDirectory, { version, arch, release = false }) {
   const deb = resolveDebPath(releaseDirectory, version, arch)
   assertControlFields(parseControlFields(dpkgDeb(['--field', deb])), { version, arch })
-  assertPayloadEntries(parseContentsListing(dpkgDeb(['--contents', deb])))
+  const entries = parseContentsListing(dpkgDeb(['--contents', deb]))
+  assertPayloadEntries(entries)
+  const icons = assertIconEntries(entries)
 
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-linux-deb-'))
   try {
@@ -348,6 +401,7 @@ async function verifyLinuxDeb(releaseDirectory, { version, arch, release = false
     }
     assertDesktopEntry(fs.readFileSync(path.join(payloadDirectory, DESKTOP_FILE), 'utf8'))
     assertMimePackage(fs.readFileSync(path.join(payloadDirectory, MIME_PACKAGE_FILE), 'utf8'))
+    for (const icon of icons) assertIconFile(icon, fs.readFileSync(path.join(payloadDirectory, icon.path)))
     const installRoot = path.join(payloadDirectory, INSTALL_DIRECTORY)
     for (const binary of [PACKAGE_NAME, 'chrome-sandbox']) {
       const actual = elfArchitecture(readElfHeader(path.join(installRoot, binary)))
@@ -387,7 +441,7 @@ async function main() {
   const { version } = require(path.join(__dirname, '..', 'package.json'))
   const { deb, metadataPath } = await verifyLinuxDeb(releaseDirectory, { version, arch, release })
   const mode = release ? '发布包，自动更新指向正式更新目录' : '本地测试包，自动更新关着'
-  console.log(`Linux 安装包校验通过：${path.basename(deb)}（${arch}，${mode}），文件全归 root、chrome-sandbox 由安装脚本设为 setuid、菜单入口不关沙箱，${path.basename(metadataPath)} 与安装包一致`)
+  console.log(`Linux 安装包校验通过：${path.basename(deb)}（${arch}，${mode}），文件全归 root、chrome-sandbox 由安装脚本设为 setuid、菜单入口不关沙箱，应用图标各尺寸齐全，${path.basename(metadataPath)} 与安装包一致`)
 }
 
 if (require.main === module) {
@@ -402,6 +456,8 @@ module.exports = {
   INSTALL_DIRECTORY,
   assertControlFields,
   assertDesktopEntry,
+  assertIconEntries,
+  assertIconFile,
   assertMimePackage,
   assertPackagedMetadata,
   assertPayloadEntries,
@@ -414,6 +470,7 @@ module.exports = {
   parseControlFields,
   parseDependencies,
   parseDesktopEntry,
+  pngDimensions,
   resolveDebPath,
   verifyLinuxDeb,
 }
