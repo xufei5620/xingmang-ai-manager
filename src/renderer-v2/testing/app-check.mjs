@@ -9814,8 +9814,9 @@ test('tools on the backup route follow a switch to a historical account', async 
   } finally { await page.close() }
 })
 
+// 2026-12-04 起一套包只认一种账号：历史账号的这一行只在历史站那套里出现。
 test('relogin on an expired saved account opens the login dialog on that account source with its remembered email, not its nickname', async () => {
-  const page = await open('crossSite=1&rememberedLegacy=1')
+  const page = await open('crossSite=1&rememberedLegacy=1&apiPackage=1')
   try {
     await page.getByTestId('tool-row-codex').waitFor()
     const switcher = await openAccountSwitcher(page)
@@ -9828,15 +9829,15 @@ test('relogin on an expired saved account opens the login dialog on that account
     await dialog.getByRole('heading', { name: '登录历史账号' }).waitFor()
     // 这一行存的是昵称 fixture-user，历史账号却只认注册邮箱：不预填昵称，带出记住的邮箱（#480 复核 F12）。
     await page.waitForFunction(() => document.querySelector('[data-testid="login-account"]')?.value === 'user@example.test')
-    // 取消后当前账号不变，下一次普通登录也不带着刚才那个账号的来源和名字（不串草稿）。
+    // 取消后当前账号不变，下一次普通登录也不带着刚才那一行的名字（不串草稿）：历史站那套平常登录照样只带出记住的邮箱。
     await page.getByTestId('login-cancel').click()
     await dialog.waitFor({ state: 'hidden' })
     assert.equal(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'loginAccount').length), 0)
     await page.evaluate(() => { window.v2Test.fail = ''; window.v2Test.failMessage = '' })
     await page.getByTestId('account-switch').click()
     await page.getByRole('dialog', { name: '切换账号', exact: true }).getByTestId('account-add').click()
-    await page.getByRole('heading', { name: '登录星芒账号' }).waitFor()
-    assert.equal(await page.getByTestId('login-account').inputValue(), '')
+    await page.getByRole('heading', { name: '登录历史账号' }).waitFor()
+    assert.equal(await page.getByTestId('login-account').inputValue(), 'user@example.test')
     await clean(page)
   } finally { await page.close() }
 })
@@ -12240,13 +12241,14 @@ test('the DNS and proxy rows open the system settings and the wrong fixed line g
 
 // 顶部搜索能搜到设置里的每一行，靠的是每一行都带着注册表里的 id。这里把注册表和
 // 页面对一遍：这台电脑该有的行（含批09 并进来的游戏加速、工具配置备份、版本卡三张卡）一行不少、
-// 次序一样，不该有的（Windows 上 Mac 才有的那行「卸载星芒」、不支持自动更新时的「自动下载更新」）不出现。
+// 次序一样，不该有的（Windows 上 Mac 才有的那行「卸载星芒」、不支持自动更新时的「自动下载更新」、
+// 星芒站那套里历史账号的线路）不出现。
 test('every settings row the search can name is on the settings page, in the registry order', async () => {
   const page = await open()
   try {
     const groups = await page.evaluate(async () => {
       const { settingsGroups, settingsItems } = await import('/src/renderer-v2/registry/business.ts')
-      return settingsGroups.map((group) => ({ label: group.label, ids: settingsItems.filter((item) => item.group === group.value && item.when !== 'mac' && item.when !== 'autoUpdate').map((item) => item.id) }))
+      return settingsGroups.map((group) => ({ label: group.label, ids: settingsItems.filter((item) => item.group === group.value && item.when !== 'mac' && item.when !== 'autoUpdate' && item.when !== 'historyPackage').map((item) => item.id) }))
     })
     await page.getByTestId('nav-settings').click()
     const settings = page.getByTestId('page-settings')
