@@ -21,6 +21,8 @@ export const userTemporaryLeftoverPrefixes: readonly string[] = [
   'xingmang-grok-binary-',
   'xingmang-codex-desktop-',
   'xingmang-claude-desktop-',
+  'xingmang-antigravity-cli-',
+  'xingmang-antigravity-desktop-',
   'xingmang-node-runtime-',
   'xingmang-git-runtime-',
   'xingmang-python-runtime-',
