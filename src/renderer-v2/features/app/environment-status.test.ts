@@ -25,6 +25,11 @@ describe('renderer-v2 status bar environment', () => {
     expect(buildEnvironmentStatus({ warn: 5, fail: 0, error: 0 })).toMatchObject({ tone: 'ok', label: '环境正常', issues: 0 })
   })
 
+  it('follows the check page count when it is known, so a closed proxy shows up as one to handle', () => {
+    expect(buildEnvironmentStatus({ warn: 1, fail: 0, error: 0, problem: 1 })).toMatchObject({ tone: 'warn', label: '1 项需要处理', issues: 1 })
+    expect(buildEnvironmentStatus({ warn: 4, fail: 0, error: 0, problem: 0 })).toMatchObject({ tone: 'ok', label: '环境正常', issues: 0 })
+  })
+
   it('lists every runtime on hover and says which ones are missing', () => {
     const runtimes = { node: installed('v24.0.0'), python: missing, git: installed('2.43.0') }
     expect(environmentRuntimeSummary(runtimes)).toBe('Node.js v24.0.0 · Python 未安装 · Git 2.43.0')

@@ -180,6 +180,28 @@ export async function bypassClosedLoopbackProxies(
   }
 }
 
+/** 开机那张「电脑中的代理设置已失效」提示要的：指向本机、没开的那个端口。只交端口，不交原值（同 describeDroppedProxies）。 */
+export interface ClosedProxyHint {
+  port: number
+}
+
+/**
+ * 本进程环境里有没有指向没开的本机代理的设置（开机提示用，yoyo 12-04 选的「开机提醒」）。只读本进程的环境、
+ * 试连一下本机端口，不起 PowerShell：桌面端从资源管理器（Mac 上是 open）拿到的就是这一份（D33）。
+ * 当前账号的还是整台电脑的这里分不清，交给检查页那一行去说。没有或探测出错都是 null。
+ */
+export async function resolveClosedProxyHint(
+  env: NodeJS.ProcessEnv,
+  probe: LoopbackProbe = probeLoopbackProxy,
+): Promise<ClosedProxyHint | null> {
+  try {
+    const closed = (await inspectProxyVariables(env, probe)).find((finding) => finding.reach === 'closed' && finding.target)
+    return closed?.target ? { port: closed.target.port } : null
+  } catch {
+    return null
+  }
+}
+
 /** 日志只写变量名和本机端口，不写原值：原值里可能带着代理的用户名和密码。 */
 export function describeDroppedProxies(dropped: readonly ProxyVariableFinding[]): Record<string, string> {
   return {

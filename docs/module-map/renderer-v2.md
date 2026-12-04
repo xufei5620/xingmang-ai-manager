@@ -147,7 +147,7 @@
 - `features/app/fallback-messages.ts` — 客服二维码生成失败、支付回跳读不到时给用户的那句话（不再静默吞掉，R-B7）。
 
 检查页零件：
-- `features/app/environment-status.ts` — 状态栏最左那一项与侧栏「检查」角标：开机检查和检查页都往这里报同一份计数，只数「待处理」。
+- `features/app/environment-status.ts` — 状态栏最左那一项与侧栏「检查」角标：开机检查和检查页都往这里报同一份计数，数检查页「需要处理」那一组（`diagnostic-group.ts` 的 `diagnosticsCountsOf`，2026-12-04 起；以前只数「待处理」）。
 - `features/app/diagnostic-group.ts` / `features/app/diagnostic-details.ts` — 检查页 v4 三组（需要处理 / 可选 / 正常）的归类，和「详情」表只挑看得懂的几项译成中文（站点地址、状态码、内部代号一律不上屏）。
 - `features/app/diagnostic-fix.ts` / `features/app/diagnostic-folder.ts` / `features/app/stale-proxy.ts` / `features/app/certificate-trust.ts` — 检查页一行能不能「点这里就好」（主进程放了 fix 才给）、「打开文件夹」只传名字（路径主进程自己算）、清掉指向没开的本机代理的旧设置、安全证书那一项的代号。
 - `features/app/runtime-log-filter.ts` — 反馈页运行日志：把 source / event（含 IPC 通道名）换成用户认得的分区，只看本次启动、筛选与格式化。

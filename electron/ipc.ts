@@ -54,7 +54,7 @@ import type { RuntimeLogStore } from './runtime-log'
 import type { ExternalShellLauncher } from './system-shell'
 import type { SensitiveClipboard } from './sensitive-clipboard'
 import type { NetworkSettingsKind, ProxyBypassOutcome } from './proxy-bypass'
-import type { StaleProxyClearResult } from './stale-proxy-environment'
+import type { ClosedProxyHint, StaleProxyClearResult } from './stale-proxy-environment'
 import type { DiagnosticFixKind, DiagnosticFixResult } from './diagnostic-fixes'
 import type { InvoicePortalWindowController } from './invoice-portal-window'
 import type { PaymentWindowController } from './payment-window'
@@ -159,6 +159,8 @@ export interface IpcRegistrationOptions {
     exportLatest(): string
     /** 检查页「清掉这条旧设置」；缺省 = stale-proxy-environment.ts 的真实现。 */
     clearStaleProxy?(): Promise<StaleProxyClearResult>
+    /** 开机那张失效代理提示；缺省 = stale-proxy-environment.ts 的真实现（读本进程环境）。 */
+    closedProxyHint?(): Promise<ClosedProxyHint | null>
     /** 检查页「停用此设置」「删除这些设置」；缺省 = 不支持，点了报一句中文（旧行为无此按钮）。 */
     fix?(kind: DiagnosticFixKind): Promise<DiagnosticFixResult>
     /** 反馈报告「最近一次自检」那段有没有结果；缺省 = 不知道，预览报告时不提醒先去检查。 */

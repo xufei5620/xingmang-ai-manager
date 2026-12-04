@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { diagnosticGroup, diagnosticStateLabel, groupDiagnostics } from './diagnostic-group'
+import { diagnosticGroup, diagnosticStateLabel, diagnosticsCountsOf, groupDiagnostics } from './diagnostic-group'
 
 describe('diagnosticGroup', () => {
   it('puts passing items in the 正常 group whatever they are', () => {
@@ -98,5 +98,17 @@ describe('diagnosticStateLabel', () => {
     expect(diagnosticStateLabel('warn')).toBe('需留意')
     expect(diagnosticStateLabel('fail')).toBe('待处理')
     expect(diagnosticStateLabel('error')).toBe('待处理')
+  })
+})
+
+describe('diagnosticsCountsOf', () => {
+  it('hands on the check page count of items to handle along with the three states', () => {
+    const items = [
+      { code: 'XINGMANG_NETWORK', state: 'pass' },
+      { code: 'PROXY_ENVIRONMENT', state: 'warn', details: { fix: 'clear-user-proxy', port: 7890 } },
+      { code: 'RUNTIME_PYTHON', state: 'warn', details: { installed: false } },
+      { code: 'CLI_CODEX', state: 'fail' },
+    ]
+    expect(diagnosticsCountsOf({ counts: { warn: 2, fail: 1, error: 0 }, items })).toEqual({ warn: 2, fail: 1, error: 0, problem: 2 })
   })
 })

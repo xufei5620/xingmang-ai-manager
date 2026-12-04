@@ -13,6 +13,7 @@ import {
   parseLoopbackProxyTarget,
   parseProxyScopesOutput,
   probeLoopbackProxy,
+  resolveClosedProxyHint,
   windowsProxyClearPowerShellTimeoutMs,
   windowsProxyPowerShellTimeoutMs,
   withoutClosedProxyVariables,
@@ -143,6 +144,24 @@ describe('bypassClosedLoopbackProxies', () => {
   it('keeps nothing but the closed variables out', () => {
     const env = { HTTPS_PROXY: 'a', ALL_PROXY: 'b' }
     expect(withoutClosedProxyVariables(env, [])).toBe(env)
+  })
+})
+
+describe('resolveClosedProxyHint', () => {
+  it('names the port of a setting that points at a closed local proxy, and nothing else of it', async () => {
+    const env = { HTTPS_PROXY: 'http://user:secret@127.0.0.1:7890', ALL_PROXY: 'http://proxy.corp.example:8080' }
+    expect(await resolveClosedProxyHint(env, probeFor([]).probe)).toEqual({ port: 7890 })
+  })
+
+  it('says nothing for an open local proxy, a remote one or no setting at all', async () => {
+    expect(await resolveClosedProxyHint({ HTTPS_PROXY: 'http://127.0.0.1:7890' }, probeFor([7890]).probe)).toBeNull()
+    expect(await resolveClosedProxyHint({ HTTPS_PROXY: 'http://proxy.corp.example:8080' }, probeFor([]).probe)).toBeNull()
+    expect(await resolveClosedProxyHint({ NO_PROXY: 'localhost', PATH: 'x' }, probeFor([]).probe)).toBeNull()
+  })
+
+  it('treats a probe that throws as closed, like the tool launch does', async () => {
+    const probe = async () => { throw new Error('probe failed') }
+    expect(await resolveClosedProxyHint({ HTTP_PROXY: '127.0.0.1:1080' }, probe)).toEqual({ port: 1080 })
   })
 })
 

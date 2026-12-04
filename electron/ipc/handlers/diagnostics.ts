@@ -9,7 +9,7 @@ import { isExternalToolId } from '../../external-client-contract'
 import { ensureSafeDataDirectory, writeAtomicSafeUtf8File } from '../../safe-local-data'
 import type { DiagnosticFolderTarget } from '../../diagnostics'
 import { isCappedKeyUsedUp, withKeyQuotaExhausted, type ConnectionCheckResult } from '../../connection-check'
-import { clearStaleUserProxyVariables } from '../../stale-proxy-environment'
+import { clearStaleUserProxyVariables, resolveClosedProxyHint } from '../../stale-proxy-environment'
 import { parseDiagnosticsRunOptions } from '../parsers/system'
 import type { IpcHandlerContext } from './context'
 
@@ -73,6 +73,10 @@ export function registerDiagnosticsHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('diagnostics:clear-stale-proxy', () => {
     const clear = options.diagnosticsService.clearStaleProxy ?? (() => clearStaleUserProxyVariables())
     return clear()
+  })
+  registerTrustedHandler('diagnostics:closed-proxy-hint', () => {
+    const resolve = options.diagnosticsService.closedProxyHint ?? (() => resolveClosedProxyHint(process.env))
+    return resolve()
   })
   // 下面两个认名字的函数跟整套检查在一起，开机不加载（见 bootstrap/diagnostics.ts），点到时才取。
   registerTrustedHandler('diagnostics:open-folder', async (_event, rawTarget: unknown) => {

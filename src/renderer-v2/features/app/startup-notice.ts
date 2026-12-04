@@ -12,12 +12,12 @@ import { firstProblemAnchor } from './row-focus'
  * （CI 的原生冒烟正是这样被挡住的）。用户自己点「检查更新」「运行检查」时
  * 走的是各页面自己的失败提示，不经过这里，照常报错。
  */
-export type StartupCheckId = 'update' | 'diagnostics' | 'appearance' | 'vault-recovered' | 'updated' | 'settings-save' | 'display-compat' | 'display-relaunch' | 'crash-reporting' | 'usage-stats' | 'unexpected-exit' | 'template-filled' | 'claude-desktop-repaired' | 'route-restart' | 'codex-payload'
+export type StartupCheckId = 'update' | 'diagnostics' | 'appearance' | 'vault-recovered' | 'updated' | 'settings-save' | 'display-compat' | 'display-relaunch' | 'crash-reporting' | 'usage-stats' | 'unexpected-exit' | 'template-filled' | 'claude-desktop-repaired' | 'route-restart' | 'codex-payload' | 'closed-proxy'
 /**
  * `vault-recovered`、`updated`、`settings-save`、两条显示方式的提示与错误报告告知不是应用
  * 跑出来的检查，是一次性要告诉用户的事，没有「失败」这一面。
  */
-export type StartupCheckFailureId = Exclude<StartupCheckId, 'vault-recovered' | 'updated' | 'settings-save' | 'display-compat' | 'display-relaunch' | 'crash-reporting' | 'usage-stats' | 'unexpected-exit' | 'template-filled' | 'claude-desktop-repaired' | 'route-restart' | 'codex-payload'>
+export type StartupCheckFailureId = Exclude<StartupCheckId, 'vault-recovered' | 'updated' | 'settings-save' | 'display-compat' | 'display-relaunch' | 'crash-reporting' | 'usage-stats' | 'unexpected-exit' | 'template-filled' | 'claude-desktop-repaired' | 'route-restart' | 'codex-payload' | 'closed-proxy'>
 
 /**
  * 有的提示要把人带到某一页，有的要直接把登录弹出来（账号页在未登录时才等价于登录），
@@ -74,28 +74,43 @@ export interface StartupDiagnosticsCounts {
   warn: number
   fail: number
   error: number
+  /**
+   * 检查页「需要处理」那一组有几项（diagnostic-group.ts 的 diagnosticsCountsOf 照 groupDiagnostics 数）。
+   * 缺省 = 只数「待处理」（fail + error），旧行为。
+   */
+  problem?: number
 }
 
 function countOf(value: number): number {
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0
 }
 
-/** 检查页「待处理」的项数；状态栏最左那项和开机那条提示都按这个数。 */
+/**
+ * 检查页「需要处理」的项数；状态栏最左那项、侧栏角标和开机那条提示都按这个数，跟检查页页头那句一致。
+ * 以前只数「待处理」（fail / error）：检查页把失效的代理这类「需留意」列在「需要处理」里、页头写着
+ * 「1 项需要处理」，状态栏却写「环境正常」、开机也不提（12-04 yoyo 真机）。
+ */
 export function diagnosticsIssueCount(counts: StartupDiagnosticsCounts): number {
+  if (counts.problem !== undefined) return countOf(counts.problem)
   return countOf(counts.fail) + countOf(counts.error)
 }
 
+/** 有问题、却不算「需要处理」的那几项（检查页「可选」那一组）。 */
+function optionalCount(counts: StartupDiagnosticsCounts): number {
+  if (counts.problem === undefined) return countOf(counts.warn)
+  return Math.max(0, countOf(counts.warn) + countOf(counts.fail) + countOf(counts.error) - countOf(counts.problem))
+}
+
 /**
- * 只有「待处理」（fail / error）才值得在开机时说一句。「需留意」（warn）里多半是
- * 用不到的东西没装：另外几家 CLI、Codex 桌面端、Python、Git。把它们数进去，只用
- * 一家工具的客户每次开机都会看到「N 项需要处理」，点进去发现没事，久了就不看了，
- * 真有待处理的时候反而被当成噪音。所以只有 warn 时不说话（检查页照旧标黄），
- * 和待处理一起出现时只在正文里轻带一句。
+ * 只有检查页「需要处理」的才值得在开机时说一句。用不到的东西没装（另外几家 CLI、Codex 桌面端、
+ * Python、Git）也报「需留意」，检查页把它们归在「可选」：把它们数进去，只用一家工具的客户每次
+ * 开机都会看到「N 项需要处理」，点进去发现没事，久了就不看了，真有要处理的时候反而被当成噪音。
+ * 所以只有「可选」的时候不说话，和要处理的一起出现时只在正文里轻带一句。
  */
 export function startupDiagnosticsIssues(counts: StartupDiagnosticsCounts): StartupNotice | null {
   const issues = diagnosticsIssueCount(counts)
   if (issues < 1) return null
-  const warnings = countOf(counts.warn)
+  const warnings = optionalCount(counts)
   return {
     id: 'diagnostics',
     failure: false,
@@ -106,6 +121,26 @@ export function startupDiagnosticsIssues(counts: StartupDiagnosticsCounts): Star
       : '不影响使用，建议前往「检查」页查看。',
     // 检查页把有问题的排在最前；从这里点进去再翻到第一项问题，免得落在上次看到的位置。
     action: { label: '立即查看', page: 'health', section: firstProblemAnchor },
+  }
+}
+
+/** 检查页「电脑中的代理设置」那一行的编号：提示上的「立即查看」翻到它。 */
+export const closedProxyDiagnosticCode = 'PROXY_ENVIRONMENT'
+
+/**
+ * 电脑中设置了指向本机的代理、那个代理却没开（yoyo 12-04 选的「开机提醒」，字是他认过的）。从星芒打开的命令行工具
+ * 会自动绕开，Codex 桌面端绕不开、连不上，所以只在装着桌面端时由开机那一步交过来（useStartupChecks）。
+ * 开机环境检查开着时它的那张提示已经数了这一项，不再另出这张。等新手引导、首页导览关了再出。
+ */
+export function closedProxyNotice(port: number): StartupNotice {
+  return {
+    id: 'closed-proxy',
+    failure: false,
+    tone: 'warn',
+    title: '电脑中的代理设置已失效',
+    body: `电脑中设置了一个代理（本机 ${port} 端口），但该代理当前未运行。Codex 桌面端等桌面软件将无法连接，建议清除这条旧设置。`,
+    action: { label: '立即查看', page: 'health', section: closedProxyDiagnosticCode },
+    waitsForOnboarding: true,
   }
 }
 
