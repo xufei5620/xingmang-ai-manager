@@ -6845,7 +6845,7 @@ test('a proxy setting that points at a closed local proxy gets a corner notice t
     await stubHealthReport(page, [
       { code: 'XINGMANG_NETWORK', title: '星芒服务连接', state: 'pass', summary: '连接正常' },
       { code: 'RUNTIME_PYTHON', title: 'Python', state: 'warn', summary: '还没装 Python', details: { installed: false } },
-      { code: 'PROXY_ENVIRONMENT', title: '电脑中的代理设置', state: 'warn', summary: '电脑中设置了一个代理（本机 7890 端口），但该代理当前未运行。', details: { fix: 'clear-user-proxy', port: 7890 } },
+      { code: 'PROXY_ENVIRONMENT', title: '电脑中的代理设置', state: 'warn', summary: '电脑中设置了一个代理（本机 7890 端口），但该代理当前未运行。', details: { fix: 'clear-user-proxy' } },
     ])
     await notice.getByRole('button', { name: '立即查看', exact: true }).click()
     await page.getByTestId('page-health').waitFor()
