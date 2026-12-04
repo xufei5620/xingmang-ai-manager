@@ -36,6 +36,11 @@ export const trustedCacheLeftoverPrefixes: readonly string[] = [
   'grok-binary-',
   'codex-desktop-',
   'claude-desktop-',
+  // Mac 上装 Antigravity 命令行时下载、核签名用的（antigravity-cli-installer.ts）；0.2.25 在 Windows 上也建在这里。
+  'antigravity-cli-',
+  // 只有 0.2.25 的 Windows 桌面端安装器建过。之后 Windows 上两个都改到用户临时目录（上面那张表），
+  // 留着清掉老版本落下的。
+  'antigravity-desktop-',
   'node-runtime-',
   'git-runtime-',
   'python-runtime-',

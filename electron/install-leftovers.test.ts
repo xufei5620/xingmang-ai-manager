@@ -58,6 +58,10 @@ describe('install leftover names', () => {
     // antigravity-desktop-windows.ts）。
     expect(isInstallLeftoverName('xingmang-antigravity-cli-Ab12Cd', userTemporaryLeftoverPrefixes)).toBe(true)
     expect(isInstallLeftoverName('xingmang-antigravity-desktop-Ab12Cd', userTemporaryLeftoverPrefixes)).toBe(true)
+    // Mac 上装 Antigravity 命令行时在受信缓存里建的，以及 0.2.25 Windows 上两个安装器落在那里的。
+    expect(isInstallLeftoverName('antigravity-cli-Ab12Cd', trustedCacheLeftoverPrefixes)).toBe(true)
+    expect(isInstallLeftoverName('antigravity-desktop-Ab12Cd', trustedCacheLeftoverPrefixes)).toBe(true)
+    expect(isInstallLeftoverName('antigravity-Ab12Cd', trustedCacheLeftoverPrefixes)).toBe(false)
   })
 })
 

@@ -24,14 +24,18 @@ const externalClientInstallPrefix = 'external-client:install:'
  *
  * Git 和 WorkBuddy、Claude Desktop、OpenCode 三个客户端同样算安装类：Windows 上装完
  * Claude Code 会接着装 Git，进度条还在走，客户最容易这时退出；三个客户端交给 winget 或
- * 官方安装程序去装，那一步被打断还可能留下装了一半的程序，不止白下。防睡
- * （install-keep-awake.ts）认的也是这几类，两边要一起改，不然就成了「电脑不睡了，退出却不拦」。
+ * 官方安装程序去装，那一步被打断还可能留下装了一半的程序，不止白下。Antigravity 命令行和
+ * 桌面端也是先下几十到几百兆再装（antigravity-service.ts 的 antigravityInstallQueueKey），
+ * 名字和首页那两张卡一样。防睡（install-keep-awake.ts）认的也是这几类，两边要一起改，
+ * 不然就成了「电脑不睡了，退出却不拦」。
  */
 function describeInstallTask(key: string): string | null {
   if (key === 'runtime:node') return '正在安装 Node.js 运行环境'
   if (key === 'runtime:python') return '正在安装 Python 运行环境'
   if (key === 'runtime:git') return '正在安装 Git'
   if (key === 'desktop:codex:install') return '正在安装 Codex 桌面端'
+  if (key === 'antigravity:install:cli') return '正在安装 Antigravity 命令行'
+  if (key === 'antigravity:install:desktop') return '正在安装 Antigravity'
   if (key.startsWith(externalClientInstallPrefix)) {
     const tool = key.slice(externalClientInstallPrefix.length)
     return isExternalToolId(tool) ? `正在安装 ${externalClientNames[tool]}` : null
