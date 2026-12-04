@@ -12,7 +12,8 @@ COS 的主要用途是下载星芒 AI 管理工具。Codex 桌面端和 Claude �
 
 | 文件来源 | 触发方式 | 下载索引 |
 | --- | --- | --- |
-| 星芒 AI 管理工具 | `publish-release` 正式发布完成后，显式执行 COS 同步 | `xingmang/latest.json` |
+| 星芒 AI 管理工具（星芒站那套，教程站 docs-new 读） | `publish-release` 正式发布完成后，显式执行 COS 同步 | `xingmang/latest.json` |
+| 星芒 AI 管理工具（历史站那套，0.2.27 起，教程站 docs-sub 读） | 同一次 `publish-release` 里和上面同时跑的 `cos-sync-api` 作业 | `xingmang/api/latest.json` |
 | 官方 ChatGPT 桌面备用离线包 | 每 6 小时检查一次；也可手动运行 `sync-chatgpt-official-cos` | `chatgpt/latest.json` |
 | 官方 Claude 桌面备用离线包 | 每 6 小时检查一次；也可手动运行 `sync-claude-official-cos` | `xingmang/offline/claude/latest.json` |
 | Codex 官方插件目录（只给星芒客户端用） | 每 6 小时检查一次；也可手动运行 `sync-codex-plugins-cos` | `xingmang/offline/codex-plugins/latest.json` |
@@ -25,6 +26,8 @@ COS 的主要用途是下载星芒 AI 管理工具。Codex 桌面端和 Claude �
 星芒用 `GITHUB_TOKEN` 创建 GitHub Release，不能依赖这个事件再触发一个 `release: published` 工作流，所以同步写在 `publish-release` 里，是排在 publish 后面的单独作业 `cos-sync`：publish 作业（`release` 环境批准、`update-feed` 串行）成功后才开始；它挂 `cos-sync` 环境，不多一次批准；和手动导入 `sync-published-manager-cos` 共用 `cos-manager-publish` 并发组，因为两边都会写 `xingmang/latest.json`。2026-10-04 以前同步接在 publish 作业末尾，为什么拆出来见下文「网络不稳时」。
 
 星芒同步本次完整发布产物，包括安装包、Mac 更新 ZIP、blockmap 和 `latest*.yml`。按平台清单校验版本、文件名、大小与 SHA-512，再上传到 `xingmang/releases/<星芒版本>/`。单平台发布时，索引保留其它平台已经发布的下载；同版本补发另一平台会合并条目。同版本同文件名而内容不同的文件不能覆盖。
+
+**历史站那套（0.2.27 起）。** 每版出星芒站、历史站两套包（`docs/RELEASING.md`「两个站，两套包」），两套安装文件同名，所以历史站那套传进另一个目录 `xingmang/api/releases/<星芒版本>/`、写另一份清单 `xingmang/api/latest.json`，规矩和星芒站那份一样（含 `history`），只是不收 Linux（历史站那套不出 Linux）。由 `publish-release` 里单独的 `cos-sync-api` 作业传，和 `cos-sync` 同时跑、各自单独重跑，同一个脚本加 `--site api`；并发组是它自己的 `cos-manager-publish-api`。两份清单互不收对方目录里的文件：教程站 docs-new 只给星芒站那套、docs-sub 只给历史站那套（yoyo 2026-12-04 定两站完全隔离）。手动导入 `sync-published-manager-cos` 从 GitHub 发布页导，发布页上只有星芒站那套，所以它只补星芒站那份；历史站那份传失败了就到那次发布的运行页面单独重跑 `cos-sync-api`。COS 授权本来就是 `xingmang/*`，不用改权限。
 
 `xingmang/latest.json` 另有一个可选的 `history` 字段，记最近 3 个旧版本的安装包（不含 zip、blockmap 和 `latest*.yml`），教程下载页在当前版本被撤回时从这里挑上一版（见「本次范围」）。每次同步新版本时，被替换下来的安装包原样挪进去，不重算也不重传；`history` 里的版本都比当前版本低，和 `files` 一样校验地址、大小和 SHA-256。
 

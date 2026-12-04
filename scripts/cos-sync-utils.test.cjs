@@ -520,16 +520,18 @@ test('reports unknown write state without blindly retrying or logging injected c
   assert.equal(mock.calls.filter(call => call.method === 'PUT').length, 1)
 })
 
-test('publishes each of the ten fixed latest pointers with complete public readback', async () => {
+test('publishes each of the eleven fixed latest pointers with complete public readback', async () => {
   const mock = memoryCos()
   const store = createCosStore(config, mock)
-  for (const key of ['xingmang/latest.json', 'chatgpt/latest.json', 'xingmang/offline/claude/latest.json', 'xingmang/offline/codex-plugins/latest.json', 'xingmang/offline/grok/latest.json', 'xingmang/offline/opencode/latest.json', 'xingmang/offline/antigravity-cli/windows.json', 'xingmang/offline/antigravity-cli/macos.json', 'xingmang/offline/antigravity-desktop/windows.json', 'xingmang/offline/antigravity-desktop/macos.json']) {
+  for (const key of ['xingmang/latest.json', 'xingmang/api/latest.json', 'chatgpt/latest.json', 'xingmang/offline/claude/latest.json', 'xingmang/offline/codex-plugins/latest.json', 'xingmang/offline/grok/latest.json', 'xingmang/offline/opencode/latest.json', 'xingmang/offline/antigravity-cli/windows.json', 'xingmang/offline/antigravity-cli/macos.json', 'xingmang/offline/antigravity-desktop/windows.json', 'xingmang/offline/antigravity-desktop/macos.json']) {
     const manifest = { version: '1', key }
     await store.publishJson(key, manifest, { overwrite: true })
     assert.deepEqual(await store.readJson(key), manifest)
   }
-  assert.equal(mock.calls.filter(call => call.method === 'PUT').length, 10)
+  assert.equal(mock.calls.filter(call => call.method === 'PUT').length, 11)
   await assert.rejects(store.publishJson('claude/latest.json', {}, { overwrite: true }), /固定/)
+  await assert.rejects(store.publishJson('xingmang/api/releases/0.2.27/latest.json', {}, { overwrite: true }), /固定/)
+  await assert.rejects(store.publishJson('xingmang/xm/latest.json', {}, { overwrite: true }), /固定/)
   await assert.rejects(store.publishJson('xingmang/offline/other/latest.json', {}, { overwrite: true }), /固定/)
   await assert.rejects(store.publishJson('xingmang/offline/codex-plugins/v1/latest.json', {}, { overwrite: true }), /固定/)
   await assert.rejects(store.publishJson('xingmang/offline/grok/windows-x64/latest.json', {}, { overwrite: true }), /固定/)
@@ -541,7 +543,7 @@ test('publishes each of the ten fixed latest pointers with complete public readb
   await assert.rejects(store.publishJson(`xingmang/offline/antigravity-desktop/macos-arm64/sha256-${'a'.repeat(64)}/Antigravity-darwin-arm64.zip`, {}, { overwrite: true }), /固定/)
   await assert.rejects(store.publishJson('claude/v1/latest.json', {}, { overwrite: true }), /固定/)
   await assert.rejects(store.publishJson('other/latest.json', {}, { overwrite: true }), /固定/)
-  assert.equal(mock.calls.filter(call => call.method === 'PUT').length, 10)
+  assert.equal(mock.calls.filter(call => call.method === 'PUT').length, 11)
 })
 
 // Each sync script's own tests inject a fake store that never reaches validatePublicationOptions,
@@ -555,7 +557,7 @@ const POINTER_KEYS_BY_SYNC_SCRIPT = {
   'sync-claude-official-cos.cjs': exports => [exports.LATEST_KEY],
   'sync-codex-plugins-cos.cjs': exports => [exports.LATEST_KEY],
   'sync-grok-cos.cjs': exports => [exports.LATEST_KEY],
-  'sync-manager-release-cos.cjs': exports => [exports.LATEST_KEY],
+  'sync-manager-release-cos.cjs': exports => [exports.LATEST_KEY, exports.API_LATEST_KEY],
   'sync-opencode-cos.cjs': exports => [exports.LATEST_KEY],
 }
 

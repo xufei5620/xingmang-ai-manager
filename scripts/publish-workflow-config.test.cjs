@@ -171,14 +171,58 @@ test('COS synchronization runs as its own job after an approved publish and keep
     XINGMANG_COS_MULTIPART_CONCURRENCY: "${{ vars.XINGMANG_COS_MULTIPART_CONCURRENCY || '8' }}",
     XINGMANG_COS_ACCELERATE: "${{ vars.XINGMANG_COS_ACCELERATE || 'false' }}",
   })
+  const historyJob = workflow.jobs['cos-sync-api']
+  const historyIndex = stepIndex(historyJob, /Synchronize the history site set to Tencent COS/)
   const readers = allJobs.flatMap((job) => job.steps)
     .filter((step) => /secrets\.COS_SECRET_(?:ID|KEY)/.test(YAML.stringify(step)))
-  assert.deepEqual(readers, [cosJob.steps[index]])
-  for (const job of [cosJob, publishJob]) {
+  assert.deepEqual(readers, [cosJob.steps[index], historyJob.steps[historyIndex]])
+  for (const job of [cosJob, historyJob, publishJob]) {
     assert.equal(job.env.COS_SECRET_ID, undefined)
     assert.equal(job.env.COS_SECRET_KEY, undefined)
   }
   assert.equal(workflow.on.release, undefined)
+})
+
+test('the history site set reaches COS in its own job, directory and index, exactly as publish shipped it', () => {
+  // 0.2.27 起每版出两套包、安装文件同名：历史站那套传进 xingmang/api/、写 xingmang/api/latest.json，
+  // 教程站 docs-sub 读那一份。跟 cos-sync 同时跑，一套慢了、断了不拖另一套，也各自单独重跑。
+  const cosJob = workflow.jobs['cos-sync']
+  const historyJob = workflow.jobs['cos-sync-api']
+  assert.deepEqual(historyJob.needs, cosJob.needs)
+  const runs = (publish, builds, vars = { XINGMANG_COS_SYNC_ENABLED: 'true' }) => evaluateCondition(historyJob.if, {
+    needs: { publish, ...builds },
+    vars,
+  })
+  const both = { 'windows-build': 'success', 'macos-build': 'success', 'linux-build': 'skipped' }
+  assert.equal(runs('success', both), true)
+  assert.equal(runs('success', { ...both, 'macos-build': 'skipped' }), true)
+  assert.equal(runs('success', { ...both, 'windows-build': 'skipped' }), true)
+  // 历史站那套没有 Linux：只发 Linux 时没有东西可传。
+  assert.equal(runs('success', { 'windows-build': 'skipped', 'macos-build': 'skipped', 'linux-build': 'success' }), false)
+  for (const result of ['failure', 'skipped', 'cancelled']) assert.equal(runs(result, both), false, result)
+  for (const vars of [{}, { XINGMANG_COS_SYNC_ENABLED: 'false' }]) assert.equal(runs('success', both, vars), false, JSON.stringify(vars))
+  assert.equal(historyJob.environment, 'cos-sync')
+  assert.equal(historyJob.permissions, undefined)
+  assert.doesNotMatch(YAML.stringify(historyJob), /aws s3|R2_|XINGMANG_MAC_SIGNING|CSC_NAME|gh release|XINGMANG_PUBLISH_LINUX/)
+  // 自己一个并发组：手动导入只写星芒站那份清单，跟它没有要排队的东西。
+  assert.deepEqual(historyJob.concurrency, { group: 'cos-manager-publish-api', 'cancel-in-progress': false })
+  assert.notEqual(historyJob.concurrency.group, cosJob.concurrency.group)
+  assert.equal(historyJob['timeout-minutes'], cosJob['timeout-minutes'])
+  assert.equal(historyJob.env.PACKAGE_VERSION, cosJob.env.PACKAGE_VERSION)
+  // 下的就是 publish 传、逐字节复核过的那两份历史站产物，不多不少。
+  const downloads = (job) => job.steps.filter((step) => /actions\/download-artifact@/.test(String(step.uses || '')))
+  const publishHistory = downloads(publishJob).filter((step) => step.with.path === 'release-artifacts-api')
+  assert.equal(publishHistory.length, 2)
+  assert.deepEqual(downloads(historyJob), publishHistory)
+  const index = stepIndex(historyJob, /Synchronize the history site set to Tencent COS/)
+  assert.ok(index > Math.max(...downloads(historyJob).map((step) => historyJob.steps.indexOf(step))))
+  assert.equal(historyJob.steps[index].if, undefined)
+  assert.equal(historyJob.steps[index].run,
+    'node scripts/sync-manager-release-cos.cjs --directory release-artifacts-api --version "$PACKAGE_VERSION" --site api')
+  const cosIndex = stepIndex(cosJob, /Synchronize the successful release to Tencent COS/)
+  assert.deepEqual(historyJob.steps[index].env, cosJob.steps[cosIndex].env)
+  // 星芒站那份照旧不带 --site：同一个脚本缺省就是星芒站，docs-new 读的那份清单一点不变。
+  assert.doesNotMatch(cosJob.steps[cosIndex].run, /--site/)
 })
 
 test('provenance is attested for exactly what an approved publish shipped, by a job that installs nothing', () => {
