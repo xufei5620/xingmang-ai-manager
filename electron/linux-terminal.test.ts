@@ -269,6 +269,7 @@ describe('Linux terminal launcher script', () => {
     expect(() => buildLinuxTerminalScript(scriptPlan({ executable: 'claude' }))).toThrow(TypeError)
     expect(() => buildLinuxTerminalScript(scriptPlan({ workspace: 'project' }))).toThrow(TypeError)
     expect(() => buildLinuxTerminalScript(scriptPlan({ env: { PATH: '/usr/bin' } }))).toThrow(TypeError)
+    expect(() => buildLinuxTerminalScript(scriptPlan({ messages: { success: ['ok\u001b[2J'], failure: [] } }))).toThrow(TypeError)
   })
 
   describe.runIf(process.platform === 'linux')('run by the real /bin/sh', () => {
@@ -352,6 +353,46 @@ describe('Linux terminal launcher script', () => {
       }), launcherPath, { PATH: '/usr/bin:/bin' })
       for (const line of cliExitHintLines.unexpected) expect(stdout).toContain(line)
       expect(stdout).not.toContain(cliExitHintLines.normal[0])
+    })
+
+    it('prints the plan\'s own lines instead of the tool hints when it brings them', () => {
+      const directory = temporaryDirectory('xingmang-linux-script-messages-')
+      const messages = { before: ['开头第一行', "带 '引号' 和 $HOME"], success: ['成功了'], failure: ['没成功'] }
+      for (const [exitCode, expected, absent] of [[0, '成功了', '没成功'], [5, '没成功', '成功了']] as const) {
+        const { executable } = fakeCli(directory, exitCode)
+        const launcherPath = path.join(directory, 'launch.sh')
+        const stdout = run(buildLinuxTerminalScript({
+          executable,
+          argv: [],
+          workspace: '/',
+          launcherPath,
+          title: '星芒AI管理工具 · 安装新版本',
+          env: { HOME: directory, PATH: '/usr/bin:/bin' },
+          messages,
+        }), launcherPath, { PATH: '/usr/bin:/bin' })
+        expect(stdout.indexOf('开头第一行')).toBeLessThan(stdout.indexOf(expected))
+        expect(stdout).toContain("带 '引号' 和 $HOME")
+        expect(stdout).not.toContain(absent)
+        expect(stdout).not.toContain(cliExitHintLines.normal[0])
+        expect(stdout).not.toContain(cliExitHintLines.unexpected[0])
+        expect(stdout).toContain(cliCloseWindowPrompt)
+      }
+    })
+
+    it('stays valid sh when a branch has nothing to print', () => {
+      const directory = temporaryDirectory('xingmang-linux-script-empty-')
+      const { executable } = fakeCli(directory, 0)
+      const launcherPath = path.join(directory, 'launch.sh')
+      const stdout = run(buildLinuxTerminalScript({
+        executable,
+        argv: [],
+        workspace: '/',
+        launcherPath,
+        title: 'x',
+        env: { HOME: directory, PATH: '/usr/bin:/bin' },
+        messages: { success: [], failure: [] },
+      }), launcherPath, { PATH: '/usr/bin:/bin' })
+      expect(stdout).toContain(cliCloseWindowPrompt)
     })
 
     it('explains an unreachable folder in Chinese and does not start the tool', () => {
