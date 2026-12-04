@@ -906,6 +906,7 @@ const { buildClearProviderOverridesScript } = compiled('diagnostic-fixes')
 const {
   antigravityEnvironmentClearVariable,
   antigravityEnvironmentValueVariable,
+  buildAnnounceWindowsAntigravityEnvironmentScript,
   buildClearWindowsAntigravityEnvironmentScript,
   buildReadWindowsAntigravityEnvironmentScript,
   buildWriteWindowsAntigravityEnvironmentScript,
@@ -1017,6 +1018,8 @@ checks.push(['the user environment scripts leave the same registry values behind
     ['write the same Antigravity settings again', null, buildWriteWindowsAntigravityEnvironmentScript(), antigravityValues('gemini-3.8-flash,gemini-4-argon-high'), watchedAntigravity],
     ['change the Antigravity menu', null, buildWriteWindowsAntigravityEnvironmentScript(), antigravityValues('gemini-3.8-flash'), watchedAntigravity],
     ['read the Antigravity settings', null, buildReadWindowsAntigravityEnvironmentScript(), {}, []],
+    // Sent again when the write's own notice ran out of time: changes nothing, leaves no value behind.
+    ['announce the Antigravity settings', null, buildAnnounceWindowsAntigravityEnvironmentScript(), {}, watchedAntigravity],
     // Going back to the official account: the four go, the user's own header stays.
     ['clear the Antigravity settings', null, buildClearWindowsAntigravityEnvironmentScript(), antigravityExpected('gemini-3.8-flash'), watchedAntigravity],
     ['clear the Antigravity settings again', null, buildClearWindowsAntigravityEnvironmentScript(), antigravityExpected('gemini-3.8-flash'), watchedAntigravity],
@@ -1088,6 +1091,9 @@ checks.push(['the user environment scripts leave the same registry values behind
   assert.deepEqual(byLabel.get('write the same Antigravity settings again').answer, ['unchanged'])
   assert.deepEqual(byLabel.get('change the Antigravity menu'), {
     label: 'change the Antigravity menu', answer: ['written'], state: written('gemini-3.8-flash'),
+  })
+  assert.deepEqual(byLabel.get('announce the Antigravity settings'), {
+    label: 'announce the Antigravity settings', answer: ['announced'], state: written('gemini-3.8-flash'),
   })
   assert.deepEqual(byLabel.get('read the Antigravity settings').answer, {
     AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc',
