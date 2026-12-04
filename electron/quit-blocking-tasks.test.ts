@@ -25,7 +25,7 @@ import {
 import type { UpdateSnapshot } from './updater'
 
 function snapshot(activeKey: string | null, pendingKeys: string[] = []) {
-  return { activeKey, pendingKeys }
+  return { activeKeys: activeKey ? [activeKey] : [], pendingKeys }
 }
 
 describe('interruptible install tasks', () => {
@@ -36,6 +36,12 @@ describe('interruptible install tasks', () => {
   it('names the CLI whose installation is running', () => {
     expect(resolveInterruptibleInstallTask(snapshot('cli:install:claude'))).toEqual({
       key: 'cli:install:claude', description: '正在安装 Claude Code', count: 1,
+    })
+  })
+
+  it('finds an install running next to a launch, now that unrelated tasks run side by side', () => {
+    expect(resolveInterruptibleInstallTask({ activeKeys: ['cli:launch:claude:new:/work', 'desktop:codex:install'], pendingKeys: ['external-client:install:opencode'] })).toEqual({
+      key: 'desktop:codex:install', description: '正在安装 Codex 桌面端', count: 2,
     })
   })
 

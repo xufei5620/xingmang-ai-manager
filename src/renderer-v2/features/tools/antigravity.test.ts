@@ -40,6 +40,11 @@ describe('renderer-v2 Antigravity cards', () => {
     expect(antigravityProgressLabel({ phase: 'configuring' })).toBe('正在写入当前账号的连接设置…')
   })
 
+  it('says it is queued behind another install, then goes back to the first-step wording once its turn comes', () => {
+    expect(antigravityProgressLabel({ phase: 'queued' })).toBe('排队中，前一项安装完成后自动开始')
+    expect(antigravityProgressLabel({ phase: 'preparing' })).toBe('正在确认安装版本…')
+  })
+
   it('says the program is installed even when the settings could not be written, and why', () => {
     expect(antigravityInstallNotice('cli', {})).toEqual({ text: 'Antigravity 命令行已安装，并已关联当前账号', tone: 'ok' })
     expect(antigravityInstallNotice('desktop', { configureError: '服务暂时不可用，请稍后重试' }))

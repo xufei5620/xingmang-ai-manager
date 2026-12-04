@@ -48,7 +48,7 @@ function describeInstallTask(key: string): string | null {
 export function resolveInterruptibleInstallTask(
   snapshot: InstallationQueueSnapshot,
 ): InterruptibleInstallTask | null {
-  const keys = snapshot.activeKey ? [snapshot.activeKey, ...snapshot.pendingKeys] : [...snapshot.pendingKeys]
+  const keys = [...snapshot.activeKeys, ...snapshot.pendingKeys]
   let first: InterruptibleInstallTask | null = null
   let count = 0
   for (const key of keys) {

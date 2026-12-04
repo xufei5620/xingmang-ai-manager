@@ -20,6 +20,7 @@ import {
 } from './antigravity-cli-installer'
 import { verifyDarwinAntigravityCli, type AntigravityCliDarwinProcess } from './antigravity-cli-macos'
 import { resolveAntigravityCliPlatform } from './antigravity-cli-release'
+import type { InstallationQueueEntryOptions } from './installation-queue'
 import {
   buildAntigravityDesktopDebugArguments,
   pickAntigravityDebugPort,
@@ -85,7 +86,8 @@ export interface AntigravitySourceSwitchResult {
 
 export interface AntigravityProgress {
   target: AntigravityTarget
-  phase: 'downloading' | 'verifying' | 'installing' | 'configuring'
+  /** queued：排在别的安装后面；preparing：排过队、刚轮到，还没开始下载。 */
+  phase: 'queued' | 'preparing' | 'downloading' | 'verifying' | 'installing' | 'configuring'
   percent: number | null
 }
 
@@ -159,8 +161,11 @@ export interface AntigravityServiceDependencies {
   env: NodeJS.ProcessEnv
   userHome: string
   executionMode: WindowsCliExecutionMode
-  /** 安装队列（I11）：同 key 复用同一次，双击不会装两遍；signal 中止时还在排队的直接出队。 */
-  enqueue<T>(key: string, task: () => Promise<T>, options?: { signal?: AbortSignal }): Promise<T>
+  /**
+   * 安装队列（I11）：同 key 复用同一次，双击不会装两遍；signal 中止时还在排队的直接出队；
+   * 没能马上开始时通过 waitNotice 告诉卡片在排队。
+   */
+  enqueue<T>(key: string, task: () => Promise<T>, options?: InstallationQueueEntryOptions): Promise<T>
   /** 写设置排成一队：安装后写的那次和打开前写的那次不会同时改同一份文件。 */
   serializeSettingsWrite<T>(operation: () => Promise<T>): Promise<T>
   /** 当前账号站点、此刻这条线路上 Gemini 那一项的地址；每次写设置时读一次，整次只用这一个。 */
@@ -749,7 +754,14 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   ): Promise<AntigravityInstallResult> {
     if (target !== 'cli' && target !== 'desktop') throw new Error('未知的 Antigravity 安装项')
     assertSupported()
-    await deps.enqueue(antigravityInstallQueueKey(target), () => target === 'cli' ? installCliNow(onProgress) : installDesktopNow(onProgress))
+    // 桌面端要跑谷歌的安装程序，同一时刻只能有一个系统安装程序在跑：排在别的安装后面时卡片写「排队中」，
+    // 轮到了先换回点下去时那句。
+    await deps.enqueue(antigravityInstallQueueKey(target), () => target === 'cli' ? installCliNow(onProgress) : installDesktopNow(onProgress), {
+      waitNotice: {
+        waiting: () => onProgress?.({ target, phase: 'queued', percent: null }),
+        started: () => onProgress?.({ target, phase: 'preparing', percent: null }),
+      },
+    })
     // 选了官方账号：装好就完，不签密钥、不写设置，打开后客户用自己的 Google 账号登录。
     if (officialSelected()) return { status: await inspect() }
     onProgress?.({ target, phase: 'configuring', percent: null })

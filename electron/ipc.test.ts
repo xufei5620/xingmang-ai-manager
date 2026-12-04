@@ -141,7 +141,7 @@ function serviceStub(): SystemService {
     cachedExternalClients: vi.fn(async () => []),
     getLastExternalClients: vi.fn(() => null),
     checkExternalClientConnection: vi.fn() as never,
-    inspectInstallationQueue: vi.fn(() => ({ activeKey: null, pendingKeys: [] })),
+    inspectInstallationQueue: vi.fn(() => ({ activeKeys: [], pendingKeys: [] })),
     onInstallationQueueChange: vi.fn(() => () => undefined),
     enqueueCodexRemoteLaunch: vi.fn() as never,
     cleanupInstallLeftovers: vi.fn(async () => ({ removed: 0, freedBytes: 0, failed: 0 })),

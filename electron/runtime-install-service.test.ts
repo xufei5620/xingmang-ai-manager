@@ -6,6 +6,8 @@ import { AppSettingsStore } from './app-settings'
 import { linuxNodeRuntimeVersion } from './linux-node-runtime'
 import { darwinNodeRuntimeVersion } from './macos-node-runtime'
 import { managedNodeRuntimeBinDirectory } from './managed-cli-paths'
+import type { GitRuntimeInstallProgress } from './git-runtime-install'
+import { installationQueueWaitingMessage } from './installation-queue-copy'
 import type { NodeRuntimeInstallResult } from './node-runtime'
 import {
   createRuntimeInstallService,
@@ -96,6 +98,60 @@ describe('runtime install service', () => {
     await expect(service.inspectWindowsProcessor()).resolves.toBeNull()
     await expect(service.inspectWindowsProcessor()).resolves.toBeNull()
     expect(inspectWindowsProcessor).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('runtime installs waiting in the queue', () => {
+  // yoyo 2026-12-04「排队字改」：排在别的安装后面时卡片写「排队中」，轮到了换回点下去时那句。
+  function heldInstall(context: ServiceContext) {
+    let release!: () => void
+    const held = context.installationQueue.enqueue('cli:install:claude', () => new Promise<void>((resolve) => { release = resolve }))
+    return { held, release: () => release() }
+  }
+
+  it('says Node.js is queued behind a command-line tool install, then that it is preparing once its turn comes', async () => {
+    const { context, service } = createService()
+    const sent: Array<[string, unknown]> = []
+    const watching: RendererMessageTarget = { isDestroyed: () => false, send: (channel, payload) => { sent.push([channel, payload]) } }
+    const ahead = heldInstall(context)
+
+    const install = service.installNodeRuntime(watching)
+    expect(sent).toEqual([['runtime:node-install-progress', { phase: 'checking', source: null, message: installationQueueWaitingMessage, percent: null }]])
+    // 轮到时让它当场停下：这里只看那两句，不真装。
+    context.nodeRuntimeInstall.running = true
+    ahead.release()
+    await ahead.held
+    await expect(install).rejects.toThrow('Node.js 正在安装中')
+    expect(sent[1]).toEqual(['runtime:node-install-progress', { phase: 'checking', source: null, message: '正在准备运行环境', percent: null }])
+  })
+
+  it('writes the queued sentence on the Claude Code card too when Git installs alongside it', async () => {
+    const { context, service } = createService({}, { inspectGit: async () => ({ ...absent, installed: true, version: '2.47.0' }) })
+    const sent: Array<[string, unknown]> = []
+    const watching: RendererMessageTarget = { isDestroyed: () => false, send: (channel, payload) => { sent.push([channel, payload]) } }
+    const forwarded: GitRuntimeInstallProgress[] = []
+    const ahead = heldInstall(context)
+
+    const install = service.installGitRuntime(watching, (progress) => { forwarded.push(progress) })
+    expect(forwarded.map((progress) => progress.message)).toEqual([installationQueueWaitingMessage])
+    ahead.release()
+    await ahead.held
+    await expect(install).resolves.toMatchObject({ installed: true, action: 'unchanged' })
+    expect(forwarded.map((progress) => progress.message)).toEqual([installationQueueWaitingMessage, '正在准备安装 Git'])
+    expect(sent.map(([channel, payload]) => [channel, (payload as GitRuntimeInstallProgress).message])).toEqual([
+      ['runtime:git-install-progress', installationQueueWaitingMessage],
+      ['runtime:git-install-progress', '正在准备安装 Git'],
+      ['runtime:git-install-progress', 'Git 已安装，无需重复安装'],
+    ])
+  })
+
+  it('says nothing about a queue when nothing is ahead', async () => {
+    const { context, service } = createService()
+    const sent: unknown[] = []
+    context.nodeRuntimeInstall.running = true
+
+    await expect(service.installNodeRuntime({ isDestroyed: () => false, send: (_channel, payload) => { sent.push(payload) } })).rejects.toThrow('Node.js 正在安装中')
+    expect(sent).toEqual([])
   })
 })
 

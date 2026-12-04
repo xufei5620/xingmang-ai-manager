@@ -44,22 +44,39 @@ export function resumeSessionNotice(result: CliLaunchResult | void | undefined, 
 // 「正在等待 另一个工具 安装完成」。
 const notWaitedOn = ['launch:', 'switch:', 'repair-hooks:', 'repair-config:']
 
+// 首页「运行环境」那张卡上的三样：命令行工具跑在它们上面。
+const runtimeJobKeys = new Set(['node', 'python', 'git'])
+
 /**
- * 安装、卸载、打开工具在主进程排同一个队（AGENTS.md I11），前面那一项没做完，
- * 「打开」只能干等，装一个工具最长要十几分钟。工具行以前只写「正在打开工具」，
- * 用户以为卡死了（全面检测 Q15）。这里挑出排在前面、还在跑的那一项，说清在等谁。
- * 前面没人时说 idle（桌面客户端那几家见 clientLaunchWaitLabel）。
+ * 命令行工具（含 Antigravity 命令行）的「打开」在主进程里等的（electron/installation-queue.ts 的
+ * resolveInstallationQueueClaims）：它自己正在装、卸的那一次，和正在准备的 Node.js、Python、Git。
+ * 别的工具在装不挡它（yoyo 2026-12-04：Codex 桌面端在下载时别的工具都打不开）。
+ */
+export function cliLaunchWaitsOn(tool: string): (key: string) => boolean {
+  return (key) => key === tool || runtimeJobKeys.has(key)
+}
+
+/** Codex 桌面端、Antigravity 桌面端、三个桌面客户端的「打开」只等这一家自己正在装的那一次。 */
+export function desktopLaunchWaitsOn(tool: string): (key: string) => boolean {
+  return (key) => key === tool
+}
+
+/**
+ * 「打开」前面还有别的任务没做完时，只能等它做完，装一个工具最长要十几分钟。工具行以前只写
+ * 「正在打开工具」，用户以为卡死了（全面检测 Q15）。这里挑出真挡着它（waitsOn）、还在跑的那一项，
+ * 说清在等谁；前面没人挡时说 idle（桌面客户端那几家见 clientLaunchWaitLabel）。
  */
 export function launchWaitLabel(
   jobs: Record<string, { label: string }>,
   nameOf: (key: string) => string | undefined,
+  waitsOn: (key: string) => boolean,
   idle = '正在打开工具',
 ): string {
-  const ahead = Object.entries(jobs).find(([key]) => !notWaitedOn.some((prefix) => key.startsWith(prefix)))
+  const ahead = Object.entries(jobs).find(([key]) => waitsOn(key) && !notWaitedOn.some((prefix) => key.startsWith(prefix)))
   if (!ahead) return idle
   const [key, job] = ahead
   // Git 不在工具表里，和 Node.js、Python 一样摆在首页「运行环境」那张卡上。
-  if (key === 'node' || key === 'python' || key === 'git') return '正在等待运行环境准备完成，完成后将立即打开'
+  if (runtimeJobKeys.has(key)) return '正在等待运行环境准备完成，完成后将立即打开'
   const action = /卸载/.test(job.label) ? '卸载' : '安装'
   return `正在等待 ${nameOf(key) ?? '另一个工具'} ${action}完成，完成后将立即打开`
 }
@@ -74,8 +91,7 @@ export function clientLaunchWaitLabel(
   client: string,
   nameOf: (key: string) => string | undefined,
 ): string {
-  const own = jobs[client]
-  return launchWaitLabel(own ? { [client]: own } : {}, nameOf, '正在打开客户端')
+  return launchWaitLabel(jobs, nameOf, desktopLaunchWaitsOn(client), '正在打开客户端')
 }
 
 /**

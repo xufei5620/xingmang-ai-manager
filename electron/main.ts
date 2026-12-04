@@ -3276,7 +3276,7 @@ if (!hasSingleInstanceLock) {
       return await confirmWindowsRestartWork({
         queueBusy: () => {
           const queue = systemService.inspectInstallationQueue()
-          return queue.activeKey !== null || queue.pendingKeys.length > 0
+          return queue.activeKeys.length > 0 || queue.pendingKeys.length > 0
         },
         unfinishedWork: unfinishedRestartWork,
         confirmWork: async (prompt) => mainWindow.isDestroyed() || await confirmUnfinishedRestartWork(prompt),
@@ -3599,7 +3599,7 @@ if (!hasSingleInstanceLock) {
       mainBlocker: () => {
         if (lifecycle.isQuitting) return 'quitting'
         const queue = systemService.inspectInstallationQueue()
-        if (queue.activeKey !== null || queue.pendingKeys.length > 0) return 'installing'
+        if (queue.activeKeys.length > 0 || queue.pendingKeys.length > 0) return 'installing'
         if (paymentWindow.isOpen()) return 'payment'
         if (remoteFeatures.isOff('tray-release')) return 'feature-off'
         return null
@@ -3729,7 +3729,7 @@ if (!hasSingleInstanceLock) {
         executablePath: process.execPath,
         installationBusy: () => {
           const queue = systemService.inspectInstallationQueue()
-          return queue.activeKey !== null || queue.pendingKeys.length > 0
+          return queue.activeKeys.length > 0 || queue.pendingKeys.length > 0
         },
         backupCliConfigs,
         removeCliHooks: () => removeCliHooksRememberingRestore(managerDataDirectory, rootedOptions.system.providerRoots, report),
