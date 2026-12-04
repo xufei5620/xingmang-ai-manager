@@ -2182,6 +2182,71 @@ describe('registerIpcHandlers', () => {
       expect(electronMocks.showOpenDialog).not.toHaveBeenCalled()
     })
 
+    it('attaches the sender window to transfer dialogs and aborts works export if site, user, or session revision changes while picking', async () => {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-transfer-isolation-'))
+      try {
+        let activeSite: 'solov' | 'solov-api' = 'solov'
+        let activeUserId: number | null = 7
+        let revision = 1
+        let busy = false
+        const accountService = accountServiceStub()
+        vi.mocked(accountService.getSessionState).mockImplementation(() => (
+          activeUserId === null
+            ? { authenticated: false, account: null }
+            : { authenticated: true, account: { userId: activeUserId, username: 'alice', group: null, role: null, quota: null, usedQuota: null } }
+        ))
+        accountService.getActiveSiteId = vi.fn(() => activeSite)
+        accountService.getSessionRevision = vi.fn(() => revision)
+
+        const solovTransfer = worksTransferStub()
+        const apiTransfer = worksTransferStub()
+        const accountWork = createAccountWorkGate({
+          assertReady: () => { if (busy) throw new Error('账号正在切换中') },
+          revision: () => revision,
+        })
+        const parentWindow = { id: 99 }
+        const { dispose } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, {}, {
+          downloadsDirectory: () => directory,
+          worksTransfer: apiTransfer,
+          worksTransferForSite: (siteId) => siteId === 'solov' ? solovTransfer : apiTransfer,
+          accountWork,
+        })
+        const exportData = electronMocks.handlers.get('data-transfer:export')!
+
+        // Switching sites while the folder dialog is open (even with the same numeric userId) must never export another site's works.
+        electronMocks.browserWindowFromWebContents.mockReturnValueOnce(parentWindow)
+        electronMocks.showOpenDialog.mockImplementationOnce(async () => {
+          activeSite = 'solov-api'
+          return { canceled: false, filePaths: [directory] }
+        })
+        await expect(exportData(trustedEvent(), { conversations: [], includeWorks: true })).rejects.toThrow('账号会话已变更，请重新导出')
+        expect(electronMocks.showOpenDialog.mock.calls.at(-1)?.[0]).toBe(parentWindow)
+        expect(solovTransfer.exportTo).not.toHaveBeenCalled()
+        expect(apiTransfer.exportTo).not.toHaveBeenCalled()
+
+        // Same-account re-login (session revision bump) or logout during the dialog is also refused.
+        activeSite = 'solov'
+        electronMocks.showOpenDialog.mockImplementationOnce(async () => {
+          revision += 1
+          return { canceled: false, filePaths: [directory] }
+        })
+        await expect(exportData(trustedEvent(), { conversations: [], includeWorks: true })).rejects.toThrow('账号会话已变更，请重新导出')
+        expect(solovTransfer.exportTo).not.toHaveBeenCalled()
+
+        // Account switching already in flight refuses before opening the folder dialog.
+        busy = true
+        await expect(exportData(trustedEvent(), { conversations: [], includeWorks: true })).rejects.toThrow('账号正在切换中')
+        busy = false
+
+        // When the session is unchanged, the concrete site-bound worksTransfer instance is used (not the dynamic proxy).
+        electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [directory] })
+        await expect(exportData(trustedEvent(), { conversations: [], includeWorks: true })).resolves.toMatchObject({ works: { count: 128 } })
+        expect(solovTransfer.exportTo).toHaveBeenCalledOnce()
+        expect(apiTransfer.exportTo).not.toHaveBeenCalled()
+        dispose()
+      } finally { fs.rmSync(directory, { recursive: true, force: true }) }
+    })
+
     it('imports the works beside the chosen file only with the token of that import, once', async () => {
       const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-transfer-works-ipc-'))
       try {

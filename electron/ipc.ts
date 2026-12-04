@@ -352,6 +352,8 @@ export interface IpcRegistrationOptions {
   audioAssets?: Pick<AiAudioAssetStore, 'storeLocalFile' | 'readOwned'>
   // 「迁移到新电脑」带上当前账号作品库里的作品（「搬作品改」）：量多大、导出、导入都在它里面，路径不出主进程。
   worksTransfer?: AccountWorksTransfer
+  /** 按站点直接取对应的作品导出实例，避免跨站切换期间动态 Proxy 错导另一站的作品库。 */
+  worksTransferForSite?: (siteId: 'solov' | 'solov-api') => AccountWorksTransfer
   transformSystemSnapshot?: (snapshot: SystemSnapshot) => SystemSnapshot
   // Bundled 星芒AI skill: login copies the template into user skill roots and
   // writes the image-group key into config.json. Optional so existing IPC
