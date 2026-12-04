@@ -412,6 +412,37 @@ describe('createAntigravityService install', () => {
     expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.failed')
   })
 
+  it('counts settings the script wrote before it was stopped as written, and announces them again in the background', async () => {
+    // 12-04 yoyo 真机：装好以后通知窗口拖过时限，弹了一整屏命令，卡片上却已是「当前账号」。
+    const stopped = new Error('无法确认 Antigravity 的连接设置是否已写入，请重试', { cause: new Error('Command failed: powershell.exe') })
+    const announceWindowsEnvironment = vi.fn(async () => undefined)
+    const h = harness({
+      files: [windowsDesktop],
+      stored: writtenEnvironment,
+      overrides: {
+        announceWindowsEnvironment,
+        writeWindowsEnvironment: async (environment, options) => {
+          options?.unannounced?.(stopped)
+          return 'written'
+        },
+      },
+    })
+    const result = await h.service.install('desktop', resolveKey)
+    expect(result).toEqual({ status: { supported: true, cliInstalled: false, desktopInstalled: true, configured: true } })
+    await vi.waitFor(() => expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.announced'))
+    expect(announceWindowsEnvironment).toHaveBeenCalledOnce()
+    expect(h.logs).toContainEqual(expect.objectContaining({ level: 'warn', event: 'antigravity.settings.unannounced', detail: { error: stopped } }))
+  })
+
+  it('logs the whole failure, cause included, when the settings were not written', async () => {
+    const cause = Object.assign(new Error('Command failed: powershell.exe'), { killed: true })
+    const failure = new Error('无法确认 Antigravity 的连接设置是否已写入，请重试', { cause })
+    const h = harness({ files: [windowsDesktop], overrides: { writeWindowsEnvironment: async () => { throw failure } } })
+    const result = await h.service.install('desktop', resolveKey)
+    expect(result.configureError).toBe('无法确认 Antigravity 的连接设置是否已写入，请重试')
+    expect(h.logs).toContainEqual(expect.objectContaining({ event: 'antigravity.settings.failed', detail: { target: 'desktop', error: failure } }))
+  })
+
   it('does not write settings when the install itself fails', async () => {
     const installCli = vi.fn(async () => { throw new Error('下载失败') })
     const key = vi.fn(resolveKey)
@@ -549,6 +580,68 @@ describe('createAntigravityService openDesktop on Windows', () => {
       await expect(h.service.openDesktop(resolveKey), change).resolves.toEqual({ opened: false, closeFirst: true })
       expect(h.launches, change).toEqual([])
     }
+  })
+
+  it('waits for an announcement still going out before handing the app to Explorer', async () => {
+    let finish: () => void = () => undefined
+    const announceWindowsEnvironment = vi.fn(() => new Promise<void>((resolve) => { finish = resolve }))
+    const h = harness({
+      files: [windowsDesktop],
+      overrides: {
+        announceWindowsEnvironment,
+        writeWindowsEnvironment: async (environment, options) => {
+          h.writes.push(environment)
+          options?.unannounced?.(new Error('stopped'))
+          return 'written'
+        },
+      },
+    })
+    const opening = h.service.openDesktop(resolveKey)
+    await vi.waitFor(() => expect(announceWindowsEnvironment).toHaveBeenCalledOnce())
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(h.launches).toEqual([])
+    finish()
+    await expect(opening).resolves.toEqual({ opened: true })
+    expect(h.launches).toHaveLength(1)
+  })
+
+  it('still opens once a second try at the announcement fails too, and only logs it', async () => {
+    const h = harness({
+      files: [windowsDesktop],
+      overrides: {
+        announceWindowsEnvironment: async () => { throw new Error('stopped again') },
+        writeWindowsEnvironment: async (_environment, options) => {
+          options?.unannounced?.(new Error('stopped'))
+          return 'written'
+        },
+      },
+    })
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(h.logs.map((entry) => entry.event)).toEqual(expect.arrayContaining(['antigravity.settings.unannounced', 'antigravity.settings.announce-failed']))
+  })
+
+  it('asks to close an app started before a late announcement went out, even when the settings stopped changing', async () => {
+    let now = 1_000
+    let finish: () => void = () => undefined
+    const h = harness({
+      files: [windowsDesktop],
+      // 写完、补发的通知还没发完时从开始菜单打开的那一份：资源管理器还没换上新设置。
+      runningWindows: [windowsProcess(windowsDesktop, 1_500)],
+      overrides: {
+        now: () => now,
+        announceWindowsEnvironment: () => new Promise<void>((resolve) => { finish = resolve }),
+        writeWindowsEnvironment: async (_environment, options) => {
+          options?.unannounced?.(new Error('stopped'))
+          return 'written'
+        },
+      },
+    })
+    await h.service.configure(resolveKey)
+    now = 2_000
+    finish()
+    h.deps.writeWindowsEnvironment = async () => 'unchanged'
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
+    expect(h.launches).toEqual([])
   })
 
   it('does not open when the key cannot be resolved', async () => {

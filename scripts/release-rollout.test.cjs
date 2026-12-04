@@ -196,7 +196,7 @@ test('the command line writes the new rollout and keeps every other switch as it
   assert.deepEqual(Object.keys(first.next).sort(), ['rollout', 'updatedAt'])
 })
 
-// 0.2.26 起两个站各算一份：说的话和作业摘要里带上是哪个站，内容照旧。
+// 0.2.27 起两个站各算一份：说的话和作业摘要里带上是哪个站，内容照旧。
 test('the command line labels which site the rollout is for', () => {
   const history = runPlan({ site: 'api' })
   assert.equal(history.status, 0, history.output)

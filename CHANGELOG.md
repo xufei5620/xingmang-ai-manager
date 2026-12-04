@@ -12,6 +12,12 @@
 > **0.2.9 及更早的版本在 [`docs/archive/CHANGELOG-0.1-0.2.9.md`](docs/archive/CHANGELOG-0.1-0.2.9.md)**：
 > 2026-10-27 挪出去的，这份文件当时超过 1MB，GitHub 网页上打开很慢。
 
+## 0.2.26 - 2026-12-04
+
+- `electron/antigravity-cli-installer.ts`、`electron/antigravity-desktop-windows.ts`：没传 `createTemporaryDirectory` 时，Windows 上的默认暂存目录改为当前用户临时目录里的 `mkdtemp`（`xingmang-antigravity-cli-` / `xingmang-antigravity-desktop-`）。原来无条件走 `createTrustedTemporaryDirectory`，要在 ProgramData 里建受保护目录并先确认管理员，而这两个安装器在 Windows 上又只许普通权限（same-user）运行，两条要求互斥，0.2.25 起 Windows 客户点安装百分之百报「当前进程没有管理员权限，无法创建受保护的安装目录」。macOS 的命令行安装照旧走受信缓存（0700、核属主）。下载后核哈希、核谷歌签名、运行前再核一次哈希都不变。
+- `electron/install-leftovers.ts`：两个新前缀加进用户临时目录的残留清理名单，安装中途被关掉留下的安装包会被清掉。
+- 接手 #2263 里修安装失败的那一半；同一个 PR 里的退出拦截、防睡眠另开处理。
+
 ## 0.2.25 - 2026-11-26
 
 - `xingmang-asset://video/…` 的开放式 Range（`bytes=N-`）照旧回到文件结尾，去掉 #1631 加的每次最多回 8 MB

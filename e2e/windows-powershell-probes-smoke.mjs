@@ -902,10 +902,11 @@ try { Get-ItemProperty -LiteralPath 'Registry::${key}' | Out-Null; 'read' } catc
 
 const { buildEnsureUserPathScript, buildRemoveUserPathScript } = compiled('windows-cli-shell-access')
 const { buildClearUserProxyScript } = compiled('stale-proxy-environment')
-const { buildClearProviderOverridesScript } = compiled('diagnostic-fixes')
+const { buildClearProviderOverridesScript, buildFindProviderOverridesScript } = compiled('diagnostic-fixes')
 const {
   antigravityEnvironmentClearVariable,
   antigravityEnvironmentValueVariable,
+  buildAnnounceWindowsAntigravityEnvironmentScript,
   buildClearWindowsAntigravityEnvironmentScript,
   buildReadWindowsAntigravityEnvironmentScript,
   buildWriteWindowsAntigravityEnvironmentScript,
@@ -1007,6 +1008,10 @@ checks.push(['the user environment scripts leave the same registry values behind
       await setUserEnvironmentValue('OPENAI_BASE_URL', 'REG_EXPAND_SZ', 'http://%XINGMANG_SMOKE_HOST%:9')
       await setUserEnvironmentValue('CODEX_HOME', 'REG_DWORD', '1')
     }, buildClearProviderOverridesScript(), { XINGMANG_CLEAR_OVERRIDES: 'ANTHROPIC_BASE_URL;OPENAI_BASE_URL;CODEX_HOME;NOT_AN_OVERRIDE' }, watchedOverrides],
+    // What the clean-up looks at again after it fails: names only, and the same
+    // values count as set (a string kind; CODEX_HOME's DWORD does not).
+    ['find the provider overrides', () => setUserEnvironmentValue('ANTHROPIC_BASE_URL', 'REG_EXPAND_SZ', 'http://%XINGMANG_SMOKE_HOST%:9'),
+      buildFindProviderOverridesScript(), { XINGMANG_FIND_OVERRIDES: 'ANTHROPIC_BASE_URL;OPENAI_BASE_URL;CODEX_HOME;NOT_AN_OVERRIDE' }, watchedOverrides],
     ['write the Antigravity settings', async () => {
       await setUserEnvironmentValue('AGY_LLM_GATEWAY_URL', 'REG_EXPAND_SZ', 'https://%XINGMANG_SMOKE_HOST%')
       await setUserEnvironmentValue('AGY_LLM_GATEWAY_API_KEY', 'REG_DWORD', '1')
@@ -1017,6 +1022,8 @@ checks.push(['the user environment scripts leave the same registry values behind
     ['write the same Antigravity settings again', null, buildWriteWindowsAntigravityEnvironmentScript(), antigravityValues('gemini-3.8-flash,gemini-4-argon-high'), watchedAntigravity],
     ['change the Antigravity menu', null, buildWriteWindowsAntigravityEnvironmentScript(), antigravityValues('gemini-3.8-flash'), watchedAntigravity],
     ['read the Antigravity settings', null, buildReadWindowsAntigravityEnvironmentScript(), {}, []],
+    // Sent again when the write's own notice ran out of time: changes nothing, leaves no value behind.
+    ['announce the Antigravity settings', null, buildAnnounceWindowsAntigravityEnvironmentScript(), {}, watchedAntigravity],
     // Going back to the official account: the four go, the user's own header stays.
     ['clear the Antigravity settings', null, buildClearWindowsAntigravityEnvironmentScript(), antigravityExpected('gemini-3.8-flash'), watchedAntigravity],
     ['clear the Antigravity settings again', null, buildClearWindowsAntigravityEnvironmentScript(), antigravityExpected('gemini-3.8-flash'), watchedAntigravity],
@@ -1089,6 +1096,9 @@ checks.push(['the user environment scripts leave the same registry values behind
   assert.deepEqual(byLabel.get('change the Antigravity menu'), {
     label: 'change the Antigravity menu', answer: ['written'], state: written('gemini-3.8-flash'),
   })
+  assert.deepEqual(byLabel.get('announce the Antigravity settings'), {
+    label: 'announce the Antigravity settings', answer: ['announced'], state: written('gemini-3.8-flash'),
+  })
   assert.deepEqual(byLabel.get('read the Antigravity settings').answer, {
     AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc',
     AGY_LLM_GATEWAY_API_KEY: 'sk-smoke0123456789',
@@ -1113,6 +1123,11 @@ checks.push(['the user environment scripts leave the same registry values behind
     label: 'clear the provider overrides',
     answer: ['cleared:ANTHROPIC_BASE_URL;OPENAI_BASE_URL', 'machine:'],
     state: { ANTHROPIC_BASE_URL: null, OPENAI_BASE_URL: null, CODEX_HOME: { kind: 'REG_DWORD', value: '1' } },
+  })
+  assert.deepEqual(byLabel.get('find the provider overrides'), {
+    label: 'find the provider overrides',
+    answer: ['user:ANTHROPIC_BASE_URL', 'machine:'],
+    state: { ANTHROPIC_BASE_URL: { kind: 'REG_EXPAND_SZ', value: 'http://%XINGMANG_SMOKE_HOST%:9' }, OPENAI_BASE_URL: null, CODEX_HOME: { kind: 'REG_DWORD', value: '1' } },
   })
 }])
 

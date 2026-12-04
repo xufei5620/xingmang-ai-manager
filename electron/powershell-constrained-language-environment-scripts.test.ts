@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildAnnounceWindowsAntigravityEnvironmentScript,
   buildClearWindowsAntigravityEnvironmentScript,
   buildReadWindowsAntigravityEnvironmentScript,
   buildWriteWindowsAntigravityEnvironmentScript,
 } from './antigravity-windows-environment'
-import { buildClearProviderOverridesScript } from './diagnostic-fixes'
+import { buildClearProviderOverridesScript, buildFindProviderOverridesScript } from './diagnostic-fixes'
 import {
   buildPowerShellConstrainedLanguageBranch,
   buildPowerShellEnvironmentBroadcastStatements,
@@ -27,9 +28,11 @@ const scripts: Array<[string, string]> = [
   ['proxy settings reader', buildReadProxyScopesScript()],
   ['user proxy clean-up', buildClearUserProxyScript()],
   ['provider override clean-up', buildClearProviderOverridesScript()],
+  ['provider override reader', buildFindProviderOverridesScript()],
   ['Antigravity settings writer', buildWriteWindowsAntigravityEnvironmentScript()],
   ['Antigravity settings reader', buildReadWindowsAntigravityEnvironmentScript()],
   ['Antigravity settings clean-up', buildClearWindowsAntigravityEnvironmentScript()],
+  ['Antigravity settings announcement', buildAnnounceWindowsAntigravityEnvironmentScript()],
 ]
 const writingScripts = scripts.filter(([name]) => !name.endsWith(' reader'))
 

@@ -381,7 +381,7 @@ test('the health workflow only reads, at noon Beijing time or on demand, with th
   const release = job.steps.find((step) => step.id === 'release')
   assert.equal(release.env.GH_TOKEN, '${{ github.token }}')
   assert.equal(release.if, "${{ steps.live.outputs.version != '' }}")
-  // 0.2.26 起两个站各一份状态文件：按站各体检一次，一个站红了另一个照跑。
+  // 0.2.27 起两个站各一份状态文件：按站各体检一次，一个站红了另一个照跑。
   assert.deepEqual(job.strategy, { 'fail-fast': false, matrix: { site: ['xm', 'api'] } })
   const feed = job.steps.find((step) => step.id === 'feed')
   assert.equal(feed.env.SITE, '${{ matrix.site }}')

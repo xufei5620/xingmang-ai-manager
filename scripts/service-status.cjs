@@ -882,7 +882,7 @@ function escapeWorkflowCommand(text) {
  * 批的人在同一个页面上看到「批了以后线上是什么样」和提示，再决定批不批。
  */
 function buildApprovalSummary(lines, warnings, siteLabel = null) {
-  // 0.2.26 起两个站各一份状态文件，按站各算一遍（--site），摘要里分开写。
+  // 0.2.27 起两个站各一份状态文件，按站各算一遍（--site），摘要里分开写。
   const heading = siteLabel === null ? '### 批准以后，线上的状态文件会是这样' : `### 批准以后，${siteLabel}那套包的状态文件会是这样`
   const parts = [heading, '']
   for (const line of lines) parts.push(`- ${line}`)
@@ -912,7 +912,7 @@ const SITE_LABELS = Object.freeze({ xm: '星芒站', api: '历史站' })
 function main(argv) {
   const { site, ...options } = parseArguments(argv)
   if (!options.current || !options.output) throw new StatusInputError('用法：service-status.cjs --current <file> --output <file> [--maintenance on|off|keep] [--message …] [--until …] [--bad-versions …] [--rollout …] [--minimum-version …] [--published-versions …] [--published-dates …] [--tool-route-rewrite keep|targeted|merge] [--account-groups …] [--cli-models …] [--known-issue …] [--known-issue-scope …] [--payment-methods-off …] [--features-off …] [--summary <file>] [--site xm|api]')
-  // 0.2.26 起两个站各一份状态文件（yoyo 2026-12-03 选「两包」），工作流按站各跑一遍；--site 只是让说的话、
+  // 0.2.27 起两个站各一份状态文件（yoyo 2026-12-03 选「两包」），工作流按站各跑一遍；--site 只是让说的话、
   // 提示和摘要带上是哪个站，算法一样。不带 --site 时和分站以前一字不差。
   if (site !== undefined && !Object.hasOwn(SITE_LABELS, site)) throw new StatusInputError(`不认识的站：${site}（只认 xm 或 api）`)
   const label = site === undefined ? null : SITE_LABELS[site]
