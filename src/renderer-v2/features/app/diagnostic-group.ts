@@ -12,6 +12,8 @@
  * 以前在「需要处理」里看到「Codex CLI 连接设置」「Grok CLI 连接设置」两行，状态栏却是「环境正常」。
  * Codex 那份配置 Codex 桌面端也读，桌面端装着时照旧要处理。
  */
+import type { StartupDiagnosticsCounts } from './startup-notice'
+
 export type DiagnosticGroup = 'problem' | 'optional' | 'ok'
 
 export const diagnosticGroupOrder: readonly DiagnosticGroup[] = ['problem', 'optional', 'ok']
@@ -56,6 +58,19 @@ export function groupDiagnostics<T extends GroupedDiagnostic>(items: readonly T[
   const missing = missingItemCodes(items)
   for (const item of items) groups[diagnosticGroup(item, missing)].push(item)
   return groups
+}
+
+/**
+ * 交给状态栏、侧栏角标和开机提示的那份数：三档照主进程数的，外加检查页「需要处理」那一组有几项，
+ * 几处跟检查页页头写的同一个数。
+ */
+export function diagnosticsCountsOf(report: { counts: { warn: number; fail: number; error: number }; items: readonly GroupedDiagnostic[] }): StartupDiagnosticsCounts {
+  return {
+    warn: report.counts.warn,
+    fail: report.counts.fail,
+    error: report.counts.error,
+    problem: groupDiagnostics(report.items).problem.length,
+  }
 }
 
 /** 行首状态图标的无障碍名称：照用原来那三个小标的字。 */

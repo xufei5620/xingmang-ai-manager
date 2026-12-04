@@ -353,6 +353,7 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'diagnostics:check-external-connection': { label: '客户端连接自检', log: 'normal', account: 'none' },
   'account:get-key-options': { log: 'quiet-success', account: 'scoped' },
   'diagnostics:clear-stale-proxy': { label: '清掉旧的代理设置', log: 'normal', account: 'none' },
+  'diagnostics:closed-proxy-hint': { label: '开机查看失效的代理设置', log: 'quiet-success', account: 'none' },
   'diagnostics:open-folder': { label: '检查页打开文件夹', log: 'normal', account: 'none' },
   'diagnostics:fix': { label: '检查页一键处理', log: 'normal', account: 'none' },
   'extensions:choose-directory': { label: '外接工具选择文件夹', log: 'normal', account: 'none' },

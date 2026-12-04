@@ -42,7 +42,7 @@ import { accountScope, sessionRestoring, signedInSiteId } from '../../account-co
 import { useLatestRequest } from '../../latest-request'
 import { connectionRouteOptions, connectionRouteSettings } from '../../registry/connection-routes'
 import { diagnosticDetailRows } from '../app/diagnostic-details'
-import { diagnosticStateLabel, groupDiagnostics, type DiagnosticGroup } from '../app/diagnostic-group'
+import { diagnosticStateLabel, diagnosticsCountsOf, groupDiagnostics, type DiagnosticGroup } from '../app/diagnostic-group'
 import { canClearStaleProxy, staleProxyClearMessage, staleProxyConfirmBody } from '../app/stale-proxy'
 import { diagnosticFolderTarget, diagnosticFolderUnavailableMessage } from '../app/diagnostic-folder'
 import { diagnosticNetworkSettings, networkSettingsUnavailableMessages, type DiagnosticNetworkSettings } from '../app/network-settings-fix'
@@ -338,7 +338,7 @@ export function HealthPage({
     const started = diagnosticsRevision()
     checkedRevision.current = started
     return api.runDiagnostics().then((report) => {
-      publishDiagnosticsCounts(report.counts, started)
+      publishDiagnosticsCounts(diagnosticsCountsOf(report), started)
       return report
     })
   }, [api])
