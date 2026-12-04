@@ -195,6 +195,25 @@ describe('diagnostics', () => {
     expect(inspectPowerShell).not.toHaveBeenCalled()
   })
 
+  // Linux 上打不开 Codex 桌面端，首页没有它那张卡；检查页也不出这一项，免得「去处理」跳到首页什么也找不到（Linux 首发盘点 C）。
+  it('leaves the Codex desktop app out where this computer cannot open it', async () => {
+    const home = temporaryHome()
+    const inspectCodexDesktop = vi.fn(dependencies(home).inspectCodexDesktop!)
+    const codes = async (platform: NodeJS.Platform, arch: string) => (await runDiagnostics({
+      ...dependencies(home),
+      platform,
+      arch,
+      inspectCodexDesktop,
+      findLinuxTerminal: () => null,
+    })).items.map((item) => item.code)
+
+    expect(await codes('linux', 'x64')).not.toContain('CODEX_DESKTOP')
+    expect(await codes('linux', 'arm64')).not.toContain('CODEX_DESKTOP')
+    expect(inspectCodexDesktop).not.toHaveBeenCalled()
+    expect(await codes('win32', 'x64')).toContain('CODEX_DESKTOP')
+    expect(await codes('darwin', 'arm64')).toContain('CODEX_DESKTOP')
+  })
+
   it('explains an ARM laptop in plain words only when the chip is ARM', async () => {
     const home = temporaryHome()
     const input = dependencies(home)

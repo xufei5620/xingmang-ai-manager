@@ -40,9 +40,14 @@ function settingsOfMissingTool(item: GroupedDiagnostic, missing: ReadonlySet<str
   return tool !== 'CODEX' || missing.has('CODEX_DESKTOP')
 }
 
-/** 同一次检查里报了没装的那几项的编号。 */
+/**
+ * 同一次检查里报了没装的那几项的编号。这台电脑打不开 Codex 桌面端（Linux）时主进程不出「Codex 桌面端」那一项，
+ * 也当它没装：不然没装 Codex CLI 的 Linux 客户，「Codex CLI 连接设置」那行「尚无连接设置」会跑进「需要处理」。
+ */
 function missingItemCodes(items: readonly GroupedDiagnostic[]): Set<string> {
-  return new Set(items.filter((item) => item.details?.installed === false).map((item) => item.code))
+  const missing = new Set(items.filter((item) => item.details?.installed === false).map((item) => item.code))
+  if (!items.some((item) => item.code === 'CODEX_DESKTOP')) missing.add('CODEX_DESKTOP')
+  return missing
 }
 
 export function diagnosticGroup(item: GroupedDiagnostic, missing: ReadonlySet<string> = new Set()): DiagnosticGroup {
