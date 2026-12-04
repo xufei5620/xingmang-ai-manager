@@ -226,7 +226,7 @@ import { buildStartupFailureDialog, classifyStorageFailure, dataDriveLetter } fr
 import { installMainWindowFrameNavigationGuard } from './platform/frame-navigation'
 import { codexDesktopStoreUrl } from './codex-desktop-install-failure'
 import { claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'
-import { resolvePackageSite } from './package-site'
+import { accountSiteFor, resolvePackageSite } from './package-site'
 import { createCodexRemote } from './bootstrap/codex-remote'
 import { createCodexRemoteKeepAwake } from './codex-remote-keep-awake'
 import { remoteChannelsReadyToEnable, type CodexRemoteReleaseAction } from './codex-remote-service'
@@ -2044,6 +2044,8 @@ if (!hasSingleInstanceLock) {
     const accounts = createRealmAccountService({
       vault,
       createClient: createAccountClient,
+      // 两套包各认一种账号（yoyo 2026-12-04），另一种不登录、不恢复，保存的账号里也不列。
+      accountSite: accountSiteFor(packageSite),
       // The old files can only be read with the OS key; in session-only mode
       // there is nothing to import them into anyway.
       legacy: credentialPersistence === 'durable' ? { list: () => savedAccounts.list(), getSession: (id, origin) => savedAccounts.getSession(id, origin),

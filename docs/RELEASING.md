@@ -204,8 +204,9 @@ $env:XINGMANG_UPDATE_URL = 'https://updatesnew.shenfengwl.fun/xingmang-manager/'
 yoyo 2026-12-03 定：0.2.27 起每版出两套包，星芒站一套、历史站一套。打包时用 `XINGMANG_PACKAGE_SITE` 选，只认 `xm` 和 `api`，不写就是 `xm`，拼错直接不出包。
 
 - **星芒站那套（不写或 `xm`）**：跟加这个开关以前完全一样，包里一个字节都不差（`scripts/macos-build-config.test.cjs` 钉住）。
-- **历史站那套（`api`）**：更新地址是 `https://updatesnew.shenfengwl.fun/xingmang-manager-api/`（同一个桶、另一个目录，`latest.yml`、`latest-mac.yml`、`service-status.json` 各一份）；包里的 `package.json` 多一项 `xingmangPackageSite: 'api'`，主进程据此让登录框默认历史账号、没登录时的客服用历史站的、「打开下载页」和 Claude 桌面端「下载离线安装包」去 docs-sub（`electron/package-site.ts`）。Windows 线路2 的洛杉矶镜像只放行星芒站目录里的文件，历史站那套不换镜像，一律走线路1。
-- 两套的应用身份、名字、图标、安装文件名、Mac 签名证书都一样：一台电脑上只有一个星芒，装另一套直接覆盖，账号和设置都留着。两套都能登两种账号，这一条不能拿掉：0.2.26 及以前的客户端只认星芒站目录的 `latest.yml`，老的历史账号客户都挂在上面。
+- **历史站那套（`api`）**：更新地址是 `https://updatesnew.shenfengwl.fun/xingmang-manager-api/`（同一个桶、另一个目录，`latest.yml`、`latest-mac.yml`、`service-status.json` 各一份）；包里的 `package.json` 多一项 `xingmangPackageSite: 'api'`，主进程据此只认历史账号（2026-12-04 起，见下一条）、没登录时的客服用历史站的、「打开下载页」和 Claude 桌面端「下载离线安装包」去 docs-sub（`electron/package-site.ts`）。Windows 线路2 的洛杉矶镜像只放行星芒站目录里的文件，历史站那套不换镜像，一律走线路1。
+- 两套的应用身份、名字、图标、安装文件名、Mac 签名证书都一样：一台电脑上只有一个星芒，装另一套直接覆盖，账号和设置都留着。
+- **2026-12-04 起两套各认一种账号、互不提对方**（yoyo 定）：星芒站那套只登星芒账号，历史站那套只登历史账号、不能注册；界面里不出现另一套的账号名，也不给另一套的下载地址，更新说明里不写这件事。0.2.26 及以前的客户端只认星芒站目录的 `latest.yml`，老的历史账号客户第一次升级装上的是星芒站那套：本机存的是历史账号时不恢复它，欢迎页只请他登录星芒账号或联系客服（`electron/realm-account-service.ts` 的 `accountSite`）。
 - 显式给的 `XINGMANG_UPDATE_URL` 是另一个站的标准目录时拒绝出包（`resolvePackageUpdateUrl`），发布前置检查读的也是这一包要发去的那个目录。Linux 暂时只出星芒站那套。
 - `npm run release:build:unsigned`、`npm run dist:mac:free` 都认这个变量；publish-release 每次出两套、各传各的目录（见第 5 节「两个站，两套包」）。COS 同步和教程站另做，做好前历史站那套只在更新目录里。
 - **过桥**：0.2.27 起星芒站那套的 Windows、Mac 正式包，在电脑上只存了历史账号（一个星芒账号都没有）时，每次检查更新改读历史站目录，下一次更新装上的就是历史站那套，以后由那套读自己的目录（`electron/update-feed-route.ts` 的 `createUpdateFeedRouter`）。历史站目录里的清单（`latest.yml` / `latest-mac.yml`）或 `service-status.json` 读不到（404）、连不上、安装包下不成，这一次都退回星芒站目录，下一次检查再试，所以历史站目录空着也不会断更新。上历史站目录时**清单和状态文件都要放**：只有清单没有状态文件，过桥的电脑照样跟星芒站目录走；publish-release 换清单之前两样都已经传好，历史站目录里原来没有状态文件时整份抄星芒站那份（第 5 节「两个站，两套包」）。存了星芒账号、一个账号没存的电脑照旧读星芒站目录。历史站目录的版本比本机旧时不会降级（只有本机版本被撤回才放开降级，`updater.ts` 的 `checkWatched`）。

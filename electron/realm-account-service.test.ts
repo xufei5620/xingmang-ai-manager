@@ -1495,3 +1495,75 @@ describe('realm account session-only login (Linux without a keyring)', () => {
     expect(f.service.client.getSessionState()).not.toHaveProperty('sessionOnly')
   })
 })
+
+// yoyo 2026-12-04：星芒站那套只认星芒账号，历史站那套只认历史账号（package-site.ts）。
+describe('realm account service in a package that takes one account kind', () => {
+  for (const [accountSite, otherSite] of [['solov', 'solov-api'], ['solov-api', 'solov']] as const) {
+    it(`refuses a ${otherSite} login before any backend sees the password in the ${accountSite} package`, async () => {
+      const f = fixture({ accountSite })
+      expect(f.service.getSiteId()).toBe(accountSite)
+      await expect(f.service.login({ ...login, siteId: otherSite })).rejects.toMatchObject({ code: 'OTHER_PACKAGE' })
+      expect(f.clients.some((item) => vi.mocked(item.client.login).mock.calls.length > 0)).toBe(false)
+      expect(f.service.client.getSessionState().authenticated).toBe(false)
+      expect(f.content()).toBeNull()
+      const result = await f.service.login({ ...login, siteId: accountSite })
+      expect(result.siteId).toBe(accountSite)
+    })
+
+    it(`keeps a stored ${otherSite} account untouched and says so instead of restoring it in the ${accountSite} package`, async () => {
+      const f = fixture()
+      await f.vault.activate(saved(otherSite, '42'))
+      const before = f.content()
+      const restarted = createRealmAccountService({ ...f.options, accountSite })
+      expect(await restarted.restoreActive()).toBe(false)
+      // No request at all: a refresh would rotate the stored credential, and the record must stay
+      // exactly as it was for the bridge to recognise it and for the other package to pick it up.
+      expect(f.clients.filter((item) => item.restore.mock.calls.length > 0)).toEqual([])
+      expect(f.content()).toBe(before)
+      expect((await f.vault.active())?.userId).toBe('42')
+      expect(restarted.stalledAccount()).toBeNull()
+      expect(restarted.client.getSessionState()).toMatchObject({ authenticated: false, otherPackage: { siteId: otherSite } })
+      expect(await restarted.listSavedAccounts()).toEqual([])
+    })
+
+    it(`clears the notice once the ${accountSite} package signs in an account it takes, and keeps the other record`, async () => {
+      const f = fixture()
+      await f.vault.activate(saved(otherSite, '42'))
+      const restarted = createRealmAccountService({ ...f.options, accountSite })
+      await restarted.restoreActive()
+      await restarted.login({ ...login, siteId: accountSite })
+      const state = restarted.client.getSessionState()
+      expect(state.authenticated).toBe(true)
+      expect(state).not.toHaveProperty('otherPackage')
+      expect((await f.vault.list()).map((entry) => entry.realmId).sort()).toEqual(['api-account', 'xm-account'])
+      expect((await restarted.listSavedAccounts()).map((entry) => entry.origin)).toEqual([accountSite === 'solov' ? 'https://xm.solov.cc' : 'https://api.solov.cc'])
+    })
+
+    it(`refuses to switch to a saved ${otherSite} account in the ${accountSite} package`, async () => {
+      const f = fixture()
+      await f.service.login({ ...login, siteId: otherSite })
+      const id = savedAccountId(otherSite === 'solov' ? 'https://xm.solov.cc' : 'https://api.solov.cc', 7)
+      const restarted = createRealmAccountService({ ...f.options, accountSite })
+      await expect(restarted.switchSavedAccount(id)).rejects.toMatchObject({ code: 'OTHER_PACKAGE' })
+      expect(restarted.client.getSessionState().authenticated).toBe(false)
+    })
+  }
+
+  it('never sends a password to the site this machine remembers for it when the package does not take that site', async () => {
+    const f = fixture()
+    await f.service.login({ ...login, siteId: 'solov-api' })
+    await f.service.logout()
+    const restarted = createRealmAccountService({ ...f.options, accountSite: 'solov' })
+    const { siteId: _siteId, ...withoutSite } = login
+    await expect(restarted.login(withoutSite)).rejects.toMatchObject({ code: 'OTHER_PACKAGE' })
+    expect(f.clients.slice(2).some((item) => vi.mocked(item.client.login).mock.calls.length > 0)).toBe(false)
+  })
+
+  it('takes both account kinds when no package kind is given, as before', async () => {
+    const f = fixture()
+    await f.vault.activate(saved('solov-api', '42'))
+    const restarted = createRealmAccountService(f.options)
+    expect(await restarted.restoreActive()).toBe(true)
+    expect(restarted.client.getSessionState()).not.toHaveProperty('otherPackage')
+  })
+})

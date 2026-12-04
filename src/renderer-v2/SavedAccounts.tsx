@@ -362,7 +362,7 @@ export function SavedAccounts({
  * 自己填的、换到另一个站的不跟，这里把出路说清楚。Linux 上首页不列这几个客户端，就不提。
  */
 export function accountSwitchDesktopClientsHint(os: WindowOs): string | null {
-  return os === 'linux' ? null : 'Claude Desktop、WorkBuddy、OpenCode 使用某个工具的密钥时，勾选该工具即同步更换（星芒账号与历史账号互切时除外）；自行填写的密钥不会更换，如需更换，请在首页对应卡片点击「…」中的「配置…」，再点击「检测并保存」。'
+  return os === 'linux' ? null : 'Claude Desktop、WorkBuddy、OpenCode 使用某个工具的密钥时，勾选该工具即同步更换；自行填写的密钥不会更换，如需更换，请在首页对应卡片点击「…」中的「配置…」，再点击「检测并保存」。'
 }
 
 type SyncProvider = AccountSyncCandidate['provider']

@@ -258,9 +258,9 @@ for (const [label, query, url] of [
   } finally { await page.close() }
 })
 
-// 历史站那套包（yoyo 2026-12-03 选「两包」，主进程读包里的 xingmangPackageSite）：没登录时的客服、登录框默认的
-// 账号来源、下载页都换成历史站的；两种账号照样都能登，登了星芒账号以后客服照旧按账号走。
-test('a history-site package defaults signed-out support, the login source and the download page to the history site', async () => {
+// 历史站那套包（yoyo 2026-12-03 选「两包」，主进程读包里的 xingmangPackageSite）：没登录时的客服、下载页都换成历史站的；
+// 2026-12-04 起两套包各认一种账号、互不提对方，历史站那套只登历史账号、不注册，登录框里没有账号来源可选，也不指去星芒账号那套。
+test('a history-site package defaults signed-out support and the download page to the history site and logs in history accounts only', async () => {
   const opened = (page) => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'openExternal').map((entry) => entry.args[0]))
   const page = await open('guest=1&apiPackage=1')
   try {
@@ -269,22 +269,75 @@ test('a history-site package defaults signed-out support, the login source and t
     const dialog = await checkSupportDialog(page, historicalSupportUrl)
     await dialog.getByTestId('support-more-download').click()
     await expect.poll(() => opened(page)).toEqual([historicalSupportUrl, 'https://docs-sub.solov.cc/guide/manager#download-installers'])
-    await page.getByTestId('welcome-login').click()
-    const source = page.getByTestId('auth-source')
-    await expect(source.getByRole('button', { name: '历史账号', exact: true })).toHaveAttribute('aria-pressed', 'true')
-    await expect(page.getByTestId('login-account')).toHaveAttribute('placeholder', '输入历史账号的注册邮箱')
-    await source.getByRole('button', { name: '星芒账号', exact: true }).click()
-    await expect(source.getByRole('button', { name: '星芒账号', exact: true })).toHaveAttribute('aria-pressed', 'true')
-    await expect(page.getByTestId('login-account')).toHaveAttribute('placeholder', '注册时填写的用户名或邮箱')
     await clean(page)
+    await expect(page.getByTestId('welcome-register')).toHaveCount(0)
+    await expect(page.getByTestId('welcome-other-download')).toHaveCount(0)
+    await page.getByTestId('welcome-login').click()
+    await expect(page.getByTestId('login-account')).toHaveAttribute('placeholder', '输入历史账号的注册邮箱')
+    await expect(page.getByTestId('auth-source')).toHaveCount(0)
+    await expect(page.getByTestId('login-register')).toHaveCount(0)
+    await expect(page.getByTestId('auth-other-download')).toHaveCount(0)
+    assert.doesNotMatch(await page.getByTestId('login-dialog').innerText(), /星芒账号|专用版/)
+    // The route list in the login box carries only this package's account line.
+    await page.getByTestId('auth-connection-settings').click()
+    await expect(page.getByTestId('auth-connection-routes')).toContainText('历史账号线路')
+    await expect(page.getByTestId('auth-connection-routes')).not.toContainText('星芒账号')
+    await page.getByTestId('auth-connection-back').click()
+    await page.getByTestId('login-account').fill('same@example.test')
+    await page.getByTestId('login-password').fill('fixture-password')
+    await page.getByTestId('auth-agree').check()
+    await page.getByTestId('login-submit').click()
+    await page.getByTestId('login-dialog').waitFor({ state: 'hidden' })
+    assert.equal((await page.evaluate(() => window.xingmang.getAccountSession())).siteId, 'solov-api')
   } finally { await page.close() }
-  const signedIn = await open('apiPackage=1')
+  const signedIn = await open('apiPackage=1&sub2api=1')
   try {
     await signedIn.getByTestId('shell-topbar').getByRole('button', { name: '帮助与客服', exact: true }).click()
-    await checkSupportDialog(signedIn, defaultSupportUrl)
+    await checkSupportDialog(signedIn, historicalSupportUrl)
     await clean(signedIn)
   } finally { await signedIn.close() }
 })
+
+// 本机存的是另一种账号（老历史客户升到星芒站 0.2.27 就是这样）：主进程不恢复它，欢迎页换成只请他登录这一套账号的那一屏，
+// 不说存着的是哪种账号、也不指去另一套（yoyo 2026-12-04「星芒站点不要再有历史站的任何信息」「历史站也不用引导星芒站」）。
+for (const [label, query, title, body, signIn, other] of [
+  ['main', 'guest=1&otherPackage=1', '请登录\n星芒账号', '本机之前登录的账号无法在本软件中使用，请登录星芒账号后继续；如有疑问，请联系客服。', '登录星芒账号', /历史|专用版|下载/],
+  ['history', 'guest=1&otherPackage=1&apiPackage=1', '请登录\n历史账号', '本机之前登录的账号无法在本软件中使用，请登录历史账号后继续；如有疑问，请联系客服。', '登录历史账号', /星芒账号|专用版|下载/],
+]) test(`the ${label} package asks a customer whose stored account belongs to the other package to sign in without naming it`, async () => {
+  const page = await open(query)
+  try {
+    const notice = page.getByTestId('welcome-other-package')
+    await notice.waitFor()
+    assert.equal(await notice.innerText(), title)
+    await expect(page.locator('.auth-welcome-lead')).toHaveText(body)
+    await expect(page.getByTestId('welcome-steps')).toHaveCount(0)
+    await expect(page.getByTestId('welcome-other-download')).toHaveCount(0)
+    await expect(page.getByTestId('welcome-register')).toHaveCount(0)
+    const text = await page.locator('.auth-welcome').innerText()
+    assert.doesNotMatch(text, other)
+    assert.doesNotMatch(text, /Sub2API|NewAPI|new-api|api\.solov|xm\.solov|站点/i)
+    await page.getByTestId('welcome-other-package-support').click()
+    await checkSupportDialog(page, label === 'main' ? defaultSupportUrl : historicalSupportUrl)
+    await expect(page.getByTestId('welcome-login')).toHaveText(signIn)
+    await page.getByTestId('welcome-login').click()
+    await page.getByTestId('login-dialog').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'openExternal').map((entry) => entry.args[0])), [])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 两套包互不提对方：设置页和顶部搜索里的线路只有这一套认的那种账号那一行。
+for (const [label, query, own, other] of [['main', '', '星芒账号线路', '历史账号线路'], ['history', 'apiPackage=1&sub2api=1', '历史账号线路', '星芒账号线路']]) {
+  test(`the ${label} package lists only its own account line in settings`, async () => {
+    const page = await open(query)
+    try {
+      const settings = await openSettingsGroup(page, '网络连接')
+      await expect(settings).toContainText(own)
+      await expect(settings).not.toContainText(other)
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
 
 // 账号没开通某个工具（签密钥时服务端说分组不可用）：横幅和卡片都给「联系客服」，开的是帮助框里的客服二维码，
 // 不再把人送进帮不上忙的配置框（0.2.22 打磨 B5，主路卡点 F5）。
@@ -7196,9 +7249,8 @@ test('relay route settings stay confirmed while saving and keep the restart noti
     await settings.getByRole('tab', { name: '网络连接', exact: true }).click()
     const route = page.getByTestId('settings-relay-route-solov')
     await expectRoute(route, 'primary')
-    // 历史账号也有直连了，这一行能选。
-    await expectRouteLocked(page.getByTestId('settings-relay-route-solov-api'), false)
-    await expectRoute(page.getByTestId('settings-relay-route-solov-api'), 'primary')
+    // 两套包互不提对方（yoyo 2026-12-04）：星芒站那套没有历史账号线路那一行。
+    await expect(page.getByTestId('settings-relay-route-solov-api')).toHaveCount(0)
     await page.evaluate(() => window.v2Test.holdNextConfigSave())
     await chooseRoute(route, 'direct')
     await expectRouteLocked(route)
@@ -7294,9 +7346,8 @@ test('relay route settings read nothing stored as auto and offer it first with t
     const route = page.getByTestId('settings-relay-route-solov')
     await expectRoute(route, 'auto')
     assert.deepEqual(await route.getByRole('button').allTextContents(), ['自动（推荐）', '只用线路1', '只用线路2'])
-    assert.deepEqual(await page.getByTestId('settings-relay-route-solov-api').getByRole('button').allTextContents(), ['自动（推荐）', '只用线路1', '只用线路2'])
+    await expect(page.getByTestId('settings-relay-route-solov-api')).toHaveCount(0)
     await page.getByText('选择「自动」时优先使用线路2，无法连接时改用线路1。重新打开星芒后生效，不会切换账号。', { exact: true }).waitFor()
-    await page.getByText('选择「自动」时优先使用线路1，线路1无法连接时改用线路2。重新打开星芒后生效，不会切换账号。', { exact: true }).waitFor()
     assert.equal(await page.getByTestId('settings-relay-relaunch').count(), 0)
     await chooseRoute(route, 'primary')
     await page.getByTestId('settings-relay-relaunch').waitFor()
@@ -7306,6 +7357,16 @@ test('relay route settings read nothing stored as auto and offer it first with t
     await expect.poll(() => page.getByTestId('settings-relay-relaunch').count()).toBe(0)
     await clean(page)
   } finally { await page.close() }
+  // 历史站那套只有历史账号线路那一行，「自动」先走线路1。
+  const history = await open('autoRelay=direct&apiPackage=1&sub2api=1')
+  try {
+    await history.getByTestId('nav-settings').click()
+    await history.getByTestId('page-settings').getByRole('tab', { name: '网络连接', exact: true }).click()
+    assert.deepEqual(await history.getByTestId('settings-relay-route-solov-api').getByRole('button').allTextContents(), ['自动（推荐）', '只用线路1', '只用线路2'])
+    await history.getByText('选择「自动」时优先使用线路1，线路1无法连接时改用线路2。重新打开星芒后生效，不会切换账号。', { exact: true }).waitFor()
+    await expect(history.getByTestId('settings-relay-route-solov')).toHaveCount(0)
+    await clean(history)
+  } finally { await history.close() }
 })
 
 async function settleStartupBootstrap(page) {
@@ -9982,11 +10043,10 @@ test('the logout prompt says an install in progress keeps going, from either ent
   }
 })
 
-test('explicit historical login uses returned account ownership with customer account-source labels', async () => {
-  const page = await open('guest=1&sub2api=1')
+test('a history-site package login uses returned account ownership with customer account labels', async () => {
+  const page = await open('guest=1&sub2api=1&apiPackage=1')
   try {
     await page.getByTestId('welcome-login').click()
-    await page.getByTestId('auth-source-expand').click()
     await page.getByTestId('login-account').fill('same@example.test')
     await page.getByTestId('login-password').fill('fixture-password')
     await page.getByTestId('auth-agree').check()
@@ -12143,7 +12203,7 @@ test('the cut-off network row offers the route setting while the startup restore
 
 // 直连适配第二步起历史账号也能选直连：它的「去处理」翻到「历史账号线路」那一行。
 test('a cut-off network row takes a historical account to its own route setting', async () => {
-  const page = await open('sub2api=1')
+  const page = await open('apiPackage=1&sub2api=1')
   try {
     await stubCutOffNetwork(page, 'solov-api')
     await page.getByTestId('nav-health').click()

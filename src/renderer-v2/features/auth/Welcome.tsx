@@ -8,12 +8,24 @@ import { AuthWindow } from './AuthWindow'
 import { WelcomeStarfield } from './WelcomeStarfield'
 import './auth.css'
 
+/**
+ * 本机存着另一套包才认的账号时，欢迎页的大标题和按钮换成这一屏（package-accounts.ts 的 otherPackageNotice）：
+ * 只请他登录这一套认的账号或联系客服，不提存着的是哪种账号、也不指去另一套（yoyo 2026-12-04）。
+ */
+export interface WelcomeOtherPackage {
+  title: [string, string]
+  body: string
+  signIn: string
+  support: string
+}
+
 export interface WelcomeProps {
   onLogin: () => void
-  onRegister: () => void
+  /** 缺省 = 这套包不能注册（历史站那套），不给「注册新账号」。 */
+  onRegister?: () => void
   onSteps: () => void
-  /** 直接打开登录框并切到历史账号；缺省 = 不给这个入口。 */
-  onHistoryLogin?: () => void
+  /** 给了就换成「请登录……」那一屏，「登录」按钮换成 signIn 那句，旁边那个按钮联系客服（onHelp）。 */
+  otherPackage?: WelcomeOtherPackage
   onHelp: () => void
   onLegal: (kind: LegalDocumentKind) => void
   reducedMotion?: boolean
@@ -63,7 +75,7 @@ function useWindowActive(): boolean {
   return active
 }
 
-export function Welcome({ onLogin, onRegister, onSteps, onHistoryLogin, onHelp, onLegal, reducedMotion = false, onReducedMotionChange, theme, onThemeToggle, supportQrUrl, platform }: WelcomeProps) {
+export function Welcome({ onLogin, onRegister, onSteps, otherPackage, onHelp, onLegal, reducedMotion = false, onReducedMotionChange, theme, onThemeToggle, supportQrUrl, platform }: WelcomeProps) {
   const [systemReduced, setSystemReduced] = useState(() => typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches)
   useEffect(() => {
     const media = matchMedia('(prefers-reduced-motion: reduce)')
@@ -82,12 +94,17 @@ export function Welcome({ onLogin, onRegister, onSteps, onHistoryLogin, onHelp, 
       <div className="auth-welcome-copy">
         {/* 标志加侧栏那份「星芒 AI」字样，横版标志下面那行英文名不放。 */}
         <div className="auth-welcome-brand"><Logo kind="symbol" height={64} /><Logo kind="wordmark" height={40} /></div>
-        <h1>安装即用的<br />AI 编程工具</h1>
-        <p className="auth-welcome-lead">一个账号，畅用多款 AI 编程工具。运行环境、安装与密钥均自动配置，无需输入命令或修改配置文件。</p>
-        <div className="auth-welcome-cta"><Button variant="primary" onClick={onLogin} testId="welcome-login">登录</Button><Button onClick={onRegister} testId="welcome-register">注册新账号</Button></div>
+        {otherPackage ? <>
+          <h1 data-testid="welcome-other-package">{otherPackage.title[0]}<br />{otherPackage.title[1]}</h1>
+          <p className="auth-welcome-lead">{otherPackage.body}</p>
+          <div className="auth-welcome-cta"><Button variant="primary" onClick={onLogin} testId="welcome-login">{otherPackage.signIn}</Button><Button onClick={onHelp} testId="welcome-other-package-support">{otherPackage.support}</Button></div>
+        </> : <>
+          <h1>安装即用的<br />AI 编程工具</h1>
+          <p className="auth-welcome-lead">一个账号，畅用多款 AI 编程工具。运行环境、安装与密钥均自动配置，无需输入命令或修改配置文件。</p>
+          <div className="auth-welcome-cta"><Button variant="primary" onClick={onLogin} testId="welcome-login">登录</Button>{onRegister && <Button onClick={onRegister} testId="welcome-register">注册新账号</Button>}</div>
+        </>}
         <div className="auth-welcome-links">
-          <button type="button" onClick={onSteps} data-testid="welcome-steps">查看使用步骤</button>
-          {onHistoryLogin && <button type="button" onClick={onHistoryLogin} data-testid="welcome-history-login">用历史账号登录</button>}
+          {!otherPackage && <button type="button" className="auth-welcome-steps" onClick={onSteps} data-testid="welcome-steps">查看使用步骤</button>}
           <button type="button" onClick={() => onLegal('user-agreement')} data-testid="welcome-terms">用户协议</button>
           <button type="button" onClick={() => onLegal('privacy-policy')} data-testid="welcome-privacy">隐私政策</button>
           {!lowEnd && <button type="button" onClick={() => onReducedMotionChange(!reducedMotion)} data-testid="welcome-motion">{reducedMotion ? '开启动画' : '减少动画'}</button>}

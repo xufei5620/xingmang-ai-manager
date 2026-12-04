@@ -491,7 +491,14 @@ export interface AccountRestoringState {
   /** 开机恢复联不上（不是登录失效）：登录还在本机，主进程隔一会儿自己重试。缺省 = 恢复还在进行。 */
   retrying?: boolean
 }
-export type AccountSessionState = NewApiSessionState & AccountContextMetadata & { restoring?: AccountRestoringState }
+/**
+ * 本机当前那个账号只有另一套包认（package-site.ts）：主进程没恢复它的登录，界面换成「请登录……」那一屏。
+ * 只在没登录时出现；缺省 = 没有这回事。
+ */
+export interface AccountOtherPackageState {
+  siteId: AccountSiteId
+}
+export type AccountSessionState = NewApiSessionState & AccountContextMetadata & { restoring?: AccountRestoringState; otherPackage?: AccountOtherPackageState }
 export type AccountBalance = NewApiBalance
 export interface AccountUsageChangedEvent {
   scope: string

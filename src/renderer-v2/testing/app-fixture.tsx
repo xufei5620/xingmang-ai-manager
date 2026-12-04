@@ -79,6 +79,10 @@ const sub2ApiMetadata = { siteId: 'solov-api' as const, realmId: 'api-account' a
 if (query.has('sub2api')) session = { ...session, ...sub2ApiMetadata }
 // 开机账号恢复超过启动画面的等待上限：会话先答「正在恢复 17 号账号」（restoring=solov-api 恢复的是历史账号）。
 if (query.has('restoring')) session = { authenticated: false, account: null, restoring: { account: { siteId: query.get('restoring') === 'solov-api' ? 'solov-api' : 'solov', userId: account.userId } } }
+// 两套包各认一种账号（yoyo 2026-12-04，同主进程 realm-account-service 的 accountSite）：?apiPackage 只认历史账号，不带只认星芒账号。
+// ?otherPackage：本机存的是另一种账号，主进程不恢复它，会话答「没登录」并带上那种账号，欢迎页换成「请登录」那一屏（不提那种账号）。
+const fixtureAccountSite = query.has('apiPackage') ? 'solov-api' as const : 'solov' as const
+if (query.has('otherPackage')) session = { authenticated: false, account: null, otherPackage: { siteId: fixtureAccountSite === 'solov' ? 'solov-api' : 'solov' } }
 // Settings deliberately retain the historical site: active session owns routing.
 settings.relaySiteId = 'solov'
 // ?mergeRoute：服务状态把换线路切回老办法（R6 merge），星芒账号换线路照旧由界面整份写入；不带时由主进程定点改地址（xm 三线路 C9），界面不迁。
@@ -855,7 +859,7 @@ const methods = {
   // rememberedLegacy：历史账号记住过注册邮箱（#480 复核 F12，昵称和邮箱不一样）。
   getRememberedAccountLogin: async (siteId) => query.has('rememberedLegacy') && siteId === 'solov-api' ? { identifier: 'user@example.test', password: 'fixture-password' } : null,
   setRememberedAccountLogin: async () => {},
-  loginAccount: async (input) => { const resolvedSite = input.siteId ?? (query.has('sub2api') ? 'solov-api' : 'solov'); session = { authenticated: true, account, ...(resolvedSite === 'solov-api' ? sub2ApiMetadata : { siteId: 'solov' as const }) }; return { ...session, account, accessExpiresAt: null } },
+  loginAccount: async (input) => { if (input.siteId !== undefined && input.siteId !== fixtureAccountSite) throw new Error('本软件不支持该账号。'); const resolvedSite = input.siteId ?? (query.has('sub2api') ? 'solov-api' : fixtureAccountSite); session = { authenticated: true, account, ...(resolvedSite === 'solov-api' ? sub2ApiMetadata : { siteId: 'solov' as const }) }; return { ...session, account, accessExpiresAt: null } },
   registerAccount: async () => {},
   // 同主进程：会话变化的事件先到界面，退出这次调用后返回（#1098）。
   logoutAccount: async () => {
