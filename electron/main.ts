@@ -3521,7 +3521,10 @@ if (!hasSingleInstanceLock) {
         // Windows 正式版交给提权脚本（S01，bootstrap/updates.ts 同一个判断）：授权、核对都在退出之前，
         // 核对完由更新器自己发起退出，安装程序等星芒退出了才开始装。
         const windowsHandoff = process.platform === 'win32' && app.isPackaged
-        if (process.platform !== 'darwin' && !windowsHandoff) return
+        // Linux 交出去之前先复制到「下载」里、再核一遍、问系统默认程序（S1，linux-update-handoff.ts），
+        // 交出去了由更新器自己发起退出；马上退出的话安装窗口、命令窗口都还没起来。
+        const linuxHandoff = process.platform === 'linux' && updaterService.getState().installMethod === 'system-installer'
+        if (process.platform !== 'darwin' && !windowsHandoff && !linuxHandoff) return
         // Mac 的安装器在本进程里取包、校验，准备好了才自己退出重开；马上退出等于
         // 把它一起关掉，什么也装不上。等它给结果，期间窗口都收起来。和更新页那条
         // 一样先放掉画布、支付窗口，不然安装器发起的退出会被它们拦住。
@@ -3533,6 +3536,11 @@ if (!hasSingleInstanceLock) {
         }
         if (windowsHandoff) {
           runtimeLog.log('info', 'updater', 'install.quit-wait', '退出前等安装程序授权和核对，最多 20 秒')
+          return waitForWindowsUpdateHandoff(updaterService)
+        }
+        if (linuxHandoff) {
+          runtimeLog.log('info', 'updater', 'install.quit-wait', '退出前等安装包交给安装窗口或命令窗口，最多 20 秒')
+          // 跟 Windows 等的是同一件事：安装那一步报了失败，或者安装包要重下（复核没过、包没了）就照常退完。
           return waitForWindowsUpdateHandoff(updaterService)
         }
         app.hide()

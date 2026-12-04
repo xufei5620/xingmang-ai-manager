@@ -12,6 +12,7 @@ import {
   systemInstallerEnvironment,
   systemInstallerExitError,
   systemInstallerFailureMessage,
+  systemInstallerRevealedMessage,
   type OpenerFileSystem,
 } from './linux-deb-update'
 
@@ -179,10 +180,16 @@ describe('opening the package with the system installer', () => {
   })
 
   it('points at the opened folder only when it was actually opened', () => {
-    expect(systemInstallerFailureMessage('UPDATE_SYSTEM_INSTALLER_FAILED', true)).toContain('双击其中的安装包')
+    expect(systemInstallerFailureMessage('UPDATE_SYSTEM_INSTALLER_FAILED', true)).toBe(systemInstallerRevealedMessage)
+    expect(systemInstallerFailureMessage('UPDATE_SYSTEM_INSTALLER_MISSING', true)).toBe(systemInstallerRevealedMessage)
     expect(systemInstallerFailureMessage('UPDATE_SYSTEM_INSTALLER_FAILED', false)).toContain('点击「重新安装」')
-    expect(systemInstallerFailureMessage('UPDATE_SYSTEM_INSTALLER_MISSING', true)).toContain('未找到可安装 .deb')
+    expect(systemInstallerFailureMessage('UPDATE_SYSTEM_INSTALLER_MISSING', false)).toContain('未找到可安装 .deb')
     expect(systemInstallerFailureMessage('UPDATE_PACKAGE_PATH_MISSING', true)).toContain('重新下载')
+  })
+
+  it('never tells the user to double-click once the folder is open, since that reopens the archive manager', () => {
+    expect(systemInstallerRevealedMessage).not.toContain('双击')
+    expect(systemInstallerRevealedMessage).toContain('右键点击其中的安装包')
   })
 
   it.runIf(process.platform !== 'win32')('runs a real opener process and reads its exit status', async () => {
