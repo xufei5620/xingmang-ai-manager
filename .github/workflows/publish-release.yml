@@ -28,7 +28,7 @@
 # runner 现场生成的一次性身份（见 package-for-testing.yml）**绝不能**进更新源：老用户的
 # 机器不认它会拒绝更新，新装用户拿到的又是一个没人认得的发布者。本工作流不走那条路径。
 #
-# ## 两个站，两套包（0.2.26 起）
+# ## 两个站，两套包（0.2.27 起）
 #
 # yoyo 2026-12-03 选「两包」：每一版 Windows 和 macOS 都出两套。星芒站那套跟原来一样；历史站那套
 # （XINGMANG_PACKAGE_SITE=api）打开默认历史账号，读它自己的更新目录 xingmang-manager-api/。两套的
@@ -1221,7 +1221,7 @@ jobs:
       PACKAGE_VERSION: ${{ needs.windows-build.outputs.version || needs.macos-build.outputs.version || needs.linux-build.outputs.version }}
       # R2 桶里的前缀，也是 R2 凭据被限制到的那个前缀。
       OBJECT_PREFIX: xingmang-manager
-      # 历史站那套包的前缀（0.2.26 起，见文件开头「两个站，两套包」）。R2 凭据也得放行它，
+      # 历史站那套包的前缀（0.2.27 起，见文件开头「两个站，两套包」）。R2 凭据也得放行它，
       # 见 docs/RELEASING.md「两个站，两套包」。和客户端认的历史站更新目录对得上，由下面
       # 「Resolve the address clients will actually fetch from」那一步核。
       API_OBJECT_PREFIX: xingmang-manager-api
@@ -1381,7 +1381,7 @@ jobs:
       # 任何一样查不清（GitHub 接口报错、线上文件读不到）都当成「不能发」，不当成
       # 「没有」（#493）：此刻线上还是旧版本，停下没有代价。
       #
-      # 两个站（0.2.26 起）：2、3 两件按站各查一遍，各读各的清单和撤回名单。另外两件只在两个站之间查：
+      # 两个站（0.2.27 起）：2、3 两件按站各查一遍，各读各的清单和撤回名单。另外两件只在两个站之间查：
       # 两套包要发的平台得一样（星芒站有 latest-mac.yml、历史站没有，就是历史站那套漏下了）；历史站的
       # 每份清单都和星芒站同名的那份比一遍（publish-guard.cjs 的 --other-site），引用的安装文件有一个
       # 字节不差就停下，那是两套出成了同一套。
@@ -2038,7 +2038,7 @@ jobs:
           merge-multiple: true
           path: release-artifacts
 
-      # 历史站那套（0.2.26 起）：publish 照样传、照样逐字节复核过，出处证明也签。和 publish 一样排在
+      # 历史站那套（0.2.27 起）：publish 照样传、照样逐字节复核过，出处证明也签。和 publish 一样排在
       # 前三次下载后面。
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ needs.windows-build.result == 'success' }}

@@ -126,7 +126,7 @@ test('the signing script loads without any installed package, so the preview job
   assert.ok(topLevel.every((line) => !/require\('yaml'\)/.test(line)), topLevel.join('\n'))
 })
 
-// 0.2.26 起两个站各一份（xingmang-manager/、xingmang-manager-api/），上传和签名都在按站的循环里：把循环变量换成
+// 0.2.27 起两个站各一份（xingmang-manager/、xingmang-manager-api/），上传和签名都在按站的循环里：把循环变量换成
 // 它能取的每个值，下面比的是一个个具体的文件。
 const STATUS_SITES = ['xm', 'api']
 

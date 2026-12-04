@@ -912,7 +912,7 @@ test('the stats workflow only reads, on demand or once a day, with the read-only
   assert.equal(run.env.DAYS, "${{ github.event_name == 'schedule' && '1' || inputs.days }}")
   assert.match(run.run, /--days "\$DAYS"/)
   assert.match(run.run, /GITHUB_STEP_SUMMARY/)
-  // 0.2.26 起两个站各一个目录：按站各数一次，一个站红了另一个照数，两个站轮流查。
+  // 0.2.27 起两个站各一个目录：按站各数一次，一个站红了另一个照数，两个站轮流查。
   assert.deepEqual(job.strategy, { 'fail-fast': false, 'max-parallel': 1, matrix: { site: ['xm', 'api'] } })
   assert.equal(run.env.SITE, '${{ matrix.site }}')
   assert.match(run.run, /--site "\$SITE"/)

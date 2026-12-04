@@ -15,7 +15,7 @@
 //
 // 仓库公开，运行页谁都能看，所以和版本统计一样只写每 100 台·天几次和「样本够不够」，不写台数。
 //
-// 两个站（0.2.26 起，yoyo 2026-12-03 选「两包」）：星芒站、历史站各有一份状态文件，放量各放各的，工作流按站
+// 两个站（0.2.27 起，yoyo 2026-12-03 选「两包」）：星芒站、历史站各有一份状态文件，放量各放各的，工作流按站
 // 各体检一次（--site）。每天打卡不分两套包（electron/usage-stats.ts 的地址两套一样），比的数是合在一起的。
 const fs = require('node:fs')
 const { UPDATE_MANIFESTS, compareReleaseVersions } = require('./update-release-utils.cjs')

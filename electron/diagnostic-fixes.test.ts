@@ -5,13 +5,18 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { windowsSystemExecutable } from './command-runner'
 import {
   buildClearProviderOverridesScript,
+  buildFindProviderOverridesScript,
+  clearProviderOverridesTimeoutMs,
   clearUserProviderOverrides,
   isDiagnosticFixKind,
   parseClearProviderOverridesOutput,
+  parseFindProviderOverridesOutput,
   setAsideCodexDotenv,
   setAsideHomeProjectInstructions,
 } from './diagnostic-fixes'
 import { clearableEnvironmentOverrides } from './diagnostics'
+import { splitConstrainedLanguageBranch } from './powershell-constrained-language.test-support'
+import { windowsProxyPowerShellTimeoutMs } from './stale-proxy-environment'
 import { readProjectInstructionsTemplate } from './project-instructions'
 
 const temporary: string[] = []
@@ -186,12 +191,161 @@ describe('clearUserProviderOverrides', () => {
     expect(script).toContain('$allowed = @(')
     expect(script).toContain('"ANTHROPIC_API_KEY"')
     expect(script).not.toContain('GEMINI')
-    expect(script).toContain('SetEnvironmentVariable($name, $null, "User")')
-    expect(script).not.toContain('"Machine")\n    [Environment]::SetEnvironmentVariable')
+    const fullLanguage = splitConstrainedLanguageBranch(script).fullLanguage
+    expect(fullLanguage.indexOf('if (-not ($allowed -contains $name)) { continue }')).toBeLessThan(fullLanguage.indexOf('$key.DeleteValue($name, $false)'))
+  })
+
+  // Every SetEnvironmentVariable(..., "User") waits on each top-level window in
+  // turn for up to a second; one per setting ran past the 8 s the clean-up was
+  // given, the same way the proxy clean-up did on a customer's desktop (#2277).
+  it('deletes the user values directly and tells the windows once, after the loop', () => {
+    const fullLanguage = splitConstrainedLanguageBranch(buildClearProviderOverridesScript()).fullLanguage
+    expect(fullLanguage).toContain('[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)')
+    expect(fullLanguage).toContain('$key.DeleteValue($name, $false)')
+    expect(fullLanguage.match(/SetEnvironmentVariable\(/g)).toHaveLength(1)
+    expect(fullLanguage).toContain('if ($cleared.Count -gt 0) { [Environment]::SetEnvironmentVariable("XINGMANG_ENVIRONMENT_REFRESH", $null, "User") }')
+    expect(fullLanguage.indexOf('SetEnvironmentVariable(')).toBeGreaterThan(fullLanguage.indexOf('} finally {'))
+    // The machine-wide copy is only looked at, through a key opened read-only.
+    expect(fullLanguage).toContain('[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")')
+    expect(fullLanguage).not.toContain('$machineKey.DeleteValue')
+    expect(fullLanguage).not.toContain('"Machine"')
+  })
+
+  // ANTHROPIC_AUTH_TOKEN and the like hold a key (I3): whether one is set is
+  // asked through the value's kind, so the value is not even read into PowerShell.
+  it('asks only whether each value is set, never for the value itself', () => {
+    for (const script of [buildClearProviderOverridesScript(), buildFindProviderOverridesScript()]) {
+      const fullLanguage = splitConstrainedLanguageBranch(script).fullLanguage
+      expect(fullLanguage).toContain('$key.GetValueKind($name)')
+      expect(fullLanguage).not.toMatch(/\.GetValue\(|GetEnvironmentVariable/)
+      expect(fullLanguage).toContain('[Microsoft.Win32.RegistryValueKind]::String')
+      expect(fullLanguage).toContain('[Microsoft.Win32.RegistryValueKind]::ExpandString')
+    }
+  })
+
+  it('gives the clean-up more time than the check page gives a read', () => {
+    expect(clearProviderOverridesTimeoutMs).toBeGreaterThanOrEqual(20_000)
+    expect(windowsProxyPowerShellTimeoutMs).toBeLessThan(clearProviderOverridesTimeoutMs)
+  })
+
+  it('runs the clean-up with the longer time limit', async () => {
+    const timeouts: Array<number | undefined> = []
+    await clearUserProviderOverrides({
+      names: ['ANTHROPIC_API_KEY'],
+      platform: 'win32',
+      processEnv: {},
+      run: async (_script, _env, timeoutMs) => {
+        timeouts.push(timeoutMs)
+        return 'cleared:ANTHROPIC_API_KEY\nmachine:\n'
+      },
+    })
+    expect(timeouts).toEqual([clearProviderOverridesTimeoutMs])
   })
 
   it('rejects output it cannot read and ignores names outside the allow-list', () => {
     expect(() => parseClearProviderOverridesOutput('')).toThrow('无法确认')
     expect(parseClearProviderOverridesOutput('cleared:PATH;anthropic_api_key;gemini_api_key\nmachine:\n')).toEqual({ cleared: ['ANTHROPIC_API_KEY'], machine: [] })
+  })
+})
+
+describe('clearUserProviderOverrides after the clean-up fails', () => {
+  // The values are deleted before the windows are told: a broadcast that runs
+  // past the limit gets the process killed after the work is done.
+  function failingClear(after: { user: string[]; machine: string[] } | Error) {
+    const calls: Array<{ script: string; env: NodeJS.ProcessEnv; timeoutMs?: number }> = []
+    const failure = Object.assign(new Error('Command failed: powershell.exe'), { killed: true, signal: 'SIGTERM' })
+    const run = async (script: string, env: NodeJS.ProcessEnv, timeoutMs?: number) => {
+      calls.push({ script, env, timeoutMs })
+      if (script === buildClearProviderOverridesScript()) throw failure
+      if (after instanceof Error) throw after
+      return `user:${after.user.join(';')}\nmachine:${after.machine.join(';')}\n`
+    }
+    return { run, calls, failure }
+  }
+
+  it('looks again at which settings are still there and reports the rest as deleted', async () => {
+    const { run, calls } = failingClear({ user: [], machine: [] })
+    const processEnv: NodeJS.ProcessEnv = { ANTHROPIC_API_KEY: 'sk-x', openai_base_url: 'https://other.example/v1', PATH: 'x' }
+    const result = await clearUserProviderOverrides({ names: ['ANTHROPIC_API_KEY', 'OPENAI_BASE_URL'], platform: 'win32', run, processEnv })
+    expect(result).toEqual({ kind: 'clear-user-overrides', fixed: 2, machineRemaining: false })
+    expect(processEnv).toEqual({ PATH: 'x' })
+    expect(calls).toHaveLength(2)
+    expect(calls[1].script).toBe(buildFindProviderOverridesScript())
+    expect(calls[1].env.XINGMANG_FIND_OVERRIDES).toBe('ANTHROPIC_API_KEY;OPENAI_BASE_URL')
+    expect(calls[1].timeoutMs).toBe(clearProviderOverridesTimeoutMs)
+  })
+
+  it('keeps the original failure when a setting is still there', async () => {
+    const { run, failure } = failingClear({ user: ['ANTHROPIC_API_KEY'], machine: [] })
+    const processEnv: NodeJS.ProcessEnv = { ANTHROPIC_API_KEY: 'sk-x' }
+    await expect(clearUserProviderOverrides({ names: ['ANTHROPIC_API_KEY'], platform: 'win32', run, processEnv })).rejects.toBe(failure)
+    expect(processEnv).toEqual({ ANTHROPIC_API_KEY: 'sk-x' })
+  })
+
+  it('updates this process for what did go and still fails for what did not', async () => {
+    const { run, failure } = failingClear({ user: ['OPENAI_BASE_URL'], machine: [] })
+    const processEnv: NodeJS.ProcessEnv = { ANTHROPIC_API_KEY: 'sk-x', OPENAI_BASE_URL: 'https://other.example/v1' }
+    await expect(clearUserProviderOverrides({ names: ['ANTHROPIC_API_KEY', 'OPENAI_BASE_URL'], platform: 'win32', run, processEnv })).rejects.toBe(failure)
+    expect(processEnv).toEqual({ OPENAI_BASE_URL: 'https://other.example/v1' })
+  })
+
+  it('leaves this process alone for a setting the whole computer still has, and says so', async () => {
+    const { run } = failingClear({ user: [], machine: ['OPENAI_BASE_URL'] })
+    const processEnv: NodeJS.ProcessEnv = { ANTHROPIC_API_KEY: 'sk-x', OPENAI_BASE_URL: 'https://machine.example/v1' }
+    const result = await clearUserProviderOverrides({ names: ['ANTHROPIC_API_KEY', 'OPENAI_BASE_URL'], platform: 'win32', run, processEnv })
+    expect(result).toEqual({ kind: 'clear-user-overrides', fixed: 2, machineRemaining: true })
+    expect(processEnv).toEqual({ OPENAI_BASE_URL: 'https://machine.example/v1' })
+  })
+
+  it('keeps the original failure when it cannot look again', async () => {
+    const { run, failure } = failingClear(new Error('read failed'))
+    const processEnv: NodeJS.ProcessEnv = { ANTHROPIC_API_KEY: 'sk-x' }
+    await expect(clearUserProviderOverrides({ names: ['ANTHROPIC_API_KEY'], platform: 'win32', run, processEnv })).rejects.toBe(failure)
+    expect(processEnv).toEqual({ ANTHROPIC_API_KEY: 'sk-x' })
+  })
+
+  it('keeps the original failure when the second look answers something it cannot read', async () => {
+    const failure = new Error('Command failed: powershell.exe')
+    const run = async (script: string) => {
+      if (script === buildClearProviderOverridesScript()) throw failure
+      return 'Access denied'
+    }
+    await expect(clearUserProviderOverrides({ names: ['ANTHROPIC_API_KEY'], platform: 'win32', run, processEnv: {} })).rejects.toBe(failure)
+  })
+})
+
+describe('buildFindProviderOverridesScript', () => {
+  it('takes the names from the environment and checks them against the fixed allow-list', () => {
+    const script = buildFindProviderOverridesScript()
+    expect(script).not.toContain('XINGMANG_CLEAR_OVERRIDES')
+    expect(script).toContain('"ANTHROPIC_API_KEY"')
+    expect(script).not.toContain('GEMINI')
+    for (const part of [splitConstrainedLanguageBranch(script).branch, splitConstrainedLanguageBranch(script).fullLanguage]) {
+      expect(part).toContain('foreach ($name in ($env:XINGMANG_FIND_OVERRIDES -split ";")) {')
+      expect(part).toContain('if (-not ($allowed -contains $name)) { continue }')
+    }
+  })
+
+  it('changes nothing and tells no window, in either language mode', () => {
+    const script = buildFindProviderOverridesScript()
+    expect(script).not.toMatch(/DeleteValue|SetValue|SetEnvironmentVariable|Remove-ItemProperty|New-ItemProperty|Set-ItemProperty|SETX/)
+    // Both keys are opened read-only.
+    expect(script).toContain('[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment")')
+    expect(script).not.toContain('$true)')
+  })
+
+  it('prints names only, in both language modes', () => {
+    const { branch, fullLanguage } = splitConstrainedLanguageBranch(buildFindProviderOverridesScript())
+    for (const part of [branch, fullLanguage]) {
+      const printed = part.split('\n').map((line) => line.trim()).filter((line) => line.startsWith('"'))
+      expect(printed).toEqual(['"user:" + ($user -join ";")', '"machine:" + ($machine -join ";")'])
+    }
+  })
+
+  it('rejects output it cannot read and ignores names outside the allow-list', () => {
+    expect(() => parseFindProviderOverridesOutput('')).toThrow('无法确认')
+    expect(() => parseFindProviderOverridesOutput('user:ANTHROPIC_API_KEY\n')).toThrow('无法确认')
+    expect(parseFindProviderOverridesOutput('user:PATH;anthropic_api_key;gemini_api_key\r\nmachine:OPENAI_BASE_URL\r\n'))
+      .toEqual({ user: ['ANTHROPIC_API_KEY'], machine: ['OPENAI_BASE_URL'] })
   })
 })
