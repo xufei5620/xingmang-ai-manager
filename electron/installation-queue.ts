@@ -103,7 +103,10 @@ const leftoverCleanupKeys = new Set(['maintenance:install-leftovers', 'maintenan
  * - `runtime`：命令行工具跑在上面的 Node.js、Git、Python。单独装它们时谁都不能用；装、卸命令行工具和
  *   打开命令行工具只是在用它（shared）。
  * - `npm`：星芒替命令行工具管的那份全局目录和缓存，外加装工具时可能顺手装、换 Node.js（同一个
- *   nodeRuntimeInstall 标记）。装、卸命令行工具和装运行环境一次只做一件。
+ *   nodeRuntimeInstall 标记）。装、卸命令行工具和装运行环境一次只做一件：托管目录是整份复制、装好再
+ *   整体改名换上，两边同时做后换的会把先换的冲掉。打开命令行工具不占它：只读，读到的是换之前或换之后
+ *   完整的一份，别的工具原样复制过去；中间只隔两次改名。Windows 管理员模式下开着的会话本来就会让
+ *   换目录那一下失败，打开那一两秒不另加风险。
  * - `setup`：交给系统安装程序的那一步（winget、msiexec、各家的安装程序）。Windows Installer 同一时刻
  *   只认一个 MSI，winget 并发也不稳，所以运行环境、Codex 桌面端、三个桌面客户端、Antigravity 桌面端的装
  *   一次只做一件，后点的自动排在后面。
