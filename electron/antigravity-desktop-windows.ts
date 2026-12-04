@@ -25,7 +25,6 @@ import {
 } from './desktop-package-bucket'
 import { downloadWithResume, DownloadStalledError } from './download-retry'
 import { NativeCliPublisherMismatchError, verifyOfficialNativeCliFile } from './trusted-native-cli'
-import { createTrustedTemporaryDirectory } from './trusted-temp'
 import type { WindowsCliExecutionMode } from './windows-elevation'
 
 /**
@@ -45,7 +44,7 @@ import type { WindowsCliExecutionMode } from './windows-elevation'
  * Authenticode signature: the same pin as the agy CLI in trusted-native-cli.ts (Google LLC under
  * DigiCert Trusted G4 Code Signing RSA4096 SHA384 2021 CA1; both 2.34.0 installers checked). The
  * file is hashed again right before it runs so that what runs is what was checked. Only then is it
- * started, from the trusted installer cache, with an argv array and no shell (I1).
+ * started, from the user-scoped mkdtemp folder (same-user only), with an argv array and no shell (I1).
  *
  * The installer writes into the customer's own profile, so a session running as administrator
  * (trusted-only) refuses, as the agy installer does: an elevated program writing into a
@@ -241,7 +240,11 @@ export async function installAntigravityDesktopWindows(options: InstallAntigravi
   const executablePath = options.executablePath ?? resolveAntigravityDesktopWindowsExecutable(platform, options.env ?? process.env, options.homeDirectory ?? os.homedir())
   if (!executablePath) throw new Error('当前电脑的系统或处理器不支持 Antigravity')
   const fetchImpl = options.fetchImpl ?? fetch
-  const directory = await (options.createTemporaryDirectory ? options.createTemporaryDirectory() : createTrustedTemporaryDirectory('antigravity-desktop'))
+  // Windows 上按用户静默安装只允许普通用户身份（same-user），无权写入 ProgramData 受保护安装缓存；
+  // 改在当前用户自己的临时目录里建隔离目录（同 claude-desktop-msix-installer.ts），运行前仍二次校验 SHA-256。
+  const directory = await (options.createTemporaryDirectory
+    ? options.createTemporaryDirectory()
+    : fs.promises.mkdtemp(path.join(os.tmpdir(), 'xingmang-antigravity-desktop-')))
   try {
     const installerPath = path.join(directory, 'antigravity-setup.exe')
     /** 核谷歌签名；返回核过的那份的 SHA-256，运行前再对一遍。 */

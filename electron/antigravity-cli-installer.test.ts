@@ -533,6 +533,24 @@ describe('Antigravity CLI placement', () => {
     expect(leftovers()).toEqual([])
   })
 
+  it('stages a same-user Windows install in a user temp directory without requiring administrator privileges', async () => {
+    const item = artifact('windows_amd64')
+    let stagedDirectory = ''
+    const verify = vi.fn(async (filePath: string) => {
+      stagedDirectory = path.dirname(filePath)
+      const data = fs.readFileSync(filePath)
+      return { size: data.length, sha256Hex: sha('sha256', data) }
+    })
+    const installed = await installAntigravityCli(windowsOptions(item, {
+      createTemporaryDirectory: undefined,
+      verifyWindowsExecutable: verify,
+    }))
+    expect(installed.executablePath).toBe(target.executablePath)
+    expect(path.dirname(stagedDirectory)).toBe(os.tmpdir())
+    expect(path.basename(stagedDirectory)).toMatch(/^xingmang-antigravity-cli-[A-Za-z0-9]{6}$/)
+    expect(fs.existsSync(stagedDirectory)).toBe(false)
+  })
+
   it('refuses systems and chips agy does not ship for', async () => {
     const item = artifact('windows_amd64')
     for (const [platform, architecture] of [['linux', 'x64'], ['win32', 'ia32'], ['darwin', 'ppc64']] as const) {

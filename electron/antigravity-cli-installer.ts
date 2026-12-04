@@ -37,8 +37,10 @@ import type { WindowsCliExecutionMode } from './windows-elevation'
  * SHA-256, or the SHA-512 in Google's manifest), and nothing is put where a terminal will run it
  * until Google's code signature has been checked on the exact bytes: the Windows Authenticode
  * publisher pinned in trusted-native-cli.ts, or, on a Mac, the Developer ID requirement in
- * antigravity-cli-macos.ts. The download and check happen in the trusted installer cache; the
- * checked file is copied next to its destination, compared by SHA-256 and renamed into place, so
+ * antigravity-cli-macos.ts. On macOS the download and check happen in the trusted installer cache
+ * (0700, owner-verified); on Windows this installer only runs as the logged-in user (same-user), so
+ * it stages in a fresh mkdtemp folder inside the user's own temp directory rather than ProgramData.
+ * The checked file is copied next to its destination, compared by SHA-256 and renamed into place, so
  * the destination only ever holds a complete verified build. The destination folder may not pass
  * through a link or junction (I8). On Windows the folder is the user's own, so a session running
  * as administrator (trusted-only) refuses to write there at all: an elevated write into a
@@ -343,6 +345,14 @@ async function placeVerifiedExecutable(staged: StagedAntigravityCli, target: Ant
   }
 }
 
+function createDefaultTemporaryDirectory(platform: NodeJS.Platform): Promise<string> {
+  // Windows 上只允许以普通用户身份（same-user）安装到用户目录：普通用户无权写入 ProgramData
+  // 下的受保护安装缓存，所以改在当前用户自己的临时目录里建隔离目录（同 system-service-context.ts）。
+  // macOS 上继续走 createTrustedTemporaryDirectory，做 0o700 与属主核对。
+  if (platform === 'win32') return fs.promises.mkdtemp(path.join(os.tmpdir(), 'xingmang-antigravity-cli-'))
+  return createTrustedTemporaryDirectory('antigravity-cli', { platform })
+}
+
 export async function installAntigravityCli(options: InstallAntigravityCliOptions): Promise<InstalledAntigravityCli> {
   const platform = options.platform ?? process.platform
   const architecture = options.architecture ?? process.arch
@@ -354,7 +364,7 @@ export async function installAntigravityCli(options: InstallAntigravityCliOption
   const env = options.env ?? process.env
   const target = options.target ?? resolveAntigravityCliInstallTarget(platform, env, options.homeDirectory ?? os.homedir())
   if (!target) throw new Error('当前电脑的系统或处理器不支持 Antigravity')
-  const directory = await (options.createTemporaryDirectory ? options.createTemporaryDirectory() : createTrustedTemporaryDirectory('antigravity-cli'))
+  const directory = await (options.createTemporaryDirectory ? options.createTemporaryDirectory() : createDefaultTemporaryDirectory(platform))
   try {
     const context: InstallContext = { platform: antigravityPlatform, architecture, directory, fetchImpl: options.fetchImpl ?? fetch, options }
     const staged = await downloadFromBucket(context)
