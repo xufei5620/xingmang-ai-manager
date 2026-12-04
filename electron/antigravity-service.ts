@@ -24,8 +24,11 @@ import type { InstallationQueueEntryOptions } from './installation-queue'
 import {
   buildAntigravityDesktopDebugArguments,
   pickAntigravityDebugPort,
+  isAntigravityDebugPortOpen,
   resolveMacAntigravityDebugPortListeners,
+  resolveWindowsAntigravityDebugPortListeners,
   watchAntigravityDesktopChinese,
+  type AntigravityDebugPortListener,
   type AntigravityDesktopChineseWatch,
 } from './antigravity-desktop-cdp'
 import { buildAntigravityChineseDictionary, buildAntigravityChineseInjection, readBundledAntigravityChinesePack } from './antigravity-desktop-chinese'
@@ -51,16 +54,14 @@ import {
   readWindowsAntigravityEnvironment,
   writeWindowsAntigravityEnvironment,
 } from './antigravity-windows-environment'
-import { CommandRunnerError, commandEnvironment, runCommand, trustedCommandEnvironment, type CommandResult, type CommandSpec } from './command-runner'
+import { CommandRunnerError, commandEnvironment, runCommand, trustedCommandEnvironment, windowsSystemExecutable, type CommandResult, type CommandSpec } from './command-runner'
 import { darwinDeepVerificationTimeoutMs, darwinDeveloperIdVerificationArgv } from './macos-code-signing'
 import { installMacosDesktopApp } from './macos-desktop-app-installer'
 import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } from './powershell-constrained-language'
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 import { relayRouteSiteIds, relaySiteEndpointIdForBaseUrl, type RelayEndpointId, type RelayRouteSiteId } from './relay-sites'
-import { resolveWindowsExplorerExecutable } from './system-shell'
 import { verifyOfficialNativeCliFile } from './trusted-native-cli'
 import { encodeWindowsPowerShellCommand, launchCliPowerShell, resolveWindowsPowerShellExecutable, type WindowsCliExecutionMode, type WindowsCliLaunchRequest } from './windows-elevation'
-import { resolveWindowsMachinePaths } from './windows-machine-paths'
 import { assertWorkspaceDirectory } from './workspace-access'
 import { launchMacosTerminal, type MacosTerminalLaunchPlan } from './macos-platform'
 
@@ -223,17 +224,19 @@ export interface AntigravityServiceDependencies {
   /** 起一个和星芒脱开的进程，答回它的进程号（Mac 上靠它认出开着的那一份是不是星芒带着设置起的）。 */
   launchProcess?(plan: AntigravityDetachedLaunchPlan): Promise<number | null>
   /**
-   * 随包的中文词表（antigravity-desktop-chinese.ts）。给了它，Mac 上从星芒打开桌面端时带一个只在本机的调试口，
-   * 起来以后把界面换成中文（yoyo 11-26「反重力调试口同意」「反重力默认中文」，深度）。缺省 = 不开口、照旧英文。
-   * Windows 上经资源管理器打开、带不上参数，这一项暂时不管用。
+   * 随包的中文词表（antigravity-desktop-chinese.ts）。给了它，从星芒打开桌面端时带一个只在本机的调试口，
+   * 起来以后把界面换成中文（yoyo 11-26「反重力调试口同意」「反重力默认中文」，深度；Windows 12-04「反重力Windows中文」）。
+   * 缺省 = 不开口、照旧英文。
    */
   desktopChinesePackPath?: string
   /** 只给测试换掉：挑调试口。 */
   pickDebugPort?(): Promise<number>
   /** 只给测试换掉：核对调试口、送换字脚本那一套。 */
   watchDesktopChinese?: typeof watchAntigravityDesktopChinese
-  /** 只给测试换掉：资源管理器的绝对路径和系统目录（I14，由固定解析器给出）。 */
-  resolveWindowsShell?(): { explorer: string, systemRoot: string }
+  /** 只给测试换掉：系统目录里 netstat.exe 的绝对路径（I14，由固定解析器给出）。 */
+  resolveNetstatExecutable?(): string
+  /** 只给测试换掉：Windows 上每轮先问调试口有没有人在听，有了才跑 netstat。 */
+  isDebugPortOpen?(port: number): Promise<boolean>
   resolvePowerShellExecutable?(): string
   /** 只给测试换掉：客户选的文件夹在不在、进不进得去。 */
   assertWorkspace?(workspace: string): void
@@ -523,11 +526,12 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   const launchProcess = deps.launchProcess ?? defaultLaunchProcess
   const pickDebugPort = deps.pickDebugPort ?? pickAntigravityDebugPort
   const watchDesktopChinese = deps.watchDesktopChinese ?? watchAntigravityDesktopChinese
+  const isPortOpen = deps.isDebugPortOpen ?? isAntigravityDebugPortOpen
   // Mac 上星芒带着设置起的那一份：开着的主进程就是它、设置也没变，再点打开只把它叫到前面。
   let macSpawn: { bundle: string, pid: number, fingerprint: string } | null = null
   // 换中文那一段：词表只读一次（随包的，运行中不会变），送脚本的连接跟着星芒起的那一份 Antigravity。
   let desktopChineseInjection: Promise<string | null> | null = null
-  let macChinese: AntigravityDesktopChineseWatch | null = null
+  let desktopChinese: AntigravityDesktopChineseWatch | null = null
   // Windows 上最近一次改写设置是什么时候（毫秒）：装、打开命令行或桌面端时改的，后台跟账号、跟线路改的，都算。它只认
   // 启动时的设置，起得比这早的那一份拿的是旧的，点「打开」时请客户先关掉，不能只看这一次点击写没写（别处已经写过，这次
   // 是 unchanged）。按进程启动时间判、不记「请关掉过」：客户自己关了、从开始菜单或桌面重新打开的，起得比改写晚，
@@ -936,10 +940,9 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     }
   }
 
-  function windowsShell(): { explorer: string, systemRoot: string } {
-    if (deps.resolveWindowsShell) return deps.resolveWindowsShell()
-    const machinePaths = resolveWindowsMachinePaths()
-    return { explorer: resolveWindowsExplorerExecutable({ platform, machinePaths }), systemRoot: machinePaths.systemRoot }
+  /** 系统目录里那份 netstat.exe（I14，由固定解析器给出，不查 PATH），核调试口是谁在听用。 */
+  function windowsNetstat(): string {
+    return deps.resolveNetstatExecutable?.() ?? windowsSystemExecutable('netstat.exe', env, platform)
   }
 
   /** 开着的这一份各个进程什么时候起的；没开着是空数组，看不出来是 null。 */
@@ -997,11 +1000,20 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   async function openDesktopOnWindows(resolveKey: AntigravityKeyResolver): Promise<AntigravityDesktopLaunchResult> {
     const executable = windowsDesktopExecutable()
     if (!executable) throw new Error(desktopNotInstalledMessage)
-    // 先写设置再看开没开着：写完系统通知资源管理器换上新环境，之后它开的 Antigravity 带着新设置。
+    // 先写设置再看开没开着：写完系统通知资源管理器换上新环境，客户之后从开始菜单、桌面打开的也带着新设置。
     // 官方账号时反过来，先撤掉星芒写的那份（多半上次切换时已经撤了，这次答 unchanged），撤了同样请开着的那一份先关掉。
     const official = officialSelected()
-    const outcome = official ? await clearManagedEnvironment() : (await configureNow(resolveKey, writeOptionsFor('desktop'))).outcome
-    // 这次或之前写的那声通知没发完、正在补发：等它发完再交给资源管理器，不然打开的这一份还是旧设置（补发自己有时限，发不完也往下走）。
+    let environment: AntigravityGatewayEnvironment | null = null
+    let outcome: AntigravityEnvironmentWriteOutcome | AntigravityEnvironmentClearOutcome
+    if (official) {
+      outcome = await clearManagedEnvironment()
+    } else {
+      const configured = await configureNow(resolveKey, writeOptionsFor('desktop'))
+      environment = configured.environment
+      outcome = configured.outcome
+    }
+    // 这次或之前写的那声通知没发完、正在补发：等它发完再打开。打开的这一份设置是直接交给它的，不靠这声通知；等它是为了
+    // 补发完记下的改写时刻落在这次打开之前，不然下次点「打开」会把这一份当成旧的、请客户先关掉（补发自己有时限，发不完也往下走）。
     if (windowsAnnouncement) await windowsAnnouncement
     const processes = await windowsDesktopProcesses(executable)
     const running = processes === null ? null : processes.length > 0
@@ -1013,14 +1025,27 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       return { opened: false, closeFirst: true }
     }
     // yoyo 11-23「Antigravity 免核签名」：装好的 Antigravity.exe 本身没有签名（只有安装包有），打开前不核
-    // 程序签名；装的时候安装包照核。交给资源管理器打开（不带星芒的权限），其余校验不动。
-    const shell = windowsShell()
-    // 资源管理器多半把这次打开转给已经开着的那个（它换上了刚通知的新环境）；万一另起一个，用的是这里交的环境，
-    // 官方账号时把星芒自己启动时继承来的旧设置剔掉。
-    const launchEnv = official ? withoutManagedAntigravityEnvironment(commandEnvironment(env)) : commandEnvironment(env)
-    await launchProcess({ executable: shell.explorer, argv: [executable], cwd: shell.systemRoot, env: launchEnv, windowsHide: true })
+    // 程序签名；装的时候安装包照核。
+    // yoyo 12-04「反重力Windows中文」：星芒直接起它（同 Mac、同打开命令行），不再交给资源管理器，因为资源管理器
+    // 带不上换中文要的调试口参数。资源管理器那样打开原本还多一层保险：万一星芒没认出自己是以管理员身份运行的，
+    // Antigravity 也不跟着带上管理员权限。这层没了，跟打开命令行那条一样只靠 assertSameUser（认出是管理员身份的不让开）。
+    // 设置放在环境里直接交给它（密钥不进命令行参数），不靠资源管理器那份环境有没有收到刚才的通知；官方账号时把
+    // 星芒自己启动时继承来的旧设置剔掉。
+    // 已经开着时不带口：第二个自己退出、把原来的叫到前面，口开不起来。原来那个要是星芒这次运行里带口起的，
+    // 送脚本的连接还挂着，照旧是中文；客户自己开的那个照旧英文，关掉再从星芒打开才换。
+    const chinese = running === true ? null : await prepareDesktopChinese()
+    const pid = await launchProcess({
+      executable,
+      argv: chinese ? buildAntigravityDesktopDebugArguments(chinese.port) : [],
+      cwd: userHome,
+      env: environment ? withAntigravityEnvironment(commandEnvironment(env), environment) : withoutManagedAntigravityEnvironment(commandEnvironment(env)),
+      windowsHide: false,
+    })
     if (processes !== null) windowsSettingsWrittenAt = null
-    log('info', 'antigravity.desktop.opened', '已打开 Antigravity', { running, outcome, official })
+    log('info', 'antigravity.desktop.opened', '已打开 Antigravity', { running, outcome, official, chinese: chinese !== null })
+    if (chinese) {
+      watchChinese(chinese, pid, (port) => resolveWindowsAntigravityDebugPortListeners(port, { env, netstatExecutable: windowsNetstat(), run: execute }), isPortOpen)
+    }
     return { opened: true }
   }
 
@@ -1039,7 +1064,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   }
 
   /** 这次打开要不要带调试口：词表读得出、口挑得出才带，否则照旧不带（英文）。 */
-  async function prepareMacChinese(): Promise<{ port: number, injection: string } | null> {
+  async function prepareDesktopChinese(): Promise<{ port: number, injection: string } | null> {
     const injection = await readDesktopChineseInjection()
     if (!injection) return null
     try {
@@ -1048,6 +1073,36 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       log('warn', 'antigravity.desktop.chinese.skipped', 'Antigravity 没换成中文，照旧英文', { reason: 'no-port', error: errorText(error) })
       return null
     }
+  }
+
+  function stopChinese(): void {
+    desktopChinese?.stop()
+    desktopChinese = null
+  }
+
+  /**
+   * 新起了一份带口的 Antigravity：上一份的连接撤掉（它要么已经退了，要么是这次被关掉重开的），等这一份把口开起来、
+   * 核对过是它在听，再送换字脚本。不知道起来的是哪个进程，就没法核对口上听的是不是它，什么都不送。
+   */
+  function watchChinese(
+    chinese: { port: number, injection: string },
+    pid: number | null,
+    resolveListeners: (port: number) => Promise<AntigravityDebugPortListener[]>,
+    portOpen?: (port: number) => Promise<boolean>,
+  ): void {
+    stopChinese()
+    if (pid === null) {
+      log('warn', 'antigravity.desktop.chinese.skipped', 'Antigravity 没换成中文，照旧英文', { reason: 'no-process-id' })
+      return
+    }
+    desktopChinese = watchDesktopChinese({
+      port: chinese.port,
+      processId: pid,
+      injection: chinese.injection,
+      resolveListeners,
+      ...(portOpen ? { portOpen } : {}),
+      log,
+    })
   }
 
   async function openDesktopOnMac(resolveKey: AntigravityKeyResolver): Promise<AntigravityDesktopLaunchResult> {
@@ -1075,7 +1130,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     }
     // 直接起主程序，设置放在环境里交给它（密钥不进命令行参数）。从程序坞、访达打开的读不到这份设置，
     // 只有星芒打开的这一种带得上，所以上面认得出自己起的那一个。换中文也只有这一种带得上调试口。
-    const chinese = await prepareMacChinese()
+    const chinese = await prepareDesktopChinese()
     const pid = await launchProcess({
       executable,
       argv: chinese ? buildAntigravityDesktopDebugArguments(chinese.port) : [],
@@ -1085,22 +1140,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     })
     macSpawn = pid === null ? null : { bundle, pid, fingerprint }
     log('info', 'antigravity.desktop.opened', '已打开 Antigravity', { chinese: chinese !== null, official })
-    macChinese?.stop()
-    macChinese = null
-    if (chinese) {
-      // 不知道起来的是哪个进程，就没法核对口上听的是不是它，什么都不送。
-      if (pid === null) {
-        log('warn', 'antigravity.desktop.chinese.skipped', 'Antigravity 没换成中文，照旧英文', { reason: 'no-process-id' })
-      } else {
-        macChinese = watchDesktopChinese({
-          port: chinese.port,
-          processId: pid,
-          injection: chinese.injection,
-          resolveListeners: (port) => resolveMacAntigravityDebugPortListeners(port, { env, run: execute }),
-          log,
-        })
-      }
-    }
+    if (chinese) watchChinese(chinese, pid, (port) => resolveMacAntigravityDebugPortListeners(port, { env, run: execute }))
+    else stopChinese()
     return { opened: true }
   }
 

@@ -1,23 +1,26 @@
 import net from 'node:net'
 import { parseAntigravityChineseInjectionResult, type AntigravityChineseInjectionResult } from './antigravity-desktop-chinese'
 import { readBoundedResponseText } from './bounded-response'
-import { CommandRunnerError, commandEnvironment, runCommand } from './command-runner'
+import { CommandRunnerError, commandEnvironment, runCommand, trustedCommandEnvironment } from './command-runner'
 import { isRecord } from './input-guards'
 
-// Mac 上从星芒打开 Antigravity 桌面端时，给它开一个只在本机的调试口，打开以后经这个口把中文换字脚本送进它的窗口
-// （脚本和词表在 antigravity-desktop-chinese.ts）。yoyo 2026-11-26 亲手打了「反重力调试口同意」「反重力默认中文」。
-// Windows 上星芒经资源管理器打开它、带不上启动参数，那一半等 Claude·win 或 yoyo 定了再接。
+// 从星芒打开 Antigravity 桌面端时，给它开一个只在本机的调试口，打开以后经这个口把中文换字脚本送进它的窗口
+// （脚本和词表在 antigravity-desktop-chinese.ts）。yoyo 2026-11-26 亲手打了「反重力调试口同意」「反重力默认中文」，
+// Mac 那一半先接上；2026-12-04 打了「反重力Windows中文」，Windows 上星芒改成自己直接起 Antigravity.exe（不再经
+// 资源管理器，那样带不上启动参数），口的核对换成 netstat。
 //
 // The debugging port stays open for as long as Antigravity runs and has no
-// authentication: any process of the same user can drive the window through
-// it, as it already can read the settings file this app writes for it. Web
-// pages cannot: Chromium refuses a handshake that carries an Origin it was
-// not told to allow, and no --remote-allow-origins is passed (the WebSocket
-// built into Node sends no Origin, so this app does not need one). What this
-// app trusts on that port is narrowed further:
+// authentication: any local process can drive the window through it (the
+// loopback interface is shared by every account on the machine), as a
+// process of the same user can already read the settings this app writes
+// for it. Web pages cannot: Chromium refuses a handshake that carries an
+// Origin it was not told to allow, and no --remote-allow-origins is passed
+// (the WebSocket built into Node sends no Origin, so this app does not need
+// one). What this app trusts on that port is narrowed further:
 // - the port is a free loopback port picked just before the launch;
-// - nothing is sent until lsof shows that every listener on it is the
-//   process this app just started, listening on loopback only;
+// - nothing is sent until the system's own listener table (lsof on macOS,
+//   netstat on Windows) shows that every listener on it is the process this
+//   app just started, listening on loopback only;
 // - the script goes only into Antigravity's own interface pages, and the
 //   only thing read back is the small JSON count the script returns.
 //
@@ -29,6 +32,14 @@ const loopbackHostnames = new Set(['127.0.0.1', 'localhost', '[::1]'])
 const lsofExecutable = '/usr/sbin/lsof'
 const lsofTimeoutMs = 5_000
 const lsofOutputBytes = 256 * 1024
+const netstatArguments = ['-a', '-n', '-o'] as const
+// 同 Codex 桌面端那次（codex-desktop-cdp.ts）：netstat 列出全机的连接，一行约 90 字节，下载、P2P 软件能开上千条；
+// 截在上限的表当查失败，不当半张表用。
+const netstatTimeoutMs = 10_000
+const netstatOutputBytes = 8 * 1024 * 1024
+// 监听的那一行没有对端。状态那一列在有的语言里是译过的（德语是 ABHÖREN），地址从来不译。
+const netstatListeningRemoteEndpoints = new Set(['0.0.0.0:0', '[::]:0'])
+const portOpenTimeoutMs = 1_000
 const portPollMs = 500
 // 第一次打开时系统还要核一遍签名（Gatekeeper），调试口可能晚十几秒才开。
 const portDeadlineMs = 60_000
@@ -118,8 +129,8 @@ function listenerHostAndPort(address: string): { host: string, port: number } | 
  * unbound：还没人在听（Antigravity 还在起）。owned：在听的全是星芒刚起的那个进程，而且只听本机。
  * refused：有别的进程也在听（口被抢了），或者听的不是本机地址；这时什么都不送，整次放弃。
  *
- * lsof 只看得见本用户的进程。别的用户（比如 root）的进程抢先占了口，Antigravity 就占不上，这里看到的是
- * 一直没人在听，等到时限放弃，同样什么都不送。
+ * Mac 上 lsof 只看得见本用户的进程。别的用户（比如 root）的进程抢先占了口，Antigravity 就占不上，这里看到的是
+ * 一直没人在听，等到时限放弃，同样什么都不送。Windows 的 netstat 列得出全机的进程号，别人占着就是 refused。
  */
 export function classifyAntigravityDebugPortOwnership(
   listeners: readonly AntigravityDebugPortListener[],
@@ -161,6 +172,81 @@ export async function resolveMacAntigravityDebugPortListeners(
   const listeners = parseAntigravityDebugPortListeners(stdout)
   if (!listeners) throw new Error('看不懂 lsof 列出的监听进程')
   return listeners
+}
+
+/**
+ * 读 Windows 自带 `netstat -a -n -o` 的输出（TCP 那几行是 `TCP  <本机地址>:<口>  <对端地址>:<口>  <状态>  <进程号>`，
+ * IPv6 地址带方括号），挑出在这个口上监听的。只看协议、两个地址和最后一列进程号：中文 Windows 上表头按控制台代码页
+ * 打印、经 UTF-8 解出来是乱码，德语 Windows 连状态都译了，这几列从来不译。连进来的连接、关掉后留在 TIME_WAIT
+ * 的（进程号 0）本机那一端也是这个口，但不是在听，不算。在听的那一行进程号读不出来就整份不认：漏掉它可能放过
+ * 一个别人也在听的口。一行 TCP 都没有不是机器闲着（Windows 自己总听着 135 等几个口），是看不懂这张表，也不认。
+ * 跟 codex-desktop-cdp.ts 的 parseCodexDesktopCdpPortOwners 读法相同，这里多留一个地址，好跟 Mac 一样核只听本机。
+ */
+export function parseWindowsAntigravityDebugPortListeners(stdout: string, port: number): AntigravityDebugPortListener[] | null {
+  assertPort(port)
+  const listeners: AntigravityDebugPortListener[] = []
+  let tcpRows = 0
+  for (const line of stdout.split(/\r?\n/)) {
+    const columns = line.trim().split(/\s+/)
+    if (columns.length < 4 || !/^TCP(?:v6)?$/i.test(columns[0])) continue
+    const local = listenerHostAndPort(columns[1])
+    if (!local) continue
+    tcpRows += 1
+    if (local.port !== port) continue
+    if (!netstatListeningRemoteEndpoints.has(columns[2]) && columns[3].toUpperCase() !== 'LISTENING') continue
+    const value = columns.length > 4 ? columns[columns.length - 1] : ''
+    const processId = /^\d{1,10}$/.test(value) ? Number(value) : 0
+    if (!Number.isSafeInteger(processId) || processId <= 0) return null
+    listeners.push({ processId, address: columns[1] })
+  }
+  return tcpRows ? listeners : null
+}
+
+export interface WindowsAntigravityDebugPortLookupOptions {
+  env: NodeJS.ProcessEnv
+  /** 系统目录里那份 netstat.exe 的绝对路径（I14，由 windowsSystemExecutable 给出，不查 PATH）。 */
+  netstatExecutable: string
+  /** 只给测试换掉。 */
+  run?: typeof runCommand
+}
+
+/** Windows 上谁在听这个口：问系统自带的 netstat（同 Codex 桌面端），看不懂的输出原样当失败抛。 */
+export async function resolveWindowsAntigravityDebugPortListeners(
+  port: number,
+  options: WindowsAntigravityDebugPortLookupOptions,
+): Promise<AntigravityDebugPortListener[]> {
+  const run = options.run ?? runCommand
+  const result = await run({ executable: options.netstatExecutable, argv: [...netstatArguments] }, {
+    env: trustedCommandEnvironment(options.env),
+    trustedOnly: true,
+    timeoutMs: netstatTimeoutMs,
+    maxOutputBytes: netstatOutputBytes,
+    windowsHide: true,
+  })
+  const listeners = parseWindowsAntigravityDebugPortListeners(result.stdout, assertPort(port))
+  if (!listeners) throw new Error('看不懂 netstat 列出的监听进程')
+  return listeners
+}
+
+/**
+ * 本机 127.0.0.1 这个口有没有人在听：只连一下就断，什么都不发。Windows 上每轮先问这一句，有人在听了才去跑
+ * netstat（它要列全机的连接），免得 Antigravity 起来的那十几秒里一遍遍跑。连上的是谁不在这里认，认的是 netstat。
+ */
+export function isAntigravityDebugPortOpen(port: number): Promise<boolean> {
+  assertPort(port)
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: '127.0.0.1', port })
+    let done = false
+    function finish(open: boolean): void {
+      if (done) return
+      done = true
+      socket.destroy()
+      resolve(open)
+    }
+    socket.setTimeout(portOpenTimeoutMs, () => finish(false))
+    socket.once('connect', () => finish(true))
+    socket.once('error', () => finish(false))
+  })
 }
 
 export interface AntigravityCdpTargetInfo {
@@ -242,6 +328,11 @@ export interface AntigravityDesktopChineseOptions {
   /** antigravity-desktop-chinese.ts 拼好的那一整段代码。 */
   injection: string
   resolveListeners(port: number): Promise<AntigravityDebugPortListener[]>
+  /**
+   * 给了它，每轮先问口上有没有人在听，没有就当还没开、这一轮不跑 resolveListeners（Windows 上那是 netstat）。
+   * 有人在听照样交给 resolveListeners 认是谁。缺省每轮都直接问 resolveListeners（Mac 的 lsof 很轻）。
+   */
+  portOpen?(port: number): Promise<boolean>
   log?: AntigravityDesktopChineseLog
   fetch?: typeof globalThis.fetch
   createWebSocket?(url: string): AntigravityCdpSocket
@@ -463,7 +554,8 @@ export function watchAntigravityDesktopChinese(options: AntigravityDesktopChines
     while (!stopped) {
       let listeners: AntigravityDebugPortListener[] | null = null
       try {
-        listeners = await options.resolveListeners(port)
+        // 没人在听就是还没开（同 resolveListeners 答空），不必去问是谁。
+        listeners = options.portOpen && !(await options.portOpen(port)) ? [] : await options.resolveListeners(port)
         failedLookups = 0
       } catch (error) {
         failedLookups += 1
