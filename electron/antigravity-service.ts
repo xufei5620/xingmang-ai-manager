@@ -48,7 +48,12 @@ import {
   type AntigravityGatewayEnvironment,
 } from './antigravity-gateway'
 import { clearMacosAntigravityEnvironment, readMacosAntigravityEnvironment, writeMacosAntigravityEnvironment } from './antigravity-macos-environment'
-import { clearWindowsAntigravityEnvironment, readWindowsAntigravityEnvironment, writeWindowsAntigravityEnvironment } from './antigravity-windows-environment'
+import {
+  announceWindowsAntigravityEnvironment,
+  clearWindowsAntigravityEnvironment,
+  readWindowsAntigravityEnvironment,
+  writeWindowsAntigravityEnvironment,
+} from './antigravity-windows-environment'
 import { CommandRunnerError, commandEnvironment, runCommand, trustedCommandEnvironment, windowsSystemExecutable, type CommandResult, type CommandSpec } from './command-runner'
 import { darwinDeepVerificationTimeoutMs, darwinDeveloperIdVerificationArgv } from './macos-code-signing'
 import { installMacosDesktopApp } from './macos-desktop-app-installer'
@@ -208,6 +213,7 @@ export interface AntigravityServiceDependencies {
   writeWindowsEnvironment?: typeof writeWindowsAntigravityEnvironment
   readWindowsEnvironment?: typeof readWindowsAntigravityEnvironment
   clearWindowsEnvironment?: typeof clearWindowsAntigravityEnvironment
+  announceWindowsEnvironment?: typeof announceWindowsAntigravityEnvironment
   writeMacosEnvironment?: typeof writeMacosAntigravityEnvironment
   readMacosEnvironment?: typeof readMacosAntigravityEnvironment
   clearMacosEnvironment?: typeof clearMacosAntigravityEnvironment
@@ -532,6 +538,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   // 资源管理器已经换上新设置，不再请他关（复查 A 第 2 轮第 2 条）。开着的都比它晚（或都没开）以后清掉。
   // 只记在这次运行里：星芒重启后没有这一笔，改写时开着、一直没关的那一份点「打开」会被直接叫到前面（同 #2156 以前）。
   let windowsSettingsWrittenAt: number | null = null
+  // Windows 上写、撤那一步的通知被时限掐断以后补发的那一声（announceWindowsSettingsAgain）；发完清掉。打开桌面端前等它。
+  let windowsAnnouncement: Promise<void> | null = null
   // 换账号、换线路以后自己跟的那一步取密钥用的：IPC 那一层注册通道时交来（手里有账号的只有那一层），撤通道时收回。
   let followKey: AntigravityKeyResolver | null = null
   // 跟的那一轮同一时刻只跑一轮；跑着时又叫的记下最后那个原因，跑完再看一遍（同 followManagedKeysNow）。
@@ -629,7 +637,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       if (officialSelected()) throw new Error(officialSelectedMessage)
       options.assertBeforeWrite?.()
       if (platform === 'win32') {
-        const outcome = await (deps.writeWindowsEnvironment ?? writeWindowsAntigravityEnvironment)(environment, { platform })
+        const outcome = await (deps.writeWindowsEnvironment ?? writeWindowsAntigravityEnvironment)(environment, { platform, unannounced: announceWindowsSettingsAgain })
         // 哪一步写的都记（安装、打开命令行、后台跟、打开桌面端）：开着的桌面端哪一次都拿不到（复查 A 第 3 轮）。
         if (outcome === 'written') noteWindowsSettingsWritten()
         return outcome
@@ -658,7 +666,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       const values = await readEnvironment()
       if (!antigravityEnvironmentLine(values)) return 'unchanged'
       if (platform === 'win32') {
-        const outcome = await (deps.clearWindowsEnvironment ?? clearWindowsAntigravityEnvironment)(values, { platform })
+        const outcome = await (deps.clearWindowsEnvironment ?? clearWindowsAntigravityEnvironment)(values, { platform, unannounced: announceWindowsSettingsAgain })
         if (outcome === 'removed') noteWindowsSettingsWritten()
         return outcome
       }
@@ -775,7 +783,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       await configureNow(resolveKey, writeOptionsFor(target))
     } catch (error) {
       configureError = errorText(error)
-      log('warn', 'antigravity.settings.failed', 'Antigravity 已装好，设置没写成', { target, error: configureError })
+      // 记整个错（运行日志会带上 cause）：上屏的是中文那句，被掐断还是报错退出、stderr 写了什么在 cause 里。
+      log('warn', 'antigravity.settings.failed', 'Antigravity 已装好，设置没写成', { target, error })
     }
     const status = await inspect()
     return configureError === undefined ? { status } : { status, configureError }
@@ -897,10 +906,38 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   }
 
   // 改写那一刻记下来（writeEnvironment 里，不管是哪一步写的），开没开着到点「打开」时再看：那时开着的、起得比这早的
-  // 拿不到新设置。写完才记，写的时候系统已经通知完资源管理器（antigravity-windows-environment.ts），之后它开的都带着新设置。
+  // 拿不到新设置。写完才记，写的时候系统已经通知完资源管理器（antigravity-windows-environment.ts），之后它开的都带着新设置；
+  // 通知被时限掐断的那次，补发完再记一遍（announceWindowsSettingsAgain）。
   // Mac 上不用记：星芒起的那一份认设置的指纹（macSpawn），别处打开的本来就带不上设置。
   function noteWindowsSettingsWritten(): void {
     if (platform === 'win32') windowsSettingsWrittenAt = (deps.now ?? Date.now)()
+  }
+
+  /**
+   * Windows 上写、撤那一步报错，再读一遍值其实已经改好（antigravity-windows-environment.ts 的 unannounced）：值算改成了，
+   * 可那声通知被时限掐断，后面的窗口没收到，资源管理器可能还是旧设置，经它打开的 Antigravity 读不到这次写的。
+   * 另起一次只通知、不改值的，时限放宽到两分钟，不挡客户点的这一步往下走；打开桌面端之前等它（openDesktopOnWindows）。
+   * 补发完再记一次改写时刻：在它之前从开始菜单打开的那一份拿的还是旧的，点「打开」时请客户先关掉。
+   * 前一次还没发完又来一次：排在它后面再发一遍（这次改的值，前一次可能没赶上）。补发也没发完只记日志。
+   */
+  function announceWindowsSettingsAgain(error: unknown): void {
+    log('warn', 'antigravity.settings.unannounced', 'Antigravity 的设置已写好，系统通知没发完，在后台补发', { error })
+    const round: Promise<void> = announceWindowsSettingsAfter(windowsAnnouncement).finally(() => {
+      noteWindowsSettingsWritten()
+      if (windowsAnnouncement === round) windowsAnnouncement = null
+    })
+    windowsAnnouncement = round
+  }
+
+  /** 等前一次补发发完再发这一次；发不完只记日志，不往外抛（打开桌面端那一步在等它）。 */
+  async function announceWindowsSettingsAfter(previous: Promise<void> | null): Promise<void> {
+    await previous
+    try {
+      await (deps.announceWindowsEnvironment ?? announceWindowsAntigravityEnvironment)({ platform })
+      log('info', 'antigravity.settings.announced', '已补发 Antigravity 设置变化的系统通知')
+    } catch (announceError) {
+      log('warn', 'antigravity.settings.announce-failed', '补发的系统通知也没发完，从开始菜单打开的 Antigravity 可能还是旧设置', { error: announceError })
+    }
   }
 
   /** 系统目录里那份 netstat.exe（I14，由固定解析器给出，不查 PATH），核调试口是谁在听用。 */
@@ -975,6 +1012,9 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       environment = configured.environment
       outcome = configured.outcome
     }
+    // 这次或之前写的那声通知没发完、正在补发：等它发完再打开。打开的这一份设置是直接交给它的，不靠这声通知；等它是为了
+    // 补发完记下的改写时刻落在这次打开之前，不然下次点「打开」会把这一份当成旧的、请客户先关掉（补发自己有时限，发不完也往下走）。
+    if (windowsAnnouncement) await windowsAnnouncement
     const processes = await windowsDesktopProcesses(executable)
     const running = processes === null ? null : processes.length > 0
     // 开着的里头有起得比最近一次改写早的（这次刚改的，或者之前装、打开命令行、后台跟时改的）：它拿的是旧的（或没有），请客户先关掉。
