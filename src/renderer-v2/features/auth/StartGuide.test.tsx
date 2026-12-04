@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { configWriteBlockerMessage } from '../../../../electron/config-write-blocker'
 import { toolCertificateMessages } from '../../../../electron/network-failure'
-import { StartGuide, defaultGuideRoute, guideCanSkipConnect, isGuideToolRoute, resolveGuideReadiness, guideFailureExits, guideInstallFailure, guideInstallExits, guideStepFailure, guideSupportAction, type GuideToolState, type StartGuideProps } from './StartGuide'
+import { StartGuide, defaultGuideRoute, guideCanSkipConnect, isGuideToolRoute, resolveGuideReadiness, guideFailureExits, guideInstallFailure, guideInstallExits, guideStepFailure, guideSupportAction, guideToolStatus, type GuideToolState, type StartGuideProps } from './StartGuide'
 
 const resumeKey = 'fixture-scope'
 
@@ -843,5 +843,46 @@ describe('guide connect step after the account key was not written', () => {
     const foreign = render([guideTool({ configured: false, source: 'unknown', keyState: 'otherSite', keySyncFailure: failure })], { ...retry, onSwitchAccount: async () => null, accountName: 'peaker' })
     expect(foreign).not.toContain('data-testid="guide-key-sync-failure"')
     expect(foreign).toContain('data-testid="guide-switch-account"')
+  })
+})
+
+// yoyo 2026-12-02 真机：点了「安装」以后徽标还是「未安装」、按钮只是变灰，客户看不出已经在装；
+// 弹授权窗口前那句不带百分比，引导里一直看不到。
+describe('renderer-v2 start guide while a tool is being installed', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  it('labels the tool row with the same words as the home tool card while installing or updating', () => {
+    expect(guideToolStatus(false, null, 'install')).toEqual({ label: '安装中', tone: 'accent' })
+    const offer = { knownIssue: true }
+    expect(guideToolStatus(true, offer, 'update')).toEqual({ label: '更新中', tone: 'accent' })
+  })
+
+  it('keeps the resting labels when nothing is running', () => {
+    expect(guideToolStatus(false, null, null)).toEqual({ label: '未安装', tone: 'warn' })
+    expect(guideToolStatus(true, { knownIssue: false }, null)).toEqual({ label: '可更新', tone: 'warn' })
+    expect(guideToolStatus(true, { knownIssue: true }, null)).toEqual({ label: '有已知问题', tone: 'warn' })
+    expect(guideToolStatus(true, null, null)).toEqual({ label: '已安装', tone: 'ok' })
+  })
+
+  it('names the current stage even when the job reports no percent', () => {
+    stubResumedGuide('codexDesktop', 'prepare')
+    const notice = '接下来 Windows 将弹出授权窗口，显示「Windows PowerShell」，这是星芒在调用系统自带的安装工具，请点击「是」继续。'
+    const markup = render([guideTool({ id: 'codexDesktop', installed: false, configured: false })], { busy: true, progress: { label: notice } })
+    expect(markup).toContain(`data-testid="guide-progress-text">${notice}</p>`)
+    expect(markup).not.toContain('data-testid="guide-progress"')
+  })
+
+  it('draws the bar with the stage wording once a percent arrives', () => {
+    stubResumedGuide('codexDesktop', 'prepare')
+    const markup = render([guideTool({ id: 'codexDesktop', installed: false, configured: false })], { busy: true, progress: { label: '正在从国内镜像下载 Codex 桌面端 26.1（35%）', percent: 35 } })
+    expect(markup).toContain('data-testid="guide-progress"')
+    expect(markup).toContain('正在从国内镜像下载 Codex 桌面端 26.1（35%）')
+    expect(markup).not.toContain('data-testid="guide-progress-text"')
+  })
+
+  it('shows no stage line while nothing is running', () => {
+    stubResumedGuide('codexDesktop', 'prepare')
+    const markup = render([guideTool({ id: 'codexDesktop', installed: false, configured: false })], { progress: { label: '正在安装 Codex 桌面端' } })
+    expect(markup).not.toContain('data-testid="guide-progress-text"')
   })
 })

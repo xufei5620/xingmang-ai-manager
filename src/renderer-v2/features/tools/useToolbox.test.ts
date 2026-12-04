@@ -19,9 +19,14 @@ describe('post key-sync refresh plan', () => {
 })
 
 describe('guide progress while installing', () => {
-  it('shows nothing until some job reports a number', () => {
+  it('shows nothing while no job runs', () => {
     expect(guideJobProgress({})).toBeUndefined()
-    expect(guideJobProgress({ claude: { label: '正在准备 Node.js 运行环境（1/2）', log: [] } })).toBeUndefined()
+  })
+
+  it('still names the stage when no job reports a number', () => {
+    expect(guideJobProgress({ claude: { label: '正在准备 Node.js 运行环境（1/2）', log: [] } })).toEqual({ label: '正在准备 Node.js 运行环境（1/2）' })
+    const notice = '接下来 Windows 将弹出授权窗口，显示「Windows PowerShell」，这是星芒在调用系统自带的安装工具，请点击「是」继续。'
+    expect(guideJobProgress({ codexDesktop: { label: notice, log: [] } })).toEqual({ label: notice })
   })
 
   it('keeps the stage wording of the tool job and borrows the runtime download percent', () => {
