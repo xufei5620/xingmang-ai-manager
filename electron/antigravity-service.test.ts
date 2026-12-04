@@ -42,13 +42,13 @@ const gatewayBaseUrl = 'https://xm-direct.solov.cc'
 const managedKey: AntigravityManagedKey = {
   key: 'sk-antigravity-test-0123456789',
   group: 'Gemini',
-  models: ['gemini-4-argon', 'gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-neon-max'],
+  models: ['gemini-4-argon', 'gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-neon-max', 'gemini-4-carbon'],
 }
 const writtenEnvironment: AntigravityGatewayEnvironment = {
   AGY_LLM_GATEWAY_URL: gatewayBaseUrl,
   AGY_LLM_GATEWAY_API_KEY: managedKey.key,
   AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai',
-  AGY_LLM_GATEWAY_MODELS: 'gemini-4-neon,gemini-4-hydrogen,gemini-4-argon,gemini-3.8-flash',
+  AGY_LLM_GATEWAY_MODELS: 'gemini-4-neon,gemini-4-carbon,gemini-4-hydrogen,gemini-pro-orchestrator',
 }
 
 const windowsHome = 'C:\\Users\\yoyo'

@@ -29,24 +29,30 @@ export type AntigravityEnvironmentClearOutcome = 'removed' | 'unchanged'
 export type AntigravityEnvironmentValues = Partial<Record<AntigravityGatewayVariableName, string>>
 
 /**
- * Antigravity 自己菜单里的 Gemini 型号，次序照官方菜单（antigravity.google/docs/models，2026-12-04 读的企业版那一份；
- * 个人版 11-30 起拿掉了 4 Argon 和 3.8 Flash，中转还有，留着）。官方另有 Orchestrator 和两个 Claude，走 Gemini 分组
- * 进不来，不列。只列不带后缀的名字：Antigravity 认得它们，显示成官方名字、右边带思考强度的小箭头；中转把同一个型号的
- * 各档思考强度拆成 -high、-max 这些名字，写进菜单只会多出同名的几行和原样显示的英文名（yoyo 12-04 截图）。
+ * Antigravity 自己菜单里的 Gemini 型号，次序照官方菜单（yoyo 12-04 Ultra 账号的截图，与 antigravity.google/docs/models
+ * 个人版一致；4 Argon、3.8 Flash 等 11-30 起不在个人版菜单里，yoyo 12-04 回「反重力四行」不要）。官方另有两个 Claude，
+ * 走 Gemini 分组进不来，不列。只列不带后缀的名字：Antigravity 认得它们，显示成「Gemini 4 Neon (High)」这样的官方名字；
+ * 中转把同一个型号的各档思考强度拆成 -high、-max 这些名字，写进菜单只会多出同名的几行和原样显示的英文名（yoyo 12-04 截图）。
  * 谷歌换了菜单就照官方改这里。
  */
 export const antigravityOfficialModels: readonly string[] = [
   'gemini-4-neon',
   'gemini-4-carbon',
   'gemini-4-hydrogen',
-  'gemini-4-argon',
-  'gemini-3.8-flash',
-  'gemini-3.7-flash',
-  'gemini-3.6-flash',
-  'gemini-3.1-pro',
 ]
 
-/** 默认型号：yoyo 12-04 回「反重力默认Neon」，跟官方一样。菜单里有它就排第一，Antigravity 拿第一个当默认。 */
+/**
+ * 编排器：写进菜单就多一行「Orchestrator · Gemini 4 Neon High」，跟官方那一行一样（2026-12-04 GitHub 临时机器对假接口实测，
+ * 桌面端 2.38.0、agy 1.5.24；不写就没有这一行，写 orchestrator 只会原样发出去）。选它发话，请求都发给 gemini-4-neon；
+ * 官方说执行的是 Gemini 4 Hydrogen，这一步没触发到。所以分组里 Neon 和 Hydrogen 都列出来时才放，排在三个型号后面，同官方。
+ */
+export const antigravityOrchestratorModel = 'gemini-pro-orchestrator'
+const antigravityOrchestratorNeeds: readonly string[] = ['gemini-4-neon', 'gemini-4-hydrogen']
+
+/**
+ * 默认型号：yoyo 12-04 回「反重力默认Neon」，跟官方一样，也是官方次序的第一个。菜单里有它就排第一，Antigravity 拿第一个当默认；
+ * 分组没列它时照官方次序，第一个列出来的当默认（中转那边把 Neon 拿掉，菜单就自己变成 Carbon 打头、没有编排器）。
+ */
 export const antigravityDefaultModel = 'gemini-4-neon'
 
 // genai 是 Gemini 原生接口，中转的 Gemini 分组走的就是它。另一种 openai 打 /v1/chat/completions，思考强度
@@ -58,7 +64,8 @@ const invalidGatewayUrlMessage = '连接地址无效，未修改 Antigravity 的
 
 /**
  * 型号菜单就是 AGY_LLM_GATEWAY_MODELS：逗号隔开，整份就是菜单，第一个是默认。yoyo 12-04 问能不能跟官方展示的一样：
- * 这把密钥当时列出的型号里，只留官方菜单里有的那几个（antigravityOfficialModels），照官方的先后排，默认排第一。
+ * 这把密钥当时列出的型号里，只留官方菜单里有的那几个（antigravityOfficialModels），照官方的先后排，默认排第一；
+ * 编排器要的型号都列出来了，再在后面补上编排器。菜单跟着分组走：中转那边拿掉哪个型号，菜单里就少哪一行，不用改这里。
  * 留下的不按能不能用再筛，用了报错另说（11-23 定的）。一个官方型号都没列出来时（别的站的分组型号名不一样）照旧整份放进去，
  * 免得菜单是空的、设置写不成；默认在里面就排第一，其余照列表原来的先后。
  *
@@ -69,9 +76,15 @@ const invalidGatewayUrlMessage = '连接地址无效，未修改 Antigravity 的
 export function buildAntigravityModelMenu(models: readonly string[]): string[] {
   const usable = [...new Set(models.map((model) => model.trim()))].filter(isCliModelName)
   const official = antigravityOfficialModels.filter((model) => usable.includes(model))
-  const menu = official.length ? official : usable
-  if (!menu.includes(antigravityDefaultModel)) return menu
-  return [antigravityDefaultModel, ...menu.filter((model) => model !== antigravityDefaultModel)]
+  if (!official.length) {
+    if (!usable.includes(antigravityDefaultModel)) return usable
+    return [antigravityDefaultModel, ...usable.filter((model) => model !== antigravityDefaultModel)]
+  }
+  const menu = official.includes(antigravityDefaultModel)
+    ? [antigravityDefaultModel, ...official.filter((model) => model !== antigravityDefaultModel)]
+    : official
+  if (antigravityOrchestratorNeeds.every((model) => usable.includes(model))) menu.push(antigravityOrchestratorModel)
+  return menu
 }
 
 /**
