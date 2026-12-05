@@ -26,6 +26,8 @@ jobs:
           unzip -o -q pkg.msix "$ASAR" -d x
           npx --yes @electron/asar@3.2.17 extract "x/$ASAR" out 2>&1 | grep -v "^ *at " | tail -5 || true
           grep -rho '"version": *"[^"]*"' out/package.json || true
+          ls out; find out -maxdepth 4 \( -name '*.html' -o -name 'webview*' \) -not -path '*/node_modules/*' | head -20
+          grep -rhoE 'https://chatgpt\.com/[A-Za-z0-9_./-]{0,60}' out/.vite/build/*.js | sort | uniq -c | sort -rn | head -20 || true
 
       - name: Dump mode selection
         run: |
@@ -33,13 +35,21 @@ jobs:
           cd /tmp/probe
           cat > dump.py <<'PY'
           import re, glob
-          files = glob.glob('out/webview/assets/**/*.js', recursive=True) + glob.glob('out/.vite/build/*.js')
+          import os
+          files = []
+          for root, dirs, fs in os.walk('out'):
+              dirs[:] = [d for d in dirs if d != 'node_modules']
+              for f in fs:
+                  if f.endswith(('.js', '.mjs', '.cjs')):
+                      files.append(os.path.join(root, f))
           texts = {}
           for f in files:
               texts[f] = open(f, encoding='utf-8', errors='replace').read()
-          def show(pat, before=700, after=900, limit=4):
+          def show(pat, before=700, after=900, limit=4, skip=None):
               n = 0
               for f, b in texts.items():
+                  if skip and skip in f:
+                      continue
                   for m in re.finditer(pat, b):
                       if n >= limit:
                           return
@@ -49,12 +59,15 @@ jobs:
                       print(b[s:e].replace('\n', ' '))
               if n == 0:
                   print('===== no match:', pat)
-          print('files:', len(files)); import collections; print(collections.Counter(f.split('/')[1] + '/' + f.split('/')[2] for f in files).most_common(8))
-          show(r'workModeAccessByAccount', before=900, after=1500, limit=8)
-          show(r'"everyday"', before=900, after=900, limit=8)
-          show(r'codexLocalAccess', before=900, after=900, limit=8)
-          show(r'workCloudAccess', before=600, after=600, limit=4)
-          show(r'readExecutionAssignments\(\w*\)\{|async readExecutionAssignments', before=300, after=2500, limit=3)
-          show(r'work_mode_access|workModeAccess|work-mode-access', before=900, after=1500, limit=8)
+          import collections
+          print('files:', len(files)); print(collections.Counter('/'.join(f.split('/')[1:3]) for f in files).most_common(12))
+          for pat in [r'STEPS_PROSE', r'"everyday"', r'chatgpt_work', r'codexLocalAccess', r'workModeAccess|work-mode-access|work_mode_access', r'conversationDetailMode']:
+              hits = [(f, len(re.findall(pat, b))) for f, b in texts.items() if re.search(pat, b)]
+              print('##', pat, hits[:20])
+          show(r'policy:"everyday"|policy:"coding"|policy:"preference"|"everyday"===|==="everyday"', before=1500, after=1500, limit=6, skip='early-bootstrap')
+          show(r'chatgpt_work', before=1200, after=1200, limit=6, skip='early-bootstrap')
+          show(r'STEPS_PROSE', before=1200, after=1200, limit=8, skip='early-bootstrap')
+          show(r'codexLocalAccess', before=1200, after=1200, limit=6, skip='early-bootstrap')
+          show(r'workModeAccess|work-mode-access|work_mode_access', before=1200, after=1500, limit=6, skip='early-bootstrap')
           PY
-          python3 -I dump.py | head -c 600000
+          python3 -I dump.py | head -c 900000
