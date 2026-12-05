@@ -44,7 +44,7 @@ npm run selfcheck                                # 提 PR 前的四道自查，�
 - `/opt/pw-browsers/chromium` 是容器自己放的链接，指向当前那个带版本号的目录（11-11 验）。**不要把带版本号的路径写进脚本或存好的指令里**，镜像一换就过期。
 - 不要跑 `npx playwright install`（容器设了 `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`），也不要自己在 `/opt/pw-browsers` 下造软链去凑版本号。
 - 不要为了让它过而改测试。门槛和别处一样：0 失败。
-- **11-24 的容器带的是 Chrome for Testing 158.0.8127.36，有三条浏览器用例在 main（`69455f4`）上同样红**，不是改动弄的：`e2e/maintenance-layout.test.mjs` 的 `Maintenance actions use the content column and wrap at narrow widths` 和 `src/renderer-v2/testing/app-check.mjs` 的 `full App preserves the fixed desktop columns…`（都是取到的对齐值是 `flow-start`、断言要 `flex-start`），以及 app-check 的 `a video opened from the library is laid out at its own shape…`（放视频时页面崩了，`Target crashed`）。拿 main 的 worktree 单跑同样三条红就是这个环境问题，PR 里注明、以 CI 上 Playwright 自己那份 Chromium 的结果为准；别的用例红照旧当回归查。12-03、12-05 的容器还是这一版，这三条照样红、红法一样。
+- **11-24 的容器带的是 Chrome for Testing 158.0.8127.36，有三条浏览器用例在 main（`69455f4`）上同样红**，不是改动弄的：`e2e/maintenance-layout.test.mjs` 的 `Maintenance actions use the content column and wrap at narrow widths` 和 `src/renderer-v2/testing/app-check.mjs` 的 `full App preserves the fixed desktop columns…`（都是取到的对齐值是 `flow-start`、断言要 `flex-start`），以及 app-check 的 `a video opened from the library is laid out at its own shape…`（放视频时页面崩了，`Target crashed`）。拿 main 的 worktree 单跑同样三条红就是这个环境问题，PR 里注明、以 CI 上 Playwright 自己那份 Chromium 的结果为准；别的用例红照旧当回归查。12-03 的容器还是这一版，这三条照样红、红法一样；12-05 的容器换成 158.0.8127.88，main（`00112db`）上单跑这三条还是一样红。
 
 ## 3. 跑测试时别踩的
 
@@ -94,6 +94,9 @@ Linux 目录包把 `--win` 换成 `--linux dir`、加 `XINGMANG_LINUX_PACKAGE=1`
 - 先 `npm run compile` 一次，旧依赖、新依赖各 `npm ci` 一遍，用同一份编好的产物各打一次 Linux、Windows 目录包（`XINGMANG_OUTPUT_DIR` 分开放），逐文件比 SHA-256，`resources/app.asar` 用 `@electron/asar` 的 `extractAll` 解开再比。正常只差包里 `package.json` 的 overrides 那几行，以及 Windows 主程序里跟着变的 asar 校验值。
 - Mac 那半：打包时 `NODE_OPTIONS=--require <记录脚本>` 把 electron-builder 每次 `new Minimatch(规则, 选项)` 记下来，再加上 Mac 自己的 `extraResources` 过滤（`macos-system-proxy-${arch}` 展开成 arm64、x64），拿新旧两版在 `platform` 为 darwin、linux、win32 下对仓库里的全部路径各判一遍（目录另判 `partial`），结果一条不差才算。12-02 抬到 11.0.9 时 32 条规则、2 万多个路径、394 万次判断 0 差别。
 - 换的是大版本、接口变了的（12-02 tar 7→8）：同样用 `NODE_OPTIONS=--require <记录脚本>` 把 `require('tar')` 拿到的导出函数包一层，打 Linux、Windows 目录包时记下每次调用；12-02 两边都是 0 次（只在 app-builder-lib 加载时引进来，没调用）。`npx` 起的 npm 自己也会加载它随带的那份 tar（`/opt/node22/lib/node_modules/npm/...`），那几行跟打包无关。再拿新旧两版把打包器源码里实际写的调用原样跑一遍，确认用得到的那几处行为一样。
+- 只想换某个包底下的一个依赖时，overrides 写嵌套的 `"temp": { "rimraf": "2.2.8" }`，别写按版本的 `"rimraf@~2.6.2": "2.2.8"`（12-05 验）：按版本那种写法 `npm install --package-lock-only` 时先是原样留着旧版，删掉锁文件里 temp、rimraf 两条再跑，换是换了，`npm ls` 却报 `invalid`。嵌套写法删掉那两条再跑一次，`npm ls` 显示 `overridden` 才算对。
+- 换 `@electron/asar` 这种自己写归档的包（12-05 3.4.1→4.3.4）：4.x 把内容一样的文件只存一份（几条记录指向同一个 offset），所以解开后逐文件一样，归档本身却变小、文件头也不同，光比 SHA-256 会以为变了很多。这样比：解开逐文件比；文件头逐条比，把键排好序、去掉 `offset`，正常只差 `package.json`；再用 `ELECTRON_RUN_AS_NODE=1 node_modules/electron/dist/electron <脚本>` 经 Electron 自己的 asar 支持把新归档里每个文件读一遍，跟旧归档解出来的比；最后对新目录包跑 `node scripts/verify-packaged-hardening.cjs <目录>`。
+- asar 4 只有 ESM，`exports` 里没有 `main`：脚本里 `require('@electron/asar')` 在 Node 22 上照常能用，按绝对目录 `require('/…/node_modules/@electron/asar')` 会报找不到模块，草稿脚本在仓库外跑时用 `require('node:module').createRequire('<仓库>/x.js')('@electron/asar')`。
 
 ## 5. 容器能连哪些网站
 
