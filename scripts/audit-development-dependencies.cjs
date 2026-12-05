@@ -107,7 +107,13 @@ function readAndValidatePackageLock() {
 // GHSA-g3hv-75wg-m249（minimatch）不再放行：package.json 的 overrides 按版本把
 // app-builder-lib 用的 ^10.2.5 和 @electron/universal 用的 ^9.0.3 换成 11.0.5，
 // 三个平台打包前后的文件清单一致。别改写成 "app-builder-lib": { "minimatch": … }，
-// 那会把底下 glob 7、dir-compare 用的 3.x 也换成 11，它们调的默认导出 11 里没有。
+// 那会把底下 dir-compare 用的 3.x 也换成 11，它调的默认导出 11 里没有。
+
+// GHSA-c6wh-w8c3-cv3g（glob <=14.0.5）没有放行：glob 7 没有修好的版本，用它的两处换掉了。
+// @electron/asar 3.4.1 换成 4.3.4（overrides 的 "$@electron/asar" 跟着 devDependencies 走，
+// 打包器钉的 3.4.1 也换），4.x 带 glob 14；electron-winstaller 底下 temp 用的 rimraf 2.6.3
+// 换成不带 glob 的 2.2.8（同样是 (路径, 选项, 回调) 的接口）。rimraf 那条要写成嵌套的
+// "temp": { "rimraf": … }：按版本写的 "rimraf@~2.6.2" 在重算锁文件时不生效，或让 npm ls 报 invalid。
 
 // GHSA-fc5q-39xc-vjpf（picomatch）不再放行：GitHub 2026-11-18 撤回了这条公告，
 // picomatch 维护者在 micromatch/picomatch#235 说 glob 本来就是正则、不收不可信的规则
