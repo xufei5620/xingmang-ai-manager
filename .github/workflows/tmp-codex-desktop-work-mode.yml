@@ -26,6 +26,7 @@ jobs:
           unzip -o -q pkg.msix "$ASAR" -d x
           npx --yes @electron/asar@3.2.17 extract "x/$ASAR" out 2>&1 | grep -v "^ *at " | tail -5 || true
           grep -rho '"version": *"[^"]*"' out/package.json || true
+          unzip -Z1 pkg.msix | awk -F/ '{print $1"/"$2"/"$3}' | sort | uniq -c | sort -rn | head -25
           ls out; find out -maxdepth 4 \( -name '*.html' -o -name 'webview*' \) -not -path '*/node_modules/*' | head -20
           grep -rhoE 'https://chatgpt\.com/[A-Za-z0-9_./-]{0,60}' out/.vite/build/*.js | sort | uniq -c | sort -rn | head -20 || true
 
@@ -61,13 +62,9 @@ jobs:
                   print('===== no match:', pat)
           import collections
           print('files:', len(files)); print(collections.Counter('/'.join(f.split('/')[1:3]) for f in files).most_common(12))
-          for pat in [r'STEPS_PROSE', r'"everyday"', r'chatgpt_work', r'codexLocalAccess', r'workModeAccess|work-mode-access|work_mode_access', r'conversationDetailMode']:
-              hits = [(f, len(re.findall(pat, b))) for f, b in texts.items() if re.search(pat, b)]
-              print('##', pat, hits[:20])
-          show(r'policy:"everyday"|policy:"coding"|policy:"preference"|"everyday"===|==="everyday"', before=1500, after=1500, limit=6, skip='early-bootstrap')
-          show(r'chatgpt_work', before=1200, after=1200, limit=6, skip='early-bootstrap')
-          show(r'STEPS_PROSE', before=1200, after=1200, limit=8, skip='early-bootstrap')
-          show(r'codexLocalAccess', before=1200, after=1200, limit=6, skip='early-bootstrap')
-          show(r'workModeAccess|work-mode-access|work_mode_access', before=1200, after=1500, limit=6, skip='early-bootstrap')
+          show(r'chatgpt_work', before=1500, after=1500, limit=7)
+          show(r'loadURL\(', before=600, after=600, limit=6)
+          show(r'registerSchemesAsPrivileged', before=300, after=900, limit=2)
+          show(r'webviewOrigin|WEBVIEW_ORIGIN|webview_origin|remoteWebview|remote_webview', before=600, after=900, limit=6)
           PY
           python3 -I dump.py | head -c 900000
