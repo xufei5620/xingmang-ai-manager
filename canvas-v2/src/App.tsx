@@ -9251,8 +9251,14 @@ function CanvasWorkspace({
           proOptions={{ hideAttribution: false }}
           ariaLabelConfig={canvasAriaLabelConfig}
           onMoveStart={(event) => { if (event) { cancelInsertionViewportNavigation(); createdNodeFocusRef.current?.cancel(); viewportRestorationRef.current?.cancel() } }}
-          onMove={(_, nextViewport) => setNodeLod((current) => canvasNodeLodForZoom(nextViewport.zoom, current))}
-          onMoveEnd={(_, nextViewport) => setDocumentViewport(nextViewport)}
+          // Only a pan or zoom gesture re-evaluates the node detail level every
+          // frame. A move the editor starts itself (focus on a new node, fit,
+          // minimap) arrives with a null event and settles where it lands: d3's
+          // zoom interpolation backs out mid-pan, and a canvas resting just above
+          // the summary threshold would collapse every unselected node on the
+          // way and, inside the hysteresis band, keep them collapsed.
+          onMove={(event, nextViewport) => { if (event) setNodeLod((current) => canvasNodeLodForZoom(nextViewport.zoom, current)) }}
+          onMoveEnd={(_, nextViewport) => { setDocumentViewport(nextViewport); setNodeLod((current) => canvasNodeLodForZoom(nextViewport.zoom, current)) }}
           selectionOnDrag
           selectionMode={SelectionMode.Partial}
           panOnDrag={[1, 2]}
