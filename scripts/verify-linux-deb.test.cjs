@@ -6,6 +6,8 @@ const test = require('node:test')
 const {
   assertControlFields,
   assertDesktopEntry,
+  assertIconEntries,
+  assertIconFile,
   assertMimePackage,
   assertPackagedMetadata,
   assertPayloadEntries,
@@ -17,6 +19,7 @@ const {
   parseContentsListing,
   parseControlFields,
   parseDependencies,
+  pngDimensions,
   resolveDebPath,
 } = require('./verify-linux-deb.cjs')
 const { debFileName } = require('./linux-artifact-names.cjs')
@@ -39,6 +42,26 @@ const CONTROL = [
   '',
 ].join('\n')
 
+// What scripts/generate-app-icons.mjs puts in build/linux/icons.
+const ICON_SIZES = [16, 32, 48, 64, 128, 256, 512]
+
+function iconPath(size) {
+  return `./usr/share/icons/hicolor/${size}x${size}/apps/xingmang-ai-manager.png`
+}
+
+// The first 24 bytes of a PNG: signature, then the IHDR chunk's length, type,
+// width and height.
+function pngHeader(width, height, { type = 'IHDR' } = {}) {
+  const header = Buffer.alloc(33)
+  header.writeUInt32BE(0x89504e47, 0)
+  header.writeUInt32BE(0x0d0a1a0a, 4)
+  header.writeUInt32BE(13, 8)
+  header.write(type, 12, 4, 'ascii')
+  header.writeUInt32BE(width, 16)
+  header.writeUInt32BE(height, 20)
+  return header
+}
+
 function listing(lines) {
   return lines.map(([mode, owner, file]) => `${mode} ${owner}         0 2026-10-02 06:00 ${file}`).join('\n')
 }
@@ -60,7 +83,11 @@ const PAYLOAD = [
   ['-rw-r--r--', 'root/root', './usr/share/applications/xingmang-ai-manager.desktop'],
   ['drwxr-xr-x', 'root/root', './usr/share/icons/'],
   ['drwxr-xr-x', 'root/root', './usr/share/icons/hicolor/'],
-  ['-rw-r--r--', 'root/root', './usr/share/icons/hicolor/512x512/apps/xingmang-ai-manager.png'],
+  ...ICON_SIZES.flatMap((size) => [
+    ['drwxr-xr-x', 'root/root', `./usr/share/icons/hicolor/${size}x${size}/`],
+    ['drwxr-xr-x', 'root/root', `./usr/share/icons/hicolor/${size}x${size}/apps/`],
+    ['-rw-r--r--', 'root/root', iconPath(size)],
+  ]),
   ['drwxr-xr-x', 'root/root', './usr/share/doc/'],
   ['drwxr-xr-x', 'root/root', './usr/share/doc/xingmang-ai-manager/'],
   ['-rw-r--r--', 'root/root', './usr/share/doc/xingmang-ai-manager/changelog.gz'],
@@ -242,6 +269,48 @@ test('the payload must carry the files a launch needs and not the Electron defau
     /主程序不是可执行的普通文件/,
   )
   assert.throws(() => assertPayloadEntries([]), /内容清单是空的/)
+})
+
+test('the payload has to carry the 48px and 256px menu icons', () => {
+  const icons = assertIconEntries(parseContentsListing(listing(PAYLOAD)))
+  assert.deepEqual(icons.map((icon) => icon.size), ICON_SIZES)
+  assert.equal(icons.find((icon) => icon.size === 48).path, iconPath(48))
+  for (const size of [48, 256]) {
+    const entries = parseContentsListing(listing(PAYLOAD.filter(([, , file]) => file !== iconPath(size))))
+    assert.throws(() => assertIconEntries(entries), new RegExp(`缺少 ${size}x${size} 的应用图标`), String(size))
+  }
+  // What electron-builder made of the single 1024px app-icon.png before: Ubuntu's
+  // hicolor theme has no 1024x1024 directory, so menus never found it.
+  const only1024 = PAYLOAD
+    .filter(([, , file]) => !/\/hicolor\/\d+x\d+\//.test(file))
+    .concat([
+      ['drwxr-xr-x', 'root/root', './usr/share/icons/hicolor/1024x1024/'],
+      ['drwxr-xr-x', 'root/root', './usr/share/icons/hicolor/1024x1024/apps/'],
+      ['-rw-r--r--', 'root/root', iconPath(1024)],
+    ])
+  assert.doesNotThrow(() => assertPayloadEntries(parseContentsListing(listing(only1024))))
+  assert.throws(() => assertIconEntries(parseContentsListing(listing(only1024))), /缺少 48x48 的应用图标/)
+})
+
+test('menu icons must be ordinary files in square size directories', () => {
+  // Icons named after some other program do not count towards ours.
+  const renamed = PAYLOAD.map(([mode, owner, file]) => [mode, owner, file.replace('/apps/xingmang-ai-manager.png', '/apps/other.png')])
+  assert.throws(() => assertIconEntries(parseContentsListing(listing(renamed))), /缺少 48x48/)
+  const linked = payloadWith(([, owner, file]) => (file === iconPath(48) ? ['lrwxrwxrwx', owner, `${file} -> ../../256x256/apps/xingmang-ai-manager.png`] : null))
+  assert.throws(() => assertIconEntries(linked), /不是普通文件/)
+  const oblong = parseContentsListing(listing([...PAYLOAD, ['-rw-r--r--', 'root/root', './usr/share/icons/hicolor/48x96/apps/xingmang-ai-manager.png']]))
+  assert.throws(() => assertIconEntries(oblong), /不是正方形/)
+})
+
+test('each menu icon really is the size its directory promises', () => {
+  assert.deepEqual(pngDimensions(pngHeader(48, 48)), { width: 48, height: 48 })
+  const icon = { path: iconPath(48), size: 48 }
+  assert.doesNotThrow(() => assertIconFile(icon, pngHeader(48, 48)))
+  assert.throws(() => assertIconFile(icon, pngHeader(1024, 1024)), /实际是 1024x1024，和所在目录的 48x48 对不上/)
+  assert.throws(() => assertIconFile(icon, pngHeader(48, 47)), /对不上/)
+  assert.throws(() => assertIconFile(icon, Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>')), /48x48\/apps\/xingmang-ai-manager\.png 不是 PNG 文件/)
+  assert.throws(() => assertIconFile(icon, pngHeader(48, 48, { type: 'IDAT' })), /缺少 IHDR/)
+  assert.throws(() => assertIconFile(icon, pngHeader(48, 48).subarray(0, 20)), /不是 PNG 文件/)
 })
 
 test('postinst must always make chrome-sandbox setuid root', () => {

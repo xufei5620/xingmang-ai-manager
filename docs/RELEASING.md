@@ -204,11 +204,11 @@ $env:XINGMANG_UPDATE_URL = 'https://updatesnew.shenfengwl.fun/xingmang-manager/'
 yoyo 2026-12-03 定：0.2.27 起每版出两套包，星芒站一套、历史站一套。打包时用 `XINGMANG_PACKAGE_SITE` 选，只认 `xm` 和 `api`，不写就是 `xm`，拼错直接不出包。
 
 - **星芒站那套（不写或 `xm`）**：跟加这个开关以前完全一样，包里一个字节都不差（`scripts/macos-build-config.test.cjs` 钉住）。
-- **历史站那套（`api`）**：更新地址是 `https://updatesnew.shenfengwl.fun/xingmang-manager-api/`（同一个桶、另一个目录，`latest.yml`、`latest-mac.yml`、`service-status.json` 各一份）；包里的 `package.json` 多一项 `xingmangPackageSite: 'api'`，主进程据此让登录框默认历史账号、没登录时的客服用历史站的、「打开下载页」和 Claude 桌面端「下载离线安装包」去 docs-sub（`electron/package-site.ts`）。Windows 线路2 的洛杉矶镜像只放行星芒站目录里的文件，历史站那套不换镜像，一律走线路1。
-- 两套的应用身份、名字、图标、安装文件名、Mac 签名证书都一样：一台电脑上只有一个星芒，装另一套直接覆盖，账号和设置都留着。两套都能登两种账号，这一条不能拿掉：0.2.26 及以前的客户端只认星芒站目录的 `latest.yml`，老的历史账号客户都挂在上面。
+- **历史站那套（`api`）**：更新地址是 `https://updatesnew.shenfengwl.fun/xingmang-manager-api/`（同一个桶、另一个目录，`latest.yml`、`latest-mac.yml`、`service-status.json` 各一份）；包里的 `package.json` 多一项 `xingmangPackageSite: 'api'`，主进程据此只认历史账号（2026-12-04 起，见下一条）、没登录时的客服用历史站的、「打开下载页」和 Claude 桌面端「下载离线安装包」去 docs-sub（`electron/package-site.ts`）。Windows 线路2 的洛杉矶镜像只放行星芒站目录里的文件，历史站那套不换镜像，一律走线路1。
+- 两套的应用身份、名字、图标、安装文件名、Mac 签名证书都一样：一台电脑上只有一个星芒，装另一套直接覆盖，账号和设置都留着。
+- **2026-12-04 起两套各认一种账号、互不提对方**（yoyo 定）：星芒站那套只登星芒账号，历史站那套只登历史账号、不能注册；界面里不出现另一套的账号名，也不给另一套的下载地址，更新说明里不写这件事。0.2.26 及以前的客户端只认星芒站目录的 `latest.yml`，老的历史账号客户第一次升级装上的是星芒站那套：本机存的是历史账号时不恢复它，打开是平常的欢迎页（`electron/realm-account-service.ts` 的 `accountSite`）。两套各升各的：星芒站那套只读星芒站目录、历史站那套只读历史站目录，不按电脑上存的账号换目录（yoyo 2026-12-04「拆过桥」）。
 - 显式给的 `XINGMANG_UPDATE_URL` 是另一个站的标准目录时拒绝出包（`resolvePackageUpdateUrl`），发布前置检查读的也是这一包要发去的那个目录。Linux 暂时只出星芒站那套。
-- `npm run release:build:unsigned`、`npm run dist:mac:free` 都认这个变量；publish-release 每次出两套、各传各的目录（见第 5 节「两个站，两套包」）。COS 同步和教程站另做，做好前历史站那套只在更新目录里。
-- **过桥**：0.2.27 起星芒站那套的 Windows、Mac 正式包，在电脑上只存了历史账号（一个星芒账号都没有）时，每次检查更新改读历史站目录，下一次更新装上的就是历史站那套，以后由那套读自己的目录（`electron/update-feed-route.ts` 的 `createUpdateFeedRouter`）。历史站目录里的清单（`latest.yml` / `latest-mac.yml`）或 `service-status.json` 读不到（404）、连不上、安装包下不成，这一次都退回星芒站目录，下一次检查再试，所以历史站目录空着也不会断更新。上历史站目录时**清单和状态文件都要放**：只有清单没有状态文件，过桥的电脑照样跟星芒站目录走；publish-release 换清单之前两样都已经传好，历史站目录里原来没有状态文件时整份抄星芒站那份（第 5 节「两个站，两套包」）。存了星芒账号、一个账号没存的电脑照旧读星芒站目录。历史站目录的版本比本机旧时不会降级（只有本机版本被撤回才放开降级，`updater.ts` 的 `checkWatched`）。
+- `npm run release:build:unsigned`、`npm run dist:mac:free` 都认这个变量；publish-release 每次出两套、各传各的目录（见第 5 节「两个站，两套包」）。COS 同步两套都传（历史站那套进 `xingmang/api/`，见 `docs/COS-SYNC.md`），教程站 docs-sub 给历史站那套。
 
 ## 4. 静态更新目录
 
@@ -347,9 +347,9 @@ yoyo 2026-12-03 选「两包」：每版出星芒站、历史站两套包（第 
 
 - **出包**：Windows 是两个并排的作业（作业名括号里是 `xm` / `api`），每个作业出完包先核一遍这套包确实是它那个站的（`scripts/verify-package-site.cjs`：更新地址、包里写的站都要对），任何一个红了这次就不发。Mac 在同一个作业里先后出两套、各核一遍，所以还是批一次；出包时间大约多一倍。Linux 只出星芒站那套。
 - **上传前那道关按站分开**（`scripts/publish-guard.cjs --site`）：每个站对照它自己目录里的清单和撤回名单；两套还要同一个版本、同一组平台、安装包一个字节都不共用（打成同一套就停下）。占 tag 那一步也读两个站的清单和撤回名单。
-- **历史站的状态文件要完整**：历史站目录里还没有 `service-status.json` 时（第一次两站一起发），写分批放量那一步先照星芒站线上那份整份抄一份（维护提示、远程开关、分组对照、型号表、撤回名单、最低版本），再写放量，快修选 100 也照样写：过桥的星芒包读历史站目录时全按这一份（#2272），只有清单、或者只有放量那一项都不行。
+- **历史站的状态文件要完整**：历史站目录里还没有 `service-status.json` 时（第一次两站一起发），写分批放量那一步先照星芒站线上那份整份抄一份（维护提示、远程开关、分组对照、型号表、撤回名单、最低版本），再写放量，快修选 100 也照样写：历史站那套的撤回、最低版本、远程开关全按这一份，只有清单、或者只有放量那一项都不行。
 - **上传顺序照旧，两个站一步一步走**：两个站的安装包都传完 → 两个站都逐字节复核 → 两个站都写好分批放量、核对读得到 → 两个站的清单都先备份 → 最后才换两个站的清单。换清单之前哪一步停下，两个站的客户都还看不到这一版。之后每个站、每个平台各跑一次 `update:verify-feed --site=…`。
-- **只有星芒站那套的**：GitHub Release 上的安装包、COS 同步、教程站下载页、Sentry 的 source map（两套同一份代码）。出处证明两套都签（`attest` 里两步）。
+- **只有星芒站那套的**：GitHub Release 上的安装包、Sentry 的 source map（两套同一份代码）。出处证明两套都签（`attest` 里两步）。COS 同步两套都传：星芒站那套由 `cos-sync` 传进 `xingmang/`，历史站那套由同时跑的 `cos-sync-api` 传进 `xingmang/api/`；教程站 docs-new 给星芒站那套、docs-sub 给历史站那套（教程仓库 `sites/downloads/README.md`）。
 - **第一次两站一起发之前要确认的**（推测，都没在线上核过）：
   1. R2 凭据要能写 `xingmang-manager-api/`（下面「release 环境要先配好」原来只写了 `xingmang-manager/`）。写不进去时停在传历史站安装包那一步，两个站的清单都还没动，客户看不到任何变化；改好凭据用 **Re-run failed jobs** 重跑。
   2. 历史站目录里没有的文件要回真的 404（第 4 节），不能回 403 或网页：发布、回退、service-status 都靠 404 认「还没有」。
@@ -381,7 +381,7 @@ yoyo 2026-12-03 选「两包」：每版出星芒站、历史站两套包（第 
 4. 从 `hotfix/<新版本号>` 分支点 Run workflow（Use workflow from 选这个分支），版本号填新版本号，平台选 `both`（Linux 开关打开以后选 `all`），「上传以后先推给多少」全量推的选 `100`、只放两成的保持 `20`。
 5. 第一次批准以后等两个出包作业跑绿，从这次运行的 Artifacts 下载 `windows-release-<版本号>` 和 `macos-release-<版本号>`，各装一台测试电脑，只验出事的那条路，过了再批第二次。
 6. 上传跑完，这次运行会显示红叉：那是发布作业后面的 `cos-sync` 被环境拒掉了（`sentry-sourcemaps` 挂的 `sentry` 环境也只放行 main，0.2.26 时一样红，崩溃报告里这一版的报错位置对不回源码，不影响客户），**客户已经收到**，看 publish 作业是绿的、GitHub Release 建好了就行。publish 自己红在「下载复核」那一步（0.2.26 第一次是下载源中途断开连接，curl 报 92）时，清单还没换，客户什么都没收到：点 **Re-run failed jobs**，用的是同一批包，要产品所有者再批一次 release。全量推的，Windows、Mac 真机都过了，跑 service-status，「最低版本」填新版本号，其余留空。批之前运行页面会打一条黄色提示「包出来还不满一天」，提示里只提到服务端先改了那种情况；快修通道两个平台真机都过了的，照常批。批完照「分批放量」第 2 步打开两个地址，核对 `minimumVersion` 都是新版本号。强制更新管得到谁、管不到谁见 `docs/SERVICE-STATUS.md`「强制更新（最低版本）」：0.2.11 及以后、开着窗口的电脑当场被拦去更新；窗口一直缩在托盘里的照旧停着（#1380）；0.2.10 及更早不认最低版本。
-7. 补传 COS、刷新教程站：从 main 跑一次 `sync-published-manager-cos`，「标签」填 `v<新版本号>`（0.2.22 传了 43 分钟）。它跑绿以后马上跑一次教程站的 `sites`：打开 https://github.com/xufei5620/codex-tutorial-cn/actions/workflows/sites.yml → **Run workflow** → 分支选 `main` → **Run workflow**；一两分钟后打开下载页按 Ctrl+F5，Windows、Mac 的下载都应该是新版本。不点的话要等教程站下一次定时运行（一天约 3 次），这段时间新客户下到的还是上一版。
+7. 补传 COS、刷新教程站：从 main 跑一次 `sync-published-manager-cos`，「标签」填 `v<新版本号>`（0.2.22 传了 43 分钟）。它跑绿以后马上跑一次教程站的 `sites`：打开 https://github.com/xufei5620/codex-tutorial-cn/actions/workflows/sites.yml → **Run workflow** → 分支选 `main` → **Run workflow**；一两分钟后打开下载页按 Ctrl+F5，Windows、Mac 的下载都应该是新版本。不点的话要等教程站下一次定时运行（一天约 3 次），这段时间新客户下到的还是上一版。手动导入只认 GitHub 发布页，发布页上只有星芒站那套，所以历史站那套补不进 COS（`cos-sync-api` 和 `cos-sync` 一样被环境拒掉）：docs-sub 先停在历史站那套的上一版，客户装上以后照常自动更新到新版，下一次从 main 发版时 COS 一起跟上。
 8. 收尾：产品所有者删掉第 3 步加的那条规则。往 main 提一个 PR，把这一版的 `CHANGELOG.md` 那一节并进去，删掉 main 上已经随这一版发出去的那几个分片（0.2.22 是 #1466）；main 上别的分片要是也写了这个修复（0.2.22 时还有一条写着「不会再报支付页面打开失败」），把那半句改掉（客户看得到的字，照常先给产品所有者看），免得下一版的更新说明再说一遍。`release-notes.md` 那一节这时并不进去：门禁要它的第一节是「未发布」或 `package.json` 的版本号，main 还停在上一版的版本号上。留到 main 下一次定版，`changelog:collect` 汇总出新的一节以后，把 `git show v<热修版本号>:release-notes.md` 里那一节原样插在新一节和上一版之间。
 
 #### 分批放量（每次都做，2026-10-28 起写进发版工作流）

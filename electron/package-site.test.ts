@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { apiSiteAppReleaseDownloadUrl, appReleaseDownloadUrl, appReleaseDownloadUrlFor } from './app-download-page'
-import { defaultAccountSiteIdFor, resolvePackageSite } from './package-site'
+import { accountSiteFor, resolvePackageSite } from './package-site'
 
 describe('package site', () => {
   it('reads only an exact history-site marker, so an unmarked or garbled package behaves like before', () => {
@@ -10,10 +10,10 @@ describe('package site', () => {
     }
   })
 
-  it('opens the login on the historical account only in the history-site package', () => {
-    expect(defaultAccountSiteIdFor('api')).toBe('solov-api')
-    expect(defaultAccountSiteIdFor('xm')).toBe('solov')
-    expect(defaultAccountSiteIdFor(undefined)).toBe('solov')
+  it('takes only the historical account in the history-site package and only the main account otherwise', () => {
+    expect(accountSiteFor('api')).toBe('solov-api')
+    expect(accountSiteFor('xm')).toBe('solov')
+    expect(accountSiteFor(undefined)).toBe('solov')
   })
 
   it('sends each package to the download section of its own tutorial site', () => {

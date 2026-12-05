@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { updateNetworkFailureMessages } from './network-failure'
 import { parseServiceStatus, type ServiceStatus } from './service-status'
 import { UPDATE_SIGNATURE_FIELD, buildUpdateSignaturePayload, verifyUpdateEntrySignature } from './update-package-signature'
-import { buildIntelMacUpdateInfo, createSharedDirectRetry, createUpdaterService, decideUpdateOffer, resolveDownloadedPackageBytes, resolveGatedRequiredVersion, downloadRateWindowMs, recordDownloadProgressSample, resolveAverageDownloadRate, resolveDownloadRateAt, resolveDownloadSecondsRemaining, describeUnrecognizedUpdateFailure, isMacUpdateSignatureRejection, isOlderVersion, isTransientDownloadFailure, requiredUpdateDiskBytes, resolveDownloadRetryDelay, rollbackFloorVersion, resolveRequiredVersion, resolveUpdateDiskShortfall, resolveUpdatePackageBytes, updateDiskFallbackBytes, updateDiskMinimumBytes, updateCheckStallMs, updateDownloadCancelWaitMs, updateDownloadRetryStallMs, updateDownloadSettleMs, updateDownloadStallMs, updateDownloadRetryDelaysMs, updateDownloadWatchMs, updateHandoffBlockedCode, updateHandoffBlockedMessage, updateHandoffQuitTimeoutCode, updateInstallCancelledMessage, updateInstallNotQuitMessage, updatePackageChangedMessage, updatePreviousInstallFailedMessage, updateSignatureRejectedCode, type UpdateClient, type UpdateDownloadCancellation, type UpdateDownloadMeasure, type UpdateDownloadRetry, type UpdateDownloadStall, type UpdaterRuntime, type UpdaterService } from './updater'
+import { buildIntelMacUpdateInfo, createSharedDirectRetry, createUpdaterService, decideUpdateOffer, resolveDownloadedPackageBytes, resolveGatedRequiredVersion, downloadRateWindowMs, recordDownloadProgressSample, resolveAverageDownloadRate, resolveDownloadRateAt, resolveDownloadSecondsRemaining, describeUnrecognizedUpdateFailure, isMacUpdateSignatureRejection, isOlderVersion, isTransientDownloadFailure, requiredUpdateDiskBytes, resolveDownloadRetryDelay, rollbackFloorVersion, resolveRequiredVersion, resolveUpdateDiskShortfall, resolveUpdatePackageBytes, updateDiskFallbackBytes, updateDiskMinimumBytes, updateCheckStallMs, updateDownloadCancelWaitMs, updateDownloadRetryStallMs, updateDownloadSettleMs, updateDownloadStallMs, updateDownloadRetryDelaysMs, updateDownloadWatchMs, updateHandoffBlockedCode, updateHandoffBlockedMessage, updateHandoffQuitTimeoutCode, updateInstallCancelledMessage, updateInstallNotQuitMessage, updatePackageChangedMessage, updatePreviousInstallFailedMessage, systemInstallerNotQuitMessage, updateSignatureRejectedCode, type UpdateClient, type UpdateDownloadCancellation, type UpdateDownloadMeasure, type UpdateDownloadRetry, type UpdateDownloadStall, type UpdaterRuntime, type UpdaterService } from './updater'
 
 // What electron-updater's Provider.resolveFiles hands MacUpdater.filterFilesForArch.
 interface ResolvedUpdateFile {
@@ -1382,7 +1382,7 @@ describe('update feed line', () => {
   })
 
   it('waits for an asynchronous feed choice before it reads the status file of that feed', async () => {
-    // 星芒站那套包的「过桥」：先看一眼账号库才知道读哪个目录，状态文件要读选好的那个目录里的。
+    // 宿主异步选好目录以后，状态文件要读选好的那个目录里的。
     const client = new FakeUpdater()
     const order: string[] = []
     client.checkForUpdates.mockImplementation(async () => {
@@ -1414,7 +1414,7 @@ describe('update feed line', () => {
 
   it('re-arms the downgrade guard after every feed switch, including the retry on the default feed', async () => {
     // 换地址那一步（不管是 prepare 选目录，还是没查通退回默认目录）哪怕顺手打开了降级（electron-updater 设 channel
-    // 就会），真去查的那一刻也要按撤回名单重设：过桥那个目录的版本可能比本机旧，不能被当成「新版本」装回去。
+    // 就会），真去查的那一刻也要按撤回名单重设：换过去的目录版本可能比本机旧，不能被当成「新版本」装回去。
     const client = new FakeUpdater()
     const seen: boolean[] = []
     client.checkForUpdates.mockImplementationOnce(async () => {
@@ -4770,7 +4770,7 @@ describe('system installer channel (Linux .deb)', () => {
 
   it('hands the verified package to the system installer, then quits, and never runs electron-updater install', async () => {
     const client = new FakeUpdater()
-    const openSystemInstaller = vi.fn(async (_packagePath: string) => undefined)
+    const openSystemInstaller = vi.fn(async (_updatePackage: { path: string; sha512: string; version: string }) => undefined)
     const quitAfterSystemInstaller = vi.fn()
     const prepareInstallQuit = vi.fn(async () => undefined)
     const runtime = linuxRuntime({ openSystemInstaller, quitAfterSystemInstaller, prepareInstallQuit })
@@ -4782,7 +4782,9 @@ describe('system installer channel (Linux .deb)', () => {
     expect(service.install()).toEqual({ accepted: true })
     await vi.waitFor(() => expect(quitAfterSystemInstaller).toHaveBeenCalledOnce())
     expect(prepareInstallQuit).toHaveBeenCalledOnce()
-    expect(openSystemInstaller).toHaveBeenCalledWith(debFile)
+    // The host re-verifies whatever copy it hands over against the digest the
+    // publisher signed, so it gets that digest along with the path (S1).
+    expect(openSystemInstaller).toHaveBeenCalledWith({ path: debFile, sha512: 'deb-digest', version: '1.1.0' })
     expect(client.quitAndInstall).not.toHaveBeenCalled()
     expect(client.autoInstallOnAppQuit).toBe(false)
     service.dispose()
@@ -4804,7 +4806,7 @@ describe('system installer channel (Linux .deb)', () => {
     const client = new FakeUpdater()
     const quitAfterSystemInstaller = vi.fn()
     const installQuitAborted = vi.fn()
-    const openSystemInstaller = vi.fn(async (_packagePath: string): Promise<void> => {
+    const openSystemInstaller = vi.fn(async (_updatePackage: { path: string }): Promise<void> => {
       throw Object.assign(new Error('无法打开本机的安装程序。请点击「重新安装」重试；如仍无法解决，请联系客服。'), { code: 'UPDATE_SYSTEM_INSTALLER_FAILED' })
     })
     const service = createUpdaterService(client, linuxRuntime({ openSystemInstaller, quitAfterSystemInstaller, installQuitAborted, prepareInstallQuit: async () => undefined }))
@@ -4841,6 +4843,30 @@ describe('system installer channel (Linux .deb)', () => {
     service.dispose()
   })
 
+  it('sends a package that changed before the handoff back to the download step', async () => {
+    const client = new FakeUpdater()
+    const installQuitAborted = vi.fn()
+    const quitAfterSystemInstaller = vi.fn()
+    const openSystemInstaller = vi.fn(async () => {
+      throw Object.assign(new Error('changed'), { code: 'UPDATE_PACKAGE_CHANGED', detail: '交出去之前复核时安装包与签过名的 SHA-512 不一致' })
+    })
+    const service = createUpdaterService(client, linuxRuntime({ openSystemInstaller, installQuitAborted, quitAfterSystemInstaller }))
+    client.emit('update-downloaded', debInfo())
+    await vi.waitFor(() => expect(service.getState().phase).toBe('downloaded'))
+    service.install()
+    await vi.waitFor(() => expect(service.getState().phase).toBe('error'))
+    expect(service.getState()).toMatchObject({
+      failedStep: 'download',
+      error: { code: 'UPDATE_PACKAGE_CHANGED', message: updatePackageChangedMessage, detail: '交出去之前复核时安装包与签过名的 SHA-512 不一致' },
+    })
+    expect(installQuitAborted).toHaveBeenCalledOnce()
+    expect(quitAfterSystemInstaller).not.toHaveBeenCalled()
+    // The package that failed the check is gone from the updater's hands: no retry installs it.
+    expect(() => service.install()).toThrow()
+    expect(openSystemInstaller).toHaveBeenCalledOnce()
+    service.dispose()
+  })
+
   it('never hands over a package that was not verified', async () => {
     const client = new FakeUpdater()
     const openSystemInstaller = vi.fn(async () => undefined)
@@ -4871,7 +4897,10 @@ describe('system installer channel (Linux .deb)', () => {
         failedStep: 'install',
         error: { code: 'UPDATE_INSTALL_LAUNCH_TIMEOUT' },
       })
-      expect(service.getState().error?.message).toContain('安装窗口已打开')
+      expect(service.getState().error?.message).toBe(systemInstallerNotQuitMessage)
+      // It may be the system installer or the terminal fallback (S1): the
+      // wording must not name a button only one of them has.
+      expect(systemInstallerNotQuitMessage).not.toContain('点击「安装」')
       service.dispose()
     } finally {
       vi.useRealTimers()

@@ -122,7 +122,6 @@ import { CodexExtensionService, isCodexCliInstalled, sumSkillImportLeftoverSweep
 import { CodexSessionsService } from './codex-sessions'
 import type { NewApiCodexStartupTicket } from './new-api-client'
 import { buildAccountIdentity, createAccountIdentityTracker } from './account-identity-tracker'
-import type { AccountRealmId } from './realm-account'
 import { createRealmAccountService } from './realm-account-service'
 import { isRegularFile, resolveLinuxPasswordStore } from './linux-password-store'
 import { resolveLinuxImeSwitches } from './linux-ime'
@@ -226,7 +225,7 @@ import { buildStartupFailureDialog, classifyStorageFailure, dataDriveLetter } fr
 import { installMainWindowFrameNavigationGuard } from './platform/frame-navigation'
 import { codexDesktopStoreUrl } from './codex-desktop-install-failure'
 import { claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'
-import { resolvePackageSite } from './package-site'
+import { accountSiteFor, resolvePackageSite } from './package-site'
 import { createCodexRemote } from './bootstrap/codex-remote'
 import { createCodexRemoteKeepAwake } from './codex-remote-keep-awake'
 import { remoteChannelsReadyToEnable, type CodexRemoteReleaseAction } from './codex-remote-service'
@@ -1654,8 +1653,6 @@ if (!hasSingleInstanceLock) {
     let updateAccount: WindowsElevationCapability | null = null
     // 退出时自动装写下的「试过了」：Mac 关机抢在安装器装完之前时撤回（见 onPowerOff）。
     let quitInstallAttempt: QuitInstallAttempt | null = null
-    // 账号库比更新服务建得晚（见下面 createAccountStorage），先占个位。更新只问它存着的账号各是哪个站的（「过桥」）。
-    let storedAccounts: { list(): Promise<readonly { realmId: AccountRealmId }[]> } | null = null
     const { updaterService, serviceStatusMonitor, accelerationNodes, cliModelsAtLaunch, hiddenPaymentMethods } = updateFeed.createUpdater({
       managerDataDirectory,
       runtimeLog,
@@ -1668,7 +1665,6 @@ if (!hasSingleInstanceLock) {
       releaseGuardAtLaunch,
       updateQuitHandoff: () => updateQuitHandoff,
       setToolRouteRewriteMode: (mode) => { toolRouteRewriteMode = mode },
-      storedAccountRealms: async () => storedAccounts ? (await storedAccounts.list()).map((account) => account.realmId) : null,
     })
     // 分组对照跟着服务状态文件走：正在读就等这一次读完，不为它另发请求；这次没读到就用上一次读成功的那份。
     async function readAccountGroupHints(): Promise<AccountGroupHints | null> {
@@ -2023,7 +2019,6 @@ if (!hasSingleInstanceLock) {
       linuxPasswordStore,
       mainWindow: () => managedMainWindow,
     })
-    storedAccounts = vault
     const accountIdentity = createAccountIdentityTracker()
     let acceleration: ReturnType<typeof createAccelerationService> | undefined
     // 加速宿主建好才有（见下面 createAccelerationHostLoader），多数时候这次运行里一直是空的。
@@ -2044,6 +2039,8 @@ if (!hasSingleInstanceLock) {
     const accounts = createRealmAccountService({
       vault,
       createClient: createAccountClient,
+      // 两套包各认一种账号（yoyo 2026-12-04），另一种不登录、不恢复，保存的账号里也不列。
+      accountSite: accountSiteFor(packageSite),
       // The old files can only be read with the OS key; in session-only mode
       // there is nothing to import them into anyway.
       legacy: credentialPersistence === 'durable' ? { list: () => savedAccounts.list(), getSession: (id, origin) => savedAccounts.getSession(id, origin),
@@ -3521,7 +3518,10 @@ if (!hasSingleInstanceLock) {
         // Windows 正式版交给提权脚本（S01，bootstrap/updates.ts 同一个判断）：授权、核对都在退出之前，
         // 核对完由更新器自己发起退出，安装程序等星芒退出了才开始装。
         const windowsHandoff = process.platform === 'win32' && app.isPackaged
-        if (process.platform !== 'darwin' && !windowsHandoff) return
+        // Linux 交出去之前先复制到「下载」里、再核一遍、问系统默认程序（S1，linux-update-handoff.ts），
+        // 交出去了由更新器自己发起退出；马上退出的话安装窗口、命令窗口都还没起来。
+        const linuxHandoff = process.platform === 'linux' && updaterService.getState().installMethod === 'system-installer'
+        if (process.platform !== 'darwin' && !windowsHandoff && !linuxHandoff) return
         // Mac 的安装器在本进程里取包、校验，准备好了才自己退出重开；马上退出等于
         // 把它一起关掉，什么也装不上。等它给结果，期间窗口都收起来。和更新页那条
         // 一样先放掉画布、支付窗口，不然安装器发起的退出会被它们拦住。
@@ -3533,6 +3533,11 @@ if (!hasSingleInstanceLock) {
         }
         if (windowsHandoff) {
           runtimeLog.log('info', 'updater', 'install.quit-wait', '退出前等安装程序授权和核对，最多 20 秒')
+          return waitForWindowsUpdateHandoff(updaterService)
+        }
+        if (linuxHandoff) {
+          runtimeLog.log('info', 'updater', 'install.quit-wait', '退出前等安装包交给安装窗口或命令窗口，最多 20 秒')
+          // 跟 Windows 等的是同一件事：安装那一步报了失败，或者安装包要重下（复核没过、包没了）就照常退完。
           return waitForWindowsUpdateHandoff(updaterService)
         }
         app.hide()

@@ -732,22 +732,6 @@ describe('readServiceStatus', () => {
     }))
     await expect(readServiceStatus({ url, fetch, timeoutMs: 10 })).resolves.toBeNull()
   })
-
-  it('tells the caller only when the directory has no status file at all', async () => {
-    // 过桥那份靠它分辨「历史站目录还没备好」和「这次没读到」：只有前一种才把清单一起退回星芒站目录。
-    const notFound = vi.fn()
-    await expect(readServiceStatus({ url, notFound, fetch: async () => new Response('missing', { status: 404 }) })).resolves.toBeNull()
-    expect(notFound).toHaveBeenCalledOnce()
-    for (const fetch of [
-      async () => new Response('down', { status: 503 }),
-      async () => new Response('denied', { status: 403 }),
-      async () => { throw new TypeError('fetch failed') },
-      async () => jsonResponse('{"maintenance":null}'),
-    ]) {
-      await readServiceStatus({ url, notFound, fetch })
-    }
-    expect(notFound).toHaveBeenCalledOnce()
-  })
 })
 
 describe('readServiceStatus when the system proxy points at a proxy that is not running (PX-1)', () => {

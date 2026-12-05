@@ -46,6 +46,11 @@ export interface RealmAccountServiceOptions {
   /** 开机恢复第一次超时后，隔多久悄悄再试一次。缺省 3 秒；0 = 立即再试。 */
   startupRetryDelayMs?: number
   onChanged?(siteId: RealmAccountSiteId, session: RealmAccountSessionState): void
+  /**
+   * 这套包只认哪一种账号（package-site.ts 的 accountSiteFor）：另一种账号不登录、不恢复、不切换，
+   * 保存的账号列表里也不出现。缺省 = 两种都认（旧行为）。
+   */
+  accountSite?: RealmAccountSiteId
   legacy?: {
     list(): Promise<SavedAccountSummary[]>
     getSession(id: string, origin: string): Promise<NewApiPersistableSession | null>
@@ -127,6 +132,16 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     if (value !== 'solov' && value !== 'solov-api') throw new RealmAccountError('INVALID')
     return value
   }
+  const onlySite = options.accountSite === undefined ? null : site(options.accountSite)
+  function accepts(siteId: RealmAccountSiteId): boolean {
+    return onlySite === null || siteId === onlySite
+  }
+  function savedSite(saved: { realmId: AccountRealmId }): RealmAccountSiteId {
+    return site(accountRealms[saved.realmId].siteId)
+  }
+  function assertAccepted(siteId: RealmAccountSiteId): void {
+    if (!accepts(siteId)) throw new RealmAccountError('OTHER_PACKAGE')
+  }
   function assertReady(): void {
     if (busy) throw new RealmAccountError('BUSY')
   }
@@ -137,7 +152,8 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
   function session(): RealmAccountSessionState {
     const state = { ...active.client.getSessionState(), ...metadata() }
     // 界面据此留在首页、说「暂时连不上，登录还在」，而不是当成没登录退回欢迎页。
-    return stalled && !state.authenticated ? { ...state, restoring: { account: { ...stalled }, retrying: true } } : state
+    if (stalled && !state.authenticated) return { ...state, restoring: { account: { ...stalled }, retrying: true } }
+    return state
   }
   function markStalled(value: typeof stalled): void {
     if (stalled?.siteId === value?.siteId && stalled?.userId === value?.userId) return
@@ -195,7 +211,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     handle = { ...created, siteId, saved: null, persistence: Promise.resolve(), expiredAtRevision: null }
     return handle
   }
-  active = createHandle('solov')
+  active = createHandle(onlySite ?? 'solov')
 
   function validate(handle: RuntimeHandle, value: RealmSavedAccount, expected?: RealmSavedAccount): RealmSavedAccount {
     const saved = parseRealmSavedAccount(value)
@@ -316,6 +332,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
   }
   async function login(input: NewApiLoginInput & { siteId?: RealmAccountSiteId }): Promise<RealmAccountLoginResult> {
     const selected = input?.siteId === undefined ? undefined : site(input.siteId)
+    if (selected !== undefined) assertAccepted(selected)
     const captured = captureRealmLogin({ identifier: input?.username, password: input?.password, turnstileToken: input?.turnstileToken })
     return transition(async () => {
       // Exactly one account backend ever receives the plaintext password. The
@@ -324,7 +341,9 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       // attempt. Probing the other backend with the same secret would hand a
       // password the user only ever meant for one site to both of them.
       twoFactor = null
-      const siteId = selected ?? await options.vault.preferredLoginSite(captured.identifier) ?? 'solov'
+      const siteId = selected ?? await options.vault.preferredLoginSite(captured.identifier) ?? onlySite ?? 'solov'
+      // 本机记得这个账号名是另一种账号：密码只该交给那一站，这套包又不认它，那就哪儿都不发。
+      assertAccepted(siteId)
       const candidate = createHandle(siteId)
       try {
         let result: NewApiLoginResult
@@ -402,7 +421,8 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     return saved
   }
   async function restore(saved: RealmSavedAccount): Promise<boolean> {
-    const candidate = createHandle(site(accountRealms[saved.realmId].siteId))
+    assertAccepted(savedSite(saved))
+    const candidate = createHandle(savedSite(saved))
     try {
       if (!await prepare(() => candidate.restore(saved))) return false
       await promote(candidate, saved)
@@ -415,7 +435,10 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       const saved = await options.vault.active()
       if (!saved) { markStalled(null); return false }
       const userId = Number(saved.userId)
-      const owner = Number.isSafeInteger(userId) && userId > 0 ? { siteId: site(accountRealms[saved.realmId].siteId), userId } : null
+      const owner = Number.isSafeInteger(userId) && userId > 0 ? { siteId: savedSite(saved), userId } : null
+      // 另一套包的账号：不连服务、不续期、不删记录（续期会换掉库里的令牌，删了客户以后装回那一套也接不上），
+      // 当作没登录，界面照平常显示欢迎页（yoyo 2026-12-04「照办」：不加提示屏，两套里都看不到对方的任何信息）。
+      if (!accepts(savedSite(saved))) { markStalled(null); return false }
       restoring = owner
       try {
         try { if (await restoreAllowingOneTimeout(saved)) return true } catch (error) {
@@ -476,10 +499,11 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       await migrateLegacy()
       const saved = await options.vault.active()
       if (!saved) { markStalled(null); return false }
+      if (!accepts(savedSite(saved))) { markStalled(null); return false }
       const userId = Number(saved.userId)
-      const owner = Number.isSafeInteger(userId) && userId > 0 ? { siteId: site(accountRealms[saved.realmId].siteId), userId } : null
+      const owner = Number.isSafeInteger(userId) && userId > 0 ? { siteId: savedSite(saved), userId } : null
       const epoch = revision
-      const candidate = createHandle(site(accountRealms[saved.realmId].siteId))
+      const candidate = createHandle(savedSite(saved))
       restoring = owner
       let restored = false
       try {
@@ -543,7 +567,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
   }
   async function listSavedAccounts(): Promise<SavedAccountSummary[]> {
     await migrateLegacy()
-    return (await options.vault.list()).map((entry) => ({ id: savedAccountId(entry.origin, Number(entry.userId)),
+    return (await options.vault.list()).filter((entry) => accepts(savedSite(entry))).map((entry) => ({ id: savedAccountId(entry.origin, Number(entry.userId)),
       origin: entry.origin, userId: Number(entry.userId), username: entry.username, updatedAt: '' }))
   }
   async function removeSavedAccount(id: string): Promise<void> {
@@ -556,7 +580,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     // 里，攒到 50 个就登不进了（全面检测 Q11）。所以删成功后拿它注销一次，和重登同一账号覆盖掉
     // 旧凭据时（#476）是同一个请求。先删本机：本机删不掉就整体失败，账号照旧能切回去。
     // 注销不等、不报错，删没删成只看本机。用一个不接身份的客户端发，当前登录不受影响。
-    try { endSavedSession(options.createClient(site(accountRealms[saved.realmId].siteId), () => undefined), saved) } catch { /* best effort */ }
+    try { endSavedSession(options.createClient(savedSite(saved), () => undefined), saved) } catch { /* best effort */ }
   }
 
   // Methods are bound when called, not when a consumer obtains the function.

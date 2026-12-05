@@ -7,8 +7,10 @@ import { createSettingsQueue } from './settings-queue'
 import type { createAppApi } from './api'
 
 /** The auth form owns its draft while this panel changes only local route preferences. */
-export function AuthConnectionRoutes({ api, settings, onSettingsChanged, onBusyChange }: {
+export function AuthConnectionRoutes({ api, siteId, settings, onSettingsChanged, onBusyChange }: {
   api: ReturnType<typeof createAppApi>
+  /** 这一套包认的那种账号：只列它的线路。 */
+  siteId: 'solov' | 'solov-api'
   settings: AppSettingsV2
   onSettingsChanged: (settings: AppSettingsV2) => void
   onBusyChange: (busy: boolean) => void
@@ -33,6 +35,7 @@ export function AuthConnectionRoutes({ api, settings, onSettingsChanged, onBusyC
   return <>
     <ResultNotice error={error} />
     <RelayRouteSettings
+      siteId={siteId}
       settings={settings}
       disabled={pending}
       onChange={(patch) => void run(async () => {

@@ -44,9 +44,9 @@
 # 的包，校验照样全绿。所以每套包出完都拆开看一眼更新地址和包里写的站（scripts/verify-package-site.cjs），
 # 上传前再逐个比一遍两套安装文件的 SHA-512（scripts/publish-guard.cjs 的 --other-site），有一个一样就不传。
 #
-# GitHub 发布页、COS 同步（教程页的国内下载）和 Sentry 对照表还只认星芒站那套：两套文件同名，发布页
-# 挂不下两份；两套的 JS 是同一份源码同样编出来的，对照表一份就够；历史站那套进 COS 另做
-# （docs/RELEASING.md「两个站」）。出处证明两套都签。
+# GitHub 发布页和 Sentry 对照表还只认星芒站那套：两套文件同名，发布页挂不下两份；两套的 JS 是同一份
+# 源码同样编出来的，对照表一份就够。COS 同步（教程页的国内下载）两套都传，各进各的目录、各写各的
+# 清单（cos-sync、cos-sync-api 两个作业）。出处证明两套都签。
 #
 # ## Linux：先出包，开关打开才对外发
 #
@@ -1275,7 +1275,7 @@ jobs:
 
       # 历史站那套：Windows、macOS 出包作业每次都出两套，历史站那套下到 release-artifacts-api，下面
       # 每一步按站各做一遍、传进它自己的目录。Linux 只出星芒站那套。排在 Linux 后面：前三次下载
-      # 照旧是星芒站那套，cos-sync 同步的就是这三份（历史站那套进 COS 是下一步的事）。
+      # 照旧是星芒站那套，cos-sync 同步的就是这三份；这两份由 cos-sync-api 另传进 COS 的历史站目录。
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ needs.windows-build.result == 'success' }}
         with:
@@ -1572,8 +1572,8 @@ jobs:
       # 同一次发布重跑时（这次要发的清单线上已经是这一版）不改放量：这期间可能已经有人填过 0 停住。
       # 两个站各有一份状态文件，按站各算一份（星芒站写 rollout-status.json，历史站写
       # rollout-status-api.json），比例是同一个；哪个站要改就传哪个站的。历史站目录里还没有状态文件时
-      # （第一次两站一起发），照星芒站线上那份整份抄过来再写放量：过桥的星芒包读历史站目录时，维护提示、
-      # 远程开关、分组对照、型号表全按这一份（#2272），只写放量的半份不行。星芒站排在前面，它那份先读到。
+      # （第一次两站一起发），照星芒站线上那份整份抄过来再写放量：历史站那套的维护提示、
+      # 远程开关、分组对照、型号表全按这一份，只写放量的半份不行。星芒站排在前面，它那份先读到。
       - name: Decide how far this release reaches before the manifests switch
         id: rollout
         env:
@@ -1989,6 +1989,63 @@ jobs:
           XINGMANG_COS_MULTIPART_CONCURRENCY: ${{ vars.XINGMANG_COS_MULTIPART_CONCURRENCY || '8' }}
           XINGMANG_COS_ACCELERATE: ${{ vars.XINGMANG_COS_ACCELERATE || 'false' }}
         run: node scripts/sync-manager-release-cos.cjs --directory release-artifacts --version "$PACKAGE_VERSION"
+
+  # 历史站那套（0.2.27 起）同样进 COS，教程站 docs-sub 的下载按钮读它（docs-new 读上面 cos-sync 那份）。
+  # 两套安装文件同名，所以传进另一个目录 xingmang/api/、写另一份清单 xingmang/api/latest.json，
+  # 不碰星芒站那份。
+  #
+  # 单独成一个作业，跟 cos-sync 同时跑：GitHub 的机器往 COS 上海本来就慢（见 cos-sync 开头），两套排在
+  # 一个作业里要传两倍长；分开以后一套慢了、断了不拖另一套，失败了也各自单独重跑（Re-run this job），
+  # 理由和 cos-sync 一样别用 Re-run failed jobs。并发组自己一个：手动导入
+  # （sync-published-manager-cos）只从 GitHub 发布页导星芒站那套，碰不到这份清单。
+  # 条件和 cos-sync 一样只认 publish 成功，再加上这次出了 Windows 或 macOS：历史站那套没有 Linux，
+  # 只发 Linux 时没有东西可传。下载的两份和 publish 下的历史站那两份一字不差。
+  cos-sync-api:
+    needs: [publish, windows-build, macos-build, linux-build]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && vars.XINGMANG_COS_SYNC_ENABLED == 'true' && (needs.windows-build.result == 'success' || needs.macos-build.result == 'success') }}
+    concurrency:
+      group: cos-manager-publish-api
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    environment: cos-sync
+    timeout-minutes: 330
+    env:
+      PACKAGE_VERSION: ${{ needs.windows-build.outputs.version || needs.macos-build.outputs.version || needs.linux-build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Install locked script dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.windows-build.result == 'success' }}
+        with:
+          name: windows-release-api-${{ needs.windows-build.outputs.version }}
+          path: release-artifacts-api
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.macos-build.result == 'success' }}
+        with:
+          name: macos-release-api-${{ needs.macos-build.outputs.version }}
+          path: release-artifacts-api
+
+      - name: List what is about to be synchronized
+        run: ls -l release-artifacts-api
+
+      - name: Synchronize the history site set to Tencent COS
+        env:
+          COS_BUCKET: ${{ vars.COS_BUCKET || 'xingmang-downloads-1342302199' }}
+          COS_REGION: ${{ vars.COS_REGION || 'ap-shanghai' }}
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          XINGMANG_COS_MULTIPART_ENABLED: ${{ vars.XINGMANG_COS_MULTIPART_ENABLED || 'false' }}
+          XINGMANG_COS_MULTIPART_CONCURRENCY: ${{ vars.XINGMANG_COS_MULTIPART_CONCURRENCY || '8' }}
+          XINGMANG_COS_ACCELERATE: ${{ vars.XINGMANG_COS_ACCELERATE || 'false' }}
+        run: node scripts/sync-manager-release-cos.cjs --directory release-artifacts-api --version "$PACKAGE_VERSION" --site api
 
   # 出处证明（build provenance，2026-10-28 加，商业级差距报告 G21）：给这次真发出去的每个安装包
   # 签一份「是本仓库的 publish-release 在哪个提交上出的」的证明。证明存在 GitHub 上，签名记进

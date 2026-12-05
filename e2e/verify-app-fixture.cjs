@@ -270,6 +270,17 @@ function boot(config) {
     openedExternally: () => [...openedExternally],
     keyGroups: () => ({ xm: state.keys.xm.map((key) => key.group), api: state.keys.api.length }),
   }
+  // 两套包各认一种账号（yoyo 2026-12-04）：历史站那套是包里的 package.json 多一项 xingmangPackageSite: 'api'，
+  // 主进程开机 require('../package.json') 读它。这里先替那次 require 放好一份带标记的，其余照原样。
+  if (config.packageSite === 'api') {
+    const Module = require('node:module')
+    const manifestPath = path.join(config.projectRoot, 'package.json')
+    const manifest = new Module(manifestPath, null)
+    manifest.filename = manifestPath
+    manifest.loaded = true
+    manifest.exports = { ...require(manifestPath), xingmangPackageSite: 'api' }
+    require.cache[manifestPath] = manifest
+  }
   require(config.entry)
 }
 

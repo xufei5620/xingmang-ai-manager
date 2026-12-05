@@ -42,19 +42,20 @@ const gatewayBaseUrl = 'https://xm-direct.solov.cc'
 const managedKey: AntigravityManagedKey = {
   key: 'sk-antigravity-test-0123456789',
   group: 'Gemini',
-  models: ['gemini-4-argon', 'gemini-3.8-flash', 'gemini-4-hydrogen'],
+  models: ['gemini-4-argon', 'gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-neon-max', 'gemini-4-carbon'],
 }
 const writtenEnvironment: AntigravityGatewayEnvironment = {
   AGY_LLM_GATEWAY_URL: gatewayBaseUrl,
   AGY_LLM_GATEWAY_API_KEY: managedKey.key,
   AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai',
-  AGY_LLM_GATEWAY_MODELS: 'gemini-3.8-flash,gemini-4-argon,gemini-4-hydrogen',
+  AGY_LLM_GATEWAY_MODELS: 'gemini-4-neon,gemini-4-carbon,gemini-4-hydrogen,gemini-pro-orchestrator',
 }
 
 const windowsHome = 'C:\\Users\\yoyo'
 const windowsLocalAppData = 'C:\\Users\\yoyo\\AppData\\Local'
 const windowsCli = 'C:\\Users\\yoyo\\AppData\\Local\\agy\\bin\\agy.exe'
 const windowsDesktop = 'C:\\Users\\yoyo\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe'
+const windowsNetstat = 'C:\\Windows\\System32\\netstat.exe'
 const windowsWorkspace = 'D:\\projects\\demo'
 const macHome = '/Users/yoyo'
 const macCli = '/Users/yoyo/.local/bin/agy'
@@ -113,6 +114,8 @@ interface HarnessOptions {
   codesignExit?: number
   bundleExecutable?: string
   launchPid?: number
+  /** Windows 上 netstat 列出来的表；缺省一行 TCP 都没有（看不懂）。 */
+  netstat?: string
   overrides?: Partial<AntigravityServiceDependencies>
 }
 
@@ -181,7 +184,7 @@ function harness(options: HarnessOptions = {}): Harness {
       state.launches.push(plan)
       return options.launchPid ?? 4242
     },
-    resolveWindowsShell: () => ({ explorer: 'C:\\Windows\\explorer.exe', systemRoot: 'C:\\Windows' }),
+    resolveNetstatExecutable: () => windowsNetstat,
     resolvePowerShellExecutable: () => 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
     runCommand: async (spec, runOptions = {}) => {
       state.commands.push({ spec, options: runOptions })
@@ -196,6 +199,7 @@ function harness(options: HarnessOptions = {}): Harness {
       }
       if (spec.executable === '/usr/bin/plutil') return commandResult(spec, `${options.bundleExecutable ?? 'Antigravity'}\n`)
       if (spec.executable === '/bin/ps') return commandResult(spec, macProcesses)
+      if (spec.executable === windowsNetstat) return commandResult(spec, options.netstat ?? '')
       return commandResult(spec)
     },
     ...options.overrides,
@@ -412,6 +416,37 @@ describe('createAntigravityService install', () => {
     expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.failed')
   })
 
+  it('counts settings the script wrote before it was stopped as written, and announces them again in the background', async () => {
+    // 12-04 yoyo 真机：装好以后通知窗口拖过时限，弹了一整屏命令，卡片上却已是「当前账号」。
+    const stopped = new Error('无法确认 Antigravity 的连接设置是否已写入，请重试', { cause: new Error('Command failed: powershell.exe') })
+    const announceWindowsEnvironment = vi.fn(async () => undefined)
+    const h = harness({
+      files: [windowsDesktop],
+      stored: writtenEnvironment,
+      overrides: {
+        announceWindowsEnvironment,
+        writeWindowsEnvironment: async (environment, options) => {
+          options?.unannounced?.(stopped)
+          return 'written'
+        },
+      },
+    })
+    const result = await h.service.install('desktop', resolveKey)
+    expect(result).toEqual({ status: { supported: true, cliInstalled: false, desktopInstalled: true, configured: true } })
+    await vi.waitFor(() => expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.announced'))
+    expect(announceWindowsEnvironment).toHaveBeenCalledOnce()
+    expect(h.logs).toContainEqual(expect.objectContaining({ level: 'warn', event: 'antigravity.settings.unannounced', detail: { error: stopped } }))
+  })
+
+  it('logs the whole failure, cause included, when the settings were not written', async () => {
+    const cause = Object.assign(new Error('Command failed: powershell.exe'), { killed: true })
+    const failure = new Error('无法确认 Antigravity 的连接设置是否已写入，请重试', { cause })
+    const h = harness({ files: [windowsDesktop], overrides: { writeWindowsEnvironment: async () => { throw failure } } })
+    const result = await h.service.install('desktop', resolveKey)
+    expect(result.configureError).toBe('无法确认 Antigravity 的连接设置是否已写入，请重试')
+    expect(h.logs).toContainEqual(expect.objectContaining({ event: 'antigravity.settings.failed', detail: { target: 'desktop', error: failure } }))
+  })
+
   it('does not write settings when the install itself fails', async () => {
     const installCli = vi.fn(async () => { throw new Error('下载失败') })
     const key = vi.fn(resolveKey)
@@ -500,14 +535,18 @@ describe('createAntigravityService openDesktop on Windows', () => {
     expect(h.writes).toEqual([])
   })
 
-  it('writes settings and hands the unsigned app to Explorer without a signature check', async () => {
+  // yoyo 12-04「反重力Windows中文」：不再交给资源管理器（带不上调试口参数），星芒直接起它，设置在环境里直接交过去。
+  it('writes settings and starts the unsigned app itself with the settings in its environment, without a signature check', async () => {
     const verifyWindowsCli = vi.fn()
     const h = harness({ files: [windowsDesktop], overrides: { verifyWindowsCli } })
     await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
     expect(h.queueKeys).toEqual([antigravityDesktopLaunchQueueKey])
     expect(h.writes).toEqual([writtenEnvironment])
-    expect(h.launches).toEqual([expect.objectContaining({ executable: 'C:\\Windows\\explorer.exe', argv: [windowsDesktop], cwd: 'C:\\Windows', windowsHide: true })])
-    expect(h.launches[0].env.AGY_LLM_GATEWAY_API_KEY).toBeUndefined()
+    // A GUI program started hidden would never show its window.
+    expect(h.launches).toEqual([expect.objectContaining({ executable: windowsDesktop, argv: [], cwd: windowsHome, windowsHide: false })])
+    expect(h.launches[0].env).toEqual(expect.objectContaining(writtenEnvironment))
+    expect(h.launches[0].argv.join(' ')).not.toContain(managedKey.key)
+    expect(h.launches.some((plan) => /explorer\.exe$/i.test(plan.executable))).toBe(false)
     expect(verifyWindowsCli).not.toHaveBeenCalled()
     const probe = h.commands.find((entry) => entry.spec.executable.endsWith('powershell.exe'))
     expect(probe?.options).toEqual(expect.objectContaining({ trustedOnly: true }))
@@ -530,7 +569,8 @@ describe('createAntigravityService openDesktop on Windows', () => {
   it('brings a running app forward when the settings did not change', async () => {
     const h = harness({ files: [windowsDesktop], runningWindows: [windowsDesktop], writeOutcome: 'unchanged' })
     await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
-    expect(h.launches).toHaveLength(1)
+    // The second copy hands over to the running one and quits.
+    expect(h.launches).toEqual([expect.objectContaining({ executable: windowsDesktop, argv: [] })])
   })
 
   it('still opens when it cannot tell whether the app is running', async () => {
@@ -549,6 +589,68 @@ describe('createAntigravityService openDesktop on Windows', () => {
       await expect(h.service.openDesktop(resolveKey), change).resolves.toEqual({ opened: false, closeFirst: true })
       expect(h.launches, change).toEqual([])
     }
+  })
+
+  it('waits for an announcement still going out before handing the app to Explorer', async () => {
+    let finish: () => void = () => undefined
+    const announceWindowsEnvironment = vi.fn(() => new Promise<void>((resolve) => { finish = resolve }))
+    const h = harness({
+      files: [windowsDesktop],
+      overrides: {
+        announceWindowsEnvironment,
+        writeWindowsEnvironment: async (environment, options) => {
+          h.writes.push(environment)
+          options?.unannounced?.(new Error('stopped'))
+          return 'written'
+        },
+      },
+    })
+    const opening = h.service.openDesktop(resolveKey)
+    await vi.waitFor(() => expect(announceWindowsEnvironment).toHaveBeenCalledOnce())
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(h.launches).toEqual([])
+    finish()
+    await expect(opening).resolves.toEqual({ opened: true })
+    expect(h.launches).toHaveLength(1)
+  })
+
+  it('still opens once a second try at the announcement fails too, and only logs it', async () => {
+    const h = harness({
+      files: [windowsDesktop],
+      overrides: {
+        announceWindowsEnvironment: async () => { throw new Error('stopped again') },
+        writeWindowsEnvironment: async (_environment, options) => {
+          options?.unannounced?.(new Error('stopped'))
+          return 'written'
+        },
+      },
+    })
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(h.logs.map((entry) => entry.event)).toEqual(expect.arrayContaining(['antigravity.settings.unannounced', 'antigravity.settings.announce-failed']))
+  })
+
+  it('asks to close an app started before a late announcement went out, even when the settings stopped changing', async () => {
+    let now = 1_000
+    let finish: () => void = () => undefined
+    const h = harness({
+      files: [windowsDesktop],
+      // 写完、补发的通知还没发完时从开始菜单打开的那一份：资源管理器还没换上新设置。
+      runningWindows: [windowsProcess(windowsDesktop, 1_500)],
+      overrides: {
+        now: () => now,
+        announceWindowsEnvironment: () => new Promise<void>((resolve) => { finish = resolve }),
+        writeWindowsEnvironment: async (_environment, options) => {
+          options?.unannounced?.(new Error('stopped'))
+          return 'written'
+        },
+      },
+    })
+    await h.service.configure(resolveKey)
+    now = 2_000
+    finish()
+    h.deps.writeWindowsEnvironment = async () => 'unchanged'
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
+    expect(h.launches).toEqual([])
   })
 
   it('does not open when the key cannot be resolved', async () => {
@@ -708,12 +810,120 @@ describe('createAntigravityService opening the desktop app in Chinese', () => {
     expect(h.watches).toEqual([])
   })
 
-  it('does not change the Windows launch, which goes through Explorer without arguments', async () => {
-    const h = chineseHarness({ platform: 'win32', directories: [], files: [windowsDesktop] })
+})
+
+// yoyo 12-04「反重力Windows中文」：Windows 上星芒直接起 Antigravity.exe，带同样的本机调试口，口归谁问 netstat。
+describe('createAntigravityService opening the desktop app in Chinese on Windows', () => {
+  const packPath = resolveBundledAntigravityChinesePackPath(process.cwd())
+
+  function windowsChineseHarness(options: HarnessOptions = {}) {
+    const watches: Array<{ options: AntigravityDesktopChineseOptions, stop: ReturnType<typeof vi.fn> }> = []
+    const pickDebugPort = vi.fn(async () => 41234)
+    const isDebugPortOpen = vi.fn(async () => true)
+    const watchDesktopChinese = vi.fn((watchOptions: AntigravityDesktopChineseOptions): AntigravityDesktopChineseWatch => {
+      const stop = vi.fn()
+      watches.push({ options: watchOptions, stop })
+      return { settled: new Promise(() => undefined), stop }
+    })
+    const harnessOptions: HarnessOptions = {
+      files: [windowsDesktop], ...options,
+      overrides: { desktopChinesePackPath: packPath, pickDebugPort, watchDesktopChinese, isDebugPortOpen, ...options.overrides },
+    }
+    const h = harness(harnessOptions)
+    // The process probe reads this on every call.
+    function setRunning(entries: WindowsProcessEntry[]): void {
+      harnessOptions.runningWindows = entries
+    }
+    return Object.assign(h, { watches, pickDebugPort, isDebugPortOpen, setRunning })
+  }
+
+  it('starts the app itself with a loopback debugging port and watches the process it started', async () => {
+    const h = windowsChineseHarness({
+      netstat: [
+        '  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1100',
+        '  TCP    127.0.0.1:41234        0.0.0.0:0              LISTENING       4242',
+      ].join('\r\n'),
+    })
     await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
-    expect(h.launches[0].argv).toEqual([windowsDesktop])
+    expect(h.launches).toEqual([expect.objectContaining({ executable: windowsDesktop, argv: ['--remote-debugging-port=41234'], windowsHide: false })])
+    expect(h.launches[0].env).toEqual(expect.objectContaining(writtenEnvironment))
+    expect(h.watches).toHaveLength(1)
+    const watched = h.watches[0].options
+    expect(watched).toEqual(expect.objectContaining({ port: 41234, processId: 4242 }))
+    expect(watched.injection).toContain('"depth":"deep"')
+    expect(h.launches[0].argv.join(' ')).not.toContain(managedKey.key)
+    expect(watched.injection).not.toContain(managedKey.key)
+    expect(h.logs).toContainEqual(expect.objectContaining({ event: 'antigravity.desktop.opened', detail: expect.objectContaining({ chinese: true }) }))
+
+    // Each round first asks whether anyone listens at all, then netstat says who.
+    expect(watched.portOpen).toBe(h.isDebugPortOpen)
+    await expect(watched.resolveListeners(41234)).resolves.toEqual([{ processId: 4242, address: '127.0.0.1:41234' }])
+    const lookup = h.commands.find((entry) => entry.spec.executable === windowsNetstat)
+    expect(lookup?.spec.argv).toEqual(['-a', '-n', '-o'])
+    expect(lookup?.options).toEqual(expect.objectContaining({ trustedOnly: true, windowsHide: true }))
+  })
+
+  it('treats a netstat table it cannot read as a failed lookup', async () => {
+    const h = windowsChineseHarness({ netstat: '' })
+    await h.service.openDesktop(resolveKey)
+    await expect(h.watches[0].options.resolveListeners(41234)).rejects.toThrow('看不懂 netstat 列出的监听进程')
+  })
+
+  it('opens the app the customer already has open without a port, and leaves its watcher alone', async () => {
+    const h = windowsChineseHarness()
+    await h.service.openDesktop(resolveKey)
+    // Started after the settings this click writes: it is brought forward, not asked to close.
+    h.setRunning([windowsProcess(windowsDesktop, Date.now() + 60_000)])
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(h.launches).toHaveLength(2)
+    expect(h.launches[1].argv).toEqual([])
+    expect(h.pickDebugPort).toHaveBeenCalledTimes(1)
+    expect(h.watches).toHaveLength(1)
+    expect(h.watches[0].stop).not.toHaveBeenCalled()
+  })
+
+  it('still asks for a port when it cannot tell whether the app is running', async () => {
+    const h = windowsChineseHarness({ runningWindows: 'probe-fails' })
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(h.launches[0].argv).toEqual(['--remote-debugging-port=41234'])
+    expect(h.watches).toHaveLength(1)
+  })
+
+  it('stops the previous watcher when it starts the app again', async () => {
+    const h = windowsChineseHarness()
+    await h.service.openDesktop(resolveKey)
+    await h.service.openDesktop(resolveKey)
+    expect(h.launches).toHaveLength(2)
+    expect(h.watches).toHaveLength(2)
+    expect(h.watches[0].stop).toHaveBeenCalledTimes(1)
+    expect(h.watches[1].stop).not.toHaveBeenCalled()
+  })
+
+  it('opens in English without a port when the word list cannot be read', async () => {
+    const h = windowsChineseHarness({ overrides: { desktopChinesePackPath: path.join(os.tmpdir(), 'xingmang-missing-antigravity-zh-CN.json') } })
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(h.launches[0].argv).toEqual([])
     expect(h.pickDebugPort).not.toHaveBeenCalled()
     expect(h.watches).toEqual([])
+  })
+
+  it('sends nothing when it cannot tell which process it started', async () => {
+    const h = windowsChineseHarness({ overrides: { launchProcess: async () => null } })
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(h.watches).toEqual([])
+    expect(h.logs).toContainEqual(expect.objectContaining({ event: 'antigravity.desktop.chinese.skipped', detail: { reason: 'no-process-id' } }))
+  })
+
+  it('opens on the official account with a port but without the relay settings', async () => {
+    const h = windowsChineseHarness({ overrides: {
+      accountSource: () => 'official',
+      clearWindowsEnvironment: async () => 'removed',
+      env: { LOCALAPPDATA: windowsLocalAppData, PATH: 'C:\\Windows\\System32', ...writtenEnvironment },
+    } })
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(h.launches[0].argv).toEqual(['--remote-debugging-port=41234'])
+    expect(Object.keys(h.launches[0].env).filter((name) => name.startsWith('AGY_'))).toEqual([])
+    expect(h.watches).toHaveLength(1)
   })
 })
 
@@ -1261,8 +1471,8 @@ describe('createAntigravityService on the official account', () => {
     expect(h.reads.count).toBe(0)
   })
 
-  it('opens the Windows app through Explorer without a key, after taking away settings the app wrote', async () => {
-    // Xingmang itself was started while the old settings were still there: Explorer must not be handed them.
+  it('opens the Windows app without a key, after taking away settings the app wrote', async () => {
+    // Xingmang itself was started while the old settings were still there: the app must not be handed them.
     const h = officialHarness({ files: [windowsDesktop], stored: writtenEnvironment,
       overrides: { env: { LOCALAPPDATA: windowsLocalAppData, PATH: 'C:\\Windows\\System32', ...writtenEnvironment } } })
     const resolver = vi.fn(resolveKey)
@@ -1270,7 +1480,7 @@ describe('createAntigravityService on the official account', () => {
     expect(resolver).not.toHaveBeenCalled()
     expect(h.writes).toEqual([])
     expect(h.clears).toEqual([writtenEnvironment])
-    expect(h.launches).toEqual([expect.objectContaining({ executable: 'C:\\Windows\\explorer.exe', argv: [windowsDesktop] })])
+    expect(h.launches).toEqual([expect.objectContaining({ executable: windowsDesktop, argv: [] })])
     expect(Object.keys(h.launches[0].env).filter((name) => name.startsWith('AGY_'))).toEqual([])
     expect(h.launches[0].env.LOCALAPPDATA).toBe(windowsLocalAppData)
   })

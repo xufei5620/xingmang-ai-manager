@@ -529,7 +529,11 @@ module.exports = {
     // Never set executableArgs: whatever is listed lands in the menu entry's
     // Exec line, and that is exactly where --no-sandbox would hide.
     syncDesktopName: true,
-    icon: 'assets/brand/v3/app-icon.png',
+    // 16–512px, one file per size (scripts/generate-app-icons.mjs). Ubuntu's
+    // hicolor theme indexes nothing above 512, so the single 1024px app-icon.png
+    // this used to point at left the menu and dock on the generic icon.
+    // scripts/verify-linux-deb.cjs refuses a deb without the 48px and 256px ones.
+    icon: 'build/linux/icons',
     category: 'Development',
     synopsis: '星芒AI管理工具',
     description: '一键安装、配置和启动 Claude Code、Codex、Grok 等 AI 编程工具。',

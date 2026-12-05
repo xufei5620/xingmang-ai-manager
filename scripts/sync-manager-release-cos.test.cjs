@@ -9,6 +9,7 @@ const YAML = require('yaml')
 const { createCosStore } = require('./cos-sync-utils.cjs')
 const { safeManagerSyncFailure } = require('./cos-manager-sync-diagnostics.cjs')
 const {
+  API_LATEST_KEY,
   LATEST_KEY,
   MAX_HISTORY_VERSIONS,
   buildAllowedArtifacts,
@@ -33,10 +34,10 @@ function blockmap() {
   }] }))
 }
 
-function fixture(t, { platforms = ['windows'], version = VERSION, payload = 'release payload' } = {}) {
+function fixture(t, { platforms = ['windows'], version = VERSION, payload = 'release payload', site = 'xm' } = {}) {
   const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'xingmang-manager-cos-'))
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
-  const descriptors = [...buildAllowedArtifacts(version).values()].filter((file) => platforms.includes(file.platform))
+  const descriptors = [...buildAllowedArtifacts(version, site).values()].filter((file) => platforms.includes(file.platform))
   for (const file of descriptors.filter((entry) => entry.kind !== 'manifest')) {
     const content = file.kind === 'blockmap' ? blockmap() : Buffer.from(`${payload}:${file.fileName}`)
     fs.writeFileSync(path.join(directory, file.fileName), content)
@@ -58,11 +59,12 @@ function fixture(t, { platforms = ['windows'], version = VERSION, payload = 'rel
       sha512: files[0].sha512,
     }))
   }
-  return { directory, version }
+  return { directory, version, ...(site === 'xm' ? {} : { site }) }
 }
 
 function memoryStore({ previous = null, secondRead = undefined, thirdRead = undefined,
-  failKey = null, corruptResult = false, failCandidate = false, failPointerAfterWrite = false } = {}) {
+  failKey = null, corruptResult = false, failCandidate = false, failPointerAfterWrite = false, latestKey = LATEST_KEY } = {}) {
+  const LATEST_KEY = latestKey
   const events = []
   let pointer = previous
   let reads = 0
@@ -111,7 +113,7 @@ function memoryStore({ previous = null, secondRead = undefined, thirdRead = unde
 }
 
 async function indexFor(options) {
-  const plan = await buildManagerReleasePlan(options.directory, options.version)
+  const plan = await buildManagerReleasePlan(options.directory, options.version, { site: options.site })
   return buildManagerIndex(plan, null, PUBLIC_BASE)
 }
 
@@ -445,10 +447,58 @@ test('untrusted existing index URLs and digests fail closed before any upload', 
 
 test('CLI arguments reject missing, duplicate and unknown values', () => {
   assert.deepEqual(parseArguments(['--directory', 'release-artifacts', '--version', VERSION]), { directory: 'release-artifacts', version: VERSION })
+  assert.deepEqual(parseArguments(['--directory', 'release-artifacts-api', '--version', VERSION, '--site', 'api']),
+    { directory: 'release-artifacts-api', version: VERSION, site: 'api' })
   for (const args of [[], ['--version', VERSION], ['--directory', 'x', '--version'],
-    ['--directory', 'x', '--directory', 'y', '--version', VERSION], ['--token', 'secret']]) {
+    ['--directory', 'x', '--directory', 'y', '--version', VERSION], ['--token', 'secret'],
+    ['--directory', 'x', '--version', VERSION, '--site', 'sub2api'], ['--directory', 'x', '--version', VERSION, '--site', 'api', '--site', 'xm'],
+    ['--directory', 'x', '--version', VERSION, '--site', '__proto__']]) {
     assert.throws(() => parseArguments(args))
   }
+})
+
+// 两套包的安装文件同名（0.2.27 起），历史站那套进 COS 另一个目录、另一份清单：教程站 docs-sub 只读那一份，
+// docs-new 只读星芒站那一份，两站的下载互不串。
+test('the history site set goes to its own directory and its own latest index, never the 星芒站 one', async (t) => {
+  const local = fixture(t, { platforms: ['windows', 'macos'], site: 'api' })
+  const store = memoryStore({ latestKey: API_LATEST_KEY })
+  const index = await syncManagerRelease({ ...optionsFor(local, store), site: 'api' })
+  assert.equal(API_LATEST_KEY, 'xingmang/api/latest.json')
+  assert.equal(index.files.length, 10)
+  assert.equal(index.product, 'xingmang-ai-manager')
+  for (const entry of index.files) {
+    assert.equal(entry.key, `xingmang/api/releases/${VERSION}/${entry.fileName}`)
+    assert.equal(entry.url, `${PUBLIC_BASE}${entry.key}`)
+  }
+  assert.ok(store.events.every((event) => event.key.startsWith('xingmang/api/')), JSON.stringify(store.events.map((event) => event.key)))
+  assert.equal(store.events.some((event) => event.key === LATEST_KEY), false)
+  assert.match(store.events.at(-2).key, /^xingmang\/api\/releases\/0\.2\.13\/indexes\/[a-f0-9]{64}\.json$/)
+  assert.equal(store.events.at(-1).key, API_LATEST_KEY)
+  assert.deepEqual(store.pointer(), index)
+})
+
+test('the history site set has no Linux packages and refuses them before any upload', async (t) => {
+  assert.equal([...buildAllowedArtifacts(VERSION, 'api').values()].some((file) => file.platform === 'linux'), false)
+  assert.ok([...buildAllowedArtifacts(VERSION, 'xm').values()].some((file) => file.platform === 'linux'))
+  const local = fixture(t, { platforms: ['windows', 'linux'] })
+  const store = memoryStore({ latestKey: API_LATEST_KEY })
+  await assert.rejects(syncManagerRelease({ ...optionsFor(local, store), site: 'api' }), /不允许同步/)
+  assert.deepEqual(store.events, [])
+  await assert.rejects(buildManagerReleasePlan(local.directory, VERSION, { site: 'sub2api' }), /站点无效/)
+})
+
+test('an index of one site never accepts entries that point at the other site', async (t) => {
+  const history = await indexFor(fixture(t, { site: 'api' }))
+  const current = await indexFor(fixture(t))
+  assert.deepEqual(validateManagerIndex(history, PUBLIC_BASE, 'api'), history)
+  assert.deepEqual(validateManagerIndex(current, PUBLIC_BASE), current)
+  assert.throws(() => validateManagerIndex(history, PUBLIC_BASE), /无效文件地址/)
+  assert.throws(() => validateManagerIndex(current, PUBLIC_BASE, 'api'), /无效文件地址/)
+  // A history site sync must not adopt the 星芒站 index as its previous state either.
+  const local = fixture(t, { site: 'api' })
+  const store = memoryStore({ previous: current, latestKey: API_LATEST_KEY })
+  await assert.rejects(syncManagerRelease({ ...optionsFor(local, store), site: 'api' }), /无效文件地址/)
+  assert.deepEqual(store.events, [])
 })
 
 test('the release store may spend two hours on one installer and its retries reach the log with stage and platform', async (t) => {
