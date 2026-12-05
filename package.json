@@ -94,15 +94,19 @@
     "start": "node scripts/copy-canvas-assets.mjs && electron ."
   },
   "overrides": {
+    "@electron/asar": "$@electron/asar",
     "@electron/get": "5.0.0",
     "katex": "$katex",
-    "minimatch@^9.0.3": "11.0.9",
-    "minimatch@^10.2.5": "11.0.9",
+    "minimatch@^9.0.3": "11.0.10",
+    "minimatch@^10.2.5": "11.0.10",
     "shell-quote": "1.12.0",
-    "tar": "8.0.4"
+    "tar": "8.0.4",
+    "temp": {
+      "rimraf": "2.2.8"
+    }
   },
   "devDependencies": {
-    "@electron/asar": "^3.4.1",
+    "@electron/asar": "^4.3.4",
     "@electron/fuses": "^1.8.0",
     "@electron/osx-sign": "1.3.3",
     "@playwright/test": "^1.62.0",
