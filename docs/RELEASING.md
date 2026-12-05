@@ -321,7 +321,7 @@ git push origin v0.2.6
 - 打开：仓库 **Settings → Secrets and variables → Actions → Variables → New repository variable**，Name 填 `XINGMANG_PUBLISH_LINUX`，Value 填 `true`（GitHub 比较时不分大小写，`TRUE`、`True` 也算打开）。关掉就删掉它，或改成 `false` 这类不是 true 的值。第一次对外发 Linux 版之前要在真机上过一遍（`docs/LINUX.md`）。已经发过 Windows / macOS 的版本，打开开关后可以在**同一个 commit** 上再点一次 Run workflow、选 `linux` 补发。
 - 打开以后发版尽量选 `all`，让三个平台停在同一个版本。只发一个平台会让别的平台落后，之后要回滚到比落后平台还新的版本时，rollback-release 会在第一步停下（某个平台线上比要退回的版本还旧，见 `docs/SERVICE-STATUS.md`）。
 - Linux 两个作业不读任何 secret、不挂 release 环境，所以不会多一次批准。
-- **代码里的暂停（2026-11-09 yoyo「Linux先不发」起挂着）**：`publish-release.yml` 里 release-tag 判断那一步的 `LINUX_PUBLISH_HOLD` 不为空时，开关开着又选了 `all` 或 `linux`，这次运行在占 tag、出包之前就停下（「Linux 暂停对外发」）。这期间发版选 `both`。11-02 补发 0.2.23 Linux 时这个变量建过、值是 `true`，之后没人删过的话现在还是 `true`。暂停只能关、不能开：解除时删掉那一行和 `scripts/publish-workflow-config.test.cjs` 里钉住它的那条用例，Linux 第一次对外发照旧要先真机过一遍。
+- **代码里的暂停**：`publish-release.yml` 里 release-tag 判断那一步的环境变量 `LINUX_PUBLISH_HOLD` 写了理由时，开关开着又选了 `all` 或 `linux`，这次运行在占 tag、出包之前就停下（「Linux 暂停对外发」），这期间发版选 `both`。暂停只能关、不能开（打开仍只认仓库变量）。2026-11-09 yoyo「Linux先不发」时挂过；2026-12-04 他同意 Linux 随 0.2.27 首发，自动更新那一步按 #2286 修好，12-05 他定「先发再测」（首发前不做真机验收），删掉了那一行，机制和测它的用例（拿一句假理由测）都留着，要再挂就写回一行理由。11-02 补发 0.2.23 Linux 时仓库变量建过、值是 `true`，之后没人删过的话现在还是 `true`：解除暂停以后，平台选 `all`（默认）就会带上 Linux。
 
 这个顺序是发布正确性的一部分，不是风格问题：清单先落地，用户会在安装包还没传完时就被告知有新版本，点下载拿到 404。`scripts/publish-workflow-config.test.cjs` 把它钉住了。
 
