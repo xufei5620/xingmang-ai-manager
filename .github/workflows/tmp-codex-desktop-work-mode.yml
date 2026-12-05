@@ -49,12 +49,12 @@ jobs:
                       print(b[s:e].replace('\n', ' '))
               if n == 0:
                   print('===== no match:', pat)
-          show(r'home-composer-mode-v1', limit=4)
-          show(r'codexFeaturesAllowed', limit=6)
-          show(r'STEPS_PROSE', before=500, after=500, limit=4)
-          show(r'"signed-out"', before=600, after=400, limit=3)
-          show(r'electron-owner-atoms', before=400, after=600, limit=2)
-          show(r'chatgpt-sidebar-state-v2', before=300, after=600, limit=2)
-          show(r'last-selected-product|selected-product|productMode|product-mode|selectedProduct', before=500, after=700, limit=6)
+          print('files:', len(files)); import collections; print(collections.Counter(f.split('/')[1] + '/' + f.split('/')[2] for f in files).most_common(8))
+          show(r'workModeAccessByAccount', before=900, after=1500, limit=8)
+          show(r'"everyday"', before=900, after=900, limit=8)
+          show(r'codexLocalAccess', before=900, after=900, limit=8)
+          show(r'workCloudAccess', before=600, after=600, limit=4)
+          show(r'readExecutionAssignments\(\w*\)\{|async readExecutionAssignments', before=300, after=2500, limit=3)
+          show(r'work_mode_access|workModeAccess|work-mode-access', before=900, after=1500, limit=8)
           PY
           python3 -I dump.py | head -c 600000
