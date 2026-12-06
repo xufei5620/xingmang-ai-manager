@@ -13,8 +13,9 @@ import {
   updateStatusLabel,
   withdrawnVersionAdvice,
 } from '../../registry/business'
-import { updateDiskCleanupDetail } from '../../registry/tutorials'
+import { updateDiskCleanupDetailFor } from '../../registry/tutorials'
 import { releaseNotesSection } from '../app/release-notes'
+import { currentWindowOs } from '../app/window-os'
 import { redownloadUpdate, retryFailedUpdateStep, updateNeedsManualReinstall, updateOffersDownloadPage } from '../app/update-retry'
 import { appReleaseDownloadUrlFor } from '../../../../electron/app-download-page'
 import type { PackageSite } from '../../../../electron/package-site'
@@ -171,7 +172,7 @@ export function VersionCard({ api, navigate, autoUpdate, packageSite }: {
         <Notice
           tone="warn"
           title="磁盘空间不足，新版本暂不下载"
-          body={<><p>{diskShortfallText}</p>{diskCleanupOpen && <p data-testid="updates-disk-cleanup">{updateDiskCleanupDetail}</p>}</>}
+          body={<><p>{diskShortfallText}</p>{diskCleanupOpen && <p data-testid="updates-disk-cleanup">{updateDiskCleanupDetailFor(currentWindowOs())}</p>}</>}
           testId="updates-disk-shortfall"
           actions={
             <>

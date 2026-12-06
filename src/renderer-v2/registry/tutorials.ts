@@ -76,12 +76,19 @@ export const macKeychainTutorialDetail = 'Mac 上更新后首次打开，系统�
 export const updateDiskCleanupTitle = '磁盘空间不足导致无法下载更新？';
 // 清理步骤单独导出：「必须更新」那层门里也用它，但门里进不了「设置 › 版本更新」，收尾那句换成门自己的按钮。
 export const updateDiskCleanupSteps = 'Windows：打开「设置 → 系统 → 存储」，点击「临时文件」，勾选「回收站」「临时文件」「Windows 更新清理」后点击「删除文件」；再将「下载」「桌面」中不需要的大文件移至其他磁盘或 U 盘。Mac：点击左上角苹果标志 →「系统设置 → 通用 → 储存空间」，按建议清理并清空废纸篓。请勿删除项目文件夹。';
-export const updateDiskCleanupDetail = `${updateDiskCleanupSteps}清理出空间后，如已开启「自动下载更新」，将自动下载；如未开启，请前往「设置 › 版本更新」点击「下载更新」。`;
+// 清理完以后会怎样：三个系统说法相同，接在各自的步骤后面。
+const updateDiskCleanupFollowUp = '清理出空间后，如已开启「自动下载更新」，将自动下载；如未开启，请前往「设置 › 版本更新」点击「下载更新」。';
+export const updateDiskCleanupDetail = `${updateDiskCleanupSteps}${updateDiskCleanupFollowUp}`;
 // Linux 各家桌面的设置页不一样，只说每台都有的「文件」和回收站。
 export const linuxUpdateDiskCleanupSteps = '打开「文件」（文件管理器），清空「回收站」，再删除「下载」「桌面」中不需要的大文件，或移至 U 盘。请勿删除项目文件夹。';
 
 export function updateDiskCleanupStepsFor(os: WindowOs): string {
   return os === 'linux' ? linuxUpdateDiskCleanupSteps : updateDiskCleanupSteps;
+}
+
+// 版本更新卡「查看清理方法」展开的整段：Linux 版不能给 Windows / Mac 的设置路径（Linux 首发随 0.2.27）。
+export function updateDiskCleanupDetailFor(os: WindowOs): string {
+  return `${updateDiskCleanupStepsFor(os)}${updateDiskCleanupFollowUp}`;
 }
 
 // 第一章的登录这一步和读完的两句提醒，Windows / Mac 版和 Linux 版共用。
@@ -1343,7 +1350,7 @@ const linuxSelfUpdateTutorialStep: TutorialStep = {
     { title: '点击「安装新版本」后未看到安装窗口？', detail: '安装窗口可能被其他窗口遮挡，请在任务栏或屏幕顶部查找。' },
     { title: 'AI 工具更新后使用异常？', detail: '通过星芒更新过的 Claude Code、Codex CLI，可在首页对应工具卡片的「…」中选择「回退到更新前的 v…」，确认后将恢复为原版本；更新 14 天后此选项将自动消失。' },
     { title: '更新失败怎么办？', detail: '请查看提示中的原因（磁盘已满、网络中断、安装包损坏），处理后点击提示中的按钮重试。星芒的版本与 Codex 等工具的版本相互独立，请勿混淆。' },
-    { title: updateDiskCleanupTitle, detail: `${linuxUpdateDiskCleanupSteps}清理出空间后，如已开启「自动下载更新」，将自动下载；如未开启，请前往「设置 › 版本更新」点击「下载更新」。` },
+    { title: updateDiskCleanupTitle, detail: updateDiskCleanupDetailFor('linux') },
   ],
   action: '打开版本更新',
   page: 'settings',
