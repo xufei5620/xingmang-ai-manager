@@ -11096,6 +11096,11 @@ describe('IPC channel log and account policies', () => {
       'antigravity:open-desktop',
       // 改用当前账号要按当前账号签密钥、写设置。
       'antigravity:switch-source',
+      // 备份列表、创建、预览按当前账号签发的密钥标归属；恢复还会改写工具配置并对齐官方记号与技能。
+      'backups:create',
+      'backups:inspect',
+      'backups:list',
+      'backups:restore',
       // 「添加到画布」：图片和项目都按当前账号认，抄进的是当前账号的项目。
       'canvas:add-project-image',
       // 「新建画布」：建在当前账号名下。
@@ -11109,6 +11114,10 @@ describe('IPC channel log and account policies', () => {
       'data-transfer:import-works',
       'data-transfer:inspect-works',
       'desktop:launch-codex',
+      // 健康诊断与连接自检按当前账号所在站点、作品目录和本账号密钥核对。
+      'diagnostics:check-connection',
+      'diagnostics:check-external-connection',
+      'diagnostics:run',
       'external-clients:launch',
       'external-clients:scan',
       'external-clients:switch-source',
@@ -11406,6 +11415,110 @@ describe('backup handlers and account key ownership', () => {
     register(serviceStub(), undefined, undefined, undefined, undefined, undefined, {}, { backupStore: backupStore as never })
     expect(() => electronMocks.handlers.get('backups:restore')!(trustedEvent(), '')).toThrow('备份 ID格式错误')
     expect(backupStore.restore).not.toHaveBeenCalled()
+  })
+
+  it('delegates backups:restore and switch rollback through restoreConfigBackup when the service provides it', async () => {
+    const backupStore = backupStoreStub()
+    const service = serviceStub()
+    const calls: Array<{ fromBackupsPage?: boolean; alignAccountSource?: boolean }> = []
+    service.restoreConfigBackup = vi.fn(async (input) => {
+      calls.push({ fromBackupsPage: input.fromBackupsPage, alignAccountSource: input.alignAccountSource })
+      const restored = await input.restore()
+      expect(input.isAccountKey('sk-managed-codex')).toBe(true)
+      return restored
+    })
+    vi.mocked(service.switchToOfficialAccount).mockRejectedValueOnce(new Error('写入失败'))
+    backupStore.create.mockReturnValue({ id: 'b-switch' })
+    const { accountService, managedCliKeys } = signedIn(['sk-managed-codex'])
+    register(service, undefined, undefined, accountService, undefined, managedCliKeys, {}, { backupStore: backupStore as never })
+
+    await expect(electronMocks.handlers.get('backups:restore')!(trustedEvent(), 'b1')).resolves.toMatchObject({ provider: 'codex' })
+    await expect(electronMocks.handlers.get('config:switch-account-source')!(trustedEvent(), 'codex', 'official'))
+      .rejects.toThrow('已恢复到切换前的配置')
+
+    expect(calls).toEqual([
+      { fromBackupsPage: true, alignAccountSource: true },
+      { fromBackupsPage: undefined, alignAccountSource: undefined },
+    ])
+    expect(service.adoptRestoredConfig).not.toHaveBeenCalled()
+    expect(service.alignRestoredAccountSource).not.toHaveBeenCalled()
+  })
+
+  it('waits for startup account restore on backup and diagnostics channels, stays usable offline when signed out or stalled, and drains in-flight restore on quiesce', async () => {
+    let finishRestore!: () => void
+    const restored = new Promise<void>((resolve) => { finishRestore = resolve })
+    let busy = true
+    let revision = 0
+    let stalled: { siteId: 'solov'; userId: number } | null = null
+    const accountWork = createAccountWorkGate({
+      revision: () => revision,
+      assertReady: () => { if (busy) throw new Error('switching') },
+    })
+    const backupStore = backupStoreStub()
+    backupStore.create.mockReturnValue({ id: 'b-created', provider: 'codex' })
+    backupStore.inspect.mockReturnValue({ id: 'b1', provider: 'codex', valid: true, files: [] })
+    const runDiagnostics = vi.fn(async () => ({ items: [], counts: { pass: 1, warn: 0, fail: 0 } }) as never)
+    const checkConnection = vi.fn(async () => ({ ok: false, layer: 'network', provider: 'codex', siteId: 'solov', summary: '网络未连接' }) as never)
+    const checkExternalConnection = vi.fn(async () => ({ installed: true, ok: false, layer: 'network', tool: 'claudeDesktop', siteId: 'solov' }) as never)
+    const service = serviceStub()
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false, account: null })
+
+    register(
+      service,
+      undefined,
+      undefined,
+      accountService,
+      undefined,
+      undefined,
+      { realmAccounts: { stalledAccount: () => stalled } as never, accountWork, accountSessionReady: restored },
+      {
+        backupStore: backupStore as never,
+        diagnosticsService: { run: runDiagnostics, checkConnection, checkExternalConnection, exportLatest: vi.fn() },
+      },
+    )
+
+    // 1. 开机正在恢复账号（restoring，accountSessionReady 未就绪）时，备份与健康检查通道先等恢复完成，不提前用未恢复的身份跑。
+    const pendingList = electronMocks.handlers.get('backups:list')!(trustedEvent())
+    const pendingDiagnostics = electronMocks.handlers.get('diagnostics:run')!(trustedEvent())
+    const pendingExternalCheck = electronMocks.handlers.get('diagnostics:check-external-connection')!(trustedEvent(), 'claudeDesktop')
+    await Promise.resolve()
+    expect(backupStore.list).not.toHaveBeenCalled()
+    expect(runDiagnostics).not.toHaveBeenCalled()
+    expect(checkExternalConnection).not.toHaveBeenCalled()
+
+    // 2. 离线且恢复搁浅（stalledAccount 非空、authenticated 为 false）或完全未登录时，全部备份与健康检查通道正常放行不被误拒。
+    stalled = { siteId: 'solov', userId: 42 }
+    busy = false
+    finishRestore()
+    await expect(pendingList).resolves.toEqual([])
+    await expect(pendingDiagnostics).resolves.toMatchObject({ items: [] })
+    await expect(pendingExternalCheck).resolves.toMatchObject({ tool: 'claudeDesktop' })
+    await expect(electronMocks.handlers.get('backups:create')!(trustedEvent(), 'codex')).resolves.toMatchObject({ id: 'b-created' })
+    await expect(electronMocks.handlers.get('backups:inspect')!(trustedEvent(), 'b1')).resolves.toMatchObject({ id: 'b1' })
+    await expect(electronMocks.handlers.get('diagnostics:check-connection')!(trustedEvent(), 'codex')).resolves.toMatchObject({ provider: 'codex' })
+
+    // 3. 切账号 quiesce()（accountWork.whenIdle()）会等待在途 backups:restore 完整写完再放行切换。
+    let releaseRestoreWrite!: () => void
+    service.restoreConfigBackup = vi.fn(async (input) => {
+      const result = await input.restore()
+      await new Promise<void>((resolve) => { releaseRestoreWrite = resolve })
+      return result
+    })
+    const inFlightRestore = electronMocks.handlers.get('backups:restore')!(trustedEvent(), 'b1')
+    await vi.waitFor(() => expect(service.restoreConfigBackup).toHaveBeenCalledOnce())
+    busy = true
+    revision += 1
+    let quiesced = false
+    const draining = accountWork.whenIdle().then(() => { quiesced = true })
+    await Promise.resolve()
+    expect(quiesced).toBe(false)
+
+    const restoreSettled = expect(inFlightRestore).rejects.toThrow('账号刚刚切换，请重试')
+    releaseRestoreWrite()
+    await restoreSettled
+    await draining
+    expect(quiesced).toBe(true)
   })
 })
 
