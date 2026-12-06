@@ -985,8 +985,11 @@ describe.runIf(process.platform !== 'win32')('createAntigravityService with real
     const previousMenu = { ...writtenEnvironment, AGY_LLM_GATEWAY_MODELS: 'gemini-3.8-flash,gemini-4-argon,gemini-4-carbon,gemini-4-hydrogen,gemini-4-neon,gemini-4-neon-max' }
     fs.writeFileSync(legacySettingsPath(home), Object.entries(previousMenu).map(([name, value]) => `export ${name}='${value}'`).join('\n'), { mode: 0o600 })
 
+    // 搬家在后台做，中间有真写盘：等它做完那一下本身，不靠 vi.waitFor 的 1 秒（docs/TEST-BASELINE.md「看落盘的文件，要等写盘本身」）。
+    const moved = new Promise<void>((resolve) => { onFollowed.mockImplementation(() => resolve()) })
     await h.service.inspect()
-    await vi.waitFor(() => expect(onFollowed).toHaveBeenCalledTimes(1))
+    await moved
+    expect(onFollowed).toHaveBeenCalledTimes(1)
 
     // The menu is taken in today's shape: the four official rows, Neon first (#2288).
     await expect(readAntigravityConfigFile({ homeDirectory: home })).resolves.toEqual(writtenEnvironment)
