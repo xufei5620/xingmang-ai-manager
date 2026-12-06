@@ -342,7 +342,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     store, serviceOptions, platform, windowsExecutionMode, providerRoots, runtimeLog, configOwnership, toolRouteFollow,
     serializeConfigWrite, relayRouting, activeRelaySite, providerRelaySite, inspectNativeProviderConfig,
     detectMacosCodexApp, findInstalledExecutable, credentialFailureReason, refreshWindowsLivePath,
-    currentWindowsLivePath, untouchedSince, fetchAvailableModels,
+    currentWindowsLivePath, untouchedSince, fetchAvailableModels, notifyRemoteCodexConfigChanged,
   } = context
   const {
     inspectCliTool,
@@ -1326,6 +1326,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       assertOwner()
       await store.setOfficialProvider(payload.provider, false)
       if (payload.provider === 'codex') await applyXingmangAiSkillForCodexAccount(false)
+      await notifyRemoteCodexConfigChanged(payload.provider)
       managedKeyReplaced = ownership?.source === 'account' && apiKey !== before.apiKey
       return result
     })
@@ -1371,6 +1372,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       const plan = planProviderModelReplace(provider, from, to, providerRoots, codexModelCatalog)
       if (plan.status !== 'rewrite') throw new Error(plan.status === 'changed' ? '工具中的型号已被修改，本次不更换' : '工具配置中未找到型号设置位置，本次不更换')
       applyProviderModelReplace(provider, plan, providerRoots)
+      await notifyRemoteCodexConfigChanged(provider)
     })
   }
 
@@ -1818,6 +1820,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       // 不是官方账号，也不是当前账号：「选了官方账号」的记号清掉；星芒AI技能照当前账号那样开着（DeepSeek 没有自带画图）。
       await store.setOfficialProvider('codex', false)
       await applyXingmangAiSkillForCodexAccount(false)
+      await notifyRemoteCodexConfigChanged('codex')
       return result
     })
   }

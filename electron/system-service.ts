@@ -958,6 +958,11 @@ export interface SystemServiceOptions {
    * 闲着就停掉、等它退出，正在干活就抛给客户看的那句。缺省 = 没有遥控（测试与旧行为）。
    */
   releaseCodexRemote?: (action: CodexRemoteReleaseAction) => Promise<void>
+  /**
+   * Codex 的账号来源或密钥配置改写后通知手机遥控（codex-remote-service.ts 的 resetCodexSession）：
+   * 停掉常驻的旧 app-server、清掉旧对话编号并让脱敏表下次立即重读新密钥。缺省 = 没有遥控（测试与旧行为）。
+   */
+  onCodexConfigChanged?: () => void | Promise<void>
 }
 
 // 定义随用它的 preferredNodeDirectories 搬进了 system-service-context.ts，这里照旧导出。

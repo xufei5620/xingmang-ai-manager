@@ -228,7 +228,7 @@ import { claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-fai
 import { accountSiteFor, resolvePackageSite } from './package-site'
 import { createCodexRemote } from './bootstrap/codex-remote'
 import { createCodexRemoteKeepAwake } from './codex-remote-keep-awake'
-import { remoteChannelsReadyToEnable, type CodexRemoteReleaseAction } from './codex-remote-service'
+import { remoteChannelsReadyToEnable, type CodexRemoteReleaseAction, type CodexRemoteResetReason } from './codex-remote-service'
 import { feishuDeveloperConsoleUrl, type CodexRemoteSnapshot } from './codex-remote-channel'
 import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
 
@@ -1375,6 +1375,7 @@ if (!hasSingleInstanceLock) {
     // Windows 上装、卸 Codex 前让手机遥控放开它那份 Codex（#1407 P3-3）。遥控建得比系统服务晚，建好以后换成真的；
     // 在那之前遥控还没起过 Codex，没什么要放开。
     let releaseCodexRemote: (action: CodexRemoteReleaseAction) => Promise<void> = async () => undefined
+    let resetCodexRemoteSession: (reason: CodexRemoteResetReason) => Promise<void> = async () => undefined
     // 状态文件关掉的功能（商业级差距 G04，remote-features.ts）：跟着更新快照的 featuresOff 变，下面建好更新服务就接上。
     // 点了才做的事等状态文件这一次读完再看；状态文件的读取跟更新服务一起建，比这里晚，用到时才取。
     const remoteFeatures = createRemoteFeatureGate({ settled: () => serviceStatusMonitor?.settled() ?? Promise.resolve(null) })
@@ -1495,6 +1496,7 @@ if (!hasSingleInstanceLock) {
       ...(prepareClaudeDesktopLaunch ? { prepareClaudeDesktopLaunch } : {}),
       remoteFeatureOff: (feature) => remoteFeatures.isOff(feature),
       releaseCodexRemote: (action) => releaseCodexRemote(action),
+      onCodexConfigChanged: () => resetCodexRemoteSession('config-changed'),
     })
     const { unsubscribeToolRoutes, onRouteResume, routeOnlineTimer } = startToolRouteFollowing(networkRoutes, {
       systemService,
@@ -2099,6 +2101,7 @@ if (!hasSingleInstanceLock) {
         trayAcceleration?.reset()
         accelerationExpiry?.reset()
         accelerationInterruption?.reset()
+        void resetCodexRemoteSession('account-changed').catch((error) => runtimeLog.exception('codex-remote', 'remote.account-change.failed', error))
         applicationTray?.updateSnapshot()
         canvasController.setAccountUser(null)
         canvasController.setAccountUser(state.account?.userId ?? null)
@@ -2792,6 +2795,7 @@ if (!hasSingleInstanceLock) {
     // 客户自己打开了「打开星芒时自动打开遥控」（YF-9，默认关）才替他连配对过人的渠道；没打开时什么都不做。
     void codexRemote.startOnLaunch().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.auto-start.failed', cause))
     releaseCodexRemote = (action) => codexRemote.releaseCodex(action)
+    resetCodexRemoteSession = (reason) => codexRemote.resetCodexSession(reason)
     // 状态文件关掉、放开了哪样：开着的遥控当场停（设置页跟着换那句话），「下好了」那句和托盘加速那一行跟着改。
     const unsubscribeRemoteFeatureFollowers = remoteFeatures.subscribe(() => {
       void codexRemote.applyAvailability().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.suspend.failed', cause))
@@ -3749,7 +3753,8 @@ if (!hasSingleInstanceLock) {
         },
         removeUpdaterCache: () => clearUpdaterCache(resolveUpdaterCacheDirectory(), report),
         clearLoginRecords: async () => {
-          // 界面的本地存储由 Chromium 开着，先让它自己清，免得退出时把刚删的写回来。
+          // 遥控连接和界面的本地存储还开着，先停掉、清掉，免得退出前这一下把刚删的凭据或设置写回来。
+          codexRemote.dispose()
           await session.defaultSession.clearStorageData({ storages: ['localstorage'] }).catch(() => undefined)
           return clearLoginAndChatRecords(managerDataDirectory, report)
         },
