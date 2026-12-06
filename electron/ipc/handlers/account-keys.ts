@@ -8,8 +8,10 @@ import { resolveAccountKeyOptions } from '../../account-key-options'
 import { loadAccountGroupHints, loadManagedCliGroups } from '../../managed-cli-groups'
 import {
   XINGMANG_IMAGE_MCP_NO_NODE_WARNING,
+  clearXingmangAiSkillSecrets,
   describeImageMcpWarnings,
   describeXingmangAiSkillStaleCopy,
+  isXingmangAiSkillSessionChangedError,
   syncXingmangAiSkill,
   updateStaleXingmangAiSkillCopies,
   xingmangAiSkillStaleFingerprint,
@@ -84,7 +86,20 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:sync-managed-cli-keys', async () => {
     await options.startupQuiet?.whenOver()
     const summary = await syncManagedCliKeySummary(automaticProvisioning, options.managedCliKeys)
-    if (!options.xingmangAiSkill || accountService.getActiveSiteId?.() === 'solov-api') return summary
+    if (!options.xingmangAiSkill) return summary
+    if (accountService.getActiveSiteId?.() === 'solov-api') {
+      await clearXingmangAiSkillSecrets(options.xingmangAiSkill.userHome, {
+        shouldClear: () => accountService.getActiveSiteId?.() === 'solov-api' || !accountService.getSessionState().authenticated,
+      }).catch((error) => {
+        options.runtimeLog.log(
+          'warn',
+          'account',
+          'xingmang-ai-skill.clear',
+          error instanceof Error ? error.message : '星芒AI Skill 配置清理失败',
+        )
+      })
+      return summary
+    }
     try {
       const skill = await syncXingmangAiSkill({
         // 跟上面工具那一轮同一层包装：撤销后待补的额度设置照抄，读不到记录就停下，不另签一把不限额的 Codex Key。
@@ -128,6 +143,7 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
       options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.sync', imageSkillWarning)
       return { ...summary, ...stale, imageSkillWarning }
     } catch (error) {
+      if (isXingmangAiSkillSessionChangedError(error)) throw error
       const imageSkillWarning = error instanceof Error ? error.message : '星芒AI Skill 同步失败'
       options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.sync', imageSkillWarning)
       return { ...summary, imageSkillWarning }
