@@ -5,8 +5,8 @@ const fs = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
 const {
-  FEED_URL, RETIRED_FEED_URL, ASSET_HOSTS, LATEST_KEY, CONTENT_TYPE, VERIFICATION, MIN_PACKAGE_BYTES,
-  packageSourceUrl, packageKey, validateHop, parseFeed, validateLatest, resolveAssetUrl, darwinOpenCodeRequirement, requestHead, inspectPackage,
+  FEED_URL, RETIRED_FEED_URLS, ASSET_HOSTS, LATEST_KEY, CONTENT_TYPE, VERIFICATION, MIN_PACKAGE_BYTES,
+  packageSourceUrl, packageKey, validateHop, releaseVersion, parseSums, validateLatest, followRedirects, resolveAssetUrl, darwinOpenCodeRequirement, requestHead, inspectPackage,
   synchronizeOpenCode, createRuntimeDependencies, safeOpenCodeSyncFailure,
 } = require('./sync-opencode-cos.cjs')
 const { safeSyncFailure } = require('./cos-sync-utils.cjs')
@@ -22,15 +22,26 @@ function clone(value) {
   return value === undefined ? undefined : JSON.parse(JSON.stringify(value))
 }
 
-/** latest-mac.yml as OpenCode's finalize-latest-yml.ts writes it (1.19.5 is the first release with no latest.json). */
-function feed(version, files = ['opencode-desktop-mac-arm64.zip', 'opencode-desktop-mac-arm64.dmg', 'opencode-desktop-mac-x64.zip', 'opencode-desktop-mac-x64.dmg']) {
+const [RETIRED_TAURI_FEED_URL, RETIRED_UPDATER_FEED_URL] = RETIRED_FEED_URLS
+const MAC_PACKAGES = ['opencode-desktop-mac-arm64.app.tar.gz', 'opencode-desktop-mac-x64.app.tar.gz']
+
+/**
+ * SHA256SUMS as OpenCode's publish-github-release.sh writes it (sha256sum of every asset; 2.4.5
+ * has 27 lines). The Mac packages carry the digest the mock download reports for that version.
+ */
+function sums(version, files = MAC_PACKAGES) {
   return [
-    `version: ${version}`,
-    'files:',
-    ...files.flatMap(function (file) { return [`  - url: ${file}`, `    sha512: ${Buffer.from(file).toString('base64')}`, '    size: 150173778'] }),
-    "releaseDate: '2026-10-28T05:59:42.651Z'",
+    `${sha256('cli')}  opencode-darwin-arm64.zip`,
+    ...files.map(function (file) { return `${sha256(`v${version}/${file}`)}  ${file}` }),
+    `${sha256('dmg')}  opencode-desktop-mac-arm64.dmg`,
+    `${sha256('zip')}  opencode-desktop-mac-arm64.zip`,
+    `${sha256('exe')}  opencode-desktop-win-x64.exe`,
     '',
   ].join('\n')
+}
+
+function taggedSums(version) {
+  return `https://github.com/anomalyco/opencode/releases/download/v${version}/SHA256SUMS`
 }
 
 function assetFor(url) {
@@ -57,12 +68,14 @@ function createFixture() {
     async requestHead(url) {
       fixture.heads.push(url)
       if (fixture.redirects.has(url)) return fixture.redirects.get(url)
+      // What GitHub does: the latest-release address names the tag, which then names the asset.
+      if (url === FEED_URL) return { status: 302, location: new URL(taggedSums(fixture.version)).pathname }
       return { status: 302, location: assetFor(url) }
     },
     async fetchText(input) {
-      assert.match(input.url, /latest-mac\.yml/)
+      assert.match(input.url, /SHA256SUMS/)
       assert.deepEqual(input.allowedHosts, ASSET_HOSTS)
-      return fixture.feed ?? feed(fixture.version)
+      return fixture.sums ?? sums(fixture.version)
     },
     async downloadResource(input) {
       fixture.downloads.push(clone({ ...input, onProgress: undefined }))
@@ -112,27 +125,44 @@ function createFixture() {
   return fixture
 }
 
-test('the version comes from the one top-level line of a latest-mac.yml that lists both Mac chips\' zips', () => {
-  assert.equal(parseFeed(feed('1.18.34')), '1.18.34')
-  assert.equal(parseFeed(feed('1.19.5')), '1.19.5')
-  assert.equal(parseFeed(feed('1.19.5').replace(/\n/g, '\r\n')), '1.19.5')
-  assert.equal(parseFeed(feed('1.19.5').replace('version: 1.19.5', "version: '1.19.5'")), '1.19.5')
-  assert.equal(parseFeed(feed('1.19.5', ['https://github.com/anomalyco/opencode/releases/download/v1.19.5/opencode-desktop-mac-arm64.zip', 'opencode-desktop-mac-x64.zip'])), '1.19.5')
-  for (const value of [
-    feed('v1.18.34'),
-    feed('1.18.34-beta'),
-    feed('1.18.34', ['opencode-desktop-mac-arm64.zip']),
-    feed('1.18.34', ['opencode-desktop-mac-arm64.dmg', 'opencode-desktop-mac-x64.dmg']),
-    feed('1.18.34', ['https://evil.invalid/opencode-desktop-mac-arm64.zip', 'opencode-desktop-mac-x64.zip']),
-    feed('1.18.34', ['https://github.com/anomalyco/opencode/releases/download/v1.18.33/opencode-desktop-mac-arm64.zip', 'opencode-desktop-mac-x64.zip']),
-    `version: 1.18.35\n${feed('1.18.34')}`,
-    feed('1.18.34').replace('version: 1.18.34', '  version: 1.18.34'),
-    '',
-    { version: '1.18.34', platforms: { 'darwin-aarch64': { url: packageSourceUrl('1.18.34', 'macos-arm64') }, 'darwin-x86_64': { url: packageSourceUrl('1.18.34', 'macos-x64') } } },
+test('the version is the one tag GitHub\'s latest-release redirect names', () => {
+  assert.equal(releaseVersion([FEED_URL, taggedSums('2.4.5')]), '2.4.5')
+  assert.equal(releaseVersion([FEED_URL, taggedSums('2.4.5'), taggedSums('2.4.5')]), '2.4.5')
+  for (const hops of [
+    [FEED_URL],
+    [FEED_URL, taggedSums('2.4.5'), taggedSums('2.4.4')],
+    [FEED_URL, 'https://github.com/anomalyco/opencode/releases/download/v2.4.5/latest-mac.yml'],
+    [FEED_URL, 'https://github.com/anomalyco/opencode/releases/download/2.4.5/SHA256SUMS'],
+    [FEED_URL, 'https://github.com/anomalyco/opencode/releases/download/v2.4.5-beta.1/SHA256SUMS'],
+    [FEED_URL, 'https://github.com/anomalyco/opencode/releases/download/v2.4.5/sub/SHA256SUMS'],
+    [FEED_URL, 'https://github.com/someone/else/releases/download/v2.4.5/SHA256SUMS'],
+    [FEED_URL, `https://release-assets.githubusercontent.com${new URL(taggedSums('2.4.5')).pathname}`],
   ]) {
-    assert.throws(() => parseFeed(value), (error) => /latest-mac\.yml/.test(error.message) && safeSyncFailure(error).code === 'metadata-invalid')
+    assert.throws(() => releaseVersion(hops), (error) => /版本号/.test(error.message) && safeSyncFailure(error).code === 'metadata-invalid')
   }
-  assert.equal(packageSourceUrl('1.18.34', 'macos-arm64'), 'https://github.com/anomalyco/opencode/releases/download/v1.18.34/opencode-desktop-mac-arm64.app.tar.gz')
+})
+
+test('SHA256SUMS must list each Mac chip\'s package exactly once, and only those lines count', () => {
+  const arm64 = sha256('v2.4.5/opencode-desktop-mac-arm64.app.tar.gz')
+  const x64 = sha256('v2.4.5/opencode-desktop-mac-x64.app.tar.gz')
+  assert.deepEqual(parseSums(sums('2.4.5')), { 'macos-arm64': arm64, 'macos-x64': x64 })
+  assert.deepEqual(parseSums(sums('2.4.5').replace(/\n/g, '\r\n')), { 'macos-arm64': arm64, 'macos-x64': x64 })
+  // shasum and sha256sum in binary mode mark the name with "*".
+  assert.deepEqual(parseSums(sums('2.4.5').replace('  opencode-desktop-mac-x64', ' *opencode-desktop-mac-x64')), { 'macos-arm64': arm64, 'macos-x64': x64 })
+  assert.deepEqual(parseSums(`# checksums\n${sums('2.4.5')}junk line\n`), { 'macos-arm64': arm64, 'macos-x64': x64 })
+  for (const value of [
+    sums('2.4.5', ['opencode-desktop-mac-arm64.app.tar.gz']),
+    sums('2.4.5', ['opencode-desktop-mac-arm64.zip', 'opencode-desktop-mac-x64.zip']),
+    sums('2.4.5', [...MAC_PACKAGES, 'opencode-desktop-mac-x64.app.tar.gz']),
+    sums('2.4.5').replace(arm64, arm64.toUpperCase()),
+    sums('2.4.5').replace(arm64, arm64.slice(1)),
+    sums('2.4.5').replace('  opencode-desktop-mac-arm64.app.tar.gz', '  sub/opencode-desktop-mac-arm64.app.tar.gz'),
+    '',
+    { 'opencode-desktop-mac-arm64.app.tar.gz': arm64 },
+  ]) {
+    assert.throws(() => parseSums(value), (error) => /SHA256SUMS/.test(error.message) && safeSyncFailure(error).code === 'metadata-invalid')
+  }
+  assert.equal(packageSourceUrl('2.4.5', 'macos-arm64'), 'https://github.com/anomalyco/opencode/releases/download/v2.4.5/opencode-desktop-mac-arm64.app.tar.gz')
   assert.equal(packageKey('macos-x64', 'b'.repeat(64)), `xingmang/offline/opencode/macos-x64/sha256-${'b'.repeat(64)}/opencode-desktop-mac-x64.app.tar.gz`)
 })
 
@@ -151,10 +181,8 @@ test('every hop stays on this repository\'s release paths or GitHub\'s asset hos
   ]) assert.throws(() => validateHop(value))
 
   const fixture = createFixture()
-  assert.equal(await resolveAssetUrl(FEED_URL, fixture.dependencies), assetFor(FEED_URL))
-  const tag = 'https://github.com/anomalyco/opencode/releases/download/v1.18.34/latest-mac.yml'
-  fixture.redirects.set(FEED_URL, { status: 302, location: '/anomalyco/opencode/releases/download/v1.18.34/latest-mac.yml' })
-  assert.equal(await resolveAssetUrl(FEED_URL, fixture.dependencies), assetFor(tag))
+  assert.deepEqual(await followRedirects(FEED_URL, fixture.dependencies), { assetUrl: assetFor(taggedSums('1.18.34')), hops: [FEED_URL, taggedSums('1.18.34')] })
+  assert.equal(await resolveAssetUrl(packageSourceUrl('1.18.34', 'macos-arm64'), fixture.dependencies), assetFor(packageSourceUrl('1.18.34', 'macos-arm64')))
 
   fixture.redirects.set(FEED_URL, { status: 302, location: 'https://evil.invalid/latest.json' })
   await assert.rejects(resolveAssetUrl(FEED_URL, fixture.dependencies), /不认识的地址/)
@@ -232,7 +260,7 @@ test('a pointer from before the license field gains the text without downloading
   // What the bucket held before D98: both packages and a pointer without the license text.
   const before = clone(fixture.latest)
   delete fixture.latest.license
-  fixture.latest.source.feedUrl = RETIRED_FEED_URL
+  fixture.latest.source.feedUrl = RETIRED_TAURI_FEED_URL
   for (const key of [...fixture.objects.keys()]) if (key.includes('/licenses/')) fixture.objects.delete(key)
   fixture.publications.length = 0
   const events = []
@@ -269,25 +297,63 @@ test('a checkout without the license text fails before anything is downloaded', 
   }
 })
 
-test('a pointer written while the feed was latest.json still counts, and the first release without it replaces it', async () => {
-  const fixture = createFixture()
-  fixture.version = '1.19.4'
-  await fixture.run()
-  // What the bucket held from 2026-10-27 on: 1.19.4, filed under the retired feed.
-  fixture.latest.source.feedUrl = RETIRED_FEED_URL
-  assert.equal(validateLatest(fixture.latest, fixture.store.publicUrl).version, '1.19.4')
-  const unchanged = await fixture.run()
-  assert.equal(unchanged.changed, false)
-  assert.equal(fixture.latest.source.feedUrl, RETIRED_FEED_URL)
+test('a pointer written under either retired feed still counts, and the first release after it replaces it', async () => {
+  for (const [retired, before, after] of [[RETIRED_TAURI_FEED_URL, '1.19.4', '1.19.5'], [RETIRED_UPDATER_FEED_URL, '1.19.6', '2.4.5']]) {
+    const fixture = createFixture()
+    fixture.version = before
+    await fixture.run()
+    // What the bucket held: 1.19.4 from 2026-10-27 on, 1.19.6 from 2026-12-04 on, filed under the feed of the day.
+    fixture.latest.source.feedUrl = retired
+    assert.equal(validateLatest(fixture.latest, fixture.store.publicUrl).version, before)
+    const unchanged = await fixture.run()
+    assert.equal(unchanged.changed, false)
+    assert.equal(fixture.latest.source.feedUrl, retired)
 
-  fixture.version = '1.19.5'
-  const updated = await fixture.run()
-  assert.equal(updated.changed, true)
-  assert.equal(fixture.latest.version, '1.19.5')
-  assert.deepEqual(fixture.latest.source, { feedUrl: FEED_URL })
-  assert.deepEqual(fixture.downloads.slice(-2).map(function (download) { return new URL(download.url).searchParams.get('name') }),
-    ['v1.19.5/opencode-desktop-mac-arm64.app.tar.gz', 'v1.19.5/opencode-desktop-mac-x64.app.tar.gz'])
-  assert.equal(fixture.heads.some(function (url) { return url.endsWith('/latest.json') }), false)
+    fixture.version = after
+    const updated = await fixture.run()
+    assert.equal(updated.changed, true)
+    assert.equal(fixture.latest.version, after)
+    assert.deepEqual(fixture.latest.source, { feedUrl: FEED_URL })
+    assert.deepEqual(fixture.downloads.slice(-2).map(function (download) { return new URL(download.url).searchParams.get('name') }),
+      [`v${after}/opencode-desktop-mac-arm64.app.tar.gz`, `v${after}/opencode-desktop-mac-x64.app.tar.gz`])
+    assert.equal(fixture.heads.some(function (url) { return /\/latest(?:-mac\.yml|\.json)$/.test(url) }), false)
+  }
+})
+
+test('a download that is not the file SHA256SUMS lists is never unpacked or uploaded', async () => {
+  const fixture = createFixture()
+  const download = fixture.dependencies.downloadResource
+  fixture.dependencies.downloadResource = async function (input) {
+    const result = await download(input)
+    return input.url.includes('x64') ? { ...result, sha256: sha256('swapped') } : result
+  }
+  await assert.rejects(fixture.run(), (error) => {
+    assert.match(error.message, /SHA256SUMS/)
+    assert.deepEqual(safeOpenCodeSyncFailure(error), { stage: 'source-download', version: '1.18.34', platformId: 'macos-x64', latestState: 'not-written-by-this-run', failure: { code: 'download-mismatch' } })
+    return true
+  })
+  assert.deepEqual(fixture.inspections.map(function (inspection) { return inspection.machine }), ['arm64'])
+  assert.equal(fixture.publications.length, 1)
+  assert.equal(fixture.pointers.length, 0)
+  assert.equal(fixture.removed.length, 1)
+})
+
+test('the same version with other bytes in SHA256SUMS than the bucket holds is downloaded again', async () => {
+  const fixture = createFixture()
+  await fixture.run()
+  const before = clone(fixture.latest)
+  const download = fixture.dependencies.downloadResource
+  fixture.dependencies.downloadResource = async function (input) {
+    return { ...await download(input), sha256: sha256(`rebuilt ${new URL(input.url).searchParams.get('name')}`) }
+  }
+  fixture.sums = sums('1.18.34').replace(/^[a-f0-9]{64}(?=  opencode-desktop-mac-(arm64|x64)\.app\.tar\.gz$)/gm, function (_digest, architecture) {
+    return sha256(`rebuilt v1.18.34/opencode-desktop-mac-${architecture}.app.tar.gz`)
+  })
+  const result = await fixture.run()
+  assert.equal(result.changed, true)
+  assert.equal(fixture.downloads.length, 4)
+  assert.equal(fixture.latest.version, before.version)
+  assert.notEqual(fixture.latest.files[0].sha256, before.files[0].sha256)
 })
 
 test('a package the client would refuse is never uploaded and the diagnostic leaks nothing', async () => {
@@ -310,7 +376,7 @@ test('a package the client would refuse is never uploaded and the diagnostic lea
   const mislabelled = createFixture()
   mislabelled.bundleVersion = '1.18.33'
   await assert.rejects(mislabelled.run(), (error) => {
-    assert.match(error.message, /版本和 latest-mac\.yml 不一致/)
+    assert.match(error.message, /版本和 GitHub 最新一版不一致/)
     assert.equal(safeOpenCodeSyncFailure(error).stage, 'verify-package')
     assert.deepEqual(safeOpenCodeSyncFailure(error).failure, { code: 'package-identity-mismatch',
       observed: { expectedVersion: '1.18.34', packageVersion: '1.18.33', bundleIdentifier: 'ai.opencode.desktop' } })
@@ -319,7 +385,7 @@ test('a package the client would refuse is never uploaded and the diagnostic lea
   assert.equal(mislabelled.publications.length, 0)
 
   const badFeed = createFixture()
-  badFeed.feed = feed('1.18.34', ['opencode-desktop-mac-arm64.zip'])
+  badFeed.sums = sums('1.18.34', ['opencode-desktop-mac-arm64.app.tar.gz'])
   await assert.rejects(badFeed.run(), (error) => safeOpenCodeSyncFailure(error).stage === 'source-feed')
   assert.equal(badFeed.downloads.length, 0)
 })
