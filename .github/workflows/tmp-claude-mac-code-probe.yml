@@ -163,21 +163,23 @@ jobs:
           async function dump(asarPath) {
             const asar = await import(path.join(repo, 'node_modules/@electron/asar/lib/asar.js'))
             const names = asar.listPackage(asarPath, { isPack: false }).map((n) => n.replace(/^[\\/]+/, '').replace(/\\/g, '/'))
-            const name = names.find((n) => /^\.vite\/build\/index\.chunk-BPW3kp6O\.js$/.test(n))
-            const text = asar.extractFile(asarPath, name).toString('latin1')
-            console.log(`[dump] ${name} length ${text.length}`)
-            const from = text.lastIndexOf('class ', text.indexOf('async downloadBundleForTarget(') - 60000)
-            const a = Math.max(0, Math.min(from, text.indexOf('async downloadBundleForTarget(') - 90000))
-            const b = Math.min(text.length, text.indexOf('async downloadBundleForTarget(') + 90000)
-            for (let i = a; i < b; i += 3000) console.log(`[dump@${i}] ${text.slice(i, i + 3000).replace(/\n/g, ' ')}`)
-            for (const id of ['targetManifest=', 'targetVersion=', 'buildPinVersion=', 'claude-code-releases/', '/latest', 'cli-download-wait', 'cc_app_bundle']) {
-              let at = text.indexOf(id)
+            const files = names.filter((n) => /^\.vite\/build\/[^/]+\.js$/.test(n)).map((name) => ({ name, text: asar.extractFile(asarPath, name).toString('latin1') }))
+            const wanted = [
+              ['function xMi(', 1500], ['function MF(', 1200], ['function SMi(', 800], ['function bMi(', 800], ['function KMe(', 800], ['MF=', 600], ['xMi=', 600],
+              ['getAnyInstalledBinaryPathForTarget(', 2500], ['hasTriedWantedDownload(', 2500], ['stopWaitingForWantedDownload(', 2500],
+              ['prepareAheadOfNeed(', 1500], ['persistAutoUpdateHighWaterMark', 1500], ['Couldn', 400], ['binary_download', 800], ['host_binary', 800],
+            ]
+            for (const [id, width] of wanted) {
               let hits = 0
-              while (at >= 0 && hits < 12) {
-                if (at < a || at > b) console.log(`[ctx] «${id}» @${at}: ${text.slice(Math.max(0, at - 1200), at + 1200).replace(/\s+/g, ' ')}`)
-                hits += 1
-                at = text.indexOf(id, at + id.length)
+              for (const file of files) {
+                let at = file.text.indexOf(id)
+                while (at >= 0 && hits < 6) {
+                  hits += 1
+                  console.log(`[ctx] «${id}» ${file.name}@${at}: ${file.text.slice(Math.max(0, at - 300), at + width).replace(/\s+/g, ' ')}`)
+                  at = file.text.indexOf(id, at + id.length)
+                }
               }
+              console.log(`[ctxn] «${id}» ${hits}`)
             }
           }
 
