@@ -25,6 +25,15 @@ import type { ToolConfigOwnership } from './tool-config-ownership'
 import { syncCodexImagegenForAccount } from './codex-builtin-imagegen'
 import { adoptRestoredXingmangAiSkillOff, syncXingmangAiSkillCodexAvailability } from './xingmang-ai-skill'
 
+export interface RestoreConfigBackupInput<T extends { provider: ProviderId }> {
+  restore: () => T | Promise<T>
+  isAccountKey: (apiKey: string) => boolean
+  fromBackupsPage?: boolean
+  alignAccountSource?: boolean
+  onAdoptError?: (provider: ProviderId, error: unknown) => void
+  onAlignError?: (provider: ProviderId, error: unknown) => void
+}
+
 /**
  * 恢复备份是用户点名的动作：恢复出来的配置不该在下一次扫描时被当成「被人改过」，
  * 也不该被自动写 Key 的流程悄悄覆盖。所以恢复后按恢复出来的那份重新登记来源：
@@ -91,6 +100,11 @@ export function createOfficialCredentialService(context: ServiceContext) {
     return `Claude Code 原有的官方密钥未能放回原处。请关闭 Claude Code 后再次点击「切回官方账号」；如仍失败，请联系客服${errorCodeClause(error)}。`
   }
 
+  // serializeConfigWrite 不可重入：restoreConfigBackup 外层已拿锁时传 alreadyLocked 跳过二次入队。
+  function runConfigWrite<T>(alreadyLocked: boolean | undefined, operation: () => Promise<T>): Promise<T> {
+    return alreadyLocked ? operation() : serializeConfigWrite(operation)
+  }
+
   /** 配置写入失败后撤回刚才对官方 Key 的挪动；撤不回来要让用户知道，不能只报配置那一半。 */
   function withCredentialUndo(error: unknown, undo: () => unknown, leftover: string): unknown {
     try {
@@ -147,9 +161,9 @@ export function createOfficialCredentialService(context: ServiceContext) {
   async function adoptRestoredConfig(
     provider: ProviderId,
     isAccountKey: (apiKey: string) => boolean,
-    options: { fromBackupsPage?: boolean } = {},
+    options: { fromBackupsPage?: boolean, alreadyLocked?: boolean } = {},
   ): Promise<void> {
-    await serializeConfigWrite(async () => {
+    await runConfigWrite(options.alreadyLocked, async () => {
       // 恢复出来的 settings.json 不一定还带着星芒写的统计开关（#834 F03），对不上就作废那笔记录。
       // 放在登记来源前面：那一步失败时这里也要做完。
       if (provider === 'gemini') {
@@ -192,8 +206,11 @@ export function createOfficialCredentialService(context: ServiceContext) {
     })
   }
 
-  async function alignRestoredAccountSource(provider: ProviderId): Promise<void> {
-    await serializeConfigWrite(async () => {
+  async function alignRestoredAccountSource(
+    provider: ProviderId,
+    options: { alreadyLocked?: boolean } = {},
+  ): Promise<void> {
+    await runConfigWrite(options.alreadyLocked, async () => {
       const side = restoredAccountSide(provider, inspectNativeProviderConfig(provider))
       if (!side) return
       const official = side === 'official'
@@ -293,6 +310,38 @@ export function createOfficialCredentialService(context: ServiceContext) {
   }
 
   /**
+   * 把磁盘备份恢复、来源登记与官方账号记号对齐放在同一轮 serializeConfigWrite 里完成，
+   * 避免恢复期间或两步之间被后台线路跟随、开机补缺省项或生图 MCP 同步插队改写。
+   * 内部传 alreadyLocked 跳过二次入队，绝不重入同一条非可重入写队列。
+   */
+  async function restoreConfigBackup<T extends { provider: ProviderId }>(
+    input: RestoreConfigBackupInput<T>,
+  ): Promise<T> {
+    return serializeConfigWrite(async () => {
+      const result = await input.restore()
+      try {
+        await adoptRestoredConfig(
+          result.provider,
+          input.isAccountKey,
+          { ...(input.fromBackupsPage ? { fromBackupsPage: true } : {}), alreadyLocked: true },
+        )
+      } catch (error) {
+        if (input.onAdoptError) input.onAdoptError(result.provider, error)
+        else throw error
+      }
+      if (input.alignAccountSource) {
+        try {
+          await alignRestoredAccountSource(result.provider, { alreadyLocked: true })
+        } catch (error) {
+          if (input.onAlignError) input.onAlignError(result.provider, error)
+          else throw error
+        }
+      }
+      return result
+    })
+  }
+
+  /**
    * 「改用当前账号」时配置里已经没有当前账号那份了（切回过官方），拿哪个当原来的型号：切回官方前记下的；
    * 没记过的 Codex 再看星芒存的那份当前账号配置。都没有是 null，照旧挑默认。
    */
@@ -328,6 +377,6 @@ export function createOfficialCredentialService(context: ServiceContext) {
 
   return {
     restoreOfficialCredentialsNow, moveOfficialCredentialsAside, withCredentialUndo, applyXingmangAiSkillForCodexAccount, switchToOfficialAccount, relayModelBeforeOfficial,
-    adoptRestoredConfig, setOfficialSourcePreference, alignRestoredAccountSource, restoreOfficialCredentials, claudeCommandConfirmationQuestionPending, answerClaudeCommandConfirmation,
+    adoptRestoredConfig, setOfficialSourcePreference, alignRestoredAccountSource, restoreConfigBackup, restoreOfficialCredentials, claudeCommandConfirmationQuestionPending, answerClaudeCommandConfirmation,
   }
 }

@@ -148,7 +148,7 @@ import {
 import { createCliInstallService } from './cli-install-service'
 import { createConfigSaveService } from './config-save-service'
 import type { StandingInstructionsSaveResult } from './standing-instructions'
-import { createOfficialCredentialService } from './official-credential-service'
+import { createOfficialCredentialService, type RestoreConfigBackupInput } from './official-credential-service'
 import { createToolRouteFollowService } from './tool-route-follow-service'
 import { createExternalClientRouteService } from './external-client-route-service'
 import { createAntigravityService, type AntigravityService } from './antigravity-service'
@@ -541,6 +541,12 @@ export interface SystemService {
    * 对不齐抛错，配置照样是恢复出来的那份。
    */
   alignRestoredAccountSource(provider: ProviderId): Promise<void>
+  /**
+   * 在单次 serializeConfigWrite 临界区里串行执行「磁盘恢复备份 + 登记配置来源 +（备份页）对齐官方账号记号」，
+   * 防止恢复途中或步骤之间被线路跟随、开机补缺省项、生图 MCP 同步穿插改写，且不嵌套重入写队列。
+   * 可选 = 旧测试桩未提供时退回顺序调用 adoptRestoredConfig / alignRestoredAccountSource。
+   */
+  restoreConfigBackup?<T extends { provider: ProviderId }>(input: RestoreConfigBackupInput<T>): Promise<T>
   /**
    * 排进保存配置那一队再改工具配置（#1061 第 1 条）：主进程别处替客户改配置的（画图工具登记、
    * 星芒AI技能跟着账号开关）用它，不然保存查模型那一会儿改了文件，保存就报配置在检测期间变了。
@@ -1040,6 +1046,9 @@ export {
   planRestoredConfigOwnership,
   restoredAccountSide,
 } from './official-credential-service'
+export type {
+  RestoreConfigBackupInput,
+} from './official-credential-service'
 // 外部客户端搬进 external-client-route-service.ts 时一起带走的那些（#1070 第 3 步），测试和别处照旧从这里拿。
 export {
   buildExternalClientDetectionErrorLogDetail,
@@ -1337,6 +1346,7 @@ export function createSystemService(
     adoptRestoredConfig,
     setOfficialSourcePreference,
     alignRestoredAccountSource,
+    restoreConfigBackup,
     restoreOfficialCredentials,
     claudeCommandConfirmationQuestionPending,
     answerClaudeCommandConfirmation,
@@ -1517,6 +1527,7 @@ export function createSystemService(
     inspectOfficialLogin: (provider) => inspectOfficialLogin(provider, providerRoots),
     adoptRestoredConfig,
     alignRestoredAccountSource,
+    restoreConfigBackup,
     scanSystem,
     recentScan: (maxAgeMs: number) => coalescedScan.recent(maxAgeMs),
     cachedScan,
