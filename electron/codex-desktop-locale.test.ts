@@ -313,7 +313,7 @@ describe('Codex Desktop locale content', () => {
 
   // Shape of the official 26.1201 packages (Windows MSIX 26.1201.5006.0, Mac ChatGPT 26.1201.41126): app.asar only
   // keeps the main process and native-menu-locales; the web UI moved into a sibling webview.asar, which Codex
-  // prefers whenever it exists, with the Chinese strings at webview/assets/locales/zh-CN.keys.<hash>.<hash>.js.
+  // prefers whenever it exists, with the Chinese strings at webview/assets/locales/zh-CN.keys.<hash>.<hash>.json.codex-gzip.
   async function makeSplitWebviewInstall(root: string, platform: 'win32' | 'darwin', webviewFiles: string[]) {
     const install = platform === 'win32' ? path.join(root, 'OpenAI.Codex_26.1201.5006.0_x64__test') : path.join(root, 'ChatGPT.app')
     const resources = platform === 'win32' ? path.join(install, 'app', 'resources') : path.join(install, 'Contents', 'Resources')
@@ -341,7 +341,9 @@ describe('Codex Desktop locale content', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-codex-locale-split-webview-'))
     const { install, appArchive } = await makeSplitWebviewInstall(root, platform, [
       'webview/assets/index-0f1e2d3c.js',
-      'webview/assets/locales/zh-CN.keys.4b3fe023b4a1cd76.568fc325f482a18b.js',
+      'webview/assets/locales/en-US.keys.4b3fe023b4a1cd76.0a1b2c3d4e5f6a7b.json.codex-gzip',
+      'webview/assets/locales/zh-CN.keys.4b3fe023b4a1cd76.568fc325f482a18b.json.codex-gzip',
+      'webview/assets/locales/zh-TW.keys.4b3fe023b4a1cd76.2bd53b881cfd7ed4.json.codex-gzip',
     ])
     const codexHome = path.join(root, '.codex')
     fs.mkdirSync(codexHome)
@@ -355,8 +357,8 @@ describe('Codex Desktop locale content', () => {
   })
 
   it.each([
-    ['without a Chinese chunk', ['webview/assets/index-0f1e2d3c.js', 'webview/assets/locales/en-US.keys.0a1b.2c3d.js']],
-    ['with the Chinese chunk outside the folder Codex reads', ['assets/locales/zh-CN.keys.0a1b.2c3d.js', 'other/webview/assets/locales/zh-CN.keys.0a1b.2c3d.js']],
+    ['with only other languages', ['webview/assets/index-0f1e2d3c.js', 'webview/assets/locales/en-US.keys.0a1b.2c3d.json.codex-gzip', 'webview/assets/locales/zh-TW.keys.0a1b.2c3d.json.codex-gzip', 'webview/assets/locales/zh-HK.keys.0a1b.2c3d.json.codex-gzip']],
+    ['with the Chinese strings outside the folder Codex reads', ['assets/locales/zh-CN.keys.0a1b.2c3d.json.codex-gzip', 'other/webview/assets/locales/zh-CN.keys.0a1b.2c3d.json.codex-gzip']],
   ])('does not report Chinese from a separate webview.asar %s', async (_case, webviewFiles) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-codex-locale-split-webview-missing-'))
     const { install } = await makeSplitWebviewInstall(root, 'win32', webviewFiles)

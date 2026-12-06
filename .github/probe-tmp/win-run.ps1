@@ -95,6 +95,7 @@ XINGMANG_IMAGE_CONFIG_PATH = "$cfgPath"
 
 Write-Host "== xingmang locale probe (main a2ce2dd inspectCodexDesktopLocale)"
 node "$probe\locale-check.cjs" $codexHome $pkg.InstallLocation $pkg.Version win32
+if ($Variant -eq 'locale-only') { Stop-Process -Id $relay.Id -Force -ErrorAction SilentlyContinue; return }
 
 $env:PROBE_LOG_ROOTS = ((@("$env:LOCALAPPDATA\Codex") + (Get-ChildItem "$env:LOCALAPPDATA\Packages" -Directory -Filter 'OpenAI.*' -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'LocalCache' })) -join '|')
 "log roots $env:PROBE_LOG_ROOTS"

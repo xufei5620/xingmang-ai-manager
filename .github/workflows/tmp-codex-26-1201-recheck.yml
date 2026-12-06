@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [fastfail-nopatch]
+        variant: [locale-only]
     runs-on: windows-2025
     timeout-minutes: 70
     steps:
@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [statsig]
+        variant: [locale-only]
     runs-on: macos-15
     timeout-minutes: 45
     steps:

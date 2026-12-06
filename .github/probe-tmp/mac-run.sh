@@ -81,6 +81,7 @@ printf '{"OPENAI_API_KEY":"sk-probe-not-a-real-key"}' > "$CODEX_HOME_DIR/auth.js
 
 echo "== xingmang locale probe (main a2ce2dd inspectCodexDesktopLocale)"
 node "$probe/locale-check.cjs" "$CODEX_HOME_DIR" "$APP" "$MSHORT" darwin
+if [ "$variant" = "locale-only" ]; then kill "$RELAY" 2>/dev/null || true; exit 0; fi
 
 PORT=9230
 URL="codex://threads/new?path=$(python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$work/ws")"
