@@ -1,9 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { externalClientNames } from './external-client-contract'
+import { externalClientNames, type ActiveExternalToolId } from './external-client-contract'
 import { ExternalClientOwnershipStore, type ExternalClientKeySource } from './external-client-ownership'
-import type { ExternalToolId } from './external-tool-config'
 import { configureManagedClis } from './account-cli-provisioner'
 import { resolveManagedCliKeyProfiles } from './catalog'
 import { fixture, removeTemporaryDirectories, selectedModel } from './external-client-service.test-support'
@@ -41,7 +40,7 @@ describe('external clients follow the tool into the account the customer switche
   }
 
   // 第一个账号下：工具连上星芒签的那把，客户端选「使用某工具当前的星芒密钥」保存。
-  async function connectFirstAccount(f: Fixture, tool: ExternalToolId = 'claudeDesktop', options: { source?: ExternalClientKeySource; key?: string } = {}) {
+  async function connectFirstAccount(f: Fixture, tool: ActiveExternalToolId = 'claudeDesktop', options: { source?: ExternalClientKeySource; key?: string } = {}) {
     if (tool !== 'claudeDesktop') install(f, tool)
     const outcome = await configureManagedClis(accountService(17), f.service, ['claude', 'codex'], {}, false, f.keyStore!, 'merge', 'explicit')
     expect(outcome.failed).toEqual([])
