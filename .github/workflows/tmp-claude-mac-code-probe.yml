@@ -1,0 +1,190 @@
+# 临时：核 Mac 上 Claude Desktop 当前版要哪个 Claude Code、桶里有没有、它怎么认放好的程序，核完就删
+name: tmp-claude-mac-code-probe
+
+on:
+  push:
+    branches: [claude/project-thread-ixglyx]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Install locked dependencies without their install scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Compile the main process
+        run: node node_modules/typescript/bin/tsc -p tsconfig.electron.json
+
+      - name: Probe
+        run: |
+          mkdir -p "$RUNNER_TEMP/probe-script" "$RUNNER_TEMP/probe-data"
+          cat > "$RUNNER_TEMP/probe-script/probe.cjs" <<'EOF'
+          const https = require('node:https')
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const crypto = require('node:crypto')
+          const { execFileSync } = require('node:child_process')
+          const repo = process.env.GITHUB_WORKSPACE
+          const data = path.join(process.env.RUNNER_TEMP, 'probe-data')
+          const manifestMod = require(path.join(repo, 'dist-electron/claude-desktop-component-manifest.js'))
+          const keys = require(path.join(repo, 'dist-electron/claude-desktop-component-keys.js'))
+          const UA = 'offline-package-sync/1'
+          const BUCKET = 'https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com'
+
+          function get(url, method = 'GET', limit = 4 * 1024 * 1024) {
+            return new Promise((resolve, reject) => {
+              const req = https.request(new URL(url), { method, headers: { 'user-agent': UA, 'accept-encoding': 'identity' }, timeout: 60000 }, (res) => {
+                const chunks = []
+                let size = 0
+                res.on('data', (c) => { size += c.length; if (size <= limit) chunks.push(c) })
+                res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }))
+                res.on('error', reject)
+              })
+              req.on('timeout', () => req.destroy(new Error('timeout')))
+              req.on('error', reject)
+              req.end()
+            })
+          }
+          function headersOnly(url) {
+            return new Promise((resolve, reject) => {
+              const req = https.request(new URL(url), { method: 'GET', headers: { 'user-agent': UA, 'accept-encoding': 'identity' }, timeout: 30000 }, (res) => {
+                resolve({ status: res.statusCode, location: res.headers.location })
+                res.destroy(); req.destroy()
+              })
+              req.on('timeout', () => req.destroy(new Error('timeout')))
+              req.on('error', reject)
+              req.end()
+            })
+          }
+          function download(url, file) {
+            return new Promise((resolve, reject) => {
+              const hash = crypto.createHash('sha256')
+              const out = fs.createWriteStream(file)
+              let size = 0
+              https.get(new URL(url), { headers: { 'user-agent': UA } }, (res) => {
+                if (res.statusCode !== 200) { reject(new Error(`HTTP ${res.statusCode} ${url}`)); res.resume(); return }
+                res.on('data', (c) => { size += c.length; hash.update(c) })
+                res.pipe(out)
+                out.on('finish', () => resolve({ size, sha256: hash.digest('hex') }))
+              }).on('error', reject)
+            })
+          }
+
+          async function feeds() {
+            const seen = new Map()
+            for (const arch of ['arm64', 'x64']) {
+              for (const osv of ['15.5', '14.7', '13.6']) {
+                for (const version of [null, '6.6395.1', '6.8000.0']) {
+                  const params = new URLSearchParams({ device_id: crypto.randomUUID(), os_version: osv })
+                  if (version) params.set('version', version)
+                  const url = `https://api.anthropic.com/api/desktop/darwin/${arch}/squirrel/update?${params}`
+                  try {
+                    const res = await get(url)
+                    let summary = `status ${res.status}`
+                    if (res.status === 200 && res.body) {
+                      const feed = JSON.parse(res.body)
+                      const current = (feed.releases || []).find((r) => r.version === feed.currentRelease)
+                      summary = `current ${feed.currentRelease} url ${current?.updateTo?.url} releases [${(feed.releases || []).map((r) => r.version).join(', ')}]`
+                      for (const r of feed.releases || []) if (r.updateTo?.url) seen.set(r.updateTo.url, { arch, version: r.version })
+                    }
+                    console.log(`[feed] ${arch} os=${osv} from=${version ?? '-'}: ${summary}`)
+                  } catch (error) { console.log(`[feed] ${arch} os=${osv} from=${version ?? '-'}: error ${error.message}`) }
+                }
+              }
+            }
+            return seen
+          }
+
+          async function inspectZip(label, url) {
+            const zip = path.join(data, `${label}.zip`)
+            const t = Date.now()
+            const result = await download(url, zip)
+            const dir = path.join(data, label)
+            fs.mkdirSync(dir, { recursive: true })
+            execFileSync('/usr/bin/unzip', ['-qq', '-n', zip, 'Claude.app/Contents/Resources/app.asar', 'Claude.app/Contents/Info.plist', '-d', dir])
+            fs.rmSync(zip, { force: true })
+            const asarPath = path.join(dir, 'Claude.app/Contents/Resources/app.asar')
+            const plist = fs.readFileSync(path.join(dir, 'Claude.app/Contents/Info.plist'), 'utf8')
+            const short = /CFBundleShortVersionString<\/key>\s*<string>([^<]+)/.exec(plist)?.[1]
+            const manifest = await manifestMod.readClaudeDesktopComponentManifest(asarPath)
+            console.log(`[zip] ${label} ${url} bytes=${result.size} sha256=${result.sha256} plistVersion=${short} took=${Date.now() - t}ms`)
+            console.log(`[zip] ${label} code=${JSON.stringify(manifest.code)} vmSha=${manifest.vm?.sha}`)
+            for (const arch of ['arm64', 'x64']) {
+              const pin = keys.resolveClaudeCodeMacPin(manifest, arch)
+              if (!pin) { console.log(`[bucket] ${label} ${arch}: no pin`); continue }
+              const key = keys.claudeCodeMacObjectKey(pin)
+              const head = await get(`${BUCKET}/${key}`, 'HEAD')
+              console.log(`[bucket] ${label} ${arch}: ${head.status} len=${head.headers['content-length']} want=${pin.size} key=${key}`)
+            }
+            return asarPath
+          }
+
+          async function scan(label, asarPath) {
+            const asar = await import(path.join(repo, 'node_modules/@electron/asar/lib/asar.js')).catch(() => import('@electron/asar'))
+            const dest = path.join(data, `${label}-src`)
+            ;(asar.extractAll || asar.default.extractAll)(asarPath, dest)
+            const files = []
+            ;(function walk(d) {
+              for (const name of fs.readdirSync(d)) {
+                const p = path.join(d, name)
+                const s = fs.lstatSync(p)
+                if (s.isDirectory()) { if (name !== 'node_modules') walk(p) } else if (/\.(c?js|mjs|json)$/.test(name) && s.size < 64 * 1024 * 1024) files.push(p)
+              }
+            })(dest)
+            console.log(`[src] ${label} scripts: ${files.map((f) => `${path.relative(dest, f)}(${fs.statSync(f).size})`).filter((f) => !f.includes('i18n')).slice(0, 60).join(' ')}`)
+            const patterns = [
+              'download Claude Code', 'blocked the download', 'downloads.claude.ai', '.verified', 'claude.app.tar.zst', 'claude-code-releases',
+              'claude-code-vm', 'Host Claude Code', 'downloadBundleForTarget', 'codesign', 'spctl', 'com.apple.quarantine', 'claudeCodeBinary',
+              'CLAUDE_CODE_BINARY', 'claude-code/', '"claude-code"', 'getBinaryPath', 'ccd-binary', 'binary not available',
+            ]
+            for (const pattern of patterns) {
+              let hits = 0
+              for (const file of files) {
+                const text = fs.readFileSync(file, 'latin1')
+                let at = text.indexOf(pattern)
+                while (at >= 0 && hits < 8) {
+                  hits += 1
+                  const snippet = text.slice(Math.max(0, at - 500), at + 700).replace(/\s+/g, ' ')
+                  console.log(`[hit] ${label} «${pattern}» ${path.relative(dest, file)}@${at}: ${snippet}`)
+                  at = text.indexOf(pattern, at + pattern.length)
+                }
+              }
+              console.log(`[hits] ${label} «${pattern}» ${hits}`)
+            }
+          }
+
+          async function main() {
+            const universal = await headersOnly('https://api.anthropic.com/api/desktop/darwin/universal/zip/latest/redirect')
+            console.log(`[universal] ${universal.status} ${universal.location}`)
+            const seen = await feeds()
+            const listing = await get(`${BUCKET}/?prefix=${encodeURIComponent('xingmang/offline/claude-components/code/')}&max-keys=1000`)
+            console.log(`[bucket-list] status ${listing.status}`)
+            for (const m of listing.body.matchAll(/<Key>([^<]+)<\/Key>[\s\S]*?<LastModified>([^<]+)<\/LastModified>/g)) console.log(`[bucket-list] ${m[2]} ${m[1]}`)
+            if (listing.status !== 200) console.log(listing.body.slice(0, 600))
+            const targets = new Map()
+            if (universal.location) targets.set(universal.location, 'universal')
+            for (const [url, info] of seen) if (!targets.has(url)) targets.set(url, `${info.arch}-${info.version}`)
+            let scanned = false
+            for (const [url, label] of targets) {
+              try {
+                const asarPath = await inspectZip(label, url)
+                if (!scanned && label.startsWith('arm64')) { scanned = true; await scan(label, asarPath) }
+                fs.rmSync(path.join(data, label), { recursive: true, force: true })
+              } catch (error) { console.log(`[zip] ${label} error ${error.stack}`) }
+            }
+          }
+          main().catch((error) => { console.log(error.stack); process.exitCode = 1 })
+          EOF
+          node "$RUNNER_TEMP/probe-script/probe.cjs"
