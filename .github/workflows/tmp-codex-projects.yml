@@ -10,37 +10,29 @@ permissions:
   contents: read
 
 jobs:
-  inspect:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+  repro:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [old, new]
+        scenario: [chatgpt, key]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Asar tool
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Download
+        shell: pwsh
         run: |
-          mkdir -p "$RUNNER_TEMP/asar-tool" && cd "$RUNNER_TEMP/asar-tool" && npm init -y >/dev/null && npm install --no-save --no-audit --no-fund @electron/asar@3.4.1 >/dev/null
-      - name: Download packages
+          if ('${{ matrix.version }}' -eq 'new') { $url = 'https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix' }
+          else { $url = 'https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com/chatgpt/windows-x64/26.1123.13983.0/ChatGPT-x64.msix' }
+          curl.exe -fsSL -m 900 -o "$env:RUNNER_TEMP\codex.msix" $url
+          (Get-Item "$env:RUNNER_TEMP\codex.msix").Length
+      - name: Repro
+        shell: pwsh
         run: |
-          curl -fsSL -m 600 -o new.msix https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix
-          curl -fsSL -m 60 https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com/chatgpt/latest.json | head -c 2000; echo
-          for v in 26.1123.13983.0 26.1123.12889.0 26.1120.6357.0 26.1120.50957.0; do
-            if curl -fsSL -m 600 -o old.msix "https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com/chatgpt/windows-x64/$v/ChatGPT-x64.msix"; then echo "old=$v"; break; fi
-          done
-          ls -l *.msix
-      - name: Unpack
-        run: |
-          for n in new old; do
-            [ -f $n.msix ] || continue
-            mkdir $n && (cd $n && unzip -q ../$n.msix 'AppxManifest.xml' 'app/resources/app.asar')
-            grep -o '<Identity[^>]*>' $n/AppxManifest.xml
-            node .github/tmp-codex-projects/extract.cjs $n/app/resources/app.asar $n-app "$RUNNER_TEMP/asar-tool"
-            grep '"version"' $n-app/package.json
-            ls -l $n-app/.vite/build | head -60
-          done
-      - name: Dump
-        run: |
-          for n in new old; do
-            [ -d $n-app ] || continue
-            bash .github/tmp-codex-projects/dump.sh $n $n-app
-          done
+          & .github/tmp-codex-projects/run.ps1 -Msix "$env:RUNNER_TEMP\codex.msix" -Scenario '${{ matrix.scenario }}'
