@@ -1,3 +1,7 @@
+## 用户
+
+- 首页不再显示 OpenCode。已安装的 OpenCode 保留不动，星芒不再为其提供安装、更新、线路切换和密钥同步。
+
 ## 开发
 
 - OpenCode 下架（yoyo 2026-12-06 先说「OpenCode用的人很少，这个去掉吧」，再在「只停同步 / 整个下架」里回「整个下架」）：
@@ -15,4 +19,5 @@
 - 往存储桶同步 Mac 版 OpenCode 的 `sync-opencode-cos` 工作流、`scripts/sync-opencode-cos.cjs` 和它的测试删掉（同一版里 #2298
   刚把它改成读 `SHA256SUMS`）；同步告警不再认这条工作流，`xingmang/offline/opencode/latest.json` 移出可覆盖清单，桶里已有的文件不动。
 - 界面：`registry/clients.ts` 拿掉 OpenCode，首页卡片次序、`OpenCodeIcon` 跟着去掉；渲染层展示客户端时本来就只认注册表里的，
-  老数据里的 OpenCode 那一行不会出现。
+  老数据里的 OpenCode 那一行不会出现。首页检测中那一行、切换账号窗口的说明、教程「Mac 上装桌面端」里点名 OpenCode 的字照
+  yoyo 2026-12-06 回的「下架改字」改掉，更新说明那一句同时定的。
