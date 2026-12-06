@@ -24,7 +24,7 @@ echo "app $APP"
 codesign -dv "$APP" 2>&1 | grep -E 'Identifier|TeamIdentifier|Authority' | head -5
 spctl -a -vv "$APP" 2>&1 | head -3
 ls "$APP/Contents/Frameworks" | head -20
-find "$APP/Contents/Resources" -maxdepth 3 -iname 'codex*' -type f | while read -r f; do echo "bundled $f: $("$f" --version 2>&1 | head -1)"; done
+find "$APP/Contents/Resources" -maxdepth 4 -iname 'codex' -type f -perm -u+x | while read -r f; do echo "bundled $f: $("$f" --version 2>&1 | head -1)"; done
 
 echo "== fake relay + config"
 node "$probe/fake-relay.mjs" > "$work/relay.out" 2>&1 &
@@ -92,7 +92,9 @@ sleep 5
 ps -Ao pid,command | grep -i "$(basename "$APP" .app)" | grep -v grep | cut -c1-300 | head -8
 
 export PROBE_LOG_ROOTS="$HOME/Library/Logs|$HOME/Library/Application Support"
-node --max-old-space-size=6144 "$probe/driver.mjs" "mac-$variant" "$PORT" 2>&1
+node --max-old-space-size=6144 "$probe/driver.mjs" "mac-$variant" "$PORT" full 2>&1
+echo "== processes"; ps -Ao pid,command | grep -i -E "codex|chatgpt" | grep -v -E "grep|--type=(renderer|gpu|utility)" | cut -c1-260 | head -15
+echo "== sessions"; find "$CODEX_HOME_DIR/sessions" -name "rollout-*.jsonl" 2>/dev/null | while read -r r; do echo "$(basename "$r") $(head -1 "$r" | grep -o '"model_provider":"[^"]*"')"; done
 
 echo "== global state"
 node "$probe/state-check.cjs" "$CODEX_HOME_DIR/.codex-global-state.json"
@@ -104,10 +106,10 @@ echo "== codex logs"
 find "$HOME/Library/Logs" "$HOME/Library/Application Support" -name '*.log' -mmin -60 2>/dev/null | while read -r f; do
   if grep -q -i -E 'app-server|durable|codex' "$f" 2>/dev/null; then
     echo "--- $f ($(wc -l < "$f") lines)"
-    echo "durable starts: $(grep -c 'Starting app-server connection hostId=durable' "$f"); need-ChatGPT: $(grep -c 'start a durable thread' "$f")"
-    grep -i -E 'force|cli|statsig|i18n|locale|config|warn|error' "$f" | grep -v -E 'hostId=durable|manager_state_set' | tail -60 | cut -c1-500
-    echo "... tail"
-    grep -v -E 'hostId=durable|manager_state_set' "$f" | tail -40 | cut -c1-500
+    echo "hostId=durable lines: $(grep -c 'hostId=durable' "$f"); reconnect_scheduled: $(grep -c 'reconnect_scheduled' "$f"); reconnect skipped: $(grep -c 'Reconnect scheduling skipped' "$f"); need-ChatGPT: $(grep -c 'start a durable thread' "$f"); login-required: $(grep -c 'login-required' "$f")"
+    echo "  first durable lines:"; grep 'hostId=durable' "$f" | head -6 | cut -c1-420
+    echo "  last durable lines:"; grep 'hostId=durable' "$f" | tail -6 | cut -c1-420
+    grep -i -E 'force|FORCE_CLI|transport|statsig|i18n|locale|surface|workMode|conversationDetail|warn|error' "$f" | grep -v -E 'hostId=durable|manager_state_set|Workspace routing' | tail -50 | cut -c1-450
   fi
 done
 echo "== relay log"; head -60 "$work/relay.out"

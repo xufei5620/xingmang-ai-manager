@@ -3,6 +3,7 @@
 #   statsig           开关请求照常出得去、不打补丁（点过「暂不使用」的客户、Mac 走通道时就是这样）
 #   forcecli-userenv  同 statsig，另在当前用户环境变量里设 CODEX_APP_SERVER_FORCE_CLI=1，照常经激活接口打开
 #   forcecli-pkgctx   同 statsig，在包上下文里经 cmd 设好 CODEX_APP_SERVER_FORCE_CLI=1 再起 Codex（Codex++ 的做法）
+#   upgrade           先照 statsig 打开、尽量切到 Codex 栏、发一句话、正常退出；再照 xingmang 打开，看停在哪一栏、上一条对话还在不在
 # 然后打开设置数云端对话重连、计时两页、发一句话。核完就删。
 param([string]$Variant = 'xingmang')
 $ErrorActionPreference = 'Stop'
@@ -97,8 +98,45 @@ node "$probe\locale-check.cjs" $codexHome $pkg.InstallLocation $pkg.Version win3
 $env:PROBE_LOG_ROOTS = ((@("$env:LOCALAPPDATA\Codex") + (Get-ChildItem "$env:LOCALAPPDATA\Packages" -Directory -Filter 'OpenAI.*' -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'LocalCache' })) -join '|')
 "log roots $env:PROBE_LOG_ROOTS"
 
-$inject = $null
-$port = 0
+function Stop-Codex {
+  Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($pkg.InstallLocation, [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 3
+}
+function Show-Processes([string]$Title) {
+  Write-Host "== processes ($Title)"
+  Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($pkg.InstallLocation, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object {
+    $cl = [string]$_.CommandLine
+    if ($cl.Length -gt 260) { $cl = $cl.Substring(0, 260) }
+    "$($_.ProcessId) $($_.Name) :: $cl"
+  } | Where-Object { $_ -notmatch '--type=(renderer|gpu-process|utility)' } | Select-Object -First 20
+}
+function Show-Sessions([string]$Title) {
+  Write-Host "== codex sessions ($Title)"
+  $dir = Join-Path $codexHome 'sessions'
+  if (-not (Test-Path $dir)) { 'no sessions dir'; return }
+  Get-ChildItem $dir -Recurse -File -Filter 'rollout-*.jsonl' | ForEach-Object {
+    $first = Get-Content $_.FullName -TotalCount 1
+    $prov = if ($first -match '"model_provider":"([^"]*)"') { $Matches[1] } else { '?' }
+    $src = if ($first -match '"originator":"([^"]*)"') { $Matches[1] } else { '?' }
+    "$($_.Name) provider=$prov originator=$src lines=$((Get-Content $_.FullName).Count)"
+  }
+}
+function Start-Codex([string]$Mode, [string]$Tag) {
+  node "$probe\launch.cjs" $aumid "$work\ws" $Mode "$work\launch-$Tag.json" | Out-Host
+  $launch = Get-Content "$work\launch-$Tag.json" | ConvertFrom-Json
+  $script:inject = $null
+  if ($Mode -eq 'fastfail') {
+    $script:inject = Start-Process -FilePath node -ArgumentList "`"$probe\inject.cjs`" $($launch.port) $($launch.pid)" -PassThru -NoNewWindow -RedirectStandardOutput "$work\inject-$Tag.out" -RedirectStandardError "$work\inject-$Tag.err"
+  }
+  return $launch.port
+}
+function Invoke-Driver([string]$Label, [int]$Port, [string]$Phase, [string]$Tag) {
+  cmd /c "node --max-old-space-size=6144 `"$probe\driver.mjs`" $Label $Port $Phase 2>&1"
+  if ($script:inject) { Start-Sleep -Seconds 2; Write-Host "== inject output ($Tag)"; Get-Content "$work\inject-$Tag.out","$work\inject-$Tag.err" -ErrorAction SilentlyContinue }
+  Show-Processes $Tag | Out-Host
+}
+
+$script:inject = $null
 if ($Variant -eq 'forcecli-userenv') {
   [Environment]::SetEnvironmentVariable('CODEX_APP_SERVER_FORCE_CLI', '1', 'User')
   "user env set: $([Environment]::GetEnvironmentVariable('CODEX_APP_SERVER_FORCE_CLI', 'User'))"
@@ -113,21 +151,23 @@ if ($Variant -eq 'forcecli-pkgctx') {
   Import-Module Appx
   $created = Invoke-CommandInDesktopPackage -PackageFamilyName $pkg.PackageFamilyName -AppId $appId -Command "$env:SystemRoot\System32\cmd.exe" -Args "/d /c `"$cmdFile`"" -PreventBreakaway
   "Invoke-CommandInDesktopPackage -> $created"
+  Invoke-Driver $Variant $port 'full' 'one'
+} elseif ($Variant -eq 'upgrade') {
+  $port = Start-Codex 'plain' 'first'
+  Invoke-Driver 'upgrade-first' $port 'seed' 'first'
+  Stop-Codex
+  Show-Sessions 'after first launch'
+  node "$probe\state-check.cjs" "$codexHome\.codex-global-state.json"
+  $port = Start-Codex 'fastfail' 'second'
+  Invoke-Driver 'upgrade-second' $port 'check' 'second'
+  Show-Sessions 'after second launch'
 } else {
   $mode = if ($Variant -eq 'xingmang') { 'fastfail' } else { 'plain' }
-  node "$probe\launch.cjs" $aumid "$work\ws" $mode "$work\launch.json"
-  $launch = Get-Content "$work\launch.json" | ConvertFrom-Json
-  $port = $launch.port
-  if ($Variant -eq 'xingmang') {
-    $inject = Start-Process -FilePath node -ArgumentList "`"$probe\inject.cjs`" $($launch.port) $($launch.pid)" -PassThru -NoNewWindow -RedirectStandardOutput "$work\inject.out" -RedirectStandardError "$work\inject.err"
-  }
+  $port = Start-Codex $mode 'one'
+  Invoke-Driver $Variant $port 'full' 'one'
+  Show-Sessions 'after run'
 }
 
-cmd /c "node --max-old-space-size=6144 `"$probe\driver.mjs`" $Variant $port 2>&1"
-if ($inject) { Start-Sleep -Seconds 2; Write-Host "== inject output"; Get-Content "$work\inject.out","$work\inject.err" -ErrorAction SilentlyContinue }
-
-Write-Host "== processes"
-Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($pkg.InstallLocation, [StringComparison]::OrdinalIgnoreCase) } | Select-Object Name, Id, StartTime | Format-Table -AutoSize | Out-String
 Write-Host "== global state"
 node "$probe\state-check.cjs" "$codexHome\.codex-global-state.json"
 Write-Host "== imagegen system skill at the path Xingmang disables: $(Test-Path "$codexHome\skills\.system\imagegen\SKILL.md")"
@@ -140,10 +180,10 @@ foreach ($r in $env:PROBE_LOG_ROOTS.Split('|')) { if (Test-Path $r) { $files += 
 foreach ($f in ($files | Sort-Object LastWriteTime)) {
   $lines = Get-Content $f.FullName
   "--- $($f.FullName) ($($f.Length) bytes, $($lines.Count) lines)"
-  "durable starts: $(($lines | Select-String -SimpleMatch 'Starting app-server connection hostId=durable').Count); need-ChatGPT: $(($lines | Select-String -SimpleMatch 'start a durable thread').Count)"
-  $lines | Select-String -Pattern 'force|FORCE_CLI|cli|statsig|i18n|locale|config|warn|error' | Where-Object { $_.Line -notmatch 'hostId=durable|manager_state_set' } | Select-Object -Last 60 | ForEach-Object { $l = $_.Line; if ($l.Length -gt 500) { $l.Substring(0, 500) } else { $l } }
-  "... tail"
-  $lines | Where-Object { $_ -notmatch 'hostId=durable|manager_state_set' } | Select-Object -Last 40 | ForEach-Object { if ($_.Length -gt 500) { $_.Substring(0, 500) } else { $_ } }
+  $durable = @($lines | Select-String -SimpleMatch 'hostId=durable')
+  "hostId=durable lines: $($durable.Count); reconnect_scheduled: $(($lines | Select-String -SimpleMatch 'reconnect_scheduled').Count); reconnect skipped: $(($lines | Select-String -SimpleMatch 'Reconnect scheduling skipped').Count); need-ChatGPT: $(($lines | Select-String -SimpleMatch 'start a durable thread').Count); login-required: $(($lines | Select-String -SimpleMatch 'login-required').Count)"
+  if ($durable.Count) { "  first durable lines:"; $durable | Select-Object -First 6 | ForEach-Object { $l = $_.Line; if ($l.Length -gt 420) { $l.Substring(0, 420) } else { $l } }; "  last durable lines:"; $durable | Select-Object -Last 6 | ForEach-Object { $l = $_.Line; if ($l.Length -gt 420) { $l.Substring(0, 420) } else { $l } } }
+  $lines | Select-String -Pattern 'force|FORCE_CLI|transport|statsig|i18n|locale|surface|workMode|conversationDetail|warn|error' | Where-Object { $_.Line -notmatch 'hostId=durable|manager_state_set|Workspace routing' } | Select-Object -Last 50 | ForEach-Object { $l = $_.Line; if ($l.Length -gt 450) { $l.Substring(0, 450) } else { $l } }
 }
 Write-Host "== relay log"; Get-Content "$work\relay.out" -ErrorAction SilentlyContinue | Select-Object -First 60
 Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($pkg.InstallLocation, [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue

@@ -19,17 +19,17 @@ jobs:
           persist-credentials: false
       - name: Download and unpack official Windows and Mac packages
         run: bash .github/probe-tmp/static-download.sh
-      - name: Analyze
-        run: python3 -I .github/probe-tmp/analyze.py /tmp/probe/win/out /tmp/probe/mac/out | head -c 900000
+      - name: Locate the web UI and its Chinese chunk inside the packages
+        run: bash .github/probe-tmp/static-locate.sh 2>&1 | head -c 900000
 
   windows:
     if: contains(github.event.head_commit.message, '[win]')
     strategy:
       fail-fast: false
       matrix:
-        variant: [xingmang, statsig, forcecli-userenv, forcecli-pkgctx]
+        variant: [xingmang, statsig, forcecli-userenv, forcecli-pkgctx, upgrade]
     runs-on: windows-2025
-    timeout-minutes: 55
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
