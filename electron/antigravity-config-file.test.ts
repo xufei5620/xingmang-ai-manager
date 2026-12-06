@@ -250,15 +250,19 @@ describe('antigravity-config-file with random inputs', () => {
       const current: Record<string, unknown> = { ...others }
       if (gateway !== null) current.gateway = gateway
       if (models !== null) current.models = models
-      const content = planAntigravityConfigWrite(JSON.stringify(current), environment)
-      const next = content === null ? current : JSON.parse(content)
-      for (const [name, value] of Object.entries(others)) expect(next[name]).toEqual(value)
-      expect(Object.keys(next).filter((name) => name !== 'gateway' && name !== 'models')).toEqual(Object.keys(current).filter((name) => name !== 'gateway' && name !== 'models'))
+      // What the file holds is text: compare with the values as read back from it.
+      // jsonValue can hand out -0, which JSON writes as 0 before this module ever sees it.
+      const file = JSON.stringify(current)
+      const before: Record<string, unknown> = JSON.parse(file)
+      const content = planAntigravityConfigWrite(file, environment)
+      const next = content === null ? before : JSON.parse(content)
+      for (const name of Object.keys(others)) expect(next[name]).toEqual(before[name])
+      expect(Object.keys(next).filter((name) => name !== 'gateway' && name !== 'models')).toEqual(Object.keys(before).filter((name) => name !== 'gateway' && name !== 'models'))
       expect(antigravityConfigGatewayValues(next)).toEqual(environment)
 
       const cleared = planAntigravityConfigClear(JSON.stringify(next), managed)
       expect(cleared).not.toBeNull()
-      expect(JSON.parse(cleared ?? '')).toEqual(others)
+      expect(JSON.parse(cleared ?? '')).toEqual(JSON.parse(JSON.stringify(others)))
     }))
   })
 })
