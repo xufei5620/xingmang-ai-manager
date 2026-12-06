@@ -132,58 +132,41 @@ jobs:
           }
 
           async function scan(label, asarPath) {
-            const asar = await import(path.join(repo, 'node_modules/@electron/asar/lib/asar.js')).catch(() => import('@electron/asar'))
-            const dest = path.join(data, `${label}-src`)
-            ;(asar.extractAll || asar.default.extractAll)(asarPath, dest)
+            const asar = await import(path.join(repo, 'node_modules/@electron/asar/lib/asar.js'))
+            const names = asar.listPackage(asarPath, { isPack: false }).map((n) => n.replace(/^[\\/]+/, '').replace(/\\/g, '/'))
             const files = []
-            ;(function walk(d) {
-              for (const name of fs.readdirSync(d)) {
-                const p = path.join(d, name)
-                const s = fs.lstatSync(p)
-                if (s.isDirectory()) { if (name !== 'node_modules') walk(p) } else if (/\.(c?js|mjs|json)$/.test(name) && s.size < 64 * 1024 * 1024) files.push(p)
-              }
-            })(dest)
-            console.log(`[src] ${label} scripts: ${files.map((f) => `${path.relative(dest, f)}(${fs.statSync(f).size})`).filter((f) => !f.includes('i18n')).slice(0, 60).join(' ')}`)
+            for (const name of names) {
+              if (!/\.(c?js|mjs)$/.test(name) || name.includes('node_modules/')) continue
+              try { files.push({ name, text: asar.extractFile(asarPath, name).toString('latin1') }) } catch (error) { console.log(`[src] skip ${name}: ${error.message}`) }
+            }
+            console.log(`[src] ${label} scripts: ${files.map((f) => `${f.name}(${f.text.length})`).slice(0, 80).join(' ')}`)
             const patterns = [
-              'download Claude Code', 'blocked the download', 'downloads.claude.ai', '.verified', 'claude.app.tar.zst', 'claude-code-releases',
-              'claude-code-vm', 'Host Claude Code', 'downloadBundleForTarget', 'codesign', 'spctl', 'com.apple.quarantine', 'claudeCodeBinary',
-              'CLAUDE_CODE_BINARY', 'claude-code/', '"claude-code"', 'getBinaryPath', 'ccd-binary', 'binary not available',
+              ['download Claude Code', 900], ['blocked the download', 900], ['downloads.claude.ai', 700], ['.verified', 1500], ['claude.app.tar.zst', 1500],
+              ['claude-code-releases', 900], ['claude-code-vm', 600], ['Host Claude Code', 1200], ['downloadBundleForTarget', 2500], ['codesign', 500],
+              ['com.apple.quarantine', 500], ['Claude-3p', 400], ['firewall', 700], ['"claude-code"', 600], ['MacOS/claude', 1200], ['Contents/MacOS', 900],
             ]
-            for (const pattern of patterns) {
+            for (const [pattern, width] of patterns) {
               let hits = 0
               for (const file of files) {
-                const text = fs.readFileSync(file, 'latin1')
-                let at = text.indexOf(pattern)
-                while (at >= 0 && hits < 8) {
+                let at = file.text.indexOf(pattern)
+                while (at >= 0 && hits < 10) {
                   hits += 1
-                  const snippet = text.slice(Math.max(0, at - 500), at + 700).replace(/\s+/g, ' ')
-                  console.log(`[hit] ${label} «${pattern}» ${path.relative(dest, file)}@${at}: ${snippet}`)
-                  at = text.indexOf(pattern, at + pattern.length)
+                  const snippet = file.text.slice(Math.max(0, at - width), at + width).replace(/\s+/g, ' ')
+                  console.log(`[hit] «${pattern}» ${file.name}@${at}: ${snippet}`)
+                  at = file.text.indexOf(pattern, at + pattern.length)
                 }
               }
-              console.log(`[hits] ${label} «${pattern}» ${hits}`)
+              console.log(`[hits] «${pattern}» ${hits}`)
             }
           }
 
           async function main() {
-            const universal = await headersOnly('https://api.anthropic.com/api/desktop/darwin/universal/zip/latest/redirect')
-            console.log(`[universal] ${universal.status} ${universal.location}`)
-            const seen = await feeds()
-            const listing = await get(`${BUCKET}/?prefix=${encodeURIComponent('xingmang/offline/claude-components/code/')}&max-keys=1000`)
-            console.log(`[bucket-list] status ${listing.status}`)
-            for (const m of listing.body.matchAll(/<Key>([^<]+)<\/Key>[\s\S]*?<LastModified>([^<]+)<\/LastModified>/g)) console.log(`[bucket-list] ${m[2]} ${m[1]}`)
-            if (listing.status !== 200) console.log(listing.body.slice(0, 600))
-            const targets = new Map()
-            if (universal.location) targets.set(universal.location, 'universal')
-            for (const [url, info] of seen) if (!targets.has(url)) targets.set(url, `${info.arch}-${info.version}`)
-            let scanned = false
-            for (const [url, label] of targets) {
-              try {
-                const asarPath = await inspectZip(label, url)
-                if (!scanned && label.startsWith('arm64')) { scanned = true; await scan(label, asarPath) }
-                fs.rmSync(path.join(data, label), { recursive: true, force: true })
-              } catch (error) { console.log(`[zip] ${label} error ${error.stack}`) }
-            }
+            const status = await get('https://updatesnew.shenfengwl.fun/xingmang-manager/service-status.json').catch((error) => ({ status: error.message, body: '' }))
+            console.log(`[service-status] ${status.status} ${status.body.slice(0, 1500).replace(/\s+/g, ' ')}`)
+            const url = 'https://downloads.claude.ai/releases/darwin/arm64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip'
+            const label = 'arm64-18.35363.2'
+            const asarPath = await inspectZip(label, url)
+            await scan(label, asarPath)
           }
           main().catch((error) => { console.log(error.stack); process.exitCode = 1 })
           EOF
