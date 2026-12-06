@@ -36,6 +36,8 @@ export type BusinessPageProps = Omit<BusinessActions, 'navigate'> & {
   accountSession?: Parameters<typeof AccountPage>[0]['accountSession']
   /** 教程页要停在哪一章；缺省 = 从第一章开始（旧行为）。 */
   tutorialTopic?: Parameters<typeof TutorialPage>[0]['topic']
+  /** 哪一套包，教程页按它讲登录那一步；缺省 = 星芒站那套。 */
+  packageSite?: Parameters<typeof TutorialPage>[0]['packageSite']
   paymentReturn?: { sequence: number; order: string | null }
   /** 记录页「继续对话」成功、归档或恢复后回调，用来作废并重读首页那份「最近」缓存。 */
   onSessionsChanged?: () => void
@@ -69,6 +71,7 @@ export function BusinessPage({
   accountSession,
   accountKeyTools,
   tutorialTopic,
+  packageSite,
   paymentReturn,
   onSessionsChanged,
   beforeResume,
@@ -121,7 +124,7 @@ export function BusinessPage({
   if (page === 'feedback') return <FeedbackPage api={api} {...actions} />
   if (page === 'remote') return <CodexRemotePage api={api} navigate={actions.navigate} onOpenHelp={actions.openHelp} />
   if (page === 'settings') return <SettingsPage api={api} {...actions} onBackupRestored={onBackupRestored} installedProviders={installedProviders} />
-  if (page === 'tutorial') return <TutorialPage {...actions} topic={tutorialTopic} />
+  if (page === 'tutorial') return <TutorialPage {...actions} topic={tutorialTopic} packageSite={packageSite} />
   // 聊天、画布、视频剪辑合成了「创作」（融合第 1 步）：视频工作台在 features/create 里，跟对话同一页，不在这里画。
   return null
 }

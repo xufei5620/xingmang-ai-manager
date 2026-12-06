@@ -6,6 +6,7 @@ import { firstRunHints } from './tools';
 import { runtimeButtonLabel, runtimeHomebrewCommand } from '../features/tools/runtime-install-guide';
 import type { WindowOs } from '../features/app/window-os';
 import { gitLinuxInstallCommand } from '../../../electron/git-runtime';
+import { accountSiteFor, type PackageSite } from '../../../electron/package-site';
 
 export type TutorialIllustrationId = 'desktop-home' | 'desktop-install' | 'desktop-config' | 'desktop-project' | 'desktop-message' | 'home' | 'account' | 'install' | 'config' | 'launch' | 'chat' | 'canvas' | 'extensions' | 'skills' | 'plugins' | 'backup' | 'health';
 
@@ -1423,7 +1424,52 @@ function linuxTutorialTopic(topic: TutorialTopic): TutorialTopic[] {
 
 const linuxTutorialTopics: readonly TutorialTopic[] = tutorialTopics.flatMap(linuxTutorialTopic);
 
-/** 当前系统能看到的教程。Windows 和 Mac 是同一份（tutorialTopics 本身）。 */
-export function tutorialTopicsFor(os: WindowOs): readonly TutorialTopic[] {
+/*
+ * 历史站那套包的教程。那套只认历史账号、只登录不注册，两套互不提对方（yoyo 2026-12-04
+ * 「历史站还是只有登录」「后续两个软件分别只对应两个站点，相互之间不关联」）：登录那一步换成
+ * 历史账号的说法、去掉注册那一条（历史账号登录框那一格叫「注册邮箱」，见 AuthFlow），
+ * 其余章节原样，只把下面这几句里的「星芒账号」换掉。配图标题由 TutorialIllustration 按包换。
+ * 星芒站那套拿到的还是上面那两份。
+ */
+const historySignInTutorialStep: TutorialStep = {
+  ...signInTutorialStep,
+  title: '登录历史账号',
+  detail: '使用您的历史账号登录。如左下角已显示账号名称，请直接查看第 2 步。',
+  bullets: ['点击左下角账号区域，输入注册邮箱和密码。'],
+};
+
+// 原文改了这里就对不上，tutorials.test.ts 会因历史站那套里又出现「星芒账号」而失败。
+const historyReplacedTutorialSentences: readonly (readonly [string, string])[] = [
+  ['（例如更换过星芒账号）', '（例如更换过账号）'],
+];
+
+function historyTutorialText(text: string): string {
+  return historyReplacedTutorialSentences.reduce((result, [from, to]) => result.split(from).join(to), text);
+}
+
+function historyTutorialStep(step: TutorialStep): TutorialStep {
+  if (step === signInTutorialStep) return historySignInTutorialStep;
+  return {
+    ...step,
+    detail: historyTutorialText(step.detail),
+    ...(step.bullets ? { bullets: step.bullets.map(historyTutorialText) } : {}),
+    ...(step.extra ? { extra: step.extra.map((entry) => ({ title: entry.title, detail: historyTutorialText(entry.detail) })) } : {}),
+  };
+}
+
+// 搜「注册」不该把历史站那套的客户领到「账号、充值与额度」：那套没有注册。
+function historyTutorialTopic(topic: TutorialTopic): TutorialTopic {
+  return { ...topic, keywords: topic.keywords.filter((keyword) => keyword !== '注册'), steps: topic.steps.map(historyTutorialStep) };
+}
+
+const historyTutorialTopics: readonly TutorialTopic[] = tutorialTopics.map(historyTutorialTopic);
+const linuxHistoryTutorialTopics: readonly TutorialTopic[] = linuxTutorialTopics.map(historyTutorialTopic);
+
+/**
+ * 当前系统、当前这套包能看到的教程。Windows 和 Mac 是同一份（tutorialTopics 本身）；
+ * packageSite 缺省（还没读到平台能力）按星芒站那套，跟登录框、欢迎页同一个判断（accountSiteFor）。
+ */
+export function tutorialTopicsFor(os: WindowOs, packageSite?: PackageSite): readonly TutorialTopic[] {
+  if (accountSiteFor(packageSite) === 'solov-api') return os === 'linux' ? linuxHistoryTutorialTopics : historyTutorialTopics;
   return os === 'linux' ? linuxTutorialTopics : tutorialTopics;
 }
