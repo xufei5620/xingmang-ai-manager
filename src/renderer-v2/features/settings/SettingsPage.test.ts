@@ -3,6 +3,7 @@ import {
   canOpenNotificationSettings,
   closeToTrayLabel,
   closeToTrayNote,
+  createCloseBehaviorRefresher,
   launchAtLoginFallbackNote,
   notificationSettingsUnavailableText,
   openNotificationSettingsLabel,
@@ -40,5 +41,84 @@ describe('settings test notification wording', () => {
     expect(canOpenNotificationSettings('macos')).toBe(true)
     expect(canOpenNotificationSettings('linux')).toBe(false)
     expect(canOpenNotificationSettings('')).toBe(false)
+  })
+})
+
+describe('settings closeBehavior focus refresh guard', () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    const promise = new Promise<T>((done) => { resolve = done })
+    return { promise, resolve }
+  }
+
+  it('drops a slow focus read that resolves after a newer focus read', async () => {
+    const applied: Array<'tray' | 'quit' | undefined> = []
+    const slow = deferred<{ closeBehavior?: 'tray' | 'quit' }>()
+    const fast = deferred<{ closeBehavior?: 'tray' | 'quit' }>()
+    let call = 0
+    const refresher = createCloseBehaviorRefresher({
+      isWriting: () => false,
+      getSettings: () => (++call === 1 ? slow.promise : fast.promise),
+      applyCloseBehavior: (value) => { applied.push(value) },
+    })
+
+    const first = refresher.refresh()
+    const second = refresher.refresh()
+    fast.resolve({ closeBehavior: 'tray' })
+    await second
+    slow.resolve({ closeBehavior: undefined })
+    await first
+
+    expect(applied).toEqual(['tray'])
+  })
+
+  it('invalidates an in-flight focus read when the user saves a new setting even after pending writes return to zero', async () => {
+    let closeBehavior: 'tray' | 'quit' | undefined = undefined
+    let pendingWrites = 0
+    const staleRead = deferred<{ closeBehavior?: 'tray' | 'quit' }>()
+    const refresher = createCloseBehaviorRefresher({
+      isWriting: () => pendingWrites > 0,
+      getSettings: () => staleRead.promise,
+      applyCloseBehavior: (value) => { closeBehavior = value },
+    })
+
+    const refreshing = refresher.refresh()
+    // User flips closeBehavior to 'quit'; the save finishes quickly so pendingWrites is 0 again before staleRead lands.
+    refresher.invalidate()
+    pendingWrites += 1
+    closeBehavior = 'quit'
+    pendingWrites -= 1
+
+    staleRead.resolve({ closeBehavior: 'tray' })
+    await refreshing
+    expect(closeBehavior).toBe('quit')
+  })
+
+  it('skips refreshing while hidden or while a settings write is in flight', async () => {
+    let reads = 0
+    let visible = false
+    let writing = false
+    const applied: Array<'tray' | 'quit' | undefined> = []
+    const refresher = createCloseBehaviorRefresher({
+      isVisible: () => visible,
+      isWriting: () => writing,
+      getSettings: async () => {
+        reads += 1
+        return { closeBehavior: 'tray' }
+      },
+      applyCloseBehavior: (value) => { applied.push(value) },
+    })
+
+    await refresher.refresh()
+    visible = true
+    writing = true
+    await refresher.refresh()
+    expect(reads).toBe(0)
+    expect(applied).toEqual([])
+
+    writing = false
+    await refresher.refresh()
+    expect(reads).toBe(1)
+    expect(applied).toEqual(['tray'])
   })
 })

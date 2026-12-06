@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BookOpen, Download, ListChecks, MessageSquare, RotateCcw, Zap } from 'lucide-react'
 import { flushSync } from 'react-dom'
 import type { AccountSessionState, AccountSourceSwitchResult, AccountSourceTarget, ExternalToolId, LegalDocumentKind, XingmangApi } from '../../electron/ipc-contract'
@@ -187,6 +187,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   const [help, setHelp] = useState(false)
   const [accelerationHelp, setAccelerationHelp] = useState(false)
   const [switcher, setSwitcher] = useState(false)
+  const [switcherBusy, setSwitcherBusy] = useState(false)
   // 配置弹窗里「查看 ChatGPT 账号额度」打开的那个（首页「…」里的那个由首页自己开）。
   const [officialQuotaOpen, setOfficialQuotaOpen] = useState(false)
   const [announcementOpen, setAnnouncementOpen] = useState(false)
@@ -651,7 +652,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       if (options?.rememberError) toast.show(options.rememberError, 'warn')
     }} />}
     {legal && <LegalDocument api={authApi} kind={legal} onClose={() => setLegal(null)} />}
-    {switcher && <Dialog open title="切换账号" width={480} onClose={() => setSwitcher(false)} footer={<Button onClick={() => setSwitcher(false)} testId="account-switcher-done">完成</Button>}><SavedAccounts api={native} onAccountChanged={(result) => { abandonAccountBootstrap(); if (result) suppressRestore(accountScope({ siteId: siteIdForOrigin(result.origin) ?? undefined, account: { userId: result.userId } as AccountSessionState['account'] })); if (!result || !accountSwitchNeedsAttention(result)) setSwitcher(false); setPaymentReturn(undefined); void perform('刷新账号', reloadAccount) }} onLogin={(target) => { setSwitcher(false); setAuthTarget(target ?? null); setAuth('login') }} /></Dialog>}
+    {switcher && <AccountSwitcherDialog open busy={switcherBusy} onClose={() => setSwitcher(false)}><SavedAccounts api={native} onBusyChange={setSwitcherBusy} onAccountChanged={(result) => { abandonAccountBootstrap(); if (result) suppressRestore(accountScope({ siteId: siteIdForOrigin(result.origin) ?? undefined, account: { userId: result.userId } as AccountSessionState['account'] })); if (!result || !accountSwitchNeedsAttention(result)) setSwitcher(false); setPaymentReturn(undefined); void perform('刷新账号', reloadAccount) }} onLogin={(target) => { setSwitcher(false); setAuthTarget(target ?? null); setAuth('login') }} /></AccountSwitcherDialog>}
     {externalClient && <ExternalClientDialog key={`${scope}:${externalClient}`} api={native} tool={externalClient} signedIn={session.authenticated} strictKeyFormat={siteId === 'solov'}
       liveConfig={toolbox.failures.some((failure) => failure.partition === 'config') ? null : toolbox.snapshot?.config ?? null}
       ready={externalClientReady(toolbox.externalClients, externalClient)} version={toolbox.externalClients.find((client) => client.tool === externalClient)?.version ?? null}
@@ -761,6 +762,38 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     {managedSwitch && <Confirm {...managedSwitchConfirmation(managedSwitch.version)} testId="managed-switch-confirm" onOk={() => managedSwitch.answer(true)} onClose={() => managedSwitch.answer(false)} />}
     {confirmation && <Confirm title={confirmation.title} body={confirmation.body} danger={confirmation.danger} okLabel={confirmation.label} cancelLabel={confirmation.cancelLabel} loading={confirmBusy} onClose={() => setConfirmation(null)} onOk={() => runConfirmed(confirmation)} />}
   </AccountMoneyProvider></OnlineStatusContext.Provider></AccountBalanceContext.Provider>
+}
+
+export function AccountSwitcherDialog({
+  open,
+  busy,
+  onClose,
+  children,
+}: {
+  open: boolean
+  busy: boolean
+  onClose: () => void
+  children: ReactNode
+}) {
+  function close() {
+    if (!busy) onClose()
+  }
+  return (
+    <Dialog
+      open={open}
+      title="切换账号"
+      width={480}
+      busy={busy}
+      onClose={close}
+      footer={
+        <Button onClick={close} disabled={busy} testId="account-switcher-done">
+          完成
+        </Button>
+      }
+    >
+      {children}
+    </Dialog>
+  )
 }
 
 export default function RendererV2App({ api, accelerationPreview = false }: { api?: XingmangApi; accelerationPreview?: boolean }) {

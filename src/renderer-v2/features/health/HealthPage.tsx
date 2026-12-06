@@ -1,7 +1,7 @@
 // 检查页（#1070 第 11 步，从 pages-maintenance.tsx 原样搬来）：检查结果分组、「去处理」与一键修复、连接自检
 // （各家命令行工具和装好的外部客户端），运行环境那几行的安装与换新版 Node.js。pages-maintenance.tsx 照旧转出
 // 这里的导出名；各业务页共用的参数类型在 business-actions.ts。
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   BookOpen,
   Check,
@@ -39,7 +39,8 @@ import { runtimeInstallButtonShown } from '../tools/runtime-install-guide'
 import { gitHostPlatform } from '../../../../electron/git-runtime'
 import { connectionCheckView } from '../tools/connection-check'
 import { accountScope, sessionRestoring, signedInSiteId } from '../../account-context'
-import { useLatestRequest } from '../../latest-request'
+import { useBackgroundWork } from '../../background-work'
+import { createLatestRequest, useLatestRequest, type LatestRequest } from '../../latest-request'
 import { connectionRouteOptions, connectionRouteSettings } from '../../registry/connection-routes'
 import { diagnosticDetailRows } from '../app/diagnostic-details'
 import { diagnosticStateLabel, diagnosticsCountsOf, groupDiagnostics, type DiagnosticGroup } from '../app/diagnostic-group'
@@ -315,6 +316,59 @@ interface RuntimeAction {
 
 type MachineState = { snapshot: Awaited<ReturnType<V2Bridge['scanSystem']>> | null; capability: PlatformCapabilities | null }
 
+/**
+ * 并发拉取各命令行工具与已装外部客户端的连接自检结果；单条失败各自落在那一行的 error 上。
+ */
+export async function collectConnectionRows(
+  api: Pick<V2Bridge, 'checkProviderConnection' | 'scanExternalClients' | 'checkExternalClientConnection'>,
+): Promise<ConnectionRow[]> {
+  // 一个工具失败不该把别人的结论吞掉，所以每一条各自收口。
+  const [cliRows, clientRows] = await Promise.all([
+    Promise.all(connectionTools.map(async (tool): Promise<ConnectionRow> => {
+      try {
+        return { id: tool.id, provider: tool.id, name: tool.name, result: await api.checkProviderConnection(tool.id), error: null }
+      } catch (error) {
+        return { id: tool.id, provider: tool.id, name: tool.name, result: null, error: errorMessage(error) }
+      }
+    })),
+    // 本机客户端盘点平时会复用几分钟；用户在这里亲手点「测试连接」时先强制重新
+    // 盘点一次，刚装上的客户端才会出现在结果里。盘点失败不拦着自检，各条照常报错。
+    api.scanExternalClients(true).catch(() => undefined).then(() => Promise.all(clientConnections.map(async (client): Promise<ConnectionRow | null> => {
+      try {
+        const result = await api.checkExternalClientConnection(client.id)
+        // 没装这个客户端的用户不该在这一页上多看三行：那不是结论，是噪音。
+        // 装了但没配的仍然列出来，显示成中性的「未配置」。
+        return result.installed ? { id: client.id, provider: null, name: client.name, result, error: null } : null
+      } catch (error) {
+        return { id: client.id, provider: null, name: client.name, result: null, error: errorMessage(error) }
+      }
+    }))),
+  ])
+  return [...cliRows, ...clientRows.filter((row): row is ConnectionRow => row !== null)]
+}
+
+/**
+ * 连接自检的请求纪元守卫（AGENTS.md T6）：防止重写密钥后的新一轮自检先落地，先前那轮慢旧自检晚回来把新结论盖掉，
+ * 并在切换账号时作废在途自检。
+ */
+export function createConnectionsLoader<T>(options: {
+  request?: LatestRequest
+  collect: () => Promise<T>
+  apply: (rows: T) => void
+}) {
+  const request = options.request ?? createLatestRequest()
+  return {
+    async load(): Promise<void> {
+      const current = request.begin()
+      const rows = await options.collect()
+      if (current()) options.apply(rows)
+    },
+    invalidate(): void {
+      request.invalidate()
+    },
+  }
+}
+
 export function HealthPage({
   api,
   navigate,
@@ -366,12 +420,16 @@ export function HealthPage({
   const [fixing, setFixing] = useState<DiagnosticFixKind | null>(null)
   const [connections, setConnections] = useState<ConnectionRow[] | null>(null)
   const [connectionBusy, setConnectionBusy] = useState(false)
+  const connectionsInFlight = useRef(0)
+  const connectionsEpoch = useLatestRequest()
   const [responsesConsent, setResponsesConsent] = useState(false)
   const [responsesBusy, setResponsesBusy] = useState(false)
   const [responsesResult, setResponsesResult] = useState<Awaited<ReturnType<V2Bridge['probeCodexResponses']>> | null>(null)
   const [responsesError, setResponsesError] = useState<string | null>(null)
   const responsesInFlight = useRef(false)
   const responsesEpoch = useLatestRequest()
+  // Claude Code 连接自检与 Codex 干活检查都要花账上的额度：跑的时候缩到托盘，不能让主进程把界面关掉省内存。
+  useBackgroundWork('health-paid-check', connectionBusy || responsesBusy)
   // 装没装、这台电脑能装什么：「Codex 干活检查」只对装了 Codex 的人有意义，运行环境那几行的按钮写「安装」还是
   // 「安装指南」、给不给「立即更新」也看它。没读到时先不显示那张卡、不给那几颗按钮，免得点了只会报错。
   const [machine, setMachine] = useState<MachineState>({ snapshot: null, capability: null })
@@ -402,52 +460,46 @@ export function HealthPage({
     if (active === false || resource.loading || checkedRevision.current === revision) return
     void resource.reload()
   }, [active, resource.loading, resource.reload, revision])
+  const connectionsLoader = useMemo(
+    () =>
+      createConnectionsLoader({
+        request: connectionsEpoch,
+        collect: () => collectConnectionRows(api),
+        apply: setConnections,
+      }),
+    [api, connectionsEpoch],
+  )
   useEffect(() => {
     const unsubscribe = api.onAccountSessionChanged(() => {
+      connectionsLoader.invalidate()
       responsesEpoch.invalidate()
+      setConnections(null)
+      setConnectionDetailsId(null)
       setResponsesConsent(false)
       setResponsesResult(null)
       setResponsesError(null)
     })
     return () => {
+      connectionsLoader.invalidate()
       responsesEpoch.invalidate()
       unsubscribe()
     }
-  }, [api])
-  const loadConnections = async () => {
-    // 一个工具失败不该把别人的结论吞掉，所以每一条各自收口。
-    const [cliRows, clientRows] = await Promise.all([
-      Promise.all(connectionTools.map(async (tool): Promise<ConnectionRow> => {
-        try {
-          return { id: tool.id, provider: tool.id, name: tool.name, result: await api.checkProviderConnection(tool.id), error: null }
-        } catch (error) {
-          return { id: tool.id, provider: tool.id, name: tool.name, result: null, error: errorMessage(error) }
-        }
-      })),
-      // 本机客户端盘点平时会复用几分钟；用户在这里亲手点「测试连接」时先强制重新
-      // 盘点一次，刚装上的客户端才会出现在结果里。盘点失败不拦着自检，各条照常报错。
-      api.scanExternalClients(true).catch(() => undefined).then(() => Promise.all(clientConnections.map(async (client): Promise<ConnectionRow | null> => {
-        try {
-          const result = await api.checkExternalClientConnection(client.id)
-          // 没装这个客户端的用户不该在这一页上多看三行：那不是结论，是噪音。
-          // 装了但没配的仍然列出来，显示成中性的「未配置」。
-          return result.installed ? { id: client.id, provider: null, name: client.name, result, error: null } : null
-        } catch (error) {
-          return { id: client.id, provider: null, name: client.name, result: null, error: errorMessage(error) }
-        }
-      }))),
-    ])
-    setConnections([...cliRows, ...clientRows.filter((row): row is ConnectionRow => row !== null)])
+  }, [api, connectionsLoader, responsesEpoch])
+  const withConnectionBusy = async <T,>(work: () => Promise<T>): Promise<T> => {
+    connectionsInFlight.current += 1
+    setConnectionBusy(true)
+    try {
+      return await work()
+    } finally {
+      connectionsInFlight.current = Math.max(0, connectionsInFlight.current - 1)
+      if (connectionsInFlight.current === 0) setConnectionBusy(false)
+    }
   }
+  const loadConnections = () => connectionsLoader.load()
   // Claude Code 的自检要花账上的几个 token，所以整组只在用户点按钮时跑一次，
   // 不跟着 diagnostics:run 走；其余三个工具走只读的模型清单，不产生花费。
   const runConnectionCheck = async () => {
-    setConnectionBusy(true)
-    try {
-      await loadConnections()
-    } finally {
-      setConnectionBusy(false)
-    }
+    await withConnectionBusy(loadConnections)
   }
   const runCodexResponsesProbe = async () => {
     if (!responsesConsent || responsesInFlight.current) return
@@ -484,17 +536,14 @@ export function HealthPage({
   // 的原话，用户看到的是「没写成，因为……」，而不是一条被刷掉的旧结论。
   const rewriteKey = async (provider: Provider) => {
     if (!onRewriteKey) return
-    setConnectionBusy(true)
-    try {
-      await operation.execute('重新写入密钥', async () => {
+    await withConnectionBusy(() =>
+      operation.execute('重新写入密钥', async () => {
         // 登录掉了的时候 App 打开的是登录框，什么都没写，这里就不该说写好了。
         const written = await onRewriteKey(provider)
         if (written) await loadConnections()
         return written
-      }, (written) => written ? '已按当前账号重新写入密钥，并重新测了一次连接' : null)
-    } finally {
-      setConnectionBusy(false)
-    }
+      }, (written) => written ? '已按当前账号重新写入密钥，并重新测了一次连接' : null),
+    )
   }
   // 检查结果里「{工具} 连接设置」那一行的「重新写入密钥」：写完重新检查，那一行立刻变成新结论；
   // 说法同首页工具卡片上那一颗。
