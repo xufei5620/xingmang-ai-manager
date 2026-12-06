@@ -907,11 +907,10 @@ const { buildClearUserProxyScript } = compiled('stale-proxy-environment')
 const { buildClearProviderOverridesScript, buildFindProviderOverridesScript } = compiled('diagnostic-fixes')
 const {
   antigravityEnvironmentClearVariable,
-  antigravityEnvironmentValueVariable,
   buildAnnounceWindowsAntigravityEnvironmentScript,
   buildClearWindowsAntigravityEnvironmentScript,
   buildReadWindowsAntigravityEnvironmentScript,
-  buildWriteWindowsAntigravityEnvironmentScript,
+  hasWindowsAntigravityEnvironment,
 } = compiled('antigravity-windows-environment')
 
 // reg export writes UTF-16LE whatever the console code page is, so what comes
@@ -968,15 +967,11 @@ checks.push(['the user environment scripts leave the same registry values behind
   const stored = 'C:\\xingmang-smoke-keep;%USERPROFILE%\\xingmang-smoke-ref;C:\\中文工具\\bin;%XINGMANG_SMOKE_UNSET%\\x'
   const watchedProxies = ['HTTP_PROXY', 'ALL_PROXY', 'HTTPS_PROXY', 'NO_PROXY']
   const watchedOverrides = ['ANTHROPIC_BASE_URL', 'OPENAI_BASE_URL', 'CODEX_HOME']
-  // Antigravity's gateway settings: the four it writes, plus one of the user's
-  // own gateway variables that must be left exactly as it was.
+  // Antigravity's gateway settings: the four 0.2.25 and 0.2.26 wrote (the app
+  // now writes Antigravity's own config file and only reads and takes these
+  // away), plus one of the user's own gateway variables that must be left
+  // exactly as it was.
   const watchedAntigravity = ['AGY_LLM_GATEWAY_URL', 'AGY_LLM_GATEWAY_API_KEY', 'AGY_LLM_GATEWAY_WIRE_PROTOCOL', 'AGY_LLM_GATEWAY_MODELS', 'AGY_LLM_GATEWAY_HEADERS']
-  const antigravityValues = (models) => Object.fromEntries(Object.entries({
-    AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc',
-    AGY_LLM_GATEWAY_API_KEY: 'sk-smoke0123456789',
-    AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai',
-    AGY_LLM_GATEWAY_MODELS: models,
-  }).map(([name, value]) => [antigravityEnvironmentValueVariable(name), value]))
   // What the app read back and recognized as its own, handed to the clean-up the same way.
   const antigravityExpected = (models) => Object.fromEntries(Object.entries({
     AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc',
@@ -1014,19 +1009,17 @@ checks.push(['the user environment scripts leave the same registry values behind
     // values count as set (a string kind; CODEX_HOME's DWORD does not).
     ['find the provider overrides', () => setUserEnvironmentValue('ANTHROPIC_BASE_URL', 'REG_EXPAND_SZ', 'http://%XINGMANG_SMOKE_HOST%:9'),
       buildFindProviderOverridesScript(), { XINGMANG_FIND_OVERRIDES: 'ANTHROPIC_BASE_URL;OPENAI_BASE_URL;CODEX_HOME;NOT_AN_OVERRIDE' }, watchedOverrides],
-    ['write the Antigravity settings', async () => {
-      await setUserEnvironmentValue('AGY_LLM_GATEWAY_URL', 'REG_EXPAND_SZ', 'https://%XINGMANG_SMOKE_HOST%')
-      await setUserEnvironmentValue('AGY_LLM_GATEWAY_API_KEY', 'REG_DWORD', '1')
-      await deleteUserEnvironmentValue('AGY_LLM_GATEWAY_WIRE_PROTOCOL')
+    // What an older version left: four plain strings next to the user's own header.
+    ['read the Antigravity settings', async () => {
+      await setUserEnvironmentValue('AGY_LLM_GATEWAY_URL', 'REG_SZ', 'https://xm.solov.cc')
+      await setUserEnvironmentValue('AGY_LLM_GATEWAY_API_KEY', 'REG_SZ', 'sk-smoke0123456789')
+      await setUserEnvironmentValue('AGY_LLM_GATEWAY_WIRE_PROTOCOL', 'REG_SZ', 'genai')
       await setUserEnvironmentValue('AGY_LLM_GATEWAY_MODELS', 'REG_SZ', 'gemini-3.8-flash')
       await setUserEnvironmentValue('AGY_LLM_GATEWAY_HEADERS', 'REG_SZ', 'X-Team: 中文')
-    }, buildWriteWindowsAntigravityEnvironmentScript(), antigravityValues('gemini-3.8-flash,gemini-4-argon-high'), watchedAntigravity],
-    ['write the same Antigravity settings again', null, buildWriteWindowsAntigravityEnvironmentScript(), antigravityValues('gemini-3.8-flash,gemini-4-argon-high'), watchedAntigravity],
-    ['change the Antigravity menu', null, buildWriteWindowsAntigravityEnvironmentScript(), antigravityValues('gemini-3.8-flash'), watchedAntigravity],
-    ['read the Antigravity settings', null, buildReadWindowsAntigravityEnvironmentScript(), {}, []],
-    // Sent again when the write's own notice ran out of time: changes nothing, leaves no value behind.
+    }, buildReadWindowsAntigravityEnvironmentScript(), {}, []],
+    // Sent again when the clean-up's own notice ran out of time: changes nothing, leaves no value behind.
     ['announce the Antigravity settings', null, buildAnnounceWindowsAntigravityEnvironmentScript(), {}, watchedAntigravity],
-    // Going back to the official account: the four go, the user's own header stays.
+    // Moved into Antigravity's config file, or going back to the official account: the four go, the user's own header stays.
     ['clear the Antigravity settings', null, buildClearWindowsAntigravityEnvironmentScript(), antigravityExpected('gemini-3.8-flash'), watchedAntigravity],
     ['clear the Antigravity settings again', null, buildClearWindowsAntigravityEnvironmentScript(), antigravityExpected('gemini-3.8-flash'), watchedAntigravity],
     ['leave an Antigravity value the user changed', async () => {
@@ -1038,6 +1031,7 @@ checks.push(['the user environment scripts leave the same registry values behind
   ]
   const original = await readUserEnvironment()
   const outcomes = { full: [], constrained: [] }
+  const probes = []
   try {
     for (const mode of ['full', 'constrained']) {
       for (const [label, setup, script, extra, watched] of steps) {
@@ -1057,6 +1051,11 @@ checks.push(['the user environment scripts leave the same registry values behind
         outcomes[mode].push({ label, answer, state: Object.fromEntries(watched.map((name) => [name, values.get(name.toLowerCase()) ?? null])) })
       }
     }
+    // The cheap look before any PowerShell, with the real reg.exe: exit code 1 is "not there".
+    await deleteUserEnvironmentValue('AGY_LLM_GATEWAY_URL')
+    probes.push(await hasWindowsAntigravityEnvironment())
+    await setUserEnvironmentValue('AGY_LLM_GATEWAY_URL', 'REG_SZ', 'https://xm.solov.cc')
+    probes.push(await hasWindowsAntigravityEnvironment())
   } finally {
     for (const name of [...watchedProxies, ...watchedOverrides, ...watchedAntigravity]) {
       const entry = original.get(name.toLowerCase())
@@ -1091,16 +1090,10 @@ checks.push(['the user environment scripts leave the same registry values behind
     AGY_LLM_GATEWAY_MODELS: { kind: 'REG_SZ', value: models },
     AGY_LLM_GATEWAY_HEADERS: { kind: 'REG_SZ', value: 'X-Team: 中文' },
   })
-  assert.deepEqual(byLabel.get('write the Antigravity settings'), {
-    label: 'write the Antigravity settings', answer: ['written'], state: written('gemini-3.8-flash,gemini-4-argon-high'),
-  })
-  assert.deepEqual(byLabel.get('write the same Antigravity settings again').answer, ['unchanged'])
-  assert.deepEqual(byLabel.get('change the Antigravity menu'), {
-    label: 'change the Antigravity menu', answer: ['written'], state: written('gemini-3.8-flash'),
-  })
   assert.deepEqual(byLabel.get('announce the Antigravity settings'), {
     label: 'announce the Antigravity settings', answer: ['announced'], state: written('gemini-3.8-flash'),
   })
+  assert.deepEqual(probes, [false, true])
   assert.deepEqual(byLabel.get('read the Antigravity settings').answer, {
     AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc',
     AGY_LLM_GATEWAY_API_KEY: 'sk-smoke0123456789',
