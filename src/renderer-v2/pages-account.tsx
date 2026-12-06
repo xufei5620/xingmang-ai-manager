@@ -171,6 +171,11 @@ export function accountTabNeeds(tab: AccountTab): { profile: boolean; balance: b
   return { profile: false, balance: true }
 }
 
+/** 外壳已知当前处于未登录态时，个人中心不再发需要登录态的资料与余额请求。 */
+export function shouldReloadSignedInAccount(accountSession: AccountSessionState | undefined): boolean {
+  return accountSession === undefined || accountSession.authenticated
+}
+
 /** 页头名字下面那句：邮箱和哪种账号（v4 字表批06）。资料没读到就直说，不拿别的话顶上。 */
 export function accountHeadLead(profile: Pick<Profile, 'username' | 'email'> | null, source: string): string {
   if (!profile) return '当前账号资料获取失败'
@@ -412,19 +417,26 @@ export function AccountPage({
     onAccountChanged?.()
   }, [readSignedOut, sessionRead.data, shellSession])
   const shellSessionSeen = useRef(accountSession)
+  const latestAccountSession = useRef(accountSession)
+  latestAccountSession.current = accountSession
   useEffect(() => {
     if (shellSessionSeen.current === accountSession) return
     shellSessionSeen.current = accountSession
+    if (accountSession && !accountSession.authenticated) {
+      sessionRead.setData(null)
+      detailsRequest.invalidate()
+      return
+    }
     if (readSignedOut && shellSession) void sessionRead.reload()
   }, [accountSession])
-  const detailsScope = session ? `${accountOrigin(session)}:${session.account?.userId ?? ''}` : ''
+  const detailsScope = session && shouldReloadSignedInAccount(accountSession) ? `${accountOrigin(session)}:${session.account?.userId ?? ''}` : ''
   // 已经读到过的资料、余额：刷新或改了东西以后再读没读到，手上这份留着，只在要它的那页顶上
   // 说一声（同改版前）。换了账号不沿用。
   const keptDetails = useRef<{ scope: string; profile: Profile | null; balance: Balance | null } | null>(null)
   // 和 useResource 一样只认最后发出去的那次：先发后到的旧结果上不了屏，也不能顶掉留着的那份。
   const detailsRequest = useLatestRequest()
   const loadDetails = useCallback(async () => {
-    if (!detailsScope) return null
+    if (!detailsScope || !shouldReloadSignedInAccount(latestAccountSession.current)) return null
     const request = detailsRequest.begin()
     const [profile, balance] = await Promise.allSettled([
       api.getAccountProfile(),
@@ -481,6 +493,7 @@ export function AccountPage({
     onAccountChanged?.()
   }
   const changed = () => {
+    if (!shouldReloadSignedInAccount(latestAccountSession.current)) return
     void balanceStore?.refresh('mutation')
     void sessionRead.reload()
     void details.reload()
@@ -611,6 +624,7 @@ export function AccountPage({
             session={session}
             refreshRequest={refresh}
             onChanged={changed}
+            onLoggedOut={onAccountChanged}
             onDevicesChanged={() => {
               setDevicesChanged((value) => value + 1)
               changed()
