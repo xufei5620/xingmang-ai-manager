@@ -301,6 +301,12 @@
   就再连一遍；第二次被主进程 `assertAutomaticTarget` 拦下，没有重复写，但多发一轮读密钥、列型号的请求，运行日志里
   还多一行「WorkBuddy 自动连接（登录后）：连接失败，…已有配置或正在运行」，跟实际连好的结果对不上。现在登录那一轮
   遇到已经试过的同一份安装就跳过（`useToolInstall.tsx`），浏览器用例 `app-check.mjs` 钉住只写一次、只记一行。
+- #2307 让 `codex-desktop-locale.ts` 也读 Codex 桌面端 26.1201 旁边的 `webview.asar` 目录头，可读法沿用的
+  `asarMemberNames` 走的是主进程的 `node:fs`：Electron 的 asar 层把路径落在 `*.asar` 上的一律当成大小 0 的文件夹，
+  这一支在正式包里一直返回空，26.1201 照样报没有中文资源（#2307 的临时探测用的是普通 node，看不出来）。
+  旧版 Codex 的中文在 `app.asar` 里，透过 asar 层按文件夹列那一支认得出，所以以前没暴露。现在 `asarMemberNames`
+  改用 `foreign-asar.ts` 给的未改过的 fs（Electron 里是 `original-fs`）。`foreign-asar.test.ts` 新加一条在真的 Electron
+  里跑整套中文检测的用例，在旧代码上是红的。接手 Claude·win 的 #2212 里还没被 #2213 做掉的那一处。
 
 ## 0.2.26 - 2026-12-04
 
