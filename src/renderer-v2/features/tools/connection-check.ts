@@ -92,7 +92,7 @@ export interface ConnectionCheckView {
 }
 
 /**
- * 结果条的渲染只认结论，不认身份：几个 CLI 与三个外部客户端的结论是同一种
+ * 结果条的渲染只认结论，不认身份：几个 CLI 与外部客户端的结论是同一种
  * 形状（electron/connection-check.ts 的 ConnectionProbeReport），所以这里收
  * ConnectionProbeReport 而不是 ConnectionCheckResult，两条路永远长一个样。
  */

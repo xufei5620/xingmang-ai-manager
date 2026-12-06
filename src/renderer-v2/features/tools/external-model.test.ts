@@ -11,8 +11,12 @@ describe('external client lifecycle presentation', () => {
     for (const tool of ['workbuddy', 'claudeDesktop', 'opencode']) expect(isToolId(tool)).toBe(false)
     expect(isToolId('codexDesktop')).toBe(true)
   })
+  // OpenCode 2026-12-06 下架：哪怕上次存下的检测结果里还有它，首页也不给它一行。
+  it('leaves out a row for the retired OpenCode', () => {
+    expect(presentExternalClients([{ ...status, tool: 'opencode', installed: true }, { ...status, tool: 'claudeDesktop' }]).map((entry) => entry.status.tool)).toEqual(['claudeDesktop'])
+  })
   it('moves from install to configure to launch using detected state', () => {
-    expect(present({ tool: 'opencode' }).action).toBe('install')
+    expect(present({ tool: 'claudeDesktop' }).action).toBe('install')
     expect(present({ installed: true }).action).toBe('configure')
     expect(present({ installed: true, configured: true, configurationSource: 'xingmang' }).action).toBe('launch')
   })
@@ -77,14 +81,14 @@ describe('external client lifecycle presentation', () => {
   })
 
   it('respects platform support and keeps version/model/running details visible', () => {
-    expect(present({ tool: 'opencode', installSupported: false, installHint: 'manual only' })).toMatchObject({ disabled: true, detail: 'manual only' })
+    expect(present({ tool: 'claudeDesktop', installSupported: false, installHint: 'manual only' })).toMatchObject({ disabled: true, detail: 'manual only' })
     expect(present({ installed: true, configured: true, launchSupported: false }).disabled).toBe(true)
     expect(present({ installed: true, running: true, version: 'v2.0', model: 'deepseek-test' }).detail).toBe('v2.0 · 运行中 · deepseek-test')
   })
 
   it('tells a running client that its connection route has not moved yet instead of naming the model', () => {
     // 第四十三批 A：换了线路、客户端开着，这次没换成。
-    for (const tool of ['claudeDesktop', 'workbuddy', 'opencode'] as const) {
+    for (const tool of ['claudeDesktop', 'workbuddy'] as const) {
       expect(present({ tool, installed: true, running: true, version: 'v2.0', model: 'gpt-5.4', configurationSource: 'other', routePending: true }).detail)
         .toBe('v2.0 · 运行中 · 连接线路暂未变更，请完全退出后点击「重新检测」')
     }
@@ -102,7 +106,7 @@ describe('external client lifecycle presentation', () => {
 
   it('says a running client will take the new key by itself once it quits', () => {
     // #1113：借的那个工具换了 Key，客户端开着，退出后星芒自己换。
-    for (const tool of ['claudeDesktop', 'workbuddy', 'opencode'] as const) {
+    for (const tool of ['claudeDesktop', 'workbuddy'] as const) {
       expect(present({ tool, installed: true, running: true, version: 'v2.0', model: 'gpt-5.4', configured: true, configurationSource: 'xingmang', keyPending: true }))
         .toMatchObject({ action: 'launch', detail: 'v2.0 · 运行中 · 正在运行，完全退出后将自动更换为新密钥' })
     }

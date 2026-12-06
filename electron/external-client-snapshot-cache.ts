@@ -1,13 +1,13 @@
 import path from 'node:path'
 import { redactCommandText } from './command-runner'
-import { externalClientOfficialDownloadUrls, externalToolIds, isExternalToolId, type ExternalClientStatus } from './external-client-contract'
+import { externalClientOfficialDownloadUrls, externalToolIds, isExternalToolId, isRetiredExternalToolId, type ExternalClientStatus } from './external-client-contract'
 import type { ExternalToolId } from './external-tool-config'
 import { isRecord } from './input-guards'
 import { ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from './safe-local-data'
 import type { OptionalKeys, Pin, RequiredFields, SameShape } from './system-snapshot-cache'
 
 /**
- * 上一次检测 WorkBuddy、Claude Desktop、OpenCode 的结果留在本机，下次启动先拿它把首页那几行
+ * 上一次检测 WorkBuddy、Claude Desktop 的结果留在本机，下次启动先拿它把首页那几行
  * 画出来（已知13）。真的那轮（Windows 上是一整段 PowerShell）照旧排在首屏扫描之后才跑
  * （见 useToolbox），以前开机那三行要空着等十几到二十几秒。
  *
@@ -28,7 +28,7 @@ export interface ExternalClientSnapshotCacheOptions {
 export interface ExternalClientSnapshotCache {
   /** 读一次就记住；文件不存在、坏了、格式版本对不上都是 null。永不 reject。 */
   load(): Promise<ExternalClientStatus[] | null>
-  /** 按顺序落盘，后一次覆盖前一次；不是三家各一条的整份就不写。失败只报警告，永不 reject。 */
+  /** 按顺序落盘，后一次覆盖前一次；不是每家各一条的整份就不写。失败只报警告，永不 reject。 */
   save(statuses: readonly ExternalClientStatus[]): Promise<void>
 }
 
@@ -144,7 +144,7 @@ function cachedStatus(status: ExternalClientStatus): ExternalClientStatus {
   }
 }
 
-/** 三家各一条才算整份：装好一家以后那份只更新了一行的，不拿来当「上次的结果」。 */
+/** 每家各一条才算整份：装好一家以后那份只更新了一行的，不拿来当「上次的结果」。 */
 function completeList(statuses: readonly ExternalClientStatus[]): boolean {
   return statuses.length === externalToolIds.length
     && externalToolIds.every((tool) => statuses.filter((status) => status.tool === tool).length === 1)
@@ -171,7 +171,9 @@ export function parseExternalClientSnapshotCache(content: string): ExternalClien
   if (!isRecord(document) || document.version !== EXTERNAL_CLIENT_SNAPSHOT_CACHE_VERSION) return null
   const savedAt = typeof document.savedAt === 'string' ? Date.parse(document.savedAt) : Number.NaN
   if (!Number.isFinite(savedAt) || !Array.isArray(document.clients)) return null
-  const clients: unknown[] = document.clients
+  // 下架了的 OpenCode（yoyo 2026-12-06）那一行是更新前落的盘：读的时候先扔掉，剩下两家照样是整份，
+  // 免得更新完第一次开机因为它整份作废、首页那几行空着等真的检测。
+  const clients: unknown[] = document.clients.filter((entry: unknown) => !(isRecord(entry) && isRetiredExternalToolId(entry.tool)))
   if (!clients.every(isCachedExternalClientStatus) || !completeList(clients)) return null
   const cachedAt = new Date(savedAt).toISOString()
   return clients.map((status) => ({ ...cachedStatus(status), cachedAt }))

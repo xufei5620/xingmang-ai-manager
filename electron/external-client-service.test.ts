@@ -47,7 +47,7 @@ vi.mock('./safe-local-data', async (importOriginal) => {
 afterEach(removeTemporaryDirectories)
 
 describe('external client system-service integration', () => {
-  it.each(['workbuddy', 'opencode', 'claudeDesktop'] as const)('binds %s ownership to the current account across switching, logout and restart', async (tool) => {
+  it.each(externalToolIds)('binds %s ownership to the current account across switching, logout and restart', async (tool) => {
     const f = fixture()
     const result = await f.service.configureExternalTool(tool, { apiKey: selectedKey, model: selectedModel })
     const snapshots = new Map(targetFiles(f.directory).map(file => [file, fs.readFileSync(file, 'utf8')]))
@@ -80,7 +80,7 @@ describe('external client system-service integration', () => {
     expect(f.relayFetch).toHaveBeenCalledTimes(tool === 'claudeDesktop' ? 2 : 1)
   })
 
-  it.each(['workbuddy', 'opencode', 'claudeDesktop'] as const)('does not claim unowned or externally replaced %s credentials for the current account', async (tool) => {
+  it.each(externalToolIds)('does not claim unowned or externally replaced %s credentials for the current account', async (tool) => {
     const f = fixture()
     f.setUser(null)
     const result = await f.service.configureExternalTool(tool, { apiKey: selectedKey, model: selectedModel })
@@ -91,8 +91,7 @@ describe('external client system-service integration', () => {
     expect(await read()).toMatchObject({ configured: true })
     const config = JSON.parse(fs.readFileSync(result.path, 'utf8'))
     if (tool === 'claudeDesktop') config.inferenceGatewayApiKey = 'sk-replaced-key'
-    else if (tool === 'workbuddy') config[0].apiKey = 'sk-replaced-key'
-    else config.provider.xingmang.options.apiKey = 'sk-replaced-key'
+    else config[0].apiKey = 'sk-replaced-key'
     fs.writeFileSync(result.path, JSON.stringify(config), 'utf8')
     expect(await read()).toMatchObject({ configured: false, configurationSource: 'other' })
   })
@@ -131,31 +130,31 @@ describe('external client system-service integration', () => {
 
   it('combines runtime detection with real local configuration and the active site without disclosing credentials', async () => {
     const f = fixture()
-    await f.service.configureExternalTool('opencode', { apiKey: selectedKey, model: selectedModel })
+    await f.service.configureExternalTool('workbuddy', { apiKey: selectedKey, model: selectedModel })
     const statuses = await f.service.scanExternalClients()
-    // Twice: the post-save self-check has no cached runtime snapshot to reuse
-    // here (nothing scanned before the save), so it takes one of its own.
-    expect(f.runtime.scan).toHaveBeenCalledTimes(2)
-    expect(statuses.find((status) => status.tool === 'opencode')).toMatchObject({ installed: false, configured: true, model: selectedModel, configurationSource: 'xingmang' })
-    expect(statuses.find((status) => status.tool === 'workbuddy')).toMatchObject({ configured: false, configurationSource: 'missing' })
+    // Three times: WorkBuddy's save looks up which editions are installed, the
+    // post-save self-check takes one of its own (the fixture's runtime keeps no
+    // cache), and then the read itself.
+    expect(f.runtime.scan).toHaveBeenCalledTimes(3)
+    expect(statuses.find((status) => status.tool === 'workbuddy')).toMatchObject({ installed: false, configured: true, model: selectedModel, configurationSource: 'xingmang' })
+    expect(statuses.find((status) => status.tool === 'claudeDesktop')).toMatchObject({ configured: false, configurationSource: 'missing' })
     expect(JSON.stringify(statuses)).not.toContain(selectedKey)
     f.setSite('solov-api')
-    expect((await f.service.scanExternalClients()).find((status) => status.tool === 'opencode')).toMatchObject({ configured: false, configurationSource: 'other' })
+    expect((await f.service.scanExternalClients()).find((status) => status.tool === 'workbuddy')).toMatchObject({ configured: false, configurationSource: 'other' })
     // Status reads never call the remote model endpoint.
     expect(f.relayFetch).toHaveBeenCalledOnce()
   })
 
-  it('stops only OpenCode on a relative XDG_CONFIG_HOME and tells the customer how to fix it', async () => {
-    // 决定单 D62 第 4 条的原字。WorkBuddy 的配置在主目录下的 .workbuddy 里，不看这个设置，照常能连。
-    const message = '本机的 XDG_CONFIG_HOME 设置不是完整路径，无法确定 OpenCode 的配置位置。请将其改为以 / 开头的完整路径，或删除该设置后重试。'
+  it('keeps every client still managed working on a relative XDG_CONFIG_HOME, which only the retired OpenCode read', async () => {
+    // 决定单 D62 第 4 条那句只说 OpenCode 的配置位置；OpenCode 2026-12-06 下架以后，首页哪一行都不该再带着它。
+    // WorkBuddy 的配置在主目录下的 .workbuddy 里，不看这个设置，照常能连。
     const f = fixture()
     vi.spyOn(os, 'homedir').mockReturnValue(f.userHome)
     vi.stubEnv('XDG_CONFIG_HOME', 'relative-config')
     try {
       const statuses = await f.service.scanExternalClients()
-      expect(statuses.find((status) => status.tool === 'opencode')).toMatchObject({ configured: false, configurationSource: 'unknown', configurationError: message })
-      expect(statuses.find((status) => status.tool === 'workbuddy')).toMatchObject({ configurationSource: 'missing', configurationError: null })
-      await expect(f.service.configureExternalTool('opencode', { apiKey: selectedKey, model: selectedModel })).rejects.toThrow(message)
+      expect(statuses.map((status) => [status.tool, status.configurationError])).toEqual([['workbuddy', null], ['claudeDesktop', null]])
+      expect(statuses.find((status) => status.tool === 'workbuddy')).toMatchObject({ configurationSource: 'missing' })
       await f.service.configureExternalTool('workbuddy', { apiKey: selectedKey, model: selectedModel })
       expect((await f.service.scanExternalClients()).find((status) => status.tool === 'workbuddy')).toMatchObject({ configured: true, configurationSource: 'xingmang' })
     } finally {
@@ -226,7 +225,6 @@ describe('external client system-service integration', () => {
     expect(f.service.getLastExternalClients()).toMatchObject([
       { tool: 'workbuddy', installed: false },
       { tool: 'claudeDesktop', installed: true },
-      { tool: 'opencode', installed: false },
     ])
     expect(f.runtime.scan).not.toHaveBeenCalled()
     expect(JSON.stringify(f.service.getLastExternalClients())).not.toContain(selectedKey)

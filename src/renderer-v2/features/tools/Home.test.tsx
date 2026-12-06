@@ -1634,12 +1634,13 @@ describe('renderer-v2 home manual desktop install on macOS', () => {
     expect(index, `没有渲染出 ${tool} 那一行的主按钮`).toBeGreaterThan(-1)
     return markup.slice(markup.lastIndexOf('<button', index), markup.indexOf('</button>', index))
   }
-  // WorkBuddy 星芒不装、不给下载（yoyo 2026-11-18「下线」），「安装指南」「暂不支持」这几颗按钮拿 OpenCode 验。
+  // WorkBuddy 星芒不装、不给下载（yoyo 2026-11-18「下线」），OpenCode 2026-12-06 下架，「安装指南」「暂不支持」
+  // 这几颗按钮拿 Claude Desktop 验。
   function clientButton(markup: string): string {
-    return rowButton(markup, 'opencode')
+    return rowButton(markup, 'claudeDesktop')
   }
   const macClient = {
-    tool: 'opencode', installed: false, version: null, path: null, installDirectory: null, running: false,
+    tool: 'claudeDesktop', installed: false, version: null, path: null, installDirectory: null, running: false,
     installSupported: false, launchSupported: false, detectionError: null,
     installHint: 'macOS 请先从客户端官网下载并将应用移入 Applications，然后重新检测',
   } as unknown as HomeProps['externalClients'][number]
@@ -1651,36 +1652,23 @@ describe('renderer-v2 home manual desktop install on macOS', () => {
   })
 
   it('offers a real install of the Codex desktop app and Claude Desktop on a Mac the main process can install them on', () => {
-    const claudeDesktop = { ...macClient, tool: 'claudeDesktop', installSupported: true, installHint: null } as typeof macClient
-    const markup = render({}, undefined, { snapshot: macSnapshot('managed'), externalClients: [macClient, claudeDesktop] })
+    const claudeDesktop = { ...macClient, installSupported: true, installHint: null } as typeof macClient
+    const markup = render({}, undefined, { snapshot: macSnapshot('managed'), externalClients: [claudeDesktop] })
     for (const tool of ['codexDesktop', 'claudeDesktop']) {
       const button = rowButton(markup, tool)
       expect(button, tool).toContain('安装')
       expect(button, tool).not.toContain('安装指南')
       expect(button, tool).not.toContain('disabled')
     }
-    // 这台 Mac 上没有可核对的官方包的（比如以管理员身份运行时），照旧带去教程。
-    expect(clientButton(markup)).toContain('安装指南')
   })
 
+  // 这台 Mac 上没有可核对的官方包的（比如以管理员身份运行时），照旧带去教程。
   it('turns the dead 「暂不支持」 client button into a working guide link', () => {
     const markup = render({}, undefined, { snapshot: macSnapshot(), externalClients: [macClient] })
     const button = clientButton(markup)
     expect(button).toContain('安装指南')
     expect(button).not.toContain('disabled')
     expect(markup).not.toContain('暂不支持')
-  })
-
-  it('offers a real install on a Mac for a client whose official Mac package the main process can fetch', () => {
-    const opencode = { ...macClient, installSupported: true, installHint: null } as typeof macClient
-    const claudeDesktop = { ...macClient, tool: 'claudeDesktop' } as typeof macClient
-    const markup = render({}, undefined, { snapshot: macSnapshot(), externalClients: [claudeDesktop, opencode] })
-    const button = rowButton(markup, 'opencode')
-    expect(button).toContain('安装')
-    expect(button).not.toContain('安装指南')
-    expect(button).not.toContain('disabled')
-    // 其余没有可核对官方包的，照旧带去教程。
-    expect(rowButton(markup, 'claudeDesktop')).toContain('安装指南')
   })
 
   it('keeps 「暂不支持」 where no guide can help, such as Windows arm64', () => {
@@ -1711,17 +1699,18 @@ describe('renderer-v2 home manual desktop install on macOS', () => {
         codexDesktop: { install: 'managed', launch: true, uninstall: true, windowsStore: true },
       },
     } as unknown as ToolboxSnapshot
-    const opencode = {
-      ...macClient, tool: 'opencode', installHint: '本机缺少系统自带的应用安装组件，无法一键安装；请点击「前往官网下载」，安装完成后返回重新检测',
-      officialDownloadUrl: 'https://opencode.ai/desktop',
+    // 主进程给了官网地址、又装不了的那一行（以前是没有 winget 的 OpenCode；界面这边不看是哪一家）。
+    const client = {
+      ...macClient, installHint: '本机缺少系统自带的应用安装组件，无法一键安装；请点击「前往官网下载」，安装完成后返回重新检测',
+      officialDownloadUrl: 'https://claude.com/download',
     } as typeof macClient
-    const withDownload = render({}, undefined, { snapshot: windows, externalClients: [opencode], onOpenExternalDownload: () => undefined })
-    expect(rowButton(withDownload, 'opencode')).toContain('前往官网下载')
-    expect(rowButton(withDownload, 'opencode')).not.toContain('disabled')
+    const withDownload = render({}, undefined, { snapshot: windows, externalClients: [client], onOpenExternalDownload: () => undefined })
+    expect(clientButton(withDownload)).toContain('前往官网下载')
+    expect(clientButton(withDownload)).not.toContain('disabled')
     expect(withDownload).not.toContain('暂不支持')
     expect(withDownload).not.toMatch(/winget|ENOENT/i)
     // 没接下载入口的宿主仍是旧行为：点不动的「暂不支持」。
-    expect(rowButton(render({}, undefined, { snapshot: windows, externalClients: [opencode] }), 'opencode')).toContain('暂不支持')
+    expect(clientButton(render({}, undefined, { snapshot: windows, externalClients: [client] }))).toContain('暂不支持')
   })
 
   // yoyo 2026-11-18「改」「下线」「留着」：WorkBuddy 没装时卡片留着，只说装好后会自动连上，按钮是「重新检测」；
@@ -2399,8 +2388,8 @@ describe('renderer-v2 home desktop app updates on macOS', () => {
       system: { ...base.system, desktopApps: { codex: codexDesktop } },
     } as unknown as ToolboxSnapshot
   }
-  const opencode = {
-    tool: 'opencode', installed: true, version: '1.18.30', path: '/Applications/OpenCode.app', installDirectory: '/Applications', running: false,
+  const claudeDesktop = {
+    tool: 'claudeDesktop', installed: true, version: '1.18.30', path: '/Applications/Claude.app', installDirectory: '/Applications', running: false,
     installSupported: true, launchSupported: true, detectionError: null, installHint: null,
     configured: true, configurationReady: true, model: 'fixture-model', configurationSource: 'xingmang', configurationError: null,
     latestVersion: '1.18.34', updateAvailable: true,
@@ -2414,37 +2403,37 @@ describe('renderer-v2 home desktop app updates on macOS', () => {
   const noop = () => undefined
 
   it('offers the exact bucket version on the Codex desktop row and on a Mac client row', () => {
-    const markup = render({}, undefined, { snapshot: macSnapshot(), externalClients: [opencode], onUpdateDesktopApp: noop })
+    const markup = render({}, undefined, { snapshot: macSnapshot(), externalClients: [claudeDesktop], onUpdateDesktopApp: noop })
     expect(row(markup, 'codexDesktop')).toContain('可更新到 v26.1003.2')
-    expect(row(markup, 'opencode')).toContain('data-testid="tool-opencode-update"')
-    expect(row(markup, 'opencode')).toContain('可更新到 v1.18.34')
+    expect(row(markup, 'claudeDesktop')).toContain('data-testid="tool-claudeDesktop-update"')
+    expect(row(markup, 'claudeDesktop')).toContain('可更新到 v1.18.34')
     // Without a way to update it, the client row says nothing about a newer version.
-    const offline = render({}, undefined, { snapshot: macSnapshot(), externalClients: [opencode] })
-    expect(row(offline, 'opencode')).not.toContain('可更新到')
-    const current = { ...opencode, version: '1.18.34', updateAvailable: false } as typeof opencode
-    expect(row(render({}, undefined, { snapshot: macSnapshot(), externalClients: [current], onUpdateDesktopApp: noop }), 'opencode')).not.toContain('可更新到')
+    const offline = render({}, undefined, { snapshot: macSnapshot(), externalClients: [claudeDesktop] })
+    expect(row(offline, 'claudeDesktop')).not.toContain('可更新到')
+    const current = { ...claudeDesktop, version: '1.18.34', updateAvailable: false } as typeof claudeDesktop
+    expect(row(render({}, undefined, { snapshot: macSnapshot(), externalClients: [current], onUpdateDesktopApp: noop }), 'claudeDesktop')).not.toContain('可更新到')
   })
 
   it('leads the progress line with the target version while a desktop app updates', () => {
     const jobs = {
-      opencode: { label: '正在下载 OpenCode 1.18.34', log: [], cancellable: true },
+      claudeDesktop: { label: '正在下载 Claude Desktop 1.18.34', log: [], cancellable: true },
       codexDesktop: { label: '正在下载 Codex 桌面端 26.1003.2', log: [], cancellable: true },
     }
     const markup = render(jobs, undefined, {
-      snapshot: macSnapshot(), externalClients: [opencode], onUpdateDesktopApp: noop,
-      desktopUpdateTargets: { opencode: '1.18.34', codexDesktop: '26.1003.2' },
+      snapshot: macSnapshot(), externalClients: [claudeDesktop], onUpdateDesktopApp: noop,
+      desktopUpdateTargets: { claudeDesktop: '1.18.34', codexDesktop: '26.1003.2' },
     })
-    expect(row(markup, 'opencode')).toContain('更新到 v1.18.34 · 正在下载 OpenCode 1.18.34')
+    expect(row(markup, 'claudeDesktop')).toContain('更新到 v1.18.34 · 正在下载 Claude Desktop 1.18.34')
     expect(row(markup, 'codexDesktop')).toContain('更新到 v26.1003.2 · 正在下载 Codex 桌面端 26.1003.2')
-    expect(row(markup, 'opencode')).not.toContain('data-testid="tool-opencode-update"')
+    expect(row(markup, 'claudeDesktop')).not.toContain('data-testid="tool-claudeDesktop-update"')
   })
 
   it('says the old version is still there after a failed update, next to the reason button', () => {
     const markup = render({}, undefined, {
-      snapshot: macSnapshot(), externalClients: [opencode], onUpdateDesktopApp: noop,
-      desktopUpdateFailures: { opencode: {}, codexDesktop: {} }, onShowDesktopUpdateFailure: noop,
+      snapshot: macSnapshot(), externalClients: [claudeDesktop], onUpdateDesktopApp: noop,
+      desktopUpdateFailures: { claudeDesktop: {}, codexDesktop: {} }, onShowDesktopUpdateFailure: noop,
     })
-    for (const tool of ['opencode', 'codexDesktop']) {
+    for (const tool of ['claudeDesktop', 'codexDesktop']) {
       expect(row(markup, tool), tool).toContain('更新失败，旧版本仍可正常使用')
       expect(row(markup, tool), tool).toContain(`data-testid="tool-${tool}-why"`)
     }

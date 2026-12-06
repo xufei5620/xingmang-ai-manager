@@ -3513,7 +3513,7 @@ describe('registerIpcHandlers', () => {
     const service = serviceStub()
     vi.mocked(service.scanExternalClients).mockResolvedValueOnce([
       { tool: 'workbuddy', detectionError: 'Code signature check failed' },
-      { tool: 'opencode', detectionError: null },
+      { tool: 'claudeDesktop', detectionError: null },
     ] as never)
     const { runtimeLog } = register(service)
 
@@ -4470,6 +4470,18 @@ describe('registerIpcHandlers', () => {
     expect(run).toHaveBeenCalledTimes(2)
   })
 
+  it('checks the connection of the clients still managed and refuses the retired OpenCode', async () => {
+    const checkExternalConnection = vi.fn(async () => ({}) as never)
+    register(undefined, undefined, undefined, undefined, undefined, undefined, {}, {
+      diagnosticsService: { run: vi.fn(), checkConnection: vi.fn(), checkExternalConnection, exportLatest: vi.fn() },
+    })
+    const handler = electronMocks.handlers.get('diagnostics:check-external-connection')!
+    await handler(trustedEvent(), 'workbuddy')
+    await handler(trustedEvent(), 'claudeDesktop')
+    for (const tool of ['opencode', 'codex', undefined, {}]) expect(() => handler(trustedEvent(), tool)).toThrow('未知的外部客户端类型')
+    expect(checkExternalConnection.mock.calls).toEqual([['workbuddy'], ['claudeDesktop']])
+  })
+
   it('only lets the update download skip the disk check when asked in exactly that shape', () => {
     expect(parseUpdateDownloadOptions(undefined)).toEqual({})
     expect(parseUpdateDownloadOptions({ ignoreDiskSpace: true })).toEqual({ ignoreDiskSpace: true })
@@ -4686,7 +4698,7 @@ describe('registerIpcHandlers', () => {
     const event = trustedEvent()
     register(service)
     await expect(electronMocks.handlers.get('external-clients:scan')!(event)).resolves.toEqual([])
-    for (const tool of ['workbuddy', 'claudeDesktop', 'opencode']) {
+    for (const tool of ['workbuddy', 'claudeDesktop']) {
       await electronMocks.handlers.get('external-clients:install')!(event, tool)
       await electronMocks.handlers.get('external-clients:launch')!(event, tool)
       expect(service.installExternalClient).toHaveBeenLastCalledWith(tool, event.sender)
@@ -4726,13 +4738,13 @@ describe('registerIpcHandlers', () => {
     register(service)
     const event = trustedEvent()
     const request = { update: true, closeRunning: true }
-    await electronMocks.handlers.get('external-clients:install')!(event, 'opencode', request)
-    expect(service.installExternalClient).toHaveBeenLastCalledWith('opencode', event.sender, request)
+    await electronMocks.handlers.get('external-clients:install')!(event, 'claudeDesktop', request)
+    expect(service.installExternalClient).toHaveBeenLastCalledWith('claudeDesktop', event.sender, request)
     await electronMocks.handlers.get('desktop:install-codex')!(event, { update: true, closeRunning: false })
     expect(service.installCodexDesktop).toHaveBeenLastCalledWith(event.sender, { update: true, closeRunning: false })
     const malformed = [null, 'update', ['update'], {}, { update: false, closeRunning: true }, { update: true }, { update: true, closeRunning: 'yes' }, { update: true, closeRunning: true, path: '/Applications/Other.app' }]
     for (const input of malformed) {
-      expect(() => electronMocks.handlers.get('external-clients:install')!(event, 'opencode', input)).toThrow('更新参数格式错误')
+      expect(() => electronMocks.handlers.get('external-clients:install')!(event, 'claudeDesktop', input)).toThrow('更新参数格式错误')
       expect(() => electronMocks.handlers.get('desktop:install-codex')!(event, input)).toThrow('更新参数格式错误')
     }
     expect(service.installExternalClient).toHaveBeenCalledOnce()
@@ -4752,8 +4764,9 @@ describe('registerIpcHandlers', () => {
   it('rejects paths, objects and unknown IDs before installing or launching an external client', () => {
     const service = serviceStub()
     register(service)
+    // OpenCode 2026-12-06 下架（yoyo「整个下架」）：同 Gemini CLI，名字认得也一律拒掉，不交给服务。
     for (const channel of ['external-clients:install', 'external-clients:cancel-install', 'external-clients:launch']) {
-      for (const input of [undefined, null, {}, ['opencode'], 'codex', 'C:\\untrusted.exe', 'opencode --shell']) {
+      for (const input of [undefined, null, {}, ['opencode'], 'codex', 'C:\\untrusted.exe', 'opencode --shell', 'opencode']) {
         expect(() => electronMocks.handlers.get(channel)!(trustedEvent(), input)).toThrow('未知的外部客户端类型')
       }
     }
@@ -5005,18 +5018,18 @@ describe('registerIpcHandlers', () => {
 
   it('resolves external-client keys in the main process and never accepts a renderer URL', async () => {
     const service = serviceStub()
-    const safeResult = { tool: 'opencode' as const, model: 'fixture-model', path: 'fixture-config', files: ['fixture-config'], backups: [], outcome: 'configured' as const, message: 'saved', restartRequired: true, connectionVerified: false, connection: null }
+    const safeResult = { tool: 'workbuddy' as const, model: 'fixture-model', path: 'fixture-config', files: ['fixture-config'], backups: [], outcome: 'configured' as const, message: 'saved', restartRequired: true, connectionVerified: false, connection: null }
     vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { hasApiKey: true, matchesRelay: true } } } as never)
     vi.mocked(service.configureExternalTool).mockResolvedValue(safeResult)
     const { runtimeLog } = register(service)
     const handler = electronMocks.handlers.get('config:configure-external-tool')!
-    const result = await handler(trustedEvent(), 'opencode', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture-model', protocol: 'responses', baseUrl: 'https://attacker.invalid', apiKey: 'sk-injected' })
+    const result = await handler(trustedEvent(), 'workbuddy', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture-model', protocol: 'responses', baseUrl: 'https://attacker.invalid', apiKey: 'sk-injected' })
     expect(result).toEqual(safeResult)
     // 来源也交下去记着：Claude Code 换 Key 时，客户自己填的那把不跟着换（#1113）。
-    expect(service.configureExternalTool).toHaveBeenCalledWith('opencode', { apiKey: 'sk-known-secret-value', model: 'fixture-model', protocol: 'responses' }, expect.any(Function), 'configured')
+    expect(service.configureExternalTool).toHaveBeenCalledWith('workbuddy', { apiKey: 'sk-known-secret-value', model: 'fixture-model', protocol: 'responses' }, expect.any(Function), 'configured')
     expect(JSON.stringify(runtimeLog.log.mock.calls)).not.toContain('sk-known-secret-value')
     expect(JSON.stringify(result)).not.toContain('sk-known-secret-value')
-    expect(() => handler(trustedEvent('https://untrusted.example/'), 'opencode', {})).toThrow('已拒绝')
+    expect(() => handler(trustedEvent('https://untrusted.example/'), 'workbuddy', {})).toThrow('已拒绝')
     expect(service.configureExternalTool).toHaveBeenCalledOnce()
   })
 
@@ -5047,6 +5060,8 @@ describe('registerIpcHandlers', () => {
       await expect(handler(trustedEvent(), 'workbuddy', input)).rejects.toThrow()
     }
     await expect(handler(trustedEvent(), 'unknown', {})).rejects.toThrow('未知')
+    // 已下架的 OpenCode 同样不认：不取密钥、不写它的配置。
+    await expect(handler(trustedEvent(), 'opencode', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture' })).rejects.toThrow('未知的外部客户端类型')
     expect(service.revealApiKey).not.toHaveBeenCalled()
     expect(service.configureExternalTool).not.toHaveBeenCalled()
   })
@@ -5080,7 +5095,7 @@ describe('registerIpcHandlers', () => {
     const service = serviceStub()
     vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { hasApiKey: true, matchesRelay: false } } } as never)
     register(service)
-    await expect(electronMocks.handlers.get('config:configure-external-tool')!(trustedEvent(), 'opencode', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture' })).rejects.toThrow('重新选择密钥来源')
+    await expect(electronMocks.handlers.get('config:configure-external-tool')!(trustedEvent(), 'workbuddy', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture' })).rejects.toThrow('重新选择密钥来源')
     expect(service.revealApiKey).not.toHaveBeenCalled()
     expect(service.configureExternalTool).not.toHaveBeenCalled()
   })
@@ -5240,7 +5255,7 @@ describe('registerIpcHandlers', () => {
   it('refuses the installs and launches the status file switched off before the service hears of them', async () => {
     const service = serviceStub()
     const remoteFeatures = createRemoteFeatureGate()
-    remoteFeatures.update(['install:codex', 'launch:codex', 'install:codexDesktop', 'launch:codexDesktop', 'install:opencode', 'launch:workbuddy'])
+    remoteFeatures.update(['install:codex', 'launch:codex', 'install:codexDesktop', 'launch:codexDesktop', 'install:claudeDesktop', 'launch:workbuddy'])
     register(service, undefined, undefined, undefined, undefined, undefined, {}, { remoteFeatures })
     const event = trustedEvent()
     // 状态文件已经读过：开着的照原来同步往下走，关着的当场抛；同步、异步两种处理器都按被拒算。
@@ -5250,7 +5265,7 @@ describe('registerIpcHandlers', () => {
     await expect(async () => electronMocks.handlers.get('cli:launch')!(event, 'codex', os.homedir())).rejects.toThrow(/^暂时无法从星芒打开 Codex CLI，修复后将自动恢复。$/)
     await expect(async () => electronMocks.handlers.get('desktop:install-codex')!(event)).rejects.toThrow(/^Codex 桌面端的安装和更新已暂时停用/)
     await expect(async () => electronMocks.handlers.get('desktop:launch-codex')!(event, 'open')).rejects.toThrow(/^暂时无法从星芒打开 Codex 桌面端，/)
-    await expect(async () => electronMocks.handlers.get('external-clients:install')!(event, 'opencode')).rejects.toThrow(/^OpenCode 的安装和更新已暂时停用/)
+    await expect(async () => electronMocks.handlers.get('external-clients:install')!(event, 'claudeDesktop')).rejects.toThrow(/^Claude Desktop 的安装和更新已暂时停用/)
     await expect(async () => electronMocks.handlers.get('external-clients:launch')!(event, 'workbuddy')).rejects.toThrow(/^暂时无法从星芒打开 WorkBuddy，/)
     expect(service.installCli).not.toHaveBeenCalled()
     expect(service.uninstallCli).not.toHaveBeenCalled()
@@ -5262,11 +5277,11 @@ describe('registerIpcHandlers', () => {
 
     // 别的工具照常，放开以后照常。
     await electronMocks.handlers.get('cli:install')!(event, 'claude')
-    await electronMocks.handlers.get('external-clients:launch')!(event, 'opencode')
+    await electronMocks.handlers.get('external-clients:launch')!(event, 'claudeDesktop')
     remoteFeatures.update([])
     await electronMocks.handlers.get('cli:install')!(event, 'codex')
     expect(vi.mocked(service.installCli).mock.calls.map(([provider]) => provider)).toEqual(['claude', 'codex'])
-    expect(service.launchExternalClient).toHaveBeenCalledWith('opencode', event.sender)
+    expect(service.launchExternalClient).toHaveBeenCalledWith('claudeDesktop', event.sender)
   })
 
   it('records failed maintenance calls without logging their arguments', async () => {

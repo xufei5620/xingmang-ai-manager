@@ -5,10 +5,13 @@
 // 本身就能把裁判改掉。CODEOWNERS 会点 yoyo 的名，可分支保护没开「必须代码所有者审」，自动合并不等
 // 他。项目规矩是「放宽任何安全校验要 yoyo 亲手打字同意」，这道检查让机器替他盯着。
 //
-// 裁判从 main 读：.github/workflows/removed-guards.yml 用 pull_request_target 触发，GitHub 从 PR 的
-// 目标分支取工作流文件，检出的也是目标分支，所以下面的名单和这份脚本都是 main 上的那一份。PR 里改
-// 它们只影响合进 main 以后的 PR。PR 的提交只当数据读：fetch 进来，用 git diff / git show 读文字，
-// 不执行其中任何一行，作业也不读任何 secret，令牌只有读权限（removed-guards.test.cjs 钉住）。
+// 裁判从 main 读：.github/workflows/removed-guards.yml 用 pull_request 触发，检出时写死 PR 的
+// base.sha（目标分支 main 那一刻的提交），所以下面的名单和这份脚本都是 main 上的那一份，PR 里改
+// 它们只影响合进 main 以后的 PR。工作流文件本身用的是 PR 里那一份，改了它的行由下面「self」那一节
+// 报出来（2026-12-02 起 GitHub 在公开仓库默认拦掉 pull_request_target，原来用它取 main 上的工作流
+// 文件，12-03 起一次没跑成，换法和剩下的口子写在工作流文件开头）。PR 的提交只当数据读：fetch 进来，
+// 用 git diff / git show 读文字，不执行其中任何一行，作业也不读任何 secret，令牌只有读权限
+// （removed-guards.test.cjs 钉住）。
 //
 // 只记不拦：先跑两周（到 2026-12-01）看误报多不多，再定要不要改成拦，改成拦要 yoyo 点头。作业平常
 // 永远是绿的；只有它自己没跑成（拿不到 PR 的提交之类）才红，那说明提醒失灵了，要人去看。
@@ -429,7 +432,7 @@ function pullRequestRange(event) {
   const number = pull?.number
   const base = pull?.base?.sha
   const head = pull?.head?.sha
-  if (!Number.isSafeInteger(number) || number <= 0) throw new Error('事件里没有合法的 PR 编号，这一步只在 pull_request_target 上跑。')
+  if (!Number.isSafeInteger(number) || number <= 0) throw new Error('事件里没有合法的 PR 编号，这一步只在 pull_request 上跑。')
   if (![base, head].every((value) => typeof value === 'string' && COMMIT.test(value))) throw new Error('事件里没有合法的提交号。')
   return { number, base: base.toLowerCase(), head: head.toLowerCase() }
 }

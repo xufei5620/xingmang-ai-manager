@@ -41,7 +41,6 @@ describe('renderer-v2 Mac desktop app updates', () => {
       cancelLabel: '暂不更新',
     })
     expect(desktopUpdateRunningPrompt('codexDesktop').title).toBe('Codex 桌面端正在运行')
-    expect(desktopUpdateRunningPrompt('opencode').title).toBe('OpenCode 正在运行')
     expect(desktopUpdatedMessage('claudeDesktop', '3.6556.2')).toBe('Claude Desktop 已更新到 v3.6556.2')
     expect(desktopUpdatedMessage('codexDesktop', 'v26.1003.2')).toBe('Codex 桌面端已更新到 v26.1003.2')
     expect(desktopUpdateBlockedPrompt('3.6556.2')).toEqual({

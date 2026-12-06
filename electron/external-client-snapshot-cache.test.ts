@@ -36,8 +36,13 @@ function clients(): ExternalClientStatus[] {
   return [
     client('workbuddy', { running: true, installSupported: false, officialDownloadUrl: null }),
     client('claudeDesktop', { configurationReady: true, officialDownloadUrl: externalClientOfficialDownloadUrls.claudeDesktop }),
-    client('opencode', { installed: false, version: null, path: null, installDirectory: null, configured: false, model: null, configurationSource: 'missing', officialDownloadUrl: null }),
   ]
+}
+
+// 0.2.26 及以前落盘的那一行：OpenCode 下架（2026-12-06）以前每份都有它，没装时带着它官网下载页。
+function retiredOpenCodeRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { ...client('opencode', { installed: false, version: null, path: null, installDirectory: null, configured: false, model: null, configurationSource: 'missing' }),
+    installSupported: false, officialDownloadUrl: 'https://opencode.ai/desktop', ...overrides }
 }
 
 function document(clientsOnDisk: unknown, overrides: Record<string, unknown> = {}): string {
@@ -67,15 +72,29 @@ describe('external client snapshot cache', () => {
     expect(parsed?.[1]).toMatchObject({ tool: 'claudeDesktop', officialAccount: true })
     expect(parsed?.[0]).not.toHaveProperty('officialAccount')
     const row: Record<string, unknown> = { ...scanned[1], officialAccount: 'yes' }
-    expect(parseExternalClientSnapshotCache(document([scanned[0], row, scanned[2]]))).toBeNull()
+    expect(parseExternalClientSnapshotCache(document([scanned[0], row]))).toBeNull()
   })
 
-  it('keeps only a whole scan: one row for each of the three clients', () => {
+  it('keeps only a whole scan: one row for each client still managed', () => {
     const [workbuddy, claudeDesktop] = clients()
-    expect(serializeExternalClientSnapshotCache([workbuddy, claudeDesktop], new Date())).toBeNull()
+    expect(serializeExternalClientSnapshotCache([workbuddy], new Date())).toBeNull()
+    expect(serializeExternalClientSnapshotCache([workbuddy, workbuddy], new Date())).toBeNull()
     expect(serializeExternalClientSnapshotCache([workbuddy, claudeDesktop, workbuddy], new Date())).toBeNull()
-    expect(parseExternalClientSnapshotCache(document([workbuddy, claudeDesktop]))).toBeNull()
+    expect(parseExternalClientSnapshotCache(document([workbuddy]))).toBeNull()
     expect(parseExternalClientSnapshotCache(document([workbuddy, claudeDesktop, claudeDesktop]))).toBeNull()
+  })
+
+  it('reads a file saved before OpenCode was retired, leaving its row out instead of throwing the whole scan away', () => {
+    const [workbuddy, claudeDesktop] = clients()
+    for (const opencode of [retiredOpenCodeRow(), retiredOpenCodeRow({ installed: true, version: '1.19.6', officialDownloadUrl: null }), retiredOpenCodeRow({ officialDownloadUrl: 'https://opencode.ai/download' }), retiredOpenCodeRow({ installed: 'yes' })]) {
+      const parsed = parseExternalClientSnapshotCache(document([workbuddy, claudeDesktop, opencode]))
+      expect(parsed?.map((status) => status.tool)).toEqual(['workbuddy', 'claudeDesktop'])
+    }
+    // Dropping the retired row does not make an incomplete or broken rest whole.
+    expect(parseExternalClientSnapshotCache(document([workbuddy, retiredOpenCodeRow()]))).toBeNull()
+    expect(parseExternalClientSnapshotCache(document([workbuddy, { ...claudeDesktop, installed: 'yes' }, retiredOpenCodeRow()]))).toBeNull()
+    // A scan never writes it back.
+    expect(serializeExternalClientSnapshotCache([workbuddy, claudeDesktop], new Date())).not.toContain('opencode')
   })
 
   it('keeps no command output secrets on disk and hands nothing it does not know back to the page', () => {
@@ -101,23 +120,21 @@ describe('external client snapshot cache', () => {
     const broken: Array<[string, unknown]> = [
       ['tool', 'notepad'], ['installed', 'yes'], ['version', 3], ['running', undefined], ['detectionError', 404],
       ['configurationSource', 'elsewhere'], ['configurationReady', 'true'], ['model', ['a']],
-      ['officialDownloadUrl', 'https://evil.example/download'], ['officialDownloadUrl', externalClientOfficialDownloadUrls.opencode],
+      ['officialDownloadUrl', 'https://evil.example/download'],
+      // OpenCode 的官网下载页随它下架拿出了白名单：别家那一行拿它冒充不认。
+      ['officialDownloadUrl', 'https://opencode.ai/desktop'],
     ]
     for (const [field, value] of broken) {
       const row: Record<string, unknown> = { ...rows[1], [field]: value }
-      expect(parseExternalClientSnapshotCache(document([rows[0], row, rows[2]])), `${field}=${String(value)}`).toBeNull()
+      expect(parseExternalClientSnapshotCache(document([rows[0], row])), `${field}=${String(value)}`).toBeNull()
     }
-    // 上一版落盘的 OpenCode 总览页已不在外链白名单里（L4）：不拿来画首页，等这次真的检测结果。
-    const opencodeRow = { ...rows[2], installSupported: false, officialDownloadUrl: externalClientOfficialDownloadUrls.opencode }
-    expect(parseExternalClientSnapshotCache(document([rows[0], rows[1], opencodeRow]))).not.toBeNull()
-    expect(parseExternalClientSnapshotCache(document([rows[0], rows[1], { ...opencodeRow, officialDownloadUrl: 'https://opencode.ai/download' }]))).toBeNull()
     // 更新前落盘的 WorkBuddy 那一行带着下线了的下载页：整份照认，那一条交给首页前扔掉；别家拿它冒充不认。
-    const retired = parseExternalClientSnapshotCache(document([{ ...rows[0], officialDownloadUrl: 'https://www.workbuddy.ai/' }, rows[1], rows[2]]))
+    const retired = parseExternalClientSnapshotCache(document([{ ...rows[0], officialDownloadUrl: 'https://www.workbuddy.ai/' }, rows[1]]))
     expect(retired).not.toBeNull()
     expect(retired?.[0]).not.toHaveProperty('officialDownloadUrl')
-    expect(parseExternalClientSnapshotCache(document([rows[0], { ...rows[1], officialDownloadUrl: 'https://www.workbuddy.ai/' }, rows[2]]))).toBeNull()
+    expect(parseExternalClientSnapshotCache(document([rows[0], { ...rows[1], officialDownloadUrl: 'https://www.workbuddy.ai/' }]))).toBeNull()
     // A foreign download page from this process is simply not written down.
-    const saved = serializeExternalClientSnapshotCache([{ ...rows[0], officialDownloadUrl: 'https://evil.example/download' }, rows[1], rows[2]], new Date())
+    const saved = serializeExternalClientSnapshotCache([{ ...rows[0], officialDownloadUrl: 'https://evil.example/download' }, rows[1]], new Date())
     expect(saved).not.toContain('evil.example')
   })
 
@@ -146,7 +163,7 @@ describe('external client snapshot cache', () => {
     expect(reader.load()).toBe(first)
     const loaded = await first
     expect(loaded?.map((status) => [status.tool, status.cachedAt])).toEqual([
-      ['workbuddy', '2026-10-05T10:00:05.000Z'], ['claudeDesktop', '2026-10-05T10:00:05.000Z'], ['opencode', '2026-10-05T10:00:05.000Z'],
+      ['workbuddy', '2026-10-05T10:00:05.000Z'], ['claudeDesktop', '2026-10-05T10:00:05.000Z'],
     ])
   })
 

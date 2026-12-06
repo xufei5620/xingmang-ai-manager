@@ -5,7 +5,7 @@ import os from 'node:os'
 import { resolveStarterWorkspaceContainer } from '../../starter-workspace'
 import { cliCatalog, isActiveProviderId, type ProviderId } from '../../catalog'
 import { findAccountKeyById } from '../../account-key-quota'
-import { isExternalToolId } from '../../external-client-contract'
+import { isActiveExternalToolId } from '../../external-client-contract'
 import { ensureSafeDataDirectory, writeAtomicSafeUtf8File } from '../../safe-local-data'
 import type { DiagnosticFolderTarget } from '../../diagnostics'
 import { isCappedKeyUsedUp, withKeyQuotaExhausted, type ConnectionCheckResult } from '../../connection-check'
@@ -67,7 +67,7 @@ export function registerDiagnosticsHandlers(ctx: IpcHandlerContext): void {
   })
 
   registerTrustedHandler('diagnostics:check-external-connection', (_event, tool: unknown) => {
-    if (!isExternalToolId(tool)) throw new Error('未知的外部客户端类型')
+    if (!isActiveExternalToolId(tool)) throw new Error('未知的外部客户端类型')
     return options.diagnosticsService.checkExternalConnection(tool)
   })
   registerTrustedHandler('diagnostics:clear-stale-proxy', () => {

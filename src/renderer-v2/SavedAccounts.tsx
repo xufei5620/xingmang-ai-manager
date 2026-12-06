@@ -357,12 +357,12 @@ export function SavedAccounts({
 }
 
 /**
- * 「同步到工具」只列命令行工具（account-switch-sync.ts 跳过桌面客户端）。Claude Desktop、WorkBuddy、
- * OpenCode 借的是某个工具的密钥时，主进程在那个工具换成新账号那把以后跟着换（#1413，已知37）；
+ * 「同步到工具」只列命令行工具（account-switch-sync.ts 跳过桌面客户端）。Claude Desktop、WorkBuddy
+ * 借的是某个工具的密钥时，主进程在那个工具换成新账号那把以后跟着换（#1413，已知37）；
  * 自己填的、换到另一个站的不跟，这里把出路说清楚。Linux 上首页不列这几个客户端，就不提。
  */
 export function accountSwitchDesktopClientsHint(os: WindowOs): string | null {
-  return os === 'linux' ? null : 'Claude Desktop、WorkBuddy、OpenCode 使用某个工具的密钥时，勾选该工具即同步更换；自行填写的密钥不会更换，如需更换，请在首页对应卡片点击「…」中的「配置…」，再点击「检测并保存」。'
+  return os === 'linux' ? null : 'Claude Desktop、WorkBuddy 使用某个工具的密钥时，勾选该工具即同步更换；自行填写的密钥不会更换，如需更换，请在首页对应卡片点击「…」中的「配置…」，再点击「检测并保存」。'
 }
 
 type SyncProvider = AccountSyncCandidate['provider']

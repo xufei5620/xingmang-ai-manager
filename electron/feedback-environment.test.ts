@@ -167,7 +167,8 @@ describe('buildFeedbackEnvironmentLines', () => {
 
     expect(text).toContain('WorkBuddy: 已安装 1.4.2；配置：指向当前账号，模型 gpt-5.4')
     expect(text).toContain('Claude Desktop: 已安装（版本未知）；配置：未指向当前账号，模型 claude-opus-5')
-    expect(text).toContain('OpenCode: 未安装；配置：未配置')
+    // 已下架的 OpenCode（yoyo 2026-12-06）：哪怕老版本的检测结果里还有它，报告也不再写这一行。
+    expect(text).not.toContain('OpenCode')
   })
 
   it('separates a client detection failure from a config that cannot be read', () => {
@@ -183,7 +184,12 @@ describe('buildFeedbackEnvironmentLines', () => {
     expect(text).toContain('WorkBuddy: 检测失败；')
     expect(text).toContain('Claude Desktop: 已安装 2.2553.1.0；配置：未能读取')
     // 这一轮没检测到的客户端仍旧各占一行，不会从报告里消失。
-    expect(text).toContain('OpenCode: 未能读取')
+    const partial = buildFeedbackEnvironmentLines({
+      clis: statusesWith(),
+      readConfig: () => pointingAtAccount,
+      externalClients: [{ tool: 'workbuddy', installed: true, version: '1.4.2', model: null, configurationSource: 'missing', detectionError: null }],
+    }).join('\n')
+    expect(partial).toContain('Claude Desktop: 未能读取')
   })
 
   it('never carries an API key, a relay address or the site name', () => {

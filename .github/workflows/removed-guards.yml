@@ -7,15 +7,19 @@
 # 它不在 quality-gate 里，也不是 main 的必过检查，平常永远是绿的；只有它自己没跑成才红，那说明提醒
 # 失灵了。先跑两周（到 2026-12-01）看误报多不多，再定要不要改成拦，改成拦要 yoyo 点头。
 #
-# ## 为什么用 pull_request_target
+# ## 为什么是 pull_request，名单和脚本却从 main 读
 #
-# 改动不能改自己的裁判。用 pull_request 触发的话，工作流文件和检出的脚本都是 PR 分支里那一份，PR
-# 自己就能把这道检查删掉或改瞎。用 pull_request_target 触发，GitHub 取的是 PR 目标分支（main）上的
-# 工作流文件，actions/checkout 不写 ref 检出的也是 main，所以名单和脚本都从 main 读。代价是新加或
-# 改这道检查的 PR 自己看不到它跑，合进 main 以后的下一个 PR 才用上。
+# 改动不能改自己的裁判。11-17 起这里用的是 pull_request_target：GitHub 从 main 取工作流文件，检出的
+# 也是 main，PR 连这个文件都改不了。2026-12-02 起 GitHub 在公开仓库默认拦掉 pull_request_target
+# （https://github.blog/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2），
+# 12-03 起这道提醒每次都 startup_failure、一次没跑成，所以换成 pull_request。
 #
-# pull_request_target 的作业拿得到仓库的 secret，令牌也可能带写权限，出名的坑是「检出 PR 的代码再
-# 执行它」。这里守着三条（scripts/report-removed-guards.test.cjs 钉住）：
+# pull_request 用的是 PR 里的这份工作流文件，但下面检出时写死 base.sha，也就是 PR 目标分支（main）
+# 那一刻的提交：名单和脚本仍是 main 上那一份，PR 里改它们只影响合进 main 以后的 PR。剩下的口子是 PR
+# 改这个文件本身：改了还照样跑脚本的，脚本的「self」那一节会把改掉的行报出来；改得连脚本都不跑了，
+# 只能靠复核时看见这个文件出现在改动里。
+#
+# 这里守着三条（scripts/report-removed-guards.test.cjs 钉住）：
 #   1. 不检出 PR 的代码。PR 的提交由脚本 git fetch 进来，只用 git diff / git show 当文字读；不装
 #      依赖、不跑 npm，PR 里的任何一行都不执行。
 #   2. 令牌只有读权限，作业不读任何 secret。
@@ -23,7 +27,7 @@
 name: removed-guards
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
 
 # 同一个 PR 推了新提交，旧的那次就不用查完了。
@@ -42,6 +46,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The judge is main's copy. On pull_request the default checkout is
+          # the merge with the pull request, which would let the change under
+          # review rewrite the guard list and the script that reads it.
+          ref: ${{ github.event.pull_request.base.sha }}
           # The diff is measured from where the pull request left main, so the
           # checkout needs main's history down to that commit.
           fetch-depth: 0
@@ -49,8 +57,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-          # Nothing is installed here, and a pull_request_target job must not
-          # restore a cache a pull request run could have written.
+          # Nothing is installed here, so there is nothing worth caching.
           package-manager-cache: false
       - name: List the guard lines and tests this pull request removes
         run: node scripts/report-removed-guards.cjs

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { BriefcaseBusiness, CircleHelp, type LucideIcon } from 'lucide-react';
-import { AntigravityIcon, ChatGLMIcon, ClaudeIcon, DeepSeekIcon, GeminiIcon, GrokIcon, MiniMaxIcon, MoonshotIcon, OpenAIIcon, OpenCodeIcon, QwenIcon, ZhipuIcon } from './vendor-icons';
+import { AntigravityIcon, ChatGLMIcon, ClaudeIcon, DeepSeekIcon, GeminiIcon, GrokIcon, MiniMaxIcon, MoonshotIcon, OpenAIIcon, QwenIcon, ZhipuIcon } from './vendor-icons';
 import { siAlipay, siGit, siNodedotjs, siNpm, siPython, siStripe, siWechat } from 'simple-icons';
 import microLight from '../../../assets/brand/v3/micro32-standard.svg';
 import microDark from '../../../assets/brand/v3/micro32-dark.svg';
@@ -26,7 +26,7 @@ export function BrandIcon({ tool, model, size = 24, variant = 'inline', testId }
   const t = useUiText();
   const definition = tools.find(item => item.id === tool || item.name === tool) ?? clientConnections.find(item => item.id === tool || item.name === tool) ?? antigravityTools.find(item => item.id === tool || item.name === tool);
   const key = definition?.brandIcon ?? modelBrand(model ?? tool ?? '');
-  const Icon = key === 'WorkBuddy' ? BriefcaseBusiness : key === 'OpenCode' ? OpenCodeIcon : key === 'Antigravity' ? AntigravityIcon : brandComponents[key as keyof typeof brandComponents];
+  const Icon = key === 'WorkBuddy' ? BriefcaseBusiness : key === 'Antigravity' ? AntigravityIcon : brandComponents[key as keyof typeof brandComponents];
   const environment = environmentBrands[tool as keyof typeof environmentBrands];
   const imageSize = variant === 'tile' ? Math.round(size * .6) : size;
   return <span className={'xm-brand xm-brand-' + variant} style={{ width: size, height: size }} data-testid={testId}>
