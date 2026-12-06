@@ -1,13 +1,17 @@
 import { isCliModelName } from './cli-model-defaults'
 import { relayEndpointForUrl } from './relay-sites'
 
-// Antigravity（谷歌的 agy 命令行和 Antigravity 桌面端）接中转，走的是它没写进文档的「企业网关」模式：启动时
-// 环境里带着下面四个变量，它就不要谷歌登录，把请求发到 `<地址>/v1beta/models/<型号>:streamGenerateContent?alt=sse`，
-// 密钥放在 `Authorization: Bearer` 里。命令行和桌面端认同一套（桌面端把它交给自带的 language_server），而且只认
-// 环境变量：admin_settings.json 管的是整台电脑，不写。2026-11-23 在 GitHub 的临时机器上对本机假接口实测过
-// （agy 1.5.15、桌面端 2.34.0），没有碰中转；中转那边 /v1beta 认 Bearer、思考强度原样转发，是服务端查出来的。
+// Antigravity（谷歌的 agy 命令行和 Antigravity 桌面端）接中转，走的是它没写进文档的「企业网关」模式：有了地址、
+// 密钥、接口和型号菜单这四样，它就不要谷歌登录，把请求发到 `<地址>/v1beta/models/<型号>:streamGenerateContent?alt=sse`，
+// 密钥放在 `Authorization: Bearer` 里。命令行和桌面端认同一套（桌面端把它交给自带的 language_server）。
+// 这四样可以是下面四个环境变量，也可以写在它自己的设置文件 ~/.gemini/config/config.json 顶层的 gateway、models 里，
+// 环境变量逐项盖过文件。2026-11-23 先核了环境变量（agy 1.5.15、桌面端 2.34.0），2026-12-06 又核了设置文件
+// （agy 1.5.25、桌面端 2.38.0，从开始菜单、程序坞打开的也读它），都是 GitHub 临时机器对本机假接口，没有碰中转；
+// 中转那边 /v1beta 认 Bearer、思考强度原样转发，是服务端查出来的。星芒写设置文件（antigravity-config-file.ts），
+// 星芒打开它时同一份也放在环境里交给它；这里的四个名字也是星芒内部记这一份设置的写法。admin_settings.json 管的是
+// 整台电脑，不写。
 
-/** 写给 Antigravity 的四个变量，次序就是写入的次序。 */
+/** Antigravity 认的四个网关变量，次序就是星芒记这一份设置的次序。 */
 export const antigravityGatewayVariableNames = [
   'AGY_LLM_GATEWAY_URL',
   'AGY_LLM_GATEWAY_API_KEY',
@@ -19,7 +23,7 @@ export type AntigravityGatewayVariableName = typeof antigravityGatewayVariableNa
 
 export type AntigravityGatewayEnvironment = Readonly<Record<AntigravityGatewayVariableName, string>>
 
-/** 写设置那一步的结果：四个都已经是这个值时什么都不写、也不通知系统，答 unchanged。 */
+/** 写设置那一步的结果：设置文件里已经一字不差时什么都不写，答 unchanged。 */
 export type AntigravityEnvironmentWriteOutcome = 'written' | 'unchanged'
 
 /** 撤设置那一步的结果：撤掉了星芒写的那一份（removed），或者本来就没有、已经不是那一份了（unchanged）。 */
@@ -115,13 +119,13 @@ export interface AntigravityGatewayInput {
 }
 
 /**
- * 要写给 Antigravity 的四个变量。地址、密钥、型号有一样不对就整份不给，调用方什么都不写，
+ * 要写给 Antigravity 的那一份设置。地址、密钥、型号有一样不对就整份不给，调用方什么都不写，
  * 免得留下一半新一半旧的设置。
  */
 export function buildAntigravityGatewayEnvironment(input: AntigravityGatewayInput): AntigravityGatewayEnvironment {
   const url = normalizeAntigravityGatewayUrl(input.baseUrl)
   const apiKey = input.apiKey.trim()
-  // 密钥会进注册表和 shell 的 export 一行：不许空白、引号、反斜杠、%、$ 和控制字符。
+  // 密钥会进设置文件和交给 Antigravity 的环境：不许空白、引号、反斜杠、%、$ 和控制字符。
   if (!/^[A-Za-z0-9._~+/=-]{8,256}$/.test(apiKey)) throw new Error('密钥格式无效，未修改 Antigravity 的设置')
   const menu = buildAntigravityModelMenu(input.models)
   if (!menu.length) throw new Error('当前密钥没有可用的模型，未修改 Antigravity 的设置')

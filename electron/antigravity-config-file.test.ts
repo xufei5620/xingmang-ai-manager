@@ -1,0 +1,264 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import fc from 'fast-check'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  antigravityConfigFilePath,
+  antigravityConfigGatewayValues,
+  buildAntigravityConfigBlocks,
+  clearAntigravityConfigFile,
+  parseAntigravityConfig,
+  planAntigravityConfigClear,
+  planAntigravityConfigWrite,
+  readAntigravityConfigFile,
+  sameJsonValue,
+  writeAntigravityConfigFile,
+} from './antigravity-config-file'
+import { buildAntigravityGatewayEnvironment, type AntigravityEnvironmentValues } from './antigravity-gateway'
+
+const key = 'sk-0123456789abcdefABCDEF'
+const environment = buildAntigravityGatewayEnvironment({
+  baseUrl: 'https://xm-direct.solov.cc',
+  apiKey: key,
+  models: ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.8-flash'],
+})
+
+// What the desktop app itself leaves in the file once it has run (12-06, Mac, 2.38.0): its own keys, sorted.
+const desktopOwn = {
+  plugins: { enabled: ['usage'] },
+  sidecars: { language_server: { port: 0 } },
+  userSettings: { remoteControlHostname: 'yoyo-mac', theme: 'dark' },
+}
+
+function managed(values: AntigravityEnvironmentValues): boolean {
+  return (values.AGY_LLM_GATEWAY_URL ?? '').endsWith('.solov.cc')
+}
+
+const temporaryDirectories: string[] = []
+
+function homeDirectory(): string {
+  // macOS puts the temp directory behind /var -> /private/var, which the reparse-point guard would (rightly) refuse.
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-agy-config-')))
+  temporaryDirectories.push(directory)
+  return directory
+}
+
+afterEach(() => {
+  for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
+})
+
+describe('antigravityConfigFilePath', () => {
+  it('is .gemini/config/config.json under the user folder, joined the way each system does', () => {
+    expect(antigravityConfigFilePath('C:\\Users\\yoyo', 'win32')).toBe('C:\\Users\\yoyo\\.gemini\\config\\config.json')
+    expect(antigravityConfigFilePath('/Users/yoyo', 'darwin')).toBe('/Users/yoyo/.gemini/config/config.json')
+  })
+})
+
+describe('buildAntigravityConfigBlocks', () => {
+  it('gives the gateway with the address, key and protocol, and the menu in order with the first as default', () => {
+    expect(environment.AGY_LLM_GATEWAY_MODELS).toBe('gemini-4-neon,gemini-4-carbon,gemini-4-hydrogen,gemini-pro-orchestrator')
+    expect(buildAntigravityConfigBlocks(environment)).toEqual({
+      gateway: { enabled: true, url: 'https://xm-direct.solov.cc', apiKey: key, wireProtocol: 'genai' },
+      models: {
+        defaultModelId: 'gemini-4-neon',
+        list: [{ modelId: 'gemini-4-neon' }, { modelId: 'gemini-4-carbon' }, { modelId: 'gemini-4-hydrogen' }, { modelId: 'gemini-pro-orchestrator' }],
+      },
+    })
+  })
+
+  it('refuses half a set of settings', () => {
+    expect(() => buildAntigravityConfigBlocks({ ...environment, AGY_LLM_GATEWAY_API_KEY: '' })).toThrow('Antigravity 的连接设置不完整，未作任何修改')
+    expect(() => buildAntigravityConfigBlocks({ ...environment, AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc\nx' })).toThrow('Antigravity 的连接设置不完整')
+  })
+})
+
+describe('parseAntigravityConfig and antigravityConfigGatewayValues', () => {
+  it('reads no file as nothing, a byte order mark as nothing special, and refuses what is not one JSON object', () => {
+    expect(parseAntigravityConfig(null)).toBeNull()
+    expect(parseAntigravityConfig('\uFEFF{"a":1}')).toEqual({ a: 1 })
+    for (const content of ['', 'not json', '[]', 'null', '"text"', '{"a":']) {
+      expect(() => parseAntigravityConfig(content)).toThrow(/^无法读取 Antigravity 的设置$/)
+    }
+  })
+
+  it('reads back what it writes as the same four values', () => {
+    expect(antigravityConfigGatewayValues(buildAntigravityConfigBlocks(environment))).toEqual(environment)
+  })
+
+  it('puts the default model first, and takes only text model names', () => {
+    const values = antigravityConfigGatewayValues({
+      gateway: { url: 'https://xm.solov.cc', apiKey: key, wireProtocol: 'genai' },
+      models: { defaultModelId: 'gemini-4-hydrogen', list: [{ modelId: 'gemini-4-neon' }, { modelId: 3 }, 'x', { modelId: 'gemini-4-hydrogen' }, { modelId: '' }] },
+    })
+    expect(values).toEqual({
+      AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc',
+      AGY_LLM_GATEWAY_API_KEY: key,
+      AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai',
+      AGY_LLM_GATEWAY_MODELS: 'gemini-4-hydrogen,gemini-4-neon',
+    })
+    // A default that is not in the list does not join the menu.
+    expect(antigravityConfigGatewayValues({ gateway: { url: 'u' }, models: { defaultModelId: 'other', list: [{ modelId: 'a' }] } }).AGY_LLM_GATEWAY_MODELS).toBe('a')
+  })
+
+  it('counts a gateway turned off, or none at all, as no settings', () => {
+    expect(antigravityConfigGatewayValues(null)).toEqual({})
+    expect(antigravityConfigGatewayValues({ ...desktopOwn })).toEqual({})
+    expect(antigravityConfigGatewayValues({ ...buildAntigravityConfigBlocks(environment), gateway: { ...buildAntigravityConfigBlocks(environment).gateway, enabled: false } })).toEqual({})
+    expect(antigravityConfigGatewayValues({ gateway: 'https://xm.solov.cc' })).toEqual({})
+    // Antigravity uses a gateway that does not say enabled at all (12-06): so does the app.
+    expect(antigravityConfigGatewayValues({ gateway: { url: 'https://xm.solov.cc', apiKey: key, wireProtocol: 'genai' } }).AGY_LLM_GATEWAY_API_KEY).toBe(key)
+  })
+})
+
+describe('sameJsonValue', () => {
+  it('ignores the order of keys and nothing else', () => {
+    expect(sameJsonValue({ a: 1, b: [1, { c: 2, d: 3 }] }, { b: [1, { d: 3, c: 2 }], a: 1 })).toBe(true)
+    expect(sameJsonValue([1, 2], [2, 1])).toBe(false)
+    expect(sameJsonValue({ a: 1 }, { a: 1, b: undefined })).toBe(false)
+    expect(sameJsonValue({ a: '1' }, { a: 1 })).toBe(false)
+    expect(sameJsonValue(null, {})).toBe(false)
+    expect(sameJsonValue([], {})).toBe(false)
+  })
+})
+
+describe('planAntigravityConfigWrite', () => {
+  it('starts a file that is not there with just the two blocks', () => {
+    const content = planAntigravityConfigWrite(null, environment)
+    expect(content?.endsWith('\n')).toBe(true)
+    expect(JSON.parse(content ?? '')).toEqual(buildAntigravityConfigBlocks(environment))
+  })
+
+  it('swaps only the two blocks, keeping every other key and where each stood', () => {
+    const current = JSON.stringify({ gateway: { url: 'https://old.example', customHeaders: { 'X-Other': 'secret' } }, ...desktopOwn, models: { list: [] } })
+    const next = JSON.parse(planAntigravityConfigWrite(current, environment) ?? '')
+    expect(Object.keys(next)).toEqual(['gateway', 'plugins', 'sidecars', 'userSettings', 'models'])
+    expect(next).toEqual({ ...desktopOwn, ...buildAntigravityConfigBlocks(environment) })
+    // The whole gateway block is ours: headers another tool left there would go to the relay with someone else's key.
+    expect(JSON.stringify(next.gateway)).not.toContain('secret')
+  })
+
+  it('adds the two blocks after what the desktop app wrote', () => {
+    const next = JSON.parse(planAntigravityConfigWrite(JSON.stringify(desktopOwn), environment) ?? '')
+    expect(Object.keys(next)).toEqual(['plugins', 'sidecars', 'userSettings', 'gateway', 'models'])
+  })
+
+  it('writes nothing when both blocks already say the same, however the desktop app sorted the keys', () => {
+    const blocks = buildAntigravityConfigBlocks(environment)
+    const sorted = JSON.stringify({
+      gateway: { apiKey: key, enabled: true, url: environment.AGY_LLM_GATEWAY_URL, wireProtocol: 'genai' },
+      models: { defaultModelId: blocks.models.defaultModelId, list: blocks.models.list },
+      ...desktopOwn,
+    })
+    expect(planAntigravityConfigWrite(sorted, environment)).toBeNull()
+    expect(planAntigravityConfigWrite(sorted, { ...environment, AGY_LLM_GATEWAY_MODELS: 'gemini-4-carbon,gemini-4-neon' })).not.toBeNull()
+    expect(planAntigravityConfigWrite(sorted, { ...environment, AGY_LLM_GATEWAY_API_KEY: 'sk-another-account-0123' })).not.toBeNull()
+  })
+
+  it('refuses a file it cannot read instead of writing over it', () => {
+    expect(() => planAntigravityConfigWrite('{ "plugins": ', environment)).toThrow('无法读取 Antigravity 的设置')
+  })
+})
+
+describe('planAntigravityConfigClear', () => {
+  it('takes out only the two blocks of the app\'s own gateway and keeps the rest', () => {
+    const current = JSON.stringify({ ...desktopOwn, ...buildAntigravityConfigBlocks(environment) })
+    expect(JSON.parse(planAntigravityConfigClear(current, managed) ?? '')).toEqual(desktopOwn)
+  })
+
+  it('leaves a gateway the user set up themselves, no gateway and no file alone', () => {
+    const own = JSON.stringify({ ...desktopOwn, gateway: { url: 'https://gateway.example.com', apiKey: 'mine', wireProtocol: 'genai' }, models: { list: [{ modelId: 'm' }] } })
+    expect(planAntigravityConfigClear(own, managed)).toBeNull()
+    expect(planAntigravityConfigClear(JSON.stringify(desktopOwn), managed)).toBeNull()
+    expect(planAntigravityConfigClear(null, managed)).toBeNull()
+  })
+})
+
+// The file sits under a POSIX home folder here; the Windows half of I8 is safe-local-data's own tests.
+describe.runIf(process.platform !== 'win32')('the Antigravity config file on disk', () => {
+  function configPath(home: string): string {
+    return antigravityConfigFilePath(home, process.platform)
+  }
+
+  it('creates both folders and the file for the user alone, and reads it back', async () => {
+    const home = homeDirectory()
+    await expect(readAntigravityConfigFile({ homeDirectory: home })).resolves.toEqual({})
+    await expect(writeAntigravityConfigFile(environment, { homeDirectory: home })).resolves.toBe('written')
+    expect(fs.statSync(configPath(home)).mode & 0o777).toBe(0o600)
+    await expect(readAntigravityConfigFile({ homeDirectory: home })).resolves.toEqual(environment)
+    await expect(writeAntigravityConfigFile(environment, { homeDirectory: home })).resolves.toBe('unchanged')
+  })
+
+  it('keeps what the desktop app and the user wrote, and clears only its own two blocks', async () => {
+    const home = homeDirectory()
+    fs.mkdirSync(path.dirname(configPath(home)), { recursive: true })
+    fs.writeFileSync(configPath(home), JSON.stringify(desktopOwn, null, 2))
+    await writeAntigravityConfigFile(environment, { homeDirectory: home })
+    expect(JSON.parse(fs.readFileSync(configPath(home), 'utf8'))).toEqual({ ...desktopOwn, ...buildAntigravityConfigBlocks(environment) })
+
+    await expect(clearAntigravityConfigFile({ homeDirectory: home }, managed)).resolves.toBe('removed')
+    expect(JSON.parse(fs.readFileSync(configPath(home), 'utf8'))).toEqual(desktopOwn)
+    await expect(clearAntigravityConfigFile({ homeDirectory: home }, managed)).resolves.toBe('unchanged')
+  })
+
+  it('creates nothing when it clears a file that is not there', async () => {
+    const home = homeDirectory()
+    await expect(clearAntigravityConfigFile({ homeDirectory: home }, managed)).resolves.toBe('unchanged')
+    expect(fs.readdirSync(home)).toEqual([])
+  })
+
+  it('leaves a file it cannot read exactly as it was', async () => {
+    const home = homeDirectory()
+    fs.mkdirSync(path.dirname(configPath(home)), { recursive: true })
+    fs.writeFileSync(configPath(home), '{ "plugins": ')
+    await expect(writeAntigravityConfigFile(environment, { homeDirectory: home })).rejects.toThrow('无法读取 Antigravity 的设置')
+    await expect(clearAntigravityConfigFile({ homeDirectory: home }, managed)).rejects.toThrow('无法读取 Antigravity 的设置')
+    expect(fs.readFileSync(configPath(home), 'utf8')).toBe('{ "plugins": ')
+  })
+
+  it('refuses a config file that is a link, and a folder on the way that is one, instead of writing where they point', async () => {
+    const home = homeDirectory()
+    const elsewhere = path.join(home, 'elsewhere.json')
+    fs.writeFileSync(elsewhere, '{}')
+    fs.mkdirSync(path.dirname(configPath(home)), { recursive: true })
+    fs.symlinkSync(elsewhere, configPath(home))
+    await expect(writeAntigravityConfigFile(environment, { homeDirectory: home })).rejects.toThrow('Antigravity 的设置')
+    expect(fs.readFileSync(elsewhere, 'utf8')).toBe('{}')
+
+    const linkedHome = homeDirectory()
+    const target = path.join(linkedHome, 'dotfiles-gemini')
+    fs.mkdirSync(target)
+    fs.symlinkSync(target, path.join(linkedHome, '.gemini'))
+    await expect(writeAntigravityConfigFile(environment, { homeDirectory: linkedHome })).rejects.toThrow('Antigravity 的设置')
+    expect(fs.readdirSync(target)).toEqual([])
+  })
+
+  it('refuses half a set of settings and writes nothing', async () => {
+    const home = homeDirectory()
+    await expect(writeAntigravityConfigFile({ ...environment, AGY_LLM_GATEWAY_MODELS: '' }, { homeDirectory: home }))
+      .rejects.toThrow('Antigravity 的连接设置不完整，未作任何修改')
+    expect(fs.readdirSync(home)).toEqual([])
+  })
+})
+
+describe('antigravity-config-file with random inputs', () => {
+  const jsonValue = fc.jsonValue({ maxDepth: 3 })
+  const otherKeys = fc.dictionary(fc.string({ maxLength: 12 }).filter((name) => name !== 'gateway' && name !== 'models' && name !== '__proto__'), jsonValue, { maxKeys: 6 })
+
+  it('never changes a key other than gateway and models, nor the order of the keys it keeps', () => {
+    fc.assert(fc.property(otherKeys, fc.option(jsonValue), fc.option(jsonValue), (others, gateway, models) => {
+      const current: Record<string, unknown> = { ...others }
+      if (gateway !== null) current.gateway = gateway
+      if (models !== null) current.models = models
+      const content = planAntigravityConfigWrite(JSON.stringify(current), environment)
+      const next = content === null ? current : JSON.parse(content)
+      for (const [name, value] of Object.entries(others)) expect(next[name]).toEqual(value)
+      expect(Object.keys(next).filter((name) => name !== 'gateway' && name !== 'models')).toEqual(Object.keys(current).filter((name) => name !== 'gateway' && name !== 'models'))
+      expect(antigravityConfigGatewayValues(next)).toEqual(environment)
+
+      const cleared = planAntigravityConfigClear(JSON.stringify(next), managed)
+      expect(cleared).not.toBeNull()
+      expect(JSON.parse(cleared ?? '')).toEqual(others)
+    }))
+  })
+})

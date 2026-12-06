@@ -20,6 +20,7 @@ import {
 } from './antigravity-cli-installer'
 import { verifyDarwinAntigravityCli, type AntigravityCliDarwinProcess } from './antigravity-cli-macos'
 import { resolveAntigravityCliPlatform } from './antigravity-cli-release'
+import { clearAntigravityConfigFile, readAntigravityConfigFile, writeAntigravityConfigFile } from './antigravity-config-file'
 import type { InstallationQueueEntryOptions } from './installation-queue'
 import {
   buildAntigravityDesktopDebugArguments,
@@ -47,12 +48,12 @@ import {
   type AntigravityEnvironmentWriteOutcome,
   type AntigravityGatewayEnvironment,
 } from './antigravity-gateway'
-import { clearMacosAntigravityEnvironment, readMacosAntigravityEnvironment, writeMacosAntigravityEnvironment } from './antigravity-macos-environment'
+import { clearMacosAntigravityEnvironment, ensureMacosAntigravityShellProfile, readMacosAntigravityEnvironment } from './antigravity-macos-environment'
 import {
   announceWindowsAntigravityEnvironment,
   clearWindowsAntigravityEnvironment,
+  hasWindowsAntigravityEnvironment,
   readWindowsAntigravityEnvironment,
-  writeWindowsAntigravityEnvironment,
 } from './antigravity-windows-environment'
 import { CommandRunnerError, commandEnvironment, runCommand, trustedCommandEnvironment, windowsSystemExecutable, type CommandResult, type CommandSpec } from './command-runner'
 import { darwinDeepVerificationTimeoutMs, darwinDeveloperIdVerificationArgv } from './macos-code-signing'
@@ -73,7 +74,7 @@ export interface AntigravityStatus {
   cliInstalled: boolean
   desktopInstalled: boolean
   /**
-   * 写下的四个设置都在，地址是当前账号此刻这条线路的 Gemini 地址，密钥是这台电脑上缓存的当前账号那一把。
+   * Antigravity 设置文件里的网关设置齐全，地址是当前账号此刻这条线路的 Gemini 地址，密钥是这台电脑上缓存的当前账号那一把。
    * 只看本机，不问服务端：密钥还能不能用、型号菜单是不是最新，每次打开时都会重新签、重新写一遍。
    */
   configured: boolean
@@ -136,10 +137,8 @@ export type AntigravityFollowPlan =
   | { action: 'move-route', environment: AntigravityGatewayEnvironment, from: AntigravityGatewayLine, to: AntigravityGatewayLine }
   | { action: 'switch-account', from: AntigravityGatewayLine, to: AntigravityGatewayLine | null }
 
-/** 写一次设置时的两样讲究，缺省都是旧行为（启动文件那一段写不进就报错、不另外核账号）。 */
+/** 写一次设置时的讲究，缺省是旧行为（不另外核账号）。 */
 export interface AntigravityEnvironmentWriteOptions {
-  /** Mac：终端启动文件那一段写不进只记一笔、照常往下走。打开桌面端、后台跟着改时用不上那个文件。 */
-  startupFileOptional?: boolean
   /** 轮到这一笔、动手之前调，抛错就不写。 */
   assertBeforeWrite?: () => void
 }
@@ -210,13 +209,20 @@ export interface AntigravityServiceDependencies {
   installCli?: typeof installAntigravityCli
   installDesktopWindows?: typeof installAntigravityDesktopWindows
   installDesktopMac?: typeof installMacosDesktopApp
-  writeWindowsEnvironment?: typeof writeWindowsAntigravityEnvironment
+  /** 只给测试换掉：读、写、撤 Antigravity 自己的设置文件（antigravity-config-file.ts）。 */
+  readSettingsFile?: typeof readAntigravityConfigFile
+  writeSettingsFile?: typeof writeAntigravityConfigFile
+  clearSettingsFile?: typeof clearAntigravityConfigFile
+  /** 只给测试换掉：以前的版本写在 Windows 用户环境变量里的那份，问在不在、读、撤，撤的通知没发完时补发。 */
+  hasWindowsEnvironment?: typeof hasWindowsAntigravityEnvironment
   readWindowsEnvironment?: typeof readWindowsAntigravityEnvironment
   clearWindowsEnvironment?: typeof clearWindowsAntigravityEnvironment
   announceWindowsEnvironment?: typeof announceWindowsAntigravityEnvironment
-  writeMacosEnvironment?: typeof writeMacosAntigravityEnvironment
+  /** 只给测试换掉：以前的版本写在 Mac 终端启动文件读的 gateway.sh 里的那份，读、撤。 */
   readMacosEnvironment?: typeof readMacosAntigravityEnvironment
   clearMacosEnvironment?: typeof clearMacosAntigravityEnvironment
+  /** 只给测试换掉：Mac 终端启动文件里让 agy 能直接敲的那一段。 */
+  ensureMacosShellProfile?: typeof ensureMacosAntigravityShellProfile
   verifyWindowsCli?(executablePath: string): Promise<unknown>
   verifyMacosCli?(executablePath: string, architecture: 'x64' | 'arm64', runProcess: (plan: AntigravityCliDarwinProcess) => Promise<CommandResult>): Promise<void>
   launchWindowsTerminal?(request: WindowsCliLaunchRequest): Promise<void>
@@ -269,14 +275,6 @@ const switchUnavailableMessage = '当前版本不支持切换 Antigravity 的账
 const officialFingerprint = 'official'
 const probeTimeoutMs = 15_000
 const maximumProbeBytes = 256 * 1024
-
-/**
- * 为哪一样写设置：桌面端不强求 Mac 终端启动文件那一段（打开时设置直接放进它的环境）；命令行要那一段，
- * Mac 的「终端」从那里读设置（复查 A 第 1 轮第 4 条）。
- */
-export function writeOptionsFor(target: AntigravityTarget): AntigravityEnvironmentWriteOptions {
-  return { startupFileOptional: target === 'desktop' }
-}
 
 /** 安装队列里这一项的名字。前缀不是 cli:launch:，退出拦截按安装算它（quit-blocking-tasks.ts）。 */
 export function antigravityInstallQueueKey(target: AntigravityTarget): string {
@@ -538,8 +536,13 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   // 资源管理器已经换上新设置，不再请他关（复查 A 第 2 轮第 2 条）。开着的都比它晚（或都没开）以后清掉。
   // 只记在这次运行里：星芒重启后没有这一笔，改写时开着、一直没关的那一份点「打开」会被直接叫到前面（同 #2156 以前）。
   let windowsSettingsWrittenAt: number | null = null
-  // Windows 上写、撤那一步的通知被时限掐断以后补发的那一声（announceWindowsSettingsAgain）；发完清掉。打开桌面端前等它。
+  // Windows 上撤以前那份环境变量时，通知被时限掐断以后补发的那一声（announceWindowsSettingsAgain）；发完清掉。打开桌面端前等它。
   let windowsAnnouncement: Promise<void> | null = null
+  // 以前的版本写下的那份（retireLegacySettings）：撤成了（或者本来就没有）这次运行里不再看；检测那一步只试一次，
+  // 没撤成的由写、撤、跟的那几步再试。同一时刻只跑一轮。
+  let legacyRetired = false
+  let legacyTried = false
+  let legacyRound: Promise<void> | null = null
   // 换账号、换线路以后自己跟的那一步取密钥用的：IPC 那一层注册通道时交来（手里有账号的只有那一层），撤通道时收回。
   let followKey: AntigravityKeyResolver | null = null
   // 跟的那一轮同一时刻只跑一轮；跑着时又叫的记下最后那个原因，跑完再看一遍（同 followManagedKeysNow）。
@@ -591,9 +594,109 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     return platform === 'win32' ? windowsDesktopExecutable() !== null : macDesktopBundle() !== null
   }
 
-  async function readEnvironment(): Promise<AntigravityEnvironmentValues> {
-    if (platform === 'win32') return (deps.readWindowsEnvironment ?? readWindowsAntigravityEnvironment)({ platform })
-    return (deps.readMacosEnvironment ?? readMacosAntigravityEnvironment)({ platform, homeDirectory: userHome })
+  // 这几步碰不碰 Antigravity 的设置：这台电脑支持、不是管理员身份打开的星芒（同 assertSameUser）、装了其中一样。
+  function settingsInReach(): boolean {
+    if (!isAntigravitySupported(platform, architecture)) return false
+    if (platform === 'win32' && deps.executionMode !== 'same-user') return false
+    return cliInstalled() || desktopInstalled()
+  }
+
+  /** Antigravity 设置文件里的网关设置，换成跟以前四个环境变量一样的四项（antigravity-config-file.ts）。 */
+  function readSettings(): Promise<AntigravityEnvironmentValues> {
+    return (deps.readSettingsFile ?? readAntigravityConfigFile)({ homeDirectory: userHome, platform })
+  }
+
+  /**
+   * 以前的版本写下的那份：Windows 先用 reg.exe 问地址那一个值在不在，不在就不起 PowerShell（大多数电脑上没有）；
+   * reg.exe 看不准时照旧用 PowerShell 读全四个。Mac 读 gateway.sh，只是读一个小文件。
+   */
+  async function readLegacySettings(): Promise<AntigravityEnvironmentValues> {
+    if (platform !== 'win32') return (deps.readMacosEnvironment ?? readMacosAntigravityEnvironment)({ platform, homeDirectory: userHome })
+    try {
+      if (!(await (deps.hasWindowsEnvironment ?? hasWindowsAntigravityEnvironment)({ platform }))) return {}
+    } catch (error) {
+      log('warn', 'antigravity.settings.legacy-probe-failed', '没问出以前写的 Antigravity 设置还在不在，改用 PowerShell 读', { error: errorText(error) })
+    }
+    return (deps.readWindowsEnvironment ?? readWindowsAntigravityEnvironment)({ platform })
+  }
+
+  /** 撤掉以前那一份里认出是星芒写的值。Windows 撤了也记一笔改写时刻：开着的那一份带的是旧的，点「打开」时请客户先关掉。 */
+  async function clearLegacySettings(values: AntigravityEnvironmentValues): Promise<AntigravityEnvironmentClearOutcome> {
+    if (platform !== 'win32') return (deps.clearMacosEnvironment ?? clearMacosAntigravityEnvironment)({ platform, homeDirectory: userHome })
+    const outcome = await (deps.clearWindowsEnvironment ?? clearWindowsAntigravityEnvironment)(values, { platform, unannounced: announceWindowsSettingsAgain })
+    if (outcome === 'removed') noteWindowsSettingsWritten()
+    return outcome
+  }
+
+  /**
+   * 撤掉以前的版本写的那份设置（0.2.25、0.2.26：Windows 写在当前用户的环境变量，Mac 写在终端启动文件读的 gateway.sh）。
+   * 那四个变量逐项盖过设置文件（12-06 实测），留着的话从开始菜单、自己开的终端打开的 Antigravity 还用旧的那份。
+   * 只撤认得出是星芒写的（antigravityEnvironmentLine：地址是中转的），客户自己接的别的网关不碰。用当前账号、设置文件里
+   * 还没有网关时先把它搬进设置文件（密钥、地址、菜单照旧，菜单按现在的规矩收一遍），升级后不点「打开」、直接从开始菜单
+   * 打开的照样能用；搬了就叫界面重读两张卡。撤成了（或者本来就没有）这次运行里不再看；没撤成记一笔再抛出去。
+   * 自己排进写设置那一队，所以不能在那一队里面调。
+   */
+  function retireLegacySettings(): Promise<void> {
+    if (legacyRetired) return Promise.resolve()
+    legacyRound ??= retireLegacySettingsOnce().finally(() => { legacyRound = null })
+    return legacyRound
+  }
+
+  async function retireLegacySettingsOnce(): Promise<void> {
+    legacyTried = true
+    try {
+      const values = await readLegacySettings()
+      if (!antigravityEnvironmentLine(values)) {
+        legacyRetired = true
+        return
+      }
+      const { moved, outcome } = await deps.serializeSettingsWrite(async () => {
+        let moved = false
+        if (!officialSelected() && Object.keys(await readSettings()).length === 0) {
+          const environment = legacyEnvironment(values)
+          if (environment) moved = await (deps.writeSettingsFile ?? writeAntigravityConfigFile)(environment, { homeDirectory: userHome, platform }) === 'written'
+        }
+        return { moved, outcome: await clearLegacySettings(values) }
+      })
+      legacyRetired = true
+      // 只记词，不记地址、不记密钥（I13）。
+      log('info', 'antigravity.settings.legacy-retired', '以前写的 Antigravity 设置已搬进它自己的设置文件', { moved, outcome })
+      if (moved) deps.onFollowed?.()
+    } catch (error) {
+      log('warn', 'antigravity.settings.legacy-failed', '以前写的 Antigravity 设置这次没撤掉，下次再试', { error })
+      throw error
+    }
+  }
+
+  /** 以前那一份按现在的规矩重新算一遍（地址、密钥收窄，菜单收成官方那几行）；算不出来就不搬，只撤。 */
+  function legacyEnvironment(values: AntigravityEnvironmentValues): AntigravityGatewayEnvironment | null {
+    try {
+      return buildAntigravityGatewayEnvironment({
+        baseUrl: values.AGY_LLM_GATEWAY_URL ?? '',
+        apiKey: values.AGY_LLM_GATEWAY_API_KEY ?? '',
+        models: (values.AGY_LLM_GATEWAY_MODELS ?? '').split(','),
+      })
+    } catch {
+      return null
+    }
+  }
+
+  /** Mac：终端启动文件里加上让 agy 能直接敲的那一段。写不进只记一笔：星芒打开命令行用的是完整路径，用不上它。 */
+  async function ensureCliOnPath(): Promise<void> {
+    if (platform !== 'darwin') return
+    try {
+      const profile = await (deps.ensureMacosShellProfile ?? ensureMacosAntigravityShellProfile)({
+        platform,
+        homeDirectory: userHome,
+        env,
+        skipped: (displayPath, error) => log('warn', 'antigravity.settings.profile-skipped', '没写进终端的启动设置', { file: displayPath, error: errorText(error) }),
+      })
+      if (profile === 'unsupported-shell') {
+        log('warn', 'antigravity.settings.unsupported-shell', '登录 shell 不是 zsh、bash、fish，自己开的终端里不能直接敲 agy')
+      }
+    } catch (error) {
+      log('warn', 'antigravity.settings.profile-skipped', '没写进终端的启动设置', { error: errorText(error) })
+    }
   }
 
   /** 当前账号缓存的 Gemini 那几把；没接上账号缓存回 undefined（只比地址），读不出来当作一把都没有。 */
@@ -610,13 +713,15 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     if (!isAntigravitySupported(platform, architecture)) {
       return { supported: false, cliInstalled: false, desktopInstalled: false, configured: false }
     }
-    // 官方账号时不看设置：卡上写「官方账号」，星芒写的那份打开时会再撤一遍。Windows 上省一次 PowerShell。
+    // 升级上来的头一次检测顺手撤掉以前的版本写的那份：在后台做，不让首页等 PowerShell；搬进设置文件以后叫界面重读。
+    if (!legacyTried && settingsInReach()) void retireLegacySettings().catch(() => undefined)
+    // 官方账号时不看设置：卡上写「官方账号」，星芒写的那份打开时会再撤一遍。
     if (officialSelected()) {
       return { supported: true, cliInstalled: cliInstalled(), desktopInstalled: desktopInstalled(), configured: false, official: true }
     }
     let configured = false
     try {
-      const values = await readEnvironment()
+      const values = await readSettings()
       const baseUrl = deps.gatewayBaseUrl()
       // 地址对上了才去读账号缓存：没写过、写的是别的线路的，用不着解一遍缓存。
       configured = isAntigravityEnvironmentCurrent(values, baseUrl) && isAntigravityEnvironmentCurrent(values, baseUrl, await accountKeys())
@@ -628,58 +733,39 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   }
 
   /**
-   * 写下整份设置，和别的工具配置排同一队。startupFileOptional：Mac 上终端启动文件那一段写不进只记一笔、照常往下走
-   * （见 configureNow）。assertBeforeWrite 在轮到这一笔、动手之前调：后台跟的那一步排队时换了账号就不写。
+   * 写下整份设置，和别的工具配置排同一队。写的是 Antigravity 自己的设置文件，别的键一个不动（antigravity-config-file.ts），
+   * 不起 PowerShell、不发系统通知。assertBeforeWrite 在轮到这一笔、动手之前调：后台跟的那一步排队时换了账号就不写。
+   * 以前的版本写的那份盖过设置文件，先撤（它自己排队，所以放在这一笔外面）；撤不掉不挡这次写：星芒打开时设置直接交给它。
    */
-  function writeEnvironment(environment: AntigravityGatewayEnvironment, options: AntigravityEnvironmentWriteOptions = {}): Promise<AntigravityEnvironmentWriteOutcome> {
+  async function writeSettings(environment: AntigravityGatewayEnvironment, options: AntigravityEnvironmentWriteOptions = {}): Promise<AntigravityEnvironmentWriteOutcome> {
+    await retireLegacySettings().catch(() => undefined)
     return deps.serializeSettingsWrite(async (): Promise<AntigravityEnvironmentWriteOutcome> => {
       // 排队时客户切回了官方账号（打开、装好、后台跟各自要先签密钥）：他刚选的算数，这一笔不写。
       if (officialSelected()) throw new Error(officialSelectedMessage)
       options.assertBeforeWrite?.()
-      if (platform === 'win32') {
-        const outcome = await (deps.writeWindowsEnvironment ?? writeWindowsAntigravityEnvironment)(environment, { platform, unannounced: announceWindowsSettingsAgain })
-        // 哪一步写的都记（安装、打开命令行、后台跟、打开桌面端）：开着的桌面端哪一次都拿不到（复查 A 第 3 轮）。
-        if (outcome === 'written') noteWindowsSettingsWritten()
-        return outcome
-      }
-      const result = await (deps.writeMacosEnvironment ?? writeMacosAntigravityEnvironment)(environment, {
-        platform,
-        homeDirectory: userHome,
-        env,
-        startupFileOptional: options.startupFileOptional === true,
-        skipped: (displayPath, error) => log('warn', 'antigravity.settings.profile-skipped', '没写进终端的启动设置', { file: displayPath, error: errorText(error) }),
-      })
-      if (result.profile === 'unsupported-shell') {
-        log('warn', 'antigravity.settings.unsupported-shell', '登录 shell 不是 zsh、bash、fish，自己开的终端里读不到 Antigravity 的设置')
-      }
-      return result.outcome
+      const outcome = await (deps.writeSettingsFile ?? writeAntigravityConfigFile)(environment, { homeDirectory: userHome, platform })
+      // 哪一步写的都记（安装、打开命令行、后台跟、打开桌面端）：开着的桌面端不重读这个文件，哪一次都拿不到（复查 A 第 3 轮）。
+      if (outcome === 'written') noteWindowsSettingsWritten()
+      return outcome
     })
   }
 
   /**
    * 撤掉星芒写的那份设置，和写设置排同一队。只撤认得出是星芒写的那份（antigravityEnvironmentLine：地址是中转的），
-   * 客户自己接的别的网关、没写过的都不碰，答 unchanged。Windows 上撤了也记一笔改写时刻：开着的那一份还连着中转，
+   * 客户自己接的别的网关、没写过的都不碰，答 unchanged；设置文件里别的键原样留着。以前的版本写的那份一并撤掉，
+   * 撤不掉报错（不然从开始菜单打开的还连着中转）。Windows 上撤了也记一笔改写时刻：开着的那一份还连着中转，
    * 点「打开」时请客户先关掉（同写设置）。
    */
-  function clearManagedEnvironment(): Promise<AntigravityEnvironmentClearOutcome> {
+  async function clearManagedSettings(): Promise<AntigravityEnvironmentClearOutcome> {
+    await retireLegacySettings()
     return deps.serializeSettingsWrite(async (): Promise<AntigravityEnvironmentClearOutcome> => {
-      const values = await readEnvironment()
-      if (!antigravityEnvironmentLine(values)) return 'unchanged'
-      if (platform === 'win32') {
-        const outcome = await (deps.clearWindowsEnvironment ?? clearWindowsAntigravityEnvironment)(values, { platform, unannounced: announceWindowsSettingsAgain })
-        if (outcome === 'removed') noteWindowsSettingsWritten()
-        return outcome
-      }
-      return (deps.clearMacosEnvironment ?? clearMacosAntigravityEnvironment)({ platform, homeDirectory: userHome })
+      const outcome = await (deps.clearSettingsFile ?? clearAntigravityConfigFile)({ homeDirectory: userHome, platform }, (values) => antigravityEnvironmentLine(values) !== null)
+      if (outcome === 'removed') noteWindowsSettingsWritten()
+      return outcome
     })
   }
 
-  /**
-   * 签一把密钥、按当时的型号算出设置、写下去。地址只读一次，整次只用这一个（线路「自动」时可能半路换）。
-   * 为桌面端写（writeOptionsFor('desktop')）时，Mac 上终端启动文件那一段写不进只记一笔、照常往下走：桌面端的设置
-   * 由打开的那一步放进它的环境里，用不上那个文件（复查 A 第 1 轮第 4 条，~/.zprofile 是 dotfiles 的链接时桌面端打不开）。
-   * 命令行要那一段：Mac 的「终端」从那里读设置，写不进照旧报错。
-   */
+  /** 签一把密钥、按当时的型号算出设置、写下去。地址只读一次，整次只用这一个（线路「自动」时可能半路换）。 */
   async function configureNow(
     resolveKey: AntigravityKeyResolver,
     options: AntigravityEnvironmentWriteOptions = {},
@@ -687,7 +773,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     const baseUrl = deps.gatewayBaseUrl()
     const key = await resolveKey()
     const environment = buildAntigravityGatewayEnvironment({ baseUrl, apiKey: key.key, models: key.models })
-    const outcome = await writeEnvironment(environment, options)
+    const outcome = await writeSettings(environment, options)
     // 只记词和个数，不记密钥、不记地址（I13）。
     log('info', 'antigravity.settings.saved', 'Antigravity 的设置已写好', {
       outcome,
@@ -774,13 +860,15 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
         started: () => onProgress?.({ target, phase: 'preparing', percent: null }),
       },
     })
+    // Mac 上命令行装好了，让客户自己开的终端能直接敲 agy（同以前，只是那一段不再读设置）。
+    if (target === 'cli') await ensureCliOnPath()
     // 选了官方账号：装好就完，不签密钥、不写设置，打开后客户用自己的 Google 账号登录。
     if (officialSelected()) return { status: await inspect() }
     onProgress?.({ target, phase: 'configuring', percent: null })
     let configureError: string | undefined
     try {
       assertSameUser()
-      await configureNow(resolveKey, writeOptionsFor(target))
+      await configureNow(resolveKey)
     } catch (error) {
       configureError = errorText(error)
       // 记整个错（运行日志会带上 cause）：上屏的是中文那句，被掐断还是报错退出、stderr 写了什么在 cause 里。
@@ -812,12 +900,11 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     if (!deps.saveAccountSource) throw new Error(switchUnavailableMessage)
     await deps.saveAccountSource(target)
     if (target === 'official') {
-      const outcome = await clearManagedEnvironment()
+      const outcome = await clearManagedSettings()
       log('info', 'antigravity.settings.official', 'Antigravity 已切回官方账号', { outcome })
       return { status: await inspect(), message: switchedToOfficialMessage }
     }
-    // Mac 上终端启动文件那一段跟后台跟一样不强求：设置文件照写，客户从星芒打开命令行时会再要一次。
-    const { outcome } = await configureNow(resolveKey, { startupFileOptional: true })
+    const { outcome } = await configureNow(resolveKey)
     log('info', 'antigravity.settings.account', 'Antigravity 已改用当前账号', { outcome })
     return { status: await inspect(), message: switchedToAccountMessage }
   }
@@ -828,8 +915,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   }
 
   /**
-   * 换了账号、换了线路以后回头看一眼（复查 A 第 1 轮第 3 条）。设置写进了用户环境变量（Mac 是终端启动文件读的
-   * 那份），客户以后从开始菜单、程序坞、自己开的终端打开 Antigravity 都用它，所以不能只在点「打开」时写：
+   * 换了账号、换了线路以后回头看一眼（复查 A 第 1 轮第 3 条）。设置写进了 Antigravity 自己的设置文件，客户以后
+   * 从开始菜单、程序坞、自己开的终端打开 Antigravity 都用它，所以不能只在点「打开」时写：
    * 换了账号还扣上一个账号的钱，「自动」换了线路它还连旧线路。
    *
    * 只跟星芒写的那份（antigravityEnvironmentLine 认得出地址是中转的），客户自己接的别的网关不碰；两样都没装、
@@ -860,18 +947,18 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   }
 
   async function followOnce(reason: AntigravityFollowReason): Promise<void> {
-    if (!isAntigravitySupported(platform, architecture)) return
-    // 管理员身份打开的星芒不碰当前用户的设置（同 assertSameUser）。
-    if (platform === 'win32' && deps.executionMode !== 'same-user') return
+    // 管理员身份打开的星芒不碰当前用户的设置（同 assertSameUser）；两样都没装的不看：没用 Antigravity 的客户
+    // 换账号、换线路，不该替它签密钥，也不该去问以前那份环境变量。
+    if (!settingsInReach()) return
     // 客户选了自己的 Google 账号：换了星芒账号、换了线路都跟它无关，不签、不写。
     if (officialSelected()) return
-    // 两样都没装的不看：Windows 上读一次设置要起一次 PowerShell，没用 Antigravity 的客户换账号、换线路不该多起。
-    if (!cliInstalled() && !desktopInstalled()) return
     const owner = deps.accountOwner?.() ?? null
     if (owner === null) return
+    // 以前的版本写的那份先搬进设置文件、撤掉，下面照设置文件算；撤不掉（已记日志）照样往下跟设置文件。
+    await retireLegacySettings().catch(() => undefined)
     let plan: AntigravityFollowPlan
     try {
-      const values = await readEnvironment()
+      const values = await readSettings()
       plan = planAntigravityFollow(values, {
         gatewayBaseUrl: deps.gatewayBaseUrl(),
         routeSettled: deps.gatewayRouteSettled?.() ?? true,
@@ -891,10 +978,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     try {
       assertOwner()
       let outcome: AntigravityEnvironmentWriteOutcome
-      // Mac 上终端启动文件那一段跟打开桌面端一样不强求：设置文件照写，那一段之前已经加过（或者这次加不进），
-      // 客户下次从星芒打开命令行时会再要一次。
-      const write: AntigravityEnvironmentWriteOptions = { startupFileOptional: true, assertBeforeWrite: assertOwner }
-      if (plan.action === 'move-route') outcome = await writeEnvironment(plan.environment, write)
+      const write: AntigravityEnvironmentWriteOptions = { assertBeforeWrite: assertOwner }
+      if (plan.action === 'move-route') outcome = await writeSettings(plan.environment, write)
       // 还没接上账号（通道还没注册、或者已经撤了）：要签密钥的这次不做，下次换账号、换线路再看。
       else if (resolveKey) outcome = (await configureNow(resolveKey, write)).outcome
       else return
@@ -905,23 +990,23 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     }
   }
 
-  // 改写那一刻记下来（writeEnvironment 里，不管是哪一步写的），开没开着到点「打开」时再看：那时开着的、起得比这早的
-  // 拿不到新设置。写完才记，写的时候系统已经通知完资源管理器（antigravity-windows-environment.ts），之后它开的都带着新设置；
-  // 通知被时限掐断的那次，补发完再记一遍（announceWindowsSettingsAgain）。
+  // 改写那一刻记下来（writeSettings、clearManagedSettings 里，不管是哪一步写的），开没开着到点「打开」时再看：那时开着的、
+  // 起得比这早的拿不到新设置（开着的不重读设置文件）。写完才记，之后从开始菜单、桌面打开的都读到新的。撤以前那份环境变量时
+  // 同样记，那次的系统通知被时限掐断的，补发完再记一遍（announceWindowsSettingsAgain）。
   // Mac 上不用记：星芒起的那一份认设置的指纹（macSpawn），别处打开的本来就带不上设置。
   function noteWindowsSettingsWritten(): void {
     if (platform === 'win32') windowsSettingsWrittenAt = (deps.now ?? Date.now)()
   }
 
   /**
-   * Windows 上写、撤那一步报错，再读一遍值其实已经改好（antigravity-windows-environment.ts 的 unannounced）：值算改成了，
-   * 可那声通知被时限掐断，后面的窗口没收到，资源管理器可能还是旧设置，经它打开的 Antigravity 读不到这次写的。
+   * Windows 上撤以前那份环境变量报错，再读一遍值其实已经撤掉（antigravity-windows-environment.ts 的 unannounced）：值算撤了，
+   * 可那声通知被时限掐断，后面的窗口没收到，资源管理器可能还带着旧的，经它打开的 Antigravity 还用那份（它盖过设置文件）。
    * 另起一次只通知、不改值的，时限放宽到两分钟，不挡客户点的这一步往下走；打开桌面端之前等它（openDesktopOnWindows）。
    * 补发完再记一次改写时刻：在它之前从开始菜单打开的那一份拿的还是旧的，点「打开」时请客户先关掉。
    * 前一次还没发完又来一次：排在它后面再发一遍（这次改的值，前一次可能没赶上）。补发也没发完只记日志。
    */
   function announceWindowsSettingsAgain(error: unknown): void {
-    log('warn', 'antigravity.settings.unannounced', 'Antigravity 的设置已写好，系统通知没发完，在后台补发', { error })
+    log('warn', 'antigravity.settings.unannounced', '以前写的 Antigravity 设置已撤掉，系统通知没发完，在后台补发', { error })
     const round: Promise<void> = announceWindowsSettingsAfter(windowsAnnouncement).finally(() => {
       noteWindowsSettingsWritten()
       if (windowsAnnouncement === round) windowsAnnouncement = null
@@ -1000,19 +1085,19 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   async function openDesktopOnWindows(resolveKey: AntigravityKeyResolver): Promise<AntigravityDesktopLaunchResult> {
     const executable = windowsDesktopExecutable()
     if (!executable) throw new Error(desktopNotInstalledMessage)
-    // 先写设置再看开没开着：写完系统通知资源管理器换上新环境，客户之后从开始菜单、桌面打开的也带着新设置。
+    // 先写设置再看开没开着：写进设置文件，客户之后从开始菜单、桌面打开的也读到新设置。
     // 官方账号时反过来，先撤掉星芒写的那份（多半上次切换时已经撤了，这次答 unchanged），撤了同样请开着的那一份先关掉。
     const official = officialSelected()
     let environment: AntigravityGatewayEnvironment | null = null
     let outcome: AntigravityEnvironmentWriteOutcome | AntigravityEnvironmentClearOutcome
     if (official) {
-      outcome = await clearManagedEnvironment()
+      outcome = await clearManagedSettings()
     } else {
-      const configured = await configureNow(resolveKey, writeOptionsFor('desktop'))
+      const configured = await configureNow(resolveKey)
       environment = configured.environment
       outcome = configured.outcome
     }
-    // 这次或之前写的那声通知没发完、正在补发：等它发完再打开。打开的这一份设置是直接交给它的，不靠这声通知；等它是为了
+    // 撤以前那份环境变量的那声通知没发完、正在补发：等它发完再打开。打开的这一份设置是直接交给它的，不靠这声通知；等它是为了
     // 补发完记下的改写时刻落在这次打开之前，不然下次点「打开」会把这一份当成旧的、请客户先关掉（补发自己有时限，发不完也往下走）。
     if (windowsAnnouncement) await windowsAnnouncement
     const processes = await windowsDesktopProcesses(executable)
@@ -1029,8 +1114,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // yoyo 12-04「反重力Windows中文」：星芒直接起它（同 Mac、同打开命令行），不再交给资源管理器，因为资源管理器
     // 带不上换中文要的调试口参数。资源管理器那样打开原本还多一层保险：万一星芒没认出自己是以管理员身份运行的，
     // Antigravity 也不跟着带上管理员权限。这层没了，跟打开命令行那条一样只靠 assertSameUser（认出是管理员身份的不让开）。
-    // 设置放在环境里直接交给它（密钥不进命令行参数），不靠资源管理器那份环境有没有收到刚才的通知；官方账号时把
-    // 星芒自己启动时继承来的旧设置剔掉。
+    // 设置文件它自己会读；同一份设置另外放在环境里直接交给它（密钥不进命令行参数），盖过星芒自己启动时从资源管理器
+    // 继承来的旧环境变量；官方账号时把那份旧的剔掉。
     // 已经开着时不带口：第二个自己退出、把原来的叫到前面，口开不起来。原来那个要是星芒这次运行里带口起的，
     // 送脚本的连接还挂着，照旧是中文；客户自己开的那个照旧英文，关掉再从星芒打开才换。
     const chinese = running === true ? null : await prepareDesktopChinese()
@@ -1109,11 +1194,11 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     const bundle = macDesktopBundle()
     if (!bundle) throw new Error(desktopNotInstalledMessage)
     const executable = await verifyMacDesktop(bundle)
-    // 官方账号时不写设置，先撤掉星芒写的那份（终端读的那两个文件），起它时也不带设置。
+    // 官方账号时不写设置，先撤掉星芒写的那份，起它时也不带设置。
     const official = officialSelected()
     let environment: AntigravityGatewayEnvironment | null = null
-    if (official) await clearManagedEnvironment()
-    else environment = (await configureNow(resolveKey, writeOptionsFor('desktop'))).environment
+    if (official) await clearManagedSettings()
+    else environment = (await configureNow(resolveKey)).environment
     const fingerprint = environment ? antigravityEnvironmentFingerprint(environment) : officialFingerprint
     const running = await macDesktopProcesses(bundle)
     if (running?.length) {
@@ -1128,8 +1213,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       log('info', 'antigravity.desktop.focused', 'Antigravity 已经开着，叫到了前面')
       return { opened: true }
     }
-    // 直接起主程序，设置放在环境里交给它（密钥不进命令行参数）。从程序坞、访达打开的读不到这份设置，
-    // 只有星芒打开的这一种带得上，所以上面认得出自己起的那一个。换中文也只有这一种带得上调试口。
+    // 直接起主程序，设置文件它自己会读，同一份另外放在环境里交给它（密钥不进命令行参数）。从程序坞、访达打开的
+    // 也读设置文件，可带不上调试口，所以上面认得出自己起的那一个。
     const chinese = await prepareDesktopChinese()
     const pid = await launchProcess({
       executable,
@@ -1175,15 +1260,14 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
         log('warn', 'antigravity.cli.signature-refused', 'Antigravity 命令行的签名没核过，不打开', { error: errorText(error) })
         throw new Error(cliNotOfficialMessage, { cause: error })
       }
-      // 星芒自己的环境是它启动那一刻从资源管理器继承的，刚写下（或刚换过）的用户环境变量这次运行看不到，
-      // 所以这次的设置直接交给终端，同名的旧值整组换掉（antigravity-windows-environment.ts 开头）。
-      // 官方账号时撤掉星芒写的那份，继承来的旧值也不交给终端。
+      // agy 自己读设置文件；星芒自己的环境是它启动那一刻从资源管理器继承的，可能还带着以前写的那四个变量（它们盖过
+      // 设置文件），所以这次的设置也直接交给终端，同名的旧值整组换掉。官方账号时撤掉星芒写的那份，继承来的旧值也不交给终端。
       let terminalEnv: NodeJS.ProcessEnv
       if (officialSelected()) {
-        await clearManagedEnvironment()
+        await clearManagedSettings()
         terminalEnv = withoutManagedAntigravityEnvironment(deps.terminalEnvironment(env))
       } else {
-        const { environment } = await configureNow(resolveKey, writeOptionsFor('cli'))
+        const { environment } = await configureNow(resolveKey)
         terminalEnv = withAntigravityEnvironment(deps.terminalEnvironment(env), environment)
       }
       await (deps.launchWindowsTerminal ?? launchCliPowerShell)({
@@ -1206,11 +1290,12 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       log('warn', 'antigravity.cli.signature-refused', 'Antigravity 命令行的签名没核过，不打开', { error: errorText(error) })
       throw new Error(cliNotOfficialMessage, { cause: error })
     }
-    // 「终端」先起客户的登录 shell，读启动文件里星芒加的那一段，设置就在环境里了；启动脚本里不另写密钥。
-    // 官方账号时撤掉那两个设置文件，启动文件那一段读不到文件就什么都不设。
+    // agy 自己读设置文件，「终端」的启动脚本里不另写密钥。官方账号时撤掉星芒写的那份，agy 回到谷歌登录。
+    // 启动文件那一段只管让客户自己开的终端能直接敲 agy。
+    await ensureCliOnPath()
     const official = officialSelected()
-    if (official) await clearManagedEnvironment()
-    else await configureNow(resolveKey, writeOptionsFor('cli'))
+    if (official) await clearManagedSettings()
+    else await configureNow(resolveKey)
     const terminalEnv = official ? withoutManagedAntigravityEnvironment(deps.terminalEnvironment(env)) : deps.terminalEnvironment(env)
     await (deps.launchMacosTerminal ?? launchMacosTerminal)({ executable: target.executablePath, argv: [], workspace, env: terminalEnv })
     log('info', 'antigravity.cli.opened', '已打开 Antigravity 命令行')

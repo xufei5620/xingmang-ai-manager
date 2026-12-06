@@ -9,7 +9,8 @@ import { staleAccountMessage, type QueuedAccountWork } from './account-work-gate
 import type { AntigravityDesktopChineseOptions, AntigravityDesktopChineseWatch } from './antigravity-desktop-cdp'
 import { resolveBundledAntigravityChinesePackPath } from './antigravity-desktop-chinese'
 import type { AntigravityEnvironmentValues, AntigravityGatewayEnvironment } from './antigravity-gateway'
-import { readMacosAntigravityEnvironment, writeMacosAntigravityEnvironment } from './antigravity-macos-environment'
+import { readAntigravityConfigFile, writeAntigravityConfigFile } from './antigravity-config-file'
+import { ensureMacosAntigravityShellProfile, readMacosAntigravityEnvironment } from './antigravity-macos-environment'
 import {
   antigravityCliLaunchQueueKey,
   antigravityDesktopLaunchQueueKey,
@@ -28,7 +29,6 @@ import {
   planAntigravityFollow,
   withAntigravityEnvironment,
   withoutManagedAntigravityEnvironment,
-  writeOptionsFor,
   type AntigravityDetachedLaunchPlan,
   type AntigravityProgress,
   type AntigravityServiceDependencies,
@@ -88,7 +88,12 @@ interface Harness {
   service: ReturnType<typeof createAntigravityService>
   queueKeys: string[]
   settingsWrites: number
+  /** What went into Antigravity's own config file. */
   writes: AntigravityGatewayEnvironment[]
+  /** What an older version left that was taken away (Windows user environment, Mac gateway.sh). */
+  legacyClears: AntigravityEnvironmentValues[]
+  /** Times the Mac startup file block was asked for. */
+  profiles: number
   commands: Array<{ spec: CommandSpec, options: RunCommandOptions }>
   launches: AntigravityDetachedLaunchPlan[]
   windowsTerminals: WindowsCliLaunchRequest[]
@@ -105,7 +110,10 @@ interface HarnessOptions {
   executionMode?: 'same-user' | 'trusted-only'
   files?: string[]
   directories?: string[]
+  /** What Antigravity's own config file holds. */
   stored?: AntigravityEnvironmentValues
+  /** What an older version left in the Windows user environment or the Mac gateway.sh. */
+  legacy?: AntigravityEnvironmentValues
   readFails?: boolean
   writeOutcome?: 'written' | 'unchanged'
   // 字符串是早就开着的那一份（启动时间是 1970 年）；要定启动时间的用 windowsProcess()。
@@ -124,9 +132,16 @@ function harness(options: HarnessOptions = {}): Harness {
   const files = new Set(options.files ?? [])
   const directories = new Set(options.directories ?? [])
   const state: Omit<Harness, 'service' | 'deps' | 'setMacProcesses'> = {
-    queueKeys: [], settingsWrites: 0, writes: [], commands: [], launches: [], windowsTerminals: [], macTerminals: [], logs: [], verifiedCli: [],
+    queueKeys: [], settingsWrites: 0, writes: [], legacyClears: [], profiles: 0, commands: [], launches: [], windowsTerminals: [], macTerminals: [], logs: [], verifiedCli: [],
   }
   let macProcesses = options.macProcesses ?? ''
+  let legacy: AntigravityEnvironmentValues = options.legacy ?? {}
+  function clearLegacy(): 'removed' | 'unchanged' {
+    if (!Object.keys(legacy).length) return 'unchanged'
+    state.legacyClears.push(legacy)
+    legacy = {}
+    return 'removed'
+  }
   const deps: AntigravityServiceDependencies = {
     platform,
     architecture: options.architecture ?? 'arm64',
@@ -148,21 +163,24 @@ function harness(options: HarnessOptions = {}): Harness {
     isPlainFile: (filePath) => files.has(filePath),
     isPlainDirectory: (directoryPath) => directories.has(directoryPath),
     assertWorkspace: () => undefined,
-    readWindowsEnvironment: async () => {
-      if (options.readFails) throw new Error('PowerShell 没跑起来')
+    readSettingsFile: async () => {
+      if (options.readFails) throw new Error('无法读取 Antigravity 的设置')
       return options.stored ?? {}
     },
-    readMacosEnvironment: async () => {
-      if (options.readFails) throw new Error('读不出来')
-      return options.stored ?? {}
-    },
-    writeWindowsEnvironment: async (environment) => {
+    writeSettingsFile: async (environment) => {
       state.writes.push(environment)
       return options.writeOutcome ?? 'written'
     },
-    writeMacosEnvironment: async (environment) => {
-      state.writes.push(environment)
-      return { outcome: options.writeOutcome ?? 'written', profile: 'present' }
+    clearSettingsFile: async (_fileOptions, isManaged) => isManaged(options.stored ?? {}) ? 'removed' : 'unchanged',
+    hasWindowsEnvironment: async () => Boolean(legacy.AGY_LLM_GATEWAY_URL),
+    readWindowsEnvironment: async () => legacy,
+    readMacosEnvironment: async () => legacy,
+    clearWindowsEnvironment: async () => clearLegacy(),
+    clearMacosEnvironment: async () => clearLegacy(),
+    announceWindowsEnvironment: async () => undefined,
+    ensureMacosShellProfile: async () => {
+      state.profiles += 1
+      return 'present'
     },
     installCli: vi.fn(async (install) => {
       install.onProgress?.({ transferred: 5, total: 10, percent: 50 })
@@ -346,10 +364,10 @@ describe('antigravity-service pure helpers', () => {
 
 describe('createAntigravityService inspect', () => {
   it('reports an unsupported computer without touching anything', async () => {
-    const readWindowsEnvironment = vi.fn()
-    const { service } = harness({ platform: 'linux', architecture: 'x64', overrides: { readWindowsEnvironment, readMacosEnvironment: readWindowsEnvironment } })
+    const read = vi.fn()
+    const { service } = harness({ platform: 'linux', architecture: 'x64', overrides: { readSettingsFile: read, readWindowsEnvironment: read, readMacosEnvironment: read, hasWindowsEnvironment: read } })
     await expect(service.inspect()).resolves.toEqual({ supported: false, cliInstalled: false, desktopInstalled: false, configured: false })
-    expect(readWindowsEnvironment).not.toHaveBeenCalled()
+    expect(read).not.toHaveBeenCalled()
   })
 
   it('finds both Windows installs and current settings', async () => {
@@ -416,34 +434,26 @@ describe('createAntigravityService install', () => {
     expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.failed')
   })
 
-  it('counts settings the script wrote before it was stopped as written, and announces them again in the background', async () => {
-    // 12-04 yoyo 真机：装好以后通知窗口拖过时限，弹了一整屏命令，卡片上却已是「当前账号」。
-    const stopped = new Error('无法确认 Antigravity 的连接设置是否已写入，请重试', { cause: new Error('Command failed: powershell.exe') })
+  it('writes the settings file without starting PowerShell or telling the system anything', async () => {
+    // 12-04 yoyo 真机：写用户环境变量时通知窗口拖过时限，装好以后弹了一整屏命令。设置文件这一步没有这一声。
     const announceWindowsEnvironment = vi.fn(async () => undefined)
-    const h = harness({
-      files: [windowsDesktop],
-      stored: writtenEnvironment,
-      overrides: {
-        announceWindowsEnvironment,
-        writeWindowsEnvironment: async (environment, options) => {
-          options?.unannounced?.(stopped)
-          return 'written'
-        },
-      },
-    })
+    const readWindowsEnvironment = vi.fn(async () => ({}))
+    const h = harness({ files: [windowsDesktop], stored: writtenEnvironment, overrides: { announceWindowsEnvironment, readWindowsEnvironment } })
     const result = await h.service.install('desktop', resolveKey)
     expect(result).toEqual({ status: { supported: true, cliInstalled: false, desktopInstalled: true, configured: true } })
-    await vi.waitFor(() => expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.announced'))
-    expect(announceWindowsEnvironment).toHaveBeenCalledOnce()
-    expect(h.logs).toContainEqual(expect.objectContaining({ level: 'warn', event: 'antigravity.settings.unannounced', detail: { error: stopped } }))
+    expect(h.writes).toEqual([writtenEnvironment])
+    expect(announceWindowsEnvironment).not.toHaveBeenCalled()
+    // reg.exe said an older version left nothing behind, so the PowerShell read never ran.
+    expect(readWindowsEnvironment).not.toHaveBeenCalled()
+    expect(h.commands.filter((entry) => entry.spec.executable.endsWith('powershell.exe'))).toEqual([])
   })
 
   it('logs the whole failure, cause included, when the settings were not written', async () => {
-    const cause = Object.assign(new Error('Command failed: powershell.exe'), { killed: true })
-    const failure = new Error('无法确认 Antigravity 的连接设置是否已写入，请重试', { cause })
-    const h = harness({ files: [windowsDesktop], overrides: { writeWindowsEnvironment: async () => { throw failure } } })
+    const cause = Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+    const failure = new Error('Antigravity 的设置在读取过程中发生变化', { cause })
+    const h = harness({ files: [windowsDesktop], overrides: { writeSettingsFile: async () => { throw failure } } })
     const result = await h.service.install('desktop', resolveKey)
-    expect(result.configureError).toBe('无法确认 Antigravity 的连接设置是否已写入，请重试')
+    expect(result.configureError).toBe('Antigravity 的设置在读取过程中发生变化')
     expect(h.logs).toContainEqual(expect.objectContaining({ event: 'antigravity.settings.failed', detail: { target: 'desktop', error: failure } }))
   })
 
@@ -561,7 +571,7 @@ describe('createAntigravityService openDesktop on Windows', () => {
   it('keeps asking to close a running app it already asked about, even once the settings stop changing', async () => {
     const h = harness({ files: [windowsDesktop], runningWindows: [windowsDesktop], writeOutcome: 'written' })
     await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
-    h.deps.writeWindowsEnvironment = async () => 'unchanged'
+    h.deps.writeSettingsFile = async () => 'unchanged'
     await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
     expect(h.launches).toEqual([])
   })
@@ -585,23 +595,23 @@ describe('createAntigravityService openDesktop on Windows', () => {
       if (change === 'install') await h.service.install('cli', resolveKey)
       else await h.service.openCli(windowsWorkspace, resolveKey)
       // 点「打开」时设置已经是这一份（unchanged），开着的桌面端却早于命令行那一步的改写（复查 A 第 3 轮）。
-      h.deps.writeWindowsEnvironment = async () => 'unchanged'
+      h.deps.writeSettingsFile = async () => 'unchanged'
       await expect(h.service.openDesktop(resolveKey), change).resolves.toEqual({ opened: false, closeFirst: true })
       expect(h.launches, change).toEqual([])
     }
   })
 
-  it('waits for an announcement still going out before handing the app to Explorer', async () => {
+  it('waits for an announcement still going out after taking away the old environment values before starting the app', async () => {
     let finish: () => void = () => undefined
     const announceWindowsEnvironment = vi.fn(() => new Promise<void>((resolve) => { finish = resolve }))
     const h = harness({
       files: [windowsDesktop],
+      legacy: writtenEnvironment,
       overrides: {
         announceWindowsEnvironment,
-        writeWindowsEnvironment: async (environment, options) => {
-          h.writes.push(environment)
+        clearWindowsEnvironment: async (_expected, options) => {
           options?.unannounced?.(new Error('stopped'))
-          return 'written'
+          return 'removed'
         },
       },
     })
@@ -617,11 +627,12 @@ describe('createAntigravityService openDesktop on Windows', () => {
   it('still opens once a second try at the announcement fails too, and only logs it', async () => {
     const h = harness({
       files: [windowsDesktop],
+      legacy: writtenEnvironment,
       overrides: {
         announceWindowsEnvironment: async () => { throw new Error('stopped again') },
-        writeWindowsEnvironment: async (_environment, options) => {
+        clearWindowsEnvironment: async (_expected, options) => {
           options?.unannounced?.(new Error('stopped'))
-          return 'written'
+          return 'removed'
         },
       },
     })
@@ -634,21 +645,22 @@ describe('createAntigravityService openDesktop on Windows', () => {
     let finish: () => void = () => undefined
     const h = harness({
       files: [windowsDesktop],
-      // 写完、补发的通知还没发完时从开始菜单打开的那一份：资源管理器还没换上新设置。
+      legacy: writtenEnvironment,
+      // 撤掉旧环境变量、补发的通知还没发完时从开始菜单打开的那一份：资源管理器还给着旧的，它盖过设置文件。
       runningWindows: [windowsProcess(windowsDesktop, 1_500)],
       overrides: {
         now: () => now,
         announceWindowsEnvironment: () => new Promise<void>((resolve) => { finish = resolve }),
-        writeWindowsEnvironment: async (_environment, options) => {
+        clearWindowsEnvironment: async (_expected, options) => {
           options?.unannounced?.(new Error('stopped'))
-          return 'written'
+          return 'removed'
         },
       },
     })
     await h.service.configure(resolveKey)
     now = 2_000
     finish()
-    h.deps.writeWindowsEnvironment = async () => 'unchanged'
+    h.deps.writeSettingsFile = async () => 'unchanged'
     await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
     expect(h.launches).toEqual([])
   })
@@ -917,7 +929,6 @@ describe('createAntigravityService opening the desktop app in Chinese on Windows
   it('opens on the official account with a port but without the relay settings', async () => {
     const h = windowsChineseHarness({ overrides: {
       accountSource: () => 'official',
-      clearWindowsEnvironment: async () => 'removed',
       env: { LOCALAPPDATA: windowsLocalAppData, PATH: 'C:\\Windows\\System32', ...writtenEnvironment },
     } })
     await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
@@ -927,78 +938,123 @@ describe('createAntigravityService opening the desktop app in Chinese on Windows
   })
 })
 
-// 复查 A 第 1 轮第 4 条：~/.zprofile 是 dotfiles 的链接时，写设置用真的那一步（只把用户目录换成临时文件夹）。
-describe.runIf(process.platform !== 'win32')('createAntigravityService with a linked ~/.zprofile on macOS', () => {
+// 真的那几步（设置文件、以前那份 gateway.sh、终端启动文件）对一个临时用户目录跑：~/.zprofile 是 dotfiles 的链接
+// （复查 A 第 1 轮第 4 条），设置照样写进 Antigravity 自己的设置文件，命令行也照样打得开。
+describe.runIf(process.platform !== 'win32')('createAntigravityService with real files in a temporary macOS home', () => {
   const homes: string[] = []
 
   afterEach(() => {
     for (const home of homes.splice(0)) fs.rmSync(home, { recursive: true, force: true })
   })
 
-  function linkedProfileHarness(extra: Partial<AntigravityServiceDependencies> = {}): { h: Harness, home: string, dotfiles: string } {
+  function realFilesHarness(extra: Partial<AntigravityServiceDependencies> = {}): { h: Harness, home: string, dotfiles: string, onFollowed: ReturnType<typeof vi.fn> } {
     // macOS puts the temp folder behind /var -> /private/var, which the reparse-point guard would refuse.
     const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-agy-service-')))
     homes.push(home)
     const dotfiles = path.join(home, 'dotfiles-zprofile')
     fs.writeFileSync(dotfiles, 'export A=1\n')
     fs.symlinkSync(dotfiles, path.join(home, '.zprofile'))
+    const onFollowed = vi.fn()
     const h = harness({
       platform: 'darwin',
       directories: [macBundle],
-      files: [macExecutable, macCli],
+      files: [macExecutable, path.posix.join(home, '.local', 'bin', 'agy')],
       overrides: {
-        writeMacosEnvironment: (environment, options) => writeMacosAntigravityEnvironment(environment, { ...options, homeDirectory: home, loginShell: '/bin/zsh', env: {} }),
-        readMacosEnvironment: (options) => readMacosAntigravityEnvironment({ ...options, homeDirectory: home }),
+        userHome: home,
+        env: { HOME: home, PATH: '/usr/bin:/bin' },
+        readSettingsFile: readAntigravityConfigFile,
+        writeSettingsFile: writeAntigravityConfigFile,
+        clearSettingsFile: undefined,
+        readMacosEnvironment: readMacosAntigravityEnvironment,
+        clearMacosEnvironment: undefined,
+        ensureMacosShellProfile: (options) => ensureMacosAntigravityShellProfile({ ...options, loginShell: '/bin/zsh', env: {} }),
+        onFollowed,
         ...extra,
       },
     })
-    return { h, home, dotfiles }
+    return { h, home, dotfiles, onFollowed }
   }
 
-  it('follows an account switch in the background without needing the startup file', async () => {
-    const { h, home, dotfiles } = linkedProfileHarness({ accountOwner: () => 'solov:7', cachedAccountKeys: async () => [managedKey.key] })
-    // 上一个账号打开桌面端时留下的那份：启动文件那一段当时就加不进。
+  function legacySettingsPath(home: string): string {
+    return path.join(home, 'Library', 'Application Support', 'XingMangAI', 'Antigravity', 'gateway.sh')
+  }
+
+  it('moves what an older version left in gateway.sh into the config file on the first look, then takes it away', async () => {
+    const { h, home, onFollowed } = realFilesHarness()
+    fs.mkdirSync(path.dirname(legacySettingsPath(home)), { recursive: true })
+    const previousMenu = { ...writtenEnvironment, AGY_LLM_GATEWAY_MODELS: 'gemini-3.8-flash,gemini-4-argon,gemini-4-carbon,gemini-4-hydrogen,gemini-4-neon,gemini-4-neon-max' }
+    fs.writeFileSync(legacySettingsPath(home), Object.entries(previousMenu).map(([name, value]) => `export ${name}='${value}'`).join('\n'), { mode: 0o600 })
+
+    await h.service.inspect()
+    await vi.waitFor(() => expect(onFollowed).toHaveBeenCalledTimes(1))
+
+    // The menu is taken in today's shape: the four official rows, Neon first (#2288).
+    await expect(readAntigravityConfigFile({ homeDirectory: home })).resolves.toEqual(writtenEnvironment)
+    expect(fs.existsSync(legacySettingsPath(home))).toBe(false)
+    await expect(h.service.inspect()).resolves.toMatchObject({ configured: true })
+    expect(h.logs.find((entry) => entry.event === 'antigravity.settings.legacy-retired')?.detail).toEqual({ moved: true, outcome: 'removed' })
+    expect(JSON.stringify(h.logs)).not.toContain(managedKey.key)
+    expect(fs.readFileSync(path.join(home, 'dotfiles-zprofile'), 'utf8')).toBe('export A=1\n')
+  })
+
+  it('follows an account switch in the background', async () => {
+    const { h, home, dotfiles } = realFilesHarness({ accountOwner: () => 'solov:7', cachedAccountKeys: async () => [managedKey.key] })
+    // 上一个账号打开桌面端时留下的那份。
     const previous = { ...writtenEnvironment, AGY_LLM_GATEWAY_API_KEY: 'sk-previous-account-0123456789' }
-    await writeMacosAntigravityEnvironment(previous, { platform: 'darwin', homeDirectory: home, loginShell: '/bin/zsh', env: {}, startupFileOptional: true })
+    await writeAntigravityConfigFile(previous, { homeDirectory: home })
     h.service.bindFollowKey(resolveKey)
 
     await h.service.follow('account-changed')
 
-    await expect(readMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })).resolves.toEqual(writtenEnvironment)
+    await expect(readAntigravityConfigFile({ homeDirectory: home })).resolves.toEqual(writtenEnvironment)
     expect(h.logs.find((entry) => entry.event === 'antigravity.settings.followed')?.detail).toEqual(expect.objectContaining({ kind: 'switch-account', outcome: 'written' }))
     expect(h.logs.some((entry) => entry.event === 'antigravity.settings.follow-failed')).toBe(false)
     expect(fs.lstatSync(path.join(home, '.zprofile')).isSymbolicLink()).toBe(true)
     expect(fs.readFileSync(dotfiles, 'utf8')).toBe('export A=1\n')
   })
 
-  it('still opens the desktop app with its settings, leaving the link and its target alone', async () => {
-    const { h, home, dotfiles } = linkedProfileHarness()
+  it('opens the desktop app with its settings, leaving the link and its target alone', async () => {
+    const { h, home, dotfiles } = realFilesHarness()
     await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
 
     expect(h.launches).toHaveLength(1)
     expect(h.launches[0].env).toEqual(expect.objectContaining(writtenEnvironment))
+    await expect(readAntigravityConfigFile({ homeDirectory: home })).resolves.toEqual(writtenEnvironment)
     expect(fs.lstatSync(path.join(home, '.zprofile')).isSymbolicLink()).toBe(true)
     expect(fs.readFileSync(dotfiles, 'utf8')).toBe('export A=1\n')
-    const skipped = h.logs.find((entry) => entry.event === 'antigravity.settings.profile-skipped')
-    expect(skipped).toEqual(expect.objectContaining({ level: 'warn', detail: expect.objectContaining({ file: '~/.zprofile' }) }))
     expect(JSON.stringify(h.logs)).not.toContain(managedKey.key)
   })
 
   it('finishes a desktop install without a settings error and counts the settings as written', async () => {
-    const { h } = linkedProfileHarness()
+    const { h } = realFilesHarness()
     await expect(h.service.install('desktop', resolveKey)).resolves.toEqual({
       status: { supported: true, cliInstalled: true, desktopInstalled: true, configured: true },
     })
   })
 
-  it('still refuses to open the command line, whose Terminal reads the settings through that file', async () => {
-    const { h, dotfiles } = linkedProfileHarness()
-    await expect(h.service.openCli(macWorkspace, resolveKey)).rejects.toThrow('终端启动设置（~/.zprofile）')
-    expect(h.macTerminals).toEqual([])
+  it('opens the command line too, since agy reads its own config file, and only logs the startup file it could not write', async () => {
+    const { h, home, dotfiles } = realFilesHarness()
+    await h.service.openCli(macWorkspace, resolveKey)
+    expect(h.macTerminals).toHaveLength(1)
+    await expect(readAntigravityConfigFile({ homeDirectory: home })).resolves.toEqual(writtenEnvironment)
     expect(fs.readFileSync(dotfiles, 'utf8')).toBe('export A=1\n')
+    const skipped = h.logs.find((entry) => entry.event === 'antigravity.settings.profile-skipped')
+    expect(skipped).toEqual(expect.objectContaining({ level: 'warn', detail: expect.objectContaining({ file: '~/.zprofile' }) }))
 
-    const install = await h.service.install('cli', resolveKey)
-    expect(install.configureError).toEqual(expect.stringContaining('终端启动设置（~/.zprofile）'))
+    await expect(h.service.install('cli', resolveKey)).resolves.toEqual({
+      status: { supported: true, cliInstalled: true, desktopInstalled: true, configured: true },
+    })
+  })
+
+  it('switches back to the official account by taking only its own blocks out of the config file', async () => {
+    let source: AccountSourceTarget = 'account'
+    const { h, home } = realFilesHarness({ accountSource: () => source, saveAccountSource: async (next) => { source = next } })
+    const configPath = path.join(home, '.gemini', 'config', 'config.json')
+    fs.mkdirSync(path.dirname(configPath), { recursive: true })
+    fs.writeFileSync(configPath, JSON.stringify({ userSettings: { theme: 'dark' } }))
+    await h.service.openDesktop(resolveKey)
+    await h.service.switchSource('official', resolveKey)
+    expect(JSON.parse(fs.readFileSync(configPath, 'utf8'))).toEqual({ userSettings: { theme: 'dark' } })
   })
 })
 
@@ -1031,21 +1087,15 @@ describe('createAntigravityService openCli', () => {
     expect(h.queueKeys).toEqual([])
   })
 
-  it('leaves the key out of the Mac launcher, which reads the settings from the login shell', async () => {
+  it('leaves the key out of the Mac launcher, since agy reads its own config file, and puts agy on the PATH of new terminals', async () => {
     const h = harness({ platform: 'darwin', architecture: 'x64', files: [macCli] })
     await h.service.openCli(macWorkspace, resolveKey)
     expect(h.verifiedCli).toEqual([macCli])
     expect(h.writes).toEqual([writtenEnvironment])
+    expect(h.profiles).toBe(1)
     expect(h.macTerminals).toHaveLength(1)
     expect(h.macTerminals[0]).toEqual(expect.objectContaining({ executable: macCli, argv: [], workspace: macWorkspace }))
     expect(JSON.stringify(h.macTerminals[0].env)).not.toContain(managedKey.key)
-  })
-})
-
-describe('writeOptionsFor', () => {
-  it('lets only the desktop app go without the macOS startup file block', () => {
-    expect(writeOptionsFor('desktop')).toEqual({ startupFileOptional: true })
-    expect(writeOptionsFor('cli')).toEqual({ startupFileOptional: false })
   })
 })
 
@@ -1138,15 +1188,15 @@ describe('createAntigravityService follow', () => {
 
   function followHarness(options: FollowHarnessOptions = {}) {
     const onFollowed = vi.fn()
-    const readWindowsEnvironment = vi.fn(async () => {
-      if (options.readFails) throw new Error('PowerShell 没跑起来')
+    const readSettingsFile = vi.fn(async () => {
+      if (options.readFails) throw new Error('无法读取 Antigravity 的设置')
       return options.stored ?? {}
     })
     const h = harness({
       files: [windowsCli, windowsDesktop],
       ...options,
       overrides: {
-        readWindowsEnvironment,
+        readSettingsFile,
         accountOwner: options.owner ?? (() => 'solov:7'),
         cachedAccountKeys: options.accountKeys ?? (async () => [managedKey.key]),
         gatewayRouteSettled: () => options.routeSettled ?? true,
@@ -1156,7 +1206,7 @@ describe('createAntigravityService follow', () => {
     })
     const resolver = vi.fn(resolveKey)
     if (options.bind !== false) h.service.bindFollowKey(resolver)
-    return { ...h, onFollowed, resolver, readWindowsEnvironment }
+    return { ...h, onFollowed, resolver, readSettingsFile }
   }
 
   it('rewrites settings the previous account left with this account\'s key, then tells the window', async () => {
@@ -1203,7 +1253,7 @@ describe('createAntigravityService follow', () => {
     ]) {
       const h = followHarness({ stored: previousEnvironment, ...options })
       await h.service.follow('account-changed')
-      expect(h.readWindowsEnvironment).not.toHaveBeenCalled()
+      expect(h.readSettingsFile).not.toHaveBeenCalled()
       expect(h.writes).toEqual([])
     }
   })
@@ -1242,7 +1292,7 @@ describe('createAntigravityService follow', () => {
     const unsigned = followHarness({ stored: previousEnvironment })
     unsigned.resolver.mockRejectedValue(new Error('服务暂时不可用'))
     await expect(unsigned.service.follow('account-changed')).resolves.toBeUndefined()
-    const unwritten = followHarness({ stored: previousEnvironment, overrides: { writeWindowsEnvironment: async () => { throw new Error('写不进去') } } })
+    const unwritten = followHarness({ stored: previousEnvironment, overrides: { writeSettingsFile: async () => { throw new Error('写不进去') } } })
     await expect(unwritten.service.follow('account-changed')).resolves.toBeUndefined()
     for (const h of [unreadable, unsigned, unwritten]) {
       expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.follow-failed')
@@ -1270,14 +1320,14 @@ describe('createAntigravityService follow', () => {
     release()
     await Promise.all([first, second, third])
     // 第一轮读一次，跑着时又叫的两次合成一轮再读一次。
-    expect(h.readWindowsEnvironment).toHaveBeenCalledTimes(2)
+    expect(h.readSettingsFile).toHaveBeenCalledTimes(2)
   })
 
   it('asks to close a Windows app that was running when the settings changed behind its back, until it is closed', async () => {
     const h = followHarness({ stored: previousEnvironment, runningWindows: [windowsDesktop], writeOutcome: 'written' })
     await h.service.follow('account-changed')
     // 点「打开」时设置已经是这一份（unchanged），开着的那一份却早于它；没关掉之前再点也一样。
-    h.deps.writeWindowsEnvironment = async () => 'unchanged'
+    h.deps.writeSettingsFile = async () => 'unchanged'
     await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
     await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
     expect(h.launches).toEqual([])
@@ -1294,7 +1344,7 @@ describe('createAntigravityService follow', () => {
     const running: WindowsProcessEntry[] = [windowsProcess(windowsDesktop, clock - 60_000)]
     const h = followHarness({ stored: previousEnvironment, runningWindows: running, writeOutcome: 'written', overrides: { now: () => clock } })
     await h.service.follow('account-changed')
-    h.deps.writeWindowsEnvironment = async () => 'unchanged'
+    h.deps.writeSettingsFile = async () => 'unchanged'
     clock += 1_000
     await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
     // 客户自己关掉、从开始菜单重新打开：资源管理器给的已经是新设置，再点「打开」只把它叫到前面。
@@ -1313,14 +1363,14 @@ describe('createAntigravityService follow', () => {
       overrides: { now: () => clock },
     })
     await h.service.follow('account-changed')
-    h.deps.writeWindowsEnvironment = async () => 'unchanged'
+    h.deps.writeSettingsFile = async () => 'unchanged'
     await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
   })
 
   it('counts a running Windows app whose start time cannot be read as older than the settings', async () => {
     const h = followHarness({ stored: previousEnvironment, runningWindows: [{ path: windowsDesktop, started: '' }], writeOutcome: 'written', overrides: { now: () => 1_764_000_000_000 } })
     await h.service.follow('account-changed')
-    h.deps.writeWindowsEnvironment = async () => 'unchanged'
+    h.deps.writeSettingsFile = async () => 'unchanged'
     await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
   })
 
@@ -1329,6 +1379,118 @@ describe('createAntigravityService follow', () => {
     await h.service.follow('account-changed')
     // 开没开着到点「打开」时再看；后台跟的那一轮不再多起一次 PowerShell。
     expect(h.commands.filter((entry) => entry.spec.executable.endsWith('powershell.exe'))).toEqual([])
+  })
+})
+
+// 0.2.25、0.2.26 把设置写在 Windows 用户环境变量、Mac 的 gateway.sh 里，它们逐项盖过设置文件（12-06 实测）：
+// 升级上来以后搬进设置文件、撤掉。
+describe('createAntigravityService retiring what an older version wrote', () => {
+  const previousMenu = { ...writtenEnvironment, AGY_LLM_GATEWAY_MODELS: 'gemini-3.8-flash,gemini-4-argon,gemini-4-carbon,gemini-4-hydrogen,gemini-4-neon,gemini-4-neon-max' }
+  const ownGateway: AntigravityEnvironmentValues = { ...writtenEnvironment, AGY_LLM_GATEWAY_URL: 'https://gateway.example.com' }
+
+  it('moves the old values into the config file on the first look, takes them away, and tells the window once', async () => {
+    const onFollowed = vi.fn()
+    const hasWindowsEnvironment = vi.fn(async () => true)
+    const h = harness({ files: [windowsDesktop], legacy: previousMenu, overrides: { onFollowed, hasWindowsEnvironment } })
+    await h.service.inspect()
+    await vi.waitFor(() => expect(onFollowed).toHaveBeenCalledTimes(1))
+    // The menu is taken in today's shape: the four official rows, Neon first (#2288).
+    expect(h.writes).toEqual([writtenEnvironment])
+    expect(h.legacyClears).toEqual([previousMenu])
+    expect(h.logs.find((entry) => entry.event === 'antigravity.settings.legacy-retired')?.detail).toEqual({ moved: true, outcome: 'removed' })
+    expect(JSON.stringify(h.logs)).not.toContain(managedKey.key)
+    // Done for this run: the next look asks nothing.
+    await h.service.inspect()
+    await h.service.openDesktop(resolveKey)
+    expect(hasWindowsEnvironment).toHaveBeenCalledTimes(1)
+  })
+
+  it('does the same on a Mac, where the old values sit in gateway.sh', async () => {
+    const h = harness({ platform: 'darwin', directories: [macBundle], legacy: previousMenu })
+    await h.service.inspect()
+    await vi.waitFor(() => expect(h.legacyClears).toEqual([previousMenu]))
+    expect(h.writes).toEqual([writtenEnvironment])
+  })
+
+  it('only takes the old values away when the config file already has a gateway, or the customer chose their own Google account', async () => {
+    const existing = harness({ files: [windowsDesktop], legacy: previousMenu, stored: ownGateway })
+    await existing.service.configure(resolveKey)
+    expect(existing.legacyClears).toEqual([previousMenu])
+    expect(existing.writes).toEqual([writtenEnvironment])
+
+    const official = harness({ files: [windowsDesktop], legacy: previousMenu, stored: writtenEnvironment, overrides: { accountSource: () => 'official', saveAccountSource: async () => undefined } })
+    await official.service.switchSource('official', resolveKey)
+    expect(official.legacyClears).toEqual([previousMenu])
+    expect(official.writes).toEqual([])
+  })
+
+  it('takes the old values away before writing, so the write goes into a file nothing overrides any more', async () => {
+    const order: string[] = []
+    const h = harness({
+      files: [windowsDesktop],
+      legacy: writtenEnvironment,
+      stored: ownGateway,
+      overrides: {
+        clearWindowsEnvironment: async () => { order.push('clear'); return 'removed' },
+        writeSettingsFile: async () => { order.push('write'); return 'written' },
+      },
+    })
+    await h.service.openDesktop(resolveKey)
+    expect(order).toEqual(['clear', 'write'])
+  })
+
+  it('leaves values it did not write, and stops looking for the rest of the run', async () => {
+    const readWindowsEnvironment = vi.fn(async () => ownGateway)
+    const h = harness({ files: [windowsDesktop], legacy: ownGateway, overrides: { readWindowsEnvironment } })
+    await h.service.inspect()
+    await h.service.configure(resolveKey)
+    expect(h.legacyClears).toEqual([])
+    expect(readWindowsEnvironment).toHaveBeenCalledTimes(1)
+  })
+
+  it('reads with PowerShell after all when reg.exe cannot tell, and says so in the log', async () => {
+    const readWindowsEnvironment = vi.fn(async () => ({}))
+    const h = harness({ files: [windowsDesktop], overrides: { hasWindowsEnvironment: async () => { throw new Error('spawn reg.exe ENOENT') }, readWindowsEnvironment } })
+    await h.service.configure(resolveKey)
+    expect(readWindowsEnvironment).toHaveBeenCalledTimes(1)
+    expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.legacy-probe-failed')
+  })
+
+  it('writes the settings even when the old values cannot be taken away, tries again on the next write, and not on every look', async () => {
+    const clearWindowsEnvironment = vi.fn(async () => { throw new Error('无法确认 Antigravity 的连接设置是否已撤除，请重试') })
+    const h = harness({ files: [windowsDesktop], legacy: previousMenu, stored: ownGateway, overrides: { clearWindowsEnvironment } })
+    await h.service.inspect()
+    await vi.waitFor(() => expect(clearWindowsEnvironment).toHaveBeenCalledTimes(1))
+    await h.service.inspect()
+    expect(clearWindowsEnvironment).toHaveBeenCalledTimes(1)
+    await expect(h.service.configure(resolveKey)).resolves.toMatchObject({ configured: false })
+    expect(clearWindowsEnvironment).toHaveBeenCalledTimes(2)
+    expect(h.writes).toEqual([writtenEnvironment])
+    expect(h.logs.filter((entry) => entry.event === 'antigravity.settings.legacy-failed')).toHaveLength(2)
+  })
+
+  it('refuses to call the switch back to the Google account done while the old values are still there', async () => {
+    const h = harness({
+      files: [windowsDesktop],
+      legacy: writtenEnvironment,
+      overrides: {
+        saveAccountSource: async () => undefined,
+        clearWindowsEnvironment: async () => { throw new Error('无法确认 Antigravity 的连接设置是否已撤除，请重试') },
+      },
+    })
+    await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow('无法确认 Antigravity 的连接设置是否已撤除，请重试')
+  })
+
+  it('does not look at all from an elevated session, or with neither part installed', async () => {
+    for (const options of [{ files: [windowsDesktop], executionMode: 'trusted-only' as const }, { files: [] }]) {
+      const hasWindowsEnvironment = vi.fn(async () => true)
+      const h = harness({ ...options, legacy: writtenEnvironment, overrides: { hasWindowsEnvironment } })
+      await h.service.inspect()
+      await h.service.follow('account-changed')
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(hasWindowsEnvironment).not.toHaveBeenCalled()
+      expect(h.legacyClears).toEqual([])
+    }
   })
 })
 
@@ -1374,21 +1536,22 @@ describe('createAntigravityService on the official account', () => {
     const saved: AccountSourceTarget[] = []
     const clears: AntigravityEnvironmentValues[] = []
     const reads = { count: 0 }
-    async function read(): Promise<AntigravityEnvironmentValues> {
-      reads.count += 1
-      return stored
-    }
     const h = harness({
       ...options,
       overrides: {
         accountSource: () => source,
         saveAccountSource: async (next) => { saved.push(next); source = next },
-        readWindowsEnvironment: read,
-        readMacosEnvironment: read,
-        writeWindowsEnvironment: async (environment) => { h.writes.push(environment); stored = environment; return 'written' },
-        writeMacosEnvironment: async (environment) => { h.writes.push(environment); stored = environment; return { outcome: 'written', profile: 'present' } },
-        clearWindowsEnvironment: async (expected) => { clears.push(expected); stored = {}; return 'removed' },
-        clearMacosEnvironment: async () => { clears.push(stored); stored = {}; return 'removed' },
+        readSettingsFile: async () => {
+          reads.count += 1
+          return stored
+        },
+        writeSettingsFile: async (environment) => { h.writes.push(environment); stored = environment; return 'written' },
+        clearSettingsFile: async (_fileOptions, isManaged) => {
+          if (!isManaged(stored)) return 'unchanged'
+          clears.push(stored)
+          stored = {}
+          return 'removed'
+        },
         ...options.overrides,
       },
     })
@@ -1411,7 +1574,7 @@ describe('createAntigravityService on the official account', () => {
     expect(JSON.stringify(h.logs)).not.toContain(gatewayBaseUrl)
   })
 
-  it('takes away the macOS settings files the same way', async () => {
+  it('takes away the settings on macOS the same way', async () => {
     const h = officialHarness({ platform: 'darwin', directories: [macBundle], files: [macCli], source: 'account', stored: writtenEnvironment })
     await expect(h.service.switchSource('official', resolveKey)).resolves.toMatchObject({ status: { official: true } })
     expect(h.clears).toEqual([writtenEnvironment])
@@ -1426,7 +1589,7 @@ describe('createAntigravityService on the official account', () => {
     }
   })
 
-  it('switches to the current account by signing a key and writing it, even when the startup file cannot be written', async () => {
+  it('switches to the current account by signing a key and writing it', async () => {
     const h = officialHarness({ files: [windowsDesktop], source: 'official' })
     const result = await h.service.switchSource('account', resolveKey)
     expect(h.saved).toEqual(['account'])
@@ -1436,15 +1599,11 @@ describe('createAntigravityService on the official account', () => {
       message: '已改用当前账号。如 Antigravity 正在运行，请完全退出后重新打开以生效。',
     })
 
+    // On a Mac it is the same config file; the terminal startup file is not part of switching.
     const mac = officialHarness({ platform: 'darwin', directories: [macBundle], source: 'official' })
-    const options: Array<{ startupFileOptional?: boolean }> = []
-    mac.deps.writeMacosEnvironment = async (environment, writeOptions) => {
-      options.push({ startupFileOptional: writeOptions?.startupFileOptional })
-      mac.writes.push(environment)
-      return { outcome: 'written', profile: 'skipped' }
-    }
     await mac.service.switchSource('account', resolveKey)
-    expect(options).toEqual([{ startupFileOptional: true }])
+    expect(mac.writes).toEqual([writtenEnvironment])
+    expect(mac.profiles).toBe(0)
   })
 
   it('keeps the current-account choice when the key cannot be signed, and says why', async () => {
@@ -1530,7 +1689,7 @@ describe('createAntigravityService on the official account', () => {
     expect(own.windowsTerminals[0].env).toEqual(expect.objectContaining(ownGateway))
   })
 
-  it('opens agy on macOS after taking away the settings files its Terminal would read', async () => {
+  it('opens agy on macOS after taking away the settings it would read', async () => {
     const h = officialHarness({ platform: 'darwin', files: [macCli], stored: writtenEnvironment })
     await h.service.openCli(macWorkspace, resolveKey)
     expect(h.clears).toEqual([writtenEnvironment])
