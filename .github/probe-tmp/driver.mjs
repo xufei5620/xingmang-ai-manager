@@ -171,7 +171,17 @@ async function clickByAria(source) {
 
 // ---- 新装第一次打开的问卷：先处理弹出的对话框（信任文件夹、跳过设置？），再选「工程」继续、能跳过就跳过
 let pickedJob = false
-for (let step = 0; step < 16; step += 1) {
+async function atHome() {
+  return await page.evaluate(() => {
+    const text = document.body?.innerText ?? ''
+    const composer = [...document.querySelectorAll('[contenteditable="true"],textarea')].some((e) => e.getClientRects().length > 0)
+    const dialog = /信任此文件夹|Trust this folder|跳过设置？|Skip setup\?|选择您的工作类型|你从事什么工作/.test(text)
+    return composer && /新聊天|New chat|新对话/.test(text) && !dialog
+  }).catch(() => false)
+}
+let idleRounds = 0
+for (let step = 0; step < 30; step += 1) {
+  if (await atHome()) break
   const text = await bodyText()
   let hit = null
   if (/信任此文件夹|Trust this folder/.test(text)) hit = await clickExact('^(信任文件夹|Trust folder|Trust)$')
@@ -182,7 +192,15 @@ for (let step = 0; step < 16; step += 1) {
   }
   if (!hit) hit = await clickExact('^(跳过|Skip|稍后|Not now|以后再说)$')
   if (!hit) hit = await clickExact('^(继续|Continue|下一步|Next|开始使用|Get started|完成|Done)$')
-  if (!hit) break
+  if (!hit) {
+    // 两屏之间常有「Thinking」过场，等一等再看，不当成已经到首页
+    idleRounds += 1
+    if (idleRounds > 8) break
+    log('onboarding waiting |', text.slice(0, 200))
+    await sleep(3000)
+    continue
+  }
+  idleRounds = 0
   log('onboarding click', hit)
   await sleep(2500)
   log('onboarding now |', (await bodyText()).slice(0, 600))

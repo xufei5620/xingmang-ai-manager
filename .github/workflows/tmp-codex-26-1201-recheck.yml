@@ -19,15 +19,15 @@ jobs:
           persist-credentials: false
       - name: Download and unpack official Windows and Mac packages
         run: bash .github/probe-tmp/static-download.sh
-      - name: Locate the web UI and its Chinese chunk inside the packages
-        run: bash .github/probe-tmp/static-locate.sh 2>&1 | head -c 900000
+      - name: List the Chinese members of webview.asar and look for the old i18n switch in the web UI
+        run: bash .github/probe-tmp/static-webview.sh 2>&1 | head -c 900000
 
   windows:
     if: contains(github.event.head_commit.message, '[win]')
     strategy:
       fail-fast: false
       matrix:
-        variant: [xingmang, statsig, forcecli-userenv, forcecli-pkgctx, upgrade]
+        variant: [fastfail-nopatch]
     runs-on: windows-2025
     timeout-minutes: 70
     steps:
@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [statsig, forcecli]
+        variant: [statsig]
     runs-on: macos-15
     timeout-minutes: 45
     steps:

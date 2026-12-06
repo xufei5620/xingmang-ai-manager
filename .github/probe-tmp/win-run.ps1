@@ -3,6 +3,7 @@
 #   statsig           开关请求照常出得去、不打补丁（点过「暂不使用」的客户、Mac 走通道时就是这样）
 #   forcecli-userenv  同 statsig，另在当前用户环境变量里设 CODEX_APP_SERVER_FORCE_CLI=1，照常经激活接口打开
 #   forcecli-pkgctx   同 statsig，在包上下文里经 cmd 设好 CODEX_APP_SERVER_FORCE_CLI=1 再起 Codex（Codex++ 的做法）
+#   fastfail-nopatch  开关请求立刻失败、但不打中文补丁：看 26.1201 不靠补丁、读不到开关时还是不是中文
 #   upgrade           先照 statsig 打开、尽量切到 Codex 栏、发一句话、正常退出；再照 xingmang 打开，看停在哪一栏、上一条对话还在不在
 # 然后打开设置数云端对话重连、计时两页、发一句话。核完就删。
 param([string]$Variant = 'xingmang')
@@ -125,7 +126,7 @@ function Start-Codex([string]$Mode, [string]$Tag) {
   node "$probe\launch.cjs" $aumid "$work\ws" $Mode "$work\launch-$Tag.json" | Out-Host
   $launch = Get-Content "$work\launch-$Tag.json" | ConvertFrom-Json
   $script:inject = $null
-  if ($Mode -eq 'fastfail') {
+  if ($Mode -eq 'fastfail' -and $Variant -ne 'fastfail-nopatch') {
     $script:inject = Start-Process -FilePath node -ArgumentList "`"$probe\inject.cjs`" $($launch.port) $($launch.pid)" -PassThru -NoNewWindow -RedirectStandardOutput "$work\inject-$Tag.out" -RedirectStandardError "$work\inject-$Tag.err"
   }
   return $launch.port
@@ -162,7 +163,7 @@ if ($Variant -eq 'forcecli-pkgctx') {
   Invoke-Driver 'upgrade-second' $port 'check' 'second'
   Show-Sessions 'after second launch'
 } else {
-  $mode = if ($Variant -eq 'xingmang') { 'fastfail' } else { 'plain' }
+  $mode = if ($Variant -eq 'xingmang' -or $Variant -eq 'fastfail-nopatch') { 'fastfail' } else { 'plain' }
   $port = Start-Codex $mode 'one'
   Invoke-Driver $Variant $port 'full' 'one'
   Show-Sessions 'after run'
