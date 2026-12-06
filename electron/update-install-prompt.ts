@@ -30,7 +30,8 @@
  *   不做：闲时装要窗口都缩着、遥控关着，遥控可能一开一整天，记成问过了或者把框收掉，这一版这次运行
  *   就再也没人管了；人不在时先不问，等人回来、几秒没动再跳框，框弹出来以后也不收。这时框里那句换成
  *   退出或下次打开时装（YK-2）。装之前跟退出时装一样，先现读一次服务状态文件（最多等几秒）：
- *   下载之后才被撤回的版本在这里收回，不装；读的这几秒里手机上来了消息的，也先不装。
+ *   下载之后才被撤回的版本在这里收回，不装；读的这几秒里人回来了、窗口开了、开始装工具或干活、手机上
+ *   来了消息的，也先不装。
  *
  * 不含任何 Electron 依赖：框、窗口、空闲时长、装都由宿主接进来。
  */
@@ -275,7 +276,8 @@ export function createUpdateInstallPrompter(options: UpdateInstallPrompterOption
     })
   }
 
-  function idleVersion(snapshot: UpdateSnapshot): string | null {
+  function idleVersion(snapshot: UpdateSnapshot | null, rechecking = false): string | null {
+    if (!snapshot) return null
     const version = installableVersion(snapshot)
     return decideIdleInstall({
       platform: options.platform,
@@ -292,7 +294,7 @@ export function createUpdateInstallPrompter(options: UpdateInstallPrompterOption
       remoteControlBusy: remoteBusy(),
       videoWorking: read(options.videoWorking, true),
       rendererBusy: read(options.rendererBusy, true),
-      attempted: !version || version === idleTried || read(() => options.attempted(version), true),
+      attempted: !version || (!rechecking && version === idleTried) || read(() => options.attempted(version), true),
       promptOpen: open !== null,
       notBefore,
       now: now(),
@@ -479,8 +481,9 @@ export function createUpdateInstallPrompter(options: UpdateInstallPrompterOption
     void refreshServiceStatus()
       .then(() => {
         if (disposed) return
+        const latestSnapshot = read<UpdateSnapshot | null>(options.getState, null)
         // 下载之后才被撤回的版本在这一步收回（同退出时装）。这一版没试过，下一版下好以后照样能闲时装。
-        if (installableVersion(read<UpdateSnapshot | null>(options.getState, null)) !== version) {
+        if (installableVersion(latestSnapshot) !== version) {
           idleTried = null
           log('info', 'install.idle.withdrawn', `${version} 刚被撤回或换了一版，这次不闲时装`)
           schedule()
@@ -490,6 +493,13 @@ export function createUpdateInstallPrompter(options: UpdateInstallPrompterOption
         if (idleInstallHeldByRemote() || remoteBusy()) {
           idleTried = null
           log('info', 'install.idle.remote-busy', `手机遥控刚来了消息，${version} 等它安静下来再闲时装`)
+          schedule()
+          return
+        }
+        // 读状态文件的这几秒里人回来了、点开了窗口，或者开始装工具、开加速、干活了：当面关掉重开还会在新进程里自隐藏，等下次真闲着再装。
+        if (idleVersion(latestSnapshot, true) !== version) {
+          idleTried = null
+          log('info', 'install.idle.skipped', `读服务状态文件的这几秒里电脑或星芒不再闲着，${version} 先不闲时装`)
           schedule()
           return
         }
