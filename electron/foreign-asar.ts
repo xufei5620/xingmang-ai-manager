@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 
 /**
- * 别家 Electron 应用（Claude Desktop）的 app.asar 本身，要当一个普通文件按字节读。
+ * 别家 Electron 应用（Claude Desktop、Codex 桌面端）的 app.asar、webview.asar 本身，要当一个普通文件按字节读。
  *
  * 主进程的 node:fs 被 Electron 的 asar 层改过：路径落在 `.asar` 上一律当成压缩包的根目录回答，
  * stat 回「文件夹、大小 0」，open 直接报 EISDIR。0.2.25 正式包里 Windows 放 Claude Code（#1932）、
@@ -21,4 +21,12 @@ export function openForeignAsar(asarPath: string): Promise<fs.promises.FileHandl
 /** 那份 app.asar 真实的大小和修改时间：读出来的清单按它缓存，Claude 升级换了文件才重读。 */
 export function statForeignAsar(asarPath: string): Promise<fs.Stats> {
   return unpatchedFileSystem().promises.stat(asarPath)
+}
+
+/**
+ * 同步读压缩包目录头的地方用的那份 fs：Codex 桌面端中文资源检测（codex-desktop-locale.ts）在检测流程里同步读
+ * app.asar、webview.asar 的目录头。要读压缩包里面的某个文件照旧用 node:fs，那正是 asar 层该管的事。
+ */
+export function foreignAsarFileSystem(): typeof fs {
+  return unpatchedFileSystem()
 }
