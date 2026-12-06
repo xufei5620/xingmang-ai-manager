@@ -61,6 +61,14 @@ localeOverride = "zh-CN"
 - 试过不管用的：`config.toml` 加 `forced_login_method = "api"` 照样卡；Codex 主进程里那条连接的地址写死（`wss://codex-cloud-backend.chatgpt.com/`），没有能关它的配置或环境变量。
 - Mac 不变：Mac 上没有这个补丁，照旧代取。Mac 上同样会卡（推测，没测）。
 
+### 26.1201 复测（2026-12-06，GitHub 干净 Windows / Mac 机器真装官方 26.1201.5006.0 / 26.1201.41126）
+
+- **网页界面挪出了 `app.asar`**：放在旁边单独的 `webview.asar`（Codex 主进程看 `app.asar` 同一文件夹下有这个文件，就只从 `webview.asar/webview` 读界面）。中文词条是 `webview/assets/locales/zh-CN.keys.<哈希>.<哈希>.json.codex-gzip`，目录头约 3.9 MB、一万四千多个文件。`app.asar` 里只剩主进程和 `native-menu-locales`。`codex-desktop-locale.ts` 已改成两处都认，不然新版上一直报没有中文资源、默认补丁不打。
+- **开关还在**：网页界面里照旧是 `72216192` 的 `enable_i18n`（缺省 false）。读不到开关、又不打补丁时是英文（实测）；读得到开关时不打补丁也是中文；打补丁 6 秒内中文。
+- **设置页卡住 OpenAI 修了**：不打补丁、开关读得到时「配置」「个性化」都 3 秒左右打开（Windows、Mac 都测了）。那条云端对话连接还是会因为没登 ChatGPT 连不上，但改成越等越久地重试（三分钟里四五次），不再每秒上百次。
+- **`CODEX_APP_SERVER_FORCE_CLI=1`**（Codex++ 用的那个）：经当前用户环境变量或在包里起进程都能生效，让那条云端对话连接改成本机多起一个 `codex.exe app-server`，不再报要登 ChatGPT。新版既然不卡，没必要用它，还多占一个进程。
+- **「ChatGPT 工作」栏**：新装第一次打开有一份「你从事什么工作」问卷，选「工程」进 Codex 栏，点「跳过」进「ChatGPT 工作」栏；`config.toml` 里写着 `conversationDetailMode = "STEPS_COMMANDS"` 也一样。星芒的「开关请求立刻失败」不会把已经在 Codex 栏的人挪去工作栏（先正常打开、聊一句、退出，再按 0.2.27 默认那样打开：还在 Codex 栏，上一条对话还在）。
+
 本机原生菜单链路不同：`.vite\build\main-C8LNyWut.js` 读取 `localeOverride` 后调用原生 Intl；`.vite\build\window-all-closed-BKkx4ypf.js` 从 `native-menu-locales/<locale>.json` 加载菜单，相关实现没有上述前端 gate，并监听偏好变化。因此这个版本的原生菜单可能仅靠偏好即可中文，仍需目标平台视觉验收。
 
 ## 网络范围与有效期
