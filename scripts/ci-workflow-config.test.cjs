@@ -858,6 +858,22 @@ test('setup-node never turns a dependency cache on by itself', () => {
   assert.equal(packageJson.devEngines?.packageManager, undefined, 'devEngines.packageManager would switch on setup-node\'s npm cache in every workflow')
 })
 
+test('no workflow is triggered by pull_request_target', () => {
+  // Since 2026-12-02 GitHub blocks pull_request_target by default in public
+  // repositories unless an Actions event policy allows it. The run is refused
+  // before any job starts and only shows up as startup_failure: removed-guards
+  // went that way on every pull request from 2026-12-03 without anyone
+  // noticing, because nothing waits for it.
+  const workflowDirectory = path.join(root, '.github', 'workflows')
+  const workflows = fs.readdirSync(workflowDirectory).filter((name) => /\.ya?ml$/.test(name))
+  assert.ok(workflows.length > 0)
+  for (const name of workflows) {
+    const triggers = YAML.parse(fs.readFileSync(path.join(workflowDirectory, name), 'utf8')).on
+    const events = typeof triggers === 'string' ? [triggers] : Array.isArray(triggers) ? triggers : Object.keys(triggers || {})
+    assert.equal(events.includes('pull_request_target'), false, `${name} is triggered by pull_request_target`)
+  }
+})
+
 // G21: CodeQL code scanning, report-only for now (codeql.yml header).
 const codeqlWorkflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'codeql.yml'), 'utf8'))
 const codeqlJob = codeqlWorkflow.jobs.analyze
