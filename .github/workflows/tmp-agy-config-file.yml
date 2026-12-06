@@ -1,0 +1,29 @@
+# 临时：核 Antigravity 命令行和桌面端读不读 ~/.gemini/config/config.json 的网关设置（本机假接口，不碰中转），核完就删。
+name: tmp-agy-config-file
+
+on:
+  push:
+    branches: [claude/project-thread-xpragw]
+    paths:
+      - '.probe/**'
+      - '.github/workflows/tmp-agy-config-file.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+        target: [cli, desktop]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Probe
+        run: node .probe/agy-config-file.cjs ${{ matrix.target }}
