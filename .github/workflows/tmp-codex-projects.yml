@@ -12,33 +12,35 @@ permissions:
 jobs:
   inspect:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Official feed
+      - name: Asar tool
         run: |
-          curl -fsSL -m 60 https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json -o feed.json
-          cat feed.json; echo
-      - name: Download and unpack direct msix
+          mkdir -p "$RUNNER_TEMP/asar-tool" && cd "$RUNNER_TEMP/asar-tool" && npm init -y >/dev/null && npm install --no-save --no-audit --no-fund @electron/asar@3.4.1 >/dev/null
+      - name: Download packages
         run: |
-          curl -fsSL -m 600 -o x64.msix https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix
-          ls -l x64.msix; sha256sum x64.msix
-          mkdir msix && cd msix && unzip -q ../x64.msix
-          grep -o '<Identity[^>]*>' AppxManifest.xml
-          find . -name 'app.asar' -o -name '*.asar' | head
-      - name: Extract asar
+          curl -fsSL -m 600 -o new.msix https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix
+          curl -fsSL -m 60 https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com/chatgpt/latest.json | head -c 2000; echo
+          for v in 26.1123.13983.0 26.1123.12889.0 26.1120.6357.0 26.1120.50957.0; do
+            if curl -fsSL -m 600 -o old.msix "https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com/chatgpt/windows-x64/$v/ChatGPT-x64.msix"; then echo "old=$v"; break; fi
+          done
+          ls -l *.msix
+      - name: Unpack
         run: |
-          ASAR=$(find msix -name app.asar | head -1)
-          mkdir -p "$RUNNER_TEMP/asar-tool" && (cd "$RUNNER_TEMP/asar-tool" && npm init -y >/dev/null && npm install --no-save --no-audit --no-fund @electron/asar@3.4.1 >/dev/null)
-          node .github/tmp-codex-projects/extract.cjs "$ASAR" app "$RUNNER_TEMP/asar-tool"
-          cat app/package.json | head -c 600; echo
-          find app -maxdepth 3 -type f -name '*.js' | head -40
-          du -sh app
-      - name: Account-scoped renderer state
+          for n in new old; do
+            [ -f $n.msix ] || continue
+            mkdir $n && (cd $n && unzip -q ../$n.msix 'AppxManifest.xml' 'app/resources/app.asar')
+            grep -o '<Identity[^>]*>' $n/AppxManifest.xml
+            node .github/tmp-codex-projects/extract.cjs $n/app/resources/app.asar $n-app "$RUNNER_TEMP/asar-tool"
+            grep '"version"' $n-app/package.json
+            ls -l $n-app/.vite/build | head -60
+          done
+      - name: Dump
         run: |
-          node .github/tmp-codex-projects/inspect.cjs app 'electron-account-renderer-state-v1,selectRendererOwner,signed-out' 3000 6000 8
-      - name: Project keys
-        run: |
-          node .github/tmp-codex-projects/inspect.cjs app 'local-projects,electron-saved-workspace-roots' 800 1200 6
+          for n in new old; do
+            [ -d $n-app ] || continue
+            bash .github/tmp-codex-projects/dump.sh $n $n-app
+          done
