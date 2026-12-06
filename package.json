@@ -1,6 +1,6 @@
 {
   "name": "xingmang-ai-manager",
-  "version": "0.2.25",
+  "version": "0.2.27",
   "private": true,
   "workspaces": [
     "tooling/legacy-renderer"
