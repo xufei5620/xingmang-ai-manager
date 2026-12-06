@@ -6290,6 +6290,38 @@ test('logging in connects an installed never-configured client once after the ac
   } finally { await page.close() }
 })
 
+// 登录那一轮密钥写完、首页先重画，认出 WorkBuddy 的那一次先开始连；登录那一轮随后读到的检测结果里它还是从没配置过，
+// 以前会再连一遍，被主进程拦下，运行日志里多一行「连接失败」。同一份安装只试一次。
+test('logging in with a detected never-configured WorkBuddy connects it once, not again from the login round', async () => {
+  const page = await open('guest=1&externalInstalled=1&externalPristine=workbuddy')
+  try {
+    // 认出来的那一次卡在列型号上：登录那一轮读检测结果时，WorkBuddy 还没写好。
+    await page.evaluate(() => window.v2Test.holdConfiguredModels('codex'))
+    await page.getByTestId('welcome-login').click()
+    await page.getByTestId('login-account').fill('fixture-user')
+    await page.getByTestId('login-password').fill('fixture-password')
+    await page.getByTestId('auth-agree').check()
+    await page.getByTestId('login-submit').click()
+    await page.getByTestId('guide-pause').click()
+    // 密钥那一轮记过日志以后：认出来的那一次在列型号，登录那一轮读过一次检测结果。
+    await page.waitForFunction(() => {
+      const calls = window.v2Test.calls
+      const keysWritten = calls.findIndex((entry) => entry.method === 'reportRendererError' && entry.args[0]?.context === 'account-bootstrap')
+      const after = keysWritten < 0 ? [] : calls.slice(keysWritten + 1)
+      return after.some((entry) => entry.method === 'listConfiguredModels' && entry.args[0] === 'codex')
+        && after.some((entry) => entry.method === 'scanExternalClients' && entry.args[1] === undefined)
+    })
+    await page.evaluate(() => window.v2Test.releaseConfiguredModels('codex'))
+    await waitForToast(page, '已连好 WorkBuddy，在它的模型列表里选「fixture-model」')
+    await expect(page.getByTestId('tool-workbuddy-source')).toHaveText('当前账号')
+    const saves = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureExternalTool').map((entry) => entry.args))
+    assert.deepEqual(saves, [['workbuddy', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture-model', automatic: true }]])
+    const lines = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'reportRendererError' && entry.args[0]?.context === 'external-client-auto-connect').map((entry) => entry.args[0].message))
+    assert.deepEqual(lines, ['WorkBuddy 自动连接（认出来后）：已写好'])
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('Key bootstrap progress locks the guide until the account operation settles', async () => {
   const page = await open('guest=1&bootstrapPending=1')
   try {
