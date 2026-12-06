@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { gitLinuxInstallCommand } from '../../../electron/git-runtime';
 import { accountTabs, feedbackTabs, macDesktopTutorialTopic, macRuntimeTutorialTopic, settingsGroups, settingsItemLabel, settingsItems, updateFailureLabels, updateLabels, updatesTutorialTopic } from './business';
 import { videoStudioAspectNames, videoStudioClipSoundNames, videoStudioTransitionNames } from '../features/video-studio/project';
-import { linuxUpdateDiskCleanupSteps, macKeychainTutorialTitle, tutorialTopics, tutorialTopicsFor, updateDiskCleanupDetail, updateDiskCleanupSteps, updateDiskCleanupStepsFor, updateDiskCleanupTitle, type TutorialStep, type TutorialTopic } from './tutorials';
+import { linuxUpdateDiskCleanupSteps, macKeychainTutorialTitle, tutorialTopics, tutorialTopicsFor, updateDiskCleanupDetail, updateDiskCleanupDetailFor, updateDiskCleanupSteps, updateDiskCleanupStepsFor, updateDiskCleanupTitle, type TutorialStep, type TutorialTopic } from './tutorials';
 import { pageRegistry } from './pages';
 
 function step(topicId: string, action: string): TutorialStep {
@@ -298,6 +298,18 @@ describe('linux tutorials', () => {
     expect(text).toContain('「回退到更新前的 v…」');
     expect(updates?.steps.length).toBe(tutorialTopics.find((topic) => topic.id === updatesTutorialTopic)?.steps.length);
     expect(updateDiskCleanupStepsFor('linux')).toBe(linuxUpdateDiskCleanupSteps);
+  });
+
+  it('gives the version card the Linux cleanup steps on Linux and the old text on Windows and macOS', () => {
+    expect(updateDiskCleanupDetailFor('win')).toBe(updateDiskCleanupDetail);
+    expect(updateDiskCleanupDetailFor('mac')).toBe(updateDiskCleanupDetail);
+    const detail = updateDiskCleanupDetailFor('linux');
+    expect(detail.startsWith(linuxUpdateDiskCleanupSteps)).toBe(true);
+    expect(detail.slice(linuxUpdateDiskCleanupSteps.length)).toBe(updateDiskCleanupDetail.slice(updateDiskCleanupSteps.length));
+    expect(detail).not.toMatch(/Windows|Mac|废纸篓|储存空间|设置 → 系统/);
+    const updates = linux.find((topic) => topic.id === updatesTutorialTopic);
+    const entry = updates?.steps.flatMap((item) => item.extra ?? []).find((item) => item.title === updateDiskCleanupTitle);
+    expect(entry?.detail).toBe(detail);
   });
 
   it('gives the Git command instead of the Windows button in the command-line chapter', () => {

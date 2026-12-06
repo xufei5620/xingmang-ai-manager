@@ -69,7 +69,7 @@ import { readLocalPreference, writeLocalPreference } from './features/app/prefer
 import { currentWindowOs, windowOsFor } from './features/app/window-os'
 import { rememberTourPending, rememberTourSeen, tourReplayPending } from './features/shell/tour-state'
 import { SupportIdentity, buildSupportBundle, type SupportFailure } from './features/app/SupportIdentity'
-import { accountOrigin, accountScope, accountSiteId, accountSupports, sessionRestoreRetrying, sessionRestoring, sessionScope, signedInSiteId, siteIdForOrigin, visibleAccountTab } from './account-context'
+import { accountOrigin, accountScope, accountSiteId, accountSupports, featureSiteId, sessionRestoreRetrying, sessionRestoring, sessionScope, siteIdForOrigin, visibleAccountTab } from './account-context'
 import { accountReadErrorAction } from './features/app/account-read-error'
 import { AccountBalanceContext, AccountBalanceSelect, useAccountBalanceSelector, useAccountBalanceStore, useUsableSubscription } from './features/app/balance-context'
 import { AccountMoneyProvider, AccountMoneyView } from './features/app/account-money'
@@ -221,6 +221,8 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   const restoreRetrying = sessionRestoreRetrying(session)
   // 两套包各认一种账号（yoyo 2026-12-04）：认哪种、能不能注册。本机存着另一种账号时主进程不恢复它，这里照平常显示欢迎页。
   const packageAccounts = packageAccountCopy(platform?.packageSite)
+  // 生成视频只有星芒账号有。没登录时按这套包认的账号算：历史站那套的引导里不给「生成图片和视频」，免得登上历史账号又说不支持。
+  const videoAvailable = featureSiteId(session, packageAccounts.accountSite) !== 'solov-api'
   const toolboxEnabled = boot === 'ready' && (session.authenticated || restoring || guide || workspaceEntered)
   const toolbox = useToolbox(native, toolboxEnabled, scope)
   const accelerationApi = useMemo(() => createAccelerationApi(native), [native])
@@ -581,7 +583,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
           networkRefreshing={networkLocation.snapshot.busy}
           banner={banner}
           notification={notification}
-          adapter={{ navigate, searchTutorial, accountTabVisible: (tab) => !session.authenticated || visibleAccountTab(tab, session), pageVisible: (id) => id === 'video' ? signedInSiteId(session) !== 'solov-api' : id !== 'acceleration' || accelerationAvailable,
+          adapter={{ navigate, searchTutorial, accountTabVisible: (tab) => !session.authenticated || visibleAccountTab(tab, session), pageVisible: (id) => id === 'video' ? videoAvailable : id !== 'acceleration' || accelerationAvailable,
             settingsItemVisible: (item: SettingsItem) => settingsItemAvailable(item, { mac: os === 'mac', autoUpdate: Boolean(update?.autoUpdateSupported), acceleration: accelerationAvailable, historyPackage: platform?.packageSite === 'api' }), refreshNetwork: () => { void networkLocation.refresh() }, openAccount: () => navigate('account'), switchAccount: () => setSwitcher(true), topUp: () => navigate('account', accountSupports(session, 'supportsBilling') ? 'recharge' : 'overview'), refreshBalance: () => { void balanceStore.refresh('manual') },
             ...(accelerationAvailable ? { redeemAccelerationCode: async (code: string) => {
               if (!session.authenticated) throw new Error('请先登录星芒账号，再领取加速时长。')
@@ -634,7 +636,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
         const target = guideLaunchTarget(providerFor(id))
         return chooseFolder || id === 'codexDesktop' ? launch(id, 'open', undefined, 'choose') : launch(id, 'open', target.workspace, target.startsFresh ? 'firstOpen' : 'choose')
       }}
-      createAvailable={signedInSiteId(session) !== 'solov-api'} onCreateLogin={() => { guideCreateAfterLogin.current = true; setAuth('login') }}
+      createAvailable={videoAvailable} onCreateLogin={() => { guideCreateAfterLogin.current = true; setAuth('login') }}
       onComplete={finishGuide} onBack={() => setGuide(false)} onHelp={() => setHelp(true)} onRegister={packageAccounts.registration ? () => setAuth('register') : undefined} />}
     {auth && <AuthFlow api={authApi} initialMode={auth} initialInviteCode={inviteCode} packageSite={platform?.packageSite} initialIdentifier={authTarget?.siteId === packageAccounts.accountSite ? authTarget.identifier : undefined} sessionOnly={session.sessionOnly === true} onClose={() => { guideCreateAfterLogin.current = false; setAuth(null); setAuthTarget(null) }} onHelp={() => setHelp(true)}
       onRelaunch={() => void perform('重开软件', async () => { await app.relaunch() })}
