@@ -235,6 +235,7 @@ Claude Desktop 自己要从官网下两样东西，国内下不动：点进 Cowo
 - 没有 `latest.json`：客户端按自己的 Claude 版本算位置，桶里只增不改。一版工作区四个平台约 5.2 GB、换一版传一次（往上海分块约 190~300 KB/s，每份一个半小时上下，单个文件分块期限 4 小时，作业限 330 分钟）；程序包跟 Claude Code 版本走，大约一周一次。旧版不删，要清可以在桶上设生命周期规则（桶设置，负责人决定）。
 - 大文件要走分块上传，所以 `cos-sync` 环境的 `XINGMANG_COS_MULTIPART_ENABLED` 得是 `true`（Codex 桌面端那条同步已经靠它传 700 MB 以上的包）；关着时工作区那四部分会在上传那一步失败报警，程序包那部分照常。这条同步 1 MiB 及以上的文件都分块传，不等通用的 16 MiB：11-21 GitHub 的机器往上海一条连接只有 10~18 KB/s，工作区里约 15 MB 的 `vmlinuz.zst` 一次性 PUT 要传 14~20 分钟，传完 COS 回 HTTP 400（单次 PUT 不读错误正文，看不到是哪个错误码），或者 20 分钟还没传完就超时，Windows 两部分连着红（#2069）；同一时段分块并行传的 rootfs 和 Mac 程序包都传上去了。
 - 客户端那部分（0.2.25 起）带远程开关：`claude-desktop-workspace-seed` 关工作区，`claude-desktop-code-seed` 关 Mac 程序（跟 Windows 放程序共用），见 `docs/SERVICE-STATUS.md`。账单不对先关开关，同步可以照跑。客户端在装好或更新好 Claude Desktop、开机、从星芒点「打开」时就下工作区，不等客户点进 Cowork（yoyo 11-20 定），每台约 1.3 GB；同一版每台电脑 7 天内最多下一次。
+- Mac 程序什么时候放（2026-12-06 起）：除了从星芒点「打开」前那一次，开机、装好或更新好、点「打开」以后、首页检测到 Claude Desktop 时都在后台看一眼，缺就放，Claude 开着也放；后台失败了同一版 30 分钟内不再试。以前只在点「打开」时放、Claude 开着就跳过，客户从启动台直接开或者一直开着它，就一次都放不上，开对话时报「Couldn't download Claude Code」（12-06 客户截图）。12-06 拆 18.35363.2 核过：放的位置 `<userData>/claude-code/<版本>/<校验值前 12 位>/claude.app`、认法（程序能执行、`.verified` 对得上、Mach-O 是这台机器的芯片）都没变；它每次开对话、点「Try again」都先看盘上这份在不在，在就直接用，盘上一份能用的都没有才去官网下。它新加了 Claude Code 自己升级（按远程开关、分批放），下不动就留在它程序里写的那一版，所以桶里只备程序里写的那一版就够。开着时只往全新的 `<编号>/` 里放，它自己没装完的那份不动。
 
 打开 **Actions → sync-claude-components-cos → Run workflow**，分支选 `main` 即可手动跑一次（五部分都跑，已经在桶里的跳过）。日志里搜 `"event":"plan"` 看这次读到的工作区版本、Claude Code 版本和要搬的文件，搜 `stage-failed` 看卡在哪一步。沿用现有 `xingmang/*` 的权限和 Secrets，不用新密钥。
 
