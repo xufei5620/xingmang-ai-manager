@@ -228,6 +228,13 @@ test('the Grok and OpenCode syncs run on their own systems, on a timer or by han
   }
 })
 
+// A new OpenCode version uploads both chip packages (2.x: about 636 MB together). Run 195 spent
+// about 25 minutes on each and 51.6 minutes in all, so the old 60-minute ceiling left no room for
+// a slow upload day; it gets the same 150 minutes as the Codex desktop package sync.
+test('the OpenCode sync job leaves room for two slow package uploads', () => {
+  assert.equal(openCodeWorkflow.jobs.sync['timeout-minutes'], 150)
+})
+
 // The Cowork workspace and Mac program copy reads Claude's manifest with the client's own compiled
 // code, so its job installs the locked dependencies (install scripts off) and compiles before the one
 // step that holds the upload key; the five parts write disjoint checksum-named keys and run side by side.

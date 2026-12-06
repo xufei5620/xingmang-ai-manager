@@ -20,7 +20,9 @@ jobs:
     if: ${{ github.repository == 'xufei5620/xingmang-ai-manager' && github.ref == 'refs/heads/main' && vars.XINGMANG_COS_SYNC_ENABLED == 'true' }}
     runs-on: macos-latest
     environment: cos-sync
-    timeout-minutes: 60
+    # 换版时两种芯片的包都要传：2.x 两个共约 636 MB，第 195 次运行各传约 25 分钟、全程 51.6 分钟，
+    # 原来的 60 分钟上限一遇上传慢就会超时；跟 Codex 桌面端那条同步一样留到 150 分钟。
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
