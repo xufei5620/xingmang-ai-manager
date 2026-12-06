@@ -283,12 +283,27 @@ function detectChineseResources(installDirectory: string | null): CodexDesktopCh
     ],
     pakRequired: false,
   })
+  // 26.1201 起网页界面不在 app.asar 里了，单独放在旁边的 webview.asar（Codex 自己也是先看旁边有没有这个文件，
+  // 有就只从它里面读界面），中文词条是 webview/assets/locales/zh-CN.keys.<哈希>.<哈希>.json.codex-gzip（官方包
+  // 目录头约 3.9 MB、一万四千多个文件）。旧的认法只看 app.asar，新版上一直报「缺少完整中文资源」，默认中文补丁
+  // 也因此不打。同一个文件夹下的几种排法共用一份，只读一次目录头。
+  const webviewArchiveMembers = new Map<string, string[]>()
+  const webviewMembersBeside = (resourceRoot: string) => {
+    const archive = path.join(path.dirname(resourceRoot), 'webview.asar')
+    let members = webviewArchiveMembers.get(archive)
+    if (!members) {
+      members = asarMemberNames(archive)
+      webviewArchiveMembers.set(archive, members)
+    }
+    return members
+  }
   let best: CodexDesktopChineseResources | null = null
   for (const { resourceRoot, pakPaths, pakRequired } of candidates) {
     const assetsDirectory = path.join(resourceRoot, 'webview', 'assets')
     const archiveMembers = asarMemberNames(resourceRoot)
     const frontendChunk = directoryNames(assetsDirectory).some((name) => /^zh[-_]cn(?:[-_.].*)?\.js$/i.test(name))
       || archiveMembers.some((name) => /(^|\/)webview\/assets\/zh[-_]cn(?:[-_.].*)?\.js$/i.test(name))
+      || webviewMembersBeside(resourceRoot).some((name) => /^webview\/assets\/(?:locales\/zh[-_]cn[-_.][^/]+|zh[-_]cn(?:[-_.][^/]*)?\.js)$/i.test(name))
     const menuLocale = directoryNames(path.join(resourceRoot, 'native-menu-locales')).some((name) => /^zh[-_]cn(?:[-_.].*)?\.json$/i.test(name))
       || archiveMembers.some((name) => /(^|\/)native-menu-locales\/zh[-_]cn(?:[-_.].*)?\.json$/i.test(name))
     const pakLocale = pakPaths.some((pakPath) => fs.existsSync(pakPath))
