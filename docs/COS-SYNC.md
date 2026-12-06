@@ -187,12 +187,12 @@ Codex 自己启动时要从 GitHub 同步 `openai/plugins` 这份目录，国内
 
 ### OpenCode 桌面端（Mac）
 
-星芒在 Mac 上一键装 OpenCode 是问 GitHub 上 `anomalyco/opencode` 最新一版的 `latest-mac.yml`（electron-updater 的版本信息，OpenCode 自己升级也问它），再下同一版的 `opencode-desktop-mac-<arm64|x64>.app.tar.gz`（`electron/macos-desktop-app-installer.ts`），国内时好时坏。`sync-opencode-cos`（`scripts/sync-opencode-cos.cjs`）把这两个包放进桶里：
+星芒在 Mac 上一键装 OpenCode 是问 GitHub 上 `anomalyco/opencode` 最新一版的 `SHA256SUMS`（每一版都随发布放这份，一行「SHA-256 两个空格 文件名」），再下同一版的 `opencode-desktop-mac-<arm64|x64>.app.tar.gz`（`electron/macos-desktop-app-installer.ts`），国内时好时坏。`sync-opencode-cos`（`scripts/sync-opencode-cos.cjs`）把这两个包放进桶里：
 
-- 每次问同一份 `latest-mac.yml`（客户端问的就是它），只读顶格那一行 `version`，并要求它列着两种芯片的 `opencode-desktop-mac-<arm64|x64>.zip`（证明这一版发了 Mac 桌面端）；版本和桶里的一样、对象还在就什么都不做。跳转只跟到 `github.com` 这个仓库的发布路径和 GitHub 的两个附件域名。
-- 以前问的是 `latest.json`：那份只给旧版 Tauri 自动更新用，OpenCode 1.19.5（2026-10-28）起不再放，同步从那天起每次都卡在 `source-feed`（#1519）。桶里那时写的清单 `source.feedUrl` 还是旧地址，照样认。
-- 版本变了才下两种芯片的包（不跟跳转，10 MB～640 MB），在 Mac 机器上解开：必须正好是 `OpenCode.app`，bundle id `ai.opencode.desktop`、版本和 `latest-mac.yml` 一致、主程序芯片对得上，`codesign` 核 Team `5NZ4Q7NXJ4` 的 Developer ID 签名，Gatekeeper 放行，核不过不传。包里的东西不运行。
-- 传到 `xingmang/offline/opencode/<macos-arm64|macos-x64>/sha256-<SHA-256>/opencode-desktop-mac-<arm64|x64>.app.tar.gz`（`application/gzip`，不可覆盖），完整回读核过，最后才改 `latest.json`。清单只写当前一版，旧版文件不删；一个一百五十 MB 左右。
+- 每次问同一份 `releases/latest/download/SHA256SUMS`（客户端问的就是它）。版本号从 GitHub 的跳转里读：它先跳到最新那一版自己的地址 `releases/download/v<版本>/SHA256SUMS`，只许读出一个版本。`SHA256SUMS` 里两种芯片的 `.app.tar.gz` 都得正好列一次（证明这一版发了 Mac 桌面端），下下来的包 SHA-256 必须和那一行一样。版本和桶里的一样、摘要也一样、对象还在就什么都不做。跳转只跟到 `github.com` 这个仓库的发布路径和 GitHub 的两个附件域名。
+- 以前问过两份，后来都不放了，同步都是从那天起每次卡在 `source-feed`（`source-url-rejected`）：`latest.json` 只给旧版 Tauri 自动更新用，OpenCode 1.19.5（2026-10-28）起不再放（#1519）；`latest-mac.yml` 是 electron-updater 的版本信息，2.2.0 起 OpenCode 改从自己的 `opencode.ai` 升级，GitHub 上不再放（#2275，2026-12-04 最新一版换成 2.x 起连红，桶停在 1.19.6）。桶里那时写的清单 `source.feedUrl` 还是旧地址，照样认。`.app.tar.gz` 在 OpenCode 那边的打包脚本里写着「只有退役的 Tauri 更新读它」、测试版已经不出，正式版哪天不放了，同步会报 `metadata-invalid`（`SHA256SUMS` 里没有这一版的 Mac 安装包），那时要换成 `.zip`（客户端和桶清单都得跟着改）。
+- 版本变了才下两种芯片的包（不跟跳转，10 MB～640 MB），在 Mac 机器上解开：必须正好是 `OpenCode.app`，bundle id `ai.opencode.desktop`、版本和 GitHub 最新一版一致、主程序芯片对得上，`codesign` 核 Team `5NZ4Q7NXJ4` 的 Developer ID 签名，Gatekeeper 放行，核不过不传。包里的东西不运行。
+- 传到 `xingmang/offline/opencode/<macos-arm64|macos-x64>/sha256-<SHA-256>/opencode-desktop-mac-<arm64|x64>.app.tar.gz`（`application/gzip`，不可覆盖），完整回读核过，最后才改 `latest.json`。清单只写当前一版，旧版文件不删；1.x 一个一百五十 MB 左右，2.4.5 三百一十多 MB。
 - OpenCode 是 MIT，转发要带上许可原文，包里没有（决定单 D98）。两个包都在桶里以后，把 `scripts/cos-licenses/opencode-desktop/LICENSE.txt` 原样传到 `xingmang/offline/opencode/licenses/sha256-<SHA-256>/LICENSE.txt`，写进 `latest.json` 的 `license`（`spdx` 是 `MIT`，`files[]` 的写法同上一节 Grok）。版本没变、包也还在时不下包，只在许可文件缺了或变了时补传并重写清单；两样都没变就什么都不写。客户端不读这个字段。
 
 打开 **Actions → sync-opencode-cos → Run workflow**，分支选 `main` 即可手动跑一次。成功后检查 `https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com/xingmang/offline/opencode/latest.json`。沿用现有 `xingmang/*` 的权限和 Secrets，不用新密钥。

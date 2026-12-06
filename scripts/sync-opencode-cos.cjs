@@ -11,25 +11,33 @@ const { assertCompleteLicense, publishLicense, readLicenseFiles, validateLicense
 // Mac 上一键装 OpenCode 从 GitHub 下官方的 .app.tar.gz（electron/macos-desktop-app-installer.ts），国内时好时坏，
 // 以前靠加速。yoyo 2026-10-14 定「做」：和 Codex、Claude 桌面端一样放进星芒的腾讯云存储桶，客户端先从桶里下
 // （electron/desktop-package-bucket.ts），解开后照旧核 bundle id、Team ID 签名和 Gatekeeper；桶里没有或对不上，
-// 照旧去 GitHub。每次同步问 OpenCode 最新一版的 latest-mac.yml（客户端问的就是它），版本变了才下两种芯片的包。
-// 以前问的是 latest.json：那份只给旧版 Tauri 自动更新用，OpenCode 1.19.5（2026-10-28）起不再放（#1519，
-// 同步从那天起每次都卡在问版本这一步）。OpenCode 是 MIT，转发要带上许可原文，包里没有，所以单独放进桶、
-// 写进清单的 license（决定单 D98，见 cos-license-files.cjs）。
+// 照旧去 GitHub。每次同步问 GitHub 上 OpenCode 最新一版的 SHA256SUMS（客户端问的也是它）：版本号从 GitHub
+// 跳到的那一版的地址里读，两种芯片的包必须都列着，下下来的摘要必须和它写的一样；版本变了才下包。
+// 以前问过两份，都不放了，同步都是从那天起每次卡在问版本这一步：latest.json 只给旧版 Tauri 自动更新用，
+// OpenCode 1.19.5（2026-10-28）起不再放（#1519）；latest-mac.yml 是 electron-updater 的版本信息，2.2.0 起
+// OpenCode 改从自己的 opencode.ai 升级，GitHub 上不再放（#2275，2026-12-04 起最新一版是 2.x）。
+// OpenCode 是 MIT，转发要带上许可原文，包里没有，所以单独放进桶、写进清单的 license（决定单 D98，见 cos-license-files.cjs）。
 //
 // Trust: the feed and the packages come only from github.com's release paths of
 // anomalyco/opencode and GitHub's two release-asset hosts; every redirect hop is checked
 // against that allow-list before it is followed, and the download itself never follows one.
-// The package URL is always the one this script builds for that version itself, and the feed
-// must list both Mac chips' packages for that version (the client's selectOpenCodeRelease
+// The package URL is always the one this script builds for that version itself; the version is
+// the tag GitHub's latest-release redirect names, the SHA256SUMS of that release must list both
+// Mac chips' packages, and each download must match its line (the client's selectOpenCodeRelease
 // rule). A package is uploaded only after this macOS runner
 // unpacks it to exactly OpenCode.app with bundle ai.opencode.desktop, codesign accepts the
 // Developer ID requirement pinned to team 5NZ4Q7NXJ4 and Gatekeeper accepts it, so the
 // client never downloads a package it would refuse. Nothing from the package is run.
 
-const FEED_URL = 'https://github.com/anomalyco/opencode/releases/latest/download/latest-mac.yml'
-// 桶里 1.19.5 之前写的清单记的是这个来源；照样认，下一次同步写新清单时换成 FEED_URL。
-const RETIRED_FEED_URL = 'https://github.com/anomalyco/opencode/releases/latest/download/latest.json'
+const FEED_URL = 'https://github.com/anomalyco/opencode/releases/latest/download/SHA256SUMS'
+// 桶里以前写的清单记的是这两个来源（1.19.5 之前、2.x 之前）；照样认，下一次同步写新清单时换成 FEED_URL。
+const RETIRED_FEED_URLS = Object.freeze([
+  'https://github.com/anomalyco/opencode/releases/latest/download/latest.json',
+  'https://github.com/anomalyco/opencode/releases/latest/download/latest-mac.yml',
+])
 const RELEASE_PATH_PREFIX = '/anomalyco/opencode/releases/'
+// GitHub answers releases/latest/download/SHA256SUMS with this path of the release it calls latest.
+const TAGGED_SUMS_PATTERN = /^\/anomalyco\/opencode\/releases\/download\/v(\d{1,4}\.\d{1,4}\.\d{1,6})\/SHA256SUMS$/
 const ASSET_HOSTS = Object.freeze(['release-assets.githubusercontent.com', 'objects.githubusercontent.com'])
 // Keep the packages inside the already authorized manager prefix (docs/cos-sync-policy.json).
 const PREFIX = 'xingmang/offline/opencode'
@@ -40,7 +48,8 @@ const VERIFICATION = 'macos-developer-id-notarized'
 const BUNDLE_IDENTIFIER = 'ai.opencode.desktop'
 const TEAM_IDENTIFIER = '5NZ4Q7NXJ4'
 const APPLICATION = 'OpenCode.app'
-// 同客户端 desktop-package-bucket.ts 的下限、macos-desktop-app-installer.ts 给 OpenCode 的上限。v1.18.34 是 152 MB。
+// 同客户端 desktop-package-bucket.ts 的下限、macos-desktop-app-installer.ts 给 OpenCode 的上限。v1.18.34 是 152 MB，
+// v2.4.5 是 314 MB（Apple 芯片）和 322 MB（Intel）。
 const MIN_PACKAGE_BYTES = 10 * 1024 * 1024
 const MAX_PACKAGE_BYTES = 640 * 1024 * 1024
 const MAX_FEED_BYTES = 512 * 1024
@@ -82,34 +91,43 @@ function validateHop(value) {
   throw checkFailure('source-url-rejected', `OpenCode 下载被转到了不认识的地址（${url.hostname}）`)
 }
 
-function zipFileName(platformId) {
-  return `opencode-desktop-mac-${PLATFORMS[platformId].architecture}.zip`
+/**
+ * GitHub redirects releases/latest/download/SHA256SUMS to the same file under the tag of the
+ * release it calls latest, and that tag is the version. Exactly one tagged hop must appear.
+ */
+function releaseVersion(hops) {
+  const versions = new Set()
+  for (const hop of hops) {
+    const url = new URL(hop)
+    const version = url.hostname === 'github.com' ? TAGGED_SUMS_PATTERN.exec(url.pathname)?.[1] : undefined
+    if (version) versions.add(version)
+  }
+  if (versions.size !== 1) throw checkFailure('metadata-invalid', 'GitHub 没有指明 OpenCode 最新一版的版本号')
+  return [...versions][0]
 }
 
 /**
- * Same rule as selectOpenCodeRelease in electron/macos-desktop-app-installer.ts: latest-mac.yml is
- * electron-updater's feed, written by OpenCode's finalize-latest-yml.ts. Only the one top-level
- * version line is read, and the feed must list each Mac chip's zip for that version, which proves
- * this release shipped the Mac desktop app; the .app.tar.gz of the same build sits beside it.
+ * Same rule as selectOpenCodeRelease in electron/macos-desktop-app-installer.ts: SHA256SUMS is
+ * what OpenCode's publish-github-release.sh attaches to every release, one `<sha256>  <name>`
+ * line per file. Each Mac chip's .app.tar.gz must be listed exactly once, which proves this
+ * release shipped the Mac desktop app; every other line is ignored.
  */
-function parseFeed(value) {
-  if (typeof value !== 'string') throw checkFailure('metadata-invalid', 'OpenCode 的 latest-mac.yml 格式无效')
-  const lines = value.split(/\r?\n/)
-  const versionLines = lines.filter(function (line) { return line.startsWith('version:') })
-  const version = versionLines.length === 1 ? /^version:[ \t]*(['"]?)(\d{1,4}\.\d{1,4}\.\d{1,6})\1[ \t]*$/.exec(versionLines[0])?.[2] : undefined
-  if (!version) throw checkFailure('metadata-invalid', 'OpenCode 的 latest-mac.yml 格式无效')
-  const urls = lines.map(function (line) { return /^[ \t]*-[ \t]+url:[ \t]*(\S+)[ \t]*$/.exec(line)?.[1] }).filter(Boolean)
+function parseSums(value) {
+  if (typeof value !== 'string') throw checkFailure('metadata-invalid', 'OpenCode 的 SHA256SUMS 格式无效')
+  const entries = value.split(/\r?\n/).map(function (line) { return /^([a-f0-9]{64}) [ *](\S+)$/.exec(line) }).filter(Boolean)
+  const digests = {}
   for (const platformId of PLATFORM_IDS) {
-    const zip = zipFileName(platformId)
-    if (!urls.some(function (url) { return url === zip || url === `https://github.com${RELEASE_PATH_PREFIX}download/v${version}/${zip}` })) throw checkFailure('metadata-invalid', 'OpenCode 的 latest-mac.yml 没有写这一版的 Mac 安装包')
+    const listed = entries.filter(function (entry) { return entry[2] === packageFileName(platformId) })
+    if (listed.length !== 1) throw checkFailure('metadata-invalid', 'OpenCode 的 SHA256SUMS 没有写这一版的 Mac 安装包')
+    digests[platformId] = listed[0][1]
   }
-  return version
+  return digests
 }
 
 function validateLatest(value, publicUrl) {
   if (value === null || value === undefined) return null
   if (!isRecord(value) || value.schemaVersion !== 1 || value.product !== PRODUCT || typeof value.generatedAt !== 'string'
-    || typeof value.version !== 'string' || !VERSION_PATTERN.test(value.version) || !isRecord(value.source) || ![FEED_URL, RETIRED_FEED_URL].includes(value.source.feedUrl)
+    || typeof value.version !== 'string' || !VERSION_PATTERN.test(value.version) || !isRecord(value.source) || ![FEED_URL, ...RETIRED_FEED_URLS].includes(value.source.feedUrl)
     || !Array.isArray(value.files) || value.files.length !== PLATFORM_IDS.length) throw checkFailure('cos-index-invalid', 'COS 现有 OpenCode 清单格式无效，已保留现有清单')
   const platforms = new Set()
   for (const file of value.files) {
@@ -170,12 +188,15 @@ function createStageRunner(progress, pointerState) {
   }
 }
 
-/** Walks github.com's redirects one HEAD at a time until GitHub names an asset host. */
-async function resolveAssetUrl(url, dependencies) {
+/**
+ * Walks github.com's redirects one HEAD at a time until GitHub names an asset host; hops are
+ * the github.com addresses asked on the way.
+ */
+async function followRedirects(url, dependencies) {
   let current = validateHop(url)
   const visited = new Set()
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    if (ASSET_HOSTS.includes(current.hostname)) return current.href
+    if (ASSET_HOSTS.includes(current.hostname)) return { assetUrl: current.href, hops: [...visited] }
     if (visited.has(current.href)) throw checkFailure('source-url-rejected', 'OpenCode 下载发生了循环重定向')
     visited.add(current.href)
     const result = await dependencies.requestHead(current.href)
@@ -183,6 +204,10 @@ async function resolveAssetUrl(url, dependencies) {
     current = validateHop(new URL(result.location, current).href)
   }
   throw checkFailure('source-url-rejected', 'OpenCode 下载重定向次数过多')
+}
+
+async function resolveAssetUrl(url, dependencies) {
+  return (await followRedirects(url, dependencies)).assetUrl
 }
 
 async function verifyUnchangedArtifact(store, file) {
@@ -197,14 +222,17 @@ async function synchronizeOpenCode({ store, dependencies, progress, now = functi
   const old = await stage('cos-read-latest', {}, async function () {
     return validateLatest(await store.readJson(LATEST_KEY, { missingOk: true }), store.publicUrl)
   })
-  const version = await stage('source-feed', {}, async function () {
-    const feedUrl = await resolveAssetUrl(FEED_URL, dependencies)
-    return parseFeed(await dependencies.fetchText({ url: feedUrl, allowedHosts: ASSET_HOSTS, maxBytes: MAX_FEED_BYTES, headers: { accept: '*/*', 'user-agent': 'offline-package-sync/1' } }))
+  const { version, digests } = await stage('source-feed', {}, async function () {
+    const feed = await followRedirects(FEED_URL, dependencies)
+    const tagged = releaseVersion(feed.hops)
+    const sums = await dependencies.fetchText({ url: feed.assetUrl, allowedHosts: ASSET_HOSTS, maxBytes: MAX_FEED_BYTES, headers: { accept: '*/*', 'user-agent': 'offline-package-sync/1' } })
+    return { version: tagged, digests: parseSums(sums) }
   })
   // Read before any download so a broken checkout fails fast; uploaded only once the packages are in.
   const licenseFiles = await stage('read-license', {}, function () { return dependencies.readLicenseFiles() })
   let intact = false
-  if (old && old.version === version) {
+  // Same version and the same bytes SHA256SUMS lists: only the objects themselves are rechecked.
+  if (old && old.version === version && old.files.every(function (file) { return file.sha256 === digests[file.platformId] })) {
     intact = true
     for (const file of old.files) {
       if (!await stage('cos-check-existing', { platformId: file.platformId }, function () { return verifyUnchangedArtifact(store, file) })) intact = false
@@ -243,11 +271,12 @@ async function synchronizeOpenCode({ store, dependencies, progress, now = functi
         const assetUrl = await resolveAssetUrl(sourceUrl, dependencies)
         const result = await dependencies.downloadResource({ url: assetUrl, filePath, allowedHosts: ASSET_HOSTS, maxBytes: MAX_PACKAGE_BYTES, headers: { accept: 'application/octet-stream', 'user-agent': 'offline-package-sync/1' }, onProgress })
         if (!result || !Number.isSafeInteger(result.bytes) || result.bytes < MIN_PACKAGE_BYTES || result.bytes > MAX_PACKAGE_BYTES || !SHA256_PATTERN.test(result.sha256 || '')) throw checkFailure('download-mismatch', 'OpenCode 安装包大小或摘要无效')
+        if (result.sha256 !== digests[platformId]) throw checkFailure('download-mismatch', 'OpenCode 安装包的 SHA-256 和 SHA256SUMS 写的不一样')
         return { bytes: result.bytes, sha256: result.sha256 }
       })
       await stage('verify-package', { ...context, expectedBytes: downloaded.bytes }, async function () {
         const inspected = await dependencies.inspectPackage(filePath, workDirectory, PLATFORMS[platformId].machine)
-        if (inspected.version !== version) throw checkFailure('package-identity-mismatch', 'OpenCode 应用里写的版本和 latest-mac.yml 不一致', { expectedVersion: version, packageVersion: inspected.version, bundleIdentifier: inspected.bundleIdentifier })
+        if (inspected.version !== version) throw checkFailure('package-identity-mismatch', 'OpenCode 应用里写的版本和 GitHub 最新一版不一致', { expectedVersion: version, packageVersion: inspected.version, bundleIdentifier: inspected.bundleIdentifier })
       })
       const key = packageKey(platformId, downloaded.sha256)
       const published = await stage('cos-publish-package', { ...context, expectedBytes: downloaded.bytes }, async function (onProgress) {
@@ -388,6 +417,6 @@ if (require.main === module) {
   })
 }
 
-module.exports = { FEED_URL, RETIRED_FEED_URL, ASSET_HOSTS, LATEST_KEY, PRODUCT, CONTENT_TYPE, VERIFICATION, BUNDLE_IDENTIFIER, TEAM_IDENTIFIER, MIN_PACKAGE_BYTES, MAX_PACKAGE_BYTES, PLATFORMS,
-  packageFileName, packageSourceUrl, packageKey, validateHop, parseFeed, validateLatest, resolveAssetUrl, darwinOpenCodeRequirement, requestHead, inspectPackage,
+module.exports = { FEED_URL, RETIRED_FEED_URLS, ASSET_HOSTS, LATEST_KEY, PRODUCT, CONTENT_TYPE, VERIFICATION, BUNDLE_IDENTIFIER, TEAM_IDENTIFIER, MIN_PACKAGE_BYTES, MAX_PACKAGE_BYTES, PLATFORMS,
+  packageFileName, packageSourceUrl, packageKey, validateHop, releaseVersion, parseSums, validateLatest, followRedirects, resolveAssetUrl, darwinOpenCodeRequirement, requestHead, inspectPackage,
   synchronizeOpenCode, createRuntimeDependencies, safeOpenCodeSyncFailure }
