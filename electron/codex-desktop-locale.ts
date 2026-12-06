@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import * as TOML from '@iarna/toml'
 import { mutateCodexConfigToml, renderTomlEdit } from './codex-config-toml'
+import { foreignAsarFileSystem } from './foreign-asar'
 import {
   assertNoReparseComponents,
   ensureSafeDataDirectory,
@@ -211,19 +212,25 @@ function directoryNames(directory: string): string[] {
   }
 }
 
-/** Read only the bounded JSON index from a real Electron ASAR archive. */
+/**
+ * Read only the bounded JSON index from a real Electron ASAR archive.
+ * 读的是压缩包这个文件本身，要用没被 asar 层改过的 fs（foreign-asar.ts）：星芒主进程的 node:fs 说 `*.asar` 是大小 0 的
+ * 文件夹，这里在正式包里一直读出空的。旧版 Codex 的中文在 app.asar 里，下面透过 asar 层按文件夹列的那一支照样认得出，
+ * 所以以前看不出来；26.1201 的中文在旁边的 webview.asar 里，只有这一支读得到（#2307 的检测在正式包里因此没生效）。
+ */
 function asarMemberNames(archivePath: string): string[] {
+  const rawFs = foreignAsarFileSystem()
   try {
-    const stats = fs.statSync(archivePath)
+    const stats = rawFs.statSync(archivePath)
     if (!stats.isFile() || stats.size < 16) return []
-    const file = fs.openSync(archivePath, 'r')
+    const file = rawFs.openSync(archivePath, 'r')
     try {
       const prefix = Buffer.alloc(16)
-      if (fs.readSync(file, prefix, 0, prefix.length, 0) !== prefix.length) return []
+      if (rawFs.readSync(file, prefix, 0, prefix.length, 0) !== prefix.length) return []
       const jsonBytes = prefix.readUInt32LE(12)
       if (jsonBytes <= 0 || jsonBytes > maximumAsarHeaderBytes || 16 + jsonBytes > stats.size) return []
       const json = Buffer.alloc(jsonBytes)
-      if (fs.readSync(file, json, 0, jsonBytes, 16) !== jsonBytes) return []
+      if (rawFs.readSync(file, json, 0, jsonBytes, 16) !== jsonBytes) return []
       const root = JSON.parse(json.toString('utf8')) as { files?: Record<string, unknown> }
       const names: string[] = []
       const visit = (node: unknown, prefixPath: string) => {
@@ -242,7 +249,7 @@ function asarMemberNames(archivePath: string): string[] {
       visit(root, '')
       return names
     } finally {
-      fs.closeSync(file)
+      rawFs.closeSync(file)
     }
   } catch {
     return []
