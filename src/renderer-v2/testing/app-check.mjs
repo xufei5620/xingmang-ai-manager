@@ -6748,8 +6748,8 @@ test('desktop status arriving during the initial scan preserves the full tool sn
   const page = await open('desktopEvent=1')
   try {
     await page.getByTestId('tool-row-codexDesktop').getByText('fixture-model · v9.9.9').waitFor()
-    // Gemini CLI 下线后少了它那一行。
-    assert.equal(await page.locator('[data-testid^="tool-row-"]').count(), 7)
+    // Gemini CLI 下线、OpenCode 下架（2026-12-06）后各少了一行。
+    assert.equal(await page.locator('[data-testid^="tool-row-"]').count(), 6)
     await clean(page)
   } finally { await page.close() }
 })
