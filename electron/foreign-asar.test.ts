@@ -78,16 +78,7 @@ interface ElectronReadResult {
  */
 async function readInElectron(root: string, asar: string): Promise<ElectronReadResult> {
   const runner = path.join(root, 'runner.js')
-  fs.writeFileSync(runner, `
-const fs = require('node:fs')
-const ts = require(process.argv[2])
-require.extensions['.ts'] = function compileTypeScript(module, filename) {
-  const { outputText } = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
-    fileName: filename,
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
-  })
-  module._compile(outputText, filename)
-}
+  fs.writeFileSync(runner, `${typeScriptRequireHook}
 const { statForeignAsar } = require(process.argv[3])
 const { readClaudeCodeBuildPin } = require(process.argv[4])
 const { readClaudeDesktopComponentManifest } = require(process.argv[5])
@@ -117,6 +108,29 @@ main().catch((error) => {
   process.exit(1)
 })
 `)
+  return JSON.parse(await runAsNodeInElectron(runner, [
+    path.join(__dirname, 'foreign-asar.ts'),
+    path.join(__dirname, 'claude-desktop-code-seed.ts'),
+    path.join(__dirname, 'claude-desktop-component-manifest.ts'),
+    asar,
+  ])) as ElectronReadResult
+}
+
+// The runner's first two lines install a require hook that compiles this directory's .ts sources as they load.
+const typeScriptRequireHook = `
+const fs = require('node:fs')
+const ts = require(process.argv[2])
+require.extensions['.ts'] = function compileTypeScript(module, filename) {
+  const { outputText } = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
+    fileName: filename,
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+  })
+  module._compile(outputText, filename)
+}
+`
+
+/** Runs a script with the real Electron binary as Node; process.argv[2] is TypeScript, the rest follow. */
+async function runAsNodeInElectron(runner: string, args: string[]): Promise<string> {
   const electronBinary = requireFromTest('electron') as string
   const environment: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
   // The test runner's own loader flags mean nothing to Electron's Node.
@@ -124,12 +138,71 @@ main().catch((error) => {
   const { stdout } = await execFileAsync(electronBinary, [
     runner,
     requireFromTest.resolve('typescript'),
-    path.join(__dirname, 'foreign-asar.ts'),
-    path.join(__dirname, 'claude-desktop-code-seed.ts'),
-    path.join(__dirname, 'claude-desktop-component-manifest.ts'),
-    asar,
+    ...args,
   ], { env: environment, timeout: 25_000 })
-  return JSON.parse(stdout) as ElectronReadResult
+  return stdout
+}
+
+/**
+ * 照官方 Codex 桌面端 26.1201（Windows 商店版）的样子拼一份安装目录：app.asar 里只剩主进程和菜单词条，网页界面
+ * 挪进了旁边单独的 webview.asar，中文词条在 webview/assets/locales/ 下（同 codex-desktop-locale.test.ts 的 26.1201 用例）。
+ */
+async function createCodexSplitWebviewInstall(root: string): Promise<{ install: string, appArchive: string, webviewArchive: string }> {
+  const install = path.join(root, 'OpenAI.Codex_26.1201.5006.0_x64__test')
+  const resources = path.join(install, 'app', 'resources')
+  const appSource = path.join(root, 'codex-app-source')
+  const webviewSource = path.join(root, 'codex-webview-source')
+  fs.mkdirSync(path.join(appSource, 'native-menu-locales'), { recursive: true })
+  fs.writeFileSync(path.join(appSource, 'package.json'), '{"name":"codex-fixture"}\n')
+  fs.writeFileSync(path.join(appSource, 'native-menu-locales', 'zh-CN.json'), '{}')
+  for (const file of [
+    'webview/index.html',
+    'webview/assets/locales/en-US.keys.4b3fe023b4a1cd76.0a1b2c3d4e5f6a7b.json.codex-gzip',
+    'webview/assets/locales/zh-CN.keys.4b3fe023b4a1cd76.568fc325f482a18b.json.codex-gzip',
+  ]) {
+    fs.mkdirSync(path.dirname(path.join(webviewSource, file)), { recursive: true })
+    fs.writeFileSync(path.join(webviewSource, file), '')
+  }
+  fs.mkdirSync(resources, { recursive: true })
+  const appArchive = await createSettledPackage(appSource, path.join(resources, 'app.asar'))
+  const webviewArchive = await createSettledPackage(webviewSource, path.join(resources, 'webview.asar'))
+  fs.mkdirSync(path.join(install, 'app', 'locales'), { recursive: true })
+  fs.writeFileSync(path.join(install, 'app', 'locales', 'zh-CN.pak'), 'pak')
+  fs.rmSync(appSource, { recursive: true })
+  fs.rmSync(webviewSource, { recursive: true })
+  return { install, appArchive, webviewArchive }
+}
+
+interface CodexLocaleResult {
+  electron: string | null
+  plainWebviewStat: { directory: boolean, size: number }
+  chineseResources: { available: boolean, frontendChunk: boolean, menuLocale: boolean, pakLocale: boolean, resourceRoot: string | null }
+  defaultsToRuntimePatch: boolean
+}
+
+/** The Codex desktop Chinese check exactly as the main process runs it, inside the real Electron binary. */
+async function inspectCodexLocaleInElectron(root: string, install: string, webviewArchive: string): Promise<CodexLocaleResult> {
+  const codexHome = path.join(root, '.codex')
+  fs.mkdirSync(codexHome, { recursive: true })
+  const runner = path.join(root, 'codex-runner.js')
+  fs.writeFileSync(runner, `${typeScriptRequireHook}
+const { inspectCodexDesktopLocale, shouldDefaultToCodexDesktopChineseRuntimePatch } = require(process.argv[3])
+const [install, codexHome, webviewArchive] = process.argv.slice(4)
+const plain = fs.statSync(webviewArchive)
+const status = inspectCodexDesktopLocale({ codexHome, installed: true, version: '26.1201.5006.0', installDirectory: install, running: false, platform: 'win32' })
+process.stdout.write(JSON.stringify({
+  electron: process.versions.electron ?? null,
+  plainWebviewStat: { directory: plain.isDirectory(), size: plain.size },
+  chineseResources: status.chineseResources,
+  defaultsToRuntimePatch: shouldDefaultToCodexDesktopChineseRuntimePatch(status),
+}))
+`)
+  return JSON.parse(await runAsNodeInElectron(runner, [
+    path.join(__dirname, 'codex-desktop-locale.ts'),
+    install,
+    codexHome,
+    webviewArchive,
+  ])) as CodexLocaleResult
 }
 
 describe('foreign asar', () => {
@@ -166,6 +239,19 @@ describe('foreign asar', () => {
     expect(result.foreignStat).toEqual({ file: true, size: fs.statSync(asar).size })
     expect(result.pin).toEqual({ version: '2.1.309', checksum: windowsChecksum })
     expect(result.manifest).toEqual({ codeVersion: '2.1.309', macBundle: macBundleChecksum, vmSha: workspaceSha })
+  })
+
+  it('finds the Chinese strings Codex desktop 26.1201 keeps in a sibling webview.asar inside Electron', async () => {
+    const root = temporaryRoot()
+    const { install, appArchive, webviewArchive } = await createCodexSplitWebviewInstall(root)
+
+    const result = await inspectCodexLocaleInElectron(root, install, webviewArchive)
+
+    expect(result.electron).toEqual(expect.any(String))
+    // The main process fs answers the archive itself as an empty folder, so reading its index has to go around it.
+    expect(result.plainWebviewStat).toEqual({ directory: true, size: 0 })
+    expect(result.chineseResources).toEqual({ available: true, frontendChunk: true, menuLocale: true, pakLocale: true, resourceRoot: appArchive })
+    expect(result.defaultsToRuntimePatch).toBe(true)
   })
 
   it('is what every Claude Desktop seeder opens and stats app.asar with', () => {
