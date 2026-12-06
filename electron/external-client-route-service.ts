@@ -280,7 +280,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   }
 
   let externalConfigQueue: Promise<unknown> = Promise.resolve()
-  // 写配置、切回官方账号、跟着换线路换 Key，改的都是这三家客户端的同一批文件，排同一个队。前一件失败不挡
+  // 写配置、切回官方账号、跟着换线路换 Key，改的都是这几家客户端的同一批文件，排同一个队。前一件失败不挡
   // 后一件（then 的两支都接 work）；队尾吞掉失败只为接着排，调用方照样拿到自己那件的结果或错误。
   function queueExternalConfigWork<T>(work: () => Promise<T>): Promise<T> {
     const task = externalConfigQueue.then(work, work)
