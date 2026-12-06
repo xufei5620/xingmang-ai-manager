@@ -167,6 +167,7 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
   const [catalogLoading, setCatalogLoading] = useState(false)
   const [catalogError, setCatalogError] = useState('')
   const [planning, setPlanning] = useState<string | null>(null)
+  const [stopping, setStopping] = useState(false)
   const [composeState, setComposeState] = useState<VideoStudioComposeState>({ phase: 'idle' })
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -174,6 +175,7 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
   const catalogAttempt = useLatestRequest()
   // 每点一次「停止生成」翻一页：之前排定的「接不回来就重新提交」都不再提交。
   const stops = useLatestRequest()
+  const stoppingCount = useRef(0)
   const queue = useRef<QueuedShot[]>([])
   const running = useRef(new Map<string, string>())
   const canceled = useRef(new Map<string, Promise<StopOutcome>>())
@@ -381,8 +383,9 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
     const shot = projectRef.current.shots.find((item) => item.id === shotId)
     if (!shot) return
     const unconfirmed = shot.unconfirmed === true && shot.requestId === requestId
-    // 沿用的请求号这回是新交出去的一单，停下时要去停它，不能还按「在接回的」跳过。
+    // 沿用的请求号这回是新交出去的一单，停下时要去停它，不能还按「在接回的」或旧取消状态跳过。
     billed.current.delete(requestId)
+    canceled.current.delete(requestId)
     // 请求号先交给主进程存下，再提交这一单：主进程等这一笔写完才往外发（video:generate 里等 videoStudioProjects.idle()），
     // 提交完就崩了，重开以后也拿得回这一段。
     commit((current) => updateVideoStudioShot(current, shotId, (item) => ({ ...shotWithoutRun(item), status: 'generating', requestId, ...(unconfirmed ? { unconfirmed } : {}) })), { urgent: true })
@@ -438,23 +441,38 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
   /**
    * 全部停下：排着队的和还没交给服务端的不再发。已经交给服务端的停不下来、钱已经扣了，接着等它回来挂回原来的镜头，
    * 不能让它变回「还没生成」——那样「生成剩下的」一点就是同一段再付一次钱。
+   * 取消请求在途、或取消已回复但生成请求尚未结束时再次触发停止，复用已有的那一次取消 Promise，不重复调 cancelAiVideo，
+   * 避免第二次拿到「已不存在」把已扣费的 `'billed'` 覆盖成 `'finished'` 导致已扣费镜头错标失败。
    */
   const stopGenerating = async () => {
+    const alive = owner.capture()
     stops.invalidate()
     const queued = queue.current.splice(0)
     commit((current) => queued.reduce((next, { id }) => updateVideoStudioShot(next, id, (shot) => shot.status === 'queued' ? unqueueShot(shot) : shot), current))
     const requests = [...running.current.values()]
-    let stillRunning = 0
-    await Promise.all(requests.map(async (requestId) => {
-      if (billed.current.has(requestId)) { stillRunning += 1; return }
-      const stop: Promise<StopOutcome> = bridge.cancelAiVideo(requestId).then(
-        (result) => !result.canceled ? 'finished' : result.mayStillComplete ? 'billed' : 'stopped',
-        () => 'billed',
-      )
-      canceled.current.set(requestId, stop)
-      if (await stop === 'billed') stillRunning += 1
-    }))
-    if (stillRunning) setNotice(`已停止。其中 ${stillRunning} 段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后自动放回对应镜头。`)
+    const toCancel = requests.filter((requestId) => !billed.current.has(requestId))
+    let stillRunning = requests.length - toCancel.length
+    if (toCancel.length) {
+      stoppingCount.current += 1
+      setStopping(true)
+      try {
+        await Promise.all(toCancel.map(async (requestId) => {
+          let stop = canceled.current.get(requestId)
+          if (!stop) {
+            stop = bridge.cancelAiVideo(requestId).then(
+              (result) => !result.canceled ? 'finished' : result.mayStillComplete ? 'billed' : 'stopped',
+              () => 'billed',
+            )
+            canceled.current.set(requestId, stop)
+          }
+          if (await stop === 'billed') stillRunning += 1
+        }))
+      } finally {
+        stoppingCount.current = Math.max(0, stoppingCount.current - 1)
+        if (alive() && stoppingCount.current === 0) setStopping(false)
+      }
+    }
+    if (alive() && stillRunning) setNotice(`已停止。其中 ${stillRunning} 段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后自动放回对应镜头。`)
   }
 
   const compose = async () => {
@@ -640,7 +658,7 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
   // 出片交给服务端，重开以后接着取回来，不在这一样里。
   useBackgroundWork('video-compose', composeState.phase !== 'idle', 'video-compose')
   return {
-    site, project, groups, preparations, catalogLoading, catalogError, planning: Boolean(planning), composeState, error, notice, storageWarning: source.warning, busy,
+    site, project, groups, preparations, catalogLoading, catalogError, planning: Boolean(planning), stopping, composeState, error, notice, storageWarning: source.warning, busy,
     catalogs: buildVideoStudioCatalogs(groups, preparations),
     setError, setNotice, changeSettings, refreshModels, writePlan, stopPlan, generate, stopGenerating, compose, stopCompose, openClip, saveClip, openFolder,
     selectVideoModel: (model: string, group: string) => commit((current) => selectVideoStudioVideoModel(current, model, group)),
