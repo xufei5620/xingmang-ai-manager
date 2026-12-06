@@ -167,6 +167,7 @@ import { registerIpcHandlers, type AppWindowMode, type IpcRegistrationOptions } 
 import { removeMacLoginItem, removeMacManagedTools, resolveMacAppBundlePath, runMacUninstall } from './macos-uninstall'
 import { clearLoginAndChatRecords, clearUpdaterCache, removeCliHooksRememberingRestore, resolveUpdaterCacheDirectory } from './uninstall-cleanup'
 import {
+  clearXingmangAiSkillSecrets,
   installXingmangAiSkillFiles,
   resolveXingmangAiBundledSkillRoot,
   XINGMANG_IMAGE_MCP_NO_NODE_WARNING,
@@ -2115,6 +2116,11 @@ if (!hasSingleInstanceLock) {
             void current.videoService.resumeUser(userId).catch((error) => runtimeLog.exception('canvas', 'video.resume.failed', error))
             // 视频剪辑页上次关掉时还在出的视频：取回来放进作品库。
             void current.chatVideoService.resumeUser(userId).catch((error) => runtimeLog.exception('ai-chat', 'video.resume.failed', error))
+          } else {
+            void clearXingmangAiSkillSecrets(os.homedir(), {
+              shouldClear: () => accounts.getSiteId() !== 'solov'
+                || (!accounts.client.getSessionState().authenticated && !accounts.restoringAccount() && !accounts.stalledAccount()),
+            }).catch((error) => runtimeLog.log('warn', 'account', 'xingmang-ai-skill.clear', error instanceof Error ? error.message : '星芒AI Skill 配置清理失败'))
           }
           // 没登录时双击的画布项目文件，登录好了接着打开。
           openPendingCanvasProjectFile()
@@ -2122,6 +2128,11 @@ if (!hasSingleInstanceLock) {
           // 上一个账号写的那份换成这个账号的（复查 A 第 1 轮第 3 条）。开机恢复登录那一次等安静期过了再看。
           void startupQuiet.whenOver().then(() => systemService.antigravity?.follow('account-changed'))
             .catch((error) => runtimeLog.exception('config', 'antigravity.follow.failed', error))
+        } else if (!state.restoring) {
+          void clearXingmangAiSkillSecrets(os.homedir(), {
+            shouldClear: () => accounts.getSiteId() !== 'solov'
+              || (!accounts.client.getSessionState().authenticated && !accounts.restoringAccount() && !accounts.stalledAccount()),
+          }).catch((error) => runtimeLog.log('warn', 'account', 'xingmang-ai-skill.clear', error instanceof Error ? error.message : '星芒AI Skill 配置清理失败'))
         }
       },
     })

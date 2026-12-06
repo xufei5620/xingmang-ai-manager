@@ -5,7 +5,8 @@ import { IMAGE_SKILL_GROUP_NAMES } from './ai-chat-protocol'
 import { cliCatalog, managedCliKeyProfiles, providerIds, type ProviderId } from './catalog'
 import { resolveManagedCliGroup, resolveMappedGroup, type AccountGroupHints } from './managed-cli-groups'
 import { sameManagedSkillKey, type ManagedSkillKeys, type StoredManagedCliKey } from './managed-cli-key-store'
-import type { NewApiKnownCliKey } from './new-api-client'
+import { NewApiSessionChangedError, type NewApiKnownCliKey } from './new-api-client'
+import { RealmAccountError } from './realm-account'
 import type { RelayBackendClient } from './relay-backend'
 import { relayProviderBaseUrlEquals, relaySiteEndpointIdForBaseUrl } from './relay-sites'
 import { rewriteJsonStrings } from './tool-route-rewrite'
@@ -1359,6 +1360,11 @@ async function writeSkillLauncher(targetDirectory: string, nodeExecutable: strin
   await writeGeneratedSkillFile(nodePathFile, `${nodeExecutable}\n`, 0o644)
 }
 
+export function isXingmangAiSkillSessionChangedError(error: unknown): boolean {
+  return error instanceof NewApiSessionChangedError
+    || (error instanceof RealmAccountError && (error.code === 'STALE' || error.code === 'BUSY' || error.code === 'SIGNED_OUT'))
+}
+
 async function provisionSkillKey(
   accountService: SkillAccountService,
   input: { name: string; group: string },
@@ -1366,8 +1372,39 @@ async function provisionSkillKey(
 ): Promise<{ id: number; name: string; key: string } | null> {
   try {
     return await accountService.provisionCliKey(knownKeys.length ? { ...input, knownKeys } : input)
-  } catch {
+  } catch (error) {
+    if (isXingmangAiSkillSessionChangedError(error)) throw error
     return null
+  }
+}
+
+interface SkillSessionSnapshot {
+  readonly userId: number
+  readonly revision: number | undefined
+  readonly siteId: string | undefined
+}
+
+function captureSkillSession(accountService: SkillAccountService): SkillSessionSnapshot {
+  return {
+    userId: authenticatedUserId(accountService),
+    revision: accountService.getSessionRevision?.(),
+    siteId: accountService.getActiveSiteId?.(),
+  }
+}
+
+function isSameSkillSession(accountService: SkillAccountService, expected: SkillSessionSnapshot): boolean {
+  const current = accountService.getSessionState()
+  return Boolean(
+    current.authenticated
+    && current.account?.userId === expected.userId
+    && accountService.getSessionRevision?.() === expected.revision
+    && accountService.getActiveSiteId?.() === expected.siteId,
+  )
+}
+
+function assertSameSkillSession(accountService: SkillAccountService, expected: SkillSessionSnapshot): void {
+  if (!isSameSkillSession(accountService, expected)) {
+    throw new NewApiSessionChangedError()
   }
 }
 
@@ -1400,25 +1437,20 @@ async function readKnownSkillKeys(
 async function rememberSkillKeys(
   keyStore: XingmangAiSkillKeyStore | undefined,
   accountService: SkillAccountService,
-  session: { userId: number; revision: number | undefined },
+  session: SkillSessionSnapshot,
   previous: ManagedSkillKeys | undefined,
   next: ManagedSkillKeys,
 ): Promise<void> {
   if (!keyStore?.saveSkillKeys) return
   if (sameManagedSkillKey(previous?.codex, next.codex) && sameManagedSkillKey(previous?.image, next.image)) return
-  const current = accountService.getSessionState()
-  if (!current.authenticated || current.account?.userId !== session.userId
-    || accountService.getSessionRevision?.() !== session.revision) return
+  if (!isSameSkillSession(accountService, session)) return
   await keyStore.saveSkillKeys(session.userId, next).catch(() => undefined)
 }
 
 export async function syncXingmangAiSkill(
   options: XingmangAiSkillSyncOptions,
 ): Promise<XingmangAiSkillSyncResult> {
-  const session = {
-    userId: authenticatedUserId(options.accountService),
-    revision: options.accountService.getSessionRevision?.(),
-  }
+  const session = captureSkillSession(options.accountService)
   const bundledRoot = path.resolve(options.bundledRoot)
   const { installed, warnings, staleCopies = [] } = await installXingmangAiSkillFiles(bundledRoot, options.userHome, {
     officialCodex: options.officialCodex,
@@ -1427,28 +1459,33 @@ export async function syncXingmangAiSkill(
     // 下面登记画图工具时会换到改名后的位置，所以只在这里改名。
     renameLegacyDirectory: true,
   })
+  assertSameSkillSession(options.accountService, session)
   const stale = staleCopies.length ? { staleCopies } : {}
 
   const [groups, hints] = await Promise.all([
     options.accountService.listUsableGroups(),
     options.loadAccountGroupHints ? options.loadAccountGroupHints().catch(() => null) : Promise.resolve(null),
   ])
+  assertSameSkillSession(options.accountService, session)
   const imageGroup = resolveMappedGroup('image', groups, hints) ?? selectImageSkillGroup(groups)
   const codexProfile = managedCliKeyProfiles.codex
   // 和命令行工具签 Codex Key 同一套认法：同名的 Key 在同一个分组里才会被复用，
   // 认到别处就会在另一个分组里再签一把。站上改了本名、对照写上新名字以后也跟着走。
   const codexGroup = resolveManagedCliGroup('codex', groups, undefined, [], hints).group
   const { usable, known, skillKeys } = await readKnownSkillKeys(options.keyStore, options.accountService, session.userId)
+  assertSameSkillSession(options.accountService, session)
   const codex = await provisionSkillKey(options.accountService, {
     name: codexProfile.keyName,
     group: codexGroup,
   }, known)
+  assertSameSkillSession(options.accountService, session)
   const image = imageGroup
     ? await provisionSkillKey(options.accountService, {
       name: XINGMANG_AI_SKILL_KEY_NAME,
       group: imageGroup,
     }, known)
     : null
+  assertSameSkillSession(options.accountService, session)
   // 这次没取到的那一把（断网、服务器忙）留着上次记的，下次还认得；账号没有图片分组了才拿掉图片那把。
   const rememberedCodex = codex ? { ...codex, group: codexGroup } : skillKeys?.codex
   const rememberedImage = image && imageGroup ? { ...image, group: imageGroup } : imageGroup ? skillKeys?.image : undefined
@@ -1456,7 +1493,13 @@ export async function syncXingmangAiSkill(
     ...(rememberedCodex ? { codex: rememberedCodex } : {}),
     ...(rememberedImage ? { image: rememberedImage } : {}),
   })
+  assertSameSkillSession(options.accountService, session)
   if (!codex && !image) {
+    // 当前账号一把生图可用的密钥都拿不到时，不能让技能目录里继续留着上一个账号的明文密钥。
+    await serializeSkillDirectoryWork(async () => {
+      assertSameSkillSession(options.accountService, session)
+      await clearXingmangAiSkillSecretsInDirectories(options.userHome)
+    })
     return {
       ready: false,
       installed,
@@ -1471,6 +1514,7 @@ export async function syncXingmangAiSkill(
     options.fetchAvailableModels,
     [codex?.key, image?.key].filter((key): key is string => Boolean(key)),
   )
+  assertSameSkillSession(options.accountService, session)
   const config: XingmangAiSkillConfig = {
     baseUrl: options.baseUrl ?? XINGMANG_AI_DEFAULT_BASE_URL,
     group,
@@ -1491,27 +1535,33 @@ export async function syncXingmangAiSkill(
 
   // 找不到、找的时候出错都按没有 Node 写：启动入口照样先试终端里的 node。
   const scriptNode = options.resolveScriptNode ? await options.resolveScriptNode().catch(() => null) : null
-  let configured = 0
-  let mcpDirectory: string | null = null
-  for (const directory of skillDirectoriesForConfig(options.userHome)) {
-    try {
-      await writeSkillConfig(directory, config)
-      configured += 1
-      if (!mcpDirectory && bundledSkillFileExists(path.join(directory, 'scripts', 'mcp-server.mjs'))) {
-        mcpDirectory = directory
+  assertSameSkillSession(options.accountService, session)
+  const { configured, mcpDirectory } = await serializeSkillDirectoryWork(async () => {
+    assertSameSkillSession(options.accountService, session)
+    let written = 0
+    let firstMcpDirectory: string | null = null
+    for (const directory of skillDirectoriesForConfig(options.userHome)) {
+      assertSameSkillSession(options.accountService, session)
+      try {
+        await writeSkillConfig(directory, config)
+        written += 1
+        if (!firstMcpDirectory && bundledSkillFileExists(path.join(directory, 'scripts', 'mcp-server.mjs'))) {
+          firstMcpDirectory = directory
+        }
+      } catch (error) {
+        warnings.push(directoryFailureMessage(error))
+        continue
       }
-    } catch (error) {
-      warnings.push(directoryFailureMessage(error))
-      continue
+      if (!options.resolveScriptNode) continue
+      // 只进日志：启动入口没写成不影响画图工具，脚本也还能直接用 node 跑。
+      try {
+        await writeSkillLauncher(directory, scriptNode, options.platform ?? process.platform)
+      } catch (error) {
+        warnings.push(`画图脚本的启动入口没写成：${directoryFailureMessage(error)}`)
+      }
     }
-    if (!options.resolveScriptNode) continue
-    // 只进日志：启动入口没写成不影响画图工具，脚本也还能直接用 node 跑。
-    try {
-      await writeSkillLauncher(directory, scriptNode, options.platform ?? process.platform)
-    } catch (error) {
-      warnings.push(`画图脚本的启动入口没写成：${directoryFailureMessage(error)}`)
-    }
-  }
+    return { configured: written, mcpDirectory: firstMcpDirectory }
+  })
   if (configured === 0) {
     return {
       ready: false,
@@ -1532,6 +1582,7 @@ export async function syncXingmangAiSkill(
   // 第一次和再试的那一次各登记上几家都算：第一次登记上的，再试时已经在了，不会再报一遍。
   const imageMcpRegistered = new Set<ProviderId>()
   if (options.syncImageMcp && mcpDirectory) {
+    assertSameSkillSession(options.accountService, session)
     let report = await registerImageMcp(options.syncImageMcp, {
       skillDirectory: mcpDirectory,
       officialCodex: options.officialCodex === true,
@@ -1541,6 +1592,7 @@ export async function syncXingmangAiSkill(
     // 先替客户自己再试一次，还不行才去界面上说。没装运行环境的那种再试也一样，不白等。
     if (report.warnings.length && !report.warnings.includes(XINGMANG_IMAGE_MCP_NO_NODE_WARNING)) {
       await delay(options.imageMcpRetryDelayMs ?? IMAGE_MCP_RETRY_DELAY_MS)
+      assertSameSkillSession(options.accountService, session)
       report = await registerImageMcp(options.syncImageMcp, {
         skillDirectory: mcpDirectory,
         officialCodex: options.officialCodex === true,
@@ -1644,19 +1696,37 @@ async function followXingmangAiSkillRouteInDirectories(options: XingmangAiSkillR
   return rewritten
 }
 
-export async function clearXingmangAiSkillSecrets(userHome: string): Promise<number> {
-  return serializeSkillDirectoryWork(() => clearXingmangAiSkillSecretsInDirectories(userHome))
+export interface ClearXingmangAiSkillSecretsOptions {
+  /** 排到队头真正动文件前再确认一次：切走或退出后若已经登上了新的星芒账号，不顶掉新账号的密钥。 */
+  shouldClear?: () => boolean
+}
+
+export async function clearXingmangAiSkillSecrets(
+  userHome: string,
+  options: ClearXingmangAiSkillSecretsOptions = {},
+): Promise<number> {
+  return serializeSkillDirectoryWork(async () => {
+    if (options.shouldClear && !options.shouldClear()) return 0
+    return clearXingmangAiSkillSecretsInDirectories(userHome)
+  })
 }
 
 async function clearXingmangAiSkillSecretsInDirectories(userHome: string): Promise<number> {
   let cleared = 0
   for (const directory of skillDirectoriesForConfig(userHome)) {
     const filePath = path.join(directory, XINGMANG_AI_CONFIG_FILE)
-    const raw = await readSafeUtf8File(filePath, '星芒AI Skill 配置', 16 * 1024)
-    if (!raw) continue
+    let raw: string | null | undefined
+    try {
+      raw = await readSafeUtf8File(filePath, '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES)
+    } catch {
+      raw = undefined
+    }
+    if (raw === null) continue
     let existing: XingmangAiSkillConfig
     try {
-      existing = parseXingmangAiSkillConfig(JSON.parse(raw))
+      existing = raw === undefined
+        ? { baseUrl: XINGMANG_AI_DEFAULT_BASE_URL, group: IMAGE_SKILL_GROUP_NAMES[0] }
+        : parseXingmangAiSkillConfig(JSON.parse(raw))
     } catch {
       existing = {
         baseUrl: XINGMANG_AI_DEFAULT_BASE_URL,
