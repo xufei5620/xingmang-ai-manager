@@ -455,6 +455,42 @@ async function launchDirect(app, port, env) {
   child.unref()
 }
 
+async function probeStartMenu() {
+  section('desktop: download and install')
+  const app = await prepareDesktop()
+  const { chromium } = await installPlaywright()
+  const menu = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-pro-orchestrator']
+  section('desktop start-menu-port: config.json only, a copy of the Start menu shortcut with a debug port, opened by Explorer')
+  const env = await run('C:\\Windows\\System32\\reg.exe', ['query', 'HKCU\\Environment'])
+  console.log('HKCU\\Environment has AGY_*:', /AGY_/i.test(env.stdout))
+  console.log('this process has AGY_*:', Object.keys(process.env).some((name) => /^AGY_/i.test(name)))
+  writeConfig(gatewayConfig({ port: ports.A, key: keys.file, models: menu }))
+  const shortcut = path.join(work, 'Antigravity-port.lnk')
+  const script = [
+    '$shell = New-Object -ComObject WScript.Shell',
+    `$source = $shell.CreateShortcut('${app.shortcut.replace(/'/g, "''")}')`,
+    `$copy = $shell.CreateShortcut('${shortcut.replace(/'/g, "''")}')`,
+    '$copy.TargetPath = $source.TargetPath',
+    '$copy.WorkingDirectory = $source.WorkingDirectory',
+    "$copy.Arguments = '--remote-debugging-port=9320'",
+    '$copy.Save()',
+    '"target=" + $source.TargetPath',
+    '"workdir=" + $source.WorkingDirectory',
+    '"args=" + $source.Arguments',
+  ].join('; ')
+  const made = await run('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script])
+  console.log('shortcut copy:', oneLine(made.stdout + made.stderr))
+  currentTag = 'start-menu-port/startup'
+  const opened = await run('C:\\Windows\\explorer.exe', [shortcut], { timeoutMs: 30_000 })
+  console.log('explorer exit', opened.code)
+  const browser = await driveDesktop(chromium, 9320, 'start-menu-port')
+  await browser?.close().catch(() => {})
+  const parent = await run('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    "Get-CimInstance Win32_Process -Filter \"Name='Antigravity.exe'\" | Select-Object -First 1 | ForEach-Object { $p = Get-CimInstance Win32_Process -Filter (\"ProcessId=\" + $_.ParentProcessId); 'parent=' + $p.Name }"])
+  console.log('Antigravity parent process:', oneLine(parent.stdout + parent.stderr))
+  await killDesktop()
+}
+
 async function probeDesktop() {
   section('desktop: download and install')
   const app = await prepareDesktop()
@@ -531,6 +567,7 @@ async function main() {
   const target = process.argv[2]
   try {
     if (target === 'cli') await probeCli()
+    else if (target === 'start-menu') await probeStartMenu()
     else await probeDesktop()
   } catch (error) {
     console.log('probe error:', error && error.stack ? error.stack : error)

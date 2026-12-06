@@ -16,8 +16,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
-        target: [cli, desktop]
+        os: [windows-latest]
+        target: [start-menu]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
