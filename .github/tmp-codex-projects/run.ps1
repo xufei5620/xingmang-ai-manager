@@ -52,35 +52,36 @@ function Snap([string]$Label, [switch]$Shot) {
   if ($Shot) { node "$here\cdp.mjs" $port $Label shot } else { node "$here\cdp.mjs" $port $Label }
 }
 function Dump([string]$Label) { node "$here\state.mjs" $codexHome $Label }
-function Phase([string]$Label, [string]$Workspace, [string]$Second) {
-  Start-Codex $Workspace
+function Drive([string]$Action) { node "$here\drive.mjs" $port $Action }
+function Open-Workspace([string]$Workspace) {
+  $url = 'codex://threads/new?path=' + [Uri]::EscapeDataString($Workspace)
+  [ProbeActivation]::Activate($app, $url) | Out-Null
+  Write-Host "DEEPLINK $Workspace"
+  Start-Sleep -Seconds 12
+  Drive 'trust'
+}
+function Phase([string]$Label, [string]$Workspace) {
+  Start-Codex ''
+  Drive 'onboard'
   Snap "$Label-a" -Shot
-  if ($Second) {
-    $url = 'codex://threads/new?path=' + [Uri]::EscapeDataString($Second)
-    [ProbeActivation]::Activate($app, $url) | Out-Null
-    Write-Host "DEEPLINK $Second"
-    Start-Sleep -Seconds 20
+  if ($Workspace) {
+    Open-Workspace $Workspace
+    Drive 'onboard'
     Snap "$Label-b" -Shot
   }
   Stop-Codex
   Dump $Label
 }
 
-if ($Scenario -eq 'chatgpt') {
-  node "$here\fakeauth.mjs" $codexHome
-  Phase 'c1-chatgpt' 'C:\work\XmProjAlpha' ''
-  node "$here\keyauth.mjs" $codexHome
-  Phase 'c2-key-first' '' 'C:\work\XmProjBeta'
-  Phase 'c3-key-restart' '' ''
-  Phase 'c4-key-restart-again' '' ''
-} else {
-  node "$here\keyauth.mjs" $codexHome
-  Phase 'k1-key' 'C:\work\XmProjAlpha' ''
-  Phase 'k2-key-restart' '' ''
-  node "$here\legacy.mjs" $codexHome
-  Dump 'l0-legacy-seeded'
-  Phase 'l1-legacy-first' '' 'C:\work\XmProjGamma'
-  Phase 'l2-legacy-restart' '' ''
+node "$here\keyauth.mjs" $codexHome
+Phase 's1-key-new-project' 'C:\work\XmProjAlpha'
+Phase 's2-key-restart' ''
+if ($Scenario -eq 'switch') {
+  node "$here\owner.mjs" $codexHome
+  Dump 's3-before-owner-emulated'
+  Phase 's3-was-chatgpt-now-key' 'C:\work\XmProjBeta'
+  Phase 's4-restart' ''
+  Phase 's5-restart-again' ''
 }
 Get-ChildItem -Recurse "$env:LOCALAPPDATA\Packages\OpenAI.Codex_*\LocalCache\Local\Codex\Logs" -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object {
   Write-Host "LOG $($_.Name) $($_.Length)"

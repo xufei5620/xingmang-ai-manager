@@ -48,6 +48,8 @@ if (fs.existsSync(sqlitePath)) {
       const cols = db.prepare(`pragma table_info("${t.name}")`).all().map((c) => c.name)
       const rows = db.prepare(`select * from "${t.name}"`).all()
       console.log(`  [sqlite] ${t.name} rows=${rows.length} cols=${cols.join(',')}`)
+      const scopes = [...new Set(rows.map((r) => r.scope))]
+      console.log(`  [sqlite] scopes=${JSON.stringify(scopes)}`)
       const keyCol = cols.find((c) => /key/i.test(c)) ?? cols[0]
       const valCol = cols.find((c) => /value/i.test(c))
       if (keyCol && valCol) {
@@ -63,4 +65,19 @@ if (fs.existsSync(sqlitePath)) {
     }
     db.close()
   } catch (e) { console.log(`  sqlite error ${e.message}`) }
+}
+
+const appDb = path.join(home, 'state_5.sqlite')
+if (fs.existsSync(appDb)) {
+  try {
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(`file:${appDb.replace(/\\/g, '/')}?mode=ro`, { readOnly: true })
+    const tables = db.prepare("select name from sqlite_master where type='table'").all().map((t) => t.name)
+    console.log(`  [state_5] tables=${tables.join(',')}`)
+    for (const t of tables.filter((t) => /project/i.test(t))) {
+      const rows = db.prepare(`select * from "${t}" limit 20`).all()
+      console.log(`  [state_5] ${t} rows=${rows.length} ${JSON.stringify(rows).slice(0, 800)}`)
+    }
+    db.close()
+  } catch (e) { console.log(`  state_5 error ${e.message}`) }
 }
