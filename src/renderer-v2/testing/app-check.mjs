@@ -4170,6 +4170,21 @@ test('the images-and-videos guide choice signs in and lands on a new film on the
   } finally { await page.close() }
 })
 
+// 历史站那套只认历史账号，历史账号不能生成视频：没登录时引导里也不给「生成图片和视频」，免得选了去登录、登上又说不支持
+// （0.2.27 外部审查核实第 1 条）。星芒站那套没登录时照旧给。
+test('a signed-out history-site package does not offer the images-and-videos guide choice', async () => {
+  for (const [query, offered] of [['guest=1&apiPackage=1', false], ['guest=1', true]]) {
+    const page = await open(query)
+    try {
+      await page.getByTestId('welcome-steps').click()
+      await page.getByTestId('guide-route-chat').waitFor()
+      assert.equal(await page.getByTestId('guide-route-create').count(), offered ? 1 : 0, query)
+      await page.getByTestId('guide-pause').click()
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
 test('closing the login box from the images-and-videos choice does not send a later login to a film on the create page', async () => {
   const page = await open('guest=1')
   try {
