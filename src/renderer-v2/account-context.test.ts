@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { accountKeyQuota, accountOrigin, accountScope, accountSiteId, sessionRestoreRetrying, sessionRestoring, sessionScope, signedInSiteId, siteIdForOrigin, visibleAccountTab } from './account-context'
+import { accountKeyQuota, accountOrigin, accountScope, accountSiteId, featureSiteId, sessionRestoreRetrying, sessionRestoring, sessionScope, signedInSiteId, siteIdForOrigin, visibleAccountTab } from './account-context'
 
 describe('renderer account ownership', () => {
   it('retains Sub2API fractional dollar limits and never rounds a limited key to unlimited', () => {
@@ -90,6 +90,17 @@ describe('renderer account scope while the startup restore is still running', ()
     expect(signedInSiteId({ authenticated: false, siteId: 'solov', restoring: { account: { siteId: 'solov', userId: 42 } } })).toBe('solov')
     expect(signedInSiteId({ authenticated: false, siteId: 'solov', restoring: { account: null } })).toBeNull()
     expect(signedInSiteId({ authenticated: false, siteId: 'solov' })).toBeNull()
+  })
+
+  // 历史站那套没登录时引导里不该给「生成图片和视频」（0.2.27 外部审查核实第 1 条）：访客按这套包认的那种账号算，
+  // 登着或正在恢复的照旧按账号算。
+  it('judges account-only features by the package account for a guest and by the account otherwise', () => {
+    expect(featureSiteId({ authenticated: false, siteId: 'solov' }, 'solov-api')).toBe('solov-api')
+    expect(featureSiteId({ authenticated: false }, 'solov')).toBe('solov')
+    expect(featureSiteId({ authenticated: false, siteId: 'solov', restoring: { account: null } }, 'solov-api')).toBe('solov-api')
+    expect(featureSiteId(restored, 'solov')).toBe('solov-api')
+    expect(featureSiteId({ authenticated: true, siteId: 'solov' }, 'solov-api')).toBe('solov')
+    expect(featureSiteId({ authenticated: false, siteId: 'solov', restoring: { account: { siteId: 'solov-api', userId: 42 }, retrying: true } }, 'solov')).toBe('solov-api')
   })
 
   it('treats a session without the restoring mark as settled', () => {
