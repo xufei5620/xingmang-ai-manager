@@ -40,23 +40,25 @@ vi.mock('./desktop-package-bucket', async (importOriginal) => {
   return { ...original, downloadDesktopBucketPackage: vi.fn(original.downloadDesktopBucketPackage) }
 })
 
-const feedUrl = 'https://github.com/anomalyco/opencode/releases/latest/download/latest-mac.yml'
-const pinnedFeedUrl = 'https://github.com/anomalyco/opencode/releases/download/v1.18.34/latest-mac.yml'
-// OpenCode stopped publishing the Tauri latest.json with 1.19.5 (2026-10-28); GitHub still redirects to it, then 404s.
-const retiredFeedUrl = 'https://github.com/anomalyco/opencode/releases/latest/download/latest.json'
-const pinnedRetiredFeedUrl = 'https://github.com/anomalyco/opencode/releases/download/v1.18.34/latest.json'
+const feedUrl = 'https://github.com/anomalyco/opencode/releases/latest/download/SHA256SUMS'
+const taggedFeedUrl = (version: string) => `https://github.com/anomalyco/opencode/releases/download/v${version}/SHA256SUMS`
+const pinnedFeedUrl = taggedFeedUrl('1.18.34')
+// OpenCode stopped publishing the Tauri latest.json with 1.19.5 (2026-10-28) and latest-mac.yml with 2.2.0
+// (#2275); GitHub still redirects to both, then 404s.
+const retiredFeedUrls = ['latest.json', 'latest-mac.yml'].map((name) => `https://github.com/anomalyco/opencode/releases/latest/download/${name}`)
 const packageUrl = (architecture: string) => `https://github.com/anomalyco/opencode/releases/download/v1.18.34/opencode-desktop-mac-${architecture}.app.tar.gz`
 const assetUrl = (name: string) => `https://release-assets.githubusercontent.com/github-production-release-asset/1/${name}?sp=r&sig=abc`
 const archiveBytes = Buffer.alloc(256 * 1024, 3)
+const archiveDigest = createHash('sha256').update(archiveBytes).digest('hex')
+const macPackages = ['opencode-desktop-mac-arm64.app.tar.gz', 'opencode-desktop-mac-x64.app.tar.gz']
 
-/** latest-mac.yml as OpenCode's finalize-latest-yml.ts writes it: the electron-updater zips and dmgs of both chips. */
-function feed(options: { version?: string, files?: readonly string[] } = {}) {
-  const files = options.files ?? ['opencode-desktop-mac-arm64.zip', 'opencode-desktop-mac-arm64.dmg', 'opencode-desktop-mac-x64.zip', 'opencode-desktop-mac-x64.dmg']
+/** SHA256SUMS as OpenCode's publish-github-release.sh writes it: sha256sum of every asset of the release. */
+function sums(options: { files?: readonly string[], digest?: string } = {}) {
   return [
-    `version: ${options.version ?? '1.18.34'}`,
-    'files:',
-    ...files.flatMap((file) => [`  - url: ${file}`, `    sha512: ${Buffer.from(file).toString('base64')}`, '    size: 150173778']),
-    "releaseDate: '2026-10-28T05:59:42.651Z'",
+    `${'1'.repeat(64)}  opencode-darwin-arm64.zip`,
+    ...(options.files ?? macPackages).map((file) => `${options.digest ?? archiveDigest}  ${file}`),
+    `${'2'.repeat(64)}  opencode-desktop-mac-arm64.dmg`,
+    `${'3'.repeat(64)}  opencode-desktop-mac-arm64.zip`,
     '',
   ].join('\n')
 }
@@ -67,6 +69,8 @@ function redirect(location: string): Response {
 
 interface FakeNetworkOptions {
   feedBody?: string
+  /** The release GitHub's latest-release redirect names; null when it goes straight to the asset host. */
+  feedVersion?: string | null
   failPackage?: boolean
 }
 
@@ -76,10 +80,9 @@ function fakeNetwork(options: FakeNetworkOptions = {}) {
     const url = String(input)
     requested.push(url)
     expect(init?.redirect).toBe('manual')
-    if (url === feedUrl) return redirect(pinnedFeedUrl)
-    if (url === pinnedFeedUrl) return redirect(assetUrl('latest-mac.yml'))
-    if (url === assetUrl('latest-mac.yml')) return new Response(options.feedBody ?? feed(), { headers: { 'content-type': 'application/octet-stream' } })
-    if (url === retiredFeedUrl) return redirect(pinnedRetiredFeedUrl)
+    if (url === feedUrl) return redirect(options.feedVersion === null ? assetUrl('SHA256SUMS') : taggedFeedUrl(options.feedVersion ?? '1.18.34'))
+    if (/^https:\/\/github\.com\/anomalyco\/opencode\/releases\/download\/[^/]+\/SHA256SUMS$/.test(url)) return redirect(assetUrl('SHA256SUMS'))
+    if (url === assetUrl('SHA256SUMS')) return new Response(options.feedBody ?? sums(), { headers: { 'content-type': 'application/octet-stream' } })
     if (url.endsWith('.app.tar.gz')) return redirect(assetUrl(path.posix.basename(url)))
     if (url.startsWith(assetUrl('opencode-desktop-mac-').split('?')[0])) {
       if (options.failPackage) throw new TypeError('fetch failed')
@@ -256,9 +259,11 @@ describe('macOS desktop app installer', () => {
 
   it('follows GitHub release redirects hop by hop and refuses any hop off the allow-list', async () => {
     const network = fakeNetwork()
-    const response = await fetchMacosDesktopResource('opencode', feedUrl, {}, network.fetch)
+    const visited: string[] = []
+    const response = await fetchMacosDesktopResource('opencode', feedUrl, {}, network.fetch, (hop) => visited.push(hop.href))
     expect(response.status).toBe(200)
-    expect(network.requested).toEqual([feedUrl, pinnedFeedUrl, assetUrl('latest-mac.yml')])
+    expect(network.requested).toEqual([feedUrl, pinnedFeedUrl, assetUrl('SHA256SUMS')])
+    expect(visited).toEqual(network.requested)
 
     const elsewhere = (async () => redirect('https://example.com/opencode.tar.gz')) as typeof globalThis.fetch
     await expect(fetchMacosDesktopResource('opencode', packageUrl('arm64'), {}, elsewhere)).rejects.toThrow('example.com')
@@ -348,13 +353,13 @@ describe('macOS desktop app installer', () => {
     expect(f.progress.slice(-2)).toEqual(['正在校验下载的安装包是否为完整的官方版本', '正在放入「应用程序」'])
   })
 
-  it.skipIf(process.platform === 'win32')('installs a release that ships latest-mac.yml but no latest.json, like OpenCode 1.19.5', async () => {
-    const f = setup({ feedBody: feed({ version: '1.19.5' }) })
+  it.skipIf(process.platform === 'win32')('installs a release that ships SHA256SUMS but no latest-mac.yml, like OpenCode 2.4.5', async () => {
+    const f = setup({ feedVersion: '2.4.5' })
     const installed = await installMacosDesktopApp(f.options)
-    expect(installed).toEqual({ version: '1.19.5', path: path.posix.join(f.applications, 'OpenCode.app') })
-    expect(f.requested.slice(0, 3)).toEqual([feedUrl, pinnedFeedUrl, assetUrl('latest-mac.yml')])
-    expect(f.requested).toContain('https://github.com/anomalyco/opencode/releases/download/v1.19.5/opencode-desktop-mac-arm64.app.tar.gz')
-    expect(f.requested.some((url) => url.endsWith('/latest.json') || url.endsWith('.zip'))).toBe(false)
+    expect(installed).toEqual({ version: '2.4.5', path: path.posix.join(f.applications, 'OpenCode.app') })
+    expect(f.requested.slice(0, 3)).toEqual([feedUrl, taggedFeedUrl('2.4.5'), assetUrl('SHA256SUMS')])
+    expect(f.requested).toContain('https://github.com/anomalyco/opencode/releases/download/v2.4.5/opencode-desktop-mac-arm64.app.tar.gz')
+    expect(f.requested.some((url) => retiredFeedUrls.includes(url) || url.endsWith('.zip'))).toBe(false)
   })
 
   it.skipIf(process.platform === 'win32')('picks the Intel package on an Intel Mac', async () => {
@@ -382,12 +387,23 @@ describe('macOS desktop app installer', () => {
     expect(fs.readdirSync(path.join(f.applications, 'OpenCode.app'))).toEqual([])
   })
 
-  it.skipIf(process.platform === 'win32')('refuses a feed that points the package anywhere but its fixed release address', async () => {
-    const f = setup({ feedBody: feed({ files: ['opencode-desktop-mac-x64.zip', 'https://github.com/anomalyco/opencode/releases/download/v1.18.34/other.zip'] }) })
+  it.skipIf(process.platform === 'win32')('refuses SHA256SUMS that does not list this Mac\'s package', async () => {
+    const f = setup({ feedBody: sums({ files: ['opencode-desktop-mac-x64.app.tar.gz', 'opencode-desktop-mac-arm64.zip'] }) })
     const error = await failure(installMacosDesktopApp(f.options))
     expect(error.message).toBe('OpenCode 安装失败，请再次点击「安装」。')
     expect(error.detail).toContain('没有这台 Mac 能用的安装包')
     expect(f.requested.some((url) => url.includes('.tar.gz'))).toBe(false)
+    expect(stagingLeftovers(f.home)).toEqual([])
+  })
+
+  it.skipIf(process.platform === 'win32')('deletes a downloaded package whose SHA-256 is not the one SHA256SUMS lists, before unpacking it', async () => {
+    const f = setup({ feedBody: sums({ digest: 'f'.repeat(64) }) })
+    const error = await failure(installMacosDesktopApp(f.options))
+    expect(error.message).toBe(macosDesktopNotOfficialMessage)
+    expect(error.detail).toContain('SHA-256')
+    expect(f.requested).toContain(assetUrl('opencode-desktop-mac-arm64.app.tar.gz'))
+    expect(f.plans).toEqual([])
+    expect(fs.readdirSync(f.applications)).toEqual([])
     expect(stagingLeftovers(f.home)).toEqual([])
   })
 
@@ -1920,7 +1936,7 @@ describe('measuring the vendor route on a Mac', () => {
     expect(speed).toEqual({ bytesPerMs: expect.any(Number), totalBytes: archiveBytes.byteLength })
     expect(speed?.bytesPerMs).toBeGreaterThan(0)
     expect(network.requested).toEqual([
-      feedUrl, pinnedFeedUrl, assetUrl('latest-mac.yml'), packageUrl('arm64'), assetUrl('opencode-desktop-mac-arm64.app.tar.gz'),
+      feedUrl, pinnedFeedUrl, assetUrl('SHA256SUMS'), packageUrl('arm64'), assetUrl('opencode-desktop-mac-arm64.app.tar.gz'),
     ])
   })
 
@@ -1935,33 +1951,45 @@ describe('measuring the vendor route on a Mac', () => {
     expect(speed?.bytesPerMs).toBeLessThanOrEqual(archiveBytes.byteLength / 200)
   })
 
-  it('takes the version only from a latest-mac.yml that lists this Mac\'s zip, and never asks for the retired latest.json', async () => {
-    const zips = ['opencode-desktop-mac-arm64.zip', 'opencode-desktop-mac-x64.zip']
-    for (const [body, accepted] of [
-      [feed(), true],
-      [feed({ files: ['https://github.com/anomalyco/opencode/releases/download/v1.18.34/opencode-desktop-mac-arm64.zip'] }), true],
-      [feed().replace('version: 1.18.34', "version: '1.18.34'"), true],
-      [feed().replace(/\n/g, '\r\n'), true],
-      [feed({ files: ['opencode-desktop-mac-x64.zip', 'opencode-desktop-mac-arm64.dmg'] }), false],
-      [feed({ files: ['https://github.com/anomalyco/opencode/releases/download/v1.18.33/opencode-desktop-mac-arm64.zip'] }), false],
-      [feed({ files: ['https://example.com/opencode-desktop-mac-arm64.zip'] }), false],
-      [feed({ version: 'v1.18.34', files: zips }), false],
-      [feed({ version: '1.18.34-beta.1', files: zips }), false],
-      [`version: 1.18.35\n${feed()}`, false],
-      [feed().replace('version: 1.18.34', '  version: 1.18.34'), false],
-      [JSON.stringify({ version: '1.18.34', platforms: { 'darwin-aarch64': { url: packageUrl('arm64') } } }), false],
-      ['', false],
-    ] as const) {
-      const network = fakeNetwork({ feedBody: body })
+  it('takes the version only from the tag GitHub redirects to and the digest only from this Mac\'s line, never asking a retired feed', async () => {
+    const cases: Array<[FakeNetworkOptions, boolean]> = [
+      [{}, true],
+      [{ feedVersion: '2.4.5' }, true],
+      [{ feedBody: sums().replace(/\n/g, '\r\n') }, true],
+      [{ feedBody: sums().replace('  opencode-desktop-mac-arm64.app.tar.gz', ' *opencode-desktop-mac-arm64.app.tar.gz') }, true],
+      [{ feedBody: sums({ files: ['opencode-desktop-mac-arm64.app.tar.gz'] }) }, true],
+      [{ feedBody: sums({ files: ['opencode-desktop-mac-x64.app.tar.gz'] }) }, false],
+      [{ feedBody: sums({ files: [...macPackages, 'opencode-desktop-mac-arm64.app.tar.gz'] }) }, false],
+      [{ feedBody: sums({ files: ['opencode-desktop-mac-arm64.zip', 'opencode-desktop-mac-arm64.dmg'] }) }, false],
+      [{ feedBody: sums({ files: ['v1.18.34/opencode-desktop-mac-arm64.app.tar.gz'] }) }, false],
+      [{ feedBody: sums({ digest: archiveDigest.toUpperCase() }) }, false],
+      [{ feedBody: sums({ digest: archiveDigest.slice(1) }) }, false],
+      [{ feedVersion: null }, false],
+      [{ feedVersion: '1.18.34-beta.1' }, false],
+      [{ feedVersion: '1.18' }, false],
+      [{ feedBody: 'version: 1.18.34\nfiles:\n  - url: opencode-desktop-mac-arm64.zip\n' }, false],
+      [{ feedBody: '' }, false],
+    ]
+    for (const [options, accepted] of cases) {
+      const network = fakeNetwork(options)
       const speed = await measureMacosDesktopVendorSpeed('opencode', { architecture: 'arm64', systemVersion: null }, network.fetch, signal)
-      expect({ body, accepted: speed !== null }).toEqual({ body, accepted })
-      expect(network.requested.includes(packageUrl('arm64'))).toBe(accepted)
-      expect(network.requested.some((url) => url.endsWith('/latest.json'))).toBe(false)
+      expect({ options, accepted: speed !== null }).toEqual({ options, accepted })
+      expect(network.requested.some((url) => url.endsWith('opencode-desktop-mac-arm64.app.tar.gz'))).toBe(accepted)
+      expect(network.requested.some((url) => retiredFeedUrls.includes(url))).toBe(false)
     }
+
+    // Two releases named on the way: which one is latest cannot be told.
+    const network = fakeNetwork()
+    const twoTags = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input) === pinnedFeedUrl) return redirect(taggedFeedUrl('1.18.35'))
+      return network.fetch(input, init)
+    }) as typeof globalThis.fetch
+    await expect(measureMacosDesktopVendorSpeed('opencode', { architecture: 'arm64', systemVersion: null }, twoTags, signal)).resolves.toBeNull()
+    expect(network.requested).toEqual([feedUrl, taggedFeedUrl('1.18.35'), assetUrl('SHA256SUMS')])
   })
 
   it('cannot measure when the feed offers nothing for this Mac, and asks for no package', async () => {
-    const network = fakeNetwork({ feedBody: feed({ files: [] }) })
+    const network = fakeNetwork({ feedBody: sums({ files: [] }) })
     await expect(measureMacosDesktopVendorSpeed('opencode', { architecture: 'arm64', systemVersion: null }, network.fetch, signal)).resolves.toBeNull()
     expect(network.requested.some((url) => url.includes('.app.tar.gz'))).toBe(false)
   })
