@@ -9454,6 +9454,30 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(accountService.revokeOtherLoginSessions).toHaveBeenCalledWith()
     })
 
+    // 外部审查五-新3：充值那条早就核对下单期间换没换账号，订阅那条漏了。服务器回来的是上一个账号的订单，
+    // 这时弹付款页，客户会替上一个账号付钱。
+    it.each([
+      ['account:create-topup-payment', { amount: 20, paymentMethod: 'alipay' }],
+      ['account:create-subscription-payment', { planId: 3, provider: 'stripe' }],
+    ] as const)('does not open the %s checkout once the account changed while the order was being created', async (channel, input) => {
+      const accountService = accountServiceStub()
+      let revision = 0
+      vi.mocked(accountService.getSessionRevision!).mockImplementation(() => revision)
+      vi.mocked(accountService.createTopupPayment).mockImplementation(async () => {
+        revision = 1
+        return { kind: 'url', url: 'https://pay.example.com/checkout', tradeNo: 'trade-previous', expiresAt: null }
+      })
+      vi.mocked(accountService.createSubscriptionPayment).mockImplementation(async () => {
+        revision = 1
+        return { kind: 'url', url: 'https://checkout.example.com/session', tradeNo: 'subscription-previous', expiresAt: null }
+      })
+      const { paymentWindow } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService)
+
+      await expect(electronMocks.handlers.get(channel)!(trustedEvent(), input)).rejects.toThrow('账号刚刚切换，请重试')
+      expect(paymentWindow.open).not.toHaveBeenCalled()
+      expect(paymentWindow.openUrl).not.toHaveBeenCalled()
+    })
+
     it('closes the payment window from the recharge page like its own close button, keeping the order confirmation alive', async () => {
       const { paymentWindow } = register()
 
