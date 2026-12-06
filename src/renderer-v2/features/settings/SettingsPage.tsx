@@ -75,6 +75,7 @@ import {
   type DataTransferWorksOutcome,
 } from '../app/data-transfer'
 import { useBackgroundWork } from '../../background-work'
+import { createLatestRequest, useLatestRequest, type LatestRequest } from '../../latest-request'
 import type { V2Bridge } from '../../types'
 import type { ClaudeToggleResult, DataTransferImportPreview, DataTransferWorksSummary } from '../../../../electron/ipc-contract'
 import type { PlatformSystemState } from '../../../../electron/platform/contract'
@@ -217,6 +218,37 @@ export function OnboardingTourRow({ replayTour }: { replayTour: () => void }) {
   )
 }
 
+/**
+ * 窗口回到前台重读「关闭窗口时」的请求纪元守卫（AGENTS.md T6）：既防连续两次 focus / visibilitychange 慢读盖快读，
+ * 也防重读在途时用户改了设置并很快保存完（pending 已归零），慢旧的 getSettings() 回来把刚保存的新值盖回去。
+ */
+export function createCloseBehaviorRefresher(options: {
+  request?: LatestRequest
+  isVisible?: () => boolean
+  isWriting: () => boolean
+  getSettings: () => Promise<Pick<AppSettings, 'closeBehavior'>>
+  applyCloseBehavior: (closeBehavior: AppSettings['closeBehavior']) => void
+}) {
+  const request = options.request ?? createLatestRequest()
+  return {
+    refresh(): Promise<void> {
+      if (options.isVisible && !options.isVisible()) return Promise.resolve()
+      if (options.isWriting()) return Promise.resolve()
+      const current = request.begin()
+      return options
+        .getSettings()
+        .then((latest) => {
+          if (!current() || options.isWriting()) return
+          options.applyCloseBehavior(latest.closeBehavior)
+        })
+        .catch(() => undefined)
+    },
+    invalidate(): void {
+      request.invalidate()
+    },
+  }
+}
+
 export function SettingsPage({
   api,
   navigate,
@@ -238,7 +270,9 @@ export function SettingsPage({
   /** 备份卡恢复成功后回调，用来让首页重读配置。 */
   onBackupRestored?: Parameters<typeof BackupCard>[0]['onRestored']
 }) {
+  const closeBehaviorRequest = useLatestRequest()
   const load = useCallback(async () => {
+    closeBehaviorRequest.invalidate()
     const [settings, capabilities, update] = await Promise.all([
       api.getSettings(),
       api.getWindowCapabilities(),
@@ -246,7 +280,7 @@ export function SettingsPage({
       api.getUpdateState().catch(() => null),
     ])
     return { settings, capabilities, update }
-  }, [api])
+  }, [api, closeBehaviorRequest])
   const resource = useResource(load)
   const setResourceData = resource.setData
   useEffect(() => {
@@ -398,27 +432,32 @@ export function SettingsPage({
   pendingRef.current = pending
   // 关闭询问框里勾了「记住我的选择」是主进程直接写的设置。窗口缩到托盘再点开时，
   // 这一页可能还开着旧的「每次询问」，想改回来点它也没反应，所以回到窗口时重读这一项。
-  useEffect(() => {
-    function refreshCloseBehavior() {
-      if (document.visibilityState !== 'visible') return
-      void api
-        .getSettings()
-        .then((latest) => {
-          if (pendingRef.current > 0) return
+  const closeBehaviorRefresher = useMemo(
+    () =>
+      createCloseBehaviorRefresher({
+        request: closeBehaviorRequest,
+        isVisible: () => document.visibilityState === 'visible',
+        isWriting: () => pendingRef.current > 0,
+        getSettings: () => api.getSettings(),
+        applyCloseBehavior: (closeBehavior) => {
           resource.setData((previous) =>
-            previous &&
-            previous.settings.closeBehavior !== latest.closeBehavior
+            previous && previous.settings.closeBehavior !== closeBehavior
               ? {
                   ...previous,
                   settings: {
                     ...previous.settings,
-                    closeBehavior: latest.closeBehavior,
+                    closeBehavior,
                   },
                 }
               : previous,
           )
-        })
-        .catch(() => undefined)
+        },
+      }),
+    [api, closeBehaviorRequest, resource.setData],
+  )
+  useEffect(() => {
+    function refreshCloseBehavior() {
+      void closeBehaviorRefresher.refresh()
     }
     window.addEventListener('focus', refreshCloseBehavior)
     document.addEventListener('visibilitychange', refreshCloseBehavior)
@@ -426,7 +465,7 @@ export function SettingsPage({
       window.removeEventListener('focus', refreshCloseBehavior)
       document.removeEventListener('visibilitychange', refreshCloseBehavior)
     }
-  }, [api, resource.setData])
+  }, [closeBehaviorRefresher])
   const [saveError, setSaveError] = useState('')
   const [shortcuts, setShortcuts] = useState(false)
   // 显示方式要重开软件才生效：改完就在这一行下面给「现在重开」「稍后」。
@@ -460,6 +499,8 @@ export function SettingsPage({
   )
   // quiet：导入时设置只是其中一半，存好了由导入那句一起说，不另弹「已保存」。
   const update = async (patch: Omit<SettingsUpdate, 'version'>, options?: { quiet?: boolean }) => {
+    closeBehaviorRefresher.invalidate()
+    pendingRef.current += 1
     setPending((value) => value + 1)
     setSaveError('')
     try {
@@ -470,6 +511,7 @@ export function SettingsPage({
       setSaveError(errorMessage(error))
       return false
     } finally {
+      pendingRef.current = Math.max(0, pendingRef.current - 1)
       setPending((value) => value - 1)
     }
   }

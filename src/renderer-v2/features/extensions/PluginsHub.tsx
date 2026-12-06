@@ -1114,10 +1114,14 @@ export function PluginsHub({
         title={`从所有工具里移除「${removing?.name ?? ''}」？`}
         testId="hub-remove-dialog"
         busy={operation.busy === 'hub-remove'}
-        onClose={() => setRemoving(null)}
+        onClose={() => {
+          if (operation.busy !== 'hub-remove') setRemoving(null)
+        }}
         footer={
           <>
-            <Button onClick={() => setRemoving(null)}>取消</Button>
+            <Button onClick={() => setRemoving(null)} disabled={operation.busy === 'hub-remove'}>
+              取消
+            </Button>
             <Button
               variant="danger"
               icon={Trash2}
@@ -1138,93 +1142,175 @@ export function PluginsHub({
         {operation.busy && operation.busy !== 'hub-remove' && <p role="status" data-testid="hub-remove-busy">上一操作尚未完成，请完成后再移除。</p>}
         <ResultNotice error={operation.error} detail={operation.detail} target={extensionFailureTarget(operation.failed)} />
       </Dialog>
-      <Dialog
-        open={Boolean(deletion)}
-        title={
-          deletion?.install.item.kind === 'plugin'
-            ? `卸载「${deletion.install.item.name}」？`
-            : `从 ${deletion ? extensionToolName(deletion.install.provider, codexViaDesktop) : ''} 移除「${deletion?.install.item.name ?? ''}」？`
-        }
+      <HubDeleteConfirmDialog
+        deletion={deletion}
+        codexViaDesktop={codexViaDesktop}
+        busy={operation.busy === 'delete'}
+        otherBusy={Boolean(operation.busy) && operation.busy !== 'delete'}
+        error={operation.error}
+        detail={operation.detail}
+        failed={operation.failed}
         onClose={() => setDeletion(null)}
-        footer={
-          <>
-            <Button onClick={() => setDeletion(null)}>取消</Button>
-            <Button
-              variant="danger"
-              icon={Trash2}
-              loading={operation.busy === 'delete'}
-              disabled={Boolean(operation.busy) && operation.busy !== 'delete'}
-              onClick={() => {
-                const open = deletion
-                if (!open) return
-                const toolName = extensionToolName(open.install.provider, codexViaDesktop)
-                void operation.execute(
-                  'delete',
-                  async () => {
-                    await runExtensionAction(api, open.install.item, 'uninstall', nativeSkill(open.install))
-                    setDeletion(null)
-                    await reload()
-                  },
-                  open.install.item.kind === 'plugin' ? `已卸载「${open.install.item.name}」` : `已从 ${toolName} 移除「${open.install.item.name}」`,
-                )
-              }}
-              testId="hub-delete-confirm"
-            >
-              {deletion?.install.item.kind === 'plugin' ? '卸载' : '移除'}
-            </Button>
-          </>
-        }
-      >
-        <p>
-          {deletion?.install.item.kind === 'plugin'
-            ? '插件中的技能、命令和连接将一并移除。'
-            : deletion?.install.item.kind === 'skill'
-              ? '其他工具里的不受影响。以后要用，再「从文件夹导入」一次。'
-              : deletion?.entry.group === 'custom'
-                ? '其他工具里的不受影响。自己加的要重新填一遍。'
-                : '其他工具中的不受影响。如需使用，可重新安装。'}
-        </p>
-        {operation.busy && operation.busy !== 'delete' && (
-          <p role="status" data-testid="hub-delete-busy">
-            {deletion?.install.item.kind === 'plugin' ? '上一操作尚未完成，请完成后再卸载。' : '上一操作尚未完成，请完成后再移除。'}
-          </p>
-        )}
-        <ResultNotice error={operation.error} detail={operation.detail} target={extensionFailureTarget(operation.failed)} />
-      </Dialog>
-      <Dialog
-        open={marketRemoval !== null}
-        title={`移除市场「${marketRemoval ?? ''}」？`}
+        onConfirm={() => {
+          const open = deletion
+          if (!open) return
+          const toolName = extensionToolName(open.install.provider, codexViaDesktop)
+          void operation.execute(
+            'delete',
+            async () => {
+              await runExtensionAction(api, open.install.item, 'uninstall', nativeSkill(open.install))
+              setDeletion(null)
+              await reload()
+            },
+            open.install.item.kind === 'plugin' ? `已卸载「${open.install.item.name}」` : `已从 ${toolName} 移除「${open.install.item.name}」`,
+          )
+        }}
+      />
+      <HubMarketRemoveDialog
+        marketRemoval={marketRemoval}
+        busy={operation.busy === 'market-delete'}
+        otherBusy={Boolean(operation.busy) && operation.busy !== 'market-delete'}
+        error={operation.error}
+        detail={operation.detail}
+        failed={operation.failed}
         onClose={() => setMarketRemoval(null)}
-        testId="plugins-market-delete-dialog"
-        footer={
-          <>
-            <Button onClick={() => setMarketRemoval(null)}>取消</Button>
-            <Button
-              variant="danger"
-              icon={Trash2}
-              loading={operation.busy === 'market-delete'}
-              disabled={Boolean(operation.busy) && operation.busy !== 'market-delete'}
-              onClick={() => {
-                if (marketRemoval !== null)
-                  void operation.execute('market-delete', async () => {
-                    await api.removeMarketplace(marketRemoval)
-                    setMarketRemoval(null)
-                    await reload()
-                  })
-              }}
-              testId="plugins-market-delete-confirm"
-            >
-              移除
-            </Button>
-          </>
-        }
-      >
-        <p>移除后，该市场将不再显示在列表中，如需使用需重新添加。</p>
-        {operation.busy && operation.busy !== 'market-delete' && (
-          <p role="status" data-testid="plugins-market-delete-busy">上一操作尚未完成，请完成后再移除。</p>
-        )}
-        <ResultNotice error={operation.error} detail={operation.detail} target={extensionFailureTarget(operation.failed)} />
-      </Dialog>
+        onConfirm={() => {
+          if (marketRemoval !== null)
+            void operation.execute('market-delete', async () => {
+              await api.removeMarketplace(marketRemoval)
+              setMarketRemoval(null)
+              await reload()
+            })
+        }}
+      />
     </section>
+  )
+}
+
+export function HubDeleteConfirmDialog({
+  deletion,
+  codexViaDesktop,
+  busy,
+  otherBusy,
+  error,
+  detail,
+  failed,
+  onClose,
+  onConfirm,
+}: {
+  deletion: { entry: HubEntry; install: HubEntry['installs'][number] } | null
+  codexViaDesktop: boolean
+  busy: boolean
+  otherBusy: boolean
+  error?: string
+  detail?: string
+  failed?: Parameters<typeof extensionFailureTarget>[0]
+  onClose: () => void
+  onConfirm: () => void
+}) {
+  function close() {
+    if (!busy) onClose()
+  }
+  return (
+    <Dialog
+      open={Boolean(deletion)}
+      title={
+        deletion?.install.item.kind === 'plugin'
+          ? `卸载「${deletion.install.item.name}」？`
+          : `从 ${deletion ? extensionToolName(deletion.install.provider, codexViaDesktop) : ''} 移除「${deletion?.install.item.name ?? ''}」？`
+      }
+      testId="hub-delete-dialog"
+      busy={busy}
+      onClose={close}
+      footer={
+        <>
+          <Button onClick={close} disabled={busy}>
+            取消
+          </Button>
+          <Button
+            variant="danger"
+            icon={Trash2}
+            loading={busy}
+            disabled={otherBusy}
+            onClick={onConfirm}
+            testId="hub-delete-confirm"
+          >
+            {deletion?.install.item.kind === 'plugin' ? '卸载' : '移除'}
+          </Button>
+        </>
+      }
+    >
+      <p>
+        {deletion?.install.item.kind === 'plugin'
+          ? '插件中的技能、命令和连接将一并移除。'
+          : deletion?.install.item.kind === 'skill'
+            ? '其他工具里的不受影响。以后要用，再「从文件夹导入」一次。'
+            : deletion?.entry.group === 'custom'
+              ? '其他工具里的不受影响。自己加的要重新填一遍。'
+              : '其他工具中的不受影响。如需使用，可重新安装。'}
+      </p>
+      {otherBusy && (
+        <p role="status" data-testid="hub-delete-busy">
+          {deletion?.install.item.kind === 'plugin' ? '上一操作尚未完成，请完成后再卸载。' : '上一操作尚未完成，请完成后再移除。'}
+        </p>
+      )}
+      <ResultNotice error={error} detail={detail} target={extensionFailureTarget(failed ?? '')} />
+    </Dialog>
+  )
+}
+
+export function HubMarketRemoveDialog({
+  marketRemoval,
+  busy,
+  otherBusy,
+  error,
+  detail,
+  failed,
+  onClose,
+  onConfirm,
+}: {
+  marketRemoval: string | null
+  busy: boolean
+  otherBusy: boolean
+  error?: string
+  detail?: string
+  failed?: Parameters<typeof extensionFailureTarget>[0]
+  onClose: () => void
+  onConfirm: () => void
+}) {
+  function close() {
+    if (!busy) onClose()
+  }
+  return (
+    <Dialog
+      open={marketRemoval !== null}
+      title={`移除市场「${marketRemoval ?? ''}」？`}
+      busy={busy}
+      onClose={close}
+      testId="plugins-market-delete-dialog"
+      footer={
+        <>
+          <Button onClick={close} disabled={busy}>
+            取消
+          </Button>
+          <Button
+            variant="danger"
+            icon={Trash2}
+            loading={busy}
+            disabled={otherBusy}
+            onClick={onConfirm}
+            testId="plugins-market-delete-confirm"
+          >
+            移除
+          </Button>
+        </>
+      }
+    >
+      <p>移除后，该市场将不再显示在列表中，如需使用需重新添加。</p>
+      {otherBusy && (
+        <p role="status" data-testid="plugins-market-delete-busy">上一操作尚未完成，请完成后再移除。</p>
+      )}
+      <ResultNotice error={error} detail={detail} target={extensionFailureTarget(failed ?? '')} />
+    </Dialog>
   )
 }
