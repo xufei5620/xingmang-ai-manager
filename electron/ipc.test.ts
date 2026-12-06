@@ -9465,7 +9465,13 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       vi.mocked(accountService.getSessionRevision!).mockImplementation(() => revision)
       vi.mocked(accountService.createTopupPayment).mockImplementation(async () => {
         revision = 1
-        return { kind: 'url', url: 'https://pay.example.com/checkout', tradeNo: 'trade-previous', expiresAt: null }
+        return {
+          action: 'https://pay.example.com/submit',
+          allowedOrigin: 'https://pay.example.com',
+          method: 'POST',
+          fields: [{ name: 'sign', value: 'signed' }],
+          tradeNo: 'trade-previous',
+        }
       })
       vi.mocked(accountService.createSubscriptionPayment).mockImplementation(async () => {
         revision = 1
