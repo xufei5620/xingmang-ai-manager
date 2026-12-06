@@ -1549,9 +1549,10 @@ test('full App preserves the fixed desktop columns and renders only the new rend
       assert.equal(actionGeometry.pageHeadAlign, 'flex-start')
       assert.ok(Math.abs(actionGeometry.topCenterOffset) <= 1)
       assert.equal(actionGeometry.homeTopOffset, 4)
-      // Gemini CLI 下线后少了它那一行。
-      assert.equal(await page.locator('[data-testid^="tool-row-"]').count(), 7)
+      // Gemini CLI 下线、OpenCode 下架（2026-12-06）后各少了一行。
+      assert.equal(await page.locator('[data-testid^="tool-row-"]').count(), 6)
       assert.equal(await page.getByTestId('tool-row-gemini').count(), 0)
+      assert.equal(await page.getByTestId('tool-row-opencode').count(), 0)
       await page.getByRole('button', { name: '关闭公告提示' }).click()
       await page.screenshot({ path: path.join(artifacts, `home-${theme}.png`) })
       await page.getByTestId('sidebar-collapse').click()
