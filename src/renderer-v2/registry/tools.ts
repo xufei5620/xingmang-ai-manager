@@ -1,5 +1,5 @@
 import { cliCatalog, providerConfigDirectoryNames, type ActiveProviderId } from '../../../electron/catalog';
-import type { ExternalToolId } from '../../../electron/ipc-contract';
+import type { ActiveExternalToolId } from '../../../electron/ipc-contract';
 import type { AntigravityToolId } from './clients';
 
 export type ToolFirstRun = { command: string; prompt: string; freshFolderPrompt: string };
@@ -83,8 +83,8 @@ export const toolKindLabels: Record<ToolDef['kind'], string> = { cli: '命令行
 
 // v4 首页的工具卡片按厂商排，命令行工具和外接的桌面客户端排在一张网格里（方案批 04）。
 // 次序只在这里定义，页面不写字面量（T2）；registry/tools.test.ts 钉住它不漏不重。
-export type HomeToolId = ToolDef['id'] | ExternalToolId | AntigravityToolId;
-export const homeToolOrder: ReadonlyArray<HomeToolId> = ['claude', 'claudeDesktop', 'codex', 'codexDesktop', 'antigravityCli', 'antigravity', 'grok', 'opencode', 'workbuddy'];
+export type HomeToolId = ToolDef['id'] | ActiveExternalToolId | AntigravityToolId;
+export const homeToolOrder: ReadonlyArray<HomeToolId> = ['claude', 'claudeDesktop', 'codex', 'codexDesktop', 'antigravityCli', 'antigravity', 'grok', 'workbuddy'];
 
 // 没装时卡片中间那一句介绍。写成 Record：加一个工具时漏掉它是编译错，不是卡片上空一行。
 export const homeToolBlurbs: Record<HomeToolId, string> = {
@@ -95,7 +95,6 @@ export const homeToolBlurbs: Record<HomeToolId, string> = {
   antigravityCli: '命令行编程助手',
   antigravity: '可使用当前账号',
   grok: '在终端中读取项目、修改代码',
-  opencode: '开源，命令行版和桌面版共用配置',
   // WorkBuddy 星芒不装、不给下载，客户自己装好以后自动连上（yoyo 2026-11-18「改」）：没装时只说这一句。
   workbuddy: '安装 WorkBuddy 后，星芒将自动关联当前账号',
 };

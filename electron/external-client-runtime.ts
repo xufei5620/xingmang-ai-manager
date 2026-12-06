@@ -14,7 +14,7 @@ import {
   type CommandErrorCode, type CommandSpec, type RunCommandOptions,
 } from './command-runner'
 import {
-  externalClientOfficialDownloadUrls, isExternalToolId,
+  externalClientOfficialDownloadUrls, externalToolIds, isExternalToolId,
   type DesktopAppUpdateRequest, type ExternalClientInstallProgress, type ExternalClientLaunchResult, type ExternalClientRuntimeStatus,
 } from './external-client-contract'
 import type { ExternalToolId, WorkBuddyEdition } from './external-tool-config'
@@ -40,7 +40,8 @@ import { buildPowerShellModuleImportStatement } from './powershell-module-import
 import { encodeWindowsPowerShellCommand, resolveWindowsPowerShellExecutable, type WindowsCliExecutionMode } from './windows-elevation'
 import { pathWithinWindowsRoot, resolveWindowsMachinePaths, type WindowsMachinePaths } from './windows-machine-paths'
 
-const tools: readonly ExternalToolId[] = ['workbuddy', 'claudeDesktop', 'opencode']
+// 每一轮检测只看还在管的那几家：已下架的 OpenCode（yoyo 2026-12-06）不再核签名、不再比新版（external-client-contract.ts）。
+const tools: readonly ExternalToolId[] = externalToolIds
 const definitions = {
   workbuddy: { name: 'WorkBuddy', winget: 'Tencent.WorkBuddy', executable: 'WorkBuddy.exe', bundle: 'WorkBuddy.app', bundleId: 'com.tencent.workbuddy.mac' },
   claudeDesktop: { name: 'Claude Desktop', winget: 'Anthropic.Claude', executable: 'Claude.exe', bundle: 'Claude.app', bundleId: 'com.anthropic.claudefordesktop' },
@@ -228,7 +229,7 @@ export interface ExternalClientInventoryTimings {
   registryMs?: number
   /** 看哪些客户端在运行。 */
   processMs?: number
-  /** 查 Claude Desktop 的 AppX 注册信息；只看 WorkBuddy、OpenCode 时不查，也就没有这一项。 */
+  /** 查 Claude Desktop 的 AppX 注册信息；只看 WorkBuddy 时不查，也就没有这一项。 */
   appxMs?: number
   /** 逐家核对安装位置和签名，含下面的 signatureMs。 */
   clientsMs?: number
@@ -508,7 +509,7 @@ ConvertTo-Json -InputObject @($paths) -Compress
 `
 }
 
-/** 打开 WorkBuddy、OpenCode 之前只看它自己，用不着 Appx：导入它、查 AppX 注册信息都要花时间。 */
+/** 打开 WorkBuddy 之前只看它自己，用不着 Appx：导入它、查 AppX 注册信息都要花时间。 */
 export function windowsExternalClientInventoryModulesFor(only?: ExternalToolId): readonly string[] {
   return only === undefined || only === 'claudeDesktop' ? windowsExternalClientInventoryModules
     : windowsExternalClientInventoryModules.filter((name) => name !== 'Appx')
@@ -657,13 +658,12 @@ foreach ($root in $roots) {
   }
 }
 $timings['registryMs'] = Get-ElapsedMs $clock; $clock = [datetime]::UtcNow
-$processes = @(Get-Process -Name WorkBuddy,WorkBuddyAI,Claude,OpenCode -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Path } catch {} })
+$processes = @(Get-Process -Name WorkBuddy,WorkBuddyAI,Claude -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Path } catch {} })
 $timings['processMs'] = Get-ElapsedMs $clock; $clock = [datetime]::UtcNow
 $products = @(
   @{ tool='workbuddy'; edition='domestic'; code='BFD312E9-1019-4F57-9F44-F86246833B50'; name='^WorkBuddy(?!\s?AI(?:\s|$))(?:\s|$)'; exe='WorkBuddy.exe' },
   @{ tool='workbuddy'; edition='overseas'; code='C02C88CB-5DAE-4330-AEC1-572CFD048A59'; name='^WorkBuddy\s?AI(?:\s|$)'; exe='WorkBuddyAI.exe' },
-  @{ tool='claudeDesktop'; code='AnthropicClaude'; name='^Claude$'; exe='Claude.exe' },
-  @{ tool='opencode'; code='d074f30d-5f88-5885-b075-be1348cc7676'; name='^OpenCode$'; exe='OpenCode.exe' }
+  @{ tool='claudeDesktop'; code='AnthropicClaude'; name='^Claude$'; exe='Claude.exe' }
 )${only === undefined ? '' : `
 $products = @($products | Where-Object { $_.tool -ceq '${only}' })`}
 ${only === undefined || only === 'claudeDesktop' ? windowsClaudeAppxInventory : ''}

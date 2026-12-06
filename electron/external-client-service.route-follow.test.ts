@@ -13,12 +13,12 @@ describe('external clients follow the connection route the user selected (batch 
   const directOrigin = 'https://xm-direct.solov.cc'
   const retiredDirectOrigin = 'https://38.147.105.28:8443'
 
-  // 首页「配置」那样，在当前生效的线路上给三家各存一次；三家都装着、都没开。
+  // 首页「配置」那样，在当前生效的线路上给每家各存一次；每家都装着、都没开。
   async function configureAll(f: ReturnType<typeof fixture>) {
     for (const status of f.runtimeStatuses) status.installed = true
     const files = new Map<ExternalToolId, string>()
     for (const tool of externalToolIds) {
-      const result = await f.service.configureExternalTool(tool, { apiKey: selectedKey, model: selectedModel, ...(tool === 'opencode' ? { protocol: 'chat-completions' as const } : {}) })
+      const result = await f.service.configureExternalTool(tool, { apiKey: selectedKey, model: selectedModel })
       files.set(tool, result.path)
     }
     return { files, before: new Map([...files].map(([tool, file]) => [tool, fs.readFileSync(file, 'utf8')])) }
@@ -43,8 +43,7 @@ describe('external clients follow the connection route the user selected (batch 
   function replaceKeyByHand(tool: ExternalToolId, file: string) {
     const config = JSON.parse(fs.readFileSync(file, 'utf8'))
     if (tool === 'claudeDesktop') config.inferenceGatewayApiKey = 'sk-hand-edited'
-    else if (tool === 'workbuddy') config[0].apiKey = 'sk-hand-edited'
-    else config.provider.xingmang.options.apiKey = 'sk-hand-edited'
+    else config[0].apiKey = 'sk-hand-edited'
     fs.writeFileSync(file, JSON.stringify(config), 'utf8')
   }
 
@@ -58,7 +57,7 @@ describe('external clients follow the connection route the user selected (batch 
       const client = clients.find((entry) => entry.tool === tool)
       expect(client).toMatchObject({ configured: true, configurationSource: 'xingmang', model: selectedModel })
       expect(client?.routePending).toBeUndefined()
-      // 只换了地址：Key、模型、OpenCode 的 npm 包（也就是协议）都原样，改前那份留了备份。
+      // 只换了地址：Key、模型都原样，改前那份留了备份。
       expect(fs.readFileSync(files.get(tool)!, 'utf8')).toBe(before.get(tool)!.replaceAll(primaryOrigin, directOrigin))
       expect(backupsOf(files.get(tool)!)).toContain(before.get(tool))
       expect(routeLogs(f)).toContainEqual(['info', 'config', 'external-client.route.followed', expect.any(String),
@@ -315,7 +314,7 @@ describe('external clients follow the connection route the user selected (batch 
     const f = fixture()
     const { files } = await configureAll(f)
     // WorkBuddy 里星芒替这个账号存过两个型号，客户自己又加了一条别家的；Claude Desktop 里客户
-    // 加了型号、换了认证方式；OpenCode 里客户加了一行注释。
+    // 加了型号、换了认证方式。
     await f.service.configureExternalTool('workbuddy', { apiKey: selectedKey, model: 'gpt-5.4' })
     const workbuddy = files.get('workbuddy')!
     fs.writeFileSync(workbuddy, `${JSON.stringify([...JSON.parse(fs.readFileSync(workbuddy, 'utf8')),
@@ -323,8 +322,6 @@ describe('external clients follow the connection route the user selected (batch 
     const claude = files.get('claudeDesktop')!
     fs.writeFileSync(claude, `${JSON.stringify({ ...JSON.parse(fs.readFileSync(claude, 'utf8')),
       inferenceModels: [selectedModel, 'claude-opus-4-1'], inferenceGatewayAuthScheme: 'x-api-key' }, null, 2)}\n`, 'utf8')
-    const opencode = files.get('opencode')!
-    fs.writeFileSync(opencode, `// 客户自己的注释\n${fs.readFileSync(opencode, 'utf8')}`, 'utf8')
     const before = new Map([...files].map(([tool, file]) => [tool, fs.readFileSync(file, 'utf8')]))
     const clients = await (await restartOn(f, 'direct')).scanExternalClients()
 

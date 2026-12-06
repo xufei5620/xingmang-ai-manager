@@ -72,7 +72,7 @@ export function parseExternalClientScanOptions(value: unknown): ExternalClientSc
   if (!isRecord(value) || Object.keys(value).some((key) => key !== 'cachedOnly' && key !== 'only')
     || (value.cachedOnly !== undefined && typeof value.cachedOnly !== 'boolean')
     || (value.only !== undefined && value.only !== 'workbuddy')
-    // 上次的结果是整份三家的，只看一家是现看：两样一起要说不通。
+    // 上次的结果是每家一条的整份，只看一家是现看：两样一起要说不通。
     || (value.cachedOnly === true && value.only !== undefined)) throw new Error('客户端检测参数格式错误')
   if (value.cachedOnly === true) return { cachedOnly: true }
   return value.only === 'workbuddy' ? { only: 'workbuddy' } : {}

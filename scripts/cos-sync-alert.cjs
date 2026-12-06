@@ -24,8 +24,6 @@ const WORKFLOWS = Object.freeze({
     impact: '星芒替客户下 Codex 插件目录时，桶里还是上一次同步成功的那一版：客户照样下得到、装得上插件，只是目录旧一些；桶里一份都没有时客户端照旧去 GitHub 下。' }),
   'sync-grok-cos.yml': Object.freeze({ product: 'Grok CLI（Windows）',
     impact: '星芒在 Windows 上装 Grok 时，桶里还是上一次同步成功的那几版：要装的那一版在桶里就照样从桶里下；不在桶里的（比如 xAI 刚出的新版）客户端照旧去 xAI 下，国内多半要等或开加速。' }),
-  'sync-opencode-cos.yml': Object.freeze({ product: 'OpenCode 桌面端（Mac）',
-    impact: '星芒在 Mac 上装 OpenCode 时，桶里还是上一次同步成功的那一版：OpenCode 出了新版、桶里没跟上时，客户端照旧去 GitHub 下，国内时好时坏。' }),
   'sync-antigravity-cli-cos.yml': Object.freeze({ product: 'Antigravity 命令行',
     impact: '星芒替客户装 Antigravity 命令行（agy）时先从桶里下，桶里还是上一次同步成功的那一版：谷歌出了新版、桶里没跟上时，客户装到的是桶里那一版；某个平台在桶里一份都没有时，客户端照旧去谷歌下，国内多半下不动。' }),
   'sync-antigravity-desktop-cos.yml': Object.freeze({ product: 'Antigravity 桌面端',

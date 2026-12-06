@@ -110,7 +110,10 @@
 - `bootstrap/codex-remote.ts` — 主进程接线：存储放 `<userData>/codex-remote`、渠道走主进程会话 fetch、用客户装好的 Codex 命令行工具；Windows 上右键「以管理员身份运行」或认不出是不是时不许开（手机上点一下就是管理员级操作）；账号本身就带管理员权限的（自带 Administrator、关了 UAC，2026-11-20 yoyo 打字同意）许开，卡上多一句提醒（`isAlwaysElevatedWindowsAccount`）
 - 通道在 `ipc/handlers/codex-remote.ts` + `ipc/parsers/codex-remote.ts`（`codex-remote:*`，存飞书凭据那条记为密钥入参；「用这个」「移除」文件夹的 `use-workspace` / `remove-workspace` 只收界面上显示的那串字，主进程只在加过的单子里找，YF-19），状态变化经 `codex-remote:state-changed` 推给界面；微信扫码的三条（`codex-remote:weixin-login-start` / `-poll` / `-cancel`）在 `ipc/handlers/codex-remote-weixin.ts` + `ipc/parsers/codex-remote-weixin.ts`，成功不记日志
 
-## 外部桌面客户端：WorkBuddy / Claude Desktop / OpenCode
+## 外部桌面客户端：WorkBuddy / Claude Desktop（OpenCode 2026-12-06 下架）
+
+OpenCode 下架后代码没删：`external-client-contract.ts` 的 `retiredExternalToolIds` 记着它，IPC 入口用 `isActiveExternalToolId` 拒掉，`external-client-runtime.ts` 每一轮检测只看 `externalToolIds`（还在管的两家），上次检测结果文件里留着的那一行读的时候丢掉（`external-client-snapshot-cache.ts`）。下面讲 OpenCode 的几处是还留着、走不到的代码。
+
 - `external-client-runtime.ts` — **三家客户端的探测、安装与打开**：Windows 用一段 PowerShell 盘点并核签名，Claude Desktop 装法是存储桶 → winget → 官网 MSIX，OpenCode 走 winget，WorkBuddy 一律让客户去官网自己下；Mac 交给 `macos-desktop-app-installer.ts` 并核 Developer ID。「打开」不排安装队列，是 I11 的登记例外（只等同一家正在装的那一次）
 - `external-client-route-service.ts` — **三家客户端在系统服务里的那一段**（#1070 第 3 步从 `system-service.ts` 原样搬出，`createSystemService` 照旧对外给 `scanExternalClients`、`configureExternalTool`、`switchExternalClientSource` 这些）：盘点（合并、落盘先画首页）、安装、打开、测试连接，写配置前绕过缓存现查型号、核账号没换，Claude Desktop 切回官方账号或改用当前账号；换线路、换 Key 以后替当前账号写的那份跟着换，客户端开着就每 5 分钟看一眼进程、等它退出再换（星芒退出时撤掉这个定时）。写配置、切账号、跟线路改的是同一批文件，排同一个队（`queueExternalConfigWork`，原来手抄三份）；开机后台替 Claude Desktop 补账号新上的型号（`topUpClaudeDesktopModels`，查型号、试型号在队外，只有最后那一笔写排队）
 - `external-client-contract.ts` — 三家的共用类型、名字表、「前往官网下载」网址（主进程外链白名单逐条全等收录，I12）和配置请求的入参校验（I5）；`ipc-contract.ts` 引它的类型

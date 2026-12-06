@@ -1,6 +1,7 @@
-// 三个外部桌面客户端（Claude Desktop、WorkBuddy、OpenCode）的那一段（#1070 第 3 步，从 system-service.ts 的
+// 外部桌面客户端（Claude Desktop、WorkBuddy）的那一段（#1070 第 3 步，从 system-service.ts 的
 // createSystemService 原样搬来）：盘点、安装、打开、测试连接，写配置和切回官方账号，以及换线路、换 Key 以后
 // 替当前账号写进去的那份跟着换（客户端开着就等它退出再换）。写配置的几件事排同一个队（queueExternalConfigWork）。
+// OpenCode 2026-12-06 下架：检测结果里不再有它，入口在 IPC 那层拒掉，下面认它的几处走不到了（external-client-contract.ts）。
 //
 // 各簇共用的那份在 system-service-context.ts；查当前密钥能用哪些型号由 createSystemService 传进来
 // （ExternalClientRouteServiceDependencies）。这里只 import system-service.ts 的类型。
@@ -279,7 +280,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   }
 
   let externalConfigQueue: Promise<unknown> = Promise.resolve()
-  // 写配置、切回官方账号、跟着换线路换 Key，改的都是这三家客户端的同一批文件，排同一个队。前一件失败不挡
+  // 写配置、切回官方账号、跟着换线路换 Key，改的都是这几家客户端的同一批文件，排同一个队。前一件失败不挡
   // 后一件（then 的两支都接 work）；队尾吞掉失败只为接着排，调用方照样拿到自己那件的结果或错误。
   function queueExternalConfigWork<T>(work: () => Promise<T>): Promise<T> {
     const task = externalConfigQueue.then(work, work)
@@ -458,7 +459,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   }
   /**
    * 回到星芒窗口时只现看 WorkBuddy 这一家（yoyo 2026-11-18「改」）。只认得出新装的就够了：刚装好的没有星芒那条，
-   * 用不着跟线路、换 Key，整轮检测时再跟。不落盘、不改反馈报告那份快照，那两份都要三家整份。
+   * 用不着跟线路、换 Key，整轮检测时再跟。不落盘、不改反馈报告那份快照，那两份都要每家各一条的整份。
    */
   async function scanExternalClient(tool: ExternalToolId): Promise<ExternalClientStatus> {
     return describeExternalClient(await externalClientRuntime.scanOne(tool))
