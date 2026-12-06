@@ -362,3 +362,87 @@ describe('claude desktop mac code seed: putting it in place', () => {
     expect(f.fetchMock).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('claude desktop mac code seed: in the background', () => {
+  const claudeApp = '/Applications/Claude.app'
+
+  it.runIf(posixFileModes)('places the bundle while Claude is open, so its next session or Try again finds it', async () => {
+    const f = macFixture()
+    expect(await f.seeder.seed(claudeApp)).toEqual({ status: 'placed', version: '2.1.309' })
+    expect(await inspectClaudeCodeMacSeed(f.seedPaths, f.pin.checksum, 'arm64')).toBe('present')
+    expect(f.log).toHaveBeenCalledWith('info', 'claude-desktop.mac-code-seed.timing', expect.any(String), expect.objectContaining({ background: true }))
+    expect(await f.seeder.seed(claudeApp)).toEqual({ status: 'present', version: '2.1.309' })
+    expect(await f.seeder.prepare(client())).toEqual({ status: 'present', version: '2.1.309' })
+    expect(f.fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves an install folder Claude has not finished alone and downloads nothing', async () => {
+    const f = macFixture()
+    fs.mkdirSync(path.join(f.seedPaths.installDirectory, 'claude.app'), { recursive: true })
+    fs.writeFileSync(path.join(f.seedPaths.installDirectory, 'claude.app', 'half'), 'half')
+    expect(await f.seeder.seed(claudeApp)).toEqual({ status: 'skipped', reason: 'install-in-progress' })
+    expect(f.fetchMock).not.toHaveBeenCalled()
+    expect(fs.readFileSync(path.join(f.seedPaths.installDirectory, 'claude.app', 'half'), 'utf8')).toBe('half')
+    expect(fs.existsSync(f.seedPaths.verifiedPath)).toBe(false)
+  })
+
+  it.runIf(posixFileModes)('waits half an hour before trying the same version again in the background', async () => {
+    let clock = 1_800_000_000_000
+    const f = macFixture({ overrides: { now: () => clock } })
+    f.fetchMock.mockImplementationOnce(async () => new Response('busy', { status: 503 }))
+    expect(await f.seeder.seed(claudeApp)).toEqual({ status: 'skipped', reason: 'download-failed' })
+    expect(f.fetchMock).toHaveBeenCalledTimes(1)
+    clock += 29 * 60_000
+    expect(await f.seeder.seed(claudeApp)).toEqual({ status: 'skipped', reason: 'recently-failed' })
+    expect(f.fetchMock).toHaveBeenCalledTimes(1)
+    clock += 2 * 60_000
+    expect(await f.seeder.seed(claudeApp)).toEqual({ status: 'placed', version: '2.1.309' })
+    expect(f.fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it.runIf(posixFileModes)('still tries at once when Claude is opened from the app after a background failure', async () => {
+    const f = macFixture({ overrides: { now: () => 1_800_000_000_000 } })
+    f.fetchMock.mockImplementationOnce(async () => new Response('busy', { status: 503 }))
+    expect((await f.seeder.seed(claudeApp)).status).toBe('skipped')
+    expect(await f.seeder.prepare(client())).toEqual({ status: 'placed', version: '2.1.309' })
+    expect(f.fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not make an open Claude wait for a background download, but a closed one waits for it', async () => {
+    const f = macFixture()
+    let release: (() => void) | undefined
+    let markStarted: (() => void) | undefined
+    const started = new Promise<void>((resolve) => { markStarted = resolve })
+    f.fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => {
+      release = () => resolve(new Response('busy', { status: 503 }))
+      markStarted?.()
+    }))
+    const background = f.seeder.seed(claudeApp)
+    await started
+    expect(await f.seeder.prepare(client({ running: true }))).toEqual({ status: 'skipped', reason: 'running' })
+    const launch = f.seeder.prepare(client())
+    expect(launch).toBe(background)
+    release?.()
+    expect(await launch).toEqual({ status: 'skipped', reason: 'download-failed' })
+    expect(f.fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('stays quiet in the background when switched off or off the Mac', async () => {
+    const off = macFixture({ overrides: { isOff: () => true } })
+    expect(await off.seeder.seed(claudeApp)).toEqual({ status: 'skipped', reason: 'remote-off' })
+    const windows = macFixture({ overrides: { platform: 'win32' } })
+    expect(await windows.seeder.seed(claudeApp)).toEqual({ status: 'skipped', reason: 'unsupported-platform' })
+    for (const f of [off, windows]) {
+      expect(f.fetchMock).not.toHaveBeenCalled()
+      expect(f.log).not.toHaveBeenCalled()
+    }
+  })
+
+  it('logs a problem that does not go away only once per run in the background', async () => {
+    const f = macFixture({ overrides: { readManifest: async () => ({ code: null, vm: null }) } })
+    expect(await f.seeder.seed(claudeApp)).toEqual({ status: 'skipped', reason: 'pin-not-found' })
+    expect(await f.seeder.seed(claudeApp)).toEqual({ status: 'skipped', reason: 'pin-not-found' })
+    expect(f.log.mock.calls.filter((call) => call[1] === 'claude-desktop.mac-code-seed.skipped')).toHaveLength(1)
+    expect(f.log).toHaveBeenCalledWith('warn', 'claude-desktop.mac-code-seed.skipped', expect.any(String), expect.objectContaining({ reason: 'pin-not-found', background: true }))
+  })
+})

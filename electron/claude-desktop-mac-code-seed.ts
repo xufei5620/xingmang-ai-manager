@@ -15,6 +15,13 @@
  * 版本、校验值都取自客户电脑上已经装好的那份 Claude 自己的程序：桶里的东西对不上就扔掉。
  *
  * Mac 上本程序从不提权（T5），写的是当前用户自己的 Application Support；照样走 safe-local-data 那套查链接的写法。
+ *
+ * 什么时候放（2026-12-06 改）：以前只在从星芒点「打开」时放，而且 Claude 开着就跳过。客户从启动台、程序坞直接开，
+ * 或者一直开着它再从星芒点「打开」，就一次都放不上；Claude 开一个对话前看盘上一份能用的都没有，就去官网下，
+ * 国内下不动，报「Couldn't download Claude Code」（yoyo 12-06 截图）。拆 18.35363.2 看到：它每次开对话、点「Try again」
+ * 都先看 `<编号>/` 和 `.verified` 在不在，在就直接用，所以星芒什么时候放好都算数。现在除了点「打开」前那一次（prepare），
+ * 开机、装好或更新好 Claude、点「打开」以后、首页检测到它，都在后台再看一眼（seed）：缺就放，Claude 开着也放。
+ * 开着时只往全新的 `<编号>/` 里放，它自己没装完的那份一点不动；后台失败了同一版 30 分钟内不再试。
  */
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
@@ -51,6 +58,8 @@ export type ClaudeDesktopMacCodeSkipReason =
   | 'disk-space'
   | 'download-failed'
   | 'started-meanwhile'
+  | 'install-in-progress'
+  | 'recently-failed'
   | 'extract-failed'
   | 'write-failed'
   | 'timeout'
@@ -96,12 +105,22 @@ export interface ClaudeDesktopMacCodeSeederOptions {
 }
 
 export interface ClaudeDesktopMacCodeSeeder {
-  /** 永不抛错：调用方拿到什么结果都照常打开 Claude。 */
+  /**
+   * 从星芒点「打开」前放好再打开。Claude 已经开着就不等（交给打开以后后台那一次）；正在后台放的那一次没完就跟着等它。
+   * 永不抛错：调用方拿到什么结果都照常打开 Claude。
+   */
   prepare(client: ClaudeDesktopSeedClient): Promise<ClaudeDesktopMacCodeSeedOutcome>
+  /**
+   * 后台补放（开机、装好或更新好、点「打开」以后、首页检测到它）：缺就放，Claude 开着也放。永不抛错，不挡任何事。
+   * `clientPath` 是这一份 Claude.app 装在哪。
+   */
+  seed(clientPath: string): Promise<ClaudeDesktopMacCodeSeedOutcome>
 }
 
-/** 一次最多等多久：包约 93 MB，上海的桶国内一般一两分钟；再慢就先照常打开，下次打开再放。 */
+/** 一次最多等多久：包约 140 MB，上海的桶国内一般一两分钟；再慢就先照常打开，下次打开再放。 */
 export const claudeDesktopMacCodeSeedTimeoutMs = 15 * 60_000
+/** 后台放失败了（下不动、解不开、写不进），同一版隔多久再在后台试；点「打开」那次不受这个限制。 */
+export const claudeDesktopMacCodeBackgroundRetryMs = 30 * 60_000
 
 const checksumPattern = /^[0-9a-f]{64}$/
 const versionPattern = /^\d{1,4}\.\d{1,4}\.\d{1,6}$/
@@ -422,6 +441,20 @@ async function removeSafeDirectory(directory: string, label: string): Promise<vo
   await fs.promises.rm(directory, { recursive: true, force: true })
 }
 
+/** 在不在（链接也算在）：放之前看 `<编号>/` 有没有，有就不能当它是空的。 */
+async function pathExists(target: string): Promise<boolean> {
+  return fs.promises.lstat(target).then(() => true, () => false)
+}
+
+function installInProgress(): MacSeedSkip {
+  return new MacSeedSkip('install-in-progress', 'Claude Desktop 自己没装完的那份还在，它可能开着正在装，后台这次不动它的文件夹')
+}
+
+// 这几样是「这一版这次没放成、过一阵再试可能就好」：后台同一版 30 分钟内不再试，免得首页每刷一次就白下一遍。
+const retryableSkipReasons = new Set<ClaudeDesktopMacCodeSkipReason>(['disk-space', 'download-failed', 'extract-failed', 'write-failed', 'timeout'])
+// 后台那次碰到这几样不记日志：开关关着、刚失败过，首页每刷一次都会碰到。
+const quietBackgroundSkipReasons = new Set<ClaudeDesktopMacCodeSkipReason>(['unsupported-platform', 'remote-off', 'recently-failed'])
+
 export function createClaudeDesktopMacCodeSeeder(options: ClaudeDesktopMacCodeSeederOptions): ClaudeDesktopMacCodeSeeder {
   const timeoutMs = options.timeoutMs ?? claudeDesktopMacCodeSeedTimeoutMs
   const now = options.now ?? Date.now
@@ -429,6 +462,9 @@ export function createClaudeDesktopMacCodeSeeder(options: ClaudeDesktopMacCodeSe
   const diskSpace = options.readDiskSpace ?? ((target: string) => readDiskSpace(target))
   const manifests = new Map<string, { stamp: string; manifest: ClaudeDesktopComponentManifest }>()
   const reportedPresent = new Set<string>()
+  // 同一版（版本:校验值）上回没放成是什么时候，只在这次运行的内存里：后台照它隔 30 分钟再试。
+  const failedAt = new Map<string, number>()
+  const loggedBackgroundSkips = new Set<ClaudeDesktopMacCodeSkipReason>()
   let inFlight: Promise<ClaudeDesktopMacCodeSeedOutcome> | null = null
 
   function log(level: 'info' | 'warn', event: string, message: string, detail?: Record<string, unknown>): void {
@@ -518,13 +554,17 @@ export function createClaudeDesktopMacCodeSeeder(options: ClaudeDesktopMacCodeSe
     return result.extraction
   }
 
-  async function place(client: ClaudeDesktopSeedClient, pin: ClaudeCodeMacPin, seedPaths: ClaudeCodeMacSeedPaths, architecture: ClaudeDesktopVmArchitecture, signal: AbortSignal): Promise<'placed' | 'present'> {
+  /** `launching` 是点「打开」那一次的 Claude（它这时关着）；后台那一次是 null，Claude 可能开着。 */
+  async function place(launching: ClaudeDesktopSeedClient | null, pin: ClaudeCodeMacPin, seedPaths: ClaudeCodeMacSeedPaths, architecture: ClaudeDesktopVmArchitecture, signal: AbortSignal): Promise<'placed' | 'present'> {
     const label = 'Claude Code 程序'
     try {
       ensureSafeDataDirectory(seedPaths.versionDirectory, label)
     } catch (error) {
       throw new MacSeedSkip('write-failed', '建不了 Claude Desktop 放程序的文件夹', { cause: redact(errorMessage(error)) })
     }
+    // 后台那次 Claude 可能开着：`<编号>/` 已经在却还没认，多半是它自己正在装，不白下这一百多 MB，也不去动它。
+    // 18.35363.2 下不动时只在 `<版本>/` 留 `download.*.partial`，解到 `.extract-*` 再整个改名进来，所以下不动的客户这里是没有 `<编号>/` 的。
+    if (!launching && await pathExists(seedPaths.installDirectory)) throw installInProgress()
     await removeStaleStaging(seedPaths.versionDirectory)
     const token = randomUUID()
     const archivePath = path.join(seedPaths.versionDirectory, `xingmang-${token}.tar.zst`)
@@ -551,19 +591,22 @@ export function createClaudeDesktopMacCodeSeeder(options: ClaudeDesktopMacCodeSe
         throw new MacSeedSkip('extract-failed', '程序包没解开，照常打开', { cause: redact(errorMessage(error)) })
       }
       await fs.promises.rm(archivePath, { force: true }).catch(() => undefined)
-      // 下的这一阵客户可能自己从启动台开了 Claude：它开着就不动它的文件夹，下次打开再放。
-      const running = client.isRunning ? await withTimeout(client.isRunning(), runningProbeTimeoutMs, null) : null
+      // 点「打开」那次：下的这一阵客户可能自己从启动台开了 Claude，它开着就不动它的文件夹，交给打开以后后台那一次。
+      const running = launching?.isRunning ? await withTimeout(launching.isRunning(), runningProbeTimeoutMs, null) : null
       if (running === true) throw new MacSeedSkip('started-meanwhile', 'Claude Desktop 在下载期间被打开了，这次不动它的文件夹')
       if (await inspectClaudeCodeMacSeed(seedPaths, pin.checksum, architecture) === 'present') return 'present'
+      const leftover = await pathExists(seedPaths.installDirectory)
+      if (leftover && !launching) throw installInProgress()
       try {
         // 照 Claude 自己装的顺序：先撤掉「装完了」的记号，删掉没装完的那份，整个目录改名进去，最后写记号。
-        if (await fs.promises.lstat(seedPaths.installDirectory).then(() => true, () => false)) {
+        // 删只在点「打开」那次（Claude 关着）做；后台那次走到这里时 `<编号>/` 一定是没有的（上面已经挡住）。
+        if (leftover) {
           await removeSafeDataFile(seedPaths.verifiedPath, label)
           await removeSafeDirectory(seedPaths.installDirectory, label)
         }
         await renameWithTransientRetry(stagingDirectory, seedPaths.installDirectory, async () => {
           assertNoReparseComponents(seedPaths.versionDirectory, label)
-          if (await fs.promises.lstat(seedPaths.installDirectory).then(() => true, () => false)) throw new Error(`${label}的目录在放进去前又出现了`)
+          if (await pathExists(seedPaths.installDirectory)) throw new Error(`${label}的目录在放进去前又出现了`)
         })
         stagingCreated = false
         if (assertSafeDataFile(seedPaths.verifiedPath, label)) throw new Error(`${label}的记号在写之前就有了`)
@@ -581,12 +624,11 @@ export function createClaudeDesktopMacCodeSeeder(options: ClaudeDesktopMacCodeSe
     }
   }
 
-  async function prepareNow(client: ClaudeDesktopSeedClient): Promise<ClaudeDesktopMacCodeSeedOutcome> {
+  async function prepareNow(clientPath: string, launching: ClaudeDesktopSeedClient | null): Promise<ClaudeDesktopMacCodeSeedOutcome> {
     if (options.platform !== 'darwin') throw new MacSeedSkip('unsupported-platform', '只在 Mac 上从下载站替 Claude Desktop 放程序')
     if (options.isOff?.() === true) throw new MacSeedSkip('remote-off', '替 Claude Desktop 放程序已被远程关掉')
-    if (client.running) throw new MacSeedSkip('running', 'Claude Desktop 开着，这次不动它的文件夹')
     let target: ClaudeDesktopComponentTarget | null
-    try { target = await options.resolveTarget(client.path) }
+    try { target = await options.resolveTarget(clientPath) }
     catch (error) {
       throw new MacSeedSkip('target-unresolved', '找不到 Claude Desktop 的数据目录', { cause: redact(errorMessage(error)) })
     }
@@ -595,49 +637,78 @@ export function createClaudeDesktopMacCodeSeeder(options: ClaudeDesktopMacCodeSe
     const pin = resolveClaudeCodeMacPin(manifest, target.architecture)
     if (!pin) throw new MacSeedSkip('pin-not-found', 'Claude Desktop 程序里没找到它要的 Claude Code 程序包，可能它换了放法', { asar: redact(target.asarPath), architecture: target.architecture })
     const seedPaths = claudeCodeMacSeedPaths(target.profileDirectory, pin)
+    const key = `${pin.version}:${pin.checksum}`
     if (await inspectClaudeCodeMacSeed(seedPaths, pin.checksum, target.architecture) === 'present') {
-      const key = `${pin.version}:${pin.checksum}`
+      failedAt.delete(key)
       if (!reportedPresent.has(key)) {
         reportedPresent.add(key)
         log('info', 'claude-desktop.mac-code-seed.present', 'Claude Desktop 要的 Claude Code 程序已经在了', { version: pin.version, build: pin.checksum.slice(0, buildIdLength) })
       }
       return { status: 'present', version: pin.version }
     }
-    const needed = pin.size * (1 + extractedSizeFallbackRatio) + installMinimumFreeBytes
-    const space = await diskSpace(target.profileDirectory).catch(() => null)
-    // 读不到空间照样放行（disk-space.ts 的 fail-open）；读得到就要够放压缩包加解开的那份。
-    if (space && space.availableBytes < needed) {
-      throw new MacSeedSkip('disk-space', '盘上空间不够，这次不替 Claude Desktop 放程序', { availableBytes: space.availableBytes, neededBytes: needed })
+    const failed = failedAt.get(key)
+    if (!launching && failed !== undefined && now() - failed >= 0 && now() - failed < claudeDesktopMacCodeBackgroundRetryMs) {
+      throw new MacSeedSkip('recently-failed', '这一版刚才没放成，后台过一阵再试', { version: pin.version })
     }
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs)
     timer.unref?.()
     const startedAt = now()
     try {
-      const placed = await place(client, pin, seedPaths, target.architecture, controller.signal)
-      if (placed === 'placed') log('info', 'claude-desktop.mac-code-seed.timing', '替 Claude Desktop 放程序用时', { ms: now() - startedAt })
+      const needed = pin.size * (1 + extractedSizeFallbackRatio) + installMinimumFreeBytes
+      const space = await diskSpace(target.profileDirectory).catch(() => null)
+      // 读不到空间照样放行（disk-space.ts 的 fail-open）；读得到就要够放压缩包加解开的那份。
+      if (space && space.availableBytes < needed) {
+        throw new MacSeedSkip('disk-space', '盘上空间不够，这次不替 Claude Desktop 放程序', { availableBytes: space.availableBytes, neededBytes: needed })
+      }
+      const placed = await place(launching, pin, seedPaths, target.architecture, controller.signal)
+      failedAt.delete(key)
+      if (placed === 'placed') log('info', 'claude-desktop.mac-code-seed.timing', '替 Claude Desktop 放程序用时', { ms: now() - startedAt, ...(launching ? {} : { background: true }) })
       return { status: placed, version: pin.version }
+    } catch (error) {
+      if (error instanceof MacSeedSkip && retryableSkipReasons.has(error.reason)) failedAt.set(key, now())
+      throw error
     } finally {
       clearTimeout(timer)
     }
   }
 
+  function run(clientPath: string, launching: ClaudeDesktopSeedClient | null): Promise<ClaudeDesktopMacCodeSeedOutcome> {
+    // 点「打开」和后台同时来，共用正在跑的那一次：点「打开」的跟着等，下载进度照样转给它的窗口。
+    if (inFlight) return inFlight
+    const background = launching === null
+    const pending = prepareNow(clientPath, launching).catch((error: unknown): ClaudeDesktopMacCodeSeedOutcome => {
+      const reason: ClaudeDesktopMacCodeSkipReason = error instanceof MacSeedSkip ? error.reason : 'write-failed'
+      const detail = error instanceof MacSeedSkip ? error.detail : { cause: redact(errorMessage(error)) }
+      const message = error instanceof MacSeedSkip ? error.message : '替 Claude Desktop 放程序没成'
+      // 后台那次首页每刷一次就来一回：开关关着、刚失败过的不记；一直不变的（认不出、读不出）一次运行只记一回。
+      const repeated = background && !retryableSkipReasons.has(reason) && loggedBackgroundSkips.has(reason)
+      if (!(background && quietBackgroundSkipReasons.has(reason)) && !repeated) {
+        if (background) loggedBackgroundSkips.add(reason)
+        // 这几样是「本来就不该做」或者「等会儿再说」，不是出了岔子。
+        const quiet = reason === 'unsupported-platform' || reason === 'remote-off' || reason === 'recently-failed' || reason === 'install-in-progress'
+        log(quiet ? 'info' : 'warn', 'claude-desktop.mac-code-seed.skipped', message, { reason, ...(background ? { background: true } : {}), ...detail })
+      }
+      return { status: 'skipped', reason }
+    })
+    inFlight = pending
+    void pending.finally(() => { if (inFlight === pending) inFlight = null })
+    return pending
+  }
+
   return {
     prepare(client) {
-      if (inFlight) return inFlight
-      const pending = prepareNow(client).catch((error: unknown): ClaudeDesktopMacCodeSeedOutcome => {
-        if (error instanceof MacSeedSkip) {
-          // 这几样是「本来就不该做」，不是出了岔子。
-          const quiet = error.reason === 'unsupported-platform' || error.reason === 'running' || error.reason === 'remote-off'
-          log(quiet ? 'info' : 'warn', 'claude-desktop.mac-code-seed.skipped', error.message, { reason: error.reason, ...error.detail })
-          return { status: 'skipped', reason: error.reason }
+      // Claude 已经开着（点「打开」只是把它叫到前面）：不让客户等这一百多 MB，打开以后后台那一次会放。
+      if (client.running) {
+        if (options.platform === 'darwin' && options.isOff?.() !== true) {
+          log('info', 'claude-desktop.mac-code-seed.skipped', 'Claude Desktop 开着，这次不等，打开以后在后台放', { reason: 'running' })
         }
-        log('warn', 'claude-desktop.mac-code-seed.skipped', '替 Claude Desktop 放程序没成，照常打开', { reason: 'write-failed', cause: redact(errorMessage(error)) })
-        return { status: 'skipped', reason: 'write-failed' }
-      })
-      inFlight = pending
-      void pending.finally(() => { if (inFlight === pending) inFlight = null })
-      return pending
+        return Promise.resolve({ status: 'skipped', reason: 'running' })
+      }
+      return run(client.path, client)
+    },
+    seed(clientPath) {
+      return run(clientPath, null)
     },
   }
 }
