@@ -246,7 +246,7 @@ const openCodeFeedUrl = 'https://github.com/anomalyco/opencode/releases/latest/d
  * 以前问过两份，都不放了：latest.json 是给旧版 Tauri 自动更新用的，1.19.5（2026-10-28）起不再放；
  * latest-mac.yml 是 electron-updater 的版本信息，2.2.0 起 OpenCode 改从自己的 opencode.ai 升级，GitHub 上
  * 不再放（#2275）。GitHub 照样跳过去、再回 404。
- * 同步脚本 scripts/sync-opencode-cos.cjs 的 releaseVersion、parseSums 是同一条规矩。
+ * OpenCode 2026-12-06 下架（yoyo「整个下架」）：星芒不再装它、不再比新版，这一段走不到了；往桶里同步它的脚本随之删掉。
  */
 function selectOpenCodeRelease(feed: unknown, context: MacosDesktopFeedContext, hops: readonly URL[]): MacosDesktopRelease | null {
   if (typeof feed !== 'string') return null

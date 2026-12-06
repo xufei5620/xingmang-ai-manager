@@ -35,7 +35,7 @@ describe('external clients follow the tool into the account the customer switche
     } as unknown as AccountService
   }
 
-  function install(f: Fixture, tool: 'workbuddy' | 'opencode') {
+  function install(f: Fixture, tool: 'workbuddy') {
     const status = f.runtimeStatuses.find((entry) => entry.tool === tool)!
     Object.assign(status, { installed: true, version: '1.0.0', path: path.join(f.directory, tool, `${tool}.exe`), installDirectory: path.join(f.directory, tool) })
   }
@@ -123,7 +123,7 @@ describe('external clients follow the tool into the account the customer switche
     expect(ownership(f).inspect('claudeDesktop', first, 'https://xm.solov.cc', firstKey)).toEqual({ source: 'configured' })
   })
 
-  it.each(['workbuddy', 'opencode'] as const)('moves %s onto the new account with Codex', async (tool) => {
+  it.each(['workbuddy'] as const)('moves %s onto the new account with Codex', async (tool) => {
     const f = fixture({ managedKeys: true })
     const { file, before } = await connectFirstAccount(f, tool)
     expect(before).toContain(firstCodexKey)

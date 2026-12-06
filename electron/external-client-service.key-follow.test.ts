@@ -218,7 +218,7 @@ describe('Claude Desktop follows the key 星芒 replaced in Claude Code (#1113)'
   })
 })
 
-describe('WorkBuddy and OpenCode follow the key 星芒 replaced in the tool they borrow it from (#1113)', () => {
+describe('WorkBuddy follows the key 星芒 replaced in the tool it borrows it from (#1113)', () => {
   const oldKey = 'sk-codex-before-123456'
   const newKey = 'sk-codex-after-123456'
   const claudeOldKey = 'sk-claude-code-before-123456'
@@ -238,14 +238,14 @@ describe('WorkBuddy and OpenCode follow the key 星芒 replaced in the tool they
     } as unknown as AccountService
   }
 
-  function install(f: Fixture, tool: 'workbuddy' | 'opencode') {
+  function install(f: Fixture, tool: 'workbuddy') {
     const status = f.runtimeStatuses.find((entry) => entry.tool === tool)!
     Object.assign(status, { installed: true, version: '1.0.0', path: path.join(f.directory, tool, `${tool}.exe`), installDirectory: path.join(f.directory, tool) })
     return status
   }
 
   // Codex（和 Claude Code）先连上星芒签的那把；客户端选「使用 Codex 当前的星芒密钥」保存。
-  async function connect(f: Fixture, tool: 'workbuddy' | 'opencode', options: { source?: ExternalClientKeySource; borrow?: 'codex' | 'claude' } = {}) {
+  async function connect(f: Fixture, tool: 'workbuddy', options: { source?: ExternalClientKeySource; borrow?: 'codex' | 'claude' } = {}) {
     install(f, tool)
     const profiles = resolveManagedCliKeyProfiles('solov')
     await f.keyStore!.save(17, [
@@ -275,7 +275,7 @@ describe('WorkBuddy and OpenCode follow the key 星芒 replaced in the tool they
     await vi.waitFor(() => expect(keyLogs(f).map(([, , event]) => event)).toContain('external-client.key.followed'), { timeout: 10_000 })
   }
 
-  it.each(['workbuddy', 'opencode'] as const)('follows Codex into %s after the customer revokes its key, changing nothing but the key', async (tool) => {
+  it.each(['workbuddy'] as const)('follows Codex into %s after the customer revokes its key, changing nothing but the key', async (tool) => {
     const f = fixture({ managedKeys: true })
     const { file, before } = await connect(f, tool)
 
@@ -288,17 +288,17 @@ describe('WorkBuddy and OpenCode follow the key 星芒 replaced in the tool they
     expect(JSON.stringify(f.runtimeLog.log.mock.calls)).not.toMatch(/sk-codex|solov\.cc/)
   })
 
-  it('follows Claude Code when OpenCode borrowed its key instead of Codex\'s', async () => {
+  it('follows Claude Code when WorkBuddy borrowed its key instead of Codex\'s', async () => {
     const f = fixture({ managedKeys: true })
-    const { file, before } = await connect(f, 'opencode', { borrow: 'claude' })
+    const { file, before } = await connect(f, 'workbuddy', { borrow: 'claude' })
 
     await revoke(f, 'claude')
     await followed(f)
     expect(fs.readFileSync(file, 'utf8')).toBe(before.replaceAll(`"${claudeOldKey}"`, `"${claudeNewKey}"`))
-    expect(keyLogs(f)).toEqual([['info', 'config', 'external-client.key.followed', '已把 OpenCode 换成 Claude Code 现在用的密钥', expect.objectContaining({ tool: 'opencode' })]])
+    expect(keyLogs(f)).toEqual([['info', 'config', 'external-client.key.followed', '已把 WorkBuddy 换成 Claude Code 现在用的密钥', expect.objectContaining({ tool: 'workbuddy' })]])
   })
 
-  it.each(['workbuddy', 'opencode'] as const)('waits for a running %s to quit and says so on its row, then follows by itself', async (tool) => {
+  it.each(['workbuddy'] as const)('waits for a running %s to quit and says so on its row, then follows by itself', async (tool) => {
     const f = fixture({ managedKeys: true })
     const { file, before } = await connect(f, tool)
     const status = f.runtimeStatuses.find((entry) => entry.tool === tool)!
@@ -316,7 +316,7 @@ describe('WorkBuddy and OpenCode follow the key 星芒 replaced in the tool they
     expect(f.routeTimers).toEqual([])
   })
 
-  it.each(['workbuddy', 'opencode'] as const)('leaves a key the customer typed into %s alone', async (tool) => {
+  it.each(['workbuddy'] as const)('leaves a key the customer typed into %s alone', async (tool) => {
     const f = fixture({ managedKeys: true })
     const { file, before } = await connect(f, tool, { source: 'manual' })
     await revoke(f)

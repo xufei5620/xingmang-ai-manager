@@ -9,7 +9,7 @@ import { configureManagedClis, type ManagedCliKeyStoreLike } from '../../account
 import { AccountSourceServiceUnavailableError, accountSourcePreferredModel, switchAccountSource } from '../../account-source-switch'
 import { emptyRunningToolsReport } from '../../running-tools'
 import { redactHomeDirectory } from '../../startup-log'
-import { isExternalToolId, parseExternalClientConfigRequest } from '../../external-client-contract'
+import { isActiveExternalToolId, parseExternalClientConfigRequest } from '../../external-client-contract'
 import { assertOpenableConfigDirectory } from '../../config-directory'
 import { defaultProviderConfigRoots, providerConfigRoot } from '../../codex-home'
 import type { CliModelHints } from '../../cli-model-defaults'
@@ -100,7 +100,7 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
     return true
   })
   registerTrustedHandler('config:configure-external-tool', async (_event, tool: unknown, input: unknown) => {
-    if (!isExternalToolId(tool)) {
+    if (!isActiveExternalToolId(tool)) {
       throw new Error('未知的外部客户端类型')
     }
     const parsed = parseExternalClientConfigRequest(input)

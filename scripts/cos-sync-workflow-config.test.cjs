@@ -12,7 +12,6 @@ const job = workflow.jobs.sync
 const claudeWorkflow = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'sync-claude-official-cos.yml'), 'utf8'))
 const pluginsWorkflow = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'sync-codex-plugins-cos.yml'), 'utf8'))
 const grokWorkflow = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'sync-grok-cos.yml'), 'utf8'))
-const openCodeWorkflow = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'sync-opencode-cos.yml'), 'utf8'))
 const componentsWorkflow = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'sync-claude-components-cos.yml'), 'utf8'))
 const antigravityCliWorkflow = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'sync-antigravity-cli-cos.yml'), 'utf8'))
 const antigravityDesktopWorkflow = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'sync-antigravity-desktop-cos.yml'), 'utf8'))
@@ -140,7 +139,6 @@ test('only a scheduled sync on main reports failures, from a job that can write 
     ['sync-chatgpt-official-cos.yml', workflow, ['select', 'sync', 'verify-index']],
     ['sync-codex-plugins-cos.yml', pluginsWorkflow, ['sync']],
     ['sync-grok-cos.yml', grokWorkflow, ['sync']],
-    ['sync-opencode-cos.yml', openCodeWorkflow, ['sync']],
     ['sync-claude-components-cos.yml', componentsWorkflow, ['sync']],
     ['sync-antigravity-cli-cos.yml', antigravityCliWorkflow, ['sync']],
     ['sync-antigravity-desktop-cos.yml', antigravityDesktopWorkflow, ['sync']],
@@ -195,13 +193,12 @@ test('the Codex plugin catalog upload credentials and read-only token stay in th
   }
 })
 
-// Grok's signature is checked with Windows' own Authenticode and OpenCode's with codesign
-// and Gatekeeper, so each sync has to run on that system's runner.
-test('the Grok and OpenCode syncs run on their own systems, on a timer or by hand, only on main with the opt-in, one run at a time', () => {
+// Grok's signature is checked with Windows' own Authenticode, so its sync has to run on that
+// system's runner. (OpenCode's Mac sync went with OpenCode itself, 2026-12-06.)
+test('the Grok sync runs on its own system, on a timer or by hand, only on main with the opt-in, one run at a time', () => {
   const gate = "${{ github.repository == 'xufei5620/xingmang-ai-manager' && github.ref == 'refs/heads/main' && vars.XINGMANG_COS_SYNC_ENABLED == 'true' }}"
   for (const [parsed, cron, group, runner, script] of [
     [grokWorkflow, '7 */6 * * *', 'cos-grok-publish', 'windows-latest', 'node scripts/sync-grok-cos.cjs'],
-    [openCodeWorkflow, '53 */6 * * *', 'cos-opencode-publish', 'macos-latest', 'node scripts/sync-opencode-cos.cjs'],
   ]) {
     assert.deepEqual(Object.keys(parsed.on).sort(), ['schedule', 'workflow_dispatch'])
     assert.deepEqual(parsed.on.schedule, [{ cron }])

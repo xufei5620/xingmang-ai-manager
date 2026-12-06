@@ -1,6 +1,7 @@
-// 主窗口业务通道的处理器：WorkBuddy、Claude Desktop、OpenCode 三个外部客户端的检测、安装、打开、切换登录。
+// 主窗口业务通道的处理器：WorkBuddy、Claude Desktop 两个外部客户端的检测、安装、打开、切换登录。
+// 已下架的 OpenCode（yoyo 2026-12-06）当成不认识的客户端拒掉：界面不再给入口，这里再挡一道。
 // #1070 第 7 步从 ipc.ts 原样搬来：按域一个文件，ipc.ts 只管组装，各域共用的东西在 context.ts。
-import { externalClientNames, isExternalToolId, parseDesktopAppUpdateRequest } from '../../external-client-contract'
+import { externalClientNames, isActiveExternalToolId, parseDesktopAppUpdateRequest } from '../../external-client-contract'
 import { runWhenOn } from '../../remote-feature-gate'
 import { toolInstallOffMessage, toolLaunchOffMessage } from '../../remote-features'
 import { parseExternalClientScanOptions } from '../parsers/system'
@@ -20,14 +21,14 @@ export function registerExternalClientHandlers(ctx: IpcHandlerContext): void {
     return statuses
   })
   registerTrustedHandler('external-clients:install', (_event, tool: unknown, request: unknown) => {
-    if (!isExternalToolId(tool)) throw new Error('未知的外部客户端类型')
+    if (!isActiveExternalToolId(tool)) throw new Error('未知的外部客户端类型')
     const update = parseDesktopAppUpdateRequest(request)
     return runWhenOn(options.remoteFeatures, `install:${tool}`, toolInstallOffMessage(externalClientNames[tool]), () => (
       update ? service.installExternalClient(tool, _event.sender, update) : service.installExternalClient(tool, _event.sender)
     ))
   })
   registerTrustedHandler('external-clients:cancel-install', (_event, tool: unknown) => {
-    if (!isExternalToolId(tool)) throw new Error('未知的外部客户端类型')
+    if (!isActiveExternalToolId(tool)) throw new Error('未知的外部客户端类型')
     const outcome = service.cancelExternalClientInstall(tool)
     options.runtimeLog.log('info', 'maintenance', 'external-client.install.cancel-requested', '收到取消外部客户端安装的请求', {
       tool,
@@ -37,10 +38,10 @@ export function registerExternalClientHandlers(ctx: IpcHandlerContext): void {
     return outcome
   })
   registerTrustedHandler('external-clients:launch', (_event, tool: unknown) => {
-    if (!isExternalToolId(tool)) throw new Error('未知的外部客户端类型')
+    if (!isActiveExternalToolId(tool)) throw new Error('未知的外部客户端类型')
     return runWhenOn(options.remoteFeatures, `launch:${tool}`, toolLaunchOffMessage(externalClientNames[tool]), () => service.launchExternalClient(tool, _event.sender))
   })
-  // 只有 Claude Desktop 有两种登录可选：WorkBuddy、OpenCode 没有官方账号这一说。
+  // 只有 Claude Desktop 有两种登录可选：WorkBuddy 没有官方账号这一说。
   registerTrustedHandler('external-clients:switch-source', (_event, tool: unknown, target: unknown) => {
     if (tool !== 'claudeDesktop') throw new Error('未知的外部客户端类型')
     if (target !== 'account' && target !== 'official') throw new Error('未知的账号来源')

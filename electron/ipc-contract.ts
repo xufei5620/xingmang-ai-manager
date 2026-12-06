@@ -48,7 +48,7 @@ import type { ExternalClientCheckResult } from './external-client-connection'
 import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravityProgress, AntigravitySourceSwitchResult, AntigravityStatus, AntigravityTarget } from './antigravity-service'
 export type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravityProgress, AntigravitySourceSwitchResult, AntigravityStatus, AntigravityTarget } from './antigravity-service'
 export type { ExternalClientCheckResult } from './external-client-connection'
-export type { DesktopAppUpdateRequest, ExternalClientConfigRequest, ExternalClientConfigResult, ExternalClientCredential, ExternalClientScanOptions, ExternalClientSourceSwitchResult, ExternalClientStatus, ExternalClientRuntimeStatus, ExternalClientConnectionStatus, ExternalClientInstallProgress, ExternalClientLaunchProgress, ExternalClientLaunchResult } from './external-client-contract'
+export type { ActiveExternalToolId, DesktopAppUpdateRequest, ExternalClientConfigRequest, ExternalClientConfigResult, ExternalClientCredential, ExternalClientScanOptions, ExternalClientSourceSwitchResult, ExternalClientStatus, ExternalClientRuntimeStatus, ExternalClientConnectionStatus, ExternalClientInstallProgress, ExternalClientLaunchProgress, ExternalClientLaunchResult } from './external-client-contract'
 import type {
   ManagedCliConfigurationOutcome,
   ManagedCliKeySyncSummary,
@@ -1816,7 +1816,7 @@ export interface XingmangInvokeContract {
     ConnectionProbeReport
   >
   /**
-   * 外部客户端（WorkBuddy / Claude Desktop / OpenCode）的连接自检。与上面那条
+   * 外部客户端（WorkBuddy / Claude Desktop）的连接自检。与上面那条
    * 分成两条通道而不是合成一个联合入参：这一条的密钥来自客户端自己的配置文件、
    * 由主进程读出，渲染层既给不了也不该给（I3）；结论形状相同，身份换成客户端 id。
    */

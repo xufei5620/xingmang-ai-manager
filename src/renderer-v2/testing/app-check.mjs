@@ -387,7 +387,7 @@ test('v2 home places clients in installed ToolRows and saves and opens through t
       assert.equal(await page.getByTestId('home-codex-models').count(), 0)
       assert.equal(await page.getByTestId('home-client-connections').count(), 0)
       await page.screenshot({ path: path.join(artifacts, `client-connections-${theme}.png`) })
-      for (const tool of ['workbuddy', 'claudeDesktop', 'opencode']) {
+      for (const tool of ['workbuddy', 'claudeDesktop']) {
         const row = page.getByTestId(`tool-row-${tool}`)
         await row.waitFor()
         // v4 首页只有一组「工具」卡片，装没装看卡片自己的 data-installed。
@@ -405,7 +405,6 @@ test('v2 home places clients in installed ToolRows and saves and opens through t
         await page.getByTestId('external-client-detect').click()
         const model = tool === 'claudeDesktop' ? 'claude-fixture' : 'deepseek-fixture'
         await page.getByTestId('external-client-model').selectOption(model)
-        if (tool === 'opencode') await page.getByTestId('external-client-protocol').selectOption('chat-completions')
         await page.getByTestId('external-client-save').click()
         await page.getByTestId('external-client-result').getByText('配置已保存', { exact: true }).waitFor()
         // 配置文件位置客户用不上，收进「查看详情」，默认不展开（决定单 D62 第 3 条）。
@@ -421,7 +420,7 @@ test('v2 home places clients in installed ToolRows and saves and opens through t
           await expect(dialog).toContainText('完全退出并重新打开 Claude Desktop')
         }
         const call = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureExternalTool').at(-1))
-        assert.deepEqual(call.args, [tool, { credential: { kind: 'configured', provider: tool === 'claudeDesktop' ? 'claude' : 'codex' }, model, ...(tool === 'opencode' ? { protocol: 'chat-completions' } : {}) }])
+        assert.deepEqual(call.args, [tool, { credential: { kind: 'configured', provider: tool === 'claudeDesktop' ? 'claude' : 'codex' }, model }])
         await page.screenshot({ path: path.join(artifacts, `${tool}-config-${theme}.png`) })
         await dialog.getByRole('button', { name: '完成并关闭', exact: true }).click()
         await row.getByRole('button', { name: '打开', exact: true }).click()
@@ -429,10 +428,10 @@ test('v2 home places clients in installed ToolRows and saves and opens through t
         const opened = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'launchExternalClient').at(-1))
         assert.deepEqual(opened.args, [tool])
       }
-      await page.locator('.v2-statusbar').getByText('已装 6 个工具', { exact: true }).waitFor()
-      await page.getByTestId('home-your-tools').getByText('已安装 6 个', { exact: true }).waitFor()
+      await page.locator('.v2-statusbar').getByText('已装 5 个工具', { exact: true }).waitFor()
+      await page.getByTestId('home-your-tools').getByText('已安装 5 个', { exact: true }).waitFor()
       // 「N 个已连接」那句 v4 没有了：连上当前账号的每张卡片左下角写「当前账号」。
-      for (const tool of ['workbuddy', 'claudeDesktop', 'opencode']) assert.equal(await page.getByTestId(`tool-${tool}-source`).innerText(), '当前账号')
+      for (const tool of ['workbuddy', 'claudeDesktop']) assert.equal(await page.getByTestId(`tool-${tool}-source`).innerText(), '当前账号')
       assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'revealApiKey' || entry.method === 'revealAccountKey')), false)
       await clean(page)
     } finally { await page.close() }
@@ -442,7 +441,7 @@ test('v2 home places clients in installed ToolRows and saves and opens through t
 test('external client install shows progress and finishes at configuration without writing a key', async () => {
   const page = await open('externalInstallPending=1')
   try {
-    const row = page.getByTestId('tool-row-opencode')
+    const row = page.getByTestId('tool-row-claudeDesktop')
     await row.waitFor()
     assert.equal(await row.getAttribute('data-installed'), 'false')
     await row.getByRole('button', { name: '安装', exact: true }).click()
@@ -450,7 +449,7 @@ test('external client install shows progress and finishes at configuration witho
     assert.equal(await row.getByRole('progressbar').getAttribute('aria-valuenow'), '36')
     // 装着的时候卡片上只有「取消」，没有能再点一次的「安装」。
     assert.equal(await row.getByRole('button', { name: '安装', exact: true }).count(), 0)
-    await row.getByTestId('tool-opencode-cancel').waitFor()
+    await row.getByTestId('tool-claudeDesktop-cancel').waitFor()
     await page.evaluate(() => window.v2Test.releaseLaunch())
     await row.getByRole('button', { name: '确认连接', exact: true }).waitFor()
     assert.equal(await row.getAttribute('data-installed'), 'true')
@@ -461,17 +460,18 @@ test('external client install shows progress and finishes at configuration witho
 
 // 决定单 D7：装好的这一家从没配置过、默认密钥和型号也定得下来，就在同一个任务里替他连一次，角落说配置窗口保存成功时那句。
 test('a never-configured client installed while signed in connects itself once with the dialog defaults', async () => {
-  const page = await open('externalInstallPending=1&externalPristine=opencode')
+  // cliDefaultModels：Claude Code 那把能用的型号里有 Claude 型号，Claude Desktop 才挑得准。
+  const page = await open('externalInstallPending=1&externalPristine=claudeDesktop&cliDefaultModels=1')
   try {
-    const row = page.getByTestId('tool-row-opencode')
+    const row = page.getByTestId('tool-row-claudeDesktop')
     await row.getByRole('button', { name: '安装', exact: true }).click()
     await row.getByText('正在下载安装包', { exact: true }).waitFor()
     await page.evaluate(() => window.v2Test.releaseLaunch())
-    await waitForToast(page, 'OpenCode 已连接，命令行版与桌面版均可使用')
+    await waitForToast(page, 'Claude Desktop 已连接，请完全退出后在此点击「打开」；首次发送消息需等待组件下载完成')
     await row.getByRole('button', { name: '打开', exact: true }).waitFor()
-    assert.equal(await page.getByTestId('tool-opencode-source').innerText(), '当前账号')
+    assert.equal(await page.getByTestId('tool-claudeDesktop-source').innerText(), '当前账号')
     const saves = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureExternalTool').map((entry) => entry.args))
-    assert.deepEqual(saves, [['opencode', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture-model', automatic: true, protocol: 'responses' }]])
+    assert.deepEqual(saves, [['claudeDesktop', { credential: { kind: 'configured', provider: 'claude' }, model: 'claude-opus-5-5', automatic: true }]])
     assert.equal(await page.getByTestId('external-client-dialog').count(), 0)
     await clean(page)
   } finally { await page.close() }
@@ -544,14 +544,14 @@ test('a never-configured client without a confident model still stops at 确认�
 test('external client install can be cancelled while downloading and returns to 安装 without an error', async () => {
   const page = await open('externalInstallPending=1')
   try {
-    const row = page.getByTestId('tool-row-opencode')
+    const row = page.getByTestId('tool-row-claudeDesktop')
     await row.getByRole('button', { name: '安装', exact: true }).click()
     await row.getByText('正在下载安装包', { exact: true }).waitFor()
-    await row.getByTestId('tool-opencode-cancel').click()
+    await row.getByTestId('tool-claudeDesktop-cancel').click()
     await row.getByRole('button', { name: '安装', exact: true }).waitFor()
-    assert.equal(await row.getByTestId('tool-opencode-cancel').count(), 0)
+    assert.equal(await row.getByTestId('tool-claudeDesktop-cancel').count(), 0)
     assert.equal(await page.getByRole('alert').count(), 0)
-    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'cancelExternalClientInstall').map((entry) => entry.args)), [['opencode']])
+    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'cancelExternalClientInstall').map((entry) => entry.args)), [['claudeDesktop']])
     await clean(page)
   } finally { await page.close() }
 })
@@ -559,12 +559,12 @@ test('external client install can be cancelled while downloading and returns to 
 test('a refused external client cancel says why and lets the install finish', async () => {
   const page = await open('externalInstallPending=1&externalCancelRefused=1')
   try {
-    const row = page.getByTestId('tool-row-opencode')
+    const row = page.getByTestId('tool-row-claudeDesktop')
     await row.getByRole('button', { name: '安装', exact: true }).click()
     await row.getByText('正在下载安装包', { exact: true }).waitFor()
-    await row.getByTestId('tool-opencode-cancel').click()
-    await page.getByText('正在安装 OpenCode，此步骤中断将留下未安装完成的程序，请等待安装结束。', { exact: true }).waitFor()
-    assert.equal(await row.getByTestId('tool-opencode-cancel').textContent(), '取消')
+    await row.getByTestId('tool-claudeDesktop-cancel').click()
+    await page.getByText('正在安装 Claude Desktop，此步骤中断将留下未安装完成的程序，请等待安装结束。', { exact: true }).waitFor()
+    assert.equal(await row.getByTestId('tool-claudeDesktop-cancel').textContent(), '取消')
     await page.evaluate(() => window.v2Test.releaseLaunch())
     await row.getByRole('button', { name: '确认连接', exact: true }).waitFor()
     await clean(page)
@@ -574,7 +574,7 @@ test('a refused external client cancel says why and lets the install finish', as
 test('external client install failures clear busy state and remain retryable', async () => {
   const page = await open('externalInstallFailure=1')
   try {
-    const row = page.getByTestId('tool-row-opencode')
+    const row = page.getByTestId('tool-row-claudeDesktop')
     await row.getByRole('button', { name: '安装', exact: true }).click()
     await page.getByRole('alert').filter({ hasText: '客户端安装失败，请重试' }).waitFor()
     await page.getByRole('button', { name: '返回', exact: true }).click()
@@ -690,7 +690,7 @@ test('opening a desktop client marks its row running and leaves the client rows 
     await row.getByText(/运行中/).waitFor()
     await page.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'scanExternalClients').length > count, before)
     assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'scanExternalClients').at(-1).args), [false])
-    for (const id of ['tool-workbuddy-primary', 'home-client-claudeDesktop', 'home-client-opencode']) assert.equal(await page.getByTestId(id).isEnabled(), true, id)
+    for (const id of ['tool-workbuddy-primary', 'home-client-claudeDesktop']) assert.equal(await page.getByTestId(id).isEnabled(), true, id)
     assert.notEqual(await page.getByTestId('home-rescan').getAttribute('aria-busy'), 'true')
     await page.evaluate(async () => {
       window.v2Test.releaseExternalScan()
@@ -896,9 +896,9 @@ test('every tool row offers configuration in exactly one place', async () => {
     await page.getByTestId('external-client-dialog').waitFor()
     await page.getByTestId('external-client-dialog').getByRole('button', { name: '取消', exact: true }).click()
     // 还没配好的外部客户端：主按钮本身就是「确认连接」，菜单里不再重复。
-    const pending = page.getByTestId('tool-row-opencode')
+    const pending = page.getByTestId('tool-row-claudeDesktop')
     await pending.getByRole('button', { name: '确认连接', exact: true }).waitFor()
-    await pending.getByRole('button', { name: 'OpenCode 更多操作', exact: true }).click()
+    await pending.getByRole('button', { name: 'Claude Desktop 更多操作', exact: true }).click()
     const pendingMenu = page.getByRole('menu')
     assert.equal(await pendingMenu.getByRole('menuitem', { name: '配置…', exact: true }).count(), 0)
     assert.equal(await pendingMenu.getByRole('menuitem', { name: '打开', exact: true }).count(), 1)
@@ -1062,9 +1062,9 @@ test('the Claude Code write boundary switch says so when the customer\'s own Cla
 })
 
 test('external client platform and detection failures remain distinct from missing installation', async () => {
-  const page = await open('externalUnsupported=opencode&externalDetectionError=workbuddy')
+  const page = await open('externalUnsupported=claudeDesktop&externalDetectionError=workbuddy')
   try {
-    const unavailable = page.getByTestId('tool-row-opencode')
+    const unavailable = page.getByTestId('tool-row-claudeDesktop')
     await unavailable.getByText('当前平台请从官方页面手动安装', { exact: true }).waitFor()
     assert.equal(await unavailable.getByRole('button', { name: '暂不支持', exact: true }).isDisabled(), true)
     const failed = page.getByTestId('tool-row-workbuddy')
@@ -1242,7 +1242,7 @@ test('logout retains WorkBuddy local configuration without retaining the signed-
 test('external client installation completion does not refresh or notify the next account', async () => {
   const page = await open('externalInstallPending=1')
   try {
-    const row = page.getByTestId('tool-row-opencode')
+    const row = page.getByTestId('tool-row-claudeDesktop')
     await row.getByRole('button', { name: '安装', exact: true }).click()
     await row.getByText('正在下载安装包', { exact: true }).waitFor()
     await page.evaluate(() => window.v2Test.emit('onAccountSessionChanged', { authenticated: true, account: { userId: 18, username: 'next-user', group: 'default', role: 1, quota: 1_000_000, usedQuota: 0 } }))
@@ -1252,7 +1252,7 @@ test('external client installation completion does not refresh or notify the nex
     await page.evaluate(() => window.v2Test.releaseLaunch())
     await row.getByRole('button', { name: '安装', exact: true }).waitFor()
     assert.equal(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'scanExternalClients').length), count)
-    assert.equal(await page.getByText('OpenCode 已安装，请点击「确认连接」以使用当前账号', { exact: true }).count(), 0)
+    assert.equal(await page.getByText('Claude Desktop 已安装，请点击「确认连接」以使用当前账号', { exact: true }).count(), 0)
     await clean(page)
   } finally { await page.close() }
 })
@@ -3064,7 +3064,7 @@ test('desktop apps the app cannot remove explain in the card menu how to uninsta
     ])
     await windows.getByTestId('uninstall-guide-close').click()
     await dialog.waitFor({ state: 'detached' })
-    for (const id of ['opencode', 'workbuddy']) {
+    for (const id of ['workbuddy']) {
       await windows.getByTestId(`tool-row-${id}`).getByRole('button', { name: '更多操作' }).click()
       await windows.getByTestId(`tool-${id}-uninstall-guide`).waitFor()
       await windows.keyboard.press('Escape')
@@ -6268,7 +6268,8 @@ test('connecting a tool by hand after the key round failed takes its line off th
 
 // 决定单 D7：登录那一轮账号密钥写完，再把装着、从没配置过的客户端替他连一次；界面上不另说。
 test('logging in connects an installed never-configured client once after the account keys are written', async () => {
-  const page = await open('guest=1&externalInstalled=1&externalPristine=opencode')
+  // Claude Desktop 只在装好、登录以后自动连（认出来就连的只有 WorkBuddy）；cliDefaultModels 让它挑得到 Claude 型号。
+  const page = await open('guest=1&externalInstalled=1&externalPristine=claudeDesktop&cliDefaultModels=1')
   try {
     await page.getByTestId('welcome-login').click()
     await page.getByTestId('login-account').fill('fixture-user')
@@ -6280,10 +6281,10 @@ test('logging in connects an installed never-configured client once after the ac
     const calls = await page.evaluate(() => window.v2Test.calls.map((entry) => entry.method))
     assert.ok(calls.lastIndexOf('configureManagedCliKeys') < calls.indexOf('configureExternalTool'), calls.join(','))
     const saves = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureExternalTool').map((entry) => entry.args))
-    assert.deepEqual(saves, [['opencode', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture-model', automatic: true, protocol: 'responses' }]])
-    await expect(page.getByTestId('tool-opencode-source')).toHaveText('当前账号')
-    // 别的两家不是从没配置过：不碰。
-    assert.equal(saves.some(([tool]) => tool !== 'opencode'), false)
+    assert.deepEqual(saves, [['claudeDesktop', { credential: { kind: 'configured', provider: 'claude' }, model: 'claude-opus-5-5', automatic: true }]])
+    await expect(page.getByTestId('tool-claudeDesktop-source')).toHaveText('当前账号')
+    // 另一家不是从没配置过：不碰。
+    assert.equal(saves.some(([tool]) => tool !== 'claudeDesktop'), false)
     await clean(page)
   } finally { await page.close() }
 })
@@ -12803,7 +12804,7 @@ test('tutorial copies the first Codex message and offers manual copying when cli
 })
 
 test('tutorial installation guides open the Mac desktop chapter and clear previous searches on every visit', async () => {
-  const page = await open('os=mac&externalUnsupported=opencode')
+  const page = await open('os=mac&externalUnsupported=claudeDesktop')
   try {
     await page.getByTestId('nav-tutorial').click()
     const tutorial = page.getByTestId('page-tutorial')
@@ -12815,7 +12816,7 @@ test('tutorial installation guides open the Mac desktop chapter and clear previo
       await search.fill(query)
       await expect(tutorial.getByTestId('tutorial-cards')).toBeVisible()
       await page.getByTestId('nav-home').click()
-      const guide = page.getByTestId('tool-opencode-primary')
+      const guide = page.getByTestId('tool-claudeDesktop-primary')
       await expect(guide).toHaveText('安装指南')
       await guide.click()
       await expect(tutorial.getByTestId('tutorial-article').getByRole('heading', { level: 2 })).toHaveText('Mac 上装桌面端')

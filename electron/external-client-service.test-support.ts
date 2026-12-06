@@ -4,7 +4,7 @@ import path from 'node:path'
 import { vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
 import { createSystemService, type SystemServiceOptions } from './system-service'
-import type { ExternalClientRuntimeStatus } from './external-client-contract'
+import { externalToolIds, type ExternalClientRuntimeStatus } from './external-client-contract'
 import type { ExternalToolId } from './external-tool-config'
 import { ManagedCliKeyStore } from './managed-cli-key-store'
 
@@ -36,7 +36,8 @@ export function fixture(options: { site?: 'solov' | 'solov-api'; platform?: Node
       content: [{ type: 'text', text: 'H' }], stop_reason: 'max_tokens' })
     : Response.json({ data: [{ id: selectedModel }, { id: 'gpt-5.4' }] }))
   const store = new AppSettingsStore(path.join(directory, 'settings.json'), userHome)
-  const runtimeStatuses: ExternalClientRuntimeStatus[] = (['workbuddy', 'claudeDesktop', 'opencode'] as const).map((tool) => ({
+  // 同真的检测：只有还在管的那几家（OpenCode 2026-12-06 下架后不再出现在检测结果里）。
+  const runtimeStatuses: ExternalClientRuntimeStatus[] = externalToolIds.map((tool) => ({
     tool, installed: tool === 'claudeDesktop', version: tool === 'claudeDesktop' ? '2.2553.1.0' : null,
     path: tool === 'claudeDesktop' ? path.join(directory, 'Claude', 'Claude.exe') : null,
     installDirectory: tool === 'claudeDesktop' ? path.join(directory, 'Claude') : null, running: false,

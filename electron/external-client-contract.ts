@@ -34,7 +34,7 @@ export interface ExternalClientRuntimeStatus {
 }
 
 /**
- * 首页卡片上「可更新到 v…」那一下（Mac 上的 Claude Desktop、OpenCode、Codex 桌面端）：换掉装着的那一份。
+ * 首页卡片上「可更新到 v…」那一下（Mac 上的 Claude Desktop、Codex 桌面端）：换掉装着的那一份。
  * closeRunning = 客户在「还开着」那个框里点了「关掉并更新」；没点过时它开着就不换。缺省（不传）= 安装，旧行为。
  */
 export interface DesktopAppUpdateRequest {
@@ -52,14 +52,13 @@ export function parseDesktopAppUpdateRequest(value: unknown): DesktopAppUpdateRe
 }
 
 /**
- * 首页「去官网下载」打开的页面：Claude Desktop、OpenCode 缺少系统 winget 时给。主进程外链白名单逐条收录
+ * 首页「去官网下载」打开的页面：Claude Desktop 缺少系统 winget 时给。主进程外链白名单逐条收录
  * 这几条（I12 全等匹配），所以这里只放完整网址，不拼接。WorkBuddy 不再给下载（yoyo 2026-11-18「下线」）：
- * 原来那条 workbuddy.ai 是海外版的官网，客户照着装的海外版星芒又认不出来。
+ * 原来那条 workbuddy.ai 是海外版的官网，客户照着装的海外版星芒又认不出来。OpenCode 那条随它下架一起拿掉
+ * （yoyo 2026-12-06「整个下架」），白名单跟着少一条。
  */
 export const externalClientOfficialDownloadUrls = {
   claudeDesktop: claudeDesktopDownloadPageUrl,
-  // /download 是 OpenCode 全部产品（命令行、手机、SDK）的总览页，Windows 客户容易下错；/desktop 只有桌面端安装包（L4）。
-  opencode: 'https://opencode.ai/desktop',
 } as const satisfies Partial<Record<ExternalToolId, string>>
 
 export interface ExternalClientConnectionStatus {
@@ -118,11 +117,25 @@ export interface ExternalClientScanOptions {
   only?: 'workbuddy'
 }
 
+// OpenCode 下架（yoyo 2026-12-06「整个下架」）：星芒不再显示、检测、安装、打开、连接它，换线路、换 Key 也不再改它的
+// 配置；客户电脑上已经装好的 OpenCode 和它的配置原样留着，不卸不删。它仍留在 ExternalToolId 里，因为本机已经存着
+// 按它认的数据（替它写配置的归属记录、上次检测结果），同 Gemini CLI 留在 ProviderId 里的理由（catalog.ts）。
+// 「替每个客户端做点什么」的地方一律走 externalToolIds / isActiveExternalToolId；只有读老数据才认退役的那个。
+export const retiredExternalToolIds = ['opencode'] as const satisfies readonly ExternalToolId[]
+
+export type RetiredExternalToolId = (typeof retiredExternalToolIds)[number]
+
+export type ActiveExternalToolId = Exclude<ExternalToolId, RetiredExternalToolId>
+
+export function isRetiredExternalToolId(value: unknown): value is RetiredExternalToolId {
+  return typeof value === 'string' && (retiredExternalToolIds as readonly string[]).includes(value)
+}
+
 /**
- * 展示与遍历顺序。首页、反馈报告与检查页都按这一份走，各处不再自写字面量数组
- * （同 registry/tools.ts 收口展示顺序的理由，AGENTS.md T2）。
+ * 展示与遍历顺序。首页、反馈报告、检查页和每一轮检测都按这一份走，各处不再自写字面量数组
+ * （同 registry/tools.ts 收口展示顺序的理由，AGENTS.md T2）。只有还在管的客户端。
  */
-export const externalToolIds: readonly ExternalToolId[] = ['workbuddy', 'claudeDesktop', 'opencode']
+export const externalToolIds: readonly ActiveExternalToolId[] = ['workbuddy', 'claudeDesktop']
 
 /**
  * 客户端显示名，只用来拼主进程给出的中文结论。渲染层 registry/clients.ts 另有
@@ -135,8 +148,13 @@ export const externalClientNames: Readonly<Record<ExternalToolId, string>> = {
   opencode: 'OpenCode',
 }
 
+/** 认得这个名字（含已下架的），读本机存着的老数据用。要替它做事（装、打开、连接、自检）用 isActiveExternalToolId。 */
 export function isExternalToolId(value: unknown): value is ExternalToolId {
   return value === 'workbuddy' || value === 'claudeDesktop' || value === 'opencode'
+}
+
+export function isActiveExternalToolId(value: unknown): value is ActiveExternalToolId {
+  return isExternalToolId(value) && !isRetiredExternalToolId(value)
 }
 
 export interface ExternalClientInstallProgress {

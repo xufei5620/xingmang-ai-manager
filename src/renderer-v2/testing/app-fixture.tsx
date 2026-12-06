@@ -111,7 +111,8 @@ function settingsView(): AppSettingsV2 {
 }
 const status = { installed: true, version: '1.2.3', path: 'C:\\Fixture\\bin', installDirectory: 'C:\\Fixture', latestVersion: '1.2.3', updateAvailable: false,
   uninstall: { available: true, reason: null, manualCommand: null, delegated: false } }
-const externalStatuses: ExternalClientStatus[] = (['workbuddy', 'claudeDesktop', 'opencode'] as ExternalToolId[]).map((tool) => ({
+// 同主进程：已下架的 OpenCode（yoyo 2026-12-06）不在检测结果里。
+const externalStatuses: ExternalClientStatus[] = (['workbuddy', 'claudeDesktop'] as ExternalToolId[]).map((tool) => ({
   tool, installed: query.has('clientModels') || query.has('externalInstalled'), version: '1.2.3', path: `C:\\Fixture\\${tool}.exe`, installDirectory: 'C:\\Fixture', running: false,
   // 同主进程：WorkBuddy 星芒不装、不给下载（yoyo 2026-11-18「下线」），没装时首页是「重新检测」。
   installSupported: tool !== 'workbuddy' && query.get('externalUnsupported') !== tool, launchSupported: true, detectionError: query.get('externalDetectionError') === tool ? '客户端路径读取失败' : null,
@@ -120,7 +121,7 @@ const externalStatuses: ExternalClientStatus[] = (['workbuddy', 'claudeDesktop',
   configurationSource: query.get('externalOther') === tool ? 'other' : query.get('externalReady') === tool ? 'xingmang' : 'missing',
   ...(tool === 'claudeDesktop' ? { configurationReady: query.get('externalReady') === tool || query.get('externalLocalReady') === tool } : {}),
   configurationError: query.get('externalConfigError') === tool ? '当前配置读取失败，可在客户端中检查' : null,
-  // ?externalPristine=opencode：主进程现看这一家从没配置过（决定单 D7 的自动连只认它）。
+  // ?externalPristine=claudeDesktop：主进程现看这一家从没配置过（决定单 D7 的自动连只认它）。
   ...(query.get('externalPristine') === tool ? { pristine: true } : {}),
 }))
 const externalOwnerSite = session.siteId ?? 'solov'
@@ -785,7 +786,7 @@ const methods = {
   },
   // 同主进程：下载那一段点了就停，安装那一步拒绝并给原因（externalCancelRefused）。
   cancelExternalClientInstall: async (tool) => {
-    if (query.has('externalCancelRefused')) return { cancelled: false, reason: '正在安装 OpenCode，此步骤中断将留下未安装完成的程序，请等待安装结束。' }
+    if (query.has('externalCancelRefused')) return { cancelled: false, reason: '正在安装 Claude Desktop，此步骤中断将留下未安装完成的程序，请等待安装结束。' }
     cancelExternalInstall?.(new Error(`${tool} 安装已取消`))
     return { cancelled: true, reason: null }
   },
