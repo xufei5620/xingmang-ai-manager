@@ -1,0 +1,43 @@
+# 临时：核 Codex 桌面端「登过 ChatGPT 后改用密钥，重开项目列表被清空」，核完就删
+name: tmp-codex-projects
+
+on:
+  push:
+    branches:
+      - claude/project-thread-61xkzz
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Official feed
+        run: |
+          curl -fsSL -m 60 https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json -o feed.json
+          cat feed.json; echo
+      - name: Download and unpack direct msix
+        run: |
+          curl -fsSL -m 600 -o x64.msix https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix
+          ls -l x64.msix; sha256sum x64.msix
+          mkdir msix && cd msix && unzip -q ../x64.msix
+          grep -o '<Identity[^>]*>' AppxManifest.xml
+          find . -name 'app.asar' -o -name '*.asar' | head
+      - name: Extract asar
+        run: |
+          ASAR=$(find msix -name app.asar | head -1)
+          npx --yes @electron/asar@3.4.1 extract "$ASAR" app
+          cat app/package.json | head -c 600; echo
+          find app -maxdepth 3 -type f -name '*.js' | head -40
+          du -sh app
+      - name: Account-scoped renderer state
+        run: |
+          node .github/tmp-codex-projects/inspect.cjs app 'electron-account-renderer-state-v1,selectRendererOwner,signed-out' 3000 6000 8
+      - name: Project keys
+        run: |
+          node .github/tmp-codex-projects/inspect.cjs app 'local-projects,electron-saved-workspace-roots' 800 1200 6
