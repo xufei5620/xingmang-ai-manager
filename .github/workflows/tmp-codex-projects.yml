@@ -31,7 +31,8 @@ jobs:
       - name: Extract asar
         run: |
           ASAR=$(find msix -name app.asar | head -1)
-          npx --yes @electron/asar@3.4.1 extract "$ASAR" app
+          mkdir -p "$RUNNER_TEMP/asar-tool" && (cd "$RUNNER_TEMP/asar-tool" && npm init -y >/dev/null && npm install --no-save --no-audit --no-fund @electron/asar@3.4.1 >/dev/null)
+          node .github/tmp-codex-projects/extract.cjs "$ASAR" app "$RUNNER_TEMP/asar-tool"
           cat app/package.json | head -c 600; echo
           find app -maxdepth 3 -type f -name '*.js' | head -40
           du -sh app
