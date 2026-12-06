@@ -10,7 +10,7 @@ import { externalClientNames } from './external-client-contract'
 import type { ExternalToolId } from './external-tool-config'
 
 /**
- * 三个外部客户端（WorkBuddy / Claude Desktop / OpenCode）的连接自检。
+ * 外部客户端（WorkBuddy / Claude Desktop；OpenCode 2026-12-06 下架）的连接自检。
  *
  * 0.2.6 接进来之后，它们的保存流程一直自己承认「未验证实际模型调用」，检查页
  * 的连接自检也只列四个 CLI。用户在客户端里选了模型却得不到回话时，回到本软件

@@ -1020,16 +1020,16 @@ export const tutorialTopics: readonly TutorialTopic[] = [
   {
     id: macDesktopTutorialTopic,
     title: 'Mac 上装桌面端',
-    lead: 'Codex 桌面端、Claude Desktop 和 OpenCode 可在首页点击「安装」完成安装，安装后返回星芒检测和配置。无需全部安装。',
+    lead: 'Codex 桌面端和 Claude Desktop 可在首页点击「安装」完成安装，安装后返回星芒检测和配置。无需全部安装。',
     category: 'tools',
     minutes: 4,
-    keywords: ['Mac', 'macOS', '苹果', 'Codex', 'ChatGPT', 'Claude Desktop', 'OpenCode', '桌面端', '安装指南', '一键安装', 'dmg', 'pkg', '应用程序', 'arm64', '检测不到'],
+    keywords: ['Mac', 'macOS', '苹果', 'Codex', 'ChatGPT', 'Claude Desktop', '桌面端', '安装指南', '一键安装', 'dmg', 'pkg', '应用程序', 'arm64', '检测不到'],
     steps: [
       {
         title: '选择要使用的桌面端',
         where: '星芒首页 › 对应桌面端 › 安装 / 安装指南',
-        detail: '点击 Codex 桌面端、Claude Desktop 或 OpenCode 的「安装」，星芒将下载官方安装包并放入「应用程序」，安装后请直接查看第 4 步。',
-        bullets: ['选择 Codex 桌面端、Claude Desktop 或 OpenCode。', '已显示版本号的无需重新安装，请直接查看第 4 步。'],
+        detail: '点击 Codex 桌面端或 Claude Desktop 的「安装」，星芒将下载官方安装包并放入「应用程序」，安装后请直接查看第 4 步。',
+        bullets: ['选择 Codex 桌面端或 Claude Desktop。', '已显示版本号的无需重新安装，请直接查看第 4 步。'],
         expected: '已确定本次要安装的应用。',
         extra: [
           { title: '一键安装失败怎么办？', detail: '请按第 2、3 步手动安装。安装桌面端不会改动已安装的命令行工具。' },
@@ -1048,7 +1048,6 @@ export const tutorialTopics: readonly TutorialTopic[] = [
         extra: [
           { title: 'Codex 桌面端', detail: '在 OpenAI 的 ChatGPT 下载页查找 Mac 安装包；安装后可能名为 Codex 或 ChatGPT，星芒均可识别对应的官方应用。' },
           { title: 'Claude Desktop', detail: '请前往 Claude 官网的下载页，选择 macOS 版桌面应用。' },
-          { title: 'OpenCode', detail: '请前往 OpenCode 官网下载 macOS 桌面端，注意与同名命令行版本区分。' },
         ],
         action: '回首页核对应用名称',
         page: 'home',

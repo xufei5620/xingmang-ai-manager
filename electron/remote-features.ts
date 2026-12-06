@@ -1,6 +1,6 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
 import type { ActiveProviderId } from './catalog'
-import type { ExternalToolId } from './external-tool-config'
+import type { ActiveExternalToolId } from './external-client-contract'
 
 /**
  * 远程开关的第二批（商业级差距 G04，在线热更新方案路线 A）：状态文件的 featuresOff 里写上某个功能，
@@ -8,10 +8,11 @@ import type { ExternalToolId } from './external-tool-config'
  *
  * 只能关、不能开：名单写死在这里，状态文件只能从里面挑几样关掉，挑不出程序里没有的东西，也打不开
  * 任何本来没开的能力（这份文件没有签名，被人改了最坏也只是关掉几样功能）。要加一样能关的，先发一版。
+ * 下架的工具不在名单上（OpenCode 2026-12-06 下架）：星芒已经不装不开它，状态文件里还写着也认不出、不理。
  *
  * 零依赖：渲染层照这里的说法认出「这个功能暂时停用了」（operation-error.ts），主进程照这里拼话。
  */
-export const remoteFeatureTools = ['claude', 'codex', 'grok', 'codexDesktop', 'claudeDesktop', 'workbuddy', 'opencode', 'antigravityCli', 'antigravityDesktop'] as const satisfies readonly (ActiveProviderId | 'codexDesktop' | ExternalToolId | 'antigravityCli' | 'antigravityDesktop')[]
+export const remoteFeatureTools = ['claude', 'codex', 'grok', 'codexDesktop', 'claudeDesktop', 'workbuddy', 'antigravityCli', 'antigravityDesktop'] as const satisfies readonly (ActiveProviderId | 'codexDesktop' | ActiveExternalToolId | 'antigravityCli' | 'antigravityDesktop')[]
 export type RemoteFeatureTool = typeof remoteFeatureTools[number]
 
 /**

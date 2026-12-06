@@ -5,8 +5,9 @@ import { downloadWithResume, DownloadStalledError, type ResumableDownloadOptions
 import { isRecord } from './input-guards'
 
 /**
- * 星芒自己的腾讯云存储桶里放着 Codex、Claude 桌面端、Mac 版 OpenCode 和 Antigravity 桌面端的官方离线包：
- * scripts/sync-chatgpt-official-cos.cjs、sync-claude-official-cos.cjs、sync-opencode-cos.cjs、sync-antigravity-desktop-cos.cjs 定时从官方下载、
+ * 星芒自己的腾讯云存储桶里放着 Codex、Claude 桌面端和 Antigravity 桌面端的官方离线包（Mac 版 OpenCode 2026-12-06 下架，
+ * 它的同步脚本删了，桶里留下的旧包没人再读）：
+ * scripts/sync-chatgpt-official-cos.cjs、sync-claude-official-cos.cjs、sync-antigravity-desktop-cos.cjs 定时从官方下载、
  * 在 GitHub 的 Windows / Mac 机器上核过签名才传上去，清单里写着每个包的大小和 SHA-256。装桌面端时先从这里下：国内快，也用不着加速（yoyo 2026-10-10
  * 「需要从存储桶下载，因为后期我打算去掉游戏加速这个功能」）。桶里没有、读不到、对不上，都悄悄换回
  * 原来那几路，客户看不出来。

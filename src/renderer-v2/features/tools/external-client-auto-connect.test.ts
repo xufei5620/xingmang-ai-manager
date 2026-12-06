@@ -68,7 +68,7 @@ const bridge = (options: { config?: AppConfigSummary['providers']; keys?: Accoun
 }
 
 describe('external client automatic connection', () => {
-  it.each(['claudeDesktop', 'opencode'] as const)('only connects %s while the main process just found it installed, never configured and closed', (tool) => {
+  it.each(['claudeDesktop'] as const)('only connects %s while the main process just found it installed, never configured and closed', (tool) => {
     expect(externalAutoConnectEligible(fresh(tool))).toBe(true)
     expect(externalAutoConnectEligible(fresh(tool, { pristine: undefined }))).toBe(false)
     expect(externalAutoConnectEligible(fresh(tool, { installed: false }))).toBe(false)
@@ -93,10 +93,10 @@ describe('external client automatic connection', () => {
   })
 
   it('connects only WorkBuddy once detection finds it, and tries each install once per account', () => {
-    const statuses = [fresh('workbuddy'), fresh('claudeDesktop'), fresh('opencode')]
+    const statuses = [fresh('workbuddy'), fresh('claudeDesktop')]
     expect(externalDetectedAutoConnectTarget(statuses)?.tool).toBe('workbuddy')
     expect(externalDetectedAutoConnectTarget(statuses.slice(1))).toBeNull()
-    expect(externalDetectedAutoConnectTarget([fresh('workbuddy', { pristine: undefined }), fresh('opencode')])).toBeNull()
+    expect(externalDetectedAutoConnectTarget([fresh('workbuddy', { pristine: undefined }), fresh('claudeDesktop')])).toBeNull()
     const installed = fresh('workbuddy', { path: 'C:\\WorkBuddy\\WorkBuddy.exe', workBuddyEditions: ['domestic', 'overseas'] })
     const key = externalAutoConnectAttemptKey('solov:7', installed)
     expect(externalAutoConnectAttemptKey('solov:7', { ...installed, workBuddyEditions: ['overseas', 'domestic'] })).toBe(key)
@@ -108,7 +108,6 @@ describe('external client automatic connection', () => {
   it('picks the same key and model the connect dialog would open with', () => {
     const both = providers({ claude: relay('claude-opus-5-5'), codex: relay('gpt-6.1-sol') })
     expect(externalAutoConnectSource('workbuddy', both, [])).toEqual({ credential: { kind: 'configured', provider: 'codex' }, model: 'gpt-6.1-sol' })
-    expect(externalAutoConnectSource('opencode', both, [])).toEqual({ credential: { kind: 'configured', provider: 'codex' }, model: 'gpt-6.1-sol' })
     expect(externalAutoConnectSource('claudeDesktop', both, [])).toEqual({ credential: { kind: 'configured', provider: 'claude' }, model: 'claude-opus-5-5' })
     // Claude Code 没连当前账号：Claude Desktop 用账号里挂在 Claude 分组的那把，型号等列完再挑。
     expect(externalAutoConnectSource('claudeDesktop', providers({ codex: relay('gpt-6.1-sol') }), [claudeKey])).toEqual({ credential: { kind: 'account', keyId: 22 }, model: '' })
@@ -116,15 +115,15 @@ describe('external client automatic connection', () => {
     expect(externalAutoConnectSource('workbuddy', providers(), [])).toBeNull()
   })
 
-  it('leaves OpenCode alone unless it can borrow the Codex key, since only then is its model type certain', () => {
-    expect(externalAutoConnectSource('opencode', providers({ claude: relay('claude-opus-5-5') }), [])).toBeNull()
-    expect(externalAutoConnectSource('opencode', providers(), [accountKey(31, 'Codex')])).toBeNull()
+  // OpenCode 2026-12-06 下架：哪怕 Codex 那把就在手边，也不替它挑密钥、不连。
+  it('picks no key for the retired OpenCode', () => {
+    expect(externalAutoConnectSource('opencode', providers({ claude: relay('claude-opus-5-5'), codex: relay('gpt-6.1-sol') }), [accountKey(31, 'Codex')])).toBeNull()
   })
 
   it('saves once with the dialog defaults and asks the main process to recheck before writing', async () => {
     const { api, configureExternalTool } = bridge()
-    await expect(autoConnectExternalClient(api, fresh('opencode'), () => true)).resolves.toEqual({ kind: 'connected', model: 'gpt-6.1-sol', verified: true })
-    expect(configureExternalTool).toHaveBeenCalledWith('opencode', { credential: { kind: 'configured', provider: 'codex' }, model: 'gpt-6.1-sol', automatic: true, protocol: 'responses' })
+    await expect(autoConnectExternalClient(api, fresh('workbuddy'), () => true)).resolves.toEqual({ kind: 'connected', model: 'gpt-6.1-sol', verified: true })
+    expect(configureExternalTool).toHaveBeenCalledWith('workbuddy', { credential: { kind: 'configured', provider: 'codex' }, model: 'gpt-6.1-sol', automatic: true })
     const desktop = bridge({ config: providers({ codex: relay('gpt-6.1-sol') }), keys: [accountKey(22, 'Claude-MAX')] })
     // Claude Desktop 不按字母序拿 Haiku，照 Claude Code 那套挑 Opus。
     await expect(autoConnectExternalClient(desktop.api, fresh('claudeDesktop'), () => true)).resolves.toMatchObject({ kind: 'connected', model: 'claude-opus-5-5' })
@@ -175,7 +174,7 @@ describe('external client automatic connection', () => {
   it('logs who was connected and why not without keys, addresses or models', () => {
     expect(describeExternalAutoConnect('workbuddy', 'install', { kind: 'connected', model: 'gpt-6.1-sol', verified: true })).toEqual({ level: 'info', message: 'WorkBuddy 自动连接（安装完成后）：已写好' })
     expect(describeExternalAutoConnect('claudeDesktop', 'login', { kind: 'connected', model: 'claude-opus-5-5', verified: false })).toEqual({ level: 'warn', message: 'Claude Desktop 自动连接（登录后）：已写好，连接自检未通过' })
-    expect(describeExternalAutoConnect('opencode', 'login', { kind: 'skipped', reason: 'no-key' })).toEqual({ level: 'info', message: 'OpenCode 自动连接（登录后）：未连接，无可自动使用的密钥' })
-    expect(describeExternalAutoConnect('opencode', 'install', { kind: 'failed', message: '当前密钥不支持所选模型，请重新检测。' })).toEqual({ level: 'warn', message: 'OpenCode 自动连接（安装完成后）：连接失败，当前密钥不支持所选模型，请重新检测' })
+    expect(describeExternalAutoConnect('workbuddy', 'login', { kind: 'skipped', reason: 'no-key' })).toEqual({ level: 'info', message: 'WorkBuddy 自动连接（登录后）：未连接，无可自动使用的密钥' })
+    expect(describeExternalAutoConnect('claudeDesktop', 'install', { kind: 'failed', message: '当前密钥不支持所选模型，请重新检测。' })).toEqual({ level: 'warn', message: 'Claude Desktop 自动连接（安装完成后）：连接失败，当前密钥不支持所选模型，请重新检测' })
   })
 })

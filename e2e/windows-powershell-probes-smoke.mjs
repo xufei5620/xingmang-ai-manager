@@ -404,8 +404,10 @@ function Get-AppxPackage {
     const inventory = async (only) => JSON.parse((await runEncoded(mocks + windowsExternalClientInventoryScript([], only))).trim())
     const tools = (data) => data.clients.map((client) => [client.tool, client.version])
     const everything = await inventory()
-    assert.deepEqual(tools(everything), [['claudeDesktop', '2.110.1.0'], ['workbuddy', '1.0.0'], ['opencode', '2.0.0']])
-    assert.equal(everything.timings.signaturesChecked, 2)
+    // The OpenCode uninstall key above is passed over: OpenCode was retired on
+    // 2026-12-06 (yoyo「整个下架」), so a scan no longer checks its signature.
+    assert.deepEqual(tools(everything), [['claudeDesktop', '2.110.1.0'], ['workbuddy', '1.0.0']])
+    assert.equal(everything.timings.signaturesChecked, 1)
     const workbuddy = await inventory('workbuddy')
     // Had AppX been queried, the Claude Desktop the mock above answers with would be in the list.
     assert.deepEqual(tools(workbuddy), [['workbuddy', '1.0.0']])
@@ -1137,8 +1139,9 @@ checks.push(['the user environment scripts leave the same registry values behind
 // 「命令执行失败（退出码 1）」 on every scan (2026-11-10). Real stand-ins here:
 // a WorkBuddy uninstall key that also holds the malformed DWORD above, so its
 // values are read one by one (the part that differs in ConstrainedLanguage),
-// pointing into a folder with a Chinese name, and an OpenCode key found through
-// its DisplayIcon; both executables are copies of this Node.js. The session is
+// pointing into a folder with a Chinese name, and a Claude Desktop key found
+// through its DisplayIcon (OpenCode's key played that part until OpenCode was
+// retired on 2026-12-06); both executables are copies of this Node.js. The session is
 // switched to ConstrainedLanguage before the script runs: on this runner under
 // the system lockdown debug policy (__PSLockdownPolicy=4) the same script found
 // the same two clients with the same results. It must answer in ASCII (the
@@ -1148,18 +1151,21 @@ checks.push(['the user environment scripts leave the same registry values behind
 checks.push(['external client inventory answers in ConstrainedLanguage', async () => {
   const root = path.join(fs.realpathSync.native(scratch), '星芒 盘点')
   const workbuddy = path.join(root, 'WorkBuddy', 'WorkBuddy.exe')
-  const opencode = path.join(root, 'OpenCode', 'OpenCode.exe')
+  const claude = path.join(root, 'Claude', 'Claude.exe')
   const uninstall = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall'
-  const keys = [`${uninstall}\\{BFD312E9-1019-4F57-9F44-F86246833B50}`, `${uninstall}\\{d074f30d-5f88-5885-b075-be1348cc7676}`]
+  // Claude Desktop's key is found by its DisplayName under a key of the smoke's
+  // own: the cleanup below deletes these keys, and the real AnthropicClaude one
+  // belongs to whoever has Claude installed.
+  const keys = [`${uninstall}\\{BFD312E9-1019-4F57-9F44-F86246833B50}`, `${uninstall}\\{5A1F0C3E-7B2D-4E8A-9C61-0D3B2F4E6A71}`]
   const quoted = (value) => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-  for (const file of [workbuddy, opencode]) {
+  for (const file of [workbuddy, claude]) {
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.copyFileSync(process.execPath, file)
   }
   const registryFile = path.join(scratch, 'constrained-inventory.reg')
   const contents = ['Windows Registry Editor Version 5.00', '',
     `[${keys[0]}]`, '"DisplayName"="WorkBuddy"', '"DisplayVersion"="9.9.9"', `"InstallLocation"=${quoted(path.dirname(workbuddy))}`, '"NoModify"=hex(4):01,00,00,00,00,00,00,00', '',
-    `[${keys[1]}]`, '"DisplayName"="OpenCode"', '"DisplayVersion"="1.2.3"', `"DisplayIcon"=${quoted(`"${opencode}",0`)}`, ''].join('\r\n')
+    `[${keys[1]}]`, '"DisplayName"="Claude"', '"DisplayVersion"="1.2.3"', `"DisplayIcon"=${quoted(`"${claude}",0`)}`, ''].join('\r\n')
   fs.writeFileSync(registryFile, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(contents, 'utf16le')]))
   const reg = path.join(machinePaths.system32, 'reg.exe')
   const wrapper = "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'\nInvoke-Expression $env:XINGMANG_CONSTRAINED_SCRIPT"
@@ -1178,8 +1184,8 @@ checks.push(['external client inventory answers in ConstrainedLanguage', async (
     assert.equal(client(scan, 'workbuddy')?.version, '9.9.9')
     assert.match(client(scan, 'workbuddy')?.signatureStamp ?? '', /^\d+:\d+:\d+$/)
     assert.ok(client(scan, 'workbuddy')?.signatureStatus, JSON.stringify(scan))
-    assert.equal(client(scan, 'opencode')?.path, opencode, JSON.stringify(scan))
-    assert.equal(client(scan, 'opencode')?.version, '1.2.3')
+    assert.equal(client(scan, 'claudeDesktop')?.path, claude, JSON.stringify(scan))
+    assert.equal(client(scan, 'claudeDesktop')?.version, '1.2.3')
     assert.deepEqual(scan.registryFailures, [])
     assert.equal(scan.timings.signaturesChecked, 2)
     for (const [section, value] of Object.entries(scan.timings)) assert.ok(Number.isSafeInteger(value) && value >= 0, `${section}: ${JSON.stringify(scan.timings)}`)

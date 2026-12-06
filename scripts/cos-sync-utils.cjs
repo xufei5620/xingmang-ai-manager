@@ -647,7 +647,6 @@ const OVERWRITABLE_POINTER_KEYS = Object.freeze([
   'xingmang/offline/claude/latest.json',
   'xingmang/offline/codex-plugins/latest.json',
   'xingmang/offline/grok/latest.json',
-  'xingmang/offline/opencode/latest.json',
   // Antigravity 命令行在 Windows、Mac 两台机器上各写各的，所以是两份。
   'xingmang/offline/antigravity-cli/windows.json',
   'xingmang/offline/antigravity-cli/macos.json',
