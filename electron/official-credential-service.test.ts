@@ -334,4 +334,31 @@ describe('official credential service', () => {
       expect(JSON.parse(fs.readFileSync(configPath, 'utf8'))).toEqual({ theme: 'dark' })
     })
   })
+
+  it('notifies Codex remote control only when Codex switches source or restores a backup, without failing on listener errors', async () => {
+    const onCodexConfigChanged = vi.fn()
+    const logged: string[] = []
+    const { roots, service } = createService({
+      onCodexConfigChanged,
+      runtimeLog: { log: (_level, _source, event) => { logged.push(event) } },
+    })
+    saveProviderConfig('codex', 'sk-relay', 'gpt-5.5', 'merge', roots, {}, providerBaseUrls)
+    saveProviderConfig('grok', 'sk-relay', 'grok-code-fast', 'merge', roots, {}, providerBaseUrls)
+
+    await service.switchToOfficialAccount('grok')
+    await service.adoptRestoredConfig('claude', () => false)
+    await service.setOfficialSourcePreference('claude', true)
+    expect(onCodexConfigChanged).not.toHaveBeenCalled()
+
+    await service.switchToOfficialAccount('codex')
+    expect(onCodexConfigChanged).toHaveBeenCalledTimes(1)
+
+    await service.adoptRestoredConfig('codex', () => false)
+    expect(onCodexConfigChanged).toHaveBeenCalledTimes(2)
+
+    onCodexConfigChanged.mockRejectedValueOnce(new Error('remote reset boom'))
+    await expect(service.setOfficialSourcePreference('codex', false)).resolves.toBeUndefined()
+    expect(onCodexConfigChanged).toHaveBeenCalledTimes(3)
+    expect(logged).toContain('remote.config-change.failed')
+  })
 })
