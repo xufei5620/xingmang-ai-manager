@@ -160,13 +160,32 @@ jobs:
             }
           }
 
+          async function dump(asarPath) {
+            const asar = await import(path.join(repo, 'node_modules/@electron/asar/lib/asar.js'))
+            const names = asar.listPackage(asarPath, { isPack: false }).map((n) => n.replace(/^[\\/]+/, '').replace(/\\/g, '/'))
+            const name = names.find((n) => /^\.vite\/build\/index\.chunk-BPW3kp6O\.js$/.test(n))
+            const text = asar.extractFile(asarPath, name).toString('latin1')
+            console.log(`[dump] ${name} length ${text.length}`)
+            const from = text.lastIndexOf('class ', text.indexOf('async downloadBundleForTarget(') - 60000)
+            const a = Math.max(0, Math.min(from, text.indexOf('async downloadBundleForTarget(') - 90000))
+            const b = Math.min(text.length, text.indexOf('async downloadBundleForTarget(') + 90000)
+            for (let i = a; i < b; i += 3000) console.log(`[dump@${i}] ${text.slice(i, i + 3000).replace(/\n/g, ' ')}`)
+            for (const id of ['targetManifest=', 'targetVersion=', 'buildPinVersion=', 'claude-code-releases/', '/latest', 'cli-download-wait', 'cc_app_bundle']) {
+              let at = text.indexOf(id)
+              let hits = 0
+              while (at >= 0 && hits < 12) {
+                if (at < a || at > b) console.log(`[ctx] «${id}» @${at}: ${text.slice(Math.max(0, at - 1200), at + 1200).replace(/\s+/g, ' ')}`)
+                hits += 1
+                at = text.indexOf(id, at + id.length)
+              }
+            }
+          }
+
           async function main() {
-            const status = await get('https://updatesnew.shenfengwl.fun/xingmang-manager/service-status.json').catch((error) => ({ status: error.message, body: '' }))
-            console.log(`[service-status] ${status.status} ${status.body.slice(0, 1500).replace(/\s+/g, ' ')}`)
             const url = 'https://downloads.claude.ai/releases/darwin/arm64/18.35363.2/Claude-46c892d3651cef29a7cebafbbdd8b13e91f4be30.zip'
             const label = 'arm64-18.35363.2'
             const asarPath = await inspectZip(label, url)
-            await scan(label, asarPath)
+            await dump(asarPath)
           }
           main().catch((error) => { console.log(error.stack); process.exitCode = 1 })
           EOF
