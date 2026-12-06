@@ -7956,6 +7956,31 @@ test('the version card explains a full disk and still lets the user download', a
   } finally { await page.close() }
 })
 
+// Linux 版本卡的「查看清理方法」给文件管理器和回收站那段，不给 Windows 的「设置 → 系统 → 存储」和 Mac 的储存空间。
+test('the version card gives Linux its own disk cleanup steps', async () => {
+  for (const [query, expected, absent] of [
+    ['os=linux&updateCheckFail=1', '打开「文件」（文件管理器），清空「回收站」', /Windows|Mac|储存空间/],
+    ['updateCheckFail=1', 'Windows：打开「设置 → 系统 → 存储」', /文件管理器/],
+  ]) {
+    const page = await open(query)
+    try {
+      const updates = await openVersionCard(page)
+      await page.evaluate(() => window.v2Test.emit('onUpdateState', {
+        phase: 'available', currentVersion: '0.1.31', availableVersion: '0.1.32', releaseName: null, releaseNotesText: null,
+        checkedAt: new Date().toISOString(), progress: null, error: null, failedStep: null, development: true,
+        diskShortfall: { neededBytes: 600 * 1024 ** 2, freeBytes: 380 * 1024 ** 2 },
+      }))
+      const notice = updates.getByTestId('updates-disk-shortfall')
+      await notice.getByRole('button', { name: '查看清理方法', exact: true }).click()
+      const text = await notice.getByTestId('updates-disk-cleanup').innerText()
+      assert.ok(text.startsWith(expected), `${query}: ${text}`)
+      assert.doesNotMatch(text, absent)
+      assert.ok(text.endsWith('请前往「设置 › 版本更新」点击「下载更新」。'), text)
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
 // 必须更新的门碰上磁盘不够：主进程不下载也不报错，门要说清差多少、给清理步骤，
 //「重新检查空间」重新量盘，「仍要下载」跳过预检，和版本更新卡一样。
 test('the required-update gate explains a full disk and lets the user retry', async () => {
