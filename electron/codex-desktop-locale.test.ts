@@ -311,6 +311,62 @@ describe('Codex Desktop locale content', () => {
     expect(status.chineseResources.menuLocale).toBe(missing !== 'menu')
   })
 
+  // Shape of the official 26.1201 packages (Windows MSIX 26.1201.5006.0, Mac ChatGPT 26.1201.41126): app.asar only
+  // keeps the main process and native-menu-locales; the web UI moved into a sibling webview.asar, which Codex
+  // prefers whenever it exists, with the Chinese strings at webview/assets/locales/zh-CN.keys.<hash>.<hash>.js.
+  async function makeSplitWebviewInstall(root: string, platform: 'win32' | 'darwin', webviewFiles: string[]) {
+    const install = platform === 'win32' ? path.join(root, 'OpenAI.Codex_26.1201.5006.0_x64__test') : path.join(root, 'ChatGPT.app')
+    const resources = platform === 'win32' ? path.join(install, 'app', 'resources') : path.join(install, 'Contents', 'Resources')
+    const appSource = path.join(root, 'app-source')
+    const webviewSource = path.join(root, 'webview-source')
+    fs.mkdirSync(path.join(appSource, '.vite', 'build'), { recursive: true })
+    fs.mkdirSync(path.join(appSource, 'native-menu-locales'), { recursive: true })
+    fs.writeFileSync(path.join(appSource, '.vite', 'build', 'early-bootstrap.js'), '', 'utf8')
+    fs.writeFileSync(path.join(appSource, 'native-menu-locales', 'zh-CN.json'), '{}', 'utf8')
+    for (const file of ['webview/index.html', ...webviewFiles]) {
+      fs.mkdirSync(path.dirname(path.join(webviewSource, file)), { recursive: true })
+      fs.writeFileSync(path.join(webviewSource, file), '', 'utf8')
+    }
+    fs.mkdirSync(resources, { recursive: true })
+    await asar.createPackage(appSource, path.join(resources, 'app.asar'))
+    await asar.createPackage(webviewSource, path.join(resources, 'webview.asar'))
+    if (platform === 'win32') {
+      fs.mkdirSync(path.join(install, 'app', 'locales'), { recursive: true })
+      fs.writeFileSync(path.join(install, 'app', 'locales', 'zh-CN.pak'), 'pak', 'utf8')
+    }
+    return { install, appArchive: path.join(resources, 'app.asar') }
+  }
+
+  it.each(['win32', 'darwin'] as const)('detects Chinese in the separate webview.asar that 26.1201 ships (%s)', async (platform) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-codex-locale-split-webview-'))
+    const { install, appArchive } = await makeSplitWebviewInstall(root, platform, [
+      'webview/assets/index-0f1e2d3c.js',
+      'webview/assets/locales/zh-CN.keys.4b3fe023b4a1cd76.568fc325f482a18b.js',
+    ])
+    const codexHome = path.join(root, '.codex')
+    fs.mkdirSync(codexHome)
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), '[desktop]\nlocaleOverride = "zh-CN"\n', 'utf8')
+    const status = inspectCodexDesktopLocale({
+      codexHome, installed: true, version: '26.1201.5006.0',
+      installDirectory: install, running: false, platform,
+    })
+    expect(status.chineseResources).toEqual({ available: true, frontendChunk: true, menuLocale: true, pakLocale: platform === 'win32', resourceRoot: appArchive })
+    expect(shouldDefaultToCodexDesktopChineseRuntimePatch(status)).toBe(true)
+  })
+
+  it.each([
+    ['without a Chinese chunk', ['webview/assets/index-0f1e2d3c.js', 'webview/assets/locales/en-US.keys.0a1b.2c3d.js']],
+    ['with the Chinese chunk outside the folder Codex reads', ['assets/locales/zh-CN.keys.0a1b.2c3d.js', 'other/webview/assets/locales/zh-CN.keys.0a1b.2c3d.js']],
+  ])('does not report Chinese from a separate webview.asar %s', async (_case, webviewFiles) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-codex-locale-split-webview-missing-'))
+    const { install } = await makeSplitWebviewInstall(root, 'win32', webviewFiles)
+    const status = inspectCodexDesktopLocale({
+      codexHome: path.join(root, '.codex'), installed: true, version: '26.1201.5006.0',
+      installDirectory: install, running: false, platform: 'win32',
+    })
+    expect(status.chineseResources).toMatchObject({ available: false, frontendChunk: false, menuLocale: true, pakLocale: true })
+  })
+
   it('keeps requiring the Chromium locale pack on Windows', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-codex-locale-windows-pak-'))
     const install = makeInstall(root, { pak: false })
