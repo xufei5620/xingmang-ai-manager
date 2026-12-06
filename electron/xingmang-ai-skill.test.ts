@@ -1818,15 +1818,32 @@ describe('xingmang-ai-skill versions shipped before this one', () => {
         insert: fc.string({ maxLength: 12 }).map((text) => text.replace(/\r/g, '')),
       }).map(({ at, remove, insert }) => `${shipped.slice(0, at)}${insert}${shipped.slice(at + remove)}`)
         .filter((edited) => edited.replace(/\r\n/g, '\n') !== shipped)
+      // 随机的只有 SKILL.md，所以 09-03 那个没有清单的旧文件夹只拷一次、装一次：没改过的 references.md、
+      // generate.mjs 换成这一版、缺的脚本补上，在这里核一次。以前每一轮都新建一个家目录从头装，每轮把另外九个文件
+      // 原子写一遍（每个都刷盘），轮轮一样；Windows runner 上一轮 0.5～0.75 秒，40 轮在慢的那台上过了 30 秒
+      // （2026-12-06 #2298、#2299）。超时后没跑完的几轮还在后台建家目录，后面的用例收尾去删时报 ENOTEMPTY。
+      const userHome = await temporaryHome()
+      const directory = legacyDirectory(userHome)
+      const skillPath = path.join(directory, 'SKILL.md')
+      const manifestPath = path.join(directory, XINGMANG_AI_MANAGED_MANIFEST_FILE)
+      await seedShippedVersion(directory, '2026-09-03')
+      await writeFile(skillPath, `${shipped}\n我改过\n`, 'utf8')
+      await expect(installXingmangAiSkillFiles(bundledRoot, userHome)).resolves.toEqual({
+        installed: 1,
+        warnings: [],
+        staleCopies: [{ directory, kind: 'modified', files: ['SKILL.md'] }],
+      })
+      // 清单里没有 SKILL.md 这一项，跟没有清单时一样，SKILL.md 改没改过只能靠发过的那张表认。每一轮把清单放回
+      // 这一份，不删掉重建：重建要多两次原子写，慢 runner 上一次就要一两百毫秒。
+      const manifest = await readFile(manifestPath, 'utf8')
+      expect(JSON.parse(manifest).files).not.toHaveProperty('SKILL.md')
       await fc.assert(fc.asyncProperty(edit, async (edited) => {
-        const userHome = await temporaryHome()
-        const directory = legacyDirectory(userHome)
-        await seedShippedVersion(directory, '2026-09-03')
-        await writeFile(path.join(directory, 'SKILL.md'), edited, 'utf8')
+        await writeFile(manifestPath, manifest, 'utf8')
+        await writeFile(skillPath, edited, 'utf8')
 
         const result = await installXingmangAiSkillFiles(bundledRoot, userHome)
 
-        expect(await readFile(path.join(directory, 'SKILL.md'), 'utf8')).toBe(edited)
+        expect(await readFile(skillPath, 'utf8')).toBe(edited)
         expect(result.staleCopies).toEqual([{ directory, kind: 'modified', files: ['SKILL.md'] }])
       }), { numRuns: 40 })
     })

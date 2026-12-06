@@ -359,6 +359,15 @@ click stall evidence, taken 7004ms after the click started (each probe waits at 
 - 想多找几轮：临时把 `numRuns` 调到几万，加 `--testTimeout 900000` 单跑那个文件，别提交。CI 上每条控制在几百轮，整个文件一秒上下。
 - 只有一种情况可以改生成器：反例根本不在那句话管的范围里，而代码对它的处理是有意的。这时先用一条手写例子把代码对这个输入的处理钉住，再在生成器里排除，旁边写明为什么。例子：`third-party-user-agent.test.ts` 那句是「认得出的自家地址一定拿到完整的那串」，标签生成器造出 `xn--a.solov.cc`（「xn--」开头却解不出国际化域名，`new URL` 报 `Invalid URL`），代码按认不出的网址当外人看，这是有意的；2026-11-24 把它钉进「unreadable address」那条，自家主机的生成器排除「xn--」开头的标签（#2153 的 macos-test 撞过一次）。造主机名的生成器都留意这一点：`ab--c`、能解出来的 `xn--fiqs8s` 都没事，解不出的 `xn--` 开头标签会让整个网址作废。
 
+## 随机输入的用例：每一轮只重做随机的那一块（2026-12-06）
+
+`xingmang-ai-skill.test.ts`「never replaces a shipped file once anything in it was edited」12-06 在 #2298、#2299 的 `windows-test (vitest-4)` 各超时一次（30182ms；main 上 `ac735b0` 平时 19221ms）。随机改的只有 SKILL.md，可每一轮都新建家目录、拷一遍 09-03 的旧文件、从头装一遍画图技能：另外九个文件各原子写一次（逐级查路径、写临时文件、刷盘再换名），轮轮结果一样。同一份日志里只装一次的用例要 680~780ms，40 轮就贴着 30 秒。
+
+- 写法：跟随机输入无关的准备只做一次，并在那里把它该有的结果核一遍；每一轮只把随机的那一块和要测的函数判断时会读到的状态（这里是 SKILL.md 和清单）放回同一个起点，再调要测的函数。放回用普通写文件，别每轮删掉重建要经过原子写的东西：慢 runner 上一次原子写就要一两百毫秒。轮数不减，生成器不改。
+- 超时以后同一文件后面的用例跟着报 `ENOTEMPTY: directory not empty, rmdir …`：vitest 判了超时并不停下 `fc.assert`，没跑完的轮次还在后台建临时家目录、往里写，并记进文件共用的 `temporaryRoots`；后面每条用例收尾删这张表时正撞上它在写。认法：报错的路径是那几条用例自己根本不建的（这次全是旧名文件夹 `星芒AI`，后面那几条只建 `images`）。修超时那条就够了；改完它只用一个在 `fc.assert` 之前建好的家目录，万一再超时也只红它自己。
+- 不是产品慢：装一遍要写十个文件只在第一次和升级那次；平时开机文件都对得上，只读不写。同一份日志里「leaves a skill config alone when this sync would write the same thing」比只同步一次的用例多同步两次，只多 85ms。
+- 复现（别提交）：上面「测最多 N 条」那节的办法，但按 Windows 的比例分开拖慢：`-e inject=statx,newfstatat:delay_enter=100 -e inject=openat,rename,unlink,unlinkat,mkdir,rmdir:delay_enter=3000 -e inject=fsync,fdatasync:delay_enter=20000`（同步一次技能约 940ms，跟慢 runner 的 840ms 相当）。12-06 验：旧写法 31 秒超时、后面 8 条跟着报 ENOTEMPTY，跟 CI 一样；新写法 11.7 秒，后面的全绿。这个模型把只读不写的那一路算重了，CI 上会快得多。每次文件类系统调用一律拖慢 3 毫秒的那种算法这里不合用：只读不写的一次安装要两百多次 `statx`，那样算新写法也过 30 秒，可 Windows 上它们并不慢（见上一条）。
+
 ## CI 红了先看什么，和记账以前修掉的那几条（2026-12-01 从云端项目记忆搬来）
 
 2026-11-17 起偶发红记在 `docs/CI-RERUN-LEDGER.md`。这一节补的是那之前查清的：当时只记在云端项目的记忆里，别的会话读不到。标「12-01 验」的是这天实际跑过或对着代码读过；标「沿用」的是当时查的结论，这次只核了 PR 确实合了、修法还在代码里，没有重新让它红一遍。
