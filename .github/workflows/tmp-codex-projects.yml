@@ -10,22 +10,6 @@ permissions:
   contents: read
 
 jobs:
-  inspect:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Inspect new package
-        run: |
-          mkdir -p "$RUNNER_TEMP/asar-tool" && (cd "$RUNNER_TEMP/asar-tool" && npm init -y >/dev/null && npm install --no-save --no-audit --no-fund @electron/asar@3.4.1 >/dev/null)
-          curl -fsSL --retry 5 -m 600 -o new.msix https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix
-          unzip -l new.msix | awk '{print $4}' | awk -F/ 'NF>=2{print $1"/"$2"/"$3}' | sort | uniq -c | sort -rn | head -30
-          mkdir new && (cd new && unzip -q ../new.msix 'app/resources/app.asar')
-          node -e "const a=require(process.argv[2]+'/node_modules/@electron/asar');const s=new Map();for(const f of a.listPackage(process.argv[1],{isPack:false})){const p=f.replace(/^[\\\\/]+/,'').split(/[\\\\/]/).slice(0,2).join('/');s.set(p,(s.get(p)||0)+1)};console.log([...s].sort((x,y)=>y[1]-x[1]).slice(0,40).map(e=>e[1]+' '+e[0]).join('\n'))" new/app/resources/app.asar "$RUNNER_TEMP/asar-tool"
-          node .github/tmp-codex-projects/extract.cjs new/app/resources/app.asar new-app "$RUNNER_TEMP/asar-tool"
-          bash .github/tmp-codex-projects/dump2.sh new new-app
   repro:
     runs-on: windows-latest
     timeout-minutes: 45

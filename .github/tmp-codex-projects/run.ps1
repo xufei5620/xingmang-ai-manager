@@ -75,14 +75,10 @@ function Phase([string]$Label, [string]$Workspace) {
 
 node "$here\keyauth.mjs" $codexHome
 Phase 's1-key-new-project' 'C:\work\XmProjAlpha'
-Phase 's2-key-restart' ''
-if ($Scenario -eq 'switch') {
-  node "$here\owner.mjs" $codexHome
-  Dump 's3-before-owner-emulated'
-  Phase 's3-was-chatgpt-now-key' 'C:\work\XmProjBeta'
-  Phase 's4-restart' ''
-  Phase 's5-restart-again' ''
-}
+node "$here\legacy.mjs" $codexHome
+Dump 'l0-legacy-seeded'
+Phase 'l1-legacy-first' ''
+Phase 'l2-legacy-restart' ''
 Get-ChildItem -Recurse "$env:LOCALAPPDATA\Packages\OpenAI.Codex_*\LocalCache\Local\Codex\Logs" -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object {
   Write-Host "LOG $($_.Name) $($_.Length)"
   Select-String -Path $_.FullName -Pattern 'owner|account|signed|project' -SimpleMatch:$false | Select-Object -First 40 | ForEach-Object { Write-Host ("  " + $_.Line.Substring(0, [Math]::Min(300, $_.Line.Length))) }
