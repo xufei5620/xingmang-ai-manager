@@ -1,0 +1,66 @@
+# 临时：在 Codex 桌面端 26.1201 官方包上复测星芒的中文补丁、#2268 设置页卡住修法、Work 栏改回，试 CODEX_APP_SERVER_FORCE_CLI=1，核完就删
+name: tmp-codex-26-1201-recheck
+
+on:
+  push:
+    branches: [claude/project-thread-m56nfs]
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    if: contains(github.event.head_commit.message, '[static]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download and unpack official Windows and Mac packages
+        run: bash .github/probe-tmp/static-download.sh
+      - name: Analyze
+        run: python3 -I .github/probe-tmp/analyze.py /tmp/probe/win/out /tmp/probe/mac/out | head -c 900000
+
+  windows:
+    if: contains(github.event.head_commit.message, '[win]')
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [xingmang, statsig, forcecli-userenv, forcecli-pkgctx]
+    runs-on: windows-2025
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Bundle Xingmang modules and CDP client
+        shell: pwsh
+        run: ./.github/probe-tmp/bundle.ps1
+      - name: Install Codex 26.1201, open it the Xingmang way, open settings, count durable reconnects
+        shell: powershell
+        run: ./.github/probe-tmp/win-run.ps1 -Variant ${{ matrix.variant }}
+
+  mac:
+    if: contains(github.event.head_commit.message, '[mac]')
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [statsig, forcecli]
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Bundle Xingmang modules and CDP client
+        shell: pwsh
+        run: ./.github/probe-tmp/bundle.ps1
+      - name: Install Codex 26.1201, open it, open settings, count durable reconnects
+        run: bash .github/probe-tmp/mac-run.sh ${{ matrix.variant }}
