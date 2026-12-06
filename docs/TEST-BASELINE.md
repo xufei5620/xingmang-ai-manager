@@ -350,6 +350,14 @@ click stall evidence, taken 7004ms after the click started (each probe waits at 
 - 写法：画布用例要找节点里的输入框、按钮，先想好那个节点这时选没选中；没选中的在缩小时会收成摘要，数「画布上一共有几个」会跟着窗口宽和动画抽帧变。
 - 内核那半（2026-12-05，xingmang-canvas #64）：同一个缩放、加个节点别的节点就收起来，是档位跟着动画中途的缩放走、又有回差造成的，客户那边也会碰到。现在 `onMove` 只在有事件（滚轮、双指、拖动）时换档，编辑器自己发起的移动（`setCenter`、`fitView`、缩放按钮、缩略图，事件为 null）在 `onMoveEnd` 按落点定档。用例在 `canvas-v2/src/nodes/node-lod-app.test.ts`。缩放按钮、缩略图换档比原来晚约 150ms：`panOnScroll` 开着时 React Flow 把 `onMoveEnd` 推迟 150ms，画布用例点完缩放按钮要读节点档位的，等到档位对了再读，别拿固定毫秒数去等。
 
+## 公告详情里数列表行数出来是 0：正文的排版点开才读进来（2026-12-06）
+
+`src/renderer-v2/testing/app-check.mjs`「the announcement timeline shows title, type, date and note, and only recent entries ask for attention」点开第一条公告，等详情标题出来就立刻数正文里的 `li`（三步说明要逐行显示，应是 3）。详情的标题和日期是同步画的；正文在 `MarkdownView` 里，排版那份代码从总单 77（R9）起不在首屏包里，`markdown-view.tsx` 用 `lazy` 点开才读，`Suspense` 的占位是空的。公告框一打开就 `preloadMarkdown()` 先读着，可 React 19.2 的 `lazy` 头一次画到它时，那份 Promise 就算已经好了也还没被它记成「好了」（`lazyInitializer` 先记成等待，`then` 回来才改），要先挂起、下一轮再画；浏览器夹具又是 Vite 开发服务器，这份代码头一次被要的时候现转换（推测：一片里头一个点开公告正文的用例更晚，`before()` 预热只开了首页，没读到它）。快机器上数之前那两次往返的工夫正文早就出来了，慢 runner 上标题出来时正文还是空的（指纹：`Expected values to be strictly equal: 0 !== 3`，公告详情正文里 `li` 的个数；12-02 #2256 在 `linux-renderer-v2-browser (1)`、12-06 #2308 在 `linux-renderer-v2-browser (2)` 各一次，两次同一运行里 Windows 三片都绿）。
+
+- 现场（12-06 验）：容器里单跑这条（`node --test --test-name-pattern="announcement timeline shows title" src/renderer-v2/testing/app-check.mjs`），临时加一句 `page.route('**/src/renderer-v2/markdown-renderer.tsx*', …)` 把排版那份代码拖 800 毫秒再给，旧写法红在 `0 !== 3`，跟 CI 一样；改完拖着连跑 3 次都绿。不拖时新旧写法都绿。
+- 修法：改成 `await expect(…locator('li')).toHaveCount(3)`，Playwright 自己等正文画出三行（默认最多 5 秒）；没加固定等待，没调超时。产品代码不动：正文比标题晚一拍是 R9 有意的取舍，框一打开就先读着，客户那边多半看不出来。
+- 写法：断言公告、协议这类走 `MarkdownView` 的正文，别拿标题出来当正文也好了；用会自己等的 `expect(…).toHaveCount` / `toHaveText`，或先 `waitFor` 正文里的某个元素，别用一次性的 `count()`、`allTextContents()` 去数。
+
 ## 随机输入测试红了：是真问题，不是偶发红（2026-11-17）
 
 `fast-check` 写的随机输入测试（各测试文件末尾 `… with random inputs` 那几节：打码、外链白名单、会话编号、换线路改配置、粘贴密钥整理、PowerShell 单引号和通配符转义）每次跑用不同的随机种子，同一条这次绿、下次红是可能的。红的那次是库碰巧造出了一个打破规矩的输入，**代码真有这个缺口**：不按「重跑就过」放过，也不许把生成器改窄躲过去。

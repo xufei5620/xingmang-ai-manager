@@ -9232,8 +9232,9 @@ test('the announcement timeline shows title, type, date and note, and only recen
     await detail.getByRole('heading', { name: '图片模型上线' }).waitFor()
     // 跟全软件一样写「今天 14:05」，不写横杠日期（D60）；跑在凌晨两点前时那条是昨天的。
     assert.match(await detail.getByTestId('announcement-detail-meta').textContent(), /^上新(今天|昨天) \d{2}:\d{2} · 2 小时前$/)
-    // 单个换行也要换行：三步说明逐行显示，不挤成一行。
-    assert.equal(await detail.locator('.v2-announcement-content').first().locator('li').count(), 3)
+    // 单个换行也要换行：三步说明逐行显示，不挤成一行。标题是同步画的，正文的 Markdown 排版点开才读进来
+    // （R9，markdown-view.tsx），慢机器上会晚标题一拍，所以等它画出三行再算，不在标题刚出来时就数。
+    await expect(detail.locator('.v2-announcement-content').first().locator('li')).toHaveCount(3)
     await detail.getByTestId('announcement-detail-extra').getByText(/勿发送 API 密钥/).waitFor()
     await detail.getByTestId('announcement-detail-extra').getByRole('link', { name: '联系客服' }).click()
     await expect(dialog.getByTestId('announcement-blocked-link').locator('code')).toHaveText('https://work.weixin.qq.com/kfid/fixture')
