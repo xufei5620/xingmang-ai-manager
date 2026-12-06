@@ -6,6 +6,7 @@ import { tutorialCategories, tutorialTopicsFor, type TutorialCategoryFilter, typ
 import { useLatestRequest } from '../../latest-request'
 import { currentWindowOs, type WindowOs } from '../app/window-os'
 import type { V2Page } from '../../types'
+import type { PackageSite } from '../../../../electron/package-site'
 import { TutorialIllustration } from './TutorialIllustration'
 import { searchWords, splitSearchHits, textHasSearchWord, tutorialMatchesSearch } from './tutorial-search'
 import { buildTutorialCardState, getTutorialProgressStorage, readTutorialProgress, recordTutorialProgress } from './tutorial-progress'
@@ -125,10 +126,12 @@ export type TutorialPageProps = Omit<BusinessActions, 'navigate'> & {
   topic?: { sequence: number; id: string; query?: string; extra?: string }
   /** 哪个系统的教程；缺省按窗口当前的系统（外壳挂载前就写好了）。Linux 有自己的一份。 */
   os?: WindowOs
+  /** 哪一套包：历史站那套的登录那一步讲历史账号、不讲注册。缺省 = 星芒站那套。 */
+  packageSite?: PackageSite
 }
 
-export function TutorialPage({ navigate, openGuide, openHelp, topic, os }: TutorialPageProps) {
-  const tutorialTopics = tutorialTopicsFor(os ?? currentWindowOs())
+export function TutorialPage({ navigate, openGuide, openHelp, topic, os, packageSite }: TutorialPageProps) {
+  const tutorialTopics = tutorialTopicsFor(os ?? currentWindowOs(), packageSite)
   const [view, setView] = useState(() => initialView(tutorialTopics, topic))
   const [focusExtra, setFocusExtra] = useState(() => topic?.extra ? { title: topic.extra, sequence: topic.sequence } : null)
   const [progress, setProgress] = useState(() => readTutorialProgress(getTutorialProgressStorage(), tutorialTopics))
@@ -308,7 +311,7 @@ export function TutorialPage({ navigate, openGuide, openHelp, topic, os }: Tutor
               {step.where && <p className="v2-tutorial-where"><strong>在哪里</strong><span><Hits text={step.where} words={words} /></span></p>}
               <p><Hits text={step.detail} words={words} /></p>
               {step.bullets && <ol className="v2-tutorial-instructions">{step.bullets.map(bullet => <li key={bullet}><Hits text={bullet} words={words} /></li>)}</ol>}
-              {step.illustration && <TutorialIllustration kind={step.illustration} />}
+              {step.illustration && <TutorialIllustration kind={step.illustration} packageSite={packageSite} />}
               {step.example && <TutorialExample text={step.example} firstMessage={current.id === 'start'} words={words} testId={`tutorial-${current.id}-copy-${index}`} />}
               {step.expected && <div className="v2-tutorial-expected"><CheckCircle2 size={17} aria-hidden="true" /><p><strong>完成效果</strong><Hits text={step.expected} words={words} /></p></div>}
               {step.tip && <p className="v2-tutorial-tip"><strong>小提醒：</strong><Hits text={step.tip} words={words} /></p>}

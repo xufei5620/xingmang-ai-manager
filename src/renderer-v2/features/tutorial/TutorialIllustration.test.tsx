@@ -52,3 +52,23 @@ describe('tutorial illustrations', () => {
     expect(renderedText('install')).toContain('Node.js · Python')
   })
 })
+
+describe('tutorial illustrations in the history package', () => {
+  function heading(kind: TutorialIllustrationId, packageSite?: 'xm' | 'api'): string {
+    return /<strong>([^<]*)<\/strong>/.exec(renderToStaticMarkup(<TutorialIllustration kind={kind} packageSite={packageSite} />))?.[1] ?? ''
+  }
+
+  it('asks the history customer to sign in with the history account', () => {
+    expect(heading('account', 'api')).toBe('先登录您的历史账号')
+    expect(renderToStaticMarkup(<TutorialIllustration kind="account" packageSite="api" />)).not.toContain('星芒账号')
+  })
+
+  it('keeps the Xingmang package, and a package not read yet, on the Xingmang account', () => {
+    expect(heading('account', 'xm')).toBe('先登录您的星芒账号')
+    expect(heading('account')).toBe('先登录您的星芒账号')
+  })
+
+  it.each((Object.keys(everyIllustration) as TutorialIllustrationId[]).filter((kind) => kind !== 'account'))('draws the %s illustration the same in both packages', (kind) => {
+    expect(renderToStaticMarkup(<TutorialIllustration kind={kind} packageSite="api" />)).toBe(renderToStaticMarkup(<TutorialIllustration kind={kind} />))
+  })
+})

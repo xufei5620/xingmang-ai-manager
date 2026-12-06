@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { Archive, ArrowRight, ArrowUpRight, Check, ChevronDown, Download, FileText, FolderOpen, Globe, Home, Image, KeyRound, MessageSquare, Monitor, MoreHorizontal, Package, Play, Plus, RefreshCw, ScanLine, Search, Settings2, ShieldCheck, Sparkles, Terminal, UserRound, Wrench } from 'lucide-react'
 import type { TutorialIllustrationId } from '../../registry/tutorials'
+import { accountSiteFor, type PackageSite } from '../../../../electron/package-site'
 import './tutorial-illustration.css'
 
 const illustrationDescriptions: Record<TutorialIllustrationId, { title: string; description: string; hint: string }> = {
@@ -164,8 +165,17 @@ function Diagram({ kind }: { kind: TutorialIllustrationId }) {
   }
 }
 
-export function TutorialIllustration({ kind }: { kind: TutorialIllustrationId }) {
+// 历史站那套只认历史账号，跟星芒站那套互不提对方（yoyo 2026-12-04），登录那张图的标题跟着换。
+const historyAccountIllustrationTitle = '先登录您的历史账号'
+
+function illustrationDescription(kind: TutorialIllustrationId, packageSite: PackageSite | undefined) {
   const description = illustrationDescriptions[kind]
+  return kind === 'account' && accountSiteFor(packageSite) === 'solov-api' ? { ...description, title: historyAccountIllustrationTitle } : description
+}
+
+/** packageSite 缺省 = 星芒站那套。 */
+export function TutorialIllustration({ kind, packageSite }: { kind: TutorialIllustrationId; packageSite?: PackageSite }) {
+  const description = illustrationDescription(kind, packageSite)
   return <figure className="tutorial-illustration" data-testid={`tutorial-illustration-${kind}`} data-tutorial-illustration={kind} role="img" aria-label={`${description.description} 操作示意，示例数据。`}>
     <div className="tutorial-illustration-heading"><span className="tutorial-illustration-heading-line" /><strong>{description.title}</strong></div>
     <div className="tutorial-illustration-image">

@@ -311,6 +311,28 @@ for (const [label, query, own, other] of [['main', '', '星芒账号线路', '�
   })
 }
 
+// 历史站那套只登录、不注册，两套互不提对方（yoyo 2026-12-04）：教程第一章登录那一步和它的配图讲历史账号，
+// 顶部搜「注册」不把人领到「账号、充值与额度」那章。星芒站那套照旧。
+for (const [label, query, account, other, registerChapter] of [['main', '', '登录星芒账号', '历史账号', 1], ['history', 'apiPackage=1&sub2api=1', '登录历史账号', '星芒账号', 0]]) {
+  test(`the ${label} package tutorial signs the customer in with its own account`, async () => {
+    const page = await open(query)
+    try {
+      await page.getByTestId('nav-tutorial').click()
+      const tutorial = page.getByTestId('page-tutorial')
+      await tutorial.getByTestId('tutorial-topic-start').click()
+      const signIn = tutorial.getByTestId('tutorial-article').locator('#tutorial-start-step-0')
+      await expect(signIn.getByRole('heading', { level: 3 })).toHaveText(account)
+      await expect(signIn.getByTestId('tutorial-illustration-account')).toContainText(`先${account.replace('登录', '登录您的')}`)
+      await expect(signIn).not.toContainText(other)
+      assert.equal(/注册入口/.test(await signIn.innerText()), label === 'main')
+      await page.keyboard.press('Control+k')
+      await page.getByRole('searchbox', { name: '搜索或跳转' }).fill('注册')
+      await expect(page.getByTestId('command-result-tutorial:account')).toHaveCount(registerChapter)
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
 // 账号没开通某个工具（签密钥时服务端说分组不可用）：横幅和卡片都给「联系客服」，开的是帮助框里的客服二维码，
 // 不再把人送进帮不上忙的配置框（0.2.22 打磨 B5，主路卡点 F5）。
 test('a tool the account has not enabled sends the customer to support from the banner and the card', async () => {

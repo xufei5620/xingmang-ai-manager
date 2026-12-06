@@ -14,6 +14,7 @@ import { balanceRunwayMeter, balanceRunwayText, type BalanceRunway } from '../ap
 import { readLocalPreference, writeLocalPreference } from '../app/preferences'
 import { rowFocusEvent } from '../app/row-focus'
 import type { SystemSnapshot } from '../../../../electron/ipc-contract'
+import type { PackageSite } from '../../../../electron/package-site'
 import { networkLocationLabel, networkStatusLabel } from './network'
 import { balanceFailureLabel, balanceStatusText, type BalanceStatusView } from './balance-status'
 import { OfflineBanner } from './OfflineBanner'
@@ -81,6 +82,8 @@ interface ShellProps {
   accountTab?: string
   account: AccountView
   platform: 'win' | 'mac' | 'linux'
+  /** 哪一套包：顶部搜索搜的是这一套的教程（历史站那套讲历史账号、不讲注册）。缺省 = 星芒站那套。 */
+  packageSite?: PackageSite
   adapter: Adapter
   theme?: 'light' | 'dark'
   /** 环境好不好：绿点「环境正常」、橙点「N 项需要处理」、灰点「环境待检测」；断网时状态栏写「没网」。 */
@@ -158,7 +161,7 @@ function useNarrowWindow() {
   return narrow
 }
 
-export function Shell({ activePage, accountTab, account, platform, adapter, theme, environment, balance, version, update, updateEntry, network, networkRefreshing = false, accelerationLine, remoteActive = false, installedCount, updatableCount = 0, unread, announcementOpen = false, banner, notification, tourOpen, onTourClose, children }: ShellProps) {
+export function Shell({ activePage, accountTab, account, platform, packageSite, adapter, theme, environment, balance, version, update, updateEntry, network, networkRefreshing = false, accelerationLine, remoteActive = false, installedCount, updatableCount = 0, unread, announcementOpen = false, banner, notification, tourOpen, onTourClose, children }: ShellProps) {
   const { offline } = useOnlineStatus()
   const [tourStep, setTourStep] = useState(0)
   useEffect(() => { if (tourOpen) setTourStep(0) }, [tourOpen])
@@ -256,7 +259,7 @@ export function Shell({ activePage, accountTab, account, platform, adapter, them
   const rawResults = searchCommands(query, {
     accountTabVisible: adapter.accountTabVisible, pageVisible: adapter.pageVisible, settingsItemVisible: adapter.settingsItemVisible,
     theme: adapter.toggleTheme ? theme : undefined, signedIn: account.signedIn && Boolean(adapter.logout), tools: adapter.tools,
-  }, tutorialTopicsFor(platform))
+  }, tutorialTopicsFor(platform, packageSite))
   // 空查询时在「页面」组内部把最近打开的页面排在前面（不拆第 3 个分组标题，保证键盘导航分组不变）。
   const results = !query.trim() && recentPagesRef.current.length
     ? (() => {

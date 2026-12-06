@@ -135,7 +135,7 @@
 - `claude-desktop-component-manifest.ts` / `claude-desktop-component-keys.ts` — 从 Claude 自己的 `app.asar` 读出它要的工作区和 Claude Code 版本、校验值；算这些文件在星芒存储桶里的位置（同步作业和客户端共用）
 - `claude-desktop-workspace-seed.ts` — 从星芒存储桶替 Claude Desktop 放好 Cowork 工作区（官网原样 `.zst` + `.origin`，它自己解开再核）；装好、开机、点「打开」时在后台做
 - `claude-desktop-vm-code-seed.ts` — Cowork 虚拟机里那份 Linux 版 Claude Code，从国内 npm 镜像放进 `claude-code-vm/<版本>/`
-- `claude-desktop-mac-code-seed.ts` — Mac 上打开 Claude Desktop 前从星芒存储桶放好带签名的 `claude.app` 程序包（核 SHA-256、自写 tar 解析、核 Mach-O 芯片）
+- `claude-desktop-mac-code-seed.ts` — Mac 上从星芒存储桶替 Claude Desktop 放好带签名的 `claude.app` 程序包（核 SHA-256、自写 tar 解析、核 Mach-O 芯片）：`prepare` 在点「打开」前放，`seed` 在开机、装好或更新好、打开以后、首页检测时后台补放（Claude 开着也放）
 
 ## Antigravity（谷歌的 agy 命令行与桌面端）接中转
 - `antigravity-gateway.ts` — 算出写给 Antigravity 的四个「企业网关」变量（地址、密钥、`genai` 协议、型号菜单）：地址只收中转某条线路自己的 https 裸域，密钥不许带空白、引号、`%`、`$` 和控制字符，菜单只留这把密钥当时列出的型号里官方菜单也有的那几个（`antigravityOfficialModels`：4 Neon、4 Carbon、4 Hydrogen，照官方先后；Neon 和 Hydrogen 都在时补编排器 `gemini-pro-orchestrator`；一个都没有时照旧整份放进去，都照 `isCliModelName` 收窄），默认 `gemini-4-neon` 排第一；有一样不对整份不给。实测过的行为（它会改写认得的型号名、只认环境变量）写在文件开头
