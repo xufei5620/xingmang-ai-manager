@@ -11,5 +11,6 @@
 - 巡检顺带查出：手机遥控「接对话」写进的规矩，在 GPT-6 系列型号上没有随下一句发给模型（Codex 0.171.0 起一样，`gpt-5.5` 上带着）；
   原因是随包型号名单里 GPT-6 系列带的 `model_messages.collaboration_modes.default` 顶掉了它；客户端的核对只看 Codex 答回来的设置，所以照常放行。
   这次只记进文档，#2230 已改走 `additionalContext` 修好。
-- `scripts/cli-config-smoke.cjs` 收尾删临时目录时遇到 ENOTEMPTY / EBUSY 退避重试：Codex 跑完一句就退、不等 `notify` 提醒钩子，
-  钩子还在临时主目录里写事件文件时一次删不干净，六条全通过的冒烟作业因此变红过一次（#2229）。
+- `scripts/cli-config-smoke.cjs` 收尾删临时目录时遇到 ENOTEMPTY / EBUSY 整次重删（`removeWorkRoot`，重新列一遍目录）：Codex 跑完一句就退、不等 `notify` 提醒钩子，
+  钩子在临时主目录里补写的事件文件，`rmSync` 自带的 `maxRetries` 只重试最后那次删空目录、不会再列子项，所以照样失败；
+  六条全通过的冒烟作业因此在 #2229、#2237 上各红过一次。

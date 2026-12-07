@@ -335,6 +335,29 @@ function codeList(values) {
   return values.map((value) => `\`${value}\``).join('、')
 }
 
+// Codex runs `notify` (our hook script) without waiting for it, so the hook can
+// still be writing its event file under the temporary home after `codex exec` has
+// exited. rmSync's own maxRetries only retries the final rmdir of a directory whose
+// children it listed once, so a file the hook creates after that listing keeps the
+// rmdir failing with ENOTEMPTY through every retry (CI on #2229, and again on #2237
+// with all six runs passing). Retrying the whole removal lists the children again.
+async function removeWorkRoot(workRoot, { attempts = 10, delayMs = 200, remove = fs.rmSync, wait = delay } = {}) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      remove(workRoot, { recursive: true, force: true })
+      return
+    } catch (error) {
+      const code = error && error.code
+      if (attempt >= attempts || (code !== 'ENOTEMPTY' && code !== 'EBUSY')) throw error
+      await wait(attempt * delayMs)
+    }
+  }
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
 async function main() {
   if (process.platform === 'win32') throw new Error('主链路冒烟只在 Linux、macOS 上跑（CI 用的是 Linux）')
   const options = parseArguments(process.argv.slice(2))
@@ -390,11 +413,7 @@ async function main() {
     }
   } finally {
     await relay.close()
-    // Codex runs `notify` (our hook script) without waiting for it, so the hook can
-    // still be writing its event file under the temporary home after `codex exec`
-    // has exited; a one-shot removal then fails with ENOTEMPTY and turns a fully
-    // passing run red (CI on #2229). rmSync retries ENOTEMPTY/EBUSY with backoff.
-    fs.rmSync(workRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+    await removeWorkRoot(workRoot)
   }
 
   const failed = runs.filter((run) => run.problems.length > 0)
@@ -457,6 +476,7 @@ module.exports = {
   leftoverHosts,
   parseArguments,
   pointConfigAtRelay,
+  removeWorkRoot,
   requestShape,
   swapOrigins,
 }
