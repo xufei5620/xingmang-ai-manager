@@ -388,7 +388,7 @@ Key 走的型号菜单）不用抬。
 - 2026-11-23 抬到 Claude Code 2.1.330、Codex 0.171.0、Grok 1.0.92：`cli-relay-probe` 在 `solov` 上 Claude、Codex 都通过，这两条的 `verifiedSites` 是 `['solov']`；Grok 不在探测范围里，照旧空数组；`solov-api` 照旧不测。同一次的「中转收不收结构化输出」报了「没测出」：2.1.326 之后的版本调试日志不再写钩子回答的原文（2.1.330 上核过，只写「Hooks: Prompt hook condition was met」这类判定），探测脚本认的那一行没了，这次 PR 一起让它也认判定那几行。
 - 2026-11-30 抬到 Claude Code 2.1.332、Codex 0.172.0：`cli-relay-probe` 在 `solov` 上两家都通过，「中转收不收结构化输出」报「收」，这两条的 `verifiedSites` 是 `['solov']`；Grok 这周没动；`solov-api` 照旧不测。
 - 2026-12-01 合并前 Claude Code 出了 2.1.333，npm `latest` 不再是 2.1.332，同一次改钉 2.1.333（Codex 0.172.0 仍是 `latest`，不动）：`cli-relay-probe` 在 `solov` 上 Claude Code 2.1.333、Codex 0.172.0 都通过，「中转收不收结构化输出」报「收」，两条的 `verifiedSites` 是 `['solov']`；`solov-api` 照旧不测。这一次没合（main 上仍是 2.1.330、0.171.0）。
-- 2026-12-07 每周巡检：npm `latest` 换成 Claude Code 2.1.337、Codex 0.174.0，上一条那次还没合，同一个 PR 改钉这两版，`verifiedSites` 先写空数组，等 `cli-relay-probe` 在 `solov` 上跑过再填回。Codex 0.174.0 每个请求多带两个请求头（见下文），中转转不转、上游少回以后中转记账与流式转发照不照常，只有这一步能证明。
+- 2026-12-07 每周巡检：npm `latest` 换成 Claude Code 2.1.337、Codex 0.174.0，上一条那次还没合，同一个 PR 改钉这两版，`verifiedSites` 先写空数组，`cli-relay-probe` 在 `solov` 上 Claude Code 2.1.337、Codex 0.174.0 都通过后填回 `['solov']`；`solov-api` 照旧不测。Codex 0.174.0 带着那两个新请求头（见下文）照常拿到回复。「中转收不收结构化输出」这次报「没测出」：本地假接口上钩子拿到回答、拿到不是 JSON 的回答、被 400 拒、一直 5xx 四种情形，2.1.333 与 2.1.337 的调试日志逐字相同，不是写法变了；探测脚本这次起在说明里写明是哪一种（见「谁来验」）。
 - Claude Code 第一次用共用那把 Key（GPT 分组），中转答「分组 GPT 下模型 claude-opus-5-5 无可用渠道」；换成 Claude 分组的 `XINGMANG_CLI_PATROL_KEY_CLAUDE` 后通过。
 - `solov-api` 上两家都是 401（Codex 看到的是 `INVALID_API_KEY`）。那是历史账号站 `api.solov.cc`，星芒账号签的 Key 在那边本来就认不了。yoyo 同日定「历史站不测」：探测跳过它（`scripts/probe-cli-relay.cjs` 的 `UNPROBED_SITES`），summary 里写明「未在中转实测」。
 - Grok 不在探测范围里。
@@ -775,7 +775,7 @@ MCP 信息多一个 `built_in`，我们都不写）。`install.cjs`、包里的�
 退出码 1，2.1.334 那条重发没有让次数变多；`--model haiku` 仍发 `claude-haiku-5-5`；`/context` 仍是 1m；主型号回 503 时换到备用的
 Sonnet 5.5。tmux 里开交互模式，五屏两版逐字相同，只差版本号和答完后随机的结束语。`claude plugin list --json`（含 `--available`）两版
 逐字相同，还是那 5 个 `@builtin` 自带插件。
-中转实测：待 `cli-relay-probe` 在 `solov` 上跑 2.1.337；`solov-api` 照 11-09 的决定不测。
+中转实测：2026-12-07 `cli-relay-probe` 在 `solov` 上真跑 2.1.337 通过；「中转收不收结构化输出」报「没测出」（见上面 `verifiedSites` 记录那一条）；`solov-api` 照 11-09 的决定不测。
 
 **Codex 0.155.1 → 0.156.1（2026-09-23）：为了 GPT-6 Sol / Luna。** OpenAI 9 月 22 日发布
 `gpt-6-sol` 与 `gpt-6-luna`。Codex 按自带的模型目录（`codex-rs/models-manager/models.json`）决定
@@ -1104,8 +1104,7 @@ release note 照旧从 tag 指向的发布提交里读（0.173.0 `fcff6f6317b5`�
 「接对话」两路（`collaborationMode` 再接答回来一字不差；`turn/start` 的 `additionalContext` 在 `gpt-6.2-sol`、`gpt-5.5` 上都送到模型），
 tmux 第一屏只多输入框上下两条分隔线（评估在 `/mnt/project-files/CLI每周巡检/2026-12-07-Claude-Codex评估.md`）。
 
-中转实测：待 `cli-relay-probe` 在 `solov` 上跑 0.174.0。假接口只能证明 Codex 两种回法都收得下；这两个头中转转不转、
-上游少回以后中转的记账和流式转发照不照常，要靠这一步。`solov-api` 照 11-09 的决定不测。
+中转实测：2026-12-07 `cli-relay-probe` 在 `solov` 上用默认型号真跑 0.174.0 通过，带着那两个请求头照常拿到回复。这一步只证明请求能走通；中转按少回的字段记账准不准，探测看不到，要看中转后台。`solov-api` 照 11-09 的决定不测。
 
 **Gemini CLI 0.60.0 → 0.61.0（2026-09-24）：型号不再被偷换，但换了一种偷换。** 0.60.0 → 0.61.0
 上游只有 8 个提交，和中转有关的是两条：
@@ -1186,7 +1185,7 @@ npm 上的 `stable` 这个 dist-tag **不能用作判断依据**：它曾经指�
   - Claude Code 另跑一次「中转收不收结构化输出」（2026-11-17 加）：Claude Code 起对话标题、找记忆、跑提示钩子时发的是带 `structured-outputs-2025-12-15` beta 和 `output_config.format` 的请求，中转不收时这几样**静默失败**，客户只看到首页「最近对话」没有标题、显示第一句话（本地假接口上对 2.1.319 实测过，`CLAUDE_CODE_DISABLE_STRUCTURED_OUTPUTS` 能让标题回来）。
     - 起标题只在交互模式里发，`-p --json-schema` 走的是一个工具，都测不到；能让 `-p` 发出同一种请求的是提示钩子（`type: "prompt"`，同一个型号、同一个 beta）。所以这一次在临时 HOME 的 `~/.claude/settings.json` 里放一个放行的 `UserPromptSubmit` 提示钩子，加 `--debug-file`，看 CLI 自己的调试日志：有「Hooks: Model response:」（2.1.326 之后的版本改记「Hooks: Prompt hook condition was met / was not met / judged impossible」或「error parsing response as JSON」，都说明拿到了回答）算收，「prompt-hook evaluator API error」带 400 算不收，别的算没测出。这一次多花两次很小的请求（钩子一次、提示本身一次）。
     - **它不让作业变红**：收不收是中转的能力，不是推荐版本的回归，不该挡住抬版本。结论单独写在 summary 的「中转收不收结构化输出」一节；看到「不收」，就在 `config-files.ts` 写 Claude Code 配置的地方加上 `CLAUDE_CODE_DISABLE_STRUCTURED_OUTPUTS`。
-    - 调试日志的写法是 CLI 自己的，哪天改了这一节会变成「没测出」，那时照新写法改 `classifyStructuredOutputProbe`。
+    - 调试日志的写法是 CLI 自己的，哪天改了这一节会变成「没测出」，那时照新写法改 `classifyStructuredOutputProbe`。先在本地假接口上把四种情形（钩子拿到 `{"ok":true}`、拿到不是 JSON 的回答、被 400 拒、一直 5xx）新旧两版各跑一遍，确认真是写法变了再改。钩子 30 秒内没等到回答（中转慢或上游 5xx 在重试）也算「没测出」，说明里写明是这一种；别的「没测出」会带上最后一行钩子日志（2026-12-07 加：那天 2.1.337 在 `solov` 上报了「没测出」，本地四种情形 2.1.333、2.1.337 写法逐字相同，当时的说明分不出是哪一种）。
 - **为什么连接自检不能代替它**：自检只读模型清单，而 CLI 真正打的端点各不相同（Claude 的 `/v1/messages`、Codex 的 `/responses`），请求体更是天差地别。0.155.0 那类回归改的正是请求体。
 - **密钥**：仓库 secret `XINGMANG_CLI_PATROL_KEY`，一把额度很小的测试 Key，在 GPT 分组。new-api 一把令牌只属于一个分组，所以 Claude 另用 `XINGMANG_CLI_PATROL_KEY_CLAUDE`（Claude 分组，2026-11-09 加）；没配这把时 Claude 退回共用的那把。
   - 每把 Key 要落在它那个工具的分组里（`catalog.ts` 的 `managedCliKeyProfiles`：`Claude-MAX订阅` / `GPT-中转/订阅`）。分组不对时，中转会答「分组 GPT 下模型 claude-opus-5-5 无可用渠道」这样的话（11-09 第一次真跑，Claude 用 GPT 分组那把就是这样）。
