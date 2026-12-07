@@ -65,10 +65,10 @@ export interface CliVersionCompatibility {
 export const cliVerifiedVersions: Record<ProviderId, CliVersionCompatibility> = {
   claude: {
     recommended: {
-      version: '2.1.333',
-      verifiedAt: '2026-12-01',
-      verifiedSites: ['solov'],
-      note: '当前 npm latest(12-01 补上 2.1.333,#2229 原先钉的 2.1.332 合并前已不是 latest);2.1.333 逐条读过,和接中转有关的只有两条修复:有的代理后面流式回复以解压错误收尾(再一处 ZlibError 的路子)、网关回 400 时把图片或 PDF 整个请求原样引回来会卡住,另加了网关 429 的 spend_limit_reached 错误码,--allowedTools / --tools 多值写法改成直接拒启(我们不传这两个参数),stream-json 在 SDK 会话里多了 keep_alive 行(探测脚本只认 type 已知的行);沙箱(2.1.332 一起重跑当对照,逐项相同,只差交互里随机的结束语):-p hi 拿到回复、只带 Authorization,请求体字段、请求头名与 beta 头一样,12 个工具含工具搜索与 1 个延迟占位,假接口对工具搜索回 400 时试三次、第四次不带它(21 个工具)照常回复,haiku 别名仍发 claude-haiku-5-5,claude-fable-5-1 原样发出,/context 仍是 1M,主型号回 503 时换到备用型号,tmux 交互(选配色、安全须知、信任文件夹、主界面、答一句)逐屏相同;install.cjs、包里文件列表、package.json 结构与 2.1.332 逐字相同;2026-12-01 cli-relay-probe 用 Claude 分组的巡检 Key 在 solov(xm.solov.cc)上真跑 2.1.333 通过,结构化输出也收。此前 2.1.331～2.1.332 逐条读过,没有一条写成网关回归,补了几处:代理或网关截断、弄坏压缩响应时这一轮用一句话结束,不再报 ZlibError(2.1.332),新加 CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION 可要求不压缩(2.1.331)、代理限请求大小时长对话与 /compact 一直 413 能恢复(2.1.332)、--model default 与 Default 选项在该型号不可用时退到旧一档(2.1.332,我们写的是具体型号,不受影响);Bedrock / Agent Platform / Foundry 的别名改动、Claude Desktop 的 Code 标签页忽略非 claude 开头型号都不涉及命令行;沙箱本地假接口(2.1.330 一起重跑当对照,逐项相同):-p hi 拿到回复、只带 Authorization,请求体字段与 beta 头一样,假接口对工具搜索回 400 时试三次后重发一次不带它的请求照常回复,haiku 别名仍发 claude-haiku-5-5,claude-fable-5-1 原样发出,/context 仍是 1M,主型号回 503 时换到备用型号,交互首屏(信任提示、主界面、答一句)逐字相同;install.cjs 与 2.1.330 逐字相同;2026-11-30 cli-relay-probe 用 Claude 分组的巡检 Key 在 solov(xm.solov.cc)上真跑通过,结构化输出也收,solov-api 按 11-09 的决定不测',
+      version: '2.1.337',
+      verifiedAt: '2026-12-07',
+      verifiedSites: [],
+      note: '当前 npm latest(12-07 每周巡检改钉 2.1.337,#2237 原先钉的 2.1.333 已不是 latest);2.1.334～2.1.337 逐条读过,和接中转有关的:网关把出错改写成不认识的 400 / 422 时先原样重发一次、再去掉之前的思考重发(2.1.334)、型号不接受关思考时去掉这项重发(2.1.334)、网关型号名单里 display_name 为 null 时 /model 不再整列为空(2.1.335)、/model 不再列已退役型号(正在用的除外,2.1.336,我们写的是具体型号)、2.1.333 起 --allowedTools / --tools 写旧工具名就拒启的回归修好(2.1.337,我们不传这两个参数)、-p 在 auto 模式核不了时以出错结束(2.1.337,我们用 bypassPermissions);其余是企业管理控制台、Bedrock / Agent Platform / Foundry、VS Code 面板、插件与 mod 的改动;沙箱(2.1.333 一起重跑当对照,逐项相同,只差交互里随机的结束语):-p hi 拿到回复、只带 Authorization,请求体字段、请求头名与 beta 头一样,12 个工具含工具搜索与 1 个延迟占位,假接口对工具搜索回 400 时试三次、第四次不带它(21 个工具)照常回复,假接口对每个请求都回 400 时两版都发 6 次后报出中转原话、退出码 1,haiku 别名仍发 claude-haiku-5-5,/context 仍是 1M,主型号回 503 时换到备用型号,tmux 交互(选配色、安全须知、信任文件夹、主界面、答一句)逐屏相同,plugin list --json(含 --available)两版逐字相同;install.cjs、包里文件列表与 2.1.333 逐字相同;cli-relay-probe 在 solov(xm.solov.cc)上待实测。此前 2.1.333:有的代理后面流式回复以解压错误收尾、网关回 400 时把图片或 PDF 整个请求原样引回来会卡住这两处修好,另加网关 429 的 spend_limit_reached 错误码,2026-12-01 在 solov 上实测通过;此前 2.1.331～2.1.332 逐条读过,没有一条写成网关回归,补了几处:代理或网关截断、弄坏压缩响应时这一轮用一句话结束,不再报 ZlibError(2.1.332),新加 CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION 可要求不压缩(2.1.331)、代理限请求大小时长对话与 /compact 一直 413 能恢复(2.1.332)、--model default 与 Default 选项在该型号不可用时退到旧一档(2.1.332,我们写的是具体型号,不受影响);Bedrock / Agent Platform / Foundry 的别名改动、Claude Desktop 的 Code 标签页忽略非 claude 开头型号都不涉及命令行;沙箱本地假接口(2.1.330 一起重跑当对照,逐项相同):-p hi 拿到回复、只带 Authorization,请求体字段与 beta 头一样,假接口对工具搜索回 400 时试三次后重发一次不带它的请求照常回复,haiku 别名仍发 claude-haiku-5-5,claude-fable-5-1 原样发出,/context 仍是 1M,主型号回 503 时换到备用型号,交互首屏(信任提示、主界面、答一句)逐字相同;install.cjs 与 2.1.330 逐字相同;2026-11-30 cli-relay-probe 用 Claude 分组的巡检 Key 在 solov(xm.solov.cc)上真跑通过,结构化输出也收,solov-api 按 11-09 的决定不测',
       userNote: '已改善网络不稳定时长对话无法继续的问题，回复中断时的提示也更清楚',
     },
     blocked: [
@@ -91,10 +91,10 @@ export const cliVerifiedVersions: Record<ProviderId, CliVersionCompatibility> = 
   },
   codex: {
     recommended: {
-      version: '0.172.0',
-      verifiedAt: '2026-11-30',
-      verifiedSites: ['solov'],
-      note: '当前 npm latest,随包型号名单的 tag 换成 rust-v0.172.0(models.json、LICENSE、NOTICE 与 rust-v0.171.0 逐字相同,sha256 不变;openai_models.rs 只加了可选字段 daybreak_availability,缺省 Default);0.172.0 的 release note 没有一条改自定义 model_providers 的 base_url / wire_api / requires_openai_auth / auth.json 的读法:可选的 stdio MCP 服务默认用到时才启动(#62366)、codex exec resume 恢复沙箱设置(#62194)、服务商报错一到就报出并写明是哪一级额度(#62329、#62356)、可按工具单独设审批人(#62360);沙箱(0.171.0 一起重跑当对照):debug models 列出全部 14 个型号,gpt-6.2-sol 与 gpt-6.1-sol 的 exec、--no-daemon exec 只发一次 POST /v1/responses、带 Authorization、请求字段一样,手机遥控用的 app-server 一轮对话走到 turn/completed,接对话写进去的 collaborationMode 再接答回来一字不差(gpt-5.5 下一句请求带上这段,GPT-6 系列两版都不带:型号名单里的 collaboration_modes.default 顶掉了它,不是这一版带来的,#2230 改走 additionalContext 修好),交互首屏逐字相同;2026-11-30 cli-relay-probe 在 solov(xm.solov.cc)上用默认型号真跑通过,solov-api 按 11-09 的决定不测',
+      version: '0.174.0',
+      verifiedAt: '2026-12-07',
+      verifiedSites: [],
+      note: '当前 npm latest(12-07 每周巡检改钉 0.174.0),随包型号名单的 tag 换成 rust-v0.174.0(models.json、LICENSE、NOTICE 与 rust-v0.172.0 逐字相同,sha256 不变;openai_models.rs 必填字段不变,只删了名单里没用到的可选字段 web_search_provider、加了几个可选字段,字符串换成内部缓存类型,读法不变);0.173.0、0.174.0 的 release note 没有一条改自定义 model_providers 的 base_url / wire_api / requires_openai_auth 或 auth.json 的读法,从 HTTPS 网关自动发现型号名单(#63807)我们用本地 model_catalog_json 不走;0.174.0 每个请求多带两个请求头 x-codex-exclude: tools,usage.attribution 与 x-codex-exclude-stream-fields: delta.sequence_number,reasoning.added.encrypted_content(#62863、#63461、#63479),请上游少回回显的工具清单、用量归属和几个流式字段;沙箱(0.172.0 一起重跑当对照):星芒写的那份 config.toml 两版都读得进、doctor 列出的改动项相同,生图技能仍关着,debug models 列出全部 14 个型号,exec 只发一次 POST /v1/responses、请求体字段与取值一样(没有新加 reasoning.summary),只多那两个请求头;假接口照常回全部字段(中转不转这两个头)和按头省掉这几个字段两种回法,两版 exec 都收完、退出码 0;12-07 每周巡检另核了 --no-daemon exec、app-server 一轮到 turn/completed、接对话两路(collaborationMode 再接答回来一字不差,turn/start 的 additionalContext 在 gpt-6.2-sol 与 gpt-5.5 上都送到模型),交互首屏只多输入框上下两条分隔线;cli-relay-probe 在 solov(xm.solov.cc)上待实测。此前 0.172.0:可选的 stdio MCP 服务用到时才启动(#62366)、codex exec resume 恢复沙箱设置(#62194)、服务商报错一到就报出并写明是哪一级额度(#62329、#62356),2026-11-30 在 solov 上实测通过,solov-api 按 11-09 的决定不测',
       userNote: '已修复继续以前的任务时安全设置未恢复的问题，出错时的提示也更及时',
     },
     blocked: [
