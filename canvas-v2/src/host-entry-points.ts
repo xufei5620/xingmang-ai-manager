@@ -42,11 +42,13 @@ export interface CanvasHostEntryPoints {
    * bytes, and the editor would then report an upload it cannot confirm.
    */
   maskAssetSave: boolean
+  /** 「重新下载」 on a picture that was paid for but did not download: the host can fetch it again from the link it kept. */
+  imageDownloadRetry: boolean
 }
 
 type EntryPointMethods = Pick<CanvasHostBridge, 'getAssetDetail' | 'downloadAssets' | 'readAssetOrigin' | 'listRunHistory' | 'readRunHistory' | 'renderImageAnnotation' | 'readVideoForFramePreview'
   | 'listProjectHistory' | 'readProjectRevision' | 'restoreProjectRevision' | 'inspectProjectRestore' | 'previewProjectExport' | 'exportProjectPackage' | 'cancelProjectExport'
-  | 'createProjectInDefaultFolder' | 'relinkProjectFolder' | 'deleteProject' | 'getAccountSummary' | 'getPriceSnapshot'>
+  | 'createProjectInDefaultFolder' | 'relinkProjectFolder' | 'deleteProject' | 'getAccountSummary' | 'getPriceSnapshot' | 'retryImageDownload'>
 
 export function canvasHostEntryPoints(bridge: Partial<EntryPointMethods>, profile: CanvasCapabilityProfile): CanvasHostEntryPoints {
   const assetDetail = typeof bridge.getAssetDetail === 'function'
@@ -68,19 +70,22 @@ export function canvasHostEntryPoints(bridge: Partial<EntryPointMethods>, profil
     accountSummary: profile.features.accountSummary && typeof bridge.getAccountSummary === 'function',
     quote: profile.features.quote && typeof bridge.getPriceSnapshot === 'function',
     maskAssetSave: profile.features.byteUpload,
+    imageDownloadRetry: typeof bridge.retryImageDownload === 'function',
   }
 }
 
 interface NodeEntryHandlers {
   onAnnotateImage?(nodeId: string): void
   onSelectVideoFrame?(nodeId: string): void
+  onRetryImageDownload?(nodeId: string): void
 }
 
-// 节点上的「标注图片」「选择视频帧」看对应的 handler 在不在（WorkflowNodes），宿主做不到就把 handler 拿掉。
-export function withoutUnavailableNodeEntries<T extends NodeEntryHandlers>(handlers: T, entries: Pick<CanvasHostEntryPoints, 'imageAnnotation' | 'videoFrames'>): T {
+// 节点上的「标注图片」「选择视频帧」「重新下载」看对应的 handler 在不在（WorkflowNodes），宿主做不到就把 handler 拿掉。
+export function withoutUnavailableNodeEntries<T extends NodeEntryHandlers>(handlers: T, entries: Pick<CanvasHostEntryPoints, 'imageAnnotation' | 'videoFrames' | 'imageDownloadRetry'>): T {
   return {
     ...handlers,
     onAnnotateImage: entries.imageAnnotation ? handlers.onAnnotateImage : undefined,
     onSelectVideoFrame: entries.videoFrames ? handlers.onSelectVideoFrame : undefined,
+    onRetryImageDownload: entries.imageDownloadRetry ? handlers.onRetryImageDownload : undefined,
   }
 }

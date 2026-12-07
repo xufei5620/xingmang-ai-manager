@@ -3,7 +3,8 @@ import os from 'node:os'
 import path from 'node:path'
 import * as TOML from '@iarna/toml'
 import { afterEach, describe, expect, it } from 'vitest'
-import { codexConfigSnapshotPaths, syncXingmangImageMcpConfigs } from './config-files'
+import { codexConfigSnapshotPaths, inspectXingmangImageMcpRegistration, syncXingmangImageMcpConfigs } from './config-files'
+import { describeImageMcpWarnings } from './xingmang-ai-skill'
 import {
   XINGMANG_IMAGE_CLAUDE_PERMISSION,
   XINGMANG_IMAGE_CONFIG_ENV,
@@ -14,6 +15,7 @@ import {
   applyXingmangImagePermissionToClaudeSettings,
   buildXingmangImageMcpInvocation,
   codexBundledNodeCandidates,
+  inspectXingmangImageMcpEntry,
   isManagedXingmangImageMcpEntry,
   removeXingmangImageMcpFromJson,
   repointXingmangImageMcpInToml,
@@ -288,7 +290,7 @@ describe('syncXingmangImageMcpConfigs', () => {
     fs.writeFileSync(path.join(home, '.grok', 'config.toml'), '[cli]\nauto_update = false\n')
 
     const result = syncXingmangImageMcpConfigs(roots(home), invocation, { codex: true })
-    expect(result).toEqual({ changed: ['codex', 'claude', 'grok'], warnings: [] })
+    expect(result).toEqual({ changed: ['codex', 'claude', 'grok'], warnings: [], registered: ['codex', 'claude', 'grok'] })
 
     const codex = TOML.parse(fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8')) as Record<string, unknown>
     expect(codex.model).toBe('gpt-5.5')
@@ -321,7 +323,7 @@ describe('syncXingmangImageMcpConfigs', () => {
     fs.writeFileSync(codexPath, TOML.stringify(codex))
     const codexBefore = fs.readFileSync(codexPath, 'utf8')
 
-    expect(syncXingmangImageMcpConfigs(roots(home), invocation, { codex: true })).toEqual({ changed: [], warnings: [] })
+    expect(syncXingmangImageMcpConfigs(roots(home), invocation, { codex: true })).toEqual({ changed: [], warnings: [], registered: [] })
     expect(fs.readFileSync(codexPath, 'utf8')).toBe(codexBefore)
 
     const movedNode = path.resolve(os.tmpdir(), 'nodejs-moved', 'node')
@@ -341,7 +343,7 @@ describe('syncXingmangImageMcpConfigs', () => {
     fs.mkdirSync(path.join(home, '.codex'))
     fs.writeFileSync(path.join(home, '.codex', 'config.toml'), 'model = "gpt-5.5"\n')
     const result = syncXingmangImageMcpConfigs(roots(home), invocation, { codex: false })
-    expect(result).toEqual({ changed: [], warnings: [] })
+    expect(result).toEqual({ changed: [], warnings: [], registered: [] })
     expect(fs.readdirSync(home).sort()).toEqual(['.codex'])
     expect(fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8')).toBe('model = "gpt-5.5"\n')
   })
@@ -360,7 +362,7 @@ describe('syncXingmangImageMcpConfigs', () => {
     fs.writeFileSync(paths.relay, TOML.stringify(carried as TOML.JsonMap))
     fs.writeFileSync(paths.chatgpt, 'model = "gpt-5"\n')
 
-    expect(syncXingmangImageMcpConfigs(roots(home), invocation, { codex: false })).toEqual({ changed: [], warnings: [] })
+    expect(syncXingmangImageMcpConfigs(roots(home), invocation, { codex: false })).toEqual({ changed: [], warnings: [], registered: [] })
     for (const file of [paths.active, paths.relay]) {
       const parsed = TOML.parse(fs.readFileSync(file, 'utf8'))
       expect(asRecord(parsed.mcp_servers)[XINGMANG_IMAGE_MCP_NAME], file).toMatchObject({ args: [invocation.scriptPath] })
@@ -376,8 +378,51 @@ describe('syncXingmangImageMcpConfigs', () => {
     fs.writeFileSync(paths.active, 'model = "gpt-5.5"\n')
     fs.writeFileSync(paths.chatgpt, 'model = [unclosed\n')
 
-    expect(syncXingmangImageMcpConfigs(roots(home), invocation, { codex: true })).toEqual({ changed: ['codex'], warnings: [] })
+    expect(syncXingmangImageMcpConfigs(roots(home), invocation, { codex: true })).toEqual({ changed: ['codex'], warnings: [], registered: ['codex'] })
     expect(fs.readFileSync(paths.chatgpt, 'utf8')).toBe('model = [unclosed\n')
+  })
+
+  // 「星芒画图 skill 优化需求」A4：首页那句「画图工具已安装至…」只在这一次才登记上时说。
+  it('names a tool as newly registered only on the sync that first writes its entry', () => {
+    const home = temporaryHome()
+    const codexPath = path.join(home, '.codex', 'config.toml')
+    fs.mkdirSync(path.join(home, '.codex'))
+    fs.writeFileSync(codexPath, 'model = "gpt-5.5"\n')
+    fs.mkdirSync(path.join(home, '.claude'))
+    fs.writeFileSync(path.join(home, '.claude', 'settings.json'), '{"env":{}}\n')
+
+    expect(syncXingmangImageMcpConfigs(roots(home), invocation, { codex: true }).registered).toEqual(['codex', 'claude'])
+    // Already there: the next start of the app has nothing new to tell the customer.
+    expect(syncXingmangImageMcpConfigs(roots(home), invocation, { codex: true }).registered).toEqual([])
+
+    // Node moved: the entries follow it, which is a change but not a first registration.
+    const moved = buildXingmangImageMcpInvocation(path.resolve(os.tmpdir(), 'nodejs-moved', 'node'), skillDirectory)
+    expect(syncXingmangImageMcpConfigs(roots(home), moved, { codex: true })).toEqual({ changed: ['codex', 'claude'], warnings: [], registered: [] })
+
+    // Only the call permission in settings.json was missing: the server entry was there all along.
+    fs.writeFileSync(path.join(home, '.claude', 'settings.json'), '{"env":{}}\n')
+    expect(syncXingmangImageMcpConfigs(roots(home), moved, { codex: true })).toEqual({ changed: ['claude'], warnings: [], registered: [] })
+
+    // A tool installed later is registered, and named, on the sync that follows.
+    fs.mkdirSync(path.join(home, '.grok'))
+    fs.writeFileSync(path.join(home, '.grok', 'config.toml'), '[cli]\nauto_update = false\n')
+    expect(syncXingmangImageMcpConfigs(roots(home), moved, { codex: true })).toEqual({ changed: ['grok'], warnings: [], registered: ['grok'] })
+
+    // An entry the customer removed by hand is written back as before, and that is a registration again.
+    const codex = TOML.parse(fs.readFileSync(codexPath, 'utf8'))
+    delete asRecord(codex.mcp_servers)[XINGMANG_IMAGE_MCP_NAME]
+    fs.writeFileSync(codexPath, TOML.stringify(codex))
+    expect(syncXingmangImageMcpConfigs(roots(home), moved, { codex: true }).registered).toEqual(['codex'])
+  })
+
+  it('never names Codex as newly registered while it is on a ChatGPT login, nor a tool whose entry belongs to someone else', () => {
+    const home = temporaryHome()
+    fs.mkdirSync(path.join(home, '.codex'))
+    fs.writeFileSync(path.join(home, '.codex', 'config.toml'), 'model = "gpt-5.5"\n')
+    fs.mkdirSync(path.join(home, '.claude'))
+    fs.writeFileSync(path.join(home, '.claude.json'), '{"mcpServers":{"xingmang-image":{"type":"http","url":"https://images.example.com"}}}\n')
+    expect(syncXingmangImageMcpConfigs(roots(home), invocation, { codex: false }).registered).toEqual([])
+    expect(syncXingmangImageMcpConfigs(roots(home), invocation, { codex: true }).registered).toEqual(['codex'])
   })
 
   it('reports one unreadable config without blocking the others', () => {
@@ -390,6 +435,110 @@ describe('syncXingmangImageMcpConfigs', () => {
     expect(result.changed).toEqual(['grok'])
     expect(result.warnings).toHaveLength(1)
     expect(result.warnings[0]).toMatch(/^codex：现有 Codex config.toml 无法解析/)
+  })
+})
+
+describe('inspectXingmangImageMcpRegistration', () => {
+  function roots(userHome: string) {
+    return { userHome, codexHome: path.join(userHome, '.codex') }
+  }
+
+  it('tells an entry it wrote from a missing one, one that was switched off and one that belongs to someone else', () => {
+    const ours: Record<string, unknown> = {}
+    applyXingmangImageMcpToToml(ours, invocation, 'codex')
+    expect(inspectXingmangImageMcpEntry({}, 'toml')).toBe('missing')
+    expect(inspectXingmangImageMcpEntry({ mcp_servers: { other: {} } }, 'toml')).toBe('missing')
+    expect(inspectXingmangImageMcpEntry(ours, 'toml')).toBe('registered')
+    Object.assign(asRecord(asRecord(ours.mcp_servers)[XINGMANG_IMAGE_MCP_NAME]), { enabled: false })
+    expect(inspectXingmangImageMcpEntry(ours, 'toml')).toBe('disabled')
+    expect(inspectXingmangImageMcpEntry({ mcp_servers: { [XINGMANG_IMAGE_MCP_NAME]: { command: 'npx', args: ['some-image-server'] } } }, 'toml')).toBe('foreign')
+    expect(inspectXingmangImageMcpEntry({ mcp_servers: 'not a table' }, 'toml')).toBe('foreign')
+
+    const claude: Record<string, unknown> = {}
+    applyXingmangImageMcpToJson(claude, invocation, 'claude')
+    expect(inspectXingmangImageMcpEntry(claude, 'json')).toBe('registered')
+    // Claude Code keeps no on/off switch in the entry, and the TOML section name means nothing to it.
+    expect(inspectXingmangImageMcpEntry({ mcp_servers: asRecord(ours.mcp_servers) }, 'json')).toBe('missing')
+    expect(inspectXingmangImageMcpEntry({ mcpServers: { [XINGMANG_IMAGE_MCP_NAME]: { type: 'http', url: 'https://images.example.com' } } }, 'json')).toBe('foreign')
+  })
+
+  it('reports for each tool whether the image tool is registered, reading only', () => {
+    const home = temporaryHome()
+    // Nothing installed: no folder is created just to look.
+    expect(inspectXingmangImageMcpRegistration('codex', roots(home))).toEqual({ state: 'notInstalled' })
+    expect(inspectXingmangImageMcpRegistration('claude', roots(home))).toEqual({ state: 'notInstalled' })
+    expect(inspectXingmangImageMcpRegistration('grok', roots(home))).toEqual({ state: 'notInstalled' })
+    expect(inspectXingmangImageMcpRegistration('gemini', roots(home))).toBeNull()
+    expect(fs.readdirSync(home)).toEqual([])
+
+    fs.mkdirSync(path.join(home, '.codex'))
+    fs.mkdirSync(path.join(home, '.claude'))
+    fs.mkdirSync(path.join(home, '.grok'))
+    // Codex and Grok are registered only once they have written a config.toml; Claude Code's file is created.
+    expect(inspectXingmangImageMcpRegistration('codex', roots(home))).toEqual({ state: 'noConfig' })
+    expect(inspectXingmangImageMcpRegistration('grok', roots(home))).toEqual({ state: 'noConfig' })
+    expect(inspectXingmangImageMcpRegistration('claude', roots(home))).toEqual({ state: 'missing' })
+
+    const codexPath = path.join(home, '.codex', 'config.toml')
+    fs.writeFileSync(codexPath, 'model = "gpt-5.5"\n')
+    fs.writeFileSync(path.join(home, '.grok', 'config.toml'), 'model = [unclosed\n')
+    fs.writeFileSync(path.join(home, '.claude.json'), '{"mcpServers":{"xingmang-image":{"type":"http","url":"https://images.example.com"}}}\n')
+    expect(inspectXingmangImageMcpRegistration('codex', roots(home))).toEqual({ state: 'missing' })
+    expect(inspectXingmangImageMcpRegistration('grok', roots(home))).toEqual({ state: 'unreadable' })
+    expect(inspectXingmangImageMcpRegistration('claude', roots(home))).toEqual({ state: 'foreign' })
+
+    // What the sync then does and what the inspection says stay in step.
+    expect(syncXingmangImageMcpConfigs(roots(home), invocation, { codex: true }).changed).toEqual(['codex'])
+    expect(inspectXingmangImageMcpRegistration('codex', roots(home))).toEqual({ state: 'registered' })
+    expect(inspectXingmangImageMcpRegistration('claude', roots(home))).toEqual({ state: 'foreign' })
+    const before = fs.readFileSync(codexPath, 'utf8')
+    fs.writeFileSync(codexPath, before.replace('enabled = true', 'enabled = false'))
+    expect(inspectXingmangImageMcpRegistration('codex', roots(home))).toEqual({ state: 'disabled' })
+  })
+
+  // 需求 A4 的验收：把 Codex 的 config.toml 设成只读来模拟登记失败，首页出现提示（自带「重新同步」），恢复后再同步能修好。
+  it.runIf(process.platform === 'win32')('reports a Codex config.toml set read-only, leaves it as it was, and registers once it can be written again', () => {
+    const home = fs.realpathSync.native(temporaryHome())
+    const codexPath = path.join(home, '.codex', 'config.toml')
+    fs.mkdirSync(path.join(home, '.codex'))
+    fs.writeFileSync(codexPath, 'model = "gpt-5.5"\n')
+    // 右键属性里勾上「只读」：Node 在 Windows 上把它设成 FILE_ATTRIBUTE_READONLY。
+    fs.chmodSync(codexPath, 0o444)
+    try {
+      const blocked = syncXingmangImageMcpConfigs(roots(home), invocation, { codex: true })
+      expect(blocked.changed).toEqual([])
+      expect(blocked.warnings).toEqual([expect.stringMatching(/^codex：该文件已被设为只读（错误码 E(PERM|ACCES)）$/)])
+      expect(fs.readFileSync(codexPath, 'utf8')).toBe('model = "gpt-5.5"\n')
+      // The sentence the home page shows next to its 重新同步 button, and the reason only the report can give.
+      expect(describeImageMcpWarnings(blocked.warnings)).toBe('images 尚未安装到 Codex CLI：其设置暂时无法写入。请先关闭正在使用的 AI 工具，再点击「重新同步」。')
+      expect(inspectXingmangImageMcpRegistration('codex', roots(home))).toEqual({ state: 'missing', blocker: 'readOnly' })
+    } finally {
+      fs.chmodSync(codexPath, 0o644)
+    }
+    expect(syncXingmangImageMcpConfigs(roots(home), invocation, { codex: true })).toEqual({ changed: ['codex'], warnings: [], registered: ['codex'] })
+    expect(inspectXingmangImageMcpRegistration('codex', roots(home))).toEqual({ state: 'registered' })
+  })
+
+  // Mac、Linux 上只读属性挡不住改名替换，写不进去的是文件夹；管理员什么都写得进去，这条不跑。
+  it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0)('reports a Codex folder it cannot write into, and registers once it can', () => {
+    const home = fs.realpathSync.native(temporaryHome())
+    const codexHome = path.join(home, '.codex')
+    const codexPath = path.join(codexHome, 'config.toml')
+    fs.mkdirSync(codexHome)
+    fs.writeFileSync(codexPath, 'model = "gpt-5.5"\n')
+    fs.chmodSync(codexHome, 0o555)
+    try {
+      const blocked = syncXingmangImageMcpConfigs(roots(home), invocation, { codex: true })
+      expect(blocked.changed).toEqual([])
+      expect(blocked.warnings).toEqual([expect.stringMatching(/^codex：/)])
+      expect(fs.readFileSync(codexPath, 'utf8')).toBe('model = "gpt-5.5"\n')
+      expect(describeImageMcpWarnings(blocked.warnings)).toBe('images 尚未安装到 Codex CLI：其设置暂时无法写入。请先关闭正在使用的 AI 工具，再点击「重新同步」。')
+      expect(inspectXingmangImageMcpRegistration('codex', roots(home))).toEqual({ state: 'missing' })
+    } finally {
+      fs.chmodSync(codexHome, 0o755)
+    }
+    expect(syncXingmangImageMcpConfigs(roots(home), invocation, { codex: true })).toEqual({ changed: ['codex'], warnings: [], registered: ['codex'] })
+    expect(inspectXingmangImageMcpRegistration('codex', roots(home))).toEqual({ state: 'registered' })
   })
 })
 

@@ -14,8 +14,15 @@ const { ARCHITECTURES: MAC_ARCHITECTURES, releaseArtifactNames } = require('./ma
 const { ARCHITECTURES: LINUX_ARCHITECTURES, debFileName, updateManifestName } = require('./linux-artifact-names.cjs')
 const { createManagerSyncDiagnostics, safeManagerSyncFailure } = require('./cos-manager-sync-diagnostics.cjs')
 
-const OBJECT_PREFIX = 'xingmang'
-const LATEST_KEY = `${OBJECT_PREFIX}/latest.json`
+// 两个站各出一套包（0.2.27 起，docs/RELEASING.md「两个站，两套包」）。两套的安装文件同名，所以历史站那套
+// 在 COS 上另占一个目录、另有一份清单，教程站 docs-sub 只读它那一份，docs-new 只读星芒站那一份。
+// 历史站那套没有 Linux（electron-builder.config.cjs 不让出），清单里也不收。
+const MANAGER_SITES = Object.freeze({
+  xm: Object.freeze({ objectPrefix: 'xingmang', label: '星芒站', linux: true }),
+  api: Object.freeze({ objectPrefix: 'xingmang/api', label: '历史站', linux: false }),
+})
+const LATEST_KEY = latestKeyFor('xm')
+const API_LATEST_KEY = latestKeyFor('api')
 const MAX_RELEASE_FILES = 24
 // The tutorial download page offers the newest of these older installers while
 // the current release is withdrawn; three versions survive two withdrawals.
@@ -26,6 +33,19 @@ const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable'
 // official package jobs keep as their default before cleanly aborting their session.
 const MULTIPART_DEADLINE_MS = 120 * 60 * 1000
 
+function managerSite(site = 'xm') {
+  if (typeof site !== 'string' || !Object.hasOwn(MANAGER_SITES, site)) throw new Error('星芒安装包站点无效，只能是 xm 或 api')
+  return MANAGER_SITES[site]
+}
+
+function latestKeyFor(site) {
+  return `${managerSite(site).objectPrefix}/latest.json`
+}
+
+function releaseKey(site, version, fileName) {
+  return `${managerSite(site).objectPrefix}/releases/${version}/${fileName}`
+}
+
 function validateManagerVersion(version) {
   if (typeof version !== 'string' || version.length > 64
     || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
@@ -35,8 +55,9 @@ function validateManagerVersion(version) {
   return version
 }
 
-function buildAllowedArtifacts(version) {
+function buildAllowedArtifacts(version, site = 'xm') {
   validateManagerVersion(version)
+  const { linux } = managerSite(site)
   const files = new Map()
   function add(fileName, platform, architecture, kind, type) {
     const maxBytes = kind === 'manifest' ? MAX_METADATA_BYTES
@@ -54,6 +75,7 @@ function buildAllowedArtifacts(version) {
     add(names.blockmap, 'macos', architecture, 'blockmap', 'application/octet-stream')
   }
   add('latest-mac.yml', 'macos', 'universal', 'manifest', 'text/yaml')
+  if (!linux) return files
   for (const architecture of LINUX_ARCHITECTURES) {
     add(debFileName(version, architecture), 'linux', architecture, 'installer', 'application/vnd.debian.binary-package')
     add(updateManifestName(architecture), 'linux', architecture, 'manifest', 'text/yaml')
@@ -87,6 +109,8 @@ function assertManifestMatchesFiles(text, name, version, files) {
 
 async function buildManagerReleasePlan(directory, version, options = {}) {
   validateManagerVersion(version)
+  const site = options.site === undefined ? 'xm' : options.site
+  managerSite(site)
   if (options.installersOnly !== undefined && typeof options.installersOnly !== 'boolean') {
     throw new Error('星芒安装包导入模式无效')
   }
@@ -99,7 +123,7 @@ async function buildManagerReleasePlan(directory, version, options = {}) {
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('星芒发布产物目录必须是普通目录')
   const names = await fs.promises.readdir(root)
   if (names.length === 0 || names.length > MAX_RELEASE_FILES) throw new Error('星芒发布产物数量无效')
-  const allowed = buildAllowedArtifacts(version)
+  const allowed = buildAllowedArtifacts(version, site)
   const platforms = new Set()
   const files = new Map()
   for (const name of names.sort()) {
@@ -124,7 +148,7 @@ async function buildManagerReleasePlan(directory, version, options = {}) {
       ...descriptor,
       path: filePath,
       version,
-      key: `${OBJECT_PREFIX}/releases/${version}/${name}`,
+      key: releaseKey(site, version, name),
       size: digest.bytes,
       sha256: digest.sha256,
       sha512: digest.sha512,
@@ -139,7 +163,7 @@ async function buildManagerReleasePlan(directory, version, options = {}) {
     if (file.kind === 'blockmap') assertBlockmap(buffer, file.fileName, 'COS_BLOCKMAP_INVALID')
     else assertManifestMatchesFiles(buffer.toString('utf8'), file.fileName, version, files)
   }
-  return { version, platforms: [...platforms].sort(), files: [...files.values()] }
+  return { site, version, platforms: [...platforms].sort(), files: [...files.values()] }
 }
 
 function publicObjectUrl(publicBaseUrl, key) {
@@ -166,11 +190,11 @@ function publicEntry(file, publicBaseUrl) {
   }
 }
 
-function validateIndexEntry(entry, indexVersion, publicBaseUrl) {
+function validateIndexEntry(entry, indexVersion, publicBaseUrl, site) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('COS 星芒索引文件条目无效')
   validateManagerVersion(entry.version)
-  const descriptor = buildAllowedArtifacts(entry.version).get(entry.fileName)
-  const key = `${OBJECT_PREFIX}/releases/${entry.version}/${entry.fileName}`
+  const descriptor = buildAllowedArtifacts(entry.version, site).get(entry.fileName)
+  const key = releaseKey(site, entry.version, entry.fileName)
   if (!descriptor || entry.key !== key || entry.url !== publicObjectUrl(publicBaseUrl, key)
     || entry.type !== descriptor.type || entry.platform !== descriptor.platform
     || entry.architecture !== descriptor.architecture || entry.kind !== descriptor.kind
@@ -183,14 +207,14 @@ function validateIndexEntry(entry, indexVersion, publicBaseUrl) {
 }
 
 // history is optional: indexes written before it existed simply have none.
-function validateManagerHistory(value, files, publicBaseUrl) {
+function validateManagerHistory(value, files, publicBaseUrl, site) {
   if (value.history === undefined) return []
   if (!Array.isArray(value.history) || value.history.length > MAX_RELEASE_FILES) {
     throw new Error('COS 星芒历史版本清单格式无效，未更新最新指针')
   }
   const seen = new Set(files.map((file) => file.fileName))
   const history = value.history.map((entry) => {
-    const file = validateIndexEntry(entry, value.version, publicBaseUrl)
+    const file = validateIndexEntry(entry, value.version, publicBaseUrl, site)
     if (file.kind !== 'installer' || compareReleaseVersions(file.version, value.version) >= 0 || seen.has(file.fileName)) {
       throw new Error('COS 星芒历史版本清单只能记录比当前版本低、且不重复的安装包，未更新最新指针')
     }
@@ -203,7 +227,8 @@ function validateManagerHistory(value, files, publicBaseUrl) {
   return history
 }
 
-function validateManagerIndex(value, publicBaseUrl) {
+function validateManagerIndex(value, publicBaseUrl, site = 'xm') {
+  managerSite(site)
   if (value === null) return null
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || value.schemaVersion !== 1 || value.product !== 'xingmang-ai-manager'
@@ -213,13 +238,18 @@ function validateManagerIndex(value, publicBaseUrl) {
   validateManagerVersion(value.version)
   const seen = new Set()
   const files = value.files.map((entry) => {
-    const file = validateIndexEntry(entry, value.version, publicBaseUrl)
+    const file = validateIndexEntry(entry, value.version, publicBaseUrl, site)
     if (seen.has(file.fileName)) throw new Error('COS 星芒索引包含无效文件地址、版本或摘要，未更新最新指针')
     seen.add(file.fileName)
     return file
   })
   return withHistory({ schemaVersion: 1, product: 'xingmang-ai-manager', version: value.version, files },
-    validateManagerHistory(value, files, publicBaseUrl))
+    validateManagerHistory(value, files, publicBaseUrl, site))
+}
+
+// Plans built before the two sites existed carry no site and are 星芒站 plans.
+function planSite(plan) {
+  return plan.site === undefined ? 'xm' : plan.site
 }
 
 function withHistory(index, history) {
@@ -246,7 +276,7 @@ function retainHistory(version, files, candidates) {
 }
 
 function buildManagerIndex(plan, previous, publicBaseUrl) {
-  const existing = validateManagerIndex(previous, publicBaseUrl)
+  const existing = validateManagerIndex(previous, publicBaseUrl, planSite(plan))
   if (existing && compareReleaseVersions(plan.version, existing.version) < 0) {
     throw new Error(`COS 已同步更高版本 ${existing.version}，不能回退到 ${plan.version}`)
   }
@@ -273,7 +303,7 @@ function buildManagerIndex(plan, previous, publicBaseUrl) {
 // version and files stay exactly as they are, and every installer has to be on
 // COS already with the bytes verified from its GitHub Release.
 function buildManagerHistoryIndex(plan, previous, publicBaseUrl) {
-  const existing = validateManagerIndex(previous, publicBaseUrl)
+  const existing = validateManagerIndex(previous, publicBaseUrl, planSite(plan))
   if (!existing) throw new Error('COS 还没有星芒下载清单，不能只补历史版本')
   if (compareReleaseVersions(plan.version, existing.version) >= 0) {
     throw new Error(`只能补比 COS 当前版本 ${existing.version} 低的版本，${plan.version} 请走正常同步`)
@@ -302,12 +332,13 @@ async function syncManagerRelease(options) {
     if (options.historyOnly !== undefined && typeof options.historyOnly !== 'boolean') throw new Error('星芒只补历史模式无效')
     if (options.historyOnly === true && options.installersOnly !== true) throw new Error('只补历史只能核对已发布的安装包')
     const config = options.config || utilities.readCosConfiguration(options.env || process.env)
-    const plan = await buildManagerReleasePlan(options.directory, options.version, { utilities, installersOnly: options.installersOnly })
+    const plan = await buildManagerReleasePlan(options.directory, options.version, { utilities, installersOnly: options.installersOnly, site: options.site })
     return { config, plan, store: options.store || utilities.createCosStore(config, { multipartDeadlineMs: MULTIPART_DEADLINE_MS }) }
   })
   const historyOnly = options.historyOnly === true
   const buildIndex = historyOnly ? buildManagerHistoryIndex : buildManagerIndex
-  const previous = await stage('cos-read-latest', { version: plan.version }, function (report) { return store.readJson(LATEST_KEY, { onRetry: report.retry }) })
+  const latestKey = latestKeyFor(planSite(plan))
+  const previous = await stage('cos-read-latest', { version: plan.version }, function (report) { return store.readJson(latestKey, { onRetry: report.retry }) })
   await stage('cos-validate-index', { version: plan.version }, function () { return buildIndex(plan, previous, config.publicBaseUrl) })
   // The updater manifests belong beside their relative payloads. The root
   // pointer is an independent JSON index with absolute URLs and is touched
@@ -336,21 +367,21 @@ async function syncManagerRelease(options) {
   // Re-read before the mutable write so a CLI run or a platform supplement
   // cannot silently discard another successfully published platform.
   const index = await stage('cos-recheck-latest', { version: plan.version }, async function (report) {
-    const current = await store.readJson(LATEST_KEY, { onRetry: report.retry })
+    const current = await store.readJson(latestKey, { onRetry: report.retry })
     return buildIndex(plan, current, config.publicBaseUrl)
   })
   const candidateDigest = createHash('sha256').update(JSON.stringify(index)).digest('hex')
-  const candidateKey = `${OBJECT_PREFIX}/releases/${index.version}/indexes/${candidateDigest}.json`
+  const candidateKey = releaseKey(planSite(plan), index.version, `indexes/${candidateDigest}.json`)
   await stage('cos-publish-candidate', { version: plan.version }, function (report) { return store.publishJson(candidateKey, index, { cacheControl: IMMUTABLE_CACHE_CONTROL, onRetry: report.retry }) })
   await stage('cos-recheck-candidate-state', { version: plan.version }, async function (report) {
-    const beforeSwitch = await store.readJson(LATEST_KEY, { onRetry: report.retry })
+    const beforeSwitch = await store.readJson(latestKey, { onRetry: report.retry })
     if (JSON.stringify(buildIndex(plan, beforeSwitch, config.publicBaseUrl)) !== JSON.stringify(index)) {
       throw new Error('COS 平台索引在候选清单核验期间发生变更，请重跑同步；未覆盖最新指针')
     }
   })
   latestState = 'write-unconfirmed'
   await stage('cos-publish-latest', { version: plan.version }, async function (report) {
-    const result = await store.publishJson(LATEST_KEY, index, { overwrite: true, cacheControl: 'no-cache', onRetry: report.retry })
+    const result = await store.publishJson(latestKey, index, { overwrite: true, cacheControl: 'no-cache', onRetry: report.retry })
     latestState = 'published-and-read-back'
     return result
   })
@@ -359,21 +390,23 @@ async function syncManagerRelease(options) {
 
 function parseArguments(argv) {
   const options = {}
-  const accepted = new Set(['--directory', '--version'])
+  const accepted = new Set(['--directory', '--version', '--site'])
   for (let index = 0; index < argv.length; index += 2) {
     const flag = argv[index]
     if (!accepted.has(flag) || argv[index + 1] === undefined || options[flag.slice(2)] !== undefined) {
-      throw new Error('用法：sync-manager-release-cos.cjs --directory <发布目录> --version <版本号>')
+      throw new Error('用法：sync-manager-release-cos.cjs --directory <发布目录> --version <版本号> [--site xm|api]')
     }
     options[flag.slice(2)] = argv[index + 1]
   }
   if (!options.directory || !options.version) throw new Error('星芒 COS 同步必须指定发布目录和版本号')
+  if (options.site !== undefined) managerSite(options.site)
   return options
 }
 
 async function main(argv) {
   const result = await syncManagerRelease({ ...parseArguments(argv), onDiagnostic: function (event) { console.log(`[manager-sync] ${JSON.stringify(event)}`) } })
-  console.log(`星芒 ${result.version} 已同步 COS，共 ${result.files.length} 个文件；现有客户端更新源保持不变`)
+  const { label } = managerSite(parseArguments(argv).site)
+  console.log(`星芒 ${result.version}（${label}那套）已同步 COS，共 ${result.files.length} 个文件；现有客户端更新源保持不变`)
 }
 
 if (require.main === module) {
@@ -386,6 +419,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  API_LATEST_KEY,
   LATEST_KEY,
   MAX_HISTORY_VERSIONS,
   buildAllowedArtifacts,

@@ -527,6 +527,7 @@ export function SessionsPage({
             )
           }
         >
+          <div className="xm-table-wrap">
           <table className="v2-sessions-table">
             <thead>
               <tr>
@@ -598,6 +599,7 @@ export function SessionsPage({
               })}
             </tbody>
           </table>
+          </div>
         </ListState>
       </Card>
       <Pagination

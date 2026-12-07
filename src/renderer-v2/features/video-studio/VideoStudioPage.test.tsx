@@ -99,7 +99,7 @@ describe('VideoStudioPage', () => {
     expect(markup).toContain('data-testid="video-shot-0"')
     expect(markup).toContain('data-testid="video-shot-1"')
     expect(markup).toContain(`src="xingmang-asset://thumb/v2/video/${'a'.repeat(43)}"`)
-    expect(markup).toContain('aria-label="用播放器打开第 1 段"')
+    expect(markup).toContain('aria-label="预览第 1 段"')
     expect(markup).toContain('生成剩下的 1 段')
     expect(markup).toContain('仍有 1 个镜头未生成片段。')
     expect(markup).toMatch(/<button[^>]*disabled=""[^>]*data-testid="video-compose"|<button[^>]*data-testid="video-compose"[^>]*disabled=""/)
@@ -128,8 +128,7 @@ describe('VideoStudioPage', () => {
     // 第二镜还没生成：选的图就在左边那格。
     expect(markup).toMatch(/data-testid="video-shot-image-thumb-1"[^]*?src="xingmang-asset:\/\/image\/p{43}"/)
     expect(markup).not.toContain('data-testid="video-shot-image-preview-1"')
-    expect(markup).toMatch(/data-testid="video-shot-image-change-1"[^>]*>[^]*?更换图片/)
-    expect(markup).toMatch(/data-testid="video-shot-image-remove-1"[^>]*>[^]*?不使用此图/)
+    expect(markup).toMatch(/data-testid="video-shot-image-menu-1"[^>]*>[^]*?首帧图/)
     expect(markup).toMatch(/title="生成时以此图作为首帧，适合商品图、人物照片"[^>]*data-testid="video-shot-image-2"[^>]*>[^]*?用一张图开头/)
     expect(markup).not.toContain('data-testid="video-shot-image-0"')
   })
@@ -137,18 +136,16 @@ describe('VideoStudioPage', () => {
   it('offers a picture or a ready-made clip from the library on each shot only when the page was given the library', () => {
     const project = plannedProject()
     const plain = render('ready', project)
-    expect(plain).not.toContain('从作品库选图')
-    expect(plain).not.toContain('使用已有片段')
+    expect(plain).toContain('data-testid="video-shot-image-0"')
+    expect(plain).not.toMatch(/(aria-haspopup="menu"[^>]*data-testid="video-shot-image-|data-testid="video-shot-image-[^>]*aria-haspopup="menu")/)
     const markup = render('ready', project, '', libraryPicker)
     for (const index of [0, 1]) {
-      expect(markup).toMatch(new RegExp(`title="从作品库选择一张图片作为开头图"[^>]*data-testid="video-shot-library-image-${index}"[^>]*>[^]*?从作品库选图`))
-      expect(markup).toMatch(new RegExp(`title="使用作品库中已有的视频片段，无需生成"[^>]*data-testid="video-shot-library-clip-${index}"[^>]*>[^]*?使用已有片段`))
+      expect(markup).toMatch(new RegExp(`(<button[^>]*aria-haspopup="menu"[^>]*data-testid="video-shot-image-${index}"|<button[^>]*data-testid="video-shot-image-${index}"[^>]*aria-haspopup="menu")`))
     }
-    // 已经选了开头图的镜头上也有这两个。
+    // 已经选了开头图的镜头上通过「首帧图」菜单打开。
     const image = videoStudioShotImage('p'.repeat(43))!
     const withImage = render('ready', { ...project, shots: [project.shots[0], { ...project.shots[1], image }] }, '', libraryPicker)
-    expect(withImage).toContain('data-testid="video-shot-library-image-1"')
-    expect(withImage).toContain('data-testid="video-shot-library-clip-1"')
+    expect(withImage).toMatch(/(<button[^>]*aria-haspopup="menu"[^>]*data-testid="video-shot-image-menu-1"|<button[^>]*data-testid="video-shot-image-menu-1"[^>]*aria-haspopup="menu")/)
   })
 
   it('marks a shot that uses a ready-made clip and offers to change or drop the clip in place of generating', () => {

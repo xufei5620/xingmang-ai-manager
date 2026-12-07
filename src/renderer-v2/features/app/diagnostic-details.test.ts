@@ -44,6 +44,13 @@ describe('diagnostic detail rows', () => {
     ])
   })
 
+  // 画图工具在这家工具里登记上没有（A4）：给客服看的，只进导出报告，检查页不多一行字。
+  it('keeps the image tool registration off the screen', () => {
+    expect(diagnosticDetailRows({ exists: true, imageTool: '未登记：该文件已被设为只读' })).toEqual([
+      { key: 'exists', label: '配置文件存在', value: '是' },
+    ])
+  })
+
   it('shows a readable reason but drops unknown answers', () => {
     expect(diagnosticDetailRows({ reason: '单项检查超过 8000ms', canElevate: null })).toEqual([
       { key: 'reason', label: '原因', value: '单项检查超过 8000ms' },

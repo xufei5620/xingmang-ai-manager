@@ -37,9 +37,28 @@ import { isNewerVersion } from './versions'
 //   低于 0.147.0、桌面端早于已知读得懂的那一批，就不写，已经写了的收回；看不出版本时原样不动。
 // - 默认型号要在名单里：不在的话它丢了官方资料、菜单里也没有它，宁可不写。
 // - 只在启动时读名单：桌面端开着时写进去，要关掉重开才看得到。
+//
+// 中转上了 DeepSeek（2026-12-01 yoyo 定：Codex 既能走星芒用 DeepSeek，也能用客户自己的 DeepSeek
+// 密钥），客户在首页「换用别家模型」选上它，Codex 的名单里没有这个型号：报「Model metadata ...
+// not found」，退回通用资料，连 apply_patch 改文件工具都不发（0.172.0 连本机假接口实测），默认
+// 型号不在名单里我们也就不写名单。DeepSeek 自己给 Codex 发了一份型号资料（它文档里的 models.json，
+// 一键脚本 1.5.0 写的同一份），原样随包带上（bundled-catalog/deepseek-codex-models），跟官方名单
+// 拼在一起按账号挑，同样按 sha256 钉住、一个字不改。
 
 /** 写在 CODEX_HOME 里、config.toml 旁边。配置里用相对名字，Codex 按 config.toml 所在目录解析。 */
 export const codexModelCatalogFileName = 'xingmang-models.json'
+
+/**
+ * 用客户自己的 DeepSeek 密钥（DeepSeek 开放平台来源）时写的那份，只有 DeepSeek 的两个型号。跟当前账号那份分开放：
+ * 存着的当前账号配置指着 xingmang-models.json，切回去时看不出这台电脑上的 Codex 是哪一版、名单这次原样不动的话，
+ * 同一个文件要是被换成了 DeepSeek 的，当前账号的菜单里就只剩 DeepSeek。
+ */
+export const codexDeepSeekModelCatalogFileName = 'xingmang-deepseek-models.json'
+
+/** 只认本软件写的 DeepSeek 那一行，同 isManagedCodexModelCatalogSetting。 */
+export function isManagedCodexDeepSeekModelCatalogSetting(value: unknown): boolean {
+  return value === codexDeepSeekModelCatalogFileName
+}
 
 /** 随包那份官方名单从哪来。换版本时整份照拷、三项一起改，测试按 sha256 钉住。 */
 export const bundledCodexModelCatalogSource = Object.freeze({
@@ -50,6 +69,26 @@ export const bundledCodexModelCatalogSource = Object.freeze({
 })
 
 export const BUNDLED_CODEX_MODEL_CATALOG_RELATIVE_PATH = ['bundled-catalog', 'codex-models', 'models.json'] as const
+
+/**
+ * DeepSeek 给 Codex 的型号资料从哪来：它「接入 Codex」文档页里那份 models.json（deepseek-flash、
+ * deepseek-v4-pro 两项），整段原样拷下来。换新时三项一起改，测试按 sha256 钉住。
+ */
+export const bundledDeepSeekCodexModelCatalogSource = Object.freeze({
+  publisher: 'DeepSeek',
+  url: 'https://api-docs.deepseek.com/quick_start/agent_integrations/codex',
+  retrieved: '2026-12-01',
+  sha256: 'c107eb8bdd9443f4cf1383656d72795becbe83b112463ea74cb912ec9c7c614b',
+})
+
+export const BUNDLED_DEEPSEEK_CODEX_MODEL_CATALOG_RELATIVE_PATH = ['bundled-catalog', 'deepseek-codex-models', 'models.json'] as const
+
+// DeepSeek 文档「型号与价格」注 1（2026-12-01）：旧名字 deepseek-v4-flash、deepseek-v4-flash-vision-exp
+// 照样收，由 deepseek-flash 背后同一个型号回答。中转要是按旧名字上架，照样给它 deepseek-flash 那份资料。
+const codexModelAliases: ReadonlyMap<string, string> = new Map([
+  ['deepseek-v4-flash', 'deepseek-flash'],
+  ['deepseek-v4-flash-vision-exp', 'deepseek-flash'],
+])
 
 /** 不带 base_instructions 的型号资料从这一版起才读得懂（openai_models.rs @ rust-v0.147.0）。 */
 export const codexModelCatalogMinimumCliVersion = '0.147.0'
@@ -193,27 +232,59 @@ export function resolveBundledCodexModelCatalogPath(appPath: string): string {
   return path.join(path.resolve(appPath), ...BUNDLED_CODEX_MODEL_CATALOG_RELATIVE_PATH)
 }
 
+export function resolveBundledDeepSeekCodexModelCatalogPath(appPath: string): string {
+  return path.join(path.resolve(appPath), ...BUNDLED_DEEPSEEK_CODEX_MODEL_CATALOG_RELATIVE_PATH)
+}
+
 /**
  * 随包那份在 app.asar 里（打包版）或仓库根目录下（开发版），是随程序签发的自家资产，
  * 不在用户可写区：走普通读取加大小上限（asar 虚拟文件过不了 safe-local-data 那套检查），
  * 再按 sha256 对一遍，对不上（构建残留、被替换）宁可不用。
  */
-export function readBundledCodexModelCatalog(filePath: string): ParsedCodexModelCatalog {
+export function readBundledCodexModelCatalog(
+  filePath: string,
+  expectedSha256: string = bundledCodexModelCatalogSource.sha256,
+): ParsedCodexModelCatalog {
   const stat = fs.statSync(filePath)
   if (!stat.isFile() || stat.size > MAX_BUNDLED_CATALOG_BYTES) throw new Error('随包的 Codex 模型资料大小异常')
   const bytes = fs.readFileSync(filePath)
   const digest = createHash('sha256').update(bytes).digest('hex')
-  if (digest !== bundledCodexModelCatalogSource.sha256) throw new Error('随包的 Codex 模型资料与发布时不一致')
+  if (digest !== expectedSha256) throw new Error('随包的 Codex 模型资料与发布时不一致')
   return parseCodexModelCatalog(bytes.toString('utf8'))
+}
+
+/**
+ * 把别家给 Codex 的型号资料（DeepSeek 那份）接在官方名单后面，合成一份再按账号挑。跟官方同名的
+ * 不收，官方那项说了算；两边各自剔掉的型号原因都留给日志。
+ */
+export function appendCodexModelCatalog(
+  official: ParsedCodexModelCatalog,
+  vendor: ParsedCodexModelCatalog,
+): ParsedCodexModelCatalog {
+  const slugs = new Set(official.models.map((entry) => entry.slug))
+  const models = [...official.models]
+  const rejected = [...official.rejected, ...vendor.rejected]
+  for (const entry of vendor.models) {
+    if (slugs.has(entry.slug)) {
+      rejected.push({ slug: typeof entry.slug === 'string' ? entry.slug : null, reason: '重复的 slug' })
+      continue
+    }
+    slugs.add(entry.slug)
+    models.push(entry)
+  }
+  return { models, rejected }
 }
 
 // 一次最多借这么多个。每一项带着整段提示词（几十 KB），中转回的型号列表是外部输入，
 // 列一长串假的新型号不能把名单文件撑大；正常时候一次上新也就一两个。
 const MAX_BORROWED_CODEX_MODELS = 6
 
-/** gpt-6.3-sol → GPT-6.3-Sol，跟官方名单的写法一样。 */
+// 名字里这几段有自家写法，照官方名单与 DeepSeek 那份的显示名写。
+const displayNameParts: ReadonlyMap<string, string> = new Map([['gpt', 'GPT'], ['deepseek', 'DeepSeek']])
+
+/** gpt-6.3-sol → GPT-6.3-Sol、deepseek-v4-flash → DeepSeek-V4-Flash，跟官方名单的写法一样。 */
 export function codexModelDisplayName(slug: string): string {
-  return slug.split('-').map((part) => part.toLowerCase() === 'gpt' ? 'GPT' : part.charAt(0).toUpperCase() + part.slice(1)).join('-')
+  return slug.split('-').map((part) => displayNameParts.get(part.toLowerCase()) ?? part.charAt(0).toUpperCase() + part.slice(1)).join('-')
 }
 
 /**
@@ -232,7 +303,7 @@ function borrowableCodexModel(model: string, officialSlugs: ReadonlySet<string>)
 
 /**
  * 按当前账号能用的型号挑出要写的那几项，顺序照官方名单；随包名单里没有、又比同系列都新的
- * GPT 型号借同系列最新那一项的资料，排在那一项前面。账号的型号一个都对不上（分组配错、
+ * GPT 型号借同系列最新那一项的资料，排在那一项前面；DeepSeek 的旧名字借它现在那个名字的资料。账号的型号一个都对不上（分组配错、
  * 接口没回东西、全是非 OpenAI 型号）时返回 null：Codex 不认空名单，宁可不写。挑出来的全是
  * 菜单里不显示的（自动审查这类）也返回 null：写进去菜单就空了，还不如 Codex 自带的那份。
  */
@@ -250,8 +321,9 @@ export function buildCodexRelayModelCatalog(
   const borrowed: Array<{ slug: string; from: string }> = []
   for (const model of offered) {
     if (borrowed.length >= MAX_BORROWED_CODEX_MODELS) break
-    if (!borrowableCodexModel(model, officialSlugs)) continue
-    const from = resolveOlderSiblingModel(baseSlugs, model)
+    const alias = officialSlugs.has(model) ? undefined : codexModelAliases.get(model)
+    if (alias === undefined && !borrowableCodexModel(model, officialSlugs)) continue
+    const from = alias ?? resolveOlderSiblingModel(baseSlugs, model)
     const base = from === null ? undefined : bases.find((entry) => entry.slug === from)
     if (!from || !base) continue
     const entry = borrowCodexModelEntry(base, model)

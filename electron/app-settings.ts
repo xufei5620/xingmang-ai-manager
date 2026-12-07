@@ -164,6 +164,12 @@ export interface AppSettings {
    */
   claudeCommandConfirmationAnswered?: boolean
   /**
+   * 客户在首页 Antigravity 卡上选了「Google 账号」（切回官方账号）：星芒不再替 Antigravity 写中转设置，打开时不签密钥，
+   * 换账号、换线路也不跟。和 officialProviders 同理要落盘：没有星芒的设置分不清是「客户选了官方」还是「还没写过」。
+   * 只落 true，改用当前账号时整个去掉。只经 antigravity:switch-source 改，settings:save 不收这一项。
+   */
+  antigravityOfficial?: boolean
+  /**
    * 崩溃与未捕获异常自动上报。缺省 = 开启——和 alwaysInstallLatestCli 一样,
    * 这是有意的默认行为选择而不是「缺省 = 旧行为」的漏写:一个没人报的崩溃
    * 等于没修。只有显式关闭才落盘,所以文件里出现这个字段就代表用户亲手关过。
@@ -290,6 +296,8 @@ export interface AppSettingsUpdate {
   standingInstructions?: string
   /** true is sticky and false is ignored, like trayHintShown. */
   claudeCommandConfirmationAnswered?: boolean
+  /** false removes it; absent keeps what is on disk. */
+  antigravityOfficial?: boolean
   crashReporting?: boolean
   /** true is sticky and false is ignored, like trayHintShown. */
   crashReportingNoticeShown?: boolean
@@ -571,6 +579,7 @@ function parseSettingsValue(value: unknown): AppSettings {
     ...(optionalBoolean(value.claudeHidesCommitAttribution, false) ? { claudeHidesCommitAttribution: true as const } : {}),
     ...(standingInstructions ? { standingInstructions } : {}),
     ...(value.claudeCommandConfirmationAnswered === true ? { claudeCommandConfirmationAnswered: true as const } : {}),
+    ...(value.antigravityOfficial === true ? { antigravityOfficial: true as const } : {}),
     // Only the explicit opt-out survives a round trip; anything else (absent,
     // true, a hand-edited string) reads back as "reporting on".
     ...(value.crashReporting === false ? { crashReporting: false as const } : {}),
@@ -820,6 +829,7 @@ export function mergeAppSettings(base: AppSettings, update: AppSettingsUpdate): 
     ...(claudeHidesCommitAttribution === true ? { claudeHidesCommitAttribution: true as const } : {}),
     ...(standingInstructions ? { standingInstructions } : {}),
     ...(update.claudeCommandConfirmationAnswered === true || base.claudeCommandConfirmationAnswered === true ? { claudeCommandConfirmationAnswered: true as const } : {}),
+    ...((update.antigravityOfficial ?? base.antigravityOfficial) === true ? { antigravityOfficial: true as const } : {}),
     ...(crashReporting === false ? { crashReporting: false as const } : {}),
     ...(update.crashReportingNoticeShown === true || base.crashReportingNoticeShown === true ? { crashReportingNoticeShown: true as const } : {}),
     ...(update.usageStatsNoticeShown === true || base.usageStatsNoticeShown === true ? { usageStatsNoticeShown: true as const } : {}),

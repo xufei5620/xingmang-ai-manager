@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { claudeDesktopRepairedNotice, codexPayloadNotice, toolTemplateFilledNotice, crashReportingNotice, displayCompatNotice, displayRelaunchNotice, settingsSaveNotice, startupCheckFailure, startupCheckLogContext, releaseNoteHeadline, startupDiagnosticsIssues, startupNoticesShown, toolRouteRestartNotice, unexpectedExitNotice, updatedNotice, usageStatsNotice, vaultRecoveredNotice, withStartupNotice, withoutStartupNotice } from './startup-notice'
+import { closedProxyNotice, claudeDesktopRepairedNotice, codexPayloadNotice, toolTemplateFilledNotice, crashReportingNotice, displayCompatNotice, displayRelaunchNotice, settingsSaveNotice, startupCheckFailure, startupCheckLogContext, releaseNoteHeadline, startupDiagnosticsIssues, startupNoticesShown, toolRouteRestartNotice, unexpectedExitNotice, updatedNotice, usageStatsNotice, vaultRecoveredNotice, withStartupNotice, withoutStartupNotice } from './startup-notice'
 
 describe('startup check notices', () => {
   it('keeps the backend sentence as the body so support still sees the original wording', () => {
@@ -38,6 +38,34 @@ describe('startup check notices', () => {
     const notice = startupDiagnosticsIssues({ warn: 4, fail: 1, error: 0 })
     expect(notice?.title).toBe('环境检查发现 1 项需要处理')
     expect(notice?.body).toBe('不影响使用，建议前往「检查」页查看。另有 4 项建议关注。')
+  })
+
+  // 12-04：检查页把失效的代理（需留意）列在「需要处理」里、页头写「1 项需要处理」，开机却一声不吭。
+  it('counts what the check page lists under needs handling, a warning such as a closed proxy included', () => {
+    const notice = startupDiagnosticsIssues({ warn: 1, fail: 0, error: 0, problem: 1 })
+    expect(notice?.title).toBe('环境检查发现 1 项需要处理')
+    expect(notice?.body).toBe('不影响使用，建议前往「检查」页查看。')
+  })
+
+  it('mentions only the optional findings lightly once the check page count is known', () => {
+    // 1 项待处理 + 1 项要处理的「需留意」，另 4 项是没装的工具。
+    const notice = startupDiagnosticsIssues({ warn: 5, fail: 1, error: 0, problem: 2 })
+    expect(notice?.title).toBe('环境检查发现 2 项需要处理')
+    expect(notice?.body).toBe('不影响使用，建议前往「检查」页查看。另有 4 项建议关注。')
+    expect(startupDiagnosticsIssues({ warn: 5, fail: 0, error: 0, problem: 0 })).toBeNull()
+  })
+
+  it('tells about a proxy setting that points at a closed local proxy, in the words yoyo approved', () => {
+    const notice = closedProxyNotice(7890)
+    expect(notice).toEqual({
+      id: 'closed-proxy',
+      failure: false,
+      tone: 'warn',
+      title: '电脑中的代理设置已失效',
+      body: '电脑中设置了一个代理（本机 7890 端口），但该代理当前未运行。Codex 桌面端等桌面软件将无法连接，建议清除这条旧设置。',
+      action: { label: '立即查看', page: 'health', section: 'PROXY_ENVIRONMENT' },
+      waitsForOnboarding: true,
+    })
   })
 
   it('explains a rebuilt account store as a fact with a way back in, not as a failed check', () => {

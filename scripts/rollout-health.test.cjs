@@ -381,6 +381,59 @@ test('the health workflow only reads, at noon Beijing time or on demand, with th
   const release = job.steps.find((step) => step.id === 'release')
   assert.equal(release.env.GH_TOKEN, '${{ github.token }}')
   assert.equal(release.if, "${{ steps.live.outputs.version != '' }}")
+  // 0.2.27 起两个站各一份状态文件：按站各体检一次，一个站红了另一个照跑。
+  assert.deepEqual(job.strategy, { 'fail-fast': false, matrix: { site: ['xm', 'api'] } })
+  const feed = job.steps.find((step) => step.id === 'feed')
+  assert.equal(feed.env.SITE, '${{ matrix.site }}')
+  assert.match(feed.run, /resolveUpdateUrlForVersion\(require\('\.\/package\.json'\)\.version, process\.env\.SITE\)/)
+  assert.equal(check.env.SITE, '${{ matrix.site }}')
+  assert.match(check.run, /--site "\$SITE"/)
+})
+
+test('each site leg reads its own update directory', { skip: process.platform === 'win32' && '这个作业只在 ubuntu-latest 上跑' }, () => {
+  const workflow = YAML.parse(fs.readFileSync(path.join(root, '.github', 'workflows', 'rollout-health.yml'), 'utf8'))
+  const step = Object.values(workflow.jobs)[0].steps.find((entry) => entry.id === 'feed')
+  function base(site) {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-rollout-site-'))
+    try {
+      const output = path.join(workspace, 'github-output')
+      const result = spawnSync('/bin/bash', ['-c', step.run], {
+        cwd: root,
+        encoding: 'utf8',
+        env: { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin`, GITHUB_OUTPUT: output, SITE: site },
+      })
+      assert.equal(result.status, 0, result.stderr)
+      return fs.readFileSync(output, 'utf8')
+    } finally {
+      fs.rmSync(workspace, { recursive: true, force: true })
+    }
+  }
+  assert.match(base('xm'), /^base=https:\/\/[^\n]+\/xingmang-manager\n$/)
+  assert.match(base('api'), /^base=https:\/\/[^\n]+\/xingmang-manager-api\n$/)
+})
+
+test('a report for one site says which set it is about and that check-ins are pooled', async () => {
+  const stop = assess([...machines(37, { hangs: 'e~1' }), ...machines(100, {}), ...machines(100, { app: '0.2.23' })])
+  const report = renderRolloutHealth(stop, new Date('2026-11-04T04:17:00.000Z'), 'api')
+  assert.match(report.split('\n')[0], /^\*\*放量体检（历史站那套包，北京时间 11-04 12:17）：建议停住。\*\* 建议停住 0\.2\.24：/)
+  assert.match(report, /^现在历史站线上：0\.2\.24 先推给 20% 的电脑。$/m)
+  assert.match(report, /「改哪套包」选只改历史站那套/)
+  assert.match(report, /每天打卡不分两套包/)
+  // 不给站时跟加站以前一字不差。
+  const plain = renderRolloutHealth(stop, new Date('2026-11-04T04:17:00.000Z'))
+  assert.doesNotMatch(plain, /那套包|改哪套包|不分两套包/)
+  assert.match(renderRolloutHealth({ verdict: 'none', headline: '现在没有在分批放量。' }, hoursLater(2), 'xm'), /^\*\*放量体检（星芒站那套包，北京时间 .+）：现在没有在分批放量。\*\*\n$/)
+  // 再等等不用动，不提醒选哪套。
+  const wait = renderRolloutHealth(assessRolloutHealth({ rollout, releasedAt: released, records: [], now: hoursLater(2) }), hoursLater(2), 'xm')
+  assert.doesNotMatch(wait, /改哪套包/)
+
+  const pathless = await runRolloutHealth({ status: { rollout }, publishedDates: new Map([['0.2.24', released]]), releasedAt: released, now: hoursLater(30), collectUsage: async () => ({ usage: null }), site: 'api' })
+  assert.match(pathless.report, /^\*\*放量体检（历史站那套包）：看不出。\*\*/)
+  await assert.rejects(runRolloutHealth({ status: {}, publishedDates: new Map(), releasedAt: released, now: hoursLater(30), collectUsage: async () => ({ usage: null }), site: 'API' }), /不认识的站：API/)
+
+  const typo = spawnSync(process.execPath, [path.join(__dirname, 'rollout-health.cjs'), 'check', '--status', path.join(root, 'missing.json'), '--published-dates', '', '--released-at', '', '--site', 'both'], { encoding: 'utf8' })
+  assert.equal(typo.status, 1)
+  assert.match(typo.stderr, /::error::不认识的站：both/)
 })
 
 test('the feed step hands over which version each live manifest is on', { skip: process.platform === 'win32' && '这个作业只在 ubuntu-latest 上跑' }, () => {

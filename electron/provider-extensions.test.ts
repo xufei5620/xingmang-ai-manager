@@ -14,6 +14,7 @@ import {
   claudeOfficialMarketplaceAddArgv,
   createProviderSourceUpdateInspector,
   detectMcpPackageSource,
+  isClaudeBuiltinPluginId,
   isNetworkBoundExtensionMutation,
   normalizeGitHubRemoteUrl,
   packageCommandExecutionMode,
@@ -3146,5 +3147,80 @@ describe('Claude Code plugin catalog', () => {
     ])
     expect(() => parseClaudeMarketplaceManifest('market', '[]')).toThrow('插件清单格式无法识别')
     expect(() => parseClaudeMarketplaceManifest('market', '{')).toThrow('插件清单格式无法识别')
+  })
+
+  // `claude plugin list --json` from 2.1.333 with no plugin installed and no marketplace added (2026-12-01, sandbox,
+  // base URL on a local stub). 2.1.332 prints the same three; 2.1.331 and earlier print [].
+  const builtinPlugins = [
+    { id: 'cc-plugin-agents-md@builtin', version: 'unknown', scope: 'user', enabled: true, hasUserConfig: true },
+    { id: 'cc-plugin-plugin-authoring@builtin', version: 'unknown', scope: 'user', enabled: true },
+    { id: 'cc-plugin-privacy@builtin', version: 'unknown', scope: 'user', enabled: false, hasUserConfig: true },
+  ]
+
+  it('does not list the plugins Claude Code ships with as plugins the customer installed', async () => {
+    const home = temporaryDirectory()
+    const official = path.join(home, '.claude', 'plugins', 'marketplaces', 'claude-plugins-official')
+    write(path.join(official, '.claude-plugin', 'marketplace.json'), manifest('claude-plugins-official', [
+      { name: 'commit-commands', source: './plugins/commit-commands' },
+      { name: 'frontend-design', source: './plugins/frontend-design' },
+    ]))
+    const { invoke } = claudeInvoke(
+      [...builtinPlugins, { id: 'commit-commands@claude-plugins-official', version: '1.0.1', scope: 'user', enabled: true }],
+      [{ name: 'claude-plugins-official', source: 'github', repo: 'anthropics/claude-plugins-official', installLocation: official }],
+    )
+    const service = new ProviderExtensionService({ homeDirectory: home, invoke })
+
+    const snapshot = await service.list('claude')
+
+    expect(snapshot.warnings).toEqual([])
+    expect(snapshot.items.filter((item) => item.kind === 'plugin').map((item) => [item.id, item.installed])).toEqual([
+      ['commit-commands@claude-plugins-official', true],
+      ['frontend-design@claude-plugins-official', false],
+    ])
+  })
+
+  it('lists nothing installed when Claude Code only reports its own plugins', async () => {
+    const { invoke } = claudeInvoke(builtinPlugins, [])
+    const service = new ProviderExtensionService({ homeDirectory: temporaryDirectory(), invoke })
+
+    const snapshot = await service.list('claude')
+
+    expect(snapshot.capabilities.plugin).toEqual({ list: true, reason: null })
+    expect(snapshot.items.filter((item) => item.kind === 'plugin')).toEqual([])
+  })
+
+  it('drops built-in Claude Code plugins from either half of a full list, and only for Claude Code', () => {
+    const list = JSON.stringify({
+      installed: [...builtinPlugins, { id: 'mine@market', scope: 'user', enabled: true }],
+      available: [{ pluginId: 'cc-plugin-tips@builtin', name: 'cc-plugin-tips', marketplaceName: 'builtin' }],
+    })
+    expect(parseProviderPluginList('claude', list).map((item) => item.id)).toEqual(['mine@market'])
+    // A name@marketplace entry without an explicit id is keyed the same way.
+    expect(parseProviderPluginList('claude', JSON.stringify([
+      { status: 'installed', name: 'cc-plugin-easel', marketplace: 'builtin' },
+    ]))).toEqual([])
+    // Other CLIs never reserved that marketplace name, so their entries stay.
+    expect(parseProviderPluginList('grok', list).map((item) => item.id)).toContain('cc-plugin-privacy@builtin')
+    expect(isClaudeBuiltinPluginId('claude', 'cc-plugin-privacy@builtin')).toBe(true)
+    expect(isClaudeBuiltinPluginId('claude', 'builtin-tools@market')).toBe(false)
+    expect(isClaudeBuiltinPluginId('claude', null)).toBe(false)
+    expect(isClaudeBuiltinPluginId('codex', 'cc-plugin-privacy@builtin')).toBe(false)
+  })
+
+  it('never hands a built-in Claude Code plugin to the CLI to remove, toggle or install', async () => {
+    // 2.1.333 answers `plugin uninstall cc-plugin-privacy@builtin` with "not found in installed plugins" (exit 1),
+    // while `plugin disable` / `enable` succeed and write enabledPlugins in ~/.claude/settings.json.
+    const invoke: ProviderCliInvoker = vi.fn(async () => '[]')
+    const service = new ProviderExtensionService({ homeDirectory: temporaryDirectory(), invoke })
+
+    for (const action of ['uninstall', 'disable', 'enable', 'update'] as const) {
+      await expect(service.mutate({ provider: 'claude', kind: 'plugin', action, id: 'cc-plugin-privacy@builtin', scope: 'user' }))
+        .rejects.toThrow('当前 Provider 不支持该原生操作')
+    }
+    await expect(service.mutate({ provider: 'claude', kind: 'plugin', action: 'install', source: 'cc-plugin-privacy@builtin' }))
+      .rejects.toThrow('当前 Provider 不支持该原生操作')
+    await expect(service.mutate({ provider: 'claude', kind: 'plugin', action: 'install', id: 'cc-plugin-privacy@builtin' }))
+      .rejects.toThrow('当前 Provider 不支持该原生操作')
+    expect(invoke).not.toHaveBeenCalled()
   })
 })

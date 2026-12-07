@@ -3,7 +3,12 @@ import { claudeDesktopPowerShellModules, buildClaudeDesktopManifestInspectionScr
 import { claudeDesktopPolicyReadScript } from './claude-desktop-policy'
 import { buildWindowsCliProcessProbeScript, windowsCliProcessProbeModules } from './cli-process-probe'
 import { codexDesktopActivationModules, codexDesktopActivationScript } from './codex-desktop-cdp'
-import { buildClearProviderOverridesScript, clearProviderOverridesConstrainedModules } from './diagnostic-fixes'
+import {
+  buildClearProviderOverridesScript,
+  buildFindProviderOverridesScript,
+  clearProviderOverridesConstrainedModules,
+  findProviderOverridesConstrainedModules,
+} from './diagnostic-fixes'
 import { buildDiagnosticsCodexDesktopProbeScript, diagnosticsCodexDesktopProbeModules } from './diagnostics'
 import { windowsExternalClientInventoryModules, windowsExternalClientInventoryModulesFor, windowsExternalClientInventoryScript } from './external-client-runtime'
 import {
@@ -92,6 +97,7 @@ const scripts: Array<[string, string, readonly string[], PowerShellImportForm]> 
   ['proxy settings reader under ConstrainedLanguage', splitConstrainedLanguageBranch(buildReadProxyScopesScript()).branch, proxyScopesConstrainedModules, 'by-name'],
   ['user proxy clean-up under ConstrainedLanguage', splitConstrainedLanguageBranch(buildClearUserProxyScript()).branch, clearUserProxyConstrainedModules, 'by-name'],
   ['provider override clean-up under ConstrainedLanguage', splitConstrainedLanguageBranch(buildClearProviderOverridesScript()).branch, clearProviderOverridesConstrainedModules, 'by-name'],
+  ['provider override reader under ConstrainedLanguage', splitConstrainedLanguageBranch(buildFindProviderOverridesScript()).branch, findProviderOverridesConstrainedModules, 'by-name'],
   ['user PATH update under ConstrainedLanguage', splitConstrainedLanguageBranch(buildEnsureUserPathScript()).branch, userPathConstrainedModules, 'by-name'],
   ['user PATH removal under ConstrainedLanguage', splitConstrainedLanguageBranch(buildRemoveUserPathScript()).branch, userPathConstrainedModules, 'by-name'],
   ['system proxy switch', windowsSystemProxyScript, windowsSystemProxyModules, 'by-name'],
@@ -166,6 +172,7 @@ describe('PowerShell scripts under the trusted environment import their modules'
   it.each([
     ['user proxy clean-up', splitConstrainedLanguageBranch(buildClearUserProxyScript()).fullLanguage],
     ['provider override clean-up', splitConstrainedLanguageBranch(buildClearProviderOverridesScript()).fullLanguage],
+    ['provider override reader', splitConstrainedLanguageBranch(buildFindProviderOverridesScript()).fullLanguage],
     ['user PATH update', splitConstrainedLanguageBranch(buildEnsureUserPathScript()).fullLanguage],
     ['user PATH removal', splitConstrainedLanguageBranch(buildRemoveUserPathScript()).fullLanguage],
   ])('keeps the %s free of cmdlets that would be autoloaded', (_name, script) => {

@@ -18,6 +18,14 @@ describe('renderer-v2 Antigravity cards', () => {
     ])
   })
 
+  it('marks both cards as on the official account together, since they read one set of settings', () => {
+    expect(presentAntigravity(status).map((card) => card.official)).toEqual([false, false])
+    expect(presentAntigravity({ ...status, configured: false, official: true }).map((card) => [card.id, card.official, card.configured])).toEqual([
+      ['antigravityCli', true, false],
+      ['antigravity', true, false],
+    ])
+  })
+
   it('keys each job by its card so progress lands on the card that was clicked', () => {
     expect(antigravityJobKey('cli')).toBe('antigravityCli')
     expect(antigravityJobKey('desktop')).toBe('antigravity')
@@ -32,15 +40,41 @@ describe('renderer-v2 Antigravity cards', () => {
     expect(antigravityProgressLabel({ phase: 'configuring' })).toBe('正在写入当前账号的连接设置…')
   })
 
+  it('says it is queued behind another install, then goes back to the first-step wording once its turn comes', () => {
+    expect(antigravityProgressLabel({ phase: 'queued' })).toBe('排队中，前一项安装完成后自动开始')
+    expect(antigravityProgressLabel({ phase: 'preparing' })).toBe('正在确认安装版本…')
+  })
+
   it('says the program is installed even when the settings could not be written, and why', () => {
     expect(antigravityInstallNotice('cli', {})).toEqual({ text: 'Antigravity 命令行已安装，并已关联当前账号', tone: 'ok' })
     expect(antigravityInstallNotice('desktop', { configureError: '服务暂时不可用，请稍后重试' }))
       .toEqual({ text: 'Antigravity 已安装。服务暂时不可用，请稍后重试', tone: 'warn' })
   })
 
+  it('never puts a raw command line or an English failure on screen, and keeps a Chinese reason without the user name or a key', () => {
+    // 12-04 yoyo 真机：PowerShell 被时限掐断，提示里贴了整条命令。
+    const command = 'Command failed: C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoLogo -NoProfile -NonInteractive -Command $ErrorActionPreference = "Stop" if (-not (Test-Path -LiteralPath \'HKCU:\\Environment\'))'
+    const unwritten = { text: 'Antigravity 已安装，但当前账号的连接设置未能写入。点击「打开」时将重新写入；如仍失败，请在「反馈与客服」页将报告发送给客服。', tone: 'warn' }
+    expect(antigravityInstallNotice('desktop', { configureError: command })).toEqual(unwritten)
+    expect(antigravityInstallNotice('desktop', { configureError: "EACCES: permission denied, open '/Users/yoyo/.xingmang/antigravity.env'" })).toEqual(unwritten)
+    expect(antigravityInstallNotice('cli', { configureError: command }).text).toBe(unwritten.text.replace('Antigravity 已安装', 'Antigravity 命令行已安装'))
+    const chinese = antigravityInstallNotice('desktop', { configureError: '无法写入 C:\\Users\\张 三\\.xingmang\\设置，密钥 sk-0123456789abcdefABCDEF 未保存' })
+    expect(chinese.tone).toBe('warn')
+    expect(chinese.text.startsWith('Antigravity 已安装。无法写入 本机路径')).toBe(true)
+    expect(chinese.text).not.toMatch(/张|sk-0123456789abcdefABCDEF/)
+  })
+
+  it('tells someone on their own Google account to sign in after opening instead of claiming the current account', () => {
+    const official = { ...status, configured: false, official: true as const }
+    expect(antigravityInstallNotice('desktop', { status: official })).toEqual({ text: 'Antigravity 已安装，打开后请使用您自己的 Google 账号登录', tone: 'ok' })
+    expect(antigravityInstallNotice('cli', { status: official })).toEqual({ text: 'Antigravity 命令行已安装，打开后请使用您自己的 Google 账号登录', tone: 'ok' })
+    expect(antigravityInstallNotice('cli', { status })).toEqual({ text: 'Antigravity 命令行已安装，并已关联当前账号', tone: 'ok' })
+  })
+
   it('never names an environment variable, a site or a key in what it shows', () => {
     const shown = [antigravityCloseFirstNotice, antigravityWorkspaceGoneNotice, ...(['downloading', 'verifying', 'installing', 'configuring'] as const).map((phase) => antigravityProgressLabel({ phase })),
-      antigravityInstallNotice('cli', {}).text]
+      antigravityInstallNotice('cli', {}).text, antigravityInstallNotice('desktop', { status: { official: true } }).text,
+      antigravityInstallNotice('desktop', { configureError: 'Command failed: powershell.exe' }).text]
     for (const text of shown) expect(text).not.toMatch(/环境变量|AGY_|solov|Key|密钥/)
   })
 })

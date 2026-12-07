@@ -193,6 +193,12 @@ export interface CanvasRunChargeCheckerOptions {
   readQuotaPerUnit(): Promise<number | null>
   getRun(userId: number, runId: string): Promise<CanvasRunRecord | null>
   saveRun(userId: number, record: CanvasRunRecord): Promise<void>
+  /**
+   * Writes the charge onto the run as it stands when written (CanvasRunStore.updateRun).
+   * The usage records are read in between, and 重新下载 may fill in a picture
+   * meanwhile; writing back the copy read before would drop that picture.
+   */
+  updateRun?(userId: number, runId: string, change: (record: CanvasRunRecord) => boolean): Promise<CanvasRunRecord | null>
   publish(event: CanvasRunChargeEvent, userId: number, ownerId: number): void | Promise<void>
   now?: () => number
   setTimer?: (callback: () => void, delayMs: number) => unknown
@@ -289,8 +295,14 @@ export function createCanvasRunChargeChecker(options: CanvasRunChargeCheckerOpti
       enqueue({ ...entry, dueAt: entry.dueAt - firstCheckMs + lastCheckMs, final: true })
       return
     }
-    if (!applyCanvasRunCharges(record, settlement)) return
-    await options.saveRun(entry.userId, record)
+    if (options.updateRun) {
+      const saved = await options.updateRun(entry.userId, entry.runId, (current) => !current.charge && applyCanvasRunCharges(current, settlement))
+      if (!saved) return
+      record = saved
+    } else {
+      if (!applyCanvasRunCharges(record, settlement)) return
+      await options.saveRun(entry.userId, record)
+    }
     await options.publish({
       version: canvasRunContractVersion,
       type: 'run-charge',

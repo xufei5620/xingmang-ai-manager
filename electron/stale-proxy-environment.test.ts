@@ -1,6 +1,7 @@
 import net from 'node:net'
 import { afterEach, describe, expect, it } from 'vitest'
 import { windowsSystemExecutable } from './command-runner'
+import { splitConstrainedLanguageBranch } from './powershell-constrained-language.test-support'
 import {
   buildClearUserProxyScript,
   buildReadProxyScopesScript,
@@ -12,6 +13,9 @@ import {
   parseLoopbackProxyTarget,
   parseProxyScopesOutput,
   probeLoopbackProxy,
+  resolveClosedProxyHint,
+  windowsProxyClearPowerShellTimeoutMs,
+  windowsProxyPowerShellTimeoutMs,
   withoutClosedProxyVariables,
   type LoopbackProxyTarget,
 } from './stale-proxy-environment'
@@ -143,6 +147,24 @@ describe('bypassClosedLoopbackProxies', () => {
   })
 })
 
+describe('resolveClosedProxyHint', () => {
+  it('names the port of a setting that points at a closed local proxy, and nothing else of it', async () => {
+    const env = { HTTPS_PROXY: 'http://user:secret@127.0.0.1:7890', ALL_PROXY: 'http://proxy.corp.example:8080' }
+    expect(await resolveClosedProxyHint(env, probeFor([]).probe)).toEqual({ port: 7890 })
+  })
+
+  it('says nothing for an open local proxy, a remote one or no setting at all', async () => {
+    expect(await resolveClosedProxyHint({ HTTPS_PROXY: 'http://127.0.0.1:7890' }, probeFor([7890]).probe)).toBeNull()
+    expect(await resolveClosedProxyHint({ HTTPS_PROXY: 'http://proxy.corp.example:8080' }, probeFor([]).probe)).toBeNull()
+    expect(await resolveClosedProxyHint({ NO_PROXY: 'localhost', PATH: 'x' }, probeFor([]).probe)).toBeNull()
+  })
+
+  it('treats a probe that throws as closed, like the tool launch does', async () => {
+    const probe = async () => { throw new Error('probe failed') }
+    expect(await resolveClosedProxyHint({ HTTP_PROXY: '127.0.0.1:1080' }, probe)).toEqual({ port: 1080 })
+  })
+})
+
 describe('probeLoopbackProxy', () => {
   it('reports a listening port as open and a closed one as closed', async () => {
     expect(await probeLoopbackProxy({ host: '127.0.0.1', port: await listeningPort() })).toBe(true)
@@ -169,6 +191,24 @@ describe('Windows proxy scopes', () => {
     expect(parseClearUserProxyOutput('cleared:HTTPS_PROXY;PATH;http_proxy')).toEqual(['HTTPS_PROXY', 'HTTP_PROXY'])
     expect(parseClearUserProxyOutput('cleared:')).toEqual([])
     expect(() => parseClearUserProxyOutput('')).toThrow('没能确认')
+  })
+
+  // Every SetEnvironmentVariable(..., "User") waits on each top-level window in
+  // turn for up to a second; deleting two variables that way ran past the time
+  // the clean-up was given on a customer's desktop (2026-12-04).
+  it('deletes the user values directly and tells the windows once, after the loop', () => {
+    const fullLanguage = splitConstrainedLanguageBranch(buildClearUserProxyScript()).fullLanguage
+    expect(fullLanguage).toContain('[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)')
+    expect(fullLanguage).toContain('$key.DeleteValue($name, $false)')
+    expect(fullLanguage.match(/SetEnvironmentVariable\(/g)).toHaveLength(1)
+    expect(fullLanguage).toContain('if ($removed) { [Environment]::SetEnvironmentVariable("XINGMANG_ENVIRONMENT_REFRESH", $null, "User") }')
+    expect(fullLanguage.indexOf('SetEnvironmentVariable(')).toBeGreaterThan(fullLanguage.indexOf('} finally {'))
+    expect(fullLanguage).not.toContain('"Machine"')
+  })
+
+  it('gives the clean-up more time than the read on the check page', () => {
+    expect(windowsProxyClearPowerShellTimeoutMs).toBeGreaterThanOrEqual(20_000)
+    expect(windowsProxyPowerShellTimeoutMs).toBeLessThan(windowsProxyClearPowerShellTimeoutMs)
   })
 })
 
@@ -219,5 +259,67 @@ describe('clearStaleUserProxyVariables', () => {
 
   it('refuses outside Windows', async () => {
     await expect(clearStaleUserProxyVariables({ platform: 'darwin' })).rejects.toThrow('只有 Windows')
+  })
+
+  it('runs every step of the clean-up with the longer time limit', async () => {
+    const timeouts: Array<number | undefined> = []
+    const { run: base } = runner({ user: { HTTPS_PROXY: 'http://127.0.0.1:7890' }, machine: {} })
+    const run = async (script: string, env: NodeJS.ProcessEnv, timeoutMs?: number) => {
+      timeouts.push(timeoutMs)
+      return base(script, env)
+    }
+    await clearStaleUserProxyVariables({ platform: 'win32', run, probe: probeFor([]).probe, processEnv: {} })
+    expect(timeouts).toEqual([windowsProxyClearPowerShellTimeoutMs, windowsProxyClearPowerShellTimeoutMs])
+  })
+
+  // The values are deleted before the windows are told: a broadcast that runs
+  // past the limit gets the process killed after the work is done.
+  function failingClear(user: Record<string, string>, after: Record<string, string> | Error) {
+    const calls: Array<{ script: string; timeoutMs?: number }> = []
+    const failure = Object.assign(new Error('Command failed: powershell.exe'), { killed: true, signal: 'SIGTERM' })
+    let reads = 0
+    const run = async (script: string, _env: NodeJS.ProcessEnv, timeoutMs?: number) => {
+      calls.push({ script, timeoutMs })
+      if (script.includes('XINGMANG_CLEAR_PROXY')) throw failure
+      reads += 1
+      if (reads === 1) return JSON.stringify({ user, machine: {} })
+      if (after instanceof Error) throw after
+      return JSON.stringify({ user: after, machine: {} })
+    }
+    return { run, calls, failure }
+  }
+
+  it('reads the settings again when the clean-up is cut off and reports what is gone', async () => {
+    const { run, calls } = failingClear({ HTTPS_PROXY: 'http://127.0.0.1:7890', HTTP_PROXY: 'http://127.0.0.1:7890' }, {})
+    const processEnv: NodeJS.ProcessEnv = { HTTPS_PROXY: 'http://127.0.0.1:7890', http_proxy: 'http://127.0.0.1:7890', PATH: 'x' }
+    const result = await clearStaleUserProxyVariables({ platform: 'win32', run, probe: probeFor([]).probe, processEnv })
+    expect(result).toEqual({ cleared: ['HTTP_PROXY', 'HTTPS_PROXY'], machineRemaining: false })
+    expect(processEnv).toEqual({ PATH: 'x' })
+    expect(calls).toHaveLength(3)
+    expect(calls[2].timeoutMs).toBe(windowsProxyClearPowerShellTimeoutMs)
+  })
+
+  it('keeps the original failure when the setting is still there', async () => {
+    const { run, failure } = failingClear({ HTTPS_PROXY: 'http://127.0.0.1:7890' }, { HTTPS_PROXY: 'http://127.0.0.1:7890' })
+    const processEnv: NodeJS.ProcessEnv = { HTTPS_PROXY: 'http://127.0.0.1:7890' }
+    await expect(clearStaleUserProxyVariables({ platform: 'win32', run, probe: probeFor([]).probe, processEnv })).rejects.toBe(failure)
+    expect(processEnv).toEqual({ HTTPS_PROXY: 'http://127.0.0.1:7890' })
+  })
+
+  it('updates this process for what did go and still fails for what did not', async () => {
+    const { run, failure } = failingClear(
+      { HTTPS_PROXY: 'http://127.0.0.1:7890', HTTP_PROXY: 'http://127.0.0.1:7890' },
+      { HTTP_PROXY: 'http://127.0.0.1:7890' },
+    )
+    const processEnv: NodeJS.ProcessEnv = { HTTPS_PROXY: 'http://127.0.0.1:7890', HTTP_PROXY: 'http://127.0.0.1:7890' }
+    await expect(clearStaleUserProxyVariables({ platform: 'win32', run, probe: probeFor([]).probe, processEnv })).rejects.toBe(failure)
+    expect(processEnv).toEqual({ HTTP_PROXY: 'http://127.0.0.1:7890' })
+  })
+
+  it('keeps the original failure when the settings cannot be read again', async () => {
+    const { run, failure } = failingClear({ HTTPS_PROXY: 'http://127.0.0.1:7890' }, new Error('read failed'))
+    const processEnv: NodeJS.ProcessEnv = { HTTPS_PROXY: 'http://127.0.0.1:7890' }
+    await expect(clearStaleUserProxyVariables({ platform: 'win32', run, probe: probeFor([]).probe, processEnv })).rejects.toBe(failure)
+    expect(processEnv).toEqual({ HTTPS_PROXY: 'http://127.0.0.1:7890' })
   })
 })

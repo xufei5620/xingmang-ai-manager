@@ -258,6 +258,81 @@ for (const [label, query, url] of [
   } finally { await page.close() }
 })
 
+// 历史站那套包（yoyo 2026-12-03 选「两包」，主进程读包里的 xingmangPackageSite）：没登录时的客服、下载页都换成历史站的；
+// 2026-12-04 起两套包各认一种账号、互不提对方，历史站那套只登历史账号、不注册，登录框里没有账号来源可选，也不指去星芒账号那套。
+test('a history-site package defaults signed-out support and the download page to the history site and logs in history accounts only', async () => {
+  const opened = (page) => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'openExternal').map((entry) => entry.args[0]))
+  const page = await open('guest=1&apiPackage=1')
+  try {
+    await checkSupportQr(page, page.getByTestId('welcome-support'), historicalSupportUrl)
+    await page.getByTestId('welcome-help').click()
+    const dialog = await checkSupportDialog(page, historicalSupportUrl)
+    await dialog.getByTestId('support-more-download').click()
+    await expect.poll(() => opened(page)).toEqual([historicalSupportUrl, 'https://docs-sub.solov.cc/guide/manager#download-installers'])
+    await clean(page)
+    await expect(page.getByTestId('welcome-register')).toHaveCount(0)
+    await expect(page.getByTestId('welcome-other-download')).toHaveCount(0)
+    await page.getByTestId('welcome-login').click()
+    await expect(page.getByTestId('login-account')).toHaveAttribute('placeholder', '输入历史账号的注册邮箱')
+    await expect(page.getByTestId('auth-source')).toHaveCount(0)
+    await expect(page.getByTestId('login-register')).toHaveCount(0)
+    await expect(page.getByTestId('auth-other-download')).toHaveCount(0)
+    assert.doesNotMatch(await page.getByTestId('login-dialog').innerText(), /星芒账号|专用版/)
+    // The route list in the login box carries only this package's account line.
+    await page.getByTestId('auth-connection-settings').click()
+    await expect(page.getByTestId('auth-connection-routes')).toContainText('历史账号线路')
+    await expect(page.getByTestId('auth-connection-routes')).not.toContainText('星芒账号')
+    await page.getByTestId('auth-connection-back').click()
+    await page.getByTestId('login-account').fill('same@example.test')
+    await page.getByTestId('login-password').fill('fixture-password')
+    await page.getByTestId('auth-agree').check()
+    await page.getByTestId('login-submit').click()
+    await page.getByTestId('login-dialog').waitFor({ state: 'hidden' })
+    assert.equal((await page.evaluate(() => window.xingmang.getAccountSession())).siteId, 'solov-api')
+  } finally { await page.close() }
+  const signedIn = await open('apiPackage=1&sub2api=1')
+  try {
+    await signedIn.getByTestId('shell-topbar').getByRole('button', { name: '帮助与客服', exact: true }).click()
+    await checkSupportDialog(signedIn, historicalSupportUrl)
+    await clean(signedIn)
+  } finally { await signedIn.close() }
+})
+
+// 两套包互不提对方：设置页和顶部搜索里的线路只有这一套认的那种账号那一行。
+for (const [label, query, own, other] of [['main', '', '星芒账号线路', '历史账号线路'], ['history', 'apiPackage=1&sub2api=1', '历史账号线路', '星芒账号线路']]) {
+  test(`the ${label} package lists only its own account line in settings`, async () => {
+    const page = await open(query)
+    try {
+      const settings = await openSettingsGroup(page, '网络连接')
+      await expect(settings).toContainText(own)
+      await expect(settings).not.toContainText(other)
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+// 历史站那套只登录、不注册，两套互不提对方（yoyo 2026-12-04）：教程第一章登录那一步和它的配图讲历史账号，
+// 顶部搜「注册」不把人领到「账号、充值与额度」那章。星芒站那套照旧。
+for (const [label, query, account, other, registerChapter] of [['main', '', '登录星芒账号', '历史账号', 1], ['history', 'apiPackage=1&sub2api=1', '登录历史账号', '星芒账号', 0]]) {
+  test(`the ${label} package tutorial signs the customer in with its own account`, async () => {
+    const page = await open(query)
+    try {
+      await page.getByTestId('nav-tutorial').click()
+      const tutorial = page.getByTestId('page-tutorial')
+      await tutorial.getByTestId('tutorial-topic-start').click()
+      const signIn = tutorial.getByTestId('tutorial-article').locator('#tutorial-start-step-0')
+      await expect(signIn.getByRole('heading', { level: 3 })).toHaveText(account)
+      await expect(signIn.getByTestId('tutorial-illustration-account')).toContainText(`先${account.replace('登录', '登录您的')}`)
+      await expect(signIn).not.toContainText(other)
+      assert.equal(/注册入口/.test(await signIn.innerText()), label === 'main')
+      await page.keyboard.press('Control+k')
+      await page.getByRole('searchbox', { name: '搜索或跳转' }).fill('注册')
+      await expect(page.getByTestId('command-result-tutorial:account')).toHaveCount(registerChapter)
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
 // 账号没开通某个工具（签密钥时服务端说分组不可用）：横幅和卡片都给「联系客服」，开的是帮助框里的客服二维码，
 // 不再把人送进帮不上忙的配置框（0.2.22 打磨 B5，主路卡点 F5）。
 test('a tool the account has not enabled sends the customer to support from the banner and the card', async () => {
@@ -312,7 +387,7 @@ test('v2 home places clients in installed ToolRows and saves and opens through t
       assert.equal(await page.getByTestId('home-codex-models').count(), 0)
       assert.equal(await page.getByTestId('home-client-connections').count(), 0)
       await page.screenshot({ path: path.join(artifacts, `client-connections-${theme}.png`) })
-      for (const tool of ['workbuddy', 'claudeDesktop', 'opencode']) {
+      for (const tool of ['workbuddy', 'claudeDesktop']) {
         const row = page.getByTestId(`tool-row-${tool}`)
         await row.waitFor()
         // v4 首页只有一组「工具」卡片，装没装看卡片自己的 data-installed。
@@ -330,7 +405,6 @@ test('v2 home places clients in installed ToolRows and saves and opens through t
         await page.getByTestId('external-client-detect').click()
         const model = tool === 'claudeDesktop' ? 'claude-fixture' : 'deepseek-fixture'
         await page.getByTestId('external-client-model').selectOption(model)
-        if (tool === 'opencode') await page.getByTestId('external-client-protocol').selectOption('chat-completions')
         await page.getByTestId('external-client-save').click()
         await page.getByTestId('external-client-result').getByText('配置已保存', { exact: true }).waitFor()
         // 配置文件位置客户用不上，收进「查看详情」，默认不展开（决定单 D62 第 3 条）。
@@ -346,18 +420,18 @@ test('v2 home places clients in installed ToolRows and saves and opens through t
           await expect(dialog).toContainText('完全退出并重新打开 Claude Desktop')
         }
         const call = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureExternalTool').at(-1))
-        assert.deepEqual(call.args, [tool, { credential: { kind: 'configured', provider: tool === 'claudeDesktop' ? 'claude' : 'codex' }, model, ...(tool === 'opencode' ? { protocol: 'chat-completions' } : {}) }])
+        assert.deepEqual(call.args, [tool, { credential: { kind: 'configured', provider: tool === 'claudeDesktop' ? 'claude' : 'codex' }, model }])
         await page.screenshot({ path: path.join(artifacts, `${tool}-config-${theme}.png`) })
-        await dialog.getByRole('button', { name: '完成', exact: true }).click()
+        await dialog.getByRole('button', { name: '完成并关闭', exact: true }).click()
         await row.getByRole('button', { name: '打开', exact: true }).click()
         await row.getByText(/运行中/).waitFor()
         const opened = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'launchExternalClient').at(-1))
         assert.deepEqual(opened.args, [tool])
       }
-      await page.locator('.v2-statusbar').getByText('已装 6 个工具', { exact: true }).waitFor()
-      await page.getByTestId('home-your-tools').getByText('已安装 6 个', { exact: true }).waitFor()
+      await page.locator('.v2-statusbar').getByText('已装 5 个工具', { exact: true }).waitFor()
+      await page.getByTestId('home-your-tools').getByText('已安装 5 个', { exact: true }).waitFor()
       // 「N 个已连接」那句 v4 没有了：连上当前账号的每张卡片左下角写「当前账号」。
-      for (const tool of ['workbuddy', 'claudeDesktop', 'opencode']) assert.equal(await page.getByTestId(`tool-${tool}-source`).innerText(), '当前账号')
+      for (const tool of ['workbuddy', 'claudeDesktop']) assert.equal(await page.getByTestId(`tool-${tool}-source`).innerText(), '当前账号')
       assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'revealApiKey' || entry.method === 'revealAccountKey')), false)
       await clean(page)
     } finally { await page.close() }
@@ -367,7 +441,7 @@ test('v2 home places clients in installed ToolRows and saves and opens through t
 test('external client install shows progress and finishes at configuration without writing a key', async () => {
   const page = await open('externalInstallPending=1')
   try {
-    const row = page.getByTestId('tool-row-opencode')
+    const row = page.getByTestId('tool-row-claudeDesktop')
     await row.waitFor()
     assert.equal(await row.getAttribute('data-installed'), 'false')
     await row.getByRole('button', { name: '安装', exact: true }).click()
@@ -375,7 +449,7 @@ test('external client install shows progress and finishes at configuration witho
     assert.equal(await row.getByRole('progressbar').getAttribute('aria-valuenow'), '36')
     // 装着的时候卡片上只有「取消」，没有能再点一次的「安装」。
     assert.equal(await row.getByRole('button', { name: '安装', exact: true }).count(), 0)
-    await row.getByTestId('tool-opencode-cancel').waitFor()
+    await row.getByTestId('tool-claudeDesktop-cancel').waitFor()
     await page.evaluate(() => window.v2Test.releaseLaunch())
     await row.getByRole('button', { name: '确认连接', exact: true }).waitFor()
     assert.equal(await row.getAttribute('data-installed'), 'true')
@@ -386,17 +460,18 @@ test('external client install shows progress and finishes at configuration witho
 
 // 决定单 D7：装好的这一家从没配置过、默认密钥和型号也定得下来，就在同一个任务里替他连一次，角落说配置窗口保存成功时那句。
 test('a never-configured client installed while signed in connects itself once with the dialog defaults', async () => {
-  const page = await open('externalInstallPending=1&externalPristine=opencode')
+  // cliDefaultModels：Claude Code 那把能用的型号里有 Claude 型号，Claude Desktop 才挑得准。
+  const page = await open('externalInstallPending=1&externalPristine=claudeDesktop&cliDefaultModels=1')
   try {
-    const row = page.getByTestId('tool-row-opencode')
+    const row = page.getByTestId('tool-row-claudeDesktop')
     await row.getByRole('button', { name: '安装', exact: true }).click()
     await row.getByText('正在下载安装包', { exact: true }).waitFor()
     await page.evaluate(() => window.v2Test.releaseLaunch())
-    await waitForToast(page, 'OpenCode 已连接，命令行版与桌面版均可使用')
+    await waitForToast(page, 'Claude Desktop 已连接，请完全退出后在此点击「打开」；首次发送消息需等待组件下载完成')
     await row.getByRole('button', { name: '打开', exact: true }).waitFor()
-    assert.equal(await page.getByTestId('tool-opencode-source').innerText(), '当前账号')
+    assert.equal(await page.getByTestId('tool-claudeDesktop-source').innerText(), '当前账号')
     const saves = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureExternalTool').map((entry) => entry.args))
-    assert.deepEqual(saves, [['opencode', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture-model', automatic: true, protocol: 'responses' }]])
+    assert.deepEqual(saves, [['claudeDesktop', { credential: { kind: 'configured', provider: 'claude' }, model: 'claude-opus-5-5', automatic: true }]])
     assert.equal(await page.getByTestId('external-client-dialog').count(), 0)
     await clean(page)
   } finally { await page.close() }
@@ -469,14 +544,14 @@ test('a never-configured client without a confident model still stops at 确认�
 test('external client install can be cancelled while downloading and returns to 安装 without an error', async () => {
   const page = await open('externalInstallPending=1')
   try {
-    const row = page.getByTestId('tool-row-opencode')
+    const row = page.getByTestId('tool-row-claudeDesktop')
     await row.getByRole('button', { name: '安装', exact: true }).click()
     await row.getByText('正在下载安装包', { exact: true }).waitFor()
-    await row.getByTestId('tool-opencode-cancel').click()
+    await row.getByTestId('tool-claudeDesktop-cancel').click()
     await row.getByRole('button', { name: '安装', exact: true }).waitFor()
-    assert.equal(await row.getByTestId('tool-opencode-cancel').count(), 0)
+    assert.equal(await row.getByTestId('tool-claudeDesktop-cancel').count(), 0)
     assert.equal(await page.getByRole('alert').count(), 0)
-    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'cancelExternalClientInstall').map((entry) => entry.args)), [['opencode']])
+    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'cancelExternalClientInstall').map((entry) => entry.args)), [['claudeDesktop']])
     await clean(page)
   } finally { await page.close() }
 })
@@ -484,12 +559,12 @@ test('external client install can be cancelled while downloading and returns to 
 test('a refused external client cancel says why and lets the install finish', async () => {
   const page = await open('externalInstallPending=1&externalCancelRefused=1')
   try {
-    const row = page.getByTestId('tool-row-opencode')
+    const row = page.getByTestId('tool-row-claudeDesktop')
     await row.getByRole('button', { name: '安装', exact: true }).click()
     await row.getByText('正在下载安装包', { exact: true }).waitFor()
-    await row.getByTestId('tool-opencode-cancel').click()
-    await page.getByText('正在安装 OpenCode，此步骤中断将留下未安装完成的程序，请等待安装结束。', { exact: true }).waitFor()
-    assert.equal(await row.getByTestId('tool-opencode-cancel').textContent(), '取消')
+    await row.getByTestId('tool-claudeDesktop-cancel').click()
+    await page.getByText('正在安装 Claude Desktop，此步骤中断将留下未安装完成的程序，请等待安装结束。', { exact: true }).waitFor()
+    assert.equal(await row.getByTestId('tool-claudeDesktop-cancel').textContent(), '取消')
     await page.evaluate(() => window.v2Test.releaseLaunch())
     await row.getByRole('button', { name: '确认连接', exact: true }).waitFor()
     await clean(page)
@@ -499,7 +574,7 @@ test('a refused external client cancel says why and lets the install finish', as
 test('external client install failures clear busy state and remain retryable', async () => {
   const page = await open('externalInstallFailure=1')
   try {
-    const row = page.getByTestId('tool-row-opencode')
+    const row = page.getByTestId('tool-row-claudeDesktop')
     await row.getByRole('button', { name: '安装', exact: true }).click()
     await page.getByRole('alert').filter({ hasText: '客户端安装失败，请重试' }).waitFor()
     await page.getByRole('button', { name: '返回', exact: true }).click()
@@ -615,7 +690,7 @@ test('opening a desktop client marks its row running and leaves the client rows 
     await row.getByText(/运行中/).waitFor()
     await page.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'scanExternalClients').length > count, before)
     assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'scanExternalClients').at(-1).args), [false])
-    for (const id of ['tool-workbuddy-primary', 'home-client-claudeDesktop', 'home-client-opencode']) assert.equal(await page.getByTestId(id).isEnabled(), true, id)
+    for (const id of ['tool-workbuddy-primary', 'home-client-claudeDesktop']) assert.equal(await page.getByTestId(id).isEnabled(), true, id)
     assert.notEqual(await page.getByTestId('home-rescan').getAttribute('aria-busy'), 'true')
     await page.evaluate(async () => {
       window.v2Test.releaseExternalScan()
@@ -732,6 +807,35 @@ test('when the main process moves Antigravity onto the new account, home rereads
   } finally { await page.close() }
 })
 
+// Antigravity 切回官方账号（yoyo 11-28 报「无法切换官方账号」）：桌面端卡的来源牌点开选 Google 账号，两张卡一起换成
+// 「官方账号」，打开照样能点；命令行那张「…」里再改用当前账号，两张卡一起回到「当前账号」。
+test('Antigravity switches both cards to the official account from the source chip and back from the menu', async () => {
+  const page = await open('antigravity=installed')
+  const switches = () => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'switchAntigravitySource').map((entry) => entry.args))
+  try {
+    const desktop = page.getByTestId('tool-row-antigravity'), cli = page.getByTestId('tool-row-antigravityCli')
+    await expect(desktop.getByTestId('tool-antigravity-source')).toHaveText('当前账号')
+    await desktop.getByTestId('tool-antigravity-source').click()
+    await page.getByTestId('tool-antigravity-source-menu').getByText('Antigravity 与 Antigravity 命令行共用此设置', { exact: true }).waitFor()
+    await page.getByTestId('tool-antigravity-source-official').click()
+    await waitForToast(page, '已切回官方账号。下次打开 Antigravity 时请使用您自己的 Google 账号登录；如 Antigravity 正在运行，请完全退出后重新打开。')
+    await expect(desktop.getByTestId('tool-antigravity-source')).toHaveText('官方账号')
+    await expect(cli.getByTestId('tool-antigravityCli-source')).toHaveText('官方账号')
+    await cli.getByText('打开后使用 Google 账号登录', { exact: true }).waitFor()
+    assert.deepEqual(await switches(), [['official']])
+    await page.getByTestId('tool-antigravity-primary').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'openAntigravityDesktop'))
+    await expect(desktop.getByTestId('tool-antigravity-source')).toHaveText('官方账号')
+    await cli.getByRole('button', { name: 'Antigravity 命令行更多操作', exact: true }).click()
+    await page.getByTestId('tool-antigravityCli-switch-account').click()
+    await waitForToast(page, '已改用当前账号。如 Antigravity 正在运行，请完全退出后重新打开以生效。')
+    await expect(desktop.getByTestId('tool-antigravity-source')).toHaveText('当前账号')
+    await expect(cli.getByTestId('tool-antigravityCli-source')).toHaveText('当前账号')
+    assert.deepEqual(await switches(), [['official'], ['account']])
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('opening Claude Desktop says it is preparing the program while it downloads, then opens', async () => {
   const page = await open('externalInstalled=1&externalReady=claudeDesktop&externalLaunchPending=1')
   try {
@@ -792,9 +896,9 @@ test('every tool row offers configuration in exactly one place', async () => {
     await page.getByTestId('external-client-dialog').waitFor()
     await page.getByTestId('external-client-dialog').getByRole('button', { name: '取消', exact: true }).click()
     // 还没配好的外部客户端：主按钮本身就是「确认连接」，菜单里不再重复。
-    const pending = page.getByTestId('tool-row-opencode')
+    const pending = page.getByTestId('tool-row-claudeDesktop')
     await pending.getByRole('button', { name: '确认连接', exact: true }).waitFor()
-    await pending.getByRole('button', { name: 'OpenCode 更多操作', exact: true }).click()
+    await pending.getByRole('button', { name: 'Claude Desktop 更多操作', exact: true }).click()
     const pendingMenu = page.getByRole('menu')
     assert.equal(await pendingMenu.getByRole('menuitem', { name: '配置…', exact: true }).count(), 0)
     assert.equal(await pendingMenu.getByRole('menuitem', { name: '打开', exact: true }).count(), 1)
@@ -958,9 +1062,9 @@ test('the Claude Code write boundary switch says so when the customer\'s own Cla
 })
 
 test('external client platform and detection failures remain distinct from missing installation', async () => {
-  const page = await open('externalUnsupported=opencode&externalDetectionError=workbuddy')
+  const page = await open('externalUnsupported=claudeDesktop&externalDetectionError=workbuddy')
   try {
-    const unavailable = page.getByTestId('tool-row-opencode')
+    const unavailable = page.getByTestId('tool-row-claudeDesktop')
     await unavailable.getByText('当前平台请从官方页面手动安装', { exact: true }).waitFor()
     assert.equal(await unavailable.getByRole('button', { name: '暂不支持', exact: true }).isDisabled(), true)
     const failed = page.getByTestId('tool-row-workbuddy')
@@ -1138,7 +1242,7 @@ test('logout retains WorkBuddy local configuration without retaining the signed-
 test('external client installation completion does not refresh or notify the next account', async () => {
   const page = await open('externalInstallPending=1')
   try {
-    const row = page.getByTestId('tool-row-opencode')
+    const row = page.getByTestId('tool-row-claudeDesktop')
     await row.getByRole('button', { name: '安装', exact: true }).click()
     await row.getByText('正在下载安装包', { exact: true }).waitFor()
     await page.evaluate(() => window.v2Test.emit('onAccountSessionChanged', { authenticated: true, account: { userId: 18, username: 'next-user', group: 'default', role: 1, quota: 1_000_000, usedQuota: 0 } }))
@@ -1148,7 +1252,7 @@ test('external client installation completion does not refresh or notify the nex
     await page.evaluate(() => window.v2Test.releaseLaunch())
     await row.getByRole('button', { name: '安装', exact: true }).waitFor()
     assert.equal(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'scanExternalClients').length), count)
-    assert.equal(await page.getByText('OpenCode 已安装，请点击「确认连接」以使用当前账号', { exact: true }).count(), 0)
+    assert.equal(await page.getByText('Claude Desktop 已安装，请点击「确认连接」以使用当前账号', { exact: true }).count(), 0)
     await clean(page)
   } finally { await page.close() }
 })
@@ -1259,7 +1363,7 @@ test('client save errors retain the selected model and never show a success noti
     assert.equal(await page.getByTestId('external-client-result').count(), 0)
     await pickOption(page, 'external-client-source', 'account:202')
     // A new key has no detected models yet: the footer offers to detect first.
-    await expect(page.getByTestId('external-client-save')).toHaveText('保存并检测')
+    await expect(page.getByTestId('external-client-save')).toHaveText('检测并保存')
     await page.getByTestId('external-client-detect').click()
     await page.getByTestId('external-client-model').selectOption('fixture-other')
     await page.getByTestId('external-client-save').click()
@@ -1283,7 +1387,7 @@ test('a replaced manual client key cannot save the previous key first detected m
     await expect(page.getByTestId('external-client-model')).toBeFocused()
     await page.getByTestId('external-client-secret').fill('sk-fixture-second-key-0002')
     assert.equal(await page.getByTestId('external-client-pick-model').count(), 0)
-    await expect(page.getByTestId('external-client-save')).toHaveText('保存并检测')
+    await expect(page.getByTestId('external-client-save')).toHaveText('检测并保存')
     await page.getByTestId('external-client-save').click()
     // 换了密钥，上一把替他填的第一项不算「原来就配着的」：检测完照旧停下让他自己挑。
     await expect(page.getByTestId('external-client-save')).toHaveText('保存配置')
@@ -1445,9 +1549,10 @@ test('full App preserves the fixed desktop columns and renders only the new rend
       assert.equal(actionGeometry.pageHeadAlign, 'flex-start')
       assert.ok(Math.abs(actionGeometry.topCenterOffset) <= 1)
       assert.equal(actionGeometry.homeTopOffset, 4)
-      // Gemini CLI 下线后少了它那一行。
-      assert.equal(await page.locator('[data-testid^="tool-row-"]').count(), 7)
+      // Gemini CLI 下线、OpenCode 下架（2026-12-06）后各少了一行。
+      assert.equal(await page.locator('[data-testid^="tool-row-"]').count(), 6)
       assert.equal(await page.getByTestId('tool-row-gemini').count(), 0)
+      assert.equal(await page.getByTestId('tool-row-opencode').count(), 0)
       await page.getByRole('button', { name: '关闭公告提示' }).click()
       await page.screenshot({ path: path.join(artifacts, `home-${theme}.png`) })
       await page.getByTestId('sidebar-collapse').click()
@@ -2960,7 +3065,7 @@ test('desktop apps the app cannot remove explain in the card menu how to uninsta
     ])
     await windows.getByTestId('uninstall-guide-close').click()
     await dialog.waitFor({ state: 'detached' })
-    for (const id of ['opencode', 'workbuddy']) {
+    for (const id of ['workbuddy']) {
       await windows.getByTestId(`tool-row-${id}`).getByRole('button', { name: '更多操作' }).click()
       await windows.getByTestId(`tool-${id}-uninstall-guide`).waitFor()
       await windows.keyboard.press('Escape')
@@ -3180,6 +3285,29 @@ test('the guide opens a used CLI in the folder its home card shows, and can stil
     calls = await page.evaluate(() => window.v2Test.calls)
     assert.deepEqual(calls.filter((entry) => entry.method === 'chooseWorkspace').map((entry) => entry.args), [[]])
     assert.deepEqual(calls.filter((entry) => entry.method === 'launchCli').at(-1).args, ['codex', 'C:\\Selected Project'])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// yoyo 2026-12-03「导览延后」：引导最后一步点了「打开」，工具窗口在最前面，首页导览这一刻不弹；
+// 客户切回星芒（窗口离开过再拿回焦点）以后，回到首页再弹，不是从此不弹。
+test('the interface tour waits until the user comes back after the guide opens a tool', async () => {
+  const page = await open('allInstalled=1&recentWorkspaces=1')
+  try {
+    await page.waitForFunction(() => document.querySelector('[data-testid="tool-claude-primary"]')?.getAttribute('title') === '在 C:\\work\\my-app 打开')
+    await guideReadyFor(page, 'claude')
+    await page.getByTestId('guide-open-tool').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'launchCli'))
+    await page.getByTestId('start-guide').waitFor({ state: 'detached' })
+    await page.getByTestId('page-home').waitFor()
+    const tour = page.getByTestId('shell-guide-tip')
+    await page.waitForTimeout(300)
+    assert.equal(await tour.count(), 0)
+    await page.evaluate(() => { window.dispatchEvent(new Event('blur')); window.dispatchEvent(new Event('focus')) })
+    await tour.waitFor()
+    await expect(tour.locator('small')).toHaveText('1 / 3')
+    for (const label of ['下一步', '下一步', '知道了']) await tour.getByRole('button', { name: label, exact: true }).click()
+    await tour.waitFor({ state: 'detached' })
     await clean(page)
   } finally { await page.close() }
 })
@@ -3455,6 +3583,102 @@ test('an empty wallet turns the main button on the tool cards into 去充值 and
     await page.waitForFunction(() => document.querySelector('[data-testid="account-tabs"] [aria-selected="true"]')?.textContent === '充值订阅')
     // 默认夹具没接充值、订单那几个读取（会记进 unexpected），这里只看有没有报错。
     assert.deepEqual(await page.evaluate(() => window.v2Test.errors), [])
+  } finally { await page.close() }
+})
+// 「星芒画图 skill 优化需求」A3：画图技能里有客户改过的文件、没自动换成新版，首页一句带「更新」的提示。
+test('the stale picture skill notice updates when asked, says why it could not, and stays dismissed', async () => {
+  const staleText = '画图技能为旧版本，其中有修改过的文件，未自动更新。点击「更新」将替换为最新版本，修改过的文件另存为备份。'
+  const updates = (page) => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'updateImageSkill').map((entry) => entry.args))
+  let page = await open('imageSkillStale=1')
+  try {
+    const notice = page.getByTestId('home-image-skill-stale')
+    await notice.waitFor()
+    assert.ok((await notice.innerText()).includes(staleText))
+    // Nothing is replaced until the customer asks for it.
+    assert.deepEqual(await updates(page), [])
+    await page.getByTestId('home-image-skill-update').click()
+    await waitForToast(page, '画图技能已更新至最新版本，修改过的文件已另存为备份。')
+    await expect(notice).toHaveCount(0)
+    // The channel carries no arguments: which files, and what goes into them, is the main process's call.
+    assert.deepEqual(await updates(page), [[]])
+    await clean(page)
+  } finally { await page.close() }
+
+  for (const [outcome, sentence] of [
+    ['busy', '画图技能未能更新：文件正被其他程序占用。请关闭正在使用的 AI 工具后重试。'],
+    ['failed', '画图技能未能更新：部分文件未能替换。请稍后重试。'],
+    // The main process threw a sentence with the customer's path in it: none of it reaches the screen.
+    ['throw', '画图技能未能更新：部分文件未能替换。请稍后重试。'],
+  ]) {
+    page = await open(`imageSkillStale=1&imageSkillUpdate=${outcome}`)
+    try {
+      const notice = page.getByTestId('home-image-skill-stale')
+      await notice.waitFor()
+      await page.getByTestId('home-image-skill-update').click()
+      await waitForToast(page, sentence)
+      // Still there, and the button can be pressed again once the tool holding the file is closed.
+      await expect(notice).toBeVisible()
+      await expect(page.getByTestId('home-image-skill-update')).toBeEnabled()
+      const shown = await page.evaluate(() => window.__v2Toasts.entries.map((entry) => entry.text))
+      assert.deepEqual(shown.filter((text) => /SKILL\.md|Users|EPERM/.test(text)), [], `${outcome}: no path or error code on screen`)
+    } finally { await page.close() }
+  }
+
+  page = await open('imageSkillStale=1')
+  try {
+    const notice = page.getByTestId('home-image-skill-stale')
+    await notice.waitFor()
+    await page.getByTestId('home-image-skill-dismiss').click()
+    await expect(notice).toHaveCount(0)
+    assert.deepEqual(await updates(page), [])
+    // The customer changed those files on purpose: the same notice does not return on the next start.
+    await page.reload()
+    await page.waitForFunction(() => window.v2Test?.calls.some((entry) => entry.method === 'syncManagedCliKeys'))
+    await page.getByTestId('home-hero').waitFor()
+    await page.getByTestId('tool-row-claude').locator('.xm-tool-card-actions > .xm-btn').first().waitFor()
+    assert.equal(await page.getByTestId('home-image-skill-stale').count(), 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+// 「星芒画图 skill 优化需求」A4：画图工具这一轮才登记进某个工具时，首页说一句要重新打开它。
+test('the picture tool installed notice names the tools, survives leaving the home page, and stays closed', async () => {
+  let page = await open('imageToolInstalled=claude,codex')
+  try {
+    const notice = page.getByTestId('home-image-tool-installed')
+    await notice.waitFor()
+    assert.ok((await notice.innerText()).includes('画图工具已安装至 Claude Code、Codex。重新打开上述工具后，输入「画一张图」即可使用。'))
+    // Away and back: the home page is mounted again and the notice is still there to be read.
+    await page.getByTestId('nav-settings').click()
+    await page.getByTestId('page-settings').waitFor()
+    await page.getByTestId('nav-home').click()
+    await notice.waitFor()
+    await page.getByTestId('home-image-tool-installed-dismiss').click()
+    await expect(notice).toHaveCount(0)
+    // Closed stays closed while the same sync result is still in hand.
+    await page.getByTestId('nav-settings').click()
+    await page.getByTestId('page-settings').waitFor()
+    await page.getByTestId('nav-home').click()
+    await page.getByTestId('home-hero').waitFor()
+    await page.getByTestId('tool-row-claude').locator('.xm-tool-card-actions > .xm-btn').first().waitFor()
+    assert.equal(await page.getByTestId('home-image-tool-installed').count(), 0)
+    await clean(page)
+  } finally { await page.close() }
+
+  page = await open('imageToolInstalled=codex')
+  try {
+    const notice = page.getByTestId('home-image-tool-installed')
+    await notice.waitFor()
+    assert.ok((await notice.innerText()).includes('画图工具已安装至 Codex。重新打开 Codex 后，输入「画一张图」即可使用。'))
+    await clean(page)
+  } finally { await page.close() }
+
+  // Nothing newly registered: the home page says nothing about it.
+  page = await open()
+  try {
+    await page.getByTestId('home-hero').waitFor()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'syncManagedCliKeys'))
+    await page.getByTestId('tool-row-claude').locator('.xm-tool-card-actions > .xm-btn').first().waitFor()
+    assert.equal(await page.getByTestId('home-image-tool-installed').count(), 0)
   } finally { await page.close() }
 })
 // 深查 F1：钱包 $0、订阅还没读到（或读失败）时，不知道他是不是靠订阅在用，不能先叫他去充值。
@@ -3967,6 +4191,21 @@ test('the images-and-videos guide choice signs in and lands on a new film on the
     assert.equal(methods.some((method) => ['installCli', 'installNodeRuntime', 'installCodexDesktop', 'launchCodexDesktop'].includes(method)), false)
     await clean(page)
   } finally { await page.close() }
+})
+
+// 历史站那套只认历史账号，历史账号不能生成视频：没登录时引导里也不给「生成图片和视频」，免得选了去登录、登上又说不支持
+// （0.2.27 外部审查核实第 1 条）。星芒站那套没登录时照旧给。
+test('a signed-out history-site package does not offer the images-and-videos guide choice', async () => {
+  for (const [query, offered] of [['guest=1&apiPackage=1', false], ['guest=1', true]]) {
+    const page = await open(query)
+    try {
+      await page.getByTestId('welcome-steps').click()
+      await page.getByTestId('guide-route-chat').waitFor()
+      assert.equal(await page.getByTestId('guide-route-create').count(), offered ? 1 : 0, query)
+      await page.getByTestId('guide-pause').click()
+      await clean(page)
+    } finally { await page.close() }
+  }
 })
 
 test('closing the login box from the images-and-videos choice does not send a later login to a film on the create page', async () => {
@@ -5154,7 +5393,7 @@ test('a picture opened from the library is shown at full size and goes back into
     await detail.getByRole('heading', { name: '双 11 主图', exact: true }).waitFor()
     await detail.getByText('今天 11:30 · 40 × 30', { exact: true }).waitFor()
     assert.equal(await detail.getByTestId('create-library-image').getAttribute('src'), `xingmang-asset://image/${libraryPoster}`)
-    assert.deepEqual(await detail.locator('footer').getByRole('button').allTextContents(), ['基于此图继续编辑', '用此图生成视频', '添加到画布', '变清晰', '另存图片'])
+    assert.deepEqual(await detail.locator('footer').getByRole('button').allTextContents(), ['基于此图继续编辑', '用此图生成视频', '添加到画布', '变清晰', '复制图片', '另存图片'])
     // 哪段对话、哪条视频都没记着它：不出「查看对话」。
     assert.equal(await detail.getByTestId('create-library-origin').count(), 0)
     assert.equal(await detail.getByText('放进画布').count(), 0)
@@ -5397,13 +5636,12 @@ test('a shot takes its start picture or a ready-made clip from the library', asy
     await page.getByTestId('create-item-video-fixture-film-cat').click()
     await page.getByTestId('video-shot-1').waitFor()
     const shot = page.getByTestId('video-shot-1')
-    assert.equal(await shot.getByTestId('video-shot-library-image-1').textContent(), '从作品库选图')
-    assert.equal(await shot.getByTestId('video-shot-library-image-1').getAttribute('title'), '从作品库选择一张图片作为开头图')
-    assert.equal(await shot.getByTestId('video-shot-library-clip-1').textContent(), '使用已有片段')
-    assert.equal(await shot.getByTestId('video-shot-library-clip-1').getAttribute('title'), '使用作品库中已有的视频片段，无需生成')
+    await shot.getByTestId('video-shot-image-1').click()
+    assert.equal(await page.getByTestId('video-shot-library-image-1').textContent(), '从作品库选图')
+    assert.equal(await page.getByTestId('video-shot-library-clip-1').textContent(), '使用已有片段')
 
     // 「从作品库选图」：只列图片，单选；选好以后这一镜左边那格换成这张图。
-    await shot.getByTestId('video-shot-library-image-1').click()
+    await page.getByTestId('video-shot-library-image-1').click()
     const picker = page.getByTestId('create-library-picker')
     await picker.getByRole('heading', { name: '选择图片', exact: true }).waitFor()
     await picker.getByTestId('create-library-picker-grid').waitFor()
@@ -5419,14 +5657,16 @@ test('a shot takes its start picture or a ready-made clip from the library', asy
     await page.waitForFunction((id) => document.querySelector('[data-testid="video-shot-image-thumb-1"] img')?.getAttribute('src') === `xingmang-asset://image/${id}`, libraryPoster)
 
     // 点了「取消」什么都不变。
-    await shot.getByTestId('video-shot-library-clip-1').click()
+    await shot.getByTestId('video-shot-image-menu-1').click()
+    await page.getByTestId('video-shot-library-clip-1').click()
     await picker.getByRole('heading', { name: '选择片段', exact: true }).waitFor()
     await page.getByTestId('create-library-picker-cancel').click()
     await picker.waitFor({ state: 'detached' })
     assert.equal(await shot.locator('.video-studio-shot-side .xm-pill').textContent(), '尚未生成')
 
     // 「使用已有片段」：这一镜直接挂上那一段，不生成；牌子、按钮跟着换。
-    await shot.getByTestId('video-shot-library-clip-1').click()
+    await shot.getByTestId('video-shot-image-menu-1').click()
+    await page.getByTestId('video-shot-library-clip-1').click()
     await picker.getByTestId('create-library-picker-grid').waitFor()
     assert.deepEqual(await libraryTiles(picker), [libraryFilm, libraryClip])
     await picker.getByTestId(`create-library-item-${libraryClip}`).click()
@@ -5449,7 +5689,8 @@ test('a shot takes its start picture or a ready-made clip from the library', asy
     await page.waitForFunction(() => document.querySelector('[data-testid="create-item-video-fixture-film-cat"]')?.textContent === '橘猫回家2 个镜头 · 已生成 1 段')
 
     // 切到别的页面，开着的选择框关掉，回来不挡着。
-    await shot.getByTestId('video-shot-library-clip-1').click()
+    await shot.getByTestId('video-shot-image-menu-1').click()
+    await page.getByTestId('video-shot-library-clip-1').click()
     await picker.waitFor()
     await page.keyboard.press('Escape')
     await picker.waitFor({ state: 'detached' })
@@ -6004,7 +6245,7 @@ test('partial Key configuration keeps successful tools and retries recoverably',
   } finally { await page.close() }
 })
 
-// 总单 17：写密钥那一轮没写成的工具，客户自己点「确认连接」→「保存并检测」→「完成」连好以后，首页那条黄条
+// 总单 17：写密钥那一轮没写成的工具，客户自己点「确认连接」→「检测并保存」→「完成」连好以后，首页那条黄条
 // 跟着收起。以前要重开软件才消失，标题下面却已经写着「都配好了」。
 test('connecting a tool by hand after the key round failed takes its line off the home banner', async () => {
   const page = await open('claudeUnconfigured=1&bootstrapPartial=1')
@@ -6015,7 +6256,7 @@ test('connecting a tool by hand after the key round failed takes its line off th
     const dialog = page.getByTestId('config-dialog')
     await dialog.waitFor()
     const primary = dialog.getByTestId('tool-save-config')
-    await expect(primary).toHaveText('保存并检测')
+    await expect(primary).toHaveText('检测并保存')
     await primary.click()
     await expect(primary).toHaveText('完成')
     await primary.click()
@@ -6028,7 +6269,8 @@ test('connecting a tool by hand after the key round failed takes its line off th
 
 // 决定单 D7：登录那一轮账号密钥写完，再把装着、从没配置过的客户端替他连一次；界面上不另说。
 test('logging in connects an installed never-configured client once after the account keys are written', async () => {
-  const page = await open('guest=1&externalInstalled=1&externalPristine=opencode')
+  // Claude Desktop 只在装好、登录以后自动连（认出来就连的只有 WorkBuddy）；cliDefaultModels 让它挑得到 Claude 型号。
+  const page = await open('guest=1&externalInstalled=1&externalPristine=claudeDesktop&cliDefaultModels=1')
   try {
     await page.getByTestId('welcome-login').click()
     await page.getByTestId('login-account').fill('fixture-user')
@@ -6040,10 +6282,42 @@ test('logging in connects an installed never-configured client once after the ac
     const calls = await page.evaluate(() => window.v2Test.calls.map((entry) => entry.method))
     assert.ok(calls.lastIndexOf('configureManagedCliKeys') < calls.indexOf('configureExternalTool'), calls.join(','))
     const saves = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureExternalTool').map((entry) => entry.args))
-    assert.deepEqual(saves, [['opencode', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture-model', automatic: true, protocol: 'responses' }]])
-    await expect(page.getByTestId('tool-opencode-source')).toHaveText('当前账号')
-    // 别的两家不是从没配置过：不碰。
-    assert.equal(saves.some(([tool]) => tool !== 'opencode'), false)
+    assert.deepEqual(saves, [['claudeDesktop', { credential: { kind: 'configured', provider: 'claude' }, model: 'claude-opus-5-5', automatic: true }]])
+    await expect(page.getByTestId('tool-claudeDesktop-source')).toHaveText('当前账号')
+    // 另一家不是从没配置过：不碰。
+    assert.equal(saves.some(([tool]) => tool !== 'claudeDesktop'), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 登录那一轮密钥写完、首页先重画，认出 WorkBuddy 的那一次先开始连；登录那一轮随后读到的检测结果里它还是从没配置过，
+// 以前会再连一遍，被主进程拦下，运行日志里多一行「连接失败」。同一份安装只试一次。
+test('logging in with a detected never-configured WorkBuddy connects it once, not again from the login round', async () => {
+  const page = await open('guest=1&externalInstalled=1&externalPristine=workbuddy')
+  try {
+    // 认出来的那一次卡在列型号上：登录那一轮读检测结果时，WorkBuddy 还没写好。
+    await page.evaluate(() => window.v2Test.holdConfiguredModels('codex'))
+    await page.getByTestId('welcome-login').click()
+    await page.getByTestId('login-account').fill('fixture-user')
+    await page.getByTestId('login-password').fill('fixture-password')
+    await page.getByTestId('auth-agree').check()
+    await page.getByTestId('login-submit').click()
+    await page.getByTestId('guide-pause').click()
+    // 密钥那一轮记过日志以后：认出来的那一次在列型号，登录那一轮读过一次检测结果。
+    await page.waitForFunction(() => {
+      const calls = window.v2Test.calls
+      const keysWritten = calls.findIndex((entry) => entry.method === 'reportRendererError' && entry.args[0]?.context === 'account-bootstrap')
+      const after = keysWritten < 0 ? [] : calls.slice(keysWritten + 1)
+      return after.some((entry) => entry.method === 'listConfiguredModels' && entry.args[0] === 'codex')
+        && after.some((entry) => entry.method === 'scanExternalClients' && entry.args[1] === undefined)
+    })
+    await page.evaluate(() => window.v2Test.releaseConfiguredModels('codex'))
+    await waitForToast(page, '已连好 WorkBuddy，在它的模型列表里选「fixture-model」')
+    await expect(page.getByTestId('tool-workbuddy-source')).toHaveText('当前账号')
+    const saves = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureExternalTool').map((entry) => entry.args))
+    assert.deepEqual(saves, [['workbuddy', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture-model', automatic: true }]])
+    const lines = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'reportRendererError' && entry.args[0]?.context === 'external-client-auto-connect').map((entry) => entry.args[0].message))
+    assert.deepEqual(lines, ['WorkBuddy 自动连接（认出来后）：已写好'])
     await clean(page)
   } finally { await page.close() }
 })
@@ -6507,8 +6781,8 @@ test('desktop status arriving during the initial scan preserves the full tool sn
   const page = await open('desktopEvent=1')
   try {
     await page.getByTestId('tool-row-codexDesktop').getByText('fixture-model · v9.9.9').waitFor()
-    // Gemini CLI 下线后少了它那一行。
-    assert.equal(await page.locator('[data-testid^="tool-row-"]').count(), 7)
+    // Gemini CLI 下线、OpenCode 下架（2026-12-06）后各少了一行。
+    assert.equal(await page.locator('[data-testid^="tool-row-"]').count(), 6)
     await clean(page)
   } finally { await page.close() }
 })
@@ -6652,6 +6926,45 @@ test('startup environment check says nothing when every finding is only worth a 
     assert.equal(await page.getByTestId('startup-notice-diagnostics').count(), 0)
     await clean(page)
   } finally { await page.close() }
+})
+
+// 12-04 yoyo 选的「开机提醒」：开机环境检查默认关着，装着 Codex 桌面端时顺手查一下电脑中的代理设置，指向本机、
+// 那个代理却没开就在角落说一句（字是他认过的），点进去落在检查页那一行；状态栏跟检查页一个数。
+test('a proxy setting that points at a closed local proxy gets a corner notice that lands on its row of the check page', async () => {
+  const page = await open('closedProxy=1')
+  try {
+    const notice = page.getByTestId('startup-notice-closed-proxy')
+    await notice.waitFor()
+    await notice.getByText('电脑中的代理设置已失效', { exact: true }).waitFor()
+    await notice.getByText('电脑中设置了一个代理（本机 7890 端口），但该代理当前未运行。Codex 桌面端等桌面软件将无法连接，建议清除这条旧设置。', { exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'getClosedProxyHint').length), 1)
+    await stubHealthReport(page, [
+      { code: 'XINGMANG_NETWORK', title: '星芒服务连接', state: 'pass', summary: '连接正常' },
+      { code: 'RUNTIME_PYTHON', title: 'Python', state: 'warn', summary: '还没装 Python', details: { installed: false } },
+      { code: 'PROXY_ENVIRONMENT', title: '电脑中的代理设置', state: 'warn', summary: '电脑中设置了一个代理（本机 7890 端口），但该代理当前未运行。', details: { fix: 'clear-user-proxy' } },
+    ])
+    await notice.getByRole('button', { name: '立即查看', exact: true }).click()
+    await page.getByTestId('page-health').waitFor()
+    await page.waitForFunction(() => document.querySelector('[data-testid="page-health"] [data-anchor="PROXY_ENVIRONMENT"]')?.getAttribute('data-anchor-focus') === 'true')
+    await page.getByTestId('health-summary').getByText('检查完成：1 项需要处理', { exact: true }).waitFor()
+    await expect.poll(() => page.getByTestId('statusbar-environment').textContent()).toBe('1 项需要处理')
+    await expect.poll(() => page.getByTestId('startup-notice-closed-proxy').count()).toBe(0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the closed proxy is not asked about when the startup check covers it or Codex desktop is not installed', async () => {
+  for (const query of ['closedProxy=1&diagnostics=1', 'closedProxy=1&desktopDetectionFailed=1']) {
+    const page = await open(query)
+    try {
+      await page.getByTestId('page-home').waitFor()
+      // 结论是异步落地的：给它一拍，免得在提示出现之前就断言「没有」。
+      await page.waitForTimeout(100)
+      assert.equal(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'getClosedProxyHint').length), 0, query)
+      assert.equal(await page.getByTestId('startup-notice-closed-proxy').count(), 0, query)
+      await clean(page)
+    } finally { await page.close() }
+  }
 })
 
 test('a failed startup environment check stays out of the way while the manual one still reports', async () => {
@@ -6979,9 +7292,8 @@ test('relay route settings stay confirmed while saving and keep the restart noti
     await settings.getByRole('tab', { name: '网络连接', exact: true }).click()
     const route = page.getByTestId('settings-relay-route-solov')
     await expectRoute(route, 'primary')
-    // 历史账号也有直连了，这一行能选。
-    await expectRouteLocked(page.getByTestId('settings-relay-route-solov-api'), false)
-    await expectRoute(page.getByTestId('settings-relay-route-solov-api'), 'primary')
+    // 两套包互不提对方（yoyo 2026-12-04）：星芒站那套没有历史账号线路那一行。
+    await expect(page.getByTestId('settings-relay-route-solov-api')).toHaveCount(0)
     await page.evaluate(() => window.v2Test.holdNextConfigSave())
     await chooseRoute(route, 'direct')
     await expectRouteLocked(route)
@@ -7077,9 +7389,8 @@ test('relay route settings read nothing stored as auto and offer it first with t
     const route = page.getByTestId('settings-relay-route-solov')
     await expectRoute(route, 'auto')
     assert.deepEqual(await route.getByRole('button').allTextContents(), ['自动（推荐）', '只用线路1', '只用线路2'])
-    assert.deepEqual(await page.getByTestId('settings-relay-route-solov-api').getByRole('button').allTextContents(), ['自动（推荐）', '只用线路1', '只用线路2'])
+    await expect(page.getByTestId('settings-relay-route-solov-api')).toHaveCount(0)
     await page.getByText('选择「自动」时优先使用线路2，无法连接时改用线路1。重新打开星芒后生效，不会切换账号。', { exact: true }).waitFor()
-    await page.getByText('选择「自动」时优先使用线路1，线路1无法连接时改用线路2。重新打开星芒后生效，不会切换账号。', { exact: true }).waitFor()
     assert.equal(await page.getByTestId('settings-relay-relaunch').count(), 0)
     await chooseRoute(route, 'primary')
     await page.getByTestId('settings-relay-relaunch').waitFor()
@@ -7089,6 +7400,16 @@ test('relay route settings read nothing stored as auto and offer it first with t
     await expect.poll(() => page.getByTestId('settings-relay-relaunch').count()).toBe(0)
     await clean(page)
   } finally { await page.close() }
+  // 历史站那套只有历史账号线路那一行，「自动」先走线路1。
+  const history = await open('autoRelay=direct&apiPackage=1&sub2api=1')
+  try {
+    await history.getByTestId('nav-settings').click()
+    await history.getByTestId('page-settings').getByRole('tab', { name: '网络连接', exact: true }).click()
+    assert.deepEqual(await history.getByTestId('settings-relay-route-solov-api').getByRole('button').allTextContents(), ['自动（推荐）', '只用线路1', '只用线路2'])
+    await history.getByText('选择「自动」时优先使用线路1，线路1无法连接时改用线路2。重新打开星芒后生效，不会切换账号。', { exact: true }).waitFor()
+    await expect(history.getByTestId('settings-relay-route-solov')).toHaveCount(0)
+    await clean(history)
+  } finally { await history.close() }
 })
 
 async function settleStartupBootstrap(page) {
@@ -7574,6 +7895,24 @@ for (const [label, code, reason] of [
   } finally { await page.close() }
 })
 
+// 历史站那套包：版本更新卡的「打开下载页」去历史站教程页的同一节（设置页自己读平台能力）。
+test('a history-site package sends the version card download page to the history site', async () => {
+  const page = await open('updateCheckFail=1&apiPackage=1')
+  try {
+    const updates = await openVersionCard(page)
+    await page.evaluate(() => window.v2Test.emit('onUpdateState', {
+      phase: 'error', currentVersion: '0.1.31', availableVersion: '0.1.32', releaseName: null, releaseNotesText: null,
+      checkedAt: new Date().toISOString(), progress: null, failedStep: 'download',
+      error: { code: 'UPDATE_DOWNLOAD_STALLED', message: '连接更新服务器超时，请检查网络后重试。' }, development: true,
+    }))
+    const notice = updates.getByTestId('updates-failure-download')
+    await notice.getByRole('button', { name: '打开下载页', exact: true }).click()
+    const opened = () => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'openExternal').map((entry) => entry.args[0]))
+    await expect.poll(opened).toEqual(['https://docs-sub.solov.cc/guide/manager#download-installers'])
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // 下载停住、自动换直连重下也还是停住：有的公司网关先把整个安装包扣住查完才放行，再点
 //「重新下载」多半还是一样。版本更新卡和首页气泡在「重新下载」旁边多给「打开下载页」；别的下载
 // 失败照旧只给「重新下载」。
@@ -7671,6 +8010,31 @@ test('the version card explains a full disk and still lets the user download', a
     assert.deepEqual(calls.at(-1).args, [{ ignoreDiskSpace: true }])
     await clean(page)
   } finally { await page.close() }
+})
+
+// Linux 版本卡的「查看清理方法」给文件管理器和回收站那段，不给 Windows 的「设置 → 系统 → 存储」和 Mac 的储存空间。
+test('the version card gives Linux its own disk cleanup steps', async () => {
+  for (const [query, expected, absent] of [
+    ['os=linux&updateCheckFail=1', '打开「文件」（文件管理器），清空「回收站」', /Windows|Mac|储存空间/],
+    ['updateCheckFail=1', 'Windows：打开「设置 → 系统 → 存储」', /文件管理器/],
+  ]) {
+    const page = await open(query)
+    try {
+      const updates = await openVersionCard(page)
+      await page.evaluate(() => window.v2Test.emit('onUpdateState', {
+        phase: 'available', currentVersion: '0.1.31', availableVersion: '0.1.32', releaseName: null, releaseNotesText: null,
+        checkedAt: new Date().toISOString(), progress: null, error: null, failedStep: null, development: true,
+        diskShortfall: { neededBytes: 600 * 1024 ** 2, freeBytes: 380 * 1024 ** 2 },
+      }))
+      const notice = updates.getByTestId('updates-disk-shortfall')
+      await notice.getByRole('button', { name: '查看清理方法', exact: true }).click()
+      const text = await notice.getByTestId('updates-disk-cleanup').innerText()
+      assert.ok(text.startsWith(expected), `${query}: ${text}`)
+      assert.doesNotMatch(text, absent)
+      assert.ok(text.endsWith('请前往「设置 › 版本更新」点击「下载更新」。'), text)
+      await clean(page)
+    } finally { await page.close() }
+  }
 })
 
 // 必须更新的门碰上磁盘不够：主进程不下载也不报错，门要说清差多少、给清理步骤，
@@ -8627,6 +8991,7 @@ test('the which-account menus on the CLI and Claude Desktop cards keep every wor
         sourceChoice(tool, 'account', '当前账号', '按用量从当前账号扣费', true),
         sourceChoice(tool, 'official', 'ChatGPT 账号', '使用您的官方订阅登录', false),
         sourceChoice(tool, 'manual', '手动填写密钥', '粘贴在星芒创建的密钥', false),
+        sourceChoice(tool, 'deepseek', 'DeepSeek 开放平台', '使用您的 DeepSeek 密钥', false),
         codexSharedNote,
       ]))
     }
@@ -8653,6 +9018,7 @@ test('the which-account menus on the CLI and Claude Desktop cards keep every wor
         sourceChoice('codex', 'account', '当前账号', '按用量从当前账号扣费', false),
         sourceChoice('codex', 'official', 'ChatGPT 账号', officialDescription, true),
         sourceChoice('codex', 'manual', '手动填写密钥', '粘贴在星芒创建的密钥', false),
+        sourceChoice('codex', 'deepseek', 'DeepSeek 开放平台', '使用您的 DeepSeek 密钥', false),
         codexSharedNote,
       ]))
       await clean(page)
@@ -8866,8 +9232,9 @@ test('the announcement timeline shows title, type, date and note, and only recen
     await detail.getByRole('heading', { name: '图片模型上线' }).waitFor()
     // 跟全软件一样写「今天 14:05」，不写横杠日期（D60）；跑在凌晨两点前时那条是昨天的。
     assert.match(await detail.getByTestId('announcement-detail-meta').textContent(), /^上新(今天|昨天) \d{2}:\d{2} · 2 小时前$/)
-    // 单个换行也要换行：三步说明逐行显示，不挤成一行。
-    assert.equal(await detail.locator('.v2-announcement-content').first().locator('li').count(), 3)
+    // 单个换行也要换行：三步说明逐行显示，不挤成一行。标题是同步画的，正文的 Markdown 排版点开才读进来
+    // （R9，markdown-view.tsx），慢机器上会晚标题一拍，所以等它画出三行再算，不在标题刚出来时就数。
+    await expect(detail.locator('.v2-announcement-content').first().locator('li')).toHaveCount(3)
     await detail.getByTestId('announcement-detail-extra').getByText(/勿发送 API 密钥/).waitFor()
     await detail.getByTestId('announcement-detail-extra').getByRole('link', { name: '联系客服' }).click()
     await expect(dialog.getByTestId('announcement-blocked-link').locator('code')).toHaveText('https://work.weixin.qq.com/kfid/fixture')
@@ -9544,8 +9911,9 @@ test('tools on the backup route follow a switch to a historical account', async 
   } finally { await page.close() }
 })
 
+// 2026-12-04 起一套包只认一种账号：历史账号的这一行只在历史站那套里出现。
 test('relogin on an expired saved account opens the login dialog on that account source with its remembered email, not its nickname', async () => {
-  const page = await open('crossSite=1&rememberedLegacy=1')
+  const page = await open('crossSite=1&rememberedLegacy=1&apiPackage=1')
   try {
     await page.getByTestId('tool-row-codex').waitFor()
     const switcher = await openAccountSwitcher(page)
@@ -9558,15 +9926,15 @@ test('relogin on an expired saved account opens the login dialog on that account
     await dialog.getByRole('heading', { name: '登录历史账号' }).waitFor()
     // 这一行存的是昵称 fixture-user，历史账号却只认注册邮箱：不预填昵称，带出记住的邮箱（#480 复核 F12）。
     await page.waitForFunction(() => document.querySelector('[data-testid="login-account"]')?.value === 'user@example.test')
-    // 取消后当前账号不变，下一次普通登录也不带着刚才那个账号的来源和名字（不串草稿）。
+    // 取消后当前账号不变，下一次普通登录也不带着刚才那一行的名字（不串草稿）：历史站那套平常登录照样只带出记住的邮箱。
     await page.getByTestId('login-cancel').click()
     await dialog.waitFor({ state: 'hidden' })
     assert.equal(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'loginAccount').length), 0)
     await page.evaluate(() => { window.v2Test.fail = ''; window.v2Test.failMessage = '' })
     await page.getByTestId('account-switch').click()
     await page.getByRole('dialog', { name: '切换账号', exact: true }).getByTestId('account-add').click()
-    await page.getByRole('heading', { name: '登录星芒账号' }).waitFor()
-    assert.equal(await page.getByTestId('login-account').inputValue(), '')
+    await page.getByRole('heading', { name: '登录历史账号' }).waitFor()
+    assert.equal(await page.getByTestId('login-account').inputValue(), 'user@example.test')
     await clean(page)
   } finally { await page.close() }
 })
@@ -9745,11 +10113,10 @@ test('the logout prompt says an install in progress keeps going, from either ent
   }
 })
 
-test('explicit historical login uses returned account ownership with customer account-source labels', async () => {
-  const page = await open('guest=1&sub2api=1')
+test('a history-site package login uses returned account ownership with customer account labels', async () => {
+  const page = await open('guest=1&sub2api=1&apiPackage=1')
   try {
     await page.getByTestId('welcome-login').click()
-    await page.getByTestId('auth-source-expand').click()
     await page.getByTestId('login-account').fill('same@example.test')
     await page.getByTestId('login-password').fill('fixture-password')
     await page.getByTestId('auth-agree').check()
@@ -9925,6 +10292,154 @@ test('configuration keeps the current local key by default and saves through the
     assert.equal(actions.some((entry) => ['configureManagedCliKeys', 'saveConfigWithAccountKey', 'revealApiKey', 'listAccountKeyModels'].includes(entry.method)), false)
     assert.deepEqual(actions.find((entry) => entry.method === 'listConfiguredModels').args, ['codex'])
     assert.equal(await page.evaluate(() => localStorage.getItem(`xingmang-v2:provider-source:v1:${encodeURIComponent('https://xm.solov.cc')}:codex`)), null)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// Codex 第四种来源「DeepSeek 开放平台」（2026-12-01 yoyo 回「DS正式文案确认」）：四张卡两行两列；密钥先在本机按格式拦，
+// 再由主进程替客户问 DeepSeek；保存发的是带 source 的那一种，首页来源牌跟着换。
+test('Codex switches to the DeepSeek platform with the customer key once the host has verified it', async () => {
+  const page = await open('allInstalled=1')
+  try {
+    await openToolConfiguration(page)
+    const dialog = page.getByTestId('config-dialog')
+    assert.match(await page.getByTestId('tool-source').getAttribute('class'), /\bis-grid\b/)
+    assert.match(await page.getByTestId('tool-source-deepseek').innerText(), /^DeepSeek 开放平台\s+使用您在 DeepSeek 开放平台创建的密钥，费用由 DeepSeek 结算$/)
+    await page.getByTestId('tool-source-deepseek').click()
+    assert.equal(await page.getByTestId('tool-source-deepseek').getAttribute('aria-checked'), 'true')
+    const secret = page.getByTestId('tool-deepseek-secret')
+    assert.equal(await secret.getAttribute('placeholder'), '请粘贴 DeepSeek 开放平台密钥（以 sk- 开头）')
+    assert.equal(await secret.getAttribute('type'), 'password')
+    assert.equal((await page.getByTestId('tool-deepseek-keys').innerText()).trim(), '前往 DeepSeek 开放平台创建密钥')
+    const model = page.getByTestId('tool-deepseek-model')
+    assert.equal(await model.inputValue(), 'deepseek-flash')
+    assert.deepEqual(await model.locator('option').evaluateAll((options) => options.map((option) => [option.value, option.textContent])),
+      [['deepseek-flash', 'DeepSeek-Flash（推荐，支持图片识别）'], ['deepseek-v4-pro', 'DeepSeek-V4-Pro']])
+    assert.equal((await page.getByTestId('tool-deepseek-note').innerText()).trim(), '此方式不扣除当前账号余额，费用由 DeepSeek 按实际用量从您的 DeepSeek 账户扣除。')
+    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '检测并保存')
+
+    // 没填、格式不对：本机就拦下，不去问 DeepSeek。
+    await page.getByTestId('tool-save-config').click()
+    await dialog.getByText('请输入 DeepSeek 密钥', { exact: true }).waitFor()
+    await secret.fill('sk-short')
+    await page.getByTestId('tool-deepseek-verify').click()
+    await dialog.getByText('DeepSeek 密钥格式不正确，请复制完整的密钥', { exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => ['checkCodexDeepSeekKey', 'saveConfig'].includes(entry.method))), false)
+
+    const key = 'sk-fixturedeepseek0123456789abcdef'
+    await secret.fill(`  ${key}​ `)
+    await page.getByTestId('tool-deepseek-verify').click()
+    await expect(page.getByTestId('tool-deepseek-ok')).toHaveText('密钥验证通过，可使用 DeepSeek-Flash 与 DeepSeek-V4-Pro')
+    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '保存配置')
+    // 改了密钥就不算验证过。
+    await secret.fill(`${key}x`)
+    assert.equal(await page.getByTestId('tool-deepseek-ok').count(), 0)
+    await secret.fill(key)
+    await page.getByTestId('tool-deepseek-verify').click()
+    await page.getByTestId('tool-deepseek-ok').waitFor()
+    await model.selectOption('deepseek-v4-pro')
+    await page.getByTestId('tool-deepseek-ok').waitFor()
+
+    await page.getByTestId('tool-deepseek-keys').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'openExternal'))
+    assert.equal(await dialog.isVisible(), true)
+
+    await openConfigAdvanced(page)
+    assert.match(await page.getByTestId('tool-save-summary').innerText(), /^来源：DeepSeek 开放平台\s+模型：DeepSeek-V4-Pro$/)
+    await dialog.getByText('当前账号、ChatGPT 与 DeepSeek 开放平台各自保留独立配置；切换来源时，将优先恢复该来源上次保存的自定义设置。', { exact: true }).waitFor()
+    assert.doesNotMatch(await dialog.innerText(), /星芒与 ChatGPT/)
+
+    await page.getByTestId('tool-save-config').click()
+    await waitForSavedConfiguration(page)
+    const calls = await page.evaluate(() => window.v2Test.calls)
+    assert.deepEqual(calls.filter((entry) => entry.method === 'checkCodexDeepSeekKey').map((entry) => entry.args), [[`  ${key}​ `], [key]])
+    assert.deepEqual(calls.filter((entry) => entry.method === 'openExternal').map((entry) => entry.args), [['https://platform.deepseek.com/api_keys']])
+    assert.deepEqual(calls.filter((entry) => entry.method === 'saveConfig').map((entry) => entry.args[0]), [
+      { provider: 'codex', source: 'deepseek', apiKey: key, model: 'deepseek-v4-pro', mode: 'merge' },
+    ])
+    assert.equal(calls.some((entry) => ['configureManagedCliKeys', 'saveConfigWithAccountKey', 'revealApiKey', 'listModels'].includes(entry.method)), false)
+    for (const tool of ['codex', 'codexDesktop']) await expect(page.getByTestId(`tool-${tool}-source`)).toHaveText('DeepSeek')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('a DeepSeek key the host turns down says why where it belongs and saves nothing', async () => {
+  const page = await open('allInstalled=1')
+  try {
+    await openToolConfiguration(page)
+    const dialog = page.getByTestId('config-dialog')
+    await page.getByTestId('tool-source-deepseek').click()
+    await page.getByTestId('tool-deepseek-secret').fill('sk-fixturedeepseek0123456789abcdef')
+    // 经 IPC 过桥后带着通道前缀，认的是主进程那几句原话。
+    await page.evaluate(() => {
+      window.v2Test.fail = 'checkCodexDeepSeekKey'
+      window.v2Test.failMessage = "Error invoking remote method 'config:check-deepseek-key': DeepSeekKeyCheckError: DeepSeek 密钥无效，请前往 DeepSeek 开放平台核对后重新输入"
+    })
+    await page.getByTestId('tool-deepseek-verify').click()
+    await page.getByTestId('tool-deepseek-secret').evaluate((input) => input.getAttribute('aria-invalid')).then((value) => assert.equal(value, 'true'))
+    await dialog.getByText('DeepSeek 密钥无效，请前往 DeepSeek 开放平台核对后重新输入', { exact: true }).waitFor()
+    assert.equal(await page.getByTestId('tool-deepseek-ok').count(), 0)
+    // 余额不足、连不上不是密钥本身的问题，放在底下的红框里；保存时主进程再问一次没过，配置不动、窗口不关。
+    await page.evaluate(() => {
+      window.v2Test.fail = 'saveConfig'
+      window.v2Test.failMessage = "Error invoking remote method 'config:save': DeepSeekKeyCheckError: DeepSeek 账户余额不足，请前往 DeepSeek 开放平台充值"
+    })
+    await page.getByTestId('tool-save-config').click()
+    await expect(dialog.getByRole('alert').filter({ hasText: 'DeepSeek 账户余额不足' })).toHaveText('DeepSeek 账户余额不足，请前往 DeepSeek 开放平台充值')
+    assert.equal(await dialog.isVisible(), true)
+    await expect(page.getByTestId('tool-codex-source')).toHaveText('当前账号')
+    await page.evaluate(() => { window.v2Test.fail = '' })
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 首页来源菜单里那一项：没在用的点了打开配置框、替他选好那张卡（还没保存过，底栏不是「完成」）；已经在用的，
+// 来源牌写 DeepSeek 开放平台，密钥那一格空着就沿用原来那把，「…」里能一键改回当前账号。
+test('the DeepSeek platform item on the home menu opens the configuration on that card and keeps the key in use', async () => {
+  let page = await open('allInstalled=1')
+  try {
+    await page.getByTestId('tool-codex-source').click()
+    await page.getByTestId('tool-codex-source-deepseek').click()
+    await page.getByTestId('config-dialog').waitFor()
+    assert.equal(await page.getByTestId('tool-source-deepseek').getAttribute('aria-checked'), 'true')
+    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '检测并保存')
+    await page.getByTestId('config-dialog').getByRole('button', { name: '取消', exact: true }).click()
+    await page.getByTestId('config-dialog').waitFor({ state: 'hidden' })
+    // Claude Code 没有这一项。
+    await page.getByTestId('tool-claude-source').click()
+    await page.getByTestId('tool-claude-source-manual').waitFor()
+    assert.equal(await page.getByTestId('tool-claude-source-deepseek').count(), 0)
+    await page.keyboard.press('Escape')
+    await clean(page)
+  } finally { await page.close() }
+
+  page = await open('allInstalled=1&codexDeepSeek=1')
+  try {
+    await expect(page.getByTestId('tool-codex-source')).toHaveText('DeepSeek')
+    // 不是「别家的密钥」：不挂「无法打开」「其他来源配置」，照常能打开。
+    for (const badge of ['无法打开', '其他来源配置']) assert.equal(await page.getByTestId('tool-row-codex').getByText(badge, { exact: true }).count(), 0)
+    await expect(page.getByTestId('tool-codex-primary')).toHaveText('打开')
+    await openToolConfiguration(page)
+    assert.equal(await page.getByTestId('tool-source-deepseek').getAttribute('aria-checked'), 'true')
+    assert.equal(await page.getByTestId('tool-deepseek-secret').getAttribute('placeholder'), 'sk-de••••cdef')
+    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '完成')
+    // 不填密钥也能验证、换型号保存：空着交给主进程沿用 Codex 里那把，明文不回界面。
+    await page.getByTestId('tool-deepseek-verify').click()
+    await page.getByTestId('tool-deepseek-ok').waitFor()
+    await page.getByTestId('tool-deepseek-model').selectOption('deepseek-v4-pro')
+    await page.getByTestId('tool-save-config').click()
+    await waitForSavedConfiguration(page)
+    const calls = await page.evaluate(() => window.v2Test.calls)
+    assert.deepEqual(calls.filter((entry) => entry.method === 'checkCodexDeepSeekKey').map((entry) => entry.args), [['']])
+    assert.deepEqual(calls.filter((entry) => entry.method === 'saveConfig').map((entry) => entry.args[0]), [
+      { provider: 'codex', source: 'deepseek', apiKey: '', model: 'deepseek-v4-pro', mode: 'merge' },
+    ])
+    assert.equal(calls.some((entry) => entry.method === 'revealApiKey'), false)
+    // 「…」里一键改回当前账号，来源牌跟着换回。
+    await page.getByTestId('tool-row-codex').getByRole('button', { name: '更多操作' }).click()
+    await page.getByTestId('tool-codex-switch-account').click()
+    await expect(page.getByTestId('tool-codex-source')).toHaveText('当前账号')
+    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'switchAccountSource').map((entry) => entry.args)), [['codex', 'account']])
     await clean(page)
   } finally { await page.close() }
 })
@@ -10147,7 +10662,7 @@ test('explicit automatic key configuration shows the right group and adopts the 
     await openConfigAdvanced(page)
     assert.match(await page.getByTestId('tool-save-summary').innerText(), /xingmang-desktop-codex[\s\S]*Codex_pro[\s\S]*保存时自动准备/)
     // The automatic key has no models to list until it is written, so the one button saves and then lists them.
-    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '保存并检测')
+    assert.equal((await page.getByTestId('tool-save-config').innerText()).trim(), '检测并保存')
     await page.getByTestId('tool-save-config').click()
     await page.getByTestId('tool-save-detect-notice').waitFor()
     await page.getByTestId('config-dialog').getByRole('button', { name: '取消', exact: true }).click()
@@ -10265,50 +10780,18 @@ test('Chinese locale can be retried after a runtime failure without mistaking th
   } finally { await page.close() }
 })
 
-test('asks once before opening Codex with the Chinese runtime patch and remembers the refusal', async () => {
-  const page = await open('chineseAsk=1')
+// 2026-12-02 yoyo 亲手同意 Codex 默认开调试口：没回答过的不再问，直接打开（主进程按中文补丁默认打上）。
+test('opens Codex straight away without asking about the Chinese runtime patch when it was never answered', async () => {
+  const page = await open('chineseUnanswered=1')
   try {
     await page.getByTestId('tool-codexDesktop-primary').click()
-    await page.getByRole('heading', { name: '是否将 Codex 界面显示为中文？' }).waitFor()
-    assert.equal(await page.evaluate(() => window.v2Test.calls.filter((call) => call.method === 'launchCodexDesktop').length), 0)
-    // 开端口是安全取舍：焦点落在「先不用」，两个按钮都不是主按钮。
-    const decline = page.getByTestId('codex-chinese-decline')
-    await page.waitForFunction(() => document.activeElement?.getAttribute('data-testid') === 'codex-chinese-decline')
-    assert.equal(await decline.innerText(), '暂不使用')
-    assert.equal(await page.getByTestId('codex-chinese-enable').innerText(), '显示中文')
-    for (const button of [decline, page.getByTestId('codex-chinese-enable')]) {
-      assert.equal(await button.evaluate((element) => element.classList.contains('xm-btn-primary')), false)
-    }
-    const question = await page.getByRole('dialog', { name: '是否将 Codex 界面显示为中文？' }).innerText()
-    assert.doesNotMatch(question, /调试端口/)
-    assert.match(question, /Codex 关闭时通道随之关闭。/)
-    // 照实说同机别的程序和账户也连得上（#1067），共用电脑的劝先不用。
-    assert.match(question, /通道开启期间，本机其他程序和用户也可连接并控制 Codex；多人共用电脑时，建议选择「暂不使用」。中文界面仅在从星芒打开时生效，直接点击 Codex 图标打开仍为英文。/)
-    assert.doesNotMatch(question, /只有这台电脑自己能连/)
-
-    await decline.click()
     await page.waitForFunction(() => window.v2Test.calls.some((call) => call.method === 'launchCodexDesktop'))
-    assert.deepEqual(await page.evaluate(() => window.v2Test.calls
-      .filter((call) => call.method === 'saveSettings' && call.args[0]?.codexDesktopChineseRuntimePatch !== undefined)
-      .map((call) => call.args[0].codexDesktopChineseRuntimePatch)), ['disabled'])
-    await page.getByRole('heading', { name: '是否将 Codex 界面显示为中文？' }).waitFor({ state: 'hidden' })
-
-    await page.getByTestId('tool-codexDesktop-primary').click()
-    await page.waitForFunction(() => window.v2Test.calls.filter((call) => call.method === 'launchCodexDesktop').length === 2)
     assert.equal(await page.getByRole('heading', { name: '是否将 Codex 界面显示为中文？' }).count(), 0)
-    await clean(page)
-  } finally { await page.close() }
-})
-
-test('turns the Chinese runtime patch on through the locale path when the one-time question is accepted', async () => {
-  const page = await open('chineseAsk=1')
-  try {
-    await page.getByTestId('tool-codexDesktop-primary').click()
-    await page.getByRole('button', { name: '显示中文', exact: true }).click()
-    await page.waitForFunction(() => window.v2Test.calls.some((call) => call.method === 'launchCodexDesktop'))
-    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((call) => call.method === 'setCodexDesktopLocale').map((call) => call.args)), [['zh-CN']])
+    assert.equal(await page.getByTestId('codex-chinese-decline').count(), 0)
+    // 不替客户写答案：没回答过的留着没回答，以后点「跟随系统语言」才记成关。
     assert.equal(await page.evaluate(() => window.v2Test.calls
       .some((call) => call.method === 'saveSettings' && call.args[0]?.codexDesktopChineseRuntimePatch !== undefined)), false)
+    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((call) => call.method === 'setCodexDesktopLocale').map((call) => call.args)), [])
     await clean(page)
   } finally { await page.close() }
 })
@@ -11790,7 +12273,7 @@ test('the cut-off network row offers the route setting while the startup restore
 
 // 直连适配第二步起历史账号也能选直连：它的「去处理」翻到「历史账号线路」那一行。
 test('a cut-off network row takes a historical account to its own route setting', async () => {
-  const page = await open('sub2api=1')
+  const page = await open('apiPackage=1&sub2api=1')
   try {
     await stubCutOffNetwork(page, 'solov-api')
     await page.getByTestId('nav-health').click()
@@ -11855,13 +12338,14 @@ test('the DNS and proxy rows open the system settings and the wrong fixed line g
 
 // 顶部搜索能搜到设置里的每一行，靠的是每一行都带着注册表里的 id。这里把注册表和
 // 页面对一遍：这台电脑该有的行（含批09 并进来的游戏加速、工具配置备份、版本卡三张卡）一行不少、
-// 次序一样，不该有的（Windows 上 Mac 才有的那行「卸载星芒」、不支持自动更新时的「自动下载更新」）不出现。
+// 次序一样，不该有的（Windows 上 Mac 才有的那行「卸载星芒」、不支持自动更新时的「自动下载更新」、
+// 星芒站那套里历史账号的线路）不出现。
 test('every settings row the search can name is on the settings page, in the registry order', async () => {
   const page = await open()
   try {
     const groups = await page.evaluate(async () => {
       const { settingsGroups, settingsItems } = await import('/src/renderer-v2/registry/business.ts')
-      return settingsGroups.map((group) => ({ label: group.label, ids: settingsItems.filter((item) => item.group === group.value && item.when !== 'mac' && item.when !== 'autoUpdate').map((item) => item.id) }))
+      return settingsGroups.map((group) => ({ label: group.label, ids: settingsItems.filter((item) => item.group === group.value && item.when !== 'mac' && item.when !== 'autoUpdate' && item.when !== 'historyPackage').map((item) => item.id) }))
     })
     await page.getByTestId('nav-settings').click()
     const settings = page.getByTestId('page-settings')
@@ -11942,9 +12426,9 @@ test('the check page lists problems first, folds the passing items into their na
     await page.getByTestId('nav-health').click()
     const health = page.getByTestId('page-health')
     await health.getByTestId('health-row-CLI_CODEX').waitFor()
-    // 页头：先「导出检查报告」，再主按钮「重新检查」；页底不再有导出。
+    // 页头：先「导出检查报告」，再主按钮「重新检查」，完成后附「带着检查结果找客服」；页底不再有导出。
     const head = await health.locator('.xm-page-head button').evaluateAll((buttons) => buttons.map((button) => button.textContent.trim()))
-    assert.deepEqual(head, ['导出检查报告', '重新检查'])
+    assert.deepEqual(head, ['导出检查报告', '重新检查', '带着检查结果找客服'])
     assert.equal(await health.getByRole('button', { name: '导出检查报告', exact: true }).count(), 1)
     // 结论一行：几项需要处理，什么时候查的、一共几项。
     const summary = health.getByTestId('health-summary')
@@ -12354,7 +12838,7 @@ test('tutorial copies the first Codex message and offers manual copying when cli
 })
 
 test('tutorial installation guides open the Mac desktop chapter and clear previous searches on every visit', async () => {
-  const page = await open('os=mac&externalUnsupported=opencode')
+  const page = await open('os=mac&externalUnsupported=claudeDesktop')
   try {
     await page.getByTestId('nav-tutorial').click()
     const tutorial = page.getByTestId('page-tutorial')
@@ -12366,7 +12850,7 @@ test('tutorial installation guides open the Mac desktop chapter and clear previo
       await search.fill(query)
       await expect(tutorial.getByTestId('tutorial-cards')).toBeVisible()
       await page.getByTestId('nav-home').click()
-      const guide = page.getByTestId('tool-opencode-primary')
+      const guide = page.getByTestId('tool-claudeDesktop-primary')
       await expect(guide).toHaveText('安装指南')
       await guide.click()
       await expect(tutorial.getByTestId('tutorial-article').getByRole('heading', { level: 2 })).toHaveText('Mac 上装桌面端')

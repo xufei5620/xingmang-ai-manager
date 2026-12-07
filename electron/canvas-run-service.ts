@@ -7,7 +7,8 @@ import type {
   CanvasRunRecord,
   CanvasRunScope,
 } from './canvas-run-contract'
-import { computeCanvasGraphRevision } from './canvas-fingerprint'
+import type { CanvasImageDownloadRetryResult } from './canvas-contract'
+import { canvasImageCandidateCacheKey, computeCanvasGraphRevision } from './canvas-fingerprint'
 import {
   canvasRunDescendants,
   canvasRunDesktopUnsupportedReason,
@@ -19,9 +20,24 @@ import {
 import type { CanvasRunStore } from './canvas-run-store'
 import type { CanvasRunPreparationBroker, CanvasRunPreparationCompletion } from './canvas-run-preparations'
 import type { CanvasRunChargeChecker } from './canvas-run-charges'
+import { aiImageKeptInMemoryMessage, aiImageKeptUnsavedMessage, type AiImageService } from './ai-image-service'
+import { aiImageDownloadMessages } from './ai-image-download-messages'
+import {
+  applyRecoveredImageDownload,
+  canvasRunImageRequestId,
+  canvasRunRecoveredCandidates,
+  heldImageDownloadAttempts,
+  markRecoverableImageDownloads,
+} from './canvas-run-download-recovery'
 
 export interface CanvasRunServiceOptions {
   store: Pick<CanvasRunStore, 'initializeUser' | 'listRuns' | 'getRun' | 'getAssetLineage' | 'listAssetIdsByLineage' | 'saveRun' | 'resolveCache' | 'storeCache' | 'resolveAssetOrigin' | 'reconcileAssets'>
+    & Partial<Pick<CanvasRunStore, 'updateRun'>>
+  /**
+   * The canvas image service's held links (重新下载). Without it no node is
+   * marked recoverable and a request to download again is refused.
+   */
+  heldDownloads?: Pick<AiImageService, 'hasHeldDownload' | 'retryDownload'>
   executors: CanvasNodeExecutors
   /** The frames this service's frame-extract executor waits on; the page answers through completePreparation. */
   preparations?: Pick<CanvasRunPreparationBroker, 'complete'>
@@ -67,6 +83,31 @@ interface ActiveRun {
    * back so a reloaded page can still answer.
    */
   imagePreparations?: CanvasImagePreparation[]
+}
+
+/** 画布这次运行还有节点没跑完时点「重新下载」（yoyo 2026-12-01 回「重下按钮改」确认的字）。 */
+export const canvasRunRecoveryBusyMessage = '请等待当前运行结束后再重新下载'
+
+/**
+ * 没补回来的原因换成画布认的结果：网断了这类还能再点；链接没了、换了账号、图已经暂存着（主进程会自己存进去）
+ * 都不用再点。认不出的原样抛出去，画布照原话说、按钮留着。
+ */
+export function canvasImageDownloadRetryFailure(error: unknown): CanvasImageDownloadRetryResult {
+  const message = error instanceof Error ? error.message : ''
+  if (message === canvasRunRecoveryBusyMessage) return { outcome: 'busy', message }
+  if (message === aiImageDownloadMessages.retryFailed) return { outcome: 'failed', message, retryable: true }
+  if ([aiImageDownloadMessages.expired, aiImageDownloadMessages.accountChanged, aiImageKeptUnsavedMessage, aiImageKeptInMemoryMessage].includes(message)) {
+    return { outcome: 'failed', message, retryable: false }
+  }
+  throw error
+}
+
+export interface CanvasRunRecoveryInput {
+  userId: number
+  ownerId: number
+  projectId?: string
+  runId: string
+  nodeId: string
 }
 
 export interface CanvasRunPublication {
@@ -251,6 +292,86 @@ export function createCanvasRunService(options: CanvasRunServiceOptions) {
     return () => listeners.delete(listener)
   }
 
+  function isHeldFor(userId: number, projectId: string | undefined): (requestId: string) => boolean {
+    const held = options.heldDownloads
+    return held ? (requestId) => held.hasHeldDownload(userId, requestId, projectId) : () => false
+  }
+
+  // 只有这个进程里、同一个账号出的图才可能还记着链接；记录文件里读出来的标记一律去掉再按内存重标。
+  // Marked once the record is terminal, not once the run has left `active`:
+  // the canvas reads the run on its terminal event, which can arrive before
+  // that, and a click in between is told to wait (recoverOnce).
+  function withRecoverableDownloads(run: CanvasRunRecord, userId: number): CanvasRunRecord {
+    return run.status === 'running' ? run : markRecoverableImageDownloads(run, isHeldFor(userId, run.projectId))
+  }
+
+  // One recovery at a time per run: two nodes of one run filled in at once
+  // would each write back the other's run without its picture.
+  const recoveries = new Map<string, Promise<void>>()
+
+  /**
+   * 「重新下载」：照记着的链接把这个节点没下下来的图再下一次，补进那次运行的记录。不发生图请求，不扣费。
+   * 运行还没结束、或这个节点正被另一次运行占着时不动，免得跟正在写的记录互相覆盖。
+   */
+  async function recoverImageDownload(input: CanvasRunRecoveryInput): Promise<CanvasImageDownloadRetryResult> {
+    const key = JSON.stringify([input.userId, input.runId])
+    const previous = recoveries.get(key) ?? Promise.resolve()
+    const current = previous.catch(() => undefined).then(() => recoverOnce(input))
+    const settled = current.catch(() => undefined)
+    recoveries.set(key, settled)
+    void settled.then(() => { if (recoveries.get(key) === settled) recoveries.delete(key) })
+    try {
+      await current
+      return { outcome: 'recovered' }
+    } catch (error) {
+      return canvasImageDownloadRetryFailure(error)
+    }
+  }
+
+  async function recoverOnce(input: CanvasRunRecoveryInput): Promise<void> {
+    const held = options.heldDownloads
+    if (!held || !options.store.updateRun) throw new Error(aiImageDownloadMessages.expired)
+    if (active.has(input.runId) || nodeLocks.has(nodeLockId(activeRunLockKey(input), input.nodeId))) {
+      throw new Error(canvasRunRecoveryBusyMessage)
+    }
+    const run = await options.store.getRun(input.userId, input.runId)
+    if (!run || run.projectId !== input.projectId) throw new Error(aiImageDownloadMessages.expired)
+    if (run.status === 'running') throw new Error(canvasRunRecoveryBusyMessage)
+    const attempts = heldImageDownloadAttempts(run, input.nodeId, isHeldFor(input.userId, run.projectId))
+    if (attempts.length === 0) throw new Error(aiImageDownloadMessages.expired)
+    const node = run.nodes.find((entry) => entry.nodeId === input.nodeId)!
+    let failure: unknown
+    for (const attempt of attempts) {
+      let assets: Awaited<ReturnType<typeof held.retryDownload>>
+      try {
+        assets = await held.retryDownload(input.userId, canvasRunImageRequestId(attempt.attemptId), run.projectId)
+      } catch (error) {
+        // 网断了时后面几张也一样下不下来，不必再等一轮。
+        failure = error
+        break
+      }
+      const at = (options.now?.() ?? new Date()).toISOString()
+      const candidates = canvasRunRecoveredCandidates(attempt, assets, at, randomUUID)
+      if (candidates.length === 0) continue
+      // Written onto the run as it stands now, not the copy read above: the
+      // charge check may have written its 实扣 while the picture downloaded.
+      await options.store.updateRun(input.userId, input.runId, (latest) => applyRecoveredImageDownload(latest, input.nodeId, attempt.attemptId, candidates, at).changed)
+      try {
+        await options.store.storeCache(input.userId, {
+          version: run.version,
+          fingerprint: attempt.imageBatch ? canvasImageCandidateCacheKey(attempt.fingerprint, attempt.imageBatch.index) : attempt.fingerprint,
+          nodeKind: node.kind,
+          candidate: candidates[0],
+          createdAt: at,
+          lastUsedAt: at,
+        })
+      } catch {
+        // As in the run engine: the run record keeps the picture either way.
+      }
+    }
+    if (failure !== undefined) throw failure
+  }
+
   // Only a run still going in this process, under the same account, waits on
   // pictures; whatever a record read from the file says is dropped.
   function withImagePreparations(run: CanvasRunRecord, userId: number): CanvasRunRecord {
@@ -264,11 +385,11 @@ export function createCanvasRunService(options: CanvasRunServiceOptions) {
     initializeUser: (userId: number) => options.store.initializeUser(userId),
     listRuns: async (userId: number, projectId?: string) => {
       const runs = await options.store.listRuns(userId)
-      return (projectId ? runs.filter((run) => run.projectId === projectId) : runs).map((run) => withImagePreparations(run, userId))
+      return (projectId ? runs.filter((run) => run.projectId === projectId) : runs).map((run) => withRecoverableDownloads(withImagePreparations(run, userId), userId))
     },
     getRun: async (userId: number, runId: string) => {
       const run = await options.store.getRun(userId, runId)
-      return run ? withImagePreparations(run, userId) : run
+      return run ? withRecoverableDownloads(withImagePreparations(run, userId), userId) : run
     },
     getAssetLineage: (userId: number, assetIds: readonly string[]) => options.store.getAssetLineage(userId, assetIds),
     listAssetIdsByLineage: (userId: number, selector: { runId?: string; nodeId?: string }) => options.store.listAssetIdsByLineage(userId, selector),
@@ -286,6 +407,7 @@ export function createCanvasRunService(options: CanvasRunServiceOptions) {
       }
       await options.preparations.complete(userId, completion)
     },
+    recoverImageDownload,
     cancel,
     cancelOwner,
     cancelUser,

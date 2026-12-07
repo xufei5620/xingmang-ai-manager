@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { diagnosticGroup, diagnosticStateLabel, groupDiagnostics } from './diagnostic-group'
+import { diagnosticGroup, diagnosticStateLabel, diagnosticsCountsOf, groupDiagnostics } from './diagnostic-group'
 
 describe('diagnosticGroup', () => {
   it('puts passing items in the 正常 group whatever they are', () => {
@@ -80,6 +80,13 @@ describe('groupDiagnostics with the connection settings of tools that are not in
     expect(groups.problem.map((item) => item.code)).toEqual(['PROVIDER_CODEX'])
   })
 
+  it('puts the missing Codex settings under 可选 where the computer lists no Codex desktop app at all', () => {
+    // Linux 上打不开 Codex 桌面端，主进程不出那一项（Linux 首发盘点 C）：没装 Codex CLI 时这行照旧归「可选」。
+    const groups = groupDiagnostics([cli('CODEX', false), noSettings('CODEX')])
+    expect(groups.problem.map((item) => item.code)).toEqual([])
+    expect(groups.optional.map((item) => item.code)).toEqual(['CLI_CODEX', 'PROVIDER_CODEX'])
+  })
+
   it('keeps half-written settings, and settings of a CLI whose check failed, under 需要处理', () => {
     const groups = groupDiagnostics([
       cli('GROK', false),
@@ -98,5 +105,17 @@ describe('diagnosticStateLabel', () => {
     expect(diagnosticStateLabel('warn')).toBe('需留意')
     expect(diagnosticStateLabel('fail')).toBe('待处理')
     expect(diagnosticStateLabel('error')).toBe('待处理')
+  })
+})
+
+describe('diagnosticsCountsOf', () => {
+  it('hands on the check page count of items to handle along with the three states', () => {
+    const items = [
+      { code: 'XINGMANG_NETWORK', state: 'pass' },
+      { code: 'PROXY_ENVIRONMENT', state: 'warn', details: { fix: 'clear-user-proxy', port: 7890 } },
+      { code: 'RUNTIME_PYTHON', state: 'warn', details: { installed: false } },
+      { code: 'CLI_CODEX', state: 'fail' },
+    ]
+    expect(diagnosticsCountsOf({ counts: { warn: 2, fail: 1, error: 0 }, items })).toEqual({ warn: 2, fail: 1, error: 0, problem: 2 })
   })
 })

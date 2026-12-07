@@ -322,6 +322,50 @@ export function balancePurchaseLine(balanceUsd: number | null, plan: Pick<Accoun
 }
 
 /**
+ * 余额不足以购买美元标价套餐时，向上取整给出最少还需充值的整美元差额；其余情况返回 null。
+ */
+export function balancePurchaseShortfallUsd(balanceUsd: number | null, plan: Pick<AccountSubscriptionPlan, 'priceAmount' | 'currency'>): number | null {
+  if (balanceUsd === null || (plan.currency || 'USD').toUpperCase() !== 'USD') return null
+  const missing = Math.round((plan.priceAmount - balanceUsd) * 100) / 100
+  return missing > 0 ? Math.max(1, Math.ceil(missing)) : null
+}
+
+/**
+ * 「去充值差额」往充值框里填的数。不带倍数的账号（星芒账号）档位就是到账美元，差多少填多少；
+ * 带倍数的账号（历史账号）档位是人民币实付、到账 = 实付 × 倍数，要按倍数折回去再向上取整，
+ * 否则倍数小于 1 时充完还是不够。不低于这个渠道的最低充值额。
+ */
+export function shortfallTopupAmount(shortfallUsd: number, minimum: number, creditMultiplier?: number): number {
+  // 先按分取整再向上取整，免得 2 ÷ 0.5 这类算出 4.0000001 被抬成 5。
+  const needed = creditMultiplier === undefined ? shortfallUsd : Math.ceil(Math.round(shortfallUsd / creditMultiplier * 100) / 100)
+  return Math.max(Math.ceil(needed), minimum)
+}
+
+/**
+ * 当后台按充值档位配置了阶梯赠送时，找出比当前输入金额更高、且赠送比例严格更高一级的最小档位，
+ * 用于在「本次充值」摘要下方提示用户差一点即可享受更高赠送。
+ */
+export function nextTopupBonusIncentive(
+  amount: number,
+  offer: { discounts?: Record<string, number> | null; creditMultiplier?: number } | null | undefined,
+): { targetAmount: number; gap: number; percent: number } | null {
+  if (!offer || offer.creditMultiplier !== undefined || !offer.discounts) return null
+  if (!Number.isSafeInteger(amount) || amount <= 0) return null
+  const currentPercent = topupGift(amount, offer)?.percent ?? 0
+  const candidates = Object.keys(offer.discounts)
+    .map((key) => Number(key))
+    .filter((target) => Number.isSafeInteger(target) && target > amount)
+    .sort((left, right) => left - right)
+  for (const target of candidates) {
+    const gift = topupGift(target, offer)
+    if (gift && gift.percent > currentPercent) {
+      return { targetAmount: target, gap: target - amount, percent: gift.percent }
+    }
+  }
+  return null
+}
+
+/**
  * 买套餐的框里摆的套餐，跟后台这一刻的比出来的结果：price = 价格或币种变了；terms = 价格没变，
  * 时长、额度或额度重置的规矩变了；gone = 列表里已经没有这个套餐（下架了）。
  */

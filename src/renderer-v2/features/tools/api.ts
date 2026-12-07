@@ -27,6 +27,7 @@ import { withoutRetiredSessions, type CliLaunchChoice } from './recent-workspace
 import { usageCalendarDate, usageDateRange } from '../../../../electron/usage-date-range'
 import { accountScope } from '../../account-context'
 import type { ActiveProviderId } from '../../../../electron/catalog'
+import { deepSeekPlatformApiKeysUrl, type DeepSeekCodexModel } from '../../../../electron/deepseek-platform'
 
 /** 工具页一次读取里互相独立的三块。 */
 export type ToolboxPartition = 'system' | 'config' | 'platform'
@@ -255,6 +256,7 @@ export function createToolsApi(bridge: XingmangApi) {
     installAntigravity: (target: AntigravityTarget) => bridge.installAntigravity(target),
     openAntigravityDesktop: () => bridge.openAntigravityDesktop(),
     openAntigravityCli: (workspace: string) => bridge.openAntigravityCli(workspace),
+    switchAntigravitySource: (target: AccountSourceTarget) => bridge.switchAntigravitySource(target),
     chooseWorkspace: (options?: ChooseWorkspaceOptions) => options === undefined ? bridge.chooseWorkspace() : bridge.chooseWorkspace(options),
     // 首页「最近」卡只显示 3 条,但同一份记录还要推出每个工具最近用过的目录(N7),
     // 一页 3 条不够铺开几个工具。主进程本来就把全部会话读出来再切片,页大一点不多花钱。
@@ -277,8 +279,16 @@ export function createToolsApi(bridge: XingmangApi) {
     openConfigDirectory: (tool: ToolId) => bridge.openProviderConfigDirectory(providerFor(tool)),
     // 只传会话 id：工作目录由主进程从记录里取并校验，渲染层不传任意路径。
     openSessionDirectory: (sessionId: string) => bridge.openProviderSessionDirectory(sessionId),
+    /** 首页「画图技能为旧版本」那句的「更新」：不带参数，换哪几份由主进程照随包的文件定。 */
+    updateImageSkill: () => bridge.updateImageSkill(),
     saveManual: (input: Parameters<XingmangApi['saveConfig']>[0]) => bridge.saveConfig(input),
     saveAccountKey: (input: Parameters<XingmangApi['saveConfigWithAccountKey']>[0]) => bridge.saveConfigWithAccountKey(input),
+    // Codex 的「DeepSeek 开放平台」来源。验证由主进程替客户问 DeepSeek 一次（列型号，不扣钱）；保存时主进程还会再问
+    // 一次再写。密钥空着 = 沿用 Codex 里现在那把 DeepSeek 密钥（明文不回渲染层）。
+    checkDeepSeekKey: (apiKey: string) => bridge.checkCodexDeepSeekKey(apiKey),
+    saveDeepSeek: (input: { apiKey: string; model: DeepSeekCodexModel; mode: 'merge' | 'reset' }) => bridge.saveConfig({ provider: 'codex', source: 'deepseek', ...input }),
+    // 只开 DeepSeek 开放平台创建密钥那一页，地址写死；主进程的外链白名单全等匹配同一条（I12）。
+    openDeepSeekKeys: () => bridge.openExternal(deepSeekPlatformApiKeysUrl),
     // repair = 首页「立即修复」：读不了的那份重建，读得懂的那份只改账号几处（主进程 NativeConfigWriteMode）。
     configureManaged: (tool: ToolId, model?: string, mode: 'merge' | 'reset' | 'repair' = 'merge') => bridge.configureManagedCliKeys({
       providers: [providerFor(tool)], preferredModels: model ? { [providerFor(tool)]: model } : {}, mode, intent: 'explicit',

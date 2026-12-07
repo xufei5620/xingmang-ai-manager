@@ -315,6 +315,51 @@ describe('account managed Key bootstrap', () => {
     expect(result.networkBlocked).toBe(false)
   })
 
+  it('hands the stale picture skill mark to the home page without calling it a warning', async () => {
+    const current = config()
+    const mark = '0123456789abcdef0123456789abcdef'
+    const api: AccountBootstrapBridge = {
+      getAccountSession: vi.fn(async () => ({ authenticated: true, account: { userId: 17, username: 'member', quota: 0, usedQuota: 0, group: 'default', role: 1 } })),
+      syncManagedCliKeys: vi.fn(async () => ({ ready: [], failed: [], imageSkillStale: mark })),
+      scanSystem: vi.fn(async () => system([])),
+      getSettings: vi.fn(async () => settings),
+      getConfig: vi.fn(async () => structuredClone(current)),
+      configureManagedCliKeys: vi.fn(async () => ({ configured: [], failed: [] })),
+    }
+
+    const result = await bootstrapAccountTools(api, 17, undefined, 'restore', undefined, memoryStorage())
+
+    // The customer changed those files on purpose: nothing went wrong this round, so no warning and no retry button.
+    expect(result.imageSkillStale).toBe(mark)
+    expect(result.warnings).toEqual([])
+    expect(result.networkBlocked).toBe(false)
+
+    const quiet = await bootstrapAccountTools({ ...api, syncManagedCliKeys: vi.fn(async () => ({ ready: [], failed: [] })) }, 17, undefined, 'restore', undefined, memoryStorage())
+    expect('imageSkillStale' in quiet).toBe(false)
+  })
+
+  it('hands the tools the image tool was just registered in to the home page without calling it a warning', async () => {
+    const current = config()
+    const api: AccountBootstrapBridge = {
+      getAccountSession: vi.fn(async () => ({ authenticated: true, account: { userId: 17, username: 'member', quota: 0, usedQuota: 0, group: 'default', role: 1 } })),
+      syncManagedCliKeys: vi.fn(async () => ({ ready: [], failed: [], imageToolInstalled: ['codex' as const] })),
+      scanSystem: vi.fn(async () => system([])),
+      getSettings: vi.fn(async () => settings),
+      getConfig: vi.fn(async () => structuredClone(current)),
+      configureManagedCliKeys: vi.fn(async () => ({ configured: [], failed: [] })),
+    }
+
+    const result = await bootstrapAccountTools(api, 17, undefined, 'restore', undefined, memoryStorage())
+
+    expect(result.imageToolInstalled).toEqual(['codex'])
+    expect(result.warnings).toEqual([])
+
+    for (const summary of [{ ready: [], failed: [] }, { ready: [], failed: [], imageToolInstalled: [] }]) {
+      const quiet = await bootstrapAccountTools({ ...api, syncManagedCliKeys: vi.fn(async () => summary) }, 17, undefined, 'restore', undefined, memoryStorage())
+      expect('imageToolInstalled' in quiet).toBe(false)
+    }
+  })
+
   it('keeps key sync failures of tools that are not installed off the home banner', async () => {
     const current = config()
     const api: AccountBootstrapBridge = {
@@ -567,6 +612,18 @@ describe('account managed Key bootstrap', () => {
     expect(plan.targets).toEqual([])
     expect(plan.shadowRepairs).toBeUndefined()
     expect(plan.skipped).toContainEqual(expect.objectContaining({ provider: 'codex', reason }))
+  })
+
+  // Codex 用的是客户自己的 DeepSeek 开放平台密钥：登录、开机恢复、点名重写都不碰，按「手动填写」那一档跳过。
+  it('leaves Codex on the DeepSeek platform alone however the bootstrap runs', () => {
+    const current = config()
+    current.providers.codex = { ...current.providers.codex, exists: true, hasApiKey: true, matchesRelay: false, actualBaseUrl: 'https://api.deepseek.com', model: 'deepseek-flash',
+      codexDeepSeek: true, configurationOwnership: 'manual' }
+    for (const mode of ['login', 'restore', 'rewrite'] as const) {
+      const plan = accountBootstrapPlan(system(['codex']), current, settings, mode, null)
+      expect(plan.targets).toEqual([])
+      expect(plan.skipped).toContainEqual(expect.objectContaining({ provider: 'codex', reason: 'manual' }))
+    }
   })
 
   it('does not treat an unowned matched Codex config as a repair when Codex reads it fine', () => {

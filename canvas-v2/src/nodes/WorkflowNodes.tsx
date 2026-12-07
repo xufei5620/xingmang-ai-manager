@@ -14,6 +14,7 @@ import type { VideoReferenceOrder } from '../video-tools/video-reference-order'
 import { inspectNodeTextOutput, type TextOutputSelection } from '../editor/output-text-nodes'
 import { textImageInputModelSupported } from '../runtime/text-image-input'
 import { textWebSearchModelSupported } from '../runtime/text-web-search'
+import { downloadRecoveryNote, type CanvasDownloadRecovery } from '../runtime/download-recovery'
 import { SafeMarkdownPreview } from '../text-tools/SafeMarkdownPreview'
 import { nodeSupportsRunActions } from '../components/node-run-actions'
 import { imageMaskConfigurationError } from '../image-tools/image-mask-workflow'
@@ -158,6 +159,12 @@ export type CanvasNode = Node<WorkflowNodeData & Record<string, unknown>, NodeKi
 const CanvasUpstreamReferencesContext = createContext<ReadonlyMap<string, readonly UpstreamMediaReference[]>>(new Map())
 const CanvasAssetCatalogContext = createContext<readonly CanvasAssetSummary[]>([])
 const CanvasNodeRenderContext = createContext<ReadonlyMap<string, CanvasNodeRenderSnapshot> | null>(null)
+// 「重新下载」：哪几个失败的出图节点宿主还留着链接（runtime/download-recovery.ts），按节点编号。
+const CanvasDownloadRecoveryContext = createContext<ReadonlyMap<string, CanvasDownloadRecovery>>(new Map())
+
+export function CanvasDownloadRecoveryProvider({ recoveries, children }: { recoveries: ReadonlyMap<string, CanvasDownloadRecovery>; children: ReactNode }) {
+  return <CanvasDownloadRecoveryContext.Provider value={recoveries}>{children}</CanvasDownloadRecoveryContext.Provider>
+}
 
 export function CanvasUpstreamReferencesProvider({
   nodes,
@@ -247,6 +254,8 @@ interface NodeChangeHandlers {
   onDownloadAsset(nodeId: string): void
   onShowAssetMenu(nodeId: string): void
   onResumeTask(nodeId: string): void
+  /** 「重新下载」：出图扣过费没下下来的那张，照宿主留着的链接再下一次。 */
+  onRetryImageDownload?(nodeId: string): void
   /** 切换候选就是切换产物；旧模型里的采纳/丢弃两步已取消。 */
   onSelectCandidate(nodeId: string, candidateId: string): void
   onShowCandidateMenu(assetId: string): void
@@ -1058,11 +1067,22 @@ function nodeKindIcon(kind: NodeKind) {
   return Box
 }
 
+// 失败框里的「重新下载」（桌面 0.2.25 定的字）：按钮在前，说明紧跟着；链接没了只剩说明。
+function DownloadRecoveryControls({ nodeId, recovery, disabled }: { nodeId: string; recovery: CanvasDownloadRecovery; disabled: boolean }) {
+  return <span className="wf-download-recovery">
+    {recovery.offered && handlers.onRetryImageDownload && <button type="button" className={recovery.busy ? 'is-busy' : undefined} disabled={disabled || recovery.busy} onClick={() => handlers.onRetryImageDownload?.(nodeId)} data-testid="node-download-retry">
+      {recovery.busy ? <LoaderCircle size={12} aria-hidden="true" /> : <Download size={12} aria-hidden="true" />}{recovery.busy ? '正在重新下载…' : '重新下载'}
+    </button>}
+    <small role="status" data-testid="node-download-retry-note">{recovery.note ?? downloadRecoveryNote}</small>
+  </span>
+}
+
 function NodeShell({ id, data: flowData, kind, selected }: { id: string; data: WorkflowNodeData & Record<string, unknown>; kind: NodeKind; selected: boolean }) {
   const defaultModelAvailability = useContext(CanvasModelAvailabilityContext)
   const assetCatalog = useContext(CanvasAssetCatalogContext)
   const { lod, editorScope, readOnly, canRun, outputPendingNodeIds, capabilities } = useContext(CanvasNodeViewContext)
   const upstreamReferences = useContext(CanvasUpstreamReferencesContext).get(id) ?? []
+  const downloadRecovery = useContext(CanvasDownloadRecoveryContext).get(id)
   const nodeContent = useContext(CanvasNodeRenderContext)
   const current = nodeContent?.get(id)
   // React Flow copies controlled nodes into its store in a passive effect.
@@ -1223,7 +1243,7 @@ function NodeShell({ id, data: flowData, kind, selected }: { id: string; data: W
           </button>)}
         </div>}
         {videoOperation && (candidates.length > 0 || data.videoBatchProgress) && <VideoCandidatePanel candidates={candidates} selectedCandidateId={selectedCandidate?.candidateId} progress={data.videoBatchProgress} status={data.status} disabledReason={locked ? '节点已锁定，可预览已保存的视频' : disabled ? '节点已禁用，可预览已保存的视频' : nodeRunning ? '生成期间可预览已保存视频，完成后再切换产物' : outputPending ? '正在另存视频，请稍候' : undefined} onSelect={(candidateId) => handlers.onSelectCandidate(id, candidateId)} onPreview={handlers.onPreviewAsset} onDownload={selectedCandidate?.asset.assetId === data.result?.assetId ? () => handlers.onDownloadAsset(id) : undefined} onPlace={(candidateId) => handlers.onPlaceVideoCandidate?.(id, candidateId)} />}
-        {data.status === 'failed' && !disabledSkipped && <div className="wf-media-failure nodrag nowheel" role="alert"><AlertCircle size={14} aria-hidden="true" /><span><strong>生成失败</strong><span>{data.errorMessage || '本次生成未完成，请重试'}</span></span></div>}
+        {data.status === 'failed' && !disabledSkipped && <div className="wf-media-failure nodrag nowheel" role="alert"><AlertCircle size={14} aria-hidden="true" /><span><strong>生成失败</strong><span>{data.errorMessage || '本次生成未完成，请重试'}</span>{downloadRecovery && <DownloadRecoveryControls nodeId={id} recovery={downloadRecovery} disabled={Boolean(readOnly) || canRun === false} />}</span></div>}
         {nodeRunning && (
           <div className="wf-media-state-badges" aria-label="正在生成">
             <span className="wf-status wf-status-running"><LoaderCircle size={10} aria-hidden="true" />{statusLabel[data.status]}</span>

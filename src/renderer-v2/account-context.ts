@@ -45,6 +45,14 @@ export function signedInSiteId(session: Pick<AccountSessionState, 'authenticated
   if (session.authenticated) return accountSiteId(session)
   return session.restoring?.account?.siteId ?? null
 }
+/**
+ * 只有一种账号有的功能（生成视频）露不露面按哪个站算：登着（或正在恢复）的账号在哪个站就按哪个站，
+ * 没登录的按这一套包认的那种账号（package-accounts.ts）。没登录时如果按星芒站算，历史站那套的引导会先给
+ * 「生成图片和视频」，客户选了去登录，登上历史账号又说不支持。
+ */
+export function featureSiteId(session: Parameters<typeof signedInSiteId>[0], packageSite: AccountSiteId): AccountSiteId {
+  return signedInSiteId(session) ?? packageSite
+}
 /** 开机账号恢复还没结束（启动画面已经先放行了）。 */
 export function sessionRestoring(session: Pick<AccountSessionState, 'authenticated' | 'restoring'>): boolean {
   return !session.authenticated && session.restoring !== undefined

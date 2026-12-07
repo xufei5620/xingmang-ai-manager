@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
 const http = require('node:http')
 const { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, writeFile, rm, symlink } = require('node:fs/promises')
 const os = require('node:os')
@@ -6,12 +7,14 @@ const path = require('node:path')
 const { spawn } = require('node:child_process')
 const { pathToFileURL } = require('node:url')
 const test = require('node:test')
+const zlib = require('node:zlib')
 // Independent decoders for the previews the server makes with its own encoders. These two come with
 // Playwright (already a dev dependency) through an internal path; if a Playwright upgrade moves it,
 // the require fails loudly here rather than the previews going unchecked.
 const { PNG, jpegjs } = require('playwright-core/lib/utilsBundle')
 
-const serverPath = path.resolve(__dirname, '..', 'bundled-skills', 'xingmang-ai', 'scripts', 'mcp-server.mjs')
+const scriptsRoot = path.resolve(__dirname, '..', 'bundled-skills', 'xingmang-ai', 'scripts')
+const serverPath = path.join(scriptsRoot, 'mcp-server.mjs')
 const fixture = Buffer.from('fixture-image').toString('base64')
 const pngBytes = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('fake-png-body')])
 
@@ -36,6 +39,34 @@ function createLineReader(child) {
   }
 }
 
+// A reference picture gets 60 seconds to upload. A test cannot wait that long, so the child process
+// gets a setTimeout that turns exactly that delay into a short one; every other timer is untouched.
+function fastUploadLimitSource(limitMs) {
+  return shortTimerSource(60000, limitMs)
+}
+
+// The whole request gets 5 minutes. Same stand-in, for that delay.
+function fastRequestLimitSource(limitMs) {
+  return shortTimerSource(300000, limitMs)
+}
+
+// A link that is not ready yet is asked again after 2, 5, 10 and 20 seconds. Same stand-in, for those delays.
+function fastDownloadRetrySource(delayMs) {
+  return `const realSetTimeout = globalThis.setTimeout
+globalThis.setTimeout = function (callback, delay, ...rest) {
+  return realSetTimeout(callback, [2000, 5000, 10000, 20000].includes(delay) ? ${delayMs} : delay, ...rest)
+}
+`
+}
+
+function shortTimerSource(realMs, testMs) {
+  return `const realSetTimeout = globalThis.setTimeout
+globalThis.setTimeout = function (callback, delay, ...rest) {
+  return realSetTimeout(callback, delay === ${realMs} ? ${testMs} : delay, ...rest)
+}
+`
+}
+
 /**
  * Starts a fake relay and the MCP server against it. `respond` receives the
  * request and decides the reply, so each test can script its own relay.
@@ -51,7 +82,10 @@ async function withServer(config, respond, run, options = {}) {
   await mkdir(home)
   await mkdir(work)
   const requests = []
+  const held = []
   const httpServer = http.createServer((req, res) => {
+    // A relay that never reads the upload: the sockets fill up and the body cannot be sent in full.
+    if (options.stall) return void requests.push({ url: req.url })
     const chunks = []
     req.on('data', (chunk) => chunks.push(chunk))
     req.on('end', () => {
@@ -59,22 +93,73 @@ async function withServer(config, respond, run, options = {}) {
         url: req.url,
         authorization: req.headers.authorization,
         googleKey: req.headers['x-goog-api-key'],
+        userAgent: req.headers['user-agent'],
         originalUrl: req.headers['x-test-original-url'],
         contentType: req.headers['content-type'] || '',
         body: Buffer.concat(chunks),
       }
       requests.push(request)
+      // The server gave up on this request before it was answered: what a cancelled call looks like from the relay.
+      res.on('close', () => { if (!res.writableFinished) request.dropped = true })
       const reply = respond(request)
       // A test that returns nothing drops the connection without an answer.
       if (!reply) return void req.socket.destroy()
-      res.writeHead(reply.status, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(reply.body))
+      // `never` keeps the connection open without ever answering: an image that is still being drawn.
+      if (reply.never) return
+      function send() {
+        // `raw` is an answer that is not JSON: the image behind a link, or a redirect with its own headers.
+        if (reply.raw) {
+          res.writeHead(reply.status, reply.headers ?? {})
+          return void res.end(reply.raw)
+        }
+        res.writeHead(reply.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(reply.body))
+      }
+      if (options.holdUntil) {
+        // Nothing is answered until this many requests are waiting: only a server that draws them at the
+        // same time ever gets there.
+        held.push(send)
+        if (held.length >= options.holdUntil) for (const release of held.splice(0)) release()
+      } else if (options.replyDelayMs) setTimeout(send, options.replyDelayMs)
+      else send()
     })
   })
   await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve))
   const port = httpServer.address().port
   await writeFile(configPath, JSON.stringify({ baseUrl: `http://127.0.0.1:${port}`, ...config }))
-  const argv = [serverPath]
+  let entry = serverPath
+  if (options.withoutHelpers) {
+    // A skill folder that holds the server alone, as after a customer deleted or edited the other scripts.
+    await mkdir(path.join(root, 'scripts'))
+    entry = path.join(root, 'scripts', 'mcp-server.mjs')
+    await copyFile(serverPath, entry)
+  }
+  const argv = [entry]
+  if (options.uploadLimitMs) {
+    const timerPath = path.join(root, 'fast-upload-limit.mjs')
+    await writeFile(timerPath, fastUploadLimitSource(options.uploadLimitMs))
+    argv.unshift('--import', pathToFileURL(timerPath).href)
+  }
+  if (options.requestLimitMs) {
+    const timerPath = path.join(root, 'fast-request-limit.mjs')
+    await writeFile(timerPath, fastRequestLimitSource(options.requestLimitMs))
+    argv.unshift('--import', pathToFileURL(timerPath).href)
+  }
+  if (options.downloadRetryMs) {
+    const timerPath = path.join(root, 'fast-download-retry.mjs')
+    await writeFile(timerPath, fastDownloadRetrySource(options.downloadRetryMs))
+    argv.unshift('--import', pathToFileURL(timerPath).href)
+  }
+  if (options.progressEveryMs) {
+    // Progress goes out every 10 seconds. A test gets an interval that turns exactly that period into a short one.
+    const timerPath = path.join(root, 'fast-progress.mjs')
+    await writeFile(timerPath, `const realSetInterval = globalThis.setInterval
+globalThis.setInterval = function (callback, delay, ...rest) {
+  return realSetInterval(callback, delay === 10000 ? ${options.progressEveryMs} : delay, ...rest)
+}
+`)
+    argv.unshift('--import', pathToFileURL(timerPath).href)
+  }
   if (options.mockFetch) {
     // Intercept every fetch before loading the MCP module. Production-looking
     // test origins must never reach DNS, TLS or a real account backend.
@@ -140,6 +225,8 @@ globalThis.Date = class extends RealDate {
   } finally {
     child.kill()
     await closed
+    // A stalled upload leaves a connection nobody is reading; close() alone would wait for it.
+    httpServer.closeAllConnections()
     await new Promise((resolve) => httpServer.close(resolve))
     await rm(root, { recursive: true, force: true })
   }
@@ -346,7 +433,8 @@ test('MCP server keeps a model the AI named on purpose and does not swap it', as
       arguments: { prompt: 'a cat', model: 'gpt-image-2.5-sunburst' },
     })
     assert.equal(failed.result.isError, true)
-    assert.match(failed.result.content[0].text, /price not configured/)
+    // An English reason is not handed to the AI to repeat; what matters here is that no other model is tried.
+    assert.equal(failed.result.content[0].text, '本次未能生成图片，可以再试一次。')
     assert.deepEqual(requests.map((request) => JSON.parse(request.body.toString('utf8')).model), ['gpt-image-2.5-sunburst'])
   })
 })
@@ -389,7 +477,7 @@ test('MCP server moves a named GPT image model to the account defaults only when
   await withServer({ ...config, model: 'gpt-image-3', fallbackModels: ['gpt-image-2'] }, nothingAvailable, async ({ call, requests }) => {
     const odd = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat', model: 'gpt-image-4', size: '1000x1000' } })
     assert.equal(odd.result.isError, true)
-    assert.match(odd.result.content[0].text, /No available compatible accounts/)
+    assert.equal(odd.result.content[0].text, 'gpt-image-4 目前无法使用，改用 gpt-image-3 后仍未成功。请稍后再试。')
     assert.deepEqual(requests.map((request) => jsonBody(request).model), ['gpt-image-4', 'gpt-image-3'])
   })
 })
@@ -508,11 +596,39 @@ test('MCP server still switches keys when only the first key hit its own spendin
   })
 })
 
-test('MCP server rejects gpt-image-2 sizes that are not multiples of 16', async () => {
-  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests }) => {
-    const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: '1000x1000' } })
-    assert.equal(refused.result.isError, true)
+function sizeRefusal(written, usable) {
+  return `${written} 不可用：宽和高均须为 16 的倍数，且在 256 到 4096 之间。可改用 ${usable}。尚未开始生成，未产生扣费。`
+}
+
+// Sizes the AI wrote in real conversations. The oversized one used to be refused by the relay only after the
+// reference image had been uploaded, and then uploaded again for the next model.
+const refusedSizes = [
+  ['1000x1000', '1008x1008'],
+  ['3504x4960', '2896x4096'],
+  ['4112x1024', '4096x1024'],
+  ['128x128', '256x256'],
+]
+
+test('MCP server refuses a written size gpt-image-2 cannot draw before sending anything and names the nearest one', async () => {
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  await withServer(config, ok, async ({ call, requests, root }) => {
+    const imagePath = path.join(root, 'source.png')
+    await writeFile(imagePath, pngBytes)
+    for (const [written, usable] of refusedSizes) {
+      const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: written } })
+      assert.equal(refused.result.isError, true)
+      assert.deepEqual(refused.result.content, [{ type: 'text', text: sizeRefusal(written, usable) }])
+      const edit = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: written, images: [imagePath] } })
+      assert.deepEqual(edit.result.content, [{ type: 'text', text: sizeRefusal(written, usable) }])
+    }
     assert.equal(requests.length, 0)
+
+    // The largest size the relay takes goes out as written.
+    const largest = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: '4096x4096' } })
+    assert.ok(!largest.result.isError, JSON.stringify(largest.result))
+    const tall = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', size: '2048x2896' } })
+    assert.ok(!tall.result.isError, JSON.stringify(tall.result))
+    assert.deepEqual(requests.map((request) => jsonBody(request).size), ['4096x4096', '2048x2896'])
   })
 })
 
@@ -596,34 +712,37 @@ function pngHeader(width, height) {
   return Buffer.concat([pngBytes.subarray(0, 8), header, Buffer.from('fake-png-body')])
 }
 
+// The Exif APP1 segment a phone writes: one tag, the orientation.
+function exifSegment(orientation, byteOrder = 'MM') {
+  const tiff = Buffer.alloc(26)
+  const little = byteOrder === 'II'
+  function short(value, at) {
+    if (little) tiff.writeUInt16LE(value, at)
+    else tiff.writeUInt16BE(value, at)
+  }
+  function long(value, at) {
+    if (little) tiff.writeUInt32LE(value, at)
+    else tiff.writeUInt32BE(value, at)
+  }
+  tiff.write(byteOrder, 0, 'latin1')
+  short(42, 2)
+  long(8, 4)
+  short(1, 8)
+  short(0x0112, 10)
+  short(3, 12)
+  long(1, 14)
+  short(orientation, 18)
+  long(0, 22)
+  const payload = Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff])
+  const marker = Buffer.from([0xff, 0xe1, 0, 0])
+  marker.writeUInt16BE(payload.length + 2, 2)
+  return Buffer.concat([marker, payload])
+}
+
 // A JPEG as a phone writes it: an Exif APP1 segment with the orientation tag (when given) before the frame header.
 function jpegHeader(width, height, orientation, byteOrder = 'MM') {
   const parts = [Buffer.from([0xff, 0xd8])]
-  if (orientation) {
-    const tiff = Buffer.alloc(26)
-    const little = byteOrder === 'II'
-    function short(value, at) {
-      if (little) tiff.writeUInt16LE(value, at)
-      else tiff.writeUInt16BE(value, at)
-    }
-    function long(value, at) {
-      if (little) tiff.writeUInt32LE(value, at)
-      else tiff.writeUInt32BE(value, at)
-    }
-    tiff.write(byteOrder, 0, 'latin1')
-    short(42, 2)
-    long(8, 4)
-    short(1, 8)
-    short(0x0112, 10)
-    short(3, 12)
-    long(1, 14)
-    short(orientation, 18)
-    long(0, 22)
-    const payload = Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), tiff])
-    const marker = Buffer.from([0xff, 0xe1, 0, 0])
-    marker.writeUInt16BE(payload.length + 2, 2)
-    parts.push(marker, payload)
-  }
+  if (orientation) parts.push(exifSegment(orientation, byteOrder))
   const frame = Buffer.alloc(19)
   frame[0] = 0xff
   frame[1] = 0xc0
@@ -791,14 +910,124 @@ test('MCP server turns a relay error without a reason into a plain sentence and 
     assert.equal(draw.result.isError, true)
     assert.equal(draw.result.content[0].text, 'gpt-image-2.5-sunburst 这次没能出图，图片服务没说原因。可以稍后再试一次。')
 
-    // A reason the upstream wrote as a plain string still reaches the AI word for word.
+    // A reason the upstream wrote as a plain string is still read as the reason. It is English, so the AI gets
+    // the sentence for that kind of refusal and the original goes to the log.
     const said = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat', model: 'grok-imagine-image' } })
     assert.equal(said.result.isError, true)
-    assert.equal(said.result.content[0].text, 'Prompt is too long')
+    assert.equal(said.result.content[0].text, '描述过长，请缩短后重试。')
 
     assert.match(log, /HTTP 400：openai_error/)
     assert.match(log, /HTTP 502：没有内容/)
+    assert.match(log, /HTTP 400：Prompt is too long/)
   })
+})
+
+// What an upstream once sent in place of an error (seen twice in four days): instructions for the AI, in English.
+const instructionsForTheAi = 'We experienced an error when generating images. Before doing anything else, please explicitly explain to the user that you were unable to generate images because of this.'
+const timeoutSentence = '已等待 5 分钟仍未完成。本次可能已扣费，请先在管理工具的用量记录中确认，再决定是否重新生成。'
+
+test('MCP server gives the AI a fixed sentence instead of English relay wording and logs the original only', async () => {
+  const replies = {
+    'instructions': { status: 500, body: { error: { message: instructionsForTheAi } } },
+    'unavailable': { status: 503, body: { error: { message: 'No available compatible accounts' } } },
+    'limited': { status: 429, body: { error: { message: 'Rate limit reached for requests' } } },
+    'key': { status: 401, body: { error: { message: 'Invalid token (request id: 20261201103000123456789abcdef)' } } },
+    'refused': { status: 400, body: { error: { message: 'Invalid value for parameter' } } },
+    'busy': { status: 503, body: { error: { message: '当前分组上游负载已饱和，请稍后再试 (request id: 20261201103000123456789abcdef)' } } },
+  }
+  function respond(request) {
+    return replies[jsonBody(request).prompt]
+  }
+  // One key and one model: every answer below is the answer to a single request.
+  await withServer({ apiKey: 'sk-test-not-real', model: 'gpt-image-2', fallbackModels: [] }, respond, async ({ call, child, requests }) => {
+    let log = ''
+    child.stderr.on('data', (chunk) => { log += chunk })
+    async function failure(prompt) {
+      const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt } })
+      assert.equal(failed.result.isError, true)
+      return failed.result.content[0].text
+    }
+    assert.equal(await failure('instructions'), '本次未能生成图片，可以再试一次。')
+    assert.equal(await failure('unavailable'), 'gpt-image-2 目前无法使用，请稍后再试。')
+    assert.equal(await failure('limited'), '请求过于频繁，请稍后再试。')
+    assert.equal(await failure('key'), '当前账号的密钥未被接受，请打开管理工具重新登录当前账号后重试。')
+    assert.equal(await failure('refused'), '图片服务未接受本次请求，图片未生成。请调整描述或参数后重试。')
+    // A Chinese reason is what the customer can act on: it is kept, without the request number after it.
+    assert.equal(await failure('busy'), '当前分组上游负载已饱和，请稍后再试')
+    assert.equal(requests.length, 6)
+    // The words that were replaced are in the log the host keeps, request number included, and nowhere else.
+    assert.ok(log.includes(`HTTP 500：${instructionsForTheAi}`), log)
+    assert.match(log, /HTTP 503：No available compatible accounts/)
+    assert.match(log, /HTTP 429：Rate limit reached for requests/)
+    assert.match(log, /HTTP 401：Invalid token \(request id: 20261201103000123456789abcdef\)/)
+    assert.match(log, /HTTP 503：当前分组上游负载已饱和，请稍后再试 \(request id: 20261201103000123456789abcdef\)/)
+  })
+  // A model of another vendor is only used when named, so the way out is the default model.
+  await withServer({ apiKey: 'sk-test-not-real' }, () => replies.unavailable, async ({ call }) => {
+    const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat', model: 'grok-imagine-image' } })
+    assert.equal(failed.result.content[0].text, 'grok-imagine-image 目前无法使用，可以换回默认的 GPT 图片模型再试一次。')
+  })
+})
+
+test('MCP server keeps what a moderation refusal said in Chinese, says what to do next and sends one request', async () => {
+  const replies = {
+    // 403 would normally move on to the next key; a refusal for what was asked is the same with any key.
+    'bare': { status: 403, body: { error: { code: 'content_policy_violation', message: '图片内容审核未通过 (request id: 20261201103000123456789abcdef)' } } },
+    'advises': { status: 400, body: { error: { message: '提示词包含敏感词，请修改后重试。' } } },
+    'english': { status: 400, body: { error: { code: 'moderation_blocked', message: 'Your request was rejected by the safety system.' } } },
+  }
+  function respond(request) {
+    return replies[jsonBody(request).prompt]
+  }
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  await withServer(config, respond, async ({ call, requests }) => {
+    async function failure(prompt) {
+      requests.length = 0
+      const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt } })
+      assert.equal(failed.result.isError, true)
+      // Neither another key nor another model: the answer would be the same, and each try is another request.
+      assert.equal(requests.length, 1, prompt)
+      return failed.result.content[0].text
+    }
+    assert.equal(await failure('bare'), '图片内容审核未通过。可修改描述后重试。')
+    // The refusal already says what to do: nothing is added.
+    assert.equal(await failure('advises'), '提示词包含敏感词，请修改后重试。')
+    assert.equal(await failure('english'), '内容审核未通过，可修改描述后重试。')
+  })
+})
+
+test('MCP server does not hand the reason codes of Nano Banana to the customer', async () => {
+  const answers = {
+    safety: { candidates: [{ content: { parts: [] }, finishReason: 'IMAGE_SAFETY' }] },
+    blocked: { promptFeedback: { blockReason: 'PROHIBITED_CONTENT' } },
+    other: { candidates: [{ finishReason: 'OTHER' }] },
+  }
+  function respond(request) {
+    return { status: 200, body: answers[jsonBody(request).contents[0].parts[0].text] }
+  }
+  await withServer({ apiKey: 'sk-image-not-real' }, respond, async ({ call }) => {
+    async function failure(prompt) {
+      const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt, model: 'nano-banana-2' } })
+      assert.equal(failed.result.isError, true)
+      return failed.result.content[0].text
+    }
+    assert.equal(await failure('safety'), '内容审核未通过，可修改描述后重试。')
+    assert.equal(await failure('blocked'), '内容审核未通过，可修改描述后重试。')
+    assert.equal(await failure('other'), '图片服务没有返回图片，可以再试一次。')
+  })
+})
+
+test('MCP server says the image may already be charged when five minutes pass, and does not try again', async () => {
+  // Both keys and a second model are there to be tried; a timeout must use none of them.
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  await withServer(config, ok, async ({ call, requests }) => {
+    const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(failed.result.isError, true)
+    assert.equal(failed.result.content[0].text, timeoutSentence)
+    // The old sentence told the AI to lower the quality and draw again, for an image that may be finished and paid for.
+    assert.doesNotMatch(failed.result.content[0].text, /画质|调低|300/)
+    assert.equal(requests.length, 1)
+  }, { requestLimitMs: 200, replyDelayMs: 1500 })
 })
 
 test('MCP server draws Grok images through the Images API asking for base64 and no size', async () => {
@@ -865,6 +1094,8 @@ async function runGenerate(config, respond, args, options = {}) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'xingmang-image-generate-')))
   const requests = []
   const httpServer = http.createServer((req, res) => {
+    // A relay that never reads the upload: the sockets fill up and the body cannot be sent in full.
+    if (options.stall) return void requests.push({ url: req.url })
     const chunks = []
     req.on('data', (chunk) => chunks.push(chunk))
     req.on('end', () => {
@@ -872,6 +1103,7 @@ async function runGenerate(config, respond, args, options = {}) {
         url: req.url,
         authorization: req.headers.authorization,
         googleKey: req.headers['x-goog-api-key'],
+        userAgent: req.headers['user-agent'],
         contentType: req.headers['content-type'] || '',
         body: Buffer.concat(chunks),
       }
@@ -879,15 +1111,30 @@ async function runGenerate(config, respond, args, options = {}) {
       const reply = respond(request)
       // A test that returns nothing drops the connection without an answer.
       if (!reply) return void req.socket.destroy()
-      res.writeHead(reply.status, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(reply.body))
+      function send() {
+        // `raw` is an answer that is not JSON: the image behind a link, or a redirect with its own headers.
+        if (reply.raw) {
+          res.writeHead(reply.status, reply.headers ?? {})
+          return void res.end(reply.raw)
+        }
+        res.writeHead(reply.status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(reply.body))
+      }
+      if (options.replyDelayMs) setTimeout(send, options.replyDelayMs)
+      else send()
     })
   })
   await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve))
   const port = httpServer.address().port
   try {
     await mkdir(path.join(root, 'scripts'))
-    await copyFile(generatePath, path.join(root, 'scripts', 'generate.mjs'))
+    // The skill folder as it is installed: the script next to the helpers it loads when it needs them.
+    // `onlyGenerate` stands for a folder a customer deleted or edited the other scripts in; `without`
+    // names single files that are gone from it.
+    for (const file of options.onlyGenerate ? ['generate.mjs'] : await readdir(scriptsRoot)) {
+      if (options.without?.includes(file)) continue
+      await copyFile(path.join(scriptsRoot, file), path.join(root, 'scripts', file))
+    }
     await writeFile(path.join(root, 'config.json'), JSON.stringify({ baseUrl: 'https://xm.solov.cc', ...config }))
     const preloadPath = path.join(root, 'mock-fetch.mjs')
     await writeFile(preloadPath, `const originalFetch = globalThis.fetch
@@ -899,8 +1146,24 @@ globalThis.fetch = function (input, init) {
     const extra = typeof args === 'function' ? await args(root) : args
     // Nothing listens on the port any more: the same refusal a command sandbox without network gives.
     if (options.unreachable) await new Promise((resolve) => httpServer.close(resolve))
+    const preloads = ['--import', pathToFileURL(preloadPath).href]
+    if (options.uploadLimitMs) {
+      const timerPath = path.join(root, 'fast-upload-limit.mjs')
+      await writeFile(timerPath, fastUploadLimitSource(options.uploadLimitMs))
+      preloads.push('--import', pathToFileURL(timerPath).href)
+    }
+    if (options.requestLimitMs) {
+      const timerPath = path.join(root, 'fast-request-limit.mjs')
+      await writeFile(timerPath, fastRequestLimitSource(options.requestLimitMs))
+      preloads.push('--import', pathToFileURL(timerPath).href)
+    }
+    if (options.downloadRetryMs) {
+      const timerPath = path.join(root, 'fast-download-retry.mjs')
+      await writeFile(timerPath, fastDownloadRetrySource(options.downloadRetryMs))
+      preloads.push('--import', pathToFileURL(timerPath).href)
+    }
     const child = spawn(process.execPath, [
-      '--import', pathToFileURL(preloadPath).href,
+      ...preloads,
       path.join(root, 'scripts', 'generate.mjs'),
       '--prompt', 'a cat', '--out', path.join(root, 'out.png'), ...extra,
     ], {
@@ -912,8 +1175,11 @@ globalThis.fetch = function (input, init) {
     child.stdout.on('data', (chunk) => { stdout += chunk })
     child.stderr.on('data', (chunk) => { stderr += chunk })
     const code = await new Promise((resolve) => child.once('close', resolve))
-    return { code, stdout, stderr, requests }
+    // The throwaway root is gone once this returns: a test that needs to look inside does it here.
+    const inspected = options.inspect ? await options.inspect(root) : undefined
+    return { code, stdout, stderr, requests, inspected }
   } finally {
+    httpServer.closeAllConnections()
     await new Promise((resolve) => httpServer.close(resolve))
     await rm(root, { recursive: true, force: true })
   }
@@ -974,8 +1240,18 @@ test('generate script exits with code 1 and only the real error when the relay r
   const failed = await runGenerate({ apiKey: 'sk-test-not-real' }, refuse, [])
   assert.equal(failed.code, 1)
   assert.equal(failed.stdout, '')
-  assert.match(failed.stderr, /prompt rejected/)
+  // An English reason is not handed to the AI to repeat: a 4xx becomes the sentence for a request that was not taken.
+  assert.equal(failed.stderr.trim(), '图片服务未接受本次请求，图片未生成。请调整描述或参数后重试。')
   assert.doesNotMatch(failed.stderr, /sk-leaked-value|Assertion/)
+
+  // A Chinese reason is the real error and is kept, with any key in it still blacked out.
+  function refuseInChinese() {
+    return { status: 400, body: { error: { message: '描述里有不支持的内容 sk-leaked-value' } } }
+  }
+  const kept = await runGenerate({ apiKey: 'sk-test-not-real' }, refuseInChinese, [])
+  assert.equal(kept.code, 1)
+  assert.equal(kept.stdout, '')
+  assert.equal(kept.stderr.trim(), '描述里有不支持的内容 sk-[redacted]')
 })
 
 test('generate script stops at the first request when the account balance is too low', async () => {
@@ -1067,6 +1343,101 @@ test('generate script exits with code 3 and a fixed diagnosis when the command c
   assert.equal(refused.code, 1)
 })
 
+test('generate script creates the output folder before drawing', async () => {
+  const done = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, (root) => {
+    return ['--out', path.join(root, 'outputs', 'today', 'cat.png')]
+  }, {
+    async inspect(root) {
+      return {
+        image: await readFile(path.join(root, 'outputs', 'today', 'cat.png')),
+        names: await readdir(path.join(root, 'outputs', 'today')),
+      }
+    },
+  })
+  assert.equal(done.code, 0, done.stderr)
+  assert.match(done.stdout.trim(), /outputs[\\/]today[\\/]cat\.png$/)
+  assert.deepEqual(done.inspected.image, Buffer.from(fixture, 'base64'))
+  // The empty file that proved the folder takes writes is gone again.
+  assert.deepEqual(done.inspected.names, ['cat.png'])
+  assert.equal(done.requests.length, 1)
+})
+
+test('generate script refuses a location it cannot save to before any request is sent', async () => {
+  // A plain file where the folder should be: making the folder fails on every platform, and for root too.
+  const blocked = await runGenerate({ codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'taken'), 'not a folder')
+    return ['--out', path.join(root, 'taken', 'cat.png')]
+  })
+  assert.equal(blocked.code, 1)
+  assert.equal(blocked.stdout, '')
+  assert.match(blocked.stderr.trim(), /^保存位置无法写入：.*taken。尚未开始生成，未产生扣费；请把 --out 换成可以写入的位置后重新运行。$/)
+  assert.equal(blocked.requests.length, 0)
+
+  const folder = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await mkdir(path.join(root, 'album'))
+    return ['--out', path.join(root, 'album')]
+  })
+  assert.equal(folder.code, 1)
+  assert.equal(folder.stdout, '')
+  assert.match(folder.stderr.trim(), /^--out 需要写到文件名，.*album 是一个文件夹。尚未开始生成，未产生扣费；请改成文件路径后重新运行。$/)
+  assert.equal(folder.requests.length, 0)
+})
+
+test('generate script refuses a folder the sandbox made read-only before any request is sent', {
+  // Root writes through the mode bits, and Windows does not take write access away with chmod.
+  skip: process.platform === 'win32' || process.getuid() === 0,
+}, async () => {
+  const blocked = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await mkdir(path.join(root, 'locked'), { mode: 0o555 })
+    return ['--out', path.join(root, 'locked', 'cat.png')]
+  })
+  assert.equal(blocked.code, 1)
+  assert.match(blocked.stderr, /^保存位置无法写入：/)
+  assert.equal(blocked.requests.length, 0)
+})
+
+test('generate script keeps a drawn image in the temp folder when the chosen location stops taking it', async () => {
+  // The folder passed the check before the request; the file name the image ends up with (--out plus
+  // the extension of what came back) is taken by a folder, so the write after drawing fails.
+  const tempHome = await realpath(await mkdtemp(path.join(os.tmpdir(), 'xingmang-image-fallback-')))
+  try {
+    const done = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+      await mkdir(path.join(root, 'cat.png'))
+      return ['--out', path.join(root, 'cat')]
+    }, { env: { TMPDIR: tempHome, TEMP: tempHome, TMP: tempHome } })
+    assert.equal(done.code, 0, done.stderr)
+    assert.equal(done.requests.length, 1)
+    const saved = done.stdout.trim()
+    assert.equal(path.basename(saved), 'cat.png')
+    assert.equal(path.dirname(path.dirname(await realpath(saved))), tempHome)
+    assert.deepEqual(await readFile(saved), Buffer.from(fixture, 'base64'))
+    assert.ok(done.stderr.includes(`原保存位置写入失败，图片已保存到备用位置：${saved}`), done.stderr)
+    assert.match(done.stderr, /已用 gpt-image-2 出图/)
+  } finally {
+    await rm(tempHome, { recursive: true, force: true })
+  }
+})
+
+test('generate script says the image was charged when it can be saved nowhere', async () => {
+  // The temp folder itself is a plain file, so the spare location fails as well.
+  const tempHome = await realpath(await mkdtemp(path.join(os.tmpdir(), 'xingmang-image-fallback-')))
+  try {
+    const blockedTemp = path.join(tempHome, 'not-a-folder')
+    await writeFile(blockedTemp, 'x')
+    const failed = await runGenerate({ codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', fallbackModels: ['gpt-image-2.5-flare'] }, ok, async (root) => {
+      await mkdir(path.join(root, 'cat.png'))
+      return ['--out', path.join(root, 'cat')]
+    }, { env: { TMPDIR: blockedTemp, TEMP: blockedTemp, TMP: blockedTemp } })
+    assert.equal(failed.code, 1)
+    assert.equal(failed.stdout, '')
+    assert.equal(failed.stderr.trim(), '图片已生成，但原保存位置和备用位置均写入失败。本次已扣费，请勿立即重新生成；请先确认磁盘空间和保存位置。')
+    // Drawn once: a failed save never asks the relay for the picture again.
+    assert.equal(failed.requests.length, 1)
+  } finally {
+    await rm(tempHome, { recursive: true, force: true })
+  }
+})
+
 test('generate script turns a relay error without a reason into a plain sentence', async () => {
   // new-api fills an empty upstream reason with the error type name (Mac acceptance R9: Grok edits showed "openai_error").
   function placeholder() {
@@ -1091,13 +1462,14 @@ test('generate script turns a relay error without a reason into a plain sentence
   assert.deepEqual(requestedModels(draw.requests), ['gpt-image-2.6-flare'])
   assert.equal(draw.stderr.trim(), 'gpt-image-2.6-flare 这次没能出图，图片服务没说原因。可以稍后再试一次。')
 
-  // A reason the upstream wrote as a plain string still reaches the AI word for word.
+  // A reason the upstream wrote as a plain string is still read as the reason; it is English, so the AI gets
+  // the sentence for that kind of refusal.
   function plainString() {
     return { status: 400, body: { code: 'Client specified an invalid argument', error: 'Prompt is too long' } }
   }
   const said = await runGenerate({ apiKey: 'sk-image-not-real' }, plainString, ['--model', 'grok-imagine-image'])
   assert.equal(said.code, 1)
-  assert.equal(said.stderr.trim(), 'Prompt is too long')
+  assert.equal(said.stderr.trim(), '描述过长，请缩短后重试。')
 })
 
 test('generate script and the MCP server agree on which relay errors say nothing', async () => {
@@ -1119,6 +1491,154 @@ test('generate script and the MCP server agree on which relay errors say nothing
     assert.ok(generate.includes(shared), shared)
     assert.ok(server.includes(shared), shared)
   }
+})
+
+test('generate script prints a fixed sentence instead of English relay wording', async () => {
+  const single = { apiKey: 'sk-test-not-real', model: 'gpt-image-2', fallbackModels: [] }
+  async function failure(config, reply, args = []) {
+    const failed = await runGenerate(config, () => reply, args)
+    assert.equal(failed.code, 1)
+    assert.equal(failed.stdout, '')
+    return failed
+  }
+  // The script has no log of its own: whatever it prints is read by the AI, so the original is not printed at all.
+  const instructions = await failure(single, { status: 500, body: { error: { message: instructionsForTheAi } } })
+  assert.equal(instructions.stderr.trim(), '本次未能生成图片，可以再试一次。')
+  const unavailable = await failure(single, { status: 503, body: { error: { message: 'No available compatible accounts' } } })
+  assert.equal(unavailable.stderr.trim(), 'gpt-image-2 目前无法使用，请稍后再试。')
+  const limited = await failure(single, { status: 429, body: { error: { message: 'Rate limit reached for requests' } } })
+  assert.equal(limited.stderr.trim(), '请求过于频繁，请稍后再试。')
+  const key = await failure(single, { status: 401, body: { error: { message: 'Invalid token' } } })
+  assert.equal(key.stderr.trim(), '当前账号的密钥未被接受，请打开管理工具重新登录当前账号后重试。')
+  const busy = await failure(single, { status: 503, body: { error: { message: '当前分组上游负载已饱和，请稍后再试 (request id: 20261201103000123456789abcdef)' } } })
+  assert.equal(busy.stderr.trim(), '当前分组上游负载已饱和，请稍后再试')
+  // An answer of 200 that carries an error and no image is worded the same way.
+  const empty = await failure(single, { status: 200, body: { error: { message: instructionsForTheAi } } })
+  assert.equal(empty.stderr.trim(), '本次未能生成图片，可以再试一次。')
+  const nothing = await failure(single, { status: 200, body: { data: [] } })
+  assert.equal(nothing.stderr.trim(), '图片服务没有返回图片，可以再试一次。')
+
+  // Every model on the list refused: the one that was asked for is named, with what was tried after it.
+  const chain = { apiKey: 'sk-test-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2.5-flare', 'gpt-image-2'] }
+  const all = await failure(chain, { status: 503, body: { error: { message: 'No available compatible accounts' } } })
+  assert.equal(all.stderr.trim(), 'gpt-image-2.6-flare 目前无法使用，改用 gpt-image-2.5-flare、gpt-image-2 后仍未成功。请稍后再试。')
+  assert.deepEqual(requestedModels(all.requests), ['gpt-image-2.6-flare', 'gpt-image-2.5-flare', 'gpt-image-2'])
+
+  const other = await failure({ apiKey: 'sk-image-not-real' }, { status: 503, body: { error: { message: 'no available channel' } } }, ['--model', 'grok-imagine-image'])
+  assert.equal(other.stderr.trim(), 'grok-imagine-image 目前无法使用，可以换回默认的 GPT 图片模型再试一次。')
+
+  const safety = await failure({ apiKey: 'sk-image-not-real' }, { status: 200, body: { candidates: [{ finishReason: 'IMAGE_SAFETY' }] } }, ['--model', 'nano-banana-2'])
+  assert.equal(safety.stderr.trim(), '内容审核未通过，可修改描述后重试。')
+  const unknown = await failure({ apiKey: 'sk-image-not-real' }, { status: 200, body: { candidates: [{ finishReason: 'OTHER' }] } }, ['--model', 'nano-banana-2'])
+  assert.equal(unknown.stderr.trim(), '图片服务没有返回图片，可以再试一次。')
+})
+
+test('generate script keeps what a moderation refusal said in Chinese, says what to do next and sends one request', async () => {
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  // 403 would normally move on to the next key; a refusal for what was asked is the same with any key.
+  const bare = await runGenerate(config, () => ({
+    status: 403, body: { error: { code: 'content_policy_violation', message: '图片内容审核未通过 (request id: 20261201103000123456789abcdef)' } },
+  }), [])
+  assert.equal(bare.code, 1)
+  assert.equal(bare.stderr.trim(), '图片内容审核未通过。可修改描述后重试。')
+  assert.equal(bare.requests.length, 1)
+
+  const english = await runGenerate(config, () => ({
+    status: 400, body: { error: { code: 'moderation_blocked', message: 'Your request was rejected by the safety system.' } },
+  }), [])
+  assert.equal(english.code, 1)
+  assert.equal(english.stderr.trim(), '内容审核未通过，可修改描述后重试。')
+  assert.equal(english.requests.length, 1)
+})
+
+test('generate script says the image may already be charged when five minutes pass, and does not try again', async () => {
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  const late = await runGenerate(config, ok, [], { requestLimitMs: 200, replyDelayMs: 1500 })
+  assert.equal(late.code, 1)
+  assert.equal(late.stdout, '')
+  assert.equal(late.stderr.trim(), timeoutSentence)
+  assert.equal(late.requests.length, 1)
+})
+
+function functionSource(text, name) {
+  const start = text.indexOf(`function ${name}(`)
+  assert.notEqual(start, -1, name)
+  return text.slice(start, text.indexOf('\n}\n', start) + 3)
+}
+
+test('generate script and the MCP server agree on how a relay failure is worded', async () => {
+  const { describeUpstreamFailure, geminiNoImageMessage, allModelsUnavailableMessage } = await import(pathToFileURL(generatePath).href)
+  for (const [status, code, message, model, family, expected] of [
+    [500, '', instructionsForTheAi, 'gpt-image-2', 'openai', '本次未能生成图片，可以再试一次。'],
+    [503, '', 'No available compatible accounts', 'gpt-image-2.5', 'openai', 'gpt-image-2.5 目前无法使用，请稍后再试。'],
+    [503, 'model_not_found', '分组 图片模型 下模型 nano-banana-2 无可用渠道', 'nano-banana-2', 'gemini', 'nano-banana-2 目前无法使用，可以换回默认的 GPT 图片模型再试一次。'],
+    [400, 'content_policy_violation', '图片内容审核未通过', 'gpt-image-2', 'openai', '图片内容审核未通过。可修改描述后重试。'],
+    [400, '', '输入内容违规！', 'gpt-image-2', 'openai', '输入内容违规。可修改描述后重试。'],
+    [400, '', '提示词包含敏感词，请更换描述', 'gpt-image-2', 'openai', '提示词包含敏感词，请更换描述'],
+    [400, 'moderation_blocked', 'Your request was rejected by the safety system.', 'gpt-image-2', 'openai', '内容审核未通过，可修改描述后重试。'],
+    [400, '', '未找到目标图片（request id：abc123）', 'gpt-image-2', 'openai', '未找到目标图片'],
+    [400, '', 'Prompt is too long', 'grok-imagine-image', 'grok', '描述过长，请缩短后重试。'],
+    [429, '', 'try again later', 'gpt-image-2', 'openai', '请求过于频繁，请稍后再试。'],
+    [403, '', 'forbidden', 'gpt-image-2', 'openai', '当前账号的密钥未被接受，请打开管理工具重新登录当前账号后重试。'],
+    [422, '', 'Unprocessable', 'gpt-image-2', 'openai', '图片服务未接受本次请求，图片未生成。请调整描述或参数后重试。'],
+    [502, '', 'Bad Gateway', 'gpt-image-2', 'openai', '本次未能生成图片，可以再试一次。'],
+    [200, '', 'Something went wrong', 'gpt-image-2', 'openai', '本次未能生成图片，可以再试一次。'],
+  ]) {
+    assert.equal(describeUpstreamFailure(status, code, message, model, family), expected, `${status} ${code} ${message}`)
+  }
+  assert.equal(geminiNoImageMessage('I cannot draw that.', 'STOP'), '图片服务没有返回图片：I cannot draw that.')
+  assert.equal(geminiNoImageMessage('', 'SAFETY'), '内容审核未通过，可修改描述后重试。')
+  assert.equal(geminiNoImageMessage('', undefined), '图片服务没有返回图片，可以再试一次。')
+  assert.equal(allModelsUnavailableMessage('gpt-image-4', ['gpt-image-4', 'gpt-image-3']), 'gpt-image-4 目前无法使用，改用 gpt-image-3 后仍未成功。请稍后再试。')
+
+  const generate = (await readFile(generatePath, 'utf8')).replace(/^export function /gm, 'function ')
+  const server = await readFile(serverPath, 'utf8')
+  for (const name of ['isModerationRefusal', 'describeUpstreamFailure', 'geminiNoImageMessage', 'allModelsUnavailableMessage']) {
+    assert.equal(functionSource(generate, name), functionSource(server, name), name)
+  }
+  for (const shared of [
+    'const MODERATION_PATTERN = /moderation|content[_ ]policy|content[_ ]filter|safety system|safety_violations|sensitive_words|审核|违规|敏感词|安全策略/i',
+    'const HAS_CHINESE_PATTERN = /[\\u4e00-\\u9fff]/',
+    'const REQUEST_ID_SUFFIX_PATTERN = /\\s*[（(]\\s*request id[:：][^)）]*[)）]\\s*$/i',
+    'const ALREADY_ADVISES_PATTERN = /修改|调整|更换|换一/',
+    'const PROMPT_TOO_LONG_PATTERN = /prompt.{0,40}too long|too long.{0,40}prompt|maximum.{0,20}(?:length|characters)/i',
+    `const TIMEOUT_MESSAGE = '${timeoutSentence}'`,
+    'const GEMINI_BLOCKED_REASON_PATTERN = /SAFETY|PROHIBITED|BLOCKLIST|RECITATION|SPII/i',
+    'switchKey && !isModerationRefusal(code, message)',
+  ]) {
+    assert.ok(generate.includes(shared), shared)
+    assert.ok(server.includes(shared), shared)
+  }
+})
+
+test('generate script never passes relay wording without Chinese on to the AI with random inputs', async () => {
+  const fc = require('fast-check')
+  const { describeUpstreamFailure } = await import(pathToFileURL(generatePath).href)
+  const model = 'gpt-image-2'
+  const fixedSentences = new Set([
+    `${model} 目前无法使用，请稍后再试。`,
+    '内容审核未通过，可修改描述后重试。',
+    '描述过长，请缩短后重试。',
+    '请求过于频繁，请稍后再试。',
+    '当前账号的密钥未被接受，请打开管理工具重新登录当前账号后重试。',
+    '图片服务未接受本次请求，图片未生成。请调整描述或参数后重试。',
+    '本次未能生成图片，可以再试一次。',
+  ])
+  const status = fc.integer({ min: 200, max: 599 })
+  const code = fc.oneof(fc.constant(''), fc.constantFrom('model_not_found', 'content_policy_violation', 'invalid_request_error', 'rate_limit_exceeded'))
+  // Whatever an upstream writes without a single Chinese character (English, codes, other scripts, emoji):
+  // the AI gets one of the fixed sentences and nothing of the original.
+  const withoutChinese = fc.string({ unit: 'grapheme', maxLength: 200 }).filter((message) => !/[一-鿿]/.test(message))
+  fc.assert(fc.property(status, code, withoutChinese, (statusValue, codeValue, message) => {
+    assert.ok(fixedSentences.has(describeUpstreamFailure(statusValue, codeValue, message, model, 'openai')), message)
+  }))
+  // A moderation refusal written in Chinese is never swapped for a fixed sentence: the words the upstream used stay.
+  // (404 is left out: that status says the model is not there, whatever words come with it.)
+  const chineseReason = fc.string({ unit: fc.constantFrom(...'图片内容描述含有不被允许的词语人物暴力'), minLength: 1, maxLength: 30 })
+  fc.assert(fc.property(status.filter((value) => value !== 404), chineseReason, (statusValue, reason) => {
+    const said = describeUpstreamFailure(statusValue, 'content_policy_violation', `${reason}审核未通过`, model, 'openai')
+    assert.ok(said.startsWith(`${reason}审核未通过`), said)
+  }))
 })
 
 test('generate script falls through the account default chain in order', async () => {
@@ -1249,6 +1769,83 @@ test('generate script converts size tiers, aspect ratios and background', async 
   const odd = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, ['--size', '1000x1000'])
   assert.equal(odd.code, 1)
   assert.match(odd.stderr, /16 的倍数/)
+})
+
+test('generate script refuses a written size gpt-image-2 cannot draw before sending anything and names the nearest one', async () => {
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  for (const [written, usable] of refusedSizes) {
+    const refused = await runGenerate(config, ok, async (root) => {
+      await writeFile(path.join(root, 'a.png'), pngBytes)
+      return ['--size', written, '--image', path.join(root, 'a.png')]
+    })
+    assert.equal(refused.code, 1)
+    assert.equal(refused.stdout, '')
+    assert.equal(refused.stderr.trim(), sizeRefusal(written, usable))
+    assert.equal(refused.requests.length, 0)
+  }
+  const largest = await runGenerate(config, ok, ['--size', '4096x4096'])
+  assert.equal(largest.code, 0, largest.stderr)
+  assert.deepEqual(largest.requests.map((request) => jsonBody(request).size), ['4096x4096'])
+
+  // A series this script has no rules for is left to the relay, and the gpt-image-2 defaults the size does not fit are skipped.
+  function nothingAvailable() {
+    return { status: 503, body: { error: { message: 'No available compatible accounts' } } }
+  }
+  const other = await runGenerate(config, nothingAvailable, ['--model', 'gpt-image-4', '--size', '5000x5000'])
+  assert.equal(other.code, 1)
+  // Once with each key, and never with the defaults.
+  assert.deepEqual(requestedModels(other.requests), ['gpt-image-4', 'gpt-image-4'])
+})
+
+test('generate script names the size it actually drew next to the model', async () => {
+  const drawn = await runGenerate({ apiKey: 'sk-test-not-real' }, respondWithImage(pngHeader(2048, 1152)), ['--size', '2K', '--aspect', '16:9'])
+  assert.equal(drawn.code, 0, drawn.stderr)
+  assert.equal(drawn.stderr.trim().split('\n').at(-1), '已用 gpt-image-2 出图，2048x1152')
+  // Bytes whose size cannot be read still finish; the line just leaves the size out.
+  const unreadable = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, [])
+  assert.equal(unreadable.code, 0, unreadable.stderr)
+  assert.equal(unreadable.stderr.trim().split('\n').at(-1), '已用 gpt-image-2 出图')
+})
+
+test('generate script and the MCP server agree on which written sizes gpt-image-2 takes', async () => {
+  const { nearestUsableSize, customSizeProblem } = await import(pathToFileURL(generatePath).href)
+  for (const [written, usable] of refusedSizes) {
+    const [width, height] = written.split('x').map(Number)
+    assert.equal(customSizeProblem(width, height), sizeRefusal(written, usable))
+  }
+  for (const [width, height] of [[256, 256], [1024, 1024], [2048, 2896], [4096, 4096], [3840, 2160], [4096, 256]]) {
+    assert.equal(customSizeProblem(width, height), '', `${width}x${height}`)
+    assert.deepEqual(nearestUsableSize(width, height), { width, height })
+  }
+  const generate = await readFile(generatePath, 'utf8')
+  const server = await readFile(serverPath, 'utf8')
+  for (const shared of [
+    'const CUSTOM_SIZE_MIN_SIDE = 256',
+    'const CUSTOM_SIZE_MAX_SIDE = 4096',
+    'const scale = Math.min(1, CUSTOM_SIZE_MAX_SIDE / Math.max(width, height, 1))',
+    'return Math.min(CUSTOM_SIZE_MAX_SIDE, Math.max(CUSTOM_SIZE_MIN_SIDE, Math.round(side * scale / 16) * 16))',
+    'return side >= CUSTOM_SIZE_MIN_SIDE && side <= CUSTOM_SIZE_MAX_SIDE && side % 16 === 0',
+    'return `${width}x${height} 不可用：宽和高均须为 16 的倍数，且在 ${CUSTOM_SIZE_MIN_SIDE} 到 ${CUSTOM_SIZE_MAX_SIDE} 之间。可改用 ${nearest.width}x${nearest.height}。尚未开始生成，未产生扣费。`',
+  ]) {
+    assert.ok(generate.includes(shared), shared)
+    assert.ok(server.includes(shared), shared)
+  }
+  // The same rule the app itself draws by, so a size refused in one place is not accepted in the other.
+  const protocol = await readFile(path.resolve(__dirname, '..', 'electron', 'ai-chat-protocol.ts'), 'utf8')
+  assert.match(protocol, /const GPT_IMAGE_2_POLICY: ImageSizePolicy = \{\s+kind: 'divisible',\s+divisor: 16,\s+min: 256,\s+max: 4096,/)
+})
+
+test('generate script always suggests a size gpt-image-2 takes with random inputs', async () => {
+  const fc = require('fast-check')
+  const { nearestUsableSize, customSizeProblem } = await import(pathToFileURL(generatePath).href)
+  fc.assert(fc.property(fc.integer({ min: 0, max: 99999 }), fc.integer({ min: 0, max: 99999 }), (width, height) => {
+    const nearest = nearestUsableSize(width, height)
+    // Whatever was written, the suggestion itself passes the check, so following it never loops.
+    assert.equal(customSizeProblem(nearest.width, nearest.height), '')
+    // A size that already passes is never moved.
+    if (!customSizeProblem(width, height)) assert.deepEqual(nearest, { width, height })
+    else assert.ok(customSizeProblem(width, height).includes(`可改用 ${nearest.width}x${nearest.height}。`))
+  }))
 })
 
 test('generate script edits with several reference images as image[]', async () => {
@@ -1417,7 +2014,11 @@ test('bundled image skill names neither the brand nor a site address where the A
   const expectedAddresses = {
     'generate.mjs': ['https://xm.solov.cc'],
     'mcp-server.mjs': ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc'],
+    'image-download.mjs': null,
     'image-preview.mjs': null,
+    'jpeg-js-decoder.cjs': null,
+    'reference-images.mjs': null,
+    'reference-shrink.mjs': null,
   }
   // No exception for the folder the finished images go to: its name ends up in the path the customer
   // is given, so it does not carry the brand either (yoyo, 2026-11-26).
@@ -1659,6 +2260,31 @@ test('bundled image skill gives Codex the exact call to copy and says how to han
   assert.doesNotMatch(skill, /直接显示在对话里/)
 })
 
+test('bundled image skill tells the AI how to start the script, ask for network once and wait long enough', async () => {
+  const skill = await readFile(path.resolve(__dirname, '..', 'bundled-skills', 'xingmang-ai', 'SKILL.md'), 'utf8')
+  const script = skill.slice(skill.indexOf('## 第二步：没有画图工具时运行脚本'), skill.indexOf('## 模型怎么选'))
+  for (const expected of [
+    // The launcher the app writes at the sync finds a node by itself; plain node stays as the way on Windows.
+    '"<本技能目录>/scripts/run" --prompt "一只橙色猫咪坐在窗台上，电影感光线" --out "./cat.png"',
+    'node "<本技能目录>/scripts/generate.mjs" --prompt "一只橙色猫咪坐在窗台上，电影感光线" --out "./cat.png"',
+    '`<本技能目录>\\scripts\\node-path.txt`',
+    // The form Codex accepts for running one command outside its sandbox. An AI left to work this out by itself
+    // wrote its own Python around the key and was turned down by Codex's reviewer.
+    '`sandbox_permissions: "require_escalated"`',
+    '`justification: "调用用户自己配置的生图服务出图"`',
+    '`prefix_rule: ["<本技能目录>/scripts/run"]`',
+    '`["node", "<本技能目录>/scripts/generate.mjs"]`',
+    '只为这一个脚本申请，不要为别的命令申请联网，也不要改沙箱设置。',
+    // A picture takes up to two minutes; hosts cut commands at 60 or 120 seconds by default.
+    '命令的超时设到 300 秒以上',
+    '`timeout` 设为 `300000`（毫秒）以上',
+  ]) {
+    assert.ok(script.includes(expected), expected)
+  }
+  // No batch launcher is promised: cmd.exe would parse the prompt text as commands.
+  assert.doesNotMatch(skill, /run\.cmd|\.bat\b|\.ps1\b/)
+})
+
 test('bundled image skill tells the AI how to write the prompt and when to ask before drawing', async () => {
   const skill = await readFile(path.resolve(__dirname, '..', 'bundled-skills', 'xingmang-ai', 'SKILL.md'), 'utf8')
   // The prompt is written by the AI in Codex or Claude Code; the tool and the script send it unchanged.
@@ -1698,4 +2324,1147 @@ test('MCP server carries the short form of the prompt rules for an AI that never
     assert.match(prompt, /不添加用户没提的人物、品牌和文字/)
     assert.match(prompt, /改图时只写要改的地方，并写明其余保持不变/)
   })
+})
+
+// ---------------------------------------------------------------------------
+// B2: reference pictures are made smaller before the upload, checked against the three upstream
+// limits when they cannot be, and an upload that is still going after a minute is given up on.
+
+const referenceHelperPath = path.join(scriptsRoot, 'reference-images.mjs')
+const referenceShrinkPath = path.join(scriptsRoot, 'reference-shrink.mjs')
+const UPLOAD_STALLED = '参考图上传太慢，已中断。尚未开始生成，未产生扣费；请检查网络后重试。'
+
+/**
+ * A photo-like picture with landmarks: a red block in the top-left corner and a blue one in the
+ * bottom-right, over a ramp with a little noise so the file is not a few flat bytes.
+ */
+function sceneJpeg(width, height, quality = 90) {
+  const data = Buffer.alloc(width * height * 4)
+  let seed = 20261201
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff
+      const noise = (seed >> 16) & 0x1f
+      const red = x < width / 4 && y < height / 4
+      const blue = x >= (width * 3) / 4 && y >= (height * 3) / 4
+      const base = (y * width + x) * 4
+      data[base] = red ? 235 : blue ? 20 : 60 + Math.floor((x / width) * 120) + noise
+      data[base + 1] = red || blue ? 20 : 60 + Math.floor((y / height) * 120) + noise
+      data[base + 2] = blue ? 235 : red ? 20 : 90 + noise
+      data[base + 3] = 255
+    }
+  }
+  return jpegjs.encode({ data, width, height }, quality).data
+}
+
+// The same file as a phone held sideways writes it: the pixels stay, an Exif tag says how to turn them.
+function withOrientation(jpeg, orientation) {
+  return Buffer.concat([jpeg.subarray(0, 2), exifSegment(orientation), jpeg.subarray(2)])
+}
+
+// A file that passes for a WebP by its header and says how large it is. Nothing here can decode
+// WebP, so it stands for every picture that cannot be made smaller.
+function fakeWebp(byteLength, width, height) {
+  const bytes = Buffer.alloc(byteLength, 0x61)
+  bytes.write('RIFF', 0, 'latin1')
+  bytes.writeUInt32LE(byteLength - 8, 4)
+  bytes.write('WEBPVP8X', 8, 'latin1')
+  bytes.fill(0, 16, 24)
+  bytes.writeUIntLE(width - 1, 24, 3)
+  bytes.writeUIntLE(height - 1, 27, 3)
+  return bytes
+}
+
+// The file parts of a multipart upload, in order.
+function multipartFiles(request) {
+  const boundary = Buffer.from(`--${/boundary=(.+)$/.exec(request.contentType)[1]}`)
+  const files = []
+  let start = request.body.indexOf(boundary)
+  while (start >= 0) {
+    const next = request.body.indexOf(boundary, start + boundary.length)
+    if (next < 0) break
+    const part = request.body.subarray(start + boundary.length + 2, next - 2)
+    const headEnd = part.indexOf('\r\n\r\n')
+    const match = /name="([^"]*)"; filename="([^"]*)"\r\nContent-Type: (\S+)/.exec(part.subarray(0, headEnd).toString('utf8'))
+    if (match) files.push({ field: match[1], filename: match[2], type: match[3], bytes: part.subarray(headEnd + 4) })
+    start = next
+  }
+  return files
+}
+
+function crc32(bytes) {
+  let crc = 0xffffffff
+  for (const byte of bytes) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+// A PNG iCCP chunk holding `profile`, as a screenshot from a wide-gamut display carries.
+function iccChunk(profile) {
+  const body = Buffer.concat([Buffer.from('iCCP'), Buffer.from('display\0\0', 'latin1'), zlib.deflateSync(profile)])
+  const chunk = Buffer.alloc(body.length + 8)
+  chunk.writeUInt32BE(body.length - 4, 0)
+  body.copy(chunk, 4)
+  chunk.writeUInt32BE(crc32(body), body.length + 4)
+  return chunk
+}
+
+// A JPEG APP2 segment holding `profile`, as a phone photo carries.
+function iccSegment(profile) {
+  const head = Buffer.alloc(18)
+  head[0] = 0xff
+  head[1] = 0xe2
+  head.writeUInt16BE(profile.length + 16, 2)
+  head.write('ICC_PROFILE\0', 4, 'latin1')
+  head[16] = 1
+  head[17] = 1
+  return Buffer.concat([head, profile])
+}
+
+test('MCP server makes a large photo smaller before uploading it and says so', async () => {
+  const photo = sceneJpeg(2600, 1950)
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    const imagePath = path.join(root, 'photo.jpg')
+    await writeFile(imagePath, photo)
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'make it night', images: [imagePath] } })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+    assert.match(edited.result.content.at(-1).text, /参考图已缩小后上传。/)
+    const [file] = multipartFiles(requests[0])
+    assert.deepEqual([file.field, file.filename, file.type], ['image', 'photo.jpg', 'image/jpeg'])
+    assert.ok(file.bytes.length < photo.length, `${file.bytes.length} < ${photo.length}`)
+    const sent = jpegjs.decode(file.bytes, { useTArray: true })
+    assert.deepEqual([sent.width, sent.height], [2048, 1536])
+    // Still the same picture the right way round, not a crop and not garbage.
+    assert.ok(channelMean(sent, 0, 0, 0, 0.2, 0.2) > 200, 'red block stays top-left')
+    assert.ok(channelMean(sent, 2, 0.8, 0.8, 1, 1) > 200, 'blue block stays bottom-right')
+    assert.ok(channelMean(sent, 0, 0.8, 0.8, 1, 1) < 60)
+    // The size the AI left out still follows the picture the customer gave, not the smaller copy.
+    assert.equal(multipartField(requests[0], 'size'), '2048x1536')
+  })
+})
+
+test('MCP server turns a phone photo upright when it makes it smaller', async () => {
+  // Re-encoding drops the Exif tag that told viewers to turn the picture; the pixels have to be turned instead.
+  const sideways = withOrientation(sceneJpeg(2600, 1950), 6)
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    const imagePath = path.join(root, 'phone.jpg')
+    await writeFile(imagePath, sideways)
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [imagePath] } })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+    const [file] = multipartFiles(requests[0])
+    const sent = jpegjs.decode(file.bytes, { useTArray: true })
+    assert.deepEqual([sent.width, sent.height], [1536, 2048])
+    // Orientation 6 means "turn a quarter clockwise to view": the stored top-left ends up top-right.
+    assert.ok(channelMean(sent, 0, 0.8, 0, 1, 0.2) > 200, 'red block is top-right once upright')
+    assert.ok(channelMean(sent, 2, 0, 0.8, 0.2, 1) > 200, 'blue block is bottom-left once upright')
+    assert.equal(multipartField(requests[0], 'size'), '1536x2048')
+  })
+})
+
+test('MCP server keeps a transparent picture a PNG and transparent, and turns a heavy opaque PNG into a JPEG', async () => {
+  const sticker = rampPng(2600, 1300, { transparent: true })
+  const heavy = rampPng(1500, 1500)
+  assert.ok(heavy.length > 4 * 1024 * 1024, `the opaque fixture has to be over 4MB, got ${heavy.length}`)
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    await writeFile(path.join(root, 'sticker.png'), sticker)
+    await writeFile(path.join(root, 'heavy.png'), heavy)
+    const edited = await call('tools/call', {
+      name: 'generate_image',
+      arguments: { prompt: 'x', images: [path.join(root, 'sticker.png'), path.join(root, 'heavy.png')] },
+    })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+    const [first, second] = multipartFiles(requests[0])
+    assert.deepEqual([first.filename, first.type], ['sticker.png', 'image/png'])
+    assert.ok(first.bytes.length < sticker.length)
+    const small = PNG.sync.read(first.bytes)
+    assert.deepEqual([small.width, small.height], [2048, 1024])
+    assert.equal(small.data[3], 0, 'the corner is still fully transparent')
+    assert.equal(small.data[(512 * 2048 + 1024) * 4 + 3], 255, 'the middle is still opaque')
+    // Already within 2048, so only the format changes; the name follows the new format.
+    assert.deepEqual([second.filename, second.type], ['heavy.jpg', 'image/jpeg'])
+    assert.ok(second.bytes.length < 4 * 1024 * 1024)
+    const converted = jpegjs.decode(second.bytes, { useTArray: true })
+    assert.deepEqual([converted.width, converted.height], [1500, 1500])
+  })
+})
+
+test('MCP server keeps a reference picture up to 4096 when the output is 4K', async () => {
+  const wide = sceneJpeg(4200, 600)
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    const imagePath = path.join(root, 'wide.jpg')
+    await writeFile(imagePath, wide)
+    await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [imagePath] } })
+    await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [imagePath], size: '4K' } })
+    await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [imagePath], size: '3840x1280' } })
+    const sent = requests.map((request) => jpegjs.decode(multipartFiles(request)[0].bytes, { useTArray: true }))
+    assert.deepEqual(sent.map((image) => [image.width, image.height]), [[2048, 293], [4096, 585], [4096, 585]])
+  })
+})
+
+test('MCP server uploads a picture as it is when there is nothing to gain', async () => {
+  const small = sceneJpeg(800, 600)
+  // Already saved so hard that a smaller copy at a sensible quality would be the larger file.
+  const crushed = sceneJpeg(2600, 1950, 3)
+  const webp = fakeWebp(1024 * 1024, 3000, 2000)
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    for (const [name, bytes] of [['small.jpg', small], ['crushed.jpg', crushed], ['photo.webp', webp]]) {
+      await writeFile(path.join(root, name), bytes)
+      const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, name)] } })
+      assert.equal(edited.result.isError, undefined, name)
+      assert.doesNotMatch(edited.result.content.at(-1).text, /参考图已缩小/, name)
+      assert.ok(multipartFiles(requests.at(-1))[0].bytes.equals(bytes), name)
+    }
+  })
+  // The switch for acceptance and troubleshooting: nothing is made smaller, the limits still apply.
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    const photo = sceneJpeg(2600, 1950)
+    await writeFile(path.join(root, 'photo.jpg'), photo)
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, 'photo.jpg')] } })
+    assert.equal(edited.result.isError, undefined)
+    assert.ok(multipartFiles(requests[0])[0].bytes.equals(photo))
+  }, { env: () => ({ XINGMANG_IMAGE_KEEP_REFERENCE_SIZE: '1' }) })
+})
+
+// What the three upstream limits say when a picture cannot be made smaller. Both the MCP server and the
+// generate script run this table.
+const megabyte = 1024 * 1024
+const uploadLimitCases = [
+  {
+    name: 'more pixels than the upstream takes',
+    files: [['huge.jpg', () => jpegHeader(9000, 9000)]],
+    said: '参考图「huge.jpg」为 9000x9000（约 8100 万像素），超过单张 6000 万像素的上限 2100 万像素，且无法自动缩小。尚未开始生成，未产生扣费。请将图片缩小后重试。',
+  },
+  {
+    name: 'one file over 20MB',
+    files: [['big.webp', () => fakeWebp(21 * megabyte, 3000, 2000)]],
+    said: '参考图「big.webp」为 21.0MB，超过单张 20MB 的上限 1.0MB，且无法自动缩小。尚未开始生成，未产生扣费。请将图片缩小或另存为 JPEG 后重试。',
+  },
+  {
+    name: 'together over 45MB',
+    files: ['a.webp', 'b.webp', 'c.webp'].map((name) => [name, () => fakeWebp(16 * megabyte, 3000, 2000)]),
+    said: '3 张参考图合计 48.0MB，超过合计 45MB 的上限 3.0MB。尚未开始生成，未产生扣费。请减少参考图的张数，或将图片缩小后重试。',
+  },
+]
+
+test('MCP server refuses a picture it cannot shrink that breaks an upstream limit, before sending anything', async () => {
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    for (const item of uploadLimitCases) {
+      const images = []
+      for (const [name, make] of item.files) {
+        await writeFile(path.join(root, name), make())
+        images.push(path.join(root, name))
+      }
+      const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images } })
+      assert.equal(refused.result.isError, true, item.name)
+      assert.equal(refused.result.content[0].text, item.said, item.name)
+    }
+    // Past 64MB the file is not even read.
+    await writeFile(path.join(root, 'film.webp'), fakeWebp(65 * megabyte, 3000, 2000))
+    const unread = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, 'film.webp')] } })
+    assert.equal(unread.result.content[0].text, '参考图「film.webp」超过 64MB，无法读取。尚未开始生成，未产生扣费；请将图片缩小后重试。')
+    assert.equal(requests.length, 0)
+  })
+})
+
+test('MCP server gives up on an upload that is still going after the limit, and only on that', async () => {
+  // Two files the relay never reads: far more than the sockets between them can hold.
+  await withServer({ codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }, ok, async ({ call, requests, root }) => {
+    const images = []
+    for (const name of ['a.webp', 'b.webp']) {
+      await writeFile(path.join(root, name), fakeWebp(19 * megabyte, 3000, 2000))
+      images.push(path.join(root, name))
+    }
+    const stalled = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images } })
+    assert.equal(stalled.result.isError, true)
+    assert.equal(stalled.result.content[0].text, UPLOAD_STALLED)
+    // The other key and the other models would have to upload the same files again.
+    assert.equal(requests.length, 1)
+  }, { stall: true, uploadLimitMs: 400 })
+
+  // The limit is on the upload alone. A picture that went up at once and takes far longer than the
+  // limit to come back (drawing takes a minute or two) is not touched.
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, root }) => {
+    await writeFile(path.join(root, 'photo.webp'), fakeWebp(3 * megabyte, 3000, 2000))
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, 'photo.webp')] } })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+  }, { replyDelayMs: 1500, uploadLimitMs: 300 })
+})
+
+test('MCP server still edits from a folder that lost the reference picture helper', async () => {
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests, root }) => {
+    const photo = sceneJpeg(2600, 1950)
+    await writeFile(path.join(root, 'photo.jpg'), photo)
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, 'photo.jpg')] } })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+    assert.ok(multipartFiles(requests[0])[0].bytes.equals(photo), 'uploaded as it is, the way it was before')
+    await writeFile(path.join(root, 'big.webp'), fakeWebp(21 * megabyte, 3000, 2000))
+    const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', images: [path.join(root, 'big.webp')] } })
+    assert.equal(refused.result.content[0].text, '参考图「big.webp」为 21.0MB，超过单张 20MB 的上限 1.0MB。尚未开始生成，未产生扣费。请将图片缩小或另存为 JPEG 后重试。')
+    assert.equal(requests.length, 1)
+  }, { withoutHelpers: true })
+})
+
+test('generate script makes reference pictures smaller, says so, and applies the same limits', async () => {
+  const photo = withOrientation(sceneJpeg(2600, 1950), 6)
+  const edited = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'phone.jpg'), photo)
+    return ['--image', path.join(root, 'phone.jpg')]
+  })
+  assert.equal(edited.code, 0, edited.stderr)
+  assert.match(edited.stderr, /^参考图已缩小后上传。$/m)
+  const [file] = multipartFiles(edited.requests[0])
+  assert.deepEqual([file.filename, file.type], ['phone.jpg', 'image/jpeg'])
+  assert.ok(file.bytes.length < photo.length)
+  const sent = jpegjs.decode(file.bytes, { useTArray: true })
+  assert.deepEqual([sent.width, sent.height], [1536, 2048])
+  assert.ok(channelMean(sent, 0, 0.8, 0, 1, 0.2) > 200, 'red block is top-right once upright')
+  assert.equal(multipartField(edited.requests[0], 'size'), '1536x2048')
+
+  const fourK = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'wide.jpg'), sceneJpeg(4200, 600))
+    return ['--image', path.join(root, 'wide.jpg'), '--size', '4K']
+  })
+  assert.equal(fourK.code, 0, fourK.stderr)
+  const kept = jpegjs.decode(multipartFiles(fourK.requests[0])[0].bytes, { useTArray: true })
+  assert.deepEqual([kept.width, kept.height], [4096, 585])
+
+  for (const item of uploadLimitCases) {
+    const refused = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+      const args = []
+      for (const [name, make] of item.files) {
+        await writeFile(path.join(root, name), make())
+        args.push('--image', path.join(root, name))
+      }
+      return args
+    })
+    assert.equal(refused.code, 1, item.name)
+    assert.equal(refused.stderr.trim(), item.said, item.name)
+    assert.equal(refused.requests.length, 0, item.name)
+  }
+
+  const asIs = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'phone.jpg'), photo)
+    return ['--image', path.join(root, 'phone.jpg')]
+  }, { env: { XINGMANG_IMAGE_KEEP_REFERENCE_SIZE: '1' } })
+  assert.equal(asIs.code, 0, asIs.stderr)
+  assert.doesNotMatch(asIs.stderr, /参考图已缩小/)
+  assert.ok(multipartFiles(asIs.requests[0])[0].bytes.equals(photo))
+})
+
+test('generate script gives up on an upload that is still going after the limit, and only on that', async () => {
+  const stalled = await runGenerate({ codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }, ok, async (root) => {
+    const args = []
+    for (const name of ['a.webp', 'b.webp']) {
+      await writeFile(path.join(root, name), fakeWebp(19 * megabyte, 3000, 2000))
+      args.push('--image', path.join(root, name))
+    }
+    return args
+  }, { stall: true, uploadLimitMs: 400 })
+  // Not the "no network" exit code: asking for network access and running again would not help.
+  assert.equal(stalled.code, 1)
+  assert.equal(stalled.stderr.trim(), UPLOAD_STALLED)
+  assert.equal(stalled.stdout, '')
+  assert.equal(stalled.requests.length, 1)
+
+  const slowReply = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'photo.webp'), fakeWebp(3 * megabyte, 3000, 2000))
+    return ['--image', path.join(root, 'photo.webp')]
+  }, { replyDelayMs: 1500, uploadLimitMs: 300 })
+  assert.equal(slowReply.code, 0, slowReply.stderr)
+})
+
+test('generate script still edits from a folder that lost the reference picture helper', async () => {
+  const photo = sceneJpeg(2600, 1950)
+  const edited = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'photo.jpg'), photo)
+    return ['--image', path.join(root, 'photo.jpg')]
+  }, { onlyGenerate: true })
+  assert.equal(edited.code, 0, edited.stderr)
+  assert.match(edited.stderr, /^参考图的缩小功能未能载入，按原图上传。$/m)
+  assert.ok(multipartFiles(edited.requests[0])[0].bytes.equals(photo))
+
+  const refused = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+    await writeFile(path.join(root, 'big.webp'), fakeWebp(21 * megabyte, 3000, 2000))
+    return ['--image', path.join(root, 'big.webp')]
+  }, { onlyGenerate: true })
+  assert.equal(refused.code, 1)
+  assert.ok(refused.stderr.includes('参考图「big.webp」为 21.0MB，超过单张 20MB 的上限 1.0MB。尚未开始生成，未产生扣费。请将图片缩小或另存为 JPEG 后重试。'), refused.stderr)
+  assert.equal(refused.requests.length, 0)
+})
+
+test('a folder that lost only the shrinking step still checks reference pictures against the limits before uploading', async () => {
+  // reference-images.mjs hands the shrink module to a process of its own and never loads it itself, so
+  // without it (or the decoder, or the preview module it builds on) a picture is merely "not shrunk".
+  for (const missing of ['reference-shrink.mjs', 'jpeg-js-decoder.cjs', 'image-preview.mjs']) {
+    const photo = sceneJpeg(2600, 1950)
+    const edited = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+      await writeFile(path.join(root, 'photo.jpg'), photo)
+      return ['--image', path.join(root, 'photo.jpg')]
+    }, { without: [missing] })
+    assert.equal(edited.code, 0, `${missing}: ${edited.stderr}`)
+    assert.doesNotMatch(edited.stderr, /参考图已缩小后上传|未能载入/, missing)
+    assert.ok(multipartFiles(edited.requests[0])[0].bytes.equals(photo), `${missing}: uploaded as it is`)
+
+    const refused = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, async (root) => {
+      await writeFile(path.join(root, 'huge.webp'), fakeWebp(3 * megabyte, 9000, 9000))
+      return ['--image', path.join(root, 'huge.webp')]
+    }, { without: [missing] })
+    assert.equal(refused.code, 1, missing)
+    assert.ok(refused.stderr.includes('参考图「huge.webp」为 9000x9000（约 8100 万像素），超过单张 6000 万像素的上限 2100 万像素，且无法自动缩小。尚未开始生成，未产生扣费。请将图片缩小后重试。'), `${missing}: ${refused.stderr}`)
+    assert.equal(refused.requests.length, 0, missing)
+  }
+})
+
+test('reference picture helper carries the colour profile over and agrees with both scripts on the limits', async () => {
+  const helper = await import(pathToFileURL(referenceHelperPath).href)
+  const { shrinkReferenceImage } = await import(pathToFileURL(referenceShrinkPath).href)
+  const { readImageDimensions, jpegOrientation } = await import(pathToFileURL(generatePath).href)
+  const probe = { dimensions: readImageDimensions, orientation: jpegOrientation }
+  function shrink(image, maxSide) {
+    const facts = { dimensions: readImageDimensions(image.bytes), orientation: jpegOrientation(image.bytes), mustReplace: false }
+    return shrinkReferenceImage(image, maxSide, facts)
+  }
+  // A phone photo or a Mac screenshot is usually Display P3. Without the profile the upstream reads the
+  // numbers as sRGB and the edit comes back washed out.
+  const profile = Buffer.alloc(600, 0x5a)
+  const photo = sceneJpeg(2600, 1950)
+  const tagged = Buffer.concat([photo.subarray(0, 2), iccSegment(profile), photo.subarray(2)])
+  const smallerPhoto = await shrink({ bytes: tagged, mimeType: 'image/jpeg', name: 'p.jpg' }, 2048)
+  assert.equal(smallerPhoto.mimeType, 'image/jpeg')
+  assert.ok(smallerPhoto.bytes.includes(iccSegment(profile)), 'JPEG to JPEG keeps the APP2 segment')
+  assert.equal(jpegjs.decode(smallerPhoto.bytes, { useTArray: true }).width, 2048)
+
+  function tagPng(png) {
+    return Buffer.concat([png.subarray(0, 33), iccChunk(profile), png.subarray(33)])
+  }
+  const sticker = tagPng(rampPng(2600, 1300, { transparent: true }))
+  const smallerSticker = await shrink({ bytes: sticker, mimeType: 'image/png', name: 's.png' }, 2048)
+  assert.equal(smallerSticker.mimeType, 'image/png')
+  assert.ok(smallerSticker.bytes.includes(iccChunk(profile)), 'PNG to PNG keeps the iCCP chunk')
+  assert.equal(PNG.sync.read(smallerSticker.bytes).width, 2048)
+
+  const heavy = tagPng(rampPng(1500, 1500))
+  const converted = await shrink({ bytes: heavy, mimeType: 'image/png', name: 'h.png' }, 2048)
+  assert.deepEqual([converted.mimeType, converted.name], ['image/jpeg', 'h.jpg'])
+  assert.ok(converted.bytes.includes(iccSegment(profile)), 'PNG to JPEG rewrites the profile as an APP2 segment')
+  assert.equal(jpegjs.decode(converted.bytes, { useTArray: true }).width, 1500)
+
+  // Each script checks the two byte limits on its own before the helper is loaded; the numbers are one set.
+  const server = await readFile(serverPath, 'utf8')
+  const generate = await readFile(generatePath, 'utf8')
+  for (const source of [server, generate]) {
+    assert.ok(source.includes('const MAX_INPUT_IMAGE_BYTES = 20 * 1024 * 1024'))
+    assert.ok(source.includes('const MAX_SOURCE_IMAGE_BYTES = 64 * 1024 * 1024'))
+  }
+  assert.equal(helper.UPLOAD_MAX_IMAGE_BYTES, 20 * megabyte)
+  assert.equal(helper.SOURCE_MAX_IMAGE_BYTES, 64 * megabyte)
+  assert.equal(helper.UPLOAD_LIMIT_MS, 60_000)
+  assert.equal(helper.UPLOAD_STALLED_MESSAGE, UPLOAD_STALLED)
+  assert.equal(helper.uploadLimitProblem([{ bytes: photo, name: 'p.jpg' }, { bytes: sticker, name: 's.png' }], probe), '')
+})
+
+// Tiny 20x13 JPEGs written by Pillow (libjpeg-turbo) in the forms the test encoder above cannot make:
+// progressive, restart intervals, 4:2:2, greyscale. `rgb` is Pillow's own decode of the same file: a
+// second, unrelated decoder to hold the bundled one to.
+const jpegFixtures = {
+  progressive420: {
+    jpeg: '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wgARCAANABQDASIAAhEBAxEB/8QAFwAAAwEAAAAAAAAAAAAAAAAAAAUGB//EABcBAAMBAAAAAAAAAAAAAAAAAAIEBQb/2gAMAwEAAhADEAAAAZVtYOEgjTRydrf/xAAbEAACAwADAAAAAAAAAAAAAAACAwABBBETIf/aAAgBAQABBQJGRYgnHRQcPic4cKzhU6QGv//EAB8RAAEEAAcAAAAAAAAAAAAAAAIAAQMFBAYREkFRof/aAAgBAwEBPwGtzOEmHCIY9CbnvxBdntZf/8QAIBEAAQIFBQAAAAAAAAAAAAAAAQIDAAURIXEGEjFB8P/aAAgBAgEBPwF+YLaWXCqxHHVz7EOahZbVtWo1xWP/xAAcEAABAwUAAAAAAAAAAAAAAAAAAhEhASIxYaH/2gAIAQEABj8CuQQmDHRymxj/xAAdEAEBAQABBQEAAAAAAAAAAAABEQAxIWGBkbHw/9oACAEBAAE/IZ8lvc6ackPgzTfhvz77xwngYKi0vBv/2gAMAwEAAgADAAAAEKsP/8QAGBEBAQEBAQAAAAAAAAAAAAAAAREAMVH/2gAIAQMBAT8QHXLSlgbSPR68zUN//8QAGxEBAQEAAgMAAAAAAAAAAAAAAREhADFhcYH/2gAIAQIBAT8QRy2VUEDK4uZq8bxecOyI+zffP//EAB0QAQEAAwACAwAAAAAAAAAAAAERACExQVFhgZH/2gAIAQEAAT8QrOaE8IJLzvcC94MnZw2muvnIhBCRD/DLLHU4bbAuIOJWoBA+03y4IgOAp8cc/9k=',
+    rgb: 'AAJJABBYBwZSGwhiMQmDPQmHUhOFRABfXwBpbQBxgQCPlQeZmQp+sBhvrwM/uwBEywFx3QeJ6w+K7g+EABZfDh1gJBBLUR5gXQ5pWABYawhaeA1VgAdOnh51kRSMnBqekgiBnQdrvhdczBda3hx86h+L8R2L7RWCGjWCKypkUxkvr0FM2TxZ3CtI1Ck72TA34jg7xi5HihhekSiRpSanuCai0zOL3jN3zhxa3iNn7Ch68SmCACNuIyhfZB4oxj017Ssp/ycj9igT/DMZ/zMa1Cskp0RhkUKEpDmhvj6vtyyJyTR42T1l6EJm90Z6+0iCBFKcL1KKbTlQwD9D5iQk/ygc9ycL/i8Q+h4O4S4nsmFegFBgkkVztlebtE2exlKZ3lt96lxs8Vpp8VZkCHKcJmGDZkBVtUBI5y4s/y4e8igC9CgD/ysc5jAsn1VIiGhdpm5xtGyCwHWgznekyl1622Fw6Whs829tAG9eI21gcl1atExN3S8w8CcX6S0A9jYF/CUT4zEvuG1oqop/uIl1pW9Xq3Jfwnx61nyV5X2e84eX/5CZC5lzKZFuYX5ggFtIpUhDvEk3tU0YtkYHyDoSwEgwvo6Cjn5vnIRiuJhpuZVb0aFz4Z6W5ZWe5o+V54yRDLSdH7WSI5ZbPJFaW5J/b5yIbaRriK9gjIozophQkpx6jp2KpKuKtbOCw7dtvqdXyKNc2ahw56uJ762XALGFC8ONHcN3NMyDO8ObP8GdN7uBTMBtbb9TfrtUhr15otCfq9Ckn7iBrLdoxMFg289j5Mxq8cyI/NGeANRwDdp9INWENNiPOM2JRdCPTc6OX9WLeuSAftxqeM1YhM9qjc+HndGRvNyR0uGG1dlo2dJg4s9w7dV9D/l0Dut5Gd2LLN2ZMtqPUuuZYeqScO6NWNNoded1h+lymu94oO5+tvmPwvGLuNdv1OR34ORz7ed19u14CfptC/F3IPGgNvm9PPm/V/+yXfhuZvNZb/Z2g/qSlfKir/2Yo+5LrfM7w/1d1P965Pya+f+j//+J9vlu',
+    subsampled: true,
+  },
+  progressiveRestart444: {
+    jpeg: '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wgARCAANABQDAREAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAABQYC/8QAGQEAAwADAAAAAAAAAAAAAAAAAgQGBQcI/90ABAAC/9oADAMBAAIQAxAAAAGVGgWJz//Q0GwWlee//9G0msSqhSf/xAAbEAACAwADAAAAAAAAAAAAAAACAwABBBETIf/aAAgBAQABBQJGRYgnHRT/0Bw+Jzhx/9FWcKnSA1//xAAgEQABBQAABwAAAAAAAAAAAAADAAECBBEFBiIxQWHR/9oACAEDAQE/AeVgAu1XKRtfc7+mR7Ea9qQ4+Pi//9AXEOlU7M9xf//RpWZugnlKK//EACgRAAECBQMBCQAAAAAAAAAAAAIBEQADBCExBUHRE0JRUmFicaGx4f/aAAgBAgEBPwHUtRnyi6comFu5vu7e8Sa9SkiM3fnwjdUtld4//9AqwsErN6kH4SDqC6BT1/VunavjyaP/0Z9QskRHYnxZOVS+His1WZQkgM7o+3Cx/8QAHBAAAQMFAAAAAAAAAAAAAAAAAAIRIQEiMWGh/9oACAEBAAY/ArkEJg//0MdHP//RpsY//8QAHRABAQEAAQUBAAAAAAAAAAAAAREAMSFhgZGx8P/aAAgBAQABPyGfJb3OmnJD4N//0Gm/Dfn33v/ROE8DBUWl4N//2gAMAwEAAgADAAAAEKv/0N//0U//xAAfEQACAQQCAwAAAAAAAAAAAAABEQAhMUFRYZGh0fD/2gAIAQMBAT8QSdTZrAmCBmUEQmdgbk8z/9CiR8OJPnU//9Eo9R/9z//EAB4RAQEAAgICAwAAAAAAAAAAAAERITEAUUFhcYGR/9oACAECAQE/EDtAGBDRHS15FFuJONAPtpy2HQIBX3//0ANqARbq5KDndVJ8C6WE0oSBVVHkUUSYP//Rf4I4YEAzKjJUP5AeBoBCqQrQm1Xvvn//xAAdEAEBAAMAAgMAAAAAAAAAAAABEQAhMUFRYYGR/9oACAEBAAE/EKzmhPCCS873AveDJ2cNprr5z//QiEEJEP8ADLLHU4bbAuP/0YOJWoBA+03y4IgOAp8cc//Z',
+    rgb: 'BgATJwIjCwNZFwZ2Kg2ESwCqZADoSggAcwBOcwE/fQKBkQ5+nwC5tQDnxQAdyAQO0QZI5QSE+QOm/wDCABRTFhGJARKeOQ/sPQblPhElWBk2XxJ4bAxjjR2jgBS3mA7olRgolxM6wBdYvRaI2xah7Q3f/AXp/yQBAD6nFR/ZMzQA3jYF/zIN/ycA9x0e+iUV+jAi5ScXlR4ioiZsqC55rS6X0SjJzyTuyi8D3SxA8Sxa+i5RADYQDjo5LjBW9SsT/x0u+y0W8yYh/zUC/zQK6SULmkKQkjyhlzPhrT7aukAXxkE62EBX5z5/+Dm9/jbUAGBxBmCsGVOl8S8U+Bsi+C4Y+yIb/ygW7SQQ9SUlo1HZlFcEmVIcuWNSv09zxVOZ3VC26Ubh9mgS/VsqBGjYBmDbE3Ug/SUa/yUX+DUV8CgH6i4A/y0n/yoIeHAoiGtLmnN4pmynvWnlw2/oy3IK2m017mRz/GptCnYGFno8JINj/y4d9SYe9iUP/xgX/yYj/yEe/yURg3yooXzcsXjjrXwAxnUK4HNc1oRs5Xyl9oSd/4DdAKF9Co/HHo6+9yoL8yoO/isg/yMa6CwH6CwJ/iwdjpPki5UBmI45sptlsZGEvqGl3o7v5ofh8KEi+JNFBKfyFajuD6sjIaNDNqdvSbGATqS7X6nmXqwAeLYjhKlbi6Vona6Kr6fOxKHZxLYA0ago4KxG7qxw+aiVALk0FMpTHMGJLcyUNMK2Q637S8YTYMMrbbxjebd2irSeqMTQr738pM0Htb4xzbxi3seE5by48r3N/77vANRuDtKiHcbZMr//M+UfQd5TTNVtXNiCfte7f8rGe9caidU9ltdFqNB3xtC32Naw4b3X49kf7tgj/dRUBOT9B/8SFfQdKeleL95/Sem5U+fFXt//WekAc/Q3guxwlvB+oeqRve29xtzquOcb0PUs2etl6uKa+OWZDP1WCPRsFPyEJf+6L/vYTv/wVf8VYPw3bPpme/+NhPixnPzOl/8Np/sfwP9Jzv9p2/937f/C+fja9/8F',
+  },
+  baselineRestart422: {
+    jpeg: '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAANABQDASEAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/90ABAAB/9oADAMBAAIRAxEAPwDyzQfCGmWtjsu7JWctkEbk+XAGMZ6detdXovg2C4CPDbqsL/cXkjrjoOSOOp71L4gxLzGtRqyXskmkrcqSuraJc/Lr8KfNJaSerP0zKvq2D4ewWYU1adRq7u3e6k+rt0P/0JbXwM3kqGjIIGMGQIfyFFYyziV2pVLNafx1B6aawStF90tmf0NR4h9xa/gf/9HudG8O2PkGcg8Y6D5jyAMtXX6T4dsYkiXaCJM8KuAMAfiRz0zXx2eZjUhBVnr7ql/4HPltd3d2/enL4pOyvFKx+TcGZnWvFH//0vpJdEs7WNIwoYMu7hFGPboaK/Dcdx1ictxEsKoX5NL+4vw9m/zfqfRUMbVnTjK/5/5n/9k=',
+    rgb: 'EgAAHwchEwQ/HgVqNQOWQwOYVxJ9SgBPZQBScgBaggF1mQWXpgCwvgWotgBPwQA50wNR5Qd28gif9ASvABZ2AB2KARObKiOtPheOQARmWBFfZhNlawl4iR2ufxLDkB2skxU6pRIcyBVP2Qxz7A+d+BCx/hGr+AmiKRzeNRqfUxskskgg6Tws+iMh+xsb/yEe/TAf2C0clh8bljFToyyQrye3xC3U0jCnyigm3TMc6i1j7yqGADQOHjgbUSkfskRF4y41/yYm/yMR/y8T/DQazSwxpECAiz2tlzjKrUW0qUBEvEgx0UNd4EJ/7UeT8UedBVSNKlaHWj9gqElN0jMJ+DMA+SgB/ywN9yIC4DEevltgkEpSnEs2w15UxU1w10qY6Em98E2o9Vtb818xEmPOLFmaYEk3rU0d4DQc/ywq/Bsp/xsl/ysV5jUTolg1iWhZnm+BqGunuW3Zy3DNymBu3mVU6Wpj825vAHQpK3E1eF9At0093TIh8SYX7yUb+i4n9iYc2DU6qW6OnYipsoeRqWxatnJBzYBM1oVq34SL7IWy94rLAJuTJI2Qcm+EpkVY3TEn/ywW/ygU+iIL+iME2z4ftpR7eolqjo1VsJ1jtZNt05ia6JDM8Iuz75dY8JwqDaD/F63QCKZPFqs1MKlzSaqjUqG/abCoWKUxdLglf7BHi6Zfpa53uLGDw7OCwqJn0aFM5adU8qpv+ax+AL4vD8xUHMN7MsWrPrjQSbe2SrpUW8I/ab5jdraEhrSpqcbBuMmnq7N4s7Rkxr1u28aN48Gm7MHI+MbfAMuQDtCrGcvNLNS7M9hiRN5MTdVmYNSNedm9fNSaeNQ1itsdm9ZArNJlxNiR2duS4dVf6dBC8NFD+9hKDvGiCuyAEO9GIPNEKeZmSe+bVei7Ze6mUt85cvQ8guxul+uVpuOnvu+txe+Jt9tdy+5g0+1m3+yD6O6UBP9dBPhlFvqLL/62OvXaVf/UTv54VfxXZf1qe/+Nh/evn/+ll/ZEpfsqvv9I0v9y5vqj+/+u//+C9/te',
+    subsampled: true,
+  },
+  greyProgressive: {
+    jpeg: '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/wgALCAANABQBAREA/8QAFQABAQAAAAAAAAAAAAAAAAAABQb/2gAIAQEAAAABlVlmmFf/xAAbEAACAwADAAAAAAAAAAAAAAACAwABBBETIf/aAAgBAQABBQJGRYgnHRQcPic4cKzhU6QGv//EABwQAAEDBQAAAAAAAAAAAAAAAAACESEBIjFhof/aAAgBAQAGPwK5BCYMdHKbGP/EAB0QAQEBAAEFAQAAAAAAAAAAAAERADEhYYGRsfD/2gAIAQEAAT8hnyW9zppyQ+DNN+G/PvvHCeBgqLS8G//aAAgBAQAAABCz/8QAHRABAQADAAIDAAAAAAAAAAAAAREAITFBUWGBkf/aAAgBAQABPxCs5oTwgkvO9wL3gydnDaa6+ciEEJEP8MssdThtsC4g4lagED7TfLgiA4Cnxxz/2Q==',
+    rgb: 'AAAAERERDw8PGBgYIyMjJycnMzMzGhoaJycnKioqNTU1QkJCQkJCT09PPT09QEBASkpKVlZWX19fX19fFRUVICAgHR0dNTU1MDAwISEhLy8vNTU1MzMzTk5OR0dHUFBQPz8/Pz8/UVFRVVVVYWFhaGhoaWlpYmJiNjY2MTExLS0tY2Njbm5uY2NjXl5eY2Nja2trXl5eQkJCU1NTW1tbYGBgbW1tbm5uWFhYY2NjbGxsb29vHh4eLS0tNDQ0ZWVlZWVlaGhoY2NjbGxsbW1tXV1dZWVlYWFhZWVlcXFxYGBgaGhocHBweHh4gYGBhISEQ0NDTk5OS0tLZmZmXl5eaGhoYmJiaWlpXl5eY2NjeXl5YGBgYWFhe3t7dXV1fX19hoaGiIiIiYmJhoaGV1dXU1NTTk5OZGRkZWVlbGxsYGBgYWFhbGxsZmZmampqcHBwf39/hISEkJCQlpaWgYGBh4eHj4+PlpaWSUlJVVVVY2Nja2trY2NjYWFhYGBgampqY2NjZmZmg4ODkpKSlZWVfHx8gYGBkZGRmpqaoKCgqampsrKyampqbm5ucnJyZGRkY2NjaWlpZmZmYGBgYGBgaWlpm5ubgYGBh4eHnJycmZmZqqqqsbGxrq6uqqqqqKiof39/hISEbW1tcXFxf39/jIyMjY2NmpqagYGBk5OTlZWVlpaWpaWlrq6usrKypaWlpqamsLCwubm5vr6+cnJyhoaGiYmJlpaWlpaWlpaWjY2NlJSUmpqanZ2dpaWlvb29wMDAqqqqq6urt7e3xsbGyMjIz8/P2NjYh4eHkpKSlpaWn5+fmZmZn5+foKCgqampubm5s7Ozpqamra2ts7Ozurq6ysrK0tLSy8vLx8fHysrK0tLSpKSknJycmZmZoKCgn5+ftLS0t7e3vb29oqKiuLi4vr6+yMjIysrK2dnZ19fXwsLC09PT1tbW3Nzc4uLioqKinp6eqampuLi4urq6ycnJurq6t7e3v7+/y8vLzc3N2traxcXFycnJ2dnZ4+Pj6urq9fX19fX16Ojo',
+  },
+  baseline444: {
+    jpeg: '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAANABQDAREAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyzQfCGmWtjsu7JWctkEbk+XAGMZ6detZ8S8R4/C1Vh8LU5abinZQUU7pp/EudxfVSdm76WsfoPhbgMDnWVTxeIhzTU3G/M9lGL6NLqdXovg2C4CPDbqsL/cXkjrjoOSOOp71rgs+nUwdOnimnzd9n7z3p01zSj7ukpNJSv8/Xx2YU8uzSph6Wijbr3inu35nW2vgZvJUNGQQMYMgQ/kKxqZxUT5Kk3FxSVnVjSe19YRVk9d7ttW9F9VheIf3as/wudpo3h2x8gzkHjHQfMeQBlq8utmNV4Gpj5X0a2bU5Jyileo+Z3iusVG6umraL/PjJ8zrcyj/X3HX6T4dsYkiXaCJM8KuAMAfiRz0zXx+PzGeCpUqTScaqlpH3YqyS1teUovmu4uVn91v1nJczrSd+x1S6JZ2saRhQwZd3CKMe3Q14OccVYjIqsKCipKUebRQSV21ZXhJ2Vt22+/c/ScFj6tWlf/M//9k=',
+    rgb: 'BgATJwIjCwNZFwZ2Kg2ESwCqZADoSggAcwBOcwE/fQKBkQ5+nwC5tQDnxQAdyAQO0QZI5QSE+QOm/wDCABRTFhGJARKeOQ/sPQblPhElWBk2XxJ4bAxjjR2jgBS3mA7olRgolxM6wBdYvRaI2xah7Q3f/AXp/yQBAD6nFR/ZMzQA3jYF/zIN/ycA9x0e+iUV+jAi5ScXlR4ioiZsqC55rS6X0SjJzyTuyi8D3SxA8Sxa+i5RADYQDjo5LjBW9SsT/x0u+y0W8yYh/zUC/zQK6SULmkKQkjyhlzPhrT7aukAXxkE62EBX5z5/+Dm9/jbUAGBxBmCsGVOl8S8U+Bsi+C4Y+yIb/ygW7SQQ9SUlo1HZlFcEmVIcuWNSv09zxVOZ3VC26Ubh9mgS/VsqBGjYBmDbE3Ug/SUa/yUX+DUV8CgH6i4A/y0n/yoIeHAoiGtLmnN4pmynvWnlw2/oy3IK2m017mRz/GptCnYGFno8JINj/y4d9SYe9iUP/xgX/yYj/yEe/yURg3yooXzcsXjjrXwAxnUK4HNc1oRs5Xyl9oSd/4DdAKF9Co/HHo6+9yoL8yoO/isg/yMa6CwH6CwJ/iwdjpPki5UBmI45sptlsZGEvqGl3o7v5ofh8KEi+JNFBKfyFajuD6sjIaNDNqdvSbGATqS7X6nmXqwAeLYjhKlbi6Vona6Kr6fOxKHZxLYA0ago4KxG7qxw+aiVALk0FMpTHMGJLcyUNMK2Q637S8YTYMMrbbxjebd2irSeqMTQr738pM0Htb4xzbxi3seE5by48r3N/77vANRuDtKiHcbZMr//M+UfQd5TTNVtXNiCfte7f8rGe9caidU9ltdFqNB3xtC32Naw4b3X49kf7tgj/dRUBOT9B/8SFfQdKeleL95/Sem5U+fFXt//WekAc/Q3guxwlvB+oeqRve29xtzquOcb0PUs2etl6uKa+OWZDP1WCPRsFPyEJf+6L/vYTv/wVf8VYPw3bPpme/+NhPixnPzOl/8Np/sfwP9Jzv9p2/937f/C+fja9/8F',
+  },
+}
+
+function largestDifference(left, right) {
+  let largest = 0
+  for (let index = 0; index < left.length; index += 1) largest = Math.max(largest, Math.abs(left[index] - right[index]))
+  return largest
+}
+
+// How bright each pixel is. Chroma that was stored at half size is put back differently by different
+// decoders (the bundled one repeats it, Pillow smooths it), brightness is not.
+function largestBrightnessDifference(left, right) {
+  let largest = 0
+  for (let index = 0; index < left.length; index += 3) {
+    const a = 0.299 * left[index] + 0.587 * left[index + 1] + 0.114 * left[index + 2]
+    const b = 0.299 * right[index] + 0.587 * right[index + 1] + 0.114 * right[index + 2]
+    largest = Math.max(largest, Math.abs(a - b))
+  }
+  return largest
+}
+
+test('bundled JPEG decoder is jpeg-js 0.4.4 exactly as published, with its licence beside it', async () => {
+  // Third-party code in the folder that goes to every customer (yoyo, 2026-12-02: 「这些都按照建议」, the
+  // suggestion on the table being a ready-made open-source decoder). These are
+  // lib/decoder.js and LICENSE of the npm package jpeg-js 0.4.4 (tarball integrity
+  // sha512-WZzeDOEtTOBK4Mdsar0IqEU5sMr3vSV2RqkAIzUEV2BHnUfKGyswWFPFwK5EeDo93K3FohSHbLAjj0s1Wzd+dg==),
+  // byte for byte. Fixes belong upstream: a newer version is taken by replacing the file whole and
+  // changing these digests in the same change, never by editing it here.
+  const digests = {
+    'jpeg-js-decoder.cjs': 'a3f175fd6f62d142aad94d3bd90f3a30be4e076baf9b6a6fa31c8e84d9d4aa9f',
+    'jpeg-js-LICENSE.txt': 'c0a8512eabe960492fefd4f287523eb3b5ca1518ca37ef0ec83344cd7f089cb8',
+  }
+  for (const [file, digest] of Object.entries(digests)) {
+    assert.equal(createHash('sha256').update(await readFile(path.join(scriptsRoot, file))).digest('hex'), digest, file)
+  }
+  // What that file can reach: it asks for no module and touches neither the process nor the disk.
+  const decoder = await readFile(path.join(scriptsRoot, 'jpeg-js-decoder.cjs'), 'utf8')
+  assert.doesNotMatch(decoder, /\brequire\s*\(|\bimport\s*[({]|\bprocess\.|\beval\s*\(|new Function|child_process|node:/)
+  // Nothing but the shrink module loads it, and that module is only ever run as its own process.
+  for (const file of await readdir(scriptsRoot)) {
+    if (!file.endsWith('.mjs')) continue
+    const source = await readFile(path.join(scriptsRoot, file), 'utf8')
+    assert.equal(source.includes("('./jpeg-js-decoder.cjs')"), file === 'reference-shrink.mjs', file)
+  }
+})
+
+test('bundled JPEG decoder reads baseline, progressive, restart-interval, subsampled and greyscale files', async () => {
+  const { decodeJpegRgb } = await import(pathToFileURL(referenceShrinkPath).href)
+  for (const [name, fixture] of Object.entries(jpegFixtures)) {
+    const decoded = decodeJpegRgb(Buffer.from(fixture.jpeg, 'base64'))
+    assert.deepEqual([decoded.width, decoded.height, decoded.data.length], [20, 13, 20 * 13 * 3], name)
+    const pillow = Buffer.from(fixture.rgb, 'base64')
+    if (fixture.subsampled) {
+      assert.ok(largestBrightnessDifference(decoded.data, pillow) <= 8, `${name} against Pillow, brightness`)
+    } else {
+      assert.ok(largestDifference(decoded.data, pillow) <= 2, `${name} against Pillow`)
+    }
+  }
+  // A full-size picture from the other encoder, every colour block where it was put.
+  const photo = decodeJpegRgb(sceneJpeg(403, 301))
+  assert.deepEqual([photo.width, photo.height], [403, 301])
+  function pixel(x, y) {
+    return [...photo.data.subarray((y * 403 + x) * 3, (y * 403 + x) * 3 + 3)]
+  }
+  const [red, green, blue] = pixel(20, 20)
+  assert.ok(red > 200 && green < 60 && blue < 60, `top-left is red: ${[red, green, blue]}`)
+  const corner = pixel(390, 290)
+  assert.ok(corner[2] > 200 && corner[0] < 60 && corner[1] < 60, `bottom-right is blue: ${corner}`)
+})
+
+test('bundled JPEG decoder refuses what it cannot read well instead of guessing', async () => {
+  const { decodeJpegRgb } = await import(pathToFileURL(referenceShrinkPath).href)
+  assert.throws(() => decodeJpegRgb(pngBytes), /unsupported JPEG/)
+  assert.throws(() => decodeJpegRgb(Buffer.alloc(0)), /unsupported JPEG/)
+  const whole = Buffer.from(jpegFixtures.baseline444.jpeg, 'base64')
+  const frame = whole.indexOf(Buffer.from([0xff, 0xc0]))
+  function withFrame(change) {
+    const bytes = Buffer.from(whole)
+    change(bytes)
+    return bytes
+  }
+  // Four-channel (CMYK) frames are left alone: the library would turn the inks into colours without
+  // the colour profile and a different picture would be uploaded.
+  assert.throws(() => decodeJpegRgb(withFrame((bytes) => { bytes[frame + 9] = 4 })), /unsupported JPEG/)
+  // 12-bit samples and the lossless and arithmetic-coded forms are not what the library decodes.
+  assert.throws(() => decodeJpegRgb(withFrame((bytes) => { bytes[frame + 4] = 12 })), /unsupported JPEG/)
+  assert.throws(() => decodeJpegRgb(withFrame((bytes) => { bytes[frame + 1] = 0xc3 })), /unsupported JPEG/)
+  assert.throws(() => decodeJpegRgb(withFrame((bytes) => { bytes[frame + 1] = 0xc9 })), /unsupported JPEG/)
+  // A photo the library would need more than its memory budget for is refused from the header alone:
+  // 48 megapixels with half-size chroma, 27 megapixels with full-size chroma.
+  function frameOnly(width, height, sampling) {
+    const bytes = jpegHeader(width, height)
+    const at = bytes.indexOf(Buffer.from([0xff, 0xc0]))
+    sampling.forEach((factors, index) => { bytes[at + 11 + index * 3] = factors })
+    return bytes
+  }
+  const started = Date.now()
+  assert.throws(() => decodeJpegRgb(frameOnly(8000, 6000, [0x22, 0x11, 0x11])), /too large to decode/)
+  assert.throws(() => decodeJpegRgb(frameOnly(6400, 4200, [0x11, 0x11, 0x11])), /too large to decode/)
+  assert.ok(Date.now() - started < 1000, 'refused before any decoding')
+  // The same header within the budget goes to the library, which finds no picture behind it.
+  assert.throws(() => decodeJpegRgb(frameOnly(800, 600, [0x22, 0x11, 0x11])), (error) => !/too large|unsupported/.test(error.message))
+  // A file cut short is not patched up into a picture.
+  assert.throws(() => decodeJpegRgb(whole.subarray(0, whole.length - 40)))
+})
+
+test('bundled JPEG decoder ends in a picture or a refusal for random damage', async () => {
+  // The files come from the customer's disk and are read before anything is uploaded. Whatever is in
+  // them, decoding may only finish with a picture of the announced size or throw: the caller treats
+  // every throw as "cannot shrink" and uploads the original. A loop would show here as a timeout.
+  const { decodeJpegRgb } = await import(pathToFileURL(referenceShrinkPath).href)
+  const fc = require('fast-check')
+  const originals = Object.values(jpegFixtures).map((fixture) => Buffer.from(fixture.jpeg, 'base64'))
+  fc.assert(fc.property(
+    fc.constantFrom(...originals),
+    fc.array(fc.tuple(fc.nat(), fc.integer({ min: 0, max: 255 })), { maxLength: 8 }),
+    fc.nat(),
+    fc.boolean(),
+    (original, edits, cut, truncate) => {
+      let bytes = Buffer.from(original)
+      for (const [at, value] of edits) bytes[at % bytes.length] = value
+      if (truncate) bytes = bytes.subarray(0, cut % bytes.length)
+      let decoded
+      try {
+        decoded = decodeJpegRgb(bytes)
+      } catch (error) {
+        return error instanceof Error
+      }
+      return decoded.data.length === decoded.width * decoded.height * 3
+    },
+  ), { numRuns: 2000 })
+})
+
+test('reference pictures are shrunk in a process of their own that is told nothing about the key and is stopped when it takes too long', async () => {
+  const helper = await import(pathToFileURL(referenceHelperPath).href)
+  const { readImageDimensions, jpegOrientation } = await import(pathToFileURL(generatePath).href)
+  const probe = { dimensions: readImageDimensions, orientation: jpegOrientation }
+  const photo = sceneJpeg(2600, 1950)
+  const source = { bytes: photo, mimeType: 'image/jpeg', name: 'photo.jpg' }
+
+  const prepared = await helper.prepareReferenceImages([source], { maxSide: 2048, probe })
+  assert.deepEqual([prepared.shrunk, prepared.problem, prepared.images[0].mimeType, prepared.images[0].name], [1, '', 'image/jpeg', 'photo.jpg'])
+  const smaller = jpegjs.decode(prepared.images[0].bytes, { useTArray: true })
+  assert.deepEqual([smaller.width, smaller.height], [2048, 1536])
+  assert.ok(source.bytes.equals(photo), 'the original is left as it was read')
+
+  // Too slow (here: no time at all) counts as "cannot shrink": the original goes up, checked against the limits.
+  const late = await helper.prepareReferenceImages([source], { maxSide: 2048, probe, shrinkLimitMs: 1 })
+  assert.deepEqual([late.shrunk, late.problem], [0, ''])
+  assert.ok(late.images[0].bytes.equals(photo))
+  assert.equal(helper.SHRINK_LIMIT_MS, 30_000)
+
+  // One shrinking process at a time: several pictures drawn at once, each from large references, must not
+  // add up to gigabytes. A task that fails does not hold up the ones behind it.
+  const order = []
+  function step(name, fails) {
+    return async function run() {
+      order.push(`${name} starts`)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      order.push(`${name} ends`)
+      if (fails) throw new Error(name)
+      return name
+    }
+  }
+  const turns = await Promise.allSettled([helper.inTurn(step('a')), helper.inTurn(step('b', true)), helper.inTurn(step('c'))])
+  assert.deepEqual(order, ['a starts', 'a ends', 'b starts', 'b ends', 'c starts', 'c ends'])
+  assert.deepEqual(turns.map((turn) => turn.status), ['fulfilled', 'rejected', 'fulfilled'])
+  assert.match(await readFile(referenceHelperPath, 'utf8'), /await inTurn\(\(\) => shrinkInChild\(/)
+  const [first, second] = await Promise.all([
+    helper.prepareReferenceImages([source], { maxSide: 2048, probe }),
+    helper.prepareReferenceImages([source, source], { maxSide: 1024, probe }),
+  ])
+  assert.deepEqual([first.shrunk, second.shrunk], [1, 2])
+
+  // The process that runs the third-party decoder does not learn where the keys are kept, and options
+  // set for Node from outside do not reach it.
+  const before = { ...process.env }
+  process.env.XINGMANG_IMAGE_CONFIG_PATH = '/somewhere/config.json'
+  process.env.XINGMANG_IMAGE_KEEP_REFERENCE_SIZE = '1'
+  process.env.NODE_OPTIONS = '--max-old-space-size=64'
+  try {
+    const env = helper.shrinkChildEnvironment()
+    const dropped = (key) => /^XINGMANG_IMAGE_|^NODE_OPTIONS$/i.test(key)
+    assert.deepEqual(Object.keys(env).filter(dropped), [])
+    // Everything else goes through as it is. Compared whole instead of by one name: on Windows the search
+    // path is spelled `Path`, and a copy of process.env does not find it under `PATH` the way process.env does.
+    const kept = Object.fromEntries(Object.entries(process.env).filter(([key]) => !dropped(key)))
+    assert.ok(Object.keys(kept).length > 0)
+    assert.deepEqual(env, kept)
+  } finally {
+    for (const key of ['XINGMANG_IMAGE_CONFIG_PATH', 'XINGMANG_IMAGE_KEEP_REFERENCE_SIZE', 'NODE_OPTIONS']) {
+      if (key in before) process.env[key] = before[key]
+      else delete process.env[key]
+    }
+  }
+
+  // Loaded by another script the shrink module does nothing on its own, whatever that script was started with.
+  const shrinkModule = await readFile(referenceShrinkPath, 'utf8')
+  assert.match(shrinkModule, /if \(startedAsShrinkChild\(\)\) await runShrinkChild\(\)/)
+  const root = await mkdtemp(path.join(os.tmpdir(), 'xingmang-shrink-import-'))
+  try {
+    const importer = path.join(root, 'importer.mjs')
+    await writeFile(importer, `await import(${JSON.stringify(pathToFileURL(referenceShrinkPath).href)})\nconsole.log('imported')\n`)
+    // stdin stays open: a module that mistook itself for the shrink process would wait on it and never print.
+    const child = spawn(process.execPath, [importer, '--shrink-reference'], { stdio: ['pipe', 'pipe', 'pipe'] })
+    let output = ''
+    child.stdout.on('data', (chunk) => { output += chunk })
+    const code = await new Promise((resolve) => child.once('close', resolve))
+    assert.deepEqual([code, output.trim()], [0, 'imported'])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+const imageDownloadPath = path.join(scriptsRoot, 'image-download.mjs')
+const downloadFailedSentence = '图片已生成，但下载失败。本次可能已扣费，请先在管理工具的用量记录中确认，请勿立即重新生成。'
+const linkedImage = 'https://images.example.com/out/a.png'
+
+function linkAnswer(url = linkedImage) {
+  return { status: 200, body: { data: [{ url }] } }
+}
+
+// The fake relay sees only the path of a request, so the image behind a link is told apart by its path.
+function relayWithLink(image, link = linkedImage) {
+  return function respond(request) {
+    if (request.url.startsWith('/v1/')) return linkAnswer(link)
+    return typeof image === 'function' ? image(request) : image
+  }
+}
+
+test('MCP server fetches the image when the relay answers with a link instead of image data', async () => {
+  const picture = rampPng(64, 48)
+  const config = { apiKey: 'sk-test-not-real', baseUrl: 'https://xm.solov.cc' }
+  await withServer(config, relayWithLink({ status: 200, raw: picture, headers: { 'content-type': 'image/png' } }), async ({ call, requests }) => {
+    const drawn = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(drawn.result.isError, undefined, JSON.stringify(drawn.result))
+    assert.ok((await readFile(savedPath(drawn.result.content[1].text))).equals(picture))
+    assert.deepEqual(requests.map((request) => request.originalUrl), ['https://xm.solov.cc/v1/images/generations', linkedImage])
+    // The key goes to the image service and nowhere else.
+    assert.equal(requests[0].authorization, 'Bearer sk-test-not-real')
+    assert.equal(requests[1].authorization, undefined)
+    assert.equal(requests[1].googleKey, undefined)
+  }, { mockFetch: true })
+
+  // A redirect is followed by hand, to another public https host name and no further than that.
+  function redirected(request) {
+    if (request.url === '/out/a.png') return { status: 302, raw: Buffer.alloc(0), headers: { location: 'https://cdn.example.net/real.jpg' } }
+    return { status: 200, raw: Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('jpeg-body')]) }
+  }
+  await withServer(config, relayWithLink(redirected), async ({ call, requests }) => {
+    const drawn = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(drawn.result.isError, undefined, JSON.stringify(drawn.result))
+    assert.match(savedPath(drawn.result.content[1].text), /\.jpg$/)
+    assert.deepEqual(requests.slice(1).map((request) => request.originalUrl), [linkedImage, 'https://cdn.example.net/real.jpg'])
+  }, { mockFetch: true })
+})
+
+test('MCP server asks again for a link that is not ready yet and never draws a second time', async () => {
+  const picture = rampPng(32, 32)
+  // Two keys and a second model are there to be tried; a download that fails must use none of them.
+  const config = {
+    codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', baseUrl: 'https://xm.solov.cc',
+    model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'],
+  }
+  let asked = 0
+  function readyOnTheThirdTry() {
+    asked += 1
+    return asked < 3 ? { status: 404, raw: Buffer.from('not yet') } : { status: 200, raw: picture }
+  }
+  await withServer(config, relayWithLink(readyOnTheThirdTry), async ({ call, requests }) => {
+    const drawn = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(drawn.result.isError, undefined, JSON.stringify(drawn.result))
+    assert.ok((await readFile(savedPath(drawn.result.content[1].text))).equals(picture))
+    assert.deepEqual(requests.map((request) => request.url), ['/v1/images/generations', '/out/a.png', '/out/a.png', '/out/a.png'])
+  }, { mockFetch: true, downloadRetryMs: 5 })
+
+  await withServer(config, relayWithLink({ status: 404, raw: Buffer.from('gone') }), async ({ call, requests, child }) => {
+    let log = ''
+    child.stderr.on('data', (chunk) => { log += chunk })
+    const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(failed.result.isError, true)
+    assert.equal(failed.result.content[0].text, downloadFailedSentence)
+    // Drawn once and paid for once: the link is asked five times, the image service only the first time.
+    assert.deepEqual(requests.map((request) => request.url), ['/v1/images/generations', ...Array(5).fill('/out/a.png')])
+    // Why it failed is for the log; the link itself carries a signature, so only its host is written down.
+    assert.match(log, /图片链接下载失败（images\.example\.com，共 5 次）：HTTP 404/)
+    assert.doesNotMatch(log, /out\/a\.png/)
+  }, { mockFetch: true, downloadRetryMs: 5 })
+})
+
+test('MCP server takes nothing from a link it should not follow or that holds no image', async () => {
+  const config = { apiKey: 'sk-test-not-real', baseUrl: 'https://xm.solov.cc' }
+  // Not fetched at all: the address in the answer is not a public https host name.
+  for (const link of [
+    'http://images.example.com/out/a.png',
+    'https://user:secret@images.example.com/out/a.png',
+    'https://127.0.0.1/out/a.png',
+    'https://192.168.1.10/out/a.png',
+    'https://2130706433/out/a.png',
+    'https://[::1]/out/a.png',
+    'https://localhost/out/a.png',
+    'https://intranet/out/a.png',
+    'file:///etc/passwd',
+    'not a link',
+  ]) {
+    await withServer(config, relayWithLink({ status: 200, raw: rampPng(8, 8) }, link), async ({ call, requests }) => {
+      const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+      assert.equal(failed.result.isError, true, link)
+      assert.equal(failed.result.content[0].text, downloadFailedSentence, link)
+      assert.equal(requests.length, 1, link)
+    }, { mockFetch: true })
+  }
+  // Fetched once and not kept: a page instead of an image, more than 32MB, a redirect away from https.
+  for (const answer of [
+    { status: 200, raw: Buffer.from('<html>sign in</html>'), headers: { 'content-type': 'text/html' } },
+    { status: 200, raw: rampPng(8, 8), headers: { 'content-length': String(33 * 1024 * 1024) } },
+    { status: 302, raw: Buffer.alloc(0), headers: { location: 'http://images.example.com/out/a.png' } },
+    { status: 302, raw: Buffer.alloc(0), headers: { location: 'https://10.0.0.8/a.png' } },
+    { status: 401, raw: Buffer.from('no') },
+  ]) {
+    await withServer(config, relayWithLink(answer), async ({ call, requests }) => {
+      const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+      assert.equal(failed.result.isError, true, JSON.stringify(answer.headers))
+      assert.equal(failed.result.content[0].text, downloadFailedSentence)
+      assert.deepEqual(requests.map((request) => request.url), ['/v1/images/generations', '/out/a.png'])
+    }, { mockFetch: true, downloadRetryMs: 5 })
+  }
+  // A folder that lost the helper: the image exists and is paid for, so it says so instead of drawing again.
+  await withServer(config, relayWithLink({ status: 200, raw: rampPng(8, 8) }), async ({ call, requests }) => {
+    const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(failed.result.content[0].text, downloadFailedSentence)
+    assert.equal(requests.length, 1)
+  }, { mockFetch: true, withoutHelpers: true })
+})
+
+test('generate script fetches the image behind a link, asks again when it is not ready, and never draws twice', async () => {
+  const picture = rampPng(64, 48)
+  function saved(root) {
+    return readFile(path.join(root, 'out.png')).catch(() => null)
+  }
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  let asked = 0
+  function readyOnTheSecondTry() {
+    asked += 1
+    return asked < 2 ? { status: 404, raw: Buffer.from('not yet') } : { status: 200, raw: picture }
+  }
+  const drawn = await runGenerate(config, relayWithLink(readyOnTheSecondTry), [], { downloadRetryMs: 5, inspect: saved })
+  assert.equal(drawn.code, 0, drawn.stderr)
+  assert.ok(drawn.inspected.equals(picture))
+  assert.deepEqual(drawn.requests.map((request) => request.url), ['/v1/images/generations', '/out/a.png', '/out/a.png'])
+  // The key goes to the image service and nowhere else.
+  assert.deepEqual(drawn.requests.map((request) => request.authorization), ['Bearer sk-codex-not-real', undefined, undefined])
+  assert.match(drawn.stderr, /已用 gpt-image-2\.6-flare 出图，64x48/)
+
+  const gone = await runGenerate(config, relayWithLink({ status: 404, raw: Buffer.from('gone') }), [], { downloadRetryMs: 5, inspect: saved })
+  // An ordinary failure, not the "no network" exit code that makes the AI ask for network and draw again.
+  assert.equal(gone.code, 1)
+  assert.equal(gone.stdout, '')
+  assert.equal(gone.stderr.trim(), downloadFailedSentence)
+  assert.equal(gone.inspected, null)
+  assert.deepEqual(gone.requests.map((request) => request.url), ['/v1/images/generations', ...Array(5).fill('/out/a.png')])
+
+  const plain = await runGenerate(config, relayWithLink({ status: 200, raw: picture }, 'http://images.example.com/out/a.png'), [])
+  assert.equal(plain.code, 1)
+  assert.equal(plain.stderr.trim(), downloadFailedSentence)
+  assert.equal(plain.requests.length, 1)
+
+  const lost = await runGenerate(config, relayWithLink({ status: 200, raw: picture }), [], { onlyGenerate: true })
+  assert.equal(lost.code, 1)
+  assert.equal(lost.stderr.trim(), downloadFailedSentence)
+  assert.equal(lost.requests.length, 1)
+})
+
+test('image link helper takes only public https host names, and both scripts say the same sentence when it fails', async () => {
+  const { parseImageLink, MAX_DOWNLOAD_BYTES } = await import(pathToFileURL(imageDownloadPath).href)
+  assert.equal(MAX_DOWNLOAD_BYTES, 32 * 1024 * 1024)
+  for (const link of ['https://images.example.com/out/a.png', 'https://cdn.example.net:8443/a?sig=abc&exp=1', 'https://例子.测试/图.png']) {
+    assert.ok(parseImageLink(link) instanceof URL, link)
+  }
+  for (const link of [
+    '', null, undefined, 42, 'not a link', 'http://images.example.com/a.png', 'ftp://images.example.com/a.png',
+    'https://user@images.example.com/a.png', 'https://user:secret@images.example.com/a.png',
+    'https://127.0.0.1/a.png', 'https://0x7f.1/a.png', 'https://2130706433/a.png', 'https://169.254.169.254/latest',
+    'https://[::1]/a.png', 'https://[fd00::1]/a.png', 'https://localhost/a.png', 'https://printer.localhost/a.png',
+    'https://intranet/a.png', `https://images.example.com/${'a'.repeat(4096)}`,
+  ]) {
+    assert.equal(parseImageLink(link), null, String(link))
+  }
+  const generate = await readFile(generatePath, 'utf8')
+  const server = await readFile(serverPath, 'utf8')
+  const sentence = `const IMAGE_DOWNLOAD_FAILED_MESSAGE = '${downloadFailedSentence}'`
+  assert.ok(generate.includes(sentence))
+  assert.ok(server.includes(sentence))
+})
+
+test('image link helper never accepts an address, credentials or anything but https with random inputs', async () => {
+  const fc = require('fast-check')
+  const { parseImageLink } = await import(pathToFileURL(imageDownloadPath).href)
+  const hosts = fc.oneof(
+    fc.domain(),
+    fc.ipV4(),
+    fc.ipV4Extended(),
+    fc.ipV6().map((address) => `[${address}]`),
+    fc.constantFrom('localhost', 'intranet', 'a.localhost', '0', '0x7f000001', '017700000001'),
+  )
+  const links = fc.record({
+    scheme: fc.constantFrom('https', 'http', 'HTTPS', 'file', 'ftp', 'javascript', 'data'),
+    credentials: fc.constantFrom('', 'user@', 'user:secret@', ':secret@'),
+    host: hosts,
+    port: fc.constantFrom('', ':443', ':8443'),
+    path: fc.webPath(),
+  }).map(({ scheme, credentials, host, port, path: linkPath }) => `${scheme}://${credentials}${host}${port}${linkPath}`)
+  fc.assert(fc.property(fc.oneof(links, fc.webUrl(), fc.string()), (link) => {
+    const parsed = parseImageLink(link)
+    if (parsed === null) return
+    assert.equal(parsed.protocol, 'https:', link)
+    assert.equal(parsed.username + parsed.password, '', link)
+    // What is left is a host name with a dot in it: not an IPv4 or IPv6 address in any spelling, not a bare name.
+    assert.doesNotMatch(parsed.hostname, /^\[|^\d+(?:\.\d+){3}$|^localhost$|\.localhost$/, link)
+    assert.ok(parsed.hostname.includes('.'), link)
+  }), { numRuns: 500 })
+})
+
+function sendLine(child, message) {
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
+}
+
+// Waits for something another process does. Checked every few milliseconds, given up on after five seconds.
+async function until(check, what) {
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    if (check()) return
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.fail(`timed out waiting for ${what}`)
+}
+
+function drawCall(id, prompt, meta) {
+  return { id, method: 'tools/call', params: { name: 'generate_image', arguments: { prompt }, ...(meta ? { _meta: meta } : {}) } }
+}
+
+test('MCP server drops the request when the host cancels the call, tries nothing else and sends no answer for it', async () => {
+  // Two keys and a second model are there to be tried; a cancelled call must use none of them.
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  function respond(request) {
+    return jsonBody(request).prompt === 'slow' ? { never: true } : ok()
+  }
+  await withServer(config, respond, async ({ call, child, next, requests }) => {
+    sendLine(child, drawCall('slow-1', 'slow'))
+    await until(() => requests.length === 1, 'the slow request to reach the relay')
+    // Another call made meanwhile is drawn and answered while the first is still waiting.
+    sendLine(child, drawCall('fast-1', 'fast'))
+    const finished = await next()
+    assert.equal(finished.id, 'fast-1')
+    assert.equal(finished.result.isError, undefined)
+    assert.equal(requests[0].dropped, undefined)
+
+    // A cancellation for a call that is not there, or without a number, changes nothing.
+    sendLine(child, { method: 'notifications/cancelled', params: { requestId: 'no-such-call' } })
+    sendLine(child, { method: 'notifications/cancelled' })
+    assert.deepEqual((await call('ping')).result, {})
+    assert.equal(requests[0].dropped, undefined)
+
+    sendLine(child, { method: 'notifications/cancelled', params: { requestId: 'slow-1', reason: 'the user pressed stop' } })
+    await until(() => requests[0].dropped, 'the relay to see the connection closed')
+    // The cancelled call is not answered: the next line the server writes is the answer to this ping.
+    const pong = await call('ping')
+    assert.deepEqual(pong.result, {})
+    assert.deepEqual(requests.map((request) => jsonBody(request).prompt), ['slow', 'fast'])
+  })
+})
+
+test('MCP server draws several images at the same time', async () => {
+  // The relay answers nobody until all four requests are waiting. A server that drew one at a time would
+  // never get past the first.
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ child, next, requests }) => {
+    for (const id of ['a', 'b', 'c', 'd']) sendLine(child, drawCall(id, `picture ${id}`))
+    const answered = []
+    for (let index = 0; index < 4; index += 1) {
+      const line = await next()
+      assert.equal(line.result.isError, undefined, JSON.stringify(line))
+      answered.push(line.id)
+    }
+    assert.deepEqual(answered.sort(), ['a', 'b', 'c', 'd'])
+    assert.equal(requests.length, 4)
+  }, { holdUntil: 4 })
+})
+
+test('MCP server reports how long it has waited every ten seconds, only to a host that asked for progress', async () => {
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, child, next }) => {
+    sendLine(child, drawCall('with-token', 'a cat', { progressToken: 'tok-1' }))
+    for (const seconds of [10, 20]) {
+      assert.deepEqual(await next(), {
+        jsonrpc: '2.0',
+        method: 'notifications/progress',
+        params: { progressToken: 'tok-1', progress: seconds, message: `已等待 ${seconds} 秒` },
+      })
+    }
+    // A second call that did not ask: once it arrives the relay answers both. Every progress line until then
+    // belongs to the first call and keeps counting up.
+    sendLine(child, drawCall('without-token', 'a dog'))
+    const answered = []
+    let last = 20
+    while (answered.length < 2) {
+      const line = await next()
+      if (line.method === 'notifications/progress') {
+        assert.equal(line.params.progressToken, 'tok-1')
+        assert.equal(line.params.progress, last + 10)
+        last = line.params.progress
+      } else {
+        assert.equal(line.result.isError, undefined, JSON.stringify(line))
+        answered.push(line.id)
+      }
+    }
+    assert.deepEqual(answered.sort(), ['with-token', 'without-token'])
+    // Nothing more once the calls are answered: after several more periods the next line is the answer to a ping.
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.deepEqual((await call('ping')).result, {})
+  }, { holdUntil: 2, progressEveryMs: 20 })
+})
+
+test('bundled image skill tells the AI to say how long drawing takes and to draw several images at once', async () => {
+  const skill = await readFile(path.resolve(scriptsRoot, '..', 'SKILL.md'), 'utf8')
+  assert.match(skill, /调用前先告诉用户「正在生成，大约需要 1 分钟」/)
+  assert.match(skill, /同时发起多次调用/)
+  assert.match(skill, /同时运行多条命令，每条用不同的 `--out`/)
+  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call }) => {
+    const listed = await call('tools/list')
+    assert.match(listed.result.tools[0].description, /一张图大约需要 1 分钟，调用前先告诉用户；需要多张时同时发起多次调用，不要逐张等待。/)
+  })
+})
+
+const versionPatternLine = 'const CLIENT_VERSION_PATTERN = /^\\d{1,4}\\.\\d{1,4}\\.\\d{1,5}(?:-[0-9A-Za-z.]{1,32})?$/'
+// What a config written by hand, by an older version or by something hostile could hold in place of a version.
+const notVersions = [undefined, '', 'latest', 25, ' 0.2.25', '0.2.25 ', '0.2', '0.2.25\r\nx-injected: yes', '0.2.25/extra', '1.2.3-' + 'a'.repeat(33)]
+
+test('MCP server tells the image service which script and which app version sent the request', async () => {
+  await withServer({ apiKey: 'sk-test-not-real', clientVersion: '0.2.25' }, ok, async ({ call, requests, root }) => {
+    const initialized = await call('initialize')
+    assert.equal(initialized.result.serverInfo.version, '0.2.25')
+    const imagePath = path.join(root, 'photo.png')
+    await writeFile(imagePath, pngBytes)
+    const drawn = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(drawn.result.isError, undefined, JSON.stringify(drawn.result))
+    const edited = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat', images: [imagePath] } })
+    assert.equal(edited.result.isError, undefined, JSON.stringify(edited.result))
+    assert.deepEqual(requests.map((request) => request.url), ['/v1/images/generations', '/v1/images/edits'])
+    assert.deepEqual(requests.map((request) => request.userAgent), ['xingmang-image-mcp/0.2.25', 'xingmang-image-mcp/0.2.25'])
+  })
+  await withServer({ apiKey: 'sk-test-not-real', clientVersion: '0.2.26-beta.1' }, geminiOk, async ({ call, requests }) => {
+    const drawn = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat', model: 'nano-banana-2' } })
+    assert.equal(drawn.result.isError, undefined, JSON.stringify(drawn.result))
+    assert.match(requests[0].url, /^\/v1beta\/models\/nano-banana-2:generateContent/)
+    assert.equal(requests[0].userAgent, 'xingmang-image-mcp/0.2.26-beta.1')
+  })
+})
+
+test('MCP server says the version is unknown when the config has none or one that is not a version', async () => {
+  for (const clientVersion of notVersions) {
+    await withServer({ apiKey: 'sk-test-not-real', clientVersion }, ok, async ({ call, requests }) => {
+      const initialized = await call('initialize')
+      assert.equal(initialized.result.serverInfo.version, 'unknown', String(clientVersion))
+      const drawn = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+      // A value that is not a version never stops the image from being drawn and never reaches the header.
+      assert.equal(drawn.result.isError, undefined, JSON.stringify(drawn.result))
+      assert.equal(requests[0].userAgent, 'xingmang-image-mcp/unknown', String(clientVersion))
+    })
+  }
+  // Before the account is synced there is no config to read a version from; the server still starts.
+  await withServer({}, ok, async ({ call }) => {
+    const initialized = await call('initialize')
+    assert.equal(initialized.result.serverInfo.name, 'xingmang-image')
+    assert.equal(initialized.result.serverInfo.version, 'unknown')
+  })
+})
+
+test('generate script tells the image service which script and which app version sent the request', async () => {
+  const drawn = await runGenerate({ apiKey: 'sk-test-not-real', clientVersion: '0.2.25' }, ok, [])
+  assert.equal(drawn.code, 0, drawn.stderr)
+  assert.equal(drawn.requests[0].url, '/v1/images/generations')
+  assert.equal(drawn.requests[0].userAgent, 'xingmang-image-skill/0.2.25')
+
+  const edited = await runGenerate({ apiKey: 'sk-test-not-real', clientVersion: '0.2.25' }, ok, async (root) => {
+    await writeFile(path.join(root, 'a.png'), pngBytes)
+    return ['--image', path.join(root, 'a.png')]
+  })
+  assert.equal(edited.code, 0, edited.stderr)
+  assert.equal(edited.requests[0].url, '/v1/images/edits')
+  assert.equal(edited.requests[0].userAgent, 'xingmang-image-skill/0.2.25')
+
+  const banana = await runGenerate({ apiKey: 'sk-test-not-real', clientVersion: '0.2.25' }, geminiOk, ['--model', 'nano-banana-2'])
+  assert.equal(banana.code, 0, banana.stderr)
+  assert.match(banana.requests[0].url, /^\/v1beta\/models\/nano-banana-2:generateContent/)
+  assert.equal(banana.requests[0].userAgent, 'xingmang-image-skill/0.2.25')
+
+  for (const clientVersion of [undefined, 'latest', '0.2.25\r\nx-injected: yes']) {
+    const unknown = await runGenerate({ apiKey: 'sk-test-not-real', clientVersion }, ok, [])
+    assert.equal(unknown.code, 0, unknown.stderr)
+    assert.equal(unknown.requests[0].userAgent, 'xingmang-image-skill/unknown', String(clientVersion))
+  }
+})
+
+test('the app version goes to the image service only, never to the host behind an image link', async () => {
+  const picture = rampPng(16, 16)
+  const config = { apiKey: 'sk-test-not-real', baseUrl: 'https://xm.solov.cc', clientVersion: '0.2.25' }
+  await withServer(config, relayWithLink({ status: 200, raw: picture }), async ({ call, requests }) => {
+    const drawn = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(drawn.result.isError, undefined, JSON.stringify(drawn.result))
+    assert.equal(requests[0].userAgent, 'xingmang-image-mcp/0.2.25')
+    assert.equal(requests[1].originalUrl, linkedImage)
+    assert.doesNotMatch(String(requests[1].userAgent), /xingmang|0\.2\.25/)
+  }, { mockFetch: true })
+  const fetched = await runGenerate(config, relayWithLink({ status: 200, raw: picture }), [])
+  assert.equal(fetched.code, 0, fetched.stderr)
+  assert.equal(fetched.requests[0].userAgent, 'xingmang-image-skill/0.2.25')
+  assert.equal(fetched.requests[1].url, '/out/a.png')
+  assert.doesNotMatch(String(fetched.requests[1].userAgent), /xingmang|0\.2\.25/)
+})
+
+test('both scripts and the app agree on what a version looks like, and each script names itself', async () => {
+  const { clientVersionOf } = await import(pathToFileURL(generatePath).href)
+  assert.equal(clientVersionOf({ clientVersion: '0.2.25' }), '0.2.25')
+  assert.equal(clientVersionOf({ clientVersion: '12.0.3-rc.1' }), '12.0.3-rc.1')
+  for (const clientVersion of notVersions) assert.equal(clientVersionOf({ clientVersion }), 'unknown', String(clientVersion))
+  assert.equal(clientVersionOf(null), 'unknown')
+
+  const generate = (await readFile(generatePath, 'utf8')).replace(/^export function /gm, 'function ')
+  const server = await readFile(serverPath, 'utf8')
+  assert.equal(functionSource(generate, 'clientVersionOf'), functionSource(server, 'clientVersionOf'))
+  // The app writes the value and both scripts read it: one rule in three places, or a version the app wrote is
+  // dropped by a script.
+  const app = await readFile(path.resolve(__dirname, '..', 'electron', 'xingmang-ai-skill.ts'), 'utf8')
+  for (const source of [generate, server, app]) assert.ok(source.includes(versionPatternLine))
+  assert.ok(server.includes("const USER_AGENT_PRODUCT = 'xingmang-image-mcp'"))
+  assert.ok(generate.includes("const USER_AGENT_PRODUCT = 'xingmang-image-skill'"))
+})
+
+test('nothing but a plain version ever reaches the request header with random inputs', async () => {
+  const fc = require('fast-check')
+  const { clientVersionOf } = await import(pathToFileURL(generatePath).href)
+  // Whatever config.json holds, the header value is the word unknown or digits, dots, letters and one hyphen:
+  // no space, no line break, no slash, nothing that could add a header or name an account.
+  const anything = fc.oneof(
+    fc.anything(),
+    fc.string(),
+    fc.stringMatching(/^[0-9.\-a-z\r\n :/]{0,24}$/),
+    fc.tuple(fc.nat(99999), fc.nat(99999), fc.nat(999999), fc.string({ maxLength: 40 })).map(([major, minor, patch, tail]) => `${major}.${minor}.${patch}${tail}`),
+  )
+  fc.assert(fc.property(anything, (clientVersion) => {
+    const version = clientVersionOf({ clientVersion })
+    return version === 'unknown' || (version === clientVersion && /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?$/.test(version) && version.length <= 48)
+  }), { numRuns: 2000 })
+})
+
+test('bundled image skill tells the AI to leave its own files alone, prices in dollars and how to describe an edit', async () => {
+  const skillRoot = path.resolve(scriptsRoot, '..')
+  const skill = await readFile(path.join(skillRoot, 'SKILL.md'), 'utf8')
+  const references = await readFile(path.join(skillRoot, 'references.md'), 'utf8')
+  // The AI is the reader. Told it may edit the skill, it edits a script to get past an error, and a folder that
+  // was changed is never refreshed again.
+  assert.doesNotMatch(skill, /你可以改这个技能/)
+  assert.match(skill, /不要修改本技能目录里的文件。/)
+  assert.match(skill.slice(skill.indexOf('无论哪种失败，都不要')), /修改本技能目录里的脚本或说明/)
+  // The app shows the balance and the usage records in dollars; the same number under another sign reads as
+  // another price.
+  for (const [file, text] of [['SKILL.md', skill], ['references.md', references]]) {
+    assert.doesNotMatch(text, /[¥￥]|人民币|\d\s*元/, file)
+    assert.match(text, /1K、2K \$0\.2，4K \$0\.3/, file)
+    assert.match(text, /价格单位是美元（\$）/, file)
+  }
+  const edit = skill.slice(skill.indexOf('### 改图怎么写描述'), skill.indexOf('## 第一步：用画图工具'))
+  for (const rule of ['只写要改的地方，并写明其余保持不变', '不要把原图从头描述一遍', '「第一张」「第二张」', '不填 `size`、`aspect`']) {
+    assert.ok(edit.includes(rule), rule)
+  }
+  // Defaults, not questions about what the customer never mentioned.
+  assert.match(skill, /不要追问尺寸、比例、画质、风格这类用户没有提到的选项/)
+  // The names without a suffix are refused for the Codex key: the reference no longer lists them as an ordinary choice.
+  assert.match(references, /`gpt-image-2\.6`、`gpt-image-2\.5`（不带后缀）.*一般不要点名/)
 })

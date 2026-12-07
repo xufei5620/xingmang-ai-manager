@@ -2,7 +2,7 @@ import { MAX_KEEP_AWAKE_MS, type SleepBlocker } from './cli-keep-awake'
 import type { InstallationQueueSnapshot } from './installation-queue'
 import type { UpdateSnapshot } from './updater'
 
-// 装工具、装 Codex 桌面端、准备 Node.js / Python / Git、后台下载星芒新版本的时候，挡住
+// 装工具、装 Codex 桌面端和 Antigravity、准备 Node.js / Python / Git、后台下载星芒新版本的时候，挡住
 // 系统自动睡眠：小白点完「安装」最容易走开，笔记本用电池十来分钟就睡，网断了下载就停在
 // 半路。做完、失败、取消都放开。和终端里干活时的防睡（cli-keep-awake.ts）是同一种挡法，
 // 只挡「自动睡眠」，屏幕照样按用户的设置关，合盖照样睡；不改任何系统电源设置。
@@ -11,7 +11,14 @@ export type InstallKeepAwakeReason = 'install' | 'update-download'
 
 const EXPIRY_CHECK_MS = 60_000
 
-const holdingInstallKeys = new Set(['runtime:node', 'runtime:python', 'runtime:git', 'desktop:codex:install'])
+const holdingInstallKeys = new Set([
+  'runtime:node',
+  'runtime:python',
+  'runtime:git',
+  'desktop:codex:install',
+  'antigravity:install:cli',
+  'antigravity:install:desktop',
+])
 const holdingInstallPrefixes = ['cli:install:', 'external-client:install:']
 
 /**
@@ -22,8 +29,7 @@ export function isKeepAwakeInstallKey(key: string): boolean {
 }
 
 export function resolveInstallQueueKeepAwake(snapshot: InstallationQueueSnapshot): boolean {
-  if (snapshot.activeKey && isKeepAwakeInstallKey(snapshot.activeKey)) return true
-  return snapshot.pendingKeys.some(isKeepAwakeInstallKey)
+  return snapshot.activeKeys.some(isKeepAwakeInstallKey) || snapshot.pendingKeys.some(isKeepAwakeInstallKey)
 }
 
 export function resolveUpdateKeepAwake(snapshot: Pick<UpdateSnapshot, 'phase'>): boolean {

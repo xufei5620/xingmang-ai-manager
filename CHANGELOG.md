@@ -12,6 +12,308 @@
 > **0.2.9 及更早的版本在 [`docs/archive/CHANGELOG-0.1-0.2.9.md`](docs/archive/CHANGELOG-0.1-0.2.9.md)**：
 > 2026-10-27 挪出去的，这份文件当时超过 1MB，GitHub 网页上打开很慢。
 
+## 0.2.27 - 2026-12-06
+
+- Antigravity 的连接设置改写进它自己的设置文件 `~/.gemini/config/config.json`（Windows `%USERPROFILE%\.gemini\config\config.json`）顶层的
+  `gateway`、`models` 两项（新文件 `electron/antigravity-config-file.ts`），不再写 Windows 用户环境变量、不再写 Mac 产品目录里的 `gateway.sh` /
+  `gateway.fish`。来源：竞品报告第 1 条（CC Switch 4.0.45）。2026-12-06 在 GitHub 的 Windows x64、Mac arm64 临时机器上对本机假接口实测
+  （agy 1.5.25、桌面端 2.38.0，run 47636699550、47637549236，没碰中转）：只写这个文件、一个环境变量都不设，命令行、从开始菜单快捷方式
+  （父进程 explorer.exe）、Mac `open -a` 打开的桌面端都用它，Bearer 带的是文件里的密钥，菜单是官方那四行；拿掉 gateway 回到谷歌登录；
+  `AGY_LLM_GATEWAY_*` 环境变量逐项盖过文件；开着的桌面端不重读文件；桌面端自己存这个文件时加 sidecars、plugins、userSettings 并把键按字母重排。
+- 写法：只换 `gateway`、`models` 两项，别的键原样、先后照旧；`gateway` 整块换掉不留旁人的子项（别的工具留的 customHeaders 可能带别家的密钥）；
+  两项已经一样（比较不看键的先后）就不写、不算改写过；读不懂的文件报错不重写。走 safe-local-data（I8）原子写、0600。撤只撤地址认得出是中转的那份。
+  Windows 写设置不再起 PowerShell、不再广播 WM_SETTINGCHANGE（#2283 那次 20 秒被掐的红框从根上没了）。
+- 迁移（`antigravity-service.ts` 的 `retireLegacySettings`）：0.2.25、0.2.26 留下的那份逐项盖过文件，升级后头一次首页检测在后台撤掉
+  （Windows 先用 System32 的 `reg.exe query HKCU\Environment /v AGY_LLM_GATEWAY_URL` 问在不在，退出码 1 就不起 PowerShell）；认得出是星芒写的才撤，
+  用当前账号且设置文件里还没有网关时先原样搬进文件（菜单按现在的规矩收成官方四行），搬了就发 `antigravity:settings-followed` 让界面重读两张卡。
+  撤成了这次运行不再看；没撤成首页不重试，写、撤、跟的时候再试；撤不掉不挡写（星芒打开时设置直接放在环境里交给它），切回官方时撤不掉照旧报错。
+  Windows 上撤了旧环境变量也记一次改写时刻（开着的那一份带着旧的，点「打开」请先关掉），撤的通知被时限掐断照旧在后台补发。
+- Mac 终端启动文件那一段只剩把 `$HOME/.local/bin` 接到 PATH 最后（`ensureMacosAntigravityShellProfile`），以前那一段算已有、不改写；
+  在装命令行、打开命令行时加，写不进只记日志。`~/.zprofile` 是 dotfiles 链接时打开命令行不再报错（agy 读自己的设置文件，用不上那一段）。
+  去掉 `writeOptionsFor` / `startupFileOptional`。
+- Windows 冒烟改成先种下旧版本写的四个值再读、补发通知、撤；另用真 `reg.exe` 核「在 / 不在」。
+- `electron/quit-blocking-tasks.ts`、`electron/install-keep-awake.ts`：Antigravity 命令行和桌面端的安装（队列 key
+  `antigravity:install:cli` / `antigravity:install:desktop`）补进退出拦截和安装防睡。原来两边都不认这两个 key：装到一半点托盘「退出」
+  不拦、直接中断，重启装更新前也不问；装的时候电脑照样按设置自动睡眠，下载停在半路。退出框里的名字用首页那两张卡的名字
+  （「正在安装 Antigravity 命令行」「正在安装 Antigravity」），套的是原有那句，没有新句子。同一个判断还管着开机装更新、
+  闲时自动装更新和「星芒占用空间」里的清理，这几处也会等 Antigravity 装完再动。打开 Antigravity 照旧不拦、不防睡。
+- `electron/install-leftovers.ts`：受信缓存的残留清理名单加 `antigravity-cli-`（Mac 上装命令行时建的；0.2.25 在 Windows 上也建在这里）
+  和 `antigravity-desktop-`（只有 0.2.25 的 Windows 桌面端安装器建过），装到一半被关掉留下的安装包会被清掉。
+  用户临时目录那两个前缀已随 #2276 加上。
+- 接手 #2263 剩下的一半（安装失败那一半已随 #2276 合入）。
+- Antigravity 型号菜单照官方菜单写（yoyo 2026-12-04 截图：接当前账号后菜单 23 行，三行同名「Gemini 3.1 Pro」，
+  还夹着 `gemini-3.1-pro-max`、`gemini-4-neon-max` 这类原样显示的名字）。原因是 `AGY_LLM_GATEWAY_MODELS` 写的是 Gemini 分组
+  `/v1/models` 的全部型号，中转把各档思考强度拆成 `-high`、`-max` 等名字，Antigravity 认得的显示官方名、认不得的原样显示。
+  现在 `buildAntigravityModelMenu` 只留 `antigravityOfficialModels`（4 Neon、4 Carbon、4 Hydrogen，照 yoyo Ultra 账号的官方菜单，
+  yoyo 回「反重力四行」）里分组列出的那几个，照官方先后排；Neon 和 Hydrogen 都列出来时在后面补 `gemini-pro-orchestrator`
+  （编排器）。一个官方型号都不在时照旧整份放进去，菜单不会是空的。菜单跟着分组走：后台拿掉哪个型号，菜单就少哪一行。
+- 默认型号由 `gemini-3.8-flash` 改为 `gemini-4-neon`（yoyo 12-04 回「反重力默认Neon」，与官方默认一致）。
+  客户下次在星芒里点「打开」时重写设置；线路跟随（`planAntigravityFollow` 挪线路）按旧菜单重建时同样收窄。
+- 2026-12-04 GitHub 临时机器对本机假接口实测（桌面端 2.38.0、agy 1.5.24，没碰中转）：三个型号显示为「Gemini 4 Neon (High)」
+  「Gemini 4 Carbon (Medium)」「Gemini 4 Hydrogen (Medium)」；写了 `gemini-pro-orchestrator` 才多出「Orchestrator · Gemini 4 Neon High」
+  那一行，选它发话请求都发给 `gemini-4-neon`（执行器那一步没触发到）；写 `orchestrator` 只会原样发出去。
+- 已知：同一个对话中途换模型，谷歌不认前一个模型的思考签名，回 400「Corrupted thought signature」（后台 12-04 查到，
+  官方账号也一样），新开对话即可。更新后菜单没有 3.8 Flash，老对话接着用会碰到。根治要在中转那边换模型时处理旧签名。
+- 装好 Antigravity 后写连接设置报错、提示里贴出整条 PowerShell 命令（2026-12-04 yoyo 真机，0.2.26 快修包；卡片当时已显示「当前账号」，
+  日志证实是写设置那条 20 秒被掐、stderr 为空）：写完四个值要调 `[Environment]::SetEnvironmentVariable(..., 'User')` 广播 WM_SETTINGCHANGE，
+  .NET 挨个窗口等、每个最多 1 秒、不跳过卡住的窗口，不回话的窗口多时撞上 `antigravityEnvironmentPowerShellTimeoutMs`（20 秒）。
+  同 #2277（检查页清旧代理）。0.2.25 起就有。
+- `electron/antigravity-windows-environment.ts`：写、撤那一步报错（含超时被掐、回答认不出）时再读一遍，四个值和要写的一字不差就算写成
+  （撤：一个都不再和要撤的一样就算撤掉），并叫 `unannounced`；读不出来、对不上的抛原有的中文句子（「无法确认 Antigravity 的连接设置是否已写入，请重试」
+  等），PowerShell 原话挂在 `cause` 上进运行日志，不再上屏。读那一步起不来同样换成「无法读取 Antigravity 的设置」。
+  新加只通知、不改值的 `buildAnnounceWindowsAntigravityEnvironmentScript` / `announceWindowsAntigravityEnvironment`（两分钟时限，受限语言模式走 setx），
+  `PowerShellRunner` 多一个可选时限参数。
+- `electron/antigravity-service.ts`：收到 `unannounced` 时在后台补发一次通知（排队、不挡这一步），补发完再记一次改写时刻；Windows 上打开桌面端前
+  等正在补发的那一次发完再交给资源管理器，免得打开的那一份读不到设置。装好后写设置失败的日志改记整个错（带 `cause`）。
+- `src/renderer-v2/features/tools/antigravity.ts`：装完提示里的原因先脱敏，是中文的照接（再打码），不是的换成 yoyo 12-04 定的句子（确认词「红框换句」）：
+  「Antigravity 已安装，但当前账号的连接设置未能写入。点击「打开」时将重新写入；如仍失败，请在「反馈与客服」页将报告发送给客服。」
+- Windows 冒烟（`e2e/windows-powershell-probes-smoke.mjs`）加补发通知那一步，两种语言模式对照、不留值。
+- 同一版随后 Antigravity 的设置改写进它自己的设置文件（见上面那条），Windows 不再写这四个环境变量；这里的报错后再读一遍、后台补发通知，
+  现在只用在撤 0.2.25、0.2.26 留下的那份时。Windows 上打开桌面端也改成星芒直接起它（见下面 Windows 中文那条），不再经资源管理器。
+- `electron/antigravity-service.ts`：Windows 上「打开」Antigravity 桌面端不再交给资源管理器（`explorer.exe <路径>` 带不上启动参数），
+  改成跟 Mac 一样由星芒直接起 `Antigravity.exe`（`detached`、不隐藏窗口），设置放在环境里直接交给它，没开着时带
+  `--remote-debugging-port=<本机空口>`，起来以后复用 Mac 那套把随包词表的换字脚本送进窗口（yoyo 2026-12-04「反重力Windows中文」）。
+  已经开着时不带口：第二个自己退出、把原来的叫到前面，原来那个是星芒这次运行里带口起的就照旧中文。从开始菜单、桌面打开的照旧英文。
+  资源管理器那样打开原本多一层保险（万一没认出星芒是以管理员身份运行的，Antigravity 也不跟着提权），这层去掉以后跟打开命令行那条
+  一样只靠 `assertSameUser`；yoyo 同一句确认里同意了这一条。
+- `electron/antigravity-desktop-cdp.ts`：口归谁的核对在 Windows 上换成系统目录里的 `netstat -a -n -o`（I14，`trustedCommandEnvironment`，
+  读法同 Codex 桌面端那份，多留一个地址好核只听本机）；每轮先只连一下 127.0.0.1 那个口（`isAntigravityDebugPortOpen`，什么都不发），
+  有人在听了才跑 netstat，免得 Antigravity 起来的那十几秒里一遍遍列全机的连接。Mac 的 lsof 那条不变。不加新界面文字，没换成照旧英文、只记日志。
+- 构建依赖审计在 main 上变红（12-05）：glob 新公告 GHSA-c6wh-w8c3-cv3g（中，`<=14.0.5`，`root`/`cwd` 带花括号时绝对路径的
+  `ignore` 规则失效）和 minimatch 新公告 GHSA-3924-r96c-gp9w（低，`>=11.0.6 <=11.0.9`，`__proto__` 键绕过共享缓存的计数），
+  都只在打包时用的开发依赖里，`audit:production` 本来就是 0。glob 7 没有修好的版本，用它的两处换掉：
+  `@electron/asar` 从 3.4.1 换成 4.3.4（`devDependencies` 改 `^4.3.4`，overrides 加 `"@electron/asar": "$@electron/asar"`，
+  app-builder-lib 钉的 3.4.1、electron-winstaller 和 @electron/universal 用的 3.x 一起换；4.x 带 glob 14.0.7）；
+  electron-winstaller 底下 temp 0.9.4 用的 rimraf 2.6.3 经嵌套 overrides `"temp": { "rimraf": "2.2.8" }` 换成不带 glob 的 2.2.8
+  （temp 调的 `rimraf(路径, 选项, 回调)`、`rimraf.sync(路径, 选项)` 2.2.8 都有；我们不打 Squirrel 包，这段平时不加载）。
+  minimatch 两条 overrides 从 11.0.9 抬到 11.0.10，顶层那份也是 11.0.10。不动审计规则和放行表。锁文件 538→529 条，新进来
+  glob 14.0.7 带的 minipass 7.1.3、path-scurry 3.0.3、lru-cache 11.5.4；新进来和换了版本的包都单核过 npm 源签名，
+  asar 4.3.4、glob 14.0.7、minimatch 11.0.10、path-scurry、lru-cache 是各自仓库按 tag 可信发布的，带出处证明。
+- 打包前后比过：同一份编好的产物，旧依赖、新依赖各打一次 Linux、Windows 目录包，归档外的文件只差 Windows 主程序里跟着变的
+  asar 校验值；`app.asar` 解开后 1381 个文件只差 `package.json` 的 overrides 几行。asar 4 把内容完全一样的文件只存一份
+  （几条记录指向同一个位置，读的时候不变），所以归档小了约 34KB、文件头也不同：头部按条目比（键排序、去掉位置）只差
+  `package.json`，可执行文件的记录里 `executable` 挪到了 `integrity` 前面。用 Electron 45.4.1 自己的 asar 支持把新归档里
+  每个文件读一遍，和旧归档解出来的逐个相同；`scripts/verify-packaged-hardening.cjs` 对两个新目录包都通过。Mac 那半：
+  打包时记下的 29 条 minimatch 规则加 Mac 的 `macos-system-proxy-${arch}` 过滤，11.0.9 和 11.0.10 在 darwin、linux、win32 下
+  对仓库 1.6 万多个路径判了 224 万次，0 差别（11.0.10 只改了选项对象的复制方式）。asar 4 只有 ESM，脚本里的
+  `require('@electron/asar')` 在 Node 22 上照常能用。
+- 画布内核同步到 kernel-v0.1.20（xingmang-canvas #64）：节点显示档位（`canvas-v2/src/nodes/node-lod.ts`）原来跟着 `onMove` 每一帧换，添加节点后 `setCenter` 用 d3 的 `interpolateZoom` 平移，路远时中途先缩小；画布停在门槛（DPR 1 约 72.7%）稍上方时中途某一帧掉到门槛下，没选中的节点就收成摘要，回到原缩放也落在回差区间里回不去。现在只有带事件的平移缩放（滚轮、双指、拖动）每帧换档，编辑器自己发起的移动在 `onMoveEnd` 按落点定档；缩放按钮、缩略图换档晚约 150ms。桌面画布冒烟 `write notes` 三次红（#2118、#2284、#2287）的内核那半，冒烟那半是 #2289。
+- Mac 上替 Claude Desktop 放 Claude Code 程序包（`claude-desktop-mac-code-seed.ts`）不再只在从星芒点「打开」前做：新增 `seed()`，
+  开机（`seedClaudeDesktopWorkspace` 先放它再放工作区）、装好或更新好、点「打开」以后、首页检测到 Claude Desktop 时都在后台补放，
+  Claude 开着也放（只往全新的 `<编号>/` 里放，它没装完的那份不动，报 `install-in-progress`）；后台失败了同一版 30 分钟内不再试
+  （`recently-failed`），点「打开」那次不受限。Claude 已经开着时点「打开」不再等正在后台下的那一次。12-06 在 GitHub 机器上拆
+  Claude 18.35363.2 核过：放的位置和认法没变，它每次开对话、点「Try again」都先认盘上这份，盘上一份都没有才去官网下。
+- 检查页把失效的代理（`PROXY_ENVIRONMENT`，warn）列在「需要处理」、页头写「1 项需要处理」，状态栏、侧栏角标、开机环境检查的提示却只数
+  fail + error，都写「环境正常」；「启动时检查环境」又默认关（2026-12-04 yoyo 真机）。
+- 计数对齐：`StartupDiagnosticsCounts` 多一个可选的 `problem`（`diagnostic-group.ts` 的 `diagnosticsCountsOf` 照 `groupDiagnostics` 数），
+  `diagnosticsIssueCount` 有它就按它数，「另有 N 项建议关注」只数「可选」那一组；检查页和开机检查都按它交给状态栏。
+- 开机提醒（yoyo 12-04 在决定卡上选「开机提醒」，原文随选项认可）：新 IPC `diagnostics:closed-proxy-hint`（无入参，只回端口，
+  `stale-proxy-environment.ts` 的 `resolveClosedProxyHint` 读本进程环境、试连本机端口，不起子进程）。`useStartupChecks` 在开机环境检查
+  关着、首页扫描说 Codex 桌面端装着时一次运行问一回，有就出 `closedProxyNotice`（新 `StartupCheckId` `closed-proxy`，等新手引导关了再出）。
+- 夹具 `runDiagnostics` 按 `?diagnosticIssues` / `?diagnosticWarnings` 造出对得上的检查项（没装的工具归「可选」），`?closedProxy` 给失效代理。
+- Codex 桌面端设置页卡住（2026-12-02 yoyo 报，干净 Windows 机器真装官方 Codex 26.1120 / 26.1123 复现）：Codex 读到 Statsig 开关后，
+  用密钥、没登 ChatGPT 的客户一打开设置，`hostId=durable` 那条连接每秒失败重连上百次，界面卡死 3～8 分钟。读不到开关就不卡。
+- Windows 上没回答过中文补丁的，Codex 带官方中文资源、语言是中文或没设时默认打补丁（`codex-desktop-locale.ts` 的
+  `shouldDefaultToCodexDesktopChineseRuntimePatch`，`provider-launch-service.ts`），不再弹那次询问（删掉
+  `chinese-runtime-choice.ts` 和 App.tsx 里的对话框），也不替客户写答案；`'disabled'` 照旧不开端口。yoyo 2026-12-03
+  亲手打字「同意 Codex 默认开调试口」，撤销 E-S3 那条「只有客户点了才开」。
+- 这次要打补丁时启动路由不换票、不代取，直接让开关请求立刻失败（`codex-desktop-startup-route.ts` 的 `chineseByRuntimePatch`，
+  新日志 `codex-desktop.startup-route.runtime-patch`），开着梯子的也一样。干净机器上实测：中文、第一屏 11 秒、补丁 9 秒打上、
+  打开设置 0 次重连。
+- 状态文件关掉 `codex-desktop-chinese` 时回到改之前的样子；只是默认打补丁的不弹「中文界面已暂时停用」。OpenAI 修好那条重连后用它撤回。
+  Mac 不变（没有这个补丁）。
+- 只是默认打补丁的，Codex 已经开着时点「打开」不再提示「中文设置已保存…请重启应用」（`CodexDesktopLaunchOptions.chineseByDefault`，
+  只在主进程里传）：多半是上一次从星芒打开时已经打上了。自己点过「启用中文界面」的照旧提示。
+- Codex 桌面端 26.1201（Windows 26.1201.5006.0、Mac 26.1201.41126）把网页界面从 `app.asar` 挪进了旁边单独的
+  `webview.asar`（Codex 自己也是旁边有这个文件就只从它里面读界面），中文词条在 `webview/assets/locales/zh-CN.keys.<哈希>.js`。
+  `codex-desktop-locale.ts` 原来只在 `app.asar` 里找中文词条，新版上一直报没有中文资源：#2268 的默认中文补丁不打、
+  首次打开不替客户写中文、配置框里报「当前安装版本缺少完整中文资源」、「启用中文界面」报错。现在 `app.asar` 旁边有
+  `webview.asar` 时也读它的目录头（同一个文件夹只读一次），只认 Codex 会读的 `webview/` 底下那份。
+  GitHub 干净 Windows、Mac 机器上真装官方 26.1201 核过（临时探测工作流，已删）。
+- 历史站那套星芒也进 COS（yoyo 2026-12-04 定两站完全隔离，教程站 docs-sub 只能下载历史站那套）：publish-release 加
+  `cos-sync-api` 作业，和 `cos-sync` 同时跑、各自单独重跑，把 `release-artifacts-api` 传进 `xingmang/api/releases/<版本>/`、
+  写 `xingmang/api/latest.json`（并发组 `cos-manager-publish-api`，挂 `cos-sync` 环境，不多批准）。
+  `sync-manager-release-cos.cjs` 加 `--site xm|api`（缺省 xm，星芒站那份一点不变）：历史站那份不收 Linux，两份清单互不收
+  对方目录里的文件；`cos-sync-utils.cjs` 的可覆盖指针加上这一份。手动导入只认 GitHub 发布页，所以只补星芒站那份。
+  教程站那边读这一份的改动在教程仓库另一个 PR 里。
+- Electron 这版停在 45.4.1 没升：定版（2026-12-06）时比它新的 45.5.0 是 11-24 出的、还不满两周，45.6.0 / 45.6.1 是 12-02、12-03 出的；
+  定版后只进修复，换内核要两边真机重过一遍，照 0.2.24 的做法留到下一版开头先升。发版若拖过 12-09（北京），45.5.0 就满两周，这一句即是记录。
+- `useVideoStudio.ts`：`stopGenerating` 复用 `canceled` 里已有的那次取消，不再对同一请求重复调 `bridge.cancelAiVideo`。主进程第一次取消时已把请求中止，第二次一律回 `canceled: false`，旧代码据此记成 `'finished'` 并覆盖第一次的 `'billed'`，生成请求的报错晚一拍回来时就把已扣费的片段标成失败、不再接回，客户再点生成会重复扣费（0.2.27 外部审查核实第 3 条，接手 #2267）。
+- 同一文件：取消在途时新增 `stopping` 态，「停止生成」按钮在这段时间置灰；回写状态前用 `owner.capture()` 判一次组件还在。`submitShot` 沿用旧请求号重新提交时同时清掉它的取消记录，与 `billed` 对称。
+- `page-fixture.tsx` / `browser-check.mjs`：夹具可以压住取消的应答或把生成的报错压到取消应答之后，新增一条浏览器回归，覆盖「取消在途时连点」和「取消已回、生成报错未回时再点」两种时序；这条在旧代码上会红。
+- 新手引导「准备工具」点了「安装」「更新」以后，工具那一行的徽标改成「安装中」「更新中」（与首页工具卡片同用
+  `registry/status.ts` 那两个状态），按钮转圈并写同样的字；原来徽标停在「未安装」「可更新」、按钮只是变灰，
+  客户看不出已经在装（yoyo 2026-12-02 真机）。新增纯函数 `guideToolStatus`（`StartGuide.tsx`）。
+- `guideJobProgress`（`useToolbox.ts`）在任务报不出百分比时也把当前那句交给引导，引导底部写成一行字、不画进度条。
+  原来没有百分比就一句不给：Codex 桌面端从微软商店下载那一段、弹授权窗口前那句「请点击「是」继续」在引导里都看不到。
+- 历史站那套没登录时引导第 1 步不再给「生成图片和视频」（0.2.27 外部审查核实第 1 条）：`App.tsx` 的
+  `createAvailable` 和 `pageVisible('video')` 原来用 `signedInSiteId(session)`，访客是 null，就当成能用；
+  客户选了去登录，登上历史账号又说不支持。改用 `account-context.ts` 新加的 `featureSiteId(session, packageSite)`：
+  登着或正在恢复的按账号，访客按这套包认的那种账号（`packageAccountCopy(platform.packageSite).accountSite`）。
+  星芒站那套行为不变。不改字、不加 IPC 通道。历史站那套 0.2.27 首发，不进客户更新说明。
+- 历史站那套的教程按包换登录那一步（0.2.27 外部审查核实清单第 2 条，一-C3）：`tutorialTopicsFor(os, packageSite)` 多一个参数，
+  历史站那套第一章第 1 步讲「登录历史账号」、输入注册邮箱和密码，去掉「通过登录窗口中的注册入口注册」；「官方账号和当前账号怎么切换？」
+  里「（例如更换过星芒账号）」换成「（例如更换过账号）」；关键词去掉「注册」，顶部搜「注册」不再领到账号那章。
+  登录那张配图的标题由 `TutorialIllustration` 按包换成「先登录您的历史账号」。教程页和顶部搜索都从 `App` 拿 `platform.packageSite`；
+  缺省（还没读到平台能力）按星芒站那套，跟登录框同一个判断（`accountSiteFor`）。星芒站那套一个字不变。不加 IPC 通道。
+- 安装队列分道（yoyo 2026-12-04 真机：Codex 桌面端下到 79% 时，别的工具「打开」「安装」都在干等）：`InstallationQueue`
+  按 `resolveInstallationQueueClaims` 给每个 key 算要占的东西（`tool:<工具>`、`runtime`、`npm`、`setup`、`downloads`，
+  exclusive / shared），冲突的才一前一后，不冲突的同时做；排着的不越过排在它前面、跟它冲突的（独占的不会被一串共用的饿着）。
+  清理安装残留是后台的，排着时不挡后来的。没登记的 key 跟谁都冲突，跟以前一样排成一条队。
+- 仍然一前一后的：同一个工具的装、卸、打开；单独装 Node.js / Git / Python 时所有命令行工具的装、卸、打开；装卸命令行工具之间
+  （共用托管 npm 目录、`nodeRuntimeInstall` 标记，Mac / Linux 还可能顺手换代装的 Node.js）；交给 winget、msiexec、各家安装程序的
+  运行环境、Codex 桌面端、三个桌面客户端、Antigravity 桌面端之间（Windows Installer 同一时刻只认一个 MSI）。
+- `InstallationQueueSnapshot.activeKey` 改成 `activeKeys`（按开始先后）：退出拦截、防睡、托盘释放、重启前确认都看全部正在做的。
+- 首页：「打开」等待时那一行只点名真挡着它的任务（`cliLaunchWaitsOn` / `desktopLaunchWaitsOn`，`launch-notice.ts`），
+  不再说「正在等待 Codex 桌面端 安装完成」；别的工具正在打开时，没装的工具「安装」按钮不再变灰，只拦「打开」。
+- 排队提示（yoyo 2026-12-04 回「排队字改」）：`enqueue` 新增可选的 `waitNotice`，进队时没能马上开始就同步调 `waiting`，
+  排过队的轮到时、任务开始前调 `started`。命令行工具、Node.js / Python / Git、Codex 桌面端、三个桌面客户端、Antigravity 的安装
+  排队时卡片写「排队中，前一项安装完成后自动开始」（`installation-queue-copy.ts`，进了渲染层可值导入名单），轮到了换回第一步那句。
+  Codex 桌面端安装进度、Antigravity 进度各加了 `queued` 阶段，Antigravity 另加 `preparing`。
+- Linux 首发盘点 C：Linux 上打不开 Codex 桌面端，首页本来就没有它那张卡，检查页「可选」里却列着「Codex 桌面端 · 未安装 · 去处理」，
+  点了跳首页什么也找不到。`diagnostics-tool-checks.ts` 的 `buildToolChecks` 改成按 `platformCapabilitiesFor(platform, arch).codexDesktop.launch`
+  出这一项（和 renderer-v2 `presentTools` 决定首页有没有这张卡看的是同一个开关），打不开时不出、也不去探；Windows、Mac 不变，不改字。
+- 跟着改 `diagnostic-group.ts` 的 `missingItemCodes`：报告里没有 `CODEX_DESKTOP` 时当桌面端没装，没装 Codex CLI 的 Linux 客户，
+  「Codex CLI 连接设置」那行「尚无连接设置」照旧归「可选」，不跑进「需要处理」、不多数进状态栏。
+- Linux 首发 G1：安装包的应用图标从单张 1024px 的 `app-icon.png` 换成 `build/linux/icons/` 下 16/32/48/64/128/256/512px
+  七张（`scripts/generate-app-icons.mjs` 和 `app-icon.png` / `app-icon.icns` 一起出，那两份字节不变），装到
+  `/usr/share/icons/hicolor/<尺寸>/apps/`。Ubuntu 的 hicolor 主题最大只认到 512，原来那张进了 `1024x1024`，应用菜单和 Dock 找不到。
+- `scripts/verify-linux-deb.cjs` 新增两道：包里至少要有 48x48 和 256x256 的应用图标；每张图标 PNG 头里的实际尺寸要和所在目录一致。
+  `linux-build-config.test.cjs` 直接问 electron-builder 的 `convertIcon` 会交给 fpm 哪几张，钉住七个尺寸。
+- Linux 首发（yoyo 2026-12-04「Linux版本现在也可以发一版」、12-05「Linux 首发没问题」「先发再测」：首发前不做真机验收）：删掉 `publish-release.yml`
+  release-tag 判断那一步的 `LINUX_PUBLISH_HOLD`（2026-11-09「Linux先不发」时由 #1626 挂上，条件是 Ubuntu 上自动更新交给
+  系统那一步修好，已由 #2286 修好）。暂停的机制留着，`scripts/publish-workflow-config.test.cjs` 里那条用例改成拿一句假理由
+  测它，要再挂时写回一行理由就生效。仓库变量 `XINGMANG_PUBLISH_LINUX` 开着时，平台选 `all`（默认）就带上 Linux 两个 deb
+  和两份签过名的清单，只进星芒站目录。
+- `docs/LINUX.md`、`docs/RELEASING.md` 跟着改：现状写成随 0.2.27 首发；开关开着时验收包只从 `package-for-testing` 出，
+  不再用只选 `linux` 的 publish-release（那样会占 tag、真的往外发）。
+- Linux 版本卡「磁盘空间不足」的「查看清理方法」原来写死 `updateDiskCleanupDetail`，Linux 上展开的是 Windows「设置 → 系统 → 存储」和
+  Mac「储存空间」那段（0.2.27 外部审查核实清单 三-3）。`tutorials.ts` 加 `updateDiskCleanupDetailFor(os)`（按系统挑步骤、接同一句收尾），
+  `VersionCard.tsx` 按 `currentWindowOs()` 取；Linux 教程里那条也改用它，字一个没变。必须更新那层门早就分系统了，不用动。
+- 浏览器夹具 `app-fixture.tsx` 认 `os=linux`（平台能力报 linux），`app-check.mjs` 加一条：Linux 展开文件管理器和回收站那段、Windows 照旧。
+- Linux 自动更新交出去那一步（首发拦路项 S1，0.2.24 深查 S1 / 全面检查 K3 / 自身更新 Z-5）：原来把 `~/.cache/…/pending/`
+  里的 deb 直接交给 `xdg-open`，Ubuntu 22.04 默认的「Ubuntu 软件」是 snap、读不了家目录下的隐藏文件夹，24.04 原装按系统默认
+  设置落到归档管理器，两种 `xdg-open` 都正常退出，星芒当成交出去了。新模块 `linux-update-handoff.ts`：
+  先复制到 XDG「下载」目录下的「星芒更新」（0700，别的账号能改的位置不用，退到家目录；只清自己起名的旧包和半截文件），
+  复制完按签过名的 SHA-512 再核一遍，对不上回到重新下载；再问 `xdg-mime query default`（C 区域设置），是 snap-store、
+  GNOME 软件、Discover、gdebi、deepin / 麒麟安装器这类才交给 `xdg-open`，归档管理器、别的程序或问不出来就开命令窗口跑
+  `sudo -p 开机密码： apt install -y --allow-downgrades <安装包>`（`linux-terminal.ts` 加了可选的 `messages`，sudo、apt、
+  xdg-mime 都只认固定路径、归 root 的那份）；命令窗口也起不来就打开文件夹，提示不再叫他双击（24.04 上双击是解压窗口）。
+- 交出去记在数据目录的 `linux-update-handoff.json`：下次打开版本没变，更新卡上说清楚（跟「上次自动装没装上」同一个码，不重复记失败次数），
+  上次走安装窗口的这次直接改走命令窗口；版本变了就删掉「星芒更新」里那份、清掉记录。
+- 退出确认里选「关闭并安装」的那次（`main.ts` 的 `installDownloadedUpdate`），Linux 也跟 Windows 一样等交接落定（最多 20 秒）再退，
+  原来交出去马上退出，复制、复核还没做完就被一起关掉了。
+- `updater.ts`：`openSystemInstaller` 改收 `{ path, sha512, version }`；宿主报 `UPDATE_PACKAGE_CHANGED` 时回到重新下载；
+  交出去以后星芒没关掉的那句不再写「点击『安装』」（`systemInstallerNotQuitMessage`）。确认框、退出询问、必须更新那一层、
+  Linux 教程里「请点击『安装』并输入开机密码」改成「请按窗口中的提示操作并输入开机密码」，命令窗口那条路也说得通。
+- 哪些默认程序算安装程序是照 Ubuntu 系统默认设置推出来的，真机清单第三节的结果出来后再校正 `classifyDebDefaultHandler`。
+- OpenCode 下架（yoyo 2026-12-06 先说「OpenCode用的人很少，这个去掉吧」，再在「只停同步 / 整个下架」里回「整个下架」）：
+  首页卡片、配置弹窗、检查页那一行都没了；星芒不再检测、安装、更新、打开它，也不再替它换线路、跟着换密钥、跟着换账号。
+  已经装着的 OpenCode 和它的配置（`opencode.json`、`auth.json`）不卸不删、一个字不改。
+- 做法照 Gemini CLI 下线：`ExternalToolId` 里还留着 `opencode`（本机存的老数据还要认得），`external-client-contract.ts`
+  新增 `retiredExternalToolIds` / `isActiveExternalToolId` / `ActiveExternalToolId`，`externalToolIds` 只剩 WorkBuddy、Claude Desktop。
+  `external-clients:install` / `cancel-install` / `launch`、`config:configure-external-tool`、`diagnostics:check-external-connection`
+  收到 `opencode` 一律「未知的外部客户端类型」，不交给服务。
+- `external-client-runtime.ts` 每一轮检测只看还在管的两家：Windows 盘点脚本不再找 OpenCode 的卸载记录、不再为它核签名，
+  `Get-Process` 少一个名字；Mac 上装着 OpenCode 也不再读它的 Info.plist、不再跑 spctl。换线路、换密钥、换账号跟着改的那几处
+  都从检测结果出发（`external-client-route-service.ts`），检测结果里没有它就不会再碰它的配置。上次检测结果文件
+  （`external-client-snapshot-cache.ts`）里老版本存下的 OpenCode 那一行读的时候丢掉，不因此整份作废。
+  认 OpenCode 的写配置、Mac 安装、存储桶下载代码留着没删，只是走不到。
+- 往存储桶同步 Mac 版 OpenCode 的 `sync-opencode-cos` 工作流、`scripts/sync-opencode-cos.cjs` 和它的测试删掉（同一版里 #2298
+  刚把它改成读 `SHA256SUMS`）；同步告警不再认这条工作流，`xingmang/offline/opencode/latest.json` 移出可覆盖清单，桶里已有的文件不动。
+- 界面：`registry/clients.ts` 拿掉 OpenCode，首页卡片次序、`OpenCodeIcon` 跟着去掉；渲染层展示客户端时本来就只认注册表里的，
+  老数据里的 OpenCode 那一行不会出现。首页检测中那一行、切换账号窗口的说明、教程「Mac 上装桌面端」里点名 OpenCode 的字照
+  yoyo 2026-12-06 回的「下架改字」改掉，更新说明那一句同时定的。
+- Mac 版 OpenCode 离线包同步 `sync-opencode-cos` 从 12-04 起连红（#2275，`source-feed` / `source-url-rejected`，桶停在 1.19.6）：
+  OpenCode 2.2.0 起桌面端改从自己的 `opencode.ai` 升级，GitHub 发布页不再放 `latest-mac.yml`，`releases/latest/download/latest-mac.yml`
+  照样跳到 `v2.4.5/latest-mac.yml` 再回 404。客户端问官方那一路（桶里没有或对不上时）也是同一份，同样装不上。
+  两边都改问每一版都随发布放的 `SHA256SUMS`：版本号从 GitHub 的跳转里读（`latest/download/SHA256SUMS` 先跳到
+  `download/v<版本>/SHA256SUMS`，只许读出一个），两种芯片的 `.app.tar.gz` 都得正好列一次，下下来的包 SHA-256 必须和那一行一样
+  （以前只靠解开后的签名，现在多一道摘要）。包地址照旧按版本号自己拼，跳转白名单不变。同步脚本是 `releaseVersion` + `parseSums`，
+  同版本但摘要和桶里不一样时重新下；客户端 `selectOpenCodeRelease` 多拿一个参数 `hops`（`fetchMacosDesktopResource` 新增可选的
+  `onHop`，每一跳过了白名单才记），`feedFormat` 新增 `text`。桶里以前在 `latest.json`、`latest-mac.yml` 名下写的清单照样认。
+- 12-06 在沙箱核过 v2.4.5：没有 `latest-mac.yml`（2.2.0、2.3.0、2.4.0、2.4.4 也没有，1.19.6 还有），`SHA256SUMS` 27 行、两种芯片的
+  `.app.tar.gz` 都在；arm64 那个 314 MB（x64 322 MB，都在 640 MB 上限内），SHA-256 和那一行一样，解开正好是 `OpenCode.app`，
+  bundle id `ai.opencode.desktop`、版本 2.4.5、`LSMinimumSystemVersion` 13.0，主程序带「Anomaly Innovations, Inc. (5NZ4Q7NXJ4)」签名。
+  `codesign` / `spctl` 沙箱跑不了。同一版随后 OpenCode 整个下架（见上面那条），同步工作流删掉，客户端这一路也走不到了。
+- 两套包完全分开（yoyo 2026-12-04：「星芒站点不要再有历史站的任何信息」「历史站也不用引导星芒站」「后续两个软件分别只对应两个站点」
+  「改不互指」「拆过桥」「照办」）。下面「哪个站的包」开关那一步原定两套都能登两种账号，现在改成各认一种：
+  星芒站那套只认星芒账号（能注册），历史站那套只认历史账号（不能注册）。主进程 `createRealmAccountService` 多一项
+  `accountSite`（`accountSiteFor(packageSite)`），另一种账号登录、切换、注册一律拒绝（「本软件不支持该账号。」）；
+  开机时存的是另一种账号的不恢复、不续期、不删记录，当作没登录，照平常显示欢迎页（不加提示屏）；已存账号列表只列这一套认的。界面去掉账号来源切换、另一套的下载地址、「专用版」字样，
+  线路只列这一套自己的那行（`connectionRouteSettingsFor`、设置项 `mainPackage` / `historyPackage`），
+  顺带提到另一种账号的字改成中性（已存账号、视频剪辑、教程）。`package-site.ts` 只留 `resolvePackageSite` 和 `accountSiteFor`。
+- 拆掉 #2272 的「过桥」：两套各升各的，星芒站那套不再在只存了历史账号时改读历史站目录。`update-feed-route.ts` 回到只管直连线路，
+  bootstrap、`main.ts`、`service-status.ts` 的 `notFound` 一起去掉；`updater.ts` 里降级开关在真去查那一刻重设、`prepare` 可异步留着。
+  0.2.26 及以前的历史账号客户升上来停在星芒站那套，打开是平常的欢迎页，要自己去历史站教程页下那一套。
+  不加 IPC 通道、不改契约字段。客户更新说明不写这件事（yoyo 定）。
+- 打包加「哪个站的包」开关 `XINGMANG_PACKAGE_SITE`（只认 `xm` / `api`，不写是 `xm`；yoyo 2026-12-03 选「两包」的第 1 步）。
+  历史站那套（`api`）在包里的 package.json 写 `xingmangPackageSite: 'api'`，更新地址改成
+  `updatesnew.shenfengwl.fun/xingmang-manager-api/`（状态文件跟着从那个目录读，Windows 线路2 的镜像不接这个目录，只走线路1）；
+  没登录时的客服是历史站的、「打开下载页」和 Claude 桌面端「下载离线安装包」去 docs-sub。
+  两套的应用身份、名字、安装文件名、Mac 签名都一样（各认哪种账号见上面「两套包完全分开」那条）。不加开关打出来的包跟以前一个字节都不差
+  （`macos-build-config.test.cjs` 钉住）。显式给的 `XINGMANG_UPDATE_URL` 是另一个站的标准目录时拒绝出包；
+  Linux 暂不出历史站那套。主进程经 `platform:get-capabilities` 叠一项 `packageSite` 告诉界面（不加新通道）。
+  发版工作流出两套包、两套都进 COS 各见下面、上面那条（`publish-two-sites`、`cos-sync-api`）。
+- 检查页「电脑中另行设置的工具地址或密钥」（`PROVIDER_ENVIRONMENT_OVERRIDE`）的「删除这些设置」和 #2277 修的「清除此旧设置」是同一类问题：
+  `buildClearProviderOverridesScript` 普通模式每删一项就调一次 `[Environment]::SetEnvironmentVariable(..., 'User')`，每次都向全部顶层窗口广播、
+  每个窗口最多等 1 秒，而 `clearUserProviderOverrides` 没传时限，用 `runPowerShell` 缺省的 8 秒，项多就被掐、判失败。没有真机日志，按同一机理推测。
+- 普通模式改成直接删 `HKCU\Environment` 里的值、删完只通知一次；整台电脑那份只用只读打开的键看在不在。「在不在」只问值的类型（字符串类才算，
+  同 `GetEnvironmentVariable` 的认法），连 PowerShell 进程里都不读值（值可能是密钥，I3）。受限模式那一段不动（本来就只通知一次）。
+  这一步改给 20 秒（`clearProviderOverridesTimeoutMs`）。
+- 删的那一步报错（含超时被掐）时，用新的 `buildFindProviderOverridesScript` 再查一遍这些名字在当前账号、整台电脑下各还设着哪几个（只答名字，两种语言模式都有），
+  当前账号下已经没有的照常算删掉、本进程环境跟着改；还在的、再查也查不出来的报原来那个错。Windows 冒烟加了这条脚本在两种模式下的一步。
+  客户那句并进了 `stale-proxy-clear-timeout.md` 的那一条。
+- 发版工作流按站出两套包（yoyo 2026-12-03 选「两包」，接 #2271）：publish-release 的 Windows 出包改成 `xm` / `api`
+  两个并排作业，Mac 在同一个作业里先后出两套，每套出完用新加的 `scripts/verify-package-site.cjs` 核一遍更新地址和包里写的站；
+  历史站那套传到 `xingmang-manager-api/`，清单、备份、分批放量、状态文件各是各的，上传顺序照旧（两个站都传完安装包、
+  都复核、都写好放量、都备份以后才换两个站的清单）。两次批准不变；GitHub Release、Sentry source map 只跟星芒站那套（COS 两套都传，见 `cos-sync-api`），
+  出处证明两套都签。Linux 只出星芒站那套。
+- `publish-guard.cjs` 加 `--site` / `--other-site`：每个站对照自己的线上清单和撤回名单，两套要同一个版本、不共用安装包；
+  `release-tag-plan.cjs` 占 tag 前也读历史站的清单和撤回名单。`verify-update-feed.cjs` 认 `--site=xm|api`。
+- service-status 加「改哪套包」、rollback-release 加「退哪套包」（默认两套一起，每个站叠在各自线上那份上）；
+  rollout-health、update-feed-stats 按站各跑一个作业，每天打卡两套包分不出来，只在星芒站那份里数并写明是合在一起的。
+  第一次两站一起发之前要确认的三件事（R2 凭据能写新前缀、新目录回真 404、缓存规则）写在 `docs/RELEASING.md`「两个站，两套包」。
+- 历史站目录里还没有状态文件时，发版、service-status、rollback-release 都先照星芒站线上那份整份抄一份再改
+  （`release-rollout.cjs --seed`）：历史站那套的维护提示、远程开关、分组对照、型号表全按这一份。
+- 门禁删行提醒（`removed-guards`）从 12-03 起每个 PR 都 `startup_failure`、一次没跑成：GitHub 2026-12-02 起在公开仓库默认拦掉
+  `pull_request_target`，它正用这个触发。改成 `pull_request` 触发，检出时写死 PR 的 `base.sha`，名单和脚本仍是 main 上那一份；
+  工作流文件本身改由 PR 里那一份决定，改了它的行由脚本的「self」一节报出来。`scripts/ci-workflow-config.test.cjs` 加一条：
+  任何工作流都不许再用 `pull_request_target` 触发。
+- 检查页「清除此旧设置」失败（2026-12-04 yoyo 真机，0.2.25，界面落到兜底句「操作失败，请重试」）：清除脚本每删一个变量就调一次
+  `[Environment]::SetEnvironmentVariable(..., 'User')`，它每次都向全部顶层窗口广播 WM_SETTINGCHANGE、每个窗口最多等 1 秒；
+  清除和读设置共用 8 秒（`windowsProxyPowerShellTimeoutMs`）。推测是删两条拖过 8 秒被掐（那台机器的日志还没拿到）。
+- `buildClearUserProxyScript` 普通模式改成直接删 `HKCU\Environment` 里的值、删完只通知一次（同 PATH、Antigravity 那几条脚本），
+  受限模式那一段不动；清除这一步（读、删、核对）改给 20 秒（`windowsProxyClearPowerShellTimeoutMs`，同 Antigravity 的 20 秒）。
+  `runPowerShell` / `readWindowsProxyScopes` 多一个可选的时限参数，缺省照旧 8 秒，检查页读设置不受影响。
+- 删的那一步报错（含超时被掐）时再读一遍当前账号那一份：读到已经删掉的照常算清掉、本进程环境跟着改；还在的、再读也读不出来的报原来那个错。
+- 订阅下单（`account:create-subscription-payment`，`electron/ipc/handlers/account-billing.ts`）补上
+  充值那条早有的换账号核对：点订阅时记下 `getSessionRevision()`，服务器回来时账号已经换了就报
+  「账号刚刚切换，请重试」，不弹付款页，免得客户替上一个账号付钱。外部审查核实清单五-新3。
+- 接手 #2269（Antigravity 在 Windows 上开的界面综合优化包），从 main 切分支带上原提交再修，界面取舍与改字按 yoyo 2026-12-03 回的确认词：「大卡跟最近」「检测在前」「工具分两段」「引导可出」「导览延后」「去掉三行」及六组改字照做；「保留标价」「百元推荐」没回，出图前的单价提示（创作页、分镜视频、首帧图出图框的模型菜单与输入框下的参考价格，连同 `formatModelPriceHint`）和 100 美元档的「推荐」角标撤回。
+- 外壳与主题：`electron/platform/appearance-change-bridge.ts` 把系统设置层的主题、高对比度变化通知主进程，刷新标题栏按钮调色板（`window-presentation.ts` 的 `highContrastPalettes`）并经 `canvas-preload.ts` 已有通道把 `highContrast` / `largeText` 带给画布；只在主题或高对比度真变了时才通知，切主题时用最近一次的平台外观、不再重读设置文件（`main.ts`）。`ToastProvider` 改用 Top Layer，`Dialog` 校验按压起点防框内拖选误关、增加顶部 `notice` 槽。
+- 首页与引导：`Home.tsx` 的大卡与工具卡共用 `externalPrimary` / `antigravityPrimary` 两个判断，新增卸载中状态与「已安装 / 更多可安装工具」分段；`StartGuide.tsx` 第 4 步「进入首页」不再受工具就绪限制；引导里直接打开工具后，`App.tsx` 把导览记成待看并延到窗口离开过再拿回焦点或下次启动（`tourDeferred`）。顶部搜索的工具快捷键提示改按 `shortcutTools(os)` 算（`Shell.tsx` 的 `commandShortcutHint`）。
+- 创作与视频：`ChatPage.tsx` 左栏折叠，`image-upscale.tsx` 变清晰完成后的提示带「在作品库查看」，作品库「复制图片」，`VideoStudioPage.tsx` 窗内 `<video>` 预览与首帧图菜单。
+- 账号与支持页：`recharge.ts` 新增 `shortfallTopupAmount`，历史账号（带倍数）按差额 ÷ 倍数向上取整再填，删掉走不到的人民币激励文案；价格表搜索与分组筛选；检查页带结果找客服（`feedback-draft-intent.ts`）；设置页去三行只读、备份折叠、读取失败可重试；遥控页三步说明。
+- 去掉原 PR 新加的四个窗口断点（1020 / 1040 / 860 / 760，v4 只许 1280 宽、660 高两个），视频剪辑镜头的容器断点保留；顶部搜索框宽度改回 300（原 PR 的 `min(300px, 100%)` 在按内容定宽的格子里会缩成一半）。
+- 登录时 WorkBuddy 不再被自动连两次：密钥那一轮写完首页先重画，认出 WorkBuddy 的那一次（`detect`）先开始连，
+  登录那一轮（`connectExternalAfterLogin`）随后读到的检测结果里它还是从没配置过，以前不看 `autoConnectAttempts`
+  就再连一遍；第二次被主进程 `assertAutomaticTarget` 拦下，没有重复写，但多发一轮读密钥、列型号的请求，运行日志里
+  还多一行「WorkBuddy 自动连接（登录后）：连接失败，…已有配置或正在运行」，跟实际连好的结果对不上。现在登录那一轮
+  遇到已经试过的同一份安装就跳过（`useToolInstall.tsx`），浏览器用例 `app-check.mjs` 钉住只写一次、只记一行。
+- #2307 让 `codex-desktop-locale.ts` 也读 Codex 桌面端 26.1201 旁边的 `webview.asar` 目录头，可读法沿用的
+  `asarMemberNames` 走的是主进程的 `node:fs`：Electron 的 asar 层把路径落在 `*.asar` 上的一律当成大小 0 的文件夹，
+  这一支在正式包里一直返回空，26.1201 照样报没有中文资源（#2307 的临时探测用的是普通 node，看不出来）。
+  旧版 Codex 的中文在 `app.asar` 里，透过 asar 层按文件夹列那一支认得出，所以以前没暴露。现在 `asarMemberNames`
+  改用 `foreign-asar.ts` 给的未改过的 fs（Electron 里是 `original-fs`）。`foreign-asar.test.ts` 新加一条在真的 Electron
+  里跑整套中文检测的用例，在旧代码上是红的。接手 Claude·win 的 #2212 里还没被 #2213 做掉的那一处。
+
+## 0.2.26 - 2026-12-04
+
+- `electron/antigravity-cli-installer.ts`、`electron/antigravity-desktop-windows.ts`：没传 `createTemporaryDirectory` 时，Windows 上的默认暂存目录改为当前用户临时目录里的 `mkdtemp`（`xingmang-antigravity-cli-` / `xingmang-antigravity-desktop-`）。原来无条件走 `createTrustedTemporaryDirectory`，要在 ProgramData 里建受保护目录并先确认管理员，而这两个安装器在 Windows 上又只许普通权限（same-user）运行，两条要求互斥，0.2.25 起 Windows 客户点安装百分之百报「当前进程没有管理员权限，无法创建受保护的安装目录」。macOS 的命令行安装照旧走受信缓存（0700、核属主）。下载后核哈希、核谷歌签名、运行前再核一次哈希都不变。
+- `electron/install-leftovers.ts`：两个新前缀加进用户临时目录的残留清理名单，安装中途被关掉留下的安装包会被清掉。
+- 接手 #2263 里修安装失败的那一半；同一个 PR 里的退出拦截、防睡眠另开处理。
+
 ## 0.2.25 - 2026-11-26
 
 - `xingmang-asset://video/…` 的开放式 Range（`bytes=N-`）照旧回到文件结尾，去掉 #1631 加的每次最多回 8 MB
@@ -149,6 +451,16 @@
   再经浏览器级 CDP 连接往它自己的界面页面挂新文档脚本并换当前页（`electron/antigravity-desktop-cdp.ts`）。连接一直挂着，
   刷新和新窗口接着换；没换成照旧英文、只记日志，不加界面文字。Windows 上经资源管理器打开带不上参数，这一半没接。
 - 跟首页加 Antigravity 两张卡同一件事：客户那句并进本版「首页新增 Antigravity 命令行和 Antigravity 桌面端……」，更新页仍是 60 句。
+- Antigravity 能切回官方账号了（#2223，yoyo 11-28 报「antigravity 无法切换官方账号」，12-01「现在已知的问题都修复到0.2.25」赶进 0.2.25）。原来没有账号来源这一说：首页两张卡没有切换入口，
+  星芒写的四个 `AGY_LLM_GATEWAY_*` 变量也从来不撤，每次「安装」「打开」都重写一遍，换账号、换线路后 `follow` 还会重签重写，
+  Windows 上客户自己从开始菜单打开的也一直是中转。现在设置里记一个 `antigravityOfficial`（两张卡共用），新通道
+  `antigravity:switch-source`（`ipc-contract.ts` / `preload.ts` / `ipc-channel-policy.ts`）。切回官方：先记下，再撤掉星芒写的那份
+  （Windows 只删跟写进去的一字不差的值，删了才通知系统，受限语言模式走注册表命令；Mac 删 `gateway.sh` / `gateway.fish`，启动文件那段留着），
+  客户自己接的网关不碰；记着官方时不签密钥、不写设置，安装不配，`follow` 不跟，检测不读环境，打开前再撤一遍，
+  起它时把星芒自己环境里继承来的那四个变量剔掉；写设置那一步碰上官方直接拒绝，排在队里的打开不会替官方写回去。
+  改用当前账号走点「打开」时那一套（要先登录）。界面：装好以后来源牌能点开（当前账号 / Google 账号），「…」里有「改用当前账号 / 切回官方账号」，
+  两张卡一起换。
+- 跟上一条同一件事：客户那句并进本版「首页新增 Antigravity 命令行和 Antigravity 桌面端……」（yoyo 11-29 回「都确认」），更新页仍是 60 句。
 - `backups.test.ts`「restores the oldest backup even when pruning runs at the retention limit」占满 200 份配额时，
   只整份复制要恢复的那一份，其余 199 份建空文件夹（prune 只按文件夹名数配额），再断言第二旧的那份被清掉。
   以前 200 份都整份复制，Windows runner 上这一段偶尔慢十几倍，11-22 在 main 上撞了 30 秒（#2084）。
@@ -1122,6 +1434,21 @@
 - 重试完仍没下来时写一条运行日志 `image.download.failed`（对话页记在 `chat`，画布记在 `canvas`）：试了几次、链接的域名、
   底层网络错误码、中转用量记录的请求编号和失败原因（`ai-image-service.ts` 的 `buildImageDownloadFailureLog`）。
   不记完整链接（里面带签名），原因里万一带了链接也换成占位。以前画布这条路失败时只留界面上那句话，查不出是 404 还是连不上。
+- 出图扣过费、照链接重试完仍没下下来时，创作页和画布给「重新下载」按钮（yoyo 12-01 回「重下按钮改」，#2201 留下的那一半）：
+  按钮旁写「图片仍可重新下载，不会再次产生扣费」，点了照原链接再下一次，不重新生成。两个出图服务（对话 `imageService`、画布
+  `canvasImageService`）把没下下来的链接按请求编号记在主进程内存里（`ai-image-service.ts` 的 `holdDownload`：24 小时、最多 32 条、
+  按账号和项目核对，明文链接不出主进程、不落盘、不进日志），一批几张时已下好的那几张一起记着，补全后整批交回；手动重下时 404、410
+  当链接失效。新通道两条：主窗口 `chat:retry-image-download`（入参只有请求编号）、画布 `canvas-host:retry-image-download`（入参只有
+  `runId`、`nodeId`，字段白名单在 `canvas-request-parser.ts`，链接、请求编号、项目都由主进程自己找）。画布那条交回结构化结果
+  `CanvasImageDownloadRetryResult`（`recovered` / `busy` / `failed` 带 `retryable`），内核不认字；下载期间换了账号回「登录账号已变化，
+  无法重新下载该图片」并拿掉按钮。补回来的图写进原运行记录（`canvas-run-download-recovery.ts`：那次尝试改成功、节点和整次运行的结果
+  重算、补一条 `node-state` 事件，被它连累跳过的下游照旧跳过），写的时候跟实扣核对走同一个 `CanvasRunStore.updateRun`（读和写在同一轮队列里，
+  谁也不盖掉谁的），图同时存进出图缓存。`listRuns` / `getRun` 交给画布的副本上给还能补的失败节点标 `recoverableDownload: true`，
+  存着的记录不带。创作页的红字、按钮、说明在 `features/chat/ChatPage.tsx` 的 `ErrorLine`，状态在 `useChatController` 的 `imageDownloads`
+  （换账号、重读历史作废），渲染层按 `ai-image-download-messages.ts` 的原文认是哪种失败。画布那半在 xingmang-canvas 内核里做完再同步进来
+  （xc #63，同步到 kernel-v0.1.19：`runtime/download-recovery.ts`、节点「生成失败」框）。用例：`ai-image-service`、`canvas-run-download-recovery`、`canvas-run-service`、
+  `canvas-run-store`、`canvas-run-charges`、`canvas-request-parser`、`canvas-window`、`ipc` 的单测，创作页 `state.test.ts` 和浏览器回归。这一版给客户看的已满 60 句，客户那句按 yoyo 12-01 回的「重下并句」
+  并进「生成的图片未能存入作品库时」那一句。
 - 构建依赖审计里 picomatch（GHSA-fc5q-39xc-vjpf）的临时放行删掉（原定北京 12-15 到期）。GitHub 11-18 撤回了这条公告，
   picomatch 维护者在 micromatch/picomatch#235 说不收不可信的 glob 规则就不是漏洞，npm audit 从此不再报它；
   picomatch 没发新版，树里还是 4.0.5，依赖不动。放行表现在是空的，npm audit 报出任何一条公告都会让审计变红。
@@ -1362,6 +1689,10 @@
   直接走线路1的那一次没走通不退回线路2、不报给线路那边。0.2.24 Mac 验收 R17：一次打开画布有 3～6 个请求这样多跑一趟、
   日志刷同样多条 `relay.line.blocked`。报告里路径打了码；对照日志时间和代码，这些不是价目（价目只在运行前检查弹出时才读，
   十分钟只读一次，画布开窗不读），推测是开窗时各分组读模型列表（`/api/user/models`），所以按接口记下来，而不只钉死价目。
+- `relay-line-fetch.ts`：几个同时出发的只读请求（对话页一次读三个分组的 `/api/user/models`）在头一个被线路2白名单挡回来
+  之前都走上了线路2，原来各记一条 `relay.line.blocked`，运行日志同一秒刷三条一样的（yoyo 11-29 截图）。现在同一个接口在记住的
+  半小时里只记头一条，每个请求照样各自改走线路1。日志的字没改。服务端 2026-11-29 已把 `/api/user/models`、`/api/pricing`
+  加进 xm-direct 放行名单，这一处管的是以后新接口还没放行的那段时间（#2228；yoyo 12-01「现在已知的问题都修复到0.2.25」）。
 - 手机遥控在 Windows 上多放行一种：启动探测是 same-user、完整性标签读出来是 High、令牌类型探测没失败，
   即账号本身就带管理员权限（自带 Administrator 没开管理员批准模式、或关了 UAC）。这种账号上怎么打开星芒都是
   管理员身份，原来的「请用普通方式重新打开星芒」做不到；也没有提权边界可守，Codex 拿到的跟这个账号平时开的
@@ -1939,6 +2270,169 @@
 - 测试：纯函数用随机输入核分块拼接和 PNG 编码（自带一个独立的 PNG 解码器对照）；后台线程有真运行库加真模型的用例，服务用真模型字节核哈希；
   `stage-image-upscale-runtime.test.cjs` 在新进程里加载挑出来的那份运行库并真开模型（onnxruntime-common 的 `dist/cjs/package.json`
   少了，Node 会把那几个 CommonJS 文件当 ES 模块读，打包版第一次点就失败）；渲染层浏览器回归覆盖对话和作品库两个入口。
+- 插件页不再把 Claude Code 自带的插件列成客户装的。Claude Code 2.1.332 起 `plugin list --json` 把打包在 CLI 里的插件
+  （ID 都是「名字@builtin」）跟客户装的列在一起：2026-12-01 沙箱实测 2.1.332、2.1.333 各 3 个（agents-md、plugin-authoring、
+  privacy，随账号和功能开关还会多几个），2.1.331 及更早不列。#2227 改读 `plugin list --json` 以后它们就会出现在「已安装」里，
+  点「移除」CLI 只回英文的「not found in installed plugins」。`provider-extensions.ts` 的 `pluginItemsFromList` 现在跳过
+  Claude Code 的 `@builtin` 条目（`isClaudeBuiltinPluginId`），`mutationArgv` 兜底不替它们发装、卸、启停、更新命令。
+  「builtin」是 Claude Code 留给自带插件的市场名，加市场时叫这个名字会被拒，不会误伤客户自己的市场；别家 CLI 不受影响。
+  0.2.24 的插件页 Claude Code 那块因输出过多整块读不出来，客户没见过这几行，所以不写客户说明。
+- Codex 用当前账号走中转的 DeepSeek 时带上 DeepSeek 自己给的型号资料：以前在「换用别家模型」选
+  `deepseek-flash` / `deepseek-v4-pro`，Codex 名单里没有这个型号，报 `Model metadata ... not found`、
+  退回通用资料、不发 `apply_patch` 改文件工具，默认型号不在名单里我们也就不写 `xingmang-models.json`。
+  现在随包带 `bundled-catalog/deepseek-codex-models/models.json`（原样拷自 DeepSeek「接入 Codex」文档，
+  sha256 钉住，`bundledDeepSeekCodexModelCatalogSource`），由 `appendCodexModelCatalog` 接在官方名单后面
+  一起按账号挑；旧名字 `deepseek-v4-flash`、`deepseek-v4-flash-vision-exp` 借 `deepseek-flash` 那份。
+  读不成只是这次运行不带 DeepSeek。Codex 0.171.0、0.172.0 连本机假接口实测：两个型号都进名单、不再报找不到资料、
+  请求里带 `apply_patch`。要 xm 站在 Codex 密钥的分组里上架这两个型号才看得见（服务端，不归本仓）。
+- Codex 加第四个来源「DeepSeek 开放平台」：客户自带 DeepSeek 开放平台的密钥，费用由 DeepSeek 结算、不扣当前账号余额
+  （界面字 yoyo 12-01 回「DS正式文案确认」）。配置框第四张卡（四张卡两行两列）和首页来源菜单「手动填写密钥」下一项；
+  新通道 `config:check-deepseek-key` 只问 `https://api.deepseek.com/models`（10 秒超时、256 KB 上限、不跟重定向、
+  回来的地址要对得上，密钥只在 `Authorization` 头里），入参是密钥明文，照 I3 登记、成功不记日志；`config:save`
+  加 `source: 'deepseek'`，主进程写之前再验一次。照 DeepSeek「接入 Codex」文档接自定义连接（Responses），密钥写进
+  `auth.json`，来源快照多一份 `xingmang-config-deepseek.toml`、型号名单多一份 `xingmang-deepseek-models.json`
+  （开机、装完、打开前的本机检查同样会收回它）；离开 DeepSeek 时拿掉本软件写的 DeepSeek 表，换到 DeepSeek 时拿掉
+  切官方账号留下的同名表，免得旧对话把密钥发错地方。来源记成「手动填写」，登录、换账号、线路跟随、开机补设置这些
+  自动写入都跳过它。细节见 `docs/CODEX-ACCOUNT-CONFIG.md`。
+- 手机遥控接着电脑上已有的对话时，遥控规矩（不发密钥和密码、回复简洁、别出这个文件夹）在 GPT-6 系列型号上没有发给模型：
+  Codex 先用型号名单里的 `model_messages.collaboration_modes.default`，有就顶掉 `thread/settings/update` 写进
+  `collaborationMode` 的规矩，随包名单里 7 个 GPT-6 型号都带这段（2026-11-30 每周巡检查出，`gpt-5.5` 不受影响）。
+  现在接着的对话每一句 `turn/start` 另带试验字段 `additionalContext`（`xingmang_remote_rules`，`application` 这一种，
+  `codex-remote-service.ts` 的 `buildRemoteRulesContext`），Codex 作为 developer 消息发给模型、同一段只发一次，
+  电脑上接着聊也还在记录里，跟 2026-11-22 定的一样。沙箱里 Codex 0.169.0、0.171.0、0.172.0 用 `gpt-6.2-sol` 和
+  `gpt-5.5` 实测都送到。`collaborationMode` 的写入和核对照旧，只用来核这一版认不认试验字段；新开的对话不变。
+  巡检步骤改成两种型号各看一次假接口收到的请求（`docs/CLI-VERIFIED-VERSIONS.md`）。
+- 一键检测导出的报告里，「Codex 连接设置」那一项多一行「Codex 长连接」（details.responsesWebsocket）：
+  读当前 model_provider 那张星芒连接表上的 supports_websockets，连同当前型号算不算 GPT 一起说
+  （开 / 关 / 未设置，GPT 型号关着或没写时注明「每轮都会重新上传整段对话」）。只读不改、不影响检查结果，
+  不是星芒自己那张连接表时不出这一行。新函数 `codexRelayWebsocketsSetting` / `inspectCodexRelayWebsockets`
+  在 `electron/config-files.ts`，写法照 `inspectCodexDaemonAutoStart`。
+- 起因：服务端 12-01 统计，xm 的 Codex 请求约 21% 还在走普通请求（每轮全量上传），其中多数是直连线路上的
+  会话，客服需要一眼分清是开关卡在关 / 没写，还是线路或会话退回了普通请求。
+- 构建依赖审计在 main bc2ec2d 上变红：新出严重级公告 GHSA-ghv9-86vm-4v8m（cross-spawn 在 Windows 上经 cmd.exe 跑 `.bat` / `.cmd`
+  时参数能注入命令，范围 `>=7.0.0 <7.1.0` 和 `<6.0.7`）。树里只有一份 cross-spawn 7.0.6，cross-env、electron-builder 的 builder-util、
+  @electron/rebuild（经 @malept/cross-spawn-promise）都要 `^7.0.x`，所以 `npm update cross-spawn` 只改锁文件三行到 7.1.2，
+  不加 overrides、不动审计规则和放行表。它只在开发依赖里，安装包里没有（`audit:production` 本来就是 0 条）。
+  选 7.1.2 不选首个修复版 7.1.0：7.1.1 补上了命令名带引号或空格时仍会落到批处理的缺口；7.1.2 修了 7.1.0 起把 PATH 里找到的
+  批处理按带引号的名字去跑、`%~dp0` 变成当前目录的回归，npm 在 `node_modules/.bin` 里生成的 `.cmd` 正是靠 `%~dp0` 找脚本，
+  停在 7.1.0 / 7.1.1 会让 Windows 上 `cross-env … vite build` 这类脚本找不到文件。7.0.6 到 7.1.2 的包内差异逐行看过，
+  只动 `lib/parse.js`、`lib/util/escape.js`、`lib/util/readShebang.js`、`lib/util/resolveCommand.js`，没有安装脚本、没有新依赖，
+  发布者仍是原维护者。
+- 画图技能：没有清单的旧版文件夹也能升级、收掉（「星芒画图 skill 优化需求」A3）。以前认「这个文件还是我们装的原样」，
+  没有清单时只认 0.1.28 那一版，别的版本都被当成客户改过：文件升不上来（说明里还写着早就删掉的分组名），留在
+  `~/.codex/skills` 的旧名文件夹也收不掉，Codex 里新旧两个画图技能并排。新加 `electron/xingmang-ai-skill-history.ts`：
+  09-02 的 0.1.28 到 11-27 合进 main 的每一版文件的摘要（SKILL.md 12 版、references.md 8 版、generate.mjs 9 版、
+  mcp-server.mjs 12 版、image-preview.mjs 1 版），换行只差 CRLF、装在旧名文件夹里 name 一行写旧名的也算原样。
+  真被客户改过的照旧不动，`syncXingmangAiSkill` 的结果新加 `staleCopies` 报出来，同步时写进运行日志
+  （`xingmang-ai-skill.stale`）。另加 `updateStaleXingmangAiSkillCopies`（客户点「更新」才做：改过的文件换成这一版、
+  原来的另存成 `.bak`；并排的旧名文件夹把 SKILL.md 改存成 `SKILL.md.bak`、拿掉我们写的 config.json，别的不动），
+  首页的提示和按钮等界面文字确认后再接。用例拿 9 月三版的真文件（`electron/test-fixtures/xingmang-ai-skill-history/`）。
+- 画图技能：一键检测导出的报告里写明画图工具在每家工具里登记上没有、没登记是为什么（「星芒画图 skill 优化需求」A4）。
+  「〈工具〉连接设置」三行的详情多一个 `imageTool`（已登记 / 已登记但被关闭 / 未登记及原因，查得出时写明是文件被设成
+  只读还是文件夹归管理员），只进报告、不上屏，检查结果不变。补了需求验收的用例：Codex 的 `config.toml` 设成只读时登记
+  报错、原文件不动、首页提示照出，恢复后再同步登记上。界面文字没有改动。
+- 画图技能的脚本在 Codex 里走得通（「星芒画图 skill 优化需求」B1）：`SKILL.md` 写明 Codex 里跑脚本的固定写法
+  （`exec_command` 带 `sandbox_permissions: "require_escalated"`、`justification`、`prefix_rule`，第一次就申请、只为这一个脚本申请）
+  和命令超时设到 300 秒以上。登录同步时在每个写好配置的技能文件夹里现写启动入口（`xingmang-ai-skill.ts` 的 `writeSkillLauncher`，
+  同步选项 `resolveScriptNode`）：macOS、Linux 是 `scripts/run`，先用终端里的 `node`、没有就用同步时找到的那一份（电脑上装的，或 Codex 桌面端自带的），
+  参数用 `exec … "$@"` 原样交给脚本；Windows 不写 `run.cmd`（批处理会把描述里的引号和 `&` 当命令再解析一遍），只写一行 Node 完整路径的
+  `scripts\node-path.txt`，说明让 AI 在找不到 `node` 时用它代替。两个文件算我们自己的，收旧文件夹时一起删。
+- 画图技能：改图的参考图上传前按上游的三道限制先查，上传太慢就中断（「星芒画图 skill 优化需求」B2 里不解码图片的那一半）。
+  画图工具和技能脚本共用新加的 `scripts/reference-images.mjs`：单张 6000 万像素、合计 45MB 在发请求之前查，过不了不发请求、
+  写明超了哪一道多少；单张 20MB 仍在读文件的地方查，提示改成写明多大、超了多少、未产生扣费；请求头发出去 60 秒请求体
+  还没发完就中断，回「参考图上传太慢，已中断」。新文件已加进 `XINGMANG_AI_BUNDLED_FILES`，读不到时照旧上传。
+  这个改动本身不缩小参考图（自己写的解码器不够稳，没有采用）；自动缩小是后面单独的一条，见 `image-skill-b2-reference-shrink.md`。
+  合计超过 45MB 的以前能传上去（由订阅账号慢慢出、尺寸不对），现在上传前就拦下。细节见 `docs/NATIVE-IMAGE-MCP.md`。
+- 画图技能里自己写的宽高本机先查（「星芒画图 skill 优化需求」B3）：gpt-image-2 系列的 `宽x高` 须都是 16 的倍数、单边在 256 到 4096 之间，
+  和管理工具里画图用的是同一条（`GPT_IMAGE_2_POLICY`）；不符合的画图工具和脚本都不发请求，直接给出能用的最近尺寸
+  （`nearestUsableSize` / `customSizeProblem`，两个脚本各一份、测试钉住一致）。以前只查 16 的倍数，3504x4960 要连同参考图传完才被上游拒，
+  换型号又传一遍；说明里写的上限（长边 3840、总像素 829 万）改成实测的单边 4096。档位换算和价格档位没动。
+  脚本 stderr 最后一行写明实际宽高（「已用 <模型> 出图，<宽>x<高>」）。结果里的价格没加：服务器的计价规则还没定，本机算出来的会和用量记录对不上。
+- 画图技能：等待的这一分钟有交代，点了停止请求真的停（「星芒画图 skill 优化需求」B4）。画图工具 `mcp-server.mjs` 以前把
+  `notifications/` 开头的消息一律丢掉：客户点了停止，请求照样跑完、照样扣费。现在收到 `notifications/cancelled` 按
+  `requestId` 把那次调用正在等的请求断开，不换 Key、不换型号，也不再回这次调用的结果（MCP 的约定）；取消到的时候回包
+  已经收下的照常存文件、回结果。调用带了 `_meta.progressToken` 的，每 10 秒发一条 `notifications/progress`
+  （「已等待 20 秒」），调用结束就停。几次调用同时画本来就行，补了用例钉住。`SKILL.md` 和工具说明写明：调用前先告诉客户
+  「正在生成，大约需要 1 分钟」，客户要多张时同时发起多次调用（脚本是同时运行多条命令、各用各的 `--out`）。
+- 画图技能的脚本 `generate.mjs` 先确认能保存再画（「星芒画图 skill 优化需求」C2）：发请求之前把 `--out` 所在的文件夹建好，
+  并用独占方式新建一个空文件确认写得进去（`ensureOutputWritable`），写不进去或 `--out` 是个文件夹时直接报错、不发请求；
+  以前画完才写文件、也不建文件夹，位置不存在或在沙箱可写范围之外时图画了、钱扣了、文件没有。画完以后原定位置才写不进去的，
+  改存到系统临时目录并在 stdout 打出实际路径（`saveImage`），两处都失败时明说已扣费、不要立即重新生成。
+  `SKILL.md` 的脚本一节补一句怎么处理，`docs/NATIVE-IMAGE-MCP.md` 记了做法。
+- 画图技能：图片服务只回图片链接时也能出图（「星芒画图 skill 优化需求」C3）。以前画图工具只认回包里的 `b64_json`，只有
+  `url` 就报「没有返回有效图片」，钱扣了图没有；脚本会下载，但只试一次、跟着重定向走。新加 `scripts/image-download.mjs`
+  （两个脚本回包里只有链接时才读），照画布 #2201 的做法：取不到隔 2、5、10、20 秒再试，整个过程不超过 60 秒；只取公开的
+  https 域名地址（带账号密码的、写成 IP 的、localhost 的不取），重定向自己跟、每一跳同样查、最多 3 跳；最多 32MB，按文件头
+  认 PNG、JPEG、WebP；账号的 Key 不发给链接。最后取不回来说「图片已生成，但下载失败。本次可能已扣费，请先在管理工具的
+  用量记录中确认，请勿立即重新生成。」不换 Key、不换型号、不重画；画图工具把原因和域名写进 stderr，脚本不打。
+  `XINGMANG_AI_BUNDLED_FILES` 加上这个文件，升级时补进老的技能文件夹。
+- 画图技能：图片服务报错时不再把原话交给 AI，超时提示改对（「星芒画图 skill 优化需求」D4）。以前客户看到过
+  `No available compatible accounts`，也看到过上游写给 AI 的整段英文；超时那句叫客户「把画质调低再试」，可各档画质
+  耗时相近，而且这时图可能已经画好并扣费。`mcp-server.mjs` 和 `generate.mjs` 新加同一份 `describeUpstreamFailure`
+  （测试钉住一致）：型号用不了说「〈型号〉目前无法使用」，换过别的也不行时写明原来要用的和换过的；内容审核不通过
+  保留中文原话、补一句「可修改描述后重试」，只发一个请求（不换 Key）；别的中文原话照留、去掉末尾的请求编号；没有中文
+  的按类别换成固定的一句。换过说法的，画图工具把原话写进 stderr（宿主的日志），脚本不打。Nano Banana 的结束原因
+  代号（`SAFETY`、`OTHER`）不再交给客户。超时改成「已等待 5 分钟仍未完成。本次可能已扣费，请先在管理工具的用量记录
+  中确认，再决定是否重新生成。」`generate.mjs` 里三句带「上游」的报错改成跟画图工具同一个说法。`SKILL.md` 的
+  「失败时」补两条（超时不自动重画、审核不通过不改写描述去绕过），`references.md` 的「超时」同步。
+- 画图技能：发给图片服务的请求带上是哪个脚本、管理工具是哪一版（「星芒画图 skill 优化需求」E1）。以前 `User-Agent` 只是
+  `node`，服务端分不清请求是画图工具还是命令行脚本发的。现在画图工具带 `xingmang-image-mcp/<版本>`，脚本带
+  `xingmang-image-skill/<版本>`；版本号是管理工具登录同步时写进技能 `config.json` 的 `clientVersion`，只认数字版本号的
+  写法，没有或不对就是 `unknown`，不带任何账号信息，按图片链接取图的那一次不带。画图工具自报的 `serverInfo.version`
+  也从写死的 `1.4.0` 改成跟管理工具的版本走。
+- 画图技能：说明里几句 AI 读了会做错事的话改掉（「星芒画图 skill 优化需求」E2）。「你可以改这个技能的说明和脚本」改成
+  「不要修改本技能目录里的文件」：AI 为了绕过报错改过文件以后，这位客户的技能就不再跟着更新。价格单位从 ¥ 改成 $
+  （数字没变，和管理工具里余额、用量记录的单位一致）。加一小节「改图怎么写描述」。`references.md` 里不带后缀的型号
+  补一句「一般不要点名，用带 `-flare` 的」。脚本没动。
+- 构建依赖审计在 main 上变红（北京 12-02 04:07 起）：minimatch 新出三条公告 GHSA-cf2h-pxjq-68xw（高，`>=11.0.0 <=11.0.6`，
+  11.0.0 引入的长通配符编译时间平方增长）、GHSA-c859-jr93-m5j4（中，`>=7.4.0 <=11.0.7`，`minimatch.escape()` 转义不全）、
+  GHSA-hqmv-qgp3-jx75（中，`>=11.0.3 <=11.0.7`，全局缓存留住大展开吃内存），都打在 `package.json` overrides 钉的 11.0.5 上
+  （app-builder-lib 和 @electron/universal 用，只在打包时跑）。两条 overrides 从 11.0.5 抬到 11.0.9，不动审计规则和放行表。
+  锁文件里两份嵌套的 11.0.5 合成一份提到顶层的 11.0.9；glob 7、@electron/asar、dir-compare 用的 3.1.5 和 filelist 用的 5.1.9
+  不在任何一条公告范围里，照旧。选 11.0.9 不选首个修复版 11.0.8：11.0.9 另修了 `*(...)` / `!(...)` 里带 `{1..100}` 范围时
+  匹配结果不对；11.0.10 是公告出来前一天才发的，只多了选项对象 `__proto__` 键的加固，先不追。11.0.9 由 isaacs/minimatch 的
+  发布工作流按 tag v11.0.9 发出（npm 可信发布，带出处证明），npm 源签名单核过。
+- 画图技能：客户改过技能文件、自动更新不动它们时，首页给一句带「更新」的提示（「星芒画图 skill 优化需求」A3 的界面那一半，
+  yoyo 12-02 回「这些都按照建议」）。`account:sync-managed-cli-keys` 的结果新加 `imageSkillStale`：32 位十六进制的一串字
+  （`xingmangAiSkillStaleFingerprint`，这一版随包的文件加上哪几个文件夹的哪几个文件对不上），不带路径、文件名和客户写的内容；
+  首页凭它在提示区出一句（`features/tools/image-skill-stale.ts`），右边「更新」和「×」。点「×」把这串字记进 localStorage，
+  同一串不再出；下一版技能文件有更新、或者他又改了别的文件，这串字变了才再提示一次。**新加一条主窗口通道
+  `account:update-image-skill`，不带参数**：换哪几份、换成什么都由主进程照随包的文件定（`updateStaleXingmangAiSkillCopies`，
+  #2247 已经在 main 上），界面给不了路径也给不了内容；算账号工作（同一个文件夹里放着当前账号的画图密钥）。结果只有
+  `updated` 和 `busy` 两项：没换成的原话带着本机路径，只进运行日志（`xingmang-ai-skill.update`），界面按「是不是文件被占着」
+  挑固定的两句之一。
+- 画图技能：画图工具这一次才登记进某个工具时，首页说一句要重新打开它（「星芒画图 skill 优化需求」A4 的界面那一半，
+  yoyo 12-02 回「这些都按照建议」）。客户以前不知道登记上以后要重新打开 Codex 才看得到。`syncXingmangImageMcpConfigs` 的结果
+  新加 `registered`：只列这一次才写进条目的那几家，改之前先看原来有没有这一条；只是跟着换了位置的、只补了 Claude Code
+  调用许可的不算。经 `syncImageMcp`（返回值可以带 `registered`，只回数组的照旧）→ `syncXingmangAiSkill` 的
+  `imageMcpRegistered`（第一次和自动再试的那一次合在一起）→ `account:sync-managed-cli-keys` 结果的 `imageToolInstalled`
+  （只有工具名）。首页提示区出一句「画图工具已安装至 Codex。重新打开 Codex 后，输入「画一张图」即可使用。」，右边「×」；
+  记在 sessionStorage（`features/tools/image-tool-installed.ts`），后面几轮同步不会把它顶掉，点「×」或关掉星芒就没有了。
+  没有新加通道，各家配置文件里写的内容一个字没变。
+- 画图技能：改图的参考图上传前先缩小（「星芒画图 skill 优化需求」B2 的另一半，yoyo 12-02 回「这些都按照建议」，做法选的是
+  决策卡上的「带现成的开源解码库」）。最长边超过 2048 的等比缩到 2048（输出 4K 时 4096），超过约 4MB 的不透明图转成 JPEG，
+  透明底的保持 PNG，结果里说一句「参考图已缩小后上传。」；照 Exif 方向把像素摆正，色彩配置原样带过去；缩不了的照旧按上游的
+  三道限制先查。读进来的原图上限从 20MB 放宽到 64MB（上传的上限仍是 20MB）。
+  **随技能带了一份第三方代码**：`scripts/jpeg-js-decoder.cjs` 是 npm 包 jpeg-js 0.4.4 的解码器，原样没改，许可
+  `scripts/jpeg-js-LICENSE.txt` 一起带；两份的 SHA-256 钉在 `scripts/xingmang-image-mcp.test.cjs` 里。PNG 用 Node 自带的
+  zlib 加 `image-preview.mjs` 新加的流式 `readPngRows`，没有带第二个库。
+  **缩小单开一个 Node 进程跑**（新文件 `scripts/reference-shrink.mjs`，`process.execPath` 加参数数组，图走标准输入输出）：
+  库解大图要几百 MB 内存，放在画图工具自己的进程里用完收不回去；单开的进程 30 秒没交结果就停掉，环境变量里去掉
+  `XINGMANG_IMAGE_*` 和 `NODE_OPTIONS`。库的内存预算是它的默认值 512MB：约 3700 万像素以上的照片不缩小，照旧原样上传或提示
+  客户自己缩小。三个新文件已加进 `XINGMANG_AI_BUNDLED_FILES`；只缺它们时参考图不缩小，上传前的检查照旧。细节和待真机确认的点见
+  `docs/NATIVE-IMAGE-MCP.md`「参考图上传前先缩小」「随技能带的第三方代码」。
+- 构建依赖审计在 main 上变红（北京 12-02 11:36 起）：tar 新出一批公告（GHSA-3wwj-8j6r-q339、GHSA-4pf9-5fpx-xmr6、GHSA-7c32-79xj-j3jp、
+  GHSA-ffhw-4r4q-5cwv、GHSA-gvrf-jx37-rjv5、GHSA-hqgx-p3r3-2cfg、GHSA-jmj2-9c5q-vw73、GHSA-mhqm-9wj8-w7r4、GHSA-mpg7-vg3p-wc3m、
+  GHSA-p96f-8xj2-g85p、GHSA-ph3c-p786-j4rp、GHSA-qv2w-fc3h-pm27、GHSA-rgjp-p5j7-w36x、GHSA-wpwg-r92p-fjjh 等，多数是解包时符号链接
+  逃出目标目录、PAX 头解析不一致），范围大多是 `<8.0.0`，GHSA-7c32 到 `<8.0.2`：tar 7.x 没有一版干净。树里只有一份 7.5.21，
+  app-builder-lib（`^7.5.7`）和 node-gyp（`^7.5.4`，经 @electron/rebuild）用，只在打包时；它们的最新版仍要 7.x。`package.json`
+  的 overrides 加 `"tar": "8.0.4"`，锁文件少了 tar 7 带的 minipass、minizlib、@isaacs/fs-minipass、chownr、yallist 5（tar 8 没有依赖），
+  不动审计规则和放行表。tar 8 要 Node 22，CI 和容器都是 22。选 8.0.4：8.0.5 是公告出来前几个钟头才发的，只多了几条解析加固。
+  tar 8 是新接口，打包器用得到的两处（electronGet 的 `extract({ file, cwd, strip })`、archive 目标的 `create({ file, … }, [目录])`）
+  新旧两版跑出来一样；Linux、Windows 打包时对 tar 的调用记下来是 0 次，目录包前后逐文件一致，只差包里 `package.json` 多一行 overrides。
+  node-gyp 下载 Node 头文件那段把 `tar.extract()` 当流接，在 tar 8 下会解出空目录：现在生产依赖没有原生模块、走不到，
+  哪天要加原生模块先看 `docs/BUILD-DOWNLOAD-COMPAT.md` 里这一段。8.0.4 由 isaacs/node-tar 的发布工作流按 tag v8.0.4 可信发布，带出处证明，
+  npm 源签名单核过。
 
 ## 0.2.24 - 2026-11-18
 

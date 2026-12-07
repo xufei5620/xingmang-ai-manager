@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
-import { ArrowDown, ArrowUp, Brush, ChevronDown, Clapperboard, Download, Film, FolderOpen, ImagePlus, Images, Music, Play, Plus, RefreshCw, Sparkles, Square, Trash2, Wand2, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, ArrowUpRight, Brush, ChevronDown, Clapperboard, Download, Film, FolderOpen, ImagePlus, Images, Music, Play, Plus, RefreshCw, Sparkles, Square, Trash2, Wand2, X } from 'lucide-react'
 import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
-import { BrandIcon, Button, Card, ChoiceMenu, Confirm, Empty, Input, Notice, Pill, Progress, Select, Switch, Textarea } from '../../ui'
+import { BrandIcon, Button, Card, ChoiceMenu, Confirm, Dialog, Empty, Input, Menu, Notice, Pill, Progress, Select, Switch, Textarea } from '../../ui'
 import { dollars } from '../../business-common'
 import { useSharedBalanceSelector } from '../app/balance-context'
 import { chatModelVendor, chatModelVendors, pickChatGroup, type ChatCatalogEntry, type ChatSite } from '../chat/state'
@@ -30,6 +30,7 @@ import {
   type VideoStudioShot,
   type VideoStudioTrimSide,
 } from './project'
+import { videoClipPlayUrl } from './clip'
 import { useVideoStudioPriceList, videoStudioPerCallUsd, videoStudioQuoteText, type VideoStudioPriceBridge } from './prices'
 import { formatVideoStudioDuration, isVideoStudioAspect, isVideoStudioFit, isVideoStudioResolution, isVideoStudioTransition, videoStudioAspects, videoStudioFits, videoStudioResolutions, videoStudioTransitions } from './timeline'
 import { ShotImageDialog } from './ShotImageDialog'
@@ -79,7 +80,7 @@ export function VideoStudioPage({ bridge, accountScope, site, access, active = t
         : access === 'suspended'
           // yoyo 2026-10-28 批的字（「停用改」）。
           ? <Empty icon={Clapperboard} title="视频剪辑暂时停用" description="您的工程均已保留，修复后将自动恢复。" testId="video-suspended" />
-          : <Empty icon={Clapperboard} title="当前账号无法使用视频剪辑" description="视频剪辑需使用星芒账号中的视频模型，历史账号不支持。请使用星芒账号登录后使用。" testId="video-unsupported" />}
+          : <Empty icon={Clapperboard} title="当前账号无法使用视频剪辑" description="当前账号暂不支持视频剪辑，如有疑问，请联系客服。" testId="video-unsupported" />}
     </section>
   }
   return <VideoStudioWorkspace bridge={bridge} accountScope={accountScope} site={site} active={active} onOpenAccount={onOpenAccount} source={source} onBusyChange={onBusyChange} library={library} options={options} />
@@ -98,6 +99,7 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, onOpenAccoun
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null)
   // 「AI 生成图片」点的是哪个镜头：出图框开着时是它的编号（融合第 4 步）。镜头被删了，框跟着关。
   const [drawTarget, setDrawTarget] = useState<string | null>(null)
+  const [previewClip, setPreviewClip] = useState<{ assetId: string, title: string, poster?: string } | null>(null)
   const { project } = studio
   const { settings, shots, exported } = project
   const generating = shots.some(isVideoStudioShotBusy)
@@ -167,13 +169,13 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, onOpenAccoun
 
     {shots.length > 0 && <Card title={project.title || '分镜'} meta={[`${shots.length} 个镜头`, commonSeconds === null ? '' : `每段 ${commonSeconds} 秒`, `共约 ${videoStudioTotalSeconds(project)} 秒`].filter(Boolean).join(' · ')} testId="video-shots"
       actions={generating
-        ? <Button icon={Square} onClick={() => void studio.stopGenerating()} testId="video-generate-stop">停止生成</Button>
+        ? <Button icon={Square} disabled={studio.stopping} onClick={() => void studio.stopGenerating()} testId="video-generate-stop">停止生成</Button>
         : missing > 0 && <Button variant="primary" icon={Sparkles} disabled={studio.planning || composing || drawing} onClick={() => confirmGenerate(shots.filter((shot) => !shot.clip).map((shot) => shot.id))} testId="video-generate-all">{missing === shots.length ? `生成全部 ${missing} 段` : `生成剩下的 ${missing} 段`}</Button>}>
       <ol className="video-studio-shots">
         {shots.map((shot, index) => <ShotRow key={shot.id} shot={shot} index={index} total={shots.length} captions={settings.captions} seconds={videoStudioShotSeconds(shot, settings)} videoModel={settings.videoModel} locked={studio.planning || composing}
           onEdit={(patch) => studio.editShot(shot.id, patch)} onMove={(offset) => studio.moveShot(shot.id, offset)}
           onRemove={() => shot.clip ? setConfirmation({ kind: 'remove', id: shot.id }) : studio.removeShot(shot.id)}
-          onGenerate={() => confirmGenerate([shot.id])} onOpen={() => shot.clip && void studio.openClip(shot.clip.assetId)}
+          onGenerate={() => confirmGenerate([shot.id])} onOpen={() => shot.clip && setPreviewClip({ assetId: shot.clip.assetId, title: `第 ${index + 1} 个镜头`, poster: shot.clip.thumbnailUrl })}
           onPickImage={() => void studio.pickShotImage(shot.id)} onRemoveImage={() => studio.removeShotImage(shot.id)}
           onPickLibraryImage={library ? () => void studio.pickLibraryImage(shot.id, library.pickImage) : undefined}
           onPickLibraryClip={library ? () => void studio.pickLibraryClip(shot.id, library.pickClip) : undefined} onRemoveClip={() => studio.removeShotClip(shot.id)}
@@ -211,7 +213,7 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, onOpenAccoun
         {!composing && !studio.planning && videoStudioReadyToCompose(project) && <small className="video-studio-hint">在本机合成，不产生费用。</small>}
       </div>
       {exported && !composing && <div className="video-studio-result" data-testid="video-result">
-        <button type="button" className="video-studio-thumb" onClick={() => void studio.openClip(exported.assetId)} aria-label="用播放器打开成片" title="用播放器打开">
+        <button type="button" className="video-studio-thumb" onClick={() => setPreviewClip({ assetId: exported.assetId, title: project.title || '成片', poster: exported.thumbnailUrl })} aria-label="预览成片" title="预览成片">
           <ClipThumbnail src={exported.thumbnailUrl} /><Play size={20} aria-hidden="true" />
         </button>
         <div className="video-studio-result-copy">
@@ -229,7 +231,7 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, onOpenAccoun
     {active && confirmation && <Confirm testId="video-confirm"
       title={confirmation.kind === 'generate' ? regenerating ? '是否重新生成此片段？' : `是否生成 ${confirmCount} 段视频？` : confirmation.kind === 'plan' ? '是否重新编写分镜？' : '是否删除此镜头？'}
       body={confirmation.kind === 'generate'
-        ? <><p>{regenerating ? `将再次扣费，${quote ? `${quote}。` : ''}新片段生成后将替换当前片段，原片段仍保留在作品库中。` : `用「${settings.videoModel}」生成 ${confirmCount} 段、${confirmSeconds === null ? `共 ${confirmShots.reduce((total, shot) => total + videoStudioShotSeconds(shot, settings), 0)} 秒` : `每段 ${confirmSeconds} 秒`}，每段单独计费${quote ? `，${quote}` : ''}。${balance ? `当前余额 ${dollars(balance.displayAmount)}。` : ''}`}</p>{unconfirmed.length > 0 && <p data-testid="video-confirm-unconfirmed">{videoStudioUnconfirmedWarning(unconfirmed, confirmCount)}</p>}<p>每段约需几分钟。如中途停止，已提交至服务端的片段仍将生成并扣费。</p></>
+        ? <><p>{regenerating ? `用「${settings.videoModel}」重新生成 ${confirmCount} 段（${confirmSeconds === null ? `共 ${confirmShots.reduce((total, shot) => total + videoStudioShotSeconds(shot, settings), 0)} 秒` : `每段 ${confirmSeconds} 秒`}），将再次扣费${quote ? `，${quote}` : ''}。${balance ? `当前余额 ${dollars(balance.displayAmount)}。` : ''}新片段生成后将替换当前片段，原片段仍保留在作品库中。` : `用「${settings.videoModel}」生成 ${confirmCount} 段、${confirmSeconds === null ? `共 ${confirmShots.reduce((total, shot) => total + videoStudioShotSeconds(shot, settings), 0)} 秒` : `每段 ${confirmSeconds} 秒`}，每段单独计费${quote ? `，${quote}` : ''}。${balance ? `当前余额 ${dollars(balance.displayAmount)}。` : ''}`}</p>{unconfirmed.length > 0 && <p data-testid="video-confirm-unconfirmed">{videoStudioUnconfirmedWarning(unconfirmed, confirmCount)}</p>}<p>每段约需几分钟。如中途停止，已提交至服务端的片段仍将生成并扣费。</p></>
         : confirmation.kind === 'plan' ? <p>当前镜头和片段将替换为新编写的分镜。已生成的片段仍保留在作品库中，此处不再列出。</p>
         : <p>此镜头及其片段将从分镜中移除，片段仍保留在作品库中。</p>}
       okLabel={confirmation.kind === 'generate' ? regenerating ? '重新生成' : '开始生成' : confirmation.kind === 'plan' ? '重新编写' : '删除'}
@@ -240,6 +242,10 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, onOpenAccoun
     {active && drawShot && <ShotImageDialog key={drawShot.id} index={drawIndex} prompt={drawShot.prompt} redrawing={Boolean(drawShot.image)} settings={settings} accountScope={accountScope}
       studio={studio} prices={prices.list} balance={balance ? dollars(balance.displayAmount) : null} onClose={() => setDrawTarget(null)}
       onConfirm={(draft) => { setDrawTarget(null); void studio.drawShotImage(drawShot.id, draft) }} />}
+    {active && previewClip && <Dialog open width={640} title={previewClip.title} onClose={() => setPreviewClip(null)} testId="video-clip-preview"
+      footer={<><Button icon={ArrowUpRight} onClick={() => void studio.openClip(previewClip.assetId)} testId="video-clip-preview-external">用播放器打开</Button><Button variant="primary" onClick={() => setPreviewClip(null)}>关闭</Button></>}>
+      <video className="video-studio-preview-player" src={videoClipPlayUrl(previewClip.assetId)} poster={previewClip.poster} controls autoPlay playsInline data-testid="video-clip-preview-player" />
+    </Dialog>}
   </section>
 }
 
@@ -306,17 +312,14 @@ function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, on
   const busy = isVideoStudioShotBusy(shot) || drawing
   // 这一镜用的是作品库里现成的一段（融合第 3 步）：不用生成，那一排换成「更换片段」「不使用此片段」。
   const borrowed = Boolean(shot.clip && shot.borrowed)
-  const libraryButtons = <>
-    {onPickLibraryImage && <Button size="sm" variant="ghost" icon={Images} title="从作品库选择一张图片作为开头图" disabled={busy || locked} onClick={onPickLibraryImage} testId={`video-shot-library-image-${index}`}>从作品库选图</Button>}
-    {onPickLibraryClip && <Button size="sm" variant="ghost" icon={Film} title="使用作品库中已有的视频片段，无需生成" disabled={busy || locked} onClick={onPickLibraryClip} testId={`video-shot-library-clip-${index}`}>使用已有片段</Button>}
-  </>
+  const hasLibrary = Boolean(onPickLibraryImage || onPickLibraryClip)
   const status = shot.status === 'queued' ? <Pill tone="neutral">排队中</Pill>
     : shot.status === 'generating' ? <Pill tone="accent" dot>{shot.delayed ? '排队较久' : stageNames[shot.stage ?? 'processing']}{shot.progress !== undefined && shot.stage !== 'saving' ? ` ${shot.progress}%` : ''}</Pill>
     : shot.status === 'failed' ? <Pill tone="bad">生成失败</Pill>
     : shot.clip ? <Pill tone="ok">{borrowed ? '已有片段' : '已生成'}</Pill> : <Pill tone="neutral">尚未生成</Pill>
   return <li className="video-studio-shot" data-status={shot.status} data-testid={`video-shot-${index}`}>
     {shot.clip
-      ? <button type="button" className="video-studio-thumb" onClick={onOpen} aria-label={`用播放器打开第 ${index + 1} 段`} title="用播放器打开"><ClipThumbnail src={shot.clip.thumbnailUrl} /><Play size={18} aria-hidden="true" /><b>{index + 1}</b></button>
+      ? <button type="button" className="video-studio-thumb" onClick={onOpen} aria-label={`预览第 ${index + 1} 段`} title="预览片段"><ClipThumbnail src={shot.clip.thumbnailUrl} /><Play size={18} aria-hidden="true" /><b>{index + 1}</b></button>
       // 还没生成片段时，选好的图就放在这里（yoyo 2026-11-09 批的字「图开头改」：选好以后左边的小图换成这张图）。
       : shot.image
         ? <div className="video-studio-thumb is-still" aria-hidden="true" data-testid={`video-shot-image-thumb-${index}`}><ClipThumbnail src={shot.image.url} /><b>{index + 1}</b></div>
@@ -341,15 +344,27 @@ function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, on
           ? <>
             {/* 已经生成过片段时左边是片段，选的图在这里留一张小的，看得出用的是哪张。 */}
             {shot.clip && <span className="video-studio-shot-image-preview" aria-hidden="true" data-testid={`video-shot-image-preview-${index}`}><ClipThumbnail src={shot.image.url} /></span>}
-            <Button size="sm" variant="ghost" icon={ImagePlus} disabled={busy || locked} onClick={onPickImage} testId={`video-shot-image-change-${index}`}>更换图片</Button>
-            <Button size="sm" variant="ghost" icon={X} disabled={busy || locked} onClick={onRemoveImage} testId={`video-shot-image-remove-${index}`}>不使用此图</Button>
+            <Menu label="首帧图" align="start"
+              anchor={<Button size="sm" variant="ghost" icon={ImagePlus} iconRight={ChevronDown} disabled={busy || locked} testId={`video-shot-image-menu-${index}`}>首帧图</Button>}
+              items={[
+                { label: '更换图片', icon: ImagePlus, testId: `video-shot-image-change-${index}`, onSelect: onPickImage },
+                ...(onPickLibraryImage ? [{ label: '从作品库选图', icon: Images, testId: `video-shot-library-image-${index}`, onSelect: onPickLibraryImage }] : []),
+                ...(onPickLibraryClip ? [{ label: '使用已有片段', icon: Film, testId: `video-shot-library-clip-${index}`, onSelect: onPickLibraryClip }] : []),
+                'divider',
+                { label: '不使用此图', icon: X, danger: true, testId: `video-shot-image-remove-${index}`, onSelect: onRemoveImage },
+              ]} />
             <Button size="sm" variant="ghost" icon={Brush} title={drawTip} disabled={busy || locked} onClick={onDraw} testId={`video-shot-draw-${index}`}>重新生成图片</Button>
-            {libraryButtons}
           </>
           : <>
-            <Button size="sm" variant="ghost" icon={ImagePlus} title="生成时以此图作为首帧，适合商品图、人物照片" disabled={busy || locked} onClick={onPickImage} testId={`video-shot-image-${index}`}>用一张图开头</Button>
+            {hasLibrary ? <Menu label="用一张图开头" align="start"
+              anchor={<Button size="sm" variant="ghost" icon={ImagePlus} iconRight={ChevronDown} title="生成时以此图作为首帧，适合商品图、人物照片" disabled={busy || locked} testId={`video-shot-image-${index}`}>用一张图开头</Button>}
+              items={[
+                { label: '从本机选择图片', icon: ImagePlus, testId: `video-shot-image-local-${index}`, onSelect: onPickImage },
+                ...(onPickLibraryImage ? [{ label: '从作品库选图', icon: Images, testId: `video-shot-library-image-${index}`, onSelect: onPickLibraryImage }] : []),
+                ...(onPickLibraryClip ? ['divider' as const, { label: '使用已有片段', icon: Film, testId: `video-shot-library-clip-${index}`, onSelect: onPickLibraryClip }] : []),
+              ]} />
+              : <Button size="sm" variant="ghost" icon={ImagePlus} title="生成时以此图作为首帧，适合商品图、人物照片" disabled={busy || locked} onClick={onPickImage} testId={`video-shot-image-${index}`}>用一张图开头</Button>}
             <Button size="sm" variant="ghost" icon={Brush} title={drawTip} disabled={busy || locked} onClick={onDraw} testId={`video-shot-draw-${index}`}>AI 生成图片</Button>
-            {libraryButtons}
           </>}
       </div>
       {/* 这一镜出多长（重新生成才用上），生成好以后再加剪头剪尾。用着现成片段的不生成，没有「时长」那一格。 */}

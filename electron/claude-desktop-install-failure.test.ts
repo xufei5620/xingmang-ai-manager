@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { appReleaseDownloadUrl } from './app-download-page'
+import { apiSiteAppReleaseDownloadUrl, appReleaseDownloadUrl } from './app-download-page'
 import {
-  buildClaudeDesktopInstallFailureMessage, claudeDesktopInstallFailureReasons, claudeDesktopOfflinePackagesUrl, classifyClaudeDesktopInstallFailure,
+  apiSiteClaudeDesktopOfflinePackagesUrl, buildClaudeDesktopInstallFailureMessage, claudeDesktopInstallFailureReasons, claudeDesktopOfflinePackagesUrl,
+  claudeDesktopOfflinePackagesUrlFor, classifyClaudeDesktopInstallFailure,
   isClaudeDesktopInstallFailureMessage, isPlainClaudeDesktopInstallMessage, type ClaudeDesktopInstallFailureReason,
 } from './claude-desktop-install-failure'
 import { buildCodexDesktopInstallFailureMessage } from './codex-desktop-install-failure'
@@ -14,6 +15,17 @@ describe('Claude Desktop install failure wording', () => {
     expect(offline.href).toBe(claudeDesktopOfflinePackagesUrl)
     expect([offline.protocol, offline.host, offline.pathname, offline.search]).toEqual([tutorial.protocol, tutorial.host, tutorial.pathname, ''])
     expect(offline.hash).toBe('#offline-packages')
+  })
+
+  it('sends the history-site package to the same section of the history-site tutorial page', () => {
+    const offline = new URL(apiSiteClaudeDesktopOfflinePackagesUrl)
+    const tutorial = new URL(apiSiteAppReleaseDownloadUrl)
+    expect(offline.href).toBe(apiSiteClaudeDesktopOfflinePackagesUrl)
+    expect([offline.protocol, offline.host, offline.pathname, offline.search]).toEqual([tutorial.protocol, tutorial.host, tutorial.pathname, ''])
+    expect(offline.hash).toBe('#offline-packages')
+    expect(claudeDesktopOfflinePackagesUrlFor('api')).toBe(apiSiteClaudeDesktopOfflinePackagesUrl)
+    expect(claudeDesktopOfflinePackagesUrlFor('xm')).toBe(claudeDesktopOfflinePackagesUrl)
+    expect(claudeDesktopOfflinePackagesUrlFor(undefined)).toBe(claudeDesktopOfflinePackagesUrl)
   })
 
   it('names both routes only when the system installer was actually tried', () => {

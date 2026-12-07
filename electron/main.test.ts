@@ -2,8 +2,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
+import { appReleaseDownloadUrl, appReleaseDownloadUrlFor } from './app-download-page'
 import { directCallPositions, enclosingFunction, innerFunction, mainWiringFiles, moduleFunction, parseWiringFile, readMainWiringSource, startupCallback } from './bootstrap/main-source.test-support'
+import { claudeDesktopOfflinePackagesUrl, claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'
 import { feishuDeveloperConsoleUrl } from './codex-remote-channel'
+import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
 import { ipcEventChannels } from './ipc-contract'
 import { isAllowedExternalUrl } from './security'
 
@@ -299,7 +302,7 @@ describe('main process quit cleanup', () => {
         "screen.removeListener('display-metrics-changed', onDisplaysChanged)",
       ],
       'update-install-prompt': ['unsubscribeUpdateInstallPrompt()', 'updateInstallPrompter.dispose()'],
-      'renderer-release': ['releasedWatch.stop()', 'rendererRelease.dispose()', 'detachRendererDelivery(deliverWhenRendererReady)'],
+      'renderer-release': ['detachAppearanceListener()', 'releasedWatch.stop()', 'rendererRelease.dispose()', 'detachRendererDelivery(deliverWhenRendererReady)'],
       'power-off-watch': ["powerMonitor.off('shutdown', onPowerOff)"],
       'unexpected-exit-flag': ['appWillQuit = true'],
       'unexpected-exit-handler': ["process.off('uncaughtException', onUnexpectedException)"],
@@ -571,10 +574,29 @@ describe('main process external links', () => {
     // 外链白名单是全等匹配（I12）：漏了这一条，错误框里的「下载离线安装包」点了只会报不允许打开（D64）。
     const { source } = mainSource()
     const entries = nonSiteAllowlistEntries(source)
-    expect(entries).toContain('claudeDesktopOfflinePackagesUrl')
+    // 历史站那套包换成历史站教程页的同一节：每套包只放行自己那一条，仍是全等匹配。
+    expect(entries).toContain('claudeDesktopOfflinePackagesUrlFor(packageSite)')
     // 「前往 Claude 官网」打开的 claude.com/download 经它收进来。
     expect(entries).toContain('...Object.values(externalClientOfficialDownloadUrls)')
-    expect(source.getText()).toContain("import { claudeDesktopOfflinePackagesUrl } from './claude-desktop-install-failure'")
+    expect(source.getText()).toContain("import { claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-failure'")
+  })
+
+  it('lets each package site through only its own download page and offline packages page', () => {
+    const { source } = mainSource()
+    const entries = nonSiteAllowlistEntries(source)
+    expect(entries).toContain('appReleaseDownloadUrlFor(packageSite)')
+    expect(source.getText()).toContain("import { appReleaseDownloadUrlFor } from './app-download-page'")
+    // The site comes from the integrity-protected package.json marker only; a missing or unknown value means the 星芒站 package.
+    expect(source.getText()).toContain('const packageSite = resolvePackageSite(applicationPackage.xingmangPackageSite)')
+    expect(appReleaseDownloadUrlFor('xm')).toBe(appReleaseDownloadUrl)
+    expect(appReleaseDownloadUrlFor(undefined)).toBe(appReleaseDownloadUrl)
+    expect(appReleaseDownloadUrlFor('api')).toBe('https://docs-sub.solov.cc/guide/manager#download-installers')
+    expect(claudeDesktopOfflinePackagesUrlFor('xm')).toBe(claudeDesktopOfflinePackagesUrl)
+    expect(claudeDesktopOfflinePackagesUrlFor(undefined)).toBe(claudeDesktopOfflinePackagesUrl)
+    expect(claudeDesktopOfflinePackagesUrlFor('api')).toBe('https://docs-sub.solov.cc/guide/manager#offline-packages')
+    // A 星芒站 package must not let the history site's page through, and the other way round.
+    expect(isAllowedExternalUrl(appReleaseDownloadUrlFor('api'), [appReleaseDownloadUrlFor('xm'), claudeDesktopOfflinePackagesUrlFor('xm')])).toBe(false)
+    expect(isAllowedExternalUrl(appReleaseDownloadUrlFor('xm'), [appReleaseDownloadUrlFor('api'), claudeDesktopOfflinePackagesUrlFor('api')])).toBe(false)
   })
 
   // YF-4：yoyo 2026-11-11 亲手打字「飞书网址加」，白名单只多这一个网址；飞书别的页面、带参数的照样拦下。
@@ -585,6 +607,19 @@ describe('main process external links', () => {
     const allowlist = [feishuDeveloperConsoleUrl]
     expect(isAllowedExternalUrl('https://open.feishu.cn/app', allowlist)).toBe(true)
     for (const other of ['https://open.feishu.cn/', 'https://open.feishu.cn/app/cli_a1b2c3', 'https://open.feishu.cn/app?lang=zh-CN', 'https://open.feishu.cn.evil.example/app', 'http://open.feishu.cn/app']) {
+      expect(isAllowedExternalUrl(other, allowlist)).toBe(false)
+    }
+  })
+
+  // Codex「DeepSeek 开放平台」来源的「前往 DeepSeek 开放平台创建密钥」（2026-12-01 yoyo 回「DS正式文案确认」）：只多
+  // DeepSeek 创建密钥那一页，DeepSeek 别的页面、带参数的、长得像的主机照样拦下。
+  it('lets only the exact DeepSeek platform API keys page through for the configuration dialog', () => {
+    const { source } = mainSource()
+    expect(nonSiteAllowlistEntries(source)).toContain('deepSeekPlatformApiKeysUrl')
+    expect(deepSeekPlatformApiKeysUrl).toBe('https://platform.deepseek.com/api_keys')
+    const allowlist = [deepSeekPlatformApiKeysUrl]
+    expect(isAllowedExternalUrl('https://platform.deepseek.com/api_keys', allowlist)).toBe(true)
+    for (const other of ['https://platform.deepseek.com/', 'https://platform.deepseek.com/usage', 'https://platform.deepseek.com/api_keys?x=1', 'https://platform.deepseek.com.evil.example/api_keys', 'http://platform.deepseek.com/api_keys', 'https://api.deepseek.com/models']) {
       expect(isAllowedExternalUrl(other, allowlist)).toBe(false)
     }
   })
@@ -729,6 +764,13 @@ describe('main process startup order', () => {
       const started = calls.map(({ callee, positions }) => ({ callee, at: positions[0] }))
       expect([...started].sort((a, b) => a.at - b.at).map(({ callee }) => callee)).toEqual(order)
     }
+  })
+
+  it('switches update feeds without touching the updater channel', () => {
+    // electron-updater 的 channel setter 会顺手把 allowDowngrade 打开；换地址一律走 setFeedURL，降级开关只由 updater.ts 的 checkWatched 按撤回名单设。
+    const sourceText = readMainWiringSource()
+    expect(sourceText).not.toMatch(/autoUpdater\.channel\s*=/)
+    expect(sourceText).not.toMatch(/autoUpdater\.allowDowngrade\s*=/)
   })
 
   it('wires acceleration in the order each piece reads the one before it', () => {

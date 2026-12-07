@@ -1,5 +1,5 @@
 import { Fragment, isValidElement, memo, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react'
-import { ArrowUp, ArrowUpRight, Brush, Check, ChevronDown, Clapperboard, Copy, Download, FileText, Image as ImageIcon, ImagePlus, Images, Infinity as InfinityIcon, MessageSquare, MoreHorizontal, Pencil, Pin, PinOff, Plus, RefreshCw, SlidersHorizontal, Square, Trash2, Video, X, Paperclip, Bookmark, type LucideIcon } from 'lucide-react'
+import { ArrowUp, ArrowUpRight, Brush, Check, ChevronDown, Clapperboard, Copy, Download, FileText, Image as ImageIcon, ImagePlus, Images, Infinity as InfinityIcon, MessageSquare, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Pin, PinOff, Plus, RefreshCw, SlidersHorizontal, Square, Trash2, Video, X, Paperclip, Bookmark, type LucideIcon } from 'lucide-react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { AiChatAsset, AiChatTextFile, XingmangApi } from '../../../../electron/ipc-contract'
@@ -14,7 +14,7 @@ import { failureWithDetail } from '../../business-common'
 import { exportFailureSentence } from '../../operation-error'
 import { PageLoading } from '../app/PageLoading'
 import { canEditImages, canReadImages, canStartVideoFromImage, chatLimits, createChatApi, inspectModel, noImageEditModelMessage, type ChatApi } from './api'
-import { buildChatCatalog, chatAssetSaveErrorMessage, chatCutOffNotice, chatErrorAction, chatExampleDraft, chatExamples, chatErrorMessage, chatModeKeywords, chatModeNames, chatStartModes, chatModelVendor, chatModelVendors, draftLengthError, filterConversations, groupConversationList, isConversationTooLongMessage, MAX_CONVERSATION_TITLE_LENGTH, isGenerating, isGeneratingImage, isGeneratingReply, isGeneratingVideo, noImageModelMessage, offlineSendMessage, pendingChatGroups, pickChatGroup, shouldPasteScreenshot, shouldSendOnEnter, shouldShowLengthNotice, type ChatMessage, type ChatMode, type ChatVideoAspect, type ChatWorkspace, type Conversation, chatVideoAspect, modeFilesMessage, noVideoStartImageMessage, offlineReplyNotice, shouldShowOfflineReplyNotice, draftWithPhrase, videoPromptLengthError, videoStartImageLimitMessage } from './state'
+import { buildChatCatalog, chatAssetSaveErrorMessage, chatCutOffNotice, chatErrorAction, chatExampleDraft, chatExamples, chatErrorMessage, chatModeKeywords, chatModeNames, chatStartModes, chatModelVendor, chatModelVendors, draftLengthError, filterConversations, groupConversationList, isConversationTooLongMessage, MAX_CONVERSATION_TITLE_LENGTH, isGenerating, isGeneratingImage, isGeneratingReply, isGeneratingVideo, noImageModelMessage, offlineSendMessage, pendingChatGroups, pickChatGroup, shouldPasteScreenshot, shouldSendOnEnter, shouldShowLengthNotice, type ChatImageDownloadRetry, type ChatMessage, type ChatMode, type ChatVideoAspect, type ChatWorkspace, type Conversation, chatVideoAspect, modeFilesMessage, noVideoStartImageMessage, offlineReplyNotice, shouldShowOfflineReplyNotice, draftWithPhrase, videoPromptLengthError, videoStartImageLimitMessage } from './state'
 import { ChatImage } from './ChatImage'
 import { ImageOptionMenus } from './ImageOptions'
 import { ChatVideoClip, ChatVideoPending, type ChatVideoFilm } from './ChatVideo'
@@ -65,6 +65,8 @@ export interface ChatPageCreate {
   actions: ChatPageCreateActions
   /** 右边那一块。selected 不是 null 时摆它，对话那一块只藏不卸（回复照收）。 */
   pane: ReactNode
+  /** 带左栏折叠钮的顶栏渲染（用于视频与画布项目页）。 */
+  renderPane?: (headerLeading: ReactNode) => ReactNode
   /** 起始页三个入口和示例下面那组「进阶创作」的卡。 */
   cards?: ReactNode
   /** 起始页最上面那条只出现一次的提示；拿到现在存着几段对话。 */
@@ -117,6 +119,8 @@ export interface ChatLibraryContext {
   canAnimate: boolean
   /** 「变清晰」：对话里的图和作品库里点开的图共用一份，哪张正在做两边看到的一样。 */
   upscale: ImageUpscaleControl
+  /** 作品库 / 画布项目顶栏的左栏折叠钮。 */
+  headerLeading?: ReactNode
 }
 /** 「生成视频」那一档要「创作」页给的东西：这个账号用不用得了、价目和余额、做过的视频。 */
 export interface ChatPageVideo {
@@ -201,6 +205,7 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   const [reloading, setReloading] = useState(false)
   const [parametersOpen, setParametersOpen] = useState(false)
   const [phrasesOpen, setPhrasesOpen] = useState(false)
+  const [listCollapsed, setListCollapsed] = useState(false)
   const composing = useRef(false)
   const latestState = useRef(chat.state)
   latestState.current = chat.state
@@ -211,8 +216,9 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   const scrolls = useRef(new Map<string, number>())
   const stickToBottom = useRef(true)
   const owner = useLatestRequest()
-  // 清晰版存进作品库：左下角那个数和开着的作品库跟着再数一遍。
-  const upscale = useImageUpscale(api.upscaleAsset, () => create?.library?.refresh())
+  // 清晰版存进作品库：左下角那个数和开着的作品库跟着再数一遍；作品库未打开时挂一条直达跳转。
+  const libraryOnOpen = create?.library && !create.library.open ? create.library.onOpen : undefined
+  const upscale = useImageUpscale(api.upscaleAsset, () => create?.library?.refresh(), libraryOnOpen)
   useEffect(() => {
     if (!active) return
     const frame = requestAnimationFrame(() => {
@@ -377,8 +383,8 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
     if (value.kind === 'retry' && conversation.messages.find((message) => message.id === value.id)?.video) videoFeature?.refreshPrices()
     setConfirmation(value)
   }
-  latestMessageActions.current = { copyText: (text, done) => void copyText(text, done), preview: (asset, mine) => setPreview({ asset, mine }), reuseImage: (asset) => void chat.reuseImage(asset), animateImage, addToCanvas, copyAsset: (assetId) => void task(() => api.copyAsset(assetId), '图片已复制'), saveAsset: (assetId) => void saveAsset(assetId), upscaleAsset, assetMenu: (assetId) => void task(() => api.assetMenu(assetId), ''), stopVideo: () => void stop(), saveVideo: (messageId) => void saveVideo(messageId), openVideo: (assetId) => void openVideo(assetId), composeVideo, confirm: confirmFromMessage, edit: setEditing, openAccount: (tab) => onOpenAccount?.(tab) }
-  const messageActions = useMemo<MessageActions>(() => ({ copyText: (text, done) => latestMessageActions.current?.copyText(text, done), preview: (asset, mine) => latestMessageActions.current?.preview(asset, mine), reuseImage: (asset) => latestMessageActions.current?.reuseImage(asset), animateImage: (messageId, asset) => latestMessageActions.current?.animateImage(messageId, asset), addToCanvas: (messageId, assetId, projectId) => latestMessageActions.current?.addToCanvas(messageId, assetId, projectId), copyAsset: (assetId) => latestMessageActions.current?.copyAsset(assetId), saveAsset: (assetId) => latestMessageActions.current?.saveAsset(assetId), upscaleAsset: (messageId, assetId, scale) => latestMessageActions.current?.upscaleAsset(messageId, assetId, scale), assetMenu: (assetId) => latestMessageActions.current?.assetMenu(assetId), stopVideo: () => latestMessageActions.current?.stopVideo(), saveVideo: (messageId) => latestMessageActions.current?.saveVideo(messageId), openVideo: (assetId) => latestMessageActions.current?.openVideo(assetId), composeVideo: (messageId, filmId) => latestMessageActions.current?.composeVideo(messageId, filmId), confirm: (value) => latestMessageActions.current?.confirm(value), edit: (value) => latestMessageActions.current?.edit(value), openAccount: (tab) => latestMessageActions.current?.openAccount(tab) }), [])
+  latestMessageActions.current = { copyText: (text, done) => void copyText(text, done), preview: (asset, mine) => setPreview({ asset, mine }), reuseImage: (asset) => void chat.reuseImage(asset), animateImage, addToCanvas, copyAsset: (assetId) => void task(() => api.copyAsset(assetId), '图片已复制'), saveAsset: (assetId) => void saveAsset(assetId), upscaleAsset, assetMenu: (assetId) => void task(() => api.assetMenu(assetId), ''), stopVideo: () => void stop(), saveVideo: (messageId) => void saveVideo(messageId), openVideo: (assetId) => void openVideo(assetId), composeVideo, confirm: confirmFromMessage, edit: setEditing, openAccount: (tab) => onOpenAccount?.(tab), retryImageDownload: (requestId) => void chat.retryImageDownload(requestId) }
+  const messageActions = useMemo<MessageActions>(() => ({ copyText: (text, done) => latestMessageActions.current?.copyText(text, done), preview: (asset, mine) => latestMessageActions.current?.preview(asset, mine), reuseImage: (asset) => latestMessageActions.current?.reuseImage(asset), animateImage: (messageId, asset) => latestMessageActions.current?.animateImage(messageId, asset), addToCanvas: (messageId, assetId, projectId) => latestMessageActions.current?.addToCanvas(messageId, assetId, projectId), copyAsset: (assetId) => latestMessageActions.current?.copyAsset(assetId), saveAsset: (assetId) => latestMessageActions.current?.saveAsset(assetId), upscaleAsset: (messageId, assetId, scale) => latestMessageActions.current?.upscaleAsset(messageId, assetId, scale), assetMenu: (assetId) => latestMessageActions.current?.assetMenu(assetId), stopVideo: () => latestMessageActions.current?.stopVideo(), saveVideo: (messageId) => latestMessageActions.current?.saveVideo(messageId), openVideo: (assetId) => latestMessageActions.current?.openVideo(assetId), composeVideo: (messageId, filmId) => latestMessageActions.current?.composeVideo(messageId, filmId), confirm: (value) => latestMessageActions.current?.confirm(value), edit: (value) => latestMessageActions.current?.edit(value), openAccount: (tab) => latestMessageActions.current?.openAccount(tab), retryImageDownload: (requestId) => latestMessageActions.current?.retryImageDownload(requestId) }), [])
   const exportConversation = async (id: string) => {
     const item = chat.state.conversations.find((candidate) => candidate.id === id)
     if (!item) return
@@ -450,10 +456,22 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
     reuseImage: (asset) => { if (pending) chat.newConversation(); create?.actions.leave(); void chat.reuseImage(asset); focusComposer() },
     animateImage: (asset, prompt) => { if (pending) chat.newConversation(); create?.actions.leave(); chat.animateImage(asset, prompt); focusComposer() },
   }
+  const sidebarToggle = (
+    <Button
+      icon={listCollapsed ? PanelLeftOpen : PanelLeftClose}
+      variant="ghost"
+      size="sm"
+      aria-label={listCollapsed ? '展开左侧列表' : '收起左侧列表'}
+      title={listCollapsed ? '展开左侧列表' : '收起左侧列表'}
+      aria-expanded={!listCollapsed}
+      onClick={() => setListCollapsed((current) => !current)}
+      testId="chat-sidebar-toggle"
+    />
+  )
   const libraryContext = useMemo<ChatLibraryContext>(() => ({
-    conversations: chat.state.conversations, canAnimate: videoReady, upscale,
+    conversations: chat.state.conversations, canAnimate: videoReady, upscale, headerLeading: sidebarToggle,
     openConversation: (id) => latestLibraryActions.current?.openConversation(id), reuseImage: (asset) => latestLibraryActions.current?.reuseImage(asset), animateImage: (asset, prompt) => latestLibraryActions.current?.animateImage(asset, prompt),
-  }), [chat.state.conversations, videoReady, upscale])
+  }), [chat.state.conversations, videoReady, upscale, listCollapsed])
   const renamingFrom = renaming ? chat.state.conversations.find((item) => item.id === renaming.id)?.title : undefined
   const renameReady = Boolean(renaming && renaming.text.trim() && renaming.text.trim() !== renamingFrom)
   const saveRename = () => { if (!renaming || !renameReady) return; chat.renameConversation(renaming.id, renaming.text); setRenaming(null) }
@@ -513,8 +531,8 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   // 换账号会停掉对话页正在出的图：「切换账号」框按这个先问一句（D44）。
   useChatImageWork(chat.state.conversations.some(isGeneratingImage) || isGeneratingImage(chat.state.draftConversation))
   const searchText = search.trim()
-  return <section ref={surface} className="chat-page" hidden={!active} data-testid="page-chat" data-page-id="ai-chat" data-account-scope={scope} onKeyDownCapture={(event) => { if (!active) { event.preventDefault(); event.stopPropagation() } }} onScrollCapture={(event) => { if (active && event.target instanceof HTMLElement && event.target.classList.contains('chat-conversation-list')) navigationScroll.current = event.target.scrollTop }}>
-    <aside className="chat-conversations" aria-label="做过的东西">
+  return <section ref={surface} className="chat-page" hidden={!active} data-list-collapsed={listCollapsed ? 'true' : undefined} data-testid="page-chat" data-page-id="ai-chat" data-account-scope={scope} onKeyDownCapture={(event) => { if (!active) { event.preventDefault(); event.stopPropagation() } }} onScrollCapture={(event) => { if (active && event.target instanceof HTMLElement && event.target.classList.contains('chat-conversation-list')) navigationScroll.current = event.target.scrollTop }}>
+    <aside className="chat-conversations" aria-label="做过的东西" hidden={listCollapsed}>
       <div className="chat-conversations-top"><Button icon={Plus} onClick={startNew} testId="chat-conversation-new">新建</Button>{newCanvas && <Button icon={InfinityIcon} title="新建空白画布项目，并在独立窗口中打开" loading={newCanvas.creating} onClick={newCanvas.onCreate} testId="create-new-canvas">新建画布</Button>}</div>
       <div className="chat-conversation-search"><SearchInput value={search} onChange={setSearch} placeholder="搜索做过的东西" testId="chat-conversation-search" /></div>
       {filterOptions.length > 2 && <div className="chat-conversation-kinds"><Chips label="只看哪一类" value={filter} onChange={(value) => setKind(filterOptions.find((option) => option.value === value)?.value ?? 'all')} options={filterOptions} testId="create-filter" /></div>}
@@ -528,16 +546,16 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
       {library && <div className="chat-library-foot"><button type="button" className="chat-library-entry" data-active={library.open} aria-current={library.open ? 'page' : undefined} onClick={library.onOpen} data-testid="create-library-open"><span className="chat-conversation-kind" data-kind="library"><Images size={15} aria-hidden="true" /></span><strong>作品库</strong>{library.count ? <b data-testid="create-library-count">{library.count}</b> : null}</button></div>}
       {chat.state.conversations.length > 1 && <div className="chat-conversations-foot"><Button variant="ghost" size="xs" icon={Trash2} disabled={anyGenerating} onClick={() => setConfirmation({ kind: 'clear-all' })} testId="chat-conversations-clear">清空全部对话</Button></div>}
     </aside>
-    {create?.pane}
+    {create?.renderPane ? create.renderPane(sidebarToggle) : create?.pane}
     {library?.render(libraryContext)}
     <div className="chat-conversation" hidden={paneCovered}>
-      <header className="chat-bar"><strong title={startPage ? undefined : conversation.title}>{startPage ? '新建' : conversation.title}</strong><div className="chat-bar-actions"><Button icon={SlidersHorizontal} variant="ghost" size="sm" aria-label="参数设置" title="参数设置" onClick={() => setParametersOpen(true)} testId="chat-parameters-open" /><Button icon={Trash2} variant="ghost" size="sm" aria-label="清空对话" title="清空对话" disabled={pending || !conversation.messages.length} onClick={() => setConfirmation({ kind: 'clear' })} testId="chat-conversation-clear" /><Button icon={FileText} variant="ghost" size="sm" aria-label="导出此对话" title="导出此对话" disabled={pending || !conversation.messages.length} onClick={() => void exportConversation(conversation.id)} testId="chat-conversation-export" /></div></header>
+      <header className="chat-bar">{sidebarToggle}<strong title={startPage ? undefined : conversation.title}>{startPage ? '新建' : conversation.title}</strong><div className="chat-bar-actions"><Button icon={SlidersHorizontal} variant="ghost" size="sm" aria-label="参数设置" title="参数设置" onClick={() => setParametersOpen(true)} testId="chat-parameters-open" /><Button icon={Trash2} variant="ghost" size="sm" aria-label="清空对话" title="清空对话" disabled={pending || !conversation.messages.length} onClick={() => setConfirmation({ kind: 'clear' })} testId="chat-conversation-clear" /><Button icon={FileText} variant="ghost" size="sm" aria-label="导出此对话" title="导出此对话" disabled={pending || !conversation.messages.length} onClick={() => void exportConversation(conversation.id)} testId="chat-conversation-export" /></div></header>
       {(chat.groupError || chat.error || chat.notice || chat.storageError || preparationWarning) && <div className="chat-banner" data-tone={chat.groupError || chat.error || chat.storageError ? 'bad' : 'neutral'} role={chat.groupError || chat.error || chat.storageError ? 'alert' : 'status'}><span>{chat.storageError || chat.groupError || chat.error || chat.notice || preparationWarning}</span>{chat.historyUnreadable && chat.storageError && <Button size="xs" icon={RefreshCw} loading={reloading} disabled={running} onClick={() => void reloadHistory()} testId="chat-history-reload">重新读取</Button>}{chat.groupError && <Button size="xs" icon={RefreshCw} onClick={() => void chat.refreshGroups()} testId="chat-groups-retry">重试</Button>}{!chat.groupError && !chat.storageError && chat.error === offlineSendMessage && <Button size="xs" icon={RefreshCw} disabled={pending} onClick={() => void chat.retryOfflineSend()} testId="chat-send-retry">重试</Button>}{!chat.groupError && !chat.storageError && isConversationTooLongMessage(chat.error) && <Button size="xs" variant="primary" icon={Plus} onClick={chat.continueInNew} testId="chat-continue-new">带着这句话开新对话</Button>}{!chat.groupError && !chat.storageError && !preparationWarning && <Button variant="ghost" size="xs" icon={X} aria-label="关闭提示" title="关闭提示" onClick={() => { chat.setError(''); chat.setNotice('') }} />}</div>}
       <div className="chat-messages" ref={list} aria-label="消息记录" onScroll={(event) => { if (!active) return; const element = event.currentTarget; stickToBottom.current = !conversation.messages.length || element.scrollHeight - element.scrollTop - element.clientHeight < 80; scrolls.current.set(conversation.id, element.scrollTop) }}>
         {!conversation.messages.length && create?.intro?.(chat.state.conversations.length)}
         {!conversation.messages.length && <div className="chat-empty" data-start={create?.cards ? 'true' : undefined} data-testid="chat-empty"><Logo kind="symbol" height={create?.cards ? 44 : 56} /><h2>今天想创作什么？</h2><p>{videoFeature?.access === 'ready' ? '提问、写作、绘图、制作视频均可在下方输入框中完成，额度与工具共用同一账号。' : '提问、写作、绘图均可在下方输入框中完成，额度与工具共用同一账号。'}</p><ChatStartModes mode={conversation.settings.mode} video={videoReady} onSelect={selectStartMode} /><div className="chat-empty-examples" data-shown={examplesShown} aria-hidden={examplesShown ? undefined : true}>{chatExamples.map((text, index) => <Button key={text} size="sm" onClick={() => fillExample(text)} testId={`chat-example-${index + 1}`}>{text}</Button>)}</div></div>}
         {!conversation.messages.length && create?.cards}
-        {conversation.messages.map((message) => <ChatMessageItem key={message.id} message={message} model={message.settings?.model ?? conversation.settings.model} pending={pending} offlineNotice={shouldShowOfflineReplyNotice(message, offline)} canAnimate={videoReady} upscaling={upscale.busy} videoProgress={message.video && message.requestId ? chat.videoProgress[message.requestId] : undefined} videoStopping={stopping && Boolean(message.video) && message.status === 'pending'} videoFilms={message.video?.clip && videoReady ? videoFeature?.films : undefined} canvasProjects={message.role === 'assistant' && message.assets?.length ? create?.canvas?.projects : undefined} canRetry={chat.groups.some((group) => group.name === (message.settings?.group ?? conversation.settings.group))} canOpenAccount={Boolean(onOpenAccount)} markdownComponents={markdownComponents} replyComponents={replyComponents} actions={messageActions} />)}
+        {conversation.messages.map((message) => <ChatMessageItem key={message.id} message={message} model={message.settings?.model ?? conversation.settings.model} pending={pending} offlineNotice={shouldShowOfflineReplyNotice(message, offline)} canAnimate={videoReady} upscaling={upscale.busy} videoProgress={message.video && message.requestId ? chat.videoProgress[message.requestId] : undefined} videoStopping={stopping && Boolean(message.video) && message.status === 'pending'} videoFilms={message.video?.clip && videoReady ? videoFeature?.films : undefined} canvasProjects={message.role === 'assistant' && message.assets?.length ? create?.canvas?.projects : undefined} canRetry={chat.groups.some((group) => group.name === (message.settings?.group ?? conversation.settings.group))} canOpenAccount={Boolean(onOpenAccount)} imageDownload={message.requestId ? chat.imageDownloads[message.requestId] : undefined} markdownComponents={markdownComponents} replyComponents={replyComponents} actions={messageActions} />)}
       </div>
       <div className="chat-composer">
         {shouldShowLengthNotice(conversation) && !isConversationTooLongMessage(chat.error) && <div className="chat-length-notice" role="status" data-testid="chat-length-notice"><span>当前对话已较长。每次发送时，之前的内容会一并发送给 AI，对话越长，每次回复的费用通常越高、速度越慢。如需切换话题，请点击「新对话」，已输入的内容将一并带入。</span><Button size="xs" icon={Plus} disabled={pending} onClick={chat.continueInNew} testId="chat-length-new">新对话</Button><Button size="xs" variant="ghost" onClick={chat.dismissLengthNotice} testId="chat-length-dismiss">知道了</Button></div>}
@@ -590,7 +608,7 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   </section>
 }
 
-interface MessageActions { copyText: (text: string, done?: string) => void; preview: (asset: AiChatAsset, mine: boolean) => void; reuseImage: (asset: AiChatAsset) => void; animateImage: (messageId: string, asset: AiChatAsset) => void; addToCanvas: (messageId: string, assetId: string, projectId: string | null) => void; stopVideo: () => void; saveVideo: (messageId: string) => void; openVideo: (assetId: string) => void; composeVideo: (messageId: string, filmId: string | null) => void; copyAsset: (assetId: string) => void; saveAsset: (assetId: string) => void; upscaleAsset: (messageId: string, assetId: string, scale: ImageUpscaleScale) => void; assetMenu: (assetId: string) => void; confirm: (confirmation: NonNullable<Confirmation>) => void; edit: (editing: { id: string; text: string }) => void; openAccount: NonNullable<ChatPageProps['onOpenAccount']> }
+interface MessageActions { copyText: (text: string, done?: string) => void; preview: (asset: AiChatAsset, mine: boolean) => void; reuseImage: (asset: AiChatAsset) => void; animateImage: (messageId: string, asset: AiChatAsset) => void; addToCanvas: (messageId: string, assetId: string, projectId: string | null) => void; stopVideo: () => void; saveVideo: (messageId: string) => void; openVideo: (assetId: string) => void; composeVideo: (messageId: string, filmId: string | null) => void; copyAsset: (assetId: string) => void; saveAsset: (assetId: string) => void; upscaleAsset: (messageId: string, assetId: string, scale: ImageUpscaleScale) => void; assetMenu: (assetId: string) => void; confirm: (confirmation: NonNullable<Confirmation>) => void; edit: (editing: { id: string; text: string }) => void; openAccount: NonNullable<ChatPageProps['onOpenAccount']>; retryImageDownload: (requestId: string) => void }
 interface ConversationActions { open: (id: string) => void; exportText: (id: string) => void; remove: (id: string) => void; rename: (id: string) => void; pin: (id: string, pinned: boolean) => void }
 interface ConversationListItemProps { item: Conversation; current: boolean; pageActive: boolean; actions: ConversationActions }
 type ExtraActions = Omit<ChatPageCreateActions, 'leave'>
@@ -639,7 +657,7 @@ const ExtraListItem = memo(function ExtraListItem({ item, current, locked, pageA
     : [{ label: '打开画布', icon: ArrowUpRight, testId: `create-canvas-open-${item.id}`, onSelect: () => actions.openCanvas(item.id) }]} /></div>
 })
 
-interface ChatMessageItemProps { message: ChatMessage; model: string; pending: boolean; offlineNotice: boolean; canAnimate: boolean; upscaling: ReadonlySet<string>; videoProgress?: ChatVideoProgress; videoStopping: boolean; videoFilms?: readonly ChatVideoFilm[]; canvasProjects?: readonly CanvasIntakeProject[]; canRetry: boolean; canOpenAccount: boolean; markdownComponents: Components; replyComponents: Components; actions: MessageActions }
+interface ChatMessageItemProps { message: ChatMessage; model: string; pending: boolean; offlineNotice: boolean; canAnimate: boolean; upscaling: ReadonlySet<string>; videoProgress?: ChatVideoProgress; videoStopping: boolean; videoFilms?: readonly ChatVideoFilm[]; canvasProjects?: readonly CanvasIntakeProject[]; canRetry: boolean; canOpenAccount: boolean; imageDownload?: ChatImageDownloadRetry; markdownComponents: Components; replyComponents: Components; actions: MessageActions }
 
 // Every keystroke in the composer rewrites the conversation's draft. Messages
 // keep their object identity through that, so a memoized row skips parsing its
@@ -650,9 +668,10 @@ function ChatFileCard({ file, children }: { file: AiChatTextFile; children?: Rea
   return <div className="chat-file" title={`${file.name} · ${detail}`} data-truncated={file.truncated || undefined}><FileText size={14} aria-hidden="true" /><span className="chat-file-name">{file.name}</span><small>· {detail}</small>{children}</div>
 }
 
-const ChatMessageItem = memo(function ChatMessageItem({ message, model, pending, offlineNotice, canAnimate, upscaling, videoProgress, videoStopping, videoFilms, canvasProjects, canRetry, canOpenAccount, markdownComponents, replyComponents, actions }: ChatMessageItemProps) {
+const ChatMessageItem = memo(function ChatMessageItem({ message, model, pending, offlineNotice, canAnimate, upscaling, videoProgress, videoStopping, videoFilms, canvasProjects, canRetry, canOpenAccount, imageDownload, markdownComponents, replyComponents, actions }: ChatMessageItemProps) {
   const waiting = message.status === 'pending' || message.status === 'streaming'
   const clip = message.video?.clip
+  const requestId = message.requestId
   const cutOffNotice = chatCutOffNotice(message)
   // 0.2.25 C2：出图的回复把「重新生成」「删除」接在最后一张图那排按钮后面（细竖线隔开），不再单独另起一排，
   // 免得被当成下一条消息的；带文字说明的，「复制回答」照旧在下面。
@@ -668,7 +687,7 @@ const ChatMessageItem = memo(function ChatMessageItem({ message, model, pending,
         {clip && <ChatVideoClip clip={clip} films={videoFilms} onCompose={(filmId) => actions.composeVideo(message.id, filmId)} onSave={() => actions.saveVideo(message.id)} onOpen={() => actions.openVideo(clip.assetId)} />}
       </div>}
       {offlineNotice && <p className="chat-message-note" role="status" data-testid="chat-message-offline">{offlineReplyNotice}</p>}
-      {message.status === 'error' && <ErrorLine message={message.error} onOpenAccount={canOpenAccount ? actions.openAccount : undefined} />}{message.status === 'canceled' && <p className="chat-message-note">{message.mayStillComplete ? '已停止等待，服务端仍可能处理并计费' : '已停止生成，保留已返回的内容'}</p>}{cutOffNotice && <p className="chat-message-note" data-testid={`chat-message-cut-off-${message.id}`}>{cutOffNotice}</p>}
+      {message.status === 'error' && <ErrorLine message={message.error} onOpenAccount={canOpenAccount ? actions.openAccount : undefined} download={imageDownload} onRetryDownload={requestId ? () => actions.retryImageDownload(requestId) : undefined} />}{message.status === 'canceled' && <p className="chat-message-note">{message.mayStillComplete ? '已停止等待，服务端仍可能处理并计费' : '已停止生成，保留已返回的内容'}</p>}{cutOffNotice && <p className="chat-message-note" data-testid={`chat-message-cut-off-${message.id}`}>{cutOffNotice}</p>}
       {(!imageReply || message.content) && <div className="chat-message-tools">{message.role === 'assistant'
         ? <>{message.content && <Button size="xs" icon={Copy} variant="ghost" aria-label="复制回答" title="复制回答" onClick={() => actions.copyText(message.content, '回答已复制')} testId={`chat-message-copy-${message.id}`} />}{!imageReply && retryButton}</>
         : <>{message.content && <Button size="xs" icon={Copy} variant="ghost" aria-label="复制" title="复制" onClick={() => actions.copyText(message.content)} testId={`chat-message-copy-${message.id}`} />}<Button size="xs" icon={Pencil} variant="ghost" aria-label="编辑后重新发送" title="编辑后重新发送" disabled={pending} onClick={() => actions.edit({ id: message.id, text: message.content })} testId={`chat-message-edit-${message.id}`} /></>}
@@ -719,7 +738,12 @@ function ChatFormula({ math }: { math: ChatMath }) {
   return <span className={math.display ? 'chat-math chat-math-block' : 'chat-math'} dangerouslySetInnerHTML={{ __html: html }} />
 }
 
-function ErrorLine({ message, onOpenAccount }: { message?: string; onOpenAccount?: ChatPageProps['onOpenAccount'] }) {
+// download：出图扣过费没下下来、主进程还留着链接的那条回复（yoyo 2026-12-01 回「重下按钮改」）。按钮接在红字后面，
+// 跟「前往充值」同一种小按钮；说明在下面一行，没成时按原因换成别的话，链接没了就只剩说明。
+function ErrorLine({ message, onOpenAccount, download, onRetryDownload }: { message?: string; onOpenAccount?: ChatPageProps['onOpenAccount']; download?: ChatImageDownloadRetry; onRetryDownload?: () => void }) {
   const action = onOpenAccount ? chatErrorAction(message) : null
-  return <p className="chat-message-error" role="alert">{message}{action && <Button size="xs" variant="ghost" onClick={() => onOpenAccount?.(action)} testId={`chat-error-${action}`}>{action === 'recharge' ? '前往充值' : '前往调整额度'}</Button>}</p>
+  return <>
+    <p className="chat-message-error" role="alert">{message}{action && <Button size="xs" variant="ghost" onClick={() => onOpenAccount?.(action)} testId={`chat-error-${action}`}>{action === 'recharge' ? '前往充值' : '前往调整额度'}</Button>}{download?.offered && onRetryDownload && <Button size="xs" variant="ghost" icon={Download} loading={download.busy} disabled={download.busy} onClick={onRetryDownload} testId="chat-error-redownload">{download.busy ? '正在重新下载…' : '重新下载'}</Button>}</p>
+    {download && <p className="chat-message-note" role="status" data-testid="chat-error-redownload-note">{download.note ?? '图片仍可重新下载，不会再次产生扣费'}</p>}
+  </>
 }

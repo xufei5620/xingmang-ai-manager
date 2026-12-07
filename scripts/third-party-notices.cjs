@@ -382,6 +382,18 @@ function buildBundledExtras(projectRoot) {
       ],
       notes: ['The model list written to Codex is copied unmodified from openai/codex.'],
     },
+    {
+      name: 'DeepSeek model metadata for Codex',
+      version: 'see bundled-catalog/deepseek-codex-models',
+      license: 'Apache-2.0 (its instructions text is the OpenAI Codex prompt)',
+      source: 'https://api-docs.deepseek.com/quick_start/agent_integrations/codex',
+      usedIn: ['main process'],
+      texts: [],
+      notes: [
+        'Copied unmodified from the models.json DeepSeek publishes for Codex users.',
+        'Its instructions text comes from OpenAI Codex; that license and notice appear under "OpenAI Codex model catalog".',
+      ],
+    },
     // 名字和版本与 app.asar 里 dist-image-upscale/node_modules 下的 package.json 一致，出包核对
     // （assertPackagedThirdPartyNotices）按「名字 版本」找得到它们。
     ...onnxruntime.map(({ name, version }) => ({

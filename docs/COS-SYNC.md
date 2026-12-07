@@ -12,12 +12,13 @@ COS 的主要用途是下载星芒 AI 管理工具。Codex 桌面端和 Claude �
 
 | 文件来源 | 触发方式 | 下载索引 |
 | --- | --- | --- |
-| 星芒 AI 管理工具 | `publish-release` 正式发布完成后，显式执行 COS 同步 | `xingmang/latest.json` |
+| 星芒 AI 管理工具（星芒站那套，教程站 docs-new 读） | `publish-release` 正式发布完成后，显式执行 COS 同步 | `xingmang/latest.json` |
+| 星芒 AI 管理工具（历史站那套，0.2.27 起，教程站 docs-sub 读） | 同一次 `publish-release` 里和上面同时跑的 `cos-sync-api` 作业 | `xingmang/api/latest.json` |
 | 官方 ChatGPT 桌面备用离线包 | 每 6 小时检查一次；也可手动运行 `sync-chatgpt-official-cos` | `chatgpt/latest.json` |
 | 官方 Claude 桌面备用离线包 | 每 6 小时检查一次；也可手动运行 `sync-claude-official-cos` | `xingmang/offline/claude/latest.json` |
 | Codex 官方插件目录（只给星芒客户端用） | 每 6 小时检查一次；也可手动运行 `sync-codex-plugins-cos` | `xingmang/offline/codex-plugins/latest.json` |
 | Grok CLI Windows 版（只给星芒客户端用） | 每 6 小时检查一次；也可手动运行 `sync-grok-cos` | `xingmang/offline/grok/latest.json` |
-| OpenCode 桌面端 Mac 版（只给星芒客户端用） | 每 6 小时检查一次；也可手动运行 `sync-opencode-cos` | `xingmang/offline/opencode/latest.json` |
+| OpenCode 桌面端 Mac 版（2026-12-06 随 OpenCode 下架停了） | 不再同步，工作流和脚本已删；桶里已有的文件原样留着 | `xingmang/offline/opencode/latest.json`（不再有脚本能改） |
 | Antigravity 命令行 agy，Windows 和 Mac 版（只给星芒客户端用） | 每 6 小时检查一次；也可手动运行 `sync-antigravity-cli-cos` | `xingmang/offline/antigravity-cli/windows.json`、`xingmang/offline/antigravity-cli/macos.json` |
 | Antigravity 桌面端，Windows 和 Mac 版（只给星芒客户端用） | 每 6 小时检查一次；也可手动运行 `sync-antigravity-desktop-cos` | `xingmang/offline/antigravity-desktop/windows.json`、`xingmang/offline/antigravity-desktop/macos.json` |
 | Claude 桌面端的 Cowork 工作区、Mac 上的 Claude Code 程序包（只给星芒客户端用） | 每 6 小时检查一次；也可手动运行 `sync-claude-components-cos` | 没有索引：位置由客户端自己装的 Claude 里写的版本和校验值算出 |
@@ -25,6 +26,8 @@ COS 的主要用途是下载星芒 AI 管理工具。Codex 桌面端和 Claude �
 星芒用 `GITHUB_TOKEN` 创建 GitHub Release，不能依赖这个事件再触发一个 `release: published` 工作流，所以同步写在 `publish-release` 里，是排在 publish 后面的单独作业 `cos-sync`：publish 作业（`release` 环境批准、`update-feed` 串行）成功后才开始；它挂 `cos-sync` 环境，不多一次批准；和手动导入 `sync-published-manager-cos` 共用 `cos-manager-publish` 并发组，因为两边都会写 `xingmang/latest.json`。2026-10-04 以前同步接在 publish 作业末尾，为什么拆出来见下文「网络不稳时」。
 
 星芒同步本次完整发布产物，包括安装包、Mac 更新 ZIP、blockmap 和 `latest*.yml`。按平台清单校验版本、文件名、大小与 SHA-512，再上传到 `xingmang/releases/<星芒版本>/`。单平台发布时，索引保留其它平台已经发布的下载；同版本补发另一平台会合并条目。同版本同文件名而内容不同的文件不能覆盖。
+
+**历史站那套（0.2.27 起）。** 每版出星芒站、历史站两套包（`docs/RELEASING.md`「两个站，两套包」），两套安装文件同名，所以历史站那套传进另一个目录 `xingmang/api/releases/<星芒版本>/`、写另一份清单 `xingmang/api/latest.json`，规矩和星芒站那份一样（含 `history`），只是不收 Linux（历史站那套不出 Linux）。由 `publish-release` 里单独的 `cos-sync-api` 作业传，和 `cos-sync` 同时跑、各自单独重跑，同一个脚本加 `--site api`；并发组是它自己的 `cos-manager-publish-api`。两份清单互不收对方目录里的文件：教程站 docs-new 只给星芒站那套、docs-sub 只给历史站那套（yoyo 2026-12-04 定两站完全隔离）。手动导入 `sync-published-manager-cos` 从 GitHub 发布页导，发布页上只有星芒站那套，所以它只补星芒站那份；历史站那份传失败了就到那次发布的运行页面单独重跑 `cos-sync-api`。COS 授权本来就是 `xingmang/*`，不用改权限。
 
 `xingmang/latest.json` 另有一个可选的 `history` 字段，记最近 3 个旧版本的安装包（不含 zip、blockmap 和 `latest*.yml`），教程下载页在当前版本被撤回时从这里挑上一版（见「本次范围」）。每次同步新版本时，被替换下来的安装包原样挪进去，不重算也不重传；`history` 里的版本都比当前版本低，和 `files` 一样校验地址、大小和 SHA-256。
 
@@ -182,17 +185,12 @@ Codex 自己启动时要从 GitHub 同步 `openai/plugins` 这份目录，国内
 
 打开 **Actions → sync-grok-cos → Run workflow**，分支选 `main` 即可手动跑一次；抬了 Grok 推荐版本、不想等下一次定时同步时也这么做。成功后检查 `https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com/xingmang/offline/grok/latest.json`。沿用现有 `xingmang/*` 的权限和 Secrets，不用新密钥。
 
-### OpenCode 桌面端（Mac）
+### OpenCode 桌面端（Mac，已停）
 
-星芒在 Mac 上一键装 OpenCode 是问 GitHub 上 `anomalyco/opencode` 最新一版的 `latest-mac.yml`（electron-updater 的版本信息，OpenCode 自己升级也问它），再下同一版的 `opencode-desktop-mac-<arm64|x64>.app.tar.gz`（`electron/macos-desktop-app-installer.ts`），国内时好时坏。`sync-opencode-cos`（`scripts/sync-opencode-cos.cjs`）把这两个包放进桶里：
-
-- 每次问同一份 `latest-mac.yml`（客户端问的就是它），只读顶格那一行 `version`，并要求它列着两种芯片的 `opencode-desktop-mac-<arm64|x64>.zip`（证明这一版发了 Mac 桌面端）；版本和桶里的一样、对象还在就什么都不做。跳转只跟到 `github.com` 这个仓库的发布路径和 GitHub 的两个附件域名。
-- 以前问的是 `latest.json`：那份只给旧版 Tauri 自动更新用，OpenCode 1.19.5（2026-10-28）起不再放，同步从那天起每次都卡在 `source-feed`（#1519）。桶里那时写的清单 `source.feedUrl` 还是旧地址，照样认。
-- 版本变了才下两种芯片的包（不跟跳转，10 MB～640 MB），在 Mac 机器上解开：必须正好是 `OpenCode.app`，bundle id `ai.opencode.desktop`、版本和 `latest-mac.yml` 一致、主程序芯片对得上，`codesign` 核 Team `5NZ4Q7NXJ4` 的 Developer ID 签名，Gatekeeper 放行，核不过不传。包里的东西不运行。
-- 传到 `xingmang/offline/opencode/<macos-arm64|macos-x64>/sha256-<SHA-256>/opencode-desktop-mac-<arm64|x64>.app.tar.gz`（`application/gzip`，不可覆盖），完整回读核过，最后才改 `latest.json`。清单只写当前一版，旧版文件不删；一个一百五十 MB 左右。
-- OpenCode 是 MIT，转发要带上许可原文，包里没有（决定单 D98）。两个包都在桶里以后，把 `scripts/cos-licenses/opencode-desktop/LICENSE.txt` 原样传到 `xingmang/offline/opencode/licenses/sha256-<SHA-256>/LICENSE.txt`，写进 `latest.json` 的 `license`（`spdx` 是 `MIT`，`files[]` 的写法同上一节 Grok）。版本没变、包也还在时不下包，只在许可文件缺了或变了时补传并重写清单；两样都没变就什么都不写。客户端不读这个字段。
-
-打开 **Actions → sync-opencode-cos → Run workflow**，分支选 `main` 即可手动跑一次。成功后检查 `https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com/xingmang/offline/opencode/latest.json`。沿用现有 `xingmang/*` 的权限和 Secrets，不用新密钥。
+2026-12-06 yoyo 定 OpenCode「整个下架」：星芒不再显示、安装、更新、连接它，往桶里同步它的 `sync-opencode-cos` 跟着停了，
+工作流、`scripts/sync-opencode-cos.cjs` 和它的测试都删了（要看当时怎么做的，翻这一天之前的提交）。桶里
+`xingmang/offline/opencode/` 下已经传上去的包、许可文件和 `latest.json` 一个不动，`xingmang/offline/opencode/latest.json`
+也从可覆盖清单里拿掉了，不再有脚本能改它。`scripts/cos-licenses/opencode-desktop/` 留着，对应桶里那份许可原文。
 
 ### Antigravity 命令行（agy）
 
@@ -232,14 +230,15 @@ Claude Desktop 自己要从官网下两样东西，国内下不动：点进 Cowo
 - 没有 `latest.json`：客户端按自己的 Claude 版本算位置，桶里只增不改。一版工作区四个平台约 5.2 GB、换一版传一次（往上海分块约 190~300 KB/s，每份一个半小时上下，单个文件分块期限 4 小时，作业限 330 分钟）；程序包跟 Claude Code 版本走，大约一周一次。旧版不删，要清可以在桶上设生命周期规则（桶设置，负责人决定）。
 - 大文件要走分块上传，所以 `cos-sync` 环境的 `XINGMANG_COS_MULTIPART_ENABLED` 得是 `true`（Codex 桌面端那条同步已经靠它传 700 MB 以上的包）；关着时工作区那四部分会在上传那一步失败报警，程序包那部分照常。这条同步 1 MiB 及以上的文件都分块传，不等通用的 16 MiB：11-21 GitHub 的机器往上海一条连接只有 10~18 KB/s，工作区里约 15 MB 的 `vmlinuz.zst` 一次性 PUT 要传 14~20 分钟，传完 COS 回 HTTP 400（单次 PUT 不读错误正文，看不到是哪个错误码），或者 20 分钟还没传完就超时，Windows 两部分连着红（#2069）；同一时段分块并行传的 rootfs 和 Mac 程序包都传上去了。
 - 客户端那部分（0.2.25 起）带远程开关：`claude-desktop-workspace-seed` 关工作区，`claude-desktop-code-seed` 关 Mac 程序（跟 Windows 放程序共用），见 `docs/SERVICE-STATUS.md`。账单不对先关开关，同步可以照跑。客户端在装好或更新好 Claude Desktop、开机、从星芒点「打开」时就下工作区，不等客户点进 Cowork（yoyo 11-20 定），每台约 1.3 GB；同一版每台电脑 7 天内最多下一次。
+- Mac 程序什么时候放（2026-12-06 起）：除了从星芒点「打开」前那一次，开机、装好或更新好、点「打开」以后、首页检测到 Claude Desktop 时都在后台看一眼，缺就放，Claude 开着也放；后台失败了同一版 30 分钟内不再试。以前只在点「打开」时放、Claude 开着就跳过，客户从启动台直接开或者一直开着它，就一次都放不上，开对话时报「Couldn't download Claude Code」（12-06 客户截图）。12-06 拆 18.35363.2 核过：放的位置 `<userData>/claude-code/<版本>/<校验值前 12 位>/claude.app`、认法（程序能执行、`.verified` 对得上、Mach-O 是这台机器的芯片）都没变；它每次开对话、点「Try again」都先看盘上这份在不在，在就直接用，盘上一份能用的都没有才去官网下。它新加了 Claude Code 自己升级（按远程开关、分批放），下不动就留在它程序里写的那一版，所以桶里只备程序里写的那一版就够。开着时只往全新的 `<编号>/` 里放，它自己没装完的那份不动。
 
 打开 **Actions → sync-claude-components-cos → Run workflow**，分支选 `main` 即可手动跑一次（五部分都跑，已经在桶里的跳过）。日志里搜 `"event":"plan"` 看这次读到的工作区版本、Claude Code 版本和要搬的文件，搜 `stage-failed` 看卡在哪一步。沿用现有 `xingmang/*` 的权限和 Secrets，不用新密钥。
 
 ### 同步失败报警
 
-八条官方定时同步（Claude、Codex 桌面端离线包，Codex 插件目录，Windows 版 Grok，Mac 版 OpenCode，Claude 桌面端的工作区和 Mac 程序，Antigravity 命令行，Antigravity 桌面端）各带一个 `alert` 作业（`scripts/cos-sync-alert.cjs`），等其它作业结束后看这次定时同步有没有失败（作业失败、取消或超时都算）：
+七条官方定时同步（Claude、Codex 桌面端离线包，Codex 插件目录，Windows 版 Grok，Claude 桌面端的工作区和 Mac 程序，Antigravity 命令行，Antigravity 桌面端；Mac 版 OpenCode 那条 2026-12-06 随它下架删了）各带一个 `alert` 作业（`scripts/cos-sync-alert.cjs`），等其它作业结束后看这次定时同步有没有失败（作业失败、取消或超时都算）：
 
-- 第 1 次失败不出声；**连续第 2 次**失败就开一条 issue「离线包同步连续失败：Claude 桌面端 / Codex 桌面端 / Codex 插件目录 / Grok CLI（Windows） / OpenCode 桌面端（Mac） / Claude 桌面端的工作区和 Mac 程序 / Antigravity 命令行 / Antigravity 桌面端」，指派给仓库负责人，写明连续几次、最早从什么时候、最近一次运行的链接和红的是哪个作业（离线包是哪个平台）。
+- 第 1 次失败不出声；**连续第 2 次**失败就开一条 issue「离线包同步连续失败：Claude 桌面端 / Codex 桌面端 / Codex 插件目录 / Grok CLI（Windows） / Claude 桌面端的工作区和 Mac 程序 / Antigravity 命令行 / Antigravity 桌面端」，指派给仓库负责人，写明连续几次、最早从什么时候、最近一次运行的链接和红的是哪个作业（离线包是哪个平台）。
 - 之后再失败只更新这条 issue 的正文，不另开；下一次定时同步成功就自动留言「恢复正常更新」并关闭。
 - 手动运行（Run workflow）不计数，也不开关 issue；重跑以前的某次定时运行也不改 issue，以最新一次定时同步为准。只有 `alert` 作业自己红（比如 GitHub 接口临时出错）的那次不算同步失败。
 - 看原因：打开 issue 里的运行链接，点红色作业，日志里搜 `stage-failed`，`stage` 是卡在哪一步，`failure.code` 是原因。
@@ -319,7 +318,7 @@ Codex 插件目录同理（`electron/codex-plugin-catalog-bucket.ts`）：客户
 
 Windows 版 Grok（`electron/grok-bucket.ts`）：装 Grok 时先读 `xingmang/offline/grok/latest.json`。认的字段：`schemaVersion` 为 1、`product` 为 `grok-cli`；`stable.version`；`releases[]` 里每版的 `version` 和 `files[]`，每个文件的 `platformId`、`platform`（`windows`）、`architecture`、`key`（必须正好是上节那个路径）、`url`（桶地址加 `key`）、`bytes`、`sha256`、`contentType`（`application/octet-stream`）、`verification`（`windows-authenticode-xai`）。要装哪一版：点了名的（推荐版本、退回）桶里有就装它，比桶里的 stable 新或桶里没有就整个改去 xAI，由 xAI 那一路按真正的 stable 定；没点名（打开了「总是装最新版」）装桶里的 stable，但这是一次更新、桶里那一版又不比本机新时直接去 xAI，因为桶比 xAI 晚一个同步间隔；清单顶层的 `checkedAt` 离桶回应的 `Date` 超过 24 小时，也直接去 xAI，首次安装也一样（#1061 第 7 条；没写的旧清单照旧用）。点了名的不看这个时间：桶里那一版和 xAI 的是同一个文件。下载按大小和 SHA-256 核，下完照 xAI 那一份同一道签名核对（有效、xAI 的两张证书之一），一行没放宽。读不到、对不上、太慢、签名不对都悄悄改去 xAI，原因只写进运行日志（`grok-bucket.fallback`）；只有改去 xAI 时才借下载加速线路。
 
-Mac 版 OpenCode 和 Codex、Claude 桌面端走同一套（`electron/desktop-package-bucket.ts` 的 `files` 清单）：认 `xingmang/offline/opencode/latest.json` 的 `schemaVersion` 1、`product` `opencode-desktop`、`files` 里的 `macos-arm64`、`macos-x64`（`kind` `app-archive`、`format` `tar.gz`、`type` `application/gzip`、`verification` `macos-developer-id-notarized`）。下完解开以后照 GitHub 那一路核 bundle id、最低系统、Team ID 签名和 Gatekeeper；没走通悄悄改去 GitHub（`desktop-bucket.fallback`），只有改去 GitHub 时才借加速。
+（2026-12-06 起星芒不再装 OpenCode，下面这段只是当时的做法。）Mac 版 OpenCode 和 Codex、Claude 桌面端走同一套（`electron/desktop-package-bucket.ts` 的 `files` 清单）：认 `xingmang/offline/opencode/latest.json` 的 `schemaVersion` 1、`product` `opencode-desktop`、`files` 里的 `macos-arm64`、`macos-x64`（`kind` `app-archive`、`format` `tar.gz`、`type` `application/gzip`、`verification` `macos-developer-id-notarized`）。下完解开以后照 GitHub 那一路核 bundle id、最低系统、Team ID 签名和 Gatekeeper；没走通悄悄改去 GitHub（`desktop-bucket.fallback`），只有改去 GitHub 时才借加速。
 
 Antigravity 桌面端也走这一套：Windows 认 `xingmang/offline/antigravity-desktop/windows.json` 的 `windows-x64`、`windows-arm64`（`kind` `installer`、`format` `exe`、`type` `application/octet-stream`、`verification` `windows-authenticode-google`），Mac 认 `macos.json` 的 `macos-arm64`、`macos-x64`（`kind` `app-archive`、`format` `zip`、`type` `application/zip`、`verification` `macos-developer-id-notarized`），Mac 按这台机器的芯片挑（Rosetta 下打开的星芒也拿 Apple 芯片那份，跟谷歌那一路一样）。下完照谷歌那一路核：Windows 核谷歌的 Authenticode 签名再运行（`electron/antigravity-desktop-windows.ts`），Mac 核 bundle id、最低系统、Team ID 签名和 Gatekeeper。这两份清单的 `checkedAt` 跟 Codex 一样看：离桶回应的 `Date` 超过 24 小时就先问谷歌，谷歌不通再用桶里那份；没走通都改去谷歌，原因只进运行日志（`antigravity.desktop.bucket-fallback`）。
 

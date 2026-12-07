@@ -178,6 +178,16 @@ export interface AccountBootstrapResult {
    * 首页运行环境卡对 Node.js 的说法走（Home 的 homeBootstrapWarnings）。缺省 = 没这回事。
    */
   drawingNeedsNode?: string
+  /**
+   * 画图技能里有客户改过、没自动换成新版的文件时主进程给的那串字（「星芒画图 skill 优化需求」A3）。不放进 warnings：
+   * 它不是这一轮没做成的事，首页单独出一句带「更新」的提示（image-skill-stale.ts）。缺省 = 没有。
+   */
+  imageSkillStale?: string
+  /**
+   * 这一轮同步才登记上画图工具的那几家（「星芒画图 skill 优化需求」A4）。首页据此说一句「画图工具已安装至…」
+   * （image-tool-installed.ts）；不是没做成的事，不放进 warnings。缺省 = 这一轮没有新登记的。
+   */
+  imageToolInstalled?: ProviderId[]
 }
 
 export type AccountBootstrapBridge = Pick<
@@ -364,7 +374,8 @@ export function accountBootstrapPlan(
       })
       continue
     }
-    if (source === 'manual') {
+    // DeepSeek 开放平台的密钥也是客户自己填的：登录、换账号时一样不碰，按「手动填写」那一档跳过。
+    if (source === 'manual' || source === 'deepseek') {
       skipped.push({
         provider,
         reason: 'manual',
@@ -665,6 +676,8 @@ export async function bootstrapAccountTools(
     ...(synchronized?.imageMcpWarning && synchronized.imageMcpNeedsNode
       ? { drawingNeedsNode: synchronized.imageMcpWarning }
       : {}),
+    ...(synchronized?.imageSkillStale ? { imageSkillStale: synchronized.imageSkillStale } : {}),
+    ...(synchronized?.imageToolInstalled?.length ? { imageToolInstalled: synchronized.imageToolInstalled } : {}),
   }
 }
 

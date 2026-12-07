@@ -73,9 +73,10 @@ import { accelerationStateLogKey } from './ipc/handler-log'
 import { parseAppUninstallRequest, parseDiagnosticsRunOptions, parseExternalClientScanOptions, parseNodeRuntimeInstallRequest, parseUpdateDownloadOptions } from './ipc/parsers/system'
 import { parseRunningToolsProviders } from './ipc/parsers/tools'
 import { videoStudioMusicName } from './ipc/handlers/ai-video'
+import { describeImageSkillUpdate, staleImageSkillMark } from './ipc/handlers/account-keys'
 import { createRemoteFeatureGate } from './remote-feature-gate'
 import type { AntigravityKeyResolver, AntigravityService } from './antigravity-service'
-import { parseAntigravityTarget } from './ipc/handlers/antigravity'
+import { parseAntigravitySourceTarget, parseAntigravityTarget } from './ipc/handlers/antigravity'
 
 // cli:launch、settings:save 只收这台电脑认得的完整路径。用例沿用 Windows 的写法；在 Windows 上原样不动，照样按
 // Windows 的规矩验，在别的平台上换成 / 开头的同一个路径，不然那里会被当成相对路径拒掉。
@@ -140,7 +141,7 @@ function serviceStub(): SystemService {
     cachedExternalClients: vi.fn(async () => []),
     getLastExternalClients: vi.fn(() => null),
     checkExternalClientConnection: vi.fn() as never,
-    inspectInstallationQueue: vi.fn(() => ({ activeKey: null, pendingKeys: [] })),
+    inspectInstallationQueue: vi.fn(() => ({ activeKeys: [], pendingKeys: [] })),
     onInstallationQueueChange: vi.fn(() => () => undefined),
     enqueueCodexRemoteLaunch: vi.fn() as never,
     cleanupInstallLeftovers: vi.fn(async () => ({ removed: 0, freedBytes: 0, failed: 0 })),
@@ -1195,6 +1196,7 @@ describe('registerIpcHandlers', () => {
     const imageService = {
       generate: vi.fn(async () => []),
       edit: vi.fn(async () => []),
+      retryDownload: vi.fn(async () => []),
       cancel: vi.fn(() => ({ canceled: true, mayStillComplete: true })),
       cancelSender: vi.fn(() => 0),
       cancelUser: vi.fn(() => 0),
@@ -1279,6 +1281,17 @@ describe('registerIpcHandlers', () => {
       expect(() => generateImage(trustedEvent(undefined, 17), { ...base, sourceAssetIds })).toThrow('生图参考图格式错误')
     }
     expect(imageService.edit).not.toHaveBeenCalled()
+
+    // 重新下载 names only the request: the link stays in the main process and
+    // is looked up for the account signed in now, never one the page names.
+    const retryDownload = electronMocks.handlers.get('chat:retry-image-download')!
+    await expect(retryDownload(trustedEvent(undefined, 17), 'image-1')).resolves.toEqual([])
+    expect(imageService.retryDownload).toHaveBeenCalledWith(7, 'image-1')
+    expect(() => retryDownload(trustedEvent('https://attacker.example/', 9), 'image-1')).toThrow('已拒绝来自非应用页面的操作请求')
+    for (const requestId of ['', 42, { requestId: 'image-1' }, 'x'.repeat(161)]) {
+      expect(() => retryDownload(trustedEvent(undefined, 17), requestId)).toThrow('生图请求标识')
+    }
+    expect(imageService.retryDownload).toHaveBeenCalledOnce()
 
     const cancel = electronMocks.handlers.get('chat:cancel')!
     expect(cancel(trustedEvent(undefined, 22), 'request-1')).toEqual({
@@ -2503,6 +2516,153 @@ describe('registerIpcHandlers', () => {
     }
   })
 
+  it('names the tools the image tool was just registered in so the home page can say to reopen them', async () => {
+    const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
+    const service = serviceStub()
+    vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://xm.solov.cc/v1' } } } as never)
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 9 } } as never)
+    vi.mocked(accountService.listUsableGroups).mockResolvedValue([
+      { name: '图片模型-中转/订阅', description: '', ratio: 1 },
+    ])
+    vi.mocked(accountService.provisionCliKey).mockImplementation(async (input) => ({
+      id: 7, name: input?.name ?? 'key', key: 'sk-ipc-image-key-1234567890',
+    }))
+    // The first sync writes the entries; after that they are already there.
+    const syncImageMcp = vi.fn(async () => ({ warnings: [] as string[], registered: [] as Array<'codex' | 'claude'> }))
+    syncImageMcp.mockResolvedValueOnce({ warnings: [], registered: ['codex', 'claude'] })
+    register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, {
+      read: vi.fn(async () => []), save: vi.fn(), remove: vi.fn(), captureRevision: vi.fn(() => 1),
+    }, {
+      xingmangAiSkill: { bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..')), userHome, syncImageMcp },
+    })
+
+    try {
+      const sync = electronMocks.handlers.get('account:sync-managed-cli-keys')!
+      const first = await sync(trustedEvent()) as { imageToolInstalled?: string[]; imageMcpWarning?: string }
+      // Tool ids only: no path, no key, nothing from the customer's config files.
+      expect(first.imageToolInstalled).toEqual(['claude', 'codex'])
+      expect(first.imageMcpWarning).toBeUndefined()
+      // Registered already: the next sync has nothing new to say.
+      const second = await sync(trustedEvent()) as { imageToolInstalled?: string[] }
+      expect('imageToolInstalled' in second).toBe(false)
+    } finally {
+      fs.rmSync(userHome, { recursive: true, force: true })
+    }
+  })
+
+  it('logs a picture skill it left alone because the user changed it', async () => {
+    const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
+    const directory = path.join(userHome, '.agents', 'skills', 'images')
+    fs.mkdirSync(directory, { recursive: true })
+    // The manifest marks the folder as installed by this app; the SKILL.md in it is not one it ever shipped.
+    fs.writeFileSync(path.join(directory, '.xingmang-managed.json'), '{"version":1,"files":{}}\n')
+    fs.writeFileSync(path.join(directory, 'SKILL.md'), '---\nname: images\n---\n我改过\n')
+    const service = serviceStub()
+    vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://xm.solov.cc/v1' } } } as never)
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 9 } } as never)
+    vi.mocked(accountService.listUsableGroups).mockResolvedValue([
+      { name: '图片模型-中转/订阅', description: '', ratio: 1 },
+    ])
+    vi.mocked(accountService.provisionCliKey).mockImplementation(async (input) => ({
+      id: 7, name: input?.name ?? 'key', key: 'sk-ipc-image-key-1234567890',
+    }))
+    const { runtimeLog } = register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, {
+      read: vi.fn(async () => []), save: vi.fn(), remove: vi.fn(), captureRevision: vi.fn(() => 1),
+    }, {
+      xingmangAiSkill: { bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..')), userHome },
+    })
+
+    try {
+      const summary = await electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent()) as { imageSkillWarning?: string; imageSkillStale?: string }
+      // Kept on purpose, so it is no reason to tell the customer the sync went wrong.
+      expect(summary.imageSkillWarning).toBeUndefined()
+      // The home page gets a mark instead: no path, no file name, nothing the customer wrote.
+      expect(summary.imageSkillStale).toMatch(/^[0-9a-f]{32}$/)
+      expect(fs.readFileSync(path.join(directory, 'SKILL.md'), 'utf8')).toBe('---\nname: images\n---\n我改过\n')
+      expect(runtimeLog.log).toHaveBeenCalledWith('warn', 'account', 'xingmang-ai-skill.stale',
+        '画图技能没有更新到这一版：~/.agents/skills/images 里有改过的文件（SKILL.md），留着没动')
+    } finally {
+      fs.rmSync(userHome, { recursive: true, force: true })
+    }
+  })
+
+  it('replaces the edited picture skill only when the customer asks, keeps their copy, and stops reporting it', async () => {
+    const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
+    const bundledRoot = resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..'))
+    const directory = path.join(userHome, '.agents', 'skills', 'images')
+    fs.mkdirSync(directory, { recursive: true })
+    fs.writeFileSync(path.join(directory, '.xingmang-managed.json'), '{"version":1,"files":{}}\n')
+    const edited = '---\nname: images\n---\n我改过\n'
+    fs.writeFileSync(path.join(directory, 'SKILL.md'), edited)
+    const service = serviceStub()
+    vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://xm.solov.cc/v1' } } } as never)
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 9 } } as never)
+    vi.mocked(accountService.listUsableGroups).mockResolvedValue([
+      { name: '图片模型-中转/订阅', description: '', ratio: 1 },
+    ])
+    vi.mocked(accountService.provisionCliKey).mockImplementation(async (input) => ({
+      id: 7, name: input?.name ?? 'key', key: 'sk-ipc-image-key-1234567890',
+    }))
+    const { runtimeLog } = register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, {
+      read: vi.fn(async () => []), save: vi.fn(), remove: vi.fn(), captureRevision: vi.fn(() => 1),
+    }, {
+      xingmangAiSkill: { bundledRoot, userHome },
+    })
+
+    try {
+      const sync = electronMocks.handlers.get('account:sync-managed-cli-keys')!
+      const before = await sync(trustedEvent()) as { imageSkillStale?: string }
+      expect(before.imageSkillStale).toMatch(/^[0-9a-f]{32}$/)
+      // The channel takes no arguments: which folders, which files and what goes into them are the main
+      // process's to decide (I5). Whatever a compromised page passes along is not read.
+      const result = await electronMocks.handlers.get('account:update-image-skill')!(
+        trustedEvent(), { directory: path.join(userHome, '..'), files: ['../../.ssh/authorized_keys'], content: 'pwned' },
+      )
+      expect(result).toEqual({ updated: true })
+      expect(fs.readFileSync(path.join(directory, 'SKILL.md'), 'utf8')).toBe(fs.readFileSync(path.join(bundledRoot, 'SKILL.md'), 'utf8'))
+      expect(fs.readFileSync(path.join(directory, 'SKILL.md.bak'), 'utf8')).toBe(edited)
+      expect(runtimeLog.log).toHaveBeenCalledWith('info', 'account', 'xingmang-ai-skill.update', '画图技能按客户的要求更新：处理了 1 份，还剩 0 份没跟上')
+      const after = await sync(trustedEvent()) as { imageSkillStale?: string }
+      expect(after.imageSkillStale).toBeUndefined()
+    } finally {
+      fs.rmSync(userHome, { recursive: true, force: true })
+    }
+  })
+
+  it('does not touch any skill folder from the update channel when the build carries no picture skill', async () => {
+    register(serviceStub())
+    await expect(electronMocks.handlers.get('account:update-image-skill')!(trustedEvent())).resolves.toEqual({ updated: false })
+  })
+
+  it('tells the page only whether the files were busy when an update of the picture skill did not go through', () => {
+    const remaining = [{ directory: '/home/someone/.claude/skills/images', kind: 'modified' as const, files: ['SKILL.md'] }]
+    expect(describeImageSkillUpdate({ updated: 1, warnings: [], remaining: [] })).toEqual({ updated: true })
+    // A warning for one folder does not make it a failure once nothing is left behind.
+    expect(describeImageSkillUpdate({ updated: 1, warnings: ['星芒AI Skill 文件写入被系统占用，请稍后重试'], remaining: [] })).toEqual({ updated: true })
+    for (const warning of [
+      '星芒AI Skill 文件写入被系统占用，请稍后重试',
+      "EBUSY: resource busy or locked, rename 'C:\\Users\\someone\\.claude\\skills\\images\\SKILL.md'",
+      "EPERM: operation not permitted, open '/home/someone/.claude/skills/images/SKILL.md'",
+      "EACCES: permission denied, open '/home/someone/.claude/skills/images/SKILL.md'",
+    ]) {
+      // The sentence with the customer's path stays in the runtime log; the page gets a flag and nothing else.
+      expect(describeImageSkillUpdate({ updated: 0, warnings: [warning], remaining })).toEqual({ updated: false, busy: true })
+    }
+    expect(describeImageSkillUpdate({ updated: 0, warnings: ['星芒AI Skill 文件超过 4096 KB 安全上限'], remaining })).toEqual({ updated: false })
+    expect(describeImageSkillUpdate({ updated: 0, warnings: [], remaining })).toEqual({ updated: false })
+  })
+
+  it('hands the home page no mark when there is nothing stale or the mark cannot be worked out', () => {
+    const bundledRoot = resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..'))
+    const copies = [{ directory: path.join(os.tmpdir(), 'images'), kind: 'modified' as const, files: ['SKILL.md'] }]
+    expect(staleImageSkillMark(bundledRoot, [])).toBeNull()
+    expect(staleImageSkillMark(bundledRoot, copies)?.imageSkillStale).toMatch(/^[0-9a-f]{32}$/)
+    expect(staleImageSkillMark(path.join(os.tmpdir(), 'xingmang-no-such-bundle'), copies)).toBeNull()
+  })
+
   it.each([
     { active: 'primary' as const, pending: 'direct' as const, baseUrl: 'https://xm.solov.cc/v1', origin: 'https://xm.solov.cc' },
     { active: 'direct' as const, pending: 'primary' as const, baseUrl: 'https://xm-direct.solov.cc/v1', origin: 'https://xm-direct.solov.cc' },
@@ -3210,6 +3370,7 @@ describe('registerIpcHandlers', () => {
       isMac: process.platform === 'darwin',
     })
     expect(handler(trustedEvent())).not.toHaveProperty('processElevated')
+    expect(handler(trustedEvent())).not.toHaveProperty('packageSite')
     expect(() => handler(trustedEvent('https://attacker.example/'))).toThrow(
       '已拒绝来自非应用页面的操作请求',
     )
@@ -3220,7 +3381,31 @@ describe('registerIpcHandlers', () => {
     const handler = electronMocks.handlers.get('platform:get-capabilities')!
 
     expect(handler(trustedEvent())).toMatchObject({ architecture: process.arch, processElevated: true })
+    expect(handler(trustedEvent())).not.toHaveProperty('packageSite')
     expect(Object.isFrozen(handler(trustedEvent()))).toBe(true)
+  })
+
+  it('tells the renderer it runs the history-site package, and says nothing for the default package', () => {
+    register(serviceStub(), undefined, undefined, undefined, undefined, undefined, {}, { packageSite: 'api' })
+    const handler = electronMocks.handlers.get('platform:get-capabilities')!
+
+    expect(handler(trustedEvent())).toMatchObject({ architecture: process.arch, packageSite: 'api' })
+    expect(handler(trustedEvent())).not.toHaveProperty('processElevated')
+    expect(Object.isFrozen(handler(trustedEvent()))).toBe(true)
+  })
+
+  it('reports both the elevated process and the history-site package when both hold', () => {
+    register(serviceStub(), undefined, undefined, undefined, undefined, undefined, {}, { windowsProcessElevated: true, packageSite: 'api' })
+    const handler = electronMocks.handlers.get('platform:get-capabilities')!
+
+    expect(handler(trustedEvent())).toMatchObject({ processElevated: true, packageSite: 'api' })
+  })
+
+  it('treats an explicit default-site package exactly like an unmarked one', () => {
+    register(serviceStub(), undefined, undefined, undefined, undefined, undefined, {}, { packageSite: 'xm' })
+    const handler = electronMocks.handlers.get('platform:get-capabilities')!
+
+    expect(handler(trustedEvent())).not.toHaveProperty('packageSite')
   })
 
   it('routes Python 3.12 installation through the trusted service and runtime log', async () => {
@@ -3328,7 +3513,7 @@ describe('registerIpcHandlers', () => {
     const service = serviceStub()
     vi.mocked(service.scanExternalClients).mockResolvedValueOnce([
       { tool: 'workbuddy', detectionError: 'Code signature check failed' },
-      { tool: 'opencode', detectionError: null },
+      { tool: 'claudeDesktop', detectionError: null },
     ] as never)
     const { runtimeLog } = register(service)
 
@@ -3855,6 +4040,64 @@ describe('registerIpcHandlers', () => {
     expect(service.saveConfig).not.toHaveBeenCalled()
   })
 
+  // Codex「DeepSeek 开放平台」来源：保存走同一条 config:save，带 source 的只收那五个字段；「验证密钥」是新加的
+  // config:check-deepseek-key。两条入参都带密钥明文，日志里一个字都不能有（I3、I13）。
+  it('routes a DeepSeek platform save to its own service call, backing up first on reset, and keeps the key out of the log', async () => {
+    const service = serviceStub()
+    const create = vi.fn(() => ({ id: 'backup-1' }))
+    service.saveCodexDeepSeek = vi.fn(async () => ({ backups: [], files: [] }))
+    const { runtimeLog } = register(service, undefined, undefined, undefined, undefined, undefined, {}, {
+      backupStore: { list: vi.fn(), create, inspect: vi.fn(), restore: vi.fn() } as never,
+    })
+    const handler = electronMocks.handlers.get('config:save')!
+    const key = 'sk-deepseekfixture0123456789abcdef'
+    const base = { provider: 'codex', source: 'deepseek', apiKey: key, model: 'deepseek-flash' }
+
+    await expect(handler(trustedEvent(), { ...base, mode: 'merge' })).resolves.toEqual({ backups: [], files: [] })
+    expect(service.saveCodexDeepSeek).toHaveBeenCalledWith({ ...base, mode: 'merge' }, false)
+    expect(service.saveConfig).not.toHaveBeenCalled()
+    expect(create).not.toHaveBeenCalled()
+    expect(runtimeLog.log).toHaveBeenCalledWith('info', 'ipc', 'config:save', expect.any(String),
+      expect.objectContaining({ provider: 'codex', model: 'deepseek-flash', mode: 'merge', source: 'deepseek' }))
+
+    await handler(trustedEvent(), { ...base, mode: 'reset' })
+    expect(create).toHaveBeenCalledWith('codex', 'pre-save', undefined, null)
+    expect(create.mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(service.saveCodexDeepSeek!).mock.invocationCallOrder[1])
+    expect(JSON.stringify(runtimeLog.log.mock.calls)).not.toContain(key)
+
+    for (const payload of [
+      { ...base, mode: 'merge', provider: 'claude' },
+      { ...base, mode: 'merge', source: 'other' },
+      { ...base, mode: 'merge', baseUrl: 'https://evil.example' },
+      { ...base, mode: 'repair' },
+    ]) expect(() => handler(trustedEvent(), payload)).toThrow()
+    expect(() => handler(trustedEvent(), { ...base, mode: 'merge', model: 'gpt-5.6-sol' })).toThrow('请选择默认模型。')
+    expect(() => handler(trustedEvent(), { ...base, mode: 'merge', apiKey: 'k'.repeat(4_097) })).toThrow('DeepSeek 密钥格式不正确，请复制完整的密钥')
+    expect(service.saveCodexDeepSeek).toHaveBeenCalledTimes(2)
+  })
+
+  it('checks a DeepSeek key through the service, only for a bounded string, logging failures without the key', async () => {
+    const service = serviceStub()
+    const key = 'sk-deepseekfixture0123456789abcdef'
+    service.checkCodexDeepSeekKey = vi.fn(async () => ({ models: ['deepseek-flash' as const] }))
+    const { runtimeLog } = register(service)
+    const handler = electronMocks.handlers.get('config:check-deepseek-key')!
+
+    await expect(handler(trustedEvent(), key)).resolves.toEqual({ models: ['deepseek-flash'] })
+    expect(service.checkCodexDeepSeekKey).toHaveBeenCalledWith(key)
+    // 成功不记（quiet-success）。
+    expect(runtimeLog.log.mock.calls.some((call) => call[2] === 'config:check-deepseek-key')).toBe(false)
+
+    for (const value of [42, null, { apiKey: key }, 'k'.repeat(4_097)]) {
+      await expect(Promise.resolve().then(() => handler(trustedEvent(), value))).rejects.toThrow('DeepSeek 密钥格式不正确，请复制完整的密钥')
+    }
+    vi.mocked(service.checkCodexDeepSeekKey!).mockRejectedValueOnce(new Error('DeepSeek 密钥无效，请前往 DeepSeek 开放平台核对后重新输入'))
+    await expect(handler(trustedEvent(), key)).rejects.toThrow('DeepSeek 密钥无效')
+    expect(runtimeLog.log).toHaveBeenCalledWith('error', 'ipc', 'config:check-deepseek-key', expect.stringContaining('DeepSeek 密钥验证失败'), expect.anything())
+    expect(JSON.stringify(runtimeLog.log.mock.calls)).not.toContain(key)
+    expect(service.checkCodexDeepSeekKey).toHaveBeenCalledTimes(2)
+  })
+
   // 首页「配置文件坏了」的「立即修复」和配置里「重置为初始状态」选官方账号都走这条：
   // 答应过先备份，备份页里就得找得回来（以前只留配置旁边会被挤掉的 .bak）。
   it('keeps a restorable backup before an official reset and refuses to reset without one', async () => {
@@ -4227,6 +4470,18 @@ describe('registerIpcHandlers', () => {
     expect(run).toHaveBeenCalledTimes(2)
   })
 
+  it('checks the connection of the clients still managed and refuses the retired OpenCode', async () => {
+    const checkExternalConnection = vi.fn(async () => ({}) as never)
+    register(undefined, undefined, undefined, undefined, undefined, undefined, {}, {
+      diagnosticsService: { run: vi.fn(), checkConnection: vi.fn(), checkExternalConnection, exportLatest: vi.fn() },
+    })
+    const handler = electronMocks.handlers.get('diagnostics:check-external-connection')!
+    await handler(trustedEvent(), 'workbuddy')
+    await handler(trustedEvent(), 'claudeDesktop')
+    for (const tool of ['opencode', 'codex', undefined, {}]) expect(() => handler(trustedEvent(), tool)).toThrow('未知的外部客户端类型')
+    expect(checkExternalConnection.mock.calls).toEqual([['workbuddy'], ['claudeDesktop']])
+  })
+
   it('only lets the update download skip the disk check when asked in exactly that shape', () => {
     expect(parseUpdateDownloadOptions(undefined)).toEqual({})
     expect(parseUpdateDownloadOptions({ ignoreDiskSpace: true })).toEqual({ ignoreDiskSpace: true })
@@ -4443,7 +4698,7 @@ describe('registerIpcHandlers', () => {
     const event = trustedEvent()
     register(service)
     await expect(electronMocks.handlers.get('external-clients:scan')!(event)).resolves.toEqual([])
-    for (const tool of ['workbuddy', 'claudeDesktop', 'opencode']) {
+    for (const tool of ['workbuddy', 'claudeDesktop']) {
       await electronMocks.handlers.get('external-clients:install')!(event, tool)
       await electronMocks.handlers.get('external-clients:launch')!(event, tool)
       expect(service.installExternalClient).toHaveBeenLastCalledWith(tool, event.sender)
@@ -4483,13 +4738,13 @@ describe('registerIpcHandlers', () => {
     register(service)
     const event = trustedEvent()
     const request = { update: true, closeRunning: true }
-    await electronMocks.handlers.get('external-clients:install')!(event, 'opencode', request)
-    expect(service.installExternalClient).toHaveBeenLastCalledWith('opencode', event.sender, request)
+    await electronMocks.handlers.get('external-clients:install')!(event, 'claudeDesktop', request)
+    expect(service.installExternalClient).toHaveBeenLastCalledWith('claudeDesktop', event.sender, request)
     await electronMocks.handlers.get('desktop:install-codex')!(event, { update: true, closeRunning: false })
     expect(service.installCodexDesktop).toHaveBeenLastCalledWith(event.sender, { update: true, closeRunning: false })
     const malformed = [null, 'update', ['update'], {}, { update: false, closeRunning: true }, { update: true }, { update: true, closeRunning: 'yes' }, { update: true, closeRunning: true, path: '/Applications/Other.app' }]
     for (const input of malformed) {
-      expect(() => electronMocks.handlers.get('external-clients:install')!(event, 'opencode', input)).toThrow('更新参数格式错误')
+      expect(() => electronMocks.handlers.get('external-clients:install')!(event, 'claudeDesktop', input)).toThrow('更新参数格式错误')
       expect(() => electronMocks.handlers.get('desktop:install-codex')!(event, input)).toThrow('更新参数格式错误')
     }
     expect(service.installExternalClient).toHaveBeenCalledOnce()
@@ -4509,8 +4764,9 @@ describe('registerIpcHandlers', () => {
   it('rejects paths, objects and unknown IDs before installing or launching an external client', () => {
     const service = serviceStub()
     register(service)
+    // OpenCode 2026-12-06 下架（yoyo「整个下架」）：同 Gemini CLI，名字认得也一律拒掉，不交给服务。
     for (const channel of ['external-clients:install', 'external-clients:cancel-install', 'external-clients:launch']) {
-      for (const input of [undefined, null, {}, ['opencode'], 'codex', 'C:\\untrusted.exe', 'opencode --shell']) {
+      for (const input of [undefined, null, {}, ['opencode'], 'codex', 'C:\\untrusted.exe', 'opencode --shell', 'opencode']) {
         expect(() => electronMocks.handlers.get(channel)!(trustedEvent(), input)).toThrow('未知的外部客户端类型')
       }
     }
@@ -4762,18 +5018,18 @@ describe('registerIpcHandlers', () => {
 
   it('resolves external-client keys in the main process and never accepts a renderer URL', async () => {
     const service = serviceStub()
-    const safeResult = { tool: 'opencode' as const, model: 'fixture-model', path: 'fixture-config', files: ['fixture-config'], backups: [], outcome: 'configured' as const, message: 'saved', restartRequired: true, connectionVerified: false, connection: null }
+    const safeResult = { tool: 'workbuddy' as const, model: 'fixture-model', path: 'fixture-config', files: ['fixture-config'], backups: [], outcome: 'configured' as const, message: 'saved', restartRequired: true, connectionVerified: false, connection: null }
     vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { hasApiKey: true, matchesRelay: true } } } as never)
     vi.mocked(service.configureExternalTool).mockResolvedValue(safeResult)
     const { runtimeLog } = register(service)
     const handler = electronMocks.handlers.get('config:configure-external-tool')!
-    const result = await handler(trustedEvent(), 'opencode', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture-model', protocol: 'responses', baseUrl: 'https://attacker.invalid', apiKey: 'sk-injected' })
+    const result = await handler(trustedEvent(), 'workbuddy', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture-model', protocol: 'responses', baseUrl: 'https://attacker.invalid', apiKey: 'sk-injected' })
     expect(result).toEqual(safeResult)
     // 来源也交下去记着：Claude Code 换 Key 时，客户自己填的那把不跟着换（#1113）。
-    expect(service.configureExternalTool).toHaveBeenCalledWith('opencode', { apiKey: 'sk-known-secret-value', model: 'fixture-model', protocol: 'responses' }, expect.any(Function), 'configured')
+    expect(service.configureExternalTool).toHaveBeenCalledWith('workbuddy', { apiKey: 'sk-known-secret-value', model: 'fixture-model', protocol: 'responses' }, expect.any(Function), 'configured')
     expect(JSON.stringify(runtimeLog.log.mock.calls)).not.toContain('sk-known-secret-value')
     expect(JSON.stringify(result)).not.toContain('sk-known-secret-value')
-    expect(() => handler(trustedEvent('https://untrusted.example/'), 'opencode', {})).toThrow('已拒绝')
+    expect(() => handler(trustedEvent('https://untrusted.example/'), 'workbuddy', {})).toThrow('已拒绝')
     expect(service.configureExternalTool).toHaveBeenCalledOnce()
   })
 
@@ -4804,6 +5060,8 @@ describe('registerIpcHandlers', () => {
       await expect(handler(trustedEvent(), 'workbuddy', input)).rejects.toThrow()
     }
     await expect(handler(trustedEvent(), 'unknown', {})).rejects.toThrow('未知')
+    // 已下架的 OpenCode 同样不认：不取密钥、不写它的配置。
+    await expect(handler(trustedEvent(), 'opencode', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture' })).rejects.toThrow('未知的外部客户端类型')
     expect(service.revealApiKey).not.toHaveBeenCalled()
     expect(service.configureExternalTool).not.toHaveBeenCalled()
   })
@@ -4837,7 +5095,7 @@ describe('registerIpcHandlers', () => {
     const service = serviceStub()
     vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { hasApiKey: true, matchesRelay: false } } } as never)
     register(service)
-    await expect(electronMocks.handlers.get('config:configure-external-tool')!(trustedEvent(), 'opencode', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture' })).rejects.toThrow('重新选择密钥来源')
+    await expect(electronMocks.handlers.get('config:configure-external-tool')!(trustedEvent(), 'workbuddy', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture' })).rejects.toThrow('重新选择密钥来源')
     expect(service.revealApiKey).not.toHaveBeenCalled()
     expect(service.configureExternalTool).not.toHaveBeenCalled()
   })
@@ -4997,7 +5255,7 @@ describe('registerIpcHandlers', () => {
   it('refuses the installs and launches the status file switched off before the service hears of them', async () => {
     const service = serviceStub()
     const remoteFeatures = createRemoteFeatureGate()
-    remoteFeatures.update(['install:codex', 'launch:codex', 'install:codexDesktop', 'launch:codexDesktop', 'install:opencode', 'launch:workbuddy'])
+    remoteFeatures.update(['install:codex', 'launch:codex', 'install:codexDesktop', 'launch:codexDesktop', 'install:claudeDesktop', 'launch:workbuddy'])
     register(service, undefined, undefined, undefined, undefined, undefined, {}, { remoteFeatures })
     const event = trustedEvent()
     // 状态文件已经读过：开着的照原来同步往下走，关着的当场抛；同步、异步两种处理器都按被拒算。
@@ -5007,7 +5265,7 @@ describe('registerIpcHandlers', () => {
     await expect(async () => electronMocks.handlers.get('cli:launch')!(event, 'codex', os.homedir())).rejects.toThrow(/^暂时无法从星芒打开 Codex CLI，修复后将自动恢复。$/)
     await expect(async () => electronMocks.handlers.get('desktop:install-codex')!(event)).rejects.toThrow(/^Codex 桌面端的安装和更新已暂时停用/)
     await expect(async () => electronMocks.handlers.get('desktop:launch-codex')!(event, 'open')).rejects.toThrow(/^暂时无法从星芒打开 Codex 桌面端，/)
-    await expect(async () => electronMocks.handlers.get('external-clients:install')!(event, 'opencode')).rejects.toThrow(/^OpenCode 的安装和更新已暂时停用/)
+    await expect(async () => electronMocks.handlers.get('external-clients:install')!(event, 'claudeDesktop')).rejects.toThrow(/^Claude Desktop 的安装和更新已暂时停用/)
     await expect(async () => electronMocks.handlers.get('external-clients:launch')!(event, 'workbuddy')).rejects.toThrow(/^暂时无法从星芒打开 WorkBuddy，/)
     expect(service.installCli).not.toHaveBeenCalled()
     expect(service.uninstallCli).not.toHaveBeenCalled()
@@ -5019,11 +5277,11 @@ describe('registerIpcHandlers', () => {
 
     // 别的工具照常，放开以后照常。
     await electronMocks.handlers.get('cli:install')!(event, 'claude')
-    await electronMocks.handlers.get('external-clients:launch')!(event, 'opencode')
+    await electronMocks.handlers.get('external-clients:launch')!(event, 'claudeDesktop')
     remoteFeatures.update([])
     await electronMocks.handlers.get('cli:install')!(event, 'codex')
     expect(vi.mocked(service.installCli).mock.calls.map(([provider]) => provider)).toEqual(['claude', 'codex'])
-    expect(service.launchExternalClient).toHaveBeenCalledWith('opencode', event.sender)
+    expect(service.launchExternalClient).toHaveBeenCalledWith('claudeDesktop', event.sender)
   })
 
   it('records failed maintenance calls without logging their arguments', async () => {
@@ -8154,6 +8412,21 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
     })
   })
 
+  describe('diagnostics:closed-proxy-hint', () => {
+    // 开机那张失效代理提示：渲染层什么都不传，主进程只交回一个端口。
+    it('hands back only what the main process found, whatever the renderer sends', async () => {
+      const closedProxyHint = vi.fn(async () => ({ port: 7890 }))
+      register(serviceStub(), undefined, undefined, undefined, undefined, undefined, {}, {
+        diagnosticsService: {
+          run: vi.fn(), checkConnection: vi.fn(), checkExternalConnection: vi.fn(), exportLatest: vi.fn(), closedProxyHint,
+        },
+      })
+      const handler = electronMocks.handlers.get('diagnostics:closed-proxy-hint')!
+      await expect(handler(trustedEvent(), { HTTPS_PROXY: 'http://127.0.0.1:1' })).resolves.toEqual({ port: 7890 })
+      expect(closedProxyHint).toHaveBeenCalledExactlyOnceWith()
+    })
+  })
+
   describe('storage:inspect and storage:clean', () => {
     // 「星芒占用空间」那张卡只能说是哪一行、清哪一样，给不了路径（I5）。
     it('turns away anything but a known row or target before measuring or deleting', async () => {
@@ -9194,6 +9467,36 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(accountService.purchaseSubscriptionWithBalance).toHaveBeenCalledWith(3)
       expect(accountService.updateDisplayName).toHaveBeenCalledWith({ displayName: '新昵称' })
       expect(accountService.revokeOtherLoginSessions).toHaveBeenCalledWith()
+    })
+
+    // 外部审查五-新3：充值那条早就核对下单期间换没换账号，订阅那条漏了。服务器回来的是上一个账号的订单，
+    // 这时弹付款页，客户会替上一个账号付钱。
+    it.each([
+      ['account:create-topup-payment', { amount: 20, paymentMethod: 'alipay' }],
+      ['account:create-subscription-payment', { planId: 3, provider: 'stripe' }],
+    ] as const)('does not open the %s checkout once the account changed while the order was being created', async (channel, input) => {
+      const accountService = accountServiceStub()
+      let revision = 0
+      vi.mocked(accountService.getSessionRevision!).mockImplementation(() => revision)
+      vi.mocked(accountService.createTopupPayment).mockImplementation(async () => {
+        revision = 1
+        return {
+          action: 'https://pay.example.com/submit',
+          allowedOrigin: 'https://pay.example.com',
+          method: 'POST',
+          fields: [{ name: 'sign', value: 'signed' }],
+          tradeNo: 'trade-previous',
+        }
+      })
+      vi.mocked(accountService.createSubscriptionPayment).mockImplementation(async () => {
+        revision = 1
+        return { kind: 'url', url: 'https://checkout.example.com/session', tradeNo: 'subscription-previous', expiresAt: null }
+      })
+      const { paymentWindow } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService)
+
+      await expect(electronMocks.handlers.get(channel)!(trustedEvent(), input)).rejects.toThrow('账号刚刚切换，请重试')
+      expect(paymentWindow.open).not.toHaveBeenCalled()
+      expect(paymentWindow.openUrl).not.toHaveBeenCalled()
     })
 
     it('closes the payment window from the recharge page like its own close button, keeping the order confirmation alive', async () => {
@@ -10625,6 +10928,7 @@ describe('plaintext IPC channels registered under AGENTS.md I3', () => {
     'account:reset-password',
     'account:reveal-key',
     'account:set-remembered-login',
+    'config:check-deepseek-key',
     'config:reveal-api-key',
   ]
 
@@ -10649,9 +10953,11 @@ describe('plaintext IPC channels registered under AGENTS.md I3', () => {
       copiedPassword: 'i3-copied-reset-secret',
       rememberedPassword: 'i3-remembered-secret',
       typedPassword: 'i3-typed-remember-secret',
+      deepSeekKey: 'sk-i3deepseekchecksecret0123456789',
     }
     const service = serviceStub()
     vi.mocked(service.revealApiKey).mockReturnValue(secrets.apiKey)
+    service.checkCodexDeepSeekKey = vi.fn(async () => ({ models: ['deepseek-flash' as const] }))
     const accountService = accountServiceStub()
     vi.mocked(accountService.revealKey).mockResolvedValue(secrets.accountKey)
     vi.mocked(accountService.resetPassword).mockResolvedValue({ newPassword: secrets.resetPassword })
@@ -10686,6 +10992,10 @@ describe('plaintext IPC channels registered under AGENTS.md I3', () => {
         'account:set-remembered-login': async () => {
           await invoke('account:set-remembered-login', { identifier: 'boss@example.test', password: secrets.typedPassword })
           expect(accountCredentials.save).toHaveBeenCalledWith('boss@example.test', secrets.typedPassword)
+        },
+        'config:check-deepseek-key': async () => {
+          expect(await invoke('config:check-deepseek-key', secrets.deepSeekKey)).toEqual({ models: ['deepseek-flash'] })
+          expect(service.checkCodexDeepSeekKey).toHaveBeenCalledWith(secrets.deepSeekKey)
         },
       }
       expect(Object.keys(successes).sort()).toEqual(plaintextChannels)
@@ -10784,6 +11094,8 @@ describe('IPC channel log and account policies', () => {
       'antigravity:inspect',
       'antigravity:open-cli',
       'antigravity:open-desktop',
+      // 改用当前账号要按当前账号签密钥、写设置。
+      'antigravity:switch-source',
       // 「添加到画布」：图片和项目都按当前账号认，抄进的是当前账号的项目。
       'canvas:add-project-image',
       // 「新建画布」：建在当前账号名下。
@@ -10873,11 +11185,13 @@ describe('IPC channel log and account policies', () => {
         'codex-remote:start-pairing',
         'codex-remote:weixin-login-poll',
         'codex-remote:weixin-login-start',
+        'config:check-deepseek-key',
         'config:get',
         'config:reveal-api-key',
         'desktop:codex-locale-status',
         'desktop:codex-permissions-status',
         'desktop:codex-status',
+        'diagnostics:closed-proxy-hint',
         'library:list',
         'repository:get-context',
         'runtime-logs:list',
@@ -11117,6 +11431,7 @@ describe('Antigravity channels', () => {
       inspect: vi.fn(async () => ({ supported: true, cliInstalled: false, desktopInstalled: true, configured: false })),
       install: vi.fn(async () => ({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })),
       configure: vi.fn(async () => ({ supported: true, cliInstalled: true, desktopInstalled: false, configured: true })),
+      switchSource: vi.fn(async () => ({ status: { supported: true, cliInstalled: true, desktopInstalled: true, configured: false, official: true as const }, message: '已切回官方账号。' })),
       openDesktop: vi.fn(async () => ({ opened: true })),
       openCli: vi.fn(async () => undefined),
       bindFollowKey: vi.fn(),
@@ -11146,7 +11461,7 @@ describe('Antigravity channels', () => {
     expect(antigravity.install).not.toHaveBeenCalled()
   })
 
-  it.each(['antigravity:inspect', 'antigravity:install', 'antigravity:open-desktop', 'antigravity:open-cli'])('rejects an untrusted sender for %s', (channel) => {
+  it.each(['antigravity:inspect', 'antigravity:install', 'antigravity:open-desktop', 'antigravity:open-cli', 'antigravity:switch-source'])('rejects an untrusted sender for %s', (channel) => {
     const { service, antigravity } = withAntigravity()
     register(service)
     expect(() => electronMocks.handlers.get(channel)!(trustedEvent('https://untrusted.example/'), 'cli')).toThrow('已拒绝')
@@ -11154,6 +11469,36 @@ describe('Antigravity channels', () => {
     expect(antigravity.install).not.toHaveBeenCalled()
     expect(antigravity.openDesktop).not.toHaveBeenCalled()
     expect(antigravity.openCli).not.toHaveBeenCalled()
+    expect(antigravity.switchSource).not.toHaveBeenCalled()
+  })
+
+  it('accepts only the two account sources for the switch', () => {
+    expect(parseAntigravitySourceTarget('account')).toBe('account')
+    expect(parseAntigravitySourceTarget('official')).toBe('official')
+    for (const input of [undefined, null, {}, ['official'], 'OFFICIAL', 'manual', 'desktop', 'official --force']) {
+      expect(() => parseAntigravitySourceTarget(input)).toThrow('未知的账号来源')
+    }
+  })
+
+  it('switches back to the official account without a signed-in account, and never signs a key for it', async () => {
+    const { service, antigravity } = withAntigravity()
+    const accountService = accountServiceStub()
+    register(service, undefined, undefined, accountService)
+    await expect(electronMocks.handlers.get('antigravity:switch-source')!(trustedEvent(), 'official')).resolves.toMatchObject({ status: { official: true } })
+    expect(antigravity.switchSource).toHaveBeenCalledWith('official', expect.any(Function))
+    expect(accountService.provisionCliKey).not.toHaveBeenCalled()
+  })
+
+  it('asks for sign-in before switching to the current account, and refuses an unknown source before the service hears of it', async () => {
+    const { service, antigravity } = withAntigravity()
+    const accountService = accountServiceStub()
+    register(service, undefined, undefined, accountService)
+    await expect(async () => electronMocks.handlers.get('antigravity:switch-source')!(trustedEvent(), 'account')).rejects.toThrow('请先登录账号，再改用当前账号')
+    await expect(async () => electronMocks.handlers.get('antigravity:switch-source')!(trustedEvent(), 'manual')).rejects.toThrow('未知的账号来源')
+    expect(antigravity.switchSource).not.toHaveBeenCalled()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 7 } } as never)
+    await electronMocks.handlers.get('antigravity:switch-source')!(trustedEvent(), 'account')
+    expect(antigravity.switchSource).toHaveBeenCalledWith('account', expect.any(Function))
   })
 
   it('says so when the service has no Antigravity cluster', async () => {

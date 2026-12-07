@@ -14,6 +14,9 @@
 // 只给建议，不动线上：放开、停住都要产品所有者在 service-status 那里批一次。
 //
 // 仓库公开，运行页谁都能看，所以和版本统计一样只写每 100 台·天几次和「样本够不够」，不写台数。
+//
+// 两个站（0.2.27 起，yoyo 2026-12-03 选「两包」）：星芒站、历史站各有一份状态文件，放量各放各的，工作流按站
+// 各体检一次（--site）。每天打卡不分两套包（electron/usage-stats.ts 的地址两套一样），比的数是合在一起的。
 const fs = require('node:fs')
 const { UPDATE_MANIFESTS, compareReleaseVersions } = require('./update-release-utils.cjs')
 const { StatusInputError, parseCurrentStatus, parsePublishedDates } = require('./service-status.cjs')
@@ -62,6 +65,15 @@ const PLATFORM_IDS = SCOPES.map(([id]) => id).filter((id) => id !== 'all')
 const PLAIN_VERSION = /^\d{1,5}\.\d{1,5}\.\d{1,5}$/
 
 class RolloutHealthError extends Error {}
+
+// 跟 service-status.cjs、publish-guard.cjs 里的叫法一样。
+const SITE_LABELS = { xm: '星芒站', api: '历史站' }
+
+function siteLabelOf(site) {
+  if (site === undefined || site === null) return null
+  if (!Object.hasOwn(SITE_LABELS, site)) throw new RolloutHealthError(`不认识的站：${site}（只认 xm 或 api）`)
+  return SITE_LABELS[site]
+}
 
 function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -310,16 +322,24 @@ function renderTable(table) {
   return lines
 }
 
-/** 写到运行摘要页的一节。第一行是一句话结论，早上的日汇总和巡检照抄它。 */
-function renderRolloutHealth(result, checkedAt) {
+/**
+ * 写到运行摘要页的一节。第一行是一句话结论，早上的日汇总和巡检照抄它。
+ * 给了站（xm / api）时第一行写明是哪套包，下一步提醒 service-status 选对「改哪套包」。
+ */
+function renderRolloutHealth(result, checkedAt, site = null) {
+  const label = siteLabelOf(site)
+  const where = label ? `${label}那套包，` : ''
   const time = new Date(checkedAt.getTime() + 8 * HOUR_MS).toISOString().slice(5, 16).replace('T', ' ')
-  if (result.verdict === 'none') return `**放量体检（北京时间 ${time}）：${result.headline}**\n`
+  if (result.verdict === 'none') return `**放量体检（${where}北京时间 ${time}）：${result.headline}**\n`
+  const choose = label && (result.verdict === 'open' || result.verdict === 'stop')
+    ? ` 跑 service-status 时「改哪套包」选只改${label}那套；两个站这次结论一样就选两套都改。`
+    : ''
   const lines = [
-    `**放量体检（北京时间 ${time}）：${VERDICT_TITLES[result.verdict]}。** ${result.headline}`,
+    `**放量体检（${where}北京时间 ${time}）：${VERDICT_TITLES[result.verdict]}。** ${result.headline}`,
     '',
-    `现在线上：${result.rollout.version} ${result.rollout.percent === 0 ? '先不自动推，只给自己点「检查更新」的人' : `先推给 ${result.rollout.percent}% 的电脑`}${result.rollout.platforms ? `（只管 ${result.rollout.platforms.join('、')}）` : ''}。`,
+    `现在${label ? `${label}` : ''}线上：${result.rollout.version} ${result.rollout.percent === 0 ? '先不自动推，只给自己点「检查更新」的人' : `先推给 ${result.rollout.percent}% 的电脑`}${result.rollout.platforms ? `（只管 ${result.rollout.platforms.join('、')}）` : ''}。`,
     '',
-    `**下一步**：${NEXT_STEPS[result.verdict](result.rollout.version, result)}`,
+    `**下一步**：${NEXT_STEPS[result.verdict](result.rollout.version, result)}${choose}`,
     '',
   ]
   if (result.table.length) lines.push('### 新版和还在旧版的电脑比', '', ...renderTable(result.table), '')
@@ -335,6 +355,9 @@ function renderRolloutHealth(result, checkedAt) {
     `- 该推到的平台（放量管着的；不限平台时是有电脑还停在旧版、线上清单已经是新版的）新版一条打卡都没有，满 ${LONG_OBSERVATION_HOURS} 小时以前再等等，之后说看不出，不建议放开。`,
     '- Sentry 上新冒出来的报错没算进来：发版用的 Sentry 令牌只能传对照表、读不了报错（商业级差距报告 G06）。放量期间去 Sentry 按这一版的 release 筛一眼；同一个报错一小时超过 10 次 Sentry 会直接发邮件。',
   )
+  if (label) {
+    lines.push('- 每天打卡不分两套包（两套包打卡用的是同一个地址），上面的数是星芒站、历史站两套包的电脑合在一起算的。两套是同一份代码，只差默认账号和更新目录；两个站放量的版本或比例不一样时，这份结论只能粗看。')
+  }
   for (const note of result.notes) lines.push(`- ${note}`)
   return `${lines.join('\n')}\n`
 }
@@ -379,21 +402,22 @@ function rolloutVersion(file) {
   return readActiveRollout(readStatus(file))?.version ?? ''
 }
 
-async function runRolloutHealth({ status, publishedDates, manifestVersions = new Map(), releasedAt, now = new Date(), collectUsage }) {
+async function runRolloutHealth({ status, publishedDates, manifestVersions = new Map(), releasedAt, now = new Date(), collectUsage, site = null }) {
+  const label = siteLabelOf(site)
   const plan = planRolloutHealth({ status, publishedDates, releasedAt, now })
-  if (plan.done) return { verdict: plan.done.verdict, report: renderRolloutHealth(plan.done, now) }
+  if (plan.done) return { verdict: plan.done.verdict, report: renderRolloutHealth(plan.done, now, site) }
   const publishedPlatforms = publishedPlatformsOf(manifestVersions, plan.rollout.version)
   // 刚发出去一个小时以内，Cloudflare 里还没有新版的打卡，也省一次查询。
   if (now.getTime() - plan.releasedAt < HOUR_MS) {
     const result = assessRolloutHealth({ rollout: plan.rollout, releasedAt: plan.releasedAt, approximate: plan.approximate, records: [], now, publishedPlatforms })
-    return { verdict: result.verdict, report: renderRolloutHealth(result, now) }
+    return { verdict: result.verdict, report: renderRolloutHealth(result, now, site) }
   }
   const { usage } = await collectUsage(plan.from, now)
   if (!usage) {
-    return { verdict: 'unknown', report: `**放量体检：看不出。** 这个套餐的 Cloudflare 统计不能按请求路径分，每天打卡没法数。照老办法看客服群和反馈报告再定 ${plan.rollout.version} 放不放开。\n` }
+    return { verdict: 'unknown', report: `**放量体检${label ? `（${label}那套包）` : ''}：看不出。** 这个套餐的 Cloudflare 统计不能按请求路径分，每天打卡没法数。照老办法看客服群和反馈报告再定 ${plan.rollout.version} 放不放开。\n` }
   }
   const result = assessRolloutHealth({ rollout: plan.rollout, releasedAt: plan.releasedAt, approximate: plan.approximate, records: usage.records, now, publishedPlatforms })
-  let report = renderRolloutHealth(result, now)
+  let report = renderRolloutHealth(result, now, site)
   if (usage.sampleInterval > 1) report += `- 这段时间 Cloudflare 是抽样记的（最多每 ${Math.round(usage.sampleInterval)} 次记 1 次），每条按抽样倍数折算，数字有误差。\n`
   return { verdict: result.verdict, report }
 }
@@ -405,8 +429,9 @@ async function main(argv) {
     console.log(rolloutVersion(options.status))
     return
   }
-  if (command !== 'check') throw new RolloutHealthError('用法：rollout-health.cjs rollout-version --status <file> | check --status <file> --published-dates <…> [--manifest-versions <…>] [--released-at <ISO 时间>]')
+  if (command !== 'check') throw new RolloutHealthError('用法：rollout-health.cjs rollout-version --status <file> | check --status <file> --published-dates <…> [--manifest-versions <…>] [--released-at <ISO 时间>] [--site xm|api]')
   const { verdict, report } = await runRolloutHealth({
+    site: options.site ?? null,
     status: readStatus(options.status),
     publishedDates: parsePublishedDates(options['published-dates']),
     manifestVersions: parseManifestVersions(options['manifest-versions']),

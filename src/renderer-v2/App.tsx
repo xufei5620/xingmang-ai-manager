@@ -3,7 +3,7 @@ import { BookOpen, Download, ListChecks, MessageSquare, RotateCcw, Zap } from 'l
 import { flushSync } from 'react-dom'
 import type { AccountSessionState, AccountSourceSwitchResult, AccountSourceTarget, ExternalToolId, LegalDocumentKind, XingmangApi } from '../../electron/ipc-contract'
 import { resolveRelaySite } from '../../electron/relay-sites'
-import { appReleaseDownloadUrl } from '../../electron/app-download-page'
+import { appReleaseDownloadUrlFor } from '../../electron/app-download-page'
 import type { RemoteFeatureId } from '../../electron/remote-features'
 import { Shell as AppFrame } from './features/shell/Shell'
 import { createChatTransfer } from './features/chat/transfer'
@@ -11,7 +11,7 @@ import { answerHistoryFlushRequests } from './features/chat/storage'
 import { OnlineStatusContext } from './features/shell/useOnlineStatus'
 import { buildEnvironmentStatus, environmentJobsFinished, markDiagnosticsStale, useDiagnosticsCounts } from './features/app/environment-status'
 import { createAppApi } from './features/app/api'
-import { AuthFlow, LegalDocument, Splash, StartGuide, Welcome, createAuthApi, guideFolderFields, guideOfficialLoginRequired, isGuideToolRoute, type AuthMode, type GuideLanding, type GuideRoute, type GuideToolState, type LoginTarget, useGuideLaunch } from './features/auth'
+import { AuthFlow, LegalDocument, Splash, StartGuide, Welcome, createAuthApi, packageAccountCopy, guideFolderFields, guideOfficialLoginRequired, isGuideToolRoute, type AuthMode, type GuideLanding, type GuideRoute, type GuideToolState, type LoginTarget, useGuideLaunch } from './features/auth'
 import { AuthConnectionRoutes } from './features/app/AuthConnectionRoutes'
 import { CommandConfirmationDialog } from './features/tools/CommandConfirmationDialog'
 import { ConfigDialog } from './features/tools/ConfigDialog'
@@ -69,7 +69,7 @@ import { readLocalPreference, writeLocalPreference } from './features/app/prefer
 import { currentWindowOs, windowOsFor } from './features/app/window-os'
 import { rememberTourPending, rememberTourSeen, tourReplayPending } from './features/shell/tour-state'
 import { SupportIdentity, buildSupportBundle, type SupportFailure } from './features/app/SupportIdentity'
-import { accountOrigin, accountScope, accountSiteId, accountSupports, sessionRestoreRetrying, sessionRestoring, sessionScope, signedInSiteId, siteIdForOrigin, visibleAccountTab } from './account-context'
+import { accountOrigin, accountScope, accountSiteId, accountSupports, featureSiteId, sessionRestoreRetrying, sessionRestoring, sessionScope, siteIdForOrigin, visibleAccountTab } from './account-context'
 import { accountReadErrorAction } from './features/app/account-read-error'
 import { AccountBalanceContext, AccountBalanceSelect, useAccountBalanceSelector, useAccountBalanceStore, useUsableSubscription } from './features/app/balance-context'
 import { AccountMoneyProvider, AccountMoneyView } from './features/app/account-money'
@@ -118,6 +118,8 @@ const pageLoading = <PageLoading />
  */
 function guideSource(source: ToolSource): GuideToolState['source'] {
   if (source === 'missing') return 'none'
+  // DeepSeek 开放平台在引导里就是「自己的密钥」：不扣当前账号余额，引导不另起一套说法。
+  if (source === 'deepseek') return 'manual'
   return source === 'changed' ? 'unknown' : source
 }
 
@@ -169,14 +171,19 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   const featuresOff: readonly RemoteFeatureId[] = update?.featuresOff ?? []
   const [workspaceEntered, setWorkspaceEntered] = useState(false)
   const [tourOpen, setTourOpen] = useState(false)
+  // 引导最后一步点了「打开」：工具窗口这时在最前面，导览这一刻不弹，只记成待看。客户切回星芒
+  //（窗口离开过再拿回焦点）或下次打开软件时，回到首页再接着弹（yoyo 2026-12-03「导览延后」）。
+  const [tourDeferred, setTourDeferred] = useState(false)
   const [auth, setAuth] = useState<AuthMode | null>(null)
   // 登录框要预先对准的保存账号（#480）；只有「重新登录该账号」给，关框就清。
   const [authTarget, setAuthTarget] = useState<LoginTarget | null>(null)
   const [legal, setLegal] = useState<LegalDocumentKind | null>(null)
   const [configTool, setConfigTool] = useState<ToolId | null>(null)
   const [codexModelFilter, setCodexModelFilter] = useState<'all' | 'non-gpt'>('all')
+  // 首页来源菜单点「DeepSeek 开放平台」进来的，配置框先选好那张卡。
+  const [configSource, setConfigSource] = useState<'deepseek' | null>(null)
   const [externalClient, setExternalClient] = useState<ExternalToolId | null>(null)
-  const openToolConfig = (tool: ToolId) => { setCodexModelFilter('all'); setConfigTool(tool) }
+  const openToolConfig = (tool: ToolId, source?: 'deepseek') => { setCodexModelFilter('all'); setConfigSource(source ?? null); setConfigTool(tool) }
   const [help, setHelp] = useState(false)
   const [accelerationHelp, setAccelerationHelp] = useState(false)
   const [switcher, setSwitcher] = useState(false)
@@ -194,7 +201,6 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   // 首页一键切换账号来源之后 Codex 桌面端还开着：问一次要不要替用户重开，记下切到了哪边。
   const [switchRestartOffer, setSwitchRestartOffer] = useState<AccountSourceTarget | null>(null)
   const [ccSwitchReminder, setCcSwitchReminder] = useState(false)
-  const chineseDecline = useRef<HTMLButtonElement>(null)
   // 首页提示区交出来的那一格和剩下的位置：公告、活动画进去，跟首页自己的提示一起最多两条。
   const [homeNoticeSlot, setHomeNoticeSlot] = useState<HTMLElement | null>(null)
   const [homeNoticeRoom, setHomeNoticeRoom] = useState(2)
@@ -213,6 +219,10 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   // 恢复结束再补读一次配置（见 useAccountSessionSync）。
   const restoring = sessionRestoring(session)
   const restoreRetrying = sessionRestoreRetrying(session)
+  // 两套包各认一种账号（yoyo 2026-12-04）：认哪种、能不能注册。本机存着另一种账号时主进程不恢复它，这里照平常显示欢迎页。
+  const packageAccounts = packageAccountCopy(platform?.packageSite)
+  // 生成视频只有星芒账号有。没登录时按这套包认的账号算：历史站那套的引导里不给「生成图片和视频」，免得登上历史账号又说不支持。
+  const videoAvailable = featureSiteId(session, packageAccounts.accountSite) !== 'solov-api'
   const toolboxEnabled = boot === 'ready' && (session.authenticated || restoring || guide || workspaceEntered)
   const toolbox = useToolbox(native, toolboxEnabled, scope)
   const accelerationApi = useMemo(() => createAccelerationApi(native), [native])
@@ -261,7 +271,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   // 只装了 Codex 桌面端时，扩展几页照样替 Codex 管外接工具和技能（桌面端和 CLI 读同一份配置）。
   const codexDesktopInstalled = toolbox.snapshot?.system.desktopApps.codex.installed
   useRelayRouteSync({ native, app, boot, session, siteId, toolbox, setSettings, showRouteRestartHint, runAccountBootstrap, mounted })
-  const { chooseDisplayCompat, chooseCrashReporting, chooseUsageStats } = useStartupChecks({ native, app, boot, settings, setSettings, authenticated: session.authenticated, noteStartupCheck, perform, toast, mounted, restoredBoot })
+  const { chooseDisplayCompat, chooseCrashReporting, chooseUsageStats } = useStartupChecks({ native, app, boot, settings, setSettings, authenticated: session.authenticated, noteStartupCheck, perform, toast, mounted, restoredBoot, codexDesktopInstalled })
   // 平台能力回来之前沿用挂载前定下的系统，不能先按 Windows 写上去再改：欢迎页和
   // 启动页据此排顶栏，Mac 上那样第一帧就没给红黄绿按钮让位。
   const os = platform ? windowOsFor(platform.platform) : currentWindowOs()
@@ -288,13 +298,19 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     setTourOpen(true)
   }, [navigate, scope])
   const {
-    modelSwap, restartDialog, setRestartDialog, chineseDialog, setChineseDialog,
-    cancelPendingLaunchDialogs, prepareToolLaunch, launch, requestLaunch, requestLaunchWhenFree, requestLaunchInLastWorkspace, answerChineseRuntimePatch,
-  } = useToolLaunch({ native, app, toolsApi, toolbox, toast, perform, settings, setSettings, platform, os, scope, mounted, accountEpoch, accountBootstrapRef, switchToolAccount, openToolConfig, setSwitchRestartOffer,
-    chineseSuspended: featuresOff.includes('codex-desktop-chinese') })
+    modelSwap, restartDialog, setRestartDialog,
+    cancelPendingLaunchDialogs, prepareToolLaunch, launch, requestLaunch, requestLaunchWhenFree, requestLaunchInLastWorkspace,
+  } = useToolLaunch({ native, app, toolsApi, toolbox, toast, perform, settings, setSettings, platform, os, scope, mounted, accountEpoch, accountBootstrapRef, switchToolAccount, openToolConfig, setSwitchRestartOffer })
   const closeAccountDialogs = useCallback(() => { setConfigTool(null); setExternalClient(null) }, [])
   const leaveWorkspace = useCallback(() => { setGuide(false); setPage('home'); setWorkspaceEntered(false) }, [setPage])
-  const finishGuide = (id: GuideRoute, landing: GuideLanding) => { if (!writeLocalPreference(`xingmang-v2-guide:${scope}`, id)) toast.show('工具已就绪，但引导偏好保存失败。', 'warn'); setWorkspaceEntered(true); rememberTourPending(scope); setTourOpen(true); navigate(landing) }
+  const finishGuide = (id: GuideRoute, landing: GuideLanding, options?: { launched?: boolean }) => {
+    if (!writeLocalPreference(`xingmang-v2-guide:${scope}`, id)) toast.show('工具已就绪，但引导偏好保存失败。', 'warn')
+    setWorkspaceEntered(true)
+    rememberTourPending(scope)
+    if (options?.launched) setTourDeferred(true)
+    else setTourOpen(true)
+    navigate(landing)
+  }
   // 等会话换成登好的那个账号再走完：登录回调里那一刻的 navigate 还当没登录，会再弹一次登录框。
   useEffect(() => {
     if (!guideCreateAfterLogin.current || !session.authenticated) return
@@ -314,7 +330,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     accountKeysReady: accountBootstrap?.scope === scope && accountBootstrap.result !== undefined,
     runAccountBootstrap, refreshRecent, navigate, setAuth, setConfirmation, setOperationError, setExternalClient,
   })
-  const { installAntigravity, openAntigravity } = useAntigravityActions({ toolsApi, toolbox, toast, session, mounted, accountEpoch, setAuth })
+  const { installAntigravity, openAntigravity, switchAntigravitySource } = useAntigravityActions({ toolsApi, toolbox, toast, session, mounted, accountEpoch, setAuth })
   // Mac 上桌面端的「可更新到 v…」（yoyo 2026-10-27「桌面端更新改」）：星芒关掉的那一份更新完走首页同一个「打开」。
   const { desktopUpdateTargets, desktopUpdateFailures, requestDesktopUpdate, showDesktopUpdateFailure } = useDesktopAppUpdate({
     toolsApi, toolbox, toast, offline, mounted, accountEpoch, setConfirmation, setOperationError,
@@ -331,7 +347,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   }
   const { openCodexDesktopStore, runOperationAction, runGuideFailureAction } = useFailureActions({
     app, toolsApi, toast, perform, navigate, operationError, setOperationError, rewriteAccountKeys, install, snapshot: toolbox.snapshot,
-    setConfirmation, setNodeReplace, setAuth, setHelp, repairBrokenConfig, requestComputerRestart,
+    setConfirmation, setNodeReplace, setAuth, setHelp, repairBrokenConfig, requestComputerRestart, packageSite: platform?.packageSite,
   })
   // 确认过的事没做成时，错误框里的「重试」直接再做一遍，不再问一次。卸载时工具还开着，
   // 错误框说「先关掉……再重试」，以前框里却没有「重试」可点。确认框一直开在错误框后面，
@@ -380,11 +396,14 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   // 顶部搜索的「工具」组，按首页卡片的顺序；还没检测完时不列。
   const presentedTools = toolbox.snapshot ? presentTools(toolbox.snapshot) : []
   const shownClients = visibleExternalClients(os, toolbox.externalClients)
+  const antigravityTools = toolbox.snapshot ? presentAntigravity(toolbox.antigravity) : []
   const commandTools = toolbox.snapshot ? homeToolOrder.flatMap((id) => {
     const cli = presentedTools.find((tool) => tool.id === id)
     if (cli) return [{ id, name: tools.find((tool) => tool.id === id)?.name ?? cli.name, installed: cli.status.installed }]
     const client = shownClients.find((tool) => tool.tool === id)
-    return client ? [{ id, name: clientConnections.find((tool) => tool.id === id)?.name ?? id, installed: client.installed }] : []
+    if (client) return [{ id, name: clientConnections.find((tool) => tool.id === id)?.name ?? id, installed: client.installed }]
+    const antigravityCard = antigravityTools.find((card) => card.id === id)
+    return antigravityCard ? [{ id, name: antigravityCard.name, installed: antigravityCard.installed, configurable: false }] : []
   }) : undefined
   // 密钥管理「配置到工具」下拉：哪些命令行工具装了、哪些现在用官方账号登录。
   const accountKeyTools = useMemo(() => {
@@ -407,12 +426,25 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       { id: 'health', label: '运行检查', icon: Zap, run: startCheck },
       { id: 'log', label: '运行日志', icon: ListChecks, run: () => navigate('feedback', 'log') },
     ] : []),
-    { id: 'download', label: '打开下载页', icon: Download, run: () => void perform('打开下载页', () => app.openExternal(appReleaseDownloadUrl)) },
+    { id: 'download', label: '打开下载页', icon: Download, run: () => void perform('打开下载页', () => app.openExternal(appReleaseDownloadUrlFor(platform?.packageSite))) },
     { id: 'relaunch', label: '重开软件', icon: RotateCcw, run: () => void perform('重开软件', async () => { await app.relaunch() }) },
   ]
   useEffect(() => {
-    if (workspaceVisible && page === 'home' && tourReplayPending(scope)) setTourOpen(true)
-  }, [workspaceVisible, page, scope])
+    if (!tourDeferred) return
+    // 打开工具时窗口可能已经让出焦点：那样下一次拿回焦点就算回来了。
+    let left = !document.hasFocus()
+    const onBlur = () => { left = true }
+    const onFocus = () => { if (left) setTourDeferred(false) }
+    window.addEventListener('blur', onBlur)
+    window.addEventListener('focus', onFocus)
+    return () => {
+      window.removeEventListener('blur', onBlur)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [tourDeferred])
+  useEffect(() => {
+    if (workspaceVisible && page === 'home' && !tourDeferred && tourReplayPending(scope)) setTourOpen(true)
+  }, [workspaceVisible, page, scope, tourDeferred])
   const { showUpdate, dismissUpdate, updateRetrying, retryUpdate, autoUpdateToggle, autoUpdateOn, updateDiskText, offerInstall, offerDownload, openInstallConfirm, installConfirmOpen, closeInstallConfirm, downloadUpdate, maintenance, launchInstall, maintenanceDismissed, dismissMaintenance } = useUpdateBubble({
     native, update, setUpdate, settings, page, settingsGroup, perform,
   })
@@ -454,7 +486,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   const notification = update && showUpdate && <Notice tone={update.error ? updateFailureTone(update) : updateDiskText ? 'warn' : 'accent'} title={update.error ? updateFailureLabel(update.failedStep).title : updateBubbleTitle(update)}
     body={update.error ? userFacingErrorMessage(update.error) : updateDiskText ?? autoUpdateBubbleBody(update.phase, autoUpdateOn, update.installMethod, update.installNeedsAdminPassword, update.idleInstall)} progress={update.progress?.percent} onDismiss={dismissUpdate}
     actions={<>{update.error && !updateNeedsManualReinstall(update) && <Button size="sm" variant="primary" testId="update-bubble-retry" loading={updateRetrying} onClick={retryUpdate}>{updateFailureLabel(update.failedStep).retry}</Button>}
-      {updateOffersDownloadPage(update) && <Button size="sm" variant={updateNeedsManualReinstall(update) ? 'primary' : 'secondary'} onClick={() => void perform('打开下载页', () => app.openExternal(appReleaseDownloadUrl))}>打开下载页</Button>}
+      {updateOffersDownloadPage(update) && <Button size="sm" variant={updateNeedsManualReinstall(update) ? 'primary' : 'secondary'} onClick={() => void perform('打开下载页', () => app.openExternal(appReleaseDownloadUrlFor(platform?.packageSite)))}>打开下载页</Button>}
       {offerInstall && <Button size="sm" variant="primary" testId="update-bubble-install" onClick={openInstallConfirm}>{updateInstallActionLabel(update.installMethod)}</Button>}
       {offerDownload && <Button size="sm" variant="primary" testId="update-bubble-download" loading={updateRetrying} onClick={downloadUpdate}>下载更新</Button>}
       {updateDiskText && <Button size="sm" onClick={() => navigate('tutorial', updatesTutorialTopic)}>怎么清理</Button>}<Button size="sm" onClick={() => navigate('updates')}>查看更新</Button>
@@ -488,14 +520,15 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       onOpenConfigDirectory={(id) => void perform('打开配置文件夹', () => toolsApi.openConfigDirectory(id))}
       antigravity={toolbox.antigravity} onInstallAntigravity={(target) => void perform(target === 'cli' ? '安装工具' : '安装客户端', () => installAntigravity(target))}
       onOpenAntigravity={(target, chooseFolder) => void perform(target === 'cli' ? '打开工具' : '打开客户端', () => openAntigravity(target, chooseFolder))}
+      onSwitchAntigravitySource={(card, target) => void perform(target === 'account' ? '改用当前账号' : '切回官方账号', () => switchAntigravitySource(card, target))}
       onInstallExternal={(id) => void perform('安装客户端', () => installExternal(id))} onCancelInstallExternal={(id) => void perform('取消安装', () => cancelInstall(id))} onLaunchExternal={(id) => void perform('打开客户端', () => launchExternal(id))}
       onSwitchExternalSource={(id, target) => void perform(target === 'account' ? '改用当前账号' : '切回官方账号', () => switchExternalSource(id, target))} onOpenExternalDownload={(url) => void perform('打开下载页', () => app.openExternal(url))}
-      onConfigureExternal={setExternalClient} onCodexModels={() => { setCodexModelFilter('non-gpt'); setConfigTool(platform?.codexDesktop.launch ? 'codexDesktop' : 'codex') }}
+      onConfigureExternal={setExternalClient} onCodexModels={() => { setCodexModelFilter('non-gpt'); setConfigSource(null); setConfigTool(platform?.codexDesktop.launch ? 'codexDesktop' : 'codex') }}
       onRuntime={(runtime) => void perform('准备环境', () => installRuntime(runtime))} onNavigate={navigate} onGuide={() => setGuide(true)} onBootstrapRetry={() => { if (session.account) void runAccountBootstrap(session.account.userId, 'login', true) }} onHelp={() => setHelp(true)} />}</AccountBalanceSelect>
       : null}
     {(Object.keys(visitedPages) as PageId[]).filter((id) => visitedPages[id] === scope || id === page).map((id) => <div key={id === 'settings' ? `settings:${settingsRequest}` : id === 'health' ? `health:${healthRequest}` : id} hidden={page !== id} inert={page !== id}>
       <Suspense fallback={pageLoading}>
-        <BusinessPage api={native} page={id} active={page === id} onLogout={logoutVoluntarily} logoutNote={logoutJobsNote(toolbox.jobs, jobToolName)} accountTab={accountTab.value} accountTabRequest={accountTab.sequence} onAccountTabChange={setShownAccountTab} accountRechargeAmount={accountTab.rechargeAmount} accountSession={session} accountKeyTools={accountKeyTools} tutorialTopic={tutorialTopic ?? undefined} paymentReturn={paymentReturn} navigate={navigate} openLogin={(target) => { setAuthTarget(target ?? null); setAuth('login') }} openHelp={() => setHelp(true)} openLegal={setLegal}
+        <BusinessPage api={native} page={id} active={page === id} onLogout={logoutVoluntarily} logoutNote={logoutJobsNote(toolbox.jobs, jobToolName)} accountTab={accountTab.value} accountTabRequest={accountTab.sequence} onAccountTabChange={setShownAccountTab} accountRechargeAmount={accountTab.rechargeAmount} accountSession={session} accountKeyTools={accountKeyTools} tutorialTopic={tutorialTopic ?? undefined} packageSite={platform?.packageSite} paymentReturn={paymentReturn} navigate={navigate} openLogin={(target) => { setAuthTarget(target ?? null); setAuth('login') }} openHelp={() => setHelp(true)} openLegal={setLegal}
           switchAccount={() => setSwitcher(true)} appSettings={settings ?? undefined}
           updateAvailable={Boolean(update && !update.error && (update.phase === 'available' || update.phase === 'downloading' || update.phase === 'downloaded'))}
           accelerating={acceleration.snapshot.state?.phase === 'active'}
@@ -532,11 +565,11 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     </div>)}
   </div>
   return <AccountBalanceContext.Provider value={balanceStore}><OnlineStatusContext.Provider value={onlineStatus}><AccountMoneyProvider store={balanceStore} toolsApi={toolsApi} session={session} scope={scope} subscription={subscription} subscriptionUnknown={subscriptionUnknown}>
-    {!session.authenticated && !restoring && !workspaceEntered ? <Welcome platform={os} onLogin={() => setAuth('login')} onRegister={() => setAuth('register')} onSteps={() => setGuide(true)} onHelp={() => setHelp(true)} onLegal={setLegal}
-        onHistoryLogin={() => { setAuthTarget({ siteId: 'solov-api', identifier: '' }); setAuth('login') }} theme={settings?.theme} onThemeToggle={toggleTheme}
+    {!session.authenticated && !restoring && !workspaceEntered ? <Welcome platform={os} onLogin={() => setAuth('login')} onRegister={packageAccounts.registration ? () => setAuth('register') : undefined} onSteps={() => setGuide(true)} onHelp={() => setHelp(true)} onLegal={setLegal}
+        theme={settings?.theme} onThemeToggle={toggleTheme}
         reducedMotion={settings?.reducedMotion} supportQrUrl={qr} onReducedMotionChange={(reducedMotion) => void perform('保存外观', async () => setSettings(await app.savePreferences({ version: 2, reducedMotion })))} />
         : <AccountMoneyView key={scope}>{(money) => <AppFrame activePage={page} account={{ signedIn: session.authenticated, supportsBilling: accountSupports(session, 'supportsBilling'), supportsAnnouncements: session.authenticated, identity: avatarIdentity, displayName: restoreRetrying ? '暂时无法连接，登录状态已保留' : restoring ? '正在恢复登录' : session.account?.username, email: restoreRetrying ? '将自动重试，无需重新登录' : restoring ? '网络较慢时需稍候' : undefined, restoring: restoreRetrying ? 'retrying' : restoring ? 'pending' : undefined, sourceTag: siteId === 'solov-api' ? accountSources[siteId].label : undefined, balance: money.balanceAmount === null ? undefined : dollars(money.balanceAmount), subscription: subscription ? `订阅：${subscriptionSummaryText(subscription, dollars)}` : undefined, balanceLoading: money.balanceState.loading, balanceUpdatedAt: money.balanceState.updatedAt, balanceError: money.balanceState.error,
-            plan: session.authenticated && !restoring && money.balanceAmount !== null ? subscription ? subscription.name ?? undefined : subscriptionUnknown ? undefined : '按量付费' : undefined, runway: money.runway }} platform={os}
+            plan: session.authenticated && !restoring && money.balanceAmount !== null ? subscription ? subscription.name ?? undefined : subscriptionUnknown ? undefined : '按量付费' : undefined, runway: money.runway }} platform={os} packageSite={platform?.packageSite}
           accountTab={page === 'account' ? shownAccountTab : undefined} theme={settings?.theme} announcementOpen={announcementOpen}
           update={update && !update.error ? update.phase === 'downloaded' ? 'ready' : update.phase === 'available' || update.phase === 'downloading' ? 'available' : undefined : undefined}
           updateEntry={updateSidebarEntry(update)}
@@ -550,8 +583,8 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
           networkRefreshing={networkLocation.snapshot.busy}
           banner={banner}
           notification={notification}
-          adapter={{ navigate, searchTutorial, accountTabVisible: (tab) => !session.authenticated || visibleAccountTab(tab, session), pageVisible: (id) => id === 'video' ? signedInSiteId(session) !== 'solov-api' : id !== 'acceleration' || accelerationAvailable,
-            settingsItemVisible: (item: SettingsItem) => settingsItemAvailable(item, { mac: os === 'mac', autoUpdate: Boolean(update?.autoUpdateSupported), acceleration: accelerationAvailable }), refreshNetwork: () => { void networkLocation.refresh() }, openAccount: () => navigate('account'), switchAccount: () => setSwitcher(true), topUp: () => navigate('account', accountSupports(session, 'supportsBilling') ? 'recharge' : 'overview'), refreshBalance: () => { void balanceStore.refresh('manual') },
+          adapter={{ navigate, searchTutorial, accountTabVisible: (tab) => !session.authenticated || visibleAccountTab(tab, session), pageVisible: (id) => id === 'video' ? videoAvailable : id !== 'acceleration' || accelerationAvailable,
+            settingsItemVisible: (item: SettingsItem) => settingsItemAvailable(item, { mac: os === 'mac', autoUpdate: Boolean(update?.autoUpdateSupported), acceleration: accelerationAvailable, historyPackage: platform?.packageSite === 'api' }), refreshNetwork: () => { void networkLocation.refresh() }, openAccount: () => navigate('account'), switchAccount: () => setSwitcher(true), topUp: () => navigate('account', accountSupports(session, 'supportsBilling') ? 'recharge' : 'overview'), refreshBalance: () => { void balanceStore.refresh('manual') },
             ...(accelerationAvailable ? { redeemAccelerationCode: async (code: string) => {
               if (!session.authenticated) throw new Error('请先登录星芒账号，再领取加速时长。')
               const epoch = accountEpoch.capture()
@@ -561,12 +594,14 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
             tools: commandTools,
             openTool: (id: string) => {
               if (isToolId(id)) { void requestLaunchInLastWorkspace(id); return }
+              if (id === 'antigravity' || id === 'antigravityCli') { void perform(id === 'antigravityCli' ? '打开工具' : '打开客户端', () => openAntigravity(id === 'antigravityCli' ? 'cli' : 'desktop')); return }
               const client = clientConnections.find((tool) => tool.id === id)
               if (client) void perform('打开客户端', () => launchExternal(client.id))
             },
             installTool: (id: string) => {
               navigate('home')
               if (isToolId(id)) { installFromHome(id); return }
+              if (id === 'antigravity' || id === 'antigravityCli') { void perform(id === 'antigravityCli' ? '安装工具' : '安装客户端', () => installAntigravity(id === 'antigravityCli' ? 'cli' : 'desktop')); return }
               const client = clientConnections.find((tool) => tool.id === id)
               if (client) void perform('安装客户端', () => installExternal(client.id))
             },
@@ -601,11 +636,11 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
         const target = guideLaunchTarget(providerFor(id))
         return chooseFolder || id === 'codexDesktop' ? launch(id, 'open', undefined, 'choose') : launch(id, 'open', target.workspace, target.startsFresh ? 'firstOpen' : 'choose')
       }}
-      createAvailable={signedInSiteId(session) !== 'solov-api'} onCreateLogin={() => { guideCreateAfterLogin.current = true; setAuth('login') }}
-      onComplete={finishGuide} onBack={() => setGuide(false)} onHelp={() => setHelp(true)} onRegister={() => setAuth('register')} />}
-    {auth && <AuthFlow api={authApi} initialMode={auth} initialInviteCode={inviteCode} initialSiteId={authTarget?.siteId} initialIdentifier={authTarget?.identifier} sessionOnly={session.sessionOnly === true} onClose={() => { guideCreateAfterLogin.current = false; setAuth(null); setAuthTarget(null) }} onHelp={() => setHelp(true)}
+      createAvailable={videoAvailable} onCreateLogin={() => { guideCreateAfterLogin.current = true; setAuth('login') }}
+      onComplete={finishGuide} onBack={() => setGuide(false)} onHelp={() => setHelp(true)} onRegister={packageAccounts.registration ? () => setAuth('register') : undefined} />}
+    {auth && <AuthFlow api={authApi} initialMode={auth} initialInviteCode={inviteCode} packageSite={platform?.packageSite} initialIdentifier={authTarget?.siteId === packageAccounts.accountSite ? authTarget.identifier : undefined} sessionOnly={session.sessionOnly === true} onClose={() => { guideCreateAfterLogin.current = false; setAuth(null); setAuthTarget(null) }} onHelp={() => setHelp(true)}
       onRelaunch={() => void perform('重开软件', async () => { await app.relaunch() })}
-      connectionSettings={settings ? (onBusyChange) => <AuthConnectionRoutes api={app} settings={settings} onSettingsChanged={setSettings} onBusyChange={onBusyChange} /> : undefined}
+      connectionSettings={settings ? (onBusyChange) => <AuthConnectionRoutes api={app} siteId={packageAccounts.accountSite} settings={settings} onSettingsChanged={setSettings} onBusyChange={onBusyChange} /> : undefined}
       notice={maintenance ? <MaintenanceNotice maintenance={maintenance} testId="auth-maintenance-notice" /> : undefined} onAuthenticated={(result, options) => {
       const authenticatedScope = accountScope(result)
       suppressRestore(authenticatedScope)
@@ -621,7 +656,8 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       liveConfig={toolbox.failures.some((failure) => failure.partition === 'config') ? null : toolbox.snapshot?.config ?? null}
       ready={externalClientReady(toolbox.externalClients, externalClient)} version={toolbox.externalClients.find((client) => client.tool === externalClient)?.version ?? null}
       codeSeeded={platform?.platform === 'windows' || platform?.platform === 'macos'} onClose={() => setExternalClient(null)} onSaved={finishExternalConfigSave} />}
-    {configTool && toolbox.snapshot && <ConfigDialog key={`${scope}:${configTool}:${codexModelFilter}`} api={toolsApi} tool={configTool} config={toolbox.snapshot.config} signedIn={session.authenticated} initialModelFilter={codexModelFilter}
+    {configTool && toolbox.snapshot && <ConfigDialog key={`${scope}:${configTool}:${codexModelFilter}:${configSource ?? ''}`} api={toolsApi} tool={configTool} config={toolbox.snapshot.config} signedIn={session.authenticated} initialModelFilter={codexModelFilter}
+      initialSource={configSource ?? undefined}
       strictKeyFormat={siteId === 'solov'} onOfficialQuota={() => setOfficialQuotaOpen(true)} onBackups={() => navigate('backups')}
       onClose={() => setConfigTool(null)} onRepair={(id) => repairBrokenConfig(id)} onRefresh={() => toolbox.refresh(true)} onSaved={finishConfigSave} onKeyWritten={confirmToolKeyWritten} onLogin={() => setAuth('login')} onKeys={() => { setConfigTool(null); navigate('account', 'keys') }} onHelp={() => setHelp(true)}
       accountName={session.account?.username ?? null}
@@ -651,7 +687,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     </Dialog>}
     <RequiredUpdateGate update={update} windows={os === 'win'} linux={os === 'linux'} mac={os === 'mac'} actions={{
       check: () => native.checkForUpdates(), download: (options) => native.downloadUpdate(options), install: () => native.installUpdate({ askIfInstalling: true }),
-      openDownloadPage: () => void perform('打开下载页', () => app.openExternal(appReleaseDownloadUrl)), contactSupport: () => setHelp(true),
+      openDownloadPage: () => void perform('打开下载页', () => app.openExternal(appReleaseDownloadUrlFor(platform?.packageSite))), contactSupport: () => setHelp(true),
     }} />
     {/* 引导、导览开着时，登录后说一次的告知卡先等着（主路卡点 F11）。导览只在首页放，开在别的页上客户看不见它，
         那时不用等，否则一直待在聊天页的客户就一直看不到告知。 */}
@@ -712,15 +748,6 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       <Button onClick={() => void perform('重开 Codex', async () => { await launch('codexDesktop', 'restart'); setRestartDialog(false) })}>重开 Codex</Button>
       <Button variant="primary" onClick={() => void perform('打开 Codex', async () => { await launch('codexDesktop'); setRestartDialog(false) })}>打开窗口</Button>
     </>}><p>可直接切换到已打开的窗口。如刚修改过配置，请点击「重开 Codex」使其生效。</p></Dialog>}
-    {/* 显示中文要在本机开一个调试端口（早先审查标过的安全点），所以仍然问一次、不替用户默认开。
-        两个按钮同等样式，键盘焦点落在「先不用」：随手一按回车不会开端口，想要中文的人点一下就行。
-        Codex 的中文开关每次启动时才拿，只有星芒打开的那一下连了加速、开了通道，开机后直接点 Codex 自己的图标还是英文，
-        所以第一段末尾先说清，免得客户以为汉化掉了。 */}
-    {chineseDialog && <Dialog open title="是否将 Codex 界面显示为中文？" onClose={() => setChineseDialog(false)} busy={Boolean(toolbox.jobs['launch:codexDesktop'])} initialFocus={chineseDecline} footer={<>
-      <Button ref={chineseDecline} testId="codex-chinese-decline" onClick={() => void perform('打开 Codex', () => answerChineseRuntimePatch('disabled'))}>暂不使用</Button>
-      <Button testId="codex-chinese-enable" onClick={() => void perform('启用中文界面', () => answerChineseRuntimePatch('enabled'))}>显示中文</Button>
-    </>}><p>选择「显示中文」后，星芒每次打开 Codex 时将同时开启一个本机通道用于界面汉化，Codex 关闭时通道随之关闭。通道开启期间，本机其他程序和用户也可连接并控制 Codex；多人共用电脑时，建议选择「暂不使用」。中文界面仅在从星芒打开时生效，直接点击 Codex 图标打开仍为英文。</p>
-      <p>不开启不影响使用，Codex 界面将保持英文。此提示仅显示一次，之后可随时在 Codex 桌面端配置中开启或关闭。</p></Dialog>}
     {/* 默认模型换不换由用户点，不替付费客户自动换（第十二批候选 5、第十五批 6）；关掉对话框 = 这次先不打开。 */}
     {modelSwap && <Dialog open title={modelSwapTitle(modelSwap.offer)} onClose={() => modelSwap.answer('cancel')} footer={<>
       <Button testId="model-swap-keep" onClick={() => modelSwap.answer('keep')}>{modelSwapKeepLabel(modelSwap.offer)}</Button>

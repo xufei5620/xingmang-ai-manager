@@ -538,14 +538,15 @@ async function addNode(canvas, label) {
   await canvas.getByRole('button', { name: '收起创作库' }).click()
 }
 
+// 只在刚加的那个便签里找备注框，不数全部备注框。画布缩到一定程度（DPR 1 时约 73%，canvas-v2/src/nodes/node-lod.ts）
+// 没选中的节点收成摘要，备注框连同无障碍树一起藏起来；回到完整显示要再放大约一成。Windows CI 的窗口里模板铺满后正好落在
+// 这个门槛附近，平移到新便签的动画中途会把缩放短暂拉低，抽到哪一帧跨过门槛，前面的便签就一起收起、数出来少一个
+// （#2118、#2284 两次红在第二个便签）。刚加的便签是选中的，选中的节点总是完整显示。
 async function writeNote(canvas, text) {
-  const notes = canvas.getByRole('textbox', { name: '备注内容' })
-  const before = await notes.count()
   await addNode(canvas, '便签')
-  await expect(notes).toHaveCount(before + 1, { timeout: fixtureReadyTimeoutMs })
-  const empty = await notes.evaluateAll((elements) => elements.findIndex((element) => element.value === ''))
-  assert.ok(empty >= 0, 'the note just added must be empty')
-  await notes.nth(empty).fill(text)
+  const note = canvas.locator('.react-flow__node-note.selected').getByRole('textbox', { name: '备注内容' })
+  await expect(note, 'the note just added must be empty').toHaveValue('', { timeout: fixtureReadyTimeoutMs })
+  await note.fill(text)
   await clearSelection(canvas)
 }
 

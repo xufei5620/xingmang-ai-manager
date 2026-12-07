@@ -14,6 +14,7 @@
 // accountBackend/accountBaseUrl below name which one: 'new-api' is
 // new-api-client.ts, 'sub2api' is sub2api-relay-backend.ts.
 import { providerBaseUrls, type ProviderId } from './catalog'
+import type { PackageSite } from './package-site'
 
 export type RelayEndpointId = 'primary' | 'direct'
 
@@ -176,10 +177,15 @@ export const privacyPolicyUrl = 'https://xm.solov.cc/privacy-policy'
 export const supportServiceUrl = 'https://work.weixin.qq.com/kfid/kfc3ac7eece5344c034'
 export const sub2ApiSupportServiceUrl = 'https://work.weixin.qq.com/kfid/kfcffe6f62fdaa0ccf4'
 
-export function resolveSupportServiceUrl(session?: { authenticated: boolean; siteId?: string; realmId?: string } | null): string {
-  return session?.authenticated && (session.siteId === 'solov-api' || session.realmId === 'api-account')
-    ? sub2ApiSupportServiceUrl
-    : supportServiceUrl
+/**
+ * 登录了按账号分；没登录按这一包是哪个站的（package-site.ts）：历史站那套没登录时找的是历史站的客服。
+ * packageSite 缺省 = 星芒站那套，没登录就是星芒的客服（旧行为）。
+ */
+export function resolveSupportServiceUrl(session?: { authenticated: boolean; siteId?: string; realmId?: string } | null, packageSite?: PackageSite): string {
+  if (session?.authenticated) {
+    return session.siteId === 'solov-api' || session.realmId === 'api-account' ? sub2ApiSupportServiceUrl : supportServiceUrl
+  }
+  return packageSite === 'api' ? sub2ApiSupportServiceUrl : supportServiceUrl
 }
 
 /**

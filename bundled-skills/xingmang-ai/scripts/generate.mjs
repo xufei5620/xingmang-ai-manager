@@ -3,7 +3,8 @@
 
 import { Buffer } from 'node:buffer'
 import diagnosticsChannel from 'node:diagnostics_channel'
-import { open, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -13,7 +14,9 @@ const DEFAULT_QUALITY = 'high'
 const DEFAULT_TIMEOUT_MS = 300_000
 const MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 const MAX_INPUT_IMAGES = 4
+// 上传的参考图单张最多 20MB。读进来准备缩小的原图放宽到 64MB：缩小和上传前的检查在 reference-images.mjs 里。
 const MAX_INPUT_IMAGE_BYTES = 20 * 1024 * 1024
+const MAX_SOURCE_IMAGE_BYTES = 64 * 1024 * 1024
 // 这条命令连不上网络时用这个退出码，和别的失败（1）分开：AI 只在看到它时申请联网后重跑一次。
 const NETWORK_EXIT_CODE = 3
 
@@ -42,6 +45,35 @@ const GPT_IMAGE_MAX_SIDE = 3840
 // 上限停在 2K：1K、2K 同价，4K 多收钱，要 4K 得写明 --size 4K。比 1K 还小的原图照旧按 1K 出。
 const EDIT_MIN_LONG_SIDE = 1024
 const EDIT_MAX_LONG_SIDE = 2048
+// 自己写宽x高时本机先查（gpt-image-2 系列）：宽高都是 16 的倍数，单边在 256 到 4096 之间，和管理工具里画图用的是同一条
+// （ai-chat-protocol.ts 的型号表）。上限是 2026-11-26 实测的，上游原话「最大支持 4096×4096」；以前只查 16 的倍数，
+// 3504x4960 要连同参考图传完才被拒，换型号又传一遍。换上游时要重测。1K、2K、4K 档位换出来的宽高不受影响。
+// 与画图工具 mcp-server.mjs 一致，测试钉住。
+const CUSTOM_SIZE_MIN_SIDE = 256
+const CUSTOM_SIZE_MAX_SIDE = 4096
+
+/**
+ * 离写的宽高最近、能用的那一个：超了上限的等比缩到长边 4096，再把两边凑成 16 的倍数。
+ */
+export function nearestUsableSize(width, height) {
+  const scale = Math.min(1, CUSTOM_SIZE_MAX_SIDE / Math.max(width, height, 1))
+  function fit(side) {
+    return Math.min(CUSTOM_SIZE_MAX_SIDE, Math.max(CUSTOM_SIZE_MIN_SIDE, Math.round(side * scale / 16) * 16))
+  }
+  return { width: fit(width), height: fit(height) }
+}
+
+/**
+ * 写的宽高 gpt-image-2 系列收不收：收返回空串，不收返回给 AI 和客户的那句话，里面带上能用的最近尺寸。
+ */
+export function customSizeProblem(width, height) {
+  function usable(side) {
+    return side >= CUSTOM_SIZE_MIN_SIDE && side <= CUSTOM_SIZE_MAX_SIDE && side % 16 === 0
+  }
+  if (usable(width) && usable(height)) return ''
+  const nearest = nearestUsableSize(width, height)
+  return `${width}x${height} 不可用：宽和高均须为 16 的倍数，且在 ${CUSTOM_SIZE_MIN_SIDE} 到 ${CUSTOM_SIZE_MAX_SIDE} 之间。可改用 ${nearest.width}x${nearest.height}。尚未开始生成，未产生扣费。`
+}
 const QUALITIES = ['low', 'medium', 'high', 'auto']
 const BACKGROUNDS = ['opaque', 'transparent', 'auto']
 
@@ -122,6 +154,56 @@ export function isModelUnavailable(status, code, message) {
   return status === 404 || MODEL_UNAVAILABLE_CODES.has(code) || MODEL_UNAVAILABLE_PATTERN.test(typeof message === 'string' ? message : '')
 }
 
+// 图片服务报错时给 AI 和客户的那句话（优化需求 D4）。以前把上游的话原样交出去，客户看到过整段写给 AI 的英文、
+// `No available compatible accounts` 这样的内部说法。型号用不了、内容审核不通过各有固定说法；中文原话保留（去掉
+// 末尾的请求编号）；没有中文的不交给 AI 转述，按是哪一类换成固定的一句。与画图工具一致，测试钉住。
+const MODERATION_PATTERN = /moderation|content[_ ]policy|content[_ ]filter|safety system|safety_violations|sensitive_words|审核|违规|敏感词|安全策略/i
+const HAS_CHINESE_PATTERN = /[\u4e00-\u9fff]/
+const REQUEST_ID_SUFFIX_PATTERN = /\s*[（(]\s*request id[:：][^)）]*[)）]\s*$/i
+const ALREADY_ADVISES_PATTERN = /修改|调整|更换|换一/
+const PROMPT_TOO_LONG_PATTERN = /prompt.{0,40}too long|too long.{0,40}prompt|maximum.{0,20}(?:length|characters)/i
+const TIMEOUT_MESSAGE = '已等待 5 分钟仍未完成。本次可能已扣费，请先在管理工具的用量记录中确认，再决定是否重新生成。'
+
+export function isModerationRefusal(code, message) {
+  return MODERATION_PATTERN.test(`${code} ${typeof message === 'string' ? message : ''}`)
+}
+
+export function describeUpstreamFailure(status, code, message, model, family) {
+  const said = redactUpstream(message).replace(REQUEST_ID_SUFFIX_PATTERN, '').trim()
+  const chinese = HAS_CHINESE_PATTERN.test(said)
+  if (isModelUnavailable(status, code, message)) {
+    return family === 'openai' ? `${model} 目前无法使用，请稍后再试。` : `${model} 目前无法使用，可以换回默认的 GPT 图片模型再试一次。`
+  }
+  if (isModerationRefusal(code, message)) {
+    if (!chinese) return '内容审核未通过，可修改描述后重试。'
+    // 原话已经说了怎么办的，不再补一句。
+    return ALREADY_ADVISES_PATTERN.test(said) ? said : `${said.replace(/[。.！!\s]+$/, '')}。可修改描述后重试。`
+  }
+  if (chinese) return said
+  if (PROMPT_TOO_LONG_PATTERN.test(said)) return '描述过长，请缩短后重试。'
+  if (status === 429) return '请求过于频繁，请稍后再试。'
+  if (status === 401 || status === 403) return '当前账号的密钥未被接受，请打开管理工具重新登录当前账号后重试。'
+  // 4xx 是这次请求本身没被接受，原样再发一次结果一样。
+  if (status >= 400 && status < 500) return '图片服务未接受本次请求，图片未生成。请调整描述或参数后重试。'
+  return '本次未能生成图片，可以再试一次。'
+}
+
+// 换过别的型号也都用不了时，说清原来要用的是哪个、换过哪些，不只报最后试的那一个。与画图工具一致，测试钉住。
+export function allModelsUnavailableMessage(requested, tried) {
+  const others = tried.filter((model) => model !== requested)
+  return `${requested} 目前无法使用，改用 ${others.join('、')} 后仍未成功。请稍后再试。`
+}
+
+// Nano Banana 没出图时：它自己说了话就照转（那是模型回给用户的话，不是报错）；只给了一个结束原因的，
+// 审核类的说审核没过，别的不把 SAFETY、OTHER 这样的代号交给客户。与画图工具一致，测试钉住。
+const GEMINI_BLOCKED_REASON_PATTERN = /SAFETY|PROHIBITED|BLOCKLIST|RECITATION|SPII/i
+
+export function geminiNoImageMessage(said, reason) {
+  if (said) return redactUpstream(`图片服务没有返回图片：${said}`)
+  if (GEMINI_BLOCKED_REASON_PATTERN.test(typeof reason === 'string' ? reason : '')) return '内容审核未通过，可修改描述后重试。'
+  return '图片服务没有返回图片，可以再试一次。'
+}
+
 // 请求一个字节都没发出去就失败了：这条命令连不上网络。AI 在命令沙箱里跑脚本时多半是这种情况，以前只打一句
 // 「fetch failed」，AI 看不出原因，接着换各种办法试上几分钟。
 class NetworkError extends GenerateError {
@@ -180,6 +262,17 @@ function configuredModel(value) {
   return modelFamily(model) === 'openai' ? model : ''
 }
 
+// 发给图片服务的请求带上是哪个脚本、管理工具是哪一版（优化需求 E1）：以前 User-Agent 只是 node，服务端分不清请求是
+// 画图工具还是命令行脚本发的，客户说「画不出来」时也难确认他那边有没有发出过请求。版本号是管理工具登录同步时写进
+// config.json 的，只认数字版本号的写法；老版本写的配置里没有，就写 unknown。不带任何账号信息。与画图工具一致，测试钉住。
+const CLIENT_VERSION_PATTERN = /^\d{1,4}\.\d{1,4}\.\d{1,5}(?:-[0-9A-Za-z.]{1,32})?$/
+const USER_AGENT_PRODUCT = 'xingmang-image-skill'
+
+export function clientVersionOf(parsed) {
+  const version = parsed?.clientVersion
+  return typeof version === 'string' && CLIENT_VERSION_PATTERN.test(version) ? version : 'unknown'
+}
+
 async function readSkillConfig(skillRoot) {
   const filePath = path.join(skillRoot, 'config.json')
   let raw
@@ -211,7 +304,7 @@ async function readSkillConfig(skillRoot) {
   const fallbackModels = Array.isArray(parsed.fallbackModels)
     ? parsed.fallbackModels.map(configuredModel).filter(Boolean)
     : null
-  return { keys, baseUrl, model, fallbackModels }
+  return { keys, baseUrl, model, fallbackModels, clientVersion: clientVersionOf(parsed) }
 }
 
 /**
@@ -282,7 +375,7 @@ function printUsage() {
     '',
     '选项：',
     '  --model       默认用登录时按当前账号挑好的 OpenAI 图片模型；也可以点名 Nano Banana、Grok（只走图片模型分组）',
-    '  --size        1K|2K|4K，或 宽x高（gpt-image-2 系列宽高须为 16 的倍数）。画新图默认 1K；改图不传就跟第一张原图的清晰度（长边最多 2048）',
+    '  --size        1K|2K|4K，或 宽x高（gpt-image-2 系列宽高须为 16 的倍数，单边 256 到 4096）。画新图默认 1K；改图不传就跟第一张原图的清晰度（长边最多 2048）',
     '  --aspect      16:9|9:16|1:1|4:3|3:4|3:2|2:3，配 1K/2K/4K 用；--size 已经写了宽高时不用传。画新图默认 1:1；改图不传就跟第一张原图的比例',
     `  --quality     low|medium|high|auto，仅 gpt-image，默认 ${DEFAULT_QUALITY}`,
     '  --background  opaque|transparent|auto，仅 gpt-image；要透明底传 transparent',
@@ -443,6 +536,11 @@ function isGptImage2(model) {
   return /^gpt-image-2(?:[.-]|$)/i.test(model)
 }
 
+// 这个尺寸拿这个型号画，本机就能看出不行的原因；没问题返回空串。别的系列的规矩不知道，交给服务端判断。
+function sizeProblemFor(size, model) {
+  return isGptImage2(model) && size.width ? customSizeProblem(size.width, size.height) : ''
+}
+
 // 这个型号现在用不了时换哪些：默认型号按账号列表里有的顺序往下退；点名的 GPT 图片型号（这个账号没有它、站上下线了）
 // 也改用默认的那几个，各型号同价，换了在结果里说明。点名 Nano Banana、Grok 的只用它：换成别家，价格和画风都不一样。
 function modelsToTry(requested, family, chain, fits) {
@@ -477,10 +575,53 @@ export function outputPathFor(out, bytes) {
 }
 
 /**
+ * 发请求之前先把保存位置的文件夹建好，并真建一个空文件确认写得进去：画完才发现写不了，钱已经扣了、文件却没有。
+ * 命令沙箱只许写工作区的时候，也是在这里拦下来，一个请求都不发。
+ */
+export async function ensureOutputWritable(out) {
+  const outputPath = path.resolve(out)
+  const directory = path.dirname(outputPath)
+  const existing = await stat(outputPath).catch(() => null)
+  if (existing?.isDirectory()) {
+    fail(`--out 需要写到文件名，${outputPath} 是一个文件夹。尚未开始生成，未产生扣费；请改成文件路径后重新运行。`)
+  }
+  // 探针文件用独占方式新建：同名的东西已经在那里（包括别人放的链接）就算写不了，不顺着它写出去。
+  const probe = path.join(directory, `.image-write-check-${process.pid}-${Date.now()}`)
+  try {
+    await mkdir(directory, { recursive: true })
+    await (await open(probe, 'wx')).close()
+  } catch {
+    fail(`保存位置无法写入：${directory}。尚未开始生成，未产生扣费；请把 --out 换成可以写入的位置后重新运行。`)
+  }
+  await rm(probe, { force: true }).catch(() => {})
+}
+
+/**
+ * 图已经画好、钱已经扣了，这时原定位置才写不进去（磁盘满了、文件被占用、文件夹中途没了）：改存到系统临时目录，
+ * 把实际路径交出去，不丢图。返回实际写进去的那个路径。
+ */
+export async function saveImage(finalPath, bytes) {
+  try {
+    await writeFile(finalPath, bytes)
+    return finalPath
+  } catch {
+    // mkdtemp 建的是只有本人能进的新文件夹，里面不会有别人预先放好的同名文件。
+    try {
+      const fallbackPath = path.join(await mkdtemp(path.join(os.tmpdir(), 'ai-image-')), path.basename(finalPath))
+      await writeFile(fallbackPath, bytes)
+      process.stderr.write(`原保存位置写入失败，图片已保存到备用位置：${fallbackPath}\n`)
+      return fallbackPath
+    } catch {
+      return fail('图片已生成，但原保存位置和备用位置均写入失败。本次已扣费，请勿立即重新生成；请先确认磁盘空间和保存位置。')
+    }
+  }
+}
+
+/**
  * 读出图片的宽高（PNG 读 IHDR，JPEG 找 SOF 段，WebP 读画布大小），认不出返回 null。只看文件头，不解码。
  * 与画图工具 mcp-server.mjs 的同名函数同一套。
  */
-function readImageDimensions(bytes) {
+export function readImageDimensions(bytes) {
   const mimeType = imageMimeType(bytes)
   if (mimeType === 'image/png' && bytes.length >= 24 && bytes.toString('latin1', 12, 16) === 'IHDR') {
     return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) }
@@ -519,7 +660,7 @@ function readImageDimensions(bytes) {
 /**
  * JPEG 里 Exif 记的拍摄方向（1～8），没有或读不出就是 1。只看 SOS 之前的 APP1 段，不解码。
  */
-function jpegOrientation(bytes) {
+export function jpegOrientation(bytes) {
   let offset = 2
   while (offset + 4 <= bytes.length) {
     if (bytes[offset] !== 0xff) return 1
@@ -576,6 +717,14 @@ export function originalDimensions(bytes) {
   return dimensions
 }
 
+// 上游单张最多收约 24MB，本机按 20MB 拦。写明超了多少，客户才知道要缩到多小。只在缩小功能读不到时用：
+// 读得到时这一道在 reference-images.mjs 里查（先缩小，缩不了才拦）。与画图工具 mcp-server.mjs 的同名函数同一句话。
+function inputImageTooLarge(name, size) {
+  const megabyte = 1024 * 1024
+  const over = size - MAX_INPUT_IMAGE_BYTES
+  return `参考图「${name}」为 ${(Math.ceil((size / megabyte) * 10) / 10).toFixed(1)}MB，超过单张 20MB 的上限 ${(Math.ceil((over / megabyte) * 10) / 10).toFixed(1)}MB。尚未开始生成，未产生扣费。请将图片缩小或另存为 JPEG 后重试。`
+}
+
 async function readInputImage(filePath) {
   const name = path.basename(filePath)
   let handle
@@ -583,7 +732,7 @@ async function readInputImage(filePath) {
     handle = await open(filePath, 'r')
     const info = await handle.stat()
     if (!info.isFile()) throw new Error('not a file')
-    if (info.size > MAX_INPUT_IMAGE_BYTES) fail(`参考图太大（超过 20MB）：${name}`)
+    if (info.size > MAX_SOURCE_IMAGE_BYTES) fail(`参考图「${name}」超过 64MB，无法读取。尚未开始生成，未产生扣费；请将图片缩小后重试。`)
     const bytes = await handle.readFile()
     const mimeType = imageMimeType(bytes)
     if (!mimeType) throw new Error('not an image')
@@ -607,7 +756,7 @@ function redactUpstream(text) {
 async function readResponseLimited(response) {
   if (!response.body) {
     const buffer = Buffer.from(await response.arrayBuffer())
-    if (buffer.length > MAX_RESPONSE_BYTES) fail('上游响应过大')
+    if (buffer.length > MAX_RESPONSE_BYTES) fail('图片服务响应过大')
     return buffer
   }
   const chunks = []
@@ -619,7 +768,7 @@ async function readResponseLimited(response) {
     total += value.byteLength
     if (total > MAX_RESPONSE_BYTES) {
       await reader.cancel().catch(() => undefined)
-      fail('上游响应过大')
+      fail('图片服务响应过大')
     }
     chunks.push(Buffer.from(value))
   }
@@ -627,39 +776,46 @@ async function readResponseLimited(response) {
 }
 
 // 超时管到读完响应体为止：只管到响应头的话，上游慢慢吐数据能拖过 300 秒。
-async function send(url, init, timeoutMessage) {
+// helper 是 reference-images.mjs（带参考图的请求才传）：60 秒还没传完就中断，不让客户等满 300 秒。
+async function send(url, init, timeoutMessage, helper = null) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS)
+  const upload = helper ? helper.createUploadWatch(() => controller.abort()) : null
   const sentBefore = requestHeadersSent
+  function request() {
+    return fetch(url, { ...init, signal: controller.signal })
+  }
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal })
+    const response = await (upload ? upload.run(request) : request())
     if (response.status >= 300 && response.status < 400) {
       await response.body?.cancel().catch(() => undefined)
-      throw new GenerateError('上游返回了重定向，已拒绝')
+      throw new GenerateError('图片服务返回了重定向，已拒绝')
     }
     return { status: response.status, ok: response.ok, bytes: await readResponseLimited(response) }
   } catch (error) {
     if (error instanceof GenerateError) throw error
+    if (upload?.stalled()) throw new GenerateError(helper.UPLOAD_STALLED_MESSAGE)
     if (error && error.name === 'AbortError') throw new GenerateError(timeoutMessage)
     if (requestHeadersSent === sentBefore) throw new NetworkError()
     throw new GenerateError('与图片服务的连接中途断开，这次请求可能已经送达并扣费。请先在管理工具的用量记录中确认，再决定是否重新生成。')
   } finally {
     clearTimeout(timer)
+    upload?.stop()
   }
 }
 
 function parseJsonObject(bytes) {
   try {
     const parsed = JSON.parse(bytes.toString('utf8'))
-    if (!parsed || typeof parsed !== 'object') throw new GenerateError('上游返回了无法解析的 JSON')
+    if (!parsed || typeof parsed !== 'object') throw new GenerateError('图片服务没有返回有效图片')
     return parsed
   } catch (error) {
     if (error instanceof GenerateError) throw error
-    throw new GenerateError('上游返回了无法解析的 JSON')
+    throw new GenerateError('图片服务没有返回有效图片')
   }
 }
 
-function upstreamFailure(result) {
+function upstreamFailure(result, context) {
   let payload = null
   try {
     payload = JSON.parse(result.bytes.toString('utf8'))
@@ -679,10 +835,15 @@ function upstreamFailure(result) {
   if (typeof message !== 'string' || isUnexplainedUpstreamMessage(message)) {
     return new GenerateError(`图片服务没说原因（HTTP ${result.status}）`, switchKey, modelUnavailable, true)
   }
-  return new GenerateError(redactUpstream(message), switchKey, modelUnavailable)
+  // 内容审核不通过，换 Key 结果一样，还多发一次请求。
+  return new GenerateError(
+    describeUpstreamFailure(result.status, code, message, context.model, context.family),
+    switchKey && !isModerationRefusal(code, message),
+    modelUnavailable,
+  )
 }
 
-function extractImagePayload(payload) {
+function extractImagePayload(payload, context) {
   const first = Array.isArray(payload.data) ? payload.data[0] : null
   if (first && typeof first.b64_json === 'string' && first.b64_json) {
     return { kind: 'b64', value: first.b64_json }
@@ -691,10 +852,11 @@ function extractImagePayload(payload) {
     return { kind: 'url', value: first.url }
   }
 
-  const message = typeof payload.error === 'string'
-    ? payload.error
-    : payload.error?.message || payload.message || '上游没有返回图片'
-  throw new GenerateError(redactUpstream(message))
+  // 回了 200 却没有图：带着原因的按报错那一套换成一句话，没带的说一句固定的。
+  const message = typeof payload.error === 'string' ? payload.error : payload.error?.message || payload.message
+  if (typeof message !== 'string' || isUnexplainedUpstreamMessage(message)) throw new GenerateError('图片服务没有返回图片，可以再试一次。')
+  const rawCode = payload.error?.code ?? payload.code
+  throw new GenerateError(describeUpstreamFailure(200, typeof rawCode === 'string' ? rawCode : '', message, context.model, context.family))
 }
 
 // Gemini 原生接口把图放在 candidates[].content.parts[].inlineData 里；没图时把它说的那句话交回去。
@@ -706,32 +868,27 @@ function extractGeminiImage(payload) {
   }
   const said = (Array.isArray(parts) ? parts : []).map((part) => part?.text).filter((text) => typeof text === 'string').join(' ')
   const reason = payload.promptFeedback?.blockReason || payload.candidates?.[0]?.finishReason
-  throw new GenerateError(redactUpstream(`没有返回图片${said ? `：${said}` : reason ? `（${reason}）` : ''}`))
+  throw new GenerateError(geminiNoImageMessage(said, reason))
 }
 
+// 图片服务只回了一条图片链接、最后没能按链接把图取回来时的那句话（优化需求 C3）。与画图工具一致，测试钉住。
+const IMAGE_DOWNLOAD_FAILED_MESSAGE = '图片已生成，但下载失败。本次可能已扣费，请先在管理工具的用量记录中确认，请勿立即重新生成。'
+
+// 按链接取图的做法在 image-download.mjs 里（只收 https 的域名地址、取不到隔一会儿再试、32MB 上限、按文件头认图片），
+// 回包里只有链接时才读它。图已经画出来、钱已经扣了：取不回来按普通失败退出，不能按「连不上」退出，那会让 AI 申请
+// 联网后重画一张。为什么没取回来不打出来：这里的 stderr 是 AI 读的。
 async function downloadImage(url) {
-  let parsed
   try {
-    parsed = new URL(url)
+    const helper = await import('./image-download.mjs')
+    return await helper.downloadImageLink(url)
   } catch {
-    throw new GenerateError('上游返回了无效图片地址')
+    throw new GenerateError(IMAGE_DOWNLOAD_FAILED_MESSAGE)
   }
-  if (parsed.protocol !== 'https:') throw new GenerateError('图片地址必须是 https')
-  let result
-  try {
-    result = await send(parsed.href, { method: 'GET', redirect: 'follow' }, '下载图片超时')
-  } catch (error) {
-    // 图已经画出来、钱已经扣了：不能按「连不上」退出，那会让 AI 申请联网后重画一张。
-    if (error instanceof NetworkError) throw new GenerateError('图片已经生成，但下载失败。这次已经扣费，请不要立即重新生成。')
-    throw error
-  }
-  if (!result.ok) throw new GenerateError(`下载图片失败：HTTP ${result.status}`)
-  return result.bytes
 }
 
 function decodeImage(encoded) {
   const bytes = Buffer.from(encoded, 'base64')
-  if (bytes.length === 0) throw new GenerateError('上游没有返回有效图片')
+  if (bytes.length === 0) throw new GenerateError('图片服务没有返回有效图片')
   return bytes
 }
 
@@ -780,34 +937,74 @@ function multipart(fields, images) {
   return form
 }
 
-async function requestOpenAiStyle(origin, apiKey, fields, images) {
+async function requestOpenAiStyle(origin, apiKey, fields, images, context, helper = null) {
   const result = images.length
     ? await send(`${origin}/v1/images/edits`, {
       method: 'POST',
       redirect: 'manual',
-      headers: { Authorization: `Bearer ${apiKey}` },
+      headers: { Authorization: `Bearer ${apiKey}`, 'User-Agent': context.userAgent },
       body: multipart(fields, images),
-    }, '请求超时（300 秒）')
+    }, TIMEOUT_MESSAGE, helper)
     : await send(`${origin}/v1/images/generations`, {
       method: 'POST',
       redirect: 'manual',
-      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', 'User-Agent': context.userAgent },
       body: JSON.stringify(fields),
-    }, '请求超时（300 秒）')
-  if (!result.ok) throw upstreamFailure(result)
-  const payload = extractImagePayload(parseJsonObject(result.bytes))
+    }, TIMEOUT_MESSAGE)
+  if (!result.ok) throw upstreamFailure(result, context)
+  const payload = extractImagePayload(parseJsonObject(result.bytes), context)
   return payload.kind === 'b64' ? decodeImage(payload.value) : downloadImage(payload.value)
 }
 
-async function requestGemini(origin, apiKey, model, body) {
+async function requestGemini(origin, apiKey, model, body, context, helper = null) {
   const result = await send(`${origin}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
     method: 'POST',
     redirect: 'manual',
-    headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
+    headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json', 'User-Agent': context.userAgent },
     body: JSON.stringify(body),
-  }, '请求超时（300 秒）')
-  if (!result.ok) throw upstreamFailure(result)
+  }, TIMEOUT_MESSAGE, helper)
+  if (!result.ok) throw upstreamFailure(result, context)
   return decodeImage(extractGeminiImage(parseJsonObject(result.bytes)))
+}
+
+// 参考图的缩小、上传前的检查和上传看护都在 reference-images.mjs 里，带了参考图才读它。读不到（这个文件夹被删过、
+// 改过）就照旧原样上传，只留单张 20MB 的上限。
+async function loadReferenceHelper() {
+  try {
+    return await import('./reference-images.mjs')
+  } catch {
+    process.stderr.write('参考图的缩小功能未能载入，按原图上传。\n')
+    return null
+  }
+}
+
+// 输出是 4K（长边超过 2048）时参考图留到 4096，其余缩到 2048。与画图工具 mcp-server.mjs 的同名函数同一个意思。
+function referenceMaxSide(size, helper) {
+  const large = size.width
+    ? Math.max(size.width, size.height) > helper.REFERENCE_MAX_SIDE
+    : size.imageSize === '4K'
+  return large ? helper.REFERENCE_MAX_SIDE_4K : helper.REFERENCE_MAX_SIDE
+}
+
+/**
+ * 读进来的参考图换成实际要传的那几份：过大的缩小，缩不了的按上游的限制先查，过不了就不发请求。
+ * XINGMANG_IMAGE_KEEP_REFERENCE_SIZE=1 时不缩小、只查限制，验收和排查时用。
+ */
+async function prepareImages(sources, size, helper) {
+  if (!helper) {
+    for (const image of sources) {
+      if (image.bytes.length > MAX_INPUT_IMAGE_BYTES) fail(inputImageTooLarge(image.name, image.bytes.length))
+    }
+    return sources
+  }
+  const prepared = await helper.prepareReferenceImages(sources, {
+    maxSide: referenceMaxSide(size, helper),
+    probe: { dimensions: readImageDimensions, orientation: jpegOrientation },
+    shrink: process.env.XINGMANG_IMAGE_KEEP_REFERENCE_SIZE !== '1',
+  })
+  if (prepared.problem) fail(prepared.problem)
+  if (prepared.shrunk) process.stderr.write(`${helper.REFERENCE_SHRUNK_NOTE}\n`)
+  return prepared.images
 }
 
 async function main() {
@@ -830,15 +1027,14 @@ async function main() {
 
   const requested = options.model || config.model || DEFAULT_MODEL
   const family = modelFamily(requested)
-  // 先读原图：改图时没写的 --size、--aspect 要跟第一张走。
-  const images = []
-  for (const filePath of options.images) images.push(await readInputImage(filePath))
-  const size = resolveImageSize(family, options.size, options.aspect, images.length ? originalDimensions(images[0].bytes) : null)
-  const models = modelsToTry(requested, family, defaultModelChain(config), (model) => {
-    return !isGptImage2(model) || (size.width % 16 === 0 && size.height % 16 === 0)
-  })
-  if (family === 'openai' && models.some(isGptImage2) && (size.width % 16 !== 0 || size.height % 16 !== 0)) {
-    fail('gpt-image-2 系列的宽高必须是 16 的倍数')
+  // 先读原图：改图时没写的 --size、--aspect 要跟第一张走（看的是原图，不是缩小以后的那一份）。
+  const sources = []
+  for (const filePath of options.images) sources.push(await readInputImage(filePath))
+  const size = resolveImageSize(family, options.size, options.aspect, sources.length ? originalDimensions(sources[0].bytes) : null)
+  const models = modelsToTry(requested, family, defaultModelChain(config), (model) => !sizeProblemFor(size, model))
+  for (const model of models) {
+    const problem = sizeProblemFor(size, model)
+    if (problem) fail(problem)
   }
   // Nano Banana 和 Grok 只在图片模型分组里有，Codex Key 一定被拒，不白试。
   const keys = family === 'openai' ? config.keys : config.keys.filter((entry) => entry.source === 'image')
@@ -849,17 +1045,26 @@ async function main() {
     process.stderr.write('Grok 不能指定尺寸和比例，按它自己的默认尺寸出图。\n')
   }
 
+  // 本机能查的都查完了，最后确认图能存下来，再发请求。
+  await ensureOutputWritable(options.out)
+  // 参考图放在最后处理：缩小要花几秒，前面哪一步不行就不白做。
+  const helper = sources.length ? await loadReferenceHelper() : null
+  const images = sources.length ? await prepareImages(sources, size, helper) : sources
+
   async function generateWithKey(model, apiKey) {
-    if (family === 'gemini') return requestGemini(origin, apiKey, model, buildGeminiBody(options, size, images))
+    const context = { model, family, userAgent: `${USER_AGENT_PRODUCT}/${config.clientVersion}` }
+    if (family === 'gemini') return requestGemini(origin, apiKey, model, buildGeminiBody(options, size, images), context, helper)
     const fields = family === 'grok' ? buildGrokFields(options, model) : buildOpenAiFields(options, model, size)
-    return requestOpenAiStyle(origin, apiKey, fields, images)
+    return requestOpenAiStyle(origin, apiKey, fields, images, context, helper)
   }
 
   let bytes
   let usedModel
   let lastError
   let lastModel
+  const tried = []
   for (const model of models) {
+    tried.push(model)
     for (let index = 0; index < keys.length; index += 1) {
       try {
         bytes = await generateWithKey(model, keys[index].apiKey)
@@ -875,6 +1080,9 @@ async function main() {
     }
     if (bytes || !(lastError instanceof GenerateError) || !lastError.modelUnavailable) break
   }
+  if (!bytes && lastError instanceof GenerateError && lastError.modelUnavailable && tried.length > 1) {
+    fail(allModelsUnavailableMessage(requested, tried))
+  }
   if (!bytes && lastError instanceof GenerateError && lastError.unexplained) {
     fail(unexplainedFailureMessage(lastModel, family, images.length > 0))
   }
@@ -882,10 +1090,11 @@ async function main() {
   if (!bytes) throw lastError ?? new GenerateError('生成失败')
   if (usedModel !== requested) process.stderr.write(`${requested} 目前无法使用，已改用 ${usedModel}。\n`)
 
-  const finalPath = outputPathFor(options.out, bytes)
-  await writeFile(finalPath, bytes)
-  process.stdout.write(`${finalPath}\n`)
-  process.stderr.write(`已用 ${usedModel} 出图\n`)
+  const savedPath = await saveImage(outputPathFor(options.out, bytes), bytes)
+  process.stdout.write(`${savedPath}\n`)
+  // 写明实际出的宽高：AI 照着告诉客户，不用再打开文件去量。
+  const drawn = readImageDimensions(bytes)
+  process.stderr.write(`已用 ${usedModel} 出图${drawn ? `，${drawn.width}x${drawn.height}` : ''}\n`)
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {

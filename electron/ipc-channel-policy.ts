@@ -58,6 +58,10 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   // channels registered under I3; its success must never reach the log (I13).
   'config:reveal-api-key': { label: 'API Key 明文读取', log: 'quiet-success', account: 'scoped' },
   'config:save': { label: '工具配置保存', log: 'normal', account: 'scoped' },
+  // 入参是客户的 DeepSeek 密钥明文（I3 登记的专用通道之一）：成功不记，失败只记那五句之一，原因类别另由
+  // config-save-service.ts 的 deepseek.key-check-failed 记。跟账号无关，但跟保存配置排同一个账号工作，免得换账号时
+  // 配置框还在验。
+  'config:check-deepseek-key': { label: 'DeepSeek 密钥验证', log: 'quiet-success', account: 'scoped' },
   'config:open-directory': { label: '工具配置目录打开', log: 'normal', account: 'scoped' },
   'config:configure-external-tool': { log: 'normal', account: 'scoped' },
   // 开机先摆上次结果的那一读（第二个参数 cachedOnly: true）只读本机一个文件，不等账号；
@@ -73,6 +77,8 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'antigravity:install': { label: 'Antigravity 安装', log: 'normal', account: 'none' },
   'antigravity:open-desktop': { label: 'Antigravity 桌面端打开', log: 'normal', account: 'scoped-queued' },
   'antigravity:open-cli': { label: 'Antigravity 命令行打开', log: 'normal', account: 'scoped-queued' },
+  // 同 Claude Desktop 卡上的切换（external-clients:switch-source）：改用当前账号要签密钥，跑完时账号换了就作废。
+  'antigravity:switch-source': { label: 'Antigravity 账号切换', log: 'normal', account: 'scoped' },
   'config:switch-to-official-account': { log: 'normal', account: 'scoped' },
   'config:switch-account-source': { log: 'normal', account: 'scoped' },
   'config:repair-cli-hooks': { log: 'normal', account: 'scoped' },
@@ -232,6 +238,9 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'account:create-subscription-payment': { log: 'normal', account: 'scoped' },
   'account:purchase-subscription-balance': { log: 'normal', account: 'scoped' },
   'account:sync-managed-cli-keys': { label: '四组 CLI Key 初始化', log: 'quiet-success', account: 'scoped' },
+  // 换的是本机技能文件夹里的文件，可同一个文件夹里还放着当前账号的画图密钥，换账号那一轮同步也要写它：
+  // 跟上面那条同步一样算账号工作，换账号等它换完再动手。
+  'account:update-image-skill': { label: '画图技能更新', log: 'normal', account: 'scoped' },
   'account:configure-managed-clis': { label: '四组 CLI 配置写入', log: 'quiet-success', account: 'scoped' },
   'account:register': { label: '星芒账号注册', log: 'normal', account: 'none' },
   'account:send-verification-code': { label: '星芒账号邮箱验证码发送', log: 'normal', account: 'none' },
@@ -300,6 +309,8 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'chat:prepare-group': { log: 'silent', account: 'scoped' },
   'chat:start': { log: 'silent', account: 'scoped' },
   'chat:generate-image': { log: 'silent', account: 'scoped' },
+  // 只带请求号、回的是作品编号，链接不过这条通道；成功、失败都记，客服看得到客户点过「重新下载」。
+  'chat:retry-image-download': { label: '出图重新下载', log: 'normal', account: 'scoped' },
   'chat:cancel': { log: 'quiet-success', account: 'scoped' },
   'chat:copy-asset': { log: 'quiet-success', account: 'scoped' },
   'chat:save-asset': { log: 'quiet-success', account: 'scoped' },
@@ -342,6 +353,7 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'diagnostics:check-external-connection': { label: '客户端连接自检', log: 'normal', account: 'none' },
   'account:get-key-options': { log: 'quiet-success', account: 'scoped' },
   'diagnostics:clear-stale-proxy': { label: '清掉旧的代理设置', log: 'normal', account: 'none' },
+  'diagnostics:closed-proxy-hint': { label: '开机查看失效的代理设置', log: 'quiet-success', account: 'none' },
   'diagnostics:open-folder': { label: '检查页打开文件夹', log: 'normal', account: 'none' },
   'diagnostics:fix': { label: '检查页一键处理', log: 'normal', account: 'none' },
   'extensions:choose-directory': { label: '外接工具选择文件夹', log: 'normal', account: 'none' },

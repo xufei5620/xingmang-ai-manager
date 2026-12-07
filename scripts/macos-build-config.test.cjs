@@ -3,7 +3,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const test = require('node:test')
-const { NEW_UPDATE_URL } = require('./update-release-utils.cjs')
+const { API_SITE_UPDATE_URL, NEW_UPDATE_URL } = require('./update-release-utils.cjs')
 const { BUILD_MODE_ENVIRONMENT_NAMES } = require('./run-macos-free-build.cjs')
 const { UNUSED_ELECTRON_USAGE_DESCRIPTION_KEYS } = require('./verify-macos-free-artifacts.cjs')
 
@@ -337,6 +337,68 @@ test('CI free signing bypasses trusted-identity discovery only through the pinne
   assert.equal(config.mac.timestamp, 'none')
   assert.equal(config.forceCodeSigning, true)
   assert.equal(config.extraMetadata.xingmangLocalBuild, false)
+})
+
+// 两套包（yoyo 2026-12-03 选「两包」）：应用身份、名字、安装文件名、签名都一样，客户电脑上只有一个星芒；
+// 历史站那套只多一项包里的标记、换一个更新目录。不加开关的包一项都不多。
+function loadSiteConfig(overrides) {
+  return spawnSync(process.execPath, ['-e', `
+    const config = require(${JSON.stringify(configPath)})
+    process.stdout.write(JSON.stringify({
+      appId: config.appId,
+      productName: config.productName,
+      protocols: config.protocols,
+      forceCodeSigning: config.forceCodeSigning,
+      mac: config.mac,
+      dmg: config.dmg,
+      win: config.win,
+      nsis: config.nsis,
+      extraMetadata: config.extraMetadata,
+      publish: config.publish,
+    }))
+  `], {
+    cwd: root,
+    encoding: 'utf8',
+    env: { ...cleanBuildEnvironment(), CSC_IDENTITY_AUTO_DISCOVERY: 'false', ...overrides },
+  })
+}
+
+test('the history-site package differs from the main one only in its update directory and package marker', () => {
+  for (const mode of [
+    { XINGMANG_UNSIGNED_RELEASE: '1' },
+    { XINGMANG_MAC_FREE_RELEASE: '1', CSC_NAME: 'XingMang Free Update Identity' },
+  ]) {
+    const loaded = [mode, { ...mode, XINGMANG_PACKAGE_SITE: 'xm' }, { ...mode, XINGMANG_PACKAGE_SITE: 'api' }].map((overrides) => {
+      const result = loadSiteConfig(overrides)
+      assert.equal(result.status, 0, result.stderr)
+      return JSON.parse(result.stdout)
+    })
+    const [unmarked, mainSite, historySite] = loaded
+    assert.deepEqual(mainSite, unmarked)
+    assert.equal('xingmangPackageSite' in unmarked.extraMetadata, false)
+    assert.equal(unmarked.publish.url, NEW_UPDATE_URL)
+    assert.equal(historySite.extraMetadata.xingmangPackageSite, 'api')
+    assert.equal(historySite.publish.url, API_SITE_UPDATE_URL)
+    const { xingmangPackageSite, ...historyMetadata } = historySite.extraMetadata
+    assert.deepEqual(
+      { ...historySite, extraMetadata: historyMetadata, publish: { ...historySite.publish, url: null } },
+      { ...unmarked, publish: { ...unmarked.publish, url: null } },
+    )
+  }
+})
+
+test('a garbled package site or the other site\'s update directory stops the build before anything is produced', () => {
+  for (const value of ['sub2api', 'API', '1']) {
+    const garbled = loadSiteConfig({ XINGMANG_PACKAGE_SITE: value })
+    assert.notEqual(garbled.status, 0, value)
+    assert.match(garbled.stderr, /XINGMANG_PACKAGE_SITE 只接受精确的 xm 或 api/)
+  }
+  const mixed = loadSiteConfig({ XINGMANG_PACKAGE_SITE: 'api', XINGMANG_UPDATE_URL: NEW_UPDATE_URL })
+  assert.notEqual(mixed.status, 0)
+  assert.match(mixed.stderr, /历史站的包不能用星芒站的更新目录/)
+  const reversed = loadSiteConfig({ XINGMANG_UPDATE_URL: API_SITE_UPDATE_URL })
+  assert.notEqual(reversed.status, 0)
+  assert.match(reversed.stderr, /星芒站的包不能用历史站的更新目录/)
 })
 
 test('only test packages tell the main process to file crash reports as testing (R4)', () => {

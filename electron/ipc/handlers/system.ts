@@ -8,9 +8,17 @@ import type { IpcHandlerContext } from './context'
 
 export function registerSystemHandlers(ctx: IpcHandlerContext): void {
   const { options, registerTrustedHandler, service, logDetectionFailures } = ctx
-  registerTrustedHandler('platform:get-capabilities', () => options.windowsProcessElevated
-    ? Object.freeze({ ...platformCapabilitiesFor(), processElevated: true })
-    : platformCapabilitiesFor())
+  registerTrustedHandler('platform:get-capabilities', () => {
+    const elevated = options.windowsProcessElevated === true
+    const apiSite = options.packageSite === 'api'
+    // 星芒站那套、没提权的照旧原样回 platformCapabilitiesFor()，一项都不多。
+    if (!elevated && !apiSite) return platformCapabilitiesFor()
+    return Object.freeze({
+      ...platformCapabilitiesFor(),
+      ...(elevated ? { processElevated: true } : {}),
+      ...(apiSite ? { packageSite: 'api' as const } : {}),
+    })
+  })
   registerTrustedHandler('system:scan', async (_event, forceRefresh: unknown, input: unknown) => {
     if (forceRefresh !== undefined && typeof forceRefresh !== 'boolean') {
       throw new Error('更新检查参数格式错误')

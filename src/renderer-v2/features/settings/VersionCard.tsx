@@ -13,10 +13,12 @@ import {
   updateStatusLabel,
   withdrawnVersionAdvice,
 } from '../../registry/business'
-import { updateDiskCleanupDetail } from '../../registry/tutorials'
+import { updateDiskCleanupDetailFor } from '../../registry/tutorials'
 import { releaseNotesSection } from '../app/release-notes'
+import { currentWindowOs } from '../app/window-os'
 import { redownloadUpdate, retryFailedUpdateStep, updateNeedsManualReinstall, updateOffersDownloadPage } from '../app/update-retry'
-import { appReleaseDownloadUrl } from '../../../../electron/app-download-page'
+import { appReleaseDownloadUrlFor } from '../../../../electron/app-download-page'
+import type { PackageSite } from '../../../../electron/package-site'
 import type { V2Bridge, V2Page } from '../../types'
 import { UpdateInstallDialog } from './UpdateInstallDialog'
 
@@ -25,12 +27,14 @@ import { UpdateInstallDialog } from './UpdateInstallDialog'
  * 下载进度和那颗主按钮；撤回、要管理员密码、磁盘不够、失败、没法自动更新这几种提示照旧摆在卡里。
  * 「启动时检查新版本」「自动下载更新」两个开关在卡下面的设置行里，不在卡上再摆一份。
  */
-export function VersionCard({ api, navigate, autoUpdate }: {
+export function VersionCard({ api, navigate, autoUpdate, packageSite }: {
   api: V2Bridge
   /** 失败提示里的「查看日志」。 */
   navigate?: (page: V2Page, section?: string) => void
   /** 「自动下载更新」开着没有：磁盘不够那句按它说接下来会怎样。 */
   autoUpdate: boolean
+  /** 这一包是哪个站的（package-site.ts）：「打开下载页」去那个站的教程页。缺省 = 星芒站（旧行为）。 */
+  packageSite?: PackageSite
 }) {
   const load = useCallback(() => api.getUpdateState(), [api])
   const resource = useResource(load)
@@ -72,7 +76,7 @@ export function VersionCard({ api, navigate, autoUpdate }: {
   const retryFailedStep = () => retryFailedUpdateStep(update?.failedStep, { check, redownload, confirmInstall: () => setConfirm(true) })
   const manualReinstall = updateNeedsManualReinstall(update)
   const offerDownloadPage = updateOffersDownloadPage(update)
-  const openDownloadPage = () => void operation.execute('download-page', async () => { await api.openExternal(appReleaseDownloadUrl) }, '')
+  const openDownloadPage = () => void operation.execute('download-page', async () => { await api.openExternal(appReleaseDownloadUrlFor(packageSite)) }, '')
   // 下好了说一句「下载完成，重启后生效」。只说正在这张卡前看着下的那一次，打开设置时已经下好的不说；
   // Linux 要点「安装新版本」、要管理员密码的 Windows 也不会重启后生效，这两种不说。
   const [downloadSeen, setDownloadSeen] = useState(false)
@@ -168,7 +172,7 @@ export function VersionCard({ api, navigate, autoUpdate }: {
         <Notice
           tone="warn"
           title="磁盘空间不足，新版本暂不下载"
-          body={<><p>{diskShortfallText}</p>{diskCleanupOpen && <p data-testid="updates-disk-cleanup">{updateDiskCleanupDetail}</p>}</>}
+          body={<><p>{diskShortfallText}</p>{diskCleanupOpen && <p data-testid="updates-disk-cleanup">{updateDiskCleanupDetailFor(currentWindowOs())}</p>}</>}
           testId="updates-disk-shortfall"
           actions={
             <>

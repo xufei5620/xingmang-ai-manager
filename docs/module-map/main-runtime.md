@@ -116,7 +116,8 @@
 - `update-install-prompt.ts` — 这次运行里在后台下好的新版本先跳框问要不要现在装（默认按钮「稍后再说」，等几秒没人打字再弹，每个版本每次运行最多问一次）；没装的 Mac 在装的时候不弹窗口时，等电脑 10 分钟没人碰或锁屏、窗口都缩着、没在装工具、工具没在干活、加速没开时自己装，借打开时装那条「试过了」记录每版只试一次；不含 Electron 依赖
 - `installed-release.ts` — 「这次启动是不是刚更新完 / 这一版改了什么」：记住上次运行的版本，升了就带一次性标记，更新说明读打包时写进的 `dist-electron/release-notes.json`（断网也能显示）；装回旧版不算更新
 - `update-state-log.ts` — 更新状态那条日志只在阶段、版本、错误变了或下载进度跨过 10% 一档时才记，免得一次下载刷掉反馈报告里的几百条（第二十六批 B）
-- `app-download-page.ts` — 星芒安装包手动下载页的唯一常量，自动更新走不通时给的退路；主进程外链白名单与渲染层都读它（I12 全等匹配），所以零运行时依赖
+- `app-download-page.ts` — 星芒安装包手动下载页的唯一常量，自动更新走不通时给的退路；主进程外链白名单与渲染层都读它（I12 全等匹配），所以零运行时依赖。历史站那套包去 docs-sub 的同一节（`appReleaseDownloadUrlFor`）
+- `package-site.ts` — 这一包是哪个站的（`XINGMANG_PACKAGE_SITE` 打包时写进 package.json 的 `xingmangPackageSite`，只有历史站那套写）：认包里那一项、登录框默认的账号来源；主进程读它换外链白名单里的两条教程页，经 `platform:get-capabilities` 的 `packageSite` 告诉界面。零运行时依赖
 
 ## 设置与本地数据
 - `app-settings.ts` — 应用设置 `settings.json` 的类型、默认值、解析、合并与原子写入（读写走 safe-local-data，I8）：主题、缩放、关闭行为、下载源顺序、线路偏好、Codex 汉化等；新字段遵守「缺省 = 旧行为」，启动时只在格式真变了才重写；被 main、ipc、system-service、画布窗口等十来处引用
@@ -132,7 +133,7 @@
 - `active-identity.ts` — 主进程里的账号身份快照（站点、realm、userId、会话修订号）：发布结果或落盘前核对「还是不是发起时那个账号」，防止登出再登回同一用户后旧请求还能落地；不是 IPC 授权层，也只拷身份字段、不展开会话对象（免得以后带上令牌）
 - `chinese-sentence.ts` — 判断一句报错本身是不是中文：先去掉引号内容和路径（中文用户名、「星芒AI管理工具.app」都在路径里）再看汉字；渲染层与 `updater.ts` 共用，所以零 import（I6）
 - `remove-tree.ts` — 整个删掉一个目录，Electron 里走 `original-fs`：主进程的 fs 把 `*.asar` 当成文件夹，删 ChatGPT.app、Claude.app 这类 Electron 应用的副本会漏掉 `app.asar`、报 ENOTEMPTY；Mac 桌面端安装器删副本、旧版和暂存目录用
-- `foreign-asar.ts` — 把别家 Electron 应用（Claude Desktop）的 `app.asar` 当普通文件打开、取真实大小和修改时间，Electron 里走 `original-fs`：主进程的 fs 对 `*.asar` 本身 open 报 EISDIR、stat 回大小 0 的文件夹（0.2.25 真机放程序、放工作区因此次次跳过）；读 Claude 清单的几处都用它
+- `foreign-asar.ts` — 把别家 Electron 应用（Claude Desktop）的 `app.asar` 当普通文件打开、取真实大小和修改时间，Electron 里走 `original-fs`：主进程的 fs 对 `*.asar` 本身 open 报 EISDIR、stat 回大小 0 的文件夹（0.2.25 真机放程序、放工作区因此次次跳过）；读 Claude 清单的几处都用它；Codex 桌面端中文资源检测同步读 `app.asar`、`webview.asar` 目录头也走它（`foreignAsarFileSystem`）
 - `async-map.ts` — 限并发的 `mapWithConcurrency`：目录扫描不用 `Promise.all` 一次发几千个 fs 请求，否则 libuv 一口气交回来照样卡住窗口；Codex 与四工具扩展扫描用
 - `content-addressed-asset.ts` — 媒体资产的内容寻址 id（sha256 base64url，按输出根目录 + 账号 + 内容派生，跨账号不撞）；图片、视频、音频三个资产库共用
 - `media-container-metadata.ts` — 不调外部程序、只解析字节读出 MP4/ISO-BMFF 的时长与分辨率和 WAV 时长，box 数量与边界都有上限；视频、音频资产库用

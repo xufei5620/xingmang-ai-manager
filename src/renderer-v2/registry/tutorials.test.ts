@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { gitLinuxInstallCommand } from '../../../electron/git-runtime';
 import { accountTabs, feedbackTabs, macDesktopTutorialTopic, macRuntimeTutorialTopic, settingsGroups, settingsItemLabel, settingsItems, updateFailureLabels, updateLabels, updatesTutorialTopic } from './business';
 import { videoStudioAspectNames, videoStudioClipSoundNames, videoStudioTransitionNames } from '../features/video-studio/project';
-import { linuxUpdateDiskCleanupSteps, macKeychainTutorialTitle, tutorialTopics, tutorialTopicsFor, updateDiskCleanupDetail, updateDiskCleanupSteps, updateDiskCleanupStepsFor, updateDiskCleanupTitle, type TutorialStep } from './tutorials';
+import { linuxUpdateDiskCleanupSteps, macKeychainTutorialTitle, tutorialTopics, tutorialTopicsFor, updateDiskCleanupDetail, updateDiskCleanupDetailFor, updateDiskCleanupSteps, updateDiskCleanupStepsFor, updateDiskCleanupTitle, type TutorialStep, type TutorialTopic } from './tutorials';
 import { pageRegistry } from './pages';
 
 function step(topicId: string, action: string): TutorialStep {
@@ -300,6 +300,18 @@ describe('linux tutorials', () => {
     expect(updateDiskCleanupStepsFor('linux')).toBe(linuxUpdateDiskCleanupSteps);
   });
 
+  it('gives the version card the Linux cleanup steps on Linux and the old text on Windows and macOS', () => {
+    expect(updateDiskCleanupDetailFor('win')).toBe(updateDiskCleanupDetail);
+    expect(updateDiskCleanupDetailFor('mac')).toBe(updateDiskCleanupDetail);
+    const detail = updateDiskCleanupDetailFor('linux');
+    expect(detail.startsWith(linuxUpdateDiskCleanupSteps)).toBe(true);
+    expect(detail.slice(linuxUpdateDiskCleanupSteps.length)).toBe(updateDiskCleanupDetail.slice(updateDiskCleanupSteps.length));
+    expect(detail).not.toMatch(/Windows|Mac|废纸篓|储存空间|设置 → 系统/);
+    const updates = linux.find((topic) => topic.id === updatesTutorialTopic);
+    const entry = updates?.steps.flatMap((item) => item.extra ?? []).find((item) => item.title === updateDiskCleanupTitle);
+    expect(entry?.detail).toBe(detail);
+  });
+
   it('gives the Git command instead of the Windows button in the command-line chapter', () => {
     const cli = JSON.stringify(linux.find((topic) => topic.id === 'cli'));
     expect(cli).toContain(gitLinuxInstallCommand);
@@ -307,3 +319,50 @@ describe('linux tutorials', () => {
   });
 });
 
+describe('history package tutorials', () => {
+  // 读屏和眼睛看到的字：搜索关键词不显示，另查。
+  function visibleText(topics: readonly TutorialTopic[]): string {
+    return JSON.stringify(topics.map(({ keywords: _keywords, ...topic }) => topic));
+  }
+
+  it('gives the Xingmang package, and a package not read yet, exactly the tutorials they had', () => {
+    for (const os of ['win', 'mac', 'linux'] as const) {
+      expect(tutorialTopicsFor(os, 'xm')).toBe(tutorialTopicsFor(os));
+      expect(tutorialTopicsFor(os, undefined)).toBe(tutorialTopicsFor(os));
+    }
+    expect(tutorialTopics[0].steps[0].title).toBe('登录星芒账号');
+    expect(tutorialTopics[0].steps[0].bullets).toContain('如无账号，请通过登录窗口中的注册入口注册。');
+  });
+
+  it.each(['win', 'mac', 'linux'] as const)('signs a %s history customer in with the history account and never offers to register', (os) => {
+    const history = tutorialTopicsFor(os, 'api');
+    const signIn = history[0].steps[0];
+    expect(signIn.title).toBe('登录历史账号');
+    expect(signIn.detail).toBe('使用您的历史账号登录。如左下角已显示账号名称，请直接查看第 2 步。');
+    expect(signIn.bullets).toEqual(['点击左下角账号区域，输入注册邮箱和密码。']);
+    expect({ page: signIn.page, action: signIn.action, illustration: signIn.illustration }).toEqual({ page: 'account', action: '打开个人中心', illustration: 'account' });
+    const text = visibleText(history);
+    expect(text).not.toContain('星芒账号');
+    // 「注册邮箱」是历史账号登录框那一格的名字，不是叫人去注册。
+    expect(text).not.toMatch(/注册(?!邮箱)/);
+    expect(history.flatMap((topic) => topic.keywords)).not.toContain('注册');
+  });
+
+  it.each(['win', 'mac', 'linux'] as const)('keeps every %s chapter and step of the Xingmang package in the same order', (os) => {
+    const shape = (topics: readonly TutorialTopic[]) => topics.map((topic) => [topic.id, topic.steps.map((entry) => [entry.page, entry.action])]);
+    expect(shape(tutorialTopicsFor(os, 'api'))).toEqual(shape(tutorialTopicsFor(os)));
+  });
+
+  it('changes only the sign-in step and the account sentence in the switching chapter', () => {
+    const history = tutorialTopicsFor('win', 'api');
+    const changed = history.flatMap((topic, topicIndex) => topic.steps.flatMap((entry, stepIndex) => JSON.stringify(entry) === JSON.stringify(tutorialTopics[topicIndex].steps[stepIndex]) ? [] : [`${topic.id}:${stepIndex}`]));
+    expect(changed).toEqual(['start:0', 'switch-account:1']);
+    expect(JSON.stringify(history.find((topic) => topic.id === 'switch-account'))).toContain('（例如更换过账号）');
+  });
+
+  it('hands out the same list every time so the tutorial page and search keep their state', () => {
+    expect(tutorialTopicsFor('win', 'api')).toBe(tutorialTopicsFor('mac', 'api'));
+    expect(tutorialTopicsFor('linux', 'api')).toBe(tutorialTopicsFor('linux', 'api'));
+    expect(tutorialTopicsFor('linux', 'api')).not.toBe(tutorialTopicsFor('win', 'api'));
+  });
+});

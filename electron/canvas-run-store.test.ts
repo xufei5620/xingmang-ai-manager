@@ -400,6 +400,69 @@ describe('CanvasRunStore', () => {
     await expect(store.listAssetIdsByLineage(7, { runId: 'bad\u0000id' })).rejects.toThrow('运行标识格式错误')
   })
 
+  it('changes one run where it stands, keeps its place in history and records the lineage of a picture filled in', async () => {
+    const { root, store } = fixture()
+    const recovered = asset('r')
+    const failed = record('run-failed', 'failed')
+    failed.nodes = [{
+      nodeId: 'image-node',
+      kind: 'image-generate',
+      state: 'failed',
+      errorMessage: '图片已生成但下载失败',
+      attempts: [{
+        attemptId: 'attempt-failed',
+        fingerprint: 'f'.repeat(64),
+        state: 'failed',
+        startedAt: failed.startedAt,
+        completedAt: failed.completedAt!,
+        durationMs: 1_000,
+        cached: false,
+        candidates: [],
+        errorMessage: '图片已生成但下载失败',
+      }],
+    }]
+    await store.saveRun(7, failed)
+    await store.saveRun(7, record('run-newer'))
+
+    const saved = await store.updateRun(7, 'run-failed', (run) => {
+      const attempt = run.nodes[0].attempts[0]
+      attempt.state = 'succeeded'
+      delete attempt.errorMessage
+      attempt.candidates = [{ candidateId: 'candidate-recovered', attemptId: 'attempt-failed', createdAt: failed.completedAt!, asset: recovered }]
+      run.nodes[0].state = 'succeeded'
+      delete run.nodes[0].errorMessage
+      run.status = 'succeeded'
+      return true
+    })
+
+    expect(saved).toMatchObject({ runId: 'run-failed', status: 'succeeded', nodes: [{ state: 'succeeded' }] })
+    expect((await store.listRuns(7)).map((run) => run.runId)).toEqual(['run-newer', 'run-failed'])
+    const onDisk = JSON.parse(fs.readFileSync(path.join(root, 'user-7', 'canvas-runtime.json'), 'utf8')) as { runs: CanvasRunRecord[] }
+    expect(onDisk.runs.find((run) => run.runId === 'run-failed')?.nodes[0].attempts[0].candidates[0].asset.assetId).toBe(recovered.assetId)
+    await expect(store.getAssetLineage(7, [recovered.assetId])).resolves.toEqual({
+      [recovered.assetId]: expect.objectContaining({ origin: 'generated', runId: 'run-failed', nodeId: 'image-node', attemptId: 'attempt-failed', candidateId: 'candidate-recovered' }),
+    })
+  })
+
+  it('writes nothing when the run is gone or the change leaves it alone, and refuses a change that breaks the record', async () => {
+    const { root, store } = fixture()
+    await store.saveRun(7, record('run-a'))
+    const file = path.join(root, 'user-7', 'canvas-runtime.json')
+    const before = fs.readFileSync(file, 'utf8')
+
+    await expect(store.updateRun(7, 'run-missing', () => true)).resolves.toBeNull()
+    await expect(store.updateRun(8, 'run-a', () => true)).resolves.toBeNull()
+    const untouched = vi.fn((run: CanvasRunRecord) => { run.status = 'failed'; return false })
+    await expect(store.updateRun(7, 'run-a', untouched)).resolves.toBeNull()
+    expect(untouched).toHaveBeenCalledOnce()
+    await expect(store.updateRun(7, 'run-a', (run) => { run.runId = 'run-b'; return true })).rejects.toThrow('运行记录格式错误')
+    await expect(store.updateRun(7, 'run-a', (run) => { run.userId = 8; return true })).rejects.toThrow('运行记录格式错误')
+    await expect(store.updateRun(7, 'bad\u0000id', () => true)).rejects.toThrow('运行标识格式错误')
+
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+    await expect(store.getRun(7, 'run-a')).resolves.toMatchObject({ status: 'succeeded' })
+  })
+
   it('rejects secrets, remote URLs and absolute paths in structured fields', async () => {
     const { owned, store } = fixture()
     const bearer = record('bearer')

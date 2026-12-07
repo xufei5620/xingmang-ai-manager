@@ -641,11 +641,12 @@ function contentTypesMatch(actual, expected, accepted = []) {
 // 所以 cos-sync-utils.test.cjs 的两条 pointer contract 用例逐个脚本核对。
 const OVERWRITABLE_POINTER_KEYS = Object.freeze([
   'xingmang/latest.json',
+  // 历史站那套星芒（0.2.27 起）另一份下载清单，教程站 docs-sub 读它。
+  'xingmang/api/latest.json',
   'chatgpt/latest.json',
   'xingmang/offline/claude/latest.json',
   'xingmang/offline/codex-plugins/latest.json',
   'xingmang/offline/grok/latest.json',
-  'xingmang/offline/opencode/latest.json',
   // Antigravity 命令行在 Windows、Mac 两台机器上各写各的，所以是两份。
   'xingmang/offline/antigravity-cli/windows.json',
   'xingmang/offline/antigravity-cli/macos.json',

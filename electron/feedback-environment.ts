@@ -34,7 +34,7 @@ export type FeedbackCliConfig = Pick<
 >
 
 /**
- * 三个外部客户端（WorkBuddy / Claude Desktop / OpenCode）在报告里要答的和四个
+ * 外部客户端（WorkBuddy / Claude Desktop；已下架的 OpenCode 不再写）在报告里要答的和四个
  * CLI 是同三件事：装没装、什么版本、配置指没指向当前账号。0.2.6 接进来之后这
  * 一段一直只有 CLI，用户反馈「桌面端连不上」时客服手里没有任何线索。
  */

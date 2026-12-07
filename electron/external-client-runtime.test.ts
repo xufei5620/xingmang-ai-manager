@@ -3,11 +3,12 @@ import { describe, expect, it, vi } from 'vitest'
 import type { AppxVolumeLink } from './appx-volume-link'
 import { CommandRunnerError, runCommand, type CommandErrorCode, type CommandSpec, type CommandErrorDetails } from './command-runner'
 import { DesktopBucketUnavailableError } from './desktop-package-bucket'
-import type { ExternalClientInstallProgress } from './external-client-contract'
-import { buildClaudeDesktopOtherVolumeMessage, buildExternalClientLaunchResult, buildExternalClientWingetInstall, createExternalClientRuntime, encodeKnownExternalClientSignatures, externalClientWingetUnavailableHint, verifyExternalClientPath, windowsExternalClientInventoryScript, windowsExternalClientProcessScript, type ExternalClientRuntimeOptions } from './external-client-runtime'
+import { externalToolIds, type ExternalClientInstallProgress } from './external-client-contract'
+import { buildClaudeDesktopOtherVolumeMessage, buildExternalClientLaunchResult, buildExternalClientWingetInstall, createExternalClientRuntime, encodeKnownExternalClientSignatures, verifyExternalClientPath, windowsExternalClientInventoryScript, windowsExternalClientProcessScript, type ExternalClientRuntimeOptions } from './external-client-runtime'
 import type { ExternalToolId } from './external-tool-config'
 import { isInstallCancelledError } from './install-cancellation'
 import { InstallationQueue } from './installation-queue'
+import { installationQueueWaitingMessage } from './installation-queue-copy'
 import * as pathIdentity from './path-identity'
 import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } from './powershell-constrained-language'
 import * as safeLocalData from './safe-local-data'
@@ -176,18 +177,14 @@ describe('external desktop client lifecycle', () => {
     const signatureMessage = 'Access to the path C:\\Users\\Tester\\AppData\\Local\\WorkBuddy\\WorkBuddy.exe is denied.'
     const onDetectionErrorDetail = vi.fn<NonNullable<ExternalClientRuntimeOptions['onDetectionErrorDetail']>>()
     const failing = {
-      // OpenCode's own sentence is replaced by the runtime's check of the signature
-      // it did read: PowerShell's words no longer belong to what the row says.
-      clients: [candidate('opencode', { signatureStatus: 'HashMismatch' })],
-      errors: { workbuddy: signatureReason, claudeDesktop: appxReason, opencode: signatureReason },
-      errorDetails: { workbuddy: signatureMessage, claudeDesktop: 'The AppX Deployment Service\r\nis not running.', opencode: 'stale' },
+      clients: [],
+      errors: { workbuddy: signatureReason, claudeDesktop: appxReason },
+      errorDetails: { workbuddy: signatureMessage, claudeDesktop: 'The AppX Deployment Service\r\nis not running.' },
     }
     let output: Record<string, unknown> = failing
     const f = fixture({ onDetectionErrorDetail })
     f.execute.mockImplementation(async (spec) => commandResult(spec, JSON.stringify(output)))
-    expect((await f.runtime.scan()).map((status) => status.detectionError)).toEqual([
-      signatureReason, appxReason, '客户端数字签名无效或签名发布者与官方发布者不一致',
-    ])
+    expect((await f.runtime.scan()).map((status) => status.detectionError)).toEqual([signatureReason, appxReason])
     expect(onDetectionErrorDetail.mock.calls).toEqual([
       [{ tool: 'workbuddy', reason: signatureReason, message: signatureMessage }],
       [{ tool: 'claudeDesktop', reason: appxReason, message: 'The AppX Deployment Service is not running.' }],
@@ -210,6 +207,20 @@ describe('external desktop client lifecycle', () => {
     expect(onDetectionErrorDetail).toHaveBeenCalledTimes(5)
   })
 
+  it('does not log what PowerShell said for a client whose row the signature check replaced', async () => {
+    const onDetectionErrorDetail = vi.fn<NonNullable<ExternalClientRuntimeOptions['onDetectionErrorDetail']>>()
+    const f = fixture({ onDetectionErrorDetail })
+    // WorkBuddy's own sentence is replaced by the runtime's check of the signature
+    // it did read: PowerShell's words no longer belong to what the row says.
+    f.execute.mockImplementation(async (spec) => commandResult(spec, JSON.stringify({
+      clients: [candidate('workbuddy', { signatureStatus: 'HashMismatch' })],
+      errors: { workbuddy: '无法读取客户端数字签名' },
+      errorDetails: { workbuddy: 'stale' },
+    })))
+    expect((await f.runtime.scan())[0].detectionError).toBe('客户端数字签名无效或签名发布者与官方发布者不一致')
+    expect(onDetectionErrorDetail).not.toHaveBeenCalled()
+  })
+
   it('leaves the logged failures of the other clients alone when a launch looks at one client', async () => {
     const onDetectionErrorDetail = vi.fn<NonNullable<ExternalClientRuntimeOptions['onDetectionErrorDetail']>>()
     const failing = { clients: [candidate('opencode')], errors: { workbuddy: '无法读取客户端数字签名' }, errorDetails: { workbuddy: 'Access is denied.' } }
@@ -228,10 +239,12 @@ describe('external desktop client lifecycle', () => {
 
   it('detects signed installed desktop applications and current-user Claude Store without executing their binaries', async () => {
     const f = fixture()
+    // OpenCode is retired (yoyo 2026-12-06): even a signed install the script
+    // happened to print is not reported, so nothing downstream follows it.
     f.setInventory([candidate('workbuddy'), appx(), candidate('opencode')])
     const statuses = await f.runtime.scan()
     expect(statuses.map((status) => [status.tool, status.installed, status.installSupported, status.launchSupported])).toEqual([
-      ['workbuddy', true, false, true], ['claudeDesktop', true, true, true], ['opencode', true, true, true],
+      ['workbuddy', true, false, true], ['claudeDesktop', true, true, true],
     ])
     expect(statuses[1]).toMatchObject({ version: '2.110.1.0', running: true, detectionError: null })
     expect(f.execute).toHaveBeenCalledOnce()
@@ -324,9 +337,11 @@ describe('external desktop client lifecycle', () => {
     const error = await Promise.race([settled, Promise.resolve('still waiting for the install ahead')])
     expect(isInstallCancelledError(error)).toBe(true)
     expect((error as Error).message).toBe('OpenCode 安装已取消')
-    expect(progress.map((event) => event.phase)).toEqual(['queued', 'error'])
+    // 先是「已加入安装队列」，前面有人在装就接着写「排队中」（yoyo 2026-12-04「排队字改」），取消后最后一句是「已取消」。
+    expect(progress.map((event) => event.phase)).toEqual(['queued', 'queued', 'error'])
+    expect(progress[1]).toMatchObject({ phase: 'queued', message: installationQueueWaitingMessage })
     expect(progress.at(-1)).toMatchObject({ phase: 'error', message: 'OpenCode 安装已取消' })
-    expect(queue.snapshot()).toEqual({ activeKey: 'existing-runtime-install', pendingKeys: [] })
+    expect(queue.snapshot()).toEqual({ activeKeys: ['existing-runtime-install'], pendingKeys: [] })
     expect(f.execute).not.toHaveBeenCalled()
     expect(f.runtime.cancelInstall('opencode')).toEqual({ cancelled: false, reason: '该工具当前没有正在进行的安装。' })
     blocker.resolve()
@@ -371,21 +386,21 @@ describe('external desktop client lifecycle', () => {
     expect(f.runtime.scan()).toBe(first)
     gate.resolve(commandResult({ executable: powershell, argv: [] }, '{"clients":[],"errors":{}}'))
     await first
-    f.setInventory([candidate('opencode')])
-    expect((await f.runtime.scan({ force: true }))[2].installed).toBe(true)
+    f.setInventory([candidate('claudeDesktop')])
+    expect((await f.runtime.scan({ force: true }))[1].installed).toBe(true)
     expect(f.execute).toHaveBeenCalledTimes(2)
   })
 
   it('reuses one inventory for five minutes unless the user forces a rescan', async () => {
     let clock = 1_000
     const f = fixture({ now: () => clock })
-    f.setInventory([candidate('opencode')])
-    expect((await f.runtime.scan())[2].installed).toBe(true)
+    f.setInventory([candidate('claudeDesktop')])
+    expect((await f.runtime.scan())[1].installed).toBe(true)
     f.setInventory([])
     clock += 4 * 60_000
-    expect((await f.runtime.scan())[2].installed).toBe(true)
+    expect((await f.runtime.scan())[1].installed).toBe(true)
     expect(f.execute).toHaveBeenCalledTimes(1)
-    expect((await f.runtime.scan({ force: true }))[2].installed).toBe(false)
+    expect((await f.runtime.scan({ force: true }))[1].installed).toBe(false)
     expect(f.execute).toHaveBeenCalledTimes(2)
     f.setInventory([candidate('workbuddy')])
     clock += 5 * 60_000
@@ -396,25 +411,25 @@ describe('external desktop client lifecycle', () => {
   // 第四十三批 A：换线路动客户端配置之前看它开没开，要的是这次调用之后才开始的那一轮。
   it('answers a fresh scan with an inventory taken after the call, never the cached or in-flight one', async () => {
     const f = fixture()
-    f.setInventory([candidate('opencode')])
+    f.setInventory([candidate('claudeDesktop')])
     await f.runtime.scan()
-    f.setInventory([candidate('opencode', { running: true })])
-    expect((await f.runtime.scan())[2].running).toBe(false)
-    expect((await f.runtime.scan({ fresh: true }))[2].running).toBe(true)
+    f.setInventory([candidate('claudeDesktop', { running: true })])
+    expect((await f.runtime.scan())[1].running).toBe(false)
+    expect((await f.runtime.scan({ fresh: true }))[1].running).toBe(true)
     expect(f.execute).toHaveBeenCalledTimes(2)
 
-    // 盘点已经在跑，客户这时才把 OpenCode 关掉：正在跑的那次读的是关之前的，fresh 等它跑完再盘点一轮。
+    // 盘点已经在跑，客户这时才把 Claude Desktop 关掉：正在跑的那次读的是关之前的，fresh 等它跑完再盘点一轮。
     const gate = deferred<ReturnType<typeof commandResult>>()
     f.execute.mockImplementationOnce(() => gate.promise)
     const inFlight = f.runtime.scan({ force: true })
-    f.setInventory([candidate('opencode')])
+    f.setInventory([candidate('claudeDesktop')])
     const fresh = f.runtime.scan({ fresh: true })
     const forced = f.runtime.scan({ force: true })
-    gate.resolve(commandResult({ executable: powershell, argv: [] }, JSON.stringify({ clients: [candidate('opencode', { running: true })], errors: {} })))
-    expect((await inFlight)[2].running).toBe(true)
-    expect((await fresh)[2].running).toBe(false)
+    gate.resolve(commandResult({ executable: powershell, argv: [] }, JSON.stringify({ clients: [candidate('claudeDesktop', { running: true })], errors: {} })))
+    expect((await inFlight)[1].running).toBe(true)
+    expect((await fresh)[1].running).toBe(false)
     // 同时等着的两次并进同一轮新的，不各盘点一遍。
-    expect((await forced)[2].running).toBe(false)
+    expect((await forced)[1].running).toBe(false)
     expect(f.execute).toHaveBeenCalledTimes(4)
   })
 
@@ -425,15 +440,15 @@ describe('external desktop client lifecycle', () => {
     const gate = deferred<ReturnType<typeof commandResult>>()
     f.execute.mockImplementationOnce(() => gate.promise)
     const startup = f.runtime.scan()
-    f.setInventory([candidate('opencode')])
+    f.setInventory([candidate('claudeDesktop')])
     const recheck = f.runtime.scan({ force: true })
     expect(recheck).not.toBe(startup)
     gate.resolve(commandResult({ executable: powershell, argv: [] }, '{"clients":[],"errors":{}}'))
-    expect((await startup)[2].installed).toBe(false)
-    expect((await recheck)[2].installed).toBe(true)
+    expect((await startup)[1].installed).toBe(false)
+    expect((await recheck)[1].installed).toBe(true)
     expect(f.execute).toHaveBeenCalledTimes(2)
     // 等完那一轮新的成了缓存：之后的普通读取不再盘点。
-    expect((await f.runtime.scan())[2].installed).toBe(true)
+    expect((await f.runtime.scan())[1].installed).toBe(true)
     expect(f.execute).toHaveBeenCalledTimes(2)
   })
 
@@ -442,61 +457,61 @@ describe('external desktop client lifecycle', () => {
     const gate = deferred<ReturnType<typeof commandResult>>()
     f.execute.mockImplementationOnce(() => gate.promise)
     const stale = f.runtime.scan()
-    f.setInventory([candidate('opencode')])
-    await f.runtime.install('opencode')
+    f.setInventory([candidate('claudeDesktop')])
+    await f.runtime.install('claudeDesktop')
     // 装完以后界面那次普通刷新和「确认连接」前那次读取：都不该拿到装好之前起的那一轮。
     const refresh = f.runtime.scan()
     const beforeSave = f.runtime.scan()
     expect(refresh).not.toBe(stale)
     gate.resolve(commandResult({ executable: powershell, argv: [] }, '{"clients":[],"errors":{}}'))
-    expect((await stale)[2].installed).toBe(false)
-    expect((await refresh)[2].installed).toBe(true)
-    expect((await beforeSave)[2].installed).toBe(true)
+    expect((await stale)[1].installed).toBe(false)
+    expect((await refresh)[1].installed).toBe(true)
+    expect((await beforeSave)[1].installed).toBe(true)
     const scans = f.execute.mock.calls.filter(([spec]) => spec.executable === powershell).length
     // 只是排在后面，不是每来一个就多盘点一轮。
-    expect((await f.runtime.scan())[2].installed).toBe(true)
+    expect((await f.runtime.scan())[1].installed).toBe(true)
     expect(f.execute.mock.calls.filter(([spec]) => spec.executable === powershell)).toHaveLength(scans)
   })
 
   it('still lets a quiet refresh after a launch see the client running when a scan was already in flight', async () => {
     const f = fixture()
-    f.setInventory([candidate('opencode')])
+    f.setInventory([candidate('claudeDesktop')])
     await f.runtime.scan()
     const gate = deferred<ReturnType<typeof commandResult>>()
-    const inventory = JSON.stringify({ clients: [candidate('opencode')], errors: {} })
+    const inventory = JSON.stringify({ clients: [candidate('claudeDesktop')], errors: {} })
     f.execute.mockImplementationOnce(() => gate.promise)
     const stale = f.runtime.scan({ force: true })
-    await f.runtime.launch('opencode')
-    f.setInventory([candidate('opencode', { running: true })])
+    await f.runtime.launch('claudeDesktop')
+    f.setInventory([candidate('claudeDesktop', { running: true })])
     const quiet = f.runtime.scan()
     gate.resolve(commandResult({ executable: powershell, argv: [] }, inventory))
-    expect((await stale)[2].running).toBe(false)
-    expect((await quiet)[2].running).toBe(true)
+    expect((await stale)[1].running).toBe(false)
+    expect((await quiet)[1].running).toBe(true)
   })
 
   it('does not cache a scan that could not tell whether a client is installed', async () => {
     const f = fixture()
     f.execute.mockRejectedValueOnce(new Error('PowerShell probe timed out'))
     expect((await f.runtime.scan()).every((status) => status.detectionError)).toBe(true)
-    f.setInventory([candidate('opencode')])
-    expect((await f.runtime.scan())[2]).toMatchObject({ installed: true, detectionError: null })
+    f.setInventory([candidate('claudeDesktop')])
+    expect((await f.runtime.scan())[1]).toMatchObject({ installed: true, detectionError: null })
     expect(f.execute).toHaveBeenCalledTimes(2)
   })
 
   it('forgets the cached inventory after installing or launching a client, even when the scan was in flight', async () => {
     const f = fixture()
-    f.setInventory([candidate('opencode')])
+    f.setInventory([candidate('claudeDesktop')])
     await f.runtime.scan()
-    await f.runtime.launch('opencode')
-    f.setInventory([candidate('opencode', { running: true })])
-    expect((await f.runtime.scan())[2].running).toBe(true)
+    await f.runtime.launch('claudeDesktop')
+    f.setInventory([candidate('claudeDesktop', { running: true })])
+    expect((await f.runtime.scan())[1].running).toBe(true)
 
     const gate = deferred<ReturnType<typeof commandResult>>()
     f.execute.mockImplementationOnce(() => gate.promise)
     const stale = f.runtime.scan({ force: true })
-    f.setInventory([candidate('opencode'), candidate('workbuddy')])
+    f.setInventory([candidate('claudeDesktop'), candidate('workbuddy')])
     await f.runtime.install('workbuddy')
-    gate.resolve(commandResult({ executable: powershell, argv: [] }, JSON.stringify({ clients: [candidate('opencode')], errors: {} })))
+    gate.resolve(commandResult({ executable: powershell, argv: [] }, JSON.stringify({ clients: [candidate('claudeDesktop')], errors: {} })))
     expect((await stale)[0].installed).toBe(false)
     expect((await f.runtime.scan())[0].installed).toBe(true)
   })
@@ -644,32 +659,32 @@ describe('external desktop client lifecycle', () => {
 
   it('keeps a per-tool AppX failure from hiding other clients', async () => {
     const f = fixture()
-    f.setInventory([candidate('opencode')], { claudeDesktop: 'AppX unavailable' })
+    f.setInventory([candidate('workbuddy')], { claudeDesktop: 'AppX unavailable' })
     const statuses = await f.runtime.scan()
     expect(statuses[1]).toMatchObject({ installed: false, detectionError: 'AppX unavailable' })
-    expect(statuses[2]).toMatchObject({ installed: true, detectionError: null })
+    expect(statuses[0]).toMatchObject({ installed: true, detectionError: null })
   })
 
   it.each([
-    { path: '\\\\attacker\\share\\OpenCode.exe' },
-    { path: 'C:\\Users\\Tester\\OpenCode.exe:payload.exe' },
+    { path: '\\\\attacker\\share\\Claude.exe' },
+    { path: 'C:\\Users\\Tester\\Claude.exe:payload.exe' },
     { path: 'C:\\Users\\Tester\\cmd.exe' },
     { signatureStatus: 'HashMismatch' },
     { signatureStatus: 'NotSigned' },
     { signatureSubject: 'CN=Attacker, O=Attacker' },
-    { signatureSubject: 'CN="Anomaly Innovations, Inc https://anoma.ly/.evil"' },
+    { signatureSubject: 'CN="Anthropic, PBC.evil", O="Anthropic, PBC.evil"' },
   ])('refuses unsafe executable locations or signatures: %j', async (extra) => {
     const f = fixture()
-    f.setInventory([candidate('opencode', extra)])
-    expect((await f.runtime.scan())[2]).toMatchObject({ installed: false, launchSupported: false, detectionError: expect.any(String) })
-    await expect(f.runtime.launch('opencode')).rejects.toThrow()
+    f.setInventory([candidate('claudeDesktop', extra)])
+    expect((await f.runtime.scan())[1]).toMatchObject({ installed: false, launchSupported: false, detectionError: expect.any(String) })
+    await expect(f.runtime.launch('claudeDesktop')).rejects.toThrow()
     expect(f.launchProcess).not.toHaveBeenCalled()
   })
 
   it('refuses redirected paths even if the executable has an expected name', async () => {
-    const f = fixture({ verifyPath: async () => 'C:\\redirected\\OpenCode.exe' })
-    f.setInventory([candidate('opencode')])
-    expect((await f.runtime.scan())[2].detectionError).toContain('符号链接')
+    const f = fixture({ verifyPath: async () => 'C:\\redirected\\Claude.exe' })
+    f.setInventory([candidate('claudeDesktop')])
+    expect((await f.runtime.scan())[1].detectionError).toContain('符号链接')
   })
 
   it.each([
@@ -712,14 +727,16 @@ describe('external desktop client lifecycle', () => {
     expect((await f.runtime.scan())[1].detectionError).toBe(expected)
   })
 
-  it('reports unavailable winget for clients without an official fallback, without consulting a PATH alias', async () => {
+  // 只有已下架的 OpenCode 没有别的路（yoyo 2026-12-06）：还在管的两家都用不上「装不了」那句。
+  it('shows no client the missing-winget hint, without consulting a PATH alias', async () => {
     const f = fixture({ resolveWingetExecutable: async () => ({ executable: null, reason: 'Microsoft App Installer missing' }) })
-    expect((await f.runtime.scan())[2]).toMatchObject({ installSupported: false, installHint: externalClientWingetUnavailableHint })
-    await expect(f.runtime.install('opencode')).rejects.toThrow(externalClientWingetUnavailableHint)
+    expect((await f.runtime.scan()).map((status) => [status.tool, status.installSupported, status.installHint])).toEqual([
+      ['workbuddy', false, null], ['claudeDesktop', true, null],
+    ])
     expect(f.execute.mock.calls.some(([spec]) => /winget/i.test(spec.executable))).toBe(false)
   })
 
-  it('keeps the raw winget failure out of the hint and logs it once per distinct reason', async () => {
+  it('keeps the raw winget failure off the cards and logs it once per distinct reason', async () => {
     const onWingetUnavailable = vi.fn()
     let reason = "系统级 winget 解析失败：ENOENT: no such file or directory, realpath 'C:\\Program Files\\WindowsApps\\x\\winget.exe'"
     let clock = 0
@@ -728,9 +745,8 @@ describe('external desktop client lifecycle', () => {
       onWingetUnavailable, now: () => clock,
     })
     const statuses = await f.runtime.scan()
-    expect(statuses[2].installHint).toBe(externalClientWingetUnavailableHint)
-    expect(statuses[2].installHint).not.toMatch(/winget|ENOENT|App Installer/i)
-    expect(statuses.map((entry) => entry.officialDownloadUrl)).toEqual([null, null, 'https://opencode.ai/desktop'])
+    expect(statuses.map((entry) => entry.installHint)).toEqual([null, null])
+    expect(statuses.map((entry) => entry.officialDownloadUrl)).toEqual([null, null])
     clock += 10 * 60_000
     await f.runtime.scan({ force: true })
     expect(onWingetUnavailable.mock.calls).toEqual([[reason]])
@@ -817,16 +833,16 @@ describe('external desktop client lifecycle', () => {
   // 跟登记的先后无关；首页显示、打开用的是先认出来的那份。
   it('counts either of two installs of the same edition as running, whichever record comes first', async () => {
     const f = fixture()
-    const mine = candidate('opencode')
-    const machine = candidate('opencode', { path: 'C:\\Program Files\\OpenCode\\OpenCode.exe' })
-    const opencode = async () => (await f.runtime.scan({ force: true })).find((status) => status.tool === 'opencode')
+    const mine = candidate('claudeDesktop')
+    const machine = candidate('claudeDesktop', { path: 'C:\\Program Files\\Claude\\Claude.exe' })
+    const claude = async () => (await f.runtime.scan({ force: true })).find((status) => status.tool === 'claudeDesktop')
     for (const [first, second] of [[mine, machine], [machine, mine]]) {
       f.setInventory([first, { ...second, running: true }])
-      expect(await opencode()).toMatchObject({ installed: true, path: first.path, running: true, detectionError: null })
+      expect(await claude()).toMatchObject({ installed: true, path: first.path, running: true, detectionError: null })
       f.setInventory([{ ...first, running: true }, second])
-      expect(await opencode()).toMatchObject({ installed: true, path: first.path, running: true })
+      expect(await claude()).toMatchObject({ installed: true, path: first.path, running: true })
       f.setInventory([first, second])
-      expect(await opencode()).toMatchObject({ installed: true, path: first.path, running: false })
+      expect(await claude()).toMatchObject({ installed: true, path: first.path, running: false })
     }
   })
 
@@ -865,7 +881,7 @@ describe('external desktop client lifecycle', () => {
       expect(script).toContain("@{ tool='workbuddy'; edition='domestic'; code='BFD312E9-1019-4F57-9F44-F86246833B50';")
       expect(script).toContain("@{ tool='workbuddy'; edition='overseas'; code='C02C88CB-5DAE-4330-AEC1-572CFD048A59';")
       expect(script).toContain("exe='WorkBuddyAI.exe'")
-      expect(script).toContain('Get-Process -Name WorkBuddy,WorkBuddyAI,Claude,OpenCode')
+      expect(script).toContain('Get-Process -Name WorkBuddy,WorkBuddyAI,Claude')
       const names = [...script.matchAll(/@\{ tool='workbuddy'; edition='(\w+)'; code='[^']+'; name='([^']+)'/g)].map((match) => [match[1], new RegExp(match[2], 'i')] as const)
       expect(names.map(([edition]) => edition)).toEqual(['domestic', 'overseas'])
       const [[, domestic], [, overseas]] = names
@@ -939,7 +955,7 @@ describe('external desktop client lifecycle', () => {
     f.setInventory([appx()])
     await f.runtime.launch('claudeDesktop')
     expect(f.launchProcess).toHaveBeenCalledWith(expect.objectContaining({ executable: explorer, argv: ['shell:AppsFolder\\Claude_pzs8sxrjxfjjc!Claude'] }))
-    expect(queue.snapshot()).toEqual({ activeKey: 'cli:install:claude', pendingKeys: [] })
+    expect(queue.snapshot()).toEqual({ activeKeys: ['cli:install:claude'], pendingKeys: [] })
     gate.resolve()
     await otherInstall
   })
@@ -1147,13 +1163,13 @@ describe('external desktop client lifecycle', () => {
   it('limits Windows installation to available official architectures', async () => {
     const f = fixture({ architecture: 'arm64' })
     const statuses = await f.runtime.scan()
-    expect(statuses.map((status) => status.installSupported)).toEqual([false, true, true])
+    expect(statuses.map((status) => status.installSupported)).toEqual([false, true])
     // WorkBuddy 在哪种电脑上都一样：不装、不给下载，没装时首页只说装好后会自动连上（yoyo 2026-11-18「改」）。
     expect(statuses[0].installHint).toBeNull()
     expect(statuses[0].officialDownloadUrl).toBeNull()
     const ia32 = await fixture({ architecture: 'ia32' }).runtime.scan()
-    expect(ia32.map((status) => status.installSupported)).toEqual([false, false, false])
-    expect(ia32[2].installHint).toContain('处理器架构')
+    expect(ia32.map((status) => status.installSupported)).toEqual([false, false])
+    expect(ia32[1].installHint).toContain('处理器架构')
   })
 
   it('does not claim official Linux WorkBuddy or Claude Desktop installation support', async () => {
@@ -1580,26 +1596,26 @@ describe('macOS external desktop lifecycle', () => {
     })
     return { execute, runtime: createExternalClientRuntime({ platform: 'darwin', architecture: 'arm64', userHome: '/Users/tester', runCommand: execute, verifyPath, getuid: () => 501, ...extra }) }
   }
-  /** OpenCode 还没装、装完才出现在「应用程序」里的那台 Mac。 */
+  /** Claude Desktop 还没装、装完才出现在「应用程序」里的那台 Mac。 */
   function macInstallFixture(extra: ExternalClientRuntimeOptions = {}) {
     let placed = false
     const execute = vi.fn<typeof runCommand>(async (spec) => {
-      if (spec.executable === '/usr/bin/plutil') return commandResult(spec, JSON.stringify({ CFBundleIdentifier: 'ai.opencode.desktop', CFBundleShortVersionString: '1.18.34' }))
+      if (spec.executable === '/usr/bin/plutil') return commandResult(spec, JSON.stringify({ CFBundleIdentifier: 'com.anthropic.claudefordesktop', CFBundleShortVersionString: '1.18.34' }))
       return commandResult(spec)
     })
     const verifyPath = vi.fn(async (candidate: string) => {
-      if (placed && candidate.startsWith('/Applications/OpenCode.app')) return candidate
+      if (placed && candidate.startsWith('/Applications/Claude.app')) return candidate
       throw Object.assign(new Error('missing'), { code: 'ENOENT' })
     })
     const installMacosDesktopApp = vi.fn<NonNullable<ExternalClientRuntimeOptions['installMacosDesktopApp']>>(async (options) => {
       // The installer takes the download route itself, and only for the vendor's package.
       await (options.withVendorDownloadRoute ?? ((operation: () => Promise<void>) => operation()))(async () => {
-        options.onProgress?.({ phase: 'downloading', message: '正在下载 OpenCode 1.18.34', percent: 40 })
+        options.onProgress?.({ phase: 'downloading', message: '正在下载 Claude Desktop 1.18.34', percent: 40 })
       })
       await options.runProcess({ executable: '/usr/bin/codesign', argv: ['--verify'], timeoutMs: 1_000 })
       options.onProgress?.({ phase: 'installing', message: '正在放入「应用程序」', percent: null })
       placed = true
-      return { version: '1.18.34', path: '/Applications/OpenCode.app' }
+      return { version: '1.18.34', path: '/Applications/Claude.app' }
     })
     const assertDiskSpace = vi.fn(async (_subject: string) => undefined)
     const routed: string[] = []
@@ -1614,14 +1630,12 @@ describe('macOS external desktop lifecycle', () => {
   it('offers one-click installation only for clients whose official Mac package has been verified', async () => {
     const f = macInstallFixture()
     const statuses = await f.runtime.scan()
-    expect(statuses.map((status) => [status.tool, status.installSupported])).toEqual([['workbuddy', false], ['claudeDesktop', true], ['opencode', true]])
+    expect(statuses.map((status) => [status.tool, status.installSupported])).toEqual([['workbuddy', false], ['claudeDesktop', true]])
     expect(statuses[1].installHint).toBeNull()
-    expect(statuses[2].installHint).toBeNull()
     expect(statuses[0].installHint).toBeNull()
     // A bundle installed as root would belong to root, and the customer could never update it.
     const root = macInstallFixture({ getuid: () => 0 })
-    expect((await root.runtime.scan()).map((status) => status.installSupported)).toEqual([false, false, false])
-    await expect(root.runtime.install('opencode')).rejects.toThrow('官网下载')
+    expect((await root.runtime.scan()).map((status) => status.installSupported)).toEqual([false, false])
     await expect(root.runtime.install('claudeDesktop')).rejects.toThrow('官网下载')
     expect(root.installMacosDesktopApp).not.toHaveBeenCalled()
   })
@@ -1647,28 +1661,28 @@ describe('macOS external desktop lifecycle', () => {
     expect(status).toMatchObject({ tool: 'claudeDesktop', installed: true, version: '2.19675.0', path: '/Applications/Claude.app' })
     expect(installMacosDesktopApp).toHaveBeenCalledWith(expect.objectContaining({ tool: 'claudeDesktop', architecture: 'x64', userHome: '/Users/tester' }))
   })
-  it('installs OpenCode from its official package inside the download route, then verifies it like any detected app', async () => {
+  it('installs Claude Desktop from its official package inside the download route, then verifies it like any detected app', async () => {
     const f = macInstallFixture()
     const progress: string[] = []
-    const status = await f.runtime.install('opencode', (event) => progress.push(event.message))
-    expect(status).toMatchObject({ tool: 'opencode', installed: true, version: '1.18.34', path: '/Applications/OpenCode.app' })
-    expect(f.assertDiskSpace).toHaveBeenCalledWith('OpenCode 安装失败')
+    const status = await f.runtime.install('claudeDesktop', (event) => progress.push(event.message))
+    expect(status).toMatchObject({ tool: 'claudeDesktop', installed: true, version: '1.18.34', path: '/Applications/Claude.app' })
+    expect(f.assertDiskSpace).toHaveBeenCalledWith('Claude Desktop 安装失败')
     expect(f.routed).toEqual(['start', 'end'])
-    expect(f.installMacosDesktopApp).toHaveBeenCalledWith(expect.objectContaining({ tool: 'opencode', architecture: 'arm64', userHome: '/Users/tester', withVendorDownloadRoute: expect.any(Function) }))
+    expect(f.installMacosDesktopApp).toHaveBeenCalledWith(expect.objectContaining({ tool: 'claudeDesktop', architecture: 'arm64', userHome: '/Users/tester', withVendorDownloadRoute: expect.any(Function) }))
     expect(f.installMacosDesktopApp.mock.calls[0][0].bucket).toBeUndefined()
     expect(progress).toEqual([
-      'OpenCode 已加入安装队列', '正在检测 OpenCode', '正在下载 OpenCode 1.18.34', '正在放入「应用程序」',
-      '正在验证安装结果', 'OpenCode 安装完成',
+      'Claude Desktop 已加入安装队列', '正在检测 Claude Desktop', '正在下载 Claude Desktop 1.18.34', '正在放入「应用程序」',
+      '正在验证安装结果', 'Claude Desktop 安装完成',
     ])
     // The installer's own checks run through the same runner, never claiming trustedOnly on darwin.
     expect(f.execute).toHaveBeenCalledWith({ executable: '/usr/bin/codesign', argv: ['--verify'] }, expect.objectContaining({ trustedOnly: false, timeoutMs: 1_000 }))
     for (const [, options] of f.execute.mock.calls) expect(options?.trustedOnly).toBe(false)
-    expect(f.execute.mock.calls.some(([spec]) => spec.executable === '/usr/sbin/spctl' && spec.argv.at(-1) === '/Applications/OpenCode.app')).toBe(true)
+    expect(f.execute.mock.calls.some(([spec]) => spec.executable === '/usr/sbin/spctl' && spec.argv.at(-1) === '/Applications/Claude.app')).toBe(true)
   })
   it('hands the bucket and the download route to the Mac installer, which decides which package each applies to', async () => {
     const onFallback = vi.fn()
     const f = macInstallFixture({ bucketDownloads: { onFallback } })
-    await f.runtime.install('opencode')
+    await f.runtime.install('claudeDesktop')
     expect(f.installMacosDesktopApp).toHaveBeenCalledWith(expect.objectContaining({ bucket: { onFallback }, withVendorDownloadRoute: expect.any(Function) }))
   })
   it('stops a Mac install at any step when the customer cancels, even while the app is being moved into place', async () => {
@@ -1680,40 +1694,40 @@ describe('macOS external desktop lifecycle', () => {
       placing.resolve()
       return untilAborted(options.signal)
     } })
-    const install = f.runtime.install('opencode')
+    const install = f.runtime.install('claudeDesktop')
     await placing.promise
-    expect(f.runtime.cancelInstall('opencode')).toEqual({ cancelled: true, reason: null })
-    await expect(install).rejects.toThrow('OpenCode 安装已取消')
+    expect(f.runtime.cancelInstall('claudeDesktop')).toEqual({ cancelled: true, reason: null })
+    await expect(install).rejects.toThrow('Claude Desktop 安装已取消')
     // The installer's own processes listen to the same cancel.
     expect(f.execute.mock.calls.find(([spec]) => spec.executable === '/usr/bin/sw_vers')?.[1]?.signal?.aborted).toBe(true)
   })
   it('checks the disk before anything is downloaded and passes the installer failure on unchanged', async () => {
     const short = macInstallFixture({ assertDiskSpace: async (subject) => { throw new Error(`${subject}：磁盘空间不足`) } })
-    await expect(short.runtime.install('opencode')).rejects.toThrow('OpenCode 安装失败：磁盘空间不足')
+    await expect(short.runtime.install('claudeDesktop')).rejects.toThrow('Claude Desktop 安装失败：磁盘空间不足')
     expect(short.installMacosDesktopApp).not.toHaveBeenCalled()
-    const failure = Object.assign(new Error('OpenCode 下载失败，请检查网络后再次点击「安装」。'), { detail: 'fetch failed' })
+    const failure = Object.assign(new Error('Claude Desktop 下载失败，请检查网络后再次点击「安装」。'), { detail: 'fetch failed' })
     const failing = macInstallFixture({ installMacosDesktopApp: async () => { throw failure } })
-    await expect(failing.runtime.install('opencode')).rejects.toBe(failure)
+    await expect(failing.runtime.install('claudeDesktop')).rejects.toBe(failure)
   })
-  /** OpenCode 1.18.30 装在「应用程序」里，存储桶里有 1.18.34。 */
+  /** Claude Desktop 1.18.30 装在「应用程序」里，存储桶里有 1.18.34。 */
   function macUpdateFixture(extra: ExternalClientRuntimeOptions = {}) {
     let installedVersion = '1.18.30'
     let running = ''
     const execute = vi.fn<typeof runCommand>(async (spec) => {
-      if (spec.executable === '/usr/bin/plutil') return commandResult(spec, JSON.stringify({ CFBundleIdentifier: 'ai.opencode.desktop', CFBundleShortVersionString: installedVersion }))
+      if (spec.executable === '/usr/bin/plutil') return commandResult(spec, JSON.stringify({ CFBundleIdentifier: 'com.anthropic.claudefordesktop', CFBundleShortVersionString: installedVersion }))
       if (spec.executable === '/bin/ps') return commandResult(spec, running)
       return commandResult(spec)
     })
     const verifyPath = vi.fn(async (candidate: string) => {
-      if (candidate.startsWith('/Applications/OpenCode.app')) return candidate
+      if (candidate.startsWith('/Applications/Claude.app')) return candidate
       throw Object.assign(new Error('missing'), { code: 'ENOENT' })
     })
     const latest = vi.fn(async () => '1.18.34')
     const installMacosDesktopApp = vi.fn<NonNullable<ExternalClientRuntimeOptions['installMacosDesktopApp']>>(async (options) => {
-      options.onProgress?.({ phase: 'downloading', message: '正在下载 OpenCode 1.18.34', percent: 40 })
+      options.onProgress?.({ phase: 'downloading', message: '正在下载 Claude Desktop 1.18.34', percent: 40 })
       await options.replace?.beforeReplace()
       installedVersion = '1.18.34'
-      return { version: '1.18.34', path: '/Applications/OpenCode.app' }
+      return { version: '1.18.34', path: '/Applications/Claude.app' }
     })
     const runtime = createExternalClientRuntime({
       platform: 'darwin', architecture: 'arm64', userHome: '/Users/tester', runCommand: execute, verifyPath, getuid: () => 501,
@@ -1722,44 +1736,44 @@ describe('macOS external desktop lifecycle', () => {
       quitMacosDesktopApp: { kill: () => { running = '' }, wait: async () => undefined },
       ...extra,
     })
-    return { execute, runtime, installMacosDesktopApp, latest, open: () => { running = '  4242   501 /Applications/OpenCode.app/Contents/MacOS/OpenCode\n' } }
+    return { execute, runtime, installMacosDesktopApp, latest, open: () => { running = '  4242   501 /Applications/Claude.app/Contents/MacOS/Claude\n' } }
   }
   it('offers the bucket version on an installed Mac client only, and not at all without the lookup', async () => {
     const f = macUpdateFixture()
     const statuses = await f.runtime.scan()
-    expect(statuses.find((status) => status.tool === 'opencode')).toMatchObject({ installed: true, version: '1.18.30', latestVersion: '1.18.34', updateAvailable: true })
+    expect(statuses.find((status) => status.tool === 'claudeDesktop')).toMatchObject({ installed: true, version: '1.18.30', latestVersion: '1.18.34', updateAvailable: true })
     // Claude Desktop and WorkBuddy are not installed here: nothing to compare.
-    expect(statuses.filter((status) => status.tool !== 'opencode').every((status) => status.latestVersion === undefined)).toBe(true)
+    expect(statuses.filter((status) => status.tool !== 'claudeDesktop').every((status) => status.latestVersion === undefined)).toBe(true)
     expect(f.latest).toHaveBeenCalledTimes(1)
-    expect(f.latest).toHaveBeenCalledWith('opencode', 'arm64')
+    expect(f.latest).toHaveBeenCalledWith('claudeDesktop', 'arm64')
 
     const off = macUpdateFixture({ latestMacosDesktopVersions: undefined })
-    const opencode = (await off.runtime.scan()).find((status) => status.tool === 'opencode')
-    expect(opencode?.latestVersion).toBeUndefined()
-    expect(opencode?.updateAvailable).toBeUndefined()
+    const claude = (await off.runtime.scan()).find((status) => status.tool === 'claudeDesktop')
+    expect(claude?.latestVersion).toBeUndefined()
+    expect(claude?.updateAvailable).toBeUndefined()
   })
   it('replaces the installed client when asked to update, and installs nothing when only asked to install', async () => {
     const f = macUpdateFixture()
-    await expect(f.runtime.install('opencode')).resolves.toMatchObject({ installed: true, version: '1.18.30' })
+    await expect(f.runtime.install('claudeDesktop')).resolves.toMatchObject({ installed: true, version: '1.18.30' })
     expect(f.installMacosDesktopApp).not.toHaveBeenCalled()
 
     const progress: string[] = []
-    const status = await f.runtime.install('opencode', (event) => progress.push(event.message), { update: true, closeRunning: false })
+    const status = await f.runtime.install('claudeDesktop', (event) => progress.push(event.message), { update: true, closeRunning: false })
     expect(status).toMatchObject({ installed: true, version: '1.18.34', latestVersion: '1.18.34', updateAvailable: false })
     expect(f.installMacosDesktopApp).toHaveBeenCalledWith(expect.objectContaining({
-      tool: 'opencode', architecture: 'arm64',
-      replace: { installedPath: '/Applications/OpenCode.app', installedVersion: '1.18.30', beforeReplace: expect.any(Function), onReplaceStarting: expect.any(Function) },
+      tool: 'claudeDesktop', architecture: 'arm64',
+      replace: { installedPath: '/Applications/Claude.app', installedVersion: '1.18.30', beforeReplace: expect.any(Function), onReplaceStarting: expect.any(Function) },
     }))
-    expect(progress.at(-1)).toBe('OpenCode 已更新到 v1.18.34')
+    expect(progress.at(-1)).toBe('Claude Desktop 已更新到 v1.18.34')
   })
   it('closes a running client only when the customer agreed to, and through the plain process list', async () => {
     const refused = macUpdateFixture()
     refused.open()
-    await expect(refused.runtime.install('opencode', undefined, { update: true, closeRunning: false })).rejects.toThrow('客户没同意关掉它')
+    await expect(refused.runtime.install('claudeDesktop', undefined, { update: true, closeRunning: false })).rejects.toThrow('客户没同意关掉它')
 
     const agreed = macUpdateFixture()
     agreed.open()
-    await expect(agreed.runtime.install('opencode', undefined, { update: true, closeRunning: true })).resolves.toMatchObject({ version: '1.18.34' })
+    await expect(agreed.runtime.install('claudeDesktop', undefined, { update: true, closeRunning: true })).resolves.toMatchObject({ version: '1.18.34' })
     const listing = agreed.execute.mock.calls.find(([spec]) => spec.executable === '/bin/ps' && spec.argv.includes('pid=,uid=,comm='))
     expect(listing?.[0]).toEqual({ executable: '/bin/ps', argv: ['-axo', 'pid=,uid=,comm='] })
     expect(listing?.[1]?.trustedOnly).toBe(false)
@@ -1769,31 +1783,31 @@ describe('macOS external desktop lifecycle', () => {
     const f = macUpdateFixture({ installMacosDesktopApp: async (options) => {
       await options.replace?.beforeReplace()
       options.replace?.onReplaceStarting?.()
-      refusal = f.runtime.cancelInstall('opencode')
-      return { version: '1.18.34', path: '/Applications/OpenCode.app' }
+      refusal = f.runtime.cancelInstall('claudeDesktop')
+      return { version: '1.18.34', path: '/Applications/Claude.app' }
     } })
-    await expect(f.runtime.install('opencode', undefined, { update: true, closeRunning: false })).resolves.toMatchObject({ installed: true })
-    expect(refusal).toEqual({ cancelled: false, reason: '正在安装 OpenCode，此步骤中断将留下未安装完成的程序，请等待安装结束。' })
+    await expect(f.runtime.install('claudeDesktop', undefined, { update: true, closeRunning: false })).resolves.toMatchObject({ installed: true })
+    expect(refusal).toEqual({ cancelled: false, reason: '正在安装 Claude Desktop，此步骤中断将留下未安装完成的程序，请等待安装结束。' })
   })
   it('does not close a running client for a cancel accepted before the swap began (F03)', async () => {
     const kill = vi.fn()
     const f = macUpdateFixture({
       quitMacosDesktopApp: { kill, wait: async () => undefined },
       installMacosDesktopApp: async (options) => {
-        expect(f.runtime.cancelInstall('opencode')).toEqual({ cancelled: true, reason: null })
+        expect(f.runtime.cancelInstall('claudeDesktop')).toEqual({ cancelled: true, reason: null })
         await options.replace?.beforeReplace()
-        return { version: '1.18.34', path: '/Applications/OpenCode.app' }
+        return { version: '1.18.34', path: '/Applications/Claude.app' }
       },
     })
     f.open()
-    await expect(f.runtime.install('opencode', undefined, { update: true, closeRunning: true })).rejects.toThrow('OpenCode 安装已取消')
+    await expect(f.runtime.install('claudeDesktop', undefined, { update: true, closeRunning: true })).rejects.toThrow('Claude Desktop 安装已取消')
     expect(kill).not.toHaveBeenCalled()
   })
   it('says so when the update found nothing newer to put in', async () => {
     const progress: string[] = []
-    const f = macUpdateFixture({ installMacosDesktopApp: async () => ({ version: '1.18.30', path: '/Applications/OpenCode.app', unchanged: true }) })
-    await f.runtime.install('opencode', (event) => progress.push(event.message), { update: true, closeRunning: false })
-    expect(progress.at(-1)).toBe('OpenCode 已是最新版本，无需更新')
+    const f = macUpdateFixture({ installMacosDesktopApp: async () => ({ version: '1.18.30', path: '/Applications/Claude.app', unchanged: true }) })
+    await f.runtime.install('claudeDesktop', (event) => progress.push(event.message), { update: true, closeRunning: false })
+    expect(progress.at(-1)).toBe('Claude Desktop 已是最新版本，无需更新')
   })
   it('validates installed bundles with Gatekeeper and the verified WorkBuddy team, then launches through open', async () => {
     const f = macFixture()
@@ -1895,6 +1909,8 @@ describe('macOS external client signature checks', () => {
   const bundles: Record<ExternalToolId, string> = { workbuddy: '/Applications/WorkBuddy.app', claudeDesktop: '/Applications/Claude.app', opencode: '/Applications/OpenCode.app' }
   const bundleIds: Record<ExternalToolId, string> = { workbuddy: 'com.tencent.workbuddy.mac', claudeDesktop: 'com.anthropic.claudefordesktop', opencode: 'ai.opencode.desktop' }
   const tools = Object.keys(bundles) as ExternalToolId[]
+  /** 还在管的两家。OpenCode 2026-12-06 下架（yoyo「整个下架」）：装着也不再核它的签名。 */
+  const managed = externalToolIds
   /** 三家都装着的 Mac。rejected 里的包 spctl 不放行；touch 改一个文件的修改时间。 */
   function allInstalled(extra: ExternalClientRuntimeOptions = {}) {
     let clock = 1_000
@@ -1978,18 +1994,22 @@ describe('macOS external client signature checks', () => {
     expect(f.checks('workbuddy')).toEqual(['/usr/sbin/spctl', '/usr/bin/codesign'])
     f.execute.mockClear()
     await expect(f.runtime.install('claudeDesktop')).resolves.toMatchObject({ installed: true })
-    for (const tool of tools) expect(f.checks(tool).length, tool).toBeGreaterThan(0)
+    for (const tool of managed) expect(f.checks(tool).length, tool).toBeGreaterThan(0)
+    expect(f.checks('opencode')).toEqual([])
   })
 
   it('lets a display scan reuse a verification from the last few minutes while the bundle is unchanged', async () => {
     const f = allInstalled()
-    expect((await f.runtime.scan()).map((status) => status.installed)).toEqual([true, true, true])
+    expect((await f.runtime.scan()).map((status) => status.installed)).toEqual([true, true])
+    // 已下架的 OpenCode 装在「应用程序」里也不读、不核：检测不再为它花一点时间。
+    expect(f.checks('opencode')).toEqual([])
+    expect(f.execute.mock.calls.some(([spec]) => spec.argv.some((arg) => arg.startsWith(bundles.opencode)))).toBe(false)
     f.execute.mockClear()
     const statuses = await f.runtime.scan({ force: true })
-    expect(statuses.map((status) => [status.installed, status.detectionError])).toEqual([[true, null], [true, null], [true, null]])
+    expect(statuses.map((status) => [status.installed, status.detectionError])).toEqual([[true, null], [true, null]])
     for (const tool of tools) expect(f.checks(tool), tool).toEqual([])
     // 应用标识和「运行中」照旧每次现读。
-    expect(f.execute.mock.calls.filter(([spec]) => spec.executable === '/usr/bin/plutil')).toHaveLength(3)
+    expect(f.execute.mock.calls.filter(([spec]) => spec.executable === '/usr/bin/plutil')).toHaveLength(2)
     expect(f.execute.mock.calls.some(([spec]) => spec.executable === '/bin/ps')).toBe(true)
   })
 
@@ -1999,9 +2019,8 @@ describe('macOS external client signature checks', () => {
     f.execute.mockClear()
     await f.runtime.scan()
     expect(f.checks('workbuddy')).toEqual([])
-    // 另两家这之前没验过，照旧现验。
+    // 另一家这之前没验过，照旧现验。
     expect(f.checks('claudeDesktop')).toEqual(['/usr/sbin/spctl'])
-    expect(f.checks('opencode')).toEqual(['/usr/sbin/spctl'])
   })
 
   it('verifies again once the bundle changes or the few minutes are up', async () => {
@@ -2011,27 +2030,27 @@ describe('macOS external client signature checks', () => {
     f.execute.mockClear()
     await f.runtime.scan({ force: true })
     expect(f.checks('workbuddy')).toEqual(['/usr/sbin/spctl', '/usr/bin/codesign'])
-    expect(f.checks('opencode')).toEqual([])
+    expect(f.checks('claudeDesktop')).toEqual([])
 
     f.advance(5 * 60_000)
     f.execute.mockClear()
     await f.runtime.scan({ force: true })
-    for (const tool of tools) expect(f.checks(tool).length, tool).toBeGreaterThan(0)
+    for (const tool of managed) expect(f.checks(tool).length, tool).toBeGreaterThan(0)
   })
 
   it('forgets an earlier pass as soon as a fresh verification fails', async () => {
     const f = allInstalled()
     await f.runtime.scan()
-    f.rejected.add('/Applications/OpenCode.app')
-    await expect(f.runtime.launch('opencode')).rejects.toThrow('rejected by Gatekeeper')
+    f.rejected.add(bundles.claudeDesktop)
+    await expect(f.runtime.launch('claudeDesktop')).rejects.toThrow('rejected by Gatekeeper')
     f.execute.mockClear()
     const statuses = await f.runtime.scan({ force: true })
-    expect(statuses[2]).toMatchObject({ tool: 'opencode', installed: false, detectionError: 'rejected by Gatekeeper' })
-    expect(f.checks('opencode')).toEqual(['/usr/sbin/spctl'])
+    expect(statuses[1]).toMatchObject({ tool: 'claudeDesktop', installed: false, detectionError: 'rejected by Gatekeeper' })
+    expect(f.checks('claudeDesktop')).toEqual(['/usr/sbin/spctl'])
     f.rejected.clear()
     f.execute.mockClear()
-    expect((await f.runtime.scan({ force: true }))[2].installed).toBe(true)
-    expect(f.checks('opencode')).toEqual(['/usr/sbin/spctl'])
+    expect((await f.runtime.scan({ force: true }))[1].installed).toBe(true)
+    expect(f.checks('claudeDesktop')).toEqual(['/usr/sbin/spctl'])
   })
 
   it('verifies every time when the bundle names no main program to fingerprint', async () => {
@@ -2040,7 +2059,7 @@ describe('macOS external client signature checks', () => {
     await f.runtime.scan()
     f.execute.mockClear()
     await f.runtime.scan({ force: true })
-    for (const tool of tools) expect(f.checks(tool).length, tool).toBeGreaterThan(0)
+    for (const tool of managed) expect(f.checks(tool).length, tool).toBeGreaterThan(0)
   })
 
   // 第四十四批 D：苹果明说不放行时，首页那一行说的和 Windows 上签名不对时同一句；苹果的原话只进运行日志。
@@ -2105,11 +2124,11 @@ describe('macOS external client signature checks', () => {
     ['a timeout', commandFailure('/usr/sbin/spctl', 'TIMED_OUT', null), '命令执行时间过长，已中止：spctl'],
     ['any other exit code', commandFailure('/usr/sbin/spctl', 'EXIT_NON_ZERO', 1, 'spctl: internal error'), '命令执行失败（退出码 1）：spctl'],
   ] as const)('keeps %s as it was on screen, and still logs it', async (_case, failure, shown) => {
-    const f = oneRefused(bundles.opencode)
+    const f = oneRefused(bundles.claudeDesktop)
     f.fail(failure)
-    expect((await f.runtime.scan())[2]).toMatchObject({ tool: 'opencode', installed: false, detectionError: shown })
+    expect((await f.runtime.scan())[1]).toMatchObject({ tool: 'claudeDesktop', installed: false, detectionError: shown })
     expect(f.onMacVerificationFailed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      tool: 'opencode', command: 'spctl', code: failure.code, exitCode: failure.exitCode, output: failure.stderr,
+      tool: 'claudeDesktop', command: 'spctl', code: failure.code, exitCode: failure.exitCode, output: failure.stderr,
     }))
   })
 })

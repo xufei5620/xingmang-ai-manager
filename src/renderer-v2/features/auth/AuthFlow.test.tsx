@@ -43,16 +43,39 @@ describe('renderer-v2 account dialogs in the v4 layout', () => {
     expect(markup).toMatch(/我已阅读并同意<\/label><button[^>]*data-testid="auth-terms"[^>]*>《用户协议》<\/button>和<button[^>]*data-testid="auth-privacy"[^>]*>《隐私政策》</)
     expect(markup).toMatch(/class="auth-foot"><button[^>]*data-testid="login-submit"[^>]*><span>登录<\/span><\/button><div class="auth-alt">/)
     expect(markup).toMatch(/没有账号？<button[^>]*data-testid="login-register"[^>]*>注册新账号</)
-    expect(markup).toContain('data-testid="auth-source-expand"')
     expect(markup).toContain('data-testid="auth-connection-settings"')
   })
 
-  it('offers no sign-up from a history account, which cannot register', () => {
-    const markup = render(false, { initialSiteId: 'solov-api' })
-    expect(markup).toContain('登录历史账号')
-    expect(markup).toContain('data-testid="auth-source"')
+  // 两套包互不提对方、互不引导（yoyo 2026-12-04：「星芒站点不要再有历史站的任何信息」「历史站也不用引导星芒站」）。
+  it('takes only the main account in the main package and never mentions the history account (yoyo 2026-12-04)', () => {
+    for (const markup of [render(), render(false, { initialMode: 'recovery' }), render(false, { initialMode: 'register' })]) {
+      expect(markup).not.toContain('账号来源')
+      expect(markup).not.toContain('历史')
+      expect(markup).not.toContain('专用版')
+      expect(markup).not.toContain('auth-other-download')
+    }
+  })
+
+  it('takes only the history account in the history package and offers no sign-up there', () => {
+    const markup = render(false, { packageSite: 'api' })
+    expect(markup).toMatch(/<h2 id="[^"]+">登录历史账号<\/h2>/)
+    expect(markup).toContain('注册邮箱')
+    expect(markup).not.toContain('账号来源')
     expect(markup).not.toContain('login-register')
-    expect(markup).not.toContain('auth-source-expand')
+    expect(markup).not.toContain('注册新账号')
+    for (const page of [markup, render(false, { packageSite: 'api', initialMode: 'recovery' })]) {
+      expect(page).not.toContain('星芒账号')
+      expect(page).not.toContain('专用版')
+      expect(page).not.toContain('auth-other-download')
+    }
+  })
+
+  it('lands a sign-up request on the login in the history package, which cannot register', () => {
+    const markup = render(false, { packageSite: 'api', initialMode: 'register' })
+    expect(markup).toContain('data-testid="login-dialog"')
+    expect(markup).not.toContain('register-dialog')
+    expect(markup).not.toContain('注册历史账号')
+    expect(markup).not.toContain('注册星芒账号')
   })
 
   it('names the sign-up after what it does and points the waiting button at its new name', () => {
@@ -85,11 +108,10 @@ describe('renderer-v2 account dialogs in the v4 layout', () => {
     expect(markup).toContain('请填写注册邮箱，系统将发送包含重置码的邮件。')
     expect(markup).toMatch(/data-testid="forgot-send"[^>]*>.*发送重置邮件</)
     expect(markup).toMatch(/已想起密码？<button[^>]*data-testid="forgot-back-login"[^>]*>返回登录</)
-    expect(markup).toContain('找回历史账号的密码')
   })
 
   it('sends a history account to its website with the shorter wording', () => {
-    const markup = render(false, { initialMode: 'recovery', initialSiteId: 'solov-api' })
+    const markup = render(false, { initialMode: 'recovery', packageSite: 'api' })
     expect(markup).toContain('如官网未提供找回入口，请联系官网客服。')
     expect(markup).toContain('data-testid="forgot-open-website"')
     expect(markup).toContain('data-testid="forgot-back-login"')

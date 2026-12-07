@@ -23,6 +23,10 @@
 // 下面的地址里（electron/usage-stats.ts），一天一条就是一台电脑。这一项不查 IP，只按地址分；
 // Windows 走洛杉矶线路的也先发到这里，补上面数不到的那一块。按 IP 数的「电脑」会把一台算成好几台
 // （服务端 11-21 拿日志核过：走代理换出口、换网络都算新的一台），要台数只看打卡。
+//
+// 两个站（0.2.27 起，yoyo 2026-12-03 选「两包」）：星芒站那套包读 /xingmang-manager/，历史站那套读
+// /xingmang-manager-api/，文件名一样、只差目录。工作流按站各数一次（--site）。每天打卡两套包都发到
+// /xingmang-manager/stats/ 下面（electron/usage-stats.ts 的地址是写死的），只在星芒站那一份里数。
 const { compareReleaseVersions } = require('./update-release-utils.cjs')
 
 const API_ORIGIN = 'https://api.cloudflare.com'
@@ -40,6 +44,13 @@ const MANIFEST_PATH = /^\/xingmang-manager\/latest(-mac)?\.yml$/
 // 两边的测试都读 scripts/fixtures/usage-stats-path.txt 这份样例，对不上当场就红。
 const USAGE_PATH_PATTERN = '/xingmang-manager/stats/v1/%'
 const USAGE_PATH_PREFIX = '/xingmang-manager/stats/v1/'
+// 上面认路径的几处都按星芒站目录写；数历史站时查它的目录，读回来的路径先换成星芒站目录的写法再认，
+// 别的一行不用改。跟 service-status.cjs、publish-guard.cjs 里的叫法一样。
+const FEED_PREFIX = '/xingmang-manager/'
+const SITE_FEEDS = {
+  xm: { site: 'xm', label: '星芒站', prefix: FEED_PREFIX },
+  api: { site: 'api', label: '历史站', prefix: '/xingmang-manager-api/' },
+}
 const USAGE_SEGMENT_LETTERS = ['d', 'a', 'o', 'c', 'k', 'r', 'u', 's', 't', 'i', 'f', 'h']
 const USAGE_APP_VERSION = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.]{1,30})?$/
 const USAGE_TOOL_VERSION = /^\d{1,6}(?:\.\d{1,6}){0,3}(?:-[0-9A-Za-z.]{1,30})?$/
@@ -75,6 +86,17 @@ const SMALL_SAMPLE = 20
 const PLATFORMS = [['windows', 'Windows'], ['mac', 'Mac'], ['linux', 'Linux'], ['other', '其他']]
 
 class StatsError extends Error {}
+
+function siteFeedOf(site) {
+  if (!Object.hasOwn(SITE_FEEDS, site)) throw new StatsError(`不认识的站：${site}（只认 xm 或 api）`)
+  return SITE_FEEDS[site]
+}
+
+// 历史站目录下的路径换成星芒站目录的写法；别的原样。
+function canonicalFeedPath(path, feed) {
+  if (feed.prefix === FEED_PREFIX || typeof path !== 'string' || !path.startsWith(feed.prefix)) return path
+  return `${FEED_PREFIX}${path.slice(feed.prefix.length)}`
+}
 
 function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -298,29 +320,32 @@ function parseGroupRows(zone, dimensionNames) {
   })
 }
 
-function statusQuery(limits) {
+function statusQuery(limits, feed = SITE_FEEDS.xm) {
   return {
     label: '状态文件',
-    filter: { clientRequestPath: STATUS_PATH },
+    feed,
+    filter: { clientRequestPath: `${feed.prefix}${STATUS_PATH.slice(FEED_PREFIX.length)}` },
     dimensions: ['userAgent', ...(limits.withIp ? ['clientIP'] : []), ...(limits.withIp && limits.withHour ? ['datetimeHour'] : [])],
   }
 }
 
 // 要对上「哪台电脑下过」，非得有来源 IP、请求路径和小时；套餐给不全就不查这一项。
-function installerQuery(limits) {
+function installerQuery(limits, feed = SITE_FEEDS.xm) {
   if (!limits.withIp || !limits.withHour || !limits.withPath) return null
   return {
     label: '安装包',
-    filter: { clientRequestPath_like: INSTALLER_PATH_PATTERN, edgeResponseStatus_lt: 400 },
+    feed,
+    filter: { clientRequestPath_like: `${feed.prefix}${INSTALLER_PATH_PATTERN.slice(FEED_PREFIX.length)}`, edgeResponseStatus_lt: 400 },
     dimensions: ['clientRequestPath', 'clientIP', 'datetimeHour'],
   }
 }
 
 // 和安装包一样要来源 IP、路径和小时才对得上电脑，只在查安装包的时候一起查。
-function manifestQuery() {
+function manifestQuery(feed = SITE_FEEDS.xm) {
   return {
     label: '更新清单',
-    filter: { clientRequestPath_like: MANIFEST_PATH_PATTERN, edgeResponseStatus_lt: 400 },
+    feed,
+    filter: { clientRequestPath_like: `${feed.prefix}${MANIFEST_PATH_PATTERN.slice(FEED_PREFIX.length)}`, edgeResponseStatus_lt: 400 },
     dimensions: ['clientRequestPath', 'clientIP', 'datetimeHour'],
   }
 }
@@ -328,10 +353,11 @@ function manifestQuery() {
 // 被拒的请求（状态码 400 以上）只按路径和状态码分：不用对上电脑，不带 IP。上面两项只数没被拒的，
 // Mac 查更新时要是被这边拒了，在那里就成了「没见查过」，得在这里看。每天打卡的地址（stats/ 下面）
 // 本来就是 404，也会落进这一项，按路径认不出是哪类更新请求，直接跳过。
-function failedRequestQuery() {
+function failedRequestQuery(feed = SITE_FEEDS.xm) {
   return {
     label: '被拒的请求',
-    filter: { clientRequestPath_like: '/xingmang-manager/%', edgeResponseStatus_geq: 400 },
+    feed,
+    filter: { clientRequestPath_like: `${feed.prefix}%`, edgeResponseStatus_geq: 400 },
     dimensions: ['clientRequestPath', 'edgeResponseStatus'],
   }
 }
@@ -349,7 +375,9 @@ function usageQuery(limits) {
 async function queryPiece(client, zoneTag, limits, piece, spec) {
   const filter = { datetime_geq: formatApiTime(piece.start), datetime_lt: formatApiTime(piece.end), ...spec.filter }
   const zone = await queryGraphql(client, buildGroupsQuery(limits.pageSize, spec.dimensions), { zoneTag, filter })
-  const rows = parseGroupRows(zone, spec.dimensions)
+  const rows = spec.feed
+    ? parseGroupRows(zone, spec.dimensions).map((row) => ({ ...row, path: canonicalFeedPath(row.path, spec.feed) }))
+    : parseGroupRows(zone, spec.dimensions)
   if (rows.length < limits.pageSize) return [{ ...piece, rows }]
   // 分组顶到上限说明这一段没取全，对半拆开分别查，保持时间先后。
   const span = piece.end - piece.start
@@ -1537,14 +1565,19 @@ function renderUsageScope(usage) {
 }
 
 // counts 是 { daily, coverage }：daily 来自 summarizeDailyCounts，coverage 来自 summarizeVersionCoverage。
-function renderUsageSection(usage, stats = null, counts = null) {
+function renderUsageSection(usage, stats = null, counts = null, feed = null) {
   const lines = ['', '## 每天打卡（匿名使用统计）', '']
+  if (feed && feed.site !== 'xm') return [...lines, `两套包的每天打卡都发到星芒站那个目录下面，${feed.label}那套包的电脑也在星芒站那一份里数，这里不另数。`]
   if (!usage) return [...lines, '这个套餐的 Cloudflare 统计不能按请求路径分，打卡记录没法数。']
   lines.push(
     '0.2.23 起的星芒开着「匿名使用统计」（设置 → 隐私数据，默认开）时，每天最多发成一条：版本、系统、装了哪些工具、'
       + '安装和更新出没出错、卡住几次，不带账号和电脑编号。一天只发成一条是客户端自己保证的，所以一天一条就是一台电脑。'
       + 'Windows 走线路2 的也先发到这里，和上面那几节不一样，数得到。要台数只看这一节，上面按来源 IP 数的会多算。',
   )
+  if (feed) {
+    lines.push('', '0.2.27 起每版两套包，两套打卡用的是同一个地址、分不出来：这一节的台数是星芒站、历史站两套包的电脑合在一起的。'
+      + '上面那几节只数星芒站目录，历史站那套包的电脑在 update-feed-stats 的另一个作业（括号里是 api）里；下面「台数覆盖」的比例只按星芒站目录算，只能粗看。')
+  }
   if (counts && stats && counts.daily.days.length) {
     lines.push(...renderUsageCounts(counts.daily), ...renderUsageCoverage(counts.daily, counts.coverage, stats))
   }
@@ -1554,8 +1587,8 @@ function renderUsageSection(usage, stats = null, counts = null) {
   return lines
 }
 
-function renderReport(stats, window, limits, days, downloads = null, usage = undefined, counts = null) {
-  const lines = ['## 星芒各版本的占比', '']
+function renderReport(stats, window, limits, days, downloads = null, usage = undefined, counts = null, feed = null) {
+  const lines = [feed ? `## 星芒各版本的占比（${feed.label}那套包，更新目录 ${feed.prefix}）` : '## 星芒各版本的占比', '']
   const covered = (window.end - window.start) / (24 * 60 * 60 * 1000)
   lines.push(`统计时段：北京时间 ${formatBeijingTime(window.start)} 至 ${formatBeijingTime(window.end)}（${Number.isInteger(covered) ? covered : covered.toFixed(1)} 天）`)
   if (window.clamped) lines.push('', `Cloudflare 只留了最近 ${(limits.notOlderThanMs / (24 * 60 * 60 * 1000)).toFixed(1)} 天的统计，要的 ${days} 天查不全，只统计了上面这一段。`)
@@ -1582,8 +1615,8 @@ function renderReport(stats, window, limits, days, downloads = null, usage = und
   }
   const recognized = [...stats.requests.values()].reduce((sum, count) => sum + count, 0)
   if (stats.unrecognized) lines.push('', `另有 ${formatShare(stats.unrecognized, recognized + stats.unrecognized)} 的请求看不出版本（浏览器直接打开、爬虫等），没算进上面的表。`)
-  // undefined 是没查（直接调用时），null 是这个套餐查不了。
-  if (usage !== undefined) lines.push(...renderUsageSection(usage, stats, counts))
+  // undefined 是没查（直接调用时），null 是这个套餐查不了。历史站那一份不查，只说去哪看。
+  if (usage !== undefined || (feed && feed.site !== 'xm')) lines.push(...renderUsageSection(usage, stats, counts, feed))
   return `${lines.join('\n')}\n`
 }
 
@@ -1593,21 +1626,28 @@ async function queryWindow(client, zoneTag, limits, window, spec) {
   return pieces
 }
 
-async function collectUpdateFeedStats({ token, days, now = new Date(), fetchImpl = fetch }) {
+/**
+ * site 不给是加站以前的样子（只数星芒站目录，报告不写站）；给了 xm / api 就数那个站的目录、在标题写明。
+ * 每天打卡只在星芒站那一份里数（文件开头「两个站」）。
+ */
+async function collectUpdateFeedStats({ token, days, now = new Date(), fetchImpl = fetch, site = null }) {
+  const feed = site === null ? null : siteFeedOf(site)
+  const queried = feed ?? SITE_FEEDS.xm
   const client = createApiClient(validateToken(token), fetchImpl)
   const zoneTag = await resolveZoneId(client)
   const limits = await readDatasetLimits(client, zoneTag)
   const window = planWindow(now, days, limits)
-  const pieces = await queryWindow(client, zoneTag, limits, window, statusQuery(limits))
-  const installers = installerQuery(limits)
+  const pieces = await queryWindow(client, zoneTag, limits, window, statusQuery(limits, queried))
+  const installers = installerQuery(limits, queried)
   const downloads = installers
     ? summarizeUpdateDownloads(
       pieces,
       await queryWindow(client, zoneTag, limits, window, installers),
-      await queryWindow(client, zoneTag, limits, window, manifestQuery()),
-      limits.withStatus ? await queryWindow(client, zoneTag, limits, window, failedRequestQuery()) : null,
+      await queryWindow(client, zoneTag, limits, window, manifestQuery(queried)),
+      limits.withStatus ? await queryWindow(client, zoneTag, limits, window, failedRequestQuery(queried)) : null,
     )
     : null
+  if (feed && feed.site !== 'xm') return renderReport(aggregateStats(pieces, limits.withIp), window, limits, days, downloads, undefined, null, feed)
   const usageSpec = usageQuery(limits)
   const usagePieces = usageSpec ? await queryWindow(client, zoneTag, limits, window, usageSpec) : null
   const usage = usagePieces ? summarizeUsage(usagePieces, window) : null
@@ -1618,7 +1658,7 @@ async function collectUpdateFeedStats({ token, days, now = new Date(), fetchImpl
     const gapPieces = await queryWindow(client, zoneTag, limits, { pieces: countWindow.gap }, usageSpec)
     counts = { daily: summarizeDailyCounts([...gapPieces, ...usagePieces], countWindow), coverage: summarizeVersionCoverage(stats) }
   }
-  return renderReport(stats, window, limits, days, downloads, usage, counts)
+  return renderReport(stats, window, limits, days, downloads, usage, counts, feed)
 }
 
 /**
@@ -1635,16 +1675,23 @@ async function collectUsageSince({ token, from, now = new Date(), fetchImpl = fe
 }
 
 function parseArguments(argv) {
-  if (argv.length === 0) return {}
-  if (argv.length === 2 && argv[0] === '--days') return { days: argv[1] }
-  throw new StatsError('用法：update-feed-stats.cjs [--days 1~31]（令牌从环境变量 CLOUDFLARE_ANALYTICS_TOKEN 读）')
+  const options = {}
+  for (let index = 0; index < argv.length; index += 2) {
+    const name = { '--days': 'days', '--site': 'site' }[argv[index]]
+    if (!name || argv[index + 1] === undefined || Object.hasOwn(options, name)) {
+      throw new StatsError('用法：update-feed-stats.cjs [--days 1~31] [--site xm|api]（令牌从环境变量 CLOUDFLARE_ANALYTICS_TOKEN 读）')
+    }
+    options[name] = argv[index + 1]
+  }
+  if (options.site !== undefined) siteFeedOf(options.site)
+  return options
 }
 
 if (require.main === module) {
   Promise.resolve()
     .then(() => {
       const options = parseArguments(process.argv.slice(2))
-      return collectUpdateFeedStats({ token: process.env.CLOUDFLARE_ANALYTICS_TOKEN, days: parseDays(options.days ?? '7') })
+      return collectUpdateFeedStats({ token: process.env.CLOUDFLARE_ANALYTICS_TOKEN, days: parseDays(options.days ?? '7'), site: options.site ?? null })
     })
     .then((report) => process.stdout.write(report))
     .catch((error) => {

@@ -41,6 +41,7 @@ import {
   type NativeConfigInspection,
 } from './config-files'
 import type { InstallationQueue } from './installation-queue'
+import { installationQueueWaitingMessage } from './installation-queue-copy'
 import type { QueuedAccountWork } from './account-work-gate'
 import {
   InstallCancellationRegistry,
@@ -55,6 +56,7 @@ import {
   formatCodexStartupWindowsArgument,
   noCodexDesktopStartupRoute,
   type CodexDesktopStartupRoute,
+  type CodexDesktopStartupRouteContext,
 } from './codex-desktop-startup-route'
 import type { DesktopAppUpdateRequest } from './external-client-contract'
 import {
@@ -2058,6 +2060,7 @@ export function resolveCodexDesktopUnchangedOutcome(
 }
 
 export type CodexDesktopInstallPhase =
+  | 'queued'
   | 'downloading'
   | 'validating'
   | 'closing'
@@ -2477,7 +2480,7 @@ export interface CodexDesktopServiceOptions {
    * 照旧连加速、或者让它立刻失败。给了它就不再单独调 prepareAcceleration，加速由它按需去连。永不抛错；
    * 缺省 = 旧行为，只连加速、不带启动参数。
    */
-  prepareStartupRoute?: (context: { launchArgumentsUsable: boolean }) => Promise<CodexDesktopStartupRoute>
+  prepareStartupRoute?: (context: CodexDesktopStartupRouteContext) => Promise<CodexDesktopStartupRoute>
   /** 找系统自带的 winget（微软商店那一路用）。缺省 = 校验过包身份与目录的系统解析器。 */
   resolveStoreInstaller?: (signal?: AbortSignal) => Promise<SystemWingetResolution>
   /**
@@ -2537,6 +2540,11 @@ export interface CodexDesktopLaunchOptions {
    */
   chineseSuspended?: boolean
   /**
+   * 这次的补丁是默认给的（客户没回答过要不要中文补丁，2026-12-03 起）。Codex 已经开着、只是叫到前面时不说
+   * 「请重启应用中文」：多半是星芒上一次打开它时已经打上了，每点一次「打开」都提醒反而打扰。缺省 = 旧行为。
+   */
+  chineseByDefault?: boolean
+  /**
    * Repairs the legacy Desktop permission-mode visibility atom after all
    * running processes have been closed and before the next launch.
    */
@@ -2553,12 +2561,13 @@ export interface CodexDesktopLaunchOptions {
  * 英文界面，说一句；已经开着、只是叫到前面的那个界面没变，不说。
  */
 export function initialCodexDesktopChineseLocale(
-  launchOptions: Pick<CodexDesktopLaunchOptions, 'injectChinese' | 'chineseSuspended'>,
+  launchOptions: Pick<CodexDesktopLaunchOptions, 'injectChinese' | 'chineseSuspended' | 'chineseByDefault'>,
   needsFreshActivation: boolean,
 ): CodexDesktopLaunchResult['chineseLocale'] {
   if (launchOptions.injectChinese) {
-    return needsFreshActivation
-      ? { status: 'failed', message: codexDesktopChineseUnverifiedMessage }
+    if (needsFreshActivation) return { status: 'failed', message: codexDesktopChineseUnverifiedMessage }
+    return launchOptions.chineseByDefault
+      ? undefined
       : { status: 'restart-required', message: '中文设置已保存；当前 Codex 已在运行，请在配置中启用中文界面以重启并应用。' }
   }
   return launchOptions.chineseSuspended && needsFreshActivation ? { status: 'failed', message: codexDesktopChineseOffMessage } : undefined
@@ -3521,7 +3530,15 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         started = true
         return installCodexDesktopOperationWithProgress(target, cancellation, request)
       },
-      { signal: cancellation.signal },
+      {
+        signal: cancellation.signal,
+        // 排在别的安装后面时（同一时刻只能有一个系统安装程序在跑）卡片写「排队中」；轮到了先换回
+        //「正在安装」，装之前那几秒的检测完了，下载进度随后接上。
+        waitNotice: {
+          waiting: () => sendCodexDesktopInstallProgress(target, { phase: 'queued', percent: null, message: installationQueueWaitingMessage }),
+          started: () => sendCodexDesktopInstallProgress(target, { phase: 'downloading', percent: null, message: '正在安装' }),
+        },
+      },
     ).catch((error: unknown) => {
       if (started) throw error
       // 排着队时取消的那次直接出队，不用等前面那项装完；它没跑过，取消的那句和进度在这里补上。
@@ -3676,14 +3693,15 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
 
   /**
    * launchArgumentsUsable = 这次会拉起新进程，启动参数生效。没接 prepareStartupRoute 时照旧只连加速。
+   * chineseByRuntimePatch = 这次会打中文补丁，见 CodexDesktopStartupRouteContext。
    * 出什么错都按「不带参数」打开：这一步同样是加分项。
    */
-  async function prepareStartupBeforeLaunch(launchArgumentsUsable: boolean): Promise<CodexDesktopStartupRoute> {
+  async function prepareStartupBeforeLaunch(launchArgumentsUsable: boolean, chineseByRuntimePatch = false): Promise<CodexDesktopStartupRoute> {
     if (!prepareStartupRoute) {
       await connectAccelerationBeforeLaunch()
       return noCodexDesktopStartupRoute
     }
-    try { return await prepareStartupRoute({ launchArgumentsUsable }) }
+    try { return await prepareStartupRoute(chineseByRuntimePatch ? { launchArgumentsUsable, chineseByRuntimePatch } : { launchArgumentsUsable }) }
     catch { return noCodexDesktopStartupRoute }
   }
 
@@ -3775,7 +3793,9 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     const needsFreshActivation = mode === 'restart' || !alreadyRunning
     // 以前在这之前就连加速；改到这里，是因为要先知道这次会不会拉起新进程（启动参数只对新进程生效）。
     // 重启也在关掉旧窗口之前准备好，免得客户对着一片空白多等。
-    const startupRoute = await prepareStartupBeforeLaunch(needsFreshActivation)
+    const shouldInjectChinese = Boolean(launchOptions.injectChinese)
+      && needsFreshActivation
+    const startupRoute = await prepareStartupBeforeLaunch(needsFreshActivation, shouldInjectChinese)
     const startupArguments = startupRoute.kind === 'none'
       ? ''
       : formatCodexStartupWindowsArgument(startupRoute.hostResolverRules)
@@ -3863,8 +3883,6 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     // started with the flag, so keep that PID out of the later reassignment.
     let cdpActivationProcessId: number | null = null
     let activatedViaAppModel = false
-    const shouldInjectChinese = Boolean(launchOptions.injectChinese)
-      && needsFreshActivation
     let chineseLocale = initialCodexDesktopChineseLocale(launchOptions, needsFreshActivation)
     if (needsFreshActivation) {
       try {

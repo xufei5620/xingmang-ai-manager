@@ -108,15 +108,18 @@ interface MacosDesktopAppSource {
   /** 存储桶里给的是 PKG 时，pkgutil --check-signature 证书链第一张必须是这张。没有就不认 PKG。 */
   installerSigner?: string
   feedUrl(context: MacosDesktopFeedContext): string
-  /** json 先解析再交给 selectRelease，xml 和 yaml 原样交过去。 */
-  feedFormat: 'json' | 'xml' | 'yaml'
+  /** json 先解析再交给 selectRelease，xml、yaml 和 text 原样交过去。 */
+  feedFormat: 'json' | 'xml' | 'yaml' | 'text'
   /** 拼版本信息地址或挑包要用到这台 Mac 的系统版本。 */
   feedNeedsSystemVersion?: boolean
   archiveFormat: 'tar.gz' | 'zip'
   /** Hard ceiling on the package body; only there to stop a runaway download. */
   maximumArchiveBytes: number
-  /** Picks this Mac's package from the parsed feed; null when the feed offers none. */
-  selectRelease(feed: unknown, context: MacosDesktopFeedContext): MacosDesktopRelease | null
+  /**
+   * Picks this Mac's package from the parsed feed; null when the feed offers none. hops are the
+   * addresses the feed request passed, each already held to allowsUrl, the first one included.
+   */
+  selectRelease(feed: unknown, context: MacosDesktopFeedContext, hops: readonly URL[]): MacosDesktopRelease | null
   /** Every URL the feed and the package may pass through, redirects included. */
   allowsUrl(url: URL): boolean
   /** 同名的旧版官方应用：名字被它占着时换这句话说，它不是冒牌货，只是旧了。 */
@@ -232,28 +235,36 @@ const copyTimeoutMs = 10 * 60_000
 const stagingDirectoryName = 'DesktopApps'
 const stagingPrefix = 'staging-'
 
+const openCodeFeedUrl = 'https://github.com/anomalyco/opencode/releases/latest/download/SHA256SUMS'
+
 /**
- * OpenCode 发版时在 GitHub Releases 放一份 latest-mac.yml（electron-updater 的版本信息，它自己升级也问这份），
- * 列出 Mac 两种芯片的 zip 和 dmg。这里只取版本号，并要求它列着这台 Mac 芯片的 zip，证明这一版确实发了 Mac
- * 桌面端；下的仍是同一版、同一芯片的 .app.tar.gz（和存储桶里的同一种包），地址自己按版本号拼。
- * 以前问的 latest.json 是给旧版 Tauri 自动更新用的，OpenCode 1.19.5（2026-10-28）起不再放（它们的
- * script/publish.ts 写明那份要用已经停用的 Tauri 签名密钥），GitHub 照样跳过去、再回 404。
- * 同步脚本 scripts/sync-opencode-cos.cjs 的 parseFeed 是同一条规矩。
+ * OpenCode 每一版在 GitHub Releases 放一份 SHA256SUMS（它们的 publish-github-release.sh 写的，一行
+ * 「SHA-256 两个空格 文件名」），问 releases/latest/download/SHA256SUMS 时 GitHub 先跳到最新那一版自己的
+ * 地址（…/download/v2.4.5/SHA256SUMS），版本号就从这一跳里读，只许读出一个。SHA256SUMS 里这台 Mac 芯片的
+ * .app.tar.gz 只许列一次：证明这一版确实发了 Mac 桌面端，下下来的包还得是这个 SHA-256；地址自己按版本号拼，
+ * 和存储桶里的同一种包。
+ * 以前问过两份，都不放了：latest.json 是给旧版 Tauri 自动更新用的，1.19.5（2026-10-28）起不再放；
+ * latest-mac.yml 是 electron-updater 的版本信息，2.2.0 起 OpenCode 改从自己的 opencode.ai 升级，GitHub 上
+ * 不再放（#2275）。GitHub 照样跳过去、再回 404。
+ * OpenCode 2026-12-06 下架（yoyo「整个下架」）：星芒不再装它、不再比新版，这一段走不到了；往桶里同步它的脚本随之删掉。
  */
-function selectOpenCodeRelease(feed: unknown, context: MacosDesktopFeedContext): MacosDesktopRelease | null {
+function selectOpenCodeRelease(feed: unknown, context: MacosDesktopFeedContext, hops: readonly URL[]): MacosDesktopRelease | null {
   if (typeof feed !== 'string') return null
-  const lines = feed.split(/\r?\n/)
-  // 顶格的 version 只许一行：两行就不知道该信哪个。
-  const versionLines = lines.filter((line) => line.startsWith('version:'))
-  const version = versionLines.length === 1 ? /^version:[ \t]*(['"]?)(\d{1,4}\.\d{1,4}\.\d{1,6})\1[ \t]*$/.exec(versionLines[0])?.[2] : undefined
-  if (!version) return null
-  const zip = `opencode-desktop-mac-${context.architecture}.zip`
-  const listed = lines.some((line) => {
-    const url = /^[ \t]*-[ \t]+url:[ \t]*(\S+)[ \t]*$/.exec(line)?.[1]
-    return url === zip || url === `https://github.com/anomalyco/opencode/releases/download/v${version}/${zip}`
+  const versions = new Set(hops.flatMap((hop) => {
+    const version = hop.hostname === 'github.com'
+      ? /^\/anomalyco\/opencode\/releases\/download\/v(\d{1,4}\.\d{1,4}\.\d{1,6})\/SHA256SUMS$/.exec(hop.pathname)?.[1]
+      : undefined
+    return version ? [version] : []
+  }))
+  if (versions.size !== 1) return null
+  const [version] = versions
+  const fileName = `opencode-desktop-mac-${context.architecture}.app.tar.gz`
+  const digests = feed.split(/\r?\n/).flatMap((line) => {
+    const entry = /^([0-9a-f]{64}) [ *](\S+)$/.exec(line)
+    return entry && entry[2] === fileName ? [entry[1]] : []
   })
-  if (!listed) return null
-  return { version, url: `https://github.com/anomalyco/opencode/releases/download/v${version}/opencode-desktop-mac-${context.architecture}.app.tar.gz` }
+  if (digests.length !== 1) return null
+  return { version, url: `https://github.com/anomalyco/opencode/releases/download/v${version}/${fileName}`, sha256: digests[0] }
 }
 
 /**
@@ -354,8 +365,6 @@ function allowsChatgptUrl(url: URL): boolean {
   return url.hostname === 'persistent.oaistatic.com' && url.pathname.startsWith('/codex-app-prod/') && !url.search
 }
 
-const openCodeFeedUrl = 'https://github.com/anomalyco/opencode/releases/latest/download/latest-mac.yml'
-
 /**
  * Antigravity 桌面端自己更新时读的那份（antigravity-desktop-release.ts）：按芯片一份，只列一个 zip，
  * 地址必须正好是按它写的版本和构建号拼出来的那一个，大小也写着。SHA-512 不在这里对：这条路下载时
@@ -381,15 +390,20 @@ const sources: Partial<Record<MacosDesktopAppId, MacosDesktopAppSource>> = {
   // "Anomaly Innovations, Inc. (5NZ4Q7NXJ4)" on the main executable. Checked again 2026-11-09
   // against v1.19.5, the first release without latest.json: latest-mac.yml lists both chips' zips,
   // and both .app.tar.gz files are still published and redirect to release-assets.githubusercontent.com.
+  // Checked again 2026-12-06 against v2.4.5 (#2275): no latest-mac.yml on GitHub since 2.2.0, while
+  // latest/download/SHA256SUMS redirects to v2.4.5/SHA256SUMS, which lists both .app.tar.gz files.
+  // The arm64 one (314 MB) matches its line, unpacks to exactly OpenCode.app, bundle
+  // ai.opencode.desktop with LSMinimumSystemVersion 13.0, and its main executable carries the
+  // "Anomaly Innovations, Inc. (5NZ4Q7NXJ4)" signature; x64 is 322 MB.
   opencode: {
     name: 'OpenCode',
     applicationName: 'OpenCode',
     bundleIdentifier: 'ai.opencode.desktop',
     teamIdentifier: '5NZ4Q7NXJ4',
     feedUrl: () => openCodeFeedUrl,
-    feedFormat: 'yaml',
+    feedFormat: 'text',
     archiveFormat: 'tar.gz',
-    // v1.18.34 is 152 MB.
+    // v1.18.34 is 152 MB; v2.4.5 is 314 MB (arm64) and 322 MB (x64).
     maximumArchiveBytes: 640 * 1024 * 1024,
     selectRelease: selectOpenCodeRelease,
     allowsUrl: allowsOpenCodeUrl,
@@ -488,40 +502,49 @@ export async function fetchMacosDesktopResource(
   url: string,
   init: RequestInit,
   fetchImplementation: typeof globalThis.fetch,
+  onHop?: (url: URL) => void,
 ): Promise<Response> {
   const source = sources[tool]
   if (!source) throw new Error('这个客户端没有可核对的官方下载地址')
   return fetchWithRedirectAllowlist(url, init, fetchImplementation, {
     label: '下载',
     maximumRedirects,
-    validate: (candidate) => validateResourceUrl(source, candidate),
+    validate: (candidate) => {
+      const allowed = validateResourceUrl(source, candidate)
+      onHop?.(allowed)
+      return allowed
+    },
   })
 }
 
-async function fetchFeed(
+/** 读官方版本信息，挑出这台 Mac 的包；挑不出是 null。 */
+async function fetchRelease(
   tool: MacosDesktopAppId,
   source: MacosDesktopAppSource,
   context: MacosDesktopFeedContext,
   fetchImplementation: typeof globalThis.fetch,
   signal: AbortSignal | undefined,
-): Promise<unknown> {
+): Promise<MacosDesktopRelease | null> {
   const timeout = AbortSignal.timeout(feedTimeoutMs)
+  const hops: URL[] = []
   const response = await fetchMacosDesktopResource(tool, source.feedUrl(context), {
-    // GitHub 给 latest-mac.yml 的是 application/octet-stream，不按 Accept 换内容。
+    // GitHub 给发布页附件（SHA256SUMS 这类）的是 application/octet-stream，不按 Accept 换内容。
     headers: { Accept: source.feedFormat === 'json' ? 'application/json' : source.feedFormat === 'xml' ? 'application/xml' : '*/*' },
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  }, fetchImplementation)
+  }, fetchImplementation, (hop) => hops.push(hop))
   if (response.status !== 200) {
     await response.body?.cancel().catch(() => undefined)
     throw new Error(`版本信息返回 HTTP ${response.status}`)
   }
   const text = await readBoundedResponseText(response, maximumFeedBytes, '版本信息')
-  if (source.feedFormat !== 'json') return text
+  if (source.feedFormat !== 'json') return source.selectRelease(text, context, hops)
+  let feed: unknown
   try {
-    return JSON.parse(text) as unknown
+    feed = JSON.parse(text) as unknown
   } catch {
     throw new MacosDesktopInstallError(macosDesktopInstallFailedMessage(source.name), '官方版本信息不是有效的 JSON')
   }
+  return source.selectRelease(feed, context, hops)
 }
 
 async function lstatOrNull(target: string): Promise<fs.Stats | null> {
@@ -1064,7 +1087,7 @@ export async function measureMacosDesktopVendorSpeed(
   const source = sources[tool]
   if (!source) return null
   return measureDesktopDownloadSpeed(async (probeSignal) => {
-    const release = source.selectRelease(await fetchFeed(tool, source, context, fetchImplementation, probeSignal), context)
+    const release = await fetchRelease(tool, source, context, fetchImplementation, probeSignal)
     if (!release) throw new Error('官方版本信息里没有这台 Mac 能用的安装包')
     if (release.minimumSystemVersion && context.systemVersion && isMacosVersionBelow(context.systemVersion, release.minimumSystemVersion)) {
       throw new Error('这台 Mac 的系统装不了官方这一版')
@@ -1167,7 +1190,7 @@ export async function installMacosDesktopApp(options: InstallMacosDesktopAppOpti
   let staging: string | null = null
   /** 问官方：版本信息、安装包、解开、核对。存储桶那一路没走通时才走这里。 */
   async function downloadFromVendor(staging: string, context: MacosDesktopFeedContext): Promise<{ version: string, bundle: string }> {
-    const release = source.selectRelease(await fetchFeed(options.tool, source, context, options.fetch, options.signal), context)
+    const release = await fetchRelease(options.tool, source, context, options.fetch, options.signal)
     if (!release) {
       throw new MacosDesktopInstallError(macosDesktopInstallFailedMessage(source.name), '官方版本信息里没有这台 Mac 能用的安装包')
     }

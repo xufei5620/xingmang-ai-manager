@@ -26,7 +26,8 @@ interface SupportContactOptions {
 /** 找客服要用的那几样：微信二维码、发给客服的那行身份、最近一次出错。帮助弹窗和反馈与客服页说的是同一份。 */
 export function useSupportContact({ app, session, version, os, platform, systemLabel, operationError, lastFailure, setLastFailure, perform, toast }: SupportContactOptions) {
   const [supportQr, setSupportQr] = useState<{ url: string; data: string | null }>()
-  const supportUrl = resolveSupportServiceUrl(session)
+  // 没登录时找哪边的客服看这一包是哪个站的：历史站那套找历史站的客服（package-site.ts）。
+  const supportUrl = resolveSupportServiceUrl(session, platform?.packageSite)
   const qr = supportQr?.url === supportUrl ? supportQr.data ?? undefined : undefined
   const qrFallback = supportQrFallbackText(supportQr, supportUrl)
   const supportInput = { signedIn: session.authenticated, account: session.account, version, os,

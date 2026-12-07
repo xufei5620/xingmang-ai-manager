@@ -17,6 +17,7 @@ import { assetThumbnailUrl } from '../../../electron/asset-thumbnail'
 import { serializeVideoStudioItem, type VideoStudioItem } from '../features/video-studio/library'
 import { createVideoStudioProject, defaultVideoStudioSettings, serializeVideoStudioProject, videoStudioDraftsStorageKey, videoStudioStorageKey, type VideoStudioProject } from '../features/video-studio/project'
 import { relayProviderBaseUrlMatches, relayProviderBaseUrls } from '../../../electron/relay-sites'
+import type { DeepSeekCodexModel } from '../../../electron/deepseek-platform'
 import '../styles/tokens.css'
 import '../styles/components.css'
 import '../styles/shell.css'
@@ -59,9 +60,9 @@ function timelineFixture() {
     { id: `newapi-${'c'.repeat(64)}`, type: 'ongoing' as const, publishedAt: new Date(now - 30 * 24 * hour).toISOString(), extra: '', content: '**开票中心上线测试**\n测试阶段可能存在问题。' },
   ]
 }
-// The Chinese runtime patch defaults to an answered 'enabled' here: an
-// ordinary launch must not be interrupted by the one-time question, which
-// `chineseAsk` exercises on its own.
+// The Chinese runtime patch defaults to an answered 'enabled' here.
+// `chineseUnanswered` leaves it unanswered like a fresh install, which since
+// 2026-12-02 opens Codex straight away (the patch is on by default).
 // ?antigravityWorkspaceGone：主进程记着的项目文件夹（上次选的）已经被删了，打开 Antigravity 命令行时报
 // 「项目文件夹不存在」（antigravity-service.ts 的 openCli）。这时 getConfig 同主进程，回的是记着的那个
 // （rememberedWorkspaceFor），选过新的以后回新选的那个（launch.ts 的 rememberWorkspace）。
@@ -69,7 +70,7 @@ const fixtureGoneWorkspace = 'C:\\work\\deleted-project'
 const rememberStoredWorkspace = query.has('antigravityWorkspaceGone')
 let settings: AppSettingsV2 = { version: 2, workspace: rememberStoredWorkspace ? fixtureGoneWorkspace : 'C:\\Fixture', theme: query.get('theme') === 'dark' ? 'dark' : 'light', runDiagnosticsOnStartup: query.has('diagnostics'), checkUpdatesOnStartup: query.has('startupUpdate'),
   ...(query.has('crashNotice') ? {} : { crashReportingNoticeShown: true as const }),
-  ...(query.has('chineseAsk') ? {} : { codexDesktopChineseRuntimePatch: 'enabled' as const }) }
+  ...(query.has('chineseUnanswered') ? {} : { codexDesktopChineseRuntimePatch: 'enabled' as const }) }
 // ?longUsername：历史账号没有用户名时界面上写的是邮箱，用一个真实长度的（42 字）。
 const account = { userId: 17, username: query.has('longUsername') ? 'zhangwei.developer2026@company-mail.com.cn' : 'fixture-user', group: 'default', role: 1, quota: 6_200_000, usedQuota: 0 }
 let inviteLinkTaken = false
@@ -78,6 +79,8 @@ const sub2ApiMetadata = { siteId: 'solov-api' as const, realmId: 'api-account' a
 if (query.has('sub2api')) session = { ...session, ...sub2ApiMetadata }
 // 开机账号恢复超过启动画面的等待上限：会话先答「正在恢复 17 号账号」（restoring=solov-api 恢复的是历史账号）。
 if (query.has('restoring')) session = { authenticated: false, account: null, restoring: { account: { siteId: query.get('restoring') === 'solov-api' ? 'solov-api' : 'solov', userId: account.userId } } }
+// 两套包各认一种账号（yoyo 2026-12-04，同主进程 realm-account-service 的 accountSite）：?apiPackage 只认历史账号，不带只认星芒账号。
+const fixtureAccountSite = query.has('apiPackage') ? 'solov-api' as const : 'solov' as const
 // Settings deliberately retain the historical site: active session owns routing.
 settings.relaySiteId = 'solov'
 // ?mergeRoute：服务状态把换线路切回老办法（R6 merge），星芒账号换线路照旧由界面整份写入；不带时由主进程定点改地址（xm 三线路 C9），界面不迁。
@@ -108,7 +111,8 @@ function settingsView(): AppSettingsV2 {
 }
 const status = { installed: true, version: '1.2.3', path: 'C:\\Fixture\\bin', installDirectory: 'C:\\Fixture', latestVersion: '1.2.3', updateAvailable: false,
   uninstall: { available: true, reason: null, manualCommand: null, delegated: false } }
-const externalStatuses: ExternalClientStatus[] = (['workbuddy', 'claudeDesktop', 'opencode'] as ExternalToolId[]).map((tool) => ({
+// 同主进程：已下架的 OpenCode（yoyo 2026-12-06）不在检测结果里。
+const externalStatuses: ExternalClientStatus[] = (['workbuddy', 'claudeDesktop'] as ExternalToolId[]).map((tool) => ({
   tool, installed: query.has('clientModels') || query.has('externalInstalled'), version: '1.2.3', path: `C:\\Fixture\\${tool}.exe`, installDirectory: 'C:\\Fixture', running: false,
   // 同主进程：WorkBuddy 星芒不装、不给下载（yoyo 2026-11-18「下线」），没装时首页是「重新检测」。
   installSupported: tool !== 'workbuddy' && query.get('externalUnsupported') !== tool, launchSupported: true, detectionError: query.get('externalDetectionError') === tool ? '客户端路径读取失败' : null,
@@ -117,16 +121,18 @@ const externalStatuses: ExternalClientStatus[] = (['workbuddy', 'claudeDesktop',
   configurationSource: query.get('externalOther') === tool ? 'other' : query.get('externalReady') === tool ? 'xingmang' : 'missing',
   ...(tool === 'claudeDesktop' ? { configurationReady: query.get('externalReady') === tool || query.get('externalLocalReady') === tool } : {}),
   configurationError: query.get('externalConfigError') === tool ? '当前配置读取失败，可在客户端中检查' : null,
-  // ?externalPristine=opencode：主进程现看这一家从没配置过（决定单 D7 的自动连只认它）。
+  // ?externalPristine=claudeDesktop：主进程现看这一家从没配置过（决定单 D7 的自动连只认它）。
   ...(query.get('externalPristine') === tool ? { pristine: true } : {}),
 }))
 const externalOwnerSite = session.siteId ?? 'solov'
-// ?antigravity=missing|installed|unconfigured|closeFirst：首页 Antigravity 两张卡（同主进程 antigravity-service.ts）。
+// ?antigravity=missing|installed|unconfigured|closeFirst|official：首页 Antigravity 两张卡（同主进程 antigravity-service.ts）。
 // 没带就同 Linux：这台电脑不摆这两张卡，别的用例的首页照旧。closeFirst = 都装着、桌面端开着拿不到新设置。
+// official = 都装着、客户切回了官方账号（用自己的 Google 账号登录，星芒不写设置）。
 const antigravityMode = query.get('antigravity')
 const antigravityStatus: AntigravityStatus = { supported: antigravityMode !== null,
   cliInstalled: antigravityMode !== null && antigravityMode !== 'missing', desktopInstalled: antigravityMode !== null && antigravityMode !== 'missing',
-  configured: antigravityMode === 'installed' || antigravityMode === 'closeFirst' }
+  configured: antigravityMode === 'installed' || antigravityMode === 'closeFirst',
+  ...(antigravityMode === 'official' ? { official: true as const } : {}) }
 const configValue = { exists: true, hasApiKey: true, matchesRelay: true, configurationOwnership: 'account' as const, baseUrl: 'https://xm.solov.cc/v1', actualBaseUrl: 'https://xm.solov.cc/v1', model: 'fixture-model', apiKeyPreview: 'sk-***', dataDirectory: 'C:\\Fixture', dataDirectoryExists: true, files: [], updatedAt: null }
 const config: AppConfigSummary = { workspace: settings.workspace, providers: { claude: { ...configValue }, codex: { ...configValue }, gemini: { ...configValue }, grok: { ...configValue } } }
 if (query.has('restoreDirectRoute')) {
@@ -178,6 +184,8 @@ if (query.has('official')) { config.providers.codex.hasApiKey = false; config.pr
 // ?officialEmail=1：读得出 ChatGPT 登录的邮箱和套餐（配置里的官方账号那一栏、「查看 ChatGPT 账号额度」）。
 if (query.has('officialEmail')) { config.providers.codex.officialAccountEmail = 'chatgpt@example.test'; config.providers.codex.officialAccountPlan = 'Plus' }
 if (query.has('unknown')) { config.providers.codex.matchesRelay = false; config.providers.codex.actualBaseUrl = 'https://other.example.test/v1' }
+// ?codexDeepSeek：Codex 已经在用客户自己的 DeepSeek 开放平台密钥（主进程按地址认出 codexDeepSeek）。
+if (query.has('codexDeepSeek')) config.providers.codex = { ...config.providers.codex, codexDeepSeek: true, matchesRelay: false, actualBaseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', apiKeyPreview: 'sk-de••••cdef', configurationOwnership: 'manual' }
 // ?codexBroken：Codex 自己读不了 config.toml（主进程 configBroken），重置之后才好。
 if (query.has('codexBroken')) config.providers.codex.configBroken = true
 // ?codexUnreadable：同上，再照真机那样星芒也读不出中转地址和型号（2026-11-18 客户：中文用户名吃掉了反斜杠），
@@ -350,6 +358,8 @@ let nextInstallHeld = false
 let releaseInstall: (error?: string) => void = () => undefined
 // 同主进程：Node.js 按 runtime:node 一个键排队，没装完时再要一次拿到的是同一次（installation-queue.ts）。
 let nodeInstallInFlight: ReturnType<XingmangApi['installNodeRuntime']> | null = null
+let imageSkillUpdated = false
+let imageToolInstalledReported = false
 let nextNodeInstallHeld = false
 let releaseNodeInstall: () => void = () => undefined
 // ?chatImport：聊天记录存在内存里（读写同主进程那份的规矩），「迁移到新电脑」导入的文件里有一个旧电脑上的对话（R28-2）。
@@ -446,7 +456,7 @@ if (query.has('subscriptionReadFail')) window.v2Test.fail = 'getAccountSubscript
 window.addEventListener('error', (event) => window.v2Test.errors.push(event.message))
 window.addEventListener('unhandledrejection', (event) => window.v2Test.errors.push(String(event.reason)))
 // ?elevated：星芒这次本身就带着管理员权限在跑（自带 Administrator 之类），装东西不弹授权窗口（已知19）。
-const capabilities = { platform: query.get('os') === 'mac' ? 'macos' : 'windows', architecture: 'x64', isMac: query.get('os') === 'mac', nodeRuntimeInstall: query.has('runtimeExternal') ? 'external' : 'managed', pythonRuntimeInstall: query.has('runtimeExternal') ? 'external' : 'managed', cliInstall: { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' }, codexDesktop: { install: 'managed', launch: true, uninstall: query.get('os') !== 'mac', windowsStore: true }, ...(query.has('elevated') ? { processElevated: true } : {}) } as const
+const capabilities = { platform: query.get('os') === 'mac' ? 'macos' : query.get('os') === 'linux' ? 'linux' : 'windows', architecture: 'x64', isMac: query.get('os') === 'mac', nodeRuntimeInstall: query.has('runtimeExternal') ? 'external' : 'managed', pythonRuntimeInstall: query.has('runtimeExternal') ? 'external' : 'managed', cliInstall: { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' }, codexDesktop: { install: 'managed', launch: true, uninstall: query.get('os') !== 'mac', windowsStore: true }, ...(query.has('elevated') ? { processElevated: true } : {}), ...(query.has('apiPackage') ? { packageSite: 'api' as const } : {}) } as const
 const balance = { quota: 6_200_000, usedQuota: 0, quotaPerUnit: 500_000, quotaDisplayType: 'USD', usdExchangeRate: 7.3, displayAmount: 12.4 }
 /** ?runningTools：问到的工具都还开着，问到 Codex 时桌面端也开着，且能替用户重开。 */
 function fixtureRunningTools(providers: readonly ProviderId[]) {
@@ -606,11 +616,19 @@ const methods = {
   downloadUpdate: async () => ({ phase: 'downloading' as const, currentVersion: '0.1.31', availableVersion: '0.1.32', releaseName: null, releaseNotesText: null, checkedAt: new Date().toISOString(), progress: null, error: null, development: true }),
   // 已知31：带 installPostponed 时当作还有工具在装、客户在主进程问的那一句里点了「继续安装」。
   installUpdate: async () => ({ accepted: true as const, ...(query.has('installPostponed') ? { postponed: true as const } : {}) }),
+  // 状态栏、侧栏角标和开机提示按检查页「需要处理」那一组数（diagnosticsCountsOf），所以几项跟三档的数对得上：
+  // ?diagnosticIssues 是「待处理」，?diagnosticWarnings 是没装的工具（归「可选」）。
   runDiagnostics: async () => {
     if (query.has('diagnosticsFail')) throw new Error('本机环境检查没有跑完')
     const fail = Number(query.get('diagnosticIssues') ?? 0)
     const warn = Number(query.get('diagnosticWarnings') ?? 0)
-    return { version: 1, generatedAt: new Date().toISOString(), durationMs: 1, counts: { pass: 1, warn: Number.isFinite(warn) ? warn : 0, fail: Number.isFinite(fail) ? fail : 0, error: 0 }, items: [] }
+    const failCount = Number.isFinite(fail) && fail > 0 ? fail : 0
+    const warnCount = Number.isFinite(warn) && warn > 0 ? warn : 0
+    const items = [
+      ...Array.from({ length: failCount }, (_, index) => ({ code: `FIXTURE_ISSUE_${index + 1}`, title: `示例问题 ${index + 1}`, state: 'fail' as const, summary: '本地测试里的一项待处理', durationMs: 1 })),
+      ...Array.from({ length: warnCount }, (_, index) => ({ code: `CLI_FIXTURE_${index + 1}`, title: `示例工具 ${index + 1}`, state: 'warn' as const, summary: '未安装', details: { installed: false }, durationMs: 1 })),
+    ]
+    return { version: 1, generatedAt: new Date().toISOString(), durationMs: 1, counts: { pass: 1, warn: warnCount, fail: failCount, error: 0 }, items }
   },
   reportRendererError: async () => undefined,
   // 三个工具各跑一遍：真实用户多半只配了一两个，所以夹具默认给出「两个能用、
@@ -737,12 +755,23 @@ const methods = {
     return { status: structuredClone(antigravityStatus) }
   },
   openAntigravityDesktop: async () => {
-    antigravityStatus.configured = true
+    if (!antigravityStatus.official) antigravityStatus.configured = true
     return antigravityMode === 'closeFirst' ? { opened: false, closeFirst: true as const } : { opened: true }
   },
   openAntigravityCli: async (workspace) => {
     if (workspace === fixtureGoneWorkspace) throw new Error('项目文件夹不存在，请重新选择')
+    if (!antigravityStatus.official) antigravityStatus.configured = true
+  },
+  // 同主进程 switchSource：切回官方撤掉星芒写的设置，改用当前账号重新写；两张卡共用这一份。
+  switchAntigravitySource: async (target) => {
+    if (target === 'official') {
+      antigravityStatus.configured = false
+      antigravityStatus.official = true
+      return { status: structuredClone(antigravityStatus), message: '已切回官方账号。下次打开 Antigravity 时请使用您自己的 Google 账号登录；如 Antigravity 正在运行，请完全退出后重新打开。' }
+    }
+    delete antigravityStatus.official
     antigravityStatus.configured = true
+    return { status: structuredClone(antigravityStatus), message: '已改用当前账号。如 Antigravity 正在运行，请完全退出后重新打开以生效。' }
   },
   installExternalClient: async (tool) => {
     window.v2Test.emit('onExternalClientInstallProgress', { tool, phase: 'downloading', message: '正在下载安装包', percent: 36 })
@@ -757,7 +786,7 @@ const methods = {
   },
   // 同主进程：下载那一段点了就停，安装那一步拒绝并给原因（externalCancelRefused）。
   cancelExternalClientInstall: async (tool) => {
-    if (query.has('externalCancelRefused')) return { cancelled: false, reason: '正在安装 OpenCode，此步骤中断将留下未安装完成的程序，请等待安装结束。' }
+    if (query.has('externalCancelRefused')) return { cancelled: false, reason: '正在安装 Claude Desktop，此步骤中断将留下未安装完成的程序，请等待安装结束。' }
     cancelExternalInstall?.(new Error(`${tool} 安装已取消`))
     return { cancelled: true, reason: null }
   },
@@ -829,7 +858,7 @@ const methods = {
   // rememberedLegacy：历史账号记住过注册邮箱（#480 复核 F12，昵称和邮箱不一样）。
   getRememberedAccountLogin: async (siteId) => query.has('rememberedLegacy') && siteId === 'solov-api' ? { identifier: 'user@example.test', password: 'fixture-password' } : null,
   setRememberedAccountLogin: async () => {},
-  loginAccount: async (input) => { const resolvedSite = input.siteId ?? (query.has('sub2api') ? 'solov-api' : 'solov'); session = { authenticated: true, account, ...(resolvedSite === 'solov-api' ? sub2ApiMetadata : { siteId: 'solov' as const }) }; return { ...session, account, accessExpiresAt: null } },
+  loginAccount: async (input) => { if (input.siteId !== undefined && input.siteId !== fixtureAccountSite) throw new Error('本软件不支持该账号。'); const resolvedSite = input.siteId ?? (query.has('sub2api') ? 'solov-api' : fixtureAccountSite); session = { authenticated: true, account, ...(resolvedSite === 'solov-api' ? sub2ApiMetadata : { siteId: 'solov' as const }) }; return { ...session, account, accessExpiresAt: null } },
   registerAccount: async () => {},
   // 同主进程：会话变化的事件先到界面，退出这次调用后返回（#1098）。
   logoutAccount: async () => {
@@ -1025,7 +1054,9 @@ const methods = {
     }
     // 真实的切换遇到工具读不了的文件改走重置，切完文件就好了。
     config.providers[provider] = { ...config.providers[provider], hasApiKey: true, matchesRelay: true, actualBaseUrl: config.providers[provider].baseUrl,
-      configurationOwnership: 'account', configBroken: false, codexAuthBroken: false, ...(provider === 'codex' ? { codexAuthMode: 'apikey' as const } : {}) }
+      configurationOwnership: 'account', configBroken: false, codexAuthBroken: false, ...(provider === 'codex' ? { codexAuthMode: 'apikey' as const, codexDeepSeek: false } : {}),
+      // 从 DeepSeek 开放平台切回来，型号换回当前账号那边的。
+      ...(provider === 'codex' && config.providers.codex.codexDeepSeek ? { model: 'fixture-model' } : {}) }
     return { provider, target, backupId: 'fixture-backup', verified: true, loginRequired: false, message: '已改用当前账号，连接自检通过。',
       ...(query.has('runningTools') ? { runningTools: fixtureRunningTools([provider]) } : {}) }
   },
@@ -1086,9 +1117,24 @@ const methods = {
     // 同主进程：已下线的 Gemini CLI 不再领 Key。
     const providers = ['claude', 'codex', 'grok'] as ProviderId[]
     const regrouped = providers.filter((provider) => query.get('regrouped') === provider)
-    const result = { ready: providers.map((provider) => ({ provider, group: `${provider}-group`, name: `${provider}-key` })), failed: [], ...(regrouped.length ? { regrouped } : {}) }
+    // ?imageSkillStale：画图技能里有客户改过的文件、没自动换成新版，首页出带「更新」的那句；点过「更新」换好以后不再带。
+    const imageSkillStale = query.has('imageSkillStale') && !imageSkillUpdated ? { imageSkillStale: '0123456789abcdef0123456789abcdef' } : {}
+    // ?imageToolInstalled=codex 或 claude,codex：画图工具这一轮才登记进这几家。同主进程：只有登记上的那一轮带，后面几轮不带。
+    const installedNow = imageToolInstalledReported ? [] : providers.filter((provider) => (query.get('imageToolInstalled') ?? '').split(',').includes(provider))
+    imageToolInstalledReported = true
+    const imageToolInstalled = installedNow.length ? { imageToolInstalled: installedNow } : {}
+    const result = { ready: providers.map((provider) => ({ provider, group: `${provider}-group`, name: `${provider}-key` })), failed: [], ...(regrouped.length ? { regrouped } : {}), ...imageSkillStale, ...imageToolInstalled }
     if (!query.has('bootstrapPending')) return result
     return new Promise<typeof result>((resolve) => { releaseBootstrap = () => resolve(result) })
+  },
+  // ?imageSkillUpdate=busy：文件被占着没换成；=failed：别的原因没换成；=throw：主进程直接报错。缺省 = 换好了。
+  updateImageSkill: async () => {
+    const outcome = query.get('imageSkillUpdate')
+    if (outcome === 'throw') throw new Error("EPERM: operation not permitted, open 'C:\\Users\\fixture\\.claude\\skills\\images\\SKILL.md'")
+    if (outcome === 'busy') return { updated: false, busy: true }
+    if (outcome === 'failed') return { updated: false }
+    imageSkillUpdated = true
+    return { updated: true }
   },
   configureManagedCliKeys: async (input) => {
     const configured: ProviderId[] = []
@@ -1120,6 +1166,12 @@ const methods = {
   },
   saveConfig: async (input) => {
     const current = config.providers[input.provider]
+    if ('source' in input) {
+      // DeepSeek 开放平台：主进程写的是 DeepSeek 的地址，认出来是 codexDeepSeek，不是当前账号的站。
+      config.providers.codex = { ...current, codexDeepSeek: true, configurationOwnership: 'manual', exists: true, hasApiKey: true, matchesRelay: false,
+        actualBaseUrl: 'https://api.deepseek.com', model: input.model, codexAuthMode: 'apikey' }
+      return { backups: [], files: [] }
+    }
     config.providers[input.provider] = {
       ...current,
       configurationOwnership: input.apiKey ? 'manual' : current.configurationOwnership,
@@ -1128,10 +1180,12 @@ const methods = {
       matchesRelay: true,
       actualBaseUrl: current.baseUrl,
       model: input.model,
-      ...(input.provider === 'codex' ? { codexAuthMode: 'apikey' as const } : {}),
+      ...(input.provider === 'codex' ? { codexAuthMode: 'apikey' as const, codexDeepSeek: false } : {}),
     }
     return { backups: [], files: [] }
   },
+  // 「验证密钥」：两个型号都在；要它没过就用 v2Test.fail 带上主进程那几句。
+  checkCodexDeepSeekKey: async () => ({ models: ['deepseek-flash', 'deepseek-v4-pro'] as DeepSeekCodexModel[] }),
   refreshOfficialChatGptUsage: async () => ({ planLabel: 'Plus', renewsAt: null, resetCredits: null, windows: [{ id: 'weekly', label: '周限额', remainingPercent: 72, resetAt: null }], checkedAt: new Date().toISOString() }),
   listAiChatGroups: async () => [{ name: 'fixture-group', description: '本地测试分组', ratio: 1 }],
   openCanvasWindow: async () => undefined,
@@ -1169,6 +1223,8 @@ const methods = {
   saveAiVideo: async () => ({ saved: true }),
   openAiVideo: async () => undefined,
   openDiagnosticFolder: async () => true,
+  // 开机那张失效代理提示（装着 Codex 桌面端、开机环境检查关着时才问）：?closedProxy 时电脑中有一条指向本机 7890、没开的代理。
+  getClosedProxyHint: async () => query.has('closedProxy') ? { port: 7890 } : null,
   // 视频工作台一打开就读一次价格表（确认框里那句「预计约」）；这里一行都没有，确认框照旧只报余额。?chatVideo 时有那个视频模型按次的价。
   getAccountPriceList: async () => ({ rows: query.has('chatVideo') ? [{ model: 'grok-imagine-video-1.5', group: 'fixture-group', kind: 'call' as const, perCall: 0.25 }] : [] }),
   listCanvasProjects: async () => structuredClone(canvasProjects),

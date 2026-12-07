@@ -404,8 +404,10 @@ function Get-AppxPackage {
     const inventory = async (only) => JSON.parse((await runEncoded(mocks + windowsExternalClientInventoryScript([], only))).trim())
     const tools = (data) => data.clients.map((client) => [client.tool, client.version])
     const everything = await inventory()
-    assert.deepEqual(tools(everything), [['claudeDesktop', '2.110.1.0'], ['workbuddy', '1.0.0'], ['opencode', '2.0.0']])
-    assert.equal(everything.timings.signaturesChecked, 2)
+    // The OpenCode uninstall key above is passed over: OpenCode was retired on
+    // 2026-12-06 (yoyo「整个下架」), so a scan no longer checks its signature.
+    assert.deepEqual(tools(everything), [['claudeDesktop', '2.110.1.0'], ['workbuddy', '1.0.0']])
+    assert.equal(everything.timings.signaturesChecked, 1)
     const workbuddy = await inventory('workbuddy')
     // Had AppX been queried, the Claude Desktop the mock above answers with would be in the list.
     assert.deepEqual(tools(workbuddy), [['workbuddy', '1.0.0']])
@@ -902,11 +904,13 @@ try { Get-ItemProperty -LiteralPath 'Registry::${key}' | Out-Null; 'read' } catc
 
 const { buildEnsureUserPathScript, buildRemoveUserPathScript } = compiled('windows-cli-shell-access')
 const { buildClearUserProxyScript } = compiled('stale-proxy-environment')
-const { buildClearProviderOverridesScript } = compiled('diagnostic-fixes')
+const { buildClearProviderOverridesScript, buildFindProviderOverridesScript } = compiled('diagnostic-fixes')
 const {
-  antigravityEnvironmentValueVariable,
+  antigravityEnvironmentClearVariable,
+  buildAnnounceWindowsAntigravityEnvironmentScript,
+  buildClearWindowsAntigravityEnvironmentScript,
   buildReadWindowsAntigravityEnvironmentScript,
-  buildWriteWindowsAntigravityEnvironmentScript,
+  hasWindowsAntigravityEnvironment,
 } = compiled('antigravity-windows-environment')
 
 // reg export writes UTF-16LE whatever the console code page is, so what comes
@@ -963,15 +967,18 @@ checks.push(['the user environment scripts leave the same registry values behind
   const stored = 'C:\\xingmang-smoke-keep;%USERPROFILE%\\xingmang-smoke-ref;C:\\中文工具\\bin;%XINGMANG_SMOKE_UNSET%\\x'
   const watchedProxies = ['HTTP_PROXY', 'ALL_PROXY', 'HTTPS_PROXY', 'NO_PROXY']
   const watchedOverrides = ['ANTHROPIC_BASE_URL', 'OPENAI_BASE_URL', 'CODEX_HOME']
-  // Antigravity's gateway settings: the four it writes, plus one of the user's
-  // own gateway variables that must be left exactly as it was.
+  // Antigravity's gateway settings: the four 0.2.25 and 0.2.26 wrote (the app
+  // now writes Antigravity's own config file and only reads and takes these
+  // away), plus one of the user's own gateway variables that must be left
+  // exactly as it was.
   const watchedAntigravity = ['AGY_LLM_GATEWAY_URL', 'AGY_LLM_GATEWAY_API_KEY', 'AGY_LLM_GATEWAY_WIRE_PROTOCOL', 'AGY_LLM_GATEWAY_MODELS', 'AGY_LLM_GATEWAY_HEADERS']
-  const antigravityValues = (models) => Object.fromEntries(Object.entries({
+  // What the app read back and recognized as its own, handed to the clean-up the same way.
+  const antigravityExpected = (models) => Object.fromEntries(Object.entries({
     AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc',
     AGY_LLM_GATEWAY_API_KEY: 'sk-smoke0123456789',
     AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai',
     AGY_LLM_GATEWAY_MODELS: models,
-  }).map(([name, value]) => [antigravityEnvironmentValueVariable(name), value]))
+  }).map(([name, value]) => [antigravityEnvironmentClearVariable(name), value]))
   fs.mkdirSync(target, { recursive: true })
   // [label, setup, script, extra environment, watched values]
   const steps = [
@@ -998,19 +1005,33 @@ checks.push(['the user environment scripts leave the same registry values behind
       await setUserEnvironmentValue('OPENAI_BASE_URL', 'REG_EXPAND_SZ', 'http://%XINGMANG_SMOKE_HOST%:9')
       await setUserEnvironmentValue('CODEX_HOME', 'REG_DWORD', '1')
     }, buildClearProviderOverridesScript(), { XINGMANG_CLEAR_OVERRIDES: 'ANTHROPIC_BASE_URL;OPENAI_BASE_URL;CODEX_HOME;NOT_AN_OVERRIDE' }, watchedOverrides],
-    ['write the Antigravity settings', async () => {
-      await setUserEnvironmentValue('AGY_LLM_GATEWAY_URL', 'REG_EXPAND_SZ', 'https://%XINGMANG_SMOKE_HOST%')
-      await setUserEnvironmentValue('AGY_LLM_GATEWAY_API_KEY', 'REG_DWORD', '1')
-      await deleteUserEnvironmentValue('AGY_LLM_GATEWAY_WIRE_PROTOCOL')
+    // What the clean-up looks at again after it fails: names only, and the same
+    // values count as set (a string kind; CODEX_HOME's DWORD does not).
+    ['find the provider overrides', () => setUserEnvironmentValue('ANTHROPIC_BASE_URL', 'REG_EXPAND_SZ', 'http://%XINGMANG_SMOKE_HOST%:9'),
+      buildFindProviderOverridesScript(), { XINGMANG_FIND_OVERRIDES: 'ANTHROPIC_BASE_URL;OPENAI_BASE_URL;CODEX_HOME;NOT_AN_OVERRIDE' }, watchedOverrides],
+    // What an older version left: four plain strings next to the user's own header.
+    ['read the Antigravity settings', async () => {
+      await setUserEnvironmentValue('AGY_LLM_GATEWAY_URL', 'REG_SZ', 'https://xm.solov.cc')
+      await setUserEnvironmentValue('AGY_LLM_GATEWAY_API_KEY', 'REG_SZ', 'sk-smoke0123456789')
+      await setUserEnvironmentValue('AGY_LLM_GATEWAY_WIRE_PROTOCOL', 'REG_SZ', 'genai')
       await setUserEnvironmentValue('AGY_LLM_GATEWAY_MODELS', 'REG_SZ', 'gemini-3.8-flash')
       await setUserEnvironmentValue('AGY_LLM_GATEWAY_HEADERS', 'REG_SZ', 'X-Team: 中文')
-    }, buildWriteWindowsAntigravityEnvironmentScript(), antigravityValues('gemini-3.8-flash,gemini-4-argon-high'), watchedAntigravity],
-    ['write the same Antigravity settings again', null, buildWriteWindowsAntigravityEnvironmentScript(), antigravityValues('gemini-3.8-flash,gemini-4-argon-high'), watchedAntigravity],
-    ['change the Antigravity menu', null, buildWriteWindowsAntigravityEnvironmentScript(), antigravityValues('gemini-3.8-flash'), watchedAntigravity],
-    ['read the Antigravity settings', null, buildReadWindowsAntigravityEnvironmentScript(), {}, []],
+    }, buildReadWindowsAntigravityEnvironmentScript(), {}, []],
+    // Sent again when the clean-up's own notice ran out of time: changes nothing, leaves no value behind.
+    ['announce the Antigravity settings', null, buildAnnounceWindowsAntigravityEnvironmentScript(), {}, watchedAntigravity],
+    // Moved into Antigravity's config file, or going back to the official account: the four go, the user's own header stays.
+    ['clear the Antigravity settings', null, buildClearWindowsAntigravityEnvironmentScript(), antigravityExpected('gemini-3.8-flash'), watchedAntigravity],
+    ['clear the Antigravity settings again', null, buildClearWindowsAntigravityEnvironmentScript(), antigravityExpected('gemini-3.8-flash'), watchedAntigravity],
+    ['leave an Antigravity value the user changed', async () => {
+      await setUserEnvironmentValue('AGY_LLM_GATEWAY_URL', 'REG_SZ', 'https://xm.solov.cc')
+      await setUserEnvironmentValue('AGY_LLM_GATEWAY_API_KEY', 'REG_SZ', 'sk-smoke0123456789')
+      await setUserEnvironmentValue('AGY_LLM_GATEWAY_WIRE_PROTOCOL', 'REG_SZ', 'genai')
+      await setUserEnvironmentValue('AGY_LLM_GATEWAY_MODELS', 'REG_SZ', 'my-own-model')
+    }, buildClearWindowsAntigravityEnvironmentScript(), antigravityExpected('gemini-3.8-flash'), watchedAntigravity],
   ]
   const original = await readUserEnvironment()
   const outcomes = { full: [], constrained: [] }
+  const probes = []
   try {
     for (const mode of ['full', 'constrained']) {
       for (const [label, setup, script, extra, watched] of steps) {
@@ -1030,6 +1051,11 @@ checks.push(['the user environment scripts leave the same registry values behind
         outcomes[mode].push({ label, answer, state: Object.fromEntries(watched.map((name) => [name, values.get(name.toLowerCase()) ?? null])) })
       }
     }
+    // The cheap look before any PowerShell, with the real reg.exe: exit code 1 is "not there".
+    await deleteUserEnvironmentValue('AGY_LLM_GATEWAY_URL')
+    probes.push(await hasWindowsAntigravityEnvironment())
+    await setUserEnvironmentValue('AGY_LLM_GATEWAY_URL', 'REG_SZ', 'https://xm.solov.cc')
+    probes.push(await hasWindowsAntigravityEnvironment())
   } finally {
     for (const name of [...watchedProxies, ...watchedOverrides, ...watchedAntigravity]) {
       const entry = original.get(name.toLowerCase())
@@ -1064,23 +1090,39 @@ checks.push(['the user environment scripts leave the same registry values behind
     AGY_LLM_GATEWAY_MODELS: { kind: 'REG_SZ', value: models },
     AGY_LLM_GATEWAY_HEADERS: { kind: 'REG_SZ', value: 'X-Team: 中文' },
   })
-  assert.deepEqual(byLabel.get('write the Antigravity settings'), {
-    label: 'write the Antigravity settings', answer: ['written'], state: written('gemini-3.8-flash,gemini-4-argon-high'),
+  assert.deepEqual(byLabel.get('announce the Antigravity settings'), {
+    label: 'announce the Antigravity settings', answer: ['announced'], state: written('gemini-3.8-flash'),
   })
-  assert.deepEqual(byLabel.get('write the same Antigravity settings again').answer, ['unchanged'])
-  assert.deepEqual(byLabel.get('change the Antigravity menu'), {
-    label: 'change the Antigravity menu', answer: ['written'], state: written('gemini-3.8-flash'),
-  })
+  assert.deepEqual(probes, [false, true])
   assert.deepEqual(byLabel.get('read the Antigravity settings').answer, {
     AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc',
     AGY_LLM_GATEWAY_API_KEY: 'sk-smoke0123456789',
     AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai',
     AGY_LLM_GATEWAY_MODELS: 'gemini-3.8-flash',
   })
+  const cleared = {
+    AGY_LLM_GATEWAY_URL: null,
+    AGY_LLM_GATEWAY_API_KEY: null,
+    AGY_LLM_GATEWAY_WIRE_PROTOCOL: null,
+    AGY_LLM_GATEWAY_MODELS: null,
+    AGY_LLM_GATEWAY_HEADERS: { kind: 'REG_SZ', value: 'X-Team: 中文' },
+  }
+  assert.deepEqual(byLabel.get('clear the Antigravity settings'), { label: 'clear the Antigravity settings', answer: ['removed'], state: cleared })
+  assert.deepEqual(byLabel.get('clear the Antigravity settings again'), { label: 'clear the Antigravity settings again', answer: ['unchanged'], state: cleared })
+  assert.deepEqual(byLabel.get('leave an Antigravity value the user changed'), {
+    label: 'leave an Antigravity value the user changed',
+    answer: ['removed'],
+    state: { ...cleared, AGY_LLM_GATEWAY_MODELS: { kind: 'REG_SZ', value: 'my-own-model' } },
+  })
   assert.deepEqual(byLabel.get('clear the provider overrides'), {
     label: 'clear the provider overrides',
     answer: ['cleared:ANTHROPIC_BASE_URL;OPENAI_BASE_URL', 'machine:'],
     state: { ANTHROPIC_BASE_URL: null, OPENAI_BASE_URL: null, CODEX_HOME: { kind: 'REG_DWORD', value: '1' } },
+  })
+  assert.deepEqual(byLabel.get('find the provider overrides'), {
+    label: 'find the provider overrides',
+    answer: ['user:ANTHROPIC_BASE_URL', 'machine:'],
+    state: { ANTHROPIC_BASE_URL: { kind: 'REG_EXPAND_SZ', value: 'http://%XINGMANG_SMOKE_HOST%:9' }, OPENAI_BASE_URL: null, CODEX_HOME: { kind: 'REG_DWORD', value: '1' } },
   })
 }])
 
@@ -1090,8 +1132,9 @@ checks.push(['the user environment scripts leave the same registry values behind
 // 「命令执行失败（退出码 1）」 on every scan (2026-11-10). Real stand-ins here:
 // a WorkBuddy uninstall key that also holds the malformed DWORD above, so its
 // values are read one by one (the part that differs in ConstrainedLanguage),
-// pointing into a folder with a Chinese name, and an OpenCode key found through
-// its DisplayIcon; both executables are copies of this Node.js. The session is
+// pointing into a folder with a Chinese name, and a Claude Desktop key found
+// through its DisplayIcon (OpenCode's key played that part until OpenCode was
+// retired on 2026-12-06); both executables are copies of this Node.js. The session is
 // switched to ConstrainedLanguage before the script runs: on this runner under
 // the system lockdown debug policy (__PSLockdownPolicy=4) the same script found
 // the same two clients with the same results. It must answer in ASCII (the
@@ -1101,18 +1144,21 @@ checks.push(['the user environment scripts leave the same registry values behind
 checks.push(['external client inventory answers in ConstrainedLanguage', async () => {
   const root = path.join(fs.realpathSync.native(scratch), '星芒 盘点')
   const workbuddy = path.join(root, 'WorkBuddy', 'WorkBuddy.exe')
-  const opencode = path.join(root, 'OpenCode', 'OpenCode.exe')
+  const claude = path.join(root, 'Claude', 'Claude.exe')
   const uninstall = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall'
-  const keys = [`${uninstall}\\{BFD312E9-1019-4F57-9F44-F86246833B50}`, `${uninstall}\\{d074f30d-5f88-5885-b075-be1348cc7676}`]
+  // Claude Desktop's key is found by its DisplayName under a key of the smoke's
+  // own: the cleanup below deletes these keys, and the real AnthropicClaude one
+  // belongs to whoever has Claude installed.
+  const keys = [`${uninstall}\\{BFD312E9-1019-4F57-9F44-F86246833B50}`, `${uninstall}\\{5A1F0C3E-7B2D-4E8A-9C61-0D3B2F4E6A71}`]
   const quoted = (value) => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-  for (const file of [workbuddy, opencode]) {
+  for (const file of [workbuddy, claude]) {
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.copyFileSync(process.execPath, file)
   }
   const registryFile = path.join(scratch, 'constrained-inventory.reg')
   const contents = ['Windows Registry Editor Version 5.00', '',
     `[${keys[0]}]`, '"DisplayName"="WorkBuddy"', '"DisplayVersion"="9.9.9"', `"InstallLocation"=${quoted(path.dirname(workbuddy))}`, '"NoModify"=hex(4):01,00,00,00,00,00,00,00', '',
-    `[${keys[1]}]`, '"DisplayName"="OpenCode"', '"DisplayVersion"="1.2.3"', `"DisplayIcon"=${quoted(`"${opencode}",0`)}`, ''].join('\r\n')
+    `[${keys[1]}]`, '"DisplayName"="Claude"', '"DisplayVersion"="1.2.3"', `"DisplayIcon"=${quoted(`"${claude}",0`)}`, ''].join('\r\n')
   fs.writeFileSync(registryFile, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(contents, 'utf16le')]))
   const reg = path.join(machinePaths.system32, 'reg.exe')
   const wrapper = "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'\nInvoke-Expression $env:XINGMANG_CONSTRAINED_SCRIPT"
@@ -1131,8 +1177,8 @@ checks.push(['external client inventory answers in ConstrainedLanguage', async (
     assert.equal(client(scan, 'workbuddy')?.version, '9.9.9')
     assert.match(client(scan, 'workbuddy')?.signatureStamp ?? '', /^\d+:\d+:\d+$/)
     assert.ok(client(scan, 'workbuddy')?.signatureStatus, JSON.stringify(scan))
-    assert.equal(client(scan, 'opencode')?.path, opencode, JSON.stringify(scan))
-    assert.equal(client(scan, 'opencode')?.version, '1.2.3')
+    assert.equal(client(scan, 'claudeDesktop')?.path, claude, JSON.stringify(scan))
+    assert.equal(client(scan, 'claudeDesktop')?.version, '1.2.3')
     assert.deepEqual(scan.registryFailures, [])
     assert.equal(scan.timings.signaturesChecked, 2)
     for (const [section, value] of Object.entries(scan.timings)) assert.ok(Number.isSafeInteger(value) && value >= 0, `${section}: ${JSON.stringify(scan.timings)}`)

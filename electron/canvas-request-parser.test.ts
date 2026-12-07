@@ -3,6 +3,7 @@ import {
   parseCanvasAssetQuery,
   parseCanvasAssetId,
   parseCanvasCreateProjectContent,
+  parseCanvasImageDownloadRetryInput,
   parseCanvasImageEditInput,
   parseCanvasImageGenerateInput,
   parseCanvasPromptPresetId,
@@ -893,6 +894,18 @@ describe('canvas request parser', () => {
     for (const id of ['../other-project', 'user-1/project', sourceProjectId.toUpperCase(), `${sourceProjectId}0`]) {
       expect(() => parseCanvasCreateProjectContent('{}', { sourceProjectId: id })).toThrow('画布项目标识格式错误')
     }
+  })
+
+  it('takes only a run and a node id for 重新下载, never a link, request id or project', () => {
+    expect(parseCanvasImageDownloadRetryInput({ runId: 'run-1', nodeId: 'node-1' })).toEqual({ runId: 'run-1', nodeId: 'node-1' })
+    expect(() => parseCanvasImageDownloadRetryInput(null)).toThrow('重新下载请求格式错误')
+    expect(() => parseCanvasImageDownloadRetryInput('run-1')).toThrow('重新下载请求格式错误')
+    for (const extra of [{ url: 'https://evil.example/a.png' }, { requestId: 'canvas-run:other' }, { projectId: 'p' }, { userId: 8 }]) {
+      expect(() => parseCanvasImageDownloadRetryInput({ runId: 'run-1', nodeId: 'node-1', ...extra })).toThrow('重新下载请求包含未知字段')
+    }
+    expect(() => parseCanvasImageDownloadRetryInput({ runId: '', nodeId: 'node-1' })).toThrow('画布运行标识')
+    expect(() => parseCanvasImageDownloadRetryInput({ runId: 'run-1', nodeId: 7 })).toThrow('画布节点标识')
+    expect(() => parseCanvasImageDownloadRetryInput({ runId: 'r'.repeat(257), nodeId: 'node-1' })).toThrow('画布运行标识')
   })
 
   it('removes spelled-out links from canvas notification text', () => {

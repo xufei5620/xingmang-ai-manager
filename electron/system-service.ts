@@ -28,9 +28,10 @@ import {
   npmRegistryLabel,
 } from './npm-registry'
 import { grokInstallStrategyFor } from './platform-capabilities'
+import type { DeepSeekCodexModel, DeepSeekKeyCheckResult } from './deepseek-platform'
 import { activateCodexDesktopWithCdp, injectCodexDesktopChineseLocale, withCodexDesktopCdpFailureReport, withCodexDesktopLocaleFailureReport } from './codex-desktop-cdp'
 import type { ClaudeDesktopLaunchContext } from './claude-desktop-acceleration'
-import type { CodexDesktopStartupRoute } from './codex-desktop-startup-route'
+import type { CodexDesktopStartupRoute, CodexDesktopStartupRouteContext } from './codex-desktop-startup-route'
 import type { CodexRemoteReleaseAction } from './codex-remote-service'
 import {
   createCodexDesktopService,
@@ -47,6 +48,7 @@ import {
   switchProviderToOfficialAccount,
   type CodexWorkspacePermissionStatus,
   type CodexWorkspacePermissionWriteResult,
+  type NativeConfigSaveMode,
   type NativeConfigWriteMode,
   type NativeConfigSummary,
   type RetiredGeminiIntegrations,
@@ -390,6 +392,18 @@ export interface ConfigSavePayload {
   mode: NativeConfigWriteMode
 }
 
+/**
+ * 配置框里选「DeepSeek 开放平台」保存时那一份（只有 Codex）。apiKey 空着 = 现在本来就接着 DeepSeek，沿用那把；
+ * 只收合并和重置，同 config:save。
+ */
+export interface CodexDeepSeekSavePayload {
+  provider: 'codex'
+  source: 'deepseek'
+  apiKey: string
+  model: DeepSeekCodexModel
+  mode: NativeConfigSaveMode
+}
+
 /** 换线路定点改写是哪一下起的（只进日志）。 */
 /** payload = Codex 有个对话在线路 1 上太大、换到了线路 2（codex-payload-limit.ts），先把 Codex 跟过去。 */
 export type ToolRouteFollowReason = 'route-changed' | 'startup' | 'retry' | 'verify' | 'payload'
@@ -469,6 +483,10 @@ export interface SystemService {
     ownership?: { source: 'account'; automatic: boolean },
   ): Promise<ReturnType<typeof saveProviderConfig>>
   switchToOfficialAccount(provider: ProviderId, mode?: ConfigSavePayload['mode']): ReturnType<typeof switchProviderToOfficialAccount> | Promise<ReturnType<typeof switchProviderToOfficialAccount>>
+  /** 「验证密钥」：替客户问一次 DeepSeek 这把密钥能不能用（deepseek-key-check.ts）。可选 = 旧实现不提供。 */
+  checkCodexDeepSeekKey?(apiKey: string): Promise<DeepSeekKeyCheckResult>
+  /** Codex 改用 DeepSeek 开放平台来源（客户自带的 DeepSeek 密钥）。可选 = 旧实现不提供。 */
+  saveCodexDeepSeek?(payload: CodexDeepSeekSavePayload, previewOnboarding: boolean, assertBeforeWrite?: () => void): Promise<ReturnType<typeof saveProviderConfig>>
   /**
    * 切回官方以后再「改用当前账号」时，拿来当原来型号的那个（切回官方前记下的，Codex 还会看星芒存的那份
    * 当前账号配置）；null = 没有，照旧挑默认。可选 = 旧实现不提供。
@@ -861,7 +879,7 @@ export interface SystemServiceOptions {
    * 拉起 Codex 桌面端之前给它启动时读中文开关的那一下找条路（codex-desktop-startup-route.ts）。给了它
    * 就由它按需连加速，prepareCodexDesktopAcceleration 不再单独调。缺省 = 旧行为。
    */
-  prepareCodexDesktopStartupRoute?: (context: { launchArgumentsUsable: boolean }) => Promise<CodexDesktopStartupRoute>
+  prepareCodexDesktopStartupRoute?: (context: CodexDesktopStartupRouteContext) => Promise<CodexDesktopStartupRoute>
   /**
    * 从星芒打开 Claude Desktop 之前先在后台替他连上加速，好让它下得到 Claude Code 程序和 Cowork 工作区
    * （#1373，claude-desktop-acceleration.ts）。实现永不抛错；缺省 = 旧行为，直接打开。
@@ -885,6 +903,16 @@ export interface SystemServiceOptions {
    * 型号名单，与从前一致。
    */
   bundledCodexModelCatalogPath?: string
+  /**
+   * 随包的 DeepSeek 给 Codex 的型号资料，接在官方名单后面一起按账号挑（codex-model-catalog.ts）。
+   * 缺省 = 名单里不带 DeepSeek，与从前一致。
+   */
+  bundledDeepSeekCodexModelCatalogPath?: string
+  /**
+   * 「验证密钥」问 DeepSeek 用的 fetch（deepseek-key-check.ts 自己管超时、上限和不跟跳转）。宿主接 Chromium 那条，
+   * 跟客户的浏览器走同一个代理、认这台电脑装的证书；缺省 = 主进程自带的 Node fetch。
+   */
+  deepSeekFetch?: typeof fetch
   /**
    * 随包的 Antigravity 中文词表（antigravity-desktop-chinese.ts）。缺省 = 从星芒打开 Antigravity 桌面端时不开调试口、
    * 照旧英文，与从前一致。
@@ -1200,6 +1228,9 @@ export function createSystemService(
     accountOwner: () => serviceOptions.getExternalClientAccountId?.() ?? null,
     ...(readCurrentManagedCliKeys ? { cachedAccountKeys: async () => antigravityAccountKeys(await readCurrentManagedCliKeys()) } : {}),
     onFollowed: () => serviceOptions.onAntigravityFollowed?.(),
+    // 首页卡上选的账号（切回官方账号 / 改用当前账号），同命令行工具的 officialProviders 落在设置文件里。
+    accountSource: () => store.read().antigravityOfficial === true ? 'official' : 'account',
+    saveAccountSource: async (source) => { await store.update({ version: 2, antigravityOfficial: source === 'official' }) },
     terminalEnvironment: (env) => interactiveTerminalEnvironment(env, sameUserTerminalEnvironment),
     fetch: downloadFetch,
     runCommand: executeCommand,
@@ -1322,6 +1353,8 @@ export function createSystemService(
     inspectCodexReadiness,
     revealApiKey,
     saveConfig,
+    checkCodexDeepSeekKey,
+    saveCodexDeepSeek,
     repairCliHooks,
     setClaudeWriteBoundary,
     setClaudeCommitAttribution,
@@ -1466,6 +1499,8 @@ export function createSystemService(
     getConfig: buildConfigSummary,
     revealApiKey,
     saveConfig,
+    checkCodexDeepSeekKey,
+    saveCodexDeepSeek,
     serializeToolConfigWrite: serializeConfigWrite,
     repairCliHooks,
     setClaudeWriteBoundary,

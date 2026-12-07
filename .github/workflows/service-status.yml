@@ -5,11 +5,24 @@
 #
 # 只改这次选了或填了的那几项，其余字段照线上原样保留。凭据与正式发布共用
 # release 环境（同一个 R2 前缀），所以每次运行都要产品所有者点一次 Approve。
+#
+# 两个站（0.2.27 起，yoyo 2026-12-03 选「两包」）：星芒站那套包读 xingmang-manager/service-status.json，
+# 历史站那套读 xingmang-manager-api/service-status.json，各是各的。「改哪套包」默认两套都改：这次填的
+# 改动分别套在两份上，两份各自没提到的字段照各自线上原样保留；最低版本各比各的更新清单。只想改一边
+# 就选那一边。批准还是一次。
 name: service-status
 
 on:
   workflow_dispatch:
     inputs:
+      site:
+        description: 改哪套包的状态文件（0.2.27 起每版出星芒站、历史站两套包，各读各的）
+        type: choice
+        default: 'both: 两套包都改（平时选这个）'
+        options:
+          - 'both: 两套包都改（平时选这个）'
+          - 'xm: 只改星芒站那套包'
+          - 'api: 只改历史站那套包'
       maintenance:
         description: 维护提示
         type: choice
@@ -91,62 +104,110 @@ jobs:
         with:
           node-version: 22
 
+      # 两个站的状态文件各在各的目录（文件开头「两个站」）。sites 是这次要改的站，下面每一步按它挨个做。
       - name: Resolve the address clients read the status file from
         id: feed
+        env:
+          SITE_CHOICE: ${{ inputs.site }}
         run: |
           set -euo pipefail
+          case "${SITE_CHOICE%%:*}" in
+            both) sites='xm api' ;;
+            xm) sites='xm' ;;
+            api) sites='api' ;;
+            *) echo "::error::看不懂要改哪套包（$SITE_CHOICE），这次不改"; exit 1 ;;
+          esac
           base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version)")
-          echo "url=${base%/}/service-status.json" >> "$GITHUB_OUTPUT"
+          api_base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version, 'api')")
+          {
+            echo "sites=$sites"
+            echo "url=${base%/}/service-status.json"
+            echo "api_url=${api_base%/}/service-status.json"
+          } >> "$GITHUB_OUTPUT"
 
       # 线上那份读不到（404）就从空白开始；别的失败一律停下，免得用一份空白的
-      # 覆盖掉线上别的开关。
+      # 覆盖掉线上别的开关。两个站各读各的，放在 $RUNNER_TEMP/<站>/ 下。历史站目录里还没有状态文件时
+      # 照星芒站线上那份整份抄过来再改：历史站那套的维护提示、远程开关、分组对照、型号表
+      # 全按这一份，只有这次改的那几项的半份会把它们都丢掉。星芒站那份也没有才从空白开始。
       - name: Fetch the status file that is live now
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           STATUS_URL: ${{ steps.feed.outputs.url }}
+          API_STATUS_URL: ${{ steps.feed.outputs.api_url }}
         run: |
           set -euo pipefail
-          code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/current.json" --write-out '%{http_code}' "$STATUS_URL")
-          case "$code" in
-            200) echo "线上现有内容："; cat "$RUNNER_TEMP/current.json"; echo ;;
-            404) echo "线上还没有状态文件，从空白开始"; rm -f "$RUNNER_TEMP/current.json" ;;
-            *) echo "::error::读取线上状态文件失败（HTTP $code），为免覆盖别的开关，这次不改"; exit 1 ;;
-          esac
+          for site in $SITES; do
+            case "$site" in
+              xm) url=$STATUS_URL; label=星芒站 ;;
+              api) url=$API_STATUS_URL; label=历史站 ;;
+              *) echo "::error::不认识的站：$site，这次不改"; exit 1 ;;
+            esac
+            mkdir -p "$RUNNER_TEMP/$site"
+            code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/$site/current.json" --write-out '%{http_code}' "$url")
+            case "$code" in
+              200) echo "${label}线上现有内容："; cat "$RUNNER_TEMP/$site/current.json"; echo ;;
+              404) rm -f "${RUNNER_TEMP:?}/${site:?}/current.json" ;;
+              *) echo "::error::读取${label}线上状态文件失败（HTTP $code），为免覆盖别的开关，这次不改"; exit 1 ;;
+            esac
+            [ "$code" = 404 ] || continue
+            if [ "$site" = api ]; then
+              code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/api/current.json" --write-out '%{http_code}' "$STATUS_URL")
+              case "$code" in
+                200) echo "历史站线上还没有状态文件，照星芒站线上那份抄一份再改："; cat "$RUNNER_TEMP/api/current.json"; echo; continue ;;
+                404) rm -f "${RUNNER_TEMP:?}/api/current.json" ;;
+                *) echo "::error::历史站线上还没有状态文件、要照星芒站那份抄，可读取星芒站线上状态文件失败（HTTP $code），这次不改"; exit 1 ;;
+              esac
+            fi
+            echo "${label}线上还没有状态文件，从空白开始"
+          done
 
       # 最低版本不许高于线上正在发的版本，否则低于它的人找不到可装的新版本、被挡在门外。
       # 只在这次要设最低版本时读各平台的更新清单（Linux 两个架构各一份，没发过就 404 跳过）；
       # 读到的版本号交给脚本比较，出包时间（releaseDate）交给脚本判断要不要提醒（#1114）。
+      # 两个站各比各的清单：星芒站的写进 versions / dates，历史站的写进 api_versions / api_dates。
       - name: Read the versions the feed is publishing now
         id: published
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           STATUS_URL: ${{ steps.feed.outputs.url }}
+          API_STATUS_URL: ${{ steps.feed.outputs.api_url }}
           MINIMUM_VERSION: ${{ inputs.minimum_version }}
         run: |
           set -euo pipefail
-          versions=""
-          dates=""
           trimmed=$(printf '%s' "$MINIMUM_VERSION" | tr -d '[:space:]')
-          if [ -n "$trimmed" ] && [ "$(printf '%s' "$trimmed" | tr '[:upper:]' '[:lower:]')" != "none" ]; then
-            base="${STATUS_URL%/*}"
-            for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
-              code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/$manifest" --write-out '%{http_code}' "$base/$manifest")
-              case "$code" in
-                200)
-                  version=$(sed -n 's/^version:[[:space:]]*//p' "$RUNNER_TEMP/$manifest" | head -n 1 | tr -d "'\"[:space:]")
-                  released=$(sed -n 's/^releaseDate:[[:space:]]*//p' "$RUNNER_TEMP/$manifest" | head -n 1 | tr -d "'\"[:space:]")
-                  echo "线上 $manifest 的版本：$version（出包时间 ${released:-看不出}）"
-                  versions="$versions $version"
-                  dates="$dates $version=$released" ;;
-                404) echo "线上没有 $manifest，跳过这个平台" ;;
-                *) echo "::error::读取线上 $manifest 失败（HTTP $code），为免把客户挡在门外，这次不改"; exit 1 ;;
-              esac
-            done
-          fi
-          echo "versions=$versions" >> "$GITHUB_OUTPUT"
-          echo "dates=$dates" >> "$GITHUB_OUTPUT"
+          for site in $SITES; do
+            case "$site" in
+              xm) url=$STATUS_URL; label=星芒站; key='' ;;
+              api) url=$API_STATUS_URL; label=历史站; key='api_' ;;
+              *) echo "::error::不认识的站：$site，这次不改"; exit 1 ;;
+            esac
+            versions=""
+            dates=""
+            if [ -n "$trimmed" ] && [ "$(printf '%s' "$trimmed" | tr '[:upper:]' '[:lower:]')" != "none" ]; then
+              base="${url%/*}"
+              mkdir -p "$RUNNER_TEMP/$site"
+              for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
+                code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/$site/$manifest" --write-out '%{http_code}' "$base/$manifest")
+                case "$code" in
+                  200)
+                    version=$(sed -n 's/^version:[[:space:]]*//p' "$RUNNER_TEMP/$site/$manifest" | head -n 1 | tr -d "'\"[:space:]")
+                    released=$(sed -n 's/^releaseDate:[[:space:]]*//p' "$RUNNER_TEMP/$site/$manifest" | head -n 1 | tr -d "'\"[:space:]")
+                    echo "${label}线上 $manifest 的版本：$version（出包时间 ${released:-看不出}）"
+                    versions="$versions $version"
+                    dates="$dates $version=$released" ;;
+                  404) echo "${label}线上没有 $manifest，跳过这个平台" ;;
+                  *) echo "::error::读取${label}线上 $manifest 失败（HTTP $code），为免把客户挡在门外，这次不改"; exit 1 ;;
+                esac
+              done
+            fi
+            echo "${key}versions=$versions" >> "$GITHUB_OUTPUT"
+            echo "${key}dates=$dates" >> "$GITHUB_OUTPUT"
+          done
 
       # 输入一律经环境变量传给脚本，不拼进命令行：「给用户看的一句话」是自由文本。
       - name: Show the approver what this run would publish
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           MAINTENANCE_CHOICE: ${{ inputs.maintenance }}
           MAINTENANCE_MESSAGE: ${{ inputs.message }}
           MAINTENANCE_UNTIL: ${{ inputs.until }}
@@ -155,6 +216,8 @@ jobs:
           MINIMUM_VERSION: ${{ inputs.minimum_version }}
           PUBLISHED_VERSIONS: ${{ steps.published.outputs.versions }}
           PUBLISHED_DATES: ${{ steps.published.outputs.dates }}
+          API_PUBLISHED_VERSIONS: ${{ steps.published.outputs.api_versions }}
+          API_PUBLISHED_DATES: ${{ steps.published.outputs.api_dates }}
           TOOL_ROUTE_REWRITE: ${{ inputs.tool_route_rewrite }}
           ACCOUNT_GROUPS: ${{ inputs.account_groups }}
           CLI_MODELS: ${{ inputs.cli_models }}
@@ -164,27 +227,35 @@ jobs:
           FEATURES_OFF: ${{ inputs.features_off }}
         run: |
           set -euo pipefail
-          node scripts/service-status.cjs \
-            --current "$RUNNER_TEMP/current.json" \
-            --output "$RUNNER_TEMP/service-status.json" \
-            --maintenance "${MAINTENANCE_CHOICE%%:*}" \
-            --message "$MAINTENANCE_MESSAGE" \
-            --until "$MAINTENANCE_UNTIL" \
-            --bad-versions "$BAD_VERSIONS" \
-            --rollout "$ROLLOUT" \
-            --minimum-version "$MINIMUM_VERSION" \
-            --published-versions "$PUBLISHED_VERSIONS" \
-            --published-dates "$PUBLISHED_DATES" \
-            --tool-route-rewrite "${TOOL_ROUTE_REWRITE%%:*}" \
-            --account-groups "$ACCOUNT_GROUPS" \
-            --cli-models "$CLI_MODELS" \
-            --known-issue "$KNOWN_ISSUE" \
-            --known-issue-scope "$KNOWN_ISSUE_SCOPE" \
-            --payment-methods-off "$PAYMENT_METHODS_OFF" \
-            --features-off "$FEATURES_OFF" \
-            --summary "$GITHUB_STEP_SUMMARY"
-          echo "批准以后将要发布（按现在线上那一份算）："
-          cat "$RUNNER_TEMP/service-status.json"
+          for site in $SITES; do
+            case "$site" in
+              xm) versions=$PUBLISHED_VERSIONS; dates=$PUBLISHED_DATES ;;
+              api) versions=$API_PUBLISHED_VERSIONS; dates=$API_PUBLISHED_DATES ;;
+              *) echo "::error::不认识的站：$site，这次不改"; exit 1 ;;
+            esac
+            node scripts/service-status.cjs \
+              --site "$site" \
+              --current "$RUNNER_TEMP/$site/current.json" \
+              --output "$RUNNER_TEMP/$site/service-status.json" \
+              --maintenance "${MAINTENANCE_CHOICE%%:*}" \
+              --message "$MAINTENANCE_MESSAGE" \
+              --until "$MAINTENANCE_UNTIL" \
+              --bad-versions "$BAD_VERSIONS" \
+              --rollout "$ROLLOUT" \
+              --minimum-version "$MINIMUM_VERSION" \
+              --published-versions "$versions" \
+              --published-dates "$dates" \
+              --tool-route-rewrite "${TOOL_ROUTE_REWRITE%%:*}" \
+              --account-groups "$ACCOUNT_GROUPS" \
+              --cli-models "$CLI_MODELS" \
+              --known-issue "$KNOWN_ISSUE" \
+              --known-issue-scope "$KNOWN_ISSUE_SCOPE" \
+              --payment-methods-off "$PAYMENT_METHODS_OFF" \
+              --features-off "$FEATURES_OFF" \
+              --summary "$GITHUB_STEP_SUMMARY"
+            echo "批准以后 $site 那份将要发布（按现在线上那一份算）："
+            cat "$RUNNER_TEMP/$site/service-status.json"
+          done
 
   publish:
     # 等预览跑完才开始等批准：批的人点开运行时，页面上已经有这次要发布的内容和提示。
@@ -199,6 +270,8 @@ jobs:
     timeout-minutes: 15
     env:
       OBJECT_PREFIX: xingmang-manager
+      # 历史站那套包的状态文件在这个前缀下（文件开头「两个站」），和 publish-release 的一致。
+      API_OBJECT_PREFIX: xingmang-manager-api
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -226,62 +299,110 @@ jobs:
             exit 1
           fi
 
+      # 两个站的状态文件各在各的目录（文件开头「两个站」）。sites 是这次要改的站，下面每一步按它挨个做。
       - name: Resolve the address clients read the status file from
         id: feed
+        env:
+          SITE_CHOICE: ${{ inputs.site }}
         run: |
           set -euo pipefail
+          case "${SITE_CHOICE%%:*}" in
+            both) sites='xm api' ;;
+            xm) sites='xm' ;;
+            api) sites='api' ;;
+            *) echo "::error::看不懂要改哪套包（$SITE_CHOICE），这次不改"; exit 1 ;;
+          esac
           base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version)")
-          echo "url=${base%/}/service-status.json" >> "$GITHUB_OUTPUT"
+          api_base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version, 'api')")
+          {
+            echo "sites=$sites"
+            echo "url=${base%/}/service-status.json"
+            echo "api_url=${api_base%/}/service-status.json"
+          } >> "$GITHUB_OUTPUT"
 
       # 线上那份读不到（404）就从空白开始；别的失败一律停下，免得用一份空白的
-      # 覆盖掉线上别的开关。
+      # 覆盖掉线上别的开关。两个站各读各的，放在 $RUNNER_TEMP/<站>/ 下。历史站目录里还没有状态文件时
+      # 照星芒站线上那份整份抄过来再改：历史站那套的维护提示、远程开关、分组对照、型号表
+      # 全按这一份，只有这次改的那几项的半份会把它们都丢掉。星芒站那份也没有才从空白开始。
       - name: Fetch the status file that is live now
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           STATUS_URL: ${{ steps.feed.outputs.url }}
+          API_STATUS_URL: ${{ steps.feed.outputs.api_url }}
         run: |
           set -euo pipefail
-          code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/current.json" --write-out '%{http_code}' "$STATUS_URL")
-          case "$code" in
-            200) echo "线上现有内容："; cat "$RUNNER_TEMP/current.json"; echo ;;
-            404) echo "线上还没有状态文件，从空白开始"; rm -f "$RUNNER_TEMP/current.json" ;;
-            *) echo "::error::读取线上状态文件失败（HTTP $code），为免覆盖别的开关，这次不改"; exit 1 ;;
-          esac
+          for site in $SITES; do
+            case "$site" in
+              xm) url=$STATUS_URL; label=星芒站 ;;
+              api) url=$API_STATUS_URL; label=历史站 ;;
+              *) echo "::error::不认识的站：$site，这次不改"; exit 1 ;;
+            esac
+            mkdir -p "$RUNNER_TEMP/$site"
+            code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/$site/current.json" --write-out '%{http_code}' "$url")
+            case "$code" in
+              200) echo "${label}线上现有内容："; cat "$RUNNER_TEMP/$site/current.json"; echo ;;
+              404) rm -f "${RUNNER_TEMP:?}/${site:?}/current.json" ;;
+              *) echo "::error::读取${label}线上状态文件失败（HTTP $code），为免覆盖别的开关，这次不改"; exit 1 ;;
+            esac
+            [ "$code" = 404 ] || continue
+            if [ "$site" = api ]; then
+              code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/api/current.json" --write-out '%{http_code}' "$STATUS_URL")
+              case "$code" in
+                200) echo "历史站线上还没有状态文件，照星芒站线上那份抄一份再改："; cat "$RUNNER_TEMP/api/current.json"; echo; continue ;;
+                404) rm -f "${RUNNER_TEMP:?}/api/current.json" ;;
+                *) echo "::error::历史站线上还没有状态文件、要照星芒站那份抄，可读取星芒站线上状态文件失败（HTTP $code），这次不改"; exit 1 ;;
+              esac
+            fi
+            echo "${label}线上还没有状态文件，从空白开始"
+          done
 
       # 最低版本不许高于线上正在发的版本，否则低于它的人找不到可装的新版本、被挡在门外。
       # 只在这次要设最低版本时读各平台的更新清单（Linux 两个架构各一份，没发过就 404 跳过）；
       # 读到的版本号交给脚本比较，出包时间（releaseDate）交给脚本判断要不要提醒（#1114）。
+      # 两个站各比各的清单：星芒站的写进 versions / dates，历史站的写进 api_versions / api_dates。
       - name: Read the versions the feed is publishing now
         id: published
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           STATUS_URL: ${{ steps.feed.outputs.url }}
+          API_STATUS_URL: ${{ steps.feed.outputs.api_url }}
           MINIMUM_VERSION: ${{ inputs.minimum_version }}
         run: |
           set -euo pipefail
-          versions=""
-          dates=""
           trimmed=$(printf '%s' "$MINIMUM_VERSION" | tr -d '[:space:]')
-          if [ -n "$trimmed" ] && [ "$(printf '%s' "$trimmed" | tr '[:upper:]' '[:lower:]')" != "none" ]; then
-            base="${STATUS_URL%/*}"
-            for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
-              code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/$manifest" --write-out '%{http_code}' "$base/$manifest")
-              case "$code" in
-                200)
-                  version=$(sed -n 's/^version:[[:space:]]*//p' "$RUNNER_TEMP/$manifest" | head -n 1 | tr -d "'\"[:space:]")
-                  released=$(sed -n 's/^releaseDate:[[:space:]]*//p' "$RUNNER_TEMP/$manifest" | head -n 1 | tr -d "'\"[:space:]")
-                  echo "线上 $manifest 的版本：$version（出包时间 ${released:-看不出}）"
-                  versions="$versions $version"
-                  dates="$dates $version=$released" ;;
-                404) echo "线上没有 $manifest，跳过这个平台" ;;
-                *) echo "::error::读取线上 $manifest 失败（HTTP $code），为免把客户挡在门外，这次不改"; exit 1 ;;
-              esac
-            done
-          fi
-          echo "versions=$versions" >> "$GITHUB_OUTPUT"
-          echo "dates=$dates" >> "$GITHUB_OUTPUT"
+          for site in $SITES; do
+            case "$site" in
+              xm) url=$STATUS_URL; label=星芒站; key='' ;;
+              api) url=$API_STATUS_URL; label=历史站; key='api_' ;;
+              *) echo "::error::不认识的站：$site，这次不改"; exit 1 ;;
+            esac
+            versions=""
+            dates=""
+            if [ -n "$trimmed" ] && [ "$(printf '%s' "$trimmed" | tr '[:upper:]' '[:lower:]')" != "none" ]; then
+              base="${url%/*}"
+              mkdir -p "$RUNNER_TEMP/$site"
+              for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
+                code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/$site/$manifest" --write-out '%{http_code}' "$base/$manifest")
+                case "$code" in
+                  200)
+                    version=$(sed -n 's/^version:[[:space:]]*//p' "$RUNNER_TEMP/$site/$manifest" | head -n 1 | tr -d "'\"[:space:]")
+                    released=$(sed -n 's/^releaseDate:[[:space:]]*//p' "$RUNNER_TEMP/$site/$manifest" | head -n 1 | tr -d "'\"[:space:]")
+                    echo "${label}线上 $manifest 的版本：$version（出包时间 ${released:-看不出}）"
+                    versions="$versions $version"
+                    dates="$dates $version=$released" ;;
+                  404) echo "${label}线上没有 $manifest，跳过这个平台" ;;
+                  *) echo "::error::读取${label}线上 $manifest 失败（HTTP $code），为免把客户挡在门外，这次不改"; exit 1 ;;
+                esac
+              done
+            fi
+            echo "${key}versions=$versions" >> "$GITHUB_OUTPUT"
+            echo "${key}dates=$dates" >> "$GITHUB_OUTPUT"
+          done
 
       # 输入一律经环境变量传给脚本，不拼进命令行：「给用户看的一句话」是自由文本。
       - name: Build the new status file
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           MAINTENANCE_CHOICE: ${{ inputs.maintenance }}
           MAINTENANCE_MESSAGE: ${{ inputs.message }}
           MAINTENANCE_UNTIL: ${{ inputs.until }}
@@ -290,6 +411,8 @@ jobs:
           MINIMUM_VERSION: ${{ inputs.minimum_version }}
           PUBLISHED_VERSIONS: ${{ steps.published.outputs.versions }}
           PUBLISHED_DATES: ${{ steps.published.outputs.dates }}
+          API_PUBLISHED_VERSIONS: ${{ steps.published.outputs.api_versions }}
+          API_PUBLISHED_DATES: ${{ steps.published.outputs.api_dates }}
           TOOL_ROUTE_REWRITE: ${{ inputs.tool_route_rewrite }}
           ACCOUNT_GROUPS: ${{ inputs.account_groups }}
           CLI_MODELS: ${{ inputs.cli_models }}
@@ -299,34 +422,49 @@ jobs:
           FEATURES_OFF: ${{ inputs.features_off }}
         run: |
           set -euo pipefail
-          node scripts/service-status.cjs \
-            --current "$RUNNER_TEMP/current.json" \
-            --output "$RUNNER_TEMP/service-status.json" \
-            --maintenance "${MAINTENANCE_CHOICE%%:*}" \
-            --message "$MAINTENANCE_MESSAGE" \
-            --until "$MAINTENANCE_UNTIL" \
-            --bad-versions "$BAD_VERSIONS" \
-            --rollout "$ROLLOUT" \
-            --minimum-version "$MINIMUM_VERSION" \
-            --published-versions "$PUBLISHED_VERSIONS" \
-            --published-dates "$PUBLISHED_DATES" \
-            --tool-route-rewrite "${TOOL_ROUTE_REWRITE%%:*}" \
-            --account-groups "$ACCOUNT_GROUPS" \
-            --cli-models "$CLI_MODELS" \
-            --known-issue "$KNOWN_ISSUE" \
-            --known-issue-scope "$KNOWN_ISSUE_SCOPE" \
-            --payment-methods-off "$PAYMENT_METHODS_OFF" \
-            --features-off "$FEATURES_OFF"
-          echo "将要发布："
-          cat "$RUNNER_TEMP/service-status.json"
+          for site in $SITES; do
+            case "$site" in
+              xm) versions=$PUBLISHED_VERSIONS; dates=$PUBLISHED_DATES ;;
+              api) versions=$API_PUBLISHED_VERSIONS; dates=$API_PUBLISHED_DATES ;;
+              *) echo "::error::不认识的站：$site，这次不改"; exit 1 ;;
+            esac
+            node scripts/service-status.cjs \
+              --site "$site" \
+              --current "$RUNNER_TEMP/$site/current.json" \
+              --output "$RUNNER_TEMP/$site/service-status.json" \
+              --maintenance "${MAINTENANCE_CHOICE%%:*}" \
+              --message "$MAINTENANCE_MESSAGE" \
+              --until "$MAINTENANCE_UNTIL" \
+              --bad-versions "$BAD_VERSIONS" \
+              --rollout "$ROLLOUT" \
+              --minimum-version "$MINIMUM_VERSION" \
+              --published-versions "$versions" \
+              --published-dates "$dates" \
+              --tool-route-rewrite "${TOOL_ROUTE_REWRITE%%:*}" \
+              --account-groups "$ACCOUNT_GROUPS" \
+              --cli-models "$CLI_MODELS" \
+              --known-issue "$KNOWN_ISSUE" \
+              --known-issue-scope "$KNOWN_ISSUE_SCOPE" \
+              --payment-methods-off "$PAYMENT_METHODS_OFF" \
+              --features-off "$FEATURES_OFF"
+            echo "$site 那份将要发布："
+            cat "$RUNNER_TEMP/$site/service-status.json"
+          done
 
       # 撤回名单、分批放量、最低版本签上发布者签名（D85，scripts/service-status-signature.cjs 开头）：
       # 0.2.25 起的客户端只认签过名的这几项，没签的当没读到。私钥只给这一步，上传那步拿不到它。
+      # 上一步只给这次要改的站算了新的一份，有几份签几份：这一步除了私钥什么都不拿。
       - name: Sign the release guard in the new status file
         env:
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
-        run: node scripts/service-status-signature.cjs sign --file "$RUNNER_TEMP/service-status.json"
+        run: |
+          set -euo pipefail
+          for file in "$RUNNER_TEMP/xm/service-status.json" "$RUNNER_TEMP/api/service-status.json"; do
+            [ -f "$file" ] || continue
+            node scripts/service-status-signature.cjs sign --file "$file"
+          done
 
+      # 两个站都算好、签好了才开始传：算到哪个站停下，两边线上都还没动。
       - name: Upload the status file
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -334,22 +472,39 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
+          SITES: ${{ steps.feed.outputs.sites }}
         run: |
           set -euo pipefail
-          aws s3 cp "$RUNNER_TEMP/service-status.json" \
-            "s3://$R2_BUCKET/$OBJECT_PREFIX/service-status.json" \
-            --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
-            --content-type 'application/json; charset=utf-8' \
-            --cache-control 'no-cache'
+          for site in $SITES; do
+            case "$site" in
+              xm) prefix=$OBJECT_PREFIX ;;
+              api) prefix=$API_OBJECT_PREFIX ;;
+              *) echo "::error::不认识的站：$site"; exit 1 ;;
+            esac
+            aws s3 cp "$RUNNER_TEMP/$site/service-status.json" \
+              "s3://$R2_BUCKET/$prefix/service-status.json" \
+              --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
+              --content-type 'application/json; charset=utf-8' \
+              --cache-control 'no-cache'
+          done
 
       - name: Verify clients now read exactly what was uploaded
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           STATUS_URL: ${{ steps.feed.outputs.url }}
+          API_STATUS_URL: ${{ steps.feed.outputs.api_url }}
         run: |
           set -euo pipefail
-          curl --fail --silent --show-error --max-time 30 --output "$RUNNER_TEMP/published.json" "$STATUS_URL"
-          if ! cmp -s "$RUNNER_TEMP/service-status.json" "$RUNNER_TEMP/published.json"; then
-            echo "::error::上传成功，但客户会用的地址读到的不是这一份（可能是缓存），请过几分钟重跑一次核对"
-            exit 1
-          fi
-          echo "客户端下一次读取（最迟 15 分钟、维护期间 5 分钟）就会看到这一份"
+          for site in $SITES; do
+            case "$site" in
+              xm) url=$STATUS_URL; label=星芒站 ;;
+              api) url=$API_STATUS_URL; label=历史站 ;;
+              *) echo "::error::不认识的站：$site"; exit 1 ;;
+            esac
+            curl --fail --silent --show-error --max-time 30 --output "$RUNNER_TEMP/$site/published.json" "$url"
+            if ! cmp -s "$RUNNER_TEMP/$site/service-status.json" "$RUNNER_TEMP/$site/published.json"; then
+              echo "::error::${label}的状态文件上传成功，但客户会用的地址读到的不是这一份（可能是缓存），请过几分钟重跑一次核对"
+              exit 1
+            fi
+            echo "${label}：客户端下一次读取（最迟 15 分钟、维护期间 5 分钟）就会看到这一份"
+          done

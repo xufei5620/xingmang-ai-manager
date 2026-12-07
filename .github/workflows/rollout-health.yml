@@ -9,6 +9,11 @@
 #
 # 每天北京时间中午 12:17（UTC 4:17）跑：打卡按 UTC 分天，新版装上那天出的问题，要第二天北京时间
 # 8 点以后开机时才报上来，早上 6:17 的版本统计赶在这之前，几乎看不到新版的打卡。
+#
+# 两个站（0.2.27 起，yoyo 2026-12-03 选「两包」）：星芒站那套包在 xingmang-manager/，历史站那套在
+# xingmang-manager-api/，状态文件和清单各是各的，放量也各放各的，所以按站各体检一次（作业名后面括号里
+# 是哪个站）。每天打卡两套包用同一个地址，比的数是合在一起的，报告里写明了。历史站还没发过时那边读到
+# 404，照「没在放量」报。
 name: rollout-health
 
 on:
@@ -25,6 +30,11 @@ jobs:
     if: ${{ github.event_name != 'schedule' || github.repository == 'xufei5620/xingmang-ai-manager' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      # 一个站读不到线上文件，另一个站照样体检。
+      fail-fast: false
+      matrix:
+        site: [xm, api]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -35,9 +45,11 @@ jobs:
 
       - name: Resolve the address clients read the status file from
         id: feed
+        env:
+          SITE: ${{ matrix.site }}
         run: |
           set -euo pipefail
-          base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version)")
+          base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version, process.env.SITE)")
           echo "base=${base%/}" >> "$GITHUB_OUTPUT"
 
       # 状态文件 404 就是没在放量；别的读不到一律停下，免得把「读不到」说成「没在放量」。清单只取
@@ -94,7 +106,9 @@ jobs:
           PUBLISHED_DATES: ${{ steps.live.outputs.dates }}
           MANIFEST_VERSIONS: ${{ steps.live.outputs.manifests }}
           RELEASED_AT: ${{ steps.release.outputs.published }}
+          SITE: ${{ matrix.site }}
         run: |
           set -euo pipefail
           node scripts/rollout-health.cjs check --status "$RUNNER_TEMP/service-status.json" \
-            --published-dates "$PUBLISHED_DATES" --manifest-versions "$MANIFEST_VERSIONS" --released-at "$RELEASED_AT" | tee -a "$GITHUB_STEP_SUMMARY"
+            --published-dates "$PUBLISHED_DATES" --manifest-versions "$MANIFEST_VERSIONS" --released-at "$RELEASED_AT" \
+            --site "$SITE" | tee -a "$GITHUB_STEP_SUMMARY"

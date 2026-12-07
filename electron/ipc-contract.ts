@@ -8,9 +8,10 @@ export type { VideoStudioPlan, VideoStudioPlanAspect, VideoStudioPlanShot } from
 import type { ExternalDeepLink } from './external-deep-links'
 import type { SavedAccountSummary } from './saved-accounts'
 import type { WeixinLoginPollInput, WeixinLoginSnapshot } from './codex-remote-weixin-login-state'
-import type { StaleProxyClearResult } from './stale-proxy-environment'
+import type { ClosedProxyHint, StaleProxyClearResult } from './stale-proxy-environment'
 import type { DiagnosticFixKind, DiagnosticFixResult } from './diagnostic-fixes'
-export type { StaleProxyClearResult } from './stale-proxy-environment'
+import type { DeepSeekKeyCheckResult } from './deepseek-platform'
+export type { ClosedProxyHint, StaleProxyClearResult } from './stale-proxy-environment'
 export type { DiagnosticFixKind, DiagnosticFixResult } from './diagnostic-fixes'
 import type {
   ConfigBackupPreview as StoredConfigBackupPreview,
@@ -44,10 +45,10 @@ import type {
 export type { ExternalToolConfigOptions, ExternalToolConfigSaveResult, ExternalToolId } from './external-tool-config'
 import type { DesktopAppUpdateRequest, ExternalClientConfigRequest, ExternalClientConfigResult, ExternalClientScanOptions, ExternalClientSourceSwitchResult, ExternalClientStatus, ExternalClientInstallProgress, ExternalClientLaunchProgress, ExternalClientLaunchResult } from './external-client-contract'
 import type { ExternalClientCheckResult } from './external-client-connection'
-import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravityProgress, AntigravityStatus, AntigravityTarget } from './antigravity-service'
-export type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravityProgress, AntigravityStatus, AntigravityTarget } from './antigravity-service'
+import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravityProgress, AntigravitySourceSwitchResult, AntigravityStatus, AntigravityTarget } from './antigravity-service'
+export type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravityProgress, AntigravitySourceSwitchResult, AntigravityStatus, AntigravityTarget } from './antigravity-service'
 export type { ExternalClientCheckResult } from './external-client-connection'
-export type { DesktopAppUpdateRequest, ExternalClientConfigRequest, ExternalClientConfigResult, ExternalClientCredential, ExternalClientScanOptions, ExternalClientSourceSwitchResult, ExternalClientStatus, ExternalClientRuntimeStatus, ExternalClientConnectionStatus, ExternalClientInstallProgress, ExternalClientLaunchProgress, ExternalClientLaunchResult } from './external-client-contract'
+export type { ActiveExternalToolId, DesktopAppUpdateRequest, ExternalClientConfigRequest, ExternalClientConfigResult, ExternalClientCredential, ExternalClientScanOptions, ExternalClientSourceSwitchResult, ExternalClientStatus, ExternalClientRuntimeStatus, ExternalClientConnectionStatus, ExternalClientInstallProgress, ExternalClientLaunchProgress, ExternalClientLaunchResult } from './external-client-contract'
 import type {
   ManagedCliConfigurationOutcome,
   ManagedCliKeySyncSummary,
@@ -132,6 +133,7 @@ import type {
   CodexDesktopLaunchResult as MainCodexDesktopLaunchResult,
   CodexReadinessStatus as MainCodexReadinessStatus,
   CodexSetupStatus as MainCodexSetupStatus,
+  CodexDeepSeekSavePayload,
   ConfigSavePayload,
   DesktopAppStatus as MainDesktopAppStatus,
   OfficialChatGptAccount as MainOfficialChatGptAccount,
@@ -529,6 +531,17 @@ export type AccountLoginSession = NewApiLoginSession
 export type AccountRevokeLoginSessionResult = NewApiRevokeLoginSessionResult
 export type AccountRevokeOtherLoginSessionsResult = NewApiRevokeOtherLoginSessionsResult
 export type AccountManagedCliKeysResult = ManagedCliKeySyncSummary
+
+/** 首页「画图技能为旧版本」那句点「更新」的结果（「星芒画图 skill 优化需求」A3）。 */
+export interface AccountImageSkillUpdateResult {
+  /** 客户改过的文件都已另存备份并换成这一版。 */
+  updated: boolean
+  /**
+   * 没换成时：是不是文件正被别的程序占着。给客户看的话由界面按这一项挑固定的一句；主进程的原话带着本机路径，
+   * 只进运行日志，不过这条通道。缺省 = 不是这个原因。
+   */
+  busy?: boolean
+}
 export type AccountManagedCliConfigurationResult = ManagedCliConfigurationOutcome
 export type LegalDocumentKind = NewApiLegalDocumentKind
 export type LegalDocument = NewApiLegalDocument
@@ -1115,7 +1128,7 @@ export interface CodexDesktopLaunchProgress {
 }
 
 export interface CodexDesktopInstallProgress {
-  phase: 'downloading' | 'validating' | 'closing' | 'installing' | 'completed' | 'error'
+  phase: 'queued' | 'downloading' | 'validating' | 'closing' | 'installing' | 'completed' | 'error'
   percent: number | null
   message: string
 }
@@ -1176,7 +1189,14 @@ export interface XingmangInvokeContract {
   getCodexReadiness: IpcInvokeDefinition<'startup:codex-readiness', [], CodexReadinessStatus>
   getConfig: IpcInvokeDefinition<'config:get', [], AppConfigSummary>
   revealApiKey: IpcInvokeDefinition<'config:reveal-api-key', [provider: ProviderId], string>
-  saveConfig: IpcInvokeDefinition<'config:save', [payload: ConfigSavePayload & { mode: ConfigSaveMode }], ConfigSaveResult>
+  /** Codex 选「DeepSeek 开放平台」时传 CodexDeepSeekSavePayload（source: 'deepseek'），别的照旧。 */
+  saveConfig: IpcInvokeDefinition<'config:save', [payload: (ConfigSavePayload & { mode: ConfigSaveMode }) | CodexDeepSeekSavePayload], ConfigSaveResult>
+  /**
+   * 「验证密钥」（Codex 的 DeepSeek 开放平台来源）：主进程替客户问一次 DeepSeek 这把密钥能不能用（地址写死、10 秒超时、
+   * 响应体上限、不跟跳转，见 deepseek-key-check.ts）。入参是密钥明文，I3 登记的专用通道之一，成功不记日志；空串 =
+   * 现在本来就接着 DeepSeek，验证存着的那把。出错时的话就是配置框要显示的那五句之一。
+   */
+  checkCodexDeepSeekKey: IpcInvokeDefinition<'config:check-deepseek-key', [apiKey: string], DeepSeekKeyCheckResult>
   /**
    * 在资源管理器 / 访达里打开这个工具自己的配置目录（Claude 是 ~/.claude，
    * Codex 以软件注入的 CODEX_HOME 为准）。只打开目录，不碰里面任何文件，
@@ -1203,6 +1223,11 @@ export interface XingmangInvokeContract {
   openAntigravityDesktop: IpcInvokeDefinition<'antigravity:open-desktop', [], AntigravityDesktopLaunchResult>
   /** 写好设置，在选的文件夹里开一个终端跑 agy；workspace 缺省用记住的那个工作目录。 */
   openAntigravityCli: IpcInvokeDefinition<'antigravity:open-cli', [workspace?: string], void>
+  /**
+   * 首页 Antigravity 卡上的「切回官方账号 / 改用当前账号」：两张卡共用一份设置，一起切。official 撤掉星芒写的设置，
+   * Antigravity 回到谷歌登录；account 按当前账号签一把写下去。回两张卡的新状态和一句提示（不带密钥，I3）。
+   */
+  switchAntigravitySource: IpcInvokeDefinition<'antigravity:switch-source', [target: AccountSourceTarget], AntigravitySourceSwitchResult>
   /**
    * 首页 Claude Desktop 卡上的一键切换：只改它登录页那个选择（官方登录 / 第三方），星芒那份配置留着。
    * 只有 Claude Desktop 支持；切回当前账号时那份用不上了回 reconnect，界面接着打开配置窗口。
@@ -1611,6 +1636,7 @@ export interface XingmangInvokeContract {
     AccountSubscriptionPurchaseResult
   >
   syncManagedCliKeys: IpcInvokeDefinition<'account:sync-managed-cli-keys', [], AccountManagedCliKeysResult>
+  updateImageSkill: IpcInvokeDefinition<'account:update-image-skill', [], AccountImageSkillUpdateResult>
   configureManagedCliKeys: IpcInvokeDefinition<
     'account:configure-managed-clis',
     [input: AccountManagedCliConfigurationInput],
@@ -1714,6 +1740,8 @@ export interface XingmangInvokeContract {
   prepareAiChatGroup: IpcInvokeDefinition<'chat:prepare-group', [group: string], AiChatPreparedGroup>
   startAiChat: IpcInvokeDefinition<'chat:start', [input: AiChatStartInput], { requestId: string; accepted: true }>
   generateAiImage: IpcInvokeDefinition<'chat:generate-image', [input: AiChatImageInput], AiChatAsset[]>
+  /** 出图扣过费、照链接没下下来时，按这次出图的请求号再下一次；链接只在主进程里，不过来。 */
+  retryAiImageDownload: IpcInvokeDefinition<'chat:retry-image-download', [requestId: string], AiChatAsset[]>
   cancelAiChat: IpcInvokeDefinition<'chat:cancel', [requestId: string], AiChatCancelResult>
   copyAiChatAsset: IpcInvokeDefinition<'chat:copy-asset', [assetId: string], void>
   saveAiChatAsset: IpcInvokeDefinition<'chat:save-asset', [assetId: string], { saved: boolean }>
@@ -1788,7 +1816,7 @@ export interface XingmangInvokeContract {
     ConnectionProbeReport
   >
   /**
-   * 外部客户端（WorkBuddy / Claude Desktop / OpenCode）的连接自检。与上面那条
+   * 外部客户端（WorkBuddy / Claude Desktop）的连接自检。与上面那条
    * 分成两条通道而不是合成一个联合入参：这一条的密钥来自客户端自己的配置文件、
    * 由主进程读出，渲染层既给不了也不该给（I3）；结论形状相同，身份换成客户端 id。
    */
@@ -1803,6 +1831,11 @@ export interface XingmangInvokeContract {
    * 不碰整台电脑那一份、不提权。没有入参：清哪几条由主进程在点的那一刻重新读、重新试连来定。
    */
   clearStaleProxySettings: IpcInvokeDefinition<'diagnostics:clear-stale-proxy', [], StaleProxyClearResult>
+  /**
+   * 开机那张「电脑中的代理设置已失效」提示：本进程环境里指向没开的本机代理的那个端口，没有为 null。
+   * 没有入参；只读本进程环境、试连本机端口，不起子进程，只交端口不交原值。
+   */
+  getClosedProxyHint: IpcInvokeDefinition<'diagnostics:closed-proxy-hint', [], ClosedProxyHint | null>
   /**
    * 检查页「打开文件夹」：「文档」不让写时，新项目或 AI 作品改放的那个文件夹。
    * 入参只是「哪一个」，路径由主进程自己算（I5）。返回 false = 没打开。
@@ -1949,6 +1982,7 @@ export const ipcInvokeChannels = {
   getConfig: 'config:get',
   revealApiKey: 'config:reveal-api-key',
   saveConfig: 'config:save',
+  checkCodexDeepSeekKey: 'config:check-deepseek-key',
   openProviderConfigDirectory: 'config:open-directory',
   configureExternalTool: 'config:configure-external-tool',
   scanExternalClients: 'external-clients:scan',
@@ -1959,6 +1993,7 @@ export const ipcInvokeChannels = {
   installAntigravity: 'antigravity:install',
   openAntigravityDesktop: 'antigravity:open-desktop',
   openAntigravityCli: 'antigravity:open-cli',
+  switchAntigravitySource: 'antigravity:switch-source',
   switchExternalClientSource: 'external-clients:switch-source',
   switchToOfficialAccount: 'config:switch-to-official-account',
   switchAccountSource: 'config:switch-account-source',
@@ -2103,6 +2138,7 @@ export const ipcInvokeChannels = {
   createAccountSubscriptionPayment: 'account:create-subscription-payment',
   purchaseAccountSubscriptionWithBalance: 'account:purchase-subscription-balance',
   syncManagedCliKeys: 'account:sync-managed-cli-keys',
+  updateImageSkill: 'account:update-image-skill',
   configureManagedCliKeys: 'account:configure-managed-clis',
   registerAccount: 'account:register',
   sendVerificationCode: 'account:send-verification-code',
@@ -2141,6 +2177,7 @@ export const ipcInvokeChannels = {
   prepareAiChatGroup: 'chat:prepare-group',
   startAiChat: 'chat:start',
   generateAiImage: 'chat:generate-image',
+  retryAiImageDownload: 'chat:retry-image-download',
   cancelAiChat: 'chat:cancel',
   copyAiChatAsset: 'chat:copy-asset',
   saveAiChatAsset: 'chat:save-asset',
@@ -2174,6 +2211,7 @@ export const ipcInvokeChannels = {
   checkExternalClientConnection: 'diagnostics:check-external-connection',
   getAccountKeyOptions: 'account:get-key-options',
   clearStaleProxySettings: 'diagnostics:clear-stale-proxy',
+  getClosedProxyHint: 'diagnostics:closed-proxy-hint',
   openDiagnosticFolder: 'diagnostics:open-folder',
   fixDiagnostic: 'diagnostics:fix',
   chooseExtensionDirectory: 'extensions:choose-directory',

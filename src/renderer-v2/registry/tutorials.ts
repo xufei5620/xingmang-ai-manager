@@ -6,6 +6,7 @@ import { firstRunHints } from './tools';
 import { runtimeButtonLabel, runtimeHomebrewCommand } from '../features/tools/runtime-install-guide';
 import type { WindowOs } from '../features/app/window-os';
 import { gitLinuxInstallCommand } from '../../../electron/git-runtime';
+import { accountSiteFor, type PackageSite } from '../../../electron/package-site';
 
 export type TutorialIllustrationId = 'desktop-home' | 'desktop-install' | 'desktop-config' | 'desktop-project' | 'desktop-message' | 'home' | 'account' | 'install' | 'config' | 'launch' | 'chat' | 'canvas' | 'extensions' | 'skills' | 'plugins' | 'backup' | 'health';
 
@@ -76,12 +77,19 @@ export const macKeychainTutorialDetail = 'Mac 上更新后首次打开，系统�
 export const updateDiskCleanupTitle = '磁盘空间不足导致无法下载更新？';
 // 清理步骤单独导出：「必须更新」那层门里也用它，但门里进不了「设置 › 版本更新」，收尾那句换成门自己的按钮。
 export const updateDiskCleanupSteps = 'Windows：打开「设置 → 系统 → 存储」，点击「临时文件」，勾选「回收站」「临时文件」「Windows 更新清理」后点击「删除文件」；再将「下载」「桌面」中不需要的大文件移至其他磁盘或 U 盘。Mac：点击左上角苹果标志 →「系统设置 → 通用 → 储存空间」，按建议清理并清空废纸篓。请勿删除项目文件夹。';
-export const updateDiskCleanupDetail = `${updateDiskCleanupSteps}清理出空间后，如已开启「自动下载更新」，将自动下载；如未开启，请前往「设置 › 版本更新」点击「下载更新」。`;
+// 清理完以后会怎样：三个系统说法相同，接在各自的步骤后面。
+const updateDiskCleanupFollowUp = '清理出空间后，如已开启「自动下载更新」，将自动下载；如未开启，请前往「设置 › 版本更新」点击「下载更新」。';
+export const updateDiskCleanupDetail = `${updateDiskCleanupSteps}${updateDiskCleanupFollowUp}`;
 // Linux 各家桌面的设置页不一样，只说每台都有的「文件」和回收站。
 export const linuxUpdateDiskCleanupSteps = '打开「文件」（文件管理器），清空「回收站」，再删除「下载」「桌面」中不需要的大文件，或移至 U 盘。请勿删除项目文件夹。';
 
 export function updateDiskCleanupStepsFor(os: WindowOs): string {
   return os === 'linux' ? linuxUpdateDiskCleanupSteps : updateDiskCleanupSteps;
+}
+
+// 版本更新卡「查看清理方法」展开的整段：Linux 版不能给 Windows / Mac 的设置路径（Linux 首发随 0.2.27）。
+export function updateDiskCleanupDetailFor(os: WindowOs): string {
+  return `${updateDiskCleanupStepsFor(os)}${updateDiskCleanupFollowUp}`;
 }
 
 // 第一章的登录这一步和读完的两句提醒，Windows / Mac 版和 Linux 版共用。
@@ -122,7 +130,7 @@ export const tutorialTopics: readonly TutorialTopic[] = [
         title: '确认显示「当前账号」',
         where: '星芒首页 › Codex 桌面端卡片 › 左下角',
         detail: '星芒通常会自动完成配置。如卡片左下角显示「当前账号」，请直接查看第 4 步；显示「待连接」时，才需要进行以下操作。',
-        bullets: ['点卡片上的「确认连接」，选择「当前账号」。', '如需准备密钥，请选择「自动准备（推荐）」；密钥是工具调用 AI 时使用的凭证。', '点击「保存并检测」，完成后点击「完成」；您在工具中的其他设置将保持不变。'],
+        bullets: ['点卡片上的「确认连接」，选择「当前账号」。', '如需准备密钥，请选择「自动准备（推荐）」；密钥是工具调用 AI 时使用的凭证。', '点击「检测并保存」，完成后点击「完成」；您在工具中的其他设置将保持不变。'],
         expected: 'Codex 桌面端卡片左下角显示「当前账号」。',
         illustration: 'desktop-config',
         extra: [{ title: '配置失败怎么办？', detail: '提示账号信息或密钥读取失败时，请先点击「刷新密钥」，读取成功后再保存；自动准备将先使用默认模型。如已有密钥或需更换模型，详见「Codex 怎么连接账号、换模型？」。' }],
@@ -227,9 +235,9 @@ export const tutorialTopics: readonly TutorialTopic[] = [
         title: '需要更换模型时，再检测和选择',
         where: 'Codex 配置窗口 › 检测模型 › 默认模型',
         detail: '模型即回答问题的 AI。首次自动配置可使用默认模型，无需立即更换。',
-        bullets: ['使用当前、已有或手动填写的密钥时，请点击「检测模型」；选择自动准备时，请点击「保存并检测」。', '在「默认模型」中选择要使用的模型。'],
+        bullets: ['使用当前、已有或手动填写的密钥时，请点击「检测模型」；选择自动准备时，请点击「检测并保存」。', '在「默认模型」中选择要使用的模型。'],
         expected: '已选中默认模型，且无检测失败提示。',
-        extra: [{ title: '自动准备时怎么选模型？', detail: '点击「保存并检测」：星芒将先准备并保存密钥，再列出可用模型。选择后再次点击「保存配置」。' }, { title: '官方账号或模型兼容问题', detail: 'ChatGPT 账号请在 Codex 自身的界面中选择模型。星芒模型需支持 Codex 使用的接口，出现在列表中不代表每次调用均能成功。' }],
+        extra: [{ title: '自动准备时怎么选模型？', detail: '点击「检测并保存」：星芒将先准备并保存密钥，再列出可用模型。选择后再次点击「保存配置」。' }, { title: '官方账号或模型兼容问题', detail: 'ChatGPT 账号请在 Codex 自身的界面中选择模型。星芒模型需支持 Codex 使用的接口，出现在列表中不代表每次调用均能成功。' }],
         action: '返回首页选择模型',
         page: 'home',
       },
@@ -267,7 +275,7 @@ export const tutorialTopics: readonly TutorialTopic[] = [
         title: '点击小标签或「…」切换',
         where: '星芒首页 › 卡片左下角的小标签，或右下角 … › 改用当前账号 / 切回官方账号',
         detail: '点击后星芒将自动完成：先备份原配置，再移开可能冲突的旧登录，写入新配置，最后自动测试连接。Claude Desktop 仅更换登录方式（同样先备份），不自动测试。',
-        bullets: ['改用前需先登录左下角的账号。', '如测试连接失败，将自动恢复原设置并提示原因。', 'Claude Desktop 原有配置无法使用时（例如更换过星芒账号），将弹出「连接 Claude Desktop」，点击「保存并检测」保存一次即可改用当前账号。'],
+        bullets: ['改用前需先登录左下角的账号。', '如测试连接失败，将自动恢复原设置并提示原因。', 'Claude Desktop 原有配置无法使用时（例如更换过星芒账号），将弹出「连接 Claude Desktop」，点击「检测并保存」保存一次即可改用当前账号。'],
         expected: '右下角提示「已改用当前账号」或「已切回官方账号」。',
         extra: [{ title: '原配置保存在哪里？', detail: '切换前的配置将自动保存到「设置 › 备份迁移」，如需还原，可在该处恢复。移开的官方登录仅更换了存放位置，切换回官方账号时将放回原处。' }],
         action: '前往首页切换',
@@ -564,7 +572,7 @@ export const tutorialTopics: readonly TutorialTopic[] = [
         detail: '用一两句话描述想拍摄的内容：人物、地点、事件和想要的氛围。',
         bullets: ['在「想拍什么」中输入想法，再选择「画面」（横屏、竖屏或方形）、「镜头数」和「每段时长」；如不需要字幕，请关闭「加字幕」。', '模型通常使用默认即可，如需更换，请点击「编写分镜」「生成视频」旁的模型名称。', '点击「编写分镜」，等待 AI 编写完成。'],
         expected: '下方出现分镜卡，列出每个镜头的画面描述。',
-        extra: [{ title: '「创作」中没有「分镜视频」？', detail: '视频剪辑需使用星芒账号中的视频模型，历史账号不支持。请使用星芒账号登录后使用。' }],
+        extra: [{ title: '「创作」中没有「分镜视频」？', detail: '当前账号暂不支持视频剪辑，如有疑问，请联系客服。' }],
         action: '打开视频剪辑',
         page: 'video',
       },
@@ -1012,16 +1020,16 @@ export const tutorialTopics: readonly TutorialTopic[] = [
   {
     id: macDesktopTutorialTopic,
     title: 'Mac 上装桌面端',
-    lead: 'Codex 桌面端、Claude Desktop 和 OpenCode 可在首页点击「安装」完成安装，安装后返回星芒检测和配置。无需全部安装。',
+    lead: 'Codex 桌面端和 Claude Desktop 可在首页点击「安装」完成安装，安装后返回星芒检测和配置。无需全部安装。',
     category: 'tools',
     minutes: 4,
-    keywords: ['Mac', 'macOS', '苹果', 'Codex', 'ChatGPT', 'Claude Desktop', 'OpenCode', '桌面端', '安装指南', '一键安装', 'dmg', 'pkg', '应用程序', 'arm64', '检测不到'],
+    keywords: ['Mac', 'macOS', '苹果', 'Codex', 'ChatGPT', 'Claude Desktop', '桌面端', '安装指南', '一键安装', 'dmg', 'pkg', '应用程序', 'arm64', '检测不到'],
     steps: [
       {
         title: '选择要使用的桌面端',
         where: '星芒首页 › 对应桌面端 › 安装 / 安装指南',
-        detail: '点击 Codex 桌面端、Claude Desktop 或 OpenCode 的「安装」，星芒将下载官方安装包并放入「应用程序」，安装后请直接查看第 4 步。',
-        bullets: ['选择 Codex 桌面端、Claude Desktop 或 OpenCode。', '已显示版本号的无需重新安装，请直接查看第 4 步。'],
+        detail: '点击 Codex 桌面端或 Claude Desktop 的「安装」，星芒将下载官方安装包并放入「应用程序」，安装后请直接查看第 4 步。',
+        bullets: ['选择 Codex 桌面端或 Claude Desktop。', '已显示版本号的无需重新安装，请直接查看第 4 步。'],
         expected: '已确定本次要安装的应用。',
         extra: [
           { title: '一键安装失败怎么办？', detail: '请按第 2、3 步手动安装。安装桌面端不会改动已安装的命令行工具。' },
@@ -1040,7 +1048,6 @@ export const tutorialTopics: readonly TutorialTopic[] = [
         extra: [
           { title: 'Codex 桌面端', detail: '在 OpenAI 的 ChatGPT 下载页查找 Mac 安装包；安装后可能名为 Codex 或 ChatGPT，星芒均可识别对应的官方应用。' },
           { title: 'Claude Desktop', detail: '请前往 Claude 官网的下载页，选择 macOS 版桌面应用。' },
-          { title: 'OpenCode', detail: '请前往 OpenCode 官网下载 macOS 桌面端，注意与同名命令行版本区分。' },
         ],
         action: '回首页核对应用名称',
         page: 'home',
@@ -1299,7 +1306,7 @@ const linuxStartTutorial: TutorialTopic = {
       title: '确认显示「当前账号」',
       where: '星芒首页 › Codex CLI 卡片 › 左下角',
       detail: '星芒通常会自动完成配置。如卡片左下角显示「当前账号」，请直接查看第 4 步；显示「待连接」时，才需要进行以下操作。',
-      bullets: ['点卡片上的「确认连接」，选择「当前账号」。', '如需准备密钥，请选择「自动准备（推荐）」；密钥是工具调用 AI 时使用的凭证。', '点击「保存并检测」，完成后点击「完成」；您在工具中的其他设置将保持不变。'],
+      bullets: ['点卡片上的「确认连接」，选择「当前账号」。', '如需准备密钥，请选择「自动准备（推荐）」；密钥是工具调用 AI 时使用的凭证。', '点击「检测并保存」，完成后点击「完成」；您在工具中的其他设置将保持不变。'],
       expected: 'Codex CLI 卡片左下角显示「当前账号」。',
       illustration: 'config',
       action: '前往首页查看连接状态',
@@ -1336,14 +1343,14 @@ const linuxSelfUpdateTutorialStep: TutorialStep = {
   title: '星芒自行更新，AI 工具在首页更新',
   where: '设置 › 版本更新；首页 › 工具卡片上的「可更新到 v…」',
   detail: '星芒的新版本将在后台下载，下载完成后提醒您点击「安装新版本」；首页工具卡片上的「可更新到 v…」针对的是对应 AI 工具。',
-  bullets: ['点击「安装新版本」后，星芒将先关闭，再打开本机的安装窗口：请在其中点击「安装」并输入开机密码。', '安装完成后，请从应用菜单重新打开星芒。'],
+  bullets: ['点击「安装新版本」后，星芒将先关闭，再打开本机的安装窗口：请按窗口中的提示操作并输入开机密码。', '安装完成后，请从应用菜单重新打开星芒。'],
   expected: '重新打开后，「设置 › 版本更新」显示「已是最新版本」。',
   extra: [
     { title: '如何关闭后台下载？', detail: '在「设置」›「版本更新」中关闭「自动下载更新」后，有新版本时将先提醒您，由您手动下载。如未显示此开关，表示本机仅支持手动更新。' },
     { title: '点击「安装新版本」后未看到安装窗口？', detail: '安装窗口可能被其他窗口遮挡，请在任务栏或屏幕顶部查找。' },
     { title: 'AI 工具更新后使用异常？', detail: '通过星芒更新过的 Claude Code、Codex CLI，可在首页对应工具卡片的「…」中选择「回退到更新前的 v…」，确认后将恢复为原版本；更新 14 天后此选项将自动消失。' },
     { title: '更新失败怎么办？', detail: '请查看提示中的原因（磁盘已满、网络中断、安装包损坏），处理后点击提示中的按钮重试。星芒的版本与 Codex 等工具的版本相互独立，请勿混淆。' },
-    { title: updateDiskCleanupTitle, detail: `${linuxUpdateDiskCleanupSteps}清理出空间后，如已开启「自动下载更新」，将自动下载；如未开启，请前往「设置 › 版本更新」点击「下载更新」。` },
+    { title: updateDiskCleanupTitle, detail: updateDiskCleanupDetailFor('linux') },
   ],
   action: '打开版本更新',
   page: 'settings',
@@ -1368,7 +1375,7 @@ const linuxRemovedTutorialSentences = [
   'Codex CLI 与 Codex 桌面端共用一份设置，将同时修改。',
   'Codex CLI 与桌面端共用配置，修改将同时影响两者；',
   'Claude Desktop 仅更换登录方式（同样先备份），不自动测试。',
-  'Claude Desktop 原有配置无法使用时（例如更换过星芒账号），将弹出「连接 Claude Desktop」，点击「保存并检测」保存一次即可改用当前账号。',
+  'Claude Desktop 原有配置无法使用时（例如更换过星芒账号），将弹出「连接 Claude Desktop」，点击「检测并保存」保存一次即可改用当前账号。',
   'Claude Desktop 关闭窗口不等于退出：Mac 上请按 ⌘Q，Windows 上还需退出屏幕右下角托盘中的 Claude 图标。',
   'Claude Desktop：重新打开后，在其登录页使用 Claude 账号登录。使用星芒期间的聊天记录不会删除，切换回当前账号后仍可查看。',
   ' / Claude Desktop',
@@ -1423,7 +1430,52 @@ function linuxTutorialTopic(topic: TutorialTopic): TutorialTopic[] {
 
 const linuxTutorialTopics: readonly TutorialTopic[] = tutorialTopics.flatMap(linuxTutorialTopic);
 
-/** 当前系统能看到的教程。Windows 和 Mac 是同一份（tutorialTopics 本身）。 */
-export function tutorialTopicsFor(os: WindowOs): readonly TutorialTopic[] {
+/*
+ * 历史站那套包的教程。那套只认历史账号、只登录不注册，两套互不提对方（yoyo 2026-12-04
+ * 「历史站还是只有登录」「后续两个软件分别只对应两个站点，相互之间不关联」）：登录那一步换成
+ * 历史账号的说法、去掉注册那一条（历史账号登录框那一格叫「注册邮箱」，见 AuthFlow），
+ * 其余章节原样，只把下面这几句里的「星芒账号」换掉。配图标题由 TutorialIllustration 按包换。
+ * 星芒站那套拿到的还是上面那两份。
+ */
+const historySignInTutorialStep: TutorialStep = {
+  ...signInTutorialStep,
+  title: '登录历史账号',
+  detail: '使用您的历史账号登录。如左下角已显示账号名称，请直接查看第 2 步。',
+  bullets: ['点击左下角账号区域，输入注册邮箱和密码。'],
+};
+
+// 原文改了这里就对不上，tutorials.test.ts 会因历史站那套里又出现「星芒账号」而失败。
+const historyReplacedTutorialSentences: readonly (readonly [string, string])[] = [
+  ['（例如更换过星芒账号）', '（例如更换过账号）'],
+];
+
+function historyTutorialText(text: string): string {
+  return historyReplacedTutorialSentences.reduce((result, [from, to]) => result.split(from).join(to), text);
+}
+
+function historyTutorialStep(step: TutorialStep): TutorialStep {
+  if (step === signInTutorialStep) return historySignInTutorialStep;
+  return {
+    ...step,
+    detail: historyTutorialText(step.detail),
+    ...(step.bullets ? { bullets: step.bullets.map(historyTutorialText) } : {}),
+    ...(step.extra ? { extra: step.extra.map((entry) => ({ title: entry.title, detail: historyTutorialText(entry.detail) })) } : {}),
+  };
+}
+
+// 搜「注册」不该把历史站那套的客户领到「账号、充值与额度」：那套没有注册。
+function historyTutorialTopic(topic: TutorialTopic): TutorialTopic {
+  return { ...topic, keywords: topic.keywords.filter((keyword) => keyword !== '注册'), steps: topic.steps.map(historyTutorialStep) };
+}
+
+const historyTutorialTopics: readonly TutorialTopic[] = tutorialTopics.map(historyTutorialTopic);
+const linuxHistoryTutorialTopics: readonly TutorialTopic[] = linuxTutorialTopics.map(historyTutorialTopic);
+
+/**
+ * 当前系统、当前这套包能看到的教程。Windows 和 Mac 是同一份（tutorialTopics 本身）；
+ * packageSite 缺省（还没读到平台能力）按星芒站那套，跟登录框、欢迎页同一个判断（accountSiteFor）。
+ */
+export function tutorialTopicsFor(os: WindowOs, packageSite?: PackageSite): readonly TutorialTopic[] {
+  if (accountSiteFor(packageSite) === 'solov-api') return os === 'linux' ? linuxHistoryTutorialTopics : historyTutorialTopics;
   return os === 'linux' ? linuxTutorialTopics : tutorialTopics;
 }

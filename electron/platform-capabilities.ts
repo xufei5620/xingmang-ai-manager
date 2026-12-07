@@ -1,4 +1,5 @@
 import type { ProviderId } from './catalog'
+import type { PackageSite } from './package-site'
 
 export type PlatformFamily = 'windows' | 'macos' | 'linux'
 export type InstallManagement = 'managed' | 'external'
@@ -32,6 +33,11 @@ export interface PlatformCapabilities {
    * platformCapabilitiesFor 里，由 platform:get-capabilities 叠上去。缺省 = 不是或没问出来（旧行为）。
    */
   readonly processElevated?: boolean
+  /**
+   * 这一包是哪个站的（package-site.ts）：只有历史站那套带 'api'，由 platform:get-capabilities 叠上去。
+   * 界面据此换登录框默认的账号来源、没登录时的客服、下载页。缺省 = 星芒站那套（旧行为）。
+   */
+  readonly packageSite?: PackageSite
 }
 
 function platformFamily(platform: string): PlatformFamily {

@@ -199,6 +199,17 @@ npm view electron time --json --registry=https://registry.npmjs.org/ | Select-St
 $env:XINGMANG_UPDATE_URL = 'https://updatesnew.shenfengwl.fun/xingmang-manager/'
 ```
 
+### 哪个站的包（`XINGMANG_PACKAGE_SITE`）
+
+yoyo 2026-12-03 定：0.2.27 起每版出两套包，星芒站一套、历史站一套。打包时用 `XINGMANG_PACKAGE_SITE` 选，只认 `xm` 和 `api`，不写就是 `xm`，拼错直接不出包。
+
+- **星芒站那套（不写或 `xm`）**：跟加这个开关以前完全一样，包里一个字节都不差（`scripts/macos-build-config.test.cjs` 钉住）。
+- **历史站那套（`api`）**：更新地址是 `https://updatesnew.shenfengwl.fun/xingmang-manager-api/`（同一个桶、另一个目录，`latest.yml`、`latest-mac.yml`、`service-status.json` 各一份）；包里的 `package.json` 多一项 `xingmangPackageSite: 'api'`，主进程据此只认历史账号（2026-12-04 起，见下一条）、没登录时的客服用历史站的、「打开下载页」和 Claude 桌面端「下载离线安装包」去 docs-sub（`electron/package-site.ts`）。Windows 线路2 的洛杉矶镜像只放行星芒站目录里的文件，历史站那套不换镜像，一律走线路1。
+- 两套的应用身份、名字、图标、安装文件名、Mac 签名证书都一样：一台电脑上只有一个星芒，装另一套直接覆盖，账号和设置都留着。
+- **2026-12-04 起两套各认一种账号、互不提对方**（yoyo 定）：星芒站那套只登星芒账号，历史站那套只登历史账号、不能注册；界面里不出现另一套的账号名，也不给另一套的下载地址，更新说明里不写这件事。0.2.26 及以前的客户端只认星芒站目录的 `latest.yml`，老的历史账号客户第一次升级装上的是星芒站那套：本机存的是历史账号时不恢复它，打开是平常的欢迎页（`electron/realm-account-service.ts` 的 `accountSite`）。两套各升各的：星芒站那套只读星芒站目录、历史站那套只读历史站目录，不按电脑上存的账号换目录（yoyo 2026-12-04「拆过桥」）。
+- 显式给的 `XINGMANG_UPDATE_URL` 是另一个站的标准目录时拒绝出包（`resolvePackageUpdateUrl`），发布前置检查读的也是这一包要发去的那个目录。Linux 暂时只出星芒站那套。
+- `npm run release:build:unsigned`、`npm run dist:mac:free` 都认这个变量；publish-release 每次出两套、各传各的目录（见第 5 节「两个站，两套包」）。COS 同步两套都传（历史站那套进 `xingmang/api/`，见 `docs/COS-SYNC.md`），教程站 docs-sub 给历史站那套。
+
 ## 4. 静态更新目录
 
 当前静态源使用 Cloudflare R2，按版本分为两个更新桶：
@@ -207,6 +218,7 @@ $env:XINGMANG_UPDATE_URL = 'https://updatesnew.shenfengwl.fun/xingmang-manager/'
 0.1.2 及更早：Bucket xingmang-updates，Custom domain updates.shenfengwl.fun
 0.1.3+：Bucket xingmang-updates-new，Custom domain updatesnew.shenfengwl.fun
 Object prefix: xingmang-manager/
+历史站那套包（0.2.27 起）：同一个桶，Object prefix: xingmang-manager-api/
 ```
 
 更新目录至少包含：
@@ -309,7 +321,7 @@ git push origin v0.2.6
 - 打开：仓库 **Settings → Secrets and variables → Actions → Variables → New repository variable**，Name 填 `XINGMANG_PUBLISH_LINUX`，Value 填 `true`（GitHub 比较时不分大小写，`TRUE`、`True` 也算打开）。关掉就删掉它，或改成 `false` 这类不是 true 的值。第一次对外发 Linux 版之前要在真机上过一遍（`docs/LINUX.md`）。已经发过 Windows / macOS 的版本，打开开关后可以在**同一个 commit** 上再点一次 Run workflow、选 `linux` 补发。
 - 打开以后发版尽量选 `all`，让三个平台停在同一个版本。只发一个平台会让别的平台落后，之后要回滚到比落后平台还新的版本时，rollback-release 会在第一步停下（某个平台线上比要退回的版本还旧，见 `docs/SERVICE-STATUS.md`）。
 - Linux 两个作业不读任何 secret、不挂 release 环境，所以不会多一次批准。
-- **代码里的暂停（2026-11-09 yoyo「Linux先不发」起挂着）**：`publish-release.yml` 里 release-tag 判断那一步的 `LINUX_PUBLISH_HOLD` 不为空时，开关开着又选了 `all` 或 `linux`，这次运行在占 tag、出包之前就停下（「Linux 暂停对外发」）。这期间发版选 `both`。11-02 补发 0.2.23 Linux 时这个变量建过、值是 `true`，之后没人删过的话现在还是 `true`。暂停只能关、不能开：解除时删掉那一行和 `scripts/publish-workflow-config.test.cjs` 里钉住它的那条用例，Linux 第一次对外发照旧要先真机过一遍。
+- **代码里的暂停**：`publish-release.yml` 里 release-tag 判断那一步的环境变量 `LINUX_PUBLISH_HOLD` 写了理由时，开关开着又选了 `all` 或 `linux`，这次运行在占 tag、出包之前就停下（「Linux 暂停对外发」），这期间发版选 `both`。暂停只能关、不能开（打开仍只认仓库变量）。2026-11-09 yoyo「Linux先不发」时挂过；2026-12-04 他同意 Linux 随 0.2.27 首发，自动更新那一步按 #2286 修好，12-05 他定「先发再测」（首发前不做真机验收），删掉了那一行，机制和测它的用例（拿一句假理由测）都留着，要再挂就写回一行理由。11-02 补发 0.2.23 Linux 时仓库变量建过、值是 `true`，之后没人删过的话现在还是 `true`：解除暂停以后，平台选 `all`（默认）就会带上 Linux。
 
 这个顺序是发布正确性的一部分，不是风格问题：清单先落地，用户会在安装包还没传完时就被告知有新版本，点下载拿到 404。`scripts/publish-workflow-config.test.cjs` 把它钉住了。
 
@@ -328,6 +340,20 @@ git push origin v0.2.6
 上传之前还有一道关（#493，`scripts/publish-guard.cjs`）：tag 已存在却指向别的 commit，或者线上清单已经是这个版本（或更高）而这次出的包不是同一批文件，就直接停下，线上什么都不改。所以**同一个版本号只能发一批字节**：先发 Windows、之后在同一个 commit 上补发 Mac 或 Linux 可以；某个平台已经发过这个版本，要重发就先提升版本号。仓库设置里打开 Release immutability（锁发布页）以后，发布出去的 GitHub Release 加不了、换不了文件：补发的平台照样进更新源（COS 同步开着时也进 COS），只是挂不上发布页，收尾那一步给一条黄色提示、在运行摘要里列出没挂上的文件，不会变红；要让发布页上也有，只能提升版本号再发。发布作业半路失败时，用 **Re-run failed jobs** 重跑它（用的是同一批产物，会放行）；重新点 Run workflow 会重新出包，Mac 每次出包字节都不同，如果清单已经换过去就会被这道关挡下。
 
 **一次发布要批准两次。** 读 `.p12` 的 macOS 出包作业和上传的 publish 作业都挂 `environment: release`，运行会各停一次等你按 Approve。第一次批准之后什么都还没有对外发生，产物只躺在 Actions artifact 里——把包下下来装机验收，过了再批第二次。这两下就是本节开头说的「明确发布授权」。
+
+#### 两个站，两套包（0.2.27 起）
+
+yoyo 2026-12-03 选「两包」：每版出星芒站、历史站两套包（第 3 节「哪个站的包」），publish-release 一次都出、各传各的目录。触发时填的东西不变，**两次批准不变**。
+
+- **出包**：Windows 是两个并排的作业（作业名括号里是 `xm` / `api`），每个作业出完包先核一遍这套包确实是它那个站的（`scripts/verify-package-site.cjs`：更新地址、包里写的站都要对），任何一个红了这次就不发。Mac 在同一个作业里先后出两套、各核一遍，所以还是批一次；出包时间大约多一倍。Linux 只出星芒站那套。
+- **上传前那道关按站分开**（`scripts/publish-guard.cjs --site`）：每个站对照它自己目录里的清单和撤回名单；两套还要同一个版本、同一组平台、安装包一个字节都不共用（打成同一套就停下）。占 tag 那一步也读两个站的清单和撤回名单。
+- **历史站的状态文件要完整**：历史站目录里还没有 `service-status.json` 时（第一次两站一起发），写分批放量那一步先照星芒站线上那份整份抄一份（维护提示、远程开关、分组对照、型号表、撤回名单、最低版本），再写放量，快修选 100 也照样写：历史站那套的撤回、最低版本、远程开关全按这一份，只有清单、或者只有放量那一项都不行。
+- **上传顺序照旧，两个站一步一步走**：两个站的安装包都传完 → 两个站都逐字节复核 → 两个站都写好分批放量、核对读得到 → 两个站的清单都先备份 → 最后才换两个站的清单。换清单之前哪一步停下，两个站的客户都还看不到这一版。之后每个站、每个平台各跑一次 `update:verify-feed --site=…`。
+- **只有星芒站那套的**：GitHub Release 上的安装包、Sentry 的 source map（两套同一份代码）。出处证明两套都签（`attest` 里两步）。COS 同步两套都传：星芒站那套由 `cos-sync` 传进 `xingmang/`，历史站那套由同时跑的 `cos-sync-api` 传进 `xingmang/api/`；教程站 docs-new 给星芒站那套、docs-sub 给历史站那套（教程仓库 `sites/downloads/README.md`）。
+- **第一次两站一起发之前要确认的**（推测，都没在线上核过）：
+  1. R2 凭据要能写 `xingmang-manager-api/`（下面「release 环境要先配好」原来只写了 `xingmang-manager/`）。写不进去时停在传历史站安装包那一步，两个站的清单都还没动，客户看不到任何变化；改好凭据用 **Re-run failed jobs** 重跑。
+  2. 历史站目录里没有的文件要回真的 404（第 4 节），不能回 403 或网页：发布、回退、service-status 都靠 404 认「还没有」。
+  3. Cloudflare 上给 `xingmang-manager/` 配的缓存规则（清单、状态文件不缓存）要同样配给 `xingmang-manager-api/`，不然「核对读得到」那一步会等不到新的那份而停下。
 
 **上传那一段和回滚、维护开关排队。** publish 作业与 `rollback-release`、`service-status`、`acceleration-nodes` 共用 `update-feed` 并发组（#492）：三者都是先读线上清单或状态、再写回去，同时跑会互相盖掉。所以批第二次之前如果它显示 Pending，是另一条正在写更新目录，等它跑完就轮到这里。出包那两段不在组里，不会被挡。
 
@@ -350,11 +376,12 @@ git push origin v0.2.6
 
 1. 从上一版的 tag 切 `hotfix/<新版本号>`，只 cherry-pick 要带的提交；版本号改成新版本号，`changelog:collect` 汇总、把两个标题改成新版本号。`release-notes.md` 这一节的第一条是「怎么装这个更新」，照抄上一版那一节的第一条，一字不差（加一条 `000-` 分片，或者汇总后直接补上都行）。main 原本要给下一版用的版本号就此让给热修，main 下一次定版用再下一个号（0.2.22 让给热修以后，main 上那一批改叫 0.2.23）。
 2. **把 main 的 `.github/workflows/` 整个照搬过来**，一字不差：工作流用的令牌建不了「工作流文件和 main 对不上」的提交上的 tag（见上面「触发时就占 tag」），对不上的话 `release-tag` 那一步就停。工作流调用的脚本和钉住工作流的测试要一起搬，不然 Windows 出包门禁重跑全部测试时会红：0.2.22 搬了 12 个文件（4 个工作流、`scripts/ci-*`、`scripts/run-release-build.cjs` 和钉住它们的测试，见提交 `1ad8fe1c`），测试里钉着 main 才有、这个分支没有的功能的那几处去掉（那次去掉了视频剪辑那一个浏览器套件）。程序本身的代码一行不动。照搬以后到 `release-tag` 跑完之前，main 不要合改工作流的 PR；别的 PR 照常合，main 不用冻结。
+   **main 的发版工作流已经变得跑不了上一版的代码时，不照搬，改由产品所有者先推 tag**（2026-12-04 定，0.2.26：0.2.25 加上 #2276，修 Windows 上装不上 Antigravity）。那时 main 上的 #2271～#2273 已经把发版改成每次出星芒站、历史站两套包，工作流要调的脚本和更新目录规矩 0.2.25 的代码里都没有，照搬过来等于把没在真机上验过的新发版流程一起带进快修。做法：热修分支保留上一版 tag 上原样的 `.github/workflows/`，一个字不动；第 4 步触发之前，产品所有者用自己的账号把 `v<新版本号>` 推到热修分支的最新提交上（`git push origin <提交号>:refs/tags/v<新版本号>`，他的账号有改工作流的权限，GitHub 不拦）。这样 `release-tag` 读到 tag 已经指向本次出包的提交，判断是 `keep`，不用工作流的令牌建 tag；收尾建 Release 本来就不传 `target_commitish`，也不受工作流对不上的影响。推 tag 之后到第二次批准之前别再往热修分支推提交，否则 tag 和出包的提交对不上，`release-tag` 会停下。
 3. 产品所有者亲手把 `hotfix/<新版本号>` 加进 **Settings → Environments → release → Deployment branches and tags**（Add deployment branch or tag rule，Ref type 选 Branch，填分支全名）。这是临时放宽「只有 main 的代码拿得到发布凭据」那道限制，所以要他亲手加、发完亲手删。`cos-sync` 环境不用加，第 7 步从 main 补传。
 4. 从 `hotfix/<新版本号>` 分支点 Run workflow（Use workflow from 选这个分支），版本号填新版本号，平台选 `both`（Linux 开关打开以后选 `all`），「上传以后先推给多少」全量推的选 `100`、只放两成的保持 `20`。
 5. 第一次批准以后等两个出包作业跑绿，从这次运行的 Artifacts 下载 `windows-release-<版本号>` 和 `macos-release-<版本号>`，各装一台测试电脑，只验出事的那条路，过了再批第二次。
-6. 上传跑完，这次运行会显示红叉：那是发布作业后面的 `cos-sync` 被环境拒掉了，**客户已经收到**，看 publish 作业是绿的、GitHub Release 建好了就行。全量推的，Windows、Mac 真机都过了，跑 service-status，「最低版本」填新版本号，其余留空。批之前运行页面会打一条黄色提示「包出来还不满一天」，提示里只提到服务端先改了那种情况；快修通道两个平台真机都过了的，照常批。批完照「分批放量」第 2 步打开两个地址，核对 `minimumVersion` 都是新版本号。强制更新管得到谁、管不到谁见 `docs/SERVICE-STATUS.md`「强制更新（最低版本）」：0.2.11 及以后、开着窗口的电脑当场被拦去更新；窗口一直缩在托盘里的照旧停着（#1380）；0.2.10 及更早不认最低版本。
-7. 补传 COS、刷新教程站：从 main 跑一次 `sync-published-manager-cos`，「标签」填 `v<新版本号>`（0.2.22 传了 43 分钟）。它跑绿以后马上跑一次教程站的 `sites`：打开 https://github.com/xufei5620/codex-tutorial-cn/actions/workflows/sites.yml → **Run workflow** → 分支选 `main` → **Run workflow**；一两分钟后打开下载页按 Ctrl+F5，Windows、Mac 的下载都应该是新版本。不点的话要等教程站下一次定时运行（一天约 3 次），这段时间新客户下到的还是上一版。
+6. 上传跑完，这次运行会显示红叉：那是发布作业后面的 `cos-sync` 被环境拒掉了（`sentry-sourcemaps` 挂的 `sentry` 环境也只放行 main，0.2.26 时一样红，崩溃报告里这一版的报错位置对不回源码，不影响客户），**客户已经收到**，看 publish 作业是绿的、GitHub Release 建好了就行。publish 自己红在「下载复核」那一步（0.2.26 第一次是下载源中途断开连接，curl 报 92）时，清单还没换，客户什么都没收到：点 **Re-run failed jobs**，用的是同一批包，要产品所有者再批一次 release。全量推的，Windows、Mac 真机都过了，跑 service-status，「最低版本」填新版本号，其余留空。批之前运行页面会打一条黄色提示「包出来还不满一天」，提示里只提到服务端先改了那种情况；快修通道两个平台真机都过了的，照常批。批完照「分批放量」第 2 步打开两个地址，核对 `minimumVersion` 都是新版本号。强制更新管得到谁、管不到谁见 `docs/SERVICE-STATUS.md`「强制更新（最低版本）」：0.2.11 及以后、开着窗口的电脑当场被拦去更新；窗口一直缩在托盘里的照旧停着（#1380）；0.2.10 及更早不认最低版本。
+7. 补传 COS、刷新教程站：从 main 跑一次 `sync-published-manager-cos`，「标签」填 `v<新版本号>`（0.2.22 传了 43 分钟）。它跑绿以后马上跑一次教程站的 `sites`：打开 https://github.com/xufei5620/codex-tutorial-cn/actions/workflows/sites.yml → **Run workflow** → 分支选 `main` → **Run workflow**；一两分钟后打开下载页按 Ctrl+F5，Windows、Mac 的下载都应该是新版本。不点的话要等教程站下一次定时运行（一天约 3 次），这段时间新客户下到的还是上一版。手动导入只认 GitHub 发布页，发布页上只有星芒站那套，所以历史站那套补不进 COS（`cos-sync-api` 和 `cos-sync` 一样被环境拒掉）：docs-sub 先停在历史站那套的上一版，客户装上以后照常自动更新到新版，下一次从 main 发版时 COS 一起跟上。
 8. 收尾：产品所有者删掉第 3 步加的那条规则。往 main 提一个 PR，把这一版的 `CHANGELOG.md` 那一节并进去，删掉 main 上已经随这一版发出去的那几个分片（0.2.22 是 #1466）；main 上别的分片要是也写了这个修复（0.2.22 时还有一条写着「不会再报支付页面打开失败」），把那半句改掉（客户看得到的字，照常先给产品所有者看），免得下一版的更新说明再说一遍。`release-notes.md` 那一节这时并不进去：门禁要它的第一节是「未发布」或 `package.json` 的版本号，main 还停在上一版的版本号上。留到 main 下一次定版，`changelog:collect` 汇总出新的一节以后，把 `git show v<热修版本号>:release-notes.md` 里那一节原样插在新一节和上一版之间。
 
 #### 分批放量（每次都做，2026-10-28 起写进发版工作流）
@@ -367,7 +394,7 @@ git push origin v0.2.6
    - 中途取消、补进来重出包，重新触发时照样选 20，新写的直接替换旧的。
    - 同一个 commit 上补发另一个平台（比如 Linux 开关打开以后补发 Linux）：这一版还在分批，补发的平台照它走；已经全部放开了，就只对补发的平台分批（写成 `0.2.23 20@linux`），已经全放的平台不受影响。线上的分批只管别的平台（比如留着 `0.2.23 0@linux`、又补发 Mac）时，把补发的平台并进去、比例照线上的（写成 `0.2.23 0@linux|mac`），不然补发的平台不在名单里就是全放。
 3. 发出去以后：自动检查更新的电脑（打开软件时、开着时每 3 小时）里大约两成会拿到 0.2.23，哪台电脑在这两成里是固定的。不受比例限制的有：自己点「检查更新」的、停在撤回名单里那个版本上的（现在是 0.2.10）、低于「最低版本」的、不读状态文件的 0.2.8 和 0.2.9。从安装教程页下载的新客户，`cos-sync` 跑完后拿到的也是 0.2.23。
-4. **放量体检**：Actions 里的 **rollout-health** 每天北京时间中午 12:17 自动跑一次（也能手动点），运行摘要页第一行就是结论：「建议放开」「建议停住」「再等等」或「看不出」，后面跟着下一步怎么做和一张新版对比还在旧版的电脑的表（`scripts/rollout-health.cjs`）。
+4. **放量体检**：Actions 里的 **rollout-health** 每天北京时间中午 12:17 自动跑一次（也能手动点；0.2.27 起星芒站、历史站两套包各体检一次，两个作业，见 `docs/SERVICE-STATUS.md`「分批放量」），运行摘要页第一行就是结论：「建议放开」「建议停住」「再等等」或「看不出」，后面跟着下一步怎么做和一张新版对比还在旧版的电脑的表（`scripts/rollout-health.cjs`）。
    - 比的是每天打卡（0.2.23 起才有）：同一段时间里，拿到新版的那两成和还在旧版的电脑，每 100 台·天的闪退、卡住、付款页没打开、装工具失败，加上「下好了新版、装不上」的比例。新版明显更差（多出一倍以上、每 100 台·天多 2 次以上、新版自己出过至少 3 次）就建议停住。
    - 发出去满 20 小时、新版样本够（20 台·天）、没有变差才建议放开；样本一直不够的，满 44 小时也建议放开，写明只能粗看。为什么是中午：打卡按 UTC 分天、一天只发一次，新版装上那天的问题要第二天北京时间 8 点以后开机才报上来，早上 6:17 的版本统计看不到。所以中午发的版本，第二天中午那次是第一次有结论的。
    - 每个平台单独算一格：有新版打卡的、有电脑下好了新版没装上的、这次放量管着的平台都单列，不让一个平台装不上被别的平台升上去的摊薄（R29-05，#1380 那次就是 Mac 大半停在旧版）。某个平台试着装的一台都没升上去，攒到 3 台·天就建议停住；试着装过的不到 20 台·天、看不出是个别电脑还是整个平台装不上时再等等（一台都没升上去的一直等，有升上去的满 44 小时照「样本少」放开）。放量只管某几个平台（`0.2.23 20@linux` 这类）时，样本够不够、有没有打卡按那几个平台算。
@@ -420,7 +447,7 @@ git push origin v0.2.6
 | `R2_SECRET_ACCESS_KEY` | R2 凭据 | 上传 |
 | `XINGMANG_UPDATE_SIGNING_KEY` | 更新包签名私钥（Ed25519，PKCS8 DER 的 base64），生成方法见下面「更新包签名」 | 上传前给 Windows 和 Linux 的清单签名、回退时补签；`acceleration-nodes` 给在线加速节点签名；`service-status`、`rollback-release` 和发布作业给状态文件里的撤回名单、分批放量、最低版本签名（`docs/SERVICE-STATUS.md`「发布者签名」） |
 
-R2 凭据的**权限只给 `xingmang-manager/` 前缀的写入**，不要给整桶、不要给删除。
+R2 凭据的**权限只给 `xingmang-manager/` 和 `xingmang-manager-api/`（0.2.27 起历史站那套包，见第 5 节「两个站，两套包」）两个前缀的写入**，不要给整桶、不要给删除。
 
 工作流这一边由 `scripts/workflow-secret-scope.test.cjs` 钉住（#1090）：读上表这些 secret 的作业必须挂 `environment: release`，读 COS 那两把的必须挂 `cos-sync`；仓库级只许巡检密钥 `XINGMANG_CLI_PATROL_KEY`、Claude 分组的巡检密钥 `XINGMANG_CLI_PATROL_KEY_CLAUDE`（2026-11-09 加，new-api 一把令牌只属于一个分组）和访问统计令牌 `CLOUDFLARE_ANALYTICS_TOKEN` 三把（2026-10-18 定，见 `COLLABORATION.md`「一次性探测工作流」）。新加一把 secret 不登记就过不了 CI。GitHub 上的 secret 实际放在哪一级，门禁看不到，要隔一段时间在设置里核一遍：
 
@@ -596,6 +623,8 @@ npm run update:verify-feed -- http://127.0.0.1:8123/ --allow-local --platform=wi
 
 退回依赖 publish-release 在每次发布时存到 `manifests/<版本>/` 的清单备份，并在 `service-status.json` 里撤回坏版本——只有被撤回版本上的客户端才会接受更低的版本号。
 另外要知道的：
+
+- 0.2.27 起两个站各有各的清单、备份和状态文件，service-status 和 rollback-release 都多了一项「改哪套包」/「退哪套包」，默认两套一起（`docs/SERVICE-STATUS.md`「两个站各一份」）。历史站的备份从 0.2.27 起才有。
 
 - 0.2.18 起的 Windows 客户端只装带发布者签名的包（第 5 节「更新包签名」）。退回到加签名之前发的版本（0.2.15 及更早）时，`rollback-release` 拿 GitHub Release 上同版本的 `Setup.exe` 逐字节对上才补签；Release 上没有那个安装包就原样退回，这些客户端会停在被撤回的版本上等修好版。
 - 安装教程页的下载（腾讯云 COS）跟着撤回名单走（#961）：撤回或回退以后点一次教程站的 `sites`（步骤见 `docs/SERVICE-STATUS.md`「坏版本回退」），新客户会拿到上一个没被撤回的版本；COS 下载清单只记最近 3 个旧版本，一个都不能给时下载页显示「准备中」。不点的话要等下一次定时运行，最长约 12 小时。

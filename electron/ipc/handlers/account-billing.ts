@@ -112,10 +112,13 @@ export function registerAccountBillingHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:create-subscription-payment', (event, input: unknown) => {
     const parsed = parseAccountSubscriptionPaymentInput(input)
     const parent = BrowserWindow.fromWebContents(event.sender) ?? undefined
+    const revision = accountService.getSessionRevision?.()
     return hiddenPaymentMethods().then((hidden) => {
       assertPaymentMethodShown(subscriptionPaymentType(parsed), hidden)
       return accountService.createSubscriptionPayment(parsed)
     }).then(async (checkout) => {
+      // 同充值那条：下单期间换了账号，这张订单是上一个账号的，不弹付款页，免得客户替别的账号付钱。
+      if (accountService.getSessionRevision?.() !== revision) throw new Error('账号刚刚切换，请重试')
       if (checkout.kind === 'form') await options.paymentWindow.open(checkout.form, parent)
       else if (checkout.kind === 'qrcode') {
         // 同充值那条：二维码内容先按白名单校验，再交给支付窗口。

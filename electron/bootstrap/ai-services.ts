@@ -639,6 +639,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         readQuotaPerUnit: async () => options.cachedQuotaPerUnit?.() ?? (await accountService.getBalance()).quotaPerUnit,
         getRun: (userId, runId) => canvasRunStore.getRun(userId, runId),
         saveRun: (userId, record) => canvasRunStore.saveRun(userId, record),
+        updateRun: (userId, runId, change) => canvasRunStore.updateRun(userId, runId, change),
         publish,
       })
       : undefined
@@ -646,6 +647,8 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     const canvasRunPreparations = new CanvasRunPreparationBroker()
     const canvasRuns = createCanvasRunService({
       store: canvasRunStore,
+      // 「重新下载」：扣过费却没下下来的图，链接记在画布那份生图服务里（canvas-run-download-recovery.ts）。
+      heldDownloads: canvasImageService,
       ...(canvasRunCharges ? { charges: canvasRunCharges } : {}),
       preparations: canvasRunPreparations,
       executors: createCanvasNodeExecutors({

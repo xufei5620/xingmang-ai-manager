@@ -197,6 +197,7 @@ click stall evidence, taken 7004ms after the click started (each probe waits at 
 - **临时目录用 `fs.realpathSync` 取，又跟被测代码报回来的路径比**。Windows runner 的 `os.tmpdir()` 是短名 `C:\Users\RUNNER~1\…`，`fs.realpathSync`（JS 实现）不展开，卸载这类按真实路径核过目录的代码报回来的是长名 `C:\Users\runneradmin\…`，`toHaveBeenCalledWith` 就对不上（#1975）。要比路径的用 `fs.realpathSync.native`，Mac、Linux 上两者一样。
 - **用 `@electron/asar` 按 `a/b/c` 读 app.asar 里套了两层以上的文件**。它按 `path.sep` 切路径，Windows 上 `bundled-catalog/image-upscale/x.onnx` 会被当成一个叫 `bundled-catalog/image-upscale` 的文件夹去找，报「was not found in this archive」；只套一层的 `dist-electron/main.js` 碰巧能过。交给 `extractFile` / `statFile` 前先 `relativePath.split('/').join(path.sep)`（`verify-packaged-hardening.cjs` 的 `archiveEntry`，#2217）。本地复现：让 asar 的 `lib/filesystem.js` 拿到 `path.win32`（用 `Module._load` 只替它换掉 `path`）。
 - **服务里写死了 `platform: 'darwin'`，又拿真文件夹去撞路径规矩**。`codex-remote-service.test.ts` 的 `setup()` 缺省按 darwin 起服务；Windows 上真文件夹是 `C:\…`，按 darwin 的规矩不算绝对路径，「主目录不能当干活的文件夹」这类拦截根本不触发，用例期望的报错就不来。要验拦截的那条传 `setup({ platform: process.platform })`，跟直接测 `validateRemoteWorkspace` 那条一样按本机规矩。
+- **把 `process.env` 抄成普通对象，再按 `PATH` 这个名字取**。Windows 上 `process.env` 不分大小写，搜索路径那一项实际写作 `Path`；`{ ...process.env }`、`Object.entries(process.env)` 抄出来的普通对象分大小写，`env.PATH` 是 `undefined`。用例拿它跟 `process.env.PATH` 比就红：`scripts/xingmang-image-mcp.test.cjs`「reference pictures are shrunk in a process of their own…」在 #2259 的 `windows-test (node)` 上红过一次（指纹：`Expected values to be strictly equal`，`+ undefined` 对 `- '<一长串搜索路径>'`，指着 `assert.equal(env.PATH, process.env.PATH)` 那行）。要核「其余环境变量原样带过去」的，照同一条规则从 `process.env` 筛一份出来整份 `deepEqual`，别按某一个名字取；产品代码要从抄出来的对象里找搜索路径的，按不分大小写找键。Linux、Mac 上就叫 `PATH`，本地复现不了，写的时候就避开。
 
 ## 看落盘的文件，要等写盘本身（2026-11-12）
 
@@ -340,6 +341,23 @@ click stall evidence, taken 7004ms after the click started (each probe waits at 
 - 看现场：换完皮肤后在页面里看 `document.getAnimations().filter((a) => a.transitionProperty === 'background-color')`，修之前有二三十个、`pending` 都是 `true`，修之后是空的。
 - 写法：「减少动画」这类全局规则要关过渡就写 `transition: none`，别只改时长；用例换外观后要读计算样式的，先确认页面上没有在跑的过渡，别拿固定的毫秒数去等。
 
+## 画布冒烟第二个便签的备注框数不出来：画布缩小时没选中的节点收成摘要（2026-12-04）
+
+`e2e/canvas-kernel-smoke.mjs`「write notes, a long note and a long preset name」原来每加一个便签前先数画布上「备注内容」框有几个，加完等它多一个。画布内核按缩放给节点分两档（`canvas-v2/src/nodes/node-lod.ts`）：缩放低于 8 ÷ (11 × √DPR)（DPR 1 时约 73%）时，没选中的节点收成摘要，详情那一层 `aria-hidden` 加 `visibility: hidden`，备注框不在无障碍树里，`getByRole` 数不到；要回到完整显示得放大到门槛的 1.12 倍（约 81%）。档位跟着 `onMove` 每一帧换，程序发起的平移动画也算：从库里加节点后画布用 `setCenter` 平移过去，d3 的平移动画路远时中途会先缩小再放大回来，抽到的某一帧掉到 73% 以下，档位就换成摘要，动画结束回到原来的缩放也回不去。Windows CI 窗口里「快速文生图」模板铺满后缩放正好在这条线附近，所以有时三个便签都是完整的（数 0→1、1→2、2→3），有时一开始就是摘要（每次 0→1），偶尔前一个便签加完还是完整的、平移到第二个时跨过门槛，第一个收起来，数出来停在 1（指纹：`getByRole('textbox', { name: '备注内容' })` Expected: 2 Received: 1，`canvas-kernel-smoke.mjs:545`；11-22 #2118、12-04 #2284 在 windows-package 上各一次）。
+
+- 现场：容器里用浏览器夹具起画布，视口 1084 × 729（画布区 1036 宽，模板铺满后 75.04%），照冒烟的步骤加三个便签，同一个宽连跑 6 次红 2 次；1008 宽（69.44%）一直是摘要、1100 宽（76.16%）一直是完整的，都不红。红的那次两次加完缩放都是 75.04%，便签却从「完整、完整」变成「摘要、摘要、完整（选中）」。
+- 修法：冒烟只在刚加的那个便签里找备注框（`.react-flow__node-note.selected`），刚加的节点是选中的，选中的节点不论缩放都完整显示；不再数全部备注框。后面重开项目时按字认便签那几句不受影响：重开时缩放直接设到存下的值，不走动画。
+- 写法：画布用例要找节点里的输入框、按钮，先想好那个节点这时选没选中；没选中的在缩小时会收成摘要，数「画布上一共有几个」会跟着窗口宽和动画抽帧变。
+- 内核那半（2026-12-05，xingmang-canvas #64）：同一个缩放、加个节点别的节点就收起来，是档位跟着动画中途的缩放走、又有回差造成的，客户那边也会碰到。现在 `onMove` 只在有事件（滚轮、双指、拖动）时换档，编辑器自己发起的移动（`setCenter`、`fitView`、缩放按钮、缩略图，事件为 null）在 `onMoveEnd` 按落点定档。用例在 `canvas-v2/src/nodes/node-lod-app.test.ts`。缩放按钮、缩略图换档比原来晚约 150ms：`panOnScroll` 开着时 React Flow 把 `onMoveEnd` 推迟 150ms，画布用例点完缩放按钮要读节点档位的，等到档位对了再读，别拿固定毫秒数去等。
+
+## 公告详情里数列表行数出来是 0：正文的排版点开才读进来（2026-12-06）
+
+`src/renderer-v2/testing/app-check.mjs`「the announcement timeline shows title, type, date and note, and only recent entries ask for attention」点开第一条公告，等详情标题出来就立刻数正文里的 `li`（三步说明要逐行显示，应是 3）。详情的标题和日期是同步画的；正文在 `MarkdownView` 里，排版那份代码从总单 77（R9）起不在首屏包里，`markdown-view.tsx` 用 `lazy` 点开才读，`Suspense` 的占位是空的。公告框一打开就 `preloadMarkdown()` 先读着，可 React 19.2 的 `lazy` 头一次画到它时，那份 Promise 就算已经好了也还没被它记成「好了」（`lazyInitializer` 先记成等待，`then` 回来才改），要先挂起、下一轮再画；浏览器夹具又是 Vite 开发服务器，这份代码头一次被要的时候现转换（推测：一片里头一个点开公告正文的用例更晚，`before()` 预热只开了首页，没读到它）。快机器上数之前那两次往返的工夫正文早就出来了，慢 runner 上标题出来时正文还是空的（指纹：`Expected values to be strictly equal: 0 !== 3`，公告详情正文里 `li` 的个数；12-02 #2256 在 `linux-renderer-v2-browser (1)`、12-06 #2308 在 `linux-renderer-v2-browser (2)` 各一次，两次同一运行里 Windows 三片都绿）。
+
+- 现场（12-06 验）：容器里单跑这条（`node --test --test-name-pattern="announcement timeline shows title" src/renderer-v2/testing/app-check.mjs`），临时加一句 `page.route('**/src/renderer-v2/markdown-renderer.tsx*', …)` 把排版那份代码拖 800 毫秒再给，旧写法红在 `0 !== 3`，跟 CI 一样；改完拖着连跑 3 次都绿。不拖时新旧写法都绿。
+- 修法：改成 `await expect(…locator('li')).toHaveCount(3)`，Playwright 自己等正文画出三行（默认最多 5 秒）；没加固定等待，没调超时。产品代码不动：正文比标题晚一拍是 R9 有意的取舍，框一打开就先读着，客户那边多半看不出来。
+- 写法：断言公告、协议这类走 `MarkdownView` 的正文，别拿标题出来当正文也好了；用会自己等的 `expect(…).toHaveCount` / `toHaveText`，或先 `waitFor` 正文里的某个元素，别用一次性的 `count()`、`allTextContents()` 去数。
+
 ## 随机输入测试红了：是真问题，不是偶发红（2026-11-17）
 
 `fast-check` 写的随机输入测试（各测试文件末尾 `… with random inputs` 那几节：打码、外链白名单、会话编号、换线路改配置、粘贴密钥整理、PowerShell 单引号和通配符转义）每次跑用不同的随机种子，同一条这次绿、下次红是可能的。红的那次是库碰巧造出了一个打破规矩的输入，**代码真有这个缺口**：不按「重跑就过」放过，也不许把生成器改窄躲过去。
@@ -348,6 +366,15 @@ click stall evidence, taken 7004ms after the click started (each probe waits at 
 - 生成器里刻意排除的输入，旁边都写了为什么（比如命令行参数名里不抽 `sk` 这一段，`--sk-api-key` 会先被密钥形状那条规则藏掉名字）。修那个缺口时先把排除去掉，旧代码当场红，就是 `AGENTS.md` 第 8 节「先写一条在旧代码上会红的用例」。带转义引号的密钥字段、结尾是 `-` 的 `sk-` 密钥原来也排除着，2026-11-17 都修好放开了；前者现在值里多抽引号和反斜杠，按 JSON 的写法转义后再查。
 - 想多找几轮：临时把 `numRuns` 调到几万，加 `--testTimeout 900000` 单跑那个文件，别提交。CI 上每条控制在几百轮，整个文件一秒上下。
 - 只有一种情况可以改生成器：反例根本不在那句话管的范围里，而代码对它的处理是有意的。这时先用一条手写例子把代码对这个输入的处理钉住，再在生成器里排除，旁边写明为什么。例子：`third-party-user-agent.test.ts` 那句是「认得出的自家地址一定拿到完整的那串」，标签生成器造出 `xn--a.solov.cc`（「xn--」开头却解不出国际化域名，`new URL` 报 `Invalid URL`），代码按认不出的网址当外人看，这是有意的；2026-11-24 把它钉进「unreadable address」那条，自家主机的生成器排除「xn--」开头的标签（#2153 的 macos-test 撞过一次）。造主机名的生成器都留意这一点：`ab--c`、能解出来的 `xn--fiqs8s` 都没事，解不出的 `xn--` 开头标签会让整个网址作废。
+
+## 随机输入的用例：每一轮只重做随机的那一块（2026-12-06）
+
+`xingmang-ai-skill.test.ts`「never replaces a shipped file once anything in it was edited」12-06 在 #2298、#2299 的 `windows-test (vitest-4)` 各超时一次（30182ms；main 上 `ac735b0` 平时 19221ms）。随机改的只有 SKILL.md，可每一轮都新建家目录、拷一遍 09-03 的旧文件、从头装一遍画图技能：另外九个文件各原子写一次（逐级查路径、写临时文件、刷盘再换名），轮轮结果一样。同一份日志里只装一次的用例要 680~780ms，40 轮就贴着 30 秒。
+
+- 写法：跟随机输入无关的准备只做一次，并在那里把它该有的结果核一遍；每一轮只把随机的那一块和要测的函数判断时会读到的状态（这里是 SKILL.md 和清单）放回同一个起点，再调要测的函数。放回用普通写文件，别每轮删掉重建要经过原子写的东西：慢 runner 上一次原子写就要一两百毫秒。轮数不减，生成器不改。
+- 超时以后同一文件后面的用例跟着报 `ENOTEMPTY: directory not empty, rmdir …`：vitest 判了超时并不停下 `fc.assert`，没跑完的轮次还在后台建临时家目录、往里写，并记进文件共用的 `temporaryRoots`；后面每条用例收尾删这张表时正撞上它在写。认法：报错的路径是那几条用例自己根本不建的（这次全是旧名文件夹 `星芒AI`，后面那几条只建 `images`）。修超时那条就够了；改完它只用一个在 `fc.assert` 之前建好的家目录，万一再超时也只红它自己。
+- 不是产品慢：装一遍要写十个文件只在第一次和升级那次；平时开机文件都对得上，只读不写。同一份日志里「leaves a skill config alone when this sync would write the same thing」比只同步一次的用例多同步两次，只多 85ms。
+- 复现（别提交）：上面「测最多 N 条」那节的办法，但按 Windows 的比例分开拖慢：`-e inject=statx,newfstatat:delay_enter=100 -e inject=openat,rename,unlink,unlinkat,mkdir,rmdir:delay_enter=3000 -e inject=fsync,fdatasync:delay_enter=20000`（同步一次技能约 940ms，跟慢 runner 的 840ms 相当）。12-06 验：旧写法 31 秒超时、后面 8 条跟着报 ENOTEMPTY，跟 CI 一样；新写法 11.7 秒，后面的全绿。这个模型把只读不写的那一路算重了，CI 上会快得多。每次文件类系统调用一律拖慢 3 毫秒的那种算法这里不合用：只读不写的一次安装要两百多次 `statx`，那样算新写法也过 30 秒，可 Windows 上它们并不慢（见上一条）。
 
 ## CI 红了先看什么，和记账以前修掉的那几条（2026-12-01 从云端项目记忆搬来）
 

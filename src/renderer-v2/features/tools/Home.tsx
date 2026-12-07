@@ -15,11 +15,13 @@ import type { ToolJob } from './useToolbox'
 import { accountKeyChangeInProgress, accountKeyChangePending, bootstrapOnlyFollowedRoute, type AccountBootstrapProgress, type AccountBootstrapResult } from './account-bootstrap'
 import type { PageId } from '../../registry/pages'
 import { macDesktopTutorialTopic, macRuntimeTutorialTopic, otherAppsAnchor } from '../../registry/business'
-import { antigravityInstalledMeta, homeToolBlurbs, homeToolOrder, officialAccountNames, shortcutTools, tools as toolRegistry } from '../../registry/tools'
+import { antigravityInstalledMeta, antigravityOfficialMeta, guideRecommendedToolFor, homeToolBlurbs, homeToolOrder, officialAccountNames, shortcutTools, tools as toolRegistry, type HomeToolId } from '../../registry/tools'
 import { statuses } from '../../registry/status'
 import { FirstRunSteps } from './FirstRun'
 import { bootstrapErrorText, isAccountNotEnabledFailure, keySyncFailureText, networkBlockedNotice } from './key-sync-failure'
 import { dismissFirstRun, getFirstRunStorage, readFirstRunDismissals } from './first-run-dismissal'
+import { dismissImageSkillStale, getImageSkillStaleStorage, imageSkillStaleNoticeMark, imageSkillStaleText, imageSkillUpdateFailedText, imageSkillUpdatedText, readImageSkillStaleDismissal } from './image-skill-stale'
+import { dismissImageToolInstalled, getImageToolInstalledStorage, imageToolInstalledShown, imageToolInstalledText, noteImageToolInstalled, readImageToolInstalledNote } from './image-tool-installed'
 import { formatRecentTime, recentReplacedHint, recentResumeHint, recentSessionSubtitle } from './recent-display'
 import { chooseWorkspaceLabel, conversationsMenuLabel, latestSessionIdsByWorkspace, launchWorkspaces, newWorkspaceLabel, opensUntouchedStarterWorkspace, resumeLaunchChoice, resumeNeedsRecheck, resumeStillLatest, startsInNewFolder, type CliLaunchChoice } from './recent-workspaces'
 import { dollars as money, errorMessage } from '../../business-common'
@@ -106,7 +108,8 @@ export interface HomeProps {
    * 建不成说一句再弹目录选择器。
    */
   onLaunchInNewFolder?(tool: ToolId, firstOpen?: boolean): void
-  onConfigure(tool: ToolId): void
+  /** source：打开时先选好哪张来源卡（来源菜单里的「DeepSeek 开放平台」）；缺省 = 按工具现在的来源。 */
+  onConfigure(tool: ToolId, source?: 'deepseek'): void
   /** 配置被改动过时按当前账号重写这一个工具的 Key；缺省 = 不给这颗按钮（旧行为）。 */
   onRewriteKey?(tool: ToolId): void
   /** 配置被改动过时认下现在这份配置，以后不再提；缺省 = 不给这个菜单项（旧行为）。 */
@@ -137,6 +140,11 @@ export interface HomeProps {
   onInstallAntigravity?(target: AntigravityTarget): void
   /** chooseFolder：命令行那张卡「…」里的「选择其他文件夹…」，不用记住的那个文件夹。 */
   onOpenAntigravity?(target: AntigravityTarget, chooseFolder?: boolean): void
+  /**
+   * Antigravity 在当前账号和客户自己的 Google 账号之间切换（两张卡共用一份设置，一起切；card 是点的那一张，进度挂在它上面）。
+   * 缺省 = 来源牌照旧不可点、「…」里没有这一项（旧行为）。
+   */
+  onSwitchAntigravitySource?(card: AntigravityTarget, target: AccountSourceTarget): void
   /** 一键安装用不了时打开客户端官网下载页；缺省 = 不给这颗按钮，仍是「暂不支持」（旧行为）。 */
   onOpenExternalDownload?(url: string): void
   onCodexModels(): void
@@ -524,6 +532,12 @@ export function Home(props: HomeProps) {
   const [resumeReplaced, setResumeReplaced] = useState('')
   // 卡片「…」里「接着之前的对话…」开着的那个工具；null = 窗口没开。
   const [conversationsTool, setConversationsTool] = useState<ToolId | null>(null)
+  // 「画图技能为旧版本」那句：点过「不再显示」的那一串、这一次已经更新好的那一串都不再出（image-skill-stale.ts）。
+  const [staleSkillDismissed, setStaleSkillDismissed] = useState(() => readImageSkillStaleDismissal(getImageSkillStaleStorage()))
+  const [staleSkillUpdated, setStaleSkillUpdated] = useState<string | null>(null)
+  const [staleSkillUpdating, setStaleSkillUpdating] = useState(false)
+  // 「画图工具已安装至…」那句：登记上的那一轮出现，点「×」或关掉星芒才没有（image-tool-installed.ts）。
+  const [imageToolNote, setImageToolNote] = useState(() => readImageToolInstalledNote(getImageToolInstalledStorage()))
   const [usage, setUsage] = useState<BalanceUsage | null>(() => cachedUsage(props.api, props.accountScope))
   // 跟着余额重读用量时要看「这一刻卡片上摆着的」，那时首页不一定重画过，所以另记一份。
   const usageShown = useRef(usage)
@@ -595,6 +609,25 @@ export function Home(props: HomeProps) {
   async function openRecentDirectory(sessionId: string) {
     try { await props.api.openSessionDirectory(sessionId) }
     catch (cause) { if (active.current) toast.show(errorMessage(cause, '无法打开该记录所在的文件夹。'), 'warn') }
+  }
+  /** 「画图技能为旧版本」那句的「更新」（A3）。换好了那句收起；没换成说明原因，那句留着可以再点。 */
+  async function updateImageSkill(mark: string) {
+    setStaleSkillUpdating(true)
+    try {
+      const result = await props.api.updateImageSkill()
+      if (!active.current) return
+      if (result.updated) {
+        setStaleSkillUpdated(mark)
+        toast.show(imageSkillUpdatedText, 'ok')
+      } else {
+        toast.show(imageSkillUpdateFailedText(result.busy), 'warn')
+      }
+    } catch {
+      // 原因在主进程的日志里（带着本机路径），这里只说没成。
+      if (active.current) toast.show(imageSkillUpdateFailedText(false), 'warn')
+    } finally {
+      if (active.current) setStaleSkillUpdating(false)
+    }
   }
   /**
    * 「继续对话」点下去先对一次「最近」（已知4）。窗口回到前面时的那次重读是异步的：从终端直接点回星芒，
@@ -670,6 +703,13 @@ export function Home(props: HomeProps) {
   const walletEmpty = homeWalletEmpty(dollars, subscription, props.supportsBilling !== false, subscriptionUnknown)
   const toolRequest = homeToolRequest(Boolean(account), props.supportsKeys)
   const bootstrapResult = props.bootstrap?.result
+  const bootstrapFinishedAt = props.bootstrap?.finishedAt
+  // 手上这一轮新登记上画图工具的那几家先算进来再画，下面的 effect 把它记下，后一轮同步不会把这句顶掉。
+  const imageToolFresh = bootstrapResult?.imageToolInstalled
+  const imageToolHosts = imageToolInstalledShown(imageToolNote, imageToolFresh, bootstrapFinishedAt)
+  useEffect(() => {
+    setImageToolNote((current) => noteImageToolInstalled(getImageToolInstalledStorage(), current, imageToolFresh, bootstrapFinishedAt))
+  }, [imageToolFresh, bootstrapFinishedAt])
   const bootstrapFailed = bootstrapResult?.failed ?? []
   const bootstrapWarnings = bootstrapResult ? homeBootstrapWarnings(bootstrapResult, tools) : []
   // 只是跟着连接线路换了地址的那一轮不说「已给…配好密钥」（yoyo 10-8），没写成、有要留意的照常说。
@@ -735,7 +775,7 @@ export function Home(props: HomeProps) {
   const routeTexts = toolRouteHomeTexts(props.toolRouteStatus, routeClock)
   const launchWaitingForAccount = useCallback((provider: ProviderId): boolean => {
     const tool = tools.find((entry) => entry.provider === provider)
-    if (!tool || tool.source === 'official' || tool.source === 'manual') return false
+    if (!tool || tool.source === 'official' || tool.source === 'manual' || tool.source === 'deepseek') return false
     return accountKeyChangeInProgress(props.bootstrap ?? null, provider)
   }, [props.bootstrap, tools])
   // 命令行工具和 Codex 桌面端的「打开」一次只放一个（useToolLaunch 的 launchRequest）。外接客户端的打开不算：
@@ -774,11 +814,13 @@ export function Home(props: HomeProps) {
    * 两边写的状态、能不能点必须一样。
    */
   function toolState(tool: ToolPresentation) {
-    const installJob = jobs[tool.id]
+    const rawInstallJob = jobs[tool.id]
+    const uninstallJob = rawInstallJob?.kind === 'uninstall' ? rawInstallJob : undefined
+    const installJob = uninstallJob ? undefined : rawInstallJob
     const launchJob = jobs[`launch:${tool.id}`]
     const switchJob = jobs[`switch:${tool.id}`]
     const repairJob = jobs[`repair-hooks:${tool.id}`] ?? jobs[`repair-config:${tool.provider}`]
-    const job = launchJob ?? switchJob ?? repairJob ?? installJob
+    const job = launchJob ?? switchJob ?? repairJob ?? rawInstallJob
     const config = snapshot?.config.providers[tool.provider]
     // 配置那一块没读到时，连接状态是未知而不是「还没配 Key」，
     // 否则用户会以为自己的配置丢了。工具本身的安装、卸载不受影响。
@@ -806,7 +848,7 @@ export function Home(props: HomeProps) {
     const broken = config && settled ? brokenConfigOf(config, tool.provider) : null
     const installFailure = !tool.status.installed && !installJob && !tool.error ? props.installFailures?.[tool.id] ?? null : null
     const updateFailure = tool.id === 'codexDesktop' && tool.status.installed && !installJob && !tool.error && props.desktopUpdateFailures?.codexDesktop !== undefined
-    const status = installJob ? 'installing' as const : tool.error ? 'detectionFailed' as const : !tool.status.installed ? 'missing' as const
+    const status = uninstallJob ? 'uninstalling' as const : installJob ? 'installing' as const : tool.error ? 'detectionFailed' as const : !tool.status.installed ? 'missing' as const
       : configUnavailable ? 'configUnavailable' as const
       : broken ? 'configBroken' as const
       : ccSwitch ? 'ccSwitch' as const
@@ -843,22 +885,25 @@ export function Home(props: HomeProps) {
     const waitingForScan = loading && !launchReadyBeforeScan(tool)
     // 扫描结束后仍可能在写入和复核新线路，旧配置不能在这段时间被工具读走。
     const waitingForAccount = openable && launchWaitingForAccount(tool.provider)
-    const primaryLabel = launchJob ? '打开中' : installJob ? '安装中' : unrecognized ? '使用星芒安装' : configUnavailable ? '重新配置'
+    const primaryLabel = launchJob ? '打开中' : uninstallJob ? '卸载中' : installJob ? '安装中' : unrecognized ? '使用星芒安装' : configUnavailable ? '重新配置'
       : bootstrapBusy && !tool.configured ? '配置中' : tool.error ? '重新检测' : !tool.status.installed ? installFailure ? '重试' : manualInstall ? '安装指南' : '安装'
       : openable ? '打开' : status === 'notEnabled' && props.onHelp ? '联系客服' : '确认连接'
     const primary = () => unrecognized ? props.onInstall(tool.id) : configUnavailable ? props.onConfigure(tool.id) : tool.error ? props.onScan() : !tool.status.installed ? props.onInstall(tool.id)
       // 账号没开通的，「确认连接」点进去是配置框，帮不上忙：换成去找客服（主路卡点 F5）。
       : !openable ? status === 'notEnabled' && props.onHelp ? props.onHelp() : props.onConfigure(tool.id)
       : startsFresh ? props.onLaunchInNewFolder?.(tool.id, true) : props.onLaunch(tool.id, lastWorkspace?.path)
-    const primaryDisabled = Boolean(switchJob || repairJob) || waitingForScan || waitingForAccount || launchBusy || (bootstrapBusy && !tool.configured && !configUnavailable)
+    // 别的工具正在打开时只拦「打开」（一次只放一个，见 launchBusy）：「安装」「重新检测」这几样不跟它抢，
+    // 以前也跟着灰掉，客户看到的是一个在开、别的都装不了（yoyo 2026-12-04）。
+    const primaryLaunches = !unrecognized && !configUnavailable && !tool.error && tool.status.installed && openable
+    const primaryDisabled = Boolean(switchJob || repairJob || uninstallJob) || waitingForScan || waitingForAccount || (launchBusy && primaryLaunches) || (bootstrapBusy && !tool.configured && !configUnavailable)
     // 文件坏了时读出来的来源不作数（见 brokenConfigOf），不说成官方账号。
     const officialLine = tool.source === 'official' && !broken && config ? officialAccountSubtitle(config, Date.now()) : null
     // Codex 用官方账号却还没用 ChatGPT 登录：写「官方账号待登录」，别让人以为已经能用。
     const officialPending = tool.provider === 'codex' && config?.codexAuthMode !== 'chatgpt' && !config?.officialAccountPlan
     // 配置里实际写的星芒线路（xm 三线路 C12）；codexDesktop 读的是 Codex 那份配置，标签跟着一起显示。
     const routeLabel = config && !broken && !ownershipPending ? toolRouteLabel(config, tool.source) : null
-    const sourceLabel = sourceChipLabels[tool.source === 'official' || tool.source === 'manual' ? tool.source : 'account']
-    return { installJob, launchJob, switchJob, repairJob, job, config, configUnavailable, status, zeroBalance, broken, ccSwitch, foreignKey, shadowed, unrecognized, openable,
+    const sourceLabel = sourceChipLabels[tool.source === 'official' || tool.source === 'manual' || tool.source === 'deepseek' ? tool.source : 'account']
+    return { installJob, uninstallJob, launchJob, switchJob, repairJob, job, config, configUnavailable, status, zeroBalance, broken, ccSwitch, foreignKey, shadowed, unrecognized, openable,
       hooksStale, hooksDetail, hooksAutoRepaired, hooksMissing, installFailure, updateFailure, opensWorkspace, workspaces, lastWorkspace, startsFresh, manualInstall,
       elevationHint, waitingForScan, waitingForAccount, primaryLabel, primary, primaryDisabled, officialLine, officialPending, routeLabel, sourceLabel,
       ownershipPending }
@@ -886,8 +931,10 @@ export function Home(props: HomeProps) {
         signedIn: config?.officialAccountEmail ? [config.officialAccountEmail, config.officialAccountPlan].filter(Boolean).join('，') : null,
         onSelect: () => { if (tool.source !== 'official') props.onSwitchAccount?.(tool.id, 'official') } },
       manual: { checked: tool.source === 'manual', onSelect: () => props.onConfigure(tool.id) },
+      // DeepSeek 开放平台要先填密钥、验证，点了打开配置框并选好这一张卡。
+      ...(tool.provider === 'codex' ? { deepseek: { checked: tool.source === 'deepseek', onSelect: () => props.onConfigure(tool.id, 'deepseek') } } : {}),
       more: { onSelect: () => props.onConfigure(tool.id) } })
-    return <SourceMenu tool={tool.id} name={name} chip={state.sourceLabel} items={items} />
+    return <SourceMenu tool={tool.id} name={name} chip={state.sourceLabel} chipTitle={tool.source === 'deepseek' ? 'DeepSeek 开放平台' : undefined} items={items} />
   }
 
   /**
@@ -1030,6 +1077,7 @@ export function Home(props: HomeProps) {
     // 中间那行：进行中的写进度；出了问题写原因；没装写一句介绍；装好写线路、模型和版本。
     const line = tool.status.installed ? versionLine(tool, state) : null
     const detail = state.switchJob ? null
+      : state.uninstallJob ? state.uninstallJob.label
       : installJob ? `${props.installIntents?.[tool.id] ? installIntentPrefix(props.installIntents[tool.id]) : desktopUpdatePrefix(tool.id === 'codexDesktop' ? props.desktopUpdateTargets?.codexDesktop : undefined)}${installJob.label}`
       : job?.label ?? tool.error
       ?? (state.installFailure ? `安装失败：${state.installFailure.reason.replace(/[。.\s]+$/, '')}，已还原`
@@ -1050,6 +1098,7 @@ export function Home(props: HomeProps) {
     const meta = detail ?? line?.text ?? ''
     // 底下左边：切换中写在做什么；正常的是来源牌；出问题的是彩色小牌；没装的是灰字「未安装」。
     const badge = state.switchJob ? <span className="v2-tool-card-busy" role="status"><Spinner />{`${state.switchJob.label}…`}</span>
+      : state.uninstallJob ? <span className="v2-tool-card-busy" role="status"><Spinner label={state.uninstallJob.label} />{`${state.uninstallJob.label}…`}</span>
       : installJob ? typeof installJob.percent === 'number' ? undefined : <span className="v2-tool-card-busy" role="status"><Spinner label={installJob.label} /></span>
       : state.installFailure && props.onShowInstallFailure ? <Button variant="ghost" size="sm" onClick={() => props.onShowInstallFailure?.(tool.id)} testId={`tool-${tool.id}-why`}>查看原因</Button>
       : state.updateFailure && props.onShowDesktopUpdateFailure ? <Button variant="ghost" size="sm" onClick={() => props.onShowDesktopUpdateFailure?.('codexDesktop')} testId={`tool-${tool.id}-why`}>查看原因</Button>
@@ -1071,7 +1120,7 @@ export function Home(props: HomeProps) {
     const actions = installJob ? installJob.cancellable
       ? <Button variant="ghost" size="sm" icon={X} loading={installJob.cancelling} onClick={() => props.onCancelInstall(tool.id)} testId={`tool-${tool.id}-cancel`}>{installJob.cancelling ? '正在停止' : '取消'}</Button>
       : null
-      : state.switchJob ? null
+      : state.switchJob || state.uninstallJob ? null
         // 程序都跑不起来时修配置、充值都帮不上忙，先给装的那颗；装好以后那几样照旧出来。
         : state.unrecognized ? primaryButton
           : fixButton ?? rechargeButton ?? primaryButton
@@ -1090,10 +1139,11 @@ export function Home(props: HomeProps) {
     return <SourceMenu tool={tool.id} name={tool.name} chip={sourceChipLabels[official ? 'official' : 'account']} items={items} />
   }
 
-  function renderExternal(tool: ExternalPresentation) {
-    const installJob = jobs[tool.id], launchJob = jobs[`launch:${tool.id}`], switchJob = jobs[`switch:${tool.id}`], job = launchJob ?? switchJob ?? installJob
-    const status = installJob ? 'installing' as const : tool.status.detectionError ? 'detectionFailed' as const : !tool.status.installed ? 'missing' as const
-      : tool.configurationStatus
+  /**
+   * 外接客户端那颗主按钮：工具区的卡片和顶上大卡共用这一份，写的字、点了做什么、能不能点两边一样。
+   */
+  function externalPrimary(tool: ExternalPresentation) {
+    const installJob = jobs[tool.id], launchJob = jobs[`launch:${tool.id}`], switchJob = jobs[`switch:${tool.id}`]
     // macOS 上没有核对得了的官方 Mac 包的（主进程 macos-desktop-app-installer.ts 那张表之外，
     // installSupported 为假）要客户自己下载。原来按钮写「暂不支持」且点不动，客户看到的是
     // 死路一条；现在带他去教程里那一章（第七批 3）。表里有的照常「安装」。
@@ -1102,9 +1152,20 @@ export function Home(props: HomeProps) {
     // Windows 上缺系统安装组件时一键安装不了，与其留一颗点不动的「暂不支持」，
     // 不如直接把人送到官网下载页（网址由主进程给，白名单逐条收录）。
     const downloadUrl = tool.action === 'install' && tool.disabled && !manualInstall && props.onOpenExternalDownload ? tool.status.officialDownloadUrl ?? null : null
-    const primaryLabel = launchJob ? '打开中' : installJob ? '安装中' : tool.action === 'scan' ? '重新检测' : tool.action === 'install' ? manualInstall ? '安装指南' : downloadUrl ? '前往官网下载' : tool.disabled ? '暂不支持' : '安装' : tool.action === 'launch' ? '打开' : '确认连接'
-    const primary = () => manualInstall ? props.onNavigate('tutorial', macDesktopTutorialTopic) : downloadUrl ? props.onOpenExternalDownload?.(downloadUrl) : tool.action === 'scan' ? props.onScan() : tool.action === 'install' ? props.onInstallExternal(tool.id) : tool.action === 'launch' ? props.onLaunchExternal(tool.id) : props.onConfigureExternal(tool.id)
     const unsupported = tool.disabled && !manualInstall && !downloadUrl
+    const label = launchJob ? '打开中' : installJob ? '安装中' : tool.action === 'scan' ? '重新检测' : tool.action === 'install' ? manualInstall ? '安装指南' : downloadUrl ? '前往官网下载' : tool.disabled ? '暂不支持' : '安装' : tool.action === 'launch' ? '打开' : '确认连接'
+    const run = () => manualInstall ? props.onNavigate('tutorial', macDesktopTutorialTopic) : downloadUrl ? props.onOpenExternalDownload?.(downloadUrl) : tool.action === 'scan' ? props.onScan() : tool.action === 'install' ? props.onInstallExternal(tool.id) : tool.action === 'launch' ? props.onLaunchExternal(tool.id) : props.onConfigureExternal(tool.id)
+    return { installJob, launchJob, switchJob, manualInstall, downloadUrl, unsupported, label, run,
+      disabled: externalBusy || unsupported || Boolean(switchJob),
+      title: unsupported ? tool.status.installHint ?? '本机不支持' : undefined,
+      installs: tool.action === 'install' && !unsupported && !manualInstall }
+  }
+
+  function renderExternal(tool: ExternalPresentation) {
+    const { installJob, launchJob, switchJob, downloadUrl, unsupported, label: primaryLabel, run: primary, disabled: primaryDisabled, title: primaryTitle, installs } = externalPrimary(tool)
+    const job = launchJob ?? switchJob ?? installJob
+    const status = installJob ? 'installing' as const : tool.status.detectionError ? 'detectionFailed' as const : !tool.status.installed ? 'missing' as const
+      : tool.configurationStatus
     // Mac 上星芒换得了、存储桶里有更新的那一版：同命令行工具，卡片下面一行「可更新到 v…」。
     const updateTarget = !job && props.onUpdateDesktopApp ? externalUpdateTarget(tool.status) : null
     const updateFailed = !job && tool.status.installed && !tool.status.detectionError && props.desktopUpdateFailures?.[tool.id] !== undefined
@@ -1126,8 +1187,8 @@ export function Home(props: HomeProps) {
     const actions = installJob?.cancellable && props.onCancelInstallExternal
       ? <Button variant="ghost" size="sm" icon={X} loading={installJob.cancelling} onClick={() => props.onCancelInstallExternal?.(tool.id)} testId={`tool-${tool.id}-cancel`}>{installJob.cancelling ? '正在停止' : '取消'}</Button>
       : installJob ? null
-        : <Button size="sm" variant={tool.status.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={externalBusy || unsupported || Boolean(switchJob)} title={unsupported ? tool.status.installHint ?? '本机不支持' : undefined}
-          icon={tool.action === 'install' && !unsupported && !manualInstall ? Download : undefined} onClick={primary} testId={tool.action === 'configure' ? `home-client-${tool.id}` : `tool-${tool.id}-primary`}>{primaryLabel}</Button>
+        : <Button size="sm" variant={tool.status.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={primaryDisabled} title={primaryTitle}
+          icon={installs ? Download : undefined} onClick={primary} testId={tool.action === 'configure' ? `home-client-${tool.id}` : `tool-${tool.id}-primary`}>{primaryLabel}</Button>
     const link = updateTarget ? <button type="button" className="xm-tool-card-link" onClick={() => props.onUpdateDesktopApp?.(tool.id, updateTarget)} data-testid={`tool-${tool.id}-update`}>
       <RefreshCw size={12} aria-hidden="true" /><span>{`可更新到 ${versionText(updateTarget)}`}</span></button> : undefined
     return <ToolCard key={tool.id} tool={tool.id} off={!tool.status.installed && !installJob && !tool.status.detectionError} meta={meta} metaTone={metaTone} metaTitle={meta}
@@ -1144,52 +1205,135 @@ export function Home(props: HomeProps) {
       ] : undefined} menuLabel={`${spacedName(tool.name)}更多操作`} testId={`tool-row-${tool.id}`} />
   }
 
+  /** Antigravity 卡上的来源牌：同 Claude Desktop 那块，只给当前账号和 Google 账号两项；两张卡共用一份设置，菜单里说一句。 */
+  function antigravitySourceMenu(card: AntigravityPresentation): ReactNode {
+    const items = buildSourceMenuItems({ tool: card.id, provider: 'antigravity',
+      account: { checked: !card.official, onSelect: () => { if (card.official) props.onSwitchAntigravitySource?.(card.target, 'account') } },
+      official: { checked: card.official, onSelect: () => { if (!card.official) props.onSwitchAntigravitySource?.(card.target, 'official') } } })
+    return <SourceMenu tool={card.id} name={card.name} chip={sourceChipLabels[card.official ? 'official' : 'account']} items={items} />
+  }
+
   /**
-   * Antigravity 两张卡只有「安装」「打开」两件事。打开时主进程现签密钥、现写设置，所以没关联当前账号的
-   * 照样给「打开」，角标写「待连接」；关联上了写「当前账号」，同外接客户端那块。
+   * Antigravity 两张卡：「安装」「打开」，装好以后还能在当前账号和客户自己的 Google 账号之间切换。打开时主进程现签密钥、
+   * 现写设置，所以没关联当前账号的照样给「打开」，角标写「待连接」；关联上了写「当前账号」，切回官方账号的写「官方账号」，
+   * 两种都能点开换，同外接客户端那块。两张卡读同一份设置，一张在切时另一张的按钮也先停着。
    */
-  function renderAntigravity(card: AntigravityPresentation) {
-    const installJob = jobs[card.id], launchJob = jobs[`launch:${card.id}`], job = launchJob ?? installJob
-    const meta = job?.label ?? (card.installed ? antigravityInstalledMeta : homeToolBlurbs[card.id])
+  /** Antigravity 那颗主按钮：卡片和顶上大卡共用，同 externalPrimary。 */
+  function antigravityPrimary(card: AntigravityPresentation) {
+    const installJob = jobs[card.id], launchJob = jobs[`launch:${card.id}`], switchJob = jobs[`switch:${card.id}`], job = launchJob ?? switchJob ?? installJob
+    const switching = antigravityCards.some((other) => Boolean(jobs[`switch:${other.id}`]))
     const remembered = card.target === 'cli' ? snapshot?.config.rememberedWorkspace : undefined
+    return { installJob, launchJob, switchJob, job, switching, remembered,
+      label: launchJob ? '打开中' : card.installed ? '打开' : '安装',
+      run: () => card.installed ? props.onOpenAntigravity?.(card.target) : props.onInstallAntigravity?.(card.target),
+      disabled: Boolean(job) || switching,
+      title: card.installed && remembered ? `在 ${remembered} 打开` : undefined }
+  }
+
+  function renderAntigravity(card: AntigravityPresentation) {
+    const { installJob, launchJob, job, switching, label: primaryLabel, run: primary, disabled: primaryDisabled, title: primaryTitle } = antigravityPrimary(card)
+    const meta = job?.label ?? (card.installed ? card.official ? antigravityOfficialMeta : antigravityInstalledMeta : homeToolBlurbs[card.id])
+    const switchable = card.installed && !job && !switching && Boolean(props.onSwitchAntigravitySource)
     const badge = installJob ? typeof installJob.percent === 'number' ? undefined : <span className="v2-tool-card-busy" role="status"><Spinner label={installJob.label} /></span>
       : !card.installed ? <span className="v2-tool-card-off">{statuses.tool.missing[0]}</span>
+      : switchable && (card.official || card.configured) ? antigravitySourceMenu(card)
+      : card.official ? <span className="v2-source-chip is-static" title="使用您自己的 Google 账号登录" data-testid={`tool-${card.id}-source`}>{sourceChipLabels.official}</span>
       : card.configured ? <span className="v2-source-chip is-static" title="费用从当前账号余额中扣除" data-testid={`tool-${card.id}-source`}>{sourceChipLabels.account}</span>
         : <Pill tone={statuses.tool.unconfigured[1]} dot><span title={statuses.tool.unconfigured[0]}>{statuses.tool.unconfigured[0]}</span></Pill>
     const actions = installJob ? null
-      : <Button size="sm" variant={card.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={Boolean(job)}
-        title={card.installed && remembered ? `在 ${remembered} 打开` : undefined} icon={card.installed ? undefined : Download}
-        onClick={() => card.installed ? props.onOpenAntigravity?.(card.target) : props.onInstallAntigravity?.(card.target)} testId={`tool-${card.id}-primary`}>{launchJob ? '打开中' : card.installed ? '打开' : '安装'}</Button>
-    const menu = card.target === 'cli' && card.installed && !job
-      ? [{ label: chooseWorkspaceLabel, testId: `tool-${card.id}-choose-workspace`, onSelect: () => props.onOpenAntigravity?.(card.target, true) }] : undefined
+      : <Button size="sm" variant={card.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={primaryDisabled}
+        title={primaryTitle} icon={card.installed ? undefined : Download}
+        onClick={primary} testId={`tool-${card.id}-primary`}>{primaryLabel}</Button>
+    const menuItems = card.installed && !job ? [
+      ...(card.target === 'cli' ? [{ label: chooseWorkspaceLabel, testId: `tool-${card.id}-choose-workspace`, onSelect: () => props.onOpenAntigravity?.(card.target, true) }] : []),
+      ...(props.onSwitchAntigravitySource ? [
+        ...(card.official || !card.configured ? [{ label: useAccountLabel, disabled: switching, testId: `tool-${card.id}-switch-account`, onSelect: () => props.onSwitchAntigravitySource?.(card.target, 'account') }] : []),
+        ...(!card.official ? [{ label: '切回官方账号', disabled: switching, testId: `tool-${card.id}-switch-official`, onSelect: () => props.onSwitchAntigravitySource?.(card.target, 'official') }] : []),
+      ] : []),
+    ] : []
+    const menu = menuItems.length ? menuItems : undefined
     return <ToolCard key={card.id} tool={card.id} off={!card.installed && !installJob} meta={meta} metaTitle={meta} badge={badge} actions={actions}
       progress={typeof installJob?.percent === 'number' ? installJob.percent : undefined} menu={menu} menuLabel={`${spacedName(card.name)}更多操作`} testId={`tool-row-${card.id}`} />
   }
 
-  // 工具区按厂商排（v4）：命令行工具和外接客户端混在一起。Linux 上没有 Codex 桌面端、也没有外接客户端，跳过。
-  const cards = homeToolOrder.flatMap((id) => {
+  // 工具区按厂商排（v4），渲染时拆成「已安装」和「更多可安装工具」两段（每段内仍保持原注册次序）。
+  const cardEntries = homeToolOrder.flatMap((id): Array<{ id: HomeToolId; installed: boolean; element: ReactNode }> => {
     const cli = tools.find((tool) => tool.id === id)
-    if (cli) return [renderTool(cli)]
+    if (cli) return [{ id, installed: cli.status.installed || Boolean(jobs[cli.id]) || Boolean(cli.error), element: renderTool(cli) }]
     const client = external.find((tool) => tool.id === id)
-    if (client) return [renderExternal(client)]
+    if (client) return [{ id, installed: client.status.installed || Boolean(jobs[client.id]) || Boolean(client.status.detectionError), element: renderExternal(client) }]
     const antigravityCard = antigravityCards.find((card) => card.id === id)
-    return antigravityCard ? [renderAntigravity(antigravityCard)] : []
+    return antigravityCard ? [{ id, installed: antigravityCard.installed || Boolean(jobs[antigravityCard.id]), element: renderAntigravity(antigravityCard) }] : []
   })
+  const installedCards = cardEntries.filter((entry) => entry.installed)
+  const missingCards = cardEntries.filter((entry) => !entry.installed)
 
-  // 顶部大卡：第一个装好的命令行工具（按厂商顺序）。一个都没装时放 Claude Code 的「还没装」。
-  const heroTool = tools.find((tool) => tool.id !== 'codexDesktop' && tool.status.installed)
-    ?? tools.find((tool) => tool.id !== 'codexDesktop' && jobs[tool.id])
-    ?? tools.find((tool) => tool.id === 'claude')
+  // 顶部大卡：优先最近使用且已安装的工具；无近期记录时按工具顺序取第一个已安装的（CLI / 桌面端 / Antigravity / Claude Desktop）；
+  // 正在安装时聚焦该工具；全部未安装时按平台推荐（Windows/Mac 推荐 Codex 桌面端，Linux 推荐 Codex CLI）。
+  const installedIds = new Set<string>([
+    ...tools.filter((tool) => tool.status.installed).map((tool) => tool.id),
+    ...external.filter((client) => client.status.installed).map((client) => client.id),
+    ...antigravityCards.filter((card) => card.installed).map((card) => card.id),
+  ])
+  let recentHeroId: HomeToolId | undefined
+  for (const session of recent?.items ?? []) {
+    if (session.archived) continue
+    if (installedIds.has(session.provider)) { recentHeroId = session.provider as HomeToolId; break }
+    if (session.provider === 'codex' && installedIds.has('codexDesktop')) { recentHeroId = 'codexDesktop'; break }
+  }
+  const recommendedId = guideRecommendedToolFor(os === 'mac' ? 'mac' : os === 'linux' ? 'linux' : 'win')
+  const heroToolId = recentHeroId
+    ?? homeToolOrder.find((id) => installedIds.has(id))
+    ?? homeToolOrder.find((id) => Boolean(jobs[id]))
+    ?? (tools.some((tool) => tool.id === recommendedId) ? recommendedId : 'claude')
+  const heroCli = tools.find((tool) => tool.id === heroToolId) ?? (!tools.length ? undefined : !external.some((c) => c.id === heroToolId) && !antigravityCards.some((c) => c.id === heroToolId) ? tools[0] : undefined)
+  const heroExternal = !heroCli ? external.find((client) => client.id === heroToolId) : undefined
+  const heroAntigravity = !heroCli && !heroExternal ? antigravityCards.find((card) => card.id === heroToolId) : undefined
   function renderHero(): ReactNode {
+    if (heroExternal) {
+      const primary = externalPrimary(heroExternal)
+      const installJob = primary.installJob
+      // 大卡上的按钮写全名（「安装 Claude Desktop」「打开 Claude Desktop」），其余跟卡片那颗一字不差。
+      const label = primary.label === '安装' || primary.label === '打开' ? `${primary.label} ${heroExternal.name}` : primary.label
+      const missing = !heroExternal.status.installed && !heroExternal.status.detectionError
+      return <div className="v2-home-hero-main" data-testid={missing ? 'home-setup' : undefined}>
+        <BrandIcon tool={heroExternal.id} size={52} variant="tile" />
+        <div className="v2-home-hero-copy"><h2>{heroExternal.name}</h2><p>{installJob ? installJob.label : missing ? '未安装。安装后可在此一键打开' : heroExternal.detail}</p>
+          <div className="v2-home-hero-actions">{installJob
+            ? <>{typeof installJob.percent === 'number' ? <div className="v2-home-hero-progress"><Progress value={installJob.percent} /><span>{`${Math.round(installJob.percent)}%`}</span></div> : <Spinner label={installJob.label} />}
+              {installJob.cancellable && props.onCancelInstallExternal && <Button variant="ghost" size="sm" icon={X} loading={installJob.cancelling} onClick={() => props.onCancelInstallExternal?.(heroExternal.id)} testId="home-hero-cancel">{installJob.cancelling ? '正在停止' : '取消'}</Button>}</>
+            : <Button variant="primary" icon={primary.installs ? Download : heroExternal.action === 'launch' ? Play : undefined} loading={Boolean(primary.launchJob)} disabled={primary.disabled} title={primary.title}
+              onClick={primary.run} testId={missing ? 'home-hero-install' : 'home-hero-open'}>{label}</Button>}</div></div>
+      </div>
+    }
+    if (heroAntigravity) {
+      const primary = antigravityPrimary(heroAntigravity)
+      const installJob = primary.installJob
+      const label = primary.label === '安装' || primary.label === '打开' ? `${primary.label} ${heroAntigravity.name}` : primary.label
+      return <div className="v2-home-hero-main" data-testid={heroAntigravity.installed ? undefined : 'home-setup'}>
+        <BrandIcon tool={heroAntigravity.id} size={52} variant="tile" />
+        <div className="v2-home-hero-copy"><h2>{heroAntigravity.name}</h2><p title={primary.title}>{installJob ? installJob.label : !heroAntigravity.installed ? '未安装。安装后可在此一键打开' : heroAntigravity.official ? antigravityOfficialMeta : antigravityInstalledMeta}</p>
+          <div className="v2-home-hero-actions">{installJob
+            ? typeof installJob.percent === 'number' ? <div className="v2-home-hero-progress"><Progress value={installJob.percent} /><span>{`${Math.round(installJob.percent)}%`}</span></div> : <Spinner label={installJob.label} />
+            : <>
+              <Button variant="primary" icon={heroAntigravity.installed ? Play : Download} loading={Boolean(primary.launchJob)} disabled={primary.disabled} title={primary.title}
+                onClick={primary.run} testId={heroAntigravity.installed ? 'home-hero-open' : 'home-hero-install'}>{label}</Button>
+              {heroAntigravity.installed && heroAntigravity.target === 'cli' && <Button variant="secondary" icon={FolderOpen} disabled={primary.disabled}
+                onClick={() => props.onOpenAntigravity?.(heroAntigravity.target, true)} testId="home-hero-pick-folder">{chooseWorkspaceLabel}</Button>}
+            </>}</div></div>
+      </div>
+    }
+    const heroTool = heroCli
     if (!heroTool) return <div className="v2-home-hero-main"><Skeleton rows={2} /></div>
     const state = toolState(heroTool)
     const name = toolRegistry.find((entry) => entry.id === heroTool.id)?.name ?? heroTool.name
     if (!heroTool.status.installed && !heroTool.error) {
       return <div className="v2-home-hero-main" data-testid="home-setup">
         <BrandIcon tool={heroTool.id} size={52} variant="tile" />
-        <div className="v2-home-hero-copy"><h2>{name}</h2><p>{state.installJob ? '正在安装…' : '未安装。安装后可在此一键打开'}</p>
+        <div className="v2-home-hero-copy"><h2>{name}</h2><p>{state.installJob ? state.installJob.label : '未安装。安装后可在此一键打开'}</p>
           <div className="v2-home-hero-actions">{state.installJob
-            ? typeof state.installJob.percent === 'number' ? <div className="v2-home-hero-progress"><Progress value={state.installJob.percent} /><span>{`${Math.round(state.installJob.percent)}%`}</span></div> : null
+            ? <>{typeof state.installJob.percent === 'number' ? <div className="v2-home-hero-progress"><Progress value={state.installJob.percent} /><span>{`${Math.round(state.installJob.percent)}%`}</span></div> : <Spinner label={state.installJob.label} />}
+              {state.installJob.cancellable && <Button variant="ghost" size="sm" icon={X} loading={state.installJob.cancelling} onClick={() => props.onCancelInstall(heroTool.id)} testId="home-hero-cancel">{state.installJob.cancelling ? '正在停止' : '取消'}</Button>}</>
             : <Button variant="primary" icon={Download} disabled={firstScan || loading} onClick={() => props.onInstall(heroTool.id)} testId="home-hero-install">{`安装 ${name}`}</Button>}</div></div>
       </div>
     }
@@ -1201,7 +1345,7 @@ export function Home(props: HomeProps) {
       : state.status === 'ready' ? state.sourceLabel : statuses.tool[state.status][0]
     const sub = (official ? [sourceText, lastText] : [state.routeLabel?.text, heroTool.model || null, sourceText, lastText]).filter(Boolean).join(' · ')
     const shortcut = shortcutTools(os).findIndex((entry) => entry.id === heroTool.id) + 1
-    const opens = state.openable && !state.configUnavailable && !heroTool.error && !state.installJob
+    const opens = state.openable && !state.configUnavailable && !heroTool.error && !state.installJob && !state.uninstallJob
     return <div className="v2-home-hero-main">
       <BrandIcon tool={heroTool.id} size={52} variant="tile" />
       <div className="v2-home-hero-copy"><h2>{name}</h2><p title={state.lastWorkspace ? `在 ${state.lastWorkspace.path} 打开` : undefined}>{sub}</p>
@@ -1288,7 +1432,7 @@ export function Home(props: HomeProps) {
   if (props.restart && restartPending) statusNotices.push(<RestartNotice key="restart" restart={props.restart} />)
   if (props.bootstrap && !props.bootstrap.result && !props.bootstrap.error && !props.bootstrap.quiet) {
     // 写的是哪几家：装着、用当前账号（或还没连上）的命令行工具。Codex 两行共用一份配置，算一个。
-    const targets = tools.filter((tool) => tool.status.installed && tool.source !== 'official' && tool.source !== 'manual').map((tool) => tool.provider)
+    const targets = tools.filter((tool) => tool.status.installed && tool.source !== 'official' && tool.source !== 'manual' && tool.source !== 'deepseek').map((tool) => tool.provider)
     // 一个要写的工具都没有（新客户还没装，或装着的都用官方账号、自己的密钥）时，不说「正在给 工具写入密钥」（#1104 第 7 条）。
     const progressText = targets.length ? `正在为 ${spacedName(keyTargetsLabel(targets))}写入密钥` : '正在准备账号密钥'
     statusNotices.push(<HomeNotice key="bootstrap" busy testId="home-bootstrap-progress" icon={<Spinner />}>{`${progressText}（${props.bootstrap.percent}%）`}</HomeNotice>)
@@ -1299,6 +1443,22 @@ export function Home(props: HomeProps) {
   if (moneyNotice) {
     statusNotices.push(<HomeNotice key="money" tone="warn" testId={moneyNotice.renew && subscription ? 'home-subscription-warning' : 'home-low-balance'} icon={<TriangleAlert size={15} aria-hidden="true" />}
       action={<Button size="xs" variant="secondary" onClick={() => props.onNavigate('account', 'recharge')}>{moneyNotice.renew ? '前往续费' : '前往充值'}</Button>}>{moneyNotice.text}</HomeNotice>)
+  }
+  // 画图技能里有客户改过的文件、没自动换成新版（A3）：换不换由他定，点「×」这一版就不再提。
+  const staleSkillMark = imageSkillStaleNoticeMark(bootstrapResult?.imageSkillStale, staleSkillDismissed, staleSkillUpdated)
+  if (staleSkillMark) {
+    statusNotices.push(<HomeNotice key="image-skill-stale" testId="home-image-skill-stale" icon={<Info size={15} aria-hidden="true" />}
+      action={<>
+        <Button size="xs" variant="secondary" loading={staleSkillUpdating} onClick={() => void updateImageSkill(staleSkillMark)} testId="home-image-skill-update">更新</Button>
+        <Button variant="ghost" size="xs" icon={X} aria-label="不再显示" title="不再显示" disabled={staleSkillUpdating} testId="home-image-skill-dismiss"
+          onClick={() => setStaleSkillDismissed(dismissImageSkillStale(getImageSkillStaleStorage(), staleSkillMark))} />
+      </>}>{imageSkillStaleText}</HomeNotice>)
+  }
+  // 画图工具这一次才登记进某个工具（A4）：要重新打开它才看得到，说一句；看过了点「×」收起。
+  if (imageToolHosts.length) {
+    statusNotices.push(<HomeNotice key="image-tool-installed" testId="home-image-tool-installed" icon={<Info size={15} aria-hidden="true" />}
+      action={<Button variant="ghost" size="xs" icon={X} aria-label="关闭" title="关闭" testId="home-image-tool-installed-dismiss"
+        onClick={() => setImageToolNote((current) => dismissImageToolInstalled(getImageToolInstalledStorage(), current, bootstrapFinishedAt))} />}>{imageToolInstalledText(imageToolHosts)}</HomeNotice>)
   }
   if (routeTexts.quiet) statusNotices.push(<HomeNotice key="route-quiet" testId="home-route-server-switching" icon={<Info size={15} aria-hidden="true" />}>{routeTexts.quiet}</HomeNotice>)
   if (routeTexts.hijack) statusNotices.push(<HomeNotice key="route-hijack" testId="home-route-hijack" icon={<Info size={15} aria-hidden="true" />}>{routeTexts.hijack}</HomeNotice>)
@@ -1408,11 +1568,24 @@ export function Home(props: HomeProps) {
     <section className="v2-home-tools" data-testid="home-your-tools">
       <div className="v2-home-section-head"><h2>工具</h2><span>{[`已安装 ${installedCount} 个`, ...(undetectedCount > 0 ? [`${undetectedCount} 个检测失败`] : [])].join(' · ')}</span></div>
       {firstScan ? <div className="v2-home-tools-detecting" data-testid="home-tools-detecting"><p className="v2-loading-inline" role="status">正在检测本机已安装的工具</p><Skeleton rows={3} /></div>
+        : installedCards.length > 0 && missingCards.length > 0 ? <div className="v2-home-tool-sections" data-testid="home-tools">
+          <div className="v2-home-tool-group" data-testid="home-tools-installed">
+            <h3 className="v2-home-tool-group-title">已安装</h3>
+            <div className="v2-home-tool-grid">{installedCards.map((entry) => entry.element)}</div>
+          </div>
+          <div className="v2-home-tool-group" data-testid="home-tools-available">
+            <h3 className="v2-home-tool-group-title">更多可安装工具</h3>
+            <div className="v2-home-tool-grid">
+              {missingCards.map((entry) => entry.element)}
+              <button type="button" className="v2-home-tool-add" onClick={() => props.onNavigate(toolRequest.page, toolRequest.section)} data-testid="home-tools-request"><Plus size={18} aria-hidden="true" /><b>没有找到需要的工具？</b><span>{toolRequest.text}</span></button>
+            </div>
+          </div>
+        </div>
         : <div className="v2-home-tool-grid" data-testid="home-tools">
-          {cards}
+          {cardEntries.map((entry) => entry.element)}
           <button type="button" className="v2-home-tool-add" onClick={() => props.onNavigate(toolRequest.page, toolRequest.section)} data-testid="home-tools-request"><Plus size={18} aria-hidden="true" /><b>没有找到需要的工具？</b><span>{toolRequest.text}</span></button>
         </div>}
-      {!firstScan && (externalCached || (props.externalLoading && !external.length)) && <div className="v2-loading-inline" role="status" data-testid="home-external-detecting">正在检测 WorkBuddy、Claude Desktop 和 OpenCode</div>}
+      {!firstScan && (externalCached || (props.externalLoading && !external.length)) && <div className="v2-loading-inline" role="status" data-testid="home-external-detecting">正在检测 WorkBuddy 和 Claude Desktop</div>}
     </section>
     {firstRunTool && firstRun && <Card title="运行第一条命令" meta={firstRunTool.name} testId="home-first-run"
       actions={<Button variant="ghost" size="xs" icon={X} aria-label="不再显示" title="不再显示" testId="home-first-run-dismiss"
@@ -1449,7 +1622,7 @@ export function Home(props: HomeProps) {
         {pythonGuide && <RuntimeInstallHint runtime="python" guide={pythonGuide} />}
         {/* 确认没装才给安装按钮；检测中不给，检测失败给「重新检测」。 */}
         <div className="v2-runtime-actions">{runtimeUndetected && <Button variant="ghost" size="sm" icon={RefreshCw} onClick={props.onScan} testId="home-runtime-rescan">重新检测</Button>}
-          {!loading && nodeMissing && <Button variant="ghost" size="sm" icon={Download} onClick={() => props.onRuntime('node')} testId="home-runtime-node">{runtimeButtonLabel('node', snapshot?.platform.nodeRuntimeInstall)}</Button>}
+          {!loading && nodeMissing && <Button variant="ghost" size="sm" icon={Download} loading={Boolean(jobs.node)} disabled={Boolean(jobs.node)} onClick={() => props.onRuntime('node')} testId="home-runtime-node">{runtimeButtonLabel('node', snapshot?.platform.nodeRuntimeInstall)}</Button>}
           {((nodeGuide && !nodeGuide.noTutorial) || (pythonGuide && !pythonGuide.noTutorial)) && <Button variant="ghost" size="sm" icon={BookOpen} onClick={() => props.onNavigate('tutorial', macRuntimeTutorialTopic)} testId="home-runtime-tutorial">查看教程</Button>}
           {gitMissing && gitHost !== 'other' && <Button variant="ghost" size="sm" icon={Download} loading={Boolean(jobs.git)} disabled={Boolean(jobs.git)} onClick={() => props.onRuntime('git')} testId="home-runtime-git">安装 Git</Button>}</div>
       </section>

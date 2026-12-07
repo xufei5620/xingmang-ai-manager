@@ -52,6 +52,11 @@ describe('resolveServiceStatusUrl', () => {
     expect(resolveServiceStatusUrl(config)).toBe('https://updatesnew.shenfengwl.fun/xingmang-manager/service-status.json')
   })
 
+  it('reads the history-site package\'s own status file from its own update directory', () => {
+    const config = 'provider: generic\nurl: https://updatesnew.shenfengwl.fun/xingmang-manager-api/\nupdaterCacheDirName: xingmang-ai-manager-updater\n'
+    expect(resolveServiceStatusUrl(config)).toBe('https://updatesnew.shenfengwl.fun/xingmang-manager-api/service-status.json')
+  })
+
   it('accepts a quoted url and a base without a trailing slash', () => {
     expect(resolveServiceStatusUrl("provider: generic\r\nurl: 'https://example.test/beta'\r\n"))
       .toBe('https://example.test/beta/service-status.json')

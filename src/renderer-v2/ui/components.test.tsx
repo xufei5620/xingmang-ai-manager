@@ -126,7 +126,7 @@ describe('renderer-v2 component contract', () => {
   });
   it('draws each vendor mark from the copy kept in the repository', () => {
     const marks: Array<[{ tool?: string; model?: string }, string]> = [
-      [{ tool: 'claude' }, 'Claude'], [{ tool: 'codex' }, 'OpenAI'], [{ tool: 'grok' }, 'Grok'], [{ tool: 'opencode' }, 'opencode'],
+      [{ tool: 'claude' }, 'Claude'], [{ tool: 'codex' }, 'OpenAI'], [{ tool: 'grok' }, 'Grok'],
       [{ model: 'gemini-3-pro' }, 'Gemini'], [{ model: 'deepseek-v4-flash' }, 'DeepSeek'], [{ model: 'qwen3-max' }, 'Qwen'], [{ model: 'glm-5' }, 'ChatGLM'],
       [{ model: 'kimi-k2' }, 'MoonshotAI'], [{ model: 'minimax-m2' }, 'Minimax'], [{ model: 'zhipu-x' }, 'Zhipu'],
     ];

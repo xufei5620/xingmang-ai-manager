@@ -111,12 +111,14 @@
 - `xingmang-ai-skill.ts` — 生图技能（文件夹和技能名都叫 `images`，0.2.20 及以前叫「星芒AI」），管这几件事：
   - 安装：把随包的技能文件装进 `~/.agents/skills/images`；Claude、Grok 的目录本来就有时，各自再复制一份
   - 改名：登录同步时把老的「星芒AI」文件夹原地改名成 images；客户自己有 images 的地方一直用旧名；退回旧版又装出来的、早期装进 `~/.codex/skills` 的旧名文件夹，没动过就收掉；Codex 里改名前写的开关条目跟着换到新路径
+  - 认旧版：文件还是不是我们装的原样，先看文件夹里的清单，没有清单的看 `xingmang-ai-skill-history.ts` 的名单（发过的每一版）；对得上就升级、收掉，对不上的是客户改过的，留着不动，由 `inspectXingmangAiSkillStaleCopies` 报出来（进日志）。`updateStaleXingmangAiSkillCopies` 是客户点了「更新」才做的那一步：改过的文件换成这一版、原来的另存成 `.bak`，并排的旧名文件夹不再生效；首页那句提示凭同步结果里的 `imageSkillStale`（`xingmangAiSkillStaleFingerprint`，一串不带路径的字）出，「更新」走不带参数的 `account:update-image-skill`（`ipc/handlers/account-keys.ts`），没换成的原话只进日志
   - 登录后：把地址、分组、画图模型（先 gpt-image-2.5-flare，没有再用 gpt-image-2）和密钥写进技能的 `config.json`
   - 换线路：只改 baseUrl（`followXingmangAiSkillRoute`）
   - Codex 切到 ChatGPT 官方账号时关掉技能，切回来只打开自己关的那一次
   - 退出登录时清掉密钥
 
   给界面看的版本会剥掉 apiKey（I3）
+- `xingmang-ai-skill-history.ts` — 发过的每一版技能文件的摘要名单（09-02 的 0.1.28 起），和「这个文件是不是某一版的原样」的判断：换行只差 CRLF 的算原样，装在旧名文件夹里、name 一行写着旧名的 SKILL.md 也算。只管没有清单的旧文件夹；现在装的都有清单，往后改技能文件不用往名单里加
 - `xingmang-ai-mcp.ts` — 星芒画图 MCP（`xingmang-image`）写进各工具 MCP 配置的那一段：启动方式、Codex / Grok 的 TOML 写法、Claude / Gemini 的 JSON 写法、Claude 的工具权限。只有从星芒技能目录（`images` 或改名前的「星芒AI」）启动随包脚本的条目才算自己的，同名的别的条目不碰。Codex 选着 ChatGPT 账号时的 config.toml 和存着的两份配置里，登记过的那条只换位置、不新登记。密钥不进 MCP 配置，脚本按路径去读技能的 `config.json`
 - `codex-builtin-imagegen.ts` — 用当前账号时在 Codex 的 config.toml 里按路径关掉 Codex 自带的画图技能 imagegen（它只会用 ChatGPT 登录才有的内置画图，没有时让客户去配 OPENAI_API_KEY，又常常抢在 images 前面被选中）。只在 config.toml 用的是星芒的中转、又没有任何关于 imagegen 的条目时加，客户写的、别家服务的配置不动；旁边的 `xingmang-codex-imagegen-state.json` 记这条是不是星芒写的。切回 ChatGPT 账号时，`config-files.ts` 的 `stripCodexRelayFromConfig` 按这份记录拿掉星芒写的那条，imagegen 在官方账号下照常能用
 

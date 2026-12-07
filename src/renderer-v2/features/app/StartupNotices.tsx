@@ -34,6 +34,8 @@ const startupNoticeRank: Record<StartupCheckId, number> = {
   'claude-desktop-repaired': 2,
   // 换了线路、开着的工具要重开才走新线路：和上面一样是要客户动一下手的。
   'route-restart': 2,
+  // 失效的代理让 Codex 桌面端连不上：同开机环境检查那一档，要客户去检查页点一下。
+  'closed-proxy': 2,
   updated: 3,
   'template-filled': 3,
 }

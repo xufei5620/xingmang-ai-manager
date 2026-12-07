@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import * as TOML from '@iarna/toml'
 import { mutateCodexConfigToml, renderTomlEdit } from './codex-config-toml'
+import { foreignAsarFileSystem } from './foreign-asar'
 import {
   assertNoReparseComponents,
   ensureSafeDataDirectory,
@@ -63,6 +64,20 @@ export function shouldAutoConfigureCodexDesktopChineseLocale(
     && status.configuredLocale === null
     && status.error === null
     && status.chineseResources.available
+}
+
+/**
+ * 没回答过要不要中文补丁的 Windows 客户，打开 Codex 时默认打上（yoyo 2026-12-03 亲手同意默认开调试口）。
+ * 只在这份 Codex 带着官方中文资源、配置读得出来、语言是中文或者还没设过（会替他写成中文，见上一条）时打：
+ * 客户自己在配置里写了别的语言（包括 system）就不动。
+ */
+export function shouldDefaultToCodexDesktopChineseRuntimePatch(
+  status: Pick<CodexDesktopLocaleStatus, 'installed' | 'configuredLocale' | 'error' | 'chineseResources'>,
+): boolean {
+  return status.installed
+    && status.error === null
+    && status.chineseResources.available
+    && (status.configuredLocale === null || status.configuredLocale === 'zh-CN')
 }
 
 export function codexDesktopLocaleNeedsChange(
@@ -197,19 +212,25 @@ function directoryNames(directory: string): string[] {
   }
 }
 
-/** Read only the bounded JSON index from a real Electron ASAR archive. */
+/**
+ * Read only the bounded JSON index from a real Electron ASAR archive.
+ * 读的是压缩包这个文件本身，要用没被 asar 层改过的 fs（foreign-asar.ts）：星芒主进程的 node:fs 说 `*.asar` 是大小 0 的
+ * 文件夹，这里在正式包里一直读出空的。旧版 Codex 的中文在 app.asar 里，下面透过 asar 层按文件夹列的那一支照样认得出，
+ * 所以以前看不出来；26.1201 的中文在旁边的 webview.asar 里，只有这一支读得到（#2307 的检测在正式包里因此没生效）。
+ */
 function asarMemberNames(archivePath: string): string[] {
+  const rawFs = foreignAsarFileSystem()
   try {
-    const stats = fs.statSync(archivePath)
+    const stats = rawFs.statSync(archivePath)
     if (!stats.isFile() || stats.size < 16) return []
-    const file = fs.openSync(archivePath, 'r')
+    const file = rawFs.openSync(archivePath, 'r')
     try {
       const prefix = Buffer.alloc(16)
-      if (fs.readSync(file, prefix, 0, prefix.length, 0) !== prefix.length) return []
+      if (rawFs.readSync(file, prefix, 0, prefix.length, 0) !== prefix.length) return []
       const jsonBytes = prefix.readUInt32LE(12)
       if (jsonBytes <= 0 || jsonBytes > maximumAsarHeaderBytes || 16 + jsonBytes > stats.size) return []
       const json = Buffer.alloc(jsonBytes)
-      if (fs.readSync(file, json, 0, jsonBytes, 16) !== jsonBytes) return []
+      if (rawFs.readSync(file, json, 0, jsonBytes, 16) !== jsonBytes) return []
       const root = JSON.parse(json.toString('utf8')) as { files?: Record<string, unknown> }
       const names: string[] = []
       const visit = (node: unknown, prefixPath: string) => {
@@ -228,7 +249,7 @@ function asarMemberNames(archivePath: string): string[] {
       visit(root, '')
       return names
     } finally {
-      fs.closeSync(file)
+      rawFs.closeSync(file)
     }
   } catch {
     return []
@@ -269,12 +290,27 @@ function detectChineseResources(installDirectory: string | null): CodexDesktopCh
     ],
     pakRequired: false,
   })
+  // 26.1201 起网页界面不在 app.asar 里了，单独放在旁边的 webview.asar（Codex 自己也是先看旁边有没有这个文件，
+  // 有就只从它里面读界面），中文词条是 webview/assets/locales/zh-CN.keys.<哈希>.<哈希>.json.codex-gzip（官方包
+  // 目录头约 3.9 MB、一万四千多个文件）。旧的认法只看 app.asar，新版上一直报「缺少完整中文资源」，默认中文补丁
+  // 也因此不打。同一个文件夹下的几种排法共用一份，只读一次目录头。
+  const webviewArchiveMembers = new Map<string, string[]>()
+  const webviewMembersBeside = (resourceRoot: string) => {
+    const archive = path.join(path.dirname(resourceRoot), 'webview.asar')
+    let members = webviewArchiveMembers.get(archive)
+    if (!members) {
+      members = asarMemberNames(archive)
+      webviewArchiveMembers.set(archive, members)
+    }
+    return members
+  }
   let best: CodexDesktopChineseResources | null = null
   for (const { resourceRoot, pakPaths, pakRequired } of candidates) {
     const assetsDirectory = path.join(resourceRoot, 'webview', 'assets')
     const archiveMembers = asarMemberNames(resourceRoot)
     const frontendChunk = directoryNames(assetsDirectory).some((name) => /^zh[-_]cn(?:[-_.].*)?\.js$/i.test(name))
       || archiveMembers.some((name) => /(^|\/)webview\/assets\/zh[-_]cn(?:[-_.].*)?\.js$/i.test(name))
+      || webviewMembersBeside(resourceRoot).some((name) => /^webview\/assets\/(?:locales\/zh[-_]cn[-_.][^/]+|zh[-_]cn(?:[-_.][^/]*)?\.js)$/i.test(name))
     const menuLocale = directoryNames(path.join(resourceRoot, 'native-menu-locales')).some((name) => /^zh[-_]cn(?:[-_.].*)?\.json$/i.test(name))
       || archiveMembers.some((name) => /(^|\/)native-menu-locales\/zh[-_]cn(?:[-_.].*)?\.json$/i.test(name))
     const pakLocale = pakPaths.some((pakPath) => fs.existsSync(pakPath))

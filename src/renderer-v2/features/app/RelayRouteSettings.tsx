@@ -6,6 +6,7 @@ import {
   connectionRouteOptions,
   connectionRouteSelection,
   connectionRouteSettings,
+  connectionRouteSettingsFor,
   type ConnectionRoutePreferences,
 } from '../../registry/connection-routes'
 import { settingsItemLabel } from '../../registry/business'
@@ -90,13 +91,15 @@ export function RelayRouteRestartNotice({
   )
 }
 
-/** 登录框里的「切换连接线路」：等重开的那一条在上，两种账号的线路一张卡。 */
+/** 登录框里的「切换连接线路」：等重开的那一条在上，这一套包认的那种账号的线路一张卡。 */
 export function RelayRouteSettings({
+  siteId,
   settings,
   disabled,
   onChange,
   onRestart,
 }: {
+  siteId: 'solov' | 'solov-api'
   settings: ConnectionRoutePreferences
   disabled: boolean
   onChange: (patch: NonNullable<ReturnType<typeof buildConnectionRoutePatch>>) => void
@@ -106,7 +109,7 @@ export function RelayRouteSettings({
     <>
       <RelayRouteRestartNotice settings={settings} disabled={disabled} duringLogin onRestart={onRestart} />
       <Card padding="none">
-        {connectionRouteSettings.map((route) => (
+        {connectionRouteSettingsFor(siteId).map((route) => (
           <RelayRouteRow key={route.id} route={route} settings={settings} disabled={disabled} onChange={onChange} />
         ))}
       </Card>

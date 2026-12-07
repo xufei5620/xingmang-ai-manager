@@ -64,7 +64,8 @@ describe('one-time Codex context limit migration', () => {
 
     expect(result.skipped).toBe(false)
     expect(result.files.slice().sort()).toEqual(Object.values(paths).sort())
-    expect(result.backups).toHaveLength(3)
+    // 每一份来源快照都算（DeepSeek 开放平台那份也是从当前账号的配置带过去的，可能带着旧上限）。
+    expect(result.backups).toHaveLength(Object.values(paths).length)
     for (const [filePath, original] of originals) {
       const before = TOML.parse(original)
       delete before.model_context_window
@@ -155,7 +156,7 @@ describe('one-time Codex context limit migration', () => {
     expect((await runCodexContextLimitsMigration(managerDataDirectory, roots)).skipped).toBe(true)
   })
 
-  it.each(['active', 'chatgpt', 'relay'] as const)(
+  it.each(['active', 'chatgpt', 'relay', 'deepseek'] as const)(
     'preserves every file when the %s config is invalid and retries after repair',
     async (invalidSource) => {
       const { roots, managerDataDirectory, paths } = fixture()
@@ -171,7 +172,7 @@ describe('one-time Codex context limit migration', () => {
       writeConfig(paths[invalidSource], oldDefaults)
       const retried = await runCodexContextLimitsMigration(managerDataDirectory, roots)
       expect(retried.skipped).toBe(false)
-      expect(retried.files).toHaveLength(3)
+      expect(retried.files).toHaveLength(Object.values(paths).length)
       for (const filePath of Object.values(paths)) expect(TOML.parse(readConfig(filePath))).toEqual({})
     },
   )
@@ -194,7 +195,7 @@ describe('one-time Codex context limit migration', () => {
 
     const retried = await runCodexContextLimitsMigration(managerDataDirectory, roots)
     expect(retried.skipped).toBe(false)
-    expect(retried.files).toHaveLength(3)
+    expect(retried.files).toHaveLength(Object.values(paths).length)
     for (const filePath of Object.values(paths)) expect(TOML.parse(readConfig(filePath))).toEqual({})
     expect((await runCodexContextLimitsMigration(managerDataDirectory, roots)).skipped).toBe(true)
   })

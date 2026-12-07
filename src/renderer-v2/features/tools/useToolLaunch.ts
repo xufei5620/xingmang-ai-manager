@@ -7,10 +7,9 @@ import type { AppApi, AppToast, Perform, Toolbox, ToolsApi } from '../app/runtim
 import type { WindowOs } from '../app/window-os'
 import { accountKeyChangeInProgress } from './account-bootstrap'
 import { brokenConfigLaunchMessages } from './broken-config-launch'
-import { chineseRuntimePatchAnswerMissing, shouldAskForChineseRuntimePatch } from './chinese-runtime-choice'
 import { offersCodexDesktopRestartOnOpen } from './codex-desktop-open'
 import { resolveToolKeySyncFailure } from './key-sync-failure'
-import { launchDeclined, launchWaitLabel, launchWarning } from './launch-notice'
+import { cliLaunchWaitsOn, desktopLaunchWaitsOn, launchDeclined, launchWaitLabel, launchWarning } from './launch-notice'
 import { waitWhileAccountConnectionPending } from './launch-wait'
 import { brokenConfigOf, codexNeedsRepair, presentTools, providerFor, readyOnceRepaired, type ToolId, type ToolSource } from './model'
 import { modelSwapOffer, type ModelSwapChoice, type ModelSwapOffer } from './model-check'
@@ -42,19 +41,16 @@ interface ToolLaunchOptions {
   switchToolAccount(tool: ToolId, target: AccountSourceTarget): Promise<AccountSourceSwitchResult | null>
   openToolConfig(tool: ToolId): void
   setSwitchRestartOffer: Dispatch<SetStateAction<AccountSourceTarget | null>>
-  /** 状态文件关掉了 Codex 桌面端的中文补丁（remote-features.ts）；缺省 = 没关（旧行为）。 */
-  chineseSuspended?: boolean
 }
 
 /**
  * 首页、托盘、快捷键、记录页「继续对话」打开工具的那一整条：打开前的几道关、要不要换默认模型、
- * Codex 桌面端开着要不要重开、要不要中文。每一步都认点「打开」时的那个账号，中途换了账号就停下。
+ * Codex 桌面端开着要不要重开。每一步都认点「打开」时的那个账号，中途换了账号就停下。
  */
 export function useToolLaunch(options: ToolLaunchOptions) {
-  const { native, app, toolsApi, toolbox, toast, perform, settings, setSettings, platform, os, scope, mounted, accountEpoch, accountBootstrapRef, switchToolAccount, openToolConfig, setSwitchRestartOffer, chineseSuspended } = options
+  const { native, app, toolsApi, toolbox, toast, perform, settings, setSettings, platform, os, scope, mounted, accountEpoch, accountBootstrapRef, switchToolAccount, openToolConfig, setSwitchRestartOffer } = options
   const [modelSwap, setModelSwap] = useState<{ offer: ModelSwapOffer; answer: (choice: ModelSwapChoice) => void } | null>(null)
   const [restartDialog, setRestartDialog] = useState(false)
-  const [chineseDialog, setChineseDialog] = useState(false)
   /** 换模型弹框还开着时切了账号，要替用户点掉：那是上一个账号的提问（#538）。 */
   const pendingModelSwap = useRef<((choice: ModelSwapChoice) => void) | null>(null)
   /** 还在准备（主进程那边还没开始打开）的「打开中」，按工具记着怎么放掉；见 holdLaunch。 */
@@ -73,7 +69,6 @@ export function useToolLaunch(options: ToolLaunchOptions) {
     setModelSwap(null)
     setRestartDialog(false)
     setSwitchRestartOffer(null)
-    setChineseDialog(false)
   }, [setSwitchRestartOffer])
   function launchIsCurrent(epoch: () => boolean): boolean {
     return mounted.current && epoch()
@@ -206,7 +201,9 @@ export function useToolLaunch(options: ToolLaunchOptions) {
    * （cancelPendingLaunchDialogs）。
    */
   function holdLaunch(id: ToolId, work: () => Promise<void>): Promise<boolean> {
-    return toolbox.run(`launch:${id}`, launchWaitLabel(toolbox.jobs, jobToolName), () => new Promise<void>((resolve, reject) => {
+    // 主进程里只有它自己在装、卸，或者命令行工具碰上运行环境在装时才要等（安装队列按工具分道，yoyo 2026-12-04）。
+    const waitsOn = id === 'codexDesktop' ? desktopLaunchWaitsOn(id) : cliLaunchWaitsOn(id)
+    return toolbox.run(`launch:${id}`, launchWaitLabel(toolbox.jobs, jobToolName, waitsOn), () => new Promise<void>((resolve, reject) => {
       const release = () => resolve()
       preparingLaunches.current.set(id, release)
       work().then(resolve, reject).finally(() => { if (preparingLaunches.current.get(id) === release) preparingLaunches.current.delete(id) })
@@ -273,40 +270,6 @@ export function useToolLaunch(options: ToolLaunchOptions) {
     }
     return launchIsCurrent(epoch)
   }
-  /**
-   * The Chinese runtime patch is what makes Codex start with a local debugging
-   * port, so it is off until answered (E-S3). Users upgrading from a build
-   * where it was always on would lose Chinese without noticing, so the first
-   * launch with no stored answer asks, and the answer is stored either way.
-   */
-  async function askForChineseRuntimePatch(epoch = accountEpoch.capture()): Promise<boolean> {
-    // 中文补丁这会儿关着：问了也打不上，先照英文界面打开，放开以后下次打开再问。
-    if (chineseSuspended) return false
-    const storedChoice = settings?.codexDesktopChineseRuntimePatch
-    if (!chineseRuntimePatchAnswerMissing(platform, storedChoice)) return false
-    const locale = await toolsApi.getLocale().catch(() => null)
-    if (!launchIsCurrent(epoch)) return false
-    if (!shouldAskForChineseRuntimePatch({ platform, storedChoice, locale })) return false
-    setChineseDialog(true)
-    return true
-  }
-  async function answerChineseRuntimePatch(choice: 'enabled' | 'disabled'): Promise<void> {
-    const epoch = accountEpoch.capture()
-    // 'enabled' goes through setCodexDesktopLocale, the one path that owns both
-    // config.toml and the stored answer; only the refusal is written directly.
-    try {
-      if (choice === 'enabled') await toolsApi.setLocale('zh-CN')
-      else await app.savePreferences({ version: 2, codexDesktopChineseRuntimePatch: 'disabled' })
-      if (!launchIsCurrent(epoch)) return
-      const nextSettings = await app.readSettings()
-      if (!launchIsCurrent(epoch)) return
-      setSettings(nextSettings)
-      setChineseDialog(false)
-      await launch('codexDesktop', 'open', undefined, 'choose', epoch)
-    } catch (cause) {
-      if (launchIsCurrent(epoch)) throw cause
-    }
-  }
   function requestLaunch(id: ToolId, remembered?: string, mode: CliLaunchChoice = 'new', folder: LaunchFolder = 'choose') {
     const request = { id, epoch: accountEpoch.capture() }
     // 同一个账号点下去的上一次还没走完：这一下不再叠一次。上一次是停在等账号那一轮的，只拦它自己
@@ -317,7 +280,7 @@ export function useToolLaunch(options: ToolLaunchOptions) {
     // 记着是哪个工具：错误框里的「立即修复」「复制路径」都要靠它找到修哪个、哪个目录。
     void perform('打开工具', async () => {
       try {
-        // Codex 桌面端先查在不在运行、问不问中文，也算在「正在打开工具」里；要弹框问的，
+        // Codex 桌面端先查在不在运行，也算在「正在打开工具」里；要弹框问的，
         // 这一次就到这里，框里的按钮走 launch() 再挂一次。
         await holdLaunch(id, async () => {
           if (!launchIsCurrent(request.epoch)) return
@@ -325,8 +288,6 @@ export function useToolLaunch(options: ToolLaunchOptions) {
             const status = await native.getCodexDesktopStatus()
             if (!launchIsCurrent(request.epoch)) return
             if (offersCodexDesktopRestartOnOpen(os, status.running)) { setRestartDialog(true); return }
-            const asking = await askForChineseRuntimePatch(request.epoch)
-            if (!launchIsCurrent(request.epoch) || asking) return
           }
           if (remembered) await launchRemembered(id, remembered, mode, request.epoch)
           else await openTool(id, mode, undefined, folder, request.epoch)
@@ -386,7 +347,7 @@ export function useToolLaunch(options: ToolLaunchOptions) {
     requestLaunch(id, launchWorkspaces(recent?.items ?? [], providerFor(id), config?.rememberedWorkspace, config?.rememberedWorkspaceChosenAt)[0]?.path)
   }
   return {
-    modelSwap, restartDialog, setRestartDialog, chineseDialog, setChineseDialog,
-    cancelPendingLaunchDialogs, prepareToolLaunch, launch, requestLaunch, requestLaunchWhenFree, requestLaunchInLastWorkspace, answerChineseRuntimePatch,
+    modelSwap, restartDialog, setRestartDialog,
+    cancelPendingLaunchDialogs, prepareToolLaunch, launch, requestLaunch, requestLaunchWhenFree, requestLaunchInLastWorkspace,
   }
 }

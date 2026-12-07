@@ -41,6 +41,7 @@ import {
 } from './diagnostics'
 import type { NodeTlsOutcome } from './certificate-trust-probe'
 import { decodeShellSettingsBytes } from './diagnostics-override-checks'
+import { imageToolRegistrationName } from './diagnostics-tool-checks'
 import { readProjectInstructionsTemplate } from './project-instructions'
 import { launchExcludedEnvironmentVariables, macosShellOverrideVariables } from './system-service'
 import { valueReferences } from './type-only-imports.test-support'
@@ -192,6 +193,25 @@ describe('diagnostics', () => {
     expect(failed?.summary).toContain('应用商店')
     expect(failed?.summary).not.toContain('Mac')
     expect(inspectPowerShell).not.toHaveBeenCalled()
+  })
+
+  // Linux 上打不开 Codex 桌面端，首页没有它那张卡；检查页也不出这一项，免得「去处理」跳到首页什么也找不到（Linux 首发盘点 C）。
+  it('leaves the Codex desktop app out where this computer cannot open it', async () => {
+    const home = temporaryHome()
+    const inspectCodexDesktop = vi.fn(dependencies(home).inspectCodexDesktop!)
+    const codes = async (platform: NodeJS.Platform, arch: string) => (await runDiagnostics({
+      ...dependencies(home),
+      platform,
+      arch,
+      inspectCodexDesktop,
+      findLinuxTerminal: () => null,
+    })).items.map((item) => item.code)
+
+    expect(await codes('linux', 'x64')).not.toContain('CODEX_DESKTOP')
+    expect(await codes('linux', 'arm64')).not.toContain('CODEX_DESKTOP')
+    expect(inspectCodexDesktop).not.toHaveBeenCalled()
+    expect(await codes('win32', 'x64')).toContain('CODEX_DESKTOP')
+    expect(await codes('darwin', 'arm64')).toContain('CODEX_DESKTOP')
   })
 
   it('explains an ARM laptop in plain words only when the chip is ARM', async () => {
@@ -404,6 +424,25 @@ describe('diagnostics', () => {
     expect(createDiagnosticsExport(report, { userHome: home })).toContain('"file1NotUtf8": true')
   })
 
+  // Codex 选了「DeepSeek 开放平台」（客户自带的 DeepSeek 密钥）：不算「地址不属于当前账号」，检查页照常通过；
+  // 别的工具指去同一个地址照旧算不对。
+  it('passes Codex on the DeepSeek platform as the source the customer chose', async () => {
+    const home = temporaryHome()
+    const input = dependencies(home)
+    input.inspectProvider = (provider) => ({
+      ...inspection(provider, home, 'sk-test'),
+      ...(provider === 'codex' || provider === 'claude' ? { matchesRelay: false, actualBaseUrl: 'https://api.deepseek.com' } : {}),
+      ...(provider === 'codex' ? { codexDeepSeek: true } : {}),
+    })
+
+    const report = await runDiagnostics(input)
+
+    expect(report.items.find((item) => item.code === 'PROVIDER_CODEX'))
+      .toMatchObject({ state: 'pass', summary: 'DeepSeek 开放平台', details: { source: 'deepseek' } })
+    expect(report.items.find((item) => item.code === 'PROVIDER_CLAUDE')).toMatchObject({ state: 'fail', summary: '连接地址不属于当前账号' })
+    expect(createDiagnosticsExport(report, { userHome: home })).not.toContain('sk-test')
+  })
+
   // #941 第 2 节：工具配置里写的地址和星芒这会儿走的线路对不上时，导出的报告里写清两边各是哪条。两条线路连的
   // 是同一个账号，所以检查页照常算通过，不提醒（yoyo 10-8：线路的事不要太多提示）。
   describe('tool connection settings against the current line', () => {
@@ -589,6 +628,84 @@ describe('diagnostics', () => {
 
     input.inspectProvider = (provider) => ({ ...inspection(provider, home, 'sk-test'), matchesRelay: provider !== 'codex' })
     expect((await codexItem())?.details).not.toHaveProperty('daemonAutoStart')
+  })
+
+  // 长连接时 Codex 每轮只传新增的那段；关着或没写时每轮都重新上传整段对话。客户说 Codex 慢、上传多时客服先看这一行。
+  // 跟后台服务那行一样只进报告，检查页照常通过；不是星芒自己那张连接表时不说。
+  it('notes in the report whether Codex may use the relay websocket for the current model', async () => {
+    const home = fs.realpathSync.native(temporaryHome())
+    const input = dependencies(home)
+    const codexItem = async () => (await runDiagnostics(input)).items.find((entry) => entry.code === 'PROVIDER_CODEX')
+    const configPath = path.join(home, '.codex', 'config.toml')
+    const relayConfig = (model: string, websockets: string) => [
+      `model = "${model}"`,
+      'model_provider = "XingmangAI"',
+      '[model_providers.XingmangAI]',
+      'name = "OpenAI"',
+      'base_url = "https://xm.solov.cc/v1"',
+      'wire_api = "responses"',
+      ...(websockets ? [`supports_websockets = ${websockets}`] : []),
+      '',
+    ].join('\n')
+
+    expect((await codexItem())?.details).not.toHaveProperty('responsesWebsocket')
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true })
+    fs.writeFileSync(configPath, relayConfig('gpt-5.6-sol', 'true'))
+    expect(await codexItem()).toMatchObject({ state: 'pass', details: { responsesWebsocket: '开' } })
+    fs.writeFileSync(configPath, relayConfig('gpt-5.6-sol', 'false'))
+    expect((await codexItem())?.details?.responsesWebsocket).toBe('关（当前是 GPT 型号：每轮都会重新上传整段对话）')
+    fs.writeFileSync(configPath, relayConfig('gpt-5.6-sol', ''))
+    expect((await codexItem())?.details?.responsesWebsocket).toBe('未设置（命令行当关处理：每轮都会重新上传整段对话）')
+    fs.writeFileSync(configPath, relayConfig('claude-opus-5-5', 'false'))
+    expect((await codexItem())?.details?.responsesWebsocket).toBe('关（当前不是 GPT 型号，本来就不走长连接）')
+    fs.writeFileSync(configPath, relayConfig('gpt-5.6-sol', 'true').replace('https://xm.solov.cc/v1', 'https://other-relay.example/v1'))
+    expect((await codexItem())?.details).not.toHaveProperty('responsesWebsocket')
+
+    fs.writeFileSync(configPath, relayConfig('gpt-5.6-sol', 'true'))
+    input.inspectProvider = (provider) => ({ ...inspection(provider, home, 'sk-test'), matchesRelay: provider !== 'codex' })
+    expect((await codexItem())?.details).not.toHaveProperty('responsesWebsocket')
+  })
+
+  // 客户说「AI 不会画图」时客服先看这一行：画图工具在这家工具里登记上没有、没登记是为什么（「星芒画图 skill 优化需求」A4）。
+  // 跟上面两行一样只进导出的报告，检查结果不跟着变；这家工具没装过（没有配置文件夹）时不写。
+  it('notes in the report whether the image tool is registered in each tool, and why not', async () => {
+    const home = fs.realpathSync.native(temporaryHome())
+    const input = dependencies(home)
+    const item = async (provider: ProviderId) => (await runDiagnostics(input)).items.find((entry) => entry.code === `PROVIDER_${provider.toUpperCase()}`)
+    const script = path.join(home, '.agents', 'skills', 'images', 'scripts', 'mcp-server.mjs')
+    const entry = `[mcp_servers.xingmang-image]\ncommand = ${JSON.stringify(path.join(home, 'node'))}\nargs = [${JSON.stringify(script)}]\n`
+
+    for (const provider of activeProviderIds) expect((await item(provider))?.details, provider).not.toHaveProperty('imageTool')
+
+    fs.mkdirSync(path.join(home, '.codex'))
+    fs.mkdirSync(path.join(home, '.claude'))
+    fs.mkdirSync(path.join(home, '.grok'))
+    expect(await item('codex')).toMatchObject({ state: 'pass', details: { imageTool: '未登记：该工具还没有配置文件' } })
+    expect(await item('claude')).toMatchObject({ state: 'pass', details: { imageTool: '未登记' } })
+
+    const codexConfig = path.join(home, '.codex', 'config.toml')
+    fs.writeFileSync(codexConfig, 'model = "gpt-5.6-sol"\n')
+    expect((await item('codex'))?.details?.imageTool).toBe('未登记')
+    fs.writeFileSync(codexConfig, `model = "gpt-5.6-sol"\n${entry}`)
+    expect(await item('codex')).toMatchObject({ state: 'pass', details: { imageTool: '已登记' } })
+    fs.writeFileSync(codexConfig, `model = "gpt-5.6-sol"\n${entry}enabled = false\n`)
+    expect((await item('codex'))?.details?.imageTool).toBe('已登记，但在该工具的设置里被关闭')
+    fs.writeFileSync(codexConfig, 'model = "gpt-5.6-sol"\n[mcp_servers.xingmang-image]\ncommand = "npx"\nargs = ["some-image-server"]\n')
+    expect((await item('codex'))?.details?.imageTool).toBe('未登记：已有同名条目，不是本软件写入的')
+    fs.writeFileSync(path.join(home, '.grok', 'config.toml'), 'model = [unclosed\n')
+    expect((await item('grok'))?.details?.imageTool).toBe('未登记：配置文件无法读取或解析')
+    fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify({ mcpServers: { 'xingmang-image': { type: 'stdio', command: path.join(home, 'node'), args: [script] } } }))
+    expect((await item('claude'))?.details?.imageTool).toBe('已登记')
+
+    // 说得出为什么写不进去的两种（D15），用的就是那半句原话。
+    expect(imageToolRegistrationName({ state: 'missing', blocker: 'readOnly' })).toBe('未登记：该文件已被设为只读')
+    expect(imageToolRegistrationName({ state: 'missing', blocker: 'adminOwned' })).toBe('未登记：该工具的设置文件夹归电脑管理员所有')
+    expect(imageToolRegistrationName({ state: 'notInstalled' })).toBeNull()
+    expect(imageToolRegistrationName(null)).toBeNull()
+
+    // 连接设置对不上当前账号时照样写：画图工具登记没登记和接的是哪个账号是两回事。
+    input.inspectProvider = (provider) => ({ ...inspection(provider, home, 'sk-test'), matchesRelay: false })
+    expect(await item('claude')).toMatchObject({ state: 'fail', details: { imageTool: '已登记' } })
   })
 
   it('rejects failed relay responses and refuses automatic redirects', async () => {

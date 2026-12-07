@@ -1,4 +1,7 @@
 import type { AntigravityInstallResult, AntigravityProgress, AntigravityStatus, AntigravityTarget } from '../../../../electron/ipc-contract'
+import { installationQueueWaitingMessage } from '../../../../electron/installation-queue-copy'
+import { redactSecretPatterns } from '../../../../electron/redaction-patterns'
+import { speaksChinese, userFacingErrorMessage } from '../../business-common'
 import { antigravityTools, type AntigravityToolId } from '../../registry/clients'
 import { spacedName } from './model'
 import { isMissingWorkspace } from './recent-workspaces'
@@ -13,6 +16,8 @@ export function presentAntigravity(status: AntigravityStatus | null) {
     ...definition,
     installed: definition.target === 'cli' ? status.cliInstalled : status.desktopInstalled,
     configured: status.configured,
+    // 两张卡读同一份设置，切回官方账号是一起切的。
+    official: status.official === true,
   }))
 }
 
@@ -30,8 +35,11 @@ function antigravityName(target: AntigravityTarget): string {
 /** 点了「安装」、主进程第一条进度回来之前那一句。 */
 export const antigravityPreparingLabel = '正在确认安装版本…'
 
-// 前三句和命令行工具装的时候同一套（install-stage-text.ts），只有写设置那一步是 Antigravity 自己的。
+// 下载、校验、装上那三句和命令行工具装的时候同一套（install-stage-text.ts），排队那句和别的安装同一句
+// （installation-queue-copy.ts），只有写设置那一步是 Antigravity 自己的。
 const phaseText: Record<AntigravityProgress['phase'], string> = {
+  queued: installationQueueWaitingMessage,
+  preparing: antigravityPreparingLabel,
   downloading: '正在下载，首次下载可能需要几分钟，请勿关闭窗口…',
   verifying: '正在校验下载文件的完整性…',
   installing: '正在装到电脑上…',
@@ -42,13 +50,27 @@ export function antigravityProgressLabel(progress: Pick<AntigravityProgress, 'ph
   return phaseText[progress.phase]
 }
 
+// 设置没写成、主进程交来的又不是一句中文时（PowerShell 的整条命令行、Mac 上英文的文件报错）接在「已安装」后面的话。
+// yoyo 12-04 定的字（确认词「红框换句」）：以前原话照贴，Windows 上弹出一整屏命令。
+const unwrittenSettingsNotice = '但当前账号的连接设置未能写入。点击「打开」时将重新写入；如仍失败，请在「反馈与客服」页将报告发送给客服。'
+
 /**
  * 装完那一句。设置没写成（没登录、服务暂时不可用）时程序照样装好了，只是还连不上：
- * 把主进程那句原因接在后面，用提醒的颜色。
+ * 把主进程那句原因接在后面，用提醒的颜色。原因先脱敏（I13，路径里有用户名）；是中文的照接（再过一遍密钥打码），
+ * 不是的不上屏，换成 unwrittenSettingsNotice（同 keySyncFailureReason）。
  */
-export function antigravityInstallNotice(target: AntigravityTarget, result: Pick<AntigravityInstallResult, 'configureError'>): { text: string; tone: 'ok' | 'warn' } {
+export function antigravityInstallNotice(
+  target: AntigravityTarget,
+  result: Pick<AntigravityInstallResult, 'configureError'> & { status?: Partial<AntigravityStatus> },
+): { text: string; tone: 'ok' | 'warn' } {
   const name = spacedName(antigravityName(target))
-  if (result.configureError) return { text: `${name}已安装。${result.configureError}`, tone: 'warn' }
+  // 选了官方账号：主进程装好就完，没写设置，打开后客户自己登录谷歌账号。
+  if (result.status?.official) return { text: `${name}已安装，打开后请使用您自己的 Google 账号登录`, tone: 'ok' }
+  if (result.configureError) {
+    const reason = userFacingErrorMessage(result.configureError)
+    if (speaksChinese(reason)) return { text: `${name}已安装。${redactSecretPatterns(reason)}`, tone: 'warn' }
+    return { text: `${name}已安装，${unwrittenSettingsNotice}`, tone: 'warn' }
+  }
   return { text: `${name}已安装，并已关联当前账号`, tone: 'ok' }
 }
 

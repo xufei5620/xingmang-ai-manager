@@ -250,6 +250,23 @@ describe('renderer-v2 home install cancellation', () => {
     expect(buttonTag(clientOpening, 'tool-claude-primary')).not.toContain('disabled')
   })
 
+  // yoyo 2026-12-04：一个工具在打开（以前还会在主进程里干等别的安装），别的工具的「安装」也跟着灰掉。
+  it('keeps 安装 clickable on a missing command-line tool while another tool is opening, and still holds the other 打开', () => {
+    function buttonTag(markup: string, testId: string): string {
+      const tag = new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>`).exec(markup)?.[0]
+      expect(tag, `没有渲染出 ${testId}`).toBeDefined()
+      return tag ?? ''
+    }
+    const missing = { ...cliStatus, installed: false, version: null, path: null, installDirectory: null }
+    const base = snapshot({ claude: cliStatus, codex: cliStatus, grok: missing, gemini: cliStatus })
+    const platform = { ...base.platform, cliInstall: { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' } }
+    const markup = render({ 'launch:codex': { label: '正在打开工具', log: [] } }, undefined, { snapshot: { ...base, platform } as ToolboxSnapshot })
+    expect(markup).toMatch(/data-testid="tool-grok-primary"[^>]*>(?:<[^>]+>)*安装/)
+    expect(buttonTag(markup, 'tool-grok-primary')).not.toContain('disabled')
+    // 「打开」照旧一次只放一个。
+    expect(buttonTag(markup, 'tool-claude-primary')).toContain('disabled')
+  })
+
   it('offers 取消 on a desktop client row while its install can still be stopped', () => {
     const noop = () => undefined
     const markup = render({ claudeDesktop: { label: '正在从 Claude 官网下载离线安装包（42%）', log: [], cancellable: true } }, undefined, {
@@ -696,6 +713,36 @@ describe('renderer-v2 home account key bootstrap notice', () => {
     return { readyKeys: [], configured: [], failed: [], skipped: [], warnings: [], networkBlocked: false, ...overrides }
   }
   const offline = '当前网络不可用，已安装的工具可正常使用；联网后将自动写入密钥。'
+
+  it('offers 更新 next to the stale picture skill notice and keeps it out of the sync warnings', () => {
+    const mark = '0123456789abcdef0123456789abcdef'
+    const synced = { phase: 'verifying' as const, label: 'Key 同步完成', percent: 100, scope: 'scope' }
+    const markup = render({}, undefined, { bootstrap: { ...synced, result: bootstrapResult({ imageSkillStale: mark }) } })
+    expect(markup).toContain('data-testid="home-image-skill-stale"')
+    expect(markup).toContain('画图技能为旧版本，其中有修改过的文件，未自动更新。点击「更新」将替换为最新版本，修改过的文件另存为备份。')
+    expect(markup).toMatch(/data-testid="home-image-skill-update"[^>]*>(?:<[^>]+>)*更新</)
+    expect(markup).toMatch(/data-testid="home-image-skill-dismiss"[^>]*aria-label="不再显示"|aria-label="不再显示"[^>]*data-testid="home-image-skill-dismiss"/)
+    // Nothing failed this round: the customer edited those files on purpose, so there is nothing to re-sync.
+    expect(markup).not.toContain('>重新同步<')
+    // Without a mark, or with something that is not one, the home page says nothing about the skill.
+    expect(render({}, undefined, { bootstrap: { ...synced, result: bootstrapResult() } })).not.toContain('home-image-skill-stale')
+    expect(render({}, undefined, { bootstrap: { ...synced, result: bootstrapResult({ imageSkillStale: '../not-a-mark' }) } })).not.toContain('home-image-skill-stale')
+  })
+
+  it('says which tools the picture tool was just installed into and to reopen them', () => {
+    const synced = { phase: 'verifying' as const, label: 'Key 同步完成', percent: 100, scope: 'scope', finishedAt: 1_700_000_000_000 }
+    const markup = render({}, undefined, { bootstrap: { ...synced, result: bootstrapResult({ imageToolInstalled: ['codex'] }) } })
+    expect(markup).toContain('data-testid="home-image-tool-installed"')
+    expect(markup).toContain('画图工具已安装至 Codex。重新打开 Codex 后，输入「画一张图」即可使用。')
+    expect(markup).toMatch(/data-testid="home-image-tool-installed-dismiss"[^>]*aria-label="关闭"|aria-label="关闭"[^>]*data-testid="home-image-tool-installed-dismiss"/)
+    // Good news, not something to fix: no 重新同步 next to it.
+    expect(markup).not.toContain('>重新同步<')
+    const several = render({}, undefined, { bootstrap: { ...synced, result: bootstrapResult({ imageToolInstalled: ['grok', 'claude'] }) } })
+    expect(several).toContain('画图工具已安装至 Claude Code、Grok CLI。重新打开上述工具后，输入「画一张图」即可使用。')
+    // A round that registered nothing new says nothing.
+    expect(render({}, undefined, { bootstrap: { ...synced, result: bootstrapResult() } })).not.toContain('home-image-tool-installed')
+    expect(render({}, undefined, { bootstrap: { ...synced, result: bootstrapResult({ imageToolInstalled: ['gemini'] }) } })).not.toContain('home-image-tool-installed')
+  })
 
   it('tells the user the client will write the keys itself once the network returns', () => {
     const markup = render({}, undefined, {
@@ -1587,12 +1634,13 @@ describe('renderer-v2 home manual desktop install on macOS', () => {
     expect(index, `没有渲染出 ${tool} 那一行的主按钮`).toBeGreaterThan(-1)
     return markup.slice(markup.lastIndexOf('<button', index), markup.indexOf('</button>', index))
   }
-  // WorkBuddy 星芒不装、不给下载（yoyo 2026-11-18「下线」），「安装指南」「暂不支持」这几颗按钮拿 OpenCode 验。
+  // WorkBuddy 星芒不装、不给下载（yoyo 2026-11-18「下线」），OpenCode 2026-12-06 下架，「安装指南」「暂不支持」
+  // 这几颗按钮拿 Claude Desktop 验。
   function clientButton(markup: string): string {
-    return rowButton(markup, 'opencode')
+    return rowButton(markup, 'claudeDesktop')
   }
   const macClient = {
-    tool: 'opencode', installed: false, version: null, path: null, installDirectory: null, running: false,
+    tool: 'claudeDesktop', installed: false, version: null, path: null, installDirectory: null, running: false,
     installSupported: false, launchSupported: false, detectionError: null,
     installHint: 'macOS 请先从客户端官网下载并将应用移入 Applications，然后重新检测',
   } as unknown as HomeProps['externalClients'][number]
@@ -1604,36 +1652,23 @@ describe('renderer-v2 home manual desktop install on macOS', () => {
   })
 
   it('offers a real install of the Codex desktop app and Claude Desktop on a Mac the main process can install them on', () => {
-    const claudeDesktop = { ...macClient, tool: 'claudeDesktop', installSupported: true, installHint: null } as typeof macClient
-    const markup = render({}, undefined, { snapshot: macSnapshot('managed'), externalClients: [macClient, claudeDesktop] })
+    const claudeDesktop = { ...macClient, installSupported: true, installHint: null } as typeof macClient
+    const markup = render({}, undefined, { snapshot: macSnapshot('managed'), externalClients: [claudeDesktop] })
     for (const tool of ['codexDesktop', 'claudeDesktop']) {
       const button = rowButton(markup, tool)
       expect(button, tool).toContain('安装')
       expect(button, tool).not.toContain('安装指南')
       expect(button, tool).not.toContain('disabled')
     }
-    // 这台 Mac 上没有可核对的官方包的（比如以管理员身份运行时），照旧带去教程。
-    expect(clientButton(markup)).toContain('安装指南')
   })
 
+  // 这台 Mac 上没有可核对的官方包的（比如以管理员身份运行时），照旧带去教程。
   it('turns the dead 「暂不支持」 client button into a working guide link', () => {
     const markup = render({}, undefined, { snapshot: macSnapshot(), externalClients: [macClient] })
     const button = clientButton(markup)
     expect(button).toContain('安装指南')
     expect(button).not.toContain('disabled')
     expect(markup).not.toContain('暂不支持')
-  })
-
-  it('offers a real install on a Mac for a client whose official Mac package the main process can fetch', () => {
-    const opencode = { ...macClient, installSupported: true, installHint: null } as typeof macClient
-    const claudeDesktop = { ...macClient, tool: 'claudeDesktop' } as typeof macClient
-    const markup = render({}, undefined, { snapshot: macSnapshot(), externalClients: [claudeDesktop, opencode] })
-    const button = rowButton(markup, 'opencode')
-    expect(button).toContain('安装')
-    expect(button).not.toContain('安装指南')
-    expect(button).not.toContain('disabled')
-    // 其余没有可核对官方包的，照旧带去教程。
-    expect(rowButton(markup, 'claudeDesktop')).toContain('安装指南')
   })
 
   it('keeps 「暂不支持」 where no guide can help, such as Windows arm64', () => {
@@ -1664,17 +1699,18 @@ describe('renderer-v2 home manual desktop install on macOS', () => {
         codexDesktop: { install: 'managed', launch: true, uninstall: true, windowsStore: true },
       },
     } as unknown as ToolboxSnapshot
-    const opencode = {
-      ...macClient, tool: 'opencode', installHint: '本机缺少系统自带的应用安装组件，无法一键安装；请点击「前往官网下载」，安装完成后返回重新检测',
-      officialDownloadUrl: 'https://opencode.ai/desktop',
+    // 主进程给了官网地址、又装不了的那一行（以前是没有 winget 的 OpenCode；界面这边不看是哪一家）。
+    const client = {
+      ...macClient, installHint: '本机缺少系统自带的应用安装组件，无法一键安装；请点击「前往官网下载」，安装完成后返回重新检测',
+      officialDownloadUrl: 'https://claude.com/download',
     } as typeof macClient
-    const withDownload = render({}, undefined, { snapshot: windows, externalClients: [opencode], onOpenExternalDownload: () => undefined })
-    expect(rowButton(withDownload, 'opencode')).toContain('前往官网下载')
-    expect(rowButton(withDownload, 'opencode')).not.toContain('disabled')
+    const withDownload = render({}, undefined, { snapshot: windows, externalClients: [client], onOpenExternalDownload: () => undefined })
+    expect(clientButton(withDownload)).toContain('前往官网下载')
+    expect(clientButton(withDownload)).not.toContain('disabled')
     expect(withDownload).not.toContain('暂不支持')
     expect(withDownload).not.toMatch(/winget|ENOENT/i)
     // 没接下载入口的宿主仍是旧行为：点不动的「暂不支持」。
-    expect(rowButton(render({}, undefined, { snapshot: windows, externalClients: [opencode] }), 'opencode')).toContain('暂不支持')
+    expect(clientButton(render({}, undefined, { snapshot: windows, externalClients: [client] }))).toContain('暂不支持')
   })
 
   // yoyo 2026-11-18「改」「下线」「留着」：WorkBuddy 没装时卡片留着，只说装好后会自动连上，按钮是「重新检测」；
@@ -2287,22 +2323,28 @@ describe('renderer-v2 home v4 top cards', () => {
     expect(hero).toContain('data-testid="home-hero-pick-folder"')
   })
 
-  it('offers to install Claude Code on the big card when no command-line tool is installed', () => {
+  it('offers to install the recommended tool on the big card when no tool is installed, or picks the installed desktop tool', () => {
     const missing = { ...cliStatus, installed: false, version: null, path: null, installDirectory: null }
-    const markup = render({}, undefined, { snapshot: managed({ claude: missing, codex: missing, grok: missing, gemini: missing }) })
+    const desktopOnly = render({}, undefined, { snapshot: managed({ claude: missing, codex: missing, grok: missing, gemini: missing }) })
+    expect(desktopOnly).toContain('<h2>Codex 桌面端</h2>')
+    const base = managed({ claude: missing, codex: missing, grok: missing, gemini: missing })
+    const allMissing = { ...base, system: { ...base.system, desktopApps: { codex: { ...missing, appVersion: null } } } } as unknown as ToolboxSnapshot
+    const markup = render({}, undefined, { snapshot: allMissing })
     expect(markup).toContain('data-testid="home-setup"')
     expect(markup).toContain('未安装。安装后可在此一键打开')
-    expect(markup).toMatch(/data-testid="home-hero-install"[^>]*>(?:<[^>]+>)*安装 Claude Code/)
+    expect(markup).toMatch(/data-testid="home-hero-install"[^>]*>(?:<[^>]+>)*安装 Codex 桌面端/)
   })
 
-  it('lists every tool as a card in vendor order, installed or not', () => {
+  it('groups installed tools first and missing tools under available section while preserving vendor order', () => {
     const claudeDesktop = {
       tool: 'claudeDesktop', installed: false, version: null, path: null, installDirectory: null, running: false,
       installSupported: true, launchSupported: false, detectionError: null, installHint: null,
     } as unknown as HomeProps['externalClients'][number]
     const markup = render({}, undefined, { snapshot: managed({ claude: cliStatus, codex: cliStatus, grok: cliStatus, gemini: cliStatus }), externalClients: [claudeDesktop] })
     const order = [...markup.matchAll(/data-testid="tool-row-([a-zA-Z]+)"/g)].map((match) => match[1])
-    expect(order).toEqual(['claude', 'claudeDesktop', 'codex', 'codexDesktop', 'grok'])
+    expect(order).toEqual(['claude', 'codex', 'codexDesktop', 'grok', 'claudeDesktop'])
+    expect(markup).toContain('data-testid="home-tools-installed"')
+    expect(markup).toContain('data-testid="home-tools-available"')
     expect(markup).toContain('data-testid="home-tools-request"')
   })
 
@@ -2346,8 +2388,8 @@ describe('renderer-v2 home desktop app updates on macOS', () => {
       system: { ...base.system, desktopApps: { codex: codexDesktop } },
     } as unknown as ToolboxSnapshot
   }
-  const opencode = {
-    tool: 'opencode', installed: true, version: '1.18.30', path: '/Applications/OpenCode.app', installDirectory: '/Applications', running: false,
+  const claudeDesktop = {
+    tool: 'claudeDesktop', installed: true, version: '1.18.30', path: '/Applications/Claude.app', installDirectory: '/Applications', running: false,
     installSupported: true, launchSupported: true, detectionError: null, installHint: null,
     configured: true, configurationReady: true, model: 'fixture-model', configurationSource: 'xingmang', configurationError: null,
     latestVersion: '1.18.34', updateAvailable: true,
@@ -2361,37 +2403,37 @@ describe('renderer-v2 home desktop app updates on macOS', () => {
   const noop = () => undefined
 
   it('offers the exact bucket version on the Codex desktop row and on a Mac client row', () => {
-    const markup = render({}, undefined, { snapshot: macSnapshot(), externalClients: [opencode], onUpdateDesktopApp: noop })
+    const markup = render({}, undefined, { snapshot: macSnapshot(), externalClients: [claudeDesktop], onUpdateDesktopApp: noop })
     expect(row(markup, 'codexDesktop')).toContain('可更新到 v26.1003.2')
-    expect(row(markup, 'opencode')).toContain('data-testid="tool-opencode-update"')
-    expect(row(markup, 'opencode')).toContain('可更新到 v1.18.34')
+    expect(row(markup, 'claudeDesktop')).toContain('data-testid="tool-claudeDesktop-update"')
+    expect(row(markup, 'claudeDesktop')).toContain('可更新到 v1.18.34')
     // Without a way to update it, the client row says nothing about a newer version.
-    const offline = render({}, undefined, { snapshot: macSnapshot(), externalClients: [opencode] })
-    expect(row(offline, 'opencode')).not.toContain('可更新到')
-    const current = { ...opencode, version: '1.18.34', updateAvailable: false } as typeof opencode
-    expect(row(render({}, undefined, { snapshot: macSnapshot(), externalClients: [current], onUpdateDesktopApp: noop }), 'opencode')).not.toContain('可更新到')
+    const offline = render({}, undefined, { snapshot: macSnapshot(), externalClients: [claudeDesktop] })
+    expect(row(offline, 'claudeDesktop')).not.toContain('可更新到')
+    const current = { ...claudeDesktop, version: '1.18.34', updateAvailable: false } as typeof claudeDesktop
+    expect(row(render({}, undefined, { snapshot: macSnapshot(), externalClients: [current], onUpdateDesktopApp: noop }), 'claudeDesktop')).not.toContain('可更新到')
   })
 
   it('leads the progress line with the target version while a desktop app updates', () => {
     const jobs = {
-      opencode: { label: '正在下载 OpenCode 1.18.34', log: [], cancellable: true },
+      claudeDesktop: { label: '正在下载 Claude Desktop 1.18.34', log: [], cancellable: true },
       codexDesktop: { label: '正在下载 Codex 桌面端 26.1003.2', log: [], cancellable: true },
     }
     const markup = render(jobs, undefined, {
-      snapshot: macSnapshot(), externalClients: [opencode], onUpdateDesktopApp: noop,
-      desktopUpdateTargets: { opencode: '1.18.34', codexDesktop: '26.1003.2' },
+      snapshot: macSnapshot(), externalClients: [claudeDesktop], onUpdateDesktopApp: noop,
+      desktopUpdateTargets: { claudeDesktop: '1.18.34', codexDesktop: '26.1003.2' },
     })
-    expect(row(markup, 'opencode')).toContain('更新到 v1.18.34 · 正在下载 OpenCode 1.18.34')
+    expect(row(markup, 'claudeDesktop')).toContain('更新到 v1.18.34 · 正在下载 Claude Desktop 1.18.34')
     expect(row(markup, 'codexDesktop')).toContain('更新到 v26.1003.2 · 正在下载 Codex 桌面端 26.1003.2')
-    expect(row(markup, 'opencode')).not.toContain('data-testid="tool-opencode-update"')
+    expect(row(markup, 'claudeDesktop')).not.toContain('data-testid="tool-claudeDesktop-update"')
   })
 
   it('says the old version is still there after a failed update, next to the reason button', () => {
     const markup = render({}, undefined, {
-      snapshot: macSnapshot(), externalClients: [opencode], onUpdateDesktopApp: noop,
-      desktopUpdateFailures: { opencode: {}, codexDesktop: {} }, onShowDesktopUpdateFailure: noop,
+      snapshot: macSnapshot(), externalClients: [claudeDesktop], onUpdateDesktopApp: noop,
+      desktopUpdateFailures: { claudeDesktop: {}, codexDesktop: {} }, onShowDesktopUpdateFailure: noop,
     })
-    for (const tool of ['opencode', 'codexDesktop']) {
+    for (const tool of ['claudeDesktop', 'codexDesktop']) {
       expect(row(markup, tool), tool).toContain('更新失败，旧版本仍可正常使用')
       expect(row(markup, tool), tool).toContain(`data-testid="tool-${tool}-why"`)
     }
@@ -2425,8 +2467,9 @@ describe('renderer-v2 home Antigravity cards', () => {
     // 装好以后中间那行不再是没装时的介绍（yoyo 2026-11-26「谷歌卡介绍改」）。
     expect(desktop).toContain('打开时自动使用当前账号')
     expect(desktop).not.toContain('可使用当前账号')
-    expect(markup.indexOf('tool-row-codexDesktop')).toBeLessThan(markup.indexOf('tool-row-antigravityCli'))
+    expect(markup.indexOf('tool-row-codexDesktop')).toBeLessThan(markup.indexOf('tool-row-antigravity"'))
     expect(markup.indexOf('tool-row-antigravity"')).toBeLessThan(markup.indexOf('tool-row-grok'))
+    expect(markup.indexOf('tool-row-grok')).toBeLessThan(markup.indexOf('tool-row-antigravityCli'))
   })
 
   it('still offers open when the settings are not the current account, since opening writes them', () => {
@@ -2436,11 +2479,75 @@ describe('renderer-v2 home Antigravity cards', () => {
     expect(desktop).toContain('打开时自动使用当前账号')
   })
 
+  it('lets an installed card switch between the current account and the official account once something can handle it', () => {
+    const account = { supported: true, cliInstalled: true, desktopInstalled: true, configured: true }
+    const before = row(render({}, undefined, { antigravity: account }), 'antigravity')
+    expect(before).toContain('v2-source-chip is-static')
+    const markup = render({}, undefined, { antigravity: account, onSwitchAntigravitySource: noop })
+    for (const id of ['antigravityCli', 'antigravity']) {
+      expect(row(markup, id)).toContain('正在使用当前账号，点击切换')
+      expect(row(markup, id)).not.toContain('v2-source-chip is-static')
+    }
+    // 待连接的那张照旧写「待连接」，切换在「…」菜单里。
+    expect(row(render({}, undefined, { antigravity: { ...account, configured: false }, onSwitchAntigravitySource: noop }), 'antigravity')).toContain('待连接')
+  })
+
+  it('shows both cards on the official account with the sign-in line instead of the current-account one', () => {
+    const official = { supported: true, cliInstalled: true, desktopInstalled: true, configured: false, official: true as const }
+    const markup = render({}, undefined, { antigravity: official, onSwitchAntigravitySource: noop })
+    for (const id of ['antigravityCli', 'antigravity']) {
+      const card = row(markup, id)
+      expect(card).toContain('正在使用官方账号，点击切换')
+      expect(card).toContain('打开后使用 Google 账号登录')
+      expect(card).not.toContain('打开时自动使用当前账号')
+      expect(card).not.toContain('待连接')
+      expect(card).toContain('<span>打开</span></button>')
+    }
+    const fixed = row(render({}, undefined, { antigravity: official }), 'antigravity')
+    expect(fixed).toContain('v2-source-chip is-static')
+    expect(fixed).toContain('官方账号')
+  })
+
+  it('holds both cards while one of them is switching, since they share the settings', () => {
+    const label = '正在切回官方账号'
+    const markup = render({ 'switch:antigravityCli': { label, log: [label] } }, undefined, {
+      antigravity: { supported: true, cliInstalled: true, desktopInstalled: true, configured: true }, onSwitchAntigravitySource: noop, onOpenAntigravity: noop,
+    })
+    const cli = row(markup, 'antigravityCli')
+    expect(cli).toContain(label)
+    const desktop = row(markup, 'antigravity')
+    expect(desktop).toMatch(/<button[^>]*disabled=""[^>]*data-testid="tool-antigravity-primary"|<button[^>]*data-testid="tool-antigravity-primary"[^>]*disabled=""/)
+    expect(desktop).toContain('v2-source-chip is-static')
+  })
+
   it('shows the install progress on the card that is installing', () => {
     const label = '正在校验下载文件的完整性…'
     const cli = row(render({ antigravityCli: { label, percent: 42, log: [label] } }, undefined, { antigravity: { supported: true, cliInstalled: false, desktopInstalled: false, configured: false } }), 'antigravityCli')
     expect(cli).toContain(label)
     expect(cli).toContain('42%')
     expect(cli).not.toContain('tool-antigravityCli-primary')
+  })
+
+  it('distinguishes uninstalling state from installing state when job.kind is uninstall', () => {
+    const markup = render({ claude: { label: '正在卸载 Claude Code', kind: 'uninstall', log: ['正在卸载 Claude Code'] } })
+    const claude = row(markup, 'claude')
+    expect(claude).toContain('正在卸载 Claude Code')
+    expect(claude).not.toContain('tool-claude-cancel')
+    const hero = markup.slice(markup.indexOf('data-testid="home-hero"'), markup.indexOf('data-testid="home-recent-card"'))
+    expect(hero).toContain('卸载中')
+  })
+
+  it('shows active install label and cancel action on hero card during installation', () => {
+    const missing = { ...cliStatus, installed: false, version: null, path: null, installDirectory: null }
+    const base = snapshot({ claude: missing, codex: missing, grok: missing, gemini: missing })
+    const allMissing = {
+      ...base,
+      platform: { platform: 'windows', cliInstall: { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' }, codexDesktop: { install: 'managed', launch: true, uninstall: true } },
+      system: { ...base.system, desktopApps: { codex: { ...missing, appVersion: null } } },
+    } as unknown as ToolboxSnapshot
+    const markup = render({ claude: { label: '正在安装 Claude Code…', cancellable: true, log: [] } }, undefined, { snapshot: allMissing })
+    const hero = markup.slice(markup.indexOf('data-testid="home-hero"'), markup.indexOf('data-testid="home-recent-card"'))
+    expect(hero).toContain('正在安装 Claude Code…')
+    expect(hero).toContain('data-testid="home-hero-cancel"')
   })
 })

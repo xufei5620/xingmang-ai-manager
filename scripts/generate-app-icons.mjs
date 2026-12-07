@@ -11,7 +11,10 @@ const symbol = (await fs.readFile(path.join(directory, 'symbol-dark.svg'), 'utf8
   .replace('width="288" height="256"', 'width="896" height="796"')
 // Use the approved dark master unchanged, with the navy app tile and safe padding.
 const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="208" fill="#0B1F3B"/>${symbol}</svg>`
-const sizes = [16, 32, 64, 128, 256, 512, 1024]
+// Linux menus and docks look the app up by name in the hicolor theme, which on
+// Ubuntu indexes sizes up to 512 only: a lone 1024px icon is never found there.
+const linuxSizes = [16, 32, 48, 64, 128, 256, 512]
+const sizes = [...new Set([...linuxSizes, 1024])].sort((a, b) => a - b)
 const pngs = new Map()
 const browser = await chromium.launch({ executablePath: process.env.XINGMANG_E2E_CHROMIUM || undefined })
 try {
@@ -39,4 +42,10 @@ header.write('icns', 0, 4, 'ascii')
 header.writeUInt32BE(8 + chunks.reduce((sum, chunk) => sum + chunk.length, 0), 4)
 await fs.writeFile(path.join(directory, 'app-icon.png'), pngs.get(1024))
 await fs.writeFile(path.join(directory, 'app-icon.icns'), Buffer.concat([header, ...chunks]))
-process.stdout.write('Generated v3 app-icon.png (1024px) and app-icon.icns (16–1024px).\n')
+// electron-builder installs every NxN.png in this directory as
+// /usr/share/icons/hicolor/NxN/apps/<name>.png; it stays out of assets/ so the
+// Windows and macOS packages do not carry it.
+const linuxDirectory = path.join(root, 'build', 'linux', 'icons')
+await fs.mkdir(linuxDirectory, { recursive: true })
+for (const size of linuxSizes) await fs.writeFile(path.join(linuxDirectory, `${size}x${size}.png`), pngs.get(size))
+process.stdout.write(`Generated v3 app-icon.png (1024px), app-icon.icns (16–1024px) and build/linux/icons (${linuxSizes.join('/')}px).\n`)

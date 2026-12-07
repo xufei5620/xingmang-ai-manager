@@ -28,6 +28,8 @@ const valueImportable = [
   'electron/ai-chat-protocol',
   // 作品文件在外面被删了时三个作品库说的那几句，主进程抛、聊天和视频剪辑照它认出「文件没了」（D37）；文件本身什么都不 import。
   'electron/ai-asset-missing',
+  // 出图扣过费却没下下来时那几句话，主进程抛、创作页照它认出能不能「重新下载」共用一份；文件本身什么都不 import。
+  'electron/ai-image-download-messages',
   // 视频交出去却没拿到任务号时那句话，主进程报错、视频剪辑页照它认出「结果不明」共用一份（#1489 N2）；文件本身什么都不 import。
   'electron/ai-video-submission',
   'electron/catalog',
@@ -49,6 +51,9 @@ const valueImportable = [
   'electron/config-link-refusal',
   // 写工具配置没权限时主进程查出来的两种情况（设置文件夹归管理员、文件被设成只读），主进程拼、错误框照它认出来配整句（D15）；文件本身什么都不 import。
   'electron/config-write-blocker',
+  // Codex「DeepSeek 开放平台」来源的地址、两个型号、创建密钥那一页、密钥格式和五句报错，主进程和配置框共用一份；
+  // 只 import 零依赖的 pasted-api-key。
+  'electron/deepseek-platform',
   // 更新因磁盘空间不够没下时那句话，系统通知与首页气泡、更新页共用一份（第二十二批 2）。
   'electron/disk-space-copy',
   // 注册验证码去空白、换半角、6 位十六进制转小写，注册框提交前与主进程收注册请求共用一份（表单 F8）；文件本身什么都不 import。
@@ -61,6 +66,8 @@ const valueImportable = [
   'electron/git-runtime',
   // isRecord 这类最基础的输入检查，主进程和渲染层共用一份（#1071 第 3 条）；文件本身什么都不 import。
   'electron/input-guards',
+  // 排在别的安装后面时卡片上那句，主进程发安装进度、Antigravity 卡按阶段配字共用一份；文件本身什么都不 import。
+  'electron/installation-queue-copy',
   'electron/ipc-contract',
   // Mac 装新版前提醒钥匙串密码框那句，设置页确认框、必须更新那层和主进程的跳框、通知共用一份；文件本身什么都不 import。
   'electron/mac-keychain-update-copy',
@@ -71,6 +78,8 @@ const valueImportable = [
   'electron/network-failure',
   // npm 没装成那句里「整句自己说清了下一步」的几类错误码，主进程拼、错误框照它认（#1100 第 1 条）。
   'electron/npm-failure-reasons',
+  // 这一包是哪个站的（yoyo 2026-12-03「两包」）：登录框默认的账号来源按它定，主进程读包里那一项也用它；文件本身什么都不 import。
+  'electron/package-site',
   // 粘贴的密钥去掉夹着的空格和零宽字符，页面查格式与主进程检测、保存共用一份（J7）；文件本身什么都不 import。
   'electron/pasted-api-key',
   // 改密码发出去却没等到准话时那句话，主进程报错、改密码框照它认出「可能已经改好了」（N6）；文件本身什么都不 import。

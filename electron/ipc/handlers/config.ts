@@ -9,13 +9,14 @@ import { configureManagedClis, type ManagedCliKeyStoreLike } from '../../account
 import { AccountSourceServiceUnavailableError, accountSourcePreferredModel, switchAccountSource } from '../../account-source-switch'
 import { emptyRunningToolsReport } from '../../running-tools'
 import { redactHomeDirectory } from '../../startup-log'
-import { isExternalToolId, parseExternalClientConfigRequest } from '../../external-client-contract'
+import { isActiveExternalToolId, parseExternalClientConfigRequest } from '../../external-client-contract'
 import { assertOpenableConfigDirectory } from '../../config-directory'
 import { defaultProviderConfigRoots, providerConfigRoot } from '../../codex-home'
 import type { CliModelHints } from '../../cli-model-defaults'
 import type { ToolModelCheck, ToolTemplateFillResult } from '../../ipc-contract'
 import { isMaskedApiKey, maskedApiKeyMessage, normalizePastedApiKey, pastedApiKeyFormatMessage } from '../../pasted-api-key'
-import { parseConfigSavePayload, parseRunningToolsProviders } from '../parsers/tools'
+import { parseConfigSaveRequest, parseRunningToolsProviders } from '../parsers/tools'
+import { deepSeekKeyMessages } from '../../deepseek-platform'
 import type { IpcHandlerContext } from './context'
 
 export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
@@ -62,7 +63,17 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
     const check = () => {
       if (revision !== undefined && accountService.getSessionRevision?.() !== revision) throw new Error('账号已变化，请重新配置')
     }
-    const input = parseConfigSavePayload(payload)
+    const request = parseConfigSaveRequest(payload)
+    if ('source' in request) {
+      // 密钥怎么收拾、空着时沿用哪一把、先问 DeepSeek 再写，都在 saveCodexDeepSeek 里（config-save-service.ts）。
+      const saveDeepSeek = service.saveCodexDeepSeek
+      if (!saveDeepSeek) throw new Error('当前版本不支持 DeepSeek 开放平台')
+      const save = () => options.realmAccounts ? saveDeepSeek(request, options.previewOnboarding, check)
+        : saveDeepSeek(request, options.previewOnboarding)
+      if (request.mode !== 'reset') return save()
+      return backupBeforeReset('codex').then(save)
+    }
+    const input = request
     // 客户粘贴的密钥夹着空格、零宽字符时先去掉再检测、保存（J7）。只有空白的照旧是「沿用已保存的那把」，
     // 只有零宽字符的不能因此悄悄变成沿用。打码的那串同页面一样直说，页面查过了这里再挡一道（旧界面也走这条）。
     const apiKey = normalizePastedApiKey(input.apiKey)
@@ -74,6 +85,13 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
     if (parsed.mode !== 'reset') return save()
     return backupBeforeReset(parsed.provider).then(save)
   })
+  registerTrustedHandler('config:check-deepseek-key', (_event, apiKey: unknown) => {
+    // 只收一串字：明文只在这一次请求里用，不落盘、不回传（I3）。格式、空串的处理同保存（deepSeekKeyFromInput）。
+    if (typeof apiKey !== 'string' || apiKey.length > 4_096) throw new Error(deepSeekKeyMessages.format)
+    const check = service.checkCodexDeepSeekKey
+    if (!check) throw new Error('当前版本不支持 DeepSeek 开放平台')
+    return check(apiKey)
+  })
   registerTrustedHandler('config:open-directory', async (_event, provider: unknown) => {
     if (!isActiveProviderId(provider)) throw new Error('未知的 CLI 类型')
     const directory = providerConfigRoot(provider, options.providerRoots ?? defaultProviderConfigRoots())
@@ -82,7 +100,7 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
     return true
   })
   registerTrustedHandler('config:configure-external-tool', async (_event, tool: unknown, input: unknown) => {
-    if (!isExternalToolId(tool)) {
+    if (!isActiveExternalToolId(tool)) {
       throw new Error('未知的外部客户端类型')
     }
     const parsed = parseExternalClientConfigRequest(input)

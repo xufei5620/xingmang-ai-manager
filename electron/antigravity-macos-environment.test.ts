@@ -12,21 +12,48 @@ import {
 import {
   antigravityShellProfileMarker,
   buildAntigravityFishProfile,
-  buildAntigravityFishSettingsFile,
-  buildAntigravityPosixSettingsFile,
   buildAntigravityShellProfileBlock,
+  clearMacosAntigravityEnvironment,
+  ensureMacosAntigravityShellProfile,
   parseAntigravityPosixSettingsFile,
   planAntigravityShellProfileAppend,
   readMacosAntigravityEnvironment,
-  writeMacosAntigravityEnvironment,
 } from './antigravity-macos-environment'
 
 const key = 'sk-0123456789abcdefABCDEF'
 const environment = buildAntigravityGatewayEnvironment({
   baseUrl: 'https://xm.solov.cc',
   apiKey: key,
-  models: ['gemini-3.8-flash', 'gemini-4-argon-high'],
+  models: ['gemini-4-neon', 'gemini-4-carbon'],
 })
+
+// 0.2.25、0.2.26 写下的那几样，原样抄下来当夹具：这个版本只读、只撤它们，不再写。
+const legacyHeader = '# 星芒AI管理工具写的 Antigravity 中转设置，每次在星芒里保存都会整份换掉，请不要手改。'
+const legacySettingsWords = '$HOME/Library/Application Support/XingMangAI/Antigravity'
+
+function legacyPosixFile(value: AntigravityGatewayEnvironment): string {
+  return [legacyHeader, ...antigravityGatewayVariableNames.map((name) => `export ${name}='${value[name]}'`), ''].join('\n')
+}
+
+function legacyFishFile(value: AntigravityGatewayEnvironment): string {
+  return [legacyHeader, ...antigravityGatewayVariableNames.map((name) => `set -gx ${name} '${value[name]}'`), ''].join('\n')
+}
+
+function legacyShellProfileBlock(): string {
+  return [
+    antigravityShellProfileMarker,
+    '# 星芒AI管理工具加的：让新开的终端能直接敲 agy，并用星芒设好的中转。不想要可以连同上下两行标记一起删掉。',
+    'case ":$PATH:" in',
+    '  *":$HOME/.local/bin:"*) ;;',
+    '  *) export PATH="$PATH:$HOME/.local/bin" ;;',
+    'esac',
+    `if [ -r "${legacySettingsWords}/gateway.sh" ]; then`,
+    `  . "${legacySettingsWords}/gateway.sh"`,
+    'fi',
+    '# <<< xingmang-ai-manager antigravity <<<',
+    '',
+  ].join('\n')
+}
 
 const temporaryDirectories: string[] = []
 
@@ -40,6 +67,13 @@ function homeDirectory(): string {
 
 function settingsPath(home: string, name: 'gateway.sh' | 'gateway.fish'): string {
   return path.join(home, 'Library', 'Application Support', 'XingMangAI', 'Antigravity', name)
+}
+
+/** Lays down what an older version left: both settings files for the user alone, and its block in ~/.zprofile. */
+function writeLegacy(home: string, value: AntigravityGatewayEnvironment = environment): void {
+  fs.mkdirSync(path.dirname(settingsPath(home, 'gateway.sh')), { recursive: true })
+  fs.writeFileSync(settingsPath(home, 'gateway.sh'), legacyPosixFile(value), { mode: 0o600 })
+  fs.writeFileSync(settingsPath(home, 'gateway.fish'), legacyFishFile(value), { mode: 0o600 })
 }
 
 function fishProfilePath(home: string): string {
@@ -57,10 +91,10 @@ function findShell(name: string): string | null {
     .find((candidate) => fs.existsSync(candidate)) ?? null
 }
 
-// 每次调写入都传 env: {}：不传就读这台机器自己的 XDG_CONFIG_HOME（GitHub 的 Linux 机器上设了），
+// 每次都传 env: {}：不传就读这台机器自己的 XDG_CONFIG_HOME（GitHub 的 Linux 机器上设了），
 // 既找错 fish 文件夹，也可能写进开发者真的 fish 设置。
-function write(home: string, loginShell: string | null, value: AntigravityGatewayEnvironment = environment, skipped?: (displayPath: string, error: unknown) => void) {
-  return writeMacosAntigravityEnvironment(value, { platform: 'darwin', homeDirectory: home, loginShell, env: {}, skipped })
+function ensure(home: string, loginShell: string | null, skipped?: (displayPath: string, error: unknown) => void) {
+  return ensureMacosAntigravityShellProfile({ platform: 'darwin', homeDirectory: home, loginShell, env: {}, skipped })
 }
 
 afterEach(() => {
@@ -69,39 +103,9 @@ afterEach(() => {
   }
 })
 
-describe('the Antigravity settings files', () => {
-  it('give one export line per variable for sh, bash and zsh', () => {
-    const lines = buildAntigravityPosixSettingsFile(environment).split('\n')
-    expect(lines[0].startsWith('# ')).toBe(true)
-    expect(lines.slice(1)).toEqual([
-      "export AGY_LLM_GATEWAY_URL='https://xm.solov.cc'",
-      `export AGY_LLM_GATEWAY_API_KEY='${key}'`,
-      "export AGY_LLM_GATEWAY_WIRE_PROTOCOL='genai'",
-      "export AGY_LLM_GATEWAY_MODELS='gemini-3.8-flash,gemini-4-argon-high'",
-      '',
-    ])
-  })
-
-  it('give one set -gx line per variable for fish', () => {
-    const lines = buildAntigravityFishSettingsFile(environment).split('\n')
-    expect(lines.slice(1)).toEqual([
-      "set -gx AGY_LLM_GATEWAY_URL 'https://xm.solov.cc'",
-      `set -gx AGY_LLM_GATEWAY_API_KEY '${key}'`,
-      "set -gx AGY_LLM_GATEWAY_WIRE_PROTOCOL 'genai'",
-      "set -gx AGY_LLM_GATEWAY_MODELS 'gemini-3.8-flash,gemini-4-argon-high'",
-      '',
-    ])
-  })
-
-  it('refuse a missing or multi-line value', () => {
-    expect(() => buildAntigravityPosixSettingsFile({ ...environment, AGY_LLM_GATEWAY_MODELS: '' }))
-      .toThrow('Antigravity 的连接设置不完整')
-    expect(() => buildAntigravityFishSettingsFile({ ...environment, AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc\nset -gx X 1' }))
-      .toThrow('Antigravity 的连接设置不完整')
-  })
-
-  it('read back only the lines written in that shape', () => {
-    expect(parseAntigravityPosixSettingsFile(buildAntigravityPosixSettingsFile(environment))).toEqual(environment)
+describe('parseAntigravityPosixSettingsFile', () => {
+  it('reads back the settings file an older version wrote, and only lines in that shape', () => {
+    expect(parseAntigravityPosixSettingsFile(legacyPosixFile(environment))).toEqual(environment)
     expect(parseAntigravityPosixSettingsFile([
       "export AGY_LLM_GATEWAY_URL='https://xm.solov.cc'",
       "export AGY_LLM_GATEWAY_HEADERS='X-Team: a'",
@@ -114,7 +118,7 @@ describe('the Antigravity settings files', () => {
 })
 
 describe('the Antigravity startup file block', () => {
-  it('puts agy\'s folder last on PATH, once, and only reads the settings file when it is there', () => {
+  it('puts agy\'s folder last on PATH, once, and carries no gateway settings', () => {
     const block = buildAntigravityShellProfileBlock()
     expect(block.startsWith(`${antigravityShellProfileMarker}\n`)).toBe(true)
     expect(block).toContain([
@@ -123,19 +127,19 @@ describe('the Antigravity startup file block', () => {
       '  *) export PATH="$PATH:$HOME/.local/bin" ;;',
       'esac',
     ].join('\n'))
-    expect(block).toContain('if [ -r "$HOME/Library/Application Support/XingMangAI/Antigravity/gateway.sh" ]; then')
-    expect(block).toContain('  . "$HOME/Library/Application Support/XingMangAI/Antigravity/gateway.sh"')
-    expect(block).not.toContain(key)
-    expect(block).not.toContain('AGY_')
-    expect(block.endsWith('\n')).toBe(true)
+    expect(block.endsWith('# <<< xingmang-ai-manager antigravity <<<\n')).toBe(true)
     const fish = buildAntigravityFishProfile()
     expect(fish).toContain([
       'if not contains -- "$HOME/.local/bin" $PATH',
       '    set -gx PATH $PATH "$HOME/.local/bin"',
       'end',
     ].join('\n'))
-    expect(fish).toContain('source "$HOME/Library/Application Support/XingMangAI/Antigravity/gateway.fish"')
-    expect(fish).not.toContain('AGY_')
+    // agy reads the gateway from its own config file now: nothing here reads, sources or exports it.
+    for (const text of [block, fish]) {
+      expect(text).not.toContain(key)
+      expect(text).not.toContain('AGY_')
+      expect(text).not.toMatch(/gateway\.(sh|fish)|XingMangAI|source |\. "/)
+    }
   })
 
   // The block alone, without a login shell's system profile in between (macOS's path_helper reorders PATH).
@@ -154,55 +158,49 @@ describe('the Antigravity startup file block', () => {
     expect(pathAfter(`/usr/bin:${home}/.local/bin:/bin`, 2)).toBe(`/usr/bin:${home}/.local/bin:/bin`)
   })
 
-  it('is appended once, on a line of its own', () => {
+  it('is appended once, on a line of its own, and an older version\'s block counts as there', () => {
     const block = buildAntigravityShellProfileBlock()
     expect(planAntigravityShellProfileAppend(null)).toBe(block)
     expect(planAntigravityShellProfileAppend('')).toBe(block)
     expect(planAntigravityShellProfileAppend('export A=1\n')).toBe(`\n${block}`)
     expect(planAntigravityShellProfileAppend('export A=1')).toBe(`\n\n${block}`)
     expect(planAntigravityShellProfileAppend(`export A=1\n${block}`)).toBe('')
+    expect(planAntigravityShellProfileAppend(`export A=1\n${legacyShellProfileBlock()}`)).toBe('')
   })
 })
 
 // The writes take a POSIX home folder, as on a Mac; Windows temp folders are not one (same as macos-shell-profile.test.ts).
-describe.runIf(process.platform !== 'win32')('writeMacosAntigravityEnvironment', () => {
-  it('writes both settings files for the user alone and appends the block after what the user wrote', async () => {
+describe.runIf(process.platform !== 'win32')('ensureMacosAntigravityShellProfile', () => {
+  it('appends the block after what the user wrote, and writes nothing else', async () => {
     const home = homeDirectory()
     const own = 'export AGY_LLM_GATEWAY_HEADERS="X-Team: a"\n'
     fs.writeFileSync(path.join(home, '.zprofile'), own)
 
-    await expect(write(home, '/bin/zsh')).resolves.toEqual({ outcome: 'written', profile: 'added' })
+    await expect(ensure(home, '/bin/zsh')).resolves.toBe('added')
 
-    for (const name of ['gateway.sh', 'gateway.fish'] as const) {
-      expect(fs.statSync(settingsPath(home, name)).mode & 0o777).toBe(0o600)
-    }
-    expect(fs.readFileSync(settingsPath(home, 'gateway.sh'), 'utf8')).toBe(buildAntigravityPosixSettingsFile(environment))
-    expect(fs.readFileSync(settingsPath(home, 'gateway.fish'), 'utf8')).toBe(buildAntigravityFishSettingsFile(environment))
-    const profile = fs.readFileSync(path.join(home, '.zprofile'), 'utf8')
-    expect(profile).toBe(`${own}\n${buildAntigravityShellProfileBlock()}`)
-    expect(profile).not.toContain(key)
+    expect(fs.readFileSync(path.join(home, '.zprofile'), 'utf8')).toBe(`${own}\n${buildAntigravityShellProfileBlock()}`)
+    expect(fs.readdirSync(home)).toEqual(['.zprofile'])
   })
 
-  it('answers unchanged when nothing differs, and rewrites only the settings when the menu changes', async () => {
+  it('answers present when the block is there, its own or an older version\'s, and leaves the file alone', async () => {
     const home = homeDirectory()
-    await write(home, '/bin/zsh')
-    const before = fs.statSync(settingsPath(home, 'gateway.sh')).mtimeMs
-
-    await expect(write(home, '/bin/zsh')).resolves.toEqual({ outcome: 'unchanged', profile: 'present' })
-    expect(fs.statSync(settingsPath(home, 'gateway.sh')).mtimeMs).toBe(before)
-
-    const changed = { ...environment, AGY_LLM_GATEWAY_MODELS: 'gemini-3.8-flash,gemini-4-hydrogen' }
-    await expect(write(home, '/bin/zsh', changed)).resolves.toEqual({ outcome: 'written', profile: 'present' })
-    expect(parseAntigravityPosixSettingsFile(fs.readFileSync(settingsPath(home, 'gateway.sh'), 'utf8'))).toEqual(changed)
+    await ensure(home, '/bin/zsh')
+    await expect(ensure(home, '/bin/zsh')).resolves.toBe('present')
     expect(count(fs.readFileSync(path.join(home, '.zprofile'), 'utf8'), antigravityShellProfileMarker)).toBe(1)
+
+    const upgraded = homeDirectory()
+    const before = `export A=1\n\n${legacyShellProfileBlock()}`
+    fs.writeFileSync(path.join(upgraded, '.zprofile'), before)
+    await expect(ensure(upgraded, '/bin/zsh')).resolves.toBe('present')
+    expect(fs.readFileSync(path.join(upgraded, '.zprofile'), 'utf8')).toBe(before)
   })
 
-  it('puts the block back when the user removed it but the settings did not change', async () => {
+  it('puts the block back when the user removed it', async () => {
     const home = homeDirectory()
-    await write(home, '/bin/zsh')
+    await ensure(home, '/bin/zsh')
     fs.writeFileSync(path.join(home, '.zprofile'), 'export A=1\n')
 
-    await expect(write(home, '/bin/zsh')).resolves.toEqual({ outcome: 'written', profile: 'added' })
+    await expect(ensure(home, '/bin/zsh')).resolves.toBe('added')
     expect(fs.readFileSync(path.join(home, '.zprofile'), 'utf8')).toBe(`export A=1\n\n${buildAntigravityShellProfileBlock()}`)
   })
 
@@ -211,7 +209,7 @@ describe.runIf(process.platform !== 'win32')('writeMacosAntigravityEnvironment',
     fs.writeFileSync(path.join(home, '.bash_profile'), 'export A=1\n')
     fs.writeFileSync(path.join(home, '.profile'), 'export B=1\n')
 
-    await write(home, '/bin/bash')
+    await ensure(home, '/bin/bash')
 
     expect(fs.readFileSync(path.join(home, '.bash_profile'), 'utf8')).toContain(antigravityShellProfileMarker)
     expect(fs.readFileSync(path.join(home, '.profile'), 'utf8')).toBe('export B=1\n')
@@ -220,13 +218,13 @@ describe.runIf(process.platform !== 'win32')('writeMacosAntigravityEnvironment',
 
   it('gives fish a conf.d file of its own, and a zsh account that also has fish one as well', async () => {
     const fishHome = homeDirectory()
-    await expect(write(fishHome, '/opt/homebrew/bin/fish')).resolves.toEqual({ outcome: 'written', profile: 'added' })
+    await expect(ensure(fishHome, '/opt/homebrew/bin/fish')).resolves.toBe('added')
     expect(fs.readFileSync(fishProfilePath(fishHome), 'utf8')).toBe(buildAntigravityFishProfile())
     expect(fs.existsSync(path.join(fishHome, '.zprofile'))).toBe(false)
 
     const bothHome = homeDirectory()
     fs.mkdirSync(path.join(bothHome, '.config', 'fish'), { recursive: true })
-    await write(bothHome, '/bin/zsh')
+    await ensure(bothHome, '/bin/zsh')
     expect(fs.readFileSync(path.join(bothHome, '.zprofile'), 'utf8')).toContain(antigravityShellProfileMarker)
     expect(fs.readFileSync(fishProfilePath(bothHome), 'utf8')).toBe(buildAntigravityFishProfile())
 
@@ -240,30 +238,18 @@ describe.runIf(process.platform !== 'win32')('writeMacosAntigravityEnvironment',
     fs.writeFileSync(fishProfilePath(home), 'set -gx A 1\n')
     const skipped: string[] = []
 
-    await expect(write(home, '/bin/zsh', environment, (displayPath) => skipped.push(displayPath)))
-      .resolves.toEqual({ outcome: 'written', profile: 'added' })
+    await expect(ensure(home, '/bin/zsh', (displayPath) => skipped.push(displayPath))).resolves.toBe('added')
     expect(skipped).toEqual(['fish/conf.d/xingmang-ai-manager-antigravity.fish'])
     expect(fs.readFileSync(fishProfilePath(home), 'utf8')).toBe('set -gx A 1\n')
   })
 
-  it('writes the settings but leaves the startup files alone for a shell it does not handle', async () => {
+  it('leaves the startup files alone for a shell it does not handle', async () => {
     const home = homeDirectory()
-    await expect(write(home, '/bin/tcsh')).resolves.toEqual({ outcome: 'written', profile: 'unsupported-shell' })
-    expect(fs.existsSync(settingsPath(home, 'gateway.sh'))).toBe(true)
-    expect(fs.readdirSync(home)).toEqual(['Library'])
+    await expect(ensure(home, '/bin/tcsh')).resolves.toBe('unsupported-shell')
+    expect(fs.readdirSync(home)).toEqual([])
   })
 
-  it.runIf(process.platform !== 'win32')('refuses a startup file that is a link instead of following it', async () => {
-    const home = homeDirectory()
-    const dotfiles = path.join(home, 'dotfiles-zprofile')
-    fs.writeFileSync(dotfiles, 'export A=1\n')
-    fs.symlinkSync(dotfiles, path.join(home, '.zprofile'))
-
-    await expect(write(home, '/bin/zsh')).rejects.toThrow()
-    expect(fs.readFileSync(dotfiles, 'utf8')).toBe('export A=1\n')
-  })
-
-  it.runIf(process.platform !== 'win32')('writes the settings and reports a linked startup file it may do without, leaving the link and its target alone', async () => {
+  it('reports a startup file that is a link instead of following it, leaving the link and its target alone', async () => {
     const home = homeDirectory()
     const dotfiles = path.join(home, 'dotfiles-zprofile')
     fs.writeFileSync(dotfiles, 'export A=1\n')
@@ -271,63 +257,86 @@ describe.runIf(process.platform !== 'win32')('writeMacosAntigravityEnvironment',
     fs.mkdirSync(path.join(home, '.config', 'fish'), { recursive: true })
     const skipped: string[] = []
 
-    await expect(writeMacosAntigravityEnvironment(environment, {
-      platform: 'darwin', homeDirectory: home, loginShell: '/bin/zsh', env: {}, startupFileOptional: true,
-      skipped: (displayPath, error) => skipped.push(`${displayPath}: ${error instanceof Error ? error.message : String(error)}`),
-    })).resolves.toEqual({ outcome: 'written', profile: 'skipped' })
+    await expect(ensure(home, '/bin/zsh', (displayPath, error) => skipped.push(`${displayPath}: ${error instanceof Error ? error.message : String(error)}`)))
+      .resolves.toBe('skipped')
 
     expect(skipped).toEqual([expect.stringMatching(/^~\/\.zprofile: 终端启动设置（~\/\.zprofile）/)])
-    expect(parseAntigravityPosixSettingsFile(fs.readFileSync(settingsPath(home, 'gateway.sh'), 'utf8'))).toEqual(environment)
     expect(fs.lstatSync(path.join(home, '.zprofile')).isSymbolicLink()).toBe(true)
     expect(fs.readFileSync(dotfiles, 'utf8')).toBe('export A=1\n')
-    // The fish courtesy file waits too: the next command-line open asks for both again.
+    // The fish courtesy file waits too: the next install or command-line open asks for both again.
     expect(fs.existsSync(fishProfilePath(home))).toBe(false)
   })
 
-  it.runIf(process.platform !== 'win32')('leaves a hard-linked startup file alone the same way when it may do without it', async () => {
+  it('leaves a hard-linked startup file alone the same way', async () => {
     const home = homeDirectory()
     const other = path.join(home, 'shared-zprofile')
     fs.writeFileSync(other, 'export A=1\n')
     fs.linkSync(other, path.join(home, '.zprofile'))
 
-    await expect(write(home, '/bin/zsh')).rejects.toThrow('终端启动设置（~/.zprofile）')
-    await expect(writeMacosAntigravityEnvironment(environment, {
-      platform: 'darwin', homeDirectory: home, loginShell: '/bin/zsh', env: {}, startupFileOptional: true,
-    })).resolves.toEqual({ outcome: 'unchanged', profile: 'skipped' })
+    await expect(ensure(home, '/bin/zsh')).resolves.toBe('skipped')
     expect(fs.readFileSync(other, 'utf8')).toBe('export A=1\n')
   })
-
-  it('writes nothing at all for an incomplete environment', async () => {
-    const home = homeDirectory()
-    await expect(write(home, '/bin/zsh', { ...environment, AGY_LLM_GATEWAY_API_KEY: '' }))
-      .rejects.toThrow('Antigravity 的连接设置不完整，未作任何修改')
-    expect(fs.readdirSync(home)).toEqual([])
-  })
-
 })
 
 describe('the macOS-only guard', () => {
   it('runs only on macOS', async () => {
-    await expect(writeMacosAntigravityEnvironment(environment, { platform: 'win32', homeDirectory: homeDirectory() }))
+    await expect(ensureMacosAntigravityShellProfile({ platform: 'win32', homeDirectory: homeDirectory() }))
       .rejects.toThrow('只有 macOS 上')
     await expect(readMacosAntigravityEnvironment({ platform: 'linux', homeDirectory: homeDirectory() }))
       .rejects.toThrow('只有 macOS 上')
+    await expect(clearMacosAntigravityEnvironment({ platform: 'win32', homeDirectory: homeDirectory() }))
+      .rejects.toThrow('只有 macOS 上')
+  })
+})
+
+describe.runIf(process.platform !== 'win32')('clearMacosAntigravityEnvironment', () => {
+  it('removes both settings files an older version wrote and leaves the startup file exactly as it was', async () => {
+    const home = homeDirectory()
+    const profile = `export EDITOR=vim\n\n${legacyShellProfileBlock()}`
+    fs.writeFileSync(path.join(home, '.zprofile'), profile)
+    writeLegacy(home)
+    await expect(clearMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })).resolves.toBe('removed')
+    expect(fs.existsSync(settingsPath(home, 'gateway.sh'))).toBe(false)
+    expect(fs.existsSync(settingsPath(home, 'gateway.fish'))).toBe(false)
+    expect(fs.readFileSync(path.join(home, '.zprofile'), 'utf8')).toBe(profile)
+    await expect(readMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })).resolves.toEqual({})
+  })
+
+  it('answers unchanged when there is nothing to remove, before and after', async () => {
+    const home = homeDirectory()
+    await expect(clearMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })).resolves.toBe('unchanged')
+    expect(fs.readdirSync(home)).toEqual([])
+    writeLegacy(home)
+    await clearMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })
+    await expect(clearMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })).resolves.toBe('unchanged')
+  })
+
+  it('refuses a settings file that is a link instead of removing what it points at', async () => {
+    const home = homeDirectory()
+    writeLegacy(home)
+    const elsewhere = path.join(home, 'elsewhere.sh')
+    fs.writeFileSync(elsewhere, 'keep me\n')
+    fs.rmSync(settingsPath(home, 'gateway.sh'))
+    fs.symlinkSync(elsewhere, settingsPath(home, 'gateway.sh'))
+    await expect(clearMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })).rejects.toThrow('Antigravity 的设置')
+    expect(fs.readFileSync(elsewhere, 'utf8')).toBe('keep me\n')
   })
 })
 
 describe.runIf(process.platform !== 'win32')('readMacosAntigravityEnvironment', () => {
-  it('reads nothing before the first write and the four values after it', async () => {
+  it('reads nothing when an older version wrote nothing, and the four values it wrote', async () => {
     const home = homeDirectory()
     await expect(readMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })).resolves.toEqual({})
-    await write(home, '/bin/zsh')
+    writeLegacy(home)
     await expect(readMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })).resolves.toEqual(environment)
   })
 })
 
-// The promise itself: a new Terminal window, which starts a login shell, sees
-// the four values. Each shell runs wherever it is installed (CI's macOS runner
-// has zsh and bash).
-describe.runIf(process.platform !== 'win32')('a new login shell after the write', () => {
+// The promise itself: a new Terminal window, which starts a login shell, finds
+// agy, and once the old settings files are gone, exports none of the four
+// (they would win over Antigravity's own config file). Each shell runs
+// wherever it is installed (CI's macOS runner has zsh and bash).
+describe.runIf(process.platform !== 'win32')('a new login shell', () => {
   const zsh = findShell('zsh')
   const bash = findShell('bash')
   const fish = findShell('fish')
@@ -352,37 +361,36 @@ describe.runIf(process.platform !== 'win32')('a new login shell after the write'
     return { count: entries.filter((entry) => entry === folder).length, last: entries.at(-1) === folder }
   }
 
-  it.runIf(zsh !== null)('zsh sees the four values', async () => {
+  it.runIf(zsh !== null)('zsh finds agy\'s folder last on PATH, listed once even in a nested login shell, and no gateway values', async () => {
     const home = homeDirectory()
-    await write(home, '/bin/zsh')
-    const { stdout, stderr } = runLoginShell(zsh ?? '', home, printAll)
-    expect(stdout, stderr).toBe(expected)
-  })
-
-  it.runIf(zsh !== null)('zsh finds agy\'s folder last on PATH, listed once even in a nested login shell', async () => {
-    const home = homeDirectory()
-    await write(home, '/bin/zsh')
-    const once = runLoginShell(zsh ?? '', home, 'printenv PATH')
-    expect(agyFolderEntries(once.stdout, home), once.stderr).toEqual({ count: 1, last: true })
+    await ensure(home, '/bin/zsh')
+    const once = runLoginShell(zsh ?? '', home, `printenv PATH; ${printAll}; echo ok`)
+    const [pathValue, marker] = once.stdout.split('\n')
+    expect(agyFolderEntries(pathValue, home), once.stderr).toEqual({ count: 1, last: true })
+    expect(marker).toBe('ok')
     const nested = runLoginShell(zsh ?? '', home, `${zsh} -l -c 'printenv PATH'`)
     expect(agyFolderEntries(nested.stdout, home), nested.stderr).toEqual({ count: 1, last: true })
   })
 
-  it.runIf(bash !== null)('bash sees the four values, and nothing breaks once the settings file is gone', async () => {
+  it.runIf(bash !== null)('bash with an older version\'s block exports the old values until the files are cleared, then none, and still finds agy', async () => {
     const home = homeDirectory()
-    await write(home, '/bin/bash')
-    const found = runLoginShell(bash ?? '', home, printAll)
-    expect(found.stdout, found.stderr).toBe(expected)
+    fs.writeFileSync(path.join(home, '.bash_profile'), legacyShellProfileBlock())
+    writeLegacy(home)
+    const before = runLoginShell(bash ?? '', home, printAll)
+    expect(before.stdout, before.stderr).toBe(expected)
 
-    fs.rmSync(settingsPath(home, 'gateway.sh'))
-    const gone = runLoginShell(bash ?? '', home, 'printenv AGY_LLM_GATEWAY_URL; echo ok')
-    expect(gone.stdout, gone.stderr).toBe('ok\n')
-    expect(gone.stderr).toBe('')
+    await clearMacosAntigravityEnvironment({ platform: 'darwin', homeDirectory: home })
+    await expect(ensure(home, '/bin/bash')).resolves.toBe('present')
+    const after = runLoginShell(bash ?? '', home, `${printAll}; echo ok; printenv PATH`)
+    expect(after.stderr).toBe('')
+    const [marker, pathValue] = after.stdout.split('\n')
+    expect(marker).toBe('ok')
+    expect(agyFolderEntries(pathValue, home)).toEqual({ count: 1, last: true })
   })
 
   it.runIf(bash !== null)('bash puts agy\'s folder last on PATH, and never lists it twice', async () => {
     const home = homeDirectory()
-    await write(home, '/bin/bash')
+    await ensure(home, '/bin/bash')
     const added = runLoginShell(bash ?? '', home, 'printenv PATH')
     expect(agyFolderEntries(added.stdout, home), added.stderr).toEqual({ count: 1, last: true })
     const nested = runLoginShell(bash ?? '', home, `${bash} -l -c 'printenv PATH'`)
@@ -398,18 +406,18 @@ describe.runIf(process.platform !== 'win32')('a new login shell after the write'
     expect(agyFolderEntries(already.stdout.toString(), home).count, already.stderr.toString()).toBe(1)
   })
 
-  it.runIf(fish !== null)('fish sees the four values and agy\'s folder last on PATH', async () => {
+  it.runIf(fish !== null)('fish finds agy\'s folder last on PATH and no gateway values', async () => {
     const home = homeDirectory()
-    await write(home, '/opt/homebrew/bin/fish')
-    const { stdout, stderr } = runLoginShell(fish ?? '', home, printAll)
-    expect(stdout, stderr).toBe(expected)
+    await ensure(home, '/opt/homebrew/bin/fish')
     const found = runLoginShell(fish ?? '', home, 'string join : $PATH')
     expect(agyFolderEntries(found.stdout, home), found.stderr).toEqual({ count: 1, last: true })
+    const values = runLoginShell(fish ?? '', home, `${printAll}; echo ok`)
+    expect(values.stdout, values.stderr).toBe('ok\n')
   })
 })
 
 describe('antigravity-macos-environment with random inputs', () => {
-  const value = fc.string({ minLength: 1, maxLength: 30 }).filter((text) => !/[\0\r\n]/.test(text))
+  const value = fc.string({ minLength: 1, maxLength: 30 }).filter((text) => !/[\0\r\n']/.test(text))
   const randomEnvironment = fc.record({
     AGY_LLM_GATEWAY_URL: value,
     AGY_LLM_GATEWAY_API_KEY: value,
@@ -417,38 +425,12 @@ describe('antigravity-macos-environment with random inputs', () => {
     AGY_LLM_GATEWAY_MODELS: value,
   })
 
-  it('keeps every value on its own line, whatever it holds', () => {
-    fc.assert(fc.property(randomEnvironment, (random) => {
-      for (const file of [buildAntigravityPosixSettingsFile(random), buildAntigravityFishSettingsFile(random)]) {
-        const lines = file.split('\n')
-        expect(lines).toHaveLength(antigravityGatewayVariableNames.length + 2)
-        antigravityGatewayVariableNames.forEach((name, index) => {
-          expect(lines[index + 1]).toMatch(new RegExp(`^(export ${name}=|set -gx ${name} )'`))
-        })
-      }
-    }))
-  })
-
-  it.runIf(fs.existsSync('/bin/sh'))('hands sh back exactly the values it was given, whatever they hold', () => {
-    fc.assert(fc.property(randomEnvironment, (random) => {
-      const file = path.join(homeDirectory(), 'gateway.sh')
-      fs.writeFileSync(file, buildAntigravityPosixSettingsFile(random))
-      const script = `. "$1"; ${antigravityGatewayVariableNames.map((name) => `printf '%s\\0' "$${name}"`).join('; ')}`
-      const result = spawnSync('/bin/sh', ['-c', script, 'sh', file], { env: { PATH: '/usr/bin:/bin' }, timeout: 10_000 })
-      expect(result.stdout.toString().split('\0').slice(0, -1)).toEqual(antigravityGatewayVariableNames.map((name) => random[name]))
-    }), { numRuns: 40 })
-  })
-
-  it('reads back exactly what it wrote for any settings the gateway builder can give', () => {
-    const model = fc.oneof(fc.constantFrom('gemini-3.8-flash', 'gemini-4-argon'), fc.string({ maxLength: 20 }))
-    fc.assert(fc.property(fc.string({ maxLength: 40 }), fc.array(model, { maxLength: 6 }), (apiKey, models) => {
-      let built: AntigravityGatewayEnvironment
-      try {
-        built = buildAntigravityGatewayEnvironment({ baseUrl: 'https://xm.solov.cc', apiKey, models })
-      } catch {
-        return
-      }
-      expect(parseAntigravityPosixSettingsFile(buildAntigravityPosixSettingsFile(built))).toEqual(built)
+  it('reads back exactly the lines an older version wrote, whatever else the file holds, and never more than the four names', () => {
+    const junk = fc.array(fc.string({ maxLength: 40 }).filter((text) => !/[\r\n]/.test(text)), { maxLength: 4 })
+    fc.assert(fc.property(randomEnvironment, junk, (random, extra) => {
+      const parsed = parseAntigravityPosixSettingsFile([...extra, legacyPosixFile(random)].join('\n'))
+      expect(parsed).toEqual(random)
+      expect(Object.keys(parseAntigravityPosixSettingsFile(extra.join('\n'))).every((name) => antigravityGatewayVariableNames.some((known) => known === name))).toBe(true)
     }))
   })
 })

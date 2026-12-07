@@ -9,6 +9,11 @@ export const connectionRouteSettings = [
   { siteId: 'solov-api', id: 'relay-route-solov-api', label: '历史账号线路', description: '选择「自动」时优先使用线路1，线路1无法连接时改用线路2。重新打开星芒后生效，不会切换账号。' },
 ] as const;
 
+/** 两套包各认一种账号、互不提对方（yoyo 2026-12-04），线路也只列这一套认的那种账号的那一行。 */
+export function connectionRouteSettingsFor(siteId: 'solov' | 'solov-api') {
+  return connectionRouteSettings.filter((route) => route.siteId === siteId);
+}
+
 export interface ConnectionRoutePreferences {
   relayEndpointIds?: RelayRoutePreferences;
   activeRelayEndpointIds?: RelayRoutePreferences;

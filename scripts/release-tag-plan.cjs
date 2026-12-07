@@ -26,6 +26,10 @@
 // 其余情况一律停下：这个版本已经被撤回，线上清单已经比它高，或者它已经从别的提交发过
 // （GitHub 上有它的 Release，或者线上清单已经是它）。哪一样查不清，都当成「不能动」，
 // 不当成「没有」。
+//
+// 0.2.27 起每一版出两套包（yoyo 2026-12-03 选「两包」），历史站那套有自己的更新目录、清单和状态文件。
+// 这一版只要在任何一个站上被撤回过、清单已经更高或者已经是它，就照上面一样停下：两套包是同一个
+// tag、同一个提交出的，哪个站上过都算发过。
 const fs = require('node:fs')
 const path = require('node:path')
 const { UPDATE_MANIFEST_NAMES, compareReleaseVersions } = require('./update-release-utils.cjs')
@@ -44,30 +48,30 @@ function shortCommit(sha) {
   return sha.slice(0, 7)
 }
 
-function manifestVersion(text, name) {
+function manifestVersion(text, name, where = '') {
   const versions = String(text).split(/\r?\n/)
     .map((line) => MANIFEST_VERSION_LINE.exec(line))
     .filter(Boolean)
     .map((match) => match[2])
   if (versions.length !== 1 || !VERSION_PATTERN.test(versions[0])) {
-    throw new ReleaseTagPlanError(`线上的 ${name} 读回来看不懂，确认不了这个版本有没有发过；tag 没动，过几分钟重新触发`)
+    throw new ReleaseTagPlanError(`${where}线上的 ${name} 读回来看不懂，确认不了这个版本有没有发过；tag 没动，过几分钟重新触发`)
   }
   return versions[0]
 }
 
-/** statusText 为 null 表示线上没有状态文件（404），也就没有撤回名单。 */
-function isWithdrawn(version, statusText) {
+/** statusText 为 null 表示线上没有状态文件（404），也就没有撤回名单。where 是「历史站」这样的前缀，星芒站为空。 */
+function isWithdrawn(version, statusText, where = '') {
   if (statusText === null || statusText === undefined) return false
   let status
   try {
     status = parseCurrentStatus(statusText)
   } catch {
-    throw new ReleaseTagPlanError('线上的 service-status.json 读回来看不懂，确认不了这个版本有没有被撤回；tag 没动，过几分钟重新触发')
+    throw new ReleaseTagPlanError(`${where}线上的 service-status.json 读回来看不懂，确认不了这个版本有没有被撤回；tag 没动，过几分钟重新触发`)
   }
   const badVersions = status.badVersions
   if (badVersions === undefined) return false
   if (!Array.isArray(badVersions)) {
-    throw new ReleaseTagPlanError('线上 service-status.json 的撤回名单格式不对，确认不了这个版本有没有被撤回；tag 没动')
+    throw new ReleaseTagPlanError(`${where}线上 service-status.json 的撤回名单格式不对，确认不了这个版本有没有被撤回；tag 没动`)
   }
   return badVersions.some((entry) => typeof entry === 'string' && entry.trim().replace(/^v/i, '') === version)
 }
@@ -77,11 +81,13 @@ function isWithdrawn(version, statusText) {
  * releaseExists：GitHub 上有没有这个 tag 的 Release（草稿也算）。
  * liveManifests：{ 清单名: 线上那一份的文本 }，线上没有（404）的不放进来。
  * statusText：线上的 service-status.json，没有（404）时传 null。
+ * apiLiveManifests / apiStatusText：历史站目录里的同样两样。apiLiveManifests 不传（null）表示这次不出历史站
+ * 那套、不看它；传了空对象是看过、一份都没有。
  *
  * 返回 { action: 'create' } / { action: 'keep' } / { action: 'move', from }；不能动时抛
  * ReleaseTagPlanError。
  */
-function planReleaseTag({ version, shippedSha, tagTarget = '', releaseExists = false, liveManifests = {}, statusText = null }) {
+function planReleaseTag({ version, shippedSha, tagTarget = '', releaseExists = false, liveManifests = {}, statusText = null, apiLiveManifests = null, apiStatusText = null }) {
   if (typeof version !== 'string' || !VERSION_PATTERN.test(version)) {
     throw new ReleaseTagPlanError(`${version} 不是有效的版本号；tag 没动`)
   }
@@ -92,20 +98,26 @@ function planReleaseTag({ version, shippedSha, tagTarget = '', releaseExists = f
     throw new ReleaseTagPlanError(`读不出 v${version} 指向哪个提交（${tagTarget}）；tag 没动`)
   }
   const tag = `v${version}`
+  const sites = [{ where: '', liveManifests, statusText }]
+  if (apiLiveManifests !== null) sites.push({ where: '历史站', liveManifests: apiLiveManifests, statusText: apiStatusText })
   // #548：撤回的版本不论从哪个提交都不能再发。上传前那道关也会拦，这里早一个多小时拦下。
-  if (isWithdrawn(version, statusText)) {
-    throw new ReleaseTagPlanError(`${version} 已经被撤回，不能再发；修好的版本请提升版本号再发；tag 没动`)
+  for (const site of sites) {
+    if (isWithdrawn(version, site.statusText, site.where)) {
+      throw new ReleaseTagPlanError(`${version} 已经${site.where ? `在${site.where}` : ''}被撤回，不能再发；修好的版本请提升版本号再发；tag 没动`)
+    }
   }
   const shipped = []
-  for (const name of UPDATE_MANIFEST_NAMES) {
-    const text = liveManifests[name]
-    if (text === undefined || text === null) continue
-    const live = manifestVersion(text, name)
-    const comparison = compareReleaseVersions(live, version)
-    if (comparison > 0) {
-      throw new ReleaseTagPlanError(`线上的 ${name} 已经是更高的 ${live}，不能再发 ${version}；tag 没动`)
+  for (const site of sites) {
+    for (const name of UPDATE_MANIFEST_NAMES) {
+      const text = site.liveManifests[name]
+      if (text === undefined || text === null) continue
+      const live = manifestVersion(text, name, site.where)
+      const comparison = compareReleaseVersions(live, version)
+      if (comparison > 0) {
+        throw new ReleaseTagPlanError(`${site.where}线上的 ${name} 已经是更高的 ${live}，不能再发 ${version}；tag 没动`)
+      }
+      if (comparison === 0) shipped.push(`${site.where}线上的 ${name}`)
     }
-    if (comparison === 0) shipped.push(name)
   }
   // 同一个提交上重跑、补发另一个平台：线上已经是这一版、也有 Release，照样放行。
   if (tagTarget === shippedSha) return { action: 'keep' }
@@ -117,8 +129,8 @@ function planReleaseTag({ version, shippedSha, tagTarget = '', releaseExists = f
     // 没有 tag 却已经上过更新源：只有本工作流之前的老版本、或者有人手动删了 tag 才会
     // 这样。说不清当初是从哪个提交发的，把 tag 建在这次的提交上可能就建错了。
     throw new ReleaseTagPlanError(tagTarget
-      ? `${tag} 已经从 ${shortCommit(tagTarget)} 上过更新源（线上的 ${shipped[0]} 就是 ${version}），同一个版本号不能从别的提交再发，请先提升版本号；tag 没动`
-      : `线上的 ${shipped[0]} 已经是 ${version}，仓库里却没有 ${tag}，确认不了它是从哪个提交发的；tag 没动。要在原来的提交上补发，先把 ${tag} 建在那个提交上再触发，否则请先提升版本号`)
+      ? `${tag} 已经从 ${shortCommit(tagTarget)} 上过更新源（${shipped[0]} 就是 ${version}），同一个版本号不能从别的提交再发，请先提升版本号；tag 没动`
+      : `${shipped[0]} 已经是 ${version}，仓库里却没有 ${tag}，确认不了它是从哪个提交发的；tag 没动。要在原来的提交上补发，先把 ${tag} 建在那个提交上再触发，否则请先提升版本号`)
   }
   return tagTarget ? { action: 'move', from: tagTarget } : { action: 'create' }
 }
@@ -142,24 +154,33 @@ function readIfPresent(file) {
   }
 }
 
+function readLiveManifests(directory) {
+  const liveManifests = {}
+  for (const name of UPDATE_MANIFEST_NAMES) {
+    const text = readIfPresent(path.join(directory, name))
+    if (text !== null) liveManifests[name] = text
+  }
+  return liveManifests
+}
+
 function main(argv) {
   const options = parseArguments(argv)
   if (!options.version || !options.shipped || !options['live-dir'] || options['tag-target'] === undefined
     || !['true', 'false'].includes(options['release-exists'])) {
-    throw new ReleaseTagPlanError('用法：release-tag-plan.cjs --version <x.y.z> --shipped <commit> --tag-target <commit 或空串> --release-exists <true|false> --live-dir <目录> [--status <文件>]')
+    throw new ReleaseTagPlanError('用法：release-tag-plan.cjs --version <x.y.z> --shipped <commit> --tag-target <commit 或空串> --release-exists <true|false> --live-dir <目录> [--status <文件>] [--api-live-dir <目录> [--api-status <文件>]]')
   }
-  const liveManifests = {}
-  for (const name of UPDATE_MANIFEST_NAMES) {
-    const text = readIfPresent(path.join(options['live-dir'], name))
-    if (text !== null) liveManifests[name] = text
+  if (options['api-status'] !== undefined && options['api-live-dir'] === undefined) {
+    throw new ReleaseTagPlanError('--api-status 要和 --api-live-dir 一起给')
   }
   const plan = planReleaseTag({
     version: options.version,
     shippedSha: options.shipped,
     tagTarget: options['tag-target'],
     releaseExists: options['release-exists'] === 'true',
-    liveManifests,
+    liveManifests: readLiveManifests(options['live-dir']),
     statusText: options.status ? fs.readFileSync(options.status, 'utf8') : null,
+    apiLiveManifests: options['api-live-dir'] === undefined ? null : readLiveManifests(options['api-live-dir']),
+    apiStatusText: options['api-status'] ? fs.readFileSync(options['api-status'], 'utf8') : null,
   })
   // 原样追加进 $GITHUB_OUTPUT：只有这两行，取值都已经在上面对过格式。
   const lines = [`action=${plan.action}`]

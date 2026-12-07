@@ -217,7 +217,7 @@ test('writes every entry with its version, license, source and full license text
 test('registers by hand what no build step can see, each with text read from the repository', () => {
   const extras = buildBundledExtras(projectRoot)
   const byName = Object.fromEntries(extras.map((extra) => [extra.name.split(' ')[0], extra]))
-  assert.deepEqual(Object.keys(byName).sort(), ['@lobehub/icons', 'Antigravity', 'Chromium', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'onnxruntime-common', 'onnxruntime-web'])
+  assert.deepEqual(Object.keys(byName).sort(), ['@lobehub/icons', 'Antigravity', 'Chromium', 'DeepSeek', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'onnxruntime-common', 'onnxruntime-web'])
   assert.equal(byName.Electron.version, require('../node_modules/electron/package.json').version)
   assert.match(byName.Electron.texts[0].text, /Electron contributors/)
   assert.match(byName['@lobehub/icons'].texts[0].text, /LobeHub/)
@@ -228,6 +228,8 @@ test('registers by hand what no build step can see, each with text read from the
   assert.equal(byName.Antigravity.license, 'GPL-3.0')
   assert.match(byName.Antigravity.texts[0].text, /GNU GENERAL PUBLIC LICENSE\s+Version 3/)
   assert.ok(byName.Chromium.notes.some((note) => note.includes('LICENSES.chromium.html')))
+  // DeepSeek 那份的提示词出自 OpenAI Codex，许可全文跟着 OpenAI 那一条，不另抄一份。
+  assert.ok(byName.DeepSeek.notes.some((note) => note.includes('"OpenAI Codex model catalog"')))
   // The image upscaling runtime is staged outside the root node_modules, so no
   // dependency walk sees it; its name and version must match the packaged
   // package.json for assertPackagedThirdPartyNotices to find it.

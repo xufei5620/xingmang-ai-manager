@@ -18,8 +18,12 @@
 .video-studio-music-name svg { flex: none; color: var(--text-3); }
 .video-studio-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 16px; }
 .video-studio-hint { color: var(--text-3); font-size: 12px; line-height: 1.5; }
-.video-studio-shots { display: grid; gap: 10px; margin: 0 0 12px; padding: 0; list-style: none; }
+.video-studio-shots { display: grid; gap: 10px; margin: 0 0 12px; padding: 0; list-style: none; container-type: inline-size; }
 .video-studio-shot { display: grid; grid-template-columns: 128px minmax(0, 1fr) auto; gap: 14px; padding: 12px; border-radius: 10px; corner-shape: squircle; background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); }
+@container (max-width: 640px) {
+  .video-studio-shot { grid-template-columns: minmax(0, 1fr); }
+  .video-studio-shot-side { flex-direction: row; align-items: center; justify-content: space-between; }
+}
 .video-studio-shot[data-status='failed'] { box-shadow: inset 0 0 0 1px var(--bad-soft); }
 .video-studio-shot-body { display: grid; align-content: start; gap: 8px; min-width: 0; }
 .video-studio-shot-body textarea { resize: vertical; }
@@ -53,10 +57,11 @@
 .video-studio-thumb.is-empty > b { position: static; background: transparent; color: var(--text-3); font-size: 18px; }
 .video-studio-thumb:hover:not(.is-empty) > svg { opacity: 1; }
 .video-studio-progress { margin-top: 14px; }
-.video-studio-result { display: flex; align-items: center; gap: 14px; margin-top: 16px; padding-top: 16px; box-shadow: inset 0 1px 0 var(--line); }
+.video-studio-result { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin-top: 16px; padding-top: 16px; box-shadow: inset 0 1px 0 var(--line); }
 .video-studio-result .video-studio-thumb { width: 160px; height: 100px; }
-.video-studio-result-copy { display: grid; gap: 4px; min-width: 0; }
+.video-studio-result-copy { display: grid; gap: 4px; min-width: 0; flex: 1 1 200px; }
 .video-studio-result-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
 .video-studio-result-copy small { color: var(--text-3); font-size: 12px; }
 .video-studio-result-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.video-studio-preview-player { display: block; width: 100%; max-height: calc(100vh - 240px); border-radius: 8px; background: #000; object-fit: contain; }
 .video-studio button.video-studio-thumb:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }

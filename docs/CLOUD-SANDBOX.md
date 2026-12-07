@@ -44,7 +44,7 @@ npm run selfcheck                                # 提 PR 前的四道自查，�
 - `/opt/pw-browsers/chromium` 是容器自己放的链接，指向当前那个带版本号的目录（11-11 验）。**不要把带版本号的路径写进脚本或存好的指令里**，镜像一换就过期。
 - 不要跑 `npx playwright install`（容器设了 `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`），也不要自己在 `/opt/pw-browsers` 下造软链去凑版本号。
 - 不要为了让它过而改测试。门槛和别处一样：0 失败。
-- **11-24 的容器带的是 Chrome for Testing 158.0.8127.36，有三条浏览器用例在 main（`69455f4`）上同样红**，不是改动弄的：`e2e/maintenance-layout.test.mjs` 的 `Maintenance actions use the content column and wrap at narrow widths` 和 `src/renderer-v2/testing/app-check.mjs` 的 `full App preserves the fixed desktop columns…`（都是取到的对齐值是 `flow-start`、断言要 `flex-start`），以及 app-check 的 `a video opened from the library is laid out at its own shape…`（放视频时页面崩了，`Target crashed`）。拿 main 的 worktree 单跑同样三条红就是这个环境问题，PR 里注明、以 CI 上 Playwright 自己那份 Chromium 的结果为准；别的用例红照旧当回归查。
+- **11-24 的容器带的是 Chrome for Testing 158.0.8127.36，有三条浏览器用例在 main（`69455f4`）上同样红**，不是改动弄的：`e2e/maintenance-layout.test.mjs` 的 `Maintenance actions use the content column and wrap at narrow widths` 和 `src/renderer-v2/testing/app-check.mjs` 的 `full App preserves the fixed desktop columns…`（都是取到的对齐值是 `flow-start`、断言要 `flex-start`），以及 app-check 的 `a video opened from the library is laid out at its own shape…`（放视频时页面崩了，`Target crashed`）。拿 main 的 worktree 单跑同样三条红就是这个环境问题，PR 里注明、以 CI 上 Playwright 自己那份 Chromium 的结果为准；别的用例红照旧当回归查。12-03 的容器还是这一版，这三条照样红、红法一样；12-05 的容器换成 158.0.8127.88，main（`00112db`）上单跑这三条还是一样红。
 
 ## 3. 跑测试时别踩的
 
@@ -57,7 +57,9 @@ npm run selfcheck                                # 提 PR 前的四道自查，�
 - **别用 `pkill -f <脚本名>` 收拾卡住的命令。** 命令行里带这串字的 shell 自己也会被杀掉。用进程号杀。（沿用 10-03）
 - **停 `npm run selfcheck` 要停 `scripts/self-check.cjs` 那个进程，停外面那层没用**（11-21 踩过）。后台命令到时被收掉、或者杀掉 `npm run selfcheck` 那一层，里面的 `node scripts/self-check.cjs` 照样跑完四道，还往原来那个日志文件里写；这时再开一遍，两遍的输出搅在同一个文件里，汇总看不出是哪一遍的，三遍同时跑浏览器套件还冒出过跟改动无关的红（`ui/browser-check.mjs` 那条 busy Dialog 就这样红过一次，单跑是绿的）。重开之前先 `pgrep -fa scripts/self-check.cjs` 看有没有剩下的，按进程号杀掉它和它下面的 `vitest`、`node --test`。后台跑要给够时间：四道一遍在 4 核容器里一个多小时，后台命令的时限给满两小时，不然跑到第四道就被收掉。
 - **要截整个新界面（首页、工具卡、错误框）**（11-21 验）：`src/renderer-v2/testing/app.html` 渲染的是完整的 `App`（首页也在），`app-check.mjs` 用的就是它。在草稿目录写个 Playwright 脚本，照 `app-check.mjs` 的 `before` 用 `e2e/harness.mjs` 的 `createFixtureServer` 起服务、打开 `…/src/renderer-v2/testing/app.html?<夹具参数>`，参数的意思在 `app-fixture.tsx` 里找 `query.get` / `query.has`。比上一条临时造夹具省事，要的状态夹具里没有，就给 `app-fixture.tsx` 加一个参数，连同一条用例一起提交。暗色要在地址上加 `&theme=dark`：夹具的主题读的是这个参数，Playwright 的 `colorScheme: 'dark'` 不管用，截出来照样是亮的（11-26 踩过）。
+- **`npm test` 那三段是 `&&` 串起来的：`test:vitest` 红了，后面的 `test:scripts`、`test:browser` 根本没跑**（12-03 踩过）。`npm run selfcheck` 的汇总只打 vitest 那两行，看着像整道只红一条，其实后两段一条没跑。修好 vitest 那条以后，单独补跑 `npm run test:scripts` 和 `XINGMANG_E2E_CHROMIUM=/opt/pw-browsers/chromium npm run test:browser`（一共十分钟上下），两段结尾的汇总行都贴进 PR。
 - **`npm test` 和 `npm run test:v2` 可以在同一个目录里同时后台跑**，没冒过假红。（沿用 11-09）
+- **两个工作目录同时跑自查，别让两边同时跑到 `test:scripts`**（12-02 踩过）。`scripts/ci-install-chromium-deps.test.cjs` 的替身进程叫 `xmfakeaptget`，被测脚本和用例收尾都按这个名字全机找、全机杀，不分是哪一遍起的。两遍前后脚起跑，一边把另一边的替身杀了，另一边那条 `without the leftover cleanup the retry fails on the lock, as #695 did` 就红（期望退出码 1、实际 0），`npm test` 停在这里，后面的 `test:browser` 不跑。等另一边过了这一段，在红的那个目录单独重跑 `npm test`，是绿的。要并行跑，第二遍晚十分钟再起：`test:scripts` 排在 `test:vitest` 后面，那两条用例一共五秒上下。容器 4 核，同时跑两遍自查负载就满了，别开第三遍。
 - **容器里没有 zsh**（11-11 验），`electron/macos-platform.test.ts` 里真跑 zsh 的那批用例会自动跳过，不算失败。想让它们在容器里真跑，`apt-get install -y zsh`。（沿用 11-10）
 - **只在 Mac 上跑的用例（`it.runIf(process.platform === 'darwin')`）可以先在容器里粗跑一遍**（11-19 验）。写一个 setup 文件，里面只有 `Object.defineProperty(process, 'platform', { value: 'darwin' })`；再写一个 vitest 配置，`root` 指向仓库、`include` 列要跑的测试文件、`setupFiles` 指向它。两个文件都放仓库外面（草稿目录），配置里别 `import 'vitest/config'`（仓库外解析不到），直接 `export default ({ root, test: { … } })`，再 `npx vitest run --config <那个配置>`。`electron/macos-grok.test.ts`、`tool-installation.test.ts`、`macos-codex.test.ts` 这样跑 134 条全过。它只对注入了假 `codesign` 的用例有意义，真去调 `/usr/bin/codesign`、`open` 的过不了也不该当真；结论以 PR 上 Mac 作业为准，PR 里写明是这样跑的。
 - **首页卡片要配图时，现成的夹具截不到**（11-19 验）。`scripts/audit/v2-page-screenshot.mjs` 只收 `e2e/` 下的 `*-fixture.html`，而 `e2e/v2-business-fixture` 只渲染业务页，不渲染首页。临时在 `e2e/` 下放一对 `*-fixture.html` / `.tsx`：照 `src/renderer-v2/main.tsx` 引那几份样式（再加 `business.css`），用 `Shell` 包 `Home`，假数据照 `Home.test.tsx` 的 `render()` 写，`api` 用一个所有方法都回 `null` 的 `Proxy`。截完把这对文件删掉，别提交。
@@ -86,6 +88,15 @@ node node_modules/electron/install.js
 能出 `release/win-unpacked`，不用装 wine。打包器自己下 win32 压缩包时经代理断在一成多（同一个 `assert(!this.paused)`），
 照上面的办法把 `electron-v$V-win32-x64.zip` 用 curl 下进同一个缓存目录再打，打包器照样按 `checksums.json` 核对。
 Linux 目录包把 `--win` 换成 `--linux dir`、加 `XINGMANG_LINUX_PACKAGE=1`。Mac 包不在容器里打（项目规矩）。
+
+**抬只在打包时用的依赖（比如 overrides 里的 minimatch）时怎么比打包前后**（12-02 验）：
+- 改完 `package.json` 的 overrides 版本号，`npm install --package-lock-only` 可能留着某一份旧的嵌套副本不换（12-02 抬 minimatch 时 `node_modules/app-builder-lib/node_modules/minimatch` 一直是旧版，`npm update` 也不动，`audit:ci` 照样红）。从锁文件里删掉那一条再跑一次 `npm install --package-lock-only`，它就按新版本重新放；改完用 `npm ls <包> --package-lock-only` 看每份都对。
+- 先 `npm run compile` 一次，旧依赖、新依赖各 `npm ci` 一遍，用同一份编好的产物各打一次 Linux、Windows 目录包（`XINGMANG_OUTPUT_DIR` 分开放），逐文件比 SHA-256，`resources/app.asar` 用 `@electron/asar` 的 `extractAll` 解开再比。正常只差包里 `package.json` 的 overrides 那几行，以及 Windows 主程序里跟着变的 asar 校验值。
+- Mac 那半：打包时 `NODE_OPTIONS=--require <记录脚本>` 把 electron-builder 每次 `new Minimatch(规则, 选项)` 记下来，再加上 Mac 自己的 `extraResources` 过滤（`macos-system-proxy-${arch}` 展开成 arm64、x64），拿新旧两版在 `platform` 为 darwin、linux、win32 下对仓库里的全部路径各判一遍（目录另判 `partial`），结果一条不差才算。12-02 抬到 11.0.9 时 32 条规则、2 万多个路径、394 万次判断 0 差别。
+- 换的是大版本、接口变了的（12-02 tar 7→8）：同样用 `NODE_OPTIONS=--require <记录脚本>` 把 `require('tar')` 拿到的导出函数包一层，打 Linux、Windows 目录包时记下每次调用；12-02 两边都是 0 次（只在 app-builder-lib 加载时引进来，没调用）。`npx` 起的 npm 自己也会加载它随带的那份 tar（`/opt/node22/lib/node_modules/npm/...`），那几行跟打包无关。再拿新旧两版把打包器源码里实际写的调用原样跑一遍，确认用得到的那几处行为一样。
+- 只想换某个包底下的一个依赖时，overrides 写嵌套的 `"temp": { "rimraf": "2.2.8" }`，别写按版本的 `"rimraf@~2.6.2": "2.2.8"`（12-05 验）：按版本那种写法 `npm install --package-lock-only` 时先是原样留着旧版，删掉锁文件里 temp、rimraf 两条再跑，换是换了，`npm ls` 却报 `invalid`。嵌套写法删掉那两条再跑一次，`npm ls` 显示 `overridden` 才算对。
+- 换 `@electron/asar` 这种自己写归档的包（12-05 3.4.1→4.3.4）：4.x 把内容一样的文件只存一份（几条记录指向同一个 offset），所以解开后逐文件一样，归档本身却变小、文件头也不同，光比 SHA-256 会以为变了很多。这样比：解开逐文件比；文件头逐条比，把键排好序、去掉 `offset`，正常只差 `package.json`；再用 `ELECTRON_RUN_AS_NODE=1 node_modules/electron/dist/electron <脚本>` 经 Electron 自己的 asar 支持把新归档里每个文件读一遍，跟旧归档解出来的比；最后对新目录包跑 `node scripts/verify-packaged-hardening.cjs <目录>`。
+- asar 4 只有 ESM，`exports` 里没有 `main`：脚本里 `require('@electron/asar')` 在 Node 22 上照常能用，按绝对目录 `require('/…/node_modules/@electron/asar')` 会报找不到模块，草稿脚本在仓库外跑时用 `require('node:module').createRequire('<仓库>/x.js')('@electron/asar')`。
 
 ## 5. 容器能连哪些网站
 

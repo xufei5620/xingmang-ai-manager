@@ -14,7 +14,9 @@ import path from 'node:path'
 const MAX_LINE_BYTES = 256 * 1024
 const MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 const MAX_INPUT_IMAGES = 4
+// 上传的参考图单张最多 20MB。读进来准备缩小的原图放宽到 64MB：缩小和上传前的检查在 reference-images.mjs 里。
 const MAX_INPUT_IMAGE_BYTES = 20 * 1024 * 1024
+const MAX_SOURCE_IMAGE_BYTES = 64 * 1024 * 1024
 const REQUEST_TIMEOUT_MS = 300_000
 const DEFAULT_MODEL = 'gpt-image-2'
 const DEFAULT_QUALITY = 'high'
@@ -114,6 +116,10 @@ class ImageError extends Error {
   }
 }
 
+// 宿主取消了这次调用（客户点了停止，优化需求 B4）：正在等的请求立刻断开，不换 Key、不换型号，也不再回这次调用的
+// 结果。以前取消通知被直接丢掉，客户点了停止，请求照样跑完、照样扣费。
+class CancelledError extends Error {}
+
 function writeMessage(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`)
 }
@@ -150,6 +156,83 @@ function unexplainedFailureMessage(model, family, editing) {
   return `${model} 这次没能${action}，图片服务没说原因。${next}`
 }
 
+// 图片服务报错时给 AI 和客户的那句话（优化需求 D4）。以前把上游的话原样交出去，客户看到过整段写给 AI 的英文、
+// `No available compatible accounts` 这样的内部说法。型号用不了、内容审核不通过各有固定说法；中文原话保留（去掉
+// 末尾的请求编号）；没有中文的不交给 AI 转述，按是哪一类换成固定的一句。与生图技能脚本一致，测试钉住。
+const MODERATION_PATTERN = /moderation|content[_ ]policy|content[_ ]filter|safety system|safety_violations|sensitive_words|审核|违规|敏感词|安全策略/i
+const HAS_CHINESE_PATTERN = /[\u4e00-\u9fff]/
+const REQUEST_ID_SUFFIX_PATTERN = /\s*[（(]\s*request id[:：][^)）]*[)）]\s*$/i
+const ALREADY_ADVISES_PATTERN = /修改|调整|更换|换一/
+const PROMPT_TOO_LONG_PATTERN = /prompt.{0,40}too long|too long.{0,40}prompt|maximum.{0,20}(?:length|characters)/i
+const TIMEOUT_MESSAGE = '已等待 5 分钟仍未完成。本次可能已扣费，请先在管理工具的用量记录中确认，再决定是否重新生成。'
+
+function isModerationRefusal(code, message) {
+  return MODERATION_PATTERN.test(`${code} ${typeof message === 'string' ? message : ''}`)
+}
+
+function describeUpstreamFailure(status, code, message, model, family) {
+  const said = redactUpstream(message).replace(REQUEST_ID_SUFFIX_PATTERN, '').trim()
+  const chinese = HAS_CHINESE_PATTERN.test(said)
+  if (isModelUnavailable(status, code, message)) {
+    return family === 'openai' ? `${model} 目前无法使用，请稍后再试。` : `${model} 目前无法使用，可以换回默认的 GPT 图片模型再试一次。`
+  }
+  if (isModerationRefusal(code, message)) {
+    if (!chinese) return '内容审核未通过，可修改描述后重试。'
+    // 原话已经说了怎么办的，不再补一句。
+    return ALREADY_ADVISES_PATTERN.test(said) ? said : `${said.replace(/[。.！!\s]+$/, '')}。可修改描述后重试。`
+  }
+  if (chinese) return said
+  if (PROMPT_TOO_LONG_PATTERN.test(said)) return '描述过长，请缩短后重试。'
+  if (status === 429) return '请求过于频繁，请稍后再试。'
+  if (status === 401 || status === 403) return '当前账号的密钥未被接受，请打开管理工具重新登录当前账号后重试。'
+  // 4xx 是这次请求本身没被接受，原样再发一次结果一样。
+  if (status >= 400 && status < 500) return '图片服务未接受本次请求，图片未生成。请调整描述或参数后重试。'
+  return '本次未能生成图片，可以再试一次。'
+}
+
+// 换过别的型号也都用不了时，说清原来要用的是哪个、换过哪些，不只报最后试的那一个。与生图技能脚本一致，测试钉住。
+function allModelsUnavailableMessage(requested, tried) {
+  const others = tried.filter((model) => model !== requested)
+  return `${requested} 目前无法使用，改用 ${others.join('、')} 后仍未成功。请稍后再试。`
+}
+
+// Nano Banana 没出图时：它自己说了话就照转（那是模型回给用户的话，不是报错）；只给了一个结束原因的，
+// 审核类的说审核没过，别的不把 SAFETY、OTHER 这样的代号交给客户。与生图技能脚本一致，测试钉住。
+const GEMINI_BLOCKED_REASON_PATTERN = /SAFETY|PROHIBITED|BLOCKLIST|RECITATION|SPII/i
+
+function geminiNoImageMessage(said, reason) {
+  if (said) return redactUpstream(`图片服务没有返回图片：${said}`)
+  if (GEMINI_BLOCKED_REASON_PATTERN.test(typeof reason === 'string' ? reason : '')) return '内容审核未通过，可修改描述后重试。'
+  return '图片服务没有返回图片，可以再试一次。'
+}
+
+// 图片服务只回了一条图片链接、最后没能按链接把图取回来时的那句话（优化需求 C3）。与生图技能脚本一致，测试钉住。
+const IMAGE_DOWNLOAD_FAILED_MESSAGE = '图片已生成，但下载失败。本次可能已扣费，请先在管理工具的用量记录中确认，请勿立即重新生成。'
+
+function imageLink(payload, family) {
+  const url = family === 'gemini' ? undefined : payload?.data?.[0]?.url
+  return typeof url === 'string' && url ? url : null
+}
+
+// 按链接取图的做法在 image-download.mjs 里，回包里只有链接时才读它。走到这里图已经画好、扣过费：取不回来不换 Key、
+// 不换型号、不重画，原因只进日志（链接带着签名，只记域名）。
+async function downloadLinkedImage(link) {
+  let helper
+  try {
+    helper = await import('./image-download.mjs')
+  } catch {
+    process.stderr.write('图片链接的下载功能未能载入，图片没有取回。\n')
+    throw new ImageError(IMAGE_DOWNLOAD_FAILED_MESSAGE)
+  }
+  try {
+    return await helper.downloadImageLink(link)
+  } catch (error) {
+    const failure = error instanceof helper.ImageDownloadFailure ? error : null
+    process.stderr.write(`图片链接下载失败（${failure?.host || '链接无效'}，共 ${failure?.attempts ?? 1} 次）：${failure?.message ?? '原因不明'}\n`)
+    throw new ImageError(IMAGE_DOWNLOAD_FAILED_MESSAGE)
+  }
+}
+
 function relayErrorCode(payload) {
   const code = payload?.error?.code ?? payload?.code
   return typeof code === 'string' ? code : ''
@@ -167,6 +250,17 @@ function unsupportedModelMessage(model) {
     ? `${model} 已经下线，用不了。`
     : `不认识图片模型「${model}」。`
   return `${reason}能用的有：\n${SUPPORTED_MODELS_HINT}`
+}
+
+// 发给图片服务的请求带上是哪个脚本、管理工具是哪一版（优化需求 E1）：以前 User-Agent 只是 node，服务端分不清请求是
+// 画图工具还是命令行脚本发的，客户说「画不出来」时也难确认他那边有没有发出过请求。版本号是管理工具登录同步时写进
+// config.json 的，只认数字版本号的写法；老版本写的配置里没有，就写 unknown。不带任何账号信息。与生图技能脚本一致，测试钉住。
+const CLIENT_VERSION_PATTERN = /^\d{1,4}\.\d{1,4}\.\d{1,5}(?:-[0-9A-Za-z.]{1,32})?$/
+const USER_AGENT_PRODUCT = 'xingmang-image-mcp'
+
+function clientVersionOf(parsed) {
+  const version = parsed?.clientVersion
+  return typeof version === 'string' && CLIENT_VERSION_PATTERN.test(version) ? version : 'unknown'
 }
 
 function configPath() {
@@ -208,7 +302,7 @@ async function readConfig() {
     if (value.startsWith('sk-') && !keys.some((entry) => entry.value === value)) keys.push({ source, value })
   }
   if (keys.length === 0) throw new ImageError('当前账号还没有可以画图的 Key，请打开管理工具登录')
-  return { origin, keys, chain: defaultModelChain(parsed) }
+  return { origin, keys, chain: defaultModelChain(parsed), clientVersion: clientVersionOf(parsed) }
 }
 
 function configuredModel(value) {
@@ -237,6 +331,15 @@ async function defaultModel() {
   }
 }
 
+// 自报的版本号跟管理工具走，不再写死一个数。
+async function serverVersion() {
+  try {
+    return (await readConfig()).clientVersion
+  } catch {
+    return 'unknown'
+  }
+}
+
 function schema(model) {
   return {
     type: 'object',
@@ -247,14 +350,14 @@ function schema(model) {
         type: 'array',
         items: { type: 'string' },
         maxItems: MAX_INPUT_IMAGES,
-        description: '改图时填参考图（PNG、JPEG 或 WebP）的完整路径，可以给多张；画新图时不填',
+        description: '改图时填参考图（PNG、JPEG 或 WebP）的完整路径，可以给多张；画新图时不填。过大的参考图上传前会自动缩小，不用先压缩',
       },
       model: {
         type: 'string',
         default: model,
         description: '一般不填，用登录时按当前账号挑好的 OpenAI 模型。用户点名时可写 gpt-image- 开头的型号、nano-banana-2、nano-banana-pro、grok-imagine-image',
       },
-      size: { type: 'string', description: '1K、2K、4K，或 宽x高（如 1536x1024）；gpt-image-2 系列宽高要是 16 的倍数。4K 多收钱。画新图默认 1K；改图不填就跟第一张原图的清晰度（长边最多 2048，同价）' },
+      size: { type: 'string', description: '1K、2K、4K，或 宽x高（如 1536x1024）；gpt-image-2 系列宽高要是 16 的倍数，单边 256 到 4096。4K 多收钱。画新图默认 1K；改图不填就跟第一张原图的清晰度（长边最多 2048，同价）' },
       aspect: { type: 'string', enum: ASPECT_RATIOS, description: '画面比例，配 1K/2K/4K 用；size 已经写了宽高时不用填。画新图默认 1:1；改图不填就跟第一张原图的比例' },
       quality: { type: 'string', enum: ['low', 'medium', 'high', 'auto'], default: DEFAULT_QUALITY },
       background: { type: 'string', enum: ['opaque', 'transparent', 'auto'], default: 'opaque' },
@@ -266,7 +369,7 @@ function schema(model) {
 function toolList(model) {
   return [{
     name: 'generate_image',
-    description: '用当前账号画图或改图。用户要画一张图、生成图片，或者修改、编辑一张已有图片时调用；改图时把原图的完整路径放进 images；手里没有原图的文件路径时，先请用户提供图片文件，不要只凭文字重新画一张。图片会保存成文件，结果里给出文件路径和一张预览图。不要自己写脚本或命令去调图片接口。',
+    description: '用当前账号画图或改图。用户要画一张图、生成图片，或者修改、编辑一张已有图片时调用；改图时把原图的完整路径放进 images；手里没有原图的文件路径时，先请用户提供图片文件，不要只凭文字重新画一张。图片会保存成文件，结果里给出文件路径和一张预览图。一张图大约需要 1 分钟，调用前先告诉用户；需要多张时同时发起多次调用，不要逐张等待。不要自己写脚本或命令去调图片接口。',
     inputSchema: schema(model),
   }]
 }
@@ -423,14 +526,45 @@ function resolveImageSize(family, size, aspect, original = null) {
   return { imageSize, aspectRatio: aspect || ratio || (follow ? nearestAspect(follow.width / follow.height) : '1:1') }
 }
 
-function sizeFitsModel(size, model) {
+// 自己写宽x高时本机先查（gpt-image-2 系列）：宽高都是 16 的倍数，单边在 256 到 4096 之间，和管理工具里画图用的是同一条
+// （ai-chat-protocol.ts 的型号表）。上限是 2026-11-26 实测的，上游原话「最大支持 4096×4096」；以前只查 16 的倍数，
+// 3504x4960 要连同参考图传完才被拒，换型号又传一遍。换上游时要重测。1K、2K、4K 档位换出来的宽高不受影响。
+// 与技能脚本 generate.mjs 一致，测试钉住。
+const CUSTOM_SIZE_MIN_SIDE = 256
+const CUSTOM_SIZE_MAX_SIDE = 4096
+
+/**
+ * 离写的宽高最近、能用的那一个：超了上限的等比缩到长边 4096，再把两边凑成 16 的倍数。
+ */
+function nearestUsableSize(width, height) {
+  const scale = Math.min(1, CUSTOM_SIZE_MAX_SIDE / Math.max(width, height, 1))
+  function fit(side) {
+    return Math.min(CUSTOM_SIZE_MAX_SIDE, Math.max(CUSTOM_SIZE_MIN_SIDE, Math.round(side * scale / 16) * 16))
+  }
+  return { width: fit(width), height: fit(height) }
+}
+
+/**
+ * 写的宽高 gpt-image-2 系列收不收：收返回空串，不收返回给 AI 和客户的那句话，里面带上能用的最近尺寸。
+ */
+function customSizeProblem(width, height) {
+  function usable(side) {
+    return side >= CUSTOM_SIZE_MIN_SIDE && side <= CUSTOM_SIZE_MAX_SIDE && side % 16 === 0
+  }
+  if (usable(width) && usable(height)) return ''
+  const nearest = nearestUsableSize(width, height)
+  return `${width}x${height} 不可用：宽和高均须为 16 的倍数，且在 ${CUSTOM_SIZE_MIN_SIDE} 到 ${CUSTOM_SIZE_MAX_SIDE} 之间。可改用 ${nearest.width}x${nearest.height}。尚未开始生成，未产生扣费。`
+}
+
+// 这个尺寸拿这个型号画，本机就能看出不行的原因；没问题返回空串。别的系列的规矩不知道，交给服务端判断。
+function sizeProblemFor(size, model) {
   const dimensions = /^(\d{2,5})x(\d{2,5})$/.exec(size ?? '')
-  return !(dimensions && model.startsWith('gpt-image-2')
-    && (Number(dimensions[1]) % 16 !== 0 || Number(dimensions[2]) % 16 !== 0))
+  return dimensions && model.startsWith('gpt-image-2') ? customSizeProblem(Number(dimensions[1]), Number(dimensions[2])) : ''
 }
 
 function assertSizeFitsModel(size, model) {
-  if (!sizeFitsModel(size, model)) throw new ImageError('gpt-image-2 系列的宽高必须是 16 的倍数')
+  const problem = sizeProblemFor(size, model)
+  if (problem) throw new ImageError(problem)
 }
 
 // 这个型号现在用不了时换哪些：默认型号按账号列表里有的顺序往下退；点名的 GPT 图片型号（这个账号没有它、站上下线了）
@@ -448,6 +582,14 @@ function imageMimeType(bytes) {
   return null
 }
 
+// 上游单张最多收约 24MB，本机按 20MB 拦。写明超了多少，客户才知道要缩到多小。只在缩小功能读不到时用：
+// 读得到时这一道在 reference-images.mjs 里查（先缩小，缩不了才拦）。与技能脚本 generate.mjs 的同名函数同一句话。
+function inputImageTooLarge(name, size) {
+  const megabyte = 1024 * 1024
+  const over = size - MAX_INPUT_IMAGE_BYTES
+  return `参考图「${name}」为 ${(Math.ceil((size / megabyte) * 10) / 10).toFixed(1)}MB，超过单张 20MB 的上限 ${(Math.ceil((over / megabyte) * 10) / 10).toFixed(1)}MB。尚未开始生成，未产生扣费。请将图片缩小或另存为 JPEG 后重试。`
+}
+
 /**
  * Only a real image the user pointed at goes out. The content check (not the
  * extension) keeps a prompt-injected "edit ~/.ssh/id_rsa" from uploading an
@@ -456,6 +598,7 @@ function imageMimeType(bytes) {
 async function readInputImage(filePath) {
   if (!path.isAbsolute(filePath)) throw new ImageError('原图要写完整路径')
   const failure = `读不到这张原图，或它不是 PNG、JPEG、WebP 图片：${path.basename(filePath)}`
+  const tooLarge = `参考图「${path.basename(filePath)}」超过 64MB，无法读取。尚未开始生成，未产生扣费；请将图片缩小后重试。`
   let handle
   try {
     const linkInfo = await lstat(filePath)
@@ -463,9 +606,9 @@ async function readInputImage(filePath) {
     handle = await open(filePath, 'r')
     const info = await handle.stat()
     if (!info.isFile() || info.ino !== linkInfo.ino || info.dev !== linkInfo.dev) throw new Error('changed')
-    if (info.size > MAX_INPUT_IMAGE_BYTES) throw new ImageError(`原图太大（超过 20MB）：${path.basename(filePath)}`)
+    if (info.size > MAX_SOURCE_IMAGE_BYTES) throw new ImageError(tooLarge)
     const bytes = await handle.readFile()
-    if (bytes.length > MAX_INPUT_IMAGE_BYTES) throw new ImageError(`原图太大（超过 20MB）：${path.basename(filePath)}`)
+    if (bytes.length > MAX_SOURCE_IMAGE_BYTES) throw new ImageError(tooLarge)
     const mimeType = imageMimeType(bytes)
     if (!mimeType) throw new Error('not an image')
     return { bytes, mimeType, name: path.basename(filePath) }
@@ -565,25 +708,36 @@ function encodedImage(payload, family) {
     }
     const said = (Array.isArray(parts) ? parts : []).map((part) => part?.text).filter((text) => typeof text === 'string').join(' ')
     const reason = payload?.promptFeedback?.blockReason || payload?.candidates?.[0]?.finishReason
-    throw new ImageError(redactUpstream(`图片服务没有返回图片${said ? `：${said}` : reason ? `（${reason}）` : ''}`))
+    throw new ImageError(geminiNoImageMessage(said, reason))
   }
   return payload?.data?.[0]?.b64_json
 }
 
-async function requestImage(origin, apiKey, input, images) {
+async function requestImage(relay, apiKey, input, images, helper = null, cancelled = null) {
+  if (cancelled?.aborted) throw new CancelledError()
   const request = requestBody(input, images, apiKey)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
-  let response
-  let bytes
-  try {
-    response = await fetch(`${origin}${request.pathname}`, {
+  // 宿主取消时把连接断开。断开以后图片服务还画不画、扣不扣费由服务端决定，这里能做的是不再等、不再发别的请求。
+  function cancel() {
+    controller.abort()
+  }
+  cancelled?.addEventListener('abort', cancel, { once: true })
+  // 带参考图的请求另有一道：60 秒还没传完就中断，不让客户等满 300 秒。
+  const upload = images.length && helper ? helper.createUploadWatch(() => controller.abort()) : null
+  function send() {
+    return fetch(`${relay.origin}${request.pathname}`, {
       method: 'POST',
       redirect: 'manual',
       signal: controller.signal,
-      headers: request.headers,
+      headers: { ...request.headers, 'User-Agent': `${USER_AGENT_PRODUCT}/${relay.clientVersion}` },
       body: request.body,
     })
+  }
+  let response
+  let bytes
+  try {
+    response = await (upload ? upload.run(send) : send())
     if (response.status >= 300 && response.status < 400) {
       await response.body?.cancel().catch(() => undefined)
       throw new ImageError('图片服务返回了重定向，已拒绝')
@@ -591,11 +745,17 @@ async function requestImage(origin, apiKey, input, images) {
     bytes = await readLimited(response)
   } catch (error) {
     if (error instanceof ImageError) throw error
-    if (error?.name === 'AbortError') throw new ImageError('画图超时（300 秒），可以把画质调低再试')
+    if (cancelled?.aborted) throw new CancelledError()
+    // 传不完同样不换 Key、不换型号：换了还得从头再传一遍。
+    if (upload?.stalled()) throw new ImageError(helper.UPLOAD_STALLED_MESSAGE)
+    // 超时不换 Key、不换型号，也不叫 AI 调参数再试：图可能已经画好并扣费了。
+    if (error?.name === 'AbortError') throw new ImageError(TIMEOUT_MESSAGE)
     // 连不上不换 Key 也不换型号：换了一样连不上。
     throw new ImageError('连不上图片服务，请检查网络后再试')
   } finally {
     clearTimeout(timer)
+    upload?.stop()
+    cancelled?.removeEventListener('abort', cancel)
   }
   let payload
   try { payload = JSON.parse(bytes.toString('utf8')) } catch { payload = null }
@@ -616,9 +776,21 @@ async function requestImage(origin, apiKey, input, images) {
       process.stderr.write(`画图失败，图片服务回了 HTTP ${response.status}：${said}\n`)
       throw new ImageError(unexplainedFailureMessage(input.model, input.family, images.length > 0), switchKey, modelUnavailable)
     }
-    throw new ImageError(redactUpstream(message), switchKey, modelUnavailable)
+    const described = describeUpstreamFailure(response.status, code, message, input.model, input.family)
+    // 换过说法的，原话只进日志。
+    if (described !== redactUpstream(message)) {
+      process.stderr.write(`画图失败，图片服务回了 HTTP ${response.status}：${redactUpstream(message)}\n`)
+    }
+    // 内容审核不通过，换 Key 结果一样，还多发一次请求。
+    throw new ImageError(described, switchKey && !isModerationRefusal(code, message), modelUnavailable)
   }
   const encoded = encodedImage(payload, input.family)
+  // 没有图片数据、只有链接：不带后缀的 gpt-image-2.5、gpt-image-2.6 改图时上游还会这样回。
+  const link = typeof encoded === 'string' && encoded ? null : imageLink(payload, input.family)
+  if (link) {
+    const bytes = await downloadLinkedImage(link)
+    return { encoded: bytes.toString('base64'), mimeType: imageMimeType(bytes) ?? 'image/png' }
+  }
   if (typeof encoded !== 'string' || !encoded || encoded.length > MAX_RESPONSE_BYTES
     || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
     throw new ImageError('图片服务没有返回有效图片')
@@ -891,63 +1063,142 @@ async function finishedContent(image, model, notes) {
   ]
 }
 
-async function generateImage(argumentsValue) {
+// 参考图的缩小、上传前的检查和上传看护都在 reference-images.mjs 里，带了参考图才读它。读不到（这个文件夹被删过、
+// 改过）就照旧原样上传，只留单张 20MB 的上限。
+async function loadReferenceHelper() {
+  try {
+    return await import('./reference-images.mjs')
+  } catch {
+    process.stderr.write('参考图的缩小功能未能载入，按原图上传。\n')
+    return null
+  }
+}
+
+// 输出是 4K（长边超过 2048）时参考图留到 4096，其余缩到 2048。与技能脚本 generate.mjs 的同名函数同一个意思。
+function referenceMaxSide(resolved, helper) {
+  const dimensions = /^(\d+)x(\d+)$/.exec(resolved.size ?? '')
+  const large = dimensions
+    ? Math.max(Number(dimensions[1]), Number(dimensions[2])) > helper.REFERENCE_MAX_SIDE
+    : resolved.imageSize === '4K'
+  return large ? helper.REFERENCE_MAX_SIDE_4K : helper.REFERENCE_MAX_SIDE
+}
+
+/**
+ * 读进来的原图换成实际要传的那几份：过大的缩小，缩不了的按上游的限制先查，过不了就不发请求。
+ * XINGMANG_IMAGE_KEEP_REFERENCE_SIZE=1 时不缩小、只查限制，验收和排查时用。
+ */
+async function prepareImages(sources, resolved, helper) {
+  if (!helper) {
+    for (const image of sources) {
+      if (image.bytes.length > MAX_INPUT_IMAGE_BYTES) throw new ImageError(inputImageTooLarge(image.name, image.bytes.length))
+    }
+    return { images: sources, shrunk: 0 }
+  }
+  const prepared = await helper.prepareReferenceImages(sources, {
+    maxSide: referenceMaxSide(resolved, helper),
+    probe: { dimensions: readImageDimensions, orientation: jpegOrientation },
+    shrink: process.env.XINGMANG_IMAGE_KEEP_REFERENCE_SIZE !== '1',
+  })
+  if (prepared.problem) throw new ImageError(prepared.problem)
+  return prepared
+}
+
+async function generateImage(argumentsValue, cancelled = null) {
   const input = parseArguments(argumentsValue)
   const config = await readConfig()
   const requested = input.model ?? config.chain[0]
   const family = modelFamily(requested)
-  // 先读原图：改图时没写的尺寸和比例要跟第一张走。
-  const images = []
-  for (const filePath of input.images) images.push(await readInputImage(filePath))
-  const resolved = resolveImageSize(family, input.size, input.aspect, images.length ? originalDimensions(images[0].bytes) : null)
-  const models = modelsToTry(requested, family, config.chain, (model) => sizeFitsModel(resolved.size, model))
+  // 先读原图：改图时没写的尺寸和比例要跟第一张走（看的是原图，不是缩小以后的那一份）。
+  const sources = []
+  for (const filePath of input.images) sources.push(await readInputImage(filePath))
+  const resolved = resolveImageSize(family, input.size, input.aspect, sources.length ? originalDimensions(sources[0].bytes) : null)
+  const models = modelsToTry(requested, family, config.chain, (model) => !sizeProblemFor(resolved.size, model))
   for (const model of models) assertSizeFitsModel(resolved.size, model)
   // Nano Banana 和 Grok 只在图片模型分组里有，Codex Key 一定被拒，不白试。
   const keys = family === 'openai' ? config.keys : config.keys.filter((entry) => entry.source === 'image')
   if (keys.length === 0) {
     throw new ImageError(`${requested} 只能用图片模型分组画图，当前账号还没有这个分组的 Key。请打开管理工具重新登录；账号还没开通图片模型分组的，先开通再登录`)
   }
+  // 别的都查完了再动参考图：缩小要花几秒，前面哪一步不行就不白做。
+  const helper = sources.length ? await loadReferenceHelper() : null
+  const { images, shrunk } = sources.length ? await prepareImages(sources, resolved, helper) : { images: sources, shrunk: 0 }
   let lastError = null
+  const tried = []
   for (const model of models) {
+    tried.push(model)
     for (let index = 0; index < keys.length; index += 1) {
       try {
-        const image = await requestImage(config.origin, keys[index].value, { ...input, model, family, resolved }, images)
+        const image = await requestImage(config, keys[index].value, { ...input, model, family, resolved }, images, helper, cancelled)
         const notes = [
           model === requested ? '' : `${requested} 目前无法使用，已改用 ${model}。`,
           resolved.ignored ? 'Grok 不能指定尺寸和比例，这张图按它的默认尺寸生成。' : '',
+          shrunk ? helper.REFERENCE_SHRUNK_NOTE : '',
         ]
         return { content: await finishedContent(image, model, notes.join('')) }
       } catch (error) {
+        if (error instanceof CancelledError) throw error
         lastError = error
         if (!(error instanceof ImageError) || !error.switchKey) break
       }
     }
     if (!(lastError instanceof ImageError) || !lastError.modelUnavailable) break
   }
+  if (lastError instanceof ImageError && lastError.modelUnavailable && tried.length > 1) {
+    throw new ImageError(allModelsUnavailableMessage(requested, tried))
+  }
   throw lastError ?? new ImageError('画图失败')
 }
 
+const PROGRESS_INTERVAL_MS = 10_000
+
+// 宿主给了 progressToken 才报进度：每 10 秒一条「已等待 N 秒」，出图要 1 分钟上下，客户不用对着没有动静的界面等。
+function startProgress(token) {
+  if (typeof token !== 'string' && typeof token !== 'number') return { stop() {} }
+  let seconds = 0
+  const timer = setInterval(() => {
+    seconds += PROGRESS_INTERVAL_MS / 1000
+    writeMessage({
+      jsonrpc: '2.0',
+      method: 'notifications/progress',
+      params: { progressToken: token, progress: seconds, message: `已等待 ${seconds} 秒` },
+    })
+  }, PROGRESS_INTERVAL_MS)
+  return { stop() { clearInterval(timer) } }
+}
+
+// 正在画的调用，按请求编号记着，取消通知来了好找到它。几次调用同时在画是常事（客户要多张时 AI 一起发）。
+const inFlight = new Map()
+
 async function handle(message) {
   if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string') return
+  if (message.method === 'notifications/cancelled') return void inFlight.get(message.params?.requestId)?.abort()
   if (message.method.startsWith('notifications/')) return
   if (message.method === 'ping') return resultMessage(message.id, {})
   if (message.method === 'initialize') {
     return resultMessage(message.id, {
       protocolVersion: '2024-11-05',
       capabilities: { tools: {} },
-      serverInfo: { name: 'xingmang-image', version: '1.4.0' },
+      serverInfo: { name: 'xingmang-image', version: await serverVersion() },
     })
   }
   if (message.method === 'tools/list') return resultMessage(message.id, { tools: toolList(await defaultModel()) })
   if (message.method !== 'tools/call') return errorMessage(message.id, '不支持的图片 MCP 方法')
   if (message.params?.name !== 'generate_image') return errorMessage(message.id, '不支持的图片工具')
+  const controller = new AbortController()
+  inFlight.set(message.id, controller)
+  const progress = startProgress(message.params?._meta?.progressToken)
   try {
-    return resultMessage(message.id, await generateImage(message.params.arguments))
+    return resultMessage(message.id, await generateImage(message.params.arguments, controller.signal))
   } catch (error) {
+    // 按 MCP 的约定，被取消的调用不再回结果。
+    if (error instanceof CancelledError) return
     return resultMessage(message.id, {
       isError: true,
       content: [{ type: 'text', text: error instanceof Error ? error.message : '画图失败' }],
     })
+  } finally {
+    progress.stop()
+    if (inFlight.get(message.id) === controller) inFlight.delete(message.id)
   }
 }
 

@@ -54,7 +54,7 @@
 - `features/tools/model.ts` — 工具的展示模型：哪些工具上界面（注册表里的，不含下线的 Gemini）、装没装、来源是当前账号/官方/手填/被改过/未确认、能不能卸、能不能换成星芒装的；首页、配置框、引导的判定都从这里出。
 - `features/tools/ConfigDialog.tsx` — 工具配置弹窗（v4 第 5 批）：三张来源卡、带说明的密钥下拉、模型行、两段折叠与行内重置；保存失败先说认得出的原因、原话跟在后面。
 - `features/tools/OtherModelsDialog.tsx` — Codex「换用别家模型」小弹窗：沿用工具里现成那把当前账号密钥（主进程的沿用通道，不读出、不换 Key，I3），只问用哪个型号；来源不对时先一键改用当前账号（备份、写入、自检都在主进程）。
-- `features/tools/antigravity.ts` / `features/tools/useAntigravityActions.ts` — 首页 Antigravity 两张卡（命令行、桌面端，0.2.25 起）：这台电脑用不了（Linux，或主进程说 `supported` 为假）就一张不摆；安装进度挂在卡片上、装完那一句（设置没写成时接上主进程那句原因、用提醒色），打开时桌面端开着且拿不到这次设置就请客户先退出。两张卡不是外接客户端，不借哪个工具的密钥、不进配置弹窗，卡片定义在 `registry/clients.ts` 的 `antigravityTools`；主进程那一簇见 `main-cli-clients.md` 的 Antigravity 一节。
+- `features/tools/antigravity.ts` / `features/tools/useAntigravityActions.ts` — 首页 Antigravity 两张卡（命令行、桌面端，0.2.25 起）：这台电脑用不了（Linux，或主进程说 `supported` 为假）就一张不摆；安装进度挂在卡片上、装完那一句（设置没写成时接上主进程那句原因、用提醒色），打开时桌面端开着且拿不到这次设置就请客户先退出。装好以后来源牌能点开（同 `SourceMenu`，只有当前账号和 Google 账号两项），「…」里也有「改用当前账号 / 切回官方账号」；两张卡共用一份设置，一张在切时另一张的按钮也停着，切回官方的卡写「打开后使用 Google 账号登录」，打开不要求先登录。两张卡不是外接客户端，不借哪个工具的密钥、不进配置弹窗，卡片定义在 `registry/clients.ts` 的 `antigravityTools`；主进程那一簇见 `main-cli-clients.md` 的 Antigravity 一节。
 - `features/tools/ExternalClientDialog.tsx` — 接入外部桌面客户端（Claude Desktop、WorkBuddy、OpenCode）的配置弹窗：借哪个工具的密钥、选哪个型号，保存后跑一次可连接自检。
 - `features/tools/OptionPicker.tsx` / `features/tools/dialog-parts.tsx` — 弹窗里的小零件：一项两行（名字 + 灰字）的下拉，让同名密钥分得开；单选卡片组；有未保存修改时先亮离开条的「取消」和离开链接。
 - `features/tools/ToolConversationsDialog.tsx` — 卡片「…」里「接着之前的对话」：这个工具每个文件夹一行，每次打开现读，不用首页那份一分钟缓存。
@@ -64,6 +64,8 @@
 - `features/tools/RuntimeRestartDialog.tsx` — Node.js 装完 Windows 要重启（MSI 3010）时的框和常驻提醒：只给「现在重启」一颗按钮，焦点先落在说明上，防一次回车就重启。
 - `features/tools/RuntimeInstallHint.tsx` / `features/tools/runtime-install-guide.ts` — 运行环境装法：Windows 由软件代装，Mac/Linux 的 Node.js 由软件准备，Python 在 Mac/Linux 只把命令讲清、让客户自己粘进终端（本程序从不代跑终端命令、在这两个平台从不提权）。
 - `features/tools/FirstRun.tsx` / `features/tools/first-run-dismissal.ts` — 装好后的「试试第一条命令」卡（启动命令 + 一句中文提示词，剪贴板失败也有回音）和关掉后的本机记录（localStorage，读回一律当坏数据校验）。
+- `features/tools/image-skill-stale.ts` — 首页「画图技能为旧版本」那句提示（「星芒画图 skill 优化需求」A3）：主进程给的那串字要不要出提示、点「×」后的本机记录（localStorage，读回来按 32 位十六进制校验）、「更新」成功和没成的三句固定的话。
+- `features/tools/image-tool-installed.ts` — 首页「画图工具已安装至…」那句提示（「星芒画图 skill 优化需求」A4）：同步结果里这一轮才登记上的那几家记进 sessionStorage（后面几轮同步不会把这句顶掉），点「×」后同一轮的结果不再带回来；读回来只留认得的命令行工具。
 - `features/tools/OfficialQuotaDialog.tsx` — ChatGPT 账号额度弹窗，首页卡片和配置弹窗共用这一个。
 
 账号 → 工具写 Key 链：
@@ -145,7 +147,7 @@
 - `features/app/fallback-messages.ts` — 客服二维码生成失败、支付回跳读不到时给用户的那句话（不再静默吞掉，R-B7）。
 
 检查页零件：
-- `features/app/environment-status.ts` — 状态栏最左那一项与侧栏「检查」角标：开机检查和检查页都往这里报同一份计数，只数「待处理」。
+- `features/app/environment-status.ts` — 状态栏最左那一项与侧栏「检查」角标：开机检查和检查页都往这里报同一份计数，数检查页「需要处理」那一组（`diagnostic-group.ts` 的 `diagnosticsCountsOf`，2026-12-04 起；以前只数「待处理」）。
 - `features/app/diagnostic-group.ts` / `features/app/diagnostic-details.ts` — 检查页 v4 三组（需要处理 / 可选 / 正常）的归类，和「详情」表只挑看得懂的几项译成中文（站点地址、状态码、内部代号一律不上屏）。
 - `features/app/diagnostic-fix.ts` / `features/app/diagnostic-folder.ts` / `features/app/stale-proxy.ts` / `features/app/certificate-trust.ts` — 检查页一行能不能「点这里就好」（主进程放了 fix 才给）、「打开文件夹」只传名字（路径主进程自己算）、清掉指向没开的本机代理的旧设置、安全证书那一项的代号。
 - `features/app/runtime-log-filter.ts` — 反馈页运行日志：把 source / event（含 IPC 通道名）换成用户认得的分区，只看本次启动、筛选与格式化。

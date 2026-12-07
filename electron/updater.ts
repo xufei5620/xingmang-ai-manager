@@ -315,7 +315,10 @@ export interface MacInstallHandoff {
 }
 
 export interface UpdateFeedRouting {
-  prepare(): void
+  /**
+   * 可以是异步的：这里等它定好再读状态文件、再查。宿主自己限时：它一直不答，检查就一直停在「正在检查」。
+   */
+  prepare(): void | Promise<void>
   fallBack(error: unknown): boolean
   /**
    * 安装包没下成（自动重下的那一次也算在内）时问一声（D84）：宿主认得出是直连那份更新地址的事、已经换回
@@ -514,12 +517,13 @@ export interface UpdaterRuntime {
   /** 见 UpdateInstallMethod。不传＝安装器接手退出（Windows、Mac 的旧行为）。 */
   installMethod?: UpdateInstallMethod
   /**
-   * 'system-installer' 通道：把下载时已经核对过 SHA-512 的安装包交给系统安装程序。
-   * 必须在返回之前就把安装程序拉起来（退出确认里选「安装并退出」时，紧接着软件就退了，
-   * 等不到任何 await）；返回的 Promise resolve＝安装窗口已经交出去，reject＝没交出去，
-   * 软件照常开着，报安装失败。
+   * 'system-installer' 通道：把下载时已经核对过 SHA-512 的安装包交给系统安装程序（Linux 上先复制到
+   * 「下载」里、按 sha512 再核一遍，再按系统默认程序决定交给安装窗口还是命令窗口，见
+   * linux-update-handoff.ts）。返回的 Promise resolve＝安装窗口已经交出去，reject＝没交出去，
+   * 软件照常开着，报安装失败；带 code UPDATE_PACKAGE_PATH_MISSING / UPDATE_PACKAGE_CHANGED 的回到重新下载。
+   * 退出确认里选「关闭并安装」的那次，宿主等这个结果落定再退（main.ts 的 installDownloadedUpdate）。
    */
-  openSystemInstaller?: (packagePath: string) => Promise<void>
+  openSystemInstaller?: (updatePackage: { path: string; sha512: string; version: string }) => Promise<void>
   /** 安装窗口交出去之后把软件关掉：安装包要替换的正是这个软件自己的文件。 */
   quitAfterSystemInstaller?: () => void
 }
@@ -1003,6 +1007,8 @@ export const updateInstallLaunchTimeoutCode = 'UPDATE_INSTALL_LAUNCH_TIMEOUT'
 export const updateHandoffQuitTimeoutCode = 'UPDATE_HANDOFF_QUIT_TIMEOUT'
 export const updateInstallCancelledMessage = '已取消安装。新版本已下载完成，可随时点击「重新安装」。'
 export const updatePackageChangedMessage = '安装包在安装前发生变化，为确保安全已停止安装。请点击「重新下载」。'
+// Linux 交出去以后星芒没自己关掉。交给的可能是系统安装窗口，也可能是命令窗口（S1），说法两种都对。
+export const systemInstallerNotQuitMessage = '安装窗口已打开，但星芒未能自动关闭。请按安装窗口中的提示操作并输入开机密码；安装完成后，请关闭星芒并重新打开。'
 export const updateInstallNotQuitMessage = '安装程序已准备就绪，但星芒未能自动关闭。请稍后点击「重新安装」重试。'
 export const updatePreviousInstallFailedMessage = '新版本上次未能安装完成。请点击「重新安装」重试；如仍失败，请联系客服。'
 const windowsInstallLaunchFailedMessage = '新版本安装失败：安装程序未能启动，可能是 Windows 授权窗口被关闭。请点击「重新安装」重试，授权窗口弹出时请点击「是」。'
@@ -1529,13 +1535,13 @@ export function createUpdaterService(
   // handed to the desktop's own package installer instead, which owns the
   // password prompt and the privilege boundary; this process stays unprivileged.
   const launchSystemInstaller = (): boolean => {
-    const packagePath = verifiedPackage?.path ?? null
+    const updatePackage = verifiedPackage
     // 安装包没了要重来的是下载：停在「已下载」只会让「重新安装」一遍遍撞同一堵墙。
     const packageMissing = () => {
       try { runtime.installQuitAborted?.() } catch { /* The rejection below is what the user needs to see. */ }
       rejectDownloadedUpdate('UPDATE_PACKAGE_PATH_MISSING', updatePackageMissingMessage)
     }
-    if (!packagePath) {
+    if (!updatePackage) {
       packageMissing()
       return false
     }
@@ -1544,19 +1550,30 @@ export function createUpdaterService(
       return false
     }
     const failed = (error: unknown) => {
-      if ((error as { code?: unknown } | null)?.code === 'UPDATE_PACKAGE_PATH_MISSING') packageMissing()
-      else reportInstallFailure(error)
+      const code = (error as { code?: unknown } | null)?.code
+      if (code === 'UPDATE_PACKAGE_PATH_MISSING') {
+        packageMissing()
+        return
+      }
+      // 交出去之前复核没过（S1 复制出来的那份跟签过名的 SHA-512 对不上）：跟 Windows 一样回到重新下载。
+      if (code === 'UPDATE_PACKAGE_CHANGED') {
+        try { runtime.installQuitAborted?.() } catch { /* The rejection below is what the user needs to see. */ }
+        const detail = (error as { detail?: unknown } | null)?.detail
+        rejectDownloadedUpdate('UPDATE_PACKAGE_CHANGED', updatePackageChangedMessage, typeof detail === 'string' ? detail : undefined)
+        return
+      }
+      reportInstallFailure(error)
     }
     let opening: Promise<void>
     try {
-      opening = runtime.openSystemInstaller(packagePath)
+      opening = runtime.openSystemInstaller({ path: updatePackage.path, sha512: updatePackage.sha512, version: updatePackage.version })
     } catch (error) {
       failed(error)
       return false
     }
     void opening.then(() => {
       if (disposed || !installRequested) return
-      startInstallWatchdog('安装窗口已打开，但星芒未能自动关闭。请在安装窗口中点击「安装」并输入开机密码；安装完成后，请关闭星芒并重新打开。')
+      startInstallWatchdog(systemInstallerNotQuitMessage)
       runtime.quitAfterSystemInstaller?.()
     }, (error: unknown) => {
       if (disposed || !installRequested) return
@@ -1950,6 +1967,11 @@ export function createUpdaterService(
   // UpdateCheckAborted 让这次检查失败，同时丢掉它记着的那一次，下一次检查重新发请求。掐断以后
   // updateDownloadCancelWaitMs 还没收场（宿主掐不到请求）就不再等它，照样算挂住。
   function checkWatched(): Promise<unknown> {
+    // 只有本机版本被撤回时才放开降级：平时 latest.yml 哪怕被误退回旧版本，也不能让全体用户跟着「更新」回去。
+    // 每次真去查之前都按这会儿的撤回名单重设一遍，放在宿主换更新地址之后：先选目录（prepare）、读状态文件，没查通
+    // 换地址（fallBack、fallBackDownload）以后再查也走这里。electron-updater 设 channel 会顺手把它打开
+    // （AppUpdater 的 channel setter），不能让换地址这一步带出一次降级。
+    client.allowDowngrade = isWithdrawn(runtime.currentVersion)
     const pending = client.checkForUpdates()
     // electron-updater 同时只查一次：上一次没收场时再调，交回来的就是那一次（开机检查超时以后
     // 点「重试」就是这样）。后来的检查等同一个结果，不另起一个看门狗。
@@ -2067,12 +2089,10 @@ export function createUpdaterService(
     emit({ phase: 'checking', error: null, progress: null })
     // 先定这次走哪个更新地址，下面读的状态文件也在同一个目录里。换不了就照旧用上次那个地址，
     // 不能让选线路这一步变成查不了更新的原因。
-    try { runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
+    try { await runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
     await syncServiceStatus()
     if (disposed) return cloneSnapshot(snapshot)
-    // 只有本机版本被撤回时才放开降级：平时 latest.yml 哪怕被误退回旧版本，也不能
-    // 让全体用户跟着「更新」回去。
-    client.allowDowngrade = isWithdrawn(runtime.currentVersion)
+    // 降级开关在真去查的那一刻按撤回名单重设（checkWatched）。
     manualCheck = options.manual === true
     let result: unknown
     try {
@@ -2409,7 +2429,7 @@ export function createUpdaterService(
     refreshingDownloaded = true
     let withdrawn = false
     try {
-      try { runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
+      try { await runtime.feedRoute?.prepare() } catch { /* keep the current feed */ }
       await syncServiceStatus()
       if (disposed) return cloneSnapshot(snapshot)
       // 状态文件刚说手里这一版撤回了，withdrawOffer 已经把它收回：下面照平常那样查一次，换下替它的那一版。
@@ -2420,7 +2440,6 @@ export function createUpdaterService(
         if (disposed) return cloneSnapshot(snapshot)
         if (currentPhase() !== 'downloaded') withdrawn = true
         else if (mayReplaceDownloaded()) {
-          client.allowDowngrade = isWithdrawn(runtime.currentVersion)
           await checkWithFallback(() => undefined)
         }
       }

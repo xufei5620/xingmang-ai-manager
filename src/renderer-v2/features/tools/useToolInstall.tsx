@@ -298,8 +298,8 @@ export function useToolInstall(options: ToolInstallOptions) {
       else toast.show(`${name}已安装，请点击「确认连接」以使用当前账号`, 'ok')
     } catch (cause) { if (mounted.current && epoch()) throw cause }
   }
-  // 自动连同一份安装只试一次（externalAutoConnectAttemptKey）；登录后那一轮和认出 WorkBuddy 后那一次不同时跑，
-  // 免得两边都去写、后到的那次被主进程拦下来白记一行「没连成」。
+  // 自动连同一份安装只试一次（externalAutoConnectAttemptKey）：登录后那一轮和认出 WorkBuddy 后那一次谁先开始谁连，
+  // 后开始的一方看到记过就跳过，免得两边都去写、后到的那次被主进程拦下来白记一行「没连成」。
   const autoConnectAttempts = useRef(new Set<string>())
   const autoConnecting = useRef(false)
   /**
@@ -319,7 +319,11 @@ export function useToolInstall(options: ToolInstallOptions) {
       // 一家一家来：主进程写配置本来就排一个队，同时发只是一起等。
       for (const status of statuses.filter(externalAutoConnectEligible)) {
         if (!mounted.current || !epoch()) return
-        autoConnectAttempts.current.add(externalAutoConnectAttemptKey(loginScope, status))
+        // 密钥那一轮一写完首页先重画，认出 WorkBuddy 的那一次往往已经在连（还没写完，这里读到的仍是从没配置过）。
+        // 同一份安装只试一次：再连一遍会被主进程拦下，运行日志里多一行「连接失败」，客服看了以为没连上。
+        const attempt = externalAutoConnectAttemptKey(loginScope, status)
+        if (autoConnectAttempts.current.has(attempt)) continue
+        autoConnectAttempts.current.add(attempt)
         const outcome = await toolsApi.autoConnectExternal(status, 'login', epoch)
         if (outcome.kind !== 'connected') continue
         connected = true
@@ -393,7 +397,7 @@ export function useToolInstall(options: ToolInstallOptions) {
     if (!result || !mounted.current || !epoch()) return
     if (result.outcome === 'reconnect') {
       // 弹框前先说一句为什么弹（#1111 第 1 条）：客户点的是「改用当前账号」，看到的却是一个配置框。
-      // 不点按钮名：配置框的主按钮会跟着检测结果在「保存并检测」「保存配置」之间变。
+      // 不点按钮名：配置框的主按钮会跟着检测结果在「检测并保存」「保存配置」之间变。
       toast.show('原连接已不可用，请在弹出的窗口中保存一次，即可改用当前账号', 'neutral')
       setExternalClient(id)
     } else toast.show(result.message, 'ok')

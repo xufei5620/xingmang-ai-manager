@@ -1,6 +1,7 @@
-// 三个外部桌面客户端（Claude Desktop、WorkBuddy、OpenCode）的那一段（#1070 第 3 步，从 system-service.ts 的
+// 外部桌面客户端（Claude Desktop、WorkBuddy）的那一段（#1070 第 3 步，从 system-service.ts 的
 // createSystemService 原样搬来）：盘点、安装、打开、测试连接，写配置和切回官方账号，以及换线路、换 Key 以后
 // 替当前账号写进去的那份跟着换（客户端开着就等它退出再换）。写配置的几件事排同一个队（queueExternalConfigWork）。
+// OpenCode 2026-12-06 下架：检测结果里不再有它，入口在 IPC 那层拒掉，下面认它的几处走不到了（external-client-contract.ts）。
 //
 // 各簇共用的那份在 system-service-context.ts；查当前密钥能用哪些型号由 createSystemService 传进来
 // （ExternalClientRouteServiceDependencies）。这里只 import system-service.ts 的类型。
@@ -212,7 +213,8 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     runtimeLog?.log(level, 'install', event, message, detail)
   }
   // Mac 上 Claude Code 要的是官网那个带签名的程序包，npm 上没有，从星芒的下载站放（跟 Windows 那一半共用一个远程开关）。
-  // 下载那段跟 Windows 一样，工具行说「正在替 Claude Desktop 准备…（35%）」。
+  // 下载那段跟 Windows 一样，工具行说「正在替 Claude Desktop 准备…（35%）」。点「打开」前放一次（prepare）；开机、
+  // 装好或更新好、点「打开」以后、首页检测到它，再在后台补一次（seed，Claude 开着也放），直接从启动台开的也能用上。
   const claudeDesktopMacCodeSeeder = createClaudeDesktopMacCodeSeeder({
     platform,
     fetch: downloadFetch,
@@ -259,7 +261,10 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     onLaunchTiming: (timing) => runtimeLog?.log('info', 'system', 'external-client.launch-timing', '打开桌面客户端前各段用时', { ...timing }),
     onLaunched: (tool, clientPath) => {
       launchedClientPaths.set(tool, clientPath)
-      if (tool === 'claudeDesktop') void claudeDesktopWorkspaceSeeder.seed(clientPath)
+      if (tool !== 'claudeDesktop') return
+      // 点「打开」时它已经开着，前面那次就没放：这会儿在后台补上，它开对话、点「Try again」时就认得到。
+      // 先放小的 Claude Code，再放 1.3 GB 的工作区，不让两样抢一条网。
+      void seedClaudeDesktopMacCode(clientPath).then(() => claudeDesktopWorkspaceSeeder.seed(clientPath)).catch(() => undefined)
     },
     prepareClaudeDesktopLaunch: async (client) => {
       if (platform !== 'darwin') return claudeDesktopCodeSeeder.prepare(client)
@@ -267,8 +272,15 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     },
   })
 
+  // 首页检测到 Claude Desktop 时顺手在后台看一眼它要的 Claude Code 在不在（它自己升了版、上回没放成，都在这里补）。
+  // 开机那阵不抢：等开机那次后台放（seedClaudeDesktopWorkspace）叫过以后才跟着首页检测走。
+  let claudeDesktopMacCodeFollowsScans = false
+  function seedClaudeDesktopMacCode(clientPath: string): Promise<unknown> {
+    return platform === 'darwin' ? claudeDesktopMacCodeSeeder.seed(clientPath) : Promise.resolve()
+  }
+
   let externalConfigQueue: Promise<unknown> = Promise.resolve()
-  // 写配置、切回官方账号、跟着换线路换 Key，改的都是这三家客户端的同一批文件，排同一个队。前一件失败不挡
+  // 写配置、切回官方账号、跟着换线路换 Key，改的都是这几家客户端的同一批文件，排同一个队。前一件失败不挡
   // 后一件（then 的两支都接 work）；队尾吞掉失败只为接着排，调用方照样拿到自己那件的结果或错误。
   function queueExternalConfigWork<T>(work: () => Promise<T>): Promise<T> {
     const task = externalConfigQueue.then(work, work)
@@ -433,6 +445,10 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     // 时不该再发一轮探测（同 latestTraySystem 的取舍）。这份快照就是那一段的
     // 数据源：只在用户自己点检测时更新。
     latestExternalClients = clients
+    const claudeDesktop = clients.find((entry) => entry.tool === 'claudeDesktop')
+    if (claudeDesktopMacCodeFollowsScans && claudeDesktop?.installed && claudeDesktop.path && !claudeDesktop.detectionError) {
+      void seedClaudeDesktopMacCode(claudeDesktop.path)
+    }
     // 下次开机首页先摆它（已知13）。强制重扫与普通扫描可能交错完成，落盘只让后开始的那一轮
     // 覆盖先开始的，同 CLI 那份快照。
     if (started > newestExternalScanSaved) {
@@ -443,7 +459,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   }
   /**
    * 回到星芒窗口时只现看 WorkBuddy 这一家（yoyo 2026-11-18「改」）。只认得出新装的就够了：刚装好的没有星芒那条，
-   * 用不着跟线路、换 Key，整轮检测时再跟。不落盘、不改反馈报告那份快照，那两份都要三家整份。
+   * 用不着跟线路、换 Key，整轮检测时再跟。不落盘、不改反馈报告那份快照，那两份都要每家各一条的整份。
    */
   async function scanExternalClient(tool: ExternalToolId): Promise<ExternalClientStatus> {
     return describeExternalClient(await externalClientRuntime.scanOne(tool))
@@ -465,8 +481,12 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       }
     }
     const status = await (request ? externalClientRuntime.install(tool, forward, request) : externalClientRuntime.install(tool, forward))
-    // 装好或更新好 Claude Desktop 就在后台把它的工作区下好，不等客户点进 Cowork（yoyo 2026-11-20）。
-    if (tool === 'claudeDesktop' && status.installed && status.path && !status.detectionError) void claudeDesktopWorkspaceSeeder.seed(status.path)
+    // 装好或更新好 Claude Desktop 就在后台把它的工作区下好，不等客户点进 Cowork（yoyo 2026-11-20）；Mac 上连它要的
+    // Claude Code 一起放好，客户装完从启动台直接开也能用。
+    if (tool === 'claudeDesktop' && status.installed && status.path && !status.detectionError) {
+      const clientPath = status.path
+      void seedClaudeDesktopMacCode(clientPath).then(() => claudeDesktopWorkspaceSeeder.seed(clientPath)).catch(() => undefined)
+    }
     const described = await describeExternalClient(status)
     // 就地替换而不是追加：这份快照的顺序就是反馈报告与界面读到的顺序。
     latestExternalClients = latestExternalClients?.some((entry) => entry.tool === tool)
@@ -603,12 +623,15 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   }
   /**
    * 开机替已经装着的 Claude Desktop 把工作区下好（升到这一版之前装的、从开始菜单直接打开从不点星芒「打开」的，
-   * 也能补上）。只看这台电脑装没装、装在哪，不看登录、不管开没开；永不抛错，原因只进运行日志。
+   * 也能补上）；Mac 上先放它要的 Claude Code 程序（小，聊天和 Code 都靠它）。只看这台电脑装没装、装在哪，不看登录、
+   * 不管开没开；永不抛错，原因只进运行日志。叫过一次以后，首页每次检测到 Claude Desktop 也在后台看一眼 Claude Code。
    */
   async function seedClaudeDesktopWorkspace(): Promise<void> {
+    claudeDesktopMacCodeFollowsScans = true
     try {
       const status = (await externalClientRuntime.scan()).find((entry) => entry.tool === 'claudeDesktop')
       if (!status?.installed || !status.path || status.detectionError) return
+      await seedClaudeDesktopMacCode(status.path)
       await claudeDesktopWorkspaceSeeder.seed(status.path)
     } catch (error) {
       runtimeLog?.log('warn', 'install', 'claude-desktop.workspace-seed.skipped', '开机没认出 Claude Desktop 装在哪，这次不放工作区', {

@@ -10,6 +10,10 @@
 # 每天北京时间早上 6:17（UTC 22:17，避开整点那一波排队）自动数一次最近 1 天：Cloudflare 只留最近一段，
 # 没人点的那几天过了就再也数不到；1 天的窗口抽样也最少。结果和手动跑一样在那次运行的摘要页上，
 # 日志里也有同样的一份。手动跑照旧，天数自己填。
+#
+# 两个站（0.2.27 起，yoyo 2026-12-03 选「两包」）：星芒站那套包读 xingmang-manager/，历史站那套读
+# xingmang-manager-api/，按站各数一次（作业名后面括号里是哪个站，摘要页上各一份）。每天打卡两套包发到
+# 同一个地址，只在星芒站那一份里数、写明是合在一起的。两个站轮流查，别同时打 Cloudflare 的统计接口。
 name: update-feed-stats
 
 on:
@@ -31,6 +35,11 @@ jobs:
     if: ${{ github.event_name != 'schedule' || github.repository == 'xufei5620/xingmang-ai-manager' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        site: [xm, api]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -45,6 +54,7 @@ jobs:
           CLOUDFLARE_ANALYTICS_TOKEN: ${{ secrets.CLOUDFLARE_ANALYTICS_TOKEN }}
           # 定时运行没有 inputs，固定数 1 天；手动跑用填的天数。
           DAYS: ${{ github.event_name == 'schedule' && '1' || inputs.days }}
+          SITE: ${{ matrix.site }}
         run: |
           set -euo pipefail
-          node scripts/update-feed-stats.cjs --days "$DAYS" | tee -a "$GITHUB_STEP_SUMMARY"
+          node scripts/update-feed-stats.cjs --days "$DAYS" --site "$SITE" | tee -a "$GITHUB_STEP_SUMMARY"

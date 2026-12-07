@@ -9,6 +9,7 @@ import type { AnnouncementReadStore } from './announcement-read-store'
 import type { AnnouncementImageReader } from './announcement-image'
 import { accelerationFailureReason, type AccelerationApi, type AccelerationPreferenceApi } from './acceleration-contract'
 import type { ProviderId } from './catalog'
+import type { PackageSite } from './package-site'
 import type { ManagedKeyReplacementStore } from './managed-key-replacement-store'
 import type { ManagedCliKeyStoreLike } from './account-cli-provisioner'
 import { requestDiagnosticsOf } from './request-diagnostics'
@@ -25,6 +26,7 @@ import type { ProviderConfigRoots } from './codex-home'
 import type { UpdateSnapshot, UpdaterService } from './updater'
 import type { RelayBackendClient, RelayNotice } from './relay-backend'
 import type { AccountGroupHints } from './managed-cli-groups'
+import type { XingmangImageMcpReport } from './xingmang-ai-skill'
 import type { CliModelHints } from './cli-model-defaults'
 import type { RemoteFeatureGate } from './remote-feature-gate'
 import type { AiAssetStore } from './ai-asset-store'
@@ -52,7 +54,7 @@ import type { RuntimeLogStore } from './runtime-log'
 import type { ExternalShellLauncher } from './system-shell'
 import type { SensitiveClipboard } from './sensitive-clipboard'
 import type { NetworkSettingsKind, ProxyBypassOutcome } from './proxy-bypass'
-import type { StaleProxyClearResult } from './stale-proxy-environment'
+import type { ClosedProxyHint, StaleProxyClearResult } from './stale-proxy-environment'
 import type { DiagnosticFixKind, DiagnosticFixResult } from './diagnostic-fixes'
 import type { InvoicePortalWindowController } from './invoice-portal-window'
 import type { PaymentWindowController } from './payment-window'
@@ -157,6 +159,8 @@ export interface IpcRegistrationOptions {
     exportLatest(): string
     /** 检查页「清掉这条旧设置」；缺省 = stale-proxy-environment.ts 的真实现。 */
     clearStaleProxy?(): Promise<StaleProxyClearResult>
+    /** 开机那张失效代理提示；缺省 = stale-proxy-environment.ts 的真实现（读本进程环境）。 */
+    closedProxyHint?(): Promise<ClosedProxyHint | null>
     /** 检查页「停用此设置」「删除这些设置」；缺省 = 不支持，点了报一句中文（旧行为无此按钮）。 */
     fix?(kind: DiagnosticFixKind): Promise<DiagnosticFixResult>
     /** 反馈报告「最近一次自检」那段有没有结果；缺省 = 不知道，预览报告时不提醒先去检查。 */
@@ -223,6 +227,11 @@ export interface IpcRegistrationOptions {
    * platform:get-capabilities 叠上 processElevated，界面不再说会弹授权窗口。缺省 = 不是（旧行为）。
    */
   windowsProcessElevated?: boolean
+  /**
+   * 这一包是哪个站的（package-site.ts，读自包里的 package.json）。为 'api' 时 platform:get-capabilities
+   * 叠上 packageSite，界面换成历史站的几样默认值。缺省 = 星芒站那套（旧行为）。
+   */
+  packageSite?: PackageSite
   /** 见 electron/proxy-bypass.ts；不传 = 不绕（测试与旧调用方）。 */
   bypassBrokenProxy?(): Promise<ProxyBypassOutcome>
   openNetworkSettings?(kind: NetworkSettingsKind): Promise<boolean>
@@ -350,7 +359,11 @@ export interface IpcRegistrationOptions {
   xingmangAiSkill?: {
     bundledRoot: string
     userHome: string
-    syncImageMcp?: (input: { skillDirectory: string; officialCodex: boolean }) => Promise<string[]>
+    syncImageMcp?: (input: { skillDirectory: string; officialCodex: boolean }) => Promise<string[] | XingmangImageMcpReport>
+    /** 能跑画图脚本的 Node，给技能文件夹里的启动入口用；缺省 = 不写启动入口。 */
+    resolveScriptNode?: () => Promise<string | null>
+    /** 管理工具的版本号，画图脚本放进请求的 User-Agent；缺省 = 不写。 */
+    clientVersion?: string
   }
 }
 

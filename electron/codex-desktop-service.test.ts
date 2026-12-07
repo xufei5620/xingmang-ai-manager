@@ -10,6 +10,7 @@ import { scanPowerShell, unbalancedBracket } from './powershell-script-scan.test
 import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } from './powershell-constrained-language'
 import { AppSettingsStore } from './app-settings'
 import { InstallationQueue } from './installation-queue'
+import { installationQueueWaitingMessage } from './installation-queue-copy'
 import { createAccountWorkGate } from './account-work-gate'
 import { CommandRunnerError } from './command-runner'
 import { InstallCancelledError, isInstallCancelledError } from './install-cancellation'
@@ -1949,6 +1950,12 @@ describe('initialCodexDesktopChineseLocale', () => {
     expect(initialCodexDesktopChineseLocale({ injectChinese: true }, true)?.status).toBe('failed')
     expect(initialCodexDesktopChineseLocale({ injectChinese: true }, false)?.status).toBe('restart-required')
   })
+
+  it('does not ask to restart an already open Codex when the patch was only given by default', () => {
+    // Most often 星芒 patched it on the previous open; a reminder on every click would only nag.
+    expect(initialCodexDesktopChineseLocale({ injectChinese: true, chineseByDefault: true }, false)).toBeUndefined()
+    expect(initialCodexDesktopChineseLocale({ injectChinese: true, chineseByDefault: true }, true)?.status).toBe('failed')
+  })
 })
 
 describe('Codex Desktop launch acceleration', () => {
@@ -2399,8 +2406,9 @@ describe('Codex Desktop install on macOS', () => {
     const error = await Promise.race([install, Promise.resolve('still waiting for the install ahead')])
     expect(isInstallCancelledError(error)).toBe(true)
     expect((error as Error).message).toBe('Codex 桌面端安装已取消')
-    expect(f.progress()).toEqual([['error', null, 'Codex 桌面端安装已取消']])
-    expect(queue.snapshot()).toEqual({ activeKey: 'cli:install:claude', pendingKeys: [] })
+    // 排着队时卡片写「排队中」（yoyo 2026-12-04「排队字改」），取消后最后一句是「已取消」。
+    expect(f.progress()).toEqual([['queued', null, installationQueueWaitingMessage], ['error', null, 'Codex 桌面端安装已取消']])
+    expect(queue.snapshot()).toEqual({ activeKeys: ['cli:install:claude'], pendingKeys: [] })
     expect(f.installMacosDesktopApp).not.toHaveBeenCalled()
     expect(f.service.cancelCodexDesktopInstall().cancelled).toBe(false)
     release()

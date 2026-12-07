@@ -302,7 +302,7 @@ test('annotations sit on the changed line, escape their properties and stop at t
   for (const note of notes) assert.equal(note.split('\n').length, 1)
 })
 
-test('the range comes from a pull_request_target event and anything malformed is refused', () => {
+test('the range comes from a pull_request event and anything malformed is refused', () => {
   const event = (pull) => ({ pull_request: { number: 12, base: { sha: SHA_A }, head: { sha: SHA_B.toUpperCase() }, ...pull } })
   assert.deepEqual(pullRequestRange(event()), { number: 12, base: SHA_A, head: SHA_B })
   for (const number of ['12', 0, -1, 1.5, undefined]) assert.throws(() => pullRequestRange(event({ number })), /PR 编号/)
@@ -346,7 +346,7 @@ test('in Actions the report reads main, fetches the pull request ref and writes 
   writeFiles(author, { '.github/workflows/quality.yml': qualityBase.replace('      - run: check audit\n', '') })
   const head = commitAll(author, 'pull request')
   git(author, ['push', '-q', origin, 'HEAD:refs/pull/42/head'])
-  // Like actions/checkout on pull_request_target: main, not the pull request.
+  // Like the workflow's checkout pinned to base.sha: main, not the pull request.
   git(directory, ['clone', '-q', origin, checkout])
 
   const eventPath = path.join(directory, 'event.json')
@@ -369,10 +369,11 @@ test('in Actions the report reads main, fetches the pull request ref and writes 
 test('the reminder runs from main, never runs pull request code and never blocks a merge', () => {
   const text = fs.readFileSync(workflowPath, 'utf8')
   const workflow = YAML.parse(text)
-  // Only pull_request_target takes the workflow and the checkout from the base
-  // branch; with pull_request the change under review could rewrite its judge.
-  assert.deepEqual(Object.keys(workflow.on), ['pull_request_target'])
-  assert.deepEqual(workflow.on.pull_request_target.branches, ['main'])
+  // Not pull_request_target: since 2026-12-02 GitHub blocks it by default in
+  // public repositories, and every run of this check ended in startup_failure
+  // before it ran a single step.
+  assert.deepEqual(Object.keys(workflow.on), ['pull_request'])
+  assert.deepEqual(workflow.on.pull_request.branches, ['main'])
   assert.deepEqual(workflow.permissions, { contents: 'read' })
   assert.doesNotMatch(YAML.stringify(workflow), /secrets\.|environment:/)
 
@@ -383,10 +384,11 @@ test('the reminder runs from main, never runs pull request code and never blocks
   assert.equal(job['continue-on-error'], undefined)
   assert.ok(job['timeout-minutes'] > 0)
   const checkout = job.steps.find((step) => String(step.uses || '').startsWith('actions/checkout@'))
-  // No `ref`: the default on pull_request_target is the base branch. Pointing
-  // it at the pull request would put its code in the workspace of a job that
-  // holds the base repository's token.
-  assert.equal(checkout.with.ref, undefined)
+  // On pull_request the default checkout is the merge with the pull request,
+  // whose copy of the guard list and the script could quietly rewrite the
+  // judge. Pinning base.sha keeps both on main's copy and keeps pull request
+  // code out of the workspace.
+  assert.equal(checkout.with.ref, '${{ github.event.pull_request.base.sha }}')
   assert.equal(checkout.with.repository, undefined)
   assert.equal(checkout.with['persist-credentials'], false)
   for (const step of job.steps) {

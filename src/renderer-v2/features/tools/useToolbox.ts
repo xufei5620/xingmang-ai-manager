@@ -79,13 +79,14 @@ export function withExternalStatus(statuses: ExternalClientStatus[], next: Exter
  * 引导页只有一条进度条。「安装」把运行环境和工具串成一次任务后，第几步由工具
  * 那个任务的那句话说（先开的任务排在前面），下载进度只有运行环境那个任务报得出，
  * 所以文案取第一个任务、百分比取第一个报了数的。一个数都没有时不画进度条，
- * 引导页那句「正在安装工具，请稍候」照旧在。
+ * 但那句话照样给：微软商店下载、弹授权窗口前那句都不带百分比，原来引导里一句都看不到，
+ * 客户突然看到授权窗口不知道是什么（yoyo 2026-12-02 真机）。
  */
-export function guideJobProgress(jobs: Record<string, ToolJob>): { label: string; percent: number } | undefined {
+export function guideJobProgress(jobs: Record<string, ToolJob>): { label: string; percent?: number } | undefined {
   const running = Object.values(jobs)
+  if (running.length === 0) return undefined
   const percent = running.find((job) => typeof job.percent === 'number')?.percent
-  if (running.length === 0 || percent === undefined) return undefined
-  return { label: running[0].label, percent }
+  return percent === undefined ? { label: running[0].label } : { label: running[0].label, percent }
 }
 
 export function useToolbox(bridge: XingmangApi | null, enabled: boolean, scope: string) {

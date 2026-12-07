@@ -2,11 +2,13 @@ import { useEffect, useRef, useState, type FocusEvent, type ReactNode } from 're
 import { ArrowRight, CircleAlert, Copy, ExternalLink, Eye, EyeOff, Headset, Info, KeyRound, LogIn, Mail, RefreshCw, RotateCcw, UserPlus } from 'lucide-react'
 import type { AccountLoginResult, AccountStatus, LegalDocumentKind } from '../../../../electron/ipc-contract'
 import { normalizeEmailVerificationCode } from '../../../../electron/email-verification-code'
-import { Button, Confirm, Dialog, Input, Segment } from '../../ui'
+import { Button, Confirm, Dialog, Input } from '../../ui'
 import { sessionOnlyLoginNotice } from '../app/remembered-login'
 import { currentWindowOs } from '../app/window-os'
 import { useLatestRequest } from '../../latest-request'
+import type { PackageSite } from '../../../../electron/package-site'
 import { getAuthApi, type AccountSiteId, type AuthApi } from './api'
+import { packageAccountCopy } from './package-accounts'
 import { LegalDocument } from './LegalDocument'
 import { isUsernameTakenError } from './account-errors'
 import { accountSources, authFailure, authOfflineMessage, isEmail, isTwoFactorChallenge, isTwoFactorExpired, normalizeEmail, normalizeLoginAccount, parseInviteCode, parseRecoveryCode, parseTwoFactorCode, passwordChangeOutcomeUnknown, registrationStatusFailure, requiresBrowserAuthentication, sessionMatchesLogin, suggestEmailCorrection, usernameFromEmail, validateNewPassword, validateRegistration, type AuthFailureKind, type RegistrationDraft, type RegistrationErrors } from './state'
@@ -48,7 +50,11 @@ export interface AuthFlowProps {
   api?: AuthApi
   initialMode?: AuthMode
   initialIdentifier?: string
-  initialSiteId?: AccountSiteId
+  /**
+   * 这一套包是哪个站的（package-site.ts）：定登录框认哪种账号、能不能注册、底部指去另一套下载页那行字。
+   * 缺省 = 星芒站那套。
+   */
+  packageSite?: PackageSite
   initialInviteCode?: string
   onAuthenticated: (result: AccountLoginResult, options?: { rememberError?: string; notice?: string }) => void
   onClose: () => void
@@ -63,15 +69,14 @@ export interface AuthFlowProps {
   sessionOnly?: boolean
 }
 
-export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdentifier = '', initialSiteId = 'solov', initialInviteCode = '', onAuthenticated, onClose, onHelp, onRelaunch, connectionSettings, notice, sessionOnly = false }: AuthFlowProps) {
+export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdentifier = '', packageSite, initialInviteCode = '', onAuthenticated, onClose, onHelp, onRelaunch, connectionSettings, notice, sessionOnly = false }: AuthFlowProps) {
   const [api] = useState(() => providedApi ?? getAuthApi())
-  const [mode, setMode] = useState<AuthMode>(initialMode)
-  const [siteId, setSiteId] = useState<AccountSiteId>(initialMode === 'register' ? 'solov' : initialSiteId)
+  // 两套包各认一种账号（yoyo 2026-12-04）：登录框不再给账号来源切换，登的、找回的都是这套包认的那一种；
+  // 只有星芒站那套能注册，历史站那套点进来的「注册」一律落在登录。
+  const packageAccounts = packageAccountCopy(packageSite)
+  const siteId: AccountSiteId = packageAccounts.accountSite
+  const [mode, setMode] = useState<AuthMode>(initialMode === 'register' && !packageAccounts.registration ? 'login' : initialMode)
   const source = accountSources[siteId]
-  // 2026-08 后端统一之后新注册的都是星芒账号，「历史账号」只剩老用户用得上：默认收起，
-  // 点底部那行才出现来源切换。收起不等于换默认——默认仍是星芒账号，只发选中的那一站。
-  const [sourceOpen, setSourceOpen] = useState(initialSiteId !== 'solov')
-  const sourceVisible = sourceOpen || siteId !== 'solov'
   const [legal, setLegal] = useState<LegalDocumentKind | null>(null)
   const [routesOpen, setRoutesOpen] = useState(false)
   const [routesBusy, setRoutesBusy] = useState(false)
@@ -201,24 +206,11 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
     setNewPassword(''); setTempShown(false); setChosen({ password: '', confirm: '' }); setChosenErrors({}); setRecovered(null); setReveal(false); setCopyFallback(false)
   }
 
-  const changeSource = (value: string) => {
-    if (locked.current || (value !== 'solov' && value !== 'solov-api') || value === siteId) return
-    epoch.invalidate()
-    setSiteId(value); setPassword(''); setRemember(false); setError(''); setMessage(''); setFailure(null); setBrowserAuthentication(false); leaveTwoFactor()
-    setRecoveryStep(1); setRecoveryText(''); clearRecoveredPassword()
-    loginTouched.current = false
-  }
-
-  const openHistorySource = () => {
-    if (locked.current) return
-    setSourceOpen(true); changeSource('solov-api')
-  }
-
   const changeMode = (next: AuthMode, nextIdentifier?: string) => {
-    if (locked.current) return
+    if (locked.current || (next === 'register' && !packageAccounts.registration)) return
     epoch.invalidate()
     setMode(next); setError(''); setMessage(''); setFailure(null); setBrowserAuthentication(false); setFieldErrors({}); leaveTwoFactor(); clearRecoveredPassword()
-    if (next === 'register') { setSiteId('solov'); setPassword(''); setRemember(false) }
+    if (next === 'register') { setPassword(''); setRemember(false) }
     if (nextIdentifier !== undefined) { setIdentifier(nextIdentifier); setPassword(''); loginTouched.current = true }
     if (next === 'recovery') { setRecoveryStep(1); const email = normalizeLoginAccount(identifier); if (isEmail(email)) setRecoveryEmail(email) }
   }
@@ -540,7 +532,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const forgotInline = Boolean(failure && exitsVisible && failure.kind === 'credentials' && mode === 'login' && !twoFactor && source.supportsPasswordReset)
   const exitButtons = failure && exitsVisible ? [
     ['offline', 'unreachable', 'network', 'unknown'].includes(failure.kind) && isRetryableAction(failure.action) && <Button key="retry" size="xs" icon={RefreshCw} disabled={busy} onClick={() => { if (isRetryableAction(failure.action)) retryFailure(failure.action) }} testId="auth-exit-retry">重试</Button>,
-    failure.kind === 'credentials' && mode === 'login' && !twoFactor && <Button key="register" size="xs" icon={UserPlus} disabled={busy} onClick={() => changeMode('register')} testId="auth-exit-register">没有账号？立即注册</Button>,
+    failure.kind === 'credentials' && mode === 'login' && !twoFactor && packageAccounts.registration && <Button key="register" size="xs" icon={UserPlus} disabled={busy} onClick={() => changeMode('register')} testId="auth-exit-register">没有账号？立即注册</Button>,
     failure.kind === 'code' && mode === 'register' && status?.emailVerificationEnabled && <Button key="code" size="xs" icon={Mail} disabled={busy || Boolean(registerCooldown.seconds)} onClick={sendVerification} testId="auth-exit-code">{registerCooldown.seconds ? `${registerCooldown.seconds} 秒后重新获取` : '重新获取验证码'}</Button>,
     failure.kind === 'taken' && mode === 'register' && <Button key="login" size="xs" icon={LogIn} disabled={busy} onClick={() => changeMode('login', normalizeEmail(registration.email))} testId="auth-exit-login">使用该邮箱登录</Button>,
     failure.kind === 'taken' && mode === 'register' && <Button key="forgot" size="xs" icon={KeyRound} disabled={busy} onClick={() => goRecovery(normalizeEmail(registration.email))} testId="auth-exit-forgot">找回密码</Button>,
@@ -570,16 +562,14 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
               : !tempShown ? <Button variant="primary" loading={busy} onClick={submitNewPassword} testId="forgot-set-submit">{busy ? '正在登录…' : '设好并登录'}</Button>
                 : recovered ? <Button variant="primary" icon={ArrowRight} loading={busy} onClick={continueWithTempPassword} testId="forgot-continue">继续</Button>
                   : <Button variant="primary" loading={busy} onClick={loginWithTempPassword} testId="forgot-finish">{busy ? '正在登录…' : '用临时密码登录'}</Button>
-  const switchSource = !sourceVisible && (mode === 'login' || (mode === 'recovery' && recoveryStep === 1))
   const routesLink = Boolean(connectionSettings) && !(mode === 'recovery' && recoveryStep === 3)
   const alternatives = twoFactor ? [link(twoFactor.backup ? '用验证器里的数字' : '手机不在身边？用备用码登录', 'login-2fa-switch', switchTwoFactorInput)]
     : [
-      mode === 'login' && siteId === 'solov' && <span key="register">没有账号？{link('注册新账号', 'login-register', () => changeMode('register'))}</span>,
+      mode === 'login' && packageAccounts.registration && <span key="register">没有账号？{link('注册新账号', 'login-register', () => changeMode('register'))}</span>,
       mode === 'register' && <span key="login">已有账号？{link('前往登录', 'register-login', () => changeMode('login'))}</span>,
       // 第 3 步离开前临时密码还没给客户看过，回登录框会把人锁在外面；那一步的出口是「先不设」。
       mode === 'recovery' && (!source.supportsPasswordReset || recoveryStep < 3) && <span key="back">已想起密码？{link('返回登录', 'forgot-back-login', () => changeMode('login', recoveryEmail.trim()))}</span>,
       recoveryResetStep && recoveryStep === 3 && !tempShown && <span key="temp">{link('暂不设置，使用系统生成的临时密码', 'forgot-use-temp', showTempPassword)}</span>,
-      switchSource && <span key="source">{link(mode === 'login' ? '用历史账号登录' : '找回历史账号的密码', 'auth-source-expand', openHistorySource)}</span>,
       routesLink && <span key="routes">{link('切换连接线路', 'auth-connection-settings', () => setRoutesOpen(true))}</span>,
     ].filter(Boolean)
   const footer = <div className="auth-foot">{primary}{alternatives.length > 0 && <div className="auth-alt">{alternatives}</div>}</div>
@@ -592,7 +582,6 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   return <><Dialog open title={title} width={480} onClose={twoFactor ? leaveTwoFactorStep : close} closeTestId={closeTestId} busy={busy} dirty={dirty} testId={`${mode === 'recovery' ? 'forgot-password' : mode}-dialog`} footer={footer}>
     <div className="auth-form" aria-busy={busy} data-busy={busy} onKeyDown={(event) => { if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.target instanceof HTMLButtonElement || event.target instanceof HTMLTextAreaElement || busy) return; event.preventDefault(); if (twoFactor) submitTwoFactor(); else if (mode === 'login') submitLogin(); else if (mode === 'register') submitRegistration(); else if (recoveryStep === 1) sendReset(); else if (recoveryStep === 2) submitReset(); else if (!tempShown) submitNewPassword() }}>
       {notice}
-      {mode !== 'register' && sourceVisible && !twoFactor && !(mode === 'recovery' && recoveryStep === 3) && <div className="auth-source"><span className="auth-source-label">账号来源</span><Segment label="账号来源" value={siteId} onChange={changeSource} testId="auth-source" options={Object.entries(accountSources).map(([value, entry]) => ({ value, label: entry.label, disabled: busy }))} /></div>}
       {twoFactor && <>
         <p className="auth-lead" data-testid="login-2fa-hint">{twoFactor.backup ? '请输入一个未使用过的备用码。' : '请打开手机验证器，输入星芒账号对应的 6 位数字。'}</p>
         {field(twoFactor.backup ? '备用码' : '验证码', 'login-2fa-code', twoFactorCode, setTwoFactorCode, { autoComplete: twoFactor.backup ? 'off' : 'one-time-code', placeholder: twoFactor.backup ? '备用码' : '6 位数字', maxLength: 64, mono: true })}
@@ -607,6 +596,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
         {statusError && <div className="auth-status-error" role="alert"><p className="auth-error" data-testid="register-status-error"><CircleAlert size={15} aria-hidden="true" /><span>{statusError}</span></p><Button size="sm" icon={RefreshCw} onClick={() => setStatusRevision((value) => value + 1)} testId="register-status-retry">重新读取</Button></div>}
         {!status && !statusError && <p className="auth-hint" role="status" data-testid="register-status-loading">{statusRetrying ? '网络响应较慢，正在重试…' : '正在准备注册…'}</p>}
         {status && (!status.registerEnabled || !status.passwordRegisterEnabled) && <p className="auth-error" role="alert"><CircleAlert size={15} aria-hidden="true" /><span>目前暂未开放账号注册</span></p>}
+        {status?.turnstileCheckEnabled && <div className="auth-note auth-register-turnstile" role="status" data-testid="register-turnstile-notice"><Info size={15} aria-hidden="true" /><div><span>当前注册需要安全验证，需在浏览器中前往官网完成注册，注册后再回到星芒登录即可。</span><div><Button size="xs" variant="secondary" icon={ExternalLink} disabled={busy} onClick={openAccountWebsite} testId="register-open-website">前往官网注册</Button></div></div></div>}
         {field('邮箱', 'register-email', registration.email, updateEmail, { type: 'email', autoComplete: 'email', placeholder: '常用邮箱（如 QQ 邮箱）', error: fieldErrors.email, onBlur: checkEmailOnLeave, addon: status?.emailVerificationEnabled ? <Button size="xs" onClick={sendVerification} disabled={busy || Boolean(registerCooldown.seconds)} testId="register-send-code">{registerCooldown.seconds ? `${registerCooldown.seconds} 秒后重发` : '获取验证码'}</Button> : undefined })}
         {emailSuggestion && <p className="auth-typo" role="status" data-testid="register-email-suggestion">您是否要填写 <b>{emailSuggestion}</b>？{link('使用此地址', 'register-email-fix', () => updateEmail(emailSuggestion, true))}{typoConfirmedEmail === normalizeEmail(registration.email) && ` 如确认无误，请再次点击「${status?.emailVerificationEnabled ? '获取验证码' : '注册并登录'}」。`}</p>}
         <div className="auth-two-fields">{status?.emailVerificationEnabled && field('验证码', 'register-code', registration.code, (value) => updateRegistration('code', value), { autoComplete: 'one-time-code', placeholder: '邮件里的 6 位验证码', mono: true, error: fieldErrors.code })}{field('用户名', 'register-user', registration.username, updateUsername, { autoComplete: 'username', placeholder: '最多 20 位', error: fieldErrors.username, maxLength: 20 })}</div>

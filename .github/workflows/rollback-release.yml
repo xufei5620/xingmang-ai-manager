@@ -5,6 +5,11 @@
 # 备份由 publish-release 在每次发布时写到 manifests/<版本>/，所以只能退回到「在这个
 # 工作流上线之后发布过、或者在那之后被新版本覆盖掉」的版本。操作步骤见
 # docs/SERVICE-STATUS.md「坏版本回退」。
+#
+# 两个站（0.2.27 起，yoyo 2026-12-03 选「两包」）：星芒站那套包在 xingmang-manager/，历史站那套在
+# xingmang-manager-api/，清单、备份、状态文件各是各的。「退哪套包」默认两套都退，每个站照上面那样各退
+# 各的。历史站的备份从 0.2.27 起才有：退到更早的版本时，历史站那边报「没有备份」、保持不动。历史站
+# 那套的安装包不在 GitHub Release 上，没签过名的备份补不了签，只认发布时就签好的（0.2.27 起都是）。
 name: rollback-release
 
 on:
@@ -14,6 +19,14 @@ on:
         description: 退回到哪个版本（例 0.2.9，必须比线上的旧）
         type: string
         required: true
+      site:
+        description: 退哪套包（0.2.27 起每版出星芒站、历史站两套包，各有各的更新清单）
+        type: choice
+        default: 'both: 两套包都退（平时选这个）'
+        options:
+          - 'both: 两套包都退（平时选这个）'
+          - 'xm: 只退星芒站那套包'
+          - 'api: 只退历史站那套包'
 
 permissions:
   contents: read
@@ -31,6 +44,8 @@ jobs:
     timeout-minutes: 30
     env:
       OBJECT_PREFIX: xingmang-manager
+      # 历史站那套包的前缀（文件开头「两个站」），和 publish-release 的一致。
+      API_OBJECT_PREFIX: xingmang-manager-api
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -60,84 +75,119 @@ jobs:
 
       - name: Resolve the update feed address
         id: feed
+        env:
+          SITE_CHOICE: ${{ inputs.site }}
         run: |
           set -euo pipefail
+          case "${SITE_CHOICE%%:*}" in
+            both) sites='xm api' ;;
+            xm) sites='xm' ;;
+            api) sites='api' ;;
+            *) echo "::error::看不懂要退哪套包（$SITE_CHOICE），什么也没改"; exit 1 ;;
+          esac
           base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version)")
-          echo "base=${base%/}" >> "$GITHUB_OUTPUT"
+          api_base=$(node -p "require('./scripts/update-release-utils.cjs').resolveUpdateUrlForVersion(require('./package.json').version, 'api')")
+          {
+            echo "sites=$sites"
+            echo "base=${base%/}"
+            echo "api_base=${api_base%/}"
+          } >> "$GITHUB_OUTPUT"
 
-      # 每个平台：读线上清单的版本、取回备份、核对备份确实是要退回的旧版本，再把它
-      # 引用的安装包完整下载核一遍。哪一步不对都停下，此刻线上什么都还没改。
+      # 每个站的每个平台：读线上清单的版本、取回备份、核对备份确实是要退回的旧版本，再把它
+      # 引用的安装包完整下载核一遍。哪一步不对都停下，此刻两个站线上什么都还没改。
+      # 星芒站的结果写进 platforms / withdrawn，历史站的写进 api_platforms / api_withdrawn。
       - name: Check the backups before touching anything
         id: plan
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
+          API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
           TO_VERSION: ${{ inputs.to_version }}
           GH_TOKEN: ${{ github.token }}
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           target=$(node -e "console.log(require('./scripts/rollback-release.cjs').requirePlainVersion(process.env.TO_VERSION, '要退回的版本'))")
-          mkdir -p "$RUNNER_TEMP/restore"
-          withdrawn=""
-          platforms=""
-          # Linux 两个架构各一份清单；Linux 开关没开过、线上没有它们时照样 404 跳过。
-          for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
-            code=$(curl --silent --show-error --max-time 60 --output "$RUNNER_TEMP/live-$manifest" --write-out '%{http_code}' "$PUBLIC_BASE/$manifest")
-            if [ "$code" = 404 ]; then echo "线上没有 $manifest，跳过这个平台"; continue; fi
-            [ "$code" = 200 ] || { echo "::error::读取线上 $manifest 失败（HTTP $code）"; exit 1; }
-            live=$(node scripts/rollback-release.cjs version --manifest "$RUNNER_TEMP/live-$manifest" --name "$manifest")
-            # 各平台分开判断（#547）：只有一边升到了坏版本时，另一边线上本来就是要退回
-            # 的那一版，跳过它，别让它连带挡住另一边的回退。线上比目标还旧照样报错停下。
-            action=$(node scripts/rollback-release.cjs plan --live "$live" --expect "$target")
-            if [ "$action" = skip ]; then
-              echo "$manifest：线上已经是 $target，这个平台不用退回"
-              continue
-            fi
-            code=$(curl --silent --show-error --max-time 60 --output "$RUNNER_TEMP/restore/$manifest" --write-out '%{http_code}' "$PUBLIC_BASE/manifests/$target/$manifest")
-            if [ "$code" = 404 ]; then
-              echo "::warning::没有 $target 的 $manifest 备份，这个平台保持线上的 $live 不动"
-              rm -f "$RUNNER_TEMP/restore/$manifest"
-              continue
-            fi
-            [ "$code" = 200 ] || { echo "::error::读取 $target 的 $manifest 备份失败（HTTP $code）"; exit 1; }
-            # 完整下载备份引用的每个安装包，核大小、SHA-512 与 blockmap（#494）。只 HEAD
-            # 一下确认「在」不够：200 但内容已被同名覆盖的安装包，要等清单换过去之后的端到端
-            # 复核才暴露，那时撤回名单和根目录清单都已经改了。
-            node scripts/rollback-release.cjs verify --manifest "$RUNNER_TEMP/restore/$manifest" --name "$manifest" \
-              --expect "$target" --live "$live" --base "$PUBLIC_BASE"
-            # 新客户端只装带发布者签名的 Windows 包和 Linux 包。加签名之前发的老版本备份没有
-            # 签名，要和 GitHub Release 上同版本的安装包逐字节对上才补签（见
-            # scripts/update-manifest-signature.cjs）；已经带签名的只验签。Linux 从第一次对外
-            # 发起清单就带签名，正常只走验签那条。下载失败不在这里判：备份本来就带签名时用不到
-            # 它，用得到时脚本会说清楚缺什么。
-            case "$manifest" in
-              latest.yml) release_assets='*Setup.exe' ;;
-              latest-linux.yml|latest-linux-arm64.yml) release_assets='*.deb' ;;
-              *) release_assets='' ;;
+          planned="$RUNNER_TEMP/rollback-plan"
+          : > "$planned"
+          anything=''
+          for site in $SITES; do
+            case "$site" in
+              xm) base=$PUBLIC_BASE; label=''; key='' ;;
+              api) base=$API_PUBLIC_BASE; label='历史站'; key='api_' ;;
+              *) echo "::error::不认识的站：$site，什么也没改"; exit 1 ;;
             esac
-            if [ -n "$release_assets" ]; then
-              mkdir -p "$RUNNER_TEMP/release-assets"
-              gh release download "v$target" --repo "$GITHUB_REPOSITORY" --pattern "$release_assets" \
-                --dir "$RUNNER_TEMP/release-assets" --clobber || echo "::warning::没能从 GitHub Release 下载 v$target 的安装包"
-              node scripts/update-manifest-signature.cjs rollback --manifest "$RUNNER_TEMP/restore/$manifest" \
-                --release-dir "$RUNNER_TEMP/release-assets"
-            fi
-            echo "$manifest：线上 $live → 退回 $target"
-            withdrawn="$withdrawn $live"
-            platforms="$platforms $manifest"
+            if [ "$site" = api ]; then echo "== 历史站那套包"; else echo "== 星芒站那套包"; fi
+            restore="$RUNNER_TEMP/restore/$site"
+            mkdir -p "$restore"
+            withdrawn=""
+            platforms=""
+            # Linux 两个架构各一份清单；Linux 开关没开过、线上没有它们时照样 404 跳过。
+            for manifest in latest.yml latest-mac.yml latest-linux.yml latest-linux-arm64.yml; do
+              code=$(curl --silent --show-error --max-time 60 --output "$RUNNER_TEMP/$site-live-$manifest" --write-out '%{http_code}' "$base/$manifest")
+              if [ "$code" = 404 ]; then echo "${label}线上没有 $manifest，跳过这个平台"; continue; fi
+              [ "$code" = 200 ] || { echo "::error::读取${label}线上 $manifest 失败（HTTP $code）"; exit 1; }
+              live=$(node scripts/rollback-release.cjs version --manifest "$RUNNER_TEMP/$site-live-$manifest" --name "$manifest")
+              # 各平台分开判断（#547）：只有一边升到了坏版本时，另一边线上本来就是要退回
+              # 的那一版，跳过它，别让它连带挡住另一边的回退。线上比目标还旧照样报错停下。
+              action=$(node scripts/rollback-release.cjs plan --live "$live" --expect "$target")
+              if [ "$action" = skip ]; then
+                echo "${label}$manifest：线上已经是 $target，这个平台不用退回"
+                continue
+              fi
+              code=$(curl --silent --show-error --max-time 60 --output "$restore/$manifest" --write-out '%{http_code}' "$base/manifests/$target/$manifest")
+              if [ "$code" = 404 ]; then
+                echo "::warning::${label}没有 $target 的 $manifest 备份，这个平台保持线上的 $live 不动"
+                rm -f "${restore:?}/$manifest"
+                continue
+              fi
+              [ "$code" = 200 ] || { echo "::error::读取${label} $target 的 $manifest 备份失败（HTTP $code）"; exit 1; }
+              # 完整下载备份引用的每个安装包，核大小、SHA-512 与 blockmap（#494）。只 HEAD
+              # 一下确认「在」不够：200 但内容已被同名覆盖的安装包，要等清单换过去之后的端到端
+              # 复核才暴露，那时撤回名单和根目录清单都已经改了。
+              node scripts/rollback-release.cjs verify --manifest "$restore/$manifest" --name "$manifest" \
+                --expect "$target" --live "$live" --base "$base"
+              # 新客户端只装带发布者签名的 Windows 包和 Linux 包。加签名之前发的老版本备份没有
+              # 签名，要和 GitHub Release 上同版本的安装包逐字节对上才补签（见
+              # scripts/update-manifest-signature.cjs）；已经带签名的只验签。Linux 从第一次对外
+              # 发起清单就带签名，正常只走验签那条。下载失败不在这里判：备份本来就带签名时用不到
+              # 它，用得到时脚本会说清楚缺什么。
+              # 历史站那套的安装包不在 GitHub Release 上，拿什么都对不上，只验签：它的备份从 0.2.27
+              # 起，发布时就签好了。
+              release_assets=''
+              case "$site:$manifest" in
+                xm:latest.yml) release_assets='*Setup.exe' ;;
+                xm:latest-linux.yml|xm:latest-linux-arm64.yml) release_assets='*.deb' ;;
+                api:latest.yml|api:latest-linux.yml|api:latest-linux-arm64.yml)
+                  node scripts/update-manifest-signature.cjs verify --manifest "$restore/$manifest" ;;
+              esac
+              if [ -n "$release_assets" ]; then
+                mkdir -p "$RUNNER_TEMP/release-assets"
+                gh release download "v$target" --repo "$GITHUB_REPOSITORY" --pattern "$release_assets" \
+                  --dir "$RUNNER_TEMP/release-assets" --clobber || echo "::warning::没能从 GitHub Release 下载 v$target 的安装包"
+                node scripts/update-manifest-signature.cjs rollback --manifest "$restore/$manifest" \
+                  --release-dir "$RUNNER_TEMP/release-assets"
+              fi
+              echo "${label}$manifest：线上 $live → 退回 $target"
+              withdrawn="$withdrawn $live"
+              platforms="$platforms $manifest"
+            done
+            if [ -n "$platforms" ]; then anything=1; fi
+            # 两个站都核完才写出结论：哪个站停在上面，两边都不会动。
+            echo "${key}withdrawn=$(echo $withdrawn | tr ' ' '\n' | sort -u | tr '\n' ' ')" >> "$planned"
+            echo "${key}platforms=$platforms" >> "$planned"
           done
-          if [ -z "$platforms" ]; then
+          if [ -z "$anything" ]; then
             echo "::error::没有哪个平台需要退回到 $target（要么已经是这个版本，要么没有它的备份清单），什么也没改"
             exit 1
           fi
           echo "target=$target" >> "$GITHUB_OUTPUT"
-          echo "withdrawn=$(echo $withdrawn | tr ' ' '\n' | sort -u | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
-          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
+          cat "$planned" >> "$GITHUB_OUTPUT"
 
       # 先撤回，再换清单：撤回一落地，还没升上去的人就不会再装坏版本；换清单之前
       # 客户端看到的「最新版」仍是坏版本本身，已经在上面的人不会有任何变化。
       # 撤回名单要签上发布者签名再传（D85）：0.2.25 起的客户端不认没签名的撤回名单，
-      # 不签的话它们不会退回去。
+      # 不签的话它们不会退回去。两个站各撤各的：先把要改的几份都算好、签好，再一起传。
       - name: Withdraw the live version in the status file
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -145,27 +195,60 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
+          SITES: ${{ steps.feed.outputs.sites }}
           PUBLIC_BASE: ${{ steps.feed.outputs.base }}
+          API_PUBLIC_BASE: ${{ steps.feed.outputs.api_base }}
           WITHDRAWN: ${{ steps.plan.outputs.withdrawn }}
+          API_WITHDRAWN: ${{ steps.plan.outputs.api_withdrawn }}
           XINGMANG_UPDATE_SIGNING_KEY: ${{ secrets.XINGMANG_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/current.json" --write-out '%{http_code}' "$PUBLIC_BASE/service-status.json")
-          case "$code" in
-            200) ;;
-            404) rm -f "$RUNNER_TEMP/current.json" ;;
-            *) echo "::error::读取线上状态文件失败（HTTP $code），为免覆盖别的开关，这次不改"; exit 1 ;;
-          esac
-          node scripts/service-status.cjs \
-            --current "$RUNNER_TEMP/current.json" \
-            --output "$RUNNER_TEMP/service-status.json" \
-            --bad-versions "$WITHDRAWN"
-          node scripts/service-status-signature.cjs sign --file "$RUNNER_TEMP/service-status.json"
-          aws s3 cp "$RUNNER_TEMP/service-status.json" \
-            "s3://$R2_BUCKET/$OBJECT_PREFIX/service-status.json" \
-            --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
-            --content-type 'application/json; charset=utf-8' \
-            --cache-control 'no-cache'
+          changed=''
+          for site in $SITES; do
+            case "$site" in
+              xm) base=$PUBLIC_BASE; withdrawn=$WITHDRAWN; label=星芒站 ;;
+              api) base=$API_PUBLIC_BASE; withdrawn=$API_WITHDRAWN; label=历史站 ;;
+              *) echo "::error::不认识的站：$site"; exit 1 ;;
+            esac
+            if [ -z "$(printf '%s' "$withdrawn" | tr -d '[:space:]')" ]; then
+              echo "${label}没有要退回的平台，它的状态文件不动"
+              continue
+            fi
+            mkdir -p "$RUNNER_TEMP/$site"
+            code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/$site/current.json" --write-out '%{http_code}' "$base/service-status.json")
+            case "$code" in
+              200) ;;
+              404) rm -f "${RUNNER_TEMP:?}/${site:?}/current.json" ;;
+              *) echo "::error::读取${label}线上状态文件失败（HTTP $code），为免覆盖别的开关，这次不改"; exit 1 ;;
+            esac
+            # 历史站目录里还没有状态文件：照星芒站线上那份整份抄过来再撤，跟 service-status 一样（历史站那套的
+            # 维护提示、远程开关这些全按这一份）。
+            if [ "$code" = 404 ] && [ "$site" = api ]; then
+              code=$(curl --silent --show-error --max-time 30 --output "$RUNNER_TEMP/api/current.json" --write-out '%{http_code}' "$PUBLIC_BASE/service-status.json")
+              case "$code" in
+                200) echo "历史站线上还没有状态文件，照星芒站线上那份抄一份再撤" ;;
+                404) rm -f "${RUNNER_TEMP:?}/api/current.json" ;;
+                *) echo "::error::历史站线上还没有状态文件、要照星芒站那份抄，可读取星芒站线上状态文件失败（HTTP $code），这次不改"; exit 1 ;;
+              esac
+            fi
+            node scripts/service-status.cjs --site "$site" \
+              --current "$RUNNER_TEMP/$site/current.json" \
+              --output "$RUNNER_TEMP/$site/service-status.json" \
+              --bad-versions "$withdrawn"
+            node scripts/service-status-signature.cjs sign --file "$RUNNER_TEMP/$site/service-status.json"
+            changed="$changed $site"
+          done
+          for site in $changed; do
+            case "$site" in
+              xm) prefix=$OBJECT_PREFIX ;;
+              api) prefix=$API_OBJECT_PREFIX ;;
+            esac
+            aws s3 cp "$RUNNER_TEMP/$site/service-status.json" \
+              "s3://$R2_BUCKET/$prefix/service-status.json" \
+              --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
+              --content-type 'application/json; charset=utf-8' \
+              --cache-control 'no-cache'
+          done
 
       - name: Put the backup manifests back
         env:
@@ -174,23 +257,41 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
+          SITES: ${{ steps.feed.outputs.sites }}
           PLATFORMS: ${{ steps.plan.outputs.platforms }}
+          API_PLATFORMS: ${{ steps.plan.outputs.api_platforms }}
         run: |
           set -euo pipefail
-          for manifest in $PLATFORMS; do
-            aws s3 cp "$RUNNER_TEMP/restore/$manifest" \
-              "s3://$R2_BUCKET/$OBJECT_PREFIX/$manifest" \
-              --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
-              --content-type text/yaml \
-              --cache-control 'no-cache'
+          for site in $SITES; do
+            case "$site" in
+              xm) prefix=$OBJECT_PREFIX; platforms=$PLATFORMS ;;
+              api) prefix=$API_OBJECT_PREFIX; platforms=$API_PLATFORMS ;;
+              *) echo "::error::不认识的站：$site"; exit 1 ;;
+            esac
+            for manifest in $platforms; do
+              aws s3 cp "$RUNNER_TEMP/restore/$site/$manifest" \
+                "s3://$R2_BUCKET/$prefix/$manifest" \
+                --endpoint-url "https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com" \
+                --content-type text/yaml \
+                --cache-control 'no-cache'
+            done
           done
 
       - name: Re-verify the restored update feed end to end
         env:
+          SITES: ${{ steps.feed.outputs.sites }}
           PLATFORMS: ${{ steps.plan.outputs.platforms }}
+          API_PLATFORMS: ${{ steps.plan.outputs.api_platforms }}
         run: |
           set -euo pipefail
-          case "$PLATFORMS" in *latest.yml*) npm run update:verify-feed -- --platform=windows ;; esac
-          case "$PLATFORMS" in *latest-mac.yml*) npm run update:verify-feed -- --platform=macos ;; esac
-          # latest-linux.yml 与 latest-linux-arm64.yml 都不含「latest.yml」，不会被上面那行误认成 Windows。
-          case "$PLATFORMS" in *latest-linux*) npm run update:verify-feed -- --platform=linux ;; esac
+          for site in $SITES; do
+            case "$site" in
+              xm) platforms=$PLATFORMS ;;
+              api) platforms=$API_PLATFORMS ;;
+              *) echo "::error::不认识的站：$site"; exit 1 ;;
+            esac
+            case "$platforms" in *latest.yml*) npm run update:verify-feed -- --platform=windows --site="$site" ;; esac
+            case "$platforms" in *latest-mac.yml*) npm run update:verify-feed -- --platform=macos --site="$site" ;; esac
+            # latest-linux.yml 与 latest-linux-arm64.yml 都不含「latest.yml」，不会被上面那行误认成 Windows。
+            case "$platforms" in *latest-linux*) npm run update:verify-feed -- --platform=linux --site="$site" ;; esac
+          done

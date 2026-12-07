@@ -523,13 +523,17 @@ test('reports unknown write state without blindly retrying or logging injected c
 test('publishes each of the ten fixed latest pointers with complete public readback', async () => {
   const mock = memoryCos()
   const store = createCosStore(config, mock)
-  for (const key of ['xingmang/latest.json', 'chatgpt/latest.json', 'xingmang/offline/claude/latest.json', 'xingmang/offline/codex-plugins/latest.json', 'xingmang/offline/grok/latest.json', 'xingmang/offline/opencode/latest.json', 'xingmang/offline/antigravity-cli/windows.json', 'xingmang/offline/antigravity-cli/macos.json', 'xingmang/offline/antigravity-desktop/windows.json', 'xingmang/offline/antigravity-desktop/macos.json']) {
+  for (const key of ['xingmang/latest.json', 'xingmang/api/latest.json', 'chatgpt/latest.json', 'xingmang/offline/claude/latest.json', 'xingmang/offline/codex-plugins/latest.json', 'xingmang/offline/grok/latest.json', 'xingmang/offline/antigravity-cli/windows.json', 'xingmang/offline/antigravity-cli/macos.json', 'xingmang/offline/antigravity-desktop/windows.json', 'xingmang/offline/antigravity-desktop/macos.json']) {
     const manifest = { version: '1', key }
     await store.publishJson(key, manifest, { overwrite: true })
     assert.deepEqual(await store.readJson(key), manifest)
   }
   assert.equal(mock.calls.filter(call => call.method === 'PUT').length, 10)
   await assert.rejects(store.publishJson('claude/latest.json', {}, { overwrite: true }), /固定/)
+  // OpenCode 2026-12-06 下架：桶里那份清单原样留着，但不再有脚本能改它。
+  await assert.rejects(store.publishJson('xingmang/offline/opencode/latest.json', {}, { overwrite: true }), /固定/)
+  await assert.rejects(store.publishJson('xingmang/api/releases/0.2.27/latest.json', {}, { overwrite: true }), /固定/)
+  await assert.rejects(store.publishJson('xingmang/xm/latest.json', {}, { overwrite: true }), /固定/)
   await assert.rejects(store.publishJson('xingmang/offline/other/latest.json', {}, { overwrite: true }), /固定/)
   await assert.rejects(store.publishJson('xingmang/offline/codex-plugins/v1/latest.json', {}, { overwrite: true }), /固定/)
   await assert.rejects(store.publishJson('xingmang/offline/grok/windows-x64/latest.json', {}, { overwrite: true }), /固定/)
@@ -555,8 +559,7 @@ const POINTER_KEYS_BY_SYNC_SCRIPT = {
   'sync-claude-official-cos.cjs': exports => [exports.LATEST_KEY],
   'sync-codex-plugins-cos.cjs': exports => [exports.LATEST_KEY],
   'sync-grok-cos.cjs': exports => [exports.LATEST_KEY],
-  'sync-manager-release-cos.cjs': exports => [exports.LATEST_KEY],
-  'sync-opencode-cos.cjs': exports => [exports.LATEST_KEY],
+  'sync-manager-release-cos.cjs': exports => [exports.LATEST_KEY, exports.API_LATEST_KEY],
 }
 
 test('every script that overwrites a COS object is listed in the pointer contract', () => {

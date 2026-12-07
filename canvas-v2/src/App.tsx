@@ -181,9 +181,9 @@ import {
   availableImageModelPresets,
   availableVideoModelPresets,
 } from './models'
-import { CanvasModelAvailabilityProvider, CanvasNodeViewProvider, CanvasUpstreamReferencesProvider, ModelSuggestions, nodeTypes, registerNodeChangeHandlers, type CanvasNode } from './nodes/WorkflowNodes'
+import { CanvasDownloadRecoveryProvider, CanvasModelAvailabilityProvider, CanvasNodeViewProvider, CanvasUpstreamReferencesProvider, ModelSuggestions, nodeTypes, registerNodeChangeHandlers, type CanvasNode } from './nodes/WorkflowNodes'
 import { canvasNodeLodForZoom, type CanvasNodeLod } from './nodes/node-lod'
-import type { CanvasAssetPage, CanvasAssetQuery, CanvasAssetSummary, CanvasGeneratedAsset, CanvasGeneratedVideoAsset, CanvasGroupSummary, CanvasProjectPage, CanvasPromptPreset, CanvasRunCandidate, CanvasRunGraph, CanvasRunRecord, CanvasRunScope, CanvasStoredProjectSummary, CanvasWorkshopItem } from './host'
+import type { CanvasAssetPage, CanvasAssetQuery, CanvasAssetSummary, CanvasGeneratedAsset, CanvasGeneratedVideoAsset, CanvasGroupSummary, CanvasImageDownloadRetryResult, CanvasProjectPage, CanvasPromptPreset, CanvasRunCandidate, CanvasRunGraph, CanvasRunRecord, CanvasRunScope, CanvasStoredProjectSummary, CanvasWorkshopItem } from './host'
 import { emptyCanvasAssetPage } from './host'
 import { canvasDefaultProjectFolderLabel, defaultCanvasProjectQuery, loadCanvasProjectPage, type CanvasProjectListQuery } from './project-pagination'
 import { AssetTray } from './components/AssetTray'
@@ -332,6 +332,7 @@ import {
 import { canvasRunStatusLabel, mergeCanvasRunEvent } from './runtime/run-events'
 import { latestCanvasNodeCharges, mergeCanvasRunChargeEvent } from './runtime/run-charge'
 import { matchingCanvasRunNodeIds, matchingRunRecordNodes } from './runtime/run-input-matching'
+import { downloadRecoveredNotice, downloadRecoveryAfterFailure, downloadRetryErrorResult, readDownloadRetryResult, singleNodeRunRecord, withRunDownloadRecoveries, type CanvasDownloadRecovery } from './runtime/download-recovery'
 import { sameCanvasMediaAsset } from './library/media-result'
 import {
   canvasStartupUiPreferences,
@@ -1600,6 +1601,18 @@ function CanvasWorkspace({
   const activeRunsRef = useRef(new Map<string, { graphRevision: string; projectId?: string; scope?: CanvasRunScope }>())
   const runWaitingBannerRef = useRef<{ runId: string; graphRevision: string; message: string } | null>(null)
   const runInputGraphsRef = useRef(new Map<string, CanvasRunGraph>())
+  // 「重新下载」（runtime/download-recovery.ts）：这次打开期间哪几个节点还能补回扣过费、没下下来的图。补回来的图要按当时
+  // 提交的那组输入核对，运行结束后那份输入就从 runInputGraphsRef 拿掉了，还有按钮的运行另外留一份，按钮都没了就一起丢。
+  const [downloadRecoveries, setDownloadRecoveryState] = useState<ReadonlyMap<string, CanvasDownloadRecovery>>(() => new Map())
+  const downloadRecoveriesRef = useRef<ReadonlyMap<string, CanvasDownloadRecovery>>(downloadRecoveries)
+  const recoveryInputGraphsRef = useRef(new Map<string, CanvasRunGraph>())
+  const replaceDownloadRecoveries = useCallback((next: ReadonlyMap<string, CanvasDownloadRecovery>) => {
+    if (next === downloadRecoveriesRef.current) return
+    downloadRecoveriesRef.current = next
+    const offeredRuns = new Set([...next.values()].map((entry) => entry.runId))
+    for (const runId of [...recoveryInputGraphsRef.current.keys()]) if (!offeredRuns.has(runId)) recoveryInputGraphsRef.current.delete(runId)
+    setDownloadRecoveryState(next)
+  }, [])
   // 宿主运行准备：桌面宿主请内核替它抽视频帧、处理图片工具的图（runtime/host-run-preparations.ts）；网页宿主自己做，这里是 null。
   const runPreparationsRef = useRef<HostRunPreparations | null>(null)
   useEffect(() => {
@@ -2112,6 +2125,7 @@ function CanvasWorkspace({
       runsRequestRevisionRef.current += 1
       pendingRunProjectionIdsRef.current.clear()
       runInputGraphsRef.current.clear()
+      replaceDownloadRecoveries(new Map())
       activeRunsRef.current.clear()
       runPreparationsRef.current?.stopAll()
       runWaitingBannerRef.current = null
@@ -3507,6 +3521,9 @@ function CanvasWorkspace({
             ? matchingCanvasRunNodeIds(submitted, toCanvasRunGraph(graph.nodes, graph.edges, confirmedRunGroups(), nodeSourceCatalogRef.current), completed)
             : new Set<string>()
           const matchingRecord = matchingRunRecordNodes(completed, matchingIds)
+          const recoveries = withRunDownloadRecoveries(downloadRecoveriesRef.current, completed, matchingIds)
+          if (submitted && [...recoveries.values()].some((entry) => entry.runId === completed.runId)) recoveryInputGraphsRef.current.set(completed.runId, submitted)
+          replaceDownloadRecoveries(recoveries)
           setNodes((current) => {
             const currentMatchingIds = submitted
               ? matchingCanvasRunNodeIds(submitted, toCanvasRunGraph(current, graph.edges, confirmedRunGroups(), nodeSourceCatalogRef.current), completed)
@@ -3549,10 +3566,78 @@ function CanvasWorkspace({
       // the restored map entry exists, so reconcile history once after recovery.
       if (recoveredRunning && projectEpochRef.current === projectEpoch) window.setTimeout(() => { void refreshRunsRef.current() }, 0)
     }
-  }, [confirmedRunGroups, forgetActiveRun, rememberActiveRun, selectedRunId, setNodes, outputPlacementCoordinator])
+  }, [confirmedRunGroups, forgetActiveRun, rememberActiveRun, replaceDownloadRecoveries, selectedRunId, setNodes, outputPlacementCoordinator])
 
   const refreshRunsRef = useRef(refreshRuns)
   refreshRunsRef.current = refreshRuns
+
+  // 「重新下载」：宿主照原链接再下一次，补进这次运行的记录；节点上只投影这一个节点，同一次运行被它连累跳过的下游留给客户自己再运行。
+  const retryImageDownload = useCallback(async (nodeId: string) => {
+    const entry = downloadRecoveriesRef.current.get(nodeId)
+    const bridge = window.xingmangCanvasHost
+    if (!entry?.offered || entry.busy || !bridge?.retryImageDownload || !projectCanRunRef.current || projectTransitionRef.current) return
+    const { runId } = entry
+    const projectEpoch = projectEpochRef.current
+    const projectId = activeProjectIdRef.current
+    const submitted = recoveryInputGraphsRef.current.get(runId)
+    function current() { return projectEpochRef.current === projectEpoch && !projectTransitionRef.current }
+    // 等宿主期间这个节点又跑了一次（按钮换成了别的运行或被拿掉），旧运行的结果就不再往节点上放。
+    function stillOffered() { return downloadRecoveriesRef.current.get(nodeId)?.runId === runId }
+    function settle(next: CanvasDownloadRecovery | null) {
+      if (!stillOffered()) return
+      const recoveries = new Map(downloadRecoveriesRef.current)
+      if (next) recoveries.set(nodeId, next)
+      else recoveries.delete(nodeId)
+      replaceDownloadRecoveries(recoveries)
+    }
+    settle({ ...entry, busy: true })
+    let result: CanvasImageDownloadRetryResult
+    try { result = readDownloadRetryResult(await bridge.retryImageDownload({ runId, nodeId })) }
+    catch (error) { result = downloadRetryErrorResult(error) }
+    if (!current()) return
+    if (result.outcome === 'busy') {
+      settle({ runId, offered: true, note: entry.note })
+      setBanner(result.message)
+      return
+    }
+    // 一批几张时可能补回了前几张、后面那张没下下来，所以没补全也照样读一次记录，有新图就放上去。
+    try {
+      const listed = await bridge.listRuns()
+      if (!current()) return
+      const record = listed.find((candidate) => candidate.runId === runId && (!candidate.projectId || candidate.projectId === projectId))
+      if (record && stillOffered()) {
+        const single = singleNodeRunRecord(record, nodeId)
+        const recovered = new Set(single.nodes.flatMap((node) => node.attempts.flatMap((attempt) => attempt.candidates.map((candidate) => candidate.candidateId))))
+        const known = graphRef.current.nodes.find((node) => node.id === nodeId)?.data.candidates ?? []
+        if ([...recovered].some((candidateId) => !known.some((candidate) => candidate.candidateId === candidateId))) {
+          const graph = graphRef.current
+          const matching = submitted && matchingCanvasRunNodeIds(submitted, toCanvasRunGraph(graph.nodes, graph.edges, confirmedRunGroups(), nodeSourceCatalogRef.current), record).has(nodeId)
+            ? new Set([nodeId])
+            : new Set<string>()
+          setNodes((nodes) => {
+            const stillMatching = submitted && matchingCanvasRunNodeIds(submitted, toCanvasRunGraph(nodes, graph.edges, confirmedRunGroups(), nodeSourceCatalogRef.current), record).has(nodeId)
+            return projectRunRecordToNodes(nodes, single, graph.edges, stillMatching ? new Set([nodeId]) : new Set<string>())
+          })
+          setDirtyNodeIds((dirty) => {
+            const next = new Set(dirty)
+            const state = single.nodes[0]?.state
+            if (matching.has(nodeId) && (state === 'succeeded' || state === 'cached')) next.delete(nodeId)
+            else next.add(nodeId)
+            for (const id of autoFixedDownstreamNodeIds(graph.nodes, matchingRunRecordNodes(single, matching), graph.edges)) next.add(id)
+            return next
+          })
+        }
+      }
+    } catch {
+      // 图已经在素材库和运行记录里了；节点没刷新时，下面那次刷新运行记录会再报读取失败。
+    }
+    if (result.outcome === 'recovered') {
+      settle(null)
+      setBanner(downloadRecoveredNotice)
+    } else settle(downloadRecoveryAfterFailure(runId, result))
+    void refreshAssets()
+    void refreshRunsRef.current()
+  }, [confirmedRunGroups, refreshAssets, replaceDownloadRecoveries, setNodes])
 
   useEffect(function retryPendingRunProjectionAfterCatalog() {
     // This runs after the render updates runGroupsRef with the known protocol.
@@ -4506,6 +4591,7 @@ function CanvasWorkspace({
         }
       },
       onSourceChange: changeNodeModelSource,
+      onRetryImageDownload: (nodeId) => { void retryImageDownload(nodeId) },
       onVideoParametersChange: changeVideoParameters,
       onPlaceVideoCandidate: placeVideoCandidate,
       onVideoCandidateCountChange: changeVideoCandidateCount,
@@ -4710,7 +4796,7 @@ function CanvasWorkspace({
         edges,
       }),
     }, hostEntryPoints))
-  }, [nodes, edges, execute, getGraphSnapshot, running, refreshAssets, assetQuery, applyPromptDraft, markDirtyFrom, savePromptPreset, textNodeAction, rerunNode, runFromNode, deleteNodesBridging, downloadNodeAsset, showNodeAssetMenu, showAssetMenu, resumeTask, useCandidate, assetPage.items, bindAssetToNode, pickAssetForNode, importAssetForNode, changeTileSettings, downloadTileSource, placeNodeOutput, placeVideoCandidate, requestNodeScopeRun, openFrameSelection, changeNodeModelSource, changeVideoParameters, changeVideoCandidateCount, changeVideoReferenceOrder, removeVideoReference, openCommerceEdit, openInteriorEdit, openExteriorEdit, openStoryboardEdit, compareCommerceCandidates, hostEntryPoints.imageAnnotation, hostEntryPoints.videoFrames])
+  }, [nodes, edges, execute, getGraphSnapshot, running, refreshAssets, assetQuery, applyPromptDraft, markDirtyFrom, retryImageDownload, savePromptPreset, textNodeAction, rerunNode, runFromNode, deleteNodesBridging, downloadNodeAsset, showNodeAssetMenu, showAssetMenu, resumeTask, useCandidate, assetPage.items, bindAssetToNode, pickAssetForNode, importAssetForNode, changeTileSettings, downloadTileSource, placeNodeOutput, placeVideoCandidate, requestNodeScopeRun, openFrameSelection, changeNodeModelSource, changeVideoParameters, changeVideoCandidateCount, changeVideoReferenceOrder, removeVideoReference, openCommerceEdit, openInteriorEdit, openExteriorEdit, openStoryboardEdit, compareCommerceCandidates, hostEntryPoints.imageAnnotation, hostEntryPoints.videoFrames])
 
   const createNode = (type: string, position?: XYPosition, config: Record<string, unknown> = {}): CanvasNode | null => {
     const kind = type as NodeKind
@@ -7962,6 +8048,7 @@ function CanvasWorkspace({
       runsRequestRevisionRef.current += 1
       pendingRunProjectionIdsRef.current.clear()
       runInputGraphsRef.current.clear()
+      replaceDownloadRecoveries(new Map())
       activeRunsRef.current.clear()
       runPreparationsRef.current?.stopAll()
       runWaitingBannerRef.current = null
@@ -9131,6 +9218,7 @@ function CanvasWorkspace({
         <PromptCatalogProvider value={promptCatalogValue}>
         <CanvasModelAvailabilityProvider connected={serverBacked} sourceCatalog={nodeSourceCatalog} sourceGroups={groups} videoProtocol={videoProtocol} imageModels={imageModels} videoModels={videoModels} textModels={textModels} imageModel={mediaGroups.imageModel} videoModel={mediaGroups.videoModel} textModel={mediaGroups.textModel}>
         <CanvasNodeViewProvider capabilities={canvasCapabilities()} readOnly={!projectCanEdit} canRun={projectCanRun} lod={nodeLod} editorScope={layerEditorScope} outputPendingNodeIds={outputPendingNodeIds} composerFollowNode={uiPreferences.composerFollowNode} composerCollapsed={uiPreferences.composerCollapsed} onComposerCollapsedChange={setComposerCollapsed}>
+        <CanvasDownloadRecoveryProvider recoveries={downloadRecoveries}>
         <CanvasUpstreamReferencesProvider nodes={nodes} edges={edges} assets={assetCatalog}>
         <CanvasEdgeHandlersProvider handlers={edgeHandlers}>
         <ReactFlow
@@ -9163,8 +9251,14 @@ function CanvasWorkspace({
           proOptions={{ hideAttribution: false }}
           ariaLabelConfig={canvasAriaLabelConfig}
           onMoveStart={(event) => { if (event) { cancelInsertionViewportNavigation(); createdNodeFocusRef.current?.cancel(); viewportRestorationRef.current?.cancel() } }}
-          onMove={(_, nextViewport) => setNodeLod((current) => canvasNodeLodForZoom(nextViewport.zoom, current))}
-          onMoveEnd={(_, nextViewport) => setDocumentViewport(nextViewport)}
+          // Only a pan or zoom gesture re-evaluates the node detail level every
+          // frame. A move the editor starts itself (focus on a new node, fit,
+          // minimap) arrives with a null event and settles where it lands: d3's
+          // zoom interpolation backs out mid-pan, and a canvas resting just above
+          // the summary threshold would collapse every unselected node on the
+          // way and, inside the hysteresis band, keep them collapsed.
+          onMove={(event, nextViewport) => { if (event) setNodeLod((current) => canvasNodeLodForZoom(nextViewport.zoom, current)) }}
+          onMoveEnd={(_, nextViewport) => { setDocumentViewport(nextViewport); setNodeLod((current) => canvasNodeLodForZoom(nextViewport.zoom, current)) }}
           selectionOnDrag
           selectionMode={SelectionMode.Partial}
           panOnDrag={[1, 2]}
@@ -9276,6 +9370,7 @@ function CanvasWorkspace({
           />
         )}
         </CanvasUpstreamReferencesProvider>
+        </CanvasDownloadRecoveryProvider>
         </CanvasNodeViewProvider>
         </CanvasModelAvailabilityProvider>
         </PromptCatalogProvider>

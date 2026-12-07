@@ -6,12 +6,23 @@
 import { activeProviderIds, cliCatalog, type ProviderId } from './catalog'
 import type { ProviderConfigRoots } from './codex-home'
 import { runCommand, trustedCommandEnvironment } from './command-runner'
-import { inspectCodexDaemonAutoStart, type CodexDaemonAutoStart, type NativeConfigInspection } from './config-files'
+import {
+  inspectCodexDaemonAutoStart,
+  inspectCodexRelayWebsockets,
+  inspectXingmangImageMcpRegistration,
+  type CodexDaemonAutoStart,
+  type CodexRelayWebsocketsInspection,
+  type NativeConfigInspection,
+  type XingmangImageMcpRegistration,
+  type XingmangImageMcpRegistrationState,
+} from './config-files'
+import { configWriteBlockerReasons } from './config-write-blocker'
 import type { CheckDefinition, CheckOutcome, DiagnosticItem, DiagnosticToolStatus } from './diagnostics'
 import { relayLineNames, scannedCodexDesktopStatus, type DiagnosticsContext } from './diagnostics-context'
 import { pathForDisplay, pathOrIdentifierForDisplay, safeUrlForDisplay } from './diagnostics-redaction'
 import { gitMissingImpact, gitMissingNotice } from './git-runtime'
 import { commandLineToolsShimNotice, xcodeLicensePendingNotice } from './macos-command-line-tools'
+import { platformCapabilitiesFor } from './platform-capabilities'
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 import { relayProviderBaseUrlEquals, relaySiteEndpointChoices, resolveRelaySite, type RelayEndpointId } from './relay-sites'
 import { resolveWindowsPowerShellExecutable } from './windows-elevation'
@@ -96,6 +107,40 @@ const codexDaemonAutoStartNames: Readonly<Record<CodexDaemonAutoStart, string>> 
   default: '未设置（0.157 起默认开启）',
 }
 
+// 同一份报告里的「Codex 长连接」：长连接时 Codex 每轮只传新增的那段，普通请求每轮都把整段对话重新上传。
+// 客户的 Codex 慢、上传多时，客服先看这一行是开关卡在关、没写，还是开着（那就看线路：线路1 由服务端回 426 退回普通请求）。
+// 跟后台服务那行一样只进报告、不改检查结果：别家型号写关是星芒按型号写的，本来就对。
+function codexRelayWebsocketsName({ setting, gptModel }: CodexRelayWebsocketsInspection): string {
+  if (setting === 'on') return gptModel ? '开' : '开（当前不是 GPT 型号，长连接可能连不上）'
+  if (setting === 'off') return gptModel ? '关（当前是 GPT 型号：每轮都会重新上传整段对话）' : '关（当前不是 GPT 型号，本来就不走长连接）'
+  return gptModel ? '未设置（命令行当关处理：每轮都会重新上传整段对话）' : '未设置'
+}
+
+// 「连接设置」那几行导出报告里的「画图工具」（「星芒画图 skill 优化需求」A4）：客户说 AI 不会画图时，客服先看这家工具里
+// 登记上没有、没登记是为什么。没登记上的原因首页那句提示只说得出「设置暂时无法写入」，这里写得出是哪一种。
+// 跟后台服务那行一样只进报告：检查页详情不认这个键、不上屏，检查结果也不跟着变（没登记多半是还没登录同步，
+// 或者这台电脑没有 Node.js，那一项自己会说）。
+const imageToolRegistrationNames: Readonly<Record<Exclude<XingmangImageMcpRegistrationState, 'notInstalled'>, string>> = {
+  registered: '已登记',
+  disabled: '已登记，但在该工具的设置里被关闭',
+  foreign: '未登记：已有同名条目，不是本软件写入的',
+  missing: '未登记',
+  noConfig: '未登记：该工具还没有配置文件',
+  unreadable: '未登记：配置文件无法读取或解析',
+}
+
+/** 这家工具没装过（配置文件夹不存在）时不写这一行。 */
+export function imageToolRegistrationName(registration: XingmangImageMcpRegistration | null): string | null {
+  if (!registration || registration.state === 'notInstalled') return null
+  if (registration.state === 'missing' && registration.blocker) return `未登记：${configWriteBlockerReasons[registration.blocker]}`
+  return imageToolRegistrationNames[registration.state]
+}
+
+function withImageToolRegistration(outcome: CheckOutcome, provider: ProviderId, roots: ProviderConfigRoots): CheckOutcome {
+  const imageTool = imageToolRegistrationName(inspectXingmangImageMcpRegistration(provider, roots))
+  return imageTool ? { ...outcome, details: { ...outcome.details, imageTool } } : outcome
+}
+
 function providerOutcome(provider: ProviderId, inspection: NativeConfigInspection, roots: ProviderConfigRoots, current?: ProviderRelayLine): CheckOutcome {
   const details: Record<string, boolean | number | string | null> = {
     exists: inspection.exists,
@@ -122,6 +167,12 @@ function providerOutcome(provider: ProviderId, inspection: NativeConfigInspectio
     return { state: 'pass', summary: '已连接当前账号', details }
   }
   if (!inspection.exists) return { state: 'warn', summary: '尚无连接设置', details }
+  // Codex 选了「DeepSeek 开放平台」（客户自带的 DeepSeek 密钥）：是客户自己选的来源，不算毛病。摘要就用来源牌那几个字，
+  // 不另起一句；能不能用由配置框的「验证密钥」问 DeepSeek，这里不联网。
+  if (provider === 'codex' && inspection.codexDeepSeek === true && inspection.hasApiKey) {
+    details.source = 'deepseek'
+    return { state: 'pass', summary: 'DeepSeek 开放平台', details }
+  }
   if (!inspection.hasApiKey) return { state: 'fail', summary: '连接设置中没有密钥', details }
   return { state: 'fail', summary: '连接地址不属于当前账号', details }
 }
@@ -144,7 +195,10 @@ export function reconcileNodeRuntimeWithClis(items: DiagnosticItem[]): Diagnosti
 }
 
 export function buildToolChecks(context: DiagnosticsContext): CheckDefinition[] {
-  const { dependencies, displayRoots, platform, providerRoots, inspectProvider, toolSite, toolRoute, providerInspections, scanned, inspectTool } = context
+  const { dependencies, displayRoots, platform, arch, providerRoots, inspectProvider, toolSite, toolRoute, providerInspections, scanned, inspectTool } = context
+  // 这台电脑打不开 Codex 桌面端（Linux）时首页没有它那张卡（renderer-v2 的 presentTools 看的是同一个开关），
+  // 检查页再列「未安装 · 去处理」，点了跳到首页什么也找不到（Linux 首发盘点 C），所以不出这一项。
+  const desktopSupported = platformCapabilitiesFor(platform, arch).codexDesktop.launch
   const probeDesktop = dependencies.inspectCodexDesktop ?? defaultInspectCodexDesktop
   const inspectDesktop = (signal: AbortSignal): Promise<DiagnosticToolStatus> => {
     const known = scanned ? scannedCodexDesktopStatus(scanned) : null
@@ -205,10 +259,10 @@ export function buildToolChecks(context: DiagnosticsContext): CheckDefinition[] 
         }
       },
     })),
-    {
+    ...(desktopSupported ? [{
       code: 'CODEX_DESKTOP',
       title: 'Codex 桌面端',
-      run: async (signal) => {
+      run: async (signal: AbortSignal): Promise<CheckOutcome> => {
         const status = await inspectDesktop(signal)
         return {
           state: status.installed ? 'pass' : 'warn',
@@ -220,7 +274,7 @@ export function buildToolChecks(context: DiagnosticsContext): CheckDefinition[] 
           },
         }
       },
-    },
+    } satisfies CheckDefinition] : []),
     ...activeProviderIds.map<CheckDefinition>((provider) => ({
       code: `PROVIDER_${provider.toUpperCase()}`,
       title: `${cliCatalog[provider].name} 连接设置`,
@@ -228,10 +282,19 @@ export function buildToolChecks(context: DiagnosticsContext): CheckDefinition[] 
         const inspection = providerInspections.get(provider) ?? inspectProvider(provider, providerRoots)
         // 「自动」还没定下来时不比：那时工具配置本来就不跟着迁。
         const current = toolRoute?.settled ? { siteId: toolSite.id, line: toolRoute.line, baseUrl: toolSite.providerBaseUrls[provider] } : undefined
-        const outcome = providerOutcome(provider, inspection, displayRoots, current)
+        const outcome = withImageToolRegistration(providerOutcome(provider, inspection, displayRoots, current), provider, providerRoots)
         if (provider !== 'codex' || outcome.state !== 'pass') return outcome
         const daemon = inspectCodexDaemonAutoStart(providerRoots)
-        return daemon ? { ...outcome, details: { ...outcome.details, daemonAutoStart: codexDaemonAutoStartNames[daemon] } } : outcome
+        const websockets = inspectCodexRelayWebsockets(toolSite.providerBaseUrls.codex, providerRoots)
+        if (!daemon && !websockets) return outcome
+        return {
+          ...outcome,
+          details: {
+            ...outcome.details,
+            ...(daemon ? { daemonAutoStart: codexDaemonAutoStartNames[daemon] } : {}),
+            ...(websockets ? { responsesWebsocket: codexRelayWebsocketsName(websockets) } : {}),
+          },
+        }
       },
     })),
   ]

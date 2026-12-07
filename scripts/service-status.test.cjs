@@ -119,7 +119,13 @@ test('the workflow keeps free text out of the shell and publishes only the statu
   }
   const uploads = job.steps.filter((step) => /aws s3/.test(step.run ?? ''))
   assert.equal(uploads.length, 1)
-  assert.match(uploads[0].run, /\$OBJECT_PREFIX\/service-status\.json/)
+  // 0.2.27 起两个站各传各的目录：前缀只能是这两个之一，和 publish-release 一致。
+  assert.match(uploads[0].run, /"s3:\/\/\$R2_BUCKET\/\$prefix\/service-status\.json"/)
+  assert.match(uploads[0].run, /^\s*xm\) prefix=\$OBJECT_PREFIX ;;$/m)
+  assert.match(uploads[0].run, /^\s*api\) prefix=\$API_OBJECT_PREFIX ;;$/m)
+  const release = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'publish-release.yml'), 'utf8')).jobs.publish
+  assert.equal(job.env.OBJECT_PREFIX, release.env.OBJECT_PREFIX)
+  assert.equal(job.env.API_OBJECT_PREFIX, release.env.API_OBJECT_PREFIX)
   assert.match(uploads[0].run, /--cache-control 'no-cache'/)
   assert.doesNotMatch(uploads[0].run, /latest(?:-[a-z0-9-]+)?\.yml/)
 })
@@ -292,7 +298,12 @@ test('the workflow checks the live manifests before it sets a minimum version', 
   const steps = workflow.jobs.publish.steps
   const build = steps.find((step) => /service-status\.cjs/.test(step.run ?? ''))
   assert.match(build.run, /--minimum-version "\$MINIMUM_VERSION"/)
-  assert.match(build.run, /--published-versions "\$PUBLISHED_VERSIONS"/)
+  // 两个站各比各的清单。
+  assert.match(build.run, /--published-versions "\$versions"/)
+  assert.match(build.run, /^\s*xm\) versions=\$PUBLISHED_VERSIONS; dates=\$PUBLISHED_DATES ;;$/m)
+  assert.match(build.run, /^\s*api\) versions=\$API_PUBLISHED_VERSIONS; dates=\$API_PUBLISHED_DATES ;;$/m)
+  assert.equal(build.env.PUBLISHED_VERSIONS, '${{ steps.published.outputs.versions }}')
+  assert.equal(build.env.API_PUBLISHED_VERSIONS, '${{ steps.published.outputs.api_versions }}')
   assert.equal(build.env.MINIMUM_VERSION, '${{ inputs.minimum_version }}')
   const manifests = steps.findIndex((step) => /latest-mac\.yml/.test(step.run ?? ''))
   assert.ok(manifests >= 0 && manifests < steps.indexOf(build))
@@ -301,7 +312,7 @@ test('the workflow checks the live manifests before it sets a minimum version', 
   // 404 跳过。
   const { UPDATE_MANIFEST_NAMES } = require('./update-release-utils.cjs')
   assert.ok(steps[manifests].run.includes(`for manifest in ${UPDATE_MANIFEST_NAMES.join(' ')}; do`))
-  assert.match(steps[manifests].run, /404\) echo "线上没有 \$manifest，跳过这个平台"/)
+  assert.match(steps[manifests].run, /404\) echo "\$\{label\}线上没有 \$manifest，跳过这个平台"/)
 })
 
 test('the tool route rewrite switch writes merge, drops the field for targeted and keeps it otherwise', () => {
@@ -589,10 +600,11 @@ test('a preview job shows the approver what will be published before the approva
   const argumentsOf = (run) => run.match(/--[a-z-]+ "[^"]*"/g)
   assert.deepEqual(argumentsOf(show.run), [...argumentsOf(build.run), '--summary "$GITHUB_STEP_SUMMARY"'])
   assert.equal(build.env.PUBLISHED_DATES, '${{ steps.published.outputs.dates }}')
-  assert.match(build.run, /--published-dates "\$PUBLISHED_DATES"/)
+  assert.equal(build.env.API_PUBLISHED_DATES, '${{ steps.published.outputs.api_dates }}')
+  assert.match(build.run, /--published-dates "\$dates"/)
   const manifests = publish.steps.find((step) => step.id === 'published')
   assert.match(manifests.run, /released=\$\(sed -n 's\/\^releaseDate:/)
-  assert.match(manifests.run, /echo "dates=\$dates" >> "\$GITHUB_OUTPUT"/)
+  assert.match(manifests.run, /echo "\$\{key\}dates=\$dates" >> "\$GITHUB_OUTPUT"/)
 })
 
 test('a known issue is set per page with who sees it and which button it carries', () => {
@@ -724,3 +736,149 @@ test('the workflow offers the feature switches and hands them to the script in b
 function describeFeaturesLine(status) {
   return describeStatus(status).at(-1)
 }
+
+// 0.2.27 起两个站各一份状态文件（yoyo 2026-12-03 选「两包」）：预览那几步真的跑一遍，curl 桩按目录分站。
+function runPreview({ site = 'both: 两套包都改（平时选这个）', minimum = '', bad = '', live = {}, historyLive = {} }) {
+  const workflow = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'service-status.yml'), 'utf8'))
+  const steps = workflow.jobs.preview.steps.filter((step) => step.run)
+  const directory = createPinnedWorkspace('xingmang-status-sites-', [])
+  try {
+    const bin = path.join(directory, 'bin')
+    const served = path.join(directory, 'served', 'xingmang-manager')
+    const historyServed = path.join(directory, 'served', 'xingmang-manager-api')
+    for (const entry of [bin, served, historyServed]) fs.mkdirSync(entry, { recursive: true })
+    fs.writeFileSync(path.join(directory, 'package.json'), JSON.stringify({ version: '0.2.26' }))
+    for (const [name, text] of Object.entries(live)) fs.writeFileSync(path.join(served, name), text)
+    for (const [name, text] of Object.entries(historyLive)) fs.writeFileSync(path.join(historyServed, name), text)
+    const log = path.join(directory, 'curl.log')
+    fs.writeFileSync(path.join(bin, 'curl'), `#!/bin/bash
+output=''
+while [ "$#" -gt 1 ]; do
+  if [ "$1" = '--output' ]; then output=$2; shift; fi
+  shift
+done
+printf '%s\\n' "$1" >> ${JSON.stringify(log)}
+key=\${1#https://*/}
+if [ -f ${JSON.stringify(path.join(directory, 'served'))}/"$key" ]; then cp ${JSON.stringify(path.join(directory, 'served'))}/"$key" "$output"; printf 200; else printf 404; fi
+`)
+    fs.chmodSync(path.join(bin, 'curl'), 0o755)
+    const outputs = {}
+    const summary = path.join(directory, 'summary.md')
+    let combined = ''
+    for (const step of steps) {
+      const outputPath = path.join(directory, `output-${step.id || 'none'}`)
+      fs.rmSync(outputPath, { force: true })
+      const env = {
+        PATH: `${bin}:${path.dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: directory,
+        RUNNER_TEMP: directory,
+        GITHUB_OUTPUT: outputPath,
+        GITHUB_STEP_SUMMARY: summary,
+        NODE_OPTIONS: PRESERVE_SYMLINKS.join(' '),
+      }
+      const inputs = { site, minimum_version: minimum, bad_versions: bad, maintenance: 'keep: 不改', tool_route_rewrite: 'keep: 不改' }
+      for (const [name, value] of Object.entries(step.env || {})) {
+        const input = /^\$\{\{ inputs\.([a-z_]+) \}\}$/.exec(value)
+        const output = /^\$\{\{ steps\.([a-z]+)\.outputs\.([a-z_]+) \}\}$/.exec(value)
+        env[name] = input ? (inputs[input[1]] ?? '') : output ? (outputs[output[1]]?.[output[2]] ?? '') : value
+      }
+      const result = spawnSync('/bin/bash', ['-c', step.run], { cwd: directory, encoding: 'utf8', env })
+      combined += result.stdout + result.stderr
+      if (step.id && fs.existsSync(outputPath)) {
+        outputs[step.id] = Object.fromEntries(fs.readFileSync(outputPath, 'utf8').trim().split('\n').map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]))
+      }
+      if (result.status !== 0) return { status: result.status, output: combined, outputs, files: {}, summary: '', requests: '' }
+    }
+    const files = {}
+    for (const name of ['xm', 'api']) {
+      const file = path.join(directory, name, 'service-status.json')
+      if (fs.existsSync(file)) files[name] = JSON.parse(fs.readFileSync(file, 'utf8'))
+    }
+    return {
+      status: 0,
+      output: combined,
+      outputs,
+      files,
+      summary: fs.existsSync(summary) ? fs.readFileSync(summary, 'utf8') : '',
+      requests: fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '',
+    }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+test('the same change is applied to each site on top of its own live file', { skip: process.platform === 'win32' && '这几步只在 ubuntu-latest 上跑' }, () => {
+  const run = runPreview({
+    bad: '0.2.26@mac-x64',
+    live: { 'service-status.json': JSON.stringify({ badVersions: ['0.2.10'], minimumVersion: '0.2.22' }) },
+  })
+  assert.equal(run.status, 0, run.output)
+  assert.equal(run.outputs.feed.sites, 'xm api')
+  // 历史站目录里还没有状态文件：照星芒站线上那份整份抄过来再改。
+  assert.deepEqual(run.files.xm.badVersions, ['0.2.10', '0.2.26'])
+  assert.equal(run.files.xm.minimumVersion, '0.2.22')
+  assert.deepEqual(run.files.api.badVersions, ['0.2.10', '0.2.26'])
+  assert.equal(run.files.api.minimumVersion, '0.2.22')
+  assert.match(run.output, /历史站线上还没有状态文件，照星芒站线上那份抄一份再改/)
+  assert.match(run.summary, /### 批准以后，星芒站那套包的状态文件会是这样/)
+  assert.match(run.summary, /### 批准以后，历史站那套包的状态文件会是这样/)
+  assert.match(run.requests, /^https:\/\/updatesnew\.shenfengwl\.fun\/xingmang-manager-api\/service-status\.json$/m)
+
+  // 历史站已经有自己那份：各自没提到的字段照各自线上原样，星芒站的最低版本不会抄过去。
+  const own = runPreview({
+    bad: '0.2.26@mac-x64',
+    live: { 'service-status.json': JSON.stringify({ badVersions: ['0.2.10'], minimumVersion: '0.2.22' }) },
+    historyLive: { 'service-status.json': JSON.stringify({ badVersions: ['0.2.5'] }) },
+  })
+  assert.equal(own.status, 0, own.output)
+  assert.deepEqual(own.files.api.badVersions, ['0.2.5', '0.2.26'])
+  assert.equal(own.files.api.minimumVersion, undefined)
+
+  // 只改一边：另一边连读都不读。
+  const only = runPreview({ site: 'api: 只改历史站那套包', bad: '0.2.26', historyLive: { 'service-status.json': JSON.stringify({ badVersions: ['0.2.5'] }) } })
+  assert.equal(only.status, 0, only.output)
+  assert.deepEqual(Object.keys(only.files), ['api'])
+  assert.doesNotMatch(only.requests, /\/xingmang-manager\//)
+  // 只改历史站、它又还没有状态文件：照样先抄星芒站那份；星芒站也没有才从空白开始。
+  const seeded = runPreview({ site: 'api: 只改历史站那套包', bad: '0.2.26', live: { 'service-status.json': JSON.stringify({ minimumVersion: '0.2.22' }) } })
+  assert.equal(seeded.status, 0, seeded.output)
+  assert.deepEqual(Object.keys(seeded.files), ['api'])
+  assert.equal(seeded.files.api.minimumVersion, '0.2.22')
+  const blank = runPreview({ site: 'api: 只改历史站那套包', bad: '0.2.26' })
+  assert.equal(blank.status, 0, blank.output)
+  assert.deepEqual(blank.files.api.badVersions, ['0.2.26'])
+  assert.match(blank.output, /历史站线上还没有状态文件，从空白开始/)
+
+  // 最低版本各比各的清单：历史站还没发过（清单 404），那边就设不了，两边都不改。
+  const minimum = runPreview({
+    minimum: '0.2.25',
+    live: { 'latest.yml': 'version: 0.2.25\n' },
+  })
+  assert.notEqual(minimum.status, 0)
+  assert.match(minimum.output, /::error::历史站：读不到线上的更新清单/)
+  const xmOnly = runPreview({ site: 'xm: 只改星芒站那套包', minimum: '0.2.25', live: { 'latest.yml': 'version: 0.2.25\n' } })
+  assert.equal(xmOnly.status, 0, xmOnly.output)
+  assert.equal(xmOnly.files.xm.minimumVersion, '0.2.25')
+
+  const typo = runPreview({ site: 'all' })
+  assert.notEqual(typo.status, 0)
+  assert.match(typo.output, /::error::看不懂要改哪套包（all）/)
+})
+
+test('the site choice defaults to both and is the only new input', () => {
+  const workflow = YAML.parse(fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'service-status.yml'), 'utf8'))
+  const { site } = workflow.on.workflow_dispatch.inputs
+  assert.equal(site.type, 'choice')
+  assert.equal(site.default, 'both: 两套包都改（平时选这个）')
+  assert.deepEqual(site.options.map((option) => option.split(':')[0]), ['both', 'xm', 'api'])
+  assert.ok(Object.keys(workflow.on.workflow_dispatch.inputs).length <= 25)
+  // 上传、核对按这次的站挨个做；签名那步只拿私钥，上一步算出来几份就签几份。
+  for (const name of ['Upload the status file', 'Verify clients now read exactly what was uploaded']) {
+    const step = workflow.jobs.publish.steps.find((entry) => entry.name === name)
+    assert.equal(step.env.SITES, '${{ steps.feed.outputs.sites }}', name)
+    assert.match(step.run, /for site in \$SITES; do/, name)
+  }
+  const sign = workflow.jobs.publish.steps.find((entry) => entry.name === 'Sign the release guard in the new status file')
+  assert.deepEqual(Object.keys(sign.env), ['XINGMANG_UPDATE_SIGNING_KEY'])
+  assert.match(sign.run, /^\s*for file in "\$RUNNER_TEMP\/xm\/service-status\.json" "\$RUNNER_TEMP\/api\/service-status\.json"; do$/m)
+})

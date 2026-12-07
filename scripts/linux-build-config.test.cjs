@@ -99,6 +99,32 @@ test('the Linux package registers canvas project files with a MIME type the menu
   }])
 })
 
+test('the Linux package installs the app icon at every size the hicolor theme indexes up to 512px', async () => {
+  // G1：只给一张 1024px 时，electron-builder 原样装进 hicolor/1024x1024，Ubuntu 的图标主题
+  // 最大只认到 512，菜单和 Dock 都找不到它。scripts/verify-linux-deb.cjs 在真出的包上再核一遍。
+  const { linux } = loadConfig({ XINGMANG_LINUX_PACKAGE: '1', XINGMANG_LOCAL_BUILD: '1' })
+  const directory = path.join(root, linux.icon)
+  const expected = [16, 32, 48, 64, 128, 256, 512]
+  assert.deepEqual(fs.readdirSync(directory).sort(), expected.map((size) => `${size}x${size}.png`).sort())
+  for (const size of expected) {
+    const png = fs.readFileSync(path.join(directory, `${size}x${size}.png`))
+    assert.equal(png.toString('ascii', 12, 16), 'IHDR', `${size}x${size}.png`)
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [size, size], `${size}x${size}.png`)
+  }
+  // Ask electron-builder itself which icons it will hand to fpm, the way
+  // LinuxTargetHelper.computeDesktopIcons does; FpmTarget installs each as
+  // /usr/share/icons/hicolor/<size>x<size>/apps/<name>.png.
+  const { convertIcon } = require('app-builder-lib/out/util/iconConverter')
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-linux-icons-'))
+  try {
+    const result = await convertIcon({ sources: [linux.icon], fallbackSources: [], roots: [path.join(root, 'build'), root], format: 'set', outDir })
+    assert.equal(result.isFallback, false)
+    assert.deepEqual(result.icons.map((icon) => [icon.size, path.relative(root, icon.file).split(path.sep).join('/')]), expected.map((size) => [size, `build/linux/icons/${size}x${size}.png`]))
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true })
+  }
+})
+
 test('a malformed Linux marker is refused instead of guessed', () => {
   const result = spawnSync(process.execPath, ['-e', `require(${JSON.stringify(configPath)})`], {
     cwd: root,
@@ -135,6 +161,18 @@ test('beforePack only lets a marked Linux build through, local or unsigned relea
     const signedRelease = runBeforePack('linux', { XINGMANG_LINUX_PACKAGE: '1', ...mode })
     assert.notEqual(signedRelease.status, 0, JSON.stringify(mode))
     assert.match(signedRelease.stderr, /没有代码签名，发布只能走 npm run release:package:linux/)
+  }
+})
+
+test('the history-site package is built for Windows and macOS only for now', () => {
+  const linux = runBeforePack('linux', { XINGMANG_LINUX_PACKAGE: '1', XINGMANG_LOCAL_BUILD: '1', XINGMANG_PACKAGE_SITE: 'api' })
+  assert.notEqual(linux.status, 0)
+  assert.match(linux.stderr, /Linux 安装包暂时只出星芒站那套/)
+  const mainSite = runBeforePack('linux', { XINGMANG_LINUX_PACKAGE: '1', XINGMANG_LOCAL_BUILD: '1', XINGMANG_PACKAGE_SITE: 'xm' })
+  assert.equal(mainSite.status, 0, mainSite.stderr)
+  for (const platform of ['win32', 'darwin']) {
+    const other = runBeforePack(platform, { XINGMANG_LOCAL_BUILD: '1', XINGMANG_PACKAGE_SITE: 'api' })
+    assert.equal(other.status, 0, `${platform}: ${other.stderr}`)
   }
 })
 

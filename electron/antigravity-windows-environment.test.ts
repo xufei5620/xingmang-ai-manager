@@ -1,13 +1,21 @@
 import { describe, expect, it } from 'vitest'
 import { antigravityGatewayVariableNames, buildAntigravityGatewayEnvironment } from './antigravity-gateway'
 import {
-  antigravityEnvironmentValueVariable,
+  announceWindowsAntigravityEnvironment,
+  antigravityEnvironmentAnnounceTimeoutMs,
+  antigravityEnvironmentClearVariable,
+  antigravityEnvironmentProbeArguments,
+  buildAnnounceWindowsAntigravityEnvironmentScript,
+  buildClearWindowsAntigravityEnvironmentScript,
   buildReadWindowsAntigravityEnvironmentScript,
-  buildWriteWindowsAntigravityEnvironmentScript,
+  clearWindowsAntigravityEnvironment,
+  hasWindowsAntigravityEnvironment,
+  isAntigravityEnvironmentCleared,
+  parseAnnounceAntigravityEnvironmentOutput,
+  parseClearAntigravityEnvironmentOutput,
   parseReadAntigravityEnvironmentOutput,
-  parseWriteAntigravityEnvironmentOutput,
   readWindowsAntigravityEnvironment,
-  writeWindowsAntigravityEnvironment,
+  type PowerShellRunner,
 } from './antigravity-windows-environment'
 import { splitConstrainedLanguageBranch } from './powershell-constrained-language.test-support'
 
@@ -18,61 +26,147 @@ const environment = buildAntigravityGatewayEnvironment({
   models: ['gemini-3.8-flash', 'gemini-4-argon-high'],
 })
 
+// What execFile rejects with when the timeout ends PowerShell: the whole command
+// line as the message, nothing on stderr (12-04, yoyo's machine, after install).
+function killedByTimeout(): Error {
+  return Object.assign(new Error('Command failed: C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoLogo -Command $ErrorActionPreference = "Stop"'), {
+    killed: true, signal: 'SIGTERM', code: null, stderr: '',
+  })
+}
+
+function storedAnswer(values: Record<string, string>): string {
+  return `${JSON.stringify(values)}\r\n`
+}
+
+/** The clean-up script fails as given; the read script answers with what is stored. */
+function failingThenReading(failure: () => Promise<string>, stored: () => Promise<string>): { run: PowerShellRunner, scripts: string[] } {
+  const scripts: string[] = []
+  return {
+    scripts,
+    run: async (script) => {
+      scripts.push(script)
+      return script === buildReadWindowsAntigravityEnvironmentScript() ? stored() : failure()
+    },
+  }
+}
+
 describe('the Windows Antigravity environment scripts', () => {
-  const write = buildWriteWindowsAntigravityEnvironmentScript()
   const read = buildReadWindowsAntigravityEnvironmentScript()
+  const clear = buildClearWindowsAntigravityEnvironmentScript()
+  const announce = buildAnnounceWindowsAntigravityEnvironmentScript()
 
   it('take every value from the child environment and carry none in the script text', () => {
     for (const name of antigravityGatewayVariableNames) {
-      expect(write).toContain(`$env:${antigravityEnvironmentValueVariable(name)}`)
+      expect(clear).toContain(`$env:${antigravityEnvironmentClearVariable(name)}`)
     }
     for (const value of Object.values(environment)) {
-      expect(write).not.toContain(value)
       expect(read).not.toContain(value)
+      expect(clear).not.toContain(value)
     }
   })
 
-  it('name only the four gateway variables, both ways', () => {
-    for (const script of [write, read]) {
+  it('announce a change without naming, reading or writing any gateway variable', () => {
+    expect(announce).not.toMatch(/AGY_/)
+    const parts = splitConstrainedLanguageBranch(announce)
+    expect(parts.branch).toContain('$null = & $env:XINGMANG_SETX_EXE --% XINGMANG_ENVIRONMENT_REFRESH ""')
+    expect(parts.branch).not.toMatch(/New-ItemProperty|Set-ItemProperty|New-Item\b/)
+    expect(parts.fullLanguage).toContain('[Environment]::SetEnvironmentVariable("XINGMANG_ENVIRONMENT_REFRESH", $null, "User")')
+    expect(parts.fullLanguage).not.toMatch(/SetValue|DeleteValue|CreateSubKey|OpenSubKey/)
+    for (const part of [parts.branch, parts.fullLanguage]) expect(part.trimEnd().endsWith('"announced"')).toBe(true)
+  })
+
+  it('name only the four gateway variables, every way', () => {
+    for (const script of [read, clear]) {
       const names = [...new Set(script.match(/'AGY_[A-Z_]+'/g) ?? [])]
       expect(names.sort()).toEqual(antigravityGatewayVariableNames.map((name) => `'${name}'`).sort())
     }
   })
 
-  it('write only the current user and store plain strings', () => {
-    expect(write).not.toMatch(/HKLM|LocalMachine|"Machine"/)
-    expect(write).toContain('[Microsoft.Win32.RegistryValueKind]::String')
-    expect(splitConstrainedLanguageBranch(write).branch).toContain('-PropertyType String -Force')
-  })
-
-  it('tell the system only after a change, in both language modes', () => {
-    const parts = splitConstrainedLanguageBranch(write)
+  it('remove only values that still are exactly what was read, from the current user, in both language modes', () => {
+    expect(clear).not.toMatch(/HKLM|LocalMachine|"Machine"/)
+    const parts = splitConstrainedLanguageBranch(clear)
+    expect(parts.branch).toContain("if ((Read-XingmangEnvironmentValue 'HKCU:\\Environment' $names[$i]) -cne $expected[$i]) { continue }")
+    expect(parts.branch.indexOf('-cne $expected[$i]')).toBeLessThan(parts.branch.indexOf("Remove-ItemProperty -LiteralPath 'HKCU:\\Environment' -Name $names[$i]"))
+    expect(parts.fullLanguage).toContain('if (-not (($current -is [string]) -and ($current -ceq $expected[$i]))) { continue }')
+    expect(parts.fullLanguage.indexOf('-ceq $expected[$i]')).toBeLessThan(parts.fullLanguage.indexOf('$key.DeleteValue($names[$i], $false)'))
+    expect(parts.fullLanguage).toContain('[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)')
     for (const part of [parts.branch, parts.fullLanguage]) {
+      expect(part).toContain("foreach ($value in $expected) { if (-not $value) { throw 'Missing value' } }")
       const unchanged = part.indexOf('if (-not $changed) { "unchanged"; return }')
       expect(unchanged).toBeGreaterThan(0)
-      const broadcast = Math.max(part.indexOf('XINGMANG_SETX_EXE'), part.indexOf('XINGMANG_ENVIRONMENT_REFRESH'))
-      expect(broadcast).toBeGreaterThan(unchanged)
-      expect(part.trimEnd().endsWith('"written"')).toBe(true)
-    }
-  })
-
-  it('refuse to run with a missing value instead of writing an empty one', () => {
-    const parts = splitConstrainedLanguageBranch(write)
-    for (const part of [parts.branch, parts.fullLanguage]) {
-      expect(part).toContain("foreach ($value in $values) { if (-not $value) { throw 'Missing value' } }")
+      expect(Math.max(part.indexOf('XINGMANG_SETX_EXE'), part.indexOf('XINGMANG_ENVIRONMENT_REFRESH'))).toBeGreaterThan(unchanged)
+      expect(part.trimEnd().endsWith('"removed"')).toBe(true)
     }
   })
 })
 
-describe('parseWriteAntigravityEnvironmentOutput', () => {
-  it('reads the last word the script printed', () => {
-    expect(parseWriteAntigravityEnvironmentOutput('noise\r\nwritten\r\n')).toBe('written')
-    expect(parseWriteAntigravityEnvironmentOutput('unchanged')).toBe('unchanged')
+describe('parseClearAntigravityEnvironmentOutput', () => {
+  it('reads the last word the script printed and refuses anything else', () => {
+    expect(parseClearAntigravityEnvironmentOutput('noise\r\nremoved\r\n')).toBe('removed')
+    expect(parseClearAntigravityEnvironmentOutput('unchanged')).toBe('unchanged')
+    expect(() => parseClearAntigravityEnvironmentOutput('')).toThrow('无法确认 Antigravity 的连接设置是否已撤除，请重试')
+    expect(() => parseClearAntigravityEnvironmentOutput('written')).toThrow()
+  })
+})
+
+describe('clearWindowsAntigravityEnvironment', () => {
+  it('hands what was read and setx to the script through its environment', async () => {
+    let seen: NodeJS.ProcessEnv = {}
+    let script = ''
+    const outcome = await clearWindowsAntigravityEnvironment(environment, {
+      platform: 'win32',
+      run: async (text, env) => {
+        script = text
+        seen = env
+        return 'removed\r\n'
+      },
+    })
+    expect(outcome).toBe('removed')
+    expect(script).toBe(buildClearWindowsAntigravityEnvironmentScript())
+    for (const name of antigravityGatewayVariableNames) {
+      expect(seen[antigravityEnvironmentClearVariable(name)]).toBe(environment[name])
+    }
+    expect(seen.XINGMANG_SETX_EXE).toMatch(/setx\.exe$/i)
   })
 
-  it('refuses anything else', () => {
-    expect(() => parseWriteAntigravityEnvironmentOutput('')).toThrow('无法确认 Antigravity 的连接设置是否已写入，请重试')
-    expect(() => parseWriteAntigravityEnvironmentOutput('written\nsomething else')).toThrow()
+  it('removes nothing when what was read is not all four, or spans lines', async () => {
+    let ran = false
+    const run = async () => {
+      ran = true
+      return 'removed'
+    }
+    const { AGY_LLM_GATEWAY_MODELS: _models, ...three } = environment
+    await expect(clearWindowsAntigravityEnvironment(three, { platform: 'win32', run })).rejects.toThrow('Antigravity 的连接设置不完整，未作任何修改')
+    await expect(clearWindowsAntigravityEnvironment({ ...environment, AGY_LLM_GATEWAY_API_KEY: 'sk-a\nB=1' }, { platform: 'win32', run })).rejects.toThrow('Antigravity 的连接设置不完整')
+    expect(ran).toBe(false)
+  })
+
+  it('runs only on Windows', async () => {
+    await expect(clearWindowsAntigravityEnvironment(environment, { platform: 'darwin', run: async () => 'removed' })).rejects.toThrow('当前系统不支持此项设置')
+  })
+
+  it('counts the settings as removed when the script was stopped after removing them, and says the notice did not finish', async () => {
+    const failure = killedByTimeout()
+    const unannounced: unknown[] = []
+    const { run, scripts } = failingThenReading(() => Promise.reject(failure), async () => storedAnswer({ AGY_LLM_GATEWAY_HEADERS: 'X-Team: a' }))
+    await expect(clearWindowsAntigravityEnvironment(environment, { platform: 'win32', run, unannounced: (error) => unannounced.push(error) })).resolves.toBe('removed')
+    expect(scripts).toEqual([buildClearWindowsAntigravityEnvironmentScript(), buildReadWindowsAntigravityEnvironmentScript()])
+    expect(unannounced).toEqual([failure])
+  })
+
+  it('counts a value the user changed meanwhile as not one of ours to remove', async () => {
+    const { run } = failingThenReading(() => Promise.reject(killedByTimeout()), async () => storedAnswer({ AGY_LLM_GATEWAY_MODELS: 'my-own-model' }))
+    await expect(clearWindowsAntigravityEnvironment(environment, { platform: 'win32', run })).resolves.toBe('removed')
+  })
+
+  it('reports the failure in Chinese, without the command line, when a value it was to remove is still there', async () => {
+    const failure = killedByTimeout()
+    const unannounced: unknown[] = []
+    const { run } = failingThenReading(() => Promise.reject(failure), async () => storedAnswer({ AGY_LLM_GATEWAY_URL: environment.AGY_LLM_GATEWAY_URL }))
+    const rejection = clearWindowsAntigravityEnvironment(environment, { platform: 'win32', run, unannounced: (error) => unannounced.push(error) })
+    await expect(rejection).rejects.toThrow(/^无法确认 Antigravity 的连接设置是否已撤除，请重试$/)
+    await expect(rejection).rejects.toHaveProperty('cause', failure)
+    expect(unannounced).toEqual([])
   })
 })
 
@@ -91,42 +185,36 @@ describe('parseReadAntigravityEnvironmentOutput', () => {
   })
 })
 
-describe('writeWindowsAntigravityEnvironment', () => {
-  it('hands the values and setx to the script through its environment', async () => {
-    let seen: NodeJS.ProcessEnv = {}
-    let script = ''
-    const outcome = await writeWindowsAntigravityEnvironment(environment, {
+describe('isAntigravityEnvironmentCleared', () => {
+  it('wants none of the four still as read', () => {
+    expect(isAntigravityEnvironmentCleared({}, environment)).toBe(true)
+    expect(isAntigravityEnvironmentCleared({ AGY_LLM_GATEWAY_MODELS: 'my-own-model' }, environment)).toBe(true)
+    expect(isAntigravityEnvironmentCleared({ AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai' }, environment)).toBe(false)
+  })
+})
+
+describe('announceWindowsAntigravityEnvironment', () => {
+  it('runs the announcement with setx and its own longer time limit, and wants its answer', async () => {
+    const calls: Array<{ script: string, env: NodeJS.ProcessEnv, timeoutMs?: number }> = []
+    await announceWindowsAntigravityEnvironment({
       platform: 'win32',
-      run: async (text, env) => {
-        script = text
-        seen = env
-        return 'written\r\n'
+      run: async (script, env, timeoutMs) => {
+        calls.push({ script, env, timeoutMs })
+        return 'announced\r\n'
       },
     })
-    expect(outcome).toBe('written')
-    expect(script).toBe(buildWriteWindowsAntigravityEnvironmentScript())
-    for (const name of antigravityGatewayVariableNames) {
-      expect(seen[antigravityEnvironmentValueVariable(name)]).toBe(environment[name])
-    }
-    expect(seen.XINGMANG_SETX_EXE).toMatch(/setx\.exe$/i)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].script).toBe(buildAnnounceWindowsAntigravityEnvironmentScript())
+    expect(calls[0].env.XINGMANG_SETX_EXE).toMatch(/setx\.exe$/i)
+    expect(calls[0].timeoutMs).toBe(antigravityEnvironmentAnnounceTimeoutMs)
+    expect(antigravityEnvironmentAnnounceTimeoutMs).toBeGreaterThan(60_000)
+    for (const name of antigravityGatewayVariableNames) expect(calls[0].env[antigravityEnvironmentClearVariable(name)]).toBeUndefined()
   })
 
-  it('writes nothing when a value is missing or spans lines', async () => {
-    let ran = false
-    const run = async () => {
-      ran = true
-      return 'written'
-    }
-    await expect(writeWindowsAntigravityEnvironment({ ...environment, AGY_LLM_GATEWAY_MODELS: '' }, { platform: 'win32', run }))
-      .rejects.toThrow('Antigravity 的连接设置不完整，未作任何修改')
-    await expect(writeWindowsAntigravityEnvironment({ ...environment, AGY_LLM_GATEWAY_URL: 'https://xm.solov.cc\r\nX=1' }, { platform: 'win32', run }))
-      .rejects.toThrow('Antigravity 的连接设置不完整')
-    expect(ran).toBe(false)
-  })
-
-  it('runs only on Windows', async () => {
-    await expect(writeWindowsAntigravityEnvironment(environment, { platform: 'darwin', run: async () => 'written' }))
-      .rejects.toThrow('当前系统不支持此项设置')
+  it('refuses another answer, and runs only on Windows', async () => {
+    expect(() => parseAnnounceAntigravityEnvironmentOutput('removed')).toThrow()
+    await expect(announceWindowsAntigravityEnvironment({ platform: 'win32', run: async () => '' })).rejects.toThrow()
+    await expect(announceWindowsAntigravityEnvironment({ platform: 'darwin', run: async () => 'announced' })).rejects.toThrow('当前系统不支持此项设置')
   })
 })
 
@@ -142,5 +230,38 @@ describe('readWindowsAntigravityEnvironment', () => {
     })
     expect(script).toBe(buildReadWindowsAntigravityEnvironmentScript())
     expect(values).toEqual({ AGY_LLM_GATEWAY_WIRE_PROTOCOL: 'genai' })
+  })
+
+  it('says it could not read the settings, in Chinese, when PowerShell fails', async () => {
+    const failure = killedByTimeout()
+    const rejection = readWindowsAntigravityEnvironment({ platform: 'win32', run: () => Promise.reject(failure) })
+    await expect(rejection).rejects.toThrow(/^无法读取 Antigravity 的设置$/)
+    await expect(rejection).rejects.toHaveProperty('cause', failure)
+  })
+})
+
+describe('hasWindowsAntigravityEnvironment', () => {
+  // What execFile rejects with when reg.exe exits 1: the value is not there.
+  function regExit(code: number): Error {
+    return Object.assign(new Error('Command failed: reg.exe query HKCU\\Environment /v AGY_LLM_GATEWAY_URL'), { code })
+  }
+
+  it('asks reg.exe for the address value of the current user only, without PowerShell', async () => {
+    expect(antigravityEnvironmentProbeArguments()).toEqual(['query', 'HKCU\\Environment', '/v', 'AGY_LLM_GATEWAY_URL'])
+    const asked: string[][] = []
+    await expect(hasWindowsAntigravityEnvironment({ platform: 'win32', run: async (argv) => { asked.push(argv) } })).resolves.toBe(true)
+    expect(asked).toEqual([antigravityEnvironmentProbeArguments()])
+  })
+
+  it('reads exit code 1 as not there, and passes every other failure on for the caller to read another way', async () => {
+    await expect(hasWindowsAntigravityEnvironment({ platform: 'win32', run: () => Promise.reject(regExit(1)) })).resolves.toBe(false)
+    const timedOut = killedByTimeout()
+    await expect(hasWindowsAntigravityEnvironment({ platform: 'win32', run: () => Promise.reject(timedOut) })).rejects.toBe(timedOut)
+    await expect(hasWindowsAntigravityEnvironment({ platform: 'win32', run: () => Promise.reject(regExit(5)) })).rejects.toThrow()
+    await expect(hasWindowsAntigravityEnvironment({ platform: 'win32', run: () => Promise.reject(Object.assign(new Error('spawn'), { code: 'ENOENT' })) })).rejects.toThrow()
+  })
+
+  it('runs only on Windows', async () => {
+    await expect(hasWindowsAntigravityEnvironment({ platform: 'darwin', run: async () => undefined })).rejects.toThrow('当前系统不支持此项设置')
   })
 })

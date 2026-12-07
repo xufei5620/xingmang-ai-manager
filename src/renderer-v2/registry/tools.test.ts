@@ -143,7 +143,7 @@ describe('renderer-v2 tool registry', () => {
     const everything = [...tools.map(tool => tool.id), ...clientConnections.map(client => client.id), ...antigravityTools.map(tool => tool.id)];
     expect([...homeToolOrder].sort()).toEqual([...everything].sort());
     expect(new Set(homeToolOrder).size).toBe(homeToolOrder.length);
-    expect(homeToolOrder).toEqual(['claude', 'claudeDesktop', 'codex', 'codexDesktop', 'antigravityCli', 'antigravity', 'grok', 'opencode', 'workbuddy']);
+    expect(homeToolOrder).toEqual(['claude', 'claudeDesktop', 'codex', 'codexDesktop', 'antigravityCli', 'antigravity', 'grok', 'workbuddy']);
     const vendors = homeToolOrder.map(id => (tools.find(tool => tool.id === id) ?? clientConnections.find(client => client.id === id) ?? antigravityTools.find(tool => tool.id === id))?.vendor);
     // 同一家的挨在一起：厂商一换就不会再回来。
     expect(vendors.filter((vendor, index) => vendors.indexOf(vendor) !== index && vendors[index - 1] !== vendor)).toEqual([]);

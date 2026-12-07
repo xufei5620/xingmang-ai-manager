@@ -180,6 +180,28 @@ export async function bypassClosedLoopbackProxies(
   }
 }
 
+/** 开机那张「电脑中的代理设置已失效」提示要的：指向本机、没开的那个端口。只交端口，不交原值（同 describeDroppedProxies）。 */
+export interface ClosedProxyHint {
+  port: number
+}
+
+/**
+ * 本进程环境里有没有指向没开的本机代理的设置（开机提示用，yoyo 12-04 选的「开机提醒」）。只读本进程的环境、
+ * 试连一下本机端口，不起 PowerShell：桌面端从资源管理器（Mac 上是 open）拿到的就是这一份（D33）。
+ * 当前账号的还是整台电脑的这里分不清，交给检查页那一行去说。没有或探测出错都是 null。
+ */
+export async function resolveClosedProxyHint(
+  env: NodeJS.ProcessEnv,
+  probe: LoopbackProbe = probeLoopbackProxy,
+): Promise<ClosedProxyHint | null> {
+  try {
+    const closed = (await inspectProxyVariables(env, probe)).find((finding) => finding.reach === 'closed' && finding.target)
+    return closed?.target ? { port: closed.target.port } : null
+  } catch {
+    return null
+  }
+}
+
 /** 日志只写变量名和本机端口，不写原值：原值里可能带着代理的用户名和密码。 */
 export function describeDroppedProxies(dropped: readonly ProxyVariableFinding[]): Record<string, string> {
   return {
@@ -195,9 +217,10 @@ export interface ProxyVariableScopes {
   machine: Partial<Record<StaleProxyVariableName, string>>
 }
 
-export type PowerShellRunner = (script: string, env: NodeJS.ProcessEnv) => Promise<string>
+/** timeoutMs 缺省 = windowsProxyPowerShellTimeoutMs（检查页读设置那一档）。 */
+export type PowerShellRunner = (script: string, env: NodeJS.ProcessEnv, timeoutMs?: number) => Promise<string>
 
-export async function runPowerShell(script: string, env: NodeJS.ProcessEnv): Promise<string> {
+export async function runPowerShell(script: string, env: NodeJS.ProcessEnv, timeoutMs = windowsProxyPowerShellTimeoutMs): Promise<string> {
   const { stdout } = await execFileAsync(resolveWindowsPowerShellExecutable(), [
     '-NoLogo',
     '-NoProfile',
@@ -207,7 +230,7 @@ export async function runPowerShell(script: string, env: NodeJS.ProcessEnv): Pro
   ], {
     env,
     windowsHide: true,
-    timeout: windowsProxyPowerShellTimeoutMs,
+    timeout: timeoutMs,
     maxBuffer: 64 * 1024,
   })
   return stdout
@@ -221,6 +244,12 @@ const powerShellNameList = staleProxyVariableNames.map((name) => `"${name}"`).jo
 export const readProxyScopesModules = ['Microsoft.PowerShell.Utility'] as const
 
 export const windowsProxyPowerShellTimeoutMs = 8_000
+
+// 「清除此旧设置」那一步（读、删、删不成时再读一遍核对）给的时间。删完要通知所有顶层窗口「设置变了」：
+// 每个窗口最多等一秒，有程序卡着时这一下就要好几秒（同 antigravity-windows-environment.ts 的 20 秒）。
+// 以前跟读设置共用 8 秒，删一条通知一次：12-04 yoyo 真机点了报「操作失败」，推测就是删两条拖过了 8 秒。
+// 客户自己点的、等着转圈，多给几秒没有代价。
+export const windowsProxyClearPowerShellTimeoutMs = 20_000
 
 // 开着应用控制策略（WDAC / AppLocker 一类）的电脑上，PowerShell 跑在受限语言模式里，
 // 下面几条脚本里的 [Environment]::... 和设 UTF-8 输出那句都被拒，第二句就整条结束：
@@ -286,9 +315,12 @@ export function parseProxyScopesOutput(stdout: string): ProxyVariableScopes {
   return { user: parseScope(record.user), machine: parseScope(record.machine) }
 }
 
-/** 读当前账号与整台电脑各设了哪几个。只在 Windows 上有意义，异步起 PowerShell。 */
-export async function readWindowsProxyScopes(run: PowerShellRunner = runPowerShell): Promise<ProxyVariableScopes> {
-  return parseProxyScopesOutput(await run(buildReadProxyScopesScript(), trustedCommandEnvironment()))
+/**
+ * 读当前账号与整台电脑各设了哪几个。只在 Windows 上有意义，异步起 PowerShell。
+ * timeoutMs 缺省 = 交给 run 自己定（检查页那一档）。
+ */
+export async function readWindowsProxyScopes(run: PowerShellRunner = runPowerShell, timeoutMs?: number): Promise<ProxyVariableScopes> {
+  return parseProxyScopesOutput(await run(buildReadProxyScopesScript(), trustedCommandEnvironment(), timeoutMs))
 }
 
 function buildClearUserProxyConstrainedStatements(): string[] {
@@ -313,7 +345,8 @@ function buildClearUserProxyConstrainedStatements(): string[] {
 /**
  * 删掉当前 Windows 账号下 `$env:XINGMANG_CLEAR_PROXY` 列出的几个变量。名字经环境
  * 变量传入、不拼进脚本；脚本里再对照固定名单过一遍，名单外的一律不碰。
- * SetEnvironmentVariable 删值时会广播设置变化，之后新开的命令行窗口就看不到它了；
+ * 删完只通知系统一次（同 PATH、Antigravity 那几条脚本），之后新开的命令行窗口就看不到它了；
+ * 以前每删一条就调一次 SetEnvironmentVariable，每次都要挨个等所有窗口回话。
  * 受限模式下删完由 setx 广播同一个消息。
  */
 export function buildClearUserProxyScript(): string {
@@ -323,11 +356,25 @@ export function buildClearUserProxyScript(): string {
     '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
     `$allowed = @(${powerShellNameList})`,
     '$cleared = @()',
-    'foreach ($name in ($env:XINGMANG_CLEAR_PROXY -split ";")) {',
-    '  if (-not ($allowed -contains $name)) { continue }',
-    '  [Environment]::SetEnvironmentVariable($name, $null, "User")',
-    '  $cleared += $name',
+    '$removed = $false',
+    '$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)',
+    '$present = @()',
+    'try {',
+    '  if ($null -ne $key) { $present = @($key.GetValueNames()) }',
+    '  foreach ($name in ($env:XINGMANG_CLEAR_PROXY -split ";")) {',
+    '    if (-not ($allowed -contains $name)) { continue }',
+    '    if ($present -contains $name) {',
+    '      $key.DeleteValue($name, $false)',
+    '      $removed = $true',
+    '    }',
+    '    $cleared += $name',
+    '  }',
+    '} finally {',
+    '  if ($null -ne $key) { $key.Close() }',
     '}',
+    // Only for its WM_SETTINGCHANGE broadcast, as in the PATH scripts: the
+    // value does not exist, so nothing is removed.
+    'if ($removed) { [Environment]::SetEnvironmentVariable("XINGMANG_ENVIRONMENT_REFRESH", $null, "User") }',
     '"cleared:" + ($cleared -join ";")',
   ].join('\n')
 }
@@ -364,18 +411,31 @@ export async function clearStaleUserProxyVariables(options: ClearStaleProxyOptio
   if ((options.platform ?? process.platform) !== 'win32') throw new Error('只有 Windows 上能在这里清掉这条设置')
   const run = options.run ?? runPowerShell
   const probe = options.probe ?? probeLoopbackProxy
-  const scopes = await readWindowsProxyScopes(run)
+  const scopes = await readWindowsProxyScopes(run, windowsProxyClearPowerShellTimeoutMs)
   const userFindings = await inspectProxyVariables(scopes.user, probe)
   const machineFindings = await inspectProxyVariables(scopes.machine, probe)
   const targets = userFindings.filter((finding) => finding.reach === 'closed').map((finding) => finding.name)
   const machineRemaining = machineFindings.some((finding) => finding.reach === 'closed')
   if (!targets.length) return { cleared: [], machineRemaining }
-  const cleared = parseClearUserProxyOutput(await run(buildClearUserProxyScript(), {
-    ...trustedCommandEnvironment(),
-    XINGMANG_CLEAR_PROXY: targets.join(';'),
-    // 只有受限模式那一段用它（I14：System32 里那一份的绝对路径）。
-    XINGMANG_SETX_EXE: windowsSystemExecutable('setx.exe'),
-  }))
+  let cleared: StaleProxyVariableName[]
+  let failed = false
+  let failure: unknown
+  try {
+    cleared = parseClearUserProxyOutput(await run(buildClearUserProxyScript(), {
+      ...trustedCommandEnvironment(),
+      XINGMANG_CLEAR_PROXY: targets.join(';'),
+      // 只有受限模式那一段用它（I14：System32 里那一份的绝对路径）。
+      XINGMANG_SETX_EXE: windowsSystemExecutable('setx.exe'),
+    }, windowsProxyClearPowerShellTimeoutMs))
+  } catch (error) {
+    // 删设置在前、通知窗口在后：通知那一下拖过时限被掐掉时，设置其实已经删了。再读一遍，以读到的为准，
+    // 删掉了的照常算清掉（本进程的环境也跟着改）；还在的才算没清掉，报原来那个错。再读也读不出来的同样报原来那个错。
+    failed = true
+    failure = error
+    const after = await readWindowsProxyScopes(run, windowsProxyClearPowerShellTimeoutMs).catch(() => null)
+    if (!after) throw error
+    cleared = targets.filter((name) => after.user[name] === undefined)
+  }
   const processEnv = options.processEnv ?? process.env
   for (const name of cleared) {
     for (const key of Object.keys(processEnv)) {
@@ -385,5 +445,6 @@ export async function clearStaleUserProxyVariables(options: ClearStaleProxyOptio
     const machineValue = scopes.machine[name]
     if (machineValue) processEnv[name] = machineValue
   }
+  if (failed && cleared.length < targets.length) throw failure
   return { cleared, machineRemaining }
 }

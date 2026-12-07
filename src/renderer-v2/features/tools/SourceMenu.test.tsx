@@ -38,10 +38,36 @@ describe('home which-account menu', () => {
     expect(words(buildSourceMenuItems(input({ tool: 'grok', provider: 'grok' })))[1]).toMatchObject({ label: 'Grok 账号' })
   })
 
+  it('lists the DeepSeek platform under the pasted key on Codex, before the shared-config note', () => {
+    const picked: string[] = []
+    const items = buildSourceMenuItems(input({ tool: 'codex', provider: 'codex', manual: { checked: false, onSelect: noop },
+      deepseek: { checked: true, onSelect: () => picked.push('deepseek') } }))
+    expect(words(items).slice(2, 5)).toEqual([
+      { label: '手动填写密钥', description: '粘贴在星芒创建的密钥', checked: false, disabled: undefined, testId: 'tool-codex-source-manual' },
+      { label: 'DeepSeek 开放平台', description: '使用您的 DeepSeek 密钥', checked: true, disabled: undefined, testId: 'tool-codex-source-deepseek' },
+      { note: 'Codex CLI 与 Codex 桌面端共用此配置' },
+    ])
+    const deepseek = items[3]
+    if (deepseek !== 'divider' && !('note' in deepseek)) deepseek.onSelect()
+    expect(picked).toEqual(['deepseek'])
+    expect(words(buildSourceMenuItems(input({ manual: { checked: false, onSelect: noop } }))).some((item) => item !== 'divider' && 'label' in item && item.label === 'DeepSeek 开放平台')).toBe(false)
+  })
+
   it('leaves the pasted key out where the card does not offer it, as on Claude Desktop', () => {
     const items = buildSourceMenuItems(input({ tool: 'claudeDesktop', more: { disabled: true, onSelect: noop } }))
     expect(words(items).map((item) => item === 'divider' ? item : 'label' in item ? item.label : item.note)).toEqual(['当前账号', 'Claude 账号', 'divider', '更多配置…'])
     expect(words(items).at(-1)).toMatchObject({ disabled: true })
+  })
+
+  it('names the Google account on both Antigravity cards, says they share settings and offers no settings window', () => {
+    for (const tool of ['antigravityCli', 'antigravity']) {
+      const items = buildSourceMenuItems({ tool, provider: 'antigravity', account: { checked: false, onSelect: noop }, official: { checked: true, onSelect: noop } })
+      expect(words(items)).toEqual([
+        { label: '当前账号', description: '按用量从当前账号扣费', checked: false, disabled: undefined, testId: `tool-${tool}-source-account` },
+        { label: 'Google 账号', description: '使用您自己的 Google 账号登录', checked: true, disabled: undefined, testId: `tool-${tool}-source-official` },
+        { note: 'Antigravity 与 Antigravity 命令行共用此设置' },
+      ])
+    }
   })
 
   it('describes a signed-in official account by who it is and falls back to how to sign in', () => {
@@ -66,7 +92,7 @@ describe('home which-account menu', () => {
   })
 
   it('writes the chip and what a screen reader hears, spacing a Latin name from the sentence', () => {
-    expect(sourceChipLabels).toEqual({ account: '当前账号', official: '官方账号', manual: '自己的密钥' })
+    expect(sourceChipLabels).toEqual({ account: '当前账号', official: '官方账号', manual: '自己的密钥', deepseek: 'DeepSeek' })
     const markup = renderToStaticMarkup(<SourceMenu tool="claude" name="Claude Code" chip="自己的密钥" items={[]} />)
     expect(markup).toContain('data-testid="tool-claude-source-menu"')
     expect(markup).toContain('data-testid="tool-claude-source"')

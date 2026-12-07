@@ -219,6 +219,17 @@ function bootFixture(config) {
     stats: () => ({ calls, blocked, rendererBlocked, groups: { xm: keys.xm.map((key) => key.group),
       api: keys.api.map((key) => groups.find((group) => group.id === key.group_id)?.name) } }),
   }
+  // 两套包各认一种账号（yoyo 2026-12-04）：历史站那套是包里的 package.json 多一项 xingmangPackageSite: 'api'，
+  // 主进程开机 require('../package.json') 读它。这里先替那次 require 放好一份带标记的，其余照原样。
+  if (config.packageSite === 'api') {
+    const Module = require('node:module')
+    const manifestPath = require('node:path').join(config.projectRoot, 'package.json')
+    const manifest = new Module(manifestPath, null)
+    manifest.filename = manifestPath
+    manifest.loaded = true
+    manifest.exports = { ...JSON.parse(require('node:fs').readFileSync(manifestPath, 'utf8')), xingmangPackageSite: 'api' }
+    require.cache[manifestPath] = manifest
+  }
   require(config.entry)
 }
 
@@ -226,6 +237,7 @@ let sandbox
 let userHome
 let userData
 let bootstrap
+let historyBootstrap
 let env
 let application
 let currentProcessId
@@ -249,9 +261,13 @@ const generationRoute = /images\/generations|chat\/completions|\/responses|\/vid
 // "no paid generation" flag were constants with no counter behind them. Only a
 // name pushed by the step that proved it reaches the evidence now, and every
 // number in it is read back out of the fixture.
-const expectedAssertions = ['dual-realm-login', 'explicit-source-selection', 'identical-credentials',
-  'no-fallback-on-rejection', 'two-factor-preserves-session', 'source-bound-recovery', 'remembered-routing',
-  'platform-details-hidden', 'saved-switch', 'key-stores-separated', 'canvas-realm-events', 'restore-and-logout']
+// 2026-12-04 起两套包各认一种账号（yoyo 定），一个程序里不再登两种账号、也不再在两种账号之间切换，
+// 原来的 explicit-source-selection、saved-switch、remembered-routing 三项随之换成 package-bound-login、
+// other-package-refused、other-package-not-restored：每套包只连它认的那个账号后端，另一种账号登不进去，
+// 本机存着另一种账号时不恢复它、照平常显示欢迎页（yoyo 2026-12-04「照办」：不加提示屏，不提另一种账号）。
+const expectedAssertions = ['dual-realm-login', 'package-bound-login', 'identical-credentials',
+  'no-fallback-on-rejection', 'two-factor-preserves-session', 'source-bound-recovery', 'other-package-refused',
+  'other-package-not-restored', 'platform-details-hidden', 'key-stores-separated', 'canvas-realm-events', 'restore-and-logout']
 const passedAssertions = []
 
 // Each restart launches a fresh Electron process with a fresh fixture, so the
@@ -279,13 +295,16 @@ async function prepareSandbox() {
   userHome = path.join(sandbox, 'home')
   userData = path.join(sandbox, 'user-data')
   bootstrap = path.join(sandbox, 'bootstrap.cjs')
+  historyBootstrap = path.join(sandbox, 'bootstrap-history.cjs')
   await fs.mkdir(userHome)
   await fs.mkdir(userData)
   await fs.mkdir(reviewDirectory, { recursive: true })
   await fs.writeFile(path.join(userData, 'settings.json'), JSON.stringify({ version: 2, theme: 'dark',
     checkUpdatesOnStartup: false, runDiagnosticsOnStartup: false, crashReportingNoticeShown: true, usageStatsNoticeShown: true, officialProviders: ['claude', 'codex', 'gemini', 'grok'] }), 'utf8')
-  await fs.writeFile(bootstrap, `(${bootFixture.toString()})(${JSON.stringify({ userHome, userData, projectRoot,
-    entry: path.join(projectRoot, 'dist-electron/platform/entry.js'), catalog: path.join(projectRoot, 'dist-electron/catalog.js') })})\n`, 'utf8')
+  for (const [file, packageSite] of [[bootstrap, 'xm'], [historyBootstrap, 'api']]) {
+    await fs.writeFile(file, `(${bootFixture.toString()})(${JSON.stringify({ userHome, userData, projectRoot, packageSite,
+      entry: path.join(projectRoot, 'dist-electron/platform/entry.js'), catalog: path.join(projectRoot, 'dist-electron/catalog.js') })})\n`, 'utf8')
+  }
   env = { ...process.env, HOME: userHome, USERPROFILE: userHome, APPDATA: path.join(sandbox, 'appdata'),
     LOCALAPPDATA: path.join(sandbox, 'local-appdata'), XINGMANG_RENDERER: '', VITE_DEV_SERVER_URL: '',
     XINGMANG_CODEX_HOME_OVERRIDE: path.join(userHome, '.codex'), XINGMANG_DISABLE_SINGLE_INSTANCE: '1', NODE_OPTIONS: '',
@@ -360,11 +379,11 @@ function loginCallOrigins(stats) {
   return stats.calls.filter((call) => call.route.endsWith('/login'))
 }
 
-async function start() {
-  progress('launching the isolated fixture application')
+async function start(packageSite = 'xm') {
+  progress(`launching the isolated fixture application (${packageSite === 'api' ? 'history-site' : 'main'} package)`)
   applicationStarts++
   application = await withDeadline('Electron launch', stepBudgetMs, () => electron.launch({
-    cwd: projectRoot, args: [bootstrap, `--user-data-dir=${userData}`], env, timeout: stepBudgetMs }))
+    cwd: projectRoot, args: [packageSite === 'api' ? historyBootstrap : bootstrap, `--user-data-dir=${userData}`], env, timeout: stepBudgetMs }))
   currentProcessId = application.process().pid
   if (currentProcessId) {
     processIds.push(currentProcessId)
@@ -405,7 +424,7 @@ async function start() {
 // down, and failed PRs that never touched start-up (#400).
 const restoredCloseBudgetMs = 5_000
 const restoredExitBudgetMs = 10_000
-async function closeWhileRestoring() {
+async function closeWhileRestoring(packageSite = 'xm') {
   progress('launching an instance that is closed while it restores the saved account')
   // The settings file seeded above has no workspace, so the first start already
   // replaced it with valid defaults, and those ask on close: a modal dialog, not
@@ -416,7 +435,7 @@ async function closeWhileRestoring() {
   await fs.writeFile(settingsPath, JSON.stringify({ ...settings, closeBehavior: 'quit' }), 'utf8')
   const runtimeLogLinesBefore = (await fs.readFile(path.join(userData, 'logs/runtime.jsonl'), 'utf8').catch(() => '')).split(/\r?\n/).filter(Boolean).length
   const instance = await withDeadline('Electron launch', stepBudgetMs, () => electron.launch({
-    cwd: projectRoot, args: [bootstrap, `--user-data-dir=${userData}`], env, timeout: stepBudgetMs }))
+    cwd: projectRoot, args: [packageSite === 'api' ? historyBootstrap : bootstrap, `--user-data-dir=${userData}`], env, timeout: stepBudgetMs }))
   const child = instance.process()
   if (child.pid) trackProcessIds([child.pid])
   try {
@@ -532,16 +551,20 @@ async function assertCustomerUi(page) {
   customerUiScans++
   recordPass('platform-details-hidden')
 }
-// 「账号来源」默认收起：星芒账号不用点，历史账号先点底部那行（它会顺手选中历史账号）。
-async function chooseAccountSource(page, label) {
-  const segment = page.getByTestId('auth-source')
-  if (!await segment.count()) {
-    if (label === '星芒账号') return
-    await page.getByTestId('auth-source-expand').click()
-    await segment.waitFor()
-    return
-  }
-  await segment.getByRole('button', { name: label, exact: true }).click()
+// 本机存着另一种账号时照平常显示欢迎页：标题、按钮跟没登录过一样，一个字都不提另一种账号（yoyo 2026-12-04「照办」）。
+async function assertOrdinaryWelcome(page, other) {
+  const welcome = page.getByTestId('welcome-page')
+  await welcome.waitFor({ timeout: fixtureReadyTimeoutMs })
+  assert.equal(await welcome.locator('h1').innerText(), '安装即用的\nAI 编程工具')
+  assert.equal(await page.getByTestId('welcome-login').innerText(), '登录')
+  assert.doesNotMatch(await welcome.innerText(), other)
+}
+// 每套包的登录框只登它认的那种账号，没有账号来源可选（yoyo 2026-12-04）。
+async function assertPackageLoginForm(page, siteId) {
+  await page.getByTestId('login-dialog').getByRole('heading', { name: siteId === 'solov' ? '登录星芒账号' : '登录历史账号', exact: true })
+    .waitFor({ timeout: fixtureReadyTimeoutMs })
+  assert.equal(await page.getByTestId('auth-source').count(), 0)
+  assert.equal(await page.getByTestId('auth-source-expand').count(), 0)
 }
 async function openLoginWithUi(page) {
   await page.getByRole('button', { name: '登录', exact: true }).click({ timeout: fixtureReadyTimeoutMs })
@@ -571,7 +594,7 @@ async function pauseStartGuide(page) {
   }
 }
 async function loginWithUi(page, siteId) {
-  await chooseAccountSource(page, siteId === 'solov' ? '星芒账号' : '历史账号')
+  await assertPackageLoginForm(page, siteId)
   await page.getByTestId('login-account').fill('same@example.test')
   await page.getByTestId('login-password').fill('fixture-shared-password-123')
   await page.getByTestId('login-remember').check()
@@ -637,7 +660,7 @@ async function main() {
     beginStage('new-api UI login')
     await openLoginWithUi(page)
     await loginWithUi(page, 'solov')
-    beginStage('open an existing canvas before switching accounts')
+    beginStage('open an existing canvas in the main package')
     const canvasOpened = application.waitForEvent('window')
     await evaluateInRenderer(page, 'open the canvas window', () => window.xingmang.openCanvasWindow())
     const canvas = await withDeadline('canvas window', stepBudgetMs, () => canvasOpened)
@@ -648,15 +671,62 @@ async function main() {
       window.__realmEvents = []
       window.xingmangCanvasHost.onAccountChange((event) => window.__realmEvents.push(event))
     })
-    beginStage('sub2api UI login')
+    beginStage('the main package refuses a historical login')
+    // The add-account form has no historical source to pick, and the main process
+    // refuses one asked for by hand before any request leaves the machine.
     await (await openAccountSwitcher(page)).getByTestId('account-add').click()
+    await assertPackageLoginForm(page, 'solov')
+    await page.getByTestId('login-cancel').click()
+    await page.getByTestId('login-dialog').waitFor({ state: 'hidden', timeout: fixtureReadyTimeoutMs })
+    const mainSession = await evaluateInRenderer(page, 'session before the historical login', () => window.xingmang.getAccountSession())
+    const loginsBeforeRefusal = loginCallOrigins(await readFixtureStats()).length
+    const refusal = await evaluateInRenderer(page, 'historical login in the main package', async () => {
+      try {
+        await window.xingmang.loginAccount({ username: 'same@example.test', password: 'fixture-shared-password-123', siteId: 'solov-api' })
+        return ''
+      } catch (error) { return error.message }
+    })
+    assert.match(refusal, /本软件不支持该账号/)
+    assert.deepEqual(loginCallOrigins(await readFixtureStats()).slice(loginsBeforeRefusal), [])
+    assert.deepEqual(await evaluateInRenderer(page, 'session after the refused login', () => window.xingmang.getAccountSession()), mainSession)
+    assert.deepEqual(await evaluateInRenderer(canvas, 'canvas realm events after the refusal', () => window.__realmEvents), [])
+    recordPass('other-package-refused')
+    beginStage('main account recovery')
+    await evaluateInRenderer(page, 'password recovery on the official site', () => window.xingmang.sendPasswordResetCode('same@example.test', 'solov'))
+    assert.equal((await readFixtureStats()).calls
+      .filter((call) => call.route === '/api/reset_password' && call.origin === 'https://xm-direct.solov.cc').length, 1)
+    // Both instances' key stores are checked after the history package has run.
+    await foldFixtureStats()
+    await stop()
+
+    beginStage('history package with the main account stored')
+    page = await start('api')
+    // The stored main account is not restored here: the ordinary welcome page
+    // shows, nothing on it names the stored account, and the record stays.
+    await assertOrdinaryWelcome(page, /星芒账号|专用版|下载/)
+    await expect.poll(() => evaluateInRenderer(page, 'session with the other package account stored', () => window.xingmang.getAccountSession()),
+      { timeout: fixtureReadyTimeoutMs }).toMatchObject({ authenticated: false, account: null, siteId: 'solov-api' })
+    assert.deepEqual(await evaluateInRenderer(page, 'saved accounts the history package lists', () => window.xingmang.listSavedAccounts()), [])
+    await assertCustomerUi(page)
+    recordPass('other-package-not-restored')
+    const historyCanvasOpened = application.waitForEvent('window')
+    await evaluateInRenderer(page, 'open the canvas window signed out', () => window.xingmang.openCanvasWindow())
+    const historyCanvas = await withDeadline('canvas window', stepBudgetMs, () => historyCanvasOpened)
+    await withDeadline('canvas host bridge', fixtureReadyTimeoutMs,
+      () => historyCanvas.waitForFunction(() => Boolean(window.xingmangCanvasHost), { timeout: fixtureReadyTimeoutMs }))
+    await evaluateInRenderer(historyCanvas, 'subscribe to canvas account changes', () => {
+      window.__realmEvents = []
+      window.xingmangCanvasHost.onAccountChange((event) => window.__realmEvents.push(event))
+    })
+    beginStage('sub2api UI login')
+    await page.getByTestId('welcome-login').click()
+    await assertPackageLoginForm(page, 'solov-api')
     const originalSession = await evaluateInRenderer(page, 'session before the historical login', () => window.xingmang.getAccountSession())
-    await chooseAccountSource(page, '历史账号')
     await page.getByTestId('login-account').fill('same@example.test')
     await page.getByTestId('login-password').fill('fixture-shared-password-123')
     await page.getByTestId('auth-agree').check()
     for (const outcome of ['rejected', 'two-factor']) {
-      beginStage(`explicit historical login ${outcome}`)
+      beginStage(`historical login ${outcome}`)
       const before = loginCallOrigins(await readFixtureStats()).length
       await evaluateInMainProcess('select the fixture login outcome',
         (_electron, value) => globalThis.__realmSmoke.setLoginOutcome(value), outcome)
@@ -674,16 +744,15 @@ async function main() {
     await page.getByTestId('forgot-official-help').waitFor()
     assert.equal(await page.getByTestId('forgot-send').count(), 0)
     await page.getByTestId('forgot-back-login').click()
-    beginStage('sub2api explicit UI login')
+    beginStage('sub2api UI login')
     await loginWithUi(page, 'solov-api')
-    const explicitLoginCalls = loginCallOrigins(await readFixtureStats())
-    // 星芒账号那次走的是直连（这台电脑上还没有结论时开机就定在直连）。
-    assert.deepEqual(explicitLoginCalls.map((call) => call.origin), ['https://xm-direct.solov.cc', 'https://api.solov.cc', 'https://api.solov.cc', 'https://api.solov.cc'])
+    const historyLoginCalls = loginCallOrigins(await readFixtureStats())
+    assert.deepEqual(historyLoginCalls.map((call) => call.origin), ['https://api.solov.cc', 'https://api.solov.cc', 'https://api.solov.cc'])
     // Both realms have now accepted the same identifier and the same password,
-    // each one contacted only after it was picked by hand.
+    // each one in the package that takes it and nowhere else.
     recordPass('dual-realm-login')
     recordPass('identical-credentials')
-    recordPass('explicit-source-selection')
+    recordPass('package-bound-login')
     for (const explicit of [true, false]) {
       const rejectedRecovery = await evaluateInRenderer(page, 'refused password recovery', async (selected) => {
         try {
@@ -694,68 +763,61 @@ async function main() {
       assert.equal(rejectedRecovery, true)
     }
     assert.equal((await readFixtureStats()).calls.some((call) => call.route === '/api/reset_password'), false)
-    await evaluateInRenderer(page, 'password recovery on the official site', () => window.xingmang.sendPasswordResetCode('same@example.test', 'solov'))
-    assert.equal((await readFixtureStats()).calls
-      .filter((call) => call.route === '/api/reset_password' && call.origin === 'https://xm-direct.solov.cc').length, 1)
     recordPass('source-bound-recovery')
-    await expect.poll(() => evaluateInRenderer(canvas, 'latest canvas realm event', () => window.__realmEvents.at(-1)),
+    await expect.poll(() => evaluateInRenderer(historyCanvas, 'latest canvas realm event', () => window.__realmEvents.at(-1)),
       { timeout: fixtureReadyTimeoutMs }).toMatchObject({ siteId: 'solov-api', userId: 7 })
-    const canvasGroups = await evaluateInRenderer(canvas, 'canvas groups', () => window.xingmangCanvasHost.listGroups())
+    const canvasGroups = await evaluateInRenderer(historyCanvas, 'canvas groups', () => window.xingmangCanvasHost.listGroups())
     assert.ok(canvasGroups.some((group) => group.name === 'Codex_pro'))
-    const summaries = await evaluateInRenderer(page, 'saved account summaries', () => window.xingmang.listSavedAccounts())
-    assert.equal(summaries.length, 2)
-    assert.equal(new Set(summaries.map((entry) => entry.id)).size, 2)
-    assert.ok(summaries.every((entry) => entry.userId === 7))
-    assert.doesNotMatch(JSON.stringify(summaries), /fixture-(xm|api)|cookie|accessToken|refreshToken/)
-    beginStage('saved account UI switching')
-    await switchWithUi(page, 'https://xm.solov.cc')
-    assert.equal((await evaluateInRenderer(page, 'session after switching back', () => window.xingmang.getAccountSession())).siteId, 'solov')
-    assert.equal(await evaluateInRenderer(page, 'remembered login', async () => {
-      const remembered = await window.xingmang.getRememberedAccountLogin()
-      return remembered?.identifier === 'same@example.test' && remembered.password === 'fixture-shared-password-123'
-    }), true, 'Remembered login must follow the last successful input rather than the currently viewed account')
-    recordPass('remembered-routing')
-    await expect.poll(() => evaluateInRenderer(canvas, 'latest canvas realm event', () => window.__realmEvents.at(-1)),
-      { timeout: fixtureReadyTimeoutMs }).toMatchObject({ siteId: 'solov', userId: 7 })
-    await switchWithUi(page, 'https://api.solov.cc')
-    assert.equal((await evaluateInRenderer(page, 'session after switching forward', () => window.xingmang.getAccountSession())).siteId, 'solov-api')
-    await expect.poll(() => evaluateInRenderer(canvas, 'latest canvas realm event', () => window.__realmEvents.at(-1)),
-      { timeout: fixtureReadyTimeoutMs }).toMatchObject({ siteId: 'solov-api', userId: 7 })
-    // Both directions of the switch landed, and the canvas window followed each
-    // one without ever being handed a credential.
-    recordPass('saved-switch')
     recordPass('canvas-realm-events')
-    // Also the first instance's fold: nothing below issues a request before the
-    // restart that replaces it.
+    const summaries = await evaluateInRenderer(page, 'saved account summaries', () => window.xingmang.listSavedAccounts())
+    assert.equal(summaries.length, 1)
+    assert.equal(summaries[0].origin, 'https://api.solov.cc')
+    assert.equal(summaries[0].userId, 7)
+    assert.doesNotMatch(JSON.stringify(summaries), /fixture-(xm|api)|cookie|accessToken|refreshToken/)
     const stats = await foldFixtureStats()
     // Gemini CLI 下线后只替三家签 Key，两个站都不再要 Gemini 分组。
     assert.deepEqual(new Set(stats.groups.api), new Set(['Codex_pro', 'Claude-MAX(不限客户端)', 'grok-heavy']))
     assert.equal(stats.groups.api.length, 3)
-    assert.equal(stats.groups.xm.length, 3)
+    assert.equal(stats.groups.xm.length, 0)
+    assert.deepEqual(new Set(fixtureTotals.keyGroups.solov).size, 3)
     assert.deepEqual(stats.calls.filter((call) => generationRoute.test(call.route)), [])
     await fs.access(path.join(userData, 'managed-cli-keys.dat'))
     await fs.access(path.join(userData, 'realms/api-account/managed-cli-keys.dat'))
     recordPass('key-stores-separated')
     beginStage('close while the saved account restores')
     await stop()
-    await closeWhileRestoring()
+    await closeWhileRestoring('api')
     beginStage('restart with sub2api active')
-    page = await start()
+    page = await start('api')
     assert.equal((await evaluateInRenderer(page, 'restored session', () => window.xingmang.getAccountSession())).siteId, 'solov-api')
-    assert.equal((await evaluateInRenderer(page, 'restored saved accounts', () => window.xingmang.listSavedAccounts())).length, 2)
+    assert.equal((await evaluateInRenderer(page, 'restored saved accounts', () => window.xingmang.listSavedAccounts())).length, 1)
+    beginStage('the main package with the historical account active')
+    await foldFixtureStats()
+    await stop()
+    // The old historical customer's first start on the main package: the
+    // historical account is not restored, and the stored main account is not
+    // promoted in its place either.
+    page = await start()
+    await assertOrdinaryWelcome(page, /历史|专用版|下载/)
+    await expect.poll(() => evaluateInRenderer(page, 'main package session with the historical account active', () => window.xingmang.getAccountSession()),
+      { timeout: fixtureReadyTimeoutMs }).toMatchObject({ authenticated: false, account: null, siteId: 'solov' })
+    const mainSaved = await evaluateInRenderer(page, 'saved accounts the main package lists', () => window.xingmang.listSavedAccounts())
+    assert.deepEqual(mainSaved.map((entry) => entry.origin), ['https://xm.solov.cc'])
+    await assertCustomerUi(page)
     beginStage('logout and restart')
+    await foldFixtureStats()
+    await stop()
+    page = await start('api')
     await evaluateInRenderer(page, 'logout', () => window.xingmang.logoutAccount())
     await foldFixtureStats()
     await stop()
-    page = await start()
-    assert.equal((await evaluateInRenderer(page, 'session after logout', () => window.xingmang.getAccountSession())).authenticated, false)
-    const afterLogout = await evaluateInRenderer(page, 'saved accounts after logout', () => window.xingmang.listSavedAccounts())
-    assert.equal(afterLogout.length, 1)
-    assert.equal(afterLogout[0].origin, 'https://xm.solov.cc')
+    page = await start('api')
+    const afterLogoutSession = await evaluateInRenderer(page, 'session after logout', () => window.xingmang.getAccountSession())
+    assert.equal(afterLogoutSession.authenticated, false)
+    assert.deepEqual(await evaluateInRenderer(page, 'saved accounts after logout', () => window.xingmang.listSavedAccounts()), [])
     recordPass('restore-and-logout')
     beginStage('preferred backend after logout and restart')
     await openLoginWithUi(page)
-    await chooseAccountSource(page, '历史账号')
     await expect.poll(() => page.getByTestId('login-password').inputValue().then((value) => value === 'fixture-shared-password-123'),
       { timeout: fixtureReadyTimeoutMs }).toBe(true)
     await expect(page.getByTestId('login-remember')).toBeChecked()
