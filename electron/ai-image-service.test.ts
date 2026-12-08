@@ -330,7 +330,8 @@ describe('AI image service', () => {
 
     expect(assetsBack).toEqual([expect.objectContaining({ assetId: 'asset-url' })])
     expect(fetchImpl).toHaveBeenCalledTimes(1)
-    expect(assets.storeRemoteUrl).toHaveBeenLastCalledWith(7, 'https://download.example/a.png?token=signed', { revisedPrompt: '改写', prompt: '一只猫' })
+    // The person's own click asks once: the generation round already waited out the retry pauses.
+    expect(assets.storeRemoteUrl).toHaveBeenLastCalledWith(7, 'https://download.example/a.png?token=signed', { revisedPrompt: '改写', prompt: '一只猫' }, { retry: false })
     expect(service.hasHeldDownload(7, 'chat-image-1')).toBe(false)
     await expect(service.retryDownload(7, 'chat-image-1')).rejects.toThrow(aiImageDownloadMessages.expired)
     expect(logged).toHaveLength(1)
