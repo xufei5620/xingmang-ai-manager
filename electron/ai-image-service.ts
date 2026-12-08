@@ -9,7 +9,7 @@ import {
   BoundedOperationQueue,
   type BoundedOperationHandle,
 } from './bounded-operation-queue'
-import { AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE, AI_IMAGE_KEPT_UNSAVED_ERROR_CODE, describeAiAssetDownloadFailure, inspectAiImage, type AiAssetDownloadFailureDetail } from './ai-asset-store'
+import { AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE, AI_IMAGE_KEPT_UNSAVED_ERROR_CODE, describeAiAssetDownloadFailure, inspectAiImage, type AiAssetDownloadFailureDetail, type AiRemoteDownloadOptions } from './ai-asset-store'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { readBoundedResponseBytes } from './bounded-response'
 import type { ChatCredentialCoordinator } from './chat-credential-coordinator'
@@ -53,7 +53,7 @@ export interface AiImageAssetWriter {
   /** 发请求前试写一次保存位置；写不进就在扣费之前停下（见 AiAssetStore.assertWritable）。 */
   assertWritable?(userId: number, projectId?: string): Promise<void>
   storeBase64(userId: number, value: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }): Promise<GeneratedAiAsset>
-  storeRemoteUrl(userId: number, url: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }): Promise<GeneratedAiAsset>
+  storeRemoteUrl(userId: number, url: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }, downloadOptions?: AiRemoteDownloadOptions): Promise<GeneratedAiAsset>
   readOwned(userId: number, assetId: string, projectId?: string): Promise<{ asset: GeneratedAiAsset; bytes: Buffer }>
   /** 给刚存好的图追加一个标签，客户自己加的不动。只有画布那份实现。 */
   addTag?(userId: number, assetIds: readonly string[], tag: string, projectId?: string): Promise<void>
@@ -705,7 +705,9 @@ export function createAiImageService(options: {
     while (held.entries.length > 0) {
       const [entry] = held.entries
       try {
-        held.recovered.push(await options.assets.storeRemoteUrl(held.userId, entry.url, entry.metadata))
+        // 客户点的「重新下载」只要一次：出图那一轮已经隔着停顿再要过，现在还是 404 多半是链接过期了，
+        // 再自动等 2、5、10、20 秒只是让客户对着转圈白等 37 秒，最后还是同一句「已过期」。没下成客户可以再点。
+        held.recovered.push(await options.assets.storeRemoteUrl(held.userId, entry.url, entry.metadata, { retry: false }))
         held.entries.shift()
       } catch (error) {
         if (isAssetDownloadError(error)) {

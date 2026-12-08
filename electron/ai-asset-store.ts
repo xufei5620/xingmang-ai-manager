@@ -99,6 +99,14 @@ export interface AiAssetMetadata {
   revisedPrompt?: string
 }
 
+export interface AiRemoteDownloadOptions {
+  /**
+   * false：只要一次，失败就交回。客户点「重新下载」时用：出图那一轮已经隔 2、5、10、20 秒再要过了，
+   * 这时再回 404 多半是链接过期了，不该让客户再白等 37 秒。缺省照旧自动再要。
+   */
+  retry?: boolean
+}
+
 export interface AiOwnedAssetRead {
   asset: AiStoredAsset
   bytes: Buffer
@@ -751,9 +759,9 @@ export class AiAssetStore {
     return this.persistPaid(userId, source.bytes, source.declaredMime, meta)
   }
 
-  async storeRemoteUrl(userId: number, url: string, meta?: AiAssetMetadata): Promise<AiStoredAsset> {
+  async storeRemoteUrl(userId: number, url: string, meta?: AiAssetMetadata, downloadOptions: AiRemoteDownloadOptions = {}): Promise<AiStoredAsset> {
     assertUserId(userId)
-    const source = await this.downloadRemoteImage(url)
+    const source = await this.downloadRemoteImage(url, downloadOptions)
     return this.persistPaid(userId, source.bytes, source.declaredMime, meta)
   }
 
@@ -765,7 +773,7 @@ export class AiAssetStore {
    * attempt could, and failures the server or our own checks state plainly
    * (a private address, an unsupported type, an oversized picture) end at once.
    */
-  private async downloadRemoteImage(url: string): Promise<Awaited<ReturnType<typeof fetchRemoteImage>>> {
+  private async downloadRemoteImage(url: string, options: AiRemoteDownloadOptions): Promise<Awaited<ReturnType<typeof fetchRemoteImage>>> {
     const deadline = Date.now() + this.downloadTimeoutMs
     for (let attempt = 1; ; attempt += 1) {
       try {
@@ -778,7 +786,7 @@ export class AiAssetStore {
           Math.max(1, deadline - Date.now()),
         )
       } catch (error) {
-        const delay = this.downloadRetryDelaysMs[attempt - 1]
+        const delay = options.retry === false ? undefined : this.downloadRetryDelaysMs[attempt - 1]
         if (!isRetryableDownloadFailure(error) || delay === undefined || Date.now() + delay >= deadline) {
           throw downloadFailure(error, url, attempt)
         }
