@@ -2036,6 +2036,8 @@ if (!hasSingleInstanceLock) {
       return phase === 'active' || phase === 'connecting' || phase === 'stopping'
     }
     const createAccountClient = createAccountClientFactory({ vault, routes: networkRoutes, runtimeLog })
+    // 画布控制器在下面才建（它要用到这里建的账号服务）。换账号一开始就要叫停它正等着的关闭确认，所以先留个空位，建好再接上。
+    let cancelPendingCanvasClose: (() => void) | undefined
     const accounts = createRealmAccountService({
       vault,
       createClient: createAccountClient,
@@ -2048,6 +2050,9 @@ if (!hasSingleInstanceLock) {
       quiesce: async () => {
         // 排在安装后面还没轮到的「打开」当场出队，不陪前面的安装等到超时（#1085）。
         accountWork.abortQueued()
+        // 主窗口点开另一个画布项目时，画布在问「要不要关掉当前项目」，这次点击占着账号工作（canvas:open-project）。
+        // 不当场取消，下面等账号工作做完就要陪它等到关闭确认超时（60 秒），换账号、退出登录一直转圈。
+        cancelPendingCanvasClose?.()
         await acceleration?.stopAll()
         const previous = businesses.get(accounts.getSiteId())
         previous?.chatService.cancelAll()
@@ -2449,6 +2454,7 @@ if (!hasSingleInstanceLock) {
     // constructed. Seed its ownership record so the first real account
     // transition is delivered to an already-open canvas window exactly once.
     canvasController.setAccountUser(accountService.getSessionState().account?.userId ?? null)
+    cancelPendingCanvasClose = () => canvasController.cancelPendingClose('星芒账号正在切换，已取消画布关闭确认')
     // 付款窗口、开票窗口打开前都按它设一次连法。星芒整个改了直连（系统代理指着关掉的代理软件），这两个页面也直连；
     // 只是连星芒站点那一路直连时，付款商、开票中心的页面照旧经代理走，代理软件还开着、只是不转发星芒。
     function externalPageProxyMode(): PaymentWindowProxyMode {

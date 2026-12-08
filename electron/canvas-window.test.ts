@@ -2438,6 +2438,19 @@ describe('createCanvasWindowController', () => {
       expect(electronMocks.browserWindowOptions).toHaveLength(1)
     })
 
+    it('answers false at once when an account switch gives up on the close confirmation, so the switch does not wait out its timeout', async () => {
+      const { controller } = await showing(firstId)
+      const firstWindow = electronMocks.latestBrowserWindow!
+
+      const opening = controller.openProject(secondId)
+      await vi.waitFor(() => expect(latestCloseRequestId()).toBeDefined())
+      controller.cancelPendingClose('星芒账号正在切换，已取消画布关闭确认')
+
+      await expect(opening).resolves.toBe(false)
+      expect(firstWindow.close).not.toHaveBeenCalled()
+      expect(electronMocks.browserWindowOptions).toHaveLength(1)
+    })
+
     it('needs a signed-in account and does not reopen for an account that changed while the canvas was closing', async () => {
       const signedOut = listedController({
         accountService: { getSessionState: vi.fn(() => ({ authenticated: false, account: null })) } as never,
@@ -3115,6 +3128,24 @@ describe('canvas close confirmation', () => {
     finish(trustedEvent(), requestId, false)
     expect(await closing).toBe(false)
     expect(cancelTasks(trustedEvent(), requestId)).toBe(false)
+  })
+
+  it('gives up on a pending close at once when asked, and does nothing when no close is pending', async () => {
+    const controller = createCanvasWindowController(controllerOptions())
+    controller.cancelPendingClose()
+    await controller.open()
+    controller.cancelPendingClose()
+    expect(electronMocks.latestWebContents!.send).not.toHaveBeenCalledWith(canvasHostChannels.closeCancelled, expect.anything())
+
+    const closing = controller.requestClose()
+    const requestId = latestRequestId()
+    controller.cancelPendingClose('星芒账号正在切换，已取消画布关闭确认')
+    expect(await closing).toBe(false)
+    expect(electronMocks.latestWebContents!.send).toHaveBeenCalledWith(canvasHostChannels.closeCancelled, { requestId })
+    expect(electronMocks.latestBrowserWindow!.close).not.toHaveBeenCalled()
+    // The canvas page answering afterwards finds nothing to confirm.
+    expect(electronMocks.handlers.get(canvasHostChannels.finishClose)!(trustedEvent(), requestId, true)).toBe(false)
+    expect(electronMocks.latestBrowserWindow!.close).not.toHaveBeenCalled()
   })
 
   it('destroys a canvas page that does not answer when the app quits, instead of waiting out the close handshake', async () => {

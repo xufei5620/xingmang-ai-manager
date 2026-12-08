@@ -484,6 +484,29 @@ describe('main process update install handoff', () => {
   })
 })
 
+describe('main process account switch', () => {
+  // The quiesce callbacks main.ts hands the account service, as source text.
+  function quiesceBodies(): string[] {
+    const { source } = mainSource()
+    const bodies: string[] = []
+    function visit(node: ts.Node): void {
+      if (ts.isPropertyAssignment(node) && node.name.getText(source) === 'quiesce') bodies.push(node.initializer.getText(source))
+      ts.forEachChild(node, visit)
+    }
+    visit(source)
+    return bodies
+  }
+
+  it('gives up on a pending canvas close confirmation before waiting for account work to drain', () => {
+    // 主窗口点开另一个画布项目、画布正在问要不要关时换账号：那次点击占着账号工作，不先取消就要等关闭确认超时。
+    const bodies = quiesceBodies()
+    expect(bodies).toHaveLength(1)
+    const cancel = bodies[0].indexOf('cancelPendingCanvasClose?.()')
+    expect(cancel).toBeGreaterThan(-1)
+    expect(cancel).toBeLessThan(bodies[0].indexOf('accountWork.whenIdle()'))
+  })
+})
+
 describe('main process unexpected exit', () => {
   it('only honours the simulated main process crash in development builds', () => {
     // 模拟开关走的是真的未捕获异常那条路，打包版认了，真机演示就混进崩溃上报的统计（D101）。

@@ -308,6 +308,11 @@
   改用 `foreign-asar.ts` 给的未改过的 fs（Electron 里是 `original-fs`）。`foreign-asar.test.ts` 新加一条在真的 Electron
   里跑整套中文检测的用例，在旧代码上是红的。接手 Claude·win 的 #2212 里还没被 #2213 做掉的那一处。
 - `payment-window.ts`：支付宝官方「电脑网站支付」的付款地址落在 `https://openapi.alipay.com`，网关一打开就 302 到支付宝自己的收银台（`unitradeprod.alipay.com` 等），原来导航只放行付款地址那一个 origin，这一跳被 `will-redirect` 拦下、窗口停在白页。新增 `resolvePaymentHostSuffixes`：只有起点是官方网关时，`validatePaymentUrl` / `validatePaymentForm` 额外给出 `allowedHostSuffixes = ['.alipay.com']`，`isAllowedPaymentNavigationUrl` 只对默认端口的 HTTPS 子域按带前导点的后缀放行；别的付款地址照旧只认 origin 全等。窗口的 preload、sandbox、随机分区、权限与下载全拒不变。放宽安全校验，yoyo 2026-12-08 亲手打字「同意这次放宽安全校验」，并说「赶进」进 0.2.27。用例补了网关起步放行、非网关起步照拦、长得像的域名与带端口、随机域名属性测试，变异 5 处均红。
+- `canvas-window.ts` 加 `cancelPendingClose()`，换账号、退出登录的 `quiesce` 一开始就调它（`main.ts`）：主窗口点开另一个画布项目时，
+  画布正在问要不要关当前项目，这次点击（`canvas:open-project`）占着账号工作，换账号要等账号工作做完，画布那边的回执又被换号拒掉，
+  原来转满 30 秒、报账号服务请求超时，没换成（画布那边要等 60 秒关闭确认超时才放手）。现在先当场取消这次确认，点开项目那一下答「没开成」，
+  换号接着走。接手别的 AI 提的 #2264 前一半；
+  它把两条回执通道移出账号工作的那一处没要（先取消确认以后用不着，账号工作这道门不动）。
 
 ## 0.2.26 - 2026-12-04
 

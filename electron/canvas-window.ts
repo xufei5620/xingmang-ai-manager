@@ -338,6 +338,12 @@ export interface CanvasWindowController {
   /** Resolves only after renderer confirmation and the native closed event. */
   requestClose(): Promise<boolean>
   /**
+   * Gives up on a close confirmation that is still waiting for the canvas page.
+   * An account switch calls this first: the main-window click that asked for the
+   * close holds account work, and the switch waits for account work to drain.
+   */
+  cancelPendingClose(reason?: string): void
+  /**
    * requestClose() for quitting the app: a canvas page that does not answer at
    * all is destroyed and counts as closed, so a hung canvas cannot hold the quit.
    */
@@ -2068,6 +2074,9 @@ export function createCanvasWindowController(
     },
     setAccountUser,
     requestClose,
+    cancelPendingClose(reason) {
+      if (pendingClose) finishPendingClose(false, reason ?? '星芒账号正在切换，已取消画布关闭确认')
+    },
     requestCloseForQuit,
     closeIfOpen() {
       void requestClose()
