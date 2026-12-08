@@ -383,6 +383,9 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     </>
   }
 
+  // 「画布项目读取失败」后面的「重新读取」（创作页深查第 5 条，yoyo 2026-12-09 同意「画布重读按钮」）：以前只有切走再切回窗口才会再读，客户不知道。
+  const rereadCanvasProjects = () => { void canvas.refresh() }
+
   const create: ChatPageCreate = {
     items: stableItems,
     kinds: videosListed ? videoKinds : canvasOnlyKinds,
@@ -402,7 +405,7 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     intro: (conversationCount) => <CreateIntro state={intro} ready={active && library.status !== 'loading' && canvas.status !== 'loading'}
       hasEarlierWork={conversationCount > 0 || library.items.length > 0 || canvas.projects.length > 0}
       onDecide={(show) => { rememberIntroSeen(); setIntro(show ? 'shown' : 'gone') }} onDismiss={() => setIntro('gone')} />,
-    notes: [...(videosListed && library.status === 'unreadable' ? [{ text: '历史视频读取失败', retry: library.reload }] : []), ...(canvas.status === 'unreadable' ? [{ text: '画布项目读取失败' }] : [])],
+    notes: [...(videosListed && library.status === 'unreadable' ? [{ text: '历史视频读取失败', retry: library.reload }] : []), ...(canvas.status === 'unreadable' ? [{ text: '画布项目读取失败', retry: rereadCanvasProjects }] : [])],
     video: {
       access: videoAccess,
       quote: (model, group) => videoStudioQuoteText(videoStudioPerCallUsd(prices.list, model, group), 1, true),
