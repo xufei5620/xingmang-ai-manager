@@ -5,7 +5,7 @@ import { relayQuotaFailureMessages } from '../../../../electron/relay-quota-fail
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
 import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { buildChatCompletionsRequest, IMAGE_GROUP_MODEL_ORDER } from '../../../../electron/ai-chat-protocol'
-import { activeConversation, isGeneratingImage, addDraftImages, applyStreamEvent, attachmentErrorMessage, autoConversationTitle, buildChatCatalog, chatAssetSaveErrorMessage, chatImageDownloadRetryFailure, offersImageDownloadRetry, recoverImages, chatCutOffNotice, chatCutOffNotices, chatErrorAction, chatErrorMessage, chatExampleDraft, chatExamples, chatModelVendor, chatModelVendors, continueInNewConversation, conversationContextShare, conversationDay, conversationReplyTooLongMessage, conversationTooLongMessage, createConversation, createWorkspace, DEFAULT_CHAT_GROUP, DEFAULT_CHAT_MODEL, draftLengthError, DEFAULT_IMAGE_MODELS, defaultChatSettings, filterConversations, groupConversationList, groupConversationsByDay, MAX_CONVERSATION_TITLE_LENGTH, renameConversation, setConversationPinned, isConversationTooLongMessage, noImageModelMessage, pendingChatGroups, pickChatGroup, planTurn, recommendedChatGroup, removeDraftImage, resolveChatModel, resolveDefaultChatModel, saveConversation, settleChatModel, shouldPasteScreenshot, shouldSendOnEnter, shouldShowLengthNotice, type ChatMessage, type ChatSettings, type ChatWorkspace, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, imageModeFilesMessage, messageWithFiles, removeDraftFile, shouldShowOfflineReplyNotice, offlineReplyNotice, addChatPhrase, draftWithPhrase, removeChatPhrase, MAX_CHAT_PHRASES, MAX_CHAT_PHRASE_LENGTH, customImageSizeRule, imageSizeFits } from './state'
+import { activeConversation, imageEditModelSwitchedNotice, pickImageEditModel, isGeneratingImage, addDraftImages, applyStreamEvent, attachmentErrorMessage, autoConversationTitle, buildChatCatalog, chatAssetSaveErrorMessage, chatImageDownloadRetryFailure, offersImageDownloadRetry, recoverImages, chatCutOffNotice, chatCutOffNotices, chatErrorAction, chatErrorMessage, chatExampleDraft, chatExamples, chatModelVendor, chatModelVendors, continueInNewConversation, conversationContextShare, conversationDay, conversationReplyTooLongMessage, conversationTooLongMessage, createConversation, createWorkspace, DEFAULT_CHAT_GROUP, DEFAULT_CHAT_MODEL, draftLengthError, DEFAULT_IMAGE_MODELS, defaultChatSettings, filterConversations, groupConversationList, groupConversationsByDay, MAX_CONVERSATION_TITLE_LENGTH, renameConversation, setConversationPinned, isConversationTooLongMessage, noImageModelMessage, pendingChatGroups, pickChatGroup, planTurn, recommendedChatGroup, removeDraftImage, resolveChatModel, resolveDefaultChatModel, saveConversation, settleChatModel, shouldPasteScreenshot, shouldSendOnEnter, shouldShowLengthNotice, type ChatMessage, type ChatSettings, type ChatWorkspace, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, imageModeFilesMessage, messageWithFiles, removeDraftFile, shouldShowOfflineReplyNotice, offlineReplyNotice, addChatPhrase, draftWithPhrase, removeChatPhrase, MAX_CHAT_PHRASES, MAX_CHAT_PHRASE_LENGTH, customImageSizeRule, imageSizeFits } from './state'
 import { createParameterDraft, parseParameters } from './parameters'
 import { historyKey, importLegacyHistory, parseHistorySnapshot, planHistoryWrite, readWorkspace } from './storage'
 import { canEditImages, chatLimits, inspectModel, noImageEditModelMessage, validateImageRequest } from './api'
@@ -512,6 +512,21 @@ describe('v2 chat request transitions', () => {
     expect(imageSizeFits('1008x1024', { kind: 'allow-list', values: ['1024x1024'], default: '1024x1024' })).toBe(false)
     expect(imageSizeFits('1008x1024', { kind: 'divisible', divisor: 16, min: 256, max: 4096, default: '1024x1024' })).toBe(true)
     expect(imageSizeFits('1000x1024', { kind: 'divisible', divisor: 16, min: 256, max: 4096, default: '1024x1024' })).toBe(false)
+  })
+})
+
+describe('v2 chat image edit model pick', () => {
+  it('picks a model that edits images within the same group, default image models first', () => {
+    const catalog = [
+      { model: 'gemini-3.1-flash-image', groups: ['图片模型'] },
+      { model: 'gpt-image-2', groups: ['图片模型', 'GPT'] },
+      { model: 'gpt-image-2.6-flare', groups: ['GPT'] },
+    ]
+    expect(pickImageEditModel(catalog, '图片模型')).toBe('gpt-image-2')
+    expect(pickImageEditModel(catalog, 'GPT')).toBe('gpt-image-2.6-flare')
+    // Nothing that edits in that group: leave it to the existing hint, do not move the billing group.
+    expect(pickImageEditModel([{ model: 'gemini-3.1-flash-image', groups: ['图片模型'] }, { model: 'gpt-image-2', groups: ['GPT'] }], '图片模型')).toBeNull()
+    expect(imageEditModelSwitchedNotice('gpt-image-2')).toBe('已切换为支持图片编辑的模型：gpt-image-2')
   })
 })
 

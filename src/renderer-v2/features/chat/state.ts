@@ -223,6 +223,19 @@ export function settleChatModel(settings: ChatSettings, catalog: readonly ChatCa
   return entry ? pick(entry) : unchanged
 }
 
+/**
+ * 「基于此图继续编辑」时当前模型改不了图：在同一个分组里挑一个能改的（创作页深查第 4 条，yoyo 回「改图换型号」）。
+ * 只在同一分组里挑，计费分组不跟着换；默认那几个出图模型优先，其次照菜单里的先后。一个都没有交回 null，照旧那句提示。
+ */
+export function pickImageEditModel(catalog: readonly ChatCatalogEntry[], group: string): string | null {
+  const editable = catalog.filter((entry) => entry.groups.includes(group) && canEditImages(entry.model)).map((entry) => entry.model)
+  return DEFAULT_IMAGE_MODELS.find((model) => editable.includes(model)) ?? editable[0] ?? null
+}
+
+export function imageEditModelSwitchedNotice(model: string): string {
+  return `已切换为支持图片编辑的模型：${model}`
+}
+
 export function activeConversation(state: ChatWorkspace): Conversation { return state.conversations.find((item) => item.id === state.activeId) ?? state.draftConversation }
 export function changeConversation(state: ChatWorkspace, id: string, change: (conversation: Conversation) => Conversation): ChatWorkspace {
   if (state.draftConversation.id === id) return { ...state, draftConversation: change(state.draftConversation) }

@@ -1235,6 +1235,14 @@ test('generating an image takes reference pictures and a generated one to keep e
     assert.equal(await page.getByTestId('chat-send').isDisabled(), true)
     await page.getByTestId('chat-draft-image-remove').click()
     assert.equal(await page.getByTestId('chat-send').isDisabled(), false)
+    // 停在改不了图的模型上再点「基于此图继续编辑」：换成同一分组里能改图的那个，并说一声（创作页深查第 4 条）。
+    await page.locator('[data-role="assistant"]').getByTestId('chat-asset-reuse').first().click()
+    await page.locator('.chat-draft-image').first().waitFor()
+    const before = await picked(page)
+    assert.equal(before.model, 'gpt-image-2')
+    assert.equal(before.group, 'group-a')
+    assert.equal(await page.locator('.chat-banner span').textContent(), '已切换为支持图片编辑的模型：gpt-image-2')
+    assert.equal(await page.getByTestId('chat-images-unsupported').count(), 0)
   } finally { await page.close() }
 })
 
