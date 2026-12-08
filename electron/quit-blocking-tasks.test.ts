@@ -294,7 +294,7 @@ describe('confirming a computer restart from the restart dialog', () => {
 describe('chat reply still streaming on quit', () => {
   it('uses the approved sentence and buttons word for word', () => {
     expect(buildChatReplyQuitPrompt(['chat'])).toEqual({
-      message: '对话仍在回复，现在退出将中断本次回复。',
+      message: '对话仍在回复或生成图片，现在退出将中断本次生成，生成图片可能已产生扣费。',
       buttons: ['等待完成', '仍然退出'],
     })
   })
@@ -306,7 +306,7 @@ describe('chat reply still streaming on quit', () => {
   })
 
   it('asks once however the work is reported', () => {
-    expect(buildChatReplyQuitPrompt(['video-compose', 'chat', 'chat'])?.message).toBe('对话仍在回复，现在退出将中断本次回复。')
+    expect(buildChatReplyQuitPrompt(['video-compose', 'chat', 'chat'])?.message).toBe('对话仍在回复或生成图片，现在退出将中断本次生成，生成图片可能已产生扣费。')
   })
 
   it('asks with the approved sentence while the video studio draws a shot picture, and only the chat one when both run', () => {
@@ -315,7 +315,7 @@ describe('chat reply still streaming on quit', () => {
       buttons: ['等待完成', '仍然退出'],
     })
     expect(buildChatReplyQuitPrompt(['video-image', 'video-image', 'canvas'])?.message).toBe('视频剪辑仍在生成分镜图片，现在退出将中止生成，可能已产生扣费。')
-    expect(buildChatReplyQuitPrompt(['video-image', 'chat'])?.message).toBe('对话仍在回复，现在退出将中断本次回复。')
+    expect(buildChatReplyQuitPrompt(['video-image', 'chat'])?.message).toBe('对话仍在回复或生成图片，现在退出将中断本次生成，生成图片可能已产生扣费。')
   })
 })
 
