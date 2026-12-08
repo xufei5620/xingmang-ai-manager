@@ -1,4 +1,3 @@
-import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('electron', () => ({
@@ -18,7 +17,6 @@ import {
   detectPaymentWindowTerminalStatus,
   formatPaymentQrAmount,
   formatPaymentQrDeadline,
-  isAlipayOfficialPageUrl,
   isAllowedPaymentNavigationUrl,
   isPaymentWindowReady,
   paymentFollowUpDelayMs,
@@ -52,8 +50,6 @@ function paymentForm(overrides: Partial<NewApiPaymentForm> = {}): NewApiPaymentF
 // 乐风码付收银台画完二维码后跳的那种地址（#1458），付款码那串换成了假的。
 const alipayAppLaunchUrl = 'alipays://platformapi/startapp?saId=10000007&clientVersion=3.7.0.0718&qrcode=https%3A%2F%2Fqr.alipay.com%2Ffake'
 const weixinAppLaunchUrl = 'weixin://wxpay/bizpayurl?pr=fake'
-// 支付宝官方「电脑网站支付」下单后给的付款链接（Sub2API 的 alipay.trade.page.pay），签名等都是假的。
-const alipayGatewayUrl = 'https://openapi.alipay.com/gateway.do?app_id=2021000000000000&method=alipay.trade.page.pay&sign=fake'
 
 function createHarness(loadError?: Error, terminalSnapshot = '', options: Pick<PaymentWindowControllerOptions, 'createOrderStatusReader' | 'iconPath' | 'proxyMode'> = {}) {
   const windowEvents = new Map<string, (...args: any[]) => void>()
@@ -189,18 +185,6 @@ describe('validatePaymentUrl', () => {
     expect([...result.allowedOrigins]).toEqual(['https://xm.solov.cc', 'https://checkout.example.com'])
   })
 
-  it('lets only an Alipay official gateway link reach Alipay\'s own checkout pages', () => {
-    expect(validatePaymentUrl(alipayGatewayUrl).alipayPages).toBe(true)
-    expect([...validatePaymentUrl(alipayGatewayUrl).allowedOrigins]).toEqual(['https://xm.solov.cc', 'https://openapi.alipay.com'])
-    expect(validatePaymentUrl('https://checkout.example.com/session').alipayPages).toBe(false)
-    expect(validatePaymentUrl('https://xarr.lfmf.cc/submit.php').alipayPages).toBe(false)
-    // Only the gateway origin opens the door: any other alipay.com page, or a
-    // lookalike host, starts a window with the usual exact-origin allowlist.
-    expect(validatePaymentUrl('https://excashier.alipay.com/standard/auth.htm').alipayPages).toBe(false)
-    expect(validatePaymentUrl('https://openapi.alipay.com.evil.test/gateway.do').alipayPages).toBe(false)
-    expect(validatePaymentUrl('https://openapi.alipay.com:8443/gateway.do').alipayPages).toBe(false)
-  })
-
   it.each([
     'http://checkout.example.com/session',
     'https://user:pass@checkout.example.com/session',
@@ -226,35 +210,6 @@ describe('payment navigation policy', () => {
   it('never lets the Alipay or WeChat app-launch links through', () => {
     expect(isAllowedPaymentNavigationUrl(alipayAppLaunchUrl, origins)).toBe(false)
     expect(isAllowedPaymentNavigationUrl(weixinAppLaunchUrl, origins)).toBe(false)
-  })
-
-  it('opens Alipay\'s own HTTPS pages only for an Alipay official gateway window', () => {
-    const cashier = 'https://excashier.alipay.com/standard/auth.htm?payOrderId=fake'
-    expect(isAllowedPaymentNavigationUrl(cashier, origins)).toBe(false)
-    expect(isAllowedPaymentNavigationUrl(cashier, origins, true)).toBe(true)
-    expect(isAllowedPaymentNavigationUrl('https://alipay.com/', origins, true)).toBe(true)
-    expect(isAllowedPaymentNavigationUrl('https://pay.example.com/result', origins, true)).toBe(true)
-    expect(isAllowedPaymentNavigationUrl('https://attacker.example/', origins, true)).toBe(false)
-  })
-
-  it.each([
-    'http://excashier.alipay.com/standard/auth.htm',
-    'https://user@excashier.alipay.com/standard/auth.htm',
-    'https://excashier.alipay.com:8443/standard/auth.htm',
-    'https://alipay.com.evil.test/',
-    'https://excashier.alipay.com.evil.test/',
-    'https://evilalipay.com/',
-    'https://alipay.com./',
-    'https://alipay.cn/',
-    'file:///C:/alipay.com',
-  ])('keeps a non-Alipay or unsafe address out of an Alipay gateway window: %s', (url) => {
-    expect(isAlipayOfficialPageUrl(url)).toBe(false)
-    expect(isAllowedPaymentNavigationUrl(url, origins, true)).toBe(false)
-  })
-
-  it('still blocks the Alipay and WeChat app-launch links in an Alipay gateway window', () => {
-    expect(isAllowedPaymentNavigationUrl(alipayAppLaunchUrl, origins, true)).toBe(false)
-    expect(isAllowedPaymentNavigationUrl(weixinAppLaunchUrl, origins, true)).toBe(false)
   })
 
   it('names only the scheme of an Alipay or WeChat app-launch link', () => {
@@ -655,33 +610,6 @@ describe('createPaymentWindowController', () => {
     redirectHandler(blockedRedirect, 'https://pay.example.com.evil.test/')
     expect(blockedRedirect.preventDefault).toHaveBeenCalledOnce()
     expect(harness.onBlockedNavigation).toHaveBeenCalledTimes(2)
-  })
-
-  it('follows an Alipay official gateway into Alipay\'s checkout and nowhere else', async () => {
-    const gateway = createHarness()
-    await gateway.controller.openUrl(alipayGatewayUrl, undefined, 'T1')
-    const redirect = gateway.webContentsEvents.get('will-redirect')!
-    const navigate = gateway.webContentsEvents.get('will-navigate')!
-
-    const toCashier = { preventDefault: vi.fn() }
-    redirect(toCashier, 'https://excashier.alipay.com/standard/auth.htm?payOrderId=fake')
-    navigate(toCashier, 'https://excashier.alipay.com/standard/gateway/channelLogin.htm')
-    navigate(toCashier, 'https://api.solov.cc/payment/result?out_trade_no=T1')
-    expect(toCashier.preventDefault).not.toHaveBeenCalled()
-
-    const elsewhere = { preventDefault: vi.fn() }
-    redirect(elsewhere, 'https://alipay.com.evil.test/')
-    navigate(elsewhere, alipayAppLaunchUrl)
-    expect(elsewhere.preventDefault).toHaveBeenCalledTimes(2)
-    expect(gateway.onBlockedNavigation).toHaveBeenCalledTimes(2)
-
-    // Any other checkout link keeps the exact-origin allowlist, so the same
-    // Alipay cashier redirect stays blocked there.
-    const other = createHarness()
-    await other.controller.openUrl('https://checkout.example.com/session')
-    const otherRedirect = { preventDefault: vi.fn() }
-    other.webContentsEvents.get('will-redirect')!(otherRedirect, 'https://excashier.alipay.com/standard/auth.htm')
-    expect(otherRedirect.preventDefault).toHaveBeenCalledOnce()
   })
 
   it('closes for the in-app button and force destroys', async () => {
@@ -1243,41 +1171,5 @@ describe('background order confirmation after the payment window closes', () => 
     harness.controller.close()
     harness.window.close()
     expect(harness.onTerminalState).not.toHaveBeenCalled()
-  })
-})
-
-// Random inputs (fast-check): the Alipay allowance may only ever add HTTPS,
-// credential-free, default-port pages on alipay.com or one of its subdomains.
-describe('payment navigation policy with random inputs', () => {
-  const origins = new Set(['https://xm.solov.cc', 'https://pay.example.com'])
-  const label = fc.stringMatching(/^[a-z0-9-]{1,12}$/)
-  const host = fc.oneof(
-    fc.domain(),
-    fc.tuple(label, fc.constantFrom('alipay.com', 'alipay.com.evil.test', 'alipay.cn', 'xalipay.com', 'alipay.com.')).map(([prefix, suffix]) => `${prefix}.${suffix}`),
-    fc.constant('alipay.com'),
-  )
-  const scheme = fc.constantFrom('https', 'http', 'alipays', 'weixin', 'javascript', 'file')
-  const userinfo = fc.constantFrom('', 'user@', 'user:pass@')
-  const port = fc.constantFrom('', ':443', ':8443')
-  const pathPart = fc.webPath()
-
-  it('never lets anything outside https alipay.com pages through the Alipay allowance', () => {
-    fc.assert(fc.property(scheme, userinfo, host, port, pathPart, (s, u, h, p, path) => {
-      const url = `${s}://${u}${h}${p}${path}`
-      if (!isAllowedPaymentNavigationUrl(url, origins, true) || isAllowedPaymentNavigationUrl(url, origins)) return
-      const parsed = new URL(url)
-      expect(parsed.protocol).toBe('https:')
-      expect(parsed.username).toBe('')
-      expect(parsed.password).toBe('')
-      expect(parsed.port).toBe('')
-      expect(parsed.hostname === 'alipay.com' || parsed.hostname.endsWith('.alipay.com')).toBe(true)
-    }))
-  })
-
-  it('never widens a window that did not start on the Alipay official gateway', () => {
-    fc.assert(fc.property(scheme, userinfo, host, port, pathPart, (s, u, h, p, path) => {
-      const url = `${s}://${u}${h}${p}${path}`
-      expect(isAllowedPaymentNavigationUrl(url, origins, false)).toBe(isAllowedPaymentNavigationUrl(url, origins))
-    }))
   })
 })

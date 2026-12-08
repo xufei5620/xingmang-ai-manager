@@ -253,39 +253,14 @@ function parseCredentialFreeHttpsUrl(value: unknown, label: string, allowFragmen
 export interface ValidatedPaymentUrl {
   url: string
   allowedOrigins: ReadonlySet<string>
-  /** 付款链接落在支付宝官方网关上：窗口另外放行支付宝自己的页面（见 isAlipayOfficialPageUrl）。缺省 = 不放行（旧行为）。 */
-  alipayPages?: boolean
 }
-
-// 支付宝官方「电脑网站支付」的付款链接落在这个网关上，网关接着跳去支付宝自己的收银台，收银台在另一个子域名上。
-// 历史站换成支付宝官方后（12-08），只放网关这一个 origin，这一跳就被当成去陌生网站拦下，付款页打不开。
-const alipayOfficialGatewayOrigin = 'https://openapi.alipay.com'
 
 export function validatePaymentUrl(value: string): ValidatedPaymentUrl {
   const parsed = parseCredentialFreeHttpsUrl(value, '支付地址', true)
   return Object.freeze({
     url: parsed.href,
     allowedOrigins: new Set([accountOrigin, parsed.origin]),
-    alipayPages: parsed.origin === alipayOfficialGatewayOrigin,
   })
-}
-
-/**
- * 支付宝自己的页面：https、不带账号密码、默认端口，主机是 alipay.com 或它下面的子域名。只在付款链接本身就是
- * 支付宝官方网关时才拿来放行（validatePaymentUrl 的 alipayPages），别的付款链接照旧只认确切的 origin。
- * 拉起支付宝 App 的 alipays:// 不是 https，照旧拦下。
- */
-export function isAlipayOfficialPageUrl(value: string): boolean {
-  try {
-    const parsed = new URL(value)
-    return parsed.protocol === 'https:'
-      && parsed.username === ''
-      && parsed.password === ''
-      && parsed.port === ''
-      && (parsed.hostname === 'alipay.com' || parsed.hostname.endsWith('.alipay.com'))
-  } catch {
-    return false
-  }
 }
 
 function validateFields(value: unknown): readonly Readonly<NewApiPaymentFormField>[] {
@@ -374,9 +349,7 @@ export function buildPaymentWindowTitle(url: string): string {
 export function isAllowedPaymentNavigationUrl(
   value: string,
   allowedOrigins: ReadonlySet<string>,
-  alipayPages = false,
 ): boolean {
-  if (alipayPages && isAlipayOfficialPageUrl(value)) return true
   try {
     const parsed = new URL(value)
     return parsed.protocol === 'https:'
@@ -386,12 +359,6 @@ export function isAllowedPaymentNavigationUrl(
   } catch {
     return false
   }
-}
-
-/** 一个付款窗口能去哪些地方：确切的几个 origin，加上（只在支付宝官方网关那种付款链接上）支付宝自己的页面。 */
-interface PaymentNavigationAllowance {
-  origins: ReadonlySet<string>
-  alipayPages?: boolean
 }
 
 // 收银台在手机上用这几种地址拉起支付宝、微信 App。有的收银台在电脑上画完二维码也照跳一次（乐风码付，#1458）。
@@ -551,7 +518,7 @@ export function createPaymentWindowController(
 
   async function openTarget(
     targetUrl: string,
-    navigation: PaymentNavigationAllowance,
+    allowedOrigins: ReadonlySet<string>,
     parent?: BrowserWindow,
     loadOptions?: Electron.LoadURLOptions,
     tradeNo: string | null = null,
@@ -629,13 +596,12 @@ export function createPaymentWindowController(
       windowTitle = buildPaymentWindowTitle(url)
       if (!window.isDestroyed()) window.setTitle(windowTitle)
     })
-    const isAllowedHere = (url: string) => isAllowedPaymentNavigationUrl(url, navigation.origins, navigation.alipayPages)
     window.webContents.setWindowOpenHandler(({ url }) => {
-      if (!isAllowedHere(url)) options.onBlockedNavigation?.(url)
+      if (!isAllowedPaymentNavigationUrl(url, allowedOrigins)) options.onBlockedNavigation?.(url)
       return { action: 'deny' }
     })
     const guardNavigation = (event: Electron.Event, url: string) => {
-      if (isAllowedHere(url)) return
+      if (isAllowedPaymentNavigationUrl(url, allowedOrigins)) return
       event.preventDefault()
       options.onBlockedNavigation?.(url)
     }
@@ -749,7 +715,7 @@ export function createPaymentWindowController(
     async open(form, parent) {
       openRequestGeneration += 1
       const validated = validatePaymentForm(form)
-      await openTarget(validated.action, { origins: validated.allowedOrigins }, parent, {
+      await openTarget(validated.action, validated.allowedOrigins, parent, {
           extraHeaders: 'Content-Type: application/x-www-form-urlencoded\r\nCache-Control: no-store\r\n',
           postData: [{
             type: 'rawData',
@@ -760,7 +726,7 @@ export function createPaymentWindowController(
     async openUrl(url, parent, tradeNo = null) {
       openRequestGeneration += 1
       const validated = validatePaymentUrl(url)
-      await openTarget(validated.url, { origins: validated.allowedOrigins, alipayPages: validated.alipayPages }, parent, undefined, tradeNo)
+      await openTarget(validated.url, validated.allowedOrigins, parent, undefined, tradeNo)
     },
     async openQrCode(input, parent) {
       const requestGeneration = ++openRequestGeneration
@@ -776,7 +742,7 @@ export function createPaymentWindowController(
       // image only; the window never navigates to weixin:// or any QR URL.
       const html = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><title>安全支付 - 星芒AI</title><style>body{font-family:system-ui,sans-serif;background:#f5f6f7;color:#152b33;display:flex;justify-content:center;margin:0;padding:32px}main{background:#fff;padding:24px 32px;border-radius:12px;text-align:center;box-shadow:0 2px 12px #0002}img{width:360px;height:360px;image-rendering:auto}p{margin:10px 0;color:#456}strong{color:#152b33}</style></head><body><main><h2>扫码支付</h2><img alt="支付二维码" src="${escapeHtml(image)}"><p>金额：<strong>${escapeHtml(formatPaymentQrAmount(validated.amount, validated.currency))}</strong></p>${validated.tradeNo ? `<p>订单号：${escapeHtml(validated.tradeNo)}</p>` : ''}${deadline ? `<p>请在${escapeHtml(deadline)} 前完成付款</p>` : ''}</main></body></html>`
       const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
-      await openTarget(dataUrl, { origins: new Set([accountOrigin]) }, parent, undefined, validated.tradeNo, validated.expiresAt)
+      await openTarget(dataUrl, new Set([accountOrigin]), parent, undefined, validated.tradeNo, validated.expiresAt)
     },
     close() {
       openRequestGeneration += 1
