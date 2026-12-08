@@ -1118,6 +1118,8 @@ test('draws a shot picture with AI in the shared picture dialog before paying fo
   // 交出去的同对话里「生成图片」那一档：尺寸、画质、分辨率都带上。
   assert.deepEqual({ ...request, requestId: typeof request.requestId }, { requestId: 'string', group: '图片模型', model: 'gpt-image-2', prompt: '水杯在桌上', size: '720x1280', quality: 'low', imageResolution: '1K' })
 
+  // 画着的时候：重启、退出要点名，换账号、退出登录要先问一句（yoyo 2026-12-09 同意「分镜图也问」）。
+  assert.deepEqual(await page.evaluate(() => window.videoStudioPage.askFirst()), { restartWork: ['video-image'], imageWork: true })
   // 画着的时候：这一镜的描述、出视频、删都不让动，也不能整批生成；别的镜头照样能画。
   const row = page.getByTestId('video-shot-0')
   await row.getByText('正在生成图片').waitFor()
@@ -1130,6 +1132,7 @@ test('draws a shot picture with AI in the shared picture dialog before paying fo
   await page.getByTestId('video-shot-image-thumb-0').waitFor()
   assert.equal(await row.getByText('正在生成图片').count(), 0)
   assert.equal(await draw.textContent(), '重新生成图片')
+  assert.deepEqual(await page.evaluate(() => window.videoStudioPage.askFirst()), { restartWork: [], imageWork: false })
 
   // 再画一张，中途停下：已经画好的那张留着，不报错。
   await draw.click()

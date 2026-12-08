@@ -2,6 +2,8 @@ import { StrictMode, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { AccountPriceList, AiChatAsset, AiChatImageInput, AiVideoClip, AiVideoGenerateInput, AiVideoProgressEvent, VideoStudioPlan, VideoStudioPlanInput, XingmangApi } from '../../../../electron/ipc-contract'
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
+import { activeRestartWork } from '../../background-work'
+import { chatImageWorkActive } from '../../chat-image-work'
 import { ToastProvider } from '../../ui'
 import { AccountBalanceContext } from '../app/balance-context'
 import { createAccountBalanceStore } from '../app/balance-store'
@@ -241,6 +243,8 @@ declare global {
       pendingDrawings(): Array<{ requestId: string, prompt: string, size?: string, model: string }>
       finishDrawing(requestId: string, assetId: string): void
       failDrawing(requestId: string, message: string): void
+      /** 重启、退出前主进程会点名的那几样，和换账号、退出登录前要不要问一句（画分镜图时都要）。 */
+      askFirst(): { restartWork: string[], imageWork: boolean }
       balance(): number | null
       /** 左边那一列里会列出来的视频，新的在前；open 是现在开着的那一条。 */
       films(): Array<{ id: string, name: string, progress: string, open: boolean }>
@@ -293,6 +297,7 @@ window.videoStudioPage = {
     drawings.delete(requestId)
     drawing?.reject(new Error(`Error invoking remote method 'chat:generate-image': Error: ${message}`))
   },
+  askFirst: () => ({ restartWork: activeRestartWork(), imageWork: chatImageWorkActive() }),
   balance: () => balanceStore?.getSnapshot().balance?.displayAmount ?? null,
   films: () => host.library?.items.map((item) => ({ id: item.id, name: videoStudioItemName(item), progress: videoStudioDraftProgress(item.project), open: item.id === host.session?.openId })) ?? [],
   newFilm: () => { const started = host.session?.start(); return typeof started === 'object' ? started.id : started ?? 'loading' },

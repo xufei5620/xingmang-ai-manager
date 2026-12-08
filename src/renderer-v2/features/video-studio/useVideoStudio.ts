@@ -7,6 +7,7 @@ import { matchRelayQuotaFailureMessage, relayQuotaFailureMessages } from '../../
 import { redactSecretPatterns } from '../../../../electron/redaction-patterns'
 import { speaksChinese, userFacingErrorMessage } from '../../business-common'
 import { useBackgroundWork } from '../../background-work'
+import { useChatImageWork } from '../../chat-image-work'
 import { useLatestRequest } from '../../latest-request'
 import { platformApi } from '../../platform-api'
 import { diagnosticFolderUnavailableMessage } from '../app/diagnostic-folder'
@@ -657,6 +658,12 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
   // 拼片也在这一页里跑，重启装更新会把它停下、重开以后要从头再拼：主进程要点名问一句（D10）。
   // 出片交给服务端，重开以后接着取回来，不在这一样里。
   useBackgroundWork('video-compose', composeState.phase !== 'idle', 'video-compose')
+  // 画分镜图跟对话出图走同一份出图服务：重启、退出时进程一关图就收不回来，换账号时已发出的会收进原账号的
+  // 作品库、这一镜却拿不到，钱都可能已经扣了。所以都要先问一句：重启和退出由主进程点名，换账号、退出登录读
+  // 对话页那份登记（yoyo 2026-12-09 同意「分镜图也问」）。
+  const drawing = project.shots.some(isVideoStudioShotDrawing)
+  useBackgroundWork('video-image', drawing, 'video-image')
+  useChatImageWork(drawing)
   return {
     site, project, groups, preparations, catalogLoading, catalogError, planning: Boolean(planning), stopping, composeState, error, notice, storageWarning: source.warning, busy,
     catalogs: buildVideoStudioCatalogs(groups, preparations),

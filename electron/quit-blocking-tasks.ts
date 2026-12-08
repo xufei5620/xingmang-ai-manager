@@ -62,7 +62,7 @@ export function resolveInterruptibleInstallTask(
 }
 
 /**
- * 重启装更新会停下、重开以后又不会自己接着做的事（D10）。聊天、视频剪辑的拼片在界面里跑，由界面报上来；
+ * 重启装更新会停下、重开以后又不会自己接着做的事（D10）。聊天、视频剪辑的拼片和画分镜图在界面里跑，由界面报上来；
  * 画布出图在主进程里，宿主自己看。交给服务端在生成的视频不算：重开以后会接着取回来。
  * 「立即重启」电脑停下的也是这几样，用同一句问（confirmWindowsRestartWork）。
  */
@@ -72,6 +72,8 @@ export type UnfinishedRestartWork = RendererRestartWork | 'canvas'
 const unfinishedRestartWorkPhrases: ReadonlyArray<readonly [UnfinishedRestartWork, string]> = [
   ['chat', '对话仍在回复或生成图片'],
   ['video-compose', '视频剪辑仍在合成'],
+  // 分镜图跟对话出图走同一份出图服务，停了不收，钱可能已经扣了（yoyo 2026-12-09 同意「分镜图也问」）。
+  ['video-image', '视频剪辑仍在生成分镜图片'],
   ['canvas', '画布仍在生成'],
 ]
 
@@ -172,9 +174,11 @@ export interface ChatReplyQuitPrompt {
  * 判断跟重启装更新用同一份（D10 的 'chat'，界面报上来的「对话还在回复或出图」），不另算忙闲。
  */
 export function buildChatReplyQuitPrompt(running: Iterable<UnfinishedRestartWork>): ChatReplyQuitPrompt | null {
-  for (const kind of running) {
-    if (kind === 'chat') return { message: '对话仍在回复，现在退出将中断本次回复。', buttons: ['等待完成', '仍然退出'] }
-  }
+  const present = new Set(running)
+  if (present.has('chat')) return { message: '对话仍在回复，现在退出将中断本次回复。', buttons: ['等待完成', '仍然退出'] }
+  // 视频剪辑画分镜图：主进程跟着关，图收不回来，所以写「中止」（yoyo 2026-12-09 同意「分镜图也问」）。
+  // 跟对话同时在跑时只问对话那一句，一次只弹一个框。
+  if (present.has('video-image')) return { message: '视频剪辑仍在生成分镜图片，现在退出将中止生成，可能已产生扣费。', buttons: ['等待完成', '仍然退出'] }
   return null
 }
 
