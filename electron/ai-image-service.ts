@@ -352,7 +352,7 @@ export function createAiImageService(options: {
   /**
    * 画布那份打开：停止、关窗、换号时，已经发出去的请求不掐断，照样收完、存进付钱的那个账号并打上
    * 标签，钱扣了图不丢（#1394 第 6 条）。还没发出去的照旧取消，原来的总超时照旧算。
-   * AI 对话页那份不开，停止照旧掐断。
+   * AI 对话页那份 2026-12-09 起也开（yoyo 同意「停了也收图」），收完的图只进作品库，不回填那条回复。
    */
   finishDispatchedAfterStop?: boolean
   onFinishedAfterStop?(outcome: AiImageAfterStopOutcome): void

@@ -546,12 +546,22 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       baseUrl: definition.aiBaseUrl,
       backend: definition.backend,
       credentials: chatCredentials,
+      // 对话页（含视频剪辑画分镜图）点停止、换号时，已经发出去的图跟画布一样照样收完，存进付钱那个账号的
+      // 作品库并打上「已停止，但已扣费」：钱扣了图不丢（yoyo 2026-12-09 同意「停了也收图」）。对话里那条回复不回填。
+      finishDispatchedAfterStop: true,
+      onFinishedAfterStop: (outcome) => {
+        if ('error' in outcome) runtimeLog.log('warn', 'chat', 'image.after-stop.failed', '停止后继续收的图没收到', outcome)
+        else runtimeLog.log('info', 'chat', 'image.after-stop.stored', '停止后继续收的图已存入作品库', outcome)
+      },
       onRemoteDownloadFailed: (entry) => runtimeLog.log('warn', 'chat', 'image.download.failed', '图片已生成但下载失败', entry),
       assets: {
         assertWritable: (userId) => assetStore.assertWritable(userId),
         storeBase64: (userId, value, metadata) => assetStore.storeBase64(userId, value, metadata),
         storeRemoteUrl: (userId, url, metadata, downloadOptions) => assetStore.storeRemoteUrl(userId, url, metadata, downloadOptions),
         readOwned: readHeldImage,
+        addTag: async (userId, assetIds, tag) => {
+          for (const assetId of assetIds) await assetMetadata.addTag(userId, assetId, tag)
+        },
       },
     })
     const canvasImageService = createAiImageService({
@@ -560,7 +570,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       baseUrl: definition.aiBaseUrl,
       backend: definition.backend,
       credentials: chatCredentials,
-      // 画布点停止、关窗、换号时，已经发出去的图照样收完放进付钱那个账号的素材库（#1394 第 6 条）；对话页那份不开。
+      // 画布点停止、关窗、换号时，已经发出去的图照样收完放进付钱那个账号的素材库（#1394 第 6 条）；对话页那份 2026-12-09 起也开。
       finishDispatchedAfterStop: true,
       onFinishedAfterStop: (outcome) => {
         if ('error' in outcome) runtimeLog.log('warn', 'canvas', 'image.after-stop.failed', '停止后继续收的图没收到', outcome)
