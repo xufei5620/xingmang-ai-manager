@@ -32,4 +32,4 @@ jobs:
           done
           df -h "$RUNNER_TEMP" | tail -1
       - name: Compare
-        run: node .github/tmp-codex-probe/probe.cjs "$RUNNER_TEMP/26.1201.41126" "$RUNNER_TEMP/26.1204.51411"
+        run: node .github/tmp-codex-probe/probe2.cjs "$RUNNER_TEMP/26.1201.41126" "$RUNNER_TEMP/26.1204.51411"
