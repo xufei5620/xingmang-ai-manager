@@ -100,6 +100,8 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const [inviteOpen, setInviteOpen] = useState(Boolean(initialInviteCode.trim()))
   // 验证码空着就点「注册并登录」时，没点过「获取验证码」的人要先被指去点它，点过的才是忘了填。
   const [codeSent, setCodeSent] = useState(false)
+  // 验证码发到了哪个地址：拼写提示后半句「请再次点击」只在还没发出去时挂着。
+  const [codeSentTo, setCodeSentTo] = useState('')
   // 一次性的聚焦请求：撞名时请求发出去那会儿表单还是禁用的，要等 busy 落下再聚焦。
   const [focusTarget, setFocusTarget] = useState('')
   const [recoveryStep, setRecoveryStep] = useState<1 | 2 | 3>(1)
@@ -372,7 +374,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
     const email = checkEmail()
     if (!isEmail(email)) { setFieldErrors((errors) => ({ ...errors, email: '请填写正确的邮箱' })); return }
     if (registerCooldown.seconds || !passesTypoCheck(email)) return
-    void run('发送验证码', async (current) => { await api.sendVerification(email); if (current()) { registerCooldown.start(); setCodeSent(true); setMessage(`验证码已发送至 ${email}。如数分钟内未收到，请检查垃圾邮件。`) } })
+    void run('发送验证码', async (current) => { await api.sendVerification(email); if (current()) { registerCooldown.start(); setCodeSent(true); setCodeSentTo(email); setMessage(`验证码已发送至 ${email}。如数分钟内未收到，请检查垃圾邮件。`) } })
   }
   // agreedNow：刚在弹框里点了「同意并注册」，勾选还没落进状态，这一次直接按勾上算。
   const submitRegistration = (agreedNow = false) => {
@@ -598,7 +600,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
         {status && (!status.registerEnabled || !status.passwordRegisterEnabled) && <p className="auth-error" role="alert"><CircleAlert size={15} aria-hidden="true" /><span>目前暂未开放账号注册</span></p>}
         {status?.turnstileCheckEnabled && <div className="auth-note auth-register-turnstile" role="status" data-testid="register-turnstile-notice"><Info size={15} aria-hidden="true" /><div><span>当前注册需要安全验证，需在浏览器中前往官网完成注册，注册后再回到星芒登录即可。</span><div><Button size="xs" variant="secondary" icon={ExternalLink} disabled={busy} onClick={openAccountWebsite} testId="register-open-website">前往官网注册</Button></div></div></div>}
         {field('邮箱', 'register-email', registration.email, updateEmail, { type: 'email', autoComplete: 'email', placeholder: '常用邮箱（如 QQ 邮箱）', error: fieldErrors.email, onBlur: checkEmailOnLeave, addon: status?.emailVerificationEnabled ? <Button size="xs" onClick={sendVerification} disabled={busy || Boolean(registerCooldown.seconds)} testId="register-send-code">{registerCooldown.seconds ? `${registerCooldown.seconds} 秒后重发` : '获取验证码'}</Button> : undefined })}
-        {emailSuggestion && <p className="auth-typo" role="status" data-testid="register-email-suggestion">您是否要填写 <b>{emailSuggestion}</b>？{link('使用此地址', 'register-email-fix', () => updateEmail(emailSuggestion, true))}{typoConfirmedEmail === normalizeEmail(registration.email) && ` 如确认无误，请再次点击「${status?.emailVerificationEnabled ? '获取验证码' : '注册并登录'}」。`}</p>}
+        {emailSuggestion && <p className="auth-typo" role="status" data-testid="register-email-suggestion">您是否要填写 <b>{emailSuggestion}</b>？{link('使用此地址', 'register-email-fix', () => updateEmail(emailSuggestion, true))}{typoConfirmedEmail === normalizeEmail(registration.email) && codeSentTo !== typoConfirmedEmail && ` 如确认无误，请再次点击「${status?.emailVerificationEnabled ? '获取验证码' : '注册并登录'}」。`}</p>}
         <div className="auth-two-fields">{status?.emailVerificationEnabled && field('验证码', 'register-code', registration.code, (value) => updateRegistration('code', value), { autoComplete: 'one-time-code', placeholder: '邮件里的 6 位验证码', mono: true, error: fieldErrors.code })}{field('用户名', 'register-user', registration.username, updateUsername, { autoComplete: 'username', placeholder: '最多 20 位', error: fieldErrors.username, maxLength: 20 })}</div>
         {/* 设新密码的框不加 maxLength：粘进来的长密码会被悄悄截短，账号按截短的设好，客户拿原密码就登不上。超长的整串留在框里，交给长度规则当场说。 */}
         {field('密码', 'register-password', registration.password, (value) => updateRegistration('password', value), { password: true, autoComplete: 'new-password', placeholder: '8 至 20 位', error: fieldErrors.password })}
