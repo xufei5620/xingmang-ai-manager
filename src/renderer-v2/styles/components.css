@@ -203,7 +203,10 @@
 .xm-field input::placeholder, .xm-field textarea::placeholder { color: var(--text-3); }
 .xm-field textarea { min-height: 88px; resize: vertical; line-height: var(--line-body); }
 .xm-field input.xm-mono, .xm-field textarea.xm-mono, .xm-field select.xm-mono { font-family: var(--mono); }
-.xm-field .has-error, .xm-field [aria-invalid="true"] { border-color: var(--bad); }
+/* 出错的框一直是红边（v4 原型 .inwrap.bad），悬停不变回灰色，聚焦时金色换成红色。上面那几条普通框的样式带 input:not(…)，
+   比单写 .has-error 更具体，这里不写到一样具体就一直被它们盖住：框下有红字，框还是灰的。 */
+.xm-field :is(input:not([type="checkbox"]), textarea, select):is(.has-error, [aria-invalid="true"]), .xm-field :is(input:not([type="checkbox"]), textarea, select):is(.has-error, [aria-invalid="true"]):hover { border-color: var(--bad); }
+.xm-field :is(input:not([type="checkbox"]), textarea, select):is(.has-error, [aria-invalid="true"]):focus { border-color: var(--bad); box-shadow: inset 0 0 0 .5px var(--bad); }
 .xm-field input.xm-input-password { padding-right: 38px; }
 .xm-field em { display: block; color: var(--bad-tx); font-size: var(--font-small); font-style: normal; margin-top: 4px; }
 .xm-slider { display: grid; gap: 4px; min-width: 0; }
