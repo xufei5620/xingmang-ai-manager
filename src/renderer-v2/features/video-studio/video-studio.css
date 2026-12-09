@@ -19,7 +19,8 @@
 .video-studio-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 16px; }
 .video-studio-hint { color: var(--text-3); font-size: 12px; line-height: 1.5; }
 .video-studio-shots { display: grid; gap: 10px; margin: 0 0 12px; padding: 0; list-style: none; container-type: inline-size; }
-.video-studio-shot { display: grid; grid-template-columns: 128px minmax(0, 1fr) auto; gap: 14px; padding: 12px; border-radius: 10px; corner-shape: squircle; background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); }
+/* 右边那一列按最宽的「重新生成」+ 三个小按钮留出宽度，已生成、没生成、用现成片段的几张卡输入框一样宽。 */
+.video-studio-shot { display: grid; grid-template-columns: 128px minmax(0, 1fr) minmax(208px, auto); gap: 14px; padding: 12px; border-radius: 10px; corner-shape: squircle; background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); }
 @container (max-width: 640px) {
   .video-studio-shot { grid-template-columns: minmax(0, 1fr); }
   .video-studio-shot-side { flex-direction: row; align-items: center; justify-content: space-between; }
@@ -30,9 +31,9 @@
 .video-studio-shot-side { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }
 .video-studio-shot-tools { display: flex; align-items: center; gap: 2px; }
 .video-studio-shot-image { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
-/* 时长和剪头剪尾三个下拉并排、不撑满整行：选项最长是「1.5 秒」「不剪」「15 秒」。 */
-.video-studio-shot-length { display: flex; flex-wrap: wrap; gap: 8px 16px; }
-.video-studio-shot-length .xm-field { flex: 0 0 auto; min-width: 112px; }
+/* 时长和剪头剪尾三个下拉并排、不撑满整行：选项最长是「1.5 秒」「不剪」「15 秒」。1100 宽的窗口三个也排得下一行。 */
+.video-studio-shot-length { display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.video-studio-shot-length .xm-field { flex: 0 0 auto; min-width: 100px; }
 .video-studio-shot-image-preview { position: relative; flex: none; width: 40px; height: 26px; overflow: hidden; border-radius: 4px; background: var(--soft); box-shadow: inset 0 0 0 1px var(--soft-line); }
 .video-studio-shot-image-preview img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .video-studio-shot-error { margin: 0; color: var(--bad-tx); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
