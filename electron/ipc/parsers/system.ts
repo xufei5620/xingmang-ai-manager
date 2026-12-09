@@ -16,7 +16,7 @@ export function parseAppUninstallRequest(value: unknown): AppUninstallRequest {
   }
 }
 
-const rendererRestartWorkKinds: Record<RendererRestartWork, true> = { chat: true, 'video-compose': true }
+const rendererRestartWorkKinds: Record<RendererRestartWork, true> = { chat: true, 'video-compose': true, 'video-image': true }
 
 function isRendererRestartWork(value: unknown): value is RendererRestartWork {
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(rendererRestartWorkKinds, value)

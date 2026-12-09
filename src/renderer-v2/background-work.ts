@@ -7,7 +7,7 @@ import type { RendererRestartWork } from '../../electron/ipc-contract'
  * 窗口缩到托盘久了，主进程会关掉界面进程省内存（electron/renderer-release.ts），关之前先看界面有没有
  * 这些事。各处用 useBackgroundWork 登记，App 汇总以后报给主进程（features/app/useRendererRelease.ts）。
  *
- * 其中聊天在回复或出图、视频剪辑在拼接这两样，重启装更新前主进程还要点名问一句（D10）：登记时带上
+ * 其中聊天在回复或出图、视频剪辑在拼接或画分镜图这几样，重启装更新前主进程还要点名问一句（D10）：登记时带上
  * restartWork，主进程只列真在跑的那几样。
  */
 const active = new Map<symbol, RendererRestartWork | undefined>()

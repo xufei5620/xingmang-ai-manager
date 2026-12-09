@@ -272,12 +272,12 @@ export interface WindowCapabilities {
 export interface RendererActivity {
   busy: boolean
   /**
-   * 重启装更新前要点名问一句的、界面里正在做的事（D10）：聊天在回复或出图、视频剪辑在拼接。
+   * 重启装更新前要点名问一句的、界面里正在做的事（D10）：聊天在回复或出图、视频剪辑在拼接或画分镜图。
    * 主进程据此只列真在跑的那几样（quit-blocking-tasks.ts）。缺省 = 一样都没有（旧回滚界面不报）。
    */
   work?: RendererRestartWork[]
 }
-export type RendererRestartWork = 'chat' | 'video-compose'
+export type RendererRestartWork = 'chat' | 'video-compose' | 'video-image'
 export interface UnexpectedExitNotice {
   /** 最近那次退出后是否自动重开了；10 分钟内第二次就不再重开。 */
   relaunched: boolean
