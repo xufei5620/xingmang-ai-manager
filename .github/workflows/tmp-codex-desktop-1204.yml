@@ -1,0 +1,35 @@
+# 临时：核 Codex 桌面端 Mac 26.1204.51411 比 26.1201.41126 多了什么（中文资源、开关、自带 CLI、新增词条），核完就删
+name: tmp-codex-desktop-1204
+on:
+  push:
+    branches: [claude/project-thread-u0p788]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Download and unpack both Mac arm64 builds
+        run: |
+          set -euo pipefail
+          base=https://persistent.oaistatic.com/codex-app-prod
+          for v in 26.1201.41126 26.1204.51411; do
+            zip="${RUNNER_TEMP:?}/${v:?}.zip"
+            curl -fsSL --retry 3 -o "$zip" "$base/ChatGPT-darwin-arm64-$v.zip"
+            ls -l "$zip"
+            sha256sum "$zip"
+            mkdir -p "${RUNNER_TEMP:?}/${v:?}"
+            unzip -q "$zip" -d "${RUNNER_TEMP:?}/${v:?}"
+            rm -f "${RUNNER_TEMP:?}/${v:?}.zip"
+            ls "${RUNNER_TEMP:?}/${v:?}"
+          done
+          df -h "$RUNNER_TEMP" | tail -1
+      - name: Compare
+        run: node .github/tmp-codex-probe/probe.cjs "$RUNNER_TEMP/26.1201.41126" "$RUNNER_TEMP/26.1204.51411"
