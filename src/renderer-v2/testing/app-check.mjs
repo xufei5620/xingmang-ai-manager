@@ -4596,7 +4596,8 @@ test('the column lists what it could read and names the kind it could not', asyn
   }
 })
 
-// 创作页复查第 9 条：视频列表这一次没读出来，小字后面有「重新读取」，点了再读一遍；读出来那行字就没了。画布那一类没有这个按钮。
+// 创作页复查第 9 条：视频列表这一次没读出来，小字后面有「重新读取」，点了再读一遍；读出来那行字就没了。
+// 画布那一类同样有（创作页深查第 5 条）。
 test('the unread films note offers a reread that lists them once they can be read', async () => {
   const page = await openCreate('videoFilms=1&canvasProjects=1')
   try {
@@ -4624,9 +4625,20 @@ test('the unread films note offers a reread that lists them once they can be rea
     await canvas.evaluate(() => { window.v2Test.fail = 'listCanvasProjects' })
     await canvas.getByTestId('nav-chat').click()
     await canvas.getByTestId('create-item-video-fixture-film-cat').waitFor()
-    await canvas.getByTestId('create-list-note').waitFor()
-    assert.equal(await canvas.getByTestId('create-list-note-retry').count(), 0)
+    const retry = canvas.getByTestId('create-list-note-retry')
+    await retry.waitFor()
+    assert.equal(await retry.textContent(), '重新读取')
+    assert.deepEqual(await canvas.getByTestId('create-list-note').allTextContents(), ['画布项目读取失败'])
+    // 还读不出来：照旧那一行字，按钮还在。
+    const before = await canvas.evaluate(() => window.v2Test.calls.filter((call) => call.method === 'listCanvasProjects').length)
+    await retry.click()
+    await canvas.waitForFunction((count) => window.v2Test.calls.filter((call) => call.method === 'listCanvasProjects').length > count && document.querySelector('[data-testid="create-list-note-retry"]'), before)
+    assert.deepEqual(await canvas.getByTestId('create-list-note').allTextContents(), ['画布项目读取失败'])
+    assert.equal(await canvas.getByTestId('create-item-canvas-fixture-canvas-poster').count(), 0)
     await canvas.evaluate(() => { window.v2Test.fail = '' })
+    await canvas.getByTestId('create-list-note-retry').click()
+    await canvas.getByTestId('create-item-canvas-fixture-canvas-poster').waitFor()
+    await canvas.getByTestId('create-list-note').waitFor({ state: 'detached' })
     await clean(canvas)
   } finally { await canvas.close() }
 })
