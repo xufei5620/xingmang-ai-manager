@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { app } from 'electron'
 import { AiAssetStore } from '../ai-asset-store'
@@ -199,5 +200,41 @@ describe('realm businesses', () => {
     ensureBusiness('solov')
     subscribeCanvasRuns(vi.fn())()
     expect(ensureBusiness('solov-api').canvasRuns.subscribe).not.toHaveBeenCalled()
+  })
+})
+
+// createRealmBusinesses needs a signed-in account to resolve an image key, so
+// which image service finishes a paid picture after a stop is read from source.
+describe('image services that finish a paid picture after a stop', () => {
+  function imageServiceOptions(name: string): ts.ObjectLiteralExpression {
+    const file = path.join(__dirname, 'ai-services.ts')
+    const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true)
+    let found: ts.ObjectLiteralExpression | undefined
+    function visit(node: ts.Node): void {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name && node.initializer
+        && ts.isCallExpression(node.initializer) && node.initializer.expression.getText() === 'createAiImageService') {
+        const [options] = node.initializer.arguments
+        if (options && ts.isObjectLiteralExpression(options)) found = options
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(source)
+    if (!found) throw new Error(`${name} not found`)
+    return found
+  }
+
+  function property(options: ts.ObjectLiteralExpression, key: string): ts.ObjectLiteralElementLike | undefined {
+    return options.properties.find((item) => item.name !== undefined && item.name.getText() === key)
+  }
+
+  it('keeps receiving a dispatched picture for the chat page as well as the canvas, and tags it in the paying account library', () => {
+    for (const name of ['imageService', 'canvasImageService']) {
+      const options = imageServiceOptions(name)
+      const finish = property(options, 'finishDispatchedAfterStop')
+      expect(finish && ts.isPropertyAssignment(finish) ? finish.initializer.kind : undefined, name).toBe(ts.SyntaxKind.TrueKeyword)
+      expect(property(options, 'onFinishedAfterStop'), name).toBeDefined()
+      const assets = property(options, 'assets')
+      expect(assets && ts.isPropertyAssignment(assets) && ts.isObjectLiteralExpression(assets.initializer) ? property(assets.initializer, 'addTag') : undefined, name).toBeDefined()
+    }
   })
 })

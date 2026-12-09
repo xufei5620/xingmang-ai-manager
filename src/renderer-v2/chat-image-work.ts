@@ -2,7 +2,8 @@ import { useEffect, useState } from 'react'
 
 /**
  * 对话页正在出的图（D44）。gpt-image 一张要几十秒，换账号时主进程把旧账号的出图全停掉，
- * 对话页这份停了就不收（画布那份会收完），服务端可能已经扣了钱。所以「切换」之前要先问一句。
+ * 已经发出去的照样收完、存进原账号的作品库（2026-12-09 起跟画布一样，yoyo 同意「停了也收图」），
+ * 但钱照扣、当前这条回复拿不到。所以「切换」之前要先问一句。
  * 退出登录、在「切换账号」框里去登录另一个账号也一样会停掉（主进程 account:logout 和
  * 登录前那次 quiesce 都把对话页的出图全停了，登录密码输错也照停），这两处问同一句。
  *
@@ -12,7 +13,7 @@ import { useEffect, useState } from 'react'
 const active = new Set<symbol>()
 
 /** 换账号、退出登录前对话页还在出图时说的那一句（D44）。几处入口都用这一句，不另写。 */
-export const chatImageSwitchWarning = '对话正在生成图片，切换账号将中止生成，可能已产生扣费。'
+export const chatImageSwitchWarning = '创作页正在生成图片。切换账号后，已发出的图片仍可能计费，生成完成后将存入原账号的作品库。'
 
 export function markChatImageWork(token: symbol, busy: boolean): void {
   if (busy) active.add(token)

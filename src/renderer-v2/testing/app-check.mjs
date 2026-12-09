@@ -6464,7 +6464,7 @@ async function startHeldChatImage(page) {
   await page.getByTestId('chat-send').click()
   await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'generateAiImage'))
 }
-const chatImageSwitchWarning = '对话正在生成图片，切换账号将中止生成，可能已产生扣费。'
+const chatImageSwitchWarning = '创作页正在生成图片。切换账号后，已发出的图片仍可能计费，生成完成后将存入原账号的作品库。'
 async function switchCalls(page) { return page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'switchSavedAccount').length) }
 
 test('switching accounts while the chat page draws an image asks first; waiting keeps the account and a finished image no longer asks (D44)', async () => {
@@ -6565,7 +6565,7 @@ test('the logout prompt says the chat image stops while one is drawing, from eit
       await page.waitForFunction(() => document.querySelector('[data-testid=page-chat] .chat-generating') === null)
       dialog = await logoutDialog()
       await dialog.getByText('已配置的工具将保留。', { exact: true }).waitFor()
-      await expect(dialog).not.toContainText('对话正在生成图片')
+      await expect(dialog).not.toContainText('创作页正在生成图片')
       await dialog.getByRole('button', { name: '退出登录', exact: true }).click()
       await page.getByTestId('welcome-login').waitFor()
       await clean(page)

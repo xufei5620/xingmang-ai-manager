@@ -696,10 +696,12 @@ test('canceling paid image work requires acknowledgement and ignores a late asse
     const request = await send(page, 'A paid image')
     await page.getByTestId('chat-stop').click()
     const confirm = page.getByTestId('chat-confirm')
+    // 停了也收图（yoyo 2026-12-09 同意）：确认框说清楚扣了费的图会进作品库。
+    await confirm.getByText('停止等待后服务端仍可能继续生成图片并计费，已产生的费用不会自动退回。图片生成完成后将存入作品库。', { exact: true }).waitFor()
     assert.equal(await confirm.getByRole('button', { name: '停止等待', exact: true }).isDisabled(), true)
     await confirm.getByRole('checkbox').check()
     await confirm.getByRole('button', { name: '停止等待', exact: true }).click()
-    await page.getByText('已停止等待，服务端仍可能处理并计费', { exact: true }).waitFor()
+    await page.getByText('已停止等待，服务端仍可能完成生成并计费，完成后图片将存入作品库', { exact: true }).waitFor()
     await page.evaluate((id) => window.chatHarness.completeImage(id), request.requestId)
     assert.equal(await page.getByRole('button', { name: '查看生成图片' }).count(), 0)
     await page.getByRole('button', { name: '重新生成', exact: true }).click()
