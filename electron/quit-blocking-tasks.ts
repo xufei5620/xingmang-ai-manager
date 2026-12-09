@@ -172,10 +172,12 @@ export interface ChatReplyQuitPrompt {
  * 退出时聊天还在回复那一问（D39）。回复在主进程里请求、在界面里一段段收，进程一关就断了，重开以后
  * 也不会接着说完；已经说出来的那部分出字时隔两秒就存（useChatController.ts），停下的是后面那截。
  * 判断跟重启装更新用同一份（D10 的 'chat'，界面报上来的「对话还在回复或出图」），不另算忙闲。
+ * 出图时退出同样会中断、钱可能已经扣了，所以字里带上出图和扣费，跟重启那一问说法一致
+ * （yoyo 2026-12-09 同意「退出提示补出图」）。
  */
 export function buildChatReplyQuitPrompt(running: Iterable<UnfinishedRestartWork>): ChatReplyQuitPrompt | null {
   const present = new Set(running)
-  if (present.has('chat')) return { message: '对话仍在回复，现在退出将中断本次回复。', buttons: ['等待完成', '仍然退出'] }
+  if (present.has('chat')) return { message: '对话仍在回复或生成图片，现在退出将中断本次生成，生成图片可能已产生扣费。', buttons: ['等待完成', '仍然退出'] }
   // 视频剪辑画分镜图：主进程跟着关，图收不回来，所以写「中止」（yoyo 2026-12-09 同意「分镜图也问」）。
   // 跟对话同时在跑时只问对话那一句，一次只弹一个框。
   if (present.has('video-image')) return { message: '视频剪辑仍在生成分镜图片，现在退出将中止生成，可能已产生扣费。', buttons: ['等待完成', '仍然退出'] }
