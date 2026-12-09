@@ -4724,6 +4724,29 @@ test('a joined film says so first in the column, where the narrow column no long
   } finally { await page.close() }
 })
 
+// 创作界面走查第 8 条：右边那一列原来随「重新生成」「生成」的字变宽变窄，两张卡的输入框一宽一窄，「结尾剪掉」单独掉到下一行。
+test('shot cards keep their text boxes equally wide whether the shot has a clip or not, with the length pickers on one line', async () => {
+  const page = await openCreate('library=1&videoFilms=library')
+  try {
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('create-item-video-fixture-film-cat').click()
+    await page.getByTestId('video-shot-prompt-1').waitFor()
+    for (const [width, height] of [[1280, 820], [1100, 680]]) {
+      await page.setViewportSize({ width, height })
+      const shots = await page.locator('.video-studio-shot').evaluateAll((items) => items.map((item) => ({
+        clip: Boolean(item.querySelector('button.video-studio-thumb')),
+        right: Math.round(item.querySelector('textarea').getBoundingClientRect().right),
+        lines: new Set([...item.querySelectorAll('.video-studio-shot-length .xm-field')].map((field) => Math.round(field.getBoundingClientRect().top))).size,
+      })))
+      // 第一镜用着作品库里的一段（有「重新生成」和剪头剪尾），第二镜还没有。
+      assert.deepEqual(shots.map((shot) => shot.clip), [true, false], `${width}`)
+      assert.equal(shots[0].right, shots[1].right, `${width}: ${JSON.stringify(shots)}`)
+      assert.deepEqual(shots.map((shot) => shot.lines), [1, 1], `${width}`)
+    }
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('a film opens from the column into its workbench on the right, and is renamed and deleted from there', async () => {
   const page = await openCreate('videoFilms=1')
   try {
