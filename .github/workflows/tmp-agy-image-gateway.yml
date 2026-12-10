@@ -15,9 +15,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            platform: windows_amd64
-            exe: agy.exe
           - os: ubuntu-latest
             platform: linux_amd64
             exe: agy
@@ -56,17 +53,19 @@ jobs:
           ls -la
           echo "skip=0" >> "$GITHUB_OUTPUT"
 
-      - name: Image model names inside agy
+      - name: Image model names and config fields inside agy
         if: steps.agy.outputs.skip == '0'
         run: |
           cd "$RUNNER_TEMP/agy"
           ./${{ matrix.exe }} --version || true
-          echo '--- tokens'
-          grep -a -o -E '[A-Za-z0-9_.-]*(banana|Banana|flash-image|pro-image|image-preview|image-generation|imagen-[0-9][A-Za-z0-9.-]*|neon-image|-image-[0-9a-z]+)[A-Za-z0-9_.-]*' "${{ matrix.exe }}" | sort | uniq -c | sort -rn | head -80 || true
-          echo '--- generate_image context'
-          grep -a -o -E '.{0,120}generate_image.{0,160}' "${{ matrix.exe }}" | tr -c '[:print:]\n' '.' | sort -u | head -40 || true
-          echo '--- image model enum context'
-          grep -a -o -E '.{0,80}(Neon Banana|Nano Banana|NEON_BANANA|NANO_BANANA|IMAGE_GENERATION).{0,120}' "${{ matrix.exe }}" | tr -c '[:print:]\n' '.' | sort -u | head -60 || true
+          echo '--- json tags mentioning image or model'
+          grep -a -o -E 'json:"[A-Za-z_]*([Ii]mage|[Mm]odel[A-Za-z_]*)[A-Za-z_]*(,omitempty)?"' "${{ matrix.exe }}" | sort | uniq -c | sort -rn | head -120 || true
+          echo '--- around no image generation models'
+          grep -a -o -E '.{0,200}no image generation models.{0,200}' "${{ matrix.exe }}" | tr -c '[:print:]\n' '.' | head -10 || true
+          echo '--- around image model ids'
+          grep -a -o -E '.{0,160}(gemini-3.1-flash-image|nano-banana-pro-preview|gemini-nano-banana-2.1|gemini-3-pro-image).{0,160}' "${{ matrix.exe }}" | tr -c '[:print:]\n' '.' | head -20 || true
+          echo '--- image generation flags'
+          grep -a -o -E '.{0,120}(enable-image-generator-subagent|enable-image-gen-delight|imageGeneration[A-Za-z]*|ImageGeneration[A-Za-z]*).{0,120}' "${{ matrix.exe }}" | tr -c '[:print:]\n' '.' | sort -u | head -40 || true
 
       - name: Write fake gateway
         if: steps.agy.outputs.skip == '0'
@@ -79,8 +78,9 @@ jobs:
           const logPath = process.env.PROBE_LOG
           const out = (o) => fs.appendFileSync(logPath, JSON.stringify(o) + '\n')
           const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
-          const menu = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-pro-orchestrator']
+          const menu = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-pro-orchestrator', ...(process.env.PROBE_EXTRA_MODELS ? process.env.PROBE_EXTRA_MODELS.split(',') : [])]
           let count = 0
+          let invoked = false
           function clip(s, n) { s = String(s ?? ''); return s.length > n ? s.slice(0, n) + '...(' + s.length + ')' : s }
           function decls(body) {
             const list = []
@@ -157,7 +157,7 @@ jobs:
               const stream = action === 'streamGenerateContent'
               const modalities = JSON.stringify(record.generationConfig ?? {})
               if (/image|banana|imagen/i.test(model) || /IMAGE/.test(modalities)) {
-                out({ n, note: 'answered with a 1x1 PNG' })
+                out({ n, note: 'answered with a 1x1 PNG', imageRequestBody: clip(raw.replace(/"data":"[A-Za-z0-9+\/=]{200,}"/g, '"data":"<b64>"'), 4000) })
                 send(res, stream, model, [{ text: 'here is the image' }, { inlineData: { mimeType: 'image/png', data: png } }])
                 return
               }
@@ -174,7 +174,8 @@ jobs:
                 send(res, stream, model, [{ functionCall: { name: 'generate_image', args: { Prompt: prompt, ImageName: 'probe-apple', AspectRatio: '1:1' } }, thoughtSignature: 'cHJvYmU=' }])
                 return
               }
-              if (invoke) {
+              if (invoke && !invoked) {
+                invoked = true
                 out({ n, note: 'answered with invoke_subagent image-generator call' })
                 send(res, stream, model, [{ functionCall: { name: 'invoke_subagent', args: { Model: 'inherit', Prompt: '生成一张红苹果的图片', Role: 'Built-in Image Generator', TypeName: 'image-generator' } }, thoughtSignature: 'cHJvYmU=' }])
                 return
@@ -185,30 +186,51 @@ jobs:
           EOF
           head -5 "$RUNNER_TEMP/srv/server.mjs"
 
-      - name: Run agy against the fake gateway
+      - name: Run agy against the fake gateway with different model lists
         if: steps.agy.outputs.skip == '0'
         run: |
-          export PROBE_LOG="$RUNNER_TEMP/srv/requests.jsonl"
-          node "$RUNNER_TEMP/srv/server.mjs" &
-          sleep 2
           mkdir -p "$HOME/.gemini/config" "$RUNNER_TEMP/work"
-          cat > "$HOME/.gemini/config/config.json" <<EOF
-          {
-            "gateway": { "enabled": true, "url": "http://127.0.0.1:${PROBE_PORT}", "apiKey": "probe-fake-key-12345678", "wireProtocol": "genai" },
-            "models": { "defaultModelId": "gemini-4-neon", "list": [ { "modelId": "gemini-4-neon" }, { "modelId": "gemini-4-carbon" }, { "modelId": "gemini-4-hydrogen" }, { "modelId": "gemini-pro-orchestrator" } ] }
+          run_variant() {
+            name="$1"; extra_list="$2"; extra_discovery="$3"; with_models="$4"
+            echo "=================== variant $name (list+=[$extra_list] discovery+=[$extra_discovery] models-block=$with_models)"
+            rm -rf "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/antigravity"
+            export PROBE_LOG="$RUNNER_TEMP/srv/requests-$name.jsonl"
+            PROBE_EXTRA_MODELS="$extra_discovery" node "$RUNNER_TEMP/srv/server.mjs" &
+            srv=$!
+            sleep 1
+            list='{ "modelId": "gemini-4-neon" }, { "modelId": "gemini-4-carbon" }, { "modelId": "gemini-4-hydrogen" }, { "modelId": "gemini-pro-orchestrator" }'
+            for m in $(echo "$extra_list" | tr ',' ' '); do list="$list, { \"modelId\": \"$m\" }"; done
+            if [ "$with_models" = "yes" ]; then
+              models=", \"models\": { \"defaultModelId\": \"gemini-4-neon\", \"list\": [ $list ] }"
+            else
+              models=""
+            fi
+            printf '{ "gateway": { "enabled": true, "url": "http://127.0.0.1:%s", "apiKey": "probe-fake-key-12345678", "wireProtocol": "genai" }%s }\n' "$PROBE_PORT" "$models" > "$HOME/.gemini/config/config.json"
+            sed 's/probe-fake-key-12345678/<fake>/' "$HOME/.gemini/config/config.json"
+            cd "$RUNNER_TEMP/work"
+            echo '--- agy models'
+            timeout 60 "$RUNNER_TEMP/agy/${{ matrix.exe }}" models 2>&1 | head -30 || true
+            timeout 180 "$RUNNER_TEMP/agy/${{ matrix.exe }}" -p "用内置生图生成一张红苹果的图片" --dangerously-skip-permissions --print-timeout 150s --output-format stream-json --log-file "$RUNNER_TEMP/agy-$name.log" > "$RUNNER_TEMP/agy-out-$name.jsonl" 2>&1 || echo "agy exit $?"
+            kill $srv 2>/dev/null || true
+            echo '--- gateway requests (model, path, notes)'
+            node -e "
+              const lines=require('fs').readFileSync(process.argv[1],'utf8').trim().split('\n').map(l=>JSON.parse(l))
+              for (const r of lines) {
+                if (r.listening) continue
+                if (r.note) { console.log('   note', r.n, r.note, r.imageRequestBody ? '\n   IMAGE BODY: ' + r.imageRequestBody : ''); continue }
+                const last = (r.contents||[]).slice(-1)[0]
+                console.log(r.n, r.method, r.path + (r.query||''), 'auth=' + (r.auth ? 'yes' : 'no'), 'tools=' + (r.toolNames||[]).length, 'gen=' + JSON.stringify(r.generationConfig), 'last=' + JSON.stringify(last && last.parts).slice(0, 400))
+              }
+            " "$PROBE_LOG" || cat "$PROBE_LOG"
+            echo '--- generate_image log lines'
+            grep -a -i -E 'generate_image|image gen|imagegen|banana|flash-image|pro-image' "$RUNNER_TEMP/agy-$name.log" | cut -c1-500 | head -20 || true
+            echo '--- image files'
+            find "$HOME/.gemini" -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \) 2>/dev/null | head || true
           }
-          EOF
-          cat "$HOME/.gemini/config/config.json" | sed 's/probe-fake-key-12345678/<fake>/'
-          cd "$RUNNER_TEMP/work"
-          echo '--- agy models'
-          timeout 60 "$RUNNER_TEMP/agy/${{ matrix.exe }}" models 2>&1 | head -30 || true
-          echo '--- agy -p'
-          timeout 300 "$RUNNER_TEMP/agy/${{ matrix.exe }}" -p "用内置生图生成一张红苹果的图片" --dangerously-skip-permissions --print-timeout 240s --output-format stream-json --log-file "$RUNNER_TEMP/agy-run.log" > "$RUNNER_TEMP/agy-out.jsonl" 2>&1 || echo "agy exit $?"
-          echo '--- agy output (clipped)'
-          cut -c1-600 "$RUNNER_TEMP/agy-out.jsonl" | head -80
-          echo '--- requests seen by the fake gateway'
-          cat "$PROBE_LOG"
-          echo '--- agy log lines about images / gateway / errors'
-          grep -a -i -E 'image|banana|gateway|imagen|error|fail' "$RUNNER_TEMP/agy-run.log" | cut -c1-400 | head -150 || true
-          echo '--- files written'
-          find "$HOME/.gemini" -newer "$HOME/.gemini/config/config.json" -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \) 2>/dev/null | head || true
+          run_variant baseline "" "" yes
+          run_variant list-31flash "gemini-3.1-flash-image" "" yes
+          run_variant list-3pro "gemini-3-pro-image" "" yes
+          run_variant list-nbpro "nano-banana-pro-preview" "" yes
+          run_variant list-nb21 "gemini-nano-banana-2.1" "" yes
+          run_variant list-25flash "gemini-2.5-flash-image" "" yes
+          run_variant discovery-31flash "" "gemini-3.1-flash-image,nano-banana-pro-preview" no
