@@ -151,6 +151,10 @@ test('registration preserves its completed result when the following real login 
     await page.getByText('请填写邮件中的验证码', { exact: true }).waitFor()
     // 表单 F8：邮件里的验证码是字母数字混着的，格子不再说「6 位数字」；大写、全角、夹着的空格提交前替他理顺。
     assert.equal(await page.getByTestId('register-code').getAttribute('placeholder'), '邮件里的 6 位验证码')
+    // 提示字跟着等宽字体走时数字两边空出一大块（「邮件里的  6  位验证码」）：提示字跟旁边的普通框同一种字体，输进去的码照旧等宽。
+    const fonts = await page.getByTestId('register-code').evaluate((el) => ({ value: getComputedStyle(el).fontFamily, placeholder: getComputedStyle(el, '::placeholder').fontFamily, plain: getComputedStyle(document.querySelector('[data-testid="register-user"]')).fontFamily }))
+    assert.equal(fonts.placeholder, fonts.plain)
+    assert.notEqual(fonts.value, fonts.plain)
     await page.getByTestId('register-code').fill(' ３ＦＡ 9C1 ')
     await page.getByTestId('register-submit').click()
     await page.getByTestId('login-dialog').waitFor()
