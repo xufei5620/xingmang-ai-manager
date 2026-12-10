@@ -460,10 +460,11 @@ const GROK_IMAGE_MODEL_PATTERN = /^grok-imagine-image(?:-[a-z0-9][a-z0-9._-]*)?$
 // 型号都来自账号自己的列表，账号列不出的照样用不了。
 const GROK_VIDEO_MODEL_PATTERN = /^grok-imagine-video(?:-[a-z0-9][a-z0-9._-]*)?$/i
 // 站上新上的 Gemini 出图型号（nano-banana-2、nano-banana-pro、gemini-3-pro-image-preview 这类）照 gemini-3.1-flash-image
+// （谷歌 2026-12 起的 gemini-nano-banana-3、gemini-nano-banana-2.1 名字里没有 -image，前缀 gemini- 照认，yoyo 12-10）
 // 的接法走对话接口。规则跟画图技能认 Nano Banana 的同一条（xingmang-ai-skill.ts 的 GEMINI_IMAGE_MODEL_PATTERN，测试钉住）。
 // 对话接口要出图，站上 new-api 的「支持出图的 Gemini 模型」表里得有它映射到的上游型号：默认就有 gemini-2.5-flash-image、
 // gemini-3-pro-image(-preview)、gemini-3.1-flash-image(-preview)（rc.44 的 setting/model_setting/gemini.go 核过）。
-const GEMINI_IMAGE_MODEL_PATTERN = /^(?:nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
+const GEMINI_IMAGE_MODEL_PATTERN = /^(?:(?:gemini-)?nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
 const LEGACY_GEMINI_IMAGE_MODEL_PATTERN = /^(?:gemini-[12][.-]|nano-banana$)/i
 // 走 Images API、尺寸交给服务定的别家出图型号。名字照 new-api 自己认出图型号的那张表（rc.44 的 common/model.go
 // ImageGenerationModels：dall-e、imagen-、qwen-image、z-image、万相 t2i、flux）再加豆包 seedream（new-api 测渠道时

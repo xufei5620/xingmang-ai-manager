@@ -85,6 +85,8 @@ Codex 还自带一个画图技能 `imagegen`（装在 `$CODEX_HOME/skills/.syste
 
 Nano Banana（`nano-banana-2` / `gemini-3.1-flash-image`、`nano-banana-pro`）和 Grok（`grok-imagine-image` 系列）只在点名时用，只用图片模型分组那把 Key（GPT 分组没有这些模型，没有那把 Key 就直接提示登录或开通，不发请求）。Nano Banana 走 Gemini 原生接口 `POST /v1beta/models/{model}:generateContent`（站上 Gemini 渠道走 Images API 会回 500「only imagen models are supported」），鉴权头用 `x-goog-api-key`（2026-11-11 实测它和 `Bearer` 站上都认），尺寸用 `imageConfig.imageSize`（1K/2K/4K）加 `aspectRatio`，图从 `candidates[].content.parts[].inlineData` 取，改图时参考图放进 `parts`。Grok 走 `/v1/images/generations`（改图 `/v1/images/edits`），要 `response_format: b64_json`；实测只出 1280x720，传 `aspect_ratio` 也不变，所以不传尺寸。两家回的都是 JPEG。
 
+谷歌的正式型号名在图片模型分组里叫别的名字（2026-12-10 站上在图片模型分组上架 `nano-banana-3`、`nano-banana-2.1`）：两个脚本的 `IMAGE_GROUP_MODEL_NAMES` / `imageGroupModelName` 在认型号之前就把 `gemini-nano-banana-3`、`gemini-nano-banana-2.1`、`gemini-3-pro-image` 换成 `nano-banana-3`、`nano-banana-2.1`、`nano-banana-pro`，后面发请求、结果里写的都是换过的名字。谷歌型号照旧只用图片模型分组那把 Key，不用 Gemini 分组的（yoyo 12-10 定）。
+
 认型号三处用同一套规则（主进程 `OPENAI_IMAGE_MODEL_PATTERN` / `GEMINI_IMAGE_MODEL_PATTERN` / `GROK_IMAGE_MODEL_PATTERN`、`mcp-server.mjs`、技能脚本 `generate.mjs`，测试钉住一致）；`config.json` 的默认模型只收 `gpt-image-*`。以前画图工具只认写死的 5 个，站上新出的型号会被悄悄换回 `gpt-image-2`（#1059）。工具 schema 的 `model` 不列枚举，只给默认值和一句说明；点名认不出的型号时，报错里列出能用的型号。
 
 尺寸两边一样：`size` 可以写宽x高，也可以写 1K/2K/4K 配 `aspect`（16:9、9:16、1:1、4:3、3:4、3:2、2:3）。`size` 已经写了宽高、又给了 `aspect` 时，比例对得上（差 2% 以内，宽高凑成 16 的倍数会差一点）就照 `size` 画，对不上才报错并写出两边各是什么比例；以前一律报错，AI 常常两个都传。gpt-image 系列换成比例不变、都是 16 倍数、总像素在 655,360 到 8,294,400 之间的宽高，长边 1024 / 2048 / 3840（2K 16:9 = 2048x1152，4K 16:9 = 3840x2160，4K 1:1 顶格是 2880x2880，1K 16:9 = 1280x720）。

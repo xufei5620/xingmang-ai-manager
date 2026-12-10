@@ -909,7 +909,7 @@ test('quotes the price of the chosen model and group before the balance, from on
   await drawDialog.locator('[data-testid="video-image-model"][data-model="gpt-image-2"]').waitFor()
   await drawDialog.getByTestId('video-draw-cost').getByText('按实际用量计费，预计不到 $0.01。当前余额 $12.50。', { exact: true }).waitFor()
   // 换一个价目里没有的型号：不写「预计」那半句。
-  await pickChoice(page, 'video-image-model', '模型', 'gemini-3.1-flash-image')
+  await pickChoice(page, 'video-image-model', '模型', 'Nano Banana 2')
   await drawDialog.getByTestId('video-draw-cost').getByText('按实际用量计费。当前余额 $12.50。', { exact: true }).waitFor()
   await drawDialog.getByTestId('video-draw-cancel').click()
   await drawDialog.waitFor({ state: 'detached' })
@@ -1209,7 +1209,7 @@ test('remembers what the picture dialog chose in the settings shared with chat, 
   await dialog.getByTestId('video-draw-reference-remove').nth(1).waitFor()
   assert.deepEqual(await studioCalls(page, 'pick-images'), [4])
   // 带着参考图换到不会改图的型号：说清楚、点不了「生成图片」，换回来就好。
-  await pickChoice(page, 'video-image-model', '模型', 'gemini-3.1-flash-image')
+  await pickChoice(page, 'video-image-model', '模型', 'Nano Banana 2')
   await dialog.getByTestId('video-draw-references-blocked').getByText('当前模型不支持图片编辑，请更换支持图片编辑的模型，或先移除图片', { exact: true }).waitFor()
   assert.equal(await dialog.getByTestId('video-draw-ok').isDisabled(), true)
   assert.equal(await dialog.getByTestId('video-draw-attach').isDisabled(), true)

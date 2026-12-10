@@ -260,7 +260,8 @@ describe('AI model capabilities', () => {
 
   // 站上加的新 Gemini 出图型号以前被当成文字模型：图片分组里不列，硬拿来出图报「当前模型不支持图片生成」。
   it('recognizes newer Gemini image models by the image skill rule and routes them like Gemini 3.1 Flash Image', () => {
-    for (const model of ['nano-banana-2', 'nano-banana-pro', 'gemini-3-pro-image-preview', 'gemini-3.2-flash-image', 'Gemini-3.1-Flash-Image-Preview']) {
+    // gemini-nano-banana-3 / 2.1 是谷歌 2026-12 的正式型号名，名字里没有 -image（yoyo 12-10：带不带 gemini- 前缀都认）。
+    for (const model of ['nano-banana-2', 'nano-banana-pro', 'gemini-3-pro-image-preview', 'gemini-3.2-flash-image', 'Gemini-3.1-Flash-Image-Preview', 'nano-banana-3', 'nano-banana-2.1', 'gemini-nano-banana-3', 'gemini-nano-banana-2.1']) {
       expect(resolveAiModelCapability(model), model).toMatchObject({
         kind: 'image', model, provider: 'gemini-image', available: true, hidden: false, source: 'fallback',
         resolutions: ['1K', '2K', '4K'], defaultResolution: '1K', supportsEdits: false, qualities: [],
@@ -271,7 +272,7 @@ describe('AI model capabilities', () => {
         kind: 'image', provider: 'gemini-image', source: 'fallback', resolutions: ['1K'], supportsEdits: false,
       })
     }
-    for (const model of ['gemini-3-pro', 'gemini-2.0-flash-exp', 'gemini-embedding-001', 'proxy-nano-banana-2', 'gemini-image']) {
+    for (const model of ['gemini-3-pro', 'gemini-2.0-flash-exp', 'gemini-embedding-001', 'proxy-nano-banana-2', 'gemini-image', 'gemini-nano-banana-', 'gemini-nano-bananas']) {
       expect(resolveAiModelCapability(model), model).toMatchObject({ kind: 'chat', available: true, hidden: false })
     }
   })
@@ -281,6 +282,7 @@ describe('AI model capabilities', () => {
       'nano-banana', 'nano-banana-2', 'nano-banana-pro', 'nano-banana-', 'nano-bananas',
       'gemini-3-pro-image-preview', 'gemini-2.5-flash-image', 'gemini-3.2-flash-image', 'gemini-image', 'gemini-3-pro',
       'gemini-2.0-flash-exp', 'proxy-nano-banana-2', 'gemini--image',
+      'gemini-nano-banana-3', 'gemini-nano-banana-2.1', 'gemini-nano-banana', 'gemini-nano-banana-', 'proxy-gemini-nano-banana-3',
     ]
     for (const model of names) {
       expect(resolveAiModelCapability(model).kind === 'image', model).toBe(IMAGE_SKILL_GEMINI_PATTERN.test(model))

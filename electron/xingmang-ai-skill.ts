@@ -715,7 +715,7 @@ export const XINGMANG_AI_IMAGE_MODEL_FALLBACKS = ['gpt-image-2.6-sunburst', 'gpt
 // 画图脚本（mcp-server.mjs、generate.mjs）认型号用的是同一套，测试钉住三处一致。
 // OpenAI 这条也管 config.json 里的默认模型；Nano Banana 和 Grok 只在点名时用，不进默认。
 export const OPENAI_IMAGE_MODEL_PATTERN = /^gpt-image-[a-z0-9][a-z0-9._-]{0,63}$/i
-export const GEMINI_IMAGE_MODEL_PATTERN = /^(?:nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
+export const GEMINI_IMAGE_MODEL_PATTERN = /^(?:(?:gemini-)?nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
 export const GROK_IMAGE_MODEL_PATTERN = /^grok-imagine-image(?:-[a-z0-9][a-z0-9._-]{0,63})?$/i
 /** config.json 里的 fallbackModels 最多认几个：现在的默认链一共 5 个，留点余量，手改得很长的截掉。 */
 const MAX_IMAGE_FALLBACK_MODELS = 8

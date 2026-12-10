@@ -24,11 +24,18 @@ const NETWORK_EXIT_CODE = 3
 // 默认只用 OpenAI 的 gpt-image 系列；Nano Banana 和 Grok 要点名才用，只走图片模型分组的 Key。
 const OPENAI_IMAGE_MODEL_PATTERN = /^gpt-image-[a-z0-9][a-z0-9._-]{0,63}$/i
 const RETIRED_OPENAI_IMAGE_MODEL_PATTERN = /^gpt-image-1(?:[.-]|$)/i
-const GEMINI_IMAGE_MODEL_PATTERN = /^(?:nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
+const GEMINI_IMAGE_MODEL_PATTERN = /^(?:(?:gemini-)?nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
 const GROK_IMAGE_MODEL_PATTERN = /^grok-imagine-image(?:-[a-z0-9][a-z0-9._-]{0,63})?$/i
+// 谷歌的正式型号名在图片模型分组里叫另一个名字（2026-12-10 站上上架 nano-banana-3、nano-banana-2.1）。谷歌型号只用
+// 图片模型分组的 Key，发请求前换成站上的名字；不换的话站上回「无可用渠道」。与技能脚本一致，测试钉住。
+const IMAGE_GROUP_MODEL_NAMES = new Map([
+  ['gemini-nano-banana-3', 'nano-banana-3'],
+  ['gemini-nano-banana-2.1', 'nano-banana-2.1'],
+  ['gemini-3-pro-image', 'nano-banana-pro'],
+])
 const SUPPORTED_MODELS_HINT = [
   'OpenAI：gpt-image-2.6-flare、gpt-image-2.5-flare、gpt-image-2、gpt-image-2.6-sunburst、gpt-image-2.5-sunburst（gpt-image- 开头的新型号也行）',
-  'Nano Banana：nano-banana-2（即 gemini-3.1-flash-image）、nano-banana-pro',
+  'Nano Banana：nano-banana-2（即 gemini-3.1-flash-image）、nano-banana-3、nano-banana-2.1、nano-banana-pro（写谷歌的名字 gemini-nano-banana-3、gemini-nano-banana-2.1、gemini-3-pro-image 也行）',
   'Grok：grok-imagine-image、grok-imagine-image-2.0、grok-imagine-image-quality',
   '不传 --model 就用登录时按当前账号挑好的那个。',
 ].join('\n')
@@ -248,6 +255,11 @@ export function modelFamily(model) {
   if (GEMINI_IMAGE_MODEL_PATTERN.test(model)) return 'gemini'
   if (GROK_IMAGE_MODEL_PATTERN.test(model)) return 'grok'
   return null
+}
+
+/** 谷歌的正式型号名换成图片模型分组里的名字；别的原样返回。 */
+export function imageGroupModelName(model) {
+  return IMAGE_GROUP_MODEL_NAMES.get(model.toLowerCase()) ?? model
 }
 
 function unsupportedModelMessage(model) {
@@ -1021,11 +1033,11 @@ async function main() {
   if (options.background && !BACKGROUNDS.includes(options.background)) {
     fail(`背景无效：${options.background}。可选 ${BACKGROUNDS.join('、')}`)
   }
-  if (options.model && !modelFamily(options.model)) fail(unsupportedModelMessage(options.model))
+  if (options.model && !modelFamily(imageGroupModelName(options.model))) fail(unsupportedModelMessage(options.model))
   const config = await readSkillConfig(skillRootFromScript())
   const origin = assertHttpsOrigin(config.baseUrl)
 
-  const requested = options.model || config.model || DEFAULT_MODEL
+  const requested = imageGroupModelName(options.model || config.model || DEFAULT_MODEL)
   const family = modelFamily(requested)
   // 先读原图：改图时没写的 --size、--aspect 要跟第一张走（看的是原图，不是缩小以后的那一份）。
   const sources = []
