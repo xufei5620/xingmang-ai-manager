@@ -12,7 +12,7 @@ import { AiAssetMetadataStore } from '../ai-asset-metadata-store'
 import { createAiAssetProtocolHandler } from '../ai-asset-protocol'
 import { AiAssetStore } from '../ai-asset-store'
 import { AiAudioAssetStore } from '../ai-audio-asset-store'
-import { createChatAttachmentService, type ChatImageCodec } from '../ai-chat-attachments'
+import { createChatAttachmentService, prepareImageReference, type ChatImageCodec } from '../ai-chat-attachments'
 import { AI_CHAT_STREAM_LIMITS, createAiChatService } from '../ai-chat-service'
 import { createAiImageService } from '../ai-image-service'
 import { createAiMediaAssetService, type AiMediaAssetService } from '../ai-media-asset-service'
@@ -554,6 +554,8 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         else runtimeLog.log('info', 'chat', 'image.after-stop.stored', '停止后继续收的图已存入作品库', outcome)
       },
       onRemoteDownloadFailed: (entry) => runtimeLog.log('warn', 'chat', 'image.download.failed', '图片已生成但下载失败', entry),
+      // Gemini 带参考图走对话接口，作品库里 4K 的成图也会拿来当参考图，先缩到对话附图那个标准再发。
+      prepareReference: (bytes) => prepareImageReference(bytes, nativeChatImageCodec),
       assets: {
         assertWritable: (userId) => assetStore.assertWritable(userId),
         storeBase64: (userId, value, metadata) => assetStore.storeBase64(userId, value, metadata),
@@ -577,6 +579,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         else runtimeLog.log('info', 'canvas', 'image.after-stop.stored', '停止后继续收的图已放进素材库', outcome)
       },
       onRemoteDownloadFailed: (entry) => runtimeLog.log('warn', 'canvas', 'image.download.failed', '图片已生成但下载失败', entry),
+      prepareReference: (bytes) => prepareImageReference(bytes, nativeChatImageCodec),
       assets: {
         prepareProject: (userId, projectId) => canvasProjectAssets.prepareProject(userId, projectId),
         assertWritable: (userId, projectId) => canvasProjectAssets.assertWritable(userId, projectId),

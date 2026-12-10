@@ -518,14 +518,16 @@ describe('v2 chat request transitions', () => {
 describe('v2 chat image edit model pick', () => {
   it('picks a model that edits images within the same group, default image models first', () => {
     const catalog = [
-      { model: 'gemini-3.1-flash-image', groups: ['图片模型'] },
+      { model: 'jimeng_high_aes_general_v21_L', groups: ['图片模型'] },
       { model: 'gpt-image-2', groups: ['图片模型', 'GPT'] },
       { model: 'gpt-image-2.6-flare', groups: ['GPT'] },
     ]
     expect(pickImageEditModel(catalog, '图片模型')).toBe('gpt-image-2')
     expect(pickImageEditModel(catalog, 'GPT')).toBe('gpt-image-2.6-flare')
     // Nothing that edits in that group: leave it to the existing hint, do not move the billing group.
-    expect(pickImageEditModel([{ model: 'gemini-3.1-flash-image', groups: ['图片模型'] }, { model: 'gpt-image-2', groups: ['GPT'] }], '图片模型')).toBeNull()
+    expect(pickImageEditModel([{ model: 'jimeng_high_aes_general_v21_L', groups: ['图片模型'] }, { model: 'gpt-image-2', groups: ['GPT'] }], '图片模型')).toBeNull()
+    // A Gemini image model edits too, so a group holding only that one has something to switch to.
+    expect(pickImageEditModel([{ model: 'gemini-3-pro-image', groups: ['Gemini'] }], 'Gemini')).toBe('gemini-3-pro-image')
     expect(imageEditModelSwitchedNotice('gpt-image-2')).toBe('已切换为支持图片编辑的模型：gpt-image-2')
   })
 })
@@ -694,9 +696,15 @@ describe('v2 chat attached images', () => {
     expect(retried.prompt).toBe('把背景换成海边')
     expect(planTurn(drawing, { prompt: '一只猫', requestId: 'r', assistantId: 'a', userMessageId: 'u' }).images).toEqual([])
     expect(() => planTurn(drawing, { prompt: '', images: [image('A')], requestId: 'r', assistantId: 'a', userMessageId: 'u' })).toThrow('请先输入消息内容')
-    for (const model of ['gemini-3.1-flash-image', 'jimeng_high_aes_general_v21_L']) {
+    for (const model of ['jimeng_high_aes_general_v21_L', 'doubao-seedream-4-0-250828']) {
       const other = { ...drawing, settings: { ...drawing.settings, model } }
       expect(() => planTurn(other, { prompt: 'x', images: [image('A')], requestId: 'r', assistantId: 'a', userMessageId: 'u' })).toThrow(noImageEditModelMessage)
+    }
+    // Gemini 的参考图跟着它出图的对话请求发（yoyo 12-10 截图：gemini-3-pro-image 的参考图按钮是灰的）。
+    for (const model of ['gemini-3.1-flash-image', 'gemini-3-pro-image', 'nano-banana-pro', 'gemini-2.5-flash-image']) {
+      const gemini = { ...drawing, settings: { ...drawing.settings, model } }
+      expect(planTurn(gemini, { prompt: 'x', images: [image('A')], requestId: 'r', assistantId: 'a', userMessageId: 'u' }).images, model).toEqual([image('A')])
+      expect(canEditImages(model), model).toBe(true)
     }
     expect(canEditImages('grok-imagine-image')).toBe(true)
     expect(canEditImages('gpt-image-1.5')).toBe(false)

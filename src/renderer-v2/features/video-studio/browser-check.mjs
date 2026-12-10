@@ -1208,8 +1208,13 @@ test('remembers what the picture dialog chose in the settings shared with chat, 
   await dialog.getByTestId('video-draw-attach').click()
   await dialog.getByTestId('video-draw-reference-remove').nth(1).waitFor()
   assert.deepEqual(await studioCalls(page, 'pick-images'), [4])
-  // 带着参考图换到不会改图的型号：说清楚、点不了「生成图片」，换回来就好。
+  // 换到 Gemini：参考图跟着它出图的对话请求发，照样能带（yoyo 12-10）。
   await pickChoice(page, 'video-image-model', '模型', 'gemini-3.1-flash-image')
+  assert.equal(await dialog.getByTestId('video-draw-references-blocked').count(), 0)
+  assert.equal(await dialog.getByTestId('video-draw-attach').isDisabled(), false)
+  assert.equal(await dialog.getByTestId('video-draw-ok').isDisabled(), false)
+  // 带着参考图换到不会改图的型号：说清楚、点不了「生成图片」，换回来就好。
+  await pickChoice(page, 'video-image-model', '模型', 'jimeng_high_aes_general_v21_L')
   await dialog.getByTestId('video-draw-references-blocked').getByText('当前模型不支持图片编辑，请更换支持图片编辑的模型，或先移除图片', { exact: true }).waitFor()
   assert.equal(await dialog.getByTestId('video-draw-ok').isDisabled(), true)
   assert.equal(await dialog.getByTestId('video-draw-attach').isDisabled(), true)

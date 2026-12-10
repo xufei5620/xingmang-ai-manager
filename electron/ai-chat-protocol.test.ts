@@ -3,6 +3,7 @@ import {
   AI_CHAT_LIMITS,
   AiChatProtocolError,
   buildChatCompletionsRequest,
+  buildGeminiImageEditRequest,
   buildImageGenerationRequest,
   buildVideoGenerationRequest,
   getKnownImageModelPresets,
@@ -263,12 +264,12 @@ describe('AI model capabilities', () => {
     for (const model of ['nano-banana-2', 'nano-banana-pro', 'gemini-3-pro-image-preview', 'gemini-3.2-flash-image', 'Gemini-3.1-Flash-Image-Preview']) {
       expect(resolveAiModelCapability(model), model).toMatchObject({
         kind: 'image', model, provider: 'gemini-image', available: true, hidden: false, source: 'fallback',
-        resolutions: ['1K', '2K', '4K'], defaultResolution: '1K', supportsEdits: false, qualities: [],
+        resolutions: ['1K', '2K', '4K'], defaultResolution: '1K', supportsEdits: true, qualities: [],
       })
     }
     for (const model of ['nano-banana', 'gemini-2.5-flash-image', 'gemini-2.0-flash-exp-image-generation']) {
       expect(resolveAiModelCapability(model), model).toMatchObject({
-        kind: 'image', provider: 'gemini-image', source: 'fallback', resolutions: ['1K'], supportsEdits: false,
+        kind: 'image', provider: 'gemini-image', source: 'fallback', resolutions: ['1K'], supportsEdits: true,
       })
     }
     for (const model of ['gemini-3-pro', 'gemini-2.0-flash-exp', 'gemini-embedding-001', 'proxy-nano-banana-2', 'gemini-image']) {
@@ -519,7 +520,7 @@ describe('image generation protocol', () => {
       extra_body: { google: { image_config: { aspect_ratio: '16:9', image_size: '4K' } } },
     })
     expect(resolveAiModelCapability('gemini-3.1-flash-image')).toMatchObject({
-      kind: 'image', provider: 'gemini-image', supportsEdits: false, resolutions: ['1K', '2K', '4K'],
+      kind: 'image', provider: 'gemini-image', supportsEdits: true, resolutions: ['1K', '2K', '4K'],
     })
     expect(() => buildImageGenerationRequest({
       model: 'gemini-3.1-flash-image', prompt: '图', size: '1111x777',
@@ -545,6 +546,48 @@ describe('image generation protocol', () => {
       .toThrowError(expect.objectContaining({ code: 'invalid-image-resolution' }))
     expect(() => buildImageGenerationRequest({ model: 'nano-banana-2', prompt: '图', size: '1111x777' }))
       .toThrowError(expect.objectContaining({ code: 'invalid-image-size' }))
+  })
+
+  // yoyo 12-10：创作页选 gemini-3-pro-image 时参考图按钮是灰的。中转的改图接口不收 Gemini，参考图跟着出图那条对话请求发。
+  it('adds Gemini references after the prompt as data URI image parts and keeps the image config', () => {
+    const png = 'data:image/png;base64,iVBORw0KGgo='
+    const jpeg = 'data:image/jpeg;base64,/9j/4AAQ'
+    const generation = buildImageGenerationRequest({ model: 'gemini-3-pro-image', prompt: '换成夜景', size: '1280x720', imageResolution: '2K' })
+    if (!('messages' in generation)) throw new Error('expected a Gemini chat request')
+    expect(buildGeminiImageEditRequest(generation, [png, jpeg])).toEqual({
+      model: 'gemini-3-pro-image',
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: '换成夜景' },
+          { type: 'image_url', image_url: { url: png } },
+          { type: 'image_url', image_url: { url: jpeg } },
+        ],
+      }],
+      stream: false,
+      extra_body: { google: { image_config: { aspect_ratio: '16:9', image_size: '2K' } } },
+    })
+    // The generation body it was built from is left as it was.
+    expect(generation.messages).toEqual([{ role: 'user', content: '换成夜景' }])
+  })
+
+  it('refuses Gemini references that are missing, too many, or not inline PNG, JPEG or WebP', () => {
+    const generation = buildImageGenerationRequest({ model: 'nano-banana-pro', prompt: '改一下', size: '1024x1024' })
+    if (!('messages' in generation)) throw new Error('expected a Gemini chat request')
+    const png = 'data:image/png;base64,iVBORw0KGgo='
+    expect(() => buildGeminiImageEditRequest(generation, [])).toThrowError(expect.objectContaining({ code: 'input-limit-exceeded' }))
+    expect(() => buildGeminiImageEditRequest(generation, Array(AI_CHAT_LIMITS.imagesPerMessage + 1).fill(png)))
+      .toThrowError(expect.objectContaining({ code: 'input-limit-exceeded' }))
+    for (const url of [
+      'https://example.com/a.png',
+      'data:image/gif;base64,R0lGODlh',
+      'data:image/svg+xml;base64,PHN2Zz4=',
+      'data:image/png,not-base64',
+      'data:image/png;base64,abc def',
+      'asset-id-not-resolved',
+    ]) {
+      expect(() => buildGeminiImageEditRequest(generation, [url]), url).toThrowError(expect.objectContaining({ code: 'invalid-message' }))
+    }
   })
 
   it('sends only model, prompt and n for image models the service sizes itself', () => {
