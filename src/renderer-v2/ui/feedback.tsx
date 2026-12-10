@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Check, Info, TriangleAlert, X, XCircle } from 'lucide-react';
 import { Progress } from './core';
+import { AnimatePresence, MotionRoot, isDocumentReducedMotion, m, readMotionTimeScale, resolveMotionSpring, useInsideMotionRoot, useIsPresent } from './motion';
 import { useUiText, type BaseProps, type Icon, type Tone } from './shared';
 
 // Errors and warnings always wear the same mark (red circled cross, amber
@@ -15,8 +16,15 @@ export function Notice({ tone, icon = Info, title, body, actions, onDismiss, pro
 // the toast's own dismiss so it closes only once the action worked; a failed
 // copy leaves the line up for the reader to select by hand.
 export type ToastAction = { label: string; onSelect: (dismiss: () => void) => void };
-type ToastItem = { id: number; text: string; tone: Tone; action?: ToastAction };
+export type ToastItem = { id: number; text: string; tone: Tone; action?: ToastAction };
 const ToastContext = createContext<{ show: (text: string, tone?: Tone, action?: ToastAction) => void }>({ show: () => undefined });
+/** Same-copy toast deduplication: replace an active identical toast and reset its countdown while capping unique items to max (3). */
+export function enqueueToast(current: readonly ToastItem[], next: ToastItem, max = 3): ToastItem[] {
+  const deduped = current.filter(
+    item => !(item.text === next.text && item.tone === next.tone && item.action?.label === next.action?.label),
+  );
+  return [...deduped.slice(-(max - 1)), next];
+}
 // 2.4s covers about a dozen characters at the ~5 characters per second a
 // first-time user reads; every character beyond that buys 0.2s, capped so a
 // long line cannot pin the corner of the window for good.
@@ -33,20 +41,44 @@ export function toastDurationMs(text: string, tone: Tone = 'neutral', withAction
   return Math.min(toastMaxMs, toastBaseMs + Math.max(0, characters - toastBaseCharacters) * toastPerCharacterMs);
 }
 export function ToastProvider({ children, testId }: BaseProps & { children: ReactNode }) {
-  const [items, setItems] = useState<ToastItem[]>([]); const sequence = useRef(0); const hostRef = useRef<HTMLDivElement>(null);
+  const insideMotion = useInsideMotionRoot();
+  const [items, setItems] = useState<ToastItem[]>([]);
+  const sequence = useRef(0);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const itemsCountRef = useRef(0);
+  const latestIdRef = useRef<number | null>(null);
+  itemsCountRef.current = items.length;
   const show = useCallback((text: string, tone: Tone = 'neutral', action?: ToastAction) => {
-    const id = ++sequence.current; setItems(current => [...current.slice(-2), { id, text, tone, action }]);
+    const id = ++sequence.current;
+    setItems(current => enqueueToast(current, { id, text, tone, action }));
   }, []);
-  const dismiss = useCallback((id: number) => { setItems(current => current.filter(item => item.id !== id)); }, []);
+  const dismiss = useCallback((id: number) => {
+    setItems(current => current.filter(item => item.id !== id));
+  }, []);
+  const hidePopoverIfEmpty = useCallback(() => {
+    const element = hostRef.current;
+    if (itemsCountRef.current === 0 && element && typeof element.hidePopover === 'function' && element.matches(':popover-open')) {
+      element.hidePopover();
+    }
+  }, []);
   useLayoutEffect(() => {
     const element = hostRef.current;
     if (!element) return;
     if (typeof element.showPopover !== 'function' || typeof element.hidePopover !== 'function') return;
+    const newestId = items.length > 0 ? items[items.length - 1].id : null;
+    const added = newestId !== null && newestId !== latestIdRef.current;
+    latestIdRef.current = newestId;
     if (items.length > 0) {
       element.setAttribute('popover', 'manual');
-      if (element.matches(':popover-open')) element.hidePopover();
-      element.showPopover();
-    } else if (element.matches(':popover-open')) {
+      if (!element.matches(':popover-open')) {
+        element.showPopover();
+      } else if (added) {
+        // Re-promote to the top of the top-layer stack only when a new toast arrives
+        // so dismissals do not interrupt in-flight layout or exit transitions.
+        element.hidePopover();
+        element.showPopover();
+      }
+    } else if (isDocumentReducedMotion() && element.matches(':popover-open')) {
       element.hidePopover();
     }
   }, [items]);
@@ -54,29 +86,87 @@ export function ToastProvider({ children, testId }: BaseProps & { children: Reac
     const element = hostRef.current;
     if (element && typeof element.hidePopover === 'function' && element.matches(':popover-open')) element.hidePopover();
   }, []);
-  return <ToastContext.Provider value={{ show }}>{children}<div ref={hostRef} className="xm-toasts" data-testid={testId} aria-live="polite" aria-atomic="false">{items.map(item => <TimedToast key={item.id} id={item.id} text={item.text} tone={item.tone} action={item.action} onDismiss={dismiss} />)}</div></ToastContext.Provider>;
+  const content = (
+    <ToastContext.Provider value={{ show }}>
+      {children}
+      <div ref={hostRef} className="xm-toasts" data-testid={testId} aria-live="polite" aria-atomic="false">
+        <AnimatePresence initial={false} onExitComplete={hidePopoverIfEmpty}>
+          {items.map(item => (
+            <TimedToast
+              key={item.id}
+              id={item.id}
+              text={item.text}
+              tone={item.tone}
+              action={item.action}
+              onDismiss={dismiss}
+            />
+          ))}
+        </AnimatePresence>
+      </div>
+    </ToastContext.Provider>
+  );
+  return insideMotion ? content : <MotionRoot>{content}</MotionRoot>;
 }
 // Each toast owns its countdown so hovering one pauses only that one; the
 // remaining time survives the pause instead of restarting from the full length.
 function TimedToast({ id, text, tone, action, onDismiss }: { id: number; text: string; tone: Tone; action?: ToastAction; onDismiss: (id: number) => void }) {
-  const [paused, setPaused] = useState(false); const [exiting, setExiting] = useState(false); const remaining = useRef(toastDurationMs(text, tone, Boolean(action)));
-  const exitTimer = useRef<number | undefined>(undefined);
-  const triggerDismiss = useCallback(() => {
-    const root = document.documentElement;
-    const reduced = root.dataset.reducedMotion === 'true' || root.dataset.systemReducedMotion === 'true' || root.dataset.reduceMotion === '1';
-    if (reduced) { onDismiss(id); return; }
-    setExiting(true);
-    const scale = Number.parseFloat(getComputedStyle(root).getPropertyValue('--motion-scale')) || 1;
-    exitTimer.current = window.setTimeout(() => onDismiss(id), Math.round(135 * scale));
-  }, [id, onDismiss]);
-  useEffect(() => () => { if (exitTimer.current !== undefined) window.clearTimeout(exitTimer.current); }, []);
+  const isPresent = useIsPresent();
+  const [paused, setPaused] = useState(false);
+  const remaining = useRef(toastDurationMs(text, tone, Boolean(action)));
+  const dismissSelf = useCallback(() => { onDismiss(id); }, [id, onDismiss]);
   useEffect(() => {
-    if (paused || exiting || remaining.current === null) return;
-    const startedAt = Date.now(); const timer = window.setTimeout(triggerDismiss, remaining.current);
-    return () => { window.clearTimeout(timer); if (remaining.current !== null) remaining.current = Math.max(0, remaining.current - (Date.now() - startedAt)); };
-  }, [exiting, paused, triggerDismiss]);
+    if (!isPresent || paused || remaining.current === null) return;
+    const startedAt = Date.now();
+    const timer = window.setTimeout(dismissSelf, remaining.current);
+    return () => {
+      window.clearTimeout(timer);
+      if (remaining.current !== null) remaining.current = Math.max(0, remaining.current - (Date.now() - startedAt));
+    };
+  }, [isPresent, paused, dismissSelf]);
   const sticky = remaining.current === null;
-  return <Toast text={text} tone={tone} exiting={exiting} action={action && { label: action.label, onClick: () => action.onSelect(triggerDismiss) }} onDismiss={sticky ? triggerDismiss : undefined} onPause={() => setPaused(true)} onResume={() => setPaused(false)} />;
+  const reduced = isDocumentReducedMotion();
+  const scale = readMotionTimeScale();
+  const spring = resolveMotionSpring('toast');
+  const exitTransition = reduced
+    ? { duration: 0 }
+    : { duration: 0.14 * scale, ease: [0.4, 0, 1, 1] as const };
+  const t = useUiText();
+  const Mark = tone === 'ok' ? Check : tone === 'warn' || tone === 'bad' ? TriangleAlert : Info;
+  // Keep initial x=0, scale=1, y=8 so frame 0 hugs the 16px right edge and clears the status bar.
+  return (
+    <m.div
+      layout="position"
+      className={'xm-toast xm-tone-' + tone + (isPresent ? '' : ' is-exiting')}
+      role={isPresent ? 'status' : undefined}
+      aria-hidden={!isPresent || undefined}
+      style={{ transformOrigin: 'right bottom' }}
+      initial={reduced ? { opacity: 1, y: 0 } : { opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={reduced ? { opacity: 0, transition: { duration: 0 } } : { opacity: 0, y: 4, scale: 0.97, transition: exitTransition }}
+      transition={{
+        layout: spring,
+        y: spring,
+        opacity: reduced ? { duration: 0 } : { duration: 0.16 * scale, ease: [0.22, 1, 0.36, 1] as const },
+      }}
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onFocus={() => setPaused(true)}
+      onBlur={() => setPaused(false)}
+    >
+      <Mark size={15} strokeWidth={2.3} aria-hidden="true" />
+      <span>{text}</span>
+      {action && (
+        <button className="xm-toast-action" onClick={() => action.onSelect(dismissSelf)} type="button">
+          {action.label}
+        </button>
+      )}
+      {sticky && (
+        <button className="xm-toast-close" aria-label={t('close')} onClick={dismissSelf} type="button">
+          <X size={14} aria-hidden="true" />
+        </button>
+      )}
+    </m.div>
+  );
 }
 // v4: the mark mirrors the tone (done, heads-up, needs attention) so a toast in
 // the corner of the eye says which kind it is before it is read.

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FocusEvent, type MouseEvent, type ReactNode } from 'react'
 import { ArrowRight, ArrowUpRight, Bell, CircleHelp, CreditCard, Download, Gauge, Images, LogOut, Moon, PanelLeft, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Sun, Zap, type LucideIcon } from 'lucide-react'
-import { Button, Coachmark, Dialog, Input, Logo, Tooltip, focusable } from '../../ui'
+import { AnimatedMoney, Button, Coachmark, Dialog, Input, Logo, Tooltip, focusable, m, resolveMotionSpring } from '../../ui'
 import { shellNavigation, shellTour, type ShellNavigationEntry } from '../../registry/shell'
 import { pageRegistry, type PageId } from '../../registry/pages'
 import { accountTabs, type SettingsItem, type UpdateSidebarEntry } from '../../registry/business'
@@ -13,6 +13,7 @@ import type { EnvironmentStatus } from '../app/environment-status'
 import { balanceRunwayMeter, balanceRunwayText, type BalanceRunway } from '../app/balance-runway'
 import { readLocalPreference, writeLocalPreference } from '../app/preferences'
 import { rowFocusEvent } from '../app/row-focus'
+import { isBackShortcut } from '../app/useAppNavigation'
 import type { SystemSnapshot } from '../../../../electron/ipc-contract'
 import type { PackageSite } from '../../../../electron/package-site'
 import { networkLocationLabel, networkStatusLabel } from './network'
@@ -32,6 +33,8 @@ interface AccountView extends BalanceStatusView {
   /** 正在恢复上次的登录（pending）或连不上、等着自动重试（retrying）：头像换成空白，金额位放占位条。 */
   restoring?: 'pending' | 'retrying'
   balance?: string
+  /** 账户余额数值（美元），供左下账号卡做单字符滚轮动画；缺省时自动尝试解析 balance 字符串。 */
+  balanceAmount?: number | null
   /** 「订阅：剩余 $X · M 月 D 日到期」，只进状态栏余额的悬停说明；没有能用的订阅时缺省。 */
   subscription?: string
   /** 账号卡名字下面的套餐小标签：订阅名，没有订阅写「按量付费」；缺省 = 不挂。 */
@@ -43,6 +46,8 @@ interface AccountView extends BalanceStatusView {
 interface Adapter {
   /** section 是那一页里要落的分页、分组或教程主题；缺省 = 只跳页。 */
   navigate?(page: PageId, section?: string): void
+  /** 返回上一页（Windows/Linux Alt+←，macOS ⌘[）；缺省 = 不启用快捷键返回。 */
+  goBack?(): void
   /** 顶部搜索什么都没搜到时，把输入的字带去教程页接着搜。 */
   searchTutorial?(query: string): void
   /** 当前账号能看到的个人中心分页；缺省 = 全部。 */
@@ -89,6 +94,8 @@ interface ShellProps {
   /** 环境好不好：绿点「环境正常」、橙点「N 项需要处理」、灰点「环境待检测」；断网时状态栏写「没网」。 */
   environment?: EnvironmentStatus
   balance?: string
+  /** 账户余额数值（美元），供左下账号卡做单字符滚轮动画；缺省时自动尝试解析 balance 字符串。 */
+  balanceAmount?: number | null
   version?: string
   /** 星芒有新版本：available = 还没装（「有新版本」），ready = 下好了（「新版已下好，点这里安装」）；侧栏「设置」跟着挂小点。 */
   update?: 'available' | 'ready'
@@ -146,6 +153,15 @@ export function commandShortcutHint(item: CommandResult, platform: 'win' | 'mac'
   }
   if (item.key === 'page:settings') return `${mod},`
   return undefined
+}
+
+function parseDollarBalance(text?: string): number | null {
+  if (!text) return null
+  const match = text.trim().match(/^(-)?\s*\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)$/)
+  if (!match) return null
+  const value = Number.parseFloat(match[2].replaceAll(',', ''))
+  if (!Number.isFinite(value)) return null
+  return match[1] ? -value : value
 }
 
 function useNarrowWindow() {
@@ -322,12 +338,17 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
   }
   const balanceStatus = balanceStatusText({ ...account, offline })
   const balanceTitle = `${account.balance ?? '余额获取失败'}；${balanceStatus}`
+  const numericBalance = typeof account.balanceAmount === 'number' && Number.isFinite(account.balanceAmount)
+    ? account.balanceAmount
+    : parseDollarBalance(account.balance)
   // 还在恢复登录、头一回读余额：放灰色占位条；读过了没读到写「—」，不写「暂未读到」那么长一串。
-  const balanceAmount = account.restoring || (account.signedIn && !account.balance && account.balanceLoading)
+  const balanceAmount = account.restoring || (account.signedIn && !account.balance && numericBalance === null && account.balanceLoading)
     ? <span className="v2-account-balance-placeholder" aria-hidden="true" data-testid="sidebar-balance-placeholder" />
-    : account.balance
-      ? <strong>{account.balance}</strong>
-      : <strong title={account.signedIn ? '余额获取失败，请点击刷新重试' : undefined} data-testid="sidebar-balance-unread">—</strong>
+    : numericBalance !== null
+      ? <strong><AnimatedMoney value={numericBalance} prefix="$" decimals={2} /></strong>
+      : account.balance
+        ? <strong>{account.balance}</strong>
+        : <strong title={account.signedIn ? '余额获取失败，请点击刷新重试' : undefined} data-testid="sidebar-balance-unread">—</strong>
   const accountName = account.displayName ?? '未登录'
   const accountNote = account.email ?? (account.signedIn ? undefined : '登录后自动配密钥')
   const runway = account.signedIn ? account.runway ?? null : null
@@ -338,10 +359,20 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
   const accountLabel = account.signedIn
     ? `个人中心：${accountName}${account.sourceTag ? `（${account.sourceTag}）` : ''}${account.balance ? `，余额 ${account.balance}` : ''}`
     : '登录'
-  const rechargeActive = activePage === 'account' && accountTab === 'recharge'
+  // 个人中心 6 个平级子 Tab（含充值订阅）切换时，左侧主导航高亮稳定停留在底部账号卡，不在「充值」快捷项与账号卡之间反复横跳。
+  const accountActive = activePage === 'account'
+  const goBackRef = useRef(adapter.goBack)
+  goBackRef.current = adapter.goBack
   useEffect(() => {
     function keydown(event: KeyboardEvent) {
-      if (event.isComposing || event.altKey || document.querySelector('dialog[open]')) return
+      if (event.isComposing || event.defaultPrevented || document.querySelector('dialog[open]')) return
+      if (goBackRef.current && isBackShortcut(event, platform === 'mac')) {
+        if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"]')) return
+        event.preventDefault()
+        goBackRef.current()
+        return
+      }
+      if (event.altKey) return
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault(); openCommand()
       }
@@ -353,7 +384,7 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     }
     document.addEventListener('keydown', keydown)
     return () => document.removeEventListener('keydown', keydown)
-  }, [])
+  }, [platform])
   // 切页之后焦点原来还停在侧栏按钮上：键盘用户要 Tab 穿过整条侧栏才到正文，读屏用户
   // 根本不知道页面换了。换页时把焦点交给正文区，并在播报区念一句页面名。首次渲染不动，
   // 开着弹窗不抢；新页面自己已经把焦点放进正文（比如聊天的输入框）也不抢。
@@ -465,12 +496,14 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     // 星芒有新版本时「设置」后面挂个小点（v4 原型），和设置里「版本更新」那一项的点是同一件事。
     const updateDot = id === 'settings' && Boolean(update)
     const label = badge ? `${definition.label}，${badge} 个工具可更新` : issues ? `${definition.label}，${issues} 项需要处理` : updateDot ? `${definition.label}，有新版本` : definition.label
-    const button = <button type="button" className={`v2-nav-item${activePage === id ? ' is-active' : ''}`} key={id}
-      aria-label={label} aria-current={activePage === id ? 'page' : undefined} data-testid={`nav-${id}`} data-navigation-id={id} onClick={() => adapter.navigate?.(id)}>
+    const active = activePage === id
+    const button = <button type="button" className={`v2-nav-item${active ? ' is-active' : ''}`} key={id}
+      aria-label={label} aria-current={active ? 'page' : undefined} data-testid={`nav-${id}`} data-navigation-id={id} onClick={() => adapter.navigate?.(id)}>
       <Icon size={16} strokeWidth={1.9} aria-hidden="true" /><span>{definition.label}</span>{definition.external && <ArrowUpRight className="v2-nav-external" size={13} aria-hidden="true" />}
       {badge > 0 && <small className="v2-nav-badge" data-testid="nav-home-updates">{badge}</small>}
       {issues > 0 && <small className="v2-nav-badge is-warn" data-testid="nav-health-issues">{issues}</small>}
       {updateDot && <i className="v2-nav-dot" title="有新版本" aria-hidden="true" data-testid="nav-settings-update" />}
+      {active && <m.span className="v2-nav-active-pill" layoutId={rail ? 'v2-sidebar-active-rail' : 'v2-sidebar-active'} transition={resolveMotionSpring('sidebar')} style={{ borderRadius: 8 }} aria-hidden="true" />}
     </button>
     return railTip(label, button, id)
   }
@@ -483,12 +516,12 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     </button>
     return railTip(entry.title, button, 'update')
   }
-  // 「充值」不是一页，是个人中心的充值页签；余额按最近用量不够 7 天时后面挂「余额低」，钱包已经是 $0 的挂「余额为零」。
+  // 「充值」是进入个人中心充值页签的固定快捷入口；余额按最近用量不够 7 天时后面挂「余额低」，钱包已经是 $0 的挂「余额为零」。
   function rechargeButton() {
     const tag = emptyBalance ? '余额为零' : '余额低'
     const label = lowBalance ? `充值，${tag}` : '充值'
-    const button = <button type="button" className={`v2-nav-item${rechargeActive ? ' is-active' : ''}`} key="recharge"
-      aria-label={label} aria-current={rechargeActive ? 'page' : undefined} data-testid="nav-recharge" onClick={adapter.topUp}>
+    const button = <button type="button" className="v2-nav-item" key="recharge"
+      aria-label={label} data-testid="nav-recharge" onClick={adapter.topUp}>
       <CreditCard size={16} strokeWidth={1.9} aria-hidden="true" /><span>充值</span>
       {lowBalance && <small className="v2-nav-tag" data-testid="nav-recharge-low">{tag}</small>}
     </button>
@@ -507,7 +540,10 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     <div className={`v2-shell${rail ? ' sidebar-collapsed' : ''}${floating ? ' sidebar-floating' : ''}`} data-narrow={narrow || undefined}>
       <aside ref={sidebarRef} className="v2-sidebar" data-testid="sidebar" onClick={foldAfterPick} onBlur={foldWhenFocusLeaves}>
         <a className="v2-skip-link" href="#v2-main" onClick={skipToContent} data-testid="shell-skip-to-content">跳到正文</a>
-        <div className="v2-brand"><Logo kind="micro" height={24} />{!rail && <Logo kind="wordmark" height={17} />}</div>
+        <div className="v2-brand">
+          <span className="v2-brand-mark"><Logo kind="micro" height={24} />{!rail && <Logo kind="wordmark" height={17} />}</span>
+          <button type="button" className="v2-brand-rail" aria-label={rail ? '展开侧栏' : '收起侧栏'} title={rail ? '展开侧栏' : '收起侧栏'} onClick={toggleSidebar} data-testid="sidebar-collapse"><PanelLeft size={15} aria-hidden="true" /></button>
+        </div>
         <nav className="v2-sidebar-nav" aria-label="主导航">
           <div ref={scrollerRef} className="v2-sidebar-scroll" data-testid="sidebar-scroll" data-fade={fade ?? undefined}>{shellNavigation.map((group, index) => {
             const entries = group.entries.filter(entryVisible)
@@ -526,8 +562,8 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
             {navButton('settings')}
           </div>
         </nav>
-        <section className={`v2-account-entry${lowBalance ? ' is-low' : ''}${activePage === 'account' && !rechargeActive ? ' is-active' : ''}`} data-testid="account-entry">
-          <button type="button" className="v2-account-main" aria-label={accountLabel} title={rail ? accountLabel : undefined} onClick={adapter.openAccount} data-testid="sidebar-account-open">
+        <section className={`v2-account-entry${lowBalance ? ' is-low' : ''}${accountActive ? ' is-active' : ''}`} data-testid="account-entry">
+          <button type="button" className="v2-account-main" aria-label={accountLabel} aria-current={accountActive ? 'page' : undefined} title={rail ? accountLabel : undefined} onClick={adapter.openAccount} data-testid="sidebar-account-open">
             <span className="v2-account-top">
               {account.restoring
                 ? <span className="v2-account-placeholder" aria-hidden="true" data-testid="sidebar-account-placeholder">{account.restoring === 'pending' && <RefreshCw size={14} className="xm-spin" />}</span>
@@ -543,7 +579,6 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
             {!rail && runway?.days != null && <span className="v2-account-meter" aria-hidden="true"><i style={{ width: `${balanceRunwayMeter(runway.days)}%` }} /></span>}
             {!rail && runwayLine && <span className="v2-account-days" data-testid="sidebar-account-days">{runwayLine}</span>}
           </button>
-          <button type="button" className="v2-account-rail" aria-label={rail ? '展开侧栏' : '收起侧栏'} title={rail ? '展开侧栏' : '收起侧栏'} onClick={toggleSidebar} data-testid="sidebar-collapse"><PanelLeft size={15} aria-hidden="true" /></button>
           {!rail && balanceFailed && <p className="v2-balance-error" role="status" title={balanceStatus}>{balanceFailureLabel(offline)}
             {adapter.refreshBalance && <Button size="xs" variant="ghost" icon={RefreshCw} aria-label="刷新余额" title={`刷新余额；${balanceStatus}`} onClick={adapter.refreshBalance} testId="sidebar-balance-refresh" />}</p>}
           {!rail && <span className="v2-account-mark" aria-hidden="true"><Logo kind="micro" height={76} /></span>}
@@ -591,6 +626,7 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     {command && <Dialog open headless title={commandTitle} onClose={closeCommand} width={640} initialFocus={searchRef} testId="command-palette">
       <div className="v2-command-search"><Search size={17} aria-hidden="true" /><Input ref={searchRef} type="search" aria-label={commandTitle} placeholder={commandPlaceholder} value={query} onChange={(event) => { commandEpoch.invalidate(); setQuery(event.target.value); setSelection(0); setBonusFeedback(null) }} onKeyDown={(event) => {
         if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeCommand(); return }
         if (event.key === 'ArrowDown') { event.preventDefault(); setSelection((current) => resultCount ? (current + 1) % resultCount : 0) }
         else if (event.key === 'ArrowUp') { event.preventDefault(); setSelection((current) => resultCount ? (current + resultCount - 1) % resultCount : 0) }
         else if (event.key === 'Home' && resultCount) { event.preventDefault(); setSelection(0) }

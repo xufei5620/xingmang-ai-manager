@@ -32,7 +32,11 @@ export interface EnvironmentRuntimes {
 export function buildEnvironmentStatus(counts: StartupDiagnosticsCounts | null, runtimes?: EnvironmentRuntimes): EnvironmentStatus {
   const detail = runtimes ? environmentRuntimeSummary(runtimes) : undefined
   const node = runtimes ? `Node.js ${runtimeState(runtimes.node)}` : undefined
-  if (!counts) return { tone: 'neutral', label: '环境待检测', detail, issues: 0, node }
+  if (!counts) {
+    // 核心运行环境（Node.js）已就绪时弱化「待检测」焦虑感，改称轻快的「快速体检」，点进去同样直达检查页。
+    const label = runtimes?.node.installed ? '快速体检' : '环境待检测'
+    return { tone: 'neutral', label, detail, issues: 0, node }
+  }
   const issues = diagnosticsIssueCount(counts)
   return issues > 0
     ? { tone: 'warn', label: `${issues} 项需要处理`, detail, issues, node }

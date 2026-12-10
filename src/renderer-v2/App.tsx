@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { BookOpen, Download, ListChecks, MessageSquare, RotateCcw, Zap } from 'lucide-react'
+import { ArrowLeft, BookOpen, Download, ListChecks, MessageSquare, RotateCcw, X, Zap } from 'lucide-react'
 import { flushSync } from 'react-dom'
 import type { AccountSessionState, AccountSourceSwitchResult, AccountSourceTarget, ExternalToolId, LegalDocumentKind, XingmangApi } from '../../electron/ipc-contract'
 import { resolveRelaySite } from '../../electron/relay-sites'
@@ -39,7 +39,7 @@ import { homeToolOrder, tools } from './registry/tools'
 import { activeProviderIds } from '../../electron/catalog'
 import { clientConnections } from './registry/clients'
 import type { PageId } from './registry/pages'
-import { Button, Confirm, Dialog, Notice, Switch, ToastProvider, useToast, useReducedMotion } from './ui'
+import { Button, Confirm, Dialog, MotionRoot, Notice, Switch, ToastProvider, useToast, useReducedMotion } from './ui'
 import { bridge as getBridge } from './bridge'
 import { useLatestRequest } from './latest-request'
 import { SavedAccounts } from './SavedAccounts'
@@ -288,7 +288,8 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   }, [rescanBefore, toast, toolbox.error, toolbox.externalClients, toolbox.externalError, toolbox.externalLoading, toolbox.loading, toolbox.snapshot])
   const {
     page, setPage, chatScope, setChatScope, chatParametersPending, setChatParametersPending, createVideoPending, setCreateVideoPending, createLibraryPending, setCreateLibraryPending, visitedPages, settingsGroup, setSettingsGroup,
-    accountTab, shownAccountTab, setShownAccountTab, tutorialTopic, settingsRequest, healthRequest, feedbackRequest, navigate, searchTutorial, startCheck,
+    accountTab, shownAccountTab, setShownAccountTab, tutorialTopic, settingsRequest, healthRequest, feedbackRequest,
+    navigate, navigateFromTutorial, goBack, accountBackLabel, goBackFromAccount, tutorialReturn, dismissTutorialReturn, returnToTutorial, resetNavigationHistory, searchTutorial, startCheck,
   } = useAppNavigation({ app, perform, toast, accelerationAvailable, restoring, restoreRetrying, authenticated: session.authenticated, scope, setAuth, setGuide })
   // 设置页的「重看界面导览」：回到首页立刻重播一遍，同时把「还没看完」记进本机，
   // 这样中途关掉软件下次还能接着看。
@@ -302,7 +303,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     cancelPendingLaunchDialogs, prepareToolLaunch, launch, requestLaunch, requestLaunchWhenFree, requestLaunchInLastWorkspace,
   } = useToolLaunch({ native, app, toolsApi, toolbox, toast, perform, settings, setSettings, platform, os, scope, mounted, accountEpoch, accountBootstrapRef, switchToolAccount, openToolConfig, setSwitchRestartOffer })
   const closeAccountDialogs = useCallback(() => { setConfigTool(null); setExternalClient(null) }, [])
-  const leaveWorkspace = useCallback(() => { setGuide(false); setPage('home'); setWorkspaceEntered(false) }, [setPage])
+  const leaveWorkspace = useCallback(() => { setGuide(false); resetNavigationHistory(); setPage('home'); setWorkspaceEntered(false) }, [resetNavigationHistory, setPage])
   const finishGuide = (id: GuideRoute, landing: GuideLanding, options?: { launched?: boolean }) => {
     if (!writeLocalPreference(`xingmang-v2-guide:${scope}`, id)) toast.show('工具已就绪，但引导偏好保存失败。', 'warn')
     setWorkspaceEntered(true)
@@ -480,7 +481,11 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   if (boot !== 'ready') return <Splash platform={os} phase="正在准备星芒 AI" error={bootError || undefined} progress={update?.progress?.percent} onRetry={retryBoot} />
   // 外壳的公告条、更新气泡和正文在根组件这一次渲染里画好：余额刷新时外壳跟着重画，拿到的还是这几个，
   // 正文里的页面不跟着重画（R8）。
-  const banner = <>{page !== 'home' && <RestartReminder restart={toolsApi.restartWindows} />}{session.authenticated && <AccountBalanceSelect key={scope} select={(state) => state.scope === balanceScope ? state.updatedAt : null}>{(refreshTick) => <AnnouncementCenter scope={scope} read={app.announcement} refreshTick={refreshTick} markRemoteRead={app.markAnnouncementRead} syncLocalReads={app.syncLocalNoticeReads} open={announcementOpen} onClose={() => setAnnouncementOpen(false)} onOpen={() => setAnnouncementOpen(true)} onUnread={setUnread} openExternal={app.openExternal} readImage={app.announcementImage} noticeUrl={relaySite.websiteUrl} notify={notifyAnnouncement}
+  const banner = <>{tutorialReturn && page !== 'tutorial' && <div className="v2-tutorial-return" role="region" aria-label="返回教程提示" data-testid="tutorial-return-bar">
+      <button type="button" className="v2-tutorial-return-back" onClick={returnToTutorial} data-testid="tutorial-return-back"><ArrowLeft size={14} aria-hidden="true" /><span>返回教程</span></button>
+      <span className="v2-tutorial-return-note">完成这一步后，可随时一键回到刚才的教程步骤</span>
+      <button type="button" className="v2-tutorial-return-close" aria-label="收起返回教程提示" onClick={dismissTutorialReturn} data-testid="tutorial-return-close"><X size={14} aria-hidden="true" /></button>
+    </div>}{page !== 'home' && <RestartReminder restart={toolsApi.restartWindows} />}{session.authenticated && <AccountBalanceSelect key={scope} select={(state) => state.scope === balanceScope ? state.updatedAt : null}>{(refreshTick) => <AnnouncementCenter scope={scope} read={app.announcement} refreshTick={refreshTick} markRemoteRead={app.markAnnouncementRead} syncLocalReads={app.syncLocalNoticeReads} open={announcementOpen} onClose={() => setAnnouncementOpen(false)} onOpen={() => setAnnouncementOpen(true)} onUnread={setUnread} openExternal={app.openExternal} readImage={app.announcementImage} noticeUrl={relaySite.websiteUrl} notify={notifyAnnouncement}
     promoVisible={page === 'home'} noticeSlot={page === 'home' ? homeNoticeSlot : null} noticeRoom={homeNoticeRoom} onTopUp={accountSupports(session, 'supportsBilling') ? (amount) => navigate('account', 'recharge', amount) : undefined}
     readTopupOffers={accountSupports(session, 'supportsBilling') ? () => native.getAccountTopupInfo() : undefined} />}</AccountBalanceSelect>}</>
   const notification = update && showUpdate && <Notice tone={update.error ? updateFailureTone(update) : updateDiskText ? 'warn' : 'accent'} title={update.error ? updateFailureLabel(update.failedStep).title : updateBubbleTitle(update)}
@@ -528,7 +533,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       : null}
     {(Object.keys(visitedPages) as PageId[]).filter((id) => visitedPages[id] === scope || id === page).map((id) => <div key={id === 'settings' ? `settings:${settingsRequest}` : id === 'health' ? `health:${healthRequest}` : id} hidden={page !== id} inert={page !== id}>
       <Suspense fallback={pageLoading}>
-        <BusinessPage api={native} page={id} active={page === id} onLogout={logoutVoluntarily} logoutNote={logoutJobsNote(toolbox.jobs, jobToolName)} accountTab={accountTab.value} accountTabRequest={accountTab.sequence} onAccountTabChange={setShownAccountTab} accountRechargeAmount={accountTab.rechargeAmount} accountSession={session} accountKeyTools={accountKeyTools} tutorialTopic={tutorialTopic ?? undefined} packageSite={platform?.packageSite} paymentReturn={paymentReturn} navigate={navigate} openLogin={(target) => { setAuthTarget(target ?? null); setAuth('login') }} openHelp={() => setHelp(true)} openLegal={setLegal}
+        <BusinessPage api={native} page={id} active={page === id} onLogout={logoutVoluntarily} logoutNote={logoutJobsNote(toolbox.jobs, jobToolName)} onAccountBack={goBackFromAccount} accountBackLabel={accountBackLabel} navigateFromTutorial={navigateFromTutorial} accountTab={accountTab.value} accountTabRequest={accountTab.sequence} onAccountTabChange={setShownAccountTab} accountRechargeAmount={accountTab.rechargeAmount} accountSession={session} accountKeyTools={accountKeyTools} tutorialTopic={tutorialTopic ?? undefined} packageSite={platform?.packageSite} paymentReturn={paymentReturn} navigate={navigate} openLogin={(target) => { setAuthTarget(target ?? null); setAuth('login') }} openHelp={() => setHelp(true)} openLegal={setLegal}
           switchAccount={() => setSwitcher(true)} appSettings={settings ?? undefined}
           updateAvailable={Boolean(update && !update.error && (update.phase === 'available' || update.phase === 'downloading' || update.phase === 'downloaded'))}
           accelerating={acceleration.snapshot.state?.phase === 'active'}
@@ -568,7 +573,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     {!session.authenticated && !restoring && !workspaceEntered ? <Welcome platform={os} onLogin={() => setAuth('login')} onRegister={packageAccounts.registration ? () => setAuth('register') : undefined} onSteps={() => setGuide(true)} onHelp={() => setHelp(true)} onLegal={setLegal}
         theme={settings?.theme} onThemeToggle={toggleTheme}
         reducedMotion={settings?.reducedMotion} supportQrUrl={qr} onReducedMotionChange={(reducedMotion) => void perform('保存外观', async () => setSettings(await app.savePreferences({ version: 2, reducedMotion })))} />
-        : <AccountMoneyView key={scope}>{(money) => <AppFrame activePage={page} account={{ signedIn: session.authenticated, supportsBilling: accountSupports(session, 'supportsBilling'), supportsAnnouncements: session.authenticated, identity: avatarIdentity, displayName: restoreRetrying ? '暂时无法连接，登录状态已保留' : restoring ? '正在恢复登录' : session.account?.username, email: restoreRetrying ? '将自动重试，无需重新登录' : restoring ? '网络较慢时需稍候' : undefined, restoring: restoreRetrying ? 'retrying' : restoring ? 'pending' : undefined, sourceTag: siteId === 'solov-api' ? accountSources[siteId].label : undefined, balance: money.balanceAmount === null ? undefined : dollars(money.balanceAmount), subscription: subscription ? `订阅：${subscriptionSummaryText(subscription, dollars)}` : undefined, balanceLoading: money.balanceState.loading, balanceUpdatedAt: money.balanceState.updatedAt, balanceError: money.balanceState.error,
+        : <AccountMoneyView key={scope}>{(money) => <AppFrame activePage={page} account={{ signedIn: session.authenticated, supportsBilling: accountSupports(session, 'supportsBilling'), supportsAnnouncements: session.authenticated, identity: avatarIdentity, displayName: restoreRetrying ? '暂时无法连接，登录状态已保留' : restoring ? '正在恢复登录' : session.account?.username, email: restoreRetrying ? '将自动重试，无需重新登录' : restoring ? '网络较慢时需稍候' : undefined, restoring: restoreRetrying ? 'retrying' : restoring ? 'pending' : undefined, sourceTag: siteId === 'solov-api' ? accountSources[siteId].label : undefined, balance: money.balanceAmount === null ? undefined : dollars(money.balanceAmount), balanceAmount: money.balanceAmount, subscription: subscription ? `订阅：${subscriptionSummaryText(subscription, dollars)}` : undefined, balanceLoading: money.balanceState.loading, balanceUpdatedAt: money.balanceState.updatedAt, balanceError: money.balanceState.error,
             plan: session.authenticated && !restoring && money.balanceAmount !== null ? subscription ? subscription.name ?? undefined : subscriptionUnknown ? undefined : '按量付费' : undefined, runway: money.runway }} platform={os} packageSite={platform?.packageSite}
           accountTab={page === 'account' ? shownAccountTab : undefined} theme={settings?.theme} announcementOpen={announcementOpen}
           update={update && !update.error ? update.phase === 'downloaded' ? 'ready' : update.phase === 'available' || update.phase === 'downloading' ? 'available' : undefined : undefined}
@@ -583,7 +588,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
           networkRefreshing={networkLocation.snapshot.busy}
           banner={banner}
           notification={notification}
-          adapter={{ navigate, searchTutorial, accountTabVisible: (tab) => !session.authenticated || visibleAccountTab(tab, session), pageVisible: (id) => id === 'video' ? videoAvailable : id !== 'acceleration' || accelerationAvailable,
+          adapter={{ navigate, goBack, searchTutorial, accountTabVisible: (tab) => !session.authenticated || visibleAccountTab(tab, session), pageVisible: (id) => id === 'video' ? videoAvailable : id !== 'acceleration' || accelerationAvailable,
             settingsItemVisible: (item: SettingsItem) => settingsItemAvailable(item, { mac: os === 'mac', autoUpdate: Boolean(update?.autoUpdateSupported), acceleration: accelerationAvailable, historyPackage: platform?.packageSite === 'api' }), refreshNetwork: () => { void networkLocation.refresh() }, openAccount: () => navigate('account'), switchAccount: () => setSwitcher(true), topUp: () => navigate('account', accountSupports(session, 'supportsBilling') ? 'recharge' : 'overview'), refreshBalance: () => { void balanceStore.refresh('manual') },
             ...(accelerationAvailable ? { redeemAccelerationCode: async (code: string) => {
               if (!session.authenticated) throw new Error('请先登录星芒账号，再领取加速时长。')
@@ -766,5 +771,5 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
 export default function RendererV2App({ api, accelerationPreview = false }: { api?: XingmangApi; accelerationPreview?: boolean }) {
   const native = api ?? getBridge()
   if (!native) return <Splash phase="请从桌面应用打开工具箱" error="浏览器页面未连接本机服务。" />
-  return <FailureBoundary native={native}><ToastProvider><RuntimeApp native={native} accelerationPreview={accelerationPreview} /></ToastProvider></FailureBoundary>
+  return <FailureBoundary native={native}><MotionRoot><ToastProvider><RuntimeApp native={native} accelerationPreview={accelerationPreview} /></ToastProvider></MotionRoot></FailureBoundary>
 }

@@ -43,7 +43,7 @@ describe('RelayRouteSettings', () => {
 
   it('disables the route and restart controls while a save is pending', () => {
     const html = routes({ relayEndpointIds: { solov: 'direct' } }, true)
-    expect(html).toMatch(/aria-label="星芒账号线路"[^>]*><button[^>]*disabled=""/)
+    expect(html).toMatch(/aria-label="星芒账号线路"[^>]*>(?:<span[^>]*class="xm-choice-indicator"[^>]*><\/span>)?<button[^>]*disabled=""/)
     expect(html).toMatch(/<button[^>]*data-testid="settings-relay-relaunch-now"[^>]*disabled=""/)
   })
 

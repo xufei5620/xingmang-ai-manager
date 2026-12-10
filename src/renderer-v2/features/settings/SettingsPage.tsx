@@ -217,6 +217,15 @@ export function OnboardingTourRow({ replayTour }: { replayTour: () => void }) {
   )
 }
 
+/** 顶栏切深浅色后，降级分支（无平台桥或未读到平台状态时）把设置页缓存的 settings.theme 同步到最新值。 */
+export function syncSettingsTheme<S extends { theme?: string }, T extends { settings: S }>(
+  previous: T | null,
+  theme: S['theme'] | undefined,
+): T | null {
+  if (!previous || theme === undefined || previous.settings.theme === theme) return previous
+  return { ...previous, settings: { ...previous.settings, theme } }
+}
+
 export function SettingsPage({
   api,
   navigate,
@@ -268,6 +277,13 @@ export function SettingsPage({
       return { ...previous, settings: { ...previous.settings, checkUpdatesOnStartup, autoUpdate } }
     })
   }, [checkUpdatesOnStartup, autoUpdate, setResourceData])
+  // 顶栏切深浅色会更新全局设置；降级分支（无平台桥或平台状态未就绪）读的是 settings.theme，
+  // 这一页开着时也要跟着同步，避免设置页主题卡片还高亮旧主题。
+  const appTheme = appSettings?.theme
+  useEffect(() => {
+    if (appTheme === undefined) return
+    setResourceData((previous) => syncSettingsTheme(previous, appTheme))
+  }, [appTheme, setResourceData])
   // 「要输入管理员密码才能装」这句现在只在「自动下载更新」那一行说（原来更新页顶上那段跟着推送变），
   // 这一页开着时也跟着主进程推来的更新状态走，别停在打开时读到的那一份。
   useEffect(() => api.onUpdateState((update) => {
@@ -1429,6 +1445,7 @@ export function SettingsPage({
   // 小标题右边的那句、卡片上面的那条：桌面通知关着时提醒项都不会响；线路存好了要重开才用上。
   const sectionNotes: Partial<Record<SettingsSectionId, ReactNode>> = {
     reminders: settings?.desktopNotifications === false ? '桌面通知已关闭，以下提醒均不会显示' : undefined,
+    routes: '仅控制连接星芒服务的入口线路',
   }
   const sectionLeads: Partial<Record<SettingsSectionId, ReactNode>> = settings
     ? {

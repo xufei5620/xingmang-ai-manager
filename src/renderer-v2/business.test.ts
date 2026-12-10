@@ -441,12 +441,12 @@ describe('v2 business boundaries', () => {
     // #1095：Windows 上 .NET 的文件拒绝访问不是登录过期。
     expect(
       errorMessage(new Error("System.UnauthorizedAccessException: Access to the path 'C:\\Users\\someone\\.codex\\config.toml' is denied.")),
-    ).toBe('操作失败，请重试；如仍失败，请在「反馈与客服」页将报告发送给客服。')
+    ).toBe('操作失败，请重试；如仍失败，请联系客服协助排查。')
     expect(errorMessage(new Error('ETIMEDOUT timeout'))).toContain('请检查网络后重试')
     expect(errorMessage(new Error('unexpected upstream failure xyz-123'))).toBe(
-      '操作失败，请重试；如仍失败，请在「反馈与客服」页将报告发送给客服。',
+      '操作失败，请重试；如仍失败，请联系客服协助排查。',
     )
-    expect(errorMessage('plain string')).toBe('操作失败，请重试；如仍失败，请在「反馈与客服」页将报告发送给客服。')
+    expect(errorMessage('plain string')).toBe('操作失败，请重试；如仍失败，请联系客服协助排查。')
   })
   it('keeps async activities visible until completion and rejects invalid query ranges', () => {
     const before = pendingBusinessOperations().length

@@ -28,8 +28,22 @@ function outsideDialogBounds(element: HTMLElement, clientX: number, clientY: num
   const bounds = element.getBoundingClientRect();
   return clientX < bounds.left || clientX > bounds.right || clientY < bounds.top || clientY > bounds.bottom;
 }
+function modalExitMs(baseMs = 130) {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return 0;
+  const root = document.documentElement;
+  if (root.dataset.reducedMotion === 'true' || root.dataset.systemReducedMotion === 'true' || root.dataset.reduceMotion === '1') return 0;
+  const style = getComputedStyle(root);
+  const scale = Number.parseFloat(style.getPropertyValue('--motion-scale')) || 1;
+  const rawExit = Number.parseFloat(style.getPropertyValue('--motion-exit-base'));
+  const exitBase = Number.isFinite(rawExit) && rawExit > 0 ? rawExit : baseMs;
+  return Math.max(0, Math.round(exitBase * scale) + 16);
+}
 function Modal({ open, title, subtitle, onClose, notice, footer, dirty, initialFocus, children, testId, busy, headless, closeTestId, kind, width = 480 }: ModalProps & { kind: 'dialog' | 'drawer'; width?: 480 | 640 }) {
   const ref = useRef<HTMLElement | null>(null); const returnFocus = useRef<HTMLElement | null>(null); const content = useRef<HTMLDivElement>(null); const bodyRef = useRef<HTMLDivElement>(null); const backdropDown = useRef(false);
+  const [mounted, setMounted] = useState(open);
+  if (open && !mounted) setMounted(true);
+  const exiting = mounted && !open;
+  const frozenInner = useRef<ReactNode>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false); const [nudge, setNudge] = useState(0); const [scrollEdge, setScrollEdge] = useState<{ top: boolean; bottom: boolean }>({ top: false, bottom: false }); const titleId = useId(); const subtitleId = useId(); const t = useUiText();
   const current = useRef({ onClose, dirty, busy, confirmDiscard }); current.current = { onClose, dirty, busy, confirmDiscard };
   const modal = kind === 'dialog'; const setNode = useCallback((node: HTMLElement | null) => { ref.current = node; }, []);
@@ -78,7 +92,7 @@ function Modal({ open, title, subtitle, onClose, notice, footer, dirty, initialF
       observer.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['hidden', 'inert'] });
     } else {
       returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      element.setAttribute('popover', 'manual'); element.showPopover(); focusFirst(); shown = true;
+      element.setAttribute('popover', 'manual'); if (!element.matches(':popover-open')) element.showPopover(); focusFirst(); shown = true;
     }
     // Picking another row while the drawer is open: closing it returns focus to that row, not the first one.
     const track = (event: FocusEvent) => { if (event.target instanceof HTMLElement && !element.contains(event.target)) returnFocus.current = event.target; };
@@ -128,6 +142,17 @@ function Modal({ open, title, subtitle, onClose, notice, footer, dirty, initialF
     document.addEventListener('keydown', escape);
     return () => document.removeEventListener('keydown', escape);
   }, [open, modal, requestClose, cancelDiscard]);
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (element) element.inert = exiting;
+  }, [exiting, mounted]);
+  useEffect(() => {
+    if (open || !mounted) return;
+    const duration = modalExitMs(130);
+    if (duration <= 0) { setMounted(false); return; }
+    const timer = window.setTimeout(() => setMounted(false), duration);
+    return () => window.clearTimeout(timer);
+  }, [open, mounted]);
   useEffect(() => { if (!open) { setConfirmDiscard(false); setNudge(0); pendingAfter.current = null; backdropDown.current = false; } }, [open]);
   useLayoutEffect(() => {
     if (confirmDiscard) ref.current?.querySelector<HTMLButtonElement>('[data-keep-editing]')?.focus();
@@ -141,12 +166,42 @@ function Modal({ open, title, subtitle, onClose, notice, footer, dirty, initialF
       const bottom = body.scrollHeight - body.clientHeight - body.scrollTop > 2;
       setScrollEdge(prev => prev.top === top && prev.bottom === bottom ? prev : { top, bottom });
     };
+    const observer = new ResizeObserver(syncEdge);
+    const observeChildren = () => {
+      observer.disconnect();
+      observer.observe(body);
+      for (const child of body.children) observer.observe(child);
+    };
+    observeChildren();
     syncEdge();
-    const observer = new ResizeObserver(syncEdge); observer.observe(body);
+    const mutation = new MutationObserver(() => { observeChildren(); syncEdge(); });
+    mutation.observe(body, { childList: true, subtree: true, attributes: true, attributeFilter: ['open', 'hidden'] });
+    const handleToggle = (event: Event) => {
+      syncEdge();
+      const target = event.target;
+      if (target instanceof HTMLDetailsElement && target.open) {
+        requestAnimationFrame(() => {
+          syncEdge();
+          const bodyRect = body.getBoundingClientRect();
+          const detailRect = target.getBoundingClientRect();
+          if (detailRect.bottom > bodyRect.bottom) {
+            body.scrollTop += Math.min(detailRect.bottom - bodyRect.bottom + 12, detailRect.top - bodyRect.top);
+          }
+        });
+      }
+    };
     body.addEventListener('scroll', syncEdge, { passive: true });
-    return () => { observer.disconnect(); body.removeEventListener('scroll', syncEdge); };
+    body.addEventListener('toggle', handleToggle, true);
+    window.addEventListener('resize', syncEdge, { passive: true });
+    return () => {
+      observer.disconnect();
+      mutation.disconnect();
+      body.removeEventListener('scroll', syncEdge);
+      body.removeEventListener('toggle', handleToggle, true);
+      window.removeEventListener('resize', syncEdge);
+    };
   }, [open, children]);
-  if (!open) return null;
+  if (!mounted) { frozenInner.current = null; return null; }
   const discard = () => { const after = pendingAfter.current; pendingAfter.current = null; setConfirmDiscard(false); onClose(); after?.(); };
   const className = 'xm-modal xm-' + kind + ' xm-dialog-' + width + (headless ? ' xm-dialog-headless' : '');
   const inner = <>
@@ -155,9 +210,11 @@ function Modal({ open, title, subtitle, onClose, notice, footer, dirty, initialF
     <div ref={content} className="xm-modal-content"><div ref={bodyRef} className="xm-dialog-body" data-scroll-top={scrollEdge.top ? 'true' : undefined} data-scroll-bottom={scrollEdge.bottom ? 'true' : undefined}>{children}</div>{notice && <div className="xm-dialog-notice">{notice}</div>}{footer && <footer hidden={confirmDiscard}>{footer}</footer>}</div>
     {confirmDiscard && <div key={nudge} className={'xm-leave-bar' + (nudge ? ' is-nudged' : '')} role="alert"><TriangleAlert size={15} aria-hidden="true" /><span>{t('discardTitle')}</span><Button size="sm" variant="secondary" data-keep-editing="true" onClick={cancelDiscard}>{t('keepEditing')}</Button><Button size="sm" variant="danger" onClick={discard}>{t('discard')}</Button></div>}
   </>;
-  const provided = <DialogCloseContext.Provider value={requestClose}>{inner}</DialogCloseContext.Provider>;
-  if (!modal) return <div ref={setNode} role="dialog" className={className} data-testid={testId} tabIndex={-1} aria-labelledby={titleId} aria-describedby={subtitle ? subtitleId : undefined}>{provided}</div>;
-  return <dialog ref={setNode} className={className} data-testid={testId} tabIndex={-1} aria-modal="true" aria-labelledby={titleId} aria-describedby={subtitle ? subtitleId : undefined} onCancel={event => { event.preventDefault(); if (confirmDiscard) cancelDiscard(); else requestClose(); }} onPointerDown={event => {
+  if (open) frozenInner.current = inner;
+  const renderedInner = exiting ? frozenInner.current : inner;
+  const provided = <DialogCloseContext.Provider value={requestClose}>{renderedInner}</DialogCloseContext.Provider>;
+  if (!modal) return <div ref={setNode} role={exiting ? undefined : 'dialog'} className={className} data-testid={exiting ? undefined : testId} data-exiting={exiting ? 'true' : undefined} aria-hidden={exiting ? 'true' : undefined} tabIndex={-1} aria-labelledby={titleId} aria-describedby={subtitle ? subtitleId : undefined}>{provided}</div>;
+  return <dialog ref={setNode} className={className} data-testid={exiting ? undefined : testId} data-exiting={exiting ? 'true' : undefined} aria-hidden={exiting ? 'true' : undefined} tabIndex={-1} aria-modal={exiting ? undefined : 'true'} aria-labelledby={titleId} aria-describedby={subtitle ? subtitleId : undefined} onCancel={event => { event.preventDefault(); if (confirmDiscard) cancelDiscard(); else requestClose(); }} onPointerDown={event => {
     backdropDown.current = event.target === event.currentTarget && !busy && outsideDialogBounds(event.currentTarget, event.clientX, event.clientY);
   }} onClick={event => {
     const startedOutside = backdropDown.current;
@@ -188,5 +245,5 @@ export function Confirm({ open = true, title, body, okLabel, cancelLabel, danger
   const [ack, setAck] = useState(false); const [dismissed, setDismissed] = useState(false); const t = useUiText(); const initial = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (!open) { setAck(false); setDismissed(false); } }, [open]);
   const close = () => { if (loading) return; if (onClose) onClose(); else setDismissed(true); };
-  return <Dialog open={open && !dismissed} title={title} onClose={close} initialFocus={initial} busy={loading} testId={testId} footer={<><Button ref={initial} onClick={close} disabled={loading}>{cancelLabel ?? t('cancel')}</Button><Button variant={danger ? 'danger' : 'primary'} disabled={Boolean(requireAck && !ack)} loading={loading} onClick={onOk}>{okLabel}</Button></>}>{body}{requireAck && <label className="xm-ack"><input type="checkbox" checked={ack} onChange={event => setAck(event.target.checked)} />{ackLabel ?? t('acknowledge')}</label>}</Dialog>;
+  return <Dialog open={open && !dismissed} title={title} onClose={close} initialFocus={initial} busy={loading} testId={testId} footer={<><Button ref={initial} onClick={close} disabled={loading}>{cancelLabel ?? t('cancel')}</Button><Button variant={danger ? 'danger' : 'primary'} disabled={Boolean(requireAck && !ack)} loading={loading} onClick={onOk}>{okLabel}</Button></>}>{body}{requireAck && <label className="xm-ack"><input type="checkbox" className="xm-checkbox" checked={ack} onChange={event => setAck(event.target.checked)} />{ackLabel ?? t('acknowledge')}</label>}</Dialog>;
 }

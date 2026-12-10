@@ -5,6 +5,7 @@ import { antigravityTools, clientConnections } from '../registry/clients';
 import { statuses } from '../registry/status';
 import { BrandIcon, Kbd, type ToolId } from './brand';
 import { Menu, type MenuItem, type MenuNote } from './floating';
+import { m, resolveMotionSpring, useInsideMotionRoot } from './motion';
 import { cx, iconSize, useBalanceTier, useUiText, type BaseProps, type Icon, type Size, type Tone } from './shared';
 
 export type ButtonProps = BaseProps & Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'className' | 'style' | 'color'> & {
@@ -60,21 +61,22 @@ export function SessionRow({ tool, title, path, model, count, when, archived, on
 // title: a hover line for one choice, used to say why it is greyed out (「当前账号用不了生成视频」).
 type Choice = { value: string; label: string; icon?: Icon; disabled?: boolean; title?: string; panelId?: string; leading?: ReactNode; meta?: ReactNode };
 function Choices({ options, value, onChange, testId, kind, variant, label, activation = kind === 'tabs' ? 'manual' : 'automatic' }: BaseProps & { options: Choice[]; value: string; onChange: (value: string) => void; kind: 'segment' | 'tabs'; variant?: 'underline' | 'pill'; label?: string; activation?: 'manual' | 'automatic' }) {
-  const refs = useRef<Array<HTMLButtonElement | null>>([]); const trackRef = useRef<HTMLDivElement>(null); const indicatorRef = useRef<HTMLSpanElement>(null); const baseId = useId();
-  const [gliding, setGliding] = useState(false); const [animated, setAnimated] = useState(false);
+  const refs = useRef<Array<HTMLButtonElement | null>>([]); const trackRef = useRef<HTMLDivElement>(null); const baseId = useId();
+  const insideMotion = useInsideMotionRoot();
+  const [indicator, setIndicator] = useState<{ left: number; width: number } | null>(null);
+  const [animated, setAnimated] = useState(false);
   const selected = options.findIndex(item => item.value === value && !item.disabled);
   const entry = selected >= 0 ? selected : options.findIndex(item => !item.disabled);
   const activeIndex = options.findIndex(item => item.value === value);
   useLayoutEffect(() => {
-    const track = trackRef.current; const indicator = indicatorRef.current;
+    const track = trackRef.current;
     const active = activeIndex >= 0 ? refs.current[activeIndex] : null;
-    if (!track || !indicator || !active) { setGliding(false); return; }
+    if (!track || !active) { setIndicator(null); return; }
     let frame = 0;
     const sync = () => {
       if (!active.offsetWidth) return;
-      indicator.style.setProperty('--indicator-x', active.offsetLeft + 'px');
-      indicator.style.setProperty('--indicator-w', active.offsetWidth + 'px');
-      setGliding(true);
+      const nextLeft = active.offsetLeft; const nextWidth = active.offsetWidth;
+      setIndicator(current => current && current.left === nextLeft && current.width === nextWidth ? current : { left: nextLeft, width: nextWidth });
       if (!animated) frame = window.requestAnimationFrame(() => setAnimated(true));
     };
     sync();
@@ -83,7 +85,12 @@ function Choices({ options, value, onChange, testId, kind, variant, label, activ
     observer.observe(track); observer.observe(active);
     return () => { if (frame) window.cancelAnimationFrame(frame); observer.disconnect(); };
   }, [activeIndex, options.length, variant, animated]);
-  return <div ref={trackRef} className={cx('xm-' + kind, kind === 'tabs' && variant === 'pill' && 'xm-tabs-pill')} data-gliding={gliding ? 'true' : undefined} data-glide-animated={animated ? 'true' : undefined} role={kind === 'tabs' ? 'tablist' : 'group'} aria-label={label} data-testid={testId}><span ref={indicatorRef} className="xm-choice-indicator" aria-hidden="true" />{options.map(({ value: itemValue, label: itemLabel, icon: Icon, disabled, title, panelId, leading, meta }, index) => <button id={baseId + '-' + index} className={itemValue === value ? 'is-active' : ''} ref={node => { refs.current[index] = node; }} disabled={disabled} title={title} key={itemValue} tabIndex={index === entry ? 0 : -1} aria-selected={kind === 'tabs' ? itemValue === value : undefined} aria-pressed={kind === 'segment' ? itemValue === value : undefined} aria-controls={panelId} onClick={() => onChange(itemValue)} onKeyDown={event => {
+  const gliding = indicator !== null;
+  const spring = animated ? resolveMotionSpring('glide') : { duration: 0 };
+  const indicatorNode = insideMotion
+    ? <m.span className="xm-choice-indicator" aria-hidden="true" initial={false} animate={indicator ? { x: indicator.left, width: indicator.width } : undefined} transition={spring} />
+    : <span className="xm-choice-indicator" aria-hidden="true" style={indicator ? { transform: `translate3d(${indicator.left}px, 0, 0)`, width: indicator.width } : undefined} />;
+  return <div ref={trackRef} className={cx('xm-' + kind, kind === 'tabs' && variant === 'pill' && 'xm-tabs-pill')} data-gliding={gliding ? 'true' : undefined} data-glide-animated={animated && !insideMotion ? 'true' : undefined} role={kind === 'tabs' ? 'tablist' : 'group'} aria-label={label} data-testid={testId}>{indicatorNode}{options.map(({ value: itemValue, label: itemLabel, icon: Icon, disabled, title, panelId, leading, meta }, index) => <button id={baseId + '-' + index} className={itemValue === value ? 'is-active' : ''} ref={node => { refs.current[index] = node; }} disabled={disabled} title={title} key={itemValue} tabIndex={index === entry ? 0 : -1} aria-selected={kind === 'tabs' ? itemValue === value : undefined} aria-pressed={kind === 'segment' ? itemValue === value : undefined} aria-controls={panelId} onClick={() => onChange(itemValue)} onKeyDown={event => {
     if (event.nativeEvent.isComposing || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault(); const enabled = options.map((item, i) => item.disabled ? -1 : i).filter(i => i >= 0); const current = enabled.indexOf(index);
     const next = event.key === 'Home' ? enabled[0] : event.key === 'End' ? enabled[enabled.length - 1] : enabled[(current + (event.key === 'ArrowRight' ? 1 : -1) + enabled.length) % enabled.length];

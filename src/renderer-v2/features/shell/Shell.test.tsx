@@ -87,12 +87,14 @@ describe('renderer-v2 sidebar account card', () => {
 
   it('labels the amount 余额 and offers the refresh button only after a read failed', () => {
     const markup = renderAccount({ signedIn: true, displayName: '星芒用户', balance: '$12.40' }, { refreshBalance: () => undefined })
-    expect(markup).toContain('<span>余额</span><strong>$12.40</strong>')
+    expect(markup).toContain('<span>余额</span><strong><span class="xm-tabular-nums">$12.40</span></strong>')
     expect(markup).toContain('aria-label="个人中心：星芒用户，余额 $12.40"')
     expect(markup).not.toContain('sidebar-balance-refresh')
     // 充值挪到侧栏那一行，卡片里不再有自己的「充值」「切换账号」键。
     expect(markup).not.toContain('>充值<')
     expect(markup).not.toContain('切换账号')
+    const negative = renderAccount({ signedIn: true, displayName: '星芒用户', balance: '-$0.03', balanceAmount: -0.03 })
+    expect(negative).toContain('<span>余额</span><strong><span class="xm-tabular-nums">-$0.03</span></strong>')
     const failed = renderAccount({ signedIn: true, displayName: '星芒用户', balance: '$12.40', balanceError: '网络暂时不可用' }, { refreshBalance: () => undefined })
     expect(failed).toContain('data-testid="sidebar-balance-refresh"')
   })
@@ -191,7 +193,7 @@ describe('renderer-v2 v4 sidebar', () => {
     expect(renderShell({ account: { signedIn: true, displayName: '星芒用户', supportsBilling: false } })).not.toContain('data-testid="nav-recharge"')
   })
 
-  it('tags 充值 with 余额低 when the runway is short, and lights it while the top-up tab is open', () => {
+  it('tags 充值 with 余额低 when the runway is short, and keeps sidebar highlight stable on the account card across account tabs', () => {
     const low = renderShell({ account: { signedIn: true, displayName: '星芒用户', runway: { usableUsd: 3, days: 2, low: true } } })
     expect(low).toContain('aria-label="充值，余额低"')
     expect(low).toContain('data-testid="nav-recharge-low">余额低</small>')
@@ -201,9 +203,12 @@ describe('renderer-v2 v4 sidebar', () => {
     expect(empty).toContain('data-testid="nav-recharge-low">余额为零</small>')
     expect(empty).toContain('余额已用尽，请充值后使用')
     const recharge = renderShell({ activePage: 'account', accountTab: 'recharge' })
-    expect(recharge).toMatch(/class="v2-nav-item is-active"[^>]*data-testid="nav-recharge"/)
-    expect(recharge).not.toContain('v2-account-entry is-active')
+    expect(recharge).toContain('v2-account-entry is-active')
+    expect(recharge).not.toMatch(/class="v2-nav-item is-active"[^>]*data-testid="nav-recharge"/)
     expect(renderShell({ activePage: 'account', accountTab: 'overview' })).toContain('v2-account-entry is-active')
+    const homeActive = renderShell({ activePage: 'home' })
+    expect(homeActive).toMatch(/data-testid="nav-home"[^>]*>[^]*?<span class="v2-nav-active-pill"/)
+    expect(homeActive).not.toMatch(/data-testid="nav-settings"[^>]*>[^]*?<span class="v2-nav-active-pill"/)
   })
 
   it('counts the environment issues on 检查', () => {

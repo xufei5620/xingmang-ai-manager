@@ -1,15 +1,53 @@
-import { useCallback, useState, type Dispatch, type SetStateAction } from 'react'
+import { useCallback, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import type { AuthMode } from '../auth'
 import { chatParametersSection, createLibrarySection } from '../shell/command-search'
 import type { FeedbackRequest } from '../../pages-maintenance'
 import { accountTabs, resolveAccountLanding, resolveFeedbackLanding, settingsGroups, settingsItems, type SettingsGroupId } from '../../registry/business'
-import { createPageAlias, extensionPageAlias, retiredPageAlias, settingsPageAlias, type PageId } from '../../registry/pages'
+import { createPageAlias, extensionPageAlias, pages, retiredPageAlias, settingsPageAlias, type PageId } from '../../registry/pages'
 import { requestExtensionsView } from './extension-tool-intent'
 import { hasPendingSettingsGroup, requestSettingsGroup } from './settings-group-intent'
 import { requestRowFocus } from './row-focus'
 import type { AppApi, AppToast, Perform } from './runtime-context'
 
 export type AccountTab = typeof accountTabs[number]['value']
+
+const maxNavigationHistory = 20
+
+/** 根据进入个人中心前的来源页生成左上角返回按钮文案；从首页进来照旧写「回首页」。 */
+export function backLabelForPage(origin: PageId): string {
+  if (origin === 'home' || origin === 'account') return '回首页'
+  const label = pages.find((entry) => entry.id === origin)?.label
+  return label ? `返回${label}` : '回首页'
+}
+
+/** 切页时把上一页压进返回栈：原地刷新不重复入栈，栈深上限保留最近记录。 */
+export function pushNavigationHistory(history: readonly PageId[], from: PageId, to: PageId, max = maxNavigationHistory): PageId[] {
+  if (from === to) return [...history]
+  const next = [...history, from]
+  return next.length > max ? next.slice(next.length - max) : next
+}
+
+/** 从返回栈弹出最近一个允许进入的目标页，跳过当前已退出登录或不可访问的旧记录。 */
+export function resolveBackTarget(history: readonly PageId[], canEnter: (page: PageId) => boolean): { target: PageId | null; rest: PageId[] } {
+  const rest = [...history]
+  while (rest.length > 0) {
+    const candidate = rest.pop()!
+    if (canEnter(candidate)) return { target: candidate, rest }
+  }
+  return { target: null, rest: [] }
+}
+
+/** 全局后退快捷键：Windows / Linux 用 Alt+←，macOS 用 ⌘[。 */
+export function isBackShortcut(
+  event: { key: string; code?: string; altKey: boolean; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean },
+  isMac: boolean,
+): boolean {
+  if (isMac) {
+    return event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey
+      && (event.key === '[' || event.key === '【' || event.code === 'BracketLeft')
+  }
+  return event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key === 'ArrowLeft'
+}
 
 interface AppNavigationOptions {
   app: AppApi
@@ -29,7 +67,28 @@ interface AppNavigationOptions {
  * 老页面名在这里换成新位置，要登录的页没登录就先开登录框。
  */
 export function useAppNavigation({ app, perform, toast, accelerationAvailable, restoring, restoreRetrying, authenticated, scope, setAuth, setGuide }: AppNavigationOptions) {
-  const [page, setPage] = useState<PageId>('home')
+  const [page, setPageState] = useState<PageId>('home')
+  const pageRef = useRef<PageId>('home')
+  const [history, setHistoryState] = useState<PageId[]>([])
+  const historyRef = useRef<PageId[]>([])
+  const [accountOrigin, setAccountOriginState] = useState<PageId>('home')
+  const accountOriginRef = useRef<PageId>('home')
+  const [tutorialReturn, setTutorialReturn] = useState(false)
+  const setPage: Dispatch<SetStateAction<PageId>> = useCallback((next) => {
+    setPageState((previous) => {
+      const resolved = typeof next === 'function' ? next(previous) : next
+      pageRef.current = resolved
+      return resolved
+    })
+  }, [])
+  const setHistory = useCallback((next: PageId[]) => {
+    historyRef.current = next
+    setHistoryState(next)
+  }, [])
+  const setAccountOrigin = useCallback((origin: PageId) => {
+    accountOriginRef.current = origin
+    setAccountOriginState(origin)
+  }, [])
   const [chatScope, setChatScope] = useState<string | null>(null)
   const [chatParametersPending, setChatParametersPending] = useState(false)
   // 教程、引导里的「打开视频剪辑」：落到「创作」，由它接着最近那一条视频（没有就新开一条），接住以后放下。
@@ -55,7 +114,7 @@ export function useAppNavigation({ app, perform, toast, accelerationAvailable, r
   const [feedbackRequest, setFeedbackRequest] = useState<FeedbackRequest | undefined>(undefined)
   // 个人中心实际摆着的分页（没权限的分页会被它自己换掉），顶栏的「个人中心 / 页签」和侧栏亮哪一行都看它。
   const [shownAccountTab, setShownAccountTab] = useState<AccountTab | undefined>(undefined)
-  const navigate = useCallback((requested: PageId, requestedSection?: string, rechargeAmount?: number) => {
+  const navigateWithOptions = useCallback((requested: PageId, requestedSection?: string, rechargeAmount?: number, options?: { fromTutorial?: boolean }) => {
     if (requested === 'canvas') { void perform('打开画布', app.openCanvas); return }
     if (requested === 'acceleration' && !accelerationAvailable) return
     // 加速、备份、更新并进了设置（v4 批09）：托盘、系统通知、教程、错误框还叫老页面名，这里换成设置里那张卡。
@@ -74,6 +133,13 @@ export function useAppNavigation({ app, perform, toast, accelerationAvailable, r
       return
     }
     if (needsAccount && !authenticated) { setAuth('login'); return }
+    const previous = pageRef.current
+    if (previous !== target) {
+      setHistory(pushNavigationHistory(historyRef.current, previous, target))
+      if (target === 'account' && previous !== 'account') setAccountOrigin(previous)
+    }
+    if (target === 'tutorial') setTutorialReturn(false)
+    else if (options?.fromTutorial) setTutorialReturn(true)
     // 个人中心的页签，或页签里的某一节（顶部搜索的「切换账号」「我的订单」、系统通知的「异步任务」…）：
     // 切到那一节所在的页签，再翻到那一节。
     if (target === 'account') {
@@ -108,7 +174,50 @@ export function useAppNavigation({ app, perform, toast, accelerationAvailable, r
     setCreateLibraryPending(target === 'chat' && section === createLibrarySection)
     if (target !== 'home' && target !== 'chat') setVisitedPages((current) => ({ ...current, [target]: scope }))
     setGuide(false); setPage(target)
-  }, [accelerationAvailable, app, perform, restoring, restoreRetrying, authenticated, scope, toast, setAuth, setGuide])
+  }, [accelerationAvailable, app, perform, restoring, restoreRetrying, authenticated, scope, toast, setAuth, setGuide, setHistory, setAccountOrigin, setPage])
+  const navigate = useCallback((requested: PageId, requestedSection?: string, rechargeAmount?: number) => {
+    navigateWithOptions(requested, requestedSection, rechargeAmount)
+  }, [navigateWithOptions])
+  const navigateFromTutorial = useCallback((requested: PageId, requestedSection?: string) => {
+    navigateWithOptions(requested, requestedSection, undefined, { fromTutorial: true })
+  }, [navigateWithOptions])
+  const canEnterPage = useCallback((candidate: PageId) => {
+    if (candidate === 'acceleration' && !accelerationAvailable) return false
+    if ((candidate === 'account' || candidate === 'chat') && (!authenticated || restoring)) return false
+    return true
+  }, [accelerationAvailable, authenticated, restoring])
+  const goBack = useCallback(() => {
+    const { target, rest } = resolveBackTarget(historyRef.current, (candidate) => candidate !== pageRef.current && canEnterPage(candidate))
+    setHistory(rest)
+    if (!target) return
+    if (target === 'chat') setChatScope(scope)
+    if (target === 'tutorial') setTutorialReturn(false)
+    if (target !== 'home' && target !== 'chat') setVisitedPages((current) => ({ ...current, [target]: scope }))
+    setGuide(false); setPage(target)
+  }, [canEnterPage, scope, setGuide, setHistory, setPage])
+  const goBackFromAccount = useCallback(() => {
+    const origin = accountOriginRef.current
+    const target: PageId = origin !== 'account' && canEnterPage(origin) ? origin : 'home'
+    const currentHistory = historyRef.current
+    if (currentHistory.length > 0 && currentHistory[currentHistory.length - 1] === target) {
+      setHistory(currentHistory.slice(0, -1))
+    }
+    setAccountOrigin('home')
+    if (target === 'chat') setChatScope(scope)
+    if (target === 'tutorial') setTutorialReturn(false)
+    if (target !== 'home' && target !== 'chat') setVisitedPages((current) => ({ ...current, [target]: scope }))
+    setGuide(false); setPage(target)
+  }, [canEnterPage, scope, setAccountOrigin, setGuide, setHistory, setPage])
+  const dismissTutorialReturn = useCallback(() => setTutorialReturn(false), [])
+  const returnToTutorial = useCallback(() => {
+    setTutorialReturn(false)
+    navigate('tutorial')
+  }, [navigate])
+  const resetNavigationHistory = useCallback(() => {
+    setHistory([])
+    setAccountOrigin('home')
+    setTutorialReturn(false)
+  }, [setAccountOrigin, setHistory])
   // 顶部搜索没搜到时的「去教程里搜」：带着输入的字打开教程页。
   const searchTutorial = useCallback((query: string) => {
     setTutorialTopic((current) => ({ sequence: (current?.sequence ?? 0) + 1, id: 'start', query }))
@@ -119,6 +228,7 @@ export function useAppNavigation({ app, perform, toast, accelerationAvailable, r
   return {
     page, setPage, chatScope, setChatScope, chatParametersPending, setChatParametersPending, createVideoPending, setCreateVideoPending, createLibraryPending, setCreateLibraryPending, visitedPages,
     settingsGroup, setSettingsGroup, accountTab, shownAccountTab, setShownAccountTab, tutorialTopic, settingsRequest, healthRequest, feedbackRequest,
-    navigate, searchTutorial, startCheck,
+    navigate, navigateFromTutorial, goBack, canGoBack: history.length > 0, accountOrigin, accountBackLabel: backLabelForPage(accountOrigin), goBackFromAccount,
+    tutorialReturn, dismissTutorialReturn, returnToTutorial, resetNavigationHistory, searchTutorial, startCheck,
   }
 }

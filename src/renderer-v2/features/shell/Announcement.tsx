@@ -10,7 +10,7 @@ import { writeLocalPreference } from '../app/preferences'
 import { useOnlineStatus } from './useOnlineStatus'
 import type { RelayNotice, RelayNoticeReadMode } from '../../../../electron/relay-backend'
 import { AnnouncementCollectionError, formatTimelineDate, formatTimelineListDate, readTimelineMigrated, rememberTimelineMigrated, timelineEntries, timelineMigrationReadIds, timelineTypeLabels, withMarkdownLineBreaks, type LocalAnnouncementEntry, type TimelineMeta, announcementAttentionKeys, announcementNotificationKey, legacyAnnouncementReadId, markLocalAnnouncementRead, parseAnnouncementCollectionBesideTimeline, readLegacyAnnouncementId, readLocalAnnouncementIds, readNotifiedAnnouncementKeys, readSeenAnnouncementKeys, rememberLocalAnnouncementIds, rememberNotifiedAnnouncementKeys, rememberSeenAnnouncementKeys, sameAnnouncementSnapshot } from './newapi-announcements'
-import { activePromos, buildPromoTiers, formatPromoDeadline, formatPromoShortDeadline, localDayKey, nextPromoReminder, promoPreviewLines, promoShortName, readAcknowledgedPromos, readPromoBarHiddenDay, readRemindedPromos, readSnoozedPromos, rememberAcknowledgedPromo, rememberPromoBarHiddenDay, rememberRemindedPromo, rememberSnoozedPromo, stripSiteAddresses, visiblePromo, type PromoTier } from './promo-announcements'
+import { activePromos, buildPromoTiers, formatPromoDeadline, formatPromoShortDeadline, localDayKey, nextPromoReminder, promoPreviewLines, promoShortName, readAcknowledgedPromos, readPromoBarHiddenDay, readRemindedPromos, readSnoozedPromos, rememberAcknowledgedPromo, rememberPromoBarHiddenDay, rememberRemindedPromo, rememberSnoozedPromo, stripSiteAddresses, visiblePromo, type PromoAnnouncement, type PromoTier } from './promo-announcements'
 
 interface AnnouncementEntry { id: string; title: string; text: string; read: boolean; publishedAt?: string; timeline?: TimelineMeta }
 type Announcement = Omit<RelayNotice, 'entries'> & { localEntries?: boolean; entries?: AnnouncementEntry[] }
@@ -61,6 +61,35 @@ interface Props {
 export interface TopupOffers { amountOptions: number[]; discounts: Record<string, number> }
 
 export type ReadAnnouncementImage = (url: string) => Promise<string>
+
+/** 仍然需要提醒的活动：剔除已点「不再提醒此活动」和今日已点「今天不再提醒」的条目。 */
+export function remindablePromos(
+  promos: readonly PromoAnnouncement[],
+  acknowledged: readonly string[],
+  snoozed: Readonly<Record<string, string>>,
+  today: string,
+): PromoAnnouncement[] {
+  return promos.filter((item) => !acknowledged.includes(item.id) && snoozed[item.id] !== today)
+}
+
+/**
+ * 铃铛是否展示红点：只跟未看过的公告（unseen）走。
+ * 点「不再提醒此活动」「今天不再提醒」、关闭活动条或打开铃铛查看后，对应条目均已记入已看，红点真正熄灭。
+ */
+export function announcementBellUnread(unseen: boolean): boolean {
+  return unseen
+}
+
+function popoverExitMs(baseMs = 130): number {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return 0
+  const root = document.documentElement
+  if (root.dataset.reducedMotion === 'true' || root.dataset.systemReducedMotion === 'true' || root.dataset.reduceMotion === '1') return 0
+  const style = getComputedStyle(root)
+  const scale = Number.parseFloat(style.getPropertyValue('--motion-scale')) || 1
+  const rawExit = Number.parseFloat(style.getPropertyValue('--motion-exit-base'))
+  const exitBase = Number.isFinite(rawExit) && rawExit > 0 ? rawExit : baseMs
+  return Math.max(0, Math.round(exitBase * scale) + 16)
+}
 
 // 充值优惠设置很少改，活动期间最多十分钟重读一次，不跟着每分钟的余额刷新走。
 const topupOffersReuseMs = 10 * 60 * 1000
@@ -901,7 +930,7 @@ export function AnnouncementContent({
               : <span>{children}</span>
           },
           input: ({ checked, type }) => type === 'checkbox'
-            ? <input type="checkbox" checked={Boolean(checked)} disabled readOnly aria-hidden="true" />
+            ? <input type="checkbox" className="xm-checkbox" checked={Boolean(checked)} disabled readOnly aria-hidden="true" />
             : null,
         }}
       />
@@ -1014,7 +1043,7 @@ export function PromoCard({ title, deadline, tiers, lines, others, onTopUp, onDe
         <Button size="sm" onClick={onDetail} testId="announcement-promo-detail">活动详情</Button>
         <span className="v2-promo-card-spacer" />
         <Button size="sm" variant="ghost" onClick={onSnooze} testId="announcement-promo-snooze" title="今日不再显示，明日将再次显示">今天不再提醒</Button>
-        <Button size="sm" variant="ghost" onClick={onDismiss} testId="announcement-promo-dismiss" title="此卡片将不再显示，顶部活动条保留至活动结束">不再提醒此活动</Button>
+        <Button size="sm" variant="ghost" onClick={onDismiss} testId="announcement-promo-dismiss" title="不再提醒此活动，仍可在公告列表中查看">不再提醒此活动</Button>
       </div>
       {others.length > 0 && <div className="v2-promo-card-more" data-testid="announcement-promo-others">
         <Bell size={14} aria-hidden="true" />
@@ -1044,13 +1073,19 @@ export function PromoBar({ items, onTopUp, onHide }: { items: PromoBarItem[]; on
 // v4：铃铛下面一块 320 宽的小框，列标题、日期和第一句；点一条才开大框看全文。小框放在顶层，
 // 点外面或按 Esc 收起（Esc 把焦点还给铃铛），点铃铛本身由外壳来回开关，这里不抢。
 const popoverAnchor = '[data-testid="announcement-open"]'
-function AnnouncementPopover({ onClose, children }: { onClose(): void; children: ReactNode }) {
+function AnnouncementPopover({ open, onClose, children }: { open: boolean; onClose(): void; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null)
   const latest = useRef(onClose)
   latest.current = onClose
+  const [mounted, setMounted] = useState(open)
+  if (open && !mounted) setMounted(true)
+  const exiting = mounted && !open
+  const frozen = useRef<ReactNode>(null)
+  if (open) frozen.current = children
+  else if (!mounted) frozen.current = null
   useLayoutEffect(() => {
     const element = ref.current
-    if (!element) return
+    if (!open || !element) return
     const panel: HTMLDivElement = element
     function place() {
       const anchor = document.querySelector(popoverAnchor)?.getBoundingClientRect()
@@ -1071,7 +1106,7 @@ function AnnouncementPopover({ onClose, children }: { onClose(): void; children:
     }
     place()
     panel.setAttribute('popover', 'manual')
-    panel.showPopover()
+    if (!panel.matches(':popover-open')) panel.showPopover()
     panel.focus()
     window.addEventListener('resize', place)
     document.addEventListener('pointerdown', outside, true)
@@ -1082,8 +1117,19 @@ function AnnouncementPopover({ onClose, children }: { onClose(): void; children:
       document.removeEventListener('keydown', escape)
       if (panel.matches(':popover-open')) panel.hidePopover()
     }
-  }, [])
-  return <div ref={ref} role="dialog" aria-label="公告" className="v2-announcement-popover" tabIndex={-1} data-testid="announcement-popover">{children}</div>
+  }, [open])
+  useLayoutEffect(() => {
+    if (ref.current) ref.current.inert = exiting
+  }, [exiting, mounted])
+  useEffect(() => {
+    if (open || !mounted) return
+    const duration = popoverExitMs(130)
+    if (duration <= 0) { setMounted(false); return }
+    const timer = window.setTimeout(() => setMounted(false), duration)
+    return () => window.clearTimeout(timer)
+  }, [open, mounted])
+  if (!mounted) return null
+  return <div ref={ref} role={exiting ? undefined : 'dialog'} aria-label="公告" className="v2-announcement-popover" tabIndex={-1} data-testid={exiting ? undefined : 'announcement-popover'} data-exiting={exiting ? 'true' : undefined} aria-hidden={exiting ? 'true' : undefined}>{exiting ? frozen.current : children}</div>
 }
 
 export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, syncLocalReads, open, onClose, onOpen, onUnread, openExternal, readImage, noticeUrl, notify, promoVisible = false, onTopUp, readTopupOffers, noticeSlot, noticeRoom = 2 }: Props) {
@@ -1108,20 +1154,25 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
   // 小框换成大框时 shown 一直是 true，不重新读、不丢选中的那一条。
   const [dialogOpen, setDialogOpen] = useState(false)
   const shown = open || dialogOpen
-  // 打开就要重新读，这一帧就转成「正在读取」。要是等下面的 effect 再清，第一帧会先画出上回读到的列表，
-  // 接着清空、读完再出来，列表闪一下。
+  const announcementRef = useRef<Announcement | null>(null)
+  announcementRef.current = announcement
+  const fetchedScopeRef = useRef<string | null>(null)
+  // 打开铃铛时走 SWR 静默刷新：已有本账号缓存就直接展示不清空不闪屏，仅首次无缓存时显示「正在读取」。
   const [shownBefore, setShownBefore] = useState(shown)
   if (shown !== shownBefore) {
     setShownBefore(shown)
-    if (shown) setLoading(true)
+    if (shown && announcement === null) setLoading(true)
   }
   useEffect(() => {
-    setSelectedId(null)
     setBlockedLink(null)
-    returnToRow.current = null
-    if (shown) setAttempt((value) => value + 1)
+    if (!shown) {
+      returnToRow.current = null
+      return
+    }
+    if (!pendingDetail.current) setSelectedId(null)
+    setAttempt((value) => value + 1)
     // 排公告正文的那份代码不在首屏包里（R9），框一打开就跟读公告并着读进来。
-    if (shown) void preloadMarkdown()
+    void preloadMarkdown()
   }, [shown])
   // 公告里的链接多半不在可直接打开的名单里；被拦下时把地址复制给用户，
   // 其它失败仍走原来的错误提示。
@@ -1176,12 +1227,28 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
     let current = true
     revision.invalidate()
     pendingReads.current = new Set()
-    setAnnouncement(null); setError(null); setLoading(true); setSelectedId(null)
-    setReadErrors({}); setMarkingIds([])
-    returnToRow.current = null
+    const sameScope = fetchedScopeRef.current === scope
+    const keepCached = sameScope && announcementRef.current !== null
+    if (!keepCached) {
+      setAnnouncement(null)
+      setLoading(true)
+      setSelectedId(null)
+      returnToRow.current = null
+    }
+    setError(null)
+    setReadErrors({})
+    setMarkingIds([])
     setReadId(readLegacyAnnouncementId(scope))
     lastSilentLoad.current = Date.now()
-    void loadNotice(() => current).then((value) => { if (current) setAnnouncement(value) }).catch((cause) => { if (current) setError(formatAnnouncementLoadError(cause)) }).finally(() => { if (current) setLoading(false) })
+    void loadNotice(() => current).then((value) => {
+      if (!current) return
+      fetchedScopeRef.current = scope
+      setAnnouncement((previous) => sameScope && sameAnnouncementSnapshot(previous, value) && previous?.text === value?.text ? previous : value)
+    }).catch((cause) => {
+      if (current) setError(formatAnnouncementLoadError(cause))
+    }).finally(() => {
+      if (current) setLoading(false)
+    })
     return () => { current = false; revision.invalidate() }
   }, [scope, loadNotice, attempt])
   // 后台再读不打断用户：不清空、不转圈，读失败就保留眼前的内容，下一轮再试。
@@ -1233,17 +1300,17 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
   const promos = useMemo(() => allPromos.filter((item) => item.kind === 'recharge'), [allPromos])
   const [acknowledgedPromos, setAcknowledgedPromos] = useState(() => readAcknowledgedPromos(scope))
   const [snoozedPromos, setSnoozedPromos] = useState(() => readSnoozedPromos(scope))
+  const activeBarPromos = useMemo(() => remindablePromos(allPromos, acknowledgedPromos, snoozedPromos, today), [allPromos, acknowledgedPromos, snoozedPromos, today])
   const promo = visiblePromo(promos, acknowledgedPromos, snoozedPromos, today)
   const promoCardShown = Boolean(promoVisible && promo && !shown)
   const [barHiddenDay, setBarHiddenDay] = useState(() => readPromoBarHiddenDay(scope))
-  // 首页大卡片已经在说活动时不再挂活动条；卡片收起后（不管点的哪个按钮）和别的页面都挂，
-  // 点过 × 只收起当天。没有永久关掉的按钮：活动一截止自己消失。
-  // 断网条和公告条、活动条共用顶栏下面那一个位置：断网时只挂断网条，这两条先藏起来，
-  // 铃铛上的红点照旧，联网后自己回来。
+  // 首页大卡片已经在说活动时不再挂活动条；点过「不再提醒此活动」或「今天不再提醒」的活动同步从活动条移除，
+  // 全部静默或今天关闭后活动条与红点一并消除，仍可在公告列表查看。
+  // 断网条和公告条、活动条共用顶栏下面那一个位置：断网时只挂断网条，这两条先藏起来，联网后自己回来。
   const { offline } = useOnlineStatus()
-  const promoBarShown = !offline && !shown && allPromos.length > 0 && barHiddenDay !== today && !promoCardShown
-  // 活动没结束前铃铛一直留着红点，点过「这个活动不再提醒」也一样，免得客户找不回活动。
-  useEffect(() => { onUnread(unseen || allPromos.length > 0) }, [unseen, allPromos.length, onUnread])
+  const promoBarShown = !offline && !shown && activeBarPromos.length > 0 && barHiddenDay !== today && !promoCardShown
+  const bellUnread = announcementBellUnread(unseen)
+  useEffect(() => { onUnread(bellUnread) }, [bellUnread, onUnread])
   const [topupOffers, setTopupOffers] = useState<TopupOffers | null>(null)
   const topupOffersLoadedAt = useRef(0)
   const hasRechargePromo = promos.length > 0
@@ -1302,6 +1369,7 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
   }
   function hidePromoBar() {
     setBarHiddenDay(rememberPromoBarHiddenDay(scope, today))
+    if (activeBarPromos.length) setSeenKeys(rememberSeenAnnouncementKeys(scope, activeBarPromos.map((item) => `entry:${item.id}`)))
   }
   function openPromoFromBar(id: string, kind: string | undefined) {
     if (kind === 'recharge' && onTopUp) {
@@ -1406,12 +1474,12 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
     void openLink(noticeUrl).catch((cause) => setError(formatAnnouncementError(cause)))
   }
   // 首页卡片或活动条已经在说的活动，细横条不再重复说一遍。
-  const coveredPromoIds = promoCardShown || promoBarShown ? allPromos.map((item) => item.id) : []
+  const coveredPromoIds = promoCardShown ? allPromos.map((item) => item.id) : promoBarShown ? activeBarPromos.map((item) => item.id) : []
   const bannerShown = !offline && unseen && !shown && announcement && attentionKeys.some((key) => !seenKeys.includes(key) && !coveredPromoIds.some((id) => key === `entry:${id}`))
   const unreadEntries = entries?.filter((entry) => !entry.read && !coveredPromoIds.includes(entry.id))
-  const promoOthers = promoCardShown && promo ? allPromos.filter((item) => item.id !== promo.id).map((item) => ({ id: item.id, title: stripSiteAddresses(item.title) || '活动' })) : []
-  const soonestExplicitEnd = Math.min(...allPromos.filter((item) => item.endsExplicitly).map((item) => item.endsAt))
-  const promoBarItems = promoBarShown ? allPromos.map((item) => ({
+  const promoOthers = promoCardShown && promo ? activeBarPromos.filter((item) => item.id !== promo.id).map((item) => ({ id: item.id, title: stripSiteAddresses(item.title) || '活动' })) : []
+  const soonestExplicitEnd = Math.min(...activeBarPromos.filter((item) => item.endsExplicitly).map((item) => item.endsAt))
+  const promoBarItems = promoBarShown ? activeBarPromos.map((item) => ({
     id: item.id,
     name: promoShortName(item.title) || '活动',
     deadline: formatPromoShortDeadline(item, now, item.endsAt === soonestExplicitEnd),
@@ -1436,14 +1504,14 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
   const stripArea = <>{strips}</>
   return <>
     {noticeSlot === undefined ? stripArea : noticeSlot ? createPortal(stripArea, noticeSlot) : null}
-    {open && <AnnouncementPopover onClose={onClose}>
+    <AnnouncementPopover open={open} onClose={onClose}>
       <div className="v2-announcement-pop-head"><b>公告</b>{entries?.some((entry) => !entry.read) && <button type="button" className="v2-announcement-mark-all" onClick={() => void markAllRead()} data-testid="announcement-mark-all-read">全部已读</button>}</div>
       {error && <div className="v2-announcement-error" role="alert"><p>{error.message}</p><div className="v2-announcement-error-actions">
-        {!(error.responseTooLarge && noticeUrl) && <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>重新读取</Button>}
+        {!(error.responseTooLarge && noticeUrl) && <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>刷新</Button>}
         {announcementErrorOffersSite(error) && noticeUrl && <Button size="sm" icon={ExternalLink} onClick={openNoticeSite} testId="announcement-open-site">打开官网查看完整公告</Button>}
       </div></div>}
       {entries?.map((entry) => readErrors[entry.id] && <p key={entry.id} className="v2-announcement-error" role="alert">{readErrors[entry.id]}</p>)}
-      {loading ? <p role="status" className="v2-announcement-pop-note">正在读取公告</p> : entries?.length ? (
+      {loading && !announcement ? <p role="status" className="v2-announcement-pop-note">正在读取公告</p> : entries?.length ? (
         <ul className="v2-announcement-list" data-testid="announcement-list" aria-label="公告列表">
           {entries.map((entry) => { const publishedAt = entryPublishedAt(entry); const preview = announcementTextPreview(entry.text); return <li key={entry.id}>
             <button type="button" className={`v2-announcement-row${entry.read ? '' : ' is-unread'}`} data-testid={`announcement-item-${entry.id}`} onClick={() => openFromPopover(entry)} title={entry.title}>
@@ -1459,13 +1527,13 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
           </li> })}
         </ul>
       ) : !error && !(announcement && !entries) && <p className="v2-announcement-pop-note">暂无公告</p>}
-    </AnnouncementPopover>}
-    {dialogOpen && <Dialog open title="公告" width={640} onClose={closeDialog} footer={selected
+    </AnnouncementPopover>
+    <Dialog open={dialogOpen} title="公告" width={640} onClose={closeDialog} footer={selected
       ? <Button icon={ArrowLeft} onClick={backToList}>返回列表</Button>
-      : <><Button onClick={() => setAttempt((value) => value + 1)}>重新读取</Button>{announcement && !entries && <Button variant="primary" onClick={() => markLegacyRead(true)}>标为已读</Button>}</>}>
+      : <><Button onClick={() => setAttempt((value) => value + 1)}>刷新</Button>{announcement && !entries && <Button variant="primary" onClick={() => markLegacyRead(true)}>标为已读</Button>}</>}>
       {error && <div className="v2-announcement-error" role="alert"><p>{error.message}</p>{announcementErrorOffersSite(error) && noticeUrl && <Button size="sm" icon={ExternalLink} onClick={openNoticeSite} testId="announcement-open-site">打开官网查看完整公告</Button>}</div>}
       {blockedLink && <BlockedLinkHint notice={blockedLink} testId="announcement-blocked-link" />}
-      {loading ? <p role="status">正在读取公告</p> : announcement ? entries ? selected ? (
+      {loading && !announcement ? <p role="status">正在读取公告</p> : announcement ? entries ? selected ? (
         <article className="v2-announcement-entry" data-testid="announcement-detail" key={selected.id}>
           <h2 tabIndex={-1} ref={detailHeading}>{selected.title}</h2>
           {selectedPublishedAt && <p className="v2-announcement-meta" data-testid="announcement-detail-meta">
@@ -1497,6 +1565,6 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
           </li> })}
         </ul>
       ) : <AnnouncementContent text={announcement.text} noticeUrl={noticeUrl} readImage={readImage} openExternal={openLink} onError={(cause) => setError(formatAnnouncementError(cause))} onClose={closeDialog} /> : !error && <p>暂无公告</p>}
-    </Dialog>}
+    </Dialog>
   </>
 }

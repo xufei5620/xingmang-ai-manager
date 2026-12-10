@@ -20,7 +20,7 @@ describe('renderer-v2 result notice', () => {
 
   it('names the failure from the original it folded away, without showing the original', () => {
     // useOperation 把带路径的英文换成通用兜底句以后，标题要靠原话认出来（第三十批 A）。
-    const shown = '操作失败，请重试；如仍失败，请在「反馈与客服」页将报告发送给客服。'
+    const shown = '操作失败，请重试；如仍失败，请联系客服协助排查。'
     const original = "EBUSY: resource busy or locked, rename '本机路径 -> '本机路径"
     const markup = renderToStaticMarkup(<ResultNotice error={shown} detail={original} />)
     expect(markup).toContain('工具正在运行')
@@ -94,7 +94,7 @@ describe('renderer-v2 result notice lead', () => {
 
   it('tells an export to pick another folder or free up the disk, never the install directory', () => {
     // D16：检查报告、反馈报告、聊天记录导出时存的是客户选的位置。上屏是兜底句，原话在 detail 里。
-    const error = '操作失败，请重试；如仍失败，请在「反馈与客服」页将报告发送给客服。'
+    const error = '操作失败，请重试；如仍失败，请联系客服协助排查。'
     const denied = renderToStaticMarkup(<ResultNotice error={error} detail="EPERM: operation not permitted, open '本机路径'" target="export" />)
     expect(denied).toContain('<strong>该位置不允许保存文件</strong>，请选择其他文件夹（如「下载」）后重新导出。')
     expect(denied).not.toContain('安装目录')
@@ -187,5 +187,15 @@ describe('renderer-v2 list empty states', () => {
   it('puts the empty state buttons side by side in one row', () => {
     const markup = emptyList({ action: <><button type="button">添加</button><button type="button">看看精选</button></> })
     expect(markup).toContain('<div class="xm-empty-actions"><button type="button">添加</button><button type="button">看看精选</button></div>')
+  })
+
+  it('keeps refreshing status visually hidden after rows so reloading does not shift the list', () => {
+    const markup = renderToStaticMarkup(
+      <ListState page="backups" noun="备份" loading error="" count={2} retry={() => undefined}>
+        <div className="xm-list-row">行 1</div>
+      </ListState>,
+    )
+    expect(markup).toContain('<div class="xm-list-row">行 1</div><span class="xm-visually-hidden" role="status" data-testid="backups-refreshing">正在刷新…</span>')
+    expect(markup).not.toContain('<span role="status">正在刷新…</span>')
   })
 })

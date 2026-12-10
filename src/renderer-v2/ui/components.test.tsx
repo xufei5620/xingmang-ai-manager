@@ -1,6 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { Search } from 'lucide-react';
+import { enqueueToast, ToastProvider } from './feedback';
+import { AnimatedMoney, AnimatePresence, MotionRoot, m } from './index';
 import { Button, Card, Chips, ChoiceMenu, Input, Menu, Notice, Pill, Progress, Segment, Slider, Switch, Tabs, Toast, ToolRow, toastDurationMs } from './components';
 import { BrandIcon } from './brand';
 import { GeminiIcon } from './vendor-icons';
@@ -146,5 +148,30 @@ describe('renderer-v2 component contract', () => {
     expect(defined).toHaveLength(6);
     expect(new Set(defined).size).toBe(6);
     expect(used.sort()).toEqual([...defined].sort());
+  });
+  it('deduplicates repeated toasts with identical text and tone while keeping up to three unique items', () => {
+    const a = { id: 1, text: '已复制', tone: 'ok' as const };
+    const b = { id: 2, text: '保存成功', tone: 'ok' as const };
+    const aAgain = { id: 3, text: '已复制', tone: 'ok' as const };
+    const afterDup = enqueueToast([a, b], aAgain);
+    expect(afterDup.map(item => item.id)).toEqual([2, 3]);
+    const c = { id: 4, text: '第三条', tone: 'neutral' as const };
+    const d = { id: 5, text: '第四条', tone: 'neutral' as const };
+    expect(enqueueToast(enqueueToast(afterDup, c), d).map(item => item.id)).toEqual([3, 4, 5]);
+  });
+  it('re-exports MotionRoot, AnimatedMoney, m and AnimatePresence from ui/index and renders ToastProvider cleanly under SSR', () => {
+    const html = renderToStaticMarkup(
+      <MotionRoot>
+        <ToastProvider testId="ssr-toasts">
+          <AnimatePresence>
+            <m.div key="demo" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+              <AnimatedMoney value={128.5} prefix="$" decimals={2} data-testid="ssr-money" />
+            </m.div>
+          </AnimatePresence>
+        </ToastProvider>
+      </MotionRoot>,
+    );
+    expect(html).toContain('data-testid="ssr-toasts"');
+    expect(html).toContain('class="xm-tabular-nums" data-testid="ssr-money">$128.50</span>');
   });
 });

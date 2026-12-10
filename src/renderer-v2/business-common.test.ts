@@ -203,7 +203,7 @@ describe('errorMessage', () => {
   })
 
   it('keeps its own generic fallback when the caller passes none', () => {
-    expect(errorMessage(new Error('EPIPE'))).toBe('操作失败，请重试；如仍失败，请在「反馈与客服」页将报告发送给客服。')
+    expect(errorMessage(new Error('EPIPE'))).toBe('操作失败，请重试；如仍失败，请联系客服协助排查。')
   })
 
   it('does not take an English failure for Chinese because of a redacted path', () => {
@@ -220,7 +220,7 @@ describe('errorMessage', () => {
     ]
     for (const reason of failures) {
       expect(errorMessage(ipc(reason), '保存配置没有成功')).toBe('保存配置没有成功')
-      expect(errorMessage(ipc(reason))).toBe('操作失败，请重试；如仍失败，请在「反馈与客服」页将报告发送给客服。')
+      expect(errorMessage(ipc(reason))).toBe('操作失败，请重试；如仍失败，请联系客服协助排查。')
     }
   })
 
@@ -407,7 +407,7 @@ describe('failureWithDetail', () => {
   it('keeps the generic banner sentence and hands the redacted original over for classification', () => {
     // useOperation 交给页头红条的两样东西：上屏那句照旧，原话只拿来认类别。
     const failure = failureWithDetail(new Error("EBUSY: resource busy or locked, rename 'C:\\Users\\yoyo\\.codex\\config.toml' api_key=abc123"))
-    expect(failure.message).toBe('操作失败，请重试；如仍失败，请在「反馈与客服」页将报告发送给客服。')
+    expect(failure.message).toBe('操作失败，请重试；如仍失败，请联系客服协助排查。')
     expect(failure.detail).toContain('EBUSY: resource busy or locked')
     expect(failure.detail).not.toMatch(/yoyo|abc123/)
   })
@@ -415,6 +415,6 @@ describe('failureWithDetail', () => {
   it('leaves no detail when the shown sentence already explains the cause', () => {
     expect(failureWithDetail(new Error('配置文件写入失败：磁盘只读'))).toEqual({ message: '配置文件写入失败：磁盘只读' })
     expect(failureWithDetail(new Error('fetch failed'))).toEqual({ message: '网络连接失败，请检查网络后重试。' })
-    expect(failureWithDetail(null)).toEqual({ message: '操作失败，请重试；如仍失败，请在「反馈与客服」页将报告发送给客服。' })
+    expect(failureWithDetail(null)).toEqual({ message: '操作失败，请重试；如仍失败，请联系客服协助排查。' })
   })
 })

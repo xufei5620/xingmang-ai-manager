@@ -6,6 +6,7 @@ import {
   launchAtLoginFallbackNote,
   notificationSettingsUnavailableText,
   openNotificationSettingsLabel,
+  syncSettingsTheme,
   testNotificationHandedOffText,
 } from './SettingsPage'
 
@@ -40,5 +41,18 @@ describe('settings test notification wording', () => {
     expect(canOpenNotificationSettings('macos')).toBe(true)
     expect(canOpenNotificationSettings('linux')).toBe(false)
     expect(canOpenNotificationSettings('')).toBe(false)
+  })
+})
+
+describe('syncSettingsTheme', () => {
+  it('updates cached settings.theme when topbar switches theme in fallback mode and preserves reference when unchanged', () => {
+    const initial = { settings: { theme: 'light' as 'light' | 'dark', uiScale: '100' }, capabilities: {} }
+    expect(syncSettingsTheme(null, 'dark')).toBeNull()
+    expect(syncSettingsTheme(initial, undefined)).toBe(initial)
+    expect(syncSettingsTheme(initial, 'light')).toBe(initial)
+    const updated = syncSettingsTheme(initial, 'dark')
+    expect(updated).not.toBe(initial)
+    expect(updated?.settings.theme).toBe('dark')
+    expect(updated?.settings.uiScale).toBe('100')
   })
 })

@@ -141,8 +141,8 @@ export function detectionFailureMessage(value: string | null | undefined) {
   return detectionFailureCopy.other
 }
 
-// 只在说不出具体原因时用；指到「反馈与客服」页而不是让人自己去翻日志。
-const genericFailure = '操作失败，请重试；如仍失败，请在「反馈与客服」页将报告发送给客服。'
+// 只在说不出具体原因时用；避免在反馈页自身报错时出现「请到反馈页」套娃提示，全站统一引导联系客服。
+const genericFailure = '操作失败，请重试；如仍失败，请联系客服协助排查。'
 
 export function errorMessage(error: unknown, fallback = genericFailure) {
   // 服务端已经说清原因的（原密码错误、账号被封禁、注册关闭、数据库出错……）先走
@@ -659,8 +659,16 @@ export function ListState({
     )
   return (
     <>
-      {loading && <span role="status">正在刷新…</span>}
       {children}
+      {loading && (
+        <span
+          className="xm-visually-hidden"
+          role="status"
+          data-testid={`${page}-refreshing`}
+        >
+          正在刷新…
+        </span>
+      )}
     </>
   )
 }
