@@ -20,6 +20,7 @@
   --surface-card-hover-shadow: var(--sh-2);
   --surface-focus-shadow: var(--sh-2);
   --control-focus-ring: none;
+  --control-focus-ring-bad: 0 0 0 0 transparent;
   --surface-dialog-background: var(--pop);
   --surface-toast-background: var(--toast);
   /* The sidebar's update entry is gold in both themes. Light's primary is navy,
@@ -108,6 +109,7 @@
   --tier-selected-bg:linear-gradient(180deg,rgba(227,194,133,.17),rgba(227,194,133,.07));
   --tier-selected-shadow:inset 0 0 0 1.5px var(--gold), 0 6px 18px -4px rgba(0,0,0,.45);
   --control-focus-ring:0 0 0 3px rgba(227,194,133,.15);
+  --control-focus-ring-bad:0 0 0 3px rgba(255,122,122,.18);
 }
 [data-theme="light"] {
   --input-line:rgba(13,31,58,.54); --input-line-hover:rgba(13,31,58,.68);
@@ -122,6 +124,7 @@
   --tier-selected-bg:linear-gradient(180deg,rgba(212,163,85,.14),rgba(212,163,85,.06)), #FFFFFF;
   --tier-selected-shadow:inset 0 0 0 1.5px var(--gold), 0 4px 14px -4px rgba(154,107,31,.20);
   --control-focus-ring:0 0 0 3px rgba(27,53,96,.12);
+  --control-focus-ring-bad:0 0 0 3px rgba(194,52,52,.14);
 }
 [data-low-end="true"][data-theme="dark"],
 [data-low-end="true"][data-theme="light"] {
@@ -270,6 +273,7 @@
   --surface-card-shadow:none; --surface-card-hover-shadow:none; --surface-focus-shadow:none;
   --tier-bg:#17181D; --tier-hover-bg:#1F2128; --tier-selected-bg:rgba(255,210,122,.2); --tier-selected-shadow:inset 0 0 0 2px #FFD27A;
   --control-focus-ring:none;
+  --control-focus-ring-bad:0 0 0 2px var(--bad);
 }
 :root[data-theme="light"].hc {
   --win:#FFFFFF; --rail:#F4F2EC; --bg:#FFFFFF;
@@ -296,6 +300,7 @@
   --surface-card-shadow:none; --surface-card-hover-shadow:none; --surface-focus-shadow:none;
   --tier-bg:#F4F2EC; --tier-hover-bg:#ECEAE3; --tier-selected-bg:rgba(127,90,28,.14); --tier-selected-shadow:inset 0 0 0 2px #7F5A1C;
   --control-focus-ring:none;
+  --control-focus-ring-bad:0 0 0 2px var(--bad);
 }
 
 /* 设置「外观」里的「大字」：只把说明文字和小字各调大 1px，正文和布局不动，页面不会被挤乱。 */

@@ -151,6 +151,10 @@ test('registration preserves its completed result when the following real login 
     await page.getByText('请填写邮件中的验证码', { exact: true }).waitFor()
     // 表单 F8：邮件里的验证码是字母数字混着的，格子不再说「6 位数字」；大写、全角、夹着的空格提交前替他理顺。
     assert.equal(await page.getByTestId('register-code').getAttribute('placeholder'), '邮件里的 6 位验证码')
+    // 提示字跟着等宽字体走时数字两边空出一大块（「邮件里的  6  位验证码」）：提示字跟旁边的普通框同一种字体，输进去的码照旧等宽。
+    const fonts = await page.getByTestId('register-code').evaluate((el) => ({ value: getComputedStyle(el).fontFamily, placeholder: getComputedStyle(el, '::placeholder').fontFamily, plain: getComputedStyle(document.querySelector('[data-testid="register-user"]')).fontFamily }))
+    assert.equal(fonts.placeholder, fonts.plain)
+    assert.notEqual(fonts.value, fonts.plain)
     await page.getByTestId('register-code').fill(' ３ＦＡ 9C1 ')
     await page.getByTestId('register-submit').click()
     await page.getByTestId('login-dialog').waitFor()
@@ -1080,6 +1084,10 @@ test('a mistyped mailbox is pointed out before the code is sent, and can still b
     await insisting.getByTestId('register-send-code').click()
     await insisting.getByTestId('register-send-code').filter({ hasText: '秒后重发' }).waitFor()
     assert.deepEqual((await calls(insisting)).filter((item) => item.method === 'verification').map((item) => item.input), ['someone@gmial.com'])
+    // 发出去以后「请再次点击」那半句不再挂着，不然客户以为没发成又去点；前半句和「使用此地址」照留。
+    await insisting.getByTestId('auth-message').filter({ hasText: '验证码已发送至 someone@gmial.com' }).waitFor()
+    await insisting.getByTestId('register-email-suggestion').filter({ hasText: '您是否要填写 someone@gmail.com？使用此地址' }).waitFor()
+    assert.equal(await insisting.getByTestId('register-email-suggestion').filter({ hasText: '请再次点击' }).count(), 0)
   } finally { await insisting.close() }
 })
 
