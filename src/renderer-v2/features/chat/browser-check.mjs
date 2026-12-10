@@ -411,7 +411,7 @@ test('image controls use real model capabilities and asset actions use opaque id
     await allPrepared(page)
     await page.getByTestId('chat-mode').getByRole('button', { name: '图片生成' }).click()
     assert.equal((await picked(page)).model, 'gpt-image-2')
-    // 生成图片时菜单只列出图的模型，两个分组的都在；gpt-image-1.5 不在可选之列。
+    // 生成图片时菜单只列出图的模型，两个分组的都在。
     assert.deepEqual(await menuSections(page), [
       { vendor: 'OpenAI', models: [{ label: 'gpt-image-2', icon: 'OpenAI', checked: true }] },
       { vendor: 'Gemini', models: [{ label: 'Nano Banana 2', icon: 'Gemini', checked: false }] },

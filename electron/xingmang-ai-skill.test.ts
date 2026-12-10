@@ -176,8 +176,8 @@ describe('xingmang-ai-skill', () => {
   it('falls back to another listed model the drawing script accepts instead of an absent gpt-image-2', () => {
     expect(selectXingmangAiImageModel(['gpt-image-1', 'gpt-image-2.5-sunburst'])).toBe('gpt-image-2.5-sunburst')
     expect(selectXingmangAiImageModel(['gpt-image-1', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst'])).toBe('gpt-image-2.6-sunburst')
-    // gpt-image-1 is retired upstream and gpt-image-1.5 is listed by some keys but not served:
-    // the automatic pick stays on the known names.
+    // Names outside the default chain, such as the retired gpt-image-1 and 1.5 an account might still
+    // list, never become the automatic pick.
     expect(selectXingmangAiImageModel([' gpt-image-1 ', 'gpt-image-1.5'])).toBeNull()
     expect(selectXingmangAiImageModel(['gpt-image-1.5', 'gpt-image-3', 'gemini-3.1-flash-image'])).toBeNull()
     expect(selectXingmangAiImageModel([])).toBeNull()

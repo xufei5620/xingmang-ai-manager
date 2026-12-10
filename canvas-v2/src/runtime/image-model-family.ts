@@ -6,8 +6,8 @@
 export type ImageModelFamily = 'gpt-image' | 'gemini-image' | 'images-api' | 'jimeng' | 'grok-image'
 
 const gptImagePattern = /^gpt-image-[a-z0-9][a-z0-9._-]*$/i
-// gpt-image-1.5 没有访问权限（项目权限 403），桌面同样标成不可用、不列；带日期的快照版刻意不列，用不带日期的那个。
-const unlistedGptImagePattern = /^gpt-image-1\.5(?:-|$)|-\d{4}-\d{2}-\d{2}$/i
+// 带日期的快照版刻意不列，用不带日期的那个。
+const unlistedGptImagePattern = /-\d{4}-\d{2}-\d{2}$/i
 const jimengPattern = /^jimeng_[a-z0-9][a-z0-9_]*$/i
 const grokImagePattern = /^grok-imagine-image(?:-[a-z0-9][a-z0-9._-]*)?$/i
 // 名字一看就是视频的不当出图型号（桌面 #1059 同一条）。sora 只认后面跟版本号的：不少中转把出图型号叫 sora_image。

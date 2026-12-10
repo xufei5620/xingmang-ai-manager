@@ -510,7 +510,7 @@ describe('v2 chat request transitions', () => {
     expect('pinned' in setConversationPinned(pinned, false)).toBe(false)
   })
   it('uses the authoritative model protocol for media capabilities and validation', () => {
-    expect(inspectModel('gpt-image-1.5')).toMatchObject({ available: false, hidden: true })
+    expect(inspectModel('gpt-image-2-2026-04-21')).toMatchObject({ available: true, hidden: true })
     expect(inspectModel('gpt-image-2')).toMatchObject({ kind: 'image', resolutions: ['1K', '2K', '4K'] })
     expect(() => validateImageRequest({ model: 'gpt-image-2', prompt: 'a scene', size: '1011x1000' })).toThrow()
   })
@@ -724,7 +724,6 @@ describe('v2 chat attached images', () => {
       expect(() => planTurn(other, { prompt: 'x', images: [image('A')], requestId: 'r', assistantId: 'a', userMessageId: 'u' })).toThrow(noImageEditModelMessage)
     }
     expect(canEditImages('grok-imagine-image')).toBe(true)
-    expect(canEditImages('gpt-image-1.5')).toBe(false)
     expect(canEditImages('gpt-test')).toBe(false)
     expect(chatErrorMessage(new Error(noImageEditModelMessage))).toBe(noImageEditModelMessage)
   })

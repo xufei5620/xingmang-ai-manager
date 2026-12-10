@@ -8,11 +8,11 @@ import { arkSeedanceVideoDefaults, arkSeedanceVideoDurationRange, arkSeedanceVid
 // 因此预设存在不等于当前账号一定可用。事实来源:
 // docs/RECON-image-generation.md(2026-08-12, xm.solov.cc 生产全链路实测,
 // 含与 OpenAI 账单逐笔对账)。要点:
-// - gpt-image-1.5(项目权限 403)与快照版刻意隐藏
+// - 带日期的快照版刻意隐藏
 // - gpt-image 系必须显式传 quality(auto 会按提示词自动跳档,费用差可达
 //   35 倍),默认 low;即梦无 quality 概念,请求里不传
-// - 尺寸按模型区分:gpt-image-1 只认三种固定值;gpt-image-2 任意但宽高
-//   必须都是 16 的倍数(预设已全部满足);即梦用常规 1024
+// - 尺寸按模型区分:gpt-image-2 任意但宽高必须都是 16 的倍数(预设已全部
+//   满足);即梦用常规 1024
 // - 即梦返回的 CDN URL 24 小时过期,UI 要提示尽快下载转存
 // - 独立站通过 Images 兼容接口提交；Gemini 原生高分辨率参数尚未接入。
 //   分辨率能力以共享 wire builder 为准，事实更新见 docs/image-resolution-support.md。
@@ -121,16 +121,6 @@ export const imageModelPresets: readonly ImageModelPreset[] = [
   laterGptImagePreset('gpt-image-2.6-sunburst', 'GPT Image 2.6 Sunburst'),
   laterGptImagePreset('gpt-image-2.5-sunburst', 'GPT Image 2.5 Sunburst'),
   geminiImagePreset,
-  {
-    id: 'gpt-image-1',
-    label: 'GPT Image 1',
-    sizes: ['1024x1024', '1024x1536', '1536x1024'],
-    supportsSize: true,
-    supportsQuality: true,
-    resolutions: ['1K'],
-    resolutionNote: 'GPT Image 1 接口最高只支持 1024/1536 固定尺寸',
-    supportsEdits: true,
-  },
   jimengImagePreset,
   grokImagePreset,
   {

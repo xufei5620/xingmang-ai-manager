@@ -20,7 +20,7 @@ export interface CanvasImageEditMaskRaster { width: number; height: number; bits
 
 // The kernel's list (imageEditMaskModelSupported). gpt-image-2.5 is left out
 // there too: nobody has checked that the relay passes its mask through.
-const maskModels = new Set(['gpt-image-1', 'gpt-image-2', 'gpt-image-2-2026-04-21'])
+const maskModels = new Set(['gpt-image-2', 'gpt-image-2-2026-04-21'])
 
 function maskRecord(value: unknown, keys: readonly string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some((key) => !keys.includes(key))) {

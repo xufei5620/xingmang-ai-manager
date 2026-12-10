@@ -59,7 +59,7 @@ describe('shared image request parameters', () => {
     for (const imageResolution of ['1K', '2K', '4K'] as const) expect(() => buildImageRequestParameters(input({ size, imageResolution }))).toThrow(ImageRequestParameterError)
   })
 
-  it.each(['custom-image', 'gpt-image-1', 'gpt-image-1.5', 'gemini-3.1-flash-image', 'gpt-image-2-unknown', 'proxy-gpt-image-2'])('rejects unimplemented higher resolution for %s instead of silently ignoring it', (model) => {
+  it.each(['custom-image', 'gpt-image-2.5-flare', 'gemini-3.1-flash-image', 'gpt-image-2-unknown', 'proxy-gpt-image-2'])('rejects unimplemented higher resolution for %s instead of silently ignoring it', (model) => {
     expect(supportedImageRequestResolutions(model)).toEqual(['1K'])
     for (const imageResolution of ['2K', '4K'] as const) expect(() => buildImageRequestParameters(input({ model, imageResolution }))).toThrow('尚未接入 2K/4K')
   })
@@ -68,16 +68,12 @@ describe('shared image request parameters', () => {
     expect(buildImageRequestParameters(input({ size }))).toMatchObject({ size })
   })
 
-  it.each(['gpt-image-1', 'custom-image'])('keeps 1K and missing resolution backward compatible for %s', (model) => {
+  it.each(['gpt-image-2.5-flare', 'custom-image'])('keeps 1K and missing resolution backward compatible for %s', (model) => {
     const base = { model, prompt: '保留主体', n: 1 }
     expect(buildImageRequestParameters({ model, prompt: '保留主体' })).toEqual(base)
     expect(buildImageRequestParameters({ model, prompt: '保留主体', imageResolution: '1K' })).toEqual(base)
     expect(buildImageRequestParameters({ model, prompt: '保留主体', imageResolution: '1K', size: 'auto', quality: 'low' })).toEqual({ ...base, size: 'auto', quality: 'low' })
     expect(buildImageRequestParameters({ model, prompt: '保留主体', size: '1536x1024', quality: 'low' })).toEqual({ ...base, size: '1536x1024', quality: 'low' })
-  })
-
-  it.each(['1280x720', '2048x2048', '3840x2160'])('rejects unsupported fixed GPT Image 1 size %s before submission', (size) => {
-    expect(() => buildImageRequestParameters(input({ model: 'gpt-image-1', size }))).toThrow('GPT Image 1 仅支持')
   })
 
   it.each(['jimeng_high_aes_general_v21_L', 'grok-imagine-image', 'grok-imagine-image-2.0', 'grok-imagine-image-quality'])('omits stale size and quality controls for provider-sized model %s without changing the draft', (model) => {
@@ -92,7 +88,7 @@ describe('shared image request parameters', () => {
     expect(buildImageRequestParameters(input({ model: 'gemini-3.1-flash-image', size: '1280x720' }))).toEqual({ model: 'gemini-3.1-flash-image', prompt: '保留主体', n: 1, size: '1280x720' })
   })
 
-  it.each(['gpt-image-1', 'gpt-image-2', 'gpt-image-2-2026-04-21'])('rejects retired quality fields for known GPT model %s', (model) => {
+  it.each(['gpt-image-2', 'gpt-image-2-2026-04-21'])('rejects retired quality fields for known GPT model %s', (model) => {
     for (const quality of ['standard', 'hd']) expect(() => buildImageRequestParameters(input({ model, quality }))).toThrow('图像质量参数不受支持')
   })
 

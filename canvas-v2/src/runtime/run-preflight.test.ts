@@ -170,10 +170,10 @@ describe('image request parameter preflight', () => {
     expect(preflight('gpt-image-2', '2K', '1024x1024').canStart).toBe(true)
   })
 
-  it('blocks a retained wide ratio after switching to GPT Image 1', () => {
-    const result = preflight('gpt-image-1', '1K', '1280x720')
+  it('blocks a retained size the selected model cannot take', () => {
+    const result = preflight('gpt-image-2', '1K', '1000x1000')
     expect(result).toMatchObject({ canStart: false, blockedCount: 1, paidRequestCount: 0 })
-    expect(result.items[0].reason).toContain('GPT Image 1 仅支持')
+    expect(result.items[0].reason).toContain('GPT Image 2 宽高须为 16 的倍数')
   })
 })
 

@@ -13,7 +13,7 @@ import { parseNodeImageReferenceOrder, parseImageReferenceOrder } from './image-
 function runGraph(workflow: WorkflowFile): CanvasRunGraph {
   return { nodes: workflow.nodes.map((node) => ({ id: node.id, kind: node.kind, definitionVersion: 1, data: { prompt: node.data.prompt, model: node.data.model, group: ['image-edit', 'image-generate', 'text-generate'].includes(node.kind) ? 'provider' : undefined, size: node.data.size, quality: node.data.quality, imageResolution: node.data.imageResolution, imageCandidateCount: node.data.imageCandidateCount, adoptedAssetId: node.data.result?.assetId, ...(node.data.settings?.commerceTask ? { commerceTask: parseNodeCommerceTask(node.kind, node.data.settings.commerceTask) } : {}), ...(node.data.settings?.imageReferenceOrder ? { imageReferenceOrder: parseNodeImageReferenceOrder(node.kind, node.data.settings.imageReferenceOrder) } : {}) } })), edges: workflow.edges.map((edge) => ({ ...edge, sourceHandle: edge.sourceHandle!, targetHandle: edge.targetHandle! })) }
 }
-const models = { imageModels: ['gpt-image-1'], videoModels: [], textModels: ['gpt-4.1-mini'] }
+const models = { imageModels: ['gpt-image-2'], videoModels: [], textModels: ['gpt-4.1-mini'] }
 describe('commerce preparation and late-result scopes', () => {
   it('requires actual base dimensions and allows an exact two-times B request without inventing a prompt requirement', () => {
     const workflow = imageTaskWorkflowFixture('material-b'), graph = runGraph(workflow)

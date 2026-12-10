@@ -15,7 +15,6 @@ import { buildCanvasRunPreflight } from './runtime/run-preflight'
 const desktopImageResolutions: CanvasHostCapabilities['imageResolutions'] = {
   byModel: {
     'gemini-3.1-flash-image': ['1K', '2K', '4K'],
-    'gpt-image-1': ['1K'],
     'gpt-image-2': ['1K', '2K', '4K'],
     'gpt-image-2-2026-04-21': ['1K', '2K', '4K'],
     jimeng_high_aes_general_v21_L: ['1K'],
@@ -63,10 +62,10 @@ const notImageModels = [
   'wan2.2-t2v-plus', 'doubao-seedance-1-0-pro', 'flux-video-1', 'nano-banana-video', 'gemini-nano-banana-video', 'veo-3.1-fast', 'sora-2',
 ]
 
-// xm「图片模型」分组，次序是站上列的次序；里面混着改图专用、不能用的 1.5、快照版和视频型号。
+// xm「图片模型」分组，次序是站上列的次序；里面混着改图专用、快照版和视频型号。
 const xmImageGroup = [
   'nano-banana-pro', 'gpt-image-2', 'gpt-image-2.5-sunburst', 'doubao-seedream-4-0-250828', 'gpt-image-2.6-sunburst',
-  'qwen-image-edit', 'gpt-image-2.5-flare', 'gpt-image-1.5', 'gpt-image-2-2026-04-21', 'gpt-image-2.6-flare',
+  'qwen-image-edit', 'gpt-image-2.5-flare', 'gpt-image-2-2026-04-21', 'gpt-image-2.6-flare',
   'flux-2-pro', 'nano-banana-2', 'grok-imagine-video', 'minimax-h3-base',
 ]
 
@@ -91,7 +90,6 @@ describe('image models recognised by family', () => {
       'gpt-image-2.6-flare', 'gpt-image-2.5-flare', 'gpt-image-2', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst',
       'nano-banana-pro', 'doubao-seedream-4-0-250828', 'flux-2-pro', 'nano-banana-2',
     ])
-    expect(listedImageModelFamily('gpt-image-1.5')).toBeNull()
     expect(listedImageModelFamily('gpt-image-2-2026-04-21')).toBeNull()
   })
 
