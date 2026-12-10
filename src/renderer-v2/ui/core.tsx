@@ -1,4 +1,4 @@
-import { forwardRef, useId, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import { forwardRef, useEffect, useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import { Archive, ChevronDown, FolderOpen, MoreHorizontal, RefreshCw } from 'lucide-react';
 import { toolKindLabels, tools } from '../registry/tools';
 import { antigravityTools, clientConnections } from '../registry/clients';
@@ -24,9 +24,11 @@ export function Pill({ tone = 'neutral', dot = false, children, testId }: BasePr
 // 超过这个字数的说明改放进卡片第一行单独成段，计数、时间这类短说明照旧跟在标题后面。
 const cardMetaInlineLimit = 24;
 export function Card({ title, meta, actions, collapsible, defaultOpen = true, onOpenChange, padding = 'md', children, testId }: BaseProps & { title?: ReactNode; meta?: ReactNode; actions?: ReactNode; collapsible?: boolean; defaultOpen?: boolean; onOpenChange?: (open: boolean) => void; padding?: 'none' | 'md'; children?: ReactNode }) {
-  const [open, setOpen] = useState(defaultOpen); const bodyId = useId(); const t = useUiText();
+  const [open, setOpen] = useState(defaultOpen); const bodyId = useId(); const collapseRef = useRef<HTMLDivElement>(null); const t = useUiText();
   const lead = Boolean(title) && typeof meta === 'string' && meta.length > cardMetaInlineLimit;
-  return <section className={'xm-card xm-card-' + padding} data-testid={testId}>{title && <header className="xm-card-head"><div><h2>{title}</h2>{meta && !lead && <small title={typeof meta === 'string' ? meta : undefined}>{meta}</small>}</div><div className="xm-card-actions">{actions}{collapsible && <Button variant="ghost" size="sm" icon={ChevronDown} aria-label={open ? t('collapse') : t('expand')} aria-expanded={open} aria-controls={bodyId} onClick={() => { setOpen(!open); onOpenChange?.(!open); }} />}</div></header>}<div id={bodyId} hidden={Boolean(collapsible && !open)} className="xm-card-body">{lead && <p className="xm-card-lead">{meta}</p>}{children}</div></section>;
+  useEffect(() => { if (collapseRef.current) collapseRef.current.inert = Boolean(collapsible && !open); }, [collapsible, open]);
+  const body = <div id={collapsible ? undefined : bodyId} className="xm-card-body">{lead && <p className="xm-card-lead">{meta}</p>}{children}</div>;
+  return <section className={cx('xm-card', 'xm-card-' + padding, collapsible && !open && 'is-collapsed')} data-testid={testId}>{title && <header className="xm-card-head"><div><h2>{title}</h2>{meta && !lead && <small title={typeof meta === 'string' ? meta : undefined}>{meta}</small>}</div><div className="xm-card-actions">{actions}{collapsible && <Button variant="ghost" size="sm" icon={ChevronDown} aria-label={open ? t('collapse') : t('expand')} aria-expanded={open} aria-controls={bodyId} onClick={() => { setOpen(!open); onOpenChange?.(!open); }} />}</div></header>}{collapsible ? <div ref={collapseRef} id={bodyId} className={cx('xm-card-collapse', !open && 'is-collapsed')} aria-hidden={!open || undefined}><div className="xm-card-collapse-inner">{body}</div></div> : body}</section>;
 }
 // onOpen: the whole row opens something. The title becomes the button (keyboard and screen readers reach
 // it there) and stretches over the row; buttons in actions stay on top and keep their own clicks.
@@ -57,11 +59,31 @@ export function SessionRow({ tool, title, path, model, count, when, archived, on
 /** leading 画在字前面（工具标志），meta 画在字后面（数量、「未安装」）；缺省 = 只有字。 */
 // title: a hover line for one choice, used to say why it is greyed out (「当前账号用不了生成视频」).
 type Choice = { value: string; label: string; icon?: Icon; disabled?: boolean; title?: string; panelId?: string; leading?: ReactNode; meta?: ReactNode };
-function Choices({ options, value, onChange, testId, kind, label, activation = kind === 'tabs' ? 'manual' : 'automatic' }: BaseProps & { options: Choice[]; value: string; onChange: (value: string) => void; kind: 'segment' | 'tabs'; label?: string; activation?: 'manual' | 'automatic' }) {
-  const refs = useRef<Array<HTMLButtonElement | null>>([]); const baseId = useId();
+function Choices({ options, value, onChange, testId, kind, variant, label, activation = kind === 'tabs' ? 'manual' : 'automatic' }: BaseProps & { options: Choice[]; value: string; onChange: (value: string) => void; kind: 'segment' | 'tabs'; variant?: 'underline' | 'pill'; label?: string; activation?: 'manual' | 'automatic' }) {
+  const refs = useRef<Array<HTMLButtonElement | null>>([]); const trackRef = useRef<HTMLDivElement>(null); const indicatorRef = useRef<HTMLSpanElement>(null); const baseId = useId();
+  const [gliding, setGliding] = useState(false); const [animated, setAnimated] = useState(false);
   const selected = options.findIndex(item => item.value === value && !item.disabled);
   const entry = selected >= 0 ? selected : options.findIndex(item => !item.disabled);
-  return <div className={'xm-' + kind} role={kind === 'tabs' ? 'tablist' : 'group'} aria-label={label} data-testid={testId}>{options.map(({ value: itemValue, label: itemLabel, icon: Icon, disabled, title, panelId, leading, meta }, index) => <button id={baseId + '-' + index} className={itemValue === value ? 'is-active' : ''} ref={node => { refs.current[index] = node; }} disabled={disabled} title={title} key={itemValue} tabIndex={index === entry ? 0 : -1} aria-selected={kind === 'tabs' ? itemValue === value : undefined} aria-pressed={kind === 'segment' ? itemValue === value : undefined} aria-controls={panelId} onClick={() => onChange(itemValue)} onKeyDown={event => {
+  const activeIndex = options.findIndex(item => item.value === value);
+  useLayoutEffect(() => {
+    const track = trackRef.current; const indicator = indicatorRef.current;
+    const active = activeIndex >= 0 ? refs.current[activeIndex] : null;
+    if (!track || !indicator || !active) { setGliding(false); return; }
+    let frame = 0;
+    const sync = () => {
+      if (!active.offsetWidth) return;
+      indicator.style.setProperty('--indicator-x', active.offsetLeft + 'px');
+      indicator.style.setProperty('--indicator-w', active.offsetWidth + 'px');
+      setGliding(true);
+      if (!animated) frame = window.requestAnimationFrame(() => setAnimated(true));
+    };
+    sync();
+    if (typeof ResizeObserver === 'undefined') return () => { if (frame) window.cancelAnimationFrame(frame); };
+    const observer = new ResizeObserver(sync);
+    observer.observe(track); observer.observe(active);
+    return () => { if (frame) window.cancelAnimationFrame(frame); observer.disconnect(); };
+  }, [activeIndex, options.length, variant, animated]);
+  return <div ref={trackRef} className={cx('xm-' + kind, kind === 'tabs' && variant === 'pill' && 'xm-tabs-pill')} data-gliding={gliding ? 'true' : undefined} data-glide-animated={animated ? 'true' : undefined} role={kind === 'tabs' ? 'tablist' : 'group'} aria-label={label} data-testid={testId}><span ref={indicatorRef} className="xm-choice-indicator" aria-hidden="true" />{options.map(({ value: itemValue, label: itemLabel, icon: Icon, disabled, title, panelId, leading, meta }, index) => <button id={baseId + '-' + index} className={itemValue === value ? 'is-active' : ''} ref={node => { refs.current[index] = node; }} disabled={disabled} title={title} key={itemValue} tabIndex={index === entry ? 0 : -1} aria-selected={kind === 'tabs' ? itemValue === value : undefined} aria-pressed={kind === 'segment' ? itemValue === value : undefined} aria-controls={panelId} onClick={() => onChange(itemValue)} onKeyDown={event => {
     if (event.nativeEvent.isComposing || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault(); const enabled = options.map((item, i) => item.disabled ? -1 : i).filter(i => i >= 0); const current = enabled.indexOf(index);
     const next = event.key === 'Home' ? enabled[0] : event.key === 'End' ? enabled[enabled.length - 1] : enabled[(current + (event.key === 'ArrowRight' ? 1 : -1) + enabled.length) % enabled.length];
@@ -78,7 +100,7 @@ export type ChipOption = { value: string; label: string; count?: number; leading
 export function Chips({ options, value, onChange, label, testId }: BaseProps & { options: ChipOption[]; value: string; onChange: (value: string) => void; label?: string }) {
   return <div className="xm-chips" role="group" aria-label={label} data-testid={testId}>{options.map(option => <button type="button" key={option.value} className={cx('xm-chip', Boolean(option.leading) && 'has-leading')} aria-pressed={option.value === value} onClick={() => onChange(option.value)} data-testid={option.testId}>{option.leading && <span className="xm-chip-lead" aria-hidden="true">{option.leading}</span>}{option.label}{typeof option.count === 'number' && <span className="xm-chip-count">{option.count}</span>}</button>)}</div>;
 }
-export function Tabs({ items, ...props }: BaseProps & { items: Choice[]; value: string; onChange: (value: string) => void; label?: string; activation?: 'manual' | 'automatic' }) { return <Choices {...props} options={items} kind="tabs" />; }
+export function Tabs({ items, variant, ...props }: BaseProps & { items: Choice[]; value: string; onChange: (value: string) => void; variant?: 'underline' | 'pill'; label?: string; activation?: 'manual' | 'automatic' }) { return <Choices {...props} options={items} kind="tabs" variant={variant} />; }
 export function Empty({ icon: Icon, title, description, action, testId }: BaseProps & { icon: Icon; title: ReactNode; description: ReactNode; action?: ReactNode }) {
   return <div className="xm-empty" data-testid={testId}><Icon size={28} aria-hidden="true" /><h3>{title}</h3>{description && <p>{description}</p>}{action && <div className="xm-empty-actions">{action}</div>}</div>;
 }
@@ -94,10 +116,10 @@ type TableRow = Record<string, ReactNode>;
 // rowLabel: what a screen reader announces for a clickable row. Without it the first cell is used when it
 // is plain text; a cell that is an element (a relative time, a styled id) would read as "[object Object]",
 // so the row key stands in instead.
-export function Table({ columns, rows, rowKey, rowLabel, onRowClick, empty, testId, label }: BaseProps & { columns: Array<{ key: string; label: string }>; rows: TableRow[]; rowKey: (row: TableRow) => string; rowLabel?: (row: TableRow) => string; onRowClick?: (row: TableRow) => void; empty: ReactNode; label?: string }) {
+export function Table({ columns, rows, rowKey, rowLabel, onRowClick, empty, testId, label }: BaseProps & { columns: Array<{ key: string; label: string; align?: 'left' | 'right' }>; rows: TableRow[]; rowKey: (row: TableRow) => string; rowLabel?: (row: TableRow) => string; onRowClick?: (row: TableRow) => void; empty: ReactNode; label?: string }) {
   const accessibleName = (row: TableRow) => { const first = row[columns[0]?.key]; return rowLabel?.(row) ?? (typeof first === 'string' || typeof first === 'number' ? String(first) : rowKey(row)); };
   const isAction = (target: EventTarget | null, row: EventTarget) => target instanceof HTMLElement && target !== row && Boolean(target.closest('button, a, input, select, textarea'));
-  return <div className="xm-table-wrap" data-testid={testId}>{rows.length ? <table aria-label={label}><thead><tr>{columns.map(column => <th scope="col" key={column.key}>{column.label}</th>)}</tr></thead><tbody>{rows.map(row => <tr key={rowKey(row)} tabIndex={onRowClick ? 0 : undefined} aria-label={onRowClick ? accessibleName(row) : undefined} onClick={event => { if (!isAction(event.target, event.currentTarget)) onRowClick?.(row); }} onKeyDown={event => { if (onRowClick && event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); onRowClick(row); } }}>{columns.map(column => <td key={column.key}>{row[column.key]}</td>)}</tr>)}</tbody></table> : <Empty icon={Archive} title={empty} description="" />}</div>;
+  return <div className="xm-table-wrap" data-testid={testId}>{rows.length ? <table aria-label={label}><thead><tr>{columns.map(column => <th scope="col" key={column.key} className={column.align === 'right' ? 'is-num' : undefined}>{column.label}</th>)}</tr></thead><tbody>{rows.map(row => <tr key={rowKey(row)} tabIndex={onRowClick ? 0 : undefined} aria-label={onRowClick ? accessibleName(row) : undefined} onClick={event => { if (!isAction(event.target, event.currentTarget)) onRowClick?.(row); }} onKeyDown={event => { if (onRowClick && event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); onRowClick(row); } }}>{columns.map(column => <td key={column.key} className={column.align === 'right' ? 'is-num' : undefined}>{row[column.key]}</td>)}</tr>)}</tbody></table> : <Empty icon={Archive} title={empty} description="" />}</div>;
 }
 export function PageHead({ title, lead, actions, testId }: BaseProps & { title: ReactNode; lead?: ReactNode; actions?: ReactNode }) { return <header className="xm-page-head" data-testid={testId}><div className="xm-page-head-copy"><h1>{title}</h1>{lead && <p>{lead}</p>}</div>{actions && <div className="xm-page-head-actions">{actions}</div>}</header>; }
 export function Toolbar({ left, search, right, testId }: BaseProps & { left?: ReactNode; search?: ReactNode; right?: ReactNode }) { return <div className="xm-toolbar" data-testid={testId}>{left && <div className="xm-toolbar-left">{left}</div>}{search && <div className="xm-toolbar-search">{search}</div>}{right && <div className="xm-toolbar-right">{right}</div>}</div>; }

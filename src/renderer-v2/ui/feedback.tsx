@@ -59,19 +59,29 @@ export function ToastProvider({ children, testId }: BaseProps & { children: Reac
 // Each toast owns its countdown so hovering one pauses only that one; the
 // remaining time survives the pause instead of restarting from the full length.
 function TimedToast({ id, text, tone, action, onDismiss }: { id: number; text: string; tone: Tone; action?: ToastAction; onDismiss: (id: number) => void }) {
-  const [paused, setPaused] = useState(false); const remaining = useRef(toastDurationMs(text, tone, Boolean(action)));
+  const [paused, setPaused] = useState(false); const [exiting, setExiting] = useState(false); const remaining = useRef(toastDurationMs(text, tone, Boolean(action)));
+  const exitTimer = useRef<number | undefined>(undefined);
+  const triggerDismiss = useCallback(() => {
+    const root = document.documentElement;
+    const reduced = root.dataset.reducedMotion === 'true' || root.dataset.systemReducedMotion === 'true' || root.dataset.reduceMotion === '1';
+    if (reduced) { onDismiss(id); return; }
+    setExiting(true);
+    const scale = Number.parseFloat(getComputedStyle(root).getPropertyValue('--motion-scale')) || 1;
+    exitTimer.current = window.setTimeout(() => onDismiss(id), Math.round(135 * scale));
+  }, [id, onDismiss]);
+  useEffect(() => () => { if (exitTimer.current !== undefined) window.clearTimeout(exitTimer.current); }, []);
   useEffect(() => {
-    if (paused || remaining.current === null) return;
-    const startedAt = Date.now(); const timer = window.setTimeout(() => onDismiss(id), remaining.current);
+    if (paused || exiting || remaining.current === null) return;
+    const startedAt = Date.now(); const timer = window.setTimeout(triggerDismiss, remaining.current);
     return () => { window.clearTimeout(timer); if (remaining.current !== null) remaining.current = Math.max(0, remaining.current - (Date.now() - startedAt)); };
-  }, [id, onDismiss, paused]);
+  }, [exiting, paused, triggerDismiss]);
   const sticky = remaining.current === null;
-  return <Toast text={text} tone={tone} action={action && { label: action.label, onClick: () => action.onSelect(() => onDismiss(id)) }} onDismiss={sticky ? () => onDismiss(id) : undefined} onPause={() => setPaused(true)} onResume={() => setPaused(false)} />;
+  return <Toast text={text} tone={tone} exiting={exiting} action={action && { label: action.label, onClick: () => action.onSelect(triggerDismiss) }} onDismiss={sticky ? triggerDismiss : undefined} onPause={() => setPaused(true)} onResume={() => setPaused(false)} />;
 }
 // v4: the mark mirrors the tone (done, heads-up, needs attention) so a toast in
 // the corner of the eye says which kind it is before it is read.
-export function Toast({ text, tone = 'neutral', action, onDismiss, onPause, onResume, testId }: BaseProps & { text: ReactNode; tone?: Tone; action?: { label: string; onClick: () => void }; onDismiss?: () => void; onPause?: () => void; onResume?: () => void }) {
+export function Toast({ text, tone = 'neutral', exiting = false, action, onDismiss, onPause, onResume, testId }: BaseProps & { text: ReactNode; tone?: Tone; exiting?: boolean; action?: { label: string; onClick: () => void }; onDismiss?: () => void; onPause?: () => void; onResume?: () => void }) {
   const t = useUiText(); const Mark = tone === 'ok' ? Check : tone === 'warn' || tone === 'bad' ? TriangleAlert : Info;
-  return <div className={'xm-toast xm-tone-' + tone} data-testid={testId} role="status" onMouseEnter={onPause} onMouseLeave={onResume} onFocus={onPause} onBlur={onResume}><Mark size={15} strokeWidth={2.3} aria-hidden="true" /><span>{text}</span>{action && <button className="xm-toast-action" onClick={action.onClick} type="button">{action.label}</button>}{onDismiss && <button className="xm-toast-close" aria-label={t('close')} onClick={onDismiss} type="button"><X size={14} aria-hidden="true" /></button>}</div>;
+  return <div className={'xm-toast xm-tone-' + tone + (exiting ? ' is-exiting' : '')} data-testid={testId} role="status" onMouseEnter={onPause} onMouseLeave={onResume} onFocus={onPause} onBlur={onResume}><Mark size={15} strokeWidth={2.3} aria-hidden="true" /><span>{text}</span>{action && <button className="xm-toast-action" onClick={action.onClick} type="button">{action.label}</button>}{onDismiss && <button className="xm-toast-close" aria-label={t('close')} onClick={onDismiss} type="button"><X size={14} aria-hidden="true" /></button>}</div>;
 }
 export function useToast() { return useContext(ToastContext); }

@@ -36,13 +36,16 @@
   :root:is(.hc, [data-contrast="high"]) .v2-nav-update:hover { filter: none; background: var(--accent-2); }
   /* Selected states that were only a faint tint get a solid marker as well. */
   :root:is(.hc, [data-contrast="high"]) .v2-nav-item.is-active { box-shadow: inset 3px 0 0 var(--accent), inset 0 0 0 1px var(--accent); }
-  :root:is(.hc, [data-contrast="high"]) .xm-segment button.is-active { box-shadow: inset 0 0 0 2px var(--text); }
+  :root:is(.hc, [data-contrast="high"]) .xm-choice-indicator { display: none; }
+  :root:is(.hc, [data-contrast="high"]) :is(.xm-segment, .xm-tabs-pill) button.is-active { background: var(--seg-on); box-shadow: inset 0 0 0 2px var(--text); }
+  :root:is(.hc, [data-contrast="high"]) .xm-tabs:not(.xm-tabs-pill) button.is-active { border-bottom-color: var(--gold); }
   :root:is(.hc, [data-contrast="high"]) .v2-business-subnav button.is-active { box-shadow: inset 3px 0 0 var(--accent); }
   :root:is(.hc, [data-contrast="high"]) .v2-command-results [aria-selected='true'] { box-shadow: inset 0 0 0 1px var(--accent); }
   :root:is(.hc, [data-contrast="high"]) .v2-tutorial-group button[aria-current='page'] { border-color: var(--accent); }
   /* Decorative layers that sit under text. */
   :root:is(.hc, [data-contrast="high"]) .v2-sidebar { background: var(--rail); }
   :root:is(.hc, [data-contrast="high"]) .v2-workspace-starfield { display: none; }
+  :root:is(.hc, [data-contrast="high"]) :is(.xm-menu-pop, .xm-popover-panel, .xm-tooltip-panel, .xm-modal::backdrop) { backdrop-filter: none; }
 }
 
 /* 2. Windows high-contrast themes ------------------------------------------ */
@@ -65,8 +68,9 @@
   /* Selected states were background tints; repaint them with the system selection
      pair. Forced colors also paints a Canvas backplate behind every text run, which
      would hide HighlightText, so these rows opt out and name every color themselves. */
-  :root :is(.v2-nav-item.is-active, .xm-segment button.is-active, .v2-business-subnav button.is-active, .v2-command-results [aria-selected='true'], .v2-tutorial-group button[aria-current='page']) { forced-color-adjust: none; background: Highlight; color: HighlightText; border-color: Highlight; box-shadow: none; }
-  :root :is(.v2-nav-item.is-active, .xm-segment button.is-active, .v2-business-subnav button.is-active, .v2-command-results [aria-selected='true'], .v2-tutorial-group button[aria-current='page']) * { color: inherit; }
+  :root .xm-choice-indicator { display: none; }
+  :root :is(.v2-nav-item.is-active, .xm-segment button.is-active, .xm-tabs-pill button.is-active, .v2-business-subnav button.is-active, .v2-command-results [aria-selected='true'], .v2-tutorial-group button[aria-current='page']) { forced-color-adjust: none; background: Highlight; color: HighlightText; border-color: Highlight; box-shadow: none; }
+  :root :is(.v2-nav-item.is-active, .xm-segment button.is-active, .xm-tabs-pill button.is-active, .v2-business-subnav button.is-active, .v2-command-results [aria-selected='true'], .v2-tutorial-group button[aria-current='page']) * { color: inherit; }
   :root .v2-nav-badge { forced-color-adjust: auto; border: 1px solid CanvasText; }
   /* The update entry's gold fill and the update dot are both dropped. */
   :root .v2-nav-update { border: 2px solid ButtonText; }
@@ -90,6 +94,9 @@
   :root :is(.xm-progress-bar, .xm-progress-bar.xm-tone-accent) { background: Highlight; }
   /* Status dots are currentColor fills. */
   :root .xm-pill i, :root .xm-pill.xm-tone-neutral i, :root .v2-dot, :root .v2-dot.is-ok, :root .v2-dot.is-warn, :root .xm-field small.xm-field-caps::before { background: CanvasText; }
-  /* The custom select arrow is a gradient background; let the native one draw. */
+  /* The custom select arrow is hidden in forced colors so the native one draws cleanly. */
   :root .xm-field select { appearance: auto; background-image: none; }
+  :root .xm-field select::picker-icon { display: block; content: normal; }
+  :root .xm-select-chevron { display: none; }
+  :root :is(.xm-menu-pop, .xm-popover-panel, .xm-tooltip-panel, .xm-modal::backdrop) { backdrop-filter: none; }
 }

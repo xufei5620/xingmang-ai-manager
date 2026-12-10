@@ -29,8 +29,8 @@ function outsideDialogBounds(element: HTMLElement, clientX: number, clientY: num
   return clientX < bounds.left || clientX > bounds.right || clientY < bounds.top || clientY > bounds.bottom;
 }
 function Modal({ open, title, subtitle, onClose, notice, footer, dirty, initialFocus, children, testId, busy, headless, closeTestId, kind, width = 480 }: ModalProps & { kind: 'dialog' | 'drawer'; width?: 480 | 640 }) {
-  const ref = useRef<HTMLElement | null>(null); const returnFocus = useRef<HTMLElement | null>(null); const content = useRef<HTMLDivElement>(null); const backdropDown = useRef(false);
-  const [confirmDiscard, setConfirmDiscard] = useState(false); const [nudge, setNudge] = useState(0); const titleId = useId(); const subtitleId = useId(); const t = useUiText();
+  const ref = useRef<HTMLElement | null>(null); const returnFocus = useRef<HTMLElement | null>(null); const content = useRef<HTMLDivElement>(null); const bodyRef = useRef<HTMLDivElement>(null); const backdropDown = useRef(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false); const [nudge, setNudge] = useState(0); const [scrollEdge, setScrollEdge] = useState<{ top: boolean; bottom: boolean }>({ top: false, bottom: false }); const titleId = useId(); const subtitleId = useId(); const t = useUiText();
   const current = useRef({ onClose, dirty, busy, confirmDiscard }); current.current = { onClose, dirty, busy, confirmDiscard };
   const modal = kind === 'dialog'; const setNode = useCallback((node: HTMLElement | null) => { ref.current = node; }, []);
   const pendingAfter = useRef<(() => void) | null>(null);
@@ -133,13 +133,26 @@ function Modal({ open, title, subtitle, onClose, notice, footer, dirty, initialF
     if (confirmDiscard) ref.current?.querySelector<HTMLButtonElement>('[data-keep-editing]')?.focus();
     else if (refocusForm.current) { refocusForm.current = false; (initialFocus?.current ?? (content.current && focusable(content.current)[0]) ?? ref.current)?.focus(); }
   }, [confirmDiscard, nudge, initialFocus]);
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    if (!open || !body) { setScrollEdge({ top: false, bottom: false }); return; }
+    const syncEdge = () => {
+      const top = body.scrollTop > 2;
+      const bottom = body.scrollHeight - body.clientHeight - body.scrollTop > 2;
+      setScrollEdge(prev => prev.top === top && prev.bottom === bottom ? prev : { top, bottom });
+    };
+    syncEdge();
+    const observer = new ResizeObserver(syncEdge); observer.observe(body);
+    body.addEventListener('scroll', syncEdge, { passive: true });
+    return () => { observer.disconnect(); body.removeEventListener('scroll', syncEdge); };
+  }, [open, children]);
   if (!open) return null;
   const discard = () => { const after = pendingAfter.current; pendingAfter.current = null; setConfirmDiscard(false); onClose(); after?.(); };
   const className = 'xm-modal xm-' + kind + ' xm-dialog-' + width + (headless ? ' xm-dialog-headless' : '');
   const inner = <>
     {headless ? <h2 id={titleId} className="xm-visually-hidden">{title}</h2> : <header><h2 id={titleId}>{title}</h2><button type="button" data-modal-close="true" className="xm-icon-btn" aria-label={t('close')} onClick={() => requestClose()} disabled={busy} data-testid={closeTestId}><X size={16} aria-hidden="true" /></button></header>}
     {!headless && subtitle && <p id={subtitleId} className="xm-dialog-sub">{subtitle}</p>}
-    <div ref={content} className="xm-modal-content"><div className="xm-dialog-body">{children}</div>{notice && <div className="xm-dialog-notice">{notice}</div>}{footer && <footer hidden={confirmDiscard}>{footer}</footer>}</div>
+    <div ref={content} className="xm-modal-content"><div ref={bodyRef} className="xm-dialog-body" data-scroll-top={scrollEdge.top ? 'true' : undefined} data-scroll-bottom={scrollEdge.bottom ? 'true' : undefined}>{children}</div>{notice && <div className="xm-dialog-notice">{notice}</div>}{footer && <footer hidden={confirmDiscard}>{footer}</footer>}</div>
     {confirmDiscard && <div key={nudge} className={'xm-leave-bar' + (nudge ? ' is-nudged' : '')} role="alert"><TriangleAlert size={15} aria-hidden="true" /><span>{t('discardTitle')}</span><Button size="sm" variant="secondary" data-keep-editing="true" onClick={cancelDiscard}>{t('keepEditing')}</Button><Button size="sm" variant="danger" onClick={discard}>{t('discard')}</Button></div>}
   </>;
   const provided = <DialogCloseContext.Provider value={requestClose}>{inner}</DialogCloseContext.Provider>;

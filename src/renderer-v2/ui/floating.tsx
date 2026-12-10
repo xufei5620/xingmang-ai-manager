@@ -15,15 +15,24 @@ function Trigger({ anchor, open, id, kind, label, toggle }: { anchor: ReactNode;
 function useFloating(open: boolean, onClose?: () => void, align: 'start' | 'end' = 'end') {
   const anchor = useRef<HTMLSpanElement>(null); const panel = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState<CSSProperties>({ visibility: 'hidden' });
+  const [side, setSide] = useState<'bottom' | 'top'>('bottom');
   const latest = useRef(onClose); latest.current = onClose;
   useLayoutEffect(() => {
     if (!open || !panel.current || !anchor.current) return;
     const element = panel.current; element.setAttribute('popover', 'manual'); element.showPopover();
     const place = () => {
-      const trigger = anchor.current!.getBoundingClientRect(); const bounds = element.getBoundingClientRect();
-      const left = Math.max(8, Math.min(align === 'start' ? trigger.left : trigger.right - bounds.width, window.innerWidth - bounds.width - 8));
-      const top = trigger.bottom + 6 + bounds.height <= window.innerHeight - 8 ? trigger.bottom + 6 : Math.max(8, trigger.top - bounds.height - 6);
-      setPosition({ left, top, visibility: 'visible' });
+      const trigger = anchor.current!.getBoundingClientRect();
+      const width = element.offsetWidth || element.getBoundingClientRect().width;
+      const height = element.offsetHeight || element.getBoundingClientRect().height;
+      const spaceBelow = Math.max(0, window.innerHeight - trigger.bottom - 14);
+      const spaceAbove = Math.max(0, trigger.top - 14);
+      const openAbove = height > spaceBelow && spaceAbove > spaceBelow;
+      const maxHeight = Math.max(120, Math.floor(openAbove ? spaceAbove : spaceBelow));
+      const usedHeight = Math.min(height, maxHeight);
+      const left = Math.max(8, Math.min(align === 'start' ? trigger.left : trigger.right - width, window.innerWidth - width - 8));
+      const top = openAbove ? Math.max(8, trigger.top - usedHeight - 6) : Math.min(trigger.bottom + 6, Math.max(8, window.innerHeight - usedHeight - 8));
+      setSide(openAbove ? 'top' : 'bottom');
+      setPosition({ left, top, maxHeight, visibility: 'visible' });
     };
     place(); const observer = new ResizeObserver(place); observer.observe(element);
     window.addEventListener('resize', place); window.addEventListener('scroll', place, true);
@@ -36,7 +45,7 @@ function useFloating(open: boolean, onClose?: () => void, align: 'start' | 'end'
     return () => document.removeEventListener('pointerdown', outside, true);
   }, [open]);
   const restore = () => anchor.current?.querySelector<HTMLButtonElement>('button')?.focus();
-  return { anchor, panel, position, restore };
+  return { anchor, panel, position, side, restore };
 }
 // description: a second, quieter line under the label. checked: the item is one of a set of choices
 // (menuitemradio) and this says whether it is the current one; leaving it out keeps a plain menuitem.
@@ -55,7 +64,7 @@ export function Menu({ items, anchor, testId, label, heading, align, panelClassN
   const entries = items === 'divider' ? [] : items;
   const close = (restore = true) => { setOpen(false); if (restore) float.restore(); };
   useEffect(() => { if (open && float.position.visibility === 'visible' && float.panel.current) focusable(float.panel.current)[0]?.focus(); }, [open, float.position.visibility]);
-  return <span className="xm-menu" data-testid={testId} ref={float.anchor}><Trigger anchor={anchor} open={open} id={id} kind="menu" label={label} toggle={() => setOpen(value => !value)} />{open && <div id={id} ref={float.panel} className={panelClassName ? 'xm-menu-pop ' + panelClassName : 'xm-menu-pop'} style={float.position} role="menu" aria-label={label} onKeyDown={event => {
+  return <span className="xm-menu" data-testid={testId} ref={float.anchor}><Trigger anchor={anchor} open={open} id={id} kind="menu" label={label} toggle={() => setOpen(value => !value)} />{open && <div id={id} ref={float.panel} className={panelClassName ? 'xm-menu-pop ' + panelClassName : 'xm-menu-pop'} data-side={float.side} style={float.position} role="menu" aria-label={label} onKeyDown={event => {
     if (event.nativeEvent.isComposing) return;
     const options = focusable(event.currentTarget); const current = options.indexOf(document.activeElement as HTMLElement);
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); }
@@ -73,7 +82,7 @@ export function Popover({ anchor, title, children, onClose, testId, label }: Bas
   const close = (restore = true) => { setOpen(false); onClose?.(); if (restore) float.restore(); };
   const float = useFloating(open, () => close(false));
   useEffect(() => { if (open && float.position.visibility === 'visible' && float.panel.current) (focusable(float.panel.current)[0] ?? float.panel.current).focus(); }, [open, float.position.visibility]);
-  return <span className="xm-popover" ref={float.anchor} data-testid={testId}><Trigger anchor={anchor} open={open} id={id} kind="dialog" label={label ?? t('popover')} toggle={() => { if (open) close(); else setOpen(true); }} />{open && <div id={id} tabIndex={-1} ref={float.panel} className="xm-popover-panel" style={float.position} role="dialog" aria-label={typeof title === 'string' ? title : label ?? t('popover')} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); } }}>{title && <header><strong>{title}</strong><button type="button" className="xm-icon-btn" aria-label={t('close')} onClick={() => close()}><X size={16} aria-hidden="true" /></button></header>}{children}</div>}</span>;
+  return <span className="xm-popover" ref={float.anchor} data-testid={testId}><Trigger anchor={anchor} open={open} id={id} kind="dialog" label={label ?? t('popover')} toggle={() => { if (open) close(); else setOpen(true); }} />{open && <div id={id} tabIndex={-1} ref={float.panel} className="xm-popover-panel" data-side={float.side} style={float.position} role="dialog" aria-label={typeof title === 'string' ? title : label ?? t('popover')} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); } }}>{title && <header><strong>{title}</strong><button type="button" className="xm-icon-btn" aria-label={t('close')} onClick={() => close()}><X size={16} aria-hidden="true" /></button></header>}{children}</div>}</span>;
 }
 export type ChoiceOption = { value: string; label: string; hint?: string; disabled?: boolean };
 export type ChoiceSection = { label: string; value: string; options: ChoiceOption[]; onChange: (value: string) => void; keepOpen?: boolean; empty?: ReactNode; testId?: string };
@@ -92,7 +101,7 @@ export function ChoiceMenu({ anchor, label, sections, actions = [], onOpen, alig
   }, [open, float.position.visibility]);
   const pick = (section: ChoiceSection, value: string) => { if (!section.keepOpen) close(); section.onChange(value); };
   const run = (action: ChoiceAction) => { if (!action.keepOpen) close(); action.onSelect(); };
-  return <span className="xm-menu" data-testid={testId} ref={float.anchor}><Trigger anchor={anchor} open={open} id={id} kind="menu" label={label} toggle={() => { if (!open) onOpen?.(); setOpen(value => !value); }} />{open && <div id={id} ref={float.panel} className="xm-menu-pop xm-choice-menu" style={float.position} role="menu" aria-label={label} onKeyDown={event => menuKeys(event, close, search.current)}>
+  return <span className="xm-menu" data-testid={testId} ref={float.anchor}><Trigger anchor={anchor} open={open} id={id} kind="menu" label={label} toggle={() => { if (!open) onOpen?.(); setOpen(value => !value); }} />{open && <div id={id} ref={float.panel} className="xm-menu-pop xm-choice-menu" data-side={float.side} style={float.position} role="menu" aria-label={label} onKeyDown={event => menuKeys(event, close, search.current)}>
     {sections.map((section, index) => <div key={index} role="group" aria-label={section.label} data-testid={section.testId}>
       {index > 0 && <hr role="separator" />}
       <div className="xm-menu-heading" aria-hidden="true">{section.label}</div>
