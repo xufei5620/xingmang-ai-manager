@@ -31,7 +31,7 @@ const MAX_SAME_NAME_FILES = 99
 // 默认只用 OpenAI 的 gpt-image 系列；Nano Banana 和 Grok 要点名才用，只走图片模型分组的 Key。
 const OPENAI_IMAGE_MODEL_PATTERN = /^gpt-image-[a-z0-9][a-z0-9._-]{0,63}$/i
 const RETIRED_OPENAI_IMAGE_MODEL_PATTERN = /^gpt-image-1(?:[.-]|$)/i
-const GEMINI_IMAGE_MODEL_PATTERN = /^(?:nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
+const GEMINI_IMAGE_MODEL_PATTERN = /^(?:(?:gemini-)?nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
 const GROK_IMAGE_MODEL_PATTERN = /^grok-imagine-image(?:-[a-z0-9][a-z0-9._-]{0,63})?$/i
 // 谷歌的正式型号名在图片模型分组里叫另一个名字（2026-12-10 站上上架 nano-banana-3、nano-banana-2.1）。谷歌型号只用
 // 图片模型分组的 Key，发请求前换成站上的名字；不换的话站上回「无可用渠道」。与技能脚本一致，测试钉住。

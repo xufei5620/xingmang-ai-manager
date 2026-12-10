@@ -119,8 +119,8 @@ describe('shared image settings', () => {
     expect(applySharedImageSettings(current, null, catalog, context)).toBe(current)
     const text = imageSettings({ mode: 'text', model: 'gpt-5.6-sol', group: 'default' })
     expect(applySharedImageSettings(text, remembered, catalog, context)).toBe(text)
-    // The remembered group no longer carries the model: the conversation's own group if it does, else the picture group.
-    expect(applySharedImageSettings(current, { ...remembered, group: '没了的分组' }, catalog, context)).toMatchObject({ model: 'gpt-image-2', group: 'default' })
+    // The remembered group no longer carries the model: the picture group, even over the conversation's own group (yoyo 2026-12-10).
+    expect(applySharedImageSettings(current, { ...remembered, group: '没了的分组' }, catalog, context)).toMatchObject({ model: 'gpt-image-2', group: '图片模型' })
     expect(applySharedImageSettings({ ...current, group: '也没了' }, { ...remembered, group: '没了的分组' }, catalog, context)).toMatchObject({ model: 'gpt-image-2', group: '图片模型' })
     // The remembered model is not on the list right now: the conversation keeps its own, the options still follow and are fitted to it.
     expect(applySharedImageSettings(current, { ...remembered, model: 'gone-image-model' }, catalog, context)).toEqual({ ...current, size: 'auto', quality: 'auto', imageResolution: '1K' })

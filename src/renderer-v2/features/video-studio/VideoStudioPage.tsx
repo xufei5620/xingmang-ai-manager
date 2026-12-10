@@ -4,7 +4,9 @@ import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
 import { BrandIcon, Button, Card, ChoiceMenu, Confirm, Dialog, Empty, Input, Menu, Notice, Pill, Progress, Select, Switch, Textarea } from '../../ui'
 import { dollars } from '../../business-common'
 import { useSharedBalanceSelector } from '../app/balance-context'
-import { chatModelVendor, chatModelVendors, pickChatGroup, type ChatCatalogEntry, type ChatSite } from '../chat/state'
+import { chatModelMenuSections } from '../chat/model-menu'
+import { chatModelDisplayName } from '../chat/model-names'
+import { isChatImageGroup, pickChatGroup, type ChatCatalogEntry, type ChatSite } from '../chat/state'
 import { isVideoStudioCaptionPosition, isVideoStudioCaptionSize, videoStudioCaptionPositions, videoStudioCaptionSizes } from './captions'
 import {
   canAddVideoStudioShot,
@@ -269,9 +271,8 @@ function ModelPicker({ studio, kind }: { studio: VideoStudioController, kind: 't
   const mode = kind === 'text' ? 'text' : 'image'
   const names = modelPickerNames[kind]
   const preparing = studio.catalogLoading || Object.values(studio.preparations).some((preparation) => preparation.phase === 'loading')
-  const label = model || (preparing ? '正在读取模型' : '暂无可用模型')
-  const billing = (entry: ChatCatalogEntry) => entry.model === model && entry.groups.includes(group) ? group : pickChatGroup(entry.groups, { current: group, mode, groups: studio.groups, site: studio.site })
-  const vendors = chatModelVendors.map((vendor) => ({ vendor, entries: catalog.filter((entry) => chatModelVendor(entry.model) === vendor) })).filter((section) => section.entries.length > 0)
+  const label = chatModelDisplayName(model) || (preparing ? '正在读取模型' : '暂无可用模型')
+  const billing = (entry: ChatCatalogEntry) => pickChatGroup(entry.groups, { current: group, mode, groups: studio.groups, site: studio.site })
   const select = (value: string) => {
     const entry = catalog.find((item) => item.model === value)
     if (!entry) return
@@ -279,13 +280,14 @@ function ModelPicker({ studio, kind }: { studio: VideoStudioController, kind: 't
     else studio.selectVideoModel(entry.model, billing(entry))
   }
   const empty = preparing ? '正在读取模型' : studio.catalogError || names.empty
+  const vendors = chatModelMenuSections(catalog, { value: model, onChange: select, inImageGroup: kind === 'text' ? undefined : (name) => isChatImageGroup(name, studio.groups) })
   const sections = vendors.length
-    ? vendors.map(({ vendor, entries }) => ({ label: vendor, value: model, options: entries.map((entry) => ({ value: entry.model, label: entry.model, hint: `${billing(entry)}分组` })), onChange: select }))
+    ? vendors
     : [{ label: '模型', value: '', options: [], empty, onChange: () => undefined }]
   return <div className="video-studio-model">
     <span>{names.title}</span>
     <ChoiceMenu label={names.menu} align="start" testId={`video-${kind}-model-menu`}
-      anchor={<Button size="sm" iconRight={ChevronDown} disabled={studio.busy} title={[group, model].filter(Boolean).join(' · ') || undefined} data-model={model} data-group={group} testId={`video-${kind}-model`}><span aria-hidden="true"><BrandIcon model={model} size={16} /></span><span className="video-studio-model-name">{label}</span></Button>}
+      anchor={<Button size="sm" iconRight={ChevronDown} disabled={studio.busy} title={model || undefined} data-model={model} data-group={group} testId={`video-${kind}-model`}><span aria-hidden="true"><BrandIcon model={model} size={16} /></span><span className="video-studio-model-name">{label}</span></Button>}
       sections={sections} actions={[{ label: '刷新模型', icon: RefreshCw, loading: preparing, keepOpen: true, onSelect: () => void studio.refreshModels(), testId: `video-${kind}-model-refresh` }]} />
   </div>
 }
