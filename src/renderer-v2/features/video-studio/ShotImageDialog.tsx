@@ -11,7 +11,7 @@ import { ImageOptionMenus } from '../chat/ImageOptions'
 import { fitImageOptions, readSharedImageSettings, writeSharedImageSettings, type ImageOptionValues } from '../chat/image-settings'
 import { chatModelMenuSections } from '../chat/model-menu'
 import { chatModelDisplayName } from '../chat/model-names'
-import { customImageSizeRule, pickChatGroup, type ChatCatalogEntry } from '../chat/state'
+import { customImageSizeRule, isChatImageGroup, pickChatGroup, type ChatCatalogEntry } from '../chat/state'
 import { videoStudioImageModelChoice, videoStudioImageOptions, videoStudioImageSettingsToShare, videoStudioPlainText, type VideoStudioImageDraft, type VideoStudioSettings } from './project'
 import { videoStudioPerCallUsd, videoStudioQuoteText } from './prices'
 import { videoStudioErrorMessage, type VideoStudioController } from './useVideoStudio'
@@ -69,7 +69,7 @@ export function ShotImageDialog({ index, prompt, redrawing, settings, accountSco
   const values = videoStudioImageOptions(model, settings.aspect, shared, touched)
   const sizeRule = capability ? customImageSizeRule({ mode: 'image', model, size: values.size }) : ''
   const preparing = studio.catalogLoading || Object.values(studio.preparations).some((preparation) => preparation.phase === 'loading')
-  const billing = (entry: ChatCatalogEntry) => entry.model === model && entry.groups.includes(group) ? group : pickChatGroup(entry.groups, { current: group, mode: 'image', groups: studio.groups, site: studio.site })
+  const billing = (entry: ChatCatalogEntry) => pickChatGroup(entry.groups, { current: group, mode: 'image', groups: studio.groups, site: studio.site })
   const selectModel = (value: string) => {
     const entry = catalog.find((item) => item.model === value)
     if (!entry) return
@@ -79,7 +79,7 @@ export function ShotImageDialog({ index, prompt, redrawing, settings, accountSco
     // 换了型号：框里改过的尺寸新型号不收就放下，回到按画面挑的那个（同对话里换型号）。
     setTouched(({ size, ...rest }) => size !== undefined && fitImageOptions(entry.model, { ...values, size }).size === size ? { ...rest, size } : rest)
   }
-  const vendors = chatModelMenuSections(catalog, { value: model, onChange: selectModel })
+  const vendors = chatModelMenuSections(catalog, { value: model, onChange: selectModel, inImageGroup: (name) => isChatImageGroup(name, studio.groups) })
   const sections = vendors.length
     ? vendors
     : [{ label: '模型', value: '', options: [], empty: preparing ? '正在读取模型' : studio.catalogError || '暂无可用的图片模型', onChange: () => undefined }]

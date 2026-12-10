@@ -14,7 +14,7 @@ import { failureWithDetail } from '../../business-common'
 import { exportFailureSentence } from '../../operation-error'
 import { PageLoading } from '../app/PageLoading'
 import { canEditImages, canReadImages, canStartVideoFromImage, chatLimits, createChatApi, inspectModel, noImageEditModelMessage, type ChatApi } from './api'
-import { buildChatCatalog, chatAssetSaveErrorMessage, chatCutOffNotice, chatErrorAction, chatExampleDraft, chatExamples, chatErrorMessage, chatModeKeywords, chatModeNames, chatStartModes, draftLengthError, filterConversations, groupConversationList, isConversationTooLongMessage, MAX_CONVERSATION_TITLE_LENGTH, isGenerating, isGeneratingImage, isGeneratingReply, isGeneratingVideo, noImageModelMessage, offlineSendMessage, pendingChatGroups, shouldPasteScreenshot, shouldSendOnEnter, shouldShowLengthNotice, type ChatImageDownloadRetry, type ChatMessage, type ChatMode, type ChatVideoAspect, type ChatWorkspace, type Conversation, chatVideoAspect, modeFilesMessage, noVideoStartImageMessage, offlineReplyNotice, shouldShowOfflineReplyNotice, draftWithPhrase, videoPromptLengthError, videoStartImageLimitMessage } from './state'
+import { buildChatCatalog, chatAssetSaveErrorMessage, chatCutOffNotice, chatErrorAction, chatExampleDraft, chatExamples, chatErrorMessage, chatModeKeywords, chatModeNames, chatStartModes, draftLengthError, filterConversations, groupConversationList, isConversationTooLongMessage, MAX_CONVERSATION_TITLE_LENGTH, isGenerating, isGeneratingImage, isGeneratingReply, isGeneratingVideo, noImageModelMessage, offlineSendMessage, pendingChatGroups, isChatImageGroup, shouldPasteScreenshot, shouldSendOnEnter, shouldShowLengthNotice, type ChatImageDownloadRetry, type ChatMessage, type ChatMode, type ChatVideoAspect, type ChatWorkspace, type Conversation, chatVideoAspect, modeFilesMessage, noVideoStartImageMessage, offlineReplyNotice, shouldShowOfflineReplyNotice, draftWithPhrase, videoPromptLengthError, videoStartImageLimitMessage } from './state'
 import { chatModelMenuSections } from './model-menu'
 import { chatModelDisplayName } from './model-names'
 import { ChatImage } from './ChatImage'
@@ -497,7 +497,7 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
   const modelLabel = !chat.groupsLoaded && chat.groupLoading ? '正在读取模型' : conversation.settings.model && (!selectedModelMissing || selectedGroupMissing) ? chatModelDisplayName(conversation.settings.model) : pendingGroups.size ? '正在准备模型' : !models.length ? '暂无可用模型' : '请选择模型'
   const modelsEmpty = !chat.groupsLoaded && chat.groupLoading ? '正在读取模型' : pendingGroups.size ? '正在准备模型' : allGroupsFailed ? '未获取到模型，请点击「刷新模型」' : !chat.groups.length ? '暂无可用模型' : `暂无可用的${modelKind}模型`
   // 一行是厂商的标加模型名，不写分组（yoyo 2026-12-10）：选了哪个照旧用有它的分组计费（chat.selectModel 里挑）。
-  const vendorSections = chatModelMenuSections(catalog, { value: conversation.settings.model, onChange: (model) => { chat.selectModel(model); setCustomSize(false) }, testIdPrefix: 'chat-model-vendor' })
+  const vendorSections = chatModelMenuSections(catalog, { value: conversation.settings.model, onChange: (model) => { chat.selectModel(model); setCustomSize(false) }, inImageGroup: textMode ? undefined : (group) => isChatImageGroup(group, chat.groups), testIdPrefix: 'chat-model-vendor' })
   const modelSections = vendorSections.length ? vendorSections : [{ label: '模型', value: '', options: [], empty: modelsEmpty, onChange: () => undefined, testId: 'chat-model-options' }]
   const refreshModels = async () => {
     const ticket = owner.capture()

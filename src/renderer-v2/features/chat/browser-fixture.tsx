@@ -18,6 +18,7 @@ document.documentElement.dataset.os = query.get('os') ?? 'win'
 document.body.style.margin = '0'
 document.body.style.height = '100vh'
 document.getElementById('root')!.style.height = '100%'
+// ?realModels：照线上账号那几个分组摆的一份型号清单，只给截模型菜单的图用（测试不用它）。
 const realModels: Record<string, string[]> = {
   GPT: ['gpt-5.6', 'gpt-6-astra', 'gpt-6-luna', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-image-1', 'gpt-image-2'],
   图片模型: ['gpt-image-2.6-flare', 'gpt-image-2.5-flare', 'gpt-image-2', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst', 'gemini-3.1-flash-image', 'gemini-3-pro-image-preview', 'gemini-3-pro-image', 'gemini-2.5-flash-image', 'grok-imagine-image', 'jimeng_high_aes_general_v21_L'],

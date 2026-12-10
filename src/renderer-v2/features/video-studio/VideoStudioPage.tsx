@@ -6,7 +6,7 @@ import { dollars } from '../../business-common'
 import { useSharedBalanceSelector } from '../app/balance-context'
 import { chatModelMenuSections } from '../chat/model-menu'
 import { chatModelDisplayName } from '../chat/model-names'
-import { pickChatGroup, type ChatCatalogEntry, type ChatSite } from '../chat/state'
+import { isChatImageGroup, pickChatGroup, type ChatCatalogEntry, type ChatSite } from '../chat/state'
 import { isVideoStudioCaptionPosition, isVideoStudioCaptionSize, videoStudioCaptionPositions, videoStudioCaptionSizes } from './captions'
 import {
   canAddVideoStudioShot,
@@ -272,7 +272,7 @@ function ModelPicker({ studio, kind }: { studio: VideoStudioController, kind: 't
   const names = modelPickerNames[kind]
   const preparing = studio.catalogLoading || Object.values(studio.preparations).some((preparation) => preparation.phase === 'loading')
   const label = chatModelDisplayName(model) || (preparing ? '正在读取模型' : '暂无可用模型')
-  const billing = (entry: ChatCatalogEntry) => entry.model === model && entry.groups.includes(group) ? group : pickChatGroup(entry.groups, { current: group, mode, groups: studio.groups, site: studio.site })
+  const billing = (entry: ChatCatalogEntry) => pickChatGroup(entry.groups, { current: group, mode, groups: studio.groups, site: studio.site })
   const select = (value: string) => {
     const entry = catalog.find((item) => item.model === value)
     if (!entry) return
@@ -280,7 +280,7 @@ function ModelPicker({ studio, kind }: { studio: VideoStudioController, kind: 't
     else studio.selectVideoModel(entry.model, billing(entry))
   }
   const empty = preparing ? '正在读取模型' : studio.catalogError || names.empty
-  const vendors = chatModelMenuSections(catalog, { value: model, onChange: select })
+  const vendors = chatModelMenuSections(catalog, { value: model, onChange: select, inImageGroup: kind === 'text' ? undefined : (name) => isChatImageGroup(name, studio.groups) })
   const sections = vendors.length
     ? vendors
     : [{ label: '模型', value: '', options: [], empty, onChange: () => undefined }]

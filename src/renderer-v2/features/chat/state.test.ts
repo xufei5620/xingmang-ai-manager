@@ -71,6 +71,31 @@ describe('v2 chat request transitions', () => {
     expect(pickChatGroup([], { current: 'GPT', mode: 'text', groups })).toBe('')
   })
 
+  it('moves a picture or video conversation onto the image group whenever that group offers the model', () => {
+    // yoyo 2026-12-10: the image group bills pictures; a conversation still on another group that also has the model moves over.
+    const groups = [{ name: 'GPT', ratio: 1 }, { name: 'Gemini', ratio: 1 }, { name: '图片模型', ratio: 1 }]
+    expect(pickChatGroup(['Gemini', '图片模型'], { current: 'Gemini', mode: 'image', groups })).toBe('图片模型')
+    expect(pickChatGroup(['GPT', '图片模型'], { current: 'GPT', mode: 'video', groups })).toBe('图片模型')
+    expect(pickChatGroup(['Gemini', '图片模型'], { current: '图片模型', mode: 'image', groups })).toBe('图片模型')
+    // No image group carries it: the conversation keeps its own group.
+    expect(pickChatGroup(['GPT', 'Gemini'], { current: 'Gemini', mode: 'image', groups })).toBe('Gemini')
+    // Chat is untouched: the conversation's group still comes first.
+    expect(pickChatGroup(['GPT', '图片模型'], { current: 'GPT', mode: 'text', groups })).toBe('GPT')
+  })
+
+  it('swaps a remembered Gemini-only picture model for the same model the image group lists under another name', () => {
+    const groups = [{ name: 'Gemini', ratio: 1 }, { name: '图片模型', ratio: 1 }]
+    const catalog = [{ model: 'gemini-3-pro-image', groups: ['Gemini'] }, { model: 'nano-banana-pro', groups: ['图片模型'] }, { model: 'gemini-3.1-flash-image', groups: ['Gemini', '图片模型'] }]
+    const image = (model: string, group: string) => ({ ...defaultChatSettings(), mode: 'image' as const, model, group })
+    const context = { pending: new Set<string>(), groups }
+    expect(settleChatModel(image('gemini-3-pro-image', 'Gemini'), catalog, context)).toEqual({ model: 'nano-banana-pro', group: '图片模型' })
+    expect(settleChatModel(image('gemini-3.1-flash-image', 'Gemini'), catalog, context)).toEqual({ model: 'gemini-3.1-flash-image', group: '图片模型' })
+    // The image group has not answered yet: nothing to swap to, so the conversation stays until it does.
+    expect(settleChatModel(image('gemini-3-pro-image', 'Gemini'), [catalog[0]], { pending: new Set(['图片模型']), groups })).toEqual({ model: 'gemini-3-pro-image', group: 'Gemini' })
+    // A chat conversation never swaps models.
+    expect(settleChatModel({ ...image('gemini-3-pro-image', 'Gemini'), mode: 'text' }, catalog, context)).toEqual({ model: 'gemini-3-pro-image', group: 'Gemini' })
+  })
+
   it('prefers the image group the main process marks once the image group is renamed', () => {
     const groups = [{ name: 'default', ratio: 1 }, { name: 'GPT', ratio: 1 }, { name: '画图', ratio: 2, image: true }]
     expect(pickChatGroup(['default', 'GPT', '画图'], { current: '', mode: 'image', groups })).toBe('画图')
