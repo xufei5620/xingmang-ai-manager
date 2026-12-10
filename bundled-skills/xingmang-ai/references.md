@@ -22,7 +22,8 @@
 | `gpt-image-2.6-sunburst`、`gpt-image-2.5-sunburst` | 同上 | Images API |
 | `gpt-image-2.6`、`gpt-image-2.5`（不带后缀） | 同上 | Images API。只在图片模型分组有，用 Codex Key 会被拒（503）；一般不要点名，用带 `-flare` 的 |
 | `nano-banana-2`（= `gemini-3.1-flash-image`） | $0.2 | Gemini 原生接口 |
-| `nano-banana-pro` | $0.3，4K $0.4 | Gemini 原生接口（`gemini-3-pro-image` 这个名字站上还没有渠道） |
+| `nano-banana-pro` | $0.3，4K $0.4 | Gemini 原生接口（写 `gemini-3-pro-image` 时脚本换成这个名字） |
+| `nano-banana-3`、`nano-banana-2.1` | 以用量记录为准 | Gemini 原生接口，1K/2K/4K，能改图（写 `gemini-nano-banana-3`、`gemini-nano-banana-2.1` 时脚本换成这两个名字） |
 | `grok-imagine-image` | $0.2 | Images API |
 | `grok-imagine-image-2.0`、`grok-imagine-image-quality` | $0.5 | Images API |
 
