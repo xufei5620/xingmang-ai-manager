@@ -10,6 +10,7 @@ import { rawErrorMessage, speaksChinese, userFacingErrorMessage } from '../../bu
 import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { canEditImages, canReadImages, canStartVideoFromImage, chatLimits, inspectModel, noImageEditModelMessage } from './api'
 import { redactPersistentChatText } from './storage'
+import { chatModelDisplayName } from './model-names'
 
 // video：「视频生成」那一档（融合第 2 步）。老版本读到不认识的档当成「智能对话」。
 export type ChatMode = 'text' | 'image' | 'video'
@@ -233,7 +234,7 @@ export function pickImageEditModel(catalog: readonly ChatCatalogEntry[], group: 
 }
 
 export function imageEditModelSwitchedNotice(model: string): string {
-  return `已切换为支持图片编辑的模型：${model}`
+  return `已切换为支持图片编辑的模型：${chatModelDisplayName(model)}`
 }
 
 export function activeConversation(state: ChatWorkspace): Conversation { return state.conversations.find((item) => item.id === state.activeId) ?? state.draftConversation }
