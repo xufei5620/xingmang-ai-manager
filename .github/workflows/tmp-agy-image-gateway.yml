@@ -1,0 +1,279 @@
+# 临时：用最新版 Antigravity 再核内置生图认不认 gemini-nano-banana-3 / 2.1、几个都列时挑哪个、0.2.26 那种环境变量写法能不能出图；再看桌面端里认得哪些生图型号。核完就删。
+name: tmp-agy-image-gateway
+
+on:
+  push:
+    branches:
+      - claude/project-thread-fvnl2q
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux_amd64
+            exe: agy
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      PROBE_PORT: '18080'
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Download agy
+        id: agy
+        run: |
+          set -u
+          mkdir -p "$RUNNER_TEMP/agy"
+          cd "$RUNNER_TEMP/agy"
+          code=$(curl -sS -o manifest.json -w '%{http_code}' "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${{ matrix.platform }}.json" || true)
+          echo "manifest http $code"
+          if [ "$code" != "200" ]; then echo "no manifest for ${{ matrix.platform }}"; echo "skip=1" >> "$GITHUB_OUTPUT"; exit 0; fi
+          cat manifest.json; echo
+          url=$(node -e "const m=require('./manifest.json');process.stdout.write(m.url)")
+          sha=$(node -e "const m=require('./manifest.json');process.stdout.write(m.sha512.toLowerCase())")
+          curl -sSfL -o artifact "$url"
+          got=$(node -e "const c=require('crypto');process.stdout.write(c.createHash('sha512').update(require('fs').readFileSync('artifact')).digest('hex'))")
+          [ "$got" = "$sha" ] || { echo "sha512 mismatch"; exit 1; }
+          case "$url" in
+            *.tar.gz) tar -xzf artifact; ls -la; f=$(ls | grep -v -E '^(artifact|manifest.json)$' | head -1); mv "$f" "${{ matrix.exe }}" ;;
+            *) mv artifact "${{ matrix.exe }}" ;;
+          esac
+          chmod +x "${{ matrix.exe }}"
+          ls -la
+          echo "skip=0" >> "$GITHUB_OUTPUT"
+
+      - name: Image model names and config fields inside agy
+        if: steps.agy.outputs.skip == '0'
+        timeout-minutes: 5
+        run: |
+          cd "$RUNNER_TEMP/agy"
+          ./${{ matrix.exe }} --version || true
+          strings -n 6 "${{ matrix.exe }}" > strings.txt
+          wc -l strings.txt
+          echo '--- json tags mentioning image or model'
+          grep -o -E 'json:"[A-Za-z_]*([Ii]mage|[Mm]odel)[A-Za-z_]*(,omitempty)?"' strings.txt | sort | uniq -c | sort -rn | head -120 || true
+          echo '--- lines with no image generation models'
+          grep -F 'no image generation models' strings.txt | cut -c1-600 | head -10 || true
+          echo '--- lines with image model ids'
+          grep -E 'flash-image|pro-image|nano-banana|banana-[0-9]|recognized model family' strings.txt | cut -c1-600 | sort -u | head -60 || true
+          echo '--- short tokens with banana or -image'
+          grep -o -E '[A-Za-z0-9._-]*(banana|-image)[A-Za-z0-9._-]*' strings.txt | sort | uniq -c | sort -rn | head -60 || true
+          echo '--- image generation flags and names'
+          grep -o -E '.{0,100}(enable-image-generator-subagent|enable-image-gen-delight|imageGeneration[A-Za-z]*|ImageGeneration[A-Za-z]*|IMAGE_GENERATION[A-Z_]*).{0,100}' strings.txt | sort -u | cut -c1-300 | head -60 || true
+
+      - name: Write fake gateway
+        if: steps.agy.outputs.skip == '0'
+        run: |
+          mkdir -p "$RUNNER_TEMP/srv"
+          cat > "$RUNNER_TEMP/srv/server.mjs" <<'EOF'
+          import http from 'node:http'
+          import fs from 'node:fs'
+          const port = Number(process.env.PROBE_PORT)
+          const logPath = process.env.PROBE_LOG
+          const out = (o) => fs.appendFileSync(logPath, JSON.stringify(o) + '\n')
+          const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+          const menu = ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-pro-orchestrator', ...(process.env.PROBE_EXTRA_MODELS ? process.env.PROBE_EXTRA_MODELS.split(',') : [])]
+          let count = 0
+          let invoked = false
+          function clip(s, n) { s = String(s ?? ''); return s.length > n ? s.slice(0, n) + '...(' + s.length + ')' : s }
+          function decls(body) {
+            const list = []
+            for (const t of body?.tools ?? []) for (const f of (t.functionDeclarations ?? t.function_declarations ?? [])) list.push(f)
+            return list
+          }
+          function systemText(body) {
+            const si = body?.systemInstruction ?? body?.system_instruction
+            return (si?.parts ?? []).map((p) => p.text ?? '').join('\n')
+          }
+          function kinds(content) {
+            return (content?.parts ?? []).map((p) => {
+              if (p.text !== undefined) return 'text:' + clip(p.text, 160)
+              if (p.functionCall) return 'call:' + p.functionCall.name + ' ' + clip(JSON.stringify(p.functionCall.args), 300)
+              if (p.functionResponse) return 'resp:' + p.functionResponse.name + ' ' + clip(JSON.stringify(p.functionResponse.response), 500)
+              if (p.inlineData) return 'inline:' + p.inlineData.mimeType + ' len=' + (p.inlineData.data?.length ?? 0)
+              if (p.fileData) return 'file:' + JSON.stringify(p.fileData)
+              return 'other:' + Object.keys(p).join(',')
+            })
+          }
+          function chunk(model, parts) {
+            return { candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP', index: 0 }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 }, modelVersion: model }
+          }
+          function send(res, stream, model, parts) {
+            const body = chunk(model, parts)
+            if (stream) {
+              res.writeHead(200, { 'content-type': 'text/event-stream' })
+              res.end('data: ' + JSON.stringify(body) + '\r\n\r\n')
+            } else {
+              res.writeHead(200, { 'content-type': 'application/json' })
+              res.end(JSON.stringify(body))
+            }
+          }
+          http.createServer((req, res) => {
+            const chunks = []
+            req.on('data', (c) => chunks.push(c))
+            req.on('end', () => {
+              const n = ++count
+              const raw = Buffer.concat(chunks).toString('utf8')
+              let body = null
+              try { body = raw ? JSON.parse(raw) : null } catch {}
+              const url = new URL(req.url, 'http://x')
+              const m = url.pathname.match(/\/v1beta\/models\/([^:/]+):([A-Za-z]+)$/)
+              const model = m ? decodeURIComponent(m[1]) : null
+              const action = m ? m[2] : null
+              const tools = decls(body)
+              const sys = systemText(body)
+              const auth = req.headers.authorization ? req.headers.authorization.split(' ')[0] + ' <len ' + req.headers.authorization.length + '>' : null
+              const record = {
+                n, method: req.method, path: url.pathname, query: url.search, model, action, auth,
+                goog: req.headers['x-goog-api-key'] ? 'present' : null,
+                ua: clip(req.headers['user-agent'], 120),
+                bodyKeys: body ? Object.keys(body) : null,
+                generationConfig: body?.generationConfig ?? body?.generation_config ?? null,
+                toolNames: tools.map((t) => t.name),
+                sysHasImageGenerator: sys.includes('image-generator'),
+                sysHead: clip(sys, 200),
+                contents: (body?.contents ?? []).slice(-3).map((c) => ({ role: c.role, parts: kinds(c) })),
+                rawHead: body ? undefined : clip(raw, 300),
+              }
+              const imageTool = tools.find((t) => t.name === 'generate_image')
+              const invoke = tools.find((t) => t.name === 'invoke_subagent')
+              if (imageTool) record.generateImageSchema = clip(JSON.stringify(imageTool), 2500)
+              if (invoke) record.invokeSubagentSchema = clip(JSON.stringify(invoke), 2500)
+              out(record)
+
+              if (req.method === 'GET' && /\/v1beta\/models\/?$/.test(url.pathname)) {
+                res.writeHead(200, { 'content-type': 'application/json' })
+                res.end(JSON.stringify({ models: menu.map((id) => ({ name: 'models/' + id, displayName: id, supportedGenerationMethods: ['generateContent', 'streamGenerateContent'] })) }))
+                return
+              }
+              if (!m) { res.writeHead(404, { 'content-type': 'application/json' }); res.end('{"error":{"code":404,"message":"not found","status":"NOT_FOUND"}}'); return }
+              if (action === 'countTokens') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"totalTokens":10}'); return }
+              const stream = action === 'streamGenerateContent'
+              const modalities = JSON.stringify(record.generationConfig ?? {})
+              if (/image|banana|imagen/i.test(model) || /IMAGE/.test(modalities)) {
+                out({ n, note: 'answered with a 1x1 PNG', imageRequestBody: clip(raw.replace(/"data":"[A-Za-z0-9+\/=]{200,}"/g, '"data":"<b64>"'), 4000) })
+                send(res, stream, model, [{ text: 'here is the image' }, { inlineData: { mimeType: 'image/png', data: png } }])
+                return
+              }
+              const contents = body?.contents ?? []
+              const last = contents[contents.length - 1]
+              const lastHasResponse = (last?.parts ?? []).some((p) => p.functionResponse)
+              const prompt = 'A red apple on a white table, studio light'
+              if (n > 40 || lastHasResponse || !tools.length) {
+                send(res, stream, model, [{ text: '已完成。' }])
+                return
+              }
+              if (imageTool) {
+                out({ n, note: 'answered with generate_image call' })
+                send(res, stream, model, [{ functionCall: { name: 'generate_image', args: { Prompt: prompt, ImageName: 'probe-apple', AspectRatio: '1:1' } }, thoughtSignature: 'cHJvYmU=' }])
+                return
+              }
+              if (invoke && !invoked) {
+                invoked = true
+                out({ n, note: 'answered with invoke_subagent image-generator call' })
+                send(res, stream, model, [{ functionCall: { name: 'invoke_subagent', args: { Model: 'inherit', Prompt: '生成一张红苹果的图片', Role: 'Built-in Image Generator', TypeName: 'image-generator' } }, thoughtSignature: 'cHJvYmU=' }])
+                return
+              }
+              send(res, stream, model, [{ text: '没有生图工具。' }])
+            })
+          }).listen(port, '127.0.0.1', () => out({ listening: port }))
+          EOF
+          head -5 "$RUNNER_TEMP/srv/server.mjs"
+
+      - name: Run agy against the fake gateway with different model lists
+        if: steps.agy.outputs.skip == '0'
+        run: |
+          mkdir -p "$HOME/.gemini/config" "$RUNNER_TEMP/work"
+          run_variant() {
+            name="$1"; extra_list="$2"; extra_discovery="$3"; with_models="$4"
+            echo "=================== variant $name (list+=[$extra_list] discovery+=[$extra_discovery] models-block=$with_models)"
+            rm -rf "$HOME/.gemini/antigravity-cli" "$HOME/.gemini/antigravity"
+            export PROBE_LOG="$RUNNER_TEMP/srv/requests-$name.jsonl"
+            PROBE_EXTRA_MODELS="$extra_discovery" node "$RUNNER_TEMP/srv/server.mjs" &
+            srv=$!
+            sleep 1
+            list='{ "modelId": "gemini-4-neon" }, { "modelId": "gemini-4-carbon" }, { "modelId": "gemini-4-hydrogen" }, { "modelId": "gemini-pro-orchestrator" }'
+            for m in $(echo "$extra_list" | tr ',' ' '); do list="$list, { \"modelId\": \"$m\" }"; done
+            unset AGY_LLM_GATEWAY_URL AGY_LLM_GATEWAY_API_KEY AGY_LLM_GATEWAY_MODELS AGY_LLM_GATEWAY_WIRE_PROTOCOL
+            if [ "$with_models" = "env" ]; then
+              rm -f "$HOME/.gemini/config/config.json"
+              export AGY_LLM_GATEWAY_URL="http://127.0.0.1:$PROBE_PORT" AGY_LLM_GATEWAY_API_KEY="probe-fake-key-12345678" AGY_LLM_GATEWAY_MODELS="$extra_list" AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai
+              echo "env MODELS=$AGY_LLM_GATEWAY_MODELS (no config file)"
+            else
+              if [ "$with_models" = "yes" ]; then
+                models=", \"models\": { \"defaultModelId\": \"gemini-4-neon\", \"list\": [ $list ] }"
+              else
+                models=""
+              fi
+              printf '{ "gateway": { "enabled": true, "url": "http://127.0.0.1:%s", "apiKey": "probe-fake-key-12345678", "wireProtocol": "genai" }%s }\n' "$PROBE_PORT" "$models" > "$HOME/.gemini/config/config.json"
+              sed 's/probe-fake-key-12345678/<fake>/' "$HOME/.gemini/config/config.json"
+            fi
+            cd "$RUNNER_TEMP/work"
+            echo '--- agy models'
+            timeout 60 "$RUNNER_TEMP/agy/${{ matrix.exe }}" models 2>&1 | head -30 || true
+            timeout 180 "$RUNNER_TEMP/agy/${{ matrix.exe }}" -p "用内置生图生成一张红苹果的图片" --dangerously-skip-permissions --print-timeout 150s --output-format stream-json --log-file "$RUNNER_TEMP/agy-$name.log" > "$RUNNER_TEMP/agy-out-$name.jsonl" 2>&1 || echo "agy exit $?"
+            kill $srv 2>/dev/null || true
+            echo '--- gateway requests (model, path, notes)'
+            node -e "
+              const lines=require('fs').readFileSync(process.argv[1],'utf8').trim().split('\n').map(l=>JSON.parse(l))
+              for (const r of lines) {
+                if (r.listening) continue
+                if (r.note) { console.log('   note', r.n, r.note, r.imageRequestBody ? '\n   IMAGE BODY: ' + r.imageRequestBody : ''); continue }
+                const last = (r.contents||[]).slice(-1)[0]
+                console.log(r.n, r.method, r.path + (r.query||''), 'auth=' + (r.auth ? 'yes' : 'no'), 'tools=' + (r.toolNames||[]).length, 'gen=' + JSON.stringify(r.generationConfig), 'last=' + JSON.stringify(last && last.parts).slice(0, 400))
+              }
+            " "$PROBE_LOG" || cat "$PROBE_LOG"
+            echo '--- generate_image log lines'
+            grep -a -i -E 'generate_image|image gen|imagegen|banana|flash-image|pro-image' "$RUNNER_TEMP/agy-$name.log" | cut -c1-500 | head -20 || true
+            echo '--- image files'
+            find "$HOME/.gemini" -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \) 2>/dev/null | head || true
+          }
+          run_variant list-nb3 "gemini-nano-banana-3" "" yes
+          run_variant list-nb21 "gemini-nano-banana-2.1" "" yes
+          run_variant list-nb3-plain "nano-banana-3" "" yes
+          run_variant list-multi "gemini-3.1-flash-image,gemini-nano-banana-2.1,gemini-nano-banana-3" "" yes
+          run_variant list-multi-rev "gemini-nano-banana-3,gemini-nano-banana-2.1,gemini-3.1-flash-image" "" yes
+          run_variant list-3pro-31flash "gemini-3-pro-image,gemini-3.1-flash-image" "" yes
+          run_variant legacy-env "gemini-3.8-flash,gemini-3.1-flash-image,gemini-3.1-pro,gemini-4-neon,gemini-nano-banana-2.1" "" env
+
+  desktop-strings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download the Mac desktop zip and look for image model names inside
+        run: |
+          set -u
+          mkdir -p "$RUNNER_TEMP/desk" && cd "$RUNNER_TEMP/desk"
+          curl -sSf -o feed.yml "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-x64-mac.yml"
+          cat feed.yml; echo
+          url=$(grep -o -E 'https://storage\.googleapis\.com/antigravity-public/antigravity-hub/[^ "]+' feed.yml | head -1 || true)
+          if [ -z "$url" ]; then
+            rel=$(grep -E '^\s*-?\s*url:' feed.yml | head -1 | sed -E 's/.*url:\s*//; s/["\x27]//g')
+            echo "relative url: $rel"
+            url="https://storage.googleapis.com/antigravity-public/antigravity-hub/$rel"
+          fi
+          echo "url: $url"
+          curl -sSfL -o app.zip "$url"
+          ls -la app.zip
+          mkdir app && cd app && unzip -q ../app.zip
+          find . -maxdepth 4 -name Info.plist -path '*Contents/Info.plist' | head -3 | xargs -I{} sh -c 'grep -A1 CFBundleShortVersionString "{}"'
+          echo '--- files over 15 MB'
+          find . -type f -size +15M | head -30
+          echo '--- image model names per big file'
+          find . -type f -size +15M | while read -r f; do
+            hits=$(strings -n 6 "$f" | grep -o -E '[A-Za-z0-9._-]*(banana|flash-image|pro-image)[A-Za-z0-9._-]*' | sort | uniq -c | sort -rn | head -40)
+            if [ -n "$hits" ]; then echo "== $f"; echo "$hits"; fi
+          done
+          echo '--- asar and js mentions'
+          grep -r -a -o -E '.{0,80}(gemini-nano-banana|nano-banana-[0-9]|flash-image|pro-image).{0,80}' --include='*.asar' --include='*.js' . 2>/dev/null | cut -c1-260 | sort -u | head -40 || true
