@@ -1,0 +1,225 @@
+/* 反馈与客服页「两步打包脱敏诊断给微信客服」专属样式：全部使用 tokens.css 语义变量。 */
+
+.v2-fb-flow-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.v2-fb-flow-head h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.v2-fb-flow-head p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--font-small-compact);
+  line-height: 1.6;
+}
+
+.v2-fb-step {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.v2-fb-step-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.v2-fb-step-num {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 99px;
+  background: var(--soft);
+  box-shadow: inset 0 0 0 1px var(--soft-line);
+  color: var(--gold-tx);
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.v2-fb-step-head strong {
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.v2-fb-step-head span:last-child {
+  color: var(--text-3);
+  font-size: var(--font-small-compact);
+}
+
+.v2-fb-step-pack {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  corner-shape: squircle;
+  background: var(--panel-2);
+}
+
+.v2-fb-attach-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.v2-fb-attach-title > svg {
+  flex: none;
+  color: var(--ok-tx);
+}
+
+.v2-fb-copy-wrap {
+  display: inline-flex;
+  flex: none;
+}
+
+/* 按钮文字锁宽防抖：常态与「已复制」重叠在同一网格单元，切换 1.5s 期间按钮宽度 0 抖动。 */
+.v2-fb-copy-label {
+  display: inline-grid;
+  align-items: center;
+  justify-items: center;
+}
+
+.v2-fb-copy-label > span {
+  grid-area: 1 / 1;
+  transition:
+    opacity var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-spring);
+}
+
+.v2-fb-copy-label > .is-hidden {
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(3px);
+}
+
+.v2-fb-copy-label > .is-visible {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+
+.v2-fb-copy-wrap[data-copied='true'] .xm-btn-primary {
+  background: var(--ok);
+  color: var(--accent-fg);
+  box-shadow: none;
+}
+
+.v2-fb-id-copy-wrap {
+  display: inline-flex;
+  flex: none;
+}
+
+.v2-fb-id-copy-wrap[data-copied='true'] .xm-btn {
+  border-color: var(--ok);
+  background: var(--ok-soft);
+  color: var(--ok-tx);
+}
+
+/* 表单校验报错聚焦时统一单层红色光晕，不再叠加蓝色外轮廓双框打架。 */
+.v2-fb-form .xm-field textarea:is(.has-error, [aria-invalid='true']):focus-visible {
+  outline: 0;
+  border-color: var(--bad);
+  box-shadow: inset 0 0 0 1px var(--bad), var(--control-focus-ring-bad);
+}
+
+.hc .v2-fb-form .xm-field textarea:is(.has-error, [aria-invalid='true']):focus-visible {
+  outline: 2px solid var(--bad);
+  outline-offset: 2px;
+}
+
+.v2-fb-support {
+  transition:
+    box-shadow var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+
+.v2-fb-support.is-guided {
+  box-shadow: 0 0 0 1.5px var(--gold), var(--surface-focus-shadow);
+}
+
+/* 1280×760 等小高屏视口（<= 800px）：适度收紧纵向留白与输入框高度，确保核心按钮「复制给客服」稳落首屏。 */
+@media (max-height: 800px) {
+  .v2-fb {
+    gap: 10px;
+  }
+
+  .v2-fb > .xm-page-head {
+    padding-bottom: 0;
+  }
+
+  .v2-fb-form {
+    padding: 14px 16px;
+    gap: 10px;
+  }
+
+  .v2-fb-flow-head {
+    gap: 2px;
+    padding-bottom: 8px;
+  }
+
+  .v2-fb-flow-head p {
+    line-height: 1.45;
+  }
+
+  .v2-fb-step {
+    gap: 8px;
+  }
+
+  .v2-fb-field {
+    gap: 4px;
+  }
+
+  .v2-fb-form .xm-field > label {
+    margin-bottom: 4px;
+  }
+
+  .v2-fb-form textarea {
+    min-height: 64px;
+    height: 70px;
+    padding: 6px 10px;
+  }
+
+  .v2-fb-step-pack {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .v2-fb-side {
+    gap: 10px;
+  }
+
+  .v2-fb-support {
+    padding: 14px 16px;
+    gap: 10px;
+  }
+
+  .v2-fb-try {
+    padding: 8px 6px;
+  }
+
+  .v2-fb-try-item {
+    padding: 6px 10px;
+  }
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-fb-copy-label > span,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-fb-support {
+  transition: none;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-fb-copy-label > .is-hidden {
+  transform: none;
+}

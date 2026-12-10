@@ -69,6 +69,12 @@ export interface AuthFlowProps {
   sessionOnly?: boolean
 }
 
+/** 老客通过「记住密码」自动带出账号并默认同意协议后，一旦手动改成别的账号，就撤回自动同意，要求新账号显式确认。 */
+export function shouldClearRememberedAgreement(rememberedAccount: string | null, nextIdentifier: string): boolean {
+  if (rememberedAccount === null) return false
+  return normalizeLoginAccount(nextIdentifier) !== rememberedAccount
+}
+
 export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdentifier = '', packageSite, initialInviteCode = '', onAuthenticated, onClose, onHelp, onRelaunch, connectionSettings, notice, sessionOnly = false }: AuthFlowProps) {
   const [api] = useState(() => providedApi ?? getAuthApi())
   // 两套包各认一种账号（yoyo 2026-12-04）：登录框不再给账号来源切换，登的、找回的都是这套包认的那一种；
@@ -93,6 +99,8 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const [fieldErrors, setFieldErrors] = useState<RegistrationErrors>({})
   // 别的都填对了、只差没勾协议时点「注册并登录」：弹框问一句，不再只报一句红字让人回去找那个小勾（D49）。
   const [agreePrompt, setAgreePrompt] = useState(false)
+  // 空提交或字段有错且同时漏勾协议时，就地一并提醒勾选协议，避免填完字段再被二次打断（仍不抢弹 agreePrompt）。
+  const [agreeError, setAgreeError] = useState('')
   // 邮箱拼错的提示只在离开邮箱框或点按钮之后出，免得边打字边闪「你是不是想填」。
   const [emailChecked, setEmailChecked] = useState(false)
   // 看过提示仍坚持用的那个地址：提醒一次，第二次照原样发，不拦死。
@@ -130,6 +138,8 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const locked = useRef(false)
   const epoch = useLatestRequest()
   const loginTouched = useRef(Boolean(initialIdentifier))
+  const agreementTouched = useRef(false)
+  const rememberedAutoAgreed = useRef<string | null>(null)
   // 用户名默认跟着邮箱 @ 前那段走，用户亲手改过就不再覆盖；清空了则重新跟随。
   const usernameFollowsEmail = useRef(true)
   const focusedStep = useRef('')
@@ -197,7 +207,17 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
     if (mode !== 'login') return
     let active = true
     const owner = epoch.capture()
-    void api.getRemembered(siteId).then((value) => { if (active && owner() && !loginTouched.current && value) { setIdentifier(value.identifier); setPassword(value.password); setRemember(true) } }, () => undefined)
+    void api.getRemembered(siteId).then((value) => {
+      if (active && owner() && !loginTouched.current && value) {
+        setIdentifier(value.identifier)
+        setPassword(value.password)
+        setRemember(true)
+        if (!agreementTouched.current) {
+          rememberedAutoAgreed.current = normalizeLoginAccount(value.identifier)
+          setAgreed(true)
+        }
+      }
+    }, () => undefined)
     return () => { active = false }
   }, [api, siteId, mode])
 
@@ -211,9 +231,17 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const changeMode = (next: AuthMode, nextIdentifier?: string) => {
     if (locked.current || (next === 'register' && !packageAccounts.registration)) return
     epoch.invalidate()
-    setMode(next); setError(''); setMessage(''); setFailure(null); setBrowserAuthentication(false); setFieldErrors({}); leaveTwoFactor(); clearRecoveredPassword()
-    if (next === 'register') { setPassword(''); setRemember(false) }
-    if (nextIdentifier !== undefined) { setIdentifier(nextIdentifier); setPassword(''); loginTouched.current = true }
+    setMode(next); setError(''); setMessage(''); setFailure(null); setBrowserAuthentication(false); setFieldErrors({}); setAgreeError(''); leaveTwoFactor(); clearRecoveredPassword()
+    if (next === 'register') { setPassword(''); setRemember(false); rememberedAutoAgreed.current = null }
+    if (nextIdentifier !== undefined) {
+      setIdentifier(nextIdentifier)
+      setPassword('')
+      loginTouched.current = true
+      if (shouldClearRememberedAgreement(rememberedAutoAgreed.current, nextIdentifier)) {
+        rememberedAutoAgreed.current = null
+        setAgreed(false)
+      }
+    }
     if (next === 'recovery') { setRecoveryStep(1); const email = normalizeLoginAccount(identifier); if (isEmail(email)) setRecoveryEmail(email) }
   }
   const close = () => {
@@ -341,6 +369,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const updateRegistration = <K extends keyof RegistrationDraft>(key: K, value: RegistrationDraft[K]) => {
     setRegistration((draft) => ({ ...draft, [key]: value }))
     setFieldErrors((errors) => ({ ...errors, [key]: undefined }))
+    if (key === 'agreed' && value) setAgreeError('')
   }
   const updateEmail = (value: string, checked = false) => {
     const follow = usernameFollowsEmail.current
@@ -384,7 +413,12 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
     const draft = { ...registration, email: checkEmail(), code: normalizeEmailVerificationCode(registration.code), agreed: registration.agreed || agreedNow }
     const errors = validateRegistration(draft, status.emailVerificationEnabled, codeSent)
     setFieldErrors(errors)
-    if (Object.keys(errors).length || !passesTypoCheck(draft.email)) return
+    if (Object.keys(errors).length) {
+      setAgreeError(draft.agreed ? '' : '请同时勾选同意用户协议和隐私政策')
+      return
+    }
+    setAgreeError('')
+    if (!passesTypoCheck(draft.email)) return
     if (!draft.agreed) { setAgreePrompt(true); return }
     void run('创建账号', async (current) => {
       try { await api.register({ email: draft.email.trim(), username: draft.username.trim(), password: draft.password, verificationCode: draft.code, affCode: parseInviteCode(draft.invite) || undefined }) }
@@ -543,14 +577,14 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   ].filter(Boolean) : []
 
   if (legal) return <LegalDocument api={api} kind={legal} onClose={() => setLegal(null)} />
-  if (routesOpen && connectionSettings) return <Dialog key="connection-routes" open title="切换连接线路" subtitle="返回后可继续填写；新线路将在重启星芒后生效。" width={640} onClose={() => setRoutesOpen(false)} busy={routesBusy} testId="auth-connection-routes" footer={<Button disabled={routesBusy} onClick={() => setRoutesOpen(false)} testId="auth-connection-back">返回继续填写</Button>}>
+  if (routesOpen && connectionSettings) return <Dialog key="connection-routes" open title="切换连接线路" subtitle="返回后可继续填写；新线路将在重启星芒后生效。" width={640} onClose={() => setRoutesOpen(false)} busy={routesBusy} testId="auth-connection-routes" footer={<>{onRelaunch && <Button variant="primary" icon={RotateCcw} disabled={routesBusy} onClick={onRelaunch} testId="auth-connection-relaunch">立即重启星芒</Button>}<Button disabled={routesBusy} onClick={() => setRoutesOpen(false)} testId="auth-connection-back">返回继续填写</Button></>}>
     {connectionSettings(setRoutesBusy)}
   </Dialog>
   function link(label: string, testId: string, onClick: () => void, disabled = busy) {
     return <button type="button" className="auth-link" disabled={disabled} onClick={onClick} data-testid={testId}>{label}</button>
   }
-  const agreement = (checked: boolean, onChange: (checked: boolean) => void) => <div className="auth-agreement"><label><input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} data-testid="auth-agree" disabled={busy} />我已阅读并同意</label>{link('《用户协议》', 'auth-terms', () => setLegal('user-agreement'))}和{link('《隐私政策》', 'auth-privacy', () => setLegal('privacy-policy'))}</div>
-  const rememberBox = (testId: string) => <label className="auth-checkbox"><input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} disabled={busy} data-testid={testId} />记住密码</label>
+  const agreement = (checked: boolean, onChange: (checked: boolean) => void) => <div className="auth-agreement"><label><input type="checkbox" className="xm-checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} data-testid="auth-agree" disabled={busy} />我已阅读并同意</label>{link('《用户协议》', 'auth-terms', () => setLegal('user-agreement'))}和{link('《隐私政策》', 'auth-privacy', () => setLegal('privacy-policy'))}</div>
+  const rememberBox = (testId: string) => <label className="auth-checkbox"><input type="checkbox" className="xm-checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} disabled={busy} data-testid={testId} />记住密码</label>
   const emailSuggestion = emailChecked ? suggestEmailCorrection(registration.email) : null
   const field = (label: string, id: string, value: string, onChange: (value: string) => void, { optional, ...options }: { type?: string; autoComplete?: string; placeholder?: string; error?: string; password?: boolean; maxLength?: number; mono?: boolean; addon?: ReactNode; optional?: boolean; onBlur?: (event: FocusEvent<HTMLInputElement>) => void } = {}) => <div className="auth-field" key={id}><Input id={id} label={optional ? <>{label}<span className="auth-field-optional">选填</span></> : label} testId={id} value={value} onChange={(event) => onChange(event.target.value)} disabled={busy} aria-label={label} {...options} /></div>
   const recoveryResetStep = mode === 'recovery' && source.supportsPasswordReset
@@ -589,10 +623,21 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
         {field(twoFactor.backup ? '备用码' : '验证码', 'login-2fa-code', twoFactorCode, setTwoFactorCode, { autoComplete: twoFactor.backup ? 'off' : 'one-time-code', placeholder: twoFactor.backup ? '备用码' : '6 位数字', maxLength: 64, mono: true })}
       </>}
       {mode === 'login' && !twoFactor && <>
-        {field(siteId === 'solov-api' ? '注册邮箱' : '用户名或邮箱', 'login-account', identifier, (value) => { loginTouched.current = true; setIdentifier(value) }, { autoComplete: 'username', placeholder: siteId === 'solov-api' ? '输入历史账号的注册邮箱' : '注册时填写的用户名或邮箱' })}
+        {field(siteId === 'solov-api' ? '注册邮箱' : '用户名或邮箱', 'login-account', identifier, (value) => {
+          loginTouched.current = true
+          setIdentifier(value)
+          if (shouldClearRememberedAgreement(rememberedAutoAgreed.current, value)) {
+            rememberedAutoAgreed.current = null
+            setAgreed(false)
+          }
+        }, { autoComplete: 'username', placeholder: siteId === 'solov-api' ? '输入历史账号的注册邮箱' : '注册时填写的用户名或邮箱' })}
         {field('密码', 'login-password', password, (value) => { loginTouched.current = true; setPassword(value) }, { password: true, autoComplete: 'current-password', placeholder: '输入密码' })}
         <div className="auth-remember-row">{sessionOnly ? <p className="auth-hint" data-testid="login-session-only">{sessionOnlyLoginNotice}</p> : rememberBox('login-remember')}{link('找回密码', 'login-forgot', () => changeMode('recovery'))}</div>
-        {agreement(agreed, setAgreed)}
+        {agreement(agreed, (checked) => {
+          agreementTouched.current = true
+          rememberedAutoAgreed.current = null
+          setAgreed(checked)
+        })}
       </>}
       {mode === 'register' && <>
         {statusError && <div className="auth-status-error" role="alert"><p className="auth-error" data-testid="register-status-error"><CircleAlert size={15} aria-hidden="true" /><span>{statusError}</span></p><Button size="sm" icon={RefreshCw} onClick={() => setStatusRevision((value) => value + 1)} testId="register-status-retry">重新读取</Button></div>}
@@ -607,6 +652,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
         {inviteOpen ? field('邀请码', 'register-invite', registration.invite, (value) => updateRegistration('invite', value), { placeholder: '邀请码或邀请链接', error: fieldErrors.invite, optional: true })
           : <div className="auth-more">{link('有邀请码？', 'register-invite-toggle', () => { setInviteOpen(true); setFocusTarget('register-invite') })}</div>}
         {agreement(registration.agreed, (value) => updateRegistration('agreed', value))}
+        {agreeError && <em className="auth-agree-error" role="alert" data-testid="register-agree-error">{agreeError}</em>}
         {/* 按钮灰着却不说为什么，客户只会一遍遍去点。 */}
         {!status && <p className="auth-hint" data-testid="register-submit-hint">{statusError ? '需连接账号服务后才能「注册并登录」。' : '准备就绪后即可「注册并登录」。'}</p>}
       </>}

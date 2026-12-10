@@ -730,33 +730,27 @@ export function curatedVersionText(item: CuratedExtension): string {
 /** hideScope：精选页的确认框下面另有「给这些工具用」，那里不再写「当前这个工具」装在哪一层。 */
 export function CuratedDetails({ item, hideScope }: { item: CuratedExtension; hideScope?: boolean }) {
   const network = curatedNetworkLabels[item.network]
+  const commandTitle =
+    item.install.type === 'http'
+      ? '将写入配置的服务地址'
+      : item.install.type === 'plugin'
+        ? '将要执行的命令'
+        : '将写入配置、由工具启动时执行的命令'
   return (
-    <div data-testid={`curated-details-${item.id}`}>
-      <p>{item.summary}</p>
+    <div className="v2-curated-details" data-testid={`curated-details-${item.id}`}>
+      <p className="v2-curated-summary">{item.summary}</p>
       <div className="v2-curated-tags">
         {item.requiresAccount && <Pill tone="accent">需先登录</Pill>}
         {item.risks.length === 0 ? <Pill tone="ok">无特殊风险</Pill> : item.risks.map(curatedRiskPill)}
       </div>
       <CuratedRiskDetails item={item} />
-      <dl className="v2-business-kv">
+      <dl className="v2-business-kv v2-curated-kv">
         <dt>提供方</dt>
         <dd>{item.publisher}</dd>
         <dt>怎么运行</dt>
         <dd>
           {curatedRuntimeLabels[item.runtime]}
           {network ? `，${network}` : ''}
-        </dd>
-        <dt>
-          {item.install.type === 'http'
-            ? '将写入配置的服务地址'
-            : item.install.type === 'plugin'
-              ? '将要执行的命令'
-              : '将写入配置、由工具启动时执行的命令'}
-        </dt>
-        <dd className="v2-business-path">
-          {curatedCommandLines(item).map((line) => (
-            <div key={line}>{line}</div>
-          ))}
         </dd>
         <dt>装的是哪一版</dt>
         <dd>{curatedVersionText(item)}</dd>
@@ -767,9 +761,20 @@ export function CuratedDetails({ item, hideScope }: { item: CuratedExtension; hi
           </>
         )}
       </dl>
-      <p>{item.riskNote}</p>
-      {item.note && <p>{item.note}</p>}
-      <p>{curatedDisclaimer}</p>
+      <details className="v2-curated-tech" open>
+        <summary>{item.install.type === 'http' ? '技术细节（服务地址）' : '技术细节（将执行的命令）'}</summary>
+        <dl className="v2-business-kv v2-curated-tech-kv">
+          <dt>{commandTitle}</dt>
+          <dd className="v2-business-path">
+            {curatedCommandLines(item).map((line) => (
+              <div key={line}>{line}</div>
+            ))}
+          </dd>
+        </dl>
+      </details>
+      <p className="v2-curated-note">{item.riskNote}</p>
+      {item.note && <p className="v2-curated-note">{item.note}</p>}
+      <p className="v2-curated-note">{curatedDisclaimer}</p>
     </div>
   )
 }

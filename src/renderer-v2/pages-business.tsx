@@ -60,6 +60,12 @@ export type BusinessPageProps = Omit<BusinessActions, 'navigate'> & {
   onLogout?: Parameters<typeof AccountPage>[0]['onLogout']
   /** 个人中心退出登录确认框里补的那句（有工具正在装、卸时）；缺省 = 只说原来那句。 */
   logoutNote?: Parameters<typeof AccountPage>[0]['logoutNote']
+  /** 从个人中心左上角返回来源页；缺省 = 回到首页。 */
+  onAccountBack?: () => void
+  /** 个人中心左上角返回按钮文案（例如「返回创作」）；缺省 = 「回首页」。 */
+  accountBackLabel?: string
+  /** 教程页正文行动按钮专用跳转：让外壳挂出可关闭的「← 返回教程」轻浮条。 */
+  navigateFromTutorial?: (page: V2Page, section?: string) => void
 }
 
 export function BusinessPage({
@@ -85,6 +91,9 @@ export function BusinessPage({
   onAccountTabChange,
   onLogout,
   logoutNote,
+  onAccountBack,
+  accountBackLabel,
+  navigateFromTutorial,
   ...actions
 }: BusinessPageProps) {
   if (page === 'account')
@@ -99,7 +108,8 @@ export function BusinessPage({
         keyTools={accountKeyTools}
         onLogin={actions.openLogin}
         onAccountChanged={actions.onAccountChanged ?? actions.refresh}
-        onBack={actions.navigate ? () => actions.navigate?.('home') : undefined}
+        onBack={onAccountBack ?? (actions.navigate ? () => actions.navigate?.('home') : undefined)}
+        backLabel={accountBackLabel}
         onSwitchAccount={actions.switchAccount}
         onOpenHealth={actions.navigate ? () => actions.navigate?.('health') : undefined}
         onRequestApp={actions.navigate ? () => actions.navigate?.('feedback', 'form') : undefined}
@@ -124,7 +134,7 @@ export function BusinessPage({
   if (page === 'feedback') return <FeedbackPage api={api} {...actions} />
   if (page === 'remote') return <CodexRemotePage api={api} navigate={actions.navigate} onOpenHelp={actions.openHelp} />
   if (page === 'settings') return <SettingsPage api={api} {...actions} onBackupRestored={onBackupRestored} installedProviders={installedProviders} />
-  if (page === 'tutorial') return <TutorialPage {...actions} topic={tutorialTopic} packageSite={packageSite} />
+  if (page === 'tutorial') return <TutorialPage {...actions} navigate={navigateFromTutorial ?? actions.navigate} topic={tutorialTopic} packageSite={packageSite} />
   // 聊天、画布、视频剪辑合成了「创作」（融合第 1 步）：视频工作台在 features/create 里，跟对话同一页，不在这里画。
   return null
 }

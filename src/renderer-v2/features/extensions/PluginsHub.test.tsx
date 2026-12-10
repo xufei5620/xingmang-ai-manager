@@ -2,8 +2,8 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { V2Bridge } from '../../types'
-import { hubRowLabel } from './PluginsHub'
-import { familyNames, hubChoiceNote, hubInstallLabel, HubToolPicker } from './PluginsHubDialogs'
+import { HubPluginTabs, PluginsHub, hubDetailAddLabel, hubRowLabel } from './PluginsHub'
+import { familyNames, hubChoiceNote, hubInstallLabel, HubToolChooser, HubToolPicker } from './PluginsHubDialogs'
 import type { HubEntry } from './plugins-hub-model'
 
 type Item = Awaited<ReturnType<V2Bridge['listProviderExtensions']>>['items'][number]
@@ -62,5 +62,48 @@ describe('plugins hub', () => {
     expect(html).toContain('已安装')
     expect(html).toContain('本机尚未安装 Grok CLI')
     expect(html).toContain('data-testid="picker-grok-home"')
+  })
+
+  it('uses the shared sliding pill tabs for recommended and custom plugins', () => {
+    const html = renderToStaticMarkup(createElement(HubPluginTabs, {
+      value: 'custom',
+      onChange: () => undefined,
+    }))
+    expect(html).toContain('class="xm-tabs xm-tabs-pill"')
+    expect(html).toContain('class="xm-choice-indicator"')
+    expect(html).toContain('role="tablist"')
+    expect(html).toContain('aria-label="插件"')
+    expect(html).toContain('data-testid="hub-tabs"')
+    expect(html).toMatch(/aria-selected="false"[^>]*>推荐<\/button>/)
+    expect(html).toMatch(/aria-selected="true"[^>]*>自己加的<\/button>/)
+    expect(html).toContain('aria-controls="v2-hub-plugins-panel"')
+  })
+
+  it('uses 安装 on detail page when nothing is installed yet, and 装到… only for additional targets', () => {
+    expect(hubDetailAddLabel({ installs: [] }, ['claude', 'codex'])).toBe('安装')
+    expect(hubDetailAddLabel({ installs: [] }, ['claude'])).toBe('安装')
+    expect(hubDetailAddLabel({ installs: [installed('claude')] }, ['codex'])).toBe('装到 GPT')
+    expect(hubDetailAddLabel({ installs: [installed('claude')] }, ['codex', 'grok'])).toBe('装到更多')
+  })
+
+  it('uses a compact top switcher without a 230px secondary sidebar and labels row install buttons clearly', () => {
+    const html = renderToStaticMarkup(createElement(PluginsHub, {
+      api: {} as V2Bridge,
+      installedProviders: ['claude', 'codex'],
+    }))
+    expect(html).not.toContain('v2-hub-side"')
+    expect(html).toContain('class="v2-hub-topbar"')
+    expect(html).toContain('data-testid="hub-nav-plugins"')
+    expect(html).toContain('data-testid="hub-nav-skills"')
+    expect(html).toContain('class="v2-hub-side-label"')
+    expect(html).toContain('class="v2-hub-install-btn"')
+    expect(html).toContain('>安装</button>')
+    const chooser = renderToStaticMarkup(createElement(HubToolChooser, {
+      tools: ['claude', 'codex'],
+      onChoose: () => undefined,
+      onClose: () => undefined,
+    }))
+    expect(chooser).toContain('v2-hub-dialog-lead')
+    expect(chooser).toContain('插件格式因工具而异')
   })
 })

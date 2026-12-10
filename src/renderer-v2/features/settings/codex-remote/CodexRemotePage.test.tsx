@@ -543,4 +543,16 @@ describe('codex remote page', () => {
     expect(feishuBotChatLink('cli_a1b2&x=1')).toBeNull()
     expect(feishuBotChatLink('https://evil.example/')).toBeNull()
   })
+
+  it('renders read-only model info with a home guidance button when no selectable extra models exist after loading', () => {
+    const readOnly = view(snapshot(), {
+      modelChoices: { computerModel: 'gpt-6.2', models: [], loaded: true },
+      navigate: () => undefined,
+    })
+    expect(readOnly).toContain('data-testid="settings-remote-model-readonly"')
+    expect(readOnly).toContain('与电脑端相同（gpt-6.2）')
+    expect(readOnly).toContain('data-testid="settings-remote-model-home"')
+    expect(readOnly).toContain('前往首页修改')
+    expect(readOnly).not.toContain('data-testid="settings-remote-model-choice"')
+  })
 })

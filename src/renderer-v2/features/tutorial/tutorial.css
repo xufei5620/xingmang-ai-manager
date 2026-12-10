@@ -41,9 +41,12 @@
 .v2-tutorial-steps { list-style: none; padding: 0; margin: 20px 0 0; display: grid; gap: 20px; }
 /* 吸顶条约 36 高、叠在正文上面不占位置：开头滚出去时显示出来，正文不会往下跳。
    sticky 的范围是滚动区扣掉上边留白以后的那一块，top 写成负的留白才贴着正文顶边；只在贴住时显示，所以上沿不画边、不带圆角。 */
-.v2-tutorial-progress { position: sticky; top: calc(-1 * var(--v2-content-padding-top, 0px)); z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 36px; margin: 0 0 -36px; padding: 0 6px 0 14px; border: 1px solid var(--line-2); border-top: 0; border-radius: 0 0 var(--radius-input) var(--radius-input); background: var(--panel-solid); box-shadow: var(--surface-card-shadow); color: var(--text-2); font-size: var(--font-small); }
+.v2-tutorial-progress { position: sticky; top: calc(-1 * var(--v2-content-padding-top, 0px)); z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 10px; box-sizing: border-box; height: 36px; margin: 0 0 -36px; padding: 0 6px 0 8px; border: 1px solid var(--line-2); border-top: 0; border-radius: 0 0 var(--radius-input) var(--radius-input); background: var(--panel-solid); box-shadow: var(--surface-card-shadow); color: var(--text-2); font-size: var(--font-small); }
 .v2-tutorial-progress[hidden] { display: none; }
-.v2-tutorial-progress > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v2-tutorial-progress-back { display: inline-flex; align-items: center; flex-shrink: 0; gap: 2px; height: 24px; padding: 0 7px 0 4px; border: 0; border-radius: 6px; background: none; color: var(--text-2); font: inherit; font-size: var(--font-small); font-weight: 500; cursor: pointer; }
+.v2-tutorial-progress-back:hover { background: var(--panel-hover); color: var(--text); }
+.v2-tutorial-progress-back:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.v2-tutorial-progress-title { flex: 1; min-width: 0; padding-left: 10px; border-left: 1px solid var(--line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .v2-tutorial-progress-dots { display: flex; flex-shrink: 0; gap: 6px; }
 .v2-tutorial-progress-dots > button { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 1px solid var(--line-2); border-radius: 50%; background: transparent; color: var(--text-2); font: 600 var(--font-micro) var(--mono); cursor: pointer; }
 .v2-tutorial-progress-dots > button:hover { background: var(--panel-hover); color: var(--text); }

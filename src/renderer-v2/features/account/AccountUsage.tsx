@@ -23,6 +23,7 @@ import type { AccountSiteId } from '../../account-context'
 import { spendSegmentQuery } from './account-center'
 import { ToolUsage } from './ToolUsage'
 import { UsageDetails } from './UsageDetails'
+import './account.css'
 import {
   frequentModels,
   isUsageRange,
@@ -238,7 +239,7 @@ function UsageDashboard({
                 <span className="v2-acct-bar"><i style={{ width: `${model.percent}%` }} /></span>
               </div>
             )) : (
-              <p className="v2-acct-muted">{dashboard.loading ? '正在读取模型统计…' : dashboard.error ? '模型统计读取失败' : '暂无模型统计'}</p>
+              <p className="v2-acct-muted v2-usage-models-empty">{dashboard.loading ? '正在读取模型统计…' : dashboard.error ? '模型统计读取失败' : '暂无模型统计'}</p>
             )}
           </section>
         </div>
@@ -307,7 +308,7 @@ function AccountPrices({ api, refreshRequest, switcher }: { api: V2Bridge; refre
             )}
           </div>
         )}
-        <span className="v2-usage-price-caption">价格表 · 美元 / 每百万 Token</span>
+        <span className="v2-usage-price-caption">价格表 · 美元 / 每百万 Token（约 50 万汉字）</span>
       </div>
       <Card padding="none">
         {unreadable ? (

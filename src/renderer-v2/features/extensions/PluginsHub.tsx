@@ -3,7 +3,7 @@
 // 分组列出来，点「+」勾几家一次装好。读、装、卸、启停全走原来那几条（listProviderExtensions、submitMcpInstall、
 // mutateProviderExtension、Codex 自己那几个接口）；只有技能「从压缩包导入」多一条选压缩包的通道（chooseSkillArchive，总单 Q4 C4）。
 // 合并、分组、每家什么情况的判断在 plugins-hub-model.ts。
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import {
   ChevronDown,
   ChevronLeft,
@@ -27,7 +27,7 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react'
-import { BrandIcon, Button, Dialog, Empty, Menu, Notice, PluginIcon, SearchInput, Skeleton, Switch, useToast } from '../../ui'
+import { BrandIcon, Button, Dialog, Empty, Menu, Notice, PluginIcon, SearchInput, Skeleton, Switch, Tabs, useToast } from '../../ui'
 import { errorMessage, ResultNotice, useOperation, useReloadWhenShown, useResource } from '../../business-common'
 import { curatedDisclaimer, curatedExtensions, curatedRuntimeLabels, curatedNetworkLabels } from '../../registry/curated-extensions'
 import { extensionFamilies, extensionOfficialTerms, pluginCatalogTitles } from '../../registry/extensions'
@@ -135,8 +135,13 @@ function HubMarks({ entry, context }: { entry: HubEntry; context: HubTargetConte
     <span className="v2-hub-marks" aria-hidden="true">
       {entry.supported.map((id) => {
         const state = entryTargetState(entry, id, context).state
+        const statusText = state === 'installed' ? '已安装' : state === 'tool-missing' ? '未安装工具' : '可安装'
         return (
-          <span key={id} className={`v2-hub-mark${state === 'installed' ? ' is-done' : ''}${state === 'tool-missing' ? ' is-na' : ''}`}>
+          <span
+            key={id}
+            className={`v2-hub-mark${state === 'installed' ? ' is-done' : ''}${state === 'tool-missing' ? ' is-na' : ''}`}
+            title={`${extensionFamilies[id].name}（${statusText}）`}
+          >
             <BrandIcon tool={id} size={14} variant="xs" />
           </span>
         )
@@ -149,6 +154,59 @@ function HubMarks({ entry, context }: { entry: HubEntry; context: HubTargetConte
 export function hubRowLabel(entry: HubEntry): string {
   const installed = entryInstalledProviders(entry)
   return `${entry.name}，能装到：${familyNames(entry.supported)}${installed.length ? `；已装到：${familyNames(installed)}` : ''}`
+}
+
+/** 详情页右上角主按钮文案：尚未安装到任何工具时写「安装」，已装过一部分时再写「装到 XX / 装到更多」。 */
+export function hubDetailAddLabel(entry: Pick<HubEntry, 'installs'>, addable: readonly Provider[]): string {
+  if (entry.installs.length === 0) return '安装'
+  return addable.length === 1 ? `装到 ${extensionFamilies[addable[0] as Provider].name}` : '装到更多'
+}
+
+const pluginHubTabOptions = [
+  { value: 'recommended', label: '推荐' },
+  { value: 'custom', label: '自己加的' },
+] as const
+
+/** 插件页「推荐 / 自己加的」滑动页签：复用 ui/core 的物理滑块 Tabs，并保留原有按钮级 data-testid。 */
+export function HubPluginTabs({
+  value,
+  onChange,
+}: {
+  value: 'recommended' | 'custom'
+  onChange: (next: 'recommended' | 'custom') => void
+}) {
+  const hostRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const host = hostRef.current
+    if (!host) return
+    const buttons = host.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+    pluginHubTabOptions.forEach((option, index) => {
+      const button = buttons[index]
+      const expected = `hub-tab-${option.value}`
+      if (button && button.getAttribute('data-testid') !== expected) {
+        button.setAttribute('data-testid', expected)
+      }
+    })
+  }, [value])
+  return (
+    <div ref={hostRef} className="v2-hub-tabs">
+      <Tabs
+        label="插件"
+        variant="pill"
+        activation="manual"
+        testId="hub-tabs"
+        value={value}
+        onChange={(next) => {
+          if (next === 'recommended' || next === 'custom') onChange(next)
+        }}
+        items={pluginHubTabOptions.map((option) => ({
+          value: option.value,
+          label: option.label,
+          panelId: 'v2-hub-plugins-panel',
+        }))}
+      />
+    </div>
+  )
 }
 
 export function PluginsHub({
@@ -184,6 +242,7 @@ export function PluginsHub({
   const [query, setQuery] = useState('')
   const [detailKey, setDetailKey] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<Partial<Record<HubGroup, boolean>>>({})
+  const [dismissedWarnings, setDismissedWarnings] = useState<string[]>([])
   const main = useRef<HTMLDivElement>(null)
   // 老页面名（精选、外接工具、技能、插件）跳过来时落到哪一栏：挂上时取一次，已经挂着就等它叫。
   useLayoutEffect(() => {
@@ -235,6 +294,7 @@ export function PluginsHub({
     await resource.reload()
   }
   const reloadAll = () => {
+    setDismissedWarnings([])
     healthPending.current = true
     void resource.reload()
   }
@@ -434,6 +494,7 @@ export function PluginsHub({
     ...(data?.failures ?? []),
     ...activeProviderIds.flatMap((id) => snapshots[id]?.warnings ?? []),
   ].filter((warning, index, all) => all.indexOf(warning) === index)
+  const visibleWarnings = warnings.filter((warning) => !dismissedWarnings.includes(warning))
   const readonlyNotices = activeProviderIds.flatMap((id) => {
     const capabilities = snapshots[id]?.capabilities
     if (!capabilities) return []
@@ -464,14 +525,13 @@ export function PluginsHub({
         ) : addable.length > 0 ? (
           <button
             type="button"
-            className="xm-icon-btn v2-hub-act"
-            title="安装"
+            className="v2-hub-install-btn"
             aria-label={`安装 ${entry.name}`}
             disabled={Boolean(operation.busy)}
             onClick={() => openInstall(entry)}
             data-testid={`hub-add-${id}`}
           >
-            <Plus size={18} aria-hidden="true" />
+            安装
           </button>
         ) : installed ? (
           <Menu
@@ -579,7 +639,24 @@ export function PluginsHub({
           ) : searching ? (
             <Empty icon={Puzzle} title={`未找到「${query.trim()}」`} description="请尝试其他关键词。" action={<Button size="sm" onClick={() => setQuery('')} testId="hub-clear">清除搜索</Button>} testId="hub-search-empty" />
           ) : (
-            <p className="v2-hub-empty" data-testid="hub-custom-empty">暂无自定义连接。获取服务方提供的连接配置后，请点击右上角「添加」。</p>
+            <div className="v2-hub-empty-card">
+              <span className="v2-hub-empty-icon" aria-hidden="true">
+                <Plug size={20} />
+              </span>
+              <p className="v2-hub-empty" data-testid="hub-custom-empty">暂无自定义连接。获取服务方提供的连接配置后，请点击右上角「添加」。</p>
+              <div className="v2-hub-empty-actions">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon={Plus}
+                  disabled={Boolean(operation.busy)}
+                  onClick={() => openAdd('add', 'mcp', defaultProvider)}
+                  testId="hub-custom-empty-add"
+                >
+                  添加自定义连接
+                </Button>
+              </div>
+            </div>
           )}
           {markets.length > 0 && (!pluginTools || pluginTools.includes('codex')) && (filter === 'all' || filter === 'codex') && (
             <section className="v2-hub-section" data-testid="plugins-custom-markets">
@@ -650,7 +727,33 @@ export function PluginsHub({
           searching ? (
             <Empty icon={Sparkles} title={`未找到「${query.trim()}」`} description="请尝试其他关键词。" action={<Button size="sm" onClick={() => setQuery('')} testId="hub-clear">清除搜索</Button>} testId="hub-search-empty" />
           ) : data ? (
-            <p className="v2-hub-empty" data-testid="hub-skills-empty">暂未安装技能。获取技能文件夹后，请点击右上角「添加」导入。</p>
+            <div className="v2-hub-empty-card">
+              <span className="v2-hub-empty-icon" aria-hidden="true">
+                <Sparkles size={20} />
+              </span>
+              <p className="v2-hub-empty" data-testid="hub-skills-empty">暂未安装技能。获取技能文件夹后，请点击右上角「添加」导入。</p>
+              <div className="v2-hub-empty-actions">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon={FolderOpen}
+                  disabled={Boolean(operation.busy)}
+                  onClick={() => openImport('folder')}
+                  testId="hub-skills-empty-import"
+                >
+                  从文件夹导入
+                </Button>
+                <Button
+                  size="sm"
+                  icon={FileArchive}
+                  disabled={Boolean(operation.busy)}
+                  onClick={() => openImport('archive')}
+                  testId="hub-skills-empty-archive"
+                >
+                  从压缩包导入
+                </Button>
+              </div>
+            </div>
           ) : (
             <Skeleton rows={3} testId="hub-skills-loading" />
           )
@@ -678,6 +781,7 @@ export function PluginsHub({
             onClick={() => {
               setView('plugins')
               setTab('recommended')
+              setFilter('all')
               setDetailKey(null)
               setQuery('')
               setExpanded((current) => ({ ...current, codex: true }))
@@ -837,7 +941,7 @@ export function PluginsHub({
           </div>
           {addable.length > 0 && (
             <Button variant="primary" icon={Plus} disabled={Boolean(operation.busy)} onClick={() => openInstall(entry)} testId="hub-detail-add">
-              {addable.length === 1 ? `装到 ${extensionFamilies[addable[0] as Provider].name}` : '装到更多'}
+              {hubDetailAddLabel(entry, addable)}
             </Button>
           )}
         </div>
@@ -935,65 +1039,102 @@ export function PluginsHub({
     activeProviderIds.map((id) => [id, !toolsReady(id) ? 'tool-missing' : context.skillImport?.[id] === false ? 'unsupported' : 'ready']),
   ) as Record<Provider, 'ready' | 'tool-missing' | 'unsupported'>
   const addSnapshot = addRequest ? snapshots[addRequest.provider] : undefined
-  return (
-    <section className="v2-hub" data-page-id="extensions" data-testid="page-extensions">
-      <aside className="v2-hub-side" aria-label="插件">
-        <nav className="v2-hub-nav">
+  const switchView = (next: HubView) => {
+    setView(next)
+    setDetailKey(null)
+    setQuery('')
+  }
+  const onNavKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    const views: readonly HubView[] = ['plugins', 'skills']
+    const index = views.indexOf(view)
+    let next: HubView | null = null
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = views[(index + 1) % views.length]
+    else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = views[(index - 1 + views.length) % views.length]
+    else if (event.key === 'Home') next = views[0]
+    else if (event.key === 'End') next = views[views.length - 1]
+    if (!next) return
+    event.preventDefault()
+    switchView(next)
+    event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`[data-testid="hub-nav-${next}"]`)?.focus()
+  }
+  const topBar = (
+    <div className="v2-hub-top">
+      <div className="v2-hub-topbar">
+        <nav className="v2-hub-nav" aria-label="扩展分类">
           {(['plugins', 'skills'] as const).map((value) => (
             <button
               key={value}
               type="button"
               className={view === value ? 'is-on' : undefined}
               aria-current={view === value ? 'page' : undefined}
-              onClick={() => {
-                setView(value)
-                setDetailKey(null)
-                setQuery('')
-              }}
+              onClick={() => switchView(value)}
+              onKeyDown={onNavKeyDown}
               data-testid={`hub-nav-${value}`}
             >
-              {value === 'plugins' ? <Puzzle size={16} aria-hidden="true" /> : <Sparkles size={16} aria-hidden="true" />}
+              {value === 'plugins' ? <Puzzle size={15} aria-hidden="true" /> : <Sparkles size={15} aria-hidden="true" />}
               {value === 'plugins' ? '插件' : '技能'}
             </button>
           ))}
         </nav>
-        <div className="v2-hub-side-label">
-          <span>已安装</span>
-          <span>{installedEntries.length}</span>
+        {!detail && view === 'plugins' && <HubPluginTabs value={tab} onChange={setTab} />}
+        <div className="v2-hub-installed-meta">
+          <span className="v2-hub-side-label">
+            <span>已安装</span>
+            <span className="v2-hub-count">{installedEntries.length}</span>
+          </span>
+          {installedEntries.length === 0 && data && (
+            <span className="v2-hub-side-empty">{view === 'skills' ? '暂未安装技能' : '暂未安装插件'}</span>
+          )}
         </div>
-        {installedEntries.length ? (
-          <ul className="v2-hub-installed" data-testid="hub-installed">
-            {installedEntries.map((entry) => {
-              const warning = entryWarning(entry)
-              return (
-                <li key={entry.key}>
-                  <button type="button" className={detailKey === entry.key ? 'is-on' : undefined} onClick={() => openDetail(entry)}>
-                    <PluginIcon source={entryIcon(entry)} fallback={entryFallback(entry)} size={20} />
-                    <span className="v2-hub-installed-name">{entry.name}</span>
-                    {warning && <i className="v2-hub-warn" title={warning} aria-label={warning} role="img" />}
-                    <span className="v2-hub-marks" aria-hidden="true">
-                      {entryInstalledProviders(entry).map((id) => <BrandIcon key={id} tool={id} size={12} variant="xs" />)}
-                    </span>
-                  </button>
-                </li>
-              )
-            })}
-          </ul>
-        ) : (
-          data && <p className="v2-hub-side-empty">{view === 'skills' ? '暂未安装技能' : '暂未安装插件'}</p>
-        )}
-      </aside>
+      </div>
+      {installedEntries.length > 0 && (
+        <ul className="v2-hub-installed" data-testid="hub-installed">
+          {installedEntries.map((entry) => {
+            const warning = entryWarning(entry)
+            return (
+              <li key={entry.key}>
+                <button type="button" className={detailKey === entry.key ? 'is-on' : undefined} onClick={() => openDetail(entry)}>
+                  <PluginIcon source={entryIcon(entry)} fallback={entryFallback(entry)} size={18} />
+                  <span className="v2-hub-installed-name">{entry.name}</span>
+                  {warning && <i className="v2-hub-warn" title={warning} aria-label={warning} role="img" />}
+                  <span className="v2-hub-marks" aria-hidden="true">
+                    {entryInstalledProviders(entry).map((id) => <BrandIcon key={id} tool={id} size={12} variant="xs" />)}
+                  </span>
+                </button>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </div>
+  )
+  return (
+    <section className="v2-hub" data-page-id="extensions" data-testid="page-extensions">
       <div className="v2-hub-main" ref={main}>
         <div className="v2-hub-inner">
           <ResultNotice {...operation} onSupport={onOpenHelp} target={extensionFailureTarget(operation.failed)} />
-          {warnings.map((warning) => (
-            <Notice key={warning} tone="warn" title="部分信息需要确认" body={warning} />
+          {!detail && visibleWarnings.map((warning) => (
+            <Notice
+              key={warning}
+              tone="warn"
+              title="部分信息需要确认"
+              body={warning}
+              onDismiss={() => setDismissedWarnings((current) => (current.includes(warning) ? current : [...current, warning]))}
+              actions={
+                <Button size="sm" icon={RefreshCw} disabled={resource.loading} onClick={reloadAll} testId="hub-warning-retry">
+                  重试
+                </Button>
+              }
+            />
           ))}
-          {readonlyNotices.map((reason) => (
+          {!detail && readonlyNotices.map((reason) => (
             <Notice key={reason} tone="warn" title="当前工具未提供管理能力" body={reason} />
           ))}
           {detail ? (
-            renderDetail(detail)
+            <>
+              {topBar}
+              {renderDetail(detail)}
+            </>
           ) : (
             <>
               <header className="v2-hub-head">
@@ -1034,19 +1175,18 @@ export function PluginsHub({
                   />
                 </div>
               </header>
-              {view === 'plugins' && (
-                <div className="v2-hub-tabs" role="tablist" aria-label="插件">
-                  {(['recommended', 'custom'] as const).map((value) => (
-                    <button key={value} type="button" role="tab" aria-selected={tab === value} className={tab === value ? 'is-on' : undefined} onClick={() => setTab(value)} data-testid={`hub-tab-${value}`}>
-                      {value === 'recommended' ? '推荐' : '自己加的'}
-                    </button>
-                  ))}
-                </div>
-              )}
+              {topBar}
               {resource.error && !data ? (
                 <Notice tone="warn" title="部分信息需要确认" body={resource.error} actions={<Button size="sm" onClick={reloadAll}>重新加载</Button>} />
               ) : null}
-              <div className="v2-hub-list" data-testid={`hub-${view}`}>{view === 'skills' ? renderSkillList() : renderPluginList()}</div>
+              <div
+                id={view === 'plugins' ? 'v2-hub-plugins-panel' : undefined}
+                role={view === 'plugins' ? 'tabpanel' : undefined}
+                className="v2-hub-list"
+                data-testid={`hub-${view}`}
+              >
+                {view === 'skills' ? renderSkillList() : renderPluginList()}
+              </div>
             </>
           )}
         </div>

@@ -87,7 +87,7 @@ async function main() {
     })
 
     progress('reading the welcome page')
-    const expectedConstellationLabels = ['Claude Code', 'Codex CLI', 'Gemini', 'Grok CLI']
+    const expectedConstellationLabels = ['Claude Code', 'Codex CLI', 'Grok CLI', 'Codex 桌面端']
     const result = {
       title: await withDeadline('document title', stepBudgetMs, () => page.title()),
       pageErrors,

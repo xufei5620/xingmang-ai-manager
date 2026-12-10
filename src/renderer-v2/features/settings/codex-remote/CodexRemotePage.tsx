@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type KeyboardEvent, type ReactNode } from 'react'
-import { FolderOpen, FolderPlus, Headset, Home, RefreshCw, TriangleAlert, Zap } from 'lucide-react'
+import { Check, FolderOpen, FolderPlus, Headset, Home, RefreshCw, TriangleAlert, Zap } from 'lucide-react'
 import { Button, Card, Confirm, Notice, PageHead, Pill, Segment, Select, SettingRow, Switch, useBalanceTier } from '../../../ui'
 import { dollars, ResultNotice, useOperation, useResource } from '../../../business-common'
 import { useSharedBalanceSelector } from '../../app/balance-context'
@@ -25,6 +25,7 @@ import {
   remoteWorkspaceFolders,
   remoteWorkspaceMax,
 } from './remote-view'
+import './codex-remote.css'
 
 /**
  * 左侧栏「手机遥控」那一页的字（0.2.25，yoyo 2026-11-19「改」批了版面；11-21 起新字按正式书面口吻写）。原来是设置 › 工具管理
@@ -170,6 +171,13 @@ export const codexRemoteConfirmText = {
   logout: { title: (channelTitle: string) => `退出${channelTitle}登录？`, ok: '退出登录' },
 } as const
 
+function jumpToWorkspaceRow() {
+  const row = document.querySelector<HTMLElement>('[data-testid="settings-remote-workspace-row"]')
+  if (!row) return
+  row.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  row.querySelector<HTMLButtonElement>('[data-testid="settings-remote-workspace"]')?.focus({ preventScroll: true })
+}
+
 function ChannelBlock({ id, definition, snapshot, channel, api, busy, run, navigate, onOpenHelp, isMac }: {
   id: RemoteChannelId
   definition: RemoteChannelSectionDefinition
@@ -298,6 +306,7 @@ function ChannelBlock({ id, definition, snapshot, channel, api, busy, run, navig
             {channel.hasCredential && !channel.enabled && !snapshot.workspaceDirectory && (
               <Button
                 size="sm"
+                variant="primary"
                 icon={FolderOpen}
                 disabled={disabled}
                 loading={busy === 'workspace'}
@@ -305,6 +314,16 @@ function ChannelBlock({ id, definition, snapshot, channel, api, busy, run, navig
                 testId={`settings-remote-${id}-choose-workspace`}
               >
                 {codexRemoteWorkspaceText.choose}
+              </Button>
+            )}
+            {!channel.hasCredential && !channel.enabled && !snapshot.workspaceDirectory && (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={disabled}
+                onClick={jumpToWorkspaceRow}
+              >
+                去选文件夹
               </Button>
             )}
             <Switch
@@ -459,6 +478,8 @@ export interface RemoteModelChoices {
   /** 电脑上 Codex 配置里的模型；读不到是空串。 */
   computerModel: string
   models: readonly string[]
+  /** 模型清单是否已尝试读取完成：读完且确无可选模型时，不再放只有 1 项的伪下拉框。 */
+  loaded?: boolean
 }
 
 function PermissionRow({ snapshot, api, busy, run }: { snapshot: CodexRemoteSnapshot } & Pick<RemoteChannelSectionProps, 'api' | 'busy' | 'run'>) {
@@ -485,27 +506,43 @@ function PermissionRow({ snapshot, api, busy, run }: { snapshot: CodexRemoteSnap
   )
 }
 
-function ModelRow({ snapshot, choices, api, busy, run }: { snapshot: CodexRemoteSnapshot; choices: RemoteModelChoices } & Pick<RemoteChannelSectionProps, 'api' | 'busy' | 'run'>) {
+function ModelRow({ snapshot, choices, api, busy, run, navigate }: {
+  snapshot: CodexRemoteSnapshot
+  choices: RemoteModelChoices
+  navigate?: (page: V2Page, section?: string) => void
+} & Pick<RemoteChannelSectionProps, 'api' | 'busy' | 'run'>) {
   const text = codexRemoteModelText
   const selected = snapshot.model ?? ''
   // 单独选过、这次没读到的型号也照样列着（codexModelChoices 补在最前），不然下拉框显示的跟实际用的对不上。
   const listed = codexModelChoices(choices.models, 'all', selected).options.map(({ value, label }) => ({ value, label }))
+  const readOnlyFollow = choices.loaded === true && listed.length === 0 && !selected && snapshot.available
   return (
     <SettingRow
       title={text.title}
       description={snapshot.model ? text.ownHint : text.followHint}
       control={
-        <Select
-          aria-label={text.title}
-          value={selected}
-          options={[{ value: '', label: text.follow(choices.computerModel || undefined) }, ...listed]}
-          disabled={!snapshot.available || Boolean(busy)}
-          onChange={(event) => {
-            const model = event.target.value
-            void run('model', () => api.setCodexRemoteModel(model || null))
-          }}
-          testId="settings-remote-model-choice"
-        />
+        readOnlyFollow ? (
+          <div className="v2-remote-model-readonly" data-testid="settings-remote-model-readonly">
+            <span className="v2-remote-model-value">{text.follow(choices.computerModel || undefined)}</span>
+            {navigate && (
+              <Button size="sm" variant="ghost" onClick={() => navigate('home')} testId="settings-remote-model-home">
+                前往首页修改
+              </Button>
+            )}
+          </div>
+        ) : (
+          <Select
+            aria-label={text.title}
+            value={selected}
+            options={[{ value: '', label: text.follow(choices.computerModel || undefined) }, ...listed]}
+            disabled={!snapshot.available || Boolean(busy)}
+            onChange={(event) => {
+              const model = event.target.value
+              void run('model', () => api.setCodexRemoteModel(model || null))
+            }}
+            testId="settings-remote-model-choice"
+          />
+        )
       }
       testId="settings-remote-model"
     />
@@ -538,6 +575,10 @@ export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate,
   const anyEnabled = remoteAnyEnabled(snapshot)
   const meta = remoteCardMeta(snapshot)
   const text = codexRemotePageText
+  const activeChannel = snapshot.channels[method]
+  const step1Done = activeChannel.hasCredential
+  const step2Done = Boolean(snapshot.workspaceDirectory)
+  const step3Done = activeChannel.enabled && Boolean(activeChannel.boundPeer)
   return (
     <section className="v2-page v2-remote-page" data-page-id="remote" data-testid="page-remote">
       <PageHead title={text.title} lead={text.lead} actions={meta && <Pill dot tone="ok" testId="settings-remote-meta">{meta}</Pill>} />
@@ -579,9 +620,38 @@ export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate,
           </Card>
         )}
         <ol className="v2-remote-steps" data-testid="remote-quick-steps">
-          <li><strong>1. 连接机器人</strong><span>选择飞书或微信并完成登录</span></li>
-          <li><strong>2. 选定文件夹</strong><span>在下方选好工作文件夹并开启遥控</span></li>
-          <li><strong>3. 配对使用</strong><span>点击配对，将配对码私聊发给机器人</span></li>
+          <li className={step1Done ? 'is-done' : 'is-current'}>
+            <strong>
+              {step1Done && <Check size={13} aria-hidden="true" />}
+              1. 连接机器人
+            </strong>
+            <span>{step1Done ? '已完成登录，可随时更换或退出' : '在下方选择飞书或微信并完成登录'}</span>
+          </li>
+          <li className={step2Done ? 'is-done' : step1Done ? 'is-current' : undefined}>
+            <strong>
+              {step2Done && <Check size={13} aria-hidden="true" />}
+              2. 选定文件夹
+            </strong>
+            <span>
+              {step2Done ? (
+                '已选定工作文件夹，可继续开启遥控'
+              ) : (
+                <>
+                  在下方「通用设置」选好工作文件夹
+                  <button type="button" className="v2-remote-step-jump" onClick={jumpToWorkspaceRow}>
+                    去选择
+                  </button>
+                </>
+              )}
+            </span>
+          </li>
+          <li className={step3Done ? 'is-done' : step1Done && step2Done ? 'is-current' : undefined}>
+            <strong>
+              {step3Done && <Check size={13} aria-hidden="true" />}
+              3. 开启并配对
+            </strong>
+            <span>{step3Done ? '已配对完成，可直接在手机端发消息' : '开启上方遥控开关，将配对码私聊发给机器人'}</span>
+          </li>
         </ol>
         <Card title={text.methodsTitle} meta={text.methodsMeta} padding="none" testId="remote-methods">
           <MethodPicker snapshot={snapshot} method={method} onSelect={setMethod} />
@@ -605,7 +675,7 @@ export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate,
           <WorkspaceRow snapshot={snapshot} api={api} busy={busy} run={run} />
           <ConversationRow snapshot={snapshot} api={api} busy={busy} run={run} />
           <PermissionRow snapshot={snapshot} api={api} busy={busy} run={run} />
-          <ModelRow snapshot={snapshot} choices={modelChoices} api={api} busy={busy} run={run} />
+          <ModelRow snapshot={snapshot} choices={modelChoices} api={api} busy={busy} run={run} navigate={navigate} />
           <SettingRow
             title={codexRemoteAutoStartText.title}
             description={
@@ -707,15 +777,17 @@ function WorkspaceRow({ snapshot, api, busy, run }: { snapshot: CodexRemoteSnaps
  * （不列 isHiddenCodexModel 挡掉的）。读不到就只剩「与电脑端相同」，不报错：这一行不是非选不可。
  */
 function useRemoteModelChoices(api: V2Bridge): RemoteModelChoices {
-  const [choices, setChoices] = useState<RemoteModelChoices>({ computerModel: '', models: [] })
+  const [choices, setChoices] = useState<RemoteModelChoices>({ computerModel: '', models: [], loaded: false })
   useEffect(() => {
     let current = true
     void api.getConfig()
       .then((config) => { if (current) setChoices((state) => ({ ...state, computerModel: config.providers.codex.model })) })
       .catch(() => undefined)
     void api.listConfiguredModels('codex')
-      .then((models) => { if (current) setChoices((state) => ({ ...state, models: models.filter((model) => !isHiddenCodexModel(model)) })) })
-      .catch(() => undefined)
+      .then(
+        (models) => { if (current) setChoices((state) => ({ ...state, models: models.filter((model) => !isHiddenCodexModel(model)), loaded: true })) },
+        () => { if (current) setChoices((state) => ({ ...state, loaded: true })) },
+      )
     return () => { current = false }
   }, [api])
   return choices

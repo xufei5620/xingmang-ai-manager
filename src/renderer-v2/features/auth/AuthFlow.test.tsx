@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { AuthFlow, type AuthFlowProps } from './AuthFlow'
+import { AuthFlow, shouldClearRememberedAgreement, type AuthFlowProps } from './AuthFlow'
 import { createAuthApi, type AuthBridge } from './api'
 import { sessionOnlyLoginNotice } from '../app/remembered-login'
 
@@ -20,6 +20,8 @@ describe('renderer-v2 login form remember-password', () => {
   it('offers remember-password where the login can be kept', () => {
     const markup = render()
     expect(markup).toContain('data-testid="login-remember"')
+    expect(tagOf(markup, 'login-remember')).toContain('class="xm-checkbox"')
+    expect(tagOf(markup, 'auth-agree')).toContain('class="xm-checkbox"')
     expect(markup).not.toContain('login-session-only')
   })
 
@@ -115,5 +117,13 @@ describe('renderer-v2 account dialogs in the v4 layout', () => {
     expect(markup).toContain('如官网未提供找回入口，请联系官网客服。')
     expect(markup).toContain('data-testid="forgot-open-website"')
     expect(markup).toContain('data-testid="forgot-back-login"')
+  })
+
+  it('keeps remembered agreement only while the account matches the autofilled one', () => {
+    expect(shouldClearRememberedAgreement(null, 'new@example.test')).toBe(false)
+    expect(shouldClearRememberedAgreement('same@example.test', ' same@example.test ')).toBe(false)
+    expect(shouldClearRememberedAgreement('same@example.test', 'same＠example。test')).toBe(false)
+    expect(shouldClearRememberedAgreement('same@example.test', 'other@example.test')).toBe(true)
+    expect(shouldClearRememberedAgreement('same@example.test', '')).toBe(true)
   })
 })

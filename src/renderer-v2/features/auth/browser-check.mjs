@@ -1483,14 +1483,14 @@ test('welcome shows the sidebar brand without the row of tools under it', async 
   } finally { await page.close() }
 })
 
-// 照 0.2.18 四颗（yoyo 2026-10-16：Gemini CLI 不装了，Gemini 模型还能用，星轨上留着它）在同一条轨道上
+// 四颗现役主推可安装工具（G-P0-3：用 Codex 桌面端替换已下线的 Gemini）在同一条轨道上
 // 每隔 90° 一个、同向公转：转到哪个角度都不会叠在一起。
 test('welcome keeps the four orbit labels evenly spaced on one orbit so they never overlap', async () => {
   const page = await open('scenario=welcome')
   try {
     await page.getByTestId('welcome-orbit-scene').waitFor()
     assert.equal(await page.locator('.auth-orbit-ring').count(), 1)
-    assert.deepEqual(await page.locator('.auth-orbit-satellite').allInnerTexts(), ['Claude Code', 'Codex CLI', 'Gemini', 'Grok CLI'])
+    assert.deepEqual(await page.locator('.auth-orbit-satellite').allInnerTexts(), ['Claude Code', 'Codex CLI', 'Grok CLI', 'Codex 桌面端'])
     for (let spin = 0; spin < 90; spin += 5) {
       const boxes = await page.evaluate((angle) => {
         // 动画默认停着（夹具默认减少动画），直接把轨道转到这个角度、工具反着转回来，和动画走到这一帧时一样。
@@ -1893,4 +1893,42 @@ test('the history package login and the registration password carry the same Cap
     await typeWithCapsLock(registration, 'register-password', true)
     await registration.getByTestId('register-password-caps').waitFor()
   } finally { await registration.close() }
+})
+
+test('returning users with remembered credentials sign in without reticking the agreement, while switching accounts asks again', async () => {
+  const returning = await open('remembered=1')
+  try {
+    await returning.waitForFunction(() => document.querySelector('[data-testid="login-password"]')?.value === 'solov-remembered-password')
+    assert.equal(await returning.getByTestId('auth-agree').isChecked(), true)
+    await returning.getByTestId('login-submit').click()
+    await returning.waitForFunction(() => document.documentElement.dataset.calls?.includes('authenticated'))
+    assert.deepEqual((await calls(returning)).find((entry) => entry.method === 'login').input, {
+      username: 'same@example.test',
+      password: 'solov-remembered-password',
+      siteId: 'solov',
+    })
+  } finally { await returning.close() }
+
+  const switched = await open('remembered=1')
+  try {
+    await switched.waitForFunction(() => document.querySelector('[data-testid="login-password"]')?.value === 'solov-remembered-password')
+    assert.equal(await switched.getByTestId('auth-agree').isChecked(), true)
+    await switched.getByTestId('login-account').fill('another@example.test')
+    assert.equal(await switched.getByTestId('auth-agree').isChecked(), false)
+    await switched.getByTestId('login-submit').click()
+    await switched.getByTestId('auth-error').filter({ hasText: '请先同意' }).waitFor()
+    assert.deepEqual(await calls(switched), [])
+  } finally { await switched.close() }
+})
+
+test('blank registration points out the unticked agreement inline alongside field errors without popping the confirm dialog', async () => {
+  const page = await open('scenario=register')
+  try {
+    await page.getByTestId('register-submit').click()
+    await page.getByText('请填写正确的邮箱', { exact: true }).waitFor()
+    await page.getByTestId('register-agree-error').waitFor()
+    assert.equal(await page.getByTestId('register-agree-prompt').count(), 0)
+    await page.getByTestId('auth-agree').check()
+    assert.equal(await page.getByTestId('register-agree-error').count(), 0)
+  } finally { await page.close() }
 })

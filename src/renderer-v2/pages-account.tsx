@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ChevronDown,
   ChevronLeft,
@@ -31,7 +31,9 @@ import {
   Segment,
   Select,
   Skeleton,
+  Tabs,
 } from './ui'
+import './features/account/account.css'
 import {
   errorMessage,
   failureWithDetail,
@@ -180,10 +182,10 @@ export function accountHeadLead(profile: Pick<Profile, 'username' | 'email'> | n
 type ReadFailure = { message: string; detail?: string }
 
 /**
- * 个人中心六个页签，横排（v4）。左右方向键挪焦点，回车或空格才打开（手动激活），
- * 挪过去不会把每一页都读一遍。
+ * 个人中心六个页签，横排（v4）。接入统一物理滑动 `<Tabs variant="pill">`，
+ * 左右方向键挪焦点、回车或空格才打开（手动激活），并通过 useLayoutEffect 同步原 id 保持 panel 关联与脚本兼容。
  */
-function AccountTabBar({
+export function AccountTabBar({
   tabs,
   value,
   onChange,
@@ -192,36 +194,35 @@ function AccountTabBar({
   value: AccountTab
   onChange: (tab: AccountTab) => void
 }) {
-  function move(event: KeyboardEvent<HTMLButtonElement>, current: AccountTab) {
-    if (event.nativeEvent.isComposing) return
-    const index = tabs.indexOf(current)
-    let target = index
-    if (event.key === 'ArrowRight') target = (index + 1) % tabs.length
-    else if (event.key === 'ArrowLeft') target = (index + tabs.length - 1) % tabs.length
-    else if (event.key === 'Home') target = 0
-    else if (event.key === 'End') target = tabs.length - 1
-    else return
-    event.preventDefault()
-    document.getElementById(`v2-account-tab-${tabs[target]}`)?.focus()
-  }
+  const hostRef = useRef<HTMLDivElement>(null)
+  const tabsKey = tabs.join(',')
+  useLayoutEffect(() => {
+    const host = hostRef.current
+    if (!host) return
+    const buttons = host.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+    tabs.forEach((tab, index) => {
+      const button = buttons[index]
+      if (button && button.id !== `v2-account-tab-${tab}`) button.id = `v2-account-tab-${tab}`
+    })
+  }, [tabsKey, value])
   return (
-    <div className="xm-tabs v2-acct-tabs" role="tablist" aria-label="个人中心分区" data-testid="account-tabs">
-      {tabs.map((tab) => (
-        <button
-          key={tab}
-          id={`v2-account-tab-${tab}`}
-          role="tab"
-          type="button"
-          aria-selected={value === tab}
-          aria-controls={value === tab ? `v2-account-panel-${tab}` : undefined}
-          tabIndex={value === tab ? 0 : -1}
-          className={value === tab ? 'is-active' : ''}
-          onClick={() => onChange(tab)}
-          onKeyDown={(event) => move(event, tab)}
-        >
-          {accountTabs.find((item) => item.value === tab)?.label}
-        </button>
-      ))}
+    <div ref={hostRef} className="v2-acct-tabs-host">
+      <Tabs
+        label="个人中心分区"
+        variant="pill"
+        activation="manual"
+        testId="account-tabs"
+        value={value}
+        onChange={(next) => {
+          const picked = tabs.find((item) => item === next)
+          if (picked) onChange(picked)
+        }}
+        items={tabs.map((tab) => ({
+          value: tab,
+          label: accountTabs.find((item) => item.value === tab)?.label ?? tab,
+          panelId: value === tab ? `v2-account-panel-${tab}` : undefined,
+        }))}
+      />
     </div>
   )
 }
@@ -286,6 +287,11 @@ function AccountReadFailure({
   )
 }
 
+export function accountBackCopy(backLabel?: string): { label: string; ariaLabel: string } {
+  const label = backLabel?.trim() || '回首页'
+  return { label, ariaLabel: label === '回首页' ? '返回首页' : label }
+}
+
 export function AccountPage({
   api,
   initialTab,
@@ -297,6 +303,7 @@ export function AccountPage({
   onLogin,
   onAccountChanged,
   onBack,
+  backLabel,
   onSwitchAccount,
   onRewriteKey,
   onConfigureTool,
@@ -327,6 +334,8 @@ export function AccountPage({
   onLogin?: (target?: LoginTarget) => void
   onAccountChanged?: () => void
   onBack?: () => void
+  /** 返回按钮文案（由外壳按进入个人中心前的来源页传入）；缺省 = '回首页'。 */
+  backLabel?: string
   /** 打开「切换账号」框；缺省 = 概览「当前登录」那颗按钮灰着。 */
   onSwitchAccount?: () => void
   /** 撤销了工具正在用的 Key 之后，给那个工具换一把新的；缺省 = 不自动换（旧行为）。 */
@@ -633,6 +642,7 @@ export function AccountPage({
   }
   const source = session ? accountSources[accountSiteId(session)].label : ''
   const shownName = profile?.displayName || profile?.username || session?.account?.username || ''
+  const backCopy = accountBackCopy(backLabel)
   return (
     <section
       ref={pageRef}
@@ -643,13 +653,13 @@ export function AccountPage({
       <button
         type="button"
         className="v2-acct-back"
-        aria-label="返回首页"
-        title="回首页"
+        aria-label={backCopy.ariaLabel}
+        title={backCopy.label}
         onClick={onBack}
         disabled={!onBack}
         data-testid="account-back"
       >
-        <ChevronLeft size={14} strokeWidth={2.2} aria-hidden="true" />回首页
+        <ChevronLeft size={14} strokeWidth={2.2} aria-hidden="true" />{backCopy.label}
       </button>
       <header className="v2-acct-hero">
         {signedIn && (
@@ -1205,14 +1215,9 @@ function AccountKeys({
           retry={() => void resource.reload()}
           clear={() => setQuery('')}
           emptyTitle="暂无密钥"
-          emptyDescription="请新建密钥，或在工具配置中选择「自动准备」。"
+          emptyDescription="请点击右上角「新建密钥」，或在工具配置弹窗的「密钥」列表中选择「自动准备」。"
           searchTitle="未找到相关密钥"
           searchDescription="请尝试其他名称或分组。"
-          action={
-            <Button size="sm" icon={Plus} onClick={() => edit('new')} testId="keys-empty-add">
-              新建密钥
-            </Button>
-          }
         >
           {list.map((key) => {
             const status = keyStates[key.status as keyof typeof keyStates] ?? {
@@ -1588,7 +1593,11 @@ function AccountInvite({
   const [amount, setAmount] = useState('')
   // 页面上只摆邀请码：完整链接里有站点地址，界面上不出现站点名；复制出去的还是完整链接。
   const invite = buildAccountInviteLink(inviteBaseUrl, profile.affCode)
+  const rawInviteCode = profile.affCode?.trim() || ''
   const transferable = quotaMoney(profile.affQuota, balance)
+  const rebatePercent = typeof profile.affRebateRatePercent === 'number' && Number.isFinite(profile.affRebateRatePercent) && profile.affRebateRatePercent > 0
+    ? profile.affRebateRatePercent
+    : null
   const now = new Date()
   return (
     <>
@@ -1597,22 +1606,41 @@ function AccountInvite({
         <section className="v2-acct-card is-focus" data-testid="account-invite-code-card">
           <h2>我的邀请码</h2>
           <div className="v2-acct-invite-code">
-            <code data-testid="account-invite-code">{profile.affCode?.trim() || '—'}</code>
-            <Button
-              size="sm"
-              icon={Copy}
-              disabled={!invite}
-              onClick={() =>
-                void operation.execute(
-                  'copy',
-                  () => navigator.clipboard.writeText(invite),
-                  '邀请链接已复制',
-                )
-              }
-              testId="account-invite-link"
-            >
-              复制邀请链接
-            </Button>
+            <code data-testid="account-invite-code">{rawInviteCode || '—'}</code>
+            <div className="v2-acct-invite-actions">
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={Copy}
+                disabled={!rawInviteCode}
+                onClick={() =>
+                  void operation.execute(
+                    'copy-code',
+                    () => navigator.clipboard.writeText(rawInviteCode),
+                    '邀请码已复制',
+                  )
+                }
+                testId="account-invite-code-copy"
+              >
+                复制邀请码
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                icon={Copy}
+                disabled={!invite}
+                onClick={() =>
+                  void operation.execute(
+                    'copy',
+                    () => navigator.clipboard.writeText(invite),
+                    '邀请链接已复制',
+                  )
+                }
+                testId="account-invite-link"
+              >
+                复制邀请链接
+              </Button>
+            </div>
           </div>
           <p className="v2-acct-muted">{inviteRuleText(profile.affRebateRatePercent)}</p>
         </section>
@@ -1640,6 +1668,26 @@ function AccountInvite({
           </div>
         </section>
       </div>
+      <section className="v2-acct-well v2-acct-invite-rules" data-testid="account-invite-rules">
+        <h2>返利如何获得与使用</h2>
+        <ol className="v2-acct-invite-steps">
+          <li className="v2-acct-invite-step">
+            <span className="v2-acct-invite-step-no">STEP 01</span>
+            <strong>分享邀请码或链接</strong>
+            <p>发送给好友，好友在星芒注册时通过链接进入或填写你的邀请码即可绑定关系。</p>
+          </li>
+          <li className="v2-acct-invite-step">
+            <span className="v2-acct-invite-step-no">STEP 02</span>
+            <strong>好友充值自动计入返利</strong>
+            <p>{rebatePercent !== null ? `好友每笔充值到账后，系统按 ${rebatePercent}% 比例自动结算返利至「可转入余额」。` : '好友每笔充值到账后，系统按当前账号返利比例自动结算至「可转入余额」。'}</p>
+          </li>
+          <li className="v2-acct-invite-step">
+            <span className="v2-acct-invite-step-no">STEP 03</span>
+            <strong>一键转入余额即刻使用</strong>
+            <p>累积的返利可随时在上方点击「转入余额」，即时生效，可直接用于调用模型与工具。</p>
+          </li>
+        </ol>
+      </section>
       {/* 只有历史账号的后台给邀请名单；星芒账号没有，整节不显示。 */}
       {Boolean(profile.invitees?.length) && (
         <section className="v2-acct-section">

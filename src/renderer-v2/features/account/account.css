@@ -1,0 +1,352 @@
+/* 个人中心与充值转化页专属样式：全部使用 tokens.css 语义变量，零硬编码色值。 */
+
+.v2-acct-tabs-host {
+  margin-bottom: 16px;
+  max-width: 100%;
+}
+
+/* 档位卡高质感升级：键帽微立体渐变、悬停微抬、星芒金选中边框与柔和微光反馈 */
+.v2-recharge-tiers {
+  padding-top: 10px;
+}
+
+.v2-recharge-tier {
+  height: 76px;
+  padding: 12px 10px 8px;
+  border-radius: 12px;
+  background: var(--tier-bg);
+  box-shadow: var(--surface-card-shadow);
+  transition:
+    border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-spring);
+}
+
+.v2-recharge-tier:hover:not(:disabled) {
+  border-color: var(--line-3);
+  background: var(--tier-hover-bg);
+  box-shadow: var(--surface-card-hover-shadow);
+  transform: translateY(var(--hover-lift));
+}
+
+.v2-recharge-tier:active:not(:disabled) {
+  transform: scale(var(--press-scale));
+}
+
+.v2-recharge-tier.is-recommended:not(.is-selected) {
+  border-color: color-mix(in srgb, var(--gold) 48%, var(--line-2));
+}
+
+.v2-recharge-tier.is-selected {
+  border-color: var(--gold);
+  background: var(--tier-selected-bg);
+  box-shadow: var(--tier-selected-shadow), 0 0 18px -6px var(--accent-glow);
+}
+
+.v2-recharge-tier-badges {
+  position: absolute;
+  top: -9px;
+  left: 8px;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  pointer-events: none;
+}
+
+.v2-recharge-tier-badges > .v2-recharge-tier-gift {
+  position: static;
+  margin-right: auto;
+}
+
+.v2-recharge-tier-recommend {
+  height: 18px;
+  margin-left: auto;
+  padding: 0 7px;
+  border-radius: 99px;
+  background: var(--soft);
+  box-shadow: inset 0 0 0 1px var(--soft-line);
+  color: var(--gold-tx);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 18px;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.v2-recharge-tier.is-selected .v2-recharge-tier-recommend {
+  background: var(--gold);
+  color: var(--accent-fg);
+  box-shadow: none;
+}
+
+/* 自定义金额输入框：配合前缀隐藏原生数字微调箭头，数字等宽对齐 */
+.v2-recharge-custom-amount input[type='number'] {
+  appearance: textfield;
+  -moz-appearance: textfield;
+  font-variant-numeric: tabular-nums;
+}
+
+.v2-recharge-custom-amount input[type='number']::-webkit-outer-spin-button,
+.v2-recharge-custom-amount input[type='number']::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+/* 充值到账成功仪式感：动态 SVG 打钩 + 600ms 克制星芒金掠光 + 余额数字滚动 */
+.v2-recharge-result.is-ok {
+  position: relative;
+  overflow: hidden;
+  border-color: color-mix(in srgb, var(--ok) 36%, var(--gold) 18%);
+}
+
+.v2-recharge-result.is-ok.is-sheen::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    105deg,
+    transparent 24%,
+    color-mix(in srgb, var(--gold) 22%, transparent) 48%,
+    color-mix(in srgb, var(--gold) 10%, transparent) 56%,
+    transparent 74%
+  );
+  transform: translateX(-120%);
+  pointer-events: none;
+  animation: v2-recharge-gold-sheen calc(600ms * var(--motion-scale, 1)) var(--ease-spring) 1 forwards;
+}
+
+@keyframes v2-recharge-gold-sheen {
+  from { transform: translateX(-120%); }
+  to { transform: translateX(120%); }
+}
+
+.v2-recharge-check-svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+  overflow: visible;
+}
+
+.v2-recharge-check-ring {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-dasharray: 62;
+  stroke-dashoffset: 0;
+  opacity: 0.35;
+  animation: v2-recharge-check-ring calc(380ms * var(--motion-scale, 1)) var(--ease-spring) 1;
+}
+
+.v2-recharge-check-path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 24;
+  stroke-dashoffset: 0;
+  animation: v2-recharge-check-draw calc(360ms * var(--motion-scale, 1)) var(--ease-spring) calc(80ms * var(--motion-scale, 1)) 1 both;
+}
+
+@keyframes v2-recharge-check-ring {
+  from { stroke-dashoffset: 62; opacity: 0; }
+  to { stroke-dashoffset: 0; opacity: 0.35; }
+}
+
+@keyframes v2-recharge-check-draw {
+  from { stroke-dashoffset: 24; }
+  to { stroke-dashoffset: 0; }
+}
+
+.v2-recharge-result-balance {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--ok-soft);
+  color: var(--ok-tx);
+  font-size: var(--font-small-compact);
+  font-weight: 500;
+  width: fit-content;
+}
+
+.v2-recharge-result-balance > strong {
+  font-size: 15px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.2px;
+}
+
+.v2-recharge-balance-num {
+  font-variant-numeric: tabular-nums;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+.v2-recharge-balance-num.is-rising {
+  color: var(--ok-tx);
+}
+
+.v2-recharge-quote-notice {
+  margin-bottom: 10px;
+}
+
+/* 高对比度模式关闭掠光装饰，保持稳重高辨识 */
+:root.hc .v2-recharge-result.is-ok.is-sheen::after {
+  display: none;
+}
+
+:root.hc .v2-recharge-tier.is-selected {
+  box-shadow: var(--tier-selected-shadow);
+}
+
+/* 减动效模式：零过渡、零动画、直接落终值 */
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-tier,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-tier-recommend,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-balance-num {
+  transition: none;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-tier:hover:not(:disabled),
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-tier:active:not(:disabled) {
+  transform: none;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-result.is-ok.is-sheen::after,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-check-ring,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-check-path {
+  animation: none;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-result.is-ok.is-sheen::after {
+  display: none;
+}
+
+/* 个人中心全子页长尾精修（Batch 3B）：限定在 .v2-business-account 内提高权重，确保稳压后加载的 business.css 同名规则。 */
+.v2-page.v2-business-account {
+  padding-bottom: 24px;
+}
+
+.v2-business-account .v2-acct-week-bars {
+  gap: 0;
+  height: 88px;
+}
+
+.v2-business-account .v2-acct-week-track {
+  justify-content: center;
+  padding-top: 17px;
+  box-shadow: 0 1px 0 var(--line);
+}
+
+.v2-business-account .v2-acct-week-track > i {
+  width: 46%;
+  max-width: 16px;
+  min-height: 2px;
+  border-radius: 4px 4px 1px 1px;
+  background: color-mix(in srgb, var(--text-3) 28%, transparent);
+}
+
+:root[data-theme='dark'] .v2-business-account .v2-acct-week-track > i {
+  background: color-mix(in srgb, var(--text-3) 38%, transparent);
+}
+
+.v2-business-account .v2-acct-week-col.is-today .v2-acct-week-track > i {
+  background: linear-gradient(180deg, var(--gold), color-mix(in srgb, var(--gold) 60%, transparent));
+}
+
+.v2-business-account .v2-acct-week-col.is-today > span {
+  color: var(--gold-tx);
+  font-weight: 600;
+}
+
+.v2-business-account .v2-usage-charts {
+  align-items: stretch;
+}
+
+@media (max-width: 860px) {
+  .v2-business-account .v2-usage-charts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.v2-business-account .v2-usage-models {
+  display: flex;
+  flex-direction: column;
+}
+
+.v2-business-account .v2-usage-models-empty {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  min-height: 150px;
+  margin: 0;
+  text-align: center;
+}
+
+.v2-business-account .v2-recharge-form > .xm-notice + .v2-recharge-label {
+  margin-top: 4px;
+}
+
+.v2-acct-field > .xm-segment {
+  align-self: flex-start;
+}
+
+.v2-business-account .v2-acct-invite-code {
+  flex-wrap: wrap;
+}
+
+.v2-acct-invite-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.v2-acct-invite-rules {
+  margin-top: 14px;
+}
+
+.v2-acct-invite-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.v2-acct-invite-step {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-input);
+  background: var(--panel-solid);
+}
+
+.v2-acct-invite-step-no {
+  color: var(--gold-tx);
+  font: 600 var(--font-micro) var(--mono);
+  letter-spacing: 0.4px;
+}
+
+.v2-acct-invite-step > strong {
+  color: var(--text);
+  font-size: var(--font-small);
+  font-weight: 600;
+}
+
+.v2-acct-invite-step > p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--font-small-compact);
+  line-height: 1.6;
+}

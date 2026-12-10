@@ -3421,7 +3421,7 @@ test('the payment terminal listener survives re-renders and still resolves a pen
 // 「本次充值」那张卡上几行合成一句比对：到账的大字在卡上，下面是实付、赠送和充值后余额。
 const flat = async (locator) => (await locator.innerText()).replace(/\s+/g, ' ').trim()
 
-test('recharge presets show credited, paid and bonus, and the quote dialog spells the bonus out', async () => {
+test('recharge presets show credited, paid and bonus, and unchanged quotes open payment directly', async () => {
   const page = await fixture('page=account&topupBonus=1')
   try {
     await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
@@ -3430,6 +3430,7 @@ test('recharge presets show credited, paid and bonus, and the quote dialog spell
     await plain.waitFor()
     await bonus.click()
     assert.equal(await bonus.getAttribute('aria-pressed'), 'true')
+    assert.equal(await bonus.getAttribute('data-recommended'), 'true')
     const summary = page.getByTestId('account-recharge-summary')
     const breakdown = page.getByTestId('account-recharge-breakdown')
     assert.match(await flat(summary), /^本次充值 \$20 到账/)
@@ -3446,10 +3447,12 @@ test('recharge presets show credited, paid and bonus, and the quote dialog spell
     assert.equal(await page.getByText('无赠送', { exact: true }).count(), 0)
     await bonus.click()
     await page.getByTestId('account-recharge-submit').click()
-    const quote = page.getByRole('dialog', { name: '确认充值报价' })
-    await quote.waitFor()
-    assert.equal(await flat(quote.getByTestId('account-recharge-quote-bonus')), '其中活动赠送 $4（多送 25%）')
-    assert.match(await flat(quote), /到账 \$20 其中活动赠送 \$4（多送 25%） 应付金额 16\.00 支付方式 Stripe/)
+    // 右侧摘要已展示最新实付与活动赠送，复核无变动时不再弹冗余二次确认框，直接拉起支付窗。
+    await page.getByText('等待支付结果', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('dialog', { name: '确认充值报价' }).count(), 0)
+    const notice = page.getByTestId('account-payment-notice')
+    assert.match(await flat(notice), /16\.00.*到账 \$20.*支付方式 Stripe/)
+    assert.deepEqual(await topupPaymentAmounts(page), [20])
   } finally {
     await page.close()
   }
@@ -3462,6 +3465,7 @@ test('the quote dialog asks for the current promotion instead of the one the pag
     await page.evaluate(() => window.endTopupPromotion())
     await page.getByTestId('account-recharge-submit').click()
     const quote = page.getByRole('dialog', { name: '确认充值报价' })
+    await quote.getByTestId('account-recharge-quote-changed').waitFor()
     await quote.getByText('20.00', { exact: true }).waitFor()
     assert.match(await flat(quote), /应付金额 20\.00/)
     assert.equal(await quote.getByTestId('account-recharge-quote-bonus').count(), 0)
@@ -3567,6 +3571,8 @@ test('changing the recharge channel invalidates the previous quote', async () =>
   try {
     await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
     await page.getByRole('radio', { name: 'Stripe', exact: true }).check()
+    // 刚输入自定义金额、右侧实付尚未算完时点充值，仍由确认框兜底展示实付金额。
+    await page.getByLabel('自定义金额').fill('15')
     await page.getByTestId('account-recharge-submit').click()
     const quote = page.getByRole('dialog', { name: '确认充值报价' })
     await quote.waitFor()
@@ -3581,7 +3587,13 @@ test('changing the recharge channel invalidates the previous quote', async () =>
   }
 })
 
-// 「正在确认价格…」那一段：试算挂着，等测试放开。
+// 等待右侧摘要展示实付后点击「充值」，复核无变动直接拉起支付窗口。
+async function submitTopupDirectly(page) {
+  await page.getByTestId('account-recharge-breakdown').locator('.v2-acct-kv').first().getByText(/^[¥$]?\d+\.\d{2}$/).waitFor()
+  await page.getByTestId('account-recharge-submit').click()
+}
+
+// 「正在打开支付窗口…」那一段：试算挂着，等测试放开。
 async function holdTopupQuote(page) {
   await page.evaluate(() => window.topupQuoteHarness.holdNext())
   await page.getByTestId('account-recharge-submit').click()
@@ -3606,11 +3618,8 @@ test('the recharge form is locked while the price is being confirmed, so the quo
     assert.equal(await twenty.getAttribute('aria-pressed'), 'true')
 
     await page.evaluate(() => window.topupQuoteHarness.release())
-    const quote = page.getByRole('dialog', { name: '确认充值报价' })
-    await quote.waitFor()
-    assert.match(await flat(quote), /到账 \$20 其中活动赠送 \$4（多送 25%） 应付金额 16\.00/)
-    await quote.getByRole('button', { name: '打开支付窗口' }).click()
     await page.getByText('等待支付结果', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('dialog', { name: '确认充值报价' }).count(), 0)
     assert.deepEqual(await topupPaymentAmounts(page), [20])
   } finally {
     await page.close()
@@ -3627,18 +3636,16 @@ test('a tier picked on the home activity card while the price is being confirmed
     await page.evaluate(() => window.pickRechargeTier(10))
     await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true, pressed: true }).waitFor()
 
-    // 按 20 问回来的那次不认：不弹确认框，按钮回到「充值」。
+    // 按 20 问回来的那次不认：不弹确认框、也不按 20 下单，按钮回到「充值」。
     await page.evaluate(() => window.topupQuoteHarness.release())
     await page.locator('[data-testid="account-recharge-submit"]:not([aria-busy])').waitFor()
     assert.equal(await page.getByRole('dialog', { name: '确认充值报价' }).count(), 0)
+    assert.deepEqual(await topupPaymentAmounts(page), [])
 
-    // 照新档位再点一次：确认框和付款都按 10。
+    // 照新档位再点一次：价格无变动直接按 10 拉起支付窗口。
     await page.getByTestId('account-recharge-submit').click()
-    const quote = page.getByRole('dialog', { name: '确认充值报价' })
-    await quote.waitFor()
-    assert.match(await flat(quote), /到账 \$10 应付金额 10\.00/)
-    await quote.getByRole('button', { name: '打开支付窗口' }).click()
     await page.getByText('等待支付结果', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('dialog', { name: '确认充值报价' }).count(), 0)
     assert.deepEqual(await topupPaymentAmounts(page), [10])
   } finally {
     await page.close()
@@ -3697,8 +3704,7 @@ test('confirmed topup completion refreshes balance and cached orders and clears 
       await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
       await page.getByTestId('account-orders-section').getByText('TEST-ORDER').waitFor()
       const ordersBefore = (await calls(page)).filter((call) => call.name === 'query-orders').length
-      await page.getByTestId('account-recharge-submit').click()
-      await page.getByRole('dialog', { name: '确认充值报价' }).getByRole('button', { name: '打开支付窗口' }).click()
+      await submitTopupDirectly(page)
       if (!fast) {
         await page.getByText('等待支付结果', { exact: true }).waitFor()
         // An unrelated order or a result without correlation must not finish this payment.
@@ -3710,7 +3716,9 @@ test('confirmed topup completion refreshes balance and cached orders and clears 
         await page.evaluate(() => window.emitPaymentWindowTerminal({ status: 'success', tradeNo: 'XM-VISUAL-TOPUP' }))
       }
       await page.getByText('充值成功', { exact: true }).waitFor()
+      await page.getByTestId('account-payment-success-check').waitFor()
       await page.getByText('当前余额 $14.00', { exact: true }).waitFor()
+      await page.getByTestId('account-payment-balance-roll').getByText('$14.00', { exact: true }).waitFor()
       assert.equal(await page.getByText('等待支付结果', { exact: true }).count(), 0)
       assert.equal(await page.getByRole('button', { name: '关闭支付窗口', exact: true }).count(), 0)
       assert.equal(await page.getByText('支付窗口已打开，到账状态请查询订单', { exact: true }).count(), 0)
@@ -3725,8 +3733,7 @@ test('a payment window closed before settlement keeps confirming and points to t
   const page = await fixture('page=account')
   try {
     await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
-    await page.getByTestId('account-recharge-submit').click()
-    await page.getByRole('dialog', { name: '确认充值报价' }).getByRole('button', { name: '打开支付窗口' }).click()
+    await submitTopupDirectly(page)
     await page.getByText('等待支付结果', { exact: true }).waitFor()
     await page.evaluate(() => window.emitPaymentWindowTerminal({ status: 'closed', tradeNo: 'XM-VISUAL-TOPUP', confirming: true }))
     const notice = page.getByTestId('account-payment-notice')
@@ -3748,8 +3755,7 @@ test('the recharge page close button keeps confirming a paid order like the wind
   const page = await fixture('page=account')
   try {
     await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
-    await page.getByTestId('account-recharge-submit').click()
-    await page.getByRole('dialog', { name: '确认充值报价' }).getByRole('button', { name: '打开支付窗口' }).click()
+    await submitTopupDirectly(page)
     await page.getByText('等待支付结果', { exact: true }).waitFor()
     await page.getByRole('button', { name: '关闭支付窗口', exact: true }).click()
     const notice = page.getByTestId('account-payment-notice')
@@ -3767,8 +3773,7 @@ test('an unconfirmed payment opens my orders with its order number', async () =>
   const page = await fixture('page=account')
   try {
     await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
-    await page.getByTestId('account-recharge-submit').click()
-    await page.getByRole('dialog', { name: '确认充值报价' }).getByRole('button', { name: '打开支付窗口' }).click()
+    await submitTopupDirectly(page)
     await page.getByText('等待支付结果', { exact: true }).waitFor()
     await page.evaluate(() => {
       window.emitPaymentWindowTerminal({ status: 'closed', tradeNo: 'XM-VISUAL-TOPUP', confirming: true })

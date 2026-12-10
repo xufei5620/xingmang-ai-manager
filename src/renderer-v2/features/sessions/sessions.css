@@ -1,0 +1,51 @@
+/* 记录页局部质感精修：全部使用 tokens.css 语义变量。 */
+
+.v2-sessions-open-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.v2-sessions-open-head > strong {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  transition: color var(--duration-fast);
+}
+
+.v2-sessions-open-chevron {
+  flex: none;
+  color: var(--text-3);
+  opacity: 0;
+  transform: translateX(-2px);
+  transition:
+    opacity var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-spring),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.v2-sessions-open:hover .v2-sessions-open-head > strong,
+.v2-sessions-open:focus-visible .v2-sessions-open-head > strong {
+  color: var(--gold-tx);
+}
+
+.v2-sessions-table tbody tr:hover .v2-sessions-open-chevron,
+.v2-sessions-open:focus-visible .v2-sessions-open-chevron {
+  opacity: 1;
+  color: var(--gold-tx);
+  transform: translateX(0);
+}
+
+.v2-sessions-search-content .xm-checkbox {
+  flex: none;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-sessions-open-chevron {
+  transition: none;
+  transform: none;
+}

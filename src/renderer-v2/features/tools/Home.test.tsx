@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { Home, bootstrapNoticeExpiresAt, cliHooksAutoRepairedText, homeMoneyNotice, homeToolRequest, homeWalletEmpty, hookRepairsToAnnounce, lowBalanceText, parseAnnouncedHookRepairs, pickFirstRunTool, recentResumeOffered, type HomeProps } from './Home'
+import { Home, bootstrapNoticeExpiresAt, cliHooksAutoRepairedText, homeMoneyNotice, homeToolGridClass, homeToolRequest, homeWalletEmpty, hookRepairsToAnnounce, lowBalanceText, parseAnnouncedHookRepairs, pickFirstRunTool, recentResumeOffered, type HomeProps } from './Home'
 import { presentTools, type ToolboxSnapshot } from './model'
 import type { ProviderId } from '../../../../electron/ipc-contract'
 import type { ToolboxPartitionFailure, ToolsApi } from './api'
@@ -1771,7 +1771,7 @@ describe('renderer-v2 home balance for subscription customers', () => {
 
   it('writes the minus sign in front of the dollar sign on the balance card and keeps the notice in step', () => {
     const markup = render({}, undefined, { balance: { ...empty, quota: -15_000, displayAmount: -0.03 } })
-    expect(markup).toMatch(/data-testid="home-balance"[^>]*>-\$0\.03</)
+    expect(markup).toMatch(/data-testid="home-balance"[^>]*><span class="xm-tabular-nums">-\$0\.03<\/span><\/strong>/)
     expect(markup).toContain('当前账号已欠费 $0.03，请充值后继续使用')
     expect(markup).not.toContain('$-0.03')
     expect(markup).not.toContain('当前账号余额是 $0')
@@ -2244,7 +2244,7 @@ describe('renderer-v2 home v4 top cards', () => {
 
   it('draws no day count and no warning on the balance card while the subscription is unread', () => {
     const markup = render({}, undefined, { account, accountScope: scope, balance: balance(0), api: api(14), subscriptionUnknown: true })
-    expect(markup).toContain('data-testid="home-balance">$0.00<')
+    expect(markup).toContain('data-testid="home-balance"><span class="xm-tabular-nums">$0.00</span></strong>')
     expect(markup).not.toContain('data-testid="home-balance-days"')
     expect(markup).not.toContain('data-testid="home-low-balance"')
     expect(markup).not.toContain('余额已用尽')
@@ -2273,7 +2273,7 @@ describe('renderer-v2 home v4 top cards', () => {
 
   it('shows the balance, how many days it lasts and one bar per day of the last week', () => {
     const markup = render({}, undefined, { account, accountScope: scope, balance: balance(21), supportsUsageTrend: true, api: api(14, [1, 2, 0, 3, 2, 4, 2]) })
-    expect(markup).toContain('data-testid="home-balance">$21.00<')
+    expect(markup).toContain('data-testid="home-balance"><span class="xm-tabular-nums">$21.00</span></strong>')
     expect(markup).toContain('按近期用量预计可用 10 天')
     expect(markup).toContain('近 7 天花费')
     expect(markup).toContain('<b>$14.00</b>')
@@ -2549,5 +2549,27 @@ describe('renderer-v2 home Antigravity cards', () => {
     const hero = markup.slice(markup.indexOf('data-testid="home-hero"'), markup.indexOf('data-testid="home-recent-card"'))
     expect(hero).toContain('正在安装 Claude Code…')
     expect(hero).toContain('data-testid="home-hero-cancel"')
+  })
+
+  it('balances 1-3 card tool grids so 3 installed tools do not leave a fourth-column blank hole', () => {
+    expect(homeToolGridClass(1)).toBe('v2-home-tool-grid is-balanced is-count-1')
+    expect(homeToolGridClass(2)).toBe('v2-home-tool-grid is-balanced')
+    expect(homeToolGridClass(3)).toBe('v2-home-tool-grid is-balanced')
+    expect(homeToolGridClass(4)).toBe('v2-home-tool-grid')
+    const missing = { ...cliStatus, installed: false, version: null, path: null, installDirectory: null }
+    const base = snapshot({ claude: cliStatus, codex: cliStatus, grok: missing, gemini: missing })
+    const threeInstalled = {
+      ...base,
+      platform: { platform: 'windows', cliInstall: { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' }, codexDesktop: { install: 'managed', launch: true, uninstall: true } },
+      system: { ...base.system, desktopApps: { codex: { ...cliStatus, appVersion: '1.0.0' } } },
+    } as unknown as ToolboxSnapshot
+    const workbuddy = {
+      tool: 'workbuddy', installed: false, version: null, path: null, installDirectory: null, running: false,
+      installSupported: false, launchSupported: false, detectionError: null, installHint: null,
+    } as unknown as HomeProps['externalClients'][number]
+    const markup = render({}, undefined, { snapshot: threeInstalled, externalClients: [workbuddy] })
+    expect(markup).toContain('data-testid="home-tools-installed"><h3 class="v2-home-tool-group-title">已安装</h3><div class="v2-home-tool-grid is-balanced">')
+    expect(markup).toContain('安装 WorkBuddy 后，星芒将自动关联当前账号')
+    expect(markup).toContain('data-testid="tool-workbuddy-install-note"')
   })
 })

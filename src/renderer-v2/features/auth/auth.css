@@ -119,8 +119,9 @@
 .auth-link:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; }
 .auth-link:disabled { color: var(--text-3); cursor: default; }
 .auth-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
-.auth-checkbox, .auth-agreement label { display: inline-flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 13px; }
-.auth-checkbox input, .auth-agreement input { width: 16px; height: 16px; margin: 0; accent-color: var(--gold); }
+.auth-checkbox, .auth-agreement label { display: inline-flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 13px; cursor: pointer; }
+.auth-checkbox input.xm-checkbox, .auth-agreement input.xm-checkbox { flex: none; }
+.auth-agree-error { display: block; margin: -6px 0 0; color: var(--bad-tx); font-size: 12px; font-style: normal; line-height: 1.5; }
 .auth-remember-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
 .auth-remember-row > .auth-hint { flex: 1; min-width: 0; }
 .auth-agreement { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; color: var(--text-2); font-size: 13px; }

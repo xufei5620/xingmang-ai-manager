@@ -563,6 +563,7 @@ export function HubToolChooser({
       onClose={onClose}
       footer={<Button onClick={onClose}>取消</Button>}
     >
+      <p className="v2-hub-dialog-lead">插件格式因工具而异，请先选择要安装到的工具，下一步填写插件来源。</p>
       <div className="v2-hub-picker" role="group" aria-label="装到哪里">
         {activeProviderIds.map((id) => {
           const ready = !tools || tools.includes(id)

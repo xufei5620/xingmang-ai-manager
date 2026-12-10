@@ -9,6 +9,7 @@ import { useSharedBalanceSelector, useSharedBalanceStore } from '../app/balance-
 import { sameFlatRecord, subscribeBalanceReads } from '../app/balance-store'
 import { balanceStatusText } from '../shell/balance-status'
 import { BrandIcon, Button, Card, ListRow, PageHead, Pill, Progress, Skeleton, ToolCard, toastDurationMs, useToast, type MenuItem, type MenuNote } from '../../ui'
+import { AnimatedMoney } from '../../ui/motion'
 import { accountSwitchTarget, cliHooksMissing, cliHooksNeedRepair, cliHooksWereAutoRepaired, brokenConfigDetails, brokenConfigOf, codexNeedsRepair, readyOnceRepaired, subscriptionWarning, canUninstallTool, ccSwitchLeftoverFor, foreignKeyKind, configDirectoryMenuItem, externalInstallHint, greeting, isUnrecognizedInstall, needsManualInstall, officialAccountSubtitle, ownershipAwaitingAccount, presentTools, providerFor, recommendedVersionVerb, revertVersion, rollbackVersion, spacedName, toolUpdateOffer, updateButtonHint, updatesOutsideApp, type ToolboxSnapshot, type ToolId, type ToolPresentation } from './model'
 import type { BalanceUsage, ToolboxPartitionFailure, ToolsApi } from './api'
 import type { ToolJob } from './useToolbox'
@@ -43,6 +44,17 @@ import { buildSourceMenuItems, SourceMenu, sourceChipLabels } from './SourceMenu
 import { sameWeekSpend, weekSpendHint, weekSpendLabel, type WeekSpend } from './week-spend'
 import { currentWindowOs, windowOsFor } from '../app/window-os'
 import { readWindowSession, writeWindowSession } from '../../window-session'
+import './tools.css'
+
+/**
+ * 首页工具卡片网格类名：1–3 张卡片时改用 auto-fit（单卡封顶宽度），避免在 1280/1440 宽屏下
+ * 被 auto-fill 强塞空列而留出右侧 1/4 大白洞。
+ */
+export function homeToolGridClass(count: number): string {
+  if (count === 1) return 'v2-home-tool-grid is-balanced is-count-1'
+  if (count === 2 || count === 3) return 'v2-home-tool-grid is-balanced'
+  return 'v2-home-tool-grid'
+}
 
 /** 正在装的这一次是更新、回到推荐版本还是退回：进度那一行开头说清楚（批 04 字表）。 */
 export interface ToolInstallIntent {
@@ -1157,7 +1169,11 @@ export function Home(props: HomeProps) {
     const run = () => manualInstall ? props.onNavigate('tutorial', macDesktopTutorialTopic) : downloadUrl ? props.onOpenExternalDownload?.(downloadUrl) : tool.action === 'scan' ? props.onScan() : tool.action === 'install' ? props.onInstallExternal(tool.id) : tool.action === 'launch' ? props.onLaunchExternal(tool.id) : props.onConfigureExternal(tool.id)
     return { installJob, launchJob, switchJob, manualInstall, downloadUrl, unsupported, label, run,
       disabled: externalBusy || unsupported || Boolean(switchJob),
-      title: unsupported ? tool.status.installHint ?? '本机不支持' : undefined,
+      title: unsupported
+        ? tool.status.installHint ?? '本机不支持'
+        : !tool.status.installed && tool.id === 'workbuddy'
+          ? '请先自行安装 WorkBuddy，装好后点击「重新检测」即可自动关联当前账号'
+          : undefined,
       installs: tool.action === 'install' && !unsupported && !manualInstall }
   }
 
@@ -1190,7 +1206,10 @@ export function Home(props: HomeProps) {
         : <Button size="sm" variant={tool.status.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={primaryDisabled} title={primaryTitle}
           icon={installs ? Download : undefined} onClick={primary} testId={tool.action === 'configure' ? `home-client-${tool.id}` : `tool-${tool.id}-primary`}>{primaryLabel}</Button>
     const link = updateTarget ? <button type="button" className="xm-tool-card-link" onClick={() => props.onUpdateDesktopApp?.(tool.id, updateTarget)} data-testid={`tool-${tool.id}-update`}>
-      <RefreshCw size={12} aria-hidden="true" /><span>{`可更新到 ${versionText(updateTarget)}`}</span></button> : undefined
+      <RefreshCw size={12} aria-hidden="true" /><span>{`可更新到 ${versionText(updateTarget)}`}</span></button>
+      : status === 'missing' && tool.id === 'workbuddy'
+        ? <span className="v2-tool-external-note" data-testid="tool-workbuddy-install-note">自行安装后点「重新检测」即可自动关联</span>
+        : undefined
     return <ToolCard key={tool.id} tool={tool.id} off={!tool.status.installed && !installJob && !tool.status.detectionError} meta={meta} metaTone={metaTone} metaTitle={meta}
       link={link} badge={badge} actions={actions} progress={typeof installJob?.percent === 'number' ? installJob.percent : undefined}
       menu={tool.status.installed && !job ? [
@@ -1546,7 +1565,11 @@ export function Home(props: HomeProps) {
       </section>
       <HomeBalanceCard hasBalance={Boolean(balance)} waiting={props.accountRestoring ? 'restoring' : account ? 'reading' : null} onRefresh={balanceStore && account ? refreshBalanceCard : undefined}
         head={<div className="v2-home-balance-head"><h2>账号余额</h2>{props.supportsUsage !== false && <button type="button" className="v2-more-link" onClick={() => props.onNavigate('account', 'usage')} data-testid="home-usage-link">用量账单<ChevronRight size={13} aria-hidden="true" /></button>}</div>}
-        amount={<strong className={lowMoney ? 'is-warn' : undefined} data-testid="home-balance">{dollars === null ? '—' : money(dollars)}</strong>}
+        amount={
+          <strong className={lowMoney ? 'is-warn' : undefined} data-testid="home-balance">
+            {dollars === null ? '—' : <AnimatedMoney value={dollars} prefix="$" decimals={2} />}
+          </strong>
+        }
         recharge={props.supportsBilling !== false && <Button variant="secondary" size="sm" onClick={() => props.onNavigate('account', 'recharge')} testId="home-recharge">充值</Button>}>
         {subscriptionLine && <p className="v2-home-balance-sub" data-testid="home-subscription">{subscriptionLine}</p>}
         {runwayLine && <p className={`v2-home-balance-days${lowMoney && runway?.days != null ? ' is-warn' : ''}`} data-testid="home-balance-days">{runwayLine}</p>}
@@ -1571,17 +1594,17 @@ export function Home(props: HomeProps) {
         : installedCards.length > 0 && missingCards.length > 0 ? <div className="v2-home-tool-sections" data-testid="home-tools">
           <div className="v2-home-tool-group" data-testid="home-tools-installed">
             <h3 className="v2-home-tool-group-title">已安装</h3>
-            <div className="v2-home-tool-grid">{installedCards.map((entry) => entry.element)}</div>
+            <div className={homeToolGridClass(installedCards.length)}>{installedCards.map((entry) => entry.element)}</div>
           </div>
           <div className="v2-home-tool-group" data-testid="home-tools-available">
             <h3 className="v2-home-tool-group-title">更多可安装工具</h3>
-            <div className="v2-home-tool-grid">
+            <div className={homeToolGridClass(missingCards.length + 1)}>
               {missingCards.map((entry) => entry.element)}
               <button type="button" className="v2-home-tool-add" onClick={() => props.onNavigate(toolRequest.page, toolRequest.section)} data-testid="home-tools-request"><Plus size={18} aria-hidden="true" /><b>没有找到需要的工具？</b><span>{toolRequest.text}</span></button>
             </div>
           </div>
         </div>
-        : <div className="v2-home-tool-grid" data-testid="home-tools">
+        : <div className={homeToolGridClass(cardEntries.length + 1)} data-testid="home-tools">
           {cardEntries.map((entry) => entry.element)}
           <button type="button" className="v2-home-tool-add" onClick={() => props.onNavigate(toolRequest.page, toolRequest.section)} data-testid="home-tools-request"><Plus size={18} aria-hidden="true" /><b>没有找到需要的工具？</b><span>{toolRequest.text}</span></button>
         </div>}

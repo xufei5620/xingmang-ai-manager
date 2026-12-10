@@ -4,8 +4,10 @@ import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import {
   Archive,
   ChevronDown,
+  ChevronRight,
   Copy,
   Download,
+  FileText,
   FolderOpen,
   MoreHorizontal,
   Play,
@@ -43,6 +45,7 @@ import type { V2Bridge } from '../../types'
 import type { ActiveProviderId } from '../../../../electron/catalog'
 import { isProvider, providerName, providerOptions } from '../tools/provider-options'
 import { turnActivityFiles, turnActivityHasNames, turnActivitySummary, type TurnActivity } from './turn-activity'
+import './sessions.css'
 
 // 已下线的 CLI（Gemini，yoyo 2026-10-14）不在这里：管理页不再列它的扩展、会话和备份。
 type Provider = ActiveProviderId
@@ -98,6 +101,29 @@ export function sessionRowMeta(session: Pick<Session, 'model' | 'messageCount' |
     session.archived ? '已归档' : '',
   ].filter(Boolean).join(' · ')
 }
+/** 列表已加载完成且确认本机一条记录也没有（未在搜索、未按工具筛选）时，收起无意义的筛选栏，避免空态显得空旷。 */
+export function shouldShowSessionsFilterBar(state: {
+  loading: boolean
+  error: string
+  hasData: boolean
+  itemCount: number
+  totalCount: number | null
+  provider: string
+  query: string
+  keyword: string
+}): boolean {
+  const emptyUnfiltered =
+    !state.loading
+    && !state.error
+    && state.hasData
+    && state.itemCount === 0
+    && (state.totalCount === null || state.totalCount === 0)
+    && state.provider === 'all'
+    && !state.query.trim()
+    && !state.keyword
+  return !emptyUnfiltered
+}
+
 function sessionTitle(session: Pick<Session, 'title'>) {
   return session.title || '未命名对话'
 }
@@ -410,13 +436,13 @@ export function SessionsPage({
     )
   }
   const busy = Boolean(operation.busy)
-  /** 行上「…」里的几项：按这一家的能力给，能力里没有的一项就不出现（Claude Code、Grok CLI 没有归档）。 */
-  const rowMenu = (session: Session, canResume: boolean): Array<MenuItem | 'divider'> => {
+  /** 行上「…」里的几项：去掉与行内按钮重复的「继续对话」，补清晰「查看详情」入口；其余按这一家的能力给。 */
+  const rowMenu = (session: Session): Array<MenuItem | 'divider'> => {
     const missingWorkspace = session.cwdExists === false
     const operations = capabilityOf(session)?.operations
-    const items: Array<MenuItem | 'divider'> = []
-    if (canResume)
-      items.push({ label: '继续对话', icon: Play, disabled: busy || missingWorkspace, onSelect: () => resume(session), testId: `sessions-menu-resume-${session.id}` })
+    const items: Array<MenuItem | 'divider'> = [
+      { label: '查看详情', icon: FileText, onSelect: () => view(session), testId: `sessions-menu-detail-${session.id}` },
+    ]
     if (session.cwd)
       items.push({ label: '打开文件夹', icon: FolderOpen, disabled: busy || missingWorkspace, onSelect: () => openDirectory(session), testId: `sessions-open-directory-${session.id}` })
     items.push({ label: '导出对话', icon: Download, disabled: busy || !canExport(session), onSelect: () => exportSession(session), testId: `sessions-menu-export-${session.id}` })
@@ -426,6 +452,16 @@ export function SessionsPage({
       items.push('divider', { label: '彻底删除', icon: Trash2, danger: true, disabled: busy, onSelect: () => setDeleting(session), testId: `sessions-menu-delete-${session.id}` })
     return items
   }
+  const showFilterBar = shouldShowSessionsFilterBar({
+    loading: resource.loading,
+    error: resource.error,
+    hasData: resource.data !== null,
+    itemCount: resource.data?.items.length ?? 0,
+    totalCount: counts ? counts.all : null,
+    provider,
+    query,
+    keyword,
+  })
   const messages = detail?.messages ?? []
   const shownMessages = showAllMessages ? messages : messages.slice(0, transcriptPreviewCount)
   const hiddenMessages = messages.length - shownMessages.length
@@ -451,49 +487,52 @@ export function SessionsPage({
           />
         }
       />
-      <div className="v2-filter-bar">
-        <Chips
-          label="按工具筛选"
-          value={provider}
-          options={[
-            { value: 'all', label: '全部', count: counts?.all, testId: 'sessions-tool-all' },
-            ...visibleSessionToolOptions(providerOptions, installedProviders, counts, provider).map((option) => ({
-              value: option.value,
-              label: option.label,
-              count: counts && isProvider(option.value) ? counts[option.value] : undefined,
-              leading: <BrandIcon tool={option.value} size={16} />,
-              testId: `sessions-tool-${option.value}`,
-            })),
-          ]}
-          onChange={(value) => {
-            if (!isProvider(value) && value !== 'all') return
-            setProvider(value)
-            setPage(1)
-            // 上一个工具的红条不跟到下一个工具上。
-            operation.clear()
-          }}
-        />
-        <SearchInput
-          value={query}
-          onChange={setQuery}
-          placeholder="搜索标题、文件夹或模型"
-          testId="sessions-search"
-        />
-        <label className="v2-sessions-search-content">
-          <input
-            type="checkbox"
-            checked={searchContent}
-            onChange={(event) => {
-              setSearchContent(event.target.checked)
-              // 刚勾上时手里的词立刻去翻，不再等停手那一下。
-              setKeyword(query.trim())
+      {showFilterBar && (
+        <div className="v2-filter-bar" data-testid="sessions-filter-bar">
+          <Chips
+            label="按工具筛选"
+            value={provider}
+            options={[
+              { value: 'all', label: '全部', count: counts?.all, testId: 'sessions-tool-all' },
+              ...visibleSessionToolOptions(providerOptions, installedProviders, counts, provider).map((option) => ({
+                value: option.value,
+                label: option.label,
+                count: counts && isProvider(option.value) ? counts[option.value] : undefined,
+                leading: <BrandIcon tool={option.value} size={16} />,
+                testId: `sessions-tool-${option.value}`,
+              })),
+            ]}
+            onChange={(value) => {
+              if (!isProvider(value) && value !== 'all') return
+              setProvider(value)
               setPage(1)
+              // 上一个工具的红条不跟到下一个工具上。
+              operation.clear()
             }}
-            data-testid="sessions-search-content"
           />
-          <span>同时搜索对话内容</span>
-        </label>
-      </div>
+          <SearchInput
+            value={query}
+            onChange={setQuery}
+            placeholder="搜索标题、文件夹或模型"
+            testId="sessions-search"
+          />
+          <label className="v2-sessions-search-content">
+            <input
+              type="checkbox"
+              className="xm-checkbox"
+              checked={searchContent}
+              onChange={(event) => {
+                setSearchContent(event.target.checked)
+                // 刚勾上时手里的词立刻去翻，不再等停手那一下。
+                setKeyword(query.trim())
+                setPage(1)
+              }}
+              data-testid="sessions-search-content"
+            />
+            <span>同时搜索对话内容</span>
+          </label>
+        </div>
+      )}
       {searchContent && query.trim() !== '' && (resource.loading || query.trim() !== keyword) && (
         <p className="v2-sessions-searching" role="status" data-testid="sessions-search-content-status">
           正在搜索对话内容…
@@ -551,7 +590,10 @@ export function SessionsPage({
                   <tr key={session.id} data-testid={`sessions-row-${session.id}`}>
                     <td>
                       <button type="button" className="v2-sessions-open" onClick={() => view(session)} data-testid={`sessions-view-${session.id}`}>
-                        <strong>{title}</strong>
+                        <span className="v2-sessions-open-head">
+                          <strong>{title}</strong>
+                          <ChevronRight size={13} className="v2-sessions-open-chevron" aria-hidden="true" />
+                        </span>
                         <small>{sessionRowMeta(session)}</small>
                       </button>
                     </td>
@@ -591,7 +633,7 @@ export function SessionsPage({
                         label={`「${title}」更多操作`}
                         testId={`sessions-menu-${session.id}`}
                         anchor={<Button size="sm" variant="ghost" icon={MoreHorizontal} aria-label={`「${title}」更多操作`} />}
-                        items={rowMenu(session, canResume)}
+                        items={rowMenu(session)}
                       />
                     </td>
                   </tr>
@@ -727,51 +769,47 @@ export function SessionsPage({
             该记录仅有摘要，对话原文已不在本机
           </p>
         )}
-        <ResultNotice error={detailResource.error} detail={detailResource.detail} />
-        {detailResource.error && (
-          <Button
-            size="sm"
-            icon={RefreshCw}
-            loading={detailResource.loading}
-            onClick={() => void detailResource.reload()}
-          >
-            重试读取
-          </Button>
-        )}
+        <ResultNotice
+          error={detailResource.error}
+          detail={detailResource.detail}
+          retry={detailResource.error ? { label: '重试读取', onClick: () => void detailResource.reload() } : undefined}
+        />
         {/* 回到窗口时连详情一起重读：正读着的对话先摆着、读回来再换，不闪成「正在读取」，展开的「看全部」也不收回去。 */}
         {detailResource.loading && !detail ? (
           <p role="status">正在读取对话…</p>
-        ) : (
-          shownMessages.length > 0 && (
-            <section className="v2-session-transcript">
-              <h3>对话开头</h3>
-              <div className="v2-transcript">
-                {shownMessages.map((message, i) => (
-                  <Fragment key={i}>
-                    <div className={message.role === 'user' ? 'v2-transcript-me' : 'v2-transcript-ai'}>
-                      {message.role !== 'user' && <BrandIcon tool={selected?.provider} size={14} />}
-                      <p>
-                        <span className="xm-visually-hidden">
-                          {message.role === 'user' ? '您' : message.role === 'assistant' ? 'AI' : message.role}：
-                        </span>
-                        {message.text}
-                      </p>
-                    </div>
-                    {message.role !== 'user' && message.activity && <SessionTurnActivity activity={message.activity} />}
-                  </Fragment>
-                ))}
-                {hiddenMessages > 0 && (
-                  <p className="v2-transcript-more">
-                    后面还有 {hiddenMessages} 条消息
-                    <Button size="xs" variant="ghost" onClick={() => setShowAllMessages(true)} testId="session-detail-show-all">
-                      看全部
-                    </Button>
-                  </p>
-                )}
-              </div>
-            </section>
-          )
-        )}
+        ) : shownMessages.length > 0 ? (
+          <section className="v2-session-transcript">
+            <h3>对话开头</h3>
+            <div className="v2-transcript">
+              {shownMessages.map((message, i) => (
+                <Fragment key={i}>
+                  <div className={message.role === 'user' ? 'v2-transcript-me' : 'v2-transcript-ai'}>
+                    {message.role !== 'user' && <BrandIcon tool={selected?.provider} size={14} />}
+                    <p>
+                      <span className="xm-visually-hidden">
+                        {message.role === 'user' ? '您' : message.role === 'assistant' ? 'AI' : message.role}：
+                      </span>
+                      {message.text}
+                    </p>
+                  </div>
+                  {message.role !== 'user' && message.activity && <SessionTurnActivity activity={message.activity} />}
+                </Fragment>
+              ))}
+              {hiddenMessages > 0 && (
+                <p className="v2-transcript-more">
+                  后面还有 {hiddenMessages} 条消息
+                  <Button size="xs" variant="ghost" onClick={() => setShowAllMessages(true)} testId="session-detail-show-all">
+                    看全部
+                  </Button>
+                </p>
+              )}
+            </div>
+          </section>
+        ) : selected?.detailAvailable && detail && !detailResource.error ? (
+          <p className="v2-transcript-missing" data-testid="session-detail-empty-messages">
+            该记录暂无可展示的对话消息。
+          </p>
+        ) : null}
         {detail?.messagesTruncated && (
           <Notice
             tone="warn"
