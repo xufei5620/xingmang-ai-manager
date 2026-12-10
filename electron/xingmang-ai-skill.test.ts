@@ -176,8 +176,8 @@ describe('xingmang-ai-skill', () => {
   it('falls back to another listed model the drawing script accepts instead of an absent gpt-image-2', () => {
     expect(selectXingmangAiImageModel(['gpt-image-1', 'gpt-image-2.5-sunburst'])).toBe('gpt-image-2.5-sunburst')
     expect(selectXingmangAiImageModel(['gpt-image-1', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst'])).toBe('gpt-image-2.6-sunburst')
-    // gpt-image-1 is retired upstream and gpt-image-1.5 is listed by some keys but not served:
-    // the automatic pick stays on the known names.
+    // Names outside the default chain, such as the retired gpt-image-1 and 1.5 an account might still
+    // list, never become the automatic pick.
     expect(selectXingmangAiImageModel([' gpt-image-1 ', 'gpt-image-1.5'])).toBeNull()
     expect(selectXingmangAiImageModel(['gpt-image-1.5', 'gpt-image-3', 'gemini-3.1-flash-image'])).toBeNull()
     expect(selectXingmangAiImageModel([])).toBeNull()
@@ -201,10 +201,10 @@ describe('xingmang-ai-skill', () => {
     for (const model of [...XINGMANG_AI_IMAGE_MODEL_PREFERENCE, ...XINGMANG_AI_IMAGE_MODEL_FALLBACKS, 'gpt-image-3']) {
       expect(OPENAI_IMAGE_MODEL_PATTERN.test(model), model).toBe(true)
     }
-    for (const model of ['nano-banana-2', 'nano-banana-pro', 'gemini-3.1-flash-image', 'gemini-3-pro-image', 'gemini-3-pro-image-preview']) {
+    for (const model of ['nano-banana-2', 'nano-banana-pro', 'gemini-3.1-flash-image', 'gemini-3-pro-image', 'gemini-3-pro-image-preview', 'nano-banana-3', 'nano-banana-2.1', 'gemini-nano-banana-3', 'gemini-nano-banana-2.1']) {
       expect(GEMINI_IMAGE_MODEL_PATTERN.test(model), model).toBe(true)
     }
-    for (const model of ['gemini-3.1-pro', 'gemini-image', 'nano-banana-', 'nano-banana-2/../x', 'gemini-3.1-flash-image:generateContent']) {
+    for (const model of ['gemini-3.1-pro', 'gemini-image', 'nano-banana-', 'nano-banana-2/../x', 'gemini-3.1-flash-image:generateContent', 'gemini-nano-banana-', 'gemini-nano-banana-3/../x']) {
       expect(GEMINI_IMAGE_MODEL_PATTERN.test(model), model).toBe(false)
     }
     for (const model of ['grok-imagine-image', 'grok-imagine-image-2.0', 'grok-imagine-image-quality']) {

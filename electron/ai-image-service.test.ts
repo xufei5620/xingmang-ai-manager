@@ -40,7 +40,6 @@ function setup(
       group,
       models: [
         'gemini-3.1-flash-image',
-        'gpt-image-1',
         'gpt-image-2',
         'jimeng_high_aes_general_v21_L',
         'grok-imagine-image-2.0',
@@ -118,18 +117,6 @@ describe('AI image service', () => {
     expect(credentials.resolveCredential).not.toHaveBeenCalled()
     expect(assets.readOwned).not.toHaveBeenCalled()
     expect(fetchImpl).not.toHaveBeenCalled()
-  })
-
-  it('uses the same upstream-compatible request shape for GPT Image 1', async () => {
-    const fetchImpl = vi.fn(async () => response({ data: [{ b64_json: 'aGVsbG8=' }] })) as unknown as typeof fetch
-    const { service } = setup(fetchImpl)
-    await service.generate(4, {
-      requestId: 'gpt-image-1', group: '生图分组', model: 'gpt-image-1', prompt: '一张图', size: '1024x1024',
-    })
-
-    const body = JSON.parse(String(vi.mocked(fetchImpl).mock.calls[0][1]?.body))
-    expect(body).toMatchObject({ model: 'gpt-image-1', quality: 'low', n: 1, size: '1024x1024' })
-    expect(body).not.toHaveProperty('response_format')
   })
 
   it('uses Chat Completions for Gemini image generation and stores its Markdown data URL', async () => {

@@ -94,7 +94,7 @@ describe('shared image settings', () => {
     expect(sharedImageSettingsOf(imageSettings({ size: '1000x' }))).toBeNull()
     expect(sharedImageSettingsOf(imageSettings({ size: '1000x1000' }))).toBeNull()
     // Quality and resolution the model does not take are remembered as its own defaults.
-    expect(sharedImageSettingsOf(imageSettings({ model: 'gpt-image-1', quality: 'high', imageResolution: '4K' }))).toMatchObject({ quality: 'high', imageResolution: '1K' })
+    expect(sharedImageSettingsOf(imageSettings({ model: 'jimeng_high_aes_general_v21_L', size: '1024x1024', quality: 'high', imageResolution: '4K' }))).toMatchObject({ quality: 'auto', imageResolution: '1K' })
   })
 
   it('moves size, quality and resolution into what the model accepts', () => {
@@ -102,7 +102,7 @@ describe('shared image settings', () => {
     expect(fitImageOptions('grok-imagine-image', { size: '1536x1024', quality: 'high', imageResolution: '2K' })).toEqual({ size: 'auto', quality: 'auto', imageResolution: '1K' })
     expect(fitImageOptions('gemini-3.1-flash-image', { size: '1280x720', quality: 'low', imageResolution: '4K' })).toEqual({ size: '1280x720', quality: 'auto', imageResolution: '4K' })
     // Other fields ride along untouched; an unknown model is left for the main process to refuse.
-    expect(fitImageOptions('gpt-image-1', { size: '720x1280', quality: 'low', imageResolution: '1K', model: 'gpt-image-1' })).toEqual({ size: '1024x1024', quality: 'low', imageResolution: '1K', model: 'gpt-image-1' })
+    expect(fitImageOptions('jimeng_high_aes_general_v21_L', { size: '1024x1024', quality: 'low', imageResolution: '4K', model: 'jimeng_high_aes_general_v21_L' })).toEqual({ size: '1024x1024', quality: 'auto', imageResolution: '1K', model: 'jimeng_high_aes_general_v21_L' })
     const odd = { size: '5x5', quality: 'high' as const, imageResolution: '4K' as const }
     expect(fitImageOptions('', odd)).toBe(odd)
     expect(fitImageOptions('gpt-5.6-sol', odd)).toBe(odd)
@@ -119,8 +119,8 @@ describe('shared image settings', () => {
     expect(applySharedImageSettings(current, null, catalog, context)).toBe(current)
     const text = imageSettings({ mode: 'text', model: 'gpt-5.6-sol', group: 'default' })
     expect(applySharedImageSettings(text, remembered, catalog, context)).toBe(text)
-    // The remembered group no longer carries the model: the conversation's own group if it does, else the picture group.
-    expect(applySharedImageSettings(current, { ...remembered, group: '没了的分组' }, catalog, context)).toMatchObject({ model: 'gpt-image-2', group: 'default' })
+    // The remembered group no longer carries the model: the picture group, even over the conversation's own group (yoyo 2026-12-10).
+    expect(applySharedImageSettings(current, { ...remembered, group: '没了的分组' }, catalog, context)).toMatchObject({ model: 'gpt-image-2', group: '图片模型' })
     expect(applySharedImageSettings({ ...current, group: '也没了' }, { ...remembered, group: '没了的分组' }, catalog, context)).toMatchObject({ model: 'gpt-image-2', group: '图片模型' })
     // The remembered model is not on the list right now: the conversation keeps its own, the options still follow and are fitted to it.
     expect(applySharedImageSettings(current, { ...remembered, model: 'gone-image-model' }, catalog, context)).toEqual({ ...current, size: 'auto', quality: 'auto', imageResolution: '1K' })

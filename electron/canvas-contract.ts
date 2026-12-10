@@ -105,7 +105,7 @@ export interface CanvasHostCapabilities {
   promptPresetNameMaxLength: number
   imageResolutions: {
     byModel: Readonly<Record<string, readonly ('1K' | '2K' | '4K')[]>>
-    /** Any other gpt-image-* model the account lists, except gpt-image-1.5. */
+    /** Any other gpt-image-* model the account lists. */
     otherGptImage: readonly ('1K' | '2K' | '4K')[]
   }
   video: {
@@ -152,7 +152,6 @@ export const desktopCanvasCapabilities: CanvasHostCapabilities = {
   imageResolutions: {
     byModel: {
       'gemini-3.1-flash-image': ['1K', '2K', '4K'],
-      'gpt-image-1': ['1K'],
       'gpt-image-2': ['1K', '2K', '4K'],
       'gpt-image-2-2026-04-21': ['1K', '2K', '4K'],
       jimeng_high_aes_general_v21_L: ['1K'],

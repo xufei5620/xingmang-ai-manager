@@ -15,7 +15,6 @@ import { buildCanvasRunPreflight } from './runtime/run-preflight'
 const desktopImageResolutions: CanvasHostCapabilities['imageResolutions'] = {
   byModel: {
     'gemini-3.1-flash-image': ['1K', '2K', '4K'],
-    'gpt-image-1': ['1K'],
     'gpt-image-2': ['1K', '2K', '4K'],
     'gpt-image-2-2026-04-21': ['1K', '2K', '4K'],
     jimeng_high_aes_general_v21_L: ['1K'],
@@ -41,7 +40,11 @@ const desktop = resolveCanvasCapabilities({
   video: { siteIds: ['solov'], protocols: ['relay-videos'], seconds: { minimum: 1, maximum: 15 }, dimensions: ['1280x720'], miniMaxResolutions: ['720p'], miniMaxAspectRatios: ['16:9'] },
 } satisfies CanvasHostCapabilities)
 
-const geminiImageModels = ['nano-banana-2', 'nano-banana-pro', 'gemini-3-pro-image-preview', 'gemini-3.2-flash-image', 'Gemini-3.1-Flash-Image-Preview']
+const geminiImageModels = [
+  'nano-banana-2', 'nano-banana-pro', 'gemini-3-pro-image-preview', 'gemini-3.2-flash-image', 'Gemini-3.1-Flash-Image-Preview',
+  // 谷歌 2026-12 的新款：Gemini 分组带 gemini- 前缀，「图片模型」分组不带。
+  'gemini-nano-banana-3', 'gemini-nano-banana-2.1', 'gemini-nano-banana', 'nano-banana-3', 'nano-banana-2.1',
+]
 const singleResolutionGeminiModels = ['nano-banana', 'gemini-2.5-flash-image', 'gemini-2.0-flash-exp-image-generation']
 const imagesApiModels = [
   'dall-e-3', 'imagen-4.0-generate-001', 'qwen-image', 'qwen-image-plus', 'qwen-image-2.0-pro', 'z-image-turbo',
@@ -53,15 +56,16 @@ const notImageModels = [
   'qwen-image-edit', 'qwen-image-edit-plus', 'wan2.6-image', 'wanx2.1-imageedit', 'doubao-seededit-3-0-i2i', 'flux-1-edit',
   // 文字模型，还有名字只是长得像的。
   'gemini-3-pro', 'gemini-2.0-flash-exp', 'gemini-embedding-001', 'proxy-nano-banana-2', 'gemini-image', 'nano-bananas', 'gemini--image',
+  'gemini-nano-banana-', 'gemini-nano-bananas', 'gemini-nano', 'proxy-gemini-nano-banana-3',
   'qwen3-max', 'qwen-vl-max', 'doubao-seed-1.6', 'influx-7b', 'midjourney-v7', 'proxy-dall-e-3', 'sora_image', 'minimax-m2',
   // 名字也像视频的照旧不当出图型号（桌面 #1059）。
-  'wan2.2-t2v-plus', 'doubao-seedance-1-0-pro', 'flux-video-1', 'nano-banana-video', 'veo-3.1-fast', 'sora-2',
+  'wan2.2-t2v-plus', 'doubao-seedance-1-0-pro', 'flux-video-1', 'nano-banana-video', 'gemini-nano-banana-video', 'veo-3.1-fast', 'sora-2',
 ]
 
-// xm「图片模型」分组，次序是站上列的次序；里面混着改图专用、不能用的 1.5、快照版和视频型号。
+// xm「图片模型」分组，次序是站上列的次序；里面混着改图专用、快照版和视频型号。
 const xmImageGroup = [
   'nano-banana-pro', 'gpt-image-2', 'gpt-image-2.5-sunburst', 'doubao-seedream-4-0-250828', 'gpt-image-2.6-sunburst',
-  'qwen-image-edit', 'gpt-image-2.5-flare', 'gpt-image-1.5', 'gpt-image-2-2026-04-21', 'gpt-image-2.6-flare',
+  'qwen-image-edit', 'gpt-image-2.5-flare', 'gpt-image-2-2026-04-21', 'gpt-image-2.6-flare',
   'flux-2-pro', 'nano-banana-2', 'grok-imagine-video', 'minimax-h3-base',
 ]
 
@@ -86,8 +90,18 @@ describe('image models recognised by family', () => {
       'gpt-image-2.6-flare', 'gpt-image-2.5-flare', 'gpt-image-2', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst',
       'nano-banana-pro', 'doubao-seedream-4-0-250828', 'flux-2-pro', 'nano-banana-2',
     ])
-    expect(listedImageModelFamily('gpt-image-1.5')).toBeNull()
     expect(listedImageModelFamily('gpt-image-2-2026-04-21')).toBeNull()
+  })
+
+  it('lists Nano Banana 3 and 2.1 as image models with or without the gemini- prefix, not as text models', () => {
+    // xm 的 Gemini 分组列 gemini-nano-banana-3 / 2.1，以前不认，跑进了文字型号的下拉，选了只回文字。
+    const geminiGroup = ['gemini-3.7-flash', 'gemini-nano-banana-3', 'gemini-3-pro-image', 'gemini-nano-banana-2.1']
+    expect(availableModelsForKind('image', geminiGroup)).toEqual(['gemini-nano-banana-3', 'gemini-3-pro-image', 'gemini-nano-banana-2.1'])
+    expect(availableModelsForKind('text', geminiGroup)).toEqual(['gemini-3.7-flash'])
+    expect(availableModelsForKind('image', ['nano-banana-pro', 'nano-banana-3', 'nano-banana-2.1'])).toEqual(['nano-banana-pro', 'nano-banana-3', 'nano-banana-2.1'])
+    expect(imageModelPreset('nano-banana-3').label).toBe('Nano Banana 3')
+    expect(imageModelPreset('gemini-nano-banana-3').resolutionNote).not.toBe('这个型号只出 1K')
+    expect(preflight('image-generate', 'gemini-nano-banana-3', '1280x720')).toMatchObject({ canStart: true, blockedCount: 0 })
   })
 
   it('labels GPT Image 2.6 Flare as recommended and makes it the default of a new project when the group has it', () => {

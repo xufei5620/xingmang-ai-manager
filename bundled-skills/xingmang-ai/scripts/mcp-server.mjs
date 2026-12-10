@@ -30,12 +30,18 @@ const MAX_SAME_NAME_FILES = 99
 // 以前这里只认写死的 5 个，站上换代后主程序写进来的新型号会被悄悄换回 gpt-image-2（#1059）。
 // 默认只用 OpenAI 的 gpt-image 系列；Nano Banana 和 Grok 要点名才用，只走图片模型分组的 Key。
 const OPENAI_IMAGE_MODEL_PATTERN = /^gpt-image-[a-z0-9][a-z0-9._-]{0,63}$/i
-const RETIRED_OPENAI_IMAGE_MODEL_PATTERN = /^gpt-image-1(?:[.-]|$)/i
-const GEMINI_IMAGE_MODEL_PATTERN = /^(?:nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
+const GEMINI_IMAGE_MODEL_PATTERN = /^(?:(?:gemini-)?nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
 const GROK_IMAGE_MODEL_PATTERN = /^grok-imagine-image(?:-[a-z0-9][a-z0-9._-]{0,63})?$/i
+// 谷歌的正式型号名在图片模型分组里叫另一个名字（2026-12-10 站上上架 nano-banana-3、nano-banana-2.1）。谷歌型号只用
+// 图片模型分组的 Key，发请求前换成站上的名字；不换的话站上回「无可用渠道」。与技能脚本一致，测试钉住。
+const IMAGE_GROUP_MODEL_NAMES = new Map([
+  ['gemini-nano-banana-3', 'nano-banana-3'],
+  ['gemini-nano-banana-2.1', 'nano-banana-2.1'],
+  ['gemini-3-pro-image', 'nano-banana-pro'],
+])
 const SUPPORTED_MODELS_HINT = [
   'OpenAI：gpt-image-2.6-flare、gpt-image-2.5-flare、gpt-image-2、gpt-image-2.6-sunburst、gpt-image-2.5-sunburst（gpt-image- 开头的新型号也行）',
-  'Nano Banana：nano-banana-2（即 gemini-3.1-flash-image）、nano-banana-pro',
+  'Nano Banana：nano-banana-2（即 gemini-3.1-flash-image）、nano-banana-3、nano-banana-2.1、nano-banana-pro（写谷歌的名字 gemini-nano-banana-3、gemini-nano-banana-2.1、gemini-3-pro-image 也行）',
   'Grok：grok-imagine-image、grok-imagine-image-2.0、grok-imagine-image-quality',
   '不填 model 就用登录时按当前账号挑好的那个。',
 ].join('\n')
@@ -239,17 +245,19 @@ function relayErrorCode(payload) {
 }
 
 function modelFamily(model) {
-  if (OPENAI_IMAGE_MODEL_PATTERN.test(model)) return RETIRED_OPENAI_IMAGE_MODEL_PATTERN.test(model) ? null : 'openai'
+  if (OPENAI_IMAGE_MODEL_PATTERN.test(model)) return 'openai'
   if (GEMINI_IMAGE_MODEL_PATTERN.test(model)) return 'gemini'
   if (GROK_IMAGE_MODEL_PATTERN.test(model)) return 'grok'
   return null
 }
 
+/** 谷歌的正式型号名换成图片模型分组里的名字；别的原样返回。 */
+function imageGroupModelName(model) {
+  return IMAGE_GROUP_MODEL_NAMES.get(model.toLowerCase()) ?? model
+}
+
 function unsupportedModelMessage(model) {
-  const reason = RETIRED_OPENAI_IMAGE_MODEL_PATTERN.test(model)
-    ? `${model} 已经下线，用不了。`
-    : `不认识图片模型「${model}」。`
-  return `${reason}能用的有：\n${SUPPORTED_MODELS_HINT}`
+  return `不认识图片模型「${model}」。能用的有：\n${SUPPORTED_MODELS_HINT}`
 }
 
 // 发给图片服务的请求带上是哪个脚本、管理工具是哪一版（优化需求 E1）：以前 User-Agent 只是 node，服务端分不清请求是
@@ -355,7 +363,7 @@ function schema(model) {
       model: {
         type: 'string',
         default: model,
-        description: '一般不填，用登录时按当前账号挑好的 OpenAI 模型。用户点名时可写 gpt-image- 开头的型号、nano-banana-2、nano-banana-pro、grok-imagine-image',
+        description: '一般不填，用登录时按当前账号挑好的 OpenAI 模型。用户点名时可写 gpt-image- 开头的型号、nano-banana-2、nano-banana-3、nano-banana-2.1、nano-banana-pro、grok-imagine-image',
       },
       size: { type: 'string', description: '1K、2K、4K，或 宽x高（如 1536x1024）；gpt-image-2 系列宽高要是 16 的倍数，单边 256 到 4096。4K 多收钱。画新图默认 1K；改图不填就跟第一张原图的清晰度（长边最多 2048，同价）' },
       aspect: { type: 'string', enum: ASPECT_RATIOS, description: '画面比例，配 1K/2K/4K 用；size 已经写了宽高时不用填。画新图默认 1:1；改图不填就跟第一张原图的比例' },
@@ -388,7 +396,7 @@ function parseArguments(argumentsValue) {
   if (!prompt) throw new ImageError('图片描述不能为空')
   // 没点名就留空，等读到配置再用主程序挑好的那个。
   const model = argumentsValue.model === undefined ? undefined : textValue(argumentsValue.model, '', 80)
-  if (model !== undefined && !modelFamily(model)) throw new ImageError(unsupportedModelMessage(model))
+  if (model !== undefined && !modelFamily(imageGroupModelName(model))) throw new ImageError(unsupportedModelMessage(model))
   const size = textValue(argumentsValue.size, '', 32)
   if (size && size !== 'auto' && !SIZE_TIERS[size.toUpperCase()] && !/^(\d{2,5})x(\d{2,5})$/i.test(size)) {
     throw new ImageError('图片尺寸格式错误：写 1K、2K、4K，或者 宽x高')
@@ -1106,7 +1114,7 @@ async function prepareImages(sources, resolved, helper) {
 async function generateImage(argumentsValue, cancelled = null) {
   const input = parseArguments(argumentsValue)
   const config = await readConfig()
-  const requested = input.model ?? config.chain[0]
+  const requested = imageGroupModelName(input.model ?? config.chain[0])
   const family = modelFamily(requested)
   // 先读原图：改图时没写的尺寸和比例要跟第一张走（看的是原图，不是缩小以后的那一份）。
   const sources = []

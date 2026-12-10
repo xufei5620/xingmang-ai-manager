@@ -245,16 +245,9 @@ export class AiChatProtocolError extends Error {
   }
 }
 
-const GPT_IMAGE_1_SIZES = ['1024x1024', '1024x1536', '1536x1024', 'auto'] as const
 const GPT_IMAGE_QUALITIES = ['low', 'medium', 'high', 'auto'] as const
 const ALL_IMAGE_RESOLUTIONS = ['1K', '2K', '4K'] as const
 const ONE_K_IMAGE_RESOLUTION = ['1K'] as const
-
-const GPT_IMAGE_1_POLICY: ImageSizePolicy = {
-  kind: 'allow-list',
-  values: GPT_IMAGE_1_SIZES,
-  default: '1024x1024',
-}
 
 const GPT_IMAGE_2_POLICY: ImageSizePolicy = {
   kind: 'divisible',
@@ -338,31 +331,6 @@ const IMAGE_PRESET_DEFINITIONS = {
     defaultResolution: '1K',
     // 中转的改图接口不收 Gemini，带参考图时改走它出图用的对话接口（buildGeminiImageEditRequest）。
     supportsEdits: true,
-  },
-  'gpt-image-1': {
-    kind: 'image',
-    provider: 'gpt-image',
-    available: true,
-    hidden: false,
-    sizePolicy: GPT_IMAGE_1_POLICY,
-    qualities: GPT_IMAGE_QUALITIES,
-    defaultQuality: 'low',
-    resolutions: ONE_K_IMAGE_RESOLUTION,
-    defaultResolution: '1K',
-    supportsEdits: true,
-  },
-  'gpt-image-1.5': {
-    kind: 'image',
-    provider: 'gpt-image',
-    available: false,
-    hidden: true,
-    sizePolicy: GPT_IMAGE_2_POLICY,
-    qualities: GPT_IMAGE_QUALITIES,
-    defaultQuality: 'low',
-    resolutions: ONE_K_IMAGE_RESOLUTION,
-    defaultResolution: '1K',
-    supportsEdits: true,
-    unavailableReason: '当前服务没有该模型的访问权限',
   },
   'gpt-image-2': {
     kind: 'image',
@@ -459,17 +427,17 @@ const IMAGES_API_IMAGE_DEFINITION: ImagePresetDefinition = {
 
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/
 const GPT_IMAGE_MODEL_PATTERN = /^gpt-image-[a-z0-9][a-z0-9._-]*$/i
-const UNAVAILABLE_GPT_IMAGE_15_PATTERN = /^gpt-image-1\.5(?:-|$)/i
 const JIMENG_MODEL_PATTERN = /^jimeng_[a-z0-9][a-z0-9_]*$/i
 const GROK_IMAGE_MODEL_PATTERN = /^grok-imagine-image(?:-[a-z0-9][a-z0-9._-]*)?$/i
 // grok-imagine-video-2 这类同名新版本按 Grok 视频认（#1059）：走的还是同一个接口、同样 1–15 秒；
 // 型号都来自账号自己的列表，账号列不出的照样用不了。
 const GROK_VIDEO_MODEL_PATTERN = /^grok-imagine-video(?:-[a-z0-9][a-z0-9._-]*)?$/i
 // 站上新上的 Gemini 出图型号（nano-banana-2、nano-banana-pro、gemini-3-pro-image-preview 这类）照 gemini-3.1-flash-image
+// （谷歌 2026-12 起的 gemini-nano-banana-3、gemini-nano-banana-2.1 名字里没有 -image，前缀 gemini- 照认，yoyo 12-10）
 // 的接法走对话接口。规则跟画图技能认 Nano Banana 的同一条（xingmang-ai-skill.ts 的 GEMINI_IMAGE_MODEL_PATTERN，测试钉住）。
 // 对话接口要出图，站上 new-api 的「支持出图的 Gemini 模型」表里得有它映射到的上游型号：默认就有 gemini-2.5-flash-image、
 // gemini-3-pro-image(-preview)、gemini-3.1-flash-image(-preview)（rc.44 的 setting/model_setting/gemini.go 核过）。
-const GEMINI_IMAGE_MODEL_PATTERN = /^(?:nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
+const GEMINI_IMAGE_MODEL_PATTERN = /^(?:(?:gemini-)?nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
 const LEGACY_GEMINI_IMAGE_MODEL_PATTERN = /^(?:gemini-[12][.-]|nano-banana$)/i
 // 走 Images API、尺寸交给服务定的别家出图型号。名字照 new-api 自己认出图型号的那张表（rc.44 的 common/model.go
 // ImageGenerationModels：dall-e、imagen-、qwen-image、z-image、万相 t2i、flux）再加豆包 seedream（new-api 测渠道时
@@ -583,9 +551,6 @@ export function resolveAiModelCapability(model: string): AiModelCapability {
     }
   }
 
-  if (UNAVAILABLE_GPT_IMAGE_15_PATTERN.test(normalized)) {
-    return createImageCapability(normalized, IMAGE_PRESET_DEFINITIONS['gpt-image-1.5'], 'fallback')
-  }
   if (GPT_IMAGE_MODEL_PATTERN.test(normalized)) {
     return createImageCapability(normalized, IMAGE_PRESET_DEFINITIONS['gpt-image-2'], 'fallback')
   }
@@ -624,7 +589,7 @@ export const IMAGE_SKILL_GROUP_NAMES = ['图片模型', '生图分组'] as const
 const IMAGE_GROUP_NAMES = new Set<string>(IMAGE_SKILL_GROUP_NAMES)
 // gpt-image-2.5 / 2.6 的 flare、sunburst xm 站「GPT」「图片模型」两个分组都开了，按张计价。排序跟星芒AI生图
 // （xingmang-ai-skill.ts 的默认链，测试钉住）一样：2.6-flare、2.5-flare、gpt-image-2 在前；sunburst 慢、偏精修，
-// 不当默认，排在它们后面。gpt-image-1 官方已经下了，不再排进来（账号还列着的照旧接在后面）。
+// 不当默认，排在它们后面。
 // 这张表只管先后。以前只列表里有的，站上换代（gpt-image-3）后图片分组一个都不剩（#1059）；
 // 现在表外认得出的图片、视频型号接在后面，次序照账号列表，认不出的（聊天型号、藏起来的）照旧不列。
 export const IMAGE_GROUP_MODEL_ORDER = [

@@ -75,10 +75,10 @@ describe('workflow node feedback', () => {
     expect(masked).toContain('移除蒙版')
     expect(masked).not.toContain('编辑蒙版')
 
-    expect(renderNode('image-generate', { model: 'gpt-image-1' }, true, {}, full)).toContain('aria-label="生成数量"')
-    expect(renderNode('image-generate', { model: 'gpt-image-1' }, true, {}, v2)).not.toContain('aria-label="生成数量"')
-    expect(renderNode('image-generate', { model: 'gpt-image-1' }, true, {}, v2)).not.toContain('次独立生成')
-    const saved = renderNode('image-generate', { model: 'gpt-image-1', imageCandidateCount: 3 }, true, {}, v2)
+    expect(renderNode('image-generate', { model: 'gpt-image-2.5-flare' }, true, {}, full)).toContain('aria-label="生成数量"')
+    expect(renderNode('image-generate', { model: 'gpt-image-2.5-flare' }, true, {}, v2)).not.toContain('aria-label="生成数量"')
+    expect(renderNode('image-generate', { model: 'gpt-image-2.5-flare' }, true, {}, v2)).not.toContain('次独立生成')
+    const saved = renderNode('image-generate', { model: 'gpt-image-2.5-flare', imageCandidateCount: 3 }, true, {}, v2)
     expect(saved).toMatch(/aria-label="生成数量"[\s\S]*?<option value="3" selected="">×3<\/option>/)
     expect(saved).not.toContain('<option value="2">')
 
@@ -103,8 +103,8 @@ describe('workflow node feedback', () => {
     expect(renderNode('router', { settings: { routerStrategy: { version: 1, strategy: 'first-available' } } })).toContain('首段非空文本')
   })
   it('renders model choices from a pinned source and never shows the project default catalog as its choices', () => {
-    const html = renderNode('image-generate', { group: 'fixed', model: 'gpt-image-1' }, true, { imageModels: ['gpt-image-2'], imageModel: 'gpt-image-2', sourceCatalog: { fixed: { state: 'ready', models: ['gpt-image-1'], purposes: ['image'], label: '本人固定来源' } } })
-    expect(html).toContain('固定来源：本人固定来源'); expect(html).toContain('<option value="gpt-image-1" selected=""'); expect(html).not.toContain('<option value="gpt-image-2"')
+    const html = renderNode('image-generate', { group: 'fixed', model: 'gpt-image-2.5-flare' }, true, { imageModels: ['gpt-image-2'], imageModel: 'gpt-image-2', sourceCatalog: { fixed: { state: 'ready', models: ['gpt-image-2.5-flare'], purposes: ['image'], label: '本人固定来源' } } })
+    expect(html).toContain('固定来源：本人固定来源'); expect(html).toContain('<option value="gpt-image-2.5-flare" selected=""'); expect(html).not.toContain('<option value="gpt-image-2"')
     expect(html).not.toContain('当前分组不提供此图像模型')
   })
   it('shows a missing pinned source without silently selecting the available default model', () => {
@@ -203,7 +203,7 @@ describe('workflow node feedback', () => {
     expect(renderNode('image-edit', {}, true)).toContain('添加局部修改蒙版')
     expect(renderNode('video-input', { result: { kind: 'video', assetId: 'a'.repeat(43), localUrl: `xingmang-asset://video/${'a'.repeat(43)}` } }, true)).not.toContain('局部修改')
     const imageEditMask = { version: 1, width: 16, height: 16, strokes: [{ tool: 'brush', size: .2, points: [{ x: .5, y: .5 }] }] }
-    const html = renderNode('image-edit', { model: 'gpt-image-1', settings: { imageEditMask } }, true)
+    const html = renderNode('image-edit', { model: 'gpt-image-2', settings: { imageEditMask } }, true)
     expect(html).toContain('编辑蒙版'); expect(html).toContain('移除蒙版'); expect(html).toContain('核对并绑定当前原图')
     expect(html).toMatch(/aria-label="开始生成"[^>]*disabled=""/)
   })
@@ -246,12 +246,12 @@ describe('workflow node feedback', () => {
     expect(html).not.toContain('<p class="wf-result-note">想一次多出几张')
   })
   it.each(['image', 'image-generate', 'image-edit'] as const)('shows independent request counts on %s without inventing price estimates', (kind) => {
-    const html = renderNode(kind, { model: 'gpt-image-1', imageCandidateCount: 4 }, true)
+    const html = renderNode(kind, { model: 'gpt-image-2.5-flare', imageCandidateCount: 4 }, true)
     expect(html).toMatch(/aria-label="生成数量"[\s\S]*?<option value="4" selected="">×4<\/option>/)
     for (const count of [1, 2, 3]) expect(html).toContain(`<option value="${count}">×${count}</option>`)
     expect(html).toContain('<p class="wf-result-note">一次出 4 张挑着用，每张单独扣一次费</p>')
     expect(html).not.toContain('积分')
-    expect(renderNode(kind, { model: 'gpt-image-1', imageCandidateCount: 4, status: 'running' }, true)).toMatch(/aria-label="生成数量"[^>]*disabled=""/)
+    expect(renderNode(kind, { model: 'gpt-image-2.5-flare', imageCandidateCount: 4, status: 'running' }, true)).toMatch(/aria-label="生成数量"[^>]*disabled=""/)
   })
   it('keeps image request counts off video nodes and retains the selected restored image asset', () => {
     expect(renderNode('video-generate', {}, true)).not.toContain('aria-label="生成数量"')
@@ -321,9 +321,9 @@ describe('workflow node feedback', () => {
   })
 
   it.each(['image-generate', 'image'] as const)('preserves an incompatible saved size in the %s size selector after switching models', (kind) => {
-    const html = renderNode(kind, { model: 'gpt-image-1', size: '1280x720', imageResolution: '1K' }, true)
-    expect(html).toMatch(/<option[^>]*value="1280x720"[^>]*disabled=""[^>]*selected=""/)
-    expect(html).toContain('16:9 · 1280x720（已保存，当前不支持）')
+    const html = renderNode(kind, { model: 'gpt-image-2', size: '1000x1000', imageResolution: '1K' }, true)
+    expect(html).toMatch(/<option[^>]*value="1000x1000"[^>]*disabled=""[^>]*selected=""/)
+    expect(html).toContain('1000x1000（已保存，当前不支持）')
     expect(html).toContain('请更换分辨率、比例或模型')
     expect(html).not.toMatch(/<option[^>]*value="1024x1024"[^>]*selected=""/)
   })
@@ -443,7 +443,7 @@ describe('workflow node feedback', () => {
   it('presents an unconfigured model as a normal setup state without hiding real saved incompatibilities', () => {
     const pending = renderNode('image-edit', { model: '', settings: { commerceTask: defaultCommerceTask('material-a') } }, true)
     expect(pending).not.toContain('模型名称不能为空'); expect(pending).not.toContain('1K 当前不可用')
-    const unsupported = renderNode('image-edit', { model: 'gpt-image-1', size: '1280x720', imageResolution: '4K' }, true)
+    const unsupported = renderNode('image-edit', { model: 'gpt-image-2.5-flare', size: '1280x720', imageResolution: '4K' }, true)
     expect(unsupported).toContain('4K 当前不可用')
   })
 })

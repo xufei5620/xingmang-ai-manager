@@ -10,6 +10,7 @@ import { rawErrorMessage, speaksChinese, userFacingErrorMessage } from '../../bu
 import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { canEditImages, canReadImages, canStartVideoFromImage, chatLimits, inspectModel, noImageEditModelMessage } from './api'
 import { redactPersistentChatText } from './storage'
+import { chatModelDisplayName, preferredChatModelEntry } from './model-names'
 
 // video：「视频生成」那一档（融合第 2 步）。老版本读到不认识的档当成「智能对话」。
 export type ChatMode = 'text' | 'image' | 'video'
@@ -186,17 +187,22 @@ const imageGroupNames = new Set<string>(IMAGE_SKILL_GROUP_NAMES)
  * 同一个模型好几个分组都有时，按哪个分组计费（yoyo 10-25 定的次序）：这段对话正在用的分组 → 出图挑图片分组、
  * 聊天挑推荐分组 → 价格倍率低的 → 后台列的先后。candidates 已经按后台列的先后排好。图片分组认主进程在分组列表上
  * 标的（含服务状态文件分组对照里改过的本名），写死的名字照认。
+ * 出图、出视频时图片分组排在正在用的分组前面（yoyo 2026-12-10）：图片分组有的就用图片分组，正在用别的分组的对话
+ * 也换过来。菜单里早就不选分组了，客户看不出换了分组，只是按图片分组计费。
  */
 export interface ChatGroupContext { groups: readonly (Pick<AiChatGroupSummary, 'name' | 'recommended'> & Partial<Pick<AiChatGroupSummary, 'ratio' | 'image'>>)[]; site?: ChatSite }
+export function isChatImageGroup(name: string, groups: ChatGroupContext['groups']): boolean {
+  return imageGroupNames.has(name) || groups.some((group) => group.name === name && group.image === true)
+}
 export function pickChatGroup(candidates: readonly string[], context: ChatGroupContext & { current: string; mode: ChatMode }): string {
   if (!candidates.length) return ''
+  const imageGroup = (name: string) => isChatImageGroup(name, context.groups)
+  // 视频模型按出图的规矩挑分组：先挑图片分组，视频模型都在那里（同视频工作台）。
+  const imageCandidate = context.mode !== 'text' ? candidates.find(imageGroup) : undefined
+  if (imageCandidate && !(context.current && candidates.includes(context.current) && imageGroup(context.current))) return imageCandidate
   if (context.current && candidates.includes(context.current)) return context.current
   const recommended = recommendedChatGroup(context.groups, context.site)
-  const imageGroup = (name: string) => imageGroupNames.has(name) || context.groups.some((group) => group.name === name && group.image === true)
-  // 视频模型按出图的规矩挑分组：先挑图片分组，视频模型都在那里（同视频工作台）。
-  const preferred = context.mode !== 'text'
-    ? candidates.find(imageGroup)
-    : candidates.find((name) => name === recommended)
+  const preferred = context.mode === 'text' ? candidates.find((name) => name === recommended) : undefined
   if (preferred) return preferred
   const ratioOf = (name: string) => groupRatio(context.groups.find((group) => group.name === name)?.ratio)
   return candidates.reduce((best, name) => ratioOf(name) < ratioOf(best) ? name : best)
@@ -213,7 +219,8 @@ export function settleChatModel(settings: ChatSettings, catalog: readonly ChatCa
   if (settings.model && context.pending.has(settings.group)) return unchanged
   const pick = (entry: ChatCatalogEntry) => ({ model: entry.model, group: pickChatGroup(entry.groups, { ...context, current: settings.group, mode: settings.mode }) })
   const remembered = settings.model ? catalog.find((entry) => entry.model === settings.model) : undefined
-  if (remembered) return pick(remembered)
+  // 出图记着的是 gemini-3-pro-image 这种只在别的分组有的，图片分组里有同一个模型（nano-banana-pro）：换成图片分组那个。
+  if (remembered) return pick(settings.mode === 'text' ? remembered : preferredChatModelEntry(catalog, remembered, (group) => isChatImageGroup(group, context.groups)))
   if (settings.model && context.keepMissing) return unchanged
   const first = catalog.find((entry) => entry.model === (settings.mode === 'image' ? DEFAULT_IMAGE_MODELS[0] : settings.mode === 'video' ? DEFAULT_VIDEO_MODELS[0] : DEFAULT_CHAT_MODEL))
   if (!settled && !settings.model && first) return pick(first)
@@ -233,7 +240,7 @@ export function pickImageEditModel(catalog: readonly ChatCatalogEntry[], group: 
 }
 
 export function imageEditModelSwitchedNotice(model: string): string {
-  return `已切换为支持图片编辑的模型：${model}`
+  return `已切换为支持图片编辑的模型：${chatModelDisplayName(model)}`
 }
 
 export function activeConversation(state: ChatWorkspace): Conversation { return state.conversations.find((item) => item.id === state.activeId) ?? state.draftConversation }

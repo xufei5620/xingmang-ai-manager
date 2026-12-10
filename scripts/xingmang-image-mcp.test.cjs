@@ -865,6 +865,47 @@ test('MCP server draws Nano Banana through the Gemini native endpoint with only 
   })
 })
 
+// 2026-12-10 站上在图片模型分组上架 nano-banana-3、nano-banana-2.1：谷歌的正式名字在这个分组里没有，发请求前换成站上的名字，
+// 只用图片模型分组那把 Key（yoyo 定：不用 Gemini 分组的）。
+const googleNames = [
+  ['gemini-nano-banana-3', 'nano-banana-3'],
+  ['gemini-nano-banana-2.1', 'nano-banana-2.1'],
+  ['gemini-3-pro-image', 'nano-banana-pro'],
+]
+
+test('MCP server sends the image group names for the Google names of Nano Banana 3, 2.1 and Pro', async () => {
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }
+  await withServer(config, geminiOk, async ({ call, requests }) => {
+    for (const [index, [google, imageGroup]] of googleNames.entries()) {
+      const generated = await call('tools/call', {
+        name: 'generate_image',
+        arguments: { prompt: 'a lighthouse', model: google, size: '4K', aspect: '16:9' },
+      })
+      assert.equal(generated.result.isError, undefined, google)
+      assert.equal(requests[index].url, `/v1beta/models/${imageGroup}:generateContent`)
+      assert.equal(requests[index].googleKey, 'sk-image-not-real')
+      assert.deepEqual(jsonBody(requests[index]).generationConfig.imageConfig, { aspectRatio: '16:9', imageSize: '4K' })
+      assert.match(generated.result.content[1].text, new RegExp(`^已用 ${imageGroup.replace('.', '\\.')} 画好。`))
+      assert.doesNotMatch(generated.result.content[1].text, /目前无法使用/)
+    }
+    // The image group names themselves go out unchanged, and the Codex key is never tried for them.
+    for (const [, imageGroup] of googleNames) {
+      const generated = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', model: imageGroup } })
+      assert.equal(generated.result.isError, undefined, imageGroup)
+      assert.equal(requests.at(-1).url, `/v1beta/models/${imageGroup}:generateContent`)
+    }
+    assert.ok(requests.every((request) => request.googleKey === 'sk-image-not-real'))
+    assert.equal(requests.length, googleNames.length * 2)
+  })
+  // Without an image key the Google names are refused like any Nano Banana, before anything is sent.
+  await withServer({ codexApiKey: 'sk-codex-not-real' }, geminiOk, async ({ call, requests }) => {
+    const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', model: 'gemini-nano-banana-3' } })
+    assert.equal(refused.result.isError, true)
+    assert.match(refused.result.content[0].text, /^nano-banana-3 只能用图片模型分组画图/)
+    assert.equal(requests.length, 0)
+  })
+})
+
 test('MCP server refuses Nano Banana and Grok without an image key before sending anything', async () => {
   await withServer({ codexApiKey: 'sk-codex-not-real' }, geminiOk, async ({ call, requests }) => {
     for (const model of ['nano-banana-2', 'grok-imagine-image']) {
@@ -1045,14 +1086,22 @@ test('MCP server draws Grok images through the Images API asking for base64 and 
   })
 })
 
-test('MCP server tells the AI that retired GPT Image 1 models are gone', async () => {
-  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests }) => {
-    for (const model of ['gpt-image-1', 'gpt-image-1.5', 'gpt-image-1-mini']) {
-      const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', model } })
-      assert.equal(refused.result.isError, true)
-      assert.match(refused.result.content[0].text, new RegExp(`${model.replace(/\./g, '\\.')} 已经下线`))
+test('MCP server sends a retired GPT Image 1 name like any other and moves to the account default when it is refused', async () => {
+  // GPT Image 1 and 1.5 left the service on 2026-12-10. The name is no longer refused here: the service answers for it.
+  const config = { apiKey: 'sk-test-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  function retired(request) {
+    return jsonBody(request).model.startsWith('gpt-image-1')
+      ? { status: 503, body: { error: { message: 'No available compatible accounts' } } }
+      : ok()
+  }
+  await withServer(config, retired, async ({ call, requests }) => {
+    for (const model of ['gpt-image-1', 'gpt-image-1.5']) {
+      requests.length = 0
+      const moved = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', model } })
+      assert.equal(moved.result.isError, undefined, model)
+      assert.match(moved.result.content[1].text, /^已用 gpt-image-2\.6-flare 画好。/)
+      assert.deepEqual(requests.map((request) => jsonBody(request).model), [model, 'gpt-image-2.6-flare'])
     }
-    assert.equal(requests.length, 0)
   })
 })
 
@@ -1212,11 +1261,6 @@ test('generate script refuses models it cannot draw with and lists the ones it c
   assert.match(refused.stderr, /nano-banana-pro/)
   assert.match(refused.stderr, /grok-imagine-image/)
   assert.equal(refused.requests.length, 0)
-
-  const retired = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, ['--model', 'gpt-image-1.5'])
-  assert.equal(retired.code, 1)
-  assert.match(retired.stderr, /gpt-image-1\.5 已经下线/)
-  assert.equal(retired.requests.length, 0)
 
   const legacy = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, [])
   assert.equal(legacy.code, 0, legacy.stderr)
@@ -1898,6 +1942,37 @@ test('generate script draws Nano Banana through the Gemini native endpoint with 
   assert.equal(noKey.code, 1)
   assert.match(noKey.stderr, /只能用图片模型分组的 Key/)
   assert.equal(noKey.requests.length, 0)
+})
+
+test('generate script sends the image group names for the Google names of Nano Banana 3, 2.1 and Pro', async () => {
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }
+  for (const [google, imageGroup] of googleNames) {
+    const drawn = await runGenerate(config, geminiOk, ['--model', google, '--size', '4K'])
+    assert.equal(drawn.code, 0, drawn.stderr)
+    assert.equal(drawn.requests.length, 1)
+    assert.equal(drawn.requests[0].url, `/v1beta/models/${imageGroup}:generateContent`)
+    assert.equal(drawn.requests[0].googleKey, 'sk-image-not-real')
+    assert.match(drawn.stderr, new RegExp(`已用 ${imageGroup.replace('.', '\\.')} 出图`))
+  }
+  const { imageGroupModelName } = await import(pathToFileURL(generatePath).href)
+  for (const [google, imageGroup] of googleNames) {
+    assert.equal(imageGroupModelName(google), imageGroup)
+    assert.equal(imageGroupModelName(google.toUpperCase()), imageGroup)
+  }
+  for (const model of ['nano-banana-3', 'nano-banana-pro', 'gemini-3.1-flash-image', 'gpt-image-2', 'gemini-nano-banana-4']) {
+    assert.equal(imageGroupModelName(model), model)
+  }
+  // The MCP server carries the same table and looks it up before it checks the model name.
+  const generate = await readFile(generatePath, 'utf8')
+  const server = await readFile(serverPath, 'utf8')
+  for (const shared of [
+    ...googleNames.map(([google, imageGroup]) => `  ['${google}', '${imageGroup}'],`),
+    '  return IMAGE_GROUP_MODEL_NAMES.get(model.toLowerCase()) ?? model',
+    "'Nano Banana：nano-banana-2（即 gemini-3.1-flash-image）、nano-banana-3、nano-banana-2.1、nano-banana-pro（写谷歌的名字 gemini-nano-banana-3、gemini-nano-banana-2.1、gemini-3-pro-image 也行）',",
+  ]) {
+    assert.ok(generate.includes(shared), shared)
+    assert.ok(server.includes(shared), shared)
+  }
 })
 
 test('generate script draws Grok through the Images API and says size is not supported', async () => {

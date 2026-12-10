@@ -18,7 +18,7 @@ function recipe(): ImageEditMask { return { version: 1, sourceAssetId: selected,
 function workflow(): WorkflowFile {
   return { ...createEmptyWorkflow('Mask'), nodes: [
     { id: 'source', kind: 'image-input', definitionVersion: 1, position: { x: 0, y: 0 }, data: { prompt: '', model: '', status: 'succeeded', result: { kind: 'image', assetId: selected, localUrl: `xingmang-asset://image/${selected}`, width: 384, height: 256 } } },
-    { id: 'edit', kind: 'image-edit', definitionVersion: 1, position: { x: 500, y: 0 }, data: { prompt: 'Change the handle', model: 'gpt-image-1', status: 'idle', imageCandidateCount: 3, settings: { imageEditMask: recipe() } } },
+    { id: 'edit', kind: 'image-edit', definitionVersion: 1, position: { x: 500, y: 0 }, data: { prompt: 'Change the handle', model: 'gpt-image-2', status: 'idle', imageCandidateCount: 3, settings: { imageEditMask: recipe() } } },
   ], edges: [{ id: 'edge', source: 'source', sourceHandle: 'out:image', target: 'edit', targetHandle: 'in:images' }] }
 }
 
@@ -32,7 +32,7 @@ describe('image mask configuration chain', () => {
     expect(workflowNodeData('image-edit', { imageEditMask: recipe() }).settings?.imageEditMask).toEqual(recipe())
     const graph = toCanvasRunGraph(live, original.edges, { image: 'provider', video: '' })
     expect(graph.nodes[1].data.imageEditMask).toEqual(recipe())
-    expect(buildCanvasRunPreflight({ graph, scope: { kind: 'all' }, imageModels: ['gpt-image-1'], videoModels: [] })).toMatchObject({ canStart: true, imageRequestCount: 3 })
+    expect(buildCanvasRunPreflight({ graph, scope: { kind: 'all' }, imageModels: ['gpt-image-2'], videoModels: [] })).toMatchObject({ canStart: true, imageRequestCount: 3 })
   })
 
   it.each(['node', 'group'] as const)('keeps a portable editable recipe through %s workshop file import, requiring explicit source adaptation', (kind) => {
@@ -48,7 +48,7 @@ describe('image mask configuration chain', () => {
     const instance = instantiateWorkshopGraph(imported.snapshot.workflow!, () => `inserted-${++id}`)
     expect(instance.nodes.find((node) => node.kind === 'image-edit')!.data.settings?.imageEditMask).toEqual(mask)
     expect(analyzeWorkshopReadiness(clean).requirements.some((entry) => entry.message.includes('确认适配当前原图'))).toBe(true)
-    expect(imageMaskConfigurationError(mask, 'image-edit', 'gpt-image-1', [{ assetId: selected }], true)).toContain('绑定当前原图')
+    expect(imageMaskConfigurationError(mask, 'image-edit', 'gpt-image-2', [{ assetId: selected }], true)).toContain('绑定当前原图')
   })
 
   it.each([null, {}, { ...recipe(), version: 2 }, { ...recipe(), width: 0 }, { ...recipe(), strokes: [{ tool: 'brush', size: 0, points: [] }] }])('rejects malformed masks at all file boundaries instead of stripping them', (mask) => {
@@ -88,7 +88,7 @@ describe('image mask configuration chain', () => {
       (graph: typeof initial) => { graph.nodes[1].data.imageEditMask = { ...recipe(), strokes: [{ tool: 'brush', size: 1, points: [{ x: .5, y: .5 }] }, { tool: 'erase', size: 1, points: [{ x: .5, y: .5 }] }] } },
     ]) {
       const graph = structuredClone(initial); change(graph)
-      const plan = buildCanvasRunPreflight({ graph, scope: { kind: 'all' }, imageModels: ['gpt-image-1', 'dall-e-2'], videoModels: [], cachedNodeIds: ['edit'] })
+      const plan = buildCanvasRunPreflight({ graph, scope: { kind: 'all' }, imageModels: ['gpt-image-2', 'dall-e-2'], videoModels: [], cachedNodeIds: ['edit'] })
       expect(plan).toMatchObject({ canStart: false, paidRequestCount: 0 })
       expect(plan.items.find((item) => item.nodeId === 'edit')?.reasonCode).toBe('invalid-parameters')
     }
@@ -101,15 +101,15 @@ describe('image mask configuration chain', () => {
     const initial = toCanvasRunGraph([...original.nodes, other].map(toCanvasNode), original.edges, { image: 'provider', video: '' })
     function reason(change: (graph: typeof initial) => void): string | undefined {
       const graph = structuredClone(initial); change(graph)
-      const plan = buildCanvasRunPreflight({ graph, scope: { kind: 'all' }, imageModels: ['gpt-image-1'], videoModels: [] })
+      const plan = buildCanvasRunPreflight({ graph, scope: { kind: 'all' }, imageModels: ['gpt-image-2'], videoModels: [] })
       expect(plan).toMatchObject({ canStart: false, paidRequestCount: 0 })
       return plan.items.find((item) => item.nodeId === 'edit')?.reason
     }
     expect(reason((graph) => { graph.edges.push({ ...graph.edges[0], id: 'second', source: 'other' }) })).toBe('局部修改只能用一张原图')
     expect(reason((graph) => { graph.edges[0].sourceHandle = 'out:images' })).toBe('局部修改只能用一张原图')
     expect(reason((graph) => { graph.nodes[0].data.adoptedAssetId = first })).toBe('原图已变化，请重新核对蒙版')
-    expect(imageMaskConfigurationError(recipe(), 'image-edit', 'gpt-image-1', [])).toBe('请先连接一张原图')
-    expect(imageMaskConfigurationError(recipe(), 'image-edit', 'gpt-image-1', [{ assetId: selected }, { assetId: first }])).toBe('局部修改只能用一张原图')
+    expect(imageMaskConfigurationError(recipe(), 'image-edit', 'gpt-image-2', [])).toBe('请先连接一张原图')
+    expect(imageMaskConfigurationError(recipe(), 'image-edit', 'gpt-image-2', [{ assetId: selected }, { assetId: first }])).toBe('局部修改只能用一张原图')
   })
 
   it('never degrades a mask to an unmasked legacy request', async () => {
@@ -125,7 +125,7 @@ describe('image mask configuration chain', () => {
   it('says an unsupported model never falls back to a whole-image edit, in the run check and the node card alike', () => {
     const original = workflow(), graph = toCanvasRunGraph(original.nodes.map(toCanvasNode), original.edges, { image: 'provider', video: '' })
     graph.nodes[1].data.model = 'dall-e-2'
-    const plan = buildCanvasRunPreflight({ graph, scope: { kind: 'all' }, imageModels: ['gpt-image-1', 'dall-e-2'], videoModels: [] })
+    const plan = buildCanvasRunPreflight({ graph, scope: { kind: 'all' }, imageModels: ['gpt-image-2', 'dall-e-2'], videoModels: [] })
     expect(plan).toMatchObject({ canStart: false, paidRequestCount: 0 })
     expect(plan.items.find((item) => item.nodeId === 'edit')?.reason).toBe('当前模型尚未接通蒙版局部修改，请选择支持的 GPT Image 模型；不会改为整图生成')
     expect(imageMaskConfigurationError(recipe(), 'image-edit', 'dall-e-2', [{ assetId: selected, width: 384, height: 256 }])).toBe(imageEditMaskUnsupportedModelMessage)

@@ -18,6 +18,13 @@ document.documentElement.dataset.os = query.get('os') ?? 'win'
 document.body.style.margin = '0'
 document.body.style.height = '100vh'
 document.getElementById('root')!.style.height = '100%'
+// ?realModels：照线上账号那几个分组摆的一份型号清单，只给截模型菜单的图用（测试不用它）。
+const realModels: Record<string, string[]> = {
+  GPT: ['gpt-5.6', 'gpt-6-astra', 'gpt-6-luna', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-image-2'],
+  Gemini: ['gemini-3.5-pro', 'gemini-3-pro-image', 'gemini-3.1-flash-image', 'gemini-nano-banana-3', 'gemini-nano-banana-2.1'],
+  图片模型: ['gpt-image-2.6-flare', 'gpt-image-2.5-flare', 'gpt-image-2', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst', 'gemini-3.1-flash-image', 'nano-banana-3', 'nano-banana-2.1', 'nano-banana-pro', 'grok-imagine-image', 'jimeng_high_aes_general_v21_L'],
+  'Claude-MAX': ['claude-haiku-4-5', 'claude-sonnet-4-6', 'claude-opus-4-8', 'deepseek-v4'],
+}
 const calls: Array<{ method: string; input?: unknown }> = []
 const listeners = new Set<(event: AiChatStreamEvent) => void>()
 const images = new Map<string, { resolve: (assets: AiChatAsset[]) => void; reject: (reason: Error) => void }>()
@@ -169,11 +176,12 @@ const bridge: ChatBridge = {
     if (groupGate) await groupGate
     if (failedGroupList) throw new Error('network error')
     if (groupOverride) return groupOverride
+    if (query.has('realModels')) return [{ name: 'GPT', description: '', ratio: 1 }, { name: 'Gemini', description: '', ratio: 1 }, { name: '图片模型', description: '', ratio: 1, image: true }, { name: 'Claude-MAX', description: '', ratio: 1 }]
     return query.has('preferredGroup')
-      ? [{ name: 'default', description: '用户分组', ratio: 1 }, { name: query.has('sub2api') ? 'Codex_pro' : 'GPT', description: 'gpt-image-1 / 1.5 / 2（官方按 token 计费）', ratio: 1 }]
+      ? [{ name: 'default', description: '用户分组', ratio: 1 }, { name: query.has('sub2api') ? 'Codex_pro' : 'GPT', description: 'gpt-image-2（官方按 token 计费）', ratio: 1 }]
       : [{ name: 'group-a', description: '文本与图片以及一段不应进入选项标题的超长能力说明', ratio: 1 }, { name: 'group-b', description: '另一分组', ratio: 1 }]
   },
-  prepareAiChatGroup: async (group) => { record('prepare', group); if (failingPreparation === group || failingPreparation === 'all') throw new Error('network error'); if (query.has('deferPreparation') && group === 'group-a') return new Promise<AiChatPreparedGroup>((resolve) => { preparations.push({ group, resolve }) }); const models = query.has('preferredGroup') && group === (query.has('sub2api') ? 'Codex_pro' : 'GPT') ? ['other-model', 'gpt-5.6-sol'] : group === 'group-a' ? ['gpt-test', 'gpt-image-2', 'gpt-image-1.5', 'gemini-3.1-flash-image', 'claude-test', ...(jimengModel ? ['jimeng_high_aes_general_v21_L'] : []), ...(videoFeature ? ['grok-imagine-video-1.5', 'minimax-h3-base'] : [])] : ['other-model', 'grok-imagine-image']; return { group, models, keyCreated: false } },
+  prepareAiChatGroup: async (group) => { record('prepare', group); if (query.has('realModels')) return { group, models: realModels[group] ?? [], keyCreated: false }; if (failingPreparation === group || failingPreparation === 'all') throw new Error('network error'); if (query.has('deferPreparation') && group === 'group-a') return new Promise<AiChatPreparedGroup>((resolve) => { preparations.push({ group, resolve }) }); const models = query.has('preferredGroup') && group === (query.has('sub2api') ? 'Codex_pro' : 'GPT') ? ['other-model', 'gpt-5.6-sol'] : group === 'group-a' ? ['gpt-test', 'gpt-image-2', 'gemini-3.1-flash-image', 'claude-test', ...(jimengModel ? ['jimeng_high_aes_general_v21_L'] : []), ...(videoFeature ? ['grok-imagine-video-1.5', 'minimax-h3-base'] : [])] : ['other-model', 'grok-imagine-image']; return { group, models, keyCreated: false } },
   startAiChat: async (input) => { record('start', input); return { accepted: true, requestId: input.requestId } },
   generateAiImage: async (input) => { record('image', input); return new Promise<AiChatAsset[]>((resolve, reject) => { images.set(input.requestId, { resolve, reject }) }) },
   retryAiImageDownload: async (requestId) => {

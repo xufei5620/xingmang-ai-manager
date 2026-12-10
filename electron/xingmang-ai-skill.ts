@@ -708,14 +708,13 @@ export function selectImageSkillGroup(groups: readonly { name: string }[]): stri
 // 星芒AI 技能和画图工具默认只用 OpenAI 的图片模型。站上开了新的就用新的，没开就往下退；
 // 只按当前账号的 Key 实际查得到的模型挑，不猜。sunburst 慢、偏精修，不当首选，flare 和 gpt-image-2 都没有时才轮到。
 // 这个顺序跟 AI 对话（ai-chat-protocol.ts 的图片分组次序、chat/state.ts 的 DEFAULT_IMAGE_MODELS）一致，测试钉住。
-// gpt-image-1 官方已经下了，gpt-image-1.5 站上调不通，都不挑。
 export const XINGMANG_AI_DEFAULT_IMAGE_MODEL = 'gpt-image-2'
 export const XINGMANG_AI_IMAGE_MODEL_PREFERENCE = ['gpt-image-2.6-flare', 'gpt-image-2.5-flare', XINGMANG_AI_DEFAULT_IMAGE_MODEL] as const
 export const XINGMANG_AI_IMAGE_MODEL_FALLBACKS = ['gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst'] as const
 // 画图脚本（mcp-server.mjs、generate.mjs）认型号用的是同一套，测试钉住三处一致。
 // OpenAI 这条也管 config.json 里的默认模型；Nano Banana 和 Grok 只在点名时用，不进默认。
 export const OPENAI_IMAGE_MODEL_PATTERN = /^gpt-image-[a-z0-9][a-z0-9._-]{0,63}$/i
-export const GEMINI_IMAGE_MODEL_PATTERN = /^(?:nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
+export const GEMINI_IMAGE_MODEL_PATTERN = /^(?:(?:gemini-)?nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
 export const GROK_IMAGE_MODEL_PATTERN = /^grok-imagine-image(?:-[a-z0-9][a-z0-9._-]{0,63})?$/i
 /** config.json 里的 fallbackModels 最多认几个：现在的默认链一共 5 个，留点余量，手改得很长的截掉。 */
 const MAX_IMAGE_FALLBACK_MODELS = 8
