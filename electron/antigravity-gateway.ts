@@ -64,9 +64,13 @@ export const antigravityDefaultModel = 'gemini-4-neon'
  * 走网关时只从型号清单里找它认得的生图型号；清单里一个都没有就报「no image generation models available」，
  * 请求都不发。2026-12-10 GitHub 临时机器对本机假接口实测（agy 1.5.27，Windows、Linux）：清单里有下面任何一个，
  * 它就拿同一把密钥发 `POST <地址>/v1beta/models/<型号>:generateContent`（不是流式，只带提示词和 imageConfig.aspectRatio），
- * 回来的图存进对话目录；这三个不进聊天的模型菜单。`nano-banana-pro-preview`、`gemini-nano-banana-2.1` 它不认，
- * 还会被当成聊天型号多出一行，所以不收。清单里同时有几个时它挑哪个没核，所以只放一个，按这里的先后挑分组里列出的
- * 第一个：Nano Banana 2 在前（站上「图片模型」分组卖的就是它），Pro 其次。分组里没有就不放，跟现在一样。
+ * 回来的图存进对话目录；这三个不进聊天的模型菜单。`nano-banana-pro-preview`、`gemini-nano-banana-2.1`、
+ * `gemini-nano-banana-3`、`nano-banana-3` 它不拿来生图（照样报上面那句），还会被当成聊天型号原名多出一行，所以不收；
+ * 中转 Gemini 分组里这几个名字能出图也没用（同日第二轮，run 48492764772）。桌面端 2.39.0 的 language_server 里
+ * 认的是同一串名字（只搜了字符串，没演过）。0.2.25、0.2.26 把分组全部型号写进菜单，分组有 gemini-3.1-flash-image
+ * 时本来就能生图（同一轮用那时的四个环境变量实测过）；0.2.27 菜单改成官方四行（#2288）把它丢了，这里补回来。
+ * 认得的同时有几个时挑哪个没分清（3-pro-image 排在 3.1-flash-image 前面时用了前者，是看先后还是它自己偏好不知道），
+ * 所以只放一个，按这里的先后挑分组里列出的第一个：Nano Banana 2 在前，Pro 其次。分组里没有就不放。
  */
 export const antigravityImageModels: readonly string[] = [
   'gemini-3.1-flash-image',

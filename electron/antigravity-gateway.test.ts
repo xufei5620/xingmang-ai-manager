@@ -64,7 +64,7 @@ describe('buildAntigravityModelMenu', () => {
   })
 
   it('leaves out image model names Antigravity would show as chat models instead', () => {
-    expect(buildAntigravityModelMenu([...screenshotListing, 'nano-banana-pro-preview', 'gemini-nano-banana-2.1', 'nano-banana-pro']))
+    expect(buildAntigravityModelMenu([...screenshotListing, 'nano-banana-pro-preview', 'gemini-nano-banana-2.1', 'gemini-nano-banana-3', 'nano-banana-3', 'nano-banana-pro']))
       .toEqual(['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-pro-orchestrator'])
   })
 
