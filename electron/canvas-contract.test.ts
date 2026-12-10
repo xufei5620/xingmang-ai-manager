@@ -65,7 +65,6 @@ describe('desktop canvas capabilities', () => {
     const otherGptImage = resolveAiModelCapability('gpt-image-3')
     if (otherGptImage.kind !== 'image') throw new Error('gpt-image-3 is not an image model')
     expect(desktopCanvasCapabilities.imageResolutions.otherGptImage).toEqual(otherGptImage.resolutions)
-    expect(resolveAiModelCapability('gpt-image-1.5-mini').available).toBe(false)
   })
 
   it('reports the video settings the run parser and the video parser accept', () => {

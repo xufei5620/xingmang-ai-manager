@@ -26,8 +26,7 @@
 |---|---|---|---|---|
 | `gpt-image-2` | OpenAI 官方 | generations / edits | **b64_json** | ✅ 主力，实测最稳 |
 | `gpt-image-2-2026-04-21` | OpenAI 官方 | 同上 | b64_json | ✅（`gpt-image-2` 的实际快照版，行为一致） |
-| `gpt-image-1` | OpenAI 官方 | 同上 | b64_json | ✅ 可用，但同画质成本高于 image-2，无理由不选 |
-| `gpt-image-1.5` | OpenAI 官方 | — | — | ❌ 项目权限 403，**暂不可用，不要暴露给用户** |
+| `gpt-image-1`、`gpt-image-1.5` | OpenAI 官方 | — | — | ❌ 2026-12-10 站上已下架，客户端不再单独处理 |
 | `jimeng_high_aes_general_v21_L` | 火山引擎即梦 | 仅 generations | **url**（字节 CDN） | ✅ 可用；便宜、快（8–20s），中文语义好 |
 | `gemini-3.1-flash-image` | Google Gemini | chat completions | `message.content` 内的 Markdown data URL | ✅ 2026-08-19 生产实测 200；约 25.6s |
 
@@ -40,7 +39,6 @@
 | 模型 | 规则 | 非法时的报错 |
 |---|---|---|
 | gpt-image-2 系 | **任意尺寸，但宽、高都必须是 16 的倍数**（如 1536x1152、3840x2160、720x1280） | `Invalid size 'WxH'. Width and height must both be divisible by 16.` |
-| gpt-image-1 | 仅 `1024x1024` / `1024x1536` / `1536x1024` / `auto` 四选一 | `Invalid size ... Supported sizes are 1024x1024, 1024x1536, 1536x1024, and auto.` |
 | 即梦 | `1024x1024` 等常规尺寸 | — |
 | Gemini 3.1 Flash Image | 前端尺寸预设映射为 `extra_body.google.image_config.aspect_ratio`；当前支持 1:1、4:3、3:4、16:9、9:16、3:2、2:3、5:4、4:5、21:9 | 不支持的比例在付费请求前拦截 |
 
@@ -198,7 +196,7 @@ curl -X POST https://xm.solov.cc/v1/images/edits \
 
 ## 8. 给画布的集成建议清单
 
-1. **模型下拉使用服务端列表与本地能力表的交集**：当前显示 `gpt-image-2`（默认）、`gemini-3.1-flash-image`、`gpt-image-1`、即梦和已验证的 Grok 图片模型；隐藏 1.5 和快照版
+1. **模型下拉使用服务端列表与本地能力表的交集**：当前显示 `gpt-image-2`（默认）、`gemini-3.1-flash-image`、即梦和已验证的 Grok 图片模型；隐藏快照版
 2. **quality 显式传参**，默认 `low`；"高清出图"按钮才用 `high`，并在 UI 上提示费用与耗时差
 3. **尺寸预设 + 自定义校验**：预设 1024²、1536×1152（4:3）、1280×720（16:9）、720×1280（9:16）、3840×2160（4K）；自定义输入实时校验 16 倍数
 4. **草稿→定稿工作流**：构图阶段 low（约 0.09 元/张），确认后同参数 high 重出（比全程 high 省 95%）

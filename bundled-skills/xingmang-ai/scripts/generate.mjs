@@ -23,7 +23,6 @@ const NETWORK_EXIT_CODE = 3
 // 认型号三处同一套（主程序 xingmang-ai-skill.ts、画图工具 mcp-server.mjs、这里），测试钉住。
 // 默认只用 OpenAI 的 gpt-image 系列；Nano Banana 和 Grok 要点名才用，只走图片模型分组的 Key。
 const OPENAI_IMAGE_MODEL_PATTERN = /^gpt-image-[a-z0-9][a-z0-9._-]{0,63}$/i
-const RETIRED_OPENAI_IMAGE_MODEL_PATTERN = /^gpt-image-1(?:[.-]|$)/i
 const GEMINI_IMAGE_MODEL_PATTERN = /^(?:(?:gemini-)?nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
 const GROK_IMAGE_MODEL_PATTERN = /^grok-imagine-image(?:-[a-z0-9][a-z0-9._-]{0,63})?$/i
 // 谷歌的正式型号名在图片模型分组里叫另一个名字（2026-12-10 站上上架 nano-banana-3、nano-banana-2.1）。谷歌型号只用
@@ -251,7 +250,7 @@ function skillRootFromScript() {
 }
 
 export function modelFamily(model) {
-  if (OPENAI_IMAGE_MODEL_PATTERN.test(model)) return RETIRED_OPENAI_IMAGE_MODEL_PATTERN.test(model) ? null : 'openai'
+  if (OPENAI_IMAGE_MODEL_PATTERN.test(model)) return 'openai'
   if (GEMINI_IMAGE_MODEL_PATTERN.test(model)) return 'gemini'
   if (GROK_IMAGE_MODEL_PATTERN.test(model)) return 'grok'
   return null
@@ -263,10 +262,7 @@ export function imageGroupModelName(model) {
 }
 
 function unsupportedModelMessage(model) {
-  const reason = RETIRED_OPENAI_IMAGE_MODEL_PATTERN.test(model)
-    ? `${model} 已经下线，用不了。`
-    : `不认识图片模型「${model}」。`
-  return `${reason}能用的有：\n${SUPPORTED_MODELS_HINT}`
+  return `不认识图片模型「${model}」。能用的有：\n${SUPPORTED_MODELS_HINT}`
 }
 
 function configuredModel(value) {

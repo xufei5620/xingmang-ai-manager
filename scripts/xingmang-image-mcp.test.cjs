@@ -1086,14 +1086,22 @@ test('MCP server draws Grok images through the Images API asking for base64 and 
   })
 })
 
-test('MCP server tells the AI that retired GPT Image 1 models are gone', async () => {
-  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests }) => {
-    for (const model of ['gpt-image-1', 'gpt-image-1.5', 'gpt-image-1-mini']) {
-      const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', model } })
-      assert.equal(refused.result.isError, true)
-      assert.match(refused.result.content[0].text, new RegExp(`${model.replace(/\./g, '\\.')} 已经下线`))
+test('MCP server sends a retired GPT Image 1 name like any other and moves to the account default when it is refused', async () => {
+  // GPT Image 1 and 1.5 left the service on 2026-12-10. The name is no longer refused here: the service answers for it.
+  const config = { apiKey: 'sk-test-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  function retired(request) {
+    return jsonBody(request).model.startsWith('gpt-image-1')
+      ? { status: 503, body: { error: { message: 'No available compatible accounts' } } }
+      : ok()
+  }
+  await withServer(config, retired, async ({ call, requests }) => {
+    for (const model of ['gpt-image-1', 'gpt-image-1.5']) {
+      requests.length = 0
+      const moved = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', model } })
+      assert.equal(moved.result.isError, undefined, model)
+      assert.match(moved.result.content[1].text, /^已用 gpt-image-2\.6-flare 画好。/)
+      assert.deepEqual(requests.map((request) => jsonBody(request).model), [model, 'gpt-image-2.6-flare'])
     }
-    assert.equal(requests.length, 0)
   })
 })
 
@@ -1253,11 +1261,6 @@ test('generate script refuses models it cannot draw with and lists the ones it c
   assert.match(refused.stderr, /nano-banana-pro/)
   assert.match(refused.stderr, /grok-imagine-image/)
   assert.equal(refused.requests.length, 0)
-
-  const retired = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, ['--model', 'gpt-image-1.5'])
-  assert.equal(retired.code, 1)
-  assert.match(retired.stderr, /gpt-image-1\.5 已经下线/)
-  assert.equal(retired.requests.length, 0)
 
   const legacy = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, [])
   assert.equal(legacy.code, 0, legacy.stderr)

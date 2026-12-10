@@ -149,7 +149,6 @@ Windows 上提示找不到 `node` 时，读取 `<本技能目录>\scripts\node-p
 - Nano Banana 和 Grok 只能用图片模型分组的 Key。账号没有这个分组时脚本会直接报错，照报错提醒用户登录或开通，不要硬试。
 - 写谷歌的正式名字也行：`gemini-nano-banana-3`、`gemini-nano-banana-2.1`、`gemini-3-pro-image` 会自动换成上表的 `nano-banana-3`、`nano-banana-2.1`、`nano-banana-pro`，结果里写的是换过以后的名字。
 - Nano Banana、Grok 回的是 JPEG，输出文件会是 `.jpg`，以结果给出的文件路径为准。
-- `gpt-image-1`、`gpt-image-1.5` 已经下线，不要用。
 - 点名了认不出的型号，脚本会列出能用的，照着换一个，不要乱猜型号名。
 
 一次只出 1 张。不要传 `response_format`。
