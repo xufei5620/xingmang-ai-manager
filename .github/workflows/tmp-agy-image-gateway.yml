@@ -55,17 +55,20 @@ jobs:
 
       - name: Image model names and config fields inside agy
         if: steps.agy.outputs.skip == '0'
+        timeout-minutes: 5
         run: |
           cd "$RUNNER_TEMP/agy"
           ./${{ matrix.exe }} --version || true
+          strings -n 6 "${{ matrix.exe }}" > strings.txt
+          wc -l strings.txt
           echo '--- json tags mentioning image or model'
-          grep -a -o -E 'json:"[A-Za-z_]*([Ii]mage|[Mm]odel[A-Za-z_]*)[A-Za-z_]*(,omitempty)?"' "${{ matrix.exe }}" | sort | uniq -c | sort -rn | head -120 || true
-          echo '--- around no image generation models'
-          grep -a -o -E '.{0,200}no image generation models.{0,200}' "${{ matrix.exe }}" | tr -c '[:print:]\n' '.' | head -10 || true
-          echo '--- around image model ids'
-          grep -a -o -E '.{0,160}(gemini-3.1-flash-image|nano-banana-pro-preview|gemini-nano-banana-2.1|gemini-3-pro-image).{0,160}' "${{ matrix.exe }}" | tr -c '[:print:]\n' '.' | head -20 || true
-          echo '--- image generation flags'
-          grep -a -o -E '.{0,120}(enable-image-generator-subagent|enable-image-gen-delight|imageGeneration[A-Za-z]*|ImageGeneration[A-Za-z]*).{0,120}' "${{ matrix.exe }}" | tr -c '[:print:]\n' '.' | sort -u | head -40 || true
+          grep -o -E 'json:"[A-Za-z_]*([Ii]mage|[Mm]odel)[A-Za-z_]*(,omitempty)?"' strings.txt | sort | uniq -c | sort -rn | head -120 || true
+          echo '--- lines with no image generation models'
+          grep -F 'no image generation models' strings.txt | cut -c1-600 | head -10 || true
+          echo '--- lines with image model ids'
+          grep -E 'gemini-3.1-flash-image|nano-banana-pro-preview|gemini-nano-banana-2.1|gemini-3-pro-image' strings.txt | cut -c1-600 | head -20 || true
+          echo '--- image generation flags and names'
+          grep -o -E '.{0,100}(enable-image-generator-subagent|enable-image-gen-delight|imageGeneration[A-Za-z]*|ImageGeneration[A-Za-z]*|IMAGE_GENERATION[A-Z_]*).{0,100}' strings.txt | sort -u | cut -c1-300 | head -60 || true
 
       - name: Write fake gateway
         if: steps.agy.outputs.skip == '0'
