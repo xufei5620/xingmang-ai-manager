@@ -11,7 +11,7 @@
 |---|---|
 | Base URL | `https://xm.solov.cc` |
 | 文生图端点 | GPT Image / 即梦 / Grok 使用 `POST /v1/images/generations`；Gemini 3.1 Flash Image 使用 `POST /v1/chat/completions` |
-| 图生图端点 | `POST /v1/images/edits`（**multipart/form-data，不接受 JSON**） |
+| 图生图端点 | GPT Image / Grok 使用 `POST /v1/images/edits`（**multipart/form-data，不接受 JSON**）；Gemini 出图带参考图仍走 `POST /v1/chat/completions`，参考图作为 `image_url` data URI 跟在文字后面（见 §4.3 末尾） |
 | 鉴权 | `Authorization: Bearer sk-xxx`（星芒后台「API 密钥」页签发） |
 | 令牌分组 | 令牌须属于包含目标模型的分组；无限画布默认使用 `生图分组` |
 | 超时建议 | **客户端 ≥ 300 秒**。4K high 实测最长 183 秒；网关侧 nginx 已放宽到 1800s，瓶颈只在客户端 |
@@ -113,7 +113,9 @@ UI 对所有模型显示三个档位；不支持的 2K/4K 保持可见但禁用�
 }
 ```
 
-响应图片位于 `choices[].message.content`，形如 `![image](data:image/jpeg;base64,...)`。主进程只提取 PNG/JPEG/WebP，校验实际文件魔数后立即写入账号/项目资产目录；base64 不得进入 renderer、日志或工作流 JSON。该模型当前不支持 `/v1/images/edits`，图像编辑节点必须在请求前拒绝。
+响应图片位于 `choices[].message.content`，形如 `![image](data:image/jpeg;base64,...)`。主进程只提取 PNG/JPEG/WebP，校验实际文件魔数后立即写入账号/项目资产目录；base64 不得进入 renderer、日志或工作流 JSON。
+
+Gemini 不支持 `/v1/images/edits`（New API 的 Gemini 适配器没有这个模式，2026-12-10 对 rc.52 核过）。带参考图时照旧发上面这条对话请求，只是 `messages[0].content` 换成内容数组：第一段是 `{"type":"text"}` 的描述，后面每张参考图一段 `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`。New API 把 data URI 换成 Gemini 的 `inlineData`，`TEXT + IMAGE` 输出和 `image_config` 不受影响（relaykit `relayconvert/internal/oai_chat/to_gemini_chat_req.go`，2026-07 的 v0.1.0 到 2026-11 的 v0.3.9 都是这样；relaykit 是 New API 仓库里单独的 Go 模块，主模块 zip 里没有，要另从 `proxy.golang.org/github.com/!quantum!nous/new-api/relaykit/@v/` 下）。客户端（`ai-image-service.ts` 的 `editThroughChat`）先把每张参考图缩到对话附图那个标准（长边 2048、2 MB 以内，`prepareImageReference`），不发蒙版。线上渠道实际照不照着参考图出图，2026-12-10 还没在线上实测过。
 
 ---
 
@@ -133,7 +135,7 @@ curl -X POST https://xm.solov.cc/v1/images/edits \
   -F "image[]=@origin.png;type=image/png"
 ```
 
-- 仅 gpt-image 系支持 edits；即梦不支持
+- 仅 gpt-image 系（和 Grok 图片）支持 edits；即梦不支持；Gemini 走对话接口带参考图（见 §4.3 末尾）
 - 成本增量小：1 张 720×1280 原图仅 +857 输入 token（≈总成本 +6%），大头永远在输出
 
 ---

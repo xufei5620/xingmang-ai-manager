@@ -186,6 +186,11 @@ export type GeminiImageGenerationRequestBody = {
 
 export type ImageGenerationRequestBody = ImagesApiGenerationRequestBody | GeminiImageGenerationRequestBody
 
+/** Gemini 照着参考图改：还是同一条对话请求，参考图以 data URI 跟在文字后面（见 buildGeminiImageEditRequest）。 */
+export type GeminiImageEditRequestBody = Omit<GeminiImageGenerationRequestBody, 'messages'> & {
+  messages: [{ role: 'user'; content: ChatCompletionsContentPart[] }]
+}
+
 export type GrokVideoGenerationRequestBody = {
   model: string
   prompt: string
@@ -324,7 +329,8 @@ const IMAGE_PRESET_DEFINITIONS = {
     qualities: [],
     resolutions: ALL_IMAGE_RESOLUTIONS,
     defaultResolution: '1K',
-    supportsEdits: false,
+    // 中转的改图接口不收 Gemini，带参考图时改走它出图用的对话接口（buildGeminiImageEditRequest）。
+    supportsEdits: true,
   },
   'gpt-image-2': {
     kind: 'image',
@@ -952,6 +958,31 @@ export function buildImageGenerationRequest(input: {
       : size,
     quality,
   }
+}
+
+const REFERENCE_DATA_URI_PATTERN = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/
+
+/**
+ * Gemini 出图带参考图。中转的改图接口（/v1/images/edits）不收 Gemini，到 new-api rc.52 也没有；Gemini 出图本来就走
+ * 对话接口，参考图以 image_url 的 data URI 跟在文字后面一起发，new-api 把它们换成 Gemini 的 inlineData，出图那半
+ * （TEXT + IMAGE 输出、image_config）照旧（relaykit 的 relayconvert/internal/oai_chat/to_gemini_chat_req.go，
+ * 2026-07 的 v0.1.0 到 11 月的 v0.3.9 都核过）。参考图只在主进程按账号读出来再换成 data URI，渲染层给的只有编号。
+ */
+export function buildGeminiImageEditRequest(
+  body: GeminiImageGenerationRequestBody,
+  references: readonly string[],
+): GeminiImageEditRequestBody {
+  if (references.length === 0 || references.length > AI_CHAT_LIMITS.imagesPerMessage) {
+    throw new AiChatProtocolError('input-limit-exceeded', `image edits take 1-${AI_CHAT_LIMITS.imagesPerMessage} references`)
+  }
+  const parts: ChatCompletionsContentPart[] = [{ type: 'text', text: body.messages[0].content }]
+  for (const url of references) {
+    if (!REFERENCE_DATA_URI_PATTERN.test(url)) {
+      throw new AiChatProtocolError('invalid-message', 'reference image must be a PNG, JPEG or WebP data URI')
+    }
+    parts.push({ type: 'image_url', image_url: { url } })
+  }
+  return { ...body, messages: [{ role: 'user', content: parts }] }
 }
 
 export function buildVideoGenerationRequest(input: {

@@ -1192,7 +1192,7 @@ test('Sub2API opens with its Codex_pro group and gpt-5.6-sol model', async () =>
 })
 
 test('generating an image takes reference pictures and a generated one to keep editing, only with a model that edits', async () => {
-  const page = await open()
+  const page = await open('jimeng=1')
   try {
     await ready(page)
     await allPrepared(page)
@@ -1230,10 +1230,24 @@ test('generating an image takes reference pictures and a generated one to keep e
     const second = (await calls(page, 'image')).at(-1).input
     assert.deepEqual(second.sourceAssetIds, ['a'.repeat(43)])
     await page.evaluate((id) => window.chatHarness.completeImage(id), second.requestId)
-    // 换成不能改图的模型：参考图留着，说清楚为什么发不了。
+    // 换成 Gemini：参考图跟着它出图的对话请求发，照样能带（yoyo 12-10 截图里 gemini-3-pro-image 的按钮是灰的）。
     await page.locator('[data-role="assistant"]').getByTestId('chat-asset-reuse').first().click()
     await page.locator('.chat-draft-image').first().waitFor()
     await pickModel(page, 'Nano Banana 2')
+    assert.equal(await page.getByTestId('chat-images-unsupported').count(), 0)
+    assert.equal(await attach.getAttribute('title'), '添加参考图（也可直接粘贴截图）')
+    assert.equal(await attach.isDisabled(), false)
+    await page.getByTestId('chat-composer-input').fill('换成夜景')
+    await page.getByTestId('chat-send').click()
+    await page.waitForFunction(() => window.chatHarness.calls.filter((item) => item.method === 'image').length === 3)
+    const gemini = (await calls(page, 'image')).at(-1).input
+    assert.equal(gemini.model, 'gemini-3.1-flash-image')
+    assert.deepEqual(gemini.sourceAssetIds, ['a'.repeat(43)])
+    await page.evaluate((id) => window.chatHarness.completeImage(id), gemini.requestId)
+    // 换成不能改图的模型：参考图留着，说清楚为什么发不了。
+    await page.locator('[data-role="assistant"]').getByTestId('chat-asset-reuse').first().click()
+    await page.locator('.chat-draft-image').first().waitFor()
+    await pickModel(page, 'jimeng_high_aes_general_v21_L')
     assert.equal(await page.getByTestId('chat-images-unsupported').textContent(), '当前模型不支持图片编辑，请更换支持图片编辑的模型，或先移除图片')
     assert.equal(await attach.getAttribute('title'), '当前模型不支持图片编辑，请更换支持图片编辑的模型后再添加图片')
     await page.getByTestId('chat-composer-input').fill('还是那张图')

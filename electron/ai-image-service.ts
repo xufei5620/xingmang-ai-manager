@@ -1,7 +1,9 @@
 import {
   AI_CHAT_ENDPOINTS,
+  buildGeminiImageEditRequest,
   buildImageGenerationRequest,
   resolveAiModelCapability,
+  type GeminiImageGenerationRequestBody,
   type ImageQuality,
   type ImageResolution,
 } from './ai-chat-protocol'
@@ -360,6 +362,11 @@ export function createAiImageService(options: {
   onRemoteDownloadFailed?(entry: AiImageDownloadFailureLog): void
   /** 测试用：记着的链接到没到期按它算。 */
   now?: () => number
+  /**
+   * 走对话接口发的参考图（Gemini）发出去之前先缩一缩，交回要发的字节（生产里是 ai-chat-attachments.ts 的
+   * prepareImageReference）。不给就原样发。改图接口那条路不经过它。
+   */
+  prepareReference?(bytes: Buffer): Buffer
 }) {
   const baseUrl = new URL(options.baseUrl)
   if (baseUrl.protocol !== 'https:' || baseUrl.username || baseUrl.password) {
@@ -598,6 +605,7 @@ export function createAiImageService(options: {
       throw new Error('当前模型不支持图片编辑，请换用支持编辑的图像模型')
     }
     const fields = buildImageGenerationRequest(input)
+    if ('messages' in fields) return editThroughChat(senderId, input, fields, progress)
     if (!('prompt' in fields) || !('n' in fields)) {
       throw new Error('当前模型不支持 Images API 图片编辑')
     }
@@ -647,6 +655,50 @@ export function createAiImageService(options: {
           Authorization: `Bearer ${credential.apiKey}`,
         },
         body: form,
+        redirect: 'error',
+        signal,
+      })
+    }, progress)
+  }
+
+  // Gemini: the relay's edits endpoint does not take it, so the references
+  // ride along in the same chat request its pictures are drawn with. They are
+  // read here, for the account the credential names, exactly like the
+  // multipart path; the renderer only ever named them by id.
+  async function editThroughChat(
+    senderId: number,
+    input: AiImageEditInput,
+    fields: GeminiImageGenerationRequestBody,
+    progress?: AiOperationProgressObserver,
+  ): Promise<GeneratedAiAsset[]> {
+    const sourceAssetIds = requiredSourceAssetIds(input.sourceAssetIds)
+    if (input.mask) throw new Error('当前模型尚未接通蒙版局部修改，请选择支持的 GPT Image 模型；不会改为整图生成')
+    return runImageOperation(senderId, input, async (credential, signal, markDispatched) => {
+      const references: string[] = []
+      let sourceBytes = 0
+      for (const assetId of sourceAssetIds) {
+        const source = input.projectId
+          ? await options.assets.readOwned(credential.userId, assetId, input.projectId)
+          : await options.assets.readOwned(credential.userId, assetId)
+        sourceBytes += source.bytes.byteLength
+        if (sourceBytes > MAXIMUM_EDIT_SOURCE_BYTES) throw new Error('图片编辑参考图总大小超过 64 MB 安全上限')
+        if (signal.aborted) throw signal.reason
+        const bytes = options.prepareReference ? options.prepareReference(source.bytes) : source.bytes
+        // The type the bytes actually are, not the one on record: shrinking
+        // may have turned a PNG into a JPEG.
+        references.push(`data:${inspectAiImage(bytes).mimeType};base64,${bytes.toString('base64')}`)
+      }
+      const body = buildGeminiImageEditRequest(fields, references)
+      if (signal.aborted) throw signal.reason
+      markDispatched()
+      return fetchImpl(new URL(AI_CHAT_ENDPOINTS.chatCompletions, baseUrl), {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${credential.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
         redirect: 'error',
         signal,
       })

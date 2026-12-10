@@ -31,6 +31,7 @@ function setup(
     backend?: 'new-api' | 'sub2api'
     onRemoteDownloadFailed?: (entry: AiImageDownloadFailureLog) => void
     now?: () => number
+    prepareReference?: (bytes: Buffer) => Buffer
   } = {},
 ) {
   const credentials = {
@@ -710,11 +711,84 @@ describe('AI image service', () => {
       requestId: 'edit-unsupported', group: '生图分组', model: 'jimeng_high_aes_general_v21_L', prompt: '改成夜景',
       sourceAssetIds: ['a'.repeat(43)],
     })).rejects.toThrow('不支持图片编辑')
-    await expect(service.edit(4, {
-      requestId: 'edit-gemini-unsupported', group: '生图分组', model: 'gemini-3.1-flash-image', prompt: '改成夜景',
-      sourceAssetIds: ['a'.repeat(43)],
-    })).rejects.toThrow('不支持图片编辑')
     expect(assets.readOwned).not.toHaveBeenCalled()
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  // yoyo 12-10：创作页选 gemini-3-pro-image，参考图按钮是灰的。中转的改图接口不收 Gemini，参考图跟着它出图的对话请求发。
+  it('sends Gemini edits to Chat Completions with the references read for the account as image parts', async () => {
+    const fetchImpl = vi.fn(async () => response({
+      choices: [{ message: { content: '![image](data:image/png;base64,aGVsbG8=)' } }],
+    })) as unknown as typeof fetch
+    const prepared = Buffer.concat([pngHeader(2048, 1536), Buffer.from('shrunk')])
+    const prepareReference = vi.fn((bytes: Buffer) => bytes.length > 100 ? prepared : bytes)
+    const { service, assets } = setup(fetchImpl, { prepareReference })
+    const ids = ['a'.repeat(43), 'b'.repeat(43)]
+    const small = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x20, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9])
+    // A 4K picture from the library, recorded as PNG: it goes out as what the shrink handed back.
+    const large = Buffer.concat([pngHeader(4096, 3072), Buffer.alloc(200)])
+    vi.mocked(assets.readOwned).mockImplementation(async (_userId, assetId) => ({
+      asset: { assetId, localUrl: `xingmang-asset://image/${assetId}`, mimeType: assetId === ids[0] ? 'image/jpeg' : 'image/png', fileName: `${assetId}.img` },
+      bytes: assetId === ids[0] ? small : large,
+    }))
+
+    await service.edit(4, {
+      requestId: 'edit-gemini', group: '图片模型', model: 'nano-banana-pro', prompt: '换成夜景',
+      sourceAssetIds: ids, expectedUserId: 7, projectId: 'project-1', size: '1280x720', imageResolution: '2K',
+    })
+
+    const [url, init] = vi.mocked(fetchImpl).mock.calls[0]
+    expect(String(url)).toBe('https://xm.solov.cc/v1/chat/completions')
+    expect(init?.headers).toMatchObject({ Authorization: 'Bearer sk-secret-never-return', 'Content-Type': 'application/json' })
+    expect(JSON.parse(String(init?.body))).toEqual({
+      model: 'nano-banana-pro',
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: '换成夜景' },
+          { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${small.toString('base64')}` } },
+          { type: 'image_url', image_url: { url: `data:image/png;base64,${prepared.toString('base64')}` } },
+        ],
+      }],
+      stream: false,
+      extra_body: { google: { image_config: { aspect_ratio: '16:9', image_size: '2K' } } },
+    })
+    expect(assets.readOwned).toHaveBeenNthCalledWith(1, 7, ids[0], 'project-1')
+    expect(assets.readOwned).toHaveBeenNthCalledWith(2, 7, ids[1], 'project-1')
+    expect(prepareReference).toHaveBeenCalledTimes(2)
+    expect(assets.storeBase64).toHaveBeenCalledWith(7, 'data:image/png;base64,aGVsbG8=', { projectId: 'project-1', prompt: '换成夜景' })
+  })
+
+  it('refuses a Gemini edit with a mask, or a reference that is not a picture, before anything is paid', async () => {
+    const fetchImpl = vi.fn(async () => response({ choices: [{ message: { content: '![image](data:image/png;base64,aGVsbG8=)' } }] })) as unknown as typeof fetch
+    const { service, assets, credentials } = setup(fetchImpl)
+    const png = vi.fn(async () => new Uint8Array(8))
+    await expect(service.edit(4, {
+      requestId: 'edit-gemini-mask', group: '图片模型', model: 'gemini-3.1-flash-image', prompt: '换成红色',
+      sourceAssetIds: ['a'.repeat(43)], expectedUserId: 7, mask: { width: 64, height: 48, png },
+    })).rejects.toThrow('蒙版局部修改')
+    expect(credentials.resolveCredential).not.toHaveBeenCalled()
+    // The default reader hands back bytes that are not an image at all.
+    await expect(service.edit(4, {
+      requestId: 'edit-gemini-not-image', group: '图片模型', model: 'gemini-3.1-flash-image', prompt: '改一下',
+      sourceAssetIds: ['a'.repeat(43)], expectedUserId: 7,
+    })).rejects.toThrow('图片内容无效')
+    expect(assets.readOwned).toHaveBeenCalledOnce()
+    expect(png).not.toHaveBeenCalled()
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('stops a Gemini edit before dispatch when shrinking a reference fails', async () => {
+    const fetchImpl = vi.fn(async () => response({ choices: [{ message: { content: '![image](data:image/png;base64,aGVsbG8=)' } }] })) as unknown as typeof fetch
+    const { service, assets } = setup(fetchImpl, { prepareReference: () => { throw new Error('该图片无法打开，请更换图片后重试') } })
+    vi.mocked(assets.readOwned).mockResolvedValue({
+      asset: { assetId: 'a'.repeat(43), localUrl: `xingmang-asset://image/${'a'.repeat(43)}`, mimeType: 'image/png', fileName: 'source.png' },
+      bytes: pngHeader(64, 48),
+    })
+    await expect(service.edit(4, {
+      requestId: 'edit-gemini-shrink', group: '图片模型', model: 'gemini-3.1-flash-image', prompt: '改一下',
+      sourceAssetIds: ['a'.repeat(43)], expectedUserId: 7,
+    })).rejects.toThrow('该图片无法打开')
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 

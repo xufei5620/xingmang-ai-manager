@@ -58,7 +58,7 @@ export const canReadImages = supportsChatImageInput
 export const validateChatRequest = buildChatCompletionsRequest
 export const validateImageRequest = buildImageGenerationRequest
 export const noImageEditModelMessage = '当前模型不支持图片编辑，请更换支持图片编辑的模型，或先移除图片'
-// 能照着参考图改的出图模型（走 Images API 的 edits），主进程生图服务按同一张型号表再核一次。
+// 能照着参考图改的出图模型（GPT、Grok 走 Images API 的 edits，Gemini 走它出图用的对话接口），主进程生图服务按同一张型号表再核一次。
 export function canEditImages(model: string): boolean {
   try {
     const capability = resolveAiModelCapability(model)
