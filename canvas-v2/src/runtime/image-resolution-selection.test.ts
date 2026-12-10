@@ -30,12 +30,12 @@ describe('image resolution selection', () => {
     expect(inspectImageResolutionSelection({ model: '' })).toMatchObject({ value: '1K', supported: false })
   })
 
-  it('preserves an unsupported ratio after switching to a fixed-size model', () => {
-    const selection = inspectImageResolutionSelection({ model: 'gpt-image-1', size: '1280x720', imageResolution: '1K' })
+  it('preserves a size the new model cannot take after switching models', () => {
+    const selection = inspectImageResolutionSelection({ model: 'gpt-image-2', size: '1000x1000', imageResolution: '1K' })
     expect(selection).toMatchObject({ value: '1K', supported: false })
     expect(selection.effectiveSize).toBeUndefined()
-    expect(selection.message).toContain('GPT Image 1 仅支持')
-    expect(inspectImageResolutionSelection({ model: 'gpt-image-1', size: '1024x1024' })).toMatchObject({ value: '1K', supported: true, effectiveSize: '1024x1024' })
+    expect(selection.message).toContain('GPT Image 2 宽高须为 16 的倍数')
+    expect(inspectImageResolutionSelection({ model: 'gpt-image-2', size: '1024x1024' })).toMatchObject({ value: '1K', supported: true, effectiveSize: '1024x1024' })
   })
 
   it.each(['grok-imagine-image', 'jimeng_high_aes_general_v21_L'])('does not promise pixels for provider-sized model %s', (model) => {

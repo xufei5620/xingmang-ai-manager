@@ -111,7 +111,8 @@ export function Popover({ anchor, title, children, onClose, testId, label }: Bas
   useEffect(() => { if (open && float.position.visibility === 'visible' && float.panel.current) (focusable(float.panel.current)[0] ?? float.panel.current).focus(); }, [open, float.position.visibility]);
   return <span className="xm-popover" ref={float.anchor} data-testid={testId}><Trigger anchor={anchor} open={open} id={id} kind="dialog" label={label ?? t('popover')} toggle={() => { if (open) close(); else setOpen(true); }} />{float.mounted && <div id={id} tabIndex={-1} ref={float.panel} className="xm-popover-panel" data-side={float.side} data-align={float.align} data-exiting={float.exiting ? 'true' : undefined} aria-hidden={float.exiting ? 'true' : undefined} style={float.position} role={float.exiting ? undefined : 'dialog'} aria-label={typeof title === 'string' ? title : label ?? t('popover')} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); } }}>{float.exiting ? frozen.current : body}</div>}</span>;
 }
-export type ChoiceOption = { value: string; label: string; hint?: string; disabled?: boolean };
+// icon：名字前面的小图标（模型菜单里各家的标）。title：鼠标停上去看到的字，缺省用 hint。
+export type ChoiceOption = { value: string; label: string; hint?: string; icon?: ReactNode; title?: string; disabled?: boolean };
 export type ChoiceSection = { label: string; value: string; options: ChoiceOption[]; onChange: (value: string) => void; keepOpen?: boolean; empty?: ReactNode; testId?: string };
 export type ChoiceAction = { label: string; icon?: Icon; loading?: boolean; disabled?: boolean; keepOpen?: boolean; testId?: string; onSelect: () => void };
 // Radio choices under headings, with plain actions at the bottom. A keepOpen section leaves the menu open
@@ -134,8 +135,9 @@ export function ChoiceMenu({ anchor, label, sections, actions = [], onOpen, alig
       <div className="xm-menu-heading" aria-hidden="true">{section.label}</div>
       {section.options.length ? section.options.map((option, place) => {
         const checked = option.value === section.value; const hintId = id + '-' + index + '-' + place;
-        return <button key={option.value} type="button" role="menuitemradio" aria-checked={checked} aria-describedby={option.hint ? hintId : undefined} disabled={option.disabled} title={option.hint} onClick={() => pick(section, option.value)}>
+        return <button key={option.value} type="button" role="menuitemradio" aria-checked={checked} aria-describedby={option.hint ? hintId : undefined} disabled={option.disabled} title={option.title ?? option.hint} onClick={() => pick(section, option.value)}>
           {checked ? <Check size={15} aria-hidden="true" /> : <span className="xm-menu-check" aria-hidden="true" />}
+          {option.icon && <span className="xm-menu-icon" aria-hidden="true">{option.icon}</span>}
           <span className="xm-menu-choice"><span>{option.label}</span>{option.hint && <small id={hintId} aria-hidden="true">{option.hint}</small>}</span>
         </button>;
       }) : section.empty && <p className="xm-menu-empty">{section.empty}</p>}
@@ -144,6 +146,8 @@ export function ChoiceMenu({ anchor, label, sections, actions = [], onOpen, alig
     {actions.map((action, index) => <button key={index} type="button" role="menuitem" disabled={action.disabled || action.loading} aria-busy={action.loading || undefined} data-testid={action.testId} onClick={() => run(action)}>{action.loading ? <RefreshCw className="xm-spin" size={16} aria-hidden="true" /> : action.icon && <action.icon size={16} aria-hidden="true" />}{action.label}</button>)}
   </div>}</span>;
 }
+// 按字母跳到哪一项按名字比：图标里的 <title>（OpenAI、Gemini）也算在 textContent 里，不能让它排在名字前面。
+function menuItemText(item: HTMLElement) { return ((item.querySelector('.xm-menu-choice > span') ?? item).textContent ?? '').trim().toLocaleLowerCase(); }
 function menuKeys(event: KeyboardEvent<HTMLDivElement>, close: () => void, search: { text: string; at: number }) {
   if (event.nativeEvent.isComposing) return;
   const options = focusable(event.currentTarget); const current = options.indexOf(document.activeElement as HTMLElement);
@@ -153,6 +157,6 @@ function menuKeys(event: KeyboardEvent<HTMLDivElement>, close: () => void, searc
     event.preventDefault(); event.stopPropagation(); const index = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 : (current + (event.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length; options[index]?.focus();
   } else if (event.key.length === 1 && event.key !== ' ' && !event.ctrlKey && !event.metaKey && !event.altKey) {
     event.preventDefault(); const now = Date.now(); search.text = now - search.at > 600 ? event.key : search.text + event.key; search.at = now;
-    const candidate = options.find(item => item.textContent?.trim().toLocaleLowerCase().startsWith(search.text.toLocaleLowerCase())); candidate?.focus();
+    const candidate = options.find(item => menuItemText(item).startsWith(search.text.toLocaleLowerCase())); candidate?.focus();
   }
 }

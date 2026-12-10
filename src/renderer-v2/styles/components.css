@@ -395,6 +395,7 @@
 .xm-choice-menu { min-width: 220px; max-width: min(360px, calc(100vw - 16px)); max-height: min(460px, calc(100vh - 16px)); }
 .xm-menu-pop button > svg, .xm-menu-check { flex: none; }
 .xm-menu-check { width: 15px; }
+.xm-menu-icon { display: inline-flex; flex: none; }
 .xm-menu-choice { display: grid; gap: 1px; min-width: 0; }
 .xm-menu-choice > span, .xm-menu-choice > small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .xm-menu-choice > small { color: var(--text-3); font-size: var(--font-micro); }

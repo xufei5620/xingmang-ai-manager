@@ -139,14 +139,16 @@ Windows 上提示找不到 `node` 时，读取 `<本技能目录>\scripts\node-p
 | `gpt-image-2.6-sunburst`、`gpt-image-2.5-sunburst` | 同上 | 慢一些，偏精修 |
 | `nano-banana-2`（即 `gemini-3.1-flash-image`） | $0.2 | Nano Banana 2 |
 | `nano-banana-pro` | $0.3，4K $0.4 | Nano Banana Pro |
+| `nano-banana-3` | 以用量记录为准 | Nano Banana 3（谷歌最新），支持 1K、2K、4K 和改图 |
+| `nano-banana-2.1` | 以用量记录为准 | Nano Banana 2.1，支持 1K、2K、4K 和改图 |
 | `grok-imagine-image` | $0.2 | Grok，只出固定尺寸（1280x720），`--size`、`--aspect` 不起作用 |
 | `grok-imagine-image-2.0`、`grok-imagine-image-quality` | $0.5 | Grok 新款 / 高画质 |
 
-- 价格单位是美元（$），与管理工具里余额和用量记录的单位一致。用户问一张图的价格时按上表回答，并说明实际扣费以管理工具的用量记录为准。
+- 价格单位是美元（$），与管理工具里余额和用量记录的单位一致。用户问一张图的价格时按上表回答，并说明实际扣费以管理工具的用量记录为准；表里写「以用量记录为准」的，照这句回答，不要自己估价。
 - 4K 比 1K、2K 贵，用户没要求高分辨率时别用 4K。
 - Nano Banana 和 Grok 只能用图片模型分组的 Key。账号没有这个分组时脚本会直接报错，照报错提醒用户登录或开通，不要硬试。
+- 写谷歌的正式名字也行：`gemini-nano-banana-3`、`gemini-nano-banana-2.1`、`gemini-3-pro-image` 会自动换成上表的 `nano-banana-3`、`nano-banana-2.1`、`nano-banana-pro`，结果里写的是换过以后的名字。
 - Nano Banana、Grok 回的是 JPEG，输出文件会是 `.jpg`，以结果给出的文件路径为准。
-- `gpt-image-1`、`gpt-image-1.5` 已经下线，不要用。
 - 点名了认不出的型号，脚本会列出能用的，照着换一个，不要乱猜型号名。
 
 一次只出 1 张。不要传 `response_format`。

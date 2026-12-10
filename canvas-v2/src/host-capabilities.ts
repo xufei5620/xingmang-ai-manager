@@ -52,7 +52,7 @@ export interface CanvasHostCapabilities {
   promptPresetNameMaxLength: number
   imageResolutions: {
     byModel: Readonly<Record<string, readonly CanvasCapabilityImageResolution[]>>
-    /** Any other gpt-image-* model the account lists, except gpt-image-1.5. */
+    /** Any other gpt-image-* model the account lists. */
     otherGptImage: readonly CanvasCapabilityImageResolution[]
     /** Every other model. Left out, it is 1K: the host sends no resolution at all. */
     otherModels?: readonly CanvasCapabilityImageResolution[]
@@ -160,7 +160,6 @@ export const v2EquivalentCapabilities: CanvasCapabilityProfile = freezeProfile({
     byModel: new Map([
       ['gpt-image-2', imageResolutionValues],
       ['gemini-3.1-flash-image', imageResolutionValues],
-      ['gpt-image-1', ['1K']],
       ['jimeng_high_aes_general_v21_L', ['1K']],
       ['grok-imagine-image', ['1K']],
       ['grok-imagine-image-2.0', ['1K']],
@@ -338,6 +337,6 @@ export function canvasImageModelResolutions(model: string, profile: CanvasCapabi
     ?? [...profile.imageResolutions.byModel].find(([id]) => id.toLowerCase() === name.toLowerCase())?.[1]
   if (listed) return listed
   const lower = name.toLowerCase()
-  if (lower.startsWith('gpt-image-') && !lower.startsWith('gpt-image-1.5')) return profile.imageResolutions.otherGptImage
+  if (lower.startsWith('gpt-image-')) return profile.imageResolutions.otherGptImage
   return profile.imageResolutions.otherModels
 }

@@ -115,11 +115,11 @@ describe('renderer-v2 component contract', () => {
     }
   });
   it('draws the mark of the vendor the chat model menu files each model under', () => {
-    // 即梦 has no mark in vendor-icons yet, and 其他 is by definition unknown.
-    const marks: Record<string, string[]> = { OpenAI: ['OpenAI'], Claude: ['Claude'], Gemini: ['Gemini'], Grok: ['Grok'], DeepSeek: ['DeepSeek'], 通义千问: ['Qwen'], '智谱 GLM': ['ChatGLM', 'Zhipu'], Kimi: ['MoonshotAI'], MiniMax: ['Minimax'] };
-    expect(Object.keys(marks).sort()).toEqual(chatModelVendors.filter(vendor => vendor !== '即梦' && vendor !== '其他').sort());
+    // 其他 is by definition unknown.
+    const marks: Record<string, string[]> = { OpenAI: ['OpenAI'], Claude: ['Claude'], Gemini: ['Gemini'], Grok: ['Grok'], DeepSeek: ['DeepSeek'], 通义千问: ['Qwen'], '智谱 GLM': ['ChatGLM', 'Zhipu'], Kimi: ['MoonshotAI'], MiniMax: ['Minimax'], 即梦: ['Jimeng'] };
+    expect(Object.keys(marks).sort()).toEqual(chatModelVendors.filter(vendor => vendor !== '其他').sort());
     const models = ['gpt-5.6-sol', 'chatgpt-4o-latest', 'codex-mini', 'o3-mini', 'o5-mini', 'dall-e-3', 'sora-2', 'claude-sonnet-4-5', 'gemini-3-pro', 'imagen-4.0', 'nano-banana-pro', 'veo-3', 'grok-4', 'deepseek-v4-flash',
-      'qwen3-max', 'qwq-32b', 'qvq-max', 'chatglm-6b', 'glm-5', 'zhipu-x', 'cogview-4', 'kimi-k2', 'moonshot-v1-8k', 'minimax-m2', 'abab6.5s', 'hailuo-02'];
+      'qwen3-max', 'qwq-32b', 'qvq-max', 'chatglm-6b', 'glm-5', 'zhipu-x', 'cogview-4', 'kimi-k2', 'moonshot-v1-8k', 'minimax-m2', 'abab6.5s', 'hailuo-02', 'jimeng_high_aes_general_v21_L', 'gemini-nano-banana-3'];
     for (const model of models) {
       const html = renderToStaticMarkup(<BrandIcon model={model} />);
       expect(html, model).not.toContain('circle-help');
@@ -130,7 +130,7 @@ describe('renderer-v2 component contract', () => {
     const marks: Array<[{ tool?: string; model?: string }, string]> = [
       [{ tool: 'claude' }, 'Claude'], [{ tool: 'codex' }, 'OpenAI'], [{ tool: 'grok' }, 'Grok'],
       [{ model: 'gemini-3-pro' }, 'Gemini'], [{ model: 'deepseek-v4-flash' }, 'DeepSeek'], [{ model: 'qwen3-max' }, 'Qwen'], [{ model: 'glm-5' }, 'ChatGLM'],
-      [{ model: 'kimi-k2' }, 'MoonshotAI'], [{ model: 'minimax-m2' }, 'Minimax'], [{ model: 'zhipu-x' }, 'Zhipu'],
+      [{ model: 'kimi-k2' }, 'MoonshotAI'], [{ model: 'minimax-m2' }, 'Minimax'], [{ model: 'zhipu-x' }, 'Zhipu'], [{ model: 'jimeng-4.0' }, 'Jimeng'],
     ];
     for (const [props, title] of marks) {
       const html = renderToStaticMarkup(<BrandIcon {...props} size={20} />);
@@ -140,6 +140,12 @@ describe('renderer-v2 component contract', () => {
     }
     expect(renderToStaticMarkup(<BrandIcon tool="claude" />)).toContain('fill="#D97757"');
     expect(renderToStaticMarkup(<BrandIcon tool="codex" />)).toContain('fill="currentColor"');
+  });
+  it('leaves a blank of the same size rather than a question mark when a menu row has no known vendor', () => {
+    const blank = renderToStaticMarkup(<BrandIcon model="other-model" size={16} unknown="blank" />);
+    expect(blank).toBe('<span class="xm-brand xm-brand-inline" style="width:16px;height:16px"></span>');
+    expect(renderToStaticMarkup(<BrandIcon model="other-model" size={16} />)).toContain('circle-help');
+    expect(renderToStaticMarkup(<BrandIcon model="gpt-5.6-sol" size={16} unknown="blank" />)).toContain('<title>OpenAI</title>');
   });
   it('gives every copy of a gradient mark its own gradient ids', () => {
     const html = renderToStaticMarkup(<div><GeminiIcon size={16} /><GeminiIcon size={16} /></div>);

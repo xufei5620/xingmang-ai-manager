@@ -3,6 +3,7 @@ import {
   AI_CHAT_LIMITS,
   AiChatProtocolError,
   buildChatCompletionsRequest,
+  buildGeminiImageEditRequest,
   buildImageGenerationRequest,
   buildVideoGenerationRequest,
   getKnownImageModelPresets,
@@ -21,7 +22,6 @@ describe('AI model capabilities', () => {
   it('uses explicit presets for verified image models', () => {
     for (const model of [
       'gemini-3.1-flash-image',
-      'gpt-image-1',
       'gpt-image-2',
       'gpt-image-2-2026-04-21',
       'jimeng_high_aes_general_v21_L',
@@ -101,28 +101,26 @@ describe('AI model capabilities', () => {
     expect(selectAiChatModelsForGroup('MiniMax', ['minimax-m2', 'minimax-h3-pro'])).toEqual(['minimax-m2'])
   })
 
-  it('marks gpt-image-1.5 and its snapshots unavailable and hidden', () => {
-    expect(resolveAiModelCapability('gpt-image-1.5')).toMatchObject({
-      kind: 'image',
-      available: false,
-      hidden: true,
-      source: 'preset',
-    })
-    expect(resolveAiModelCapability('gpt-image-1.5-2026-01-01')).toMatchObject({
-      kind: 'image',
-      available: false,
-      hidden: true,
-      source: 'fallback',
-    })
-    expect(getKnownImageModelPresets().map(({ model }) => model)).not.toContain('gpt-image-1.5')
-    expect(getKnownImageModelPresets({ includeHidden: true }).map(({ model }) => model)).toContain('gpt-image-1.5')
+  it('has no presets for the retired GPT Image 1 and 1.5 and reads them like any other gpt-image model', () => {
+    // Both were taken off the service on 2026-12-10. An account that still lists one gets the ordinary
+    // GPT Image rules instead of a special case, and the service answers for whether it still works.
+    for (const model of ['gpt-image-1', 'gpt-image-1.5', 'gpt-image-1.5-2026-01-01']) {
+      expect(resolveAiModelCapability(model), model).toMatchObject({
+        kind: 'image',
+        provider: 'gpt-image',
+        available: true,
+        hidden: false,
+        source: 'fallback',
+      })
+    }
+    const presets = getKnownImageModelPresets({ includeHidden: true }).map(({ model }) => model)
+    expect(presets).not.toContain('gpt-image-1')
+    expect(presets).not.toContain('gpt-image-1.5')
   })
 
   it('drops chat and hidden models from the image group and puts GPT Image 2 first', () => {
     expect(selectAiChatModelsForGroup('图片模型', [
       'gemini-3.1-flash-image',
-      'gpt-image-1',
-      'gpt-image-1.5',
       'gpt-image-2-2026-04-21',
       'jimeng_high_aes_general_v21_L',
       'gpt-image-2',
@@ -131,8 +129,6 @@ describe('AI model capabilities', () => {
       'gpt-image-2',
       'gemini-3.1-flash-image',
       'jimeng_high_aes_general_v21_L',
-      // Retired upstream: no longer ordered, but an account that still lists it keeps it at the end.
-      'gpt-image-1',
     ])
     expect(selectAiChatModelsForGroup('生图分组', [
       'gemini-3.1-flash-image',
@@ -141,8 +137,8 @@ describe('AI model capabilities', () => {
   })
 
   it('lists GPT Image 2.6 and 2.5 flare first and the sunburst models after GPT Image 2 in the image group', () => {
-    const models = ['gpt-image-2.5-sunburst', 'gpt-image-1', 'gpt-image-2', 'gpt-4o', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-flare', 'gpt-image-2.6-flare']
-    const curated = ['gpt-image-2.6-flare', 'gpt-image-2.5-flare', 'gpt-image-2', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst', 'gpt-image-1']
+    const models = ['gpt-image-2.5-sunburst', 'gpt-image-2', 'gpt-4o', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-flare', 'gpt-image-2.6-flare']
+    const curated = ['gpt-image-2.6-flare', 'gpt-image-2.5-flare', 'gpt-image-2', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst']
 
     expect(selectAiChatModelsForGroup('图片模型', models)).toEqual(curated)
     expect(selectAiChatModelsForGroup('画图', models, ['画图'])).toEqual(curated)
@@ -155,7 +151,7 @@ describe('AI model capabilities', () => {
       'sora-2',
       'gpt-image-2',
       'grok-imagine-video-2',
-      'gpt-image-1.5-2026-01-01',
+      'gpt-image-2-2026-04-21',
       'jimeng_future_v1',
       'grok-imagine-image-3',
       'gpt-image-2.5-flare',
@@ -174,7 +170,7 @@ describe('AI model capabilities', () => {
 
     expect(selectAiChatModelsForGroup('图片模型', models)).toEqual(['gpt-image-3', 'gpt-image-3-mini'])
     expect(selectAiChatModelsForGroup('画图', models, ['画图'])).toEqual(['gpt-image-3', 'gpt-image-3-mini'])
-    expect(selectAiChatModelsForGroup('图片模型', ['gpt-5.6-sol', 'gpt-image-1.5'])).toEqual([])
+    expect(selectAiChatModelsForGroup('图片模型', ['gpt-5.6-sol', 'gpt-image-2-2026-04-21'])).toEqual([])
   })
 
   it('keeps GPT Image 2.5 visible as image models in the default GPT group', () => {
@@ -190,8 +186,8 @@ describe('AI model capabilities', () => {
   })
 
   it('curates the image group under its current xm name only, now that the old name is gone', () => {
-    const models = ['gpt-4o', 'gpt-image-1', 'gpt-image-2', 'jimeng_high_aes_general_v21_L']
-    const curated = ['gpt-image-2', 'jimeng_high_aes_general_v21_L', 'gpt-image-1']
+    const models = ['gpt-4o', 'jimeng_high_aes_general_v21_L', 'gpt-image-2']
+    const curated = ['gpt-image-2', 'jimeng_high_aes_general_v21_L']
 
     expect(selectAiChatModelsForGroup('图片模型', models)).toEqual(curated)
     expect(selectAiChatModelsForGroup('图片模型-中转/订阅', models)).toEqual(models)
@@ -233,13 +229,13 @@ describe('AI model capabilities', () => {
     ])
   })
 
-  it('hides unavailable image entries without changing ordinary model order', () => {
+  it('hides hidden image entries without changing ordinary model order', () => {
     expect(selectAiChatModelsForGroup('openai', [
       'gpt-4o',
-      'gpt-image-1.5',
       'gpt-image-2-2026-04-21',
-      'gpt-image-1',
-    ])).toEqual(['gpt-4o', 'gpt-image-1'])
+      'gpt-image-2',
+      'gpt-5.6-sol',
+    ])).toEqual(['gpt-4o', 'gpt-image-2', 'gpt-5.6-sol'])
   })
 
   it('uses restricted prefixes as image fallbacks without matching embedded names', () => {
@@ -260,18 +256,19 @@ describe('AI model capabilities', () => {
 
   // 站上加的新 Gemini 出图型号以前被当成文字模型：图片分组里不列，硬拿来出图报「当前模型不支持图片生成」。
   it('recognizes newer Gemini image models by the image skill rule and routes them like Gemini 3.1 Flash Image', () => {
-    for (const model of ['nano-banana-2', 'nano-banana-pro', 'gemini-3-pro-image-preview', 'gemini-3.2-flash-image', 'Gemini-3.1-Flash-Image-Preview']) {
+    // gemini-nano-banana-3 / 2.1 是谷歌 2026-12 的正式型号名，名字里没有 -image（yoyo 12-10：带不带 gemini- 前缀都认）。
+    for (const model of ['nano-banana-2', 'nano-banana-pro', 'gemini-3-pro-image-preview', 'gemini-3.2-flash-image', 'Gemini-3.1-Flash-Image-Preview', 'nano-banana-3', 'nano-banana-2.1', 'gemini-nano-banana-3', 'gemini-nano-banana-2.1']) {
       expect(resolveAiModelCapability(model), model).toMatchObject({
         kind: 'image', model, provider: 'gemini-image', available: true, hidden: false, source: 'fallback',
-        resolutions: ['1K', '2K', '4K'], defaultResolution: '1K', supportsEdits: false, qualities: [],
+        resolutions: ['1K', '2K', '4K'], defaultResolution: '1K', supportsEdits: true, qualities: [],
       })
     }
     for (const model of ['nano-banana', 'gemini-2.5-flash-image', 'gemini-2.0-flash-exp-image-generation']) {
       expect(resolveAiModelCapability(model), model).toMatchObject({
-        kind: 'image', provider: 'gemini-image', source: 'fallback', resolutions: ['1K'], supportsEdits: false,
+        kind: 'image', provider: 'gemini-image', source: 'fallback', resolutions: ['1K'], supportsEdits: true,
       })
     }
-    for (const model of ['gemini-3-pro', 'gemini-2.0-flash-exp', 'gemini-embedding-001', 'proxy-nano-banana-2', 'gemini-image']) {
+    for (const model of ['gemini-3-pro', 'gemini-2.0-flash-exp', 'gemini-embedding-001', 'proxy-nano-banana-2', 'gemini-image', 'gemini-nano-banana-', 'gemini-nano-bananas']) {
       expect(resolveAiModelCapability(model), model).toMatchObject({ kind: 'chat', available: true, hidden: false })
     }
   })
@@ -281,6 +278,7 @@ describe('AI model capabilities', () => {
       'nano-banana', 'nano-banana-2', 'nano-banana-pro', 'nano-banana-', 'nano-bananas',
       'gemini-3-pro-image-preview', 'gemini-2.5-flash-image', 'gemini-3.2-flash-image', 'gemini-image', 'gemini-3-pro',
       'gemini-2.0-flash-exp', 'proxy-nano-banana-2', 'gemini--image',
+      'gemini-nano-banana-3', 'gemini-nano-banana-2.1', 'gemini-nano-banana', 'gemini-nano-banana-', 'proxy-gemini-nano-banana-3',
     ]
     for (const model of names) {
       expect(resolveAiModelCapability(model).kind === 'image', model).toBe(IMAGE_SKILL_GEMINI_PATTERN.test(model))
@@ -408,17 +406,7 @@ describe('image generation protocol', () => {
     })).toThrowError(expect.objectContaining({ code: 'invalid-image-quality' }))
   })
 
-  it('enforces model-specific GPT image sizes', () => {
-    expect(() => buildImageGenerationRequest({
-      model: 'gpt-image-1',
-      prompt: 'cat',
-      size: '1536x1152',
-    })).toThrowError(expect.objectContaining({ code: 'invalid-image-size' }))
-    expect(buildImageGenerationRequest({
-      model: 'gpt-image-1',
-      prompt: 'cat',
-      size: 'auto',
-    })).toMatchObject({ size: 'auto' })
+  it('enforces GPT Image 2 size rules', () => {
     expect(() => buildImageGenerationRequest({
       model: 'gpt-image-2',
       prompt: 'cat',
@@ -439,7 +427,7 @@ describe('image generation protocol', () => {
       model: 'gpt-image-2', prompt: 'wide', size: '1280x720', imageResolution: '4K',
     })).toMatchObject({ size: '3840x2160' })
     expect(() => buildImageGenerationRequest({
-      model: 'gpt-image-1', prompt: 'cat', imageResolution: '2K',
+      model: 'grok-imagine-image', prompt: 'cat', imageResolution: '2K',
     })).toThrowError(expect.objectContaining({ code: 'invalid-image-resolution' }))
   })
 
@@ -479,9 +467,7 @@ describe('image generation protocol', () => {
     })).toMatchObject({ extra_fields: { width: 1024, height: 1024 } })
   })
 
-  it('rejects unavailable, chat, and invalid Jimeng requests while keeping image prompts unbounded here', () => {
-    expect(() => buildImageGenerationRequest({ model: 'gpt-image-1.5', prompt: 'cat' }))
-      .toThrowError(expect.objectContaining({ code: 'model-unavailable' }))
+  it('rejects chat and invalid Jimeng requests while keeping image prompts unbounded here', () => {
     expect(() => buildImageGenerationRequest({ model: 'gpt-4o', prompt: 'cat' }))
       .toThrowError(expect.objectContaining({ code: 'model-not-image' }))
     expect(buildImageGenerationRequest({
@@ -519,7 +505,7 @@ describe('image generation protocol', () => {
       extra_body: { google: { image_config: { aspect_ratio: '16:9', image_size: '4K' } } },
     })
     expect(resolveAiModelCapability('gemini-3.1-flash-image')).toMatchObject({
-      kind: 'image', provider: 'gemini-image', supportsEdits: false, resolutions: ['1K', '2K', '4K'],
+      kind: 'image', provider: 'gemini-image', supportsEdits: true, resolutions: ['1K', '2K', '4K'],
     })
     expect(() => buildImageGenerationRequest({
       model: 'gemini-3.1-flash-image', prompt: '图', size: '1111x777',
@@ -545,6 +531,48 @@ describe('image generation protocol', () => {
       .toThrowError(expect.objectContaining({ code: 'invalid-image-resolution' }))
     expect(() => buildImageGenerationRequest({ model: 'nano-banana-2', prompt: '图', size: '1111x777' }))
       .toThrowError(expect.objectContaining({ code: 'invalid-image-size' }))
+  })
+
+  // yoyo 12-10：创作页选 gemini-3-pro-image 时参考图按钮是灰的。中转的改图接口不收 Gemini，参考图跟着出图那条对话请求发。
+  it('adds Gemini references after the prompt as data URI image parts and keeps the image config', () => {
+    const png = 'data:image/png;base64,iVBORw0KGgo='
+    const jpeg = 'data:image/jpeg;base64,/9j/4AAQ'
+    const generation = buildImageGenerationRequest({ model: 'gemini-3-pro-image', prompt: '换成夜景', size: '1280x720', imageResolution: '2K' })
+    if (!('messages' in generation)) throw new Error('expected a Gemini chat request')
+    expect(buildGeminiImageEditRequest(generation, [png, jpeg])).toEqual({
+      model: 'gemini-3-pro-image',
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: '换成夜景' },
+          { type: 'image_url', image_url: { url: png } },
+          { type: 'image_url', image_url: { url: jpeg } },
+        ],
+      }],
+      stream: false,
+      extra_body: { google: { image_config: { aspect_ratio: '16:9', image_size: '2K' } } },
+    })
+    // The generation body it was built from is left as it was.
+    expect(generation.messages).toEqual([{ role: 'user', content: '换成夜景' }])
+  })
+
+  it('refuses Gemini references that are missing, too many, or not inline PNG, JPEG or WebP', () => {
+    const generation = buildImageGenerationRequest({ model: 'nano-banana-pro', prompt: '改一下', size: '1024x1024' })
+    if (!('messages' in generation)) throw new Error('expected a Gemini chat request')
+    const png = 'data:image/png;base64,iVBORw0KGgo='
+    expect(() => buildGeminiImageEditRequest(generation, [])).toThrowError(expect.objectContaining({ code: 'input-limit-exceeded' }))
+    expect(() => buildGeminiImageEditRequest(generation, Array(AI_CHAT_LIMITS.imagesPerMessage + 1).fill(png)))
+      .toThrowError(expect.objectContaining({ code: 'input-limit-exceeded' }))
+    for (const url of [
+      'https://example.com/a.png',
+      'data:image/gif;base64,R0lGODlh',
+      'data:image/svg+xml;base64,PHN2Zz4=',
+      'data:image/png,not-base64',
+      'data:image/png;base64,abc def',
+      'asset-id-not-resolved',
+    ]) {
+      expect(() => buildGeminiImageEditRequest(generation, [url]), url).toThrowError(expect.objectContaining({ code: 'invalid-message' }))
+    }
   })
 
   it('sends only model, prompt and n for image models the service sizes itself', () => {

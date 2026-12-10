@@ -71,6 +71,31 @@ describe('v2 chat request transitions', () => {
     expect(pickChatGroup([], { current: 'GPT', mode: 'text', groups })).toBe('')
   })
 
+  it('moves a picture or video conversation onto the image group whenever that group offers the model', () => {
+    // yoyo 2026-12-10: the image group bills pictures; a conversation still on another group that also has the model moves over.
+    const groups = [{ name: 'GPT', ratio: 1 }, { name: 'Gemini', ratio: 1 }, { name: '图片模型', ratio: 1 }]
+    expect(pickChatGroup(['Gemini', '图片模型'], { current: 'Gemini', mode: 'image', groups })).toBe('图片模型')
+    expect(pickChatGroup(['GPT', '图片模型'], { current: 'GPT', mode: 'video', groups })).toBe('图片模型')
+    expect(pickChatGroup(['Gemini', '图片模型'], { current: '图片模型', mode: 'image', groups })).toBe('图片模型')
+    // No image group carries it: the conversation keeps its own group.
+    expect(pickChatGroup(['GPT', 'Gemini'], { current: 'Gemini', mode: 'image', groups })).toBe('Gemini')
+    // Chat is untouched: the conversation's group still comes first.
+    expect(pickChatGroup(['GPT', '图片模型'], { current: 'GPT', mode: 'text', groups })).toBe('GPT')
+  })
+
+  it('swaps a remembered Gemini-only picture model for the same model the image group lists under another name', () => {
+    const groups = [{ name: 'Gemini', ratio: 1 }, { name: '图片模型', ratio: 1 }]
+    const catalog = [{ model: 'gemini-3-pro-image', groups: ['Gemini'] }, { model: 'nano-banana-pro', groups: ['图片模型'] }, { model: 'gemini-3.1-flash-image', groups: ['Gemini', '图片模型'] }]
+    const image = (model: string, group: string) => ({ ...defaultChatSettings(), mode: 'image' as const, model, group })
+    const context = { pending: new Set<string>(), groups }
+    expect(settleChatModel(image('gemini-3-pro-image', 'Gemini'), catalog, context)).toEqual({ model: 'nano-banana-pro', group: '图片模型' })
+    expect(settleChatModel(image('gemini-3.1-flash-image', 'Gemini'), catalog, context)).toEqual({ model: 'gemini-3.1-flash-image', group: '图片模型' })
+    // The image group has not answered yet: nothing to swap to, so the conversation stays until it does.
+    expect(settleChatModel(image('gemini-3-pro-image', 'Gemini'), [catalog[0]], { pending: new Set(['图片模型']), groups })).toEqual({ model: 'gemini-3-pro-image', group: 'Gemini' })
+    // A chat conversation never swaps models.
+    expect(settleChatModel({ ...image('gemini-3-pro-image', 'Gemini'), mode: 'text' }, catalog, context)).toEqual({ model: 'gemini-3-pro-image', group: 'Gemini' })
+  })
+
   it('prefers the image group the main process marks once the image group is renamed', () => {
     const groups = [{ name: 'default', ratio: 1 }, { name: 'GPT', ratio: 1 }, { name: '画图', ratio: 2, image: true }]
     expect(pickChatGroup(['default', 'GPT', '画图'], { current: '', mode: 'image', groups })).toBe('画图')
@@ -485,7 +510,7 @@ describe('v2 chat request transitions', () => {
     expect('pinned' in setConversationPinned(pinned, false)).toBe(false)
   })
   it('uses the authoritative model protocol for media capabilities and validation', () => {
-    expect(inspectModel('gpt-image-1.5')).toMatchObject({ available: false, hidden: true })
+    expect(inspectModel('gpt-image-2-2026-04-21')).toMatchObject({ available: true, hidden: true })
     expect(inspectModel('gpt-image-2')).toMatchObject({ kind: 'image', resolutions: ['1K', '2K', '4K'] })
     expect(() => validateImageRequest({ model: 'gpt-image-2', prompt: 'a scene', size: '1011x1000' })).toThrow()
   })
@@ -518,14 +543,16 @@ describe('v2 chat request transitions', () => {
 describe('v2 chat image edit model pick', () => {
   it('picks a model that edits images within the same group, default image models first', () => {
     const catalog = [
-      { model: 'gemini-3.1-flash-image', groups: ['图片模型'] },
+      { model: 'jimeng_high_aes_general_v21_L', groups: ['图片模型'] },
       { model: 'gpt-image-2', groups: ['图片模型', 'GPT'] },
       { model: 'gpt-image-2.6-flare', groups: ['GPT'] },
     ]
     expect(pickImageEditModel(catalog, '图片模型')).toBe('gpt-image-2')
     expect(pickImageEditModel(catalog, 'GPT')).toBe('gpt-image-2.6-flare')
     // Nothing that edits in that group: leave it to the existing hint, do not move the billing group.
-    expect(pickImageEditModel([{ model: 'gemini-3.1-flash-image', groups: ['图片模型'] }, { model: 'gpt-image-2', groups: ['GPT'] }], '图片模型')).toBeNull()
+    expect(pickImageEditModel([{ model: 'jimeng_high_aes_general_v21_L', groups: ['图片模型'] }, { model: 'gpt-image-2', groups: ['GPT'] }], '图片模型')).toBeNull()
+    // A Gemini image model edits too, so a group holding only that one has something to switch to.
+    expect(pickImageEditModel([{ model: 'gemini-3-pro-image', groups: ['Gemini'] }], 'Gemini')).toBe('gemini-3-pro-image')
     expect(imageEditModelSwitchedNotice('gpt-image-2')).toBe('已切换为支持图片编辑的模型：gpt-image-2')
   })
 })
@@ -694,12 +721,17 @@ describe('v2 chat attached images', () => {
     expect(retried.prompt).toBe('把背景换成海边')
     expect(planTurn(drawing, { prompt: '一只猫', requestId: 'r', assistantId: 'a', userMessageId: 'u' }).images).toEqual([])
     expect(() => planTurn(drawing, { prompt: '', images: [image('A')], requestId: 'r', assistantId: 'a', userMessageId: 'u' })).toThrow('请先输入消息内容')
-    for (const model of ['gemini-3.1-flash-image', 'jimeng_high_aes_general_v21_L']) {
+    for (const model of ['jimeng_high_aes_general_v21_L', 'doubao-seedream-4-0-250828']) {
       const other = { ...drawing, settings: { ...drawing.settings, model } }
       expect(() => planTurn(other, { prompt: 'x', images: [image('A')], requestId: 'r', assistantId: 'a', userMessageId: 'u' })).toThrow(noImageEditModelMessage)
     }
+    // Gemini 的参考图跟着它出图的对话请求发（yoyo 12-10 截图：gemini-3-pro-image 的参考图按钮是灰的）。
+    for (const model of ['gemini-3.1-flash-image', 'gemini-3-pro-image', 'nano-banana-pro', 'gemini-2.5-flash-image']) {
+      const gemini = { ...drawing, settings: { ...drawing.settings, model } }
+      expect(planTurn(gemini, { prompt: 'x', images: [image('A')], requestId: 'r', assistantId: 'a', userMessageId: 'u' }).images, model).toEqual([image('A')])
+      expect(canEditImages(model), model).toBe(true)
+    }
     expect(canEditImages('grok-imagine-image')).toBe(true)
-    expect(canEditImages('gpt-image-1.5')).toBe(false)
     expect(canEditImages('gpt-test')).toBe(false)
     expect(chatErrorMessage(new Error(noImageEditModelMessage))).toBe(noImageEditModelMessage)
   })

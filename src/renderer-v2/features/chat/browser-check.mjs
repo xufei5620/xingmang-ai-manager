@@ -58,8 +58,8 @@ async function closeMenu(page, menu) {
   if (await menu.count()) { await menu.locator('button:not(:disabled)').first().focus(); await page.keyboard.press('Escape') }
   await menu.waitFor({ state: 'detached' })
 }
-// 每节是一家厂商，选项是模型名，小字是选它以后按哪个分组计费。
-async function vendorSections(menu) { return menu.getByRole('group').evaluateAll((sections) => sections.map((section) => ({ vendor: section.getAttribute('aria-label'), models: [...section.querySelectorAll('[role=menuitemradio]')].map((item) => ({ label: item.querySelector('.xm-menu-choice > span').textContent, hint: item.querySelector('.xm-menu-choice > small')?.textContent ?? '', checked: item.getAttribute('aria-checked') === 'true' })) }))) }
+// 每节是一家厂商，一行是那家的标加模型名（icon 是标里写的厂商名，认不出的是空白），不写分组（yoyo 2026-12-10）。
+async function vendorSections(menu) { return menu.getByRole('group').evaluateAll((sections) => sections.map((section) => ({ vendor: section.getAttribute('aria-label'), models: [...section.querySelectorAll('[role=menuitemradio]')].map((item) => ({ label: item.querySelector('.xm-menu-choice > span').textContent, icon: item.querySelector('.xm-menu-icon svg title')?.textContent ?? '', checked: item.getAttribute('aria-checked') === 'true', ...(item.querySelector('.xm-menu-choice > small') ? { hint: item.querySelector('.xm-menu-choice > small').textContent } : {}) })) }))) }
 async function menuSections(page) { const menu = await modelMenu(page); const list = await vendorSections(menu); await closeMenu(page, menu); return list }
 async function pickModel(page, name) { const menu = await modelMenu(page); await menu.getByRole('menuitemradio', { name, exact: true }).click(); await menu.waitFor({ state: 'detached' }) }
 // 打开聊天时每个分组都准备一遍，等它们都读完（按钮上的 data-preparing 放下）。
@@ -237,7 +237,7 @@ test('quitting mid-reply saves what has arrived before answering the main proces
   } finally { await page.close() }
 })
 
-test('one menu lists the models of every group by vendor, each naming the group it bills to', async () => {
+test('one menu lists the models of every group by vendor, each with its vendor mark and no group name', async () => {
   const page = await open('theme=dark&preferredGroup=1')
   try {
     await page.waitForFunction(() => document.querySelector('[data-testid=chat-model]')?.dataset.group === 'GPT')
@@ -247,12 +247,13 @@ test('one menu lists the models of every group by vendor, each naming the group 
     await allPrepared(page)
     assert.deepEqual((await preparedGroups(page)).sort(), ['GPT', 'default'], 'opening chat reads the models of every group once')
     const menu = await modelMenu(page)
-    // 没有分组那一节了；两个分组都有的 other-model 只列一次，小字写选它以后按哪个分组计费（正在用的分组有它就留在那个分组）。
+    // 没有分组那一节了；两个分组都有的 other-model 只列一次，不写按哪个分组计费；认不出是哪家的不放标。
     assert.deepEqual(await vendorSections(menu), [
-      { vendor: 'OpenAI', models: [{ label: 'gpt-5.6-sol', hint: 'GPT分组', checked: true }] },
-      { vendor: '其他', models: [{ label: 'other-model', hint: 'GPT分组', checked: false }] },
+      { vendor: 'OpenAI', models: [{ label: 'gpt-5.6-sol', icon: 'OpenAI', checked: true }] },
+      { vendor: '其他', models: [{ label: 'other-model', icon: '', checked: false }] },
     ])
-    assert.equal(await menu.getByRole('menuitemradio', { name: 'gpt-5.6-sol', exact: true }).getAttribute('title'), 'GPT分组')
+    assert.equal(await menu.getByRole('menuitemradio', { name: 'gpt-5.6-sol', exact: true }).getAttribute('title'), null)
+    assert.equal(await page.getByTestId('chat-model').getAttribute('title'), 'gpt-5.6-sol', 'the button no longer names the group either')
     assert.equal(await menu.getByTestId('chat-group-prepare').textContent(), '刷新模型')
     assert.equal(await page.evaluate(() => document.activeElement?.querySelector('.xm-menu-choice > span')?.textContent), 'gpt-5.6-sol', 'the menu opens on the chosen model')
     const surface = await menu.evaluate((element) => ({ background: getComputedStyle(element).backgroundColor, color: getComputedStyle(element).color }))
@@ -410,12 +411,16 @@ test('image controls use real model capabilities and asset actions use opaque id
     await allPrepared(page)
     await page.getByTestId('chat-mode').getByRole('button', { name: '图片生成' }).click()
     assert.equal((await picked(page)).model, 'gpt-image-2')
-    // 生成图片时菜单只列出图的模型，两个分组的都在；gpt-image-1.5 不在可选之列。
+    // 生成图片时菜单只列出图的模型，两个分组的都在。
     assert.deepEqual(await menuSections(page), [
-      { vendor: 'OpenAI', models: [{ label: 'gpt-image-2', hint: 'group-a分组', checked: true }] },
-      { vendor: 'Gemini', models: [{ label: 'gemini-3.1-flash-image', hint: 'group-a分组', checked: false }] },
-      { vendor: 'Grok', models: [{ label: 'grok-imagine-image', hint: 'group-b分组', checked: false }] },
+      { vendor: 'OpenAI', models: [{ label: 'gpt-image-2', icon: 'OpenAI', checked: true }] },
+      { vendor: 'Gemini', models: [{ label: 'Nano Banana 2', icon: 'Gemini', checked: false }] },
+      { vendor: 'Grok', models: [{ label: 'grok-imagine-image', icon: 'Grok', checked: false }] },
     ])
+    // 谷歌出图写 Nano Banana 系列名，鼠标停上去看得到型号原名（跟用量明细对得上）。
+    const nanoMenu = await modelMenu(page)
+    assert.equal(await nanoMenu.getByRole('menuitemradio', { name: 'Nano Banana 2', exact: true }).getAttribute('title'), 'gemini-3.1-flash-image')
+    await closeMenu(page, nanoMenu)
     assert.equal(await page.getByTestId('chat-image-quality').textContent(), '画质：低')
     await pickChoice(page, 'chat-image-quality', '画质', '高')
     assert.equal(await page.getByTestId('chat-image-quality').textContent(), '画质：高')
@@ -932,7 +937,7 @@ test('when the group of the current model goes away the model stays named and se
     assert.equal(await page.getByTestId('chat-group-unavailable').textContent(), '当前模型已不可用，请更换模型。已保存的消息和草稿将继续保留。')
     // 后台刷新不悄悄换模型：按钮上照旧写着 gpt-test，菜单里只剩还在的分组的模型。
     assert.deepEqual(await picked(page), { group: 'group-a', model: 'gpt-test', label: 'gpt-test' })
-    assert.deepEqual(await menuSections(page), [{ vendor: '其他', models: [{ label: 'other-model', hint: 'group-b分组', checked: false }] }])
+    assert.deepEqual(await menuSections(page), [{ vendor: '其他', models: [{ label: 'other-model', icon: '', checked: false }] }])
     assert.equal(await page.getByTestId('chat-send').isDisabled(), true)
     assert.equal(await page.getByRole('button', { name: '重新生成', exact: true }).isDisabled(), true)
     await page.getByTestId('chat-composer-input').press('Enter')
@@ -1043,9 +1048,9 @@ test('a background list failure retains existing options and model while exposin
     await allPrepared(page)
     assert.deepEqual(await preparedGroups(page, prepared), ['recovered-group'])
     assert.deepEqual(await menuSections(page), [
-      { vendor: 'OpenAI', models: [{ label: 'gpt-test', hint: 'group-a分组', checked: true }] },
-      { vendor: 'Claude', models: [{ label: 'claude-test', hint: 'group-a分组', checked: false }] },
-      { vendor: '其他', models: [{ label: 'other-model', hint: 'recovered-group分组', checked: false }] },
+      { vendor: 'OpenAI', models: [{ label: 'gpt-test', icon: 'OpenAI', checked: true }] },
+      { vendor: 'Claude', models: [{ label: 'claude-test', icon: 'Claude', checked: false }] },
+      { vendor: '其他', models: [{ label: 'other-model', icon: '', checked: false }] },
     ])
     assert.deepEqual(await picked(page), { group: 'group-a', model: 'gpt-test', label: 'gpt-test' })
     assert.equal(await page.getByTestId('chat-composer-input').inputValue(), 'offline draft')
@@ -1187,7 +1192,7 @@ test('Sub2API opens with its Codex_pro group and gpt-5.6-sol model', async () =>
 })
 
 test('generating an image takes reference pictures and a generated one to keep editing, only with a model that edits', async () => {
-  const page = await open()
+  const page = await open('jimeng=1')
   try {
     await ready(page)
     await allPrepared(page)
@@ -1225,10 +1230,24 @@ test('generating an image takes reference pictures and a generated one to keep e
     const second = (await calls(page, 'image')).at(-1).input
     assert.deepEqual(second.sourceAssetIds, ['a'.repeat(43)])
     await page.evaluate((id) => window.chatHarness.completeImage(id), second.requestId)
+    // 换成 Gemini：参考图跟着它出图的对话请求发，照样能带（yoyo 12-10 截图里 gemini-3-pro-image 的按钮是灰的）。
+    await page.locator('[data-role="assistant"]').getByTestId('chat-asset-reuse').first().click()
+    await page.locator('.chat-draft-image').first().waitFor()
+    await pickModel(page, 'Nano Banana 2')
+    assert.equal(await page.getByTestId('chat-images-unsupported').count(), 0)
+    assert.equal(await attach.getAttribute('title'), '添加参考图（也可直接粘贴截图）')
+    assert.equal(await attach.isDisabled(), false)
+    await page.getByTestId('chat-composer-input').fill('换成夜景')
+    await page.getByTestId('chat-send').click()
+    await page.waitForFunction(() => window.chatHarness.calls.filter((item) => item.method === 'image').length === 3)
+    const gemini = (await calls(page, 'image')).at(-1).input
+    assert.equal(gemini.model, 'gemini-3.1-flash-image')
+    assert.deepEqual(gemini.sourceAssetIds, ['a'.repeat(43)])
+    await page.evaluate((id) => window.chatHarness.completeImage(id), gemini.requestId)
     // 换成不能改图的模型：参考图留着，说清楚为什么发不了。
     await page.locator('[data-role="assistant"]').getByTestId('chat-asset-reuse').first().click()
     await page.locator('.chat-draft-image').first().waitFor()
-    await pickModel(page, 'gemini-3.1-flash-image')
+    await pickModel(page, 'jimeng_high_aes_general_v21_L')
     assert.equal(await page.getByTestId('chat-images-unsupported').textContent(), '当前模型不支持图片编辑，请更换支持图片编辑的模型，或先移除图片')
     assert.equal(await attach.getAttribute('title'), '当前模型不支持图片编辑，请更换支持图片编辑的模型后再添加图片')
     await page.getByTestId('chat-composer-input').fill('还是那张图')
