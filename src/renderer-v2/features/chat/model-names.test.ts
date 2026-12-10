@@ -35,11 +35,17 @@ describe('chat model display names', () => {
       { model: 'gemini-nano-banana-3', groups: ['Gemini'] },
       { model: 'nano-banana-3', groups: ['图片模型'] },
     ]
-    expect(uniqueChatModelEntries(catalog, imageGroup).map((entry) => entry.model)).toEqual(['gpt-image-2', 'nano-banana-pro', 'gemini-3.1-flash-image', 'nano-banana-3'])
+    // Nano Banana rows follow Google's line, newest first, in the slots they took; other rows keep their place.
+    expect(uniqueChatModelEntries(catalog, imageGroup).map((entry) => entry.model)).toEqual(['gpt-image-2', 'nano-banana-3', 'gemini-3.1-flash-image', 'nano-banana-pro'])
     expect(preferredChatModelEntry(catalog, catalog[1], imageGroup)).toBe(catalog[4])
     expect(preferredChatModelEntry(catalog, catalog[5], imageGroup)).toBe(catalog[6])
     // Names nobody renamed have no twins.
     expect(preferredChatModelEntry(catalog, catalog[0], imageGroup)).toBe(catalog[0])
+  })
+
+  it('orders the Nano Banana rows by Google\'s line whatever order the groups list them in', () => {
+    const catalog = ['gemini-2.5-flash-image', 'other-gemini-image-x', 'nano-banana-pro', 'gemini-3.1-flash-image', 'nano-banana-2.1', 'nano-banana-3'].map((model) => ({ model, groups: ['图片模型'] }))
+    expect(uniqueChatModelEntries(catalog, imageGroup).map((entry) => entry.model)).toEqual(['nano-banana-3', 'other-gemini-image-x', 'nano-banana-2.1', 'gemini-3.1-flash-image', 'nano-banana-pro', 'gemini-2.5-flash-image'])
   })
 
   it('falls back to the official model, then the preview, when no image group carries the name', () => {

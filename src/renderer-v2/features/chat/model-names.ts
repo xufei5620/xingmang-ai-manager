@@ -37,9 +37,14 @@ export function preferredChatModelEntry(catalog: readonly ChatCatalogEntry[], en
   return same.length ? same.reduce((best, item) => score(item) < score(best) ? item : best) : entry
 }
 
+function nanoBananaOrder(model: string): number {
+  return nanoBananaNames.findIndex(([pattern]) => pattern.test(model))
+}
+
 /**
  * 菜单里一个名字只列一行。同一个型号几个分组都有，buildChatCatalog 已经并成一行了；这里管的是不同型号换成同一个名字：
- * 留 preferredChatModelEntry 挑的那个，位置照这个名字第一次出现的地方。
+ * 留 preferredChatModelEntry 挑的那个。Nano Banana 那几行照上面那张表排（新的在前，跟谷歌文档一样），占着它们原来那几格；
+ * 不然先后跟着站上分组的先后走，看着是乱的。别的照原来的先后。
  */
 export function uniqueChatModelEntries(entries: readonly ChatCatalogEntry[], inImageGroup: (group: string) => boolean): ChatCatalogEntry[] {
   const kept = new Map<string, ChatCatalogEntry>()
@@ -47,5 +52,9 @@ export function uniqueChatModelEntries(entries: readonly ChatCatalogEntry[], inI
     const name = chatModelDisplayName(entry.model)
     if (!kept.has(name)) kept.set(name, preferredChatModelEntry(entries, entry, inImageGroup))
   }
-  return [...kept.values()]
+  const list = [...kept.values()]
+  const slots = list.flatMap((entry, index) => nanoBananaOrder(entry.model) >= 0 ? [index] : [])
+  const ordered = slots.map((index) => list[index]).sort((a, b) => nanoBananaOrder(a.model) - nanoBananaOrder(b.model))
+  slots.forEach((slot, index) => { list[slot] = ordered[index] })
+  return list
 }
