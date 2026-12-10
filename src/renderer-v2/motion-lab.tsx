@@ -1,22 +1,26 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   Bell,
   Check,
   CreditCard,
   Download,
   FolderOpen,
+  Home,
   Info,
   Layers,
   Moon,
+  Puzzle,
   RotateCcw,
   Send,
   Settings,
+  SlidersHorizontal,
   Sparkles,
   Sun,
   Trash2,
   Zap,
 } from 'lucide-react'
 import {
+  AnimatedMoney,
   Button,
   Card,
   ChoiceMenu,
@@ -25,6 +29,7 @@ import {
   Input,
   Logo,
   Menu,
+  MotionRoot,
   Pill,
   Popover,
   Progress,
@@ -36,6 +41,8 @@ import {
   ToastProvider,
   ToolCard,
   Tooltip,
+  m,
+  resolveMotionSpring,
   useReducedMotion,
   useToast,
 } from './ui'
@@ -77,6 +84,13 @@ const rechargeTiers = [
   { credited: 6000, paid: 5000, bonus: '送 20%' },
 ]
 
+const sidebarDemoItems = [
+  { id: 'home', label: '首页', desc: '管理编程工具、自动配密钥与快捷启动', icon: Home },
+  { id: 'create', label: '创作', desc: '对话、画布与视频剪辑合一工作区', icon: Sparkles },
+  { id: 'extensions', label: '插件', desc: '精选能力、技能与外部工具一站管理', icon: Puzzle },
+  { id: 'settings', label: '设置', desc: '外观手感、网络线路、自动更新与备份', icon: SlidersHorizontal },
+]
+
 function applyAtomicTheme(next: 'light' | 'dark') {
   const root = document.documentElement
   root.dataset.themeSwitching = 'true'
@@ -87,41 +101,6 @@ function applyAtomicTheme(next: 'light' | 'dark') {
       delete root.dataset.themeSwitching
     })
   })
-}
-
-function useAnimatedNumber(target: number, durationMs = 640): number {
-  const [display, setDisplay] = useState(target)
-  const currentRef = useRef(target)
-  useEffect(() => {
-    const start = currentRef.current
-    if (Math.abs(target - start) < 0.005) {
-      currentRef.current = target
-      setDisplay(target)
-      return
-    }
-    const root = document.documentElement
-    const reduced = root.dataset.reducedMotion === 'true' || root.dataset.systemReducedMotion === 'true' || root.dataset.reduceMotion === '1'
-    if (reduced) {
-      currentRef.current = target
-      setDisplay(target)
-      return
-    }
-    const scale = Number.parseFloat(getComputedStyle(root).getPropertyValue('--motion-scale')) || 1
-    const total = durationMs * scale
-    const startedAt = performance.now()
-    let frame = 0
-    function tick(now: number) {
-      const progress = Math.min(1, (now - startedAt) / total)
-      const eased = 1 - Math.pow(1 - progress, 3)
-      const next = start + (target - start) * eased
-      currentRef.current = next
-      setDisplay(next)
-      if (progress < 1) frame = window.requestAnimationFrame(tick)
-    }
-    frame = window.requestAnimationFrame(tick)
-    return () => window.cancelAnimationFrame(frame)
-  }, [target, durationMs])
-  return display
 }
 
 function LabWorkspace() {
@@ -136,10 +115,11 @@ function LabWorkspace() {
   const [lowEnd, setLowEnd] = useState(false)
   const [reducedMotion, setReducedMotion] = useState(false)
 
-  // 第 1 站：滑块页签与分段器
+  // 第 1 站：滑块页签、分段器与主导航物理胶囊
   const [pillTab, setPillTab] = useState('recharge')
   const [lineTab, setLineTab] = useState('all')
   const [rangeSeg, setRangeSeg] = useState('7d')
+  const [sidebarActive, setSidebarActive] = useState('home')
 
   // 第 2 站：按钮、开关与表单
   const [savePhase, setSavePhase] = useState<'idle' | 'saving' | 'done'>('idle')
@@ -159,11 +139,10 @@ function LabWorkspace() {
   const [modelGroup, setModelGroup] = useState('default')
   const [modelName, setModelName] = useState('claude-sonnet-4-5')
 
-  // 第 5 站：充值与余额递增
+  // 第 5 站：充值与余额单字符滚轮
   const [selectedTierIndex, setSelectedTierIndex] = useState(2)
   const [balance, setBalance] = useState(4.65)
   const [paidFlash, setPaidFlash] = useState(false)
-  const animatedBalance = useAnimatedNumber(balance)
 
   // 第 6 站：AI 创作思考态
   const [chatMode, setChatMode] = useState('chat')
@@ -220,6 +199,7 @@ function LabWorkspace() {
 
   const currentTier = rechargeTiers[selectedTierIndex]
   const activeTabCopy = accountTabDescriptions[pillTab] ?? accountTabDescriptions.overview
+  const activeSidebarItem = sidebarDemoItems.find((item) => item.id === sidebarActive) ?? sidebarDemoItems[0]
 
   return (
     <div className="lab-shell">
@@ -324,17 +304,17 @@ function LabWorkspace() {
           </nav>
         </section>
 
-        {/* 第 1 站：流体滑块 */}
+        {/* 第 1 站：流体滑块与主导航物理胶囊 */}
         <section id="station-1" className="lab-station">
           <div className="lab-station-head">
             <div className="lab-station-title">
               <span className="lab-station-index">1</span>
-              <h2>流体滑动胶囊页签与分段器</h2>
+              <h2>物理弹簧滑块：侧栏主导航 + 胶囊页签 + 分段器</h2>
             </div>
-            <p className="lab-station-tip">试着跨格点击「账号概览 → 邀请返利」，观察胶囊底板跨不同宽度时的丝滑跟手滑行</p>
+            <p className="lab-station-tip">点选下方侧栏导航与跨格页签，开启右上角「0.25x 慢放」可清晰观察真实阻尼弹簧滑行轨迹</p>
           </div>
           <div className="lab-two-col-wide">
-            <Card title="个人中心 · 内凹胶囊页签" meta="macOS 风格浮起滑块">
+            <Card title="个人中心 · 内凹胶囊页签" meta="Motion 物理弹簧跟手滑块">
               <div className="lab-card-stack">
                 <Tabs
                   label="个人中心页签示例"
@@ -349,40 +329,76 @@ function LabWorkspace() {
                 </div>
               </div>
             </Card>
-            <Card title="经典下划线页签 & 分段筛选" meta="金线与胶囊统一弹簧节奏">
-              <div className="lab-card-stack">
-                <div>
-                  <div className="lab-label">下划线页签（底部金线平滑跟随）</div>
-                  <Tabs
-                    label="任务视图切换"
-                    items={[
-                      { value: 'all', label: '全部记录' },
-                      { value: 'running', label: '进行中' },
-                      { value: 'completed', label: '已完成与历史归档' },
-                    ]}
-                    value={lineTab}
-                    onChange={setLineTab}
-                  />
+            <Card title="主导航侧栏 · 共享元素物理胶囊" meta="LazyMotion 异步投影引擎驱动">
+              <div className="lab-sidebar-demo">
+                <div className="lab-sidebar-nav" role="navigation" aria-label="样板间主导航演示" data-testid="lab-sidebar-nav">
+                  {sidebarDemoItems.map((item) => {
+                    const Icon = item.icon
+                    const active = item.id === sidebarActive
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`lab-sidebar-item${active ? ' is-active' : ''}`}
+                        aria-current={active ? 'page' : undefined}
+                        data-testid={`lab-sidebar-${item.id}`}
+                        onClick={() => setSidebarActive(item.id)}
+                      >
+                        <Icon size={16} strokeWidth={1.9} aria-hidden="true" />
+                        <span>{item.label}</span>
+                        {active && (
+                          <m.span
+                            className="lab-sidebar-pill"
+                            layoutId="lab-sidebar-active"
+                            transition={resolveMotionSpring('sidebar')}
+                            style={{ borderRadius: 8 }}
+                            aria-hidden="true"
+                          />
+                        )}
+                      </button>
+                    )
+                  })}
                 </div>
-                <div>
-                  <div className="lab-label">时间分段器（点击感受滑块惯性）</div>
-                  <div style={{ marginTop: 8 }}>
-                    <Segment
-                      label="统计周期"
-                      value={rangeSeg}
-                      onChange={setRangeSeg}
-                      options={[
-                        { value: '24h', label: '24 小时' },
-                        { value: '7d', label: '最近 7 天' },
-                        { value: '30d', label: '最近 30 天' },
-                        { value: 'all', label: '全部累计' },
-                      ]}
-                    />
-                  </div>
+                <div key={sidebarActive} className="lab-demo-pane">
+                  <strong>{activeSidebarItem.label}</strong>
+                  <p>{activeSidebarItem.desc}</p>
                 </div>
               </div>
             </Card>
           </div>
+          <Card title="经典下划线页签 & 分段筛选" meta="金线与胶囊统一阻尼弹簧节奏">
+            <div className="lab-two-col">
+              <div>
+                <div className="lab-label">下划线页签（底部金线弹簧跟随）</div>
+                <Tabs
+                  label="任务视图切换"
+                  items={[
+                    { value: 'all', label: '全部记录' },
+                    { value: 'running', label: '进行中' },
+                    { value: 'completed', label: '已完成与历史归档' },
+                  ]}
+                  value={lineTab}
+                  onChange={setLineTab}
+                />
+              </div>
+              <div>
+                <div className="lab-label">时间分段器（点击感受真实弹簧惯性）</div>
+                <div style={{ marginTop: 8 }}>
+                  <Segment
+                    label="统计周期"
+                    value={rangeSeg}
+                    onChange={setRangeSeg}
+                    options={[
+                      { value: '24h', label: '24 小时' },
+                      { value: '7d', label: '最近 7 天' },
+                      { value: '30d', label: '最近 30 天' },
+                      { value: 'all', label: '全部累计' },
+                    ]}
+                  />
+                </div>
+              </div>
+            </div>
+          </Card>
         </section>
 
         {/* 第 2 站：按钮、开关与输入框 */}
@@ -609,6 +625,17 @@ function LabWorkspace() {
                 <Button
                   size="sm"
                   variant="ghost"
+                  onClick={() => {
+                    toast.show('配置已备份到本机安全目录', 'ok')
+                    toast.show('线路测速完成，已优先切换最快入口', 'neutral')
+                    toast.show('检测到 1 项待确认更新，请留意设置', 'warn')
+                  }}
+                >
+                  连发 3 条（弹性堆叠与重排）
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
                   onClick={() => toast.show('专属邀请码 XM-8892 已准备好', 'ok', { label: '立即复制', onSelect: (dismiss) => { dismiss() } })}
                 >
                   带按钮提示
@@ -635,12 +662,15 @@ function LabWorkspace() {
           <div className="lab-station-head">
             <div className="lab-station-title">
               <span className="lab-station-index">5</span>
-              <h2>真实收款场景：7 档键帽卡 + 余额平滑递增</h2>
+              <h2>真实收款场景：7 档键帽卡 + 金融级单字符数字滚轮</h2>
             </div>
-            <p className="lab-station-tip">点选不同金额档位，再点右侧「模拟支付到账」，体验 Apple Pay 级的数字滚动与打勾反馈</p>
+            <p className="lab-station-tip">点选不同金额档位，观察右侧到账/实付/充后余额独立逐位滚动；再点「模拟支付到账」体验主余额滚轮</p>
           </div>
           <div className="lab-recharge-grid">
-            <Card title="充值到账号余额" meta={`当前余额 $${animatedBalance.toFixed(2)}`}>
+            <Card
+              title="充值到账号余额"
+              meta={<span>当前余额 <AnimatedMoney value={balance} prefix="$" decimals={2} /></span>}
+            >
               <div className="lab-card-stack">
                 <div className="lab-tiers">
                   {rechargeTiers.map((tier, index) => {
@@ -651,6 +681,7 @@ function LabWorkspace() {
                         key={tier.credited}
                         className={`lab-tier${selected ? ' is-selected' : ''}`}
                         aria-pressed={selected}
+                        data-testid={`lab-tier-${tier.credited}`}
                         onClick={() => setSelectedTierIndex(index)}
                       >
                         {tier.bonus && <span className="lab-tier-badge">{tier.bonus}</span>}
@@ -673,28 +704,31 @@ function LabWorkspace() {
               </div>
               <div className="lab-balance-hero">
                 <span className={`lab-balance-num${paidFlash ? ' is-flash' : ''}`}>
-                  ${animatedBalance.toFixed(2)}
+                  <AnimatedMoney value={balance} prefix="$" decimals={2} data-testid="lab-balance-money" />
                 </span>
                 <Pill tone={balance < 20 ? 'warn' : 'ok'}>{balance < 20 ? '余额偏低' : '额度充裕'}</Pill>
               </div>
               <div className="lab-receipt">
                 <div className="lab-receipt-row">
                   <span>本次选择到账</span>
-                  <b>${currentTier.credited}</b>
+                  <b><AnimatedMoney value={currentTier.credited} prefix="$" decimals={0} data-testid="lab-tier-credited" /></b>
                 </div>
                 <div className="lab-receipt-row">
                   <span>实付金额</span>
-                  <b>¥{currentTier.paid.toFixed(2)}</b>
+                  <b><AnimatedMoney value={currentTier.paid} prefix="¥" decimals={2} data-testid="lab-tier-paid" /></b>
                 </div>
                 {currentTier.bonus && (
                   <div className="lab-receipt-row">
                     <span>活动加赠</span>
-                    <b className="is-gold">+${currentTier.credited - currentTier.paid}（{currentTier.bonus}）</b>
+                    <b className="is-gold">
+                      <AnimatedMoney value={currentTier.credited - currentTier.paid} prefix="+$" decimals={0} />
+                      {`（${currentTier.bonus}）`}
+                    </b>
                   </div>
                 )}
                 <div className="lab-receipt-row">
                   <span>充值后余额</span>
-                  <b>${(balance + currentTier.credited).toFixed(2)}</b>
+                  <b><AnimatedMoney value={balance + currentTier.credited} prefix="$" decimals={2} data-testid="lab-after-balance" /></b>
                 </div>
               </div>
               {paidFlash && (
@@ -705,7 +739,7 @@ function LabWorkspace() {
                   <span>已到账 +${currentTier.credited}，额度已实时生效</span>
                 </div>
               )}
-              <Button variant="primary" icon={CreditCard} onClick={simulateTopup}>
+              <Button variant="primary" icon={CreditCard} onClick={simulateTopup} testId="lab-simulate-topup">
                 模拟支付成功到账（+${currentTier.credited}）
               </Button>
             </aside>
@@ -823,8 +857,10 @@ function LabWorkspace() {
 
 export function MotionLab() {
   return (
-    <ToastProvider testId="lab-toasts">
-      <LabWorkspace />
-    </ToastProvider>
+    <MotionRoot>
+      <ToastProvider testId="lab-toasts">
+        <LabWorkspace />
+      </ToastProvider>
+    </MotionRoot>
   )
 }
