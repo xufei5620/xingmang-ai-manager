@@ -28,46 +28,55 @@
 .create-card > small { display: inline-flex; align-items: center; gap: 3px; color: var(--text-3); font-size: 11px; }
 
 /* 视频工作台：还是「想法」「分镜」「合成视频」三张卡，在右边这一栏里自己滚。 */
-.create-studio { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 24px 24px; scrollbar-width: thin; }
+.create-studio { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 24px 24px; scrollbar-width: thin; }
 .create-studio > .v2-page { max-width: 1000px; margin: 0 auto; }
 
-/* 画布项目：一张说明卡。 */
-.create-canvas { flex: 1; min-height: 0; overflow-y: auto; display: grid; align-content: start; gap: 16px; padding: 28px max(28px, calc((100% - 720px) / 2)); scrollbar-width: thin; }
-.create-canvas-card { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 20px; align-items: center; padding: 20px; border-radius: 14px; corner-shape: squircle; background: var(--panel-solid); box-shadow: inset 0 0 0 1px var(--line); }
-.create-canvas-icon { position: relative; display: grid; place-items: center; width: 72px; height: 72px; overflow: hidden; border-radius: 16px; corner-shape: squircle; background: var(--soft); box-shadow: inset 0 0 0 1px var(--soft-line); color: var(--accent); }
+/* 画布项目：更有层次的封面卡片 + 作品网格 + 轻柔的操作说明条。 */
+.create-canvas { flex: 1; min-height: 0; overflow-y: auto; display: grid; align-content: start; gap: 18px; padding: 24px max(24px, calc((100% - 760px) / 2)) 28px; scrollbar-width: thin; }
+.create-canvas-card { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 22px; align-items: center; padding: 22px 24px; border-radius: 16px; corner-shape: squircle; background: var(--panel-solid); box-shadow: var(--surface-card-shadow), inset 0 0 0 1px var(--line); }
+.create-canvas-icon { position: relative; display: grid; place-items: center; width: 88px; height: 88px; overflow: hidden; border-radius: 18px; corner-shape: squircle; background: radial-gradient(circle at 28% 22%, var(--soft), transparent 72%), var(--panel-2); box-shadow: inset 0 0 0 1px var(--soft-line); color: var(--gold); }
 /* 有封面（融合第 5 步）：换成封面的缩略图，大一号。 */
-.create-canvas-icon[data-cover='true'] { width: 96px; height: 96px; background: var(--panel-hover); box-shadow: inset 0 0 0 1px var(--line); }
+.create-canvas-icon[data-cover='true'] { width: 108px; height: 108px; background: var(--panel-hover); box-shadow: var(--surface-card-shadow), inset 0 0 0 1px var(--line); }
 .create-canvas-icon > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .create-canvas-copy { display: grid; gap: 6px; min-width: 0; }
-.create-canvas-copy > strong { overflow: hidden; font-size: 17px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.create-canvas-copy > strong { overflow: hidden; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; text-overflow: ellipsis; white-space: nowrap; }
 .create-canvas-copy > span { color: var(--text-2); font-size: 13px; }
 .create-canvas-copy > small { color: var(--text-3); font-size: 12px; line-height: 1.6; }
-.create-canvas-actions { display: flex; gap: 8px; margin: 8px 0 4px; }
+.create-canvas-actions { display: flex; align-items: center; gap: 8px; margin: 8px 0 2px; }
+.create-canvas-manage-note { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 10px; corner-shape: squircle; background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-3); }
+.create-canvas-manage-note > svg { flex: none; opacity: 0.85; }
 .create-quiet { margin: 0; color: var(--text-3); font-size: 12px; line-height: 1.6; }
 /* 这个项目里做出来的：小标题一行，下面的格子跟作品库用同一套。 */
 .create-canvas-works { display: grid; align-content: start; gap: 12px; }
 .create-canvas-works > header { display: flex; align-items: baseline; gap: 8px; }
-.create-canvas-works > header > strong { font-size: 13.5px; font-weight: 600; }
+.create-canvas-works > header > strong { font-size: 14px; font-weight: 600; }
 .create-canvas-works > header > span { color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums; }
-.create-canvas-works .create-library-empty { padding: 24px 16px; }
+.create-canvas-works > [data-testid='create-canvas-works-empty'] { padding: 28px 20px; border: 1px dashed var(--line-2); border-radius: 12px; corner-shape: squircle; background: var(--panel-2); color: var(--text-3); text-align: center; }
+.create-canvas-works .create-library-empty { padding: 28px 16px; }
 
 /* 作品库（融合第 3 步）：筛选和搜索一排，下面一格一格的缩略图，自己滚。 */
-.create-library { flex: 1; min-height: 0; overflow-y: auto; display: grid; align-content: start; gap: 14px; padding: 16px 24px 24px; scrollbar-width: thin; }
+.create-library { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding: 16px 24px 24px; scrollbar-width: thin; }
+.create-library > .create-quiet { margin-top: auto; padding-top: 8px; }
 .create-library-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
 .create-library-tools .xm-search { flex: 1; min-width: 180px; max-width: 280px; margin-left: auto; }
-.create-library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 14px 12px; }
-.create-library-tile { display: grid; gap: 6px; min-width: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.create-library-thumb { position: relative; display: grid; place-items: center; aspect-ratio: 1; overflow: hidden; border-radius: 10px; corner-shape: squircle; background: var(--panel-hover); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-3); transition: box-shadow var(--duration-fast) var(--ease-standard); }
-.create-library-thumb > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.create-library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 14px 12px; }
+.create-library-tile { display: grid; gap: 7px; min-width: 0; padding: 6px 6px 8px; border: 0; border-radius: 12px; corner-shape: squircle; background: var(--panel-solid); box-shadow: var(--surface-card-shadow), inset 0 0 0 1px var(--line); color: inherit; font: inherit; text-align: left; cursor: pointer; transition: transform var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard); }
+.create-library-thumb { position: relative; display: grid; place-items: center; aspect-ratio: 1; overflow: hidden; border-radius: 8px; corner-shape: squircle; background: radial-gradient(circle at 30% 25%, var(--panel-2), var(--panel-hover)); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-3); transition: box-shadow var(--motion-fast) var(--ease-standard); }
+.create-library-thumb > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transition: transform var(--motion-glide) var(--ease-spring); }
 .create-library-thumb > b { position: absolute; left: 6px; bottom: 6px; display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px; border-radius: 6px; background: rgb(0 0 0 / .62); color: #fff; font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; }
 .create-library-thumb > i { position: absolute; top: 6px; right: 6px; display: grid; place-items: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 10px; background: var(--text); color: var(--bg); font-size: 11px; font-style: normal; font-weight: 600; }
-.create-library-tile:hover .create-library-thumb, .create-library-tile:focus-visible .create-library-thumb { box-shadow: inset 0 0 0 1px var(--soft-line), 0 0 0 2px var(--soft); }
-.create-library-tile:focus-visible { outline: none; }
-.create-library-tile[aria-pressed='true'] .create-library-thumb { box-shadow: 0 0 0 2px var(--gold); }
-.create-library-tile > small { overflow: hidden; color: var(--text-3); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.create-library-tile:hover { transform: translateY(var(--hover-lift)); background: var(--panel-solid); box-shadow: var(--surface-card-hover-shadow), inset 0 0 0 1px var(--soft-line); }
+.create-library-tile:hover .create-library-thumb > img { transform: scale(1.025); }
+.create-library-tile:focus-visible { outline: none; box-shadow: inset 0 0 0 1.5px var(--focus), var(--surface-card-hover-shadow); }
+.create-library-tile[aria-pressed='true'] { box-shadow: inset 0 0 0 1.5px var(--gold), var(--surface-card-hover-shadow); }
+.create-library-tile[aria-pressed='true'] .create-library-thumb { box-shadow: inset 0 0 0 1px var(--soft-line); }
+.create-library-tile > small { padding: 0 3px; overflow: hidden; color: var(--text-2); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
 .create-library-more { display: flex; justify-content: center; }
-.create-library-empty { display: grid; justify-items: center; gap: 10px; padding: 48px 16px; color: var(--text-3); font-size: 13px; text-align: center; }
+.create-library-empty { display: grid; justify-items: center; gap: 10px; padding: 48px 20px; border: 1px dashed var(--line-2); border-radius: 14px; corner-shape: squircle; background: var(--panel-2); color: var(--text-3); font-size: 13px; text-align: center; }
+.create-library-empty-icon { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px; corner-shape: squircle; background: var(--soft); box-shadow: inset 0 0 0 1px var(--soft-line); color: var(--gold); }
 .create-library-empty > p { margin: 0; }
+[data-reduce-motion='1'] .create-library-tile, [data-reduced-motion='true'] .create-library-tile, [data-system-reduced-motion='true'] .create-library-tile,
+[data-reduce-motion='1'] .create-library-thumb > img, [data-reduced-motion='true'] .create-library-thumb > img, [data-system-reduced-motion='true'] .create-library-thumb > img { transition: none; transform: none; }
 /* 点开一件：大图或能直接放的视频。 */
 /* 大图和视频最高多少：窗口矮的时候要让出弹窗的顶边（--dialog-top，弹窗自己定的）和标题、出处、按钮那几行（合起来约 240），
    不然这一块被弹窗压矮，画面上下被裁掉，视频的进度条就看不到了。估得不够时这一块不压矮（flex: none），弹窗里自己滚。 */

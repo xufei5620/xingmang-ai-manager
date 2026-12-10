@@ -119,6 +119,12 @@ describe('the library on the create page', () => {
     expect(html).not.toContain('<img src=x')
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;')
   })
+
+  it('shows a clear back-to-create button in the top bar when onBack is given', () => {
+    const html = renderToStaticMarkup(<CreateLibraryPane library={library()} conversations={[]} films={[film]} videoReady videoFilms={[]} actions={actions} onBack={nothing} />)
+    expect(html).toMatch(/data-testid="create-library-back"[^>]*>[^]*?返回创作/)
+    expect(html).toContain('aria-label="返回创作起始页"')
+  })
 })
 
 describe('one piece opened from the library', () => {

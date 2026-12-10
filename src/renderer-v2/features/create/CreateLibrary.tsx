@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { ArrowUpRight, Brush, Clapperboard, Copy, Download, Film, FolderOpen, Image as ImageIcon, Infinity as InfinityIcon, MessageSquare, Play, Plus, RefreshCw } from 'lucide-react'
+import { ArrowLeft, ArrowUpRight, Brush, Clapperboard, Copy, Download, Film, FolderOpen, Image as ImageIcon, Images, Infinity as InfinityIcon, MessageSquare, Play, Plus, RefreshCw } from 'lucide-react'
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
 import type { AiChatAsset, AiLibraryEntry } from '../../../../electron/ipc-contract'
 import { Button, Chips, Dialog, Menu, SearchInput, Skeleton } from '../../ui'
@@ -57,7 +57,7 @@ function LibraryBrowser({ library, origins, films, kinds, selected, onSelect, te
     </div>
     {library.status === 'loading' ? <Skeleton rows={4} testId={`${testId}-loading`} />
       : library.status === 'unreadable' ? <div className="create-library-empty" role="alert" data-testid={`${testId}-unreadable`}><p>作品库读取失败，请稍后重试</p><Button size="sm" icon={RefreshCw} onClick={library.refresh} testId={`${testId}-retry`}>重试</Button></div>
-      : library.items.length === 0 ? <div className="create-library-empty" data-testid={`${testId}-empty`}><p>{library.search ? `未找到与「${library.search}」相关的作品` : library.kind !== 'all' ? '该分类下暂无作品。' : '暂无作品。生成的图片和视频将显示在此处。'}</p></div>
+      : library.items.length === 0 ? <div className="create-library-empty" data-testid={`${testId}-empty`}><span className="create-library-empty-icon" aria-hidden="true"><Images size={24} /></span><p>{library.search ? `未找到与「${library.search}」相关的作品` : library.kind !== 'all' ? '该分类下暂无作品。' : '暂无作品。生成的图片和视频将显示在此处。'}</p></div>
       : <>
         <div className="create-library-grid" data-testid={`${testId}-grid`}>
           {library.items.map((entry) => <LibraryTile key={entry.assetId} entry={entry} origin={libraryEntryOrigin(entry, origins)} film={films.has(entry.assetId)} order={selected ? selected.indexOf(entry.assetId) + 1 : undefined} onSelect={select} />)}
@@ -125,15 +125,17 @@ export interface CreateLibraryPaneProps {
   canvasProjects?: readonly CanvasIntakeProject[]
   actions: CreateLibraryActions
   headerLeading?: ReactNode
+  /** 顶栏「返回创作」出口：回到创作起始页。 */
+  onBack?: () => void
 }
 
 /** 右边的作品库：对话里出的图和视频、视频里的片段和成片、画布项目里生成的图和视频，按时间新的在前。 */
-export function CreateLibraryPane({ library, conversations, films, videoReady, videoFilms, canvasProjects, actions, headerLeading }: CreateLibraryPaneProps) {
+export function CreateLibraryPane({ library, conversations, films, videoReady, videoFilms, canvasProjects, actions, headerLeading, onBack }: CreateLibraryPaneProps) {
   const origins = useMemo(() => buildLibraryOrigins(conversations, films), [conversations, films])
   const filmIds = useMemo(() => new Set(libraryFilmAssetIds(films)), [films])
   const [opened, setOpened] = useState<AiLibraryEntry | null>(null)
   return <div className="chat-conversation create-pane" data-testid="create-library-pane">
-    <header className="chat-bar">{headerLeading}<strong>作品库</strong><div className="chat-bar-actions"><Button icon={FolderOpen} variant="ghost" size="sm" onClick={actions.openFolder} testId="create-library-folder">打开文件夹</Button></div></header>
+    <header className="chat-bar">{headerLeading}{onBack && <span className="chat-bar-back"><Button icon={ArrowLeft} variant="ghost" size="sm" aria-label="返回创作起始页" title="返回创作起始页" onClick={onBack} testId="create-library-back">返回创作</Button></span>}<strong>作品库</strong><div className="chat-bar-actions"><Button icon={FolderOpen} variant="ghost" size="sm" onClick={actions.openFolder} testId="create-library-folder">打开文件夹</Button></div></header>
     <div className="create-library">
       <LibraryBrowser library={library} origins={origins} films={filmIds} kinds onSelect={setOpened} testId="create-library" />
       <p className="create-quiet">对话、视频和画布中生成的图片、片段和成片均显示在此处。对话和视频的文件位于本机的 AI 作品文件夹，画布的文件位于各项目的工作文件夹。</p>
