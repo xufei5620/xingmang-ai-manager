@@ -264,7 +264,7 @@ export function ProjectCenter({ projects, page, query, storageMode = 'local', on
                     {storageMode === 'cloud' ? <Cloud size={12} /> : project.workspaceStatus === 'missing' ? <TriangleAlert size={12} /> : <HardDrive size={12} />}
                     <span><strong>{workspace.label}</strong><small title={workspace.detail}>{workspace.detail}</small></span>
                   </span>
-                  <small className="canvas-project-time">最近打开 {new Date(project.lastOpenedAt || project.updatedAt).toLocaleString()}</small>
+                  <small className="canvas-project-time">最近打开 {new Date(project.lastOpenedAt || project.updatedAt).toLocaleString('zh-CN', { hour12: false })}</small>
                 </span>
               </button>
               <span className="canvas-project-actions" aria-label={`${project.name} 项目操作`}>
