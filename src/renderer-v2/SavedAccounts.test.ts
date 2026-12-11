@@ -1,8 +1,9 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { V2Bridge } from './types'
-import { SavedAccounts, accountSwitchDesktopClientsHint, accountSwitchedTitle, defaultSyncSelection, savedAccountExpired, savedAccountLoginTarget, savedAccountSourceLabel } from './SavedAccounts'
+import { AccountSwitcherDialog } from './App'
+import { SavedAccountRemoveDialog, SavedAccounts, accountSwitchDesktopClientsHint, accountSwitchedTitle, defaultSyncSelection, savedAccountExpired, savedAccountLoginTarget, savedAccountSourceLabel } from './SavedAccounts'
 
 describe('saved account list labels', () => {
   it('names the account source with the login page tab names instead of a hash fragment', () => {
@@ -75,6 +76,41 @@ describe('saved account expiry detection', () => {
   })
   it('does not mistake the current account expiring for a saved account', () => {
     expect(savedAccountExpired(new Error('登录已过期，请重新登录'))).toBe(false)
+  })
+})
+
+describe('account switcher and saved-account removal busy guards', () => {
+  it('locks the close and 完成 buttons on AccountSwitcherDialog while account sync is busy', () => {
+    const busyHtml = renderToStaticMarkup(createElement(AccountSwitcherDialog, {
+      open: true,
+      busy: true,
+      onClose: vi.fn(),
+      children: createElement('p', null, '正在同步密钥'),
+    }))
+    expect(busyHtml).toMatch(/data-modal-close="true"[^>]*disabled=""/)
+    expect(busyHtml).toMatch(/data-testid="account-switcher-done"[^>]*disabled=""/)
+
+    const idleHtml = renderToStaticMarkup(createElement(AccountSwitcherDialog, {
+      open: true,
+      busy: false,
+      onClose: vi.fn(),
+      children: createElement('p', null, '空闲'),
+    }))
+    expect(idleHtml).not.toMatch(/data-modal-close="true"[^>]*disabled=""/)
+    expect(idleHtml).not.toMatch(/data-testid="account-switcher-done"[^>]*disabled=""/)
+  })
+
+  it('locks the close and 取消 buttons on SavedAccountRemoveDialog while removal is running', () => {
+    const busyHtml = renderToStaticMarkup(createElement(SavedAccountRemoveDialog, {
+      open: true,
+      busy: true,
+      onClose: vi.fn(),
+      onConfirm: vi.fn(),
+    }))
+    expect(busyHtml).toContain('data-testid="saved-account-remove-dialog"')
+    expect(busyHtml).toMatch(/data-modal-close="true"[^>]*disabled=""/)
+    expect(busyHtml).toMatch(/<button[^>]*disabled=""[^>]*><span>取消<\/span><\/button>/)
+    expect(busyHtml).toContain('aria-busy="true"')
   })
 })
 

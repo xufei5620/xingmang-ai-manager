@@ -49,17 +49,22 @@ export function useToolAccountActions({ toolsApi, toolbox, toast, session, mount
     else toast.show(`已确认，${spacedName(tools.find((entry) => entry.id === tool)?.name ?? '工具')}将保持当前配置，不再提醒`, 'ok')
     await toolbox.refreshConfig().catch(() => undefined)
   }, [toast, toolbox.refreshConfig, toolbox.snapshot])
+  function isCurrent(sameAccount: () => boolean): boolean {
+    return mounted.current && sameAccount()
+  }
   /**
    * 首页「切到当前账号 / 切回官方账号」。主进程一次做完备份、写入、自检和失败
    * 回滚，成功与失败都只说一句话；失败的那句走统一的错误条（perform）。
    */
   const switchToolAccount = useCallback(async (tool: ToolId, target: AccountSourceTarget): Promise<AccountSourceSwitchResult | null> => {
     if (target === 'account' && (!session.authenticated || !session.account)) { setAuth('login'); return null }
+    const sameAccount = accountEpoch.capture()
     const provider = providerFor(tool)
     // CC Switch 还开着的话，它切供应商、退出时写回接管前的备份，都会把刚写好的配置
     // 改回去。一闪而过的提示容易看漏，改完用一个要点「知道了」的框说（方案盘查第 5 条）；
     // 退不退由用户定。
     const ccSwitchLeftover = target === 'account' && Boolean(toolbox.snapshot?.config.providers[provider].ccSwitchLeftover)
+    const baseUrl = toolbox.snapshot?.config.providers[provider].baseUrl
     // 引导要按这次的结果决定第 4 步怎么说（自检没通过时不能写「已准备好」）。
     const outcome: { result?: AccountSourceSwitchResult } = {}
     // 登记成工具行上的任务（全面检测 Q35）：切换要备份、写入、自检，失败还要回滚，
@@ -68,11 +73,11 @@ export function useToolAccountActions({ toolsApi, toolbox, toast, session, mount
     await toolbox.run(`switch:${tool}`, target === 'account' ? '正在改用当前账号' : '正在切回官方账号', async () => {
       try {
         const result = await toolsApi.switchSource(tool, target)
+        if (!isCurrent(sameAccount)) return
         outcome.result = result
         // 切过去了（改用当前账号或切回官方）：上一轮自动写密钥没写成的那一条不再挂着（总单 17）。
         settleToolKeyFailure(provider)
         // 与配置对话框保存时一样：换了来源就清掉「手动填写密钥」的本机标记。
-        const baseUrl = toolbox.snapshot?.config.providers[provider].baseUrl
         const markerWarning = baseUrl ? applyManualSourceMarker(getSourceMarkerStorage(), baseUrl, provider, false) : ''
         toast.show(result.message, result.loginRequired || (target === 'account' && !result.verified) ? 'warn' : 'ok')
         if (markerWarning) toast.show(markerWarning, 'warn')
@@ -81,26 +86,34 @@ export function useToolAccountActions({ toolsApi, toolbox, toast, session, mount
         if (provider === 'codex' && target === 'account') toast.show('Codex CLI 与 Codex 桌面端共用一份设置，已同步修改。', 'neutral')
         if (provider === 'codex' && offersCodexDesktopRestart(result.runningTools)) setSwitchRestartOffer(target)
         if (result.askCommandConfirmation) setCommandConfirmation('asking')
+      } catch (cause) {
+        if (!isCurrent(sameAccount)) return
+        throw cause
       } finally {
-        await toolbox.refresh(true).catch(() => undefined)
+        if (isCurrent(sameAccount)) await toolbox.refresh(true).catch(() => undefined)
       }
     })
     return outcome.result ?? null
-  }, [session.account, session.authenticated, toast, toolbox.refresh, toolbox.run, toolbox.snapshot, toolsApi, setAuth, setCcSwitchReminder, setSwitchRestartOffer, settleToolKeyFailure])
+  }, [accountEpoch, mounted, session.account, session.authenticated, toast, toolbox.refresh, toolbox.run, toolbox.snapshot, toolsApi, setAuth, setCcSwitchReminder, setSwitchRestartOffer, settleToolKeyFailure])
   /**
    * 首页「提醒设置要修」的「立即修复」。主进程先备份、只改钩子与状态行、再查一遍；
    * 没修好会抛中文原因，走统一的错误条（perform）。
    */
   const repairToolHooks = useCallback(async (tool: ToolId) => {
+    const sameAccount = accountEpoch.capture()
     await toolbox.run(`repair-hooks:${tool}`, '正在修提醒设置', async () => {
       try {
         await toolsApi.repairHooks(tool)
+        if (!isCurrent(sameAccount)) return
         toast.show('提醒设置已修改，原设置已备份。', 'ok')
+      } catch (cause) {
+        if (!isCurrent(sameAccount)) return
+        throw cause
       } finally {
-        await toolbox.refreshConfig().catch(() => undefined)
+        if (isCurrent(sameAccount)) await toolbox.refreshConfig().catch(() => undefined)
       }
     })
-  }, [toast, toolbox.refreshConfig, toolbox.run, toolsApi])
+  }, [accountEpoch, mounted, toast, toolbox.refreshConfig, toolbox.run, toolsApi])
   /**
    * 首页「配置文件坏了」的「立即修复」：工具自己都读不了它的配置（Codex 的 config.toml、auth.json，
    * Claude Code 的 settings.json）。主进程先备份，再按现在用的账号把读不了的那份重新生成，跟配置里「高级」的
@@ -117,14 +130,18 @@ export function useToolAccountActions({ toolsApi, toolbox, toast, session, mount
     if (!broken) return false
     const target = brokenConfigRepairTarget(broken, config)
     if (target === 'account' && (!session.authenticated || !session.account)) { setAuth('login'); return false }
+    const sameAccount = accountEpoch.capture()
     let written = false
     // 按工具家族登记：两行 Codex 共用一份配置，一行在修时另一行也是「修复中」，不会两次重置叠着跑。
     await toolbox.run(`repair-config:${provider}`, brokenConfigDetails[broken], async () => {
       try {
-        if (target === 'official') await toolsApi.official(tool, 'repair')
-        else {
+        if (target === 'official') {
+          await toolsApi.official(tool, 'repair')
+          if (!isCurrent(sameAccount)) return
+        } else {
           // 还读得出模型的照旧用它，同配置里的重置；读不出就用账号的默认模型。
           const result = await toolsApi.configureManaged(tool, config.model.trim() || undefined, 'repair')
+          if (!isCurrent(sameAccount)) return
           if (result.failed.length) throw new Error(result.failed.map((item) => item.message).join('；'))
           if (!result.configured.includes(provider)) throw new Error('工具未返回配置写入结果，请重新检测后重试。')
         }
@@ -134,12 +151,15 @@ export function useToolAccountActions({ toolsApi, toolbox, toast, session, mount
         const markerWarning = config.baseUrl ? applyManualSourceMarker(getSourceMarkerStorage(), config.baseUrl, provider, false) : ''
         toast.show(`已重置 ${spacedName(jobToolName(tool) ?? tool)}的配置，原来的配置已备份`, 'ok')
         if (markerWarning) toast.show(markerWarning, 'warn')
+      } catch (cause) {
+        if (!isCurrent(sameAccount)) return
+        throw cause
       } finally {
-        await toolbox.refresh(true).catch(() => undefined)
+        if (isCurrent(sameAccount)) await toolbox.refresh(true).catch(() => undefined)
       }
     })
     return written
-  }, [session.account, session.authenticated, toast, toolbox.refresh, toolbox.run, toolbox.snapshot, toolsApi, setAuth, settleToolKeyFailure])
+  }, [accountEpoch, mounted, session.account, session.authenticated, toast, toolbox.refresh, toolbox.run, toolbox.snapshot, toolsApi, setAuth, settleToolKeyFailure])
   // 设置窗口写进了新 Key：读回配置成功才告诉密钥页，好收起那条「还在用刚撤销的密钥」（#546），首页横幅里上一轮
   // 替它写密钥没写成的那一条也一起收起（总单 17：点「确认连接」连好了，黄条还挂到重开软件）。只留着原来那把 Key
   // 的保存不走这里，没写成的那一条照旧挂着。读回失败就不收，警告宁可多留一会儿。

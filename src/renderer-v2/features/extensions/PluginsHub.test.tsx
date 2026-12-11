@@ -2,7 +2,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { V2Bridge } from '../../types'
-import { HubPluginTabs, PluginsHub, hubDetailAddLabel, hubRowLabel } from './PluginsHub'
+import { HubDeleteConfirmDialog, HubMarketRemoveDialog, HubPluginTabs, PluginsHub, hubDetailAddLabel, hubRowLabel } from './PluginsHub'
 import { familyNames, hubChoiceNote, hubInstallLabel, HubToolChooser, HubToolPicker } from './PluginsHubDialogs'
 import type { HubEntry } from './plugins-hub-model'
 
@@ -62,6 +62,33 @@ describe('plugins hub', () => {
     expect(html).toContain('已安装')
     expect(html).toContain('本机尚未安装 Grok CLI')
     expect(html).toContain('data-testid="picker-grok-home"')
+  })
+
+  it('passes busy to the uninstall and marketplace removal confirmation dialogs so Esc and 取消 stay locked mid-operation', () => {
+    const deleteBusyHtml = renderToStaticMarkup(createElement(HubDeleteConfirmDialog, {
+      deletion: { entry: browser, install: installed('claude') },
+      codexViaDesktop: false,
+      busy: true,
+      otherBusy: false,
+      onClose: () => undefined,
+      onConfirm: () => undefined,
+    }))
+    expect(deleteBusyHtml).toContain('data-testid="hub-delete-dialog"')
+    expect(deleteBusyHtml).toMatch(/data-modal-close="true"[^>]*disabled=""/)
+    expect(deleteBusyHtml).toMatch(/<button[^>]*disabled=""[^>]*><span>取消<\/span><\/button>/)
+    expect(deleteBusyHtml).toMatch(/data-testid="hub-delete-confirm"[^>]*aria-busy="true"/)
+
+    const marketBusyHtml = renderToStaticMarkup(createElement(HubMarketRemoveDialog, {
+      marketRemoval: 'community-market',
+      busy: true,
+      otherBusy: false,
+      onClose: () => undefined,
+      onConfirm: () => undefined,
+    }))
+    expect(marketBusyHtml).toContain('data-testid="plugins-market-delete-dialog"')
+    expect(marketBusyHtml).toMatch(/data-modal-close="true"[^>]*disabled=""/)
+    expect(marketBusyHtml).toMatch(/<button[^>]*disabled=""[^>]*><span>取消<\/span><\/button>/)
+    expect(marketBusyHtml).toMatch(/data-testid="plugins-market-delete-confirm"[^>]*aria-busy="true"/)
   })
 
   it('uses the shared sliding pill tabs for recommended and custom plugins', () => {

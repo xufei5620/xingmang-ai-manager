@@ -35,11 +35,13 @@ export function SavedAccounts({
   api,
   onAccountChanged,
   onLogin,
+  onBusyChange,
   variant = 'dialog',
 }: {
   api: V2Bridge
   onAccountChanged?: (result?: AccountSwitchSyncResult) => void
   onLogin?: (target?: LoginTarget) => void
+  onBusyChange?: (busy: boolean) => void
   /**
    * card = 摆在页面卡片里的样子：没有别的账号时只留一句话和「添加另一个账号」，「同步到工具」默认
    * 收起。v4 的账号概览不再列保存的账号（只在「切换账号」框里），眼下没有页面用它。缺省 = 「切换账号」框。
@@ -59,6 +61,13 @@ export function SavedAccounts({
   }, [api])
   const resource = useResource(load)
   const operation = useOperation()
+  const busy = Boolean(operation.busy)
+  useEffect(() => {
+    onBusyChange?.(busy)
+  }, [busy, onBusyChange])
+  useEffect(() => () => {
+    onBusyChange?.(false)
+  }, [onBusyChange])
   const syncLoad = useCallback(() => readAccountSyncContext(api), [api])
   const sync = useResource(syncLoad)
   // 切换账号时，原本就在用账号密钥的工具默认一起换过去，不然切完工具还在花上一个
@@ -305,38 +314,25 @@ export function SavedAccounts({
           </div>
         </>
       )}
-      <Dialog
+      <SavedAccountRemoveDialog
         open={Boolean(remove)}
-        title="移除保存账号？"
+        busy={operation.busy === 'remove'}
+        error={operation.error}
+        detail={operation.detail}
         onClose={() => setRemove(null)}
-        footer={
-          <>
-            <Button onClick={() => setRemove(null)}>取消</Button>
-            <Button
-              variant="danger"
-              icon={Trash2}
-              loading={operation.busy === 'remove'}
-              onClick={() => {
-                if (remove)
-                  void operation.execute(
-                    'remove',
-                    async () => {
-                      await api.removeSavedAccount(remove)
-                      setRemove(null)
-                      await resource.reload()
-                    },
-                    '保存账号已移除',
-                  )
-              }}
-            >
-              移除
-            </Button>
-          </>
-        }
-      >
-        <p>只移除本机保存的登录信息。已写入工具的密钥不会改变。</p>
-        <ResultNotice error={operation.error} detail={operation.detail} />
-      </Dialog>
+        onConfirm={() => {
+          if (remove)
+            void operation.execute(
+              'remove',
+              async () => {
+                await api.removeSavedAccount(remove)
+                setRemove(null)
+                await resource.reload()
+              },
+              '保存账号已移除',
+            )
+        }}
+      />
       {/* 单子（D44）只定了这一句和两个按钮，没有标题：标题行藏起来，这一句同时当框的名字。 */}
       <Dialog
         open={Boolean(imageBusyNext)}
@@ -426,6 +422,48 @@ export function savedAccountLoginTarget(account: { origin: string; username: str
   if (!siteId) return undefined
   const identifier = account.username.trim()
   return { siteId, identifier: siteId === 'solov-api' && !isEmail(identifier) ? '' : identifier }
+}
+
+export function SavedAccountRemoveDialog({
+  open,
+  busy,
+  error,
+  detail,
+  onClose,
+  onConfirm,
+}: {
+  open: boolean
+  busy: boolean
+  error?: string
+  detail?: string
+  onClose: () => void
+  onConfirm: () => void
+}) {
+  function close() {
+    if (!busy) onClose()
+  }
+  return (
+    <Dialog
+      open={open}
+      title="移除保存账号？"
+      busy={busy}
+      testId="saved-account-remove-dialog"
+      onClose={close}
+      footer={
+        <>
+          <Button onClick={close} disabled={busy}>
+            取消
+          </Button>
+          <Button variant="danger" icon={Trash2} loading={busy} onClick={onConfirm}>
+            移除
+          </Button>
+        </>
+      }
+    >
+      <p>只移除本机保存的登录信息。已写入工具的密钥不会改变。</p>
+      <ResultNotice error={error} detail={detail} />
+    </Dialog>
+  )
 }
 
 /** 主进程 SAVED_EXPIRED 那句（electron/realm-account.ts）；只认它，不认当前账号过期。 */
