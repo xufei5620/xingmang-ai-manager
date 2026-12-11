@@ -82,6 +82,40 @@ export interface CanvasGeneratedVideoAsset {
   durationSeconds?: number
 }
 
+export interface CanvasHostReadMediaRangeInput {
+  mediaType: 'video' | 'audio'
+  assetId: string
+  start?: number
+  end?: number
+}
+
+export interface CanvasHostReadMediaRangeResult {
+  totalBytes: number
+  mimeType: string
+  bytes: Uint8Array
+}
+
+export interface CanvasHostBeginLocalExportResult {
+  sessionId: string
+  maximumBytes: number
+  maximumChunkBytes: number
+}
+
+export interface CanvasHostWriteLocalExportChunkInput {
+  sessionId: string
+  position: number
+  bytes: Uint8Array
+}
+
+export interface CanvasHostWriteLocalExportChunkResult {
+  writtenBytes: number
+  totalBytes: number
+}
+
+export interface CanvasHostAbortLocalExportResult {
+  aborted: boolean
+}
+
 export interface CanvasVideoTaskTarget {
   taskId: string
   runId: string
@@ -908,6 +942,15 @@ export interface CanvasHostBridge {
    * kernel ignores it while a project is open or opening.
    */
   onShowAccountAssets?(listener: () => void): () => void
+  /**
+   * Narrow local streaming media range reader and atomic local export session
+   * (Phase 4 Contract 2, I15: assetId/sessionId only, never filesystem paths).
+   */
+  readMediaRange?(input: CanvasHostReadMediaRangeInput): Promise<CanvasHostReadMediaRangeResult>
+  beginLocalExport?(): Promise<CanvasHostBeginLocalExportResult>
+  writeLocalExportChunk?(input: CanvasHostWriteLocalExportChunkInput): Promise<CanvasHostWriteLocalExportChunkResult>
+  finishLocalExport?(sessionId: string): Promise<CanvasGeneratedVideoAsset>
+  abortLocalExport?(sessionId: string): Promise<CanvasHostAbortLocalExportResult>
   finishClose(requestId: string, allowed: boolean): Promise<boolean>
   cancelCloseTasks(requestId: string): Promise<boolean>
 }
