@@ -15,9 +15,27 @@ import { inspectModel } from '../chat/api'
 import { isWindowInFront } from '../tools/install-notice'
 import { pendingChatGroups, type ChatGroupPreparation, type ChatSite } from '../chat/state'
 import type { VideoStudioCatalogCache } from './catalog-cache'
-import { composeInVideoStudioWorker } from './compose-client'
-import { addVideoStudioClipBytes, videoStudioMusicUnreadableMessage, videoStudioTotalBytesLimit, type VideoStudioComposeProgress, type VideoStudioComposeRequest, type VideoStudioComposeResult } from './compose-protocol'
-import { VideoStudioError, describeVideoStudioFailure, isVideoStudioAbort } from './errors'
+import {
+  composeInVideoStudioWorker,
+  composeStreamInVideoStudioWorker,
+  type VideoStudioStreamWorkerComposeOptions,
+  type VideoStudioStreamWorkerIo,
+} from './compose-client'
+import {
+  addVideoStudioClipBytes,
+  defaultVideoStudioStreamWriteChunkBytes,
+  maxVideoStudioClipBytes,
+  maxVideoStudioMusicBytes,
+  maxVideoStudioStreamChunkBytes,
+  videoStudioMusicUnreadableMessage,
+  videoStudioTotalBytesLimit,
+  type VideoStudioComposeProgress,
+  type VideoStudioComposeRequest,
+  type VideoStudioComposeResult,
+  type VideoStudioStreamComposeRequest,
+  type VideoStudioStreamComposeResult,
+} from './compose-protocol'
+import { VideoStudioError, describeVideoStudioFailure, isVideoStudioAbort, throwIfVideoStudioAborted } from './errors'
 import {
   addVideoStudioShot,
   applyVideoStudioPlan,
@@ -69,11 +87,46 @@ function announceVideo(key: string) {
   void platformApi()?.notifyActivity('task', `video:${key}`).catch(() => undefined)
 }
 
-export type VideoStudioBridge = Pick<XingmangApi, 'listAiChatGroups' | 'prepareAiChatGroup' | 'planVideoStudio' | 'generateAiVideo' | 'resumeAiVideo' | 'cancelAiVideo' | 'onAiVideoProgress' | 'readAiVideoClip' | 'storeVideoStudioExport' | 'openAiVideo' | 'saveAiVideo' | 'openDiagnosticFolder' | 'pickAiChatImages' | 'pickVideoStudioMusic' | 'readVideoStudioMusic' | 'generateAiImage' | 'cancelAiChat'>
+type VideoStudioStreamBridge = Partial<Pick<
+  XingmangApi,
+  | 'readAiVideoClipRange'
+  | 'readVideoStudioMusicRange'
+  | 'beginVideoStudioExport'
+  | 'writeVideoStudioExportChunk'
+  | 'finishVideoStudioExport'
+  | 'abortVideoStudioExport'
+>>
+
+export type VideoStudioBridge = Pick<
+  XingmangApi,
+  | 'listAiChatGroups'
+  | 'prepareAiChatGroup'
+  | 'planVideoStudio'
+  | 'generateAiVideo'
+  | 'resumeAiVideo'
+  | 'cancelAiVideo'
+  | 'onAiVideoProgress'
+  | 'readAiVideoClip'
+  | 'storeVideoStudioExport'
+  | 'openAiVideo'
+  | 'saveAiVideo'
+  | 'openDiagnosticFolder'
+  | 'pickAiChatImages'
+  | 'pickVideoStudioMusic'
+  | 'readVideoStudioMusic'
+  | 'generateAiImage'
+  | 'cancelAiChat'
+> & VideoStudioStreamBridge
 
 export interface VideoStudioOptions {
   /** 测试里换成在当前线程拼的那一份；缺省在后台线程拼。 */
   compose?: (request: VideoStudioComposeRequest, options: { signal: AbortSignal, onProgress(progress: VideoStudioComposeProgress): void }) => Promise<VideoStudioComposeResult>
+  /** 测试里换成受控的流式拼片实现；缺省走后台流式 Worker（composeStreamInVideoStudioWorker）。 */
+  composeStream?: (
+    request: VideoStudioStreamComposeRequest,
+    io: VideoStudioStreamWorkerIo,
+    options: VideoStudioStreamWorkerComposeOptions,
+  ) => Promise<VideoStudioStreamComposeResult>
   /** 同一个账号里几条视频共用的模型表（「创作」页给）；不给就每次挂上都读一遍。 */
   catalog?: VideoStudioCatalogCache
 }
@@ -108,6 +161,288 @@ export function videoStudioErrorMessage(error: unknown, fallback = genericFailur
 // 编号不是这个账号的还是老说法「不存在或无权访问」，两种都算找不到。
 function isGoneFromLibrary(message: string): boolean {
   return resolveMissingAiAssetMessage(message) !== null || /不存在|无权访问/.test(message)
+}
+
+type StreamingVideoStudioBridge = Required<Pick<
+  XingmangApi,
+  | 'readAiVideoClipRange'
+  | 'beginVideoStudioExport'
+  | 'writeVideoStudioExportChunk'
+  | 'finishVideoStudioExport'
+  | 'abortVideoStudioExport'
+>> & Partial<Pick<XingmangApi, 'readVideoStudioMusicRange'>>
+
+type StreamSourceEntry =
+  | { kind: 'clip', index: number, assetId: string, totalBytes: number }
+  | { kind: 'music', assetId: string, totalBytes: number }
+
+export interface VideoStudioComposeRunResult {
+  stored: AiVideoClip
+  audioCodec: VideoStudioComposeResult['audioCodec']
+  streaming: boolean
+}
+
+export interface VideoStudioComposeRunOptions {
+  bridge: Pick<VideoStudioBridge, 'readAiVideoClip' | 'readVideoStudioMusic' | 'storeVideoStudioExport'> & VideoStudioStreamBridge
+  project: VideoStudioProject
+  captions: readonly string[]
+  signal: AbortSignal
+  onState: (state: VideoStudioComposeState) => void
+  compose?: VideoStudioOptions['compose']
+  composeStream?: VideoStudioOptions['composeStream']
+}
+
+/** 当前桥接是否具备 Phase 3 零拷贝流式合成所需的全部受控分片读与流式导出会话通道。 */
+export function canUseVideoStudioStreamCompose(bridge: VideoStudioStreamBridge, hasMusic: boolean): bridge is StreamingVideoStudioBridge {
+  return typeof bridge.readAiVideoClipRange === 'function'
+    && typeof bridge.beginVideoStudioExport === 'function'
+    && typeof bridge.writeVideoStudioExportChunk === 'function'
+    && typeof bridge.finishVideoStudioExport === 'function'
+    && typeof bridge.abortVideoStudioExport === 'function'
+    && (!hasMusic || typeof bridge.readVideoStudioMusicRange === 'function')
+}
+
+async function readStreamRange(
+  bridge: StreamingVideoStudioBridge,
+  entry: StreamSourceEntry,
+  start: number,
+  end: number,
+): Promise<Uint8Array> {
+  try {
+    if (entry.kind === 'music') {
+      if (typeof bridge.readVideoStudioMusicRange !== 'function') throw new VideoStudioError(videoStudioMusicUnreadableMessage)
+      const result = await bridge.readVideoStudioMusicRange({ assetId: entry.assetId, start, end })
+      return result.bytes
+    }
+    const result = await bridge.readAiVideoClipRange({ assetId: entry.assetId, start, end })
+    return result.bytes
+  } catch (reason) {
+    if (entry.kind === 'music') {
+      throw new Error(isGoneFromLibrary(userFacingErrorMessage(reason)) ? videoStudioMusicUnreadableMessage : videoStudioErrorMessage(reason, videoStudioMusicUnreadableMessage))
+    }
+    const message = userFacingErrorMessage(reason)
+    throw new Error(isGoneFromLibrary(message) ? `作品库中未找到第 ${entry.index + 1} 段片段，请重新生成该段后再合成` : videoStudioErrorMessage(reason, `第 ${entry.index + 1} 段片段读取失败，请稍后重试`))
+  }
+}
+
+async function runStreamingVideoCompose(
+  bridge: StreamingVideoStudioBridge,
+  project: VideoStudioProject,
+  captions: readonly string[],
+  signal: AbortSignal,
+  onState: (state: VideoStudioComposeState) => void,
+  composeStream?: VideoStudioOptions['composeStream'],
+): Promise<VideoStudioComposeRunResult> {
+  const sourceMap = new Map<string, StreamSourceEntry>()
+  const clips: VideoStudioStreamComposeRequest['clips'] = []
+  for (const [index, shot] of project.shots.entries()) {
+    throwIfVideoStudioAborted(signal)
+    onState({ phase: 'reading', done: index, total: project.shots.length })
+    let totalBytes: number
+    try {
+      const probed = await bridge.readAiVideoClipRange({ assetId: shot.clip!.assetId })
+      totalBytes = probed.totalBytes
+    } catch (reason) {
+      const message = userFacingErrorMessage(reason)
+      throw new Error(isGoneFromLibrary(message) ? `作品库中未找到第 ${index + 1} 段片段，请重新生成该段后再合成` : videoStudioErrorMessage(reason, `第 ${index + 1} 段片段读取失败，请稍后重试`))
+    }
+    throwIfVideoStudioAborted(signal)
+    if (totalBytes <= 0) throw new VideoStudioError(`第 ${index + 1} 段片段是空的`)
+    if (totalBytes > maxVideoStudioClipBytes) throw new VideoStudioError(`第 ${index + 1} 段片段过大，单段最大 512 MB`)
+    const sourceId = `clip:${index}`
+    sourceMap.set(sourceId, { kind: 'clip', index, assetId: shot.clip!.assetId, totalBytes })
+    clips.push({
+      sourceId,
+      byteLength: totalBytes,
+      ...(captions[index] ? { caption: captions[index] } : {}),
+      ...(shot.trimStart ? { trimStart: shot.trimStart } : {}),
+      ...(shot.trimEnd ? { trimEnd: shot.trimEnd } : {}),
+    })
+  }
+  const sound = videoStudioComposeSound(project)
+  let music: VideoStudioStreamComposeRequest['music']
+  if (sound.music) {
+    throwIfVideoStudioAborted(signal)
+    let totalBytes: number
+    try {
+      const probed = await bridge.readVideoStudioMusicRange!({ assetId: sound.music.assetId })
+      totalBytes = probed.totalBytes
+    } catch (reason) {
+      throw new Error(isGoneFromLibrary(userFacingErrorMessage(reason)) ? videoStudioMusicUnreadableMessage : videoStudioErrorMessage(reason, videoStudioMusicUnreadableMessage))
+    }
+    throwIfVideoStudioAborted(signal)
+    if (totalBytes <= 0 || totalBytes > maxVideoStudioMusicBytes) throw new VideoStudioError(videoStudioMusicUnreadableMessage)
+    sourceMap.set('music:0', { kind: 'music', assetId: sound.music.assetId, totalBytes })
+    music = { sourceId: 'music:0', byteLength: totalBytes, gain: sound.music.gain }
+  }
+  throwIfVideoStudioAborted(signal)
+  const session = await bridge.beginVideoStudioExport()
+  let finished = false
+  let aborting: Promise<void> | null = null
+  const abortSession = (): Promise<void> => {
+    if (finished) return Promise.resolve()
+    if (!aborting) {
+      aborting = bridge.abortVideoStudioExport(session.sessionId).then(() => undefined, () => undefined)
+    }
+    return aborting
+  }
+  const onAbort = () => { void abortSession() }
+  signal.addEventListener('abort', onAbort, { once: true })
+  try {
+    throwIfVideoStudioAborted(signal)
+    const maxWriteChunk = Math.min(maxVideoStudioStreamChunkBytes, Math.max(64 * 1024, session.maximumChunkBytes))
+    const io: VideoStudioStreamWorkerIo = {
+      getSize: async (sourceId) => {
+        throwIfVideoStudioAborted(signal)
+        const entry = sourceMap.get(sourceId)
+        if (!entry) throw new VideoStudioError('找不到待读取的媒体片段')
+        return entry.totalBytes
+      },
+      readChunk: async (sourceId, start, end) => {
+        throwIfVideoStudioAborted(signal)
+        const entry = sourceMap.get(sourceId)
+        if (!entry) throw new VideoStudioError('找不到待读取的媒体片段')
+        const clampedEnd = Math.min(end, entry.totalBytes)
+        if (start >= clampedEnd) return new Uint8Array(0)
+        const length = clampedEnd - start
+        if (length <= maxVideoStudioStreamChunkBytes) return readStreamRange(bridge, entry, start, clampedEnd)
+        const merged = new Uint8Array(length)
+        for (let offset = 0; offset < length; offset += maxVideoStudioStreamChunkBytes) {
+          throwIfVideoStudioAborted(signal)
+          const partStart = start + offset
+          const partEnd = Math.min(clampedEnd, partStart + maxVideoStudioStreamChunkBytes)
+          const part = await readStreamRange(bridge, entry, partStart, partEnd)
+          merged.set(part, offset)
+        }
+        return merged
+      },
+      writeChunk: async (position, data) => {
+        throwIfVideoStudioAborted(signal)
+        if (data.byteLength === 0) return
+        for (let offset = 0; offset < data.byteLength; offset += maxWriteChunk) {
+          throwIfVideoStudioAborted(signal)
+          const slice = offset === 0 && data.byteLength <= maxWriteChunk
+            ? data
+            : data.subarray(offset, Math.min(data.byteLength, offset + maxWriteChunk))
+          await bridge.writeVideoStudioExportChunk({
+            sessionId: session.sessionId,
+            position: position + offset,
+            bytes: slice,
+          })
+        }
+      },
+    }
+    const request: VideoStudioStreamComposeRequest = {
+      clips,
+      options: {
+        aspect: project.settings.aspect,
+        resolution: project.settings.resolution,
+        fit: project.settings.fit,
+        frameRate: 24,
+        transition: project.settings.transition,
+        fadeOut: project.settings.fadeOut,
+        captionSize: project.settings.captionSize,
+        captionPosition: project.settings.captionPosition,
+      },
+      ...(music ? { music } : {}),
+      ...(sound.clipGain === undefined ? {} : { clipGain: sound.clipGain }),
+      chunkBytes: Math.min(defaultVideoStudioStreamWriteChunkBytes, maxWriteChunk),
+    }
+    const runStream = composeStream ?? composeStreamInVideoStudioWorker
+    const result = await runStream(request, io, {
+      signal,
+      onProgress: (progress) => onState({ phase: 'composing', progress }),
+    })
+    throwIfVideoStudioAborted(signal)
+    onState({ phase: 'storing' })
+    const stored = await bridge.finishVideoStudioExport(session.sessionId)
+    finished = true
+    return { stored, audioCodec: result.audioCodec, streaming: true }
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+    if (!finished) await abortSession()
+  }
+}
+
+/**
+ * 执行一次视频合成：当未显式注入整包 compose 且主进程桥具备受控分片读与流式导出会话通道时，
+ * 自动走 Phase 3 零拷贝流式合成管线（告别整包驻留内存 OOM）；旧测试与精简 mock 自动回落既有整包 Worker。
+ */
+export async function runVideoStudioCompose({
+  bridge,
+  project,
+  captions,
+  signal,
+  onState,
+  compose,
+  composeStream,
+}: VideoStudioComposeRunOptions): Promise<VideoStudioComposeRunResult> {
+  const sound = videoStudioComposeSound(project)
+  if (compose === undefined && canUseVideoStudioStreamCompose(bridge, Boolean(sound.music))) {
+    return runStreamingVideoCompose(bridge, project, captions, signal, onState, composeStream)
+  }
+  const clips: VideoStudioComposeRequest['clips'] = []
+  let totalBytes = 0
+  const totalBytesLimit = videoStudioTotalBytesLimit()
+  for (const [index, shot] of project.shots.entries()) {
+    throwIfVideoStudioAborted(signal)
+    onState({ phase: 'reading', done: index, total: project.shots.length })
+    let bytes: Uint8Array
+    try {
+      bytes = await bridge.readAiVideoClip(shot.clip!.assetId)
+    } catch (reason) {
+      const message = userFacingErrorMessage(reason)
+      throw new Error(isGoneFromLibrary(message) ? `作品库中未找到第 ${index + 1} 段片段，请重新生成该段后再合成` : videoStudioErrorMessage(reason, `第 ${index + 1} 段片段读取失败，请稍后重试`))
+    }
+    throwIfVideoStudioAborted(signal)
+    totalBytes = addVideoStudioClipBytes(totalBytes, bytes.byteLength, totalBytesLimit)
+    // 交给后台线程时字节是转移过去的，要一份自己独占的 ArrayBuffer。
+    const data = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+    clips.push({
+      data: data instanceof ArrayBuffer ? data : new Uint8Array(bytes).buffer,
+      ...(captions[index] ? { caption: captions[index] } : {}),
+      ...(shot.trimStart ? { trimStart: shot.trimStart } : {}),
+      ...(shot.trimEnd ? { trimEnd: shot.trimEnd } : {}),
+    })
+  }
+  let music: VideoStudioComposeRequest['music']
+  if (sound.music) {
+    throwIfVideoStudioAborted(signal)
+    let bytes: Uint8Array
+    try {
+      bytes = await bridge.readVideoStudioMusic(sound.music.assetId)
+    } catch (reason) {
+      // 作品库里没了（客户删了那个文件）也是「这首歌用不了」；别的（没登录、排队满了）照主进程原话说。
+      throw new Error(isGoneFromLibrary(userFacingErrorMessage(reason)) ? videoStudioMusicUnreadableMessage : videoStudioErrorMessage(reason, videoStudioMusicUnreadableMessage))
+    }
+    throwIfVideoStudioAborted(signal)
+    const data = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+    music = { data: data instanceof ArrayBuffer ? data : new Uint8Array(bytes).buffer, gain: sound.music.gain }
+  }
+  const run = compose ?? ((request, composeOptions) => composeInVideoStudioWorker(request, composeOptions))
+  const request: VideoStudioComposeRequest = {
+    clips,
+    options: {
+      aspect: project.settings.aspect,
+      resolution: project.settings.resolution,
+      fit: project.settings.fit,
+      frameRate: 24,
+      transition: project.settings.transition,
+      fadeOut: project.settings.fadeOut,
+      captionSize: project.settings.captionSize,
+      captionPosition: project.settings.captionPosition,
+    },
+    ...(music ? { music } : {}),
+    ...(sound.clipGain === undefined ? {} : { clipGain: sound.clipGain }),
+  }
+  const result = await run(request, {
+    signal,
+    onProgress: (progress) => onState({ phase: 'composing', progress }),
+  })
+  throwIfVideoStudioAborted(signal)
+  onState({ phase: 'storing' })
+  const stored = await bridge.storeVideoStudioExport(new Uint8Array(result.data))
+  return { stored, audioCodec: result.audioCodec, streaming: false }
 }
 
 /** 只留镜头本身和上一段片段，这一次出片的请求号、进度和报错都去掉。 */
@@ -485,62 +820,20 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
     const captions = videoStudioComposeCaptions(current)
     const inputs = videoStudioComposeKey(current)
     try {
-      const clips: VideoStudioComposeRequest['clips'] = []
-      let totalBytes = 0
-      const totalBytesLimit = videoStudioTotalBytesLimit()
-      for (const [index, shot] of current.shots.entries()) {
-        setComposeState({ phase: 'reading', done: index, total: current.shots.length })
-        let bytes: Uint8Array
-        try {
-          bytes = await bridge.readAiVideoClip(shot.clip!.assetId)
-        } catch (reason) {
-          const message = userFacingErrorMessage(reason)
-          throw new Error(isGoneFromLibrary(message) ? `作品库中未找到第 ${index + 1} 段片段，请重新生成该段后再合成` : videoStudioErrorMessage(reason, `第 ${index + 1} 段片段读取失败，请稍后重试`))
-        }
-        if (controller.signal.aborted || !alive()) return
-        totalBytes = addVideoStudioClipBytes(totalBytes, bytes.byteLength, totalBytesLimit)
-        // 交给后台线程时字节是转移过去的，要一份自己独占的 ArrayBuffer。
-        const data = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
-        clips.push({
-          data: data instanceof ArrayBuffer ? data : new Uint8Array(bytes).buffer,
-          ...(captions[index] ? { caption: captions[index] } : {}),
-          ...(shot.trimStart ? { trimStart: shot.trimStart } : {}), ...(shot.trimEnd ? { trimEnd: shot.trimEnd } : {}),
-        })
-      }
-      const sound = videoStudioComposeSound(current)
-      let music: VideoStudioComposeRequest['music']
-      if (sound.music) {
-        let bytes: Uint8Array
-        try {
-          bytes = await bridge.readVideoStudioMusic(sound.music.assetId)
-        } catch (reason) {
-          // 作品库里没了（客户删了那个文件）也是「这首歌用不了」；别的（没登录、排队满了）照主进程原话说。
-          throw new Error(isGoneFromLibrary(userFacingErrorMessage(reason)) ? videoStudioMusicUnreadableMessage : videoStudioErrorMessage(reason, videoStudioMusicUnreadableMessage))
-        }
-        if (controller.signal.aborted || !alive()) return
-        const data = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
-        music = { data: data instanceof ArrayBuffer ? data : new Uint8Array(bytes).buffer, gain: sound.music.gain }
-      }
-      const run = options.compose ?? ((request, composeOptions) => composeInVideoStudioWorker(request, composeOptions))
-      const request: VideoStudioComposeRequest = {
-        clips,
-        options: { aspect: current.settings.aspect, resolution: current.settings.resolution, fit: current.settings.fit, frameRate: 24, transition: current.settings.transition, fadeOut: current.settings.fadeOut,
-          captionSize: current.settings.captionSize, captionPosition: current.settings.captionPosition },
-        ...(music ? { music } : {}),
-        ...(sound.clipGain === undefined ? {} : { clipGain: sound.clipGain }),
-      }
-      const result = await run(request, {
+      const { stored, audioCodec } = await runVideoStudioCompose({
+        bridge,
+        project: current,
+        captions,
         signal: controller.signal,
-        onProgress: (progress) => { if (alive()) setComposeState({ phase: 'composing', progress }) },
+        onState: (next) => { if (alive()) setComposeState(next) },
+        compose: options.compose,
+        composeStream: options.composeStream,
       })
       if (controller.signal.aborted || !alive()) return
-      setComposeState({ phase: 'storing' })
-      const stored = await bridge.storeVideoStudioExport(new Uint8Array(result.data))
-      if (!alive()) return
       announceVideo(stored.assetId)
       if (videoStudioComposeKey(projectRef.current) !== inputs) { setNotice('成片已保存至作品库。合成期间分镜已修改，此处未更新，如需使用新分镜请重新合成。'); return }
       commit((latest) => ({ ...latest, exported: stored }), { urgent: true })
-      setNotice(result.audioCodec === null && current.shots.length ? '合成完成。所选片段均无声音，成片同样无声音。' : '合成完成，成片已保存至作品库。')
+      setNotice(audioCodec === null && current.shots.length ? '合成完成。所选片段均无声音，成片同样无声音。' : '合成完成，成片已保存至作品库。')
     } catch (reason) {
       if (!alive() || controller.signal.aborted || isVideoStudioAbort(reason)) return
       // 拼片引擎的报错已经是中文；读片段、存成片走主进程，原话隔着一层 IPC 前缀。

@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { ArrowUpRight, Brush, Clapperboard, Copy, Download, Film, FolderOpen, Image as ImageIcon, Infinity as InfinityIcon, MessageSquare, Play, Plus, RefreshCw } from 'lucide-react'
+import { ArrowUpRight, Brush, Clapperboard, Copy, Download, Film, FolderOpen, Image as ImageIcon, Infinity as InfinityIcon, MessageSquare, Music, Play, Plus, RefreshCw } from 'lucide-react'
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
 import type { AiChatAsset, AiLibraryEntry } from '../../../../electron/ipc-contract'
 import { Button, Chips, Dialog, Menu, SearchInput, Skeleton } from '../../ui'
@@ -13,7 +13,7 @@ import {
   buildLibraryOrigins, libraryBadge, libraryCaption, libraryChatAsset, libraryClipMade, libraryClipSource, libraryDetailLine, libraryEntryOrigin, libraryFilmAssetIds, libraryImageUrl,
   libraryKindCount, libraryKindNames, libraryKinds, libraryMatchedAssetIds, libraryPlayerRatio, libraryThumbnailUrl, libraryTitle, type LibraryMeasured, type LibraryOrigin, type LibraryOrigins,
 } from './library'
-import { AddToCanvasMenu, type CanvasIntakeProject } from './canvas-intake'
+import { AddToCanvasMenu, type CanvasIntakeMediaType, type CanvasIntakeProject } from './canvas-intake'
 import { ImageUpscaleMenu, type ImageUpscaleControl } from './image-upscale'
 import { useCreateLibrary, type CreateLibrary, type CreateLibraryBridge } from './useCreateLibrary'
 
@@ -32,7 +32,7 @@ interface LibraryBrowserProps {
   kinds: boolean
   /** 选着的那几件（选择框里用），按选的先后。 */
   selected?: readonly string[]
-  onSelect: (entry: AiLibraryEntry) => void
+  onSelect: (entry: LibraryDisplayEntry) => void
   testId: string
 }
 
@@ -49,7 +49,7 @@ function LibraryBrowser({ library, origins, films, kinds, selected, onSelect, te
   const kindOptions = useMemo(() => libraryKinds.map((kind) => ({ value: kind, label: libraryKindNames[kind], ...(library.counts ? { count: libraryKindCount(library.counts, kind) } : {}), testId: `${testId}-kind-${kind}` })), [library.counts, testId])
   const selectRef = useRef(onSelect)
   selectRef.current = onSelect
-  const select = useMemo(() => (entry: AiLibraryEntry) => selectRef.current(entry), [])
+  const select = useMemo(() => (entry: LibraryDisplayEntry) => selectRef.current(entry), [])
   return <>
     <div className="create-library-tools">
       {kinds && <Chips label="作品类别" value={library.kind} onChange={(value) => library.setKind(libraryKinds.find((kind) => kind === value) ?? 'all')} options={kindOptions} testId={`${testId}-kinds`} />}
@@ -67,25 +67,54 @@ function LibraryBrowser({ library, origins, films, kinds, selected, onSelect, te
   </>
 }
 
+/** 音频类作品元数据展示条目（与既有 AiLibraryEntry 组成可辨识联合类型，不破坏既有筛选与计数结构）。 */
+export interface AudioLibraryDisplayEntry extends Omit<AiLibraryEntry, 'mediaType'> {
+  mediaType: 'audio'
+  durationSeconds?: number
+}
+
+export type LibraryDisplayEntry = AiLibraryEntry | AudioLibraryDisplayEntry
+
+function formatAudioDuration(seconds: number | undefined): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return ''
+  const rounded = Math.round(seconds)
+  return `${Math.floor(rounded / 60)}:${String(rounded % 60).padStart(2, '0')}`
+}
+
+function displayLibraryTitle(entry: LibraryDisplayEntry, origin: LibraryOrigin | undefined, film: boolean): string {
+  if (entry.mediaType === 'audio') {
+    const text = (entry.name || origin?.prompt || entry.prompt || entry.fileName.replace(/\.[^.]+$/, '') || '').replace(/\s+/g, ' ').trim()
+    if (text) return text.length > 60 ? `${text.slice(0, 60)}…` : text
+    return '音频'
+  }
+  return libraryTitle(entry, origin, film)
+}
+
+function libraryAudioPlayUrl(assetId: string): string {
+  return `xingmang-asset://audio/${assetId}`
+}
+
 interface LibraryTileProps {
-  entry: AiLibraryEntry
+  entry: LibraryDisplayEntry
   origin: LibraryOrigin | undefined
   film: boolean
   /** 选择框里：选着的是第几个（1 起），0 是没选；不在选择框里是 undefined。 */
   order?: number
-  onSelect: (entry: AiLibraryEntry) => void
+  onSelect: (entry: LibraryDisplayEntry) => void
 }
 
 const LibraryTile = memo(function LibraryTile({ entry, origin, film, order, onSelect }: LibraryTileProps) {
   const [failed, setFailed] = useState(false)
   const video = entry.mediaType === 'video'
-  const badge = video ? libraryBadge(origin, film) : ''
-  const title = libraryTitle(entry, origin, film)
+  const badge = entry.mediaType === 'audio' ? (formatAudioDuration(entry.durationSeconds) || '音频') : video ? libraryBadge(origin, film) : ''
+  const title = displayLibraryTitle(entry, origin, film)
   return <button type="button" className="create-library-tile" aria-label={title} title={title} aria-pressed={order === undefined ? undefined : order > 0} onClick={() => onSelect(entry)} data-kind={film ? 'film' : entry.mediaType} data-testid={`create-library-item-${entry.assetId}`}>
     <span className="create-library-thumb">
-      {failed ? (video ? <Clapperboard size={22} aria-hidden="true" /> : <ImageIcon size={22} aria-hidden="true" />)
+      {entry.mediaType === 'audio' ? <Music size={22} aria-hidden="true" />
+        : failed ? (video ? <Clapperboard size={22} aria-hidden="true" /> : <ImageIcon size={22} aria-hidden="true" />)
         : <img src={libraryThumbnailUrl(entry)} alt="" loading="lazy" decoding="async" onError={() => setFailed(true)} />}
       {video && <b><Play size={10} aria-hidden="true" />{badge}</b>}
+      {entry.mediaType === 'audio' && <b><Music size={10} aria-hidden="true" />{badge}</b>}
       {order !== undefined && order > 0 && <i aria-hidden="true">{order}</i>}
     </span>
     <small>{libraryCaption(entry, origin)}</small>
@@ -106,8 +135,8 @@ export interface CreateLibraryActions {
   saveVideo: (assetId: string, suggestedName: string) => void
   openVideo: (assetId: string) => void
   addClip: (filmId: string | null, source: VideoStudioClipSource, made: ChatVideoMade) => void
-  /** 把这张图抄一份进这个画布项目的素材库（融合第 5 步）；projectId 是 null 就新建一个，名字取 description 开头的几个字。 */
-  addToCanvas: (projectId: string | null, assetId: string, description: string) => void
+  /** 把图片、视频或音频抄一份进这个画布项目的素材库；projectId 是 null 就新建一个，名字取 description 开头的几个字。 */
+  addToCanvas: (projectId: string | null, assetId: string, description: string, mediaType?: CanvasIntakeMediaType) => void
   /** 「变清晰」：放大 2 倍或 4 倍另存一张，原图不动；跟对话里那张图下面的是同一份。 */
   upscale: ImageUpscaleControl
 }
@@ -131,19 +160,19 @@ export interface CreateLibraryPaneProps {
 export function CreateLibraryPane({ library, conversations, films, videoReady, videoFilms, canvasProjects, actions, headerLeading }: CreateLibraryPaneProps) {
   const origins = useMemo(() => buildLibraryOrigins(conversations, films), [conversations, films])
   const filmIds = useMemo(() => new Set(libraryFilmAssetIds(films)), [films])
-  const [opened, setOpened] = useState<AiLibraryEntry | null>(null)
+  const [opened, setOpened] = useState<LibraryDisplayEntry | null>(null)
   return <div className="chat-conversation create-pane" data-testid="create-library-pane">
     <header className="chat-bar">{headerLeading}<strong>作品库</strong><div className="chat-bar-actions"><Button icon={FolderOpen} variant="ghost" size="sm" onClick={actions.openFolder} testId="create-library-folder">打开文件夹</Button></div></header>
     <div className="create-library">
       <LibraryBrowser library={library} origins={origins} films={filmIds} kinds onSelect={setOpened} testId="create-library" />
       <p className="create-quiet">对话、视频和画布中生成的图片、片段和成片均显示在此处。对话和视频的文件位于本机的 AI 作品文件夹，画布的文件位于各项目的工作文件夹。</p>
     </div>
-    {opened && <LibraryDetail entry={opened} origin={libraryEntryOrigin(opened, origins)} film={filmIds.has(opened.assetId)} videoReady={videoReady} videoFilms={videoFilms} canvasProjects={canvasProjects} actions={actions} onClose={() => setOpened(null)} />}
+    {opened && <LibraryDetail entry={opened} origin={opened.mediaType === 'audio' ? origins.get(opened.assetId) : libraryEntryOrigin(opened, origins)} film={filmIds.has(opened.assetId)} videoReady={videoReady} videoFilms={videoFilms} canvasProjects={canvasProjects} actions={actions} onClose={() => setOpened(null)} />}
   </div>
 }
 
 interface LibraryDetailProps extends Pick<CreateLibraryPaneProps, 'videoReady' | 'videoFilms' | 'canvasProjects' | 'actions'> {
-  entry: AiLibraryEntry
+  entry: LibraryDisplayEntry
   origin: LibraryOrigin | undefined
   film: boolean
   /** 出不出「查看对话」「查看视频」「查看画布项目」那个按钮；已经在那个画布项目里点开的不用再出。 */
@@ -157,46 +186,59 @@ const originLinks: Readonly<Record<LibraryOrigin['from'], { label: string, icon:
   canvas: { label: '查看画布项目', icon: InfinityIcon },
 }
 
-/** 点开一件：大图或者能直接放的视频，下面是哪来的、能拿它做什么。 */
+/** 点开一件：大图、能直接放的视频或音频，下面是哪来的、能拿它做什么。 */
 export function LibraryDetail({ entry, origin, film, originLink = true, videoReady, videoFilms, canvasProjects, actions, onClose }: LibraryDetailProps) {
   // 页面上量出来的宽高、时长：对话和视频里没记着的那些作品，标题下面那一行和「添加到视频」靠它。
   const [measured, setMeasured] = useState<LibraryMeasured | null>(null)
   const [missing, setMissing] = useState(false)
   const video = entry.mediaType === 'video'
-  const title = libraryTitle(entry, origin, film)
+  const title = displayLibraryTitle(entry, origin, film)
   const recorded = video ? origin?.clip : origin
-  const asset = libraryChatAsset(entry, origin)
+  const asset = entry.mediaType === 'audio' ? null : libraryChatAsset(entry, origin)
   const prompt = origin?.prompt || entry.prompt || ''
+  const videoLabel = film ? origin?.title ?? '' : prompt
+  const audioDuration = entry.mediaType === 'audio' ? formatAudioDuration(measured?.durationSeconds ?? entry.durationSeconds) : ''
+  const subtitle = entry.mediaType === 'audio'
+    ? [libraryDetailLine(entry, origin, null), audioDuration].filter(Boolean).join(' · ')
+    : libraryDetailLine(entry, origin, recorded?.width && recorded.height ? recorded : measured)
   const compose = (filmId: string | null) => {
     const source = libraryClipSource(entry, origin, measured)
     actions.addClip(filmId, source, libraryClipMade(source.clip, origin))
   }
-  const footer = video
+  const footer = entry.mediaType === 'video'
     ? <>
       {videoReady && <Menu label="选择要添加到的视频" heading="选择要添加到的视频" align="start" anchor={<Button icon={Film} testId="create-library-compose">添加到视频</Button>} items={[
         { label: '新建视频', icon: Plus, testId: 'create-library-compose-new', onSelect: () => compose(null) },
         ...(videoFilms.length ? ['divider' as const] : []),
         ...videoFilms.map((item) => ({ label: item.title, hint: item.detail, icon: Clapperboard, disabled: item.full, testId: `create-library-compose-${item.id}`, onSelect: () => compose(item.id) })),
       ]} />}
-      <Button icon={Download} onClick={() => actions.saveVideo(entry.assetId, (film ? origin?.title ?? '' : prompt).trim().slice(0, 40))} testId="create-library-save-video">另存视频</Button>
+      {canvasProjects && <AddToCanvasMenu mediaType="video" projects={canvasProjects} onPick={(projectId) => actions.addToCanvas(projectId, entry.assetId, videoLabel, 'video')} testId="create-library-canvas" />}
+      <Button icon={Download} onClick={() => actions.saveVideo(entry.assetId, videoLabel.trim().slice(0, 40))} testId="create-library-save-video">另存视频</Button>
       <Button icon={ArrowUpRight} onClick={() => actions.openVideo(entry.assetId)} testId="create-library-open-video">用播放器打开</Button>
     </>
-    : <>
-      {asset && <Button icon={Brush} onClick={() => { onClose(); actions.reuseImage(asset) }} testId="create-library-reuse">基于此图继续编辑</Button>}
-      {asset && videoReady && <Button icon={Clapperboard} onClick={() => { onClose(); actions.animateImage(asset, prompt) }} testId="create-library-animate">用此图生成视频</Button>}
-      {canvasProjects && <AddToCanvasMenu projects={canvasProjects} onPick={(projectId) => actions.addToCanvas(projectId, entry.assetId, prompt)} testId="create-library-canvas" />}
-      <ImageUpscaleMenu assetId={entry.assetId} prompt={prompt} control={actions.upscale} testId="create-library-upscale" />
-      {actions.copyImage && <Button icon={Copy} onClick={() => actions.copyImage?.(entry.assetId)} testId="create-library-copy-image">复制图片</Button>}
-      <Button icon={Download} onClick={() => actions.saveImage(entry.assetId)} testId="create-library-save-image">另存图片</Button>
-    </>
-  return <Dialog open title={title} subtitle={libraryDetailLine(entry, origin, recorded?.width && recorded.height ? recorded : measured)} width={640} onClose={onClose} footer={footer} testId="create-library-detail">
+    : entry.mediaType === 'audio'
+      ? <>
+        {canvasProjects && <AddToCanvasMenu mediaType="audio" projects={canvasProjects} onPick={(projectId) => actions.addToCanvas(projectId, entry.assetId, title, 'audio')} testId="create-library-canvas" />}
+      </>
+      : <>
+        {asset && <Button icon={Brush} onClick={() => { onClose(); actions.reuseImage(asset) }} testId="create-library-reuse">基于此图继续编辑</Button>}
+        {asset && videoReady && <Button icon={Clapperboard} onClick={() => { onClose(); actions.animateImage(asset, prompt) }} testId="create-library-animate">用此图生成视频</Button>}
+        {canvasProjects && <AddToCanvasMenu mediaType="image" projects={canvasProjects} onPick={(projectId) => actions.addToCanvas(projectId, entry.assetId, prompt, 'image')} testId="create-library-canvas" />}
+        <ImageUpscaleMenu assetId={entry.assetId} prompt={prompt} control={actions.upscale} testId="create-library-upscale" />
+        {actions.copyImage && <Button icon={Copy} onClick={() => actions.copyImage?.(entry.assetId)} testId="create-library-copy-image">复制图片</Button>}
+        <Button icon={Download} onClick={() => actions.saveImage(entry.assetId)} testId="create-library-save-image">另存图片</Button>
+      </>
+  return <Dialog open title={title} subtitle={subtitle} width={640} onClose={onClose} footer={footer} testId="create-library-detail">
     <div className="create-library-media" data-kind={entry.mediaType}>
-      {missing ? <p role="alert">{video ? missingAiAssetMessages.video : missingAiAssetMessages.image}</p>
-        : video ? <video src={videoClipPlayUrl(entry.assetId)} poster={libraryThumbnailUrl(entry)} controls playsInline
+      {missing ? <p role="alert">{entry.mediaType === 'video' ? missingAiAssetMessages.video : entry.mediaType === 'audio' ? missingAiAssetMessages.audio : missingAiAssetMessages.image}</p>
+        : entry.mediaType === 'video' ? <video src={videoClipPlayUrl(entry.assetId)} poster={libraryThumbnailUrl(entry)} controls playsInline
           style={{ '--create-library-player-ratio': libraryPlayerRatio(measured, recorded) } as CSSProperties}
           onLoadedMetadata={(event) => setMeasured({ width: event.currentTarget.videoWidth, height: event.currentTarget.videoHeight, durationSeconds: event.currentTarget.duration })}
           onError={() => setMissing(true)} data-testid="create-library-player" />
-          : <img src={libraryImageUrl(entry.assetId)} alt={title} onLoad={(event) => setMeasured({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} onError={() => setMissing(true)} data-testid="create-library-image" />}
+        : entry.mediaType === 'audio' ? <audio src={libraryAudioPlayUrl(entry.assetId)} controls
+          onLoadedMetadata={(event) => setMeasured({ durationSeconds: event.currentTarget.duration })}
+          onError={() => setMissing(true)} data-testid="create-library-audio" />
+        : <img src={libraryImageUrl(entry.assetId)} alt={title} onLoad={(event) => setMeasured({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} onError={() => setMissing(true)} data-testid="create-library-image" />}
     </div>
     {origin && originLink && <div className="create-library-origin">
       <Button size="sm" variant="ghost" icon={originLinks[origin.from].icon} onClick={() => { onClose(); if (origin.from === 'chat') actions.openConversation(origin.id); else if (origin.from === 'video') actions.openFilm(origin.id); else actions.openCanvasProject(origin.id) }} testId="create-library-origin">{originLinks[origin.from].label}</Button>
@@ -224,8 +266,8 @@ export function CanvasProjectWorks({ bridge, active, projectId, conversations, f
 export function CanvasProjectWorksView({ library, conversations, films, videoReady, videoFilms, canvasProjects, actions }: Omit<CanvasProjectWorksProps, 'bridge' | 'active' | 'projectId'> & { library: CreateLibrary }) {
   const origins = useMemo(() => buildLibraryOrigins(conversations, films), [conversations, films])
   const filmIds = useMemo(() => new Set(libraryFilmAssetIds(films)), [films])
-  const [opened, setOpened] = useState<AiLibraryEntry | null>(null)
-  const select = useMemo(() => (entry: AiLibraryEntry) => setOpened(entry), [])
+  const [opened, setOpened] = useState<LibraryDisplayEntry | null>(null)
+  const select = useMemo(() => (entry: LibraryDisplayEntry) => setOpened(entry), [])
   return <section className="create-canvas-works" aria-label="此项目中的作品" data-testid="create-canvas-works">
     <header><strong>此项目中的作品</strong>{library.status === 'ready' && library.total > 0 && <span data-testid="create-canvas-works-count">{library.total} 个</span>}</header>
     {library.status === 'loading' ? <Skeleton rows={2} testId="create-canvas-works-loading" />
@@ -237,7 +279,7 @@ export function CanvasProjectWorksView({ library, conversations, films, videoRea
         </div>
         {library.hasMore && <div className="create-library-more"><Button size="sm" loading={library.loadingMore} onClick={library.loadMore} testId="create-canvas-works-more">加载更多</Button></div>}
       </>}
-    {opened && <LibraryDetail entry={opened} origin={libraryEntryOrigin(opened, origins)} film={filmIds.has(opened.assetId)} originLink={false} videoReady={videoReady} videoFilms={videoFilms} canvasProjects={canvasProjects} actions={actions} onClose={() => setOpened(null)} />}
+    {opened && <LibraryDetail entry={opened} origin={opened.mediaType === 'audio' ? origins.get(opened.assetId) : libraryEntryOrigin(opened, origins)} film={filmIds.has(opened.assetId)} originLink={false} videoReady={videoReady} videoFilms={videoFilms} canvasProjects={canvasProjects} actions={actions} onClose={() => setOpened(null)} />}
   </section>
 }
 
@@ -267,11 +309,14 @@ export function LibraryPicker({ bridge, kind, limit, conversations, films, onPic
   const [confirming, setConfirming] = useState(false)
   const mounted = useRef(true)
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
-  const toggle = (entry: AiLibraryEntry) => setSelected((current) => {
-    if (current.some((item) => item.assetId === entry.assetId)) return current.filter((item) => item.assetId !== entry.assetId)
-    if (limit === 1) return [entry]
-    return current.length >= limit ? current : [...current, entry]
-  })
+  const toggle = (entry: LibraryDisplayEntry) => {
+    if (entry.mediaType === 'audio') return
+    setSelected((current) => {
+      if (current.some((item) => item.assetId === entry.assetId)) return current.filter((item) => item.assetId !== entry.assetId)
+      if (limit === 1) return [entry]
+      return current.length >= limit ? current : [...current, entry]
+    })
+  }
   const confirm = async () => {
     if (!selected.length || confirming) return
     setConfirming(true)
