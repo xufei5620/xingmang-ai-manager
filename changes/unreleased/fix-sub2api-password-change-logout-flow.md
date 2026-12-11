@@ -1,8 +1,9 @@
 ## 用户
 
-- 历史账号修改密码后退出登录时，只显示「密码已修改，请用新密码重新登录」，不再同时弹出「当前登录已结束」提示。
+- 修复了历史账号修改密码后同时出现两条提示的问题，现只提示使用新密码重新登录。
 
 ## 开发
 
-- 新增 `src/renderer-v2/features/app/voluntary-logout.ts` 并在 `useAccountSessionSync.ts` 与 `AccountSecurity.tsx` 协同识别改密引起的主动登出，保留改密重登提示与星芒站原地续签不登出的行为；若改密失败且期间会话已断开仍补弹告警提示。
-- `AccountSecurity.tsx` 与 `src/renderer-v2/pages-account.tsx` 在改密登出及已登出态下跳过 `changed()` / `loadDetails()` 的资料与余额请求，避免向主进程发出触发 `SIGNED_OUT` 的无效调用。
+- 接手 #2316（Antigravity 12-06 开）。历史账号改完密码主进程当场退出登录，会话变化的广播比这次调用的返回先到，外壳当成「登录被结束了」，跟改密码成功那句「密码已修改，请用新密码重新登录」一起弹；改完还照常去读资料和余额，那时已经没登着。新增 `src/renderer-v2/features/app/voluntary-logout.ts`：自己点退出（原来 `useAccountSessionSync` 里那个 #1098 记号搬进来）和历史账号改密码期间各记一笔，外壳看到就不弹「当前登录已结束」；广播万一晚到，改完再留一次记号。改密码那段收进 `AccountSecurity.tsx` 的 `runAccountPasswordChange`：星芒账号照旧（本机保持登录、重读资料）；历史账号改完不再调 `onChanged`；没改成而登录又结束了，框跟着页面没了，换成外壳角落的提示（用原来那两句，不加新字）。`pages-account.tsx` 在外壳已经没登着时不再读资料和余额。
+- 测试夹具 `app-fixture.tsx` 的改密码以前不分账号一律退出登录，改成只有历史账号退出（星芒账号改完原地续登，见 docs/RECON-new-api.md）；`app-check.mjs` 补星芒账号改完不退出、不弹那句的用例，历史账号那条改成只见改密码那句。
+- 跟原 PR 的差别：星芒账号改密码不进记号（原 PR 也记，登录真被结束时外壳就不说了，只剩「本机保持登录」那句，说反了）；外壳判断那行拆开写，不用逗号表达式。

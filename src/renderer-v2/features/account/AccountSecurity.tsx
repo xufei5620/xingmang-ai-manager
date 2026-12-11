@@ -46,17 +46,28 @@ export async function runAccountPasswordChange(options: {
 }): Promise<void> {
   const rules = passwordRules(options.historical ? 'solov-api' : 'solov')
   validatePasswordChange(options.form, rules)
-  const guard = (options.tracker ?? voluntaryLogoutTracker).beginPasswordChange()
-  try {
-    await options.changePassword({
+  function change() {
+    return options.changePassword({
       originalPassword: options.form.originalPassword,
       newPassword: options.form.password,
     }).catch((reason: unknown) => {
       throw passwordChangeFailure(reason)
     })
+  }
+  if (!options.historical) {
+    await change()
+    options.onClose()
+    options.onChanged()
+    return
+  }
+  // 历史账号改完密码，主进程当场退出登录，外壳回到欢迎页。这一下是客户自己点的：记一笔，外壳就只留
+  // 「密码已修改，请用新密码重新登录」，不再另说「当前登录已结束」；也不再去读资料、余额，已经没登着了。
+  const guard = (options.tracker ?? voluntaryLogoutTracker).beginPasswordChange()
+  try {
+    await change()
   } catch (cause) {
     if (guard.sessionEnded()) {
-      // 改密请求失败且期间登录已被结束，弹窗随退回欢迎页卸载后页内红条已不可见，补一条全局黄条告知。
+      // 没改成，登录却也结束了：框跟着页面一起没了，框里那条红字看不见，换成外壳角落的提示。
       const unconfirmed = cause instanceof Error && cause.message === passwordChangeUnconfirmedNotice
       options.warn(unconfirmed ? passwordChangeUnconfirmedNotice : sessionEndedNotice)
     }
@@ -65,14 +76,10 @@ export async function runAccountPasswordChange(options: {
     guard.finish()
   }
   options.onClose()
-  if (options.historical || guard.sessionEnded()) {
-    if (!guard.sessionEnded()) {
-      guard.expectDelayedLogout()
-      options.onLoggedOut?.()
-    }
-    return
-  }
-  options.onChanged()
+  if (guard.sessionEnded()) return
+  // 会话变化的广播还没到：给它留一次记号，并请外壳自己再读一次登录状态。
+  guard.expectDelayedLogout()
+  options.onLoggedOut?.()
 }
 
 function PasswordDialog({

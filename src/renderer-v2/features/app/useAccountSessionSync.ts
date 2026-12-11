@@ -84,8 +84,9 @@ export function useAccountSessionSync(options: AccountSessionSyncOptions) {
     }
     if (!next.authenticated) {
       leaveWorkspace()
-      const expected = session.authenticated ? logoutTracker.consumeExpectedLogout() : (logoutTracker.resetDelayedLogout(), true)
-      if (session.authenticated && !expected) toast.show(sessionEndedNotice, 'warn')
+      // 外壳这边本来就没登着，不算掉线；登着时是自己点了退出、历史账号改了密码，也不说「当前登录已结束」。
+      if (!session.authenticated) logoutTracker.resetDelayedLogout()
+      else if (!logoutTracker.consumeExpectedLogout()) toast.show(sessionEndedNotice, 'warn')
     }
     else {
       logoutTracker.resetDelayedLogout()
