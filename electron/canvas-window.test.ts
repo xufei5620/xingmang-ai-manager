@@ -16,7 +16,8 @@ const electronMocks = vi.hoisted(() => ({
   showOpenDialog: vi.fn<() => Promise<{ canceled: boolean; filePaths: string[] }>>(async () => ({ canceled: true, filePaths: [] })),
   showMessageBox: vi.fn<(...args: unknown[]) => Promise<{ response: number; checkboxChecked: boolean }>>(async () => ({ response: 1, checkboxChecked: false })),
   browserWindowFromWebContents: vi.fn(() => undefined),
-  registerFileProtocol: vi.fn(),
+  protocolHandle: vi.fn(),
+  protocolUnhandle: vi.fn(),
   shellOpenExternal: vi.fn(),
   notificationShow: vi.fn(),
   notificationSupported: vi.fn(() => true),
@@ -107,13 +108,14 @@ vi.mock('electron', () => ({
       electronMocks.notificationShow(this.options)
     }
   },
-  protocol: { registerFileProtocol: electronMocks.registerFileProtocol },
+  protocol: { handle: electronMocks.protocolHandle, unhandle: electronMocks.protocolUnhandle },
   shell: { openExternal: electronMocks.shellOpenExternal, openPath: vi.fn() },
   webContents: { getAllWebContents: () => electronMocks.allWebContents ?? [electronMocks.latestWebContents] },
 }))
 
 import { buildCanvasProjectPackage, parseCanvasProjectPackage } from './canvas-project-package'
 import { canvasHostChannels } from './canvas-contract'
+import { canvasContentSecurityPolicy } from './canvas-protocol'
 import {
   canvasHostCancelRequestChannel,
   canvasHostCopyAssetChannel,
@@ -333,7 +335,8 @@ beforeEach(() => {
   electronMocks.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] })
   electronMocks.showMessageBox.mockClear()
   electronMocks.showMessageBox.mockResolvedValue({ response: 1, checkboxChecked: false })
-  electronMocks.registerFileProtocol.mockClear()
+  electronMocks.protocolHandle.mockClear()
+  electronMocks.protocolUnhandle.mockClear()
   electronMocks.shellOpenExternal.mockClear()
   electronMocks.notificationShow.mockClear()
   electronMocks.notificationSupported.mockReset()
@@ -417,11 +420,65 @@ describe('createCanvasWindowController', () => {
     expect([...electronMocks.onHandlers.keys()]).toEqual([])
   })
 
-  it('registers the xingmang-canvas:// protocol handler exactly once', () => {
-    createCanvasWindowController(controllerOptions())
+  it('registers the xingmang-canvas:// protocol.handle callback once and serves HTML, Worker, SPA, and errors with CSP headers', async () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-canvas-window-protocol-'))
+    temporaryDirectories.push(parent)
+    const distRoot = path.join(parent, 'dist-canvas')
+    fs.mkdirSync(path.join(distRoot, 'assets'), { recursive: true })
+    fs.writeFileSync(path.join(distRoot, 'index.html'), '<!doctype html><div id="root">canvas</div>', 'utf8')
+    fs.writeFileSync(path.join(distRoot, 'assets', 'worker.js'), 'self.postMessage(1)', 'utf8')
+    const outsideDir = path.join(parent, 'outside')
+    fs.mkdirSync(outsideDir)
+    fs.writeFileSync(path.join(outsideDir, 'secret.js'), 'secret', 'utf8')
+    fs.symlinkSync(outsideDir, path.join(distRoot, 'linked'), process.platform === 'win32' ? 'junction' : 'dir')
 
-    expect(electronMocks.registerFileProtocol).toHaveBeenCalledTimes(1)
-    expect(electronMocks.registerFileProtocol).toHaveBeenCalledWith('xingmang-canvas', expect.any(Function))
+    const controller = createCanvasWindowController(controllerOptions({ canvasDistRoot: distRoot }))
+
+    expect(electronMocks.protocolHandle).toHaveBeenCalledTimes(1)
+    expect(electronMocks.protocolHandle).toHaveBeenCalledWith('xingmang-canvas', expect.any(Function))
+
+    const protocolHandler = electronMocks.protocolHandle.mock.calls[0][1] as (request: Request) => Promise<Response>
+
+    const html = await protocolHandler(new Request('xingmang-canvas://app/'))
+    expect(html.status).toBe(200)
+    expect(html.headers.get('content-security-policy')).toBe(canvasContentSecurityPolicy)
+    expect(html.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(html.headers.get('content-type')).toBe('text/html; charset=utf-8')
+    expect(await html.text()).toBe('<!doctype html><div id="root">canvas</div>')
+
+    const worker = await protocolHandler(new Request('xingmang-canvas://app/assets/worker.js'))
+    expect(worker.status).toBe(200)
+    expect(worker.headers.get('content-security-policy')).toContain("worker-src 'self'")
+    expect(worker.headers.get('content-security-policy')).toContain('connect-src xingmang-asset:')
+    expect(worker.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(worker.headers.get('content-type')).toBe('text/javascript; charset=utf-8')
+    expect(await worker.text()).toBe('self.postMessage(1)')
+
+    const spa = await protocolHandler(new Request('xingmang-canvas://app/project/demo'))
+    expect(spa.status).toBe(200)
+    expect(spa.headers.get('content-security-policy')).toBe(canvasContentSecurityPolicy)
+    expect(spa.headers.get('content-type')).toBe('text/html; charset=utf-8')
+
+    const traversal = await protocolHandler(new Request('xingmang-canvas://app/..%2foutside/secret.js'))
+    expect(traversal.status).toBe(403)
+    expect(traversal.headers.get('content-security-policy')).toBe(canvasContentSecurityPolicy)
+    expect(traversal.headers.get('x-content-type-options')).toBe('nosniff')
+
+    const junction = await protocolHandler(new Request('xingmang-canvas://app/linked/secret.js'))
+    expect(junction.status).toBe(403)
+    expect(junction.headers.get('content-security-policy')).toBe(canvasContentSecurityPolicy)
+    expect(junction.headers.get('x-content-type-options')).toBe('nosniff')
+
+    const post = await protocolHandler(new Request('xingmang-canvas://app/index.html', { method: 'POST' }))
+    expect(post.status).toBe(405)
+    expect(post.headers.get('allow')).toBe('GET, HEAD')
+    expect(post.headers.get('content-security-policy')).toBe(canvasContentSecurityPolicy)
+    expect(post.headers.get('x-content-type-options')).toBe('nosniff')
+
+    controller.dispose()
+    controller.dispose()
+    expect(electronMocks.protocolUnhandle).toHaveBeenCalledTimes(1)
+    expect(electronMocks.protocolUnhandle).toHaveBeenCalledWith('xingmang-canvas')
   })
 
   // yoyo 2026-11-10「素材库放开」：没开项目时只读聊天那个共享库里的图片，能列、能看、能另存，别的照旧拒。

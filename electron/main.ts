@@ -1029,6 +1029,11 @@ if (!hasSingleInstanceLock) {
     session.defaultSession.setDevicePermissionHandler(() => false)
     // 默认会话建出来时 session-created 已经挂过了，这里只是保底，同一个会话不会挂两遍。
     applyThirdPartyUserAgentPolicy(session.defaultSession)
+    // 纵深防御兜底：xingmang-canvas:// 的主防线是 canvas-window.ts 通过 protocol.handle +
+    // createCanvasProtocolHandler 在协议回包层直接注入 CSP 与 nosniff（同时覆盖文档、ES Module
+    // 与 Web Worker，因为 Electron 的 webRequest.onHeadersReceived 管不到 Worker 脚本）。这里保留
+    // 一层 session 级兜底清洗，确保任何经默认会话返回的 xingmang-canvas:// 文档响应都只保留唯一一份
+    // 标准 canvasContentSecurityPolicy。
     session.defaultSession.webRequest.onHeadersReceived(
       { urls: [`${canvasProtocolScheme}://*/*`] },
       (details, callback) => callback({

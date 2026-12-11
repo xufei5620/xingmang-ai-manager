@@ -18,9 +18,9 @@ import {
 import {
   canvasPackagedBaseUrl,
   canvasProtocolScheme,
+  createCanvasProtocolHandler,
   isAllowedAppNavigationUrl,
   isTrustedIpcSenderUrl,
-  resolveCanvasProtocolFile,
   type ApplicationUrlPolicy,
 } from './canvas-protocol'
 import { resolveAllowedExternalUrl } from './security'
@@ -660,14 +660,7 @@ export function createCanvasWindowController(
     if (asset.mediaType !== 'image' || asset.deletedAt) throw new Error('没打开项目时只能另存素材库里的图片')
   }
 
-  protocol.registerFileProtocol(canvasProtocolScheme, (request, callback) => {
-    const target = resolveCanvasProtocolFile(request.url, policy)
-    if (!target) {
-      callback({ error: -6 })
-      return
-    }
-    callback({ path: target })
-  })
+  protocol.handle(canvasProtocolScheme, createCanvasProtocolHandler(policy))
 
   function assertTrustedCanvasSender(event: IpcMainInvokeEvent): void {
     const currentContents = canvasWindow && !canvasWindow.isDestroyed()
@@ -2092,11 +2085,13 @@ export function createCanvasWindowController(
       suspendedForQuit = false
     },
     dispose() {
+      const wasDisposed = disposed
       disposed = true
       finishPendingClose(false)
       if (canvasWindow && !canvasWindow.isDestroyed()) canvasWindow.destroy()
       canvasWindow = null
       for (const channel of handleChannels) ipcMain.removeHandler(channel)
+      if (!wasDisposed) protocol.unhandle(canvasProtocolScheme)
       unsubscribeRunEvents()
     },
   }
