@@ -2551,10 +2551,10 @@ describe('renderer-v2 home Antigravity cards', () => {
     expect(hero).toContain('data-testid="home-hero-cancel"')
   })
 
-  it('balances 1-3 card tool grids so 3 installed tools do not leave a fourth-column blank hole', () => {
-    expect(homeToolGridClass(1)).toBe('v2-home-tool-grid is-balanced is-count-1')
-    expect(homeToolGridClass(2)).toBe('v2-home-tool-grid is-balanced')
-    expect(homeToolGridClass(3)).toBe('v2-home-tool-grid is-balanced')
+  it('keeps tool grids on the unified four-column class across 1-4 card counts', () => {
+    expect(homeToolGridClass(1)).toBe('v2-home-tool-grid')
+    expect(homeToolGridClass(2)).toBe('v2-home-tool-grid')
+    expect(homeToolGridClass(3)).toBe('v2-home-tool-grid')
     expect(homeToolGridClass(4)).toBe('v2-home-tool-grid')
     const missing = { ...cliStatus, installed: false, version: null, path: null, installDirectory: null }
     const base = snapshot({ claude: cliStatus, codex: cliStatus, grok: missing, gemini: missing })
@@ -2568,7 +2568,7 @@ describe('renderer-v2 home Antigravity cards', () => {
       installSupported: false, launchSupported: false, detectionError: null, installHint: null,
     } as unknown as HomeProps['externalClients'][number]
     const markup = render({}, undefined, { snapshot: threeInstalled, externalClients: [workbuddy] })
-    expect(markup).toContain('data-testid="home-tools-installed"><h3 class="v2-home-tool-group-title">已安装</h3><div class="v2-home-tool-grid is-balanced">')
+    expect(markup).toContain('data-testid="home-tools-installed"><h3 class="v2-home-tool-group-title">已安装</h3><div class="v2-home-tool-grid">')
     expect(markup).toContain('安装 WorkBuddy 后，星芒将自动关联当前账号')
     expect(markup).toContain('data-testid="tool-workbuddy-install-note"')
   })

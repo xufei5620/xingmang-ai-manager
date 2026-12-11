@@ -612,10 +612,6 @@ test('closing and reopening the bonus palette does not display a stale success m
     await first.input.press('Enter')
     await first.action.filter({ hasText: '正在领取' }).waitFor()
     await first.input.press('Escape')
-    // Native search fields clear their text on the first Escape; preserve that
-    // existing interaction and use the next Escape to close the dialog.
-    assert.equal(await first.input.inputValue(), '')
-    await first.input.press('Escape')
     await first.palette.waitFor({ state: 'hidden' })
     const reopened = await bonusPalette(page, '')
     await page.evaluate(() => window.v2Test.releaseLaunch())

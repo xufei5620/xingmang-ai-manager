@@ -584,7 +584,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
   </> : undefined
   return <Dialog open title={`${definition.name} 配置`} subtitle={provider === 'codex' ? 'Codex CLI 与 Codex 桌面端共用此配置，在任一端修改效果相同' : undefined} width={640}
     onClose={onClose} busy={Boolean(busy)} dirty={draft.dirty} testId="config-dialog" notice={dialogNotice}
-    footer={<><span className="v2-dialog-footer-start v2-config-foot-note">{done ? '上方账号、密钥与模型未修改；下方文件夹等设置已立即生效。' : '仅保存上方账号、密钥和模型（修改前自动备份）；下方设置已立即生效。'}</span><DialogExitButton disabled={Boolean(busy)}>取消</DialogExitButton>
+    footer={<><span className="v2-dialog-footer-start v2-config-foot-note">{done ? '上方账号、密钥与模型未修改；下方文件夹等设置已立即生效。' : '仅修改账号、密钥和模型（修改前自动备份）；下方设置已立即生效。'}</span><DialogExitButton disabled={Boolean(busy)}>取消</DialogExitButton>
       <Button variant="primary" icon={done ? undefined : Save} loading={saving} disabled={Boolean(busy) || (!done && draft.source === 'unknown')} onClick={primary} testId="tool-save-config">{primaryLabel}</Button></>}>
     <fieldset className="v2-config-controls" disabled={Boolean(busy)}>
     {/* 读不了的文件，这里改什么都存不进去（只更新会被拒），出路是「立即修复」，放在最上面先说（2026-11-18 客户在这里来回点）。 */}

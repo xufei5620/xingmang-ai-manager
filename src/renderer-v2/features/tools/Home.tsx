@@ -47,12 +47,10 @@ import { readWindowSession, writeWindowSession } from '../../window-session'
 import './tools.css'
 
 /**
- * 首页工具卡片网格类名：1–3 张卡片时改用 auto-fit（单卡封顶宽度），避免在 1280/1440 宽屏下
- * 被 auto-fill 强塞空列而留出右侧 1/4 大白洞。
+ * 首页工具卡片网格类名：统一沿用 app.css 的 4 列 auto-fill 网格，
+ * 确保「已安装」与「更多可安装工具」纵缝完全对齐，并守住 1280/1067 窄卡排版边界。
  */
-export function homeToolGridClass(count: number): string {
-  if (count === 1) return 'v2-home-tool-grid is-balanced is-count-1'
-  if (count === 2 || count === 3) return 'v2-home-tool-grid is-balanced'
+export function homeToolGridClass(_count: number): string {
   return 'v2-home-tool-grid'
 }
 

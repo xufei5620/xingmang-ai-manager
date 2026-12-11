@@ -268,6 +268,12 @@ export function resolveMoneyDisplay(
   };
 }
 
+interface MoneyTransition {
+  phase: 'start' | 'animating';
+  from: ResolvedMoneyDisplay;
+  to: ResolvedMoneyDisplay;
+}
+
 export function AnimatedMoney({
   value,
   prefix,
@@ -292,16 +298,59 @@ export function AnimatedMoney({
     [value, prefix, suffix, decimals, format, locales],
   );
 
+  const [previousDisplay, setPreviousDisplay] = useState<ResolvedMoneyDisplay>(display);
+  const [transition, setTransition] = useState<MoneyTransition | null>(null);
+
+  if (previousDisplay.text !== display.text) {
+    const from = transition ? transition.to : previousDisplay;
+    setPreviousDisplay(display);
+    if (mounted && !reducedMotion && from.finite && display.finite) {
+      setTransition({
+        phase: transition ? 'animating' : 'start',
+        from,
+        to: display,
+      });
+    } else if (transition) {
+      setTransition(null);
+    }
+  }
+
+  useEffect(() => {
+    if (reducedMotion && transition) {
+      setTransition(null);
+    }
+  }, [reducedMotion, transition]);
+
+  useEffect(() => {
+    if (!transition || transition.phase !== 'start' || typeof requestAnimationFrame !== 'function') return undefined;
+    const frame = requestAnimationFrame(() => {
+      setTransition((current) => (current?.phase === 'start' ? { ...current, phase: 'animating' } : current));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [transition]);
+
+  useEffect(() => {
+    if (!transition || transition.phase !== 'animating' || typeof window === 'undefined') return undefined;
+    const fallbackMs = Math.max(900, Math.round(1300 * readMotionTimeScale()));
+    const timer = window.setTimeout(() => {
+      setTransition((current) => (current?.to.text === transition.to.text ? null : current));
+    }, fallbackMs);
+    return () => window.clearTimeout(timer);
+  }, [transition]);
+
   const resolvedTestId = dataTestId ?? testId;
   const mergedClassName = cx('xm-tabular-nums', className);
 
-  if (!mounted || reducedMotion || !display.finite) {
+  if (!mounted || reducedMotion || !display.finite || !transition) {
     return (
       <span className={mergedClassName} style={style} data-testid={resolvedTestId}>
         {display.text}
       </span>
     );
   }
+
+  const active = transition.phase === 'start' ? transition.from : transition.to;
+  const targetText = transition.to.text;
 
   return (
     <span
@@ -310,13 +359,16 @@ export function AnimatedMoney({
       data-testid={resolvedTestId}
     >
       <NumberFlow
-        value={display.value}
-        locales={display.locales}
-        format={display.format}
-        prefix={display.prefix}
-        suffix={display.suffix}
+        value={active.value}
+        locales={active.locales}
+        format={active.format}
+        prefix={active.prefix}
+        suffix={active.suffix}
         aria-hidden="true"
         respectMotionPreference
+        onAnimationsFinish={() => {
+          setTransition((current) => (current?.phase === 'animating' && current.to.text === targetText ? null : current));
+        }}
       />
       <span style={SR_ONLY_STYLE}>{display.text}</span>
     </span>

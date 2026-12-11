@@ -167,7 +167,7 @@ html[data-theme-switching='true'] *::after { transition: none !important; }
 .v2-command-trigger:hover { background: var(--cmd-trigger-hover-bg); box-shadow: var(--cmd-trigger-hover-shadow); color: var(--text); }
 .v2-command-trigger span { flex: 1; text-align: left; }
 .v2-command-trigger kbd, .v2-command-esc, .v2-command-hint kbd { font: var(--font-micro) var(--mono); padding: 1px 6px; border: 1px solid var(--line-2); border-bottom-width: 1.5px; border-radius: 5px; background: var(--kbd-bg); box-shadow: var(--control-kbd-shadow); color: var(--text-2); }
-.v2-topbar-actions { display: flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; }
+.v2-topbar-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; min-width: 0; }
 .v2-topbar-icon { position: relative; width: 30px; height: 30px; flex: none; display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--text-2); cursor: pointer; transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-instant) var(--ease-spring); }
 .v2-topbar-icon:hover, .v2-topbar-icon[aria-expanded='true'] { background: var(--panel-hover); color: var(--text); }
 .v2-topbar-icon:active { transform: scale(var(--press-scale)); }
