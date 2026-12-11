@@ -219,6 +219,18 @@ describe('TimelineDock & TimelineMonitor three-state rendering', () => {
     expect(html).toContain('导出成片')
   })
 
+  it('keeps the floating monitor closed by default while the sequence has no clips', () => {
+    const html = renderToStaticMarkup(createElement(TimelineDock, {
+      sequences: [{ ...sampleSequence(), clips: [] }],
+      activeSequenceId: 'seq-main',
+      localComposeEnabled: true,
+      resolveMediaUrl: (id) => `xingmang-asset://video/${id}`,
+    }))
+    expect(html).toContain('data-testid="timeline-mini-bar"')
+    expect(html).not.toContain('data-testid="timeline-monitor-pip"')
+    expect(html).toContain('aria-label="显示悬浮监视器"')
+  })
+
   it('renders mode 1 split editor with 4 tracks, playhead, Take menu trigger, transition pill and gap controls', () => {
     const html = renderToStaticMarkup(createElement(TimelineDock, {
       sequences: [sampleSequence()],

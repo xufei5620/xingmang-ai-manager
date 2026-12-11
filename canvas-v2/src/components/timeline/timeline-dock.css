@@ -28,7 +28,8 @@
 .tl-dock-mode-2 {
   position: fixed;
   inset: 48px 0 0 0;
-  z-index: var(--z-floating);
+  /* 同悬浮监视器：低画布顶栏一层，顶栏换行变高、下拉菜单往下展开时都不被盖住。 */
+  z-index: calc(var(--z-floating) - 1);
   height: calc(100vh - 48px);
 }
 
@@ -348,7 +349,9 @@
   position: fixed;
   right: 16px;
   bottom: 62px;
-  z-index: var(--z-floating);
+  /* 比画布顶栏（z-index 30，「更多操作」「运行」等下拉菜单都长在它里面）低一层：
+     小屏上菜单往下展开会伸到监视器这一角，同层时后渲染的监视器盖住菜单，菜单项点不到。 */
+  z-index: calc(var(--z-floating) - 1);
   width: 296px;
   overflow: hidden;
   background: var(--surface-floating-strong);
@@ -1092,7 +1095,8 @@
   top: 56px;
   right: 14px;
   bottom: 62px;
-  z-index: var(--z-floating);
+  /* 同悬浮监视器：低画布顶栏一层，顶栏的下拉菜单伸到这里时仍点得到。 */
+  z-index: calc(var(--z-floating) - 1);
   display: flex;
   width: min(360px, calc(100vw - 28px));
   flex-direction: column;

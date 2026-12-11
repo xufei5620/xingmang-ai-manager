@@ -174,7 +174,9 @@ export function TimelineDock({
   const [openTakeMenuClipId, setOpenTakeMenuClipId] = useState<string | null>(null)
   const [editingSubtitleId, setEditingSubtitleId] = useState<string | null>(null)
   const [subtitleDraft, setSubtitleDraft] = useState('')
-  const [showPip, setShowPip] = useState(true)
+  // 客户没亲手开关过时，只在成片里有镜头时才浮出监视器：空序列的占位小窗盖在画布右下角，
+  // 小屏（1024×768）上还会压住别的入口，没有可预览的东西就不该替客户弹出来。
+  const [pipPreference, setPipPreference] = useState<boolean | null>(null)
   const [showDirector, setShowDirector] = useState(false)
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [exportNotice, setExportNotice] = useState<string | null>(null)
@@ -184,6 +186,7 @@ export function TimelineDock({
     [activeSequenceId, sequences],
   )
   const totalDuration = useMemo(() => computeSequenceDuration(activeSequence), [activeSequence])
+  const showPip = pipPreference ?? (activeSequence?.clips.length ?? 0) > 0
   const [fallbackPlayback] = useState<TimelinePlaybackController>(() =>
     createLocalTimelinePlaybackController(totalDuration),
   )
@@ -397,7 +400,7 @@ export function TimelineDock({
           playback={playback}
           resolveMediaUrl={resolveMediaUrl}
           onExpandToSplit={() => setDockMode(1)}
-          onClosePip={() => setShowPip(false)}
+          onClosePip={() => setPipPreference(false)}
           onLocateNode={onLocateNode}
         />
       )}
@@ -543,7 +546,7 @@ export function TimelineDock({
                 aria-label={showPip ? '隐藏悬浮监视器' : '显示悬浮监视器'}
                 aria-pressed={showPip}
                 title="悬浮监视器 (PiP)"
-                onClick={() => setShowPip((open) => !open)}
+                onClick={() => setPipPreference(!showPip)}
               >
                 <PictureInPicture2 size={14} />
               </button>
