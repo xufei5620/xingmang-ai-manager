@@ -4,7 +4,7 @@ import type { NewApiModelPricing } from './new-api-client'
 
 // 运行前检查里的「预计约 $x」（画布完善第 2b 条第 2 步）。价目来自星芒站给这个账号的 /api/pricing，
 // 画布只拿去乘一乘、上屏；扣多少钱照旧是站点算，主进程不信画布算出来的数。历史账号没有按型号的价目，
-// 回 null，画布写「价格未知」。
+// 回 null，画布写「价格暂未获取」。
 
 /** Prices change rarely; one read serves every preflight for this long. */
 export const canvasPriceSnapshotCacheMs = 10 * 60_000
@@ -27,7 +27,7 @@ function canvasModelKind(model: string): string | null {
 /**
  * The canvas's view of the price list: per-call models only. A token-priced
  * model, or one billed by an expression or a plugin, has no per-call number
- * and is left out, so the canvas says 价格未知 for it rather than a wrong price.
+ * and is left out, so the canvas says 价格暂未获取 for it rather than a wrong price.
  * Video is marked an estimate: the relay may scale a call's price by its
  * duration and size.
  */

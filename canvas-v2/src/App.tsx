@@ -293,7 +293,7 @@ import {
   projectRunRecordToNodes,
   selectNodeCandidate,
 } from './runtime/run-projection'
-import { BookmarkPlus, Building2, ChevronDown, Magnet, Unplug, Crosshair, FolderOpen, Focus, History, Image as ImageIcon, LayoutGrid, ListChecks, Map as MapIcon, MessageSquareText, MoreHorizontal, PanelRight, Play, Plus, Redo2, Search, SlidersHorizontal, Sparkles, Undo2, Video, X } from 'lucide-react'
+import { BookmarkPlus, Building2, ChevronDown, Magnet, Unplug, Crosshair, FolderOpen, Focus, History, Image as ImageIcon, LayoutGrid, ListChecks, Map as MapIcon, MessageSquareText, MoreHorizontal, PanelRight, Play, Plus, Redo2, Search, SlidersHorizontal, Sparkles, Trees, Undo2, Video, X } from 'lucide-react'
 import { canvasNodeDocumentRecord, useCanvasDocument } from './store/use-canvas-document'
 import type { InsertionViewportToken } from './store/insertion-viewport-history'
 import type { CanvasDocumentState, CanvasMediaGroups } from './store/canvas-state'
@@ -6754,7 +6754,7 @@ function CanvasWorkspace({
         const pending = { graph, scope, ...(agentExecution ? { agentExecution } : {}) }
         inspectPendingAgentExecution(pending)
         setPendingCanvasRun(pending)
-        setBanner('请确认运行范围和本次额度风险')
+        setBanner('请确认本次运行的范围和费用')
         return
       } catch (error) {
         setBanner(error instanceof Error ? error.message : String(error))
@@ -7045,7 +7045,7 @@ function CanvasWorkspace({
     const current = readWorkshopSetup(), preflight = current?.setup.preflight
     if (!current?.graph || !current.setup.canReviewRun || !preflight) { setWorkshopSetupError('准备条件已变化，请按最新清单补充后重试'); return }
     if (rejectPendingMedia(preflight) || rejectUnavailableGroups(preflight)) { closeWorkshopSetup(); return }
-    closeWorkshopSetup(); setRunPreflight(preflight); setPendingCanvasRun({ graph: current.graph, scope: preflight.scope }); setBanner('请确认运行范围和本次额度风险')
+    closeWorkshopSetup(); setRunPreflight(preflight); setPendingCanvasRun({ graph: current.graph, scope: preflight.scope }); setBanner('请确认本次运行的范围和费用')
   }, [readWorkshopSetup, rejectPendingMedia, rejectUnavailableGroups, closeWorkshopSetup])
 
   const cancel = () => {
@@ -9067,16 +9067,16 @@ function CanvasWorkspace({
         </div>
         <div className="canvas-toolbar-group canvas-toolbar-actions">
           {canvasCapabilities().features.scenarioTemplates && <>
-            <button type="button" className="canvas-icon-command" title="电商创作：材质、风格与商品视角" aria-label="电商创作" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openCommerceCreation}><ImageIcon size={15} /><span>电商创作</span></button>
-            <button type="button" className="canvas-icon-command" title="室内一键渲染：空间、天气与光线" aria-label="室内渲染" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openInteriorCreation}><Building2 size={15} /><span>室内渲染</span></button>
-            <button type="button" className="canvas-icon-command" title="室外渲染、景观、立面、风格与门头改造" aria-label="室外创作" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openExteriorCreation}><Building2 size={15} /><span>室外创作</span></button>
-            <button type="button" className="canvas-icon-command" title="故事板画风、剧情、输入图片与宫格布局" aria-label="故事板" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openStoryboardCreation}><Video size={15} /><span>故事板</span></button>
+            <button type="button" className="canvas-icon-command canvas-labeled-command" title="电商创作：材质、风格与商品视角" aria-label="电商创作" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openCommerceCreation}><ImageIcon size={15} /><span>电商创作</span></button>
+            <button type="button" className="canvas-icon-command canvas-labeled-command" title="室内一键渲染：空间、天气与光线" aria-label="室内渲染" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openInteriorCreation}><Building2 size={15} /><span>室内渲染</span></button>
+            <button type="button" className="canvas-icon-command canvas-labeled-command" title="室外渲染、景观、立面、风格与门头改造" aria-label="室外创作" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openExteriorCreation}><Trees size={15} /><span>室外创作</span></button>
+            <button type="button" className="canvas-icon-command canvas-labeled-command" title="故事板画风、剧情、输入图片与宫格布局" aria-label="故事板" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openStoryboardCreation}><Video size={15} /><span>故事板</span></button>
           </>}
-          {projectCanRun && agentScope && <button type="button" className={`canvas-icon-command canvas-agent-command${agentOpen ? ' is-active' : ''}`} title="Canvas Agent · 描述需求并规划节点" aria-label="Canvas Agent" aria-pressed={agentOpen} onClick={() => { setFocusMode(false); setMediaConfigOpen(false); setQuickInsert(null); setMoreActionsOpen(false); setAgentOpen((open) => !open) }}><Sparkles size={15} /><span>Agent</span></button>}
+          {projectCanRun && agentScope && <button type="button" className={`canvas-icon-command canvas-labeled-command canvas-agent-command${agentOpen ? ' is-active' : ''}`} title="Canvas Agent · 描述需求并规划节点" aria-label="Canvas Agent" aria-pressed={agentOpen} onClick={() => { setFocusMode(false); setMediaConfigOpen(false); setQuickInsert(null); setMoreActionsOpen(false); setAgentOpen((open) => !open) }}><Sparkles size={15} /><span>Agent</span></button>}
           <button
             ref={quickInsertTriggerRef}
             type="button"
-            className="canvas-icon-command canvas-quick-command"
+            className="canvas-icon-command canvas-labeled-command canvas-quick-command"
             title="快速创建 (Ctrl+K)"
             aria-label="快速创建"
             disabled={!projectCanEdit}
@@ -9447,7 +9447,11 @@ function CanvasWorkspace({
           onDelete={deleteSelection}
         />
         })()}
-        {projectCanEdit && nodes.length === 0 && !quickInsert && <div className={`canvas-empty-state${storageMode === 'cloud' ? ' canvas-web-empty' : ''}`}>
+        {projectCanEdit && nodes.length === 0 && !quickInsert && <div className={`canvas-empty-state${storageMode === 'cloud' ? ' canvas-web-empty' : ' canvas-empty-guided'}`}>
+          {storageMode !== 'cloud' && <>
+            <h2 className="canvas-empty-title">开始创作</h2>
+            <p className="canvas-empty-hint">选择模板并填写画面描述即可生成；也可以新建生成节点，自行连接提示词和素材。</p>
+          </>}
           {storageMode === 'cloud' && <>
             <span className="canvas-web-empty-mark" aria-hidden="true">✳</span>
             <span className="canvas-web-empty-eyebrow">YOUR NEXT IDEA STARTS HERE</span>

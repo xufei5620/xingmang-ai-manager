@@ -2442,7 +2442,7 @@ export interface NewApiModelPricing {
 // filtered to the account's usable groups, and `group_ratio` sits next to it at
 // the top level with the account's group-to-group ratios already applied when
 // the request is authenticated. An entry this does not understand is skipped,
-// not fatal: the canvas then shows 价格未知 for that model.
+// not fatal: the canvas then shows 价格暂未获取 for that model.
 export function parseModelPricing(data: unknown, payload: unknown): NewApiModelPricing {
   if (!Array.isArray(data)) throw new Error('价目响应格式异常')
   const models: NewApiModelPrice[] = []

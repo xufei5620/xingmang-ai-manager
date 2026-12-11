@@ -133,8 +133,8 @@ describe('web search preflight and late-result matching', () => {
     value.nodes[1].data = { ...value.nodes[1].data, model: 'gpt-4.1', textWebSearch: true }
     const result = buildCanvasRunPreflight({ graph: value, scope: { kind: 'to-node', nodeId: 'next' }, imageModels: [], videoModels: [], textModels: ['gpt-4.1'] })
     expect(result.canStart).toBe(true)
-    expect(result.items.find((item) => item.nodeId === 'next')?.reason).toBe('这个节点重新生成，会扣费')
-    expect(result.items.find((item) => item.nodeId === 'search')?.reason).toBe('输入跟上次一样就用上次的结果，不一样才重新生成（会扣费）')
+    expect(result.items.find((item) => item.nodeId === 'next')?.reason).toBe('此节点将重新生成，会产生扣费')
+    expect(result.items.find((item) => item.nodeId === 'search')?.reason).toBe('输入与上次相同时沿用上次结果，否则重新生成（会产生扣费）')
     expect(result.warnings.join(' ')).toContain('选中的节点会重新搜索；前面的节点输入没变就用上次的搜索结果，不会重新联网')
     const selection = buildCanvasRunPreflight({ graph: value, scope: { kind: 'selection', nodeIds: ['next'] }, imageModels: [], videoModels: [], textModels: ['gpt-4.1'] })
     expect(selection.items.every((item) => !item.reason?.includes('这个节点重新生成'))).toBe(true)

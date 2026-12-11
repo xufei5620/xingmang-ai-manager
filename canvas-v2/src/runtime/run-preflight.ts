@@ -103,7 +103,7 @@ export interface CanvasRunPreflight {
 }
 
 /**
- * 确认框里「最多扣费生成 N 次」那段话，报价夹在 beforeQuote 和 afterQuote 中间。
+ * 确认框里「最多产生 N 次付费生成」那段话，报价夹在 beforeQuote 和 afterQuote 中间。
  * 要扣费的全是上次的结果还在、没改过的节点时，先说通常不扣，上限放到「万一」后面；
  * 只有一部分是这种节点时照旧先写上限，再说其中几次通常不扣。上限一次都不减，理由见 keptResult。
  */
@@ -111,9 +111,9 @@ export function canvasRunPaidNotice(preflight: Pick<CanvasRunPreflight, 'paidReq
   const paid = preflight.paidRequestCount
   const kept = Math.min(preflight.keptResultRequestCount ?? 0, paid)
   const toNode = preflight.scope.kind === 'to-node'
-  if (kept > 0 && kept === paid) return { beforeQuote: `要扣费的节点上次都出过结果，之后也没改过，这次通常直接用上次的结果，不扣费。万一对不上要重新生成，最多扣费生成 ${paid} 次`, afterQuote: '。' }
-  if (kept > 0) return { beforeQuote: `这次最多扣费生成 ${paid} 次`, afterQuote: `。其中 ${kept} 次是上次出过结果、之后没改过的节点，通常直接用上次的结果，不扣费${toNode ? '；选中的节点会重新生成' : ''}。` }
-  return { beforeQuote: `这次最多扣费生成 ${paid} 次`, afterQuote: `。${toNode ? '选中的节点会重新生成，前面的节点输入没变就用上次的结果。' : '输入跟上次一样的直接用上次的结果，不扣费。'}` }
+  if (kept > 0 && kept === paid) return { beforeQuote: `需付费的节点均已有结果且未修改，本次通常沿用上次结果，不会产生扣费；如需重新生成，最多产生 ${paid} 次付费生成`, afterQuote: '。' }
+  if (kept > 0) return { beforeQuote: `本次最多产生 ${paid} 次付费生成`, afterQuote: `。其中 ${kept} 次对应的节点已有结果且未修改，通常沿用上次结果，不会产生扣费${toNode ? '；选中的节点将重新生成' : ''}。` }
+  return { beforeQuote: `本次最多产生 ${paid} 次付费生成`, afterQuote: `。${toNode ? '选中的节点将重新生成；之前的节点输入未变时沿用上次结果。' : '输入与上次相同的节点将沿用上次结果，不会产生扣费。'}` }
 }
 
 export function selectCanvasRunNodeIds(graph: CanvasRunGraph, scope: CanvasRunScope): Set<string> {
@@ -233,8 +233,8 @@ export function buildCanvasRunPreflight(input: CanvasRunPreflightInput): CanvasR
     // the current input chain. Always disclose the paid-request upper bound.
     let action: CanvasPreflightAction = !paid && !isImageTransformNodeKind(node.kind) && cached.has(node.id) ? 'cached' : 'execute'
     let reason: string | undefined = paid ? input.scope.kind === 'to-node' && input.scope.nodeId === node.id
-      ? '这个节点重新生成，会扣费'
-      : '输入跟上次一样就用上次的结果，不一样才重新生成（会扣费）' : undefined
+      ? '此节点将重新生成，会产生扣费'
+      : '输入与上次相同时沿用上次结果，否则重新生成（会产生扣费）' : undefined
     let reasonCode: CanvasRunPreflightItem['reasonCode']
     if (node.disabled) {
       action = 'skip'
@@ -409,8 +409,8 @@ export function buildCanvasRunPreflight(input: CanvasRunPreflightInput): CanvasR
     const repeatsTargetSearch = scope.kind === 'to-node' && items.some((item) => item.nodeId === scope.nodeId && item.action === 'execute' && item.webSearch)
     warnings.push(`其中 ${webSearchRequestCount} 个文字节点要联网搜索，每个最多搜一次，可能另算搜索费用，价格以来源为准。${repeatsTargetSearch ? '选中的节点会重新搜索；前面的节点输入没变就用上次的搜索结果' : '输入跟上次一样的直接用上次的搜索结果'}，不会重新联网`)
   }
-  if (paidRequestCount > 0) warnings.push(`这次最多扣费生成 ${paidRequestCount} 次；发出去没收到结果的不会自动重发`)
-  if (cacheHitCount > 0) warnings.push(`${cacheHitCount} 个节点用上次的结果`)
+  if (paidRequestCount > 0) warnings.push(`本次最多产生 ${paidRequestCount} 次付费生成；已发出但未返回结果的请求不会自动重发`)
+  if (cacheHitCount > 0) warnings.push(`${cacheHitCount} 个节点沿用上次结果`)
   return {
     scope: structuredClone(input.scope),
     selectedNodeIds: input.graph.nodes.filter((node) => selected.has(node.id)).map((node) => node.id),

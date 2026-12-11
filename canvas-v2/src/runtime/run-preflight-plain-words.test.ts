@@ -48,8 +48,8 @@ describe('run preflight wording', () => {
     }
     expect(inspect({ kind: 'selection', nodeIds: ['cup'] }).warnings[0]).toBe('选中的 1 个节点，连同前面要用到的节点')
     expect(inspect({ kind: 'dirty', nodeIds: ['cup'] }).warnings[0]).toBe('改过的 1 个节点，连同前面要用到的节点')
-    expect(inspect({ kind: 'to-node', nodeId: 'cup' }).items.find((item) => item.nodeId === 'cup')?.reason).toBe('这个节点重新生成，会扣费')
-    expect(inspect({ kind: 'selection', nodeIds: ['cup'] }).warnings).toContain('这次最多扣费生成 1 次；发出去没收到结果的不会自动重发')
+    expect(inspect({ kind: 'to-node', nodeId: 'cup' }).items.find((item) => item.nodeId === 'cup')?.reason).toBe('此节点将重新生成，会产生扣费')
+    expect(inspect({ kind: 'selection', nodeIds: ['cup'] }).warnings).toContain('本次最多产生 1 次付费生成；已发出但未返回结果的请求不会自动重发')
   })
 
   it('says a skipped, unsupported or missing node in front without the word upstream', () => {

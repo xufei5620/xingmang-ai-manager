@@ -634,7 +634,7 @@ export interface CanvasModelPrice {
  * What the run preflight prices with. The host fills it from its own price
  * list; the kernel multiplies and never sends the result anywhere. Models the
  * host cannot price per generation (priced by tokens, say) are left out and
- * show as 价格未知.
+ * show as 价格暂未获取.
  */
 export interface CanvasPriceSnapshot {
   /** By model name. */

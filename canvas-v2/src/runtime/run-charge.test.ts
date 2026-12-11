@@ -117,7 +117,7 @@ describe('canvas run charge', () => {
     expect(canvasRunChargeText(total(0.003, 1))).toBe('不到 $0.01')
     // A request that failed and was not charged really cost nothing.
     expect(canvasRunChargeText(total(0, 1))).toBe('$0.00')
-    expect(canvasRunChargeHint(total(0.18, 3))).toBe('到你账号的用量记录里按请求号对出来的实扣；待核对是没对上的，以用量页为准')
-    expect(canvasRunChargeHint(total(0.8, 1, 0, true))).toBe('到你账号的用量记录里按请求号对出来的实扣；待核对是没对上的，以用量页为准。视频任务站点事后还可能退补，所以标「约」')
+    expect(canvasRunChargeHint(total(0.18, 3))).toBe('按请求编号与您账号用量记录核对的实际扣费；「待核对」表示尚未核对上，以用量记录为准。')
+    expect(canvasRunChargeHint(total(0.8, 1, 0, true))).toBe('按请求编号与您账号用量记录核对的实际扣费；「待核对」表示尚未核对上，以用量记录为准。视频任务事后可能退补，因此标注「约」。')
   })
 })
