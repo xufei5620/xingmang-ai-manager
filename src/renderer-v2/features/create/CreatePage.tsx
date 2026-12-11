@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowLeft, ArrowUpRight, Clapperboard, Film, Infinity as InfinityIcon, Info, Pencil, Trash2, type LucideIcon } from 'lucide-react'
+import { ArrowLeft, ArrowRight, ArrowUpRight, Clapperboard, Film, Infinity as InfinityIcon, Info, Pencil, Trash2, type LucideIcon } from 'lucide-react'
 import { assetThumbnailUrl } from '../../../../electron/asset-thumbnail'
 import type { CanvasProjectListEntry, XingmangApi } from '../../../../electron/ipc-contract'
 import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
@@ -509,7 +509,8 @@ function useStableList<Item>(next: readonly Item[]): readonly Item[] {
 
 // note：卡上那行角标；opens：点了另开一个窗口，角标前带一个往外的箭头（本机合成那张不是开窗口，不带）。
 function StartCard({ icon: Icon, title, body, note, opens = false, onClick, testId }: { icon: LucideIcon, title: string, body: string, note?: string, opens?: boolean, onClick: () => void, testId: string }) {
-  return <button type="button" className="create-card" onClick={onClick} data-testid={testId}>
+  return <button type="button" className="create-card" data-opens={opens ? 'true' : undefined} onClick={onClick} data-testid={testId}>
+    <span className="create-card-arrow" aria-hidden="true">{opens ? <ArrowUpRight size={14} /> : <ArrowRight size={14} />}</span>
     <span className="create-card-icon"><Icon size={18} aria-hidden="true" /></span><strong>{title}</strong><span>{body}</span>
     {note && <small>{opens && <ArrowUpRight size={12} aria-hidden="true" />}{note}</small>}
   </button>

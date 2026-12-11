@@ -189,6 +189,34 @@
   box-shadow: 0 0 0 1.5px var(--gold), var(--surface-focus-shadow);
 }
 
+/* 980px–1280px 窄屏/分屏复核：保证右侧微信客服二维码与两步提交卡都不拥挤。 */
+@media (max-width: 1080px) {
+  .v2-fb-grid {
+    grid-template-columns: minmax(0, 1.35fr) minmax(252px, 1fr);
+    gap: 12px;
+  }
+
+  .v2-fb-support-qr {
+    gap: 12px;
+  }
+
+  .v2-fb-support-qr img {
+    width: 68px;
+    height: 68px;
+  }
+
+  .v2-fb-log-tools > .xm-search {
+    width: 190px;
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 960px) {
+  .v2-fb-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* 1280×760 等小高屏视口（<= 800px）：适度收紧纵向留白与输入框高度，确保核心按钮「复制给客服」稳落首屏。 */
 @media (max-height: 800px) {
   .v2-fb {

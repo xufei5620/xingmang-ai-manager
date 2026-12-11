@@ -91,6 +91,16 @@
 @keyframes v2-tutorial-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(.v2-tutorial-grid, .v2-tutorial-article) { animation: none; }
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(.v2-tutorial-card, .v2-tutorial-card h2, .v2-tutorial-tile, .v2-tutorial-step-links a, .v2-tutorial-progress-dots > button, .v2-tutorial-steps > li) { transition: none; transform: none; }
+@media (max-width: 1080px) {
+  .v2-tutorial-filter > .xm-search { width: 210px; max-width: 100%; }
+  .v2-tutorial-card { padding: 16px; gap: 12px; }
+}
+@media (max-width: 960px) {
+  .v2-tutorial-step-links { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 860px) {
+  .v2-tutorial-grid { grid-template-columns: minmax(0, 1fr); }
+}
 @media (prefers-reduced-motion: reduce) {
   .v2-tutorial-grid, .v2-tutorial-article { animation: none; }
 }

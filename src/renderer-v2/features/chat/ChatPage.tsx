@@ -595,7 +595,7 @@ function ChatView({ api, scope, active, onOpenAccount, openParameters, onParamet
         {draftFiles.length > 0 && <div className="chat-files" data-testid="chat-draft-files">{draftFiles.map((file, index) => <ChatFileCard key={`${index}:${file.name}`} file={file}><Button size="xs" variant="ghost" icon={X} aria-label="移除此文件" title="移除此文件" disabled={pending} onClick={() => chat.removeFile(index)} testId="chat-draft-file-remove" /></ChatFileCard>)}</div>}
         {imagesBlocked && <p className="chat-message-error" role="alert" data-testid="chat-images-unsupported">{imagesBlockedMessage}</p>}
         {filesBlocked && <p className="chat-message-error" role="alert" data-testid="chat-files-image-mode">{modeFilesMessage(conversation.settings.mode)}</p>}
-        <div className="chat-compose-box">
+        <div className="chat-compose-box" data-has-draft={conversation.draft.trim().length > 0 || draftImages.length > 0 || draftFiles.length > 0 ? 'true' : undefined}>
           {/* 出图、出视频的几项选择排在输入框同一行的右边，不另起一行：三档的输入框一样高，下面那排（切换、模型、发送）也不挪
               位置，切换时画面不跳（yoyo 11-30）。一行放不下（窗口很窄、手填宽高）时选择才换到输入框下面。 */}
           <div className="chat-compose-input">

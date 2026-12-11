@@ -4,11 +4,16 @@
 /* 读记录时只有一块「正在加载页面」，跟按需加载那块摆在同一处，不进左边对话列表那一栏；写在 [hidden] 前面，切走时照样藏起来。 */
 .chat-page[data-loading='true'] { display: block; }
 .chat-page[hidden] { display: none; }
-.chat-conversations { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 12px 10px 10px; background: var(--win); box-shadow: inset -1px 0 0 var(--line); }
+.chat-conversations { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 12px 10px 10px; background: linear-gradient(180deg, color-mix(in srgb, var(--panel-2) 42%, transparent), transparent 160px), color-mix(in srgb, var(--rail) 56%, var(--bg)); box-shadow: inset -1px 0 0 var(--surface-hairline); }
 .chat-conversations[hidden] { display: none; }
 .chat-conversations-top { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px; }
-.chat-conversations-top > .xm-btn { width: 100%; }
-.chat-conversation-search { margin: 10px 0 2px; }.chat-conversation-search .xm-search { width: 100%; }
+.chat-conversations-top > .xm-btn { width: 100%; border-radius: 9px; border-color: var(--line-2); background: var(--panel-solid); box-shadow: var(--surface-highlight-top), var(--surface-card-shadow); color: var(--text); transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard), transform var(--motion-instant) var(--ease-spring); }
+.chat-conversations-top > .xm-btn[data-testid='chat-conversation-new'] { background: color-mix(in srgb, var(--soft) 56%, var(--panel-solid)); border-color: var(--soft-line); }
+.chat-conversations-top > .xm-btn[data-testid='chat-conversation-new'] > svg { color: var(--gold-tx); }
+.chat-conversations-top > .xm-btn:hover:not(:disabled) { border-color: var(--soft-line); background: color-mix(in srgb, var(--soft) 72%, var(--panel-solid)); box-shadow: var(--surface-highlight-top), var(--surface-card-hover-shadow); }
+.chat-conversations-top > .xm-btn:active:not(:disabled) { transform: scale(var(--press-scale)); }
+.chat-conversation-search { margin: 10px 0 2px; }.chat-conversation-search .xm-search { width: 100%; border-color: var(--line-2); background: color-mix(in srgb, var(--panel-solid) 86%, var(--bg)); box-shadow: var(--surface-highlight-top); }
+.chat-conversation-search .xm-search:hover:not(:focus-within) { border-color: var(--line-3); }
 /* 搜索框下面那一排「全部 / 对话 / 视频 / 画布」（融合第 1 步）：只看某一类。 */
 .chat-conversation-kinds { margin: 8px 0 4px; }.chat-conversation-kinds .xm-chips { flex-wrap: nowrap; gap: 4px; }.chat-conversation-kinds .xm-chip { height: 24px; padding: 0 9px; font-size: 12px; }
 .chat-conversation-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: 2px 0 6px; scrollbar-width: thin; }
@@ -37,10 +42,10 @@
 .chat-library-entry[data-active='true']::before { content: ''; position: absolute; left: 0; top: 11px; bottom: 11px; width: 3px; border-radius: 2px; background: var(--gold); }
 .chat-library-entry > strong { font-size: 13px; font-weight: 600; }.chat-library-entry > b { color: var(--text-3); font-size: var(--font-micro); font-weight: 500; font-variant-numeric: tabular-nums; }
 .chat-conversations-foot { padding-top: 8px; }.chat-conversations-foot > .xm-btn { color: var(--text-3); }.chat-conversations-foot > .xm-btn:hover:not(:disabled) { color: var(--bad-tx); }
-.chat-conversation { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.chat-conversation { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--glow-top), var(--bg); }
 /* 右边换成一条视频或一个画布项目时，对话这一块只藏不卸（回复照收）。 */
 .chat-conversation[hidden] { display: none; }
-.chat-bar { display: flex; flex: none; align-items: center; gap: 6px; height: 46px; padding: 0 16px 0 12px; box-shadow: inset 0 -1px 0 var(--line); }
+.chat-bar { display: flex; flex: none; align-items: center; gap: 6px; height: 46px; padding: 0 16px 0 12px; box-shadow: inset 0 -1px 0 var(--surface-divider); }
 .chat-bar-leading { display: inline-flex; flex: none; align-items: center; gap: 2px; }
 .chat-bar-back { display: inline-flex; flex: none; align-items: center; gap: 6px; }
 .chat-bar-back::after { content: ''; width: 1px; height: 14px; background: var(--line-2); }
@@ -79,9 +84,10 @@
 .chat-video-missing { margin: 0; padding: 0 16px; color: var(--text-2); font-size: 12px; line-height: 1.6; text-align: center; }.chat-video-hint { margin: 2px 0 0; color: var(--text-3); font-size: 12px; line-height: 1.5; }.chat-video .xm-progress { min-width: 0; }
 .chat-composer { flex: none; display: flex; flex-direction: column; gap: 8px; padding-bottom: 14px; }
 .chat-length-notice { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 10px; background: var(--accent-soft); color: var(--text-2); font-size: 12px; line-height: 1.5; }.chat-length-notice > span { flex: 1; min-width: 0; }.chat-length-notice > .xm-btn { flex: none; }
-.chat-compose-box { display: flex; flex-direction: column; gap: 6px; padding: 10px 10px 8px 14px; border-radius: 14px; corner-shape: squircle; background: var(--panel-solid); box-shadow: inset 0 0 0 1px var(--input-line), var(--surface-card-shadow); transition: box-shadow var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard); }
-.chat-compose-box:hover:not(:focus-within) { box-shadow: inset 0 0 0 1px var(--input-line-hover), var(--surface-card-hover-shadow); }
-.chat-compose-box:focus-within { box-shadow: inset 0 0 0 1.5px var(--focus), var(--control-focus-ring), var(--surface-focus-shadow); }
+.chat-compose-box { display: flex; flex-direction: column; gap: 6px; padding: 10px 10px 8px 14px; border-radius: 16px; corner-shape: squircle; background: var(--panel-solid); box-shadow: inset 0 0 0 1px var(--line-2), var(--surface-highlight-top), var(--surface-card-hover-shadow); transition: box-shadow var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard); }
+.chat-compose-box:hover:not(:focus-within) { box-shadow: inset 0 0 0 1px var(--line-3), var(--surface-highlight-top), var(--surface-focus-shadow); }
+.chat-compose-box[data-has-draft='true']:not(:focus-within) { box-shadow: inset 0 0 0 1px var(--soft-line), var(--surface-highlight-top), var(--surface-focus-shadow); }
+.chat-compose-box:focus-within { box-shadow: inset 0 0 0 1.5px var(--gold), 0 0 0 3px color-mix(in srgb, var(--gold) 15%, transparent), var(--surface-focus-shadow); }
 /* 输入框那一行：出图、出视频的几项选择靠右排在文本框旁边（ChatPage 那段注释说了为什么）。选择是 32 高的小按钮、文本框一行
    约 28 高，上下各收 2 像素，有没有这几项这一行都一样高；文本框至少留 240 宽，再窄选择整组换到下面、还靠右。 */
 .chat-compose-input { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 6px; min-width: 0; }.chat-compose-input > .xm-field { flex: 1 1 240px; min-width: 0; }
@@ -89,6 +95,11 @@
 /* 输入框的框线和焦点圈由外面这个盒子画，里面的文本框不再画一层。文本框照旧从一行高起、随字长到八行再在里面滚。 */
 .chat-page .chat-compose-box textarea, .chat-page .chat-compose-box textarea:is(:hover, :focus, :focus-visible) { field-sizing: content; min-height: calc(1lh + 6px); max-height: calc(8lh + 6px); overflow-y: auto; width: 100%; padding: 3px 0; border: 0; outline: none; background: transparent; color: var(--text); resize: none; font: inherit; font-size: 14px; line-height: 1.6; box-shadow: none; }
 .chat-compose-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }.chat-compose-bar .xm-segment { flex: none; padding: 2px; }.chat-compose-bar .xm-segment button { height: 26px; padding: 0 10px; font-size: 12.5px; }.chat-compose-actions { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.chat-compose-actions > .xm-btn[data-testid='chat-send'] { border-radius: 10px; transition: transform var(--motion-instant) var(--ease-spring), box-shadow var(--motion-fast) var(--ease-standard), opacity var(--motion-fast) var(--ease-standard), filter var(--motion-fast) var(--ease-standard); }
+.chat-compose-actions > .xm-btn[data-testid='chat-send']:disabled { opacity: .34; box-shadow: none; }
+.chat-compose-actions > .xm-btn[data-testid='chat-send']:not(:disabled) { box-shadow: var(--pri-sh), 0 0 0 1px color-mix(in srgb, var(--gold) 36%, transparent); }
+.chat-compose-actions > .xm-btn[data-testid='chat-send']:hover:not(:disabled) { filter: brightness(1.06); transform: translateY(var(--hover-lift)); }
+.chat-compose-actions > .xm-btn[data-testid='chat-send']:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .chat-model-picker { display: inline-flex; min-width: 0; max-width: 260px; }.chat-model-picker .xm-btn { max-width: 100%; border-color: var(--surface-hairline); background: var(--panel-2); color: var(--text); }.chat-model-picker .xm-btn:hover:not(:disabled) { border-color: var(--line-2); background: var(--panel-hover); }.chat-model-picker .xm-btn > span { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }.chat-model-picker .xm-btn > span > span { display: inline-flex; }.chat-model-picker .chat-model-name { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .chat-image-custom { display: inline-flex; align-items: center; gap: 6px; }.chat-image-custom .xm-field { width: 84px; }.chat-image-custom input:not([type='checkbox']) { height: var(--control-xs); min-height: var(--control-xs); font-size: var(--font-small-compact); }.chat-image-custom > span { color: var(--text-3); }
 .chat-files { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }.chat-bubble > .chat-files { margin-bottom: 6px; }.chat-file { display: inline-flex; align-items: center; gap: 6px; max-width: 320px; min-height: 30px; padding: 4px 6px 4px 10px; border: 1px solid var(--line); border-radius: 9px; corner-shape: squircle; background: var(--panel-solid); box-shadow: var(--surface-card-shadow); color: var(--text-2); font-size: 12px; animation: chat-draft-enter var(--motion-fast) var(--ease-spring) both; transition: border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard); }.chat-file:hover { border-color: var(--line-2); }.chat-file > svg { flex: none; color: var(--gold-tx); }.chat-file-name { min-width: 0; overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }.chat-file small { flex: none; color: var(--text-3); font-size: 11px; white-space: nowrap; }
@@ -103,7 +114,11 @@
 .chat-draft-image > .xm-btn:hover:not(:disabled) { background: var(--bad-soft); border-color: var(--bad); color: var(--bad-tx); }
 @keyframes chat-draft-enter { from { opacity: 0; transform: translateY(4px) scale(.94); } to { opacity: 1; transform: none; } }
 .chat-compose-foot { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 18px; color: var(--text-3); font-size: var(--font-micro); text-align: center; }
-.chat-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 90px 24px 48px; text-align: center; }.chat-empty h2 { margin: 4px 0 0; font-size: 16px; font-weight: 600; text-wrap: balance; }.chat-empty p { max-width: 380px; margin: 0; color: var(--text-3); font-size: 13px; line-height: 1.6; }.chat-empty-examples { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 6px; }
+.chat-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 90px 24px 48px; text-align: center; }.chat-empty h2 { margin: 4px 0 0; font-size: 16px; font-weight: 600; text-wrap: balance; }.chat-empty p { max-width: 380px; margin: 0; color: var(--text-3); font-size: 13px; line-height: 1.6; }.chat-empty-examples { display: flex; flex-wrap: wrap; justify-content: center; gap: 7px 8px; max-width: 660px; margin-top: 6px; }
+/* 提示词示例芯片：去除刺眼亮灰直角框，升级为 Claude.ai / Raycast 级柔和胶囊微卡。 */
+.chat-empty-examples > .xm-btn { height: 30px; padding: 0 13px; border-radius: 999px; corner-shape: round; border-color: transparent; background: color-mix(in srgb, var(--panel-solid) 78%, transparent); box-shadow: inset 0 0 0 1px var(--surface-hairline), var(--surface-highlight-top); color: var(--text-2); font-size: 12.5px; font-weight: 450; transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
+.chat-empty-examples > .xm-btn:hover:not(:disabled) { border-color: var(--soft-line); background: color-mix(in srgb, var(--soft) 68%, var(--panel-solid)); box-shadow: 0 6px 16px -8px var(--glow), var(--surface-highlight-top); color: var(--text); transform: translateY(var(--hover-lift)); }
+.chat-empty-examples > .xm-btn:active:not(:disabled) { transform: scale(var(--press-scale)); }
 /* 不是智能对话或已经打了字：例句藏起来，地方照占（ChatPage 里 examplesShown 那句说了为什么）。 */
 .chat-empty-examples[data-shown='false'] { visibility: hidden; }
 /* 起始页下面还有「从这里开始」的卡时，上面少留点空。 */
@@ -116,10 +131,10 @@
    一样描金边。只有两个（这个账号出不了视频）时每个还是三个并排时那么宽、放在中间。窗口矮时跟着起始页一起收紧。 */
 .chat-start-modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(176px, 1fr)); gap: 10px; width: 100%; max-width: 660px; margin-top: calc(8px - var(--chat-start-squeeze, 0px) / 40); }
 .chat-start-modes:has(> .chat-start-mode:nth-child(2):last-child) { max-width: 433px; }
-.chat-start-mode { display: flex; align-items: center; gap: 10px; min-width: 0; padding: calc(12px - var(--chat-start-squeeze, 0px) / 40) 14px; border: 0; border-radius: 12px; corner-shape: squircle; background: var(--panel-solid); box-shadow: inset 0 0 0 1px var(--line), var(--surface-card-shadow); color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: background var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
-.chat-start-mode:hover { background: var(--panel-hover); box-shadow: inset 0 0 0 1px var(--soft-line), var(--surface-card-hover-shadow); }
+.chat-start-mode { display: flex; align-items: center; gap: 10px; min-width: 0; padding: calc(12px - var(--chat-start-squeeze, 0px) / 40) 14px; border: 0; border-radius: 12px; corner-shape: squircle; background: var(--panel-solid); box-shadow: inset 0 0 0 1px var(--surface-hairline), var(--surface-card-shadow); color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: background var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
+.chat-start-mode:hover { background: color-mix(in srgb, var(--panel-solid) 86%, var(--soft)); box-shadow: inset 0 0 0 1px var(--soft-line), var(--surface-card-hover-shadow); transform: translateY(var(--hover-lift)); }
 .chat-start-mode:active { transform: scale(var(--press-scale)); }
-.chat-start-mode[aria-pressed='true'] { background: var(--soft); box-shadow: inset 0 0 0 1.5px var(--gold), var(--surface-card-shadow); }
+.chat-start-mode[aria-pressed='true'] { background: radial-gradient(240px 100px at 0% 0%, var(--glow), transparent 72%), color-mix(in srgb, var(--soft) 58%, var(--panel-solid)); box-shadow: inset 0 0 0 1.5px var(--gold), var(--surface-card-shadow); }
 .chat-start-mode-icon { display: grid; place-items: center; flex: none; width: calc(34px - var(--chat-start-squeeze, 0px) / 25); height: calc(34px - var(--chat-start-squeeze, 0px) / 25); border-radius: 10px; corner-shape: squircle; background: var(--soft); box-shadow: inset 0 0 0 1px var(--soft-line); color: var(--gold); }
 .chat-start-mode-text { display: grid; gap: 2px; min-width: 0; }
 .chat-start-mode-text > strong { font-size: 14px; font-weight: 600; }
@@ -128,9 +143,14 @@
 @keyframes chat-spin { to { transform: rotate(360deg); } }
 [data-window-idle='true'] :is(.chat-generating > svg, .chat-shiny-text) { animation-play-state: paused; }
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(.chat-generating > svg, .chat-draft-image, .chat-file) { animation: none; }
-:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(.chat-compose-box, .chat-draft-image, .chat-draft-image img, .chat-draft-image > .xm-btn, .chat-start-mode) { transition: none; transform: none; }
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(.chat-compose-box, .chat-compose-actions > .xm-btn[data-testid='chat-send'], .chat-conversations-top > .xm-btn, .chat-empty-examples > .xm-btn, .chat-draft-image, .chat-draft-image img, .chat-draft-image > .xm-btn, .chat-start-mode) { transition: none; transform: none; }
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .chat-shiny-text { animation: none; background: none; -webkit-background-clip: border-box; background-clip: border-box; color: var(--text-2); }
 :root:is(.hc, [data-contrast='high']) .chat-shiny-text { animation: none; background: none; -webkit-background-clip: border-box; background-clip: border-box; color: var(--text); }
+:root:is(.hc, [data-contrast='high']) .chat-conversations { background: var(--win); box-shadow: inset -1px 0 0 var(--line); }
+:root:is(.hc, [data-contrast='high']) .chat-conversation { background: var(--bg); }
+:root:is(.hc, [data-contrast='high']) .chat-bar { box-shadow: inset 0 -1px 0 var(--line); }
+:root:is(.hc, [data-contrast='high']) :is(.chat-conversations-top > .xm-btn, .chat-conversation-search .xm-search, .chat-empty-examples > .xm-btn) { border-color: var(--line-2); background: var(--panel-solid); box-shadow: none; color: var(--text); }
+:root:is(.hc, [data-contrast='high']) .chat-compose-box { box-shadow: inset 0 0 0 1px var(--line-2); }
 :root:is(.hc, [data-contrast='high']) .chat-compose-box:focus-within { box-shadow: inset 0 0 0 2px var(--focus); }
 @media (prefers-reduced-motion: reduce) {
   .chat-generating > svg, .chat-draft-image, .chat-file { animation: none; }

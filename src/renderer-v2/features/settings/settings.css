@@ -1,6 +1,30 @@
 /* 设置页 PowerToys SettingsCard 质感、分组标题图标徽章、「已自动保存 ✓」微胶囊与 3 档动效手感选择器。
    全部色彩与阴影走 tokens.css 语义变量，深浅与高对比度自动适配。 */
 
+[data-page-id='settings'] .v2-business-settings-grid {
+  gap: 28px;
+}
+
+[data-page-id='settings'] .v2-settings-side {
+  gap: 14px;
+}
+
+[data-page-id='settings'] .v2-settings-side .xm-search {
+  height: 34px;
+  border-radius: 9px;
+  border-color: var(--line-2);
+  background: var(--panel-solid);
+  box-shadow: var(--surface-card-shadow);
+}
+
+[data-page-id='settings'] .v2-settings-side .xm-search:hover:not(:focus-within) {
+  border-color: var(--line-3);
+}
+
+[data-page-id='settings'] .v2-business-subnav {
+  gap: 3px;
+}
+
 [data-page-id='settings'] .v2-settings-panel {
   gap: 14px;
 }
@@ -71,7 +95,7 @@
 }
 
 [data-page-id='settings'] .v2-settings-section {
-  padding: 8px 4px 2px;
+  padding: 10px 4px 3px;
 }
 
 [data-page-id='settings'] .v2-settings-section h3 {
@@ -111,7 +135,7 @@
 }
 
 [data-page-id='settings'] .v2-settings-panel .xm-setting-row:not(.is-wide):hover {
-  background: var(--panel-hover);
+  background: color-mix(in srgb, var(--panel-hover) 44%, transparent);
 }
 
 [data-page-id='settings'] .v2-settings-panel .xm-setting-row strong {
@@ -125,6 +149,10 @@
 }
 
 [data-page-id='settings'] .v2-business-subnav button {
+  position: relative;
+  height: 35px;
+  padding: 0 11px;
+  border-radius: 9px;
   transition:
     background var(--motion-fast) var(--ease-standard),
     color var(--motion-fast) var(--ease-standard),
@@ -132,8 +160,30 @@
     transform var(--motion-instant) var(--ease-spring);
 }
 
+[data-page-id='settings'] .v2-business-subnav button:hover:not(.is-active) {
+  background: color-mix(in srgb, var(--panel-hover) 62%, transparent);
+}
+
+[data-page-id='settings'] .v2-business-subnav button.is-active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: var(--gold);
+}
+
 [data-page-id='settings'] .v2-business-subnav button:active {
   transform: scale(var(--press-scale));
+}
+
+@media (max-width: 1060px) {
+  [data-page-id='settings'] .v2-business-settings-grid {
+    grid-template-columns: 172px minmax(0, 1fr);
+    gap: 20px;
+  }
 }
 
 /* 「交互动效手感」行在减动效开启时柔和标注提示，仍可预设偏好。 */
@@ -167,6 +217,15 @@
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) [data-page-id='settings'] :is(.xm-card, .xm-setting-row, .v2-business-subnav button) {
   transition: none;
   transform: none;
+}
+
+:root:is(.hc, [data-contrast='high']) [data-page-id='settings'] .v2-settings-panel .xm-setting-row:not(.is-wide):hover {
+  background: var(--panel-hover);
+}
+
+:root:is(.hc, [data-contrast='high']) [data-page-id='settings'] .v2-settings-side .xm-search {
+  border-color: var(--line-3);
+  box-shadow: none;
 }
 
 :root:is(.hc, [data-contrast='high']) .v2-settings-autosaved {
