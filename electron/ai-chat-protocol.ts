@@ -1,4 +1,15 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
+import {
+  GEMINI_IMAGE_MODEL_PATTERN,
+  GPT_IMAGE_MODEL_PATTERN,
+  GROK_IMAGE_MODEL_PATTERN,
+  IMAGE_EDIT_ONLY_MODEL_PATTERN,
+  IMAGES_API_MODEL_PATTERNS,
+  isLegacyGeminiImageModel,
+  JIMENG_MODEL_PATTERN,
+  supportsImageModelMask,
+  type ImageModelFamily,
+} from './ai-image-model-catalog'
 
 /**
  * 聊天里附带的文字类文件（Fable 第二轮 Q2）：一条消息最多几个，所有文件合起来最多读多少字。
@@ -79,7 +90,7 @@ export type AiChatParameters = {
 export type ImageQuality = 'low' | 'medium' | 'high' | 'auto'
 export type ImageResolution = '1K' | '2K' | '4K'
 // images-api：名字规则认出来的别家出图型号（seedream、Flux、通义等），走 Images API、尺寸交给服务定。
-export type ImageModelProvider = 'gpt-image' | 'gemini-image' | 'jimeng' | 'grok-image' | 'images-api'
+export type ImageModelProvider = ImageModelFamily
 export type VideoModelProvider = 'grok-video' | 'minimax-h3'
 export type MiniMaxVideoMode = 't2va' | 'i2va' | 'fl2va' | 'l2va' | 'ref2va'
 export type MiniMaxVideoResolution = '480p' | '720p'
@@ -121,6 +132,8 @@ export type ImageModelCapability = {
   resolutions: readonly ImageResolution[]
   defaultResolution: ImageResolution
   supportsEdits: boolean
+  /** G22：独立蒙版局部重绘能力位，仅已实测透传 mask 的型号为 true，避免误降级为整图重绘。 */
+  supportsMask: boolean
   unavailableReason?: string
 }
 
@@ -317,7 +330,7 @@ const GPT_IMAGE_2_SIZES_BY_RESOLUTION: Readonly<Record<Exclude<ImageResolution, 
   },
 }
 
-type ImagePresetDefinition = Omit<ImageModelCapability, 'model' | 'source'>
+type ImagePresetDefinition = Omit<ImageModelCapability, 'model' | 'source' | 'supportsMask'>
 
 const IMAGE_PRESET_DEFINITIONS = {
   'gemini-3.1-flash-image': {
@@ -426,31 +439,9 @@ const IMAGES_API_IMAGE_DEFINITION: ImagePresetDefinition = {
 }
 
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/
-const GPT_IMAGE_MODEL_PATTERN = /^gpt-image-[a-z0-9][a-z0-9._-]*$/i
-const JIMENG_MODEL_PATTERN = /^jimeng_[a-z0-9][a-z0-9_]*$/i
-const GROK_IMAGE_MODEL_PATTERN = /^grok-imagine-image(?:-[a-z0-9][a-z0-9._-]*)?$/i
 // grok-imagine-video-2 这类同名新版本按 Grok 视频认（#1059）：走的还是同一个接口、同样 1–15 秒；
 // 型号都来自账号自己的列表，账号列不出的照样用不了。
 const GROK_VIDEO_MODEL_PATTERN = /^grok-imagine-video(?:-[a-z0-9][a-z0-9._-]*)?$/i
-// 站上新上的 Gemini 出图型号（nano-banana-2、nano-banana-pro、gemini-3-pro-image-preview 这类）照 gemini-3.1-flash-image
-// （谷歌 2026-12 起的 gemini-nano-banana-3、gemini-nano-banana-2.1 名字里没有 -image，前缀 gemini- 照认，yoyo 12-10）
-// 的接法走对话接口。规则跟画图技能认 Nano Banana 的同一条（xingmang-ai-skill.ts 的 GEMINI_IMAGE_MODEL_PATTERN，测试钉住）。
-// 对话接口要出图，站上 new-api 的「支持出图的 Gemini 模型」表里得有它映射到的上游型号：默认就有 gemini-2.5-flash-image、
-// gemini-3-pro-image(-preview)、gemini-3.1-flash-image(-preview)（rc.44 的 setting/model_setting/gemini.go 核过）。
-const GEMINI_IMAGE_MODEL_PATTERN = /^(?:(?:gemini-)?nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
-const LEGACY_GEMINI_IMAGE_MODEL_PATTERN = /^(?:gemini-[12][.-]|nano-banana$)/i
-// 走 Images API、尺寸交给服务定的别家出图型号。名字照 new-api 自己认出图型号的那张表（rc.44 的 common/model.go
-// ImageGenerationModels：dall-e、imagen-、qwen-image、z-image、万相 t2i、flux）再加豆包 seedream（new-api 测渠道时
-// 也按 seedream 走生图接口）。万相 wan2.6-image 必须带参考图，不收；改图型号（qwen-image-edit 这类）同样不收。
-const IMAGES_API_MODEL_PATTERNS = [
-  /^dall-e(?:-|$)/i,
-  /^imagen-/i,
-  /(?:^|\/)(?:qwen-image|z-image)(?:$|[-_.])/i,
-  /^wanx?\d+(?:\.\d+)?-t2i(?:$|[-_.])/i,
-  /(?:^|[/_-])flux(?:[-.]|$)/i,
-  /(?:^|[/_-])seedream(?:$|[-_.\d])/i,
-]
-const IMAGE_EDIT_ONLY_MODEL_PATTERN = /(?:^|[-_.])edit(?:$|[-_.\d])/i
 const IMAGE_SIZE_PATTERN = /^(\d{3,4})x(\d{3,4})$/
 const MINIMAX_VIDEO_MODEL_PATTERN = /^minimax-h3-(?:mini|fast|base)$/
 // 站上新出的视频型号（minimax-h3-pro、sora-2 之类）上面认不出，不能拿去生成视频；
@@ -503,6 +494,7 @@ function createImageCapability(
     ...definition,
     model,
     source,
+    supportsMask: supportsImageModelMask(model),
     sizePolicy: definition.sizePolicy.kind === 'allow-list'
       ? { ...definition.sizePolicy, values: [...definition.sizePolicy.values] }
       : { ...definition.sizePolicy },
@@ -514,7 +506,7 @@ function createImageCapability(
 /** 名字规则认得出的出图型号用哪份能力；认不出返回 null。 */
 function resolveFamilyImageDefinition(model: string): ImagePresetDefinition | null {
   if (GEMINI_IMAGE_MODEL_PATTERN.test(model)) {
-    return LEGACY_GEMINI_IMAGE_MODEL_PATTERN.test(model)
+    return isLegacyGeminiImageModel(model)
       ? LEGACY_GEMINI_IMAGE_DEFINITION
       : IMAGE_PRESET_DEFINITIONS['gemini-3.1-flash-image']
   }

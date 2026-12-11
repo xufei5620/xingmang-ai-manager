@@ -686,6 +686,37 @@ describe('AI image service', () => {
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 
+  it('G22: refuses non-empty masks on every model without supportsMask before asset reads or network dispatch', async () => {
+    const fetchImpl = vi.fn(async () => response({ data: [{ b64_json: 'aGVsbG8=' }] })) as unknown as typeof fetch
+    const { service, assets } = setup(fetchImpl)
+    const id = 'a'.repeat(43)
+    const png = vi.fn(async () => new Uint8Array(8))
+    const unsupportedModels = [
+      'gemini-3.1-flash-image',
+      'nano-banana-pro',
+      'nano-banana-3',
+      'grok-imagine-image',
+      'jimeng_high_aes_general_v21_L',
+      'gpt-image-2.5-flare',
+      'gpt-image-2.6-flare',
+      'dall-e-3',
+    ]
+    for (const [index, model] of unsupportedModels.entries()) {
+      await expect(service.edit(4, {
+        requestId: `mask-g22-${index}`,
+        group: '生图分组',
+        model,
+        prompt: '局部重绘',
+        sourceAssetIds: [id],
+        expectedUserId: 7,
+        mask: { width: 64, height: 48, png },
+      }), model).rejects.toThrow('当前模型尚未接通蒙版局部修改，请选择支持的 GPT Image 模型；不会改为整图生成')
+    }
+    expect(assets.readOwned).not.toHaveBeenCalled()
+    expect(png).not.toHaveBeenCalled()
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
   it('rejects image edits across accounts and invalid asset lists before network dispatch', async () => {
     const fetchImpl = vi.fn(async () => response({ data: [{ b64_json: 'aGVsbG8=' }] })) as unknown as typeof fetch
     const { service, assets } = setup(fetchImpl)
