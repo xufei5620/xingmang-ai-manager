@@ -218,7 +218,7 @@ test('writes every entry with its version, license, source and full license text
 test('registers by hand what no build step can see, each with text read from the repository', () => {
   const extras = buildBundledExtras(projectRoot)
   const byName = Object.fromEntries(extras.map((extra) => [extra.name.split(' ')[0], extra]))
-  assert.deepEqual(Object.keys(byName).sort(), ['@lobehub/icons', 'Antigravity', 'Chromium', 'DeepSeek', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'onnxruntime-common', 'onnxruntime-web'])
+  assert.deepEqual(Object.keys(byName).sort(), ['@lobehub/icons', 'Antigravity', 'Chromium', 'DeepSeek', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'jpeg-js', 'onnxruntime-common', 'onnxruntime-web'])
   assert.equal(byName.Electron.version, require('../node_modules/electron/package.json').version)
   assert.match(byName.Electron.texts[0].text, /Electron contributors/)
   assert.match(byName['@lobehub/icons'].texts[0].text, /LobeHub/)
@@ -242,6 +242,9 @@ test('registers by hand what no build step can see, each with text read from the
   assert.match(byName['onnxruntime-web'].texts[1].text, /Eigen/)
   assert.equal(byName['Real-ESRGAN'].license, 'BSD-3-Clause')
   assert.match(byName['Real-ESRGAN'].texts[0].text, /Xintao Wang/)
+  assert.equal(byName['jpeg-js'].version, '0.4.4')
+  assert.equal(byName['jpeg-js'].license, 'BSD-3-Clause')
+  assert.match(byName['jpeg-js'].texts[0].text, /Eugene Ware/)
 })
 
 test('refuses to register onnxruntime license files from another version than the installed runtime', (t) => {
@@ -251,6 +254,7 @@ test('refuses to register onnxruntime license files from another version than th
     'canvas-v2/src/vendor/opencv-grabcut/manifest.json', 'canvas-v2/src/vendor/opencv-grabcut/LICENSES.txt',
     'bundled-catalog/codex-models/NOTICE', 'bundled-catalog/codex-models/LICENSE',
     'bundled-catalog/antigravity-zh-CN/LICENSE',
+    'bundled-skills/xingmang-ai/scripts/jpeg-js-LICENSE.txt',
     'bundled-catalog/image-upscale/manifest.json', 'bundled-catalog/image-upscale/LICENSE',
     'bundled-catalog/image-upscale/LICENSE.onnxruntime', 'bundled-catalog/image-upscale/ThirdPartyNotices.onnxruntime.txt',
     'node_modules/onnxruntime-web/package.json', 'node_modules/onnxruntime-common/package.json',
