@@ -17,7 +17,6 @@ describe('codex-remote bootstrap availability', () => {
   it('allows ordinary accounts on macOS and Linux', () => {
     expect(resolveCodexRemoteAvailability('darwin', { mode: 'trusted-only' }, () => 501)).toBeNull()
     expect(resolveCodexRemoteAvailability('linux', { mode: 'same-user' }, () => 1000)).toBeNull()
-    expect(resolveCodexRemoteAvailability('darwin', { mode: 'same-user' }, undefined)).toBeNull()
   })
 
   it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0)('uses process.getuid by default on POSIX', () => {
