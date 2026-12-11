@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type PointerEvent as ReactPointerEvent,
+} from 'react'
 import {
   ChevronLeft,
   ChevronRight,
@@ -17,12 +25,13 @@ import {
   computeSequenceDuration,
   formatTimecode,
   isSafeCanvasPreviewUrl,
+  parseTimelinePlaybackState,
   resolveActiveClipAtTime,
   resolveActiveSubtitleAtTime,
+  serializeTimelinePlaybackState,
   type PersistedTimelineClip,
   type PersistedWorkflowSequence,
   type TimelinePlaybackController,
-  type TimelinePlaybackState,
 } from './timeline-dock-types'
 
 export interface TimelineMonitorProps {
@@ -54,7 +63,16 @@ export function TimelineMonitor({
   onClosePip,
   onLocateNode,
 }: TimelineMonitorProps) {
-  const [playState, setPlayState] = useState<TimelinePlaybackState>(() => playback.getState())
+  const subscribePlayState = useCallback(
+    (onStoreChange: () => void) => playback.subscribeState(() => onStoreChange()),
+    [playback],
+  )
+  const getPlayStateKey = useCallback(
+    () => serializeTimelinePlaybackState(playback.getState()),
+    [playback],
+  )
+  const playStateKey = useSyncExternalStore(subscribePlayState, getPlayStateKey, getPlayStateKey)
+  const playState = useMemo(() => parseTimelinePlaybackState(playStateKey), [playStateKey])
   const [activeClip, setActiveClip] = useState<PersistedTimelineClip | null>(() =>
     resolveActiveClipAtTime(sequence, playback.getTime()),
   )
@@ -75,11 +93,6 @@ export function TimelineMonitor({
 
   const fps = sequence?.fps ?? 30
   const totalDuration = computeSequenceDuration(sequence)
-
-  useEffect(() => {
-    setPlayState(playback.getState())
-    return playback.subscribeState((next) => setPlayState(next))
-  }, [playback])
 
   // 高频时间订阅直接驱动时间码 ref，仅当命中片段或字幕发生变化时才触发轻量 state 更新，避免 60fps 重绘整树。
   useEffect(() => {

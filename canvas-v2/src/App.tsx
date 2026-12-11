@@ -7067,7 +7067,7 @@ function CanvasWorkspace({
     nodes: nodes.map(toWorkflowNode),
     edges: edges.map(toWorkflowEdge),
     viewport: { ...viewport },
-    ...(timelinePersisted.sequences?.length ? {
+    ...(typeof timelinePersisted !== 'undefined' && timelinePersisted.sequences?.length ? {
       sequences: timelinePersisted.sequences,
       ...(timelinePersisted.activeSequenceId ? { activeSequenceId: timelinePersisted.activeSequenceId } : {}),
     } : {}),

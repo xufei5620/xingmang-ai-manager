@@ -71,21 +71,12 @@ export function CanvasTimelineDockHost({
   onAppendDirectorGraph,
   onBanner,
 }: CanvasTimelineDockHostProps) {
-  const storeRef = useRef<ReturnType<typeof createTimelineStore> | null>(null)
-  if (!storeRef.current) {
-    storeRef.current = createTimelineStore(persisted.sequences, persisted.activeSequenceId)
-  }
-  const store = storeRef.current
-
-  const lowEnd = useMemo(() => detectLowEndDevice(), [])
-  const playbackStoreRef = useRef<ReturnType<typeof createPlaybackStore> | null>(null)
-  if (!playbackStoreRef.current) {
-    playbackStoreRef.current = createPlaybackStore({
-      durationSeconds: store.getSnapshot().totalDurationSeconds,
-      lowEndMode: lowEnd,
-    })
-  }
-  const playbackStore = playbackStoreRef.current
+  const [lowEnd] = useState(() => detectLowEndDevice())
+  const [store] = useState(() => createTimelineStore(persisted.sequences, persisted.activeSequenceId))
+  const [playbackStore] = useState(() => createPlaybackStore({
+    durationSeconds: store.getSnapshot().totalDurationSeconds,
+    lowEndMode: lowEnd,
+  }))
   const playbackController = useMemo(() => adaptPlaybackStoreToController(playbackStore), [playbackStore])
 
   const [snapshot, setSnapshot] = useState<TimelineStoreSnapshot>(() => store.getSnapshot())

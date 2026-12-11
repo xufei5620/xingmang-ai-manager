@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -48,7 +49,9 @@ import {
   formatTimecode,
   nextTimelineDockMode,
   nextTransitionKind,
+  parseTimelinePlaybackState,
   resolveTimelineKeyboardAction,
+  serializeTimelinePlaybackState,
   timelineDockModeLabels,
   timelineShortcutLegend,
   transitionKindLabels,
@@ -60,7 +63,6 @@ import {
   type TimelineDockMode,
   type TimelineExportState,
   type TimelinePlaybackController,
-  type TimelinePlaybackState,
   type TimelinePoolItem,
   type TimelineSelection,
   type TimelineTakeOption,
@@ -182,16 +184,24 @@ export function TimelineDock({
     [activeSequenceId, sequences],
   )
   const totalDuration = useMemo(() => computeSequenceDuration(activeSequence), [activeSequence])
-  const durationRef = useRef(totalDuration)
-  durationRef.current = totalDuration
+  const [fallbackPlayback] = useState<TimelinePlaybackController>(() =>
+    createLocalTimelinePlaybackController(totalDuration),
+  )
+  useEffect(() => {
+    fallbackPlayback.setDuration?.(totalDuration)
+  }, [fallbackPlayback, totalDuration])
+  const playback = externalPlayback ?? fallbackPlayback
 
-  const fallbackPlaybackRef = useRef<TimelinePlaybackController | null>(null)
-  if (!fallbackPlaybackRef.current) {
-    fallbackPlaybackRef.current = createLocalTimelinePlaybackController(() => durationRef.current)
-  }
-  const playback = externalPlayback ?? fallbackPlaybackRef.current
-
-  const [playState, setPlayState] = useState<TimelinePlaybackState>(() => playback.getState())
+  const subscribePlayState = useCallback(
+    (onStoreChange: () => void) => playback.subscribeState(() => onStoreChange()),
+    [playback],
+  )
+  const getPlayStateKey = useCallback(
+    () => serializeTimelinePlaybackState(playback.getState()),
+    [playback],
+  )
+  const playStateKey = useSyncExternalStore(subscribePlayState, getPlayStateKey, getPlayStateKey)
+  const playState = useMemo(() => parseTimelinePlaybackState(playStateKey), [playStateKey])
   const miniTimecodeRef = useRef<HTMLSpanElement | null>(null)
   const playheadRef = useRef<HTMLDivElement | null>(null)
   const resizeDragRef = useRef<{ startY: number; startHeightPx: number; viewportH: number; moved: boolean } | null>(null)
@@ -210,11 +220,6 @@ export function TimelineDock({
     if (controlledMode === undefined) setUncontrolledMode(next)
     onModeChange?.(next)
   }, [controlledMode, onModeChange])
-
-  useEffect(() => {
-    setPlayState(playback.getState())
-    return playback.subscribeState((next) => setPlayState(next))
-  }, [playback])
 
   // 60fps 独立高频订阅：直接操纵播放头 translate3d 与极简条时间码 DOM，0 React 重渲染！
   useEffect(() => {

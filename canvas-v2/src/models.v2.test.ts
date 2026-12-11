@@ -45,10 +45,13 @@ describe('canvas media model capabilities', () => {
     })).toContain('模型「Nano Banana 2」不支持这个图片尺寸')
     expect(validateImageModelOptions({
       model: preset.id, operation: 'edit', referenceImageCount: 1,
-    })).toEqual([])
+    }, v2EquivalentCapabilities)).toEqual([])
     expect(validateImageModelOptions({
       model: preset.id, operation: 'edit', referenceImageCount: 1, hasMask: true,
-    })).toContain('当前模型尚未接通蒙版局部修改，请选择支持的 GPT Image 模型；不会改为整图生成')
+    }, v2EquivalentCapabilities)).toContain('当前模型尚未接通蒙版局部修改，请选择支持的 GPT Image 模型；不会改为整图生成')
+    expect(validateImageModelOptions({
+      model: preset.id, operation: 'edit', referenceImageCount: 1,
+    })).toContain('模型「Nano Banana 2」不支持图片编辑')
   })
 
   it('exposes native clarity tiers only where the provider supports them', () => {
