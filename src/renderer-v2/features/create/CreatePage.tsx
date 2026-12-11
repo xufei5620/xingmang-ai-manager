@@ -1,9 +1,9 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowUpRight, Clapperboard, Film, Infinity as InfinityIcon, Pencil, Trash2, type LucideIcon } from 'lucide-react'
+import { ArrowLeft, ArrowRight, ArrowUpRight, Clapperboard, Film, Infinity as InfinityIcon, Info, Pencil, Trash2, type LucideIcon } from 'lucide-react'
 import { assetThumbnailUrl } from '../../../../electron/asset-thumbnail'
 import type { CanvasProjectListEntry, XingmangApi } from '../../../../electron/ipc-contract'
 import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
-import { Button, Confirm, Dialog, Input, Notice, useToast } from '../../ui'
+import { Button, Confirm, Dialog, Input, Notice, Pill, useToast } from '../../ui'
 import { dollars } from '../../business-common'
 import { useLatestRequest } from '../../latest-request'
 import { useSharedBalanceSelector } from '../app/balance-context'
@@ -15,7 +15,7 @@ import { chatAssetSaveErrorMessage, type ChatSite } from '../chat/state'
 import { createVideoStudioCatalogCache } from '../video-studio/catalog-cache'
 import { cleanVideoStudioItemName, maxVideoStudioItemNameLength, maxVideoStudioProjects, videoStudioItemName, type VideoStudioItem } from '../video-studio/library'
 import { useVideoStudioPriceList, videoStudioPerCallUsd, videoStudioQuoteText } from '../video-studio/prices'
-import { appendVideoStudioClip, canAddVideoStudioShot, createVideoStudioProjectFromClip, createVideoStudioProjectFromClips, videoStudioDraftProgress, type VideoStudioClipSource } from '../video-studio/project'
+import { appendVideoStudioClip, canAddVideoStudioShot, createVideoStudioProjectFromClip, createVideoStudioProjectFromClips, isVideoStudioProjectEmpty, videoStudioDraftProgress, type VideoStudioClipSource } from '../video-studio/project'
 import { videoStudioErrorMessage } from '../video-studio/useVideoStudio'
 import { useVideoStudioLibrary, useVideoStudioSession } from '../video-studio/useVideoStudioLibrary'
 import type { VideoStudioAccess, VideoStudioLibraryPicker } from '../video-studio/VideoStudioPage'
@@ -174,6 +174,7 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   const canvasTargets = useSameCanvasTargets(canvasIntakeProjects(canvas.projects))
 
   const openItem = session.openId ? library.get(session.openId) : null
+  const openItemBlankDraft = isBlankUnsavedVideoDraft(openItem, library.items)
   const openName = openItem ? videoStudioItemName(openItem) : ''
   const videoShown = selected?.kind === 'video' && selected.id === session.openId && Boolean(openItem)
   const project = selected?.kind === 'canvas' ? canvas.projects.find((entry) => entry.id === selected.id) ?? null : null
@@ -307,10 +308,17 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     creatingCanvasRef.current = true
     setCreatingCanvas(true)
     const ticket = owner.capture()
-    bridge.createCanvasProject().then((created) => {
+    bridge.createCanvasProject().then(async (created) => {
       if (!ticket()) return
-      void canvas.refresh()
-      return onOpenCanvasProject(created.projectId).then((opened) => { if (ticket() && !opened) toast.show(newCanvasNotOpenedMessage(created.projectName), 'ok') })
+      const refreshed = await canvas.refresh()
+      if (!ticket()) return
+      if ((refreshed ?? canvasProjectsRef.current).some((entry) => entry.id === created.projectId)) {
+        setLibraryOpen(false)
+        setSelected({ kind: 'canvas', id: created.projectId })
+      }
+      const opened = await onOpenCanvasProject(created.projectId)
+      if (!ticket()) return
+      toast.show(opened ? `已新建「${created.projectName}」，正在画布窗口中打开` : newCanvasNotOpenedMessage(created.projectName), 'ok')
     }, (reason) => { if (ticket()) toast.show(newCanvasErrorMessage(reason), 'bad', { label: '打开画布', onSelect: (dismiss) => { dismiss(); onOpenCanvas() } }) }).finally(() => {
       creatingCanvasRef.current = false
       setCreatingCanvas(false)
@@ -368,16 +376,17 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   useEffect(() => { if (!active && pickingRef.current) closePicking() }, [active])
   useEffect(() => () => settlePicking(pickingRef.current), [])
 
-  function renderVideoPane(headerLeading?: ReactNode) {
+  function renderVideoPane(headerLeading?: ReactNode, onBack?: () => void) {
+    const back = onBack ?? leave
     return <>
       {openItem && <div className="chat-conversation create-pane" hidden={!videoShown} data-testid="create-video-pane">
-        <header className="chat-bar">{headerLeading}<strong title={openName} data-testid="create-video-name">{openName}</strong><div className="chat-bar-actions">
-          <Button icon={Pencil} variant="ghost" size="sm" aria-label="重命名" title="重命名" onClick={() => startRename(openItem.id)} testId="create-video-rename" />
-          <Button icon={Trash2} variant="ghost" size="sm" aria-label="删除此视频" title="删除此视频" disabled={session.busy} onClick={() => setRemoving(openItem.id)} testId="create-video-remove" />
+        <header className="chat-bar">{headerLeading}<span className="chat-bar-back"><Button icon={ArrowLeft} variant="ghost" size="sm" aria-label="返回创作起始页" title="返回创作起始页" onClick={back} testId="create-video-back">返回创作</Button></span><span className="chat-bar-badge"><Pill tone="neutral">视频</Pill></span><strong title={openName} data-testid="create-video-name">{openName}</strong><div className="chat-bar-actions">
+          <Button icon={Pencil} variant="ghost" size="sm" aria-label="重命名" title={openItemBlankDraft ? '填写想法后可重命名' : '重命名'} disabled={openItemBlankDraft} onClick={() => { if (!openItemBlankDraft) startRename(openItem.id) }} testId="create-video-rename" />
+          <Button icon={Trash2} variant="ghost" size="sm" aria-label="删除此视频" title={openItemBlankDraft ? '尚未保存的新视频无需删除' : session.busy ? '视频正在处理中，暂不可删除' : '删除此视频'} disabled={session.busy || openItemBlankDraft} onClick={() => { if (!openItemBlankDraft) setRemoving(openItem.id) }} testId="create-video-remove" />
         </div></header>
         <div className="create-studio"><Suspense fallback={<PageLoading />}>
           <VideoStudioPage key={`${openItem.id}:${library.revision(openItem.id)}`} bridge={bridge} accountScope={accountScope} site={site} access={videoAccess} active={active && videoShown}
-            source={library.source(openItem.id)} onBusyChange={session.setBusy} onOpenAccount={chat.onOpenAccount} library={studioLibrary} options={studioOptions} />
+            source={library.source(openItem.id)} onBusyChange={session.setBusy} onOpenAccount={chat.onOpenAccount} library={studioLibrary} options={studioOptions} defaultCollapseIdea />
         </Suspense></div>
       </div>}
     </>
@@ -426,10 +435,10 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
         const actions: CreateLibraryActions = { openFolder, openConversation: context.openConversation, openFilm: showVideo, openCanvasProject: showCanvasProject, reuseImage: context.reuseImage, animateImage: context.animateImage, copyImage, saveImage, saveVideo, openVideo: openVideoFile, addClip: addLibraryClip, addToCanvas: addImageToCanvas, upscale: context.upscale }
         return <>
         {/* 画布项目那一块也由这里摆：它下面「此项目中的作品」点开以后要用对话这边的东西（把图放进输入框）。 */}
-        {project && <CanvasProjectPane project={project} opening={opening === project.id} onOpen={() => openCanvasProject(project.id)} headerLeading={context.headerLeading}>
+        {project && <CanvasProjectPane project={project} opening={opening === project.id} onOpen={() => openCanvasProject(project.id)} headerLeading={context.headerLeading} onBack={context.onBack ?? leave}>
           <CanvasProjectWorks key={project.id} bridge={bridge} active={active} projectId={project.id} conversations={context.conversations} films={videos} videoReady={context.canAnimate} videoFilms={films} canvasProjects={canvasTargets} actions={actions} />
         </CanvasProjectPane>}
-        {libraryOpen && <CreateLibraryPane library={assets} conversations={context.conversations} films={videos} videoReady={context.canAnimate} videoFilms={films} canvasProjects={canvasTargets} actions={actions} headerLeading={context.headerLeading} />}
+        {libraryOpen && <CreateLibraryPane library={assets} conversations={context.conversations} films={videos} videoReady={context.canAnimate} videoFilms={films} canvasProjects={canvasTargets} actions={actions} headerLeading={context.headerLeading} onBack={context.onBack ?? leave} />}
         {active && picking && <LibraryPicker key={picking.kind} bridge={bridge} kind={picking.kind === 'image' ? 'image' : 'video'} limit={picking.kind === 'film' ? videoStudioPlanLimits.maximumShots : 1}
           conversations={context.conversations} films={videos} onPick={finishPicking} onClose={closePicking} />}
         </>
@@ -450,6 +459,12 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
 }
 
 const noVideos: readonly VideoStudioItem[] = []
+
+/** 刚新建、尚未保存落盘进左栏列表的空白视频草稿：不应对着空气删或重命名。 */
+export function isBlankUnsavedVideoDraft(item: VideoStudioItem | null, listed: readonly VideoStudioItem[]): boolean {
+  if (!item) return false
+  return !listed.some((candidate) => candidate.id === item.id) && isVideoStudioProjectEmpty(item.project)
+}
 
 /** 「添加到视频」菜单里的一行：名字、几个镜头；放满了的点不了。没写分镜的那句跟左边那一列用同一个出处，两处不会说得不一样。 */
 export function createVideoFilm(item: VideoStudioItem): ChatVideoFilm {
@@ -494,7 +509,8 @@ function useStableList<Item>(next: readonly Item[]): readonly Item[] {
 
 // note：卡上那行角标；opens：点了另开一个窗口，角标前带一个往外的箭头（本机合成那张不是开窗口，不带）。
 function StartCard({ icon: Icon, title, body, note, opens = false, onClick, testId }: { icon: LucideIcon, title: string, body: string, note?: string, opens?: boolean, onClick: () => void, testId: string }) {
-  return <button type="button" className="create-card" onClick={onClick} data-testid={testId}>
+  return <button type="button" className="create-card" data-opens={opens ? 'true' : undefined} onClick={onClick} data-testid={testId}>
+    <span className="create-card-arrow" aria-hidden="true">{opens ? <ArrowUpRight size={14} /> : <ArrowRight size={14} />}</span>
     <span className="create-card-icon"><Icon size={18} aria-hidden="true" /></span><strong>{title}</strong><span>{body}</span>
     {note && <small>{opens && <ArrowUpRight size={12} aria-hidden="true" />}{note}</small>}
   </button>
@@ -521,9 +537,9 @@ export function CreateStartCards({ video, clips = false, onVideo, onCanvas, onCl
  * 点了一个画布项目：封面、名字、什么时候改过、「打开画布」，下面是这个项目里做出来的（children，融合第 5 步）。
  * 项目名是画布那边写的，这里只当一行字显示；封面只拿到一个作品编号，图由主进程按当前账号认过才给。
  */
-export function CanvasProjectPane({ project, opening, onOpen, now, headerLeading, children }: { project: CanvasProjectListEntry, opening: boolean, onOpen: () => void, now?: number, headerLeading?: ReactNode, children?: ReactNode }) {
+export function CanvasProjectPane({ project, opening, onOpen, now, headerLeading, onBack, children }: { project: CanvasProjectListEntry, opening: boolean, onOpen: () => void, now?: number, headerLeading?: ReactNode, onBack?: () => void, children?: ReactNode }) {
   return <div className="chat-conversation create-pane" data-testid="create-canvas-pane">
-    <header className="chat-bar">{headerLeading}<strong title={project.name}>{project.name}</strong></header>
+    <header className="chat-bar">{headerLeading}{onBack && <span className="chat-bar-back"><Button icon={ArrowLeft} variant="ghost" size="sm" aria-label="返回创作起始页" title="返回创作起始页" onClick={onBack} testId="create-canvas-back">返回创作</Button></span>}<span className="chat-bar-badge"><Pill tone="neutral">画布</Pill></span><strong title={project.name}>{project.name}</strong></header>
     <div className="create-canvas">
       <div className="create-canvas-card">
         <CanvasProjectCover key={project.cover?.assetId ?? ''} cover={project.cover} />
@@ -535,7 +551,7 @@ export function CanvasProjectPane({ project, opening, onOpen, now, headerLeading
         </div>
       </div>
       {children}
-      <p className="create-quiet">重命名、复制、归档和删除请在画布窗口的「项目中心」中操作。</p>
+      <div className="create-canvas-manage-note"><Info size={14} aria-hidden="true" /><p className="create-quiet">重命名、复制、归档和删除请在画布窗口的「项目中心」中操作。</p></div>
     </div>
   </div>
 }

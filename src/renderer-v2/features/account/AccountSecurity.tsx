@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react'
-import { KeyRound, LogOut, Monitor, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react'
-import { Button, Card, Dialog, Input, ListRow, Pill, SettingRow, useToast } from '../../ui'
+import { KeyRound, LogOut, Monitor, RefreshCw, ShieldCheck, Trash2, TriangleAlert } from 'lucide-react'
+import { Button, Card, Dialog, Empty, Input, ListRow, Pill, SettingRow, useToast } from '../../ui'
 import { ListState, ResultNotice, useOperation, useRefreshRequest, useResource } from '../../business-common'
 import { accountSiteId, accountSupports } from '../../account-context'
 import type { V2Bridge } from '../../types'
@@ -164,32 +164,39 @@ function Devices({ api, onChanged, refreshRequest }: { api: V2Bridge; onChanged:
       </div>
       <ResultNotice {...operation} />
       <Card padding="none" testId="account-security-devices">
-        <ListState
-          page="devices"
-          noun="登录设备"
-          loading={resource.loading}
-          error={resource.error}
-          count={resource.data?.length ?? 0}
-          retry={() => void resource.reload()}
-          emptyTitle="登录设备获取失败"
-          emptyDescription="请点击「重新加载」。"
-          action={<Button size="sm" icon={RefreshCw} onClick={() => void resource.reload()} testId="devices-empty-retry">重新加载</Button>}
-        >
-          {resource.data?.map((session) => {
-            const name = describeLoginDevice(session.userAgent)
-            return (
-              <ListRow
-                key={session.sid}
-                icon={Monitor}
-                title={name}
-                desc={deviceActivityText(session, now)}
-                actions={session.current
-                  ? <Pill tone="accent">当前设备</Pill>
-                  : <Button size="sm" variant="ghost" icon={Trash2} onClick={() => setRevoke({ sid: session.sid, name })}>下线此设备</Button>}
-              />
-            )
-          })}
-        </ListState>
+        {!resource.loading && !resource.error && !(resource.data?.length) ? (
+          <Empty
+            testId="devices-empty"
+            icon={TriangleAlert}
+            title="登录设备获取失败"
+            description="请点击「重新加载」。"
+            action={<Button size="sm" icon={RefreshCw} onClick={() => void resource.reload()} testId="devices-empty-retry">重新加载</Button>}
+          />
+        ) : (
+          <ListState
+            page="devices"
+            noun="登录设备"
+            loading={resource.loading}
+            error={resource.error}
+            count={resource.data?.length ?? 0}
+            retry={() => void resource.reload()}
+          >
+            {resource.data?.map((session) => {
+              const name = describeLoginDevice(session.userAgent)
+              return (
+                <ListRow
+                  key={session.sid}
+                  icon={Monitor}
+                  title={name}
+                  desc={deviceActivityText(session, now)}
+                  actions={session.current
+                    ? <Pill tone="accent">当前设备</Pill>
+                    : <Button size="sm" variant="ghost" icon={Trash2} onClick={() => setRevoke({ sid: session.sid, name })}>下线此设备</Button>}
+                />
+              )
+            })}
+          </ListState>
+        )}
       </Card>
       <Dialog
         open={Boolean(revoke)}
@@ -285,7 +292,7 @@ export function AccountSecurity({
               onClick={() => void operation.execute('forget-remembered-login', () => api.setRememberedAccountLogin(null, remembered.siteId), rememberedLoginForgottenMessage)}
               testId="account-security-remember"
             >
-              清掉
+              清除已存密码
             </Button>
           )}
         />

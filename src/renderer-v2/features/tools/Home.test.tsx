@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { Home, bootstrapNoticeExpiresAt, cliHooksAutoRepairedText, homeMoneyNotice, homeToolRequest, homeWalletEmpty, hookRepairsToAnnounce, lowBalanceText, parseAnnouncedHookRepairs, pickFirstRunTool, recentResumeOffered, type HomeProps } from './Home'
+import { Home, bootstrapNoticeExpiresAt, cliHooksAutoRepairedText, formatHomeWeekTooltip, homeMoneyNotice, homeToolGridClass, homeToolRequest, homeWalletEmpty, homeWeekTooltipEdge, hookRepairsToAnnounce, lowBalanceText, parseAnnouncedHookRepairs, pickFirstRunTool, recentResumeOffered, spotlightDisabled, type HomeProps } from './Home'
 import { presentTools, type ToolboxSnapshot } from './model'
 import type { ProviderId } from '../../../../electron/ipc-contract'
 import type { ToolboxPartitionFailure, ToolsApi } from './api'
@@ -1771,7 +1771,7 @@ describe('renderer-v2 home balance for subscription customers', () => {
 
   it('writes the minus sign in front of the dollar sign on the balance card and keeps the notice in step', () => {
     const markup = render({}, undefined, { balance: { ...empty, quota: -15_000, displayAmount: -0.03 } })
-    expect(markup).toMatch(/data-testid="home-balance"[^>]*>-\$0\.03</)
+    expect(markup).toMatch(/data-testid="home-balance"[^>]*><span class="xm-tabular-nums">-\$0\.03<\/span><\/strong>/)
     expect(markup).toContain('当前账号已欠费 $0.03，请充值后继续使用')
     expect(markup).not.toContain('$-0.03')
     expect(markup).not.toContain('当前账号余额是 $0')
@@ -2244,7 +2244,7 @@ describe('renderer-v2 home v4 top cards', () => {
 
   it('draws no day count and no warning on the balance card while the subscription is unread', () => {
     const markup = render({}, undefined, { account, accountScope: scope, balance: balance(0), api: api(14), subscriptionUnknown: true })
-    expect(markup).toContain('data-testid="home-balance">$0.00<')
+    expect(markup).toContain('data-testid="home-balance"><span class="xm-tabular-nums">$0.00</span></strong>')
     expect(markup).not.toContain('data-testid="home-balance-days"')
     expect(markup).not.toContain('data-testid="home-low-balance"')
     expect(markup).not.toContain('余额已用尽')
@@ -2273,7 +2273,7 @@ describe('renderer-v2 home v4 top cards', () => {
 
   it('shows the balance, how many days it lasts and one bar per day of the last week', () => {
     const markup = render({}, undefined, { account, accountScope: scope, balance: balance(21), supportsUsageTrend: true, api: api(14, [1, 2, 0, 3, 2, 4, 2]) })
-    expect(markup).toContain('data-testid="home-balance">$21.00<')
+    expect(markup).toContain('data-testid="home-balance"><span class="xm-tabular-nums">$21.00</span></strong>')
     expect(markup).toContain('按近期用量预计可用 10 天')
     expect(markup).toContain('近 7 天花费')
     expect(markup).toContain('<b>$14.00</b>')
@@ -2549,5 +2549,55 @@ describe('renderer-v2 home Antigravity cards', () => {
     const hero = markup.slice(markup.indexOf('data-testid="home-hero"'), markup.indexOf('data-testid="home-recent-card"'))
     expect(hero).toContain('正在安装 Claude Code…')
     expect(hero).toContain('data-testid="home-hero-cancel"')
+  })
+
+  it('keeps tool grids on the unified four-column class across 1-4 card counts', () => {
+    expect(homeToolGridClass(1)).toBe('v2-home-tool-grid')
+    expect(homeToolGridClass(2)).toBe('v2-home-tool-grid')
+    expect(homeToolGridClass(3)).toBe('v2-home-tool-grid')
+    expect(homeToolGridClass(4)).toBe('v2-home-tool-grid')
+    const missing = { ...cliStatus, installed: false, version: null, path: null, installDirectory: null }
+    const base = snapshot({ claude: cliStatus, codex: cliStatus, grok: missing, gemini: missing })
+    const threeInstalled = {
+      ...base,
+      platform: { platform: 'windows', cliInstall: { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' }, codexDesktop: { install: 'managed', launch: true, uninstall: true } },
+      system: { ...base.system, desktopApps: { codex: { ...cliStatus, appVersion: '1.0.0' } } },
+    } as unknown as ToolboxSnapshot
+    const workbuddy = {
+      tool: 'workbuddy', installed: false, version: null, path: null, installDirectory: null, running: false,
+      installSupported: false, launchSupported: false, detectionError: null, installHint: null,
+    } as unknown as HomeProps['externalClients'][number]
+    const markup = render({}, undefined, { snapshot: threeInstalled, externalClients: [workbuddy] })
+    expect(markup).toContain('data-testid="home-tools-installed"><h3 class="v2-home-tool-group-title">已安装</h3><div class="v2-home-tool-grid">')
+    expect(markup).toContain('安装 WorkBuddy 后，星芒将自动关联当前账号')
+    expect(markup).toContain('data-testid="tool-workbuddy-install-note"')
+  })
+
+  it('wires spotlight surface classes on hero and balance cards and disables spotlight on low-end, reduced-motion or high-contrast roots', () => {
+    const markup = render({})
+    expect(markup).toContain('class="v2-home-hero v2-spotlight-surface"')
+    expect(markup).toContain('class="v2-home-balance v2-spotlight-surface"')
+    const makeRoot = (dataset: Record<string, string>, classes: string[] = []) => ({
+      dataset,
+      classList: { contains: (name: string) => classes.includes(name) } as DOMTokenList,
+    })
+    expect(spotlightDisabled(null)).toBe(true)
+    expect(spotlightDisabled(makeRoot({}))).toBe(false)
+    expect(spotlightDisabled(makeRoot({ lowEnd: 'true' }))).toBe(true)
+    expect(spotlightDisabled(makeRoot({ reducedMotion: 'true' }))).toBe(true)
+    expect(spotlightDisabled(makeRoot({ systemReducedMotion: 'true' }))).toBe(true)
+    expect(spotlightDisabled(makeRoot({ reduceMotion: '1' }))).toBe(true)
+    expect(spotlightDisabled(makeRoot({}, ['hc']))).toBe(true)
+  })
+
+  it('formats Home 7-day spend tooltip labels and avoids clipping at both chart edges', () => {
+    const start = new Date(2026, 9, 8, 0, 0, 0).getTime()
+    expect(formatHomeWeekTooltip({ start, usd: 1.2 }, false)).toEqual({ label: '10月8日 周四', amount: '$1.20' })
+    expect(formatHomeWeekTooltip({ start, usd: 0.48 }, true)).toEqual({ label: '今天 · 10月8日', amount: '$0.48' })
+    expect(homeWeekTooltipEdge(0, 7)).toBe('left')
+    expect(homeWeekTooltipEdge(1, 7)).toBe('near-left')
+    expect(homeWeekTooltipEdge(3, 7)).toBe('center')
+    expect(homeWeekTooltipEdge(5, 7)).toBe('near-right')
+    expect(homeWeekTooltipEdge(6, 7)).toBe('right')
   })
 })

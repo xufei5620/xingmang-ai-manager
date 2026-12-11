@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FocusEvent, type MouseEvent, type ReactNode } from 'react'
 import { ArrowRight, ArrowUpRight, Bell, CircleHelp, CreditCard, Download, Gauge, Images, LogOut, Moon, PanelLeft, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Sun, Zap, type LucideIcon } from 'lucide-react'
-import { Button, Coachmark, Dialog, Input, Logo, Tooltip, focusable } from '../../ui'
+import { AnimatedMoney, AnimatePresence, Button, Coachmark, Dialog, Input, Logo, ShinyText, Tooltip, focusable, m, resolveMotionSpring } from '../../ui'
 import { shellNavigation, shellTour, type ShellNavigationEntry } from '../../registry/shell'
 import { pageRegistry, type PageId } from '../../registry/pages'
 import { accountTabs, type SettingsItem, type UpdateSidebarEntry } from '../../registry/business'
@@ -13,7 +13,9 @@ import type { EnvironmentStatus } from '../app/environment-status'
 import { balanceRunwayMeter, balanceRunwayText, type BalanceRunway } from '../app/balance-runway'
 import { readLocalPreference, writeLocalPreference } from '../app/preferences'
 import { rowFocusEvent } from '../app/row-focus'
-import type { SystemSnapshot } from '../../../../electron/ipc-contract'
+import { isBackShortcut } from '../app/useAppNavigation'
+import type { RendererRestartWork, SystemSnapshot } from '../../../../electron/ipc-contract'
+import { activeRestartWork, subscribeBackgroundWork } from '../../background-work'
 import type { PackageSite } from '../../../../electron/package-site'
 import { networkLocationLabel, networkStatusLabel } from './network'
 import { balanceFailureLabel, balanceStatusText, type BalanceStatusView } from './balance-status'
@@ -32,6 +34,8 @@ interface AccountView extends BalanceStatusView {
   /** 正在恢复上次的登录（pending）或连不上、等着自动重试（retrying）：头像换成空白，金额位放占位条。 */
   restoring?: 'pending' | 'retrying'
   balance?: string
+  /** 账户余额数值（美元），供左下账号卡做单字符滚轮动画；缺省时自动尝试解析 balance 字符串。 */
+  balanceAmount?: number | null
   /** 「订阅：剩余 $X · M 月 D 日到期」，只进状态栏余额的悬停说明；没有能用的订阅时缺省。 */
   subscription?: string
   /** 账号卡名字下面的套餐小标签：订阅名，没有订阅写「按量付费」；缺省 = 不挂。 */
@@ -43,6 +47,8 @@ interface AccountView extends BalanceStatusView {
 interface Adapter {
   /** section 是那一页里要落的分页、分组或教程主题；缺省 = 只跳页。 */
   navigate?(page: PageId, section?: string): void
+  /** 返回上一页（Windows/Linux Alt+←，macOS ⌘[）；缺省 = 不启用快捷键返回。 */
+  goBack?(): void
   /** 顶部搜索什么都没搜到时，把输入的字带去教程页接着搜。 */
   searchTutorial?(query: string): void
   /** 当前账号能看到的个人中心分页；缺省 = 全部。 */
@@ -89,6 +95,8 @@ interface ShellProps {
   /** 环境好不好：绿点「环境正常」、橙点「N 项需要处理」、灰点「环境待检测」；断网时状态栏写「没网」。 */
   environment?: EnvironmentStatus
   balance?: string
+  /** 账户余额数值（美元），供左下账号卡做单字符滚轮动画；缺省时自动尝试解析 balance 字符串。 */
+  balanceAmount?: number | null
   version?: string
   /** 星芒有新版本：available = 还没装（「有新版本」），ready = 下好了（「新版已下好，点这里安装」）；侧栏「设置」跟着挂小点。 */
   update?: 'available' | 'ready'
@@ -146,6 +154,150 @@ export function commandShortcutHint(item: CommandResult, platform: 'win' | 'mac'
   }
   if (item.key === 'page:settings') return `${mod},`
   return undefined
+}
+
+export type CommandFilterMode = 'all' | 'action' | 'page'
+
+export function parseCommandPrefix(rawQuery: string): { mode: CommandFilterMode; term: string } {
+  const trimmedStart = rawQuery.trimStart()
+  if (trimmedStart.startsWith('>') || trimmedStart.startsWith('＞')) {
+    return { mode: 'action', term: trimmedStart.slice(1).trim() }
+  }
+  if (trimmedStart.startsWith('/') || trimmedStart.startsWith('／')) {
+    return { mode: 'page', term: trimmedStart.slice(1).trim() }
+  }
+  return { mode: 'all', term: rawQuery.trim() }
+}
+
+const emptyActionPriority: readonly string[] = [
+  'action:recharge',
+  'action:usage',
+  'action:check',
+  'action:theme',
+  'action:open-canvas',
+  'action:create-library',
+  'action:help',
+  'action:chat-parameters',
+  'action:log',
+]
+
+const emptyPagePriority: readonly PageId[] = [
+  'home', 'chat', 'extensions', 'settings', 'sessions', 'remote', 'tutorial', 'health', 'feedback', 'skills',
+]
+
+/**
+ * 面向命令面板展示层的结果整理（不改变底层 searchCommands 契约）：
+ * 1. 支持 `>`（操作/工具）与 `/`（页面跳转）前缀过滤；
+ * 2. 修复 G-P2-3：空态把高频核心操作与首页/创作/插件/设置排在前列，把「运行日志」沉在操作组末尾；
+ * 3. 修复 G-P2-3：有关键词时去重指向同一落点的几乎重名条目（例如搜「充值」不再重复列出「充值」与「充值订阅」）。
+ */
+export function prepareCommandPaletteResults(
+  rawResults: readonly CommandResult[],
+  rawQuery: string,
+  recentPages: readonly PageId[],
+): CommandResult[] {
+  const { mode, term } = parseCommandPrefix(rawQuery)
+  let list = rawResults.filter((item) => {
+    if (mode === 'action') return item.group === 'action' || item.group === 'tool'
+    if (mode === 'page') return item.group === 'page'
+    return true
+  })
+  if (!term) {
+    const actions = list.filter((item) => item.group === 'action').sort((left, right) => {
+      const l = emptyActionPriority.indexOf(left.key)
+      const r = emptyActionPriority.indexOf(right.key)
+      return (l === -1 ? 99 : l) - (r === -1 ? 99 : r)
+    })
+    const pages = list.filter((item) => item.group === 'page').sort((left, right) => {
+      const lRecent = recentPages.indexOf(left.page)
+      const rRecent = recentPages.indexOf(right.page)
+      if (lRecent !== rRecent) return (lRecent === -1 ? 99 : lRecent) - (rRecent === -1 ? 99 : rRecent)
+      const lCore = emptyPagePriority.indexOf(left.page)
+      const rCore = emptyPagePriority.indexOf(right.page)
+      return (lCore === -1 ? 99 : lCore) - (rCore === -1 ? 99 : rCore)
+    })
+    const rest = list.filter((item) => item.group !== 'action' && item.group !== 'page')
+    return [...actions, ...pages, ...rest]
+  }
+  const tokens = term.toLocaleLowerCase().split(/\s+/).filter(Boolean)
+  const seenTargets = new Map<string, CommandResult>()
+  const deduped: CommandResult[] = []
+  for (const item of list) {
+    if (!item.action && item.section) {
+      const targetKey = `${item.page}#${item.section}`
+      const existing = seenTargets.get(targetKey)
+      if (existing && existing.group === 'action' && item.group === 'account') {
+        const existingLower = existing.label.toLocaleLowerCase()
+        const itemLower = item.label.toLocaleLowerCase()
+        const hasUniqueMatch = tokens.some((word) => itemLower.includes(word) && !existingLower.includes(word))
+        if (!hasUniqueMatch) continue
+      }
+      if (!existing) seenTargets.set(targetKey, item)
+    }
+    deduped.push(item)
+  }
+  return deduped
+}
+
+export function highlightCommandParts(label: string, rawQuery: string): Array<{ text: string; hit: boolean }> {
+  const { term } = parseCommandPrefix(rawQuery)
+  if (!term) return [{ text: label, hit: false }]
+  const words = [...new Set(term.toLocaleLowerCase().split(/\s+/).filter(Boolean))].sort((a, b) => b.length - a.length)
+  if (!words.length) return [{ text: label, hit: false }]
+  const lower = label.toLocaleLowerCase()
+  const marks = new Uint8Array(label.length)
+  for (const word of words) {
+    let from = 0
+    while (from < lower.length) {
+      const index = lower.indexOf(word, from)
+      if (index === -1) break
+      marks.fill(1, index, index + word.length)
+      from = index + word.length
+    }
+  }
+  const parts: Array<{ text: string; hit: boolean }> = []
+  let start = 0
+  while (start < label.length) {
+    const hit = marks[start] === 1
+    let end = start + 1
+    while (end < label.length && (marks[end] === 1) === hit) end += 1
+    parts.push({ text: label.slice(start, end), hit })
+    start = end
+  }
+  return parts
+}
+
+const backgroundWorkCatalog: Record<RendererRestartWork, { label: string; page: PageId }> = {
+  'video-compose': { label: '正在合成视频成片', page: 'chat' },
+  'video-image': { label: '正在生成分镜图片', page: 'chat' },
+  chat: { label: 'AI 正在生成内容', page: 'chat' },
+}
+
+export function describeBackgroundCapsule(
+  kinds: readonly RendererRestartWork[],
+  activePage: PageId,
+): { label: string; count: number; page: PageId } | null {
+  const priority: readonly RendererRestartWork[] = ['video-compose', 'video-image', 'chat']
+  const away = priority
+    .filter((kind) => kinds.includes(kind))
+    .map((kind) => backgroundWorkCatalog[kind])
+    .filter((entry) => entry.page !== activePage)
+  if (!away.length) return null
+  const lead = away[0]
+  return {
+    label: away.length > 1 ? `${lead.label} · 等 ${away.length} 项` : lead.label,
+    count: away.length,
+    page: lead.page,
+  }
+}
+
+function parseDollarBalance(text?: string): number | null {
+  if (!text) return null
+  const match = text.trim().match(/^(-)?\s*\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)$/)
+  if (!match) return null
+  const value = Number.parseFloat(match[2].replaceAll(',', ''))
+  if (!Number.isFinite(value)) return null
+  return match[1] ? -value : value
 }
 
 function useNarrowWindow() {
@@ -237,6 +389,13 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
   const scroll = useRef(new Map<PageId, number>())
   const shownPage = useRef<PageId | null>(null)
   const [pageAnnouncement, setPageAnnouncement] = useState('')
+  const [pageEnterTick, setPageEnterTick] = useState<'a' | 'b' | null>(null)
+  const [backgroundKinds, setBackgroundKinds] = useState<RendererRestartWork[]>([])
+  useEffect(() => {
+    setBackgroundKinds(activeRestartWork())
+    return subscribeBackgroundWork(() => setBackgroundKinds(activeRestartWork()))
+  }, [])
+  const backgroundCapsule = describeBackgroundCapsule(backgroundKinds, activePage)
   useEffect(() => {
     recentPagesRef.current = [activePage, ...recentPagesRef.current.filter((id) => id !== activePage)].slice(0, 4)
   }, [activePage])
@@ -256,24 +415,13 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
       rootStyle.removeProperty('--v2-notification-offset')
     }
   }, [notification])
-  const rawResults = searchCommands(query, {
+  const commandPrefix = parseCommandPrefix(query)
+  const rawResults = searchCommands(commandPrefix.term, {
     accountTabVisible: adapter.accountTabVisible, pageVisible: adapter.pageVisible, settingsItemVisible: adapter.settingsItemVisible,
     theme: adapter.toggleTheme ? theme : undefined, signedIn: account.signedIn && Boolean(adapter.logout), tools: adapter.tools,
   }, tutorialTopicsFor(platform, packageSite))
-  // 空查询时在「页面」组内部把最近打开的页面排在前面（不拆第 3 个分组标题，保证键盘导航分组不变）。
-  const results = !query.trim() && recentPagesRef.current.length
-    ? (() => {
-      const recent = recentPagesRef.current
-      const nonPages = rawResults.filter((item) => item.group !== 'page')
-      const pages = rawResults.filter((item) => item.group === 'page').sort((left, right) => {
-        const leftOrder = recent.indexOf(left.page)
-        const rightOrder = recent.indexOf(right.page)
-        return (leftOrder === -1 ? 99 : leftOrder) - (rightOrder === -1 ? 99 : rightOrder)
-      })
-      return [...nonPages, ...pages]
-    })()
-    : rawResults
-  const bonusAction = Boolean(adapter.redeemAccelerationCode && isAccelerationBonusCode(query))
+  const results = prepareCommandPaletteResults(rawResults, query, recentPagesRef.current)
+  const bonusAction = Boolean(commandPrefix.mode === 'all' && adapter.redeemAccelerationCode && isAccelerationBonusCode(query))
   const resultCount = bonusAction ? 1 : results.length
   useEffect(() => () => { bonusFlight.current = null }, [])
   // 结果比列表高时，用方向键选到下面的项或搜索词改变时同步滚动到当前选中项。
@@ -322,12 +470,17 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
   }
   const balanceStatus = balanceStatusText({ ...account, offline })
   const balanceTitle = `${account.balance ?? '余额获取失败'}；${balanceStatus}`
+  const numericBalance = typeof account.balanceAmount === 'number' && Number.isFinite(account.balanceAmount)
+    ? account.balanceAmount
+    : parseDollarBalance(account.balance)
   // 还在恢复登录、头一回读余额：放灰色占位条；读过了没读到写「—」，不写「暂未读到」那么长一串。
-  const balanceAmount = account.restoring || (account.signedIn && !account.balance && account.balanceLoading)
+  const balanceAmount = account.restoring || (account.signedIn && !account.balance && numericBalance === null && account.balanceLoading)
     ? <span className="v2-account-balance-placeholder" aria-hidden="true" data-testid="sidebar-balance-placeholder" />
-    : account.balance
-      ? <strong>{account.balance}</strong>
-      : <strong title={account.signedIn ? '余额获取失败，请点击刷新重试' : undefined} data-testid="sidebar-balance-unread">—</strong>
+    : numericBalance !== null
+      ? <strong><AnimatedMoney value={numericBalance} prefix="$" decimals={2} /></strong>
+      : account.balance
+        ? <strong>{account.balance}</strong>
+        : <strong title={account.signedIn ? '余额获取失败，请点击刷新重试' : undefined} data-testid="sidebar-balance-unread">—</strong>
   const accountName = account.displayName ?? '未登录'
   const accountNote = account.email ?? (account.signedIn ? undefined : '登录后自动配密钥')
   const runway = account.signedIn ? account.runway ?? null : null
@@ -338,10 +491,20 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
   const accountLabel = account.signedIn
     ? `个人中心：${accountName}${account.sourceTag ? `（${account.sourceTag}）` : ''}${account.balance ? `，余额 ${account.balance}` : ''}`
     : '登录'
-  const rechargeActive = activePage === 'account' && accountTab === 'recharge'
+  // 个人中心 6 个平级子 Tab（含充值订阅）切换时，左侧主导航高亮稳定停留在底部账号卡，不在「充值」快捷项与账号卡之间反复横跳。
+  const accountActive = activePage === 'account'
+  const goBackRef = useRef(adapter.goBack)
+  goBackRef.current = adapter.goBack
   useEffect(() => {
     function keydown(event: KeyboardEvent) {
-      if (event.isComposing || event.altKey || document.querySelector('dialog[open]')) return
+      if (event.isComposing || event.defaultPrevented || document.querySelector('dialog[open]')) return
+      if (goBackRef.current && isBackShortcut(event, platform === 'mac')) {
+        if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"]')) return
+        event.preventDefault()
+        goBackRef.current()
+        return
+      }
+      if (event.altKey) return
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault(); openCommand()
       }
@@ -353,7 +516,7 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     }
     document.addEventListener('keydown', keydown)
     return () => document.removeEventListener('keydown', keydown)
-  }, [])
+  }, [platform])
   // 切页之后焦点原来还停在侧栏按钮上：键盘用户要 Tab 穿过整条侧栏才到正文，读屏用户
   // 根本不知道页面换了。换页时把焦点交给正文区，并在播报区念一句页面名。首次渲染不动，
   // 开着弹窗不抢；新页面自己已经把焦点放进正文（比如聊天的输入框）也不抢。
@@ -363,6 +526,7 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
       return
     }
     shownPage.current = activePage
+    setPageEnterTick((current) => current === 'a' ? 'b' : 'a')
     setPageAnnouncement(`已切换到${pageRegistry.find((page) => page.id === activePage)?.label ?? '新页面'}`)
     const frame = requestAnimationFrame(() => {
       const main = viewport.current
@@ -465,12 +629,14 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     // 星芒有新版本时「设置」后面挂个小点（v4 原型），和设置里「版本更新」那一项的点是同一件事。
     const updateDot = id === 'settings' && Boolean(update)
     const label = badge ? `${definition.label}，${badge} 个工具可更新` : issues ? `${definition.label}，${issues} 项需要处理` : updateDot ? `${definition.label}，有新版本` : definition.label
-    const button = <button type="button" className={`v2-nav-item${activePage === id ? ' is-active' : ''}`} key={id}
-      aria-label={label} aria-current={activePage === id ? 'page' : undefined} data-testid={`nav-${id}`} data-navigation-id={id} onClick={() => adapter.navigate?.(id)}>
+    const active = activePage === id
+    const button = <button type="button" className={`v2-nav-item${active ? ' is-active' : ''}`} key={id}
+      aria-label={label} aria-current={active ? 'page' : undefined} data-testid={`nav-${id}`} data-navigation-id={id} onClick={() => adapter.navigate?.(id)}>
       <Icon size={16} strokeWidth={1.9} aria-hidden="true" /><span>{definition.label}</span>{definition.external && <ArrowUpRight className="v2-nav-external" size={13} aria-hidden="true" />}
       {badge > 0 && <small className="v2-nav-badge" data-testid="nav-home-updates">{badge}</small>}
       {issues > 0 && <small className="v2-nav-badge is-warn" data-testid="nav-health-issues">{issues}</small>}
       {updateDot && <i className="v2-nav-dot" title="有新版本" aria-hidden="true" data-testid="nav-settings-update" />}
+      {active && <m.span className="v2-nav-active-pill" layoutId={rail ? 'v2-sidebar-active-rail' : 'v2-sidebar-active'} transition={resolveMotionSpring('sidebar')} style={{ borderRadius: 8 }} aria-hidden="true" />}
     </button>
     return railTip(label, button, id)
   }
@@ -483,12 +649,12 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     </button>
     return railTip(entry.title, button, 'update')
   }
-  // 「充值」不是一页，是个人中心的充值页签；余额按最近用量不够 7 天时后面挂「余额低」，钱包已经是 $0 的挂「余额为零」。
+  // 「充值」是进入个人中心充值页签的固定快捷入口；余额按最近用量不够 7 天时后面挂「余额低」，钱包已经是 $0 的挂「余额为零」。
   function rechargeButton() {
     const tag = emptyBalance ? '余额为零' : '余额低'
     const label = lowBalance ? `充值，${tag}` : '充值'
-    const button = <button type="button" className={`v2-nav-item${rechargeActive ? ' is-active' : ''}`} key="recharge"
-      aria-label={label} aria-current={rechargeActive ? 'page' : undefined} data-testid="nav-recharge" onClick={adapter.topUp}>
+    const button = <button type="button" className="v2-nav-item" key="recharge"
+      aria-label={label} data-testid="nav-recharge" onClick={adapter.topUp}>
       <CreditCard size={16} strokeWidth={1.9} aria-hidden="true" /><span>充值</span>
       {lowBalance && <small className="v2-nav-tag" data-testid="nav-recharge-low">{tag}</small>}
     </button>
@@ -507,7 +673,10 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     <div className={`v2-shell${rail ? ' sidebar-collapsed' : ''}${floating ? ' sidebar-floating' : ''}`} data-narrow={narrow || undefined}>
       <aside ref={sidebarRef} className="v2-sidebar" data-testid="sidebar" onClick={foldAfterPick} onBlur={foldWhenFocusLeaves}>
         <a className="v2-skip-link" href="#v2-main" onClick={skipToContent} data-testid="shell-skip-to-content">跳到正文</a>
-        <div className="v2-brand"><Logo kind="micro" height={24} />{!rail && <Logo kind="wordmark" height={17} />}</div>
+        <div className="v2-brand">
+          <span className="v2-brand-mark"><Logo kind="micro" height={24} />{!rail && <Logo kind="wordmark" height={17} />}</span>
+          <button type="button" className="v2-brand-rail" aria-label={rail ? '展开侧栏' : '收起侧栏'} title={rail ? '展开侧栏' : '收起侧栏'} onClick={toggleSidebar} data-testid="sidebar-collapse"><PanelLeft size={15} aria-hidden="true" /></button>
+        </div>
         <nav className="v2-sidebar-nav" aria-label="主导航">
           <div ref={scrollerRef} className="v2-sidebar-scroll" data-testid="sidebar-scroll" data-fade={fade ?? undefined}>{shellNavigation.map((group, index) => {
             const entries = group.entries.filter(entryVisible)
@@ -526,8 +695,36 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
             {navButton('settings')}
           </div>
         </nav>
-        <section className={`v2-account-entry${lowBalance ? ' is-low' : ''}${activePage === 'account' && !rechargeActive ? ' is-active' : ''}`} data-testid="account-entry">
-          <button type="button" className="v2-account-main" aria-label={accountLabel} title={rail ? accountLabel : undefined} onClick={adapter.openAccount} data-testid="sidebar-account-open">
+        <AnimatePresence initial={false}>
+          {backgroundCapsule && (
+            <m.div
+              key="bg-task-capsule"
+              className="v2-bg-task-wrap"
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 6 }}
+              transition={resolveMotionSpring('sidebar')}
+            >
+              {railTip(
+                `${backgroundCapsule.label}，点击返回查看`,
+                <button
+                  type="button"
+                  className="v2-bg-task-pill"
+                  data-testid="sidebar-background-task"
+                  aria-label={`${backgroundCapsule.label}，返回查看`}
+                  onClick={() => adapter.navigate?.(backgroundCapsule.page)}
+                >
+                  <span className="v2-bg-task-dot" aria-hidden="true" />
+                  {!rail && <ShinyText className="v2-bg-task-label">{backgroundCapsule.label}</ShinyText>}
+                  {!rail && <ArrowRight className="v2-bg-task-go" size={13} aria-hidden="true" />}
+                </button>,
+                'bg-task',
+              )}
+            </m.div>
+          )}
+        </AnimatePresence>
+        <section className={`v2-account-entry${lowBalance ? ' is-low' : ''}${accountActive ? ' is-active' : ''}`} data-testid="account-entry">
+          <button type="button" className="v2-account-main" aria-label={accountLabel} aria-current={accountActive ? 'page' : undefined} title={rail ? accountLabel : undefined} onClick={adapter.openAccount} data-testid="sidebar-account-open">
             <span className="v2-account-top">
               {account.restoring
                 ? <span className="v2-account-placeholder" aria-hidden="true" data-testid="sidebar-account-placeholder">{account.restoring === 'pending' && <RefreshCw size={14} className="xm-spin" />}</span>
@@ -543,7 +740,6 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
             {!rail && runway?.days != null && <span className="v2-account-meter" aria-hidden="true"><i style={{ width: `${balanceRunwayMeter(runway.days)}%` }} /></span>}
             {!rail && runwayLine && <span className="v2-account-days" data-testid="sidebar-account-days">{runwayLine}</span>}
           </button>
-          <button type="button" className="v2-account-rail" aria-label={rail ? '展开侧栏' : '收起侧栏'} title={rail ? '展开侧栏' : '收起侧栏'} onClick={toggleSidebar} data-testid="sidebar-collapse"><PanelLeft size={15} aria-hidden="true" /></button>
           {!rail && balanceFailed && <p className="v2-balance-error" role="status" title={balanceStatus}>{balanceFailureLabel(offline)}
             {adapter.refreshBalance && <Button size="xs" variant="ghost" icon={RefreshCw} aria-label="刷新余额" title={`刷新余额；${balanceStatus}`} onClick={adapter.refreshBalance} testId="sidebar-balance-refresh" />}</p>}
           {!rail && <span className="v2-account-mark" aria-hidden="true"><Logo kind="micro" height={76} /></span>}
@@ -563,7 +759,7 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
         </header>
         <OfflineBanner />
         {banner}
-        <main ref={viewport} id="v2-main" tabIndex={-1} className={`v2-content${activePage === 'chat' ? ' v2-content-chat' : activePage === 'extensions' ? ' v2-content-extensions' : ''}`} data-testid="page-viewport">{children}</main>
+        <main ref={viewport} id="v2-main" tabIndex={-1} className={`v2-content${activePage === 'chat' ? ' v2-content-chat' : activePage === 'extensions' ? ' v2-content-extensions' : ''}`} data-page-enter={pageEnterTick ?? undefined} data-testid="page-viewport">{children}</main>
         <p className="v2-visually-hidden" role="status" aria-live="polite" data-testid="shell-page-announcement">{pageAnnouncement}</p>
         <footer className="v2-statusbar" data-testid="shell-statusbar">
           <button type="button" onClick={adapter.openHealth} title={environment?.detail} data-testid="statusbar-environment"><i className={`v2-dot${environmentDot}`} />{environmentLabel}</button>
@@ -589,33 +785,74 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     </div>
     {/* 没有标题行（读屏照样念「搜索或跳转」）；框顶钉在窗口约六分之一处，打字时不跳。 */}
     {command && <Dialog open headless title={commandTitle} onClose={closeCommand} width={640} initialFocus={searchRef} testId="command-palette">
-      <div className="v2-command-search"><Search size={17} aria-hidden="true" /><Input ref={searchRef} type="search" aria-label={commandTitle} placeholder={commandPlaceholder} value={query} onChange={(event) => { commandEpoch.invalidate(); setQuery(event.target.value); setSelection(0); setBonusFeedback(null) }} onKeyDown={(event) => {
-        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
-        if (event.key === 'ArrowDown') { event.preventDefault(); setSelection((current) => resultCount ? (current + 1) % resultCount : 0) }
-        else if (event.key === 'ArrowUp') { event.preventDefault(); setSelection((current) => resultCount ? (current + resultCount - 1) % resultCount : 0) }
-        else if (event.key === 'Home' && resultCount) { event.preventDefault(); setSelection(0) }
-        else if (event.key === 'End' && resultCount) { event.preventDefault(); setSelection(resultCount - 1) }
-        else if (event.key === 'Enter' && bonusAction) { event.preventDefault(); void redeemBonus() }
-        else if (event.key === 'Enter' && results[selection]) { event.preventDefault(); openResult(results[selection]) }
-      }} /><kbd className="v2-command-esc" aria-hidden="true">Esc</kbd></div>
+      <div className="v2-command-search">
+        <Search size={17} aria-hidden="true" />
+        {commandPrefix.mode !== 'all' && (
+          <span className="v2-command-mode-badge" data-testid="command-mode-badge">
+            {commandPrefix.mode === 'action' ? '操作' : '页面'}
+          </span>
+        )}
+        <Input ref={searchRef} type="search" aria-label={commandTitle} placeholder={commandPlaceholder} value={query} onChange={(event) => { commandEpoch.invalidate(); setQuery(event.target.value); setSelection(0); setBonusFeedback(null) }} onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+          if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeCommand(); return }
+          if (event.key === 'ArrowDown') { event.preventDefault(); setSelection((current) => resultCount ? (current + 1) % resultCount : 0) }
+          else if (event.key === 'ArrowUp') { event.preventDefault(); setSelection((current) => resultCount ? (current + resultCount - 1) % resultCount : 0) }
+          else if (event.key === 'Home' && resultCount) { event.preventDefault(); setSelection(0) }
+          else if (event.key === 'End' && resultCount) { event.preventDefault(); setSelection(resultCount - 1) }
+          else if (event.key === 'Enter' && bonusAction) { event.preventDefault(); void redeemBonus() }
+          else if (event.key === 'Enter' && results[selection]) { event.preventDefault(); openResult(results[selection]) }
+        }} />
+        <kbd className="v2-command-esc" aria-hidden="true">Esc</kbd>
+      </div>
+      <div className="v2-command-modes" aria-label="筛选">
+        {([
+          { mode: 'all', prefix: '', label: '全部' },
+          { mode: 'action', prefix: '> ', label: '操作' },
+          { mode: 'page', prefix: '/ ', label: '页面' },
+        ] as const).map((chip) => (
+          <button
+            key={chip.mode}
+            type="button"
+            className={`v2-command-mode-chip${commandPrefix.mode === chip.mode ? ' is-active' : ''}`}
+            data-testid={`command-mode-${chip.mode}`}
+            onClick={() => {
+              const nextQuery = chip.prefix ? `${chip.prefix}${commandPrefix.term}` : commandPrefix.term
+              setQuery(nextQuery)
+              setSelection(0)
+              searchRef.current?.focus()
+            }}
+          >
+            {chip.label}
+          </button>
+        ))}
+      </div>
       <div ref={resultsRef} className="v2-command-results" role="listbox" aria-label="页面与操作">{bonusAction
         ? <button role="option" aria-selected={selection === 0} aria-busy={bonusBusy} disabled={bonusBusy} type="button" data-testid="command-acceleration-bonus" onClick={() => { void redeemBonus() }}>
           {bonusBusy ? <RefreshCw size={15} className="xm-spin" aria-hidden="true" /> : <Zap size={15} aria-hidden="true" />}<span>{bonusBusy ? '正在领取…' : `领取 ${accelerationBonusSeconds / 60} 分钟加速时长`}</span><ArrowRight size={14} aria-hidden="true" />
+          {selection === 0 && <m.span className="v2-cmd-active-pill" layoutId="v2-cmd-active" transition={resolveMotionSpring('sidebar')} style={{ borderRadius: 8 }} aria-hidden="true" />}
         </button>
         : results.map((item, index) => {
           const Icon = item.action === 'theme' ? theme === 'dark' ? Sun : Moon : actionIcons[item.key] ?? (item.action && toolActionIcons[item.action]) ?? pageRegistry.find((page) => page.id === item.page)!.icon
           const heading = index === 0 || results[index - 1].group !== item.group
           const shortcut = commandShortcutHint(item, platform)
+          const selected = index === selection
+          const parts = highlightCommandParts(item.label, query)
           // 分组标题只给看的人；读屏在每一项的名字里听到它属于哪一组。
           return <div className="v2-command-entry" key={item.key}>
             {heading && <p className="v2-command-group" aria-hidden="true" data-testid={`command-group-${item.group}`}>{commandGroupLabels[item.group]}</p>}
-            <button role="option" aria-selected={index === selection} aria-label={item.group === 'page' ? item.label : `${commandGroupLabels[item.group]} · ${item.label}`} type="button" data-testid={`command-result-${item.key}`} onMouseMove={() => { if (selection !== index) setSelection(index) }} onClick={() => openResult(item)}><Icon size={15} aria-hidden="true" /><span>{item.label}</span>{shortcut && <kbd className="v2-command-shortcut" aria-hidden="true">{shortcut}</kbd>}<ArrowRight size={14} aria-hidden="true" /></button>
+            <button role="option" aria-selected={selected} aria-label={item.group === 'page' ? item.label : `${commandGroupLabels[item.group]} · ${item.label}`} type="button" data-testid={`command-result-${item.key}`} onMouseMove={() => { if (selection !== index) setSelection(index) }} onClick={() => openResult(item)}>
+              <Icon size={15} aria-hidden="true" />
+              <span>{parts.map((part, partIndex) => part.hit ? <mark key={partIndex} className="v2-cmd-mark">{part.text}</mark> : part.text)}</span>
+              {shortcut && <kbd className="v2-command-shortcut" aria-hidden="true">{shortcut}</kbd>}
+              <ArrowRight className="v2-command-arrow" size={14} aria-hidden="true" />
+              {selected && <m.span className="v2-cmd-active-pill" layoutId="v2-cmd-active" transition={resolveMotionSpring('sidebar')} style={{ borderRadius: 8 }} aria-hidden="true" />}
+            </button>
           </div>
         })}</div>
       {bonusFeedback && <p role={bonusFeedback.error ? 'alert' : 'status'} data-testid="command-acceleration-feedback">{bonusFeedback.text}</p>}
       {!resultCount && <div className="v2-command-empty">
-        <p role="status">{`未找到与「${query.trim().slice(0, 40)}」相关的内容`}</p>
-        {adapter.searchTutorial && query.trim() && <Button size="sm" icon={Search} onClick={searchTutorial} testId="command-search-tutorial">{`在教程中搜索「${query.trim().slice(0, 40)}」`}</Button>}
+        <p role="status">{`未找到与「${(commandPrefix.term || query.trim()).slice(0, 40)}」相关的内容`}</p>
+        {adapter.searchTutorial && (commandPrefix.term || query.trim()) && <Button size="sm" icon={Search} onClick={searchTutorial} testId="command-search-tutorial">{`在教程中搜索「${(commandPrefix.term || query.trim()).slice(0, 40)}」`}</Button>}
       </div>}
       <p className="v2-command-hint" data-testid="command-hint"><span><kbd>↑↓</kbd>选择</span><span><kbd>Enter</kbd>打开</span><span><kbd>Esc</kbd>关闭</span></p>
     </Dialog>}

@@ -102,7 +102,7 @@ function rowActions(part: StorageUsagePart, report: StorageUsagePartReport | und
     )
   }
   if (part === 'thumbnails') {
-    return <CleanButton target="thumbnails" label="清理" busy={busy} disabled={!report || report.bytes === null} onClick={() => props.onClean('thumbnails')} />
+    return <CleanButton target="thumbnails" label="清理" busy={busy} disabled={!report || report.bytes === null || report.bytes <= 0} onClick={() => props.onClean('thumbnails')} />
   }
   if (part === 'backups') {
     const count = report?.backupCount
@@ -119,7 +119,7 @@ function rowActions(part: StorageUsagePart, report: StorageUsagePartReport | und
     return (
       <>
         {installing && <DisabledNote text="正在安装工具，请在安装完成后清理" />}
-        <CleanButton target="downloads" label="清理" busy={busy} disabled={!report || installing} onClick={() => props.onClean('downloads')} />
+        <CleanButton target="downloads" label="清理" busy={busy} disabled={!report || report.bytes === null || report.bytes <= 0 || installing} onClick={() => props.onClean('downloads')} />
       </>
     )
   }

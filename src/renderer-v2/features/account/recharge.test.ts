@@ -26,8 +26,10 @@ import {
   redeemSuccessText,
   shortfallTopupAmount,
   subscriptionResetSuffix,
+  topupBonusIncentiveText,
   topupCreditedUsd,
   topupGift,
+  topupPrincipalUsd,
 } from './recharge'
 import { creditedMoney } from './topup-tier'
 import { presentOperationFailure } from '../../operation-error'
@@ -211,10 +213,27 @@ describe('recharge', () => {
     expect(balancePurchaseShortfallUsd(null, { priceAmount: 10, currency: 'USD' })).toBeNull()
     expect(balancePurchaseShortfallUsd(10, { priceAmount: 68, currency: 'CNY' })).toBeNull()
 
-    expect(nextTopupBonusIncentive(10, { discounts: { 20: 0.8, 100: 0.7 } })).toEqual({ targetAmount: 20, gap: 10, percent: 25 })
-    expect(nextTopupBonusIncentive(20, { discounts: { 20: 0.8, 100: 0.7 } })).toEqual({ targetAmount: 100, gap: 80, percent: 43 })
+    // 按折后实付本金差额计算凑单金额：
+    // 20 档 0.8 折本金 $16，100 档 0.7 折本金 $70；$10 -> $20 差 $6，$20 -> $100 差 $54。
+    expect(topupPrincipalUsd(110, { 110: 100 / 110 })).toBe(100)
+    expect(topupPrincipalUsd(240, { 240: 200 / 240 })).toBe(200)
+    expect(topupPrincipalUsd(10, { 110: 100 / 110 })).toBe(10)
+
+    expect(nextTopupBonusIncentive(10, { discounts: { 20: 0.8, 100: 0.7 } })).toEqual({ targetAmount: 20, gap: 6, percent: 25 })
+    expect(nextTopupBonusIncentive(20, { discounts: { 20: 0.8, 100: 0.7 } })).toEqual({ targetAmount: 100, gap: 54, percent: 43 })
     expect(nextTopupBonusIncentive(100, { discounts: { 20: 0.8, 100: 0.7 } })).toBeNull()
     expect(nextTopupBonusIncentive(10, { creditMultiplier: 1.2, discounts: { 20: 0.8 } })).toBeNull()
+
+    // 生产线上「充 $100 送 10%（到账 $110）」与「充 $200 送 20%（到账 $240）」：
+    const liveDiscounts = { 110: 100 / 110, 240: 200 / 240 }
+    expect(nextTopupBonusIncentive(10, { discounts: liveDiscounts })).toEqual({ targetAmount: 110, gap: 90, percent: 10 })
+    expect(nextTopupBonusIncentive(110, { discounts: liveDiscounts })).toEqual({ targetAmount: 240, gap: 100, percent: 20 })
+    expect(nextTopupBonusIncentive(240, { discounts: liveDiscounts })).toBeNull()
+    // 自定义金额 $105（实付 $105 无赠送）已高于 $110 档实付本金 $100：gap 为 0，提示切到此档而非负数。
+    expect(nextTopupBonusIncentive(105, { discounts: liveDiscounts })).toEqual({ targetAmount: 110, gap: 0, percent: 10 })
+    expect(topupBonusIncentiveText({ targetAmount: 240, gap: 100, percent: 20 })).toBe('再充 $100 可享多送 20%')
+    expect(topupBonusIncentiveText({ targetAmount: 110, gap: 10.5, percent: 10 })).toBe('再充 $10.50 可享多送 10%')
+    expect(topupBonusIncentiveText({ targetAmount: 110, gap: 0, percent: 10 })).toBe('选择 $110 档可享多送 10%')
   })
 
   it('fills the topup box with enough to cover a shortfall, dividing by the credit multiplier for legacy accounts', () => {
