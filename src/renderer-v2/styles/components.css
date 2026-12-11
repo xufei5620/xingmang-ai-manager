@@ -35,9 +35,9 @@
 .xm-btn-primary, .xm-btn-accent { background: var(--pri); color: var(--pri-tx); font-weight: 600; box-shadow: var(--control-primary-shadow); transition: filter var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
 .xm-btn-primary:hover:not(:disabled), .xm-btn-accent:hover:not(:disabled) { filter: brightness(1.08); }
 .xm-btn-primary:active:not(:disabled), .xm-btn-accent:active:not(:disabled) { filter: brightness(.94); box-shadow: var(--control-primary-active-shadow); }
-.xm-btn-primary .xm-kbd, .xm-btn-accent .xm-kbd { color: var(--pri-tx); opacity: .8; background: var(--control-primary-kbd-bg); border-color: var(--control-primary-kbd-line); }
+.xm-btn-primary .xm-kbd, .xm-btn-accent .xm-kbd { color: var(--pri-tx); opacity: .94; background: var(--control-primary-kbd-bg); border-color: var(--control-primary-kbd-line); border-bottom-width: 1px; box-shadow: none; }
 .xm-btn-secondary { background: var(--btn-2-bg); color: var(--text); border-color: var(--btn-2-line); box-shadow: var(--control-secondary-shadow); }
-.xm-btn-secondary:hover:not(:disabled) { background: var(--btn-2-hover); border-color: var(--btn-2-line-hover); }
+.xm-btn-secondary:hover:not(:disabled) { background: var(--btn-2-hover); border-color: var(--btn-2-line-hover); box-shadow: var(--control-secondary-hover-shadow); }
 .xm-btn-secondary:active:not(:disabled) { filter: brightness(.96); }
 .xm-btn-ghost { background: transparent; color: var(--text-2); }
 .xm-btn-ghost:hover:not(:disabled) { background: var(--panel-2); color: var(--text); }
@@ -180,7 +180,7 @@
 [data-theme="dark"] .xm-plugin-icon.has-dark .xm-plugin-icon-light { display: none; }
 [data-theme="dark"] .xm-plugin-icon.has-dark .xm-plugin-icon-dark { display: block; }
 .xm-logo { max-width: 100%; object-position: left center; }
-.xm-segment { position: relative; display: inline-flex; gap: 2px; padding: 3px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 9px; corner-shape: squircle; }
+.xm-segment { position: relative; display: inline-flex; gap: 2px; padding: 3px; background: var(--panel-2); border: 1px solid var(--surface-hairline); border-radius: 9px; corner-shape: squircle; }
 .xm-segment button { position: relative; z-index: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: var(--control-xs); padding: 0 12px; border: 0; background: transparent; border-radius: 7px; corner-shape: squircle; color: var(--text-2); font: inherit; font-size: var(--font-small); cursor: pointer; transition: color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
 .xm-segment button:hover:not(:disabled):not(.is-active) { color: var(--text); }
 .xm-segment button:active:not(:disabled) { transform: scale(var(--press-scale)); }
@@ -206,7 +206,7 @@
 .xm-tabs button.is-active { border-bottom-color: var(--gold); color: var(--text); font-weight: 600; }
 .xm-tabs:not(.xm-tabs-pill)[data-gliding="true"] button.is-active { border-bottom-color: transparent; }
 .xm-tabs:not(.xm-tabs-pill) > .xm-choice-indicator { position: absolute; left: 0; bottom: -1px; height: 2px; width: 0; border-radius: 99px; background: var(--gold); pointer-events: none; opacity: 0; }
-.xm-tabs.xm-tabs-pill { display: inline-flex; align-self: flex-start; max-width: 100%; gap: 2px; padding: 4px; border: 1px solid var(--line); border-radius: 11px; corner-shape: squircle; background: var(--panel-2); overflow-x: auto; scrollbar-width: none; }
+.xm-tabs.xm-tabs-pill { display: inline-flex; align-self: flex-start; max-width: 100%; gap: 2px; padding: 4px; border: 1px solid var(--surface-hairline); border-radius: 11px; corner-shape: squircle; background: var(--panel-2); overflow-x: auto; scrollbar-width: none; }
 .xm-tabs.xm-tabs-pill button { height: 32px; margin-bottom: 0; padding: 0 12px; border: 0; border-radius: 8px; corner-shape: squircle; font-size: 13px; font-weight: 500; }
 .xm-tabs.xm-tabs-pill button:active:not(:disabled) { transform: scale(var(--press-scale)); }
 .xm-tabs.xm-tabs-pill button.is-active { background: var(--seg-on); color: var(--text); font-weight: 600; box-shadow: var(--control-segment-shadow); }
@@ -350,11 +350,11 @@
 .xm-progress-bar.xm-tone-accent { background: var(--fill); }
 .xm-progress > span { display: block; font-size: var(--font-small); margin-top: 4px; color: var(--text-2); }
 /* v4：轻提示在右下角，压在状态栏上面一点，最新的在最下面；走原生 popover="manual" 进入 Top Layer，弹窗打开时也不被遮罩压灰。 */
-.xm-toasts { position: fixed; inset: auto 16px calc(var(--statusbar-height) + 12px + var(--v2-notification-offset, 0px)) auto; margin: 0; padding: 0; border: 0; width: auto; height: auto; max-width: none; max-height: none; overflow: visible; background: transparent; flex-direction: column; align-items: flex-end; gap: 8px; z-index: var(--z-toast); pointer-events: none; }
+.xm-toasts { position: fixed; inset: auto 16px calc(var(--statusbar-height) + 16px + var(--v2-notification-offset, 0px)) auto; margin: 0; padding: 0; border: 0; width: auto; height: auto; max-width: none; max-height: none; overflow: visible; background: transparent; flex-direction: column; align-items: flex-end; gap: 8px; z-index: var(--z-toast); pointer-events: none; }
 .xm-toasts:popover-open, .xm-toasts:not([popover]) { display: flex; }
 /* Only the toasts themselves take the mouse (hover pauses them, × closes warnings); the gaps around them still click through to the page.
    The text keeps the toast's own colour whatever the tone; only the mark in front says which kind it is. */
-.xm-toasts .xm-toast { display: flex; align-items: center; gap: 9px; max-width: min(var(--toast-width), calc(100vw - 32px)); pointer-events: auto; padding: 10px 14px; border-radius: 10px; corner-shape: squircle; background: var(--surface-toast-background); color: var(--toast-tx); border: 0; font-size: 13px; line-height: 1.5; box-shadow: 0 0 0 1px var(--pop-line), var(--shadow-pop); }
+.xm-toasts .xm-toast { display: flex; align-items: center; gap: 9px; max-width: min(var(--toast-width), calc(100vw - 32px)); pointer-events: auto; padding: 10px 14px; border-radius: 10px; corner-shape: squircle; background: var(--surface-toast-background); color: var(--toast-tx); border: 0; font-size: 13px; line-height: 1.5; box-shadow: var(--surface-toast-shadow); }
 .xm-toasts .xm-toast.is-exiting { pointer-events: none; }
 .xm-toast > svg { flex: none; color: var(--toast-info); }
 .xm-toast.xm-tone-ok > svg { color: var(--toast-ok); }
@@ -459,7 +459,7 @@
 /* wide: v4 外观的主题卡，控件排到标题下面、占满整行。 */
 .xm-setting-row.is-wide { flex-direction: column; align-items: stretch; gap: 12px; }
 .xm-setting-row.is-wide > div:last-child { display: block; width: 100%; }
-.xm-kbd { font-family: var(--mono); font-size: var(--font-micro-compact); color: var(--text-3); border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: 4px; padding: 1px 5px; background: var(--kbd-bg); }
+.xm-kbd { display: inline-flex; align-items: center; justify-content: center; min-height: 18px; padding: 1px 6px; border: 1px solid var(--line-2); border-bottom-width: 1.5px; border-radius: 5px; background: var(--kbd-bg); box-shadow: var(--control-kbd-shadow); color: var(--text-2); font-family: var(--mono); font-size: var(--font-micro-compact); line-height: 1.15; letter-spacing: .01em; vertical-align: middle; }
 /* 统一裸原生折叠区的三角样式（排除外部公告集合与已自带自定义展开图标的折叠区）。 */
 details:not(.collection-entry, .chat-reasoning, .v2-transcript-activity, .v2-config-disclosure) > summary { list-style: none; display: flex; align-items: center; gap: 7px; cursor: pointer; user-select: none; }
 details:not(.collection-entry, .chat-reasoning, .v2-transcript-activity, .v2-config-disclosure) > summary::-webkit-details-marker { display: none; }

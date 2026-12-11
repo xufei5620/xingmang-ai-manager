@@ -6,11 +6,13 @@
 :root {
   --control-primary-shadow: var(--pri-sh);
   --control-primary-active-shadow: inset 0 1px 0 rgba(255,255,255,.18), 0 1px 2px rgba(0,0,0,.3);
-  --control-secondary-shadow: inset 0 1px 0 rgba(255,255,255,.04);
-  --control-segment-shadow: 0 1px 2px rgba(0,0,0,.25), inset 0 0 0 1px var(--line);
+  --control-secondary-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 1px 2px rgba(0,0,0,.22);
+  --control-secondary-hover-shadow: inset 0 1px 0 rgba(255,255,255,.10), 0 2px 5px rgba(0,0,0,.28);
+  --control-segment-shadow: 0 1px 3px rgba(0,0,0,.26), inset 0 1px 0 rgba(255,255,255,.08), inset 0 0 0 1px var(--line);
   --control-danger-hover: color-mix(in srgb, var(--bad) 22%, transparent);
   --control-primary-kbd-bg: rgba(0,0,0,.08);
-  --control-primary-kbd-line: rgba(0,0,0,.12);
+  --control-primary-kbd-line: rgba(0,0,0,.16);
+  --control-kbd-shadow: inset 0 1px 0 rgba(255,255,255,.08);
   --control-switch-thumb: #FFFFFF;
   /* 插件官方图标是画在白底上的方图，深浅两套都垫白底，跟它在官方目录里的样子一样（「插件」页）。 */
   --surface-logo-tile: #FFFFFF;
@@ -20,6 +22,7 @@
   --surface-divider: var(--line);
   --surface-highlight-top: none;
   --surface-pop-shadow: var(--shadow-pop);
+  --surface-toast-shadow: 0 0 0 1px var(--pop-line), var(--shadow-pop);
   --surface-card-shadow: var(--sh-1);
   --surface-card-hover-shadow: var(--sh-2);
   --surface-focus-shadow: var(--sh-2);
@@ -31,6 +34,14 @@
   --nav-update-bg: var(--pri);
   --nav-update-tx: var(--pri-tx);
   --nav-update-sh: var(--pri-sh);
+  --nav-accent-glow: none;
+  /* 顶部命令搜索胶囊、公告未读洗色与公告横幅语义令牌。 */
+  --cmd-trigger-bg: var(--kbd-bg);
+  --cmd-trigger-hover-bg: var(--panel-hover);
+  --cmd-trigger-shadow: inset 0 0 0 1px var(--surface-hairline);
+  --cmd-trigger-hover-shadow: inset 0 0 0 1px var(--line-3);
+  --announcement-unread-bg: var(--soft);
+  --announcement-banner-bg: var(--panel-2);
   /* Shimmer 骨架屏、ShinyText 银金扫光、命令面板关键词高亮与后台任务胶囊语义令牌。 */
   --shimmer-base: var(--panel-2);
   --shimmer-shine: var(--panel-hover);
@@ -132,9 +143,23 @@
   --tier-selected-shadow:inset 0 0 0 1.5px var(--gold), 0 6px 18px -4px rgba(0,0,0,.45);
   --control-focus-ring:0 0 0 3px rgba(227,194,133,.15);
   --control-focus-ring-bad:0 0 0 3px rgba(255,122,122,.18);
+  --control-primary-kbd-bg:rgba(23,19,11,.10);
+  --control-primary-kbd-line:rgba(23,19,11,.22);
+  --control-kbd-shadow:inset 0 1px 0 rgba(255,255,255,.10), 0 1px 0 rgba(0,0,0,.28);
+  --control-secondary-shadow:inset 0 1px 0 rgba(255,255,255,.08), 0 1px 2px rgba(0,0,0,.28);
+  --control-secondary-hover-shadow:inset 0 1px 0 rgba(255,255,255,.12), 0 2px 6px rgba(0,0,0,.34);
+  --control-segment-shadow:0 1px 3px rgba(0,0,0,.34), inset 0 1px 0 rgba(255,255,255,.10), inset 0 0 0 1px rgba(255,255,255,.07);
+  --surface-toast-shadow:inset 0 1px 0 rgba(255,255,255,.11), 0 0 0 1px rgba(255,255,255,.09), 0 14px 34px -6px rgba(0,0,0,.55);
   --nav-update-bg:linear-gradient(180deg,#F0D7A1,#D8B06A);
   --nav-update-tx:#17130B;
   --nav-update-sh:inset 0 1px 0 rgba(255,255,255,.45), 0 1px 2px rgba(0,0,0,.25);
+  --nav-accent-glow:0 0 8px rgba(227,194,133,.48);
+  --cmd-trigger-bg:rgba(255,255,255,.042);
+  --cmd-trigger-hover-bg:rgba(255,255,255,.07);
+  --cmd-trigger-shadow:inset 0 1px 2px rgba(0,0,0,.28), inset 0 0 0 1px rgba(255,255,255,.08);
+  --cmd-trigger-hover-shadow:inset 0 1px 2px rgba(0,0,0,.22), inset 0 0 0 1px rgba(227,194,133,.32), 0 0 0 2px rgba(227,194,133,.08);
+  --announcement-unread-bg:rgba(227,194,133,.07);
+  --announcement-banner-bg:linear-gradient(90deg,rgba(227,194,133,.13),rgba(255,255,255,.03) 54%);
   --shimmer-base:rgba(255,255,255,.06);
   --shimmer-shine:rgba(255,255,255,.13);
   --shiny-base:rgba(218,223,234,.74);
@@ -163,9 +188,23 @@
   --tier-selected-shadow:inset 0 0 0 1.5px var(--gold), 0 4px 14px -4px rgba(154,107,31,.20);
   --control-focus-ring:0 0 0 3px rgba(27,53,96,.12);
   --control-focus-ring-bad:0 0 0 3px rgba(194,52,52,.14);
+  --control-primary-kbd-bg:rgba(255,255,255,.16);
+  --control-primary-kbd-line:rgba(255,255,255,.28);
+  --control-kbd-shadow:inset 0 1px 0 rgba(255,255,255,.92), 0 1px 1px rgba(13,31,58,.08);
+  --control-secondary-shadow:inset 0 1px 0 rgba(255,255,255,.96), 0 1px 2px rgba(13,31,58,.06);
+  --control-secondary-hover-shadow:inset 0 1px 0 rgba(255,255,255,1), 0 2px 6px rgba(13,31,58,.09);
+  --control-segment-shadow:0 1px 3px rgba(13,31,58,.09), 0 .5px 1px rgba(13,31,58,.06), inset 0 1px 0 rgba(255,255,255,.96);
+  --surface-toast-shadow:inset 0 1px 0 rgba(255,255,255,.15), 0 0 0 1px rgba(13,31,58,.18), 0 14px 30px -6px rgba(13,31,58,.28);
   --nav-update-bg:linear-gradient(180deg,#203D69,#0D1F3A);
   --nav-update-tx:#FFFFFF;
   --nav-update-sh:inset 0 1px 0 rgba(255,255,255,.16), 0 1px 2px rgba(13,31,58,.24);
+  --nav-accent-glow:0 0 7px rgba(212,163,85,.40);
+  --cmd-trigger-bg:rgba(13,31,58,.032);
+  --cmd-trigger-hover-bg:rgba(255,255,255,.92);
+  --cmd-trigger-shadow:inset 0 1px 2px rgba(13,31,58,.05), inset 0 0 0 1px rgba(13,31,58,.09);
+  --cmd-trigger-hover-shadow:inset 0 1px 0 rgba(255,255,255,.95), inset 0 0 0 1px rgba(27,53,96,.28), 0 2px 8px -2px rgba(13,31,58,.09);
+  --announcement-unread-bg:rgba(212,163,85,.09);
+  --announcement-banner-bg:linear-gradient(90deg,rgba(212,163,85,.14),rgba(255,255,255,.92) 54%);
   --shimmer-base:rgba(13,31,58,.06);
   --shimmer-shine:rgba(13,31,58,.12);
   --shiny-base:rgba(36,52,78,.72);
@@ -334,7 +373,13 @@
   --tier-bg:#17181D; --tier-hover-bg:#1F2128; --tier-selected-bg:rgba(255,210,122,.2); --tier-selected-shadow:inset 0 0 0 2px #FFD27A;
   --control-focus-ring:none;
   --control-focus-ring-bad:0 0 0 2px var(--bad);
-  --nav-update-bg:#FFD27A; --nav-update-tx:#000000; --nav-update-sh:none;
+  --control-primary-kbd-bg:rgba(0,0,0,.18); --control-primary-kbd-line:#000000; --control-kbd-shadow:none;
+  --control-secondary-shadow:none; --control-secondary-hover-shadow:none; --control-segment-shadow:none;
+  --surface-toast-shadow:0 0 0 1px #A8ADB6;
+  --nav-update-bg:#FFD27A; --nav-update-tx:#000000; --nav-update-sh:none; --nav-accent-glow:none;
+  --cmd-trigger-bg:#1F2128; --cmd-trigger-hover-bg:#2A2C33;
+  --cmd-trigger-shadow:inset 0 0 0 1px #A8ADB6; --cmd-trigger-hover-shadow:inset 0 0 0 1px #FFD27A;
+  --announcement-unread-bg:#1B1D24; --announcement-banner-bg:#17181D;
   --shimmer-base:#1F2128; --shimmer-shine:#2A2C33;
   --shiny-base:#FFFFFF; --shiny-peak:#FFD27A;
   --cmd-mark-bg:rgba(255,210,122,.28); --cmd-mark-tx:#FFE0A3;
@@ -367,7 +412,13 @@
   --tier-bg:#F4F2EC; --tier-hover-bg:#ECEAE3; --tier-selected-bg:rgba(127,90,28,.14); --tier-selected-shadow:inset 0 0 0 2px #7F5A1C;
   --control-focus-ring:none;
   --control-focus-ring-bad:0 0 0 2px var(--bad);
-  --nav-update-bg:#0D1F3A; --nav-update-tx:#FFFFFF; --nav-update-sh:none;
+  --control-primary-kbd-bg:rgba(255,255,255,.22); --control-primary-kbd-line:#FFFFFF; --control-kbd-shadow:none;
+  --control-secondary-shadow:none; --control-secondary-hover-shadow:none; --control-segment-shadow:none;
+  --surface-toast-shadow:0 0 0 1px #4B5568;
+  --nav-update-bg:#0D1F3A; --nav-update-tx:#FFFFFF; --nav-update-sh:none; --nav-accent-glow:none;
+  --cmd-trigger-bg:#ECEAE3; --cmd-trigger-hover-bg:#FFFFFF;
+  --cmd-trigger-shadow:inset 0 0 0 1px #4B5568; --cmd-trigger-hover-shadow:inset 0 0 0 1px #0D1F3A;
+  --announcement-unread-bg:#FBF6E9; --announcement-banner-bg:#F4F2EC;
   --shimmer-base:#ECEAE3; --shimmer-shine:#DFDDD5;
   --shiny-base:#020A18; --shiny-peak:#6B4A12;
   --cmd-mark-bg:rgba(127,90,28,.22); --cmd-mark-tx:#4A3209;
