@@ -93,7 +93,7 @@ const stubStoredConfig: AppSettings = {
 }
 
 function serviceStub(): SystemService {
-  return {
+  const stub: SystemService = {
     readStoredConfig: vi.fn((): AppSettings => ({ ...stubStoredConfig })),
     // Mirrors the real store's merge so the settings:save tests below assert
     // the actual round-trip contract (absent field = keep the stored value),
@@ -151,7 +151,30 @@ function serviceStub(): SystemService {
     cancelExternalClientInstall: vi.fn(() => ({ cancelled: false, reason: '正在安装 Claude Desktop，此步骤中断将留下未安装完成的程序，请等待安装结束。' })),
     launchExternalClient: vi.fn(async () => ({})),
     switchExternalClientSource: vi.fn(async (tool, target) => ({ tool, target, outcome: 'switched' as const, backups: [], message: '已切回官方账号' })),
+    restoreConfigBackup: vi.fn() as never,
   }
+  // The real one runs these steps inside the config write queue (official-credential-service.test.ts pins that);
+  // here it walks the same steps through the stub's own mocks so the handler tests can see what each step was given.
+  vi.mocked(stub.restoreConfigBackup).mockImplementation(async (input) => {
+    const result = await input.restore()
+    try {
+      if (input.fromBackupsPage) await stub.adoptRestoredConfig(result.provider, input.isAccountKey, { fromBackupsPage: true })
+      else await stub.adoptRestoredConfig(result.provider, input.isAccountKey)
+    } catch (error) {
+      if (!input.onAdoptError) throw error
+      input.onAdoptError(result.provider, error)
+    }
+    if (input.alignAccountSource) {
+      try {
+        await stub.alignRestoredAccountSource(result.provider)
+      } catch (error) {
+        if (!input.onAlignError) throw error
+        input.onAlignError(result.provider, error)
+      }
+    }
+    return result
+  })
+  return stub
 }
 
 // Always injected by register() below (default parameter), so no test ever
@@ -11408,6 +11431,34 @@ describe('backup handlers and account key ownership', () => {
     register(serviceStub(), undefined, undefined, undefined, undefined, undefined, {}, { backupStore: backupStore as never })
     expect(() => electronMocks.handlers.get('backups:restore')!(trustedEvent(), '')).toThrow('备份 ID格式错误')
     expect(backupStore.restore).not.toHaveBeenCalled()
+  })
+
+  it('restores through restoreConfigBackup only, from the backups page and from a failed switch alike', async () => {
+    const backupStore = backupStoreStub()
+    const service = serviceStub()
+    const calls: Array<{ fromBackupsPage?: boolean; alignAccountSource?: boolean }> = []
+    service.restoreConfigBackup = vi.fn(async (input) => {
+      calls.push({ fromBackupsPage: input.fromBackupsPage, alignAccountSource: input.alignAccountSource })
+      const restored = await input.restore()
+      expect(input.isAccountKey('sk-managed-codex')).toBe(true)
+      return restored
+    })
+    vi.mocked(service.switchToOfficialAccount).mockRejectedValueOnce(new Error('写入失败'))
+    backupStore.create.mockReturnValue({ id: 'b-switch' })
+    const { accountService, managedCliKeys } = signedIn(['sk-managed-codex'])
+    register(service, undefined, undefined, accountService, undefined, managedCliKeys, {}, { backupStore: backupStore as never })
+
+    await expect(electronMocks.handlers.get('backups:restore')!(trustedEvent(), 'b1')).resolves.toMatchObject({ provider: 'codex' })
+    await expect(electronMocks.handlers.get('config:switch-account-source')!(trustedEvent(), 'codex', 'official'))
+      .rejects.toThrow('已恢复到切换前的配置')
+
+    expect(calls).toEqual([
+      { fromBackupsPage: true, alignAccountSource: true },
+      { fromBackupsPage: undefined, alignAccountSource: undefined },
+    ])
+    // Neither handler records the source or flips the marker on its own, outside the queued restore.
+    expect(service.adoptRestoredConfig).not.toHaveBeenCalled()
+    expect(service.alignRestoredAccountSource).not.toHaveBeenCalled()
   })
 })
 

@@ -25,6 +25,20 @@ import type { ToolConfigOwnership } from './tool-config-ownership'
 import { syncCodexImagegenForAccount } from './codex-builtin-imagegen'
 import { adoptRestoredXingmangAiSkillOff, syncXingmangAiSkillCodexAvailability } from './xingmang-ai-skill'
 
+/** 恢复一份工具配置备份要做的几步，见 restoreConfigBackup。 */
+export interface RestoreConfigBackupInput<T extends { provider: ProviderId }> {
+  /** 真正把备份写回磁盘的那一步（ConfigBackupStore.restore）。 */
+  restore: () => T | Promise<T>
+  isAccountKey: (apiKey: string) => boolean
+  /** 客户在「备份迁移」里亲手点的恢复（不是切换失败的回滚）。 */
+  fromBackupsPage?: boolean
+  /** 恢复完按恢复出来的那份对齐「选了官方账号」的记号和 Claude 的官方 Key（#1080）；切换失败的回滚自己放回，不用。 */
+  alignAccountSource?: boolean
+  /** 配置已经恢复，登记来源、对齐记号失败不能让客户以为恢复失败：给了就交给它（记日志），没给照常抛出。 */
+  onAdoptError?: (provider: ProviderId, error: unknown) => void
+  onAlignError?: (provider: ProviderId, error: unknown) => void
+}
+
 /**
  * 恢复备份是用户点名的动作：恢复出来的配置不该在下一次扫描时被当成「被人改过」，
  * 也不该被自动写 Key 的流程悄悄覆盖。所以恢复后按恢复出来的那份重新登记来源：
@@ -91,6 +105,11 @@ export function createOfficialCredentialService(context: ServiceContext) {
     return `Claude Code 原有的官方密钥未能放回原处。请关闭 Claude Code 后再次点击「切回官方账号」；如仍失败，请联系客服${errorCodeClause(error)}。`
   }
 
+  // serializeConfigWrite 不可重入，排在队里再排一次就自己等自己：restoreConfigBackup 已经排上了，里面几步传 alreadyLocked。
+  function runConfigWrite<T>(alreadyLocked: boolean | undefined, operation: () => Promise<T>): Promise<T> {
+    return alreadyLocked ? operation() : serializeConfigWrite(operation)
+  }
+
   /** 配置写入失败后撤回刚才对官方 Key 的挪动；撤不回来要让用户知道，不能只报配置那一半。 */
   function withCredentialUndo(error: unknown, undo: () => unknown, leftover: string): unknown {
     try {
@@ -147,9 +166,9 @@ export function createOfficialCredentialService(context: ServiceContext) {
   async function adoptRestoredConfig(
     provider: ProviderId,
     isAccountKey: (apiKey: string) => boolean,
-    options: { fromBackupsPage?: boolean } = {},
+    options: { fromBackupsPage?: boolean, alreadyLocked?: boolean } = {},
   ): Promise<void> {
-    await serializeConfigWrite(async () => {
+    await runConfigWrite(options.alreadyLocked, async () => {
       // 恢复出来的 settings.json 不一定还带着星芒写的统计开关（#834 F03），对不上就作废那笔记录。
       // 放在登记来源前面：那一步失败时这里也要做完。
       if (provider === 'gemini') {
@@ -192,8 +211,11 @@ export function createOfficialCredentialService(context: ServiceContext) {
     })
   }
 
-  async function alignRestoredAccountSource(provider: ProviderId): Promise<void> {
-    await serializeConfigWrite(async () => {
+  async function alignRestoredAccountSource(
+    provider: ProviderId,
+    options: { alreadyLocked?: boolean } = {},
+  ): Promise<void> {
+    await runConfigWrite(options.alreadyLocked, async () => {
       const side = restoredAccountSide(provider, inspectNativeProviderConfig(provider))
       if (!side) return
       const official = side === 'official'
@@ -293,6 +315,38 @@ export function createOfficialCredentialService(context: ServiceContext) {
   }
 
   /**
+   * 恢复一份工具配置备份（「备份迁移」里点的恢复、切换账号失败的回滚）：写回磁盘、登记来源、对齐官方记号三步
+   * 在保存配置那一队里一次做完。以前写回磁盘那一步不排队、后两步各排各的，后台线路跟随、开机补设置、画图工具登记
+   * 能插在恢复中间或几步之间改同一份配置：恢复出来的又被改掉，或者来源按改过的那份登记。
+   */
+  async function restoreConfigBackup<T extends { provider: ProviderId }>(
+    input: RestoreConfigBackupInput<T>,
+  ): Promise<T> {
+    return serializeConfigWrite(async () => {
+      const result = await input.restore()
+      try {
+        await adoptRestoredConfig(
+          result.provider,
+          input.isAccountKey,
+          { fromBackupsPage: input.fromBackupsPage, alreadyLocked: true },
+        )
+      } catch (error) {
+        if (!input.onAdoptError) throw error
+        input.onAdoptError(result.provider, error)
+      }
+      if (input.alignAccountSource) {
+        try {
+          await alignRestoredAccountSource(result.provider, { alreadyLocked: true })
+        } catch (error) {
+          if (!input.onAlignError) throw error
+          input.onAlignError(result.provider, error)
+        }
+      }
+      return result
+    })
+  }
+
+  /**
    * 「改用当前账号」时配置里已经没有当前账号那份了（切回过官方），拿哪个当原来的型号：切回官方前记下的；
    * 没记过的 Codex 再看星芒存的那份当前账号配置。都没有是 null，照旧挑默认。
    */
@@ -328,6 +382,6 @@ export function createOfficialCredentialService(context: ServiceContext) {
 
   return {
     restoreOfficialCredentialsNow, moveOfficialCredentialsAside, withCredentialUndo, applyXingmangAiSkillForCodexAccount, switchToOfficialAccount, relayModelBeforeOfficial,
-    adoptRestoredConfig, setOfficialSourcePreference, alignRestoredAccountSource, restoreOfficialCredentials, claudeCommandConfirmationQuestionPending, answerClaudeCommandConfirmation,
+    adoptRestoredConfig, setOfficialSourcePreference, alignRestoredAccountSource, restoreConfigBackup, restoreOfficialCredentials, claudeCommandConfirmationQuestionPending, answerClaudeCommandConfirmation,
   }
 }
