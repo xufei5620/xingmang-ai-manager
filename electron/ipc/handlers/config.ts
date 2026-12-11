@@ -237,16 +237,7 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
             reason: error instanceof Error ? error.message : String(error),
           })
         }
-        if (service.restoreConfigBackup) {
-          await service.restoreConfigBackup({ restore, isAccountKey, onAdoptError })
-          return
-        }
-        const result = restore()
-        try {
-          await service.adoptRestoredConfig(result.provider, isAccountKey)
-        } catch (error) {
-          onAdoptError(result.provider, error)
-        }
+        await service.restoreConfigBackup({ restore, isAccountKey, onAdoptError })
       },
       writeAccountConfig: async (id) => {
         // 工具自己读不了的配置，只更新要照着原文件改，只会报「写错了」；来源没确认时配置窗口里

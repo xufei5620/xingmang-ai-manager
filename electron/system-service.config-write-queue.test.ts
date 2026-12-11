@@ -284,7 +284,7 @@ describe('system-service config writes outside the save queue (#1061 item 1)', (
 
     const save = await fixture.startSaveHeldAtModelQuery()
     const order: string[] = []
-    const restoring = fixture.service.restoreConfigBackup!({
+    const restoring = fixture.service.restoreConfigBackup({
       restore: () => {
         order.push('restore')
         return backupStore.restore(backup.id)

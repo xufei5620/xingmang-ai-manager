@@ -542,11 +542,10 @@ export interface SystemService {
    */
   alignRestoredAccountSource(provider: ProviderId): Promise<void>
   /**
-   * 在单次 serializeConfigWrite 临界区里串行执行「磁盘恢复备份 + 登记配置来源 +（备份页）对齐官方账号记号」，
-   * 防止恢复途中或步骤之间被线路跟随、开机补缺省项、生图 MCP 同步穿插改写，且不嵌套重入写队列。
-   * 可选 = 旧测试桩未提供时退回顺序调用 adoptRestoredConfig / alignRestoredAccountSource。
+   * 恢复一份工具配置备份：写回磁盘、登记来源（adoptRestoredConfig）、按需对齐官方记号（alignRestoredAccountSource）
+   * 排在保存配置那一队里一次做完，后台改配置的插不进来。备份页的恢复和切换账号失败的回滚都走它。
    */
-  restoreConfigBackup?<T extends { provider: ProviderId }>(input: RestoreConfigBackupInput<T>): Promise<T>
+  restoreConfigBackup<T extends { provider: ProviderId }>(input: RestoreConfigBackupInput<T>): Promise<T>
   /**
    * 排进保存配置那一队再改工具配置（#1061 第 1 条）：主进程别处替客户改配置的（画图工具登记、
    * 星芒AI技能跟着账号开关）用它，不然保存查模型那一会儿改了文件，保存就报配置在检测期间变了。

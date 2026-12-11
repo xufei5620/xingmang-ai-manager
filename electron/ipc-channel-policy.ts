@@ -143,9 +143,7 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'provider-sessions:delete': { label: 'AI 工具会话彻底删除', log: 'normal', account: 'none' },
   'settings:get': { label: '应用设置读取', log: 'quiet-success', account: 'none' },
   'settings:save': { label: '应用设置保存', log: 'normal', account: 'none' },
-  // 诊断按当前账号所在站点、AI 作品目录和 Claude 配置归属检查；scoped 不要求已登录（未登录离线照常跑），
-  // 只在开机正在恢复账号时等恢复结束，并在换账号时等在途检查收尾或作废旧账号结果。
-  'diagnostics:run': { label: '系统诊断', log: 'normal', account: 'scoped' },
+  'diagnostics:run': { label: '系统诊断', log: 'normal', account: 'none' },
   'diagnostics:export': { label: '诊断报告导出', log: 'normal', account: 'none' },
   'runtime-logs:list': { label: '运行日志读取', log: 'quiet-success', account: 'none' },
   'runtime-logs:preview-feedback': { log: 'normal', account: 'none' },
@@ -155,13 +153,10 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'runtime-logs:open-directory': { label: '日志目录打开', log: 'normal', account: 'none' },
   'runtime-logs:clear': { label: '运行日志清空', log: 'normal', account: 'none' },
   'runtime-logs:renderer-error': { label: '渲染进程异常上报', log: 'quiet-success', account: 'none' },
-  // 备份列表、创建、预览都要对当前账号签发过的 Key 标归属，恢复还会改写工具配置、对齐官方记号与 Codex 技能：
-  // scoped 下未登录离线用户照常使用（无保存会话时 accountSessionReady 立即就绪、assertReady 不要求已登录），
-  // 开机恢复账号期间先等恢复完成，换账号 quiesce() 时等在途恢复写完再切。
-  'backups:list': { label: '配置备份列表读取', log: 'normal', account: 'scoped' },
-  'backups:create': { label: '配置备份创建', log: 'normal', account: 'scoped' },
-  'backups:inspect': { label: '配置备份详情读取', log: 'normal', account: 'scoped' },
-  'backups:restore': { label: '配置备份恢复', log: 'normal', account: 'scoped' },
+  'backups:list': { label: '配置备份列表读取', log: 'normal', account: 'none' },
+  'backups:create': { label: '配置备份创建', log: 'normal', account: 'none' },
+  'backups:inspect': { label: '配置备份详情读取', log: 'normal', account: 'none' },
+  'backups:restore': { label: '配置备份恢复', log: 'normal', account: 'none' },
   'backups:delete': { label: '配置备份删除', log: 'normal', account: 'none' },
   // 打开「备份迁移」那一组就问六次，每次成功都记一条只会刷屏；没算出来的那一行由 storage-usage-service.ts 自己记。
   'storage:inspect': { label: '星芒占用的空间计算', log: 'quiet-success', account: 'none' },
@@ -353,10 +348,9 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'data-transfer:import': { label: '聊天记录与设置导入', log: 'normal', account: 'none' },
   'data-transfer:inspect-works': { label: '作品大小统计', log: 'normal', account: 'scoped' },
   'data-transfer:import-works': { label: '作品导入', log: 'normal', account: 'scoped' },
-  // 连接自检按当前账号所在站点和本账号密钥核对（同 external-clients:scan）；未登录离线照常可用，开机恢复期间等恢复结束。
-  'diagnostics:check-connection': { label: '连接自检', log: 'normal', account: 'scoped' },
+  'diagnostics:check-connection': { label: '连接自检', log: 'normal', account: 'none' },
   'diagnostics:probe-codex-responses': { label: 'Codex 干活检查', log: 'normal', account: 'none' },
-  'diagnostics:check-external-connection': { label: '客户端连接自检', log: 'normal', account: 'scoped' },
+  'diagnostics:check-external-connection': { label: '客户端连接自检', log: 'normal', account: 'none' },
   'account:get-key-options': { log: 'quiet-success', account: 'scoped' },
   'diagnostics:clear-stale-proxy': { label: '清掉旧的代理设置', log: 'normal', account: 'none' },
   'diagnostics:closed-proxy-hint': { label: '开机查看失效的代理设置', log: 'quiet-success', account: 'none' },

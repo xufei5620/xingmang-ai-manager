@@ -1,8 +1,8 @@
 ## 用户
 
-- 恢复工具配置备份或切换账号来源回滚时，不再与后台线路自动切换、配置补齐相互覆盖；开机恢复登录与切换账号期间打开备份迁移或检查页也更稳妥。
+- 修复了恢复工具配置备份时，恢复出来的配置偶尔被后台自动切换线路、补全设置改掉的问题。
 
 ## 开发
 
-- 新增 `SystemService.restoreConfigBackup`（`electron/official-credential-service.ts`），将磁盘 `backupStore.restore`、配置归属登记（`adoptRestoredConfigLocked`）与官方账号标记及 Codex 技能对齐（`alignRestoredAccountSourceLocked`）收进单次非可重入 `serializeConfigWrite` 临界区原子执行，接入 `backups:restore` 与 `config:switch-account-source` 回滚分支，并在 `ConfigBackupStore.restore` 前后同步推进 `noteToolConfigWrite` 失效读缓存。
-- 将 `electron/ipc-channel-policy.ts` 中的 `backups:list`、`backups:create`、`backups:inspect`、`backups:restore` 与 `diagnostics:run`、`diagnostics:check-connection`、`diagnostics:check-external-connection` 调整为 `account: 'scoped'`，保留未登录离线可用性，同时在开机账号恢复中等待恢复落定，并在换账号 `quiesce()` 时排空在途恢复。
+- 接手 #2314（Antigravity 12-06 开），只留恢复排队那一半：新增 `SystemService.restoreConfigBackup`（`electron/official-credential-service.ts`），把写回磁盘（`ConfigBackupStore.restore`）、登记来源（`adoptRestoredConfig`）、对齐官方记号和 Codex 技能（`alignRestoredAccountSource`）放进同一次 `serializeConfigWrite`。以前写回磁盘不排队、后两步各排各的，线路跟随、开机补设置、画图工具登记能插在中间改同一份配置。里面两步传 `alreadyLocked` 不再自己排队（这条队不可重入）。`backups:restore` 和 `config:switch-account-source` 失败回滚都改走它；`ConfigBackupStore.restore` 前后各调一次 `noteToolConfigWrite`，首页 3 秒读缓存当场作废（T10）。
+- 原 PR 另一半没收：把 `backups:list/create/inspect/restore` 和 `diagnostics:run`、`diagnostics:check-connection`、`diagnostics:check-external-connection` 改成 `account: 'scoped'`。scoped 的通道换账号时要等它跑完，跑完发现账号换了就报「账号刚刚切换，请重试」：检查页的检测和连接自检在登录、换号那一下会卡住或报这句，已经写回磁盘的恢复也会被说成失败。

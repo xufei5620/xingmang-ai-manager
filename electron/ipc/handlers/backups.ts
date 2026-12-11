@@ -34,7 +34,8 @@ export function registerBackupHandlers(ctx: IpcHandlerContext): void {
       const isAccountKey = (apiKey: string) => (
         stillCurrent && currentBackupAccountId() === identity && context !== null && context.keyDigests.has(apiKeyDigest(apiKey))
       )
-      // 恢复已经落盘，登记来源或对齐官方记号失败不能反过来让用户以为恢复失败了；只记日志。
+      // 恢复已经落盘，登记来源或对齐官方记号失败不能反过来让用户以为恢复失败了；最坏情况是
+      // 首页照旧提示一次「配置被改过」，所以只记日志。
       const onAdoptError = (provider: ProviderId, error: unknown) => {
         options.runtimeLog.log('warn', 'ipc', 'backups:restore', '配置已恢复，但没能登记这份配置的来源', {
           provider,
@@ -47,30 +48,16 @@ export function registerBackupHandlers(ctx: IpcHandlerContext): void {
           reason: error instanceof Error ? error.message : String(error),
         })
       }
-      // 磁盘恢复、来源登记、官方账号记号与 Codex 技能对齐走单层 serializeConfigWrite 原子完成，
-      // 避免与后台线路跟随、开机补缺省项、生图 MCP 同步穿插撞车。
-      if (service.restoreConfigBackup) {
-        return service.restoreConfigBackup({
-          restore,
-          isAccountKey,
-          fromBackupsPage: true,
-          alignAccountSource: true,
-          onAdoptError,
-          onAlignError,
-        })
-      }
-      const result = restore()
-      try {
-        await service.adoptRestoredConfig(result.provider, isAccountKey, { fromBackupsPage: true })
-      } catch (error) {
-        onAdoptError(result.provider, error)
-      }
-      try {
-        await service.alignRestoredAccountSource(result.provider)
-      } catch (error) {
-        onAlignError(result.provider, error)
-      }
-      return result
+      // 恢复的是当前账号的配置还是官方登录，「选了官方账号」的记号和 Claude 的官方 Key 跟着换（#1080）。
+      // 写回磁盘、登记来源、对齐记号排在保存配置那一队里一次做完，后台线路跟随、开机补设置插不到中间。
+      return service.restoreConfigBackup({
+        restore,
+        isAccountKey,
+        fromBackupsPage: true,
+        alignAccountSource: true,
+        onAdoptError,
+        onAlignError,
+      })
     })()
   })
   registerTrustedHandler('backups:delete', (_event, id: unknown) => (

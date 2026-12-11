@@ -25,11 +25,16 @@ import type { ToolConfigOwnership } from './tool-config-ownership'
 import { syncCodexImagegenForAccount } from './codex-builtin-imagegen'
 import { adoptRestoredXingmangAiSkillOff, syncXingmangAiSkillCodexAvailability } from './xingmang-ai-skill'
 
+/** 恢复一份工具配置备份要做的几步，见 restoreConfigBackup。 */
 export interface RestoreConfigBackupInput<T extends { provider: ProviderId }> {
+  /** 真正把备份写回磁盘的那一步（ConfigBackupStore.restore）。 */
   restore: () => T | Promise<T>
   isAccountKey: (apiKey: string) => boolean
+  /** 客户在「备份迁移」里亲手点的恢复（不是切换失败的回滚）。 */
   fromBackupsPage?: boolean
+  /** 恢复完按恢复出来的那份对齐「选了官方账号」的记号和 Claude 的官方 Key（#1080）；切换失败的回滚自己放回，不用。 */
   alignAccountSource?: boolean
+  /** 配置已经恢复，登记来源、对齐记号失败不能让客户以为恢复失败：给了就交给它（记日志），没给照常抛出。 */
   onAdoptError?: (provider: ProviderId, error: unknown) => void
   onAlignError?: (provider: ProviderId, error: unknown) => void
 }
@@ -100,7 +105,7 @@ export function createOfficialCredentialService(context: ServiceContext) {
     return `Claude Code 原有的官方密钥未能放回原处。请关闭 Claude Code 后再次点击「切回官方账号」；如仍失败，请联系客服${errorCodeClause(error)}。`
   }
 
-  // serializeConfigWrite 不可重入：restoreConfigBackup 外层已拿锁时传 alreadyLocked 跳过二次入队。
+  // serializeConfigWrite 不可重入，排在队里再排一次就自己等自己：restoreConfigBackup 已经排上了，里面几步传 alreadyLocked。
   function runConfigWrite<T>(alreadyLocked: boolean | undefined, operation: () => Promise<T>): Promise<T> {
     return alreadyLocked ? operation() : serializeConfigWrite(operation)
   }
@@ -310,9 +315,9 @@ export function createOfficialCredentialService(context: ServiceContext) {
   }
 
   /**
-   * 把磁盘备份恢复、来源登记与官方账号记号对齐放在同一轮 serializeConfigWrite 里完成，
-   * 避免恢复期间或两步之间被后台线路跟随、开机补缺省项或生图 MCP 同步插队改写。
-   * 内部传 alreadyLocked 跳过二次入队，绝不重入同一条非可重入写队列。
+   * 恢复一份工具配置备份（「备份迁移」里点的恢复、切换账号失败的回滚）：写回磁盘、登记来源、对齐官方记号三步
+   * 在保存配置那一队里一次做完。以前写回磁盘那一步不排队、后两步各排各的，后台线路跟随、开机补设置、画图工具登记
+   * 能插在恢复中间或几步之间改同一份配置：恢复出来的又被改掉，或者来源按改过的那份登记。
    */
   async function restoreConfigBackup<T extends { provider: ProviderId }>(
     input: RestoreConfigBackupInput<T>,
@@ -323,18 +328,18 @@ export function createOfficialCredentialService(context: ServiceContext) {
         await adoptRestoredConfig(
           result.provider,
           input.isAccountKey,
-          { ...(input.fromBackupsPage ? { fromBackupsPage: true } : {}), alreadyLocked: true },
+          { fromBackupsPage: input.fromBackupsPage, alreadyLocked: true },
         )
       } catch (error) {
-        if (input.onAdoptError) input.onAdoptError(result.provider, error)
-        else throw error
+        if (!input.onAdoptError) throw error
+        input.onAdoptError(result.provider, error)
       }
       if (input.alignAccountSource) {
         try {
           await alignRestoredAccountSource(result.provider, { alreadyLocked: true })
         } catch (error) {
-          if (input.onAlignError) input.onAlignError(result.provider, error)
-          else throw error
+          if (!input.onAlignError) throw error
+          input.onAlignError(result.provider, error)
         }
       }
       return result
