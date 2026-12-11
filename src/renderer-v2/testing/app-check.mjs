@@ -5179,8 +5179,11 @@ test('switching between the three start modes or typing moves neither the cards 
     await page.getByTestId('chat-start-mode-image').click()
     await page.getByTestId('chat-image-size').waitFor()
     assert.deepEqual(await layout(), text, 'image')
-    // 例句是问答，出图时不露，也点不到、读屏软件读不到。
-    assert.equal(await page.getByTestId('chat-example-1').isVisible(), false)
+    // 出图时换成出图的例句（走查第 4 条「两档例句」），问答那组不在了，点不到、读屏软件也读不到；三档都排两行，所以上面的卡不挪。
+    const examples = page.getByTestId('chat-empty').locator('.chat-empty-examples').getByRole('button')
+    assert.equal(await page.getByTestId('chat-example-1').textContent(), '咖啡店新品海报，暖色调')
+    assert.equal(await page.getByTestId('chat-example-1').isVisible(), true)
+    assert.equal(await examples.count(), 6)
     assert.equal(await page.getByTestId('chat-empty').getByRole('button', { name: '帮我把这段话改得更通顺' }).count(), 0)
     // 几项选择跟输入框在同一行。
     const sameRow = (testId) => page.evaluate((id) => {
@@ -5193,6 +5196,9 @@ test('switching between the three start modes or typing moves neither the cards 
     await page.getByTestId('chat-video-aspect').waitFor()
     assert.deepEqual(await layout(), text, 'video')
     assert.equal(await sameRow('chat-video-seconds'), true)
+    assert.equal(await page.getByTestId('chat-example-1').textContent(), '橘猫在窗台伸懒腰，镜头缓慢推近')
+    assert.equal(await page.getByTestId('chat-example-1').isVisible(), true)
+    assert.equal(await examples.count(), 6)
     await page.getByTestId('chat-start-mode-text').click()
     await page.getByTestId('chat-example-1').waitFor()
     assert.deepEqual(await layout(), text, 'back to text')

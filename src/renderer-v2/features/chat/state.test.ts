@@ -5,7 +5,7 @@ import { relayQuotaFailureMessages } from '../../../../electron/relay-quota-fail
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
 import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { buildChatCompletionsRequest, IMAGE_GROUP_MODEL_ORDER } from '../../../../electron/ai-chat-protocol'
-import { activeConversation, imageEditModelSwitchedNotice, pickImageEditModel, isGeneratingImage, addDraftImages, applyStreamEvent, attachmentErrorMessage, autoConversationTitle, buildChatCatalog, chatAssetSaveErrorMessage, chatImageDownloadRetryFailure, offersImageDownloadRetry, recoverImages, chatCutOffNotice, chatCutOffNotices, chatErrorAction, chatErrorMessage, chatExampleDraft, chatExamples, chatModelVendor, chatModelVendors, continueInNewConversation, conversationContextShare, conversationDay, conversationReplyTooLongMessage, conversationTooLongMessage, createConversation, createWorkspace, DEFAULT_CHAT_GROUP, DEFAULT_CHAT_MODEL, draftLengthError, DEFAULT_IMAGE_MODELS, defaultChatSettings, filterConversations, groupConversationList, groupConversationsByDay, MAX_CONVERSATION_TITLE_LENGTH, renameConversation, setConversationPinned, isConversationTooLongMessage, noImageModelMessage, pendingChatGroups, pickChatGroup, planTurn, recommendedChatGroup, removeDraftImage, resolveChatModel, resolveDefaultChatModel, saveConversation, settleChatModel, shouldPasteScreenshot, shouldSendOnEnter, shouldShowLengthNotice, type ChatMessage, type ChatSettings, type ChatWorkspace, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, imageModeFilesMessage, messageWithFiles, removeDraftFile, shouldShowOfflineReplyNotice, offlineReplyNotice, addChatPhrase, draftWithPhrase, removeChatPhrase, MAX_CHAT_PHRASES, MAX_CHAT_PHRASE_LENGTH, customImageSizeRule, imageSizeFits } from './state'
+import { activeConversation, imageEditModelSwitchedNotice, pickImageEditModel, isGeneratingImage, addDraftImages, applyStreamEvent, attachmentErrorMessage, autoConversationTitle, buildChatCatalog, chatAssetSaveErrorMessage, chatImageDownloadRetryFailure, offersImageDownloadRetry, recoverImages, chatCutOffNotice, chatCutOffNotices, chatErrorAction, chatErrorMessage, chatExampleDraft, chatExamples, chatImageExamples, chatVideoExamples, chatModelVendor, chatModelVendors, continueInNewConversation, conversationContextShare, conversationDay, conversationReplyTooLongMessage, conversationTooLongMessage, createConversation, createWorkspace, DEFAULT_CHAT_GROUP, DEFAULT_CHAT_MODEL, draftLengthError, DEFAULT_IMAGE_MODELS, defaultChatSettings, filterConversations, groupConversationList, groupConversationsByDay, MAX_CONVERSATION_TITLE_LENGTH, renameConversation, setConversationPinned, isConversationTooLongMessage, noImageModelMessage, pendingChatGroups, pickChatGroup, planTurn, recommendedChatGroup, removeDraftImage, resolveChatModel, resolveDefaultChatModel, saveConversation, settleChatModel, shouldPasteScreenshot, shouldSendOnEnter, shouldShowLengthNotice, type ChatMessage, type ChatSettings, type ChatWorkspace, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, imageModeFilesMessage, messageWithFiles, removeDraftFile, shouldShowOfflineReplyNotice, offlineReplyNotice, addChatPhrase, draftWithPhrase, removeChatPhrase, MAX_CHAT_PHRASES, MAX_CHAT_PHRASE_LENGTH, customImageSizeRule, imageSizeFits } from './state'
 import { createParameterDraft, parseParameters } from './parameters'
 import { historyKey, importLegacyHistory, parseHistorySnapshot, planHistoryWrite, readWorkspace } from './storage'
 import { canEditImages, chatLimits, inspectModel, noImageEditModelMessage, validateImageRequest } from './api'
@@ -812,6 +812,19 @@ describe('v2 chat empty-page examples', () => {
   it('offers everyday writing and translation next to the coding examples', () => {
     expect(chatExamples).toEqual(['帮我把这段话改得更通顺', '把下面的内容翻译成英文', '帮我写一条朋友圈文案，卖的是……', '这个 Excel 公式怎么写：我想……', '帮我写一个批量重命名文件的脚本', '这段报错是什么意思'])
     expect(new Set(chatExamples).size).toBe(chatExamples.length)
+  })
+
+  it('offers six short picture and six short video examples, none of them a question for the chat', () => {
+    expect(chatImageExamples).toEqual(['咖啡店新品海报，暖色调', '电商主图：白色运动鞋，纯白背景', '小红书封面：秋日露营', '国风山水插画，手机壁纸', '柴犬穿宇航服，三维卡通风格', '护肤品产品图，柔和自然光'])
+    expect(chatVideoExamples).toEqual(['橘猫在窗台伸懒腰，镜头缓慢推近', '咖啡倒入杯中的慢动作特写', '城市夜景延时，车流灯光', '海浪拍打礁石，航拍视角', '一朵花从含苞到盛开', '运动鞋 360 度旋转展示'])
+    for (const examples of [chatImageExamples, chatVideoExamples]) {
+      expect(new Set(examples).size).toBe(examples.length)
+      // 整句填进去就能直接发：不是半句话，也不跟对话那档的例句重。
+      for (const example of examples) {
+        expect(chatExampleDraft(example)).toBe(example)
+        expect(chatExamples).not.toContain(example)
+      }
+    }
   })
 
   it('fills a half-sentence example without its trailing ellipsis so typing just continues', () => {

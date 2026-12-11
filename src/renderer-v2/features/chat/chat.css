@@ -119,7 +119,7 @@
 .chat-empty-examples > .xm-btn { height: 30px; padding: 0 13px; border-radius: 999px; corner-shape: round; border-color: transparent; background: color-mix(in srgb, var(--panel-solid) 78%, transparent); box-shadow: inset 0 0 0 1px var(--surface-hairline), var(--surface-highlight-top); color: var(--text-2); font-size: 12.5px; font-weight: 450; transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
 .chat-empty-examples > .xm-btn:hover:not(:disabled) { border-color: var(--soft-line); background: color-mix(in srgb, var(--soft) 68%, var(--panel-solid)); box-shadow: 0 6px 16px -8px var(--glow), var(--surface-highlight-top); color: var(--text); transform: translateY(var(--hover-lift)); }
 .chat-empty-examples > .xm-btn:active:not(:disabled) { transform: scale(var(--press-scale)); }
-/* 不是智能对话或已经打了字：例句藏起来，地方照占（ChatPage 里 examplesShown 那句说了为什么）。 */
+/* 已经打了字（或视频那一档用不了）：例句藏起来，地方照占（ChatPage 里 examplesShown 那句说了为什么）。 */
 .chat-empty-examples[data-shown='false'] { visibility: hidden; }
 /* 起始页下面还有「从这里开始」的卡时，上面少留点空。 */
 .chat-empty[data-start='true'] { padding: 28px 24px 4px; }.chat-empty[data-start='true'] p { max-width: 520px; }

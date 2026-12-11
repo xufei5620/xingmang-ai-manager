@@ -734,6 +734,9 @@ export function shouldPasteScreenshot(clipboard: { items: Iterable<{ kind: strin
 export const chatExamples: readonly string[] = ['帮我把这段话改得更通顺', '把下面的内容翻译成英文', '帮我写一条朋友圈文案，卖的是……', '这个 Excel 公式怎么写：我想……', '帮我写一个批量重命名文件的脚本', '这段报错是什么意思']
 /** 带「……」的示例是半句话：填进去时去掉省略号，光标停在末尾，客户接着往下打，不用先删掉它。 */
 export function chatExampleDraft(example: string): string { return example.replace(/…+$/, '') }
+// 图片生成、视频生成两档各一组（创作界面走查第 4 条「两档例句」），原来那块只占着地方、空着。句子写短是有意的：三档都排两行，切换时下面「进阶创作」那组卡不跳。
+export const chatImageExamples: readonly string[] = ['咖啡店新品海报，暖色调', '电商主图：白色运动鞋，纯白背景', '小红书封面：秋日露营', '国风山水插画，手机壁纸', '柴犬穿宇航服，三维卡通风格', '护肤品产品图，柔和自然光']
+export const chatVideoExamples: readonly string[] = ['橘猫在窗台伸懒腰，镜头缓慢推近', '咖啡倒入杯中的慢动作特写', '城市夜景延时，车流灯光', '海浪拍打礁石，航拍视角', '一朵花从含苞到盛开', '运动鞋 360 度旋转展示']
 
 // 「常用」里最多存几条、一条最长多少字。一条是一句常说的话或一段固定要求，不是一篇文章。
 export const MAX_CHAT_PHRASES = AI_CHAT_PHRASE_LIMITS.count

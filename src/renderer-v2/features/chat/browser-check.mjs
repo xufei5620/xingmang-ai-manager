@@ -1507,7 +1507,11 @@ test('an empty chat says where conversations go, and its examples only fill the 
     await input.fill('')
     await page.getByTestId('chat-mode').getByRole('button', { name: '图片生成', exact: true }).click()
     await empty.getByText('提问、写作、绘图均可在下方输入框中完成，额度与工具共用同一账号。', { exact: true }).waitFor()
-    assert.equal(await examples.count(), 0, 'the examples are questions, not pictures')
+    // 图片那一档换成出图的例句（走查第 4 条「两档例句」），点了一样只填进输入框。
+    assert.deepEqual(await examples.allTextContents(), ['咖啡店新品海报，暖色调', '电商主图：白色运动鞋，纯白背景', '小红书封面：秋日露营', '国风山水插画，手机壁纸', '柴犬穿宇航服，三维卡通风格', '护肤品产品图，柔和自然光'])
+    await page.getByTestId('chat-example-2').click()
+    assert.equal(await input.inputValue(), '电商主图：白色运动鞋，纯白背景')
+    assert.equal((await calls(page, 'start')).length, 0, 'a picture example is never sent on its own')
   } finally { await page.close() }
 })
 
