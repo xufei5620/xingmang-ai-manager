@@ -1894,3 +1894,79 @@ test('the history package login and the registration password carry the same Cap
     await registration.getByTestId('register-password-caps').waitFor()
   } finally { await registration.close() }
 })
+
+// 记住密码只带出账号和密码，「同意用户协议」不替客户预先勾上（yoyo 2026-12-11「协议不预勾」）。
+test('remembered credentials fill the login form but leave the agreement unticked until the user ticks it', async () => {
+  const page = await open('remembered=1')
+  try {
+    await page.waitForFunction(() => document.querySelector('[data-testid="login-password"]')?.value === 'solov-remembered-password')
+    assert.equal(await page.getByTestId('auth-agree').isChecked(), false)
+    await page.getByTestId('login-submit').click()
+    await page.getByTestId('auth-error').filter({ hasText: '请先同意' }).waitFor()
+    assert.deepEqual(await calls(page), [])
+    await page.getByTestId('auth-agree').check()
+    await page.getByTestId('login-submit').click()
+    await page.waitForFunction(() => document.documentElement.dataset.calls?.includes('authenticated'))
+    assert.deepEqual((await calls(page)).find((entry) => entry.method === 'login').input, {
+      username: 'same@example.test',
+      password: 'solov-remembered-password',
+      siteId: 'solov',
+    })
+  } finally { await page.close() }
+})
+
+test('blank registration points out the unticked agreement inline alongside field errors without popping the confirm dialog', async () => {
+  const page = await open('scenario=register')
+  try {
+    await page.getByTestId('register-submit').click()
+    await page.getByText('请填写正确的邮箱', { exact: true }).waitFor()
+    await page.getByTestId('register-agree-error').waitFor()
+    assert.equal(await page.getByTestId('register-agree-error').innerText(), '请阅读并勾选同意《用户协议》和《隐私政策》')
+    assert.equal(await page.getByTestId('register-agree-prompt').count(), 0)
+    await page.getByTestId('auth-agree').check()
+    assert.equal(await page.getByTestId('register-agree-error').count(), 0)
+  } finally { await page.close() }
+})
+
+test('alphanumeric 6-slot OTP supports typing, backspace, arrow navigation, paste normalization and error state', async () => {
+  const page = await open('scenario=register')
+  try {
+    const otp = page.getByTestId('register-code-otp')
+    const input = page.getByTestId('register-code')
+    await otp.waitFor()
+    assert.equal(await otp.locator('.auth-otp-slot').count(), 6)
+
+    // 报错三态红框：空提交后挂上 data-invalid="true"。
+    await page.getByTestId('register-submit').click()
+    assert.equal(await otp.getAttribute('data-invalid'), 'true')
+
+    // 字母+数字混排逐字输入、自动前进跳格、Backspace 回跳与左右方向键移动。
+    await input.click()
+    await page.keyboard.type('3fA')
+    assert.equal(await otp.getAttribute('data-invalid'), null)
+    assert.deepEqual(
+      await otp.locator('.auth-otp-slot').evaluateAll((nodes) => nodes.map((node) => node.textContent)),
+      ['3', 'f', 'A', '', '', ''],
+    )
+    assert.equal(await otp.locator('.auth-otp-slot[data-active="true"]').getAttribute('data-slot-index'), '3')
+
+    await page.keyboard.press('Backspace')
+    assert.deepEqual(
+      await otp.locator('.auth-otp-slot').evaluateAll((nodes) => nodes.map((node) => node.textContent)),
+      ['3', 'f', '', '', '', ''],
+    )
+    assert.equal(await otp.locator('.auth-otp-slot[data-active="true"]').getAttribute('data-slot-index'), '2')
+
+    await page.keyboard.press('ArrowLeft')
+    assert.equal(await otp.locator('.auth-otp-slot[data-active="true"]').getAttribute('data-slot-index'), '1')
+    await page.keyboard.press('ArrowRight')
+    assert.equal(await otp.locator('.auth-otp-slot[data-active="true"]').getAttribute('data-slot-index'), '2')
+
+    // 整段粘贴清洗全角、空格与十六进制大小写。
+    await input.fill(' ３ＦＡ 9C1 ')
+    assert.deepEqual(
+      await otp.locator('.auth-otp-slot').evaluateAll((nodes) => nodes.map((node) => node.textContent)),
+      ['3', 'f', 'a', '9', 'c', '1'],
+    )
+  } finally { await page.close() }
+})

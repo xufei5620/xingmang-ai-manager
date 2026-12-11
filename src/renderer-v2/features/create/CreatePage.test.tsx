@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { tutorialTopics } from '../../registry/tutorials'
 import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
 import { addVideoStudioShot, createVideoStudioProject } from '../video-studio/project'
-import { CanvasProjectPane, CreateIntro, CreateStartCards, createVideoFilm, videoClipRefusal } from './CreatePage'
+import { CanvasProjectPane, CreateIntro, CreateStartCards, createVideoFilm, isBlankUnsavedVideoDraft, videoClipRefusal } from './CreatePage'
 
 function nothing() { /* a static render never calls back */ }
 
@@ -99,6 +99,24 @@ describe('the pieces of the create page that are its own', () => {
   it('marks the open button busy while the canvas window is being opened', () => {
     const html = renderToStaticMarkup(<CanvasProjectPane project={{ id: 'p1', name: '海报', updatedAt: 1 }} opening onOpen={nothing} />)
     expect(html).toMatch(/data-testid="create-canvas-open"[^>]*aria-busy="true"|aria-busy="true"[^>]*data-testid="create-canvas-open"/)
+  })
+
+  it('shows a clear back-to-create button in the canvas pane header when onBack is given', () => {
+    const html = renderToStaticMarkup(<CanvasProjectPane project={{ id: 'p1', name: '海报', updatedAt: 1 }} opening={false} onOpen={nothing} onBack={nothing} />)
+    expect(html).toMatch(/data-testid="create-canvas-back"[^>]*>[^]*?返回创作/)
+    expect(html).toContain('aria-label="返回创作起始页"')
+  })
+
+  it('recognizes a freshly opened blank video draft as unsaved and non-deletable until written or listed', () => {
+    const blank = { id: 'draft-1', updatedAt: 1, project: createVideoStudioProject() }
+    const withIdea = { id: 'draft-2', updatedAt: 1, project: { ...createVideoStudioProject(), settings: { ...createVideoStudioProject().settings, idea: '橘猫回家' } } }
+    const withShot = { id: 'draft-3', updatedAt: 1, project: addVideoStudioShot(createVideoStudioProject(), () => 's1') }
+    expect(isBlankUnsavedVideoDraft(null, [])).toBe(false)
+    expect(isBlankUnsavedVideoDraft(blank, [])).toBe(true)
+    // 已经落盘在列表里的草稿即使清空了文字也照样允许删除。
+    expect(isBlankUnsavedVideoDraft(blank, [blank])).toBe(false)
+    expect(isBlankUnsavedVideoDraft(withIdea, [])).toBe(false)
+    expect(isBlankUnsavedVideoDraft(withShot, [])).toBe(false)
   })
 
   it('says once that the three pages were merged, and nothing before that is decided or after it is closed', () => {

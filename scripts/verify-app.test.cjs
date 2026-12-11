@@ -149,7 +149,7 @@ test('the page table and the sign-in path still match the renderer', async () =>
     if (page.window === 'canvas') continue
     assert.ok(sources.includes(`data-testid="page-${page.id}"`), `page-${page.id} is gone from renderer-v2`)
   }
-  assert.match(read('src/renderer-v2/pages-account.tsx'), /id=\{`v2-account-tab-\$\{tab\}`\}/)
+  assert.match(read('src/renderer-v2/pages-account.tsx'), /(?:id=\{|button\.id = )`v2-account-tab-\$\{tab\}`/)
   // login-dialog is built from the dialog mode.
   assert.match(read('src/renderer-v2/features/auth/AuthFlow.tsx'), /: mode\}-dialog`/)
   for (const testId of ['sidebar-account-open', 'welcome-page', 'welcome-login', 'login-account', 'login-password',
