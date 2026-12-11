@@ -28,6 +28,7 @@ import {
   INITIAL_PROJECT_TITLE,
 } from './studio-lab/mock-data'
 import { MonitorPanel } from './studio-lab/MonitorPanel'
+import { ShortcutsModal } from './studio-lab/ShortcutsModal'
 import { TimelineDock } from './studio-lab/TimelineDock'
 import { TopBar } from './studio-lab/TopBar'
 import type {
@@ -70,6 +71,17 @@ function applyThemePreset(preset: StudioThemePreset) {
   }
 }
 
+interface StudioSnapshot {
+  label: string
+  nodes: Array<Node<StudioNodeData>>
+  edges: Edge[]
+  sequences: Record<SequenceId, SequenceTrackData>
+  activeSequenceId: SequenceId
+  selectedClipId: string | null
+}
+
+const MAX_HISTORY_STEPS = 40
+
 function formatNowZh(): string {
   return new Date().toLocaleString('zh-CN', { hour12: false })
 }
@@ -96,16 +108,35 @@ export function StudioLabApp() {
 
   const [playhead, setPlayhead] = useState(1.2)
   const [isPlaying, setIsPlaying] = useState(false)
+  const [playbackRate, setPlaybackRate] = useState(1)
   const [pipOpen, setPipOpen] = useState(false)
 
   const [balanceUsd, setBalanceUsd] = useState(INITIAL_BALANCE_USD)
   const [tasks, setTasks] = useState<StudioTaskItem[]>(createInitialTasks)
   const [exportOpen, setExportOpen] = useState(false)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [toastMessage, setToastMessage] = useState<string | null>(null)
+
+  const [undoStack, setUndoStack] = useState<StudioSnapshot[]>([])
+  const [redoStack, setRedoStack] = useState<StudioSnapshot[]>([])
 
   const toastTimerRef = useRef<number | null>(null)
   const seqCounterRef = useRef(1)
   const shotCounterRef = useRef(6)
+  const stateRef = useRef({
+    nodes,
+    edges,
+    sequences,
+    activeSequenceId,
+    selectedClipId,
+  })
+  stateRef.current = {
+    nodes,
+    edges,
+    sequences,
+    activeSequenceId,
+    selectedClipId,
+  }
 
   const currentSequence = sequences[activeSequenceId]
   const totalDuration = useMemo(
@@ -120,6 +151,84 @@ export function StudioLabApp() {
       setToastMessage(null)
     }, 3200)
   }, [])
+
+  const recordHistory = useCallback((label: string) => {
+    const snap = stateRef.current
+    const entry: StudioSnapshot = {
+      label,
+      nodes: structuredClone(snap.nodes),
+      edges: structuredClone(snap.edges),
+      sequences: structuredClone(snap.sequences),
+      activeSequenceId: snap.activeSequenceId,
+      selectedClipId: snap.selectedClipId,
+    }
+    setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY_STEPS - 1)), entry])
+    setRedoStack([])
+  }, [])
+
+  const handleUndo = useCallback(() => {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev
+      const target = prev[prev.length - 1]
+      const current = stateRef.current
+      const redoEntry: StudioSnapshot = {
+        label: target.label,
+        nodes: structuredClone(current.nodes),
+        edges: structuredClone(current.edges),
+        sequences: structuredClone(current.sequences),
+        activeSequenceId: current.activeSequenceId,
+        selectedClipId: current.selectedClipId,
+      }
+      setRedoStack((rPrev) => [...rPrev.slice(-(MAX_HISTORY_STEPS - 1)), redoEntry])
+      setNodes(target.nodes)
+      setEdges(target.edges)
+      setSequences(target.sequences)
+      setActiveSequenceId(target.activeSequenceId)
+      setSelectedClipId(target.selectedClipId)
+      showToast(`已撤销：${target.label}`)
+      return prev.slice(0, -1)
+    })
+  }, [showToast])
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((prev) => {
+      if (prev.length === 0) return prev
+      const target = prev[prev.length - 1]
+      const current = stateRef.current
+      const undoEntry: StudioSnapshot = {
+        label: target.label,
+        nodes: structuredClone(current.nodes),
+        edges: structuredClone(current.edges),
+        sequences: structuredClone(current.sequences),
+        activeSequenceId: current.activeSequenceId,
+        selectedClipId: current.selectedClipId,
+      }
+      setUndoStack((uPrev) => [...uPrev.slice(-(MAX_HISTORY_STEPS - 1)), undoEntry])
+      setNodes(target.nodes)
+      setEdges(target.edges)
+      setSequences(target.sequences)
+      setActiveSequenceId(target.activeSequenceId)
+      setSelectedClipId(target.selectedClipId)
+      showToast(`已重做：${target.label}`)
+      return prev.slice(0, -1)
+    })
+  }, [showToast])
+
+  const displayEdges = useMemo(() => {
+    const generatingIds = new Set(
+      nodes
+        .filter((node) => node.data.kind === 'shot' && node.data.status === 'generating')
+        .map((node) => node.id),
+    )
+    return edges.map((edge) => {
+      const flowing = generatingIds.has(edge.target)
+      return {
+        ...edge,
+        animated: flowing,
+        className: flowing ? 'xm-edge-generating' : undefined,
+      }
+    })
+  }, [edges, nodes])
 
   const triggerFocusNode = useCallback((nodeId: string) => {
     setSelectedNodeId(nodeId)
@@ -188,7 +297,7 @@ export function StudioLabApp() {
     return () => window.clearInterval(interval)
   }, [showToast])
 
-  // Playback engine (60fps smooth timeline playhead progression)
+  // Playback engine (60fps smooth timeline playhead progression with J/K/L playbackRate)
   useEffect(() => {
     if (!isPlaying) return
     let lastTs = performance.now()
@@ -199,15 +308,21 @@ export function StudioLabApp() {
       lastTs = now
       setPlayhead((prev) => {
         if (totalDuration <= 0) return 0
-        const next = prev + dt
-        return next >= totalDuration ? 0 : next
+        const next = prev + dt * playbackRate
+        if (next >= totalDuration) return 0
+        if (next <= 0) {
+          setIsPlaying(false)
+          setPlaybackRate(1)
+          return 0
+        }
+        return next
       })
       rafId = window.requestAnimationFrame(step)
     }
 
     rafId = window.requestAnimationFrame(step)
     return () => window.cancelAnimationFrame(rafId)
-  }, [isPlaying, totalDuration])
+  }, [isPlaying, playbackRate, totalDuration])
 
   // Keep playhead within totalDuration on sequence changes
   useEffect(() => {
@@ -217,8 +332,9 @@ export function StudioLabApp() {
   const handleTogglePlay = useCallback(() => {
     setIsPlaying((prev) => {
       const next = !prev
-      if (next && viewMode === 0) {
-        setPipOpen(true)
+      if (next) {
+        setPlaybackRate(1)
+        if (viewMode === 0) setPipOpen(true)
       }
       return next
     })
@@ -243,41 +359,63 @@ export function StudioLabApp() {
 
   const handleSplitClipAt = useCallback(
     (clipId: string, splitOffsetInSlot: number) => {
+      const currentClips = stateRef.current.sequences[stateRef.current.activeSequenceId].clips
+      const target = currentClips.find((item) => item.id === clipId)
+      if (!target || splitOffsetInSlot <= 0.4 || splitOffsetInSlot >= target.slotDuration - 0.4) return
+      recordHistory('切分片段')
       updateActiveSequence((seq) => {
         const idx = seq.clips.findIndex((item) => item.id === clipId)
         if (idx === -1) return seq
-        const target = seq.clips[idx]
-        if (splitOffsetInSlot <= 0.4 || splitOffsetInSlot >= target.slotDuration - 0.4) return seq
+        const clip = seq.clips[idx]
+        if (splitOffsetInSlot <= 0.4 || splitOffsetInSlot >= clip.slotDuration - 0.4) return seq
 
         const splitMediaPoint = Number(
-          Math.min(target.trimEnd - 0.3, target.trimStart + splitOffsetInSlot * target.speed).toFixed(2),
+          Math.min(clip.trimEnd - 0.3, clip.trimStart + splitOffsetInSlot * clip.speed).toFixed(2),
         )
         const leftPart: TimelineClip = {
-          ...target,
+          ...clip,
           slotDuration: Number(splitOffsetInSlot.toFixed(2)),
           trimEnd: splitMediaPoint,
           transitionOut: 'cut',
           transitionDuration: 0,
         }
-        const rightSlot = Number((target.slotDuration - splitOffsetInSlot).toFixed(2))
+        const rightSlot = Number((clip.slotDuration - splitOffsetInSlot).toFixed(2))
         const rightPart: TimelineClip = {
-          ...target,
-          id: `${target.id}-cut-${Date.now().toString(36)}`,
-          title: `${target.title}（后段）`,
+          ...clip,
+          id: `${clip.id}-cut-${Date.now().toString(36)}`,
+          title: `${clip.title}（后段）`,
           slotDuration: rightSlot,
           trimStart: splitMediaPoint,
-          waveformSeed: target.waveformSeed + 17,
+          waveformSeed: clip.waveformSeed + 17,
         }
         const nextClips = [...seq.clips]
         nextClips.splice(idx, 1, leftPart, rightPart)
         return { ...seq, clips: nextClips }
       })
-      showToast('已将片段一刀切为前后两段，可分别微调剪尾、转场或顺序。')
+      showToast('已将片段一刀切为前后两段，可分别微调结尾、转场或按 Ctrl+Z 撤销。')
     },
-    [showToast, updateActiveSequence],
+    [recordHistory, showToast, updateActiveSequence],
   )
 
-  // Global keyboard shortcuts: Space, Tab, V, C, S
+  const handleDeleteClip = useCallback(
+    (clipId: string) => {
+      const seqClips = stateRef.current.sequences[stateRef.current.activeSequenceId].clips
+      const target = seqClips.find((item) => item.id === clipId)
+      if (!target) return
+      recordHistory('删除轨道片段')
+      updateActiveSequence((seq) => {
+        const nextClips = seq.clips.filter((clip) => clip.id !== clipId)
+        if (stateRef.current.selectedClipId === clipId) {
+          setSelectedClipId(nextClips[0]?.id ?? null)
+        }
+        return { ...seq, clips: nextClips }
+      })
+      showToast(`已从轨道移除 ${target.shotCode}（画布原节点完整保留，Ctrl+Z 可撤回）。`)
+    },
+    [recordHistory, showToast, updateActiveSequence],
+  )
+
+  // Global professional editing shortcuts: Space, J/K/L, Left/Right, Delete, Ctrl+Z/Shift+Z, Tab, V/C/S, ?
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       const target = event.target as HTMLElement | null
@@ -289,6 +427,30 @@ export function StudioLabApp() {
       ) {
         return
       }
+
+      const mod = event.ctrlKey || event.metaKey
+      const lower = event.key.toLowerCase()
+
+      if (mod && lower === 'z') {
+        event.preventDefault()
+        if (event.shiftKey) handleRedo()
+        else handleUndo()
+        return
+      }
+      if (mod && lower === 'y') {
+        event.preventDefault()
+        handleRedo()
+        return
+      }
+
+      if (event.key === '?' || (event.shiftKey && event.key === '/')) {
+        event.preventDefault()
+        setToastMessage(null)
+        setShortcutsOpen((prev) => !prev)
+        return
+      }
+
+      if (shortcutsOpen || exportOpen) return
 
       if (event.code === 'Space') {
         event.preventDefault()
@@ -306,7 +468,47 @@ export function StudioLabApp() {
         return
       }
 
-      const lower = event.key.toLowerCase()
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault()
+        setIsPlaying(false)
+        setPlaybackRate(1)
+        const delta = (event.shiftKey ? 1.0 : 0.1) * (event.key === 'ArrowRight' ? 1 : -1)
+        setPlayhead((prev) => Math.min(totalDuration, Math.max(0, Number((prev + delta).toFixed(2)))))
+        return
+      }
+
+      if ((event.key === 'Delete' || event.key === 'Backspace') && selectedClipId) {
+        event.preventDefault()
+        handleDeleteClip(selectedClipId)
+        return
+      }
+
+      if (mod || event.altKey) return
+
+      if (lower === 'j') {
+        event.preventDefault()
+        setPlaybackRate((prev) => (isPlaying && prev < 0 ? Math.max(-2, prev - 0.5) : -1))
+        setIsPlaying(true)
+        if (viewMode === 0) setPipOpen(true)
+        return
+      }
+      if (lower === 'k') {
+        event.preventDefault()
+        setIsPlaying(false)
+        setPlaybackRate(1)
+        return
+      }
+      if (lower === 'l') {
+        event.preventDefault()
+        setPlaybackRate((prev) => {
+          if (!isPlaying || prev <= 0) return 1
+          return prev < 1.5 ? 1.5 : 2
+        })
+        setIsPlaying(true)
+        if (viewMode === 0) setPipOpen(true)
+        return
+      }
+
       if (lower === 'v') {
         setActiveTool('select')
         return
@@ -316,7 +518,6 @@ export function StudioLabApp() {
         return
       }
       if (lower === 'c') {
-        // 如果当前播放头落在某个片段内部，按 C 立即在播放头一刀切开；否则切换到切刀工具
         let cursor = 0
         for (const clip of currentSequence.clips) {
           const end = cursor + clip.slotDuration
@@ -333,18 +534,35 @@ export function StudioLabApp() {
 
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [currentSequence.clips, handleSplitClipAt, handleTogglePlay, playhead, showToast])
+  }, [
+    currentSequence.clips,
+    exportOpen,
+    handleDeleteClip,
+    handleRedo,
+    handleSplitClipAt,
+    handleTogglePlay,
+    handleUndo,
+    isPlaying,
+    playhead,
+    selectedClipId,
+    shortcutsOpen,
+    showToast,
+    totalDuration,
+    viewMode,
+  ])
 
   function handleNodesChange(changes: NodeChange<Node<StudioNodeData>>[]) {
     setNodes((prev) => applyNodeChanges(changes, prev))
   }
 
   function handleConnect(connection: Connection) {
+    recordHistory('连接画布节点')
     setEdges((prev) => addEdge({ ...connection, type: 'smoothstep' }, prev))
     showToast('已建立画布节点叙事连线。')
   }
 
   function handleToggleCharacterLock(nodeId: string) {
+    recordHistory('切换定妆封板')
     setNodes((prev) =>
       prev.map((node) => {
         if (node.id !== nodeId || node.data.kind !== 'character') return node
@@ -365,6 +583,7 @@ export function StudioLabApp() {
   function handleAddNodeToTimeline(nodeId: string) {
     const target = nodes.find((item) => item.id === nodeId)
     if (!target || target.data.kind !== 'shot') return
+    recordHistory('加入时间轴')
     const data = target.data
     const activeTake = getActiveTake(data.takes, data.activeTakeId)
     const newClipId = `clip-${Date.now().toString(36)}`
@@ -407,6 +626,7 @@ export function StudioLabApp() {
   function handleRerollNodeTake(nodeId: string) {
     const target = nodes.find((item) => item.id === nodeId)
     if (!target || target.data.kind !== 'shot') return
+    recordHistory('重抽新版本')
     const data = target.data
     const nextIdx = data.takes.length + 1
     const variantIdx = (data.takes.length % 3) as 0 | 1 | 2
@@ -481,6 +701,7 @@ export function StudioLabApp() {
   }
 
   function handleSelectNodeTake(nodeId: string, takeId: string) {
+    recordHistory('更换镜头版本')
     setNodes((prev) =>
       prev.map((item) =>
         item.id === nodeId && item.data.kind === 'shot'
@@ -513,6 +734,7 @@ export function StudioLabApp() {
   function handleSelectClipTake(clipId: string, takeId: string) {
     const targetClip = currentSequence.clips.find((item) => item.id === clipId)
     if (!targetClip) return
+    recordHistory('更换镜头版本')
     const nextTake = getActiveTake(targetClip.takes, takeId)
 
     updateActiveSequence((seq) => ({
@@ -556,6 +778,7 @@ export function StudioLabApp() {
   }
 
   function handleCloseGap(clipId: string) {
+    recordHistory('吸附补齐空余')
     updateActiveSequence((seq) => ({
       ...seq,
       clips: seq.clips.map((clip) => {
@@ -592,6 +815,8 @@ export function StudioLabApp() {
   }
 
   function handleReorderClip(fromIdx: number, toIdx: number) {
+    if (fromIdx === toIdx) return
+    recordHistory('调整镜头顺序')
     updateActiveSequence((seq) => {
       if (fromIdx < 0 || toIdx < 0 || fromIdx >= seq.clips.length || toIdx >= seq.clips.length) return seq
       const next = [...seq.clips]
@@ -602,15 +827,8 @@ export function StudioLabApp() {
     showToast('已调整时间轴镜头顺序。')
   }
 
-  function handleDeleteClip(clipId: string) {
-    updateActiveSequence((seq) => ({
-      ...seq,
-      clips: seq.clips.filter((clip) => clip.id !== clipId),
-    }))
-    showToast('已从当前轨道移除片段（画布原分镜节点完整保留，可随时重新入轨）。')
-  }
-
   function handleChangeTransition(clipId: string, nextType: TransitionType) {
+    recordHistory('修改接缝转场')
     updateActiveSequence((seq) => ({
       ...seq,
       clips: seq.clips.map((clip) =>
@@ -624,6 +842,7 @@ export function StudioLabApp() {
   }
 
   function handleCreateNewShot() {
+    recordHistory('新建镜头')
     const code = `S0${shotCounterRef.current}`
     shotCounterRef.current += 1
     const newId = `node-shot-custom-${Date.now().toString(36)}`
@@ -676,6 +895,7 @@ export function StudioLabApp() {
   }
 
   function handleAutoLayout() {
+    recordHistory('自动整理画布')
     setNodes((prev) => {
       let refIdx = 0
       let shotIdx = 0
@@ -711,6 +931,7 @@ export function StudioLabApp() {
     _customPrompt: string,
     freeAnimaticOnly: boolean,
   ) {
+    recordHistory('生成分镜故事板')
     const batchKey = Date.now().toString(36)
     const baseY = 638
     const zoneId = `node-zone-${batchKey}`
@@ -843,6 +1064,7 @@ export function StudioLabApp() {
   }
 
   function handleAddAssetToCanvas(asset: LibraryAsset) {
+    recordHistory('素材加入画布')
     const newId = `node-asset-${Date.now().toString(36)}`
     if (asset.kind === 'image') {
       setNodes((prev) => [
@@ -907,6 +1129,7 @@ export function StudioLabApp() {
       handleAddNodeToTimeline(asset.nodeId)
       return
     }
+    recordHistory('素材直接入轨')
     const dur = asset.duration ?? 4.0
     const newClipId = `clip-lib-${Date.now().toString(36)}`
     const take: ShotTake = {
@@ -946,6 +1169,7 @@ export function StudioLabApp() {
   }
 
   function handleApplyBgmAsset(asset: LibraryAsset) {
+    recordHistory('更换背景配乐')
     updateActiveSequence((seq) => ({
       ...seq,
       bgmTitle: `${asset.title}.wav`,
@@ -999,7 +1223,17 @@ export function StudioLabApp() {
           setToastMessage(null)
           setExportOpen(true)
         }}
+        onOpenShortcuts={() => {
+          setToastMessage(null)
+          setShortcutsOpen(true)
+        }}
         onDismissToast={() => setToastMessage(null)}
+        canUndo={undoStack.length > 0}
+        canRedo={redoStack.length > 0}
+        undoLabel={undoStack[undoStack.length - 1]?.label}
+        redoLabel={redoStack[redoStack.length - 1]?.label}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
         totalShotsCount={totalShotsCount}
       />
 
@@ -1022,7 +1256,7 @@ export function StudioLabApp() {
             <div className="studio-canvas-region">
               <CanvasStage
                 nodes={nodes}
-                edges={edges}
+                edges={displayEdges}
                 onNodesChange={handleNodesChange}
                 onConnect={handleConnect}
                 onSelectNode={setSelectedNodeId}
@@ -1045,6 +1279,7 @@ export function StudioLabApp() {
                     sequence={currentSequence}
                     playhead={playhead}
                     isPlaying={isPlaying}
+                    playbackRate={playbackRate}
                     variant="pip"
                     onTogglePlay={handleTogglePlay}
                     onSeek={setPlayhead}
@@ -1073,6 +1308,7 @@ export function StudioLabApp() {
             }}
             playhead={playhead}
             isPlaying={isPlaying}
+            playbackRate={playbackRate}
             onTogglePlay={handleTogglePlay}
             onSeek={setPlayhead}
             selectedClipId={selectedClipId}
@@ -1083,6 +1319,7 @@ export function StudioLabApp() {
             onToggleSnap={() => setSnapEnabled((prev) => !prev)}
             onSelectClipTake={handleSelectClipTake}
             onCloseGap={handleCloseGap}
+            onBeginClipEdit={recordHistory}
             onUpdateClip={(clipId, updater) =>
               updateActiveSequence((seq) => ({
                 ...seq,
@@ -1109,6 +1346,8 @@ export function StudioLabApp() {
         sequence={currentSequence}
         onClose={() => setExportOpen(false)}
       />
+
+      <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
       {toastMessage ? (
         <div className="studio-toast" role="status" aria-live="polite">

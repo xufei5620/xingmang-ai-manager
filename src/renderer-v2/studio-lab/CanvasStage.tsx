@@ -230,13 +230,15 @@ function ShotVideoNode({ id, data }: NodeProps<Node<ShotNodeData>>) {
                 isGenerating ? 'is-gen' : isAnimatic ? 'is-anim' : data.inTimeline ? 'is-in-track' : 'is-ready'
               }`}
             >
-              {isGenerating
-                ? `生成中 ${Math.round(data.progress)}%`
-                : isAnimatic
-                  ? '免费故事板'
-                  : data.inTimeline
-                    ? '已入轨'
-                    : '已就绪'}
+              {isGenerating ? (
+                <span className="xm-shiny-text">生成中 {Math.round(data.progress)}%</span>
+              ) : isAnimatic ? (
+                '免费故事板'
+              ) : data.inTimeline ? (
+                '已入轨'
+              ) : (
+                '已就绪'
+              )}
             </span>
           </div>
           <span className="xm-node-meta mono-num">{activeTake.duration.toFixed(1)}s</span>

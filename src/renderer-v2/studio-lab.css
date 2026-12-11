@@ -179,6 +179,57 @@ button {
   outline: none;
 }
 
+.history-btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  flex: none;
+}
+
+.history-icon-btn,
+.shortcuts-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  transition: color var(--motion-fast), background var(--motion-fast), border-color var(--motion-fast), opacity var(--motion-fast);
+}
+
+.history-icon-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--panel-solid);
+  border-color: var(--line-2);
+}
+
+.history-icon-btn:disabled {
+  opacity: 0.34;
+  cursor: not-allowed;
+}
+
+.shortcuts-trigger-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border-color: var(--line-2);
+  background: var(--panel-solid);
+  flex: none;
+}
+
+.shortcuts-trigger-btn:hover {
+  border-color: var(--gold);
+  color: var(--gold-tx);
+}
+
 .topbar-center {
   display: flex;
   justify-content: center;
@@ -1142,10 +1193,47 @@ button {
 .canvas-stage .react-flow__edge-path {
   stroke: var(--line-3);
   stroke-width: 1.6;
+  transition: stroke 200ms ease;
 }
 
-.canvas-stage .react-flow__edge.animated path {
+.canvas-stage .react-flow__edge.animated path,
+.canvas-stage .react-flow__edge.xm-edge-generating .react-flow__edge-path {
   stroke: var(--gold);
+  stroke-width: 2.1;
+  stroke-dasharray: 6 5;
+  animation: xm-edge-flow 1.15s linear infinite;
+}
+
+:root[data-theme="dark"]:not(.hc) .canvas-stage .react-flow__edge.xm-edge-generating .react-flow__edge-path {
+  filter: drop-shadow(0 0 3px rgba(227, 194, 133, 0.38));
+}
+
+/* 纯 CSS 银金扫光文字（ShinyText）：生成中状态高质感微流光 */
+.xm-shiny-text {
+  background: linear-gradient(
+    110deg,
+    var(--gold-tx) 20%,
+    #fff6e2 48%,
+    var(--gold-tx) 76%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: xm-shiny-sweep 2.4s linear infinite;
+}
+
+:root[data-theme="light"]:not(.hc) .xm-shiny-text {
+  background: linear-gradient(
+    110deg,
+    #7f5a1c 18%,
+    #d4a355 48%,
+    #7f5a1c 78%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
 .xm-canvas-bg {
@@ -1929,6 +2017,22 @@ button {
   background: var(--pri);
   color: var(--pri-tx);
   border-color: transparent;
+}
+
+.monitor-timecode-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.monitor-rate-chip {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--soft);
+  border: 1px solid var(--soft-line);
+  color: var(--gold-tx);
+  font-size: 10.5px;
+  font-weight: 700;
 }
 
 .monitor-timecode {
@@ -2875,6 +2979,22 @@ button {
   color: var(--text);
 }
 
+.tl-sub-inline-input {
+  position: absolute;
+  top: 3px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1.5px solid var(--gold);
+  background: var(--pop);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 550;
+  outline: none;
+  z-index: 32;
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--sh-2);
+}
+
 /* V 主视频胶片轨片段 */
 .tl-video-slot {
   position: absolute;
@@ -2884,15 +3004,40 @@ button {
   align-items: stretch;
   border-radius: 9px;
   user-select: none;
+  transition: opacity 140ms ease;
 }
 
 .tl-video-slot.is-blade-mode {
   cursor: crosshair;
 }
 
-.tl-video-slot.is-drop-target {
-  outline: 2px dashed var(--gold);
-  outline-offset: 2px;
+.tl-video-slot.is-dragging-source {
+  opacity: 0.48;
+}
+
+/* 片段拖拽排序实时星芒金插入标线 */
+.tl-drop-indicator {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 2.5px;
+  border-radius: 99px;
+  background: var(--gold);
+  box-shadow: 0 0 10px var(--accent-glow);
+  pointer-events: none;
+  z-index: 35;
+}
+
+.tl-drop-indicator::before {
+  content: "";
+  position: absolute;
+  top: -3px;
+  left: 50%;
+  width: 8px;
+  height: 8px;
+  background: var(--gold);
+  transform: translateX(-50%) rotate(45deg);
+  border-radius: 1px;
 }
 
 .tl-video-media {
@@ -3713,7 +3858,131 @@ button {
   flex: none;
 }
 
+/* Linear 风格磨砂毛玻璃快捷键速查浮层（双列排版：1280x760 无需滚动一眼全览） */
+.shortcuts-modal {
+  width: 760px;
+  max-width: 100%;
+  max-height: calc(100vh - 48px);
+  border-radius: 16px;
+  background: var(--pop-translucent);
+  backdrop-filter: var(--overlay-blur);
+  -webkit-backdrop-filter: var(--overlay-blur);
+  border: 1px solid var(--pop-line);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: fade-slide-in 170ms var(--ease-spring);
+}
+
+.shortcuts-hint-pill {
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: var(--soft);
+  color: var(--gold-tx);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.shortcuts-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 18px 18px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 14px;
+}
+
+.shortcuts-group:last-child {
+  grid-column: 1 / -1;
+}
+
+.shortcuts-group {
+  display: grid;
+  gap: 7px;
+}
+
+.shortcuts-group h3 {
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--gold-tx);
+  letter-spacing: 0.02em;
+}
+
+.shortcuts-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel-solid);
+  overflow: hidden;
+}
+
+.shortcuts-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.shortcuts-row:last-child {
+  border-bottom: 0;
+}
+
+.shortcuts-desc {
+  color: var(--text-2);
+}
+
+.shortcuts-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.shortcuts-keys kbd {
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--panel-2);
+  border: 1px solid var(--line-2);
+  box-shadow: inset 0 -1px 0 var(--line-2);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
 /* 动画关键帧 */
+@keyframes xm-edge-flow {
+  from {
+    stroke-dashoffset: 22;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes xm-shiny-sweep {
+  from {
+    background-position: 120% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+
 @keyframes beam-orbit {
   from {
     --xm-beam-angle: 0deg;
@@ -3796,14 +4065,16 @@ button {
   background: var(--scrollbar-thumb-hover);
 }
 
-/* 高对比度模式强制关闭透明模糊，保证边框与文字绝对锐利 */
+/* 高对比度模式与减动效模式：强制关闭透明模糊与流光扫描，保证清晰锐利 */
 :root.hc .liquid-glass-island,
-:root.hc .modal-backdrop {
+:root.hc .modal-backdrop,
+:root.hc .shortcuts-modal {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
 
-:root.hc .liquid-glass-island {
+:root.hc .liquid-glass-island,
+:root.hc .shortcuts-modal {
   background: var(--pop);
   border-width: 1.5px;
 }
@@ -3813,11 +4084,37 @@ button {
   background: var(--gold);
 }
 
+:root.hc .xm-edge-generating .react-flow__edge-path,
+:root.hc .xm-shiny-text {
+  animation: none;
+  filter: none;
+}
+
+:root.hc .xm-shiny-text {
+  background: none;
+  color: var(--gold-tx);
+  -webkit-text-fill-color: currentColor;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xm-edge-generating .react-flow__edge-path,
+  .xm-shiny-text,
+  .xm-border-beam {
+    animation: none !important;
+  }
+
+  .xm-shiny-text {
+    background: none;
+    color: var(--gold-tx);
+    -webkit-text-fill-color: currentColor;
+  }
+}
+
 /* 13 寸笔记本与 1280x760 视口全兼容响应式精修（B-01 / B-02） */
 @media (max-width: 1360px) {
   .studio-topbar {
     gap: 6px;
-    padding: 0 10px;
+    padding: 0 9px;
   }
 
   .topbar-label-full,
@@ -3838,8 +4135,19 @@ button {
   }
 
   .project-title-btn {
-    max-width: 146px;
-    font-size: 12px;
+    max-width: 126px;
+    padding: 0 5px;
+    font-size: 11.5px;
+  }
+
+  .history-icon-btn {
+    width: 22px;
+    height: 22px;
+  }
+
+  .shortcuts-trigger-btn {
+    width: 26px;
+    height: 26px;
   }
 
   .seg-btn {

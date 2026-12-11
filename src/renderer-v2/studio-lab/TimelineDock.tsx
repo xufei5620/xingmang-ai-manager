@@ -98,6 +98,7 @@ export interface TimelineDockProps {
   onChangeSequenceId: (id: SequenceId) => void
   playhead: number
   isPlaying: boolean
+  playbackRate?: number
   onTogglePlay: () => void
   onSeek: (nextTime: number) => void
   selectedClipId: string | null
@@ -108,6 +109,7 @@ export interface TimelineDockProps {
   onToggleSnap: () => void
   onSelectClipTake: (clipId: string, takeId: string) => void
   onCloseGap: (clipId: string) => void
+  onBeginClipEdit: (label: string) => void
   onUpdateClip: (clipId: string, updater: (clip: TimelineClip) => TimelineClip) => void
   onSplitClipAt: (clipId: string, splitOffsetInSlot: number) => void
   onReorderClip: (fromIndex: number, toIndex: number) => void
@@ -153,6 +155,7 @@ export function TimelineDock({
   onChangeSequenceId,
   playhead,
   isPlaying,
+  playbackRate = 1,
   onTogglePlay,
   onSeek,
   selectedClipId,
@@ -163,6 +166,7 @@ export function TimelineDock({
   onToggleSnap,
   onSelectClipTake,
   onCloseGap,
+  onBeginClipEdit,
   onUpdateClip,
   onSplitClipAt,
   onReorderClip,
@@ -178,7 +182,11 @@ export function TimelineDock({
   const [openTakePop, setOpenTakePop] = useState<PortalPopoverState | null>(null)
   const [openSeamPop, setOpenSeamPop] = useState<PortalPopoverState | null>(null)
   const [dragFromIdx, setDragFromIdx] = useState<number | null>(null)
-  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null)
+  const [dropIndicator, setDropIndicator] = useState<{ insertIndex: number; xPx: number } | null>(null)
+  const dragFromIdxRef = useRef<number | null>(null)
+  const dropIndicatorRef = useRef<{ insertIndex: number; xPx: number } | null>(null)
+  const [editingSubClipId, setEditingSubClipId] = useState<string | null>(null)
+  const [editingSubOrigin, setEditingSubOrigin] = useState('')
   const [poolCollapsed, setPoolCollapsed] = useState(false)
   const [bladeHoverX, setBladeHoverX] = useState<{ clipId: string; localX: number } | null>(null)
   const tracksScrollRef = useRef<HTMLDivElement | null>(null)
@@ -318,6 +326,7 @@ export function TimelineDock({
   ) {
     event.preventDefault()
     event.stopPropagation()
+    onBeginClipEdit('裁剪片段时长')
     const startX = event.clientX
     const initTrimStart = clip.trimStart
     const initTrimEnd = clip.trimEnd
@@ -601,12 +610,40 @@ export function TimelineDock({
               <span className="tl-playhead-needle" />
             </div>
 
-            {/* Track T: Subtitles */}
+            {/* Track T: Subtitles (Double-click inline editing syncing live to Monitor) */}
             <div className="tl-lane is-sub">
               {clipLayouts.map(({ clip, startSec }) => {
                 const leftPx = startSec * pxPerSec
                 const widthPx = Math.max(40, clip.slotDuration * pxPerSec - 2)
                 const active = clip.id === selectedClip?.id
+                const isEditingSub = editingSubClipId === clip.id
+                if (isEditingSub) {
+                  return (
+                    <input
+                      key={`sub-edit-${clip.id}`}
+                      type="text"
+                      className="tl-sub-inline-input"
+                      style={{ left: `${leftPx}px`, width: `${Math.max(widthPx, 176)}px` }}
+                      value={clip.subtitle}
+                      autoFocus
+                      aria-label={`编辑 ${clip.shotCode} 字幕`}
+                      onChange={(event) => {
+                        const nextText = event.target.value
+                        onUpdateClip(clip.id, (prev) => ({ ...prev, subtitle: nextText }))
+                      }}
+                      onBlur={() => setEditingSubClipId(null)}
+                      onKeyDown={(event) => {
+                        event.stopPropagation()
+                        if (event.key === 'Enter') {
+                          setEditingSubClipId(null)
+                        } else if (event.key === 'Escape') {
+                          onUpdateClip(clip.id, (prev) => ({ ...prev, subtitle: editingSubOrigin }))
+                          setEditingSubClipId(null)
+                        }
+                      }}
+                    />
+                  )
+                }
                 return (
                   <button
                     key={`sub-${clip.id}`}
@@ -614,16 +651,40 @@ export function TimelineDock({
                     className={`tl-sub-block ${active ? 'is-selected' : ''}`}
                     style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
                     onClick={() => onSelectClip(clip.id, clip.nodeId, startSec)}
-                    title={clip.subtitle}
+                    onDoubleClick={(event) => {
+                      event.stopPropagation()
+                      onSelectClip(clip.id, clip.nodeId, startSec)
+                      onBeginClipEdit('编辑镜头字幕')
+                      setEditingSubOrigin(clip.subtitle)
+                      setEditingSubClipId(clip.id)
+                    }}
+                    title="双击原地编辑字幕并实时刷新监视器画面"
                   >
-                    <span>{clip.subtitle || '点击添加镜头字幕'}</span>
+                    <span>{clip.subtitle || '双击添加镜头字幕'}</span>
                   </button>
                 )
               })}
             </div>
 
             {/* Track V: Main Video Filmstrip */}
-            <div className="tl-lane is-video">
+            <div
+              className="tl-lane is-video"
+              onDragLeave={(event) => {
+                const related = event.relatedTarget
+                if (!(related instanceof globalThis.Node) || !event.currentTarget.contains(related)) {
+                  dropIndicatorRef.current = null
+                  setDropIndicator(null)
+                }
+              }}
+            >
+              {dropIndicator ? (
+                <div
+                  className="tl-drop-indicator"
+                  style={{ left: `${dropIndicator.xPx}px` }}
+                  aria-hidden="true"
+                />
+              ) : null}
+
               {clipLayouts.map(({ clip, index, startSec }) => {
                 const leftPx = startSec * pxPerSec
                 const slotWidthPx = Math.max(58, clip.slotDuration * pxPerSec)
@@ -643,26 +704,47 @@ export function TimelineDock({
                 return (
                   <div
                     key={clip.id}
-                    className={`tl-video-slot ${active ? 'is-selected' : ''} ${activeTool === 'blade' ? 'is-blade-mode' : ''} ${dragOverIdx === index ? 'is-drop-target' : ''}`}
+                    className={`tl-video-slot ${active ? 'is-selected' : ''} ${activeTool === 'blade' ? 'is-blade-mode' : ''} ${dragFromIdx === index ? 'is-dragging-source' : ''}`}
                     style={{ left: `${leftPx}px`, width: `${slotWidthPx - 2}px` }}
                     draggable={activeTool === 'select'}
-                    onDragStart={() => setDragFromIdx(index)}
+                    onDragStart={(event) => {
+                      dragFromIdxRef.current = index
+                      setDragFromIdx(index)
+                      event.dataTransfer.effectAllowed = 'move'
+                      event.dataTransfer.setData('text/plain', String(index))
+                    }}
                     onDragOver={(event) => {
                       event.preventDefault()
-                      if (dragFromIdx !== null && dragFromIdx !== index) setDragOverIdx(index)
+                      if (dragFromIdxRef.current === null) return
+                      const rect = event.currentTarget.getBoundingClientRect()
+                      const isRightHalf = event.clientX - rect.left > rect.width / 2
+                      const insertIndex = isRightHalf ? index + 1 : index
+                      const xPx = isRightHalf ? leftPx + slotWidthPx - 1 : leftPx - 1
+                      const nextInd = { insertIndex, xPx }
+                      dropIndicatorRef.current = nextInd
+                      setDropIndicator(nextInd)
                     }}
-                    onDragLeave={() => setDragOverIdx(null)}
                     onDrop={(event) => {
                       event.preventDefault()
-                      if (dragFromIdx !== null && dragFromIdx !== index) {
-                        onReorderClip(dragFromIdx, index)
+                      const from = dragFromIdxRef.current
+                      const indicator = dropIndicatorRef.current
+                      if (from !== null && indicator) {
+                        const rawTarget = indicator.insertIndex
+                        const toIndex = from < rawTarget ? rawTarget - 1 : rawTarget
+                        if (toIndex !== from) {
+                          onReorderClip(from, toIndex)
+                        }
                       }
+                      dragFromIdxRef.current = null
+                      dropIndicatorRef.current = null
                       setDragFromIdx(null)
-                      setDragOverIdx(null)
+                      setDropIndicator(null)
                     }}
                     onDragEnd={() => {
+                      dragFromIdxRef.current = null
+                      dropIndicatorRef.current = null
                       setDragFromIdx(null)
-                      setDragOverIdx(null)
+                      setDropIndicator(null)
                     }}
                     onMouseMove={(event) => {
                       if (activeTool !== 'blade') return
@@ -1004,6 +1086,7 @@ export function TimelineDock({
               sequence={sequence}
               playhead={playhead}
               isPlaying={isPlaying}
+              playbackRate={playbackRate}
               variant="dock"
               onTogglePlay={onTogglePlay}
               onSeek={onSeek}
@@ -1094,6 +1177,7 @@ export function TimelineDock({
             sequence={sequence}
             playhead={playhead}
             isPlaying={isPlaying}
+            playbackRate={playbackRate}
             variant="stage"
             onTogglePlay={onTogglePlay}
             onSeek={onSeek}

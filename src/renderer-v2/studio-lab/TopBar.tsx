@@ -7,14 +7,17 @@ import {
   Download,
   ExternalLink,
   Film,
+  HelpCircle,
   Layers,
   LayoutGrid,
   Moon,
   Pencil,
+  Redo2,
   RefreshCw,
   ShieldCheck,
   Sparkles,
   Sun,
+  Undo2,
   Wallet,
   X,
 } from 'lucide-react'
@@ -32,7 +35,14 @@ export interface TopBarProps {
   onRetryDownloadTask: (taskId: string) => void
   onFocusNode: (nodeId: string) => void
   onOpenExport: () => void
+  onOpenShortcuts: () => void
   onDismissToast?: () => void
+  canUndo: boolean
+  canRedo: boolean
+  undoLabel?: string
+  redoLabel?: string
+  onUndo: () => void
+  onRedo: () => void
   totalShotsCount: number
 }
 
@@ -79,7 +89,14 @@ export function TopBar({
   onRetryDownloadTask,
   onFocusNode,
   onOpenExport,
+  onOpenShortcuts,
   onDismissToast,
+  canUndo,
+  canRedo,
+  undoLabel,
+  redoLabel,
+  onUndo,
+  onRedo,
   totalShotsCount,
 }: TopBarProps) {
   const [editingTitle, setEditingTitle] = useState(false)
@@ -189,6 +206,29 @@ export function TopBar({
             </button>
           )}
         </div>
+
+        <div className="history-btn-group" role="group" aria-label="撤销与重做">
+          <button
+            type="button"
+            className="history-icon-btn"
+            disabled={!canUndo}
+            onClick={onUndo}
+            title={undoLabel ? `撤销：${undoLabel} (Ctrl+Z)` : '暂无可撤销操作 (Ctrl+Z)'}
+            aria-label="撤销"
+          >
+            <Undo2 size={13} />
+          </button>
+          <button
+            type="button"
+            className="history-icon-btn"
+            disabled={!canRedo}
+            onClick={onRedo}
+            title={redoLabel ? `重做：${redoLabel} (Ctrl+Shift+Z)` : '暂无可重做操作 (Ctrl+Shift+Z)'}
+            aria-label="重做"
+          >
+            <Redo2 size={13} />
+          </button>
+        </div>
       </div>
 
       <div className="topbar-center">
@@ -273,7 +313,7 @@ export function TopBar({
           >
             <Activity size={13} className={runningCount > 0 ? 'spin-gentle' : ''} />
             {runningTask ? (
-              <span>
+              <span className="xm-shiny-text">
                 <span className="topbar-label-full">生成中 </span>
                 <span className="topbar-label-short">生成 </span>
                 {runningCount}/{Math.max(6, totalShotsCount)} · {Math.round(runningTask.progress)}%
@@ -378,6 +418,19 @@ export function TopBar({
           <Wallet size={13} />
           <span className="mono-num">${animatedBalance.toFixed(2)}</span>
         </div>
+
+        <button
+          type="button"
+          className="shortcuts-trigger-btn"
+          onClick={() => {
+            onDismissToast?.()
+            onOpenShortcuts()
+          }}
+          title="快捷键速查 (?)"
+          aria-label="打开快捷键速查"
+        >
+          <HelpCircle size={14} />
+        </button>
 
         <button
           type="button"

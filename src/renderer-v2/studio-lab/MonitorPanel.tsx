@@ -24,6 +24,7 @@ export interface MonitorPanelProps {
   sequence: SequenceTrackData
   playhead: number
   isPlaying: boolean
+  playbackRate?: number
   variant: 'dock' | 'stage' | 'pip'
   onTogglePlay: () => void
   onSeek: (nextTime: number) => void
@@ -82,6 +83,7 @@ export function MonitorPanel({
   sequence,
   playhead,
   isPlaying,
+  playbackRate = 1,
   variant,
   onTogglePlay,
   onSeek,
@@ -302,9 +304,16 @@ export function MonitorPanel({
           </button>
         </div>
 
-        <div className="monitor-timecode mono-num">
-          <strong>{formatTimecode(playhead)}</strong>
-          <span> / {formatTimecode(totalDuration)}</span>
+        <div className="monitor-timecode-group">
+          {isPlaying && playbackRate !== 1 ? (
+            <span className="monitor-rate-chip mono-num">
+              {playbackRate < 0 ? `${playbackRate}x 倒放` : `${playbackRate}x`}
+            </span>
+          ) : null}
+          <div className="monitor-timecode mono-num">
+            <strong>{formatTimecode(playhead)}</strong>
+            <span> / {formatTimecode(totalDuration)}</span>
+          </div>
         </div>
       </div>
     </section>
