@@ -272,6 +272,26 @@ test('a hook request that failed for any other reason says nothing about structu
   assert.equal(classifyStructuredOutputProbe('').verdict, 'unknown')
 })
 
+test('a hook that got no answer in time is undecided and says so instead of blaming the log format', () => {
+  // 2.1.333 and 2.1.337 both log this when the relay answers the hook request
+  // with 5xx until the 30-second limit (local fake endpoint, 2026-12-07).
+  const timedOut = classifyStructuredOutputProbe([
+    '2026-12-07T02:58:11.201Z [DEBUG] Hooks: Querying model with 1 messages',
+    '2026-12-07T02:58:41.202Z [WARN] Hooks: prompt hook (UserPromptSubmit) got no verdict in time, after 30001ms (limit 30000ms)',
+  ].join('\n'))
+  assert.equal(timedOut.verdict, 'unknown')
+  assert.match(timedOut.detail, /got no verdict in time/)
+  assert.doesNotMatch(timedOut.detail, /改了日志写法/)
+  // Anything else still leaves the check undecided, but the last hook line it
+  // did log goes into the summary so the next person can tell what happened.
+  const queried = classifyStructuredOutputProbe([
+    '2026-12-07T02:58:11.180Z [DEBUG] Hooks: checkForNewResponses returning 0 responses, 0 hooks still pending',
+    '2026-12-07T02:58:11.201Z [DEBUG] Hooks: Querying model with 1 messages',
+  ].join('\n'))
+  assert.equal(queried.verdict, 'unknown')
+  assert.match(queried.detail, /「\[DEBUG\] Hooks: Querying model with 1 messages」/)
+})
+
 test('the structured-output section names the fix and is left out when Claude was not probed', () => {
   assert.deepEqual(structuredOutputSummaryLines([]), [])
   const lines = structuredOutputSummaryLines([
