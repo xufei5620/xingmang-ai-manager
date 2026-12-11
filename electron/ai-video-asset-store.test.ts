@@ -2,7 +2,13 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { AiVideoAssetStore, inspectMp4Video, inspectMp4VideoMetadata } from './ai-video-asset-store'
+import {
+  AiVideoAssetStore,
+  MAXIMUM_VIDEO_STREAM_CHUNK_BYTES,
+  inspectMp4Video,
+  inspectMp4VideoMetadata,
+  inspectMp4VideoMetadataFromHandle,
+} from './ai-video-asset-store'
 import { setRelocatedFolderPolicy } from './relocated-folders'
 import { classifyStorageFailure } from './startup-failure'
 
@@ -231,6 +237,222 @@ describe('AiVideoAssetStore', () => {
     expect(selectSavePath).toHaveBeenLastCalledWith('回家的猫.mp4')
     await expect(store.saveAs(7, asset.assetId)).resolves.toBe(false)
     expect(selectSavePath).toHaveBeenLastCalledWith(asset.fileName)
+  })
+})
+
+function mp4TailMoov(mdatPayloadBytes: number, durationMs = 5_250): Buffer {
+  const movieHeader = Buffer.alloc(20)
+  movieHeader.writeUInt32BE(1_000, 12)
+  movieHeader.writeUInt32BE(durationMs, 16)
+  const trackHeader = Buffer.alloc(84)
+  trackHeader.writeUInt32BE(1_920 * 65_536, 76)
+  trackHeader.writeUInt32BE(1_080 * 65_536, 80)
+  const handler = Buffer.alloc(12)
+  handler.write('vide', 8, 4, 'ascii')
+  return Buffer.concat([
+    box('ftyp', Buffer.from('isom\0\0\0\0isom', 'binary')),
+    box('mdat', Buffer.alloc(mdatPayloadBytes)),
+    box('moov', Buffer.concat([
+      box('mvhd', movieHeader),
+      box('trak', Buffer.concat([box('tkhd', trackHeader), box('mdia', box('hdlr', handler))])),
+    ])),
+  ])
+}
+
+function fragmentedMp4(options: { mehdMs?: number; sidxSegmentsMs?: number[] }): Buffer {
+  const movieHeader = Buffer.alloc(20)
+  movieHeader.writeUInt32BE(1_000, 12)
+  movieHeader.writeUInt32BE(0, 16)
+  const trackHeader = Buffer.alloc(84)
+  trackHeader.writeUInt32BE(1_280 * 65_536, 76)
+  trackHeader.writeUInt32BE(720 * 65_536, 80)
+  const handler = Buffer.alloc(12)
+  handler.write('vide', 8, 4, 'ascii')
+
+  const moovChildren: Buffer[] = [
+    box('mvhd', movieHeader),
+    box('trak', Buffer.concat([box('tkhd', trackHeader), box('mdia', box('hdlr', handler))])),
+  ]
+  if (options.mehdMs !== undefined) {
+    const mehd = Buffer.alloc(8)
+    mehd.writeUInt32BE(options.mehdMs, 4)
+    moovChildren.push(box('mvex', box('mehd', mehd)))
+  }
+
+  const topLevel: Buffer[] = [
+    box('ftyp', Buffer.from('iso5\0\0\0\0iso5', 'binary')),
+    box('moov', Buffer.concat(moovChildren)),
+  ]
+  for (const ms of options.sidxSegmentsMs ?? []) {
+    const payload = Buffer.alloc(24 + 12)
+    payload.writeUInt32BE(1_000, 8) // timescale = 1000
+    payload.writeUInt16BE(1, 22) // reference_count = 1
+    payload.writeUInt32BE(ms, 28) // subsegment_duration
+    topLevel.push(box('sidx', payload))
+    topLevel.push(box('mdat', Buffer.from('frag')))
+  }
+  return Buffer.concat(topLevel)
+}
+
+function listAllFilesUnder(directory: string): string[] {
+  if (!fs.existsSync(directory)) return []
+  const files: string[] = []
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    const full = path.join(directory, entry.name)
+    if (entry.isDirectory()) files.push(...listAllFilesUnder(full))
+    else files.push(full)
+  }
+  return files
+}
+
+describe('AiVideoAssetStore streaming composed export', () => {
+  it('writes chunks sequentially and out-of-order (header patch), streams metadata and persists atomically', async () => {
+    const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-video-stream-'))
+    roots.push(outputRoot)
+    const store = new AiVideoAssetStore({ outputRoot, now: () => new Date('2026-08-14T12:00:00.000Z') })
+    const film = mp4TailMoov(1024, 6_500)
+    const session = await store.beginComposedWrite(7)
+    expect(session.maximumChunkBytes).toBe(MAXIMUM_VIDEO_STREAM_CHUNK_BYTES)
+
+    // Simulate fastStart: false: write ftyp, write mdat placeholder with zeroed size, write moov at tail,
+    // then seek back to patch the mdat header size before finish().
+    const ftypEnd = 20
+    const mdatStart = ftypEnd
+    const placeholder = Buffer.from(film.subarray(mdatStart, mdatStart + 64))
+    placeholder.writeUInt32BE(0, 0)
+
+    await expect(session.writeChunk(0, film.subarray(0, ftypEnd))).resolves.toEqual({ writtenBytes: ftypEnd, totalBytes: ftypEnd })
+    await expect(session.writeChunk(mdatStart, placeholder)).resolves.toEqual({ writtenBytes: 64, totalBytes: mdatStart + 64 })
+    await expect(session.writeChunk(mdatStart + 64, film.subarray(mdatStart + 64))).resolves.toEqual({
+      writtenBytes: film.length - (mdatStart + 64),
+      totalBytes: film.length,
+    })
+    // Seek back to patch mdat header (position < totalBytes keeps totalBytes as film.length).
+    await expect(session.writeChunk(mdatStart, film.subarray(mdatStart, mdatStart + 8))).resolves.toEqual({
+      writtenBytes: 8,
+      totalBytes: film.length,
+    })
+
+    const stored = await session.finish()
+    expect(stored).toMatchObject({
+      assetId: session.assetId,
+      mimeType: 'video/mp4',
+      width: 1920,
+      height: 1080,
+      durationSeconds: 6.5,
+      localUrl: `xingmang-asset://video/${session.assetId}`,
+    })
+    // No temporary files remain after commit.
+    const accountFiles = listAllFilesUnder(path.join(outputRoot, 'user-7'))
+    expect(accountFiles.map((file) => path.basename(file))).toEqual([stored.fileName])
+
+    const restarted = new AiVideoAssetStore({ outputRoot })
+    await expect(restarted.readOwned(7, stored.assetId)).resolves.toMatchObject({ bytes: film })
+    await expect(restarted.readOwnedRange(7, stored.assetId, () => ({ start: 0, end: 15 }))).resolves.toMatchObject({
+      totalBytes: film.length,
+      bytes: film.subarray(0, 16),
+    })
+  })
+
+  it('skips large mdat payloads when extracting metadata from a file handle', async () => {
+    const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-video-stream-skip-'))
+    roots.push(outputRoot)
+    const largeMdatBytes = 4 * 1024 * 1024 // 4 MB mdat
+    const film = mp4TailMoov(largeMdatBytes, 8_750)
+    const filePath = path.join(outputRoot, 'large.mp4')
+    fs.writeFileSync(filePath, film)
+
+    const handle = await fs.promises.open(filePath, 'r')
+    let totalBytesRead = 0
+    const originalRead = handle.read.bind(handle)
+    handle.read = (async (...args: Parameters<typeof handle.read>) => {
+      const result = await originalRead(...args)
+      totalBytesRead += result.bytesRead
+      return result
+    }) as typeof handle.read
+    try {
+      const metadata = await inspectMp4VideoMetadataFromHandle(handle, film.length)
+      expect(metadata).toEqual({ width: 1920, height: 1080, durationSeconds: 8.75 })
+      // Only reads opening header + top-level box headers + ftyp + moov — never the 4 MB mdat.
+      expect(totalBytesRead).toBeLessThan(8 * 1024)
+    } finally {
+      await handle.close()
+    }
+  })
+
+  it('reads fragmented MP4 duration from moov/mvex/mehd and sidx boxes', async () => {
+    const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-video-fmp4-'))
+    roots.push(outputRoot)
+    const store = new AiVideoAssetStore({ outputRoot })
+
+    const withMehd = fragmentedMp4({ mehdMs: 12_340 })
+    const s1 = await store.beginComposedWrite(7)
+    await s1.writeChunk(0, withMehd)
+    await expect(s1.finish()).resolves.toMatchObject({ width: 1280, height: 720, durationSeconds: 12.34 })
+
+    const withSidx = fragmentedMp4({ sidxSegmentsMs: [3_000, 4_500] })
+    const s2 = await store.beginComposedWrite(7)
+    await s2.writeChunk(0, withSidx)
+    await expect(s2.finish()).resolves.toMatchObject({ width: 1280, height: 720, durationSeconds: 7.5 })
+  })
+
+  it('enforces chunk/total bounds, rejects invalid MP4 and leaves zero temp files on error or abort', async () => {
+    const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-video-stream-bounds-'))
+    roots.push(outputRoot)
+    const store = new AiVideoAssetStore({ outputRoot, maximumVideoBytes: 128 })
+
+    await expect(store.beginComposedWrite(0)).rejects.toThrow('AI 视频账号标识格式错误')
+
+    // Invalid offsets / empty / oversize chunk (> 4 MB) are refused without corrupting session.
+    const s1 = await store.beginComposedWrite(7)
+    await expect(s1.writeChunk(-1, Buffer.from('a'))).rejects.toThrow('偏移无效')
+    await expect(s1.writeChunk(1.5, Buffer.from('a'))).rejects.toThrow('偏移无效')
+    await expect(s1.writeChunk(0, Buffer.alloc(0))).rejects.toThrow('分片为空')
+    const oversizeChunk = { byteLength: MAXIMUM_VIDEO_STREAM_CHUNK_BYTES + 1 }
+    Object.setPrototypeOf(oversizeChunk, Uint8Array.prototype)
+    await expect(s1.writeChunk(0, oversizeChunk as Uint8Array)).rejects.toThrow('超过 4 MB 上限')
+
+    // Exceeding maximumVideoBytes aborts and cleans up temp file immediately.
+    await expect(s1.writeChunk(120, Buffer.alloc(16))).rejects.toThrow('视频超过 512 MB 安全上限')
+    await expect(s1.finish()).rejects.toThrow('视频导出会话已结束')
+    expect(listAllFilesUnder(path.join(outputRoot, 'user-7'))).toEqual([])
+
+    // Invalid (non-MP4) payload fails at finish() and removes temp file.
+    const s2 = await store.beginComposedWrite(7)
+    await s2.writeChunk(0, Buffer.from('<html>not a film</html>'))
+    await expect(s2.finish()).rejects.toThrow('仅支持 MP4')
+    expect(listAllFilesUnder(path.join(outputRoot, 'user-7'))).toEqual([])
+
+    // Idempotent abort() leaves zero temp files and locks further writes.
+    const s3 = await store.beginComposedWrite(7)
+    await s3.writeChunk(0, Buffer.from('0123456789abcdef'))
+    await s3.abort()
+    await s3.abort()
+    await expect(s3.writeChunk(0, Buffer.from('a'))).rejects.toThrow('视频导出会话已结束')
+    await expect(s3.finish()).rejects.toThrow('视频导出会话已结束')
+    expect(listAllFilesUnder(path.join(outputRoot, 'user-7'))).toEqual([])
+  })
+
+  it('preserves disk-full OS cause and removes temp files when a streaming chunk write fails', async () => {
+    const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-video-stream-enospc-'))
+    roots.push(outputRoot)
+    const store = new AiVideoAssetStore({ outputRoot })
+    const open = fs.promises.open
+    vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args)
+      if (String(args[0]).endsWith('.tmp')) {
+        handle.write = (async () => {
+          throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' })
+        }) as typeof handle.write
+      }
+      return handle
+    })
+
+    const session = await store.beginComposedWrite(7)
+    const error = await session.writeChunk(0, mp4()).then(() => null, (reason: unknown) => reason)
+    expect((error as Error).message).toBe('作品未能存入保存位置，请稍后重试；如持续失败，请联系客服')
+    expect(classifyStorageFailure(error)).toBe('disk-full')
+    expect(listAllFilesUnder(path.join(outputRoot, 'user-7'))).toEqual([])
   })
 })
 
