@@ -689,7 +689,7 @@ function GenerationInfoPanel({
   const videoError = isVideo ? [...inspectVideoNodeParameters(data, selectedModel, videoProtocol, references.filter((item) => item.kind === 'image').length).errors, ...inspectVideoReferences({ model: selectedModel, videoProtocol, videoMode: typeof data.settings?.videoMode === 'string' ? data.settings.videoMode : undefined, references, order: data.settings?.videoReferenceOrder as VideoReferenceOrder | undefined }).blockingIssues].join('；') : ''
   const hasImageRefs = references.some((reference) => reference.kind === 'image')
   const composerImageModels = hasImageRefs
-    ? imageModels.filter((entry) => imageModelPreset(entry.id).supportsEdits)
+    ? imageModels.filter((entry) => imageModelPreset(entry.id, view.capabilities).supportsEdits)
     : imageModels
   const editBlocked = !kind.startsWith('video') && hasImageRefs && !imagePreset.supportsEdits
   const maskError = imageMaskConfigurationError(data.settings?.imageEditMask, kind, selectedModel, references.filter((reference) => reference.kind === 'image').map((reference) => ({ ...reference.asset, batch: reference.batch })))

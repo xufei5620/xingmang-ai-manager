@@ -91,7 +91,9 @@ const geminiImagePreset: ImageModelPreset = {
   supportsQuality: false,
   resolutions: supportedImageRequestResolutions('gemini-3.1-flash-image'),
   resolutionNote: geminiResolutionNote,
-  supportsEdits: true,
+  // 网页独立站仅走 OpenAI Images API，未接通 Gemini 改图；桌面宿主经对话接口支持参考图编辑（#2335），
+  // 由下方 imageModelPreset(id, capabilities) 在 host === 'desktop' 时开放，且始终不开放蒙版（G22）。
+  supportsEdits: false,
   supportsMask: false,
 }
 
@@ -168,13 +170,15 @@ export const defaultImageResolution: ImageResolution = '1K'
  * 用途，没有这一段 Nano Banana、2.6 这类新型号就进不了下拉), then — only
  * with includeUnknown — every other name that is not a known text or video model.
  */
-export function availableImageModelPresets(models: readonly string[], includeUnknown = false): ImageModelPreset[] {
+export function availableImageModelPresets(models: readonly string[], includeUnknown = false, capabilities?: CanvasCapabilityProfile): ImageModelPreset[] {
   const available = new Set(models.filter((model) => !knownNonImageModel(model)))
-  const known = imageModelPresets.filter((preset) => available.has(preset.id))
+  const known = imageModelPresets
+    .filter((preset) => available.has(preset.id))
+    .map((preset) => capabilities ? imageModelPreset(preset.id, capabilities) : preset)
   const unlisted = [...available].filter((id) => !imageModelPresets.some((preset) => preset.id === id))
   const recognised = unlisted.filter((id) => listedImageModelFamily(id) !== null)
   const unknown = includeUnknown ? unlisted.filter((id) => listedImageModelFamily(id) === null) : []
-  return [...known, ...[...recognised, ...unknown].map((id) => imageModelPreset(id))]
+  return [...known, ...[...recognised, ...unknown].map((id) => imageModelPreset(id, capabilities))]
 }
 
 /** A preset model, or one whose family the desktop main process recognises by name. */
@@ -251,7 +255,7 @@ function requestBuilderImageModelPreset(id: string): ImageModelPreset {
       label,
       resolutions: supportedImageRequestResolutions(id),
       resolutionNote: singleResolutionGeminiImageModel(id) ? singleResolutionModelNote : geminiResolutionNote,
-      supportsEdits: true,
+      supportsEdits: false,
       supportsMask: false,
     }
   }
@@ -293,7 +297,14 @@ export function imageModelPreset(id: string, capabilities?: CanvasCapabilityProf
   if (!capabilities) return preset
   const { resolutionNote, ...rest } = preset
   const noteApplies = resolutionNote !== undefined && (capabilities.imageResolutions.kernelRequestSizes || !requestBuilderResolutionNotes.has(resolutionNote))
-  return { ...rest, resolutions: canvasImageModelResolutions(id, capabilities), ...(noteApplies ? { resolutionNote } : {}) }
+  const supportsEdits = preset.supportsEdits
+    || (capabilities.host === 'desktop' && imageModelFamily(id) === 'gemini-image')
+  return {
+    ...rest,
+    supportsEdits,
+    resolutions: canvasImageModelResolutions(id, capabilities),
+    ...(noteApplies ? { resolutionNote } : {}),
+  }
 }
 
 /** 画质档位与费用/耗时提示(实测矩阵的口径,给 UI 直接展示)。 */

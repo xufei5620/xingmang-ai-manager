@@ -134,11 +134,14 @@ describe('image models recognised by family', () => {
     }
   })
 
-  it('treats Gemini image models like Nano Banana 2: ten ratios, no quality, supports edits (#2335) without mask (G22)', () => {
+  it('treats Gemini image models like Nano Banana 2: ten ratios, no quality, desktop edits (#2335) without mask (G22)', () => {
     const base = imageModelPreset('gemini-3.1-flash-image')
     for (const model of [...geminiImageModels, ...singleResolutionGeminiModels]) {
       expect(imageModelPreset(model), model).toMatchObject({
-        id: model, sizes: base.sizes, supportsSize: true, supportsQuality: false, supportsEdits: true, supportsMask: false, resolutions: ['1K'],
+        id: model, sizes: base.sizes, supportsSize: true, supportsQuality: false, supportsEdits: false, supportsMask: false, resolutions: ['1K'],
+      })
+      expect(imageModelPreset(model, desktop), model).toMatchObject({
+        id: model, sizes: base.sizes, supportsSize: true, supportsQuality: false, supportsEdits: true, supportsMask: false,
       })
       expect(imageModelSupportsMask(model), model).toBe(false)
       expect(imageRequestModelControls(model), model).toEqual({ supportsSize: true, supportsQuality: false })
@@ -189,9 +192,11 @@ describe('image models recognised by family', () => {
       .toContain(imageEditMaskUnsupportedModelMessage)
     expect(validateImageModelOptions({ model: 'gpt-image-2', operation: 'edit', size: '1280x720', referenceImageCount: 1, hasMask: true }, desktop))
       .toEqual([])
-    // 改图节点的型号下拉包含 GPT Image 与支持对话改图的 Nano Banana 系列（排除纯文生图）。
-    expect(availableImageModelPresets(availableModelsForKind('image', xmImageGroup), true).filter((preset) => preset.supportsEdits).map((preset) => preset.id))
+    // 桌面端改图节点的型号下拉包含 GPT Image 与支持对话改图的 Nano Banana 系列；网页独立站维持 Images API 仅列 GPT Image。
+    expect(availableImageModelPresets(availableModelsForKind('image', xmImageGroup), true, desktop).filter((preset) => preset.supportsEdits).map((preset) => preset.id))
       .toEqual(['gpt-image-2.6-flare', 'gpt-image-2.5-flare', 'gpt-image-2', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst', 'nano-banana-pro', 'nano-banana-2'])
+    expect(availableImageModelPresets(availableModelsForKind('image', xmImageGroup), true).filter((preset) => preset.supportsEdits).map((preset) => preset.id))
+      .toEqual(['gpt-image-2.6-flare', 'gpt-image-2.5-flare', 'gpt-image-2', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst'])
   })
 
   it('still lists every other name for a source that declares an image purpose, after the recognised ones', () => {

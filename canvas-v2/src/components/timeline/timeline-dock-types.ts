@@ -79,6 +79,7 @@ export interface TimelinePlaybackController {
   getState(): TimelinePlaybackState
   subscribeTime(listener: (timeSeconds: number) => void): () => void
   subscribeState(listener: (state: TimelinePlaybackState) => void): () => void
+  setDuration?(durationSeconds: number): void
   play(): void
   pause(): void
   togglePlay(): void
@@ -88,6 +89,22 @@ export interface TimelinePlaybackController {
   toggleLoop(): void
   toggleMute(): void
   handleJkl(key: 'j' | 'k' | 'l'): void
+}
+
+/** 将低频播放状态编码为原始字符串，便于 useSyncExternalStore 安全比较而无须在 render 期读 ref 或在 effect 内 setState。 */
+export function serializeTimelinePlaybackState(state: TimelinePlaybackState): string {
+  return `${state.playing ? 1 : 0}|${state.rate}|${state.looping ? 1 : 0}|${state.muted ? 1 : 0}`
+}
+
+export function parseTimelinePlaybackState(serialized: string): TimelinePlaybackState {
+  const [playing, rate, looping, muted] = serialized.split('|')
+  const parsedRate = Number(rate)
+  return {
+    playing: playing === '1',
+    rate: Number.isFinite(parsedRate) && parsedRate !== 0 ? parsedRate : 1,
+    looping: looping === '1',
+    muted: muted === '1',
+  }
 }
 
 export interface TimelineExportState {
@@ -345,8 +362,10 @@ export function resolveTimelineKeyboardAction(
 
 /** 构造轻量内建播放控制器（当宿主或测试未传入外部 playback-store 时作为默认回退）。 */
 export function createLocalTimelinePlaybackController(
-  getDuration: () => number,
+  durationSource: number | (() => number),
 ): TimelinePlaybackController {
+  let storedDuration = typeof durationSource === 'number' && Number.isFinite(durationSource) ? Math.max(0, durationSource) : 0
+  const getDuration = typeof durationSource === 'function' ? durationSource : () => storedDuration
   let timeSeconds = 0
   let state: TimelinePlaybackState = { playing: false, rate: 1, looping: false, muted: false }
   const timeListeners = new Set<(time: number) => void>()
@@ -359,8 +378,7 @@ export function createLocalTimelinePlaybackController(
   }
 
   function emitState(): void {
-    const snapshot = { ...state }
-    for (const listener of stateListeners) listener(snapshot)
+    for (const listener of stateListeners) listener(state)
   }
 
   function stopLoop(): void {
@@ -419,7 +437,14 @@ export function createLocalTimelinePlaybackController(
       return timeSeconds
     },
     getState() {
-      return { ...state }
+      return state
+    },
+    setDuration(durationSeconds) {
+      storedDuration = Number.isFinite(durationSeconds) ? Math.max(0, durationSeconds) : 0
+      if (storedDuration > 0 && timeSeconds > storedDuration) {
+        timeSeconds = Math.round(storedDuration * 1000) / 1000
+        emitTime()
+      }
     },
     subscribeTime(listener) {
       timeListeners.add(listener)
@@ -496,14 +521,36 @@ export function createLocalTimelinePlaybackController(
 
 /** 将 4A 的 OpenCut 式高频 PlaybackStore 适配为 TimelineDock/TimelineMonitor 播放控制器。 */
 export function adaptPlaybackStoreToController(store: PlaybackStore): TimelinePlaybackController {
+  let cachedRaw = store.getState()
+  let cachedMapped: TimelinePlaybackState = {
+    playing: cachedRaw.playing,
+    rate: cachedRaw.rate,
+    looping: cachedRaw.loop,
+    muted: cachedRaw.muted,
+  }
+
   function mapState(): TimelinePlaybackState {
     const raw = store.getState()
-    return {
+    if (
+      raw === cachedRaw
+      || (
+        raw.playing === cachedMapped.playing
+        && raw.rate === cachedMapped.rate
+        && raw.loop === cachedMapped.looping
+        && raw.muted === cachedMapped.muted
+      )
+    ) {
+      cachedRaw = raw
+      return cachedMapped
+    }
+    cachedRaw = raw
+    cachedMapped = {
       playing: raw.playing,
       rate: raw.rate,
       looping: raw.loop,
       muted: raw.muted,
     }
+    return cachedMapped
   }
 
   return {
@@ -512,6 +559,9 @@ export function adaptPlaybackStoreToController(store: PlaybackStore): TimelinePl
     },
     getState() {
       return mapState()
+    },
+    setDuration(durationSeconds) {
+      store.setDuration(durationSeconds)
     },
     subscribeTime(listener) {
       return store.subscribeTime(listener)
