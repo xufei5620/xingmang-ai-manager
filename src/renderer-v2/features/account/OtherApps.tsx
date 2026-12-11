@@ -1,7 +1,7 @@
-import { Copy } from 'lucide-react'
 import { Button, Card, ListRow, useToast } from '../../ui'
 import type { AccountSiteId } from '../../account-context'
 import { otherAppsAnchor } from '../../registry/business'
+import { CopyActionButton } from './CopyActionButton'
 import {
   copyOtherAppAddress,
   otherAppAddresses,
@@ -33,8 +33,13 @@ export function OtherAppsCard({
 }) {
   const toast = useToast()
   // 点按钮当下就写：Electron 45 里窗口没焦点时页面写不进剪贴板，先等别的再写，客户一切走就失败。
-  function copy(url: string) {
-    void copyOtherAppAddress(url, copyText, toast.show)
+  async function copy(url: string): Promise<boolean> {
+    let ok = false
+    await copyOtherAppAddress(url, copyText, (text, tone) => {
+      toast.show(text, tone)
+      ok = tone === 'ok'
+    })
+    return ok
   }
   return (
     <section className="v2-acct-section v2-acct-other-apps" data-anchor={otherAppsAnchor}>
@@ -45,9 +50,13 @@ export function OtherAppsCard({
             title={<code className="v2-acct-other-apps-url">{row.url}</code>}
             desc={row.hint}
             actions={
-              <Button size="sm" icon={Copy} aria-label={`复制 ${row.url}`} onClick={() => copy(row.url)} testId={`account-other-apps-copy-${row.id}`}>
-                复制
-              </Button>
+              <CopyActionButton
+                size="sm"
+                label="复制"
+                ariaLabel={`复制 ${row.url}`}
+                onCopy={() => copy(row.url)}
+                testId={`account-other-apps-copy-${row.id}`}
+              />
             }
             testId={`account-other-apps-${row.id}`}
           />

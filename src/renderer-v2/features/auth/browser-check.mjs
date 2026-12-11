@@ -1932,3 +1932,46 @@ test('blank registration points out the unticked agreement inline alongside fiel
     assert.equal(await page.getByTestId('register-agree-error').count(), 0)
   } finally { await page.close() }
 })
+
+test('alphanumeric 6-slot OTP supports typing, backspace, arrow navigation, paste normalization and error state', async () => {
+  const page = await open('scenario=register')
+  try {
+    const otp = page.getByTestId('register-code-otp')
+    const input = page.getByTestId('register-code')
+    await otp.waitFor()
+    assert.equal(await otp.locator('.auth-otp-slot').count(), 6)
+
+    // 报错三态红框：空提交后挂上 data-invalid="true"。
+    await page.getByTestId('register-submit').click()
+    assert.equal(await otp.getAttribute('data-invalid'), 'true')
+
+    // 字母+数字混排逐字输入、自动前进跳格、Backspace 回跳与左右方向键移动。
+    await input.click()
+    await page.keyboard.type('3fA')
+    assert.equal(await otp.getAttribute('data-invalid'), null)
+    assert.deepEqual(
+      await otp.locator('.auth-otp-slot').evaluateAll((nodes) => nodes.map((node) => node.textContent)),
+      ['3', 'f', 'A', '', '', ''],
+    )
+    assert.equal(await otp.locator('.auth-otp-slot[data-active="true"]').getAttribute('data-slot-index'), '3')
+
+    await page.keyboard.press('Backspace')
+    assert.deepEqual(
+      await otp.locator('.auth-otp-slot').evaluateAll((nodes) => nodes.map((node) => node.textContent)),
+      ['3', 'f', '', '', '', ''],
+    )
+    assert.equal(await otp.locator('.auth-otp-slot[data-active="true"]').getAttribute('data-slot-index'), '2')
+
+    await page.keyboard.press('ArrowLeft')
+    assert.equal(await otp.locator('.auth-otp-slot[data-active="true"]').getAttribute('data-slot-index'), '1')
+    await page.keyboard.press('ArrowRight')
+    assert.equal(await otp.locator('.auth-otp-slot[data-active="true"]').getAttribute('data-slot-index'), '2')
+
+    // 整段粘贴清洗全角、空格与十六进制大小写。
+    await input.fill(' ３ＦＡ 9C1 ')
+    assert.deepEqual(
+      await otp.locator('.auth-otp-slot').evaluateAll((nodes) => nodes.map((node) => node.textContent)),
+      ['3', 'f', 'a', '9', 'c', '1'],
+    )
+  } finally { await page.close() }
+})

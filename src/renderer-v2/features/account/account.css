@@ -350,3 +350,256 @@
   font-size: var(--font-small-compact);
   line-height: 1.6;
 }
+
+/* 个人中心概览「我的订阅」收紧无订阅态空洞（G-P1-12） */
+.v2-acct-sub-empty {
+  display: grid;
+  gap: 10px;
+}
+
+.v2-acct-sub-perks {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 10px 12px;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-input);
+  background: var(--panel);
+}
+
+.v2-acct-sub-perks > li {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-2);
+  font-size: var(--font-small-compact);
+  line-height: 1.5;
+}
+
+.v2-acct-sub-perks > li > svg {
+  flex: none;
+  color: var(--ok-tx);
+}
+
+/* 用量账单柱状图：底部错峰生长动效 + 精致悬浮 Tooltip 气泡 + 切换周期保留旧柱平滑过渡 */
+.v2-usage-chart-wrap {
+  position: relative;
+  transition: opacity var(--motion-fast, 150ms) var(--ease-standard);
+}
+
+.v2-usage-chart-wrap.is-refreshing {
+  opacity: 0.62;
+}
+
+.v2-business-account .v2-usage-chart-col {
+  cursor: pointer;
+  outline: none;
+}
+
+.v2-business-account .v2-usage-chart-col:focus-visible .v2-usage-chart-bar {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.v2-business-account .v2-usage-chart-bar {
+  transform-origin: bottom center;
+  animation: v2-usage-bar-grow calc(420ms * var(--motion-scale, 1)) var(--ease-spring, ease) calc(var(--bar-index, 0) * 25ms * var(--motion-scale, 1)) both;
+  transition:
+    height var(--motion-glide, 240ms) var(--ease-spring, ease),
+    background var(--motion-fast, 150ms) var(--ease-standard),
+    filter var(--motion-fast, 150ms) var(--ease-standard);
+}
+
+.v2-business-account .v2-usage-chart-col.is-hovered .v2-usage-chart-bar {
+  filter: brightness(1.1);
+}
+
+/* 当精致悬浮气泡出现时隐藏被悬停柱头上的简短纯数字，避免与气泡双字重叠 */
+.v2-business-account .v2-usage-chart-col.is-hovered .v2-usage-chart-bar > span {
+  opacity: 0;
+}
+
+.v2-usage-tooltip {
+  position: absolute;
+  top: -8px;
+  z-index: 6;
+  display: grid;
+  gap: 2px;
+  min-width: 118px;
+  padding: 7px 11px;
+  border: 1px solid color-mix(in srgb, var(--gold) 28%, var(--line-2));
+  border-radius: 10px;
+  corner-shape: squircle;
+  background: var(--pop-translucent, var(--pop));
+  backdrop-filter: var(--overlay-blur, none);
+  box-shadow: var(--surface-pop-shadow, var(--sh-2));
+  pointer-events: none;
+  transform: translate(-50%, -18%);
+  animation: v2-usage-tooltip-in calc(140ms * var(--motion-scale, 1)) var(--ease-spring, ease) both;
+}
+
+.v2-usage-tooltip.is-edge-left {
+  transform: translate(-18%, -18%);
+}
+
+.v2-usage-tooltip.is-edge-right {
+  transform: translate(-82%, -18%);
+}
+
+.v2-usage-tooltip-title {
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.v2-usage-tooltip-amount {
+  color: var(--num);
+  font: 600 14px/1.25 var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.v2-usage-tooltip-meta {
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@keyframes v2-usage-bar-grow {
+  from {
+    opacity: 0.35;
+    transform: scaleY(0);
+  }
+  to {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
+@keyframes v2-usage-tooltip-in {
+  from {
+    opacity: 0;
+    margin-top: 4px;
+  }
+  to {
+    opacity: 1;
+    margin-top: 0;
+  }
+}
+
+/* 用量账单「高级筛选 · 运维排错」可折叠抽屉行（G-P1-14） */
+.v2-usage-advanced-drawer {
+  display: grid;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line-2);
+  border-radius: var(--radius-input);
+  background: color-mix(in srgb, var(--panel-2) 65%, transparent);
+}
+
+.v2-usage-advanced-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--font-small-compact);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.v2-usage-advanced-toggle:hover {
+  color: var(--text);
+}
+
+.v2-usage-advanced-toggle:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.v2-usage-advanced-toggle > small {
+  color: var(--text-3);
+  font-size: var(--font-micro);
+  font-weight: 400;
+}
+
+.v2-usage-advanced-chevron {
+  flex: none;
+  color: var(--text-3);
+  transition: transform var(--motion-fast, 150ms) var(--ease-standard);
+}
+
+.v2-usage-advanced-drawer[data-open='true'] .v2-usage-advanced-chevron {
+  transform: rotate(90deg);
+  color: var(--text-2);
+}
+
+/* 个人中心全套锁宽原地 Copy ⇄ ✓ 已复制 弹簧变身按钮 */
+.xm-btn:has(.v2-copy-swap[data-icon-only='true']) {
+  padding-inline: 6px;
+}
+
+.v2-copy-swap {
+  display: inline-grid;
+  place-items: center;
+}
+
+.v2-copy-layer {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition:
+    opacity var(--motion-fast, 150ms) var(--ease-standard),
+    transform var(--motion-fast, 150ms) var(--ease-spring, ease);
+}
+
+.v2-copy-swap[data-copied='false'] .v2-copy-layer.is-idle {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.v2-copy-swap[data-copied='false'] .v2-copy-layer.is-done {
+  opacity: 0;
+  transform: scale(0.82);
+  pointer-events: none;
+}
+
+.v2-copy-swap[data-copied='true'] .v2-copy-layer.is-idle {
+  opacity: 0;
+  transform: scale(0.88);
+  pointer-events: none;
+}
+
+.v2-copy-swap[data-copied='true'] .v2-copy-layer.is-done {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.xm-btn:not(.xm-btn-primary):has(.v2-copy-swap[data-copied='true']) {
+  color: var(--ok-tx);
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-business-account .v2-usage-chart-bar,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-usage-tooltip {
+  animation: none;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-usage-chart-wrap,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-business-account .v2-usage-chart-bar,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-usage-advanced-chevron,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-copy-layer {
+  transition: none;
+}

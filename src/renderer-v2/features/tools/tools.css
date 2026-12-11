@@ -14,6 +14,94 @@
   background: color-mix(in srgb, var(--text-3) 38%, transparent);
 }
 
+/* 首页 Hero、余额卡与工具卡 Cursor Spotlight 微聚光灯（零 React 重渲染，60fps 跟随 CSS 变量 --mx / --my） */
+.v2-spotlight-surface {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.v2-spotlight-surface::after,
+.v2-home-tool-grid .xm-tool-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--motion-fast, 160ms) var(--ease-standard, ease);
+}
+
+.v2-spotlight-surface::after {
+  z-index: 1;
+  background: radial-gradient(
+    320px circle at var(--mx, 50%) var(--my, 0%),
+    color-mix(in srgb, var(--gold) 11%, transparent),
+    color-mix(in srgb, var(--text) 3.5%, transparent) 42%,
+    transparent 72%
+  );
+}
+
+:root[data-theme='light'] .v2-spotlight-surface::after {
+  background: radial-gradient(
+    300px circle at var(--mx, 50%) var(--my, 0%),
+    color-mix(in srgb, var(--gold) 9.5%, transparent),
+    transparent 68%
+  );
+}
+
+.v2-spotlight-surface:hover::after {
+  opacity: 1;
+}
+
+.v2-home-tool-grid .xm-tool-card {
+  position: relative;
+  isolation: isolate;
+}
+
+.v2-home-tool-grid .xm-tool-card::before {
+  z-index: 0;
+  background: radial-gradient(
+    240px circle at var(--mx, 50%) var(--my, 0%),
+    color-mix(in srgb, var(--gold) 12%, transparent),
+    color-mix(in srgb, var(--text) 3%, transparent) 46%,
+    transparent 74%
+  );
+}
+
+:root[data-theme='light'] .v2-home-tool-grid .xm-tool-card::before {
+  background: radial-gradient(
+    230px circle at var(--mx, 50%) var(--my, 0%),
+    color-mix(in srgb, var(--gold) 9%, transparent),
+    transparent 70%
+  );
+}
+
+.v2-home-tool-grid .xm-tool-card > * {
+  position: relative;
+  z-index: 1;
+}
+
+.v2-home-tool-grid .xm-tool-card:hover::before {
+  opacity: 1;
+}
+
+/* 首页余额卡近 7 天花费区块发丝分隔与呼吸节奏 */
+.v2-home .v2-home-week {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--surface-divider, var(--line));
+}
+
+:root.hc .v2-spotlight-surface::after,
+:root.hc .v2-home-tool-grid .xm-tool-card::before,
+[data-low-end='true'] .v2-spotlight-surface::after,
+[data-low-end='true'] .v2-home-tool-grid .xm-tool-card::before,
+:is([data-system-reduced-motion='true'], [data-reduce-motion='1'], [data-reduced-motion='true']) .v2-spotlight-surface::after,
+:is([data-system-reduced-motion='true'], [data-reduce-motion='1'], [data-reduced-motion='true']) .v2-home-tool-grid .xm-tool-card::before {
+  display: none;
+}
+
 /* 工具配置弹窗：把立即生效区收口进独立微底色分区，并为折叠 summary 补上清晰旋转箭头。 */
 .v2-config-instant {
   display: flex;

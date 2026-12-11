@@ -73,6 +73,7 @@ import { ToolKeyLimits } from './features/account/ToolKeyLimits'
 import { AccountOverview } from './features/account/AccountOverview'
 import { AccountProfileDialog } from './features/account/AccountProfileDialog'
 import { AccountSecurity } from './features/account/AccountSecurity'
+import { CopyActionButton } from './features/account/CopyActionButton'
 import { OtherAppsCard } from './features/account/OtherApps'
 import {
   affiliateTransferQuota,
@@ -1059,7 +1060,7 @@ function AccountKeys({
     )
   }
   function copyKey(key: AccountKey) {
-    void operation.execute('copy', () => api.copyAccountKey(key.id), `已复制「${key.name}」的密钥，1 分钟后从剪贴板清除`)
+    return operation.execute('copy', () => api.copyAccountKey(key.id), `已复制「${key.name}」的密钥，1 分钟后从剪贴板清除`)
   }
   function toggleReveal(key: AccountKey) {
     if (revealed?.id === key.id) {
@@ -1262,14 +1263,13 @@ function AccountKeys({
                         disabled={Boolean(operation.busy) && operation.busy !== 'reveal'}
                         onClick={() => toggleReveal(key)}
                       />
-                      <Button
+                      <CopyActionButton
                         variant="ghost"
                         size="xs"
-                        icon={Copy}
-                        aria-label="复制密钥"
+                        ariaLabel="复制密钥"
                         title="复制密钥"
                         disabled={Boolean(operation.busy)}
-                        onClick={() => copyKey(key)}
+                        onCopy={() => copyKey(key)}
                       />
                     </span>
                     <span className="v2-acct-key-meta">
@@ -1608,38 +1608,34 @@ function AccountInvite({
           <div className="v2-acct-invite-code">
             <code data-testid="account-invite-code">{rawInviteCode || '—'}</code>
             <div className="v2-acct-invite-actions">
-              <Button
+              <CopyActionButton
                 size="sm"
                 variant="secondary"
-                icon={Copy}
+                label="复制邀请码"
                 disabled={!rawInviteCode}
-                onClick={() =>
-                  void operation.execute(
+                onCopy={() =>
+                  operation.execute(
                     'copy-code',
                     () => navigator.clipboard.writeText(rawInviteCode),
                     '邀请码已复制',
                   )
                 }
                 testId="account-invite-code-copy"
-              >
-                复制邀请码
-              </Button>
-              <Button
+              />
+              <CopyActionButton
                 size="sm"
                 variant="primary"
-                icon={Copy}
+                label="复制邀请链接"
                 disabled={!invite}
-                onClick={() =>
-                  void operation.execute(
+                onCopy={() =>
+                  operation.execute(
                     'copy',
                     () => navigator.clipboard.writeText(invite),
                     '邀请链接已复制',
                   )
                 }
                 testId="account-invite-link"
-              >
-                复制邀请链接
-              </Button>
+              />
             </div>
           </div>
           <p className="v2-acct-muted">{inviteRuleText(profile.affRebateRatePercent)}</p>

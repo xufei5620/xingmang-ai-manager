@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { Home, bootstrapNoticeExpiresAt, cliHooksAutoRepairedText, homeMoneyNotice, homeToolGridClass, homeToolRequest, homeWalletEmpty, hookRepairsToAnnounce, lowBalanceText, parseAnnouncedHookRepairs, pickFirstRunTool, recentResumeOffered, type HomeProps } from './Home'
+import { Home, bootstrapNoticeExpiresAt, cliHooksAutoRepairedText, homeMoneyNotice, homeToolGridClass, homeToolRequest, homeWalletEmpty, hookRepairsToAnnounce, lowBalanceText, parseAnnouncedHookRepairs, pickFirstRunTool, recentResumeOffered, spotlightDisabled, type HomeProps } from './Home'
 import { presentTools, type ToolboxSnapshot } from './model'
 import type { ProviderId } from '../../../../electron/ipc-contract'
 import type { ToolboxPartitionFailure, ToolsApi } from './api'
@@ -2571,5 +2571,22 @@ describe('renderer-v2 home Antigravity cards', () => {
     expect(markup).toContain('data-testid="home-tools-installed"><h3 class="v2-home-tool-group-title">已安装</h3><div class="v2-home-tool-grid is-balanced">')
     expect(markup).toContain('安装 WorkBuddy 后，星芒将自动关联当前账号')
     expect(markup).toContain('data-testid="tool-workbuddy-install-note"')
+  })
+
+  it('wires spotlight surface classes on hero and balance cards and disables spotlight on low-end, reduced-motion or high-contrast roots', () => {
+    const markup = render({})
+    expect(markup).toContain('class="v2-home-hero v2-spotlight-surface"')
+    expect(markup).toContain('class="v2-home-balance v2-spotlight-surface"')
+    const makeRoot = (dataset: Record<string, string>, classes: string[] = []) => ({
+      dataset,
+      classList: { contains: (name: string) => classes.includes(name) } as DOMTokenList,
+    })
+    expect(spotlightDisabled(null)).toBe(true)
+    expect(spotlightDisabled(makeRoot({}))).toBe(false)
+    expect(spotlightDisabled(makeRoot({ lowEnd: 'true' }))).toBe(true)
+    expect(spotlightDisabled(makeRoot({ reducedMotion: 'true' }))).toBe(true)
+    expect(spotlightDisabled(makeRoot({ systemReducedMotion: 'true' }))).toBe(true)
+    expect(spotlightDisabled(makeRoot({ reduceMotion: '1' }))).toBe(true)
+    expect(spotlightDisabled(makeRoot({}, ['hc']))).toBe(true)
   })
 })

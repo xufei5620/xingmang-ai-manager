@@ -4,6 +4,7 @@ import type { AccountSourceSwitchResult, ProviderConfigSummary, ProviderId } fro
 import { BrandIcon, Button, Dialog, Pill, Progress, useToast } from '../../ui'
 import { guideRecommendedTool, guideRecommendedToolFor, officialAccountNames, officialAccountNotes, tools as toolRegistry, type ToolDef } from '../../registry/tools'
 import { FirstRunSteps } from '../tools/FirstRun'
+import { dismissFirstRun, getFirstRunStorage, readFirstRunDismissals } from '../tools/first-run-dismissal'
 import { chooseWorkspaceLabel } from '../tools/recent-workspaces'
 import { switchAccountLabel, type ToolUpdateOffer } from '../tools/model'
 import { statuses } from '../../registry/status'
@@ -397,28 +398,162 @@ function GuideResultCard({ result, collapse = false }: { result: GuideSetupResul
   </section>
 }
 
+/** 「准备工具」装机时的 4 阶段可视化节点状态。 */
+export interface GuideInstallPhase {
+  id: 'env' | 'install' | 'key' | 'verify'
+  label: string
+  status: 'done' | 'active' | 'pending'
+}
+
+/**
+ * 将装机/更新中的实时进度文案与百分比映射为 4 个清晰可视化阶段，
+ * 消灭 1–5 分钟装机只有一条细进度条的黑盒焦虑。
+ */
+export function resolveGuideInstallPhases(input: {
+  label?: string
+  percent?: number
+  runtimeReady?: boolean
+  runtimeNotNeeded?: boolean
+  installed?: boolean
+  configured?: boolean
+  activity: 'install' | 'update' | 'runtime' | null
+}): GuideInstallPhase[] {
+  const text = input.label ?? ''
+  const percent = typeof input.percent === 'number' && Number.isFinite(input.percent)
+    ? Math.max(0, Math.min(100, input.percent))
+    : null
+  let activeIndex = 0
+  if (input.activity === 'runtime' || (/运行环境|Node\.js|准备环境/i.test(text) && !/下载|安装.*工具|写入密钥/i.test(text))) {
+    activeIndex = 0
+  } else if (/验通|验证|复核|完成|就绪/i.test(text) || (percent !== null && percent >= 96)) {
+    activeIndex = 3
+  } else if (/密钥|配置|写入|同步|关联/i.test(text) || (percent !== null && percent >= 84)) {
+    activeIndex = 2
+  } else if (input.activity === 'install' || input.activity === 'update' || percent !== null || /下载|安装|解压|更新|镜像|授权|PowerShell/i.test(text)) {
+    const waitingEnv = !input.runtimeNotNeeded && input.runtimeReady === false && /检测|环境/i.test(text) && (percent === null || percent < 15)
+    activeIndex = waitingEnv ? 0 : 1
+  } else if (input.installed && input.configured) {
+    activeIndex = 4
+  } else if (input.installed) {
+    activeIndex = 2
+  } else if (input.runtimeReady || input.runtimeNotNeeded) {
+    activeIndex = 1
+  }
+
+  const definitions: ReadonlyArray<{ id: GuideInstallPhase['id']; label: string }> = [
+    { id: 'env', label: '检查运行环境' },
+    { id: 'install', label: input.activity === 'update' ? '下载并更新工具' : '下载并安装工具' },
+    { id: 'key', label: '自动写入星芒密钥' },
+    { id: 'verify', label: '验通准备就绪' },
+  ]
+  return definitions.map((item, index) => ({
+    ...item,
+    status: index < activeIndex ? 'done' : index === activeIndex ? 'active' : 'pending',
+  }))
+}
+
+/** 装机进行中的 4 阶段可视化步进卡：顶部环形进度 + 银金扫光当前态 + 4 节点绿勾/脉冲步进。 */
+function GuideInstallStepper({
+  name,
+  phases,
+  progress,
+  pending,
+}: {
+  name: string
+  phases: readonly GuideInstallPhase[]
+  progress?: { label: string; percent?: number }
+  pending: string
+}) {
+  const activePhase = phases.find((item) => item.status === 'active') ?? phases[phases.length - 1]
+  const hasPercent = typeof progress?.percent === 'number' && Number.isFinite(progress.percent)
+  const percent = hasPercent ? Math.max(0, Math.min(100, Math.round(progress.percent!))) : null
+  const radius = 17
+  const circumference = 2 * Math.PI * radius
+  const dashOffset = percent !== null ? circumference * (1 - percent / 100) : circumference * 0.72
+  return (
+    <section className="auth-install-stepper" aria-label="安装进度阶段" data-testid="guide-install-stepper">
+      <div className="auth-install-stepper-head">
+        <div className={`auth-install-ring${percent === null ? ' is-indeterminate' : ''}`} aria-hidden="true">
+          <svg viewBox="0 0 42 42">
+            <circle className="auth-install-ring-track" cx="21" cy="21" r={radius} />
+            <circle
+              className="auth-install-ring-fill"
+              cx="21"
+              cy="21"
+              r={radius}
+              strokeDasharray={circumference}
+              strokeDashoffset={dashOffset}
+            />
+          </svg>
+          <span className="auth-install-ring-value">{percent !== null ? `${percent}%` : `${Math.min(phases.findIndex((p) => p.status === 'active') + 1, 4)}/4`}</span>
+        </div>
+        <div className="auth-install-stepper-copy">
+          <strong className="auth-install-stepper-title">{activePhase.label}</strong>
+          <span className="auth-install-stepper-sub">正在为 {spaceAfter(name)}自动完成准备，全程无需手动配置</span>
+        </div>
+      </div>
+      <ol className="auth-install-phases">
+        {phases.map((phase, index) => (
+          <li key={phase.id} className={`auth-install-phase is-${phase.status}`} data-phase={phase.id} data-status={phase.status}>
+            <span className="auth-install-phase-dot" aria-hidden="true">
+              {phase.status === 'done' ? <Check size={12} strokeWidth={2.6} /> : <span>{index + 1}</span>}
+            </span>
+            <span className="auth-install-phase-label">{phase.label}</span>
+          </li>
+        ))}
+      </ol>
+      {progress ? (
+        hasPercent ? (
+          <Progress value={progress.percent!} label={progress.label} testId="guide-progress" />
+        ) : (
+          <p className="auth-hint auth-install-stage-detail" role="status" data-testid="guide-progress-text">{progress.label}</p>
+        )
+      ) : pending ? (
+        <p className="auth-hint auth-install-stage-detail" role="status">正在{pending}，请稍候</p>
+      ) : null}
+    </section>
+  )
+}
+
 /** v4 引导里「图标 + 标题 + 一句说明」那种卡：ok 是已经办好（绿底），off 是还差一步（灰底）。 */
 function GuideStateCard({ tone, icon: Icon, title, children }: { tone: 'ok' | 'off'; icon: LucideIcon; title: string; children: ReactNode }) {
   return <div className="auth-guide-state" data-tone={tone}><Icon size={18} aria-hidden="true" /><div><strong>{title}</strong><span>{children}</span></div></div>
 }
 
-/** 复制成功只弹一句短提示；写不进剪贴板时提示留在框里，让人照着手动选中。 */
+/** 复制成功只弹一句短提示并在按钮原地呈现 1.5s 已复制反馈；写不进剪贴板时提示留在框里。 */
 function GuideFirstTaskPrompt({ prompt, copiedNotice, disabled }: { prompt: string; copiedNotice: string; disabled: boolean }) {
   const [failed, setFailed] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef<number | null>(null)
   const toast = useToast()
   const active = useRef(false)
-  useEffect(() => { active.current = true; return () => { active.current = false } }, [])
+  useEffect(() => {
+    active.current = true
+    return () => {
+      active.current = false
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current)
+    }
+  }, [])
   function copyPrompt() {
     if (!navigator.clipboard?.writeText) { setFailed(true); return }
     void navigator.clipboard.writeText(prompt).then(
-      () => { if (active.current) { setFailed(false); toast.show(copiedNotice, 'ok') } },
+      () => {
+        if (!active.current) return
+        setFailed(false)
+        setCopied(true)
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current)
+        timerRef.current = window.setTimeout(() => {
+          if (active.current) setCopied(false)
+        }, 1_500)
+        toast.show(copiedNotice, 'ok')
+      },
       () => { if (active.current) setFailed(true) },
     )
   }
   return <div className="auth-guide-first-task" data-testid="guide-first-task">
     <span className="auth-guide-first-task-label">发送第一条消息</span>
     <p><code data-testid="guide-first-task-prompt">{prompt}</code></p>
-    <Button size="xs" variant="ghost" icon={Copy} disabled={disabled} onClick={copyPrompt} testId="guide-first-task-copy">复制</Button>
+    <Button size="xs" variant="ghost" icon={copied ? Check : Copy} disabled={disabled} onClick={copyPrompt} testId="guide-first-task-copy">{copied ? <span data-copied="true">已复制</span> : '复制'}</Button>
     {failed && <p className="auth-guide-first-task-note" role="status" data-testid="guide-first-task-copy-status">复制失败，请手动选中上方内容复制</p>}
   </div>
 }
@@ -515,7 +650,15 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
     switchAccount()
   }, [signedIn, locked, step, route])
   const move = (nextStep: GuideStep) => { setStep(nextStep); if (route) saveProgress(route, nextStep) }
-  const complete = (chosen: GuideRoute, landing: GuideLanding, options?: { launched?: boolean }) => { clearGuideProgress(getGuideStorage(), resumeKey); onComplete(chosen, landing, options) }
+  const complete = (chosen: GuideRoute, landing: GuideLanding, options?: { launched?: boolean }) => {
+    clearGuideProgress(getGuideStorage(), resumeKey)
+    // 在引导完成页已经展示过该工具的首条使用提示，回到首页不再重复弹「运行第一条命令」造成双重引导压迫感。
+    if (step === 'ready' && isGuideToolRoute(chosen) && readiness.prepared && readiness.connected) {
+      const storage = getFirstRunStorage()
+      dismissFirstRun(storage, readFirstRunDismissals(storage), chosen)
+    }
+    onComplete(chosen, landing, options)
+  }
   // 去充值就算走完引导：否则下次登录引导又从头弹出来，客户以为刚才没弄好。
   const recharge = (chosen: GuideRoute) => { if (locked) return; complete(chosen, 'home'); onFailureAction?.('recharge') }
   const run = async (action: string, work: () => Promise<void>) => {
@@ -652,6 +795,17 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   // 「安装指南」交给软件外面去装，按钮不转圈、徽标也不改「安装中」。
   const activity = installing && tool?.installMode !== 'external' ? 'install' : pending === '更新工具' ? 'update' : null
   const toolStatus = guideToolStatus(Boolean(tool?.installed), update, activity)
+  const installStepperActivity: 'install' | 'update' | 'runtime' | null = activity ?? (pending === '准备环境' ? 'runtime' : null)
+  const showInstallStepper = step === 'prepare' && isGuideToolRoute(route) && locked && (installStepperActivity !== null || Boolean(progress))
+  const installPhases = showInstallStepper ? resolveGuideInstallPhases({
+    label: progress?.label,
+    percent: progress?.percent,
+    runtimeReady: tool?.runtimeReady,
+    runtimeNotNeeded: tool?.runtimeNotNeeded || route === 'codexDesktop',
+    installed: tool?.installed,
+    configured: tool?.configured,
+    activity: installStepperActivity,
+  }) : null
   const pause = () => { if (locked) return; if (route) saveProgress(route, step); onBack?.() }
   const footer = <>
     {step !== 'ready' && onBack && <Button variant="ghost" disabled={locked} onClick={pause} testId="guide-pause">稍后继续</Button>}
@@ -683,6 +837,9 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
             {(tool.supported === false || tool.installMode === 'unavailable') && <p className="auth-error">当前平台暂不支持该工具，请返回选择其他开始方式。</p>}
           </div>}
           <div><Button variant="ghost" size="sm" icon={RefreshCw} disabled={locked} onClick={() => void run('检测工具', onDetect)} testId="guide-installed-rescan">已安装，重新检测</Button></div>
+          {showInstallStepper && installPhases && (
+            <GuideInstallStepper name={name} phases={installPhases} progress={progress} pending={pending} />
+          )}
         </>}
         {step === 'prepare' && installing && walletEmpty && <p className="auth-guide-note" data-testid="guide-prepare-wallet-hint"><Info size={15} aria-hidden="true" /><span>当前账号余额为 $0，安装完成后前往「个人中心」充值即可开始使用。</span></p>}
         {step === 'prepare' && !signedIn && <p className="auth-guide-note"><Info size={15} aria-hidden="true" /><span>登录后会自动连接账号。</span></p>}
@@ -714,7 +871,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
             <Button variant="ghost" size="sm" icon={RefreshCw} disabled={locked} onClick={() => void run('检测工具', onDetect)} testId="guide-ready-rescan">重新检测</Button>
           </div>
         </>}
-        {pending && <p className="auth-hint" role="status">正在{pending}，请稍候</p>}{progress && locked && (typeof progress.percent === 'number' ? <Progress value={progress.percent} label={progress.label} testId="guide-progress" /> : <p className="auth-hint" role="status" data-testid="guide-progress-text">{progress.label}</p>)}{error && <p className="auth-error" role="alert" data-testid="guide-error">{error}</p>}{error && failureNote?.detail && <details className="auth-guide-raw" open={!failureNote.reason} data-testid="guide-error-raw"><summary>原始信息（供客服查看）</summary><pre>{failureNote.detail}</pre></details>}{error && (replaceFirst || failed || (support && failureNote) || (onFailureAction && failureExits.some((action) => action.id !== 'replaceNode'))) && <div className="auth-form-actions auth-guide-exits">{error && replaceFirst && failed && <Button variant="primary" disabled={locked} onClick={() => onFailureAction?.('replaceNode', () => void run(failed.action, failed.work))} testId="guide-exit-replaceNode">更新 Node.js</Button>}{error && failed && <Button icon={RefreshCw} disabled={locked} onClick={() => void run(failed.action, failed.work)} testId="guide-retry">重试</Button>}{error && support && failureNote && <Button icon={Copy} disabled={locked} onClick={copySupport} testId="guide-copy-support">复制给客服</Button>}{error && onFailureAction && failureExits.filter((action) => action.id !== 'replaceNode').map((action) => <Button key={action.id} disabled={locked} onClick={() => onFailureAction(action.id)} testId={`guide-exit-${action.id}`}>{action.label}</Button>)}</div>}{error && supportCopy && <p className="auth-hint" role="status" data-testid="guide-copy-support-status">{supportCopy.state === 'ok' ? '已复制，请发送给客服' : '复制失败，请手动选中以下内容复制'}</p>}{error && supportCopy?.state === 'failed' && <pre className="auth-guide-support-text" data-testid="guide-copy-support-text">{supportCopy.text}</pre>}{storageWarning && <p className="auth-hint" role="status">{storageWarning}</p>}
+        {!showInstallStepper && pending && <p className="auth-hint" role="status">正在{pending}，请稍候</p>}{!showInstallStepper && progress && locked && (typeof progress.percent === 'number' ? <Progress value={progress.percent} label={progress.label} testId="guide-progress" /> : <p className="auth-hint" role="status" data-testid="guide-progress-text">{progress.label}</p>)}{error && <p className="auth-error" role="alert" data-testid="guide-error">{error}</p>}{error && failureNote?.detail && <details className="auth-guide-raw" open={!failureNote.reason} data-testid="guide-error-raw"><summary>原始信息（供客服查看）</summary><pre>{failureNote.detail}</pre></details>}{error && (replaceFirst || failed || (support && failureNote) || (onFailureAction && failureExits.some((action) => action.id !== 'replaceNode'))) && <div className="auth-form-actions auth-guide-exits">{error && replaceFirst && failed && <Button variant="primary" disabled={locked} onClick={() => onFailureAction?.('replaceNode', () => void run(failed.action, failed.work))} testId="guide-exit-replaceNode">更新 Node.js</Button>}{error && failed && <Button icon={RefreshCw} disabled={locked} onClick={() => void run(failed.action, failed.work)} testId="guide-retry">重试</Button>}{error && support && failureNote && <Button icon={Copy} disabled={locked} onClick={copySupport} testId="guide-copy-support">复制给客服</Button>}{error && onFailureAction && failureExits.filter((action) => action.id !== 'replaceNode').map((action) => <Button key={action.id} disabled={locked} onClick={() => onFailureAction(action.id)} testId={`guide-exit-${action.id}`}>{action.label}</Button>)}</div>}{error && supportCopy && <p className="auth-hint" role="status" data-testid="guide-copy-support-status">{supportCopy.state === 'ok' ? '已复制，请发送给客服' : '复制失败，请手动选中以下内容复制'}</p>}{error && supportCopy?.state === 'failed' && <pre className="auth-guide-support-text" data-testid="guide-copy-support-text">{supportCopy.text}</pre>}{storageWarning && <p className="auth-hint" role="status">{storageWarning}</p>}
       </div>
     </div>
   </Dialog>

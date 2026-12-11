@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { configWriteBlockerMessage } from '../../../../electron/config-write-blocker'
 import { toolCertificateMessages } from '../../../../electron/network-failure'
-import { StartGuide, defaultGuideRoute, guideCanSkipConnect, isGuideToolRoute, resolveGuideReadiness, guideFailureExits, guideInstallFailure, guideInstallExits, guideStepFailure, guideSupportAction, guideToolStatus, type GuideToolState, type StartGuideProps } from './StartGuide'
+import { StartGuide, defaultGuideRoute, guideCanSkipConnect, isGuideToolRoute, resolveGuideInstallPhases, resolveGuideReadiness, guideFailureExits, guideInstallFailure, guideInstallExits, guideStepFailure, guideSupportAction, guideToolStatus, type GuideToolState, type StartGuideProps } from './StartGuide'
 
 const resumeKey = 'fixture-scope'
 
@@ -884,5 +884,25 @@ describe('renderer-v2 start guide while a tool is being installed', () => {
     stubResumedGuide('codexDesktop', 'prepare')
     const markup = render([guideTool({ id: 'codexDesktop', installed: false, configured: false })], { progress: { label: '正在安装 Codex 桌面端' } })
     expect(markup).not.toContain('data-testid="guide-progress-text"')
+    expect(markup).not.toContain('data-testid="guide-install-stepper"')
+  })
+
+  it('maps live install progress across the 4 visual onboarding phases', () => {
+    expect(resolveGuideInstallPhases({ activity: 'runtime', label: '正在准备运行环境' }).map((p) => p.status)).toEqual(['active', 'pending', 'pending', 'pending'])
+    expect(resolveGuideInstallPhases({ activity: 'install', label: '正在从国内镜像下载（35%）', percent: 35 }).map((p) => p.status)).toEqual(['done', 'active', 'pending', 'pending'])
+    expect(resolveGuideInstallPhases({ activity: 'install', label: '正在写入星芒账号密钥', percent: 88 }).map((p) => p.status)).toEqual(['done', 'done', 'active', 'pending'])
+    expect(resolveGuideInstallPhases({ activity: 'install', label: '正在验通连接并完成就绪检查', percent: 98 }).map((p) => p.status)).toEqual(['done', 'done', 'done', 'active'])
+
+    stubResumedGuide('codexDesktop', 'prepare')
+    const markup = render([guideTool({ id: 'codexDesktop', installed: false, configured: false })], {
+      busy: true,
+      progress: { label: '正在从国内镜像下载 Codex 桌面端 26.1（35%）', percent: 35 },
+    })
+    expect(markup).toContain('data-testid="guide-install-stepper"')
+    expect(markup).toContain('检查运行环境')
+    expect(markup).toContain('下载并安装工具')
+    expect(markup).toContain('自动写入星芒密钥')
+    expect(markup).toContain('验通准备就绪')
+    expect(markup).toContain('>35%<')
   })
 })

@@ -205,9 +205,324 @@
 .auth-guide-first-task > p { margin: 6px 0 0; padding-right: 70px; }
 .auth-guide-first-task code { user-select: text; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); font: 14.5px/1.7 var(--font); }
 .auth-guide-first-task > .xm-btn { position: absolute; top: 10px; right: 10px; }
+.auth-guide-first-task > .xm-btn:has([data-copied='true']) { color: var(--ok-tx); }
 .auth-guide-first-task > .auth-guide-first-task-note { padding-right: 0; color: var(--text-2); font-size: 12px; }
 .auth-guide-ready-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .auth-guide-recharge { display: contents; }
 .auth-guide-exits { flex-wrap: wrap; }
 .auth-splash { width: 100%; height: 100%; min-height: min(460px, 100%); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; background: var(--bg); color: var(--text); }
 .auth-splash h1 { margin: 0; font-size: 15px; font-weight: 500; text-align: center; }.auth-splash p { margin: 6px 0 0; font-size: 12px; color: var(--text-2); text-align: center; }.auth-splash > .xm-progress { width: 240px; }
+
+/* 6 格字母+数字混排 OTP 验证码框（Apple / Stripe 级单原生 input + 6 视觉槽位） */
+.auth-otp-field { display: grid; gap: 6px; min-width: 0; }
+.auth-otp-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.auth-otp-label { color: var(--text-2); font-size: var(--font-small-compact); font-weight: 500; line-height: 1.4; }
+.auth-otp-hint { color: var(--text-3); font-size: var(--font-micro); line-height: 1.4; }
+.auth-otp-control { position: relative; display: block; width: 100%; }
+.auth-otp-slots { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; pointer-events: none; }
+.auth-otp-slot {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 44px;
+  border-radius: var(--radius-input);
+  corner-shape: squircle;
+  border: 1px solid var(--input-line);
+  background: var(--input-bg, var(--panel-2));
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0;
+  transition:
+    border-color var(--motion-fast, 150ms) var(--ease-standard),
+    background var(--motion-fast, 150ms) var(--ease-standard),
+    box-shadow var(--motion-fast, 150ms) var(--ease-standard),
+    transform var(--motion-fast, 150ms) var(--ease-spring, ease);
+}
+.auth-otp-control:hover:not(.is-disabled) .auth-otp-slot:not(.is-active):not(.is-selected) {
+  border-color: var(--input-line-hover);
+}
+.auth-otp-slot.is-filled {
+  border-color: color-mix(in srgb, var(--gold) 55%, var(--input-line));
+  background: color-mix(in srgb, var(--soft) 55%, var(--panel-solid));
+}
+.auth-otp-slot.is-filled .auth-otp-char {
+  animation: auth-otp-pop calc(180ms * var(--motion-scale, 1)) var(--ease-spring, ease) both;
+}
+.auth-otp-slot.is-active,
+.auth-otp-slot.is-selected {
+  border-color: var(--gold);
+  background: var(--panel-solid);
+  box-shadow: var(--control-focus-ring), inset 0 0 0 0.5px var(--gold);
+}
+.auth-otp-slot.is-selected {
+  background: var(--soft);
+}
+.auth-otp-control.is-invalid .auth-otp-slot {
+  border-color: var(--bad);
+  background: color-mix(in srgb, var(--bad-soft) 55%, var(--panel-solid));
+}
+.auth-otp-control.is-invalid .auth-otp-slot.is-active,
+.auth-otp-control.is-invalid .auth-otp-slot.is-selected {
+  border-color: var(--bad);
+  box-shadow: var(--control-focus-ring-bad), inset 0 0 0 0.5px var(--bad);
+}
+.auth-otp-control.is-disabled .auth-otp-slot {
+  opacity: 0.55;
+}
+.auth-otp-char {
+  display: inline-block;
+  line-height: 1;
+}
+.auth-otp-caret {
+  position: absolute;
+  width: 1.8px;
+  height: 20px;
+  border-radius: 1px;
+  background: var(--gold);
+  animation: auth-otp-blink 1.05s steps(2, start) infinite;
+}
+.auth-otp-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  font-family: var(--mono);
+  font-size: 16px;
+  cursor: text;
+}
+.auth-otp-input::placeholder {
+  font-family: var(--font);
+  color: transparent;
+}
+.auth-otp-input::selection {
+  background: transparent;
+  color: transparent;
+}
+.auth-otp-input:disabled {
+  cursor: default;
+}
+.auth-otp-error {
+  display: block;
+  margin: 0;
+  color: var(--bad-tx);
+  font-size: var(--font-micro);
+  font-style: normal;
+  line-height: 1.5;
+}
+
+@keyframes auth-otp-pop {
+  from { opacity: 0.25; transform: scale(0.84) translateY(2px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+@keyframes auth-otp-blink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+
+/* 首次装机 4 阶段可视化步进卡（环形进度 + 银金扫光当前态 + 绿勾已完成节点） */
+.auth-install-stepper {
+  display: grid;
+  gap: 14px;
+  padding: 16px;
+  border-radius: var(--radius-card);
+  corner-shape: squircle;
+  border: 1px solid color-mix(in srgb, var(--gold) 26%, var(--line));
+  background: radial-gradient(360px 140px at 0% 0%, var(--glow), transparent 72%), var(--panel);
+  box-shadow: var(--sh-1);
+}
+.auth-install-stepper-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.auth-install-ring {
+  position: relative;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+}
+.auth-install-ring > svg {
+  width: 44px;
+  height: 44px;
+  transform: rotate(-90deg);
+}
+.auth-install-ring.is-indeterminate > svg {
+  animation: auth-spin 1.35s linear infinite;
+}
+.auth-install-ring-track {
+  fill: none;
+  stroke: var(--track);
+  stroke-width: 3;
+}
+.auth-install-ring-fill {
+  fill: none;
+  stroke: var(--gold);
+  stroke-width: 3;
+  stroke-linecap: round;
+  transition: stroke-dashoffset var(--motion-glide, 240ms) var(--ease-spring, ease);
+}
+.auth-install-ring-value {
+  position: absolute;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.auth-install-stepper-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.auth-install-stepper-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  background: linear-gradient(100deg, var(--text) 18%, var(--gold-tx) 48%, var(--text) 78%);
+  background-size: 220% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  animation: auth-install-shimmer 2.4s linear infinite;
+}
+.auth-install-stepper-sub {
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.auth-install-phases {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.auth-install-phase {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+  min-width: 0;
+}
+.auth-install-phase:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  top: 11px;
+  left: calc(50% + 14px);
+  right: calc(-50% + 6px);
+  height: 1.5px;
+  background: var(--line-2);
+  transition: background var(--motion-fast, 150ms) var(--ease-standard);
+}
+.auth-install-phase.is-done:not(:last-child)::after {
+  background: color-mix(in srgb, var(--ok) 65%, transparent);
+}
+.auth-install-phase-dot {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-2);
+  background: var(--panel-solid);
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  transition:
+    border-color var(--motion-fast, 150ms) var(--ease-standard),
+    background var(--motion-fast, 150ms) var(--ease-standard),
+    color var(--motion-fast, 150ms) var(--ease-standard),
+    box-shadow var(--motion-fast, 150ms) var(--ease-standard);
+}
+.auth-install-phase.is-done .auth-install-phase-dot {
+  border-color: var(--ok);
+  background: var(--ok-soft);
+  color: var(--ok-tx);
+}
+.auth-install-phase.is-active .auth-install-phase-dot {
+  border-color: var(--gold);
+  background: var(--soft);
+  color: var(--gold-tx);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--gold) 18%, transparent);
+  animation: auth-install-pulse 1.8s ease-in-out infinite;
+}
+.auth-install-phase-label {
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.35;
+  text-wrap: balance;
+}
+.auth-install-phase.is-done .auth-install-phase-label {
+  color: var(--text-2);
+}
+.auth-install-phase.is-active .auth-install-phase-label {
+  color: var(--text);
+  font-weight: 600;
+}
+.auth-install-stage-detail {
+  padding-top: 2px;
+  border-top: 1px solid var(--line);
+}
+
+@keyframes auth-install-shimmer {
+  from { background-position: 180% 0; }
+  to { background-position: -40% 0; }
+}
+
+@keyframes auth-install-pulse {
+  0%, 100% { box-shadow: 0 0 0 2px color-mix(in srgb, var(--gold) 14%, transparent); }
+  50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--gold) 26%, transparent); }
+}
+
+:root.hc .auth-install-stepper-title {
+  background: none;
+  color: var(--text);
+  -webkit-text-fill-color: currentColor;
+  animation: none;
+}
+
+:root.hc .auth-otp-slot.is-active,
+:root.hc .auth-otp-slot.is-selected {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-otp-slot,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-install-ring-fill,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-install-phase-dot,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-install-phase::after {
+  transition: none;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-otp-slot.is-filled .auth-otp-char,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-otp-caret,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-install-ring.is-indeterminate > svg,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-install-stepper-title,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-install-phase.is-active .auth-install-phase-dot {
+  animation: none;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-install-stepper-title {
+  background: none;
+  color: var(--text);
+  -webkit-text-fill-color: currentColor;
+}

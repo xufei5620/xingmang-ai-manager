@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react'
 import { ArrowRight, BookOpen, Check, ChevronRight, Download, FolderOpen, Info, MessageSquare, Play, Plug, Plus, RefreshCw, RotateCcw, TriangleAlert, X, Zap } from 'lucide-react'
 import type { AccountBalance, AccountProfile, AccountSourceTarget, AntigravityStatus, AntigravityTarget, ExternalClientStatus, ExternalToolId, MultiProviderSessionPage, OfficialChatGptAccount, ProviderId, WindowsRestartResult } from '../../../../electron/ipc-contract'
 import { presentExternalClients } from './external-model'
@@ -54,6 +54,34 @@ export function homeToolGridClass(count: number): string {
   if (count === 1) return 'v2-home-tool-grid is-balanced is-count-1'
   if (count === 2 || count === 3) return 'v2-home-tool-grid is-balanced'
   return 'v2-home-tool-grid'
+}
+
+/** 低配、高对比度或减动效模式下自动关闭微聚光灯，保持零额外开销。 */
+export function spotlightDisabled(root: Pick<HTMLElement, 'dataset' | 'classList'> | null): boolean {
+  if (!root) return true
+  return root.dataset.lowEnd === 'true'
+    || root.dataset.reducedMotion === 'true'
+    || root.dataset.systemReducedMotion === 'true'
+    || root.dataset.reduceMotion === '1'
+    || root.classList.contains('hc')
+}
+
+function applySpotlightPoint(target: HTMLElement, clientX: number, clientY: number) {
+  if (typeof document === 'undefined' || spotlightDisabled(document.documentElement)) return
+  const rect = target.getBoundingClientRect()
+  target.style.setProperty('--mx', `${Math.round(clientX - rect.left)}px`)
+  target.style.setProperty('--my', `${Math.round(clientY - rect.top)}px`)
+}
+
+function handleSurfaceSpotlight(event: PointerEvent<HTMLElement>) {
+  if (event.pointerType === 'touch') return
+  applySpotlightPoint(event.currentTarget, event.clientX, event.clientY)
+}
+
+function handleToolGridSpotlight(event: PointerEvent<HTMLElement>) {
+  if (event.pointerType === 'touch') return
+  const card = event.target instanceof HTMLElement ? event.target.closest<HTMLElement>('.xm-tool-card') : null
+  if (card) applySpotlightPoint(card, event.clientX, event.clientY)
 }
 
 /** 正在装的这一次是更新、回到推荐版本还是退回：进度那一行开头说清楚（批 04 字表）。 */
@@ -440,7 +468,7 @@ function HomeBalanceCard({ head, amount, hasBalance, waiting, onRefresh, recharg
   const label = hasBalance || !waiting ? null
     : waiting === 'restoring' ? '正在恢复登录'
       : failure && !loading ? '暂未获取' : '正在读取余额'
-  return <section className="v2-home-balance" data-testid="home-balance-card" title={hint}>
+  return <section className="v2-home-balance v2-spotlight-surface" data-testid="home-balance-card" title={hint} onPointerMove={handleSurfaceSpotlight}>
     {head}
     <div className="v2-home-balance-top">
       {amount}
@@ -1552,7 +1580,7 @@ export function Home(props: HomeProps) {
       <div className="v2-home-notice-slot" ref={setNoticeSlot} data-testid="home-notice-slot" />
     </div>
     <div className="v2-home-top">
-      <section className="v2-home-hero" data-testid="home-hero">
+      <section className="v2-home-hero v2-spotlight-surface" data-testid="home-hero" onPointerMove={handleSurfaceSpotlight}>
         {renderHero()}
         <div className="v2-home-recent" data-testid="home-recent-card">
           <div className="v2-home-recent-head"><h3>最近对话</h3><button type="button" className="v2-more-link" onClick={() => props.onNavigate('sessions')}>全部记录<ChevronRight size={13} aria-hidden="true" /></button></div>
@@ -1594,17 +1622,17 @@ export function Home(props: HomeProps) {
         : installedCards.length > 0 && missingCards.length > 0 ? <div className="v2-home-tool-sections" data-testid="home-tools">
           <div className="v2-home-tool-group" data-testid="home-tools-installed">
             <h3 className="v2-home-tool-group-title">已安装</h3>
-            <div className={homeToolGridClass(installedCards.length)}>{installedCards.map((entry) => entry.element)}</div>
+            <div className={homeToolGridClass(installedCards.length)} onPointerMove={handleToolGridSpotlight}>{installedCards.map((entry) => entry.element)}</div>
           </div>
           <div className="v2-home-tool-group" data-testid="home-tools-available">
             <h3 className="v2-home-tool-group-title">更多可安装工具</h3>
-            <div className={homeToolGridClass(missingCards.length + 1)}>
+            <div className={homeToolGridClass(missingCards.length + 1)} onPointerMove={handleToolGridSpotlight}>
               {missingCards.map((entry) => entry.element)}
               <button type="button" className="v2-home-tool-add" onClick={() => props.onNavigate(toolRequest.page, toolRequest.section)} data-testid="home-tools-request"><Plus size={18} aria-hidden="true" /><b>没有找到需要的工具？</b><span>{toolRequest.text}</span></button>
             </div>
           </div>
         </div>
-        : <div className={homeToolGridClass(cardEntries.length + 1)} data-testid="home-tools">
+        : <div className={homeToolGridClass(cardEntries.length + 1)} data-testid="home-tools" onPointerMove={handleToolGridSpotlight}>
           {cardEntries.map((entry) => entry.element)}
           <button type="button" className="v2-home-tool-add" onClick={() => props.onNavigate(toolRequest.page, toolRequest.section)} data-testid="home-tools-request"><Plus size={18} aria-hidden="true" /><b>没有找到需要的工具？</b><span>{toolRequest.text}</span></button>
         </div>}

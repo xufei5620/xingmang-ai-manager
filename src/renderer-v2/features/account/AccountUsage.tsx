@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { BarChart3, Copy, ListX, RefreshCw } from 'lucide-react'
-import { Button, Card, Dialog, Empty, Notice, Pill, SearchInput, Segment, Select, Table } from '../../ui'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { BarChart3, ChevronDown, ChevronRight, ChevronUp, ListX, RefreshCw, Search } from 'lucide-react'
+import { Button, Card, Dialog, Empty, Input, Notice, Pill, SearchInput, Segment, Select, Table } from '../../ui'
 import {
   ClockTime,
   displayDate,
+  errorMessage,
   FailureReason,
   ListReadFailure,
   Pagination,
@@ -14,7 +15,8 @@ import {
   useResource,
 } from '../../business-common'
 import { taskFilterFields, taskStates, usageFilterFields } from '../../registry/business'
-import { AccountFilters, accountTimeRange } from '../../AccountFilters'
+import { AccountFilters, accountTimeRange, hiddenFilterCount, type AccountFilterField } from '../../AccountFilters'
+import { CopyActionButton } from './CopyActionButton'
 import { platformApi } from '../../platform-api'
 import type { V2Bridge } from '../../types'
 import type { AccountBalance, AccountDashboardData, AccountTaskRecord, AccountUsageQuery, AccountUsageRecord } from '../../../../electron/ipc-contract'
@@ -92,13 +94,43 @@ function TableFoot({
 interface DashboardView {
   totals: Pick<AccountDashboardData, 'quota' | 'count' | 'tokens' | 'models'>
   /** 花费趋势的柱子；历史账号只有累计数时为 null。 */
-  bars: Array<{ start: number; label: string; title: string; quota: number }> | null
+  bars: Array<{ start: number; label: string; title: string; quota: number; count?: number }> | null
+}
+
+const usageAdvancedFieldKeys = new Set(['group', 'type', 'requestId', 'upstreamRequestId'])
+
+/** 将星芒账号用量筛选拆为常用字段（时间/模型/密钥）与可折叠运维排错字段（分组/日志类型/请求 ID/上游请求 ID）。 */
+export function splitUsageFilterFields(fields: readonly AccountFilterField[]): {
+  common: AccountFilterField[]
+  advanced: AccountFilterField[]
+} {
+  const common: AccountFilterField[] = []
+  const advanced: AccountFilterField[] = []
+  for (const field of fields) {
+    if (usageAdvancedFieldKeys.has(field.key)) advanced.push(field)
+    else common.push(field)
+  }
+  return { common, advanced }
+}
+
+/** 构造花费趋势柱状图悬浮气泡数据：日期/时段、精确金额与可选调用次数。 */
+export function formatUsageBarTooltip(
+  bar: { title: string; count?: number },
+  amountUsd: number,
+): { title: string; amount: string; countText: string | null } {
+  return {
+    title: bar.title,
+    amount: usageCost(amountUsd),
+    countText: typeof bar.count === 'number' && Number.isFinite(bar.count)
+      ? `${bar.count.toLocaleString('en-US')} 次调用`
+      : null,
+  }
 }
 
 /**
  * 用量看板要的数。星芒账号「7 天」「30 天」每根柱子按本地日、本地周各问一次再合起来（见 usageSegments），
  * 「24 小时」问一次按小时的桶；历史账号后台只回全部时间的累计，问一次就够。每次读都算到「现在」：
- * 分页切走再回来、点页头「刷新」，都要看到刚刚的用量。
+ * 分页切走再回来、点页头「刷新」，都要看到刚刚的用量。切换时间周期时保留旧柱平滑过渡，不清屏闪烁。
  */
 function useUsageDashboard(api: V2Bridge, enabled: boolean, trends: boolean, range: UsageRange, refreshRequest?: number) {
   const load = useCallback(async (): Promise<DashboardView | null> => {
@@ -117,32 +149,88 @@ function useUsageDashboard(api: V2Bridge, enabled: boolean, trends: boolean, ran
     const segments = usageSegments(range, now)
     const parts = await Promise.all(segments.map((segment, index) => api.getAccountDashboard(spendSegmentQuery(segment, index === segments.length - 1))))
     if (parts.some((part) => part.coverage === 'all-time-summary')) return { totals: parts[parts.length - 1], bars: null }
-    return { totals: mergeDashboards(parts), bars: segments.map((segment, index) => ({ ...segment, quota: parts[index].quota })) }
+    return { totals: mergeDashboards(parts), bars: segments.map((segment, index) => ({ ...segment, quota: parts[index].quota, count: parts[index].count })) }
   }, [api, enabled, trends, range])
   const resource = useResource(load)
   useRefreshRequest(refreshRequest, () => void resource.reload())
-  return resource
+  const lastDataRef = useRef<DashboardView | null>(null)
+  if (!enabled) lastDataRef.current = null
+  else if (resource.data) lastDataRef.current = resource.data
+  const refreshing = resource.loading && !resource.data && Boolean(lastDataRef.current)
+  const data = resource.data ?? (refreshing ? lastDataRef.current : null)
+  return { ...resource, data, refreshing }
 }
 
-function SpendChart({ bars, balance }: { bars: NonNullable<DashboardView['bars']>; balance: AccountBalance }) {
+function SpendChart({
+  bars,
+  balance,
+  range,
+  refreshing,
+}: {
+  bars: NonNullable<DashboardView['bars']>
+  balance: AccountBalance
+  range: UsageRange
+  refreshing?: boolean
+}) {
+  const [hovered, setHovered] = useState<number | null>(null)
   const amounts = bars.map((bar) => balance.quotaPerUnit > 0 ? bar.quota / balance.quotaPerUnit : 0)
   const scale = usageChartScale(amounts)
   const last = bars.length - 1
+  const activeIndex = hovered !== null && hovered >= 0 && hovered < bars.length ? hovered : null
+  const tooltip = activeIndex !== null ? formatUsageBarTooltip(bars[activeIndex], amounts[activeIndex]) : null
+  const tooltipEdge = activeIndex === null ? ''
+    : activeIndex === 0 ? ' is-edge-left'
+      : activeIndex === last ? ' is-edge-right' : ''
+  const tooltipLeft = activeIndex !== null && bars.length > 0
+    ? `calc(48px + (100% - 48px) * ${(activeIndex + 0.5) / bars.length})`
+    : undefined
   return (
-    <div className="v2-usage-chart" role="img" aria-label={bars.map((bar, index) => `${bar.title}：${usageCost(amounts[index])}`).join('；')}>
-      {scale.ticks.map((tick) => (
-        <div key={tick} className="v2-usage-chart-line" style={{ bottom: `calc((100% - 8px) * ${scale.top > 0 ? tick / scale.top : 0})` }}>
-          <span>{usageTickText(tick, scale.ticks)}</span>
-        </div>
-      ))}
-      {bars.map((bar, index) => (
-        <div key={bar.start} className={`v2-usage-chart-col${index === last ? ' is-current' : ''}`} title={`${bar.title}：${usageCost(amounts[index])}`}>
-          <div className="v2-usage-chart-bar" style={{ height: `${scale.top > 0 ? amounts[index] / scale.top * 100 : 0}%` }}>
-            <span>{usageCost(amounts[index])}</span>
+    <div className={`v2-usage-chart-wrap${refreshing ? ' is-refreshing' : ''}`}>
+      <div
+        key={`${range}:${bars.map((bar) => bar.start).join(',')}`}
+        className="v2-usage-chart"
+        role="img"
+        aria-label={bars.map((bar, index) => `${bar.title}：${usageCost(amounts[index])}`).join('；')}
+        onMouseLeave={() => setHovered(null)}
+      >
+        {scale.ticks.map((tick) => (
+          <div key={tick} className="v2-usage-chart-line" style={{ bottom: `calc((100% - 8px) * ${scale.top > 0 ? tick / scale.top : 0})` }}>
+            <span>{usageTickText(tick, scale.ticks)}</span>
           </div>
-          <small>{bar.label}</small>
+        ))}
+        {bars.map((bar, index) => {
+          const ratio = scale.top > 0 ? amounts[index] / scale.top * 100 : 0
+          const barStyle = { height: `${ratio}%`, '--bar-index': index } as CSSProperties
+          return (
+            <div
+              key={bar.start}
+              tabIndex={0}
+              className={`v2-usage-chart-col${index === last ? ' is-current' : ''}${activeIndex === index ? ' is-hovered' : ''}`}
+              title={`${bar.title}：${usageCost(amounts[index])}`}
+              onMouseEnter={() => setHovered(index)}
+              onFocus={() => setHovered(index)}
+              onBlur={() => setHovered((current) => current === index ? null : current)}
+            >
+              <div className="v2-usage-chart-bar" style={barStyle}>
+                <span>{usageCost(amounts[index])}</span>
+              </div>
+              <small>{bar.label}</small>
+            </div>
+          )
+        })}
+      </div>
+      {tooltip && tooltipLeft && (
+        <div
+          className={`v2-usage-tooltip${tooltipEdge}`}
+          role="tooltip"
+          style={{ left: tooltipLeft }}
+          data-testid="usage-chart-tooltip"
+        >
+          <span className="v2-usage-tooltip-title">{tooltip.title}</span>
+          <strong className="v2-usage-tooltip-amount">{tooltip.amount}</strong>
+          {tooltip.countText && <small className="v2-usage-tooltip-meta">{tooltip.countText}</small>}
         </div>
-      ))}
+      )}
     </div>
   )
 }
@@ -213,7 +301,7 @@ function UsageDashboard({
           <section className="v2-acct-card">
             <div className="v2-acct-card-head"><h2>花费趋势</h2></div>
             {data?.bars && data.bars.some((bar) => bar.quota > 0) ? (
-              <SpendChart bars={data.bars} balance={balance} />
+              <SpendChart bars={data.bars} balance={balance} range={range} refreshing={dashboard.refreshing} />
             ) : failed ? (
               <div className="v2-business-chart-empty v2-usage-chart-empty" data-testid="dashboard-trend-error">
                 <p>花费趋势获取失败</p>
@@ -343,6 +431,114 @@ function sameDates(left: { startDate: string; endDate: string }, right: { startD
   return left.startDate === right.startDate && left.endDate === right.endDate
 }
 
+/**
+ * 星芒账号调用明细筛选面板（G-P1-14）：
+ * - 第一行清爽呈现常用筛选（时间、模型、密钥）；
+ * - 将分组、日志类型、请求 ID、上游请求 ID 等运维排错字段收纳进次级可折叠「高级筛选」抽屉行。
+ */
+function UsageCallFilters({
+  fields,
+  onApply,
+}: {
+  fields: AccountFilterField[]
+  onApply: (values: Record<string, string>) => void
+}) {
+  const [draft, setDraft] = useState<Record<string, string>>({})
+  const [applied, setApplied] = useState<Record<string, string>>({})
+  const [open, setOpen] = useState(false)
+  const [advancedOpen, setAdvancedOpen] = useState(true)
+  const [error, setError] = useState('')
+  const { common, advanced } = splitUsageFilterFields(fields)
+  const active = hiddenFilterCount(fields, [], applied, {})
+  const advancedActive = hiddenFilterCount(advanced, [], applied, {})
+
+  function renderField(field: AccountFilterField) {
+    return field.options ? (
+      <Select
+        key={field.key}
+        label={field.label}
+        aria-label={field.label}
+        options={field.options}
+        value={draft[field.key] ?? ''}
+        onChange={(event) => setDraft((value) => ({ ...value, [field.key]: event.target.value }))}
+      />
+    ) : (
+      <Input
+        key={field.key}
+        label={field.label}
+        aria-label={field.label}
+        type={field.type}
+        value={draft[field.key] ?? ''}
+        onChange={(event) => setDraft((value) => ({ ...value, [field.key]: event.target.value }))}
+      />
+    )
+  }
+
+  function apply() {
+    setError('')
+    try {
+      accountTimeRange(draft.start, draft.end)
+      onApply(draft)
+      setApplied(draft)
+    } catch (cause) {
+      setError(errorMessage(cause))
+    }
+  }
+
+  function reset() {
+    setDraft({})
+    setApplied({})
+    setError('')
+    onApply({})
+  }
+
+  return (
+    <div className="v2-business-filters is-folded">
+      <Button
+        icon={open ? ChevronUp : ChevronDown}
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        testId="account-filters-toggle"
+      >
+        {open ? '收起筛选' : active ? `展开筛选 · ${active}` : '展开筛选'}
+      </Button>
+      {open && (
+        <div className="v2-business-filters-panel v2-usage-filters-panel">
+          <div className="v2-business-filters-more v2-usage-filters-common">{common.map(renderField)}</div>
+          {advanced.length > 0 && (
+            <div className="v2-usage-advanced-drawer" data-open={advancedOpen ? 'true' : 'false'} data-testid="usage-advanced-filters">
+              <button
+                type="button"
+                className="v2-usage-advanced-toggle"
+                aria-expanded={advancedOpen}
+                onClick={() => setAdvancedOpen((value) => !value)}
+                data-testid="usage-advanced-filters-toggle"
+              >
+                <ChevronRight size={14} className="v2-usage-advanced-chevron" aria-hidden="true" />
+                <span>高级筛选</span>
+                <small>运维排错（分组 / 日志类型 / 请求 ID）</small>
+                {advancedActive > 0 && <Pill tone="accent">{advancedActive}</Pill>}
+              </button>
+              {advancedOpen && (
+                <div className="v2-business-filters-more v2-usage-filters-advanced">{advanced.map(renderField)}</div>
+              )}
+            </div>
+          )}
+          <div className="v2-business-control">
+            <Button variant="primary" icon={Search} onClick={apply}>
+              查询
+            </Button>
+            <Button icon={RefreshCw} onClick={reset}>
+              重置筛选
+            </Button>
+          </div>
+        </div>
+      )}
+      <ResultNotice error={error} />
+    </div>
+  )
+}
+
 function AccountCalls({
   api,
   balance,
@@ -420,13 +616,13 @@ function AccountCalls({
           />
         )}
         <span className="v2-usage-toolbar-gap" />
-        <AccountFilters
-          fields={calendar ? sub2ApiUsageFilterFields : usageFilterFields}
-          primary={[]}
-          initialValues={calendar ? defaultDates : undefined}
-          note={calendar ? usageCalendarNote(timezone) : undefined}
-          onApply={(values) => {
-            if (calendar) {
+        {calendar ? (
+          <AccountFilters
+            fields={sub2ApiUsageFilterFields}
+            primary={[]}
+            initialValues={defaultDates}
+            note={usageCalendarNote(timezone)}
+            onApply={(values) => {
               const dates = usageDateRange({ ...values, timezone })
               // 两格都清空了，或者本来就跟着日子走、框里的默认没动过：不记日期，读的时候照样按当天现算。
               // 选过日期以后框里的默认是停住的，再改回跟它一样也是自己选的，不能拿它来猜（「重置筛选」走 onReset）。
@@ -435,7 +631,18 @@ function AccountCalls({
               setFilter({ ...(following ? {} : dates), modelName: values.modelName,
                 apiKeyId: sub2ApiFilterId(values.apiKeyId), groupId: sub2ApiFilterId(values.groupId),
                 ...(values.billingType === '0' || values.billingType === '1' ? { billingType: Number(values.billingType) as 0 | 1 } : {}) })
-            } else {
+              if (values.modelName) setQuick('all')
+              setPage(1)
+            }}
+            onReset={() => {
+              setFilter({})
+              setPage(1)
+            }}
+          />
+        ) : (
+          <UsageCallFilters
+            fields={usageFilterFields}
+            onApply={(values) => {
               setFilter({
                 ...accountTimeRange(values.start, values.end),
                 modelName: values.modelName,
@@ -445,16 +652,12 @@ function AccountCalls({
                 upstreamRequestId: values.upstreamRequestId,
                 ...(values.type ? { type: Number(values.type) } : {}),
               })
-            }
-            // 筛选框里另填了模型或日志类型：上面的快捷筛选让开，不然两边打架。
-            if (values.modelName || values.type) setQuick('all')
-            setPage(1)
-          }}
-          onReset={calendar ? () => {
-            setFilter({})
-            setPage(1)
-          } : undefined}
-        />
+              // 筛选框里另填了模型或日志类型：上面的快捷筛选让开，不然两边打架。
+              if (values.modelName || values.type) setQuick('all')
+              setPage(1)
+            }}
+          />
+        )}
       </div>
       <Card padding="none">
         {failed ? (
@@ -641,19 +844,17 @@ function AccountTasks({
         footer={
           <>
             {selected?.resultUrl && (
-              <Button
+              <CopyActionButton
                 variant="ghost"
-                icon={Copy}
-                onClick={() =>
-                  void operation.execute(
+                label="复制结果链接"
+                onCopy={() =>
+                  operation.execute(
                     'copy-task-result',
                     () => navigator.clipboard.writeText(selected.resultUrl ?? ''),
                     '结果链接已复制',
                   )
                 }
-              >
-                复制结果链接
-              </Button>
+              />
             )}
             <span className="v2-usage-detail-spacer" />
             <Button onClick={() => setSelected(null)}>关闭</Button>
