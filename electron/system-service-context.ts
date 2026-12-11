@@ -500,6 +500,21 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
     await serviceOptions.releaseCodexRemote?.(action)
   }
 
+  /**
+   * Codex 的账号来源或配置密钥落盘后通知手机遥控（codex-remote-service.ts 的 resetCodexSession）：
+   * 停掉常驻的旧 app-server、清掉旧对话编号并让脱敏表下次立即重读新密钥。配置已经写成，通知异常只记日志。
+   */
+  async function notifyRemoteCodexConfigChanged(provider: ProviderId): Promise<void> {
+    if (provider !== 'codex' || !serviceOptions.onCodexConfigChanged) return
+    try {
+      await serviceOptions.onCodexConfigChanged()
+    } catch (error) {
+      runtimeLog?.log('warn', 'codex-remote', 'remote.config-change.failed', '通知手机遥控重置 Codex 会话没成功', {
+        reason: credentialFailureReason(error),
+      })
+    }
+  }
+
   /** 这会儿有几次下载正跑在加速线路上；挑安装源顺序的两处（inspectNetworkRegion、装命令行工具）读它。 */
   function acceleratedDownloadCount(): number {
     return acceleratedDownloads
@@ -728,6 +743,7 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
     cliTerminalAccess,
     describeOccupiedCliFailure,
     releaseRemoteCodex,
+    notifyRemoteCodexConfigChanged,
     credentialFailureReason,
     refreshWindowsLivePath,
     currentWindowsLivePath,

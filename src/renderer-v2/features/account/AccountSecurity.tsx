@@ -1,13 +1,14 @@
 import { useCallback, useState } from 'react'
 import { KeyRound, LogOut, Monitor, RefreshCw, ShieldCheck, Trash2, TriangleAlert } from 'lucide-react'
-import { Button, Card, Dialog, Empty, Input, ListRow, Pill, SettingRow } from '../../ui'
+import { Button, Card, Dialog, Empty, Input, ListRow, Pill, SettingRow, useToast } from '../../ui'
 import { ListState, ResultNotice, useOperation, useRefreshRequest, useResource } from '../../business-common'
 import { accountSiteId, accountSupports } from '../../account-context'
 import type { V2Bridge } from '../../types'
 import type { AccountSessionState } from '../../../../electron/ipc-contract'
 import { rememberedLoginAction, rememberedLoginForgottenMessage, sessionOnlyLoginNotice } from '../app/remembered-login'
+import { sessionEndedNotice, voluntaryLogoutTracker, type VoluntaryLogoutTracker } from '../app/voluntary-logout'
 import { describeLoginDevice } from './login-device-label'
-import { deviceActivityText, passwordChangeFailure, passwordRules, validatePasswordChange } from './account-center'
+import { deviceActivityText, passwordChangeFailure, passwordChangeUnconfirmedNotice, passwordRules, validatePasswordChange } from './account-center'
 
 export interface PasswordFormState {
   busy: string
@@ -33,7 +34,68 @@ function passwordCopy(historical: boolean) {
     : { row: '修改后本机保持登录，其他设备需重新登录', dialog: '修改后本机保持登录，其他设备需重新登录', done: '密码已修改，本机保持登录' }
 }
 
-function PasswordDialog({ api, historical, onClose, onChanged }: { api: V2Bridge; historical: boolean; onClose: () => void; onChanged: () => void }) {
+export async function runAccountPasswordChange(options: {
+  historical: boolean
+  form: { originalPassword: string; password: string; confirmPassword: string }
+  changePassword(input: { originalPassword: string; newPassword: string }): Promise<unknown>
+  onClose(): void
+  onChanged(): void
+  onLoggedOut?(): void
+  warn(message: string): void
+  tracker?: Pick<VoluntaryLogoutTracker, 'beginPasswordChange'>
+}): Promise<void> {
+  const rules = passwordRules(options.historical ? 'solov-api' : 'solov')
+  validatePasswordChange(options.form, rules)
+  function change() {
+    return options.changePassword({
+      originalPassword: options.form.originalPassword,
+      newPassword: options.form.password,
+    }).catch((reason: unknown) => {
+      throw passwordChangeFailure(reason)
+    })
+  }
+  if (!options.historical) {
+    await change()
+    options.onClose()
+    options.onChanged()
+    return
+  }
+  // 历史账号改完密码，主进程当场退出登录，外壳回到欢迎页。这一下是客户自己点的：记一笔，外壳就只留
+  // 「密码已修改，请用新密码重新登录」，不再另说「当前登录已结束」；也不再去读资料、余额，已经没登着了。
+  const guard = (options.tracker ?? voluntaryLogoutTracker).beginPasswordChange()
+  try {
+    await change()
+  } catch (cause) {
+    if (guard.sessionEnded()) {
+      // 没改成，登录却也结束了：框跟着页面一起没了，框里那条红字看不见，换成外壳角落的提示。
+      const unconfirmed = cause instanceof Error && cause.message === passwordChangeUnconfirmedNotice
+      options.warn(unconfirmed ? passwordChangeUnconfirmedNotice : sessionEndedNotice)
+    }
+    throw cause
+  } finally {
+    guard.finish()
+  }
+  options.onClose()
+  if (guard.sessionEnded()) return
+  // 会话变化的广播还没到：给它留一次记号，并请外壳自己再读一次登录状态。
+  guard.expectDelayedLogout()
+  options.onLoggedOut?.()
+}
+
+function PasswordDialog({
+  api,
+  historical,
+  onClose,
+  onChanged,
+  onLoggedOut,
+}: {
+  api: V2Bridge
+  historical: boolean
+  onClose: () => void
+  onChanged: () => void
+  onLoggedOut?: () => void
+}) {
+  const toast = useToast()
   const operation = useOperation()
   const [originalPassword, setOriginal] = useState('')
   const [password, setPassword] = useState('')
@@ -59,12 +121,15 @@ function PasswordDialog({ api, historical, onClose, onChanged }: { api: V2Bridge
             onClick={() =>
               void operation.execute(
                 'password',
-                async () => {
-                  validatePasswordChange({ originalPassword, password, confirmPassword }, rules)
-                  await api.changeAccountPassword({ originalPassword, newPassword: password }).catch((reason: unknown) => { throw passwordChangeFailure(reason) })
-                  onClose()
-                  onChanged()
-                },
+                () => runAccountPasswordChange({
+                  historical,
+                  form: { originalPassword, password, confirmPassword },
+                  changePassword: (input) => api.changeAccountPassword(input),
+                  onClose,
+                  onChanged,
+                  onLoggedOut,
+                  warn: (message) => toast.show(message, 'warn'),
+                }),
                 copy.done,
               )
             }
@@ -180,14 +245,17 @@ export function AccountSecurity({
   session,
   refreshRequest,
   onChanged,
+  onLoggedOut,
   onDevicesChanged,
   onOpenKeys,
 }: {
   api: V2Bridge
   session: AccountSessionState
   refreshRequest?: number
-  /** 改了密码：重读登录状态（历史账号改完就退出了）。 */
+  /** 改了密码且本机仍保持登录：重读账号状态。 */
   onChanged: () => void
+  /** 改了密码后当前登录失效、但会话变化广播尚未先到时，请外壳重读一次登录状态。 */
+  onLoggedOut?: () => void
   /** 让设备下线了：账号概览那张卡上的台数跟着重读。 */
   onDevicesChanged: () => void
   /** 「前往密钥管理」；缺省 = 这个账号没有密钥管理，不出这一节。 */
@@ -253,7 +321,7 @@ export function AccountSecurity({
           </Card>
         </>
       )}
-      {passwordOpen && <PasswordDialog api={api} historical={historical} onClose={() => setPasswordOpen(false)} onChanged={onChanged} />}
+      {passwordOpen && <PasswordDialog api={api} historical={historical} onClose={() => setPasswordOpen(false)} onChanged={onChanged} onLoggedOut={onLoggedOut} />}
     </>
   )
 }

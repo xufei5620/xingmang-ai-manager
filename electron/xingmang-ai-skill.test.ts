@@ -13,6 +13,8 @@ import { codexImagegenSkillPath } from './codex-builtin-imagegen'
 import { writeCodexDesktopLocale } from './codex-desktop-locale'
 import { classifyCodexConfigProfile, codexConfigSnapshotPaths, saveProviderConfig, switchProviderToOfficialAccount } from './config-files'
 import type { ManagedSkillKeys, StoredManagedCliKey } from './managed-cli-key-store'
+import { NewApiSessionChangedError } from './new-api-client'
+import { RealmAccountError } from './realm-account'
 import type { RelayBackendClient } from './relay-backend'
 import {
   BUNDLED_SKILL_NAME_LINE,
@@ -645,6 +647,98 @@ describe('xingmang-ai-skill', () => {
       bundledRoot,
       userHome: await temporaryHome(),
     })).resolves.toMatchObject({ ready: false, reason: '星芒AI 生图密钥未完成初始化' })
+  })
+
+  it('clears leftover secrets across .agents, .claude and .grok when switching to an account without usable Codex or image keys', async () => {
+    const userHome = await temporaryHome()
+    await seedOptionalToolHomes(userHome)
+    const previous = loggedInAccount()
+    await expect(syncXingmangAiSkill({ accountService: previous.accountService, bundledRoot, userHome }))
+      .resolves.toMatchObject({ ready: true, configured: 3 })
+    const directories = resolveXingmangAiSkillDirectories(userHome)
+    expect(directories).toHaveLength(3)
+    for (const directory of directories) {
+      const config = parseXingmangAiSkillConfig(JSON.parse(await readFile(path.join(directory, XINGMANG_AI_CONFIG_FILE), 'utf8')))
+      expect(config.apiKey).toBe('sk-test-image-group-secret-12345678')
+      expect(config.codexApiKey).toBe('sk-test-codex-group-secret-12345678')
+    }
+
+    const provision = vi.fn(async () => { throw new Error('当前账号不可使用分组「GPT」') })
+    const next = loggedInAccount({ groups: [{ name: 'default' }], provision })
+    next.accountService.getSessionState = vi.fn(() => ({ authenticated: true, account: { userId: 22 } })) as never
+
+    await expect(syncXingmangAiSkill({ accountService: next.accountService, bundledRoot, userHome }))
+      .resolves.toMatchObject({ ready: false, reason: '当前账号没有可用的 Codex 或图片模型密钥' })
+
+    for (const directory of directories) {
+      const raw = await readFile(path.join(directory, XINGMANG_AI_CONFIG_FILE), 'utf8')
+      expect(raw).not.toContain('sk-')
+      const config = parseXingmangAiSkillConfig(JSON.parse(raw))
+      expect(config.apiKey).toBeUndefined()
+      expect(config.codexApiKey).toBeUndefined()
+    }
+  })
+
+  it('rethrows NewApiSessionChangedError and RealmAccountError STALE from provisionCliKey instead of swallowing them', async () => {
+    const userHome = await temporaryHome()
+    const changed = loggedInAccount({
+      provision: vi.fn(async () => { throw new NewApiSessionChangedError() }),
+    })
+    await expect(syncXingmangAiSkill({ accountService: changed.accountService, bundledRoot, userHome }))
+      .rejects.toThrow(NewApiSessionChangedError)
+
+    const stale = loggedInAccount({
+      provision: vi.fn(async () => { throw new RealmAccountError('STALE') }),
+    })
+    await expect(syncXingmangAiSkill({ accountService: stale.accountService, bundledRoot, userHome }))
+      .rejects.toThrow(RealmAccountError)
+  })
+
+  it('aborts before writing config.json or registering MCP when the session changes during async model detection', async () => {
+    const userHome = await temporaryHome()
+    await seedOptionalToolHomes(userHome)
+    let sessionState = { authenticated: true, account: { userId: 9 } }
+    let revision = 1
+    const account = loggedInAccount()
+    const accountService = Object.assign(account.accountService, {
+      getSessionState: vi.fn(() => sessionState) as never,
+      getSessionRevision: vi.fn(() => revision),
+      getActiveSiteId: () => 'solov' as const,
+    })
+    const syncImageMcp = vi.fn(async () => [])
+
+    await expect(syncXingmangAiSkill({
+      accountService,
+      bundledRoot,
+      userHome,
+      syncImageMcp,
+      fetchAvailableModels: async () => {
+        sessionState = { authenticated: true, account: { userId: 18 } }
+        revision = 2
+        return ['gpt-image-2.6-flare']
+      },
+    })).rejects.toThrow(NewApiSessionChangedError)
+
+    for (const directory of resolveXingmangAiSkillDirectories(userHome)) {
+      expect(fs.existsSync(path.join(directory, XINGMANG_AI_CONFIG_FILE))).toBe(false)
+    }
+    expect(syncImageMcp).not.toHaveBeenCalled()
+  })
+
+  it('skips queued secret clearing when shouldClear reports that a new Xingmang session is already active', async () => {
+    const userHome = await temporaryHome()
+    await seedOptionalToolHomes(userHome)
+    const { accountService } = loggedInAccount()
+    await syncXingmangAiSkill({ accountService, bundledRoot, userHome })
+
+    expect(await clearXingmangAiSkillSecrets(userHome, { shouldClear: () => false })).toBe(0)
+    expect(parseXingmangAiSkillConfig(JSON.parse(await readInstalledConfig(userHome))).apiKey)
+      .toBe('sk-test-image-group-secret-12345678')
+
+    expect(await clearXingmangAiSkillSecrets(userHome, { shouldClear: () => true })).toBe(3)
+    for (const directory of resolveXingmangAiSkillDirectories(userHome)) {
+      expect(await readFile(path.join(directory, XINGMANG_AI_CONFIG_FILE), 'utf8')).not.toContain('sk-')
+    }
   })
 
   it('follows the published group map once the image and Codex groups are renamed on the site', async () => {
@@ -1941,14 +2035,31 @@ describe('xingmang-ai-skill reusing plaintexts this machine already holds', () =
     expect(store.saveSkillKeys).not.toHaveBeenCalled()
   })
 
-  it('does not remember keys when the login changed before it could save them', async () => {
+  it('does not remember or write keys when the login changed before it could save them', async () => {
     const userHome = await temporaryHome()
-    const account = loggedInAccount()
+    let revision = 3
+    const account = loggedInAccount({
+      provision: vi.fn(async (input: { name?: string; group?: string } = {}) => {
+        const image = input.name === XINGMANG_AI_SKILL_KEY_NAME
+        if (image) revision = 4
+        return {
+          id: image ? 42 : 7,
+          name: input.name ?? 'generated',
+          key: image ? 'sk-test-image-group-secret-12345678' : 'sk-test-codex-group-secret-12345678',
+        }
+      }),
+    })
     const store = keyStore()
+    const accountService = Object.assign(account.accountService, {
+      getActiveSiteId: () => 'solov' as const,
+      getSessionRevision: () => revision,
+    })
 
-    await syncXingmangAiSkill({ accountService: onSite(account, [3, 4]), bundledRoot, userHome, keyStore: store })
+    await expect(syncXingmangAiSkill({ accountService, bundledRoot, userHome, keyStore: store }))
+      .rejects.toThrow(NewApiSessionChangedError)
 
     expect(store.saveSkillKeys).not.toHaveBeenCalled()
+    expect(fs.existsSync(path.join(resolveXingmangAiSkillDirectories(userHome)[0], XINGMANG_AI_CONFIG_FILE))).toBe(false)
   })
 
   it('goes on revealing as before when the cache cannot be read or saved', async () => {

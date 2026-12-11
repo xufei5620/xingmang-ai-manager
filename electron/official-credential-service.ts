@@ -98,7 +98,7 @@ export function relayModelBeforeOfficialSwitch(
 export function createOfficialCredentialService(context: ServiceContext) {
   const {
     store, serviceOptions, providerRoots, runtimeLog, configOwnership, serializeConfigWrite, providerRelaySite,
-    inspectNativeProviderConfig, credentialFailureReason,
+    inspectNativeProviderConfig, credentialFailureReason, notifyRemoteCodexConfigChanged,
   } = context
 
   function officialKeyRestoreFailedMessage(error: unknown): string {
@@ -160,6 +160,7 @@ export function createOfficialCredentialService(context: ServiceContext) {
     await serializeConfigWrite(async () => {
       await store.setOfficialProvider(provider, official)
       if (provider === 'codex') await applyXingmangAiSkillForCodexAccount(official)
+      await notifyRemoteCodexConfigChanged(provider)
     })
   }
 
@@ -208,6 +209,7 @@ export function createOfficialCredentialService(context: ServiceContext) {
         isAccountKey: restored.hasApiKey && isAccountKey(restored.apiKey),
       })
       if (source) await configOwnership.write(provider, restored, source, owner)
+      await notifyRemoteCodexConfigChanged(provider)
     })
   }
 
@@ -268,6 +270,7 @@ export function createOfficialCredentialService(context: ServiceContext) {
       await store.setOfficialProvider(provider, true)
       if (relayModel) await rememberRelayModel(provider, relayModel)
       if (provider === 'codex') await applyXingmangAiSkillForCodexAccount(true)
+      await notifyRemoteCodexConfigChanged(provider)
       return result
     })
   }

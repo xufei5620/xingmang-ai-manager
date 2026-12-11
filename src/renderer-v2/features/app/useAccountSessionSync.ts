@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useState, type Dispatch, type RefObject, type SetStateAction } from 'react'
 import type { AccountSessionState, XingmangApi } from '../../../../electron/ipc-contract'
 import type { LatestRequest } from '../../latest-request'
 import { accountScope } from '../../account-context'
@@ -6,6 +6,7 @@ import { formatAccountReadError } from './account-read-error'
 import type { AccountBalanceStore } from './balance-store'
 import { vaultRecoveredNotice, type StartupNotice } from './startup-notice'
 import type { AppApi, AppToast, Toolbox, ToolsApi } from './runtime-context'
+import { sessionEndedNotice, voluntaryLogoutTracker, type VoluntaryLogoutTracker } from './voluntary-logout'
 
 interface AccountSessionSyncOptions {
   native: XingmangApi
@@ -33,6 +34,7 @@ interface AccountSessionSyncOptions {
   leaveWorkspace(): void
   setUnread: Dispatch<SetStateAction<boolean>>
   setPaymentReturn: Dispatch<SetStateAction<{ sequence: number; order: string | null } | undefined>>
+  logoutTracker?: VoluntaryLogoutTracker
 }
 
 /**
@@ -40,12 +42,8 @@ interface AccountSessionSyncOptions {
  * 上一个账号还没做完的事一律作废（accountEpoch）。
  */
 export function useAccountSessionSync(options: AccountSessionSyncOptions) {
-  const { native, app, toolsApi, toolbox, toast, balanceStore, session, setSession, scope, restoring, sessionEvents, accountEpoch, mounted, cancelPendingLaunchDialogs, followSessionChange, refreshRecent, noteStartupCheck, closeAccountDialogs, leaveWorkspace, setUnread, setPaymentReturn } = options
+  const { native, app, toolsApi, toolbox, toast, balanceStore, session, setSession, scope, restoring, sessionEvents, accountEpoch, mounted, cancelPendingLaunchDialogs, followSessionChange, refreshRecent, noteStartupCheck, closeAccountDialogs, leaveWorkspace, setUnread, setPaymentReturn, logoutTracker = voluntaryLogoutTracker } = options
   const [accountReadError, setAccountReadError] = useState<{ scope: string; message: string } | null>(null)
-  // 自己点的「退出登录」正在进行。主进程退完就广播会话变化，还要清完星芒AI Skill 的密钥
-  // 才回话，所以事件总比退出这次调用的返回先到，光看事件分不出是自己退的还是登录被
-  // 结束了（#1098）。退出期间记一笔，事件看到它就不说「当前登录已结束」。
-  const voluntaryLogout = useRef(false)
   // 换账号等于换了一整套上下文：首页那份「最近」和余额卡用量两份缓存（各 60 秒）
   // 必须当场作废，否则切过去的头一眼看到的还是上一个账号在的时候读到的东西。
   useLayoutEffect(() => { accountEpoch.invalidate(); cancelPendingLaunchDialogs(); setAccountReadError(null); refreshRecent(); toolsApi.invalidateBalanceUsage() }, [scope, session.authenticated, refreshRecent, toolsApi, accountEpoch, cancelPendingLaunchDialogs])
@@ -66,11 +64,9 @@ export function useAccountSessionSync(options: AccountSessionSyncOptions) {
     if (next.authenticated) await balanceStore.refresh('foreground')
     else leaveWorkspace()
   }, [app, balanceStore, scope, accountEpoch, cancelPendingLaunchDialogs, closeAccountDialogs, leaveWorkspace, mounted, setSession])
-  const logoutVoluntarily = useCallback(async function logout(): Promise<void> {
-    voluntaryLogout.current = true
-    try { await app.logout() }
-    finally { voluntaryLogout.current = false }
-  }, [app])
+  const logoutVoluntarily = useCallback(function logout(): Promise<void> {
+    return logoutTracker.runLogout(() => app.logout())
+  }, [app, logoutTracker])
   useEffect(() => native.onAccountSessionChanged?.((next) => {
     sessionEvents.invalidate()
     accountEpoch.invalidate()
@@ -79,6 +75,7 @@ export function useAccountSessionSync(options: AccountSessionSyncOptions) {
     setSession(next); setAccountReadError(null); setUnread(false); closeAccountDialogs(); setPaymentReturn(undefined)
     balanceStore.setScope(next.authenticated ? accountScope(next) : null)
     if (restoring) {
+      logoutTracker.resetDelayedLogout()
       // 开机恢复结束。先进首页时读到的配置没有账号可比，来源是「待定」：恢复成功
       // 就当场补读一次（作用域没变，首页不重来）；没恢复成就只是落回未登录，
       // 回到欢迎页，不按「登录被结束」处理。
@@ -87,10 +84,15 @@ export function useAccountSessionSync(options: AccountSessionSyncOptions) {
     }
     if (!next.authenticated) {
       leaveWorkspace()
-      if (session.authenticated && !voluntaryLogout.current) toast.show('当前登录已结束，请重新登录。', 'warn')
+      // 外壳这边本来就没登着，不算掉线；登着时是自己点了退出、历史账号改了密码，也不说「当前登录已结束」。
+      if (!session.authenticated) logoutTracker.resetDelayedLogout()
+      else if (!logoutTracker.consumeExpectedLogout()) toast.show(sessionEndedNotice, 'warn')
     }
-    else void balanceStore.refresh('foreground')
-  }), [native, balanceStore, restoring, session.authenticated, toast, toolbox.refreshConfig, sessionEvents, accountEpoch, cancelPendingLaunchDialogs, followSessionChange, closeAccountDialogs, leaveWorkspace, setSession, setUnread, setPaymentReturn])
+    else {
+      logoutTracker.resetDelayedLogout()
+      void balanceStore.refresh('foreground')
+    }
+  }), [native, balanceStore, restoring, session.authenticated, toast, toolbox.refreshConfig, sessionEvents, accountEpoch, cancelPendingLaunchDialogs, followSessionChange, closeAccountDialogs, leaveWorkspace, setSession, setUnread, setPaymentReturn, logoutTracker])
   // 本机账号存储被重建：主进程一次启动只发一条，界面照后台检查那套挂在角落，
   // 用户关掉就不再出现。事件不带任何账号内容，这里也不去读它。
   useEffect(() => native.onAccountVaultRecovered?.(() => noteStartupCheck(vaultRecoveredNotice())), [native, noteStartupCheck])
