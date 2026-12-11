@@ -5,6 +5,7 @@
 // 他选的画布项目的素材库。只在主窗口这一侧，画布窗口够不着（I4）；做法和边界在 canvas-project-image-intake.ts。
 import { canvasProjectImageMessages } from '../../canvas-project-image-intake'
 import { canvasProjectMediaMessages } from '../../canvas-project-media-intake'
+import { parseOpenVideoProjectInCanvasInput, videoStudioMigrationMessages } from '../../video-studio-to-canvas-migration'
 import { parseAiLibraryListInput } from '../parsers/ai-library'
 import { parseCanvasProjectImageInput, parseCanvasProjectMediaInput } from '../parsers/canvas-project-image'
 import type { IpcHandlerContext } from './context'
@@ -38,5 +39,13 @@ export function registerAiLibraryHandlers(ctx: IpcHandlerContext): void {
     const userId = session.authenticated ? session.account?.userId : undefined
     if (!userId) throw new Error('请先登录星芒账号')
     return options.addMediaToCanvasProject(userId, parsed)
+  })
+  registerTrustedHandler('canvas:open-video-project', (_event, input: unknown) => {
+    if (!options.openVideoProjectInCanvas) throw new Error(videoStudioMigrationMessages.unavailable)
+    const parsed = parseOpenVideoProjectInCanvasInput(input)
+    const session = accountService.getSessionState()
+    const userId = session.authenticated ? session.account?.userId : undefined
+    if (!userId) throw new Error('请先登录星芒账号')
+    return options.openVideoProjectInCanvas(userId, parsed)
   })
 }

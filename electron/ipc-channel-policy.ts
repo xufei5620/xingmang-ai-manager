@@ -295,6 +295,8 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'canvas:add-project-image': { label: '图片添加到画布项目', log: 'normal', account: 'scoped' },
   // 「添加到画布」（Phase 3 死结 ②）：扩展支持图片/视频/音频，严格按当前账号归属和媒体类型核验，仅主窗口单向调用（I15）。
   'canvas:add-project-media': { label: '素材添加到画布项目', log: 'normal', account: 'scoped' },
+  // 「在创作工坊中打开」（Phase 4 决策 5A）：将老 video-studio 工程无损转存并在画布打开，绝不删改原工程。
+  'canvas:open-video-project': { label: '视频工程在创作工坊中打开', log: 'normal', account: 'scoped' },
   // 「新建画布」：给当前账号建一个空白画布项目；跑完账号换了，结果作废（项目留在原账号名下）。
   'canvas:create-project': { label: '画布项目新建', log: 'normal', account: 'scoped' },
   // 「创作 › 作品库」（融合第 3 步）：只回当前账号作品的编号、时间、名字和描述。翻页、搜索时一次次调，成功不记。

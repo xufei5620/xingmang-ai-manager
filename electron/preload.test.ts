@@ -236,12 +236,14 @@ describe('main-window sandbox preload', () => {
 
     const range = { assetId: 'a'.repeat(43), start: 0, end: 1024 }
     const chunk = { sessionId: '11111111-1111-4111-8111-111111111111', position: 0, bytes: new Uint8Array([1, 2]) }
+    const videoProject = { projectKey: 'proj-1', name: '短片', project: { version: 1, shots: [] } }
     await bridge!.readAiVideoClipRange(range)
     await bridge!.readVideoStudioMusicRange(range)
     await bridge!.beginVideoStudioExport()
     await bridge!.writeVideoStudioExportChunk(chunk)
     await bridge!.finishVideoStudioExport(chunk.sessionId)
     await bridge!.abortVideoStudioExport(chunk.sessionId)
+    await bridge!.openVideoProjectInCanvas(videoProject)
 
     expect(invoke.mock.calls).toEqual([
       ['video:read-clip-range', range],
@@ -250,6 +252,7 @@ describe('main-window sandbox preload', () => {
       ['video-studio:write-export-chunk', chunk],
       ['video-studio:finish-export', chunk.sessionId],
       ['video-studio:abort-export', chunk.sessionId],
+      ['canvas:open-video-project', videoProject],
     ])
   })
 })

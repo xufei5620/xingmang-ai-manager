@@ -59,6 +59,7 @@ import { listCanvasProjectAssetDirectories } from './canvas-project-store'
 import { createBlankCanvasProjectCreator } from './canvas-blank-project'
 import { createCanvasProjectImageIntake } from './canvas-project-image-intake'
 import { createCanvasProjectMediaIntake } from './canvas-project-media-intake'
+import { createVideoStudioToCanvasOpener } from './video-studio-to-canvas-migration'
 import { createStorageUsageService } from './storage-usage-service'
 import { launchArgumentsRelaunchedWithout } from './launch-argument-relaunch'
 import { createLoginQuietPeriod, hasLoginLaunchArgument, loginQuietPeriodMs, resolveLoginLaunch, shouldRevealInitialWindow, windowsAppUserModelId } from './login-launch'
@@ -2453,6 +2454,7 @@ if (!hasSingleInstanceLock) {
       projectAssets: canvasProjectAssets,
       defaultProjectsDirectory: defaultCanvasProjectsDirectory,
       trashProjectFolder: (directory) => shell.trashItem(directory),
+      onAssetsChanged: (event) => currentBusiness().notifyAiAssetsChanged(event),
       readAccountSummary: readCanvasAccountSummary,
       readPriceSnapshot: readCanvasPriceSnapshot,
     })
@@ -3038,6 +3040,11 @@ if (!hasSingleInstanceLock) {
         }),
         onChanged: (event) => currentBusiness().notifyAiAssetsChanged(event),
       }),
+      openVideoProjectInCanvas: createVideoStudioToCanvasOpener({
+        projects: canvasProjects,
+        defaultProjectsDirectory: defaultCanvasProjectsDirectory,
+        openCanvasProject: (projectId) => canvasController.openProject(projectId),
+      }),
       notifyAiAssetsChanged: (event) => currentBusiness().notifyAiAssetsChanged(event),
       // 「新建画布」：主窗口左栏一键建空白项目，项目表跟画布窗口用的是同一份；画布窗口自己没有这个入口（canvas-blank-project.ts）。
       createCanvasProject: createBlankCanvasProjectCreator({ projects: canvasProjects, defaultProjectsDirectory: defaultCanvasProjectsDirectory }),
@@ -3250,7 +3257,7 @@ if (!hasSingleInstanceLock) {
     // 打开时自动装也看这一份（launchInstallWork，O07）。
     const runningRestartWork = (): UnfinishedRestartWork[] => {
       const running: UnfinishedRestartWork[] = [...(mainRendererRelease?.rendererWork ?? [])]
-      if ([...businesses.values()].some((business) => business.canvasImageService.hasPendingWork() || business.canvasRuns.hasActiveRuns())) running.push('canvas')
+      if ([...businesses.values()].some((business) => business.canvasImageService.hasPendingWork() || business.canvasRuns.hasActiveRuns()) || canvasController.hasActiveLocalExports()) running.push('canvas')
       return running
     }
     const unfinishedRestartWork = (): UnfinishedRestartWorkPrompt | null => buildUnfinishedRestartWorkPrompt(runningRestartWork())

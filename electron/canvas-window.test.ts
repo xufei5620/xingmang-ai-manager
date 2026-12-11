@@ -408,6 +408,11 @@ describe('createCanvasWindowController', () => {
       canvasHostDeleteProjectChannel,
       canvasHostGetAccountSummaryChannel,
       canvasHostGetPriceSnapshotChannel,
+      canvasHostChannels.readMediaRange,
+      canvasHostChannels.beginLocalExport,
+      canvasHostChannels.writeLocalExportChunk,
+      canvasHostChannels.finishLocalExport,
+      canvasHostChannels.abortLocalExport,
       canvasHostRenameProjectChannel,
       canvasHostSaveAssetChannel,
       canvasHostSaveProjectChannel,
@@ -3504,5 +3509,90 @@ describe('canvas close confirmation', () => {
     await controller.open()
     expect(electronMocks.latestBrowserWindow!.loadURL).toHaveBeenCalledWith('xingmang-canvas://app/?theme=dark')
     expect(electronMocks.browserWindowOptions).toEqual([expect.objectContaining({ backgroundColor: canvasWindowBackgroundColor })])
+  })
+
+  it('serves controlled streaming media range reads and chunked local exports, tracks active exports for G17, notifies main window, and aborts on account switch or close', async () => {
+    const videoId = 'V'.repeat(43)
+    const audioId = 'M'.repeat(43)
+    const exportedId = 'E'.repeat(43)
+    const onAssetsChanged = vi.fn()
+    const writeChunk = vi.fn(async (position: number, bytes: Buffer) => ({ writtenBytes: bytes.byteLength, totalBytes: position + bytes.byteLength }))
+    const finish = vi.fn(async () => ({
+      assetId: exportedId,
+      localUrl: `xingmang-asset://video/${exportedId}`,
+      mimeType: 'video/mp4' as const,
+      fileName: `xingmang-${exportedId}.mp4`,
+      width: 1280,
+      height: 720,
+      durationSeconds: 4.5,
+    }))
+    const abort = vi.fn(async () => undefined)
+    const videoAssets = {
+      readOwnedRange: vi.fn(async () => ({ asset: { mimeType: 'video/mp4' as const }, totalBytes: 120, bytes: Buffer.from('mp4!') })),
+      beginComposedWrite: vi.fn(async () => ({
+        assetId: exportedId,
+        maximumBytes: 512 * 1024 * 1024,
+        maximumChunkBytes: 4 * 1024 * 1024,
+        writeChunk,
+        finish,
+        abort,
+      })),
+    }
+    const audioAssets = {
+      readOwnedRange: vi.fn(async () => ({ asset: { mimeType: 'audio/mpeg' as const }, totalBytes: 64, bytes: Buffer.from('id3') })),
+    }
+    const controller = createCanvasWindowController(controllerOptions({
+      videoAssets: videoAssets as never,
+      audioAssets: audioAssets as never,
+      onAssetsChanged,
+    }))
+    await controller.open()
+
+    const readMediaRange = electronMocks.handlers.get(canvasHostChannels.readMediaRange)!
+    const beginLocalExport = electronMocks.handlers.get(canvasHostChannels.beginLocalExport)!
+    const writeLocalExportChunk = electronMocks.handlers.get(canvasHostChannels.writeLocalExportChunk)!
+    const finishLocalExport = electronMocks.handlers.get(canvasHostChannels.finishLocalExport)!
+    const abortLocalExport = electronMocks.handlers.get(canvasHostChannels.abortLocalExport)!
+
+    // Reject untrusted sender & malformed inputs.
+    expect(() => readMediaRange(trustedEvent('https://evil.example/'), { mediaType: 'video', assetId: videoId })).toThrow('已拒绝来自非画布页面的操作请求')
+    await expect(readMediaRange(trustedEvent(), { mediaType: 'image', assetId: videoId })).rejects.toThrow('画布媒体分片读取类型错误')
+
+    // Range read works for both video and audio.
+    await expect(readMediaRange(trustedEvent(), { mediaType: 'video', assetId: videoId, start: 0, end: 4 })).resolves.toMatchObject({ totalBytes: 120, mimeType: 'video/mp4' })
+    await expect(readMediaRange(trustedEvent(), { mediaType: 'audio', assetId: audioId, start: 0, end: 3 })).resolves.toMatchObject({ totalBytes: 64, mimeType: 'audio/mpeg' })
+
+    // Full local export lifecycle updates G17 busy indicator and notifies the main window.
+    expect(controller.hasActiveLocalExports()).toBe(false)
+    const started = await beginLocalExport(trustedEvent()) as { sessionId: string }
+    expect(controller.hasActiveLocalExports()).toBe(true)
+    await expect(writeLocalExportChunk(trustedEvent(), { sessionId: started.sessionId, position: 0, bytes: new Uint8Array([1, 2, 3, 4]) })).resolves.toEqual({ writtenBytes: 4, totalBytes: 4 })
+    await expect(finishLocalExport(trustedEvent(), started.sessionId)).resolves.toMatchObject({
+      assetId: exportedId,
+      localUrl: `xingmang-asset://video/${exportedId}`,
+      mimeType: 'video/mp4',
+      taskId: `local-export:${started.sessionId}`,
+      width: 1280,
+      height: 720,
+      durationSeconds: 4.5,
+    })
+    expect(controller.hasActiveLocalExports()).toBe(false)
+    expect(onAssetsChanged).toHaveBeenCalledWith({ mediaType: 'video', reason: 'created', assetId: exportedId })
+
+    // Enforces max 2 concurrent local exports and aborts cleanly on account change.
+    const s1 = await beginLocalExport(trustedEvent()) as { sessionId: string }
+    const s2 = await beginLocalExport(trustedEvent()) as { sessionId: string }
+    await expect(beginLocalExport(trustedEvent())).rejects.toThrow('同时进行的画布导出任务过多')
+    expect(controller.hasActiveLocalExports()).toBe(true)
+
+    await expect(abortLocalExport(trustedEvent(), s1.sessionId)).resolves.toEqual({ aborted: true })
+    await expect(abortLocalExport(trustedEvent(), s1.sessionId)).resolves.toEqual({ aborted: false })
+    expect(controller.hasActiveLocalExports()).toBe(true)
+
+    controller.setAccountUser(99)
+    expect(controller.hasActiveLocalExports()).toBe(false)
+    expect(abort).toHaveBeenCalledTimes(2)
+    await expect(writeLocalExportChunk(trustedEvent(), { sessionId: s2.sessionId, position: 0, bytes: new Uint8Array([1]) })).rejects.toThrow('画布导出会话不存在或已结束')
+    controller.dispose()
   })
 })

@@ -5656,6 +5656,39 @@ describe('registerIpcHandlers', () => {
     }
   })
 
+  it('opens a v1 video-studio project losslessly in canvas only from the trusted app page with validated inputs', async () => {
+    const project = { version: 1, title: '咖啡馆', settings: { aspect: '16:9' }, shots: [] }
+    const opened = { projectId: '11111111-1111-4111-8111-111111111111', projectName: '咖啡馆', opened: true, shotCount: 0 }
+    const openVideoProjectInCanvas = vi.fn(async () => opened)
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 7 } } as never)
+    const { dispose } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, {}, { openVideoProjectInCanvas })
+    try {
+      const open = electronMocks.handlers.get('canvas:open-video-project')!
+      expect(() => open(trustedEvent('https://attacker.example/'), { projectKey: 'p1', name: '咖啡馆', project })).toThrow('已拒绝来自非应用页面的操作请求')
+      for (const bad of [undefined, { projectKey: '../bad', name: '咖啡馆', project }, { projectKey: 'p1', name: '  ', project }, { projectKey: 'p1', name: '咖啡馆', project, filePath: 'C:\\a' }]) {
+        expect(() => open(trustedEvent(), bad)).toThrow('打开视频工程的请求格式错误')
+      }
+      expect(openVideoProjectInCanvas).not.toHaveBeenCalled()
+
+      await expect(open(trustedEvent(), { projectKey: 'p1', name: ' 咖啡馆 ', project })).resolves.toEqual(opened)
+      expect(openVideoProjectInCanvas).toHaveBeenCalledWith(7, expect.objectContaining({ projectKey: 'p1', name: '咖啡馆' }))
+
+      vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false } as never)
+      expect(() => open(trustedEvent(), { projectKey: 'p1', name: '咖啡馆', project })).toThrow('请先登录星芒账号')
+      expect(openVideoProjectInCanvas).toHaveBeenCalledTimes(1)
+    } finally {
+      dispose()
+    }
+
+    const bare = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountServiceStub())
+    try {
+      expect(() => electronMocks.handlers.get('canvas:open-video-project')!(trustedEvent(), { projectKey: 'p1', name: '咖啡馆', project })).toThrow('暂时无法在创作工坊中打开该视频工程，请稍后重试。')
+    } finally {
+      bare.dispose()
+    }
+  })
+
   it('makes a blank canvas project for the signed-in account only, taking nothing from the page', async () => {
     const created = { projectId: '11111111-1111-4111-8111-111111111111', projectName: '未命名画布 11 月 27 日 14:30' }
     const createCanvasProject = vi.fn(async () => created)
@@ -11208,6 +11241,7 @@ describe('IPC channel log and account policies', () => {
       'canvas:list-projects',
       'canvas:open',
       'canvas:open-project',
+      'canvas:open-video-project',
       'cli:launch',
       // 「迁移到新电脑」带作品：量的、导入的都是当前账号作品库里的作品。
       'data-transfer:import-works',
