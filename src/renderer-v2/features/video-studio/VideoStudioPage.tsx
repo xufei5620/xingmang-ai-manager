@@ -134,7 +134,6 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
     setDrawTarget(null)
     setPreviewClip(null)
   }, [visible])
-  if (!visible) return null
   const { project } = studio
   const { settings, shots, exported } = project
   const hasShots = shots.length > 0
@@ -154,6 +153,8 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
   useEffect(() => {
     if (ideaBodyRef.current) ideaBodyRef.current.inert = collapsed
   }, [collapsed])
+  // 几条视频同时挂着时，不在前面的那几条不画出来；放在所有 hook 之后，切换时 hook 个数才不变。
+  if (!visible) return null
   const ideaSummaryText = [
     videoIdeaSummaryExcerpt(settings.idea),
     videoStudioAspectNames[settings.aspect],
