@@ -6,12 +6,14 @@ import {
   AnnouncementContent,
   PromoBar,
   PromoCard,
+  announcementBellUnread,
   announcementErrorOffersSite,
   announcementTextPreview,
   formatAnnouncementError,
   formatAnnouncementLoadError,
   isSafeNativeAnnouncementCssValue,
   isSafeNativeAnnouncementSelector,
+  remindablePromos,
   safeAnnouncementHref,
   safeAnnouncementImage,
 } from './Announcement'
@@ -46,7 +48,7 @@ describe('renderer-v2 announcement error mapping', () => {
     expect(formatAnnouncementLoadError(new AnnouncementCollectionError())).toEqual({
       responseTooLarge: false,
       collectionUnreadable: true,
-      message: '公告加载失败，请点击「重新读取」，或前往官网查看。',
+      message: '公告加载失败，请点击「刷新」，或前往官网查看。',
     })
   })
 
@@ -179,6 +181,8 @@ describe('renderer-v2 recharge promo card', () => {
     expect(html.match(/赠送最多/g)).toHaveLength(1)
     expect(html).toContain('选择档位即可前往支付。')
     for (const label of ['前往充值', '活动详情', '不再提醒此活动', '今天不再提醒']) expect(html).toContain(label)
+    expect(html).toContain('不再提醒此活动，仍可在公告列表中查看')
+    expect(html).not.toContain('顶部活动条保留至活动结束')
     expect(html).not.toContain('>知道了<')
     expect(html).not.toContain('announcement-promo-lines')
   })
@@ -223,5 +227,17 @@ describe('renderer-v2 activity bar', () => {
   it('leaves out top-up when the account cannot recharge in the app', () => {
     const html = renderToStaticMarkup(<PromoBar items={[{ id: 'b', name: '邀请有礼', deadline: null, onOpen: () => undefined }]} onHide={() => undefined} />)
     expect(html).not.toContain('announcement-promo-bar-topup')
+  })
+
+  it('drops dismissed or today-snoozed promos from the activity bar and clears the bell unread dot', () => {
+    const active = [
+      { id: 'promo-1', kind: 'recharge' as const, title: '充值满赠', text: '', publishedAt: 1, endsAt: 100, endsExplicitly: true },
+      { id: 'promo-2', kind: 'invite' as const, title: '邀请有礼', text: '', publishedAt: 1, endsAt: 100, endsExplicitly: false },
+    ]
+    expect(remindablePromos(active, ['promo-1'], {}, '20261210').map((item) => item.id)).toEqual(['promo-2'])
+    expect(remindablePromos(active, ['promo-1'], { 'promo-2': '20261210' }, '20261210')).toEqual([])
+    expect(remindablePromos(active, [], { 'promo-1': '20261209' }, '20261210').map((item) => item.id)).toEqual(['promo-1', 'promo-2'])
+    expect(announcementBellUnread(true)).toBe(true)
+    expect(announcementBellUnread(false)).toBe(false)
   })
 })

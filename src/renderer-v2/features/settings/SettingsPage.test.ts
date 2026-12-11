@@ -7,6 +7,8 @@ import {
   launchAtLoginFallbackNote,
   notificationSettingsUnavailableText,
   openNotificationSettingsLabel,
+  settingsAutoSavedFlashMs,
+  syncSettingsTheme,
   testNotificationHandedOffText,
 } from './SettingsPage'
 
@@ -120,5 +122,24 @@ describe('settings closeBehavior focus refresh guard', () => {
     await refresher.refresh()
     expect(reads).toBe(1)
     expect(applied).toEqual(['tray'])
+  })
+})
+
+describe('syncSettingsTheme', () => {
+  it('updates cached settings.theme when topbar switches theme in fallback mode and preserves reference when unchanged', () => {
+    const initial = { settings: { theme: 'light' as 'light' | 'dark', uiScale: '100' }, capabilities: {} }
+    expect(syncSettingsTheme(null, 'dark')).toBeNull()
+    expect(syncSettingsTheme(initial, undefined)).toBe(initial)
+    expect(syncSettingsTheme(initial, 'light')).toBe(initial)
+    const updated = syncSettingsTheme(initial, 'dark')
+    expect(updated).not.toBe(initial)
+    expect(updated?.settings.theme).toBe('dark')
+    expect(updated?.settings.uiScale).toBe('100')
+  })
+})
+
+describe('auto-saved contract', () => {
+  it('keeps the auto-saved pill visible for 1.8 seconds', () => {
+    expect(settingsAutoSavedFlashMs).toBe(1800)
   })
 })

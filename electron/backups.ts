@@ -7,6 +7,7 @@ import { readDirectoryEntriesSync } from './bounded-directory'
 import { isProviderId, isRetiredProviderId, type ProviderId } from './catalog'
 import { providerConfigRoot, type ProviderConfigRoots } from './codex-home'
 import { inspectProviderConfig } from './config-files'
+import { noteToolConfigWrite } from './config-read-cache'
 import { assertNoReparseComponents, ensureSafeDataDirectory, renameWithTransientRetrySync } from './safe-local-data'
 import { measureDirectoryBytes } from './storage-usage'
 
@@ -878,6 +879,7 @@ export class ConfigBackupStore {
     const committed: RestorePlan[] = []
     // 回退 rename 失败时 rollbackPath 是用户当前配置的唯一副本，finally 绝不能清理它。
     const preserveRollback = new Set<RestorePlan>()
+    noteToolConfigWrite()
 
     try {
       for (const target of validated.targets) {
@@ -1085,6 +1087,7 @@ export class ConfigBackupStore {
           }
         }
       }
+      noteToolConfigWrite()
     }
   }
 }

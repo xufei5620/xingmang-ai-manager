@@ -127,12 +127,14 @@ export function platformWindowOptions(
   windowIcon: string,
 ): Pick<
   BrowserWindowConstructorOptions,
-  'autoHideMenuBar' | 'titleBarStyle' | 'titleBarOverlay' | 'icon'
+  'autoHideMenuBar' | 'titleBarStyle' | 'titleBarOverlay' | 'trafficLightPosition' | 'icon'
 > {
   if (platform === 'darwin') {
     return {
       autoHideMenuBar: false,
       titleBarStyle: 'hiddenInset',
+      // 与 44px 顶栏/侧栏顶部视觉垂直居中对齐（原生三颗红绿灯高约 12px，y=14 居中舒展不压边）。
+      trafficLightPosition: { x: 16, y: 14 },
     }
   }
   return {

@@ -611,3 +611,101 @@ describe('pages-maintenance as a re-export of the split pages', () => {
     }
   })
 })
+
+describe('filterConnectionTools', () => {
+  it('only keeps installed CLI tools when system snapshot is available and falls back when absent', () => {
+    const sample = [
+      { id: 'claude' as const, name: 'Claude Code' },
+      { id: 'codex' as const, name: 'Codex CLI' },
+      { id: 'grok' as const, name: 'Grok CLI' },
+    ]
+    expect(healthPage.filterConnectionTools(sample, null).map((item) => item.id)).toEqual(['claude', 'codex', 'grok'])
+    expect(
+      healthPage.filterConnectionTools(sample, {
+        claude: { installed: true },
+        codex: { installed: true },
+        grok: { installed: false },
+      }).map((item) => item.id),
+    ).toEqual(['claude', 'codex'])
+  })
+})
+
+describe('HealthPage fail fallback support button', () => {
+  it('renders a non-fixable fail item with a fallback support button without throwing TDZ during SSR', () => {
+    const markup = renderToStaticMarkup(
+      createElement(HealthPage, {
+        api: {} as V2Bridge,
+        navigate: () => undefined,
+        initialReport: {
+          version: 1,
+          generatedAt: '2026-12-10T10:00:00.000Z',
+          durationMs: 1,
+          counts: { pass: 0, warn: 0, fail: 1, error: 0 },
+          items: [
+            {
+              code: 'XINGMANG_NETWORK',
+              title: '星芒服务连接',
+              state: 'fail',
+              summary: '无法连接星芒服务',
+              durationMs: 1,
+            },
+          ],
+        },
+      }),
+    )
+    expect(markup).toContain('health-row-XINGMANG_NETWORK')
+    expect(markup).toContain('health-support-XINGMANG_NETWORK')
+    expect(markup).toContain('联系客服')
+    expect(markup).not.toContain('health-fix-XINGMANG_NETWORK')
+  })
+
+  it('renders the green summary when diagnostics finish with zero items instead of stuck empty state', () => {
+    const markup = renderToStaticMarkup(
+      createElement(HealthPage, {
+        api: {} as V2Bridge,
+        navigate: () => undefined,
+        initialReport: {
+          version: 1,
+          generatedAt: '2026-12-10T10:00:00.000Z',
+          durationMs: 1,
+          counts: { pass: 0, warn: 0, fail: 0, error: 0 },
+          items: [],
+        },
+      }),
+    )
+    expect(markup).toContain('health-summary')
+    expect(markup).toContain('检查完成：全部正常')
+    expect(markup).toContain('未发现异常')
+    expect(markup).not.toContain('尚未进行完整检查')
+  })
+
+  it('hides the redundant detail toggle on optional uninstalled rows whose only detail is installed=false', () => {
+    expect(healthPage.meaningfulDiagnosticDetails({ installed: false }, 'optional')).toEqual([])
+    expect(healthPage.meaningfulDiagnosticDetails({ installed: false, path: 'C:\\tools' }, 'optional')).toHaveLength(2)
+    expect(healthPage.meaningfulDiagnosticDetails({ installed: false }, 'problem')).toHaveLength(1)
+    const markup = renderToStaticMarkup(
+      createElement(HealthPage, {
+        api: {} as V2Bridge,
+        navigate: () => undefined,
+        initialReport: {
+          version: 1,
+          generatedAt: '2026-12-10T10:00:00.000Z',
+          durationMs: 1,
+          counts: { pass: 0, warn: 1, fail: 0, error: 0 },
+          items: [
+            {
+              code: 'CLI_GROK',
+              title: 'Grok CLI',
+              state: 'warn',
+              summary: '未安装（可选）',
+              details: { installed: false },
+              durationMs: 1,
+            },
+          ],
+        },
+      }),
+    )
+    expect(markup).toContain('health-row-CLI_GROK')
+    expect(markup).not.toContain('health-details-toggle-CLI_GROK')
+  })
+})

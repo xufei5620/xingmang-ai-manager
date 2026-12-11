@@ -6,7 +6,7 @@ import { applyVideoStudioPlan, createVideoStudioProject, defaultVideoStudioSetti
 import type { VideoStudioPriceBridge } from './prices'
 import type { VideoStudioBridge } from './useVideoStudio'
 import type { VideoStudioSource } from './useVideoStudioLibrary'
-import { VideoStudioPage, type VideoStudioAccess, type VideoStudioLibraryPicker } from './VideoStudioPage'
+import { videoIdeaSamples, videoIdeaSummaryExcerpt, VideoStudioPage, type VideoStudioAccess, type VideoStudioLibraryPicker } from './VideoStudioPage'
 
 // 只渲染首屏：effect 不跑，所以这里不会读模型、不会发任何请求。
 function unused(): never { throw new Error('not expected during a static render') }
@@ -40,8 +40,8 @@ function sourceOf(project: VideoStudioProject | null, warning = ''): VideoStudio
   return { read: () => project ?? createVideoStudioProject(), write: () => { throw new Error('a static render must not save the project') }, warning }
 }
 
-function render(access: VideoStudioAccess, project: VideoStudioProject | null = null, warning = '', library?: VideoStudioLibraryPicker) {
-  return renderToStaticMarkup(<VideoStudioPage bridge={bridge} accountScope="solov:7" site="solov" access={access} onLogin={() => undefined} source={sourceOf(project, warning)} library={library} />)
+function render(access: VideoStudioAccess, project: VideoStudioProject | null = null, warning = '', library?: VideoStudioLibraryPicker, defaultCollapseIdea = false) {
+  return renderToStaticMarkup(<VideoStudioPage bridge={bridge} accountScope="solov:7" site="solov" access={access} onLogin={() => undefined} source={sourceOf(project, warning)} library={library} defaultCollapseIdea={defaultCollapseIdea} />)
 }
 
 // 「创作」页给的作品库：首屏渲染不会真去挑。
@@ -196,8 +196,8 @@ describe('VideoStudioPage', () => {
   it('offers to trim the start and end of a shot only once it has a clip, and counts the trimmed seconds off the total', () => {
     const project = plannedProject()
     const plain = render('ready', project)
-    expect(plain).toMatch(/<label[^>]*>开头剪掉<\/label><select[^>]*data-testid="video-shot-trim-start-0"/)
-    expect(plain).toMatch(/<label[^>]*>结尾剪掉<\/label><select[^>]*data-testid="video-shot-trim-end-0"/)
+    expect(plain).toMatch(/<label[^>]*>开头剪掉<\/label>(?:<div class="xm-field-control">)?<select[^>]*data-testid="video-shot-trim-start-0"/)
+    expect(plain).toMatch(/<label[^>]*>结尾剪掉<\/label>(?:<div class="xm-field-control">)?<select[^>]*data-testid="video-shot-trim-end-0"/)
     expect(plain).toMatch(/data-testid="video-shot-trim-start-0"[^>]*><option value="0" selected="">不剪<\/option><option value="0.5">0.5 秒<\/option><option value="1">1 秒<\/option>/)
     expect(plain).not.toContain('data-testid="video-shot-trim-start-1"')
     const trimmed = render('ready', { ...project, shots: [{ ...project.shots[0], trimStart: 1, trimEnd: 0.5 }, project.shots[1]] })
@@ -209,7 +209,7 @@ describe('VideoStudioPage', () => {
   it('lets each shot pick its own length and stops saying every shot is as long once they differ', () => {
     const project = plannedProject()
     const plain = render('ready', project)
-    expect(plain).toMatch(/<label[^>]*>时长<\/label><select[^>]*data-testid="video-shot-seconds-1"[^>]*>[^]*?<option value="6" selected="">6 秒<\/option>/)
+    expect(plain).toMatch(/<label[^>]*>时长<\/label>(?:<div class="xm-field-control">)?<select[^>]*data-testid="video-shot-seconds-1"[^>]*>[^]*?<option value="6" selected="">6 秒<\/option>/)
     expect(plain).toContain('2 个镜头 · 每段 6 秒 · 共约 12 秒')
     const mixed = render('ready', { ...project, shots: [project.shots[0], { ...project.shots[1], seconds: 10 }] })
     expect(mixed).toMatch(/data-testid="video-shot-seconds-1"[^>]*>[^]*?<option value="10" selected="">10 秒<\/option>/)
@@ -220,8 +220,8 @@ describe('VideoStudioPage', () => {
   it('offers the caption size and place only while captions are on', () => {
     const project = plannedProject()
     const plain = render('ready', project)
-    expect(plain).toMatch(/<label[^>]*>字幕大小<\/label><select[^>]*data-testid="video-caption-size"[^>]*><option value="small">小<\/option><option value="medium" selected="">中<\/option><option value="large">大<\/option>/)
-    expect(plain).toMatch(/<label[^>]*>字幕位置<\/label><select[^>]*data-testid="video-caption-position"[^>]*><option value="bottom" selected="">底部<\/option><option value="middle">中间<\/option><option value="top">顶部<\/option>/)
+    expect(plain).toMatch(/<label[^>]*>字幕大小<\/label>(?:<div class="xm-field-control">)?<select[^>]*data-testid="video-caption-size"[^>]*><option value="small">小<\/option><option value="medium" selected="">中<\/option><option value="large">大<\/option>/)
+    expect(plain).toMatch(/<label[^>]*>字幕位置<\/label>(?:<div class="xm-field-control">)?<select[^>]*data-testid="video-caption-position"[^>]*><option value="bottom" selected="">底部<\/option><option value="middle">中间<\/option><option value="top">顶部<\/option>/)
     const off = render('ready', { ...project, settings: { ...project.settings, captions: false } })
     expect(off).not.toContain('data-testid="video-caption-size"')
     expect(off).not.toContain('data-testid="video-caption-position"')
@@ -229,7 +229,7 @@ describe('VideoStudioPage', () => {
 
   it('offers a straight cut or a fade between shots and a fade at the end, both off by default', () => {
     const plain = render('ready', plannedProject())
-    expect(plain).toMatch(/<label[^>]*>镜头之间<\/label><select[^>]*data-testid="video-transition"[^>]*><option value="cut" selected="">直接切<\/option><option value="fade">淡入淡出<\/option>/)
+    expect(plain).toMatch(/<label[^>]*>镜头之间<\/label>(?:<div class="xm-field-control">)?<select[^>]*data-testid="video-transition"[^>]*><option value="cut" selected="">直接切<\/option><option value="fade">淡入淡出<\/option>/)
     expect(plain).toMatch(/data-testid="video-fade-out"[^]*?aria-checked="false"[^]*?>结尾淡出<\/label><small[^>]*>最后一秒画面和声音慢慢淡掉<\/small>/)
     const project = plannedProject()
     const faded = render('ready', { ...project, settings: { ...project.settings, transition: 'fade', fadeOut: true } })
@@ -245,7 +245,7 @@ describe('VideoStudioPage', () => {
     expect(markup).toMatch(/data-testid="video-music-name"[^>]*>[^]*?晴天 &lt;live&gt;/)
     expect(markup).toMatch(/data-testid="video-music-change"[^>]*>[^]*?更换配乐/)
     expect(markup).toMatch(/data-testid="video-music-remove"[^>]*>[^]*?不使用配乐/)
-    expect(markup).toMatch(/<label[^>]*>片段原声<\/label><select[^>]*data-testid="video-clip-sound"/)
+    expect(markup).toMatch(/<label[^>]*>片段原声<\/label>(?:<div class="xm-field-control">)?<select[^>]*data-testid="video-clip-sound"/)
     expect(markup).toMatch(/<option value="normal">照常<\/option><option value="quiet" selected="">调小<\/option><option value="off">关掉<\/option>/)
   })
 
@@ -290,5 +290,35 @@ describe('VideoStudioPage', () => {
     const elsewhere = ['开始生成', '停止生成', '前往充值', '创作', '新建', '分镜视频', '删除此视频']
     for (const label of quoted.filter((entry) => !elsewhere.includes(entry))) expect(markup, label).toContain(label.replace(' … ', ' 2 '))
     expect(render('unsupported')).toContain(topic?.steps[0].extra?.[0].detail ?? '-')
+  })
+
+  it('fills an empty video workbench with the production steps and three sample ideas, and hides them once shots exist', () => {
+    const emptyMarkup = render('ready')
+    expect(emptyMarkup).toContain('data-testid="video-empty-guide"')
+    expect(emptyMarkup).toContain('制作流程')
+    expect(emptyMarkup).toContain('编写分镜')
+    expect(emptyMarkup).toContain('逐段生成视频')
+    expect(emptyMarkup).toContain('本机合成成片')
+    for (const [index, sample] of videoIdeaSamples.entries()) {
+      expect(emptyMarkup).toContain(`data-testid="video-idea-sample-${index}"`)
+      expect(emptyMarkup).toContain(sample.title)
+    }
+    const plannedMarkup = render('ready', plannedProject())
+    expect(plannedMarkup).not.toContain('data-testid="video-empty-guide"')
+  })
+
+  it('collapses the idea form into a single compact summary bar when shots exist and defaultCollapseIdea is enabled', () => {
+    expect(videoIdeaSummaryExcerpt('   ')).toBe('未填写想法')
+    expect(videoIdeaSummaryExcerpt('一只橘猫在下雨的夜晚寻找回家的路最后被主人轻轻抱起')).toBe('一只橘猫在下雨的夜晚寻找回家的路最后被主…')
+    const project = plannedProject()
+    const withModel: VideoStudioProject = { ...project, settings: { ...project.settings, videoModel: 'grok-imagine-video-1.5' } }
+    const collapsed = render('ready', withModel, '', undefined, true)
+    expect(collapsed).toContain('data-testid="video-idea-summary"')
+    expect(collapsed).toContain('回家的猫 · 竖屏 9:16 · 2 个镜头 · grok-imagine-video-1.5')
+    expect(collapsed).toMatch(/aria-expanded="false"[^>]*data-testid="video-idea-toggle"[^>]*>[^]*?展开编辑想法/)
+    expect(collapsed).toContain('video-studio-idea-collapse is-collapsed')
+    // 折叠态下表单仍在 DOM 内保持节点可用，不破坏已有选择器与教程核验。
+    expect(collapsed).toContain('data-testid="video-text-model"')
+    expect(collapsed).toContain('data-testid="video-video-model"')
   })
 })

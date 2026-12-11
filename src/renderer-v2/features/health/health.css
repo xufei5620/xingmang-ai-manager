@@ -1,0 +1,306 @@
+/* 检查页体检总评卡、扫光运行态与步进提示：全部使用 tokens.css 语义变量，无硬编码色值。 */
+
+/* 银金扫光文字（ShinyText）：运行态专属，减动效自动静帧、高对比度与系统强制色回退实色。 */
+.v2-health-shiny-text {
+  background-image: linear-gradient(
+    110deg,
+    var(--text-2) 0%,
+    var(--text-2) 32%,
+    var(--gold) 46%,
+    var(--text) 52%,
+    var(--gold-tx) 58%,
+    var(--text-2) 72%,
+    var(--text-2) 100%
+  );
+  background-size: 240% 100%;
+  background-position: 100% 0;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  font-weight: 600;
+  animation: v2-health-shiny-sweep 2.4s linear infinite;
+}
+
+@keyframes v2-health-shiny-sweep {
+  0% { background-position: 100% 0; }
+  100% { background-position: -140% 0; }
+}
+
+/* 检查总评摘要条：健康态沉稳绿徽章、异常态醒目红汇总 + 「查看异常项」锚点。 */
+.v2-health .v2-health-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px 16px;
+  padding: 18px 20px;
+  border-radius: var(--radius-card);
+  corner-shape: squircle;
+  transition: border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
+}
+
+.v2-health .v2-health-summary.is-healthy {
+  border: 1px solid color-mix(in srgb, var(--ok) 36%, transparent);
+  background:
+    radial-gradient(520px 180px at 0% 0%, var(--ok-soft), transparent 72%),
+    var(--panel-solid);
+  box-shadow: var(--surface-card-hover-shadow);
+}
+
+.v2-health .v2-health-summary.is-healthy .v2-health-summary-tile {
+  background: var(--ok-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 36%, transparent);
+  color: var(--ok-tx);
+}
+
+.v2-health .v2-health-summary.is-problem {
+  border: 1px solid color-mix(in srgb, var(--bad) 42%, transparent);
+  background:
+    radial-gradient(520px 180px at 0% 0%, var(--bad-soft), transparent 72%),
+    var(--panel-solid);
+  box-shadow: var(--surface-card-hover-shadow);
+}
+
+.v2-health .v2-health-summary.is-problem .v2-health-summary-tile {
+  background: var(--bad-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bad) 40%, transparent);
+  color: var(--bad-tx);
+}
+
+.v2-health-summary-copy {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.v2-health-summary-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.v2-health-summary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.v2-health-verdict-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 99px;
+  font-size: var(--font-micro);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.v2-health-verdict-badge.is-ok {
+  background: var(--ok-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 35%, transparent);
+  color: var(--ok-tx);
+}
+
+.v2-health-verdict-badge.is-bad {
+  background: var(--bad-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bad) 40%, transparent);
+  color: var(--bad-tx);
+}
+
+.v2-health-verdict-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 99px;
+  background: var(--panel-2);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--text-2);
+  font-size: var(--font-micro);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.v2-health-rescan-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 99px;
+  background: var(--soft);
+  box-shadow: inset 0 0 0 1px var(--soft-line);
+  font-size: var(--font-micro);
+  white-space: nowrap;
+}
+
+.v2-health-rescan-pill > svg {
+  flex: none;
+  color: var(--gold);
+}
+
+/* 首次扫描运行态卡片：清晰 3 步步进提示 + 柔和扫光标题。 */
+.v2-health-scanning {
+  display: grid;
+  gap: 14px;
+  padding: 20px 22px;
+  background:
+    radial-gradient(480px 180px at 0% 0%, var(--accent-soft), transparent 70%),
+    var(--panel-solid);
+}
+
+.v2-health-scanning-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.v2-health-scanning-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  corner-shape: squircle;
+  background: var(--soft);
+  box-shadow: inset 0 0 0 1px var(--soft-line);
+  color: var(--gold);
+}
+
+.v2-health-scanning-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.v2-health-scanning-copy > strong {
+  font-size: 15px;
+  line-height: 1.35;
+}
+
+.v2-health-scanning-copy > small {
+  color: var(--text-3);
+  font-size: var(--font-small-compact);
+}
+
+.v2-health-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.v2-health-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  corner-shape: squircle;
+  background: var(--panel-2);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--text-2);
+  font-size: var(--font-small-compact);
+}
+
+.v2-health-step-index {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--soft);
+  color: var(--gold-tx);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.v2-health-step > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v2-health-checking-hint {
+  margin: 6px 0 0;
+  font-size: var(--font-small-compact);
+}
+
+@media (max-width: 760px) {
+  .v2-health-steps {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+[data-window-idle='true'] .v2-health-shiny-text {
+  animation-play-state: paused;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-health-shiny-text {
+  animation: none;
+  background: none;
+  -webkit-background-clip: border-box;
+  background-clip: border-box;
+  color: var(--gold-tx);
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-health .v2-health-summary {
+  transition: none;
+}
+
+:root:is(.hc, [data-contrast='high']) .v2-health-shiny-text {
+  animation: none;
+  background: none;
+  -webkit-background-clip: border-box;
+  background-clip: border-box;
+  color: var(--text);
+}
+
+:root:is(.hc, [data-contrast='high']) .v2-health .v2-health-summary.is-healthy {
+  border-color: var(--ok);
+  background: var(--panel-solid);
+}
+
+:root:is(.hc, [data-contrast='high']) .v2-health .v2-health-summary.is-problem {
+  border-color: var(--bad);
+  background: var(--panel-solid);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .v2-health-shiny-text {
+    animation: none;
+    background: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+    color: var(--gold-tx);
+  }
+}
+
+@media (forced-colors: active) {
+  .v2-health-shiny-text {
+    animation: none;
+    background: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+    color: CanvasText;
+  }
+  .v2-health-verdict-badge,
+  .v2-health-verdict-chip,
+  .v2-health-rescan-pill,
+  .v2-health-step {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+}

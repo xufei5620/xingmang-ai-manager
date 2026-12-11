@@ -60,6 +60,10 @@ export type BusinessPageProps = Omit<BusinessActions, 'navigate'> & {
   onLogout?: Parameters<typeof AccountPage>[0]['onLogout']
   /** 个人中心退出登录确认框里补的那句（有工具正在装、卸时）；缺省 = 只说原来那句。 */
   logoutNote?: Parameters<typeof AccountPage>[0]['logoutNote']
+  /** 从个人中心左上角返回来源页；缺省 = 回到首页。 */
+  onAccountBack?: () => void
+  /** 个人中心左上角返回按钮文案（例如「返回创作」）；缺省 = 「回首页」。 */
+  accountBackLabel?: string
 }
 
 export function BusinessPage({
@@ -85,6 +89,8 @@ export function BusinessPage({
   onAccountTabChange,
   onLogout,
   logoutNote,
+  onAccountBack,
+  accountBackLabel,
   ...actions
 }: BusinessPageProps) {
   if (page === 'account')
@@ -99,7 +105,8 @@ export function BusinessPage({
         keyTools={accountKeyTools}
         onLogin={actions.openLogin}
         onAccountChanged={actions.onAccountChanged ?? actions.refresh}
-        onBack={actions.navigate ? () => actions.navigate?.('home') : undefined}
+        onBack={onAccountBack ?? (actions.navigate ? () => actions.navigate?.('home') : undefined)}
+        backLabel={accountBackLabel}
         onSwitchAccount={actions.switchAccount}
         onOpenHealth={actions.navigate ? () => actions.navigate?.('health') : undefined}
         onRequestApp={actions.navigate ? () => actions.navigate?.('feedback', 'form') : undefined}

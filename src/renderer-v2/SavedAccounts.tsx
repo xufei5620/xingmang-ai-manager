@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Plus, Trash2, X } from 'lucide-react'
 import type { SavedAccount } from '../../electron/ipc-contract'
-import { Button, Dialog, Input, ListRow, Notice, Pill } from './ui'
+import { Button, Dialog, ListRow, Notice, Pill } from './ui'
 import {
   ListState,
   ResultNotice,
@@ -29,6 +29,7 @@ import type { LoginTarget } from './features/auth/api'
 import { offersCodexDesktopRestart } from '../../electron/running-tools'
 import { currentWindowOs, type WindowOs } from './features/app/window-os'
 import { chatImageSwitchWarning, chatImageWorkActive } from './chat-image-work'
+import './saved-accounts.css'
 
 export function SavedAccounts({
   api,
@@ -90,6 +91,7 @@ export function SavedAccounts({
   // 对话页还在出图时点了「切换」、「添加另一个账号」或「重新登录该账号」：先问一句，点「仍然切换」才接着做（D44）。
   const [imageBusyNext, setImageBusyNext] = useState<ImageBusyNext | null>(null)
   const waitForImage = useRef<HTMLButtonElement>(null)
+  const syncFieldPrefix = useId()
   function isCurrent(account: { userId: number; origin: string }) {
     return Boolean(
       resource.data?.session.authenticated &&
@@ -141,7 +143,10 @@ export function SavedAccounts({
   const alone = variant === 'card' && Boolean(resource.data) && !resource.data?.accounts.some((account) => !isCurrent(account))
   const switchedTo = result ? resource.data?.accounts.find((account) => account.id === result.accountId)?.username : undefined
   return (
-    <div data-testid="saved-accounts-list">
+    <div
+      className={variant === 'dialog' ? 'v2-saved-accounts is-dialog' : 'v2-saved-accounts'}
+      data-testid="saved-accounts-list"
+    >
       {variant === 'dialog' && <p className="v2-saved-accounts-lead">切换后，下方勾选的工具将同步更换为新账号的密钥。</p>}
       <ResultNotice {...operation} />
       {result && (
@@ -272,29 +277,37 @@ export function SavedAccounts({
             {desktopClientsHint && <p data-testid="account-sync-desktop-clients">{desktopClientsHint}</p>}
             <ResultNotice error={sync.error} detail={sync.detail} />
             {sync.loading && <p role="status">正在检查工具配置…</p>}
-            {candidates.map((candidate) => (
-              <Input
-                key={candidate.provider}
-                type="checkbox"
-                label={candidate.name}
-                hint={`${candidate.reason}${candidate.eligible ? '' : '，保持原配置'}`}
-                checked={
-                  candidate.eligible && selected.includes(candidate.provider)
-                }
-                disabled={
-                  !candidate.eligible || sync.loading || Boolean(operation.busy)
-                }
-                testId={`account-sync-${candidate.provider}`}
-                onChange={(event) =>
-                  setChoices((values) => ({
-                    ...values,
-                    [candidate.provider]: event.target.checked,
-                  }))
-                }
-              />
-            ))}
+            {candidates.map((candidate) => {
+              const fieldId = `${syncFieldPrefix}-${candidate.provider}`
+              const hintId = `${fieldId}-help`
+              return (
+                <div key={candidate.provider} className="xm-field">
+                  <label htmlFor={fieldId}>{candidate.name}</label>
+                  <input
+                    id={fieldId}
+                    type="checkbox"
+                    className="xm-checkbox"
+                    checked={
+                      candidate.eligible && selected.includes(candidate.provider)
+                    }
+                    disabled={
+                      !candidate.eligible || sync.loading || Boolean(operation.busy)
+                    }
+                    aria-describedby={hintId}
+                    data-testid={`account-sync-${candidate.provider}`}
+                    onChange={(event) =>
+                      setChoices((values) => ({
+                        ...values,
+                        [candidate.provider]: event.target.checked,
+                      }))
+                    }
+                  />
+                  <small id={hintId}>{`${candidate.reason}${candidate.eligible ? '' : '，保持原配置'}`}</small>
+                </div>
+              )
+            })}
           </details>
-          <div className="v2-business-card-inset">
+          <div className={variant === 'dialog' ? 'v2-saved-accounts-foot' : 'v2-business-card-inset'}>
             <Button icon={Plus} onClick={() => unlessChatImageBusy({ login: undefined })} testId="account-add">
               添加另一个账号
             </Button>
