@@ -7,11 +7,30 @@ import type { VideoStudioPlanInput } from '../../ipc-contract'
 import { videoStudioPlanLimits, type VideoStudioPlanAspect } from '../../video-studio-plan'
 import { requiredString } from './common'
 
-// 和作品库一样的上限（ai-video-asset-store.ts）：成片要存进同一处。
+// 和作品库一样的上限（ai-video-asset-store.ts / ai-audio-asset-store.ts）：成片与配乐要存进同一处。
 export const maximumVideoStudioExportBytes = 512 * 1024 * 1024
+export const maximumVideoStudioAudioBytes = 128 * 1024 * 1024
+export const maximumVideoStudioStreamChunkBytes = 4 * 1024 * 1024
 
 const assetIdPattern = /^[A-Za-z0-9_-]{43}$/
+const exportSessionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const planFields = new Set(['requestId', 'group', 'model', 'idea', 'shotCount', 'secondsPerShot', 'aspect', 'captions'])
+const rangeReadFields = new Set(['assetId', 'start', 'end'])
+const writeExportChunkFields = new Set(['sessionId', 'position', 'bytes'])
+
+export interface AiAssetRangeReadInput {
+  assetId: string
+  /** 左闭右开区间起点；省略时仅探测总字节数与 MIME。 */
+  start?: number
+  /** 左闭右开区间终点；与 start 成对出现，单片不超过 4 MB。 */
+  end?: number
+}
+
+export interface VideoStudioWriteExportChunkInput {
+  sessionId: string
+  position: number
+  bytes: Buffer
+}
 
 function isPlanAspect(value: unknown): value is VideoStudioPlanAspect {
   return value === '16:9' || value === '9:16' || value === '1:1'
@@ -91,4 +110,61 @@ export function parseVideoStudioExportBytes(value: unknown): Buffer {
   if (bytes.byteLength === 0) throw new Error('成片内容为空，请重新导出')
   if (bytes.byteLength > maximumVideoStudioExportBytes) throw new Error('成片超过 512 MB，无法存入作品库；请调低清晰度或减少片段后重试')
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+}
+
+function parseAssetRangeReadInput(
+  value: unknown,
+  parseAssetId: (assetId: unknown) => string,
+  maximumAssetBytes: number,
+  label: string,
+): AiAssetRangeReadInput {
+  if (!isRecord(value)) throw new Error(`${label}分片读取请求格式错误`)
+  if (Object.keys(value).some((key) => !rangeReadFields.has(key))) throw new Error(`${label}分片读取请求包含未知字段`)
+  const assetId = parseAssetId(value.assetId)
+  const hasStart = value.start !== undefined
+  const hasEnd = value.end !== undefined
+  if (!hasStart && !hasEnd) return { assetId }
+  if (!hasStart || !hasEnd) throw new Error(`${label}分片读取范围必须同时指定起止偏移`)
+  const start = wholeNumberBetween(value.start, 0, maximumAssetBytes - 1, `${label}分片读取起始偏移无效`)
+  const end = wholeNumberBetween(value.end, start + 1, maximumAssetBytes, `${label}分片读取结束偏移无效`)
+  if (end - start > maximumVideoStudioStreamChunkBytes) {
+    throw new Error(`${label}单次分片读取不能超过 4 MB`)
+  }
+  return { assetId, start, end }
+}
+
+/** 视频片段按需分片读取入参（[start, end) 左闭右开，单片 ≤ 4 MB；省略起止偏移时仅探测大小）。 */
+export function parseAiVideoRangeReadInput(value: unknown): AiAssetRangeReadInput {
+  return parseAssetRangeReadInput(value, parseAiVideoAssetId, maximumVideoStudioExportBytes, '视频')
+}
+
+/** 背景音乐按需分片读取入参（[start, end) 左闭右开，单片 ≤ 4 MB；省略起止偏移时仅探测大小）。 */
+export function parseAiAudioRangeReadInput(value: unknown): AiAssetRangeReadInput {
+  return parseAssetRangeReadInput(value, parseAiAudioAssetId, maximumVideoStudioAudioBytes, '音频')
+}
+
+/** 流式导出会话编号：严格 UUID 格式，拒绝任意路径字符。 */
+export function parseVideoStudioExportSessionId(value: unknown): string {
+  if (typeof value !== 'string' || !exportSessionIdPattern.test(value)) throw new Error('视频导出会话编号格式错误')
+  return value
+}
+
+/** 流式导出分片写入入参：校验会话 UUID、非负安全整数偏移、单片 1 B–4 MB 且不越 512 MB 总上限，零拷贝返回 Buffer。 */
+export function parseVideoStudioWriteExportChunkInput(value: unknown): VideoStudioWriteExportChunkInput {
+  if (!isRecord(value)) throw new Error('流式导出写入请求格式错误')
+  if (Object.keys(value).some((key) => !writeExportChunkFields.has(key))) throw new Error('流式导出写入请求包含未知字段')
+  const sessionId = parseVideoStudioExportSessionId(value.sessionId)
+  const position = wholeNumberBetween(value.position, 0, maximumVideoStudioExportBytes - 1, '视频写入偏移无效')
+  const raw = value.bytes instanceof ArrayBuffer ? new Uint8Array(value.bytes) : value.bytes
+  if (!(raw instanceof Uint8Array)) throw new Error('视频写入分片格式错误')
+  if (raw.byteLength === 0) throw new Error('视频写入分片为空')
+  if (raw.byteLength > maximumVideoStudioStreamChunkBytes) throw new Error('视频写入分片不能超过 4 MB')
+  if (!Number.isSafeInteger(position + raw.byteLength) || position + raw.byteLength > maximumVideoStudioExportBytes) {
+    throw new Error('成片超过 512 MB，无法存入作品库；请调低清晰度或减少片段后重试')
+  }
+  return {
+    sessionId,
+    position,
+    bytes: Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength),
+  }
 }

@@ -1490,8 +1490,8 @@ test('lays a picked song under the joined film, with the clip sound turned down 
   await page.close()
 })
 
-// 融合第 1 步（总单 #79）：每条视频各存各的，一条一个文件。开着的那一条手上有事时不换别的；换回去时，
-// 没等到结果的那段照重开页面那样拿请求号去接回，不再付一次钱。
+// 融合第 1 步 + Phase 3 并发会话：每条视频各存各的，一条一个文件；A 忙时可自由新建或切换到 B，
+// 仅锁定正在处理中的具体条目不可删除；重开页面换回时，没等到结果的那段拿原请求号接回，不再付一次钱。
 test('keeps several films side by side, switches between them and picks a waiting clip back up without paying again', async () => {
   const { page, errors } = await openStudio()
   const films = () => page.evaluate(() => window.videoStudioPage.films())
@@ -1502,8 +1502,9 @@ test('keeps several films side by side, switches between them and picks a waitin
   await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
   await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 2)
   const [first, second] = await page.evaluate(() => window.videoStudioPage.pendingClips())
-  // 生成着的时候不能换：出好的片段要挂回这一条。
-  assert.equal(await page.evaluate(() => window.videoStudioPage.newFilm()), 'busy', 'no new film while clips are on their way')
+  const [coffeeBeforeFinish] = await films()
+  // 生成着的时候仅锁定当前这一条不可删除，切走/新建不再被全局封锁。
+  assert.equal(await page.evaluate((id) => window.videoStudioPage.removeFilm(id), coffeeBeforeFinish.id), false)
   assert.equal(await page.getByTestId('video-shot-prompt-0').inputValue(), '拉花')
   await page.evaluate((requestId) => window.videoStudioPage.finishClip(requestId, '#884400'), first.requestId)
   await page.evaluate((requestId) => window.videoStudioPage.failClip(requestId, '暂时无法查询视频进度，服务端可能仍在生成，请勿重复提交；下次启动时将继续查询（任务 task_1）。'), second.requestId)
@@ -1541,12 +1542,16 @@ test('keeps several films side by side, switches between them and picks a waitin
   await page.getByTestId('video-shot-1').getByText('生成中').waitFor()
   // 光是打开看一眼不算动过它：日落还排在前面。
   assert.deepEqual((await films()).map((film) => [film.name, film.open]), [['日落', false], ['咖啡', true]])
-  // 接着的时候也不能换、不能删它。
-  assert.equal(await page.evaluate((id) => window.videoStudioPage.openFilm(id), sunsetId), 'busy')
-  assert.equal(await page.evaluate(() => window.videoStudioPage.newFilm()), 'busy')
+  // 接着的时候：咖啡本身不能删，但可以自由切到日落编辑，咖啡在后台继续接回不中断。
   assert.equal(await page.evaluate((id) => window.videoStudioPage.removeFilm(id), coffee.id), false)
-  assert.equal(await page.getByTestId('video-shot-prompt-0').inputValue(), '拉花')
+  assert.equal(await page.evaluate((id) => window.videoStudioPage.openFilm(id), sunsetId), 'opened')
+  await page.waitForFunction(() => document.querySelector('[data-testid="video-shot-prompt-0"]')?.value === '海浪')
+  assert.deepEqual(await page.evaluate(() => window.videoStudioPage.busyIds()), [coffee.id])
   await page.evaluate((requestId) => window.videoStudioPage.finishResume(requestId, '#004488'), second.requestId)
+  await page.waitForFunction(() => window.videoStudioPage.busyIds().length === 0)
+  // 切回咖啡：后台接回的结果毫发无损，且一单都没新提交。
+  assert.equal(await page.evaluate((id) => window.videoStudioPage.openFilm(id), coffee.id), 'opened')
+  await page.waitForFunction(() => document.querySelector('[data-testid="video-shot-prompt-0"]')?.value === '拉花')
   await page.getByTestId('video-shot-1').getByText('已生成').waitFor()
   // 重开页面以后一单都没新提交：那段是接回来的。
   assert.deepEqual(await studioCalls(page, 'generate'), [])
@@ -1560,6 +1565,64 @@ test('keeps several films side by side, switches between them and picks a waitin
   await page.getByTestId('video-shot-1').getByText('已生成').waitFor()
   assert.deepEqual((await films()).map((film) => [film.name, film.progress, film.open]), [['晨间 咖啡', '2 个镜头 · 已生成 2 段', true]])
   assert.deepEqual(await studioCalls(page, 'resume'), [])
+  assert.equal(await page.getByTestId('video-error').count(), 0)
+  assert.deepEqual(errors, [])
+  await page.close()
+})
+
+// Phase 3 死结 ① 并发验收：A 项目出片中可自由切换到 B 项目编辑并新建 C 项目，A 在隐藏保活容器中照常收进度和结果，切回 A 毫发无损。
+test('lets you open another film or start a new one while film A generates in the background without losing A\'s progress or result', async () => {
+  const { page, errors } = await openStudio()
+  const films = () => page.evaluate(() => window.videoStudioPage.films())
+
+  // 先准备两个已有项目：B（海边）与 A（雪山），并在 A 上启动出片。
+  await writeStoryboard(page, '海边漫步', { title: '海边', shots: [{ prompt: '沙滩脚印' }] })
+  const [filmB] = await films()
+  const filmAId = await page.evaluate(() => window.videoStudioPage.newFilm())
+  assert.notEqual(filmAId, filmB.id)
+  await writeStoryboard(page, '雪山清晨', { title: '雪山', shots: [{ prompt: '日照金山' }, { prompt: '云海翻涌' }] })
+  await page.getByTestId('video-generate-all').click()
+  await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
+  await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 2)
+  const [shotA1, shotA2] = await page.evaluate(() => window.videoStudioPage.pendingClips())
+  assert.deepEqual(await page.evaluate(() => window.videoStudioPage.busyIds()), [filmAId])
+
+  // A 出片中：自由切到 B 编辑，A 在后台保持挂载与忙碌态；A 不可删除，但 B 可自由编辑。
+  assert.equal(await page.evaluate((id) => window.videoStudioPage.openFilm(id), filmB.id), 'opened')
+  await page.waitForFunction(() => document.querySelector('[data-testid="video-shot-prompt-0"]')?.value === '沙滩脚印')
+  await page.getByTestId('video-shot-prompt-0').fill('黄昏沙滩脚印')
+  assert.equal(await page.evaluate((id) => window.videoStudioPage.removeFilm(id), filmAId), false)
+
+  // 继续新建 C 项目并编写分镜，A 仍在后台安全保活并接收进度与最终片段。
+  const filmCId = await page.evaluate(() => window.videoStudioPage.newFilm())
+  assert.notEqual(filmCId, filmAId)
+  assert.notEqual(filmCId, filmB.id)
+  await page.waitForFunction(() => document.querySelector('[data-testid="video-idea-input"]')?.value === '')
+  await writeStoryboard(page, '城市夜景', { title: '夜景', shots: [{ prompt: '霓虹雨街' }] })
+  assert.equal(await page.getByTestId('video-shot-prompt-0').inputValue(), '霓虹雨街')
+  assert.ok((await page.evaluate(() => window.videoStudioPage.mountedIds())).includes(filmAId))
+
+  // 在停留在 C 项目期间，推送 A 的进度并完成两段片段。
+  await page.evaluate((requestId) => window.videoStudioPage.progress({ requestId, stage: 'generating', value: 65 }), shotA1.requestId)
+  await page.evaluate((requestId) => window.videoStudioPage.finishClip(requestId, '#224488'), shotA1.requestId)
+  await page.evaluate((requestId) => window.videoStudioPage.finishClip(requestId, '#336699'), shotA2.requestId)
+  await page.waitForFunction(() => window.videoStudioPage.busyIds().length === 0)
+
+  // 切回 A 项目：两段片段均已落盘完成且零重复提交，B 和 C 的编辑也完整保留。
+  assert.equal(await page.evaluate((id) => window.videoStudioPage.openFilm(id), filmAId), 'opened')
+  await page.waitForFunction(() => document.querySelector('[data-testid="video-shot-prompt-0"]')?.value === '日照金山')
+  await page.getByTestId('video-shot-0').getByText('已生成').waitFor()
+  await page.getByTestId('video-shot-1').getByText('已生成').waitFor()
+  const finalFilms = await films()
+  assert.deepEqual(
+    finalFilms.map((film) => [film.name, film.progress, film.busy]).sort((a, b) => a[0].localeCompare(b[0])),
+    [
+      ['海边', '1 个镜头 · 已生成 0 段', false],
+      ['雪山', '2 个镜头 · 已生成 2 段', false],
+      ['夜景', '1 个镜头 · 已生成 0 段', false],
+    ].sort((a, b) => a[0].localeCompare(b[0])),
+  )
+  assert.equal((await studioCalls(page, 'generate')).length, 2)
   assert.equal(await page.getByTestId('video-error').count(), 0)
   assert.deepEqual(errors, [])
   await page.close()

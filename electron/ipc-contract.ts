@@ -870,6 +870,55 @@ export interface CanvasProjectImageResult {
   created: boolean
 }
 
+export type CanvasProjectMediaType = 'image' | 'video' | 'audio'
+
+/**
+ * 主窗口「添加到画布」（Phase 3 死结 ②）：按媒体类型把当前账号的一份图片、视频或音频抄进他选的画布项目素材库
+ * （或先在「文档 › 星芒画布」新建项目）。只交媒体类型、素材编号与目标项目标识/新项目名，不收不回任何路径；
+ * 画布窗口的宿主通道仍不暴露此能力（I15）。
+ */
+export type CanvasProjectMediaInput =
+  | { mediaType: CanvasProjectMediaType; assetId: string; projectId: string }
+  | { mediaType: CanvasProjectMediaType; assetId: string; newProjectName: string }
+
+export interface CanvasProjectMediaResult {
+  projectId: string
+  /** 只当文字显示。 */
+  projectName: string
+  /** 这个项目是不是这一次新建的。 */
+  created: boolean
+  /** 目标项目素材库里的素材编号（幂等去重时回已有编号，不回路径）。 */
+  assetId: string
+  mediaType: CanvasProjectMediaType
+}
+
+/** 主窗口「在创作工坊中打开」通道入参：把 video-studio v1 工程无损转存并在画布窗口打开（绝不删改原工程）。 */
+export interface OpenVideoProjectInCanvasInput {
+  projectKey: string
+  name: string
+  project: unknown
+}
+
+export interface OpenVideoProjectInCanvasResult {
+  projectId: string
+  projectName: string
+  opened: boolean
+  shotCount: number
+}
+
+export type AiAssetChangeMediaType = 'image' | 'video' | 'audio' | 'all'
+export type AiAssetChangeReason = 'created' | 'imported' | 'deleted' | 'restored' | 'purged' | 'updated'
+
+/**
+ * 主进程资产库变更脱敏通知（Phase 3 死结 ③）：写入、导入、删除、还原或彻底清理后实时推送给主窗口，
+ * 仅携带媒体类型、变更原因与可选合法素材编号，绝不携带路径或凭据（I13）。
+ */
+export interface AiAssetsChangedEvent {
+  mediaType: AiAssetChangeMediaType
+  reason: AiAssetChangeReason
+  assetId?: string
+}
+
 /**
  * 「搬到新电脑」导出：聊天对话由渲染层按它自己的格式整理好交过来（已去掉图片和
  * 运行时字段），设置由主进程自己从 settings.json 里挑能带走的几项，渲染层塞不进别的。
@@ -1056,6 +1105,42 @@ export interface VideoStudioMusic {
   /** 页面上显示的歌名：选的那个文件的名字，去掉扩展名。 */
   name: string
   durationSeconds?: number
+}
+
+/** 受控分片流读入参（Phase 3 底座 B）：不传路径，只传素材编号与可选左闭右开区间（最大 4 MB）。 */
+export interface AiAssetRangeReadInput {
+  assetId: string
+  /** 左闭右开起点；start/end 同时省略时仅探测 totalBytes 与 mimeType。 */
+  start?: number
+  /** 左闭右开终点；1 <= end - start <= 4 MB。 */
+  end?: number
+}
+
+export interface AiAssetRangeReadResult {
+  totalBytes: number
+  mimeType: string
+  bytes: Uint8Array
+}
+
+export interface VideoStudioBeginExportResult {
+  sessionId: string
+  maximumBytes: number
+  maximumChunkBytes: number
+}
+
+export interface VideoStudioWriteExportChunkRequest {
+  sessionId: string
+  position: number
+  bytes: Uint8Array
+}
+
+export interface VideoStudioWriteExportChunkResult {
+  writtenBytes: number
+  totalBytes: number
+}
+
+export interface VideoStudioAbortExportResult {
+  aborted: boolean
 }
 
 export interface AiVideoProgressEvent {
@@ -1728,6 +1813,13 @@ export interface XingmangInvokeContract {
    */
   addImageToCanvasProject: IpcInvokeDefinition<'canvas:add-project-image', [input: CanvasProjectImageInput], CanvasProjectImageResult>
   /**
+   * 「添加到画布」（支持图片、视频、音频）：按媒体类型经各自受控资产库核验归属、魔数与大小后抄进所选画布项目
+   * （或先新建项目），不收不回任何路径，仅主窗口单向调用（I15）。
+   */
+  addMediaToCanvasProject: IpcInvokeDefinition<'canvas:add-project-media', [input: CanvasProjectMediaInput], CanvasProjectMediaResult>
+  /** 将指定 video-studio 工程无损转存为画布项目并在创作工坊中打开（绝不删改原工程）。 */
+  openVideoProjectInCanvas: IpcInvokeDefinition<'canvas:open-video-project', [input: OpenVideoProjectInCanvasInput], OpenVideoProjectInCanvasResult>
+  /**
    * 「创作」左栏的「新建画布」：在「文档 › 星芒画布」里给当前账号建一个空白画布项目。不收参数，名字和位置都由主进程定；
    * 回编号和名字，不回路径。打开它走 canvas:open-project。
    */
@@ -1766,12 +1858,24 @@ export interface XingmangInvokeContract {
   cancelAiVideo: IpcInvokeDefinition<'video:cancel', [requestId: string], AiChatCancelResult>
   /** 作品库里一段视频的全部字节，给页面拼片用。 */
   readAiVideoClip: IpcInvokeDefinition<'video:read-clip', [assetId: string], Uint8Array>
+  /** 作品库里一段视频的分片流读（或仅探总字节与 MIME），突破整包 IPC 内存墙。 */
+  readAiVideoClipRange: IpcInvokeDefinition<'video:read-clip-range', [input: AiAssetRangeReadInput], AiAssetRangeReadResult>
   /** 页面拼好的 MP4 存进作品库。 */
   storeVideoStudioExport: IpcInvokeDefinition<'video-studio:store-export', [bytes: Uint8Array], AiVideoClip>
+  /** 打开一次受控的流式成片写入会话（独占临时文件），供按片落盘使用。 */
+  beginVideoStudioExport: IpcInvokeDefinition<'video-studio:begin-export', [], VideoStudioBeginExportResult>
+  /** 向流式成片会话的指定字节偏移写入一片数据（<= 4 MB）。 */
+  writeVideoStudioExportChunk: IpcInvokeDefinition<'video-studio:write-export-chunk', [input: VideoStudioWriteExportChunkRequest], VideoStudioWriteExportChunkResult>
+  /** 流式核验 MP4 盒结构并原子落盘入库，返回成片元数据。 */
+  finishVideoStudioExport: IpcInvokeDefinition<'video-studio:finish-export', [sessionId: string], AiVideoClip>
+  /** 主动中止并清理一个未完成的流式成片写入会话与临时文件。 */
+  abortVideoStudioExport: IpcInvokeDefinition<'video-studio:abort-export', [sessionId: string], VideoStudioAbortExportResult>
   /** 弹系统对话框选一首歌当配乐，存进作品库；点了取消回 null。路径不出主进程。 */
   pickVideoStudioMusic: IpcInvokeDefinition<'video-studio:pick-music', [], VideoStudioMusic | null>
   /** 作品库里配乐那首歌的全部字节，给页面拼片用。 */
   readVideoStudioMusic: IpcInvokeDefinition<'video-studio:read-music', [assetId: string], Uint8Array>
+  /** 作品库里配乐那首歌的分片流读（或仅探总字节与 MIME）。 */
+  readVideoStudioMusicRange: IpcInvokeDefinition<'video-studio:read-music-range', [input: AiAssetRangeReadInput], AiAssetRangeReadResult>
   /** 用电脑上默认的播放器打开作品库里的一段视频。 */
   openAiVideo: IpcInvokeDefinition<'video:open', [assetId: string], void>
   /** suggestedName：系统对话框里默认的文件名（视频剪辑页传片名），主进程洗成干净的文件名再用。 */
@@ -1949,6 +2053,8 @@ export interface XingmangEventContract {
   /** 要退出了：聊天页把手上还没交出来的那一份先存一次，存完回 confirmAiChatHistoryFlushed。 */
   onAiChatHistoryFlushRequested: IpcEventDefinition<'chat-history:flush-requested', AiChatHistoryFlushRequest>
   onAiVideoProgress: IpcEventDefinition<'video:progress', AiVideoProgressEvent>
+  /** 主进程作品库/画布资产发生写入、导入、删除或还原时实时推送脱敏事件，主窗口作品库即时静默刷新。 */
+  onAiAssetsChanged: IpcEventDefinition<'ai-assets:changed', AiAssetsChangedEvent>
   /**
    * 星芒替用户绕开连不上的代理、整个改了直连以后，代理软件又连得上了，已经改回跟随系统代理
    * （electron/proxy-bypass.ts）。载荷为空：界面只拿它收起「已经改为直接联网」那条提示。
@@ -2168,6 +2274,8 @@ export const ipcInvokeChannels = {
   listAiLibrary: 'library:list',
   openCanvasProject: 'canvas:open-project',
   addImageToCanvasProject: 'canvas:add-project-image',
+  addMediaToCanvasProject: 'canvas:add-project-media',
+  openVideoProjectInCanvas: 'canvas:open-video-project',
   createCanvasProject: 'canvas:create-project',
   getRememberedAccountLogin: 'account:get-remembered-login',
   setRememberedAccountLogin: 'account:set-remembered-login',
@@ -2191,9 +2299,15 @@ export const ipcInvokeChannels = {
   resumeAiVideo: 'video:resume',
   cancelAiVideo: 'video:cancel',
   readAiVideoClip: 'video:read-clip',
+  readAiVideoClipRange: 'video:read-clip-range',
   storeVideoStudioExport: 'video-studio:store-export',
+  beginVideoStudioExport: 'video-studio:begin-export',
+  writeVideoStudioExportChunk: 'video-studio:write-export-chunk',
+  finishVideoStudioExport: 'video-studio:finish-export',
+  abortVideoStudioExport: 'video-studio:abort-export',
   pickVideoStudioMusic: 'video-studio:pick-music',
   readVideoStudioMusic: 'video-studio:read-music',
+  readVideoStudioMusicRange: 'video-studio:read-music-range',
   openAiVideo: 'video:open',
   saveAiVideo: 'video:save-as',
   readVideoStudioProjects: 'video-studio:read-projects',
@@ -2262,6 +2376,7 @@ export const ipcEventChannels = {
   onAiChatStream: 'chat:stream-event',
   onAiChatHistoryFlushRequested: 'chat-history:flush-requested',
   onAiVideoProgress: 'video:progress',
+  onAiAssetsChanged: 'ai-assets:changed',
   onProxyBypassEnded: 'network:proxy-bypass-ended',
   onRelayRouteChanged: 'network:relay-route-changed',
   onCodexRemoteStateChanged: 'codex-remote:state-changed',

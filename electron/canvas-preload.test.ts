@@ -266,4 +266,30 @@ describe('canvas sandbox preload', () => {
     expect((await rejection(bridge.completeRunPreparation({ ...ids, outcome: 'completed', pngs: [large, large, large, large] }))).message).toBe('图片处理结果合计超过 64 MB，未保存')
     expect(invoke).toHaveBeenCalledTimes(2)
   })
+
+  it('forwards the 5 local streaming media & export bridge methods and peels IPC error prefixes', async () => {
+    const rangeInput = { mediaType: 'video', assetId: 'a'.repeat(43), start: 0, end: 1024 }
+    const chunkInput = { sessionId: '11111111-1111-4111-8111-111111111111', position: 0, bytes: new Uint8Array([1, 2, 3]) }
+    const invoke = vi.fn(async (channel: unknown) => {
+      if (channel === 'canvas-host:finish-local-export') {
+        throw new Error("Error invoking remote method 'canvas-host:finish-local-export': Error: 本次导出已结束，请重新导出")
+      }
+      return { ok: true }
+    })
+    const bridge = loadCanvasBridge(invoke)
+
+    await bridge.readMediaRange(rangeInput)
+    await bridge.beginLocalExport()
+    await bridge.writeLocalExportChunk(chunkInput)
+    expect((await rejection(bridge.finishLocalExport(chunkInput.sessionId))).message).toBe('本次导出已结束，请重新导出')
+    await bridge.abortLocalExport(chunkInput.sessionId)
+
+    expect(invoke.mock.calls).toEqual([
+      ['canvas-host:read-media-range', rangeInput],
+      ['canvas-host:begin-local-export'],
+      ['canvas-host:write-local-export-chunk', chunkInput],
+      ['canvas-host:finish-local-export', chunkInput.sessionId],
+      ['canvas-host:abort-local-export', chunkInput.sessionId],
+    ])
+  })
 })

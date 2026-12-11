@@ -17,6 +17,11 @@ const MISSING_ASSET_MESSAGE = missingAiAssetMessages.video
 // 下的结果给 0o644，不用原子写默认的 0o600。
 const SAVED_COPY_FILE_MODE = 0o644
 export const DEFAULT_MAXIMUM_VIDEO_BYTES = 512 * 1024 * 1024
+export const MAXIMUM_VIDEO_STREAM_CHUNK_BYTES = 4 * 1024 * 1024
+const MAXIMUM_STREAM_METADATA_BOX_BYTES = 16 * 1024 * 1024
+const MAXIMUM_STREAM_TOP_LEVEL_BOXES = 10_000
+const MAXIMUM_STREAM_FRAGMENT_SCAN_BYTES = 4 * 1024 * 1024
+const MAXIMUM_STREAM_FRAGMENT_BOX_BYTES = 256 * 1024
 const ASSET_ID_PATTERN = /^[A-Za-z0-9_-]{43}$/
 const DATE_DIRECTORY_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 const TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/
@@ -43,6 +48,20 @@ export interface AiVideoOwnedRangeRead {
   totalBytes: number
   /** Only the bytes the caller selected; empty when it selected none. */
   bytes: Buffer
+}
+
+export interface AiVideoComposedWriteChunkResult {
+  writtenBytes: number
+  totalBytes: number
+}
+
+export interface AiVideoComposedWriteSession {
+  readonly assetId: string
+  readonly maximumBytes: number
+  readonly maximumChunkBytes: number
+  writeChunk(position: number, chunk: Uint8Array | Buffer): Promise<AiVideoComposedWriteChunkResult>
+  finish(): Promise<AiStoredVideoAsset>
+  abort(): Promise<void>
 }
 
 export interface AiStoredVideoAssetListItem extends AiStoredVideoAsset {
@@ -99,6 +118,168 @@ export function inspectMp4VideoMetadata(bytes: Buffer): Pick<AiStoredVideoAsset,
     ...(container.video?.width ? { width: container.video.width } : {}),
     ...(container.video?.height ? { height: container.video.height } : {}),
     ...(durationSeconds ? { durationSeconds } : {}),
+  }
+}
+
+interface TopLevelIsoBoxHeader {
+  type: string
+  offset: number
+  headerBytes: number
+  size: number
+}
+
+function readTopLevelBoxHeader(headerBytes: Buffer, offset: number, totalBytes: number): TopLevelIsoBoxHeader {
+  if (headerBytes.length < 8) throw new Error('媒体容器头不完整')
+  const size32 = headerBytes.readUInt32BE(0)
+  const type = headerBytes.toString('ascii', 4, 8)
+  let headerLength = 8
+  let size = size32
+  if (size32 === 1) {
+    if (headerBytes.length < 16) throw new Error('媒体容器 extended size 不完整')
+    const largeSize = headerBytes.readBigUInt64BE(8)
+    if (largeSize > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('媒体容器 box 过大')
+    size = Number(largeSize)
+    headerLength = 16
+  } else if (size32 === 0) {
+    size = totalBytes - offset
+  }
+  if (size < headerLength || offset + size > totalBytes) throw new Error('媒体容器 box 边界无效')
+  return { type, offset, headerBytes: headerLength, size }
+}
+
+function readMeHdDurationSeconds(moovBytes: Buffer): number | undefined {
+  // Fragmented MP4s often leave mvhd.duration = 0 and store total duration in moov/mvex/mehd.
+  try {
+    const moovHeader = readTopLevelBoxHeader(moovBytes, 0, moovBytes.length)
+    let offset = moovHeader.headerBytes
+    let mvhdTimescale = 0
+    let mvexRange: { start: number; end: number } | null = null
+    while (offset + 8 <= moovBytes.length) {
+      const box = readTopLevelBoxHeader(moovBytes.subarray(offset, Math.min(moovBytes.length, offset + 16)), offset, moovBytes.length)
+      const payloadStart = offset + box.headerBytes
+      const payloadEnd = offset + box.size
+      if (box.type === 'mvhd' && payloadStart + 20 <= payloadEnd) {
+        const version = moovBytes[payloadStart]
+        if (version === 0) mvhdTimescale = moovBytes.readUInt32BE(payloadStart + 12)
+        else if (version === 1 && payloadStart + 24 <= payloadEnd) mvhdTimescale = moovBytes.readUInt32BE(payloadStart + 20)
+      } else if (box.type === 'mvex') {
+        mvexRange = { start: payloadStart, end: payloadEnd }
+      }
+      offset = payloadEnd
+    }
+    if (!mvexRange || !mvhdTimescale) return undefined
+    let mvexOffset = mvexRange.start
+    while (mvexOffset + 8 <= mvexRange.end) {
+      const child = readTopLevelBoxHeader(moovBytes.subarray(mvexOffset, Math.min(mvexRange.end, mvexOffset + 16)), mvexOffset, mvexRange.end)
+      if (child.type === 'mehd') {
+        const p = mvexOffset + child.headerBytes
+        const end = mvexOffset + child.size
+        if (p + 8 <= end) {
+          const version = moovBytes[p]
+          const duration = version === 1 && p + 12 <= end
+            ? moovBytes.readBigUInt64BE(p + 4)
+            : version === 0 ? BigInt(moovBytes.readUInt32BE(p + 4)) : 0n
+          if (duration > 0n) {
+            const seconds = Number(duration) / mvhdTimescale
+            if (Number.isFinite(seconds) && seconds > 0 && seconds <= 365 * 24 * 60 * 60) {
+              return Math.round(seconds * 1_000) / 1_000
+            }
+          }
+        }
+      }
+      mvexOffset += child.size
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
+function readSidxDurationSeconds(sidxBytes: Buffer): number | undefined {
+  try {
+    const header = readTopLevelBoxHeader(sidxBytes, 0, sidxBytes.length)
+    const p = header.headerBytes
+    if (p + 12 > sidxBytes.length) return undefined
+    const version = sidxBytes[p]
+    const timescale = sidxBytes.readUInt32BE(p + 8)
+    if (!timescale) return undefined
+    const refOffset = version === 0 ? p + 24 : p + 32
+    if (refOffset > sidxBytes.length) return undefined
+    const count = sidxBytes.readUInt16BE(refOffset - 2)
+    let ticks = 0n
+    let cursor = refOffset
+    for (let i = 0; i < count && cursor + 12 <= sidxBytes.length; i += 1) {
+      ticks += BigInt(sidxBytes.readUInt32BE(cursor + 4))
+      cursor += 12
+    }
+    if (ticks <= 0n) return undefined
+    const seconds = Number(ticks) / timescale
+    if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 365 * 24 * 60 * 60) return undefined
+    return Math.round(seconds * 1_000) / 1_000
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * 流式校验文件句柄的 MP4 ftyp 魔数并按需跳读 mdat 提取 ISO-BMFF 元数据（width/height/durationSeconds）。
+ * 全程绝不把 512 MB 整文件读回内存：顶层仅逐个读 8/16 字节头，跳过所有 mdat，仅将受限大小的 ftyp/moov（及必要时 sidx）送入解析。
+ */
+export async function inspectMp4VideoMetadataFromHandle(
+  handle: fs.promises.FileHandle,
+  totalBytes: number,
+): Promise<Pick<AiStoredVideoAsset, 'width' | 'height' | 'durationSeconds'>> {
+  if (!Number.isSafeInteger(totalBytes) || totalBytes < 16) throw new Error('视频内容无效，仅支持 MP4')
+  const opening = await readExactly(handle, 0, Math.min(16, totalBytes))
+  inspectMp4Video(opening)
+  try {
+    let offset = 0
+    let boxCount = 0
+    let ftypBuffer: Buffer | null = null
+    let moovBuffer: Buffer | null = null
+    let sidxDurationSeconds = 0
+    let sidxBytesRead = 0
+    while (offset + 8 <= totalBytes) {
+      boxCount += 1
+      if (boxCount > MAXIMUM_STREAM_TOP_LEVEL_BOXES) break
+      const headerSlice = await readExactly(handle, offset, Math.min(16, totalBytes - offset))
+      const box = readTopLevelBoxHeader(headerSlice, offset, totalBytes)
+      if (box.type === 'ftyp' && !ftypBuffer && box.size <= 64 * 1024) {
+        ftypBuffer = await readExactly(handle, box.offset, box.size)
+      } else if (box.type === 'moov' && !moovBuffer && box.size <= MAXIMUM_STREAM_METADATA_BOX_BYTES) {
+        moovBuffer = await readExactly(handle, box.offset, box.size)
+      } else if (
+        box.type === 'sidx'
+        && box.size <= MAXIMUM_STREAM_FRAGMENT_BOX_BYTES
+        && sidxBytesRead + box.size <= MAXIMUM_STREAM_FRAGMENT_SCAN_BYTES
+      ) {
+        const sidxBuffer = await readExactly(handle, box.offset, box.size)
+        sidxBytesRead += box.size
+        const segmentDuration = readSidxDurationSeconds(sidxBuffer)
+        if (segmentDuration) sidxDurationSeconds += segmentDuration
+      }
+      offset += box.size
+    }
+    if (!ftypBuffer || !moovBuffer) return {}
+    const base = inspectMp4VideoMetadata(Buffer.concat([ftypBuffer, moovBuffer]))
+    if (base.durationSeconds) return base
+    const fallbackDuration = readMeHdDurationSeconds(moovBuffer)
+      ?? (sidxDurationSeconds > 0 ? Math.round(sidxDurationSeconds * 1_000) / 1_000 : undefined)
+    return {
+      ...base,
+      ...(fallbackDuration ? { durationSeconds: fallbackDuration } : {}),
+    }
+  } catch {
+    return {}
+  }
+}
+
+async function writeExactly(handle: fs.promises.FileHandle, position: number, buffer: Buffer): Promise<void> {
+  let written = 0
+  while (written < buffer.length) {
+    const { bytesWritten } = await handle.write(buffer, written, buffer.length - written, position + written)
+    if (bytesWritten <= 0) throw new Error('作品未能存入保存位置，请稍后重试；如持续失败，请联系客服')
+    written += bytesWritten
   }
 }
 
@@ -199,6 +380,137 @@ export class AiVideoAssetStore {
     if (!Buffer.isBuffer(bytes) || bytes.length > this.maximumVideoBytes) throw new Error('视频超过 512 MB 安全上限')
     inspectMp4Video(bytes)
     return this.storeBytes(userId, bytes, {})
+  }
+
+  /**
+   * 受控流式导出会话：在当前账号日期目录下独占创建 0o600 临时文件，按块（≤ 4 MB）随机/顺序写入，
+   * 总大小严控在 maximumVideoBytes（默认 512 MB）以内；finish() 时 sync 后直接从句柄流式校验 ftyp 魔数
+   * 与 ISO-BMFF 元数据（绝不把 512 MB 整文件读回内存），原子 link 到最终位置并删除临时文件；
+   * 任意出错或 abort() 必定关句柄并清理临时文件，0 残留。
+   */
+  async beginComposedWrite(userId: number): Promise<AiVideoComposedWriteSession> {
+    assertUserId(userId)
+    const assetId = this.randomBytes(32).toString('base64url')
+    assertAssetId(assetId)
+    const fileName = `xingmang-${assetId}.mp4`
+    const accountRoot = path.join(this.outputRoot, `user-${userId}`)
+    const directory = path.join(accountRoot, dateDirectoryName(this.now()))
+    const filePath = path.join(directory, fileName)
+    if (!pathIsWithin(this.outputRoot, filePath) || !pathIsWithin(accountRoot, filePath)) {
+      throw new Error('AI 视频输出路径越界')
+    }
+    const temporaryPath = path.join(directory, `.${fileName}.${this.randomBytes(16).toString('hex')}.tmp`)
+    let handle: fs.promises.FileHandle | null = null
+    try {
+      ensureSafeDataDirectory(this.outputRoot, FILE_LABEL)
+      ensureSafeDataDirectory(accountRoot, FILE_LABEL)
+      ensureSafeDataDirectory(directory, FILE_LABEL)
+      handle = await fs.promises.open(temporaryPath, 'wx+', 0o600)
+    } catch (error) {
+      await fs.promises.rm(temporaryPath, { force: true }).catch(() => undefined)
+      throw new Error('作品未能存入保存位置，请稍后重试；如持续失败，请联系客服', { cause: error })
+    }
+
+    const maximumBytes = this.maximumVideoBytes
+    const maximumChunkBytes = MAXIMUM_VIDEO_STREAM_CHUNK_BYTES
+    const locator = this.locator
+    let totalBytes = 0
+    let settled = false
+    let queue: Promise<void> = Promise.resolve()
+
+    const closeAndRemoveTemp = async (): Promise<void> => {
+      const active = handle
+      handle = null
+      if (active) await active.close().catch(() => undefined)
+      await fs.promises.rm(temporaryPath, { force: true }).catch(() => undefined)
+    }
+
+    const enqueue = <T>(operation: () => Promise<T>): Promise<T> => {
+      const next = queue.then(operation, operation)
+      queue = next.then(() => undefined, () => undefined)
+      return next
+    }
+
+    return {
+      assetId,
+      maximumBytes,
+      maximumChunkBytes,
+      writeChunk(position: number, chunk: Uint8Array | Buffer): Promise<AiVideoComposedWriteChunkResult> {
+        return enqueue(async () => {
+          if (settled || !handle) throw new Error('视频导出会话已结束')
+          if (typeof position !== 'number' || !Number.isSafeInteger(position) || position < 0) {
+            throw new Error('视频写入偏移无效')
+          }
+          if (!(chunk instanceof Uint8Array) || chunk.byteLength === 0) {
+            throw new Error('视频写入分片为空')
+          }
+          if (chunk.byteLength > maximumChunkBytes) {
+            throw new Error('视频写入分片超过 4 MB 上限')
+          }
+          const end = position + chunk.byteLength
+          if (!Number.isSafeInteger(end) || end > maximumBytes) {
+            settled = true
+            await closeAndRemoveTemp()
+            throw new Error('视频超过 512 MB 安全上限')
+          }
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+          try {
+            await writeExactly(handle, position, buffer)
+          } catch (error) {
+            settled = true
+            await closeAndRemoveTemp()
+            throw new Error('作品未能存入保存位置，请稍后重试；如持续失败，请联系客服', { cause: error })
+          }
+          if (end > totalBytes) totalBytes = end
+          return { writtenBytes: buffer.length, totalBytes }
+        })
+      },
+      finish(): Promise<AiStoredVideoAsset> {
+        return enqueue(async () => {
+          if (settled || !handle) throw new Error('视频导出会话已结束')
+          settled = true
+          let linked = false
+          try {
+            const stat = await handle.stat({ bigint: true })
+            if (!stat.isFile() || stat.nlink !== 1n || stat.size < 16n || stat.size > BigInt(maximumBytes)) {
+              throw new Error('视频内容无效，仅支持 MP4')
+            }
+            const verifiedSize = Number(stat.size)
+            await handle.sync()
+            const metadata = await inspectMp4VideoMetadataFromHandle(handle, verifiedSize)
+            const active = handle
+            handle = null
+            await active.close()
+            assertNoReparseComponents(directory, FILE_LABEL)
+            await fs.promises.link(temporaryPath, filePath)
+            linked = true
+            await fs.promises.rm(temporaryPath)
+            locator.remember(userId, assetId, filePath)
+            return {
+              assetId,
+              localUrl: `xingmang-asset://video/${assetId}`,
+              mimeType: 'video/mp4',
+              fileName,
+              ...metadata,
+            }
+          } catch (error) {
+            await closeAndRemoveTemp()
+            if (linked) await fs.promises.rm(filePath, { force: true }).catch(() => undefined)
+            if (error instanceof Error && (error.message.includes('仅支持 MP4') || error.message.includes('超过 512 MB') || error.message.includes('符号链接'))) {
+              throw error
+            }
+            if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('AI 视频资产标识冲突，请重试')
+            throw new Error('作品未能存入保存位置，请稍后重试；如持续失败，请联系客服', { cause: error })
+          }
+        })
+      },
+      abort(): Promise<void> {
+        return enqueue(async () => {
+          settled = true
+          await closeAndRemoveTemp()
+        })
+      },
+    }
   }
 
   async storeLocalFile(userId: number, sourcePath: string): Promise<AiStoredVideoAsset> {

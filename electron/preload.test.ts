@@ -182,4 +182,77 @@ describe('main-window sandbox preload', () => {
       ['acceleration:start', 'xm-account:7', 'tun', undefined, true],
     ])
   })
+
+  it('forwards addMediaToCanvasProject and subscribes/unsubscribes onAiAssetsChanged cleanly', async () => {
+    const handlers = new Map<string, (_event: unknown, payload: unknown) => void>()
+    const added = {
+      projectId: '11111111-1111-4111-8111-111111111111',
+      projectName: '分镜项目',
+      created: false,
+      assetId: 'b'.repeat(43),
+      mediaType: 'video' as const,
+    }
+    const ipcRenderer = {
+      invoke: vi.fn(async () => added),
+      on: vi.fn((channel: string, handler: (_event: unknown, payload: unknown) => void) => { handlers.set(channel, handler) }),
+      removeListener: vi.fn((channel: string, handler: unknown) => {
+        if (handlers.get(channel) === handler) handlers.delete(channel)
+      }),
+    }
+    let bridge: XingmangApi | undefined
+    const compiled = ts.transpileModule(preloadSource().sourceText, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText
+    vm.runInNewContext(compiled, {
+      exports: {},
+      require: (name: string) => {
+        if (name !== 'electron') throw new Error('Sandbox cannot load runtime modules')
+        return { ipcRenderer, contextBridge: { exposeInMainWorld: (_name: string, api: XingmangApi) => { bridge = api } } }
+      },
+    })
+
+    const request = { mediaType: 'video' as const, assetId: 'a'.repeat(43), projectId: added.projectId }
+    await expect(bridge!.addMediaToCanvasProject(request)).resolves.toEqual(added)
+    expect(ipcRenderer.invoke.mock.calls).toEqual([['canvas:add-project-media', request]])
+
+    const listener = vi.fn()
+    const unsubscribe = bridge!.onAiAssetsChanged(listener)
+    handlers.get('ai-assets:changed')?.({ sender: 'stripped' }, { mediaType: 'video', reason: 'imported', assetId: added.assetId })
+    expect(listener.mock.calls).toEqual([[{ mediaType: 'video', reason: 'imported', assetId: added.assetId }]])
+    unsubscribe()
+    expect(handlers.size).toBe(0)
+    expect(ipcRenderer.removeListener).toHaveBeenCalledWith('ai-assets:changed', expect.any(Function))
+  })
+
+  it('forwards all 6 streaming media IPC methods through the sandbox without mutating arguments', async () => {
+    const invoke = vi.fn(async () => ({ ok: true }))
+    let bridge: XingmangApi | undefined
+    const compiled = ts.transpileModule(preloadSource().sourceText, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText
+    vm.runInNewContext(compiled, {
+      exports: {},
+      require: (name: string) => {
+        if (name !== 'electron') throw new Error('Sandbox cannot load runtime modules')
+        return { ipcRenderer: { invoke }, contextBridge: { exposeInMainWorld: (_name: string, api: XingmangApi) => { bridge = api } } }
+      },
+    })
+
+    const range = { assetId: 'a'.repeat(43), start: 0, end: 1024 }
+    const chunk = { sessionId: '11111111-1111-4111-8111-111111111111', position: 0, bytes: new Uint8Array([1, 2]) }
+    const videoProject = { projectKey: 'proj-1', name: '短片', project: { version: 1, shots: [] } }
+    await bridge!.readAiVideoClipRange(range)
+    await bridge!.readVideoStudioMusicRange(range)
+    await bridge!.beginVideoStudioExport()
+    await bridge!.writeVideoStudioExportChunk(chunk)
+    await bridge!.finishVideoStudioExport(chunk.sessionId)
+    await bridge!.abortVideoStudioExport(chunk.sessionId)
+    await bridge!.openVideoProjectInCanvas(videoProject)
+
+    expect(invoke.mock.calls).toEqual([
+      ['video:read-clip-range', range],
+      ['video-studio:read-music-range', range],
+      ['video-studio:begin-export'],
+      ['video-studio:write-export-chunk', chunk],
+      ['video-studio:finish-export', chunk.sessionId],
+      ['video-studio:abort-export', chunk.sessionId],
+      ['canvas:open-video-project', videoProject],
+    ])
+  })
 })

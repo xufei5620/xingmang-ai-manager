@@ -33,6 +33,10 @@ export interface CanvasHostFeatures {
   fileDownload?: boolean
   /** Added after desktop v1: the menu paste reads the system clipboard. */
   clipboardRead?: boolean
+  /** Phase 4: bottom three-state timeline editing dock inside the canvas window. */
+  timelineDock?: boolean
+  /** Phase 4: local streaming media range read and atomic local export bridge. */
+  localCompose?: boolean
 }
 
 export type CanvasHostFeature = keyof CanvasHostFeatures
@@ -115,7 +119,7 @@ export interface CanvasCapabilityProfile {
 const featureNames: readonly CanvasHostFeature[] = [
   'quote', 'accountSummary', 'imageEditMask', 'textGenerate', 'textWebSearch', 'imageTools', 'frameExtract',
   'scenarioTemplates', 'routerStrategy', 'generateAudio', 'referenceOrder', 'cloud', 'agentExecution', 'byteUpload',
-  'promptPresetGroups', 'fileDownload', 'clipboardRead',
+  'promptPresetGroups', 'fileDownload', 'clipboardRead', 'timelineDock', 'localCompose',
 ]
 
 const imageResolutionValues: readonly CanvasCapabilityImageResolution[] = ['1K', '2K', '4K']

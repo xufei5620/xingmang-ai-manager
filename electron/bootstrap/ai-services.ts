@@ -8,6 +8,7 @@ import { app, BrowserWindow, clipboard, ClipboardItem, dialog, Menu, nativeImage
 import { AccountCredentialStore } from '../account-credential-store'
 import { createAccountUsageTracker } from '../account-usage-tracker'
 import { createActiveIdentityReader } from '../active-identity'
+import { createAiAssetChangeNotifier } from '../ai-asset-change-notifier'
 import { AiAssetMetadataStore } from '../ai-asset-metadata-store'
 import { createAiAssetProtocolHandler } from '../ai-asset-protocol'
 import { AiAssetStore } from '../ai-asset-store'
@@ -38,7 +39,7 @@ import { readCanvasTextImages } from '../canvas-text-image-input'
 import { createChatCredentialCoordinator } from '../chat-credential-coordinator'
 import { ChatKeyStore } from '../chat-key-store'
 import { readClipboardFilePaths, readClipboardPng, writeClipboardPng } from '../clipboard-image'
-import { ipcEventChannels } from '../ipc-contract'
+import { ipcEventChannels, type AiAssetsChangedEvent } from '../ipc-contract'
 import type { AccountGroupHints } from '../managed-cli-groups'
 import { ManagedCliKeyStore } from '../managed-cli-key-store'
 import type { RealmAccountService, RealmAccountSiteId } from '../realm-account-service'
@@ -72,16 +73,21 @@ export function createGlobalVideoAssetWriter(options: {
   media: Pick<AiMediaAssetService, 'setSource'>
   references: Pick<CanvasProjectAssetManager, 'readImageDataUri' | 'readMediaOwned'>
   log: Pick<RuntimeLogStore, 'log'>
+  onChanged?: (event: AiAssetsChangedEvent) => void
 }): AiVideoAssetWriter {
   return {
     assertWritable: (userId) => options.images.assertWritable(userId),
     async storeMp4(userId, bytes, metadata) {
       const asset = await options.videos.storeMp4(userId, bytes, { taskId: metadata.taskId })
       // 来源只影响作品库里的筛选和提示词显示；片段已经存下了，记不上也不该让这次出片算失败。
-      await options.media.setSource(userId, asset.assetId, 'generated', metadata.prompt).catch((error: unknown) => options.log.log(
+      const persistSource = options.onChanged
+        ? options.media.setSource(userId, asset.assetId, 'generated', metadata.prompt, { notify: false })
+        : options.media.setSource(userId, asset.assetId, 'generated', metadata.prompt)
+      await persistSource.catch((error: unknown) => options.log.log(
         'warn', 'ai-chat', 'asset.source.persist.failed', '生成素材已保存，但来源信息保存失败',
         { userId, assetId: asset.assetId, source: 'generated', reason: error instanceof Error ? error.message : String(error) },
       ))
+      options.onChanged?.({ mediaType: 'video', reason: 'created', assetId: asset.assetId })
       return asset
     },
     readImageDataUri: (userId, assetId) => options.references.readImageDataUri(userId, assetId),
@@ -350,7 +356,20 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     // unlinking it. The bytes are the user's artwork; the last recoverable copy
     // should not depend on this program being right.
     const trashItem = (filePath: string) => shell.trashItem(filePath)
-    const mediaAssets = createAiMediaAssetService({ images: assetStore, videos: videoAssets, audios: audioAssets, metadata: assetMetadata, trashItem })
+    const assetChangeNotifier = createAiAssetChangeNotifier({ targets: () => [mainWindow()] })
+    let invalidateLibrarySnapshots = (): void => {}
+    function notifyAiAssetsChanged(event: AiAssetsChangedEvent): void {
+      invalidateLibrarySnapshots()
+      assetChangeNotifier.notify(event)
+    }
+    const mediaAssets = createAiMediaAssetService({
+      images: assetStore,
+      videos: videoAssets,
+      audios: audioAssets,
+      metadata: assetMetadata,
+      trashItem,
+      onChanged: notifyAiAssetsChanged,
+    })
     const canvasProjects = new CanvasProjectStore(roots.canvasProjectsDirectory)
     const createProjectAssetContext = (outputRoot: string) => {
       const images = new AiAssetStore({
@@ -402,13 +421,14 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
           },
         },
       })
-      return createCanvasProjectAssetContext(images, videos, audios, new AiAssetMetadataStore({ outputRoot }), trashItem)
+      return createCanvasProjectAssetContext(images, videos, audios, new AiAssetMetadataStore({ outputRoot }), trashItem, notifyAiAssetsChanged)
     }
     const canvasProjectAssets = new CanvasProjectAssetManager({
       realmId: definition.realmId,
       projects: canvasProjects,
-      global: createCanvasProjectAssetContext(assetStore, videoAssets, audioAssets, assetMetadata, trashItem),
+      global: createCanvasProjectAssetContext(assetStore, videoAssets, audioAssets, assetMetadata, trashItem, notifyAiAssetsChanged),
       create: createProjectAssetContext,
+      onAssetChanged: notifyAiAssetsChanged,
       onMetadataError: (error, context) => runtimeLog.log(
         'warn',
         'canvas',
@@ -417,6 +437,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
         { ...context, reason: error instanceof Error ? error.message : String(error) },
       ),
     })
+    invalidateLibrarySnapshots = () => canvasProjectAssets.invalidateLibrarySnapshots()
     // 「迁移到新电脑」带上这个账号作品库里的作品（「搬作品改」），连同作品库页列出的画布项目里生成的那些（「画布也搬」），
     // 和画布项目本身（节点、连线和项目文件夹里的素材，第三轮复查第 6 条）。
     // 元数据跟作品库共用这一个 store，导入时补记录和收藏、改名排在同一个队里。
@@ -461,7 +482,11 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
     const chatAttachments = createChatAttachmentService({
       store: {
         readLocalFile: (filePath, maximumBytes) => assetStore.readLocalFile(filePath, maximumBytes),
-        storeLocalBytes: (userId, bytes) => assetStore.storeLocalBytes(userId, bytes),
+        storeLocalBytes: async (userId, bytes) => {
+          const asset = await assetStore.storeLocalBytes(userId, bytes)
+          notifyAiAssetsChanged({ mediaType: 'image', reason: 'imported', assetId: asset.assetId })
+          return asset
+        },
         readOwned: readHeldImage,
       },
       codec: nativeChatImageCodec,
@@ -558,8 +583,16 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       prepareReference: (bytes) => prepareImageReference(bytes, nativeChatImageCodec),
       assets: {
         assertWritable: (userId) => assetStore.assertWritable(userId),
-        storeBase64: (userId, value, metadata) => assetStore.storeBase64(userId, value, metadata),
-        storeRemoteUrl: (userId, url, metadata, downloadOptions) => assetStore.storeRemoteUrl(userId, url, metadata, downloadOptions),
+        storeBase64: async (userId, value, metadata) => {
+          const asset = await assetStore.storeBase64(userId, value, metadata)
+          notifyAiAssetsChanged({ mediaType: 'image', reason: 'created', assetId: asset.assetId })
+          return asset
+        },
+        storeRemoteUrl: async (userId, url, metadata, downloadOptions) => {
+          const asset = await assetStore.storeRemoteUrl(userId, url, metadata, downloadOptions)
+          notifyAiAssetsChanged({ mediaType: 'image', reason: 'created', assetId: asset.assetId })
+          return asset
+        },
         readOwned: readHeldImage,
         addTag: async (userId, assetIds, tag) => {
           for (const assetId of assetIds) await assetMetadata.addTag(userId, assetId, tag)
@@ -616,6 +649,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       tasks: new AiVideoTaskStore({ rootDirectory: roots.chatVideoTasksDirectory }),
       assets: createGlobalVideoAssetWriter({
         images: assetStore, videos: videoAssets, media: mediaAssets, references: canvasProjectAssets, log: runtimeLog,
+        onChanged: notifyAiAssetsChanged,
       }),
     })
     if (siteId === 'solov-api') {
@@ -715,7 +749,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       }),
     })
     return { accountCredentialStore, managedCliKeyStore, chatKeyStore, chatCredentials, assetStore, videoAssets,
-      audioAssets, mediaAssets, worksTransfer, canvasPromptPresets, canvasProjects, canvasProjectAssets,
+      audioAssets, mediaAssets, worksTransfer, canvasPromptPresets, canvasProjects, canvasProjectAssets, notifyAiAssetsChanged,
       chatService, imageService, canvasImageService, videoService, chatVideoService, canvasRuns, assetProtocol, chatAttachments, aiOutputPlacement,
       // 两个站点共用的那一层作品文件夹（设置页量占用用，A08）：用到时才算，算不出来只让那一行没算出来，不拖垮整个账号的服务。
       aiOutputSharedRoot: () => roots.sharedAssetOutputDirectory(aiOutputRoot),

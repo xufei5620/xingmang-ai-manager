@@ -16,7 +16,8 @@ const electronMocks = vi.hoisted(() => ({
   showOpenDialog: vi.fn<() => Promise<{ canceled: boolean; filePaths: string[] }>>(async () => ({ canceled: true, filePaths: [] })),
   showMessageBox: vi.fn<(...args: unknown[]) => Promise<{ response: number; checkboxChecked: boolean }>>(async () => ({ response: 1, checkboxChecked: false })),
   browserWindowFromWebContents: vi.fn(() => undefined),
-  registerFileProtocol: vi.fn(),
+  protocolHandle: vi.fn(),
+  protocolUnhandle: vi.fn(),
   shellOpenExternal: vi.fn(),
   notificationShow: vi.fn(),
   notificationSupported: vi.fn(() => true),
@@ -107,13 +108,14 @@ vi.mock('electron', () => ({
       electronMocks.notificationShow(this.options)
     }
   },
-  protocol: { registerFileProtocol: electronMocks.registerFileProtocol },
+  protocol: { handle: electronMocks.protocolHandle, unhandle: electronMocks.protocolUnhandle },
   shell: { openExternal: electronMocks.shellOpenExternal, openPath: vi.fn() },
   webContents: { getAllWebContents: () => electronMocks.allWebContents ?? [electronMocks.latestWebContents] },
 }))
 
 import { buildCanvasProjectPackage, parseCanvasProjectPackage } from './canvas-project-package'
 import { canvasHostChannels } from './canvas-contract'
+import { canvasContentSecurityPolicy } from './canvas-protocol'
 import {
   canvasHostCancelRequestChannel,
   canvasHostCopyAssetChannel,
@@ -333,7 +335,8 @@ beforeEach(() => {
   electronMocks.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] })
   electronMocks.showMessageBox.mockClear()
   electronMocks.showMessageBox.mockResolvedValue({ response: 1, checkboxChecked: false })
-  electronMocks.registerFileProtocol.mockClear()
+  electronMocks.protocolHandle.mockClear()
+  electronMocks.protocolUnhandle.mockClear()
   electronMocks.shellOpenExternal.mockClear()
   electronMocks.notificationShow.mockClear()
   electronMocks.notificationSupported.mockReset()
@@ -405,6 +408,11 @@ describe('createCanvasWindowController', () => {
       canvasHostDeleteProjectChannel,
       canvasHostGetAccountSummaryChannel,
       canvasHostGetPriceSnapshotChannel,
+      canvasHostChannels.readMediaRange,
+      canvasHostChannels.beginLocalExport,
+      canvasHostChannels.writeLocalExportChunk,
+      canvasHostChannels.finishLocalExport,
+      canvasHostChannels.abortLocalExport,
       canvasHostRenameProjectChannel,
       canvasHostSaveAssetChannel,
       canvasHostSaveProjectChannel,
@@ -417,11 +425,65 @@ describe('createCanvasWindowController', () => {
     expect([...electronMocks.onHandlers.keys()]).toEqual([])
   })
 
-  it('registers the xingmang-canvas:// protocol handler exactly once', () => {
-    createCanvasWindowController(controllerOptions())
+  it('registers the xingmang-canvas:// protocol.handle callback once and serves HTML, Worker, SPA, and errors with CSP headers', async () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-canvas-window-protocol-'))
+    temporaryDirectories.push(parent)
+    const distRoot = path.join(parent, 'dist-canvas')
+    fs.mkdirSync(path.join(distRoot, 'assets'), { recursive: true })
+    fs.writeFileSync(path.join(distRoot, 'index.html'), '<!doctype html><div id="root">canvas</div>', 'utf8')
+    fs.writeFileSync(path.join(distRoot, 'assets', 'worker.js'), 'self.postMessage(1)', 'utf8')
+    const outsideDir = path.join(parent, 'outside')
+    fs.mkdirSync(outsideDir)
+    fs.writeFileSync(path.join(outsideDir, 'secret.js'), 'secret', 'utf8')
+    fs.symlinkSync(outsideDir, path.join(distRoot, 'linked'), process.platform === 'win32' ? 'junction' : 'dir')
 
-    expect(electronMocks.registerFileProtocol).toHaveBeenCalledTimes(1)
-    expect(electronMocks.registerFileProtocol).toHaveBeenCalledWith('xingmang-canvas', expect.any(Function))
+    const controller = createCanvasWindowController(controllerOptions({ canvasDistRoot: distRoot }))
+
+    expect(electronMocks.protocolHandle).toHaveBeenCalledTimes(1)
+    expect(electronMocks.protocolHandle).toHaveBeenCalledWith('xingmang-canvas', expect.any(Function))
+
+    const protocolHandler = electronMocks.protocolHandle.mock.calls[0][1] as (request: Request) => Promise<Response>
+
+    const html = await protocolHandler(new Request('xingmang-canvas://app/'))
+    expect(html.status).toBe(200)
+    expect(html.headers.get('content-security-policy')).toBe(canvasContentSecurityPolicy)
+    expect(html.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(html.headers.get('content-type')).toBe('text/html; charset=utf-8')
+    expect(await html.text()).toBe('<!doctype html><div id="root">canvas</div>')
+
+    const worker = await protocolHandler(new Request('xingmang-canvas://app/assets/worker.js'))
+    expect(worker.status).toBe(200)
+    expect(worker.headers.get('content-security-policy')).toContain("worker-src 'self'")
+    expect(worker.headers.get('content-security-policy')).toContain('connect-src xingmang-asset:')
+    expect(worker.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(worker.headers.get('content-type')).toBe('text/javascript; charset=utf-8')
+    expect(await worker.text()).toBe('self.postMessage(1)')
+
+    const spa = await protocolHandler(new Request('xingmang-canvas://app/project/demo'))
+    expect(spa.status).toBe(200)
+    expect(spa.headers.get('content-security-policy')).toBe(canvasContentSecurityPolicy)
+    expect(spa.headers.get('content-type')).toBe('text/html; charset=utf-8')
+
+    const traversal = await protocolHandler(new Request('xingmang-canvas://app/..%2foutside/secret.js'))
+    expect(traversal.status).toBe(403)
+    expect(traversal.headers.get('content-security-policy')).toBe(canvasContentSecurityPolicy)
+    expect(traversal.headers.get('x-content-type-options')).toBe('nosniff')
+
+    const junction = await protocolHandler(new Request('xingmang-canvas://app/linked/secret.js'))
+    expect(junction.status).toBe(403)
+    expect(junction.headers.get('content-security-policy')).toBe(canvasContentSecurityPolicy)
+    expect(junction.headers.get('x-content-type-options')).toBe('nosniff')
+
+    const post = await protocolHandler(new Request('xingmang-canvas://app/index.html', { method: 'POST' }))
+    expect(post.status).toBe(405)
+    expect(post.headers.get('allow')).toBe('GET, HEAD')
+    expect(post.headers.get('content-security-policy')).toBe(canvasContentSecurityPolicy)
+    expect(post.headers.get('x-content-type-options')).toBe('nosniff')
+
+    controller.dispose()
+    controller.dispose()
+    expect(electronMocks.protocolUnhandle).toHaveBeenCalledTimes(1)
+    expect(electronMocks.protocolUnhandle).toHaveBeenCalledWith('xingmang-canvas')
   })
 
   // yoyo 2026-11-10「素材库放开」：没开项目时只读聊天那个共享库里的图片，能列、能看、能另存，别的照旧拒。
@@ -3447,5 +3509,90 @@ describe('canvas close confirmation', () => {
     await controller.open()
     expect(electronMocks.latestBrowserWindow!.loadURL).toHaveBeenCalledWith('xingmang-canvas://app/?theme=dark')
     expect(electronMocks.browserWindowOptions).toEqual([expect.objectContaining({ backgroundColor: canvasWindowBackgroundColor })])
+  })
+
+  it('serves controlled streaming media range reads and chunked local exports, tracks active exports for G17, notifies main window, and aborts on account switch or close', async () => {
+    const videoId = 'V'.repeat(43)
+    const audioId = 'M'.repeat(43)
+    const exportedId = 'E'.repeat(43)
+    const onAssetsChanged = vi.fn()
+    const writeChunk = vi.fn(async (position: number, bytes: Buffer) => ({ writtenBytes: bytes.byteLength, totalBytes: position + bytes.byteLength }))
+    const finish = vi.fn(async () => ({
+      assetId: exportedId,
+      localUrl: `xingmang-asset://video/${exportedId}`,
+      mimeType: 'video/mp4' as const,
+      fileName: `xingmang-${exportedId}.mp4`,
+      width: 1280,
+      height: 720,
+      durationSeconds: 4.5,
+    }))
+    const abort = vi.fn(async () => undefined)
+    const videoAssets = {
+      readOwnedRange: vi.fn(async () => ({ asset: { mimeType: 'video/mp4' as const }, totalBytes: 120, bytes: Buffer.from('mp4!') })),
+      beginComposedWrite: vi.fn(async () => ({
+        assetId: exportedId,
+        maximumBytes: 512 * 1024 * 1024,
+        maximumChunkBytes: 4 * 1024 * 1024,
+        writeChunk,
+        finish,
+        abort,
+      })),
+    }
+    const audioAssets = {
+      readOwnedRange: vi.fn(async () => ({ asset: { mimeType: 'audio/mpeg' as const }, totalBytes: 64, bytes: Buffer.from('id3') })),
+    }
+    const controller = createCanvasWindowController(controllerOptions({
+      videoAssets: videoAssets as never,
+      audioAssets: audioAssets as never,
+      onAssetsChanged,
+    }))
+    await controller.open()
+
+    const readMediaRange = electronMocks.handlers.get(canvasHostChannels.readMediaRange)!
+    const beginLocalExport = electronMocks.handlers.get(canvasHostChannels.beginLocalExport)!
+    const writeLocalExportChunk = electronMocks.handlers.get(canvasHostChannels.writeLocalExportChunk)!
+    const finishLocalExport = electronMocks.handlers.get(canvasHostChannels.finishLocalExport)!
+    const abortLocalExport = electronMocks.handlers.get(canvasHostChannels.abortLocalExport)!
+
+    // Reject untrusted sender & malformed inputs.
+    expect(() => readMediaRange(trustedEvent('https://evil.example/'), { mediaType: 'video', assetId: videoId })).toThrow('已拒绝来自非画布页面的操作请求')
+    await expect(readMediaRange(trustedEvent(), { mediaType: 'image', assetId: videoId })).rejects.toThrow('画布媒体分片读取类型错误')
+
+    // Range read works for both video and audio.
+    await expect(readMediaRange(trustedEvent(), { mediaType: 'video', assetId: videoId, start: 0, end: 4 })).resolves.toMatchObject({ totalBytes: 120, mimeType: 'video/mp4' })
+    await expect(readMediaRange(trustedEvent(), { mediaType: 'audio', assetId: audioId, start: 0, end: 3 })).resolves.toMatchObject({ totalBytes: 64, mimeType: 'audio/mpeg' })
+
+    // Full local export lifecycle updates G17 busy indicator and notifies the main window.
+    expect(controller.hasActiveLocalExports()).toBe(false)
+    const started = await beginLocalExport(trustedEvent()) as { sessionId: string }
+    expect(controller.hasActiveLocalExports()).toBe(true)
+    await expect(writeLocalExportChunk(trustedEvent(), { sessionId: started.sessionId, position: 0, bytes: new Uint8Array([1, 2, 3, 4]) })).resolves.toEqual({ writtenBytes: 4, totalBytes: 4 })
+    await expect(finishLocalExport(trustedEvent(), started.sessionId)).resolves.toMatchObject({
+      assetId: exportedId,
+      localUrl: `xingmang-asset://video/${exportedId}`,
+      mimeType: 'video/mp4',
+      taskId: `local-export:${started.sessionId}`,
+      width: 1280,
+      height: 720,
+      durationSeconds: 4.5,
+    })
+    expect(controller.hasActiveLocalExports()).toBe(false)
+    expect(onAssetsChanged).toHaveBeenCalledWith({ mediaType: 'video', reason: 'created', assetId: exportedId })
+
+    // Enforces max 2 concurrent local exports and aborts cleanly on account change.
+    const s1 = await beginLocalExport(trustedEvent()) as { sessionId: string }
+    const s2 = await beginLocalExport(trustedEvent()) as { sessionId: string }
+    await expect(beginLocalExport(trustedEvent())).rejects.toThrow('同时进行的画布导出任务过多')
+    expect(controller.hasActiveLocalExports()).toBe(true)
+
+    await expect(abortLocalExport(trustedEvent(), s1.sessionId)).resolves.toEqual({ aborted: true })
+    await expect(abortLocalExport(trustedEvent(), s1.sessionId)).resolves.toEqual({ aborted: false })
+    expect(controller.hasActiveLocalExports()).toBe(true)
+
+    controller.setAccountUser(99)
+    expect(controller.hasActiveLocalExports()).toBe(false)
+    expect(abort).toHaveBeenCalledTimes(2)
+    await expect(writeLocalExportChunk(trustedEvent(), { sessionId: s2.sessionId, position: 0, bytes: new Uint8Array([1]) })).rejects.toThrow('本次导出已结束，请重新导出')
+    controller.dispose()
   })
 })

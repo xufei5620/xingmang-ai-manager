@@ -49,6 +49,8 @@ export interface VideoStudioPageProps {
   site: ChatSite
   access: VideoStudioAccess
   active?: boolean
+  /** 后台保活运转时传 false：保留全部 hook、进度监听、落盘与退出守卫，但不输出 DOM 以免与其他项目冲突。 */
+  visible?: boolean
   onLogin?: () => void
   onOpenAccount?: (tab: 'recharge' | 'keys') => void
   /** 开着的是哪一条视频：从哪读、改了存到哪（useVideoStudioLibrary 的 source）。换一条视频时外面按编号换 key，这里重新挂。 */
@@ -95,8 +97,9 @@ type Confirmation = { kind: 'generate', ids: string[] } | { kind: 'plan' } | { k
  * 「重命名」「删除此视频」在外面那一条顶栏上，这里不再有整页的大标题、「新建一条」「重新开始」和草稿箱：
  * 每一条视频都是左边那一列里的一行。
  */
-export function VideoStudioPage({ bridge, accountScope, site, access, active = true, onLogin, onOpenAccount, source, onBusyChange, library, defaultCollapseIdea = false, options }: VideoStudioPageProps) {
+export function VideoStudioPage({ bridge, accountScope, site, access, active = true, visible = true, onLogin, onOpenAccount, source, onBusyChange, library, defaultCollapseIdea = false, options }: VideoStudioPageProps) {
   if (access !== 'ready') {
+    if (!visible) return null
     return <section className="v2-page video-studio" data-page-id="video" data-testid="page-video">
       {access === 'guest'
         ? <Empty icon={Clapperboard} title="登录后可用" description="生成视频将使用星芒账号的额度，请先登录。" action={onLogin && <Button variant="primary" onClick={onLogin} testId="video-login">登录</Button>} testId="video-guest" />
@@ -106,23 +109,31 @@ export function VideoStudioPage({ bridge, accountScope, site, access, active = t
           : <Empty icon={Clapperboard} title="当前账号无法使用视频剪辑" description="当前账号暂不支持视频剪辑，如有疑问，请联系客服。" testId="video-unsupported" />}
     </section>
   }
-  return <VideoStudioWorkspace bridge={bridge} accountScope={accountScope} site={site} active={active} onOpenAccount={onOpenAccount} source={source} onBusyChange={onBusyChange} library={library} defaultCollapseIdea={defaultCollapseIdea} options={options} />
+  return <VideoStudioWorkspace bridge={bridge} accountScope={accountScope} site={site} active={active} visible={visible} onOpenAccount={onOpenAccount} source={source} onBusyChange={onBusyChange} library={library} defaultCollapseIdea={defaultCollapseIdea} options={options} />
 }
 
-function VideoStudioWorkspace({ bridge, accountScope, site, active, onOpenAccount, source, onBusyChange, library, defaultCollapseIdea = false, options }: Omit<VideoStudioPageProps, 'access' | 'onLogin'> & { active: boolean }) {
+function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onOpenAccount, source, onBusyChange, library, defaultCollapseIdea = false, options }: Omit<VideoStudioPageProps, 'access' | 'onLogin'> & { active: boolean, visible: boolean }) {
   const studio = useVideoStudio(bridge, source, site, true, options)
-  useEffect(() => { onBusyChange?.(studio.busy) }, [studio.busy])
-  useEffect(() => () => onBusyChange?.(false), [])
+  const onBusyChangeRef = useRef(onBusyChange)
+  onBusyChangeRef.current = onBusyChange
+  useEffect(() => { onBusyChangeRef.current?.(studio.busy) }, [studio.busy])
+  useEffect(() => () => onBusyChangeRef.current?.(false), [])
   // 确认框「每段单独计费」后面报一句当前余额（yoyo 2026-10-29 批的字「余额改」，#1406 P2-1）。读不到就不写这句，
   // 同充值页卡头。
   // 只挑余额本身：转圈、更新时间这些每次刷新都变，订阅整份会让这一页去过以后藏着也跟着重画（R8）。
   const balance = useSharedBalanceSelector((state) => state.scope === accountScope ? state.balance : null)
   // 余额前面再报「预计约 $x」（#1406 P2-1 后半）：页面一露面就读好价目，确认框打开时已经在手上；放久了打开确认框时再读一次。
-  const prices = useVideoStudioPriceList(bridge, accountScope, active)
+  const prices = useVideoStudioPriceList(bridge, accountScope, active && visible)
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null)
   // 「AI 生成图片」点的是哪个镜头：出图框开着时是它的编号（融合第 4 步）。镜头被删了，框跟着关。
   const [drawTarget, setDrawTarget] = useState<string | null>(null)
   const [previewClip, setPreviewClip] = useState<{ assetId: string, title: string, poster?: string } | null>(null)
+  useEffect(() => {
+    if (visible) return
+    setConfirmation(null)
+    setDrawTarget(null)
+    setPreviewClip(null)
+  }, [visible])
   const { project } = studio
   const { settings, shots, exported } = project
   const hasShots = shots.length > 0
@@ -142,6 +153,8 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, onOpenAccoun
   useEffect(() => {
     if (ideaBodyRef.current) ideaBodyRef.current.inert = collapsed
   }, [collapsed])
+  // 几条视频同时挂着时，不在前面的那几条不画出来；放在所有 hook 之后，切换时 hook 个数才不变。
+  if (!visible) return null
   const ideaSummaryText = [
     videoIdeaSummaryExcerpt(settings.idea),
     videoStudioAspectNames[settings.aspect],

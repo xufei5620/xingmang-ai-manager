@@ -44,13 +44,22 @@ describe('ChatVideoClip', () => {
     expect(text(html)).toContain('1280 × 720 · 5 秒')
   })
 
-  it('offers 添加到视频, save and the more menu under a finished clip', () => {
-    const html = renderToStaticMarkup(<ChatVideoClip clip={clip} films={films} onCompose={nothing} onSave={nothing} onOpen={nothing} />)
+  it('offers 添加到视频, 添加到画布, save and the more menu under a finished clip when canvas projects are provided', () => {
+    const canvasProjects = [{ id: 'p1', title: '双 11 主图', detail: '今天 10:00 修改' }]
+    const html = renderToStaticMarkup(<ChatVideoClip clip={clip} films={films} canvasProjects={canvasProjects} onCompose={nothing} onAddToCanvas={nothing} onSave={nothing} onOpen={nothing} />)
     expect(text(html)).toContain('添加到视频')
+    expect(text(html)).toContain('添加到画布')
     expect(html).toContain('data-testid="chat-video-compose"')
+    expect(html).toContain('data-testid="chat-video-canvas"')
+    expect(html).toContain('title="将此视频添加到画布项目的素材库"')
+    expect(html.indexOf('chat-video-compose')).toBeLessThan(html.indexOf('chat-video-canvas'))
+    expect(html.indexOf('chat-video-canvas')).toBeLessThan(html.indexOf('chat-video-save'))
     expect(html).toContain('data-testid="chat-video-save"')
     expect(html).toContain('aria-label="另存视频"')
     expect(html).toContain('data-testid="chat-video-menu"')
+    // 未提供画布项目清单时保持原有三项，不影响独立预览与旧用法。
+    const withoutCanvas = renderToStaticMarkup(<ChatVideoClip clip={clip} films={films} onCompose={nothing} onSave={nothing} onOpen={nothing} />)
+    expect(withoutCanvas).not.toContain('chat-video-canvas')
   })
 
   it('leaves 添加到视频 out when this account cannot make videos, and keeps save and open', () => {

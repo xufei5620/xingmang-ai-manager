@@ -55,7 +55,7 @@ export function portableImageEditMask(mask: ImageEditMask): ImageEditMask {
 export const imageEditMaskUnsupportedModelMessage = '当前模型尚未接通蒙版局部修改，请选择支持的 GPT Image 模型；不会改为整图生成'
 
 export function imageEditMaskModelSupported(model: string): boolean {
-  return ['gpt-image-2', 'gpt-image-2-2026-04-21'].includes(model)
+  return ['gpt-image-2', 'gpt-image-2-2026-04-21'].includes(model.trim())
 }
 
 export function readImageEditMaskPixel(raster: ImageEditMaskRaster, x: number, y: number): boolean {

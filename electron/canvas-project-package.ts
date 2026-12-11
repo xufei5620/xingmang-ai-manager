@@ -11,6 +11,62 @@ const assetIdPattern = /^[A-Za-z0-9_-]{43}$/
 const forbiddenKey = /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|cookie|secret|password)/i
 const unsafeLocation = /^(?:[a-zA-Z]:[\\/]|\\\\|\/|https?:|data:|file:)/i
 
+export interface PersistedTimelineClip {
+  id: string
+  sourceNodeId?: string
+  takeId?: string
+  assetId?: string
+  mediaKind: 'video' | 'image'
+  label: string
+  startSeconds: number
+  durationSeconds: number
+  sourceDurationSeconds?: number
+  trimInSeconds: number
+  trimOutSeconds: number
+  linkMode?: 'slot-preserving' | 'follow-duration' | 'unlinked'
+  gain?: number
+  muted?: boolean
+  borrowed?: boolean
+  requestId?: string
+  unconfirmed?: boolean
+  unrecorded?: boolean
+  transitionOut?: { kind: 'cut' | 'dissolve' | 'fade-black'; durationSeconds: number }
+}
+
+export interface PersistedTimelineSubtitle {
+  id: string
+  clipId?: string
+  text: string
+  startSeconds: number
+  durationSeconds: number
+  position?: 'bottom' | 'center' | 'top'
+  size?: 'sm' | 'md' | 'lg'
+}
+
+export interface PersistedTimelineAudioClip {
+  id: string
+  track: 'a1-voice' | 'a2-music'
+  assetId?: string
+  label: string
+  startSeconds: number
+  durationSeconds: number
+  trimInSeconds?: number
+  gain: number
+  muted?: boolean
+  fadeOutSeconds?: number
+}
+
+export interface PersistedWorkflowSequence {
+  id: string
+  name: string
+  aspectRatio: '16:9' | '9:16' | '1:1' | '4:3' | '3:4'
+  fps: number
+  clips: PersistedTimelineClip[]
+  subtitles?: PersistedTimelineSubtitle[]
+  audioClips?: PersistedTimelineAudioClip[]
+  exportedAssetId?: string
+}
+
 export interface CanvasProjectAssetSource {
   asset: AiStoredAsset
   bytes: Buffer
@@ -212,6 +268,149 @@ function validateWorkflowNode(value: unknown, assetIds: Set<string>, nodeIds: Se
   }
 }
 
+const maximumSequences = 16
+const maximumSequenceClips = 256
+const maximumSequenceSubtitles = 512
+const maximumSequenceAudioClips = 64
+const maximumTimelineSeconds = 86_400
+const allowedSequenceAspectRatios = new Set(['16:9', '9:16', '1:1', '4:3', '3:4'])
+const allowedTimelineLinkModes = new Set(['slot-preserving', 'follow-duration', 'unlinked'])
+const allowedTransitionKinds = new Set(['cut', 'dissolve', 'fade-black'])
+const allowedSubtitlePositions = new Set(['bottom', 'center', 'top'])
+const allowedSubtitleSizes = new Set(['sm', 'md', 'lg'])
+
+function safeIdentifier(value: unknown, maximum: number): value is string {
+  return safeString(value, maximum) && !unsafeLocation.test(value)
+}
+
+function finiteInRange(value: unknown, minimum: number, maximum: number, strictlyGreater = false): value is number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return false
+  return strictlyGreater ? value > minimum && value <= maximum : value >= minimum && value <= maximum
+}
+
+function validateTimelineClip(value: unknown, clipIds: Set<string>, assetIds: Set<string>): void {
+  if (!isRecord(value)) throw new Error('画布项目时间轴片段格式错误')
+  assertAllowedKeys(value, [
+    'id', 'sourceNodeId', 'takeId', 'assetId', 'mediaKind', 'label',
+    'startSeconds', 'durationSeconds', 'sourceDurationSeconds', 'trimInSeconds', 'trimOutSeconds',
+    'linkMode', 'gain', 'muted', 'borrowed', 'requestId', 'unconfirmed', 'unrecorded', 'transitionOut',
+  ], '画布项目时间轴片段')
+  if (!safeIdentifier(value.id, 128) || clipIds.has(value.id)) throw new Error('画布项目时间轴片段标识错误')
+  clipIds.add(value.id)
+  if (value.sourceNodeId !== undefined && !safeIdentifier(value.sourceNodeId, 256)) throw new Error('画布项目时间轴片段来源节点标识错误')
+  if (value.takeId !== undefined && !safeIdentifier(value.takeId, 128)) throw new Error('画布项目时间轴片段版本标识错误')
+  if (value.mediaKind !== 'video' && value.mediaKind !== 'image') throw new Error('画布项目时间轴片段媒体类型错误')
+  if (value.assetId !== undefined) {
+    if (typeof value.assetId !== 'string' || !assetIdPattern.test(value.assetId)) throw new Error('画布项目时间轴片段资产标识错误')
+    if (value.mediaKind === 'image') assetIds.add(value.assetId)
+  }
+  if (!safeIdentifier(value.label, 160)) throw new Error('画布项目时间轴片段名称错误')
+  if (!finiteInRange(value.startSeconds, 0, maximumTimelineSeconds)) throw new Error('画布项目时间轴片段起点时间错误')
+  if (!finiteInRange(value.durationSeconds, 0, maximumTimelineSeconds, true)) throw new Error('画布项目时间轴片段时长错误')
+  if (value.sourceDurationSeconds !== undefined && !finiteInRange(value.sourceDurationSeconds, 0, maximumTimelineSeconds, true)) {
+    throw new Error('画布项目时间轴片段原始时长错误')
+  }
+  if (!finiteInRange(value.trimInSeconds, 0, maximumTimelineSeconds) || !finiteInRange(value.trimOutSeconds, 0, maximumTimelineSeconds)) {
+    throw new Error('画布项目时间轴片段裁剪时间错误')
+  }
+  if (value.linkMode !== undefined && (typeof value.linkMode !== 'string' || !allowedTimelineLinkModes.has(value.linkMode))) {
+    throw new Error('画布项目时间轴片段联动模式错误')
+  }
+  if (value.gain !== undefined && !finiteInRange(value.gain, 0, 2)) throw new Error('画布项目时间轴片段音量错误')
+  for (const flag of [value.muted, value.borrowed, value.unconfirmed, value.unrecorded]) {
+    if (flag !== undefined && typeof flag !== 'boolean') throw new Error('画布项目时间轴片段标记错误')
+  }
+  if (value.requestId !== undefined && !safeIdentifier(value.requestId, 160)) throw new Error('画布项目时间轴片段请求标识错误')
+  if (value.transitionOut !== undefined) {
+    if (!isRecord(value.transitionOut)) throw new Error('画布项目时间轴转场格式错误')
+    assertAllowedKeys(value.transitionOut, ['kind', 'durationSeconds'], '画布项目时间轴转场')
+    if (typeof value.transitionOut.kind !== 'string' || !allowedTransitionKinds.has(value.transitionOut.kind)) {
+      throw new Error('画布项目时间轴转场类型错误')
+    }
+    if (!finiteInRange(value.transitionOut.durationSeconds, 0, 5)) throw new Error('画布项目时间轴转场时长错误')
+  }
+}
+
+function validateTimelineSubtitle(value: unknown, subtitleIds: Set<string>): void {
+  if (!isRecord(value)) throw new Error('画布项目时间轴字幕格式错误')
+  assertAllowedKeys(value, ['id', 'clipId', 'text', 'startSeconds', 'durationSeconds', 'position', 'size'], '画布项目时间轴字幕')
+  if (!safeIdentifier(value.id, 128) || subtitleIds.has(value.id)) throw new Error('画布项目时间轴字幕标识错误')
+  subtitleIds.add(value.id)
+  if (value.clipId !== undefined && !safeIdentifier(value.clipId, 128)) throw new Error('画布项目时间轴字幕关联片段标识错误')
+  if (!safeString(value.text, 2_000, true)) throw new Error('画布项目时间轴字幕文本错误')
+  if (!finiteInRange(value.startSeconds, 0, maximumTimelineSeconds)) throw new Error('画布项目时间轴字幕起点时间错误')
+  if (!finiteInRange(value.durationSeconds, 0, maximumTimelineSeconds, true)) throw new Error('画布项目时间轴字幕时长错误')
+  if (value.position !== undefined && (typeof value.position !== 'string' || !allowedSubtitlePositions.has(value.position))) {
+    throw new Error('画布项目时间轴字幕位置错误')
+  }
+  if (value.size !== undefined && (typeof value.size !== 'string' || !allowedSubtitleSizes.has(value.size))) {
+    throw new Error('画布项目时间轴字幕字号错误')
+  }
+}
+
+function validateTimelineAudioClip(value: unknown, audioIds: Set<string>): void {
+  if (!isRecord(value)) throw new Error('画布项目时间轴音频格式错误')
+  assertAllowedKeys(value, ['id', 'track', 'assetId', 'label', 'startSeconds', 'durationSeconds', 'trimInSeconds', 'gain', 'muted', 'fadeOutSeconds'], '画布项目时间轴音频')
+  if (!safeIdentifier(value.id, 128) || audioIds.has(value.id)) throw new Error('画布项目时间轴音频标识错误')
+  audioIds.add(value.id)
+  if (value.track !== 'a1-voice' && value.track !== 'a2-music') throw new Error('画布项目时间轴音轨类型错误')
+  if (value.assetId !== undefined && (typeof value.assetId !== 'string' || !assetIdPattern.test(value.assetId))) {
+    throw new Error('画布项目时间轴音频资产标识错误')
+  }
+  if (!safeIdentifier(value.label, 160)) throw new Error('画布项目时间轴音频名称错误')
+  if (!finiteInRange(value.startSeconds, 0, maximumTimelineSeconds)) throw new Error('画布项目时间轴音频起点时间错误')
+  if (!finiteInRange(value.durationSeconds, 0, maximumTimelineSeconds, true)) throw new Error('画布项目时间轴音频时长错误')
+  if (value.trimInSeconds !== undefined && !finiteInRange(value.trimInSeconds, 0, maximumTimelineSeconds)) {
+    throw new Error('画布项目时间轴音频裁剪时间错误')
+  }
+  if (!finiteInRange(value.gain, 0, 2)) throw new Error('画布项目时间轴音频音量错误')
+  if (value.muted !== undefined && typeof value.muted !== 'boolean') throw new Error('画布项目时间轴音频静音标记错误')
+  if (value.fadeOutSeconds !== undefined && !finiteInRange(value.fadeOutSeconds, 0, 10)) throw new Error('画布项目时间轴音频淡出时长错误')
+}
+
+function validateWorkflowSequences(raw: Record<string, unknown>, assetIds: Set<string>): void {
+  const sequenceIds = new Set<string>()
+  if (raw.sequences !== undefined) {
+    if (!Array.isArray(raw.sequences) || raw.sequences.length > maximumSequences) throw new Error('画布项目时间轴序列数量超出安全上限')
+    for (const sequence of raw.sequences) {
+      if (!isRecord(sequence)) throw new Error('画布项目时间轴序列格式错误')
+      assertAllowedKeys(sequence, ['id', 'name', 'aspectRatio', 'fps', 'clips', 'subtitles', 'audioClips', 'exportedAssetId'], '画布项目时间轴序列')
+      if (!safeIdentifier(sequence.id, 128) || sequenceIds.has(sequence.id)) throw new Error('画布项目时间轴序列标识错误')
+      sequenceIds.add(sequence.id)
+      if (!safeIdentifier(sequence.name, 160)) throw new Error('画布项目时间轴序列名称错误')
+      if (typeof sequence.aspectRatio !== 'string' || !allowedSequenceAspectRatios.has(sequence.aspectRatio)) {
+        throw new Error('画布项目时间轴画面比例错误')
+      }
+      if (!finiteInRange(sequence.fps, 15, 60)) throw new Error('画布项目时间轴帧率错误')
+      if (!Array.isArray(sequence.clips) || sequence.clips.length > maximumSequenceClips) throw new Error('画布项目时间轴片段数量超出安全上限')
+      const clipIds = new Set<string>()
+      for (const clip of sequence.clips) validateTimelineClip(clip, clipIds, assetIds)
+      if (sequence.subtitles !== undefined) {
+        if (!Array.isArray(sequence.subtitles) || sequence.subtitles.length > maximumSequenceSubtitles) {
+          throw new Error('画布项目时间轴字幕数量超出安全上限')
+        }
+        const subtitleIds = new Set<string>()
+        for (const subtitle of sequence.subtitles) validateTimelineSubtitle(subtitle, subtitleIds)
+      }
+      if (sequence.audioClips !== undefined) {
+        if (!Array.isArray(sequence.audioClips) || sequence.audioClips.length > maximumSequenceAudioClips) {
+          throw new Error('画布项目时间轴音频数量超出安全上限')
+        }
+        const audioIds = new Set<string>()
+        for (const audioClip of sequence.audioClips) validateTimelineAudioClip(audioClip, audioIds)
+      }
+      if (sequence.exportedAssetId !== undefined && (typeof sequence.exportedAssetId !== 'string' || !assetIdPattern.test(sequence.exportedAssetId))) {
+        throw new Error('画布项目时间轴成片资产标识错误')
+      }
+    }
+  }
+  if (raw.activeSequenceId !== undefined) {
+    if (!safeIdentifier(raw.activeSequenceId, 128) || !sequenceIds.has(raw.activeSequenceId)) {
+      throw new Error('画布项目当前激活序列标识错误')
+    }
+  }
+}
+
 export function parseCanvasProjectWorkflow(content: string): { workflow: Record<string, unknown>; assetIds: string[] } {
   if (typeof content !== 'string' || content.length === 0 || utf8Size(content) > maximumWorkflowBytes) throw new Error('画布项目工作流超出安全上限')
   let raw: unknown
@@ -221,7 +420,7 @@ export function parseCanvasProjectWorkflow(content: string): { workflow: Record<
     throw new Error('画布项目工作流不是有效 JSON')
   }
   if (!isRecord(raw)) throw new Error('画布项目工作流格式错误')
-  assertAllowedKeys(raw, ['schemaVersion', 'name', 'viewport', 'mediaGroups', 'nodes', 'edges'], '画布项目工作流')
+  assertAllowedKeys(raw, ['schemaVersion', 'name', 'viewport', 'mediaGroups', 'nodes', 'edges', 'sequences', 'activeSequenceId'], '画布项目工作流')
   if (raw.schemaVersion !== 2 || !safeString(raw.name, 256) || !Array.isArray(raw.nodes) || !Array.isArray(raw.edges)) throw new Error('画布项目工作流格式错误')
   if (raw.nodes.length > 5_000 || raw.edges.length > 20_000) throw new Error('画布项目图规模超出安全上限')
   if (raw.viewport !== undefined) {
@@ -257,6 +456,7 @@ export function parseCanvasProjectWorkflow(content: string): { workflow: Record<
     if (![edge.source, edge.sourceHandle, edge.target, edge.targetHandle].every((entry) => safeString(entry, 256))) throw new Error('画布项目连线字段错误')
     if (!nodeIds.has(edge.source as string) || !nodeIds.has(edge.target as string)) throw new Error('画布项目连线引用不存在的节点')
   }
+  validateWorkflowSequences(raw, assetIds)
   return { workflow: raw, assetIds: [...assetIds] }
 }
 
@@ -373,7 +573,7 @@ function remapValue(value: unknown, mappings: ReadonlyMap<string, string>): unkn
   if (!isRecord(value)) return value
   const result: Record<string, unknown> = {}
   for (const [key, entry] of Object.entries(value)) {
-    if ((key === 'assetId' || key === 'adoptedAssetId') && typeof entry === 'string') {
+    if ((key === 'assetId' || key === 'adoptedAssetId' || key === 'exportedAssetId') && typeof entry === 'string') {
       result[key] = mappings.get(entry) ?? entry
     } else if (key === 'candidateAssetIds' && Array.isArray(entry)) {
       result[key] = entry.map((assetId) => typeof assetId === 'string' ? mappings.get(assetId) ?? assetId : assetId)

@@ -5506,7 +5506,7 @@ test('a video opened from the library plays in the page, leads back to its film 
     const detail = page.getByTestId('create-library-detail')
     await detail.getByRole('heading', { name: '橘猫回家', exact: true }).waitFor()
     await detail.getByText('出自视频「橘猫回家」 · 今天 11:15 · 1280 × 720', { exact: true }).waitFor()
-    assert.deepEqual(await detail.locator('footer').getByRole('button').allTextContents(), ['添加到视频', '另存视频', '用播放器打开'])
+    assert.deepEqual(await detail.locator('footer').getByRole('button').allTextContents(), ['添加到视频', '添加到画布', '另存视频', '用播放器打开'])
     await detail.getByTestId('create-library-save-video').click()
     await waitForToast(page, '视频已保存')
     // 另存时先填好的文件名是那条视频的名字。
@@ -5905,7 +5905,7 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
     // 「变清晰」（全面方案第 26 件）跟在「添加到画布」后面。
     assert.deepEqual(await page.locator('.chat-asset-actions').first().locator('button').evaluateAll((buttons) => buttons.map((button) => button.getAttribute('data-testid').replace(/^(chat-message-(?:retry|delete))-.+$/, '$1'))),
       ['chat-asset-reuse', 'chat-asset-animate', 'chat-asset-canvas', 'chat-asset-upscale-button', 'chat-asset-copy', 'chat-asset-save', 'chat-asset-menu', 'chat-message-retry', 'chat-message-delete'])
-    assert.deepEqual(await fixtureCalls(page, 'addImageToCanvasProject'), [])
+    assert.deepEqual(await fixtureCalls(page, 'addMediaToCanvasProject'), [])
 
     // 菜单：标题、「新建画布项目」、左边那一列里的画布项目和各自什么时候改的。
     await add.click()
@@ -5914,11 +5914,11 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
     await menu.getByText('选择要添加到的画布项目', { exact: true }).waitFor()
     assert.deepEqual(await menu.getByRole('menuitem').allTextContents(), ['新建画布项目', '双 11 主图今天 10:00 修改', '门店海报11 月 11 日 12:00 修改'])
 
-    // 选了现成的项目：只交图片编号和项目编号；提示上带「打开画布」，点了把画布开在那个项目上。
+    // 选了现成的项目：只交媒体类型、素材编号和项目编号；提示上带「打开画布」，点了把画布开在那个项目上。
     await page.getByTestId('chat-asset-canvas-fixture-canvas-poster').click()
     const toasts = page.locator('.xm-toasts').getByRole('status')
     await toasts.getByText('已添加到画布项目「双 11 主图」的素材库', { exact: true }).waitFor()
-    assert.deepEqual(await fixtureCalls(page, 'addImageToCanvasProject'), [[{ assetId: generated, projectId: 'fixture-canvas-poster' }]])
+    assert.deepEqual(await fixtureCalls(page, 'addMediaToCanvasProject'), [[{ mediaType: 'image', assetId: generated, projectId: 'fixture-canvas-poster' }]])
     assert.deepEqual(await fixtureCalls(page, 'openCanvasProject'), [])
     await toasts.getByRole('button', { name: '打开画布', exact: true }).click()
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'openCanvasProject'))
@@ -5929,7 +5929,7 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
     await add.click()
     await page.getByTestId('chat-asset-canvas-new').click()
     await toasts.getByText('已新建画布项目「一只橘猫坐在窗台上，午后阳光，水彩风格」，并将此图添加到其素材库', { exact: true }).waitFor()
-    assert.deepEqual((await fixtureCalls(page, 'addImageToCanvasProject')).at(-1), [{ assetId: generated, newProjectName: '一只橘猫坐在窗台上，午后阳光，水彩风格' }])
+    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'image', assetId: generated, newProjectName: '一只橘猫坐在窗台上，午后阳光，水彩风格' }])
     await page.getByTestId('create-item-canvas-fixture-canvas-new-3').waitFor()
     assert.equal(await page.getByTestId('create-item-canvas-fixture-canvas-new-3').textContent(), '一只橘猫坐在窗台上，午后阳光，水彩风格画布项目')
     // 菜单里也跟着多一项。
@@ -5938,7 +5938,7 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
     await page.keyboard.press('Escape')
 
     // 没添加成：主进程说的中文原话上屏；说的是英文（系统的报错）就换成兜底句。
-    await page.evaluate(() => { window.v2Test.fail = 'addImageToCanvasProject'; window.v2Test.failMessage = '该画布项目的工作文件夹当前无法访问，图片未添加。' })
+    await page.evaluate(() => { window.v2Test.fail = 'addMediaToCanvasProject'; window.v2Test.failMessage = '该画布项目的工作文件夹当前无法访问，图片未添加。' })
     await add.click()
     await page.getByTestId('chat-asset-canvas-fixture-canvas-old').click()
     await toasts.getByText('该画布项目的工作文件夹当前无法访问，图片未添加。', { exact: true }).waitFor()
@@ -5961,13 +5961,13 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
     await menu.waitFor()
     await page.getByTestId('create-library-canvas-fixture-canvas-old').click()
     await toasts.getByText('已添加到画布项目「门店海报」的素材库', { exact: true }).waitFor()
-    assert.deepEqual((await fixtureCalls(page, 'addImageToCanvasProject')).at(-1), [{ assetId: libraryPoster, projectId: 'fixture-canvas-old' }])
+    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'image', assetId: libraryPoster, projectId: 'fixture-canvas-old' }])
     assert.equal(await detail.count(), 1)
     // 新建时的名字取这张图记着的那句描述。
     await addFromLibrary.click()
     await page.getByTestId('create-library-canvas-new').click()
     await toasts.getByText('已新建画布项目「双 11 促销海报，红金配色」，并将此图添加到其素材库', { exact: true }).waitFor()
-    assert.deepEqual((await fixtureCalls(page, 'addImageToCanvasProject')).at(-1), [{ assetId: libraryPoster, newProjectName: '双 11 促销海报，红金配色' }])
+    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'image', assetId: libraryPoster, newProjectName: '双 11 促销海报，红金配色' }])
     await page.keyboard.press('Escape')
     await detail.waitFor({ state: 'detached' })
     // 小框开着时右下角的提示在弹窗后面、点不到（「添加到视频」的「查看」也一样）；提示带按钮不会自己消失，
@@ -5977,17 +5977,67 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
     await page.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'openCanvasProject').length > count, openedBefore)
     assert.match((await fixtureCalls(page, 'openCanvasProject')).at(-1)[0], /^fixture-canvas-new-\d+$/)
 
-    // 没记着描述的图：新项目叫「未命名项目」。视频下面没有这个按钮。
+    // 没记着描述的图：新项目叫「未命名项目」。
     await pane.getByTestId(`create-library-item-${libraryCat}`).click()
     await detail.getByTestId('create-library-canvas').click()
     await page.getByTestId('create-library-canvas-new').click()
     await toasts.getByText('已新建画布项目「未命名项目」，并将此图添加到其素材库', { exact: true }).waitFor()
-    assert.deepEqual((await fixtureCalls(page, 'addImageToCanvasProject')).at(-1), [{ assetId: libraryCat, newProjectName: '未命名项目' }])
+    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'image', assetId: libraryCat, newProjectName: '未命名项目' }])
     await page.keyboard.press('Escape')
     await detail.waitFor({ state: 'detached' })
+
+    // Phase 4：作品库里的视频同样支持「添加到画布」，走 mediaType='video' 且 Toast 带「打开画布」。
     await pane.getByTestId(`create-library-item-${libraryClip}`).click()
     await detail.getByTestId('create-library-save-video').waitFor()
-    assert.equal(await detail.getByTestId('create-library-canvas').count(), 0)
+    const addVideoFromLibrary = detail.getByTestId('create-library-canvas')
+    await addVideoFromLibrary.waitFor()
+    assert.equal(await addVideoFromLibrary.getAttribute('title'), '将此视频添加到画布项目的素材库')
+    await addVideoFromLibrary.click()
+    await page.getByTestId('create-library-canvas-fixture-canvas-poster').click()
+    await toasts.getByText('已添加到画布项目「双 11 主图」的素材库', { exact: true }).waitFor()
+    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'video', assetId: libraryClip, projectId: 'fixture-canvas-poster' }])
+    await page.keyboard.press('Escape')
+    await detail.waitFor({ state: 'detached' })
+    const openedBeforeVideoToast = (await fixtureCalls(page, 'openCanvasProject')).length
+    await toasts.filter({ hasText: '已添加到画布项目「双 11 主图」的素材库' }).getByRole('button', { name: '打开画布', exact: true }).click()
+    await page.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'openCanvasProject').length > count, openedBeforeVideoToast)
+    assert.equal((await fixtureCalls(page, 'openCanvasProject')).at(-1)[0], 'fixture-canvas-poster')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('Phase 4: chat video adds to canvas and video project opens losslessly in unified studio with 5A fallback', async () => {
+  const page = await openCreate('videoFilms=library&chatVideo=1&canvasProjects=1')
+  try {
+    await page.getByTestId('nav-chat').click()
+    await page.waitForFunction(() => document.querySelector('[data-testid=chat-model]')?.dataset.preparing === 'false')
+    await page.getByTestId('chat-mode').getByRole('button', { name: '视频生成', exact: true }).click()
+    await page.waitForFunction(() => document.querySelector('[data-testid=chat-model]')?.dataset.model === 'grok-imagine-video-1.5')
+    await makeChatVideo(page, '雨夜街头霓虹')
+    const chatVideoAssetId = (await fixtureCalls(page, 'generateAiVideo')).at(-1)[0].requestId.replace(/[^A-Za-z0-9_-]/g, '').padEnd(43, 'c').slice(0, 43)
+    const addChatVideo = page.getByTestId('chat-video-canvas')
+    await addChatVideo.waitFor()
+    assert.equal(await addChatVideo.getAttribute('title'), '将此视频添加到画布项目的素材库')
+    await addChatVideo.click()
+    await page.getByTestId('chat-video-canvas-new').click()
+    const toasts = page.locator('.xm-toasts').getByRole('status')
+    await toasts.getByText('已新建画布项目「雨夜街头霓虹」，并将此视频添加到其素材库', { exact: true }).waitFor()
+    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'video', assetId: chatVideoAssetId, newProjectName: '雨夜街头霓虹' }])
+
+    // 决策 5A：视频项目顶栏提供「在创作工坊中打开」，无损转入统一创作工坊且保留原视频工程不删不改。
+    await page.getByTestId('create-item-video-fixture-film-cat').click()
+    await page.getByTestId('create-video-pane').waitFor()
+    const openInStudio = page.getByTestId('create-video-open-canvas')
+    await openInStudio.waitFor()
+    assert.equal((await openInStudio.textContent()).trim(), '在创作工坊中打开')
+    await openInStudio.click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'openVideoProjectInCanvas'))
+    const [handoffCall] = (await fixtureCalls(page, 'openVideoProjectInCanvas')).at(-1)
+    assert.equal(handoffCall.projectKey, 'fixture-film-cat')
+    assert.equal(handoffCall.name, '橘猫回家')
+    assert.ok(Array.isArray(handoffCall.project.shots) && handoffCall.project.shots.length > 0)
+    assert.equal(await page.getByTestId('create-video-name').textContent(), '橘猫回家')
+    await page.getByTestId('create-item-video-fixture-film-cat').waitFor()
     await clean(page)
   } finally { await page.close() }
 })

@@ -12,6 +12,7 @@ import {
   type BoundedOperationHandle,
 } from './bounded-operation-queue'
 import { AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE, AI_IMAGE_KEPT_UNSAVED_ERROR_CODE, describeAiAssetDownloadFailure, inspectAiImage, type AiAssetDownloadFailureDetail, type AiRemoteDownloadOptions } from './ai-asset-store'
+import { imageEditMaskUnsupportedMessage } from './ai-image-model-catalog'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { readBoundedResponseBytes } from './bounded-response'
 import type { ChatCredentialCoordinator } from './chat-credential-coordinator'
@@ -601,7 +602,13 @@ export function createAiImageService(options: {
     progress?: AiOperationProgressObserver,
   ): Promise<GeneratedAiAsset[]> {
     const capability = resolveAiModelCapability(input.model)
-    if (capability.kind !== 'image' || !capability.supportsEdits) {
+    if (capability.kind !== 'image') {
+      throw new Error('当前模型不支持图片编辑，请换用支持编辑的图像模型')
+    }
+    if (input.mask && !capability.supportsMask) {
+      throw new Error(imageEditMaskUnsupportedMessage)
+    }
+    if (!capability.supportsEdits) {
       throw new Error('当前模型不支持图片编辑，请换用支持编辑的图像模型')
     }
     const fields = buildImageGenerationRequest(input)
@@ -672,7 +679,7 @@ export function createAiImageService(options: {
     progress?: AiOperationProgressObserver,
   ): Promise<GeneratedAiAsset[]> {
     const sourceAssetIds = requiredSourceAssetIds(input.sourceAssetIds)
-    if (input.mask) throw new Error('当前模型尚未接通蒙版局部修改，请选择支持的 GPT Image 模型；不会改为整图生成')
+    if (input.mask) throw new Error(imageEditMaskUnsupportedMessage)
     return runImageOperation(senderId, input, async (credential, signal, markDispatched) => {
       const references: string[] = []
       let sourceBytes = 0

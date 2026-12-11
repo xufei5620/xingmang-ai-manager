@@ -4,7 +4,7 @@ import type { AiLibraryEntry, AiVideoClip } from '../../../../electron/ipc-contr
 import { assetThumbnailUrl } from '../../../../electron/asset-thumbnail'
 import type { VideoStudioItem } from '../video-studio/library'
 import { createVideoStudioProject } from '../video-studio/project'
-import { CanvasProjectWorksView, CreateLibraryPane, LibraryDetail, LibraryPicker, type CreateLibraryActions } from './CreateLibrary'
+import { CanvasProjectWorksView, CreateLibraryPane, LibraryDetail, LibraryPicker, type CreateLibraryActions, type LibraryDisplayEntry } from './CreateLibrary'
 import type { CanvasIntakeProject } from './canvas-intake'
 import type { LibraryOrigin } from './library'
 import type { CreateLibrary } from './useCreateLibrary'
@@ -134,7 +134,7 @@ describe('the library on the create page', () => {
 describe('one piece opened from the library', () => {
   const chatOrigin: LibraryOrigin = { from: 'chat', id: 'c1', title: '橘猫的一天', prompt: '一只橘猫坐在窗台上', width: 1024, height: 1024 }
 
-  function detail(entry: AiLibraryEntry, origin: LibraryOrigin | undefined, more: { film?: boolean, videoReady?: boolean, originLink?: boolean, canvasProjects?: readonly CanvasIntakeProject[] } = {}) {
+  function detail(entry: LibraryDisplayEntry, origin: LibraryOrigin | undefined, more: { film?: boolean, videoReady?: boolean, originLink?: boolean, canvasProjects?: readonly CanvasIntakeProject[] } = {}) {
     return renderToStaticMarkup(<LibraryDetail entry={entry} origin={origin} film={more.film ?? false} videoReady={more.videoReady ?? true} originLink={more.originLink}
       videoFilms={[{ id: 'film-1', title: '橘猫回家', detail: '1 个镜头' }]} canvasProjects={more.canvasProjects} actions={actions} onClose={nothing} />)
   }
@@ -154,7 +154,7 @@ describe('one piece opened from the library', () => {
     expect(html).not.toContain('放进画布')
   })
 
-  it('offers to add a picture to a canvas project between making a video and saving, and never offers it for a video', () => {
+  it('offers to add pictures, videos and audio metadata entries to a canvas project when canvas projects are provided', () => {
     const projects = [{ id: '11111111-1111-4111-8111-111111111111', title: '双十一主图', detail: '今天 10:00 修改' }]
     const html = detail(image('cat'), chatOrigin, { canvasProjects: projects })
     expect(html).toMatch(/data-testid="create-library-canvas"[^>]*>[^]*?添加到画布/)
@@ -164,7 +164,27 @@ describe('one piece opened from the library', () => {
     // 一个项目都没有也有这个按钮：菜单里还有「新建画布项目」。没记着是哪来的图一样能加。
     expect(detail(image('lost'), undefined, { canvasProjects: [] })).toContain('data-testid="create-library-canvas"')
     const clipOrigin: LibraryOrigin = { from: 'video', id: 'film-1', title: '橘猫回家', prompt: '', clip: clip('film', 75) }
-    expect(detail(video('film'), clipOrigin, { film: true, canvasProjects: projects })).not.toContain('create-library-canvas')
+    const videoHtml = detail(video('film'), clipOrigin, { film: true, canvasProjects: projects })
+    expect(videoHtml).toMatch(/data-testid="create-library-canvas"[^>]*>[^]*?添加到画布/)
+    expect(videoHtml).toContain('title="将此视频添加到画布项目的素材库"')
+    expect(videoHtml.indexOf('create-library-compose')).toBeLessThan(videoHtml.indexOf('create-library-canvas'))
+    expect(videoHtml.indexOf('create-library-canvas')).toBeLessThan(videoHtml.indexOf('create-library-save-video'))
+    // 音频资产元数据平滑渲染播放条与「添加到画布」入口，不破坏原有图片/视频结构。
+    const audioEntry: LibraryDisplayEntry = {
+      assetId: id('bgm'),
+      mediaType: 'audio',
+      createdAt: '2026-11-21T02:00:00.000Z',
+      fileName: '晴天配乐.mp3',
+      name: '晴天配乐',
+      durationSeconds: 95,
+    }
+    const audioHtml = detail(audioEntry, undefined, { canvasProjects: projects })
+    expect(audioHtml).toContain('data-kind="audio"')
+    expect(audioHtml).toContain(`src="xingmang-asset://audio/${id('bgm')}"`)
+    expect(audioHtml).toContain('data-testid="create-library-audio"')
+    expect(text(audioHtml)).toContain('晴天配乐')
+    expect(text(audioHtml)).toContain('1:35')
+    expect(audioHtml).toContain('title="将此音频添加到画布项目的素材库"')
   })
 
   it('offers to upscale a picture right before saving it, shows the one being upscaled as busy, and never offers it for a video', () => {

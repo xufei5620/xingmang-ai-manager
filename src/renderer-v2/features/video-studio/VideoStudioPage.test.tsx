@@ -276,6 +276,13 @@ describe('VideoStudioPage', () => {
     expect(render('ready', plannedProject(), '本机无法保存此分镜，关闭软件后需重新编写。')).toMatch(/data-testid="video-storage-warning"[^]*?本机无法保存此分镜，关闭软件后需重新编写。/)
   })
 
+  it('keeps background workspaces mounted without emitting duplicate DOM when visible is false', () => {
+    const markup = renderToStaticMarkup(
+      <VideoStudioPage bridge={bridge} accountScope="solov:7" site="solov" access="ready" active={false} visible={false} source={sourceOf(plannedProject())} />,
+    )
+    expect(markup).toBe('')
+  })
+
   // 教程「视频剪辑」一章（清单第 11 项）照这一页的字教：页面改了按钮名、忘了改教程，这里会红。
   it('shows every button and field the video tutorial tells the customer to look for', () => {
     const topic = tutorialTopics.find((entry) => entry.id === 'video')

@@ -1,9 +1,18 @@
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
 import {
-  AddToCanvasMenu, canvasIntakeDoneMessage, canvasIntakeErrorMessage, canvasIntakeFailureMessage, canvasIntakeProjectName, canvasIntakeProjects, canvasIntakeRequest,
-  sameCanvasIntakeProjects, unnamedCanvasProjectName,
+  AddToCanvasMenu,
+  canvasIntakeDoneMessage,
+  canvasIntakeErrorMessage,
+  canvasIntakeFailureMessage,
+  canvasIntakeProjectName,
+  canvasIntakeProjects,
+  canvasIntakeRequest,
+  canvasMediaIntakeRequest,
+  sameCanvasIntakeProjects,
+  submitCanvasMediaIntake,
+  unnamedCanvasProjectName,
 } from './canvas-intake'
 
 const assetId = 'a'.repeat(43)
@@ -83,5 +92,40 @@ describe('the add-to-canvas button', () => {
     // 菜单点开才画：收着的时候页面上没有项目名。
     expect(html).not.toContain('双 11 主图')
     expect(html).not.toContain('放进画布')
+  })
+
+  it('uses media-specific tooltips for video and audio items', () => {
+    const videoHtml = renderToStaticMarkup(<AddToCanvasMenu mediaType="video" projects={[]} onPick={nothing} testId="add-video" />)
+    expect(videoHtml).toContain('title="将此视频添加到画布项目的素材库"')
+    const audioHtml = renderToStaticMarkup(<AddToCanvasMenu mediaType="audio" projects={[]} onPick={nothing} testId="add-audio" />)
+    expect(audioHtml).toContain('title="将此音频添加到画布项目的素材库"')
+  })
+})
+
+describe('multi-media canvas intake (image, video, audio)', () => {
+  it('builds media-typed requests for existing or new projects', () => {
+    expect(canvasMediaIntakeRequest(projectId, assetId, 'video', '海边日落')).toEqual({ mediaType: 'video', assetId, projectId })
+    expect(canvasMediaIntakeRequest(null, assetId, 'video', '海边日落。')).toEqual({ mediaType: 'video', assetId, newProjectName: '海边日落' })
+    expect(canvasMediaIntakeRequest(null, assetId, 'audio', '')).toEqual({ mediaType: 'audio', assetId, newProjectName: '未命名项目' })
+  })
+
+  it('prefers addMediaToCanvasProject and falls back to addImageToCanvasProject only for images', async () => {
+    const addMediaToCanvasProject = vi.fn(async () => ({ projectId, projectName: '双 11 主图', created: false, assetId, mediaType: 'video' as const }))
+    const addImageToCanvasProject = vi.fn(async () => ({ projectId, projectName: '旧项目', created: true }))
+
+    await expect(submitCanvasMediaIntake({ addMediaToCanvasProject, addImageToCanvasProject }, projectId, assetId, 'video', '海边日落')).resolves.toMatchObject({ projectId, projectName: '双 11 主图', created: false })
+    expect(addMediaToCanvasProject).toHaveBeenCalledWith({ mediaType: 'video', assetId, projectId })
+    expect(addImageToCanvasProject).not.toHaveBeenCalled()
+
+    await expect(submitCanvasMediaIntake({ addImageToCanvasProject }, null, assetId, 'image', '一只橘猫')).resolves.toEqual({ projectId, projectName: '旧项目', created: true })
+    expect(addImageToCanvasProject).toHaveBeenCalledWith({ assetId, newProjectName: '一只橘猫' })
+
+    await expect(submitCanvasMediaIntake({ addImageToCanvasProject }, projectId, assetId, 'video', '海边日落')).rejects.toThrow(canvasIntakeFailureMessage)
+  })
+
+  it('uses media-specific done messages when creating a new canvas project', () => {
+    expect(canvasIntakeDoneMessage({ projectName: '橘猫回家', created: true }, 'video')).toBe('已新建画布项目「橘猫回家」，并将此视频添加到其素材库')
+    expect(canvasIntakeDoneMessage({ projectName: '配乐', created: true }, 'audio')).toBe('已新建画布项目「配乐」，并将此音频添加到其素材库')
+    expect(canvasIntakeDoneMessage({ projectName: '橘猫回家', created: false }, 'video')).toBe('已添加到画布项目「橘猫回家」的素材库')
   })
 })

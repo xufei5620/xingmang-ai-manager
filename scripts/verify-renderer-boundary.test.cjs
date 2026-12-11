@@ -26,6 +26,8 @@ const valueImportable = [
   // 视频剪辑读回存着的工程时按片段编号重拼缩略图地址，缩略图一升版旧工程照样显示（#1406 P3-4）；文件本身什么都不 import。
   'electron/asset-thumbnail',
   'electron/ai-chat-protocol',
+  // 图片模型能力位（参考图编辑/蒙版局部重绘）、系列识别与 Nano Banana 显示别名单一真源，主进程与渲染层共用一份；文件本身什么都不 import。
+  'electron/ai-image-model-catalog',
   // 作品文件在外面被删了时三个作品库说的那几句，主进程抛、聊天和视频剪辑照它认出「文件没了」（D37）；文件本身什么都不 import。
   'electron/ai-asset-missing',
   // 出图扣过费却没下下来时那几句话，主进程抛、创作页照它认出能不能「重新下载」共用一份；文件本身什么都不 import。

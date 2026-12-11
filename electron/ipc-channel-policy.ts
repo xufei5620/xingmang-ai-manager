@@ -293,6 +293,10 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'canvas:open-project': { label: '画布项目打开', log: 'normal', account: 'scoped' },
   // 「添加到画布」（融合第 5 步的「放进画布」）：图片和项目都按当前账号认；跑完账号换了，结果作废。
   'canvas:add-project-image': { label: '图片添加到画布项目', log: 'normal', account: 'scoped' },
+  // 「添加到画布」（Phase 3 死结 ②）：扩展支持图片/视频/音频，严格按当前账号归属和媒体类型核验，仅主窗口单向调用（I15）。
+  'canvas:add-project-media': { label: '素材添加到画布项目', log: 'normal', account: 'scoped' },
+  // 「在创作工坊中打开」（Phase 4 决策 5A）：将老 video-studio 工程无损转存并在画布打开，绝不删改原工程。
+  'canvas:open-video-project': { label: '视频工程在创作工坊中打开', log: 'normal', account: 'scoped' },
   // 「新建画布」：给当前账号建一个空白画布项目；跑完账号换了，结果作废（项目留在原账号名下）。
   'canvas:create-project': { label: '画布项目新建', log: 'normal', account: 'scoped' },
   // 「创作 › 作品库」（融合第 3 步）：只回当前账号作品的编号、时间、名字和描述。翻页、搜索时一次次调，成功不记。
@@ -327,10 +331,18 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'video:cancel': { log: 'quiet-success', account: 'scoped' },
   // 回的是整段视频的字节，拼一次片要读好几段。
   'video:read-clip': { label: '视频片段读取', log: 'quiet-success', account: 'scoped' },
+  // 高频分片流读（单片 <= 4 MB），成功不刷屏，失败照记。
+  'video:read-clip-range': { label: '视频片段分片读取', log: 'quiet-success', account: 'scoped' },
   'video-studio:store-export': { label: '视频剪辑成片保存', log: 'normal', account: 'scoped' },
+  'video-studio:begin-export': { label: '视频剪辑流式成片开始', log: 'normal', account: 'scoped' },
+  'video-studio:write-export-chunk': { label: '视频剪辑流式成片写入分片', log: 'quiet-success', account: 'scoped' },
+  'video-studio:finish-export': { label: '视频剪辑流式成片完成', log: 'normal', account: 'scoped' },
+  // 换号或登出途中也允许清理未完成的临时写入句柄。
+  'video-studio:abort-export': { label: '视频剪辑流式成片取消', log: 'normal', account: 'none' },
   'video-studio:pick-music': { label: '视频剪辑选配乐', log: 'normal', account: 'scoped' },
   // 回的是整首歌的字节，同 video:read-clip。
   'video-studio:read-music': { label: '视频剪辑配乐读取', log: 'quiet-success', account: 'scoped' },
+  'video-studio:read-music-range': { label: '视频剪辑配乐分片读取', log: 'quiet-success', account: 'scoped' },
   'video:open': { label: '视频用播放器打开', log: 'normal', account: 'scoped' },
   'video:save-as': { label: '视频另存', log: 'normal', account: 'scoped' },
   // Chat history carries whole conversations and autosaves after every edit:

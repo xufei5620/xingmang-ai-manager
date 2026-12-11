@@ -58,6 +58,8 @@ import { resolveRealmDataRoots } from './realm-data-roots'
 import { listCanvasProjectAssetDirectories } from './canvas-project-store'
 import { createBlankCanvasProjectCreator } from './canvas-blank-project'
 import { createCanvasProjectImageIntake } from './canvas-project-image-intake'
+import { createCanvasProjectMediaIntake } from './canvas-project-media-intake'
+import { createVideoStudioToCanvasOpener } from './video-studio-to-canvas-migration'
 import { createStorageUsageService } from './storage-usage-service'
 import { launchArgumentsRelaunchedWithout } from './launch-argument-relaunch'
 import { createLoginQuietPeriod, hasLoginLaunchArgument, loginQuietPeriodMs, resolveLoginLaunch, shouldRevealInitialWindow, windowsAppUserModelId } from './login-launch'
@@ -1030,6 +1032,11 @@ if (!hasSingleInstanceLock) {
     session.defaultSession.setDevicePermissionHandler(() => false)
     // 默认会话建出来时 session-created 已经挂过了，这里只是保底，同一个会话不会挂两遍。
     applyThirdPartyUserAgentPolicy(session.defaultSession)
+    // 纵深防御兜底：xingmang-canvas:// 的主防线是 canvas-window.ts 通过 protocol.handle +
+    // createCanvasProtocolHandler 在协议回包层直接注入 CSP 与 nosniff（同时覆盖文档、ES Module
+    // 与 Web Worker，因为 Electron 的 webRequest.onHeadersReceived 管不到 Worker 脚本）。这里保留
+    // 一层 session 级兜底清洗，确保任何经默认会话返回的 xingmang-canvas:// 文档响应都只保留唯一一份
+    // 标准 canvasContentSecurityPolicy。
     session.defaultSession.webRequest.onHeadersReceived(
       { urls: [`${canvasProtocolScheme}://*/*`] },
       (details, callback) => callback({
@@ -2461,6 +2468,7 @@ if (!hasSingleInstanceLock) {
       projectAssets: canvasProjectAssets,
       defaultProjectsDirectory: defaultCanvasProjectsDirectory,
       trashProjectFolder: (directory) => shell.trashItem(directory),
+      onAssetsChanged: (event) => currentBusiness().notifyAiAssetsChanged(event),
       readAccountSummary: readCanvasAccountSummary,
       readPriceSnapshot: readCanvasPriceSnapshot,
     })
@@ -3035,6 +3043,24 @@ if (!hasSingleInstanceLock) {
           reason: error instanceof Error ? error.message : String(error),
         }),
       }),
+      // 「添加到画布」（Phase 3 死结 ②）：支持图片、视频、音频三种素材入画布项目；仅主窗口单向通道（I15）。
+      addMediaToCanvasProject: createCanvasProjectMediaIntake({
+        projects: canvasProjects,
+        assets: canvasProjectAssets,
+        defaultProjectsDirectory: defaultCanvasProjectsDirectory,
+        onSourceError: (error, context) => runtimeLog.log('warn', 'canvas', 'asset.source.persist.failed', '素材已添加到画布项目，但来源信息保存失败', {
+          assetId: context.assetId,
+          mediaType: context.mediaType,
+          reason: error instanceof Error ? error.message : String(error),
+        }),
+        onChanged: (event) => currentBusiness().notifyAiAssetsChanged(event),
+      }),
+      openVideoProjectInCanvas: createVideoStudioToCanvasOpener({
+        projects: canvasProjects,
+        defaultProjectsDirectory: defaultCanvasProjectsDirectory,
+        openCanvasProject: (projectId) => canvasController.openProject(projectId),
+      }),
+      notifyAiAssetsChanged: (event) => currentBusiness().notifyAiAssetsChanged(event),
       // 「新建画布」：主窗口左栏一键建空白项目，项目表跟画布窗口用的是同一份；画布窗口自己没有这个入口（canvas-blank-project.ts）。
       createCanvasProject: createBlankCanvasProjectCreator({ projects: canvasProjects, defaultProjectsDirectory: defaultCanvasProjectsDirectory }),
       xingmangAiSkill: {
@@ -3246,7 +3272,7 @@ if (!hasSingleInstanceLock) {
     // 打开时自动装也看这一份（launchInstallWork，O07）。
     const runningRestartWork = (): UnfinishedRestartWork[] => {
       const running: UnfinishedRestartWork[] = [...(mainRendererRelease?.rendererWork ?? [])]
-      if ([...businesses.values()].some((business) => business.canvasImageService.hasPendingWork() || business.canvasRuns.hasActiveRuns())) running.push('canvas')
+      if ([...businesses.values()].some((business) => business.canvasImageService.hasPendingWork() || business.canvasRuns.hasActiveRuns()) || canvasController.hasActiveLocalExports()) running.push('canvas')
       return running
     }
     const unfinishedRestartWork = (): UnfinishedRestartWorkPrompt | null => buildUnfinishedRestartWorkPrompt(runningRestartWork())

@@ -1249,6 +1249,26 @@ const methods = {
     canvasProjects = [created, ...canvasProjects]
     return { projectId: created.id, projectName: created.name, created: true }
   },
+  // Phase 3/4 统一多媒体「添加到画布」（图片 / 视频 / 音频）。
+  addMediaToCanvasProject: async (input) => {
+    if ('projectId' in input) {
+      const project = canvasProjects.find((entry) => entry.id === input.projectId)
+      if (!project) throw new Error('未找到该画布项目，可能已归档或删除。')
+      return { projectId: project.id, projectName: project.name, created: false, assetId: input.assetId, mediaType: input.mediaType }
+    }
+    const created = { id: `fixture-canvas-new-${canvasProjects.length + 1}`, name: input.newProjectName, updatedAt: Date.now() }
+    canvasProjects = [created, ...canvasProjects]
+    return { projectId: created.id, projectName: created.name, created: true, assetId: input.assetId, mediaType: input.mediaType }
+  },
+  // Phase 4 决策 5A：「在创作工坊中打开」把 video-studio 工程无损转存为画布项目，绝不删改原工程。
+  openVideoProjectInCanvas: async (input) => {
+    const created = { id: `fixture-canvas-video-${canvasProjects.length + 1}`, name: input.name, updatedAt: Date.now() }
+    canvasProjects = [created, ...canvasProjects]
+    const shotCount = input.project && typeof input.project === 'object' && 'shots' in input.project && Array.isArray((input.project as { shots?: unknown }).shots)
+      ? (input.project as { shots: unknown[] }).shots.length
+      : 0
+    return { projectId: created.id, projectName: created.name, opened: !query.has('canvasStay'), shotCount }
+  },
   readVideoStudioProjects: async (scope) => {
     const stored = videoProjectFiles.get(scope)
     return { index: stored?.index ?? null, projects: [...(stored?.projects ?? [])].map(([key, content]) => ({ key, content })) }

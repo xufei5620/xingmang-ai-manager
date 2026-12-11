@@ -54,6 +54,11 @@ export const canvasHostChannels = {
   deleteProject: 'canvas-host:delete-project',
   getAccountSummary: 'canvas-host:get-account-summary',
   getPriceSnapshot: 'canvas-host:get-price-snapshot',
+  readMediaRange: 'canvas-host:read-media-range',
+  beginLocalExport: 'canvas-host:begin-local-export',
+  writeLocalExportChunk: 'canvas-host:write-local-export-chunk',
+  finishLocalExport: 'canvas-host:finish-local-export',
+  abortLocalExport: 'canvas-host:abort-local-export',
   runEvent: 'canvas-host:run-event',
   accountChanged: 'canvas-host:account-changed',
   themeChanged: 'canvas-host:theme-changed',
@@ -99,6 +104,10 @@ export interface CanvasHostCapabilities {
     agentExecution: boolean
     byteUpload: boolean
     promptPresetGroups: boolean
+    /** 2A 双仓联合研发能力开关：底部剪辑台底座就绪前保持关闭，避免主仓独立发版露出未就绪入口。 */
+    timelineDock: boolean
+    /** 2A 双仓联合研发能力开关：画布本地流式合片就绪前保持关闭。 */
+    localCompose: boolean
   }
   imageCandidates: { maximum: number }
   videoCandidates: { maximum: number }
@@ -145,6 +154,8 @@ export const desktopCanvasCapabilities: CanvasHostCapabilities = {
     agentExecution: false,
     byteUpload: true,
     promptPresetGroups: false,
+    timelineDock: true,
+    localCompose: true,
   },
   imageCandidates: { maximum: 4 },
   videoCandidates: { maximum: 1 },
@@ -221,6 +232,43 @@ export interface CanvasImageEditInput extends CanvasImageGenerateInput {
 
 export type CanvasGeneratedAsset = GeneratedAiAsset
 export type CanvasGeneratedVideoAsset = GeneratedAiVideoAsset
+
+/** 画布窗口受控流式分片读取入参（契约 2，I15 零路径、仅认媒体类型与 43 位受控资产编号）。 */
+export interface CanvasReadMediaRangeInput {
+  mediaType: 'video' | 'audio'
+  assetId: string
+  /** 左闭右开起点；start/end 同时省略时仅探测总字节与 MIME。 */
+  start?: number
+  /** 左闭右开终点；1 <= end - start <= 4 MB。 */
+  end?: number
+}
+
+export interface CanvasReadMediaRangeResult {
+  totalBytes: number
+  mimeType: string
+  bytes: Uint8Array
+}
+
+export interface CanvasBeginLocalExportResult {
+  sessionId: string
+  maximumBytes: number
+  maximumChunkBytes: number
+}
+
+export interface CanvasWriteLocalExportChunkInput {
+  sessionId: string
+  position: number
+  bytes: Uint8Array
+}
+
+export interface CanvasWriteLocalExportChunkResult {
+  writtenBytes: number
+  totalBytes: number
+}
+
+export interface CanvasAbortLocalExportResult {
+  aborted: boolean
+}
 
 export interface CanvasCancelResult {
   canceled: boolean

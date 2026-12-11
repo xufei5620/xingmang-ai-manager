@@ -29,11 +29,11 @@ describe('canvas media model capabilities', () => {
     ])
   })
 
-  it('exposes Gemini 3.1 Flash Image with ratio selection and no edit or quality claim', () => {
+  it('exposes Gemini 3.1 Flash Image (Nano Banana 2) with ratio selection and reference edit without mask', () => {
     // 清晰度现在由宿主声明：没有声明的老桌面按 v2 的模型表给，不带宿主能力时是网页那一套。
     const preset = imageModelPreset('gemini-3.1-flash-image', v2EquivalentCapabilities)
     expect(preset).toMatchObject({
-      label: 'Gemini 3.1 Flash Image', supportsSize: true, supportsQuality: false, supportsEdits: false,
+      label: 'Nano Banana 2', supportsSize: true, supportsQuality: false, supportsEdits: true, supportsMask: false,
       resolutions: ['1K', '2K', '4K'],
     })
     expect(preset.sizes).toContain('1280x720')
@@ -42,10 +42,16 @@ describe('canvas media model capabilities', () => {
     })).toEqual([])
     expect(validateImageModelOptions({
       model: preset.id, operation: 'generate', size: '1111x777',
-    })).toContain('模型「Gemini 3.1 Flash Image」不支持这个图片尺寸')
+    })).toContain('模型「Nano Banana 2」不支持这个图片尺寸')
     expect(validateImageModelOptions({
       model: preset.id, operation: 'edit', referenceImageCount: 1,
-    })).toContain('模型「Gemini 3.1 Flash Image」不支持图片编辑')
+    }, v2EquivalentCapabilities)).toEqual([])
+    expect(validateImageModelOptions({
+      model: preset.id, operation: 'edit', referenceImageCount: 1, hasMask: true,
+    }, v2EquivalentCapabilities)).toContain('当前模型尚未接通蒙版局部修改，请选择支持的 GPT Image 模型；不会改为整图生成')
+    expect(validateImageModelOptions({
+      model: preset.id, operation: 'edit', referenceImageCount: 1,
+    })).toContain('模型「Nano Banana 2」不支持图片编辑')
   })
 
   it('exposes native clarity tiers only where the provider supports them', () => {
