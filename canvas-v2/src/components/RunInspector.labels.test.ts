@@ -40,11 +40,11 @@ describe('run inspector node labels', () => {
   it('writes node names into the timeline instead of internal ids', () => {
     const [stage, state] = record().events
     const label = (nodeId: string) => runNodeLabel(nodeId, record(), { 'node-renamed': '咖啡杯主图' })
-    expect(eventLabel(stage, label)).toBe('咖啡杯主图：提交生成请求')
+    expect(eventLabel(stage, label)).toBe('咖啡杯主图：正在提交')
     expect(eventLabel(state, label)).toBe('图像节点：已完成')
 
     const html = markup({ 'node-renamed': '咖啡杯主图' })
-    expect(html).toContain('咖啡杯主图：提交生成请求')
+    expect(html).toContain('咖啡杯主图：正在提交')
     expect(html).toContain('图像节点：已完成')
     expect(html).not.toContain('node-renamed：')
     expect(html).not.toContain('node-plain：')

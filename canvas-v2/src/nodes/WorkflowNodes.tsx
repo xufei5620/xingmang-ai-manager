@@ -104,6 +104,16 @@ export function composerReferenceChips(settings: Record<string, unknown> | undef
   }
 }
 
+/** The line above the input chips. With no reference image at all (a prompt alone wired in), "参考图片 0 项" next to a
+ * chip read like a fault, so the line only names what is connected (desktop create-page review item 7). */
+export function composerReferenceSummary(settings: Record<string, unknown> | undefined, references: readonly UpstreamMediaReference[], kind: string): string {
+  const images = references.filter((reference) => reference.kind === 'image').length
+  const batch = references.some((reference) => reference.batch) ? ' · 整组输入的移除按钮会断开整组' : ''
+  if (!images) return `已连接的输入${batch}`
+  const note = settings?.storyboardTask ? ' · 按已保存输入顺序；未分配图片不会自动加入请求' : settings?.commerceTask || settings?.exteriorTask ? ' · 原图与参考图按已保存角色绑定' : kind.startsWith('video') ? '' : ' · 同一素材只传一张，最多 4 张'
+  return `参考图片 ${images} 项${note}${batch}`
+}
+
 export function ModelSuggestions() {
   return (
     <datalist id="wf-video-models">
@@ -201,13 +211,13 @@ const statusIcon = {
 } satisfies Record<WorkflowNodeData['status'], typeof Circle>
 
 const runStageLabel: Record<NonNullable<WorkflowNodeData['runStage']>, string> = {
-  validating: '检查节点输入',
-  'resolving-cache': '检查本地缓存',
-  'waiting-slot': '等待执行槽位',
-  submitting: '提交生成请求',
-  processing: '服务端处理中',
-  downloading: '下载生成结果',
-  saving: '保存到工作目录',
+  validating: '核对输入',
+  'resolving-cache': '查找可沿用的结果',
+  'waiting-slot': '排队中',
+  submitting: '正在提交',
+  processing: '正在生成',
+  downloading: '正在下载结果',
+  saving: '正在保存到项目文件夹',
 }
 
 interface NodeChangeHandlers {
@@ -712,7 +722,7 @@ function GenerationInfoPanel({
         {isVideo && <VideoReferencePanel reorderUnavailableReason={hostFeatureControlShown(view.capabilities, 'referenceOrder') ? undefined : '当前客户端不支持调整素材顺序'} videoProtocol={videoProtocol} model={selectedModel} videoMode={typeof data.settings?.videoMode === 'string' ? data.settings.videoMode : undefined} references={references} order={data.settings?.videoReferenceOrder as VideoReferenceOrder | undefined} disabled={running || locked} disabledReason={locked ? '节点已锁定' : running ? '生成期间暂不能调整素材' : undefined} onOrderChange={(order) => handlers.onVideoReferenceOrderChange?.(id, order)} onPreview={(reference) => { if (reference.asset) handlers.onPreviewAsset(reference.asset) }} onRemove={(edgeId) => handlers.onVideoReferenceRemove?.(id, edgeId)} />}
         {!isVideo && hasChips && (
           <div className="wf-composer-reference-list">
-          <p className="wf-composer-reference-summary">参考图片 {references.filter((reference) => reference.kind === 'image').length} 项{data.settings?.storyboardTask ? ' · 按已保存输入顺序；未分配图片不会自动加入请求' : data.settings?.commerceTask || data.settings?.exteriorTask ? ' · 原图与参考图按已保存角色绑定' : kind.startsWith('video') ? '' : ' · 同一素材只传一张，最多 4 张'}{references.some((reference) => reference.batch) ? ' · 整组输入的移除按钮会断开整组' : ''}</p>
+          <p className="wf-composer-reference-summary">{composerReferenceSummary(data.settings, references, kind)}</p>
           <div className="wf-composer-chips">
             {referenceChips.map(({ key, reference, inputIndex }) => reference ? (
               <span
@@ -1153,7 +1163,7 @@ function NodeShell({ id, data: flowData, kind, selected }: { id: string; data: W
         : data.status === 'failed'
           ? data.errorMessage || '运行失败'
           : data.status === 'running' || data.status === 'queued'
-            ? data.runStage ? runStageLabel[data.runStage] : data.status === 'running' ? '正在生成结果' : '等待执行槽位'
+            ? data.runStage ? runStageLabel[data.runStage] : data.status === 'running' ? '正在生成结果' : '排队中'
               : data.dirty
                 ? '输入已变化，等待重新运行'
                 : '尚无运行结果'

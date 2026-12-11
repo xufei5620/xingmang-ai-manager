@@ -340,7 +340,7 @@ export interface CanvasWindowControllerOptions {
   readAccountSummary?: () => Promise<CanvasAccountSummary | null>
   /**
    * The run preflight's price list (createCanvasPriceSnapshotReader in
-   * production). Left out, the canvas is told there is none and says 价格未知.
+   * production). Left out, the canvas is told there is none and says 价格暂未获取.
    */
   readPriceSnapshot?: () => Promise<CanvasPriceSnapshot | null>
   externalShell?: ExternalShellLauncher

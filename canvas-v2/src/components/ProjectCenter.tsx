@@ -49,8 +49,8 @@ function recentTimestamp(project: CanvasStoredProjectSummary): number {
 
 function workspaceCopy(project: CanvasStoredProjectSummary, storageMode: 'local' | 'cloud'): { label: string; detail: string; className: string } {
   if (storageMode === 'cloud') return { label: '云端保存', detail: '工作流与素材属于当前账户', className: 'is-ready' }
-  if (project.workspaceStatus === 'ready') return { label: '工作目录就绪', detail: project.workspaceName ?? '已选择', className: 'is-ready' }
-  if (project.workspaceStatus === 'missing') return { label: '工作目录缺失', detail: '恢复原文件夹后可重新打开', className: 'is-missing' }
+  if (project.workspaceStatus === 'ready') return { label: '项目文件夹可用', detail: project.workspaceName ?? '已选择', className: 'is-ready' }
+  if (project.workspaceStatus === 'missing') return { label: '项目文件夹缺失', detail: '恢复原文件夹后可重新打开', className: 'is-missing' }
   return { label: '旧项目', detail: '素材使用默认存储位置', className: 'is-legacy' }
 }
 
@@ -269,7 +269,7 @@ export function ProjectCenter({ projects, page, query, storageMode = 'local', on
               </button>
               <span className="canvas-project-actions" aria-label={`${project.name} 项目操作`}>
                 <button type="button" title="重命名项目" aria-label={`重命名项目：${project.name}`} disabled={loading} onClick={() => beginAction(project, 'rename')}><Pencil size={14} /></button>
-                {!project.archivedAt && <button type="button" title={project.workspaceStatus === 'ready' ? '复制项目' : '工作目录不可用，无法复制'} aria-label={`复制项目：${project.name}`} disabled={loading || project.workspaceStatus !== 'ready'} onClick={() => beginAction(project, 'duplicate')}><Copy size={14} /></button>}
+                {!project.archivedAt && <button type="button" title={project.workspaceStatus === 'ready' ? '复制项目' : '项目文件夹不可用，无法复制'} aria-label={`复制项目：${project.name}`} disabled={loading || project.workspaceStatus !== 'ready'} onClick={() => beginAction(project, 'duplicate')}><Copy size={14} /></button>}
                 {project.archivedAt
                   ? <button type="button" title="恢复项目" aria-label={`恢复项目：${project.name}`} disabled={loading || actionBusy} onClick={() => { void restoreProject(project.id) }}><ArchiveRestore size={14} /></button>
                   : <button type="button" title="归档项目" aria-label={`归档项目：${project.name}`} disabled={loading} onClick={() => beginAction(project, 'archive')}><Archive size={14} /></button>}

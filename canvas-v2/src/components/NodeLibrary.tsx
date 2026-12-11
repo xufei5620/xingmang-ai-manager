@@ -267,7 +267,7 @@ export function NodeLibrary({ readOnly, resources, resourceCount = 0, onAdd, onA
           {recentAssets.length === 0 && <p className="library-empty">还没有本地素材</p>}
           <button type="button" className="library-assets-open" onClick={onOpenAssets}>打开素材管理</button>
         </section>}
-        {view === 'nodes' && definitions.length === 0 && <p className="library-empty" role="status">没有匹配的节点，试试其他关键词</p>}
+        {view === 'nodes' && definitions.length === 0 && <p className="library-empty" role="status">未找到匹配的节点，请尝试其他关键词</p>}
         {view === 'nodes' && categoryOrder.map((category) => {
           const entries = definitions.filter((definition) => definition.category === category)
           if (entries.length === 0) return null
