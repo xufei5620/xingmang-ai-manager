@@ -12,7 +12,6 @@
 import { Buffer } from 'node:buffer'
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { inflateSync } from 'node:zlib'
 import { encodeJpeg, encodePng, readPngRows, transformForJpeg } from './image-preview.mjs'
@@ -391,27 +390,6 @@ export async function shrinkReferenceImage(image, maxSide, facts) {
   return { bytes, mimeType, name }
 }
 
-async function writeStreamChunks(stream, parts) {
-  for (const part of parts) {
-    if (part.length === 0) continue
-    if (!stream.write(part)) {
-      await new Promise((resolve, reject) => {
-        const onDrain = () => { cleanup(); resolve() }
-        const onError = (error) => { cleanup(); reject(error) }
-        const onClose = () => { cleanup(); resolve() }
-        function cleanup() {
-          stream.off('drain', onDrain)
-          stream.off('error', onError)
-          stream.off('close', onClose)
-        }
-        stream.once('drain', onDrain)
-        stream.once('error', onError)
-        stream.once('close', onClose)
-      })
-    }
-  }
-}
-
 // 当缩图进程用：从标准输入收一张图，缩好了从标准输出交回去，缩不了交回一句「没缩」，然后就结束。
 async function runShrinkChild() {
   let reply = packShrinkMessage({ shrunk: false })
@@ -433,39 +411,19 @@ async function runShrinkChild() {
   } catch {
     // 解不了、内存不够都按缩不了算。
   }
-  // 不调 process.exit，并等待管道背压排空：几 MB 的结果不会被截断。
-  try {
-    await writeStreamChunks(process.stdout, reply)
-  } catch {
-    // 父进程已关闭管道（超时取消等），正常退出即可。
-  }
-}
-
-/**
- * 核对入口路径是不是本脚本：先用 realpathSync.native 穿透目录联接（如用户目录搬到其他盘），
- * Windows 上忽略盘符与路径大小写差异。
- */
-export function isSameScriptEntry(
-  entryPath,
-  moduleUrl,
-  platform = process.platform,
-  resolveRealPath = realpathSync.native ?? realpathSync,
-) {
-  if (typeof entryPath !== 'string' || !entryPath) return false
-  const windows = platform === 'win32'
-  const modulePath = fileURLToPath(moduleUrl, { windows })
-  const normalize = (value) => (windows ? value.toLowerCase() : value)
-  const resolve = windows ? path.win32.resolve : path.posix.resolve
-  try {
-    return normalize(resolveRealPath(entryPath)) === normalize(resolveRealPath(modulePath))
-  } catch {
-    return normalize(resolve(entryPath)) === normalize(resolve(modulePath))
-  }
+  // 不调 process.exit：写完了进程自己结束，几 MB 的结果不会被截断。
+  for (const part of reply) process.stdout.write(part)
 }
 
 // 只有被直接当成入口、并且带着那个参数起起来的，才是缩图进程；被别的脚本 import 进去的不是。
+// 两边都换成实际位置再比：技能文件夹在搬过家的用户目录里时，Node 给入口的是实际位置，参数里是搬家前的。
 function startedAsShrinkChild() {
-  return process.argv[2] === SHRINK_CHILD_FLAG && isSameScriptEntry(process.argv[1], import.meta.url)
+  if (process.argv[2] !== SHRINK_CHILD_FLAG || !process.argv[1]) return false
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
 }
 
 if (startedAsShrinkChild()) await runShrinkChild()

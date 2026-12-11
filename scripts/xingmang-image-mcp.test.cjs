@@ -1132,6 +1132,44 @@ test('MCP server keeps answering after an oversized request line', async () => {
 
 const generatePath = path.resolve(__dirname, '..', 'bundled-skills', 'xingmang-ai', 'scripts', 'generate.mjs')
 
+// 「C 盘搬家」把用户目录换成联接后，AI 照着说明敲的路径还是搬家前那条：Node 给脚本的 import.meta.url 是实际位置，
+// argv[1] 是敲进来的那条。以前两边直接比，对不上就什么都不做、退出码 0，客户看到的是出图「成功」却没有图。
+test('generate.mjs still runs when started through a junction to the skill folder', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'xingmang-image-junction-')))
+  try {
+    const link = path.join(root, 'moved-home-scripts')
+    // A junction needs no privilege on Windows; other systems ignore the type and make a symbolic link.
+    await symlink(scriptsRoot, link, 'junction')
+    const child = spawn(process.execPath, [path.join(link, 'generate.mjs'), '--help'], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => { stdout += chunk })
+    const code = await new Promise((resolve) => child.once('close', resolve))
+    assert.equal(code, 0)
+    assert.match(stdout, /用法：node generate\.mjs/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('generate.mjs recognizes its own entry across Windows path casing and relocated folders', async () => {
+  const { isSameGenerateEntry } = await import(pathToFileURL(generatePath).href)
+  const moduleUrl = 'file:///C:/Users/Alice/skills/images/scripts/generate.mjs'
+  // Stands in for realpathSync.native on a machine whose C:\Users\Alice was moved to D:\Relocated\Alice.
+  function relocated(candidate) {
+    return candidate.replace(/^c:\\users\\alice/i, 'D:\\Relocated\\Alice')
+  }
+  assert.equal(isSameGenerateEntry(undefined, moduleUrl, 'win32', relocated), false)
+  assert.equal(isSameGenerateEntry('', moduleUrl, 'win32', relocated), false)
+  assert.equal(isSameGenerateEntry('c:\\users\\alice\\skills\\images\\scripts\\generate.mjs', moduleUrl, 'win32', relocated), true)
+  assert.equal(isSameGenerateEntry('d:\\relocated\\alice\\skills\\images\\scripts\\generate.mjs', moduleUrl, 'win32', relocated), true)
+  assert.equal(isSameGenerateEntry('C:\\Users\\Alice\\skills\\images\\scripts\\other.mjs', moduleUrl, 'win32', relocated), false)
+  // POSIX paths stay case-sensitive.
+  const posixUrl = 'file:///Users/Alice/skills/images/scripts/generate.mjs'
+  assert.equal(isSameGenerateEntry('/Users/Alice/skills/images/scripts/generate.mjs', posixUrl, 'darwin', (p) => p), true)
+  assert.equal(isSameGenerateEntry('/users/alice/skills/images/scripts/generate.mjs', posixUrl, 'linux', (p) => p), false)
+})
+
 /**
  * Runs the skill's fallback CLI from a copied skill directory against a fake
  * relay. Every fetch is redirected before the script loads, so the production
@@ -2935,9 +2973,8 @@ test('bundled JPEG decoder reads baseline, progressive, restart-interval, subsam
   assert.ok(corner[2] > 200 && corner[0] < 60 && corner[1] < 60, `bottom-right is blue: ${corner}`)
 })
 
-test('bundled JPEG decoder preserves RGB channels on Adobe APP14 transformCode=0 JPEGs and handles Windows entry path casing/junctions', async () => {
-  const { decodeJpegRgb, isSameScriptEntry } = await import(pathToFileURL(referenceShrinkPath).href)
-  const { isSameGenerateEntry } = await import(pathToFileURL(generatePath).href)
+test('bundled JPEG decoder keeps the raw channels of Adobe APP14 transformCode=0 (RGB) JPEGs', async () => {
+  const { decodeJpegRgb } = await import(pathToFileURL(referenceShrinkPath).href)
   const base = sceneJpeg(32, 32)
   function withAdobeApp14(jpegBytes, transformCode) {
     // APP14 marker (0xFF 0xEE), length 14 (2 + 12 bytes payload: 'Adobe\0' + version + flags0 + flags1 + transformCode).
@@ -2959,18 +2996,6 @@ test('bundled JPEG decoder preserves RGB channels on Adobe APP14 transformCode=0
   const adobeYcc = decodeJpegRgb(withAdobeApp14(base, 1))
   const yccPixel = [...adobeYcc.data.subarray(0, 3)]
   assert.ok(yccPixel[0] > 200 && yccPixel[1] < 60 && yccPixel[2] < 60, `Adobe YCbCr converted to red: ${yccPixel}`)
-
-  // Entry guards tolerate Windows drive-letter casing and relocated directory junctions, and never throw on missing argv[1].
-  const moduleUrl = 'file:///C:/Users/Alice/skills/images/scripts/reference-shrink.mjs'
-  const junctionResolver = (candidate) => candidate.replace(/^[cC]:\\Users\\Alice/i, 'D:\\Relocated\\Alice')
-  for (const check of [isSameScriptEntry, isSameGenerateEntry]) {
-    assert.equal(check(undefined, moduleUrl, 'win32', junctionResolver), false)
-    assert.equal(check('', moduleUrl, 'win32', junctionResolver), false)
-    assert.equal(check('c:\\users\\alice\\skills\\images\\scripts\\reference-shrink.mjs', moduleUrl, 'win32', junctionResolver), true)
-    assert.equal(check('d:\\relocated\\alice\\skills\\images\\scripts\\reference-shrink.mjs', moduleUrl, 'win32', junctionResolver), true)
-    assert.equal(check('/Users/Alice/skills/images/scripts/reference-shrink.mjs', 'file:///Users/Alice/skills/images/scripts/reference-shrink.mjs', 'darwin', (p) => p), true)
-    assert.equal(check('/users/alice/skills/images/scripts/reference-shrink.mjs', 'file:///Users/Alice/skills/images/scripts/reference-shrink.mjs', 'linux', (p) => p), false)
-  }
 })
 
 test('bundled JPEG decoder refuses what it cannot read well instead of guessing', async () => {
