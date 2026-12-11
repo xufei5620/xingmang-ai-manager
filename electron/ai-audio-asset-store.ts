@@ -9,6 +9,7 @@ import { inspectIsoBmffMediaMetadata, inspectWaveDurationSeconds } from './media
 import { indexOwnedAssetFiles, type AiAssetIndexEntry } from './ai-asset-index'
 import { OwnedAssetLocator } from './ai-asset-locator'
 import { missingAiAssetMessages } from './ai-asset-missing'
+import type { ByteRange } from './byte-range'
 
 const FILE_LABEL = 'AI 音频资产'
 const MISSING_ASSET_MESSAGE = missingAiAssetMessages.audio
@@ -37,6 +38,14 @@ export interface AiStoredAudioAssetListItem extends AiStoredAudioAsset {
 
 export interface AiAudioOwnedAssetRead {
   asset: AiStoredAudioAsset
+  bytes: Buffer
+}
+
+export interface AiAudioOwnedRangeRead {
+  asset: { mimeType: AiAudioMimeType }
+  /** Size of the whole verified file. */
+  totalBytes: number
+  /** Only the bytes the caller selected; empty when it selected none. */
   bytes: Buffer
 }
 
@@ -107,26 +116,81 @@ export function inspectAudioMetadata(
   return durationSeconds ? { durationSeconds } : {}
 }
 
-async function readBoundedAudio(requestedPath: string, maximumBytes: number): Promise<Buffer> {
+/**
+ * Opens an owned audio file and runs `read` on the handle only after the handle and
+ * the path are proven to be the same single-link regular file, inside the size bound;
+ * the read is rejected if the file changed while it ran. Whole-file and ranged reads
+ * share this so a ranged read never skips a check.
+ */
+async function withVerifiedAudio<T>(
+  requestedPath: string,
+  maximumBytes: number,
+  read: (handle: fs.promises.FileHandle, size: number) => Promise<T>,
+): Promise<T> {
   // 「文档」被搬到别的盘时按实际位置核对，否则 realpath 与原路径永远对不上（relocated-folders.ts）。
   const filePath = resolveRelocatedPath(requestedPath)
   assertNoReparseComponents(filePath, FILE_LABEL)
   const handle = await fs.promises.open(filePath, 'r')
   try {
     const before = await handle.stat({ bigint: true })
-    if (!before.isFile() || before.nlink !== 1n || before.size <= 0n || before.size > BigInt(maximumBytes)) throw new Error('AI 音频资产文件无效或超过安全上限')
+    if (!before.isFile() || before.nlink !== 1n || before.size <= 0n || before.size > BigInt(maximumBytes)) {
+      throw new Error('AI 音频资产文件无效或超过安全上限')
+    }
     const current = await fs.promises.lstat(filePath, { bigint: true })
     const canonical = await fs.promises.realpath(filePath)
-    if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n || current.dev !== before.dev || current.ino !== before.ino || !sameLocalPathIdentity(canonical, filePath)) {
+    if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n
+      || current.dev !== before.dev || current.ino !== before.ino || !sameLocalPathIdentity(canonical, filePath)) {
       throw new Error('AI 音频资产文件在读取前发生变化')
     }
-    const bytes = await handle.readFile()
+    const result = await read(handle, Number(before.size))
     const after = await handle.stat({ bigint: true })
-    if (after.size !== before.size || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs) throw new Error('AI 音频资产文件在读取过程中发生变化')
-    return bytes
+    if (after.size !== before.size || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs) {
+      throw new Error('AI 音频资产文件在读取过程中发生变化')
+    }
+    return result
   } finally {
     await handle.close()
   }
+}
+
+async function readBoundedAudio(requestedPath: string, maximumBytes: number): Promise<Buffer> {
+  return withVerifiedAudio(requestedPath, maximumBytes, (handle) => handle.readFile())
+}
+
+/** Reads exactly `length` bytes at `position`; a short read means the file changed under us. */
+async function readExactly(handle: fs.promises.FileHandle, position: number, length: number): Promise<Buffer> {
+  const buffer = Buffer.alloc(length)
+  let filled = 0
+  while (filled < length) {
+    const { bytesRead } = await handle.read(buffer, filled, length - filled, position + filled)
+    if (bytesRead === 0) throw new Error('AI 音频资产文件在读取过程中发生变化')
+    filled += bytesRead
+  }
+  return buffer
+}
+
+/**
+ * The ranged counterpart of readBoundedAudio: the same ownership/reparse/nlink/TOCTOU
+ * checks, magic-header inspection on the opening bytes, then only the selected slice.
+ */
+async function readBoundedAudioRange(
+  requestedPath: string,
+  maximumBytes: number,
+  select: (totalBytes: number) => ByteRange | null,
+): Promise<{ mimeType: AiAudioMimeType; totalBytes: number; bytes: Buffer }> {
+  return withVerifiedAudio(requestedPath, maximumBytes, async (handle, totalBytes) => {
+    const header = await readExactly(handle, 0, Math.min(12, totalBytes))
+    const inspection = inspectAudio(header)
+    const range = select(totalBytes)
+    if (range && (!Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end < range.start || range.end >= totalBytes)) {
+      throw new Error('AI 音频资产读取范围无效')
+    }
+    return {
+      mimeType: inspection.mimeType,
+      totalBytes,
+      bytes: range ? await readExactly(handle, range.start, range.end - range.start + 1) : Buffer.alloc(0),
+    }
+  })
 }
 
 export class AiAudioAssetStore {
@@ -230,6 +294,27 @@ export class AiAudioAssetStore {
         ...inspectAudioMetadata(bytes, inspection.mimeType),
       },
       bytes,
+    }
+  }
+
+  /**
+   * Reads just the byte range `select` picks once the verified size is known,
+   * for streaming synthesis and media playback without buffering the whole file.
+   * Ownership, reparse, single-link, magic-byte and TOCTOU checks match `readOwned`.
+   */
+  async readOwnedRange(
+    userId: number,
+    assetId: string,
+    select: (totalBytes: number) => ByteRange | null,
+  ): Promise<AiAudioOwnedRangeRead> {
+    assertUserId(userId)
+    assertAssetId(assetId)
+    const filePath = await this.locateOwned(userId, assetId)
+    try {
+      const { mimeType, totalBytes, bytes } = await readBoundedAudioRange(filePath, this.maximumAudioBytes, select)
+      return { asset: { mimeType }, totalBytes, bytes }
+    } catch (error) {
+      throw this.missingIfGone(assetId, error)
     }
   }
 

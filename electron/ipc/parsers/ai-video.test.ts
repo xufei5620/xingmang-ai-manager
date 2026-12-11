@@ -2,12 +2,18 @@ import { describe, expect, it } from 'vitest'
 import { parseCanvasVideoGenerateInput } from '../../canvas-request-parser'
 import {
   maximumVideoSaveNameLength,
+  maximumVideoStudioAudioBytes,
   maximumVideoStudioExportBytes,
+  maximumVideoStudioStreamChunkBytes,
+  parseAiAudioRangeReadInput,
   parseAiVideoAssetId,
   parseAiVideoGenerateInput,
+  parseAiVideoRangeReadInput,
   parseVideoSaveName,
   parseVideoStudioExportBytes,
+  parseVideoStudioExportSessionId,
   parseVideoStudioPlanInput,
+  parseVideoStudioWriteExportChunkInput,
 } from './ai-video'
 
 const assetA = 'A'.repeat(43)
@@ -109,5 +115,70 @@ describe('main window video request parsers', () => {
     const oversize = { byteLength: maximumVideoStudioExportBytes + 1 }
     Object.setPrototypeOf(oversize, Uint8Array.prototype)
     expect(() => parseVideoStudioExportBytes(oversize)).toThrow('成片超过 512 MB')
+  })
+
+  it('parses video and audio ranged-read inputs and enforces 4 MB chunk and whitelist limits', () => {
+    expect(parseAiVideoRangeReadInput({ assetId: assetA })).toEqual({ assetId: assetA })
+    expect(parseAiVideoRangeReadInput({ assetId: assetA, start: 0, end: maximumVideoStudioStreamChunkBytes })).toEqual({
+      assetId: assetA, start: 0, end: maximumVideoStudioStreamChunkBytes,
+    })
+    expect(parseAiAudioRangeReadInput({ assetId: assetB })).toEqual({ assetId: assetB })
+    expect(parseAiAudioRangeReadInput({ assetId: assetB, start: 1024, end: 4096 })).toEqual({
+      assetId: assetB, start: 1024, end: 4096,
+    })
+
+    for (const [input, message] of [
+      [null, '视频分片读取请求格式错误'],
+      [{ assetId: assetA, userId: 7 }, '视频分片读取请求包含未知字段'],
+      [{ assetId: '../escape' }, '视频编号格式错误'],
+      [{ assetId: assetA, start: 0 }, '视频分片读取范围必须同时指定起止偏移'],
+      [{ assetId: assetA, end: 16 }, '视频分片读取范围必须同时指定起止偏移'],
+      [{ assetId: assetA, start: -1, end: 16 }, '视频分片读取起始偏移无效'],
+      [{ assetId: assetA, start: 16, end: 16 }, '视频分片读取结束偏移无效'],
+      [{ assetId: assetA, start: 16, end: 8 }, '视频分片读取结束偏移无效'],
+      [{ assetId: assetA, start: 0, end: maximumVideoStudioStreamChunkBytes + 1 }, '视频单次分片读取不能超过 4 MB'],
+      [{ assetId: assetA, start: maximumVideoStudioExportBytes - 1, end: maximumVideoStudioExportBytes + 1 }, '视频分片读取结束偏移无效'],
+    ] as const) {
+      expect(() => parseAiVideoRangeReadInput(input), JSON.stringify(input)).toThrow(message)
+    }
+
+    expect(() => parseAiAudioRangeReadInput({ assetId: assetB, start: maximumVideoStudioAudioBytes - 1, end: maximumVideoStudioAudioBytes + 1 }))
+      .toThrow('音频分片读取结束偏移无效')
+    expect(() => parseAiAudioRangeReadInput({ assetId: assetB, start: 0, end: maximumVideoStudioStreamChunkBytes + 1 }))
+      .toThrow('音频单次分片读取不能超过 4 MB')
+  })
+
+  it('parses streaming export session ids and chunk writes without copying and enforces bounds', () => {
+    const validSessionId = '550e8400-e29b-41d4-a716-446655440000'
+    expect(parseVideoStudioExportSessionId(validSessionId)).toBe(validSessionId)
+    for (const badId of ['', 'not-a-uuid', '../550e8400-e29b-41d4-a716-446655440000', 123, null]) {
+      expect(() => parseVideoStudioExportSessionId(badId)).toThrow('视频导出会话编号格式错误')
+    }
+
+    const bytes = new Uint8Array([1, 2, 3, 4])
+    const parsed = parseVideoStudioWriteExportChunkInput({ sessionId: validSessionId, position: 1024, bytes })
+    expect(parsed.sessionId).toBe(validSessionId)
+    expect(parsed.position).toBe(1024)
+    expect(Buffer.isBuffer(parsed.bytes)).toBe(true)
+    expect(parsed.bytes.buffer).toBe(bytes.buffer)
+    expect([...parseVideoStudioWriteExportChunkInput({ sessionId: validSessionId, position: 0, bytes: bytes.buffer }).bytes]).toEqual([1, 2, 3, 4])
+
+    const oversizeChunk = { byteLength: maximumVideoStudioStreamChunkBytes + 1 }
+    Object.setPrototypeOf(oversizeChunk, Uint8Array.prototype)
+    const tinyChunk = new Uint8Array([9, 9])
+
+    for (const [input, message] of [
+      [null, '流式导出写入请求格式错误'],
+      [{ sessionId: validSessionId, position: 0, bytes: tinyChunk, path: 'x' }, '流式导出写入请求包含未知字段'],
+      [{ sessionId: 'bad', position: 0, bytes: tinyChunk }, '视频导出会话编号格式错误'],
+      [{ sessionId: validSessionId, position: -1, bytes: tinyChunk }, '视频写入偏移无效'],
+      [{ sessionId: validSessionId, position: 1.5, bytes: tinyChunk }, '视频写入偏移无效'],
+      [{ sessionId: validSessionId, position: 0, bytes: 'raw' }, '视频写入分片格式错误'],
+      [{ sessionId: validSessionId, position: 0, bytes: new Uint8Array() }, '视频写入分片为空'],
+      [{ sessionId: validSessionId, position: 0, bytes: oversizeChunk }, '视频写入分片不能超过 4 MB'],
+      [{ sessionId: validSessionId, position: maximumVideoStudioExportBytes - 1, bytes: tinyChunk }, '成片超过 512 MB'],
+    ] as const) {
+      expect(() => parseVideoStudioWriteExportChunkInput(input), JSON.stringify(input)).toThrow(message)
+    }
   })
 })
