@@ -294,7 +294,7 @@ describe('AI model capabilities', () => {
       expect(resolveAiModelCapability(model), model).toEqual({
         kind: 'image', model, provider: 'images-api', available: true, hidden: false, source: 'fallback',
         sizePolicy: { kind: 'allow-list', values: ['auto'], default: 'auto' },
-        qualities: [], resolutions: ['1K'], defaultResolution: '1K', supportsEdits: false,
+        qualities: [], resolutions: ['1K'], defaultResolution: '1K', supportsEdits: false, supportsMask: false,
       })
     }
   })
@@ -505,7 +505,16 @@ describe('image generation protocol', () => {
       extra_body: { google: { image_config: { aspect_ratio: '16:9', image_size: '4K' } } },
     })
     expect(resolveAiModelCapability('gemini-3.1-flash-image')).toMatchObject({
-      kind: 'image', provider: 'gemini-image', supportsEdits: true, resolutions: ['1K', '2K', '4K'],
+      kind: 'image', provider: 'gemini-image', supportsEdits: true, supportsMask: false, resolutions: ['1K', '2K', '4K'],
+    })
+    expect(resolveAiModelCapability('gpt-image-2')).toMatchObject({
+      kind: 'image', provider: 'gpt-image', supportsEdits: true, supportsMask: true,
+    })
+    expect(resolveAiModelCapability('gpt-image-2-2026-04-21')).toMatchObject({
+      kind: 'image', provider: 'gpt-image', supportsEdits: true, supportsMask: true,
+    })
+    expect(resolveAiModelCapability('gpt-image-2.5-flare')).toMatchObject({
+      kind: 'image', provider: 'gpt-image', supportsEdits: true, supportsMask: false,
     })
     expect(() => buildImageGenerationRequest({
       model: 'gemini-3.1-flash-image', prompt: '图', size: '1111x777',

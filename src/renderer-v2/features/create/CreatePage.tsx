@@ -157,11 +157,9 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   const prices = useVideoStudioPriceList(bridge, accountScope, false)
   // 列表的行是 memo 的：同一条视频、同一个项目没变时交出去的还是同一个对象。
   const rows = useRef({ videos: new WeakMap<VideoStudioItem, CreateExtraItem>(), busyVideos: new WeakMap<VideoStudioItem, CreateExtraItem>(), projects: new WeakMap<CanvasProjectListEntry, CreateExtraItem>(), films: new WeakMap<VideoStudioItem, ChatVideoFilm>() })
-  // 工作台在编写分镜、出片、合成的那一条，第二行写「正在处理…」：以前要等点别的视频被拦下来才知道它在忙
-  // （创作页复查第 7 条，yoyo 11-26 回「视频忙时提示」）。
-  const busyVideoId = session.busy ? session.openId : null
+  // 正在编写分镜、出片或合成的视频，左侧第二行统一写「正在处理…」（支持多条并发同时显示）。
   const items: CreateExtraItem[] = [
-    ...videos.map((item) => item.id === busyVideoId
+    ...videos.map((item) => session.busyIds.has(item.id)
       ? cached<VideoStudioItem, CreateExtraItem>(rows.current.busyVideos, item, () => ({ kind: 'video', id: item.id, title: videoStudioItemName(item), detail: '正在处理…', updatedAt: item.updatedAt }))
       : cached<VideoStudioItem, CreateExtraItem>(rows.current.videos, item, () => ({ kind: 'video', id: item.id, title: videoStudioItemName(item), detail: videoStudioDraftProgress(item.project), updatedAt: item.updatedAt }))),
     ...canvas.projects.map((entry) => cached<CanvasProjectListEntry, CreateExtraItem>(rows.current.projects, entry, () => ({ kind: 'canvas', id: entry.id, title: entry.name, detail: '画布项目', updatedAt: entry.updatedAt }))),
@@ -177,17 +175,18 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   const openName = openItem ? videoStudioItemName(openItem) : ''
   const videoShown = selected?.kind === 'video' && selected.id === session.openId && Boolean(openItem)
   const project = selected?.kind === 'canvas' ? canvas.projects.find((entry) => entry.id === selected.id) ?? null : null
-  // 开着的那一条视频手上有事（写分镜、出片、画图、拼片）时不换别的：出好的东西要挂回它身上。
-  const sayBusy = () => toast.show(`「${openName}」正在处理中（编写分镜、生成或合成），请待其完成后再打开其他视频。`, 'warn')
+  // 仅锁定正在处理中的具体视频条目，不再阻塞切换到其他视频或新建视频。
+  const sayRemoveBusy = (id: string) => {
+    const item = library.get(id)
+    const name = item ? videoStudioItemName(item) : openName
+    toast.show(`「${name}」正在处理中（编写分镜、生成或合成），请待其完成后再删除。`, 'warn')
+  }
   const showVideo = (id: string) => {
-    const result = session.open(id)
-    if (result === 'busy') sayBusy()
-    if (result === 'opened') { setLibraryOpen(false); setSelected({ kind: 'video', id }) }
+    if (session.open(id) === 'opened') { setLibraryOpen(false); setSelected({ kind: 'video', id }) }
   }
   const startVideo = () => {
     const started = session.start()
-    if (started === 'busy') sayBusy()
-    else if (started === 'full') toast.show(`最多保存 ${maxVideoStudioProjects} 条视频，请先删除不需要的视频后再新建。`, 'warn')
+    if (started === 'full') toast.show(`最多保存 ${maxVideoStudioProjects} 条视频，请先删除不需要的视频后再新建。`, 'warn')
     else { setLibraryOpen(false); setSelected({ kind: 'video', id: started.id }) }
   }
   // 每次点开都再读一遍：视频工作台里刚出的片段、刚拼好的成片要在里面。
@@ -211,7 +210,7 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     const id = filmId ?? library.create()
     if (!id) return { error: `最多保存 ${maxVideoStudioProjects} 条视频，请先删除不需要的视频后再新建。` }
     const item = library.get(id)
-    const refusal = videoClipRefusal(item, filmId === null, id === session.openId && session.busy)
+    const refusal = videoClipRefusal(item, filmId === null, session.isBusy(id))
     if (!item || refusal) return { error: refusal ?? '' }
     library.replace(id, filmId === null ? createVideoStudioProjectFromClip(source, made, item.project.settings) : appendVideoStudioClip(item.project, source))
     return { id, title: videoStudioItemName(library.get(id) ?? item) }
@@ -252,10 +251,9 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     pickImage: () => new Promise((resolve) => startPickingRef.current({ kind: 'image', done: resolve })),
     pickClip: () => new Promise((resolve) => startPickingRef.current({ kind: 'clip', done: resolve })),
   }))
-  // 起始页第三张卡挑好了：新建一条视频，一个镜头一段，照挑的先后排。
+  // 起始页第三张卡挑好了：新建一条视频，一个镜头一段，照挑的先后排（不因其他在忙视频阻塞）。
   const startFilmFromClips = (sources: VideoStudioClipSource[], origin: LibraryOrigin | undefined) => {
     const started = session.start()
-    if (started === 'busy') { sayBusy(); return }
     if (started === 'full') { toast.show(`最多保存 ${maxVideoStudioProjects} 条视频，请先删除不需要的视频后再新建。`, 'warn'); return }
     const item = library.get(started.id)
     if (!item) return
@@ -275,8 +273,7 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     if (current.kind === 'clip') current.done(sources[0])
     else startFilmFromClips(sources, picked[0].origin)
   }
-  // 开着的那一条视频手上有事时不新开别的：先说一句，不白让人挑一遍。
-  const startClipFilm = () => { if (session.busy && session.openId) sayBusy(); else startPicking({ kind: 'film' }) }
+  const startClipFilm = () => startPicking({ kind: 'film' })
   const openCanvasProject = (projectId: string) => {
     if (opening) return
     const ticket = owner.capture()
@@ -317,11 +314,15 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
       if (ticket()) void canvas.refresh()
     })
   }
+  const requestRemoveVideo = (id: string) => {
+    if (session.isBusy(id)) { sayRemoveBusy(id); return }
+    setRemoving(id)
+  }
   const removeVideo = () => {
     const id = removing
     setRemoving(null)
     if (!id) return
-    if (!session.remove(id)) { sayBusy(); return }
+    if (!session.remove(id)) { sayRemoveBusy(id); return }
     if (selected?.kind === 'video' && selected.id === id) setSelected(null)
   }
   const renamingItem = renaming ? library.get(renaming.id) : null
@@ -343,14 +344,13 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     else if (library.items[0]) showVideo(library.items[0].id)
     else if (videoAccess === 'ready') startVideo()
   }, [active, openVideo, library.status])
-  // 上次关软件、重启装更新时还在出的片段：工作台挂上才去接回，以前要客户点开那条视频才挂。读完列表、右边没开着视频时，
-  // 把有片段在出的那一条悄悄挂上（不切过去），同对话里出视频一开页面就接。只在读完的那一次看。
+  // 上次关软件、重启装更新时还在出的片段：把所有有待接回片段的视频一起悄悄挂到后台保活容器（不切走当前视图）。
   const resumeChecked = useRef(false)
   useEffect(() => {
     if (resumeChecked.current || library.status !== 'ready' || videoAccess !== 'ready') return
     resumeChecked.current = true
-    const pending = session.openId ? null : library.items.find((item) => item.project.shots.some((shot) => shot.status === 'generating' && shot.requestId))
-    if (pending) session.open(pending.id)
+    const pending = library.items.filter((item) => item.project.shots.some((shot) => shot.status === 'generating' && shot.requestId))
+    if (pending.length) session.mountBackground(pending.map((item) => item.id))
   }, [library.status, videoAccess])
   // 顶部搜索的「作品库」。
   useEffect(() => {
@@ -358,29 +358,51 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     onLibraryOpened?.()
     showLibrary()
   }, [active, openLibrary])
-  // 视频工作台忙完一轮（出好了片段、拼好了成片）：作品库里多了东西，左下角那个数跟着变。
-  const wasBusy = useRef(session.busy)
+  // 任意一条视频工作台忙完一轮（出好了片段、拼好了成片）：作品库里多了东西，左下角那个数跟着变。
+  const prevBusyIds = useRef<ReadonlySet<string>>(session.busyIds)
   useEffect(() => {
-    if (wasBusy.current && !session.busy && active) assets.refresh()
-    wasBusy.current = session.busy
-  }, [session.busy])
-  // 切到别的页面，开着的选择框关掉（等着的那一头按没选算）；这一页卸掉时也一样。
+    const finished = [...prevBusyIds.current].some((id) => !session.busyIds.has(id))
+    if (finished && active) assets.refresh()
+    prevBusyIds.current = session.busyIds
+  }, [session.busyIds, active])
+  // 切到别的页面、或切到另一条视频时，把未完成的选择框收起。
   useEffect(() => { if (!active && pickingRef.current) closePicking() }, [active])
+  useEffect(() => { if (pickingRef.current && pickingRef.current.kind !== 'film') closePicking() }, [session.openId])
   useEffect(() => () => settlePicking(pickingRef.current), [])
 
+  const mountedVideos = session.mountedIds
+    .map((id) => library.get(id))
+    .filter((item): item is VideoStudioItem => item !== null)
+  const lockedVideoId = session.openId && session.busyIds.has(session.openId)
+    ? session.openId
+    : (session.busyIds.values().next().value ?? null)
+
   function renderVideoPane(headerLeading?: ReactNode) {
-    return <>
-      {openItem && <div className="chat-conversation create-pane" hidden={!videoShown} data-testid="create-video-pane">
-        <header className="chat-bar">{headerLeading}<strong title={openName} data-testid="create-video-name">{openName}</strong><div className="chat-bar-actions">
-          <Button icon={Pencil} variant="ghost" size="sm" aria-label="重命名" title="重命名" onClick={() => startRename(openItem.id)} testId="create-video-rename" />
-          <Button icon={Trash2} variant="ghost" size="sm" aria-label="删除此视频" title="删除此视频" disabled={session.busy} onClick={() => setRemoving(openItem.id)} testId="create-video-remove" />
-        </div></header>
-        <div className="create-studio"><Suspense fallback={<PageLoading />}>
-          <VideoStudioPage key={`${openItem.id}:${library.revision(openItem.id)}`} bridge={bridge} accountScope={accountScope} site={site} access={videoAccess} active={active && videoShown}
-            source={library.source(openItem.id)} onBusyChange={session.setBusy} onOpenAccount={chat.onOpenAccount} library={studioLibrary} options={studioOptions} />
-        </Suspense></div>
-      </div>}
-    </>
+    if (!mountedVideos.length) return null
+    return <div className="chat-conversation create-pane" hidden={!videoShown} data-testid={openItem ? 'create-video-pane' : undefined}>
+      {openItem && <header className="chat-bar">{headerLeading}<strong title={openName} data-testid="create-video-name">{openName}</strong><div className="chat-bar-actions">
+        <Button icon={Pencil} variant="ghost" size="sm" aria-label="重命名" title="重命名" onClick={() => startRename(openItem.id)} testId="create-video-rename" />
+        <Button icon={Trash2} variant="ghost" size="sm" aria-label="删除此视频" title="删除此视频" disabled={session.busyIds.has(openItem.id)} onClick={() => requestRemoveVideo(openItem.id)} testId="create-video-remove" />
+      </div></header>}
+      <div className="create-studio"><Suspense fallback={videoShown ? <PageLoading /> : null}>
+        {mountedVideos.map((item) => (
+          <VideoStudioPage
+            key={`${item.id}:${library.revision(item.id)}`}
+            bridge={bridge}
+            accountScope={accountScope}
+            site={site}
+            access={videoAccess}
+            active={active && videoShown && item.id === session.openId}
+            visible={item.id === session.openId}
+            source={library.source(item.id)}
+            onBusyChange={(busy) => session.setBusy(item.id, busy)}
+            onOpenAccount={chat.onOpenAccount}
+            library={studioLibrary}
+            options={studioOptions}
+          />
+        ))}
+      </Suspense></div>
+    </div>
   }
 
   // 「画布项目读取失败」后面的「重新读取」（创作页深查第 5 条，yoyo 2026-12-09 同意「画布重读按钮」）：以前只有切走再切回窗口才会再读，客户不知道。
@@ -390,12 +412,12 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     items: stableItems,
     kinds: videosListed ? videoKinds : canvasOnlyKinds,
     selected: videoShown || project ? selected : null,
-    lockedVideoId: session.busy ? session.openId : null,
+    lockedVideoId,
     actions: {
       open: (item) => { if (item.kind === 'video') showVideo(item.id); else { setLibraryOpen(false); setSelected({ kind: 'canvas', id: item.id }) } },
       leave,
       renameVideo: startRename,
-      removeVideo: setRemoving,
+      removeVideo: requestRemoveVideo,
       openCanvas: openCanvasProject,
     },
     pane: renderVideoPane(),

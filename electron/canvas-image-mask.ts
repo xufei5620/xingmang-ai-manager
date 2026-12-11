@@ -1,4 +1,5 @@
 import { createDeflate } from 'node:zlib'
+import { imageEditMaskUnsupportedMessage, supportsImageModelMask } from './ai-image-model-catalog'
 import type { CanvasImageEditMask, CanvasImageEditMaskStroke } from './canvas-run-contract'
 
 // 蒙版局部修改（画布完善第 5 条）。画布里涂的是一串笔画（xingmang-canvas
@@ -17,10 +18,6 @@ const maximumScannedRows = 4_000_000
 export const maximumCanvasImageMaskPngBytes = 4 * 1024 * 1024
 
 export interface CanvasImageEditMaskRaster { width: number; height: number; bits: Uint8Array; editedPixels: number }
-
-// The kernel's list (imageEditMaskModelSupported). gpt-image-2.5 is left out
-// there too: nobody has checked that the relay passes its mask through.
-const maskModels = new Set(['gpt-image-2', 'gpt-image-2-2026-04-21'])
 
 function maskRecord(value: unknown, keys: readonly string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some((key) => !keys.includes(key))) {
@@ -81,7 +78,7 @@ export function parseCanvasImageEditMask(value: unknown): CanvasImageEditMask {
 }
 
 export function canvasImageEditMaskModelSupported(model: string): boolean {
-  return maskModels.has(model)
+  return supportsImageModelMask(model)
 }
 
 function writeSpan(bits: Uint8Array, start: number, end: number, paint: boolean): void {
@@ -187,7 +184,7 @@ export function assertCanvasImageEditMaskInput(
   model: string,
   sources: readonly { assetId?: string; width?: number; height?: number }[],
 ): void {
-  if (!canvasImageEditMaskModelSupported(model)) throw new Error('当前模型尚未接通蒙版局部修改，请选择支持的 GPT Image 模型；不会改为整图生成')
+  if (!canvasImageEditMaskModelSupported(model)) throw new Error(imageEditMaskUnsupportedMessage)
   if (!mask.sourceAssetId) throw new Error('请打开蒙版编辑器，核对并绑定当前原图后再运行')
   if (sources.length !== 1 || sources[0].assetId !== mask.sourceAssetId) throw new Error('局部修改需要唯一且与蒙版绑定一致的原图；原图已变化，请重新核对蒙版')
   const source = sources[0]
