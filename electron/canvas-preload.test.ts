@@ -272,7 +272,7 @@ describe('canvas sandbox preload', () => {
     const chunkInput = { sessionId: '11111111-1111-4111-8111-111111111111', position: 0, bytes: new Uint8Array([1, 2, 3]) }
     const invoke = vi.fn(async (channel: unknown) => {
       if (channel === 'canvas-host:finish-local-export') {
-        throw new Error("Error invoking remote method 'canvas-host:finish-local-export': Error: 画布导出会话不存在或已结束")
+        throw new Error("Error invoking remote method 'canvas-host:finish-local-export': Error: 本次导出已结束，请重新导出")
       }
       return { ok: true }
     })
@@ -281,7 +281,7 @@ describe('canvas sandbox preload', () => {
     await bridge.readMediaRange(rangeInput)
     await bridge.beginLocalExport()
     await bridge.writeLocalExportChunk(chunkInput)
-    expect((await rejection(bridge.finishLocalExport(chunkInput.sessionId))).message).toBe('画布导出会话不存在或已结束')
+    expect((await rejection(bridge.finishLocalExport(chunkInput.sessionId))).message).toBe('本次导出已结束，请重新导出')
     await bridge.abortLocalExport(chunkInput.sessionId)
 
     expect(invoke.mock.calls).toEqual([

@@ -122,7 +122,7 @@ function selectClosedRange(
 ): { start: number; end: number } | null {
   if (parsed.start === undefined || parsed.end === undefined) return null
   if (parsed.start >= totalBytes || parsed.end > totalBytes) {
-    throw new Error(`${label}分片读取范围超出文件大小`)
+    throw new Error(`读取${label}失败，请重试`)
   }
   return { start: parsed.start, end: parsed.end - 1 }
 }
@@ -193,7 +193,7 @@ export function createAiVideoStreamingHandlers(deps: AiVideoStreamingHandlerDeps
 
   const getOwnedSession = (senderId: number, sessionId: string): ActiveExportSession => {
     const entry = sessions.get(sessionId)
-    if (!entry || entry.senderId !== senderId) throw new Error('视频导出会话不存在或已结束')
+    if (!entry || entry.senderId !== senderId) throw new Error('本次合成已结束，请重新合成')
     return entry
   }
 

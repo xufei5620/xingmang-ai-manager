@@ -215,7 +215,7 @@ function selectCanvasClosedRange(
 ): { start: number; end: number } | null {
   if (parsed.start === undefined || parsed.end === undefined) return null
   if (parsed.start >= totalBytes || parsed.end > totalBytes) {
-    throw new Error(`${mediaType === 'video' ? '视频' : '音频'}分片读取范围超出文件大小`)
+    throw new Error(`读取${mediaType === 'video' ? '视频' : '音频'}失败，请重试`)
   }
   return { start: parsed.start, end: parsed.end - 1 }
 }
@@ -1668,7 +1668,7 @@ export function createCanvasWindowController(
   registerCanvasHandler(canvasHostWriteLocalExportChunkChannel, async (event, input): Promise<CanvasWriteLocalExportChunkResult> => {
     const parsed = parseVideoStudioWriteExportChunkInput(input)
     const active = localExportSessions.get(parsed.sessionId)
-    if (!active || active.senderId !== event.sender.id) throw new Error('画布导出会话不存在或已结束')
+    if (!active || active.senderId !== event.sender.id) throw new Error('本次导出已结束，请重新导出')
     try {
       assertCanvasUserUnchanged(active.userId)
     } catch (error) {
@@ -1688,7 +1688,7 @@ export function createCanvasWindowController(
   registerCanvasHandler(canvasHostFinishLocalExportChannel, async (event, sessionIdInput): Promise<CanvasGeneratedVideoAsset> => {
     const sessionId = parseVideoStudioExportSessionId(sessionIdInput)
     const active = localExportSessions.get(sessionId)
-    if (!active || active.senderId !== event.sender.id) throw new Error('画布导出会话不存在或已结束')
+    if (!active || active.senderId !== event.sender.id) throw new Error('本次导出已结束，请重新导出')
     localExportSessions.delete(sessionId)
     try {
       assertCanvasUserUnchanged(active.userId)

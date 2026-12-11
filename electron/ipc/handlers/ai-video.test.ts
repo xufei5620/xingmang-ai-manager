@@ -179,9 +179,9 @@ describe('ai-video streaming IPC handlers', () => {
 
     // Out-of-bounds range is rejected.
     await expect(handlers.readClipRange({ sender }, { assetId: globalClip.assetId, start: 0, end: globalClipBytes.length + 1 }))
-      .rejects.toThrow('超出文件大小')
+      .rejects.toThrow('读取视频失败，请重试')
     await expect(handlers.readMusicRange({ sender }, { assetId: music.assetId, start: wavBytes.length, end: wavBytes.length + 1 }))
-      .rejects.toThrow('超出文件大小')
+      .rejects.toThrow('读取音频失败，请重试')
 
     // Mid-flight account switch during store resolution is blocked immediately.
     switchDuringLocate = true
@@ -227,8 +227,8 @@ describe('ai-video streaming IPC handlers', () => {
     // Another window cannot write, finish or abort senderA's session.
     const film = sampleMp4(5_600)
     await expect(handlers.writeExportChunk({ sender: senderB.sender }, { sessionId: session1.sessionId, position: 0, bytes: film }))
-      .rejects.toThrow('不存在或已结束')
-    await expect(handlers.finishExport({ sender: senderB.sender }, session1.sessionId)).rejects.toThrow('不存在或已结束')
+      .rejects.toThrow('本次合成已结束，请重新合成')
+    await expect(handlers.finishExport({ sender: senderB.sender }, session1.sessionId)).rejects.toThrow('本次合成已结束，请重新合成')
     await expect(handlers.abortExport({ sender: senderB.sender }, session1.sessionId)).resolves.toEqual({ aborted: false })
     expect(handlers.activeSessionCount(1)).toBe(2)
 

@@ -3592,7 +3592,7 @@ describe('canvas close confirmation', () => {
     controller.setAccountUser(99)
     expect(controller.hasActiveLocalExports()).toBe(false)
     expect(abort).toHaveBeenCalledTimes(2)
-    await expect(writeLocalExportChunk(trustedEvent(), { sessionId: s2.sessionId, position: 0, bytes: new Uint8Array([1]) })).rejects.toThrow('画布导出会话不存在或已结束')
+    await expect(writeLocalExportChunk(trustedEvent(), { sessionId: s2.sessionId, position: 0, bytes: new Uint8Array([1]) })).rejects.toThrow('本次导出已结束，请重新导出')
     controller.dispose()
   })
 })

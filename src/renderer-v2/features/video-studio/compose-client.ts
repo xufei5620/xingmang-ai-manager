@@ -185,7 +185,7 @@ export function composeStreamInVideoStudioWorker(
       try {
         const bytes = await io.readChunk(sourceId, start, end)
         if (bytes.byteLength === 0) {
-          safePost({ kind: 'rpc-error', requestId, message: '读取到的媒体分片为空' })
+          safePost({ kind: 'rpc-error', requestId, message: '读取片段失败，请重试' })
           return
         }
         const buffer = toTransferableBuffer(bytes)

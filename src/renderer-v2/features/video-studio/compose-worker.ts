@@ -57,7 +57,7 @@ export function createVideoStudioWorkerHandler(
 
   function callRpc(message: VideoStudioWorkerReply, transfer: Transferable[] = []): Promise<VideoStudioWorkerRpcResponse> {
     if (message.kind !== 'read-size' && message.kind !== 'read-chunk' && message.kind !== 'write-chunk') {
-      return Promise.reject(new VideoStudioError('无效的流式合成请求'))
+      return Promise.reject(new VideoStudioError('合成请求无效，请重试'))
     }
     const requestId = message.requestId
     return new Promise((resolve, reject) => {
@@ -86,7 +86,7 @@ export function createVideoStudioWorkerHandler(
         nextRequestId += 1
         const response = await callRpc({ kind: 'read-size', requestId, sourceId })
         if (response.kind === 'rpc-error') throw new VideoStudioError(response.message)
-        if (response.kind !== 'read-size-result') throw new VideoStudioError('读取媒体大小失败，请重试')
+        if (response.kind !== 'read-size-result') throw new VideoStudioError('读取片段失败，请重试')
         return response.byteLength
       },
       async read(start, end) {
@@ -94,7 +94,7 @@ export function createVideoStudioWorkerHandler(
         nextRequestId += 1
         const response = await callRpc({ kind: 'read-chunk', requestId, sourceId, start, end })
         if (response.kind === 'rpc-error') throw new VideoStudioError(response.message)
-        if (response.kind !== 'read-chunk-result') throw new VideoStudioError('读取媒体分片失败，请重试')
+        if (response.kind !== 'read-chunk-result') throw new VideoStudioError('读取片段失败，请重试')
         return new Uint8Array(response.data)
       },
     }
@@ -108,7 +108,7 @@ export function createVideoStudioWorkerHandler(
         const buffer = toTransferableBuffer(data)
         const response = await callRpc({ kind: 'write-chunk', requestId, position, data: buffer }, [buffer])
         if (response.kind === 'rpc-error') throw new VideoStudioError(response.message)
-        if (response.kind !== 'write-chunk-ok') throw new VideoStudioError('写入成片分片失败，请重试')
+        if (response.kind !== 'write-chunk-ok') throw new VideoStudioError('保存成片失败，请重试')
       },
     }
   }
