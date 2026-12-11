@@ -364,7 +364,7 @@ export function TimelineDock({
   function handleExportClick(): void {
     if (!activeSequence) return
     if (!localComposeEnabled) {
-      setExportNotice('当前版本暂未开启本地流式成片导出，请升级桌面客户端或在原视频剪辑页导出。')
+      setExportNotice('当前版本暂不支持在画布中导出成片，请更新到最新版本，或到创作页「视频」中导出。')
       return
     }
     setExportNotice(null)
@@ -419,8 +419,8 @@ export function TimelineDock({
           className="tl-resize-handle"
           role="separator"
           aria-orientation="horizontal"
-          aria-label="拖拽调整时间轴高度，双击快速切换三态"
-          title="拖拽调整高度 · 双击切换三态（极简 / 共屏 / 全屏）"
+          aria-label="拖拽调整时间轴高度，双击切换视图"
+          title="拖拽调整高度 · 双击切换视图（极简 / 共屏 / 全屏）"
           data-testid="timeline-resize-handle"
           onPointerDown={handleResizePointerDown}
           onPointerMove={handleResizePointerMove}
@@ -477,7 +477,7 @@ export function TimelineDock({
 
               <div className="tl-mini-reel" aria-label="成片胶片预览条">
                 {sortedClips.length === 0 ? (
-                  <span className="tl-mini-reel-empty">暂无镜头 · 从画布加入或唤起 AI 导演</span>
+                  <span className="tl-mini-reel-empty">暂无镜头 · 从画布加入或使用分镜模板</span>
                 ) : (
                   sortedClips.slice(0, 12).map((clip, index) => (
                     <button
@@ -537,7 +537,7 @@ export function TimelineDock({
                   onClick={() => setShowDirector((open) => !open)}
                 >
                   <Clapperboard size={13} />
-                  <span>AI 导演</span>
+                  <span>分镜模板</span>
                 </button>
               )}
               <button
@@ -545,7 +545,7 @@ export function TimelineDock({
                 className={`tl-icon-btn${showPip ? ' is-active' : ''}`}
                 aria-label={showPip ? '隐藏悬浮监视器' : '显示悬浮监视器'}
                 aria-pressed={showPip}
-                title="悬浮监视器 (PiP)"
+                title="画中画监视器"
                 onClick={() => setPipPreference(!showPip)}
               >
                 <PictureInPicture2 size={14} />
@@ -703,7 +703,7 @@ export function TimelineDock({
                     onClick={() => setShowDirector((open) => !open)}
                   >
                     <Clapperboard size={13} />
-                    <span>AI 导演</span>
+                    <span>分镜模板</span>
                   </button>
                 )}
 
@@ -732,7 +732,7 @@ export function TimelineDock({
 
                 {isExporting ? (
                   <div className="tl-export-progress" data-testid="timeline-export-progress">
-                    <span>{exportState?.stageLabel ?? '流式导出中'} {Math.round((exportState?.progress ?? 0) * 100)}%</span>
+                    <span>{exportState?.stageLabel ?? '正在导出'} {Math.round((exportState?.progress ?? 0) * 100)}%</span>
                     {onCancelExport && (
                       <button type="button" className="tl-chip-btn" onClick={onCancelExport}>取消</button>
                     )}
@@ -789,7 +789,7 @@ export function TimelineDock({
                             <small>
                               {item.mediaKind === 'video' ? '视频' : '图片'}
                               {item.durationSeconds ? ` · ${formatDurationShort(item.durationSeconds)}` : ''}
-                              {item.takeCount && item.takeCount > 1 ? ` · ${item.takeCount} 个版本` : ''}
+                              {item.takeCount && item.takeCount > 1 ? ` · ${item.takeCount} 个镜次` : ''}
                             </small>
                             {item.updatedAt && <small>{formatCanvasDateTime(item.updatedAt)}</small>}
                           </div>
@@ -838,10 +838,10 @@ export function TimelineDock({
                 <div className="tl-tracks-viewport" data-testid="timeline-tracks-viewport">
                   <div className="tl-track-headers">
                     <div className="tl-track-header tl-ruler-corner">时间标尺</div>
-                    <div className="tl-track-header" data-track="subtitle"><Subtitles size={13} /><span>T 字幕</span></div>
-                    <div className="tl-track-header" data-track="video"><Video size={13} /><span>V 视频</span></div>
-                    <div className="tl-track-header" data-track="a1"><Music size={13} /><span>A1 原声</span></div>
-                    <div className="tl-track-header" data-track="a2"><Music size={13} /><span>A2 配乐</span></div>
+                    <div className="tl-track-header" data-track="subtitle"><Subtitles size={13} /><span>字幕轨</span></div>
+                    <div className="tl-track-header" data-track="video"><Video size={13} /><span>视频轨</span></div>
+                    <div className="tl-track-header" data-track="a1"><Music size={13} /><span>原声轨</span></div>
+                    <div className="tl-track-header" data-track="a2"><Music size={13} /><span>配乐轨</span></div>
                   </div>
 
                   <div className="tl-tracks-scroll">
@@ -957,14 +957,14 @@ export function TimelineDock({
                                       type="button"
                                       className="tl-take-trigger"
                                       data-testid={`timeline-take-trigger-${clip.id}`}
-                                      aria-label={`切换 ${clip.label} 的 Take 版本`}
+                                      aria-label={`切换 ${clip.label} 的镜次`}
                                       aria-expanded={openTakeMenuClipId === clip.id}
                                       onClick={(event) => {
                                         event.stopPropagation()
                                         setOpenTakeMenuClipId((prev) => (prev === clip.id ? null : clip.id))
                                       }}
                                     >
-                                      Take ▾
+                                      镜次 ▾
                                     </button>
                                   )}
                                 </div>
@@ -973,7 +973,7 @@ export function TimelineDock({
                               <div className="tl-clip-meta">
                                 <span>{formatDurationShort(clip.durationSeconds)}</span>
                                 {!clip.assetId && <em>Animatic</em>}
-                                {clip.borrowed && <em>免扣</em>}
+                                {clip.borrowed && <em>不另扣费</em>}
                               </div>
 
                               {openTakeMenuClipId === clip.id && takes.length > 0 && (
@@ -1010,8 +1010,8 @@ export function TimelineDock({
                                   type="button"
                                   className={`tl-transition-pill${transitionKind !== 'cut' ? ' is-active' : ''}`}
                                   data-testid={`timeline-transition-${clip.id}`}
-                                  aria-label={`切换 ${clip.label} 接缝转场（当前：${transitionKindLabels[transitionKind]}）`}
-                                  title={`接缝转场：${transitionKindLabels[transitionKind]}（点击切换）`}
+                                  aria-label={`切换 ${clip.label} 的转场（当前：${transitionKindLabels[transitionKind]}）`}
+                                  title={`转场：${transitionKindLabels[transitionKind]}（点击切换）`}
                                   onClick={(event) => {
                                     event.stopPropagation()
                                     const nextKind = nextTransitionKind(transitionKind)

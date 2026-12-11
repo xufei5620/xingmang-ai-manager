@@ -148,7 +148,7 @@ export const timelineShortcutLegend: readonly TimelineShortcutEntry[] = [
   { keys: 'J / K / L', label: '倒放 / 停 / 倍速播放' },
   { keys: '← / →', label: '上一帧 / 下一帧（Shift + 10 帧）' },
   { keys: 'V / C / S', label: '选择 / 切刀 / 滑移工具' },
-  { keys: 'Tab', label: '切换三态工作区高度' },
+  { keys: 'Tab', label: '切换时间轴视图（极简 / 共屏 / 全屏）' },
   { keys: 'Delete', label: '移除选中片段' },
   { keys: 'Ctrl + Z', label: '撤销（Ctrl+Shift+Z 重做）' },
   { keys: '?', label: '展开 / 关闭快捷键速查' },
@@ -166,9 +166,9 @@ export const transitionKindLabels: Readonly<Record<TimelineTransitionKind, strin
 }
 
 export const linkModeLabels: Readonly<Record<TimelineLinkMode, string>> = {
-  'slot-preserving': '保槽位防塌陷',
+  'slot-preserving': '保持片段时长',
   'follow-duration': '跟随新片时长',
-  unlinked: '独立解绑',
+  unlinked: '解除联动',
 }
 
 export const timelineDockModeLabels: Readonly<Record<TimelineDockMode, string>> = {

@@ -84,7 +84,7 @@ export const DIRECTOR_SCRIPT_TEMPLATES: readonly DirectorScriptTemplate[] = [
     characterPrompt: '毛发湿润蓬松的胖橘猫，琥珀色大眼睛，脖戴褪色红布铃铛项圈，电影级写实光影',
     sceneName: '旧城雨夜巷口',
     scenePrompt: '潮湿青石板老街，暖黄路灯与微弱霓虹倒影在水洼中，细密雨丝，温暖电影调色',
-    musicLabel: '雨夜钢琴轻吟 · 免费动态预演配乐',
+    musicLabel: '雨夜钢琴轻吟 · 动态分镜配乐',
     shots: [
       {
         title: '镜头 1 · 霓虹雨街远景',
@@ -132,7 +132,7 @@ export const DIRECTOR_SCRIPT_TEMPLATES: readonly DirectorScriptTemplate[] = [
     characterPrompt: '极简陶土手冲滤杯与细口手冲壶，深色胡桃木吧台，商业级高速微距布光',
     sceneName: '清晨精品咖啡馆',
     scenePrompt: '晨光斜射穿过落地窗，空气中飘散柔和蒸汽与光柱，温润极简木质空间',
-    musicLabel: '慵懒爵士律动 · 免费动态预演配乐',
+    musicLabel: '慵懒爵士律动 · 动态分镜配乐',
     shots: [
       {
         title: '镜头 1 · 烘焙豆落入磨豆机',
@@ -180,7 +180,7 @@ export const DIRECTOR_SCRIPT_TEMPLATES: readonly DirectorScriptTemplate[] = [
     characterPrompt: '国风厚涂动画风格，青衫墨发少年与周身泛起柔金星辉的白鹿，线条克制高级',
     sceneName: '云海昆仑古阙',
     scenePrompt: '层峦叠嶂的丹青云海，悬空古石桥与飘浮星灯，水墨与鎏金交融的光影质感',
-    musicLabel: '古筝箫声意境 · 免费动态预演配乐',
+    musicLabel: '古筝箫声意境 · 动态分镜配乐',
     shots: [
       {
         title: '镜头 1 · 云海古卷舒展',
@@ -255,7 +255,7 @@ function buildCustomShots(idea: string): {
     characterPrompt: `围绕「${title}」设计的主角定妆照，服装与五官保持跨镜一致，自然电影光影`,
     sceneName: '主场景定妆',
     scenePrompt: `围绕「${title}」设计的核心环境空镜，统一色调与光线方向，层次分明`,
-    musicLabel: '轻盈电影氛围配乐 · 免费动态预演',
+    musicLabel: '轻盈电影氛围配乐 · 动态分镜配乐',
     shots: [
       {
         title: '镜头 1 · 建立全景',
@@ -363,7 +363,7 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
         prompt: '',
         model: '',
         status: 'idle',
-        settings: { title: '定妆封板区 · 防止跨镜跑脸' },
+        settings: { title: '定妆封板区 · 保持跨镜头形象一致' },
       },
     },
     {
@@ -601,7 +601,7 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
 
   const sequence: PersistedWorkflowSequence = {
     id: `seq-animatic-${aspectRatio.replace(':', 'x')}`,
-    name: `${spec.title} · 动态故事板 (${aspectRatio})`,
+    name: `${spec.title} · 动态分镜（${aspectRatio}）`,
     aspectRatio,
     fps: 24,
     clips,

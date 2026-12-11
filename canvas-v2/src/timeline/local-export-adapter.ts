@@ -1,7 +1,7 @@
 import type { CanvasGeneratedVideoAsset, CanvasHostBridge } from '../host'
 import { canvasCapabilities, type CanvasCapabilityProfile } from '../host-capabilities'
 
-export const CANVAS_LOCAL_EXPORT_UNAVAILABLE_MESSAGE = '当前环境暂不支持本机流式导出，请升级星芒桌面端后使用'
+export const CANVAS_LOCAL_EXPORT_UNAVAILABLE_MESSAGE = '当前版本暂不支持在画布中导出成片，请更新到最新版本后使用。'
 export const MAXIMUM_CANVAS_LOCAL_CHUNK_BYTES = 4 * 1024 * 1024
 
 const stableAssetIdPattern = /^[A-Za-z0-9_-]{43}$/
@@ -75,7 +75,7 @@ function assertLocalExportBridge(
 
 function assertValidAssetId(assetId: string): void {
   if (typeof assetId !== 'string' || !stableAssetIdPattern.test(assetId)) {
-    throw new Error('素材标识格式无效，无法读取媒体数据')
+    throw new Error('素材无法读取，请重新添加')
   }
 }
 
@@ -124,7 +124,7 @@ export function createHostMediaRangeReader(
     },
     async read(start, end) {
       if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
-        throw new Error('读取媒体分片范围无效')
+        throw new Error('读取素材失败，请重试')
       }
       const totalRequested = end - start
       if (totalRequested === 0) return new Uint8Array(0)
@@ -149,7 +149,7 @@ export function createHostMediaRangeReader(
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) {
-    throw new Error('已取消本机导出')
+    throw new Error('已取消导出')
   }
 }
 
@@ -192,13 +192,13 @@ export async function runCanvasLocalStreamingExport(
     async writeChunk(position, bytes) {
       throwIfAborted(options.signal)
       if (!Number.isSafeInteger(position) || position < 0) {
-        throw new Error('导出分片写入偏移无效')
+        throw new Error('导出失败，请重试')
       }
       if (bytes.byteLength === 0) {
         return { writtenBytes: 0, totalBytes: totalWritten }
       }
       if (position + bytes.byteLength > session.maximumBytes) {
-        throw new Error('导出成片超过桌面端允许的最大文件体积')
+        throw new Error('成片超过可保存的大小上限，请减少镜头或缩短时长后重试')
       }
       let localOffset = 0
       let latestTotal = totalWritten

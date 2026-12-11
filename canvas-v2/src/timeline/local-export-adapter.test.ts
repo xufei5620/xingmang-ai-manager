@@ -92,7 +92,7 @@ describe('local-export-adapter (Contract 2 zero-network streaming bridge)', () =
     expect(() => createHostMediaRangeReader('video', '../bad', {
       bridge,
       capabilities: localComposeEnabledProfile,
-    })).toThrow('素材标识格式无效')
+    })).toThrow('素材无法读取')
 
     const reader = createHostMediaRangeReader('video', validAssetId, {
       bridge,
@@ -156,7 +156,7 @@ describe('local-export-adapter (Contract 2 zero-network streaming bridge)', () =
         controller.abort()
         await writer.writeChunk(2, new Uint8Array([3, 4]))
       },
-    })).rejects.toThrow('已取消本机导出')
+    })).rejects.toThrow('已取消导出')
     expect(abortedSessions).toHaveLength(2)
   })
 

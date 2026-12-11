@@ -244,7 +244,7 @@ export function TimelineInspector({
                   <Crosshair size={13} />
                   <span>定位画布源节点</span>
                 </button>
-                {selectedClip.borrowed && <span className="tl-badge is-ok">复用豁免计费</span>}
+                {selectedClip.borrowed && <span className="tl-badge is-ok">复用素材，不另扣费</span>}
                 {(selectedClip.unconfirmed || selectedClip.unrecorded) && (
                   <span className="tl-badge is-warn">保留原视频订单记录</span>
                 )}
@@ -252,7 +252,7 @@ export function TimelineInspector({
             )}
 
             <label className="tl-field">
-              <span><Link2 size={12} /> Live Link 联动策略</span>
+              <span><Link2 size={12} /> 联动方式</span>
               <select
                 value={selectedClip.linkMode ?? 'slot-preserving'}
                 onChange={(event) => onUpdateClip?.(selectedClip.id, { linkMode: event.target.value as TimelineLinkMode })}
@@ -265,7 +265,7 @@ export function TimelineInspector({
 
             {(takesByClipId?.[selectedClip.id]?.length ?? 0) > 0 && (
               <label className="tl-field">
-                <span>Take 版本栈</span>
+                <span>镜次</span>
                 <select
                   value={selectedClip.takeId ?? ''}
                   onChange={(event) => onSwitchTake?.(selectedClip.id, event.target.value)}

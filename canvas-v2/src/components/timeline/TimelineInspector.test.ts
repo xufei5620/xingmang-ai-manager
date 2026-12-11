@@ -1,6 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { buildDirectorStoryboardPlan, DIRECTOR_SCRIPT_TEMPLATES } from '../../timeline/director-storyboard'
 import { AiDirectorBar, aiDirectorScriptTemplates } from './AiDirectorBar'
 import { clampScrubValue, computeScrubDelta, TimelineInspector } from './TimelineInspector'
 import type { PersistedWorkflowSequence, TimelineTakeOption } from './timeline-dock-types'
@@ -85,7 +86,7 @@ describe('TimelineInspector and ScrubbableNumberField', () => {
     }))
     expect(clipHtml).toContain('片段属性')
     expect(clipHtml).toContain('定位画布源节点')
-    expect(clipHtml).toContain('复用豁免计费')
+    expect(clipHtml).toContain('复用素材，不另扣费')
     expect(clipHtml).toContain('保留原视频订单记录')
     expect(clipHtml).toContain('Take 2')
     expect(clipHtml).toContain('data-testid="scrub-clip-start"')
@@ -119,6 +120,17 @@ describe('TimelineInspector and ScrubbableNumberField', () => {
 })
 
 describe('AiDirectorBar', () => {
+  it('offers exactly the templates the storyboard builder knows, so picking one really uses it', () => {
+    expect(aiDirectorScriptTemplates.map((tpl) => tpl.id)).toEqual(DIRECTOR_SCRIPT_TEMPLATES.map((tpl) => tpl.id))
+    for (const tpl of aiDirectorScriptTemplates) {
+      const source = DIRECTOR_SCRIPT_TEMPLATES.find((entry) => entry.id === tpl.id)
+      const plan = buildDirectorStoryboardPlan({ idea: tpl.idea, templateId: tpl.id, aspectRatio: tpl.aspectRatio })
+      expect(plan.title).toBe(source?.title)
+      expect(plan.sequence.clips).toHaveLength(4)
+      expect(plan.sequence.subtitles).toHaveLength(4)
+    }
+  })
+
   it('renders nothing when collapsed', () => {
     const html = renderToStaticMarkup(createElement(AiDirectorBar, {
       open: false,
@@ -128,11 +140,11 @@ describe('AiDirectorBar', () => {
     expect(html).toBe('')
   })
 
-  it('renders script templates, preflight CTA, drama-gate block and planned Animatic shots', () => {
+  it('renders the storyboard templates, the generate button, the drama-gate block and planned shots without any price step', () => {
     const html = renderToStaticMarkup(createElement(AiDirectorBar, {
       open: true,
       dramaGateBlocked: true,
-      dramaGateReason: '当前演示模式不可发起分镜扣费',
+      dramaGateReason: '当前演示模式不可生成分镜',
       plannedShots: [
         { id: 's1', title: '开场镜头', prompt: '清晨阳光照射咖啡杯', durationSeconds: 5, caption: '早安城市' },
       ],
@@ -142,15 +154,19 @@ describe('AiDirectorBar', () => {
       onApplyToCanvas: vi.fn(),
     }))
     expect(html).toContain('data-testid="ai-director-bar"')
-    expect(html).toContain('免费动态故事板预演')
+    expect(html).toContain('<strong>分镜模板</strong>')
+    expect(html).not.toContain('AI 导演')
     expect(html).toContain('data-testid="ai-director-gate-blocked"')
-    expect(html).toContain('当前演示模式不可发起分镜扣费')
+    expect(html).toContain('当前演示模式不可生成分镜')
     for (const tpl of aiDirectorScriptTemplates) {
       expect(html).toContain(tpl.label)
     }
-    expect(html).toContain('查看报价并生成分镜规划')
+    expect(html).toContain('data-testid="ai-director-generate-btn"')
+    expect(html).toContain('生成分镜')
+    expect(html).toContain('按模板生成 4 个镜头，含字幕。不调用模型，不扣费。')
+    expect(html).not.toMatch(/报价|扣费确认|镜头数量|单镜时长/)
     expect(html).toContain('已规划 1 个分镜')
-    expect(html).toContain('铺入画布并填入免费 Animatic 时间轴')
+    expect(html).toContain('铺入画布和时间轴')
     expect(html).not.toMatch(/AM|PM|上午|下午/)
   })
 })

@@ -223,10 +223,10 @@ export function TimelineMonitor({
             <img className="tl-monitor-media" src={safeMediaUrl} alt={activeClip.label} />
           ) : activeClip ? (
             <div className="tl-monitor-animatic" data-testid="timeline-monitor-animatic">
-              <span className="tl-monitor-animatic-badge">免费动态故事板预演</span>
+              <span className="tl-monitor-animatic-badge">动态分镜预演</span>
               <strong>{activeClip.label}</strong>
               <small>
-                {activeClip.borrowed ? '复用既有素材 · 免重复扣费' : '待生成实拍视频 · 已按节拍预占位'}
+                {activeClip.borrowed ? '复用已有素材 · 不重复扣费' : '待生成视频 · 已按节奏占位'}
               </small>
               {activeClip.sourceNodeId && onLocateNode && (
                 <button
@@ -241,7 +241,7 @@ export function TimelineMonitor({
           ) : (
             <div className="tl-monitor-empty">
               <Film size={20} />
-              <span>将画布镜头加入时间轴或用 AI 导演快速编排</span>
+              <span>将画布镜头加入时间轴，或使用分镜模板快速编排</span>
             </div>
           )}
 

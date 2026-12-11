@@ -245,11 +245,11 @@ describe('TimelineDock & TimelineMonitor three-state rendering', () => {
     expect(html).toContain('data-testid="timeline-split-view"')
     expect(html).toContain('data-testid="timeline-monitor-embedded"')
     expect(html).toContain('data-testid="timeline-playhead"')
-    expect(html).toContain('T 字幕')
-    expect(html).toContain('V 视频')
-    expect(html).toContain('A1 原声')
-    expect(html).toContain('A2 配乐')
-    expect(html).toContain('Take ▾')
+    expect(html).toContain('字幕轨')
+    expect(html).toContain('视频轨')
+    expect(html).toContain('原声轨')
+    expect(html).toContain('配乐轨')
+    expect(html).toContain('镜次 ▾')
     expect(html).toContain('◇')
     expect(html).toContain('吸附补齐')
     expect(html).toContain('顺延')
@@ -271,7 +271,7 @@ describe('TimelineDock & TimelineMonitor three-state rendering', () => {
     expect(html).toContain('data-testid="timeline-shot-pool"')
     expect(html).toContain('data-testid="timeline-inspector"')
     expect(html).toContain('镜头池（1）')
-    expect(html).toContain('2 个版本')
+    expect(html).toContain('2 个镜次')
   })
 
   it('refuses remote URLs and shows Animatic fallback + subtitle overlay in TimelineMonitor', () => {
@@ -284,7 +284,7 @@ describe('TimelineDock & TimelineMonitor three-state rendering', () => {
       resolveMediaUrl: () => 'https://remote.example.com/leaked.mp4',
     }))
     expect(animaticHtml).toContain('data-testid="timeline-monitor-animatic"')
-    expect(animaticHtml).toContain('免费动态故事板预演')
+    expect(animaticHtml).toContain('动态分镜预演')
     expect(animaticHtml).not.toContain('https://remote.example.com')
 
     playback.seek(1.0) // hits clip-1 + sub-1, remote URL still blocked

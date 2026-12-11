@@ -249,9 +249,9 @@ export function CanvasTimelineDockHost({
       })
       setDirectorPlan(plan)
       setDirectorGeneratedAt(new Date().toISOString())
-      onBanner?.(`已生成 ${plan.sequence.clips.length} 镜免费动态故事板预演，点击即可铺入画布与时间轴`)
+      onBanner?.(`已生成 ${plan.sequence.clips.length} 个镜头的动态分镜，点击「铺入画布和时间轴」即可使用`)
     } catch (error) {
-      setDirectorError(error instanceof Error ? error.message : '生成分镜规划失败，请重试')
+      setDirectorError(error instanceof Error ? error.message : '生成分镜失败，请重试')
     }
   }, [imageModel, nodes, onBanner, videoModel])
 
@@ -262,7 +262,7 @@ export function CanvasTimelineDockHost({
     store.loadPersisted([...existing.sequences, directorPlan.sequence], directorPlan.sequence.id)
     onPersistedChange(store.toPersisted())
     playbackStore.seek(0)
-    onBanner?.(`已铺入「${directorPlan.title}」分镜节点并写入底部免费 Animatic 预览序列`)
+    onBanner?.(`已将「${directorPlan.title}」的分镜节点铺入画布，并在底部时间轴生成动态分镜`)
   }, [directorPlan, onAppendDirectorGraph, onBanner, onPersistedChange, playbackStore, store])
 
   const handleStartExport = useCallback(async (sequence: PersistedWorkflowSequence) => {
@@ -270,14 +270,14 @@ export function CanvasTimelineDockHost({
     if (playableClips.length === 0) {
       setExportState({
         status: 'failed',
-        errorMessage: '当前序列中尚无已生成的实拍视频镜头（仅含 Animatic 预占位），请先在画布运行生成镜头后再导出。',
+        errorMessage: '当前序列中还没有已生成的视频镜头（只有动态分镜占位），请先在画布中生成镜头视频后再导出。',
       })
       return
     }
     exportAbortRef.current?.abort()
     const controller = new AbortController()
     exportAbortRef.current = controller
-    setExportState({ status: 'exporting', progress: 0.05, stageLabel: '准备流式导出' })
+    setExportState({ status: 'exporting', progress: 0.05, stageLabel: '准备导出' })
     try {
       const bridge = hostBridge()
       // 契约 2 受控流式导出：经 read-media-range 分片拉取受控视频并原子流式写入导出会话。
@@ -293,14 +293,14 @@ export function CanvasTimelineDockHost({
           setExportState({
             status: 'exporting',
             progress: ratio,
-            stageLabel: progress.stage === 'finalizing' ? '写入封装头并归档' : '受控流式写出',
+            stageLabel: progress.stage === 'finalizing' ? '正在封装成片' : '正在写出成片',
           })
         },
         async produce(writer) {
           const chunkStep = Math.min(writer.maximumChunkBytes, 2 * 1024 * 1024)
           let offset = 0
           while (offset < totalBytes) {
-            if (controller.signal.aborted) throw new Error('已取消本机导出')
+            if (controller.signal.aborted) throw new Error('已取消导出')
             const end = Math.min(totalBytes, offset + chunkStep)
             const chunk = await reader.read(offset, end)
             if (chunk.byteLength === 0) break
@@ -316,7 +316,7 @@ export function CanvasTimelineDockHost({
         exportedAssetId: exported.assetId,
         exportedAt: new Date().toISOString(),
       })
-      onBanner?.('成片已通过受控流式管线存入作品库')
+      onBanner?.('成片已存入作品库')
     } catch (error) {
       if (controller.signal.aborted) {
         setExportState({ status: 'idle' })
@@ -324,7 +324,7 @@ export function CanvasTimelineDockHost({
       }
       setExportState({
         status: 'failed',
-        errorMessage: error instanceof Error ? error.message : '本机流式导出失败，请重试',
+        errorMessage: error instanceof Error ? error.message : '导出失败，请重试',
       })
     } finally {
       if (exportAbortRef.current === controller) exportAbortRef.current = null
@@ -363,11 +363,6 @@ export function CanvasTimelineDockHost({
         plannedShots,
         lastGeneratedAt: directorGeneratedAt,
         errorMessage: directorError,
-        quote: {
-          storyboardCostText: '免费本地编排 · 0 扣费',
-          videoEstimateText: '铺入画布后由你决定何时按镜生成实拍视频',
-          note: '确认后仅在画布铺出分镜节点链与底部免费 Animatic 动态故事板预演，绝不自动扣费。',
-        },
         onConfirmPlan: handleConfirmDirectorPlan,
         onApplyToCanvas: directorPlan ? handleApplyDirectorToCanvas : undefined,
       }}
