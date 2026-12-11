@@ -58,6 +58,7 @@ import { resolveRealmDataRoots } from './realm-data-roots'
 import { listCanvasProjectAssetDirectories } from './canvas-project-store'
 import { createBlankCanvasProjectCreator } from './canvas-blank-project'
 import { createCanvasProjectImageIntake } from './canvas-project-image-intake'
+import { createCanvasProjectMediaIntake } from './canvas-project-media-intake'
 import { createStorageUsageService } from './storage-usage-service'
 import { launchArgumentsRelaunchedWithout } from './launch-argument-relaunch'
 import { createLoginQuietPeriod, hasLoginLaunchArgument, loginQuietPeriodMs, resolveLoginLaunch, shouldRevealInitialWindow, windowsAppUserModelId } from './login-launch'
@@ -3025,6 +3026,19 @@ if (!hasSingleInstanceLock) {
           reason: error instanceof Error ? error.message : String(error),
         }),
       }),
+      // 「添加到画布」（Phase 3 死结 ②）：支持图片、视频、音频三种素材入画布项目；仅主窗口单向通道（I15）。
+      addMediaToCanvasProject: createCanvasProjectMediaIntake({
+        projects: canvasProjects,
+        assets: canvasProjectAssets,
+        defaultProjectsDirectory: defaultCanvasProjectsDirectory,
+        onSourceError: (error, context) => runtimeLog.log('warn', 'canvas', 'asset.source.persist.failed', '素材已添加到画布项目，但来源信息保存失败', {
+          assetId: context.assetId,
+          mediaType: context.mediaType,
+          reason: error instanceof Error ? error.message : String(error),
+        }),
+        onChanged: (event) => currentBusiness().notifyAiAssetsChanged(event),
+      }),
+      notifyAiAssetsChanged: (event) => currentBusiness().notifyAiAssetsChanged(event),
       // 「新建画布」：主窗口左栏一键建空白项目，项目表跟画布窗口用的是同一份；画布窗口自己没有这个入口（canvas-blank-project.ts）。
       createCanvasProject: createBlankCanvasProjectCreator({ projects: canvasProjects, defaultProjectsDirectory: defaultCanvasProjectsDirectory }),
       xingmangAiSkill: {

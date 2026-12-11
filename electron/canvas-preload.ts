@@ -93,6 +93,8 @@ const capabilities = deepFreeze({
     agentExecution: false,
     byteUpload: true,
     promptPresetGroups: false,
+    timelineDock: false,
+    localCompose: false,
   },
   imageCandidates: { maximum: 4 },
   videoCandidates: { maximum: 1 },

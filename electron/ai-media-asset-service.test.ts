@@ -499,6 +499,53 @@ describe('createAiMediaAssetService', () => {
     const unknownId = 'h'.repeat(43)
     await expect(service.saveAs(7, unknownId)).rejects.toThrow('AI 素材不存在或无权访问')
   })
+
+  it('emits sanitized onChanged events for rename, metadata update, setSource, softDelete, restore, and purge', async () => {
+    const videoId = 'v'.repeat(43)
+    const events: unknown[] = []
+    const images = {
+      listOwnedIndex: vi.fn(async () => []),
+      readOwned: vi.fn(async () => { throw new Error(missingAiAssetMessages.image) }),
+      copy: vi.fn(), saveAs: vi.fn(), contextMenu: vi.fn(), resolveOwnedFilePath: vi.fn(), forgetOwned: vi.fn(),
+    }
+    const videos = {
+      listOwnedIndex: vi.fn(async () => [indexEntry(videoId, 'clip.mp4', '2026-12-11T00:00:00.000Z', 'video' as const)]),
+      readOwned: vi.fn(async () => ({ asset: { assetId: videoId, localUrl: `xingmang-asset://video/${videoId}`, mimeType: 'video/mp4' as const, fileName: 'clip.mp4' }, bytes: Buffer.from('mp4') })),
+      saveAs: vi.fn(), contextMenu: vi.fn(), resolveOwnedFilePath: vi.fn(async () => 'C:\\vault\\clip.mp4'),
+    }
+    const metadata = metadataStore({
+      rename: vi.fn(async (_u: number, assetId: string, displayName: string) => ({ assetId, displayName })),
+      updatePreferences: vi.fn(async (_u: number, assetId: string) => ({ assetId, favorite: true, tags: ['精选'] })),
+      setSource: vi.fn(async (_u: number, assetId: string, source: string) => ({ assetId, source })),
+      softDelete: vi.fn(async (_u: number, assetId: string) => ({ assetId, deletedAt: '2026-12-11T01:00:00.000Z' })),
+      restore: vi.fn(async (_u: number, assetId: string) => ({ assetId })),
+      forget: vi.fn(async () => undefined),
+    })
+    const service = createAiMediaAssetService({
+      images: images as never,
+      videos: videos as never,
+      metadata,
+      trashItem: vi.fn(async () => undefined),
+      onChanged: (event) => { events.push(event) },
+    })
+
+    await service.rename(7, videoId, '成片 1')
+    await service.updateMetadata(7, videoId, { favorite: true, tags: ['精选'] })
+    await service.setSource(7, videoId, 'imported')
+    await service.setSource(7, videoId, 'generated', 'prompt', { notify: false })
+    await service.softDelete(7, videoId)
+    await service.restore(7, videoId)
+    await service.purge(7, videoId)
+
+    expect(events).toEqual([
+      { mediaType: 'video', reason: 'updated', assetId: videoId },
+      { mediaType: 'video', reason: 'updated', assetId: videoId },
+      { mediaType: 'video', reason: 'imported', assetId: videoId },
+      { mediaType: 'video', reason: 'deleted', assetId: videoId },
+      { mediaType: 'video', reason: 'restored', assetId: videoId },
+      { mediaType: 'video', reason: 'purged', assetId: videoId },
+    ])
+  })
 })
 
 describe('listOwnedLibrary', () => {
