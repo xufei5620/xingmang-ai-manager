@@ -52,7 +52,7 @@ import {
   type UninstallLeftoverOptions,
 } from './uninstall-leftovers'
 import { launchUnelevatedCommandWindow } from './windows-elevation'
-import { resolveWindowsMachinePaths } from './windows-machine-paths'
+import { resolveWindowsMachinePaths, type WindowsMachinePaths } from './windows-machine-paths'
 
 export interface UninstallVerifiedDarwinGrokInstallationOptions {
   homeDirectory: string
@@ -293,6 +293,9 @@ export interface CliUninstallServiceDependencies {
   invalidateCliUpdateCache: (provider: ProviderId) => void
   /** 卸了 Codex 以后，核型号名单时要重新找它在哪。 */
   forgetCodexModelCatalogReaders: () => void
+  launchUnelevatedWindow?: typeof launchUnelevatedCommandWindow
+  resolveMachinePaths?: () => WindowsMachinePaths
+  readProcessEnvironment?: () => NodeJS.ProcessEnv
 }
 
 export function createCliUninstallService(context: ServiceContext, dependencies: CliUninstallServiceDependencies) {
@@ -305,6 +308,9 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
     inspectCliTool,
     invalidateCliUpdateCache,
     forgetCodexModelCatalogReaders,
+    launchUnelevatedWindow = launchUnelevatedCommandWindow,
+    resolveMachinePaths = resolveWindowsMachinePaths,
+    readProcessEnvironment = () => process.env,
   } = dependencies
 
   /** 返回命令入口已经删掉、但没能删掉的程序文件（只有 Linux 会有）。 */
@@ -474,7 +480,8 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
           // 包自带的卸载脚本位于用户可写目录，绝不能拿主进程的管理员令牌去跑。
           if (!uninstall.manualCommand) throw new Error('缺少可执行的卸载命令')
           const name = cliCatalog[provider].name
-          await launchUnelevatedCommandWindow({
+          const machinePaths = resolveMachinePaths()
+          await launchUnelevatedWindow({
             commandLine: uninstall.manualCommand,
             // 窗口里的字说中文（已知33）；中间卸载程序自己吐的几行还是英文。
             text: {
@@ -483,7 +490,8 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
               succeeded: '卸载完成。现在可以关闭此窗口，返回星芒点击「重新检测」。',
               failed: '卸载未完成（错误代码 {code}）。请关闭此窗口，返回星芒点击「重新检测」；如仍未卸载，请联系客服。',
             },
-            machinePaths: resolveWindowsMachinePaths(),
+            env: trustedCommandEnvironment(readProcessEnvironment(), machinePaths, 'win32'),
+            machinePaths,
           })
           return { outcome: 'delegated', previousVersion: initial.status.version }
         }
