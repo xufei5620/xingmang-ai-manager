@@ -892,6 +892,20 @@ export interface CanvasProjectMediaResult {
   mediaType: CanvasProjectMediaType
 }
 
+/** 主窗口「在创作工坊中打开」通道入参：把 video-studio v1 工程无损转存并在画布窗口打开（绝不删改原工程）。 */
+export interface OpenVideoProjectInCanvasInput {
+  projectKey: string
+  name: string
+  project: unknown
+}
+
+export interface OpenVideoProjectInCanvasResult {
+  projectId: string
+  projectName: string
+  opened: boolean
+  shotCount: number
+}
+
 export type AiAssetChangeMediaType = 'image' | 'video' | 'audio' | 'all'
 export type AiAssetChangeReason = 'created' | 'imported' | 'deleted' | 'restored' | 'purged' | 'updated'
 
@@ -1803,6 +1817,8 @@ export interface XingmangInvokeContract {
    * （或先新建项目），不收不回任何路径，仅主窗口单向调用（I15）。
    */
   addMediaToCanvasProject: IpcInvokeDefinition<'canvas:add-project-media', [input: CanvasProjectMediaInput], CanvasProjectMediaResult>
+  /** 将指定 video-studio 工程无损转存为画布项目并在创作工坊中打开（绝不删改原工程）。 */
+  openVideoProjectInCanvas: IpcInvokeDefinition<'canvas:open-video-project', [input: OpenVideoProjectInCanvasInput], OpenVideoProjectInCanvasResult>
   /**
    * 「创作」左栏的「新建画布」：在「文档 › 星芒画布」里给当前账号建一个空白画布项目。不收参数，名字和位置都由主进程定；
    * 回编号和名字，不回路径。打开它走 canvas:open-project。
@@ -2259,6 +2275,7 @@ export const ipcInvokeChannels = {
   openCanvasProject: 'canvas:open-project',
   addImageToCanvasProject: 'canvas:add-project-image',
   addMediaToCanvasProject: 'canvas:add-project-media',
+  openVideoProjectInCanvas: 'canvas:open-video-project',
   createCanvasProject: 'canvas:create-project',
   getRememberedAccountLogin: 'account:get-remembered-login',
   setRememberedAccountLogin: 'account:set-remembered-login',

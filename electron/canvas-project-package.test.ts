@@ -336,4 +336,135 @@ describe('canvas project package', () => {
       }))
     })
   })
+
+  describe('workflow timeline sequences (契约 1)', () => {
+    const videoId = 'V'.repeat(43)
+    const audioId = 'M'.repeat(43)
+    const exportId = 'E'.repeat(43)
+    const imageId = 'I'.repeat(43)
+
+    function validSequence(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+      return {
+        id: 'seq-main',
+        name: '主序列',
+        aspectRatio: '16:9',
+        fps: 30,
+        clips: [
+          {
+            id: 'clip-1',
+            sourceNodeId: 'image-1',
+            takeId: 'take-1',
+            assetId: videoId,
+            mediaKind: 'video',
+            label: '镜头 1',
+            startSeconds: 0,
+            durationSeconds: 5,
+            sourceDurationSeconds: 6,
+            trimInSeconds: 0.5,
+            trimOutSeconds: 0.5,
+            linkMode: 'slot-preserving',
+            gain: 1,
+            muted: false,
+            borrowed: true,
+            requestId: 'req-1',
+            unconfirmed: false,
+            unrecorded: false,
+            transitionOut: { kind: 'dissolve', durationSeconds: 0.5 },
+          },
+          {
+            id: 'clip-2',
+            assetId: imageId,
+            mediaKind: 'image',
+            label: '静态插图',
+            startSeconds: 5,
+            durationSeconds: 3,
+            trimInSeconds: 0,
+            trimOutSeconds: 0,
+          },
+        ],
+        subtitles: [
+          { id: 'sub-1', clipId: 'clip-1', text: '第一句台词', startSeconds: 0, durationSeconds: 5, position: 'bottom', size: 'md' },
+        ],
+        audioClips: [
+          { id: 'aud-1', track: 'a2-music', assetId: audioId, label: '配乐 1', startSeconds: 0, durationSeconds: 8, trimInSeconds: 0, gain: 0.3, muted: false, fadeOutSeconds: 1.5 },
+        ],
+        exportedAssetId: exportId,
+        ...overrides,
+      }
+    }
+
+    it('accepts valid sequences and activeSequenceId, collects image clip assets, and remaps exportedAssetId', () => {
+      const document = JSON.parse(workflow())
+      document.sequences = [validSequence()]
+      document.activeSequenceId = 'seq-main'
+      const parsed = parseCanvasProjectWorkflow(JSON.stringify(document))
+      expect(parsed.assetIds).toContain(assetId)
+      expect(parsed.assetIds).toContain(imageId)
+      expect(parsed.assetIds).not.toContain(videoId)
+      expect(parsed.assetIds).not.toContain(audioId)
+
+      const newExport = 'X'.repeat(43)
+      const remapped = JSON.parse(remapCanvasProjectWorkflow(parsed.workflow, new Map([[exportId, newExport], [videoId, 'Y'.repeat(43)]])))
+      expect(remapped.sequences[0].exportedAssetId).toBe(newExport)
+      expect(remapped.sequences[0].clips[0].assetId).toBe('Y'.repeat(43))
+
+      // Round-trips cleanly inside a portable .xingcanvas package too.
+      const pkg = buildCanvasProjectPackage(JSON.stringify(document), [
+        { asset: { assetId, localUrl: `xingmang-asset://image/${assetId}`, mimeType: 'image/png', fileName: 'a.png' }, bytes: png },
+        { asset: { assetId: imageId, localUrl: `xingmang-asset://image/${imageId}`, mimeType: 'image/png', fileName: 'b.png' }, bytes: png },
+      ], '2026-12-11T00:00:00.000Z')
+      const unpacked = parseCanvasProjectPackage(pkg)
+      expect(unpacked.workflow.sequences).toEqual(document.sequences)
+      expect(unpacked.workflow.activeSequenceId).toBe('seq-main')
+    })
+
+    it('keeps legacy workflows without sequences 100% accepted', () => {
+      const parsed = parseCanvasProjectWorkflow(workflow())
+      expect(parsed.workflow).not.toHaveProperty('sequences')
+      expect(parsed.workflow).not.toHaveProperty('activeSequenceId')
+    })
+
+    it('rejects unknown/sensitive keys, filesystem paths, invalid assetIds, out-of-range numbers, and dangling activeSequenceId', () => {
+      const makeDoc = (patch: (doc: Record<string, unknown>) => void) => {
+        const doc = JSON.parse(workflow())
+        doc.sequences = [validSequence()]
+        doc.activeSequenceId = 'seq-main'
+        patch(doc)
+        return JSON.stringify(doc)
+      }
+
+      const invalidDocs = [
+        // Dangling activeSequenceId or activeSequenceId without sequences
+        makeDoc((doc) => { doc.activeSequenceId = 'seq-missing' }),
+        makeDoc((doc) => { delete doc.sequences; doc.activeSequenceId = 'seq-main' }),
+        // Duplicate sequence id / too many sequences
+        makeDoc((doc) => { doc.sequences = [validSequence(), validSequence()] }),
+        makeDoc((doc) => { doc.sequences = Array.from({ length: 17 }, (_, i) => validSequence({ id: `s-${i}` })) }),
+        // Unknown/sensitive field
+        makeDoc((doc) => { (doc.sequences as Array<Record<string, unknown>>)[0].apiKey = 'sk-leak' }),
+        makeDoc((doc) => { ((doc.sequences as Array<{ clips: Array<Record<string, unknown>> }>)[0].clips[0]).filePath = 'C:\\a.mp4' }),
+        // Path injection in name / label / id
+        makeDoc((doc) => { (doc.sequences as Array<Record<string, unknown>>)[0].name = 'C:\\Users\\secret' }),
+        makeDoc((doc) => { ((doc.sequences as Array<{ clips: Array<Record<string, unknown>> }>)[0].clips[0]).label = 'https://evil.example/a' }),
+        makeDoc((doc) => { ((doc.sequences as Array<{ audioClips: Array<Record<string, unknown>> }>)[0].audioClips[0]).label = '/etc/passwd' }),
+        // Bad assetId / exportedAssetId
+        makeDoc((doc) => { (doc.sequences as Array<Record<string, unknown>>)[0].exportedAssetId = 'bad-id' }),
+        makeDoc((doc) => { ((doc.sequences as Array<{ clips: Array<Record<string, unknown>> }>)[0].clips[0]).assetId = '../secret' }),
+        makeDoc((doc) => { ((doc.sequences as Array<{ audioClips: Array<Record<string, unknown>> }>)[0].audioClips[0]).assetId = 'short' }),
+        // Numeric bounds & enum violations
+        makeDoc((doc) => { (doc.sequences as Array<Record<string, unknown>>)[0].fps = 14 }),
+        makeDoc((doc) => { (doc.sequences as Array<Record<string, unknown>>)[0].fps = 61 }),
+        makeDoc((doc) => { (doc.sequences as Array<Record<string, unknown>>)[0].aspectRatio = '21:9' }),
+        makeDoc((doc) => { ((doc.sequences as Array<{ clips: Array<Record<string, unknown>> }>)[0].clips[0]).durationSeconds = 0 }),
+        makeDoc((doc) => { ((doc.sequences as Array<{ clips: Array<Record<string, unknown>> }>)[0].clips[0]).gain = 2.5 }),
+        makeDoc((doc) => { ((doc.sequences as Array<{ clips: Array<Record<string, unknown>> }>)[0].clips[0]).transitionOut = { kind: 'dissolve', durationSeconds: 6 } }),
+        makeDoc((doc) => { ((doc.sequences as Array<{ subtitles: Array<Record<string, unknown>> }>)[0].subtitles[0]).position = 'left' }),
+        makeDoc((doc) => { ((doc.sequences as Array<{ audioClips: Array<Record<string, unknown>> }>)[0].audioClips[0]).track = 'a3-extra' }),
+        makeDoc((doc) => { ((doc.sequences as Array<{ audioClips: Array<Record<string, unknown>> }>)[0].audioClips[0]).fadeOutSeconds = 11 }),
+      ]
+      for (const bad of invalidDocs) {
+        expect(() => parseCanvasProjectWorkflow(bad)).toThrow()
+      }
+    })
+  })
 })

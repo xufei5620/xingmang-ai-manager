@@ -54,6 +54,11 @@ export const canvasHostChannels = {
   deleteProject: 'canvas-host:delete-project',
   getAccountSummary: 'canvas-host:get-account-summary',
   getPriceSnapshot: 'canvas-host:get-price-snapshot',
+  readMediaRange: 'canvas-host:read-media-range',
+  beginLocalExport: 'canvas-host:begin-local-export',
+  writeLocalExportChunk: 'canvas-host:write-local-export-chunk',
+  finishLocalExport: 'canvas-host:finish-local-export',
+  abortLocalExport: 'canvas-host:abort-local-export',
   runEvent: 'canvas-host:run-event',
   accountChanged: 'canvas-host:account-changed',
   themeChanged: 'canvas-host:theme-changed',
@@ -149,8 +154,8 @@ export const desktopCanvasCapabilities: CanvasHostCapabilities = {
     agentExecution: false,
     byteUpload: true,
     promptPresetGroups: false,
-    timelineDock: false,
-    localCompose: false,
+    timelineDock: true,
+    localCompose: true,
   },
   imageCandidates: { maximum: 4 },
   videoCandidates: { maximum: 1 },
@@ -227,6 +232,43 @@ export interface CanvasImageEditInput extends CanvasImageGenerateInput {
 
 export type CanvasGeneratedAsset = GeneratedAiAsset
 export type CanvasGeneratedVideoAsset = GeneratedAiVideoAsset
+
+/** 画布窗口受控流式分片读取入参（契约 2，I15 零路径、仅认媒体类型与 43 位受控资产编号）。 */
+export interface CanvasReadMediaRangeInput {
+  mediaType: 'video' | 'audio'
+  assetId: string
+  /** 左闭右开起点；start/end 同时省略时仅探测总字节与 MIME。 */
+  start?: number
+  /** 左闭右开终点；1 <= end - start <= 4 MB。 */
+  end?: number
+}
+
+export interface CanvasReadMediaRangeResult {
+  totalBytes: number
+  mimeType: string
+  bytes: Uint8Array
+}
+
+export interface CanvasBeginLocalExportResult {
+  sessionId: string
+  maximumBytes: number
+  maximumChunkBytes: number
+}
+
+export interface CanvasWriteLocalExportChunkInput {
+  sessionId: string
+  position: number
+  bytes: Uint8Array
+}
+
+export interface CanvasWriteLocalExportChunkResult {
+  writtenBytes: number
+  totalBytes: number
+}
+
+export interface CanvasAbortLocalExportResult {
+  aborted: boolean
+}
 
 export interface CanvasCancelResult {
   canceled: boolean

@@ -103,6 +103,7 @@ import type { AccountWorksTransfer } from './data-transfer-works'
 import type { BlankCanvasProjectCreator } from './canvas-blank-project'
 import type { CanvasProjectImageIntake } from './canvas-project-image-intake'
 import type { CanvasProjectMediaIntake } from './canvas-project-media-intake'
+import type { VideoStudioToCanvasOpener } from './video-studio-to-canvas-migration'
 import type { ImageUpscaleService } from './image-upscale-service'
 import { registerCodexRemoteHandlers } from './ipc/handlers/codex-remote'
 import { registerCodexRemoteWeixinHandlers } from './ipc/handlers/codex-remote-weixin'
@@ -294,6 +295,8 @@ export interface IpcRegistrationOptions {
   addImageToCanvasProject?: CanvasProjectImageIntake
   // 「添加到画布」（Phase 3 死结 ②）：支持图片、视频、音频三种素材入画布项目（canvas-project-media-intake.ts）。
   addMediaToCanvasProject?: CanvasProjectMediaIntake
+  // 「在创作工坊中打开」（Phase 4 决策 5A）：无损转存 video-studio 工程并在画布打开（video-studio-to-canvas-migration.ts）。
+  openVideoProjectInCanvas?: VideoStudioToCanvasOpener
   // 资产写入/导入/删除/还原后的脱敏实时广播钩子（ai-asset-change-notifier.ts）。缺省 = 静默跳过（旧测试兼容）。
   notifyAiAssetsChanged?: (event: AiAssetsChangedEvent) => void
   // 「新建画布」：给当前账号在「文档 › 星芒画布」里建一个空白项目（canvas-blank-project.ts）。缺省 = 报「暂时无法新建」。

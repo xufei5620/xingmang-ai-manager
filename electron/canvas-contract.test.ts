@@ -37,7 +37,7 @@ describe('desktop canvas capabilities', () => {
     // process (canvas-scene-tasks.ts). D06: a router hands on what its
     // strategy picks (canvas-node-executors.ts selectCanvasRouterInputs), so
     // an old project's 「保留全部输入」 hands every picture on. The rest stays off.
-    const { accountSummary, quote, imageEditMask, textGenerate, byteUpload, frameExtract, imageTools, referenceOrder, scenarioTemplates, routerStrategy, ...rest } = desktopCanvasCapabilities.features
+    const { accountSummary, quote, imageEditMask, textGenerate, byteUpload, frameExtract, imageTools, referenceOrder, scenarioTemplates, routerStrategy, timelineDock, localCompose, ...rest } = desktopCanvasCapabilities.features
     expect(accountSummary).toBe(true)
     expect(quote).toBe(true)
     expect(imageEditMask).toBe(true)
@@ -48,8 +48,8 @@ describe('desktop canvas capabilities', () => {
     expect(referenceOrder).toBe(true)
     expect(scenarioTemplates).toBe(true)
     expect(routerStrategy).toBe(true)
-    expect(rest.timelineDock).toBe(false)
-    expect(rest.localCompose).toBe(false)
+    expect(timelineDock).toBe(true)
+    expect(localCompose).toBe(true)
     expect(Object.values(rest).every((enabled) => enabled === false)).toBe(true)
     // Image nodes send 2-4 independent one-image requests (canvas-run-engine.ts).
     expect(desktopCanvasCapabilities.imageCandidates.maximum).toBe(4)
