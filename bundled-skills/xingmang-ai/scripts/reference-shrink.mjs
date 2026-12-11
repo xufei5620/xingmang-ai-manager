@@ -273,6 +273,29 @@ function jpegMemoryNeeded(frame) {
   return blocks * 320 + frame.width * frame.height * (frame.sampling.length + 3)
 }
 
+// 扫描 SOS 之前的 Adobe APP14 段，取出色彩变换码：3 分量里 0 表示原始 RGB、1 表示 YCbCr。
+// jpeg-js 0.4.4 把 transformCode === 0 当成了假值，未传 colorTransform 时仍按 YCbCr 解码导致 RGB JPEG 偏色；
+// 这里读出后显式传 colorTransform: false 即可绕开该上游缺陷，不改动原版解码库。
+function jpegAdobeTransformCode(bytes) {
+  let code = null
+  let offset = 2
+  while (offset + 4 <= bytes.length && bytes[offset] === 0xff) {
+    const marker = bytes[offset + 1]
+    if (marker === 0xff) {
+      offset += 1
+      continue
+    }
+    if (marker === 0xda || marker === 0xd9) break
+    const length = bytes.readUInt16BE(offset + 2)
+    if (length < 2 || offset + 2 + length > bytes.length) break
+    if (marker === 0xee && length >= 14 && bytes.toString('latin1', offset + 4, offset + 10) === 'Adobe\0') {
+      code = bytes[offset + 15]
+    }
+    offset += 2 + length
+  }
+  return code
+}
+
 let jpegDecoder = null
 
 /**
@@ -290,6 +313,7 @@ export function decodeJpegRgb(bytes) {
     throw new Error('unsupported JPEG')
   }
   if (jpegMemoryNeeded(frame) > JPEG_MEMORY_BUDGET_MB * 1024 * 1024) throw new Error('JPEG too large to decode')
+  const adobeTransform = frame.sampling.length === 3 ? jpegAdobeTransformCode(bytes) : null
   jpegDecoder ??= createRequire(import.meta.url)('./jpeg-js-decoder.cjs')
   const decoded = jpegDecoder(bytes, {
     useTArray: true,
@@ -297,6 +321,7 @@ export function decodeJpegRgb(bytes) {
     tolerantDecoding: false,
     maxResolutionInMP: JPEG_MAX_MEGAPIXELS,
     maxMemoryUsageInMB: JPEG_MEMORY_BUDGET_MB,
+    ...(adobeTransform === 0 ? { colorTransform: false } : {}),
   })
   if (decoded.width !== frame.width || decoded.height !== frame.height || decoded.data.length !== frame.width * frame.height * 3) {
     throw new Error('unexpected JPEG size')

@@ -329,6 +329,7 @@ function buildBundledExtras(projectRoot) {
     return { name, version: packageJson.version }
   })
   const antigravityChineseDirectory = path.join(projectRoot, 'bundled-catalog', 'antigravity-zh-CN')
+  const imageSkillDirectory = path.join(projectRoot, 'bundled-skills', 'xingmang-ai', 'scripts')
   return [
     {
       name: 'Electron',
@@ -433,6 +434,18 @@ function buildBundledExtras(projectRoot) {
         'zh-CN.json is copied unmodified from the upstream release tag and read as data only;',
         'the code that applies it to the Antigravity window is not derived from the plugin.',
         'The JSON file is its own source form; the tag, commit and sha256 are in the README next to it.',
+      ],
+    },
+    {
+      name: 'jpeg-js',
+      version: '0.4.4',
+      license: 'BSD-3-Clause',
+      source: 'https://github.com/jpeg-js/jpeg-js/tree/v0.4.4',
+      usedIn: ['bundled image skill'],
+      texts: [{ name: 'LICENSE', text: readRequiredText(path.join(imageSkillDirectory, 'jpeg-js-LICENSE.txt'), 'jpeg-js 许可') }],
+      notes: [
+        'lib/decoder.js is distributed unmodified as bundled-skills/xingmang-ai/scripts/jpeg-js-decoder.cjs.',
+        'Used to decode JPEG reference images before shrinking.',
       ],
     },
     {
