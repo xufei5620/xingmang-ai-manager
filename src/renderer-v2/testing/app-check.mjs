@@ -13426,8 +13426,7 @@ test('the status bar says whether the environment is fine and follows the latest
   const unchecked = await open()
   try {
     const environment = unchecked.getByTestId('statusbar-environment')
-    // 开机没跑检查：运行环境已就绪时弱化焦虑感，显示灰点「快速体检」。
-    await expect.poll(() => environment.textContent()).toBe('快速体检')
+    assert.equal(await environment.textContent(), '环境待检测')
     assert.equal(await environment.locator('.v2-dot').getAttribute('class'), 'v2-dot')
     await environment.click()
     await unchecked.getByTestId('page-health').waitFor()
@@ -13438,7 +13437,7 @@ test('the status bar says whether the environment is fine and follows the latest
   } finally { await unchecked.close() }
 })
 
-// 已知6：状态栏那句是上一次检查的结论。在首页装好工具、改好设置以后它就说不准了，退回灰点未复检态（「快速体检」），不再挂着
+// 已知6：状态栏那句是上一次检查的结论。在首页装好工具、改好设置以后它就说不准了，退回灰点「环境待检测」，不再挂着
 // 原来的数；只是打开工具不改环境，不算。点进检查页重查一遍，跟着变。
 test('the status bar drops back to not-checked once a tool was installed, and follows the next check (已知6)', async () => {
   const page = await open('diagnostics=1&diagnosticIssues=2&recentWorkspaces=1')
@@ -13453,7 +13452,7 @@ test('the status bar drops back to not-checked once a tool was installed, and fo
     await page.getByTestId('tool-row-grok').getByText('未安装').waitFor()
     await page.getByTestId('tool-grok-primary').click()
     await connectedBadge(page, 'grok').waitFor()
-    await expect.poll(() => environment.textContent()).toBe('快速体检')
+    await expect.poll(() => environment.textContent()).toBe('环境待检测')
     assert.equal(await environment.locator('.v2-dot').getAttribute('class'), 'v2-dot')
     await environment.click()
     await page.getByTestId('page-health').waitFor()

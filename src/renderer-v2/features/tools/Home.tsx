@@ -1276,7 +1276,7 @@ export function Home(props: HomeProps) {
       title: unsupported
         ? tool.status.installHint ?? '本机不支持'
         : !tool.status.installed && tool.id === 'workbuddy'
-          ? '请先自行安装 WorkBuddy，装好后点击「重新检测」即可自动关联当前账号'
+          ? '请自行安装 WorkBuddy，安装完成后点击「重新检测」即可自动连接当前账号'
           : undefined,
       installs: tool.action === 'install' && !unsupported && !manualInstall }
   }
@@ -1312,7 +1312,7 @@ export function Home(props: HomeProps) {
     const link = updateTarget ? <button type="button" className="xm-tool-card-link" onClick={() => props.onUpdateDesktopApp?.(tool.id, updateTarget)} data-testid={`tool-${tool.id}-update`}>
       <RefreshCw size={12} aria-hidden="true" /><span>{`可更新到 ${versionText(updateTarget)}`}</span></button>
       : status === 'missing' && tool.id === 'workbuddy'
-        ? <span className="v2-tool-external-note" data-testid="tool-workbuddy-install-note">自行安装后点「重新检测」即可自动关联</span>
+        ? <span className="v2-tool-external-note" data-testid="tool-workbuddy-install-note">安装后点击「重新检测」即可自动连接</span>
         : undefined
     return <ToolCard key={tool.id} tool={tool.id} off={!tool.status.installed && !installJob && !tool.status.detectionError} meta={meta} metaTone={metaTone} metaTitle={meta}
       link={link} badge={badge} actions={actions} progress={typeof installJob?.percent === 'number' ? installJob.percent : undefined}

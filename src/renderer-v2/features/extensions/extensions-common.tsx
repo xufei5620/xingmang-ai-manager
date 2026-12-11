@@ -762,7 +762,7 @@ export function CuratedDetails({ item, hideScope }: { item: CuratedExtension; hi
         )}
       </dl>
       <details className="v2-curated-tech" open>
-        <summary>{item.install.type === 'http' ? '技术细节（服务地址）' : '技术细节（将执行的命令）'}</summary>
+        <summary>{item.install.type === 'http' ? '查看服务地址' : '查看将执行的命令'}</summary>
         <dl className="v2-business-kv v2-curated-tech-kv">
           <dt>{commandTitle}</dt>
           <dd className="v2-business-path">

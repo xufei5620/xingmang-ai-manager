@@ -56,8 +56,8 @@ describe('SessionsPage refinements', () => {
       ['week', '近 7 天', ['4']],
       ['older', '更早', ['5']],
     ])
-    expect(sessionRoleLabel('user')).toBe('用户')
-    expect(sessionRoleLabel('assistant')).toBe('助手')
+    expect(sessionRoleLabel('user')).toBe('您')
+    expect(sessionRoleLabel('assistant')).toBe('AI')
     expect(sessionRoleLabel('system')).toBe('system')
   })
 

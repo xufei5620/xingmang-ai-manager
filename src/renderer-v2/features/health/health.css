@@ -26,7 +26,7 @@
   100% { background-position: -140% 0; }
 }
 
-/* 体检总评摘要条：健康态沉稳绿徽章、异常态醒目红汇总 + 直达处理锚点。 */
+/* 检查总评摘要条：健康态沉稳绿徽章、异常态醒目红汇总 + 「查看异常项」锚点。 */
 .v2-health .v2-health-summary {
   display: flex;
   flex-wrap: wrap;

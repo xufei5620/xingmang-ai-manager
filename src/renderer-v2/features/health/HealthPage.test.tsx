@@ -9,7 +9,7 @@ describe('HealthPage verdict card and scanning state', () => {
     const html = renderToStaticMarkup(createElement(HealthPage, { api: {} as V2Bridge }))
     expect(html).toContain('data-testid="health-scanning"')
     expect(html).toContain('v2-health-shiny-text')
-    expect(html).toContain('正在全面体检系统环境与网络连接…')
+    expect(html).toContain('正在检查运行环境与网络连接…')
     for (const item of healthCheckSteps) expect(html).toContain(item.label)
   })
 
@@ -32,7 +32,7 @@ describe('HealthPage verdict card and scanning state', () => {
     expect(html).toContain('data-testid="health-summary"')
     expect(html).toContain('<strong>检查完成：全部正常</strong>')
     expect(html).toContain('data-testid="health-verdict-ok"')
-    expect(html).toContain('系统环境健康 · 可顺畅使用')
+    expect(html).toContain('检查通过，可正常使用')
     expect(html).not.toContain('data-testid="health-jump-problem"')
   })
 
@@ -56,6 +56,6 @@ describe('HealthPage verdict card and scanning state', () => {
     expect(html).toContain('data-testid="health-verdict-problem"')
     expect(html).toContain('发现 1 项异常')
     expect(html).toContain('data-testid="health-jump-problem"')
-    expect(html).toContain('直达处理')
+    expect(html).toContain('查看异常项')
   })
 })

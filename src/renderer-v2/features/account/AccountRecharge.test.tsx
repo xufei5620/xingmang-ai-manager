@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { AccountBalance, AccountSessionState, AccountTopupInfo } from '../../../../electron/ipc-contract'
 import type { V2Bridge } from '../../types'
 import { AccountRecharge, PaymentMethodIcon, SuccessCheckBadge, topupCreditedDecimals } from './AccountRecharge'
-import { evaluateTopupCheckout, recommendedTopupTier } from './recharge'
+import { evaluateTopupCheckout } from './recharge'
 
 type Method = Pick<AccountTopupInfo['paymentMethods'][number], 'provider' | 'type'>
 
@@ -98,16 +98,6 @@ describe('renderer-v2 recharge conversion upgrades', () => {
       freshInfoAvailable: false,
       hasMultiplier: false,
     })).toEqual({ action: 'confirm', reason: '未能确认最新活动优惠，请核对最新报价后再支付。' })
-  })
-
-  it('picks one anchor tier among promotional tiers and omits the badge when no bonus exists', () => {
-    expect(recommendedTopupTier([10, 20, 50], { discounts: {} })).toBeNull()
-    expect(recommendedTopupTier([10, 20], { discounts: { 20: 0.8 } })).toEqual({ amount: 20, badge: '最划算' })
-    expect(recommendedTopupTier(
-      [50, 100, 200, 500, 1000, 2000],
-      { discounts: { 200: 0.9, 500: 0.88, 1000: 0.85, 2000: 0.8 } },
-    )).toEqual({ amount: 500, badge: '推荐' })
-    expect(recommendedTopupTier([50, 100, 200, 500], { creditMultiplier: 1.1 })).toEqual({ amount: 100, badge: '推荐' })
   })
 
   it('renders an animated SVG success checkmark and formats AnimatedMoney live summary safely during SSR', () => {

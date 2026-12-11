@@ -64,14 +64,14 @@ export interface VideoStudioPageProps {
 }
 
 export const videoStudioGuideSteps: ReadonlyArray<{ step: string, title: string, detail: string }> = [
-  { step: '01', title: '写想法编分镜', detail: '填好主题与参数，由文字模型拆成逐镜画面与字幕' },
-  { step: '02', title: '逐镜生成片段', detail: '可配首帧图定风格，各镜头独立生成或按需重抽' },
-  { step: '03', title: '本机免费合成', detail: '自动拼接转场、烧录字幕与配乐，导出不产生费用' },
+  { step: '01', title: '编写分镜', detail: '填写想法与参数后，由 AI 拆分为逐镜画面与字幕' },
+  { step: '02', title: '逐段生成视频', detail: '可为镜头配首帧图统一风格，各镜头单独生成，可按需重新生成' },
+  { step: '03', title: '本机合成成片', detail: '自动拼接转场、添加字幕与配乐，合成不产生费用' },
 ]
 
 export const videoIdeaSamples: ReadonlyArray<{ title: string, tag: string, prompt: string }> = [
   { title: '治愈系萌宠短片', tag: '故事 · 暖色调', prompt: '一只橘猫在下雨的夜晚寻找回家的路，路灯映出金色水洼，最后推开家门被主人轻轻抱起，画面温暖治愈' },
-  { title: '商品卖点特写', tag: '种草 · 质感', prompt: '清晨阳光洒在木质餐桌上，近景特写玻璃杯缓缓倒入冰美式咖啡，奶泡融化散开，最后定格杯身与轻快字幕' },
+  { title: '商品卖点特写', tag: '电商 · 质感', prompt: '清晨阳光洒在木质餐桌上，近景特写玻璃杯缓缓倒入冰美式咖啡，奶泡融化散开，最后定格杯身与轻快字幕' },
   { title: '海边日落风光', tag: '风景 · 电影感', prompt: '海边日落时分，镜头从金色海浪缓缓拉远，海鸥掠过晚霞天空，海岸公路亮起暖黄路灯，氛围宁静开阔' },
 ]
 
@@ -222,10 +222,10 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, onOpenAccoun
       </div>
     </Card>
 
-    {shots.length === 0 && <section className="video-studio-guide" aria-label="出片路径与创意灵感" data-testid="video-empty-guide">
+    {shots.length === 0 && <section className="video-studio-guide" aria-label="制作流程与示例想法" data-testid="video-empty-guide">
       <div className="video-studio-guide-block">
         <div className="video-studio-guide-head">
-          <strong>3 步轻松出片</strong>
+          <strong>制作流程</strong>
           <span>写完想法后，按以下顺序逐段生成并合成成片</span>
         </div>
         <ol className="video-studio-step-list">
@@ -237,8 +237,8 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, onOpenAccoun
       </div>
       <div className="video-studio-guide-block">
         <div className="video-studio-guide-head">
-          <strong><Lightbulb size={14} aria-hidden="true" />试试一键填入创意灵感</strong>
-          <span>点击即可填充到上方输入框，可按需修改</span>
+          <strong><Lightbulb size={14} aria-hidden="true" />示例想法</strong>
+          <span>点击即可填入上方输入框，可按需修改</span>
         </div>
         <div className="video-studio-sample-grid">
           {videoIdeaSamples.map((sample, index) => <button key={sample.title} type="button" className="video-studio-sample" disabled={studio.planning}

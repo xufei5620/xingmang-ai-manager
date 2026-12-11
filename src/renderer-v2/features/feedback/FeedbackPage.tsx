@@ -78,7 +78,7 @@ const runtimeLogLimit = 500
 const runtimeLogPage = 100
 /** 复制给客服按钮原地切换为「已复制 ✓」的持续时长（毫秒）。 */
 export const feedbackCopyFlashMs = 1500
-const selfFeedbackErrorFallback = '操作失败，请重试；如仍失败，请直接截图当前界面并通过右侧微信二维码联系客服。'
+const selfFeedbackErrorFallback = '操作失败，请重试；如仍失败，请截图当前界面，并扫描右侧二维码联系客服。'
 
 /** 反馈与客服页自身操作失败时不再套娃引导「去反馈与客服页」，改为引导右侧扫码或截图联系客服。 */
 export function feedbackOperationError(error: string): string {
@@ -310,14 +310,14 @@ export function FeedbackPage({
         data-testid="feedback-form"
       >
         <div className="v2-fb-flow-head">
-          <h2>一键打包脱敏诊断给微信客服</h2>
-          <p>本地日志不会自动上传，两步打包复制后直接粘贴发给微信客服，方便快速定位问题。</p>
+          <h2>将问题和反馈报告发送给客服</h2>
+          <p>运行日志不会自动上传。按以下两步复制后，粘贴发送给微信客服，便于快速定位问题。</p>
         </div>
         <div className="v2-fb-step v2-fb-step-input" data-testid="feedback-step-1">
           <div className="v2-fb-step-head">
             <span className="v2-fb-step-num" aria-hidden="true">1</span>
-            <strong>补充问题简述</strong>
-            <span>说清操作步骤和现象即可</span>
+            <strong>填写问题描述</strong>
+            <span>请写明操作步骤和出现的现象</span>
           </div>
           <div className="v2-fb-field">
             <span id="feedback-type-label">类型</span>
@@ -346,7 +346,7 @@ export function FeedbackPage({
         <div className="v2-fb-step v2-fb-step-pack" data-testid="feedback-step-2">
           <div className="v2-fb-step-head">
             <span className="v2-fb-step-num" aria-hidden="true">2</span>
-            <strong>一键复制脱敏诊断包并联系微信客服</strong>
+            <strong>复制反馈内容并联系微信客服</strong>
           </div>
           <div className="v2-fb-attach">
             <div className="v2-fb-attach-text">
@@ -360,7 +360,7 @@ export function FeedbackPage({
           </div>
           <div className="v2-fb-submit">
             <span className="v2-fb-submit-hint">
-              {copiedFlash ? '脱敏诊断包已复制到剪贴板，直接粘贴发给微信客服即可。' : '点击后将一键复制内容并打开微信客服，直接粘贴发送即可。'}
+              {copiedFlash ? '反馈内容已复制，请粘贴发送给微信客服。' : '点击后将复制内容并打开微信客服，粘贴发送即可。'}
             </span>
             <span className="v2-fb-copy-wrap" data-copied={copiedFlash ? 'true' : undefined}>
               <Button

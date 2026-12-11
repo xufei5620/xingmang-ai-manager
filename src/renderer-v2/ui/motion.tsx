@@ -47,22 +47,10 @@ function loadMotionFeatures() {
 
 export type MotionSpringKind = 'glide' | 'sidebar' | 'toast';
 
-const BASE_SPRINGS: Record<string, Record<MotionSpringKind, { stiffness: number; damping: number; mass: number }>> = {
-  apple: {
-    glide: { stiffness: 520, damping: 39, mass: 0.78 },
-    sidebar: { stiffness: 500, damping: 38, mass: 0.78 },
-    toast: { stiffness: 460, damping: 34, mass: 0.8 },
-  },
-  spring: {
-    glide: { stiffness: 420, damping: 23, mass: 0.82 },
-    sidebar: { stiffness: 400, damping: 22, mass: 0.84 },
-    toast: { stiffness: 420, damping: 24, mass: 0.82 },
-  },
-  crisp: {
-    glide: { stiffness: 740, damping: 50, mass: 0.68 },
-    sidebar: { stiffness: 700, damping: 48, mass: 0.7 },
-    toast: { stiffness: 660, damping: 46, mass: 0.72 },
-  },
+const BASE_SPRINGS: Record<MotionSpringKind, { stiffness: number; damping: number; mass: number }> = {
+  glide: { stiffness: 520, damping: 39, mass: 0.78 },
+  sidebar: { stiffness: 500, damping: 38, mass: 0.78 },
+  toast: { stiffness: 460, damping: 34, mass: 0.8 },
 };
 
 export function readMotionTimeScale(): number {
@@ -73,10 +61,7 @@ export function readMotionTimeScale(): number {
 
 export function resolveMotionSpring(kind: MotionSpringKind = 'glide'): Transition {
   if (isDocumentReducedMotion()) return { duration: 0 };
-  const feel = typeof document !== 'undefined'
-    ? document.documentElement.getAttribute('data-motion-feel') ?? 'apple'
-    : 'apple';
-  const preset = (BASE_SPRINGS[feel] ?? BASE_SPRINGS.apple)[kind];
+  const preset = BASE_SPRINGS[kind];
   const scale = readMotionTimeScale();
   // Time-scaling a damped harmonic oscillator by factor s preserves overshoot
   // geometry exactly when stiffness divides by s^2 and damping divides by s.

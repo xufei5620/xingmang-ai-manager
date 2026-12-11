@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { Check, ChevronRight, LogOut, Monitor, RefreshCw, Users, Zap } from 'lucide-react'
+import { ChevronRight, LogOut, Monitor, RefreshCw, Users, Zap } from 'lucide-react'
 import { Button, Dialog, Pill } from '../../ui'
 import { AnimatedMoney } from '../../ui/motion'
 import { dollars, PlaceholderBar, ResultNotice, useOperation, useRefreshRequest, useResource } from '../../business-common'
@@ -220,13 +220,7 @@ export function AccountOverview({
                 {preference && <Row label="扣费顺序" value={preference} />}
               </>
             ) : subscriptionSettled ? (
-              <div className="v2-acct-sub-empty" data-testid="account-overview-subscription-empty">
-                <p className="v2-acct-note">当前按实际用量从账户余额扣费，开通订阅套餐可享固定周期额度。</p>
-                <ul className="v2-acct-sub-perks">
-                  <li><Check size={13} aria-hidden="true" /><span>固定周期额度，适合日常高频稳定开发</span></li>
-                  <li><Check size={13} aria-hidden="true" /><span>支持与账户余额按扣费顺序自动衔接</span></li>
-                </ul>
-              </div>
+              <p className="v2-acct-note">当前按实际用量从账户余额扣费；开通订阅套餐可获得固定周期额度。</p>
             ) : <PlaceholderBar width="12em" />}
             {supportsBilling && (plan || subscriptionSettled) && (
               <div className="v2-acct-links"><MoreLink label={plan ? plan.short ? '前往续费' : '查看套餐' : '查看套餐'} onClick={() => onNavigate('recharge')} /></div>

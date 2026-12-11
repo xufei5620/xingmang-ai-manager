@@ -443,8 +443,8 @@ export function resolveGuideInstallPhases(input: {
   const definitions: ReadonlyArray<{ id: GuideInstallPhase['id']; label: string }> = [
     { id: 'env', label: '检查运行环境' },
     { id: 'install', label: input.activity === 'update' ? '下载并更新工具' : '下载并安装工具' },
-    { id: 'key', label: '自动写入星芒密钥' },
-    { id: 'verify', label: '验通准备就绪' },
+    { id: 'key', label: '写入当前账号密钥' },
+    { id: 'verify', label: '验证连接' },
   ]
   return definitions.map((item, index) => ({
     ...item,
@@ -489,7 +489,7 @@ function GuideInstallStepper({
         </div>
         <div className="auth-install-stepper-copy">
           <strong className="auth-install-stepper-title">{activePhase.label}</strong>
-          <span className="auth-install-stepper-sub">正在为 {spaceAfter(name)}自动完成准备，全程无需手动配置</span>
+          <span className="auth-install-stepper-sub">正在为 {spaceAfter(name)}自动完成准备，无需手动配置</span>
         </div>
       </div>
       <ol className="auth-install-phases">

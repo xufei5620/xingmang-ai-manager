@@ -105,16 +105,15 @@ export const antigravityInstalledMeta = '打开时自动使用当前账号';
 // 切回官方账号以后：星芒不写设置，Antigravity 打开后要客户自己登录谷歌账号。
 export const antigravityOfficialMeta = '打开后使用 Google 账号登录';
 
-// 欢迎页星轨上的四颗真实主推可安装工具，按此顺序每隔 90° 排布（盲测 G-P0-3 拍板替换已下线的 Gemini）：
-// 3 个主力命令行工具 + 全站第一推荐的「Codex 桌面端」（guideRecommendedTool），并把 Codex CLI 与 Codex 桌面端
-// 错开到 180° 对角位置，相邻两颗不重复厂商图标，且与登录后新手引导、首页工具区 100% 闭环一致。
+// 欢迎页星轨上的几颗，按这个次序每隔 90° 一个（yoyo 2026-10-16：照 0.2.18 摆四颗）。
+// Gemini CLI 已下线、星芒不再装它（2026-10-14），但当前账号照样能用 Gemini 模型，所以星轨上留着它：
+// 写模型名「Gemini」不写「Gemini CLI」，图标也按模型取，免得客户以为这里还替它装命令行工具。
 export type WelcomeOrbitItem = { key: string; name: string; tool?: ToolDef['id']; model?: string };
 function buildWelcomeOrbitItems(): WelcomeOrbitItem[] {
-  const clis: WelcomeOrbitItem[] = tools
-    .filter(tool => tool.kind === 'cli')
-    .map(tool => ({ key: tool.id, name: tool.name, tool: tool.id }));
-  const desktop = tools.find(tool => tool.id === guideRecommendedTool);
-  if (desktop) clis.push({ key: desktop.id, name: desktop.name, tool: desktop.id });
-  return clis;
+  const items: WelcomeOrbitItem[] = tools.filter(tool => tool.kind === 'cli').map(tool => ({ key: tool.id, name: tool.name, tool: tool.id }));
+  // 0.2.18 的次序：Claude Code、Codex CLI、Gemini、Grok CLI。
+  const grok = items.findIndex(item => item.key === 'grok');
+  items.splice(grok < 0 ? items.length : grok, 0, { key: 'gemini', name: 'Gemini', model: 'Gemini' });
+  return items;
 }
 export const welcomeOrbitItems: ReadonlyArray<WelcomeOrbitItem> = buildWelcomeOrbitItems();

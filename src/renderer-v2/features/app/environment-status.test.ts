@@ -16,18 +16,8 @@ const installed = (version: string) => ({ installed: true, version })
 const missing = { installed: false, version: null }
 
 describe('renderer-v2 status bar environment', () => {
-  it('stays grey until a check has run, softening the label once core runtime is ready', () => {
+  it('stays grey until a check has run', () => {
     expect(buildEnvironmentStatus(null)).toEqual({ tone: 'neutral', label: '环境待检测', detail: undefined, issues: 0, node: undefined })
-    expect(buildEnvironmentStatus(null, { node: installed('v24.0.0'), python: missing, git: missing })).toMatchObject({
-      tone: 'neutral',
-      label: '快速体检',
-      node: 'Node.js v24.0.0',
-    })
-    expect(buildEnvironmentStatus(null, { node: missing, python: missing, git: missing })).toMatchObject({
-      tone: 'neutral',
-      label: '环境待检测',
-      node: 'Node.js 未安装',
-    })
   })
 
   it('counts only the findings the health page marks as pending, like the startup notice', () => {

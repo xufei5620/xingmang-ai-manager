@@ -122,7 +122,7 @@ export function formatUsageBarTooltip(
     title: bar.title,
     amount: usageCost(amountUsd),
     countText: typeof bar.count === 'number' && Number.isFinite(bar.count)
-      ? `${bar.count.toLocaleString('en-US')} 次调用`
+      ? `${bar.count.toLocaleString('en-US')} 次请求`
       : null,
   }
 }
@@ -426,7 +426,7 @@ function AccountPrices({ api, refreshRequest, switcher }: { api: V2Bridge; refre
             )}
           </div>
         )}
-        <span className="v2-usage-price-caption">价格表 · 美元 / 每百万 Token（约 50 万汉字）</span>
+        <span className="v2-usage-price-caption">价格表 · 美元 / 每百万 Token</span>
       </div>
       <Card padding="none">
         {unreadable ? (
@@ -546,7 +546,7 @@ function UsageCallFilters({
               >
                 <ChevronRight size={14} className="v2-usage-advanced-chevron" aria-hidden="true" />
                 <span>高级筛选</span>
-                <small>运维排错（分组 / 日志类型 / 请求 ID）</small>
+                <small>分组 / 日志类型 / 请求 ID</small>
                 {advancedActive > 0 && <Pill tone="accent">{advancedActive}</Pill>}
               </button>
               {advancedOpen && (

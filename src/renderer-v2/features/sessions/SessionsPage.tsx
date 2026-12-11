@@ -166,8 +166,8 @@ export function groupSessionsByDay<T extends { updatedAt?: string | number | nul
 
 /** 会话详情气泡里的角色标签文案。 */
 export function sessionRoleLabel(role: string): string {
-  if (role === 'user') return '用户'
-  if (role === 'assistant') return '助手'
+  if (role === 'user') return '您'
+  if (role === 'assistant') return 'AI'
   return role
 }
 

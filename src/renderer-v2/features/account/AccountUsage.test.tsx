@@ -15,7 +15,7 @@ describe('renderer-v2 AccountUsage chart tooltip & advanced filters', () => {
     expect(formatUsageBarTooltip({ title: '10月15日 周四', count: 12 }, 3.45)).toEqual({
       title: '10月15日 周四',
       amount: '$3.45',
-      countText: '12 次调用',
+      countText: '12 次请求',
     })
     expect(formatUsageBarTooltip({ title: '10月15日 8 点' }, 0.0032)).toEqual({
       title: '10月15日 8 点',

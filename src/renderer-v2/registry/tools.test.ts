@@ -22,22 +22,14 @@ describe('renderer-v2 tool registry', () => {
     for (const retired of retiredProviderIds) expect(names).not.toContain(cliCatalog[retired].name);
   });
 
-  // 欢迎页星轨四颗全为现役主推可安装工具（G-P0-3）：用 Codex 桌面端替换已下线的 Gemini，
-  // 且把同厂商的 Codex CLI 与 Codex 桌面端错开到对角位置，相邻两颗不撞图标。
-  it('places four active installable tools on the welcome orbit without retired Gemini and avoids adjacent duplicate brand icons', () => {
-    expect(welcomeOrbitItems.map(item => item.name)).toEqual(['Claude Code', 'Codex CLI', 'Grok CLI', 'Codex 桌面端']);
+  // 欢迎页星轨照 0.2.18 摆四颗（yoyo 2026-10-16）：Gemini 写模型名、按模型取图标，不是下线的 Gemini CLI。
+  it('puts Gemini back on the welcome orbit as a model, not as the retired CLI', () => {
+    expect(welcomeOrbitItems.map(item => item.name)).toEqual(['Claude Code', 'Codex CLI', 'Gemini', 'Grok CLI']);
     expect(new Set(welcomeOrbitItems.map(item => item.key)).size).toBe(welcomeOrbitItems.length);
-    expect(welcomeOrbitItems.find(item => item.key === 'gemini')).toBeUndefined();
-    expect(welcomeOrbitItems.find(item => item.key === 'codexDesktop')).toEqual({ key: 'codexDesktop', name: 'Codex 桌面端', tool: 'codexDesktop' });
+    const gemini = welcomeOrbitItems.find(item => item.key === 'gemini');
+    expect(gemini).toEqual({ key: 'gemini', name: 'Gemini', model: 'Gemini' });
     for (const retired of retiredProviderIds) expect(welcomeOrbitItems.map(item => item.name)).not.toContain(cliCatalog[retired].name);
-    for (const item of welcomeOrbitItems) {
-      expect(item.tool).toBeTruthy();
-      expect(tools.find(tool => tool.id === item.tool)?.name).toBe(item.name);
-    }
-    const icons = welcomeOrbitItems.map(item => tools.find(tool => tool.id === item.tool)?.brandIcon);
-    for (let index = 0; index < icons.length; index++) {
-      expect(icons[index]).not.toBe(icons[(index + 1) % icons.length]);
-    }
+    for (const item of welcomeOrbitItems) if (item.tool) expect(tools.find(tool => tool.id === item.tool)?.name).toBe(item.name);
   });
 
   // v3.1.1 起 renderer-v2 只有这一套展示顺序（legacy 树另有概览序与管理序两套，已冻结）。

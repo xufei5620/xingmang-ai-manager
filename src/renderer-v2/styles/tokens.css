@@ -81,37 +81,6 @@
   --backdrop-blur: blur(4px);
 }
 
-/* 三套手感预设：苹果克制（默认）、灵动微弹（带自然物理回弹）、极简极速（Linear 利落零过冲）。 */
-:root[data-motion-feel="spring"] {
-  --motion-instant-base: 90ms;
-  --motion-fast-base: 170ms;
-  --motion-glide-base: 330ms;
-  --motion-popover-base: 220ms;
-  --motion-dialog-base: 230ms;
-  --motion-drawer-base: 300ms;
-  --motion-collapse-base: 310ms;
-  --motion-exit-base: 145ms;
-  --motion-switch-base: 270ms;
-  --ease-spring: linear(0, 0.012, 0.048 2.4%, 0.19 5.5%, 0.48 10%, 0.85 15.8%, 1.045 21%, 1.074 24.8%, 1.048 29.5%, 1.008 37%, 0.995 46%, 1.002 60%, 1);
-  --ease-glide: linear(0, 0.012, 0.048 2.4%, 0.19 5.5%, 0.48 10%, 0.85 15.8%, 1.045 21%, 1.074 24.8%, 1.048 29.5%, 1.008 37%, 0.995 46%, 1.002 60%, 1);
-  --press-scale: .955;
-  --hover-lift: -2px;
-}
-:root[data-motion-feel="crisp"] {
-  --motion-instant-base: 65ms;
-  --motion-fast-base: 105ms;
-  --motion-glide-base: 160ms;
-  --motion-popover-base: 115ms;
-  --motion-dialog-base: 135ms;
-  --motion-drawer-base: 165ms;
-  --motion-collapse-base: 165ms;
-  --motion-exit-base: 95ms;
-  --motion-switch-base: 140ms;
-  --ease-spring: cubic-bezier(.16, 1, .3, 1);
-  --ease-glide: cubic-bezier(.16, 1, .3, 1);
-  --press-scale: .984;
-  --hover-lift: 0px;
-}
 
 [data-low-end="true"],
 [data-reduce-transparency="true"] {

@@ -8,65 +8,6 @@ import { nextUiScale, type UiScaleShortcut } from './ui-scale-shortcut'
 import type { WindowOs } from './window-os'
 import type { AppApi, AppToast, Perform } from './runtime-context'
 
-export type MotionFeel = 'apple' | 'spring' | 'crisp'
-
-export const MOTION_FEEL_STORAGE_KEY = 'xingmang-ui-v2:motion-feel'
-export const MOTION_FEEL_CHANGE_EVENT = 'xingmang:motion-feel-change'
-
-const validMotionFeels = new Set<MotionFeel>(['apple', 'spring', 'crisp'])
-
-export function resolveMotionFeel(value: string | null | undefined): MotionFeel {
-  return value && validMotionFeels.has(value as MotionFeel) ? (value as MotionFeel) : 'apple'
-}
-
-export function readStoredMotionFeel(storage?: Pick<Storage, 'getItem'> | null): MotionFeel {
-  try {
-    const store = storage === undefined ? (typeof localStorage !== 'undefined' ? localStorage : null) : storage
-    return resolveMotionFeel(store?.getItem(MOTION_FEEL_STORAGE_KEY))
-  } catch {
-    return 'apple'
-  }
-}
-
-interface MotionFeelWindow {
-  localStorage?: Pick<Storage, 'getItem'>
-  addEventListener?(type: string, listener: EventListener): void
-  removeEventListener?(type: string, listener: EventListener): void
-}
-
-/**
- * 读取持久化手感偏好并监听设置页派发的 `'xingmang:motion-feel-change'` 与跨窗 `storage` 事件，
- * 始终同步至 `html[data-motion-feel]`（缺省或异常回退 `'apple'`）。
- */
-export function bindMotionFeel(
-  doc: Pick<Document, 'documentElement'>,
-  win: MotionFeelWindow | undefined,
-): () => void {
-  const apply = (value: string | null | undefined) => {
-    doc.documentElement.dataset.motionFeel = resolveMotionFeel(value)
-  }
-  apply(readStoredMotionFeel(win?.localStorage ?? null))
-  if (!win || typeof win.addEventListener !== 'function' || typeof win.removeEventListener !== 'function') {
-    return () => undefined
-  }
-  function onFeelChange(event: Event) {
-    const detail = (event as CustomEvent<unknown>).detail
-    if (typeof detail === 'string') apply(detail)
-    else apply(readStoredMotionFeel(win?.localStorage ?? null))
-  }
-  function onStorage(event: Event) {
-    const storageEvent = event as StorageEvent
-    if (storageEvent.key && storageEvent.key !== MOTION_FEEL_STORAGE_KEY) return
-    apply(typeof storageEvent.newValue === 'string' ? storageEvent.newValue : readStoredMotionFeel(win?.localStorage ?? null))
-  }
-  win.addEventListener(MOTION_FEEL_CHANGE_EVENT, onFeelChange)
-  win.addEventListener('storage', onStorage)
-  return () => {
-    win.removeEventListener?.(MOTION_FEEL_CHANGE_EVENT, onFeelChange)
-    win.removeEventListener?.('storage', onStorage)
-  }
-}
-
 interface ThemeSwitchWindow {
   requestAnimationFrame?(callback: FrameRequestCallback): number
   cancelAnimationFrame?(handle: number): void
@@ -154,7 +95,7 @@ interface AppearanceOptions {
   toast: AppToast
 }
 
-/** 深浅色、减少动效、大字、跟随系统外观、动效手感与降透明、界面缩放：都挂在根节点上，整个窗口跟着变。 */
+/** 深浅色、减少动效、大字、跟随系统外观与降透明、界面缩放：都挂在根节点上，整个窗口跟着变。 */
 export function useAppearance({ native, app, boot, settings, setSettings, os, noteStartupCheck, perform, toast }: AppearanceOptions) {
   const lastThemeRef = useRef<AppSettingsV2['theme'] | null>(null)
   const themeLockRef = useRef<{ cancel(release?: boolean): void } | null>(null)
@@ -182,12 +123,7 @@ export function useAppearance({ native, app, boot, settings, setSettings, os, no
   useEffect(() => {
     if (typeof document === 'undefined') return
     const win = typeof window !== 'undefined' ? window : undefined
-    const stopFeel = bindMotionFeel(document, win)
-    const stopTransparency = bindReducedTransparency(document, win)
-    return () => {
-      stopFeel()
-      stopTransparency()
-    }
+    return bindReducedTransparency(document, win)
   }, [])
   useEffect(() => {
     const system = platformApi()

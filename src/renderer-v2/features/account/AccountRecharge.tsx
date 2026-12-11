@@ -77,7 +77,6 @@ import {
   planUsageText,
   purchaseMethodFor,
   purchasePlanNotice,
-  recommendedTopupTier,
   rechargeRunwayText,
   redeemSuccessText,
   resetTopupQuoteForMethod,
@@ -452,7 +451,6 @@ export function AccountRecharge({
     ? (multiplier !== undefined && chosenCredited !== null ? `预计到账 ${creditedMoney(chosenCredited)}` : chosenTier?.paid ? `预计实付 ${chosenTier.paid}` : undefined)
     : undefined
   const balanceUsd = balance && Number.isFinite(balance.displayAmount) ? balance.displayAmount : null
-  const recommendedTier = info.data ? recommendedTopupTier(presetAmounts, info.data) : null
   const afterUsd = balanceUsd !== null && chosenCredited !== null ? Math.round((balanceUsd + chosenCredited) * 100) / 100 : null
   const runway = afterUsd === null ? null : buildBalanceRunway({
     walletUsd: afterUsd,
@@ -818,31 +816,16 @@ export function AccountRecharge({
                   {presetAmounts.map((value) => {
                     const tier = tierView(value)
                     const selected = custom === '' && presetValue === value
-                    const isRecommended = recommendedTier?.amount === value
                     return (
                       <button
                         type="button"
                         key={value}
-                        className={`v2-recharge-tier${selected ? ' is-selected' : ''}${isRecommended ? ' is-recommended' : ''}`}
+                        className={`v2-recharge-tier${selected ? ' is-selected' : ''}`}
                         aria-label={tier.label}
                         aria-pressed={selected}
-                        data-recommended={isRecommended ? 'true' : undefined}
                         onClick={() => { setPresetValue(value); setCustom(''); dropQuote() }}
                       >
-                        {(tier.bonus || isRecommended) && (
-                          <span className="v2-recharge-tier-badges">
-                            {tier.bonus && <span className="v2-recharge-tier-gift">{tier.bonus}</span>}
-                            {isRecommended && recommendedTier && (
-                              <span
-                                className="v2-recharge-tier-recommend"
-                                aria-hidden="true"
-                                data-testid="account-recharge-tier-recommended"
-                              >
-                                {recommendedTier.badge}
-                              </span>
-                            )}
-                          </span>
-                        )}
+                        {tier.bonus && <span className="v2-recharge-tier-gift">{tier.bonus}</span>}
                         <span className="v2-recharge-tier-credited"><small>到账</small>{tier.credited}</span>
                         {tier.paid !== null ? (
                           <span className="v2-recharge-tier-paid">实付 {tier.paid}</span>

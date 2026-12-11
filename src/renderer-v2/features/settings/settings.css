@@ -1,4 +1,4 @@
-/* 设置页 PowerToys SettingsCard 质感、分组标题图标徽章、「已自动保存 ✓」微胶囊与 3 档动效手感选择器。
+/* 设置页 PowerToys SettingsCard 质感、分组标题图标徽章与「已自动保存 ✓」微胶囊。
    全部色彩与阴影走 tokens.css 语义变量，深浅与高对比度自动适配。 */
 
 [data-page-id='settings'] .v2-business-settings-grid {
@@ -184,30 +184,6 @@
     grid-template-columns: 172px minmax(0, 1fr);
     gap: 20px;
   }
-}
-
-/* 「交互动效手感」行在减动效开启时柔和标注提示，仍可预设偏好。 */
-.v2-settings-motion-feel-desc {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
-}
-
-.v2-settings-motion-note {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 1px 8px;
-  border-radius: 6px;
-  background: var(--warn-soft);
-  color: var(--warn-tx);
-  font-size: var(--font-micro);
-  font-weight: 500;
-}
-
-.v2-settings-motion-feel-control.is-muted {
-  opacity: .78;
 }
 
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-settings-autosaved {

@@ -70,12 +70,6 @@ export interface AuthFlowProps {
   sessionOnly?: boolean
 }
 
-/** 老客通过「记住密码」自动带出账号并默认同意协议后，一旦手动改成别的账号，就撤回自动同意，要求新账号显式确认。 */
-export function shouldClearRememberedAgreement(rememberedAccount: string | null, nextIdentifier: string): boolean {
-  if (rememberedAccount === null) return false
-  return normalizeLoginAccount(nextIdentifier) !== rememberedAccount
-}
-
 export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdentifier = '', packageSite, initialInviteCode = '', onAuthenticated, onClose, onHelp, onRelaunch, connectionSettings, notice, sessionOnly = false }: AuthFlowProps) {
   const [api] = useState(() => providedApi ?? getAuthApi())
   // 两套包各认一种账号（yoyo 2026-12-04）：登录框不再给账号来源切换，登的、找回的都是这套包认的那一种；
@@ -139,8 +133,6 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const locked = useRef(false)
   const epoch = useLatestRequest()
   const loginTouched = useRef(Boolean(initialIdentifier))
-  const agreementTouched = useRef(false)
-  const rememberedAutoAgreed = useRef<string | null>(null)
   // 用户名默认跟着邮箱 @ 前那段走，用户亲手改过就不再覆盖；清空了则重新跟随。
   const usernameFollowsEmail = useRef(true)
   const focusedStep = useRef('')
@@ -208,17 +200,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
     if (mode !== 'login') return
     let active = true
     const owner = epoch.capture()
-    void api.getRemembered(siteId).then((value) => {
-      if (active && owner() && !loginTouched.current && value) {
-        setIdentifier(value.identifier)
-        setPassword(value.password)
-        setRemember(true)
-        if (!agreementTouched.current) {
-          rememberedAutoAgreed.current = normalizeLoginAccount(value.identifier)
-          setAgreed(true)
-        }
-      }
-    }, () => undefined)
+    void api.getRemembered(siteId).then((value) => { if (active && owner() && !loginTouched.current && value) { setIdentifier(value.identifier); setPassword(value.password); setRemember(true) } }, () => undefined)
     return () => { active = false }
   }, [api, siteId, mode])
 
@@ -233,16 +215,8 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
     if (locked.current || (next === 'register' && !packageAccounts.registration)) return
     epoch.invalidate()
     setMode(next); setError(''); setMessage(''); setFailure(null); setBrowserAuthentication(false); setFieldErrors({}); setAgreeError(''); leaveTwoFactor(); clearRecoveredPassword()
-    if (next === 'register') { setPassword(''); setRemember(false); rememberedAutoAgreed.current = null }
-    if (nextIdentifier !== undefined) {
-      setIdentifier(nextIdentifier)
-      setPassword('')
-      loginTouched.current = true
-      if (shouldClearRememberedAgreement(rememberedAutoAgreed.current, nextIdentifier)) {
-        rememberedAutoAgreed.current = null
-        setAgreed(false)
-      }
-    }
+    if (next === 'register') { setPassword(''); setRemember(false) }
+    if (nextIdentifier !== undefined) { setIdentifier(nextIdentifier); setPassword(''); loginTouched.current = true }
     if (next === 'recovery') { setRecoveryStep(1); const email = normalizeLoginAccount(identifier); if (isEmail(email)) setRecoveryEmail(email) }
   }
   const close = () => {
@@ -415,7 +389,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
     const errors = validateRegistration(draft, status.emailVerificationEnabled, codeSent)
     setFieldErrors(errors)
     if (Object.keys(errors).length) {
-      setAgreeError(draft.agreed ? '' : '请同时勾选同意用户协议和隐私政策')
+      setAgreeError(draft.agreed ? '' : '请阅读并勾选同意《用户协议》和《隐私政策》')
       return
     }
     setAgreeError('')
@@ -626,21 +600,10 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
           : <OtpCodeInput id="login-2fa-code" label="验证码" value={twoFactorCode} onChange={setTwoFactorCode} placeholder="6 位数字" disabled={busy} />}
       </>}
       {mode === 'login' && !twoFactor && <>
-        {field(siteId === 'solov-api' ? '注册邮箱' : '用户名或邮箱', 'login-account', identifier, (value) => {
-          loginTouched.current = true
-          setIdentifier(value)
-          if (shouldClearRememberedAgreement(rememberedAutoAgreed.current, value)) {
-            rememberedAutoAgreed.current = null
-            setAgreed(false)
-          }
-        }, { autoComplete: 'username', placeholder: siteId === 'solov-api' ? '输入历史账号的注册邮箱' : '注册时填写的用户名或邮箱' })}
+        {field(siteId === 'solov-api' ? '注册邮箱' : '用户名或邮箱', 'login-account', identifier, (value) => { loginTouched.current = true; setIdentifier(value) }, { autoComplete: 'username', placeholder: siteId === 'solov-api' ? '输入历史账号的注册邮箱' : '注册时填写的用户名或邮箱' })}
         {field('密码', 'login-password', password, (value) => { loginTouched.current = true; setPassword(value) }, { password: true, autoComplete: 'current-password', placeholder: '输入密码' })}
         <div className="auth-remember-row">{sessionOnly ? <p className="auth-hint" data-testid="login-session-only">{sessionOnlyLoginNotice}</p> : rememberBox('login-remember')}{link('找回密码', 'login-forgot', () => changeMode('recovery'))}</div>
-        {agreement(agreed, (checked) => {
-          agreementTouched.current = true
-          rememberedAutoAgreed.current = null
-          setAgreed(checked)
-        })}
+        {agreement(agreed, setAgreed)}
       </>}
       {mode === 'register' && <>
         {statusError && <div className="auth-status-error" role="alert"><p className="auth-error" data-testid="register-status-error"><CircleAlert size={15} aria-hidden="true" /><span>{statusError}</span></p><Button size="sm" icon={RefreshCw} onClick={() => setStatusRevision((value) => value + 1)} testId="register-status-retry">重新读取</Button></div>}

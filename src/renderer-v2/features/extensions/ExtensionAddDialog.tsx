@@ -432,7 +432,7 @@ export function ExtensionAddDialog({
                   ? 'https://example.com/mcp'
                   : '比如：从提供方说明里复制的启动命令'
                 : kind === 'plugin' && form === 'add'
-                  ? '例如：owner/repo 或 插件名@市场名'
+                  ? '例如：owner/repo 或插件名@市场名'
                   : undefined
           }
           hint={

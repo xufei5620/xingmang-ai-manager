@@ -233,7 +233,7 @@ describe('recharge', () => {
     expect(nextTopupBonusIncentive(105, { discounts: liveDiscounts })).toEqual({ targetAmount: 110, gap: 0, percent: 10 })
     expect(topupBonusIncentiveText({ targetAmount: 240, gap: 100, percent: 20 })).toBe('再充 $100 可享多送 20%')
     expect(topupBonusIncentiveText({ targetAmount: 110, gap: 10.5, percent: 10 })).toBe('再充 $10.50 可享多送 10%')
-    expect(topupBonusIncentiveText({ targetAmount: 110, gap: 0, percent: 10 })).toBe('切到 $110 档即可享多送 10%')
+    expect(topupBonusIncentiveText({ targetAmount: 110, gap: 0, percent: 10 })).toBe('选择 $110 档可享多送 10%')
   })
 
   it('fills the topup box with enough to cover a shortfall, dividing by the credit multiplier for legacy accounts', () => {

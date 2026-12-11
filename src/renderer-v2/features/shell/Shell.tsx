@@ -269,7 +269,7 @@ export function highlightCommandParts(label: string, rawQuery: string): Array<{ 
 
 const backgroundWorkCatalog: Record<RendererRestartWork, { label: string; page: PageId }> = {
   'video-compose': { label: '正在合成视频成片', page: 'chat' },
-  'video-image': { label: '正在绘制分镜画面', page: 'chat' },
+  'video-image': { label: '正在生成分镜图片', page: 'chat' },
   chat: { label: 'AI 正在生成内容', page: 'chat' },
 }
 
@@ -789,7 +789,7 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
         <Search size={17} aria-hidden="true" />
         {commandPrefix.mode !== 'all' && (
           <span className="v2-command-mode-badge" data-testid="command-mode-badge">
-            {commandPrefix.mode === 'action' ? '> 操作' : '/ 页面'}
+            {commandPrefix.mode === 'action' ? '操作' : '页面'}
           </span>
         )}
         <Input ref={searchRef} type="search" aria-label={commandTitle} placeholder={commandPlaceholder} value={query} onChange={(event) => { commandEpoch.invalidate(); setQuery(event.target.value); setSelection(0); setBonusFeedback(null) }} onKeyDown={(event) => {
@@ -804,11 +804,11 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
         }} />
         <kbd className="v2-command-esc" aria-hidden="true">Esc</kbd>
       </div>
-      <div className="v2-command-modes" aria-label="快捷筛选前缀">
+      <div className="v2-command-modes" aria-label="筛选">
         {([
           { mode: 'all', prefix: '', label: '全部' },
-          { mode: 'action', prefix: '> ', label: '> 操作' },
-          { mode: 'page', prefix: '/ ', label: '/ 页面' },
+          { mode: 'action', prefix: '> ', label: '操作' },
+          { mode: 'page', prefix: '/ ', label: '页面' },
         ] as const).map((chip) => (
           <button
             key={chip.mode}

@@ -392,7 +392,7 @@ export function topupBonusIncentiveText(
   incentive: { targetAmount: number; gap: number; percent: number },
 ): string {
   if (incentive.gap > 0) return `再充 ${creditedMoney(incentive.gap)} 可享多送 ${incentive.percent}%`
-  return `切到 ${creditedMoney(incentive.targetAmount)} 档即可享多送 ${incentive.percent}%`
+  return `选择 ${creditedMoney(incentive.targetAmount)} 档可享多送 ${incentive.percent}%`
 }
 
 /**
@@ -527,36 +527,6 @@ export const invoicePortalOpenFailed = '开票中心打开失败，请稍后重�
 /** 「本次充值」里「按最近用量」后面那句：跟账号概览同一套说法（runwayDaysText），左边已经写了「按最近用量」，这里去掉打头那几个字。 */
 export function rechargeRunwayText(days: number): string {
   return runwayDaysText(days).replace(/^按近期用量/, '')
-}
-
-export interface RecommendedTopupTier {
-  amount: number
-  badge: '推荐' | '最划算'
-}
-
-/**
- * 选出有活动赠送的主力推荐档位：无赠送时不硬贴标签；有赠送时挑中位甜点档，
- * 仅当它同时是全场唯一或最高赠送档（非固定倍率）时标「最划算」，其余标「推荐」。
- */
-export function recommendedTopupTier(
-  presets: readonly number[],
-  offer: { discounts?: Record<string, number> | null; creditMultiplier?: number } | null | undefined,
-): RecommendedTopupTier | null {
-  if (!offer || presets.length === 0) return null
-  const bonusTiers = presets
-    .map((amount) => ({ amount, gift: topupGift(amount, offer) }))
-    .filter((item): item is { amount: number; gift: TopupBonus } => item.gift !== null)
-  if (bonusTiers.length === 0) return null
-  const picked = bonusTiers[Math.floor((bonusTiers.length - 1) / 2)]
-  if (!picked) return null
-  const maxPercent = Math.max(...bonusTiers.map((item) => item.gift.percent))
-  const isUniqueBest = offer.creditMultiplier === undefined
-    && picked.gift.percent === maxPercent
-    && bonusTiers.filter((item) => item.gift.percent === maxPercent).length === 1
-  return {
-    amount: picked.amount,
-    badge: isUniqueBest ? '最划算' : '推荐',
-  }
 }
 
 export interface TopupCheckoutCheckInput {

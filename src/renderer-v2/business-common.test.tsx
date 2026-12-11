@@ -20,7 +20,7 @@ describe('renderer-v2 result notice', () => {
 
   it('names the failure from the original it folded away, without showing the original', () => {
     // useOperation 把带路径的英文换成通用兜底句以后，标题要靠原话认出来（第三十批 A）。
-    const shown = '操作失败，请重试；如仍失败，请联系客服协助排查。'
+    const shown = '操作失败，请重试；如仍失败，请在「反馈与客服」页将报告发送给客服。'
     const original = "EBUSY: resource busy or locked, rename '本机路径 -> '本机路径"
     const markup = renderToStaticMarkup(<ResultNotice error={shown} detail={original} />)
     expect(markup).toContain('工具正在运行')
@@ -94,7 +94,7 @@ describe('renderer-v2 result notice lead', () => {
 
   it('tells an export to pick another folder or free up the disk, never the install directory', () => {
     // D16：检查报告、反馈报告、聊天记录导出时存的是客户选的位置。上屏是兜底句，原话在 detail 里。
-    const error = '操作失败，请重试；如仍失败，请联系客服协助排查。'
+    const error = '操作失败，请重试；如仍失败，请在「反馈与客服」页将报告发送给客服。'
     const denied = renderToStaticMarkup(<ResultNotice error={error} detail="EPERM: operation not permitted, open '本机路径'" target="export" />)
     expect(denied).toContain('<strong>该位置不允许保存文件</strong>，请选择其他文件夹（如「下载」）后重新导出。')
     expect(denied).not.toContain('安装目录')

@@ -1216,9 +1216,14 @@ function AccountKeys({
           retry={() => void resource.reload()}
           clear={() => setQuery('')}
           emptyTitle="暂无密钥"
-          emptyDescription="请点击右上角「新建密钥」，或在工具配置弹窗的「密钥」列表中选择「自动准备」。"
+          emptyDescription="请新建密钥，或在工具配置弹窗的「密钥」列表中选择「自动准备」。"
           searchTitle="未找到相关密钥"
           searchDescription="请尝试其他名称或分组。"
+          action={
+            <Button size="sm" icon={Plus} onClick={() => edit('new')} testId="keys-empty-add">
+              新建密钥
+            </Button>
+          }
         >
           {list.map((key) => {
             const status = keyStates[key.status as keyof typeof keyStates] ?? {
@@ -1670,17 +1675,17 @@ function AccountInvite({
           <li className="v2-acct-invite-step">
             <span className="v2-acct-invite-step-no">STEP 01</span>
             <strong>分享邀请码或链接</strong>
-            <p>发送给好友，好友在星芒注册时通过链接进入或填写你的邀请码即可绑定关系。</p>
+            <p>好友通过链接注册，或注册时填写您的邀请码，即可绑定。</p>
           </li>
           <li className="v2-acct-invite-step">
             <span className="v2-acct-invite-step-no">STEP 02</span>
-            <strong>好友充值自动计入返利</strong>
-            <p>{rebatePercent !== null ? `好友每笔充值到账后，系统按 ${rebatePercent}% 比例自动结算返利至「可转入余额」。` : '好友每笔充值到账后，系统按当前账号返利比例自动结算至「可转入余额」。'}</p>
+            <strong>好友充值计入返利</strong>
+            <p>{rebatePercent !== null ? `好友每笔充值到账后，按 ${rebatePercent}% 比例计入返利。` : '好友每笔充值到账后，按当前账号的返利比例计入返利。'}</p>
           </li>
           <li className="v2-acct-invite-step">
             <span className="v2-acct-invite-step-no">STEP 03</span>
-            <strong>一键转入余额即刻使用</strong>
-            <p>累积的返利可随时在上方点击「转入余额」，即时生效，可直接用于调用模型与工具。</p>
+            <strong>转入账户余额</strong>
+            <p>返利可在上方点击「转入余额」转入账户余额，用于调用模型和工具。</p>
           </li>
         </ol>
       </section>

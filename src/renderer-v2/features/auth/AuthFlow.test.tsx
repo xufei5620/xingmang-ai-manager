@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { AuthFlow, shouldClearRememberedAgreement, type AuthFlowProps } from './AuthFlow'
+import { AuthFlow, type AuthFlowProps } from './AuthFlow'
 import { OtpCodeInput, otpActiveSlotIndex, otpSlotCharacters, sanitizeOtpCode } from './OtpCodeInput'
 import { createAuthApi, type AuthBridge } from './api'
 import { sessionOnlyLoginNotice } from '../app/remembered-login'
@@ -118,14 +118,6 @@ describe('renderer-v2 account dialogs in the v4 layout', () => {
     expect(markup).toContain('如官网未提供找回入口，请联系官网客服。')
     expect(markup).toContain('data-testid="forgot-open-website"')
     expect(markup).toContain('data-testid="forgot-back-login"')
-  })
-
-  it('keeps remembered agreement only while the account matches the autofilled one', () => {
-    expect(shouldClearRememberedAgreement(null, 'new@example.test')).toBe(false)
-    expect(shouldClearRememberedAgreement('same@example.test', ' same@example.test ')).toBe(false)
-    expect(shouldClearRememberedAgreement('same@example.test', 'same＠example。test')).toBe(false)
-    expect(shouldClearRememberedAgreement('same@example.test', 'other@example.test')).toBe(true)
-    expect(shouldClearRememberedAgreement('same@example.test', '')).toBe(true)
   })
 })
 

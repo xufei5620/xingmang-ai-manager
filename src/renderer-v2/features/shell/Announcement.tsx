@@ -1504,7 +1504,7 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
         ) : (
           <span className="v2-announcement-pop-title">
             <b>公告</b>
-            {unreadCount > 0 && <span className="v2-announcement-pop-count" aria-hidden="true">{unreadCount} 未读</span>}
+            {unreadCount > 0 && <span className="v2-announcement-pop-count" aria-hidden="true">{unreadCount} 条未读</span>}
           </span>
         )}
         <span className="v2-announcement-pop-head-actions">

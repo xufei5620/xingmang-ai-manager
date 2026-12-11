@@ -292,13 +292,13 @@ describe('VideoStudioPage', () => {
     expect(render('unsupported')).toContain(topic?.steps[0].extra?.[0].detail ?? '-')
   })
 
-  it('fills an empty video workbench with a 3-step guide and 3 one-click idea inspiration chips, and hides them once shots exist', () => {
+  it('fills an empty video workbench with the production steps and three sample ideas, and hides them once shots exist', () => {
     const emptyMarkup = render('ready')
     expect(emptyMarkup).toContain('data-testid="video-empty-guide"')
-    expect(emptyMarkup).toContain('3 步轻松出片')
-    expect(emptyMarkup).toContain('写想法编分镜')
-    expect(emptyMarkup).toContain('逐镜生成片段')
-    expect(emptyMarkup).toContain('本机免费合成')
+    expect(emptyMarkup).toContain('制作流程')
+    expect(emptyMarkup).toContain('编写分镜')
+    expect(emptyMarkup).toContain('逐段生成视频')
+    expect(emptyMarkup).toContain('本机合成成片')
     for (const [index, sample] of videoIdeaSamples.entries()) {
       expect(emptyMarkup).toContain(`data-testid="video-idea-sample-${index}"`)
       expect(emptyMarkup).toContain(sample.title)

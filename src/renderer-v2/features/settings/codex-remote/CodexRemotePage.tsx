@@ -323,7 +323,7 @@ function ChannelBlock({ id, definition, snapshot, channel, api, busy, run, navig
                 disabled={disabled}
                 onClick={jumpToWorkspaceRow}
               >
-                去选文件夹
+                选择文件夹
               </Button>
             )}
             <Switch
@@ -637,7 +637,7 @@ export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate,
                 '已选定工作文件夹，可继续开启遥控'
               ) : (
                 <>
-                  在下方「通用设置」选好工作文件夹
+                  请在下方「通用设置」中选择工作文件夹
                   <button type="button" className="v2-remote-step-jump" onClick={jumpToWorkspaceRow}>
                     去选择
                   </button>

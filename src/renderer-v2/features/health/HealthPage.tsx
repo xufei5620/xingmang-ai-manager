@@ -65,9 +65,9 @@ import './health.css'
 
 /** 体检运行态展示的 3 个清晰步进，避免等待扫描时只有静态空卡片。 */
 export const healthCheckSteps: ReadonlyArray<{ step: string; label: string }> = [
-  { step: '01', label: '检测本机运行环境' },
-  { step: '02', label: '校验工具与连接配置' },
-  { step: '03', label: '探测星芒网络通道' },
+  { step: '01', label: '检查运行环境' },
+  { step: '02', label: '检查工具与连接配置' },
+  { step: '03', label: '检查网络连接' },
 ]
 
 function prefersReducedMotion(): boolean {
@@ -843,13 +843,13 @@ export function HealthPage({
                   onClick={jumpToProblems}
                   testId="health-jump-problem"
                 >
-                  直达处理
+                  查看异常项
                 </Button>
               </>
             ) : (
               <span className="v2-health-verdict-badge is-ok" data-testid="health-verdict-ok">
                 <Check size={12} strokeWidth={2.8} aria-hidden="true" />
-                系统环境健康 · 可顺畅使用
+                检查通过，可正常使用
               </span>
             )}
           </div>
@@ -967,8 +967,8 @@ export function HealthPage({
                 <RefreshCw size={18} className="xm-spin" />
               </span>
               <div className="v2-health-scanning-copy">
-                <strong className="v2-health-shiny-text">正在全面体检系统环境与网络连接…</strong>
-                <small>按顺序核对运行环境、工具配置与网络连通状态，通常仅需数秒</small>
+                <strong className="v2-health-shiny-text">正在检查运行环境与网络连接…</strong>
+                <small>依次检查运行环境、工具配置与网络连接，通常仅需数秒。</small>
               </div>
             </div>
             <ol className="v2-health-steps">
@@ -1010,7 +1010,7 @@ export function HealthPage({
                   )) : (
                     <div className="v2-health-line is-neutral" data-testid="health-connection-empty">
                       <StateIcon tone="neutral" label="未安装" />
-                      <span className="v2-health-line-text">本机暂未安装命令行工具或桌面端，请先前往首页安装后再测试连接</span>
+                      <span className="v2-health-line-text">本机尚未安装工具，请先在首页安装后再测试连接。</span>
                     </div>
                   )}
                 </div>

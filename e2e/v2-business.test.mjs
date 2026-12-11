@@ -3430,7 +3430,6 @@ test('recharge presets show credited, paid and bonus, and unchanged quotes open 
     await plain.waitFor()
     await bonus.click()
     assert.equal(await bonus.getAttribute('aria-pressed'), 'true')
-    assert.equal(await bonus.getAttribute('data-recommended'), 'true')
     const summary = page.getByTestId('account-recharge-summary')
     const breakdown = page.getByTestId('account-recharge-breakdown')
     assert.match(await flat(summary), /^本次充值 \$20 到账/)

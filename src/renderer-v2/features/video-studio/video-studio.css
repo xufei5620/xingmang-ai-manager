@@ -80,7 +80,7 @@
 .video-studio-preview-player { display: block; width: 100%; max-height: calc(100vh - 240px); border-radius: 8px; background: #000; object-fit: contain; }
 .video-studio button.video-studio-thumb:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
-/* 空白新视频下方：3 步出片路径指引 + 3 个一键填入创意灵感芯片，填实下半屏并保持 1280×760 整洁。 */
+/* 空白新视频下方：制作流程三步 + 三个示例想法，填实下半屏并保持 1280×760 整洁。 */
 .video-studio-guide { display: grid; gap: 11px; padding: 13px 16px; border: 1px solid var(--surface-hairline); border-radius: var(--radius-card); corner-shape: squircle; background: var(--panel-solid); box-shadow: var(--surface-card-shadow); }
 .video-studio-guide-block { display: grid; gap: 8px; }
 .video-studio-guide-block + .video-studio-guide-block { padding-top: 11px; border-top: 1px solid var(--surface-divider); }

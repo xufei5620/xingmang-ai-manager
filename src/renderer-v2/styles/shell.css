@@ -138,15 +138,8 @@ html[data-theme-switching='true'] *::after { transition: none !important; }
 .sidebar-floating .v2-topbar { -webkit-app-region: no-drag; }
 
 .v2-workspace { display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; background: var(--bg); background-image: var(--glow-top); background-repeat: no-repeat; }
-.v2-workspace > .v2-topbar, .v2-workspace > .v2-content, .v2-workspace > .v2-statusbar, .v2-workspace > .v2-announcement-banner, .v2-workspace > .v2-promo-card, .v2-workspace > .v2-promo-bar, .v2-workspace > .v2-offline-banner, .v2-workspace > .v2-tutorial-return { position: relative; z-index: 1; }
+.v2-workspace > .v2-topbar, .v2-workspace > .v2-content, .v2-workspace > .v2-statusbar, .v2-workspace > .v2-announcement-banner, .v2-workspace > .v2-promo-card, .v2-workspace > .v2-promo-bar, .v2-workspace > .v2-offline-banner { position: relative; z-index: 1; }
 /* 从教程正文行动按钮跳出后，在目标页顶部挂出轻量化可关闭返回条，避免单向传送迷路。 */
-.v2-tutorial-return { display: flex; align-items: center; gap: 10px; padding: 7px 14px 7px 18px; background: var(--panel-solid); box-shadow: inset 0 -1px 0 var(--surface-divider); font-size: var(--font-small-compact); color: var(--text-2); }
-.v2-tutorial-return-back { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px; border: 1px solid var(--line-2); border-radius: 99px; background: var(--panel-2); color: var(--text); font: inherit; font-weight: 600; white-space: nowrap; cursor: pointer; transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), transform var(--motion-instant) var(--ease-spring); }
-.v2-tutorial-return-back:hover { background: var(--panel-hover); border-color: var(--line-3); }
-.v2-tutorial-return-back:active { transform: scale(var(--press-scale)); }
-.v2-tutorial-return-note { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); }
-.v2-tutorial-return-close { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--text-3); cursor: pointer; transition: background var(--motion-instant) var(--ease-standard), color var(--motion-instant) var(--ease-standard); }
-.v2-tutorial-return-close:hover { background: var(--panel-hover); color: var(--text); }
 /* 顶部与首页公告横幅：左侧 3px 星芒金微饰条 + 温润渐变底色（高权重压过 app.css 通用灰条）。 */
 .v2-workspace .v2-announcement-banner { position: relative; padding: 0 10px 0 16px; border-bottom-color: var(--surface-divider); background: var(--announcement-banner-bg); color: var(--text); }
 .v2-workspace .v2-announcement-banner::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--gold); pointer-events: none; }
@@ -338,7 +331,7 @@ html[data-theme-switching='true'] *::after { transition: none !important; }
 .v2-announcement-popover .v2-announcement-entry > h2:focus { outline: none; }
 .v2-announcement-popover .v2-announcement-native-frame { width: 100%; min-height: 360px; height: min(460px, calc(100vh - 210px)); border: 0; border-radius: 8px; }
 .v2-announcement-legacy-body { font-size: 13.5px; line-height: 1.65; }
-:is([data-reduced-motion='true'], [data-system-reduced-motion='true'], [data-reduce-motion='1']) :is(.v2-shell, .v2-nav-item, .v2-brand-rail, .v2-bg-task-pill, .v2-bg-task-go, .v2-account-entry, .v2-command-trigger, .v2-command-mode-chip, .v2-command-results button, .v2-command-results button > .v2-command-arrow, .v2-topbar-icon, .v2-statusbar button, .v2-announcement-popover, .v2-announcement-popover:popover-open, .v2-announcement-popover .v2-announcement-row, .v2-announcement-chevron, .v2-tutorial-return-back, .v2-tutorial-return-close) { transition: none; }
+:is([data-reduced-motion='true'], [data-system-reduced-motion='true'], [data-reduce-motion='1']) :is(.v2-shell, .v2-nav-item, .v2-brand-rail, .v2-bg-task-pill, .v2-bg-task-go, .v2-account-entry, .v2-command-trigger, .v2-command-mode-chip, .v2-command-results button, .v2-command-results button > .v2-command-arrow, .v2-topbar-icon, .v2-statusbar button, .v2-announcement-popover, .v2-announcement-popover:popover-open, .v2-announcement-popover .v2-announcement-row, .v2-announcement-chevron) { transition: none; }
 :is([data-reduced-motion='true'], [data-system-reduced-motion='true'], [data-reduce-motion='1']) .v2-account-entry:hover { transform: none; }
 :is([data-reduced-motion='true'], [data-system-reduced-motion='true'], [data-reduce-motion='1']) :is(.v2-bg-task-dot, .v2-shimmer-bar, .v2-business-placeholder, .v2-content[data-page-enter] > .v2-page-host > :not([hidden]), .v2-content[data-page-enter] > :not(.v2-page-host):not([hidden])) { animation: none; }
 [data-window-idle='true'] :is(.v2-bg-task-dot, .v2-shimmer-bar, .v2-business-placeholder) { animation-play-state: paused; }

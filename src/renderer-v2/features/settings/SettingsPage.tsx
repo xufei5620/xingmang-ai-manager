@@ -85,41 +85,7 @@ import { platformApi } from '../../platform-api'
 import type { BusinessActions } from '../../business-actions'
 import './settings.css'
 
-export type MotionFeelPreset = 'apple' | 'spring' | 'crisp'
-export const motionFeelStorageKey = 'xingmang-ui-v2:motion-feel'
-export const motionFeelChangeEvent = 'xingmang:motion-feel-change'
 export const settingsAutoSavedFlashMs = 1800
-
-export const motionFeelOptions: ReadonlyArray<{ value: MotionFeelPreset; label: string; hint: string }> = [
-  { value: 'apple', label: '苹果克制', hint: '平滑跟手、克制无多余晃动' },
-  { value: 'spring', label: '灵动弹簧', hint: '自然微弹、反馈更有生命力' },
-  { value: 'crisp', label: '干脆利落', hint: '极短时长、零过冲即点即达' },
-]
-
-export function normalizeMotionFeel(value: unknown): MotionFeelPreset {
-  return value === 'spring' || value === 'crisp' ? value : 'apple'
-}
-
-export function readMotionFeel(): MotionFeelPreset {
-  try {
-    const stored = typeof window !== 'undefined' ? window.localStorage.getItem(motionFeelStorageKey) : null
-    if (stored === 'apple' || stored === 'spring' || stored === 'crisp') return stored
-  } catch { /* 无本机存储时退回文档属性或默认值 */ }
-  const fromRoot = typeof document !== 'undefined' ? document.documentElement.dataset.motionFeel : undefined
-  return normalizeMotionFeel(fromRoot)
-}
-
-export function applyMotionFeel(feel: MotionFeelPreset): MotionFeelPreset {
-  const resolved = normalizeMotionFeel(feel)
-  try {
-    if (typeof window !== 'undefined') window.localStorage.setItem(motionFeelStorageKey, resolved)
-  } catch { /* 存储不可用时仍立即生效于当前窗口 */ }
-  if (typeof document !== 'undefined') document.documentElement.dataset.motionFeel = resolved
-  if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(motionFeelChangeEvent, { detail: resolved }))
-  }
-  return resolved
-}
 
 type AppSettings = Awaited<ReturnType<V2Bridge['getSettings']>>
 type SettingsUpdate = Parameters<V2Bridge['saveSettings']>[0]
@@ -425,20 +391,6 @@ export function SettingsPage({
       setAutoSaved(null)
     }, settingsAutoSavedFlashMs)
   }, [])
-  const [motionFeel, setMotionFeel] = useState<MotionFeelPreset>(() => readMotionFeel())
-  useEffect(() => {
-    function handleMotionFeelChange(event: Event) {
-      const detail = (event as CustomEvent<unknown>).detail
-      setMotionFeel(normalizeMotionFeel(detail ?? readMotionFeel()))
-    }
-    window.addEventListener(motionFeelChangeEvent, handleMotionFeelChange)
-    return () => window.removeEventListener(motionFeelChangeEvent, handleMotionFeelChange)
-  }, [])
-  const changeMotionFeel = (next: string) => {
-    const resolved = applyMotionFeel(normalizeMotionFeel(next))
-    setMotionFeel(resolved)
-    flashAutoSaved()
-  }
   const toasted = (text: string, autoSavePill = false) => () => {
     if (autoSavePill) flashAutoSaved()
     showToast(text, 'ok')
@@ -843,7 +795,6 @@ export function SettingsPage({
           setSystemState(await systemApi.setThemePreference('system'))
           setSystemState(await systemApi.setHighContrast(false))
         }
-        setMotionFeel(applyMotionFeel('apple'))
         if (saved) flashAutoSaved()
         return saved
       },
@@ -964,43 +915,14 @@ export function SettingsPage({
           systemPending('高对比度')
         ),
       ),
-      'reduced-motion': (
-        <Fragment key="reduced-motion">
-          {row(
-            'reduced-motion',
-            null,
-            <Switch
-              checked={Boolean(settings.reducedMotion)}
-              onChange={(reducedMotion) => void update({ reducedMotion })}
-              aria-label="减少动画"
-            />,
-          )}
-          <SettingRow
-            title="交互动效手感"
-            description={
-              <span className="v2-settings-motion-feel-desc">
-                <span>{motionFeelOptions.find((option) => option.value === motionFeel)?.hint ?? motionFeelOptions[0].hint}，即时作用于滑块、弹窗与面板过渡。</span>
-                {settings.reducedMotion && (
-                  <span className="v2-settings-motion-note" data-testid="settings-motion-feel-reduced-note">
-                    已开启「减少动画」，当前以静帧为主，关闭后即按此手感呈现
-                  </span>
-                )}
-              </span>
-            }
-            control={
-              <div className={settings.reducedMotion ? 'v2-settings-motion-feel-control is-muted' : 'v2-settings-motion-feel-control'}>
-                <Segment
-                  label="交互动效手感"
-                  options={motionFeelOptions.map((option) => ({ value: option.value, label: option.label }))}
-                  value={motionFeel}
-                  onChange={changeMotionFeel}
-                  testId="settings-motion-feel-segment"
-                />
-              </div>
-            }
-            testId="settings-motion-feel"
-          />
-        </Fragment>
+      'reduced-motion': row(
+        'reduced-motion',
+        null,
+        <Switch
+          checked={Boolean(settings.reducedMotion)}
+          onChange={(reducedMotion) => void update({ reducedMotion })}
+          aria-label="减少动画"
+        />,
       ),
       'hardware-acceleration': (
         <Fragment key="hardware-acceleration">
@@ -1560,7 +1482,7 @@ export function SettingsPage({
   // 小标题右边的那句、卡片上面的那条：桌面通知关着时提醒项都不会响；线路存好了要重开才用上。
   const sectionNotes: Partial<Record<SettingsSectionId, ReactNode>> = {
     reminders: settings?.desktopNotifications === false ? '桌面通知已关闭，以下提醒均不会显示' : undefined,
-    routes: '仅控制连接星芒服务的入口线路',
+    routes: '仅影响当前账号服务的连接线路',
   }
   const sectionLeads: Partial<Record<SettingsSectionId, ReactNode>> = settings
     ? {
