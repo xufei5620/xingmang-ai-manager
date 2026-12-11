@@ -9,6 +9,7 @@ import {
 import type { AiStoredVideoAsset, AiVideoAssetStore, AiVideoOwnedAssetRead, AiVideoOwnedRangeRead } from './ai-video-asset-store'
 import type { ByteRange } from './byte-range'
 import type { CanvasProjectLibrarySource, CanvasProjectStore } from './canvas-project-store'
+import type { AiAssetsChangedEvent } from './ipc-contract'
 
 const projectIdPattern = /^[a-f0-9-]{36}$/
 // How long one look at the project list and at a project folder answers for the main window's library.
@@ -34,6 +35,8 @@ export interface CanvasProjectAssetManagerOptions {
   global: CanvasProjectAssetContext
   create(outputRoot: string): CanvasProjectAssetContext
   onMetadataError?(error: unknown, context: { userId: number; assetId: string; source: 'generated' }): void
+  /** Fires after a committed project asset write so the main window refreshes without waiting for the 5s snapshot TTL. */
+  onAssetChanged?(event: AiAssetsChangedEvent): void
   /** Milliseconds; injected so tests can age the library snapshots. */
   now?: () => number
 }
@@ -90,6 +93,7 @@ export class CanvasProjectAssetManager {
   private readonly global: CanvasProjectAssetContext
   private readonly createContext: CanvasProjectAssetManagerOptions['create']
   private readonly onMetadataError: CanvasProjectAssetManagerOptions['onMetadataError']
+  private readonly onAssetChanged: CanvasProjectAssetManagerOptions['onAssetChanged']
   private readonly contexts = new Map<string, Promise<CanvasProjectAssetContext>>()
   private readonly locations = new Map<string, string | null>()
   private readonly now: () => number
@@ -104,6 +108,7 @@ export class CanvasProjectAssetManager {
     this.global = options.global
     this.createContext = options.create
     this.onMetadataError = options.onMetadataError
+    this.onAssetChanged = options.onAssetChanged
     this.now = options.now ?? Date.now
   }
 
@@ -171,6 +176,21 @@ export class CanvasProjectAssetManager {
     this.librarySourceSnapshots.delete(userId)
   }
 
+  /** Drops cached account-wide library snapshots immediately after any asset write, import, delete, or restore. */
+  invalidateLibrarySnapshots(userId?: number): void {
+    if (userId === undefined) {
+      this.librarySourceSnapshots.clear()
+      this.libraryFolderSnapshots.clear()
+      return
+    }
+    assertUserId(userId)
+    this.librarySourceSnapshots.delete(userId)
+    const prefix = `${userId}:`
+    for (const key of this.libraryFolderSnapshots.keys()) {
+      if (key.startsWith(prefix)) this.libraryFolderSnapshots.delete(key)
+    }
+  }
+
   async prepareProject(userId: number, projectId?: string): Promise<void> {
     if (!projectId) throw new Error('画布项目尚未选择，无法保存生成素材')
     const context = await this.forProject(userId, projectId)
@@ -196,6 +216,7 @@ export class CanvasProjectAssetManager {
     await this.markGenerated(context, userId, asset.assetId, metadata?.prompt)
     this.libraryFolderSnapshots.delete(`${userId}:${projectId}`)
     this.remember(userId, 'image', asset.assetId, projectId, context)
+    this.emitAssetChanged({ mediaType: 'image', reason: 'created', assetId: asset.assetId })
     return asset
   }
 
@@ -206,6 +227,7 @@ export class CanvasProjectAssetManager {
     await this.markGenerated(context, userId, asset.assetId, metadata?.prompt)
     this.libraryFolderSnapshots.delete(`${userId}:${projectId}`)
     this.remember(userId, 'image', asset.assetId, projectId, context)
+    this.emitAssetChanged({ mediaType: 'image', reason: 'created', assetId: asset.assetId })
     return asset
   }
 
@@ -232,6 +254,7 @@ export class CanvasProjectAssetManager {
     await this.markGenerated(context, userId, asset.assetId, metadata.prompt)
     this.libraryFolderSnapshots.delete(`${userId}:${projectId}`)
     this.remember(userId, 'video', asset.assetId, projectId, context)
+    this.emitAssetChanged({ mediaType: 'video', reason: 'created', assetId: asset.assetId })
     return asset
   }
 
@@ -275,7 +298,7 @@ export class CanvasProjectAssetManager {
    * returned, so the read that follows fails with that store's own words, as it did before project folders
    * were looked at.
    */
-  async holderOf(userId: number, kind: 'image' | 'video', assetId: string): Promise<CanvasProjectAssetContext> {
+  async holderOf(userId: number, kind: 'image' | 'video' | 'audio', assetId: string): Promise<CanvasProjectAssetContext> {
     assertUserId(userId)
     try {
       return await this.locate(userId, kind, assetId, async (context) => {
@@ -546,9 +569,18 @@ export class CanvasProjectAssetManager {
     this.locations.set(locationKey(userId, kind, assetId), context === this.global ? null : projectId)
   }
 
+  private emitAssetChanged(event: AiAssetsChangedEvent): void {
+    try {
+      this.onAssetChanged?.(event)
+    } catch {
+      // Never abort a committed asset write if notification fails.
+    }
+  }
+
   private async markGenerated(context: CanvasProjectAssetContext, userId: number, assetId: string, prompt?: string): Promise<void> {
     try {
-      await context.media.setSource(userId, assetId, 'generated', prompt)
+      if (this.onAssetChanged) await context.media.setSource(userId, assetId, 'generated', prompt, { notify: false })
+      else await context.media.setSource(userId, assetId, 'generated', prompt)
     } catch (error) {
       this.onMetadataError?.(error, { userId, assetId, source: 'generated' })
     }
@@ -571,12 +603,13 @@ export function createCanvasProjectAssetContext(
   audios: AiAudioAssetStore,
   metadata: AiAssetMetadataStore,
   trashItem: (filePath: string) => Promise<void>,
+  onChanged?: (event: AiAssetsChangedEvent) => void,
 ): CanvasProjectAssetContext {
   return {
     images,
     videos,
     audios,
     metadata,
-    media: createAiMediaAssetService({ images, videos, audios, metadata, trashItem }),
+    media: createAiMediaAssetService({ images, videos, audios, metadata, trashItem, onChanged }),
   }
 }

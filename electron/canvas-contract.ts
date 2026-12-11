@@ -99,6 +99,10 @@ export interface CanvasHostCapabilities {
     agentExecution: boolean
     byteUpload: boolean
     promptPresetGroups: boolean
+    /** 2A 双仓联合研发能力开关：底部剪辑台底座就绪前保持关闭，避免主仓独立发版露出未就绪入口。 */
+    timelineDock: boolean
+    /** 2A 双仓联合研发能力开关：画布本地流式合片就绪前保持关闭。 */
+    localCompose: boolean
   }
   imageCandidates: { maximum: number }
   videoCandidates: { maximum: number }
@@ -145,6 +149,8 @@ export const desktopCanvasCapabilities: CanvasHostCapabilities = {
     agentExecution: false,
     byteUpload: true,
     promptPresetGroups: false,
+    timelineDock: false,
+    localCompose: false,
   },
   imageCandidates: { maximum: 4 },
   videoCandidates: { maximum: 1 },

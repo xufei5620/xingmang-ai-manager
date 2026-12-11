@@ -48,6 +48,8 @@ describe('desktop canvas capabilities', () => {
     expect(referenceOrder).toBe(true)
     expect(scenarioTemplates).toBe(true)
     expect(routerStrategy).toBe(true)
+    expect(rest.timelineDock).toBe(false)
+    expect(rest.localCompose).toBe(false)
     expect(Object.values(rest).every((enabled) => enabled === false)).toBe(true)
     // Image nodes send 2-4 independent one-image requests (canvas-run-engine.ts).
     expect(desktopCanvasCapabilities.imageCandidates.maximum).toBe(4)

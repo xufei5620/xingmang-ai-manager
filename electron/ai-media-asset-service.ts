@@ -5,6 +5,7 @@ import type { AiAssetLogicalMetadata, AiAssetMetadataStore, AiAssetSource } from
 import { MAXIMUM_INDEXED_ASSETS, type AiAssetIndexEntry } from './ai-asset-index'
 import { assetThumbnailUrl } from './asset-thumbnail'
 import { missingAiAssetMessages, resolveMissingAiAssetMessage } from './ai-asset-missing'
+import type { AiAssetsChangedEvent } from './ipc-contract'
 
 export type AiMediaAssetView = 'all' | 'favorites' | 'recent' | 'trash'
 /**
@@ -250,6 +251,8 @@ export function createAiMediaAssetService(options: {
    * anything real, and so the service never imports Electron's shell.
    */
   trashItem: (filePath: string) => Promise<void>
+  /** Fires after any committed mutation so caches can invalidate and the renderer can refresh immediately. */
+  onChanged?: (event: AiAssetsChangedEvent) => void
 }) {
   // Which store holds an identifier, learned from the library index and from
   // earlier lookups. Rename, favourite, delete and friends arrive with an id
@@ -529,15 +532,25 @@ export function createAiMediaAssetService(options: {
     return options.audios.contextMenu(userId, assetId, authorize)
   }
 
+  function emitChanged(event: AiAssetsChangedEvent): void {
+    try {
+      options.onChanged?.(event)
+    } catch {
+      // 通知失败不得中断已提交的素材写操作。
+    }
+  }
+
   async function rename(userId: number, assetId: string, displayName: string) {
-    await readOwned(userId, assetId)
+    const { kind } = await readAnyKind(userId, assetId)
     const renamed = await options.metadata.rename(userId, assetId, displayName)
+    emitChanged({ mediaType: kind, reason: 'updated', assetId: renamed.assetId })
     return { assetId: renamed.assetId, displayName: renamed.displayName }
   }
 
   async function updateMetadata(userId: number, assetId: string, input: { favorite?: boolean; tags?: string[] }) {
-    await readOwned(userId, assetId)
+    const { kind } = await readAnyKind(userId, assetId)
     const updated = await options.metadata.updatePreferences(userId, assetId, input)
+    emitChanged({ mediaType: kind, reason: 'updated', assetId: updated.assetId })
     return {
       assetId: updated.assetId,
       favorite: updated.favorite === true,
@@ -552,9 +565,18 @@ export function createAiMediaAssetService(options: {
     return { assetId: updated.assetId, lastUsedAt: updated.lastUsedAt as string }
   }
 
-  async function setSource(userId: number, assetId: string, source: AiAssetSource, prompt?: string) {
-    await readOwned(userId, assetId)
+  async function setSource(
+    userId: number,
+    assetId: string,
+    source: AiAssetSource,
+    prompt?: string,
+    changeOptions?: { notify?: boolean },
+  ) {
+    const { kind } = await readAnyKind(userId, assetId)
     const updated = await options.metadata.setSource(userId, assetId, source, prompt)
+    if (changeOptions?.notify !== false) {
+      emitChanged({ mediaType: kind, reason: source === 'imported' ? 'imported' : 'created', assetId: updated.assetId })
+    }
     return { assetId: updated.assetId, source: updated.source as AiAssetSource }
   }
 
@@ -563,14 +585,18 @@ export function createAiMediaAssetService(options: {
    * file, so this is cheap to undo and cannot lose bytes.
    */
   async function softDelete(userId: number, assetId: string) {
-    await readOwned(userId, assetId)
+    const { kind } = await readAnyKind(userId, assetId)
     const deleted = await options.metadata.softDelete(userId, assetId)
+    emitChanged({ mediaType: kind, reason: 'deleted', assetId: deleted.assetId })
     return { assetId: deleted.assetId, deletedAt: deleted.deletedAt as string }
   }
 
-  async function restore(userId: number, assetId: string) {
-    await readOwned(userId, assetId)
+  async function restore(userId: number, assetId: string, changeOptions?: { notify?: boolean }) {
+    const { kind } = await readAnyKind(userId, assetId)
     const restored = await options.metadata.restore(userId, assetId)
+    if (changeOptions?.notify !== false) {
+      emitChanged({ mediaType: kind, reason: 'restored', assetId: restored.assetId })
+    }
     return { assetId: restored.assetId }
   }
 
@@ -607,6 +633,7 @@ export function createAiMediaAssetService(options: {
     // Metadata is dropped last: a record without a file shows as a broken tile,
     // while a file without a record is simply an unnamed asset.
     await options.metadata.forget(userId, assetId)
+    emitChanged({ mediaType: kind, reason: 'purged', assetId })
     return { assetId }
   }
 

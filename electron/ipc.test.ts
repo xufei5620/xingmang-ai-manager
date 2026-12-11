@@ -5556,6 +5556,106 @@ describe('registerIpcHandlers', () => {
     }
   })
 
+  it('adds an owned image, video, or audio to a canvas project only from the trusted app page with validated inputs', async () => {
+    const assetId = 'a'.repeat(43)
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const added = { projectId, projectName: '剪辑素材库', created: false, assetId, mediaType: 'video' as const }
+    const addMediaToCanvasProject = vi.fn(async () => added)
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 7 } } as never)
+    const { dispose } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, {}, { addMediaToCanvasProject })
+    try {
+      const add = electronMocks.handlers.get('canvas:add-project-media')!
+      expect(() => add(trustedEvent('https://attacker.example/'), { mediaType: 'video', assetId, projectId })).toThrow('已拒绝来自非应用页面的操作请求')
+      for (const input of [
+        undefined,
+        { assetId, projectId },
+        { mediaType: 'pdf', assetId, projectId },
+        { mediaType: 'video', assetId, projectId, filePath: 'C:\\a.mp4' },
+        { mediaType: 'audio', assetId, projectId, userId: 8 },
+        { mediaType: 'video', assetId, projectId, newProjectName: '冲突' },
+      ]) {
+        expect(() => add(trustedEvent(), input)).toThrow('添加到画布的请求格式错误')
+      }
+      expect(addMediaToCanvasProject).not.toHaveBeenCalled()
+
+      await expect(add(trustedEvent(), { mediaType: 'video', assetId, projectId })).resolves.toEqual(added)
+      expect(addMediaToCanvasProject).toHaveBeenLastCalledWith(7, { mediaType: 'video', assetId, projectId })
+      await expect(add(trustedEvent(), { mediaType: 'audio', assetId, newProjectName: ' 配乐项目 ' })).resolves.toEqual(added)
+      expect(addMediaToCanvasProject).toHaveBeenLastCalledWith(7, { mediaType: 'audio', assetId, newProjectName: '配乐项目' })
+
+      vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false } as never)
+      expect(() => add(trustedEvent(), { mediaType: 'video', assetId, projectId })).toThrow('请先登录星芒账号')
+      expect(addMediaToCanvasProject).toHaveBeenCalledTimes(2)
+    } finally {
+      dispose()
+    }
+
+    const bare = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountServiceStub())
+    try {
+      expect(() => electronMocks.handlers.get('canvas:add-project-media')!(trustedEvent(), { mediaType: 'video', assetId, projectId })).toThrow('暂时无法添加到画布，请稍后重试。')
+    } finally {
+      bare.dispose()
+    }
+  })
+
+  it('registers all 6 streaming media IPC handlers behind sender trust checks and broadcasts asset change on finish', async () => {
+    const clipId = 'c'.repeat(43)
+    const musicId = 'm'.repeat(43)
+    const finishedId = 'f'.repeat(43)
+    const notifyAiAssetsChanged = vi.fn()
+    const writeChunk = vi.fn(async (position: number, bytes: Buffer) => ({ writtenBytes: bytes.byteLength, totalBytes: position + bytes.byteLength }))
+    const finish = vi.fn(async () => ({ assetId: finishedId, localUrl: `xingmang-asset://video/${finishedId}`, mimeType: 'video/mp4' as const, fileName: 'out.mp4', width: 1280, height: 720, durationSeconds: 5 }))
+    const abort = vi.fn(async () => undefined)
+    const videoAssets = {
+      readOwned: vi.fn(),
+      storeComposed: vi.fn(),
+      resolveOwnedFilePath: vi.fn(),
+      saveAs: vi.fn(),
+      readOwnedRange: vi.fn(async () => ({ asset: { mimeType: 'video/mp4' as const }, totalBytes: 100, bytes: Buffer.from('abcd') })),
+      beginComposedWrite: vi.fn(async () => ({ assetId: finishedId, maximumBytes: 512 * 1024 * 1024, maximumChunkBytes: 4 * 1024 * 1024, writeChunk, finish, abort })),
+    }
+    const audioAssets = {
+      storeLocalFile: vi.fn(),
+      readOwned: vi.fn(),
+      readOwnedRange: vi.fn(async () => ({ asset: { mimeType: 'audio/mpeg' as const }, totalBytes: 50, bytes: Buffer.from('xy') })),
+    }
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 7 } } as never)
+    const { dispose } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, {}, {
+      videoAssets,
+      audioAssets,
+      notifyAiAssetsChanged,
+    })
+    try {
+      const readClipRange = electronMocks.handlers.get('video:read-clip-range')!
+      const readMusicRange = electronMocks.handlers.get('video-studio:read-music-range')!
+      const beginExport = electronMocks.handlers.get('video-studio:begin-export')!
+      const writeExportChunk = electronMocks.handlers.get('video-studio:write-export-chunk')!
+      const finishExport = electronMocks.handlers.get('video-studio:finish-export')!
+      const abortExport = electronMocks.handlers.get('video-studio:abort-export')!
+
+      for (const handler of [readClipRange, readMusicRange, beginExport, writeExportChunk, finishExport, abortExport]) {
+        expect(() => handler(trustedEvent('https://attacker.example/'))).toThrow('已拒绝来自非应用页面的操作请求')
+      }
+
+      const event = trustedEvent()
+      await expect(readClipRange(event, { assetId: clipId, start: 0, end: 4 })).resolves.toMatchObject({ totalBytes: 100, mimeType: 'video/mp4' })
+      await expect(readMusicRange(event, { assetId: musicId, start: 0, end: 2 })).resolves.toMatchObject({ totalBytes: 50, mimeType: 'audio/mpeg' })
+
+      const started = await beginExport(event) as { sessionId: string }
+      await expect(writeExportChunk(event, { sessionId: started.sessionId, position: 0, bytes: new Uint8Array([1, 2, 3]) })).resolves.toEqual({ writtenBytes: 3, totalBytes: 3 })
+      await expect(finishExport(event, started.sessionId)).resolves.toMatchObject({ assetId: finishedId, width: 1280, height: 720, durationSeconds: 5 })
+      expect(notifyAiAssetsChanged).toHaveBeenCalledWith({ mediaType: 'video', reason: 'created', assetId: finishedId })
+
+      const second = await beginExport(event) as { sessionId: string }
+      await expect(abortExport(event, second.sessionId)).resolves.toEqual({ aborted: true })
+      expect(abort).toHaveBeenCalledTimes(1)
+    } finally {
+      dispose()
+    }
+  })
+
   it('makes a blank canvas project for the signed-in account only, taking nothing from the page', async () => {
     const created = { projectId: '11111111-1111-4111-8111-111111111111', projectName: '未命名画布 11 月 27 日 14:30' }
     const createCanvasProject = vi.fn(async () => created)
@@ -11100,6 +11200,8 @@ describe('IPC channel log and account policies', () => {
       'antigravity:switch-source',
       // 「添加到画布」：图片和项目都按当前账号认，抄进的是当前账号的项目。
       'canvas:add-project-image',
+      // 「添加到画布」（多模态）：图片、视频、音频和项目都按当前账号认，仅主窗口单向调用。
+      'canvas:add-project-media',
       // 「新建画布」：建在当前账号名下。
       'canvas:create-project',
       // 「创作」左边那一列里的画布项目：列的是当前账号的，打开时编号也在当前账号的项目里认。
@@ -11118,14 +11220,19 @@ describe('IPC channel log and account policies', () => {
       'library:list',
       'tools:check-models',
       // 出视频、分镜和作品库：凭据和作品都按当前账号找。
+      'video-studio:begin-export',
+      'video-studio:finish-export',
       'video-studio:pick-music',
       'video-studio:plan',
       'video-studio:read-music',
+      'video-studio:read-music-range',
       'video-studio:store-export',
+      'video-studio:write-export-chunk',
       'video:cancel',
       'video:generate',
       'video:open',
       'video:read-clip',
+      'video:read-clip-range',
       'video:resume',
       'video:save-as',
     ])
@@ -11207,10 +11314,13 @@ describe('IPC channel log and account policies', () => {
         'update:get-state',
         'update:startup',
         'video-studio:read-music',
+        'video-studio:read-music-range',
         'video-studio:read-projects',
+        'video-studio:write-export-chunk',
         'video-studio:write-projects',
         'video:cancel',
         'video:read-clip',
+        'video:read-clip-range',
         'window:report-activity',
         'window:set-mode',
         'window:set-theme',
