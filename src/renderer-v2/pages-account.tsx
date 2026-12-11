@@ -1673,17 +1673,17 @@ function AccountInvite({
         <h2>返利如何获得与使用</h2>
         <ol className="v2-acct-invite-steps">
           <li className="v2-acct-invite-step">
-            <span className="v2-acct-invite-step-no">STEP 01</span>
+            <span className="v2-acct-invite-step-no">01</span>
             <strong>分享邀请码或链接</strong>
             <p>好友通过链接注册，或注册时填写您的邀请码，即可绑定。</p>
           </li>
           <li className="v2-acct-invite-step">
-            <span className="v2-acct-invite-step-no">STEP 02</span>
+            <span className="v2-acct-invite-step-no">02</span>
             <strong>好友充值计入返利</strong>
             <p>{rebatePercent !== null ? `好友每笔充值到账后，按 ${rebatePercent}% 比例计入返利。` : '好友每笔充值到账后，按当前账号的返利比例计入返利。'}</p>
           </li>
           <li className="v2-acct-invite-step">
-            <span className="v2-acct-invite-step-no">STEP 03</span>
+            <span className="v2-acct-invite-step-no">03</span>
             <strong>转入账户余额</strong>
             <p>返利可在上方点击「转入余额」转入账户余额，用于调用模型和工具。</p>
           </li>
