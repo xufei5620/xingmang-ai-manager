@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import {
   Background,
   BackgroundVariant,
@@ -311,6 +311,17 @@ export interface CanvasStageProps {
   onCreateNewShot: () => void
   onAutoLayout: () => void
   layoutKey?: string
+  toastMessage?: string | null
+}
+
+function estimateNodeBox(node: Node<StudioNodeData>): { width: number; height: number } {
+  if (node.measured?.width && node.measured?.height) {
+    return { width: node.measured.width, height: node.measured.height }
+  }
+  if (node.data.kind === 'zone') return { width: 256, height: 122 }
+  if (node.data.kind === 'reference') return { width: 268, height: 222 }
+  if (node.data.kind === 'character') return { width: 268, height: 264 }
+  return { width: 282, height: 282 }
 }
 
 function CanvasInner({
@@ -329,50 +340,90 @@ function CanvasInner({
   onCreateNewShot,
   onAutoLayout,
   layoutKey,
+  toastMessage,
 }: CanvasStageProps) {
   const reactFlow = useReactFlow()
+  const stageRef = useRef<HTMLDivElement | null>(null)
+  const nodesRef = useRef(nodes)
+  nodesRef.current = nodes
   const [navMode, setNavMode] = useState<'select' | 'pan'>('select')
-  const [zoomPercent, setZoomPercent] = useState(72)
+  const [zoomPercent, setZoomPercent] = useState(66)
   const [pulsingNodeId, setPulsingNodeId] = useState<string | null>(null)
-  const [minimapOpen, setMinimapOpen] = useState(() => window.innerWidth > 1360)
+  // 1440 与 1280 均默认收起缩略地图为左下角磨砂微按钮，展开时锚定右下角安全区绝不盖住角色/首尾帧节点
+  const [minimapOpen, setMinimapOpen] = useState(false)
 
   const fitCanvasSafely = useCallback(
-    (duration = 320) => {
-      void reactFlow.fitView({ padding: 0.2, duration: 0 }).then(() => {
-        const vp = reactFlow.getViewport()
-        // 视口温和上抬 10px，既避开底部 56px 悬浮工具岛，也留足画布上沿呼吸空间
-        void reactFlow.setViewport(
-          { x: vp.x, y: vp.y - 10, zoom: Math.min(vp.zoom, 0.94) },
-          { duration },
-        )
-        setZoomPercent(Math.round(Math.min(vp.zoom, 0.94) * 100))
-      })
+    (duration = 300) => {
+      const el = stageRef.current
+      const list = nodesRef.current
+      if (!el || list.length === 0) return
+      const stageW = el.clientWidth
+      const stageH = el.clientHeight
+      if (stageW < 120 || stageH < 120) return
+
+      let minX = Infinity
+      let minY = Infinity
+      let maxX = -Infinity
+      let maxY = -Infinity
+      for (const node of list) {
+        const box = estimateNodeBox(node)
+        minX = Math.min(minX, node.position.x)
+        minY = Math.min(minY, node.position.y)
+        maxX = Math.max(maxX, node.position.x + box.width)
+        maxY = Math.max(maxY, node.position.y + box.height)
+      }
+
+      const contentW = Math.max(1, maxX - minX)
+      const contentH = Math.max(1, maxY - minY)
+
+      // 精确扣除顶部提示条安全区（48px）与底部悬浮工具岛安全区（76px），保证全分辨率首帧 0 遮挡
+      const topSafe = 48
+      const bottomSafe = 76
+      const sideSafe = stageW <= 1080 ? 18 : 26
+      const availW = Math.max(180, stageW - sideSafe * 2)
+      const availH = Math.max(140, stageH - topSafe - bottomSafe)
+
+      const zoom = Math.min(0.94, Math.max(0.25, Math.min(availW / contentW, availH / contentH)))
+      const x = sideSafe + (availW - contentW * zoom) / 2 - minX * zoom
+      const y = topSafe + (availH - contentH * zoom) / 2 - minY * zoom
+
+      void reactFlow.setViewport({ x, y, zoom }, { duration })
+      setZoomPercent(Math.round(zoom * 100))
     },
     [reactFlow],
   )
 
   useEffect(() => {
-    const timer = window.setTimeout(() => fitCanvasSafely(0), 120)
-    return () => window.clearTimeout(timer)
+    const t1 = window.setTimeout(() => fitCanvasSafely(0), 60)
+    const t2 = window.setTimeout(() => fitCanvasSafely(0), 260)
+    return () => {
+      window.clearTimeout(t1)
+      window.clearTimeout(t2)
+    }
   }, [fitCanvasSafely, layoutKey])
 
   useEffect(() => {
-    function onResize() {
-      if (window.innerWidth <= 1360) setMinimapOpen(false)
-      fitCanvasSafely(0)
+    const el = stageRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    let timer = 0
+    const ro = new ResizeObserver(() => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => fitCanvasSafely(0), 90)
+    })
+    ro.observe(el)
+    return () => {
+      window.clearTimeout(timer)
+      ro.disconnect()
     }
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
   }, [fitCanvasSafely])
 
   useEffect(() => {
     if (!focusRequest) return
     const targetNode = nodes.find((item) => item.id === focusRequest.nodeId)
     if (!targetNode) return
-    const width = targetNode.measured?.width ?? 272
-    const height = targetNode.measured?.height ?? 248
-    void reactFlow.setCenter(targetNode.position.x + width / 2, targetNode.position.y + height / 2, {
-      zoom: 0.92,
+    const box = estimateNodeBox(targetNode)
+    void reactFlow.setCenter(targetNode.position.x + box.width / 2, targetNode.position.y + box.height / 2, {
+      zoom: 0.9,
       duration: 520,
     })
     setPulsingNodeId(focusRequest.nodeId)
@@ -398,7 +449,7 @@ function CanvasInner({
         selectedNodeId,
       }}
     >
-      <div className="canvas-stage">
+      <div className="canvas-stage" ref={stageRef}>
         <ReactFlow
           nodes={nodes}
           edges={edges}
@@ -412,8 +463,6 @@ function CanvasInner({
           selectionOnDrag={navMode === 'select'}
           panOnScroll
           zoomOnScroll
-          fitView
-          fitViewOptions={{ padding: 0.16 }}
           minZoom={0.25}
           maxZoom={1.85}
           defaultEdgeOptions={{
@@ -425,7 +474,7 @@ function CanvasInner({
           <Background variant={BackgroundVariant.Dots} gap={22} size={1.25} className="xm-canvas-bg" />
           {minimapOpen ? (
             <MiniMap
-              position="bottom-left"
+              position="bottom-right"
               pannable
               zoomable
               className="xm-minimap"
@@ -453,22 +502,30 @@ function CanvasInner({
               <X size={11} />
             </button>
           </div>
-        ) : (
-          <button
-            type="button"
-            className="minimap-toggle-pill"
-            onClick={() => setMinimapOpen(true)}
-            title="展开画布缩略导航地图"
-          >
-            <MapIcon size={13} />
-            <span>地图</span>
-          </button>
-        )}
+        ) : null}
+
+        <button
+          type="button"
+          className={`minimap-toggle-pill ${minimapOpen ? 'is-open' : ''}`}
+          onClick={() => setMinimapOpen((prev) => !prev)}
+          aria-pressed={minimapOpen}
+          title={minimapOpen ? '收起右下角画布缩略导航' : '展开画布缩略导航地图'}
+        >
+          <MapIcon size={13} />
+          <span>地图</span>
+        </button>
 
         <div className="canvas-corner-hint">
           <Sparkles size={12} />
           <span>无限空间编排 · 点轨道片段自动居中聚焦对应镜头</span>
         </div>
+
+        {toastMessage ? (
+          <div className="studio-toast is-in-canvas" role="status" aria-live="polite">
+            <span className="studio-toast-dot" />
+            <span>{toastMessage}</span>
+          </div>
+        ) : null}
 
         <div className="liquid-glass-island" role="toolbar" aria-label="画布悬浮工具岛">
           <button

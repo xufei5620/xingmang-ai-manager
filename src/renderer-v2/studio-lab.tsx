@@ -109,6 +109,8 @@ export function StudioLabApp() {
   const [playhead, setPlayhead] = useState(1.2)
   const [isPlaying, setIsPlaying] = useState(false)
   const [playbackRate, setPlaybackRate] = useState(1)
+  const [muted, setMuted] = useState(false)
+  const [loopEnabled, setLoopEnabled] = useState(true)
   const [pipOpen, setPipOpen] = useState(false)
 
   const [balanceUsd, setBalanceUsd] = useState(INITIAL_BALANCE_USD)
@@ -297,7 +299,7 @@ export function StudioLabApp() {
     return () => window.clearInterval(interval)
   }, [showToast])
 
-  // Playback engine (60fps smooth timeline playhead progression with J/K/L playbackRate)
+  // Playback engine (60fps smooth timeline playhead progression with J/K/L rate & loop control)
   useEffect(() => {
     if (!isPlaying) return
     let lastTs = performance.now()
@@ -309,8 +311,13 @@ export function StudioLabApp() {
       setPlayhead((prev) => {
         if (totalDuration <= 0) return 0
         const next = prev + dt * playbackRate
-        if (next >= totalDuration) return 0
+        if (next >= totalDuration) {
+          if (loopEnabled) return 0
+          setIsPlaying(false)
+          return totalDuration
+        }
         if (next <= 0) {
+          if (loopEnabled && playbackRate < 0) return totalDuration
           setIsPlaying(false)
           setPlaybackRate(1)
           return 0
@@ -322,7 +329,7 @@ export function StudioLabApp() {
 
     rafId = window.requestAnimationFrame(step)
     return () => window.cancelAnimationFrame(rafId)
-  }, [isPlaying, playbackRate, totalDuration])
+  }, [isPlaying, loopEnabled, playbackRate, totalDuration])
 
   // Keep playhead within totalDuration on sequence changes
   useEffect(() => {
@@ -333,12 +340,40 @@ export function StudioLabApp() {
     setIsPlaying((prev) => {
       const next = !prev
       if (next) {
-        setPlaybackRate(1)
+        if (playbackRate <= 0) setPlaybackRate(1)
+        if (playhead >= totalDuration - 0.05 && totalDuration > 0) setPlayhead(0)
         if (viewMode === 0) setPipOpen(true)
       }
       return next
     })
-  }, [viewMode])
+  }, [playbackRate, playhead, totalDuration, viewMode])
+
+  const handleCyclePlaybackRate = useCallback(() => {
+    const steps = [0.5, 1, 1.5, 2]
+    setPlaybackRate((prev) => {
+      if (prev < 0) return 1
+      const idx = steps.indexOf(prev)
+      const next = steps[(idx + 1) % steps.length]
+      showToast(`播放倍速已切换为 ${next}×`)
+      return next
+    })
+  }, [showToast])
+
+  const handleToggleMute = useCallback(() => {
+    setMuted((prev) => {
+      const next = !prev
+      showToast(next ? '已静音监视器监听音轨' : '已恢复监视器监听音量')
+      return next
+    })
+  }, [showToast])
+
+  const handleToggleLoop = useCallback(() => {
+    setLoopEnabled((prev) => {
+      const next = !prev
+      showToast(next ? '已开启循环播放' : '已切换为播完即停')
+      return next
+    })
+  }, [showToast])
 
   const handleChangeViewMode = useCallback((nextMode: StudioViewMode) => {
     setViewMode(nextMode)
@@ -1269,7 +1304,8 @@ export function StudioLabApp() {
                 onSelectNodeTake={handleSelectNodeTake}
                 onCreateNewShot={handleCreateNewShot}
                 onAutoLayout={handleAutoLayout}
-                layoutKey={`${viewMode}-${directorCollapsed}`}
+                layoutKey={`${viewMode}-${directorCollapsed}-${dockHeight}`}
+                toastMessage={toastMessage}
               />
 
               {/* Mode 0 Floating PiP Monitor (360x202) */}
@@ -1280,9 +1316,14 @@ export function StudioLabApp() {
                     playhead={playhead}
                     isPlaying={isPlaying}
                     playbackRate={playbackRate}
+                    muted={muted}
+                    loopEnabled={loopEnabled}
                     variant="pip"
                     onTogglePlay={handleTogglePlay}
                     onSeek={setPlayhead}
+                    onCyclePlaybackRate={handleCyclePlaybackRate}
+                    onToggleMute={handleToggleMute}
+                    onToggleLoop={handleToggleLoop}
                     onClosePip={() => {
                       setIsPlaying(false)
                       setPipOpen(false)
@@ -1309,8 +1350,13 @@ export function StudioLabApp() {
             playhead={playhead}
             isPlaying={isPlaying}
             playbackRate={playbackRate}
+            muted={muted}
+            loopEnabled={loopEnabled}
             onTogglePlay={handleTogglePlay}
             onSeek={setPlayhead}
+            onCyclePlaybackRate={handleCyclePlaybackRate}
+            onToggleMute={handleToggleMute}
+            onToggleLoop={handleToggleLoop}
             selectedClipId={selectedClipId}
             onSelectClip={handleSelectClip}
             activeTool={activeTool}
@@ -1349,8 +1395,9 @@ export function StudioLabApp() {
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
-      {toastMessage ? (
-        <div className="studio-toast" role="status" aria-live="polite">
+      {/* 态 2（全屏多轨无画布时）将轻提示胶囊锚定在顶栏正下方居中，永不压盖任何时间轴轨道文字与波形 */}
+      {viewMode === 2 && toastMessage ? (
+        <div className="studio-toast is-top-center" role="status" aria-live="polite">
           <span className="studio-toast-dot" />
           <span>{toastMessage}</span>
         </div>

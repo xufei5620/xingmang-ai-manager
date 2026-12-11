@@ -7,8 +7,11 @@ import {
   GripHorizontal,
   Pause,
   Play,
+  Repeat,
   SkipBack,
   SkipForward,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react'
 import { renderMonitorFrame } from './frame-renderer'
@@ -25,9 +28,14 @@ export interface MonitorPanelProps {
   playhead: number
   isPlaying: boolean
   playbackRate?: number
+  muted?: boolean
+  loopEnabled?: boolean
   variant: 'dock' | 'stage' | 'pip'
   onTogglePlay: () => void
   onSeek: (nextTime: number) => void
+  onCyclePlaybackRate?: () => void
+  onToggleMute?: () => void
+  onToggleLoop?: () => void
   onChangeSubtitlePosition?: (pos: SubtitlePosition) => void
   onClosePip?: () => void
 }
@@ -84,9 +92,14 @@ export function MonitorPanel({
   playhead,
   isPlaying,
   playbackRate = 1,
+  muted = false,
+  loopEnabled = true,
   variant,
   onTogglePlay,
   onSeek,
+  onCyclePlaybackRate,
+  onToggleMute,
+  onToggleLoop,
   onChangeSubtitlePosition,
   onClosePip,
 }: MonitorPanelProps) {
@@ -305,14 +318,52 @@ export function MonitorPanel({
         </div>
 
         <div className="monitor-timecode-group">
-          {isPlaying && playbackRate !== 1 ? (
-            <span className="monitor-rate-chip mono-num">
-              {playbackRate < 0 ? `${playbackRate}x 倒放` : `${playbackRate}x`}
-            </span>
-          ) : null}
-          <div className="monitor-timecode mono-num">
+          <div
+            className="monitor-timecode mono-num"
+            title={`${formatTimecode(playhead)} / ${formatTimecode(totalDuration)}`}
+          >
             <strong>{formatTimecode(playhead)}</strong>
-            <span> / {formatTimecode(totalDuration)}</span>
+            <span className="monitor-total-tc"> / {formatTimecode(totalDuration)}</span>
+          </div>
+
+          <div className="monitor-transport-extras">
+            {onCyclePlaybackRate ? (
+              <button
+                type="button"
+                className={`monitor-rate-chip mono-num ${playbackRate !== 1 ? 'is-shifted' : ''}`}
+                onClick={onCyclePlaybackRate}
+                title="点击循环切换播放倍速（0.5× / 1× / 1.5× / 2×，与 J/K/L 同步）"
+                aria-label={`当前播放倍速 ${playbackRate} 倍，点击切换`}
+              >
+                {playbackRate < 0 ? `${playbackRate}× 倒` : `${playbackRate}×`}
+              </button>
+            ) : null}
+
+            {onToggleLoop ? (
+              <button
+                type="button"
+                className={`transport-mini-btn ${loopEnabled ? 'is-active' : ''}`}
+                aria-pressed={loopEnabled}
+                onClick={onToggleLoop}
+                title={loopEnabled ? '循环播放已开启（点击关闭）' : '循环播放已关闭（点击开启）'}
+                aria-label="切换循环播放"
+              >
+                <Repeat size={12} />
+              </button>
+            ) : null}
+
+            {onToggleMute ? (
+              <button
+                type="button"
+                className={`transport-mini-btn ${muted ? 'is-muted' : ''}`}
+                aria-pressed={muted}
+                onClick={onToggleMute}
+                title={muted ? '已静音（点击恢复监听音量）' : '点击静音监听'}
+                aria-label={muted ? '取消静音' : '静音'}
+              >
+                {muted ? <VolumeX size={12} /> : <Volume2 size={12} />}
+              </button>
+            ) : null}
           </div>
         </div>
       </div>

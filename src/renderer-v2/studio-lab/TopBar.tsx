@@ -160,7 +160,8 @@ export function TopBar({
       <div className="topbar-left">
         <nav className="lab-switcher" aria-label="样板间快捷切换">
           <a className="lab-link" href="/src/renderer-v2/testing/app.html" title="前往主窗口预览">
-            <span>主窗口</span>
+            <span className="topbar-narrow-hide">主窗口</span>
+            <span className="topbar-narrow-show">主窗</span>
             <ExternalLink size={11} className="topbar-ext-icon" />
           </a>
           <a className="lab-link is-current" href="/src/renderer-v2/studio-lab.html" aria-current="page">
@@ -239,9 +240,11 @@ export function TopBar({
             aria-selected={viewMode === 0}
             className={`seg-btn ${viewMode === 0 ? 'is-active' : ''}`}
             onClick={() => onChangeViewMode(0)}
+            title="画布专注（态 0）"
           >
             <LayoutGrid size={13} />
-            <span>画布专注</span>
+            <span className="topbar-narrow-hide">画布专注</span>
+            <span className="topbar-narrow-show">画布</span>
           </button>
           <button
             type="button"
@@ -249,9 +252,11 @@ export function TopBar({
             aria-selected={viewMode === 1}
             className={`seg-btn ${viewMode === 1 ? 'is-active' : ''}`}
             onClick={() => onChangeViewMode(1)}
+            title="共屏精剪（态 1）"
           >
             <Layers size={13} />
-            <span>共屏精剪</span>
+            <span className="topbar-narrow-hide">共屏精剪</span>
+            <span className="topbar-narrow-show">共屏</span>
           </button>
           <button
             type="button"
@@ -259,9 +264,11 @@ export function TopBar({
             aria-selected={viewMode === 2}
             className={`seg-btn ${viewMode === 2 ? 'is-active' : ''}`}
             onClick={() => onChangeViewMode(2)}
+            title="全屏多轨（态 2）"
           >
             <Film size={13} />
-            <span>全屏多轨</span>
+            <span className="topbar-narrow-hide">全屏多轨</span>
+            <span className="topbar-narrow-show">多轨</span>
           </button>
           <kbd className="seg-kbd" title="按 Tab 快速在三态视图间循环切换">Tab</kbd>
         </div>
@@ -274,30 +281,33 @@ export function TopBar({
             className={`seg-btn seg-compact ${themePreset === 'light' ? 'is-active' : ''}`}
             onClick={() => onChangeThemePreset('light')}
             title="温润米白（浅色晨曦金）"
+            aria-label="温润米白"
           >
             <Sun size={12} />
             <span className="topbar-label-full">温润米白</span>
-            <span className="topbar-label-short">米白</span>
+            <span className="topbar-label-short topbar-narrow-hide">米白</span>
           </button>
           <button
             type="button"
             className={`seg-btn seg-compact ${themePreset === 'dark' ? 'is-active' : ''}`}
             onClick={() => onChangeThemePreset('dark')}
             title="深炭黑（黑金质感）"
+            aria-label="深炭黑"
           >
             <Moon size={12} />
             <span className="topbar-label-full">深炭黑</span>
-            <span className="topbar-label-short">深炭</span>
+            <span className="topbar-label-short topbar-narrow-hide">深炭</span>
           </button>
           <button
             type="button"
             className={`seg-btn seg-compact ${isHighContrast ? 'is-active' : ''}`}
             onClick={() => onChangeThemePreset(themePreset === 'hc-dark' ? 'hc-light' : 'hc-dark')}
             title="高对比度（再次点击可切换深/浅高对比）"
+            aria-label="高对比度"
           >
             <Contrast size={12} />
             <span className="topbar-label-full">高对比度</span>
-            <span className="topbar-label-short">高对比</span>
+            <span className="topbar-label-short topbar-narrow-hide">高对比</span>
           </button>
         </div>
 
@@ -315,7 +325,7 @@ export function TopBar({
             {runningTask ? (
               <span className="xm-shiny-text">
                 <span className="topbar-label-full">生成中 </span>
-                <span className="topbar-label-short">生成 </span>
+                <span className="topbar-label-short topbar-narrow-hide">生成 </span>
                 {runningCount}/{Math.max(6, totalShotsCount)} · {Math.round(runningTask.progress)}%
               </span>
             ) : failedCount > 0 ? (
@@ -440,7 +450,8 @@ export function TopBar({
         >
           <Download size={14} />
           <span className="topbar-label-full">本机免费导出 MP4</span>
-          <span className="topbar-label-short">导出 MP4</span>
+          <span className="topbar-label-short topbar-narrow-hide">导出 MP4</span>
+          <span className="topbar-narrow-show">导出</span>
         </button>
       </div>
     </header>

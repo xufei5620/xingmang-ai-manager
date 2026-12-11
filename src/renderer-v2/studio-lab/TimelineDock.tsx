@@ -99,8 +99,13 @@ export interface TimelineDockProps {
   playhead: number
   isPlaying: boolean
   playbackRate?: number
+  muted?: boolean
+  loopEnabled?: boolean
   onTogglePlay: () => void
   onSeek: (nextTime: number) => void
+  onCyclePlaybackRate: () => void
+  onToggleMute: () => void
+  onToggleLoop: () => void
   selectedClipId: string | null
   onSelectClip: (clipId: string, nodeId: string, clipStartSec: number) => void
   activeTool: TimelineTool
@@ -156,8 +161,13 @@ export function TimelineDock({
   playhead,
   isPlaying,
   playbackRate = 1,
+  muted = false,
+  loopEnabled = true,
   onTogglePlay,
   onSeek,
+  onCyclePlaybackRate,
+  onToggleMute,
+  onToggleLoop,
   selectedClipId,
   onSelectClip,
   activeTool,
@@ -187,7 +197,8 @@ export function TimelineDock({
   const dropIndicatorRef = useRef<{ insertIndex: number; xPx: number } | null>(null)
   const [editingSubClipId, setEditingSubClipId] = useState<string | null>(null)
   const [editingSubOrigin, setEditingSubOrigin] = useState('')
-  const [poolCollapsed, setPoolCollapsed] = useState(false)
+  const [poolCollapsed, setPoolCollapsed] = useState(() => window.innerWidth <= 1180)
+  const [isResizingDock, setIsResizingDock] = useState(false)
   const [bladeHoverX, setBladeHoverX] = useState<{ clipId: string; localX: number } | null>(null)
   const tracksScrollRef = useRef<HTMLDivElement | null>(null)
   const rulerRef = useRef<HTMLDivElement | null>(null)
@@ -264,14 +275,16 @@ export function TimelineDock({
     event.preventDefault()
     const startY = event.clientY
     const startHeight = dockHeight
+    setIsResizingDock(true)
 
     function onMove(moveEvent: MouseEvent) {
       const dy = startY - moveEvent.clientY
-      const clamped = Math.min(540, Math.max(248, startHeight + dy))
+      const clamped = Math.min(540, Math.max(244, startHeight + dy))
       onResizeDockHeight(clamped)
     }
 
     function onUp() {
+      setIsResizingDock(false)
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
@@ -378,10 +391,17 @@ export function TimelineDock({
     }
   }
 
-  // 态 0：48px 极简成片条
+  // 态 0：48px 极简成片条（顶缘双击可快速展开至共屏态 1）
   if (viewMode === 0) {
     return (
-      <footer className="timeline-dock is-mode-0" aria-label="极简成片条">
+      <footer
+        className="timeline-dock is-mode-0"
+        aria-label="极简成片条"
+        onDoubleClick={(event) => {
+          if ((event.target as HTMLElement | null)?.closest('button')) return
+          onChangeViewMode(1)
+        }}
+      >
         <div className="mode0-left">
           <button
             type="button"
@@ -464,7 +484,8 @@ export function TimelineDock({
                 onClick={() => onChangeSequenceId(seq.id)}
                 title={seq.name}
               >
-                <span>{seq.shortLabel}</span>
+                <span className="tl-seq-full">{seq.shortLabel}</span>
+                <span className="tl-seq-narrow">{seq.aspect}</span>
               </button>
             ))}
           </div>
@@ -479,7 +500,7 @@ export function TimelineDock({
               title="选择与拖边裁剪工具 (V)"
             >
               <MousePointer2 size={13} />
-              <span>选择</span>
+              <span className="tl-tool-text">选择</span>
               <kbd>V</kbd>
             </button>
             <button
@@ -489,7 +510,7 @@ export function TimelineDock({
               title="切刀分割工具 (C)：点击视频片段一刀切开"
             >
               <Scissors size={13} />
-              <span>切刀</span>
+              <span className="tl-tool-text">切刀</span>
               <kbd>C</kbd>
             </button>
             <button
@@ -499,7 +520,7 @@ export function TimelineDock({
               title="磁吸对齐开关 (S)"
             >
               <Magnet size={13} />
-              <span>吸附</span>
+              <span className="tl-tool-text">吸附</span>
               <kbd>S</kbd>
             </button>
           </div>
@@ -914,7 +935,7 @@ export function TimelineDock({
             </div>
 
             {/* Track A1: Voice / Original Audio Waveform (Header separated from waveform, B-04) */}
-            <div className="tl-lane is-voice">
+            <div className={`tl-lane is-voice ${muted ? 'is-muted-lane' : ''}`}>
               {clipLayouts.map(({ clip, startSec }) => {
                 const leftPx = startSec * pxPerSec
                 const effectiveW = Math.max(44, getEffectiveClipDuration(clip) * pxPerSec - 2)
@@ -947,7 +968,7 @@ export function TimelineDock({
             </div>
 
             {/* Track A2: Background Music + Fade-out Ramp (Header separated from waveform, B-04) */}
-            <div className="tl-lane is-bgm">
+            <div className={`tl-lane is-bgm ${muted ? 'is-muted-lane' : ''}`}>
               <div className="tl-audio-clip is-bgm" style={{ left: '0px', width: `${bgmWidthPx}px` }}>
                 <div className="tl-audio-header">
                   <span className="tl-audio-label">
@@ -1062,7 +1083,7 @@ export function TimelineDock({
         )
       : null
 
-  // 态 1：约 38% 高度紧凑共屏
+  // 态 1：约 38% 高度紧凑共屏（悬停星芒金微光分隔条，双击快切全屏多轨）
   if (viewMode === 1) {
     return (
       <section
@@ -1071,13 +1092,19 @@ export function TimelineDock({
         aria-label="底部时间轴剪辑坞"
       >
         <div
-          className="dock-resize-handle"
+          className={`dock-resize-handle ${isResizingDock ? 'is-resizing' : ''}`}
           onMouseDown={startDockResize}
-          title="上下拖动调节时间轴高度"
+          onDoubleClick={() => onChangeViewMode(2)}
+          title="上下拖动调节高度 · 双击快速切换全屏多轨"
           role="separator"
           aria-orientation="horizontal"
         >
-          <span className="dock-resize-pill" />
+          <span className="dock-resize-line" aria-hidden="true" />
+          <span className="dock-resize-pill" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+          </span>
         </div>
 
         <div className="mode1-split">
@@ -1087,9 +1114,14 @@ export function TimelineDock({
               playhead={playhead}
               isPlaying={isPlaying}
               playbackRate={playbackRate}
+              muted={muted}
+              loopEnabled={loopEnabled}
               variant="dock"
               onTogglePlay={onTogglePlay}
               onSeek={onSeek}
+              onCyclePlaybackRate={onCyclePlaybackRate}
+              onToggleMute={onToggleMute}
+              onToggleLoop={onToggleLoop}
             />
           </div>
           {tracksWorkspace}
@@ -1178,9 +1210,14 @@ export function TimelineDock({
             playhead={playhead}
             isPlaying={isPlaying}
             playbackRate={playbackRate}
+            muted={muted}
+            loopEnabled={loopEnabled}
             variant="stage"
             onTogglePlay={onTogglePlay}
             onSeek={onSeek}
+            onCyclePlaybackRate={onCyclePlaybackRate}
+            onToggleMute={onToggleMute}
+            onToggleLoop={onToggleLoop}
             onChangeSubtitlePosition={(pos: SubtitlePosition) =>
               onUpdateSequenceAudio({ subtitlePosition: pos })
             }
@@ -1201,7 +1238,23 @@ export function TimelineDock({
         />
       </div>
 
-      <div className="mode2-lower">{tracksWorkspace}</div>
+      <div className="mode2-lower">
+        <div
+          className="dock-resize-handle is-mode2-divider"
+          onDoubleClick={() => onChangeViewMode(1)}
+          title="双击快速返回画布与时间轴共屏（态 1）"
+          role="separator"
+          aria-orientation="horizontal"
+        >
+          <span className="dock-resize-line" aria-hidden="true" />
+          <span className="dock-resize-pill" aria-hidden="true">
+            <i />
+            <i />
+            <i />
+          </span>
+        </div>
+        {tracksWorkspace}
+      </div>
       {portalPopovers}
     </section>
   )
