@@ -87,6 +87,13 @@ describe('canvas host capabilities', () => {
     expect(profile.features.textGenerate).toBe(false)
     expect(profile.features.fileDownload).toBe(false)
     expect(profile.features.clipboardRead).toBe(false)
+    expect(profile.features.timelineDock).toBe(false)
+    expect(profile.features.localCompose).toBe(false)
+    const unified = resolveCanvasCapabilities(declaration({
+      features: { ...declaration().features, timelineDock: true, localCompose: true },
+    }))
+    expect(unified.features.timelineDock).toBe(true)
+    expect(unified.features.localCompose).toBe(true)
     expect(profile.imageCandidates.maximum).toBe(2)
     expect(profile.promptPresets).toEqual({ nameMaxLength: 160 })
     expect(profile.project).toEqual({ nodeDataFields: 'kernel', settingsArrayMaximum: 4_096, noteText: { maximumLength: 100_000, plainTextOnly: false } })

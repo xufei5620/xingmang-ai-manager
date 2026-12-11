@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest'
 import type { CanvasRunGraph } from './host'
 import { resolveCanvasCapabilities, type CanvasHostCapabilities } from './host-capabilities'
 import { availableModelsForKind, availableTextModels, withPreferredMediaDefaults, withResolvedMediaModels } from './library/media-groups'
-import { availableImageModelPresets, imageModelPreset, imageModelPresets, knownNonImageModel, knownNonTextModel, recognisedImageModel, validateImageModelOptions } from './models'
+import { availableImageModelPresets, imageModelDisplayName, imageModelPreset, imageModelPresets, imageModelSupportsMask, knownNonImageModel, knownNonTextModel, recognisedImageModel, validateImageModelOptions } from './models'
+import { imageEditMaskUnsupportedModelMessage } from './image-tools/image-edit-mask'
 import { imageModelFamily, listedImageModelFamily } from './runtime/image-model-family'
 import { buildImageRequestParameters, imageRequestModelControls } from './runtime/image-request-parameters'
 import { inspectImageResolutionSelection } from './runtime/image-resolution-selection'
@@ -133,15 +134,22 @@ describe('image models recognised by family', () => {
     }
   })
 
-  it('treats Gemini image models like Gemini 3.1 Flash Image: ten ratios, no quality, no edits', () => {
+  it('treats Gemini image models like Nano Banana 2: ten ratios, no quality, supports edits (#2335) without mask (G22)', () => {
     const base = imageModelPreset('gemini-3.1-flash-image')
     for (const model of [...geminiImageModels, ...singleResolutionGeminiModels]) {
-      expect(imageModelPreset(model), model).toMatchObject({ id: model, sizes: base.sizes, supportsSize: true, supportsQuality: false, supportsEdits: false, resolutions: ['1K'] })
+      expect(imageModelPreset(model), model).toMatchObject({
+        id: model, sizes: base.sizes, supportsSize: true, supportsQuality: false, supportsEdits: true, supportsMask: false, resolutions: ['1K'],
+      })
+      expect(imageModelSupportsMask(model), model).toBe(false)
       expect(imageRequestModelControls(model), model).toEqual({ supportsSize: true, supportsQuality: false })
     }
+    expect(imageModelPreset('gemini-3.1-flash-image').label).toBe('Nano Banana 2')
     expect(imageModelPreset('nano-banana-2').label).toBe('Nano Banana 2')
     expect(imageModelPreset('nano-banana-pro').label).toBe('Nano Banana Pro')
-    expect(imageModelPreset('gemini-3-pro-image-preview').label).toBe('gemini-3-pro-image-preview')
+    expect(imageModelPreset('gemini-3-pro-image-preview').label).toBe('Nano Banana Pro')
+    expect(imageModelDisplayName('gemini-3.1-flash-lite-image-preview')).toBe('Nano Banana 2 Lite')
+    expect(imageModelDisplayName('gemini-nano-banana-2.1')).toBe('Nano Banana 2.1')
+    expect(imageModelDisplayName('gemini-2.5-flash-image')).toBe('Nano Banana')
     expect(imageModelPreset('nano-banana').resolutionNote).toBe('这个型号只出 1K')
     expect(buildImageRequestParameters({ model: 'nano-banana-pro', prompt: '海边', size: '1280x720', quality: 'high' })).toEqual({ model: 'nano-banana-pro', prompt: '海边', n: 1, size: '1280x720' })
   })
@@ -150,31 +158,40 @@ describe('image models recognised by family', () => {
     for (const model of imagesApiModels) {
       expect(imageModelPreset(model), model).toEqual({
         id: model, label: model, sizes: [], supportsSize: false, supportsQuality: false, resolutions: ['1K'],
-        resolutionNote: '这个型号的输出尺寸由服务决定', supportsEdits: false,
+        resolutionNote: '这个型号的输出尺寸由服务决定', supportsEdits: false, supportsMask: false,
       })
       expect(buildImageRequestParameters({ model, prompt: '海边', size: '1024x1024', quality: 'high' }), model).toEqual({ model, prompt: '海边', n: 1 })
       expect(inspectImageResolutionSelection({ model, size: '1024x1024' }, desktop), model).toMatchObject({ providerSized: true, supported: true })
     }
   })
 
-  it('follows the template of the family for newer GPT Image, Grok and Jimeng names', () => {
-    expect(imageModelPreset('gpt-image-3')).toMatchObject({ sizes: imageModelPreset('gpt-image-2').sizes, supportsSize: true, supportsQuality: true, supportsEdits: true })
+  it('follows the template of the family for newer GPT Image, Grok and Jimeng names without leaking mask support', () => {
+    expect(imageModelPreset('gpt-image-2')).toMatchObject({ supportsEdits: true, supportsMask: true })
+    expect(imageModelPreset('gpt-image-2-2026-04-21')).toMatchObject({ supportsEdits: true, supportsMask: true })
+    expect(imageModelPreset('gpt-image-2.6-flare')).toMatchObject({ supportsEdits: true, supportsMask: false })
+    expect(imageModelPreset('gpt-image-3')).toMatchObject({ sizes: imageModelPreset('gpt-image-2').sizes, supportsSize: true, supportsQuality: true, supportsEdits: true, supportsMask: false })
     expect(imageModelPreset('gpt-image-3', desktop).resolutions).toEqual(['1K', '2K', '4K'])
-    expect(imageModelPreset('grok-imagine-image-3')).toMatchObject({ label: 'grok-imagine-image-3', supportsSize: false, supportsQuality: false, supportsEdits: true })
-    expect(imageModelPreset('jimeng_high_aes_general_v30')).toMatchObject({ supportsSize: false, supportsEdits: false, ephemeralUrl: true })
+    expect(imageModelPreset('grok-imagine-image-3')).toMatchObject({ label: 'grok-imagine-image-3', supportsSize: false, supportsQuality: false, supportsEdits: true, supportsMask: false })
+    expect(imageModelPreset('jimeng_high_aes_general_v30')).toMatchObject({ supportsSize: false, supportsEdits: false, supportsMask: false, ephemeralUrl: true })
     for (const model of ['grok-imagine-image-3', 'jimeng_high_aes_general_v30']) {
       expect(buildImageRequestParameters({ model, prompt: '海边', size: '1280x720', quality: 'high' }), model).toEqual({ model, prompt: '海边', n: 1 })
     }
   })
 
-  it('lets a desktop run Nano Banana at 1K and stops an edit node before a paid request', () => {
+  it('lets a desktop edit with Nano Banana (#2335) while rejecting mask edits on unsupported models (G22)', () => {
     expect(imageModelPreset('nano-banana-2', desktop).resolutions).toEqual(['1K'])
     expect(preflight('image-generate', 'nano-banana-2', '1280x720')).toMatchObject({ canStart: true, blockedCount: 0 })
     expect(preflight('image-generate', 'flux-2-pro', '1024x1024')).toMatchObject({ canStart: true, blockedCount: 0 })
-    expect(validateImageModelOptions({ model: 'nano-banana-2', operation: 'edit', size: '1280x720', referenceImageCount: 1 }, desktop)).toContain('模型「Nano Banana 2」不支持图片编辑')
-    // 改图节点的型号下拉只给能改图的（WorkflowNodes 按 supportsEdits 过滤）。
+    expect(validateImageModelOptions({ model: 'nano-banana-2', operation: 'edit', size: '1280x720', referenceImageCount: 1 }, desktop)).toEqual([])
+    expect(validateImageModelOptions({ model: 'nano-banana-2', operation: 'edit', size: '1280x720', referenceImageCount: 1, hasMask: true }, desktop))
+      .toContain(imageEditMaskUnsupportedModelMessage)
+    expect(validateImageModelOptions({ model: 'gpt-image-2.5-flare', operation: 'edit', size: '1280x720', referenceImageCount: 1, hasMask: true }, desktop))
+      .toContain(imageEditMaskUnsupportedModelMessage)
+    expect(validateImageModelOptions({ model: 'gpt-image-2', operation: 'edit', size: '1280x720', referenceImageCount: 1, hasMask: true }, desktop))
+      .toEqual([])
+    // 改图节点的型号下拉包含 GPT Image 与支持对话改图的 Nano Banana 系列（排除纯文生图）。
     expect(availableImageModelPresets(availableModelsForKind('image', xmImageGroup), true).filter((preset) => preset.supportsEdits).map((preset) => preset.id))
-      .toEqual(['gpt-image-2.6-flare', 'gpt-image-2.5-flare', 'gpt-image-2', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst'])
+      .toEqual(['gpt-image-2.6-flare', 'gpt-image-2.5-flare', 'gpt-image-2', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst', 'nano-banana-pro', 'nano-banana-2'])
   })
 
   it('still lists every other name for a source that declares an image purpose, after the recognised ones', () => {

@@ -22,8 +22,9 @@ import { parseImageTransformRecipe, imageTransformRecipeForNode, isImageTransfor
 import { parseImageCropEditorPreferences } from '../image-tools/crop-editor-preferences'
 import { parseImageCompareSettings } from '../image-tools/viewer-settings'
 import { parsePanoramaView } from '../image-tools/panorama-view-state'
-import type { AssetRef, WorkflowEdge, WorkflowFile, WorkflowNode } from '../model'
+import type { AssetRef, PersistedWorkflowSequence, WorkflowEdge, WorkflowFile, WorkflowNode } from '../model'
 import { parsePromptReferences, type PromptReference } from '../library/prompt-references'
+import { serializePersistedWorkflowSequences } from './timeline-schema'
 
 export const workflowSchemaVersion = 2 as const
 export const maximumWorkflowBytes = 20 * 1024 * 1024
@@ -99,6 +100,8 @@ export interface PersistedWorkflowV2 {
   }
   nodes: PersistedWorkflowNodeV2[]
   edges: WorkflowEdge[]
+  sequences?: PersistedWorkflowSequence[]
+  activeSequenceId?: string
 }
 
 export interface WorkflowParseResult {
@@ -222,6 +225,7 @@ export function toPersistedWorkflowV2(workflow: WorkflowFile): PersistedWorkflow
     }
   })
   const mediaGroups = persistedMediaGroups(workflow.mediaGroups)
+  const timeline = serializePersistedWorkflowSequences(workflow.sequences, workflow.activeSequenceId)
   return {
     schemaVersion: workflowSchemaVersion,
     name: workflow.name,
@@ -229,6 +233,8 @@ export function toPersistedWorkflowV2(workflow: WorkflowFile): PersistedWorkflow
     ...(mediaGroups ? { mediaGroups } : {}),
     nodes,
     edges: workflow.edges.map((edge) => ({ ...edge })),
+    ...(timeline.sequences !== undefined ? { sequences: timeline.sequences } : {}),
+    ...(timeline.activeSequenceId !== undefined ? { activeSequenceId: timeline.activeSequenceId } : {}),
   }
 }
 

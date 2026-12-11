@@ -2,6 +2,7 @@ import { canvasImageModelResolutions, type CanvasCapabilityProfile } from './hos
 import { supportedImageRequestResolutions } from './runtime/image-request-parameters'
 import { imageModelFamily, listedImageModelFamily, singleResolutionGeminiImageModel } from './runtime/image-model-family'
 import { arkSeedanceVideoDefaults, arkSeedanceVideoDurationRange, arkSeedanceVideoModels } from './lib/video-request-protocol'
+import { imageEditMaskModelSupported, imageEditMaskUnsupportedModelMessage } from './image-tools/image-edit-mask'
 
 // 图像模型能力预设 —— UI 最终只显示当前分组 /v1/models 返回值与本表
 // 的交集（再加上按名字认得出的同家型号，见 runtime/image-model-family.ts），
@@ -26,8 +27,10 @@ export interface ImageModelPreset {
   supportsQuality: boolean
   resolutions: readonly ImageResolution[]
   resolutionNote?: string
-  /** 支持 /v1/images/edits(图生图)。仅 gpt-image 系,即梦不支持。 */
+  /** 支持带参考图编辑（涵盖 GPT Image / Grok Images API 与 Gemini 对话接口改图 #2335）。 */
   supportsEdits: boolean
+  /** 独立蒙版局部重绘能力位（G22）：严格仅对已实测透传 mask 的模型开放，绝不静默降级为整图重绘。 */
+  supportsMask?: boolean
   /** 生成产物为带签名的临时 URL(24h 过期),需提示用户尽快下载。 */
   ephemeralUrl?: boolean
 }
@@ -61,10 +64,11 @@ const gptImage2Preset: ImageModelPreset = {
   resolutions: supportedImageRequestResolutions('gpt-image-2'),
   resolutionNote: gptImage2ResolutionNote,
   supportsEdits: true,
+  supportsMask: true,
 }
 
 // gpt-image-2.5、2.6 的 Flare、Sunburst xm 站的图片分组开着。尺寸、画质、改图的规矩跟 gpt-image-2 一样（桌面主进程同样
-// 按它处理），但这个内核自己的请求构造器还没接它们的 2K/4K，所以跟别的没接的型号一样只开 1K；桌面按它声明的清晰度来。
+// 按它处理），但这个内核自己的请求构造器还没接它们的 2K/4K，且尚未确认中转透传 mask，因此 supportsMask 明确为 false（G22）。
 function laterGptImagePreset(id: string, label: string): ImageModelPreset {
   return {
     ...gptImage2Preset,
@@ -72,12 +76,13 @@ function laterGptImagePreset(id: string, label: string): ImageModelPreset {
     label,
     resolutions: supportedImageRequestResolutions(id),
     resolutionNote: unknownModelResolutionNote,
+    supportsMask: false,
   }
 }
 
 const geminiImagePreset: ImageModelPreset = {
   id: 'gemini-3.1-flash-image',
-  label: 'Gemini 3.1 Flash Image',
+  label: 'Nano Banana 2',
   sizes: [
     '1024x1024', '1536x1152', '1152x1536', '1280x720', '720x1280',
     '1536x1024', '1024x1536', '1280x1024', '1024x1280', '1792x768',
@@ -86,7 +91,8 @@ const geminiImagePreset: ImageModelPreset = {
   supportsQuality: false,
   resolutions: supportedImageRequestResolutions('gemini-3.1-flash-image'),
   resolutionNote: geminiResolutionNote,
-  supportsEdits: false,
+  supportsEdits: true,
+  supportsMask: false,
 }
 
 const jimengImagePreset: ImageModelPreset = {
@@ -98,6 +104,7 @@ const jimengImagePreset: ImageModelPreset = {
   resolutions: ['1K'],
   resolutionNote: '即梦当前接口没有 2K/4K 原生档位',
   supportsEdits: false,
+  supportsMask: false,
   ephemeralUrl: true,
 }
 
@@ -110,6 +117,7 @@ const grokImagePreset: ImageModelPreset = {
   resolutions: ['1K'],
   resolutionNote: 'Grok 当前接口由上游决定输出尺寸',
   supportsEdits: true,
+  supportsMask: false,
 }
 
 // 次序就是下拉的次序，排第一的是分组里有它时的默认型号。跟桌面对话页、星芒AI生图（#1803）一样：
@@ -132,6 +140,7 @@ export const imageModelPresets: readonly ImageModelPreset[] = [
     resolutions: ['1K'],
     resolutionNote: 'Grok 当前接口由上游决定输出尺寸',
     supportsEdits: true,
+    supportsMask: false,
   },
   {
     id: 'grok-imagine-image-quality',
@@ -142,6 +151,7 @@ export const imageModelPresets: readonly ImageModelPreset[] = [
     resolutions: ['1K'],
     resolutionNote: 'Grok 当前接口由上游决定输出尺寸',
     supportsEdits: true,
+    supportsMask: false,
   },
 ]
 
@@ -195,31 +205,70 @@ export function knownNonTextModel(model: string): boolean {
     || /^(?:gpt-image(?:-|$)|grok-imagine-image(?:[.-]|$))/.test(name)
 }
 
-function familyImageModelLabel(id: string): string {
-  // nano-banana-pro → Nano Banana Pro；别的照型号名写。
-  return /^nano-banana(?:-|$)/i.test(id) ? id.split('-').map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ') : id
+// 与桌面端 electron/ai-image-model-catalog.ts 保持一致的 Nano Banana 展示别名规则。
+const nanoBananaAliasRules: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^(?:gemini-)?nano-banana-3$/i, 'Nano Banana 3'],
+  [/^(?:gemini-)?nano-banana-2\.1$/i, 'Nano Banana 2.1'],
+  [/^(?:gemini-3\.1-flash-lite-image(?:-preview)?|nano-banana-2-lite)$/i, 'Nano Banana 2 Lite'],
+  [/^(?:gemini-3\.1-flash-image(?:-preview)?|nano-banana-2)$/i, 'Nano Banana 2'],
+  [/^(?:gemini-3-pro-image(?:-preview)?|nano-banana-pro)$/i, 'Nano Banana Pro'],
+  [/^(?:gemini-2\.5-flash-image(?:-preview)?|nano-banana)$/i, 'Nano Banana'],
+]
+
+export function imageModelDisplayName(id: string): string {
+  const normalized = id.trim()
+  const matched = nanoBananaAliasRules.find(([pattern]) => pattern.test(normalized))
+  if (matched) return matched[1]
+  if (/^(?:gemini-)?nano-banana(?:-|$)/i.test(normalized)) {
+    const stripped = normalized.replace(/^gemini-/i, '')
+    return stripped.split('-').map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(' ')
+  }
+  return id
+}
+
+export function imageModelSupportsMask(model: string): boolean {
+  return imageEditMaskModelSupported(model)
 }
 
 /** Unknown models keep legacy size compatibility without advertising unimplemented resolution tiers. */
 function requestBuilderImageModelPreset(id: string): ImageModelPreset {
   const known = imageModelPresets.find((preset) => preset.id === id)
   if (known) return known
-  if (supportedImageRequestResolutions(id).includes('2K')) return { ...gptImage2Preset, id, label: id }
-  // 按名字认出来的同家型号照这一家的规矩（桌面主进程也这样接）：Gemini 系照 gemini-3.1-flash-image，
-  // 即梦、Grok 照它们的预设，走 Images 接口的别家由服务定尺寸、不发画质、不能照着图改。
-  // 别的 gpt-image-* 走下面的通用模板，跟 gpt-image-2 一样能选尺寸、画质、能改图。
+  const supportsMask = imageEditMaskModelSupported(id)
+  if (supportedImageRequestResolutions(id).includes('2K')) {
+    return { ...gptImage2Preset, id, label: id, supportsMask }
+  }
+  // 按名字认出来的同家型号照这一家的规矩（与桌面 electron/ai-image-model-catalog.ts 对齐）：
+  // Gemini / Nano Banana 系支持参考图编辑（#2335）但绝不开放蒙版局部重绘（G22）；
+  // 即梦、Grok 照它们的预设；走 Images 接口的别家由服务定尺寸、不发画质、不能照着图改。
+  // 别的 gpt-image-* 走下面的通用模板，能选尺寸、画质、能改图，但不默认继承蒙版能力。
   const family = imageModelFamily(id)
-  const label = familyImageModelLabel(id)
+  const label = imageModelDisplayName(id)
   if (family === 'gemini-image') {
     return {
-      ...geminiImagePreset, id, label, resolutions: supportedImageRequestResolutions(id),
+      ...geminiImagePreset,
+      id,
+      label,
+      resolutions: supportedImageRequestResolutions(id),
       resolutionNote: singleResolutionGeminiImageModel(id) ? singleResolutionModelNote : geminiResolutionNote,
+      supportsEdits: true,
+      supportsMask: false,
     }
   }
-  if (family === 'jimeng') return { ...jimengImagePreset, id, label }
-  if (family === 'grok-image') return { ...grokImagePreset, id, label }
+  if (family === 'jimeng') return { ...jimengImagePreset, id, label, supportsMask: false }
+  if (family === 'grok-image') return { ...grokImagePreset, id, label, supportsMask: false }
   if (family === 'images-api') {
-    return { id, label, sizes: [], supportsSize: false, supportsQuality: false, resolutions: ['1K'], resolutionNote: providerSizedModelNote, supportsEdits: false }
+    return {
+      id,
+      label,
+      sizes: [],
+      supportsSize: false,
+      supportsQuality: false,
+      resolutions: ['1K'],
+      resolutionNote: providerSizedModelNote,
+      supportsEdits: false,
+      supportsMask: false,
+    }
   }
   return {
     id,
@@ -229,6 +278,7 @@ function requestBuilderImageModelPreset(id: string): ImageModelPreset {
     supportsQuality: true,
     resolutions: supportedImageRequestResolutions(id),
     supportsEdits: true,
+    supportsMask,
     resolutionNote: unknownModelResolutionNote,
   }
 }
@@ -478,11 +528,13 @@ export function validateImageModelOptions(input: {
   quality?: string
   imageResolution?: string
   referenceImageCount?: number
+  hasMask?: boolean
 }, capabilities?: CanvasCapabilityProfile): string[] {
   const errors: string[] = []
   const preset = imageModelPreset(input.model, capabilities)
   if (!input.model.trim()) errors.push('请选择图像模型')
   if (input.operation === 'edit' && !preset.supportsEdits) errors.push(`模型「${preset.label}」不支持图片编辑`)
+  if (input.hasMask && !preset.supportsMask) errors.push(imageEditMaskUnsupportedModelMessage)
   if (input.operation === 'edit' && (input.referenceImageCount ?? 0) < 1) errors.push('图片编辑至少需要 1 张参考图')
   if ((input.referenceImageCount ?? 0) > 4) errors.push('图片编辑最多支持 4 张参考图')
   if (!preset.supportsSize && input.size) errors.push(`模型「${preset.label}」不接受尺寸参数`)

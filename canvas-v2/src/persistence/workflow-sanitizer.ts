@@ -20,6 +20,7 @@ import { parseImageCropEditorPreferences } from '../image-tools/crop-editor-pref
 import { parseImageCompareSettings } from '../image-tools/viewer-settings'
 import { parsePanoramaView } from '../image-tools/panorama-view-state'
 import { parsePromptReferences } from '../library/prompt-references'
+import { parsePersistedWorkflowSequences } from './timeline-schema'
 import {
   type AssetRef,
   type NodeKind,
@@ -442,6 +443,9 @@ export function sanitizeWorkflowV2(raw: unknown): WorkflowParseResult | null {
     }
   }
 
+  const timeline = parsePersistedWorkflowSequences(raw.sequences, raw.activeSequenceId)
+  if (!timeline) return null
+
   for (const node of nodes) if (node.kind === 'image-collage') node.data.settings = remapCollageInputOrderSettings(node.data.settings, new Map(edges.filter((edge) => edge.target === node.id).map((edge) => [edge.id, edge.id])))
 
   return {
@@ -452,6 +456,8 @@ export function sanitizeWorkflowV2(raw: unknown): WorkflowParseResult | null {
       ...(mediaGroups ? { mediaGroups } : {}),
       nodes,
       edges,
+      ...(timeline.sequences !== undefined ? { sequences: timeline.sequences } : {}),
+      ...(timeline.activeSequenceId !== undefined ? { activeSequenceId: timeline.activeSequenceId } : {}),
     },
     warnings,
   }
