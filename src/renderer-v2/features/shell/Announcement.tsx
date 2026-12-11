@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ElementType, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowLeft, Bell, ChevronRight, ExternalLink, Gift, X } from 'lucide-react'
-import { Button, Dialog } from '../../ui'
+import { ArrowLeft, Bell, ChevronRight, ExternalLink, Gift, RefreshCw, X } from 'lucide-react'
+import { Button } from '../../ui'
 import { userFacingErrorMessage } from '../../business-common'
 import { useLatestRequest } from '../../latest-request'
 import { BlockedLinkHint, openExternalOrCopy, type BlockedLinkNotice } from '../../external-link-fallback'
@@ -1070,10 +1070,10 @@ export function PromoBar({ items, onTopUp, onHide }: { items: PromoBarItem[]; on
   </div>
 }
 
-// v4：铃铛下面一块 320 宽的小框，列标题、日期和第一句；点一条才开大框看全文。小框放在顶层，
-// 点外面或按 Esc 收起（Esc 把焦点还给铃铛），点铃铛本身由外壳来回开关，这里不抢。
+// v4：顶栏铃铛下方轻盈弹出的右上角消息 Popover 卡片（不锁死整屏背景、不铺全屏黑遮罩）：
+// 列表态 360px、点击单条详情平滑展开至 500px（含原生内嵌排版 560px）；点外部、点右上角 × 或按 Esc 即关。
 const popoverAnchor = '[data-testid="announcement-open"]'
-function AnnouncementPopover({ open, onClose, children }: { open: boolean; onClose(): void; children: ReactNode }) {
+function AnnouncementPopover({ open, detail, nativeDetail, onClose, children }: { open: boolean; detail: boolean; nativeDetail: boolean; onClose(): void; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null)
   const latest = useRef(onClose)
   latest.current = onClose
@@ -1090,8 +1090,8 @@ function AnnouncementPopover({ open, onClose, children }: { open: boolean; onClo
     function place() {
       const anchor = document.querySelector(popoverAnchor)?.getBoundingClientRect()
       if (!anchor) return
-      panel.style.top = `${Math.round(anchor.bottom + 6)}px`
-      panel.style.right = `${Math.max(8, Math.round(window.innerWidth - anchor.right))}px`
+      panel.style.top = `${Math.round(anchor.bottom + 8)}px`
+      panel.style.right = `${Math.max(12, Math.round(window.innerWidth - anchor.right))}px`
     }
     function outside(event: PointerEvent) {
       if (!(event.target instanceof Node) || panel.contains(event.target)) return
@@ -1129,7 +1129,8 @@ function AnnouncementPopover({ open, onClose, children }: { open: boolean; onClo
     return () => window.clearTimeout(timer)
   }, [open, mounted])
   if (!mounted) return null
-  return <div ref={ref} role={exiting ? undefined : 'dialog'} aria-label="公告" className="v2-announcement-popover" tabIndex={-1} data-testid={exiting ? undefined : 'announcement-popover'} data-exiting={exiting ? 'true' : undefined} aria-hidden={exiting ? 'true' : undefined}>{exiting ? frozen.current : children}</div>
+  const className = `v2-announcement-popover${detail ? ' is-detail' : ''}${nativeDetail ? ' is-native-detail' : ''}`
+  return <div ref={ref} role={exiting ? undefined : 'dialog'} aria-label="公告" className={className} tabIndex={-1} data-testid={exiting ? undefined : 'announcement-popover'} data-exiting={exiting ? 'true' : undefined} aria-hidden={exiting ? 'true' : undefined}>{exiting ? frozen.current : children}</div>
 }
 
 export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, syncLocalReads, open, onClose, onOpen, onUnread, openExternal, readImage, noticeUrl, notify, promoVisible = false, onTopUp, readTopupOffers, noticeSlot, noticeRoom = 2 }: Props) {
@@ -1148,12 +1149,9 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
   const detailHeading = useRef<HTMLHeadingElement>(null)
   const returnToRow = useRef<string | null>(null)
   const [readId, setReadId] = useState(() => readLegacyAnnouncementId(scope))
-  // 活动卡片上点「查看详情」：公告窗口打开、读完列表后直接进这一条。
+  // 活动卡片上点「活动详情」：右上角 Popover 打开并读完列表后直接切入这一条。
   const pendingDetail = useRef<string | null>(null)
-  // 大框（看全文）：从小框点一条、活动卡片「活动详情」、旧式只有一段文字的公告都开它。
-  // 小框换成大框时 shown 一直是 true，不重新读、不丢选中的那一条。
-  const [dialogOpen, setDialogOpen] = useState(false)
-  const shown = open || dialogOpen
+  const shown = open
   const announcementRef = useRef<Announcement | null>(null)
   announcementRef.current = announcement
   const fetchedScopeRef = useRef<string | null>(null)
@@ -1365,7 +1363,7 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
   }
   function openPromoDetail(id: string) {
     pendingDetail.current = id
-    setDialogOpen(true)
+    onOpen()
   }
   function hidePromoBar() {
     setBarHiddenDay(rememberPromoBarHiddenDay(scope, today))
@@ -1386,10 +1384,6 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
     const entry = entries?.find((item) => item.id === id)
     if (entry) openEntry(entry)
   }, [shown, loading, entries])
-  // 旧式公告只有一段文字，没有列表可挑：小框读完直接换成大框。
-  useEffect(() => {
-    if (open && !loading && announcement && !announcement.entries) openDialog()
-  }, [open, loading, announcement])
 
   async function markEntryRead(entry: NonNullable<Announcement['entries']>[number]) {
     if (!announcement || entry.read) return
@@ -1426,18 +1420,10 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
     setBlockedLink(null)
     void markEntryRead(entry)
   }
-  // 小框收起、大框打开的那一刻焦点先交回铃铛，大框关上时才有地方回。
-  function openDialog() {
+  function closePopover() {
+    setSelectedId(null)
+    setBlockedLink(null)
     document.querySelector<HTMLElement>(popoverAnchor)?.focus()
-    setDialogOpen(true)
-    onClose()
-  }
-  function openFromPopover(entry: NonNullable<Announcement['entries']>[number]) {
-    openEntry(entry)
-    openDialog()
-  }
-  function closeDialog() {
-    setDialogOpen(false)
     onClose()
   }
   async function markAllRead() {
@@ -1467,7 +1453,7 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
     if (!capturedRevision()) return
     setReadId(announcement.id)
     setError(null)
-    if (closeAfter) closeDialog()
+    if (closeAfter) closePopover()
   }
   const openNoticeSite = () => {
     if (!noticeUrl) return
@@ -1502,69 +1488,99 @@ export function AnnouncementCenter({ scope, read, refreshTick, markRemoteRead, s
     </div>,
   ].filter(Boolean).slice(0, noticeSlot === undefined ? undefined : Math.max(0, noticeRoom))
   const stripArea = <>{strips}</>
+  const unreadCount = entries ? entries.filter((entry) => !entry.read).length : 0
+  const legacySingle = Boolean(announcement && !entries)
+  const showingDetail = Boolean(selected || legacySingle)
+  const showingNativeDetail = Boolean(
+    (selected && /\bdata-(?:xm-native|newapi-notice)\s*=/i.test(selected.text))
+    || (legacySingle && announcement && /\bdata-(?:xm-native|newapi-notice)\s*=/i.test(announcement.text)),
+  )
   return <>
     {noticeSlot === undefined ? stripArea : noticeSlot ? createPortal(stripArea, noticeSlot) : null}
-    <AnnouncementPopover open={open} onClose={onClose}>
-      <div className="v2-announcement-pop-head"><b>公告</b>{entries?.some((entry) => !entry.read) && <button type="button" className="v2-announcement-mark-all" onClick={() => void markAllRead()} data-testid="announcement-mark-all-read">全部已读</button>}</div>
-      {error && <div className="v2-announcement-error" role="alert"><p>{error.message}</p><div className="v2-announcement-error-actions">
-        {!(error.responseTooLarge && noticeUrl) && <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>刷新</Button>}
-        {announcementErrorOffersSite(error) && noticeUrl && <Button size="sm" icon={ExternalLink} onClick={openNoticeSite} testId="announcement-open-site">打开官网查看完整公告</Button>}
-      </div></div>}
-      {entries?.map((entry) => readErrors[entry.id] && <p key={entry.id} className="v2-announcement-error" role="alert">{readErrors[entry.id]}</p>)}
-      {loading && !announcement ? <p role="status" className="v2-announcement-pop-note">正在读取公告</p> : entries?.length ? (
-        <ul className="v2-announcement-list" data-testid="announcement-list" aria-label="公告列表">
-          {entries.map((entry) => { const publishedAt = entryPublishedAt(entry); const preview = announcementTextPreview(entry.text); return <li key={entry.id}>
-            <button type="button" className={`v2-announcement-row${entry.read ? '' : ' is-unread'}`} data-testid={`announcement-item-${entry.id}`} onClick={() => openFromPopover(entry)} title={entry.title}>
-              <span className="v2-announcement-row-head">
-                {entry.timeline && <TimelineTag type={entry.timeline.type} />}
-                <span className="v2-announcement-title">{entry.title}</span>
-                {publishedAt && <time className="v2-announcement-date" dateTime={publishedAt}>{formatTimelineListDate(publishedAt)}</time>}
-                <span className="v2-announcement-read-state xm-visually-hidden">{entry.read ? '已读' : '未读'}</span>
-              </span>
-              {/* 第一句只给眼睛看：读屏点进去就是全文，列表里每条只念标题、日期和已读未读。 */}
-              {preview && preview !== entry.title && <span className="v2-announcement-preview" aria-hidden="true">{preview}</span>}
-            </button>
-          </li> })}
-        </ul>
-      ) : !error && !(announcement && !entries) && <p className="v2-announcement-pop-note">暂无公告</p>}
+    <AnnouncementPopover open={open} detail={showingDetail} nativeDetail={showingNativeDetail} onClose={closePopover}>
+      <header className="v2-announcement-pop-head">
+        {selected ? (
+          <Button size="xs" variant="ghost" icon={ArrowLeft} onClick={backToList}>返回列表</Button>
+        ) : (
+          <span className="v2-announcement-pop-title">
+            <b>公告</b>
+            {unreadCount > 0 && <span className="v2-announcement-pop-count" aria-hidden="true">{unreadCount} 未读</span>}
+          </span>
+        )}
+        <span className="v2-announcement-pop-head-actions">
+          {!selected && unreadCount > 0 && (
+            <button type="button" className="v2-announcement-mark-all" onClick={() => void markAllRead()} data-testid="announcement-mark-all-read">全部已读</button>
+          )}
+          <button type="button" className="xm-icon-btn v2-announcement-pop-close" aria-label="关闭" onClick={closePopover}>
+            <X size={14} aria-hidden="true" />
+          </button>
+        </span>
+      </header>
+      <div className="v2-announcement-pop-body">
+        {error && <div className="v2-announcement-error" role="alert"><p>{error.message}</p><div className="v2-announcement-error-actions">
+          {!(error.responseTooLarge && noticeUrl) && <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>刷新</Button>}
+          {announcementErrorOffersSite(error) && noticeUrl && <Button size="sm" icon={ExternalLink} onClick={openNoticeSite} testId="announcement-open-site">打开官网查看完整公告</Button>}
+        </div></div>}
+        {blockedLink && <BlockedLinkHint notice={blockedLink} testId="announcement-blocked-link" />}
+        {!selected && entries?.map((entry) => readErrors[entry.id] && <p key={entry.id} className="v2-announcement-error" role="alert">{readErrors[entry.id]}</p>)}
+        {loading && !announcement ? (
+          <p role="status" className="v2-announcement-pop-note">正在读取公告</p>
+        ) : announcement ? entries ? selected ? (
+          <article className="v2-announcement-entry" data-testid="announcement-detail" key={selected.id}>
+            <h2 tabIndex={-1} ref={detailHeading}>{selected.title}</h2>
+            {selectedPublishedAt && <p className="v2-announcement-meta" data-testid="announcement-detail-meta">
+              {selected.timeline && <TimelineTag type={selected.timeline.type} />}
+              <time dateTime={selectedPublishedAt}>{formatTimelineDate(selectedPublishedAt, Date.now())}</time>
+            </p>}
+            {markingIds.includes(selected.id) && <p className="v2-announcement-read-status" role="status">正在保存已读状态…</p>}
+            {readErrors[selected.id] && <div className="v2-announcement-error" role="alert">
+              <p>{readErrors[selected.id]}</p>
+              <Button size="sm" onClick={() => void markEntryRead(selected)}>重试保存已读</Button>
+            </div>}
+            <AnnouncementContent text={selected.timeline ? withMarkdownLineBreaks(selected.text) : selected.text} noticeUrl={noticeUrl} readImage={readImage} openExternal={openLink} onError={(cause) => setError(formatAnnouncementError(cause))} onClose={closePopover} />
+            {selected.timeline?.extra && <div className="v2-announcement-extra" data-testid="announcement-detail-extra">
+              <AnnouncementContent text={withMarkdownLineBreaks(selected.timeline.extra)} noticeUrl={noticeUrl} readImage={readImage} openExternal={openLink} onError={(cause) => setError(formatAnnouncementError(cause))} onClose={closePopover} />
+            </div>}
+          </article>
+        ) : entries.length ? (
+          <ul className="v2-announcement-list" data-testid="announcement-list" aria-label="公告列表">
+            {entries.map((entry) => { const publishedAt = entryPublishedAt(entry); const preview = announcementTextPreview(entry.text); return <li key={entry.id}>
+              <button
+                type="button"
+                className={`v2-announcement-row${entry.read ? '' : ' is-unread'}`}
+                data-testid={`announcement-item-${entry.id}`}
+                ref={(element) => { if (element) rows.current.set(entry.id, element); else rows.current.delete(entry.id) }}
+                onClick={() => openEntry(entry)}
+                title={entry.title}
+              >
+                <span className="v2-announcement-row-head">
+                  {entry.timeline && <TimelineTag type={entry.timeline.type} />}
+                  <span className="v2-announcement-title">{entry.title}</span>
+                  {publishedAt && <time className="v2-announcement-date" dateTime={publishedAt}>{formatTimelineListDate(publishedAt)}</time>}
+                  <span className="v2-announcement-read-state xm-visually-hidden">{entry.read ? '已读' : '未读'}</span>
+                  <ChevronRight className="v2-announcement-chevron" size={14} aria-hidden="true" />
+                </span>
+                {/* 第一句只给眼睛看：读屏点进去就是全文，列表里每条只念标题、日期和已读未读。 */}
+                {preview && preview !== entry.title && <span className="v2-announcement-preview" aria-hidden="true">{preview}</span>}
+              </button>
+            </li> })}
+          </ul>
+        ) : !error && <p className="v2-announcement-pop-note">暂无公告</p> : (
+          <div className="v2-announcement-legacy-body">
+            <AnnouncementContent text={announcement.text} noticeUrl={noticeUrl} readImage={readImage} openExternal={openLink} onError={(cause) => setError(formatAnnouncementError(cause))} onClose={closePopover} />
+          </div>
+        ) : !error && <p className="v2-announcement-pop-note">暂无公告</p>}
+      </div>
+      {!selected && (!error || legacySingle) && (
+        <footer className="v2-announcement-pop-foot">
+          {!error && (
+            <Button size="xs" variant="ghost" icon={RefreshCw} onClick={() => setAttempt((value) => value + 1)}>刷新</Button>
+          )}
+          {legacySingle && (
+            <Button size="xs" variant="primary" onClick={() => void markLegacyRead(true)}>标为已读</Button>
+          )}
+        </footer>
+      )}
     </AnnouncementPopover>
-    <Dialog open={dialogOpen} title="公告" width={640} onClose={closeDialog} footer={selected
-      ? <Button icon={ArrowLeft} onClick={backToList}>返回列表</Button>
-      : <><Button onClick={() => setAttempt((value) => value + 1)}>刷新</Button>{announcement && !entries && <Button variant="primary" onClick={() => markLegacyRead(true)}>标为已读</Button>}</>}>
-      {error && <div className="v2-announcement-error" role="alert"><p>{error.message}</p>{announcementErrorOffersSite(error) && noticeUrl && <Button size="sm" icon={ExternalLink} onClick={openNoticeSite} testId="announcement-open-site">打开官网查看完整公告</Button>}</div>}
-      {blockedLink && <BlockedLinkHint notice={blockedLink} testId="announcement-blocked-link" />}
-      {loading && !announcement ? <p role="status">正在读取公告</p> : announcement ? entries ? selected ? (
-        <article className="v2-announcement-entry" data-testid="announcement-detail" key={selected.id}>
-          <h2 tabIndex={-1} ref={detailHeading}>{selected.title}</h2>
-          {selectedPublishedAt && <p className="v2-announcement-meta" data-testid="announcement-detail-meta">
-            {selected.timeline && <TimelineTag type={selected.timeline.type} />}
-            <time dateTime={selectedPublishedAt}>{formatTimelineDate(selectedPublishedAt, Date.now())}</time>
-          </p>}
-          {markingIds.includes(selected.id) && <p className="v2-announcement-read-status" role="status">正在保存已读状态…</p>}
-          {readErrors[selected.id] && <div className="v2-announcement-error" role="alert">
-            <p>{readErrors[selected.id]}</p>
-            <Button size="sm" onClick={() => void markEntryRead(selected)}>重试保存已读</Button>
-          </div>}
-          <AnnouncementContent text={selected.timeline ? withMarkdownLineBreaks(selected.text) : selected.text} noticeUrl={noticeUrl} readImage={readImage} openExternal={openLink} onError={(cause) => setError(formatAnnouncementError(cause))} onClose={closeDialog} />
-          {selected.timeline?.extra && <div className="v2-announcement-extra" data-testid="announcement-detail-extra">
-            <AnnouncementContent text={withMarkdownLineBreaks(selected.timeline.extra)} noticeUrl={noticeUrl} readImage={readImage} openExternal={openLink} onError={(cause) => setError(formatAnnouncementError(cause))} onClose={closeDialog} />
-          </div>}
-        </article>
-      ) : (
-        <ul className="v2-announcement-list" data-testid="announcement-list" aria-label="公告列表">
-          {entries.map((entry) => { const publishedAt = entryPublishedAt(entry); return <li key={entry.id}>
-            <button type="button" className="v2-announcement-row" data-testid={`announcement-item-${entry.id}`}
-              ref={(element) => { if (element) rows.current.set(entry.id, element); else rows.current.delete(entry.id) }}
-              onClick={() => openEntry(entry)} title={entry.title}>
-              {entry.timeline && <TimelineTag type={entry.timeline.type} />}
-              <span className="v2-announcement-title">{entry.title}</span>
-              {publishedAt && <time className="v2-announcement-date" dateTime={publishedAt}>{formatTimelineListDate(publishedAt)}</time>}
-              <span className={`v2-announcement-read-state${entry.read ? '' : ' is-unread'}`}>{entry.read ? '已读' : '未读'}</span>
-              <ChevronRight size={16} aria-hidden="true" />
-            </button>
-          </li> })}
-        </ul>
-      ) : <AnnouncementContent text={announcement.text} noticeUrl={noticeUrl} readImage={readImage} openExternal={openLink} onError={(cause) => setError(formatAnnouncementError(cause))} onClose={closeDialog} /> : !error && <p>暂无公告</p>}
-    </Dialog>
   </>
 }

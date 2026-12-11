@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { bindReducedTransparency, lockThemeTransition, resolveMotionFeel } from './useAppearance'
+import {
+  MOTION_FEEL_CHANGE_EVENT,
+  MOTION_FEEL_STORAGE_KEY,
+  bindMotionFeel,
+  bindReducedTransparency,
+  lockThemeTransition,
+  readStoredMotionFeel,
+  resolveMotionFeel,
+} from './useAppearance'
 
 function fakeDocument() {
   const dataset: Record<string, string | undefined> = {}
@@ -120,5 +128,51 @@ describe('useAppearance helpers', () => {
     const stop = bindReducedTransparency(doc, undefined)
     expect(doc.documentElement.dataset.reduceTransparency).toBeUndefined()
     expect(() => stop()).not.toThrow()
+  })
+
+  it('persists and syncs motion feel from localStorage and custom events safely', () => {
+    const doc = fakeDocument()
+    const map = new Map<string, string>([[MOTION_FEEL_STORAGE_KEY, 'spring']])
+    const storage = { getItem: (key: string) => map.get(key) ?? null }
+    const listeners = new Map<string, Set<EventListener>>()
+    const win = {
+      localStorage: storage,
+      addEventListener(type: string, listener: EventListener) {
+        if (!listeners.has(type)) listeners.set(type, new Set())
+        listeners.get(type)!.add(listener)
+      },
+      removeEventListener(type: string, listener: EventListener) {
+        listeners.get(type)?.delete(listener)
+      },
+    }
+
+    expect(readStoredMotionFeel(storage)).toBe('spring')
+    expect(readStoredMotionFeel({ getItem: () => { throw new Error('denied') } })).toBe('apple')
+
+    const stop = bindMotionFeel(doc, win)
+    expect(doc.documentElement.dataset.motionFeel).toBe('spring')
+
+    for (const fn of listeners.get(MOTION_FEEL_CHANGE_EVENT) ?? []) {
+      fn({ detail: 'crisp' } as unknown as Event)
+    }
+    expect(doc.documentElement.dataset.motionFeel).toBe('crisp')
+
+    for (const fn of listeners.get('storage') ?? []) {
+      fn({ key: MOTION_FEEL_STORAGE_KEY, newValue: 'apple' } as unknown as Event)
+    }
+    expect(doc.documentElement.dataset.motionFeel).toBe('apple')
+
+    for (const fn of listeners.get(MOTION_FEEL_CHANGE_EVENT) ?? []) {
+      fn({ detail: 'invalid-feel' } as unknown as Event)
+    }
+    expect(doc.documentElement.dataset.motionFeel).toBe('apple')
+
+    stop()
+    expect(listeners.get(MOTION_FEEL_CHANGE_EVENT)?.size ?? 0).toBe(0)
+    expect(listeners.get('storage')?.size ?? 0).toBe(0)
+
+    const ssrDoc = fakeDocument()
+    expect(() => bindMotionFeel(ssrDoc, undefined)()).not.toThrow()
+    expect(ssrDoc.documentElement.dataset.motionFeel).toBe('apple')
   })
 })

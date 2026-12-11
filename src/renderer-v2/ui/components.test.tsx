@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { Search } from 'lucide-react';
 import { enqueueToast, ToastProvider } from './feedback';
 import { AnimatedMoney, AnimatePresence, MotionRoot, m } from './index';
-import { Button, Card, Chips, ChoiceMenu, Input, Menu, Notice, Pill, Progress, Segment, Slider, Switch, Tabs, Toast, ToolRow, toastDurationMs } from './components';
+import { Button, Card, Chips, ChoiceMenu, Input, Menu, Notice, Pill, Progress, Segment, ShinyText, Slider, Switch, Tabs, Toast, ToolRow, toastDurationMs } from './components';
 import { BrandIcon } from './brand';
 import { GeminiIcon } from './vendor-icons';
 import { chatModelVendor, chatModelVendors } from '../features/chat/state';
@@ -179,5 +179,9 @@ describe('renderer-v2 component contract', () => {
     );
     expect(html).toContain('data-testid="ssr-toasts"');
     expect(html).toContain('class="xm-tabular-nums" data-testid="ssr-money">$128.50</span>');
+    const shiny = renderToStaticMarkup(<ShinyText testId="shiny-demo">AI 正在思考…</ShinyText>);
+    expect(shiny).toBe('<span class="xm-shiny-text is-active" data-testid="shiny-demo">AI 正在思考…</span>');
+    const quiet = renderToStaticMarkup(<ShinyText active={false}>已就绪</ShinyText>);
+    expect(quiet).toBe('<span class="xm-shiny-text">已就绪</span>');
   });
 });

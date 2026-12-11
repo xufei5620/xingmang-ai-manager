@@ -31,6 +31,16 @@
   --nav-update-bg: var(--pri);
   --nav-update-tx: var(--pri-tx);
   --nav-update-sh: var(--pri-sh);
+  /* Shimmer 骨架屏、ShinyText 银金扫光、命令面板关键词高亮与后台任务胶囊语义令牌。 */
+  --shimmer-base: var(--panel-2);
+  --shimmer-shine: var(--panel-hover);
+  --shiny-base: var(--text-2);
+  --shiny-peak: var(--gold-tx);
+  --cmd-mark-bg: var(--soft);
+  --cmd-mark-tx: var(--gold-tx);
+  --task-pill-bg: var(--panel-solid);
+  --task-pill-line: var(--soft-line);
+  --task-pill-glow: var(--glow);
   /* 星芒动效与材质令牌（默认：苹果克制风；--motion-scale 支持样板间 0.25x / 0.5x 慢放调试）。 */
   --motion-scale: 1;
   --motion-instant-base: 80ms;
@@ -125,6 +135,15 @@
   --nav-update-bg:linear-gradient(180deg,#F0D7A1,#D8B06A);
   --nav-update-tx:#17130B;
   --nav-update-sh:inset 0 1px 0 rgba(255,255,255,.45), 0 1px 2px rgba(0,0,0,.25);
+  --shimmer-base:rgba(255,255,255,.06);
+  --shimmer-shine:rgba(255,255,255,.13);
+  --shiny-base:rgba(218,223,234,.74);
+  --shiny-peak:#F8E7BE;
+  --cmd-mark-bg:rgba(227,194,133,.20);
+  --cmd-mark-tx:#F4DA9F;
+  --task-pill-bg:linear-gradient(135deg,rgba(227,194,133,.13),rgba(255,255,255,.035));
+  --task-pill-line:rgba(227,194,133,.28);
+  --task-pill-glow:0 4px 18px -4px rgba(0,0,0,.46), inset 0 1px 0 rgba(255,255,255,.08);
 }
 [data-theme="light"] {
   --panel-hover:rgba(13,31,58,.075);
@@ -147,6 +166,15 @@
   --nav-update-bg:linear-gradient(180deg,#203D69,#0D1F3A);
   --nav-update-tx:#FFFFFF;
   --nav-update-sh:inset 0 1px 0 rgba(255,255,255,.16), 0 1px 2px rgba(13,31,58,.24);
+  --shimmer-base:rgba(13,31,58,.06);
+  --shimmer-shine:rgba(13,31,58,.12);
+  --shiny-base:rgba(36,52,78,.72);
+  --shiny-peak:#B07A22;
+  --cmd-mark-bg:rgba(212,163,85,.22);
+  --cmd-mark-tx:#7F5512;
+  --task-pill-bg:linear-gradient(135deg,rgba(212,163,85,.13),rgba(255,255,255,.92));
+  --task-pill-line:rgba(154,107,31,.26);
+  --task-pill-glow:0 4px 16px -6px rgba(154,107,31,.20), inset 0 1px 0 rgba(255,255,255,.94);
 }
 [data-low-end="true"][data-theme="dark"],
 [data-low-end="true"][data-theme="light"],
@@ -307,6 +335,10 @@
   --control-focus-ring:none;
   --control-focus-ring-bad:0 0 0 2px var(--bad);
   --nav-update-bg:#FFD27A; --nav-update-tx:#000000; --nav-update-sh:none;
+  --shimmer-base:#1F2128; --shimmer-shine:#2A2C33;
+  --shiny-base:#FFFFFF; --shiny-peak:#FFD27A;
+  --cmd-mark-bg:rgba(255,210,122,.28); --cmd-mark-tx:#FFE0A3;
+  --task-pill-bg:#17181D; --task-pill-line:#FFD27A; --task-pill-glow:none;
 }
 :root[data-theme="light"].hc {
   --win:#FFFFFF; --rail:#F4F2EC; --bg:#FFFFFF;
@@ -336,6 +368,10 @@
   --control-focus-ring:none;
   --control-focus-ring-bad:0 0 0 2px var(--bad);
   --nav-update-bg:#0D1F3A; --nav-update-tx:#FFFFFF; --nav-update-sh:none;
+  --shimmer-base:#ECEAE3; --shimmer-shine:#DFDDD5;
+  --shiny-base:#020A18; --shiny-peak:#6B4A12;
+  --cmd-mark-bg:rgba(127,90,28,.22); --cmd-mark-tx:#4A3209;
+  --task-pill-bg:#FFFFFF; --task-pill-line:#7F5A1C; --task-pill-glow:none;
 }
 
 /* 设置「外观」里的「大字」：只把说明文字和小字各调大 1px，正文和布局不动，页面不会被挤乱。 */

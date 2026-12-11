@@ -690,6 +690,24 @@ body {
   font-size: 13px;
 }
 
+.lab-bg-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  align-self: flex-start;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--task-pill-line);
+  border-radius: 9px;
+  background: var(--task-pill-bg);
+  box-shadow: var(--task-pill-glow);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--font-small-compact);
+  font-weight: 500;
+  cursor: pointer;
+}
+
 .lab-orb {
   width: 12px;
   height: 12px;

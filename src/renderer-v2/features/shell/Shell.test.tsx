@@ -1,7 +1,8 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { Shell, commandShortcutHint } from './Shell'
+import { Shell, commandShortcutHint, describeBackgroundCapsule, highlightCommandParts, parseCommandPrefix, prepareCommandPaletteResults } from './Shell'
+import { searchCommands } from './command-search'
 
 function render(updatableCount?: number): string {
   return renderToStaticMarkup(createElement(Shell, {
@@ -349,5 +350,64 @@ describe('command palette shortcut hints', () => {
     expect(commandShortcutHint(open('grok'), 'linux')).toBe('Ctrl+3')
     expect(commandShortcutHint(open('gemini'), 'win')).toBeUndefined()
     expect(commandShortcutHint(open('opencode'), 'win')).toBeUndefined()
+  })
+})
+
+describe('Raycast command palette helpers and Arc background task capsule', () => {
+  it('parses > action and / page prefixes cleanly', () => {
+    expect(parseCommandPrefix('充值')).toEqual({ mode: 'all', term: '充值' })
+    expect(parseCommandPrefix('> 检查')).toEqual({ mode: 'action', term: '检查' })
+    expect(parseCommandPrefix('＞深色')).toEqual({ mode: 'action', term: '深色' })
+    expect(parseCommandPrefix('/ 设置')).toEqual({ mode: 'page', term: '设置' })
+    expect(parseCommandPrefix('／创作')).toEqual({ mode: 'page', term: '创作' })
+  })
+
+  it('deduplicates overlapping recharge results, prioritizes core empty entries, and filters by prefix', () => {
+    const empty = prepareCommandPaletteResults(searchCommands(''), '', [])
+    const actions = empty.filter((item) => item.group === 'action')
+    expect(actions[0]?.key).toBe('action:recharge')
+    expect(actions[actions.length - 1]?.key).toBe('action:log')
+    const pages = empty.filter((item) => item.group === 'page')
+    expect(pages.slice(0, 4).map((item) => item.page)).toEqual(['home', 'chat', 'extensions', 'settings'])
+
+    const rechargeHits = prepareCommandPaletteResults(searchCommands('充值'), '充值', [])
+    expect(rechargeHits.some((item) => item.key === 'action:recharge')).toBe(true)
+    expect(rechargeHits.some((item) => item.key === 'account:recharge')).toBe(false)
+
+    const subscriptionHits = prepareCommandPaletteResults(searchCommands('充值 订阅'), '充值 订阅', [])
+    expect(subscriptionHits.some((item) => item.key === 'account:recharge')).toBe(true)
+
+    const onlyPages = prepareCommandPaletteResults(searchCommands('设置'), '/ 设置', [])
+    expect(onlyPages.length).toBeGreaterThan(0)
+    expect(onlyPages.every((item) => item.group === 'page')).toBe(true)
+
+    const onlyActions = prepareCommandPaletteResults(searchCommands('检查'), '> 检查', [])
+    expect(onlyActions.length).toBeGreaterThan(0)
+    expect(onlyActions.every((item) => item.group === 'action' || item.group === 'tool')).toBe(true)
+  })
+
+  it('highlights matching query substrings case-insensitively without altering text content', () => {
+    const parts = highlightCommandParts('打开 Claude Code', 'claude')
+    expect(parts).toEqual([
+      { text: '打开 ', hit: false },
+      { text: 'Claude', hit: true },
+      { text: ' Code', hit: false },
+    ])
+    expect(parts.map((part) => part.text).join('')).toBe('打开 Claude Code')
+  })
+
+  it('shows the Arc background task capsule only when work runs on another page', () => {
+    expect(describeBackgroundCapsule([], 'home')).toBeNull()
+    expect(describeBackgroundCapsule(['chat'], 'chat')).toBeNull()
+    expect(describeBackgroundCapsule(['chat'], 'home')).toEqual({
+      label: 'AI 正在生成内容',
+      count: 1,
+      page: 'chat',
+    })
+    expect(describeBackgroundCapsule(['chat', 'video-compose'], 'settings')).toEqual({
+      label: '正在合成视频成片 · 等 2 项',
+      count: 2,
+      page: 'chat',
+    })
   })
 })

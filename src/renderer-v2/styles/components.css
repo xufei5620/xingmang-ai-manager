@@ -410,8 +410,28 @@
 .xm-empty p { margin: 0 0 14px; font-size: var(--font-small); line-height: var(--line-body); }
 .xm-empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 .xm-skeleton { display: flex; flex-direction: column; gap: 10px; }
-.xm-skeleton i { height: 14px; background: var(--panel-2); border-radius: 4px; animation: xm-pulse 1.2s ease-in-out infinite alternate; }
-@keyframes xm-pulse { to { opacity: .45; } }
+.xm-skeleton i { height: 14px; border-radius: 5px; background-color: var(--shimmer-base); background-image: linear-gradient(100deg, transparent 20%, var(--shimmer-shine) 50%, transparent 80%); background-size: 220% 100%; background-position: 100% 0; animation: xm-shimmer 1.55s ease-in-out infinite; }
+.xm-skeleton i:last-child:not(:first-child) { width: 68%; }
+@keyframes xm-shimmer { from { background-position: 120% 0; } to { background-position: -120% 0; } }
+/* 全站路由骨架屏与 PlaceholderBar 共用 Shimmer 扫光材质：放在 components.css 确保独立聊天/测试页不引入 shell.css 时也完整可见。 */
+.v2-shimmer-bar,
+.v2-business-placeholder { background-color: var(--shimmer-base); background-image: linear-gradient(100deg, transparent 20%, var(--shimmer-shine) 50%, transparent 80%); background-size: 220% 100%; background-position: 100% 0; animation: xm-shimmer 1.55s ease-in-out infinite; }
+.v2-route-skeleton { width: 100%; min-height: 300px; display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 18px; padding: 6px 0; }
+.v2-route-skeleton-head { display: grid; gap: 10px; }
+.v2-route-skeleton-title { display: block; width: 180px; height: 26px; border-radius: 7px; }
+.v2-route-skeleton-sub { display: block; width: min(360px, 65%); height: 14px; border-radius: 5px; }
+.v2-route-skeleton-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.v2-route-skeleton-card { display: grid; gap: 10px; padding: 16px; border: 1px solid var(--surface-hairline); border-radius: var(--radius-card); background: var(--panel-solid); }
+.v2-route-skeleton-card .v2-shimmer-bar { display: block; height: 14px; border-radius: 5px; }
+.v2-route-skeleton-card .is-short { width: 38%; height: 12px; }
+.v2-route-skeleton-card .is-wide { width: 88%; height: 22px; border-radius: 6px; }
+.v2-route-skeleton-card .is-mid { width: 64%; }
+.v2-route-skeleton-list { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid var(--surface-hairline); border-radius: var(--radius-card); background: var(--panel-solid); }
+.v2-route-skeleton-list .is-row { display: block; width: 100%; height: 16px; border-radius: 5px; }
+.v2-route-skeleton-list .is-mid { width: 72%; }
+.xm-shiny-text { display: inline-block; color: var(--shiny-base); }
+.xm-shiny-text.is-active { background-image: linear-gradient(110deg, var(--shiny-base) 30%, var(--shiny-peak) 50%, var(--shiny-base) 70%); background-size: 240% 100%; background-position: 100% 0; -webkit-background-clip: text; background-clip: text; color: transparent; animation: xm-shiny-sweep 2.1s linear infinite; }
+@keyframes xm-shiny-sweep { from { background-position: 120% 0; } to { background-position: -120% 0; } }
 .xm-table-wrap { overflow-x: auto; }
 .xm-table-wrap table { width: 100%; border-collapse: collapse; }
 .xm-table-wrap th, .xm-table-wrap td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--surface-divider); font-size: var(--font-small); }
@@ -446,8 +466,9 @@ details:not(.collection-entry, .chat-reasoning, .v2-transcript-activity, .v2-con
 details:not(.collection-entry, .chat-reasoning, .v2-transcript-activity, .v2-config-disclosure) > summary::before { content: ''; width: 5px; height: 5px; flex: none; margin-left: 1px; border-right: 1.5px solid var(--text-3); border-bottom: 1.5px solid var(--text-3); transform: rotate(-45deg); transition: transform var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard); }
 details:not(.collection-entry, .chat-reasoning, .v2-transcript-activity, .v2-config-disclosure)[open] > summary::before { transform: rotate(45deg); border-color: var(--text-2); }
 details:not(.collection-entry, .chat-reasoning, .v2-transcript-activity, .v2-config-disclosure) > summary:hover::before { border-color: var(--text-2); }
-[data-system-reduced-motion="true"] :is(.xm-spin, .xm-skeleton i, .xm-toast, .xm-leave-bar), [data-reduce-motion="1"] :is(.xm-spin, .xm-skeleton i, .xm-toast, .xm-leave-bar), [data-reduced-motion="true"] :is(.xm-spin, .xm-skeleton i, .xm-toast, .xm-leave-bar) { animation: none; }
-[data-window-idle='true'] :is(.xm-spin, .xm-skeleton i) { animation-play-state: paused; }
+[data-system-reduced-motion="true"] :is(.xm-spin, .xm-skeleton i, .v2-shimmer-bar, .v2-business-placeholder, .xm-shiny-text.is-active, .xm-toast, .xm-leave-bar), [data-reduce-motion="1"] :is(.xm-spin, .xm-skeleton i, .v2-shimmer-bar, .v2-business-placeholder, .xm-shiny-text.is-active, .xm-toast, .xm-leave-bar), [data-reduced-motion="true"] :is(.xm-spin, .xm-skeleton i, .v2-shimmer-bar, .v2-business-placeholder, .xm-shiny-text.is-active, .xm-toast, .xm-leave-bar) { animation: none; }
+:is([data-system-reduced-motion="true"], [data-reduce-motion="1"], [data-reduced-motion="true"]) .xm-shiny-text.is-active { background-image: none; color: var(--shiny-base); }
+[data-window-idle='true'] :is(.xm-spin, .xm-skeleton i, .v2-shimmer-bar, .v2-business-placeholder, .xm-shiny-text.is-active) { animation-play-state: paused; }
 :is([data-system-reduced-motion="true"], [data-reduce-motion="1"], [data-reduced-motion="true"]) :is(.xm-btn, .xm-icon-btn, .xm-chip, .xm-segment button, .xm-tabs button, .xm-choice-indicator, .xm-card, .xm-card-head, .xm-card-collapse, .xm-card-actions button[aria-expanded] svg, .xm-tool-card, .xm-tool-row, .xm-list-row, .xm-progress-bar, .xm-switch::before, .xm-switch i, .xm-checkbox, .xm-checkbox::after, details > summary::before, .xm-menu-pop button, .xm-dialog, .xm-dialog[open], .xm-dialog[open] > .xm-modal-content, .xm-modal::backdrop, .xm-modal[open]::backdrop, .xm-drawer, .xm-drawer:popover-open, .xm-menu-pop, .xm-menu-pop:popover-open, .xm-popover-panel, .xm-popover-panel:popover-open, .xm-tooltip-panel, .xm-tooltip-panel:popover-open, .xm-coachmark, .xm-coachmark:popover-open) { transition: none; }
 .xm-visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 .xm-tabular-nums { font-variant-numeric: tabular-nums; }

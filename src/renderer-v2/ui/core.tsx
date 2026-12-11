@@ -119,6 +119,10 @@ export function Skeleton({ rows = 3, testId }: BaseProps & { rows?: number }) {
   const t = useUiText();
   return <div className="xm-skeleton" data-testid={testId} aria-busy="true" aria-label={t('loading')}>{Array.from({ length: Math.max(1, Math.min(50, Math.floor(rows))) }, (_, index) => <i key={index} aria-hidden="true" />)}</div>;
 }
+export function ShinyText({ children, active = true, as = 'span', className, testId }: BaseProps & { children: ReactNode; active?: boolean; as?: 'span' | 'p' | 'div'; className?: string }) {
+  const Tag = as;
+  return <Tag className={cx('xm-shiny-text', active && 'is-active', className)} data-testid={testId}>{children}</Tag>;
+}
 type TableRow = Record<string, ReactNode>;
 // rowLabel: what a screen reader announces for a clickable row. Without it the first cell is used when it
 // is plain text; a cell that is an element (a relative time, a styled id) would read as "[object Object]",

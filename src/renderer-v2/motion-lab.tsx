@@ -35,6 +35,7 @@ import {
   Progress,
   Segment,
   Select,
+  ShinyText,
   Skeleton,
   Switch,
   Tabs,
@@ -788,20 +789,28 @@ function LabWorkspace() {
                 </div>
               </div>
             </Card>
-            <Card title="思考呼吸光 & 骨架屏加载态" meta="切后台自动暂停，零后台耗电">
+            <Card title="银金扫光思考态 & Shimmer 骨架屏" meta="切后台自动暂停，零后台耗电">
               <div className="lab-card-stack">
                 {thinking ? (
                   <>
                     <div className="lab-thinking-box" role="status">
                       <span className="lab-orb" aria-hidden="true" />
-                      <span>正在梳理要点并组织最简洁的回复结构…</span>
+                      <ShinyText>正在梳理要点并组织最简洁的回复结构…</ShinyText>
                     </div>
+                    <button
+                      type="button"
+                      className="lab-bg-capsule"
+                      onClick={() => toast.show('已一键回到正在进行的创作任务', 'ok')}
+                    >
+                      <span className="lab-orb" aria-hidden="true" />
+                      <ShinyText>正在合成视频成片 · 点击返回查看</ShinyText>
+                    </button>
                     <Skeleton rows={3} />
                   </>
                 ) : (
                   <div className="lab-demo-pane">
                     <strong><Sparkles size={14} style={{ verticalAlign: -2, marginRight: 6 }} />等待触发预览</strong>
-                    <p>点左侧「模拟 AI 思考」，即可查看柔和的金色脉冲呼吸光与加载骨架条；切到「减少动画」时它们会自动静止，不造成视觉眩晕。</p>
+                    <p>点左侧「模拟 AI 思考」，即可查看柔和的银金扫光文字、Arc 迷你后台任务胶囊与低饱和 Shimmer 骨架条；切到「减少动画」或「高对比度」时它们会自动静帧。</p>
                   </div>
                 )}
               </div>

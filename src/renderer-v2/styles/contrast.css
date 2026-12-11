@@ -52,6 +52,8 @@
   :root:is(.hc, [data-contrast="high"]) .v2-sidebar { background: var(--rail); }
   :root:is(.hc, [data-contrast="high"]) .v2-workspace-starfield { display: none; }
   :root:is(.hc, [data-contrast="high"]) :is(.xm-menu-pop, .xm-popover-panel, .xm-tooltip-panel, .v2-announcement-popover, .xm-modal::backdrop) { backdrop-filter: none; }
+  :root:is(.hc, [data-contrast="high"]) :is(.xm-skeleton i, .v2-shimmer-bar, .v2-business-placeholder) { animation: none; background-image: none; background-color: var(--shimmer-base); }
+  :root:is(.hc, [data-contrast="high"]) .xm-shiny-text.is-active { animation: none; background-image: none; color: var(--text); }
 }
 
 /* 2. Windows high-contrast themes ------------------------------------------ */
@@ -112,4 +114,6 @@
   :root .xm-field select::picker-icon { display: block; content: normal; }
   :root .xm-select-chevron { display: none; }
   :root :is(.xm-menu-pop, .xm-popover-panel, .xm-tooltip-panel, .v2-announcement-popover, .xm-modal::backdrop) { backdrop-filter: none; }
+  :root :is(.xm-skeleton i, .v2-shimmer-bar, .v2-business-placeholder) { animation: none; background-image: none; border: 1px solid CanvasText; }
+  :root .xm-shiny-text.is-active { animation: none; background-image: none; color: CanvasText; }
 }
