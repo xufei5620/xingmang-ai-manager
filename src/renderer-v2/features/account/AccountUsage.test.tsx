@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { usageFilterFields } from '../../registry/business'
-import { formatUsageBarTooltip, splitUsageFilterFields } from './AccountUsage'
+import { formatUsageBarTooltip, splitUsageFilterFields, usageTooltipPlacement } from './AccountUsage'
 import { CopyActionButton } from './CopyActionButton'
 
 describe('renderer-v2 AccountUsage chart tooltip & advanced filters', () => {
@@ -22,6 +22,14 @@ describe('renderer-v2 AccountUsage chart tooltip & advanced filters', () => {
       amount: '$0.0032',
       countText: null,
     })
+  })
+
+  it('places chart tooltip cleanly above bar tops with left/right edge avoidance', () => {
+    expect(usageTooltipPlacement(0, 7, 0)).toEqual({ edge: 'left', bottomPx: 36 })
+    expect(usageTooltipPlacement(1, 7, 50)).toEqual({ edge: 'near-left', bottomPx: 117 })
+    expect(usageTooltipPlacement(3, 7, 83.33)).toEqual({ edge: 'center', bottomPx: 171 })
+    expect(usageTooltipPlacement(5, 7, 83.33)).toEqual({ edge: 'near-right', bottomPx: 171 })
+    expect(usageTooltipPlacement(6, 7, 100)).toEqual({ edge: 'right', bottomPx: 198 })
   })
 
   it('renders locked-width copy action buttons with accessible labels SSR-safely', () => {

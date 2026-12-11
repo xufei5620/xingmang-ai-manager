@@ -5,13 +5,14 @@ import type { V2Bridge } from './types'
 import { AccountPage, AccountTabBar, accountBackCopy } from './pages-account'
 
 describe('AccountTabBar', () => {
-  it('renders the shared sliding pill tabs with all account section labels and aria wiring', () => {
+  it('renders the shared sliding underline tabs with all account section labels and aria wiring', () => {
     const html = renderToStaticMarkup(createElement(AccountTabBar, {
       tabs: ['overview', 'usage', 'keys', 'recharge', 'security', 'invite'],
       value: 'recharge',
       onChange: () => undefined,
     }))
-    expect(html).toContain('class="xm-tabs xm-tabs-pill"')
+    expect(html).toContain('class="xm-tabs"')
+    expect(html).not.toContain('xm-tabs-pill')
     expect(html).toContain('class="xm-choice-indicator"')
     expect(html).toContain('role="tablist"')
     expect(html).toContain('aria-label="个人中心分区"')

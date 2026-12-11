@@ -453,6 +453,84 @@ interface HomeBalanceCardProps {
   children: ReactNode
 }
 
+/** 首页 7 日花费柱状图悬浮气泡文案：日期标签 + 精确美元金额。 */
+export function formatHomeWeekTooltip(day: { start: number; usd: number }, today: boolean): { label: string; amount: string } {
+  const date = new Date(day.start)
+  const dateText = `${date.getMonth() + 1}月${date.getDate()}日`
+  const label = today ? `今天 · ${dateText}` : `${dateText} ${weekSpendLabel(day.start, false)}`
+  return { label, amount: money(day.usd) }
+}
+
+/** 计算首页 7 日柱状图悬浮气泡水平避让档位，确保在 262px 窄卡内左右都不裁切。 */
+export function homeWeekTooltipEdge(index: number, count: number): 'left' | 'near-left' | 'center' | 'near-right' | 'right' {
+  if (count <= 1) return 'center'
+  if (index <= 0) return 'left'
+  if (index >= count - 1) return 'right'
+  if (index === 1) return 'near-left'
+  if (index === count - 2) return 'near-right'
+  return 'center'
+}
+
+/**
+ * 首页余额卡近 7 天花费柱状图独立子组件：
+ * - 将悬浮/键盘聚焦状态隔离在组件内部，鼠标划过柱子时绝不触发 Home 或 HomeBalanceCard 重画（守住 R8）；
+ * - 完整保留 .v2-home-week-head > b、.v2-home-week-bar > i 与今日柱顶 <em> 的既有结构与布局契约。
+ */
+function HomeWeekSpendChart({
+  total,
+  days,
+  max,
+}: {
+  total: number
+  days: Array<{ start: number; usd: number }> | null
+  max: number
+}) {
+  const [hovered, setHovered] = useState<number | null>(null)
+  const activeIndex = days && hovered !== null && hovered >= 0 && hovered < days.length ? hovered : null
+  const activeDay = activeIndex !== null && days ? days[activeIndex] : null
+  const activeToday = activeIndex !== null && days ? activeIndex === days.length - 1 : false
+  const tooltip = activeDay ? formatHomeWeekTooltip(activeDay, activeToday) : null
+  const edge = activeIndex !== null && days ? homeWeekTooltipEdge(activeIndex, days.length) : 'center'
+  const tooltipLeft = activeIndex !== null && days && days.length > 0
+    ? `${(activeIndex + 0.5) / days.length * 100}%`
+    : undefined
+  return <div className="v2-home-week" data-testid="home-week-spend">
+    <div className="v2-home-week-head"><span>近 7 天花费</span><b>{money(total)}</b></div>
+    {days && <div className={`v2-home-week-stage${activeIndex !== null ? ' has-hover' : ''}`} onMouseLeave={() => setHovered(null)}>
+      <div className="v2-home-week-bars" role="img" aria-label={`近 7 天每天的花费，最多的一天 ${money(max)}，今天到现在 ${money(days[days.length - 1].usd)}`}>
+        {days.map((day, index) => {
+          const today = index === days.length - 1
+          const height = max > 0 ? Math.round(day.usd / max * 100) : 0
+          const active = activeIndex === index
+          return <div
+            key={day.start}
+            tabIndex={0}
+            className={`v2-home-week-day${today ? ' is-today' : ''}${active ? ' is-hovered' : ''}${day.usd <= 0 ? ' is-zero' : ''}`}
+            title={weekSpendHint(day.start, day.usd)}
+            onMouseEnter={() => setHovered(index)}
+            onFocus={() => setHovered(index)}
+            onBlur={() => setHovered((current) => current === index ? null : current)}
+          >
+            <div className="v2-home-week-bar"><i style={{ height: `${height}%` }}>{today && <em>{money(day.usd)}</em>}</i></div>
+            <span>{weekSpendLabel(day.start, today)}</span>
+          </div>
+        })}
+      </div>
+      {tooltip && tooltipLeft && (
+        <div
+          className={`v2-home-week-tooltip is-edge-${edge}`}
+          role="tooltip"
+          style={{ left: tooltipLeft }}
+          data-testid="home-week-tooltip"
+        >
+          <span className="v2-home-week-tooltip-date">{tooltip.label}</span>
+          <strong className="v2-home-week-tooltip-amount">{tooltip.amount}</strong>
+        </div>
+      )}
+    </div>}
+  </div>
+}
+
 /**
  * 余额卡的外框和每次刷新都会变的那几样：转圈、「最后更新于」、更新失败（R8）。它自己订阅余额，
  * 每分钟一次的刷新只重画这一小块；金额和下面那几行是首页画好交进来的，余额没变就原样留着，
@@ -1588,7 +1666,7 @@ export function Home(props: HomeProps) {
           {recentError ? <div className="v2-home-recent-empty" role="status">{recentError}<Button size="xs" variant="ghost" onClick={() => setRecentAttempt((value) => value + 1)}>重新加载</Button></div>
             : !recent ? <div className="v2-home-recent-empty" role="status">正在读取最近记录</div>
               : recent.items.length ? recent.items.slice(0, 3).map(renderRecentRow)
-                : <div className="v2-home-recent-empty">暂无对话记录。使用工具对话后，最近的记录将显示在此处。</div>}
+                : <div className="v2-home-recent-empty is-idle"><span className="v2-home-recent-empty-icon" aria-hidden="true"><MessageSquare size={15} /></span><span className="v2-home-recent-empty-text">暂无对话记录。使用工具对话后，最近的记录将显示在此处。</span></div>}
         </div>
       </section>
       <HomeBalanceCard hasBalance={Boolean(balance)} waiting={props.accountRestoring ? 'restoring' : account ? 'reading' : null} onRefresh={balanceStore && account ? refreshBalanceCard : undefined}
@@ -1601,19 +1679,7 @@ export function Home(props: HomeProps) {
         recharge={props.supportsBilling !== false && <Button variant="secondary" size="sm" onClick={() => props.onNavigate('account', 'recharge')} testId="home-recharge">充值</Button>}>
         {subscriptionLine && <p className="v2-home-balance-sub" data-testid="home-subscription">{subscriptionLine}</p>}
         {runwayLine && <p className={`v2-home-balance-days${lowMoney && runway?.days != null ? ' is-warn' : ''}`} data-testid="home-balance-days">{runwayLine}</p>}
-        {account && props.supportsUsage !== false && weekTotal !== null && <div className="v2-home-week" data-testid="home-week-spend">
-          <div className="v2-home-week-head"><span>近 7 天花费</span><b>{money(weekTotal)}</b></div>
-          {weekDays && <div className="v2-home-week-bars" role="img" aria-label={`近 7 天每天的花费，最多的一天 ${money(weekMax)}，今天到现在 ${money(weekDays[weekDays.length - 1].usd)}`}>
-            {weekDays.map((day, index) => {
-              const today = index === weekDays.length - 1
-              const height = weekMax > 0 ? Math.round(day.usd / weekMax * 100) : 0
-              return <div key={day.start} className={`v2-home-week-day${today ? ' is-today' : ''}`} title={weekSpendHint(day.start, day.usd)}>
-                <div className="v2-home-week-bar"><i style={{ height: `${height}%` }}>{today && <em>{money(day.usd)}</em>}</i></div>
-                <span>{weekSpendLabel(day.start, today)}</span>
-              </div>
-            })}
-          </div>}
-        </div>}
+        {account && props.supportsUsage !== false && weekTotal !== null && <HomeWeekSpendChart total={weekTotal} days={weekDays} max={weekMax} />}
       </HomeBalanceCard>
     </div>
     <section className="v2-home-tools" data-testid="home-your-tools">

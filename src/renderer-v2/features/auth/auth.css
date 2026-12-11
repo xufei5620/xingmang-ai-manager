@@ -103,6 +103,44 @@
 .auth-source-label { color: var(--text-2); font-size: 12.5px; font-weight: 500; }
 .auth-more { display: flex; }
 .auth-field { display: grid; gap: 6px; min-width: 0; }
+/* 邮箱输入框内嵌「获取验证码」精雕为同心圆角柔底胶囊按钮，告别生硬直角内套框 */
+.auth-form .xm-field-control.has-addon input:not([type='checkbox']) { padding-right: 118px; }
+.auth-form .xm-field-addon { right: 5px; top: 5px; bottom: 5px; align-items: center; }
+.auth-form .xm-field-addon > .xm-btn {
+  height: 100%;
+  min-height: 0;
+  padding-inline: 12px;
+  border-radius: 999px;
+  border: 1px solid var(--soft-line);
+  background: var(--soft);
+  color: var(--gold-tx);
+  font-size: var(--font-small-compact);
+  font-weight: 600;
+  box-shadow: none;
+  transition:
+    background var(--motion-fast, 150ms) var(--ease-standard),
+    border-color var(--motion-fast, 150ms) var(--ease-standard),
+    color var(--motion-fast, 150ms) var(--ease-standard),
+    transform var(--motion-instant, 80ms) var(--ease-spring, ease);
+}
+.auth-form .xm-field-addon > .xm-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--gold) 18%, var(--soft));
+  border-color: color-mix(in srgb, var(--gold) 44%, var(--soft-line));
+}
+.auth-form .xm-field-addon > .xm-btn:active:not(:disabled) {
+  transform: scale(var(--press-scale, 0.972));
+}
+.auth-form .xm-field-addon > .xm-btn:disabled {
+  background: var(--panel-2);
+  border-color: var(--line);
+  color: var(--text-3);
+  opacity: 0.85;
+}
+:root.hc .auth-form .xm-field-addon > .xm-btn {
+  border-color: var(--btn-2-line);
+  background: var(--btn-2-bg);
+  color: var(--text);
+}
 .auth-field-optional { margin-left: 8px; color: var(--text-3); font-weight: 400; }
 .auth-error, .auth-message, .auth-note { display: flex; align-items: flex-start; gap: 8px; margin: 0; padding: 9px 12px; border-radius: 10px; corner-shape: squircle; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; text-wrap: pretty; }
 .auth-error { background: var(--bad-soft); color: var(--bad-tx); }
@@ -247,9 +285,10 @@
 .auth-otp-slot.is-filled {
   border-color: color-mix(in srgb, var(--gold) 55%, var(--input-line));
   background: color-mix(in srgb, var(--soft) 55%, var(--panel-solid));
+  animation: auth-otp-slot-settle calc(210ms * var(--motion-scale, 1)) var(--ease-spring, ease) both;
 }
 .auth-otp-slot.is-filled .auth-otp-char {
-  animation: auth-otp-pop calc(180ms * var(--motion-scale, 1)) var(--ease-spring, ease) both;
+  animation: auth-otp-pop calc(210ms * var(--motion-scale, 1)) var(--ease-spring, ease) both;
 }
 .auth-otp-slot.is-active,
 .auth-otp-slot.is-selected {
@@ -321,8 +360,15 @@
 }
 
 @keyframes auth-otp-pop {
-  from { opacity: 0.25; transform: scale(0.84) translateY(2px); }
-  to { opacity: 1; transform: scale(1) translateY(0); }
+  0% { opacity: 0; transform: scale(0.68) translateY(4px); }
+  65% { opacity: 1; transform: scale(1.09) translateY(-1px); }
+  100% { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+@keyframes auth-otp-slot-settle {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.03); }
+  100% { transform: scale(1); }
 }
 
 @keyframes auth-otp-blink {
@@ -506,6 +552,7 @@
   outline-offset: 1px;
 }
 
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-form .xm-field-addon > .xm-btn,
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-otp-slot,
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-install-ring-fill,
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-install-phase-dot,
@@ -513,6 +560,7 @@
   transition: none;
 }
 
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-otp-slot.is-filled,
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-otp-slot.is-filled .auth-otp-char,
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-otp-caret,
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-install-ring.is-indeterminate > svg,

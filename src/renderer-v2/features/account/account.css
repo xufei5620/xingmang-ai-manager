@@ -1,8 +1,47 @@
 /* 个人中心与充值转化页专属样式：全部使用 tokens.css 语义变量，零硬编码色值。 */
 
+/* 个人中心一级导航：Apple / Stripe / Linear 风格底部星芒金滑行下划线 Tab，与页内分段控件拉开层级 */
 .v2-acct-tabs-host {
-  margin-bottom: 16px;
+  margin-bottom: 18px;
   max-width: 100%;
+}
+
+.v2-acct-tabs-host > .xm-tabs {
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-bottom: 1px solid var(--surface-divider, var(--line));
+}
+
+.v2-acct-tabs-host > .xm-tabs > button {
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 7px 7px 0 0;
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+.v2-acct-tabs-host > .xm-tabs > button:hover:not(:disabled):not(.is-active) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--panel-hover) 55%, transparent);
+}
+
+.v2-acct-tabs-host > .xm-tabs > button.is-active {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.v2-acct-tabs-host > .xm-tabs > .xm-choice-indicator {
+  height: 2.5px;
+  bottom: -1px;
+  border-radius: 99px;
+  background: var(--gold);
+  box-shadow: 0 -1px 8px var(--accent-glow);
+}
+
+:root.hc .v2-acct-tabs-host > .xm-tabs > .xm-choice-indicator {
+  box-shadow: none;
 }
 
 /* 档位卡高质感升级：键帽微立体渐变、悬停微抬、星芒金选中边框与柔和微光反馈 */
@@ -382,10 +421,95 @@
   color: var(--ok-tx);
 }
 
-/* 用量账单柱状图：底部错峰生长动效 + 精致悬浮 Tooltip 气泡 + 切换周期保留旧柱平滑过渡 */
+/* 用量账单 KPI 卡片丰满排版：头行微图标徽章 + 舒展数值区 + 底部极细装饰线，消除右两卡底部发空 */
+.v2-business-account .v2-usage-stat {
+  gap: 10px;
+  justify-content: space-between;
+  min-height: 106px;
+  padding: 16px 18px 14px;
+  transition:
+    border-color var(--motion-fast, 150ms) var(--ease-standard),
+    box-shadow var(--motion-fast, 150ms) var(--ease-standard);
+}
+
+.v2-business-account .v2-usage-stat:hover {
+  border-color: var(--line-2);
+  box-shadow: var(--surface-card-hover-shadow, var(--sh-2));
+}
+
+.v2-business-account .v2-usage-stat.is-primary {
+  background: radial-gradient(240px 100px at 0% 0%, var(--glow), transparent 72%), var(--panel-solid);
+}
+
+.v2-usage-stat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.v2-usage-stat-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  corner-shape: squircle;
+  border: 1px solid var(--surface-hairline, var(--line));
+  background: var(--panel-2);
+  color: var(--text-3);
+}
+
+.v2-usage-stat-icon.is-gold {
+  border-color: var(--soft-line);
+  background: var(--soft);
+  color: var(--gold-tx);
+}
+
+.v2-usage-stat-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.v2-usage-stat-body > small {
+  color: var(--text-3);
+  font-size: var(--font-small);
+  font-variant-numeric: tabular-nums;
+}
+
+.v2-business-account .v2-usage-stat-value {
+  font-size: 27px;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+}
+
+.v2-usage-stat-rule {
+  display: block;
+  height: 2px;
+  width: 34px;
+  border-radius: 99px;
+  background: var(--line-2);
+  opacity: 0.7;
+}
+
+.v2-usage-stat-rule.is-gold {
+  width: 46px;
+  background: linear-gradient(90deg, var(--gold), color-mix(in srgb, var(--gold) 25%, transparent));
+  opacity: 0.95;
+}
+
+/* 用量账单柱状图：底部错峰生长动效 + 柱顶安全留白悬浮气泡（含微尖角与左右避让）+ 切换周期保留旧柱平滑过渡 */
 .v2-usage-chart-wrap {
   position: relative;
+  padding-bottom: 24px;
   transition: opacity var(--motion-fast, 150ms) var(--ease-standard);
+}
+
+.v2-business-account .v2-usage-chart {
+  margin-bottom: 0;
 }
 
 .v2-usage-chart-wrap.is-refreshing {
@@ -408,43 +532,85 @@
   transition:
     height var(--motion-glide, 240ms) var(--ease-spring, ease),
     background var(--motion-fast, 150ms) var(--ease-standard),
-    filter var(--motion-fast, 150ms) var(--ease-standard);
+    filter var(--motion-fast, 150ms) var(--ease-standard),
+    opacity var(--motion-fast, 150ms) var(--ease-standard);
+}
+
+.v2-usage-chart-wrap.has-hover .v2-usage-chart-col:not(.is-hovered) .v2-usage-chart-bar {
+  opacity: 0.62;
 }
 
 .v2-business-account .v2-usage-chart-col.is-hovered .v2-usage-chart-bar {
-  filter: brightness(1.1);
+  filter: brightness(1.08);
 }
 
-/* 当精致悬浮气泡出现时隐藏被悬停柱头上的简短纯数字，避免与气泡双字重叠 */
-.v2-business-account .v2-usage-chart-col.is-hovered .v2-usage-chart-bar > span {
+/* 悬浮气泡浮出时隐藏被悬停柱头及相邻今日柱上的静态数字，彻底杜绝气泡与柱头文字双字碰撞 */
+.v2-business-account .v2-usage-chart-col.is-hovered .v2-usage-chart-bar > span,
+.v2-usage-chart-wrap.has-hover .v2-usage-chart-col.is-current:not(.is-hovered) .v2-usage-chart-bar > span {
   opacity: 0;
 }
 
 .v2-usage-tooltip {
   position: absolute;
-  top: -8px;
-  z-index: 6;
+  z-index: 12;
   display: grid;
   gap: 2px;
   min-width: 118px;
   padding: 7px 11px;
-  border: 1px solid color-mix(in srgb, var(--gold) 28%, var(--line-2));
+  border: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line-2));
   border-radius: 10px;
   corner-shape: squircle;
   background: var(--pop-translucent, var(--pop));
   backdrop-filter: var(--overlay-blur, none);
   box-shadow: var(--surface-pop-shadow, var(--sh-2));
   pointer-events: none;
-  transform: translate(-50%, -18%);
+  transform: translateX(-50%);
   animation: v2-usage-tooltip-in calc(140ms * var(--motion-scale, 1)) var(--ease-spring, ease) both;
 }
 
+.v2-usage-tooltip::after {
+  content: '';
+  position: absolute;
+  bottom: -5px;
+  left: 50%;
+  width: 8px;
+  height: 8px;
+  border-right: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line-2));
+  border-bottom: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line-2));
+  background: var(--pop-translucent, var(--pop));
+  transform: translateX(-50%) rotate(45deg);
+}
+
 .v2-usage-tooltip.is-edge-left {
-  transform: translate(-18%, -18%);
+  transform: translateX(-16%);
+}
+
+.v2-usage-tooltip.is-edge-left::after {
+  left: 16%;
+}
+
+.v2-usage-tooltip.is-edge-near-left {
+  transform: translateX(-34%);
+}
+
+.v2-usage-tooltip.is-edge-near-left::after {
+  left: 34%;
+}
+
+.v2-usage-tooltip.is-edge-near-right {
+  transform: translateX(-66%);
+}
+
+.v2-usage-tooltip.is-edge-near-right::after {
+  left: 66%;
 }
 
 .v2-usage-tooltip.is-edge-right {
-  transform: translate(-82%, -18%);
+  transform: translateX(-84%);
+}
+
+.v2-usage-tooltip.is-edge-right::after {
+  left: 84%;
 }
 
 .v2-usage-tooltip-title {
@@ -483,11 +649,11 @@
 @keyframes v2-usage-tooltip-in {
   from {
     opacity: 0;
-    margin-top: 4px;
+    margin-bottom: -4px;
   }
   to {
     opacity: 1;
-    margin-top: 0;
+    margin-bottom: 0;
   }
 }
 
@@ -598,6 +764,7 @@
 }
 
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-usage-chart-wrap,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-business-account .v2-usage-stat,
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-business-account .v2-usage-chart-bar,
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-usage-advanced-chevron,
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-copy-layer {

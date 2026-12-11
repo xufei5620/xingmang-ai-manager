@@ -183,8 +183,8 @@ export function accountHeadLead(profile: Pick<Profile, 'username' | 'email'> | n
 type ReadFailure = { message: string; detail?: string }
 
 /**
- * 个人中心六个页签，横排（v4）。接入统一物理滑动 `<Tabs variant="pill">`，
- * 左右方向键挪焦点、回车或空格才打开（手动激活），并通过 useLayoutEffect 同步原 id 保持 panel 关联与脚本兼容。
+ * 个人中心六个页签，横排（v4）。采用 Apple / Stripe 风格底部星芒金滑行下划线 `<Tabs variant="underline">`，
+ * 与页内次级分段筛选清晰拉开层级；左右方向键挪焦点、回车或空格才打开（手动激活），并通过 useLayoutEffect 同步原 id 保持 panel 关联与脚本兼容。
  */
 export function AccountTabBar({
   tabs,
@@ -210,7 +210,7 @@ export function AccountTabBar({
     <div ref={hostRef} className="v2-acct-tabs-host">
       <Tabs
         label="个人中心分区"
-        variant="pill"
+        variant="underline"
         activation="manual"
         testId="account-tabs"
         value={value}

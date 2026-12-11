@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { Home, bootstrapNoticeExpiresAt, cliHooksAutoRepairedText, homeMoneyNotice, homeToolGridClass, homeToolRequest, homeWalletEmpty, hookRepairsToAnnounce, lowBalanceText, parseAnnouncedHookRepairs, pickFirstRunTool, recentResumeOffered, spotlightDisabled, type HomeProps } from './Home'
+import { Home, bootstrapNoticeExpiresAt, cliHooksAutoRepairedText, formatHomeWeekTooltip, homeMoneyNotice, homeToolGridClass, homeToolRequest, homeWalletEmpty, homeWeekTooltipEdge, hookRepairsToAnnounce, lowBalanceText, parseAnnouncedHookRepairs, pickFirstRunTool, recentResumeOffered, spotlightDisabled, type HomeProps } from './Home'
 import { presentTools, type ToolboxSnapshot } from './model'
 import type { ProviderId } from '../../../../electron/ipc-contract'
 import type { ToolboxPartitionFailure, ToolsApi } from './api'
@@ -2588,5 +2588,16 @@ describe('renderer-v2 home Antigravity cards', () => {
     expect(spotlightDisabled(makeRoot({ systemReducedMotion: 'true' }))).toBe(true)
     expect(spotlightDisabled(makeRoot({ reduceMotion: '1' }))).toBe(true)
     expect(spotlightDisabled(makeRoot({}, ['hc']))).toBe(true)
+  })
+
+  it('formats Home 7-day spend tooltip labels and avoids clipping at both chart edges', () => {
+    const start = new Date(2026, 9, 8, 0, 0, 0).getTime()
+    expect(formatHomeWeekTooltip({ start, usd: 1.2 }, false)).toEqual({ label: '10月8日 周四', amount: '$1.20' })
+    expect(formatHomeWeekTooltip({ start, usd: 0.48 }, true)).toEqual({ label: '今天 · 10月8日', amount: '$0.48' })
+    expect(homeWeekTooltipEdge(0, 7)).toBe('left')
+    expect(homeWeekTooltipEdge(1, 7)).toBe('near-left')
+    expect(homeWeekTooltipEdge(3, 7)).toBe('center')
+    expect(homeWeekTooltipEdge(5, 7)).toBe('near-right')
+    expect(homeWeekTooltipEdge(6, 7)).toBe('right')
   })
 })

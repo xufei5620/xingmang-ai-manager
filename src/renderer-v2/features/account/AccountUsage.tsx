@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { BarChart3, ChevronDown, ChevronRight, ChevronUp, ListX, RefreshCw, Search } from 'lucide-react'
+import { Activity, BarChart3, ChevronDown, ChevronRight, ChevronUp, Coins, FileText, ListX, RefreshCw, Search, type LucideIcon } from 'lucide-react'
 import { Button, Card, Dialog, Empty, Input, Notice, Pill, SearchInput, Segment, Select, Table } from '../../ui'
 import {
   ClockTime,
@@ -127,6 +127,28 @@ export function formatUsageBarTooltip(
   }
 }
 
+export type UsageTooltipEdge = 'left' | 'near-left' | 'center' | 'near-right' | 'right'
+
+/**
+ * 计算花费趋势悬浮气泡定位：
+ * - 纵向严格浮在当前柱顶上方 12px 留白处（基线 24px + 162px 绘图区高度 * 柱高占比 + 12px），永不压盖任何柱体；
+ * - 横向按首尾与次首尾档位自动避让卡片左右边缘。
+ */
+export function usageTooltipPlacement(
+  activeIndex: number,
+  count: number,
+  ratioPercent: number,
+): { edge: UsageTooltipEdge; bottomPx: number } {
+  const clamped = Math.max(0, Math.min(100, Number.isFinite(ratioPercent) ? ratioPercent : 0))
+  const bottomPx = Math.round(24 + 162 * (clamped / 100) + 12)
+  if (count <= 1) return { edge: 'center', bottomPx }
+  if (activeIndex <= 0) return { edge: 'left', bottomPx }
+  if (activeIndex >= count - 1) return { edge: 'right', bottomPx }
+  if (count >= 5 && activeIndex === 1) return { edge: 'near-left', bottomPx }
+  if (count >= 5 && activeIndex === count - 2) return { edge: 'near-right', bottomPx }
+  return { edge: 'center', bottomPx }
+}
+
 /**
  * 用量看板要的数。星芒账号「7 天」「30 天」每根柱子按本地日、本地周各问一次再合起来（见 usageSegments），
  * 「24 小时」问一次按小时的桶；历史账号后台只回全部时间的累计，问一次就够。每次读都算到「现在」：
@@ -177,15 +199,14 @@ function SpendChart({
   const scale = usageChartScale(amounts)
   const last = bars.length - 1
   const activeIndex = hovered !== null && hovered >= 0 && hovered < bars.length ? hovered : null
+  const activeRatio = activeIndex !== null && scale.top > 0 ? amounts[activeIndex] / scale.top * 100 : 0
   const tooltip = activeIndex !== null ? formatUsageBarTooltip(bars[activeIndex], amounts[activeIndex]) : null
-  const tooltipEdge = activeIndex === null ? ''
-    : activeIndex === 0 ? ' is-edge-left'
-      : activeIndex === last ? ' is-edge-right' : ''
+  const placement = activeIndex !== null ? usageTooltipPlacement(activeIndex, bars.length, activeRatio) : null
   const tooltipLeft = activeIndex !== null && bars.length > 0
     ? `calc(48px + (100% - 48px) * ${(activeIndex + 0.5) / bars.length})`
     : undefined
   return (
-    <div className={`v2-usage-chart-wrap${refreshing ? ' is-refreshing' : ''}`}>
+    <div className={`v2-usage-chart-wrap${refreshing ? ' is-refreshing' : ''}${activeIndex !== null ? ' has-hover' : ''}`}>
       <div
         key={`${range}:${bars.map((bar) => bar.start).join(',')}`}
         className="v2-usage-chart"
@@ -219,11 +240,11 @@ function SpendChart({
           )
         })}
       </div>
-      {tooltip && tooltipLeft && (
+      {tooltip && placement && tooltipLeft && (
         <div
-          className={`v2-usage-tooltip${tooltipEdge}`}
+          className={`v2-usage-tooltip is-edge-${placement.edge}`}
           role="tooltip"
-          style={{ left: tooltipLeft }}
+          style={{ left: tooltipLeft, bottom: `${placement.bottomPx}px` }}
           data-testid="usage-chart-tooltip"
         >
           <span className="v2-usage-tooltip-title">{tooltip.title}</span>
@@ -253,14 +274,23 @@ function UsageDashboard({
   const summaryOnly = Boolean(data) ? data?.bars === null : !trends
   const days = Number(range)
   // 大字只放三种：数字、读取中的灰条、读不到时的「—」（下面一行小字说没读到）。
-  function stat(title: string, value: string | undefined, small?: string, gold?: boolean) {
+  // 图标徽章与底部细装饰线均为纯视觉增强（aria-hidden），严格不改 [data-testid="usage-stats"] 的文本内容契约。
+  function stat(title: string, value: string | undefined, Icon: LucideIcon, small?: string, gold?: boolean) {
     return (
-      <section className="v2-acct-card v2-usage-stat">
-        <span className="v2-acct-muted">{title}</span>
-        <strong className={`v2-usage-stat-value${gold ? ' is-gold' : ''}`} title={value === undefined && failed ? '暂未获取' : undefined}>
-          {value ?? (failed ? '—' : <PlaceholderBar width="4em" />)}
-        </strong>
-        {value === undefined && failed ? <small>暂未获取</small> : small && <small>{small}</small>}
+      <section className={`v2-acct-card v2-usage-stat${gold ? ' is-primary' : ''}`}>
+        <div className="v2-usage-stat-head">
+          <span className="v2-acct-muted">{title}</span>
+          <span className={`v2-usage-stat-icon${gold ? ' is-gold' : ''}`} aria-hidden="true">
+            <Icon size={14} aria-hidden="true" />
+          </span>
+        </div>
+        <div className="v2-usage-stat-body">
+          <strong className={`v2-usage-stat-value${gold ? ' is-gold' : ''}`} title={value === undefined && failed ? '暂未获取' : undefined}>
+            {value ?? (failed ? '—' : <PlaceholderBar width="4em" />)}
+          </strong>
+          {value === undefined && failed ? <small>暂未获取</small> : small && <small>{small}</small>}
+        </div>
+        <span className={`v2-usage-stat-rule${gold ? ' is-gold' : ''}`} aria-hidden="true" />
       </section>
     )
   }
@@ -292,9 +322,9 @@ function UsageDashboard({
         />
       )}
       <div className="v2-usage-stats" data-testid="usage-stats">
-        {stat('总花费', data ? usageQuotaCost(data.totals.quota, balance) : undefined, trends && !summaryOnly ? usageDailyAverageText(costUsd, days) : undefined, true)}
-        {stat('请求次数', data?.totals.count.toLocaleString())}
-        {stat('处理字数', data?.totals.tokens.toLocaleString())}
+        {stat('总花费', data ? usageQuotaCost(data.totals.quota, balance) : undefined, Coins, trends && !summaryOnly ? usageDailyAverageText(costUsd, days) : undefined, true)}
+        {stat('请求次数', data?.totals.count.toLocaleString(), Activity)}
+        {stat('处理字数', data?.totals.tokens.toLocaleString(), FileText)}
       </div>
       {trends && !summaryOnly && (
         <div className="v2-usage-charts">

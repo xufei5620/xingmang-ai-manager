@@ -107,7 +107,7 @@ export function OtpCodeInput({
                 data-filled={isFilled ? 'true' : 'false'}
                 data-active={isActive ? 'true' : 'false'}
               >
-                <span className="auth-otp-char">{char}</span>
+                <span key={isFilled ? `char-${char}` : 'empty'} className="auth-otp-char">{char}</span>
                 {isActive && !isFilled && <span className="auth-otp-caret" />}
               </span>
             )
