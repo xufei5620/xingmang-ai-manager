@@ -10,6 +10,7 @@ import type { PackageSite } from '../../../../electron/package-site'
 import { getAuthApi, type AccountSiteId, type AuthApi } from './api'
 import { packageAccountCopy } from './package-accounts'
 import { LegalDocument } from './LegalDocument'
+import { OtpCodeInput } from './OtpCodeInput'
 import { isUsernameTakenError } from './account-errors'
 import { accountSources, authFailure, authOfflineMessage, isEmail, isTwoFactorChallenge, isTwoFactorExpired, normalizeEmail, normalizeLoginAccount, parseInviteCode, parseRecoveryCode, parseTwoFactorCode, passwordChangeOutcomeUnknown, registrationStatusFailure, requiresBrowserAuthentication, sessionMatchesLogin, suggestEmailCorrection, usernameFromEmail, validateNewPassword, validateRegistration, type AuthFailureKind, type RegistrationDraft, type RegistrationErrors } from './state'
 import { useCooldown } from './useCooldown'
@@ -93,6 +94,8 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const [fieldErrors, setFieldErrors] = useState<RegistrationErrors>({})
   // 别的都填对了、只差没勾协议时点「注册并登录」：弹框问一句，不再只报一句红字让人回去找那个小勾（D49）。
   const [agreePrompt, setAgreePrompt] = useState(false)
+  // 空提交或字段有错且同时漏勾协议时，就地一并提醒勾选协议，避免填完字段再被二次打断（仍不抢弹 agreePrompt）。
+  const [agreeError, setAgreeError] = useState('')
   // 邮箱拼错的提示只在离开邮箱框或点按钮之后出，免得边打字边闪「你是不是想填」。
   const [emailChecked, setEmailChecked] = useState(false)
   // 看过提示仍坚持用的那个地址：提醒一次，第二次照原样发，不拦死。
@@ -211,7 +214,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const changeMode = (next: AuthMode, nextIdentifier?: string) => {
     if (locked.current || (next === 'register' && !packageAccounts.registration)) return
     epoch.invalidate()
-    setMode(next); setError(''); setMessage(''); setFailure(null); setBrowserAuthentication(false); setFieldErrors({}); leaveTwoFactor(); clearRecoveredPassword()
+    setMode(next); setError(''); setMessage(''); setFailure(null); setBrowserAuthentication(false); setFieldErrors({}); setAgreeError(''); leaveTwoFactor(); clearRecoveredPassword()
     if (next === 'register') { setPassword(''); setRemember(false) }
     if (nextIdentifier !== undefined) { setIdentifier(nextIdentifier); setPassword(''); loginTouched.current = true }
     if (next === 'recovery') { setRecoveryStep(1); const email = normalizeLoginAccount(identifier); if (isEmail(email)) setRecoveryEmail(email) }
@@ -341,6 +344,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const updateRegistration = <K extends keyof RegistrationDraft>(key: K, value: RegistrationDraft[K]) => {
     setRegistration((draft) => ({ ...draft, [key]: value }))
     setFieldErrors((errors) => ({ ...errors, [key]: undefined }))
+    if (key === 'agreed' && value) setAgreeError('')
   }
   const updateEmail = (value: string, checked = false) => {
     const follow = usernameFollowsEmail.current
@@ -384,7 +388,12 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
     const draft = { ...registration, email: checkEmail(), code: normalizeEmailVerificationCode(registration.code), agreed: registration.agreed || agreedNow }
     const errors = validateRegistration(draft, status.emailVerificationEnabled, codeSent)
     setFieldErrors(errors)
-    if (Object.keys(errors).length || !passesTypoCheck(draft.email)) return
+    if (Object.keys(errors).length) {
+      setAgreeError(draft.agreed ? '' : '请阅读并勾选同意《用户协议》和《隐私政策》')
+      return
+    }
+    setAgreeError('')
+    if (!passesTypoCheck(draft.email)) return
     if (!draft.agreed) { setAgreePrompt(true); return }
     void run('创建账号', async (current) => {
       try { await api.register({ email: draft.email.trim(), username: draft.username.trim(), password: draft.password, verificationCode: draft.code, affCode: parseInviteCode(draft.invite) || undefined }) }
@@ -543,14 +552,14 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   ].filter(Boolean) : []
 
   if (legal) return <LegalDocument api={api} kind={legal} onClose={() => setLegal(null)} />
-  if (routesOpen && connectionSettings) return <Dialog key="connection-routes" open title="切换连接线路" subtitle="返回后可继续填写；新线路将在重启星芒后生效。" width={640} onClose={() => setRoutesOpen(false)} busy={routesBusy} testId="auth-connection-routes" footer={<Button disabled={routesBusy} onClick={() => setRoutesOpen(false)} testId="auth-connection-back">返回继续填写</Button>}>
+  if (routesOpen && connectionSettings) return <Dialog key="connection-routes" open title="切换连接线路" subtitle="返回后可继续填写；新线路将在重启星芒后生效。" width={640} onClose={() => setRoutesOpen(false)} busy={routesBusy} testId="auth-connection-routes" footer={<>{onRelaunch && <Button variant="primary" icon={RotateCcw} disabled={routesBusy} onClick={onRelaunch} testId="auth-connection-relaunch">立即重启星芒</Button>}<Button disabled={routesBusy} onClick={() => setRoutesOpen(false)} testId="auth-connection-back">返回继续填写</Button></>}>
     {connectionSettings(setRoutesBusy)}
   </Dialog>
   function link(label: string, testId: string, onClick: () => void, disabled = busy) {
     return <button type="button" className="auth-link" disabled={disabled} onClick={onClick} data-testid={testId}>{label}</button>
   }
-  const agreement = (checked: boolean, onChange: (checked: boolean) => void) => <div className="auth-agreement"><label><input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} data-testid="auth-agree" disabled={busy} />我已阅读并同意</label>{link('《用户协议》', 'auth-terms', () => setLegal('user-agreement'))}和{link('《隐私政策》', 'auth-privacy', () => setLegal('privacy-policy'))}</div>
-  const rememberBox = (testId: string) => <label className="auth-checkbox"><input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} disabled={busy} data-testid={testId} />记住密码</label>
+  const agreement = (checked: boolean, onChange: (checked: boolean) => void) => <div className="auth-agreement"><label><input type="checkbox" className="xm-checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} data-testid="auth-agree" disabled={busy} />我已阅读并同意</label>{link('《用户协议》', 'auth-terms', () => setLegal('user-agreement'))}和{link('《隐私政策》', 'auth-privacy', () => setLegal('privacy-policy'))}</div>
+  const rememberBox = (testId: string) => <label className="auth-checkbox"><input type="checkbox" className="xm-checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} disabled={busy} data-testid={testId} />记住密码</label>
   const emailSuggestion = emailChecked ? suggestEmailCorrection(registration.email) : null
   const field = (label: string, id: string, value: string, onChange: (value: string) => void, { optional, ...options }: { type?: string; autoComplete?: string; placeholder?: string; error?: string; password?: boolean; maxLength?: number; mono?: boolean; addon?: ReactNode; optional?: boolean; onBlur?: (event: FocusEvent<HTMLInputElement>) => void } = {}) => <div className="auth-field" key={id}><Input id={id} label={optional ? <>{label}<span className="auth-field-optional">选填</span></> : label} testId={id} value={value} onChange={(event) => onChange(event.target.value)} disabled={busy} aria-label={label} {...options} /></div>
   const recoveryResetStep = mode === 'recovery' && source.supportsPasswordReset
@@ -565,7 +574,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
                 : recovered ? <Button variant="primary" icon={ArrowRight} loading={busy} onClick={continueWithTempPassword} testId="forgot-continue">继续</Button>
                   : <Button variant="primary" loading={busy} onClick={loginWithTempPassword} testId="forgot-finish">{busy ? '正在登录…' : '用临时密码登录'}</Button>
   const routesLink = Boolean(connectionSettings) && !(mode === 'recovery' && recoveryStep === 3)
-  const alternatives = twoFactor ? [link(twoFactor.backup ? '用验证器里的数字' : '手机不在身边？用备用码登录', 'login-2fa-switch', switchTwoFactorInput)]
+  const alternatives = twoFactor ? [<span key="2fa-switch">{link(twoFactor.backup ? '用验证器里的数字' : '手机不在身边？用备用码登录', 'login-2fa-switch', switchTwoFactorInput)}</span>]
     : [
       mode === 'login' && packageAccounts.registration && <span key="register">没有账号？{link('注册新账号', 'login-register', () => changeMode('register'))}</span>,
       mode === 'register' && <span key="login">已有账号？{link('前往登录', 'register-login', () => changeMode('login'))}</span>,
@@ -586,7 +595,9 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
       {notice}
       {twoFactor && <>
         <p className="auth-lead" data-testid="login-2fa-hint">{twoFactor.backup ? '请输入一个未使用过的备用码。' : '请打开手机验证器，输入星芒账号对应的 6 位数字。'}</p>
-        {field(twoFactor.backup ? '备用码' : '验证码', 'login-2fa-code', twoFactorCode, setTwoFactorCode, { autoComplete: twoFactor.backup ? 'off' : 'one-time-code', placeholder: twoFactor.backup ? '备用码' : '6 位数字', maxLength: 64, mono: true })}
+        {twoFactor.backup
+          ? field('备用码', 'login-2fa-code', twoFactorCode, setTwoFactorCode, { autoComplete: 'off', placeholder: '备用码', maxLength: 64, mono: true })
+          : <OtpCodeInput id="login-2fa-code" label="验证码" value={twoFactorCode} onChange={setTwoFactorCode} placeholder="6 位数字" disabled={busy} />}
       </>}
       {mode === 'login' && !twoFactor && <>
         {field(siteId === 'solov-api' ? '注册邮箱' : '用户名或邮箱', 'login-account', identifier, (value) => { loginTouched.current = true; setIdentifier(value) }, { autoComplete: 'username', placeholder: siteId === 'solov-api' ? '输入历史账号的注册邮箱' : '注册时填写的用户名或邮箱' })}
@@ -601,12 +612,24 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
         {status?.turnstileCheckEnabled && <div className="auth-note auth-register-turnstile" role="status" data-testid="register-turnstile-notice"><Info size={15} aria-hidden="true" /><div><span>当前注册需要安全验证，需在浏览器中前往官网完成注册，注册后再回到星芒登录即可。</span><div><Button size="xs" variant="secondary" icon={ExternalLink} disabled={busy} onClick={openAccountWebsite} testId="register-open-website">前往官网注册</Button></div></div></div>}
         {field('邮箱', 'register-email', registration.email, updateEmail, { type: 'email', autoComplete: 'email', placeholder: '常用邮箱（如 QQ 邮箱）', error: fieldErrors.email, onBlur: checkEmailOnLeave, addon: status?.emailVerificationEnabled ? <Button size="xs" onClick={sendVerification} disabled={busy || Boolean(registerCooldown.seconds)} testId="register-send-code">{registerCooldown.seconds ? `${registerCooldown.seconds} 秒后重发` : '获取验证码'}</Button> : undefined })}
         {emailSuggestion && <p className="auth-typo" role="status" data-testid="register-email-suggestion">您是否要填写 <b>{emailSuggestion}</b>？{link('使用此地址', 'register-email-fix', () => updateEmail(emailSuggestion, true))}{typoConfirmedEmail === normalizeEmail(registration.email) && codeSentTo !== typoConfirmedEmail && ` 如确认无误，请再次点击「${status?.emailVerificationEnabled ? '获取验证码' : '注册并登录'}」。`}</p>}
-        <div className="auth-two-fields">{status?.emailVerificationEnabled && field('验证码', 'register-code', registration.code, (value) => updateRegistration('code', value), { autoComplete: 'one-time-code', placeholder: '邮件里的 6 位验证码', mono: true, error: fieldErrors.code })}{field('用户名', 'register-user', registration.username, updateUsername, { autoComplete: 'username', placeholder: '最多 20 位', error: fieldErrors.username, maxLength: 20 })}</div>
+        {status?.emailVerificationEnabled && (
+          <OtpCodeInput
+            id="register-code"
+            label="验证码"
+            value={registration.code}
+            onChange={(value) => updateRegistration('code', value)}
+            placeholder="邮件里的 6 位验证码"
+            error={fieldErrors.code}
+            disabled={busy}
+          />
+        )}
+        {field('用户名', 'register-user', registration.username, updateUsername, { autoComplete: 'username', placeholder: '最多 20 位', error: fieldErrors.username, maxLength: 20 })}
         {/* 设新密码的框不加 maxLength：粘进来的长密码会被悄悄截短，账号按截短的设好，客户拿原密码就登不上。超长的整串留在框里，交给长度规则当场说。 */}
         {field('密码', 'register-password', registration.password, (value) => updateRegistration('password', value), { password: true, autoComplete: 'new-password', placeholder: '8 至 20 位', error: fieldErrors.password })}
         {inviteOpen ? field('邀请码', 'register-invite', registration.invite, (value) => updateRegistration('invite', value), { placeholder: '邀请码或邀请链接', error: fieldErrors.invite, optional: true })
           : <div className="auth-more">{link('有邀请码？', 'register-invite-toggle', () => { setInviteOpen(true); setFocusTarget('register-invite') })}</div>}
         {agreement(registration.agreed, (value) => updateRegistration('agreed', value))}
+        {agreeError && <em className="auth-agree-error" role="alert" data-testid="register-agree-error">{agreeError}</em>}
         {/* 按钮灰着却不说为什么，客户只会一遍遍去点。 */}
         {!status && <p className="auth-hint" data-testid="register-submit-hint">{statusError ? '需连接账号服务后才能「注册并登录」。' : '准备就绪后即可「注册并登录」。'}</p>}
       </>}

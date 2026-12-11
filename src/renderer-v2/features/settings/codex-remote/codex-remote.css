@@ -1,0 +1,143 @@
+/* 遥控页质感精修：浅色选中态统一香槟金语义令牌、折叠指南箭头、对话读取失败重试条、只读模型信息行。 */
+
+.v2-remote-page .v2-remote-method {
+  transition:
+    border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard);
+}
+
+.v2-remote-page .v2-remote-method.is-selected {
+  border-color: var(--gold);
+  box-shadow: inset 0 0 0 1px var(--gold), var(--surface-focus-shadow);
+  background: var(--soft);
+}
+
+.v2-remote-page .v2-remote-method:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* 顶部三步条：区分已完成 / 当前步，并给「选定文件夹」步内联跳转。 */
+.v2-remote-page .v2-remote-steps > li {
+  padding: 6px 8px;
+  border-radius: 8px;
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+
+.v2-remote-page .v2-remote-steps > li.is-current {
+  background: var(--panel-2);
+}
+
+.v2-remote-page .v2-remote-steps > li.is-done strong {
+  color: var(--ok-tx);
+}
+
+.v2-remote-page .v2-remote-steps strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.v2-remote-step-jump {
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--gold-tx);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.v2-remote-step-jump:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.v2-remote-step-jump:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+/* 飞书建机器人折叠指南：替换原生实心三角为克制旋转箭头，保留原 summary DOM 结构。 */
+.v2-remote-page .v2-remote-guide > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+  user-select: none;
+}
+
+.v2-remote-page .v2-remote-guide > summary::-webkit-details-marker {
+  display: none;
+}
+
+.v2-remote-page .v2-remote-guide > summary::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  margin-left: 2px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform var(--motion-fast) var(--ease-standard);
+  flex: none;
+}
+
+.v2-remote-page .v2-remote-guide[open] > summary::before {
+  transform: rotate(45deg);
+}
+
+.v2-remote-page .v2-remote-guide > summary:hover {
+  color: var(--text);
+}
+
+.v2-remote-page .v2-remote-guide > summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* 模型不可切换时改为只读信息 + 前往首页修改引导。 */
+.v2-remote-model-readonly {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.v2-remote-model-value {
+  display: inline-flex;
+  align-items: center;
+  height: var(--control-sm);
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-input);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: var(--font-small);
+}
+
+/* 「选择手机端的对话」读取失败态：清晰错误底色 + 紧凑重试按钮。 */
+.v2-remote-conversation-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.v2-remote-conversation-status.is-failed {
+  padding: 8px 10px;
+  border: 1px solid var(--bad);
+  border-radius: var(--radius-input);
+  background: var(--bad-soft);
+  color: var(--bad-tx);
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-remote-page .v2-remote-guide > summary::before,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-remote-page .v2-remote-method {
+  transition: none;
+}

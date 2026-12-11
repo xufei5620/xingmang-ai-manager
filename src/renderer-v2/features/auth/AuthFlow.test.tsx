@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { AuthFlow, type AuthFlowProps } from './AuthFlow'
+import { OtpCodeInput, otpActiveSlotIndex, otpSlotCharacters, sanitizeOtpCode } from './OtpCodeInput'
 import { createAuthApi, type AuthBridge } from './api'
 import { sessionOnlyLoginNotice } from '../app/remembered-login'
 
@@ -20,6 +21,8 @@ describe('renderer-v2 login form remember-password', () => {
   it('offers remember-password where the login can be kept', () => {
     const markup = render()
     expect(markup).toContain('data-testid="login-remember"')
+    expect(tagOf(markup, 'login-remember')).toContain('class="xm-checkbox"')
+    expect(tagOf(markup, 'auth-agree')).toContain('class="xm-checkbox"')
     expect(markup).not.toContain('login-session-only')
   })
 
@@ -115,5 +118,35 @@ describe('renderer-v2 account dialogs in the v4 layout', () => {
     expect(markup).toContain('如官网未提供找回入口，请联系官网客服。')
     expect(markup).toContain('data-testid="forgot-open-website"')
     expect(markup).toContain('data-testid="forgot-back-login"')
+  })
+})
+
+describe('renderer-v2 alphanumeric 6-slot OTP input (#2334 F8)', () => {
+  it('cleans full-width characters and whitespace while keeping letters and digits intact', () => {
+    expect(sanitizeOtpCode(' ３ＦＡ 9C1 ')).toBe('3fa9c1')
+    expect(sanitizeOtpCode('K8m 2X9')).toBe('K8m2X9')
+    expect(sanitizeOtpCode('a1b2c3d4')).toBe('a1b2c3')
+    expect(otpSlotCharacters('3fa')).toEqual(['3', 'f', 'a', '', '', ''])
+    expect(otpActiveSlotIndex('3fa', 1)).toBe(1)
+    expect(otpActiveSlotIndex('3fa', null)).toBe(3)
+    expect(otpActiveSlotIndex('3fa9c1', 6)).toBe(5)
+  })
+
+  it('renders 6 visual character slots with invalid state and alert feedback SSR-safely', () => {
+    const html = renderToStaticMarkup(
+      <OtpCodeInput
+        id="register-code"
+        label="验证码"
+        value="3fa9"
+        onChange={() => undefined}
+        error="验证码已过期，请重新获取"
+      />,
+    )
+    expect(html).toContain('data-testid="register-code-otp"')
+    expect(html).toContain('data-invalid="true"')
+    expect(html).toContain('data-testid="register-code"')
+    expect(html.match(/data-slot-index="/g)).toHaveLength(6)
+    expect(html).toContain('role="alert"')
+    expect(html).toContain('验证码已过期，请重新获取')
   })
 })

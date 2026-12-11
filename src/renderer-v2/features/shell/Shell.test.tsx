@@ -1,7 +1,8 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { Shell, commandShortcutHint } from './Shell'
+import { Shell, commandShortcutHint, describeBackgroundCapsule, highlightCommandParts, parseCommandPrefix, prepareCommandPaletteResults } from './Shell'
+import { searchCommands } from './command-search'
 
 function render(updatableCount?: number): string {
   return renderToStaticMarkup(createElement(Shell, {
@@ -87,12 +88,14 @@ describe('renderer-v2 sidebar account card', () => {
 
   it('labels the amount 余额 and offers the refresh button only after a read failed', () => {
     const markup = renderAccount({ signedIn: true, displayName: '星芒用户', balance: '$12.40' }, { refreshBalance: () => undefined })
-    expect(markup).toContain('<span>余额</span><strong>$12.40</strong>')
+    expect(markup).toContain('<span>余额</span><strong><span class="xm-tabular-nums">$12.40</span></strong>')
     expect(markup).toContain('aria-label="个人中心：星芒用户，余额 $12.40"')
     expect(markup).not.toContain('sidebar-balance-refresh')
     // 充值挪到侧栏那一行，卡片里不再有自己的「充值」「切换账号」键。
     expect(markup).not.toContain('>充值<')
     expect(markup).not.toContain('切换账号')
+    const negative = renderAccount({ signedIn: true, displayName: '星芒用户', balance: '-$0.03', balanceAmount: -0.03 })
+    expect(negative).toContain('<span>余额</span><strong><span class="xm-tabular-nums">-$0.03</span></strong>')
     const failed = renderAccount({ signedIn: true, displayName: '星芒用户', balance: '$12.40', balanceError: '网络暂时不可用' }, { refreshBalance: () => undefined })
     expect(failed).toContain('data-testid="sidebar-balance-refresh"')
   })
@@ -191,7 +194,7 @@ describe('renderer-v2 v4 sidebar', () => {
     expect(renderShell({ account: { signedIn: true, displayName: '星芒用户', supportsBilling: false } })).not.toContain('data-testid="nav-recharge"')
   })
 
-  it('tags 充值 with 余额低 when the runway is short, and lights it while the top-up tab is open', () => {
+  it('tags 充值 with 余额低 when the runway is short, and keeps sidebar highlight stable on the account card across account tabs', () => {
     const low = renderShell({ account: { signedIn: true, displayName: '星芒用户', runway: { usableUsd: 3, days: 2, low: true } } })
     expect(low).toContain('aria-label="充值，余额低"')
     expect(low).toContain('data-testid="nav-recharge-low">余额低</small>')
@@ -201,9 +204,12 @@ describe('renderer-v2 v4 sidebar', () => {
     expect(empty).toContain('data-testid="nav-recharge-low">余额为零</small>')
     expect(empty).toContain('余额已用尽，请充值后使用')
     const recharge = renderShell({ activePage: 'account', accountTab: 'recharge' })
-    expect(recharge).toMatch(/class="v2-nav-item is-active"[^>]*data-testid="nav-recharge"/)
-    expect(recharge).not.toContain('v2-account-entry is-active')
+    expect(recharge).toContain('v2-account-entry is-active')
+    expect(recharge).not.toMatch(/class="v2-nav-item is-active"[^>]*data-testid="nav-recharge"/)
     expect(renderShell({ activePage: 'account', accountTab: 'overview' })).toContain('v2-account-entry is-active')
+    const homeActive = renderShell({ activePage: 'home' })
+    expect(homeActive).toMatch(/data-testid="nav-home"[^>]*>[^]*?<span class="v2-nav-active-pill"/)
+    expect(homeActive).not.toMatch(/data-testid="nav-settings"[^>]*>[^]*?<span class="v2-nav-active-pill"/)
   })
 
   it('counts the environment issues on 检查', () => {
@@ -344,5 +350,64 @@ describe('command palette shortcut hints', () => {
     expect(commandShortcutHint(open('grok'), 'linux')).toBe('Ctrl+3')
     expect(commandShortcutHint(open('gemini'), 'win')).toBeUndefined()
     expect(commandShortcutHint(open('opencode'), 'win')).toBeUndefined()
+  })
+})
+
+describe('Raycast command palette helpers and Arc background task capsule', () => {
+  it('parses > action and / page prefixes cleanly', () => {
+    expect(parseCommandPrefix('充值')).toEqual({ mode: 'all', term: '充值' })
+    expect(parseCommandPrefix('> 检查')).toEqual({ mode: 'action', term: '检查' })
+    expect(parseCommandPrefix('＞深色')).toEqual({ mode: 'action', term: '深色' })
+    expect(parseCommandPrefix('/ 设置')).toEqual({ mode: 'page', term: '设置' })
+    expect(parseCommandPrefix('／创作')).toEqual({ mode: 'page', term: '创作' })
+  })
+
+  it('deduplicates overlapping recharge results, prioritizes core empty entries, and filters by prefix', () => {
+    const empty = prepareCommandPaletteResults(searchCommands(''), '', [])
+    const actions = empty.filter((item) => item.group === 'action')
+    expect(actions[0]?.key).toBe('action:recharge')
+    expect(actions[actions.length - 1]?.key).toBe('action:log')
+    const pages = empty.filter((item) => item.group === 'page')
+    expect(pages.slice(0, 4).map((item) => item.page)).toEqual(['home', 'chat', 'extensions', 'settings'])
+
+    const rechargeHits = prepareCommandPaletteResults(searchCommands('充值'), '充值', [])
+    expect(rechargeHits.some((item) => item.key === 'action:recharge')).toBe(true)
+    expect(rechargeHits.some((item) => item.key === 'account:recharge')).toBe(false)
+
+    const subscriptionHits = prepareCommandPaletteResults(searchCommands('充值 订阅'), '充值 订阅', [])
+    expect(subscriptionHits.some((item) => item.key === 'account:recharge')).toBe(true)
+
+    const onlyPages = prepareCommandPaletteResults(searchCommands('设置'), '/ 设置', [])
+    expect(onlyPages.length).toBeGreaterThan(0)
+    expect(onlyPages.every((item) => item.group === 'page')).toBe(true)
+
+    const onlyActions = prepareCommandPaletteResults(searchCommands('检查'), '> 检查', [])
+    expect(onlyActions.length).toBeGreaterThan(0)
+    expect(onlyActions.every((item) => item.group === 'action' || item.group === 'tool')).toBe(true)
+  })
+
+  it('highlights matching query substrings case-insensitively without altering text content', () => {
+    const parts = highlightCommandParts('打开 Claude Code', 'claude')
+    expect(parts).toEqual([
+      { text: '打开 ', hit: false },
+      { text: 'Claude', hit: true },
+      { text: ' Code', hit: false },
+    ])
+    expect(parts.map((part) => part.text).join('')).toBe('打开 Claude Code')
+  })
+
+  it('shows the Arc background task capsule only when work runs on another page', () => {
+    expect(describeBackgroundCapsule([], 'home')).toBeNull()
+    expect(describeBackgroundCapsule(['chat'], 'chat')).toBeNull()
+    expect(describeBackgroundCapsule(['chat'], 'home')).toEqual({
+      label: 'AI 正在生成内容',
+      count: 1,
+      page: 'chat',
+    })
+    expect(describeBackgroundCapsule(['chat', 'video-compose'], 'settings')).toEqual({
+      label: '正在合成视频成片 · 等 2 项',
+      count: 2,
+      page: 'chat',
+    })
   })
 })

@@ -27,10 +27,11 @@ const palette = {
 }
 
 describe('platform window presentation', () => {
-  it('uses the native inset titlebar and app icon behavior on macOS', () => {
+  it('uses the native inset titlebar, aligned traffic lights, and app icon behavior on macOS', () => {
     expect(platformWindowOptions('darwin', palette, '/app/windows-icon.png')).toEqual({
       autoHideMenuBar: false,
       titleBarStyle: 'hiddenInset',
+      trafficLightPosition: { x: 16, y: 14 },
     })
   })
 

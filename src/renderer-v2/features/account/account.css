@@ -1,0 +1,695 @@
+/* 个人中心与充值转化页专属样式：全部使用 tokens.css 语义变量，零硬编码色值。 */
+
+/* 个人中心一级导航：Apple / Stripe / Linear 风格底部星芒金滑行下划线 Tab，与页内分段控件拉开层级 */
+.v2-acct-tabs-host {
+  margin-bottom: 18px;
+  max-width: 100%;
+}
+
+.v2-acct-tabs-host > .xm-tabs {
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-bottom: 1px solid var(--surface-divider, var(--line));
+}
+
+.v2-acct-tabs-host > .xm-tabs > button {
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 7px 7px 0 0;
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+.v2-acct-tabs-host > .xm-tabs > button:hover:not(:disabled):not(.is-active) {
+  color: var(--text);
+  background: color-mix(in srgb, var(--panel-hover) 55%, transparent);
+}
+
+.v2-acct-tabs-host > .xm-tabs > button.is-active {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.v2-acct-tabs-host > .xm-tabs > .xm-choice-indicator {
+  height: 2.5px;
+  bottom: -1px;
+  border-radius: 99px;
+  background: var(--gold);
+  box-shadow: 0 -1px 8px var(--accent-glow);
+}
+
+:root.hc .v2-acct-tabs-host > .xm-tabs > .xm-choice-indicator {
+  box-shadow: none;
+}
+
+/* 档位卡高质感升级：键帽微立体渐变、悬停微抬、星芒金选中边框与柔和微光反馈 */
+.v2-recharge-tiers {
+  padding-top: 10px;
+}
+
+.v2-recharge-tier {
+  height: 76px;
+  padding: 12px 10px 8px;
+  border-radius: 12px;
+  background: var(--tier-bg);
+  box-shadow: var(--surface-card-shadow);
+  transition:
+    border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-spring);
+}
+
+.v2-recharge-tier:hover:not(:disabled) {
+  border-color: var(--line-3);
+  background: var(--tier-hover-bg);
+  box-shadow: var(--surface-card-hover-shadow);
+  transform: translateY(var(--hover-lift));
+}
+
+.v2-recharge-tier:active:not(:disabled) {
+  transform: scale(var(--press-scale));
+}
+
+.v2-recharge-tier.is-selected {
+  border-color: var(--gold);
+  background: var(--tier-selected-bg);
+  box-shadow: var(--tier-selected-shadow), 0 0 18px -6px var(--accent-glow);
+}
+
+/* 自定义金额输入框：配合前缀隐藏原生数字微调箭头，数字等宽对齐 */
+.v2-recharge-custom-amount input[type='number'] {
+  appearance: textfield;
+  -moz-appearance: textfield;
+  font-variant-numeric: tabular-nums;
+}
+
+.v2-recharge-custom-amount input[type='number']::-webkit-outer-spin-button,
+.v2-recharge-custom-amount input[type='number']::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+/* 充值到账成功仪式感：动态 SVG 打钩 + 600ms 克制星芒金掠光 + 余额数字滚动 */
+.v2-recharge-result.is-ok {
+  position: relative;
+  overflow: hidden;
+  border-color: color-mix(in srgb, var(--ok) 36%, var(--gold) 18%);
+}
+
+.v2-recharge-result.is-ok.is-sheen::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    105deg,
+    transparent 24%,
+    color-mix(in srgb, var(--gold) 22%, transparent) 48%,
+    color-mix(in srgb, var(--gold) 10%, transparent) 56%,
+    transparent 74%
+  );
+  transform: translateX(-120%);
+  pointer-events: none;
+  animation: v2-recharge-gold-sheen calc(600ms * var(--motion-scale, 1)) var(--ease-spring) 1 forwards;
+}
+
+@keyframes v2-recharge-gold-sheen {
+  from { transform: translateX(-120%); }
+  to { transform: translateX(120%); }
+}
+
+.v2-recharge-check-svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+  overflow: visible;
+}
+
+.v2-recharge-check-ring {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-dasharray: 62;
+  stroke-dashoffset: 0;
+  opacity: 0.35;
+  animation: v2-recharge-check-ring calc(380ms * var(--motion-scale, 1)) var(--ease-spring) 1;
+}
+
+.v2-recharge-check-path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 24;
+  stroke-dashoffset: 0;
+  animation: v2-recharge-check-draw calc(360ms * var(--motion-scale, 1)) var(--ease-spring) calc(80ms * var(--motion-scale, 1)) 1 both;
+}
+
+@keyframes v2-recharge-check-ring {
+  from { stroke-dashoffset: 62; opacity: 0; }
+  to { stroke-dashoffset: 0; opacity: 0.35; }
+}
+
+@keyframes v2-recharge-check-draw {
+  from { stroke-dashoffset: 24; }
+  to { stroke-dashoffset: 0; }
+}
+
+.v2-recharge-result-balance {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: var(--ok-soft);
+  color: var(--ok-tx);
+  font-size: var(--font-small-compact);
+  font-weight: 500;
+  width: fit-content;
+}
+
+.v2-recharge-result-balance > strong {
+  font-size: 15px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.2px;
+}
+
+.v2-recharge-balance-num {
+  font-variant-numeric: tabular-nums;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+.v2-recharge-balance-num.is-rising {
+  color: var(--ok-tx);
+}
+
+.v2-recharge-quote-notice {
+  margin-bottom: 10px;
+}
+
+/* 高对比度模式关闭掠光装饰，保持稳重高辨识 */
+:root.hc .v2-recharge-result.is-ok.is-sheen::after {
+  display: none;
+}
+
+:root.hc .v2-recharge-tier.is-selected {
+  box-shadow: var(--tier-selected-shadow);
+}
+
+/* 减动效模式：零过渡、零动画、直接落终值 */
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-tier,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-balance-num {
+  transition: none;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-tier:hover:not(:disabled),
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-tier:active:not(:disabled) {
+  transform: none;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-result.is-ok.is-sheen::after,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-check-ring,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-check-path {
+  animation: none;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-recharge-result.is-ok.is-sheen::after {
+  display: none;
+}
+
+/* 个人中心全子页长尾精修（Batch 3B）：限定在 .v2-business-account 内提高权重，确保稳压后加载的 business.css 同名规则。 */
+.v2-page.v2-business-account {
+  padding-bottom: 24px;
+}
+
+.v2-business-account .v2-acct-week-bars {
+  gap: 0;
+  height: 88px;
+}
+
+.v2-business-account .v2-acct-week-track {
+  justify-content: center;
+  padding-top: 17px;
+  box-shadow: 0 1px 0 var(--line);
+}
+
+.v2-business-account .v2-acct-week-track > i {
+  width: 46%;
+  max-width: 16px;
+  min-height: 2px;
+  border-radius: 4px 4px 1px 1px;
+  background: color-mix(in srgb, var(--text-3) 28%, transparent);
+}
+
+:root[data-theme='dark'] .v2-business-account .v2-acct-week-track > i {
+  background: color-mix(in srgb, var(--text-3) 38%, transparent);
+}
+
+.v2-business-account .v2-acct-week-col.is-today .v2-acct-week-track > i {
+  background: linear-gradient(180deg, var(--gold), color-mix(in srgb, var(--gold) 60%, transparent));
+}
+
+.v2-business-account .v2-acct-week-col.is-today > span {
+  color: var(--gold-tx);
+  font-weight: 600;
+}
+
+.v2-business-account .v2-usage-charts {
+  align-items: stretch;
+}
+
+@media (max-width: 860px) {
+  .v2-business-account .v2-usage-charts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.v2-business-account .v2-usage-models {
+  display: flex;
+  flex-direction: column;
+}
+
+.v2-business-account .v2-usage-models-empty {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  min-height: 150px;
+  margin: 0;
+  text-align: center;
+}
+
+.v2-business-account .v2-recharge-form > .xm-notice + .v2-recharge-label {
+  margin-top: 4px;
+}
+
+.v2-acct-field > .xm-segment {
+  align-self: flex-start;
+}
+
+.v2-business-account .v2-acct-invite-code {
+  flex-wrap: wrap;
+}
+
+.v2-acct-invite-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.v2-acct-invite-rules {
+  margin-top: 14px;
+}
+
+.v2-acct-invite-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.v2-acct-invite-step {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-input);
+  background: var(--panel-solid);
+}
+
+.v2-acct-invite-step-no {
+  color: var(--gold-tx);
+  font: 600 var(--font-micro) var(--mono);
+  letter-spacing: 0.4px;
+}
+
+.v2-acct-invite-step > strong {
+  color: var(--text);
+  font-size: var(--font-small);
+  font-weight: 600;
+}
+
+.v2-acct-invite-step > p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--font-small-compact);
+  line-height: 1.6;
+}
+
+/* 用量账单 KPI 卡片丰满排版：头行微图标徽章 + 舒展数值区 + 底部极细装饰线，消除右两卡底部发空 */
+.v2-business-account .v2-usage-stat {
+  gap: 10px;
+  justify-content: space-between;
+  min-height: 106px;
+  padding: 16px 18px 14px;
+  transition:
+    border-color var(--motion-fast, 150ms) var(--ease-standard),
+    box-shadow var(--motion-fast, 150ms) var(--ease-standard);
+}
+
+.v2-business-account .v2-usage-stat:hover {
+  border-color: var(--line-2);
+  box-shadow: var(--surface-card-hover-shadow, var(--sh-2));
+}
+
+.v2-business-account .v2-usage-stat.is-primary {
+  background: radial-gradient(240px 100px at 0% 0%, var(--glow), transparent 72%), var(--panel-solid);
+}
+
+.v2-usage-stat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.v2-usage-stat-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  corner-shape: squircle;
+  border: 1px solid var(--surface-hairline, var(--line));
+  background: var(--panel-2);
+  color: var(--text-3);
+}
+
+.v2-usage-stat-icon.is-gold {
+  border-color: var(--soft-line);
+  background: var(--soft);
+  color: var(--gold-tx);
+}
+
+.v2-usage-stat-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.v2-usage-stat-body > small {
+  color: var(--text-3);
+  font-size: var(--font-small);
+  font-variant-numeric: tabular-nums;
+}
+
+.v2-business-account .v2-usage-stat-value {
+  font-size: 27px;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+}
+
+.v2-usage-stat-rule {
+  display: block;
+  height: 2px;
+  width: 34px;
+  border-radius: 99px;
+  background: var(--line-2);
+  opacity: 0.7;
+}
+
+.v2-usage-stat-rule.is-gold {
+  width: 46px;
+  background: linear-gradient(90deg, var(--gold), color-mix(in srgb, var(--gold) 25%, transparent));
+  opacity: 0.95;
+}
+
+/* 用量账单柱状图：底部错峰生长动效 + 柱顶安全留白悬浮气泡（含微尖角与左右避让）+ 切换周期保留旧柱平滑过渡 */
+.v2-usage-chart-wrap {
+  position: relative;
+  padding-bottom: 24px;
+  transition: opacity var(--motion-fast, 150ms) var(--ease-standard);
+}
+
+.v2-business-account .v2-usage-chart {
+  margin-bottom: 0;
+}
+
+.v2-usage-chart-wrap.is-refreshing {
+  opacity: 0.62;
+}
+
+.v2-business-account .v2-usage-chart-col {
+  cursor: pointer;
+  outline: none;
+}
+
+.v2-business-account .v2-usage-chart-col:focus-visible .v2-usage-chart-bar {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.v2-business-account .v2-usage-chart-bar {
+  transform-origin: bottom center;
+  animation: v2-usage-bar-grow calc(420ms * var(--motion-scale, 1)) var(--ease-spring, ease) calc(var(--bar-index, 0) * 25ms * var(--motion-scale, 1)) both;
+  transition:
+    height var(--motion-glide, 240ms) var(--ease-spring, ease),
+    background var(--motion-fast, 150ms) var(--ease-standard),
+    filter var(--motion-fast, 150ms) var(--ease-standard),
+    opacity var(--motion-fast, 150ms) var(--ease-standard);
+}
+
+.v2-usage-chart-wrap.has-hover .v2-usage-chart-col:not(.is-hovered) .v2-usage-chart-bar {
+  opacity: 0.62;
+}
+
+.v2-business-account .v2-usage-chart-col.is-hovered .v2-usage-chart-bar {
+  filter: brightness(1.08);
+}
+
+/* 悬浮气泡浮出时隐藏被悬停柱头及相邻今日柱上的静态数字，彻底杜绝气泡与柱头文字双字碰撞 */
+.v2-business-account .v2-usage-chart-col.is-hovered .v2-usage-chart-bar > span,
+.v2-usage-chart-wrap.has-hover .v2-usage-chart-col.is-current:not(.is-hovered) .v2-usage-chart-bar > span {
+  opacity: 0;
+}
+
+.v2-usage-tooltip {
+  position: absolute;
+  z-index: 12;
+  display: grid;
+  gap: 2px;
+  min-width: 118px;
+  padding: 7px 11px;
+  border: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line-2));
+  border-radius: 10px;
+  corner-shape: squircle;
+  background: var(--pop-translucent, var(--pop));
+  backdrop-filter: var(--overlay-blur, none);
+  box-shadow: var(--surface-pop-shadow, var(--sh-2));
+  pointer-events: none;
+  transform: translateX(-50%);
+  animation: v2-usage-tooltip-in calc(140ms * var(--motion-scale, 1)) var(--ease-spring, ease) both;
+}
+
+.v2-usage-tooltip::after {
+  content: '';
+  position: absolute;
+  bottom: -5px;
+  left: 50%;
+  width: 8px;
+  height: 8px;
+  border-right: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line-2));
+  border-bottom: 1px solid color-mix(in srgb, var(--gold) 30%, var(--line-2));
+  background: var(--pop-translucent, var(--pop));
+  transform: translateX(-50%) rotate(45deg);
+}
+
+.v2-usage-tooltip.is-edge-left {
+  transform: translateX(-16%);
+}
+
+.v2-usage-tooltip.is-edge-left::after {
+  left: 16%;
+}
+
+.v2-usage-tooltip.is-edge-near-left {
+  transform: translateX(-34%);
+}
+
+.v2-usage-tooltip.is-edge-near-left::after {
+  left: 34%;
+}
+
+.v2-usage-tooltip.is-edge-near-right {
+  transform: translateX(-66%);
+}
+
+.v2-usage-tooltip.is-edge-near-right::after {
+  left: 66%;
+}
+
+.v2-usage-tooltip.is-edge-right {
+  transform: translateX(-84%);
+}
+
+.v2-usage-tooltip.is-edge-right::after {
+  left: 84%;
+}
+
+.v2-usage-tooltip-title {
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.v2-usage-tooltip-amount {
+  color: var(--num);
+  font: 600 14px/1.25 var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.v2-usage-tooltip-meta {
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+@keyframes v2-usage-bar-grow {
+  from {
+    opacity: 0.35;
+    transform: scaleY(0);
+  }
+  to {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
+@keyframes v2-usage-tooltip-in {
+  from {
+    opacity: 0;
+    margin-bottom: -4px;
+  }
+  to {
+    opacity: 1;
+    margin-bottom: 0;
+  }
+}
+
+/* 用量账单「高级筛选 · 运维排错」可折叠抽屉行（G-P1-14） */
+.v2-usage-advanced-drawer {
+  display: grid;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line-2);
+  border-radius: var(--radius-input);
+  background: color-mix(in srgb, var(--panel-2) 65%, transparent);
+}
+
+.v2-usage-advanced-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--font-small-compact);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.v2-usage-advanced-toggle:hover {
+  color: var(--text);
+}
+
+.v2-usage-advanced-toggle:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.v2-usage-advanced-toggle > small {
+  color: var(--text-3);
+  font-size: var(--font-micro);
+  font-weight: 400;
+}
+
+.v2-usage-advanced-chevron {
+  flex: none;
+  color: var(--text-3);
+  transition: transform var(--motion-fast, 150ms) var(--ease-standard);
+}
+
+.v2-usage-advanced-drawer[data-open='true'] .v2-usage-advanced-chevron {
+  transform: rotate(90deg);
+  color: var(--text-2);
+}
+
+/* 个人中心全套锁宽原地 Copy ⇄ ✓ 已复制 弹簧变身按钮 */
+.xm-btn:has(.v2-copy-swap[data-icon-only='true']) {
+  padding-inline: 6px;
+}
+
+.v2-copy-swap {
+  display: inline-grid;
+  place-items: center;
+}
+
+.v2-copy-layer {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition:
+    opacity var(--motion-fast, 150ms) var(--ease-standard),
+    transform var(--motion-fast, 150ms) var(--ease-spring, ease);
+}
+
+.v2-copy-swap[data-copied='false'] .v2-copy-layer.is-idle {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.v2-copy-swap[data-copied='false'] .v2-copy-layer.is-done {
+  opacity: 0;
+  transform: scale(0.82);
+  pointer-events: none;
+}
+
+.v2-copy-swap[data-copied='true'] .v2-copy-layer.is-idle {
+  opacity: 0;
+  transform: scale(0.88);
+  pointer-events: none;
+}
+
+.v2-copy-swap[data-copied='true'] .v2-copy-layer.is-done {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.xm-btn:not(.xm-btn-primary):has(.v2-copy-swap[data-copied='true']) {
+  color: var(--ok-tx);
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-business-account .v2-usage-chart-bar,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-usage-tooltip {
+  animation: none;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-usage-chart-wrap,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-business-account .v2-usage-stat,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-business-account .v2-usage-chart-bar,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-usage-advanced-chevron,
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-copy-layer {
+  transition: none;
+}

@@ -24,32 +24,47 @@
   :root:is(.hc, [data-contrast="high"]) :is(.xm-btn, .xm-icon-btn):disabled { opacity: .6; border-style: dashed; border-color: currentColor; }
   :root:is(.hc, [data-contrast="high"]) :is(.xm-segment, .xm-tabs, .xm-menu-pop) button:disabled { opacity: .6; }
   :root:is(.hc, [data-contrast="high"]) :focus-visible { outline-width: 3px; }
+  :root:is(.hc, [data-contrast="high"]) .xm-field :is(input:not([type="checkbox"]), textarea, select):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  :root:is(.hc, [data-contrast="high"]) .xm-field :is(input:not([type="checkbox"]), textarea, select):is(.has-error, [aria-invalid="true"]):focus-visible { outline-color: var(--bad); }
   :root:is(.hc, [data-contrast="high"]) a[href]:not(.xm-btn) { text-decoration: underline; text-underline-offset: 2px; }
   :root:is(.hc, [data-contrast="high"]) .xm-switch::before { box-sizing: border-box; border: 2px solid var(--line-3); background: var(--panel-2); }
   :root:is(.hc, [data-contrast="high"]) .xm-switch i { background: var(--text-2); box-shadow: none; }
   :root:is(.hc, [data-contrast="high"]) .xm-switch.is-on::before { border-color: var(--accent); background: var(--accent); box-shadow: none; }
   :root:is(.hc, [data-contrast="high"]) .xm-switch.is-on i { background: var(--accent-fg); }
   :root:is(.hc, [data-contrast="high"]) .xm-switch:disabled::before { border-style: dashed; }
+  :root:is(.hc, [data-contrast="high"]) .xm-checkbox { border: 2px solid var(--line-3); background: var(--input); }
+  :root:is(.hc, [data-contrast="high"]) .xm-checkbox:checked { border-color: var(--accent); background: var(--accent); }
+  :root:is(.hc, [data-contrast="high"]) .xm-checkbox::after { border-color: var(--accent-fg); }
+  :root:is(.hc, [data-contrast="high"]) .xm-checkbox:disabled { opacity: .6; border-style: dashed; }
   :root:is(.hc, [data-contrast="high"]) .xm-progress-bar.xm-tone-accent { background: var(--accent); box-shadow: none; }
-  /* The sidebar's gold update entry paints like the primary button. */
+  /* The sidebar's update entry paints like the primary button. */
   :root:is(.hc, [data-contrast="high"]) .v2-nav-update { background: var(--accent); color: var(--accent-fg); box-shadow: none; }
   :root:is(.hc, [data-contrast="high"]) .v2-nav-update:hover { filter: none; background: var(--accent-2); }
   /* Selected states that were only a faint tint get a solid marker as well. */
   :root:is(.hc, [data-contrast="high"]) .v2-nav-item.is-active { box-shadow: inset 3px 0 0 var(--accent), inset 0 0 0 1px var(--accent); }
-  :root:is(.hc, [data-contrast="high"]) .xm-segment button.is-active { box-shadow: inset 0 0 0 2px var(--text); }
+  :root:is(.hc, [data-contrast="high"]) .xm-choice-indicator { display: none; }
+  :root:is(.hc, [data-contrast="high"]) :is(.xm-segment, .xm-tabs-pill) button.is-active { background: var(--seg-on); box-shadow: inset 0 0 0 2px var(--text); }
+  :root:is(.hc, [data-contrast="high"]) .xm-tabs:not(.xm-tabs-pill) button.is-active { border-bottom-color: var(--gold); }
   :root:is(.hc, [data-contrast="high"]) .v2-business-subnav button.is-active { box-shadow: inset 3px 0 0 var(--accent); }
   :root:is(.hc, [data-contrast="high"]) .v2-command-results [aria-selected='true'] { box-shadow: inset 0 0 0 1px var(--accent); }
+  :root:is(.hc, [data-contrast="high"]) .v2-announcement-popover .v2-announcement-tag { border: 1px solid currentColor; }
+  :root:is(.hc, [data-contrast="high"]) .v2-announcement-popover .v2-announcement-row.is-unread::before { background: var(--accent); }
   :root:is(.hc, [data-contrast="high"]) .v2-tutorial-group button[aria-current='page'] { border-color: var(--accent); }
   /* Decorative layers that sit under text. */
   :root:is(.hc, [data-contrast="high"]) .v2-sidebar { background: var(--rail); }
   :root:is(.hc, [data-contrast="high"]) .v2-workspace-starfield { display: none; }
+  :root:is(.hc, [data-contrast="high"]) :is(.xm-menu-pop, .xm-popover-panel, .xm-tooltip-panel, .v2-announcement-popover, .xm-modal::backdrop) { backdrop-filter: none; }
+  :root:is(.hc, [data-contrast="high"]) :is(.xm-skeleton i, .v2-shimmer-bar, .v2-business-placeholder) { animation: none; background-image: none; background-color: var(--shimmer-base); }
+  :root:is(.hc, [data-contrast="high"]) .xm-shiny-text.is-active { animation: none; background-image: none; color: var(--text); }
 }
 
 /* 2. Windows high-contrast themes ------------------------------------------ */
 @media (forced-colors: active) {
   :root .v2-workspace-starfield { display: none; }
   /* Edges that were only an inset ring or an outer shadow. */
-  :root :is(.xm-modal, .xm-toast, .xm-brand-tile, .xm-notice, .xm-coachmark, .xm-chip, .xm-pill, .v2-command-trigger, .v2-announcement-popover, .v2-account-entry, .v2-theme-card, .v2-radio-card, .v2-home-notice, .auth-guide-choice, .chat-compose-box, .video-studio-shot) { border: 1px solid CanvasText; }
+  :root :is(.xm-modal, .xm-toast, .xm-brand-tile, .xm-notice, .xm-coachmark, .xm-chip, .xm-pill, .v2-command-trigger, .v2-announcement-popover, .v2-announcement-popover .v2-announcement-tag, .v2-workspace .v2-announcement-banner, .v2-account-entry, .v2-theme-card, .v2-radio-card, .v2-home-notice, .auth-guide-choice, .chat-compose-box, .video-studio-shot) { border: 1px solid CanvasText; }
+  :root .v2-announcement-popover .v2-announcement-row.is-unread::before,
+  :root .v2-workspace .v2-announcement-banner::before { forced-color-adjust: none; background: Highlight; }
   :root :is(.xm-chip, .v2-theme-card, .v2-radio-card, .chat-start-mode, .create-library-tile)[aria-pressed='true'],
   :root :is(.v2-theme-card, .v2-radio-card, .auth-guide-choice)[data-selected='true'],
   :root .chat-conversation-item[data-active='true'],
@@ -62,11 +77,14 @@
   :root :is(.xm-btn-primary, .xm-btn-accent) { border: 2px solid ButtonText; }
   :root :is(.xm-btn, .xm-icon-btn, .xm-segment button, .xm-tabs button, .xm-menu-pop button):disabled { opacity: 1; color: GrayText; border-color: GrayText; }
   :root :focus-visible { outline-color: Highlight; }
+  :root .xm-field :is(input:not([type="checkbox"]), textarea, select):focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  :root details:not(.collection-entry, .chat-reasoning, .v2-transcript-activity, .v2-config-disclosure) > summary::before { border-color: CanvasText; }
   /* Selected states were background tints; repaint them with the system selection
      pair. Forced colors also paints a Canvas backplate behind every text run, which
      would hide HighlightText, so these rows opt out and name every color themselves. */
-  :root :is(.v2-nav-item.is-active, .xm-segment button.is-active, .v2-business-subnav button.is-active, .v2-command-results [aria-selected='true'], .v2-tutorial-group button[aria-current='page']) { forced-color-adjust: none; background: Highlight; color: HighlightText; border-color: Highlight; box-shadow: none; }
-  :root :is(.v2-nav-item.is-active, .xm-segment button.is-active, .v2-business-subnav button.is-active, .v2-command-results [aria-selected='true'], .v2-tutorial-group button[aria-current='page']) * { color: inherit; }
+  :root .xm-choice-indicator { display: none; }
+  :root :is(.v2-nav-item.is-active, .xm-segment button.is-active, .xm-tabs-pill button.is-active, .v2-business-subnav button.is-active, .v2-command-results [aria-selected='true'], .v2-tutorial-group button[aria-current='page']) { forced-color-adjust: none; background: Highlight; color: HighlightText; border-color: Highlight; box-shadow: none; }
+  :root :is(.v2-nav-item.is-active, .xm-segment button.is-active, .xm-tabs-pill button.is-active, .v2-business-subnav button.is-active, .v2-command-results [aria-selected='true'], .v2-tutorial-group button[aria-current='page']) * { color: inherit; }
   :root .v2-nav-badge { forced-color-adjust: auto; border: 1px solid CanvasText; }
   /* The update entry's gold fill and the update dot are both dropped. */
   :root .v2-nav-update { border: 2px solid ButtonText; }
@@ -85,11 +103,21 @@
   :root .xm-switch.is-on i { background: HighlightText; }
   :root .xm-switch:disabled::before { border-color: GrayText; }
   :root .xm-switch:disabled i { background: GrayText; }
+  :root .xm-checkbox { forced-color-adjust: none; border: 2px solid ButtonText; background: Canvas; }
+  :root .xm-checkbox:checked { border-color: Highlight; background: Highlight; }
+  :root .xm-checkbox::after { border-color: HighlightText; }
+  :root .xm-checkbox:disabled { border-color: GrayText; opacity: 1; }
+  :root .xm-checkbox:checked:disabled { background: GrayText; }
   /* Progress: the track and bar are both fills. */
   :root .xm-progress-track { background: Canvas; outline: 1px solid CanvasText; }
   :root :is(.xm-progress-bar, .xm-progress-bar.xm-tone-accent) { background: Highlight; }
   /* Status dots are currentColor fills. */
   :root .xm-pill i, :root .xm-pill.xm-tone-neutral i, :root .v2-dot, :root .v2-dot.is-ok, :root .v2-dot.is-warn, :root .xm-field small.xm-field-caps::before { background: CanvasText; }
-  /* The custom select arrow is a gradient background; let the native one draw. */
+  /* The custom select arrow is hidden in forced colors so the native one draws cleanly. */
   :root .xm-field select { appearance: auto; background-image: none; }
+  :root .xm-field select::picker-icon { display: block; content: normal; }
+  :root .xm-select-chevron { display: none; }
+  :root :is(.xm-menu-pop, .xm-popover-panel, .xm-tooltip-panel, .v2-announcement-popover, .xm-modal::backdrop) { backdrop-filter: none; }
+  :root :is(.xm-skeleton i, .v2-shimmer-bar, .v2-business-placeholder) { animation: none; background-image: none; border: 1px solid CanvasText; }
+  :root .xm-shiny-text.is-active { animation: none; background-image: none; color: CanvasText; }
 }

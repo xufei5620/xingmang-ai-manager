@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createConversation, type Conversation } from '../chat/state'
-import { createFilterOptions, createTimeText, filterCreateExtras, groupCreateList, resolveCreateFilter, type CreateExtraItem, type CreateRow } from './list'
+import { createFilterOptions, createTimeText, ensureSelectionVisibleFilter, filterCreateExtras, groupCreateList, resolveCreateFilter, type CreateExtraItem, type CreateRow } from './list'
 
 const now = new Date(2026, 10, 20, 15, 0).getTime()
 const hour = 60 * 60 * 1000
@@ -83,5 +83,15 @@ describe('the list of things made on the create page', () => {
     expect(createTimeText(new Date(2026, 10, 19, 21, 14).getTime(), now)).toBe('昨天 21:14')
     expect(createTimeText(new Date(2026, 10, 18, 8, 0).getTime(), now)).toBe('11 月 18 日 08:00')
     expect(createTimeText(new Date(2025, 11, 31, 23, 59).getTime(), now)).toBe('2025 年 12 月 31 日')
+  })
+
+  it('resets a hiding sidebar filter back to all when opening a different kind of item', () => {
+    expect(ensureSelectionVisibleFilter('all', 'video')).toBe('all')
+    expect(ensureSelectionVisibleFilter('video', 'video')).toBe('video')
+    expect(ensureSelectionVisibleFilter('canvas', 'canvas')).toBe('canvas')
+    expect(ensureSelectionVisibleFilter('chat', 'chat')).toBe('chat')
+    expect(ensureSelectionVisibleFilter('canvas', 'video')).toBe('all')
+    expect(ensureSelectionVisibleFilter('video', 'canvas')).toBe('all')
+    expect(ensureSelectionVisibleFilter('canvas', 'chat')).toBe('all')
   })
 })

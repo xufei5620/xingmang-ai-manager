@@ -85,9 +85,13 @@ describe('the library on the create page', () => {
     const html = pane(library({ items: [image('poster', { prompt: '一张主图', canvas: project }), video('shot')], total: 2 }))
     expect(html).toMatch(new RegExp(`aria-label="一张主图"[^>]*data-testid="create-library-item-${id('poster')}"[^]*?<small>画布 · [^<]+</small>`))
     expect(html).toMatch(new RegExp(`data-testid="create-library-item-${id('shot')}"[^]*?<small>视频 · [^<]+</small>`))
-    // 项目的名字和编号不写在格子上。
+    // 项目的名字和编号不写在格子上，且悬浮提示文案不污染卡片的 DOM 文本节点。
     expect(html).not.toContain('双十一')
     expect(html).not.toContain(project.projectId)
+    expect(html).toContain('class="create-library-overlay" data-hover-label="查看" aria-hidden="true"></span>')
+    expect(html).toContain('class="create-library-overlay" data-hover-label="播放" aria-hidden="true"></span>')
+    expect(text(html)).not.toContain('查看画布')
+    expect(text(html)).not.toContain('播放视频')
   })
 
   it('offers more only while the main process says there is more', () => {
@@ -118,6 +122,12 @@ describe('the library on the create page', () => {
     const html = pane(library({ items: [image('x', { name: '<img src=x onerror=alert(1)>' })], total: 1 }))
     expect(html).not.toContain('<img src=x')
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;')
+  })
+
+  it('shows a clear back-to-create button in the top bar when onBack is given', () => {
+    const html = renderToStaticMarkup(<CreateLibraryPane library={library()} conversations={[]} films={[film]} videoReady videoFilms={[]} actions={actions} onBack={nothing} />)
+    expect(html).toMatch(/data-testid="create-library-back"[^>]*>[^]*?返回创作/)
+    expect(html).toContain('aria-label="返回创作起始页"')
   })
 })
 

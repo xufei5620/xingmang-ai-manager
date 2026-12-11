@@ -64,6 +64,7 @@ interface Harness {
   options: UpdateInstallPrompterOptions
   state: {
     snapshot: UpdateSnapshot; idleMs: number; locked: boolean; now: number; windowVisible: boolean; standardAccount: boolean | null; attempted: string | null
+    autoUpdate: boolean; unattended: boolean; busy: boolean; tools: boolean; acceleration: boolean
     remote: boolean; remoteBusy: boolean; video: boolean; renderer: boolean; payment: boolean
   }
   timers: Array<{ callback: () => void; ms: number; cancelled: boolean }>
@@ -77,6 +78,7 @@ interface Harness {
 function harness(platform: NodeJS.Platform = 'darwin', patch: Partial<UpdateInstallPrompterOptions> = {}): Harness {
   const state: Harness['state'] = {
     snapshot: snapshot(), idleMs: 0, locked: false, now: 1_000, windowVisible: false, standardAccount: false, attempted: null,
+    autoUpdate: true, unattended: true, busy: false, tools: false, acceleration: false,
     remote: false, remoteBusy: false, video: false, renderer: false, payment: false,
   }
   const timers: Harness['timers'] = []
@@ -87,16 +89,16 @@ function harness(platform: NodeJS.Platform = 'darwin', patch: Partial<UpdateInst
   const options: UpdateInstallPrompterOptions = {
     platform,
     getState: () => state.snapshot,
-    autoUpdate: () => true,
+    autoUpdate: () => state.autoUpdate,
     standardAccount: () => state.standardAccount,
-    unattended: () => true,
+    unattended: () => state.unattended,
     elevated: () => false,
     idleMs: () => state.idleMs,
     locked: () => state.locked,
     windowVisible: () => state.windowVisible,
-    busy: () => false,
-    toolsWorking: () => false,
-    accelerationActive: () => false,
+    busy: () => state.busy,
+    toolsWorking: () => state.tools,
+    accelerationActive: () => state.acceleration,
     remoteControlActive: () => state.remote,
     remoteControlBusy: () => state.remoteBusy,
     videoWorking: () => state.video,
@@ -681,6 +683,107 @@ describe('createUpdateInstallPrompter', () => {
     await test.runTimers()
     expect(test.installedIdle).toEqual(['0.2.22'])
     prompter.dispose()
+  })
+
+  it('aborts the idle install without calling installWhileIdle when a window opens during the service-status wait, then retries once hidden again', async () => {
+    const test = harness('darwin', { refreshServiceStatus: () => new Promise<never>(() => undefined) })
+    test.state.locked = true
+    const prompter = createUpdateInstallPrompter(test.options)
+    prompter.observe(test.state.snapshot)
+    await test.runTimers()
+    await test.runTimers()
+    expect(test.timers.filter((timer) => !timer.cancelled).map((timer) => timer.ms)).toEqual([IDLE_INSTALL_STATUS_WAIT_MS])
+
+    // Customer opens a window during the 3s status refresh window.
+    test.state.locked = false
+    test.state.idleMs = IDLE_INSTALL_IDLE_MS
+    test.state.windowVisible = true
+    await test.runTimers()
+    expect(test.installedIdle).toEqual([])
+    expect(test.events).toContain('install.idle.skipped')
+    expect(test.events).not.toContain('install.idle')
+    expect(test.timers.filter((timer) => !timer.cancelled).map((timer) => timer.ms)).toEqual([IDLE_POLL_MS])
+
+    // Once the window is tucked away again while idle, the background install proceeds.
+    test.options.refreshServiceStatus = async () => null
+    test.state.windowVisible = false
+    await test.runTimers()
+    expect(test.installedIdle).toEqual(['0.2.22'])
+    prompter.dispose()
+  })
+
+  it('aborts the idle install without calling installWhileIdle when the Mac is no longer idle during the service-status wait', async () => {
+    const test = harness('darwin', { refreshServiceStatus: () => new Promise<never>(() => undefined) })
+    test.state.idleMs = IDLE_INSTALL_IDLE_MS
+    const prompter = createUpdateInstallPrompter(test.options)
+    prompter.observe(test.state.snapshot)
+    await test.runTimers()
+    await test.runTimers()
+    expect(test.timers.filter((timer) => !timer.cancelled).map((timer) => timer.ms)).toEqual([IDLE_INSTALL_STATUS_WAIT_MS])
+
+    // Customer moves the mouse or types during the 3s status refresh window.
+    test.state.idleMs = IDLE_INSTALL_IDLE_MS - 1
+    await test.runTimers()
+    expect(test.installedIdle).toEqual([])
+    expect(test.events).toContain('install.idle.skipped')
+    expect(test.events).not.toContain('install.idle')
+    expect(test.timers.filter((timer) => !timer.cancelled).map((timer) => timer.ms)).toEqual([IDLE_POLL_MS])
+
+    test.options.refreshServiceStatus = async () => null
+    test.state.idleMs = IDLE_INSTALL_IDLE_MS
+    await test.runTimers()
+    expect(test.installedIdle).toEqual(['0.2.22'])
+    prompter.dispose()
+  })
+
+  it('aborts the idle install without calling installWhileIdle when the queue, CLI tools, acceleration, video, or renderer becomes busy during the service-status read', async () => {
+    const keys = ['busy', 'tools', 'acceleration', 'video', 'renderer'] as const
+    for (const key of keys) {
+      const test = harness()
+      test.options.refreshServiceStatus = async () => {
+        test.state[key] = true
+        return null
+      }
+      test.state.locked = true
+      const prompter = createUpdateInstallPrompter(test.options)
+      prompter.observe(test.state.snapshot)
+      await test.runTimers()
+      await test.runTimers()
+      expect(test.installedIdle).toEqual([])
+      expect(test.events).toContain('install.idle.skipped')
+      expect(test.events).not.toContain('install.idle')
+      expect(test.timers.filter((timer) => !timer.cancelled).map((timer) => timer.ms)).toEqual([IDLE_POLL_MS])
+
+      test.options.refreshServiceStatus = async () => null
+      test.state[key] = false
+      await test.runTimers()
+      expect(test.installedIdle).toEqual(['0.2.22'])
+      prompter.dispose()
+    }
+  })
+
+  it('aborts the idle install when service status disables unattended install, auto-update turns off, or another path takes the version meanwhile', async () => {
+    const cases: Array<(test: Harness) => void> = [
+      (test) => { test.state.unattended = false },
+      (test) => { test.state.autoUpdate = false },
+      (test) => { test.state.attempted = '0.2.22' },
+    ]
+    for (const mutate of cases) {
+      const test = harness()
+      test.options.refreshServiceStatus = async () => {
+        mutate(test)
+        return null
+      }
+      test.state.locked = true
+      const prompter = createUpdateInstallPrompter(test.options)
+      prompter.observe(test.state.snapshot)
+      await test.runTimers()
+      await test.runTimers()
+      expect(test.installedIdle).toEqual([])
+      expect(test.events).toContain('install.idle.skipped')
+      expect(test.events).not.toContain('install.idle')
+      prompter.dispose()
+    }
   })
 
   it('treats a remote work state that cannot be read as busy (YR-3)', async () => {

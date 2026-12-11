@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, ArrowUpRight, Brush, ChevronDown, Clapperboard, Download, Film, FolderOpen, ImagePlus, Images, Music, Play, Plus, RefreshCw, Sparkles, Square, Trash2, Wand2, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, ArrowUpRight, Brush, ChevronDown, Clapperboard, Download, Film, FolderOpen, ImagePlus, Images, Lightbulb, Music, Play, Plus, RefreshCw, Sparkles, Square, Trash2, Wand2, X } from 'lucide-react'
 import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
 import { BrandIcon, Button, Card, ChoiceMenu, Confirm, Dialog, Empty, Input, Menu, Notice, Pill, Progress, Select, Switch, Textarea } from '../../ui'
 import { dollars } from '../../business-common'
@@ -59,8 +59,29 @@ export interface VideoStudioPageProps {
   onBusyChange?: (busy: boolean) => void
   /** 「创作」页给的作品库选择框（融合第 3 步）。单独摆着的工作台不给，镜头上那两个按钮就不出现。 */
   library?: VideoStudioLibraryPicker
+  /** 已有分镜时默认把顶部「想法」表单折成一行紧凑摘要条，让首屏直接完整看见第 1 个镜头卡片。 */
+  defaultCollapseIdea?: boolean
   /** 测试用：换掉拼片那一样。 */
   options?: VideoStudioOptions
+}
+
+export const videoStudioGuideSteps: ReadonlyArray<{ step: string, title: string, detail: string }> = [
+  { step: '01', title: '编写分镜', detail: '填写想法与参数后，由 AI 拆分为逐镜画面与字幕' },
+  { step: '02', title: '逐段生成视频', detail: '可为镜头配首帧图统一风格，各镜头单独生成，可按需重新生成' },
+  { step: '03', title: '本机合成成片', detail: '自动拼接转场、添加字幕与配乐，合成不产生费用' },
+]
+
+export const videoIdeaSamples: ReadonlyArray<{ title: string, tag: string, prompt: string }> = [
+  { title: '治愈系萌宠短片', tag: '故事 · 暖色调', prompt: '一只橘猫在下雨的夜晚寻找回家的路，路灯映出金色水洼，最后推开家门被主人轻轻抱起，画面温暖治愈' },
+  { title: '商品卖点特写', tag: '电商 · 质感', prompt: '清晨阳光洒在木质餐桌上，近景特写玻璃杯缓缓倒入冰美式咖啡，奶泡融化散开，最后定格杯身与轻快字幕' },
+  { title: '海边日落风光', tag: '风景 · 电影感', prompt: '海边日落时分，镜头从金色海浪缓缓拉远，海鸥掠过晚霞天空，海岸公路亮起暖黄路灯，氛围宁静开阔' },
+]
+
+/** 「想法」卡片收起成摘要条时截取题材前 20 字，保留干净单行。 */
+export function videoIdeaSummaryExcerpt(idea: string, maxLength = 20): string {
+  const clean = idea.replace(/\s+/g, ' ').trim()
+  if (!clean) return '未填写想法'
+  return clean.length > maxLength ? `${clean.slice(0, maxLength)}…` : clean
 }
 
 /** 从作品库里选东西：一张图的编号，或者一段现成的片段；关掉没选是 null。 */
@@ -76,7 +97,7 @@ type Confirmation = { kind: 'generate', ids: string[] } | { kind: 'plan' } | { k
  * 「重命名」「删除此视频」在外面那一条顶栏上，这里不再有整页的大标题、「新建一条」「重新开始」和草稿箱：
  * 每一条视频都是左边那一列里的一行。
  */
-export function VideoStudioPage({ bridge, accountScope, site, access, active = true, visible = true, onLogin, onOpenAccount, source, onBusyChange, library, options }: VideoStudioPageProps) {
+export function VideoStudioPage({ bridge, accountScope, site, access, active = true, visible = true, onLogin, onOpenAccount, source, onBusyChange, library, defaultCollapseIdea = false, options }: VideoStudioPageProps) {
   if (access !== 'ready') {
     if (!visible) return null
     return <section className="v2-page video-studio" data-page-id="video" data-testid="page-video">
@@ -88,10 +109,10 @@ export function VideoStudioPage({ bridge, accountScope, site, access, active = t
           : <Empty icon={Clapperboard} title="当前账号无法使用视频剪辑" description="当前账号暂不支持视频剪辑，如有疑问，请联系客服。" testId="video-unsupported" />}
     </section>
   }
-  return <VideoStudioWorkspace bridge={bridge} accountScope={accountScope} site={site} active={active} visible={visible} onOpenAccount={onOpenAccount} source={source} onBusyChange={onBusyChange} library={library} options={options} />
+  return <VideoStudioWorkspace bridge={bridge} accountScope={accountScope} site={site} active={active} visible={visible} onOpenAccount={onOpenAccount} source={source} onBusyChange={onBusyChange} library={library} defaultCollapseIdea={defaultCollapseIdea} options={options} />
 }
 
-function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onOpenAccount, source, onBusyChange, library, options }: Omit<VideoStudioPageProps, 'access' | 'onLogin'> & { active: boolean, visible: boolean }) {
+function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onOpenAccount, source, onBusyChange, library, defaultCollapseIdea = false, options }: Omit<VideoStudioPageProps, 'access' | 'onLogin'> & { active: boolean, visible: boolean }) {
   const studio = useVideoStudio(bridge, source, site, true, options)
   const onBusyChangeRef = useRef(onBusyChange)
   onBusyChangeRef.current = onBusyChange
@@ -116,6 +137,29 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
   if (!visible) return null
   const { project } = studio
   const { settings, shots, exported } = project
+  const hasShots = shots.length > 0
+  const [ideaCollapsed, setIdeaCollapsed] = useState(() => Boolean(defaultCollapseIdea && hasShots))
+  const ideaBodyRef = useRef<HTMLDivElement>(null)
+  const prevShotsRef = useRef(shots.length)
+  const prevPlanningRef = useRef(studio.planning)
+  useEffect(() => {
+    const shotGrew = prevShotsRef.current === 0 && shots.length > 0
+    const planFinished = prevPlanningRef.current && !studio.planning && shots.length > 0
+    if (defaultCollapseIdea && (shotGrew || planFinished)) setIdeaCollapsed(true)
+    if (shots.length === 0) setIdeaCollapsed(false)
+    prevShotsRef.current = shots.length
+    prevPlanningRef.current = studio.planning
+  }, [defaultCollapseIdea, shots.length, studio.planning])
+  const collapsed = hasShots && ideaCollapsed && !studio.planning
+  useEffect(() => {
+    if (ideaBodyRef.current) ideaBodyRef.current.inert = collapsed
+  }, [collapsed])
+  const ideaSummaryText = [
+    videoIdeaSummaryExcerpt(settings.idea),
+    videoStudioAspectNames[settings.aspect],
+    `${shots.length} 个镜头`,
+    settings.videoModel,
+  ].filter(Boolean).join(' · ')
   const generating = shots.some(isVideoStudioShotBusy)
   const drawing = shots.some(isVideoStudioShotDrawing)
   const composing = studio.composeState.phase !== 'idle'
@@ -153,33 +197,71 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
       actions={folderAction ? <Button size="sm" icon={FolderOpen} onClick={() => void studio.openFolder()} testId="video-notice-folder">打开文件夹</Button> : undefined} testId="video-notice" />}
     {studio.storageWarning && <Notice tone="warn" title="无法保存此分镜" body={studio.storageWarning} testId="video-storage-warning" />}
 
-    <Card title="想法" testId="video-idea">
-      <div className="video-studio-idea">
-        <Textarea label="想拍什么" value={settings.idea} maxLength={videoStudioPlanLimits.maximumIdeaLength} rows={3} disabled={studio.planning}
-          placeholder="比如：一只橘猫在下雨的东京街头找回家的路，温暖治愈，最后它在家门口被主人抱起来"
-          onChange={(event) => studio.changeSettings({ idea: event.target.value })} testId="video-idea-input" />
-        <div className="video-studio-options">
-          <Select label="画面" value={settings.aspect} disabled={studio.busy} options={videoStudioAspects.map((aspect) => ({ value: aspect, label: videoStudioAspectNames[aspect] }))}
-            onChange={(event) => { if (isVideoStudioAspect(event.target.value)) studio.changeSettings({ aspect: event.target.value }) }} testId="video-aspect" />
-          <Select label="镜头数" value={String(settings.shotCount)} disabled={studio.planning} options={videoStudioShotCounts.map((count) => ({ value: String(count), label: `${count} 个` }))}
-            onChange={(event) => studio.changeSettings({ shotCount: Number(event.target.value) })} testId="video-shot-count" />
-          <Select label="每段时长" value={String(settings.secondsPerShot)} disabled={studio.busy} options={secondsOptions(settings.videoModel, settings.secondsPerShot)}
-            onChange={(event) => studio.changeSettings({ secondsPerShot: Number(event.target.value) })} testId="video-seconds" />
-          <div className="video-studio-switch"><Switch label="加字幕" description="每个镜头配一句字幕，直接印在画面上" checked={settings.captions} disabled={studio.planning || composing} onChange={(captions) => studio.changeSettings({ captions })} testId="video-captions" /></div>
+    <Card
+      title="想法"
+      meta={collapsed ? <span className="video-studio-idea-summary" title={ideaSummaryText} data-testid="video-idea-summary">{ideaSummaryText}</span> : undefined}
+      actions={hasShots ? <Button size="sm" variant="ghost" icon={ChevronDown} aria-expanded={!collapsed} disabled={studio.planning} onClick={() => setIdeaCollapsed((value) => !value)} testId="video-idea-toggle">{collapsed ? '展开编辑想法' : '收起想法'}</Button> : undefined}
+      testId="video-idea"
+    >
+      <div ref={ideaBodyRef} className={collapsed ? 'video-studio-idea-collapse is-collapsed' : 'video-studio-idea-collapse'} aria-hidden={collapsed || undefined}>
+        <div className="video-studio-idea-collapse-inner">
+          <div className="video-studio-idea">
+            <Textarea label="想拍什么" value={settings.idea} maxLength={videoStudioPlanLimits.maximumIdeaLength} rows={3} disabled={studio.planning}
+              placeholder="比如：一只橘猫在下雨的东京街头找回家的路，温暖治愈，最后它在家门口被主人抱起来"
+              onChange={(event) => studio.changeSettings({ idea: event.target.value })} testId="video-idea-input" />
+            <div className="video-studio-options">
+              <Select label="画面" value={settings.aspect} disabled={studio.busy} options={videoStudioAspects.map((aspect) => ({ value: aspect, label: videoStudioAspectNames[aspect] }))}
+                onChange={(event) => { if (isVideoStudioAspect(event.target.value)) studio.changeSettings({ aspect: event.target.value }) }} testId="video-aspect" />
+              <Select label="镜头数" value={String(settings.shotCount)} disabled={studio.planning} options={videoStudioShotCounts.map((count) => ({ value: String(count), label: `${count} 个` }))}
+                onChange={(event) => studio.changeSettings({ shotCount: Number(event.target.value) })} testId="video-shot-count" />
+              <Select label="每段时长" value={String(settings.secondsPerShot)} disabled={studio.busy} options={secondsOptions(settings.videoModel, settings.secondsPerShot)}
+                onChange={(event) => studio.changeSettings({ secondsPerShot: Number(event.target.value) })} testId="video-seconds" />
+              <div className="video-studio-switch"><Switch label="加字幕" description="每个镜头配一句字幕，直接印在画面上" checked={settings.captions} disabled={studio.planning || composing} onChange={(captions) => studio.changeSettings({ captions })} testId="video-captions" /></div>
+            </div>
+            <div className="video-studio-models">
+              <ModelPicker studio={studio} kind="text" />
+              <ModelPicker studio={studio} kind="video" />
+            </div>
+          </div>
+          <div className="video-studio-actions">
+            {studio.planning
+              ? <Button icon={Square} onClick={() => void studio.stopPlan()} testId="video-plan-stop">停止</Button>
+              : <Button variant="primary" icon={Wand2} disabled={!settings.idea.trim() || generating || drawing || composing} onClick={writePlan} testId="video-plan">{shots.length ? '重新编写分镜' : '编写分镜'}</Button>}
+            {studio.planning && <span className="video-studio-plan-status" role="status" data-testid="video-plan-status"><Sparkles size={13} aria-hidden="true" /><span className="video-studio-shiny-text">AI 正在编写分镜…</span></span>}
+            <small className="video-studio-hint">编写分镜按文字模型的用量计费；此后每生成一段视频单独计费。</small>
+          </div>
         </div>
-        <div className="video-studio-models">
-          <ModelPicker studio={studio} kind="text" />
-          <ModelPicker studio={studio} kind="video" />
-        </div>
-      </div>
-      <div className="video-studio-actions">
-        {studio.planning
-          ? <Button icon={Square} onClick={() => void studio.stopPlan()} testId="video-plan-stop">停止</Button>
-          : <Button variant="primary" icon={Wand2} disabled={!settings.idea.trim() || generating || drawing || composing} onClick={writePlan} testId="video-plan">{shots.length ? '重新编写分镜' : '编写分镜'}</Button>}
-        {studio.planning && <span className="video-studio-hint" role="status">AI 正在编写分镜…</span>}
-        <small className="video-studio-hint">编写分镜按文字模型的用量计费；此后每生成一段视频单独计费。</small>
       </div>
     </Card>
+
+    {shots.length === 0 && <section className="video-studio-guide" aria-label="制作流程与示例想法" data-testid="video-empty-guide">
+      <div className="video-studio-guide-block">
+        <div className="video-studio-guide-head">
+          <strong>制作流程</strong>
+          <span>写完想法后，按以下顺序逐段生成并合成成片</span>
+        </div>
+        <ol className="video-studio-step-list">
+          {videoStudioGuideSteps.map((item, index) => <li key={item.step} className={index === 0 ? 'video-studio-step is-current' : 'video-studio-step'}>
+            <span className="video-studio-step-num" aria-hidden="true">{item.step}</span>
+            <div className="video-studio-step-copy"><strong>{item.title}</strong><span>{item.detail}</span></div>
+          </li>)}
+        </ol>
+      </div>
+      <div className="video-studio-guide-block">
+        <div className="video-studio-guide-head">
+          <strong><Lightbulb size={14} aria-hidden="true" />示例想法</strong>
+          <span>点击即可填入上方输入框，可按需修改</span>
+        </div>
+        <div className="video-studio-sample-grid">
+          {videoIdeaSamples.map((sample, index) => <button key={sample.title} type="button" className="video-studio-sample" disabled={studio.planning}
+            onClick={() => { studio.changeSettings({ idea: sample.prompt }); document.querySelector<HTMLTextAreaElement>('[data-testid="video-idea-input"]')?.focus() }}
+            data-testid={`video-idea-sample-${index}`}>
+            <div className="video-studio-sample-top"><strong>{sample.title}</strong><small>{sample.tag}</small></div>
+            <p>{sample.prompt}</p>
+          </button>)}
+        </div>
+      </div>
+    </section>}
 
     {shots.length > 0 && <Card title={project.title || '分镜'} meta={[`${shots.length} 个镜头`, commonSeconds === null ? '' : `每段 ${commonSeconds} 秒`, `共约 ${videoStudioTotalSeconds(project)} 秒`].filter(Boolean).join(' · ')} testId="video-shots"
       actions={generating
@@ -328,7 +410,7 @@ function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, on
   const borrowed = Boolean(shot.clip && shot.borrowed)
   const hasLibrary = Boolean(onPickLibraryImage || onPickLibraryClip)
   const status = shot.status === 'queued' ? <Pill tone="neutral">排队中</Pill>
-    : shot.status === 'generating' ? <Pill tone="accent" dot>{shot.delayed ? '排队较久' : stageNames[shot.stage ?? 'processing']}{shot.progress !== undefined && shot.stage !== 'saving' ? ` ${shot.progress}%` : ''}</Pill>
+    : shot.status === 'generating' ? <Pill tone="accent" dot><span className="video-studio-shiny-text">{shot.delayed ? '排队较久' : stageNames[shot.stage ?? 'processing']}{shot.progress !== undefined && shot.stage !== 'saving' ? ` ${shot.progress}%` : ''}</span></Pill>
     : shot.status === 'failed' ? <Pill tone="bad">生成失败</Pill>
     : shot.clip ? <Pill tone="ok">{borrowed ? '已有片段' : '已生成'}</Pill> : <Pill tone="neutral">尚未生成</Pill>
   return <li className="video-studio-shot" data-status={shot.status} data-testid={`video-shot-${index}`}>
@@ -346,7 +428,7 @@ function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, on
       <div className="video-studio-shot-image">
         {drawing
           ? <>
-            <Pill tone="accent" dot>正在生成图片</Pill>
+            <Pill tone="accent" dot><span className="video-studio-shiny-text">正在生成图片</span></Pill>
             <Button size="sm" variant="ghost" icon={Square} onClick={onStopDrawing} testId={`video-shot-draw-stop-${index}`}>停止生成图片</Button>
           </>
           : borrowed
@@ -430,5 +512,5 @@ function ComposeProgress({ studio }: { studio: VideoStudioController }) {
     : state.phase === 'storing' ? '正在存入作品库'
     : state.progress.stage === 'reading' ? '正在读取片段' : state.progress.stage === 'rendering' ? '正在合成画面' : '正在写入文件'
   const value = state.phase === 'reading' ? 0 : state.phase === 'storing' ? 100 : Math.round(state.progress.ratio * 100)
-  return <div className="video-studio-progress" data-testid="video-compose-progress"><Progress value={value} label={label} /></div>
+  return <div className="video-studio-progress" data-testid="video-compose-progress"><Progress value={value} label={<span className="video-studio-shiny-text">{label}</span>} /></div>
 }

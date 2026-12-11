@@ -19,6 +19,7 @@ const {
   collectThirdPartyEntries,
   copyMacElectronLicenses,
   extractLobeIconsLicense,
+  inspectInstalledPackage,
   isAcceptedLicense,
   listAsarPackages,
   normalizeLicenseField,
@@ -217,7 +218,7 @@ test('writes every entry with its version, license, source and full license text
 test('registers by hand what no build step can see, each with text read from the repository', () => {
   const extras = buildBundledExtras(projectRoot)
   const byName = Object.fromEntries(extras.map((extra) => [extra.name.split(' ')[0], extra]))
-  assert.deepEqual(Object.keys(byName).sort(), ['@lobehub/icons', 'Antigravity', 'Chromium', 'DeepSeek', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'onnxruntime-common', 'onnxruntime-web'])
+  assert.deepEqual(Object.keys(byName).sort(), ['@lobehub/icons', 'Antigravity', 'Chromium', 'DeepSeek', 'Electron', 'Mihomo', 'Nsis7z', 'OpenAI', 'OpenCV', 'Real-ESRGAN', 'jpeg-js', 'onnxruntime-common', 'onnxruntime-web'])
   assert.equal(byName.Electron.version, require('../node_modules/electron/package.json').version)
   assert.match(byName.Electron.texts[0].text, /Electron contributors/)
   assert.match(byName['@lobehub/icons'].texts[0].text, /LobeHub/)
@@ -241,6 +242,9 @@ test('registers by hand what no build step can see, each with text read from the
   assert.match(byName['onnxruntime-web'].texts[1].text, /Eigen/)
   assert.equal(byName['Real-ESRGAN'].license, 'BSD-3-Clause')
   assert.match(byName['Real-ESRGAN'].texts[0].text, /Xintao Wang/)
+  assert.equal(byName['jpeg-js'].version, '0.4.4')
+  assert.equal(byName['jpeg-js'].license, 'BSD-3-Clause')
+  assert.match(byName['jpeg-js'].texts[0].text, /Eugene Ware/)
 })
 
 test('refuses to register onnxruntime license files from another version than the installed runtime', (t) => {
@@ -250,6 +254,7 @@ test('refuses to register onnxruntime license files from another version than th
     'canvas-v2/src/vendor/opencv-grabcut/manifest.json', 'canvas-v2/src/vendor/opencv-grabcut/LICENSES.txt',
     'bundled-catalog/codex-models/NOTICE', 'bundled-catalog/codex-models/LICENSE',
     'bundled-catalog/antigravity-zh-CN/LICENSE',
+    'bundled-skills/xingmang-ai/scripts/jpeg-js-LICENSE.txt',
     'bundled-catalog/image-upscale/manifest.json', 'bundled-catalog/image-upscale/LICENSE',
     'bundled-catalog/image-upscale/LICENSE.onnxruntime', 'bundled-catalog/image-upscale/ThirdPartyNotices.onnxruntime.txt',
     'node_modules/onnxruntime-web/package.json', 'node_modules/onnxruntime-common/package.json',
@@ -423,4 +428,34 @@ test('LICENSE says installers are used under the user agreement accepted at regi
   assert.match(license.replace(/\n/g, ''), /版权人向付费客户提供的安装包，按注册时同意的用户协议使用。/)
   assert.match(license.replace(/\s+/g, ' '), /Installers the copyright holder provides to paying customers are used under the user agreement accepted at registration\./)
   assert.doesNotMatch(license, /随附的使用条款|terms that accompany them/)
+})
+
+test('installed motion and @number-flow/react runtime packages carry accepted MIT licenses, license texts, and no WASM binaries', () => {
+  const packages = [
+    'motion',
+    'framer-motion',
+    'motion-dom',
+    'motion-utils',
+    '@number-flow/react',
+    'number-flow',
+    'esm-env',
+  ]
+  const walkWasm = (directory) => {
+    const found = []
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const full = path.join(directory, entry.name)
+      if (entry.isDirectory()) found.push(...walkWasm(full))
+      else if (/\.wasm$/i.test(entry.name)) found.push(full)
+    }
+    return found
+  }
+  for (const name of packages) {
+    const directory = path.join(projectRoot, 'node_modules', ...name.split('/'))
+    const info = inspectInstalledPackage(directory)
+    assert.equal(info.name, name)
+    assert.equal(info.license, 'MIT', `${name} must stay MIT-licensed`)
+    assert.equal(isAcceptedLicense(info.license), true, `${name} license must pass ACCEPTED_LICENSES`)
+    assert.ok(info.texts.length > 0 && info.texts.every((entry) => entry.text.trim().length > 0), `${name} must ship a non-empty license file`)
+    assert.deepEqual(walkWasm(directory), [], `${name} must not ship WASM binaries`)
+  }
 })

@@ -1,5 +1,8 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { accountSwitchDesktopClientsHint, accountSwitchedTitle, defaultSyncSelection, savedAccountExpired, savedAccountLoginTarget, savedAccountSourceLabel } from './SavedAccounts'
+import type { V2Bridge } from './types'
+import { SavedAccounts, accountSwitchDesktopClientsHint, accountSwitchedTitle, defaultSyncSelection, savedAccountExpired, savedAccountLoginTarget, savedAccountSourceLabel } from './SavedAccounts'
 
 describe('saved account list labels', () => {
   it('names the account source with the login page tab names instead of a hash fragment', () => {
@@ -72,5 +75,25 @@ describe('saved account expiry detection', () => {
   })
   it('does not mistake the current account expiring for a saved account', () => {
     expect(savedAccountExpired(new Error('登录已过期，请重新登录'))).toBe(false)
+  })
+})
+
+describe('saved accounts dialog sticky footer layout', () => {
+  const stubApi = {} as unknown as V2Bridge
+
+  it('pins the add-account action into a dedicated sticky footer container in dialog mode', () => {
+    const html = renderToStaticMarkup(createElement(SavedAccounts, { api: stubApi, variant: 'dialog' }))
+    expect(html).toContain('class="v2-saved-accounts is-dialog"')
+    expect(html).toContain('data-testid="saved-accounts-list"')
+    expect(html).toContain('class="v2-saved-accounts-foot"')
+    expect(html).toContain('data-testid="account-add"')
+    expect(html).toContain('添加另一个账号')
+  })
+
+  it('keeps the regular card inset container when rendered inside a card', () => {
+    const html = renderToStaticMarkup(createElement(SavedAccounts, { api: stubApi, variant: 'card' }))
+    expect(html).toContain('class="v2-saved-accounts"')
+    expect(html).not.toContain('v2-saved-accounts-foot')
+    expect(html).toContain('data-testid="account-add"')
   })
 })

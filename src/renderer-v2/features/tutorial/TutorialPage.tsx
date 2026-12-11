@@ -291,7 +291,7 @@ export function TutorialPage({ navigate, openGuide, openHelp, topic, os, package
     <PageHead title="教程" actions={openGuide && <Button icon={Compass} onClick={openGuide} testId="tutorial-open-guide">打开新手引导</Button>} />
     {current ? <>
       <button type="button" className="v2-tutorial-back" onClick={closeTopic} data-testid="tutorial-back"><ChevronLeft size={14} aria-hidden="true" />全部教程</button>
-      <article ref={article} className="v2-tutorial-article" tabIndex={-1} aria-labelledby="tutorial-article-title" data-testid="tutorial-article">
+      <article key={current.id} ref={article} className="v2-tutorial-article" tabIndex={-1} aria-labelledby="tutorial-article-title" data-testid="tutorial-article">
         <header className="v2-tutorial-article-head" ref={head}>
           <div className="v2-tutorial-meta"><Pill tone="accent">{categoryLabel}</Pill><span><Clock3 size={14} aria-hidden="true" />{current.steps.length} 步，约 {current.minutes} 分钟</span></div>
           <h2 id="tutorial-article-title"><Hits text={current.title} words={words} /></h2>
@@ -301,7 +301,8 @@ export function TutorialPage({ navigate, openGuide, openHelp, topic, os, package
           </div>
         </header>
         {step && <nav className="v2-tutorial-progress" aria-label="阅读进度" hidden={!headHidden} data-testid="tutorial-progress">
-          <span>第 {readingStep + 1} 步，共 {current.steps.length} 步 · {step.title}</span>
+          <button type="button" className="v2-tutorial-progress-back" onClick={closeTopic} data-testid="tutorial-progress-back"><ChevronLeft size={14} aria-hidden="true" />返回目录</button>
+          <span className="v2-tutorial-progress-title">第 {readingStep + 1} 步，共 {current.steps.length} 步 · {step.title}</span>
           <span className="v2-tutorial-progress-dots">{current.steps.map((entry, index) => <button type="button" key={entry.title} aria-label={`第 ${index + 1} 步：${entry.title}`} aria-current={index === readingStep ? 'step' : undefined} onClick={() => jumpToStep(index)}>{index + 1}</button>)}</span>
         </nav>}
         <ol className="v2-tutorial-steps">

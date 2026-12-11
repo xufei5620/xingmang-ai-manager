@@ -3,6 +3,7 @@
 // 这里的导出名；各业务页共用的参数类型在 business-actions.ts。
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
+  ArrowDown,
   BookOpen,
   Check,
   Download,
@@ -14,6 +15,7 @@ import {
   PlugZap,
   RefreshCw,
   Settings,
+  ShieldCheck,
   Terminal,
   Trash2,
   TriangleAlert,
@@ -59,6 +61,22 @@ import type {
 } from '../../../../electron/ipc-contract'
 import type { BusinessActions } from '../../business-actions'
 import { installGuideTopic } from '../tools/install-result'
+import './health.css'
+
+/** 体检运行态展示的 3 个清晰步进，避免等待扫描时只有静态空卡片。 */
+export const healthCheckSteps: ReadonlyArray<{ step: string; label: string }> = [
+  { step: '01', label: '检查运行环境' },
+  { step: '02', label: '检查工具与连接配置' },
+  { step: '03', label: '检查网络连接' },
+]
+
+function prefersReducedMotion(): boolean {
+  if (typeof document === 'undefined') return true
+  const root = document.documentElement
+  return root.dataset.reducedMotion === 'true'
+    || root.dataset.systemReducedMotion === 'true'
+    || root.dataset.reduceMotion === '1'
+}
 
 type Diagnostic = Awaited<
   ReturnType<V2Bridge['runDiagnostics']>
@@ -83,6 +101,22 @@ type ExternalClientCheck = Awaited<ReturnType<V2Bridge['checkExternalClientConne
 // 没有自己的配置文件，自检无从下手，所以这里只取 CLI；三个外部客户端各有自己的
 // 配置文件，跟在 CLI 后面（registry/clients.ts 的次序）。
 const connectionTools = tools.filter((tool): tool is typeof tool & { id: Provider } => tool.kind === 'cli')
+
+/** 连接自检只测已安装的活跃命令行工具，避免未安装工具误报未配置噪音；未拿到安装状态时保留全量兜底。 */
+export function filterConnectionTools<T extends { id: Provider }>(
+  list: readonly T[],
+  clis: Partial<Record<Provider, { installed: boolean }>> | null | undefined,
+): T[] {
+  if (!clis) return [...list]
+  return list.filter((tool) => clis[tool.id]?.installed === true)
+}
+
+/** 可选未装体检项若详情只剩「已安装：否」5 字复读，则不渲染无意义的空「详情」按钮。 */
+export function meaningfulDiagnosticDetails(details: Diagnostic['details'], group: DiagnosticGroup) {
+  const rows = diagnosticDetailRows(details)
+  if (group === 'optional' && rows.length === 1 && rows[0].key === 'installed' && rows[0].value === '否') return []
+  return rows
+}
 // 已下线的工具（Gemini）不在这几页出现：检查结果、连接自检、任务里带着它也不认。
 function isProvider(id: string): id is ActiveProviderId {
   return isActiveProviderId(id)
@@ -326,10 +360,13 @@ export function HealthPage({
   toolJobs,
   active,
   accountSession,
+  initialReport,
 }: {
   api: V2Bridge
   /** 外壳手上的登录状态：「星芒 AI 网络」给不给「去处理」看它（networkRouteSetting）；缺省 = 按访客算，不给（旧行为）。 */
   accountSession?: AccountSessionState
+  /** 仅用于预渲染/单测直接传入已有检查报告，省去等待异步探测。 */
+  initialReport?: Awaited<ReturnType<V2Bridge['runDiagnostics']>>
 } & BusinessActions) {
   // 每跑完一次就交给状态栏，处理完一项回到别的页，最左那项跟着变。开跑时记下环境改过几次：
   // 跑到一半首页那边装完、改完了，这一轮的数就不交给状态栏（已知6）。
@@ -343,9 +380,10 @@ export function HealthPage({
     })
   }, [api])
   const resource = useResource(load)
+  const report = resource.data ?? initialReport ?? null
   const pageRef = useRef<HTMLElement>(null)
   const accountSiteId = accountSession ? signedInSiteId(accountSession) : null
-  const diagnostics = sortDiagnosticsBySeverity(resource.data?.items ?? [])
+  const diagnostics = sortDiagnosticsBySeverity(report?.items ?? [])
   const groups = groupDiagnostics(diagnostics)
   // 「正常」那一组默认收着：能点的几项（比如 Node.js 的「立即更新」）照旧一行一行摆出来，其余并成一块只写名字。
   // 从别处点名要看的那一项正好收在里面，就先摆出来再翻过去。
@@ -415,9 +453,11 @@ export function HealthPage({
     }
   }, [api])
   const loadConnections = async () => {
+    const latestSystem = machine.snapshot ?? await api.scanSystem(false).catch(() => null)
+    const installedCliTools = filterConnectionTools(connectionTools, latestSystem?.clis)
     // 一个工具失败不该把别人的结论吞掉，所以每一条各自收口。
     const [cliRows, clientRows] = await Promise.all([
-      Promise.all(connectionTools.map(async (tool): Promise<ConnectionRow> => {
+      Promise.all(installedCliTools.map(async (tool): Promise<ConnectionRow> => {
         try {
           return { id: tool.id, provider: tool.id, name: tool.name, result: await api.checkProviderConnection(tool.id), error: null }
         } catch (error) {
@@ -613,8 +653,20 @@ export function HealthPage({
             }
           : null,
     )
+  function contactSupportWithResults() {
+    if (!navigate) return
+    const issues = [...groups.problem, ...groups.optional].map((item) => `· ${item.title}（${diagnosticStateLabel(item.state)}）`)
+    const brokenConnections = (connections ?? []).filter((row) => !row.result || !row.result.ok).map((row) => `· ${row.name}：${row.result ? connectionCheckView(row.result).title : (row.error ?? '自检未完成')}`)
+    const lines = [
+      '我刚在「检查」页完成检查，需要协助排查以下情况：',
+      ...(issues.length ? ['异常或待处理检查项：', ...issues] : ['完整检查项目均显示正常。']),
+      ...(brokenConnections.length ? ['连接自检异常：', ...brokenConnections] : []),
+    ]
+    setFeedbackDraftIntent(lines.join('\n'))
+    navigate('feedback', 'form')
+  }
   const diagnosticRow = (item: Diagnostic, group: DiagnosticGroup) => {
-    const detailRows = diagnosticDetailRows(item.details)
+    const detailRows = meaningfulDiagnosticDetails(item.details, group)
     const open = openCode === item.code && detailRows.length > 0
     const runtime = runtimeAction(item)
     const notice = runtimeNotice(item)
@@ -701,18 +753,26 @@ export function HealthPage({
             >
               重新写入密钥
             </Button>
-          ) : (
-            item.state !== 'pass' && diagnosticHasFix(item.code, item.details, accountSiteId) && (
-              <Button
-                size="sm"
-                icon={Wrench}
-                onClick={() => fix(item)}
-                testId={`health-fix-${item.code}`}
-              >
-                前往处理
-              </Button>
-            )
-          )}
+          ) : item.state !== 'pass' && diagnosticHasFix(item.code, item.details, accountSiteId) ? (
+            <Button
+              size="sm"
+              icon={Wrench}
+              onClick={() => fix(item)}
+              testId={`health-fix-${item.code}`}
+            >
+              前往处理
+            </Button>
+          ) : item.state === 'fail' && !rowActionable(item) && navigate ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={HelpCircle}
+              onClick={contactSupportWithResults}
+              testId={`health-support-${item.code}`}
+            >
+              联系客服
+            </Button>
+          ) : null}
           {detailRows.length > 0 && (
             <Button
               size="sm"
@@ -740,17 +800,58 @@ export function HealthPage({
   const passingRows = showPassing ? groups.ok : groups.ok.filter(rowActionable)
   const passingNames = showPassing ? [] : groups.ok.filter((item) => !rowActionable(item))
   const problemCount = groups.problem.length
-  const report = resource.data
+  const jumpToProblems = () => {
+    const target = pageRef.current?.querySelector<HTMLElement>('[data-testid="health-group-problem"]')
+    target?.scrollIntoView({ block: 'start', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+  }
   const results = (
     <>
       {report && (
-        <div className={problemCount ? 'v2-health-summary' : 'v2-health-summary is-focus'} data-testid="health-summary">
+        <div
+          className={problemCount ? 'v2-health-summary is-problem' : 'v2-health-summary is-focus is-healthy'}
+          data-status={problemCount ? 'problem' : 'healthy'}
+          data-testid="health-summary"
+        >
           <span className="v2-health-summary-tile" aria-hidden="true">
-            {problemCount ? <TriangleAlert size={18} /> : <Check size={18} />}
+            {problemCount ? <TriangleAlert size={19} /> : <ShieldCheck size={19} />}
           </span>
-          <div>
-            <strong>{problemCount ? `检查完成：${problemCount} 项需要处理` : '检查完成：全部正常'}</strong>
-            <p><RelativeTime value={report.generatedAt} />检查，共 {diagnostics.length} 项</p>
+          <div className="v2-health-summary-copy">
+            <div className="v2-health-summary-title-row">
+              <strong>{problemCount ? `检查完成：${problemCount} 项需要处理` : '检查完成：全部正常'}</strong>
+              {resource.loading && (
+                <span className="v2-health-rescan-pill" role="status" data-testid="health-rescanning">
+                  <RefreshCw size={12} className="xm-spin" aria-hidden="true" />
+                  <span className="v2-health-shiny-text">正在重新检查…</span>
+                </span>
+              )}
+            </div>
+            <p><RelativeTime value={report.generatedAt} />检查，{diagnostics.length > 0 ? `共 ${diagnostics.length} 项` : '未发现异常'}</p>
+          </div>
+          <div className="v2-health-summary-actions">
+            {problemCount ? (
+              <>
+                <span className="v2-health-verdict-badge is-bad" data-testid="health-verdict-problem">
+                  发现 {problemCount} 项异常
+                </span>
+                {groups.ok.length > 0 && (
+                  <span className="v2-health-verdict-chip">{groups.ok.length} 项正常</span>
+                )}
+                <Button
+                  size="sm"
+                  variant="danger"
+                  iconRight={ArrowDown}
+                  onClick={jumpToProblems}
+                  testId="health-jump-problem"
+                >
+                  查看异常项
+                </Button>
+              </>
+            ) : (
+              <span className="v2-health-verdict-badge is-ok" data-testid="health-verdict-ok">
+                <Check size={12} strokeWidth={2.8} aria-hidden="true" />
+                检查通过，可正常使用
+              </span>
+            )}
           </div>
         </div>
       )}
@@ -791,6 +892,9 @@ export function HealthPage({
       )}
     </>
   )
+  // 页头那颗按钮跟着检查数据是否已回来走（UI 字表 W33）：尚未跑过完整检查时下面写「尚未进行完整检查」，
+  // 这里就叫「开始检查」；一旦拿到报告（哪怕 0 项异常）就已检查完成，切为「重新检查」并展示绿色通过摘要。
+  const checked = Boolean(report)
   const resultState = (children: ReactNode) => (
     <ListState
       page="health"
@@ -799,30 +903,15 @@ export function HealthPage({
       loadingDescription={null}
       emptyTitle="尚未进行完整检查"
       emptyDescription="点右上角「开始检查」。"
-      loading={resource.loading}
+      loading={resource.loading && !checked}
       error={resource.error}
-      count={diagnostics.length}
+      count={checked ? Math.max(diagnostics.length, 1) : 0}
       retry={() => void resource.reload()}
     >
       {children}
     </ListState>
   )
   const connectionsTested = connections !== null
-  // 页头那颗按钮跟着下面的空状态走（UI 字表 W33）：一项结果都还没有时下面写「尚未进行完整检查」，
-  // 这里就叫「开始检查」，不叫「重新」；查出结果以后才叫「重新检查」。重查时上一轮的结果还摆着，名字不跟着跳。
-  const checked = diagnostics.length > 0
-  const contactSupportWithResults = () => {
-    if (!navigate) return
-    const issues = [...groups.problem, ...groups.optional].map((item) => `· ${item.title}（${diagnosticStateLabel(item.state)}）`)
-    const brokenConnections = (connections ?? []).filter((row) => !row.result || !row.result.ok).map((row) => `· ${row.name}：${row.result ? connectionCheckView(row.result).title : (row.error ?? '自检未完成')}`)
-    const lines = [
-      '我刚在「检查」页完成检查，需要协助排查以下情况：',
-      ...(issues.length ? ['异常或待处理检查项：', ...issues] : ['完整检查项目均显示正常。']),
-      ...(brokenConnections.length ? ['连接自检异常：', ...brokenConnections] : []),
-    ]
-    setFeedbackDraftIntent(lines.join('\n'))
-    navigate('feedback', 'form')
-  }
   return (
     <section
       ref={pageRef}
@@ -844,6 +933,7 @@ export function HealthPage({
             </Button>
             <Button
               size="sm"
+              variant="primary"
               icon={RefreshCw}
               loading={resource.loading}
               onClick={() => void resource.reload()}
@@ -869,7 +959,29 @@ export function HealthPage({
         onReveal={(path) => api.revealExportedFile(path)}
         target={operation.failed === 'export' ? 'export' : undefined}
       />
-      {diagnostics.length ? resultState(results) : <Card padding="none">{resultState(null)}</Card>}
+      {checked ? resultState(results) : resource.loading && !resource.error ? (
+        <Card padding="none" testId="health-scanning">
+          <div className="v2-health-scanning" role="status" aria-busy="true">
+            <div className="v2-health-scanning-head">
+              <span className="v2-health-scanning-icon" aria-hidden="true">
+                <RefreshCw size={18} className="xm-spin" />
+              </span>
+              <div className="v2-health-scanning-copy">
+                <strong className="v2-health-shiny-text">正在检查运行环境与网络连接…</strong>
+                <small>依次检查运行环境、工具配置与网络连接，通常仅需数秒。</small>
+              </div>
+            </div>
+            <ol className="v2-health-steps">
+              {healthCheckSteps.map((item) => (
+                <li key={item.step} className="v2-health-step">
+                  <span className="v2-health-step-index" aria-hidden="true">{item.step}</span>
+                  <span>{item.label}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+        </Card>
+      ) : <Card padding="none">{resultState(null)}</Card>}
       <section className="v2-health-group" aria-labelledby="health-connection-title">
         <div className="v2-health-group-head"><h2 id="health-connection-title">连接自检</h2></div>
         <div className="xm-card xm-card-none" data-testid="health-connection">
@@ -878,9 +990,14 @@ export function HealthPage({
             <div className="xm-row-main">
               <div className="xm-row-title">测试连接</div>
               <div className="xm-row-desc">确认各工具连接正常、账号有效；已安装的桌面端一并检测</div>
+              {connectionBusy && (
+                <p className="v2-health-checking-hint" role="status" data-testid="health-connection-checking">
+                  <span className="v2-health-shiny-text">正在逐项测试工具连接…</span>
+                </p>
+              )}
               {connections && (
                 <div className="v2-health-lines">
-                  {sortConnectionRows(connections).map((row) => (
+                  {connections.length > 0 ? sortConnectionRows(connections).map((row) => (
                     <ConnectionRowItem
                       key={row.id}
                       row={row}
@@ -890,7 +1007,12 @@ export function HealthPage({
                       open={connectionDetailsId === row.id}
                       onToggle={(entry) => setConnectionDetailsId((current) => current === entry.id ? null : entry.id)}
                     />
-                  ))}
+                  )) : (
+                    <div className="v2-health-line is-neutral" data-testid="health-connection-empty">
+                      <StateIcon tone="neutral" label="未安装" />
+                      <span className="v2-health-line-text">本机尚未安装工具，请先在首页安装后再测试连接。</span>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -915,6 +1037,7 @@ export function HealthPage({
                 <label className="v2-health-consent" data-testid="health-codex-responses-consent">
                   <input
                     type="checkbox"
+                    className="xm-checkbox"
                     checked={responsesConsent}
                     disabled={responsesBusy}
                     onChange={(event) => setResponsesConsent(event.target.checked)}
@@ -951,7 +1074,7 @@ export function HealthPage({
                   onClick={() => void runCodexResponsesProbe()}
                   testId="health-codex-responses-run"
                 >
-                  开始检查
+                  运行验证
                 </Button>
               </div>
             </div>

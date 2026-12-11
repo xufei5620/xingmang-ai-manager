@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronRight, LogOut, Monitor, RefreshCw, Users, Zap } from 'lucide-react'
 import { Button, Dialog, Pill } from '../../ui'
+import { AnimatedMoney } from '../../ui/motion'
 import { dollars, PlaceholderBar, ResultNotice, useOperation, useRefreshRequest, useResource } from '../../business-common'
 import { accountSiteId, accountSupports } from '../../account-context'
 import { accountSwitchAnchor, billingOptions, type AccountLanding } from '../../registry/business'
@@ -14,6 +15,7 @@ import { balanceRunwayEmpty, type BalanceRunway } from '../app/balance-runway'
 import { balanceStatusText } from '../shell/balance-status'
 import { useOnlineStatus } from '../shell/useOnlineStatus'
 import { logoutChatImageNote } from '../../chat-image-work'
+import './account.css'
 import {
   countAccountKeys,
   inviteRateText,
@@ -182,7 +184,7 @@ export function AccountOverview({
           </div>
           <div className="v2-acct-balance-top">
             <strong className={`v2-acct-amount${runway?.low ? ' is-low' : ''}`} data-testid="account-balance" title={balanceHint}>
-              {dollars(balance.displayAmount)}
+              <AnimatedMoney value={balance.displayAmount} prefix="$" decimals={2} />
             </strong>
             {balanceStore && <Button variant="ghost" size="sm" icon={RefreshCw} aria-label="刷新余额" title="刷新余额" loading={balanceState.loading} onClick={() => void balanceStore.refresh('manual')} testId="account-balance-refresh" />}
             {supportsBilling && <Button variant="balance" size="sm" icon={Zap} onClick={() => onNavigate('recharge')}>充值</Button>}
@@ -218,7 +220,7 @@ export function AccountOverview({
                 {preference && <Row label="扣费顺序" value={preference} />}
               </>
             ) : subscriptionSettled ? (
-              <p className="v2-acct-note">现在按用量从余额扣费。</p>
+              <p className="v2-acct-note">当前按实际用量从账户余额扣费；开通订阅套餐可获得固定周期额度。</p>
             ) : <PlaceholderBar width="12em" />}
             {supportsBilling && (plan || subscriptionSettled) && (
               <div className="v2-acct-links"><MoreLink label={plan ? plan.short ? '前往续费' : '查看套餐' : '查看套餐'} onClick={() => onNavigate('recharge')} /></div>

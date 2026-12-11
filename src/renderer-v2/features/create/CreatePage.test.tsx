@@ -9,6 +9,7 @@ import {
   CreateStartCards,
   VideoPaneHeader,
   createVideoFilm,
+  isBlankUnsavedVideoDraft,
   openVideoInCanvasErrorMessage,
   openVideoInCanvasFailureMessage,
   videoClipRefusal,
@@ -111,6 +112,24 @@ describe('the pieces of the create page that are its own', () => {
     expect(html).toMatch(/data-testid="create-canvas-open"[^>]*aria-busy="true"|aria-busy="true"[^>]*data-testid="create-canvas-open"/)
   })
 
+  it('shows a clear back-to-create button in the canvas pane header when onBack is given', () => {
+    const html = renderToStaticMarkup(<CanvasProjectPane project={{ id: 'p1', name: '海报', updatedAt: 1 }} opening={false} onOpen={nothing} onBack={nothing} />)
+    expect(html).toMatch(/data-testid="create-canvas-back"[^>]*>[^]*?返回创作/)
+    expect(html).toContain('aria-label="返回创作起始页"')
+  })
+
+  it('recognizes a freshly opened blank video draft as unsaved and non-deletable until written or listed', () => {
+    const blank = { id: 'draft-1', updatedAt: 1, project: createVideoStudioProject() }
+    const withIdea = { id: 'draft-2', updatedAt: 1, project: { ...createVideoStudioProject(), settings: { ...createVideoStudioProject().settings, idea: '橘猫回家' } } }
+    const withShot = { id: 'draft-3', updatedAt: 1, project: addVideoStudioShot(createVideoStudioProject(), () => 's1') }
+    expect(isBlankUnsavedVideoDraft(null, [])).toBe(false)
+    expect(isBlankUnsavedVideoDraft(blank, [])).toBe(true)
+    // 已经落盘在列表里的草稿即使清空了文字也照样允许删除。
+    expect(isBlankUnsavedVideoDraft(blank, [blank])).toBe(false)
+    expect(isBlankUnsavedVideoDraft(withIdea, [])).toBe(false)
+    expect(isBlankUnsavedVideoDraft(withShot, [])).toBe(false)
+  })
+
   it('says once that the three pages were merged, and nothing before that is decided or after it is closed', () => {
     const shown = renderToStaticMarkup(<CreateIntro state="shown" ready hasEarlierWork onDecide={nothing} onDismiss={nothing} />)
     expect(shown).toContain('data-testid="create-intro"')
@@ -172,20 +191,29 @@ describe('a film in the 添加到视频 menu', () => {
 
 describe('opening a video project in the unified canvas studio (5A fallback)', () => {
   it('shows the 在创作工坊中打开 button in the video header when supported and keeps rename/remove intact', () => {
-    const html = renderToStaticMarkup(<VideoPaneHeader name="橘猫回家" canOpenInCanvas openingInCanvas={false} removeDisabled={false} onOpenInCanvas={nothing} onRename={nothing} onRemove={nothing} />)
+    const html = renderToStaticMarkup(<VideoPaneHeader name="橘猫回家" canOpenInCanvas openingInCanvas={false} removeDisabled={false} onBack={nothing} onOpenInCanvas={nothing} onRename={nothing} onRemove={nothing} />)
     expect(html).toContain('data-testid="create-video-name"')
     expect(html).toContain('data-testid="create-video-open-canvas"')
     expect(text(html)).toContain('在创作工坊中打开')
     expect(html).toContain('data-testid="create-video-rename"')
     expect(html).toContain('data-testid="create-video-remove"')
 
-    const loading = renderToStaticMarkup(<VideoPaneHeader name="橘猫回家" canOpenInCanvas openingInCanvas removeDisabled={false} onOpenInCanvas={nothing} onRename={nothing} onRemove={nothing} />)
+    const loading = renderToStaticMarkup(<VideoPaneHeader name="橘猫回家" canOpenInCanvas openingInCanvas removeDisabled={false} onBack={nothing} onOpenInCanvas={nothing} onRename={nothing} onRemove={nothing} />)
     expect(loading).toMatch(/data-testid="create-video-open-canvas"[^>]*aria-busy="true"|aria-busy="true"[^>]*data-testid="create-video-open-canvas"/)
 
-    const fallback = renderToStaticMarkup(<VideoPaneHeader name="橘猫回家" canOpenInCanvas={false} openingInCanvas={false} removeDisabled={false} onOpenInCanvas={nothing} onRename={nothing} onRemove={nothing} />)
+    const fallback = renderToStaticMarkup(<VideoPaneHeader name="橘猫回家" canOpenInCanvas={false} openingInCanvas={false} removeDisabled={false} onBack={nothing} onOpenInCanvas={nothing} onRename={nothing} onRemove={nothing} />)
     expect(fallback).not.toContain('create-video-open-canvas')
     expect(fallback).toContain('data-testid="create-video-rename"')
     expect(fallback).toContain('data-testid="create-video-remove"')
+  })
+
+  it('keeps the back button and greys out rename and remove for a blank new video', () => {
+    const html = renderToStaticMarkup(<VideoPaneHeader name="新视频" canOpenInCanvas={false} openingInCanvas={false} removeDisabled={false} blankDraft onBack={nothing} onOpenInCanvas={nothing} onRename={nothing} onRemove={nothing} />)
+    expect(html).toContain('data-testid="create-video-back"')
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="create-video-rename"|data-testid="create-video-rename"[^>]*disabled=""/)
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="create-video-remove"|data-testid="create-video-remove"[^>]*disabled=""/)
+    expect(html).toContain('填写想法后可重命名')
+    expect(html).toContain('尚未保存的新视频无需删除')
   })
 
   it('formats error and not-opened notices clearly in Chinese without leaking paths', () => {

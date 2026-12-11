@@ -15,7 +15,7 @@ export interface ChatVideoFilm { id: string; title: string; detail: string; full
 export function ChatVideoPending({ progress, stopping, onStop }: { progress?: ChatVideoProgress; stopping: boolean; onStop: () => void }) {
   const text = chatVideoProgressText(progress)
   return <div className="chat-video" data-state="pending" data-testid="chat-video-pending">
-    <div className="chat-video-frame"><span className="chat-generating" role="status"><RefreshCw size={15} aria-hidden="true" />{text}</span></div>
+    <div className="chat-video-frame"><span className="chat-generating" role="status"><RefreshCw size={15} aria-hidden="true" /><span className="chat-shiny-text">{text}</span></span></div>
     {progress?.value !== undefined && progress.stage !== 'saving' && <Progress value={progress.value} testId="chat-video-progress" />}
     <p className="chat-video-hint">生成需要几分钟，可先进行其他操作，完成后将保留在此处</p>
     <div className="chat-asset-actions"><Button size="xs" icon={Square} variant="ghost" loading={stopping} onClick={onStop} testId="chat-video-stop">停止</Button></div>
