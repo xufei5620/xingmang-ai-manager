@@ -215,7 +215,7 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, onOpenAccoun
             {studio.planning
               ? <Button icon={Square} onClick={() => void studio.stopPlan()} testId="video-plan-stop">停止</Button>
               : <Button variant="primary" icon={Wand2} disabled={!settings.idea.trim() || generating || drawing || composing} onClick={writePlan} testId="video-plan">{shots.length ? '重新编写分镜' : '编写分镜'}</Button>}
-            {studio.planning && <span className="video-studio-hint" role="status">AI 正在编写分镜…</span>}
+            {studio.planning && <span className="video-studio-plan-status" role="status" data-testid="video-plan-status"><Sparkles size={13} aria-hidden="true" /><span className="video-studio-shiny-text">AI 正在编写分镜…</span></span>}
             <small className="video-studio-hint">编写分镜按文字模型的用量计费；此后每生成一段视频单独计费。</small>
           </div>
         </div>
@@ -398,7 +398,7 @@ function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, on
   const borrowed = Boolean(shot.clip && shot.borrowed)
   const hasLibrary = Boolean(onPickLibraryImage || onPickLibraryClip)
   const status = shot.status === 'queued' ? <Pill tone="neutral">排队中</Pill>
-    : shot.status === 'generating' ? <Pill tone="accent" dot>{shot.delayed ? '排队较久' : stageNames[shot.stage ?? 'processing']}{shot.progress !== undefined && shot.stage !== 'saving' ? ` ${shot.progress}%` : ''}</Pill>
+    : shot.status === 'generating' ? <Pill tone="accent" dot><span className="video-studio-shiny-text">{shot.delayed ? '排队较久' : stageNames[shot.stage ?? 'processing']}{shot.progress !== undefined && shot.stage !== 'saving' ? ` ${shot.progress}%` : ''}</span></Pill>
     : shot.status === 'failed' ? <Pill tone="bad">生成失败</Pill>
     : shot.clip ? <Pill tone="ok">{borrowed ? '已有片段' : '已生成'}</Pill> : <Pill tone="neutral">尚未生成</Pill>
   return <li className="video-studio-shot" data-status={shot.status} data-testid={`video-shot-${index}`}>
@@ -416,7 +416,7 @@ function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, on
       <div className="video-studio-shot-image">
         {drawing
           ? <>
-            <Pill tone="accent" dot>正在生成图片</Pill>
+            <Pill tone="accent" dot><span className="video-studio-shiny-text">正在生成图片</span></Pill>
             <Button size="sm" variant="ghost" icon={Square} onClick={onStopDrawing} testId={`video-shot-draw-stop-${index}`}>停止生成图片</Button>
           </>
           : borrowed
@@ -500,5 +500,5 @@ function ComposeProgress({ studio }: { studio: VideoStudioController }) {
     : state.phase === 'storing' ? '正在存入作品库'
     : state.progress.stage === 'reading' ? '正在读取片段' : state.progress.stage === 'rendering' ? '正在合成画面' : '正在写入文件'
   const value = state.phase === 'reading' ? 0 : state.phase === 'storing' ? 100 : Math.round(state.progress.ratio * 100)
-  return <div className="video-studio-progress" data-testid="video-compose-progress"><Progress value={value} label={label} /></div>
+  return <div className="video-studio-progress" data-testid="video-compose-progress"><Progress value={value} label={<span className="video-studio-shiny-text">{label}</span>} /></div>
 }

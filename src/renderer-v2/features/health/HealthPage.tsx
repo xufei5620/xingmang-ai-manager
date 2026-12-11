@@ -3,6 +3,7 @@
 // 这里的导出名；各业务页共用的参数类型在 business-actions.ts。
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import {
+  ArrowDown,
   BookOpen,
   Check,
   Download,
@@ -14,6 +15,7 @@ import {
   PlugZap,
   RefreshCw,
   Settings,
+  ShieldCheck,
   Terminal,
   Trash2,
   TriangleAlert,
@@ -59,6 +61,22 @@ import type {
 } from '../../../../electron/ipc-contract'
 import type { BusinessActions } from '../../business-actions'
 import { installGuideTopic } from '../tools/install-result'
+import './health.css'
+
+/** 体检运行态展示的 3 个清晰步进，避免等待扫描时只有静态空卡片。 */
+export const healthCheckSteps: ReadonlyArray<{ step: string; label: string }> = [
+  { step: '01', label: '检测本机运行环境' },
+  { step: '02', label: '校验工具与连接配置' },
+  { step: '03', label: '探测星芒网络通道' },
+]
+
+function prefersReducedMotion(): boolean {
+  if (typeof document === 'undefined') return true
+  const root = document.documentElement
+  return root.dataset.reducedMotion === 'true'
+    || root.dataset.systemReducedMotion === 'true'
+    || root.dataset.reduceMotion === '1'
+}
 
 type Diagnostic = Awaited<
   ReturnType<V2Bridge['runDiagnostics']>
@@ -782,16 +800,58 @@ export function HealthPage({
   const passingRows = showPassing ? groups.ok : groups.ok.filter(rowActionable)
   const passingNames = showPassing ? [] : groups.ok.filter((item) => !rowActionable(item))
   const problemCount = groups.problem.length
+  const jumpToProblems = () => {
+    const target = pageRef.current?.querySelector<HTMLElement>('[data-testid="health-group-problem"]')
+    target?.scrollIntoView({ block: 'start', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+  }
   const results = (
     <>
       {report && (
-        <div className={problemCount ? 'v2-health-summary' : 'v2-health-summary is-focus'} data-testid="health-summary">
+        <div
+          className={problemCount ? 'v2-health-summary is-problem' : 'v2-health-summary is-focus is-healthy'}
+          data-status={problemCount ? 'problem' : 'healthy'}
+          data-testid="health-summary"
+        >
           <span className="v2-health-summary-tile" aria-hidden="true">
-            {problemCount ? <TriangleAlert size={18} /> : <Check size={18} />}
+            {problemCount ? <TriangleAlert size={19} /> : <ShieldCheck size={19} />}
           </span>
-          <div>
-            <strong>{problemCount ? `检查完成：${problemCount} 项需要处理` : '检查完成：全部正常'}</strong>
+          <div className="v2-health-summary-copy">
+            <div className="v2-health-summary-title-row">
+              <strong>{problemCount ? `检查完成：${problemCount} 项需要处理` : '检查完成：全部正常'}</strong>
+              {resource.loading && (
+                <span className="v2-health-rescan-pill" role="status" data-testid="health-rescanning">
+                  <RefreshCw size={12} className="xm-spin" aria-hidden="true" />
+                  <span className="v2-health-shiny-text">正在重新检查…</span>
+                </span>
+              )}
+            </div>
             <p><RelativeTime value={report.generatedAt} />检查，{diagnostics.length > 0 ? `共 ${diagnostics.length} 项` : '未发现异常'}</p>
+          </div>
+          <div className="v2-health-summary-actions">
+            {problemCount ? (
+              <>
+                <span className="v2-health-verdict-badge is-bad" data-testid="health-verdict-problem">
+                  发现 {problemCount} 项异常
+                </span>
+                {groups.ok.length > 0 && (
+                  <span className="v2-health-verdict-chip">{groups.ok.length} 项正常</span>
+                )}
+                <Button
+                  size="sm"
+                  variant="danger"
+                  iconRight={ArrowDown}
+                  onClick={jumpToProblems}
+                  testId="health-jump-problem"
+                >
+                  直达处理
+                </Button>
+              </>
+            ) : (
+              <span className="v2-health-verdict-badge is-ok" data-testid="health-verdict-ok">
+                <Check size={12} strokeWidth={2.8} aria-hidden="true" />
+                系统环境健康 · 可顺畅使用
+              </span>
+            )}
           </div>
         </div>
       )}
@@ -899,7 +959,29 @@ export function HealthPage({
         onReveal={(path) => api.revealExportedFile(path)}
         target={operation.failed === 'export' ? 'export' : undefined}
       />
-      {checked ? resultState(results) : <Card padding="none">{resultState(null)}</Card>}
+      {checked ? resultState(results) : resource.loading && !resource.error ? (
+        <Card padding="none" testId="health-scanning">
+          <div className="v2-health-scanning" role="status" aria-busy="true">
+            <div className="v2-health-scanning-head">
+              <span className="v2-health-scanning-icon" aria-hidden="true">
+                <RefreshCw size={18} className="xm-spin" />
+              </span>
+              <div className="v2-health-scanning-copy">
+                <strong className="v2-health-shiny-text">正在全面体检系统环境与网络连接…</strong>
+                <small>按顺序核对运行环境、工具配置与网络连通状态，通常仅需数秒</small>
+              </div>
+            </div>
+            <ol className="v2-health-steps">
+              {healthCheckSteps.map((item) => (
+                <li key={item.step} className="v2-health-step">
+                  <span className="v2-health-step-index" aria-hidden="true">{item.step}</span>
+                  <span>{item.label}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+        </Card>
+      ) : <Card padding="none">{resultState(null)}</Card>}
       <section className="v2-health-group" aria-labelledby="health-connection-title">
         <div className="v2-health-group-head"><h2 id="health-connection-title">连接自检</h2></div>
         <div className="xm-card xm-card-none" data-testid="health-connection">
@@ -908,6 +990,11 @@ export function HealthPage({
             <div className="xm-row-main">
               <div className="xm-row-title">测试连接</div>
               <div className="xm-row-desc">确认各工具连接正常、账号有效；已安装的桌面端一并检测</div>
+              {connectionBusy && (
+                <p className="v2-health-checking-hint" role="status" data-testid="health-connection-checking">
+                  <span className="v2-health-shiny-text">正在逐项测试工具连接…</span>
+                </p>
+              )}
               {connections && (
                 <div className="v2-health-lines">
                   {connections.length > 0 ? sortConnectionRows(connections).map((row) => (

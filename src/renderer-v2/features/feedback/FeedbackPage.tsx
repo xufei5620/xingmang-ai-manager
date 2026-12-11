@@ -313,7 +313,7 @@ export function FeedbackPage({
           <h2>一键打包脱敏诊断给微信客服</h2>
           <p>本地日志不会自动上传，两步打包复制后直接粘贴发给微信客服，方便快速定位问题。</p>
         </div>
-        <div className="v2-fb-step" data-testid="feedback-step-1">
+        <div className="v2-fb-step v2-fb-step-input" data-testid="feedback-step-1">
           <div className="v2-fb-step-head">
             <span className="v2-fb-step-num" aria-hidden="true">1</span>
             <strong>补充问题简述</strong>

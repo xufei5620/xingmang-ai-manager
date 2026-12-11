@@ -39,6 +39,7 @@ import {
   useReloadWhenShown,
   useResource,
 } from '../../business-common'
+import { calendarDaysBefore } from '../../calendar-time'
 import { isMissingWorkspace, recordResumable, recordResumeChoice, withoutRetiredSessions } from '../tools/recent-workspaces'
 import { launchDeclined, resumeSessionNotice } from '../tools/launch-notice'
 import type { V2Bridge } from '../../types'
@@ -126,6 +127,69 @@ export function shouldShowSessionsFilterBar(state: {
 
 function sessionTitle(session: Pick<Session, 'title'>) {
   return session.title || '未命名对话'
+}
+
+export type SessionDayBucket = 'today' | 'yesterday' | 'week' | 'older'
+
+export const sessionDayLabels: Readonly<Record<SessionDayBucket, string>> = {
+  today: '今天',
+  yesterday: '昨天',
+  week: '近 7 天',
+  older: '更早',
+}
+
+/** 将会话的最后活动时间归入自然时间分段（今天 / 昨天 / 近 7 天 / 更早）。 */
+export function sessionDayBucket(updatedAt: string | number | null | undefined, now = Date.now()): SessionDayBucket {
+  const time = typeof updatedAt === 'number' ? updatedAt : updatedAt ? Date.parse(updatedAt) : Number.NaN
+  const days = Number.isFinite(time) ? calendarDaysBefore(time, now) : null
+  if (days === null) return 'older'
+  if (days <= 0) return 'today'
+  if (days === 1) return 'yesterday'
+  if (days <= 7) return 'week'
+  return 'older'
+}
+
+/** 保持后端返回的原序不变，按连续日期分段生成时间线分组。 */
+export function groupSessionsByDay<T extends { updatedAt?: string | number | null }>(
+  items: readonly T[],
+  now = Date.now(),
+): Array<{ bucket: SessionDayBucket; label: string; items: T[] }> {
+  const groups: Array<{ bucket: SessionDayBucket; label: string; items: T[] }> = []
+  for (const item of items) {
+    const bucket = sessionDayBucket(item.updatedAt, now)
+    const last = groups[groups.length - 1]
+    if (last && last.bucket === bucket) last.items.push(item)
+    else groups.push({ bucket, label: sessionDayLabels[bucket], items: [item] })
+  }
+  return groups
+}
+
+/** 会话详情气泡里的角色标签文案。 */
+export function sessionRoleLabel(role: string): string {
+  if (role === 'user') return '用户'
+  if (role === 'assistant') return '助手'
+  return role
+}
+
+const interactiveRowSelector = 'button, a, input, select, textarea, [role="menu"], [role="menuitem"], .xm-menu'
+
+interface ClosestCapable {
+  closest: (selector: string) => unknown
+}
+
+function asClosestCapable(value: unknown): ClosestCapable | null {
+  return typeof value === 'object' && value !== null && 'closest' in value && typeof value.closest === 'function'
+    ? (value as ClosestCapable)
+    : null
+}
+
+/** 判断行内点击是否落在了按钮、SVG 图标或菜单等交互子控件上，避免误弹详情窗。 */
+export function isRowInteractiveTarget(target: EventTarget | null, row: EventTarget): boolean {
+  if (!target || target === row) return false
+  const direct = asClosestCapable(target)
+  if (direct) return Boolean(direct.closest(interactiveRowSelector))
+  const parent = typeof target === 'object' && 'parentElement' in target ? asClosestCapable(target.parentElement) : null
+  return Boolean(parent?.closest(interactiveRowSelector))
 }
 /**
  * 一轮最后那条 AI 回复下面的灰字：这一轮跑了什么命令、改了哪些文件。点开只列程序名和文件名，
@@ -466,6 +530,7 @@ export function SessionsPage({
   const shownMessages = showAllMessages ? messages : messages.slice(0, transcriptPreviewCount)
   const hiddenMessages = messages.length - shownMessages.length
   const selectedCount = selected?.messageCount ?? detail?.messageStats.total ?? null
+  const dayGroups = groupSessionsByDay(resource.data?.items ?? [])
   return (
     <section
       className="v2-page"
@@ -578,67 +643,88 @@ export function SessionsPage({
               </tr>
             </thead>
             <tbody>
-              {resource.data?.items.map((session) => {
-                // 文件夹被删掉或搬走之后,CLI 按目录找回对话这条路就断了。按钮留在
-                // 原位但按不动,悬停说一句为什么——把它藏起来的话,用户只会觉得
-                // 「昨天还有的按钮今天没了」。
-                const missingWorkspace = session.cwdExists === false
-                const canResume = recordResumable(session)
-                const title = sessionTitle(session)
-                const operations = capabilityOf(session)?.operations
-                return (
-                  <tr key={session.id} data-testid={`sessions-row-${session.id}`}>
-                    <td>
-                      <button type="button" className="v2-sessions-open" onClick={() => view(session)} data-testid={`sessions-view-${session.id}`}>
-                        <span className="v2-sessions-open-head">
-                          <strong>{title}</strong>
-                          <ChevronRight size={13} className="v2-sessions-open-chevron" aria-hidden="true" />
-                        </span>
-                        <small>{sessionRowMeta(session)}</small>
-                      </button>
-                    </td>
-                    <td>
-                      <span className="v2-sessions-tool"><BrandIcon tool={session.provider} size={18} />{providerName(session.provider)}</span>
-                    </td>
-                    <td className="v2-sessions-dir">
-                      {missingWorkspace ? (
-                        <span className="v2-sessions-dir-gone" title="该文件夹已不存在" data-testid={`sessions-missing-${session.id}`}>
-                          <TriangleAlert size={13} aria-hidden="true" />
-                          <span className="xm-visually-hidden">该文件夹已不存在：</span>
-                          <span>{session.cwd || '未记录文件夹'}</span>
-                        </span>
-                      ) : (
-                        <span title={session.cwd || undefined}>{session.cwd || '未记录文件夹'}</span>
-                      )}
-                    </td>
-                    <td className="v2-sessions-when"><RelativeTime value={session.updatedAt} /></td>
-                    <td className="v2-sessions-actions">
-                      {session.archived && operations?.restore ? (
-                        <Button size="xs" disabled={busy} onClick={() => archive(session)} testId={`sessions-restore-${session.id}`}>
-                          恢复
-                        </Button>
-                      ) : canResume ? (
-                        <Button
-                          size="xs"
-                          icon={Play}
-                          disabled={busy || missingWorkspace || notInstalled(session)}
-                          onClick={() => resume(session)}
-                          title={resumeTitle(session)}
-                          testId={`sessions-resume-${session.id}`}
-                        >
-                          继续对话
-                        </Button>
-                      ) : null}
-                      <Menu
-                        label={`「${title}」更多操作`}
-                        testId={`sessions-menu-${session.id}`}
-                        anchor={<Button size="sm" variant="ghost" icon={MoreHorizontal} aria-label={`「${title}」更多操作`} />}
-                        items={rowMenu(session)}
-                      />
+              {dayGroups.map((group, groupIndex) => (
+                <Fragment key={`${group.bucket}-${groupIndex}`}>
+                  <tr className="v2-sessions-day-row" data-day-bucket={group.bucket} data-testid={`sessions-day-${group.bucket}`}>
+                    <td colSpan={5}>
+                      <div className="v2-sessions-day-head">
+                        <span className="v2-sessions-day-dot" aria-hidden="true" />
+                        <span className="v2-sessions-day-label">{group.label}</span>
+                        <span className="v2-sessions-day-count">{group.items.length} 条</span>
+                        <span className="v2-sessions-day-line" aria-hidden="true" />
+                      </div>
                     </td>
                   </tr>
-                )
-              })}
+                  {group.items.map((session) => {
+                    // 文件夹被删掉或搬走之后,CLI 按目录找回对话这条路就断了。按钮留在
+                    // 原位但按不动,悬停说一句为什么——把它藏起来的话,用户只会觉得
+                    // 「昨天还有的按钮今天没了」。
+                    const missingWorkspace = session.cwdExists === false
+                    const canResume = recordResumable(session)
+                    const title = sessionTitle(session)
+                    const operations = capabilityOf(session)?.operations
+                    return (
+                      <tr
+                        key={session.id}
+                        className="v2-sessions-item-row"
+                        onClick={(event) => {
+                          if (!isRowInteractiveTarget(event.target, event.currentTarget)) view(session)
+                        }}
+                        data-testid={`sessions-row-${session.id}`}
+                      >
+                        <td>
+                          <button type="button" className="v2-sessions-open" onClick={() => view(session)} data-testid={`sessions-view-${session.id}`}>
+                            <span className="v2-sessions-open-head">
+                              <strong>{title}</strong>
+                              <ChevronRight size={13} className="v2-sessions-open-chevron" aria-hidden="true" />
+                            </span>
+                            <small>{sessionRowMeta(session)}</small>
+                          </button>
+                        </td>
+                        <td>
+                          <span className="v2-sessions-tool"><BrandIcon tool={session.provider} size={18} />{providerName(session.provider)}</span>
+                        </td>
+                        <td className="v2-sessions-dir">
+                          {missingWorkspace ? (
+                            <span className="v2-sessions-dir-gone" title="该文件夹已不存在" data-testid={`sessions-missing-${session.id}`}>
+                              <TriangleAlert size={13} aria-hidden="true" />
+                              <span className="xm-visually-hidden">该文件夹已不存在：</span>
+                              <span>{session.cwd || '未记录文件夹'}</span>
+                            </span>
+                          ) : (
+                            <span title={session.cwd || undefined}>{session.cwd || '未记录文件夹'}</span>
+                          )}
+                        </td>
+                        <td className="v2-sessions-when"><RelativeTime value={session.updatedAt} /></td>
+                        <td className="v2-sessions-actions">
+                          {session.archived && operations?.restore ? (
+                            <Button size="xs" disabled={busy} onClick={() => archive(session)} testId={`sessions-restore-${session.id}`}>
+                              恢复
+                            </Button>
+                          ) : canResume ? (
+                            <Button
+                              size="xs"
+                              icon={Play}
+                              disabled={busy || missingWorkspace || notInstalled(session)}
+                              onClick={() => resume(session)}
+                              title={resumeTitle(session)}
+                              testId={`sessions-resume-${session.id}`}
+                            >
+                              继续对话
+                            </Button>
+                          ) : null}
+                          <Menu
+                            label={`「${title}」更多操作`}
+                            testId={`sessions-menu-${session.id}`}
+                            anchor={<Button size="sm" variant="ghost" icon={MoreHorizontal} aria-label={`「${title}」更多操作`} />}
+                            items={rowMenu(session)}
+                          />
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </Fragment>
+              ))}
             </tbody>
           </table>
           </div>
@@ -780,21 +866,32 @@ export function SessionsPage({
         ) : shownMessages.length > 0 ? (
           <section className="v2-session-transcript">
             <h3>对话开头</h3>
-            <div className="v2-transcript">
-              {shownMessages.map((message, i) => (
-                <Fragment key={i}>
-                  <div className={message.role === 'user' ? 'v2-transcript-me' : 'v2-transcript-ai'}>
-                    {message.role !== 'user' && <BrandIcon tool={selected?.provider} size={14} />}
-                    <p>
-                      <span className="xm-visually-hidden">
-                        {message.role === 'user' ? '您' : message.role === 'assistant' ? 'AI' : message.role}：
-                      </span>
-                      {message.text}
-                    </p>
-                  </div>
-                  {message.role !== 'user' && message.activity && <SessionTurnActivity activity={message.activity} />}
-                </Fragment>
-              ))}
+            <div className="v2-transcript" data-testid="session-detail-transcript">
+              {shownMessages.map((message, i) => {
+                const isUser = message.role === 'user'
+                const roleName = sessionRoleLabel(message.role)
+                return (
+                  <Fragment key={i}>
+                    <article
+                      className={isUser ? 'v2-transcript-me v2-transcript-card' : 'v2-transcript-ai v2-transcript-card'}
+                      data-role={message.role}
+                    >
+                      <header className="v2-transcript-card-head">
+                        {!isUser && (
+                          <span className="v2-transcript-avatar" aria-hidden="true">
+                            <BrandIcon tool={selected?.provider} size={14} />
+                          </span>
+                        )}
+                        <span className={isUser ? 'v2-transcript-role is-user' : 'v2-transcript-role is-ai'}>
+                          {roleName}
+                        </span>
+                      </header>
+                      <p className="v2-transcript-card-body">{message.text}</p>
+                    </article>
+                    {!isUser && message.activity && <SessionTurnActivity activity={message.activity} />}
+                  </Fragment>
+                )
+              })}
               {hiddenMessages > 0 && (
                 <p className="v2-transcript-more">
                   后面还有 {hiddenMessages} 条消息

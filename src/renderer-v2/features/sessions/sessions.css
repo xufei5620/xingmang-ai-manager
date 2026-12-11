@@ -1,9 +1,112 @@
-/* 记录页局部质感精修：全部使用 tokens.css 语义变量。 */
+/* 记录页按日分组时间线、整行微移悬停与舒展角色气泡详情卡片：全部使用 tokens.css 语义变量。 */
+
+/* 按日分组时间线头标行 */
+.v2-sessions-table tbody tr.v2-sessions-day-row:hover {
+  background: transparent;
+}
+
+.v2-sessions-table tbody tr.v2-sessions-day-row td {
+  height: auto;
+  padding: 12px 14px 6px;
+  background: var(--panel);
+  box-shadow: inset 0 -1px 0 var(--surface-divider);
+}
+
+.v2-sessions-table tbody tr.v2-sessions-day-row:first-child td {
+  padding-top: 10px;
+}
+
+.v2-sessions-day-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.v2-sessions-day-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--gold);
+  box-shadow: 0 0 0 3px var(--soft);
+}
+
+.v2-sessions-day-row[data-day-bucket='older'] .v2-sessions-day-dot {
+  background: var(--text-3);
+  box-shadow: 0 0 0 3px var(--panel-2);
+}
+
+.v2-sessions-day-label {
+  color: var(--text);
+  font-size: var(--font-small-compact);
+  font-weight: 600;
+  letter-spacing: .01em;
+  white-space: nowrap;
+}
+
+.v2-sessions-day-count {
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: var(--panel-2);
+  color: var(--text-3);
+  font-size: var(--font-micro);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.v2-sessions-day-line {
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, var(--line-2), transparent);
+}
+
+/* 整行可点 + 柔和悬停微移与右侧细箭头 */
+.v2-sessions-table tbody tr.v2-sessions-item-row {
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+
+.v2-sessions-table tbody tr.v2-sessions-item-row td:first-child {
+  position: relative;
+  padding-left: 16px;
+}
+
+.v2-sessions-table tbody tr.v2-sessions-item-row td:first-child::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: var(--gold);
+  opacity: 0;
+  transform: scaleY(.5);
+  transition:
+    opacity var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-spring);
+}
+
+.v2-sessions-table tbody tr.v2-sessions-item-row:hover td:first-child::before,
+.v2-sessions-table tbody tr.v2-sessions-item-row:has(.v2-sessions-open:focus-visible) td:first-child::before {
+  opacity: 1;
+  transform: scaleY(1);
+}
+
+.v2-sessions-open {
+  transition: transform var(--motion-fast) var(--ease-spring);
+}
+
+.v2-sessions-table tbody tr.v2-sessions-item-row:hover .v2-sessions-open {
+  transform: translateX(2px);
+}
 
 .v2-sessions-open-head {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   max-width: 100%;
   min-width: 0;
 }
@@ -15,13 +118,13 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 600;
-  transition: color var(--duration-fast);
+  transition: color var(--motion-fast) var(--ease-standard);
 }
 
 .v2-sessions-open-chevron {
   flex: none;
   color: var(--text-3);
-  opacity: 0;
+  opacity: .28;
   transform: translateX(-2px);
   transition:
     opacity var(--motion-fast) var(--ease-standard),
@@ -29,23 +132,152 @@
     color var(--motion-fast) var(--ease-standard);
 }
 
+.v2-sessions-table tbody tr.v2-sessions-item-row:hover .v2-sessions-open-head > strong,
 .v2-sessions-open:hover .v2-sessions-open-head > strong,
 .v2-sessions-open:focus-visible .v2-sessions-open-head > strong {
   color: var(--gold-tx);
 }
 
-.v2-sessions-table tbody tr:hover .v2-sessions-open-chevron,
+.v2-sessions-table tbody tr.v2-sessions-item-row:hover .v2-sessions-open-chevron,
 .v2-sessions-open:focus-visible .v2-sessions-open-chevron {
   opacity: 1;
   color: var(--gold-tx);
-  transform: translateX(0);
+  transform: translateX(1px);
 }
 
 .v2-sessions-search-content .xm-checkbox {
   flex: none;
 }
 
-:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-sessions-open-chevron {
+/* 舒展会话详情：清晰的「用户 / 助手」角色标签气泡卡片排版 */
+.v2-session-transcript > h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  color: var(--text-2);
+  font-size: var(--font-small);
+  font-weight: 600;
+}
+
+.v2-transcript {
+  gap: 12px;
+  padding: 16px;
+  background: var(--panel);
+  box-shadow: inset 0 0 0 1px var(--surface-hairline);
+}
+
+.v2-transcript .v2-transcript-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 14px;
+  border-radius: 13px;
+  corner-shape: squircle;
+  font-size: var(--font-small);
+}
+
+.v2-transcript .v2-transcript-card.v2-transcript-me {
+  align-self: flex-end;
+  max-width: 86%;
+  border-radius: 13px 13px 4px 13px;
+  background: var(--bubble-user);
+  box-shadow: inset 0 0 0 1px var(--soft-line);
+  color: var(--text);
+}
+
+.v2-transcript .v2-transcript-card.v2-transcript-ai {
+  align-self: flex-start;
+  width: 100%;
+  max-width: 96%;
+  border-radius: 13px 13px 13px 4px;
+  background: var(--panel-solid);
+  box-shadow: inset 0 0 0 1px var(--surface-hairline), var(--surface-card-shadow);
+  color: var(--text);
+}
+
+.v2-transcript-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.v2-transcript-card.v2-transcript-me .v2-transcript-card-head {
+  justify-content: flex-end;
+}
+
+.v2-transcript-avatar {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  corner-shape: squircle;
+  background: var(--soft);
+  box-shadow: inset 0 0 0 1px var(--soft-line);
+}
+
+.v2-transcript-role {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 99px;
+  font-size: var(--font-micro);
+  font-weight: 600;
+  line-height: 1;
+}
+
+.v2-transcript-role.is-user {
+  background: var(--soft);
+  color: var(--soft-tx);
+  box-shadow: inset 0 0 0 1px var(--soft-line);
+}
+
+.v2-transcript-role.is-ai {
+  background: var(--panel-2);
+  color: var(--text-2);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.v2-transcript .v2-transcript-card-body {
+  margin: 0;
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.72;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.v2-transcript .v2-transcript-activity {
+  margin: -4px 0 2px 12px;
+  max-width: calc(96% - 12px);
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(
+  .v2-sessions-table tbody tr.v2-sessions-item-row,
+  .v2-sessions-table tbody tr.v2-sessions-item-row td:first-child::before,
+  .v2-sessions-open,
+  .v2-sessions-open-head > strong,
+  .v2-sessions-open-chevron
+) {
   transition: none;
   transform: none;
+}
+
+:root:is(.hc, [data-contrast='high']) .v2-transcript .v2-transcript-card {
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+
+@media (forced-colors: active) {
+  .v2-sessions-day-dot {
+    background: Highlight;
+    box-shadow: none;
+  }
+  .v2-transcript .v2-transcript-card,
+  .v2-transcript-role {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
 }

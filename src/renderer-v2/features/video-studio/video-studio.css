@@ -24,9 +24,16 @@
 .video-studio-music-name svg { flex: none; color: var(--text-3); }
 .video-studio-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 12px; }
 .video-studio-hint { color: var(--text-3); font-size: 12px; line-height: 1.5; }
+/* 银金扫光文字（ShinyText）：用于「AI 正在编写分镜…」、逐镜生成与本机合成进行中状态。 */
+.video-studio-shiny-text { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; background-image: linear-gradient(110deg, var(--text-2) 0%, var(--text-2) 32%, var(--gold) 46%, var(--text) 52%, var(--gold-tx) 58%, var(--text-2) 72%, var(--text-2) 100%); background-size: 240% 100%; background-position: 100% 0; -webkit-background-clip: text; background-clip: text; color: transparent; animation: video-studio-shiny-sweep 2.4s linear infinite; }
+.video-studio-plan-status { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 99px; background: var(--soft); box-shadow: inset 0 0 0 1px var(--soft-line); font-size: 12.5px; line-height: 1.4; }
+.video-studio-plan-status > svg { flex: none; color: var(--gold); }
+@keyframes video-studio-shiny-sweep { 0% { background-position: 100% 0; } 100% { background-position: -140% 0; } }
 .video-studio-shots { display: grid; gap: 10px; margin: 0 0 12px; padding: 0; list-style: none; container-type: inline-size; }
 /* 右边那一列按最宽的「重新生成」+ 三个小按钮留出宽度，已生成、没生成、用现成片段的几张卡输入框一样宽。 */
-.video-studio-shot { display: grid; grid-template-columns: 128px minmax(0, 1fr) minmax(208px, auto); gap: 14px; padding: 12px; border-radius: 10px; corner-shape: squircle; background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); }
+.video-studio-shot { display: grid; grid-template-columns: 128px minmax(0, 1fr) minmax(208px, auto); gap: 14px; padding: 12px; border-radius: 10px; corner-shape: squircle; background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); transition: box-shadow var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard); }
+.video-studio-shot:hover { box-shadow: inset 0 0 0 1px var(--line-2); }
+.video-studio-shot[data-status='generating'] { box-shadow: inset 0 0 0 1px var(--soft-line); }
 @container (max-width: 640px) {
   .video-studio-shot { grid-template-columns: minmax(0, 1fr); }
   .video-studio-shot-side { flex-direction: row; align-items: center; justify-content: space-between; }
@@ -101,6 +108,13 @@
 @media (max-width: 960px) {
   .video-studio-step-list, .video-studio-sample-grid { grid-template-columns: minmax(0, 1fr); }
 }
-[data-reduce-motion='1'] :is(.video-studio-idea-collapse, .video-studio-sample),
-[data-reduced-motion='true'] :is(.video-studio-idea-collapse, .video-studio-sample),
-[data-system-reduced-motion='true'] :is(.video-studio-idea-collapse, .video-studio-sample) { transition: none; transform: none; }
+[data-window-idle='true'] .video-studio-shiny-text { animation-play-state: paused; }
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(.video-studio-idea-collapse, .video-studio-sample, .video-studio-shot) { transition: none; transform: none; }
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .video-studio-shiny-text { animation: none; background: none; -webkit-background-clip: border-box; background-clip: border-box; color: var(--gold-tx); }
+:root:is(.hc, [data-contrast='high']) .video-studio-shiny-text { animation: none; background: none; -webkit-background-clip: border-box; background-clip: border-box; color: var(--text); }
+@media (prefers-reduced-motion: reduce) {
+  .video-studio-shiny-text { animation: none; background: none; -webkit-background-clip: border-box; background-clip: border-box; color: var(--gold-tx); }
+}
+@media (forced-colors: active) {
+  .video-studio-shiny-text { animation: none; background: none; -webkit-background-clip: border-box; background-clip: border-box; color: CanvasText; }
+}

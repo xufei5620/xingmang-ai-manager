@@ -291,7 +291,7 @@ export function TutorialPage({ navigate, openGuide, openHelp, topic, os, package
     <PageHead title="教程" actions={openGuide && <Button icon={Compass} onClick={openGuide} testId="tutorial-open-guide">打开新手引导</Button>} />
     {current ? <>
       <button type="button" className="v2-tutorial-back" onClick={closeTopic} data-testid="tutorial-back"><ChevronLeft size={14} aria-hidden="true" />全部教程</button>
-      <article ref={article} className="v2-tutorial-article" tabIndex={-1} aria-labelledby="tutorial-article-title" data-testid="tutorial-article">
+      <article key={current.id} ref={article} className="v2-tutorial-article" tabIndex={-1} aria-labelledby="tutorial-article-title" data-testid="tutorial-article">
         <header className="v2-tutorial-article-head" ref={head}>
           <div className="v2-tutorial-meta"><Pill tone="accent">{categoryLabel}</Pill><span><Clock3 size={14} aria-hidden="true" />{current.steps.length} 步，约 {current.minutes} 分钟</span></div>
           <h2 id="tutorial-article-title"><Hits text={current.title} words={words} /></h2>

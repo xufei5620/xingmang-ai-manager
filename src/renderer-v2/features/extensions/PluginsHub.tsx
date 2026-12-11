@@ -3,7 +3,7 @@
 // 分组列出来，点「+」勾几家一次装好。读、装、卸、启停全走原来那几条（listProviderExtensions、submitMcpInstall、
 // mutateProviderExtension、Codex 自己那几个接口）；只有技能「从压缩包导入」多一条选压缩包的通道（chooseSkillArchive，总单 Q4 C4）。
 // 合并、分组、每家什么情况的判断在 plugins-hub-model.ts。
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
 import {
   ChevronDown,
   ChevronLeft,
@@ -80,6 +80,14 @@ import {
   type HubView,
 } from './plugins-hub-model'
 import '../../extensions.css'
+import './extensions-polish.css'
+
+function updateRowSpotlight(event: PointerEvent<HTMLDivElement>) {
+  const rect = event.currentTarget.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
+  event.currentTarget.style.setProperty('--spot-x', `${Math.round(event.clientX - rect.left)}px`)
+  event.currentTarget.style.setProperty('--spot-y', `${Math.round(event.clientY - rect.top)}px`)
+}
 
 type Provider = ActiveProviderId
 type McpHealthReport = Awaited<ReturnType<V2Bridge['checkProviderMcpHealth']>>
@@ -509,7 +517,7 @@ export function PluginsHub({
     // testId 用合并键：外接工具按连接名、插件按「插件名@市场名」、技能按名字（技能名可以是中文，照留）。
     const id = entry.key.replace(/[^\p{L}\p{N}_-]+/gu, '-')
     return (
-      <div key={entry.key} className="v2-hub-row" data-testid={`hub-row-${id}`}>
+      <div key={entry.key} className="v2-hub-row" onPointerMove={updateRowSpotlight} data-testid={`hub-row-${id}`}>
         <button type="button" className="v2-hub-row-open" aria-label={hubRowLabel(entry)} onClick={() => openDetail(entry)} data-testid={`hub-open-${id}`}>
           <PluginIcon source={entryIcon(entry)} fallback={entryFallback(entry)} size={38} />
           <span className="v2-hub-row-main">

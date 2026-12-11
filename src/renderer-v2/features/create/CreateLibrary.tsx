@@ -86,6 +86,7 @@ const LibraryTile = memo(function LibraryTile({ entry, origin, film, order, onSe
       {failed ? (video ? <Clapperboard size={22} aria-hidden="true" /> : <ImageIcon size={22} aria-hidden="true" />)
         : <img src={libraryThumbnailUrl(entry)} alt="" loading="lazy" decoding="async" onError={() => setFailed(true)} />}
       {video && <b><Play size={10} aria-hidden="true" />{badge}</b>}
+      {order === undefined && <span className="create-library-overlay" data-hover-label={video ? '播放' : '查看'} aria-hidden="true" />}
       {order !== undefined && order > 0 && <i aria-hidden="true">{order}</i>}
     </span>
     <small>{libraryCaption(entry, origin)}</small>

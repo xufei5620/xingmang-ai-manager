@@ -4,6 +4,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   BookOpen,
+  Check,
   Compass,
   Download,
   FileText,
@@ -11,6 +12,7 @@ import {
   HeartPulse,
   RefreshCw,
   RotateCcw,
+  Search,
   Zap,
 } from 'lucide-react'
 import {
@@ -81,6 +83,43 @@ import type { PlatformSystemState } from '../../../../electron/platform/contract
 import { accountSiteFor, type PackageSite } from '../../../../electron/package-site'
 import { platformApi } from '../../platform-api'
 import type { BusinessActions } from '../../business-actions'
+import './settings.css'
+
+export type MotionFeelPreset = 'apple' | 'spring' | 'crisp'
+export const motionFeelStorageKey = 'xingmang-ui-v2:motion-feel'
+export const motionFeelChangeEvent = 'xingmang:motion-feel-change'
+export const settingsAutoSavedFlashMs = 1800
+
+export const motionFeelOptions: ReadonlyArray<{ value: MotionFeelPreset; label: string; hint: string }> = [
+  { value: 'apple', label: '苹果克制', hint: '平滑跟手、克制无多余晃动' },
+  { value: 'spring', label: '灵动弹簧', hint: '自然微弹、反馈更有生命力' },
+  { value: 'crisp', label: '干脆利落', hint: '极短时长、零过冲即点即达' },
+]
+
+export function normalizeMotionFeel(value: unknown): MotionFeelPreset {
+  return value === 'spring' || value === 'crisp' ? value : 'apple'
+}
+
+export function readMotionFeel(): MotionFeelPreset {
+  try {
+    const stored = typeof window !== 'undefined' ? window.localStorage.getItem(motionFeelStorageKey) : null
+    if (stored === 'apple' || stored === 'spring' || stored === 'crisp') return stored
+  } catch { /* 无本机存储时退回文档属性或默认值 */ }
+  const fromRoot = typeof document !== 'undefined' ? document.documentElement.dataset.motionFeel : undefined
+  return normalizeMotionFeel(fromRoot)
+}
+
+export function applyMotionFeel(feel: MotionFeelPreset): MotionFeelPreset {
+  const resolved = normalizeMotionFeel(feel)
+  try {
+    if (typeof window !== 'undefined') window.localStorage.setItem(motionFeelStorageKey, resolved)
+  } catch { /* 存储不可用时仍立即生效于当前窗口 */ }
+  if (typeof document !== 'undefined') document.documentElement.dataset.motionFeel = resolved
+  if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(motionFeelChangeEvent, { detail: resolved }))
+  }
+  return resolved
+}
 
 type AppSettings = Awaited<ReturnType<V2Bridge['getSettings']>>
 type SettingsUpdate = Parameters<V2Bridge['saveSettings']>[0]
@@ -362,7 +401,46 @@ export function SettingsPage({
     }
   }, [systemApi, systemAttempt])
   // 做成了的结果改成会自己消失的小提示，页面不再往下跳；没做成的照旧在页顶出红条。
-  const toasted = (text: string) => () => {
+  const [group, setGroup] = useState<SettingsGroupId>('appearance')
+  const [autoSaved, setAutoSaved] = useState<{ group: SettingsGroupId; tick: number } | null>(null)
+  const autoSavedTimer = useRef<number | null>(null)
+  const activeGroupRef = useRef<SettingsGroupId>(group)
+  activeGroupRef.current = group
+  const clearAutoSaved = useCallback(() => {
+    if (autoSavedTimer.current !== null) {
+      window.clearTimeout(autoSavedTimer.current)
+      autoSavedTimer.current = null
+    }
+    setAutoSaved(null)
+  }, [])
+  useEffect(() => () => {
+    if (autoSavedTimer.current !== null) window.clearTimeout(autoSavedTimer.current)
+  }, [])
+  const flashAutoSaved = useCallback(() => {
+    if (autoSavedTimer.current !== null) window.clearTimeout(autoSavedTimer.current)
+    const targetGroup = activeGroupRef.current
+    setAutoSaved((current) => ({ group: targetGroup, tick: (current?.tick ?? 0) + 1 }))
+    autoSavedTimer.current = window.setTimeout(() => {
+      autoSavedTimer.current = null
+      setAutoSaved(null)
+    }, settingsAutoSavedFlashMs)
+  }, [])
+  const [motionFeel, setMotionFeel] = useState<MotionFeelPreset>(() => readMotionFeel())
+  useEffect(() => {
+    function handleMotionFeelChange(event: Event) {
+      const detail = (event as CustomEvent<unknown>).detail
+      setMotionFeel(normalizeMotionFeel(detail ?? readMotionFeel()))
+    }
+    window.addEventListener(motionFeelChangeEvent, handleMotionFeelChange)
+    return () => window.removeEventListener(motionFeelChangeEvent, handleMotionFeelChange)
+  }, [])
+  const changeMotionFeel = (next: string) => {
+    const resolved = applyMotionFeel(normalizeMotionFeel(next))
+    setMotionFeel(resolved)
+    flashAutoSaved()
+  }
+  const toasted = (text: string, autoSavePill = false) => () => {
+    if (autoSavePill) flashAutoSaved()
     showToast(text, 'ok')
     return null
   }
@@ -397,7 +475,6 @@ export function SettingsPage({
         (status) => `当前：${proxySummaryText(status.summary)}`,
       )
   }
-  const [group, setGroup] = useState<SettingsGroupId>('appearance')
   // 左栏「搜索设置」里输的字；有字时右边换成搜到的那几行，可以直接在那儿改。
   const [search, setSearch] = useState('')
   // 从检查页「去处理」跳进来时直接落在要去的那一组。放在副作用里取，严格模式下
@@ -480,7 +557,10 @@ export function SettingsPage({
     setSaveError('')
     try {
       await writer({ version: 2, ...patch })
-      if (!options?.quiet) showToast('已保存', 'ok')
+      if (!options?.quiet) {
+        flashAutoSaved()
+        showToast('已保存', 'ok')
+      }
       return true
     } catch (error) {
       setSaveError(errorMessage(error))
@@ -692,6 +772,7 @@ export function SettingsPage({
       },
       (result) => {
         const shown = notice(result)
+        flashAutoSaved()
         showToast(shown.text, shown.tone)
         return null
       },
@@ -762,6 +843,8 @@ export function SettingsPage({
           setSystemState(await systemApi.setThemePreference('system'))
           setSystemState(await systemApi.setHighContrast(false))
         }
+        setMotionFeel(applyMotionFeel('apple'))
+        if (saved) flashAutoSaved()
         return saved
       },
       (saved) => (saved ? '已恢复默认外观' : null),
@@ -819,7 +902,7 @@ export function SettingsPage({
                 'platform-theme',
                 async () =>
                   setSystemState(await systemApi.setThemePreference(theme)),
-                toasted('主题偏好已保存'),
+                toasted('主题偏好已保存', true),
               )
             else if (theme !== 'system') void update({ theme })
           }}
@@ -873,7 +956,7 @@ export function SettingsPage({
                 'contrast',
                 async () =>
                   setSystemState(await systemApi.setHighContrast(enabled)),
-                toasted('高对比度偏好已保存'),
+                toasted('高对比度偏好已保存', true),
               )
             }
           />
@@ -881,14 +964,43 @@ export function SettingsPage({
           systemPending('高对比度')
         ),
       ),
-      'reduced-motion': row(
-        'reduced-motion',
-        null,
-        <Switch
-          checked={Boolean(settings.reducedMotion)}
-          onChange={(reducedMotion) => void update({ reducedMotion })}
-          aria-label="减少动画"
-        />,
+      'reduced-motion': (
+        <Fragment key="reduced-motion">
+          {row(
+            'reduced-motion',
+            null,
+            <Switch
+              checked={Boolean(settings.reducedMotion)}
+              onChange={(reducedMotion) => void update({ reducedMotion })}
+              aria-label="减少动画"
+            />,
+          )}
+          <SettingRow
+            title="交互动效手感"
+            description={
+              <span className="v2-settings-motion-feel-desc">
+                <span>{motionFeelOptions.find((option) => option.value === motionFeel)?.hint ?? motionFeelOptions[0].hint}，即时作用于滑块、弹窗与面板过渡。</span>
+                {settings.reducedMotion && (
+                  <span className="v2-settings-motion-note" data-testid="settings-motion-feel-reduced-note">
+                    已开启「减少动画」，当前以静帧为主，关闭后即按此手感呈现
+                  </span>
+                )}
+              </span>
+            }
+            control={
+              <div className={settings.reducedMotion ? 'v2-settings-motion-feel-control is-muted' : 'v2-settings-motion-feel-control'}>
+                <Segment
+                  label="交互动效手感"
+                  options={motionFeelOptions.map((option) => ({ value: option.value, label: option.label }))}
+                  value={motionFeel}
+                  onChange={changeMotionFeel}
+                  testId="settings-motion-feel-segment"
+                />
+              </div>
+            }
+            testId="settings-motion-feel"
+          />
+        </Fragment>
       ),
       'hardware-acceleration': (
         <Fragment key="hardware-acceleration">
@@ -967,7 +1079,10 @@ export function SettingsPage({
                 'startup',
                 async () =>
                   setSystemState(await systemApi.setStartup(enabled)),
-                '',
+                () => {
+                  flashAutoSaved()
+                  return ''
+                },
               )
             }
           />
@@ -1261,7 +1376,7 @@ export function SettingsPage({
                             enabled,
                           ),
                         ),
-                      toasted('通知偏好已保存'),
+                      toasted('通知偏好已保存', true),
                     )
                   }
                 />
@@ -1332,7 +1447,7 @@ export function SettingsPage({
                       enabled,
                     ),
                   ),
-                toasted(enabled ? '已打开，每天最多发一次匿名使用情况' : '已关闭，不再发送使用情况'),
+                toasted(enabled ? '已打开，每天最多发一次匿名使用情况' : '已关闭，不再发送使用情况', true),
               )
             }
           />
@@ -1461,6 +1576,7 @@ export function SettingsPage({
   function openGroup(value: SettingsGroupId) {
     setSearch('')
     setGroup(value)
+    clearAutoSaved()
   }
   let content: ReactNode = (
     <Card>
@@ -1554,6 +1670,7 @@ export function SettingsPage({
       setSystemAttempt((value) => value + 1)
     }
   }
+  const ActiveGroupIcon = settingsGroupIcons[group]
   return (
     <section
       ref={pageRef}
@@ -1639,10 +1756,22 @@ export function SettingsPage({
           aria-labelledby={searching ? undefined : `v2-settings-${group}`}
           className="v2-settings-panel"
         >
-          {/* 「正在保存更改…」挂在组名右边，不单独占一行，存的时候页面不往下跳。 */}
+          {/* 「正在保存更改…」与 1.8s「已自动保存 ✓」微胶囊挂在组名右侧，不单独占行，保存时页面零抖动。 */}
           <div className="v2-settings-panel-head">
+            <span className="v2-settings-head-icon" aria-hidden="true">
+              {searching ? <Search size={15} /> : <ActiveGroupIcon size={15} />}
+            </span>
             <h2>{searching ? `搜索「${search.trim()}」` : settingsGroups.find((item) => item.value === group)?.label}</h2>
-            {pending > 0 && <span role="status">正在保存更改…</span>}
+            <span className="v2-settings-head-status">
+              {pending > 0 ? (
+                <span role="status">正在保存更改…</span>
+              ) : !searching && autoSaved?.group === group ? (
+                <span key={autoSaved.tick} className="v2-settings-autosaved" role="status" data-testid="settings-autosaved">
+                  <span>已自动保存</span>
+                  <Check size={12} strokeWidth={2.6} aria-hidden="true" />
+                </span>
+              ) : null}
+            </span>
           </div>
           {settings && searching && <p className="v2-settings-panel-lead">找到 {hits.length} 项，可直接在此修改</p>}
           {content}

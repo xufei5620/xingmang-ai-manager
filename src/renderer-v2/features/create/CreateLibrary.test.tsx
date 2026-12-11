@@ -85,9 +85,13 @@ describe('the library on the create page', () => {
     const html = pane(library({ items: [image('poster', { prompt: '一张主图', canvas: project }), video('shot')], total: 2 }))
     expect(html).toMatch(new RegExp(`aria-label="一张主图"[^>]*data-testid="create-library-item-${id('poster')}"[^]*?<small>画布 · [^<]+</small>`))
     expect(html).toMatch(new RegExp(`data-testid="create-library-item-${id('shot')}"[^]*?<small>视频 · [^<]+</small>`))
-    // 项目的名字和编号不写在格子上。
+    // 项目的名字和编号不写在格子上，且悬浮提示文案不污染卡片的 DOM 文本节点。
     expect(html).not.toContain('双十一')
     expect(html).not.toContain(project.projectId)
+    expect(html).toContain('class="create-library-overlay" data-hover-label="查看" aria-hidden="true"></span>')
+    expect(html).toContain('class="create-library-overlay" data-hover-label="播放" aria-hidden="true"></span>')
+    expect(text(html)).not.toContain('查看画布')
+    expect(text(html)).not.toContain('播放视频')
   })
 
   it('offers more only while the main process says there is more', () => {

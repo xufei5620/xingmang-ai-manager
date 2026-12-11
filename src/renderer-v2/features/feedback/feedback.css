@@ -29,10 +29,19 @@
   gap: 12px;
 }
 
+.v2-fb-step-input {
+  padding: 14px;
+  border: 1px solid var(--surface-hairline);
+  border-radius: 12px;
+  corner-shape: squircle;
+  background: var(--panel);
+}
+
 .v2-fb-step-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
 }
 
 .v2-fb-step-num {
@@ -57,16 +66,20 @@
 }
 
 .v2-fb-step-head span:last-child {
-  color: var(--text-3);
+  color: var(--text-2);
   font-size: var(--font-small-compact);
 }
 
 .v2-fb-step-pack {
   padding: 14px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-2);
   border-radius: 12px;
   corner-shape: squircle;
   background: var(--panel-2);
+}
+
+.v2-fb-submit-hint {
+  color: var(--text-2);
 }
 
 .v2-fb-attach-title {
@@ -115,6 +128,32 @@
   background: var(--ok);
   color: var(--accent-fg);
   box-shadow: none;
+}
+
+[data-theme='light'] .v2-fb-copy-wrap[data-copied='true'] .xm-btn-primary {
+  background: var(--ok-tx);
+  color: var(--accent-fg);
+}
+
+.v2-fb-try-item {
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    transform var(--motion-instant) var(--ease-spring);
+}
+
+.v2-fb-try-item:active {
+  transform: scale(var(--press-scale));
+}
+
+.v2-fb-try-item > svg {
+  transition:
+    color var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-spring);
+}
+
+.v2-fb-try-item:hover > svg {
+  color: var(--gold-tx);
+  transform: translateX(2px);
 }
 
 .v2-fb-id-copy-wrap {
@@ -192,6 +231,7 @@
     padding: 6px 10px;
   }
 
+  .v2-fb-step-input,
   .v2-fb-step-pack {
     padding: 10px 12px;
     gap: 8px;
@@ -215,11 +255,24 @@
   }
 }
 
-:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-fb-copy-label > span,
-:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-fb-support {
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(.v2-fb-copy-label > span, .v2-fb-support, .v2-fb-try-item, .v2-fb-try-item > svg) {
   transition: none;
+  transform: none;
 }
 
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-fb-copy-label > .is-hidden {
   transform: none;
+}
+
+:root:is(.hc, [data-contrast='high']) :is(.v2-fb-step-input, .v2-fb-step-pack) {
+  border-color: var(--line-2);
+}
+
+@media (forced-colors: active) {
+  .v2-fb-step-input,
+  .v2-fb-step-pack,
+  .v2-fb-step-num {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
 }

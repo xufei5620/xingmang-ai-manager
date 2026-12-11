@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import {
+  applyMotionFeel,
   canOpenNotificationSettings,
   closeToTrayLabel,
   closeToTrayNote,
   launchAtLoginFallbackNote,
+  motionFeelChangeEvent,
+  motionFeelOptions,
+  motionFeelStorageKey,
+  normalizeMotionFeel,
   notificationSettingsUnavailableText,
   openNotificationSettingsLabel,
+  readMotionFeel,
+  settingsAutoSavedFlashMs,
   syncSettingsTheme,
   testNotificationHandedOffText,
 } from './SettingsPage'
@@ -54,5 +61,55 @@ describe('syncSettingsTheme', () => {
     expect(updated).not.toBe(initial)
     expect(updated?.settings.theme).toBe('dark')
     expect(updated?.settings.uiScale).toBe('100')
+  })
+})
+
+describe('motion feel presets and auto-saved contract', () => {
+  it('defines the three motion feel presets and storage/event keys cleanly', () => {
+    expect(motionFeelStorageKey).toBe('xingmang-ui-v2:motion-feel')
+    expect(motionFeelChangeEvent).toBe('xingmang:motion-feel-change')
+    expect(settingsAutoSavedFlashMs).toBe(1800)
+    expect(motionFeelOptions.map((option) => [option.value, option.label])).toEqual([
+      ['apple', '苹果克制'],
+      ['spring', '灵动弹簧'],
+      ['crisp', '干脆利落'],
+    ])
+    expect(normalizeMotionFeel('spring')).toBe('spring')
+    expect(normalizeMotionFeel('crisp')).toBe('crisp')
+    expect(normalizeMotionFeel('apple')).toBe('apple')
+    expect(normalizeMotionFeel('unknown')).toBe('apple')
+    expect(normalizeMotionFeel(undefined)).toBe('apple')
+  })
+
+  it('persists motion feel to localStorage, dataset, and dispatches the change event', () => {
+    const store = new Map<string, string>()
+    const dataset: Record<string, string> = {}
+    const dispatched: Array<{ type: string; detail: unknown }> = []
+    const originalWindow = globalThis.window
+    const originalDocument = globalThis.document
+    const mockWindow = {
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => { store.set(key, value) },
+      },
+      dispatchEvent: (event: Event) => {
+        dispatched.push({ type: event.type, detail: (event as CustomEvent<unknown>).detail })
+        return true
+      },
+    }
+    const mockDocument = { documentElement: { dataset } }
+    Object.defineProperty(globalThis, 'window', { value: mockWindow, configurable: true })
+    Object.defineProperty(globalThis, 'document', { value: mockDocument, configurable: true })
+    try {
+      expect(readMotionFeel()).toBe('apple')
+      expect(applyMotionFeel('spring')).toBe('spring')
+      expect(store.get(motionFeelStorageKey)).toBe('spring')
+      expect(dataset.motionFeel).toBe('spring')
+      expect(dispatched).toEqual([{ type: motionFeelChangeEvent, detail: 'spring' }])
+      expect(readMotionFeel()).toBe('spring')
+    } finally {
+      Object.defineProperty(globalThis, 'window', { value: originalWindow, configurable: true })
+      Object.defineProperty(globalThis, 'document', { value: originalDocument, configurable: true })
+    }
   })
 })
