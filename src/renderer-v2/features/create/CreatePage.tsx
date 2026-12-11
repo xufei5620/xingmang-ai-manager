@@ -23,12 +23,59 @@ import { CanvasProjectWorks, CreateLibraryPane, LibraryPicker, measureLibraryVid
 import { libraryClipMade, libraryClipSource, libraryFilmAssetIds, libraryKindCount, type LibraryOrigin } from './library'
 import { createTimeText, type CreateExtraItem, type CreateExtraKind, type CreateSelection } from './list'
 import { useCreateLibrary } from './useCreateLibrary'
-import { canvasIntakeDoneMessage, canvasIntakeErrorMessage, canvasIntakeProjects, canvasIntakeRequest, sameCanvasIntakeProjects, type CanvasIntakeProject } from './canvas-intake'
+import { canvasIntakeDoneMessage, canvasIntakeErrorMessage, canvasIntakeProjects, sameCanvasIntakeProjects, submitCanvasMediaIntake, type CanvasIntakeMediaType, type CanvasIntakeProject } from './canvas-intake'
 import { newCanvasErrorMessage, newCanvasNotOpenedMessage } from './new-canvas'
 import './create.css'
 
 // 视频工作台连着拼片那一套（WebCodecs、后台线程）比较重，打开第一条视频时才读。
 const VideoStudioPage = lazy(() => import('../video-studio/VideoStudioPage').then((module) => ({ default: module.VideoStudioPage })))
+
+export interface OpenVideoProjectInCanvasPayload {
+  projectKey: string
+  name: string
+  project: unknown
+}
+
+export interface OpenVideoProjectInCanvasOutcome {
+  projectId: string
+  projectName: string
+  opened: boolean
+  shotCount: number
+}
+
+export interface OpenVideoProjectBridge {
+  openVideoProjectInCanvas?: (input: OpenVideoProjectInCanvasPayload) => Promise<OpenVideoProjectInCanvasOutcome>
+}
+
+export const openVideoInCanvasFailureMessage = '打开创作工坊失败，请稍后重试。'
+
+export function openVideoInCanvasErrorMessage(reason: unknown): string {
+  return videoStudioErrorMessage(reason, openVideoInCanvasFailureMessage)
+}
+
+export function videoToCanvasNotOpenedMessage(projectName: string): string {
+  return `已将「${projectName}」转入创作工坊并保留在左侧列表，可随时点击打开。`
+}
+
+export interface VideoPaneHeaderProps {
+  name: string
+  headerLeading?: ReactNode
+  canOpenInCanvas: boolean
+  openingInCanvas: boolean
+  removeDisabled: boolean
+  onOpenInCanvas: () => void
+  onRename: () => void
+  onRemove: () => void
+}
+
+/** 视频项目顶栏：提供无损转入统一创作工坊的轻量入口，同时保留原视频工作台重命名与删除控制（5A 兜底）。 */
+export function VideoPaneHeader({ name, headerLeading, canOpenInCanvas, openingInCanvas, removeDisabled, onOpenInCanvas, onRename, onRemove }: VideoPaneHeaderProps) {
+  return <header className="chat-bar">{headerLeading}<strong title={name} data-testid="create-video-name">{name}</strong><div className="chat-bar-actions">
+    {canOpenInCanvas && <Button icon={InfinityIcon} variant="ghost" size="sm" loading={openingInCanvas} title="无损转入创作工坊继续剪辑与创作，原视频工程保持不变" onClick={onOpenInCanvas} testId="create-video-open-canvas">在创作工坊中打开</Button>}
+    <Button icon={Pencil} variant="ghost" size="sm" aria-label="重命名" title="重命名" onClick={onRename} testId="create-video-rename" />
+    <Button icon={Trash2} variant="ghost" size="sm" aria-label="删除此视频" title="删除此视频" disabled={removeDisabled} onClick={onRemove} testId="create-video-remove" />
+  </div></header>
+}
 
 export interface CreatePageProps extends Omit<ChatPageProps, 'create'> {
   site: ChatSite
@@ -133,8 +180,12 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   const canvasProjectsRef = useRef(canvas.projects)
   canvasProjectsRef.current = canvas.projects
   const addingToCanvas = useRef(false)
+  const openingVideoInCanvasRef = useRef(false)
+  const [openingVideoInCanvas, setOpeningVideoInCanvas] = useState<string | null>(null)
   const creatingCanvasRef = useRef(false)
   const [creatingCanvas, setCreatingCanvas] = useState(false)
+  const videoToCanvasBridge: OpenVideoProjectBridge = bridge
+  const canOpenVideoInCanvas = typeof videoToCanvasBridge.openVideoProjectInCanvas === 'function'
   // 提示上的「打开画布」可能过一会儿才点：点的时候用当时最新的那个 openCanvasProject。
   const openCanvasProjectRef = useRef<(projectId: string) => void>(() => undefined)
   const owner = useLatestRequest()
@@ -280,19 +331,45 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     setOpening(projectId)
     void onOpenCanvasProject(projectId).finally(() => { if (ticket()) { setOpening(null); canvas.refresh() } })
   }
-  // 「添加到画布」（融合第 5 步）：把这一张图抄一份进选的画布项目的素材库，null 是先新建一个项目。抄在主进程，
-  // 这里只交图片编号和选的项目。前一次还没回来就不接第二次：连点两下「新建画布项目」不该建出两个。
-  // 成了、没成都重读一遍项目清单：新建的要出现在左边，刚被归档、删掉的要从菜单里拿掉。
-  const addImageToCanvas = (projectId: string | null, assetId: string, description: string) => {
+  // 「添加到画布」（融合第 5 步 + Phase 4 多媒体统一入口）：把图片、视频或音频抄一份进选的画布项目的素材库，
+  // null 是先新建一个项目。抄在主进程，这里只交媒体类型、素材编号和选的项目。前一次还没回来就不接第二次：
+  // 连点两下「新建画布项目」不该建出两个。成了、没成都重读一遍项目清单：新建的要出现在左边，刚被归档、删掉的要从菜单里拿掉。
+  const addMediaToCanvas = (projectId: string | null, assetId: string, mediaType: CanvasIntakeMediaType, description: string) => {
     if (addingToCanvas.current) return
     addingToCanvas.current = true
     const ticket = owner.capture()
-    bridge.addImageToCanvasProject(canvasIntakeRequest(projectId, assetId, description)).then((result) => {
+    submitCanvasMediaIntake(bridge, projectId, assetId, mediaType, description).then((result) => {
       if (!ticket()) return
-      toast.show(canvasIntakeDoneMessage(result), 'ok', { label: '打开画布', onSelect: (dismiss) => { dismiss(); openCanvasProjectRef.current(result.projectId) } })
+      toast.show(canvasIntakeDoneMessage(result, mediaType), 'ok', { label: '打开画布', onSelect: (dismiss) => { dismiss(); openCanvasProjectRef.current(result.projectId) } })
     }, (reason) => { if (ticket()) toast.show(canvasIntakeErrorMessage(reason), 'bad') }).finally(() => {
       addingToCanvas.current = false
       if (ticket()) void canvas.refresh()
+    })
+  }
+  const addImageToCanvas = (projectId: string | null, assetId: string, description: string) => addMediaToCanvas(projectId, assetId, 'image', description)
+  // 「在创作工坊中打开」（Phase 4 决策 5A）：先将当前视频改动落盘，再交主进程无损转存并在独立创作工坊窗口打开；
+  // 原视频工作台工程与本地存储保持原样，不删不改，确保随时可回原表单页继续操作。
+  const openVideoInCanvas = (id: string) => {
+    const opener = videoToCanvasBridge.openVideoProjectInCanvas
+    if (!opener || openingVideoInCanvasRef.current) return
+    const initial = library.get(id)
+    if (!initial) return
+    openingVideoInCanvasRef.current = true
+    setOpeningVideoInCanvas(id)
+    const ticket = owner.capture()
+    void library.flush().then(() => {
+      if (!ticket()) return null
+      const latest = library.get(id) ?? initial
+      return opener({ projectKey: latest.id, name: videoStudioItemName(latest), project: latest.project })
+    }).then((result) => {
+      if (!ticket() || !result) return
+      void canvas.refresh()
+      if (!result.opened) toast.show(videoToCanvasNotOpenedMessage(result.projectName), 'ok')
+    }, (reason) => {
+      if (ticket()) toast.show(openVideoInCanvasErrorMessage(reason), 'bad')
+    }).finally(() => {
+      openingVideoInCanvasRef.current = false
+      if (ticket()) setOpeningVideoInCanvas(null)
     })
   }
   openCanvasProjectRef.current = openCanvasProject
@@ -380,10 +457,16 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   function renderVideoPane(headerLeading?: ReactNode) {
     if (!mountedVideos.length) return null
     return <div className="chat-conversation create-pane" hidden={!videoShown} data-testid={openItem ? 'create-video-pane' : undefined}>
-      {openItem && <header className="chat-bar">{headerLeading}<strong title={openName} data-testid="create-video-name">{openName}</strong><div className="chat-bar-actions">
-        <Button icon={Pencil} variant="ghost" size="sm" aria-label="重命名" title="重命名" onClick={() => startRename(openItem.id)} testId="create-video-rename" />
-        <Button icon={Trash2} variant="ghost" size="sm" aria-label="删除此视频" title="删除此视频" disabled={session.busyIds.has(openItem.id)} onClick={() => requestRemoveVideo(openItem.id)} testId="create-video-remove" />
-      </div></header>}
+      {openItem && <VideoPaneHeader
+        name={openName}
+        headerLeading={headerLeading}
+        canOpenInCanvas={canOpenVideoInCanvas}
+        openingInCanvas={openingVideoInCanvas === openItem.id}
+        removeDisabled={session.busyIds.has(openItem.id)}
+        onOpenInCanvas={() => openVideoInCanvas(openItem.id)}
+        onRename={() => startRename(openItem.id)}
+        onRemove={() => requestRemoveVideo(openItem.id)}
+      />}
       <div className="create-studio"><Suspense fallback={videoShown ? <PageLoading /> : null}>
         {mountedVideos.map((item) => (
           <VideoStudioPage
@@ -437,7 +520,7 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
       addClip,
       openFilm: showVideo,
     },
-    canvas: { projects: canvasTargets, addImage: addImageToCanvas },
+    canvas: { projects: canvasTargets, addImage: addImageToCanvas, addMedia: addMediaToCanvas },
     newCanvas: { creating: creatingCanvas, listed: canvas.status === 'ready', onCreate: createCanvas },
     library: {
       open: libraryOpen,
@@ -445,7 +528,7 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
       onOpen: showLibrary,
       refresh: assets.refresh,
       render: (context) => {
-        const actions: CreateLibraryActions = { openFolder, openConversation: context.openConversation, openFilm: showVideo, openCanvasProject: showCanvasProject, reuseImage: context.reuseImage, animateImage: context.animateImage, copyImage, saveImage, saveVideo, openVideo: openVideoFile, addClip: addLibraryClip, addToCanvas: addImageToCanvas, upscale: context.upscale }
+        const actions: CreateLibraryActions = { openFolder, openConversation: context.openConversation, openFilm: showVideo, openCanvasProject: showCanvasProject, reuseImage: context.reuseImage, animateImage: context.animateImage, copyImage, saveImage, saveVideo, openVideo: openVideoFile, addClip: addLibraryClip, addToCanvas: (projectId, assetId, description, mediaType = 'image') => addMediaToCanvas(projectId, assetId, mediaType, description), upscale: context.upscale }
         return <>
         {/* 画布项目那一块也由这里摆：它下面「此项目中的作品」点开以后要用对话这边的东西（把图放进输入框）。 */}
         {project && <CanvasProjectPane project={project} opening={opening === project.id} onOpen={() => openCanvasProject(project.id)} headerLeading={context.headerLeading}>

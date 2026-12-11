@@ -3,10 +3,11 @@ import { ArrowUpRight, Clapperboard, Download, Film, MoreHorizontal, Play, Plus,
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
 import type { AiVideoClip } from '../../../../electron/ipc-contract'
 import { Button, Menu, Progress } from '../../ui'
+import { AddToCanvasMenu, type CanvasIntakeProject } from '../create/canvas-intake'
 import { videoClipPlayUrl } from '../video-studio/clip'
 import { chatVideoDetail, chatVideoDuration, chatVideoProgressText, type ChatVideoProgress } from './video'
 
-// 对话里的一段视频（融合第 2 步）：等着的那一块，和出好以后的那一段。字是方案第 2.6 节那几句，按 2026-11-21 定的正式口吻重写过。
+// 对话里的一段视频（融合第 2 步 + Phase 4 入画布）：等着的那一块，和出好以后的那一段。字是方案第 2.6 节那几句，按 2026-11-21 定的正式口吻重写过。
 
 /** 「添加到视频」菜单里的一条视频。full：镜头已经满了，放不进去。 */
 export interface ChatVideoFilm { id: string; title: string; detail: string; full?: boolean }
@@ -25,12 +26,15 @@ interface ChatVideoClipProps {
   clip: AiVideoClip
   /** 给了才有「添加到视频」（这个账号用得了出视频时）。 */
   films?: readonly ChatVideoFilm[]
+  /** 给了才有「添加到画布」（主窗口创作页提供画布项目清单时）。 */
+  canvasProjects?: readonly CanvasIntakeProject[]
   onCompose: (filmId: string | null) => void
+  onAddToCanvas?: (projectId: string | null) => void
   onSave: () => void
   onOpen: () => void
 }
 
-export function ChatVideoClip({ clip, films, onCompose, onSave, onOpen }: ChatVideoClipProps) {
+export function ChatVideoClip({ clip, films, canvasProjects, onCompose, onAddToCanvas, onSave, onOpen }: ChatVideoClipProps) {
   // 点了才放：先只摆第一帧的图，一屏十几段视频不会一起去读文件。
   const [playing, setPlaying] = useState(false)
   const [missing, setMissing] = useState(false)
@@ -52,6 +56,7 @@ export function ChatVideoClip({ clip, films, onCompose, onSave, onOpen }: ChatVi
         ...(films.length ? ['divider' as const] : []),
         ...films.map((film) => ({ label: film.title, hint: film.detail, icon: Clapperboard, disabled: film.full, testId: `chat-video-compose-${film.id}`, onSelect: () => onCompose(film.id) })),
       ]} />}
+      {canvasProjects && onAddToCanvas && <AddToCanvasMenu compact mediaType="video" projects={canvasProjects} onPick={onAddToCanvas} testId="chat-video-canvas" />}
       <Button size="xs" icon={Download} variant="ghost" aria-label="另存视频" title="另存视频" onClick={onSave} testId="chat-video-save" />
       <Menu label="更多操作" align="start" anchor={<Button size="xs" icon={MoreHorizontal} variant="ghost" aria-label="更多操作" title="更多操作" testId="chat-video-menu" />} items={[{ label: '用播放器打开', icon: ArrowUpRight, testId: 'chat-video-open', onSelect: onOpen }]} />
       {detail && <small>{detail}</small>}
