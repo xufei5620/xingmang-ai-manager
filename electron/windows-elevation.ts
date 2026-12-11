@@ -13,6 +13,7 @@ import {
 import { raceAbort } from './bounded-response'
 import { isChineseSentence } from './chinese-sentence'
 import { cliExitHintLines } from './cli-exit-hint'
+import { assertNoReparseComponents, findReparseComponent } from './safe-local-data'
 import { resolveWindowsMachinePaths, type WindowsMachinePaths } from './windows-machine-paths'
 import { buildPowerShellModuleImportStatement } from './powershell-module-imports'
 
@@ -899,6 +900,15 @@ export interface UnelevatedCommandWindowRequest {
   machinePaths?: WindowsMachinePaths
 }
 
+export interface UnelevatedCommandWindowDependencies {
+  platform?: NodeJS.Platform
+  baseEnv?: NodeJS.ProcessEnv
+  tempDirectory?: () => string
+  isExplorerFile?: (candidate: string) => boolean
+  realPath?: (candidate: string) => string
+  spawnProcess?: typeof spawn
+}
+
 /**
  * 拼出那个 .cmd。命令行只许 ASCII；说明文字可以是中文（已知33），但不许带 cmd 会当成
  * 命令符号的字（引号、百分号、&|<>^、半角括号、换行）：它们原样写进批处理，带上就成了
@@ -938,30 +948,83 @@ export function buildUnelevatedCommandScript(commandLine: string, text: Unelevat
   ].join('\r\n')
 }
 
+const unelevatedScriptLabel = '降权卸载脚本'
+
+function normalizedWindowsComparisonPath(candidate: string): string {
+  return path.win32.normalize(candidate).replace(/[\\/]+$/, '').toLowerCase()
+}
+
+function assertSafeUnelevatedScriptPath(scriptPath: string): void {
+  assertNoReparseComponents(scriptPath, unelevatedScriptLabel)
+  if (findReparseComponent(scriptPath)) {
+    throw new Error(`${unelevatedScriptLabel}不能经过符号链接或目录联接`)
+  }
+}
+
 /** 从提权进程以登录用户身份打开一个命令窗口。explorer.exe 始终以 shell 用户的
  * 令牌运行，它拉起的进程因此不会继承管理员令牌——这是不引入原生模块就能降权的
  * 常规做法。用于执行位于用户可写目录、不应以管理员身份运行的卸载脚本。 */
 export async function launchUnelevatedCommandWindow(
   request: UnelevatedCommandWindowRequest,
+  dependencies: UnelevatedCommandWindowDependencies = {},
 ): Promise<void> {
-  if (process.platform !== 'win32') {
+  const platform = dependencies.platform ?? process.platform
+  if (platform !== 'win32') {
     throw new Error('降权命令窗口仅支持 Windows')
   }
   const machinePaths = request.machinePaths ?? resolveWindowsMachinePaths()
   const script = buildUnelevatedCommandScript(request.commandLine, request.text, path.win32.join(machinePaths.system32, 'chcp.com'))
   const explorer = path.win32.join(machinePaths.systemRoot, 'explorer.exe')
-  if (!fs.existsSync(explorer)) throw new Error('未找到 Windows 资源管理器，无法降权执行')
+  const isExplorerFile = dependencies.isExplorerFile ?? regularFile
+  if (!isExplorerFile(explorer)) throw new Error('未找到 Windows 资源管理器，无法降权执行')
+  const realPath = dependencies.realPath ?? (dependencies.isExplorerFile ? (candidate: string) => candidate : fs.realpathSync.native)
+  let canonicalExplorer: string
+  try {
+    canonicalExplorer = realPath(explorer)
+  } catch {
+    throw new Error('无法解析受信任的 Windows 资源管理器')
+  }
+  if (normalizedWindowsComparisonPath(canonicalExplorer) !== normalizedWindowsComparisonPath(explorer)) {
+    throw new Error('Windows 资源管理器路径经过了符号链接或目录联接，已拒绝执行')
+  }
 
-  const scriptPath = path.join(os.tmpdir(), `xingmang-uninstall-${randomUUID()}.cmd`)
+  const tempDirectory = (dependencies.tempDirectory ?? os.tmpdir)()
+  if (!tempDirectory || !path.isAbsolute(tempDirectory)) {
+    throw new Error('降权卸载脚本临时目录无效，已拒绝执行')
+  }
+  const scriptPath = path.join(tempDirectory, `xingmang-uninstall-${randomUUID()}.cmd`)
+  assertSafeUnelevatedScriptPath(scriptPath)
+  let directoryStats: fs.Stats
+  try {
+    directoryStats = fs.lstatSync(tempDirectory)
+  } catch {
+    throw new Error('降权卸载脚本临时目录不存在或无法访问')
+  }
+  if (!directoryStats.isDirectory() || directoryStats.isSymbolicLink()) {
+    throw new Error('降权卸载脚本临时目录必须是普通目录')
+  }
   await fs.promises.writeFile(scriptPath, script, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
-  const child = spawn(explorer, [scriptPath], {
+  assertSafeUnelevatedScriptPath(scriptPath)
+
+  const sanitizedEnv = trustedCommandEnvironment(request.env ?? dependencies.baseEnv ?? process.env, machinePaths, 'win32')
+  const spawnProcess = dependencies.spawnProcess ?? spawn
+  const child = spawnProcess(canonicalExplorer, [scriptPath], {
+    cwd: machinePaths.systemRoot,
     detached: true,
+    shell: false,
     stdio: 'ignore',
-    env: request.env ?? process.env,
+    env: sanitizedEnv,
     windowsHide: false,
   })
   child.once('error', () => {
-    fs.promises.rm(scriptPath, { force: true }).catch(() => undefined)
+    try {
+      assertSafeUnelevatedScriptPath(scriptPath)
+      if (!fs.lstatSync(scriptPath).isSymbolicLink()) {
+        void fs.promises.unlink(scriptPath).catch(() => undefined)
+      }
+    } catch {
+      // Refuse to delete through a path that became unreadable or redirected after spawn failed.
+    }
   })
   child.unref()
 }

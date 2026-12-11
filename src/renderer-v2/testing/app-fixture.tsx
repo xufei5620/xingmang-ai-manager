@@ -1083,8 +1083,10 @@ const methods = {
   ],
   createAccountKey: async () => undefined,
   changeAccountPassword: async () => {
-    session = { ...session, authenticated: false, account: null }
-    window.v2Test.emit('onAccountSessionChanged', session)
+    if (session.siteId === 'solov-api') {
+      session = { ...session, authenticated: false, account: null }
+      window.v2Test.emit('onAccountSessionChanged', session)
+    }
     return { changed: true as const }
   },
   listConfiguredModels: async (provider: ProviderId) => {
