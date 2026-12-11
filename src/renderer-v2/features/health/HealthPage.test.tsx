@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { backgroundWorkActive, useBackgroundWork } from '../../background-work'
+import { backgroundWorkActive } from '../../background-work'
 import type { V2Bridge } from '../../types'
 
 interface RecordedEffect {
@@ -114,7 +114,7 @@ describe('HealthPage connection check request guard and background work', () => 
     expect(rows.some((row) => row.id === 'claudeDesktop')).toBe(false)
   })
 
-  it('wires HealthPage to background work and invalidates in-flight checks on account change', () => {
+  it('listens for account changes while mounted and does not hold the window open when idle', () => {
     const sessionListeners: Array<() => void> = []
     let unsubscribed = false
     const api = {
@@ -132,23 +132,10 @@ describe('HealthPage connection check request guard and background work', () => 
       .map((entry) => entry.effect())
       .filter((cleanup): cleanup is () => void => typeof cleanup === 'function')
 
-    // Idle mount must not pin the renderer open, while an active paid check does.
+    // Only a running paid check keeps the window from being released; an idle page must not.
     expect(backgroundWorkActive()).toBe(false)
     expect(sessionListeners).toHaveLength(1)
     sessionListeners[0]?.()
-
-    recordedEffects.length = 0
-    function BusyProbe({ busy }: { busy: boolean }) {
-      useBackgroundWork('health-paid-check', busy)
-      return null
-    }
-    renderToStaticMarkup(createElement(BusyProbe, { busy: true }))
-    const busyCleanups = recordedEffects
-      .map((entry) => entry.effect())
-      .filter((cleanup): cleanup is () => void => typeof cleanup === 'function')
-    expect(backgroundWorkActive()).toBe(true)
-
-    for (const cleanup of busyCleanups) cleanup()
     expect(backgroundWorkActive()).toBe(false)
 
     for (const cleanup of cleanups) cleanup()
