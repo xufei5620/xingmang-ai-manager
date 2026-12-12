@@ -379,7 +379,7 @@ Key 走的型号菜单）不用抬。
 | 工具 | `recommended` | `blocked` | 依据 |
 |---|---|---|---|
 | Claude Code | `2.1.330`（2026-11-23） | `[2.1.265, 2.1.268)`、`[2.1.275, 2.1.277)`、`[2.1.304, 2.1.305)` | 上游 changelog 三条网关回归；抬到 2.1.281、2.1.289、2.1.291、2.1.296、2.1.302、2.1.310、2.1.319、2.1.326、2.1.330 的依据见下文（2.1.303、2.1.316 那两次核过、没合，分别并进 2.1.310、2.1.319） |
-| Codex CLI | `0.171.0`（2026-11-23） | `[0.155.0, 0.155.1)` | 上游 release note 与 PR #46467（见上一节）；抬到 0.156.1、0.160.0、0.160.1、0.162.1、0.164.0、0.167.0、0.169.0、0.171.0 的依据见下文（0.163.0、0.166.0 核过、没合） |
+| Codex CLI | `0.177.3`（2026-12-12） | `[0.155.0, 0.155.1)` | 上游 release note 与 PR #46467（见上一节）；抬到 0.156.1、0.160.0、0.160.1、0.162.1、0.164.0、0.167.0、0.169.0、0.171.0、0.177.3 的依据见下文（0.163.0、0.166.0 核过、没合；0.172.0、0.174.0 在 #2237 里核过、没合） |
 | Gemini CLI | `0.62.0`（2026-10-05） | 无 | 当前 npm `latest`；抬到 0.61.0、0.62.0 的依据见下文。**2026-10-14 下线**：星芒不再装、不再显示它，这一条留着只因为名单要覆盖全部 `ProviderId`（`catalog.ts` 的退役名单），不再抬 |
 | Grok CLI | `1.0.92`（2026-11-23） | 无 | 当前 npm `latest` 且是 xAI stable；本地假接口核过接当前账号的四项配置（1.0.44、1.0.46、1.0.52、1.0.62、1.0.70、1.0.77、1.0.92 各一遍，见下文；1.0.62 核过、没合） |
 
@@ -973,6 +973,48 @@ Grok：没有可读的变更记录。npm 上 1.0.78～1.0.93 都发了（1.0.93 
 中转实测：Codex 0.171.0 2026-11-23 `cli-relay-probe` 在 `solov` 上用默认型号真跑通过，`solov-api` 照 11-09 的决定不测。没做的：Grok 没有中转上的真实请求；Grok 1.0.92 的 Windows 包在沙箱里
 核不了（`x.ai` 被代理拦），Windows 版挑哪个 shell 也没重读二进制字符串。
 
+**Codex 0.171.0 → 0.177.3（2026-12-12）：放开 GPT-6.3 Astra 的「持续」档。**
+
+GPT-6.3 Astra 12-11 发布，中转的 GPT 分组当天就上了（公开价目表 `/api/pricing`，倍率同 6.2 Astra）。名单停在 `rust-v0.171.0`
+时，星芒按「资料里还没有的新 GPT 型号借同系列旧一档」把它写进菜单（借 `gpt-6.2-astra`，推理档到 Ultra 为止），所以客户选得到
+它，但选不到它独有的第七档「持续」（`persistent`，官方描述 Keep working on long-running tasks）。yoyo 12-12 回「持续放开」。
+
+「持续」在请求里写成 `reasoning.effort = "disabled"`（`codex-rs/protocol/src/openai_models/reasoning_effort.rs`），另加一段
+`<persistent_mode>` 开发者消息；0.177.0 起再加每轮 24 小时预算（每 12 小时续一次）和一段截止时间的开发者消息，并自动打开当前时间提醒
+和 sleep 工具。`persistent` 这个取值 0.155 起就有，所以旧版命令行读到它不会报错，只是没有 24 小时预算那一段。
+
+随包型号名单换成同一 tag `rust-v0.177.3`（提交 `58a34cdec07973026e933ce8ee6d436df11d22b9`，sha256 `46a084eb…d64d8cb`）：比 `rust-v0.171.0`
+只多 `gpt-6.3-astra`（七档 low…ultra 加 persistent，官方标 `minimal_client_version` 0.177.0，输入可带 audio），其余型号只改了 `priority`，
+`gpt-6.2-astra` 的描述改成「Previous generation…」；`LICENSE`、`NOTICE` 不变；`openai_models.rs` 的必填字段与固定取值不变。
+
+**没升级命令行的客户**：以前 `fitCodexModelCatalogToCli` 把官方标的最低版本比命令行新的型号整项去掉，换了这份名单，命令行停在 0.177.0
+以前的客户就会从菜单里丢掉 GPT-6.3 Astra（换之前借 6.2 Astra 资料时他们是看得到的），默认型号选它的连整份名单都写不成。现在改成借：
+从官方名单里这一版命令行读得懂的同系列型号挑最新的那一项借资料（跟账号上了资料里还没有的新型号时同一套 `borrowCodexModelEntry`），
+菜单里照样有它，只是没有「持续」。同一条规则也让命令行停在 0.166.0 以前的客户重新看得到 GPT-6.2 Sol / Astra（借 6.1 Sol、6 Astra
+的资料；以前是直接去掉）。不是 GPT 对话型号（DeepSeek、出图型号）照旧不借；比 0.147.0 还旧、整份读不了的照旧整份撤掉。
+
+0.172.0～0.177.3 的 release note 读过（从 tag 指向的发布提交里读，补丁版 0.177.1～0.177.3 一起看），没有一条改自定义 `model_providers`
+的 `base_url` / `wire_api` / `requires_openai_auth` / `auth.json` 的读法。跟星芒写的配置沾边的几条：已登录请求带 installation ID 头
+（#65183）；服务商可选 `usage_url`，能显示本月花费（#65168，要服务端出接口，记着）；托管的推理服务商白名单（#65776，只管企业托管配置）；
+网关地址允许本机 HTTP（#66319）；0.174 起 HTTPS 自定义服务商启动时探 `{base_url}/models`，格式不认就退回随包名单（#63807，星芒写的
+`model_catalog_json` 照样生效）；0.177.2、0.177.3 把 GPT-6.3 Astra 设成默认、在 Bedrock / Vertex 上藏起「持续」（#67276）。
+
+沙箱（本机假接口，0.171.0 一起重跑当对照，只测 HTTP 一路）：
+
+- `npm run smoke:cli-config -- --compare-with origin/main`：三家双站都过，Codex 两版只差两个新请求头 `x-codex-exclude`、`x-codex-exclude-stream-fields`。
+- 0.177.3 选「持续」跑 `codex exec`：请求里 `reasoning` 是 `{ effort: "disabled", context: "all_turns" }`，带 `<persistent_mode>` 和 24 小时预算两段开发者消息，拿到回复。
+- 新名单交给八个版本读（0.155.0-alpha.16.3、0.159.0-alpha.12.1、0.167.0-alpha.3.2、0.169.0-alpha.11.1、0.171.0、0.174.0-alpha.17、
+  0.176.0-alpha.10.1、0.177.3，前几个是各批桌面端自带的那版）：按各自版本筛过的那份和不筛的整份，`codex debug models` 都列出 GPT-6.3 Astra，
+  `codex exec` 用它都拿到回复；整份名单下 0.159～0.176 选「持续」也都发出 `"disabled"`、拿到回复（没有 24 小时预算那一段）。
+- 桌面端读的 `app-server` 的 `model/list`：0.177.3 和 0.176.0-alpha.10.1 上 GPT-6.3 Astra 的档位都带 `persistent`，且是默认型号。
+- 手机遥控「接对话」（见「谁来跑：每周巡检」）：0.171.0、0.177.3 上用 `gpt-6.2-sol`、`gpt-5.5`、`gpt-6.3-astra` 各跑一遍，`collaborationMode`
+  答回来一字不差，`additionalContext` 都送到、同一段只出现一次、换进程后还在记录里。`codex resume <UUID>`、`--no-daemon` 都还在。
+- tmux 里开交互模式看第一屏：两版一样（0.177.3 只是输入框上下多了分隔线），右下角照旧是容器没装 bubblewrap 的「⚠ 1 warning」；`/model` 里
+  「OpenAI base URL is overridden」那行提醒两版都有。0.177.3 选 GPT-6.3-Astra 后档位列出「Persistent — Keep working on long-running tasks」，
+  Max、Ultra 照旧收在「More reasoning…」里。
+
+中转实测这次另跑一轮「持续」（见「谁来验」），结果写在 PR 上。
+
 **Gemini CLI 0.60.0 → 0.61.0（2026-09-24）：型号不再被偷换，但换了一种偷换。** 0.60.0 → 0.61.0
 上游只有 8 个提交，和中转有关的是两条：
 
@@ -1033,7 +1075,7 @@ bundle：`DEFAULT_MODEL_CONFIGS` 整个对象逐字相同，出网前改名的 `
 - **频率**：每周一 01:00 UTC（北京时间周一 09:00）
 - **它做什么**：三家各取 npm `latest`（Grok 再和 xAI stable 取小），和名单比。都一样就只回一句「本周三家无新版」；有新版的逐个读上游变更记录——Claude Code 读仓库的 `CHANGELOG.md`，Codex 读 GitHub Releases 的 `rust-v*`（仓库里的 CHANGELOG 只是占位），Grok 没有可读的变更记录、只能装上新版在本地假接口重核配置。没有回归就抬推荐版本，有回归就加 `blocked`；一次巡检只开**一个草稿 PR**，含文档与 `changes/unreleased/` 分片。某个工具已经有别的 PR 在抬，就不再为它开，改为把评估结论交给那条线程。
 - **它不做什么**：不自己合并。抬版本的 PR 一律留给人复核——中转实测没跑过、或者跑红了，都不许合。
-- **抬 Codex 推荐版本时顺手换随包型号名单**（`bundled-catalog/codex-models/models.json`，步骤见同目录 README）：桌面端菜单靠它列出中转开着的新 GPT 型号，名单停在旧 tag 上，新型号就进不了菜单。
+- **抬 Codex 推荐版本时顺手换随包型号名单**（`bundled-catalog/codex-models/models.json`，步骤见同目录 README）：桌面端菜单靠它列出中转开着的新 GPT 型号，名单停在旧 tag 上，新型号就进不了菜单。新名单里型号标的最低版本比客户的命令行新时，那个型号借同系列旧一档的资料照样列出（`fitCodexModelCatalogToCli`，2026-12-12 起），不用为了没升级的客户压着名单不换。
 - **抬任一家推荐版本前看一眼按编号续接的参数还在**（0.2.25 起记录页每条都能「继续对话」）：`codex resume <UUID>`、`claude --resume <UUID>`、`grok --resume <UUID>`，`--help` 里各有一行（2026-11-25 在 Codex 0.171.0、Claude Code 2.1.330、Grok CLI 1.0.92 上核过）。参数由 `tool-installation.ts` 的 `cliResumeArgv` 写死，编号只放 UUID；哪家改了名字，记录页的「继续对话」就打不开那一家，先改这里再抬。
 - **抬 Codex 推荐版本前在沙箱里重核手机遥控的「接对话」**：接着电脑上已有的对话时，遥控的规矩（不发密钥和密码、回复简洁、别出这个文件夹）走 Codex 的两个试验字段（`initialize` 要带 `experimentalApi: true`）。一是 `collaborationMode`：接上时用 `thread/settings/update` 写一次，再 `thread/resume` 一次核答回来的一字不差（`codex-remote-service.ts` 的 `applyRemoteRules`），核不上就对手机和电脑页说「当前 Codex 版本暂不支持继续已有对话」，客户也就用不上这个功能了。二是 `additionalContext`：之后手机上每一句的 `turn/start` 都带 `{ xingmang_remote_rules: { value: 规矩, kind: "application" } }`（`buildRemoteRulesContext`），Codex 把它包成 `<xingmang_remote_rules>…</xingmang_remote_rules>` 作为 developer 消息发给模型，同一段只发一次。真正把规矩送到模型的是第二个：Codex 先用型号名单里的 `model_messages.collaboration_modes`，没有才用 `collaborationMode` 里写的，随包名单里 GPT-6 系列都带着，所以第一个在 GPT-6 上只起「核这一版认不认试验字段」的作用（2026-11-30 巡检查出，源码在 `codex-rs/core/src/context/world_state/collaboration_mode.rs`）。抬之前照这个跑一遍：起新版的 `codex app-server --listen stdio://`（模型指本机假接口），开一段对话聊一句；换一个进程 `thread/resume` 它，发 `thread/settings/update`，再 `thread/resume` 一次看答回来的 `collaborationMode.settings.developer_instructions` 一字不差；再用带 `additionalContext` 的 `turn/start` 发一句，假接口收到的请求里应当有 `<xingmang_remote_rules>` 那段 developer 消息，**`gpt-6.2-sol` 和 `gpt-5.5` 各跑一次**；同一进程再带一次发下一句，那段只出现一次；换一个进程不带它接着发，那段还在记录里。哪一步对不上就先别抬，在 PR 里写清楚变了什么。2026-11-23 在 0.169.0 和 0.171.0 上跑过前半（当时只看了 `gpt-5.5`）；2026-11-30 在 0.169.0、0.171.0、0.172.0 上用 `gpt-6.2-sol` 和 `gpt-5.5` 跑全了，`additionalContext` 三版都送到；把 `collaborationMode` 写错名字时 Codex 照样回成功，再接答回来的就没有这段话，客户端就是靠这一点认出来的。`additionalContext` 写错名字 Codex 也照样回成功，客户端核不出来，只能靠巡检这一步看假接口收到的请求。
 
@@ -1046,9 +1088,10 @@ npm 上的 `stable` 这个 dist-tag **不能用作判断依据**：它曾经指�
 所以 quality 工作流里有一个 `cli-relay-probe` 作业（`scripts/probe-cli-relay.cjs`）：
 
 - **什么时候跑**：PR 改到 `electron/cli-verified-versions.ts` 或本文档时。别的 PR 改不动这个答案，不值得对生产中转发真实请求。
-- **跑什么**：名单里**每一个**填了 `recommended`、且脚本里有探测办法的工具各装一次那个版本，再对 `relay-sites.ts` 里的**每个**中转站点各跑一次最小请求，结论写进 job summary。今天是 Claude Code、Codex 两个工具 × `solov` 一个站点 = 两次真实请求，外加下面 Claude Code 那一次结构化输出检查（Grok 还没有探测办法；Gemini CLI 2026-10-14 下线后不再探测；历史账号站 `solov-api` 2026-11-09 定不测，见上文，summary 里照样列出并写明没测）。
+- **跑什么**：名单里**每一个**填了 `recommended`、且脚本里有探测办法的工具各装一次那个版本，再对 `relay-sites.ts` 里的**每个**中转站点各跑一次最小请求，结论写进 job summary。今天是 Claude Code、Codex 两个工具 × `solov` 一个站点 = 两次真实请求，外加下面 Codex 那一轮「持续」和 Claude Code 那一次结构化输出检查（Grok 还没有探测办法；Gemini CLI 2026-10-14 下线后不再探测；历史账号站 `solov-api` 2026-11-09 定不测，见上文，summary 里照样列出并写明没测）。
   - Claude Code：`claude -p --output-format stream-json --verbose`，凭据走 `ANTHROPIC_AUTH_TOKEN`。输出格式只改本地打印、不改请求体；用它是因为纯 `-p` 在重试期间什么都不打，被超时杀掉时只剩退出码 143，stream-json 会把每次重试的 HTTP 状态打出来，脚本据此归类。
   - Codex：`codex exec`，配置是一份与 `config-files.ts` 的 `buildCodexRelayConfigTemplate` 同形的 `config.toml`（`wire_api = "responses"`、`model_reasoning_effort = "xhigh"`）。
+  - Codex 另跑一轮「持续」（2026-12-12 加）：随包名单里第一个带 `persistent` 档的菜单型号（今天是 `gpt-6.3-astra`），同一份配置只把 `model_reasoning_effort` 换成 `"persistent"`（`codexPersistentProbeModel`）。「持续」在请求里写成 `reasoning.effort = "disabled"` 加一段持续模式的开发者消息，跟别的档位不是一回事，中转和它背后的上游认不认，默认型号那一轮测不出来。它跟默认型号那一轮一样算数：被拒就红，客户在菜单里选得到的档位不能是中转不收的。summary 表格「工具」那一格写成「Codex（「持续」档 gpt-6.3-astra）」。名单里没有带这一档的型号时不跑。
   - Claude Code 另跑一次「中转收不收结构化输出」（2026-11-17 加）：Claude Code 起对话标题、找记忆、跑提示钩子时发的是带 `structured-outputs-2025-12-15` beta 和 `output_config.format` 的请求，中转不收时这几样**静默失败**，客户只看到首页「最近对话」没有标题、显示第一句话（本地假接口上对 2.1.319 实测过，`CLAUDE_CODE_DISABLE_STRUCTURED_OUTPUTS` 能让标题回来）。
     - 起标题只在交互模式里发，`-p --json-schema` 走的是一个工具，都测不到；能让 `-p` 发出同一种请求的是提示钩子（`type: "prompt"`，同一个型号、同一个 beta）。所以这一次在临时 HOME 的 `~/.claude/settings.json` 里放一个放行的 `UserPromptSubmit` 提示钩子，加 `--debug-file`，看 CLI 自己的调试日志：有「Hooks: Model response:」（2.1.326 之后的版本改记「Hooks: Prompt hook condition was met / was not met / judged impossible」或「error parsing response as JSON」，都说明拿到了回答）算收，「prompt-hook evaluator API error」带 400 算不收，别的算没测出。这一次多花两次很小的请求（钩子一次、提示本身一次）。
     - **它不让作业变红**：收不收是中转的能力，不是推荐版本的回归，不该挡住抬版本。结论单独写在 summary 的「中转收不收结构化输出」一节；看到「不收」，就在 `config-files.ts` 写 Claude Code 配置的地方加上 `CLAUDE_CODE_DISABLE_STRUCTURED_OUTPUTS`。
