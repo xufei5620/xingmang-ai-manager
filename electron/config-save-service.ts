@@ -675,12 +675,19 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       })
     }
     const cli = await codexCliForModelCatalog.read()
-    const catalog = fitCodexModelCatalogToCli(offered, cli)
+    const catalog = fitCodexModelCatalogToCli(offered, cli, official)
+    const kept = new Set(catalog?.models.map((entry) => entry.slug) ?? [])
     if (catalog?.models.length !== offered.models.length) {
-      const kept = new Set(catalog?.models.map((entry) => entry.slug) ?? [])
       runtimeLog?.log('info', 'config', 'codex-model-catalog.cli-too-old-for-models', '这台电脑上的 Codex 命令行够不上几个新型号，这几个先不进菜单', {
         cliVersion: cli?.version ?? null,
         skipped: offered.models.map((entry) => entry.slug).filter((slug) => !kept.has(slug)),
+      })
+    }
+    const fellBack = offered.models.filter((entry) => kept.has(entry.slug) && !catalog?.models.includes(entry)).map((entry) => entry.slug)
+    if (fellBack.length) {
+      runtimeLog?.log('info', 'config', 'codex-model-catalog.cli-too-old-borrowed', '这台电脑上的 Codex 命令行够不上几个新型号的官方资料，先借同系列旧一档的资料', {
+        cliVersion: cli?.version ?? null,
+        models: fellBack,
       })
     }
     if (!catalog) return null

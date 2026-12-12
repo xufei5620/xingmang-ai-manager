@@ -91,11 +91,11 @@ export const cliVerifiedVersions: Record<ProviderId, CliVersionCompatibility> = 
   },
   codex: {
     recommended: {
-      version: '0.171.0',
-      verifiedAt: '2026-11-23',
+      version: '0.177.3',
+      verifiedAt: '2026-12-12',
       verifiedSites: ['solov'],
-      note: '当前 npm latest,随包型号名单的 tag 换成 rust-v0.171.0(models.json 与 #1916 换上的 rust-v0.169.1、rust-v0.170.0 逐字相同,含 GPT-6.2 Sol / Astra,sha256 不变;openai_models.rs 只加了可选字段 multi_agent_tools_in_code_mode);0.169.1 是补丁(GPT-6.2 进名单、Bedrock 增量工具),0.170.0、0.171.0 的 release note 与区间内提交没有一条改自定义 model_providers 的 base_url / wire_api / requires_openai_auth / auth.json 的读法:超大的 WebSocket 请求直接退回 HTTP(#60840)、改权限时子对话不再丢沙箱限制、切换或恢复对话时草稿跟着原对话、换工作目录时权限配置保持;新加的 request_country(#61535)默认不带;终端默认开 TUI workspace;沙箱(0.169.0 一起重跑当对照):debug models 列出全部 14 个型号,gpt-6.2-sol 与 gpt-6.1-sol 的 exec、--no-daemon exec 只发一次 POST /v1/responses、带 Authorization、请求字段一样,手机遥控用的 app-server 一轮对话走到 turn/completed;2026-11-23 cli-relay-probe 在 solov(xm.solov.cc)上用默认型号真跑通过,solov-api 按 11-09 的决定不测',
-      userNote: '已修复切换对话时草稿丢失、更换工作文件夹后权限设置失效等问题',
+      note: '当前 npm latest(2026-12-11 发布),随包型号名单换成同一 tag rust-v0.177.3:比 rust-v0.171.0 只多 gpt-6.3-astra(七档推理 low…ultra 加 persistent「持续」,官方标 minimal_client_version 0.177.0,输入可带 audio),其余型号只改了 priority,openai_models.rs 的必填字段与固定取值不变;命令行还没升到 0.177.0 的客户由 fitCodexModelCatalogToCli 借 gpt-6.2-astra 的资料照样列出 6.3 Astra(没有「持续」),不再整项去掉;0.172.0～0.177.3 的 release note 没有一条改自定义 model_providers 的 base_url / wire_api / requires_openai_auth / auth.json 的读法,新加的 installation ID 头(#65183)、服务商可选 usage_url(#65168)、网关地址允许本机 HTTP(#66319)对星芒写的配置无影响;「持续」在请求里写成 reasoning.effort = "disabled",另加 <persistent_mode> 开发者消息,0.177.0 起再加 24 小时预算;沙箱本地假接口(0.171.0 一起重跑当对照):npm run smoke:cli-config 三家双站都过,Codex 只多 x-codex-exclude、x-codex-exclude-stream-fields 两个请求头;debug models 与 app-server model/list 里 gpt-6.3-astra 带 persistent 且为默认,exec 选 persistent 发出 effort "disabled" 拿到回复;0.155～0.176 的八个版本读新名单都能列出并用 6.3 Astra;手机遥控的 resume / collaborationMode 回显 / turn/start additionalContext 在 gpt-6.2-sol、gpt-5.5、gpt-6.3-astra 上都过;2026-12-12 cli-relay-probe 在 solov(xm.solov.cc)上默认型号一轮、gpt-6.3-astra「持续」一轮都真跑通过,solov-api 按 11-09 的决定不测',
+      userNote: '新增 GPT-6.3 Astra 型号，可选用「持续」推理强度处理长时间运行的任务',
     },
     blocked: [
       {

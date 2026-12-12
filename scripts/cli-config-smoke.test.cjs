@@ -14,6 +14,7 @@ const {
   leftoverHosts,
   parseArguments,
   pointConfigAtRelay,
+  removeWorkRoot,
   requestShape,
   swapOrigins,
 } = require('./cli-config-smoke.cjs')
@@ -267,4 +268,49 @@ test('the fake relay refuses a WebSocket upgrade without the written key', async
   if (socket) socket.destroy()
   assert.equal(response.statusCode, 404)
   assert.equal(relay.requests[0].credential, 'missing')
+})
+
+test('cleanup lists the work root again when a hook adds a file after the first pass', async () => {
+  // Codex leaves its notify hook running after it exits; a file the hook writes
+  // after rmSync listed the directory made every rmdir retry fail with ENOTEMPTY.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-smoke-cleanup-'))
+  const home = path.join(root, 'home-codex')
+  fs.mkdirSync(home)
+  fs.writeFileSync(path.join(home, 'first.json'), '{}')
+  let calls = 0
+  const waits = []
+  await removeWorkRoot(root, {
+    remove(target, options) {
+      calls += 1
+      if (calls === 1) {
+        // The hook lands its event file just as the first pass finishes listing.
+        fs.rmSync(path.join(home, 'first.json'))
+        fs.writeFileSync(path.join(home, 'late.json'), '{}')
+        const error = new Error(`ENOTEMPTY: directory not empty, rmdir '${home}'`)
+        error.code = 'ENOTEMPTY'
+        throw error
+      }
+      fs.rmSync(target, options)
+    },
+    async wait(ms) { waits.push(ms) },
+  })
+  assert.equal(fs.existsSync(root), false)
+  assert.equal(calls, 2)
+  assert.deepEqual(waits, [200])
+})
+
+test('cleanup gives up after its attempts and never retries an unrelated error', async () => {
+  function failing(code) {
+    return () => {
+      const error = new Error(code)
+      error.code = code
+      throw error
+    }
+  }
+  const waits = []
+  await assert.rejects(removeWorkRoot('/nowhere', { attempts: 3, remove: failing('EBUSY'), async wait(ms) { waits.push(ms) } }), { code: 'EBUSY' })
+  assert.deepEqual(waits, [200, 400])
+  waits.length = 0
+  await assert.rejects(removeWorkRoot('/nowhere', { remove: failing('EACCES'), async wait(ms) { waits.push(ms) } }), { code: 'EACCES' })
+  assert.deepEqual(waits, [])
 })
