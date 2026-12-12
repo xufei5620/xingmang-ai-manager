@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { isCliModelName, isNonInteractiveCliModel, isRetiredCliModel, resolveClaudeFallbackModels, resolveCliModelDefault, resolveCliModelUpgrade, resolveDefaultCliModel, resolveNewestModelOfFamily, resolveOlderSiblingModel, resolveRetiredCliModelReplacement, sortClaudeModelsNewestFirst } from './cli-model-defaults'
+import { isCliModelName, isNonInteractiveCliModel, isRetiredCliModel, resolveClaudeFallbackModels, resolveCliModelDefault, resolveCliModelUpgrade, resolveDefaultCliModel, resolveListedCliModelDefault, resolveNewestModelOfFamily, resolveOlderSiblingModel, resolveRetiredCliModelReplacement, sortClaudeModelsNewestFirst } from './cli-model-defaults'
 
 describe('resolveDefaultCliModel', () => {
   it('selects the Codex product default regardless of model endpoint ordering', () => {
@@ -228,6 +228,16 @@ describe('cli model hints from the service status file', () => {
     expect(resolveDefaultCliModel('claude', ['claude-opus-5', 'claude-opus-5-5'], undefined, hints)).toBe('claude-opus-5-5')
     expect(resolveCliModelUpgrade('claude', 'claude-opus-5', ['claude-opus-5', 'claude-opus-5-5'], hints)).toBe('claude-opus-5-5')
     expect(resolveDefaultCliModel('claude', ['claude-opus-5-5'], undefined, null)).toBe('claude-opus-5-5')
+  })
+})
+
+describe('resolveListedCliModelDefault', () => {
+  it('names the default the account lists, falling back the way sign-in provisioning does but never guessing', () => {
+    expect(resolveListedCliModelDefault('codex', ['gpt-6-astra', 'gpt-6.3-astra', 'grok-4.7'])).toBe('gpt-6.3-astra')
+    expect(resolveListedCliModelDefault('codex', ['gpt-6-astra', 'grok-4.6', 'grok-4.7'])).toBe('gpt-6-astra')
+    expect(resolveListedCliModelDefault('codex', ['grok-4.6', 'grok-4.7'])).toBeNull()
+    expect(resolveListedCliModelDefault('codex', ['gpt-6-astra', 'gpt-7'], { codex: { default: 'gpt-7' } })).toBe('gpt-7')
+    expect(resolveListedCliModelDefault('claude', ['claude-opus-5', 'claude-sonnet-5-5'])).toBe('claude-opus-5')
   })
 })
 

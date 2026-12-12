@@ -199,6 +199,16 @@ function knownCliModel(table: CliModelTable, offered: readonly string[]): string
 }
 
 /**
+ * 账号列着的型号里登录自动配置会认作默认的那个：默认、上一代、只当退路的，按这个先后挑第一个列着的；一个都没列是 null。
+ * 不像 resolveDefaultCliModel 再往下按同系列、字母序去猜：「换用别家模型」标「Codex 默认」用它，账号还没上 gpt-6.3-astra 时
+ * 标 gpt-6-astra（登录自动配置给新配的也是它），猜出来的别家型号不该标成默认。
+ */
+export function resolveListedCliModelDefault(provider: ProviderId, models: readonly string[], hints?: CliModelHints | null): string | null {
+  const table = cliModelTable(provider, hints)
+  return knownCliModel(table, offeredCliModels(table, models)) ?? null
+}
+
+/**
  * 默认和上一代都不在时先在同系列里挑：跟要换掉的那个同系列的优先（客户用的是 Sonnet 就还是 Sonnet），再跟默认、
  * 上一代同系列，同系列里挑版本最新的。比如 claude-opus-5 → claude-opus-4-8，grok-4.6 → grok-4.7。
  */

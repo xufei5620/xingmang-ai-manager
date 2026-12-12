@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { KeyRound, RefreshCw, Save } from 'lucide-react'
-import { DEFAULT_CODEX_MODEL, resolveCliModelDefault } from '../../../../electron/cli-model-defaults'
+import { DEFAULT_CODEX_MODEL, resolveCliModelDefault, resolveListedCliModelDefault } from '../../../../electron/cli-model-defaults'
 import { Button, Dialog } from '../../ui'
 import { sourceFor } from './model'
 import { getSourceMarkerStorage } from './source-marker'
@@ -30,8 +30,8 @@ export function OtherModelsDialog({ api, tool, config, signedIn, onClose, onSave
   const [error, setError] = useState<DialogError>('')
   const [busy, setBusy] = useState('')
   const [revision, setRevision] = useState(0)
-  // 「Codex 默认」那一项跟着服务状态文件里的型号表走，跟登录自动配置挑的是同一个（#1154 附录）；
-  // 和模型列表一起读，读到之前、读不到都是程序自带的那个。
+  // 「Codex 默认」那一项跟着服务状态文件里的型号表走，跟登录自动配置挑的是同一个（#1154 附录）：账号没列默认时是它退回的
+  // 那个（还没上 gpt-6.3-astra 的账号是 gpt-6-astra）。和模型列表一起读，读到之前、读不到都是程序自带的那个。
   const [codexDefault, setCodexDefault] = useState(DEFAULT_CODEX_MODEL)
   const active = useRef(true)
   const locked = useRef(false)
@@ -46,7 +46,7 @@ export function OtherModelsDialog({ api, tool, config, signedIn, onClose, onSave
     setLoading(true); setError('')
     void Promise.all([api.configuredModels(tool), api.cliModelHints()]).then(([result, hints]) => {
       if (!current) return
-      const defaultModel = resolveCliModelDefault('codex', hints)
+      const defaultModel = resolveListedCliModelDefault('codex', result, hints) ?? resolveCliModelDefault('codex', hints)
       setCodexDefault(defaultModel)
       setModels(result)
       setDetected(true)
