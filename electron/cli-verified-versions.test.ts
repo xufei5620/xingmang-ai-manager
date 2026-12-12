@@ -124,9 +124,9 @@ describe('cliVerifiedVersions coverage', () => {
     // customer who pressed "更新" in that window installed exactly 0.155.0.
     // 0.156.1 is the first release whose bundled catalog knows gpt-6-sol and
     // gpt-6-luna; on 0.155.1 they run on fallback metadata. The bundled model
-    // catalog is copied from rust-v0.171.0, the recommended release's own tag; its
-    // models.json is byte-identical to rust-v0.169.1, the patch that added GPT-6.2
-    // Sol and Astra (codex-model-catalog.ts).
+    // catalog is copied from rust-v0.177.3, newer than this pin: it adds GPT-6.3
+    // Astra, which asks for 0.177.0, and on this release it borrows GPT-6.2 Astra's
+    // entry instead (codex-model-catalog.ts).
     expect(cliVerifiedVersions.codex.recommended?.version).toBe('0.171.0')
     expect(findBlockedCliVersion('codex', '0.155.0')?.fixed).toBe('0.155.1')
     expect(findBlockedCliVersion('codex', '0.155.1')).toBeNull()

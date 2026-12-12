@@ -32,7 +32,8 @@ import { isNewerVersion } from './versions'
 //   资料也有的型号，账号能用的型号变了要跟着重写（tool-model-check.ts）。
 // - 0.146.x 及更早要求每个型号都带 base_instructions，官方从 0.147.0 起的名单不再带它；
 //   每个型号另有官方标的最低客户端版本（OpenAI 在服务端按它一个一个筛，客户端自己不看）。
-//   我们照样一个一个筛：这台电脑上的命令行够不上哪个型号，就只少写那一个，不连累别的
+//   我们照样一个一个筛：这台电脑上的命令行够不上哪个型号的官方资料，就当随包名单里没有它，
+//   借同系列里够得上的那一项（buildCodexRelayModelCatalog）；借不到的只少写那一个，不连累别的
 //   （fitCodexModelCatalogToCli）。读这份名单的不只命令行，还有桌面端自带的那一份：命令行
 //   低于 0.147.0、桌面端早于已知读得懂的那一批，就不写，已经写了的收回；看不出版本时原样不动。
 // - 默认型号要在名单里：不在的话它丢了官方资料、菜单里也没有它，宁可不写。
@@ -63,9 +64,9 @@ export function isManagedCodexDeepSeekModelCatalogSetting(value: unknown): boole
 /** 随包那份官方名单从哪来。换版本时整份照拷、三项一起改，测试按 sha256 钉住。 */
 export const bundledCodexModelCatalogSource = Object.freeze({
   repository: 'openai/codex',
-  tag: 'rust-v0.171.0',
+  tag: 'rust-v0.177.3',
   path: 'codex-rs/models-manager/models.json',
-  sha256: 'd50b6749506d97e5f334dbabcb666eb1689f423cf3e88cfabdcf3c536b873068',
+  sha256: '46a084eb29fd60c0c70794695f30cf0a427f02622e5c5888001bd010de64d8cb',
 })
 
 export const BUNDLED_CODEX_MODEL_CATALOG_RELATIVE_PATH = ['bundled-catalog', 'codex-models', 'models.json'] as const
@@ -158,7 +159,7 @@ function hasInstructions(entry: Record<string, unknown>): boolean {
 
 /**
  * 这一项能不能被 Codex 读进去；能返回 null，不能返回原因。规则来自 openai_models.rs 的
- * 必填字段与固定取值（rust-v0.147.0～rust-v0.171.0 一致）。
+ * 必填字段与固定取值（rust-v0.147.0～rust-v0.177.3 一致）。
  */
 export function codexModelCatalogEntryProblem(entry: unknown): string | null {
   if (!isRecord(entry)) return '不是对象'
@@ -306,16 +307,25 @@ function borrowableCodexModel(model: string, officialSlugs: ReadonlySet<string>)
  * GPT 型号借同系列最新那一项的资料，排在那一项前面；DeepSeek 的旧名字借它现在那个名字的资料。账号的型号一个都对不上（分组配错、
  * 接口没回东西、全是非 OpenAI 型号）时返回 null：Codex 不认空名单，宁可不写。挑出来的全是
  * 菜单里不显示的（自动审查这类）也返回 null：写进去菜单就空了，还不如 Codex 自带的那份。
+ *
+ * 给了这台电脑上的命令行（cli）时，官方标的最低客户端版本比它新的那几项当作随包名单里没有：
+ * 照样借同系列里它够得上的最新那一项。GPT-6.3 Astra 就是这样（2026-12-12）：官方资料要 0.177.0，
+ * 推荐装的命令行还是 0.171.0，换名单前客户借 GPT-6.2 Astra 的资料已经用了一天；不借的话
+ * fitCodexModelCatalogToCli 只能把它整项删掉，换上新名单反而从菜单里消失。没装命令行、读不出
+ * 版本时不筛，跟 fitCodexModelCatalogToCli 一样。
  */
 export function buildCodexRelayModelCatalog(
   official: CodexModelCatalog,
   availableModels: readonly string[],
+  cli: { installed: boolean; version: string | null } | null = null,
 ): CodexRelayModelCatalog | null {
   const offered = [...new Set(availableModels.map((model) => model.trim()).filter(Boolean))]
   const offeredSet = new Set(offered)
-  const officialSlugs = new Set(official.models.flatMap((entry) => typeof entry.slug === 'string' ? [entry.slug] : []))
+  const cliVersion = cli?.installed ? codexCliVersionOf(cli) : null
+  const readable = official.models.filter((entry) => cliMeetsModelEntry(cliVersion, entry))
+  const officialSlugs = new Set(readable.flatMap((entry) => typeof entry.slug === 'string' ? [entry.slug] : []))
   // 只从菜单里显示、能走 API 的官方型号里借，自动审查、内部代号不当底子。
-  const bases = official.models.filter((entry) => typeof entry.slug === 'string' && entry.visibility === 'list' && entry.supported_in_api === true)
+  const bases = readable.filter((entry) => typeof entry.slug === 'string' && entry.visibility === 'list' && entry.supported_in_api === true)
   const baseSlugs = bases.map((entry) => entry.slug as string)
   const borrowedBefore = new Map<string, Array<Record<string, unknown>>>()
   const borrowed: Array<{ slug: string; from: string }> = []
@@ -332,7 +342,7 @@ export function buildCodexRelayModelCatalog(
     borrowed.push({ slug: model, from })
   }
   const models: Array<Record<string, unknown>> = []
-  for (const entry of official.models) {
+  for (const entry of readable) {
     if (typeof entry.slug !== 'string') continue
     models.push(...(borrowedBefore.get(entry.slug) ?? []))
     if (offeredSet.has(entry.slug)) models.push(entry)
@@ -342,6 +352,12 @@ export function buildCodexRelayModelCatalog(
 
 function codexCliVersionOf(cli: { installed: boolean; version: string | null }): string | null {
   return CLI_VERSION_IN_TEXT.exec(cli.version ?? '')?.[1] ?? null
+}
+
+/** 这个版本的命令行够不够得上这一项官方标的最低客户端版本。不知道版本、这项没标或标得认不出，都算够得上。 */
+function cliMeetsModelEntry(version: string | null, entry: Record<string, unknown>): boolean {
+  const required = entry.minimal_client_version
+  return version === null || typeof required !== 'string' || !VERSION_PATTERN.test(required) || !isNewerVersion(version, required)
 }
 
 /**
@@ -356,10 +372,7 @@ export function fitCodexModelCatalogToCli(
 ): CodexModelCatalog | null {
   const version = cli?.installed ? codexCliVersionOf(cli) : null
   if (!version) return catalog
-  const models = catalog.models.filter((entry) => {
-    const required = entry.minimal_client_version
-    return typeof required !== 'string' || !VERSION_PATTERN.test(required) || !isNewerVersion(version, required)
-  })
+  const models = catalog.models.filter((entry) => cliMeetsModelEntry(version, entry))
   return models.some((entry) => entry.visibility === 'list') ? { models } : null
 }
 

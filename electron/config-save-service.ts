@@ -662,7 +662,8 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
   async function resolveCodexModelCatalog(availableModels: readonly string[], model: string): Promise<string | null | undefined> {
     const official = loadBundledCodexModelCatalog()
     if (!official) return undefined
-    const offered = buildCodexRelayModelCatalog(official, availableModels)
+    const cli = await codexCliForModelCatalog.read()
+    const offered = buildCodexRelayModelCatalog(official, availableModels, cli)
     if (!offered) {
       runtimeLog?.log('info', 'config', 'codex-model-catalog.no-match', '当前账号能用的型号随包名单里都没有，Codex 用它自带的菜单', {
         models: availableModels.length,
@@ -670,11 +671,11 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       return null
     }
     if (offered.borrowed.length) {
-      runtimeLog?.log('info', 'config', 'codex-model-catalog.borrowed', '随包名单里还没有的新型号，借了同系列最新那一项的资料', {
+      runtimeLog?.log('info', 'config', 'codex-model-catalog.borrowed', '随包名单里还没有、或命令行够不上官方资料的新型号，借了同系列的资料', {
         borrowed: offered.borrowed,
+        cliVersion: cli?.version ?? null,
       })
     }
-    const cli = await codexCliForModelCatalog.read()
     const catalog = fitCodexModelCatalogToCli(offered, cli)
     if (catalog?.models.length !== offered.models.length) {
       const kept = new Set(catalog?.models.map((entry) => entry.slug) ?? [])

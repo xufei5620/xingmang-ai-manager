@@ -80,7 +80,30 @@ describe('bundled Codex model catalog', () => {
     expect(catalog.rejected).toEqual([])
     const sol = catalog.models.find((model) => model.slug === 'gpt-6.1-sol')
     expect(sol).toMatchObject({ visibility: 'list', supported_in_api: true })
-    expect(codexModelCatalogRequiredCliVersion(catalog)).toBe('0.166.0')
+    expect(codexModelCatalogRequiredCliVersion(catalog)).toBe('0.177.0')
+  })
+
+  it('lists GPT-6.3 Astra with the persistent effort and the turn budget that goes with it', () => {
+    // rust-v0.177.3 is the first release whose catalog carries GPT-6.3 Astra. Its
+    // persistent level only does something with the persistent_turn_budget message
+    // next to it, so both have to come from the same official entry.
+    const astra = readBundledCodexModelCatalog(bundledPath).models.find((model) => model.slug === 'gpt-6.3-astra')
+    expect(astra).toMatchObject({ visibility: 'list', supported_in_api: true, minimal_client_version: '0.177.0' })
+    expect((astra?.supported_reasoning_levels as Array<{ effort: string }>).map((level) => level.effort)).toContain('persistent')
+    expect(astra?.model_messages).toHaveProperty('persistent_turn_budget')
+  })
+
+  it('keeps every model in the menu for the recommended Codex CLI, borrowing for the ones it is too old for', () => {
+    // The catalog may now be newer than the recommended CLI (GPT-6.3 Astra needs
+    // 0.177.0 while 0.171.0 is recommended). Whatever the relay offers from it must
+    // still show up there, not vanish the day the catalog is updated.
+    const bundled = readBundledCodexModelCatalog(bundledPath)
+    const visible = bundled.models.filter((model) => model.visibility === 'list').map((model) => model.slug as string)
+    const cli = { installed: true, version: cliVerifiedVersions.codex.recommended?.version ?? null }
+    const built = buildCodexRelayModelCatalog(bundled, visible, cli)!
+    const fitted = fitCodexModelCatalogToCli(built, cli)!
+    expect(fitted.models.map((model) => model.slug as string).sort()).toEqual([...visible].sort())
+    expect(codexCliAcceptsModelCatalog(cli, fitted)).toBe('accepted')
   })
 
   it('lists GPT-6.2 Sol and GPT-6.2 Astra, which the relay offers and Codex 0.169.0 does not ship', () => {
@@ -297,6 +320,42 @@ describe('Codex relay model catalog', () => {
       expect(codexModelDisplayName('gpt-7-astra')).toBe('GPT-7-Astra')
       expect(codexModelDisplayName('deepseek-v4-flash')).toBe('DeepSeek-V4-Flash')
       expect(borrowCodexModelEntry(entry('gpt-6.2-sol'), 'gpt-6.3-sol')).toMatchObject({ slug: 'gpt-6.3-sol', display_name: 'GPT-6.3-Sol' })
+    })
+
+    it('borrows for an official entry the installed Codex CLI is too old for, and lets a new enough one keep it', () => {
+      const official = {
+        models: [
+          entry('gpt-6.3-astra', { minimal_client_version: '0.177.0', supported_reasoning_levels: [{ effort: 'persistent', description: 'Keep working' }] }),
+          entry('gpt-6.2-astra', { minimal_client_version: '0.166.0' }),
+          entry('codex-auto-review', { visibility: 'hide', minimal_client_version: '0.178.0' }),
+        ],
+      }
+      const offered = ['gpt-6.3-astra', 'gpt-6.2-astra', 'codex-auto-review']
+      const old = buildCodexRelayModelCatalog(official, offered, { installed: true, version: 'codex-cli 0.171.0' })
+      expect(old?.borrowed).toEqual([{ slug: 'gpt-6.3-astra', from: 'gpt-6.2-astra' }])
+      expect(old?.models.map((model) => model.slug)).toEqual(['gpt-6.3-astra', 'gpt-6.2-astra'])
+      expect(old?.models[0]).toEqual(borrowCodexModelEntry(official.models[1], 'gpt-6.3-astra'))
+      expect(fitCodexModelCatalogToCli(old!, { installed: true, version: 'codex-cli 0.171.0' })?.models).toEqual(old?.models)
+      for (const cli of [{ installed: true, version: '0.178.0' }, { installed: false, version: null }, { installed: true, version: null }, null]) {
+        const built = buildCodexRelayModelCatalog(official, offered, cli)
+        expect(built?.borrowed).toEqual([])
+        expect(built?.models).toEqual(official.models)
+      }
+      // 够不上、同系列又没有它够得上的那一项，照旧不写。
+      expect(buildCodexRelayModelCatalog(official, offered, { installed: true, version: '0.160.0' })).toBeNull()
+    })
+
+    it('gives an older recommended Codex CLI a borrowed GPT-6.3 Astra from the real bundled catalog, and a new one the official entry', () => {
+      const bundled = readBundledCodexModelCatalog(bundledPath)
+      const offered = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol']
+      const old = buildCodexRelayModelCatalog(bundled, offered, { installed: true, version: '0.171.0' })!
+      expect(old.borrowed).toEqual([{ slug: 'gpt-6.3-astra', from: 'gpt-6.2-astra' }])
+      expect(old.models.map((model) => model.slug)).toEqual(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.2-astra'])
+      expect(old.models[1]).toMatchObject({ display_name: 'GPT-6.3-Astra', minimal_client_version: '0.166.0' })
+      expect(parseCodexModelCatalog(codexModelCatalogContent(old)).rejected).toEqual([])
+      const current = buildCodexRelayModelCatalog(bundled, offered, { installed: true, version: 'codex-cli 0.177.1' })!
+      expect(current.borrowed).toEqual([])
+      expect(current.models[0]).toBe(bundled.models.find((model) => model.slug === 'gpt-6.3-astra'))
     })
 
     it('borrows from the real bundled catalog: GPT-6.2 Sol for a GPT-6.3 Sol, GPT-6.1 Terra for a GPT-6.2 Terra', () => {
