@@ -10588,7 +10588,7 @@ test('configuration lists the current key models on open without changing the se
     await model.locator('option[value="gpt-6-astra"]').waitFor({ state: 'attached' })
     await expect(page.getByTestId('tool-detect-models')).toBeEnabled()
     assert.equal(await model.inputValue(), 'fixture-model')
-    assert.deepEqual(await model.locator('option').evaluateAll((options) => options.map((option) => option.value)), ['codex-auto-review', 'gpt-6-astra', 'fixture-model'])
+    assert.deepEqual(await model.locator('option').evaluateAll((options) => options.map((option) => option.value)), ['codex-auto-review', 'gpt-6-astra', 'gpt-6.3-astra', 'fixture-model'])
     const calls = await page.evaluate((from) => window.v2Test.calls.slice(from), start)
     const reads = calls.filter((entry) => entry.method === 'listConfiguredModels').map((entry) => entry.args)
     assert.ok(reads.length >= 1)
