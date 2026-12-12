@@ -2,7 +2,7 @@
 
 import type { ProviderId } from './catalog'
 
-export const DEFAULT_CODEX_MODEL = 'gpt-6-astra'
+export const DEFAULT_CODEX_MODEL = 'gpt-6.3-astra'
 
 interface CliModelTable {
   /** 新配的工具用哪个型号（账号能用时）。 */
@@ -14,6 +14,11 @@ interface CliModelTable {
    */
   previous: readonly string[]
   /**
+   * 只当退路的型号：账号分组里默认和上一代都没有时，排在上一代后面先用它，不按字母序随手挑一个；
+   * 但配置里是它时不劝换，打开前那一问不问它（yoyo 2026-12-12 选「默认6.3不问」）。
+   */
+  fallback: readonly string[]
+  /**
    * 两个站都已下架、请求直接报「该模型无可用渠道」的型号。和上一代不同：留着它每一轮都报错，
    * 所以开机那轮替客户换成现在的默认（tool-model-check.ts 的 syncPicker / replaceRetired），不等打开前那一问。
    */
@@ -23,12 +28,15 @@ interface CliModelTable {
 /**
  * 程序自带的那份。服务状态文件里写了 cliModels（service-status.ts）就和它合并，读不到、写错了照旧用它。
  * gpt-5.5：OpenAI 2026-10-14 起拒绝服务，xm 和 api 的模型列表都不再列它（服务端 10-16 通知）。
+ * Codex 默认 2026-12-12 由 gpt-6-astra 换成 gpt-6.3-astra（yoyo 要的）：命令行比 0.177.0 旧时型号名单借 6.2 Astra 的
+ * 资料（codex-model-catalog.ts 的 fitCodexModelCatalogToCli），照样能用。gpt-6-astra 只当退路、不进上一代：分组还没上
+ * 6.3 Astra 的账号（历史账号站没实测过）新配时退回它，不按字母序挑到别的；配置里已经是它的不问不换（他选「默认6.3不问」）。
  */
 const bundledCliModels: Readonly<Record<ProviderId, CliModelTable>> = {
-  codex: { default: DEFAULT_CODEX_MODEL, previous: [], retired: ['gpt-5.5'] },
-  claude: { default: 'claude-opus-5-5', previous: ['claude-opus-5'], retired: [] },
-  gemini: { default: 'gemini-3.8-flash-high', previous: [], retired: [] },
-  grok: { default: 'grok-4.6', previous: [], retired: [] },
+  codex: { default: DEFAULT_CODEX_MODEL, previous: [], fallback: ['gpt-6-astra'], retired: ['gpt-5.5'] },
+  claude: { default: 'claude-opus-5-5', previous: ['claude-opus-5'], fallback: [], retired: [] },
+  gemini: { default: 'gemini-3.8-flash-high', previous: [], fallback: [], retired: [] },
+  grok: { default: 'grok-4.6', previous: [], fallback: [], retired: [] },
 }
 
 export const defaultCliModels: Readonly<Record<ProviderId, string>> = {
@@ -90,7 +98,8 @@ function cliModelTable(provider: ProviderId, hints?: CliModelHints | null): CliM
   const preferred = hint.default && !retired.includes(hint.default) && !isNonInteractiveCliModel(hint.default) ? hint.default : bundled.default
   const previous = uniqueModels([...(hint.previous ?? []).filter((model) => !isNonInteractiveCliModel(model)), bundled.default, ...bundled.previous])
     .filter((model) => model !== preferred && !retired.includes(model))
-  return { default: preferred, previous, retired }
+  const fallback = bundled.fallback.filter((model) => model !== preferred && !previous.includes(model) && !retired.includes(model))
+  return { default: preferred, previous, fallback, retired }
 }
 
 export function isRetiredCliModel(provider: ProviderId, model: string, hints?: CliModelHints | null): boolean {
@@ -186,7 +195,7 @@ function offeredCliModels(table: CliModelTable, models: readonly string[]): read
 }
 
 function knownCliModel(table: CliModelTable, offered: readonly string[]): string | undefined {
-  return [table.default, ...table.previous].find((model) => offered.includes(model))
+  return [table.default, ...table.previous, ...table.fallback].find((model) => offered.includes(model))
 }
 
 /**
