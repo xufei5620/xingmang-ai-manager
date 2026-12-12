@@ -83,7 +83,7 @@ describe('authorizeManagedCodex', () => {
     await expect(authorizeManagedCodex(api)).resolves.toBe(config)
     expect(api.configureManagedCliKeys).toHaveBeenCalledWith({
       providers: ['codex'],
-      preferredModels: { codex: 'gpt-6-astra' },
+      preferredModels: { codex: 'gpt-6.3-astra' },
     })
     expect(api.getConfig).toHaveBeenCalledTimes(1)
   })

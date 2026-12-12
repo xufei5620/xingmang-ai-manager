@@ -1,9 +1,17 @@
 import { describe, expect, it } from 'vitest'
-import { isCliModelName, isNonInteractiveCliModel, isRetiredCliModel, resolveClaudeFallbackModels, resolveCliModelDefault, resolveCliModelUpgrade, resolveDefaultCliModel, resolveNewestModelOfFamily, resolveOlderSiblingModel, resolveRetiredCliModelReplacement, sortClaudeModelsNewestFirst } from './cli-model-defaults'
+import { isCliModelName, isNonInteractiveCliModel, isRetiredCliModel, resolveClaudeFallbackModels, resolveCliModelDefault, resolveCliModelUpgrade, resolveDefaultCliModel, resolveListedCliModelDefault, resolveNewestModelOfFamily, resolveOlderSiblingModel, resolveRetiredCliModelReplacement, sortClaudeModelsNewestFirst } from './cli-model-defaults'
 
 describe('resolveDefaultCliModel', () => {
   it('selects the Codex product default regardless of model endpoint ordering', () => {
-    expect(resolveDefaultCliModel('codex', ['codex-auto-review', 'gpt-5.6-sol', 'gpt-6-astra'])).toBe('gpt-6-astra')
+    expect(resolveDefaultCliModel('codex', ['codex-auto-review', 'gpt-5.6-sol', 'gpt-6-astra', 'gpt-6.2-astra', 'gpt-6.3-astra'])).toBe('gpt-6.3-astra')
+  })
+
+  it('falls back to GPT-6 Astra while the account does not list GPT-6.3 Astra yet', () => {
+    expect(resolveDefaultCliModel('codex', ['codex-auto-review', 'gpt-5.4', 'gpt-5.6-sol', 'gpt-6-astra'])).toBe('gpt-6-astra')
+    expect(resolveDefaultCliModel('codex', ['codex-auto-review', 'gpt-5.4', 'gpt-5.6-sol'])).toBe('gpt-5.4')
+    expect(resolveRetiredCliModelReplacement('codex', 'gpt-5.5', ['gpt-5.4', 'gpt-6-astra'])).toBe('gpt-6-astra')
+    // 远端把它也写进下架名单时不再当退路。
+    expect(resolveDefaultCliModel('codex', ['gpt-5.4', 'gpt-6-astra'], undefined, { codex: { retired: ['gpt-5.5', 'gpt-6-astra'] } })).toBe('gpt-5.4')
   })
 
   it('preserves an available model explicitly chosen by the user', () => {
@@ -145,6 +153,12 @@ describe('resolveCliModelUpgrade', () => {
     expect(resolveCliModelUpgrade('codex', 'claude-opus-5', ['claude-opus-5-5'])).toBeNull()
   })
 
+  it('never asks Codex configs on GPT-6 Astra or any other pick to move to GPT-6.3 Astra', () => {
+    expect(resolveCliModelUpgrade('codex', 'gpt-6-astra', ['gpt-6-astra', 'gpt-6.3-astra'])).toBeNull()
+    expect(resolveCliModelUpgrade('codex', 'gpt-6.2-astra', ['gpt-6.2-astra', 'gpt-6.3-astra'])).toBeNull()
+    expect(resolveCliModelUpgrade('codex', 'gpt-6.3-astra', ['gpt-6.3-astra'])).toBeNull()
+  })
+
   it('ignores model names that collide with object prototype keys', () => {
     expect(resolveCliModelUpgrade('claude', 'constructor', ['claude-opus-5-5'])).toBeNull()
     expect(resolveCliModelUpgrade('claude', '__proto__', ['claude-opus-5-5'])).toBeNull()
@@ -164,7 +178,8 @@ describe('cli model hints from the service status file', () => {
   it('lets the published table move the default while the bundled default stays a fallback', () => {
     const hints = { codex: { default: 'gpt-7' } }
     expect(resolveDefaultCliModel('codex', ['gpt-6-astra', 'gpt-7'], undefined, hints)).toBe('gpt-7')
-    // 账号分组里还没上新默认：退回程序自带的默认，不按字母序挑。
+    // 账号分组里还没上新默认：退回程序自带的默认，再退回只当退路的那个，不按字母序挑。
+    expect(resolveDefaultCliModel('codex', ['codex-auto-review', 'gpt-5.6-sol', 'gpt-6-astra', 'gpt-6.3-astra'], undefined, hints)).toBe('gpt-6.3-astra')
     expect(resolveDefaultCliModel('codex', ['codex-auto-review', 'gpt-5.6-sol', 'gpt-6-astra'], undefined, hints)).toBe('gpt-6-astra')
     expect(resolveDefaultCliModel('codex', ['gpt-6-astra', 'gpt-7'], 'gpt-6-astra', hints)).toBe('gpt-6-astra')
     expect(resolveDefaultCliModel('codex', ['gpt-6-astra', 'gpt-7'])).toBe('gpt-6-astra')
@@ -197,8 +212,10 @@ describe('cli model hints from the service status file', () => {
 
   it('offers the published default to configs still on a previous default, the bundled one included', () => {
     const hints = { codex: { default: 'gpt-7', previous: ['gpt-6.1-sol'] } }
-    expect(resolveCliModelUpgrade('codex', 'gpt-6-astra', ['gpt-6-astra', 'gpt-7'], hints)).toBe('gpt-7')
+    expect(resolveCliModelUpgrade('codex', 'gpt-6.3-astra', ['gpt-6.3-astra', 'gpt-7'], hints)).toBe('gpt-7')
     expect(resolveCliModelUpgrade('codex', 'gpt-6.1-sol', ['gpt-6.1-sol', 'gpt-7'], hints)).toBe('gpt-7')
+    // 只当退路的不劝换，远端换了默认也一样。
+    expect(resolveCliModelUpgrade('codex', 'gpt-6-astra', ['gpt-6-astra', 'gpt-7'], hints)).toBeNull()
     expect(resolveCliModelUpgrade('codex', 'gpt-6-astra', ['gpt-6-astra'], hints)).toBeNull()
     expect(resolveCliModelUpgrade('codex', 'gpt-7', ['gpt-7'], hints)).toBeNull()
     expect(resolveCliModelUpgrade('codex', 'gpt-6-astra', ['gpt-6-astra', 'gpt-7'])).toBeNull()
@@ -214,9 +231,19 @@ describe('cli model hints from the service status file', () => {
   })
 })
 
+describe('resolveListedCliModelDefault', () => {
+  it('names the default the account lists, falling back the way sign-in provisioning does but never guessing', () => {
+    expect(resolveListedCliModelDefault('codex', ['gpt-6-astra', 'gpt-6.3-astra', 'grok-4.7'])).toBe('gpt-6.3-astra')
+    expect(resolveListedCliModelDefault('codex', ['gpt-6-astra', 'grok-4.6', 'grok-4.7'])).toBe('gpt-6-astra')
+    expect(resolveListedCliModelDefault('codex', ['grok-4.6', 'grok-4.7'])).toBeNull()
+    expect(resolveListedCliModelDefault('codex', ['gpt-6-astra', 'gpt-7'], { codex: { default: 'gpt-7' } })).toBe('gpt-7')
+    expect(resolveListedCliModelDefault('claude', ['claude-opus-5', 'claude-sonnet-5-5'])).toBe('claude-opus-5')
+  })
+})
+
 describe('resolveCliModelDefault', () => {
   it('names the bundled default when no table was published', () => {
-    expect(resolveCliModelDefault('codex')).toBe('gpt-6-astra')
+    expect(resolveCliModelDefault('codex')).toBe('gpt-6.3-astra')
     expect(resolveCliModelDefault('claude', null)).toBe('claude-opus-5-5')
     expect(resolveCliModelDefault('grok', { codex: { default: 'gpt-7' } })).toBe('grok-4.6')
   })
@@ -306,7 +333,7 @@ describe('isNonInteractiveCliModel', () => {
   })
 
   it('ignores a remote default or previous model that cannot chat', () => {
-    expect(resolveCliModelDefault('codex', { codex: { default: 'gpt-image-2' } })).toBe('gpt-6-astra')
+    expect(resolveCliModelDefault('codex', { codex: { default: 'gpt-image-2' } })).toBe('gpt-6.3-astra')
     expect(resolveCliModelDefault('grok', { grok: { default: 'grok-imagine-image' } })).toBe('grok-4.6')
     const hints = { codex: { default: 'gpt-7', previous: ['text-embedding-3-large', 'gpt-6.1-sol'] } }
     expect(resolveDefaultCliModel('codex', ['gpt-6.1-sol', 'text-embedding-3-large'], undefined, hints)).toBe('gpt-6.1-sol')

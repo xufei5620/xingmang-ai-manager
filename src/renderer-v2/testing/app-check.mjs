@@ -1471,7 +1471,8 @@ test('Codex model lists leave out grok-4.6 while the Grok CLI still offers it', 
     await list.getByRole('radio', { name: 'grok-4.7' }).waitFor()
     const choices = await list.getByRole('radio').allTextContents()
     assert.equal(choices.length, 2)
-    assert.equal(choices.some((label) => label.includes('gpt-6-astra')), true)
+    // 这把密钥还没有 gpt-6.3-astra：「Codex 默认」标在登录自动配置会退回的 gpt-6-astra 上，换回 GPT 的那一项还在。
+    assert.equal(choices.some((label) => label.includes('gpt-6-astra') && label.includes('Codex 默认')), true)
     assert.equal(choices.some((label) => label.includes('grok-4.6')), false)
     await page.keyboard.press('Escape')
     await page.getByTestId('codex-other-models-dialog').waitFor({ state: 'hidden' })
@@ -10311,8 +10312,8 @@ async function openConfigAdvanced(page) {
 
 const defaultModelCases = [
   { tool: 'claude', provider: 'claude', model: 'claude-opus-5-5' },
-  { tool: 'codex', provider: 'codex', model: 'gpt-6-astra' },
-  { tool: 'codexDesktop', provider: 'codex', model: 'gpt-6-astra' },
+  { tool: 'codex', provider: 'codex', model: 'gpt-6.3-astra' },
+  { tool: 'codexDesktop', provider: 'codex', model: 'gpt-6.3-astra' },
   { tool: 'grok', provider: 'grok', model: 'grok-4.6' },
 ]
 // 没登录时欢迎页挡在前面（本机有 Key 也一样）。配好模型的工具走完使用步骤进首页再开配置；
@@ -10587,7 +10588,7 @@ test('configuration lists the current key models on open without changing the se
     await model.locator('option[value="gpt-6-astra"]').waitFor({ state: 'attached' })
     await expect(page.getByTestId('tool-detect-models')).toBeEnabled()
     assert.equal(await model.inputValue(), 'fixture-model')
-    assert.deepEqual(await model.locator('option').evaluateAll((options) => options.map((option) => option.value)), ['codex-auto-review', 'gpt-6-astra', 'fixture-model'])
+    assert.deepEqual(await model.locator('option').evaluateAll((options) => options.map((option) => option.value)), ['codex-auto-review', 'gpt-6-astra', 'gpt-6.3-astra', 'fixture-model'])
     const calls = await page.evaluate((from) => window.v2Test.calls.slice(from), start)
     const reads = calls.filter((entry) => entry.method === 'listConfiguredModels').map((entry) => entry.args)
     assert.ok(reads.length >= 1)
