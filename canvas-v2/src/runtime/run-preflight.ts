@@ -36,7 +36,7 @@ const assetInputKinds = new Set(['image-input', 'video-input', 'audio-input'])
 export const dramaParseMaximumRequestCount = 2
 
 /** 运行前检查里，上次的结果还在、之后没改过的付费节点那一行。 */
-export const keptResultReason = '上次的结果还在，之后也没改过，通常直接用上次的，不扣费；对不上才重新生成（会扣费）'
+export const keptResultReason = '已有上次结果且未修改，通常沿用上次结果，不会产生扣费；如与上次不一致将重新生成（会产生扣费）'
 
 export type CanvasPreflightSeverity = 'info' | 'warning' | 'blocking'
 export type CanvasPreflightAction = 'execute' | 'cached' | 'skip' | 'blocked'
@@ -407,7 +407,7 @@ export function buildCanvasRunPreflight(input: CanvasRunPreflightInput): CanvasR
   if (webSearchRequestCount > 0) {
     const scope = input.scope
     const repeatsTargetSearch = scope.kind === 'to-node' && items.some((item) => item.nodeId === scope.nodeId && item.action === 'execute' && item.webSearch)
-    warnings.push(`其中 ${webSearchRequestCount} 个文字节点要联网搜索，每个最多搜一次，可能另算搜索费用，价格以来源为准。${repeatsTargetSearch ? '选中的节点会重新搜索；前面的节点输入没变就用上次的搜索结果' : '输入跟上次一样的直接用上次的搜索结果'}，不会重新联网`)
+    warnings.push(`其中 ${webSearchRequestCount} 个文字节点需联网搜索，每个节点最多搜索一次，可能另行收取搜索费用，价格以所选来源为准。${repeatsTargetSearch ? '选中的节点将重新搜索；之前的节点输入未变时沿用上次的搜索结果' : '输入未变的节点沿用上次的搜索结果'}，不会重新联网`)
   }
   if (paidRequestCount > 0) warnings.push(`本次最多产生 ${paidRequestCount} 次付费生成；已发出但未返回结果的请求不会自动重发`)
   if (cacheHitCount > 0) warnings.push(`${cacheHitCount} 个节点沿用上次结果`)

@@ -135,11 +135,11 @@ describe('web search preflight and late-result matching', () => {
     expect(result.canStart).toBe(true)
     expect(result.items.find((item) => item.nodeId === 'next')?.reason).toBe('此节点将重新生成，会产生扣费')
     expect(result.items.find((item) => item.nodeId === 'search')?.reason).toBe('输入与上次相同时沿用上次结果，否则重新生成（会产生扣费）')
-    expect(result.warnings.join(' ')).toContain('选中的节点会重新搜索；前面的节点输入没变就用上次的搜索结果，不会重新联网')
+    expect(result.warnings.join(' ')).toContain('选中的节点将重新搜索；之前的节点输入未变时沿用上次的搜索结果，不会重新联网')
     const selection = buildCanvasRunPreflight({ graph: value, scope: { kind: 'selection', nodeIds: ['next'] }, imageModels: [], videoModels: [], textModels: ['gpt-4.1'] })
     expect(selection.items.every((item) => !item.reason?.includes('这个节点重新生成'))).toBe(true)
-    expect(selection.warnings.join(' ')).not.toContain('选中的节点会重新搜索')
-    expect(selection.warnings.join(' ')).toContain('输入跟上次一样的直接用上次的搜索结果，不会重新联网')
+    expect(selection.warnings.join(' ')).not.toContain('选中的节点将重新搜索')
+    expect(selection.warnings.join(' ')).toContain('输入未变的节点沿用上次的搜索结果，不会重新联网')
   })
   it('does not promise a paid rerun for local, disabled or blocked to-node targets', () => {
     const local: CanvasRunGraph = { nodes: [{ id: 'local', kind: 'prompt', definitionVersion: 1, data: { prompt: 'Body', model: '' } }], edges: [] }
@@ -153,7 +153,7 @@ describe('web search preflight and late-result matching', () => {
       const result = buildCanvasRunPreflight({ graph: value, scope: { kind: 'to-node', nodeId: 'search' }, imageModels: [], videoModels: [], textModels: ['gpt-4.1'] })
       expect(result.items[0].action).toBe(disabled ? 'skip' : 'blocked')
       expect(result.items[0].reason).not.toContain('这个节点重新生成')
-      expect(result.warnings.join(' ')).not.toContain('选中的节点会重新搜索')
+      expect(result.warnings.join(' ')).not.toContain('选中的节点将重新搜索')
     }
   })
 })
