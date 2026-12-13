@@ -52,6 +52,7 @@ import {
 } from './install-cancellation'
 import { buildMacosCodexAppLaunchPlan, probeMacosCodexRunning, type inspectMacosCodexApp, type MacosCodexAppInspection } from './macos-codex-app'
 import {
+  codexDesktopReadsStartupGateSafely,
   formatCodexStartupMacArgument,
   formatCodexStartupWindowsArgument,
   noCodexDesktopStartupRoute,
@@ -3693,15 +3694,24 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
 
   /**
    * launchArgumentsUsable = 这次会拉起新进程，启动参数生效。没接 prepareStartupRoute 时照旧只连加速。
-   * chineseByRuntimePatch = 这次会打中文补丁，见 CodexDesktopStartupRouteContext。
-   * 出什么错都按「不带参数」打开：这一步同样是加分项。
+   * chineseByRuntimePatch = 这次会打中文补丁；desktopVersion = 要拉起的那一版，打补丁时用来判断读开关卡不卡，
+   * 见 CodexDesktopStartupRouteContext。出什么错都按「不带参数」打开：这一步同样是加分项。
    */
-  async function prepareStartupBeforeLaunch(launchArgumentsUsable: boolean, chineseByRuntimePatch = false): Promise<CodexDesktopStartupRoute> {
+  async function prepareStartupBeforeLaunch(
+    launchArgumentsUsable: boolean,
+    chineseByRuntimePatch = false,
+    desktopVersion: string | null = null,
+  ): Promise<CodexDesktopStartupRoute> {
     if (!prepareStartupRoute) {
       await connectAccelerationBeforeLaunch()
       return noCodexDesktopStartupRoute
     }
-    try { return await prepareStartupRoute(chineseByRuntimePatch ? { launchArgumentsUsable, chineseByRuntimePatch } : { launchArgumentsUsable }) }
+    const context: CodexDesktopStartupRouteContext = { launchArgumentsUsable }
+    if (chineseByRuntimePatch) {
+      context.chineseByRuntimePatch = true
+      if (codexDesktopReadsStartupGateSafely(desktopVersion)) context.startupGateSafe = true
+    }
+    try { return await prepareStartupRoute(context) }
     catch { return noCodexDesktopStartupRoute }
   }
 
@@ -3795,7 +3805,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     // 重启也在关掉旧窗口之前准备好，免得客户对着一片空白多等。
     const shouldInjectChinese = Boolean(launchOptions.injectChinese)
       && needsFreshActivation
-    const startupRoute = await prepareStartupBeforeLaunch(needsFreshActivation, shouldInjectChinese)
+    const startupRoute = await prepareStartupBeforeLaunch(needsFreshActivation, shouldInjectChinese, desktopApp.version)
     const startupArguments = startupRoute.kind === 'none'
       ? ''
       : formatCodexStartupWindowsArgument(startupRoute.hostResolverRules)

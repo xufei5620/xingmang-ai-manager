@@ -135,8 +135,8 @@ export function permitsShadowedCodexRepair(
 }
 
 /**
- * 老客户的 Codex 权限要不要这一次换成完整访问（yoyo 12-13「老客户也改」）：来源记录说这份配置是第 9 版模板
- * 以前星芒写的才换。没有记录（客户自己的配置、记录丢了）不换；已经是第 9 版的不再换，客户换完以后改回去的
+ * 老客户的 Codex 权限要不要这一次换成完整访问（yoyo 12-13「老客户也改」）：来源记录说这份配置是第 10 版模板
+ * 以前星芒写的才换。没有记录（客户自己的配置、记录丢了）不换；已经是第 10 版的不再换，客户换完以后改回去的
  * 星芒不再动。换哪几个值由 config-files.ts 的 widenLegacyCodexRelayPermissions 决定。
  */
 export function withLegacyPermissionWidening(

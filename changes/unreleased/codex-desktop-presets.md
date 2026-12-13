@@ -15,11 +15,11 @@
   权限两项正好是星芒以前写的那一对（「按请求」或没写、「工作空间写入」或没写）就换成新的一对，只换这一次
   （`widenLegacyCodexRelayPermissions`，调用方按记录传 `codexWidenLegacyPermissions`，`config-save-service.ts` 的
   `withLegacyPermissionWidening`）；有一项是客户挑的别的值（只读、不信任时才问……）或写了权限配置档的两项都不动。客户自己选的
-  「按请求」跟星芒写的分不开，也会被换掉；换完记录到第 9 版，客户再改回去星芒不再动。没有来源记录的配置不换。
+  「按请求」跟星芒写的分不开，也会被换掉；换完记录到第 10 版，客户再改回去星芒不再动。没有来源记录的配置不换。
   DeepSeek 开放平台来源、官方账号重置那份照旧。
   手机遥控每轮自己带「按请求」，接着桌面端的对话也降回手机那一档，不受影响。
 - 每个键只在缺省时写，客户写过的（哪怕是 false、别的档位、旧写法的 `[features] web_search_request` / `web_search_cached`、
-  `[tools] web_search = true/false`）不动；随机输入测试钉住。`relayTemplateRevision` 8 → 9：老客户下次开机（Codex 没开着时）补一次，先备份。
+  `[tools] web_search = true/false`）不动；随机输入测试钉住。`relayTemplateRevision` 9 → 10（第 9 版是 #2371 的统计开关）：老客户下次开机（Codex 没开着时）补一次，先备份。
 - 中转探测（`probe-cli-relay.cjs`）Codex 多跑一轮 Max 档（名单里第一个带 max 的菜单型号，现在是 gpt-6.3-astra，请求里原样发
   `reasoning.effort = "max"`），探测配置跟模板一样带 `web_search = "live"`。
 - 中转探测另加一节「中转接不接得住 GPT-6.x 的网页搜索」（yoyo「加搜索探测」）：照 0.177.3 发的样子直接发一次

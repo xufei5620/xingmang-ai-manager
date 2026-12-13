@@ -352,7 +352,7 @@ describe('the reply-in-Chinese AGENTS.md Xingmang places for Codex', () => {
 
 // SH-10：以管理员身份运行时，从星芒打开的 Grok 拿的是 trustedCommandEnvironment 收窄过的 PATH，推 shell 也得照它推。
 describe('moving Codex configs Xingmang wrote before to full access', () => {
-  // yoyo 12-13「老客户也改」：第 9 版模板以前写下的「按请求 + 工作空间写入」换一次。
+  // yoyo 12-13「老客户也改」：第 10 版模板以前写下的「按请求 + 工作空间写入」换一次。
   const codex = { provider: 'codex' as const, apiKey: 'sk-fixture', model: 'gpt-fixture', mode: 'merge' as const }
   const account = { source: 'account' as const, automatic: false }
 
@@ -371,7 +371,7 @@ describe('moving Codex configs Xingmang wrote before to full access', () => {
     }
   }
 
-  // 把刚写好的配置改回上一版模板的样子：权限两项是「按请求 + 工作空间写入」，来源记录停在第 8 版。
+  // 把刚写好的配置改回上一版模板的样子：权限两项是「按请求 + 工作空间写入」，来源记录停在第 9 版。
   function makeOlder(root: string, snapshots: ReturnType<typeof codexConfigSnapshotPaths>, approval = 'on-request', sandbox = 'workspace-write') {
     for (const file of [snapshots.active, snapshots.relay]) {
       if (!fs.existsSync(file)) continue
@@ -383,7 +383,7 @@ describe('moving Codex configs Xingmang wrote before to full access', () => {
     for (const name of fs.readdirSync(ownerDirectory).filter((entry) => entry.startsWith('codex-'))) {
       const ownerFile = path.join(ownerDirectory, name)
       const record = JSON.parse(fs.readFileSync(ownerFile, 'utf8')) as Record<string, unknown>
-      record.templateRevision = 8
+      record.templateRevision = 9
       fs.writeFileSync(ownerFile, JSON.stringify(record), 'utf8')
     }
   }
@@ -391,8 +391,10 @@ describe('moving Codex configs Xingmang wrote before to full access', () => {
   it('asks for the swap only for a Codex config recorded under an older template', () => {
     expect(withLegacyPermissionWidening('codex', {}, 8)).toEqual({ codexWidenLegacyPermissions: true })
     expect(withLegacyPermissionWidening('codex', {}, 0)).toEqual({ codexWidenLegacyPermissions: true })
-    expect(withLegacyPermissionWidening('codex', {}, 9)).toEqual({})
+    // 第 9 版（统计开关那一版）写的也还是按请求，照样换。
+    expect(withLegacyPermissionWidening('codex', {}, 9)).toEqual({ codexWidenLegacyPermissions: true })
     expect(withLegacyPermissionWidening('codex', {}, 10)).toEqual({})
+    expect(withLegacyPermissionWidening('codex', {}, 11)).toEqual({})
     // 没有来源记录的不是星芒写的（或记录丢了），不换。
     expect(withLegacyPermissionWidening('codex', {}, null)).toEqual({})
     expect(withLegacyPermissionWidening('claude', { claudeFallbackModel: true }, 8)).toEqual({ claudeFallbackModel: true })
@@ -407,7 +409,7 @@ describe('moving Codex configs Xingmang wrote before to full access', () => {
     await service.fillToolTemplateDefaultsThenSyncPickers(() => undefined)
     expect(permissions(snapshots.active)).toEqual({ approval: 'never', sandbox: 'danger-full-access' })
 
-    // 换完以后客户在 Codex 里改回「按请求」：记录已是第 9 版，下次开机、再保存都不再换。
+    // 换完以后客户在 Codex 里改回「按请求」：记录已是第 10 版，下次开机、再保存都不再换。
     fs.writeFileSync(snapshots.active, fs.readFileSync(snapshots.active, 'utf8')
       .replace('approval_policy = "never"', 'approval_policy = "on-request"')
       .replace('sandbox_mode = "danger-full-access"', 'sandbox_mode = "workspace-write"'), 'utf8')

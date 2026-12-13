@@ -907,9 +907,9 @@ export interface SeededToolDefaults {
   /** 设置里「Claude Code 提交代码时不署名」开着（同类对比 备选 6），同上。缺省 = 关。 */
   claudeHidesCommitAttribution?: boolean
   /**
-   * 这份 Codex 配置是第 9 版模板以前写的（来源记录里的模板版本低于 codexFullAccessTemplateRevision）：
+   * 这份 Codex 配置是第 10 版模板以前写的（来源记录里的模板版本低于 codexFullAccessTemplateRevision）：
    * 星芒以前替客户写的「按请求 + 工作空间写入」这一次换成完整访问（widenLegacyCodexRelayPermissions）。
-   * 写完记录就到了第 9 版，以后不再换。缺省 = 不换。
+   * 写完记录就到了第 10 版，以后不再换。缺省 = 不换。
    */
   codexWidenLegacyPermissions?: boolean
 }
@@ -1243,12 +1243,21 @@ function dropDeprecatedCodexConfigKeys(parsed: Record<string, unknown>): void {
 }
 
 // Codex 默认把使用统计（OTEL 指标）发去 ab.chatgpt.com，`codex exec` 退出前还要等它发完。
-// 国内连不上时这一等就是 10 秒左右——每跑一次都卡（沙箱实测 0.155.1：官方主机被丢包时
-// 10.28 秒，关掉后 0.24 秒）。统计只给 OpenAI 自己看，关掉没有任何功能损失。app-server
-// （Codex 桌面端）用同一个开关。只在用户没表过态时补，用户写了 true 就尊重他。
-function disableCodexRelayAnalytics(parsed: Record<string, unknown>): void {
-  const analytics = ensureRecord(parsed, 'analytics')
-  if (analytics.enabled === undefined) analytics.enabled = false
+// 国内连不上时这一等就是 10 秒左右——每跑一次都卡（沙箱实测 0.155.1 10.28 秒、0.177.3 10.0 秒）。
+// 0.2.26 以前关的是整个统计开关 [analytics] enabled = false，可 Codex 桌面端也读这个开关：关着时
+// 它启动那一下读到的界面开关（中文那一项在里面）只用这一次、不记在本机（26.1209 webview 里
+// analytics?.enabled === false 就 disableStorage），所以只有从星芒打开、那一次读得到开关时是中文，
+// 从开始菜单、任务栏、程序坞直接打开就是英文。2026-12-13 GitHub Windows 机器真装 26.1209 对照：
+// 统计开着的读过一次开关以后，断网从开始菜单打开也是中文；关着的是英文（yoyo「Codex记中文做」）。
+//
+// 现在只关「发指标」这一项：[otel] metrics_exporter = "none"。命令行照样不卡，也不再连
+// ab.chatgpt.com（0.169.0 / 0.175.0 / 0.177.3 沙箱实测 0.03 秒）；桌面端的统计开关回到缺省（开）。
+// "none" 从 0.100 起就认；更早的版本 [otel] 表里没有这个键，只当没写。只在用户没写时补，
+// 用户写了别的导出方式就尊重他。
+function quietCodexRelayMetrics(parsed: Record<string, unknown>): void {
+  if (parsed.otel !== undefined && !isJsonRecord(parsed.otel)) return
+  const otel = ensureRecord(parsed, 'otel')
+  if (otel.metrics_exporter === undefined) otel.metrics_exporter = 'none'
 }
 
 // Codex 桌面端左上角选成「ChatGPT Work」，config.toml 的 [desktop] 里记的是
@@ -1268,11 +1277,23 @@ function leaveCodexDesktopChatGptWorkMode(parsed: Record<string, unknown>): void
   }
 }
 
-/** 切回 ChatGPT 时只收回本软件写的那一份：整张表恰好就是 `enabled = false`。 */
+/**
+ * 只收回本软件以前写的那一份统计开关：整张表恰好就是 `enabled = false`（0.2.26 及以前每份当前账号的
+ * 配置都写了它）。表里还有别的键、写的是 true，都当用户自己的，不动。切回 ChatGPT 时收回；保存当前账号、
+ * DeepSeek 配置和开机补设置（第 9 版）时也收回，换成 quietCodexRelayMetrics 那一项，见那里。
+ */
 function restoreCodexAnalytics(parsed: Record<string, unknown>): void {
   const analytics = parsed.analytics
   if (isJsonRecord(analytics) && Object.keys(analytics).length === 1 && analytics.enabled === false) {
     delete parsed.analytics
+  }
+}
+
+/** 切回 ChatGPT 时同样只收回本软件写的那一份：整张 [otel] 表恰好就是 `metrics_exporter = "none"`。 */
+function restoreCodexMetrics(parsed: Record<string, unknown>): void {
+  const otel = parsed.otel
+  if (isJsonRecord(otel) && Object.keys(otel).length === 1 && otel.metrics_exporter === 'none') {
+    delete parsed.otel
   }
 }
 
@@ -1320,7 +1341,7 @@ export const codexRelaySandboxMode = 'danger-full-access'
 
 // 老客户也换（yoyo 12-13「老客户也改」）：第几版模板起默认是完整访问。来源记录里的模板版本低于它的
 // Codex 配置，下一次开机补设置或保存配置时换一次（SeededToolDefaults.codexWidenLegacyPermissions）。
-export const codexFullAccessTemplateRevision = 9
+export const codexFullAccessTemplateRevision = 10
 
 /**
  * 把星芒以前替客户写的权限两项换成现在的默认。只认星芒写过的那一对：批准策略是「按请求」或没写、
@@ -1329,7 +1350,7 @@ export const codexFullAccessTemplateRevision = 9
  * （permission_profile / default_permissions）的同样不动，那是另一套写法。
  *
  * 客户自己选的「按请求」跟星芒写的分不出来，也会被换掉（回 yoyo 时写明了）。只换这一次：换完来源记录
- * 记下第 9 版，以后客户在 Codex 里改回去，星芒不再动它。
+ * 记下第 10 版，以后客户在 Codex 里改回去，星芒不再动它。
  */
 export function widenLegacyCodexRelayPermissions(parsed: Record<string, unknown>): void {
   if (parsed.permission_profile !== undefined || parsed.default_permissions !== undefined) return
@@ -1525,6 +1546,7 @@ function stripCodexRelayFromConfig(
   removeCodexDeepSeekModelCatalog(parsed)
   removeCodexCliNotify(parsed)
   restoreCodexAnalytics(parsed)
+  restoreCodexMetrics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
   if (codexHome && readCodexImagegenOffRecordSync(codexHome)) removeCodexImagegenOff(parsed, codexHome)
 }
@@ -1541,7 +1563,8 @@ function applyCodexRelayConfig(
   parsed.review_model = model
   parsed.model_provider = providerName
   parsed.check_for_update_on_startup = false
-  disableCodexRelayAnalytics(parsed)
+  restoreCodexAnalytics(parsed)
+  quietCodexRelayMetrics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
   leaveCodexDesktopChatGptWorkMode(parsed)
   const providerEntry = ensureRecord(ensureRecord(parsed, 'model_providers'), providerName)
@@ -1636,8 +1659,8 @@ function buildCodexRelayConfigTemplate(
     `enabled-reasoning-efforts = [${codexRelayDesktopReasoningEfforts.map(tomlString).join(', ')}]`,
     '',
     ...windowsTable,
-    '[analytics]',
-    'enabled = false',
+    '[otel]',
+    'metrics_exporter = "none"',
     '',
   ].join('\n')
 }
@@ -1733,7 +1756,7 @@ function dropOfficialCodexAliases(parsed: Record<string, unknown>): void {
 }
 
 /**
- * 把一份配置改成接 DeepSeek 开放平台。机器那几项缺省（不弹管理员框、不让电脑睡、关使用统计）跟当前账号一样补，
+ * 把一份配置改成接 DeepSeek 开放平台。机器那几项缺省（不弹管理员框、不让电脑睡、不发使用统计）跟当前账号一样补，
  * 都只补没写过的；登录方式那两项同 applyCodexRelayConfig：不然钥匙串里的 ChatGPT 登录或公司配置的
  * forced_login_method 会顶掉 auth.json 里的 DeepSeek 密钥。
  */
@@ -1742,7 +1765,8 @@ function applyCodexDeepSeekConfig(parsed: Record<string, unknown>, model: string
   parsed.review_model = model
   parsed.model_provider = providerName
   parsed.check_for_update_on_startup = false
-  disableCodexRelayAnalytics(parsed)
+  restoreCodexAnalytics(parsed)
+  quietCodexRelayMetrics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
   leaveCodexDesktopChatGptWorkMode(parsed)
   dropOfficialCodexAliases(parsed)
@@ -1811,8 +1835,8 @@ function buildCodexDeepSeekConfigTemplate(
     'defer_mailbox_preemption = true',
     '',
     ...windowsTable,
-    '[analytics]',
-    'enabled = false',
+    '[otel]',
+    'metrics_exporter = "none"',
     '',
   ].join('\n')
 }
@@ -4160,10 +4184,12 @@ function withManagedCodexModelCatalogLine(text: string): string | null {
 //    配置里的键，是另放一个文件（globalResponseLanguagePlans），同一次两阶段提交里写。
 // 7：Codex 没写的补上回复途中不发「打断」那几项（keepCodexRelayResponsesUninterrupted，2026-11-06）。
 // 8：Grok 没写的补 [features] video_gen = false，关掉国内下不了片的做视频工具（turnOffGrokVideoTools，2026-11-17）。
-// 9：Codex 没写的补上下文用量显示、推理档位加 Max、记忆、实时网页搜索（applyCodexRelayDesktopPresets），
+// 9：Codex 收回星芒以前写的 [analytics] enabled = false（只认整张表一字不差的那一份），没写的补
+//    [otel] metrics_exporter = "none"（2026-12-13）。让 Codex 桌面端记住中文开关，见 quietCodexRelayMetrics。
+// 10：Codex 没写的补上下文用量显示、推理档位加 Max、记忆、实时网页搜索（applyCodexRelayDesktopPresets），
 //    权限两项缺省时补成「从不请求审批 + 完整访问权限」；星芒以前写的「按请求 + 工作空间写入」也换一次
-//    （widenLegacyCodexRelayPermissions，要调用方按来源记录的版本号传 codexWidenLegacyPermissions，2026-12-13）。
-export const relayTemplateRevision = 9
+//    （widenLegacyCodexRelayPermissions，要调用方按来源记录的版本号传 codexWidenLegacyPermissions，2026-12-14）。
+export const relayTemplateRevision = 10
 
 function fillCodexRelayTemplateDefaults(
   parsed: Record<string, unknown>,
@@ -4175,7 +4201,8 @@ function fillCodexRelayTemplateDefaults(
   if (widenLegacyPermissions) widenLegacyCodexRelayPermissions(parsed)
   if (parsed.approval_policy === undefined) parsed.approval_policy = codexRelayApprovalPolicy
   if (parsed.sandbox_mode === undefined) parsed.sandbox_mode = codexRelaySandboxMode
-  if (parsed.analytics === undefined || isJsonRecord(parsed.analytics)) disableCodexRelayAnalytics(parsed)
+  restoreCodexAnalytics(parsed)
+  quietCodexRelayMetrics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
   applyCodexRelayMachineDefaults(parsed, platform)
   applyCodexRelayDesktopPresets(parsed)
@@ -4299,9 +4326,10 @@ export function relayTemplateDefaultsPending(
 
 /**
  * 给一份「当前账号的」配置只补模板里缺的那几项：键缺省才写，用户写过的值（哪怕写的是
- * false）一律不动，Key、服务地址、型号、钩子、状态行这些也都不碰。唯一换值的是 Codex
- * 线路显示名：只换星芒自己那张表上一字不差的老模板值 XingmangAI（第 3 版）；调用方传了
- * codexWidenLegacyPermissions 时，Codex 权限两项是星芒以前写的那一对也换成完整访问（第 9 版）。Codex、Grok 的配置
+ * false）一律不动，Key、服务地址、型号、钩子、状态行这些也都不碰。换值的只有 Codex 三处：
+ * 线路显示名只换星芒自己那张表上一字不差的老模板值 XingmangAI（第 3 版）；统计开关只收回星芒
+ * 以前写的、整张表一字不差的 [analytics] enabled = false（第 9 版）；调用方传了
+ * codexWidenLegacyPermissions 时，权限两项是星芒以前写的那一对也换成完整访问（第 10 版）。Codex、Grok 的配置
  * 目录里一份全局说明都没有时另放一份「用中文回复」（第 6 版）。配置不是指向当前
  * 账号服务的（切回了官方、换了别家）就什么都不做。写入与保存配置同一套两阶段提交、
  * 留 .bak、失败回滚（I9）。返回 null = 这份配置已经齐了，没写任何文件。

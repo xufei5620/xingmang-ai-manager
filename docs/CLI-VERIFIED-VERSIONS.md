@@ -185,12 +185,12 @@ Claude Code 的 `fallbackModel`（settings.json，型号数组，最多认三个
 | Gemini 后台功能用的型号 | `modelConfigs.customOverrides` | 联网搜索、读网页、压缩、子代理、会话摘要、Auto 各自写死 Google 官方型号名 | 这批官方型号名统一改写成当前配的中转型号（只在星芒来源下写，切回官方删掉） | 中转没有这些型号时，这些功能默默重试几分钟后失败 |
 | Grok 画图与视频工具的地址 | `~/.grok/config.toml` 的 `[endpoints] xai_api_base_url` | `https://api.x.ai/v1` | 与对话同一个中转地址 | 这几个工具带的是同一把 `api_key`，不改就把中转 Key 发给 xAI 官方，国内还要卡 120 秒 |
 | Grok 的做视频工具（K5） | `~/.grok/config.toml` 的 `[features] video_gen` | 开（`image_to_video`、`reference_to_video`） | `false`（用户写过就不动；切回官方不收回，认不出是不是我们写的；2026-11-17 起） | 中转做好以后回的是 xAI 自己的视频地址（`vidgen.x.ai`），Grok 在客户电脑上直连它下载；`x.ai` 在国内连不上，默认一条视频扣约 3.84 美元却拿不到片，中转算成功、不退钱。yoyo 定「关视频」，等服务端能把结果地址换成 xm 的再打开 |
-| Codex 的使用统计 | `~/.codex/config.toml` 的 `[analytics] enabled` | 开（发往 `ab.chatgpt.com`） | `false`（用户写过就不动；切回 ChatGPT 且没有官方快照时收回） | 国内连不上，`codex exec` 每次退出前要等约 10 秒 |
+| Codex 的使用统计 | `~/.codex/config.toml` 的 `[otel] metrics_exporter`；`[analytics] enabled` 不写 | 发指标（往 `ab.chatgpt.com`）；统计开关开 | `"none"`（用户写过就不动；切回 ChatGPT 且没有官方快照时，整张表恰好是这一行才收回）。0.2.26 及以前写的是 `[analytics] enabled = false`，2026-12-13 起改掉：整张表恰好是那一行的，保存配置和开机补设置（模板第 9 版）时收回 | 国内连不上，`codex exec` 每次退出前要等约 10 秒；关整个统计开关会让 Codex 桌面端不记中文开关，从开始菜单打开是英文（见下方「Codex 0.177.3 的使用统计」） |
 | Codex 干活时不让电脑睡 | `~/.codex/config.toml` 的 `[features] prevent_idle_sleep` | 关（0.156.1 实验功能） | `true`（用户写过就不动；切回 ChatGPT 不收回） | 只在一轮进行中生效；笔记本跑长任务睡着，连接断了这一轮就白扣 |
 | Codex 的后台服务 | `~/.codex/config.toml` 的 `[features] daemon_auto_start`；从本软件打开时另带 `--no-daemon`（已装 ≥ 0.156.0） | 0.157.0 起开：交互会话自动拉起多窗口共享用的后台服务，退出 Codex 后仍常驻 | `false`（用户写过就不动；切回 ChatGPT 不收回） | 低配电脑上是没人要的常驻开销；Windows 上外层 Job Object 不许脱离时直接报错退出。`codex agents` 自己会按需拉起服务，不受影响；0.155.x 只在日志记一行未知键 |
 | Codex 的型号名单 | `~/.codex/config.toml` 顶层的 `model_catalog_json`，指向同目录的 `xingmang-models.json` | 只用二进制自带的名单（桌面端自带的 Codex 常比命令行旧，26.930 那批没有 GPT-6.1 Sol） | 随包官方名单里当前 Key 能用的那几项，原样照抄（用户自己设过就不动；命令行低于名单要求的版本、桌面端早于 26.917 那批不写；切回 ChatGPT 收回） | 不写的话中转开了新型号，桌面端菜单里也选不到；见 `docs/CODEX-ACCOUNT-CONFIG.md`「型号名单」 |
 | Codex 在 Windows 上的沙箱档位 | `~/.codex/config.toml` 的 `[windows] sandbox`（只在 Windows 上写） | 未设：第一次跑命令弹英文沙箱设置，推荐档还要一次管理员确认 | `"unelevated"`（用户写过就不动；切回 ChatGPT 不收回） | `sandbox_mode` 仍是 `workspace-write`，只是换成不需要提权的实现；按 0.156.1 源码（`tui/src/app/platform_actions.rs`）配了档位就不再弹引导，**Windows 真机没验证** |
-| Codex 的审批与沙箱 | `~/.codex/config.toml` 顶层的 `approval_policy` / `sandbox_mode` | 按目录信任决定，桌面端每次改动都要点批准 | `"never"` / `"danger-full-access"`（2026-12-13 起，yoyo 亲手打「同意Codex默认完整访问」；用户写过就不动；以前星芒写的 `on-request` / `workspace-write` 那一对按 yoyo「老客户也改」换一次，见下「老客户的配置怎么跟上这张表」第 9 版；切回 ChatGPT 不收回） | 放宽安全：AI 不问就能改电脑上的文件、联网、装东西。手机遥控每轮自己带 `on-request`，不受影响 |
+| Codex 的审批与沙箱 | `~/.codex/config.toml` 顶层的 `approval_policy` / `sandbox_mode` | 按目录信任决定，桌面端每次改动都要点批准 | `"never"` / `"danger-full-access"`（2026-12-13 起，yoyo 亲手打「同意Codex默认完整访问」；用户写过就不动；以前星芒写的 `on-request` / `workspace-write` 那一对按 yoyo「老客户也改」换一次，见下「老客户的配置怎么跟上这张表」第 10 版；切回 ChatGPT 不收回） | 放宽安全：AI 不问就能改电脑上的文件、联网、装东西。手机遥控每轮自己带 `on-request`，不受影响 |
 | Codex 桌面端的显示与推理档位 | `~/.codex/config.toml` 的 `[desktop] show-context-window-usage` / `enabled-reasoning-efforts` | 不显示上下文用量；档位清单没有 Max（26.1209：low…xhigh、ultra、persistent） | `true`；`["low", "medium", "high", "xhigh", "max", "ultra"]`（用户写过就不动；切回 ChatGPT 不收回） | 「可用推理级别」那一行要 OpenAI 的开关服务点头才显示，星芒密钥客户多半看不到、自己加不了 Max；不写 persistent，没登 ChatGPT 时桌面端自己补 |
 | Codex 记忆与网页搜索 | `~/.codex/config.toml` 的 `[features] memories`、顶层 `web_search` | 记忆关；网页搜索缓存（完整访问时 Codex 自己升成实时） | `true`；`"live"`（用户写过就不动，旧写法 `[features] web_search_request` / `web_search_cached`、`[tools] web_search = true/false` 也算写过；切回 ChatGPT 不收回） | 记忆开了以后第一次启动就有一条 gpt-6.1-terra 的整理请求（请求头 `x-openai-memgen-request`），之后每次启动挑最多 2 个闲置 6 小时以上的旧对话用 gpt-6-luna 总结，走客户密钥扣费，失败不影响回答；GPT-5.5 这类在对话请求里带托管的 `web_search`；GPT-6.x 这一代（Responses Lite）改由 Codex 自己的 `web.run` 另发 `POST {base_url}/alpha/search`（new-api rc.22 起有这条路由，按一次 `web_search_preview` 计费，只有 Codex、Sub2API、NewAPI、自定义这几类渠道接得住）。两条都是 0.177.3 连假中转看过，中转上真搜没演过 |
 | Claude 里别家中转留下的设置 | `~/.claude/settings.json` 的 `env.ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` / `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` 与顶层 `apiKeyHelper` | 用户自己写的，原样生效 | 接当前账号时挪进 `~/.claude/xingmang-claude-foreign-settings.json`，切回官方原样放回（当时已有同名项就不覆盖） | 它们会顶掉当前账号的 Key 或型号，界面却显示正常（全面检测 Q7） |
@@ -287,6 +287,16 @@ Claude Code 的 `fallbackModel`（settings.json，型号数组，最多认三个
   连 `ab.chatgpt.com`。TUI 退出从约 1.3 秒降到约 0.9 秒。app-server 默认不开统计，只有桌面端这类
   第一方客户端用 `--analytics-default-enabled` 拉起时才开，而 `enabled = false` 能压过这个参数。
   请求体不受影响。
+- **Codex 0.177.3 的使用统计、桌面端记不记中文开关 —— 跑起来看到了**（2026-12-13）。沙箱里出网代理把外网全部
+  黑洞，跑 `codex exec`：统计开着（不写 `[analytics]` 或写 `true`）回完话后还要卡 10.0 秒；`enabled = false` 0.03 秒；
+  统计开着但加上 `[otel] metrics_exporter = "none"` 0.02～0.03 秒，而且一条外网连接都没有。0.169.0、0.175.0 加
+  `"none"` 也都是 0.03 秒。`"none"` 从 0.100 起就认（`OtelExporterKind` 的 `None`，kebab-case）；0.90 及更早的
+  `[otel]` 表里没有 `metrics_exporter` 这个键，只当没写。桌面端 26.1209 的 webview 只看
+  `config.analytics?.enabled !== false`：关着就给 Statsig 设 `disableStorage`，启动那一下读到的界面开关
+  （72216192 `enable_i18n`）不记在本机。GitHub `windows-latest` 真装 26.1209 对照：联网打开一次后挡掉
+  `ab.chatgpt.com`、像开始菜单那样不带参数打开，统计开着的是中文，关着的是英文。所以模板只关发指标、不关统计开关。
+  **抬 Codex 版本或桌面端出新版时要重新核**：webview 里 `disableStorage:!0,loggingEnabled:"disabled"` 那段还在不在、
+  `codex exec` 加 `"none"` 还卡不卡。
 - **Grok 1.0.44 Windows 版跑钩子用哪个 shell —— 只读了程序里的字符串，没在真机跑过**。源码路径
   `crates/codegen/xai-grok-config/src/shell.rs`：环境变量 `GROK_SHELL`（`pwsh|powershell|bash|cmd`，
   认不出的值忽略）优先；否则 PATH 上有 `pwsh` 用它，再否则看 `%ProgramFiles%\Git\bin\bash.exe`、
@@ -357,10 +367,11 @@ Claude Code 的 `fallbackModel`（settings.json，型号数组，最多认三个
 - 第 6 版的 Codex、Grok 全局说明（配置目录里没有任何一份时放的那份「用中文回复」`AGENTS.md`）不是配置里的键，
   但在工具配置目录里，所以进 `fillRelayTemplateDefaults` 的同一次两阶段提交（`globalResponseLanguagePlans`），保存配置时也一起写。
 - 第 8 版（2026-11-17）补的是 Grok 的 `[features] video_gen = false`（K5），只在没写过这一项时补。
-- 第 9 版（2026-12-13）补 Codex 桌面端那几项预设，另有一处**换值**：yoyo 定「老客户也改」，记录版本低于 9 的
+- 第 9 版（2026-12-13）收回星芒以前写的 `[analytics] enabled = false`、补 `[otel] metrics_exporter = "none"`（#2371）。
+- 第 10 版（2026-12-14）补 Codex 桌面端那几项预设，另有一处**换值**：yoyo 定「老客户也改」，记录版本低于 10 的
   Codex 配置，权限两项正好是以前模板写的「`on-request` + `workspace-write`」（或没写）时换成「`never` +
   `danger-full-access`」（`widenLegacyCodexRelayPermissions`）。开机补设置和保存配置都按来源记录的版本号决定
-  换不换（`withLegacyPermissionWidening`），换完记下第 9 版，客户以后改回去不再动；有一项是别的值就两项都不动。
+  换不换（`withLegacyPermissionWidening`），换完记下第 10 版，客户以后改回去不再动；有一项是别的值就两项都不动。
 
 **规矩：往 `fillCodex/Claude/Gemini/GrokRelayTemplateDefaults` 里加了新的一项，就把
 `relayTemplateRevision` 加一**，否则老客户拿不到。只在保存路径里加、不进补缺清单的项（比如跟着
