@@ -96,7 +96,7 @@ async function verifyUnchangedLicense(store, record) {
 
 /**
  * Uploads each text the bucket does not already hold intact, the way the packages go up: immutable
- * key, the full public readback inside publishFile, then a HEAD whose ETag the record keeps. A text
+ * key, the full readback inside publishFile, then a HEAD whose ETag the record keeps. A text
  * the previous pointer lists and the bucket still serves unchanged is reused as it is, so a run with
  * nothing new writes the same record and the pointer comparison still sees no change.
  */

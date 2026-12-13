@@ -350,7 +350,7 @@ async function synchronizeOfficialClaude({ store, platforms = 'all', dependencie
       const key = artifactKey(item.id, item.downloaded.sha256)
       const published = await stage('cos-publish-package', { platform: item.id, expectedBytes: item.downloaded.bytes }, async function (onProgress) {
         const result = await store.publishFile(key, item.filePath, { expectedBytes: item.downloaded.bytes, expectedSha256: item.downloaded.sha256, contentType: item.source.type, cacheControl: 'public, max-age=31536000, immutable', onProgress })
-        if (result.bytes !== item.downloaded.bytes || result.sha256 !== item.downloaded.sha256 || result.url !== store.publicUrl(key) || result.contentType?.split(';')[0] !== item.source.type) throw checkFailure('cos-object-mismatch', 'Claude COS 全匿名字节回读与已验完整包不一致')
+        if (result.bytes !== item.downloaded.bytes || result.sha256 !== item.downloaded.sha256 || result.url !== store.publicUrl(key) || result.contentType?.split(';')[0] !== item.source.type) throw checkFailure('cos-object-mismatch', 'Claude COS 完整字节回读与已验完整包不一致')
         return result
       })
       const head = await stage('cos-head-package', { platform: item.id, expectedBytes: item.downloaded.bytes }, async function () {

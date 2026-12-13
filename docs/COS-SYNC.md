@@ -63,7 +63,7 @@ Claude 备用文件保存在 `xingmang/offline/claude/<平台>/sha256-<摘要>/`
 1. 在腾讯云 CAM 创建专用于安装包同步的子账号，并为其准备 API 访问凭据。
 2. 创建自定义策略，使用 [cos-sync-policy.json](cos-sync-policy.json)。这份策略仅允许当前桶的 `xingmang/*` 和 `chatgpt/*` 两个前缀执行 GetObject、HeadObject、PutObject，Claude 备用包属于 `xingmang/offline/claude/`，Codex 插件目录属于 `xingmang/offline/codex-plugins/`，Grok 属于 `xingmang/offline/grok/`，OpenCode 属于 `xingmang/offline/opencode/`，Antigravity 命令行属于 `xingmang/offline/antigravity-cli/`。
 3. 把策略关联给该子账号。同步脚本不需要删除文件、修改 ACL、管理存储桶或操作其它云产品的权限。
-4. 存储桶使用标准存储、公有读私有写，版本控制保持关闭。不可变版本目录和 `x-cos-forbid-overwrite` 用于防止包被覆盖；COS 的这项防覆盖头在开启桶版本控制后无效。
+4. 存储桶使用标准存储、公有读私有写，版本控制保持关闭（2026-12-13 yoyo 定以后要上锁：改成私有读、只留各份清单公开，同步读回为此改成带凭证，见下文「读回带凭证」）。不可变版本目录和 `x-cos-forbid-overwrite` 用于防止包被覆盖；COS 的这项防覆盖头在开启桶版本控制后无效。
 
 SecretId 和 SecretKey 直接填写到下节 GitHub Secrets，不经过聊天、源码、公开清单或工作流日志。
 
@@ -139,7 +139,7 @@ Complete 的 HTTP 200 可能只是开始合并。代码等待有界完整正文�
 
 若运行已经写入部分不可变包、最后一个平台失败，先核对失败阶段和远端对象状态。可选精确标识（例如 `macos-arm64`）定位恢复，再运行 `all` 完成验收。单项同步会保留已有索引中的其它平台和许可；首次没有索引时，单项成功仅代表该平台已入库，不能当成四个 Windows/macOS 平台全部成功。
 
-每个平台验证和完整公共回读成功后才累计发布它自己的索引条目，因此四项不是同一个原子版本快照。首轮运行途中可暂时只有部分平台；后续失败保留已确认的其它平台。两个 Windows 架构各带自己的包版本：x64 先同步到新版时，ARM64 那条保留它上一次核过的包和许可，直到它自己的作业成功再换成新版（以前是直接删掉，ARM64 那次传不完时 ARM 客户在桶里一份都没有，#1061 第 8 条）；任何一条都不能比清单顶上的 `windows.buildVersion` 新。两个 Windows 许可各随对应平台单独校验保存；其它平台的验证标签不升级为尚未完成的原生签名验证。所选作业全成功后，还会通过不带凭据的固定 HTTPS 公共读取与生产者 schema 验收最终索引；`all` 必须包含四个 Windows/macOS 平台及配对的两份 Windows 许可，缺项时失败并保留部分索引，按精确平台恢复，不把四项曾经各自成功当作最终索引完整。选中的 Windows 平台留在上一版不算没同步完：要么它在等官方换包（见下文「等包」，等过一天它自己的作业就报错），要么串行作业之间官方又出了新版，下一次定时同步会补上。
+每个平台验证和完整读回成功后才累计发布它自己的索引条目，因此四项不是同一个原子版本快照。首轮运行途中可暂时只有部分平台；后续失败保留已确认的其它平台。两个 Windows 架构各带自己的包版本：x64 先同步到新版时，ARM64 那条保留它上一次核过的包和许可，直到它自己的作业成功再换成新版（以前是直接删掉，ARM64 那次传不完时 ARM 客户在桶里一份都没有，#1061 第 8 条）；任何一条都不能比清单顶上的 `windows.buildVersion` 新。两个 Windows 许可各随对应平台单独校验保存；其它平台的验证标签不升级为尚未完成的原生签名验证。所选作业全成功后，还会通过不带凭据的固定 HTTPS 公共读取与生产者 schema 验收最终索引；`all` 必须包含四个 Windows/macOS 平台及配对的两份 Windows 许可，缺项时失败并保留部分索引，按精确平台恢复，不把四项曾经各自成功当作最终索引完整。选中的 Windows 平台留在上一版不算没同步完：要么它在等官方换包（见下文「等包」，等过一天它自己的作业就报错），要么串行作业之间官方又出了新版，下一次定时同步会补上。
 
 安全错误分类区分响应头超时、正文超时、HTTP 状态、断流、ETag/大小/摘要不一致，以及 PUT 与公共完整回读的各自原因。`latestState: write-unconfirmed` 表示最新索引写入结果未知，需要先读取远端状态；`published-and-read-back` 表示索引已发布并回读确认，即使随后临时目录清理失败。清理失败不会盖掉此前的主错误。
 
@@ -159,7 +159,7 @@ OpenAI 的 Windows 更新清单有时先换成新版，过十几个小时才换�
 
 ### Claude 桌面备用包
 
-打开 **Actions → sync-claude-official-cos → Run workflow**，分支选 `main`，首次选 `all`。定时与 `all` 覆盖 Windows x64/ARM64 和 Mac 通用 DMG/PKG 四个安装包。也可只重跑 `windows`、`macos`，或精确选择 `windows-x64`、`windows-arm64`、`macos-dmg-universal`、`macos-pkg-universal`；精确选择沿用同一来源、原生验证和完整公共回读流程，平台作业保留索引中的其它已发布平台（包括历史 Linux 条目）。成功后检查 `https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com/xingmang/offline/claude/latest.json`。沿用现有 `xingmang/*` 的 GetObject、HeadObject、PutObject 权限和 GitHub Secrets，不增加 `claude/*` 授权或创建新密钥。
+打开 **Actions → sync-claude-official-cos → Run workflow**，分支选 `main`，首次选 `all`。定时与 `all` 覆盖 Windows x64/ARM64 和 Mac 通用 DMG/PKG 四个安装包。也可只重跑 `windows`、`macos`，或精确选择 `windows-x64`、`windows-arm64`、`macos-dmg-universal`、`macos-pkg-universal`；精确选择沿用同一来源、原生验证和完整读回流程，平台作业保留索引中的其它已发布平台（包括历史 Linux 条目）。成功后检查 `https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com/xingmang/offline/claude/latest.json`。沿用现有 `xingmang/*` 的 GetObject、HeadObject、PutObject 权限和 GitHub Secrets，不增加 `claude/*` 授权或创建新密钥。
 
 ### Codex 插件目录
 
@@ -274,7 +274,7 @@ Claude Desktop 自己要从官网下两样东西，国内下不动：点进 Cowo
 
 - HTTPS 源站固定白名单，拒绝重定向，响应体有大小上限及 header/body 超时。
 - 上传显式指定 Content-Type，包括 MSIX 的 `application/vnd.ms-appx`，避免 COS 默认识别为 `text/plain`。
-- 先保存版本文件，通过公开地址完整读回、核对大小和 SHA-256。Windows 官方包在上传前还需要有效系统签名。
+- 先保存版本文件，从客户下载的那个上海地址完整读回、核对大小和 SHA-256（带同步密钥签名，见下文「读回带凭证」）。Windows 官方包在上传前还需要有效系统签名。
 - 所需文件全部验证通过后，最后更新固定 latest 索引。旧版本对象保留；拒绝版本倒退和不可变路径的内容冲突。
 - 能覆盖写的只有 `scripts/cos-sync-utils.cjs` 里 `OVERWRITABLE_POINTER_KEYS` 名单上的清单，其余对象都带 `x-cos-forbid-overwrite`。新加同步作业要把它的清单加进这张名单：各作业自己的测试用假桶，碰不到这道检查，漏了只会在第一次真跑写清单时失败（Antigravity 命令行同步上线后连红四次就是这样，#2149）。`cos-sync-utils.test.cjs` 逐个找出带 `overwrite: true` 的同步脚本，用真的名单核它们的清单，漏了当场红。
 - Codex 桌面端（`chatgpt/latest.json`）和 Windows 版 Grok（`xingmang/offline/grok/latest.json`）的索引带 `checkedAt`：这次同步问过官方、核对过的时间（ISO 8601，UTC）。包一个都没变也照样重写一次索引、只刷新它，大文件不下。Codex 一个作业只核自己那个平台，所以写在 `platforms` 下各条上，没跑或失败的平台留着它上一次的时间；Grok 一次核完两个芯片，写在顶层。客户端装最新版时，这个时间离桶回应的 `Date` 超过 24 小时（连着四次定时同步没成功）就不从桶里装（#1061 第 7 条），见下文「星芒客户端怎么用这两份清单」；没有这个时间的旧清单照旧用。所以同步停了（包括关掉 `XINGMANG_COS_SYNC_ENABLED`）一天以后，客户装这两样最新版会改走官方那几路，慢一些、可能要借加速，但不会装上旧版。连着两次定时同步失败就会开报警 issue（见「同步失败报警」），离这条线还有十来个小时。
@@ -282,6 +282,15 @@ Claude Desktop 自己要从官网下两样东西，国内下不动：点进 Cowo
 - **切换前失败**：不会写 latest，可修复后重跑。
 - **latest 写入结果未知**：先读取远端确认，不盲目覆盖或自动回滚；只有连接根本没建立时自动重发。工作流失败时，检查索引和运行日志后决定重跑。网络错误不证明远端写入没有发生。
 - 关闭 `XINGMANG_COS_SYNC_ENABLED` 可以停止后续同步，不会删除已上传版本。
+
+### 读回带凭证（2026-12-13 起，给存储桶上锁做准备）
+
+yoyo 2026-12-13 定：存储桶最后要改成私有读，只留各份清单匿名可读，防止有人绕开星芒直接下安装包。以前同步作业的每一次读（上传前看桶里有没有、读上一份清单、上传后完整读回）都不带凭证，上锁当天所有同步都会在第一次读安装包时 403。所以现在：
+
+- `createCosStore`（`scripts/cos-sync-utils.cjs`）读 `OVERWRITABLE_POINTER_KEYS` 那十份清单照旧不带凭证：客户端和教程站都这样读它们，上锁以后哪份清单漏进了私有，那一路同步开头读上一份清单就 403 停下、什么都不写，正好当报警。其余对象（安装包、许可、带版本号的候选清单）一律带同步密钥签名读：只签 `host`，每次尝试现算一份 30 分钟有效的签名，地址还是客户下载的那个上海地址（开了全球加速也一样）。所有同步作业，包括正式发布的 `cos-sync`、`cos-sync-api` 和手动导入，都走这一处，工作流不用改。
+- `verify-chatgpt-cos-index.cjs` 只读 `chatgpt/latest.json`，照旧不带凭证。
+- **同步密钥必须有读权限。** `cos-sync-policy.json` 本来就给了 `xingmang/*`、`chatgpt/*` 的 GetObject、HeadObject，上锁前要在腾讯云「访问管理 → 用户」里核一眼同步用的那个子用户，策略里这两项还在。桶还公开的时候核不出来：COS 对带签名的请求同时按这个子用户和按匿名各查一遍权限，有一边放行就放行（[访问策略评估流程](https://www.tencentcloud.com/document/product/436/35240)），所以没有读权限的密钥现在照样读得到。签名算错则不管桶公不公开都回 403，合进 main 以后同步照常变绿，只说明签名算对了。
+- 上锁以后密钥读不了：第一次读（上传前那次 HEAD）就是 `http-status`、`HEAD`、`403`，不重试，什么都不写，日志里没有签名。补上权限重跑即可。
 
 ## 最新学习空间和安装教程接入
 

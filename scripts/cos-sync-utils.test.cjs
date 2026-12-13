@@ -122,7 +122,7 @@ test('integrity failures retain safe ETag, size and digest categories', async ()
   }
 })
 
-test('publication progress distinguishes upload bytes from complete public readback without exposing signed requests', async (t) => {
+test('publication progress distinguishes upload bytes from complete readback without exposing signed requests', async (t) => {
   const file = await fixture(t)
   const mock = memoryCos()
   const events = []
@@ -204,11 +204,45 @@ function mockRequest(handler) {
   return { requestImpl, calls }
 }
 
-function memoryCos({ lostPut = false, lostPutCode, corruptGet = false, privateGet = false, putFaults = [] } = {}) {
+// The manifests that stay anonymously readable once the bucket goes private:
+// customers' clients and the tutorial sites read them without credentials.
+const PUBLIC_MANIFEST_KEYS = new Set(['xingmang/latest.json', 'xingmang/api/latest.json', 'chatgpt/latest.json', 'xingmang/offline/claude/latest.json',
+  'xingmang/offline/codex-plugins/latest.json', 'xingmang/offline/grok/latest.json', 'xingmang/offline/antigravity-cli/windows.json',
+  'xingmang/offline/antigravity-cli/macos.json', 'xingmang/offline/antigravity-desktop/windows.json', 'xingmang/offline/antigravity-desktop/macos.json'])
+
+// Checks a COS v5 signature the way COS does, from the request alone: the sync
+// key's id, a window around the given clock, the signed headers as sent (host
+// among them, so a signature cannot be replayed on another host) and the HMAC.
+function signedBySyncKey(call, now) {
+  const fields = new URLSearchParams(call.headers.authorization)
+  const keyTime = fields.get('q-key-time')
+  const [start, end] = String(keyTime).split(';').map(Number)
+  const names = (fields.get('q-header-list') || '').split(';').filter(Boolean)
+  if (fields.get('q-sign-algorithm') !== 'sha1' || fields.get('q-ak') !== config.secretId || fields.get('q-sign-time') !== keyTime
+    || !(start <= now && now <= end) || !names.includes('host') || call.headers.host !== call.url.hostname
+    || names.some(name => typeof call.headers[name] !== 'string')) return false
+  const material = buildCosSigningMaterial({ method: call.method, pathname: decodeURIComponent(call.url.pathname), keyTime,
+    headers: Object.fromEntries(names.map(name => [name, call.headers[name]])), query: Object.fromEntries(call.url.searchParams) })
+  if (material.headerList !== fields.get('q-header-list') || material.queryList !== fields.get('q-url-param-list')) return false
+  const signKey = crypto.createHmac('sha1', config.secretKey).update(keyTime).digest('hex')
+  return fields.get('q-signature') === crypto.createHmac('sha1', signKey).update(material.stringToSign).digest('hex')
+}
+
+// locked: the bucket as it will be (private read, only the public manifests
+// anonymous). syncKeyCanRead false: the sync key's CAM policy lacks GetObject
+// and HeadObject. Like COS, a read that carries a bad signature is refused even
+// while the bucket is public.
+function memoryCos({ lostPut = false, lostPutCode, corruptGet = false, privateGet = false, putFaults = [], locked = false, syncKeyCanRead = true, now = () => Math.floor(Date.now() / 1000) } = {}) {
   const objects = new Map()
   const faults = [...putFaults]
   const transport = mockRequest((call, callback, request) => {
     const key = decodeURIComponent(call.url.pathname.slice(1))
+    if (call.method !== 'PUT' && call.headers.authorization !== undefined) {
+      if (!signedBySyncKey(call, now())) return callback(response(Buffer.alloc(0), 403))
+      if (locked && !syncKeyCanRead && !PUBLIC_MANIFEST_KEYS.has(key)) return callback(response(Buffer.alloc(0), 403))
+    } else if (call.method !== 'PUT' && locked && !PUBLIC_MANIFEST_KEYS.has(key)) {
+      return callback(response(Buffer.alloc(0), 403))
+    }
     if (call.method === 'PUT') {
       // A fault here happens before COS stores anything: a refused, reset or
       // rejected request that leaves the object absent.
@@ -428,7 +462,7 @@ test('writes every downloaded byte when the disk takes a chunk in pieces and giv
   assert.deepEqual((await fs.readdir(file.directory)).sort(), ['download.msix', 'installer.msix'])
 })
 
-test('publishes immutable objects with signed MD5 metadata and public full readback', async t => {
+test('publishes immutable objects with signed MD5 metadata and a signed full readback', async t => {
   const file = await fixture(t)
   const mock = memoryCos()
   const store = createCosStore(config, mock)
@@ -441,12 +475,13 @@ test('publishes immutable objects with signed MD5 metadata and public full readb
   assert.equal(put.headers['x-cos-forbid-overwrite'], 'true')
   assert.equal(put.headers['x-cos-meta-sha256'], result.sha256)
   assert.match(put.headers.authorization, /content-md5/)
-  for (const call of mock.calls.filter(call => call.method !== 'PUT')) assert.equal(call.headers.authorization, undefined)
+  // The reads sign the host alone: no other header, no query.
+  for (const call of mock.calls.filter(call => call.method !== 'PUT')) assert.match(call.headers.authorization, /&q-header-list=host&q-url-param-list=&/)
   await store.publishFile(key, file.filePath, { contentType: 'application/vnd.ms-appx' })
   assert.equal(mock.calls.filter(call => call.method === 'PUT').length, 1)
 })
 
-test('verifies an already public object in full without ever writing it', async () => {
+test('verifies an already published object in full without ever writing it', async () => {
   const body = Buffer.from('published installer')
   const mock = memoryCos()
   const key = 'xingmang/releases/0.2.15/XingMang-AI-Manager-0.2.15-Setup.exe'
@@ -498,7 +533,7 @@ test('reuses matching legacy XML media types but rejects an incorrect MSIX media
   await assert.rejects(store.publishFile('chatgpt/v1/app.msix', file.filePath, { contentType: 'application/vnd.ms-appx' }), /Content-Type/)
 })
 
-test('recovers a lost successful PUT response only through full public readback', async t => {
+test('recovers a lost successful PUT response only through full readback', async t => {
   const file = await fixture(t)
   const mock = memoryCos({ lostPut: true })
   const store = createCosStore(config, mock)
@@ -529,6 +564,9 @@ test('publishes each of the ten fixed latest pointers with complete public readb
     assert.deepEqual(await store.readJson(key), manifest)
   }
   assert.equal(mock.calls.filter(call => call.method === 'PUT').length, 10)
+  // These stay public once the bucket is locked, so they are read the way
+  // customers read them: without credentials.
+  for (const call of mock.calls.filter(call => call.method !== 'PUT')) assert.equal(call.headers.authorization, undefined)
   await assert.rejects(store.publishJson('claude/latest.json', {}, { overwrite: true }), /固定/)
   // OpenCode 2026-12-06 下架：桶里那份清单原样留着，但不再有脚本能改它。
   await assert.rejects(store.publishJson('xingmang/offline/opencode/latest.json', {}, { overwrite: true }), /固定/)
@@ -588,7 +626,7 @@ test('every pointer a sync script overwrites passes the real overwrite allow-lis
 test('refuses private objects and only permits overwriting the fixed latest pointers', async () => {
   const mock = memoryCos({ privateGet: true })
   const store = createCosStore(config, mock)
-  await assert.rejects(store.publishJson('chatgpt/latest.json', { version: '1' }, { overwrite: true }), /公共下载核验失败/)
+  await assert.rejects(store.publishJson('chatgpt/latest.json', { version: '1' }, { overwrite: true }), /完整回读核验失败/)
   await assert.rejects(store.publishJson('chatgpt/v1/latest.json', { version: '1' }, { overwrite: true }), /固定/)
   assert.equal(await store.readJson('not-present.json'), null)
   await assert.rejects(store.publishJson('chatgpt/latest.json', {}, { overwrite: true, ifMatch: '"old"' }), /尚未验证/)
@@ -715,9 +753,9 @@ test('global acceleration is an explicit opt-in that rejects ambiguous values', 
   assert.equal(readCosConfiguration({ ...secrets, XINGMANG_COS_ACCELERATE: 'true' }).publicBaseUrl, config.publicBaseUrl)
 })
 
-test('global acceleration moves only the signed writes and keeps every readback regional', async (t) => {
+test('global acceleration moves only the writes and keeps every signed readback regional', async (t) => {
   const file = await fixture(t)
-  const mock = memoryCos()
+  const mock = memoryCos({ now: () => 1000 })
   const store = createCosStore({ ...config, accelerate: true }, { ...mock, now: () => 1000 })
   const key = 'xingmang/releases/0.2.16/latest.yml'
   const result = await store.publishFile(key, file.filePath, { contentType: 'text/yaml' })
@@ -730,5 +768,79 @@ test('global acceleration moves only the signed writes and keeps every readback 
   delete signed.authorization
   delete signed['accept-encoding']
   assert.equal(put.headers.authorization, buildCosAuthorization({ secretId: config.secretId, secretKey: config.secretKey, method: 'PUT', pathname: `/${key}`, headers: signed, now: 1000 }))
-  for (const call of mock.calls.filter((entry) => entry.method !== 'PUT')) assert.equal(call.headers.authorization, undefined)
+  for (const call of mock.calls.filter((entry) => entry.method !== 'PUT')) {
+    assert.equal(call.headers.host, host)
+    assert.equal(call.headers.authorization, buildCosAuthorization({ secretId: config.secretId, secretKey: config.secretKey, method: call.method, pathname: `/${key}`, headers: { host }, now: 1000 }))
+  }
+})
+
+// 2026-12-13 yoyo 定存储桶要上锁（私有读，只留各份清单公开），防止有人绕开星芒直接下。上锁以前
+// 同步读回都不带凭证，上锁当天每个同步作业都会在第一次读安装包时 403。
+test('a locked bucket still syncs: packages are read back with the sync key and the public manifests anonymously', async (t) => {
+  const file = await fixture(t)
+  const mock = memoryCos({ locked: true })
+  const store = createCosStore(config, mock)
+  const key = 'chatgpt/windows-x64/26.1209.5187.0/ChatGPT-x64.msix'
+  // The fake really is locked: an anonymous read of a package is refused.
+  mock.objects.set('xingmang/releases/0.2.26/Setup.exe', { body: file.body, contentType: 'application/octet-stream', sha256: digest(file.body) })
+  await assert.rejects(fetchText({ url: `${config.publicBaseUrl}/xingmang/releases/0.2.26/Setup.exe`, allowedHosts: [host] }, mock), (error) => safeSyncFailure(error).status === 403)
+  // So is a read signed with any other key.
+  const forged = buildCosAuthorization({ secretId: config.secretId, secretKey: 'OTHERSECRETKEY123456', method: 'GET', pathname: '/xingmang/releases/0.2.26/Setup.exe', headers: { host } })
+  await assert.rejects(fetchText({ url: `${config.publicBaseUrl}/xingmang/releases/0.2.26/Setup.exe`, allowedHosts: [host], headers: { host, authorization: forged } }, mock), (error) => safeSyncFailure(error).status === 403)
+  mock.calls.length = 0
+
+  const result = await store.publishFile(key, file.filePath, { contentType: 'application/vnd.ms-appx' })
+  assert.equal(result.sha256, digest(file.body))
+  assert.equal(result.url, `${config.publicBaseUrl}/${key}`)
+  assert.deepEqual(mock.calls.map((call) => call.method), ['HEAD', 'PUT', 'GET'])
+  assert.equal((await store.inspect(key)).sha256, digest(file.body))
+  assert.equal((await store.verifyFile('xingmang/releases/0.2.26/Setup.exe', { contentType: 'application/octet-stream', expectedBytes: file.body.length, expectedSha256: digest(file.body) })).sha256, digest(file.body))
+  // An immutable JSON (a candidate index) is private like a package.
+  await store.publishJson('xingmang/offline/claude/indexes/candidate.json', { version: '1' })
+  assert.deepEqual(await store.readJson('xingmang/offline/claude/indexes/candidate.json'), { version: '1' })
+  assert.equal(await store.readJson('xingmang/offline/claude/indexes/missing.json'), null)
+  for (const call of mock.calls.filter((call) => call.method !== 'PUT')) assert.ok(signedBySyncKey(call, Math.floor(Date.now() / 1000)), call.url.pathname)
+
+  mock.calls.length = 0
+  await store.publishJson('chatgpt/latest.json', { version: '1' }, { overwrite: true })
+  assert.deepEqual(await store.readJson('chatgpt/latest.json'), { version: '1' })
+  for (const call of mock.calls.filter((call) => call.method !== 'PUT')) assert.equal(call.headers.authorization, undefined)
+})
+
+test('a sync key that cannot read a locked bucket stops the run before any write and never logs its signature', async (t) => {
+  const file = await fixture(t)
+  const mock = memoryCos({ locked: true, syncKeyCanRead: false })
+  const store = createCosStore(config, { ...mock, sleep: async () => assert.fail('a refusal must not be retried') })
+  await assert.rejects(store.publishFile('chatgpt/windows-x64/26.1209.5187.0/ChatGPT-x64.msix', file.filePath, { contentType: 'application/vnd.ms-appx' }), (error) => {
+    const diagnostic = safeSyncFailure(error)
+    assert.deepEqual([diagnostic.code, diagnostic.method, diagnostic.status], ['http-status', 'HEAD', 403])
+    assert.doesNotMatch(`${error.message} ${JSON.stringify(diagnostic)}`, new RegExp(`${config.secretId}|${config.secretKey}|q-sign|q-signature|authorization`, 'i'))
+    return true
+  })
+  assert.deepEqual(mock.calls.map((call) => call.method), ['HEAD'])
+  // The public manifests do not depend on the sync key's read permission.
+  await store.publishJson('chatgpt/latest.json', { version: '1' }, { overwrite: true })
+  assert.deepEqual(await store.readJson('chatgpt/latest.json'), { version: '1' })
+})
+
+test('every retried readback is signed afresh', async (t) => {
+  const file = await fixture(t)
+  let clock = 1000
+  function now() { clock += 600; return clock }
+  const cos = memoryCos({ now: () => clock })
+  let busy = 1
+  const transport = { calls: cos.calls, requestImpl(url, input, callback) {
+    if (input.method === 'GET' && busy > 0) {
+      busy -= 1
+      // COS was busy: the GET is answered before reaching the object.
+      return cos.requestImpl(url, input, () => callback(response(Buffer.alloc(0), 503)))
+    }
+    return cos.requestImpl(url, input, callback)
+  } }
+  const key = 'xingmang/releases/0.2.27/latest.yml'
+  const result = await createCosStore(config, { ...transport, now, sleep: noWait }).publishFile(key, file.filePath, { contentType: 'text/yaml' })
+  assert.equal(result.sha256, digest(file.body))
+  const reads = cos.calls.filter((call) => call.method === 'GET')
+  assert.equal(reads.length, 2)
+  assert.notEqual(new URLSearchParams(reads[0].headers.authorization).get('q-sign-time'), new URLSearchParams(reads[1].headers.authorization).get('q-sign-time'))
 })
