@@ -5,6 +5,7 @@ import { localPathPresentSync, readSafeUtf8FileSync } from './safe-local-data'
 import { commitClaudeDesktopFiles } from './claude-desktop-local-transaction'
 import { claudeDesktopStartupCheckModel, claudeDesktopTopUpMaximumModels } from './claude-desktop-models'
 import type { ExternalClientConnectionStatus } from './external-client-contract'
+import { isCcSwitchClaudeDesktopProfile } from './cc-switch-leftover'
 
 const label = 'Claude Desktop 第三方推理配置'
 
@@ -59,10 +60,11 @@ export type ClaudeDesktopModelRepairOutcome =
  * 切回当前账号的结论。reconnect 是星芒那份配置不在了、不是正在用的那份、或者不是当前账号的
  * 密钥：一个字没写，由调用方打开「连接 Claude Desktop」重新保存一次。switched 带 moved 的，是官方
  * 登录期间换过线路、这次顺手换到了当前线路（#1112）：from 是原来那条线路的地址，apiKey 是那份的网关
- * 密钥，调用方拿它把归属记到当前线路上。主进程内部专用，永不跨 IPC（I3）。
+ * 密钥，调用方拿它把归属记到当前线路上。fromCcSwitch 是从 CC Switch 那份换回星芒那份（一键恢复）。主进程内部
+ * 专用，永不跨 IPC（I3）。
  */
 export type ClaudeDesktopGatewayReturn =
-  | { outcome: 'switched'; path: string; backups: string[]; moved?: { from: string; apiKey: string } }
+  | { outcome: 'switched'; path: string; backups: string[]; moved?: { from: string; apiKey: string }; fromCcSwitch?: true }
   | { outcome: 'reconnect' }
 
 export interface ClaudeDesktopConfigOptions {
@@ -356,8 +358,11 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
         && typeof apiKey === 'string' && Boolean(apiKey.trim())
         && (owner?.id === metadata.appliedId || Boolean(belongsToCurrentAccount))
         && (!belongsToCurrentAccount || belongsToCurrentAccount(apiKey))
+      // CC Switch 把它那份设成了正在用的、又不是当前账号的（「桌面端接管」）：标出来，首页写「已被接管」、给「一键恢复」。
+      // 官方登录时 Claude Desktop 不读第三方那几份，不算。
+      const ccSwitch = !officialLogin && !configured && isCcSwitchClaudeDesktopProfile(metadata.appliedId) ? { ccSwitchProfile: true } : {}
       return { configured, configurationReady, model, configurationSource: configured ? 'xingmang' : 'other', configurationError: null,
-        apiKey: configured && typeof apiKey === 'string' ? apiKey : null, models: modelNames(config.inferenceModels), ...official }
+        apiKey: configured && typeof apiKey === 'string' ? apiKey : null, models: modelNames(config.inferenceModels), ...official, ...ccSwitch }
     } catch {
       // 官方登录时 Claude Desktop 不读留着的第三方那几份，它们读不懂也不算配置坏了；管理策略在前面已经查过。
       if (officialLogin) return { configured: false, configurationReady: false, model: null, configurationSource: 'other', configurationError: null, apiKey: null, officialAccount: true }
@@ -599,6 +604,10 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
      * 有一条不对就一个字不写，回 reconnect，由调用方打开「连接 Claude Desktop」照常保存（saveGateway 会把
      * 模式一起改回来）。
      *
+     * 被 CC Switch 接管的（正在用的是它固定编号的那份，yoyo 2026-12-13「桌面端接管」）是首页的「一键恢复」：
+     * 星芒那份还登记在配置库里、地址和密钥照上面一样核对过，就只把 _meta.json 的 appliedId 指回星芒那份，CC Switch
+     * 那份和它的登记原样留着，不用重填；回的 switched 带 fromCcSwitch。核不上同样回 reconnect。
+     *
      * 官方登录期间换过线路的（#1112，yoyo 10-20 放宽「两条线路都认」）：换线路那边不碰官方登录的那份，地址
      * 还在原来那条上。otherRouteBaseUrls 里的也认，切回时同一笔把网关地址换成 expectedBaseUrl，文件里别的字
      * 照 followRoute 的样子不动。不另查新线路认不认这把 Key：同一个站的几条线路通的是同一个后端，切换也就
@@ -616,12 +625,18 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
       const original = capture(configPath)
       const desktop = parseObject(original)
       if (original === null) throw switchRefused('claude_desktop_config.json 不在')
-      if (desktop.deploymentMode !== claudeDesktopOfficialDeploymentMode) {
+      const metadataOriginal = capture(metadataPath)
+      const metadata = parseMetadata(metadataOriginal)
+      const fromCcSwitch = isCcSwitchClaudeDesktopProfile(metadata.appliedId) && !metadata.hybridPointer
+        && (desktop.deploymentMode === undefined || desktop.deploymentMode === claudeDesktopGatewayDeploymentMode)
+      if (!fromCcSwitch && desktop.deploymentMode !== claudeDesktopOfficialDeploymentMode) {
         throw switchRefused(`deploymentMode 是 ${String(desktop.deploymentMode)}，不是官方登录`)
       }
-      const metadata = parseMetadata(capture(metadataPath))
       const owner = parseOwner(capture(markerPath), profileDirectory)
-      if (!owner || metadata.appliedId !== owner.id || metadata.hybridPointer) return { outcome: 'reconnect' }
+      if (!owner || metadata.hybridPointer) return { outcome: 'reconnect' }
+      if (fromCcSwitch ? !metadata.entries.some((entry) => entry.id.toLowerCase() === owner.id.toLowerCase()) : metadata.appliedId !== owner.id) {
+        return { outcome: 'reconnect' }
+      }
       const gatewayPath = path.join(libraryDirectory, `${owner.id}.json`)
       const gatewayOriginal = capture(gatewayPath)
       const gateway = parseObject(gatewayOriginal)
@@ -634,11 +649,15 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
       const plans = [
         ...(moved ? [{ path: gatewayPath, content: setTopLevelField(gatewayOriginal, 'inferenceGatewayBaseUrl',
           buildClaudeDesktopGatewayConfig({ baseUrl: expectedBaseUrl, apiKey }).inferenceGatewayBaseUrl) }] : []),
-        { path: configPath, content: setTopLevelField(original, 'deploymentMode', claudeDesktopGatewayDeploymentMode) },
+        // metadataOriginal 不会是 null：appliedId 是从它里面读出来的。
+        fromCcSwitch && metadataOriginal !== null
+          ? { path: metadataPath, content: setTopLevelField(metadataOriginal, 'appliedId', owner.id) }
+          : { path: configPath, content: setTopLevelField(original, 'deploymentMode', claudeDesktopGatewayDeploymentMode) },
       ]
       for (const plan of plans) assertWithinSizeLimit(plan.content)
       const saved = commitClaudeDesktopFiles(plans, snapshots, assertContext)
-      return { outcome: 'switched', path: configPath, backups: saved.backups, ...(moved ? { moved: { from: route, apiKey } } : {}) }
+      return { outcome: 'switched', path: fromCcSwitch ? metadataPath : configPath, backups: saved.backups,
+        ...(moved ? { moved: { from: route, apiKey } } : {}), ...(fromCcSwitch ? { fromCcSwitch: true } : {}) }
     }),
     saveGateway: (input: ClaudeDesktopGatewayInput): Promise<ClaudeDesktopConfigResult> => serial(async () => {
       const gateway = buildClaudeDesktopGatewayConfig(input)
