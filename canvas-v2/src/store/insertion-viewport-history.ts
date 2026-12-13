@@ -52,5 +52,8 @@ export function createInsertionViewportHistory() {
     active = effect.token
     return { kind: 'focus', token: effect.token, nodeIds: [...effect.nodeIds] }
   }
-  return { reset, userNavigation, record, current, undo, redo }
+  function pending(direction: 'undo' | 'redo'): InsertionViewportToken | undefined {
+    return (direction === 'undo' ? past.at(-1) : future[0])?.token
+  }
+  return { reset, userNavigation, record, current, undo, redo, pending }
 }

@@ -4,9 +4,13 @@ import type {
   PersistedTimelineSubtitle,
   PersistedWorkflowSequence,
   WorkflowEdge,
+  WorkflowFile,
   WorkflowNode,
   WorkflowSequenceAspectRatio,
 } from '../model'
+import { maximumWorkflowEdges, maximumWorkflowNodes } from '../persistence/workflow-schema'
+import { parseWorkflowFile, serializeWorkflow } from '../persistence/workflow-serializer'
+import type { TimelineDocumentState } from './timeline-store'
 import { dramaPreflightBlockReasons } from '../library/drama-graph'
 import { defaultImageModel, defaultVideoModel } from '../models'
 
@@ -43,6 +47,8 @@ export interface DirectorStoryboardInput {
   videoModel?: string
   /** Existing node IDs to avoid collisions when appending into an open workflow. */
   existingNodeIds?: readonly string[]
+  existingEdgeIds?: readonly string[]
+  existingSequences?: readonly PersistedWorkflowSequence[]
   /** Origin offset on the infinite canvas. */
   origin?: { x: number; y: number }
   /**
@@ -296,21 +302,33 @@ function buildCustomShots(idea: string): {
   }
 }
 
+function layerIds(sequence: PersistedWorkflowSequence): string[] {
+  return [sequence.id, ...sequence.clips.map((clip) => clip.id),
+    ...(sequence.subtitles ?? []).map((sub) => sub.id), ...(sequence.audioClips ?? []).map((audio) => audio.id)]
+}
+
+function reservedIds(graphIds: string[], sequences: readonly PersistedWorkflowSequence[]): Set<string> {
+  const ids = new Set(graphIds)
+  for (const sequence of sequences) {
+    for (const id of layerIds(sequence)) ids.add(id)
+    // A retained edit may still refer to a deleted node. Never reconnect it by accident.
+    for (const clip of sequence.clips) if (clip.sourceNodeId) ids.add(clip.sourceNodeId)
+  }
+  return ids
+}
+
 function allocateId(base: string, taken: Set<string>): string {
   if (!taken.has(base)) {
     taken.add(base)
     return base
   }
-  for (let index = 2; index < 10_000; index += 1) {
+  for (let index = 2; ; index += 1) {
     const candidate = `${base}-${index}`
     if (!taken.has(candidate)) {
       taken.add(candidate)
       return candidate
     }
   }
-  const fallback = `${base}-${Date.now()}`
-  taken.add(fallback)
-  return fallback
 }
 
 function imageSizeForAspectRatio(aspectRatio: WorkflowSequenceAspectRatio): string {
@@ -341,7 +359,7 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
   const imageSize = imageSizeForAspectRatio(aspectRatio)
   const originX = input.origin?.x ?? 80
   const originY = input.origin?.y ?? 80
-  const takenIds = new Set(input.existingNodeIds ?? [])
+  const takenIds = reservedIds([...(input.existingNodeIds ?? []), ...(input.existingEdgeIds ?? [])], input.existingSequences ?? [])
   const nodes: WorkflowNode[] = []
   const edges: WorkflowEdge[] = []
 
@@ -553,12 +571,12 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
     }
     previousImageNodeId = frameNodeId
 
-    const clipId = `animatic-clip-${shotIndex + 1}`
+    const clipId = allocateId(`animatic-clip-${shotIndex + 1}`, takenIds)
     clips.push({
       id: clipId,
       sourceNodeId: videoNodeId,
       takeId: 'animatic',
-      mediaKind: 'image',
+      mediaKind: 'video',
       label: shot.title,
       startSeconds: cursorSeconds,
       durationSeconds: shot.durationSeconds,
@@ -574,7 +592,7 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
     })
 
     subtitles.push({
-      id: `animatic-sub-${shotIndex + 1}`,
+      id: allocateId(`animatic-sub-${shotIndex + 1}`, takenIds),
       clipId,
       text: shot.subtitle,
       startSeconds: cursorSeconds,
@@ -587,7 +605,7 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
 
   const audioClips: PersistedTimelineAudioClip[] = cursorSeconds > 0
     ? [{
-      id: 'animatic-bgm-1',
+      id: allocateId('animatic-bgm-1', takenIds),
       track: 'a2-music',
       label: spec.musicLabel,
       startSeconds: 0,
@@ -600,7 +618,7 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
     : []
 
   const sequence: PersistedWorkflowSequence = {
-    id: `seq-animatic-${aspectRatio.replace(':', 'x')}`,
+    id: allocateId(`seq-animatic-${aspectRatio.replace(':', 'x')}`, takenIds),
     name: `${spec.title} · 动态分镜（${aspectRatio}）`,
     aspectRatio,
     fps: 24,
@@ -629,5 +647,38 @@ export function buildDirectorStoryboardPlan(input: DirectorStoryboardInput): Dir
       estimatedPaidSteps: paidNodeIds.length,
       createdAtLabel: formatStoryboardTimestamp(input.createdAt),
     },
+  }
+}
+
+/** Recheck the live graph, including edits made after the preview was built. */
+export function validateDirectorAppend(
+  current: WorkflowFile,
+  nodes: WorkflowNode[],
+  edges: WorkflowEdge[],
+  next: TimelineDocumentState,
+): void {
+  if (current.nodes.length + nodes.length > maximumWorkflowNodes || current.edges.length + edges.length > maximumWorkflowEdges) {
+    throw new Error('画布节点或连线已达上限，未添加分镜')
+  }
+  const proposed = { ...current, nodes: [...current.nodes, ...nodes], edges: [...current.edges, ...edges], ...next }
+  const sequence = next.sequences.at(-1)
+  if (!sequence || sequence.id !== next.activeSequenceId || !sequence.clips.length) throw new Error('分镜序列无效，未添加分镜')
+  const ids = reservedIds([...current.nodes, ...current.edges].map(({ id }) => id), next.sequences.slice(0, -1))
+  for (const id of [...nodes.map((node) => node.id), ...edges.map((edge) => edge.id), ...layerIds(sequence)]) {
+    if (ids.has(id)) throw new Error('工程内容已变化，请重新规划分镜')
+    ids.add(id)
+  }
+  const newNodes = new Set(nodes.map(({ id }) => id))
+  const clipIds = new Set(sequence.clips.map((clip) => clip.id))
+  if (sequence.clips.some((clip) => !clip.sourceNodeId || !newNodes.has(clip.sourceNodeId))
+    || sequence.subtitles?.some((sub) => sub.clipId && !clipIds.has(sub.clipId))
+    || edges.some((edge) => !newNodes.has(edge.source) || !newNodes.has(edge.target))) {
+    throw new Error('分镜与画布节点不匹配，未添加分镜')
+  }
+  // Exercise the same byte limit and sanitizer as a subsequent project open.
+  const saved = parseWorkflowFile(serializeWorkflow(proposed))
+  if (!saved || saved.nodes.length !== proposed.nodes.length || saved.edges.length !== proposed.edges.length
+    || saved.sequences?.length !== next.sequences.length || saved.activeSequenceId !== next.activeSequenceId) {
+    throw new Error('工程无法完整保存，请检查内容和大小后再添加分镜')
   }
 }

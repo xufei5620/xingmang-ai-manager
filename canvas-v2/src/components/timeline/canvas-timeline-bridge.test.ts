@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import { buildDirectorStoryboardPlan } from '../../timeline/director-storyboard'
+import { createTimelineStore } from '../../timeline/timeline-store'
 import type { WorkflowNodeData } from '../../model'
 import {
   buildTimelineClipFromPoolItem,
@@ -108,5 +110,70 @@ describe('canvas timeline bridge projections', () => {
       { id: 'c1', type: 'drama-character', data: baseData({ settings: { name: '主角小橘', locked: true } }) },
     ])
     expect(locked).toEqual({ blocked: false })
+  })
+})
+
+describe('selecting existing media for a storyboard', () => {
+  it('uses the same persistable take ID for restored results in both the pool and the selected nodes', () => {
+    const data = baseData({ adoptedCandidateId: 'document:previous:1', result: { kind: 'video', assetId: assetA } })
+    const node = { id: 'v1', type: 'video-generate', data }
+    for (const [item] of [projectNodesToTimelinePool([node]), collectSelectedTimelinePoolItems([node], ['v1'])]) {
+      const clip = buildTimelineClipFromPoolItem(item, 0, 'clip1', node)
+      expect(item.takeId).toBe(`video-${assetA}`)
+      expect(clip.takeId).toBe(item.takeId)
+      const store = createTimelineStore()
+      store.addClipFromNode(clip)
+      const { sequences, activeSequenceId } = store.toPersisted()
+      const restored = createTimelineStore(sequences, activeSequenceId).getSnapshot().activeSequence!
+      expect(projectNodeTakesForSequence(restored, [node])[clip.id][0]).toMatchObject({ takeId: item.takeId, active: true })
+    }
+  })
+
+  it('uses each actual video and preserves all four slots, even for an older image placeholder', () => {
+    const plan = buildDirectorStoryboardPlan({ idea: '旅途' })
+    plan.sequence.clips[0].mediaKind = 'image'
+    const store = createTimelineStore([plan.sequence])
+    const nodes = plan.sequence.clips.map((clip, i) => ({
+      id: clip.sourceNodeId!,
+      data: baseData({ result: { kind: 'video', assetId: String(i).repeat(43), durationSeconds: 2 + i } }),
+    }))
+    const takes = projectNodeTakesForSequence(plan.sequence, nodes)
+    for (const clip of plan.sequence.clips) {
+      const [take] = takes[clip.id]
+      expect(take).toMatchObject({ mediaKind: 'video', active: false })
+      store.switchClipTake(clip.id, { ...take, durationSeconds: take.durationSeconds! })
+    }
+    const after = store.getSnapshot().activeSequence!
+    after.clips.forEach((clip, i) => {
+      const before = plan.sequence.clips[i]
+      expect(clip).toMatchObject({ mediaKind: 'video', assetId: String(i).repeat(43), sourceDurationSeconds: 2 + i,
+        durationSeconds: before.durationSeconds, startSeconds: before.startSeconds })
+      expect(projectNodeTakesForSequence(after, nodes)[clip.id][0].active).toBe(true)
+    })
+    expect(after.subtitles).toEqual(plan.sequence.subtitles)
+  })
+
+  it('keeps a distinct current result, filters unusable takes, and can correct a mismatched kind with the same ID', () => {
+    const { sequence } = buildDirectorStoryboardPlan({ idea: '月光' })
+    const clip = sequence.clips[0]
+    Object.assign(clip, { takeId: 'first', mediaKind: 'image', assetId: assetA })
+    const nodes = [{ id: clip.sourceNodeId!, data: baseData({
+      adoptedCandidateId: 'first',
+      result: { kind: 'image', assetId: assetB },
+      candidates: [
+        { candidateId: 'first', attemptId: '1', createdAt: '', asset: { kind: 'video', assetId: assetA } },
+        { candidateId: 'bad', attemptId: '2', createdAt: '', asset: { kind: 'video', assetId: 'invalid' } },
+        { candidateId: 'sound', attemptId: '3', createdAt: '', asset: { kind: 'audio', assetId: assetA } },
+        { candidateId: 'missing', attemptId: '4', createdAt: '', asset: { kind: 'video' } },
+      ],
+    }) }]
+    const options = projectNodeTakesForSequence(sequence, nodes)[clip.id]
+    expect(options.map((take) => [take.mediaKind, take.assetId, take.active])).toEqual([
+      ['video', assetA, false], ['image', assetB, false],
+    ])
+    expect(new Set(options.map((take) => take.takeId)).size).toBe(2)
+    const store = createTimelineStore([sequence])
+    const changed = store.switchClipTake(clip.id, { ...options[1], durationSeconds: 6 })
+    expect(changed).toMatchObject({ mediaKind: 'image', assetId: assetB })
   })
 })

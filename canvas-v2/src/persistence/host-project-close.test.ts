@@ -26,6 +26,7 @@ function fixture(options: { save?: () => Promise<void>; closeProject?: (projectI
   const host: { closeProject?: typeof closeProject } = { closeProject }
   const e = {
     activeProject: { id: 'project-a', name: '旧项目' },
+    canvasCapabilities: () => ({ features: { timelineDock: false } }),
     projectTransitionRef: { current: false }, projectCanEditRef: { current: true },
     pendingRunProjectionIdsRef: { current: new Set<string>() }, running: false, startingRunsRef: { current: 0 }, resumingTaskIds: new Set<string>(),
     autoSaveRevisionRef: { current: 0 }, autosaveTimerRef: { current: null },

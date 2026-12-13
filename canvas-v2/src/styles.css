@@ -2722,3 +2722,181 @@ div.run-error-action { display: flex; flex-wrap: wrap; gap: var(--space-6); marg
 .wf-search-result .canvas-text-link-note[role=alert] { color: var(--danger); }
 .wf-frame-settings { display: grid; gap: var(--space-8); padding: var(--space-8) var(--space-10); }
 .wf-frame-settings .wf-run-node { display: flex; align-items: center; justify-content: center; gap: var(--space-6); width: 100%; }
+
+/* Keep the desktop palette supplied by the host, including alternate skins. */
+:root[data-host="desktop"] .canvas-toolbar-editor {
+  background: var(--surface-1);
+  box-shadow: none;
+}
+
+:root[data-host="desktop"] .canvas-toolbar-editor :is(.canvas-icon-command, .canvas-project-back, .canvas-labeled-command, .canvas-config-command):not(.is-active, [aria-pressed="true"]):not(:hover) {
+  background: transparent;
+  border-color: transparent;
+}
+
+:root[data-host="desktop"] .canvas-app .react-flow {
+  --xy-background-pattern-color-default: color-mix(in srgb, var(--canvas-grid) 72%, transparent);
+}
+
+:root[data-host="desktop"] .canvas-project-back { color: var(--accent); }
+:root[data-host="desktop"] .canvas-brand { gap: var(--space-8); }
+:root[data-host="desktop"] .canvas-toolbar-actions { flex-wrap: nowrap; }
+:root[data-host="desktop"] .canvas-toolbar-editor :is(button, select):focus-visible,
+:where(:root[data-host="desktop"]) .canvas-empty-guided button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.canvas-more-menu:has(.canvas-file-action) {
+  width: min(308px, calc(100vw - 32px));
+  background: var(--surface-floating);
+  border-radius: var(--radius-panel);
+}
+.canvas-toolbar .canvas-more-menu:has(.canvas-file-action) button {
+  background: transparent;
+  border-color: transparent;
+}
+.canvas-toolbar .canvas-more-menu:has(.canvas-file-action) button:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+:root[data-host="desktop"] .canvas-app:has(.tl-dock-mode-2) .canvas-run:not(:hover) {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--border-subtle);
+}
+.canvas-toolbar .canvas-file-action {
+  min-height: 56px;
+  padding-block: var(--space-8);
+  white-space: normal;
+  gap: var(--space-12);
+  color: var(--text-primary);
+}
+.canvas-file-action svg { flex: none; color: var(--accent); }
+.canvas-file-action span { display: grid; gap: var(--space-2); font-weight: 600; }
+.canvas-file-action small { line-height: 1.55; font-size: var(--text-xs); color: var(--text-secondary); font-weight: 400; }
+.canvas-toast.canvas-open-failure {
+  position: fixed;
+  z-index: var(--z-floating);
+  top: 62px;
+  bottom: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  width: min(470px, calc(100% - 24px));
+  font-size: var(--text-sm);
+  gap: var(--space-6);
+}
+.canvas-open-failure > span { white-space: normal; overflow-wrap: anywhere; line-height: 1.55; }
+.canvas-open-failure > button:last-child { grid-column: 2; grid-row: 1; align-self: start; }
+.canvas-open-failure .canvas-reselect-package {
+  grid-column: 1 / -1;
+  width: fit-content;
+  height: auto;
+  max-width: 100%;
+  text-align: start;
+  white-space: normal;
+  min-height: 32px;
+  padding: var(--space-6) var(--space-10);
+  color: var(--text-on-accent);
+  background: var(--accent);
+  border-radius: var(--radius-control);
+}
+.canvas-open-failure .canvas-reselect-package:hover { color: var(--text-on-accent); background: var(--accent-hover); }
+
+:where(:root[data-host="desktop"]) .canvas-empty-state.canvas-empty-guided {
+  width: min(438px, calc(100% - 24px));
+  max-height: calc(100% - 36px);
+  padding: clamp(12px, 3vh, 32px) clamp(12px, 3vw, 32px);
+  overflow: auto;
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-panel);
+}
+:where(:root[data-host="desktop"]) .canvas-empty-guided .canvas-empty-title { font-size: var(--text-xl); line-height: 1.35; letter-spacing: .02em; }
+:where(:root[data-host="desktop"]) .canvas-empty-guided .canvas-empty-hint { max-width: 320px; line-height: 1.7; text-wrap: balance; }
+:where(:root[data-host="desktop"]) .canvas-empty-guided .canvas-empty-actions { margin-top: var(--space-6); flex-wrap: wrap; gap: var(--space-8); }
+:where(:root[data-host="desktop"]) .canvas-empty-guided button { font-size: var(--text-sm); min-height: 36px; }
+.canvas-empty-files {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  padding-top: var(--space-8);
+  margin-top: var(--space-6);
+  border-top: 1px solid var(--border-subtle);
+  width: 100%;
+}
+.canvas-empty-files button { background: transparent; border-color: transparent; min-height: 30px; }
+.canvas-empty-files button:hover { background: var(--surface-hover); }
+.canvas-empty-files button > span { display: grid; gap: var(--space-4); text-align: left; color: var(--text-primary); }
+.canvas-empty-files button small { font-size: var(--text-xs); color: var(--text-secondary); }
+.canvas-empty-files svg { color: var(--accent); }
+@media (prefers-reduced-motion: reduce) {
+  .canvas-toolbar button { transition: none; }
+}
+[data-reduced-motion="true"] .canvas-toolbar button { transition: none; }
+@media (forced-colors: active) {
+  .canvas-toolbar button:focus-visible, .canvas-empty-guided button:focus-visible { outline: 2px solid Highlight; }
+}
+@media (max-height: 560px) {
+  :where(:root[data-host="desktop"]) .canvas-empty-state.canvas-empty-guided { gap: var(--space-4); padding: var(--space-10); }
+}
+
+/* Leave room for project names and metadata even when the host supplies extra actions. */
+:root[data-host="desktop"] .canvas-project-list {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+  gap: var(--space-12);
+}
+:root[data-host="desktop"] .canvas-project-card { background: var(--surface-1); border-radius: var(--radius-panel); }
+:root[data-host="desktop"] .canvas-project-open {
+  grid-template-columns: 96px minmax(0, 1fr);
+  padding: var(--space-12);
+}
+:root[data-host="desktop"] .canvas-project-preview {
+  width: 100%;
+  border-radius: var(--radius-control);
+  align-self: center;
+}
+:root[data-host="desktop"] .canvas-project-preview:has(.canvas-project-preview-empty) {
+  background: var(--surface-2);
+  color: var(--text-secondary);
+}
+:root[data-host="desktop"] .canvas-project-content { padding-right: 0; }
+:root[data-host="desktop"] .canvas-project-title strong { font-size: var(--text-base); }
+:root[data-host="desktop"] .canvas-project-actions {
+  position: static;
+  justify-content: end;
+  padding: var(--space-4) var(--space-8);
+  border-top: 1px solid var(--border-subtle);
+}
+:root[data-host="desktop"] .canvas-project-actions button { width: 28px; height: 28px; border-color: transparent; }
+:root[data-host="desktop"] :is(.canvas-project-center, .template-catalog-dialog, .asset-tray) :is(button, select, input, textarea):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+/* Use the desktop type scale even in modal content portalled outside the editor. */
+:root[data-host="desktop"] .template-catalog-dialog { font-size: var(--text-base); }
+:root[data-host="desktop"] .template-catalog-header { min-height: 52px; }
+:root[data-host="desktop"] .template-catalog-body { padding: var(--space-16); }
+:root[data-host="desktop"] .template-card {
+  min-height: 184px;
+  gap: var(--space-8);
+  padding: var(--space-12);
+}
+:root[data-host="desktop"] .template-card:hover { transform: none; }
+:root[data-host="desktop"] .template-card-swatch { height: 2px; }
+:root[data-host="desktop"] .template-card h3 { font-size: var(--text-md); }
+:root[data-host="desktop"] .template-card :is(p, small) { color: var(--text-secondary); }
+:root[data-host="desktop"] .template-card button { min-height: 32px; }
+:root[data-host="desktop"] .template-card button:hover { color: var(--accent); background: var(--accent-soft); }
+:root[data-host="desktop"] .template-card-meta { flex-wrap: wrap; }
+:root[data-host="desktop"] .template-card-meta span { font-size: var(--text-xs); }
+:root[data-host="desktop"] .asset-tray-item-video .asset-tray-item-preview { padding-bottom: 62.5%; }
+:root[data-host="desktop"] .asset-tray-item-preview video { object-fit: contain; }
+
+@media (max-width: 760px) {
+  :root[data-host="desktop"] .canvas-statusbar { left: 120px; }
+  :root[data-host="desktop"] .canvas-workspace:has(.canvas-inspector) .canvas-flow { --canvas-floating-panel: 280px; }
+  :root[data-host="desktop"] .canvas-workspace:has(.canvas-inspector) .canvas-navigation-tools { bottom: 54px; }
+}

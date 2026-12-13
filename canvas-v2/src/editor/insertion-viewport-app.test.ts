@@ -62,6 +62,7 @@ function fixture() {
   }
   const environment: Record<string, unknown> = {
     collaborationRef: { current: null },
+    pendingInsertion: controller.pendingInsertion, directorTimelineRef: { current: null },
     documentController: controller, undoDocument: controller.undo, redoDocument: controller.redo, execute: controller.execute,
     isInsertionViewportCurrent: controller.isInsertionViewportCurrent, cancelDocumentInsertionViewportNavigation: controller.cancelInsertionViewportNavigation,
     getGraphSnapshot: controller.getGraphSnapshot, graphRef: { current: controller.getGraphSnapshot() }, dirtyCanvasNodeIds,

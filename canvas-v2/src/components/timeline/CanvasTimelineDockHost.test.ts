@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { PersistedWorkflowSequence, WorkflowNodeData } from '../../model'
 import { createPlaybackStore } from '../../timeline/playback-store'
 import { CanvasTimelineDockHost } from './CanvasTimelineDockHost'
-import { adaptPlaybackStoreToController } from './timeline-dock-types'
+import { adaptPlaybackStoreToController, timelineEncodingNotice } from './timeline-dock-types'
 
 const assetA = 'A'.repeat(43)
 
@@ -98,4 +98,14 @@ describe('CanvasTimelineDockHost and PlaybackStore adapter', () => {
     expect(/\bfetch\s*\(|XMLHttpRequest|WebSocket|['"]\/api\//.test(source)).toBe(false)
     expect(/\bas\s+any\b|@ts-ignore|eslint-disable/.test(source)).toBe(false)
   })
+})
+
+it('shows no codec names and warns only for combinations with limited playback support', () => {
+  expect(timelineEncodingNotice({ video: 'avc', audio: 'aac' })).toBeUndefined()
+  expect(timelineEncodingNotice({ video: 'avc', audio: null })).toBeUndefined()
+  for (const encoding of [{ video: 'avc', audio: 'opus' }, { video: 'vp9', audio: null }, { video: 'av1', audio: 'aac' }] as const) {
+    const notice = timelineEncodingNotice(encoding)
+    expect(notice).toMatch(/部分播放器或平台可能无法播放/)
+    expect(notice).not.toMatch(/H\.264|VP9|AV1|AAC|Opus|MP4/)
+  }
 })

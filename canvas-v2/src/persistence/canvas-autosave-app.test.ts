@@ -29,6 +29,7 @@ function fixture() {
     collaborationState: null as { phase: string } | null, collaborationRef: { current: null as { needsOperationSave(): boolean } | null },
     projectCanEdit: true, window: { xingmangCanvasHost: {}, setTimeout, clearTimeout }, activeProject: { id: 'project-a', name: original.name },
     closeBusyRef: { current: false }, projectTransitionRef: { current: false }, saveConflictRef: { current: false }, draftRecoveryPendingRef: { current: false }, projectEpochRef: { current: 1 }, projectCanEditRef: { current: true },
+    timelinePersisted: {} as Pick<WorkflowFile, 'sequences' | 'activeSequenceId'>,
     workflowSerialization: snapshot as CanvasWorkflowSnapshot, mediaGroups: original.mediaGroups ?? {}, nodes, edges: original.edges, viewport,
     toWorkflowNode, toWorkflowEdge: (edge: unknown) => edge, canvasAutosaveSignature, canvasAutosaveGraphSignature, canvasAutosaveErrorMessage, canvasWorkflowSnapshotNeedsSave,
     projectHydrationRef: { current: false }, lastAutosaveSignatureRef: { current: JSON.stringify([canvasAutosaveSignature({ ...original, nodes: nodes.map(toWorkflowNode) }), viewport]) },
@@ -100,5 +101,42 @@ describe('actual App autosave after undoing a source change', () => {
     const f = fixture(), gate = deferred(); f.e.projectSaveChainRef.current = gate.promise
     f.render(); f.status(status); gate.resolve(); await settled()
     expect(f.state()).toBe(status); expect(f.e.queueProjectSave).not.toHaveBeenCalled()
+  })
+})
+
+describe('actual App timeline autosave', () => {
+  it('hydrates silently, saves edits and active-sequence changes once, and cancels an unsent undo', async () => {
+    const f = fixture()
+    const sequences: NonNullable<WorkflowFile['sequences']> = ['s1', 's2'].map((id) => ({
+      id, name: id, aspectRatio: '16:9', fps: 24, clips: [],
+    }))
+    function show(name: string, activeSequenceId: string) {
+      f.e.timelinePersisted = { sequences: [{ ...sequences[0], name }, sequences[1]], activeSequenceId }
+      f.e.workflowSerialization = inspectCanvasWorkflowSnapshot({ ...f.original, ...f.e.timelinePersisted })
+      f.e.latestBrowserSnapshotRef.current = { project: { id: 'project-a' }, ...f.e.workflowSerialization }
+      return f.render()
+    }
+    f.e.projectHydrationRef.current = true
+    show('s1', 's1')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(f.e.queueProjectSave).not.toHaveBeenCalled()
+    const before = f.e.lastAutosaveGraphSignatureRef.current
+    show('剪辑', 's1')
+    await vi.advanceTimersByTimeAsync(810)
+    expect(f.e.queueProjectSave).toHaveBeenCalledTimes(1)
+    expect(f.e.lastAutosaveGraphSignatureRef.current).not.toBe(before)
+    expect(f.e.queueProjectSave).toHaveBeenCalledWith(f.e.activeProject, f.e.workflowSerialization.content, 1, 'autosave')
+    f.e.lastConfirmedContentRef.current = f.e.workflowSerialization.content!
+    show('剪辑', 's1')
+    await vi.advanceTimersByTimeAsync(1000)
+    const cancel = show('撤回这次编辑', 's2')
+    cancel?.()
+    show('剪辑', 's1')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(f.e.queueProjectSave).toHaveBeenCalledTimes(1)
+    show('剪辑', 's2')
+    await vi.advanceTimersByTimeAsync(810)
+    expect(f.e.queueProjectSave).toHaveBeenCalledTimes(2)
+    expect(f.e.queueProjectSave).toHaveBeenLastCalledWith(f.e.activeProject, f.e.workflowSerialization.content, 3, 'autosave')
   })
 })
