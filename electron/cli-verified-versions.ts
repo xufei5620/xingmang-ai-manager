@@ -108,9 +108,9 @@ export const cliVerifiedVersions: Record<ProviderId, CliVersionCompatibility> = 
   grok: {
     recommended: {
       version: '1.0.112',
-      verifiedAt: '2026-12-07',
+      verifiedAt: '2026-12-14',
       verifiedSites: [],
-      note: '当前 npm latest 与 xAI stable;没有可读的变更记录(程序里的更新记录从 x.ai 取,沙箱连不上),本地假接口上重核出图地址、型号名单、标题型号、视频工具关着与钩子几项配置仍然生效,装插件不带 --trust 仍拒装、带了一次装好,结果与 1.0.92 逐条相同;Windows 包在沙箱里核不了(x.ai 被代理拦),星芒存储桶里没有这一版时照旧从 xAI 下载',
+      note: '当前 npm latest 与 xAI stable;没有可读的变更记录(程序里的更新记录从 x.ai 取,沙箱连不上),本地假接口上与 1.0.92 对照重核出图地址、型号名单、标题型号、视频工具关着、钩子、装插件 --trust 与扩展页用到的 plugin / mcp 命令,逐条相同,主链路冒烟两版发出去的请求一样;npm 安装脚本新多一个 gork 别名(~/.grok/bin/gork),星芒 Linux / macOS 的安装校验照常通过,卸载时它会留下;Windows 包在 xAI 公开下载目录里两种芯片都有(storage.googleapis.com 那份,沙箱能下),windows-latest 上实跑钩子四种电脑都照常写出提醒事件;星芒存储桶里没有这一版时照旧从 xAI 下载',
       userNote: '已更新至官方最新稳定版，出图、生成标题仍使用当前账号',
     },
     blocked: [],
