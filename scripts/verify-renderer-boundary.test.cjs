@@ -68,6 +68,8 @@ const valueImportable = [
   'electron/git-runtime',
   // isRecord 这类最基础的输入检查，主进程和渲染层共用一份（#1071 第 3 条）；文件本身什么都不 import。
   'electron/input-guards',
+  // 没登录、余额为 $0 时不让装的那两句，主进程拦下时抛、首页和新手引导的小字和提示共用一份（yoyo 2026-12-13「装前登录字」）；文件本身什么都不 import。
+  'electron/install-account-gate-copy',
   // 排在别的安装后面时卡片上那句，主进程发安装进度、Antigravity 卡按阶段配字共用一份；文件本身什么都不 import。
   'electron/installation-queue-copy',
   'electron/ipc-contract',

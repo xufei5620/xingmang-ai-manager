@@ -376,6 +376,39 @@ export function validateDesktopBucketUrl(value: string): URL {
   return url
 }
 
+/**
+ * 桶里的安装包、工作区只给确认有余额的账号下（yoyo 2026-12-13：「要有余额能下载」「桶那边也要有凭证」）：
+ * 没登录、余额为 $0、余额一时读不到，都不下桶里的，调用方照常换回官方那几路。清单（.json）不在此列：
+ * 要靠它判断「可更新」，桶上锁以后也只留这几份清单公开。
+ */
+export type DesktopBucketObjectAccess = () => Promise<boolean>
+
+let objectAccess: DesktopBucketObjectAccess | null = null
+
+/** main.ts 开机时按当前账号接上（install-account-gate.ts 的 allowsBucketObjects）；测试直接装。没接的照旧都给。 */
+export function setDesktopBucketObjectAccess(access: DesktopBucketObjectAccess | null): void {
+  objectAccess = access
+}
+
+/** 下桶里的安装包之前问这一声。问的那一下出错算不给。 */
+export async function desktopBucketObjectsAllowed(): Promise<boolean> {
+  const access = objectAccess
+  if (!access) return true
+  return access().catch(() => false)
+}
+
+function isDesktopBucketIndexPath(pathname: string): boolean {
+  return pathname.endsWith('.json')
+}
+
+/** 当前账号没确认有余额，这次不下桶里的安装包；只进运行日志（各调用方 onFallback 记的原话），不上屏。 */
+export class DesktopBucketAccessDeniedError extends DesktopBucketUnavailableError {
+  constructor() {
+    super('当前账号未确认有余额（未登录、余额为 $0 或暂时读不到余额），不从存储桶下载')
+    this.name = 'DesktopBucketAccessDeniedError'
+  }
+}
+
 /** The bucket serves objects directly, so any redirect means something in between is answering. */
 export async function fetchDesktopBucketResource(
   url: string,
@@ -383,6 +416,7 @@ export async function fetchDesktopBucketResource(
   fetchImplementation: typeof fetch,
 ): Promise<Response> {
   const target = validateDesktopBucketUrl(url)
+  if (!isDesktopBucketIndexPath(target.pathname) && !await desktopBucketObjectsAllowed()) throw new DesktopBucketAccessDeniedError()
   const response = await fetchImplementation(target.href, { ...init, redirect: 'manual', credentials: 'omit' })
   if (response.url && response.url !== target.href) {
     await response.body?.cancel().catch(() => undefined)
