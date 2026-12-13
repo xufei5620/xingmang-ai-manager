@@ -114,6 +114,9 @@ describe('renderer-v2 account dialogs in the v4 layout', () => {
     expect(markup).toMatch(/<span>填写邮箱<\/span>.*<span>输入重置码<\/span>.*<span>设置新密码<\/span>/)
     expect(markup).toMatch(/data-testid="forgot-send"[^>]*>.*发送重置邮件</)
     expect(markup).toMatch(/已想起密码？<button[^>]*data-testid="forgot-back-login"[^>]*>返回登录</)
+    // The history set's website and support sentence never shows in this set.
+    expect(markup).not.toContain('历史账号')
+    expect(markup).not.toContain('forgot-help')
   })
 
   it('sends a history account to its website with the shorter wording', () => {
