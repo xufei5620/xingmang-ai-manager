@@ -65,38 +65,33 @@ jobs:
           cat > scan.py <<'PY'
           import os, re, sys
           root = sys.argv[1]
-          pats = [
-            'video_read', 'input_video_reference', 'video_metadata_call', 'videoUnderstanding', 'video_understanding', 'VideoUnderstanding',
-            'input_audio', 'localAudio', 'audioUnderstanding', 'audio_understanding', 'AudioUnderstanding',
-            'video/mp4', 'video/webm', 'video/quicktime', 'ffmpeg', 'purpose:"user_data"', '"user_data"',
+          targets = [
+            ('"user_data"', 1500, 3),
+            ('isVideo', 400, 6),
+            ('videoFile', 400, 6),
+            ('video_file', 400, 6),
+            ('uploadVideo', 400, 6),
+            ('VideoAttachment', 400, 6),
+            ('videoAttachment', 400, 6),
+            ('"audio/x-m4a","image/avif"', 2500, 2),
+            ('audioInputs', 600, 6),
+            ('inputModalities', 300, 10),
+            ('"video"===', 300, 10),
           ]
-          limit_per = int(os.environ.get('LIMIT', '6'))
-          width = int(os.environ.get('WIDTH', '350'))
-          counts = {p: 0 for p in pats}
-          files_hit = {p: set() for p in pats}
-          shown = {p: 0 for p in pats}
           for dp, dn, fn in os.walk(root):
               for n in fn:
-                  if not n.endswith(('.js', '.mjs', '.cjs', '.json', '.html')):
+                  if not n.endswith(('.js', '.mjs', '.cjs')):
                       continue
                   path = os.path.join(dp, n)
-                  try:
-                      data = open(path, 'rb').read().decode('utf-8', 'replace')
-                  except Exception:
-                      continue
-                  for p in pats:
+                  data = open(path, 'rb').read().decode('utf-8', 'replace')
+                  for p, w, lim in targets:
+                      k = 0
                       for m in re.finditer(re.escape(p), data):
-                          counts[p] += 1
-                          files_hit[p].add(os.path.relpath(path, root))
-                          if shown[p] < limit_per:
-                              shown[p] += 1
-                              s = max(0, m.start() - width); e = min(len(data), m.end() + width)
-                              snip = data[s:e].replace('\n', ' ')
-                              print(f'=== [{p}] {os.path.relpath(path, root)} @{m.start()}')
-                              print(snip)
-          print('##### SUMMARY')
-          for p in pats:
-              print(p, counts[p], sorted(files_hit[p])[:8])
+                          k += 1
+                          if k > lim: break
+                          s = max(0, m.start() - w); e = min(len(data), m.end() + w)
+                          print(f'=== [{p}] {os.path.relpath(path, root)} @{m.start()}')
+                          print(data[s:e].replace('\n', ' '))
           PY
           python3 scan.py x
       - name: Bundled codex binary strings
