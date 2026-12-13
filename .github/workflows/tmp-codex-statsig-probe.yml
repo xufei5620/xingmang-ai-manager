@@ -46,19 +46,46 @@ jobs:
           console.log(archive, 'js files:', n)
           JS
           for f in $(find win mac -name '*.asar'); do node tool/x.cjs "$f" "$f.x"; done
-      - name: Grep Statsig storage and analytics wiring
+      - name: Search Statsig storage and analytics wiring
         run: |
           set -u
+          cat > tool/g.cjs <<'JS'
+          const fs = require('fs')
+          const path = require('path')
+          const root = process.argv[2]
+          const needles = [
+            ['disableStorage', 500, 400, 8],
+            ['client-sYWqzCYMRkUg4DqqiZcR5DGTNl2iD7zNJY0HoeDLzxR', 800, 800, 3],
+            ['cached.evaluations', 200, 200, 3],
+            ['analytics', 150, 150, 0],
+          ]
+          function walk(d) { return fs.readdirSync(d, { withFileTypes: true }).flatMap(e => e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]) }
+          const files = walk(root).filter(f => /\.(m?js|cjs)$/.test(f))
+          let i18n = 0
+          const analyticsHits = []
+          for (const f of files) {
+            const t = fs.readFileSync(f, 'utf8')
+            i18n += t.split('enable_i18n').length - 1
+            for (const [n, before, after, limit] of needles) {
+              let at = t.indexOf(n), shown = 0
+              while (at >= 0) {
+                if (n === 'analytics') {
+                  const ctx = t.slice(Math.max(0, at - before), at + after)
+                  if (/enabled/.test(ctx) && /(statsig|Statsig|disableStorage|storage)/i.test(ctx)) analyticsHits.push(path.relative(root, f) + ' :: ' + ctx.replace(/\s+/g, ' '))
+                } else if (shown < limit) {
+                  console.log('### ' + n + ' @ ' + path.relative(root, f) + ':' + at)
+                  console.log(t.slice(Math.max(0, at - before), at + after).replace(/\s+/g, ' '))
+                  shown++
+                }
+                at = t.indexOf(n, at + n.length)
+              }
+            }
+          }
+          console.log('### analytics+enabled near storage/statsig: ' + analyticsHits.length)
+          for (const h of analyticsHits.slice(0, 10)) console.log(h)
+          console.log('### enable_i18n occurrences: ' + i18n)
+          JS
           for d in $(find win mac -maxdepth 6 -type d -name '*.asar.x'); do
             echo "================ $d"
-            grep -rl --include='*.js' 'disableStorage' "$d" | head -20
-            grep -rho --include='*.js' -E '.{0,500}disableStorage.{0,300}' "$d" | head -8
-            echo "---- analytics config reads"
-            grep -rho --include='*.js' -E '.{0,200}analytics\??\.enabled.{0,200}' "$d" | head -12
-            echo "---- statsig cached evaluations key"
-            grep -rho --include='*.js' -E '.{0,160}cached\.evaluations.{0,160}' "$d" | head -4
-            echo "---- statsig client key context"
-            grep -rho --include='*.js' -E '.{0,700}client-sYWqzCYMRkUg4DqqiZcR5DGTNl2iD7zNJY0HoeDLzxR.{0,700}' "$d" | head -3
-            echo "---- enable_i18n count"
-            grep -rho --include='*.js' 'enable_i18n' "$d" | wc -l
+            timeout 300 node tool/g.cjs "$d"
           done
