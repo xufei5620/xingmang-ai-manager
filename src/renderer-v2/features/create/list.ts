@@ -10,6 +10,8 @@ export interface CreateExtraItem {
   kind: CreateExtraKind
   id: string
   title: string
+  /** 只传素材编号和类型，列表按主进程的缩略图协议取图。 */
+  cover?: { assetId: string; mediaType: 'image' | 'video' }
   /** 名字下面那行小字：视频是做到哪一步了，画布是「画布项目」。 */
   detail: string
   /** 最后一次动它的时间（毫秒）。 */

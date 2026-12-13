@@ -13,7 +13,7 @@ import { dollars } from '../../business-common'
 import { buildTopupBonus, type TopupBonus } from './topup-bonus'
 import { creditedMoney, formatAmount } from './topup-tier'
 import { runwayDaysText, shortDate } from './account-center'
-import { quotaPeriodResetAt, subscriptionResetAt, subscriptionResetTime } from '../../../../electron/subscription-summary'
+import { quotaPeriodResetAt, subscriptionActiveAt, subscriptionMoney, subscriptionResetAt, subscriptionResetTime } from '../../../../electron/subscription-summary'
 
 /**
  * 充值订阅这一页（v4 第 07 批）上由数据拼出来的话和算出来的数。都是纯函数，页面只管摆；
@@ -25,6 +25,12 @@ type Subscription = AccountSubscriptionSelf['allSubscriptions'][number]
 type QuotaPeriod = NonNullable<Subscription['quotaPeriods']>[number]
 type Order = AccountTopupOrdersPage['orders'][number]
 export type PaymentKind = 'topup' | 'subscription'
+
+/** 余额充值只实现了表单渠道，Stripe 等订阅专用结账不能借用表单充值。 */
+export function topupPaymentMethods(info: AccountTopupInfo | null) {
+  if (!info?.onlineTopupEnabled || !info.paymentComplianceConfirmed) return []
+  return info.paymentMethods.filter(method => method.provider === 'epay')
+}
 
 export function subscriptionPaymentMethods(
   plan: AccountSubscriptionPlan,
@@ -144,23 +150,30 @@ export function paymentTerminalBody(event: AccountPaymentWindowTerminalEvent, ki
 
 /**
  * 订阅开通后，工具那边换没换过去的一句话。星芒账号的订阅不看 Key 在哪个分组，
- * 请求按「扣费顺序」自动先扣订阅，不用换；历史账号的订阅只对订阅分组里的 Key
+ * 请求按「扣费顺序」结算，不用换；历史账号的订阅只对订阅分组里的 Key
  * 生效，要把用得上的工具换一把 Key（switched 就是换好的那几个工具的名字）。
  */
 export function subscriptionToolsNotice(
-  input: { followsPreference: true } | { followsPreference: false; switched: readonly string[] } | { followsPreference: false; error: string },
-): { tone: 'ok' | 'warn'; title: string; body: string; action?: 'health' } {
-  if (input.followsPreference) return {
-    tone: 'ok', title: '工具无需重新设置', body: '工具请求将按「扣费顺序」优先使用订阅额度。',
+  input: { followsPreference: true; preference?: AccountSubscriptionBillingPreference | null }
+    | { followsPreference: false; switched: readonly string[]; current?: readonly string[] }
+    | { followsPreference: false; error: string },
+): { tone: 'ok' | 'warn'; title: string; body: string; action?: 'retry' | 'refresh' } {
+  if (input.followsPreference) {
+    if (!input.preference) return {
+      tone: 'warn', title: '订阅已开通，扣费顺序待核对', body: '暂时无法确认扣费顺序，请刷新订阅信息。无需重复购买。', action: 'refresh',
+    }
+    return { tone: 'ok', title: '工具无需重新设置', body: billingPreferenceNote(input.preference) }
   }
   if ('error' in input) return {
-    tone: 'warn', title: '订阅已开通，工具尚未切换', body: `${input.error} 请前往「检查」页点击「重新写入密钥」。`, action: 'health',
+    tone: 'warn', title: '订阅已开通，工具待核对', body: `${input.error} 无需重复购买。`, action: 'retry',
   }
+  const current = input.current?.length ? `${input.current.join('、')} 已在生效的订阅分组中。` : ''
   if (input.switched.length) return {
-    tone: 'ok', title: '工具已改用订阅额度', body: `${input.switched.join('、')} 已切换为该订阅，无需重新设置。`,
+    tone: 'ok', title: '订阅分组已写入并核对', body: `${input.switched.join('、')} 已切换。请重新打开正在运行的工具。${current}`,
   }
+  if (current) return { tone: 'ok', title: '订阅分组已核对', body: current }
   return {
-    tone: 'ok', title: '工具无需重新设置', body: '对应工具安装并登录后，将自动使用订阅额度。',
+    tone: 'warn', title: '订阅已开通，工具保留原配置', body: '没有可自动切换的工具。请在首页核对安装状态和连接来源，无需重复购买。', action: 'retry',
   }
 }
 
@@ -266,21 +279,21 @@ export function planTermText(
   const duration = planDurationText(plan)
   const quota = planQuotaUsd(plan, quotaPerUnit)
   const daily = plan.quotaResetPeriod === 'daily' && typeof plan.totalAmount === 'number' && plan.totalAmount > 0
-  return [duration && `/ ${duration}`, quota !== null && `含 ${dollars(quota)} 额度`, daily && '每天重置额度'].filter(Boolean).join('，')
+  return [duration && `/ ${duration}`, quota !== null && `含 ${subscriptionMoney(quota, dollars)} 额度`, daily && '每天重置额度'].filter(Boolean).join('，')
 }
 
 /**
  * 套餐卡对得上的自己那份订阅（「生效中」「已用 …，… 到期」）。历史账号订阅上的编号是订阅分组，
  * 跟套餐编号不是一回事，不去对。
  */
-export function planSubscription(plan: Pick<AccountSubscriptionPlan, 'id'>, subscriptions: readonly Subscription[]): Subscription | null {
-  return subscriptions.find((subscription) => subscription.source !== 'sub2api' && subscription.planId === plan.id && subscription.status === 'active') ?? null
+export function planSubscription(plan: Pick<AccountSubscriptionPlan, 'id'>, subscriptions: readonly Subscription[], now = Date.now()): Subscription | null {
+  return subscriptions.find((subscription) => subscription.source !== 'sub2api' && subscription.planId === plan.id && subscriptionActiveAt(subscription, now)) ?? null
 }
 
 /** 套餐卡底下那句：「已用 $3.20，11月13日到期」；已用读不到只写到期。 */
 export function planUsageText(subscription: Pick<Subscription, 'amountUsed' | 'endsAt'>, quotaPerUnit: number | null | undefined, now: Date = new Date()): string {
   const ends = shortDate(subscription.endsAt, now)
-  const used = typeof subscription.amountUsed === 'number' && quotaPerUnit && quotaPerUnit > 0 ? dollars(subscription.amountUsed / quotaPerUnit) : null
+  const used = typeof subscription.amountUsed === 'number' && quotaPerUnit && quotaPerUnit > 0 ? subscriptionMoney(subscription.amountUsed / quotaPerUnit, dollars) : null
   const expiry = ends ? `${ends}到期` : ''
   return used === null ? expiry : expiry ? `已用 ${used}，${expiry}` : `已用 ${used}`
 }
@@ -302,9 +315,9 @@ export function subscriptionResetSuffix(
 /** 扣费顺序四个选项各自下面那句（字表批07；「只用订阅」按注里的建议句）。 */
 export function billingPreferenceNote(preference: AccountSubscriptionBillingPreference): string {
   switch (preference) {
-    case 'subscription_first': return '订阅额度用尽后自动改扣余额，使用不中断。'
-    case 'wallet_first': return '余额用尽后扣除订阅额度。'
-    case 'subscription_only': return '订阅额度用尽后停止使用，需续购订阅或更改扣费顺序。'
+    case 'subscription_first': return '先扣订阅，订阅额度用尽后再扣余额。'
+    case 'wallet_first': return '先扣余额，余额用尽后再扣订阅。'
+    case 'subscription_only': return '只用订阅，额度用尽后不会扣余额。'
     case 'wallet_only': return '不使用订阅额度，全部用量从余额扣除。'
   }
 }
@@ -397,7 +410,7 @@ export function topupBonusIncentiveText(
 
 /**
  * 买套餐的框里摆的套餐，跟后台这一刻的比出来的结果：price = 价格或币种变了；terms = 价格没变，
- * 时长、额度或额度重置的规矩变了；gone = 列表里已经没有这个套餐（下架了）。
+ * 权益、限制或支付方案变了；gone = 列表里已经没有这个套餐（下架了）。
  */
 export type PurchasePlanChange = 'none' | 'price' | 'terms' | 'gone'
 
@@ -410,14 +423,11 @@ export function followPurchasePlan(
   seen: AccountSubscriptionPlan,
   fresh: readonly AccountSubscriptionPlan[],
 ): { change: Exclude<PurchasePlanChange, 'gone'>; plan: AccountSubscriptionPlan } | { change: 'gone'; plan: null } {
-  const plan = fresh.find((item) => item.id === seen.id)
-  if (!plan) return { change: 'gone', plan: null }
+  const matches = fresh.filter((item) => item.id === seen.id)
+  if (matches.length !== 1) return { change: 'gone', plan: null }
+  const plan = matches[0]
   if (plan.priceAmount !== seen.priceAmount || planCurrency(plan) !== planCurrency(seen)) return { change: 'price', plan }
-  if (
-    planDurationText(plan) !== planDurationText(seen)
-    || plan.totalAmount !== seen.totalAmount
-    || plan.quotaResetPeriod !== seen.quotaResetPeriod
-  ) return { change: 'terms', plan }
+  if (changedPlanTerms(seen, plan).length) return { change: 'terms', plan }
   return { change: 'none', plan }
 }
 
@@ -425,19 +435,57 @@ function planCurrency(plan: Pick<AccountSubscriptionPlan, 'currency'>): string {
   return (plan.currency || 'USD').toUpperCase()
 }
 
-/** 框里那份套餐变了时框顶那条（N3，yoyo 11-21 要书面口吻）；没变为 null。price 那句把调整前后的价都写出来。 */
+/** 同一套差异既决定是否拦截，也供确认框说明变更。外部支付只展示渠道，绝不显示商品编号。 */
+function changedPlanTerms(before: AccountSubscriptionPlan, after: AccountSubscriptionPlan, quotaPerUnit?: number | null): string[] {
+  const changes: string[] = []
+  function describe(label: string, oldValue: string, newValue: string) {
+    changes.push(`${label}由「${oldValue || '未指定'}」改为「${newValue || '未指定'}」`)
+  }
+  if (before.title !== after.title) describe('套餐名称', before.title, after.title)
+  if (before.subtitle !== after.subtitle) describe('套餐说明', before.subtitle, after.subtitle)
+  if (before.upgradeGroup !== after.upgradeGroup) describe('生效分组', before.upgradeGroup, after.upgradeGroup)
+  if (before.downgradeGroup !== after.downgradeGroup) describe('到期分组', before.downgradeGroup, after.downgradeGroup)
+  if (before.allowBalancePay !== after.allowBalancePay) changes.push(after.allowBalancePay ? '现可用余额支付' : '不再支持余额支付')
+  if (before.allowWalletOverflow !== after.allowWalletOverflow) changes.push(after.allowWalletOverflow ? '超额后可扣余额' : '超额后不再扣余额')
+  if (before.maxPurchasePerUser !== after.maxPurchasePerUser) {
+    const limit = (n: number) => n > 0 ? `${n} 次` : '不限次数'
+    describe('每人限购', limit(before.maxPurchasePerUser), limit(after.maxPurchasePerUser))
+  }
+  if (before.durationUnit !== after.durationUnit || (after.durationUnit === 'custom'
+    ? before.customSeconds !== after.customSeconds : before.durationValue !== after.durationValue)) {
+    const duration = (plan: AccountSubscriptionPlan) => plan.durationUnit === 'custom'
+      ? `${plan.customSeconds} 秒` : planDurationText(plan) ?? '未指定'
+    describe('有效期', duration(before), duration(after))
+  }
+  if (before.totalAmount !== after.totalAmount) {
+    const from = planQuotaUsd(before, quotaPerUnit)
+    const to = planQuotaUsd(after, quotaPerUnit)
+    if (from !== null && to !== null && dollars(from) !== dollars(to)) describe('额度', dollars(from), dollars(to))
+    else changes.push('套餐额度已调整')
+  }
+  if (before.quotaResetPeriod !== after.quotaResetPeriod || (after.quotaResetPeriod === 'custom'
+    && before.quotaResetCustomSeconds !== after.quotaResetCustomSeconds)) {
+    const reset = (plan: AccountSubscriptionPlan) => plan.quotaResetPeriod === 'custom'
+      ? `每 ${plan.quotaResetCustomSeconds} 秒` : { never: '不重置', daily: '每天', weekly: '每周', monthly: '每月' }[plan.quotaResetPeriod]
+    describe('额度重置', reset(before), reset(after))
+  }
+  if (before.stripePriceId !== after.stripePriceId) changes.push('Stripe 支付方案已调整')
+  if (before.creemProductId !== after.creemProductId) changes.push('Creem 支付方案已调整')
+  if (before.waffoPancakeProductId !== after.waffoPancakeProductId) changes.push('Waffo 支付方案已调整')
+  return changes
+}
+
 export function purchasePlanNotice(
   change: PurchasePlanChange,
-  before: Pick<AccountSubscriptionPlan, 'priceAmount' | 'currency'>,
-  after: Pick<AccountSubscriptionPlan, 'priceAmount' | 'currency'> | null,
+  before: AccountSubscriptionPlan,
+  after: AccountSubscriptionPlan | null,
+  quotaPerUnit?: number | null,
 ): { title: string; body: string } | null {
-  if (change === 'price' && after) return {
-    title: '价格已更新',
-    body: `价格由 ${planPriceText(before)} 调整为 ${planPriceText(after)}，请确认后重新支付。`,
-  }
-  if (change === 'terms') return { title: '套餐内容已更新', body: '套餐的时长或额度已调整，价格不变，请确认后重新支付。' }
   if (change === 'gone') return { title: '该套餐已下架', body: '请关闭此窗口，选择其他套餐。' }
-  return null
+  if (!after || change === 'none') return null
+  const changes = changedPlanTerms(before, after, quotaPerUnit)
+  if (change === 'price') changes.unshift(`价格由 ${planPriceText(before)} 调整为 ${planPriceText(after)}`)
+  return { title: change === 'price' ? '价格已更新' : '套餐内容已更新', body: `${changes.join('，')}，请确认后重新支付。` }
 }
 
 /**

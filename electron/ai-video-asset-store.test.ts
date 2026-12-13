@@ -306,6 +306,20 @@ function listAllFilesUnder(directory: string): string[] {
 }
 
 describe('AiVideoAssetStore streaming composed export', () => {
+
+  it('discards the staged file when the owner changes before atomic publication', async () => {
+    const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-composed-scope-'))
+    roots.push(outputRoot)
+    const store = new AiVideoAssetStore({ outputRoot })
+    const session = await store.beginComposedWrite(7)
+    await session.writeChunk(0, mp4TailMoov(100))
+    const check = vi.fn(() => { throw new Error('所属工程已变化') })
+    await expect(session.finish(check)).rejects.toThrow()
+    expect(check).toHaveBeenCalledOnce()
+    expect(await store.listOwned(7)).toEqual([])
+    expect(fs.readdirSync(outputRoot, { recursive: true }).filter((name) => /\.(?:tmp|mp4)$/.test(String(name)))).toEqual([])
+  })
+
   it('writes chunks sequentially and out-of-order (header patch), streams metadata and persists atomically', async () => {
     const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-video-stream-'))
     roots.push(outputRoot)

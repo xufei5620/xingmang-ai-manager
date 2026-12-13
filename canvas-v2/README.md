@@ -22,6 +22,14 @@ npm run build      # tsc + vite，产物在 dist/
 node e2e/canvas-kernel-smoke.mjs
 ```
 
+## 桌面时间轴编解码
+
+正式桌面构建设置 `XINGMANG_RENDERER=v2`。只有内核时间轴宿主静态导入 `../../timeline/composition-binding` 时，Vite 才接到桌面自有的 [按需加载器](../src/renderer-v2/features/video-studio/canvas-timeline/load.ts)。锁定的内核不含这个入口时，构建不会引入该模块。启用成片仍需按 T13 正式同步支持此接口的上游版本。网页构建与旧版界面不接入。
+
+- 适配器复用视频工作台的 Mediabunny、字幕布局、分块输入输出和实际编码能力探测。只接收已绑定的字节读取函数、画布及按位置写入函数，不接受素材路径和网址，不增加 IPC。项目、账号、站点或窗口失效会阻止旧任务继续。
+- 成片固定为 MP4，画面依次测试 H.264、VP9、AV1，有声音时依次测试 AAC、Opus。播放器对这些组合的支持不同。没有适用编码器就停止导出，只有原本无声或全部静音的时间轴才省略音轨。
+- 同步后运行 `npm run canvas:prepare` 并设置 `XINGMANG_REQUIRE_CANVAS_DIST=1` 检查网络、凭据和来源。渲染边界测试会核对绑定范围并用真实内核类型检查适配器。产物清单应包含独立加载的编解码模块与对应的第三方包。
+
 ## 当前状态（生态增强 v1）
 
 - 10 类核心媒体节点、类型化端口、节点注册表和未知节点降级占位。

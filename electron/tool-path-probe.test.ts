@@ -1,8 +1,8 @@
-import { EventEmitter } from 'node:events'
+import { EventEmitter, getEventListeners } from 'node:events'
 import type https from 'node:https'
 import { Readable } from 'node:stream'
 import tls from 'node:tls'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   chainEndsOutsideBundledRoots,
   describePeerCertificate,
@@ -17,6 +17,18 @@ import {
   type ToolPathCertificateTarget,
   type ToolPathResult,
 } from './tool-path-probe'
+
+// 只用随 Node 附带的测试信任根，不读取宿主证书库。单测单独运行也无需等待真实 worker。
+vi.mock('node:worker_threads', async () => {
+  const { EventEmitter } = await import('node:events')
+  return { Worker: class extends EventEmitter {
+    constructor() {
+      super()
+      void Promise.resolve().then(() => this.emit('message', []))
+    }
+    async terminate() { return 0 }
+  } }
+})
 
 // RFC 5737 / RFC 3849 documentation addresses only.
 const v4 = '192.0.2.10'
@@ -81,6 +93,95 @@ function lookupOf(entries: { address: string; family: number }[]) {
 const [directOrigin, primaryOrigin] = toolPathOrigins()
 
 describe('tool-path-probe', () => {
+  it.each(['request', 'end', 'mixed', 'silent'])('settles a %s transport inside the total budget', async mode => {
+    const calls: string[] = []
+    const request = ((options: { host: string }) => {
+      calls.push(options.host)
+      if (mode === 'request' || (mode === 'mixed' && calls.length === 1)) throw codedError('ECONNRESET')
+      const emitter = new EventEmitter()
+      return Object.assign(emitter, { end() {
+        if (mode === 'end') throw codedError('EPROTO')
+        if (mode === 'mixed') emitter.emit('error', codedError('ECONNREFUSED'))
+      } })
+    }) as unknown as typeof https.request
+    const address = '192.0.2.1'
+    const result = await probeToolPathDirect(directOrigin, {
+      lookup: lookupOf((mode === 'mixed' ? [address, v4b] : [address]).map(address => ({ address, family: 4 }))),
+      request, timeoutMs: 260, staggerMs: 15,
+    })
+    expect(result.attempts.map(entry => entry.kind)).toEqual(mode === 'mixed' ? ['reset', 'refused']
+      : [mode === 'end' ? 'tls' : mode === 'silent' ? 'timeout' : 'reset'])
+    expect(calls).toHaveLength(result.attempts.length)
+  }, 1200)
+
+  it('returns at 260ms with only attempted addresses and detaches its caller', async () => {
+    vi.useFakeTimers()
+    try {
+      const caller = new AbortController()
+      const request = vi.fn(() => Object.assign(new EventEmitter(), { end() {} }))
+      const pending = probeToolPathDirect(directOrigin, {
+        lookup: lookupOf([{ address: v4, family: 4 }, { address: v4b, family: 4 }]),
+        request: request as unknown as typeof https.request, timeoutMs: 260, staggerMs: 500, signal: caller.signal,
+      })
+      await vi.advanceTimersByTimeAsync(260)
+      expect(await pending).toMatchObject({ kind: 'timeout', attempts: [{ address: v4, durationMs: 260 }] })
+      expect(getEventListeners(caller.signal, 'abort')).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(request).toHaveBeenCalledTimes(1)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('stops before lookup on pre-abort and never schedules a delayed next address after abort', async () => {
+    const controller = new AbortController()
+    const lookup = vi.fn(lookupOf([{ address: v4, family: 4 }, { address: v4b, family: 4 }]))
+    const request = vi.fn(() => Object.assign(new EventEmitter(), { end() { controller.abort() } }))
+    const options = { signal: controller.signal, lookup, request: request as unknown as typeof https.request, timeoutMs: 260, staggerMs: 15 }
+    expect(await probeToolPathDirect(primaryOrigin, options)).toMatchObject({ ok: false, kind: 'timeout' })
+    expect(await probeToolPathDirect(primaryOrigin, options)).toMatchObject({ ok: false, kind: 'timeout' })
+    await new Promise(resolve => setTimeout(resolve, 35))
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(lookup).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a synchronous refusal as evidence when the next address succeeds', async () => {
+    const healthy = fakeRequest({ [v4b]: { kind: 'respond' } })
+    const request = ((...args: Parameters<typeof https.request>) => {
+      if ((args[0] as https.RequestOptions).host === v4) throw codedError('ECONNREFUSED')
+      return healthy(...args)
+    }) as typeof https.request
+    const result = await probeToolPathDirect(directOrigin, {
+      lookup: lookupOf([{ address: v4, family: 4 }, { address: v4b, family: 4 }]), request, timeoutMs: 260,
+    })
+    expect(result).toMatchObject({ ok: true, attempts: [{ kind: 'refused' }, { address: v4b, ok: true }] })
+  })
+
+  it('keeps the winning evidence stable after abort and a late error', async () => {
+    const result = await probeToolPathDirect(directOrigin, {
+      lookup: lookupOf([{ address: v4, family: 4 }, { address: v4b, family: 4 }]),
+      request: fakeRequest({ [v4]: { kind: 'error', code: 'ECONNRESET', delayMs: 55 }, [v4b]: { kind: 'respond' } }),
+      staggerMs: 5, timeoutMs: 260,
+    })
+    expect(result.ok).toBe(true)
+    const evidence = structuredClone(result)
+    await new Promise(resolve => setTimeout(resolve, 75))
+    expect(result).toEqual(evidence)
+    expect(result.attempts.map(entry => entry.address)).toEqual([v4b])
+  })
+
+  it('bounds certificate diagnostics without losing the verdict', async () => {
+    const result = await probeToolPathDirect(primaryOrigin, { lookup: lookupOf([{ address: v4, family: 4 }]),
+      request: fakeRequest({ [v4]: { kind: 'error', code: 'CERT_HAS_EXPIRED' } }),
+      inspectCertificate: () => new Promise(() => {}), timeoutMs: 260 })
+    expect(result.kind).toBe('certificate')
+  }, 1200)
+
+  it('bounds proxies that ignore cancellation before and after headers', async () => {
+    const silent = () => new Promise<Response>(() => {})
+    expect((await probeToolPathThroughFetch(silent, primaryOrigin, 35)).kind).toBe('timeout')
+    expect((await probeToolPathThroughFetch(async () => new Response(new ReadableStream()), primaryOrigin, 35)).kind).toBe('slow')
+    expect((await probeToolPathThroughFetch(async () => new Response('{"success":true}'), primaryOrigin, 35)).ok).toBe(true)
+  }, 1200)
+
   it('only probes the xm account line origins', async () => {
     expect(toolPathOrigins()).toHaveLength(2)
     expect(primaryOrigin).toMatch(/^https:\/\//)
@@ -88,7 +189,7 @@ describe('tool-path-probe', () => {
       .rejects.toThrow('只探测星芒账号自己的线路')
     await expect(probeToolPathDirect(`${directOrigin}/api`, { lookup: lookupOf([{ address: v4, family: 4 }]) }))
       .rejects.toThrow('只探测星芒账号自己的线路')
-    await expect(probeToolPathThroughFetch(fetch, 'http://example.com')).rejects.toThrow('只探测星芒账号自己的线路')
+    await expect(probeToolPathThroughFetch(async () => { throw new Error('blocked') }, 'http://example.com')).rejects.toThrow('只探测星芒账号自己的线路')
   })
 
   it('connects to the resolved address with the real hostname for SNI and Host', async () => {

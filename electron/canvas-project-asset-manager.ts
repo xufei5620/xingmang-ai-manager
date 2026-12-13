@@ -97,6 +97,8 @@ export class CanvasProjectAssetManager {
   private readonly contexts = new Map<string, Promise<CanvasProjectAssetContext>>()
   private readonly locations = new Map<string, string | null>()
   private readonly now: () => number
+  // 旧读取可能在改名通知清缓存之后才返回，不能让它把过期行再放回五秒缓存。
+  private libraryRevision = 0
   private readonly librarySourceSnapshots = new Map<number, { at: number; listed: CanvasProjectLibrarySource[] }>()
   private readonly libraryFolderSnapshots = new Map<string, { at: number; rows: AiMediaLibraryRow[] }>()
   // The asset root each project folder's stores were made for: the migration copies their files by path.
@@ -172,12 +174,14 @@ export class CanvasProjectAssetManager {
     assertUserId(userId)
     assertProjectId(projectId)
     this.contexts.delete(`${userId}:${projectId}`)
+    this.libraryRevision++
     this.libraryFolderSnapshots.delete(`${userId}:${projectId}`)
     this.librarySourceSnapshots.delete(userId)
   }
 
   /** Drops cached account-wide library snapshots immediately after any asset write, import, delete, or restore. */
   invalidateLibrarySnapshots(userId?: number): void {
+    this.libraryRevision++
     if (userId === undefined) {
       this.librarySourceSnapshots.clear()
       this.libraryFolderSnapshots.clear()
@@ -214,6 +218,7 @@ export class CanvasProjectAssetManager {
     const context = await this.forProject(userId, projectId)
     const asset = await context.images.storeBase64(userId, value, this.imageMetadata(metadata))
     await this.markGenerated(context, userId, asset.assetId, metadata?.prompt)
+    this.libraryRevision++
     this.libraryFolderSnapshots.delete(`${userId}:${projectId}`)
     this.remember(userId, 'image', asset.assetId, projectId, context)
     this.emitAssetChanged({ mediaType: 'image', reason: 'created', assetId: asset.assetId })
@@ -225,6 +230,7 @@ export class CanvasProjectAssetManager {
     const context = await this.forProject(userId, projectId)
     const asset = await context.images.storeRemoteUrl(userId, url, this.imageMetadata(metadata), downloadOptions)
     await this.markGenerated(context, userId, asset.assetId, metadata?.prompt)
+    this.libraryRevision++
     this.libraryFolderSnapshots.delete(`${userId}:${projectId}`)
     this.remember(userId, 'image', asset.assetId, projectId, context)
     this.emitAssetChanged({ mediaType: 'image', reason: 'created', assetId: asset.assetId })
@@ -252,6 +258,7 @@ export class CanvasProjectAssetManager {
     const context = await this.forProject(userId, projectId)
     const asset = await context.videos.storeMp4(userId, bytes, { taskId: metadata.taskId })
     await this.markGenerated(context, userId, asset.assetId, metadata.prompt)
+    this.libraryRevision++
     this.libraryFolderSnapshots.delete(`${userId}:${projectId}`)
     this.remember(userId, 'video', asset.assetId, projectId, context)
     this.emitAssetChanged({ mediaType: 'video', reason: 'created', assetId: asset.assetId })
@@ -407,12 +414,14 @@ export class CanvasProjectAssetManager {
     const now = this.now()
     const known = this.librarySourceSnapshots.get(userId)
     if (known && now >= known.at && now - known.at < LIBRARY_SNAPSHOT_MS) return known.listed
+    const revision = this.libraryRevision
     let listed: CanvasProjectLibrarySource[]
     try {
       listed = await this.projects.listLibrarySources(userId)
     } catch {
       return []
     }
+    if (revision !== this.libraryRevision) return listed
     if (this.librarySourceSnapshots.size >= MAXIMUM_LIBRARY_SNAPSHOTS) this.librarySourceSnapshots.clear()
     this.librarySourceSnapshots.set(userId, { at: now, listed })
     return listed
@@ -432,6 +441,7 @@ export class CanvasProjectAssetManager {
   private async folderWorks(userId: number, source: CanvasProjectLibrarySource): Promise<AiMediaLibraryRow[]> {
     const key = `${userId}:${source.id}`
     const now = this.now()
+    const revision = this.libraryRevision
     const known = this.libraryFolderSnapshots.get(key)
     let rows: AiMediaLibraryRow[]
     if (known && now >= known.at && now - known.at < LIBRARY_SNAPSHOT_MS) {
@@ -445,8 +455,10 @@ export class CanvasProjectAssetManager {
       } catch {
         rows = []
       }
-      if (this.libraryFolderSnapshots.size >= MAXIMUM_LIBRARY_SNAPSHOTS) this.libraryFolderSnapshots.clear()
-      this.libraryFolderSnapshots.set(key, { at: now, rows })
+      if (revision === this.libraryRevision) {
+        if (this.libraryFolderSnapshots.size >= MAXIMUM_LIBRARY_SNAPSHOTS) this.libraryFolderSnapshots.clear()
+        this.libraryFolderSnapshots.set(key, { at: now, rows })
+      }
     }
     return rows.map((row) => ({ ...row, canvas: { projectId: source.id, projectName: source.name } }))
   }

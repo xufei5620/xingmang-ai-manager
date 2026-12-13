@@ -112,6 +112,17 @@ describe('account center subscription card', () => {
     expect(subscriptionOverview({ billingPreference: 'wallet_only', activeSubscriptions: [subscription] }, { now: now.getTime(), quotaPerUnit })?.preference).toBe('wallet_only')
   })
 
+  it('separates confirmed zero, missing usage and an uncapped subscription in the account card', () => {
+    function state(amountTotal: number | null, amountUsed: number | null) {
+      return subscriptionOverview({ billingPreference: 'subscription_only', activeSubscriptions: [{ ...subscription, amountTotal, amountUsed }] },
+        { now: now.getTime(), quotaPerUnit })?.availability
+    }
+    expect(state(10, 10)).toBe('exhausted')
+    expect(state(10, null)).toBe('unknown')
+    expect(state(null, 0)).toBe('unknown')
+    expect(state(0, 0)).toBe('unlimited')
+  })
+
   it('marks a plan that is about to end or nearly used up', () => {
     const ending = { ...subscription, endsAt: new Date(now.getTime() + 86_400_000).toISOString() }
     expect(subscriptionOverview({ billingPreference: null, activeSubscriptions: [ending] }, { now: now.getTime(), quotaPerUnit })?.short).toBe(true)

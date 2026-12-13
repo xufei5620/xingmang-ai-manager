@@ -1,4 +1,4 @@
-import type { PlatformCapabilities, ProviderId, SystemSnapshot } from '../../../../electron/ipc-contract'
+import type { PlatformCapabilities, ProviderId, SystemSnapshot, ToolStatus } from '../../../../electron/ipc-contract'
 import { minimumSupportedNodeVersion } from '../../../../electron/versions'
 import { rawErrorMessage } from '../../business-common'
 
@@ -46,6 +46,16 @@ const installRuntimeNames: Record<InstallRuntimeId, string> = { node: 'Node.js' 
  */
 export function cliNeedsNodeRuntime(platform: Pick<PlatformCapabilities, 'cliNeedsNodeRuntime'> | null | undefined, provider: ProviderId): boolean {
   return platform?.cliNeedsNodeRuntime?.[provider] ?? true
+}
+
+// 已安装的原生程序可以直接运行。安装、重装仍用平台的安装依赖表。
+export function cliNeedsNodeToRun(
+  platform: Pick<PlatformCapabilities, 'cliNeedsNodeRuntime'>,
+  provider: ProviderId,
+  status: Pick<ToolStatus, 'installed' | 'installSource'>,
+): boolean {
+  if (status.installed && status.installSource === 'native' && (provider === 'codex' || provider === 'claude')) return false
+  return cliNeedsNodeRuntime(platform, provider)
 }
 
 export interface CliInstallPlan {

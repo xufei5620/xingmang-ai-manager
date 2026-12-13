@@ -9,6 +9,7 @@ const {
   FAKE_KEY,
   REPLY_TEXT,
   cliEnvironment,
+  nativeEnvironment,
   diffShapes,
   judgeRun,
   leftoverHosts,
@@ -32,6 +33,7 @@ function httpRecord(overrides = {}) {
     openaiBeta: [],
     model: 'claude-opus-5-5',
     bodyKeys: ['messages', 'model'],
+    turns: ['primary'],
     stream: true,
     ...overrides,
   }
@@ -87,6 +89,27 @@ test('the CLI environment carries none of the runner variables that could redire
   assert.equal(cliEnvironment('/tmp/home', { isRoot: true }).IS_SANDBOX, '1')
 })
 
+test('native runs disable background work without inheriting the login environment', () => {
+  const env = nativeEnvironment('/tmp/synthetic')
+  assert.equal(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, '1')
+  assert.equal(env.GROK_DISABLE_AUTOUPDATER, '1')
+  assert.equal(env.OTEL_SDK_DISABLED, 'true')
+  assert.equal(env.CODEX_HOME, undefined)
+  assert.equal(env.GROK_HOME, undefined)
+  assert.equal(env.OPENAI_API_KEY, undefined)
+})
+
+test('a listing, an auxiliary call or a duplicate answer cannot pass as one customer turn', () => {
+  const check = (requests, result = passing) => judgeRun(result, requests, 'claude-opus-5-5').join()
+  assert.match(check([httpRecord({ method: 'GET', path: '/v1/models' })]), /没有一条对话请求/)
+  assert.match(check([httpRecord({ turns: ['auxiliary'] })]), /主请求/)
+  assert.match(check([httpRecord({ model: null })]), /缺少型号/)
+  assert.match(check([httpRecord(), httpRecord()]), /主请求/)
+  assert.match(check([httpRecord()], { ...passing, output: REPLY_TEXT.repeat(2) }), /重复/)
+  assert.match(check([httpRecord()], { ...passing, output: '', stderr: REPLY_TEXT }), /没有假中转的回答/)
+  assert.match(judgeRun(passing, [httpRecord()], 'claude-opus-5-5', 1000, 'another-answer').join(), /没有假中转的回答/)
+})
+
 test('judgeRun passes a run that reached the relay with the written key and model', () => {
   assert.deepEqual(judgeRun(passing, [httpRecord({ method: 'HEAD', path: '/api/hello', credential: 'missing' }), httpRecord()], 'claude-opus-5-5'), [])
 })
@@ -114,6 +137,14 @@ test('judgeRun leaves the Codex memory request out of the model check but not ou
   })
   const memory = { ...conversation, headers: ['authorization', 'x-openai-memgen-request', 'x-openai-subagent'], models: ['gpt-6.1-terra'] }
   assert.deepEqual(judgeRun(passing, [memory, conversation], 'gpt-6.3-astra'), [])
+  const auxiliary = { ...conversation, turns: ['auxiliary'] }
+  const check = (...entries) => judgeRun(passing, [memory, ...entries], 'gpt-6.3-astra').join()
+  assert.equal(check(conversation, auxiliary), '')
+  assert.match(check(auxiliary), /主请求/)
+  assert.match(check(conversation, conversation), /主请求/)
+  assert.match(check(conversation, { ...auxiliary, credential: 'missing' }), /不是星芒写进配置的那把密钥/)
+  assert.match(check(conversation, { ...auxiliary, models: [] }), /缺少型号/)
+  assert.match(check(conversation, { ...auxiliary, models: ['other'] }), /型号是 other/)
   assert.match(judgeRun(passing, [{ ...memory, credential: 'other' }, conversation], 'gpt-6.3-astra').join(), /不是星芒写进配置的那把密钥/)
   // A memory request alone is not the customer's message reaching the relay.
   assert.match(judgeRun(passing, [memory], 'gpt-6.3-astra').join(), /没有一条对话请求/)
@@ -146,6 +177,7 @@ test('credentialVerdict recognises the fake key in either header and nothing els
   assert.equal(credentialVerdict({ authorization: `Bearer ${FAKE_KEY}` }, FAKE_KEY), 'expected')
   assert.equal(credentialVerdict({ 'x-api-key': FAKE_KEY }, FAKE_KEY), 'expected')
   assert.equal(credentialVerdict({ authorization: 'Bearer sk-other' }, FAKE_KEY), 'other')
+  assert.equal(credentialVerdict({ authorization: `Bearer ${FAKE_KEY}`, 'x-api-key': 'other' }, FAKE_KEY), 'other')
   assert.equal(credentialVerdict({}, FAKE_KEY), 'missing')
 })
 
@@ -284,6 +316,58 @@ test('the fake relay refuses a WebSocket upgrade without the written key', async
   if (socket) socket.destroy()
   assert.equal(response.statusCode, 404)
   assert.equal(relay.requests[0].credential, 'missing')
+})
+
+test('Grok helpers also quote the prompt but cannot supply the primary answer or persist its contents', async (t) => {
+  const prompt = 'private test prompt'
+  const relay = await startFakeRelay({ key: FAKE_KEY, replyText: REPLY_TEXT, prompt })
+  t.after(() => relay.close())
+  const user = { role: 'user', content: [{ type: 'input_text', text: '(' + prompt + ')' }] }
+  const model = 'grok-4.6'
+  const send = (input, tools) => postJson(relay.origin, '/v1/responses?secret=never-record', { model, input, tools }, { 'x-api-key': FAKE_KEY })
+  const setup = { role: 'user', content: 'context' }
+  const auxiliary = await send([user], [{}])
+  const primary = await send([setup, setup, user], [{}, {}])
+  const summary = await send([user], [])
+  assert.deepEqual(relay.requests.map((entry) => entry.turns), [['auxiliary'], ['primary'], ['auxiliary']])
+  assert.ok(primary.text.includes(REPLY_TEXT))
+  assert.ok(!auxiliary.text.includes(REPLY_TEXT) && !summary.text.includes(REPLY_TEXT))
+  assert.doesNotMatch(JSON.stringify(relay.requests), /private test prompt|never-record/)
+  assert.deepEqual(judgeRun(passing, relay.requests, model), [])
+})
+
+test('one Codex socket may carry a warmup and one user turn, never two user turns', async (t) => {
+  const prompt = 'a single question'
+  const relay = await startFakeRelay({ key: FAKE_KEY, replyText: REPLY_TEXT, prompt })
+  t.after(() => relay.close())
+  const { socket } = await openWebSocket(relay.origin, { Authorization: 'Bearer ' + FAKE_KEY })
+  t.after(() => socket.destroy())
+  const model = 'gpt-6-astra'
+  const send = (params) => {
+    const events = readEvents(socket, (event) => event.type === 'response.completed')
+    socket.write(maskedTextFrame(JSON.stringify({ type: 'response.create', model, ...params })))
+    return events
+  }
+  const ask = { input: [{ role: 'user', content: [{ type: 'input_text', text: prompt }] }] }
+  const warmup = await send({ generate: false, input: [] })
+  assert.ok(!JSON.stringify(warmup).includes(REPLY_TEXT))
+  await send(ask)
+  assert.deepEqual(relay.requests[0].turns, ['warmup', 'primary'])
+  assert.deepEqual(judgeRun(passing, relay.requests, model), [])
+  await send(ask)
+  assert.match(judgeRun(passing, relay.requests, model).join(), /主请求/)
+})
+
+test('a non-generating frame with context still cannot supply the primary answer', async (t) => {
+  const prompt = 'a single question'
+  const relay = await startFakeRelay({ key: FAKE_KEY, replyText: REPLY_TEXT, prompt })
+  t.after(() => relay.close())
+  const result = await postJson(relay.origin, '/v1/responses', {
+    model: 'gpt-6-astra', generate: false, input: [{ role: 'user', content: prompt }],
+  }, { authorization: 'Bearer ' + FAKE_KEY })
+  assert.deepEqual(relay.requests[0].turns, ['warmup'])
+  assert.ok(!result.text.includes(REPLY_TEXT))
+  assert.match(judgeRun(passing, relay.requests, 'gpt-6-astra').join(), /主请求/)
 })
 
 test('cleanup lists the work root again when a hook adds a file after the first pass', async () => {

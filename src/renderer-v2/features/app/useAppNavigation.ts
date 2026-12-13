@@ -159,6 +159,7 @@ export function useAppNavigation({ app, perform, toast, accelerationAvailable, r
       if (item) requestRowFocus('settings', item.id)
       if (hasPendingSettingsGroup()) setSettingsRequest((current) => current + 1)
     }
+    if (target === 'home' && section === 'tools') requestRowFocus('home', section)
     if (target === 'health' && section) requestRowFocus('health', section)
     if (target === 'feedback') {
       const landing = resolveFeedbackLanding(section)

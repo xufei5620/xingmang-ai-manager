@@ -1,8 +1,22 @@
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { XingmangApi } from '../../../../electron/ipc-contract'
 import { createAccountBalanceStore, subscribeBalanceReads, type AccountBalanceSnapshot, type AccountBalanceStore } from './balance-store'
-import { createAccountSubscriptionCache } from './subscription-cache'
-import { resolveUsableSubscription, type UsableSubscription } from '../../../../electron/subscription-summary'
+import { createAccountSubscriptionCache, type AccountSubscriptionCache, type AccountSubscriptionCacheSnapshot } from './subscription-cache'
+import { quotaPeriodResetAt, resolveUsableSubscription, type UsableSubscription } from '../../../../electron/subscription-summary'
+
+interface SubscriptionSource {
+  scope: string
+  cache: AccountSubscriptionCache
+  snapshot: AccountSubscriptionCacheSnapshot | null
+  subscriptionOnly: boolean
+  now: number
+}
+
+export const AccountSubscriptionContext = createContext<SubscriptionSource | null>(null)
+
+export function useSharedSubscription() {
+  return useContext(AccountSubscriptionContext)
+}
 
 export const AccountBalanceContext = createContext<AccountBalanceStore | null>(null)
 const emptySnapshot: AccountBalanceSnapshot = { scope: null, balance: null, loading: false, updatedAt: null, error: null, reads: 0, networkFailures: 0 }
@@ -84,6 +98,7 @@ export function useAccountBalanceStore(api: XingmangApi, scope: string | null): 
  * 余额只挑换算比例、只听「读到了」（R8）：它挂在根组件上，订阅整份余额会让每次刷新都整页重画。
  */
 export function useUsableSubscription(api: XingmangApi, scope: string | null, balanceStore: AccountBalanceStore): {
+  source: SubscriptionSource | null
   subscription: UsableSubscription | null
   /**
    * 这个账号的订阅还没读到（刚登录、刚换账号，或者读失败了）：subscription 的 null 不代表「没有订阅」。
@@ -95,7 +110,7 @@ export function useUsableSubscription(api: XingmangApi, scope: string | null, ba
 } {
   const cache = useMemo(() => createAccountSubscriptionCache({
     readSelf: () => api.getAccountSubscriptionSelf(),
-    async readPlanNames() { return new Map((await api.getAccountSubscriptionPlans()).map((plan) => [plan.id, plan.title])) },
+    readPlans: () => api.getAccountSubscriptionPlans(),
   }), [api])
   const lifetime = useMemo(() => ({ consumers: 0 }), [cache])
   useEffect(() => {
@@ -109,6 +124,7 @@ export function useUsableSubscription(api: XingmangApi, scope: string | null, ba
       queueMicrotask(() => { if (!lifetime.consumers) cache.dispose() })
     }
   }, [cache, lifetime])
+  useLayoutEffect(() => { cache.setScope(scope) }, [cache, scope])
   const snapshot = useSyncExternalStore(cache.subscribe, cache.getSnapshot, cache.getSnapshot)
   const quotaPerUnit = useAccountBalanceSelector(balanceStore, (state) => state.scope === scope ? state.balance?.quotaPerUnit ?? 0 : 0)
   useEffect(() => {
@@ -121,10 +137,36 @@ export function useUsableSubscription(api: XingmangApi, scope: string | null, ba
     return subscribeBalanceReads(balanceStore, look)
   }, [cache, scope, balanceStore])
   const refresh = useCallback(() => cache.refreshNow(scope), [cache, scope])
-  if (!scope) return { subscription: null, subscriptionUnknown: false, refresh }
-  if (snapshot.scope !== scope || snapshot.readAt === null) return { subscription: null, subscriptionUnknown: true, refresh }
+  // 只在生效、过期和窗口交界时重算本地展示，不轮询。新周期额度等下一次真实读取。
+  const [boundary, setBoundary] = useState(0)
+  useEffect(() => {
+    if (!scope || snapshot.scope !== scope || !snapshot.self) return
+    const now = Date.now()
+    let next = Infinity
+    function consider(value: string | null) {
+      const at = value ? Date.parse(value) : NaN
+      if (at > now) next = Math.min(next, at)
+    }
+    for (const item of snapshot.self.activeSubscriptions) {
+      consider(item.startedAt)
+      consider(item.endsAt)
+      consider(item.nextResetAt)
+      for (const period of item.quotaPeriods ?? []) consider(quotaPeriodResetAt(item, period, now))
+    }
+    if (!Number.isFinite(next)) return
+    const timer = window.setTimeout(() => setBoundary(value => value + 1), Math.min(2_147_483_647, next - now))
+    return () => window.clearTimeout(timer)
+  }, [scope, snapshot, boundary])
+  const source = useMemo(() => {
+    if (!scope) return null
+    const local = snapshot.scope === scope ? snapshot : null
+    return { scope, cache, snapshot: local, now: Date.now(), subscriptionOnly: local?.self?.billingPreference === 'subscription_only' }
+  }, [scope, cache, snapshot, boundary])
+  if (!source) return { source, subscription: null, subscriptionUnknown: false, refresh }
+  if (!source.snapshot || snapshot.failed || snapshot.readAt === null) return { source, subscription: null, subscriptionUnknown: true, refresh }
   return {
-    subscription: resolveUsableSubscription(snapshot.self, { now: Date.now(), quotaPerUnit, planNames: snapshot.planNames }),
+    source,
+    subscription: resolveUsableSubscription(snapshot.self, { now: source.now, quotaPerUnit, planNames: snapshot.planNames }),
     subscriptionUnknown: false,
     refresh,
   }

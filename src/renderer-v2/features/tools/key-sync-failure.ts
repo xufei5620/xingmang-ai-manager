@@ -54,13 +54,13 @@ export function keySyncFailureText(provider: string, message: string): string {
  * 自相矛盾且没交代下一步。网络类失败改说这一句：已装好的工具照常能用，网络回来
  * 之后客户端自己会补写，用户什么都不用做。「重新同步」按钮保留，想立刻试的照点。
  */
-const offlineBootstrapNotice = '当前网络不可用，已安装的工具可正常使用；联网后将自动写入密钥。'
+const offlineBootstrapNotice = '当前网络不可用。请联网后等待密钥自动同步，再确认工具连接状态。'
 
 /**
  * 拦住同步的是证书被换掉时，电脑一直联着网，等不来「联网后自动补写」，换这一句。「自动」线路下
  * 星芒约半分钟到一分钟会自己换到 CF，所以先叫客户稍等再点「重新同步」，还不行再换网络。
  */
-const certificateBootstrapNotice = '连接星芒时被网络设备拦截，本次密钥未写入。已安装的工具可正常使用；请稍候一两分钟后点击「重新同步」，如仍失败，请切换网络（如手机热点）。'
+const certificateBootstrapNotice = '连接星芒时被网络设备拦截，本次密钥未写入。请稍候一两分钟后点击「重新同步」，如仍失败，请切换网络（如手机热点）。'
 
 /** 整轮同步没跑完（还没轮到逐个工具）时说的那句。 */
 export function bootstrapErrorText(error: string): string {

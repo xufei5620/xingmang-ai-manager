@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState, type CSSProperties } from 'react'
 import { ArrowDown, ArrowUp, ArrowUpRight, Brush, ChevronDown, Clapperboard, Download, Film, FolderOpen, ImagePlus, Images, Lightbulb, Music, Play, Plus, RefreshCw, Sparkles, Square, Trash2, Wand2, X } from 'lucide-react'
 import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
 import { BrandIcon, Button, Card, ChoiceMenu, Confirm, Dialog, Empty, Input, Menu, Notice, Pill, Progress, Select, Switch, Textarea } from '../../ui'
@@ -34,7 +34,7 @@ import {
 } from './project'
 import { videoClipPlayUrl } from './clip'
 import { useVideoStudioPriceList, videoStudioPerCallUsd, videoStudioQuoteText, type VideoStudioPriceBridge } from './prices'
-import { formatVideoStudioDuration, isVideoStudioAspect, isVideoStudioFit, isVideoStudioResolution, isVideoStudioTransition, videoStudioAspects, videoStudioFits, videoStudioResolutions, videoStudioTransitions } from './timeline'
+import { formatVideoStudioDuration, isVideoStudioAspect, isVideoStudioFit, isVideoStudioResolution, isVideoStudioTransition, videoStudioAspects, videoStudioFits, videoStudioResolutions, videoStudioTransitions, type VideoStudioAspect } from './timeline'
 import { ShotImageDialog } from './ShotImageDialog'
 import { useVideoStudio, type VideoStudioBridge, type VideoStudioController, type VideoStudioOptions } from './useVideoStudio'
 import type { VideoStudioSource } from './useVideoStudioLibrary'
@@ -138,6 +138,8 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
   const { settings, shots, exported } = project
   const hasShots = shots.length > 0
   const [ideaCollapsed, setIdeaCollapsed] = useState(() => Boolean(defaultCollapseIdea && hasShots))
+  const exportRef = useRef<HTMLDivElement>(null)
+  const resultRef = useRef<HTMLDivElement>(null)
   const ideaBodyRef = useRef<HTMLDivElement>(null)
   const prevShotsRef = useRef(shots.length)
   const prevPlanningRef = useRef(studio.planning)
@@ -161,7 +163,10 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
     `${shots.length} 个镜头`,
     settings.videoModel,
   ].filter(Boolean).join(' · ')
-  const generating = shots.some(isVideoStudioShotBusy)
+  const waiting = shots.filter(isVideoStudioShotBusy).length
+  const generating = waiting > 0
+  const failed = shots.filter((shot) => shot.status === 'failed').length
+  const uncertain = shots.filter((shot) => shot.status === 'failed' && shot.unconfirmed).length
   const drawing = shots.some(isVideoStudioShotDrawing)
   const composing = studio.composeState.phase !== 'idle'
   const missing = shots.filter((shot) => !shot.clip).length
@@ -189,14 +194,22 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
   const drawIndex = drawTarget ? shots.findIndex((shot) => shot.id === drawTarget) : -1
   const drawShot = drawIndex >= 0 ? shots[drawIndex] : null
   // 按这次要用的模型和分组报价，一段一次；视频站点还可能按时长、尺寸调，标「估算」（同画布）。没有按次的价就不写。
-  const quote = confirmation?.kind === 'generate' ? videoStudioQuoteText(videoStudioPerCallUsd(prices.list, settings.videoModel, settings.videoGroup), confirmCount, true) : null
+  const perClip = videoStudioPerCallUsd(prices.list, settings.videoModel, settings.videoGroup)
+  const quote = confirmation?.kind === 'generate' ? videoStudioQuoteText(perClip, confirmCount, true) : null
+  const remainingQuote = videoStudioQuoteText(perClip, missing, true)
+  // 导航不触发生成、合成或导出。即使有的片段还没出，也可以先去调字幕和配乐。
+  const showExport = () => {
+    const destination = resultRef.current ?? exportRef.current
+    destination?.focus({ preventScroll: true })
+    destination?.scrollIntoView({ block: 'start' })
+  }
 
   return <section className="v2-page video-studio" data-page-id="video" data-testid="page-video">
     {studio.error && <Notice tone="bad" title="未完成" body={studio.error} onDismiss={() => studio.setError('')}
       actions={quotaAction ? <Button size="sm" variant="primary" onClick={() => onOpenAccount?.(/额度上限/.test(studio.error) ? 'keys' : 'recharge')}>{/额度上限/.test(studio.error) ? '前往调整额度' : '前往充值'}</Button> : undefined} testId="video-error" />}
     {studio.notice && <Notice tone="accent" title="提示" body={studio.notice} onDismiss={() => studio.setNotice('')}
       actions={folderAction ? <Button size="sm" icon={FolderOpen} onClick={() => void studio.openFolder()} testId="video-notice-folder">打开文件夹</Button> : undefined} testId="video-notice" />}
-    {studio.storageWarning && <Notice tone="warn" title="无法保存此分镜" body={studio.storageWarning} testId="video-storage-warning" />}
+    {studio.storageWarning && <Notice tone="warn" title="无法保存此分镜" body={studio.storageWarning} actions={<Button size="sm" onClick={() => void studio.retrySave()} testId="video-retry-save">仅重试保存</Button>} testId="video-storage-warning" />}
 
     <Card
       title="想法"
@@ -264,12 +277,22 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
       </div>
     </section>}
 
-    {shots.length > 0 && <Card title={project.title || '分镜'} meta={[`${shots.length} 个镜头`, commonSeconds === null ? '' : `每段 ${commonSeconds} 秒`, `共约 ${videoStudioTotalSeconds(project)} 秒`].filter(Boolean).join(' · ')} testId="video-shots"
+    {shots.length > 0 && <Card title={project.title || '分镜'} meta={[`计划 ${shots.length} 个镜头`, commonSeconds === null ? '' : `每段 ${commonSeconds} 秒`, `共约 ${videoStudioTotalSeconds(project)} 秒`].filter(Boolean).join(' · ')} testId="video-shots"
       actions={generating
         ? <Button icon={Square} disabled={studio.stopping} onClick={() => void studio.stopGenerating()} testId="video-generate-stop">停止生成</Button>
         : missing > 0 && <Button variant="primary" icon={Sparkles} disabled={studio.planning || composing || drawing} onClick={() => confirmGenerate(shots.filter((shot) => !shot.clip).map((shot) => shot.id))} testId="video-generate-all">{missing === shots.length ? `生成全部 ${missing} 段` : `生成剩下的 ${missing} 段`}</Button>}>
+      <div className="video-studio-overview" data-testid="video-shot-overview">
+        <div role="status">
+          <strong>已有片段 {shots.length - missing} / {shots.length}</strong>
+          {waiting > 0 && <span>{waiting} 段排队或生成中</span>}
+          {uncertain > 0 && <span className="video-studio-caution">{uncertain} 段结果待确认，可能已扣费</span>}
+          {failed > uncertain && <span className="video-studio-failed">{failed - uncertain} 段失败</span>}
+          {missing > 0 && !generating && <span>{remainingQuote ? `剩余 ${missing} 段${remainingQuote}` : '生成按段计费，提交前确认'}</span>}
+        </div>
+        <Button size="sm" variant="ghost" iconRight={ArrowDown} onClick={showExport} testId="video-jump-export">{exported && !composing ? '查看成片' : '合成设置'}</Button>
+      </div>
       <ol className="video-studio-shots">
-        {shots.map((shot, index) => <ShotRow key={shot.id} shot={shot} index={index} total={shots.length} captions={settings.captions} seconds={videoStudioShotSeconds(shot, settings)} videoModel={settings.videoModel} locked={studio.planning || composing}
+        {shots.map((shot, index) => <ShotRow key={shot.id} shot={shot} index={index} total={shots.length} aspect={settings.aspect} captions={settings.captions} seconds={videoStudioShotSeconds(shot, settings)} videoModel={settings.videoModel} locked={studio.planning || composing}
           onEdit={(patch) => studio.editShot(shot.id, patch)} onMove={(offset) => studio.moveShot(shot.id, offset)}
           onRemove={() => shot.clip ? setConfirmation({ kind: 'remove', id: shot.id }) : studio.removeShot(shot.id)}
           onGenerate={() => confirmGenerate([shot.id])} onOpen={() => shot.clip && setPreviewClip({ assetId: shot.clip.assetId, title: `第 ${index + 1} 个镜头`, poster: shot.clip.thumbnailUrl })}
@@ -282,53 +305,55 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
       {canAddVideoStudioShot(project) && <Button variant="ghost" icon={Plus} disabled={studio.planning || composing} onClick={studio.addShot} testId="video-shot-add">加一个镜头</Button>}
     </Card>}
 
-    {shots.length > 0 && <Card title="合成视频" testId="video-export">
-      <div className="video-studio-options">
-        <Select label="清晰度" value={String(settings.resolution)} disabled={composing} options={videoStudioResolutions.map((resolution) => ({ value: String(resolution), label: `${resolution}p` }))}
-          onChange={(event) => { const resolution = Number(event.target.value); if (isVideoStudioResolution(resolution)) studio.changeSettings({ resolution }) }} testId="video-resolution" />
-        <Select label="画面比例不一致时" value={settings.fit} disabled={composing} options={videoStudioFits.map((fit) => ({ value: fit, label: videoStudioFitNames[fit] }))}
-          onChange={(event) => { if (isVideoStudioFit(event.target.value)) studio.changeSettings({ fit: event.target.value }) }} testId="video-fit" />
-        <Select label="镜头之间" value={settings.transition} disabled={composing} options={videoStudioTransitions.map((transition) => ({ value: transition, label: videoStudioTransitionNames[transition] }))}
-          onChange={(event) => { if (isVideoStudioTransition(event.target.value)) studio.changeSettings({ transition: event.target.value }) }} testId="video-transition" />
-        <div className="video-studio-switch"><Switch label="结尾淡出" description="最后一秒画面和声音慢慢淡掉" checked={settings.fadeOut} disabled={composing} onChange={(fadeOut) => studio.changeSettings({ fadeOut })} testId="video-fade-out" /></div>
-        {/* 关了「加字幕」就不印字幕，这两项也不用出来。 */}
-        {settings.captions && <>
-          <Select label="字幕大小" value={settings.captionSize} disabled={composing} options={videoStudioCaptionSizes.map((size) => ({ value: size, label: videoStudioCaptionSizeNames[size] }))}
-            onChange={(event) => { if (isVideoStudioCaptionSize(event.target.value)) studio.changeSettings({ captionSize: event.target.value }) }} testId="video-caption-size" />
-          <Select label="字幕位置" value={settings.captionPosition} disabled={composing} options={videoStudioCaptionPositions.map((position) => ({ value: position, label: videoStudioCaptionPositionNames[position] }))}
-            onChange={(event) => { if (isVideoStudioCaptionPosition(event.target.value)) studio.changeSettings({ captionPosition: event.target.value }) }} testId="video-caption-position" />
-        </>}
-      </div>
-      <MusicRow studio={studio} disabled={composing} />
-      <ComposeProgress studio={studio} />
-      <div className="video-studio-actions">
-        {composing
-          ? <Button icon={Square} disabled={studio.composeState.phase === 'storing'} onClick={studio.stopCompose} testId="video-compose-stop">停止</Button>
-          : <Button variant="primary" icon={Film} disabled={studio.planning || !videoStudioReadyToCompose(project)} onClick={() => void studio.compose()} testId="video-compose">合成视频</Button>}
-        {!composing && studio.planning && <small className="video-studio-hint">请等待分镜编写完成后再合成。</small>}
-        {!composing && !studio.planning && !videoStudioReadyToCompose(project) && <small className="video-studio-hint">{generating ? '请等待所有片段生成完成后再合成。' : `仍有 ${missing} 个镜头未生成片段。`}</small>}
-        {!composing && !studio.planning && videoStudioReadyToCompose(project) && <small className="video-studio-hint">在本机合成，不产生费用。</small>}
-      </div>
-      {exported && !composing && <div className="video-studio-result" data-testid="video-result">
-        <button type="button" className="video-studio-thumb" onClick={() => setPreviewClip({ assetId: exported.assetId, title: project.title || '成片', poster: exported.thumbnailUrl })} aria-label="预览成片" title="预览成片">
-          <ClipThumbnail src={exported.thumbnailUrl} /><Play size={20} aria-hidden="true" />
-        </button>
-        <div className="video-studio-result-copy">
-          <strong>{project.title || '成片'}</strong>
-          <small>{[exported.durationSeconds ? formatVideoStudioDuration(exported.durationSeconds) : '', exported.width && exported.height ? `${exported.width} × ${exported.height}` : ''].filter(Boolean).join(' · ') || '已存入作品库'}</small>
-          <div className="video-studio-result-actions">
-            <Button size="sm" icon={Play} onClick={() => void studio.openClip(exported.assetId)} testId="video-result-open">用播放器打开</Button>
-            <Button size="sm" icon={Download} onClick={() => void studio.saveClip(exported.assetId, project.title)} testId="video-result-save">另存为</Button>
-            <Button size="sm" icon={FolderOpen} onClick={() => void studio.openFolder()} testId="video-result-folder">打开文件夹</Button>
-          </div>
+    {shots.length > 0 && <div className="video-studio-export" ref={exportRef} role="group" aria-label="成片与导出" tabIndex={-1}>
+      <Card title="合成视频" testId="video-export">
+        <div className="video-studio-options">
+          <Select label="清晰度" value={String(settings.resolution)} disabled={composing} options={videoStudioResolutions.map((resolution) => ({ value: String(resolution), label: `${resolution}p` }))}
+            onChange={(event) => { const resolution = Number(event.target.value); if (isVideoStudioResolution(resolution)) studio.changeSettings({ resolution }) }} testId="video-resolution" />
+          <Select label="画面比例不一致时" value={settings.fit} disabled={composing} options={videoStudioFits.map((fit) => ({ value: fit, label: videoStudioFitNames[fit] }))}
+            onChange={(event) => { if (isVideoStudioFit(event.target.value)) studio.changeSettings({ fit: event.target.value }) }} testId="video-fit" />
+          <Select label="镜头之间" value={settings.transition} disabled={composing} options={videoStudioTransitions.map((transition) => ({ value: transition, label: videoStudioTransitionNames[transition] }))}
+            onChange={(event) => { if (isVideoStudioTransition(event.target.value)) studio.changeSettings({ transition: event.target.value }) }} testId="video-transition" />
+          <div className="video-studio-switch"><Switch label="结尾淡出" description="最后一秒画面和声音慢慢淡掉" checked={settings.fadeOut} disabled={composing} onChange={(fadeOut) => studio.changeSettings({ fadeOut })} testId="video-fade-out" /></div>
+          {/* 关了「加字幕」就不印字幕，这两项也不用出来。 */}
+          {settings.captions && <>
+            <Select label="字幕大小" value={settings.captionSize} disabled={composing} options={videoStudioCaptionSizes.map((size) => ({ value: size, label: videoStudioCaptionSizeNames[size] }))}
+              onChange={(event) => { if (isVideoStudioCaptionSize(event.target.value)) studio.changeSettings({ captionSize: event.target.value }) }} testId="video-caption-size" />
+            <Select label="字幕位置" value={settings.captionPosition} disabled={composing} options={videoStudioCaptionPositions.map((position) => ({ value: position, label: videoStudioCaptionPositionNames[position] }))}
+              onChange={(event) => { if (isVideoStudioCaptionPosition(event.target.value)) studio.changeSettings({ captionPosition: event.target.value }) }} testId="video-caption-position" />
+          </>}
         </div>
-      </div>}
-    </Card>}
+        <MusicRow studio={studio} disabled={composing} />
+        <ComposeProgress studio={studio} />
+        <div className="video-studio-actions">
+          {composing
+            ? <Button icon={Square} disabled={studio.composeState.phase === 'storing'} onClick={studio.stopCompose} testId="video-compose-stop">停止</Button>
+            : <Button variant="primary" icon={Film} disabled={studio.planning || !videoStudioReadyToCompose(project)} onClick={() => void studio.compose()} testId="video-compose">合成视频</Button>}
+          {!composing && studio.planning && <small className="video-studio-hint">请等待分镜编写完成后再合成。</small>}
+          {!composing && !studio.planning && !videoStudioReadyToCompose(project) && <small className="video-studio-hint">{generating ? '请等待所有片段生成完成后再合成。' : `仍有 ${missing} 个镜头未生成片段。`}</small>}
+          {!composing && !studio.planning && videoStudioReadyToCompose(project) && <small className="video-studio-hint">在本机合成，不产生费用。</small>}
+        </div>
+        {exported && !composing && <div ref={resultRef} tabIndex={-1} role="group" aria-label="已合成的成片" className="video-studio-result" data-testid="video-result">
+          <button type="button" className="video-studio-thumb" style={frameStyle(exported, settings.aspect)} onClick={() => setPreviewClip({ assetId: exported.assetId, title: project.title || '成片', poster: exported.thumbnailUrl })} aria-label="预览成片" title="预览成片">
+            <ClipThumbnail src={exported.thumbnailUrl} /><Play size={20} aria-hidden="true" />
+          </button>
+          <div className="video-studio-result-copy">
+            <strong>{project.title || '成片'}</strong>
+            <small>{[exported.durationSeconds ? formatVideoStudioDuration(exported.durationSeconds) : '', exported.width && exported.height ? `${exported.width} × ${exported.height}` : ''].filter(Boolean).join(' · ') || '已存入作品库'}</small>
+            <div className="video-studio-result-actions">
+              <Button size="sm" icon={Play} onClick={() => void studio.openClip(exported.assetId)} testId="video-result-open">用播放器打开</Button>
+              <Button size="sm" icon={Download} onClick={() => void studio.saveClip(exported.assetId, project.title)} testId="video-result-save">另存为</Button>
+              <Button size="sm" icon={FolderOpen} onClick={() => void studio.openFolder()} testId="video-result-folder">打开文件夹</Button>
+            </div>
+          </div>
+        </div>}
+      </Card>
+    </div>}
 
     {active && confirmation && <Confirm testId="video-confirm"
       title={confirmation.kind === 'generate' ? regenerating ? '是否重新生成此片段？' : `是否生成 ${confirmCount} 段视频？` : confirmation.kind === 'plan' ? '是否重新编写分镜？' : '是否删除此镜头？'}
       body={confirmation.kind === 'generate'
-        ? <><p>{regenerating ? `用「${settings.videoModel}」重新生成 ${confirmCount} 段（${confirmSeconds === null ? `共 ${confirmShots.reduce((total, shot) => total + videoStudioShotSeconds(shot, settings), 0)} 秒` : `每段 ${confirmSeconds} 秒`}），将再次扣费${quote ? `，${quote}` : ''}。${balance ? `当前余额 ${dollars(balance.displayAmount)}。` : ''}新片段生成后将替换当前片段，原片段仍保留在作品库中。` : `用「${settings.videoModel}」生成 ${confirmCount} 段、${confirmSeconds === null ? `共 ${confirmShots.reduce((total, shot) => total + videoStudioShotSeconds(shot, settings), 0)} 秒` : `每段 ${confirmSeconds} 秒`}，每段单独计费${quote ? `，${quote}` : ''}。${balance ? `当前余额 ${dollars(balance.displayAmount)}。` : ''}`}</p>{unconfirmed.length > 0 && <p data-testid="video-confirm-unconfirmed">{videoStudioUnconfirmedWarning(unconfirmed, confirmCount)}</p>}<p>每段约需几分钟。如中途停止，已提交至服务端的片段仍将生成并扣费。</p></>
+        ? <><p>{regenerating ? `用「${settings.videoModel}」重新生成 ${confirmCount} 段（${confirmSeconds === null ? `共 ${confirmShots.reduce((total, shot) => total + videoStudioShotSeconds(shot, settings), 0)} 秒` : `每段 ${confirmSeconds} 秒`}），将再次扣费${quote ? `，${quote}` : ''}。${balance ? `当前余额 ${dollars(balance.displayAmount)}。` : ''}新片段生成后将替换当前片段，原片段仍保留在作品库中。` : `用「${settings.videoModel}」生成 ${confirmCount} 段、${confirmSeconds === null ? `共 ${confirmShots.reduce((total, shot) => total + videoStudioShotSeconds(shot, settings), 0)} 秒` : `每段 ${confirmSeconds} 秒`}，每段单独计费${quote ? `，${quote}` : ''}。${balance ? `当前余额 ${dollars(balance.displayAmount)}。` : ''}`}</p>{unconfirmed.length > 0 && <p data-testid="video-confirm-unconfirmed">{videoStudioUnconfirmedWarning(unconfirmed, confirmCount)}</p>}<p>每段约需几分钟。中途停止后，服务端仍可能继续生成并计费。</p></>
         : confirmation.kind === 'plan' ? <p>当前镜头和片段将替换为新编写的分镜。已生成的片段仍保留在作品库中，此处不再列出。</p>
         : <p>此镜头及其片段将从分镜中移除，片段仍保留在作品库中。</p>}
       okLabel={confirmation.kind === 'generate' ? regenerating ? '重新生成' : '开始生成' : confirmation.kind === 'plan' ? '重新编写' : '删除'}
@@ -397,8 +422,14 @@ const stageNames: Record<NonNullable<VideoStudioShot['stage']>, string> = { proc
 // yoyo 2026-11-09 批的字（「画图改」）。
 const drawTip = '根据此镜头的画面描述先生成一张图片，确认后再用于生成视频；生成图片单独计费'
 
-function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, onEdit, onMove, onRemove, onGenerate, onOpen, onPickImage, onRemoveImage, onPickLibraryImage, onPickLibraryClip, onRemoveClip, onDraw, onStopDrawing, onTrim, onSeconds }: {
-  shot: VideoStudioShot, index: number, total: number, captions: boolean, seconds: number, videoModel: string, locked: boolean
+// 片段可以来自作品库，横竖与本项目未必相同。没有尺寸时按目标画幅留位，缩略图完整放入。
+function frameStyle(clip: VideoStudioShot['clip'], aspect: VideoStudioAspect): CSSProperties {
+  const ratio = clip?.width && clip.height ? clip.width / clip.height : aspect === '9:16' ? 9 / 16 : aspect === '16:9' ? 16 / 9 : 1
+  return { '--shot-ratio': ratio } as CSSProperties
+}
+
+function ShotRow({ shot, index, total, aspect, captions, seconds, videoModel, locked, onEdit, onMove, onRemove, onGenerate, onOpen, onPickImage, onRemoveImage, onPickLibraryImage, onPickLibraryClip, onRemoveClip, onDraw, onStopDrawing, onTrim, onSeconds }: {
+  shot: VideoStudioShot, index: number, total: number, aspect: VideoStudioAspect, captions: boolean, seconds: number, videoModel: string, locked: boolean
   onEdit(patch: Partial<Pick<VideoStudioShot, 'prompt' | 'caption'>>): void, onMove(offset: -1 | 1): void, onRemove(): void, onGenerate(): void, onOpen(): void
   onPickImage(): void, onRemoveImage(): void, onDraw(): void, onStopDrawing(): void, onTrim(side: VideoStudioTrimSide, seconds: number): void, onSeconds(seconds: number): void
   /** 「从作品库选图」「使用已有片段」：「创作」页给了作品库才有。 */
@@ -409,20 +440,37 @@ function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, on
   const busy = isVideoStudioShotBusy(shot) || drawing
   // 这一镜用的是作品库里现成的一段（融合第 3 步）：不用生成，那一排换成「更换片段」「不使用此片段」。
   const borrowed = Boolean(shot.clip && shot.borrowed)
+  const trimHintId = useId()
+  const trims = shot.clip && {
+    start: videoStudioTrimOptions(shot, 'start', seconds),
+    end: videoStudioTrimOptions(shot, 'end', seconds),
+  }
+  const trimHint = trims && (trims.start.length === 1 || trims.end.length === 1)
+    ? shot.trimStart ? '剪辑后至少保留 1 秒，请先减少开头剪掉的时长。'
+      : shot.trimEnd ? '剪辑后至少保留 1 秒，请先减少结尾剪掉的时长。'
+        : '剪辑后至少保留 1 秒，当前片段无法再剪。'
+    : ''
   const hasLibrary = Boolean(onPickLibraryImage || onPickLibraryClip)
   const status = shot.status === 'queued' ? <Pill tone="neutral">排队中</Pill>
     : shot.status === 'generating' ? <Pill tone="accent" dot><span className="video-studio-shiny-text">{shot.delayed ? '排队较久' : stageNames[shot.stage ?? 'processing']}{shot.progress !== undefined && shot.stage !== 'saving' ? ` ${shot.progress}%` : ''}</span></Pill>
-    : shot.status === 'failed' ? <Pill tone="bad">生成失败</Pill>
+    : shot.status === 'failed' ? <Pill tone={shot.unconfirmed ? 'warn' : 'bad'}>{shot.unconfirmed ? '结果待确认' : '生成失败'}</Pill>
     : shot.clip ? <Pill tone="ok">{borrowed ? '已有片段' : '已生成'}</Pill> : <Pill tone="neutral">尚未生成</Pill>
   return <li className="video-studio-shot" data-status={shot.status} data-testid={`video-shot-${index}`}>
-    {shot.clip
-      ? <button type="button" className="video-studio-thumb" onClick={onOpen} aria-label={`预览第 ${index + 1} 段`} title="预览片段"><ClipThumbnail src={shot.clip.thumbnailUrl} /><Play size={18} aria-hidden="true" /><b>{index + 1}</b></button>
-      // 还没生成片段时，选好的图就放在这里（yoyo 2026-11-09 批的字「图开头改」：选好以后左边的小图换成这张图）。
-      : shot.image
-        ? <div className="video-studio-thumb is-still" aria-hidden="true" data-testid={`video-shot-image-thumb-${index}`}><ClipThumbnail src={shot.image.url} /><b>{index + 1}</b></div>
-        : <div className="video-studio-thumb is-empty" aria-hidden="true"><b>{index + 1}</b></div>}
+    <div className="video-studio-shot-side" style={frameStyle(shot.clip, aspect)}>
+      {shot.clip
+        ? <button type="button" className="video-studio-thumb" onClick={onOpen} aria-label={`预览第 ${index + 1} 段`} title="预览片段"><ClipThumbnail src={shot.clip.thumbnailUrl} /><Play size={18} aria-hidden="true" /><b>{index + 1}</b></button>
+        // 还没生成片段时，选好的图就放在这里（yoyo 2026-11-09 批的字「图开头改」：选好以后左边的小图换成这张图）。
+        : shot.image
+          ? <div className="video-studio-thumb is-still" aria-hidden="true" data-testid={`video-shot-image-thumb-${index}`}><ClipThumbnail src={shot.image.url} /><b>{index + 1}</b></div>
+          : <div className="video-studio-thumb is-empty" aria-hidden="true"><b>{index + 1}</b></div>}
+      <div className="video-studio-frame-info">{shot.clip ? <>
+        {shot.clip.durationSeconds ? <span>原片 {formatVideoStudioDuration(shot.clip.durationSeconds)}</span> : null}
+        {shot.clip.width && shot.clip.height ? <span>{shot.clip.width} × {shot.clip.height}</span> : null}
+      </> : <span>{aspect} · {seconds} 秒</span>}</div>
+      {status}
+    </div>
     <div className="video-studio-shot-body">
-      <Textarea label={`第 ${index + 1} 个镜头 · 画面`} value={shot.prompt} rows={3} maxLength={videoStudioPlanLimits.maximumPromptLength} disabled={busy || locked}
+      <Textarea label={`第 ${index + 1} 个镜头 · 画面`} value={shot.prompt} rows={2} maxLength={videoStudioPlanLimits.maximumPromptLength} disabled={busy || locked}
         onChange={(event) => onEdit({ prompt: event.target.value })} testId={`video-shot-prompt-${index}`} />
       {captions && <Input label="字幕" value={shot.caption} maxLength={videoStudioPlanLimits.maximumCaptionLength} disabled={locked} placeholder="这一镜不要字幕就空着"
         onChange={(event) => onEdit({ caption: event.target.value })} testId={`video-shot-caption-${index}`} />}
@@ -466,25 +514,24 @@ function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, on
       </div>
       {/* 这一镜出多长（重新生成才用上），生成好以后再加剪头剪尾。用着现成片段的不生成，没有「时长」那一格。 */}
       <div className="video-studio-shot-length">
-        {!borrowed && <Select label="时长" value={String(seconds)} disabled={busy || locked} options={secondsOptions(videoModel, seconds)}
+        {!borrowed && <Select label={shot.clip ? '生成时长' : '时长'} value={String(seconds)} disabled={busy || locked} options={secondsOptions(videoModel, seconds)}
           onChange={(event) => onSeconds(Number(event.target.value))} testId={`video-shot-seconds-${index}`} />}
-        {shot.clip && (['start', 'end'] as const).map((side) => <Select key={side} label={side === 'start' ? '开头剪掉' : '结尾剪掉'} value={String((side === 'start' ? shot.trimStart : shot.trimEnd) ?? 0)} disabled={busy || locked}
-          options={videoStudioTrimOptions(shot, side, seconds).map((trim) => ({ value: String(trim), label: trim ? `${trim} 秒` : '不剪' }))}
+        {trims && (['start', 'end'] as const).map((side) => <Select key={side} label={side === 'start' ? '开头剪掉' : '结尾剪掉'} value={String((side === 'start' ? shot.trimStart : shot.trimEnd) ?? 0)}
+          disabled={busy || locked || trims[side].length === 1} aria-describedby={trims[side].length === 1 ? trimHintId : undefined}
+          options={trims[side].map((trim) => ({ value: String(trim), label: trim ? `${trim} 秒` : '不剪' }))}
           onChange={(event) => onTrim(side, Number(event.target.value))} testId={`video-shot-trim-${side}-${index}`} />)}
       </div>
+      {trimHint && <span className="video-studio-hint" role="status" id={trimHintId}>{trimHint}</span>}
       {shot.drawError && !drawing && <p className="video-studio-shot-error" role="alert" data-testid={`video-shot-draw-error-${index}`}>{shot.drawError}</p>}
       {shot.status === 'failed' && shot.error && <p className="video-studio-shot-error" role="alert">{shot.error}</p>}
       {shot.status === 'generating' && shot.progress !== undefined && <Progress value={shot.progress} label={`第 ${index + 1} 段生成进度`} />}
     </div>
-    <div className="video-studio-shot-side">
-      {status}
-      <div className="video-studio-shot-tools">
-        {/* 用着现成片段的这一镜不用生成；想自己生成一段，先点「不使用此片段」。 */}
-        {!borrowed && <Button size="sm" variant={shot.clip ? 'ghost' : 'secondary'} icon={shot.clip ? RefreshCw : Sparkles} disabled={busy || locked} onClick={onGenerate} testId={`video-shot-generate-${index}`}>{shot.clip || shot.status === 'failed' ? '重新生成' : '生成'}</Button>}
-        <Button size="sm" variant="ghost" icon={ArrowUp} aria-label="上移" title="上移" disabled={index === 0 || locked} onClick={() => onMove(-1)} testId={`video-shot-up-${index}`} />
-        <Button size="sm" variant="ghost" icon={ArrowDown} aria-label="下移" title="下移" disabled={index === total - 1 || locked} onClick={() => onMove(1)} testId={`video-shot-down-${index}`} />
-        <Button size="sm" variant="ghost" icon={Trash2} aria-label="删除此镜头" title="删除此镜头" disabled={busy || locked} onClick={onRemove} testId={`video-shot-remove-${index}`} />
-      </div>
+    <div className="video-studio-shot-tools" role="group" aria-label={`镜头 ${index + 1} 操作`}>
+      {/* 用着现成片段的这一镜不用生成；想自己生成一段，先点「不使用此片段」。 */}
+      {!borrowed && <Button size="sm" variant={shot.clip ? 'ghost' : 'secondary'} icon={shot.clip ? RefreshCw : Sparkles} disabled={busy || locked} onClick={onGenerate} testId={`video-shot-generate-${index}`}>{shot.clip || shot.status === 'failed' ? '重新生成' : '生成'}</Button>}
+      <Button size="sm" variant="ghost" icon={ArrowUp} aria-label="上移" title="上移" disabled={index === 0 || locked} onClick={() => onMove(-1)} testId={`video-shot-up-${index}`} />
+      <Button size="sm" variant="ghost" icon={ArrowDown} aria-label="下移" title="下移" disabled={index === total - 1 || locked} onClick={() => onMove(1)} testId={`video-shot-down-${index}`} />
+      <Button size="sm" variant="ghost" icon={Trash2} aria-label="删除此镜头" title="删除此镜头" disabled={busy || locked} onClick={onRemove} testId={`video-shot-remove-${index}`} />
     </div>
   </li>
 }

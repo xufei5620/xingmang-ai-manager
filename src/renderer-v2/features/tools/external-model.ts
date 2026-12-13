@@ -1,3 +1,4 @@
+import { claudeDesktopDownloadPageUrl } from '../../../../electron/claude-desktop-install-failure'
 import type { ExternalClientStatus, ExternalToolId } from '../../../../electron/ipc-contract'
 import { clientConnections } from '../../registry/clients'
 import { officialAccountNames } from '../../registry/tools'
@@ -12,6 +13,15 @@ const noExternalClients: ExternalClientStatus[] = []
  */
 export function visibleExternalClients(os: WindowOs, statuses: ExternalClientStatus[]): ExternalClientStatus[] {
   return os === 'linux' ? noExternalClients : statuses
+}
+
+/** 首页和搜索共用。开机缓存、识别失败都只复查，下载入口只认主进程白名单中的完整地址。 */
+export function externalSetupAction(status: ExternalClientStatus, mac: boolean) {
+  if (status.detectionError || status.cachedAt || status.tool === 'workbuddy') return 'scan'
+  if (status.installSupported) return 'install'
+  if (mac) return 'guide'
+  if (status.tool === 'claudeDesktop' && status.officialDownloadUrl === claudeDesktopDownloadPageUrl) return 'download'
+  return 'unavailable'
 }
 
 /** Claude Desktop 被 CC Switch 换成它那份时，卡上中间那行（yoyo 2026-12-13「桌面端接管」）。 */

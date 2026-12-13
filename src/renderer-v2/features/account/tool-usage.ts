@@ -1,6 +1,6 @@
 import type { ManagedCliKeyLimit } from '../../../../electron/account-key-quota'
 import type { ProviderId } from '../../../../electron/catalog'
-import { dollars } from '../../business-common'
+import { usageCost } from './usage'
 import { tools } from '../../registry/tools'
 
 export interface ToolUsageRow {
@@ -68,19 +68,19 @@ export function toolUsageShare(row: ToolUsageRow): string {
 }
 
 export function toolUsageUsed(row: ToolUsageRow): string {
-  return row.enabled ? dollars(row.used) : '—'
+  return row.enabled ? usageCost(row.used) : '—'
 }
 
 export function toolUsageAllowance(row: ToolUsageRow): string {
   if (!row.enabled) return '—'
   if (row.unlimited) return '不限额'
-  return dollars(row.allowance)
+  return usageCost(row.allowance)
 }
 
 export function toolUsageRemaining(row: ToolUsageRow): string {
   if (!row.enabled) return '—'
   if (row.unlimited) return '不限额'
-  return dollars(row.remaining)
+  return usageCost(row.remaining)
 }
 
 /** 卡片副标题:一句话回答「钱花在哪个工具上了」。 */
@@ -89,5 +89,5 @@ export function toolUsageHeadline(summary: ToolUsageSummary): string {
   if (summary.used === null) return '当前账号用量暂未获取。'
   if (!summary.top) return `当前账号的 ${summary.enabledCount} 个工具均暂无用量。`
   const share = toolUsageShare(summary.top)
-  return `当前账号累计已用 ${dollars(summary.used)}，其中 ${summary.top.name} 最多${share === '—' ? '' : `（${share}）`}。`
+  return `当前账号累计已用 ${usageCost(summary.used)}，其中 ${summary.top.name} 最多${share === '—' ? '' : `（${share}）`}。`
 }

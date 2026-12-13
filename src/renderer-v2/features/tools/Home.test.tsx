@@ -2,7 +2,9 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { Home, bootstrapNoticeExpiresAt, cliHooksAutoRepairedText, formatHomeWeekTooltip, homeMoneyNotice, homeToolGridClass, homeToolRequest, homeWalletEmpty, homeWeekTooltipEdge, hookRepairsToAnnounce, lowBalanceText, parseAnnouncedHookRepairs, pickFirstRunTool, recentResumeOffered, spotlightDisabled, type HomeProps } from './Home'
 import { presentTools, type ToolboxSnapshot } from './model'
-import type { ProviderId } from '../../../../electron/ipc-contract'
+import { describeConnection, type ConnectionContext } from './tool-connection'
+import { beginLaunchEvidence, launchEvidenceFor } from './launch-evidence'
+import type { ProviderConfigSummary, ProviderId } from '../../../../electron/ipc-contract'
 import type { ToolboxPartitionFailure, ToolsApi } from './api'
 import type { ToolJob } from './useToolbox'
 import { networkFailureMessages } from '../../../../electron/network-failure'
@@ -146,10 +148,10 @@ describe('renderer-v2 home tool line status', () => {
   })
 
   it('shows a quiet line while the server is switching and the outage with a rescan button', () => {
-    const markup = render({}, undefined, { toolRouteStatus: { serverSwitching: true, outage: { id: 1, reason: 'reset', appReachable: true } } })
+    const markup = render({}, undefined, { toolRouteStatus: { serverSwitching: true, outage: { id: Date.now(), reason: 'reset', appReachable: true } } })
     expect(markup).toContain('data-testid="home-route-server-switching"')
     expect(markup).toContain('服务端正在切换线路，请稍候几分钟')
-    expect(markup).toMatch(/data-testid="home-route-outage"[^>]*>.*星芒服务连接正常。.*重新检测/)
+    expect(markup).toMatch(/data-testid="home-route-outage"[^>]*>.*管理工具已连上星芒，AI 工具线路暂时连不上。.*重新检测/)
   })
 
   it('says once that the Cloudflare line is in use after a hijack', () => {
@@ -712,7 +714,7 @@ describe('renderer-v2 home account key bootstrap notice', () => {
   function bootstrapResult(overrides: Partial<AccountBootstrapResult> = {}): AccountBootstrapResult {
     return { readyKeys: [], configured: [], failed: [], skipped: [], warnings: [], networkBlocked: false, ...overrides }
   }
-  const offline = '当前网络不可用，已安装的工具可正常使用；联网后将自动写入密钥。'
+  const offline = '当前网络不可用。请联网后等待密钥自动同步，再确认工具连接状态。'
 
   it('offers 更新 next to the stale picture skill notice and keeps it out of the sync warnings', () => {
     const mark = '0123456789abcdef0123456789abcdef'
@@ -826,7 +828,7 @@ describe('renderer-v2 home account key bootstrap notice', () => {
   })
 
   it('tells the user to wait and resync instead of waiting for the network when a certificate was swapped', () => {
-    const certificate = '连接星芒时被网络设备拦截，本次密钥未写入。已安装的工具可正常使用；请稍候一两分钟后点击「重新同步」，如仍失败，请切换网络（如手机热点）。'
+    const certificate = '连接星芒时被网络设备拦截，本次密钥未写入。请稍候一两分钟后点击「重新同步」，如仍失败，请切换网络（如手机热点）。'
     const blocked = render({}, undefined, {
       bootstrap: {
         phase: 'verifying', label: 'Key 同步完成，部分工具待处理', percent: 100, scope: 'scope',
@@ -877,15 +879,27 @@ describe('renderer-v2 home account key bootstrap notice', () => {
   })
 
   // 已知12：「已给…配好密钥」只是说一声做完了，照右下角提示条的读完时长摆着就收起，不再整场挂着。
+  it('reports a saved key without promising use when the current wallet is empty', () => {
+    const balance = { quota: 0, usedQuota: 0, quotaPerUnit: 500_000, quotaDisplayType: 'USD', usdExchangeRate: 7.3, displayAmount: 0 } as HomeProps['balance']
+    for (const partial of [false, true]) {
+      const result = bootstrapResult({ configured: ['claude'], failed: partial ? [{ provider: 'grok', message: '未返回可用模型' }] : [] })
+      const bootstrap = { phase: 'verifying' as const, label: '密钥已写入', percent: 100, scope: 'scope', result }
+      const markup = render({}, undefined, { balance, bootstrap })
+      expect(markup).toContain('已为 Claude Code 配置密钥，余额为零')
+      expect(markup).not.toContain('配置密钥，请打开试用')
+      if (partial) expect(markup).toContain('未返回可用模型')
+    }
+  })
+
   it('lets the all-done line go after the toast reading time', () => {
     const done = { phase: 'verifying' as const, label: 'Key 已写入，正在刷新工具状态', percent: 100, scope: 'scope', result: bootstrapResult({ configured: ['claude', 'codex'] }) }
-    // 「已为 2 个工具配置密钥，可直接使用」去掉空格 16 个字：2400 + 4 × 200。
+    // 「已为 2 个工具配置密钥，请打开试用」去掉空格 16 个字：2400 + 4 × 200。
     expect(bootstrapNoticeExpiresAt({ ...done, finishedAt: 1_000 })).toBe(1_000 + 3_200)
-    expect(render({}, undefined, { bootstrap: { ...done, finishedAt: Date.now() } })).toContain('已为 2 个工具配置密钥，可直接使用')
-    expect(render({}, undefined, { bootstrap: { ...done, finishedAt: Date.now() - 60_000 } })).not.toContain('已为 2 个工具配置密钥，可直接使用')
+    expect(render({}, undefined, { bootstrap: { ...done, finishedAt: Date.now() } })).toContain('已为 2 个工具配置密钥，请打开试用')
+    expect(render({}, undefined, { bootstrap: { ...done, finishedAt: Date.now() - 60_000 } })).not.toContain('已为 2 个工具配置密钥，请打开试用')
     // 外壳没说什么时候做完的（旧调用方）就照旧一直摆着。
     expect(bootstrapNoticeExpiresAt(done)).toBeNull()
-    expect(render({}, undefined, { bootstrap: done })).toContain('已为 2 个工具配置密钥，可直接使用')
+    expect(render({}, undefined, { bootstrap: done })).toContain('已为 2 个工具配置密钥，请打开试用')
   })
 
   it('keeps the line up while something still needs the user', () => {
@@ -897,7 +911,7 @@ describe('renderer-v2 home account key bootstrap notice', () => {
       },
       onBootstrapRetry: () => undefined,
     })
-    expect(failed).toContain('已为 Claude Code 配置密钥，可直接使用')
+    expect(failed).toContain('已为 Claude Code 配置密钥，请打开试用')
     expect(failed).toContain('当前分组未返回可用模型')
     const warned = render({}, undefined, {
       bootstrap: {
@@ -926,9 +940,17 @@ describe('renderer-v2 home account key bootstrap notice', () => {
     const base = snapshot({ claude: missing, codex: missing, grok: missing, gemini: missing })
     const platform = { ...base.platform, cliInstall: { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' } }
     const fresh = render({}, undefined, { snapshot: { ...base, platform } as ToolboxSnapshot, bootstrap: progress })
-    expect(fresh).toContain('正在准备账号密钥（15%）')
+    expect(fresh).toContain(progress.label)
     expect(fresh).not.toContain('写入密钥（')
-    expect(render({}, undefined, { bootstrap: progress })).toMatch(/正在为 \d+ 个工具写入密钥（15%）/)
+    for (const [phase, label] of [
+      ['syncing', progress.label], ['inspecting', '正在检查已安装工具和连接来源'],
+      ['configuring', '正在核对订阅分组和工具设置'], ['verifying', '正在复核工具配置'],
+    ] as const) {
+      const html = render({}, undefined, { bootstrap: { ...progress, phase, label } })
+      expect(html).toContain(label)
+      expect(html).not.toContain('写入密钥（')
+      expect(html).not.toContain('（15%）')
+    }
   })
 
   it('shows no progress while it quietly moves the tools to the current line', () => {
@@ -951,7 +973,7 @@ describe('renderer-v2 home account key bootstrap notice', () => {
     // 开机那一轮不是悄悄的那一轮，只换了线路也一样不说。
     expect(render({}, undefined, { bootstrap: { ...followedRoute(), quiet: undefined } })).not.toContain('data-testid="home-bootstrap-')
     // 同一轮里真写了 Key 的照常说。
-    expect(render({}, undefined, { bootstrap: followedRoute({ configured: ['claude', 'codex'] }) })).toContain('已为 2 个工具配置密钥，可直接使用')
+    expect(render({}, undefined, { bootstrap: followedRoute({ configured: ['claude', 'codex'] }) })).toContain('已为 2 个工具配置密钥，请打开试用')
   })
 
   it('still shows the failures of a round that moved the tools, without a word about the line', () => {
@@ -1819,13 +1841,13 @@ describe('renderer-v2 home balance for subscription customers', () => {
   it('keeps the low-balance warning for wallet-only customers', () => {
     const markup = render({}, undefined, { balance: empty })
     expect(markup).toContain('data-testid="home-low-balance"')
-    expect(markup).toContain('当前账号余额为 $0，充值后方可使用 AI 工具。')
+    expect(markup).toContain('当前账号余额为 $0。使用此账号按余额计费时，请先充值。')
     expect(markup).not.toContain('余额只剩')
     expect(markup).not.toContain('home-subscription')
   })
 
   it('tells a brand-new account to top up first instead of saying the balance ran low', () => {
-    expect(lowBalanceText(0)).toBe('当前账号余额为 $0，充值后方可使用 AI 工具。充值即时生效，无需重新设置。')
+    expect(lowBalanceText(0)).toBe('当前账号余额为 $0。使用此账号按余额计费时，请先充值。')
     expect(lowBalanceText(3.456)).toBe('余额仅剩 $3.46，请及时充值。')
   })
 
@@ -1835,6 +1857,9 @@ describe('renderer-v2 home balance for subscription customers', () => {
     expect(lowBalanceText(-1234.5)).toBe('当前账号已欠费 $1,234.50，请充值后继续使用')
     // 不到半分钱的欠费，余额那格写 $0.00，这句也照 $0 说，不出「欠费 $0.00」。
     expect(lowBalanceText(-0.004)).toBe(lowBalanceText(0))
+    expect(lowBalanceText(-0.004, true)).toBe(lowBalanceText(0, true))
+    expect(lowBalanceText(0, true)).toBe('当前账号余额为 $0。请先重新检测工具线路，连接恢复后如需按余额计费再充值。')
+    expect(lowBalanceText(-0.03, true)).toBe('当前账号已欠费 $0.03。请先重新检测工具线路，连接恢复后如需按余额计费再充值。')
     expect(homeMoneyNotice(-0.03, null, null)).toEqual({ text: '当前账号已欠费 $0.03，请充值后继续使用', renew: false })
   })
 
@@ -1911,6 +1936,28 @@ describe('renderer-v2 home tool cards with an empty wallet', () => {
     }
     expect(heroOf(markup)).not.toContain('余额为零')
     expect(markup).not.toContain('home-low-balance')
+  })
+
+  it('warns only for an account-owned Claude Desktop on a known empty wallet and keeps launch and source choices', () => {
+    const connected = { tool: 'claudeDesktop', installed: true, version: '3.6556.2', launchSupported: true, running: false,
+      configured: true, configurationSource: 'xingmang', configurationReady: true, model: 'claude-opus-5-5' } as HomeProps['externalClients'][number]
+    const desktop = (overrides: Partial<HomeProps>) => toolRow(render({}, undefined, {
+      externalClients: [connected], onSwitchExternalSource: () => undefined, balance: empty, ...overrides,
+    }), 'claudeDesktop')
+    const row = desktop({})
+    expect(row).toContain('余额为零，可能无法回复')
+    expect(row).toContain('claude-opus-5-5')
+    expect(row).toContain('data-testid="tool-claudeDesktop-source"')
+    expect(row).toContain('data-testid="tool-claudeDesktop-primary"')
+    expect(desktop({ subscription })).not.toContain('余额为零')
+    expect(desktop({ subscriptionUnknown: true })).not.toContain('余额为零')
+    expect(desktop({ supportsBilling: false })).not.toContain('余额为零')
+    for (const officialAccount of [true, false]) {
+      expect(desktop({ externalClients: [{ ...connected, configured: false, configurationSource: 'other', officialAccount }] })).not.toContain('余额为零')
+    }
+    const pending = desktop({ externalClients: [{ ...connected, running: true, keyPending: true }] })
+    expect(pending).toContain('完全退出后将自动更换为新密钥')
+    expect(pending).not.toContain('余额为零')
   })
 
   it('turns every card on the current account into 余额为零 with 前往充值 as its button', () => {
@@ -2322,12 +2369,13 @@ describe('renderer-v2 home v4 top cards', () => {
   it('counts the subscription in the money that is left, by how it is billed', () => {
     const subscription = { name: '月卡', remainingUsd: 2, endsAt: '2026-11-03T00:00:00Z', expiringSoon: false, lowRemaining: true, subscriptionOnly: false }
     expect(homeMoneyNotice(1, subscription, { usableUsd: 3, days: 1, low: true })?.text).toBe('余额与订阅额度合计仅剩 $3.00，按近期用量预计可用 1 天。用尽后工具将暂停使用')
+    expect(homeMoneyNotice(100, { ...subscription, walletFirst: true }, { usableUsd: 102, days: null, low: false })).toBeNull()
     const only = { ...subscription, subscriptionOnly: true }
     expect(homeMoneyNotice(1, only, { usableUsd: 2, days: 0, low: true })).toEqual({ text: '月卡仅剩 $2.00，按近期用量预计不足 1 天。用尽后工具将暂停使用', renew: true })
   })
 
   it('does not nag every afternoon about a subscription quota that comes back tomorrow (F2)', () => {
-    const daily = { name: '日卡', remainingUsd: 2, endsAt: '2026-11-03T00:00:00Z', expiringSoon: false, lowRemaining: true, subscriptionOnly: false, resetsAt: '2026-10-21T16:00:00Z' }
+    const daily = { name: '日卡', remainingUsd: 2, endsAt: new Date(Date.now() + 30 * 86400000).toISOString(), expiringSoon: false, lowRemaining: true, subscriptionOnly: false, resetsAt: new Date(Date.now() + 86400000).toISOString() }
     for (const subscription of [daily, { ...daily, subscriptionOnly: true }]) {
       const markup = render({}, undefined, { account, accountScope: scope, balance: balance(0), api: api(56), subscription })
       expect(markup).not.toContain('data-testid="home-low-balance"')
@@ -2350,6 +2398,12 @@ describe('renderer-v2 home v4 top cards', () => {
     expect(markup).toContain('最多的一天 $4.00，今天到现在 $2.00')
     expect(markup).toContain('<span>今天</span>')
     expect(markup).not.toContain('data-testid="home-low-balance"')
+  })
+
+  it('does not present the rolling estimate as a local calendar total while a day is missing', () => {
+    const markup = render({}, undefined, { account, accountScope: scope, balance: balance(21), supportsUsageTrend: true, api: api(14) })
+    expect(markup).toContain('按近期用量预计可用')
+    expect(markup).not.toContain('data-testid="home-week-spend"')
   })
 
   it('keeps the week total but draws no bars for an account that cannot read daily spend', () => {
@@ -2377,7 +2431,7 @@ describe('renderer-v2 home v4 top cards', () => {
     expect(markup).not.toContain('data-testid="home-route-hijack"')
     const errors = render({}, undefined, {
       error: '检测没有完成', externalError: '读不到', failures: configFailure, snapshot: unreadableConfig(),
-      toolRouteStatus: { outage: { id: 1, reason: 'reset', appReachable: true } },
+      toolRouteStatus: { outage: { id: Date.now(), reason: 'reset', appReachable: true } },
       bootstrap: { phase: 'syncing', label: 'Key 初始化没有完成', percent: 100, scope: 'scope', error: '星芒账号已变化，已停止本次密钥配置' },
     })
     expect(errors.match(/role="alert"/g)?.length ?? 0).toBeGreaterThanOrEqual(5)
@@ -2640,6 +2694,7 @@ describe('renderer-v2 home Antigravity cards', () => {
     expect(markup).toContain('data-testid="home-tools-installed"><h3 class="v2-home-tool-group-title">已安装</h3><div class="v2-home-tool-grid">')
     expect(markup).toContain('安装 WorkBuddy 后，星芒将自动关联当前账号')
     expect(markup).toContain('data-testid="tool-workbuddy-install-note"')
+    expect(markup).toContain('可能还需腾讯登录')
   })
 
   it('wires spotlight surface classes on hero and balance cards and disables spotlight on low-end, reduced-motion or high-contrast roots', () => {
@@ -2754,4 +2809,123 @@ describe('renderer-v2 home install gate', () => {
       expect(markup).not.toMatch(/(登录|充值)后(安装|更新)/)
     }
   })
+})
+
+describe('tool connection evidence', () => {
+  function inspect(change: Partial<ProviderConfigSummary> = {}, options: Partial<ConnectionContext> = {}) {
+    const data = snapshot({ claude: { ...cliStatus, installSource: 'native' }, codex: cliStatus, grok: cliStatus })
+    const config = { ...data.config.providers.claude, model: 'claude-sonnet-4-5', relayLine: 'direct' as const, ...change }
+    data.config.providers.claude = config
+    const [tool] = presentTools(data, null)
+    return describeConnection(tool, { account: '星芒账号', config, ...options })
+  }
+
+  it('offers details only for tools supported by the local capabilities', () => {
+    const markup = render({}, undefined, { onInspect: async () => undefined,
+      antigravity: { supported: false, cliInstalled: false, desktopInstalled: false, configured: false } })
+    const triggers = Array.from(markup.matchAll(/data-testid="tool-([a-zA-Z]+)-connection"/g), match => match[1])
+    expect(triggers.sort()).toEqual(['claude', 'codex', 'grok'])
+  })
+
+  it('shows the usage shortcut only for a confirmed current connection', () => {
+    const match = { configurationAccountMatched: true }
+    expect(inspect(match).usageVerified).toBe(true)
+    expect(inspect(match, { account: '历史账号' }).usageVerified).toBe(true)
+    for (const item of [inspect(), inspect({ configurationAccountMatched: false }), inspect({ ...match, configurationKeyReplaced: true }),
+      inspect({ ...match, relayRouteState: 'restart' }), inspect({ ...match, configurationOwnership: 'manual' }),
+      inspect({ ...match, configurationConflict: 'conflict' }), inspect(match, { account: null }), inspect(match, { syncError: 'ETIMEDOUT' }),
+      inspect(match, { pending: true }), inspect(match, { offline: true })]) expect(item.usageVerified).toBeFalsy()
+  })
+
+  it('separates local settings from model checks and from native replies', () => {
+    const local = inspect()
+    expect(local.program).toContain('原生')
+    expect(local.program).toContain('1.2.3')
+    expect(local.source).toContain('当前账号')
+    expect(local.settings).toContain('已核对')
+    expect(local.route).toContain('线路2')
+    expect(local.listed).toBeUndefined()
+    expect(local.opened).toBeUndefined()
+    expect(inspect({}, { account: '历史账号' }).source).toContain('历史账号')
+    expect(inspect({ relayRouteState: 'restart' }).note).toContain('重开')
+    expect(inspect({ officialLoginPresent: true, hasApiKey: false, matchesRelay: false, actualBaseUrl: '' }).source).toContain('官方')
+    expect(inspect({ configurationOwnership: 'manual' }).source).toContain('手动')
+  })
+
+  it('withholds managed status for stale identities, conflicts, missing credentials and failed provisioning', () => {
+    for (const item of [
+      inspect({ hasApiKey: false, actualBaseUrl: '', matchesRelay: false }),
+      inspect({ configurationConflict: 'C:/Fixture/sk-not-a-real-key' }),
+      inspect({ configurationOwnership: 'unknown', configurationAccountMatched: false }),
+      inspect({ configurationOwnership: 'changed' }), inspect({ configurationKeyReplaced: true }),
+      inspect({ claudeCustomCredential: true }), inspect({ relayRouteState: 'managed-elsewhere' }),
+      inspect({ configBroken: true }), inspect({}, { offline: true }), inspect({}, { account: null }),
+      inspect({}, { pending: true }), inspect({}, { failed: true }), inspect({}, { syncError: 'ETIMEDOUT sk-not-a-real-key' }),
+    ]) {
+      expect(item.source).not.toContain('当前账号')
+      expect(item.settings).not.toContain('已核对')
+      expect(item.listed).toBeUndefined()
+      expect(item.route).toBeUndefined()
+      expect(JSON.stringify(item)).not.toMatch(/sk-|ETIMEDOUT|Fixture|https?:|claude-sonnet/)
+    }
+    expect(inspect({}, { syncError: 'ETIMEDOUT' }).note).toMatch(/网络|超时/)
+    expect(inspect({ configurationConflict: 'other' }).action).toBe('review')
+    expect(inspect({}, { config: undefined }).program).toContain('已找到')
+    expect(inspect({}, { config: undefined }).source).not.toContain('当前账号')
+    expect(inspect({ model: 'gpt-sk-secret-token' }).model).toBeUndefined()
+  })
+
+  it('binds launch evidence to one inspection and tool and drops skipped checks and late completions', () => {
+    const config = snapshot({}).config.providers.claude
+    const begin = () => beginLaunchEvidence(config, 'claude')
+    const record = begin()
+    record({ ...config }, 'ok', true)
+    expect(launchEvidenceFor(config, 'claude')).toMatchObject({ listed: true, opened: true })
+    expect(launchEvidenceFor(config, 'codexDesktop')).toBeUndefined()
+    expect(launchEvidenceFor({ ...config }, 'claude')).toBeUndefined()
+    const next = begin()
+    record(config, 'ok', true)
+    next(config, 'skipped', false)
+    expect(launchEvidenceFor(config, 'claude')?.listed).toBeUndefined()
+    expect(launchEvidenceFor(config, 'claude')?.opened).toBeFalsy()
+    begin()({ ...config, model: 'another-model' }, 'ok', true)
+    expect(launchEvidenceFor(config, 'claude')?.listed).toBeUndefined()
+    expect(launchEvidenceFor(config, 'claude')?.changed).toBe(true)
+  })
+})
+
+describe('target feedback', () => {
+  const cliInstall = { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' } as const
+  it('keeps the selected installation in front of previously installed tools', () => {
+    const markup = render({ grok: { label: '正在下载 Grok CLI', log: [], cancellable: true } })
+    expect(markup.split('data-testid="home-hero"')[1].split('data-testid="home-recent-card"')[0]).toContain('正在下载 Grok CLI')
+  })
+
+  it('keeps retry and detection actions while another provider is writing', () => {
+    const base = keylessSnapshot('grok')
+    base.platform = { ...base.platform, cliInstall }
+    const clis = { ...base.system.clis, grok: { ...base.system.clis.grok, installed: false },
+      claude: { ...base.system.clis.claude, installed: false, detectionFailed: true } }
+    const html = render({}, undefined, { snapshot: { ...base, system: { ...base.system, clis } },
+      bootstrap: { phase: 'configuring', percent: 65, label: '正在写入密钥', scope: 'scope', writing: ['codex'] },
+      installFailures: { grok: { reason: '下载超时。' } } as HomeProps['installFailures'], onShowInstallFailure: () => undefined })
+    expect(html.split('data-testid="tool-grok-primary"')[1]?.split('</button>')[0]).toContain('重试')
+    expect(html.split('data-testid="tool-claude-primary"')[1]?.split('</button>')[0]).toContain('重新检测')
+  })
+
+  for (const [cli, desktop] of [[false, true], [true, false], [true, true], [false, false]]) {
+    it('scopes shared writes to installed tools with CLI=' + cli + ' and desktop=' + desktop, () => {
+      const base = keylessSnapshot('codex')
+      const system = { ...base.system, clis: { ...base.system.clis, codex: { ...base.system.clis.codex, installed: cli } },
+        desktopApps: { ...base.system.desktopApps, codex: { ...base.system.desktopApps.codex, installed: desktop } } }
+      const platform = { ...base.platform, cliInstall, codexDesktop: { ...base.platform.codexDesktop, launch: true, install: 'managed' as const } }
+      const markup = render({}, undefined, { snapshot: { ...base, system, platform },
+        bootstrap: { phase: 'configuring', percent: 65, label: '正在写入密钥', scope: 'scope', writing: ['codex'] } })
+      for (const [id, installed] of [['codex', cli], ['codexDesktop', desktop]] as const) {
+        const button = markup.split('data-testid="tool-' + id + '-primary"')[1]?.split('</button>')[0]
+        expect(button, id).toContain(installed ? '写入中' : '安装')
+        if (!installed) expect(button).not.toMatch(/写入中|核对中/)
+      }
+    })
+  }
 })

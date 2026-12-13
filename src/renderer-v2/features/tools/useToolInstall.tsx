@@ -25,8 +25,9 @@ import { rememberRevertedToolUpdate } from './update-notice'
 import { uninstallHandOffNotice } from './uninstall-handoff'
 import { clientLaunchWaitLabel, externalLaunchWarning } from './launch-notice'
 import { externalAutoConnectAttemptKey, externalAutoConnectEligible, externalDetectedAutoConnectTarget, type ExternalAutoConnectOutcome } from './external-client-auto-connect'
+import { externalSetupAction } from './external-model'
 import { externalClientConnectedText } from './external-client-notice'
-import { installedToolSyncLabel } from './useToolbox'
+import { installCheckPending, installedToolSyncLabel } from './useToolbox'
 import { installAccountGateOf, type InstallAccountGate } from './install-gate'
 
 interface ToolInstallOptions {
@@ -43,6 +44,7 @@ interface ToolInstallOptions {
   offlineNow: RefObject<boolean>
   mounted: RefObject<boolean>
   accountEpoch: LatestRequest
+  currentLogin: () => boolean
   /** 这个账号的密钥那一轮（登录、开机恢复）已经写完：认出 WorkBuddy 后自动连借的是那几家里当前账号的密钥。 */
   accountKeysReady: boolean
   runAccountBootstrap: AccountBootstrap['runAccountBootstrap']
@@ -76,9 +78,15 @@ export function useToolInstall(options: ToolInstallOptions) {
   const [managedSwitch, setManagedSwitch] = useState<{ version: string; answer: (confirmed: boolean) => void } | null>(null)
   const pendingManagedSwitch = useRef<((confirmed: boolean) => void) | null>(null)
   /** done 传了就把「装完以后账号密钥写没写进去」记进去：首页装好时那句话要按它说（v4 批 04）。 */
-  async function install(id: ToolId, version?: string, done?: { keyWritten?: boolean }): Promise<ToolInstallOutcome> {
+  async function install(id: ToolId, version?: string, done?: { keyWritten?: boolean; canRevert?: boolean }): Promise<ToolInstallOutcome> {
     const state = toolbox.snapshot
     if (!state) throw new Error('请先完成工具检测')
+    const epoch = accountEpoch.capture()
+    const existing = id === 'codexDesktop' ? state.system.desktopApps.codex : state.system.clis[id]
+    if (existing.detectionFailed || (id === 'codexDesktop' && state.platform.isMac && existing.installed)) {
+      await toolbox.refresh(true).catch(() => undefined)
+      return 'unconfirmed'
+    }
     const management = id === 'codexDesktop' ? state.platform.codexDesktop.install : state.platform.cliInstall[id]
     // 这不是一次失败：macOS 上这几个桌面端本来就要客户自己下载。以前当错误抛出来，
     // 用户会同时看到红色错误框和一个跳到教程首页、又没有对应章节的页面（第七批 3）。
@@ -100,18 +108,18 @@ export function useToolInstall(options: ToolInstallOptions) {
     if (switchVersion) {
       // 这一份已经在换（比如首页点过、又在卡片「…」里点「重新安装」）：再问一遍「先把它卸掉」
       // 只会让人糊涂。和 toolbox.run 撞锁一样，当作已经在装。
-      if (toolbox.jobs[id]) return 'skipped'
+      if (toolbox.jobs[id] || pendingManagedSwitch.current) return 'skipped'
       if (!await confirmManagedSwitch(switchVersion)) return 'declined'
       // 确认框里写的是哪一版，就点名装哪一版。
       version = switchVersion
     }
     const total = plan.prepare.length + 1
     // 运行环境那一段主进程没有取消通道；这时按「取消」要说清楚，而不是回一句
-    //「没有正在进行的安装」。换装时卸载那一步同样没有；装完以后同步 Key、重新检测
+    //「没有正在进行的安装」。换装开始移除后由主进程拒绝取消。装完以后同步 Key、重新检测
     // 那几秒也没有，主进程装完就不再登记这次安装（第四十批 C）。
     let preparing = plan.prepare.length > 0
-    let uninstalling = false
     let finishing = false
+    let unchanged = false
     let outcome: ToolInstallOutcome = 'installed'
     // 按钮没拦住、主进程查出来没登录或余额为 $0（install-account-gate.ts）：没装，也不算失败，任务结束后说一句、去登录或充值。
     const gated: { gate?: InstallAccountGate } = {}
@@ -121,7 +129,7 @@ export function useToolInstall(options: ToolInstallOptions) {
     // 同步 Key 和重新检测还没跑完，版本号已经退回旧值、「更新」按钮跟着回弹，
     // 用户看到的是「装完了又要装一次」（yoyo 2026-09-20 真机反馈①）。
     // 用户中途取消时安装那一步抛出，收尾自然不会跑：本来就没装上，不用写 Key。
-    const finished = await toolbox.run(id, switchVersion && !preparing ? '正在卸载' : version ? `正在安装 ${version}` : preparing ? cliInstallStageLabel(plan.prepare[0], 0, total, toolName) : '正在安装', async (report) => {
+    const finished = await toolbox.run(id, version ? `正在安装 ${version}` : preparing ? cliInstallStageLabel(plan.prepare[0], 0, total, toolName) : '正在安装', async (report, cancelled) => {
       for (const [index, runtime] of plan.prepare.entries()) {
         report(cliInstallStageLabel(runtime, index, total, toolName))
         // MSI 回 3010 时 Windows 要重启才算装完，接着装工具多半失败（第七批 5）：
@@ -143,39 +151,90 @@ export function useToolInstall(options: ToolInstallOptions) {
           outcome = 'skipped'
           return
         }
-        uninstalling = true
-        report('正在卸载')
-        try {
-          if (!await uninstallBeforeSwitch(id, toolName)) { outcome = 'skipped'; return }
-        }
-        catch (cause) {
-          // 主进程先看账号再卸：拦下时官方那份还在，不用刷新。
-          gated.gate = installAccountGateOf(cause) ?? undefined
-          if (gated.gate) { outcome = 'skipped'; return }
-          void toolbox.refresh(true).catch(() => undefined)
-          throw cause
-        }
-        finally { uninstalling = false }
-        report(plan.prepare.length > 0 ? cliInstallStageLabel('tool', total - 1, total, toolName) : `正在安装 ${version}`)
+        report('正在准备换装')
       }
       else if (plan.prepare.length > 0) report(cliInstallStageLabel('tool', total - 1, total, toolName))
       try {
-        const result = await toolsApi.install(id, version)
-        if (id === 'codexDesktop' && result && 'storeNewerVersion' in result && result.storeNewerVersion && mounted.current) setStoreNewerVersion(result.storeNewerVersion)
+        const result = await toolsApi.install(id, version, Boolean(switchVersion))
+        if (result && 'outcome' in result) {
+          if (result.outcome === 'manual-required') setManualUninstall(manualUninstallState(toolName, id, result.manualHelp))
+          const handedOff = uninstallHandOffNotice(result)
+          if (handedOff) {
+            await toolbox.refresh(true).catch(() => undefined)
+            if (mounted.current) toast.show(handedOff, 'neutral')
+            outcome = 'skipped'
+            return
+          }
+        }
+        if (id === 'codexDesktop' && result && 'action' in result) {
+          unchanged = result.action === 'unchanged'
+          if (result.storeNewerVersion && mounted.current && epoch()) setStoreNewerVersion(result.storeNewerVersion)
+        }
       }
       catch (cause) {
-        // 环境已经装好、工具没装上：刷新一次，下次再点只剩装工具这一段。
-        // 换装时官方那份已经卸掉了：刷新后这一行变回「安装」，再点一次就好。
-        if (plan.prepare.length > 0 || switchVersion) void toolbox.refresh(true).catch(() => undefined)
+        // 换装由同一次安装请求完成。主进程在移除前核验账号，拦下时只需刷新已准备的环境。
         gated.gate = installAccountGateOf(cause) ?? undefined
-        if (gated.gate) { outcome = 'skipped'; return }
+        if (gated.gate) {
+          if (plan.prepare.length > 0) void toolbox.refresh(true).catch(() => undefined)
+          outcome = 'skipped'
+          return
+        }
+        finishing = true
+        report('正在重新检测安装状态')
+        const scanned = await toolbox.rescan().catch(() => undefined)
+        if (switchVersion) {
+          const status = scanned?.system.clis.claude
+          const state = !status || status.detectionFailed ? '无法确认当前版本，请重新检测。'
+            : status.installed ? '检测到 Claude Code' + (status.version ? ' v' + status.version : '') + '，请核对安装来源后再试。'
+            : '未检测到 Claude Code，请在首页重新安装，或使用官方安装器。'
+          const reason = operationFailureFrom(cause, '换装').message
+          if (reason.includes('安装已取消')) {
+            if (mounted.current) toast.show('换装已取消。' + state, 'neutral')
+            outcome = 'skipped'
+            return
+          }
+          throw new Error('Claude Code 换装未完成。' + state + reason)
+        }
         throw cause
       }
       finishing = true
-      report(installedToolSyncLabel)
-      const keyWritten = await syncAfterToolInstalled(id)
-      if (done) done.keyWritten = keyWritten
-    }, { cancel: async () => preparing ? { cancelled: false, reason: '正在准备运行环境，此步骤无法取消；准备完成后将继续安装工具。' } : uninstalling || finishing ? { cancelled: false, reason: '此步骤已无法取消。' } : toolsApi.cancelInstall(id), notice: { updating, unfinished: () => outcome !== 'installed' } })
+      if (await cancelled()) {
+        await toolbox.rescan().catch(() => undefined)
+        return
+      }
+      report('安装完成，正在刷新工具状态')
+      // 安装器已返回。复查失败只让用户重读，不能落回安装失败的重试回调。
+      const verifyVersion = id !== 'codexDesktop' && version
+      async function confirmInstall() {
+        // 退出登录不影响已经落盘的工具。只读检测按调用时的账号发起，旧任务不能写配置或提示完成。
+        if (!mounted.current) return false
+        const status = await toolbox.checkInstalled(id)
+        if (!mounted.current || !epoch()) return false
+        if (!status) {
+          toast.show(installCheckPending, 'warn')
+          return false
+        }
+        if (verifyVersion && (status.version?.replace(/^v/, '') !== verifyVersion.replace(/^v/, '') || (switchVersion && status.installSource !== 'npm'))) {
+          setOperationError({ tool: id, action: '重新检测', message: '安装结果与所选版本或来源不一致，请重新检测后核对',
+            retry: () => void perform('重新检测', () => toolbox.refresh(true)) })
+          return false
+        }
+        if (done) done.canRevert = !switchVersion && 'revertVersion' in status && Boolean(status.revertVersion)
+        return true
+      }
+      // 点名版本和换来源必须先核验再配置，普通首装保持原来的写入、复查顺序。
+      if (verifyVersion && !await confirmInstall()) { outcome = 'unconfirmed'; return }
+      if (epoch() && mounted.current) {
+        if (session.authenticated) report(installedToolSyncLabel)
+        const written = await syncAfterToolInstalled(id)
+        if (done) done.keyWritten = written
+      }
+      if ((!verifyVersion && !await confirmInstall()) || !epoch()) outcome = 'unconfirmed'
+      else if (unchanged) {
+        outcome = 'unchanged'
+        toast.show('已检测到 Codex 桌面端，版本未变化。', 'neutral')
+      }
+    }, { cancel: async () => preparing ? { cancelled: false, reason: '正在准备运行环境，此步骤无法取消；准备完成后将继续安装工具。' } : finishing ? { cancelled: false, reason: '此步骤已无法取消。' } : toolsApi.cancelInstall(id), notice: { updating, unfinished: () => outcome !== 'installed' } })
     if (gated.gate && mounted.current) onInstallGate(gated.gate)
     // run 返回 false 只有两种：用户取消了，或同一个工具已经有一次安装在跑。
     return finished ? outcome : 'skipped'
@@ -193,21 +252,6 @@ export function useToolInstall(options: ToolInstallOptions) {
       pendingManagedSwitch.current = answer
       setManagedSwitch({ version, answer })
     })
-  }
-  /**
-   * 「改用星芒安装」的前一半：和「卸载」走同一条路、同一套结果处理，只多带 reinstall，
-   * 主进程先看盘够不够装回来再动手。返回 false = 卸载转交给了别的窗口，这次先不装。
-   */
-  async function uninstallBeforeSwitch(id: ToolId, name: string): Promise<boolean> {
-    const result = await toolsApi.uninstall(id, { reinstall: true })
-    // 程序已经卸掉，只剩几个旧版本文件没删掉（多半是 Claude Code 还开着）：照常装上，清理那一步交给客户。
-    if (result.outcome === 'manual-required') setManualUninstall(manualUninstallState(name, id, result.manualHelp))
-    const handedOff = uninstallHandOffNotice(result)
-    if (!handedOff) return true
-    // 同「卸载」：转交出去时官方那份可能已经卸掉了，刷新一次，这一行照实际情况显示。
-    void toolbox.refresh(true).catch(() => undefined)
-    if (mounted.current) toast.show(handedOff, 'neutral')
-    return false
   }
   /**
    * 串在「安装」里的运行环境那一段。单独占一个 node 任务，运行环境卡上的进度条照常走；
@@ -235,7 +279,7 @@ export function useToolInstall(options: ToolInstallOptions) {
    * 装工具的入口都必须共用这一段，否则装完只提示「工具状态已更新」，首页还停在「未安装」、
    * Key 也没写（R-G3）。
    */
-  async function syncAfterToolInstalled(id: ToolId): Promise<boolean> {
+  async function syncAfterToolInstalled(id: ToolId) {
     let keyWritten = false
     // 装到一半退出登录或换了账号：这一轮只会被「账号已变化」拦下，失败那条路还会把
     // 欢迎页换成未登录的首页。不跑；再登录时那一轮会给装好的工具写 Key（#1097）。
@@ -246,7 +290,6 @@ export function useToolInstall(options: ToolInstallOptions) {
     // 以前「安装卸载」页装完走的是它自己的 bridge 调用，绕开了 toolsApi 那侧的作废，才补了这一刀；那一页拆掉了
     // （第 10 批），留着它不碍事：刷新「最近」只是多读一次，哪条安装入口以后再绕开 toolsApi 也不会漏。
     refreshRecent()
-    await toolbox.refresh(true)
     return keyWritten
   }
   async function installRuntime(runtime: 'node' | 'python' | 'git') {
@@ -290,14 +333,20 @@ export function useToolInstall(options: ToolInstallOptions) {
   }
   async function installExternal(id: ExternalToolId) {
     if (installGate) { onInstallGate(installGate); return }
+    const client = toolbox.externalClients.find((entry) => entry.tool === id)
+    if (!client || client.installed || externalSetupAction(client, platform?.isMac === true) !== 'install') {
+      await toolbox.refreshExternal(true)
+      return
+    }
     const epoch = accountEpoch.capture()
     const connect: { outcome?: ExternalAutoConnectOutcome } = {}
     let connecting = false
     const gated: { gate?: InstallAccountGate } = {}
+    let confirmed = false
     try {
       // 装好以后从没配置过的，在同一个任务里替他连一次（决定单 D7），进度那一行用命令行工具装完时那句。
       // 没登录、换了账号、配过别家或开着的，照旧停在「确认连接」。
-      const completed = await toolbox.run(id, '正在安装', async (report) => {
+      const completed = await toolbox.run(id, '正在安装', async (report, cancelled) => {
         let status: ExternalClientStatus
         try { status = await toolsApi.installExternal(id) }
         catch (cause) {
@@ -306,15 +355,20 @@ export function useToolInstall(options: ToolInstallOptions) {
           if (gated.gate) return
           throw cause
         }
-        if (!session.authenticated || !session.account || scope !== latestScope.current || !epoch() || !externalAutoConnectEligible(status)) return
         connecting = true
-        report(installedToolSyncLabel)
-        connect.outcome = await toolsApi.autoConnectExternal(status, 'install', epoch)
-      }, { cancel: async () => connecting ? { cancelled: false, reason: '此步骤已无法取消。' } : toolsApi.cancelExternalInstall(id), notice: { unfinished: () => Boolean(gated.gate) } })
+        if (await cancelled()) return
+        if (scope !== latestScope.current || !epoch() || !mounted.current) return
+        if (session.authenticated && session.account && externalAutoConnectEligible(status)) {
+          report(installedToolSyncLabel)
+          connect.outcome = await toolsApi.autoConnectExternal(status, 'install', epoch)
+        }
+        if (!mounted.current || !epoch()) return
+        report('正在重新检测安装状态')
+        confirmed = Boolean(await toolbox.checkExternalInstalled(id))
+      }, { cancel: async () => connecting ? { cancelled: false, reason: '此步骤已无法取消。' } : toolsApi.cancelExternalInstall(id), notice: { unfinished: () => Boolean(gated.gate) || !confirmed } })
       if (gated.gate) { if (mounted.current) onInstallGate(gated.gate); return }
       if (!completed || !mounted.current || !epoch()) return
-      await toolbox.refreshExternal()
-      if (!mounted.current || !epoch()) return
+      if (!confirmed) { toast.show(installCheckPending, 'warn'); return }
       const outcome = connect.outcome
       const name = spacedName(jobToolName(id) ?? id)
       // 连好了用配置窗口保存成功时那句；写进去了但自检没过，同命令行工具装完没配好时只说装好了；没连就照旧。
@@ -337,7 +391,9 @@ export function useToolInstall(options: ToolInstallOptions) {
     const loginScope = scope
     autoConnecting.current = true
     try {
-      const statuses = await toolsApi.readExternal().catch((): ExternalClientStatus[] => [])
+      // 必须在登录写入后现读，不能拿登录前的配置判断自动连接。同步更新首页，避免首扫再发一次。
+      const statuses = await toolbox.refreshExternal().catch(() => undefined)
+      if (!statuses || !mounted.current || !epoch()) return
       let connected = false
       let workBuddyModel: string | null = null
       // 一家一家来：主进程写配置本来就排一个队，同时发只是一起等。
@@ -433,8 +489,9 @@ export function useToolInstall(options: ToolInstallOptions) {
     })
   }
   function requestUninstall(id: ToolId) {
+    if (!options.currentLogin()) return
     const definition = tools.find((tool) => tool.id === id)!
-    setConfirmation({ title: `卸载 ${definition.name}？`, body: `将删除 ${spacedName(definition.name)}程序，配置和历史会话均会保留，重新安装后可直接使用。`, label: `卸载 ${definition.name}`, danger: true, tool: id, work: async () => {
+    setConfirmation({ currentLogin: options.currentLogin, title: `卸载 ${definition.name}？`, body: `将删除 ${spacedName(definition.name)}程序，配置和历史会话均会保留，重新安装后可直接使用。`, label: `卸载 ${definition.name}`, danger: true, tool: id, work: async () => {
       let uninstalled = false
       await toolbox.run(id, '正在卸载', async () => {
         const result = await toolsApi.uninstall(id)
@@ -504,13 +561,17 @@ export function useToolInstall(options: ToolInstallOptions) {
     if (shownKind && target) setInstallIntents((current) => ({ ...current, [id]: { kind: shownKind, version: target } }))
     setInstallFailures((current) => withoutTool(current, id))
     setOperationError(null)
-    const done: { keyWritten?: boolean } = {}
+    const done: { keyWritten?: boolean; canRevert?: boolean } = {}
     try {
       const outcome = await install(id, version, done)
       if (outcome !== 'installed' || !mounted.current) return
-      if (!wasInstalled) toast.show(done.keyWritten ? `${spacedName(name)}已安装，并已关联您的账号` : `${spacedName(name)}已安装`, 'ok')
+      if (id === 'grok' && platform?.platform === 'windows' && !wasInstalled) {
+        toast.show('Grok 已安装。请新开终端运行 grok --version，找不到命令或版本不符时可从星芒打开。', 'ok')
+      }
+      else if (!wasInstalled && done.keyWritten) toast.show(`${spacedName(name)}已安装，并已关联您的账号`, 'ok', undefined, 'linked')
+      else if (!wasInstalled) toast.show(`${spacedName(name)}已安装`, 'ok')
       else if (shownKind === 'rollback' && target) toast.show(`${spacedName(name)}已回到推荐版本 v${target}`, 'ok')
-      else if (shownKind === 'update' && target) toast.show(`${spacedName(name)}已更新到 v${target}，有问题可以在右边「…」里退回`, 'ok')
+      else if (shownKind === 'update' && target) toast.show(`${spacedName(name)}已更新到 v${target}${done.canRevert ? '，有问题可以在右边「…」里退回' : ''}`, 'ok')
     } catch (cause) {
       const action = '安装工具'
       const operationTarget = operationTargetOf(action)
@@ -534,8 +595,7 @@ export function useToolInstall(options: ToolInstallOptions) {
     const outcome = await toolbox.cancel(id)
     if (!outcome.cancelled) { if (outcome.reason) toast.show(outcome.reason, 'warn'); return }
     if (!mounted.current) return
-    if (!current?.status.installed) toast.show(`已取消安装 ${name}，未残留文件`, 'neutral')
-    else if (current.currentVersion) toast.show(`已取消，${spacedName(name)}仍为 v${current.currentVersion.replace(/^v/, '')}`, 'neutral')
+    if (!canSwitchToManagedInstall(id, current?.status)) toast.show(`正在停止安装 ${name}，请以重新检测结果为准`, 'neutral')
   }
   return {
     installIntents, installFailures, storeNewerVersion, setStoreNewerVersion, manualUninstall, setManualUninstall, runtimeRestart, setRuntimeRestart, managedSwitch,

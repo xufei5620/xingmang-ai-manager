@@ -73,7 +73,7 @@ export const ipcChannelPolicies: Readonly<Record<IpcInvokeChannel, IpcChannelPol
   'external-clients:switch-source': { label: '外部客户端账号切换', log: 'normal', account: 'scoped' },
   // 设置是不是当前账号这条线路的，换账号时这一读作废；首页每回检测都读，成功不记。
   'antigravity:inspect': { label: 'Antigravity 检测', log: 'quiet-success', account: 'scoped' },
-  // 同外部客户端安装：下载要好几分钟，不占着账号工作；装好以后签密钥那一步按那时的账号核对（resolveAntigravityManagedKey）。
+  // 同外部客户端安装：下载要好几分钟，不占着账号工作；从点击时绑定会话，签发和写入前分别复核（antigravity-service）。
   'antigravity:install': { label: 'Antigravity 安装', log: 'normal', account: 'none' },
   'antigravity:open-desktop': { label: 'Antigravity 桌面端打开', log: 'normal', account: 'scoped-queued' },
   'antigravity:open-cli': { label: 'Antigravity 命令行打开', log: 'normal', account: 'scoped-queued' },

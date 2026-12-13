@@ -342,12 +342,12 @@ describe('v2 chat request transitions', () => {
     expect(chatErrorMessage('生图请求超时')).toBe('请求未完成，请检查网络后重试')
   })
   it('keeps the do-not-regenerate sentence when a paid image was set aside instead of saved', () => {
-    const kept = '图片已生成并已扣费，但未能存入作品库，已为您临时保存。请勿重新生成，释放部分空间后将自动存入作品库。'
+    const kept = '图片已生成，费用以用量账单为准。未能存入作品库，已为您临时保存。请勿重新生成，释放部分空间后将自动存入作品库。'
     expect(chatErrorMessage(new Error(`Error invoking remote method 'chat:generate-image': Error: ${kept}`))).toBe(kept)
     // Shown text goes through here again when the reply is marked failed.
     expect(chatErrorMessage(kept)).toBe(kept)
     // Held only in memory: the do-not-quit half must reach the page too (A02).
-    const inMemory = '图片已生成并已扣费，但本机暂时无法保存，已临时保存在星芒中，退出后将丢失。请勿重新生成，也请暂勿退出星芒，释放部分空间后将自动存入作品库。'
+    const inMemory = '图片已生成，费用以用量账单为准。本机暂时无法保存，已临时保存在星芒中，退出后将丢失。请勿重新生成，也请暂勿退出星芒，释放部分空间后将自动存入作品库。'
     expect(chatErrorMessage(new Error(`Error invoking remote method 'chat:generate-image': Error: ${inMemory}`))).toBe(inMemory)
     expect(chatErrorMessage(inMemory)).toBe(inMemory)
   })
@@ -362,7 +362,7 @@ describe('v2 chat request transitions', () => {
     expect(chatImageDownloadRetryFailure(ipc(aiImageDownloadMessages.expired))).toEqual({ offered: false, note: aiImageDownloadMessages.expired })
     expect(chatImageDownloadRetryFailure(ipc(aiImageDownloadMessages.accountChanged))).toEqual({ offered: false, note: aiImageDownloadMessages.accountChanged })
     // Downloaded but set aside: the main process saves it on its own, so there is nothing left to download.
-    const kept = '图片已生成并已扣费，但未能存入作品库，已为您临时保存。请勿重新生成，释放部分空间后将自动存入作品库。'
+    const kept = '图片已生成，费用以用量账单为准。未能存入作品库，已为您临时保存。请勿重新生成，释放部分空间后将自动存入作品库。'
     expect(chatImageDownloadRetryFailure(ipc(kept))).toEqual({ offered: false, note: kept })
     // Not written to disk: the main process's reason, and the button stays for once there is room.
     const unsaved = '图片已生成但本地保存失败，本次可能已扣费，请勿立即重复提交；请先检查保存位置所在磁盘的可用空间'

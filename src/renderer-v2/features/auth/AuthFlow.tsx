@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FocusEvent, type ReactNode } from 're
 import { ArrowRight, CircleAlert, Copy, ExternalLink, Eye, EyeOff, Headset, Info, KeyRound, LogIn, Mail, RefreshCw, RotateCcw } from 'lucide-react'
 import type { AccountLoginResult, AccountStatus, LegalDocumentKind } from '../../../../electron/ipc-contract'
 import { normalizeEmailVerificationCode } from '../../../../electron/email-verification-code'
-import { Button, Confirm, Dialog, Input } from '../../ui'
+import { Button, Confirm, Dialog, Input, Logo } from '../../ui'
 import { sessionOnlyLoginNotice } from '../app/remembered-login'
 import { currentWindowOs } from '../app/window-os'
 import { useLatestRequest } from '../../latest-request'
@@ -409,7 +409,12 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
       }
       if (!current()) return
       let result: AccountLoginResult
-      try { result = await api.login({ username: draft.username.trim(), password: draft.password, siteId: 'solov' }) }
+      try {
+        result = await api.login({ username: draft.username.trim(), password: draft.password, siteId: 'solov' })
+        if (!current()) return
+        const live = await api.session().catch(() => null)
+        if (!sessionMatchesLogin(live, result, 'solov')) throw new Error('未能确认当前账号的登录状态。')
+      }
       catch (reason) {
         if (current()) {
           setMode('login'); setIdentifier(draft.username.trim()); setPassword(''); setAgreed(draft.agreed); loginTouched.current = true
@@ -578,8 +583,8 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const recoveryResetStep = mode === 'recovery' && source.supportsPasswordReset
   // 底部那排：主按钮通栏，下面一行是「去注册 / 回去登录 / 历史账号 / 切换连接线路」这些去别处的链接。
   const primary = twoFactor ? <Button variant="primary" loading={busy} onClick={submitTwoFactor} testId="login-2fa-submit">{busy ? '正在登录…' : '登录'}</Button>
-    : mode === 'login' ? <Button variant="primary" loading={busy} onClick={() => submitLogin()} testId="login-submit">{busy ? '正在登录…' : '登录'}</Button>
-      : mode === 'register' ? <Button variant="primary" loading={busy} disabled={!status || !status.registerEnabled || !status.passwordRegisterEnabled} onClick={() => submitRegistration()} testId="register-submit">{busy ? '正在注册…' : '注册并登录'}</Button>
+    : mode === 'login' ? <Button variant="primary" iconRight={ArrowRight} loading={busy} onClick={() => submitLogin()} testId="login-submit">{busy ? '正在登录…' : '登录'}</Button>
+      : mode === 'register' ? <Button variant="primary" iconRight={ArrowRight} loading={busy} disabled={!status || !status.registerEnabled || !status.passwordRegisterEnabled} onClick={() => submitRegistration()} testId="register-submit">{busy ? '正在注册…' : '注册并登录'}</Button>
         : !source.supportsPasswordReset ? <Button variant="primary" icon={ExternalLink} loading={busy} onClick={openAccountWebsite} testId="forgot-open-website">前往历史账号官网</Button>
           : recoveryStep === 1 ? <Button variant="primary" loading={busy} disabled={Boolean(resetCooldown.seconds)} onClick={sendReset} testId="forgot-send">{resetCooldown.seconds ? `${resetCooldown.seconds} 秒后重发` : '发送重置邮件'}</Button>
             : recoveryStep === 2 ? <Button variant="primary" loading={busy} onClick={submitReset} testId="forgot-reset">下一步</Button>
@@ -605,7 +610,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const agreeFor = mode === 'login' ? 'login' : 'register'
   const agreeVerb = agreeFor === 'login' ? '登录' : '注册'
   const title = twoFactor ? '两步验证' : mode === 'login' ? `登录${source.label}` : mode === 'register' ? '注册星芒账号' : `找回${source.label}密码`
-  return <><Dialog open title={title} width={480} onClose={twoFactor ? leaveTwoFactorStep : close} closeTestId={closeTestId} busy={busy} dirty={dirty} testId={`${mode === 'recovery' ? 'forgot-password' : mode}-dialog`} footer={footer}>
+  return <><Dialog open title={<span className="auth-title"><span aria-hidden="true"><Logo kind="symbol" height={36} /></span>{title}</span>} width={480} onClose={twoFactor ? leaveTwoFactorStep : close} closeTestId={closeTestId} busy={busy} dirty={dirty} testId={`${mode === 'recovery' ? 'forgot-password' : mode}-dialog`} footer={footer}>
     <div className="auth-form" aria-busy={busy} data-busy={busy} onKeyDown={(event) => { if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.target instanceof HTMLButtonElement || event.target instanceof HTMLTextAreaElement || busy) return; event.preventDefault(); if (twoFactor) submitTwoFactor(); else if (mode === 'login') submitLogin(); else if (mode === 'register') submitRegistration(); else if (recoveryStep === 1) sendReset(); else if (recoveryStep === 2) submitReset(); else if (!tempShown) submitNewPassword() }}>
       {notice}
       {twoFactor && <>
@@ -640,9 +645,11 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
         )}
         {/* 发到了哪个邮箱就写在验证码格子正下方；邮箱改了这句跟着收起来，免得说的是旧地址。 */}
         {status?.emailVerificationEnabled && codeSentTo && codeSentTo === normalizeEmail(registration.email) && <p className="auth-hint auth-code-sent" role="status" data-testid="register-code-sent">验证码已发送至 {codeSentTo}。如数分钟内未收到，请检查垃圾邮件。</p>}
-        {field('用户名', 'register-user', registration.username, updateUsername, { autoComplete: 'username', placeholder: '最多 20 位', error: fieldErrors.username, maxLength: 20 })}
-        {/* 设新密码的框不加 maxLength：粘进来的长密码会被悄悄截短，账号按截短的设好，客户拿原密码就登不上。超长的整串留在框里，交给长度规则当场说。 */}
-        {field('密码', 'register-password', registration.password, (value) => updateRegistration('password', value), { password: true, autoComplete: 'new-password', placeholder: '8 至 20 位', error: fieldErrors.password })}
+        <div className="auth-register-fields">
+          {field('用户名', 'register-user', registration.username, updateUsername, { autoComplete: 'username', placeholder: '最多 20 位', error: fieldErrors.username, maxLength: 20 })}
+          {/* 设新密码的框不加 maxLength：粘进来的长密码会被悄悄截短，账号按截短的设好，客户拿原密码就登不上。超长的整串留在框里，交给长度规则当场说。 */}
+          {field('密码', 'register-password', registration.password, (value) => updateRegistration('password', value), { password: true, autoComplete: 'new-password', placeholder: '8 至 20 位', error: fieldErrors.password })}
+        </div>
         {inviteOpen ? field('邀请码', 'register-invite', registration.invite, (value) => updateRegistration('invite', value), { placeholder: '邀请码或邀请链接', error: fieldErrors.invite, optional: true })
           : <div className="auth-more">{link('有邀请码？', 'register-invite-toggle', () => { setInviteOpen(true); setFocusTarget('register-invite') })}</div>}
         {agreement(registration.agreed, (value) => updateRegistration('agreed', value))}

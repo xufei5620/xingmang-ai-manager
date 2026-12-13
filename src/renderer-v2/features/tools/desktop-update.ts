@@ -1,6 +1,7 @@
 import type { ExternalClientStatus, ExternalToolId } from '../../../../electron/ipc-contract'
 import { spacedName, type ToolboxSnapshot } from './model'
 import { jobToolName } from './tool-jobs'
+import { externalSetupAction } from './external-model'
 
 /**
  * Mac 上星芒一键装的那几个桌面端，有新版时首页提醒、点一下就在星芒里更新（yoyo 2026-10-27「桌面端更新改」）。
@@ -16,7 +17,7 @@ export function isMacDesktopUpdate(snapshot: ToolboxSnapshot | null, tool: strin
 
 /** 首页卡片上「可更新到 v…」要更到的那一版：主进程说换得了、版本号也读得到才有。 */
 export function externalUpdateTarget(status: ExternalClientStatus): string | null {
-  return status.installed && status.updateAvailable === true && status.latestVersion ? status.latestVersion.replace(/^v/, '') : null
+  return status.installed && externalSetupAction(status, true) === 'install' && status.updateAvailable === true && status.latestVersion ? status.latestVersion.replace(/^v/, '') : null
 }
 
 export function desktopUpdateToolName(tool: DesktopUpdateTool): string {

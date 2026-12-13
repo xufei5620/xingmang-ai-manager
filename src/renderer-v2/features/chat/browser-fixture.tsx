@@ -97,6 +97,8 @@ const create: ChatPageCreate | undefined = videoFeature
 // like the files survive a restart, and has room for records far past the
 // localStorage quota this fixture used to depend on.
 let failHistoryWrites = false
+let videoWriteGate: Promise<void> | undefined
+let releaseVideoWrite: (() => void) | undefined
 // 主进程读记录失败（比如被别的程序占着）；之后能读了，「重新读取」才读得出来。
 let failHistoryReads = query.has('historyReadFail')
 // 导出这段对话存不进去时主进程交过来的原话（经 IPC 带着通道名，D16）：没权限、盘满了、别的。
@@ -138,12 +140,18 @@ async function putHistoryFiles(scope: string, history: FixtureHistory): Promise<
 }
 async function writeHistoryFiles(input: AiChatHistoryWrite): Promise<void> {
   if (failHistoryWrites) throw new Error('disk full')
+  const held = videoWriteGate && input.put.some(({ content }) => content.includes('"video":{"requestId"'))
+  if (held) {
+    record('holding-video')
+    await videoWriteGate
+  }
   const current = await historyFiles(input.scope)
   const files = new Map(current.conversations.map((file) => [file.key, file.content]))
   for (const file of input.put) files.set(file.key, file.content)
   const conversations = input.keys.map((key) => ({ key, content: files.get(key) ?? '' }))
   const aside = [...(current.aside ?? []), ...(input.setAside ?? []).flatMap((key) => files.has(key) ? [{ key, content: files.get(key)! }] : [])]
   await putHistoryFiles(input.scope, { index: input.index, conversations, ...(aside.length ? { aside } : {}) })
+  if (held) record('wrote-video')
 }
 // 弄坏第 position 段对话的文件：写成半截，或者整个删掉（杀毒软件隔离、客户自己清掉一部分）。
 async function breakConversation(position: number, how: 'truncate' | 'remove', scope = 'xm-account:7'): Promise<string> {
@@ -227,7 +235,7 @@ function askBeforeQuit(requestId: string): Promise<void> {
   })
 }
 declare global {
-  interface Window { chatHarness: { shareImageSettings: (settings: SharedImageSettings) => void; calls: typeof calls; askBeforeQuit: typeof askBeforeQuit; emit: (event: AiChatStreamEvent) => void; completeImage: (requestId: string) => void; failImage: (requestId: string) => void; failImageDownload: (requestId: string) => void; queueDownloadRetry: (...outcomes: string[]) => void; releaseDownloadRetry: () => void; finishPreparation: () => void; switchScope: (id: number) => void; resetGroupFailure: () => void; setActive: (active: boolean) => void; setGroups: (names: string[]) => void; failGroupList: () => void; failPreparation: (group: string | null) => void; deferGroupList: () => void; releaseGroupList: () => void; savedWorkspace: typeof savedWorkspace; breakConversation: typeof breakConversation; asideFiles: typeof asideFiles; failHistoryWrites: (fail: boolean) => void; failHistoryReads: (fail: boolean) => void; releaseHistoryReads: () => void; openParameters: () => void; queueTextFiles: (files: AiChatTextFile[] | string) => void; videoProgress: (event: AiVideoProgressEvent) => void; completeVideo: (requestId: string) => void; failVideo: (requestId: string, message: string) => void; holdVideoUnsent: (requestId: string) => void; finishVideoResume: (requestId: string, outcome: string) => void; waitingVideos: () => { jobs: string[]; resumes: string[] } } }
+  interface Window { chatHarness: { shareImageSettings: (settings: SharedImageSettings) => void; calls: typeof calls; askBeforeQuit: typeof askBeforeQuit; emit: (event: AiChatStreamEvent) => void; completeImage: (requestId: string) => void; failImage: (requestId: string) => void; failImageDownload: (requestId: string) => void; queueDownloadRetry: (...outcomes: string[]) => void; releaseDownloadRetry: () => void; finishPreparation: () => void; switchScope: (id: number) => void; resetGroupFailure: () => void; setActive: (active: boolean) => void; setGroups: (names: string[]) => void; failGroupList: () => void; failPreparation: (group: string | null) => void; deferGroupList: () => void; releaseGroupList: () => void; savedWorkspace: typeof savedWorkspace; breakConversation: typeof breakConversation; asideFiles: typeof asideFiles; holdVideoWrite: () => void; releaseVideoWrite: () => void; failHistoryWrites: (fail: boolean) => void; failHistoryReads: (fail: boolean) => void; releaseHistoryReads: () => void; openParameters: () => void; queueTextFiles: (files: AiChatTextFile[] | string) => void; videoProgress: (event: AiVideoProgressEvent) => void; completeVideo: (requestId: string) => void; failVideo: (requestId: string, message: string) => void; holdVideoUnsent: (requestId: string) => void; finishVideoResume: (requestId: string, outcome: string) => void; waitingVideos: () => { jobs: string[]; resumes: string[] } } }
 }
 function Fixture() {
   const [scope, setScope] = useState(query.has('sub2api') ? 'api-account:7' : 'xm-account:7')
@@ -249,6 +257,8 @@ function Fixture() {
     savedWorkspace,
     breakConversation,
     asideFiles,
+    holdVideoWrite: () => { videoWriteGate = new Promise((resolve) => { releaseVideoWrite = resolve }) },
+    releaseVideoWrite: () => { videoWriteGate = undefined; releaseVideoWrite?.() },
     failHistoryWrites: (fail) => { failHistoryWrites = fail },
     failHistoryReads: (fail) => { failHistoryReads = fail },
     releaseHistoryReads: () => openHistoryReads?.(),

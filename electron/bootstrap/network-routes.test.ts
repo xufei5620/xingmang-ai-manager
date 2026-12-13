@@ -71,6 +71,22 @@ function create(overrides: Partial<NetworkRoutesOptions> = {}, answer: typeof fe
 }
 
 describe('network routes', () => {
+  it('retries a stalled system proxy setup and does not dispatch the expired fetch', async () => {
+    vi.useFakeTimers()
+    const { routes, sessionFetch } = create()
+    const system = vi.mocked(session.fromPartition).mock.results[1].value
+    let release!: () => void
+    system.setProxy.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve }))
+    const expired = expect(routes.systemProxyFetch('https://fixture.invalid')).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.advanceTimersByTimeAsync(10001)
+    await expired
+    await expect(routes.resolveSystemProxy('https://fixture.invalid')).resolves.toBe('DIRECT')
+    release()
+    await Promise.resolve()
+    expect(system.setProxy).toHaveBeenCalledTimes(2)
+    expect(sessionFetch.mock.calls.some(([url]) => String(url).includes('fixture.invalid'))).toBe(false)
+  })
+
   it('builds its own sessions for the direct and system-proxy paths and fetches only through them', () => {
     const globalFetch = vi.spyOn(globalThis, 'fetch')
     const { chromiumSessionFetch } = create()
@@ -209,7 +225,7 @@ describe('tool route following', () => {
       [{ reason: 'route-changed', fault: false }],
     ])
     expect(routes.toolRouteStatusBoard.update).toHaveBeenCalledTimes(5)
-    expect(routes.notifyRelayRouteChanged).toHaveBeenCalledTimes(5)
+    expect(routes.notifyRelayRouteChanged.mock.calls).toEqual([['tool-status'], [], [], [], []])
   })
 
   it('leaves the renderer alone for a history account unless the line changed', () => {

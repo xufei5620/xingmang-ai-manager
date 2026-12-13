@@ -13,6 +13,7 @@ import {
 } from './bounded-operation-queue'
 import { AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE, AI_IMAGE_KEPT_UNSAVED_ERROR_CODE, describeAiAssetDownloadFailure, inspectAiImage, type AiAssetDownloadFailureDetail, type AiRemoteDownloadOptions } from './ai-asset-store'
 import { imageEditMaskUnsupportedMessage } from './ai-image-model-catalog'
+import { productReferenceNeedsOriginal } from './ai-chat-attachments'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { readBoundedResponseBytes } from './bounded-response'
 import type { ChatCredentialCoordinator } from './chat-credential-coordinator'
@@ -38,8 +39,8 @@ const HELD_DOWNLOAD_TTL_MS = 24 * 60 * 60 * 1000
 const MAXIMUM_HELD_DOWNLOADS = 32
 // 「重新下载」时对方回这两个，链接就是没了：出图那一刻已经隔着 2、5、10、20 秒等过一轮，不会再是「图还没放好」。
 const EXPIRED_DOWNLOAD_STATUSES = new Set([404, 410])
-/** 停止以后才收到的图，钱已经扣了，存好后在素材栏里带着这个标签（#1394 第 6 条）。素材标签最多 32 字。 */
-export const chargedAfterStopAssetTag = '已停止，但已扣费'
+/** 停止后收到的图，在素材栏标明收图时间关系，不推断扣费结果（#1394 第 6 条）。素材标签最多 32 字。 */
+export const receivedAfterStopAssetTag = '停止等待后收到'
 
 export interface GeneratedAiAsset {
   assetId: string
@@ -71,6 +72,8 @@ export interface AiImageGenerationInput {
   quality?: ImageQuality
   imageResolution?: ImageResolution
   expectedUserId?: number
+  /** 仅主进程设置，在凭据、参考图和写入预检完成后，发请求前再次核对会话。 */
+  assertCurrent?: () => void
   projectId?: string
 }
 
@@ -89,6 +92,8 @@ export interface AiImageEditMask {
 
 export interface AiImageEditInput extends AiImageGenerationInput {
   sourceAssetIds: string[]
+  /** 只由核验过商品会话的主进程设置。作品库原图同样先核像素，再按原字节提交。 */
+  productReference?: boolean
   expectedUserId?: number
   mask?: AiImageEditMask
 }
@@ -250,13 +255,13 @@ function imageRequestFailure(status: number, detail: string, evidence = detail):
  * 软件开着时隔一阵会自动补存进作品库（ai-unsaved-image-stash.ts），所以要说清别重新生成：再点一次就是再扣一次钱。
  * 对话页认「请勿重新生成」原样上屏（renderer-v2 的 chatErrorMessage）。
  */
-export const aiImageKeptUnsavedMessage = '图片已生成并已扣费，但未能存入作品库，已为您临时保存。请勿重新生成，释放部分空间后将自动存入作品库。'
+export const aiImageKeptUnsavedMessage = '图片已生成，费用以用量账单为准。未能存入作品库，已为您临时保存。请勿重新生成，释放部分空间后将自动存入作品库。'
 
 /**
  * 同一种情形，但暂存文件夹也写不进、只留在内存里（11-18 复核 A02，总单 #61）：一退出就没了，上面那句没提这个，
  * 客户以为收好了就退出。补存照旧会自己再试，所以仍说「将自动存入作品库」。对话页认的「请勿重新生成」要留着。
  */
-export const aiImageKeptInMemoryMessage = '图片已生成并已扣费，但本机暂时无法保存，已临时保存在星芒中，退出后将丢失。请勿重新生成，也请暂勿退出星芒，释放部分空间后将自动存入作品库。'
+export const aiImageKeptInMemoryMessage = '图片已生成，费用以用量账单为准。本机暂时无法保存，已临时保存在星芒中，退出后将丢失。请勿重新生成，也请暂勿退出星芒，释放部分空间后将自动存入作品库。'
 
 /**
  * 图已经下下来（或本来就在回包里）、往作品库写那一步没成时给客户的那句话。
@@ -434,6 +439,7 @@ export function createAiImageService(options: {
         let response: Response
         try {
           response = await request(credential, signal, () => {
+            input.assertCurrent?.()
             operation.dispatched = true
             reportRelayDispatch(progress, true)
           })
@@ -629,6 +635,7 @@ export function createAiImageService(options: {
         sourceBytes += source.bytes.byteLength
         if (sourceBytes > MAXIMUM_EDIT_SOURCE_BYTES) throw new Error('图片编辑参考图总大小超过 64 MB 安全上限')
         if (signal.aborted) throw signal.reason
+        if (input.productReference) productReferenceNeedsOriginal(source.bytes)
         if (mask) {
           // The size of the bytes going out, not the one recorded when the
           // asset was stored: the relay compares the mask with these.
@@ -690,7 +697,10 @@ export function createAiImageService(options: {
         sourceBytes += source.bytes.byteLength
         if (sourceBytes > MAXIMUM_EDIT_SOURCE_BYTES) throw new Error('图片编辑参考图总大小超过 64 MB 安全上限')
         if (signal.aborted) throw signal.reason
-        const bytes = options.prepareReference ? options.prepareReference(source.bytes) : source.bytes
+        if (input.productReference && productReferenceNeedsOriginal(source.bytes)) {
+          throw new Error('这个模型只接收 2 MB 以内、长边不超过 2048 像素的商品原图，请换图或换模型')
+        }
+        const bytes = !input.productReference && options.prepareReference ? options.prepareReference(source.bytes) : source.bytes
         // The type the bytes actually are, not the one on record: shrinking
         // may have turned a PNG into a JPEG.
         references.push(`data:${inspectAiImage(bytes).mimeType};base64,${bytes.toString('base64')}`)
@@ -812,7 +822,7 @@ export function createAiImageService(options: {
       const assets = await operation.handle.promise
       if (operation.userId !== undefined && assets.length > 0 && options.assets.addTag) {
         try {
-          await options.assets.addTag(operation.userId, assets.map((asset) => asset.assetId), chargedAfterStopAssetTag, operation.projectId)
+          await options.assets.addTag(operation.userId, assets.map((asset) => asset.assetId), receivedAfterStopAssetTag, operation.projectId)
         } catch {
           // The picture is stored either way; only the label is missing.
         }

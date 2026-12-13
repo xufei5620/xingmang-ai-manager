@@ -1,18 +1,31 @@
+import { lazyPanel } from './features/app/lazy-panel'
+import { sessionScope } from './account-context'
 import { AccountPage } from './pages-account'
 import { CodexRemotePage } from './features/settings/codex-remote/CodexRemotePage'
 import { SessionsPage } from './pages-management'
-// pages-maintenance 要排在 PluginsHub 前面：业务页那份样式表里教程页那几份样式排在 extensions.css 前面，先后由 import
-// 的先后定（#1335 第 6 条）。原来是旧外接工具页先 import pages-maintenance 再带进 extensions.css，旧页删了以后由这里接着保住。
-import {
-  FeedbackPage,
-  HealthPage,
-  SettingsPage,
-  TutorialPage,
-  type BusinessActions,
-} from './pages-maintenance'
-import { PluginsHub } from './features/extensions/PluginsHub'
+import { HealthPage } from './features/health/HealthPage'
+import { FeedbackPage } from './features/feedback/FeedbackPage'
+import { SettingsPage } from './features/settings/SettingsPage'
+import type { BusinessActions } from './business-actions'
 import type { V2Bridge, V2Page, V2SystemState } from './types'
+// 教程样式仍排在插件、business.css 前面（#1335 第 6 条），不让打开页面的先后改变层叠顺序。
+import './features/tutorial/tutorial-illustration.css'
+import './features/tutorial/tutorial.css'
+import './extensions.css'
+import './features/extensions/extensions-polish.css'
 import './business.css'
+
+// 只有这两页需要整套插件图标或教程正文。沿用 App 的 Suspense，设置和个人中心不用先读两份目录。
+const PluginsHub = lazyPanel(
+  () => import('./features/extensions/PluginsHub'),
+  import.meta.glob<typeof import('./features/extensions/PluginsHub')>('./features/extensions/PluginsHub.tsx', { query: '?panel-retry' }),
+  module => module.PluginsHub,
+)
+const TutorialPage = lazyPanel(
+  () => import('./features/tutorial/TutorialPage'),
+  import.meta.glob<typeof import('./features/tutorial/TutorialPage')>('./features/tutorial/TutorialPage.tsx', { query: '?panel-retry' }),
+  module => module.TutorialPage,
+)
 
 export type BusinessPageProps = Omit<BusinessActions, 'navigate'> & {
   /** 第二个参数是要落的分页（个人中心、设置），只有教程页会传；其他页照旧只传页面。 */
@@ -54,6 +67,7 @@ export type BusinessPageProps = Omit<BusinessActions, 'navigate'> & {
   /** 装没装 Codex 桌面端：只装了它时，扩展几页和精选照样替 Codex 加外接工具和技能；缺省 = 当没装（旧行为）。 */
   codexDesktopInstalled?: boolean
   /** 订阅开通后把用得上它的工具换过去；缺省 = 不换（旧行为）。 */
+  subscriptionApplication?: Parameters<typeof AccountPage>[0]['subscriptionApplication']
   onSubscriptionActivated?: Parameters<typeof AccountPage>[0]['onSubscriptionActivated']
   onSubscriptionPurchased?: () => void
   /** 个人中心「退出登录」走外壳那一条，外壳才认得出是自己退的（#1098）；缺省 = 页面直接让主进程退出。 */
@@ -84,6 +98,7 @@ export function BusinessPage({
   toolConfigConfirmed,
   installedProviders,
   codexDesktopInstalled,
+  subscriptionApplication,
   onSubscriptionActivated,
   onSubscriptionPurchased,
   onAccountTabChange,
@@ -114,6 +129,7 @@ export function BusinessPage({
         onConfigureTool={actions.openConfig}
         onToolConfigSaved={onToolConfigSaved}
         toolConfigConfirmed={toolConfigConfirmed}
+        subscriptionApplication={subscriptionApplication}
         onSubscriptionActivated={onSubscriptionActivated}
         onSubscriptionPurchased={onSubscriptionPurchased}
         onOpenHelp={actions.openHelp}
@@ -126,11 +142,15 @@ export function BusinessPage({
   if (page === 'sessions')
     return <SessionsPage api={api} onSessionsChanged={onSessionsChanged} beforeResume={beforeResume} installedProviders={installedProviders} onOpenTools={actions.navigate ? () => actions.navigate?.('home') : undefined} active={actions.active} />
   if (page === 'extensions')
-    return <PluginsHub api={api} installedProviders={installedProviders} codexDesktopInstalled={codexDesktopInstalled} onRecommend={actions.navigate ? () => actions.navigate?.('feedback', 'form') : undefined} onOpenHelp={actions.openHelp} onSystemChanged={actions.onSystemChanged} onOpenHome={actions.navigate ? () => actions.navigate?.('home') : undefined} active={actions.active} />
+    return <PluginsHub key={accountSession && sessionScope(accountSession)} api={api} installedProviders={installedProviders} codexDesktopInstalled={codexDesktopInstalled} onRecommend={actions.navigate ? () => actions.navigate?.('feedback', 'form') : undefined} onOpenHelp={actions.openHelp} onSystemChanged={actions.onSystemChanged} onOpenHome={actions.navigate ? () => actions.navigate?.('home') : undefined} active={actions.active} />
   if (page === 'health') return <HealthPage api={api} accountSession={accountSession} {...actions} />
   if (page === 'feedback') return <FeedbackPage api={api} {...actions} />
-  if (page === 'remote') return <CodexRemotePage api={api} navigate={actions.navigate} onOpenHelp={actions.openHelp} />
-  if (page === 'settings') return <SettingsPage api={api} {...actions} onBackupRestored={onBackupRestored} installedProviders={installedProviders} />
+  if (page === 'remote') return <CodexRemotePage api={api} active={actions.active} navigate={actions.navigate} onOpenHelp={actions.openHelp} />
+  if (page === 'settings') {
+    // Codex 桌面端和命令行共用一份备份，不能因此把命令行也算作已安装。
+    const backups = codexDesktopInstalled && installedProviders && !installedProviders.includes('codex') ? [...installedProviders, 'codex'] : installedProviders
+    return <SettingsPage api={api} {...actions} onBackupRestored={onBackupRestored} installedProviders={backups} />
+  }
   if (page === 'tutorial') return <TutorialPage {...actions} topic={tutorialTopic} packageSite={packageSite} />
   // 聊天、画布、视频剪辑合成了「创作」（融合第 1 步）：视频工作台在 features/create 里，跟对话同一页，不在这里画。
   return null

@@ -131,7 +131,8 @@
 .v2-sessions-table th:nth-child(2) { width: 138px; }
 .v2-sessions-table th:nth-child(3) { width: 23%; }
 .v2-sessions-table th:nth-child(4) { width: 104px; }
-.v2-sessions-table th:nth-child(5) { width: 126px; }
+/* 「继续对话」、更多菜单及焦点环都要留在表格内，随字号增加文字占宽。 */
+.v2-sessions-table th:nth-child(5) { width: calc(96px + 4 * var(--font-small)); }
 .v2-sessions-table td { height: 58px; padding: 0 12px; box-shadow: inset 0 -1px 0 var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .v2-sessions-table tbody tr:last-child td { box-shadow: none; }
 .v2-sessions-table tbody tr:hover { background: var(--panel-hover); }
@@ -494,12 +495,14 @@
 .v2-version-card-foot > span { color: var(--text-3); font-size: var(--font-small); }
 /* 快捷键弹窗右边那一格按键。 */
 .v2-shortcut-keys { padding: 2px 8px; border: 1px solid var(--line-2); border-radius: var(--radius-input); background: var(--panel-2); color: var(--text); font-family: inherit; font-size: var(--font-small-compact); white-space: nowrap; }
-/* 外观显示的主题卡：三张并排，最宽 600。 */
+/* 外观显示的主题卡：按可用选项均分。 */
 .v2-theme-cards {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-  max-width: 600px;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 12px;
+  width: 100%;
+  max-width: 680px;
 }
 .v2-theme-card {
   display: flex;
@@ -523,18 +526,63 @@
 .v2-theme-card-preview {
   position: relative;
   display: block;
-  height: 68px;
-  border-radius: 8px;
+  height: 76px;
+  border-radius: var(--radius-input);
   overflow: hidden;
-  box-shadow: inset 0 0 0 1px rgba(127, 127, 127, .25);
 }
-/* 两套配色的底色写死：「浅色」那张在深色下也要是浅的。 */
-.v2-theme-card-preview.is-dark { background: #101116; }
-.v2-theme-card-preview.is-light { background: #FBFAF6; }
-.v2-theme-card-preview.is-system { background: linear-gradient(90deg, #FBFAF6 50%, #101116 50%); }
-.v2-theme-card-preview i { position: absolute; left: 0; top: 0; bottom: 0; width: 26%; background: rgba(127, 127, 127, .18); }
-.v2-theme-card-preview b { position: absolute; left: 34%; right: 12%; top: 16px; height: 8px; border-radius: 4px; background: rgba(214, 170, 98, .85); }
-.v2-theme-card-preview b + b { top: 32px; right: 34%; background: rgba(127, 127, 127, .4); }
+.v2-theme-sample {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: 19% repeat(3, minmax(0, 1fr));
+  grid-template-rows: 1.2fr 1fr;
+  gap: 5px;
+  padding: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line-2);
+  border-radius: inherit;
+}
+.is-system > .v2-theme-sample:last-child { clip-path: inset(0 0 0 50%); }
+.v2-theme-sample > i {
+  grid-row: span 2;
+  margin: -7px 2px -7px -7px;
+  background: var(--rail);
+  border-right: 1px solid var(--line);
+}
+.v2-theme-sample > i::before {
+  content: '';
+  display: block;
+  margin: 10px 18%;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--gold);
+  box-shadow: 0 10px var(--line-3), 0 20px var(--line-3), 0 30px var(--line-3);
+}
+.v2-theme-sample > b, .v2-theme-sample > span {
+  border-radius: 4px;
+  background: var(--panel-solid);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+.v2-theme-sample > b { grid-column: span 3; }
+.v2-theme-sample > b::before, .v2-theme-sample > b::after {
+  content: '';
+  display: block;
+  margin: 6px 7%;
+  height: 4px;
+  width: 52%;
+  border-radius: 2px;
+  background: var(--text-2);
+}
+.v2-theme-sample > b::after { width: 30%; height: 7px; background: var(--pri); }
+.v2-theme-sample > span::before {
+  content: '';
+  display: block;
+  margin: 6px;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--line-3);
+}
 .v2-theme-card-label {
   display: flex;
   align-items: center;
@@ -1049,8 +1097,8 @@ dl.v2-health-more dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap
 .v2-acct-tabs button { flex: none; }
 .v2-acct-overview { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .v2-acct-card, .v2-acct-well { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 20px; border-radius: var(--radius-card); corner-shape: squircle; }
-.v2-acct-card { border: 1px solid var(--line); background: var(--panel-solid); box-shadow: var(--sh-1); }
-.v2-acct-card.is-focus { border-color: transparent; background: radial-gradient(460px 170px at 0% 0%, var(--glow), transparent 70%) padding-box, linear-gradient(var(--panel-solid), var(--panel-solid)) padding-box, var(--edge) border-box; box-shadow: var(--sh-2); }
+.v2-acct-card { border: 1px solid var(--surface-hairline); background: var(--panel-solid); }
+.v2-acct-card.is-focus { border-color: var(--soft-line); }
 .v2-acct-well { gap: 8px; border: 1px solid var(--line); background: var(--panel); }
 .v2-acct-card h2, .v2-acct-well h2, .v2-acct-section-head h2 { margin: 0; color: var(--text); font-size: 14px; font-weight: 600; }
 .v2-acct-card-head, .v2-acct-well-head, .v2-acct-section-head { display: flex; align-items: center; gap: 10px; }
@@ -1066,7 +1114,7 @@ dl.v2-health-more dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap
 .v2-acct-kv .is-muted, .v2-acct-muted { color: var(--text-3); font-size: var(--font-small); }
 .v2-acct-number { color: var(--num); }
 .v2-acct-balance-top { display: flex; align-items: center; gap: 6px; }
-.v2-acct-amount { margin-right: auto; color: var(--num); font: 600 30px var(--mono); line-height: 1.2; }
+.v2-acct-amount { margin-right: auto; color: var(--num); font: 600 30px/1.2 var(--font); font-variant-numeric: tabular-nums; }
 .v2-acct-amount.is-low { color: var(--warn-tx); }
 .v2-acct-note, .v2-acct-days { margin: 0; color: var(--text-2); font-size: var(--font-small); line-height: 1.6; }
 .v2-acct-days.is-low { color: var(--warn-tx); }
@@ -1077,17 +1125,17 @@ dl.v2-health-more dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap
 .v2-acct-bar.is-thin { max-width: 260px; height: 4px; margin-top: 6px; }
 .v2-acct-week { margin-top: auto; padding-top: 6px; }
 .v2-acct-week-head { display: flex; align-items: baseline; gap: 8px; color: var(--text-3); font-size: var(--font-small); }
-.v2-acct-week-head > b { margin-left: auto; color: var(--text-2); font: 500 var(--font-small) var(--mono); }
+.v2-acct-week-head > b { margin-left: auto; color: var(--text); font: 600 var(--font-body) var(--font); font-variant-numeric: tabular-nums; }
 .v2-acct-week-bars { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; height: 74px; margin-top: 8px; }
 .v2-acct-week-col { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; }
 /* 同首页：柱子那一格顶上留出今天金额那一行。 */
 .v2-acct-week-track { display: flex; flex: 1; align-items: flex-end; width: 100%; padding-top: 15px; }
 .v2-acct-week-track > i { position: relative; display: block; width: 100%; min-height: 0; border-radius: 3px 3px 1px 1px; background: var(--track); }
 .v2-acct-week-col.is-today .v2-acct-week-track > i { background: var(--fill); }
-.v2-acct-week-track > i > em { position: absolute; bottom: calc(100% + 4px); left: 50%; transform: translateX(-50%); color: var(--num); font: 500 11px/1 var(--mono); font-style: normal; white-space: nowrap; }
+.v2-acct-week-track > i > em { position: absolute; bottom: calc(100% + 4px); left: 50%; transform: translateX(-50%); color: var(--num); font: 600 var(--font-small-compact)/1 var(--font); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .v2-acct-week-col > span { color: var(--text-3); font-size: 11px; }
 .v2-acct-week-col.is-today > span { color: var(--text); font-weight: 500; }
-.v2-acct-session { flex-direction: row; align-items: center; gap: 14px; margin-top: 14px; padding: 14px 16px; }
+.v2-acct-session { flex-direction: row; align-items: center; gap: 14px; margin-top: 4px; padding: 14px 0; border: 0; background: transparent; }
 .v2-acct-session > div { flex: 1; min-width: 0; }
 .v2-acct-session strong { font-size: 14px; }
 .v2-acct-session p { margin: 2px 0 0; color: var(--text-3); font-size: var(--font-small); }

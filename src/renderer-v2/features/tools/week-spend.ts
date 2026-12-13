@@ -1,7 +1,10 @@
-import type { XingmangApi } from '../../../../electron/ipc-contract'
-import { accountScope } from '../../account-context'
-import { dollars } from '../../business-common'
-import { createTtlCache } from './ttl-cache'
+import { useSyncExternalStore } from 'react'
+import type { AccountDashboardData, XingmangApi } from '../../../../electron/ipc-contract'
+import { accountScope, accountSupports } from '../../account-context'
+import { createLatestRequest } from '../../latest-request'
+import { usageCost } from '../account/usage'
+import { localSpendDays, spendSegmentQuery } from '../account/account-center'
+import { usageRangeStart, usageSegments, type UsageRange } from '../account/usage'
 
 /**
  * 首页余额卡「近 7 天花费」的七根小柱子（v4 批 04）。一根是本机时区的一个自然日，最后一根是今天到现在。
@@ -18,14 +21,8 @@ export interface WeekSpendDay {
 }
 
 export function weekSpendDays(now: Date): WeekSpendDay[] {
-  const days: WeekSpendDay[] = []
-  for (let offset = 6; offset >= 0; offset--) {
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset).getTime()
-    const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset + 1).getTime()
-    // 看板接口两头都算在内：过完的天截到下一天 0 点的前一秒，那一整点的数才不会两天都算一遍。
-    days.push({ start, end: offset === 0 ? now.getTime() : next - 1000 })
-  }
-  return days
+  const days = localSpendDays(now)
+  return days.map(({ start, end }, index) => ({ start, end: index === days.length - 1 ? end : end - 1000 }))
 }
 
 const weekdayNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
@@ -38,12 +35,13 @@ export function weekSpendLabel(start: number, today: boolean): string {
 /** 指到柱子上的那句：「10月8日 周四：$1.20」。 */
 export function weekSpendHint(start: number, usd: number): string {
   const date = new Date(start)
-  return `${date.getMonth() + 1}月${date.getDate()}日 ${weekdayNames[date.getDay()]}：${dollars(usd)}`
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${weekdayNames[date.getDay()]}：${usageCost(usd)}`
 }
 
 export interface WeekSpend {
   /** 哪个账号查的：换账号那一帧不能把上一个账号的柱子摆出来。 */
   scope: string
+  calendar?: string
   days: Array<WeekSpendDay & { quota: number }>
 }
 
@@ -53,7 +51,7 @@ export interface WeekSpend {
  */
 export function sameWeekSpend(a: WeekSpend | null, b: WeekSpend | null): boolean {
   if (a === b) return true
-  if (!a || !b || a.scope !== b.scope || a.days.length !== b.days.length) return false
+  if (!a || !b || a.scope !== b.scope || a.calendar !== b.calendar || a.days.length !== b.days.length) return false
   return a.days.every((day, index) => day.start === b.days[index].start && day.quota === b.days[index].quota)
 }
 
@@ -71,11 +69,8 @@ export interface WeekSpendStorage { getItem: (key: string) => string | null; set
 
 export function weekSpendKey(scope: string): string { return `xingmang-ui-v2:week-spend:${encodeURIComponent(scope)}` }
 
-/**
- * 记录格式的版本。2 起每次查看板都带着账号、主进程核对过（D11）；1 是那以前记的，可能混着换号那一下
- * 另一个账号的数，读到就当没记过：每个账号升级后头一回多问六天，换来不再画着别人的柱子过一周。
- */
-const weekSpendStorageVersion = 2
+/** 旧数据没记线路和时区，不能证明是同一段本地自然日。升级后重新核对一次。 */
+const weekSpendStorageVersion = 3
 
 export function getWeekSpendStorage(): WeekSpendStorage | null {
   try { return typeof window === 'undefined' ? null : window.localStorage } catch { return null }
@@ -86,7 +81,7 @@ export function getWeekSpendStorage(): WeekSpendStorage | null {
  * 读回来的一律当坏数据校验一遍：用户或别的程序改过 localStorage，最多是多问几次后台，
  * 不能让首页画出离谱的柱子。
  */
-export function readSettledWeekSpend(storage: WeekSpendStorage | null, scope: string): Map<number, number> {
+export function readSettledWeekSpend(storage: WeekSpendStorage | null, scope: string, line = ''): Map<number, number> {
   const settled = new Map<number, number>()
   if (!storage) return settled
   try {
@@ -95,7 +90,7 @@ export function readSettledWeekSpend(storage: WeekSpendStorage | null, scope: st
     const value = JSON.parse(raw) as unknown
     if (!value || typeof value !== 'object') return settled
     const entry = value as Record<string, unknown>
-    if (entry.version !== weekSpendStorageVersion || entry.owner !== scope || !Array.isArray(entry.days)) return settled
+    if (entry.version !== weekSpendStorageVersion || entry.owner !== scope || entry.line !== line || entry.zone !== zoneName() || !Array.isArray(entry.days)) return settled
     for (const day of entry.days.slice(0, 7)) {
       if (!Array.isArray(day) || day.length !== 2) continue
       const [start, quota] = day as unknown[]
@@ -107,73 +102,239 @@ export function readSettledWeekSpend(storage: WeekSpendStorage | null, scope: st
   return settled
 }
 
-export function writeSettledWeekSpend(storage: WeekSpendStorage | null, scope: string, settled: ReadonlyMap<number, number>): void {
+export function writeSettledWeekSpend(storage: WeekSpendStorage | null, scope: string, settled: ReadonlyMap<number, number>, line = ''): void {
   if (!storage) return
   const days = [...settled].sort((left, right) => left[0] - right[0])
-  try { storage.setItem(weekSpendKey(scope), JSON.stringify({ version: weekSpendStorageVersion, owner: scope, days })) } catch { /* 存不进去下次开机就多问几天，不值得打断用户。 */ }
+  try { storage.setItem(weekSpendKey(scope), JSON.stringify({ version: weekSpendStorageVersion, owner: scope, line, zone: zoneName(), days })) } catch { /* 存不进去下次开机就多问几天，不值得打断用户。 */ }
+}
+
+type DashboardBridge = Pick<XingmangApi, 'getAccountSession' | 'getAccountDashboard'>
+type Interval = { startTimestamp: number; endTimestamp: number }
+type Period = UsageRange | 'summary'
+
+/** 每个窗口只有一条队列。换账号、点刷新也不能让还没回来的旧读和新读加起来超过两条。 */
+function dashboardQueue() {
+  const waiting: Array<() => void> = []
+  let running = 0
+  return async (run: () => Promise<AccountDashboardData>) => {
+    if (running < 2) running++
+    else await new Promise<void>(resolve => waiting.push(resolve))
+    try { return await run() }
+    finally {
+      const next = waiting.shift()
+      if (next) next()
+      else running--
+    }
+  }
+}
+
+function zoneName(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone
+}
+
+function calendar(now: Date): string {
+  return [zoneName(), now.getTimezoneOffset(), new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()].join('/')
 }
 
 export function createWeekSpendLoader(
-  bridge: Pick<XingmangApi, 'getAccountSession' | 'getAccountDashboard'>,
+  bridge: DashboardBridge,
   now: () => Date = () => new Date(),
   storage: WeekSpendStorage | null = getWeekSpendStorage(),
 ) {
-  // 过完的那几天，按账号分开：那天 0 点 → 当天花了多少（额度单位）。头一次用到某个账号时从本机读回来。
-  const settledByScope = new Map<string, Map<number, number>>()
-  function settledFor(scope: string): Map<number, number> {
-    let settled = settledByScope.get(scope)
-    if (!settled) {
-      settled = readSettledWeekSpend(storage, scope)
-      settledByScope.set(scope, settled)
-    }
-    return settled
+  const schedule = dashboardQueue()
+  const generation = createLatestRequest()
+  const listeners = new Set<() => void>()
+  let revision = 0
+  let owner: string | null | undefined
+  let line = ''
+  let priority: { wait: Promise<void>; chart: boolean } | null = null
+  let ready = () => {}
+  let settled: { key: string; values: Map<number, number> } | null = null
+  const pending = new Map<string, Promise<AccountDashboardData>>()
+  let week: { key: string; at: Date; reads: typeof pending; value?: WeekSpend } | null = null
+
+  function invalidate() {
+    generation.invalidate()
+    pending.clear()
+    week = null
   }
-  async function load(): Promise<WeekSpend> {
-    const session = await bridge.getAccountSession()
-    const scope = accountScope(session)
-    const askedAt = now()
-    const days = weekSpendDays(askedAt)
-    const settled = settledFor(scope)
-    // 只留还在这七天里的：过了一周的那天也画不上了，不用再记。
-    let pruned = false
-    for (const start of settled.keys()) {
-      if (start < days[0].start) { settled.delete(start); pruned = true }
+
+  // 先让余额、订阅和同步密钥发出。配置开始、同步报错或等足 1.2 秒就放行，扫盘再慢也不挡住图表。
+  function setSession(scope: string | null, route: string, defer = false) {
+    ready()
+    invalidate()
+    owner = scope
+    line = route
+    if (scope && defer) {
+      const wait = new Promise<void>(resolve => {
+        const timer = setTimeout(release, 1200)
+        function release() {
+          clearTimeout(timer)
+          priority = null
+          ready = () => {}
+          resolve()
+        }
+        ready = release
+      })
+      priority = { wait, chart: false }
     }
-    if (pruned) writeSettledWeekSpend(storage, scope, settled)
+    revision++
+    listeners.forEach(listener => listener())
+  }
+
+  async function afterLogin(kind: 'chart' | 'totals' = 'chart') {
+    const current = generation.capture()
+    const gate = priority
+    if (gate) {
+      if (kind === 'chart') gate.chart = true
+      await gate.wait
+      // 两份合计只在冷启动和图表一起排队时让出一个任务。让两路逐日查询先发，
+      // 不等图表的网络结果，不延后余额、订阅或配置。让出后重新核对账号和线路。
+      // 一次性消息不受窗口计时器节流影响，暂停计时也能读到合计。
+      if (kind === 'totals' && gate.chart && current()) {
+        await new Promise<void>(resolve => {
+          const { port1, port2 } = new MessageChannel()
+          port1.onmessage = () => {
+            port1.close()
+            port2.close()
+            resolve()
+          }
+          port2.postMessage(null)
+        })
+      }
+    }
+    function check(scope?: string) {
+      if (!current() || owner === null || (scope && owner !== undefined && owner !== scope)) throw new Error('账号刚刚切换，请重试')
+    }
+    check()
+    return check
+  }
+
+  // 七天内的三个入口取同一份一分钟快照。别的统计只合并完全相同的在途请求。
+  async function open(expected: string | undefined, period: Period) {
+    const check = await afterLogin()
+    const session = await bridge.getAccountSession()
+    check()
+    const scope = accountScope(session)
+    if (!session.authenticated || !session.account || (expected !== undefined && expected !== scope)
+      || (owner !== undefined && scope !== owner)) throw new Error('账号刚刚切换，请重试')
+    const trends = accountSupports(session, 'supportsDashboardTrends')
+    if (!accountSupports(session, 'supportsDashboard') || (period === 'summary' ? trends : !trends)) throw new Error('该账号无法获取每日花费')
+
+    const asked = now()
+    const date = calendar(asked)
+    const key = [scope, line, date].join('|')
+    if (period === '7' && (!week || week.key !== key || asked < week.at || asked.getTime() - week.at.getTime() >= weekSpendTtlMs)) {
+      week = { key, at: asked, reads: new Map() }
+    }
+    const snapshot = period === '7' ? week : null
+    const at = snapshot?.at ?? asked
+    const reads = snapshot?.reads ?? pending
+    function ensure() {
+      check()
+      if ((snapshot && snapshot !== week) || date !== calendar(now())) throw new Error('统计时间已变化，请刷新')
+    }
+    function query(interval: Interval) {
+      const id = [key, period, interval.startTimestamp, interval.endTimestamp].join('|')
+      const existing = reads.get(id)
+      if (existing) return existing
+      const result = schedule(async () => {
+        ensure()
+        // 主进程在真正发请求前再核对一次站点和用户，并拒绝换号期间回来的结果（D11）。
+        const data = await bridge.getAccountDashboard(interval, scope)
+        ensure()
+        if (!Number.isFinite(data.quota) || data.quota < 0) throw new Error('该时段的花费暂时无法获取')
+        return data
+      })
+      reads.set(id, result)
+      function forget() { if (reads.get(id) === result) reads.delete(id) }
+      void result.then(data => { if (!snapshot || data.coverage === 'all-time-summary') forget() }, forget)
+      return result
+    }
+    return { scope, at, ensure, query, snapshot }
+  }
+
+  async function loadWeek(expected: string | undefined, full: boolean) {
+    const { scope, at, ensure, query, snapshot } = await open(expected, '7')
+    ensure()
+    const days = weekSpendDays(at)
+    if (!full && snapshot?.value) return { now: at, parts: [], value: snapshot.value }
+    const key = [scope, line, zoneName()].join('|')
+    if (settled?.key !== key) settled = { key, values: readSettledWeekSpend(storage, scope, line) }
+    const known = settled.values
+    for (const start of known.keys()) {
+      if (start < days[0].start || start >= days[days.length - 1].start) known.delete(start)
+    }
+    // 本机只记过了结算期的额度。用量账单还要次数、Token 和各模型合计，缺哪几天就只补那几天。
+    const parts: AccountDashboardData[] = []
     const quotas = await Promise.all(days.map(async (day, index) => {
       const today = index === days.length - 1
-      const known = settled.get(day.start)
-      if (!today && known !== undefined) return known
-      // 带上这一趟是替谁查的：读会话和查看板是两次调用，中间换了账号，主进程就拒掉，
-      // 不会把新账号的数交回来、再记到上一个账号名下（D11）。
-      const data = await bridge.getAccountDashboard({ startTimestamp: Math.floor(day.start / 1000), endTimestamp: Math.floor(day.end / 1000) }, scope)
-      // 只给全部累计、不分时段的后台画不出每天一根柱子。
-      if (data.coverage === 'all-time-summary') throw new Error('该账号无法获取每日花费')
-      // 查到一天就存一天：同一趟里别的天没查成，查成的这几天下次也不用再问。
-      if (!today && askedAt.getTime() - (day.end + 1000) >= weekSpendSettleMs) {
-        settled.set(day.start, data.quota)
-        writeSettledWeekSpend(storage, scope, settled)
+      const past = !today && at.getTime() >= day.end + 1000 + weekSpendSettleMs
+      const quota = known.get(day.start)
+      if (!full && past && quota !== undefined) return quota
+      const data = await query({ startTimestamp: Math.floor(day.start / 1000), endTimestamp: Math.floor(day.end / 1000) })
+      ensure()
+      if (past && data.coverage !== 'all-time-summary' && data.quota !== known.get(day.start)) {
+        known.set(day.start, data.quota)
+        writeSettledWeekSpend(storage, scope, known, line)
       }
+      parts[index] = data
       return data.quota
     }))
-    return { scope, days: days.map((day, index) => ({ ...day, quota: quotas[index] })) }
+    ensure()
+    if (parts.some(part => part.coverage === 'all-time-summary')) {
+      return { now: at, parts, value: null }
+    }
+    const value = { scope, calendar: calendar(at), days: days.map((day, index) => ({ ...day, quota: quotas[index] })) }
+    if (snapshot) snapshot.value = value
+    return { now: at, parts, value }
   }
-  const cache = createTtlCache({ ttlMs: weekSpendTtlMs, load })
+
+  async function readDashboard(scope: string, period: Period) {
+    if (period === '7') return loadWeek(scope, true)
+    const { at, ensure, query } = await open(scope, period)
+    const endTimestamp = Math.floor(at.getTime() / 1000)
+    const intervals = period === '30'
+      ? usageSegments(period, at).map((part, index, all) => spendSegmentQuery(part, index === all.length - 1))
+      : [{ startTimestamp: period === '1' ? usageRangeStart(period, at) : endTimestamp - 7 * 86_400, endTimestamp }]
+    const parts = await Promise.all(intervals.map(query))
+    ensure()
+    return { now: at, parts }
+  }
+
   return {
-    /** scope 传了而缓存不是这个账号查的（换账号那一瞬间），作废后重查。 */
+    setSession, afterLogin, invalidate, readDashboard,
+    release: () => ready(),
+    sameCalendar: (value: WeekSpend) => value.calendar === calendar(now()),
+    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener) } },
+    revision: () => revision,
     async read(scope?: string): Promise<WeekSpend> {
-      const owned = await cache.read()
-      if (scope === undefined || owned.scope === scope) return owned
-      cache.invalidate()
-      return cache.read()
+      const { value } = await loadWeek(scope, false)
+      if (!value) throw new Error('该账号无法获取每日花费')
+      return value
     },
     peek(scope: string): WeekSpend | null {
-      const owned = cache.peek()
-      return owned && owned.scope === scope ? owned : null
-    },
-    /** 换账号时调。过完的那几天按账号记着、不会再变，留着；今天那根下次照旧重查。 */
-    invalidate(): void {
-      cache.invalidate()
+      return week?.key === [scope, line, calendar(now())].join('|') ? week.value ?? null : null
     },
   }
+}
+
+const windows = new WeakMap<DashboardBridge, ReturnType<typeof createWeekSpendLoader>>()
+
+/** 整个渲染窗口共用同一份，独立页面夹具和别的窗口互不影响。 */
+export function weekSpendFor(bridge: DashboardBridge) {
+  let reader = windows.get(bridge)
+  if (!reader) {
+    reader = createWeekSpendLoader(bridge)
+    windows.set(bridge, reader)
+  }
+  return reader
+}
+
+const noDashboard = { subscribe: () => () => {}, revision: () => 0 }
+
+/** 账号、线路、离线状态变化时重读。静态渲染只提供快照，不必创建宿主订阅。 */
+export function useWeekSpendRevision(reader?: ReturnType<typeof createWeekSpendLoader>) {
+  const { subscribe, revision } = reader ?? noDashboard
+  return useSyncExternalStore(subscribe, revision, revision)
 }

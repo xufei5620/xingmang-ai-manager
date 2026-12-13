@@ -82,6 +82,27 @@ describe('prepareImageReference', () => {
 })
 
 describe('chat attachment service', () => {
+  it('keeps the picked product original intact and rechecks authorization before reading and storing', async () => {
+    const original = png(3500, 2900, CHAT_ATTACHMENT_LIMITS.storedBytes + 1024)
+    original.write('sample-source-metadata', 64)
+    const files = store({ readLocalFile: vi.fn(async () => original) })
+    const images = codec(64)
+    const service = createChatAttachmentService({ store: files, codec: images, pickFiles: async () => ['/product.png'], readClipboardImage: async () => null, readClipboardFiles: async () => [] })
+    const revoked = () => { throw new Error('账号已变化') }
+    await expect(service.pick(7, 1, revoked)).rejects.toThrow('账号已变化')
+    expect(files.readLocalFile).not.toHaveBeenCalled()
+    await expect(service.pick(7, 1, () => { if (vi.mocked(files.readLocalFile).mock.calls.length) revoked() })).rejects.toThrow('账号已变化')
+    expect(files.stored).toHaveLength(0)
+    await service.pick(7, 1, () => {})
+    expect(files.readLocalFile).toHaveBeenCalledWith('/product.png', CHAT_ATTACHMENT_LIMITS.sourceBytes)
+    expect(files.stored[0]).toBe(original)
+    expect(images.decode).not.toHaveBeenCalled()
+    vi.mocked(files.readLocalFile).mockResolvedValueOnce(Buffer.from('not an image'))
+    await expect(service.pick(7, 1, () => {})).rejects.toThrow('图片')
+    vi.mocked(files.readLocalFile).mockResolvedValueOnce(png(10000, 10000))
+    await expect(service.pick(7, 1, () => {})).rejects.toThrow('像素')
+    expect(files.stored).toHaveLength(1)
+  })
   it('stores every picked image after all of them were checked', async () => {
     const files = store()
     const service = createChatAttachmentService({ store: files, codec: codec(10), pickFiles: async () => ['/a.png', '/b.png'], readClipboardImage: async () => null, readClipboardFiles: async () => [] })

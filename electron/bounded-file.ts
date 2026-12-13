@@ -48,9 +48,16 @@ async function pathSnapshot(filePath: string, label: string): Promise<fs.BigIntS
   return after
 }
 
+/** 调用方可按已复核的文件大小提示专用入口。超限时仍在分配缓冲区前拒绝。 */
+export class BoundedFileSizeError extends Error {
+  constructor(label: string, maximumBytes: number, readonly size: bigint) {
+    super(`${label}超过 ${Math.floor(maximumBytes / 1024)} KB 安全上限`)
+  }
+}
+
 function readBufferSize(stats: fs.BigIntStats, maximumBytes: number, label: string): number {
   if (stats.size > BigInt(maximumBytes)) {
-    throw new Error(`${label}超过 ${Math.floor(maximumBytes / 1024)} KB 安全上限`)
+    throw new BoundedFileSizeError(label, maximumBytes, stats.size)
   }
   return Number(stats.size)
 }

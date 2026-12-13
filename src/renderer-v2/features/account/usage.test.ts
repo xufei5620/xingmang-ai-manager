@@ -191,6 +191,9 @@ describe('usage', () => {
 
   it('words an empty list by what was filtered', () => {
     expect(usageEmptyText(false, false)).toEqual({ title: '该时间段暂无调用', description: '' })
+    expect(usageEmptyText(false, false, true)).toEqual({ title: '暂未查到调用明细', description: '汇总已有用量，明细可能稍后更新。请稍后刷新。' })
+    expect(usageEmptyText(true, false, true)).toEqual(usageEmptyText(true, false))
+    expect(usageEmptyText(true, true, true)).toEqual(usageEmptyText(true, true))
     expect(usageEmptyText(true, false)).toEqual({ title: '该时间段暂无调用', description: '请调整筛选条件。' })
     expect(usageEmptyText(true, true)).toEqual({ title: '该时间段无失败的调用', description: '请调整筛选条件。' })
   })

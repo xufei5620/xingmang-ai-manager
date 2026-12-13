@@ -15,6 +15,7 @@ import { createRemoteImageStore } from '../codex-remote-images'
 import { spawnCodexAppServer } from '../codex-remote-process'
 import { CodexRemoteService } from '../codex-remote-service'
 import { CodexRemoteStore } from '../codex-remote-store'
+import { readCodexConversationSource } from '../codex-session-source'
 import { inspectProviderConfig } from '../config-files'
 import { codexRemoteOffMessage } from '../remote-features'
 import type { RuntimeLogStore } from '../runtime-log'
@@ -36,6 +37,7 @@ export interface CodexRemoteBootstrapOptions {
   homeDirectory: string
   codexEnv: NodeJS.ProcessEnv
   providerRoots: ProviderConfigRoots
+  getSiteId?(): string
   windowsExecution: CodexRemoteWindowsExecution
   /** 起 Codex 排进安装队列（I11，#1407 P3-3）：装、更新、卸载 Codex 时等它做完再起。 */
   enqueueLaunch(launch: () => Promise<AppServerProcess>): Promise<AppServerProcess>
@@ -121,6 +123,7 @@ export function createCodexRemote(options: CodexRemoteBootstrapOptions): CodexRe
       // 那种账号上星芒打开工具本来就按 same-user），所以按 same-user 认 Codex。
       resolveCommand: () => resolveCodexCommand(env, undefined, undefined, 'same-user'),
     })),
+    readConversationSource: (provider) => readCodexConversationSource(options.providerRoots.codexHome, provider, options.getSiteId?.()),
     readCodexSecrets: async () => {
       const key = inspectProviderConfig('codex', options.providerRoots).apiKey.trim()
       return key ? [key] : []

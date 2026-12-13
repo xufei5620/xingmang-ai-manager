@@ -1,5 +1,6 @@
 // 「插件」页的几个对话框：点「+」弹的安装框（精选、官方目录、自己加的连接复制、技能复制都走它）、技能「从文件夹导入」、
 // 「添加插件」时先问装到哪一家。字照扩展合并方案第二版逐字写（yoyo 11-20 回「改」），装的路子全是现有那几条。
+import { useLatestRequest } from '../../latest-request'
 import { useEffect, useState, type ReactNode } from 'react'
 import { Check, Download, FileArchive, FolderOpen, Headset, Plus } from 'lucide-react'
 import { BrandIcon, Button, Dialog, Input, Notice, Select } from '../../ui'
@@ -17,6 +18,7 @@ import {
   fillCuratedPlaceholders,
   mcpCopyOffered,
   mcpNameTakenIn,
+  mcpPartialFailure,
   mcpRuntimeNotice,
   runExtensionAction,
   submitMcpInstall,
@@ -175,6 +177,7 @@ export function HubInstallDialog({
   const targets = activeProviderIds.filter((id) => selected.includes(id) && entryTargetState(entry, id, context).state === 'addable')
   const needsInput = Boolean(curated && curatedNeedsInput(curated))
   const runtimeNotice = curated ? mcpRuntimeNotice(curatedRuntimeCommand(curated), runtimes, pythonInstall) : null
+  const lifetime = useLatestRequest()
   const busy = operation.busy === 'hub-install'
   const close = () => {
     if (!operation.busy) onClose()
@@ -227,8 +230,10 @@ export function HubInstallDialog({
           if (pending.length) throw new Error(`${pending.join('、')} 尚未替换为实际内容，请填写后再添加。`)
         }
         // 自己加的连接复制过去之前先问一遍那边有没有同名的：Codex、Grok 加同名的会把原来那条整条换掉。
-        if (!curated && entry.kind === 'mcp') {
-          const name = mcpCopySource(entry)?.item.id ?? ''
+        const current = lifetime.capture()
+        if (!targets.length) throw new Error('请选择已安装且支持此操作的工具。')
+        if (entry.kind === 'mcp') {
+          const name = curated?.id ?? mcpCopySource(entry)?.item.id ?? ''
           const taken = await mcpNameTakenIn(api, targets, name, 'user')
           if (taken.length) {
             const names = familyNames(taken)
@@ -238,19 +243,25 @@ export function HubInstallDialog({
         const done: Provider[] = []
         try {
           for (const target of targets) {
+            if (!current()) return null
             await installInto(target)
             done.push(target)
           }
+        } catch (error) {
+          if (!current()) return null
+          if (entry.kind === 'mcp') throw mcpPartialFailure(targets, done, codexViaDesktop, error)
+          throw error
         } finally {
-          if (done.length) {
+          if (current() && done.length) {
             if (done.length < targets.length) setSelected(targets.filter((target) => !done.includes(target)))
             await onChanged()
           }
         }
+        if (!current()) return null
         onClose()
         return done
       },
-      (done) => `已安装「${entry.name}」，给 ${extensionToolNames(done, codexViaDesktop && entry.kind !== 'plugin')} 使用，下次打开工具时生效`,
+      (done) => done && `已安装「${entry.name}」，给 ${extensionToolNames(done, codexViaDesktop && entry.kind !== 'plugin')} 使用，${entry.kind === 'mcp' ? '连接未验证' : '下次打开工具时生效'}`,
     )
   const runtimeActions = (notice: McpRuntimeNotice): ReactNode =>
     notice.installPython || (notice.support && onOpenHelp) ? (

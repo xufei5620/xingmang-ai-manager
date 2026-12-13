@@ -26,11 +26,15 @@ describe('renderer-v2 Mac desktop app updates', () => {
   })
 
   it('reads the target version off a client row only when it can be updated', () => {
-    const row = { installed: true, updateAvailable: true, latestVersion: 'v3.6556.2' } as ExternalClientStatus
+    const row = { tool: 'claudeDesktop', installed: true, installSupported: true, updateAvailable: true, latestVersion: 'v3.6556.2' } as ExternalClientStatus
     expect(externalUpdateTarget(row)).toBe('3.6556.2')
     expect(externalUpdateTarget({ ...row, updateAvailable: false })).toBeNull()
     expect(externalUpdateTarget({ ...row, installed: false })).toBeNull()
     expect(externalUpdateTarget({ ...row, latestVersion: null })).toBeNull()
+    expect(externalUpdateTarget({ ...row, installSupported: false })).toBeNull()
+    expect(externalUpdateTarget({ ...row, tool: 'workbuddy' })).toBeNull()
+    expect(externalUpdateTarget({ ...row, detectionError: '最新状态未确认' })).toBeNull()
+    expect(externalUpdateTarget({ ...row, cachedAt: '2026-12-11T09:00:00Z' })).toBeNull()
   })
 
   it('uses the wording yoyo approved on 2026-10-27, word for word', () => {

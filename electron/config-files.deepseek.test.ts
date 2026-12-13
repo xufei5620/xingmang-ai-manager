@@ -21,7 +21,7 @@ import {
 import { codexDeepSeekModelCatalogFileName } from './codex-model-catalog'
 import { providerBaseUrls } from './catalog'
 import { deepSeekKeyMessages } from './deepseek-platform'
-import { chatGptTokens, providerRoots, removeTemporaryHomes, seedCodexRelayConfigWithChatGptLogin, temporaryHome, testModels } from './config-files.test-support'
+import { catalogFixture, chatGptTokens, providerRoots, removeTemporaryHomes, seedCodexRelayConfigWithChatGptLogin, temporaryHome, testModels } from './config-files.test-support'
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -207,7 +207,7 @@ describe('the DeepSeek platform source for Codex', () => {
     const home = temporaryHome()
     const roots = providerRoots(home)
     seedRelay(home)
-    const catalog = '{"models":[]}\n'
+    const catalog = catalogFixture('deepseek-flash')
     const catalogPath = path.join(roots.codexHome, codexDeepSeekModelCatalogFileName)
 
     saveCodexDeepSeekConfig(deepSeekKey, 'deepseek-flash', 'merge', roots, {}, providerBaseUrls, undefined, catalog)
@@ -222,6 +222,7 @@ describe('the DeepSeek platform source for Codex', () => {
     const configPath = codexConfigSnapshotPaths(roots).active
     // 写在最前面：接在文件末尾就落进最后那张表里了，不算顶层设置。
     fs.writeFileSync(configPath, `model_catalog_json = "mine.json"\n${fs.readFileSync(configPath, 'utf8').replace(/^model_catalog_json = .*\n/m, '')}`)
+    fs.writeFileSync(path.join(roots.codexHome, 'mine.json'), catalogFixture('deepseek-v4-pro'))
     saveCodexDeepSeekConfig(deepSeekKey, 'deepseek-v4-pro', 'merge', roots, {}, providerBaseUrls, undefined, catalog)
     expect(readConfig(home).model_catalog_json).toBe('mine.json')
     saveCodexDeepSeekConfig(deepSeekKey, 'deepseek-flash', 'reset', roots, {}, providerBaseUrls, undefined, catalog)
@@ -232,8 +233,8 @@ describe('the DeepSeek platform source for Codex', () => {
     const home = temporaryHome()
     const roots = providerRoots(home)
     const paths = codexConfigSnapshotPaths(roots)
-    const relayCatalog = '{"models":[{"slug":"relay"}]}\n'
-    const catalog = '{"models":[{"slug":"deepseek-flash"}]}\n'
+    const relayCatalog = catalogFixture('relay')
+    const catalog = catalogFixture('deepseek-flash')
     const catalogPath = path.join(roots.codexHome, codexDeepSeekModelCatalogFileName)
     saveProviderConfig('codex', 'sk-relay', testModels.codex, 'reset', roots, {}, providerBaseUrls, undefined, undefined, undefined, relayCatalog)
     saveCodexDeepSeekConfig(deepSeekKey, 'deepseek-flash', 'merge', roots, {}, providerBaseUrls, undefined, catalog)

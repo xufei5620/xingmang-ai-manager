@@ -56,7 +56,17 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
   }
   // 最近一次「导入」选的那份文件旁边的作品和画布项目：路径只留在这里，渲染层拿 token 来导，交不进别的位置。
   // 只认最近一次，导一次就作废。
-  let pendingWorks: { token: string; folder: string; manifest: ParsedWorksManifest; canvas?: CanvasProjectsImportSource } | null = null
+  let previewRevision = 0
+  // Keep even a guest preview bound to the site and session that opened the picker.
+  function transferOwner() {
+    const state = accountService.getSessionState()
+    const site = accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
+    return JSON.stringify([site, state.authenticated ? state.account?.userId : null, accountService.getSessionRevision?.()])
+  }
+  function assertOwner(owner: string) {
+    if (owner !== transferOwner()) throw new Error('账号已变化，请重新选择文件。')
+  }
+  let pendingWorks: { token: string; owner: string; folder: string; manifest: ParsedWorksManifest; canvas?: CanvasProjectsImportSource } | null = null
   registerTrustedHandler('chat-history:export-text', async (_event, input: unknown) => {
     const { title, text } = parseChatConversationExport(input)
     const result = await dialog.showSaveDialog({
@@ -79,11 +89,15 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
   // 「迁移到新电脑」：设置由这里自己从 settings.json 和系统界面设置里挑，渲染层只交对话和视频；文件里没有 Key、
   // 密码和登录状态（data-transfer.ts）。带作品时作品是哪些由这里按当前账号找，渲染层只说要不要。
   registerTrustedHandler('data-transfer:export', async (_event, input: unknown) => {
+    const owner = transferOwner()
     const exportInput = parseDataTransferExportInput(input)
     const now = new Date()
     const settings = service.readStoredConfig()
     const anonymousUsage = anonymousUsageHere()
-    const counts = { conversations: exportInput.conversations.length, videoProjects: exportInput.videoProjects?.length ?? 0 }
+    const counts = {
+      conversations: exportInput.conversations.length, videoProjects: exportInput.videoProjects?.length ?? 0,
+      ...(exportInput.phrases?.length ? { phrases: exportInput.phrases.length } : {}),
+    }
     if (exportInput.includeWorks) {
       const userId = currentUserId()
       const transfer = worksTransfer()
@@ -97,6 +111,7 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
       })
       const parentDirectory = picked.canceled ? undefined : picked.filePaths[0]
       if (!parentDirectory) return null
+      assertOwner(owner)
       const written = await transfer.exportTo(userId, {
         parentDirectory,
         folderName: dataTransferFolderName(now),
@@ -118,6 +133,7 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
       filters: [{ name: '星芒聊天记录与设置', extensions: ['json'] }],
     })
     if (result.canceled || !result.filePath) return null
+    assertOwner(owner)
     await writeAtomicSafeUtf8File(result.filePath, content, '聊天记录与设置导出文件')
     rememberExportedFile(result.filePath)
     return { outputPath: result.filePath, ...counts }
@@ -126,6 +142,12 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
   // 走系统界面设置那条，长期嘱咐走保存嘱咐那条），改过的那几项先问用户。作品在这里只看旁边有没有「作品」文件夹、清单读不读得出来，
   // 导不导等渲染层把对话和设置弄完再走 data-transfer:import-works。
   registerTrustedHandler('data-transfer:import', async () => {
+    const revision = ++previewRevision
+    const owner = transferOwner()
+    const assertPreview = () => {
+      assertOwner(owner)
+      if (revision !== previewRevision) throw new Error('已选择其他文件，请再次点击「导入」。')
+    }
     pendingWorks = null
     const result = await dialog.showOpenDialog({
       title: '选择导出的聊天记录和设置',
@@ -134,6 +156,7 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
     })
     const filePath = result.canceled ? undefined : result.filePaths[0]
     if (!filePath) return null
+    assertPreview()
     let raw: string
     try {
       raw = await readBoundedUtf8File(filePath, MAX_DATA_TRANSFER_BYTES, '聊天记录与设置文件')
@@ -151,7 +174,8 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
       if (inspection.state === 'ready') {
         const projects = expectedProjects ? await inspectCanvasProjectsFolder(filePath) : undefined
         const canvas = projects?.state === 'ready' ? { folder: projects.folder, manifest: projects.manifest } : undefined
-        pendingWorks = { token: randomUUID(), folder: inspection.folder, manifest: inspection.manifest, ...(canvas ? { canvas } : {}) }
+        assertPreview()
+        pendingWorks = { token: randomUUID(), owner, folder: inspection.folder, manifest: inspection.manifest, ...(canvas ? { canvas } : {}) }
         works = { ...summarizeAccountWorks(inspection.manifest.files), state: 'ready', token: pendingWorks.token }
         if (canvas) canvasProjects = { count: canvas.manifest.projects.length, state: 'ready' }
         else if (projects && projects.state !== 'ready') canvasProjects = { count: expectedProjects, state: projects.state }
@@ -160,6 +184,7 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
         if (expectedProjects) canvasProjects = { count: expectedProjects, state: inspection.state }
       }
     }
+    assertPreview()
     const stored = service.readStoredConfig()
     return {
       conversations: parsed.conversations,
@@ -177,8 +202,9 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('data-transfer:import-works', async (_event, token: unknown): Promise<DataTransferWorksImportResult> => {
     const pending = pendingWorks
     if (typeof token !== 'string' || !pending || pending.token !== token) throw new Error('请再次点击「导入」。')
-    const userId = currentUserId()
     pendingWorks = null
+    if (pending.owner !== transferOwner()) throw new Error('请再次点击「导入」。')
+    const userId = currentUserId()
     const result = await worksTransfer().importFrom(userId, pending.folder, pending.manifest, pending.canvas)
     // 画布项目几个没进来、为什么，客户那句只说个数，客服看日志知道是哪一类。
     if (result.canvasProjects && (result.canvasProjects.full || result.canvasProjects.failed)) {

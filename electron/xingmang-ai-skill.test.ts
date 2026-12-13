@@ -730,6 +730,140 @@ describe('xingmang-ai-skill', () => {
     }
   })
 
+  it.each([
+    [{ name: 'GPT-image2', platform: 'gemini' }],
+    [{ name: 'GPT-image2', platform: 'openai' }, { name: 'GPT-image2', platform: 'gemini' }],
+    [{ name: 'image-a', platform: 'openai' }, { name: 'image-a', platform: 'gemini' }],
+  ].map((groups) => ({ groups })))('rejects incompatible or ambiguous history groups $groups', async ({ groups }) => {
+    const userHome = await temporaryHome()
+    const { accountService, provisionCliKey } = historicalAccount({ groups })
+    const result = await syncXingmangAiSkill({ accountService, userHome, bundledRoot, baseUrl: 'https://api.solov.cc' })
+    expect(provisionCliKey).not.toHaveBeenCalled()
+    expect(result.unsupported).toBe(true)
+  })
+
+  it('rejects a history destination before signing for the other site', async () => {
+    const userHome = await temporaryHome()
+    const { accountService, provisionCliKey } = loggedInAccount()
+    Object.assign(accountService, { getActiveSiteId: () => 'solov' })
+    const result = await syncXingmangAiSkill({ accountService, userHome, bundledRoot, baseUrl: 'https://api.solov.cc' })
+    expect(provisionCliKey).not.toHaveBeenCalled()
+    expect(result.ready).toBe(false)
+  })
+
+  it.each(['groups', 'issue', 'models', 'write', 'unsupported', 'mcp', 'retry'])('rejects a stale history session during %s', async (stage) => {
+    const userHome = await temporaryHome()
+    const { accountService, provisionCliKey } = historicalAccount(stage === 'unsupported' ? { groups: [] } : {})
+    let revision = 1
+    let site = 'solov-api'
+    Object.assign(accountService, { getSessionRevision: () => revision, getActiveSiteId: () => site })
+    const list = accountService.listUsableGroups
+    accountService.listUsableGroups = async () => {
+      const groups = await list()
+      if (stage === 'groups') site = 'solov'
+      return groups
+    }
+    if (stage === 'issue') provisionCliKey.mockImplementationOnce(async () => {
+      revision += 2
+      return { id: 42, name: XINGMANG_AI_SKILL_KEY_NAME, key: 'sk-test-history-12345678' }
+    })
+    const rename = fs.promises.rename
+    const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      await rename(from, to)
+      if (['write', 'unsupported'].includes(stage) && path.basename(String(to)) === XINGMANG_AI_CONFIG_FILE) revision += 2
+    })
+    let calls = 0
+    try {
+      await expect(syncXingmangAiSkill({
+        accountService, userHome, bundledRoot, baseUrl: 'https://api.solov.cc',
+        fetchAvailableModels: async () => {
+          if (stage === 'models') revision += 2
+          return ['gpt-image-2']
+        },
+        imageMcpRetryDelayMs: 1,
+        syncImageMcp: async () => {
+          calls += 1
+          if (stage === 'retry' && calls === 1) return ['busy']
+          revision += 2
+          return []
+        },
+      })).rejects.toThrow(NewApiSessionChangedError)
+      expect(provisionCliKey).toHaveBeenCalledTimes(['groups', 'unsupported'].includes(stage) ? 0 : 1)
+      expect(calls).toBe(stage === 'retry' ? 2 : stage === 'mcp' ? 1 : 0)
+      for (const directory of resolveXingmangAiSkillDirectories(userHome)) {
+        const file = path.join(directory, XINGMANG_AI_CONFIG_FILE)
+        if (fs.existsSync(file)) expect(await readFile(file, 'utf8')).not.toMatch(/sk-|unsupported/)
+      }
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it.each(['models', 'mcp'])('propagates explicit session expiry from %s without fallback or retry', async (stage) => {
+    const userHome = await temporaryHome()
+    const { accountService } = historicalAccount()
+    const expired = new RealmAccountError('STALE')
+    const syncImageMcp = vi.fn(async () => { throw expired })
+    const sync = syncXingmangAiSkill({
+      accountService, userHome, bundledRoot, baseUrl: 'https://api.solov.cc',
+      imageMcpRetryDelayMs: 1,
+      fetchAvailableModels: async () => {
+        if (stage === 'models') throw expired
+        return ['gpt-image-2']
+      },
+      syncImageMcp,
+    })
+    await expect(sync).rejects.toBe(expired)
+    expect(syncImageMcp).toHaveBeenCalledTimes(stage === 'models' ? 0 : 1)
+    const file = path.join(resolveXingmangAiSkillDirectories(userHome)[0], XINGMANG_AI_CONFIG_FILE)
+    if (fs.existsSync(file)) expect(await readFile(file, 'utf8')).not.toContain('sk-')
+  })
+
+  it('keeps a newer login with identical image credentials when the old MCP call finishes', async () => {
+    const userHome = await temporaryHome()
+    const { accountService } = historicalAccount()
+    let revision = 1
+    Object.assign(accountService, { getSessionRevision: () => revision })
+    const options = { userHome, bundledRoot, accountService, baseUrl: 'https://api.solov.cc' }
+    await expect(syncXingmangAiSkill({
+      ...options,
+      syncImageMcp: async () => {
+        revision += 2
+        expect((await syncXingmangAiSkill(options)).ready).toBe(true)
+        return []
+      },
+    })).rejects.toThrow(NewApiSessionChangedError)
+    expect(JSON.parse(await readInstalledConfig(userHome)).apiKey).toBe('sk-test-image-group-secret-12345678')
+  })
+
+  it.each(['groups', 'route', 'issue'])('does not leave another site’s key after a temporary %s failure', async (stage) => {
+    const userHome = await temporaryHome()
+    await syncXingmangAiSkill({ userHome, bundledRoot, accountService: loggedInAccount().accountService })
+    const { accountService, provisionCliKey } = historicalAccount()
+    if (stage === 'groups') accountService.listUsableGroups = async () => { throw new Error('offline') }
+    if (stage === 'issue') provisionCliKey.mockRejectedValueOnce(new Error('offline'))
+    const baseUrl = stage === 'route' ? XINGMANG_AI_DEFAULT_BASE_URL : 'https://api.solov.cc'
+    const sync = syncXingmangAiSkill({ userHome, bundledRoot, accountService, baseUrl })
+    if (stage === 'groups') await expect(sync).rejects.toThrow('offline')
+    else expect(await sync).toMatchObject({ ready: false })
+    expect(await readInstalledConfig(userHome)).not.toMatch(/sk-|unsupported/)
+  })
+
+  it('leaves the same site configuration intact on a group list outage or a misrouted unsupported result', async () => {
+    const userHome = await temporaryHome()
+    const { accountService } = historicalAccount()
+    const options = { userHome, bundledRoot, accountService, baseUrl: 'https://api.solov.cc' }
+    await syncXingmangAiSkill(options)
+    const original = await readInstalledConfig(userHome)
+    accountService.listUsableGroups = async () => { throw new Error('offline') }
+    await expect(syncXingmangAiSkill(options)).rejects.toThrow('offline')
+    expect(await readInstalledConfig(userHome)).toBe(original)
+    accountService.listUsableGroups = async () => []
+    const result = await syncXingmangAiSkill({ ...options, baseUrl: XINGMANG_AI_DEFAULT_BASE_URL })
+    expect(result.unsupported).toBeUndefined()
+    expect(await readInstalledConfig(userHome)).toBe(original)
+  })
+
   it('writes only the history image-group key toward the history line for a historical account', async () => {
     const userHome = await temporaryHome()
     await seedOptionalToolHomes(userHome)
@@ -2257,6 +2391,19 @@ describe('followXingmangAiSkillRoute', () => {
     await writeFile(file, content)
     return file
   }
+
+  it('never moves matching numeric ids across sites or assumes an unmarked key is historical', async () => {
+    for (const [siteId, baseUrl, source] of [
+      ['solov', 'https://api.solov.cc', XINGMANG_AI_DEFAULT_BASE_URL],
+      ['solov-api', 'https://api.solov.cc', ''],
+    ]) {
+      const userHome = await temporaryHome()
+      const raw = JSON.stringify({ baseUrl: source, group: 'GPT-image2', keyId: 7 })
+      const file = await writeSkillConfig(userHome, raw)
+      expect(await followXingmangAiSkillRoute({ userHome, siteId, baseUrl, ownedKeyIds: new Set([7]) })).toBe(0)
+      expect(await readFile(file, 'utf8')).toBe(raw)
+    }
+  })
 
   it('moves only the address of a config holding a key of the current account', async () => {
     const userHome = await temporaryHome()

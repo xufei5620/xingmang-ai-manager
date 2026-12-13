@@ -103,11 +103,11 @@ export function connectionCheckView(
   if (result.ok) {
     return {
       tone: 'ok',
-      statusLabel: '正常',
+      statusLabel: result.verificationLevel === 'model-catalog' ? '已核对清单' : '正常',
       title: result.summary,
       // evidence 由主进程给：各个工具的探测形态不同（生成一次 vs 核对模型
       // 清单），渲染层照 provider 猜会在加新工具时悄悄说错。
-      body: result.evidence ?? '已向星芒服务发过一次最小请求',
+      body: result.evidence || '自检通过，未提供具体的验证方式。',
       endpoint: null,
       detail: null,
       target: null,

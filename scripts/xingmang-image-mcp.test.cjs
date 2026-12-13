@@ -236,6 +236,31 @@ function ok() {
   return { status: 200, body: { data: [{ b64_json: fixture }] } }
 }
 
+for (const baseUrl of ['https://api.solov.cc', 'https://api-direct.solov.cc']) {
+  const config = { baseUrl, codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }
+  test(`history tools never send a Codex-only credential on ${baseUrl}`, async () => {
+    const stale = { baseUrl, codexApiKey: config.codexApiKey }
+    const result = await runGenerate(stale, ok, [])
+    assert.equal(result.code, 1)
+    assert.equal(result.requests.length, 0)
+    await withServer(stale, ok, async ({ call, requests }) => {
+      const reply = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'fixture' } })
+      assert.equal(reply.result.isError, true)
+      assert.equal(requests.length, 0)
+    }, { mockFetch: true })
+  })
+  test(`MCP ignores stale Codex credentials on ${baseUrl}`, async () => {
+    await withServer(config, ok, async ({ call, requests }) => {
+      await call('tools/call', { name: 'generate_image', arguments: { prompt: 'fixture' } })
+      assert.deepEqual(requests.map((request) => request.authorization), ['Bearer sk-image-not-real'])
+    }, { mockFetch: true })
+  })
+  test(`generate ignores stale Codex credentials on ${baseUrl}`, async () => {
+    const result = await runGenerate(config, ok, [])
+    assert.deepEqual(result.requests.map((request) => request.authorization), ['Bearer sk-image-not-real'])
+  })
+}
+
 test('MCP server accepts only the registered HTTPS origins', async () => {
   for (const baseUrl of ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc', 'https://api-direct.solov.cc']) {
     await withServer({ apiKey: 'sk-fixture-not-real', baseUrl }, ok, async ({ call, requests }) => {

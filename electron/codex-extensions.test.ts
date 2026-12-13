@@ -490,7 +490,7 @@ describe('Codex MCP login through the real command runner', () => {
 
 // 只装了 Codex 桌面端：它和 CLI 读同一份 config.toml，外接工具照 `codex mcp add` 的写法直接写进去。
 describe('Codex MCP without the Codex CLI', () => {
-  function desktopOnly(home: string): { service: CodexExtensionService; configPath: string } {
+  function desktopOnly(home: string, confirm = false): { service: CodexExtensionService; configPath: string } {
     const configPath = path.join(home, '.codex', 'config.toml')
     const service = new CodexExtensionService({
       userHome: home,
@@ -498,6 +498,7 @@ describe('Codex MCP without the Codex CLI', () => {
         throw new Error(`没装 CLI 时不该跑命令：${argv.join(' ')}`)
       },
       cliInstalled: async () => false,
+      confirmMcpReplacement: async () => confirm,
     })
     return { service, configPath }
   }
@@ -589,10 +590,10 @@ describe('Codex MCP without the Codex CLI', () => {
 
   it('replaces a same-named server whole and leaves its neighbours and their comments alone', async () => {
     const home = temporaryDirectory()
-    const { service, configPath } = desktopOnly(home)
+    const { service, configPath } = desktopOnly(home, true)
     write(configPath, '[mcp_servers.docs]\ncommand = "old"\nstartup_timeout_sec = 5\n\n[mcp_servers.docs.env]\nTOKEN = "t"\n\n# 下面是 files\n[mcp_servers.files]\ncommand = "npx"\n')
 
-    await service.addMcpServer({ type: 'http', name: 'docs', url: 'https://docs.example.test/mcp' })
+    await service.addMcpServer({ type: 'http', name: 'docs', url: 'https://docs.example.test/mcp', replace: true })
 
     const written = fs.readFileSync(configPath, 'utf8')
     expect(written).toContain('# 下面是 files\n[mcp_servers.files]\ncommand = "npx"\n')
@@ -1790,5 +1791,38 @@ describe('Codex MCP on a relocated profile', () => {
     })
 
     await expect(service.listMcpServers()).rejects.toThrow('不能经过符号链接')
+  })
+})
+
+describe('MCP write guard', () => {
+  it('never replaces a late same-named Codex entry or a changed approval snapshot', async () => {
+    const home = temporaryDirectory()
+    const file = path.join(home, '.codex', 'config.toml')
+    const original = '[mcp_servers.docs]\ncommand = "old"\n'
+    const changed = original + 'enabled = false\n'
+    write(file, original)
+    const invoke = vi.fn(async () => '[]')
+    const confirmMcpReplacement = vi.fn(async () => { write(file, changed); return true })
+    const service = new CodexExtensionService({ userHome: home, cliInstalled: async () => false, invoke, confirmMcpReplacement })
+    const input = { name: 'docs', type: 'stdio', command: 'new' } as const
+    await expect(service.addMcpServer(input)).rejects.toThrow('同名')
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    expect(confirmMcpReplacement).not.toHaveBeenCalled()
+    await expect(service.addMcpServer({ ...input, replace: true })).rejects.toThrow('变化')
+    expect(fs.readFileSync(file, 'utf8')).toBe(changed)
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('serializes competing Codex creations and rejects plugin or catalog changes without a CLI', async () => {
+    const home = temporaryDirectory()
+    const invoke = vi.fn(async () => '[]')
+    const service = new CodexExtensionService({ userHome: home, invoke, cliInstalled: async () => false })
+    const create = (command: string) => service.addMcpServer({ type: 'stdio', name: 'demo', command })
+    const results = await Promise.allSettled([create('one'), create('two')])
+    expect(results.map((result) => result.status)).toEqual(['fulfilled', 'rejected'])
+    expect((await service.listMcpServers())[0]?.command).toBe('one')
+    await expect(service.addPlugin('hello@market')).rejects.toThrow('请先安装 Codex CLI')
+    await expect(service.addMarketplace({ source: 'owner/repo' })).rejects.toThrow('请先安装 Codex CLI')
+    expect(invoke).not.toHaveBeenCalled()
   })
 })

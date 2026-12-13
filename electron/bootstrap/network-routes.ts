@@ -15,7 +15,7 @@ import { createRouteStatusReader, type RouteStatus } from '../route-status-file'
 import type { RuntimeLogStore } from '../runtime-log'
 import { readWindowsProxyScopes } from '../stale-proxy-environment'
 import type { SystemService } from '../system-service'
-import { environmentProxyCandidates, probeToolPathDirect, probeToolPathThroughFetch } from '../tool-path-probe'
+import { environmentProxyCandidates, probeToolPathDirect, probeToolPathThroughFetch, withinToolPathBudget } from '../tool-path-probe'
 import { createToolRouteController, createToolRouteStateStore, type ToolRouteProbeResult } from '../tool-route-controller'
 import { createToolRouteProbe } from '../tool-route-probe'
 import { createToolRouteStatusBoard, type ToolRouteProbeRecord } from '../tool-route-status'
@@ -79,14 +79,17 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
   const systemProxySessionFetch = chromiumSessionFetch(systemProxySession)
   let systemProxyMode: Promise<void> | null = null
   function ensureSystemProxyMode(): Promise<void> {
-    systemProxyMode ??= systemProxySession.setProxy({ mode: 'system' }).catch((error: unknown) => {
+    systemProxyMode ??= withinToolPathBudget(() => systemProxySession.setProxy({ mode: 'system' })).catch((error: unknown) => {
       systemProxyMode = null
       throw error
     })
     return systemProxyMode
   }
   const systemProxyFetch: typeof fetch = (input, init) => (
-    ensureSystemProxyMode().then(() => systemProxySessionFetch(input, init))
+    ensureSystemProxyMode().then(() => {
+      init?.signal?.throwIfAborted()
+      return systemProxySessionFetch(input, init)
+    })
   )
   // 工具线路探测问「系统代理对星芒这个地址生不生效」（PAC、绕过列表都算在内），问的是同一个会话。
   function resolveSystemProxy(url: string): Promise<string> {
@@ -179,13 +182,16 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
     if (!entry) {
       if (toolProxySessions.size >= 6) toolProxySessions.clear()
       const target = session.fromPartition(`xingmang-tool-proxy-${toolProxyPartitions++}`)
-      const created = { fetch: chromiumSessionFetch(target), ready: target.setProxy({ proxyRules: proxy }) }
+      const created = { fetch: chromiumSessionFetch(target), ready: withinToolPathBudget(() => target.setProxy({ proxyRules: proxy })) }
       created.ready.catch(() => { if (toolProxySessions.get(proxy) === created) toolProxySessions.delete(proxy) })
       toolProxySessions.set(proxy, created)
       entry = created
     }
     const { fetch: proxied, ready } = entry
-    return (input, init) => ready.then(() => proxied(input, init))
+    return (input, init) => ready.then(() => {
+      init?.signal?.throwIfAborted()
+      return proxied(input, init)
+    })
   }
   // 开发构建可以把工具线路的各个计时缩短 60 倍（需求 5.8，给 V14 这种 24 小时的测试用），打包版不认。
   const toolRouteTimeScale = !app.isPackaged && process.env.XINGMANG_TOOL_ROUTE_FAST === '1' ? 60 : 1
@@ -199,9 +205,9 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
       direct: (origin) => probeToolPathDirect(origin),
       ...(process.platform === 'linux' ? {} : {
         systemProxyActive: async (origin: string) => parseChromiumProxyResult(await resolveSystemProxy(origin)) !== null,
-        throughSystemProxy: (origin: string) => probeToolPathThroughFetch(systemProxyFetch, origin),
+        throughSystemProxy: (origin: string, ms: number) => probeToolPathThroughFetch(systemProxyFetch, origin, ms),
         environmentProxies: readToolEnvironmentProxies,
-        throughProxy: (proxy: string, origin: string) => probeToolPathThroughFetch(toolProxyFetch(proxy), origin),
+        throughProxy: (proxy: string, origin: string, ms: number) => probeToolPathThroughFetch(toolProxyFetch(proxy), origin, ms),
       }),
     })),
     readStatus: ({ fresh }) => {
@@ -223,7 +229,7 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
   const toolRouteStatusBoard = createToolRouteStatusBoard({
     appReachable: () => probeRelayLineHealth(relayFetch, relayStatusProbeUrl(relayRouting.resolve('solov'))),
     // 只有星芒账号看得到这几样；历史账号、没登录时叫界面重读会白白多一轮外部客户端检测。
-    changed: () => { if (readAccountSiteId() === 'solov') notifyRelayRouteChanged() },
+    changed: () => { if (readAccountSiteId() === 'solov') notifyRelayRouteChanged('tool-status') },
   })
   // 写进工具配置、给工具自检对账用的线路：星芒账号读工具线路，历史账号照旧读应用线路。
   const toolRouting = createToolRouteRoutingSnapshot(relayPreferences, () => relayRouteController.lines(), () => toolRouteController.line())
@@ -238,11 +244,11 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
   })
   // 「自动」换了线路：界面重读设置、把工具迁过去（App.tsx，开着的也迁）。窗口还没建好时不用叫，
   // 首屏读设置时读到的就是新线路。
-  function notifyRelayRouteChanged(): void {
+  function notifyRelayRouteChanged(kind?: 'tool-status'): void {
     const managedMainWindow = mainWindow()
     if (!managedMainWindow || managedMainWindow.isDestroyed()) return
     if (managedMainWindow.webContents.isDestroyed()) return
-    managedMainWindow.webContents.send(ipcEventChannels.onRelayRouteChanged, undefined)
+    managedMainWindow.webContents.send(ipcEventChannels.onRelayRouteChanged, kind)
   }
   // 只有当前账号那个站换了线路才叫（0.2.22 性能体检第 11 条）：界面跟着线路改的工具配置、标签都只认当前账号的站，
   // 另一个站换了也叫的话，白白重读一轮设置、配置，再检测一遍外部客户端。
@@ -313,7 +319,8 @@ export function startToolRouteFollowing(
       // Antigravity 不是 ProviderId，followToolRoutes 不管它，星芒账号的它跟的也是这条工具线路（复查 A 第 1 轮第 3 条）。
       if (readAccountSiteId() === 'solov') void systemService.antigravity?.follow('route-changed')
     }
-    if (lineChanged || readAccountSiteId() === 'solov') notifyRelayRouteChanged()
+    if (lineChanged) notifyRelayRouteChanged()
+    else if (readAccountSiteId() === 'solov') notifyRelayRouteChanged('tool-status')
   })
   // 历史账号的工具跟的是应用线路：命令行工具由界面收到换线那声以后整份写入跟过去，Antigravity 的设置在主进程里，
   // 这里替它跟。只看当前账号那个站。

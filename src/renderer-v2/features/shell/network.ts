@@ -44,5 +44,5 @@ export function networkStatusLabel(
   network: NetworkLocation | null | undefined,
 ): string {
   const country = countryName(network)
-  return country ? `网络正常 · ${country}` : '网络正常'
+  return country && !network?.error ? `本机在线 · ${country}` : '本机在线'
 }

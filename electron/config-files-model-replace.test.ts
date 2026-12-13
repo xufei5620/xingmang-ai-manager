@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { catalogFixture } from './config-files.test-support'
 import type { ProviderId } from './catalog'
 import {
   applyProviderModelReplace,
@@ -155,14 +156,14 @@ describe('replacing a retired model in a tool config', () => {
     const pointed = `model_provider = "XingmangAI"\nmodel = "gpt-5.5"\nmodel_catalog_json = "xingmang-models.json"\n\n[model_providers.XingmangAI]\nbase_url = "${primary.codex}"\n`
     write(config, pointed)
     write(catalogPath, '{"models":[]}\n')
-    const plan = rewrite(planProviderModelReplace('codex', 'gpt-5.5', 'gpt-6-astra', r, '{"models":["new"]}\n'))
-    expect(plan.catalog).toEqual({ path: catalogPath, content: '{"models":["new"]}\n' })
+    const plan = rewrite(planProviderModelReplace('codex', 'gpt-5.5', 'gpt-6-astra', r, catalogFixture('gpt-6-astra')))
+    expect(plan.catalog).toEqual({ path: catalogPath, content: catalogFixture('gpt-6-astra') })
     applyProviderModelReplace('codex', plan, r)
-    expect(fs.readFileSync(catalogPath, 'utf8')).toBe('{"models":["new"]}\n')
+    expect(fs.readFileSync(catalogPath, 'utf8')).toBe(catalogFixture('gpt-6-astra'))
     expect(fs.readFileSync(config, 'utf8')).toBe(pointed.replace('"gpt-5.5"', '"gpt-6-astra"'))
 
     // 名单没变不重写；配置没指着本软件的名单、或说该收回那一行，这次都不碰名单。
-    expect(rewrite(planProviderModelReplace('codex', 'gpt-6-astra', 'gpt-7', r, '{"models":["new"]}\n')).catalog).toBeUndefined()
+    expect(rewrite(planProviderModelReplace('codex', 'gpt-6-astra', 'gpt-7', r, catalogFixture('gpt-6-astra'))).catalog).toBeUndefined()
     expect(rewrite(planProviderModelReplace('codex', 'gpt-6-astra', 'gpt-7', r, null)).catalog).toBeUndefined()
     write(config, pointed.replace('model_catalog_json = "xingmang-models.json"\n', ''))
     expect(rewrite(planProviderModelReplace('codex', 'gpt-5.5', 'gpt-6-astra', r, '{"models":["other"]}\n')).catalog).toBeUndefined()
@@ -174,7 +175,7 @@ describe('replacing a retired model in a tool config', () => {
     const catalogPath = codexModelCatalogPath(r)
     write(config, `model_provider = "XingmangAI"\nmodel = "gpt-5.5"\nmodel_catalog_json = "xingmang-models.json"\n\n[model_providers.XingmangAI]\nbase_url = "${primary.codex}"\n`)
     write(catalogPath, '{"models":[]}\n')
-    const plan = rewrite(planProviderModelReplace('codex', 'gpt-5.5', 'gpt-6-astra', r, '{"models":["new"]}\n'))
+    const plan = rewrite(planProviderModelReplace('codex', 'gpt-5.5', 'gpt-6-astra', r, catalogFixture('gpt-6-astra')))
     const edited = `${fs.readFileSync(config, 'utf8')}# 客户刚改的\n`
     fs.writeFileSync(config, edited)
     expect(() => applyProviderModelReplace('codex', plan, r)).toThrow('工具配置在更换型号时被其他程序修改')

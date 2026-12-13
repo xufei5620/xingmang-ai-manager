@@ -388,14 +388,14 @@ describe('codex-remote-text', () => {
       '2. 整理接口文档（demo，11-20 09:12）',
       '请发送「对话 2」继续该对话。',
     ].join('\n'))
-    expect(conversationListMessage([])).toBe('电脑端已添加的文件夹中暂无 Codex 对话，发送消息即可开始新对话。')
+    expect(conversationListMessage([])).toBe('当前服务在已添加的文件夹中没有可继续的 Codex 对话。请核对服务来源，或发送「新对话」。')
     expect(conversationSwitchedMessage('修复登录页报错', null)).toBe([
       '已切换到对话「修复登录页报错」，请发送消息继续。遥控的规则（不发送密钥和密码、回复简洁等）将保留在该对话中，在电脑端继续时同样生效。',
       '请勿在电脑端和手机端同时向该对话发送消息。',
     ].join('\n'))
     expect(conversationSwitchedMessage('修复登录页报错', 'default').split('\n')[1]).toBe('该对话原有权限超出遥控允许的范围，已调整为「默认」，在电脑端继续时也将保持「默认」。')
     expect(conversationSwitchedMessage('修复登录页报错', 'readOnly').split('\n')[1]).toBe('该对话原有权限超出遥控允许的范围，已调整为「只读」，在电脑端继续时也将保持「只读」。')
-    expect(conversationMissingMessage(3)).toBe('不存在第 3 个对话，请发送「对话」查看列表。')
+    expect(conversationMissingMessage(3)).toBe('当前列表没有第 3 个对话，请发送「对话」重新查看。')
     expect(conversationSwitchedFromComputerMessage('修复登录页报错')).toBe('电脑端已切换到对话「修复登录页报错」。')
     expect(remoteMessages.conversationBusy).toBe('Codex 正在处理上一条消息，请待其完成后再切换对话。')
     expect(remoteMessages.conversationAlreadyCurrent).toBe('当前已在该对话中。')

@@ -423,6 +423,9 @@ describe('video studio project', () => {
     expect(videoStudioTrimOptions({ clip: { ...clip('c'), durationSeconds: undefined } }, 'end', 3)).toEqual([0, 0.5, 1, 1.5, 2])
     // The value already chosen always stays on the list, so the menu never shows a blank.
     expect(videoStudioTrimOptions({ clip: { ...clip('c'), durationSeconds: 1 }, trimEnd: 2 }, 'end', 6)).toEqual([0, 2])
+    expect(videoStudioTrimOptions({ clip: { ...clip('c'), durationSeconds: 1 }, trimStart: 1, trimEnd: 2 }, 'start', 6)).toEqual([0, 1])
+    expect(videoStudioTrimOptions({ clip: { ...clip('c'), durationSeconds: undefined } }, 'end', 1.49)).toEqual([0])
+    expect(videoStudioTrimOptions({ clip: { ...clip('c'), durationSeconds: undefined } }, 'end', 1.5)).toEqual([0, 0.5])
 
     expect(videoStudioTotalSeconds(done)).toBe(18)
     expect(videoStudioTotalSeconds(setVideoStudioShotTrim(short, 'shot-1', 'start', 1))).toBe(17)

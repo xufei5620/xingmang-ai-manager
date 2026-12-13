@@ -15,6 +15,7 @@ import {
   verifyLinuxGrokPostInstall,
   type LinuxGrokCommandRunner,
 } from './linux-grok'
+import { readGrokLocalVersionForExecutable } from './system-scan-service'
 
 const temporaryRoots: string[] = []
 
@@ -126,6 +127,47 @@ describe.runIf(process.platform === 'linux')('Linux Grok install verification an
       runCommand,
     })
   }
+
+  function npmEntry(installedVersion: string) {
+    const fixture = createFixture()
+    writeInstalledLayout(fixture, installedVersion)
+    const packageRoot = path.join(fixture.resolution, 'node_modules', '@xai-official', 'grok')
+    const native = path.join(packageRoot, 'bin', 'grok-native')
+    const command = path.join(fixture.resolution, 'bin', 'grok')
+    fs.mkdirSync(path.dirname(native), { recursive: true })
+    fs.mkdirSync(path.dirname(command), { recursive: true })
+    fs.writeFileSync(native, fixture.binary, { mode: 0o755 })
+    fs.symlinkSync('./grok-native', path.join(packageRoot, 'bin', 'grok'))
+    fs.symlinkSync(path.join(packageRoot, 'bin', 'grok'), command)
+    const options = { platform: 'linux' as const, homeDirectory: fixture.home, npmInstallation: { packageRoot, packageVersion: installedVersion } }
+    return { fixture, command, native, options }
+  }
+
+  it.each(['1.0.92', '1.0.106'])('reads an npm-first Grok %s only while both official program files agree', async (release) => {
+    const { fixture, command, native, options } = npmEntry(release)
+    const read = () => readGrokLocalVersionForExecutable(command, options)
+    expect(await read()).toBe(release)
+    expect(await read()).toBe(release)
+    await expect(readGrokLocalVersionForExecutable(command, {
+      ...options, npmInstallation: { packageRoot: options.npmInstallation.packageRoot },
+    })).resolves.toBeNull()
+    fs.writeFileSync(path.join(path.dirname(command), 'version.json'), JSON.stringify({ version: '9.9.9' }))
+    fs.writeFileSync(native, Buffer.alloc(fixture.binary.length, 0x42))
+    expect(await read()).toBeNull()
+    fs.writeFileSync(native, fixture.binary)
+    expect(await read()).toBe(release)
+    writeInstalledLayout(fixture, '1.0.1')
+    expect(await read()).toBeNull()
+  })
+
+  it('does not attribute a different launcher or a hard-linked binary to the selected Grok package', async () => {
+    const { fixture, options, command, native } = npmEntry(version)
+    const foreign = path.join(fixture.root, 'foreign')
+    fs.copyFileSync(native, foreign)
+    expect(await readGrokLocalVersionForExecutable(foreign, options)).toBeNull()
+    fs.linkSync(native, path.join(fixture.root, 'second-link'))
+    expect(await readGrokLocalVersionForExecutable(command, options)).toBeNull()
+  })
 
   it('accepts an install byte-identical to the verified package and adds the missing agent link', async () => {
     const fixture = createFixture()

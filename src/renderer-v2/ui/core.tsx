@@ -1,11 +1,10 @@
 import { forwardRef, useEffect, useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
-import { Archive, ChevronDown, FolderOpen, MoreHorizontal, RefreshCw } from 'lucide-react';
+import { Archive, ChevronDown, FolderOpen, Info, MoreHorizontal, RefreshCw } from 'lucide-react';
 import { toolKindLabels, tools } from '../registry/tools';
 import { antigravityTools, clientConnections } from '../registry/clients';
 import { statuses } from '../registry/status';
 import { BrandIcon, Kbd, type ToolId } from './brand';
 import { Menu, type MenuItem, type MenuNote } from './floating';
-import { m, resolveMotionSpring, useInsideMotionRoot } from './motion';
 import { cx, iconSize, useBalanceTier, useUiText, type BaseProps, type Icon, type Size, type Tone } from './shared';
 
 export type ButtonProps = BaseProps & Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'className' | 'style' | 'color'> & {
@@ -45,12 +44,45 @@ export function ToolRow({ tool, status, version, route, model, modelHint, detail
 }
 // v4 首页的工具卡片：上面图标、名字和「厂商 · 种类」，中间一两行说明，底下左边一块牌子（来源、状态），右边按钮和「…」。
 // 底下那一行是弹性排开的：牌子可以缩、超长就省略号，按钮排在它后面，两者永远不叠（批 04 修的就是工具行里这个叠字）。
-export function ToolCard({ tool, meta, metaTone, metaTitle, link, badge, actions, menu, menuLabel, progress, off, testId }: BaseProps & { tool: ToolId; meta: ReactNode; metaTone?: 'warn' | 'bad'; metaTitle?: string; link?: ReactNode; badge?: ReactNode; actions?: ReactNode; menu?: Array<MenuItem | MenuNote | 'divider'>; menuLabel?: string; progress?: number; off?: boolean }) {
+/** Only offer disclosure for text that actually wraps past the preview.
+ * Keeping the text mounted preserves selection and the card's accessible description. */
+function ToolCardDetail({ name, meta, tone, title }: { name: string; meta: ReactNode; tone?: 'warn' | 'bad'; title?: string }) {
+  const text = useRef<HTMLSpanElement>(null);
+  const id = useId();
+  const [shown, setShown] = useState<ReactNode>(null);
+  const expanded = shown !== null && shown === meta;
+  const [clipped, setClipped] = useState(false);
+  useLayoutEffect(() => {
+    const node = text.current;
+    if (!node || expanded) return;
+    const measure = () => {
+      if (node.clientWidth) setClipped(node.scrollHeight > node.clientHeight + 1);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [expanded, meta]);
+  const t = useUiText();
+  return <div className="xm-tool-card-detail" data-expanded={expanded || undefined}>
+    <span className={cx('xm-tool-card-text', tone && 'xm-tone-' + tone)} ref={text} id={id} title={title}>{meta}</span>
+    {(clipped || expanded) && <button type="button" aria-controls={id} aria-expanded={expanded}
+      aria-label={`${t(expanded ? 'collapse' : 'expand')} ${name} 详情`} onClick={() => setShown(expanded ? null : meta)}>
+      <ChevronDown size={15} aria-hidden="true" />
+    </button>}
+  </div>;
+}
+
+export function ToolCard({ tool, installed, busy, connection, meta, metaTone, metaTitle, link, badge, actions, menu, menuLabel, progress, off, testId }: BaseProps & { tool: ToolId; installed?: boolean; busy?: boolean; connection?: MenuItem; meta: ReactNode; metaTone?: 'warn' | 'bad'; metaTitle?: string; link?: ReactNode; badge?: ReactNode; actions?: ReactNode; menu?: Array<MenuItem | MenuNote | 'divider'>; menuLabel?: string; progress?: number; off?: boolean }) {
   const definition = tools.find(item => item.id === tool) ?? clientConnections.find(item => item.id === tool) ?? antigravityTools.find(item => item.id === tool); const t = useUiText(); const name = definition?.name ?? tool; const moreLabel = menuLabel ?? (/[\u4e00-\u9fff]$/.test(name) ? name : name + ' ') + t('more');
-  return <section className={cx('xm-tool-card', off && 'is-off')} data-testid={testId} data-installed={off ? 'false' : 'true'}>
-    <div className="xm-tool-card-head"><BrandIcon tool={tool} size={40} variant="tile" /><div><strong>{name}</strong>{definition && <small>{definition.vendor + ' · ' + toolKindLabels[definition.kind]}</small>}</div></div>
-    <div className="xm-tool-card-meta"><span className={cx('xm-tool-card-text', metaTone && 'xm-tone-' + metaTone)} title={metaTitle}>{meta}</span>{link}</div>
-    <div className="xm-tool-card-foot">{typeof progress === 'number' ? <div className="xm-tool-card-progress"><Progress value={progress} /><span>{Math.round(progress) + '%'}</span></div> : badge && <div className="xm-tool-card-badge">{badge}</div>}<div className="xm-tool-card-actions">{actions}{menu && <Menu items={menu} label={moreLabel} anchor={<Button size="sm" icon={MoreHorizontal} variant="ghost" aria-label={moreLabel} title={moreLabel} />} />}</div></div>
+  return <section className={cx('xm-tool-card', off && 'is-off')} data-testid={testId} data-installed={installed ?? !off} data-tone={metaTone} aria-busy={busy || undefined}>
+    <div className="xm-tool-card-head"><BrandIcon tool={tool} size={40} variant="tile" /><div><strong>{name}</strong>{definition && <small>{definition.vendor + ' · ' + toolKindLabels[definition.kind]}</small>}</div>
+      {connection && <button type="button" className="xm-tool-card-info" title={connection.label} aria-label={name + ' ' + connection.label}
+        aria-haspopup="dialog" data-testid={`tool-${tool}-connection`} onClick={connection.onSelect}><Info size={15} aria-hidden="true" /></button>}
+    </div>
+    <div className="xm-tool-card-meta"><ToolCardDetail name={name} meta={meta} tone={metaTone} title={metaTitle} />{link}</div>
+    <div className="xm-tool-card-foot">{typeof progress === 'number' ? <div className="xm-tool-card-progress"><Progress value={progress} /><span>{Math.round(progress) + '%'}</span></div> : badge && <div className="xm-tool-card-badge">{badge}</div>}<div className="xm-tool-card-actions">{actions}{menu && <Menu items={connection ? [...menu, 'divider', connection] : menu} label={moreLabel} anchor={<Button size="sm" icon={MoreHorizontal} variant="ghost" aria-label={moreLabel} title={moreLabel} />} />}</div></div>
   </section>;
 }
 export function SessionRow({ tool, title, path, model, count, when, archived, onOpen, testId }: BaseProps & { tool: ToolId; title: string; path: string; model: string; count: number; when: string; archived?: boolean; onOpen: () => void }) {
@@ -62,7 +94,6 @@ export function SessionRow({ tool, title, path, model, count, when, archived, on
 type Choice = { value: string; label: string; icon?: Icon; disabled?: boolean; title?: string; panelId?: string; leading?: ReactNode; meta?: ReactNode };
 function Choices({ options, value, onChange, testId, kind, variant, label, activation = kind === 'tabs' ? 'manual' : 'automatic' }: BaseProps & { options: Choice[]; value: string; onChange: (value: string) => void; kind: 'segment' | 'tabs'; variant?: 'underline' | 'pill'; label?: string; activation?: 'manual' | 'automatic' }) {
   const refs = useRef<Array<HTMLButtonElement | null>>([]); const trackRef = useRef<HTMLDivElement>(null); const baseId = useId();
-  const insideMotion = useInsideMotionRoot();
   const [indicator, setIndicator] = useState<{ left: number; width: number } | null>(null);
   const [animated, setAnimated] = useState(false);
   const selected = options.findIndex(item => item.value === value && !item.disabled);
@@ -86,11 +117,8 @@ function Choices({ options, value, onChange, testId, kind, variant, label, activ
     return () => { if (frame) window.cancelAnimationFrame(frame); observer.disconnect(); };
   }, [activeIndex, options.length, variant, animated]);
   const gliding = indicator !== null;
-  const spring = animated ? resolveMotionSpring('glide') : { duration: 0 };
-  const indicatorNode = insideMotion
-    ? <m.span className="xm-choice-indicator" aria-hidden="true" initial={false} animate={indicator ? { x: indicator.left, width: indicator.width } : undefined} transition={spring} />
-    : <span className="xm-choice-indicator" aria-hidden="true" style={indicator ? { transform: `translate3d(${indicator.left}px, 0, 0)`, width: indicator.width } : undefined} />;
-  return <div ref={trackRef} className={cx('xm-' + kind, kind === 'tabs' && variant === 'pill' && 'xm-tabs-pill')} data-gliding={gliding ? 'true' : undefined} data-glide-animated={animated && !insideMotion ? 'true' : undefined} role={kind === 'tabs' ? 'tablist' : 'group'} aria-label={label} data-testid={testId}>{indicatorNode}{options.map(({ value: itemValue, label: itemLabel, icon: Icon, disabled, title, panelId, leading, meta }, index) => <button id={baseId + '-' + index} className={itemValue === value ? 'is-active' : ''} ref={node => { refs.current[index] = node; }} disabled={disabled} title={title} key={itemValue} tabIndex={index === entry ? 0 : -1} aria-selected={kind === 'tabs' ? itemValue === value : undefined} aria-pressed={kind === 'segment' ? itemValue === value : undefined} aria-controls={panelId} onClick={() => onChange(itemValue)} onKeyDown={event => {
+  const indicatorNode = <span className="xm-choice-indicator" aria-hidden="true" style={indicator ? { transform: `translate3d(${indicator.left}px, 0, 0)`, width: indicator.width } : undefined} />;
+  return <div ref={trackRef} className={cx('xm-' + kind, kind === 'tabs' && variant === 'pill' && 'xm-tabs-pill')} data-gliding={gliding ? 'true' : undefined} data-glide-animated={animated ? 'true' : undefined} role={kind === 'tabs' ? 'tablist' : 'group'} aria-label={label} data-testid={testId}>{indicatorNode}{options.map(({ value: itemValue, label: itemLabel, icon: Icon, disabled, title, panelId, leading, meta }, index) => <button id={baseId + '-' + index} className={itemValue === value ? 'is-active' : ''} ref={node => { refs.current[index] = node; }} disabled={disabled} title={title} key={itemValue} tabIndex={index === entry ? 0 : -1} aria-selected={kind === 'tabs' ? itemValue === value : undefined} aria-pressed={kind === 'segment' ? itemValue === value : undefined} aria-controls={panelId} onClick={() => onChange(itemValue)} onKeyDown={event => {
     if (event.nativeEvent.isComposing || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault(); const enabled = options.map((item, i) => item.disabled ? -1 : i).filter(i => i >= 0); const current = enabled.indexOf(index);
     const next = event.key === 'Home' ? enabled[0] : event.key === 'End' ? enabled[enabled.length - 1] : enabled[(current + (event.key === 'ArrowRight' ? 1 : -1) + enabled.length) % enabled.length];
@@ -113,7 +141,7 @@ export function Empty({ icon: Icon, title, description, action, testId }: BasePr
 }
 export function Progress({ value, tone = 'accent', label, testId }: BaseProps & { value: number; tone?: Tone; label?: ReactNode }) {
   const safeValue = Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0; const labelId = useId(); const t = useUiText();
-  return <div className="xm-progress" data-testid={testId}><div className="xm-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={safeValue} aria-labelledby={label ? labelId : undefined} aria-label={label ? undefined : t('progress')}><div className={'xm-progress-bar xm-tone-' + tone} style={{ width: safeValue + '%' }} /></div>{label && <span id={labelId}>{label}</span>}</div>;
+  return <div className="xm-progress" data-testid={testId}><div className="xm-progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={safeValue} aria-labelledby={label ? labelId : undefined} aria-label={label ? undefined : t('progress')}><div className={'xm-progress-bar xm-tone-' + tone} style={{ width: `${safeValue}%` }} /></div>{label && <span id={labelId}>{label}</span>}</div>;
 }
 export function Skeleton({ rows = 3, testId }: BaseProps & { rows?: number }) {
   const t = useUiText();

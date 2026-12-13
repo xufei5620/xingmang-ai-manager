@@ -28,6 +28,7 @@ const codexFatalTomlErrors = [
   'Unterminated string',
   'Unterminated multi-line string',
   'Key without value',
+  'Empty bare keys are not allowed',
   'Key ended without value',
   'Invalid character, expected "="',
   'Unknown character',
@@ -119,6 +120,107 @@ function stringEnd(text: string, start: number): number {
     }
   }
   return text.length
+}
+
+// TOML 内联表不能在后面追加 [model_providers.新服务]。只展开最外层，保留用户原来的
+// 表项、注释和引号。调用方必须重新解析整份文件，核对展开前后、合并前后的内容。
+export function expandInlineCodexProviders(source: string): string | null {
+  const start = /^[ \t]*(?:model_providers|"model_providers"|'model_providers')[ \t]*=[ \t]*\{/m.exec(source)
+  if (!start) return null
+  const newline = source.includes('\r\n') ? '\r\n' : '\n'
+  const entries: string[] = []
+  let from = start.index + start[0].length
+  let depth = 0
+  for (let index = from; index < source.length; index += 1) {
+    const char = source[index]
+    if (char === '"' || char === "'") {
+      index = stringEnd(source, index) - 1
+    } else if (char === '#') {
+      index = source.indexOf('\n', index)
+      if (index === -1) return null
+    } else if (char === '}' && depth === 0) {
+      entries.push(source.slice(from, index))
+      const nextLine = source.indexOf('\n', index)
+      const end = nextLine === -1 ? source.length : nextLine + 1
+      const tail = source.slice(index + 1, end).trimEnd()
+      const rest = source.slice(0, start.index) + source.slice(end)
+      const prefix = rest && !rest.endsWith('\n') ? rest + newline : rest
+      return prefix + '[model_providers]' + tail + newline + entries.join(newline).trim() + newline
+    } else if (char === '[' || char === '{') {
+      depth += 1
+    } else if (char === ']' || char === '}') {
+      depth -= 1
+    } else if (char === ',' && depth === 0) {
+      entries.push(source.slice(from, index).trimEnd())
+      from = index + 1
+    }
+  }
+  return null
+}
+
+// 仅在旧解析器失败时兼容 TOML 1.1。只折叠花括号内、字符串外的换行和注释，
+// 只在基本字符串中换等价转义。原文单独保留，绝不把这份临时解析输入写回磁盘。
+function compatibleToml(text: string): string {
+  const output: string[] = []
+  let depth = 0
+  let start = 0
+  let index = 0
+  while (index < text.length) {
+    const char = text[index]
+    if (char === '"' || char === "'") {
+      const end = stringEnd(text, index)
+      if (char === '"') {
+        const token = text.slice(index, end)
+        const converted = token.replace(/\\(?:x[\da-fA-F]{2}|[\s\S])/g, (escape) => {
+          if (escape === '\\e') return '\\u001B'
+          if (escape.length === 4) return '\\u00' + escape.slice(2)
+          return escape
+        })
+        if (token !== converted) {
+          output.push(text.slice(start, index), converted)
+          start = end
+        }
+      }
+      index = end
+      continue
+    }
+    if (char === '#') {
+      const newline = text.indexOf('\n', index)
+      if (newline === -1) break
+      if (depth > 0) {
+        output.push(text.slice(start, index), ' ')
+        start = newline + 1
+      }
+      index = newline + 1
+      continue
+    }
+    if (char === '{') depth += 1
+    if (char === '}') depth -= 1
+    if (depth > 0 && char === '\n') {
+      output.push(text.slice(start, text[index - 1] === '\r' ? index - 1 : index), ' ')
+      start = index + 1
+    }
+    index += 1
+  }
+  return output.length ? output.join('') + text.slice(start) : text
+}
+
+export const unsupportedCodexToml = '星芒暂时无法安全合并这份 TOML 写法。请先备份 config.toml，再将跨行内联表改为独立表，或将混合类型数组改为兼容写法后重试。'
+
+export function parseCodexToml(text: string): Record<string, unknown> {
+  try {
+    return TOML.parse(text)
+  } catch (original) {
+    if (forbiddenCharacters.test(text)) throw original
+    const compatible = compatibleToml(text)
+    if (compatible === text) throw original
+    try {
+      return TOML.parse(compatible)
+    } catch {
+      // The original failure carries the correct line number. Never expose parser excerpts.
+      throw original
+    }
+  }
 }
 
 // 救回来时最多去掉几处。再多就不像是写坏了几行，是整份都坏了，照旧整份重建。

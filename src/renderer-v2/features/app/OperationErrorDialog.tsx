@@ -6,6 +6,7 @@ import type { ToolId } from '../tools/model'
 import { buildSupportBundle, type SupportFailure, type SupportIdentityInput } from './SupportIdentity'
 
 export interface OperationFailure {
+  currentLogin?: () => boolean
   message: string
   /** retry is present only where the failed work is still re-runnable, so the dialog never offers a button that leads nowhere. */
   retry?: () => void

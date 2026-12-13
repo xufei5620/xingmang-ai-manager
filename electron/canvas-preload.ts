@@ -69,9 +69,9 @@ const channels = {
   cancelCloseTasks: 'canvas-host:cancel-close-tasks',
 } as const
 
-// Mirrors desktopCanvasCapabilities in canvas-contract.ts (I7); the preload
-// test loads this file and deep-compares the two. Answered here rather than
-// over IPC: it is a constant, so it opens no main-process entry point.
+// I7: a frozen subset of desktopCanvasCapabilities. The main process also
+// checks the installed build before accepting an export session.
+const timelineReady = typeof process !== 'undefined' && process.argv.includes('--xm-canvas-timeline-v1')
 const capabilities = deepFreeze({
   contractVersion: 1,
   host: 'desktop',
@@ -98,8 +98,8 @@ const capabilities = deepFreeze({
     agentExecution: false,
     byteUpload: true,
     promptPresetGroups: false,
-    timelineDock: true,
-    localCompose: true,
+    timelineDock: timelineReady,
+    localCompose: timelineReady,
   },
   imageCandidates: { maximum: 4 },
   videoCandidates: { maximum: 1 },

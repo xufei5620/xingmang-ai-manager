@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { windowsSystemExecutable } from './command-runner'
 import {
@@ -426,6 +427,77 @@ describe('createCliTerminalAccess', () => {
     return { source: 'npm' as const, npmPrefix: prefix }
   }
 
+  it('never adds or removes a different profile through Grok terminal access', async () => {
+    const bin = 'C:\\Users\\Ann\\.grok\\bin'
+    const ensureUserPath = vi.fn(async () => 'added' as const)
+    const removeUserPath = vi.fn(async () => 'removed' as const)
+    const access = createCliTerminalAccess({
+      platform: 'win32', executionMode: 'same-user', grokUserBin: bin,
+      isManaged: () => false, ensureUserPath, removeUserPath,
+    })
+    fc.assert(fc.property(fc.uuid(), id => {
+      const other = path.win32.join('C:\\Users', id, '.grok', 'bin')
+      access.prepareGrok(path.win32.join(other, 'grok.exe'))
+      access.forgetUserPath('grok', other)
+    }))
+    access.prepareGrok(path.win32.join(bin, 'grok.exe'))
+    await vi.waitFor(() => expect(ensureUserPath).toHaveBeenCalledWith(bin, true))
+    expect(ensureUserPath).toHaveBeenCalledTimes(1)
+    expect(removeUserPath).not.toHaveBeenCalled()
+  })
+
+  it('checks the user registry again after a Grok reinstall even with an inherited PATH entry', async () => {
+    const directory = 'C:\\Users\\Ann\\.grok\\bin'
+    const runPowerShell = vi.fn(async () => 'added')
+    await expect(ensureDirectoryOnWindowsUserPath(directory, {
+      grok: true, inheritedPath: directory, runPowerShell,
+    })).resolves.toBe('added')
+    expect(runPowerShell).toHaveBeenCalledWith(buildEnsureUserPathScript(true), expect.objectContaining({ XINGMANG_ADD_PATH: directory }))
+  })
+
+  it('only records newly appended Grok entries and requires unchanged unique ownership for removal', () => {
+    const add = buildEnsureUserPathScript(true)
+    const remove = buildRemoveUserPathScript(true)
+    expect(add.indexOf('Test-ListsTarget $raw')).toBeLessThan(add.indexOf('SetValue("AddedGrokBin"'))
+    expect(add.indexOf('SetValue("Path"')).toBeLessThan(add.indexOf('SetValue("AddedGrokBin"'))
+    expect(remove).toContain('GetValue("AddedGrokBin", "") -cne $target')
+    expect(remove).toContain('$item -cne $target')
+    expect(remove.indexOf('$hits -ne 1')).toBeLessThan(remove.indexOf('SetValue("Path"'))
+    expect(buildEnsureUserPathScript()).not.toContain('AddedGrokBin')
+  })
+
+  it('skips native Grok PATH changes under a trusted-only token', async () => {
+    const bin = 'C:\\Users\\Ann\\.grok\\bin'
+    const ensureUserPath = vi.fn()
+    const removeUserPath = vi.fn()
+    const access = createCliTerminalAccess({ platform: 'win32', executionMode: 'trusted-only', grokUserBin: bin, isManaged: () => false, ensureUserPath, removeUserPath })
+    access.prepareGrok(path.win32.join(bin, 'grok.exe'))
+    access.forgetUserPath('grok', bin)
+    await Promise.resolve()
+    expect(ensureUserPath).not.toHaveBeenCalled()
+    expect(removeUserPath).not.toHaveBeenCalled()
+  })
+
+  it('limits native Grok terminal access to the verified user bin and sequences removal after the pending add', async () => {
+    const bin = 'C:\\Users\\Ann\\.grok\\bin'
+    const events: string[] = []
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    const access = createCliTerminalAccess({
+      platform: 'win32', executionMode: 'same-user', isManaged: () => false, grokUserBin: bin,
+      ensureUserPath: async directory => { await held; events.push(directory); return 'added' },
+      removeUserPath: async directory => { events.push('remove:' + directory); return 'removed' },
+    })
+    access.forgetUserPath('grok', 'C:\\other')
+    access.prepareGrok(path.win32.join(bin, 'grok.exe'))
+    access.forgetUserPath('grok', bin)
+    await Promise.resolve()
+    release()
+    await vi.waitFor(() => expect(events).toEqual([bin, 'remove:' + bin]))
+    await access.prepareGrok('C:\\other\\grok.exe')
+    expect(events).toHaveLength(2)
+  })
+
   it('sweeps the shims of detected installs once, without touching PATH', async () => {
     const prefix = npmPrefixWithShims('claude', 'codex')
     const ensureUserPath = vi.fn(async () => 'added' as const)
@@ -667,7 +739,7 @@ describe('createCliTerminalAccess', () => {
     ]
     for (const removeUserPath of failures) {
       const log = vi.fn()
-      const access = createCliTerminalAccess({ platform: 'win32', executionMode: 'trusted-only', isManaged: () => false, removeUserPath, log })
+      const access = createCliTerminalAccess({ platform: 'win32', executionMode: 'same-user', isManaged: () => false, removeUserPath, log })
 
       expect(() => access.forgetUserPath('grok', 'C:\\Users\\Ann\\.grok\\bin')).not.toThrow()
       await vi.waitFor(() => expect(log).toHaveBeenCalledWith('warn', 'cli.user-path.remove-failed', expect.any(String), {

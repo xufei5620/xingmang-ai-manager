@@ -1,44 +1,30 @@
-/* 「创作」页（融合第 1 步）：起始页上「从这里开始」的卡，和右边换上去的那一块（一条视频的工作台、一个画布项目的卡）。
-   左边那一列和对话那一半的样式在 features/chat/chat.css。颜色全用令牌，深浅两套自己跟着换。 */
-.create-start { display: grid; gap: calc(10px - var(--chat-start-squeeze, 0px) / 50); }
-/* 升级上来的客户头一次进来，起始页最上面多一条「已合并至此页」的提示，几张卡又被挤到输入框后面（820 高时露不全，
-   740、680 挡掉一截）。有这条提示时按 900 起算收紧，上限同 chat.css 里那条；光收留白还差几十像素，提示本身的上下留白
-   和标志也跟着收。卡里的留白和图标在下面 .create-card 里随同一个量收，没有提示时窗口矮也一样受益。
-   上下的留白和几段之间的间距比没有提示时收得更狠：680 高时只剩十几像素的余量，提示那句话、卡上那段说明换个字体多折
-   一行（约 19 像素）就又挡住了（CI 的 Chromium 上就是这样），所以至少留出两行的量。 */
-.chat-messages:has(> .xm-notice + .chat-empty[data-start='true']) { --chat-start-squeeze: clamp(0px, calc(900px - 100vh), 200px); padding-block: calc(24px - var(--chat-start-squeeze) / 10); gap: calc(22px - var(--chat-start-squeeze) / 12); }
-.chat-messages:has(> .xm-notice + .chat-empty[data-start='true']) > .chat-empty { padding-bottom: calc(4px - var(--chat-start-squeeze) / 50); gap: calc(10px - var(--chat-start-squeeze) / 30); }
-.chat-messages:has(> .xm-notice + .chat-empty[data-start='true']) > .chat-empty h2 { margin-top: calc(4px - var(--chat-start-squeeze) / 50); }
-.chat-messages:has(> .xm-notice + .chat-empty[data-start='true']) > .create-start { gap: calc(10px - var(--chat-start-squeeze) / 40); }
-.chat-messages:has(> .xm-notice + .chat-empty[data-start='true']) > .chat-empty .xm-logo { height: calc(44px - var(--chat-start-squeeze) / 8); }
-.chat-messages:has(> .xm-notice + .chat-empty[data-start='true']) > .xm-notice { padding-block: calc(14px - var(--chat-start-squeeze) / 20) calc(12px - var(--chat-start-squeeze) / 20); }
-/* 标题下面的三个入口（全面方案第 30 件）多占了一行：有提示时它们的上下留白和图标也收得更狠，680 高时卡下面还留出两行多的余量。 */
-.chat-messages:has(> .xm-notice + .chat-empty[data-start='true']) .chat-start-modes { margin-top: calc(8px - var(--chat-start-squeeze) / 25); }
-.chat-messages:has(> .xm-notice + .chat-empty[data-start='true']) .chat-start-mode { padding-block: calc(12px - var(--chat-start-squeeze) / 20); }
-.chat-messages:has(> .xm-notice + .chat-empty[data-start='true']) .chat-start-mode-icon { width: calc(34px - var(--chat-start-squeeze) / 20); height: calc(34px - var(--chat-start-squeeze) / 20); }
-.create-start-label { color: var(--text-3); font-size: 12px; text-align: center; }
-.create-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
-/* 历史账号做不了视频，只剩「在画布中分步创作」一张：拉满整行像一条横幅，跟三张并排时一张一样宽、放在中间。 */
-.create-cards:has(> .create-card:only-child) { grid-template-columns: minmax(200px, calc((100% - 20px) / 3)); justify-content: center; }
-.create-card { position: relative; overflow: hidden; display: grid; align-content: start; gap: calc(6px - var(--chat-start-squeeze, 0px) / 100); min-width: 0; padding: calc(14px - var(--chat-start-squeeze, 0px) / 25); border: 0; border-radius: 13px; corner-shape: squircle; background: var(--panel-solid); box-shadow: inset 0 0 0 1px var(--surface-hairline), var(--surface-card-shadow); color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: background var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
-.create-card::before { content: ''; position: absolute; inset: 0; pointer-events: none; background: radial-gradient(240px 110px at 0% 0%, var(--glow), transparent 72%); opacity: 0; transition: opacity var(--motion-fast) var(--ease-standard); }
-.create-card > * { position: relative; z-index: 1; }
-.create-card:hover { background: color-mix(in srgb, var(--panel-solid) 86%, var(--soft)); box-shadow: inset 0 0 0 1px var(--soft-line), var(--surface-card-hover-shadow); transform: translateY(var(--hover-lift)); }
-.create-card:hover::before, .create-card:focus-visible::before { opacity: 1; }
-.create-card:active { transform: scale(var(--press-scale)); }
-.create-card-arrow { position: absolute; top: 13px; right: 13px; z-index: 1; display: inline-grid; place-items: center; color: var(--text-3); opacity: .34; transition: opacity var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
-.create-card:hover .create-card-arrow, .create-card:focus-visible .create-card-arrow { opacity: 1; color: var(--gold-tx); transform: translateX(3px); }
-.create-card[data-opens='true']:hover .create-card-arrow, .create-card[data-opens='true']:focus-visible .create-card-arrow { transform: translate(2px, -2px); }
-.create-card-icon { display: grid; place-items: center; width: calc(32px - var(--chat-start-squeeze, 0px) / 16); height: calc(32px - var(--chat-start-squeeze, 0px) / 16); margin-bottom: calc(2px - var(--chat-start-squeeze, 0px) / 100); border-radius: 9px; corner-shape: squircle; background: radial-gradient(circle at 28% 22%, color-mix(in srgb, var(--gold) 20%, transparent), var(--soft) 78%); box-shadow: inset 0 0 0 1px var(--soft-line), 0 2px 8px -4px var(--glow); color: var(--gold); transition: transform var(--motion-fast) var(--ease-spring), box-shadow var(--motion-fast) var(--ease-standard); }
-.create-card:hover .create-card-icon { transform: scale(1.05); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--gold) 48%, transparent), 0 4px 12px -4px var(--glow); }
-.create-card > strong { padding-right: 18px; font-size: 13.5px; font-weight: 600; }
-.create-card > span:not(.create-card-icon):not(.create-card-arrow) { color: var(--text-2); font-size: 12px; line-height: 1.6; }
-.create-card > small { display: inline-flex; align-items: center; gap: 3px; color: var(--text-3); font-size: 11px; }
-.create-card > small > svg { transition: transform var(--motion-fast) var(--ease-spring), color var(--motion-fast) var(--ease-standard); }
-.create-card:hover > small > svg { color: var(--gold-tx); transform: translate(1.5px, -1.5px); }
+/* 直接进入分步编辑；只在用户点击新建时创建工程。 */
+.create-start { flex: none; }
+.create-cards { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 10px; }
+.create-cards:has(> .create-card:only-child) { grid-template-columns: minmax(0, calc((100% - 20px) / 3)); justify-content: center; }
+.create-card {
+  display: grid; align-content: center; grid-template-columns: auto minmax(0, 1fr); gap: 3px 12px; text-align: left;
+  border: 0; border-radius: 10px; padding: 14px 16px; min-width: 0;
+  background: var(--panel-2); color: var(--text); font: inherit; cursor: pointer;
+  transition: background-color var(--motion-fast) var(--ease-standard);
+}
+.create-card:hover, .create-card:focus-visible { background-color: var(--line-2); }
+.create-card:active { background: var(--soft); }
+.create-card-icon { grid-row: 1 / 3; width: clamp(38px, 4vw, 54px); align-self: center; color: var(--info-tx); }
+.create-card[data-opens] .create-card-icon { color: var(--gold-tx); }
+.create-cards:has(.create-card:nth-child(3)) .create-card { padding-inline: 10px; gap: 2px 8px; }
+.create-cards:has(.create-card:nth-child(3)) .create-card-icon { width: 36px; }
+.create-card > strong { display: flex; align-items: center; gap: 4px; font-size: var(--font-body); font-weight: 600; }
+.create-card > strong > svg { color: var(--text-2); }
+.create-card-detail { color: var(--text-2); font-size: var(--font-small); line-height: 1.5; }
+.create-card-detail small { display: inline; font-size: inherit; }
+.create-card[data-opens] small::before { content: ' · '; }
+@media (height < 660px) {
+  .create-card { gap: 1px 8px; padding: 6px 10px; }
+}
 
 /* 视频工作台：还是「想法」「分镜」「合成视频」三张卡，在右边这一栏里自己滚。 */
-.create-studio { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 24px 24px; scrollbar-width: thin; }
+.create-studio { flex: 1; min-height: 0; overflow-y: auto; padding: clamp(8px, 4vh - 14px, 18px) clamp(12px, 3vw - 16px, 24px) 24px; scroll-padding-block: 8px; scrollbar-width: thin; }
 .create-studio > .v2-page { max-width: 1000px; margin: 0 auto; }
 
 /* 画布项目：更有层次的封面卡片 + 作品网格 + 轻柔的操作说明条。 */
@@ -70,8 +56,8 @@
 .create-library-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
 .create-library-tools .xm-search { flex: 1; min-width: 180px; max-width: 280px; margin-left: auto; }
 .create-library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 14px 12px; }
-.create-library-tile { display: grid; gap: 7px; min-width: 0; padding: 6px 6px 8px; border: 0; border-radius: 13px; corner-shape: squircle; background: var(--panel-solid); box-shadow: var(--surface-card-shadow), inset 0 0 0 1px var(--surface-hairline); color: inherit; font: inherit; text-align: left; cursor: pointer; transition: transform var(--motion-fast) var(--ease-spring), box-shadow var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard); }
-.create-library-thumb { position: relative; display: grid; place-items: center; aspect-ratio: 1; overflow: hidden; border-radius: 9px; corner-shape: squircle; background: radial-gradient(circle at 30% 25%, var(--panel-2), var(--panel-hover)); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-3); transition: box-shadow var(--motion-fast) var(--ease-standard); }
+.create-library-tile { display: grid; gap: 7px; min-width: 0; padding: 4px 4px 8px; border: 0; border-radius: 13px; corner-shape: squircle; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; transition: transform var(--motion-fast) var(--ease-spring), box-shadow var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard); }
+.create-library-thumb { position: relative; display: grid; place-items: center; aspect-ratio: 4 / 3; overflow: hidden; border-radius: 9px; corner-shape: squircle; background: radial-gradient(circle at 30% 25%, var(--panel-2), var(--panel-hover)); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-3); transition: box-shadow var(--motion-fast) var(--ease-standard); }
 .create-library-thumb > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transition: transform var(--motion-glide) var(--ease-spring); }
 .create-library-thumb > b { position: absolute; z-index: 2; left: 6px; bottom: 6px; display: inline-flex; align-items: center; gap: 3px; padding: 2px 6px; border-radius: 6px; background: color-mix(in srgb, var(--win) 78%, transparent); backdrop-filter: var(--overlay-blur); color: var(--text); box-shadow: inset 0 0 0 1px var(--line-2); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; transition: opacity var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
 .create-library-thumb > i { position: absolute; z-index: 3; top: 6px; right: 6px; display: grid; place-items: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 10px; background: var(--text); color: var(--bg); font-size: 11px; font-style: normal; font-weight: 600; }
@@ -85,18 +71,17 @@
 .create-library-tile:focus-visible { outline: none; box-shadow: inset 0 0 0 1.5px var(--focus), var(--surface-card-hover-shadow); }
 .create-library-tile[aria-pressed='true'] { box-shadow: inset 0 0 0 1.5px var(--gold), var(--surface-card-hover-shadow); }
 .create-library-tile[aria-pressed='true'] .create-library-thumb { box-shadow: inset 0 0 0 1px var(--soft-line); }
-.create-library-tile > small { padding: 0 3px; overflow: hidden; color: var(--text-2); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; transition: color var(--motion-fast) var(--ease-standard); }
+.create-library-tile > small { padding: 0 3px; overflow: hidden; color: var(--text-2); font-size: var(--font-small); text-overflow: ellipsis; white-space: nowrap; transition: color var(--motion-fast) var(--ease-standard); }
 .create-library-tile:hover > small { color: var(--text); }
 .create-library-more { display: flex; justify-content: center; }
-.create-library-empty { display: grid; justify-items: center; gap: 12px; padding: 56px 28px; border: 1px dashed var(--line-2); border-radius: 16px; corner-shape: squircle; background: radial-gradient(360px 140px at 50% 0%, var(--accent-soft), transparent 72%), var(--panel-2); color: var(--text-2); font-size: 13.5px; line-height: 1.65; text-align: center; }
+.create-library-empty { display: grid; justify-items: center; gap: 12px; padding: clamp(28px, 10vh, 80px) 28px; color: var(--text-2); font-size: var(--font-body); line-height: 1.65; text-align: center; }
 .create-library-empty-icon { display: grid; place-items: center; width: 48px; height: 48px; border-radius: 14px; corner-shape: squircle; background: var(--soft); box-shadow: inset 0 0 0 1px var(--soft-line), var(--surface-card-shadow); color: var(--gold); }
 .create-library-empty > p { margin: 0; max-width: 36ch; }
-:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(.create-card, .create-card::before, .create-card-icon, .create-card-arrow, .create-card > small > svg, .create-library-tile, .create-library-thumb > img, .create-library-overlay, .create-library-thumb > b) { transition: none; transform: none; }
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(.create-card, .create-library-tile, .create-library-thumb > img, .create-library-overlay, .create-library-thumb > b) { transition: none; transform: none; }
 :root:is(.hc, [data-contrast='high']) .create-card { box-shadow: inset 0 0 0 1px var(--line-2); }
-:root:is(.hc, [data-contrast='high']) .create-card::before { display: none; }
 :root:is(.hc, [data-contrast='high']) .create-library-overlay { background: none; }
 @media (forced-colors: active) {
-  .create-card::before, .create-library-overlay { display: none; }
+  .create-library-overlay { display: none; }
 }
 /* 点开一件：大图或能直接放的视频。 */
 /* 大图和视频最高多少：窗口矮的时候要让出弹窗的顶边（--dialog-top，弹窗自己定的）和标题、出处、按钮那几行（合起来约 240），
@@ -109,7 +94,8 @@
 .create-library-media > p { margin: 0; padding: 24px; color: var(--text-3); font-size: 13px; text-align: center; }
 /* 图片能做的事有五件（加了「变清晰」），640 宽的框一行放不下时折到第二行，不往左溢出框外。 */
 .xm-dialog[data-testid='create-library-detail'] > .xm-modal-content > footer { flex-wrap: wrap; }
-.create-library-origin { display: flex; margin-top: 10px; }
+/* 弹窗正文已给了 14px 间距，来源按钮再加上边距会让短窗口多滚一截。 */
+.create-library-origin { display: flex; }
 /* 选择框里的那一份：框自己滚。 */
 .create-library-picker { display: grid; align-content: start; gap: 14px; min-height: 240px; }
 .create-library-picker .create-library-grid { grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); }

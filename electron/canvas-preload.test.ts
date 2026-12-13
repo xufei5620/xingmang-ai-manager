@@ -85,9 +85,18 @@ describe('canvas sandbox preload', () => {
     ])
   })
 
+  it('keeps the timeline and local composition off without the explicit desktop build signal', () => {
+    const invoke = vi.fn(async () => null)
+    for (const globals of [{}, { process: { argv: ['--xm-canvas-timeline-v1=false'] } }]) {
+      const bridge = loadCanvasBridge(invoke, undefined, globals)
+      expect(bridge.capabilities()).toMatchObject({ features: { timelineDock: false, localCompose: false, byteUpload: true } })
+    }
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
   it('answers capabilities from a frozen copy of the contract without touching IPC', () => {
     const invoke = vi.fn(async () => null)
-    const bridge = loadCanvasBridge(invoke)
+    const bridge = loadCanvasBridge(invoke, undefined, { process: { argv: ['--xm-canvas-timeline-v1'] } })
     const capabilities: unknown = bridge.capabilities()
     // The copy lives in another realm, so compare the data, not the objects.
     expect(JSON.parse(JSON.stringify(capabilities))).toEqual(JSON.parse(JSON.stringify(desktopCanvasCapabilities)))

@@ -27,7 +27,8 @@ import { managedKeyQuotaExhaustedMessage, managedKeyStoppedMessage, sub2ApiManag
 import { NewApiNetworkError, type NewApiAccountKey } from './new-api-client'
 import { RealmAccountError } from './realm-account'
 import type { RelayBackendClient } from './relay-backend'
-import type { SystemService } from './system-service'
+import { createSystemService, type SystemService } from './system-service'
+import { AppSettingsStore } from './app-settings'
 import type { CliModelHints } from './cli-model-defaults'
 
 type AccountService = Pick<RelayBackendClient, 'getSessionState' | 'provisionCliKey' | 'listUsableGroups' | 'getActiveSiteId'>
@@ -369,6 +370,55 @@ describe('syncManagedCliKeySummary', () => {
 })
 
 describe('configureManagedClis', () => {
+  it('does not issue the unavailable Grok key again between login sync and Codex model lookup', async () => {
+    let cached: StoredManagedCliKey[] = []
+    const store: ManagedCliKeyStoreLike = {
+      read: async () => cached,
+      save: async (_userId, keys) => { cached = [...keys] },
+      remove: vi.fn(),
+    }
+    const events: string[] = []
+    const account = loggedInAccountService(vi.fn(async ({ group }) => {
+      const key = keyForGroup(group)
+      events.push(key.provider)
+      if (key.provider === 'grok') throw new Error('分组不可用')
+      return key
+    }))
+    const summary = await syncManagedCliKeySummary(account, store)
+    expect(summary.failed.map(entry => entry.provider)).toEqual(['grok'])
+    const fetchAvailableModels = async () => {
+      events.push('models')
+      return ['gpt-6-astra']
+    }
+    await configureManagedClis(account, { fetchAvailableModels, saveConfig: vi.fn() } as unknown as ConfigurationService,
+      ['codex'], {}, false, store)
+    expect(events).toEqual([...activeProviderIds, 'models'])
+  })
+
+  it('issues only the requested key before model lookup and preserves unrelated cache entries', async () => {
+    const events: string[] = []
+    const unrelated = { ...managedKey('claude'), group: 'previous' }
+    const store: ManagedCliKeyStoreLike = {
+      read: async () => [unrelated],
+      save: vi.fn(async () => undefined),
+      remove: vi.fn(),
+    }
+    const account = loggedInAccountService(vi.fn(async ({ group }) => {
+      const key = keyForGroup(group)
+      events.push(key.provider)
+      return key
+    }))
+    const fetchAvailableModels = async () => {
+      events.push('models')
+      return ['gpt-6-astra']
+    }
+    const outcome = await configureManagedClis(account, { fetchAvailableModels, saveConfig: vi.fn() } as unknown as ConfigurationService,
+      ['codex'], {}, false, store)
+    expect(outcome.configured).toEqual(['codex'])
+    expect(events).toEqual(['codex', 'models'])
+    expect(store.save).toHaveBeenCalledWith(73, expect.arrayContaining([unrelated, managedKey('codex')]))
+  })
+
   it.each([
     { provider: 'codex', models: ['codex-auto-review', 'gpt-5.6-sol', 'gpt-6-astra'], preferred: undefined, expected: 'gpt-6-astra' },
     { provider: 'codex', models: ['codex-auto-review', 'gpt-5.6-sol', 'gpt-6-astra'], preferred: 'gpt-5.6-sol', expected: 'gpt-5.6-sol' },
@@ -469,7 +519,7 @@ describe('configureManagedClis', () => {
     )
 
     expect(result).toEqual({ configured: ['codex'], failed: [] })
-    expect(provisionCliKey).toHaveBeenCalledTimes(source === 'cached' ? 0 : activeProviderIds.length)
+    expect(provisionCliKey).toHaveBeenCalledTimes(source === 'cached' ? 0 : 1)
     expect(fetchAvailableModels).toHaveBeenCalledWith(managedKey('codex').key, { bypassCache: true })
     expect(saveConfig).toHaveBeenCalledTimes(1)
     expect(saveConfig).toHaveBeenCalledWith({
@@ -718,6 +768,19 @@ describe('configureManagedClis', () => {
     )
 
     expect(result).toEqual({ configured: [], failed: [{ provider: 'grok', message: '当前分组未返回可用模型' }] })
+    expect(saveConfig).not.toHaveBeenCalled()
+  })
+
+  it('stops a named write when only the site changes during model lookup', async () => {
+    let site = 'solov'
+    const account = siteAwareAccountService(siteAwareProvisioner('solov'), () => site)
+    const saveConfig = vi.fn()
+    const fetchAvailableModels = async () => {
+      site = 'solov-api'
+      return ['gpt-6-astra']
+    }
+    await expect(configureManagedClis(account, { fetchAvailableModels, saveConfig } as unknown as ConfigurationService,
+      ['codex'], {}, false, recordingKeyStore([]))).rejects.toThrow('账号已切换')
     expect(saveConfig).not.toHaveBeenCalled()
   })
 
@@ -1281,7 +1344,7 @@ describe('history-account subscriptions decide the managed key group', () => {
       billingPreference: null,
       activeSubscriptions: state.subscribed.map((groupName, index) => ({
         id: index + 1, planId: index + 1, status: 'active', source: 'sub2api', groupName,
-        amountTotal: null, amountUsed: null, startedAt: '', endsAt: '', nextResetAt: null,
+        amountTotal: null, amountUsed: null, startedAt: '', endsAt: '2999-01-01T00:00:00Z', nextResetAt: null,
       })),
       allSubscriptions: [],
     }))
@@ -1301,8 +1364,24 @@ describe('history-account subscriptions decide the managed key group', () => {
       getSubscriptionSelf,
       ...(state.listKeys ? { listKeys: state.listKeys } : {}),
     } as unknown as AccountService
-    return { accountService, provisionCliKey, listUsableGroups }
+    return { accountService, provisionCliKey, listUsableGroups, getSubscriptionSelf }
   }
+
+  it.each([
+    ['ETIMEDOUT', 'network'], ['HTTP 401', 'auth'], ['HTTP 403', 'forbidden'], ['HTTP 429', 'limited'], ['malformed', 'unknown'],
+  ])('distinguishes offline reuse from a confirmed subscription on %s', async (message, issue) => {
+    const store = recordingKeyStore(activeProviderIds.map(provider => siteManagedKey('solov-api', provider)), 'solov-api')
+    const { accountService, provisionCliKey, getSubscriptionSelf } = subscriptionAccountService({ subscribed: ['Claude 包月'] })
+    getSubscriptionSelf.mockRejectedValueOnce(new Error(message))
+    const summary = await syncManagedCliKeySummary(accountService, store)
+    expect(summary.subscriptionIssue).toBe(issue)
+    expect(summary.ready.map(row => row.provider)).toEqual(activeProviderIds)
+    expect(summary.regrouped).toBeUndefined()
+    expect(getSubscriptionSelf).toHaveBeenCalledTimes(1)
+    expect(provisionCliKey).not.toHaveBeenCalled()
+    expect(store.save).not.toHaveBeenCalled()
+    expect(JSON.stringify(summary)).not.toContain('plaintext')
+  })
 
   it('moves only the subscribed CLI into its subscription group and reports it as regrouped', async () => {
     const store = recordingKeyStore(activeProviderIds.map((provider) => siteManagedKey('solov-api', provider)), 'solov-api')
@@ -1406,6 +1485,96 @@ describe('history-account subscriptions decide the managed key group', () => {
     function cacheWith(claude: StoredManagedCliKey, others: ProviderId[] = ['codex', 'grok']) {
       return recordingKeyStore([claude, ...others.map((provider) => siteManagedKey('solov-api', provider))], 'solov-api')
     }
+
+    it('rechecks just the paid group, resumes an interrupted write and leaves a verified tool alone', async () => {
+      const listKeys = keyList(serverKey(usualClaude, { unlimitedQuota: false, remainQuota: 2 }))
+      const { accountService, provisionCliKey, getSubscriptionSelf, listUsableGroups } = subscriptionAccountService({ subscribed: ['Claude 包月'], listKeys })
+      const store = cacheWith(usualClaude, ['codex'])
+      let installedId = usualClaude.id
+      const system = {
+        getConfig: vi.fn((_preview: boolean, keys: readonly StoredManagedCliKey[] = []) => ({
+          providers: Object.fromEntries(activeProviderIds.map(provider => {
+            const cached = keys.find(entry => entry.provider === provider)
+            const match = provider === 'claude' && cached?.id === installedId
+            return [provider, { configurationOwnership: 'account', configurationAccountMatched: match,
+              configurationKeyReplaced: provider === 'claude' && !match, matchesRelay: true, hasApiKey: true }]
+          })),
+        })) as unknown as SystemService['getConfig'],
+        fetchAvailableModels: vi.fn(async () => ['claude-sonnet-4-5']),
+        saveConfig: vi.fn(async () => { installedId = 900 }) as unknown as SystemService['saveConfig'],
+      }
+      const run = () => configureManagedClis(accountService, system, ['claude', 'codex', 'grok'], {}, false,
+        store, 'merge', 'automatic', [], { userId: 73, kind: 'activate', group: 'Claude 包月' })
+      getSubscriptionSelf.mockRejectedValueOnce(new Error('ETIMEDOUT'))
+      expect(await run()).toMatchObject({ subscriptionIssue: 'network', configured: [] })
+      expect(provisionCliKey).not.toHaveBeenCalled()
+      expect(system.fetchAvailableModels).not.toHaveBeenCalled()
+      expect(system.saveConfig).not.toHaveBeenCalled()
+      expect(store.cached).toHaveLength(2)
+      system.fetchAvailableModels.mockRejectedValueOnce(new Error('ETIMEDOUT'))
+      expect((await run()).failed.map(entry => entry.provider)).toEqual(['claude'])
+      expect(installedId).toBe(usualClaude.id)
+      expect(await run()).toMatchObject({ configured: ['claude'], failed: [] })
+      expect(await run()).toMatchObject({ configured: [], failed: [], subscriptionCurrent: ['claude'] })
+      expect(listUsableGroups).toHaveBeenCalledTimes(4)
+      expect(getSubscriptionSelf).toHaveBeenCalledTimes(4)
+      expect(listKeys).toHaveBeenCalledTimes(1)
+      expect(provisionCliKey.mock.calls.map(([input]) => input?.group)).toEqual(['Claude 包月'])
+      expect(store.cached.find(entry => entry.provider === 'codex')).toEqual(siteManagedKey('solov-api', 'codex'))
+      expect(store.cached.find(entry => entry.provider === 'grok')).toBeUndefined()
+      expect(system.fetchAvailableModels).toHaveBeenCalledTimes(2)
+      expect(system.saveConfig).toHaveBeenCalledTimes(1)
+    })
+
+    it('abandons the change when the paid group expires during the limit read or the session changes under the same id', async () => {
+      const start = Date.parse('2026-12-01T00:00:00Z')
+      let time = start
+      let revision = 1
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => time)
+      try {
+        const listKeys = keyList(serverKey(usualClaude))
+        listKeys.mockImplementationOnce(async () => {
+          time += 1000
+          return { page: 1, pageSize: 100, total: 1, keys: [serverKey(usualClaude)] }
+        })
+        const { accountService, getSubscriptionSelf, provisionCliKey } = subscriptionAccountService({ subscribed: ['Claude 包月'], listKeys })
+        const first = await getSubscriptionSelf()
+        first.activeSubscriptions[0].endsAt = new Date(start + 1000).toISOString()
+        getSubscriptionSelf.mockResolvedValueOnce(first).mockResolvedValueOnce(first).mockImplementationOnce(async () => {
+          revision++
+          return first
+        })
+        const service = { ...accountService, getSessionRevision: () => revision }
+        const store = cacheWith(usualClaude)
+        const system = { getConfig: () => ({ providers: { claude: { hasApiKey: true, matchesRelay: true,
+          configurationOwnership: 'account', configurationAccountMatched: true } } }) } as unknown as SystemService
+        const run = () => configureManagedClis(service, system, ['claude'], {}, false, store,
+          'merge', 'automatic', [], { userId: 73, kind: 'activate', group: 'Claude 包月' })
+        expect((await run()).failed[0]?.message).toContain('已到期')
+        expect((await run()).subscriptionIssue).toBe('inactive')
+        await expect(run()).rejects.toThrow(/账号已切换/)
+        expect(listKeys).toHaveBeenCalledTimes(1)
+        expect(provisionCliKey).not.toHaveBeenCalled()
+        expect(store.save).not.toHaveBeenCalled()
+      } finally { clock.mockRestore() }
+    })
+
+    it('does not issue a new key for a disabled tool or for another paid group', async () => {
+      const listKeys = keyList(serverKey(usualClaude, { status: 2 }))
+      const { accountService, provisionCliKey } = subscriptionAccountService({ subscribed: ['Claude 包月'], listKeys })
+      const store = cacheWith(usualClaude)
+      const wrongSite = { ...accountService, getActiveSiteId: () => 'solov' as const }
+      const system = { getConfig: () => ({ providers: { claude: { hasApiKey: true, matchesRelay: true,
+        configurationOwnership: 'account', configurationAccountMatched: true } } }) } as unknown as SystemService
+      const run = (service: AccountService, group: string) => configureManagedClis(service, system, ['claude'], {}, false, store,
+        'merge', 'automatic', [], { kind: 'activate', userId: 73, group })
+      await expect(run(wrongSite, 'Claude 包月')).rejects.toThrow(/切换/)
+      expect((await run(accountService, '其他包月')).subscriptionIssue).toBe('inactive')
+      expect(listKeys).not.toHaveBeenCalled()
+      expect((await run(accountService, 'Claude 包月')).failed[0]?.message).toBe(sub2ApiManagedKeyStoppedMessage)
+      expect(provisionCliKey).not.toHaveBeenCalled()
+      expect(store.save).not.toHaveBeenCalled()
+    })
 
     it('carries the remaining cap and the expiry into the subscription group key', async () => {
       // 原来给 Claude Code 设了 5 块的上限、用掉 2 块，下个月到期。
@@ -1764,6 +1933,47 @@ describe('dynamic groups with the encrypted managed key store', () => {
     )
   })
 
+  it('applies the paid group across the real ownership marker, then verifies the file without writing twice', async () => {
+    const filePath = storePath()
+    const root = path.dirname(filePath)
+    const store = new ManagedCliKeyStore(filePath, storage(), 'solov-api')
+    const original = siteManagedKey('solov-api', 'claude')
+    await store.save(73, [original])
+    const model = 'claude-sonnet-4-5'
+    const relayFetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ data: [{ id: model }] }))
+    const service = createSystemService(new AppSettingsStore(path.join(root, 'settings.json'), root), {
+      providerRoots: { userHome: root, codexHome: path.join(root, '.codex') },
+      managerDataDirectory: path.join(root, 'manager'),
+      getExternalClientAccountId: () => JSON.stringify(['solov-api', 73]),
+      getRelaySiteId: () => 'solov-api',
+      relayFetch,
+    })
+    await service.saveConfig({ provider: 'claude', apiKey: original.key, model, mode: 'merge' }, false, undefined, { source: 'account', automatic: false })
+    const save = vi.spyOn(service, 'saveConfig')
+    relayFetch.mockClear()
+    const group = 'Claude 包月'
+    const issue = vi.fn(async () => ({ id: 900, name: original.name, key: managedKey('claude').key }))
+    const accountService = {
+      getSessionState: () => ({ authenticated: true, account: { userId: 73 } }),
+      getActiveSiteId: () => 'solov-api',
+      provisionCliKey: issue,
+      listUsableGroups: async () => [original.group, group].map(name => ({ name, platform: 'anthropic' })),
+      getSubscriptionSelf: async () => ({ activeSubscriptions: [{ status: 'active', groupName: group, endsAt: '2999-01-01T00:00:00Z' }] }),
+    } as unknown as AccountService
+    const run = () => configureManagedClis(accountService, service, ['claude'], {}, false, store,
+      'merge', 'automatic', [], { userId: 73, kind: 'activate', group })
+    expect(await run()).toEqual({ configured: ['claude'], failed: [] })
+    const cached = await store.read(73)
+    expect(cached[0].group).toBe(group)
+    expect(service.getConfig(false, cached).providers.claude).toMatchObject({
+      configurationAccountMatched: true, configurationOwnership: 'account', configurationKeyReplaced: false,
+    })
+    expect(await run()).toMatchObject({ subscriptionCurrent: ['claude'], configured: [], failed: [] })
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(issue).toHaveBeenCalledTimes(1)
+    expect(relayFetch).toHaveBeenCalledTimes(1)
+  })
+
   it('remembers the key a subscription moved away from, across a restart', async () => {
     const filePath = storePath()
     const sub2Api = profilesBySite['solov-api']
@@ -1868,7 +2078,7 @@ describe('groups deleted or remapped while every key is cached (#1074)', () => {
         pageSize: 100,
         total: state.serverKeys.length,
         keys: state.serverKeys.map(({ id, name, group, remainQuota = 0, unlimitedQuota = true, expiredAt = null }) => (
-          { id, name, group, remainQuota, unlimitedQuota, expiredAt }
+          { id, name, group, status: 1, remainQuota, unlimitedQuota, expiredAt }
         )),
       })),
       getAccountGroupHints: vi.fn(async () => state.hints),

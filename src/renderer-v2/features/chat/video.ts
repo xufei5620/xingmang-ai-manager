@@ -11,8 +11,8 @@ import { chatVideoAspect, chatVideoSeconds, type ChatMessage, type ChatSettings,
 export const maxParallelChatVideos = 3
 export const chatVideoFailedMessage = '此片段生成失败，请稍后重新生成'
 export const chatVideoBusyMessage = `已有 ${maxParallelChatVideos} 段视频正在生成，请等待其中一段完成后再发送`
-/** 点了「停止」，可这一单已经交给服务端：说清钱已经扣了、这里接着等。 */
-export const chatVideoBilledNotice = '该片段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后保留在此处。'
+/** 停止回执不包含结算结果，只补查原请求。 */
+export const chatVideoCheckingNotice = '服务端可能仍在生成视频并计费。正在查询原任务，请勿重复提交。请在作品库和用量账单核对结果。'
 
 /** 这一单出到哪一步；只在这一次打开页面时有，不存。 */
 export interface ChatVideoProgress { stage: AiVideoProgressEvent['stage']; value?: number; delayed?: boolean }

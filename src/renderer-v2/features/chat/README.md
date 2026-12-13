@@ -1,5 +1,7 @@
 # 桌面聊天
 
+创作起始页的 `create-start` 负责分镜、工坊与本地合成。`chat-start-modes` 与 `chat-compose-box` 使用同一份会话设置。图片、视频和对话的本地矢量示意只在空白页渲染。切换模式或挑选灵感都不提交生成任务，输入法组字、已有文字和附件不会被示例覆盖。「继续」只复用当前账号可见作品的打开动作，不单独缓存项目或缩略图。
+
 `ChatPage({ bridge: XingmangApi, accountScope: string, active?: boolean, openParameters?: boolean, onParametersOpened?: () => void })` 照 v4 原型：236px 会话栏（搜索常驻、按今天 / 昨天 / 更早分组）、顶部当前会话、独立滚动消息区和底部输入框（模式、模型菜单、画图选项、加图片、发送都在框里）。父级应提供无额外 padding 的内容空间。`openParameters` 是顶部搜索「聊天参数设置」交下来的：为 true 时打开参数对话框，打开后调 `onParametersOpened` 放下。
 
 同一账号内保留组件挂载并以 `active={false}` 暂时隐藏：后台请求、会话与草稿继续保留，隐藏时不处理输入快捷键且移除顶层弹窗和菜单。账号改变仍按 scope 重建并取消旧请求。
@@ -23,7 +25,7 @@
 - 输入框第三档「生成视频」（融合第 2 步，方案 `0.2.25-方案/三块融合/方案.md` §2.4 到 §2.6）。只有「创作」页把 `create.video`（`ChatPageVideo`：能不能用、价目、余额、左边那一列里的视频、「添加到视频」怎么接）交下来时才有这一档；单独挂 `ChatPage` 时没有。没加 IPC 通道，用的是视频工作台那几条（`generateAiVideo` / `resumeAiVideo` / `cancelAiVideo` / `onAiVideoProgress` / `openAiVideo` / `saveAiVideo`，封在 `api.ts` 的 `video`）。
   - 规矩都在 `video.ts`（纯函数）和 `state.ts` 的 `planTurn`：只带 1 张开头图、不带文件、描述最多 1500 字；交给主进程的那一单由视频工作台的 `buildVideoClipRequest` 拼（比例、秒数、从哪张图开始）。每次发送前先问价（`ChatPage` 的确认框，价目和余额是「创作」页给的；切到这一档、打开确认框时各叫它重读一次价目）。
   - 扣费上的规矩照视频工作台（`video-studio/useVideoStudio.ts`）：**请求号先存再交**（`submitVideo` 先 `saveNow()` 把带着 `video.requestId` 的那条回复写进文件，再调 `generate`），交完就断电也拿得回这一段；页面打开时 `pendingChatVideos` 里的每一单拿请求号回主进程接（`resumeAiVideo`），不会再交一单。
-  - 「停止」：主进程回「还没交出去」的照「已停止」，不花钱、不留请求号；回「可能还会完成」的说 `chatVideoBilledNotice`，接着拿请求号等。提交结果不明的（`unconfirmed`）重新生成时沿用原请求号并先说清可能多扣一次；没等到结果就失败的先拿请求号接回，主进程确实没有这一单才重新交（`chatVideoRetry`）。
+  - 「停止」：主进程回「还没交出去」的照「已停止」，不花钱、不留请求号；回「可能还会完成」的说 `chatVideoCheckingNotice`，接着拿请求号等。提交结果不明的（`unconfirmed`）重新生成时沿用原请求号并先说清可能多扣一次；没等到结果就失败的先拿请求号接回，主进程确实没有这一单才重新交（`chatVideoRetry`）。
   - 一段对话同时只有一条在等的回复；几段对话加起来最多 3 段视频（`maxParallelChatVideos`，同视频工作台）。
   - 等着的那一块和出好的那一段在 `ChatVideo.tsx`。出好的点了才放：`<video>` 的地址是 `xingmang-asset://video/<编号>`（`video-studio/clip.ts` 的 `videoClipPlayUrl`），主进程按当前账号认过才给字节。主窗口的 CSP 只为这个加了一条 `media-src xingmang-asset:`（见 `electron/app-protocol.ts`，产品负责人 2026-11-09「看片放开」，不许再扩大）。读不到就照「文件不在了」说。
   - 「添加到视频」把这一段和它那句描述交给「创作」页（`create.video.addClip`），接成左边某条视频的最后一个镜头；「用此图生成视频」把一张出好的图挂成开头图、切到这一档，不自动发。

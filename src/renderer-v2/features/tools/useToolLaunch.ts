@@ -12,6 +12,7 @@ import { resolveToolKeySyncFailure } from './key-sync-failure'
 import { cliLaunchWaitsOn, desktopLaunchWaitsOn, launchDeclined, launchWaitLabel, launchWarning } from './launch-notice'
 import { waitWhileAccountConnectionPending } from './launch-wait'
 import { brokenConfigOf, codexNeedsRepair, presentTools, providerFor, readyOnceRepaired, type ToolId, type ToolSource } from './model'
+import { beginLaunchEvidence } from './launch-evidence'
 import { modelSwapOffer, type ModelSwapChoice, type ModelSwapOffer } from './model-check'
 import { isMissingWorkspace, launchWorkspaces, type CliLaunchChoice } from './recent-workspaces'
 import { jobToolName } from './tool-jobs'
@@ -116,6 +117,7 @@ export function useToolLaunch(options: ToolLaunchOptions) {
       if (!launchIsCurrent(epoch)) return null
       const current = toolbox.snapshot
       if (!current) throw new Error('请先完成工具检测')
+      const record = beginLaunchEvidence(current.config.providers[providerFor(id)], id)
       let config = await toolsApi.readConfig()
       if (!launchIsCurrent(epoch)) return null
       let tool = presentTools({ ...current, config }).find((entry) => entry.id === id)
@@ -131,6 +133,10 @@ export function useToolLaunch(options: ToolLaunchOptions) {
         config = await toolsApi.readConfig()
         if (!launchIsCurrent(epoch)) return null
         tool = presentTools({ ...current, config }).find((entry) => entry.id === id) ?? tool
+      }
+      if (tool.configurationConflict) {
+        openToolConfig(id)
+        return null
       }
       // Codex 老配置写在它不认的名字下，照原样打开必然报 Key 无效。修完就能用的，
       // 先替用户修（和「立即修复」同一条路：备份、写入、自检，失败会恢复原样）再打开。
@@ -149,8 +155,12 @@ export function useToolLaunch(options: ToolLaunchOptions) {
       if (!tool.configured) { openToolConfig(id); throw new Error('请先确认账号连接，再打开工具。') }
       // Every awaited step belongs to the account that requested this launch. A
       // later session event must not resume the old request against a new owner.
-      const offer = modelSwapOffer(tool.name, await toolsApi.checkModels(id))
+      // 检测结果说的是全局默认值。可信项目另选了型号时，不能拿它推断项目模型不可用，更不能据此改写。
+      const check = id === 'codex' && config.providers.codex.workspaceModelOverride
+        ? { status: 'skipped' as const } : await toolsApi.checkModels(id)
       if (!launchIsCurrent(epoch)) return null
+      const offer = modelSwapOffer(tool.name, check)
+      record(config.providers[tool.provider], check.status, false)
       if (offer) {
         let answerCurrent: (choice: ModelSwapChoice) => void = () => undefined
         const choice = await new Promise<ModelSwapChoice>((answer) => {
@@ -187,7 +197,7 @@ export function useToolLaunch(options: ToolLaunchOptions) {
           }
         }
       }
-      return { current, config, tool }
+      return { current, config, tool, noteOpen: (overridden: boolean) => record(config.providers[tool.provider], check.status, true, overridden) }
     } catch (cause) {
       if (!launchIsCurrent(epoch)) return null
       throw cause
@@ -211,7 +221,7 @@ export function useToolLaunch(options: ToolLaunchOptions) {
   }
   /**
    * mode 走的是 toolsApi.launch 那套「两侧各取自己认得的那个」:codexDesktop 认
-   * 'open' | 'restart',各家 CLI 认 'new' | 'resumeLast'(#292),Codex 接着聊另带记录 id。
+   * 'open' | 'restart',各家 CLI 认 'new' | 'resumeLast'(#292),接着所选对话时另带记录 id。
    * remembered：在这个文件夹里开（引导最后一步，D46）；它已经不在了，跟首页一样提示一句再弹选择窗口（launchRemembered）。
    */
   async function launch(id: ToolId, mode: 'open' | 'restart' | CliLaunchChoice = 'open', remembered?: string, folder: LaunchFolder = 'choose', epoch = accountEpoch.capture()): Promise<boolean> {
@@ -251,6 +261,7 @@ export function useToolLaunch(options: ToolLaunchOptions) {
     // 「不建议在此文件夹中打开」「该文件夹禁止写入」那两问里点了「暂不打开」，工具没起来：不能报打开了。
     // 新手引导以前照样当这一步做完、把引导关掉（11-18 复核 N11）。
     if (launchDeclined(result)) return false
+    if (launchIsCurrent(epoch)) prepared.noteOpen(Boolean(result && 'configOverrideNotice' in result && result.configOverrideNotice))
     const warning = launchWarning(result)
     if (launchIsCurrent(epoch) && warning) toast.show(warning, 'warn')
     // 刚选的文件夹主进程已经记下，随打开结果带回来；首页按钮马上写「打开 它」，其余工具也不再问。
@@ -325,8 +336,8 @@ export function useToolLaunch(options: ToolLaunchOptions) {
     try { return await openTool(id, mode, remembered, 'choose', epoch) }
     catch (cause) {
       if (!launchIsCurrent(epoch)) return false
-      if (!isMissingWorkspace(cause)) throw cause
-      // 目录没了就没有「上次那条对话」可接,退回选择器开新的,总比只甩一条错误强。
+      // 只有普通「打开」能改选目录。继续对话的目录失效时停下，不能替用户新开。
+      if (mode !== 'new' || !isMissingWorkspace(cause)) throw cause
       toast.show('上次使用的目录已不存在，请重新选择。', 'warn')
       return openTool(id, 'open', undefined, 'choose', epoch)
     }

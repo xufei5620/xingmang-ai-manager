@@ -88,6 +88,18 @@ describe('bootstrapBlockedByNetwork', () => {
 })
 
 describe('online resync state', () => {
+  it('keeps only unresolved tools on the pending retry and drops them on success', () => {
+    const armed = noteBootstrapOutcome(idleOnlineResync(), scope, {
+      result: { networkBlocked: true, failed: [{ provider: 'codex' }] },
+    })
+    const running = planOnlineResync(armed, scope).state
+    expect(running.providers).toEqual(['codex'])
+    const unrelated = noteBootstrapOutcome(armed, scope, { result: { networkBlocked: false } }, ['claude'])
+    expect(unrelated).toEqual(armed)
+    expect(noteBootstrapOutcome(running, scope, { error: offline }, ['codex'])).toEqual(armed)
+    expect(noteBootstrapOutcome(running, scope, { result: { networkBlocked: false } })).toEqual(idleOnlineResync())
+  })
+
   it('arms a resync after a network-blocked bootstrap and runs it once when the network returns', () => {
     const armed = noteBootstrapOutcome(idleOnlineResync(), scope, { result: { networkBlocked: true } })
     expect(armed).toEqual({ scope, running: false })

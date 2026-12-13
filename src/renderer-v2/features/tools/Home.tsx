@@ -1,18 +1,19 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react'
-import { ArrowRight, BookOpen, Check, ChevronRight, Download, FolderOpen, Info, MessageSquare, Play, Plug, Plus, RefreshCw, RotateCcw, TriangleAlert, X, Zap } from 'lucide-react'
-import type { AccountBalance, AccountProfile, AccountSourceTarget, AntigravityStatus, AntigravityTarget, ExternalClientStatus, ExternalToolId, MultiProviderSessionPage, OfficialChatGptAccount, ProviderId, WindowsRestartResult } from '../../../../electron/ipc-contract'
-import { presentExternalClients } from './external-model'
+import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode } from 'react'
+import { ArrowRight, BookOpen, Check, ChevronDown, ChevronRight, Download, FolderOpen, Info, MessageSquare, Play, Plug, Plus, RefreshCw, RotateCcw, TriangleAlert, X, Zap } from 'lucide-react'
+import type { AccountBalance, AccountProfile, AccountSourceTarget, AntigravitySourceTarget, AntigravityStatus, AntigravityTarget, ExternalClientStatus, ExternalToolId, MultiProviderSessionPage, OfficialChatGptAccount, ProviderId, WindowsRestartResult } from '../../../../electron/ipc-contract'
+import { externalSetupAction, presentExternalClients } from './external-model'
 import { presentAntigravity, type AntigravityPresentation } from './antigravity'
 import { installedToolCount } from './installed-count'
 import { desktopUpdateFailedLine, externalUpdateTarget, type DesktopUpdateTool } from './desktop-update'
-import { useSharedBalanceSelector, useSharedBalanceStore } from '../app/balance-context'
+import { useSharedBalanceSelector, useSharedBalanceStore, useSharedSubscription } from '../app/balance-context'
 import { sameFlatRecord, subscribeBalanceReads } from '../app/balance-store'
 import { balanceStatusText } from '../shell/balance-status'
-import { BrandIcon, Button, Card, ListRow, PageHead, Pill, Progress, Skeleton, ToolCard, toastDurationMs, useToast, type MenuItem, type MenuNote } from '../../ui'
+import { BrandIcon, Button, Card, Dialog, ListRow, PageHead, Pill, Progress, Skeleton, ToolCard, toastDurationMs, useToast, type MenuItem, type MenuNote } from '../../ui'
 import { AnimatedMoney } from '../../ui/motion'
 import { accountSwitchTarget, cliHooksMissing, cliHooksNeedRepair, cliHooksWereAutoRepaired, brokenConfigDetails, brokenConfigOf, codexNeedsRepair, readyOnceRepaired, subscriptionWarning, canUninstallTool, ccSwitchLeftoverFor, foreignKeyKind, configDirectoryMenuItem, externalInstallHint, greeting, isUnrecognizedInstall, needsManualInstall, officialAccountSubtitle, ownershipAwaitingAccount, presentTools, providerFor, recommendedVersionVerb, revertVersion, rollbackVersion, spacedName, toolUpdateOffer, updateButtonHint, updatesOutsideApp, type ToolboxSnapshot, type ToolId, type ToolPresentation } from './model'
 import type { BalanceUsage, ToolboxPartitionFailure, ToolsApi } from './api'
 import type { ToolJob } from './useToolbox'
+import { walletEmptyLead } from '../auth/guide-result'
 import { accountKeyChangeInProgress, accountKeyChangePending, bootstrapOnlyFollowedRoute, type AccountBootstrapProgress, type AccountBootstrapResult } from './account-bootstrap'
 import type { PageId } from '../../registry/pages'
 import { macDesktopTutorialTopic, macRuntimeTutorialTopic, otherAppsAnchor } from '../../registry/business'
@@ -25,8 +26,9 @@ import { dismissImageSkillStale, getImageSkillStaleStorage, imageSkillStaleNotic
 import { dismissImageToolInstalled, getImageToolInstalledStorage, imageToolInstalledShown, imageToolInstalledText, noteImageToolInstalled, readImageToolInstalledNote } from './image-tool-installed'
 import { formatRecentTime, recentReplacedHint, recentResumeHint, recentSessionSubtitle } from './recent-display'
 import { chooseWorkspaceLabel, conversationsMenuLabel, latestSessionIdsByWorkspace, launchWorkspaces, newWorkspaceLabel, opensUntouchedStarterWorkspace, resumeLaunchChoice, resumeNeedsRecheck, resumeStillLatest, startsInNewFolder, type CliLaunchChoice } from './recent-workspaces'
+import { usageCost } from '../account/usage'
 import { dollars as money, errorMessage } from '../../business-common'
-import { subscriptionEndDate, type UsableSubscription } from '../../../../electron/subscription-summary'
+import { subscriptionEndDate, subscriptionMoney, type UsableSubscription } from '../../../../electron/subscription-summary'
 import { isActiveProviderId, isProviderId } from '../../../../electron/catalog'
 import { gitHostPlatform, gitMacInstallWaitingHint, gitMissingFirstRunHint, gitMissingHomeNotice } from '../../../../electron/git-runtime'
 import { managedRuntimeNotice, runtimeButtonLabel, runtimeInstallButtonShown, runtimeInstallGuide } from './runtime-install-guide'
@@ -34,23 +36,37 @@ import { RuntimeInstallHint } from './RuntimeInstallHint'
 import { elevatedInstallShortNotice, homeNodeElevationNotice } from './elevation-notice'
 import { useOnlineStatus } from '../shell/useOnlineStatus'
 import { toolRouteHijackShownMs, toolRouteHomeTexts, toolRouteLabel, type RelayToolRouteStatus } from './route-label'
-import { balanceRunwayEmpty, buildBalanceRunway, type BalanceRunway } from '../app/balance-runway'
+import { balanceRunwayEmpty, balanceRunwayText, buildBalanceRunway, type BalanceRunway } from '../app/balance-runway'
 import { useRestartPending } from './restart-reminder'
+import { lazyPanel, PanelRetry } from '../app/lazy-panel'
 import { RuntimeRestartDialog } from './RuntimeRestartDialog'
 import { OfficialQuotaDialog } from './OfficialQuotaDialog'
 import { ToolConversationsDialog } from './ToolConversationsDialog'
 import { buildUninstallGuide, UninstallGuideDialog, type UninstallGuide, type UninstallGuideTool } from './UninstallGuide'
 import { buildSourceMenuItems, SourceMenu, sourceChipLabels } from './SourceMenu'
-import { sameWeekSpend, weekSpendHint, weekSpendLabel, type WeekSpend } from './week-spend'
+import { sameWeekSpend, useWeekSpendRevision, weekSpendHint, weekSpendLabel, type WeekSpend } from './week-spend'
+import { useRowFocus } from '../app/row-focus'
 import { installAccountGateLabel, type InstallAccountGate } from './install-gate'
 import { currentWindowOs, windowOsFor } from '../app/window-os'
 import { readWindowSession, writeWindowSession } from '../../window-session'
 import './tools.css'
 
-/**
- * 首页工具卡片网格类名：统一沿用 app.css 的 4 列 auto-fill 网格，
- * 确保「已安装」与「更多可安装工具」纵缝完全对齐，并守住 1280/1067 窄卡排版边界。
- */
+// 说明与证据只在用户点开时读取，不把这部分文案和布局放到启动路径。
+const ToolConnectionDialog = lazyPanel(
+  () => import('./ToolConnectionDialog'),
+  import.meta.glob<typeof import('./ToolConnectionDialog')>('./ToolConnectionDialog.tsx', { query: '?panel-retry' }),
+  module => module.ToolConnectionDialog,
+  (props, retry) => <Dialog open title="接入详情" onClose={props.onClose}><PanelRetry retry={retry} /></Dialog>)
+
+// 快速交接时，第二下 click 到达前任务可能已结束。只接收同一串鼠标点击的第一下，
+// 键盘和辅助技术的 detail 为 0；下一次独立操作仍可立即执行。
+function singleActivation(action: () => void) {
+  return (event: MouseEvent<HTMLButtonElement>) => {
+    if (event.detail <= 1) action()
+  }
+}
+
+/** 工具按厂商次序排列，列数由可用宽度决定。 */
 export function homeToolGridClass(_count: number): string {
   return 'v2-home-tool-grid'
 }
@@ -127,6 +143,8 @@ export interface HomeProps {
    * 那一下终端里还没聊，首页等窗口回到前面时再读。省略 = 不主动重读（旧行为）。
    */
   recentRevision?: number
+  historicalAccount?: boolean
+  onInspect?(tool: HomeToolId): Promise<unknown>
   onScan(): void
   /**
    * version 省略 = 让主进程按已验证版本名单决定;点名 = 回到推荐版本(N1)。
@@ -143,7 +161,7 @@ export interface HomeProps {
   /**
    * workspace 省略 = 弹目录选择器(旧行为);点名 = 直接用记住的目录打开(N7)。
    * mode 省略 = 开新对话;'resumeLast' = 接着这个目录里最近的一条对话(#292);
-   * { resumeSessionId } = Codex 接着这一条记录(见 resumeLaunchChoice)。
+   * { resumeSessionId } = 接着选中的这一条记录(见 resumeLaunchChoice)。
    */
   onLaunch(tool: ToolId, workspace?: string, mode?: CliLaunchChoice): void
   /**
@@ -194,7 +212,7 @@ export interface HomeProps {
    * Antigravity 在当前账号和客户自己的 Google 账号之间切换（两张卡共用一份设置，一起切；card 是点的那一张，进度挂在它上面）。
    * 缺省 = 来源牌照旧不可点、「…」里没有这一项（旧行为）。
    */
-  onSwitchAntigravitySource?(card: AntigravityTarget, target: AccountSourceTarget): void
+  onSwitchAntigravitySource?(card: AntigravityTarget, target: AntigravitySourceTarget): void
   /** 一键安装用不了时打开客户端官网下载页；缺省 = 不给这颗按钮，仍是「暂不支持」（旧行为）。 */
   onOpenExternalDownload?(url: string): void
   onCodexModels(): void
@@ -204,6 +222,7 @@ export interface HomeProps {
   onRuntime(runtime: 'node' | 'python' | 'git'): void
   onNavigate(page: PageId, section?: string): void
   onGuide(): void
+  guidePaused?: boolean
   /**
    * finishedAt 是 result 落下来的时刻（Date.now()），「已给…配好密钥」那句据此到点收起；缺省 = 一直摆着（旧行为）。
    * quiet 是跟着连接线路悄悄改工具配置的那一轮（yoyo 10-8：线路的事不要太多提示）：不摆进度，出了错照常说；
@@ -284,6 +303,12 @@ const configChangedDetail = '配置已被其他程序修改，未使用当前账
 
 /** 装好了、还没连上：外接客户端和命令行工具同一句，旁边一颗「确认连接」。 */
 const unconfiguredDetail = '已安装，尚未关联当前账号'
+
+// 读不到配置和检出其他来源都不能证明没关联。卡片和页头用同一份判断。
+function missingExternalConnection({ status, configurationStatus }: ExternalPresentation) {
+  return configurationStatus === 'unconfigured' && status.configurationSource !== 'other'
+    && !status.configurationError && !status.detectionError
+}
 
 /**
  * Mac 上找到的 Codex / Grok 不是星芒装的、星芒也认不出来路（Mac 验收 R1）：以前卡上照样一颗「打开」，
@@ -400,10 +425,14 @@ export function nodeInstallerPartMissing(runtime: ToolboxSnapshot['system']['run
  * 最后一次调用把余额扣成负数时，余额那格写「-$0.03」，这句跟着说欠了多少（余额审查 F7）；
  * 以前照样说「余额是 $0」，跟那格的数对不上。欠的不到半分钱时那格是 $0.00，这句也照 $0 说。
  */
-export function lowBalanceText(dollars: number) {
+export function lowBalanceText(dollars: number, outage = false) {
   const owed = money(-dollars)
+  if (outage && dollars <= 0) {
+    const amount = owed !== money(0) ? `已欠费 ${owed}` : '余额为 $0'
+    return `当前账号${amount}。请先重新检测工具线路，连接恢复后如需按余额计费再充值。`
+  }
   if (dollars < 0 && owed !== money(0)) return `当前账号已欠费 ${owed}，请充值后继续使用`
-  return dollars <= 0 ? '当前账号余额为 $0，充值后方可使用 AI 工具。充值即时生效，无需重新设置。' : `余额仅剩 ${money(dollars)}，请及时充值。`
+  return dollars <= 0 ? walletEmptyLead : `余额仅剩 ${subscriptionMoney(dollars, money)}，请及时充值。`
 }
 
 /** 「约还能用 N 天」那半句；天数算不出来时 null。 */
@@ -419,24 +448,26 @@ function runwayDaysText(days: number): string {
  * 订阅还没读到时也是 null：钱包 $0、靠订阅用的客户不能被叫去充值（F1）。
  */
 export function homeMoneyNotice(dollars: number | null, subscription: UsableSubscription | null, runway: BalanceRunway | null, subscriptionUnknown = false): { text: string; renew: boolean } | null {
-  if (dollars === null || !subscription && subscriptionUnknown) return null
+  if (dollars === null || !subscription && (subscriptionUnknown || runway?.subscriptionOnly)) return null
+  if (subscription?.quotaUnknown || subscription?.byGroup || subscription?.multiple || runway?.cappedByExpiry) return null
   const days = runway?.days ?? null
   if (!subscription) {
     if (dollars <= 0) return { text: lowBalanceText(dollars), renew: false }
-    if (days !== null) return runway?.low ? { text: `余额仅剩 ${money(dollars)}，按近期用量${runwayDaysText(days)}。用尽后工具将暂停使用`, renew: false } : null
+    if (days !== null) return runway?.low ? { text: `余额仅剩 ${subscriptionMoney(dollars, money)}，按近期用量${runwayDaysText(days)}。用尽后工具将暂停使用`, renew: false } : null
     return dollars < 5 ? { text: lowBalanceText(dollars), renew: false } : null
   }
   const name = subscription.name ?? '订阅'
   if (days !== null && runway?.low && runway.usableUsd !== null) {
     return subscription.subscriptionOnly
-      ? { text: `${name}仅剩 ${money(runway.usableUsd)}，按近期用量${runwayDaysText(days)}。用尽后工具将暂停使用`, renew: true }
-      : { text: `余额与订阅额度合计仅剩 ${money(runway.usableUsd)}，按近期用量${runwayDaysText(days)}。用尽后工具将暂停使用`, renew: false }
+      ? { text: `${name}仅剩 ${subscriptionMoney(runway.usableUsd, money)}，按近期用量${runwayDaysText(days)}。用尽后工具将暂停使用`, renew: true }
+      : { text: `余额与订阅额度合计仅剩 ${subscriptionMoney(runway.usableUsd, money)}，按近期用量${runwayDaysText(days)}。用尽后工具将暂停使用`, renew: false }
   }
+  if (subscription.walletFirst && dollars > 0) return null
   const warning = subscriptionWarning(subscription, dollars)
   if (!warning) return null
   // 订阅快用完、用完改扣余额的那一句照 v4 写（带套餐名）；只扣订阅的、快到期的保留原话。
   if (!subscription.subscriptionOnly && !subscription.expiringSoon && subscription.remainingUsd !== null) {
-    return { text: `${name}仅剩 ${money(subscription.remainingUsd)}，用尽后将从余额扣费`, renew: true }
+    return { text: `${name}仅剩 ${subscriptionMoney(subscription.remainingUsd, money)}，用尽后将从余额扣费`, renew: true }
   }
   return { text: warning, renew: true }
 }
@@ -487,7 +518,7 @@ export function formatHomeWeekTooltip(day: { start: number; usd: number }, today
   const date = new Date(day.start)
   const dateText = `${date.getMonth() + 1}月${date.getDate()}日`
   const label = today ? `今天 · ${dateText}` : `${dateText} ${weekSpendLabel(day.start, false)}`
-  return { label, amount: money(day.usd) }
+  return { label, amount: usageCost(day.usd) }
 }
 
 /** 计算首页 7 日柱状图悬浮气泡水平避让档位，确保在 262px 窄卡内左右都不裁切。 */
@@ -524,9 +555,9 @@ function HomeWeekSpendChart({
     ? `${(activeIndex + 0.5) / days.length * 100}%`
     : undefined
   return <div className="v2-home-week" data-testid="home-week-spend">
-    <div className="v2-home-week-head"><span>近 7 天花费</span><b>{money(total)}</b></div>
+    <div className="v2-home-week-head"><span>近 7 天花费</span><b>{usageCost(total)}</b></div>
     {days && <div className={`v2-home-week-stage${activeIndex !== null ? ' has-hover' : ''}`} onMouseLeave={() => setHovered(null)}>
-      <div className="v2-home-week-bars" role="img" aria-label={`近 7 天每天的花费，最多的一天 ${money(max)}，今天到现在 ${money(days[days.length - 1].usd)}`}>
+      <div className="v2-home-week-bars" role="img" aria-label={`近 7 天每天的花费，最多的一天 ${usageCost(max)}，今天到现在 ${usageCost(days[days.length - 1].usd)}`}>
         {days.map((day, index) => {
           const today = index === days.length - 1
           const height = max > 0 ? Math.round(day.usd / max * 100) : 0
@@ -540,7 +571,7 @@ function HomeWeekSpendChart({
             onFocus={() => setHovered(index)}
             onBlur={() => setHovered((current) => current === index ? null : current)}
           >
-            <div className="v2-home-week-bar"><i style={{ height: `${height}%` }}>{today && <em>{money(day.usd)}</em>}</i></div>
+            <div className="v2-home-week-bar"><i style={{ height: `${height}%` }}>{today && <em>{usageCost(day.usd)}</em>}</i></div>
             <span>{weekSpendLabel(day.start, today)}</span>
           </div>
         })}
@@ -588,14 +619,16 @@ function HomeBalanceCard({ head, amount, hasBalance, waiting, onRefresh, recharg
   </section>
 }
 
-/** 「已给 Claude Code 配好密钥，可以直接用了」：一个工具说名字，几个说个数。 */
-function configuredKeysText(who: string) {
-  return `已为 ${spacedName(who)}配置密钥，可直接使用`
+/** 只确认写入结果。已知余额用尽时，提示要和工具卡的充值入口一致。 */
+function configuredKeysText(who: string, walletEmpty: boolean) {
+  return `已为 ${spacedName(who)}配置密钥，${walletEmpty ? '余额为零' : '请打开试用'}`
 }
 
 /** 写密钥那一句里的「谁」：Codex CLI 和桌面端共用一份配置，算一个。 */
-function keyTargetsLabel(providers: readonly ProviderId[]): string {
-  const names = [...new Set(providers)].map((provider) => toolRegistry.find((tool) => tool.id === provider)?.name ?? provider)
+function keyTargetsLabel(providers: readonly ProviderId[], targets?: readonly ToolId[]): string {
+  const codex = targets?.includes('codexDesktop') ? targets.includes('codex') ? 'Codex 桌面端和 CLI' : 'Codex 桌面端'
+    : targets?.includes('codex') ? 'Codex CLI' : 'Codex'
+  const names = [...new Set(providers)].map((provider) => provider === 'codex' ? codex : toolRegistry.find((tool) => tool.id === provider)?.name ?? provider)
   return names.length > 1 ? `${names.length} 个工具` : names[0] ?? '工具'
 }
 
@@ -604,11 +637,11 @@ function keyTargetsLabel(providers: readonly ProviderId[]): string {
  * 以前登录后整场挂着，装完一个工具又换一遍。有没写成的、有要留意的、被网拦住的，那几句
  * 要客户动手，照旧一直摆着。返回 null = 一直摆着。
  */
-export function bootstrapNoticeExpiresAt(bootstrap: HomeProps['bootstrap']): number | null {
+export function bootstrapNoticeExpiresAt(bootstrap: HomeProps['bootstrap'], walletEmpty = false): number | null {
   const result = bootstrap?.result
   if (!result || bootstrap?.finishedAt === undefined) return null
   if (!result.configured.length || result.failed.length || result.warnings.length || result.networkBlocked) return null
-  const duration = toastDurationMs(configuredKeysText(keyTargetsLabel(result.configured)), 'ok')
+  const duration = toastDurationMs(configuredKeysText(keyTargetsLabel(result.configured, bootstrap.targetTools), walletEmpty), 'ok')
   return duration === null ? null : bootstrap.finishedAt + duration
 }
 
@@ -664,6 +697,8 @@ function RestartNotice({ restart }: { restart: () => Promise<WindowsRestartResul
 }
 
 export function Home(props: HomeProps) {
+  const home = useRef<HTMLElement>(null)
+  useRowFocus('home', home, true)
   const { snapshot, account, balance, jobs, loading, error } = props
   // 首页不订阅整份余额（R8）：转圈、最后更新时间、更新失败每次刷新都变，交给余额卡自己（HomeBalanceCard）。
   const balanceStore = useSharedBalanceStore()
@@ -671,6 +706,8 @@ export function Home(props: HomeProps) {
   const restartPending = useRestartPending()
   const toast = useToast()
   const [recent, setRecent] = useState<MultiProviderSessionPage | null>(null)
+  const recentListId = useId()
+  const [showOlder, setShowOlder] = useState(false)
   const [recentError, setRecentError] = useState('')
   const [recentAttempt, setRecentAttempt] = useState(0)
   // 「继续对话」点下去以后正在核对的那一条（见 resumeRecent）；null = 没在核对。
@@ -679,6 +716,7 @@ export function Home(props: HomeProps) {
   const [resumeReplaced, setResumeReplaced] = useState('')
   // 卡片「…」里「接着之前的对话…」开着的那个工具；null = 窗口没开。
   const [conversationsTool, setConversationsTool] = useState<ToolId | null>(null)
+  const [connectionId, setConnectionId] = useState<HomeToolId | null>(null)
   // 「画图技能为旧版本」那句：点过「不再显示」的那一串、这一次已经更新好的那一串都不再出（image-skill-stale.ts）。
   const [staleSkillDismissed, setStaleSkillDismissed] = useState(() => readImageSkillStaleDismissal(getImageSkillStaleStorage()))
   const [staleSkillUpdated, setStaleSkillUpdated] = useState<string | null>(null)
@@ -693,6 +731,12 @@ export function Home(props: HomeProps) {
   const trendWanted = props.supportsUsageTrend === true && props.supportsUsage !== false
   const [week, setWeek] = useState<WeekSpend | null>(() => cachedWeekSpend(props.api, props.accountScope, trendWanted))
   // 点了余额旁边的刷新：用量和近 7 天跟着重读一次（F3）。
+  const { dashboard } = props.api
+  const revision = useWeekSpendRevision(dashboard)
+  useLayoutEffect(() => {
+    setUsage(cachedUsage(props.api, props.accountScope))
+    setWeek(cachedWeekSpend(props.api, props.accountScope, trendWanted))
+  }, [revision, props.api, props.accountScope, trendWanted])
   const [usageRefresh, setUsageRefresh] = useState(0)
   const [officialOpen, setOfficialOpen] = useState(false)
   const [official, setOfficial] = useState<OfficialChatGptAccount | null>(null)
@@ -721,20 +765,23 @@ export function Home(props: HomeProps) {
     read()
     const stop = balanceStore ? subscribeBalanceReads(balanceStore, read) : undefined
     return () => { current = false; stop?.() }
-  }, [account?.userId, props.accountScope, props.api, props.supportsUsage, balanceStore, usageRefresh])
+  }, [account?.userId, props.accountScope, props.api, props.supportsUsage, balanceStore, usageRefresh, revision])
   useEffect(() => {
     let current = true
     const wanted = Boolean(account) && trendWanted
     function read() {
-      // 七根柱子读不到就不画，合计照旧按上面那份用量写，不另报错。不先清空同上。
+      // 刷新时只留同一天的柱子。跨过午夜、换了时区，旧的「今天」不能继续画。
       const cached = cachedWeekSpend(props.api, props.accountScope, trendWanted)
-      if (cached || !wanted) setWeek((shown) => sameWeekSpend(shown, cached) ? shown : cached)
+      setWeek(shown => {
+        if (cached || !wanted) return sameWeekSpend(shown, cached) ? shown : cached
+        return shown && dashboard?.sameCalendar(shown) ? shown : null
+      })
       if (wanted) void props.api.weekSpend(props.accountScope).then((value) => { if (current) setWeek((shown) => sameWeekSpend(shown, value) ? shown : value) }).catch(() => undefined)
     }
     read()
     const stop = balanceStore ? subscribeBalanceReads(balanceStore, read) : undefined
     return () => { current = false; stop?.() }
-  }, [account?.userId, props.accountScope, props.api, trendWanted, balanceStore, usageRefresh])
+  }, [account?.userId, props.accountScope, props.api, trendWanted, balanceStore, usageRefresh, revision, dashboard])
   /** 余额旁边的刷新：点了是要看现在的数，用量和近 7 天不认一分钟的缓存，跟余额一起重读（F3）。 */
   function refreshBalanceCard() {
     if (!balanceStore) return
@@ -837,17 +884,21 @@ export function Home(props: HomeProps) {
   const installedExternal = external.filter((tool) => tool.status.installed || jobs[tool.id])
   const antigravityCards = presentAntigravity(props.antigravity ?? null)
   const installedCount = installedToolCount(tools, external, antigravityCards, jobs)
+  const installingCount = installedToolCount(tools, external, antigravityCards, jobs, 'installing')
   const undetectedCount = tools.filter(undetected).length + external.filter(undetectedExternal).length
   // 第一次检测还没回来：工具区只放灰色占位。
   const firstScan = loading && !snapshot
   const dollars = balance && balance.quotaPerUnit > 0 ? balance.quota / balance.quotaPerUnit : null
+  const sharedSubscription = useSharedSubscription()
   const subscription = props.subscription ?? null
-  const subscriptionUnknown = props.subscriptionUnknown === true
+  const balanceFailed = useSharedBalanceSelector(state => Boolean(state.error))
+  const subscriptionUnknown = props.subscriptionUnknown === true || balanceFailed
   const usageDollars = (quota: number) => balance && balance.quotaPerUnit > 0 ? quota / balance.quotaPerUnit : null
   const weekUsd = usage ? usageDollars(usage.weekQuota) : null
-  const runway = account ? buildBalanceRunway({ walletUsd: dollars, subscription, subscriptionUnknown, weekUsageUsd: weekUsd }) : null
-  const moneyNotice = props.supportsBilling !== false ? homeMoneyNotice(dollars, subscription, runway, subscriptionUnknown) : null
-  const walletEmpty = homeWalletEmpty(dollars, subscription, props.supportsBilling !== false, subscriptionUnknown)
+  const runway = account && !balanceFailed ? buildBalanceRunway({ walletUsd: dollars, subscription, subscriptionUnknown,
+    subscriptionOnly: sharedSubscription?.subscriptionOnly, weekUsageUsd: weekUsd }) : null
+  const moneyNotice = props.supportsBilling !== false && !balanceFailed ? homeMoneyNotice(dollars, subscription, runway, subscriptionUnknown) : null
+  const walletEmpty = homeWalletEmpty(dollars, subscription, props.supportsBilling !== false, subscriptionUnknown || sharedSubscription?.subscriptionOnly)
   // 拦着时工具卡上「安装」「更新」换的字；不拦是 null，照原来的字。
   const gatedInstallLabel = props.installGate ? installAccountGateLabel(props.installGate, '安装') : null
   const gatedUpdateLabel = props.installGate ? installAccountGateLabel(props.installGate, '更新') : null
@@ -896,12 +947,13 @@ export function Home(props: HomeProps) {
     : null
   const runtimeHintClass = nodeOptional ? 'v2-runtime-hint is-quiet' : 'v2-runtime-hint'
   const bootstrapBusy = Boolean(props.bootstrap && !props.bootstrap.result && !props.bootstrap.error)
+  const waitReason = props.bootstrap?.quiet ? '正在核对账号配置' : props.bootstrap?.label
   // 「已给…配好密钥」那句到点收起（见 bootstrapNoticeExpiresAt）。首页每次进来都重新挂上，「现在」从挂上那一刻算，
   // 回到首页时已经过了点的就不再冒出来；挂着的时候到点叫一次重画。开着的工具等着换线路的那几条已经由上方
   // 那句总的说了，不算横幅里还要客户动手的。
   const bootstrapNoticeUntil = bootstrapNoticeExpiresAt(props.bootstrap?.result
     ? { ...props.bootstrap, result: { ...props.bootstrap.result, failed: bootstrapFailed, warnings: bootstrapWarnings } }
-    : props.bootstrap)
+    : props.bootstrap, walletEmpty)
   const [bootstrapNoticeClock, setBootstrapNoticeClock] = useState(() => Date.now())
   useEffect(() => {
     if (bootstrapNoticeUntil === null) return
@@ -922,7 +974,7 @@ export function Home(props: HomeProps) {
     const timer = window.setTimeout(() => setRouteClock(Date.now()), remaining)
     return () => window.clearTimeout(timer)
   }, [hijackUntil])
-  const routeTexts = toolRouteHomeTexts(props.toolRouteStatus, routeClock)
+  const routeTexts = toolRouteHomeTexts(props.toolRouteStatus, Math.max(Date.now(), routeClock))
   const launchWaitingForAccount = useCallback((provider: ProviderId): boolean => {
     const tool = tools.find((entry) => entry.provider === provider)
     if (!tool || tool.source === 'official' || tool.source === 'manual' || tool.source === 'deepseek') return false
@@ -998,8 +1050,10 @@ export function Home(props: HomeProps) {
     const broken = config && settled ? brokenConfigOf(config, tool.provider) : null
     const installFailure = !tool.status.installed && !installJob && !tool.error ? props.installFailures?.[tool.id] ?? null : null
     const updateFailure = tool.id === 'codexDesktop' && tool.status.installed && !installJob && !tool.error && props.desktopUpdateFailures?.codexDesktop !== undefined
+    const stage = bootstrapAction(tool)
     const status = uninstallJob ? 'uninstalling' as const : installJob ? 'installing' as const : tool.error ? 'detectionFailed' as const : !tool.status.installed ? 'missing' as const
       : configUnavailable ? 'configUnavailable' as const
+      : tool.configurationConflict ? 'configConflict' as const
       : broken ? 'configBroken' as const
       : ccSwitch ? 'ccSwitch' as const
       : shadowed ? 'codexShadowed' as const
@@ -1007,7 +1061,7 @@ export function Home(props: HomeProps) {
       : foreignKey === 'otherSite' ? 'otherSiteKey' as const : foreignKey === 'otherAccount' ? 'otherAccountKey' as const
       : tool.source === 'unknown' && !ownershipPending ? 'unknownSource' as const
       : hooksStale ? 'cliHooksStale' as const : tool.source === 'official' ? 'official' as const
-        : bootstrapBusy && !tool.configured ? 'configuring' as const
+        : stage && !tool.configured && !notEnabled && !unrecognized && tool.source !== 'manual' && tool.source !== 'deepseek' ? 'configuring' as const
         : tool.configured ? 'ready' as const : notEnabled ? 'notEnabled' as const : 'unconfigured' as const
     // 用当前账号连着的工具在余额 $0 时打开了也用不了，发第一句话就报错，而卡上还是一颗深色「打开」，
     // 跟上面「余额是 $0」那条打架（主路卡点 F4）。角标换「余额为零」、主按钮换「前往充值」，「打开」照样能点。
@@ -1036,8 +1090,9 @@ export function Home(props: HomeProps) {
     // 扫描结束后仍可能在写入和复核新线路，旧配置不能在这段时间被工具读走。
     const waitingForAccount = openable && launchWaitingForAccount(tool.provider)
     const primaryLabel = launchJob ? '打开中' : uninstallJob ? '卸载中' : installJob ? '安装中' : unrecognized ? '使用星芒安装' : configUnavailable ? '重新配置'
-      : bootstrapBusy && !tool.configured ? '配置中' : tool.error ? '重新检测' : !tool.status.installed ? installFailure ? gatedInstallLabel ?? '重试' : manualInstall ? '安装指南' : gatedInstallLabel ?? '安装'
-      : openable ? '打开' : status === 'notEnabled' && props.onHelp ? '联系客服' : '确认连接'
+      : status === 'configConflict' ? '查看原因' : tool.error ? '重新检测'
+      : !tool.status.installed ? installFailure ? gatedInstallLabel ?? '重试' : manualInstall ? '安装指南' : gatedInstallLabel ?? '安装'
+      : status === 'configuring' && stage ? stage : openable ? '打开' : status === 'notEnabled' && props.onHelp ? '联系客服' : '确认连接'
     const primary = () => unrecognized ? props.onInstall(tool.id) : configUnavailable ? props.onConfigure(tool.id) : tool.error ? props.onScan() : !tool.status.installed ? props.onInstall(tool.id)
       // 账号没开通的，「确认连接」点进去是配置框，帮不上忙：换成去找客服（主路卡点 F5）。
       : !openable ? status === 'notEnabled' && props.onHelp ? props.onHelp() : props.onConfigure(tool.id)
@@ -1045,7 +1100,9 @@ export function Home(props: HomeProps) {
     // 别的工具正在打开时只拦「打开」（一次只放一个，见 launchBusy）：「安装」「重新检测」这几样不跟它抢，
     // 以前也跟着灰掉，客户看到的是一个在开、别的都装不了（yoyo 2026-12-04）。
     const primaryLaunches = !unrecognized && !configUnavailable && !tool.error && tool.status.installed && openable
-    const primaryDisabled = Boolean(switchJob || repairJob || uninstallJob) || waitingForScan || waitingForAccount || (launchBusy && primaryLaunches) || (bootstrapBusy && !tool.configured && !configUnavailable)
+    const waitingForBootstrap = waitingForAccount || (bootstrapBusy && !tool.configured && !configUnavailable && !tool.configurationConflict)
+    const waitHint = waitingForBootstrap ? 'home-account-wait' : undefined
+    const primaryDisabled = Boolean(switchJob || repairJob || uninstallJob) || waitingForScan || waitingForBootstrap || (launchBusy && primaryLaunches)
     // 文件坏了时读出来的来源不作数（见 brokenConfigOf），不说成官方账号。
     const officialLine = tool.source === 'official' && !broken && config ? officialAccountSubtitle(config, Date.now()) : null
     // Codex 用官方账号却还没用 ChatGPT 登录：写「官方账号待登录」，别让人以为已经能用。
@@ -1055,7 +1112,7 @@ export function Home(props: HomeProps) {
     const sourceLabel = sourceChipLabels[tool.source === 'official' || tool.source === 'manual' || tool.source === 'deepseek' ? tool.source : 'account']
     return { installJob, uninstallJob, launchJob, switchJob, repairJob, job, config, configUnavailable, status, zeroBalance, broken, ccSwitch, foreignKey, shadowed, unrecognized, openable,
       hooksStale, hooksDetail, hooksAutoRepaired, hooksMissing, installFailure, updateFailure, opensWorkspace, workspaces, lastWorkspace, startsFresh, manualInstall,
-      elevationHint, waitingForScan, waitingForAccount, primaryLabel, primary, primaryDisabled, officialLine, officialPending, routeLabel, sourceLabel,
+      elevationHint, waitingForScan, waitingForAccount, waitHint, stage, primaryLabel, primary, primaryDisabled, officialLine, officialPending, routeLabel, sourceLabel,
       ownershipPending }
   }
   type ToolState = ReturnType<typeof toolState>
@@ -1063,6 +1120,7 @@ export function Home(props: HomeProps) {
   /** 装好以后卡片中间那行：「线路2 · 模型 · v版本」，官方账号写套餐和续期。 */
   function versionLine(tool: ToolPresentation, state: ToolState): { text: string; title?: string } {
     const version = versionText(tool.currentVersion)
+    if (tool.id === 'codex' && state.config?.workspaceModelOverride) return { text: '项目另选了模型 · ' + version, title: '上次选择的可信项目单独设置了模型。账号来源仍由全局配置决定。' }
     if (state.officialLine) {
       const head = state.officialPending && !snapshot?.config.providers[tool.provider].officialAccountPlan ? '官方账号待登录' : state.officialLine.text
       return { text: `${head} · ${version}`, title: state.officialLine.renewal }
@@ -1078,7 +1136,8 @@ export function Home(props: HomeProps) {
       account: { checked: tool.source === 'account', disabled: !switchable && tool.source !== 'account',
         onSelect: () => { if (tool.source !== 'account') props.onSwitchAccount?.(tool.id, 'account') } },
       official: { checked: tool.source === 'official', disabled: !switchable && tool.source !== 'official',
-        signedIn: config?.officialAccountEmail ? [config.officialAccountEmail, config.officialAccountPlan].filter(Boolean).join('，') : null,
+        signedIn: config?.officialAccountEmail ? [config.officialAccountEmail, config.officialAccountPlan].filter(Boolean).join('，')
+          : config?.officialLoginPresent === true ? '已登录' : config?.officialLoginPresent === null ? '登录状态未确认' : null,
         onSelect: () => { if (tool.source !== 'official') props.onSwitchAccount?.(tool.id, 'official') } },
       manual: { checked: tool.source === 'manual', onSelect: () => props.onConfigure(tool.id) },
       // DeepSeek 开放平台要先填密钥、验证，点了打开配置框并选好这一张卡。
@@ -1148,7 +1207,9 @@ export function Home(props: HomeProps) {
         ...(revert && revert !== rollback && props.onRevert ? [{ label: `回退到更新前的 ${versionText(revert)}…`, testId: `tool-${tool.id}-revert`, onSelect: () => props.onRevert?.(tool.id, revert) }] : []),
         // 「安装卸载」页拆掉以后重装从这里点（问2）：同那一页的「重新安装」，版本由主进程按已验证名单定。
         // 别的软件管着的、星芒装不了的不给，同那一页。
-        ...(!externalManaged && !tool.error && !state.unrecognized && managedInstall(tool.id) ? [{ label: '重新安装', testId: `tool-${tool.id}-reinstall`, onSelect: () => props.onInstall(tool.id) }] : []),
+        ...(tool.id === 'codexDesktop' && snapshot?.platform.isMac
+          ? !update?.newer && managedInstall(tool.id) ? [{ label: '检查更新', testId: 'tool-codexDesktop-check-update', onSelect: props.onScan }] : []
+          : !externalManaged && !tool.error && !state.unrecognized && managedInstall(tool.id) ? [{ label: '重新安装', testId: `tool-${tool.id}-reinstall`, onSelect: () => props.onInstall(tool.id) }] : []),
         // 界面上一直只把配置路径写成一行灰字，而 `.` 开头的目录在资源管理器和
         // 访达里默认都看不见，用户和客服只能手敲路径。
         ...(props.onOpenConfigDirectory ? [{
@@ -1206,11 +1267,58 @@ export function Home(props: HomeProps) {
     return null
   }
 
+  function renderConnection() {
+    const { onInspect } = props
+    if (!connectionId || !onInspect) return null
+    const tool = tools.find(item => item.id === connectionId) ?? external.find(item => item.id === connectionId)
+      ?? antigravityCards.find(item => item.id === connectionId)
+    if (!tool) return null
+    const accountName = !account ? null : props.historicalAccount ? '历史账号' as const : '星芒账号' as const
+    const context = { account: accountName, offline, subscriptionPending: Boolean(bootstrapResult?.subscriptionIssue) }
+    const common = { tool, onClose: () => setConnectionId(null), onInspect: () => onInspect(tool.id),
+      onNavigate: props.onNavigate, onHelp: props.onHelp, supportsUsage: props.supportsUsage === true }
+    if ('provider' in tool) {
+      const state = toolState(tool)
+      const syncError = bootstrapFailed.find(entry => entry.provider === tool.provider)?.message
+        ?? bootstrapResult?.keyChangeFailed?.find(entry => entry.provider === tool.provider)?.message ?? props.bootstrap?.error
+      const pending = loading || (!error && (state.ownershipPending || Boolean(props.accountRestoring || snapshot?.config.ownershipPending)))
+        || accountKeyChangeInProgress(props.bootstrap ?? null, tool.provider)
+        || tools.some(item => item.provider === tool.provider && toolState(item).job)
+      return <ToolConnectionDialog {...common} context={{ ...context, config: configFailure ? undefined : state.config, checkedAt: snapshot?.system.checkedAt,
+        pending, failed: Boolean(error), syncError, installFailed: Boolean(state.installFailure) }}
+        primary={{ label: state.primaryLabel, run: state.primary, disabled: state.primaryDisabled, waitHint: state.waitHint && !state.job ? waitReason : undefined }}
+        onConfigure={() => props.onConfigure(tool.id)} />
+    }
+    if ('target' in tool) {
+      const primary = antigravityPrimary(tool)
+      return <ToolConnectionDialog {...common} primary={primary}
+        context={{ ...context, pending: Boolean(props.accountRestoring || primary.switching) }} />
+    }
+    const primary = externalPrimary(tool)
+    return <ToolConnectionDialog {...common} primary={primary.unsupported ? null : primary} onConfigure={() => props.onConfigureExternal(tool.id)}
+      context={{ ...context, pending: Boolean(props.accountRestoring || externalBusy || primary.switchJob || primary.installJob || primary.launchJob) }} />
+  }
+
+  function connectionItem(id: HomeToolId): MenuItem | undefined {
+    return props.onInspect ? { label: '接入详情', icon: Info, testId: `tool-${id}-connection-menu`, onSelect: () => setConnectionId(id) } : undefined
+  }
+
+  function bootstrapAction(tool: ToolPresentation) {
+    const progress = props.bootstrap
+    if (!bootstrapBusy || !progress || progress.quiet || tool.error || !tool.status.installed) return null
+    if (progress.targetTools && !progress.targetTools.includes(tool.id)) return null
+    if (progress.phase === 'configuring' && progress.writing?.includes(tool.provider)) return '写入中'
+    if (!progress.targetTools) return null
+    if (progress.phase === 'verifying') return '复核中'
+    return progress.phase === 'configuring' ? '核对中' : null
+  }
+
   function renderTool(tool: ToolPresentation) {
     const state = toolState(tool)
     const { installJob, job, status } = state
     const name = toolRegistry.find((entry) => entry.id === tool.id)?.name ?? tool.name
-    const [statusText, statusTone] = statuses.tool[state.zeroBalance ? 'zeroBalance' : status]
+    const [defaultText, statusTone] = statuses.tool[state.zeroBalance ? 'zeroBalance' : status]
+    const statusText = status === 'configuring' && state.stage ? state.stage : defaultText
     // 字包一层 span 才有省略号（components.css 的 .xm-tool-card-badge），被截时悬停看全文。
     const statusPill = <Pill tone={statusTone} dot><span title={statusText}>{statusText}</span></Pill>
     const repairBusy = Boolean(state.repairJob)
@@ -1218,7 +1326,7 @@ export function Home(props: HomeProps) {
       ? <Button variant="secondary" size="sm" loading={repairBusy} title="修改前将自动备份原设置" onClick={() => props.onRepairConfig?.(tool.id)} testId={`tool-${tool.id}-repair-config`}>{repairBusy ? '正在修复' : '立即修复'}</Button>
       : status === 'configChanged' && props.onRewriteKey
         // 写密钥那一轮在跑（点了这颗、或别处触发的）时转圈，不让再点。
-        ? <Button variant="secondary" size="sm" loading={bootstrapBusy} disabled={bootstrapBusy} onClick={() => props.onRewriteKey?.(tool.id)} testId={`tool-${tool.id}-rewrite-key`}>{bootstrapBusy ? '正在写入' : '重新写入密钥'}</Button>
+        ? <Button variant="secondary" size="sm" loading={Boolean(state.stage)} disabled={bootstrapBusy} aria-describedby={state.waitHint} onClick={() => props.onRewriteKey?.(tool.id)} testId={`tool-${tool.id}-rewrite-key`}>{state.stage ?? '重新写入密钥'}</Button>
       : status === 'ccSwitch' && props.onSwitchAccount
         ? <Button variant="secondary" size="sm" title={restoreTitle} onClick={() => props.onSwitchAccount?.(tool.id, 'account')} testId={`tool-${tool.id}-replace-cc-switch`}>{restoreLabel}</Button>
       : status === 'otherSiteKey' && props.onSwitchAccount
@@ -1233,6 +1341,7 @@ export function Home(props: HomeProps) {
       ?? (state.installFailure ? `安装失败：${state.installFailure.reason.replace(/[。.\s]+$/, '')}，已还原`
         : state.updateFailure ? desktopUpdateFailedLine
         : state.unrecognized ? unrecognizedInstallDetail
+        : status === 'configConflict' ? tool.configurationConflict
         : status === 'configBroken' && state.broken ? brokenConfigDetails[state.broken]
         : status === 'configChanged' ? configChangedDetail
         : status === 'codexShadowed' ? codexShadowedDetail
@@ -1244,7 +1353,7 @@ export function Home(props: HomeProps) {
         : !tool.status.installed ? state.elevationHint ?? homeToolBlurbs[tool.id]
         : tool.id === 'codexDesktop' ? tool.versionAdvice?.blockedReason ?? null : null)
     const metaTone = state.installFailure || state.updateFailure || status === 'detectionFailed' || status === 'configBroken' ? 'bad' as const
-      : state.unrecognized || ['configChanged', 'ccSwitch', 'codexShadowed', 'cliHooksStale', 'otherSiteKey', 'otherAccountKey'].includes(status) ? 'warn' as const : undefined
+      : state.unrecognized || ['configConflict', 'configChanged', 'ccSwitch', 'codexShadowed', 'cliHooksStale', 'otherSiteKey', 'otherAccountKey'].includes(status) ? 'warn' as const : undefined
     const meta = detail ?? line?.text ?? ''
     // 底下左边：切换中写在做什么；正常的是来源牌；出问题的是彩色小牌；没装的是灰字「未安装」。
     const badge = state.switchJob ? <span className="v2-tool-card-busy" role="status"><Spinner />{`${state.switchJob.label}…`}</span>
@@ -1259,22 +1368,22 @@ export function Home(props: HomeProps) {
         : statusPill
     // 检测失败时按钮是「重新检测」，不配下载箭头（#1132）。「使用星芒安装」也不配：卡上放不下箭头加六个字。
     const primaryButton = <Button size="sm" variant={tool.status.installed ? 'primary' : 'secondary'} loading={Boolean(state.launchJob)}
-      disabled={state.primaryDisabled}
+      disabled={state.primaryDisabled} aria-describedby={state.waitHint}
       title={state.lastWorkspace ? `在 ${state.lastWorkspace.path} 打开` : undefined}
       icon={!tool.status.installed && !tool.error && !state.manualInstall && !state.installFailure ? Download : undefined}
-      onClick={state.primary} testId={`tool-${tool.id}-primary`}>{state.primaryLabel}</Button>
+      onClick={singleActivation(state.primary)} testId={`tool-${tool.id}-primary`}>{state.primaryLabel}</Button>
     // 卡底下放不下两颗按钮还不挤掉角标（一张卡约 235 宽）：同被拦着的那几种，「打开」在「…」第一项。
     // 从那里点了「打开」，打开的那一会儿照旧是转圈的「打开中」。
     const rechargeButton = state.zeroBalance && !state.job
       ? <Button size="sm" variant="primary" onClick={() => props.onNavigate('account', 'recharge')} testId={`tool-${tool.id}-recharge`}>前往充值</Button> : null
     const actions = installJob ? installJob.cancellable
-      ? <Button variant="ghost" size="sm" icon={X} loading={installJob.cancelling} onClick={() => props.onCancelInstall(tool.id)} testId={`tool-${tool.id}-cancel`}>{installJob.cancelling ? '正在停止' : '取消'}</Button>
+      ? <Button variant="ghost" size="sm" icon={X} loading={installJob.cancelling} onClick={singleActivation(() => props.onCancelInstall(tool.id))} testId={`tool-${tool.id}-cancel`}>{installJob.cancelling ? '正在停止' : '取消'}</Button>
       : null
       : state.switchJob || state.uninstallJob ? null
         // 程序都跑不起来时修配置、充值都帮不上忙，先给装的那颗；装好以后那几样照旧出来。
         : state.unrecognized ? primaryButton
           : fixButton ?? rechargeButton ?? primaryButton
-    return <ToolCard key={tool.id} tool={tool.id} off={!tool.status.installed && !installJob && !tool.error} meta={meta} metaTone={metaTone}
+    return <ToolCard key={tool.id} tool={tool.id} connection={connectionItem(tool.id)} installed={tool.status.installed} busy={Boolean(job)} off={!tool.status.installed && !installJob && !tool.error} meta={meta} metaTone={metaTone}
       metaTitle={detail ?? line?.title ?? undefined} link={toolLink(tool, state)} badge={badge} actions={actions}
       progress={typeof installJob?.percent === 'number' ? installJob.percent : undefined}
       menu={toolMenu(tool, state)} menuLabel={`${spacedName(name)}更多操作`} testId={`tool-row-${tool.id}`} />
@@ -1298,10 +1407,11 @@ export function Home(props: HomeProps) {
     // installSupported 为假）要客户自己下载。原来按钮写「暂不支持」且点不动，客户看到的是
     // 死路一条；现在带他去教程里那一章（第七批 3）。表里有的照常「安装」。
     // WorkBuddy 不走这里：星芒不装、不给下载，没装时按钮是「重新检测」（external-model.ts，yoyo 2026-11-18「下线」）。
-    const manualInstall = tool.action === 'install' && tool.disabled && snapshot?.platform.isMac === true
+    const setup = externalSetupAction(tool.status, snapshot?.platform.isMac === true)
+    const manualInstall = tool.action === 'install' && setup === 'guide'
     // Windows 上缺系统安装组件时一键安装不了，与其留一颗点不动的「暂不支持」，
     // 不如直接把人送到官网下载页（网址由主进程给，白名单逐条收录）。
-    const downloadUrl = tool.action === 'install' && tool.disabled && !manualInstall && props.onOpenExternalDownload ? tool.status.officialDownloadUrl ?? null : null
+    const downloadUrl = tool.action === 'install' && setup === 'download' && props.onOpenExternalDownload ? tool.status.officialDownloadUrl ?? null : null
     const unsupported = tool.disabled && !manualInstall && !downloadUrl
     const label = launchJob ? '打开中' : installJob ? '安装中' : tool.action === 'scan' ? '重新检测' : tool.action === 'install' ? manualInstall ? '安装指南' : downloadUrl ? '前往官网下载' : tool.disabled ? '暂不支持' : gatedInstallLabel ?? '安装' : tool.action === 'launch' ? '打开' : '确认连接'
     const run = () => manualInstall ? props.onNavigate('tutorial', macDesktopTutorialTopic) : downloadUrl ? props.onOpenExternalDownload?.(downloadUrl) : tool.action === 'scan' ? props.onScan() : tool.action === 'install' ? props.onInstallExternal(tool.id) : tool.action === 'launch' ? props.onLaunchExternal(tool.id) : props.onConfigureExternal(tool.id)
@@ -1310,7 +1420,7 @@ export function Home(props: HomeProps) {
       title: unsupported
         ? tool.status.installHint ?? '本机不支持'
         : !tool.status.installed && tool.id === 'workbuddy'
-          ? '请自行安装 WorkBuddy，安装完成后点击「重新检测」即可自动连接当前账号'
+          ? '请自行安装 WorkBuddy，安装后点击「重新检测」。首次打开可能还需登录腾讯账号。'
           : undefined,
       installs: tool.action === 'install' && !unsupported && !manualInstall }
   }
@@ -1325,19 +1435,23 @@ export function Home(props: HomeProps) {
     const updateFailed = !job && tool.status.installed && !tool.status.detectionError && props.desktopUpdateFailures?.[tool.id] !== undefined
     // 一键装不了（去官网下载、暂不支持）时，中间那行照旧写主进程给的那句该怎么办，不换成介绍。
     const jobLabel = job && job === installJob ? `${desktopUpdatePrefix(props.desktopUpdateTargets?.[tool.id])}${job.label}` : job?.label
+    // 客户端仍可打开查看本地内容。只在当前账号、当前配置且没有待切换事项时说明余额影响。
+    const emptyAccount = walletEmpty && !externalCached && status === 'ready' && tool.status.configured
+      && tool.status.configurationSource === 'xingmang' && !tool.status.keyPending && !tool.status.routePending
     const meta = jobLabel ?? (updateFailed ? desktopUpdateFailedLine : status === 'missing' ? (downloadUrl || unsupported) && tool.status.installHint ? tool.status.installHint : homeToolBlurbs[tool.id]
       // 里面已经有一份别家的配置、只是没配全（Claude Desktop 的第三方推理）时，照旧写那一句，不笼统说没连上。
-      : status === 'unconfigured' && tool.status.configurationSource !== 'other' && !tool.status.configurationError && !tool.status.detectionError ? unconfiguredDetail : tool.detail)
-    const metaTone = status === 'detectionFailed' || tool.status.configurationError || updateFailed ? 'bad' as const : undefined
+      : status === 'unconfigured' && missingExternalConnection(tool) ? unconfiguredDetail
+      : emptyAccount ? `余额为零，可能无法回复 · ${tool.detail}` : tool.detail)
+    const metaTone = status === 'detectionFailed' || tool.status.configurationError || updateFailed || (!job && emptyAccount) ? 'bad' as const : undefined
     // 只有 Claude Desktop 有两种登录可切；WorkBuddy、OpenCode 的来源牌不可点，额度从哪扣写在悬停说明里。
     const switchable = tool.id === 'claudeDesktop' && Boolean(props.onSwitchExternalSource) && !job
-      && (status === 'official' || (status === 'ready' && tool.status.configurationSource === 'xingmang'))
+      && (status === 'official' || (status === 'ready' && tool.status.configured && tool.status.configurationSource === 'xingmang'))
     const badge = installJob ? typeof installJob.percent === 'number' ? undefined : <span className="v2-tool-card-busy" role="status"><Spinner label={installJob.label} /></span>
       : updateFailed && props.onShowDesktopUpdateFailure ? <Button variant="ghost" size="sm" onClick={() => props.onShowDesktopUpdateFailure?.(tool.id)} testId={`tool-${tool.id}-why`}>查看原因</Button>
       : status === 'missing' ? <span className="v2-tool-card-off">{statuses.tool.missing[0]}</span>
       : switchable ? externalSourceMenu(tool, status === 'official')
-      : status === 'ready' && tool.status.configurationSource === 'xingmang' ? <span className="v2-source-chip is-static" title="费用从当前账号余额中扣除" data-testid={`tool-${tool.id}-source`}>{sourceChipLabels.account}</span>
-        : <Pill tone={statuses.tool[status][1]} dot><span title={statuses.tool[status][0]}>{statuses.tool[status][0]}</span></Pill>
+      : status === 'ready' && tool.status.configured && tool.status.configurationSource === 'xingmang' ? <span className="v2-source-chip is-static" title="已设置当前账号，实际用量以账单为准" data-testid={`tool-${tool.id}-source`}>{sourceChipLabels.account}</span>
+        : <Pill tone={status === 'ready' && !tool.status.configured ? 'neutral' : statuses.tool[status][1]} dot><span title={statuses.tool[status][0]}>{statuses.tool[status][0]}</span></Pill>
     const actions = installJob?.cancellable && props.onCancelInstallExternal
       ? <Button variant="ghost" size="sm" icon={X} loading={installJob.cancelling} onClick={() => props.onCancelInstallExternal?.(tool.id)} testId={`tool-${tool.id}-cancel`}>{installJob.cancelling ? '正在停止' : '取消'}</Button>
       : installJob ? null
@@ -1345,13 +1459,13 @@ export function Home(props: HomeProps) {
         : status === 'ccSwitch' && props.onSwitchExternalSource
           ? <Button variant="secondary" size="sm" title={restoreTitle} loading={Boolean(switchJob)} onClick={() => props.onSwitchExternalSource?.(tool.id, 'account')} testId={`tool-${tool.id}-replace-cc-switch`}>{restoreLabel}</Button>
         : <Button size="sm" variant={tool.status.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={primaryDisabled} title={primaryTitle}
-          icon={installs ? Download : undefined} onClick={primary} testId={tool.action === 'configure' ? `home-client-${tool.id}` : `tool-${tool.id}-primary`}>{primaryLabel}</Button>
+          icon={installs ? Download : undefined} onClick={singleActivation(primary)} testId={tool.action === 'configure' ? `home-client-${tool.id}` : `tool-${tool.id}-primary`}>{primaryLabel}</Button>
     const link = updateTarget ? <button type="button" className="xm-tool-card-link" onClick={() => props.onUpdateDesktopApp?.(tool.id, updateTarget)} data-testid={`tool-${tool.id}-update`}>
       <RefreshCw size={12} aria-hidden="true" /><span>{gatedUpdateLabel ?? `可更新到 ${versionText(updateTarget)}`}</span></button>
       : status === 'missing' && tool.id === 'workbuddy'
-        ? <span className="v2-tool-external-note" data-testid="tool-workbuddy-install-note">安装后点击「重新检测」即可自动连接</span>
+        ? <span className="v2-tool-external-note" data-testid="tool-workbuddy-install-note">重新检测可连接，可能还需腾讯登录</span>
         : undefined
-    return <ToolCard key={tool.id} tool={tool.id} off={!tool.status.installed && !installJob && !tool.status.detectionError} meta={meta} metaTone={metaTone} metaTitle={meta}
+    return <ToolCard key={tool.id} tool={tool.id} connection={connectionItem(tool.id)} installed={tool.status.installed} busy={Boolean(job)} off={!tool.status.installed && !installJob && !tool.status.detectionError} meta={meta} metaTone={metaTone} metaTitle={meta}
       link={link} badge={badge} actions={actions} progress={typeof installJob?.percent === 'number' ? installJob.percent : undefined}
       menu={tool.status.installed && !job ? [
         // 认下 CC Switch 那份的出路，同命令行工具：不然那颗黄牌会一直挂着。
@@ -1385,55 +1499,61 @@ export function Home(props: HomeProps) {
   /** Antigravity 那颗主按钮：卡片和顶上大卡共用，同 externalPrimary。 */
   function antigravityPrimary(card: AntigravityPresentation) {
     const installJob = jobs[card.id], launchJob = jobs[`launch:${card.id}`], switchJob = jobs[`switch:${card.id}`], job = launchJob ?? switchJob ?? installJob
-    const switching = antigravityCards.some((other) => Boolean(jobs[`switch:${other.id}`]))
+    const switching = antigravityCards.some((other) => Boolean(jobs[other.id] || jobs[`launch:${other.id}`] || jobs[`switch:${other.id}`]))
     const remembered = card.target === 'cli' ? snapshot?.config.rememberedWorkspace : undefined
     return { installJob, launchJob, switchJob, job, switching, remembered,
-      label: launchJob ? '打开中' : card.installed ? '打开' : gatedInstallLabel ?? '安装',
-      run: () => card.installed ? props.onOpenAntigravity?.(card.target) : props.onInstallAntigravity?.(card.target),
+      label: launchJob ? '打开中' : card.incomplete ? '重新检测' : !card.installed ? gatedInstallLabel ?? '安装' : card.external ? '接管配置' : '打开',
+      run: () => card.incomplete ? props.onOpenAntigravity?.(card.target) : !card.installed ? props.onInstallAntigravity?.(card.target) : card.external
+        ? props.onSwitchAntigravitySource?.(card.target, 'account') : props.onOpenAntigravity?.(card.target),
       disabled: Boolean(job) || switching,
-      title: card.installed && remembered ? `在 ${remembered} 打开` : undefined }
+      title: card.installed && !card.incomplete && !card.external && remembered ? `在 ${remembered} 打开` : undefined }
   }
 
   function renderAntigravity(card: AntigravityPresentation) {
     const { installJob, launchJob, job, switching, label: primaryLabel, run: primary, disabled: primaryDisabled, title: primaryTitle } = antigravityPrimary(card)
-    const meta = job?.label ?? (card.installed ? card.official ? antigravityOfficialMeta : antigravityInstalledMeta : homeToolBlurbs[card.id])
+    const meta = job?.label ?? (card.incomplete && !card.installed ? '暂时无法确认安装状态，请重新检测。' : !card.installed ? homeToolBlurbs[card.id]
+      : card.external ? '已保留原设置，请从系统打开'
+      : card.incomplete ? '请重新检测或在更多操作中重试'
+      : card.official ? antigravityOfficialMeta : antigravityInstalledMeta)
     const switchable = card.installed && !job && !switching && Boolean(props.onSwitchAntigravitySource)
     const badge = installJob ? typeof installJob.percent === 'number' ? undefined : <span className="v2-tool-card-busy" role="status"><Spinner label={installJob.label} /></span>
+      : card.incomplete && !card.installed ? <Pill tone="warn">检测未完成</Pill>
       : !card.installed ? <span className="v2-tool-card-off">{statuses.tool.missing[0]}</span>
+      : card.external || card.incomplete ? <Pill tone={statuses.tool.unconfigured[1]} dot>{card.external ? '外部配置' : '切换未完成'}</Pill>
       : switchable && (card.official || card.configured) ? antigravitySourceMenu(card)
       : card.official ? <span className="v2-source-chip is-static" title="使用您自己的 Google 账号登录" data-testid={`tool-${card.id}-source`}>{sourceChipLabels.official}</span>
-      : card.configured ? <span className="v2-source-chip is-static" title="费用从当前账号余额中扣除" data-testid={`tool-${card.id}-source`}>{sourceChipLabels.account}</span>
+      : card.configured ? <span className="v2-source-chip is-static" title="已设置当前账号，实际用量以账单为准" data-testid={`tool-${card.id}-source`}>{sourceChipLabels.account}</span>
         : <Pill tone={statuses.tool.unconfigured[1]} dot><span title={statuses.tool.unconfigured[0]}>{statuses.tool.unconfigured[0]}</span></Pill>
     const actions = installJob ? null
       : <Button size="sm" variant={card.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={primaryDisabled}
         title={primaryTitle} icon={card.installed ? undefined : Download}
-        onClick={primary} testId={`tool-${card.id}-primary`}>{primaryLabel}</Button>
+        onClick={singleActivation(primary)} testId={`tool-${card.id}-primary`}>{primaryLabel}</Button>
     const menuItems = card.installed && !job ? [
-      ...(card.target === 'cli' ? [{ label: chooseWorkspaceLabel, testId: `tool-${card.id}-choose-workspace`, onSelect: () => props.onOpenAntigravity?.(card.target, true) }] : []),
+      ...(card.target === 'cli' && !card.external && !card.incomplete ? [{ label: chooseWorkspaceLabel, disabled: switching, testId: `tool-${card.id}-choose-workspace`, onSelect: () => props.onOpenAntigravity?.(card.target, true) }] : []),
       ...(props.onSwitchAntigravitySource ? [
-        ...(card.official || !card.configured ? [{ label: useAccountLabel, disabled: switching, testId: `tool-${card.id}-switch-account`, onSelect: () => props.onSwitchAntigravitySource?.(card.target, 'account') }] : []),
-        ...(!card.official ? [{ label: '切回官方账号', disabled: switching, testId: `tool-${card.id}-switch-official`, onSelect: () => props.onSwitchAntigravitySource?.(card.target, 'official') }] : []),
+        ...(card.canRestore ? [{ label: '恢复原外部配置', disabled: switching, testId: 'tool-' + card.id + '-restore', onSelect: () => props.onSwitchAntigravitySource?.(card.target, 'restore') }] : []),
+        ...(card.official || !card.configured ? [{ label: card.external ? '接管外部配置' : useAccountLabel, disabled: switching, testId: `tool-${card.id}-switch-account`, onSelect: () => props.onSwitchAntigravitySource?.(card.target, 'account') }] : []),
+        ...(!card.official && !card.external ? [{ label: '切回官方账号', disabled: switching, testId: `tool-${card.id}-switch-official`, onSelect: () => props.onSwitchAntigravitySource?.(card.target, 'official') }] : []),
       ] : []),
     ] : []
     const menu = menuItems.length ? menuItems : undefined
-    return <ToolCard key={card.id} tool={card.id} off={!card.installed && !installJob} meta={meta} metaTitle={meta} badge={badge} actions={actions}
+    return <ToolCard key={card.id} tool={card.id} connection={connectionItem(card.id)} installed={card.installed} busy={Boolean(job)} off={!card.installed && !installJob} meta={meta} metaTitle={meta} badge={badge} actions={actions}
       progress={typeof installJob?.percent === 'number' ? installJob.percent : undefined} menu={menu} menuLabel={`${spacedName(card.name)}更多操作`} testId={`tool-row-${card.id}`} />
   }
 
   // 工具区按厂商排（v4），渲染时拆成「已安装」和「更多可安装工具」两段（每段内仍保持原注册次序）。
   const cardEntries = homeToolOrder.flatMap((id): Array<{ id: HomeToolId; installed: boolean; element: ReactNode }> => {
     const cli = tools.find((tool) => tool.id === id)
-    if (cli) return [{ id, installed: cli.status.installed || Boolean(jobs[cli.id]) || Boolean(cli.error), element: renderTool(cli) }]
+    if (cli) return [{ id, installed: cli.status.installed || Boolean(cli.error), element: renderTool(cli) }]
     const client = external.find((tool) => tool.id === id)
-    if (client) return [{ id, installed: client.status.installed || Boolean(jobs[client.id]) || Boolean(client.status.detectionError), element: renderExternal(client) }]
+    if (client) return [{ id, installed: client.status.installed || Boolean(client.status.detectionError), element: renderExternal(client) }]
     const antigravityCard = antigravityCards.find((card) => card.id === id)
-    return antigravityCard ? [{ id, installed: antigravityCard.installed || Boolean(jobs[antigravityCard.id]), element: renderAntigravity(antigravityCard) }] : []
+    return antigravityCard ? [{ id, installed: antigravityCard.installed, element: renderAntigravity(antigravityCard) }] : []
   })
   const installedCards = cardEntries.filter((entry) => entry.installed)
   const missingCards = cardEntries.filter((entry) => !entry.installed)
 
-  // 顶部大卡：优先最近使用且已安装的工具；无近期记录时按工具顺序取第一个已安装的（CLI / 桌面端 / Antigravity / Claude Desktop）；
-  // 正在安装时聚焦该工具；全部未安装时按平台推荐（Windows/Mac 推荐 Codex 桌面端，Linux 推荐 Codex CLI）。
+  // 顶部先跟随安装和本轮明确的配置目标，空闲后回到最近使用、已安装或平台推荐项。
   const installedIds = new Set<string>([
     ...tools.filter((tool) => tool.status.installed).map((tool) => tool.id),
     ...external.filter((client) => client.status.installed).map((client) => client.id),
@@ -1445,10 +1565,18 @@ export function Home(props: HomeProps) {
     if (installedIds.has(session.provider)) { recentHeroId = session.provider as HomeToolId; break }
     if (session.provider === 'codex' && installedIds.has('codexDesktop')) { recentHeroId = 'codexDesktop'; break }
   }
-  const recommendedId = guideRecommendedToolFor(os === 'mac' ? 'mac' : os === 'linux' ? 'linux' : 'win')
-  const heroToolId = recentHeroId
+  const recommendedId = guideRecommendedToolFor(os === 'mac' ? 'mac' : os === 'linux' ? 'linux' : 'win', snapshot ? {
+    installed: snapshot.system.desktopApps.codex.installed, installMode: snapshot.platform.codexDesktop.install,
+  } : undefined)
+  const activeTool = homeToolOrder.find((id) => jobs[id])
+  const installing = cardEntries.find(({ id }) => jobs[id] && jobs[id].kind !== 'uninstall')?.id
+  const targets = bootstrapBusy ? tools.filter(tool => bootstrapAction(tool)) : []
+  const heroToolId = installing
+    ?? targets.find(tool => tool.id === recentHeroId)?.id
+    ?? targets[0]?.id
+    ?? recentHeroId
     ?? homeToolOrder.find((id) => installedIds.has(id))
-    ?? homeToolOrder.find((id) => Boolean(jobs[id]))
+    ?? activeTool
     ?? (tools.some((tool) => tool.id === recommendedId) ? recommendedId : 'claude')
   const heroCli = tools.find((tool) => tool.id === heroToolId) ?? (!tools.length ? undefined : !external.some((c) => c.id === heroToolId) && !antigravityCards.some((c) => c.id === heroToolId) ? tools[0] : undefined)
   const heroExternal = !heroCli ? external.find((client) => client.id === heroToolId) : undefined
@@ -1467,7 +1595,7 @@ export function Home(props: HomeProps) {
             ? <>{typeof installJob.percent === 'number' ? <div className="v2-home-hero-progress"><Progress value={installJob.percent} /><span>{`${Math.round(installJob.percent)}%`}</span></div> : <Spinner label={installJob.label} />}
               {installJob.cancellable && props.onCancelInstallExternal && <Button variant="ghost" size="sm" icon={X} loading={installJob.cancelling} onClick={() => props.onCancelInstallExternal?.(heroExternal.id)} testId="home-hero-cancel">{installJob.cancelling ? '正在停止' : '取消'}</Button>}</>
             : <Button variant="primary" icon={primary.installs ? Download : heroExternal.action === 'launch' ? Play : undefined} loading={Boolean(primary.launchJob)} disabled={primary.disabled} title={primary.title}
-              onClick={primary.run} testId={missing ? 'home-hero-install' : 'home-hero-open'}>{label}</Button>}</div></div>
+              onClick={singleActivation(primary.run)} testId={missing ? 'home-hero-install' : 'home-hero-open'}>{label}</Button>}</div></div>
       </div>
     }
     if (heroAntigravity) {
@@ -1481,7 +1609,7 @@ export function Home(props: HomeProps) {
             ? typeof installJob.percent === 'number' ? <div className="v2-home-hero-progress"><Progress value={installJob.percent} /><span>{`${Math.round(installJob.percent)}%`}</span></div> : <Spinner label={installJob.label} />
             : <>
               <Button variant="primary" icon={heroAntigravity.installed ? Play : Download} loading={Boolean(primary.launchJob)} disabled={primary.disabled} title={primary.title}
-                onClick={primary.run} testId={heroAntigravity.installed ? 'home-hero-open' : 'home-hero-install'}>{label}</Button>
+                onClick={singleActivation(primary.run)} testId={heroAntigravity.installed ? 'home-hero-open' : 'home-hero-install'}>{label}</Button>
               {heroAntigravity.installed && heroAntigravity.target === 'cli' && <Button variant="secondary" icon={FolderOpen} disabled={primary.disabled}
                 onClick={() => props.onOpenAntigravity?.(heroAntigravity.target, true)} testId="home-hero-pick-folder">{chooseWorkspaceLabel}</Button>}
             </>}</div></div>
@@ -1494,33 +1622,37 @@ export function Home(props: HomeProps) {
     if (!heroTool.status.installed && !heroTool.error) {
       return <div className="v2-home-hero-main" data-testid="home-setup">
         <BrandIcon tool={heroTool.id} size={52} variant="tile" />
-        <div className="v2-home-hero-copy"><h2>{name}</h2><p>{state.installJob ? state.installJob.label : '未安装。安装后可在此一键打开'}</p>
+        <div className="v2-home-hero-copy"><h2>{name}</h2><p>{state.installJob?.label ?? state.installFailure?.reason ?? '未安装。安装后可在此一键打开'}</p>
           <div className="v2-home-hero-actions">{state.installJob
             ? <>{typeof state.installJob.percent === 'number' ? <div className="v2-home-hero-progress"><Progress value={state.installJob.percent} /><span>{`${Math.round(state.installJob.percent)}%`}</span></div> : <Spinner label={state.installJob.label} />}
               {state.installJob.cancellable && <Button variant="ghost" size="sm" icon={X} loading={state.installJob.cancelling} onClick={() => props.onCancelInstall(heroTool.id)} testId="home-hero-cancel">{state.installJob.cancelling ? '正在停止' : '取消'}</Button>}</>
-            : <Button variant="primary" icon={Download} disabled={firstScan || loading} onClick={() => props.onInstall(heroTool.id)} testId="home-hero-install">{`安装 ${name}`}</Button>}</div></div>
+            : <Button variant="primary" icon={state.manualInstall || state.installFailure ? undefined : Download} disabled={firstScan || loading || state.primaryDisabled} aria-describedby={state.waitHint} onClick={singleActivation(state.primary)} testId="home-hero-install">{state.installFailure || state.manualInstall ? state.primaryLabel : `安装 ${name}`}</Button>}</div></div>
       </div>
     }
     const last = (recent?.items ?? []).find((session) => session.provider === heroTool.provider && !session.archived)
-    const lastText = recent === null ? null : last ? `上次 ${formatRecentTime(last.updatedAt, Date.now())}` : '尚未使用'
+    const lastText = last ? `上次 ${formatRecentTime(last.updatedAt, Date.now())}` : null
     const official = heroTool.source === 'official' && !state.broken
     const sourceText = official ? officialAccountNames[heroTool.provider] ?? '官方账号'
       : state.zeroBalance ? statuses.tool.zeroBalance[0]
       : state.status === 'ready' ? state.sourceLabel : statuses.tool[state.status][0]
-    const sub = (official ? [sourceText, lastText] : [state.routeLabel?.text, heroTool.model || null, sourceText, lastText]).filter(Boolean).join(' · ')
+    const stage = state.status === 'configuring' || (state.status === 'ready' && state.waitingForAccount) ? state.stage : null
+    const phaseText = stage === '写入中' ? '正在写入当前账号的密钥' : stage === '复核中' ? '正在复核工具配置'
+      : stage ? props.bootstrap?.label : state.waitingForAccount && state.status === 'ready' && !props.bootstrap?.quiet ? '正在核对当前账号的配置' : null
+    const sub = state.job?.label ?? phaseText ?? (official ? [sourceText, lastText] : [sourceText, state.routeLabel?.text, heroTool.model || null, lastText]).filter(Boolean).join(' · ')
     const shortcut = shortcutTools(os).findIndex((entry) => entry.id === heroTool.id) + 1
     const opens = state.openable && !state.configUnavailable && !heroTool.error && !state.installJob && !state.uninstallJob
     return <div className="v2-home-hero-main">
       <BrandIcon tool={heroTool.id} size={52} variant="tile" />
-      <div className="v2-home-hero-copy"><h2>{name}</h2><p title={state.lastWorkspace ? `在 ${state.lastWorkspace.path} 打开` : undefined}>{sub}</p>
+      <div className="v2-home-hero-copy"><h2>{name}</h2><p title={sub}>{sub}</p>
+        {state.lastWorkspace && <div className="v2-home-project" title={state.lastWorkspace.path}><FolderOpen size={14} aria-hidden="true" /><bdi>{state.lastWorkspace.path}</bdi></div>}
         <div className="v2-home-hero-actions">
           {/* 余额为零时大卡地方够：「前往充值」当主按钮排第一，「打开」退成旁边的次按钮，照样能点。 */}
           {state.zeroBalance && <Button variant="primary" icon={Zap} onClick={() => props.onNavigate('account', 'recharge')} testId="home-hero-recharge">前往充值</Button>}
           {opens
-            ? <Button variant={state.zeroBalance ? 'secondary' : 'primary'} icon={Play} loading={Boolean(state.launchJob)} disabled={state.primaryDisabled} title={state.lastWorkspace ? `在 ${state.lastWorkspace.path} 打开` : undefined} onClick={state.primary} testId="home-hero-open"
+            ? <Button variant={state.zeroBalance ? 'secondary' : 'primary'} icon={Play} loading={Boolean(state.launchJob)} disabled={state.primaryDisabled} aria-describedby={state.waitHint} title={state.lastWorkspace ? `在 ${state.lastWorkspace.path} 打开` : undefined} onClick={singleActivation(state.primary)} testId="home-hero-open"
               kbd={shortcut > 0 ? os === 'mac' ? `⌘${shortcut}` : `Ctrl ${shortcut}` : undefined}>{`打开 ${name}`}</Button>
-            : <Button variant="primary" loading={Boolean(state.job)} disabled={state.primaryDisabled} onClick={state.primary} testId="home-hero-open">{state.primaryLabel}</Button>}
-          {state.opensWorkspace && <Button variant="secondary" icon={FolderOpen} disabled={state.waitingForScan || state.waitingForAccount || launchBusy} onClick={() => props.onLaunch(heroTool.id)} testId="home-hero-pick-folder">{chooseWorkspaceLabel}</Button>}
+            : <Button variant="primary" loading={Boolean(state.job || stage)} disabled={state.primaryDisabled} aria-describedby={state.waitHint} onClick={singleActivation(state.primary)} testId="home-hero-open">{state.primaryLabel}</Button>}
+          {state.opensWorkspace && <Button variant="ghost" icon={FolderOpen} disabled={state.waitingForScan || state.waitingForAccount || launchBusy} aria-describedby={state.waitHint} onClick={() => props.onLaunch(heroTool.id)} testId="home-hero-pick-folder">{chooseWorkspaceLabel}</Button>}
         </div></div>
     </div>
   }
@@ -1573,7 +1705,7 @@ export function Home(props: HomeProps) {
   }
   const bootstrapNeedsAction = Boolean(bootstrapResult && (bootstrapFailed.length || bootstrapWarnings.length || bootstrapResult.networkBlocked))
   if (bootstrapResult && bootstrapNoticeWanted && bootstrapNeedsAction) {
-    const configuredText = bootstrapResult.configured.length ? `${configuredKeysText(keyTargetsLabel(bootstrapResult.configured))}。` : ''
+    const configuredText = bootstrapResult.configured.length ? `${configuredKeysText(keyTargetsLabel(bootstrapResult.configured, props.bootstrap?.targetTools), walletEmpty)}。` : ''
     // 账号没开通的工具点多少次「重新同步」都一样，只剩这种失败时不给这个按钮。证书被换掉的那句叫客户点它，
     // 没写成的只是没装的工具时 failed、warnings 都是空的，按钮照样要给。
     const retryWanted = Boolean(props.onBootstrapRetry) && (bootstrapFailed.some((entry) => !isAccountNotEnabledFailure(entry.message)) || bootstrapWarnings.length > 0 || (bootstrapResult.networkBlocked && bootstrapResult.networkBlockedByCertificate))
@@ -1584,7 +1716,7 @@ export function Home(props: HomeProps) {
         {retryWanted && <Button size="xs" variant="secondary" onClick={props.onBootstrapRetry}>重新同步</Button>}
         {supportWanted && <Button size="xs" variant="secondary" onClick={props.onHelp} testId="home-bootstrap-support">联系客服</Button>}
       </> : undefined}>
-      {bootstrapResult.networkBlocked ? networkBlockedNotice(bootstrapResult) : [configuredText, bootstrapFailed.map((entry) => keySyncFailureText(entry.provider, entry.message)).join('；'), bootstrapWarnings.join('；')].filter(Boolean).join(' ')}
+      {bootstrapResult.networkBlocked && !bootstrapResult.subscriptionIssue ? networkBlockedNotice(bootstrapResult) : [configuredText, bootstrapFailed.map((entry) => keySyncFailureText(entry.provider, entry.message)).join('；'), bootstrapWarnings.join('；')].filter(Boolean).join(' ')}
     </HomeNotice>)
   }
   if (error) alerts.push(<HomeNotice key="scan-error" tone="bad" role="alert" testId="home-scan-error" icon={<TriangleAlert size={15} aria-hidden="true" />} action={<Button size="xs" variant="secondary" onClick={props.onScan}>重新检测</Button>}>{error}</HomeNotice>)
@@ -1595,18 +1727,14 @@ export function Home(props: HomeProps) {
   const statusNotices: ReactNode[] = []
   if (props.restart && restartPending) statusNotices.push(<RestartNotice key="restart" restart={props.restart} />)
   if (props.bootstrap && !props.bootstrap.result && !props.bootstrap.error && !props.bootstrap.quiet) {
-    // 写的是哪几家：装着、用当前账号（或还没连上）的命令行工具。Codex 两行共用一份配置，算一个。
-    const targets = tools.filter((tool) => tool.status.installed && tool.source !== 'official' && tool.source !== 'manual' && tool.source !== 'deepseek').map((tool) => tool.provider)
-    // 一个要写的工具都没有（新客户还没装，或装着的都用官方账号、自己的密钥）时，不说「正在给 工具写入密钥」（#1104 第 7 条）。
-    const progressText = targets.length ? `正在为 ${spacedName(keyTargetsLabel(targets))}写入密钥` : '正在准备账号密钥'
-    statusNotices.push(<HomeNotice key="bootstrap" busy testId="home-bootstrap-progress" icon={<Spinner />}>{`${progressText}（${props.bootstrap.percent}%）`}</HomeNotice>)
+    statusNotices.push(<HomeNotice key="bootstrap" busy testId="home-bootstrap-progress" icon={<Spinner />}>{props.bootstrap.label}，完成后可继续操作</HomeNotice>)
   }
   if (bootstrapResult && bootstrapNoticeShown && bootstrapNoticeWanted && !bootstrapNeedsAction) {
-    statusNotices.push(<HomeNotice key="bootstrap-done" tone="ok" testId="home-bootstrap-done" icon={<Check size={15} aria-hidden="true" />}>{configuredKeysText(keyTargetsLabel(bootstrapResult.configured))}</HomeNotice>)
+    statusNotices.push(<HomeNotice key="bootstrap-done" tone="ok" testId="home-bootstrap-done" icon={<Check size={15} aria-hidden="true" />}>{configuredKeysText(keyTargetsLabel(bootstrapResult.configured, props.bootstrap?.targetTools), walletEmpty)}</HomeNotice>)
   }
   if (moneyNotice) {
     statusNotices.push(<HomeNotice key="money" tone="warn" testId={moneyNotice.renew && subscription ? 'home-subscription-warning' : 'home-low-balance'} icon={<TriangleAlert size={15} aria-hidden="true" />}
-      action={<Button size="xs" variant="secondary" onClick={() => props.onNavigate('account', 'recharge')}>{moneyNotice.renew ? '前往续费' : '前往充值'}</Button>}>{moneyNotice.text}</HomeNotice>)
+      action={<Button size="xs" variant="secondary" onClick={() => props.onNavigate('account', 'recharge')}>{moneyNotice.renew ? '前往续费' : '前往充值'}</Button>}>{walletEmpty && routeTexts.outage && dollars !== null ? lowBalanceText(dollars, true) : moneyNotice.text}</HomeNotice>)
   }
   // 画图技能里有客户改过的文件、没自动换成新版（A3）：换不换由他定，点「×」这一版就不再提。
   const staleSkillMark = imageSkillStaleNoticeMark(bootstrapResult?.imageSkillStale, staleSkillDismissed, staleSkillUpdated)
@@ -1657,18 +1785,25 @@ export function Home(props: HomeProps) {
   ...installedExternal.filter((tool) => tool.status.installed && tool.configurationStatus === 'ccSwitch').map((tool) => `${spacedName(tool.name)}${ccSwitchHeaderText}`)]
   // 认不出来路的那份（R1）打不开：页头不能还说「都配好了」。
   const unrecognizedNames = tools.filter((tool) => !jobs[tool.id] && !tool.error && isUnrecognizedInstall(tool.status)).map((tool) => tool.name)
+  const externalStates = installedExternal.filter((tool) => tool.status.installed && !jobs[tool.id])
   const unconnected = [...cliStates.filter((entry) => entry.status === 'unconfigured').map((entry) => entry.tool.name),
-    ...installedExternal.filter((tool) => tool.status.installed && tool.configurationStatus === 'unconfigured' && !tool.status.detectionError).map((tool) => tool.name)]
+    ...externalStates.filter(missingExternalConnection).map((tool) => tool.name)]
+  const needsReview = cliStates.some(({ status }) => status !== 'ready' && status !== 'official')
+    || externalStates.some(({ status, configurationStatus }) => status.detectionError || (configurationStatus !== 'ready' && configurationStatus !== 'official'))
   const lead = cachedPhase ? <span data-testid="home-cached-scan">正在检测本机工具，当前显示上次结果。</span>
     : loading || props.externalLoading && !external.length ? '正在检测本机工具和运行环境…'
-    : offline ? '网络未连接，已安装的工具仍可正常使用。'
+    : offline ? '网络未连接，请联网后确认工具连接状态。'
     : configFailure || !snapshot ? undefined
     : issueNames.length ? `${issueNames.join('，')}，请在下方卡片中处理。`
     : unrecognizedNames.length ? `${spacedName(unrecognizedNames.join('、'))}非星芒安装，无法在星芒中打开，请点击卡片上的「使用星芒安装」。`
     : unconnected.length ? `${spacedName(unconnected.join('、'))}尚未关联当前账号。`
     // 检测失败的卡不算装着（installed 为假），不先拦下来就会落到「还没装工具」或「都配好了」，跟下面红着的卡对不上（D12）。
     : undetectedCount > 0 ? `${undetectedCount} 个工具检测失败，请点击卡片上的「重新检测」。`
+    : activeTool ? jobs[activeTool]?.label
+    : bootstrapBusy ? '正在准备当前账号的工具配置。'
+    : installingCount > 0 ? `正在安装 ${installingCount} 个工具。`
     : installedCount === 0 ? '尚未安装工具，请从下方选择。'
+    : needsReview ? '请在工具卡片中查看配置状态。'
     // 运行环境好不好只看状态栏和「检查」页：页头原来写「运行环境正常」只看了装没装，状态栏还灰着「环境待检测」，两处各说各的（yoyo 2026-11-26「页头不提环境」）。
     : '已安装的工具均已配置。'
 
@@ -1676,12 +1811,18 @@ export function Home(props: HomeProps) {
   const runwayLine = props.supportsUsage === false ? '请在官方网站查看消费记录。'
     : usageError || (balanceRunwayEmpty(runway) ? '余额已用尽'
       : runway?.days != null ? `按近期用量${runwayDaysText(runway.days)}`
+      : balanceFailed ? null
+      : runway?.subscriptionOnly && runway.usableUsd === 0 || runway?.grouped ? balanceRunwayText(runway)
       : runway && runway.usableUsd === null ? null
       : usage ? balance ? '最近 7 天暂无用量' : '获取余额后显示预计可用时长'
       : account ? '正在读取用量' : props.accountRestoring ? '登录恢复后自动显示用量' : '登录后查看用量')
-  const subscriptionLine = subscription ? `另有${subscription.name ?? '订阅'}${subscription.remainingUsd === null ? '' : ` ${money(subscription.remainingUsd)}`}，${subscriptionEndDate(subscription.endsAt)}到期` : null
+  const remaining = subscription?.quotaUnknown ? ' 额度待核对' : subscription?.unlimited ? ' 不限额'
+    : subscription?.remainingUsd != null ? ` ${subscriptionMoney(subscription.remainingUsd, money)}` : ''
+  const subscriptionLine = subscription ? `${subscription.subscriptionOnly ? '只用订阅 · ' : subscription.walletFirst ? '余额优先 · ' : '另有'}${subscription.name ?? '订阅'}${remaining}，${subscriptionEndDate(subscription.endsAt)}到期`
+    : sharedSubscription?.snapshot?.failed ? '订阅信息待核对' : null
   const weekDays = week && week.scope === props.accountScope && balance && balance.quotaPerUnit > 0 ? week.days.map((day) => ({ ...day, usd: day.quota / balance.quotaPerUnit })) : null
-  const weekTotal = weekDays ? weekDays.reduce((sum, day) => sum + day.usd, 0) : weekUsd
+  // 用量接口的滚动 168 小时只用于估算。能查自然日的账号不把这个数暂充七根柱子的合计。
+  const weekTotal = weekDays ? weekDays.reduce((sum, day) => sum + day.usd, 0) : trendWanted ? null : weekUsd
   const weekMax = weekDays ? Math.max(...weekDays.map((day) => day.usd)) : 0
   const lowMoney = Boolean(runway?.low)
   // 「试试第一条命令」那句话跟着这张卡的「打开」会落在哪个文件夹挑（D45）：要替他新建，或者
@@ -1690,26 +1831,37 @@ export function Home(props: HomeProps) {
   const firstRunFreshFolder = firstRunState !== null
     && opensUntouchedStarterWorkspace({ createsFolder: firstRunState.startsFresh, workspace: firstRunState.workspaces[0]?.path }, snapshot?.config)
 
-  return <section className="v2-page v2-home" data-testid="page-home">
+  return <section ref={home} className="v2-page v2-home" data-testid="page-home">
     <PageHead title={`${greeting(new Date().getHours())}${account ? `，${account.username}` : ''}`}
       lead={lead} actions={<>
-        <Button onClick={props.onGuide} testId="home-guide">新手引导</Button>
-        <Button icon={RefreshCw} loading={loading || props.externalLoading} onClick={props.onScan} testId="home-rescan">{loading || props.externalLoading ? '正在检测' : '重新检测'}</Button>
+        <Button variant="ghost" icon={BookOpen} onClick={props.onGuide} testId="home-guide">{props.guidePaused ? '继续新手引导' : '新手引导'}</Button>
+        <Button variant="ghost" icon={RefreshCw} loading={loading || props.externalLoading} onClick={props.onScan} testId="home-rescan">{loading || props.externalLoading ? '正在检测' : '重新检测'}</Button>
       </>} />
     <div className="v2-home-notices">
+      {bootstrapBusy && <span id="home-account-wait" hidden>{waitReason}，请等待核对完成后再操作。</span>}
       {alerts}{shownNotices}
       <div className="v2-home-notice-slot" ref={setNoticeSlot} data-testid="home-notice-slot" />
     </div>
     <div className="v2-home-top">
       <section className="v2-home-hero v2-spotlight-surface" data-testid="home-hero" onPointerMove={handleSurfaceSpotlight}>
         {renderHero()}
-        <div className="v2-home-recent" data-testid="home-recent-card">
-          <div className="v2-home-recent-head"><h3>最近对话</h3><button type="button" className="v2-more-link" onClick={() => props.onNavigate('sessions')}>全部记录<ChevronRight size={13} aria-hidden="true" /></button></div>
+        <div className="v2-home-recent" data-testid="home-recent-card" data-empty={!recentError && !recent?.items.length || undefined}>
+          <div className="v2-home-recent-head">
+            {Boolean(recent?.items.length) && <h3>最近对话</h3>}
+            {!recentError && recent && recent.items.length > 1 && (
+              <button type="button" className="v2-home-recent-toggle" aria-expanded={showOlder} aria-controls={recentListId}
+                aria-label={showOlder ? '收起最近对话' : '展开最近对话'} onClick={() => setShowOlder(!showOlder)} data-testid="home-recent-toggle">
+                最近对话<ChevronDown size={14} aria-hidden="true" />
+              </button>
+            )}
+            <button type="button" className="v2-more-link" onClick={() => props.onNavigate('sessions')}><MessageSquare size={14} aria-hidden="true" />全部记录<ChevronRight size={13} aria-hidden="true" /></button>
+          </div>
           {resumeReplaced && recent && <div className="v2-home-recent-note" role="status" data-testid="home-recent-replaced">{resumeReplaced}</div>}
           {recentError ? <div className="v2-home-recent-empty" role="status">{recentError}<Button size="xs" variant="ghost" onClick={() => setRecentAttempt((value) => value + 1)}>重新加载</Button></div>
-            : !recent ? <div className="v2-home-recent-empty" role="status">正在读取最近记录</div>
-              : recent.items.length ? recent.items.slice(0, 3).map(renderRecentRow)
-                : <div className="v2-home-recent-empty is-idle"><span className="v2-home-recent-empty-icon" aria-hidden="true"><MessageSquare size={15} /></span><span className="v2-home-recent-empty-text">暂无对话记录。使用工具对话后，最近的记录将显示在此处。</span></div>}
+            : !recent ? <span className="v2-visually-hidden" role="status">正在读取最近记录</span>
+              : recent.items.length > 0 && <div id={recentListId} className="v2-home-recent-list" data-expanded={showOlder}>
+                {recent.items.slice(0, 3).map(renderRecentRow)}
+              </div>}
         </div>
       </section>
       <HomeBalanceCard hasBalance={Boolean(balance)} waiting={props.accountRestoring ? 'restoring' : account ? 'reading' : null} onRefresh={balanceStore && account ? refreshBalanceCard : undefined}
@@ -1726,8 +1878,11 @@ export function Home(props: HomeProps) {
       </HomeBalanceCard>
     </div>
     <section className="v2-home-tools" data-testid="home-your-tools">
-      <div className="v2-home-section-head"><h2>工具</h2><span>{[`已安装 ${installedCount} 个`, ...(undetectedCount > 0 ? [`${undetectedCount} 个检测失败`] : [])].join(' · ')}</span></div>
-      {firstScan ? <div className="v2-home-tools-detecting" data-testid="home-tools-detecting"><p className="v2-loading-inline" role="status">正在检测本机已安装的工具</p><Skeleton rows={3} /></div>
+      <div className="v2-home-section-head"><h2 tabIndex={-1} data-anchor="tools">工具</h2><span>{firstScan ? '正在检测本机已安装的工具' : [`已安装 ${installedCount} 个`, ...(installingCount ? [`安装中 ${installingCount} 个`] : []), ...(undetectedCount > 0 ? [`${undetectedCount} 个检测失败`] : [])].join(' · ')}</span></div>
+      {firstScan ? <div className="v2-home-tools-detecting" data-testid="home-tools-detecting">
+        <p className="v2-visually-hidden" role="status">正在检测本机已安装的工具</p>
+        <div className="v2-home-tool-grid" aria-hidden="true">{[0, 1, 2].map((id) => <Skeleton key={id} rows={3} />)}</div>
+      </div>
         : installedCards.length > 0 && missingCards.length > 0 ? <div className="v2-home-tool-sections" data-testid="home-tools">
           <div className="v2-home-tool-group" data-testid="home-tools-installed">
             <h3 className="v2-home-tool-group-title">已安装</h3>
@@ -1735,16 +1890,15 @@ export function Home(props: HomeProps) {
           </div>
           <div className="v2-home-tool-group" data-testid="home-tools-available">
             <h3 className="v2-home-tool-group-title">更多可安装工具</h3>
-            <div className={homeToolGridClass(missingCards.length + 1)} onPointerMove={handleToolGridSpotlight}>
+            <div className={homeToolGridClass(missingCards.length)} onPointerMove={handleToolGridSpotlight}>
               {missingCards.map((entry) => entry.element)}
-              <button type="button" className="v2-home-tool-add" onClick={() => props.onNavigate(toolRequest.page, toolRequest.section)} data-testid="home-tools-request"><Plus size={18} aria-hidden="true" /><b>没有找到需要的工具？</b><span>{toolRequest.text}</span></button>
             </div>
           </div>
         </div>
-        : <div className={homeToolGridClass(cardEntries.length + 1)} data-testid="home-tools" onPointerMove={handleToolGridSpotlight}>
+        : <div className={homeToolGridClass(cardEntries.length)} data-testid="home-tools" onPointerMove={handleToolGridSpotlight}>
           {cardEntries.map((entry) => entry.element)}
-          <button type="button" className="v2-home-tool-add" onClick={() => props.onNavigate(toolRequest.page, toolRequest.section)} data-testid="home-tools-request"><Plus size={18} aria-hidden="true" /><b>没有找到需要的工具？</b><span>{toolRequest.text}</span></button>
         </div>}
+      {!firstScan && <button type="button" className="v2-home-tool-add" onClick={() => props.onNavigate(toolRequest.page, toolRequest.section)} data-testid="home-tools-request"><Plus size={16} aria-hidden="true" /><b>没有找到需要的工具？</b><span>{toolRequest.text}</span></button>}
       {!firstScan && (externalCached || (props.externalLoading && !external.length)) && <div className="v2-loading-inline" role="status" data-testid="home-external-detecting">正在检测 WorkBuddy 和 Claude Desktop</div>}
     </section>
     {firstRunTool && firstRun && <Card title="运行第一条命令" meta={firstRunTool.name} testId="home-first-run"
@@ -1791,11 +1945,12 @@ export function Home(props: HomeProps) {
         <div className="v2-home-well-head"><h2>推荐功能</h2></div>
         <ListRow icon={Plug} title="为 AI 连接浏览器和文件夹" onOpen={() => props.onNavigate('mcp')} actions={<ArrowRight size={16} aria-hidden="true" />} testId="home-suggestion-mcp" />
         <ListRow icon={MessageSquare} title="无需终端，在「创作」中直接提问" onOpen={() => props.onNavigate('chat')} actions={<ArrowRight size={16} aria-hidden="true" />} testId="home-suggestion-chat" />
-        {!codexInUse && <ListRow icon={BookOpen} title="Codex 入门：4 步快速上手" onOpen={() => props.onNavigate('tutorial')} actions={<ArrowRight size={16} aria-hidden="true" />} testId="home-suggestion-codex" />}
+        {!codexInUse && <ListRow icon={BookOpen} title="Codex 入门：4 步快速上手" onOpen={() => props.onNavigate('tutorial', 'start')} actions={<ArrowRight size={16} aria-hidden="true" />} testId="home-suggestion-codex" />}
       </section>
     </div>
     {uninstallGuide && <UninstallGuideDialog guide={uninstallGuide} onClose={() => setUninstallGuide(null)} />}
     {officialOpen && <OfficialQuotaDialog email={snapshot?.config.providers.codex.officialAccountEmail ?? null} initial={official} refresh={() => props.api.officialUsage()} onClose={() => setOfficialOpen(false)} />}
     {renderConversations()}
+    {connectionId && <Suspense fallback={null}>{renderConnection()}</Suspense>}
   </section>
 }

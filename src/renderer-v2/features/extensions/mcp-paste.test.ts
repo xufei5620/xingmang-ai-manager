@@ -358,3 +358,18 @@ describe('mcpPasteNotice', () => {
     expect(mcpHeaderLines({ Authorization: 'Bearer a', 'X-Region': 'cn' })).toBe('Authorization: Bearer a\nX-Region: cn')
   })
 })
+
+describe('MCP paste authentication', () => {
+  it('preserves explicit authentication names and refuses conversions that would lose authentication', () => {
+    const url = 'https://one.example.test/mcp'
+    const auth = { bearerTokenEnvVar: 'DOCS_TOKEN', oauthClientId: 'desk', oauthResource: 'files' }
+    for (const raw of [JSON.stringify({ url, ...auth }), 'codex mcp add docs --url ' + url + ' --bearer-token-env-var DOCS_TOKEN --oauth-client-id desk --oauth-resource files']) {
+      expect(servers(parseMcpPaste(raw))[0]?.config).toEqual({ type: 'http', url, headers: {}, ...auth })
+    }
+    for (const extra of [{ env_http_headers: { Authorization: 'TOKEN' } }, { oauth: {} }, { bearer_token_env_var: 'not valid' }, { headersHelper: 'helper' }]) {
+      const entry = servers(parseMcpPaste(JSON.stringify({ url, ...extra })))[0]
+      expect(entry?.config).toBeNull()
+      expect(entry?.problem).toContain('认证')
+    }
+  })
+})

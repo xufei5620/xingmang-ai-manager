@@ -1,6 +1,7 @@
 // 「自定义连接」「从文件夹导入」「添加插件」「添加插件市场」那张表单，和 Grok 装插件前那句「信任并安装」（0.2.25 从
 // 旧外接工具页原样搬出来，旧页已删）。字和校验只在这一处改。
 import { useMemo, useState, type ReactNode } from 'react'
+import { useLatestRequest } from '../../latest-request'
 import { Download, FolderOpen, Plus } from 'lucide-react'
 import { Button, Dialog, Input, Notice, Segment, Select, Textarea } from '../../ui'
 import { ResultNotice, useOperation } from '../../business-common'
@@ -18,7 +19,8 @@ import {
   extensionToolName,
   extensionToolNames,
   fillCuratedPlaceholders,
-  mcpNamesInScope,
+  mcpAuthProblem,
+  mcpPartialFailure,
   mcpNameTakenIn,
   mcpRuntimeNotice,
   parseCommandArguments,
@@ -60,7 +62,6 @@ export function ExtensionAddDialog({
   kind,
   provider,
   request,
-  items,
   runtimes,
   pythonInstall,
   usable,
@@ -74,8 +75,6 @@ export function ExtensionAddDialog({
   kind: ExtensionKind
   provider: Provider
   request: ExtensionAddRequest
-  /** 当前这个工具已经有的条目：查「已经有叫这个名字的连接了」。 */
-  items: readonly ExtensionItem[]
   runtimes: ExtensionSnapshot['runtimes']
   pythonInstall: RuntimeInstallManagement
   usable: readonly string[] | undefined
@@ -101,10 +100,10 @@ export function ExtensionAddDialog({
   const [oauthClient, setOauthClient] = useState('')
   const [oauthResource, setOauthResource] = useState('')
   const [headers, setHeaders] = useState('')
-  // 粘贴框里的原文、多条时选的第几条、替他填上的名字（他自己改过名字就不再动）。
+  const lifetime = useLatestRequest()
+  const [conflict, setConflict] = useState('')
   const [pasteText, setPasteText] = useState('')
   const [pasteChoice, setPasteChoice] = useState(0)
-  const [pastedName, setPastedName] = useState('')
   // 粘贴填好以后把「更多设置」展开，让他看得见要启动什么、带了哪些设置和请求头；换 key 是为了每次粘贴都重新展开。
   const [moreOpen, setMoreOpen] = useState(false)
   const [moreKey, setMoreKey] = useState(0)
@@ -117,33 +116,24 @@ export function ExtensionAddDialog({
   const addFormRuntimeNotice = kind === 'mcp' && transport === 'stdio'
     ? mcpRuntimeNotice(source, runtimes, pythonInstall)
     : null
-  // 粘贴进来的那一条照原样填进下面几项。名字只在空着、或者还是上次替他填的那个时才换，他自己起的不动。
-  const fillPasted = (server: PastedMcpServer | undefined) => {
+  // 每次只用当前这一条，无法识别时也要清掉上一条的来源、请求头和认证。
+  const fillPasted = (server?: PastedMcpServer) => {
     const config = server?.config
-    if (!server || !config) return
-    setTransport(config.type)
-    if (config.type === 'stdio') {
-      setSource(config.command)
-      setArgs(JSON.stringify(config.args))
-      setEnvironment(JSON.stringify(config.env))
-      setHeaders('')
-    } else {
-      setSource(config.url)
-      setArgs('[]')
-      setEnvironment('{}')
-      setHeaders(mcpHeaderLines(config.headers))
-      if (config.bearerTokenEnvVar) setBearerEnv(config.bearerTokenEnvVar)
-    }
-    if (!formName.trim() || formName === pastedName) {
-      setFormName(server.name)
-      setPastedName(server.name)
-    }
-    setMoreOpen(
-      config.type === 'stdio'
-        ? config.args.length > 0 || Object.keys(config.env).length > 0
-        : Object.keys(config.headers).length > 0,
-    )
+    const local = config?.type === 'stdio' ? config : null
+    const http = config?.type === 'http' ? config : null
+    setFormName(config ? server?.name ?? '' : '')
+    setTransport(http ? 'http' : 'stdio')
+    setSource(http?.url ?? local?.command ?? '')
+    setArgs(JSON.stringify(local?.args ?? []))
+    setEnvironment(JSON.stringify(local?.env ?? {}))
+    setHeaders(mcpHeaderLines(http?.headers ?? {}))
+    setBearerEnv(http?.bearerTokenEnvVar ?? '')
+    setOauthClient(http?.oauthClientId ?? '')
+    setOauthResource(http?.oauthResource ?? '')
+    setMoreOpen(Boolean(local?.args.length || Object.keys(local?.env ?? http?.headers ?? {}).length))
     setMoreKey((key) => key + 1)
+    setConflict('')
+    operation.clear()
   }
   const pasted = useMemo(() => parseMcpPaste(pasteText), [pasteText])
   const pasteNotice = mcpPasteNotice(pasted, pasteChoice)
@@ -151,7 +141,7 @@ export function ExtensionAddDialog({
     setPasteText(value)
     setPasteChoice(0)
     const result = parseMcpPaste(value)
-    if (result.status === 'ok') fillPasted(result.servers[0])
+    fillPasted(result.status === 'ok' ? result.servers[0] : undefined)
   }
   const choosePasted = (index: number) => {
     setPasteChoice(index)
@@ -174,15 +164,27 @@ export function ExtensionAddDialog({
   const oauthUnavailable = codexViaDesktop && formTargets.includes('codex')
   const formOffersProject = kind === 'mcp' ? !mcpGlobalOnly : extensionFormOffersProject(provider, kind)
   const shownScope = formOffersProject ? formScope : 'user'
+  const pasteBlocked = pasted.status === 'failed' || (pasted.status === 'ok' && !pasted.servers[pasteChoice]?.config)
+  const advanced = transport === 'http' ? {
+    ...(bearerEnv.trim() ? { bearerTokenEnvVar: bearerEnv.trim() } : {}),
+    ...(oauthClient.trim() ? { oauthClientId: oauthClient.trim() } : {}),
+    ...(oauthResource.trim() ? { oauthResource: oauthResource.trim() } : {}),
+  } : {}
+  const showAuth = Object.keys(advanced).length > 0
+  const compatibility = transport === 'http' && (showAuth || headers.includes('${'))
+    ? formTargets.map((id) => ({ id, problem: mcpAuthProblem(id, advanced, oauthUnavailable, headers) })) : []
+  const blocked = pasteBlocked || formTargets.length === 0 || compatibility.some((item) => item.problem)
+  const conflictKey = JSON.stringify([formName.trim(), shownScope, ...formTargets])
+  const replacing = conflict === conflictKey
+  const pluginUnavailable = kind === 'plugin' && !usable?.includes(provider)
   const addMcp = async () => {
+    if (blocked) throw new Error('请核对配置和所选工具。')
+    const current = lifetime.capture()
     const name = formName.trim()
     const problem = customMcpProblem({
       name,
       transport,
       source,
-      existing: formTargets.includes(provider)
-        ? mcpNamesInScope(items, shownScope)
-        : [],
     })
     if (problem) throw new Error(problem)
     const headerValues = transport === 'http' ? parseHttpHeaders(headers) : {}
@@ -209,33 +211,41 @@ export function ExtensionAddDialog({
           `${pending.join('、')} 尚未替换为实际内容，请填写后再添加。`,
         )
     }
-    const advanced = {
-      ...(bearerEnv ? { bearerTokenEnvVar: bearerEnv.trim() } : {}),
-      ...(oauthClient && !oauthUnavailable ? { oauthClientId: oauthClient.trim() } : {}),
-      ...(oauthResource && !oauthUnavailable ? { oauthResource: oauthResource.trim() } : {}),
+    const taken = await mcpNameTakenIn(api, formTargets, name, shownScope)
+    if (!current()) return null
+    if (replacing && !taken.length) {
+      setConflict('')
+      throw new Error('原连接已变化，请重新核对后添加。')
     }
-    // 当前这个工具的同名在上面 customMcpProblem 里已经拦过；勾上的别的工具要现问一遍，免得把那边原来那条换掉。
-    const taken = await mcpNameTakenIn(api, formTargets.filter((target) => target !== provider), name, shownScope)
-    if (taken.length) {
+    if (taken.length && !replacing) {
       const names = extensionToolNames(taken, codexViaDesktop)
+      if (formTargets.length === 1 && shownScope === 'user') {
+        setConflict(conflictKey)
+        throw new Error(`${names} 已存在名为「${name}」的连接。请更换名称，或核对后替换这条全局连接。`)
+      }
       throw new Error(`${names} 中已存在名为「${name}」的连接，为保留原连接，本次未添加。请更换名称，或取消勾选 ${names}。`)
     }
     const done: Provider[] = []
     try {
       for (const target of formTargets) {
-        await submitMcpInstall(api, target, name, mcp, shownScope, advanced)
+        if (!current()) return null
+        await submitMcpInstall(api, target, name, mcp, shownScope, advanced, replacing)
         done.push(target)
       }
+    } catch (error) {
+      if (current()) throw mcpPartialFailure(formTargets, done, codexViaDesktop, error)
+      return null
     } finally {
       // 一个工具没加上就停在那里：已经加上的从勾选里拿掉，改好再点一次只补剩下的，不会在加过的工具上撞名。
-      if (done.length && done.length < formTargets.length) {
+      if (current() && done.length && done.length < formTargets.length) {
         setFormTools(formTargets.filter((target) => !done.includes(target)))
         await onChanged()
       }
     }
-    return { name, tools: done }
+    return current() ? { name, tools: done } : null
   }
   const add = (trusted = false) => {
+    if (pluginUnavailable || (kind === 'mcp' && blocked)) return
     // 来源空着照旧在表单里报「请填写来源」，不先弹一个没有来源的确认框。
     if (!trusted && form === 'add' && extensionInstallNeedsTrust(provider, kind) && source.trim()) {
       operation.clear()
@@ -247,6 +257,7 @@ export function ExtensionAddDialog({
       async () => {
         if (kind === 'mcp' && form !== 'market') {
           const added = await addMcp()
+          if (!added) return null
           onClose()
           await onChanged()
           return added
@@ -277,8 +288,8 @@ export function ExtensionAddDialog({
       },
       (added) =>
         added
-          ? `已添加「${added.name}」，给 ${extensionToolNames(added.tools, codexViaDesktop)} 使用，下次打开工具时生效`
-          : '已添加，列表已更新',
+          ? `已${replacing ? '替换' : '添加'}「${added.name}」，给 ${extensionToolNames(added.tools, codexViaDesktop)} 使用，连接未验证`
+          : kind === 'mcp' ? null : '已添加，列表已更新',
     )
   }
   return (
@@ -311,15 +322,16 @@ export function ExtensionAddDialog({
               icon={Plus}
               onClick={() => add()}
               loading={operation.busy === 'add'}
-              disabled={kind === 'mcp' && form === 'add' && formTargets.length === 0}
+              disabled={pluginUnavailable || (kind === 'mcp' && blocked)}
               testId={`${page}-form-submit`}
             >
-              添加
+              {replacing ? '替换此连接…' : '添加'}
             </Button>
           </>
         }
       >
         <ResultNotice error={operation.error} detail={operation.detail} target={extensionFailureTarget(operation.failed)} />
+        <div inert={Boolean(operation.busy)} className="v2-ext-form-fields">
         {curatedForm?.inputs.map((input) => (
           <Notice
             key={input.key}
@@ -367,7 +379,7 @@ export function ExtensionAddDialog({
               <Notice
                 tone={pasteNotice.tone}
                 title={pasteNotice.title}
-                body={pasteNotice.body}
+                body={pasteBlocked ? `${pasteNotice.body} 可清空粘贴框后手动填写。` : pasteNotice.body}
                 testId="mcp-paste-result"
               />
             )}
@@ -405,7 +417,16 @@ export function ExtensionAddDialog({
                   { value: 'http', label: '网络服务' },
                 ]}
                 value={transport}
-                onChange={setTransport}
+                onChange={(type) => {
+                  setTransport(type)
+                  setHeaders('')
+                  setBearerEnv('')
+                  setOauthClient('')
+                  setOauthResource('')
+                  setArgs('[]')
+                  setEnvironment('{}')
+                  setSource('')
+                }}
               />
             </div>
           </>
@@ -480,15 +501,15 @@ export function ExtensionAddDialog({
             />
           </details>
         )}
-        {kind === 'mcp' && form === 'add' && transport === 'http' && formTargets.includes('codex') && (
-          <details className="v2-ext-more">
+        {kind === 'mcp' && form === 'add' && transport === 'http' && (formTargets.includes('codex') || showAuth) && (
+          <details key={`auth-${moreKey}`} className="v2-ext-more" open={showAuth || undefined}>
             <summary>高级认证设置</summary>
             <Input
               label="登录信息的名称"
               value={bearerEnv}
               onChange={(event) => setBearerEnv(event.target.value)}
             />
-            {!oauthUnavailable && (
+            {(!oauthUnavailable || oauthClient || oauthResource) && (
               <>
                 <Input
                   label="OAuth Client ID"
@@ -535,6 +556,12 @@ export function ExtensionAddDialog({
             testId="mcp-form-tools"
           />
         )}
+        {compatibility.length > 0 && (
+          <Notice testId="mcp-auth-compatibility" tone={blocked ? 'warn' : 'ok'}
+            title={blocked ? '请取消勾选不兼容的工具，按提供方说明分开添加。' : '可以保留认证设置'}
+            body={compatibility.map(({ id, problem }) => `${extensionToolName(id, codexViaDesktop)}${problem ?? '可保留认证设置'}。`).join('')} />
+        )}
+        </div>
       </Dialog>
       {/* 叠在「添加插件」表单上面：点「先不装」回到表单，填过的来源还在。 */}
       <Dialog

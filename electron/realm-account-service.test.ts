@@ -477,6 +477,34 @@ describe('realm account service', () => {
     expect(f.clients[1].client.register).not.toHaveBeenCalled()
     expect(f.service.getSiteId()).toBe('solov-api')
   })
+  it('announces a startup restore once from the accepted vault read without sharing credentials or waiting for the scan', async () => {
+    for (const accountSite of ['solov', 'solov-api'] as const) {
+      const f = fixture({ accountSite })
+      await f.vault.activate(saved(accountSite))
+      const read = vi.fn(() => f.vault.active())
+      const service = createRealmAccountService({ ...f.options, vault: { ...f.vault, active: read } })
+      const gate = deferred<void>()
+      const warm = vi.fn(() => gate.promise)
+      try {
+        await expect(service.restoreActive(warm)).resolves.toBe(true)
+        expect(warm.mock.calls).toEqual([[]])
+        expect(read).toHaveBeenCalledOnce()
+        expect(f.clients.at(-1)?.restore).toHaveBeenCalledOnce()
+      } finally { gate.resolve() }
+    }
+  })
+  it('skips startup preheating without a matching account and isolates failed preheating', async () => {
+    const f = fixture({ accountSite: 'solov' })
+    const warm = vi.fn(async () => { throw new Error('scan unavailable') })
+    await expect(f.service.restoreActive(warm)).resolves.toBe(false)
+    await f.vault.activate(saved('solov-api'))
+    await expect(f.service.restoreActive(warm)).resolves.toBe(false)
+    expect(warm).not.toHaveBeenCalled()
+    expect((await f.vault.active())?.realmId).toBe('api-account')
+    await f.vault.activate(saved('solov'))
+    await expect(f.service.restoreActive(warm)).resolves.toBe(true)
+    expect(warm).toHaveBeenCalledOnce()
+  })
   it('names the account being restored only while the startup restore is in flight', async () => {
     const f = fixture()
     await f.vault.activate(saved('solov-api', '42'))
@@ -657,6 +685,29 @@ describe('realm account service', () => {
     expect(await f.vault.active()).toBeNull()
   })
   // 星芒账号每次恢复都先续期：剩下的期限掐断重试里的续期，换来的令牌就没落库。
+  it('skips a startup restore delay that cannot leave enough time for another request', async () => {
+    vi.useFakeTimers({ now: 100000 })
+    try {
+      const f = fixture()
+      await f.vault.activate(saved('solov', '42'))
+      const restarted = createRealmAccountService({ ...f.options, createClient(siteId, callback) {
+        const client = f.options.createClient(siteId, callback)
+        vi.mocked(client.restore).mockImplementation(async () => {
+          await new Promise(resolve => setTimeout(resolve, 16000))
+          throw new NewApiNetworkError('timeout')
+        })
+        return client
+      } })
+      const start = Date.now()
+      const stalled = restarted.restoreActive().catch(error => ({ error, elapsed: Date.now() - start }))
+      await vi.advanceTimersByTimeAsync(19000)
+      expect(await stalled).toMatchObject({ error: expect.any(NewApiNetworkError), elapsed: 16000 })
+      expect(restarted.stalledAccount()).toEqual({ siteId: 'solov', userId: 42 })
+      expect(f.clients.filter(entry => entry.restore.mock.calls.length)).toHaveLength(1)
+      expect((await f.vault.active())?.userId).toBe('42')
+    } finally { vi.useRealTimers() }
+  })
+
   it('leaves a timed-out startup restore retrying when too little of the restore budget is left', async () => {
     const f = fixture()
     await f.vault.activate(saved('solov', '42'))

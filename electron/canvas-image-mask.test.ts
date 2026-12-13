@@ -1,5 +1,6 @@
-import { inflateSync } from 'node:zlib'
-import { describe, expect, it } from 'vitest'
+import { getEventListeners } from 'node:events'
+import { createDeflate, inflateSync } from 'node:zlib'
+import { describe, expect, it, vi } from 'vitest'
 import {
   imageEditMaskModelSupported,
   parseImageEditMask,
@@ -14,6 +15,11 @@ import {
   rasterizeCanvasImageEditMask,
 } from './canvas-image-mask'
 import type { CanvasImageEditMask, CanvasImageEditMaskStroke } from './canvas-run-contract'
+
+vi.mock('node:zlib', async importOriginal => {
+  const zlib = await importOriginal<typeof import('node:zlib')>()
+  return { ...zlib, createDeflate: vi.fn(zlib.createDeflate) }
+})
 
 const sourceAssetId = 'a'.repeat(43)
 
@@ -177,6 +183,57 @@ describe('canvas image edit mask', () => {
     }
     expect(transparent).toBe(raster.editedPixels)
     expect(transparent).toBeGreaterThan(0)
+  })
+
+  it.each([512, 1024, 2048, 4096])('bounds close listeners under real backpressure at %i', async size => {
+    let peak = 0
+    const real = await vi.importActual<typeof import('node:zlib')>('node:zlib')
+    vi.mocked(createDeflate).mockImplementationOnce(() => {
+      const stream = real.createDeflate()
+      stream.on('newListener', name => {
+        if (name === 'close') peak = Math.max(peak, stream.listenerCount('close') + 1)
+      })
+      return stream
+    })
+    const input = mask(size, size, [{ tool: 'brush', size: 0.2, points: [{ x: 0.5, y: 0.5 }] }])
+    const png = await buildCanvasImageMaskPng(input)
+    const { rows } = decodePng(png)
+    expect(rows[size / 2][size * 2 + 4]).toBe(0)
+    expect(rows[0][4]).toBe(255)
+    expect(peak).toBe(1)
+  })
+
+  it('repeatedly releases drain and close listeners on the same cancellation signal', async () => {
+    const input = mask(512, 512, [{ tool: 'brush', size: 0.2, points: [{ x: 0.5, y: 0.5 }] }])
+    const controller = new AbortController()
+    const real = await vi.importActual<typeof import('node:zlib')>('node:zlib')
+    for (let i = 0; i < 12; i++) {
+      const stream = real.createDeflate()
+      vi.mocked(createDeflate).mockReturnValueOnce(stream)
+      await buildCanvasImageMaskPng(input, controller.signal)
+      for (const event of ['drain', 'close', 'error', 'end', 'data']) expect(stream.listenerCount(event)).toBe(0)
+      expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+    }
+  })
+
+  it.each(['abort', 'error', 'close', 'oversize'])('settles a stalled mask write on %s', async cause => {
+    const controller = new AbortController()
+    const stream = createDeflate()
+    vi.mocked(createDeflate).mockReturnValueOnce(stream)
+    vi.spyOn(stream, 'write').mockImplementation(() => {
+      queueMicrotask(() => {
+        if (cause === 'abort') controller.abort(new Error('cancel mask'))
+        if (cause === 'error') stream.destroy(new Error('mask write failed'))
+        if (cause === 'close') stream.destroy()
+        if (cause === 'oversize') stream.emit('data', Buffer.alloc(maximumCanvasImageMaskPngBytes + 1))
+      })
+      return false
+    })
+    const input = mask(64, 64, [{ tool: 'brush', size: 0.2, points: [{ x: 0.5, y: 0.5 }] }])
+    const expected = { abort: 'cancel mask', error: 'mask write failed', close: '关闭', oversize: '4 MB' }
+    await expect(buildCanvasImageMaskPng(input, controller.signal)).rejects.toThrow(expected[cause as keyof typeof expected])
+    expect(stream.listenerCount('drain')).toBe(0)
+    expect(stream.listenerCount('close')).toBe(0)
   })
 
   it('keeps a 4096 x 4096 mask well under the 4 MB the edits endpoint accepts', async () => {

@@ -33,12 +33,21 @@ describe('Codex relay provider isolation', () => {
   it.each(['openai', 'ollama', 'lmstudio'])('does not redefine the built-in %s provider', (provider) => {
     const original = `model_provider = "${provider}"\nmodel = "original"\n[projects."C:/project"]\ntrust_level = "untrusted"\n`
     const { roots, config } = fixture(original)
-    saveProviderConfig('codex', 'fixture-key', 'fixture-model', 'merge', roots, {}, providerBaseUrls)
+    const saved = saveProviderConfig('codex', 'fixture-key', 'fixture-model', 'merge', roots, {}, providerBaseUrls)
     const parsed = readConfig(config)
     expect(parsed.model_provider).toBe('XingmangAI')
     expect(parsed.model_providers).toEqual({ XingmangAI: expect.objectContaining({ base_url: providerBaseUrls.codex, wire_api: 'responses' }) })
     expect(parsed.projects).toEqual({ 'C:/project': { trust_level: 'untrusted' } })
-    expect(fs.readFileSync(codexConfigSnapshotPaths(roots).chatgpt, 'utf8')).toBe(original)
+    // 备份可恢复原始选择。ChatGPT 快照不能在切回官方账号时选中本地推理服务。
+    expect(saved.backups.some((file) => fs.readFileSync(file, 'utf8') === original)).toBe(true)
+    const official = provider === 'openai' ? original : '[projects."C:/project"]\ntrust_level = "untrusted"\n'
+    expect(fs.readFileSync(codexConfigSnapshotPaths(roots).chatgpt, 'utf8')).toBe(official)
+    switchProviderToOfficialAccount('codex', roots, {}, providerBaseUrls)
+    // 官方配置保留可续接旧会话的别名，绝不能再携带中转地址或其他认证项。
+    expect(readConfig(config)).toEqual({
+      ...TOML.parse(official),
+      model_providers: { XingmangAI: { name: 'OpenAI', wire_api: 'responses', requires_openai_auth: true } },
+    })
   })
 
   it('allocates a free relay identifier without overwriting unselected user tables', () => {
@@ -72,9 +81,10 @@ describe('Codex relay provider isolation', () => {
     const parsed = readConfig(config)
     const providers = parsed.model_providers as Record<string, Record<string, unknown>>
     expect(providers.openai).toEqual({ base_url: 'https://api.openai.com/v1', env_key: 'PRIVATE_KEY' })
-    const selected = active === 'openai' ? 'XingmangAI' : 'azure'
-    expect(parsed.model_provider).toBe(selected)
-    expect(providers[selected]).toEqual(expect.objectContaining({ base_url: providerBaseUrls.codex }))
+    expect(providers.azure).toEqual({ base_url: 'https://azure.example.com' })
+    expect(parsed.model_provider).toBe('XingmangAI')
+    expect(providers.XingmangAI).toEqual(expect.objectContaining({ base_url: providerBaseUrls.codex }))
+    expect(providers.XingmangAI).not.toHaveProperty('env_key')
   })
 
   it.each(['OpenAI', 'XingmangAI', 'existing'])('keeps the active %s name so earlier chats stay in the resume list', (active) => {
@@ -203,11 +213,18 @@ describe('Codex provider tables that carry their own credentials', () => {
     expect(providerTables(config).other).toEqual(original)
   })
 
-  it('still adopts an active table that only points somewhere else', () => {
+  it('preserves foreign tables even without credentials and reuses only the new relay on the next save', () => {
     const { roots, config } = fixture('model_provider = "packy"\n[model_providers.packy]\nbase_url = "https://packy.example/v1"\nrequest_max_retries = 3\n')
     saveProviderConfig('codex', 'fixture-key', 'fixture-model', 'merge', roots, {}, providerBaseUrls)
-    expect(readConfig(config).model_provider).toBe('packy')
-    expect(providerTables(config).packy).toEqual(expect.objectContaining({ base_url: providerBaseUrls.codex, request_max_retries: 3 }))
+    const before = { base_url: 'https://packy.example/v1', request_max_retries: 3 }
+    expect(readConfig(config).model_provider).toBe('XingmangAI')
+    expect(providerTables(config).packy).toEqual(before)
+    expect(providerTables(config).XingmangAI.base_url).toBe(providerBaseUrls.codex)
+    saveProviderConfig('codex', 'fixture-key-2', 'next-model', 'merge', roots, {}, providerBaseUrls)
+    expect(Object.keys(providerTables(config)).sort()).toEqual(['XingmangAI', 'packy'])
+    switchProviderToOfficialAccount('codex', roots, {}, providerBaseUrls)
+    expect(providerTables(config).packy).toEqual(before)
+    expect(readConfig(config)).not.toHaveProperty('model_provider')
   })
 
   it('skips a free-looking relay name whose table carries credentials', () => {

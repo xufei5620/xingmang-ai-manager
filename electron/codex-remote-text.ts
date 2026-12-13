@@ -7,6 +7,8 @@ import { remoteConversationTime, type RemoteApprovalKind, type RemoteApprovalOut
 
 // 手机遥控发到聊天里的字、从聊天里认的指令，飞书、微信共用。字都在这一张表里，改字只改这里。
 
+const conversationChooseAgain = '无法确认上次对话的归属。请发「对话」查看列表，再按编号选择，例如「对话 1」。也可发「新对话」。'
+
 export const remoteMessages = {
   paired: '配对成功，本机的 Codex 现仅响应您的消息。直接发送消息即可下达任务，发送「帮助」可查看可用指令。',
   received: '已收到，Codex 开始处理。',
@@ -58,13 +60,17 @@ export const remoteMessages = {
   // 发「重试」时碰上补发：上一条其实做完了，这次不让 Codex 再做一遍。
   retryAfterAnswerResent: '上一条消息已处理完成，回复即为上方内容，因此本次未重新执行。如确需重新执行，请再次发送「重试」。',
   // 以下几句是手机上接着电脑上已有的 Codex 对话（yoyo 2026-11-22 北京 13:15「接对话字改」，原文第 19、22、24~27、29 句）。
-  conversationsEmpty: '电脑端已添加的文件夹中暂无 Codex 对话，发送消息即可开始新对话。',
+  conversationsEmpty: '当前服务在已添加的文件夹中没有可继续的 Codex 对话。请核对服务来源，或发送「新对话」。',
   conversationKeepApart: '请勿在电脑端和手机端同时向该对话发送消息。',
   conversationBusy: 'Codex 正在处理上一条消息，请待其完成后再切换对话。',
   conversationAlreadyCurrent: '当前已在该对话中。',
   conversationResumeFailed: '无法继续该对话，请稍后重试，或发送「新对话」开始新对话。',
   conversationUnsupported: '当前 Codex 版本暂不支持继续已有对话，请发送「新对话」开始新对话。',
   conversationNewFromComputer: '电脑端已切换为新对话。',
+  conversationChooseAgain,
+  conversationHeld: `本条任务未提交，请选好后重发。\n${conversationChooseAgain}`,
+  conversationHelp: `${conversationChooseAgain}\n可用指令：新对话、对话、停止、状态、文件夹、关闭遥控、重试、帮助。`,
+  conversationNotSaved: '选择未保存，请重新选择对话。',
   // 一条消息里带的图一张都没收下（M04）：字不交给 Codex，免得它没看到图就开始做。
   imagesMissedPromptHeld: '图片均未接收成功，本条消息中的文字未发送给 Codex，请重新发送图片和文字。',
   // 换了干活的文件夹（M06）：攒着还没用的图跟「新对话」一样清掉，手机上换的接在「已切到…」后面说一声。
@@ -113,7 +119,7 @@ export function conversationSwitchedMessage(title: string, lowered: 'default' | 
 
 /** 「对话 N」没有第 N 段（第 23 句）。 */
 export function conversationMissingMessage(index: number): string {
-  return `不存在第 ${index} 个对话，请发送「对话」查看列表。`
+  return `当前列表没有第 ${index} 个对话，请发送「对话」重新查看。`
 }
 
 /** 电脑页上换了已有对话，手机上收到的（第 28 句）。 */

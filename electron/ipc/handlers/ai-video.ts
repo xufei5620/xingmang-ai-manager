@@ -498,7 +498,7 @@ export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
     flushPageStorage(event.sender)
     // 这一镜的请求号现在跟着分镜存在主进程的文件里（video-studio:write-projects，页面在发这一单之前先发那一次保存）：
     // 等它写完再交给服务端，强退、断电以后重开才找得回已经付了钱的这一单（同上面 flushPageStorage 防的那件事）。
-    // 保存自己失败了不拦这一单（idle 不会抛），页面那边另有「存不下这份分镜」的提示。
+    // idle 只等已有写入排空，不证明写入成功。页面收到含本次请求号的持久化成功回执后才会派发。
     await options.videoStudioProjects?.idle()
     const asset = await generation.run(event.sender.id, () => videoService.generate(
       event.sender.id,

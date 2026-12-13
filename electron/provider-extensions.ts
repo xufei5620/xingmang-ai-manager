@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { serializeMcpChange, writeMcpConnection, type McpWriteOptions } from './mcp-write'
 import os from 'node:os'
 import path from 'node:path'
 import { parse as parseYaml } from 'yaml'
@@ -164,7 +165,7 @@ export interface ProviderExtensionCategoryCapability {
   list: boolean
   reason: string | null
   /**
-   * 技能能不能在星芒里从文件夹导入。Claude Code、Grok CLI 才会带（见 ownSkillRoot）；
+   * 当前工具能否安装插件或从文件夹导入技能。只装了 Codex 桌面端时插件不可装；
    * 缺省 = 照旧按工具认（Codex 走它自己的导入）。
    */
   install?: boolean
@@ -245,6 +246,7 @@ export interface ProviderExtensionMutation {
   source?: string
   scope?: ProviderExtensionScope
   mcp?: ProviderMcpInstallConfiguration
+  replace?: boolean
   /**
    * 用户在确认框里点过「信任并安装」。目前只有 Grok 装插件认它（带上 `--trust`）；
    * 缺省 = 不带，Grok 会拒绝安装（旧行为）。
@@ -299,7 +301,7 @@ export interface ProviderSourceUpdateDependencies {
   inspectCommandLineToolsShim?: (shim: string) => Promise<CommandLineToolsShimState>
 }
 
-export interface ProviderExtensionServiceOptions {
+export interface ProviderExtensionServiceOptions extends McpWriteOptions {
   homeDirectory?: string
   codexHome?: string
   repositoryRoot?: string | null
@@ -634,6 +636,7 @@ function rawMcpFromJson(value: unknown): RawMcpServer {
 
 function parseMcpJson(output: string): RawMcpServer[] {
   const parsed = parseJson(output, 'MCP 列表')
+  if (!Array.isArray(parsed) && !(isRecord(parsed) && (Array.isArray(parsed.servers) || isRecord(parsed.mcpServers)))) throw new Error('MCP 列表格式错误')
   const values = Array.isArray(parsed)
     ? parsed
     : isRecord(parsed) && Array.isArray(parsed.servers)
@@ -2159,7 +2162,10 @@ export class ProviderExtensionService {
   private readonly setCodexMcpServerEnabled: ((name: string, enabled: boolean) => Promise<unknown>) | null
   private readonly skillTrashDirectory: string | null
 
+  private readonly mcpOptions: McpWriteOptions
+
   constructor(options: ProviderExtensionServiceOptions = {}) {
+    this.mcpOptions = options
     this.homeDirectory = path.resolve(options.homeDirectory ?? os.homedir())
     this.codexHome = path.resolve(options.codexHome ?? path.join(this.homeDirectory, '.codex'))
     this.repositoryRoot = options.repositoryRoot ? path.resolve(options.repositoryRoot) : null
@@ -2356,6 +2362,7 @@ export class ProviderExtensionService {
     const items: MutableExtensionItem[] = []
     // 只装了 Codex 桌面端：它和 CLI 读同一份 config.toml，外接工具照那份列；插件要 CLI 才列得出来，交给桌面端自己的插件页。
     const codexWithoutCli = provider === 'codex' && !await this.codexCliInstalled()
+    if (codexWithoutCli) capabilities.plugin = { list: false, install: false, reason: '请先安装 Codex CLI，再管理插件。' }
 
     try {
       const argv = mcpListArgv(provider)
@@ -2542,7 +2549,10 @@ export class ProviderExtensionService {
    */
   async ensureMarketplace(provider: ProviderId): Promise<ProviderExtensionsSnapshot> {
     if (provider === 'claude') await this.ensureClaudeOfficialMarketplace()
-    else if (provider === 'codex') await this.ensureCodexPluginCatalog()
+    else if (provider === 'codex') {
+      if (!await this.codexCliInstalled()) throw new Error('请先安装 Codex CLI，再添加插件市场。')
+      await this.ensureCodexPluginCatalog()
+    }
     else throw new Error('当前工具没有官方插件市场')
     return this.list(provider)
   }
@@ -2791,8 +2801,35 @@ export class ProviderExtensionService {
     throw new Error('星芒无法完整读取该工具的连接，请在目标工具中手动添加。')
   }
 
+  /** Only ask for MCP. The full list also checks unrelated packages for updates. */
+  async mcpLayer(provider: 'grok' | 'codex', name: string, scope = 'user'): Promise<'absent' | 'user' | 'other'> {
+    const root = this.repositoryRoot
+    const listed = parseMcpJson(await this.invoke(provider, ['mcp', 'list', '--json'], {
+      cwd: root ?? undefined, maxOutputBytes: MAX_OUTPUT_BYTES,
+    }))
+    if (provider === 'codex' && root) {
+      for (const file of codexProjectConfigPaths(root, this.codexHome)) {
+        if (readCodexMcpServerEntries(file).has(name)) return 'other'
+      }
+    }
+    const matches = listed.filter((item) => item.name === name && (provider === 'codex' || (item.scope ?? 'user') === scope))
+    if (!matches.length) return 'absent'
+    return matches.length === 1 && (matches[0]?.scope ?? 'user') === 'user' ? 'user' : 'other'
+  }
+
   async mutate(input: ProviderExtensionMutation): Promise<ProviderExtensionsSnapshot> {
     if (!providerIds.includes(input.provider)) throw new Error('未知的 Provider')
+    if (input.kind === 'plugin' && input.provider === 'codex' && !await this.codexCliInstalled()) throw new Error('请先安装 Codex CLI，再管理插件。')
+    const root = this.repositoryRoot
+    const identity = this.mcpOptions.readMcpIdentity?.()
+    const current = () => root === this.repositoryRoot && identity === this.mcpOptions.readMcpIdentity?.()
+    return input.kind === 'mcp'
+      ? serializeMcpChange(input.provider, () => this.applyMutation(input, current))
+      : this.applyMutation(input, current)
+  }
+
+  private async applyMutation(input: ProviderExtensionMutation, current: () => boolean): Promise<ProviderExtensionsSnapshot> {
+    if (!current()) throw new Error('账号或工作目录已变化，请刷新后重试。')
     if (input.provider === 'codex' && input.kind === 'mcp' && (input.action === 'enable' || input.action === 'disable')) {
       return this.toggleCodexMcpServer(input.id, input.scope, input.action === 'enable')
     }
@@ -2814,7 +2851,7 @@ export class ProviderExtensionService {
     if (projectBound && scope && scope !== 'user' && !repositoryRoot) {
       throw new Error('该项属于某个项目，请先选择该项目的文件夹后再操作。')
     }
-    try {
+    const run = async () => {
       if (input.provider === 'claude' && input.kind === 'plugin' && input.action === 'install') {
         await this.ensureClaudeOfficialMarketplace()
       }
@@ -2827,6 +2864,28 @@ export class ProviderExtensionService {
           ? { extraEnvironment: await this.networkEnvironment() }
           : {}),
       })
+    }
+    try {
+      if (input.kind === 'mcp' && input.action === 'install' && input.provider !== 'gemini') {
+        const provider = input.provider
+        const name = safeIdentifier(input.id, 'MCP 名称')
+        const project = scope === 'project' || scope === 'workspace'
+        if (scope === 'local' || (project && input.replace)) throw new Error('仅支持替换您自己的全局连接，请使用其他名称。')
+        const root = project && repositoryRoot ? repositoryRoot : this.homeDirectory
+        const file = provider === 'claude' ? path.join(root, project ? '.mcp.json' : '.claude.json')
+          : provider === 'grok' ? path.join(root, '.grok', 'config.toml') : path.join(this.codexHome, 'config.toml')
+        await writeMcpConnection(this.mcpOptions, {
+          provider, file, name, replace: input.replace, current,
+          visible: provider === 'claude' ? undefined : () => this.mcpLayer(provider, name, project ? 'project' : 'user'),
+        }, run, () => {
+          const config = input.mcp
+          if (!config) throw new Error('连接配置缺失。')
+          if (provider === 'claude') return { ...config }
+          if (config.type === 'stdio') return { command: config.command, args: config.args ?? [], env: config.env ?? {} }
+          if (Object.keys(config.headers ?? {}).length) throw new Error('无法安全替换带请求头的连接，请用新名称添加。')
+          return { url: safeUrl(config.url) }
+        })
+      } else await run()
     } catch (error) {
       throw withCommandOutput(error)
     }

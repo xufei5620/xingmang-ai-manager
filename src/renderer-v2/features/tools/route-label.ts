@@ -31,12 +31,19 @@ export function toolRouteLabel(
 /** 设置快照里工具线路那几样（主进程 tool-route-status.ts 给）；渲染层只经 ipc-contract 取类型。 */
 export type RelayToolRouteStatus = NonNullable<AppSettingsV2['relayToolRouteStatus']>
 
+// 只限制界面上的时效，不改变主进程的线路判定或重试周期。
+export const toolRouteOutageShownMs = 30 * 60_000
+
+export function currentOutage(outage: RelayToolRouteStatus['outage'], now: number) {
+  if (!outage || !(outage.id > 0 && outage.id <= now && now - outage.id < toolRouteOutageShownMs)) return undefined
+  return Object.hasOwn(outageTexts, outage.reason) ? outage : undefined
+}
+
 const outageTexts = {
-  reset: '当前网络阻断了星芒的连接，AI 工具暂时无法连接。请切换网络（如手机热点）后重试。',
+  reset: 'AI 工具线路暂时连不上。请重新检测，或换个网络再试。',
   certificate: '当前网络正在拦截星芒的加密连接（证书已被替换），AI 工具暂时无法连接。请切换网络（如手机热点）后重试；公司或学校网络请联系网络管理员。',
-  dns: '本机暂时无法解析星芒的地址，AI 工具无法连接。请切换网络后重试。',
-  // 连不上、等不来回话：和网络掐断一样，换个网络再试。
-  unreachable: '当前网络阻断了星芒的连接，AI 工具暂时无法连接。请切换网络（如手机热点）后重试。',
+  dns: '本机暂时无法解析 AI 工具线路的地址，AI 工具无法连接。请切换网络后重试。',
+  unreachable: 'AI 工具线路暂时连不上。请重新检测，或换个网络再试。',
   // 查网址的服务给了假地址、连到冒充的机器上：换网络之外，改 DNS 就能根治（10-25 客户 Mac 用的 114 时好时坏，
   // 两条线路的地址都给错过；yoyo 回「DNS改」）。
   hijack: '本机使用的 DNS（域名解析服务）返回了错误的星芒地址，AI 工具暂时无法连接。请将 DNS 改为 223.5.5.5 和 119.29.29.29，或切换网络（如手机热点）后重试。',
@@ -57,10 +64,14 @@ export const toolRouteHijackShownMs = 30 * 60_000
  */
 export function toolRouteHomeTexts(status: RelayToolRouteStatus | undefined, now: number): { quiet?: string; outage?: string; hijack?: string } {
   if (!status) return {}
+  const outage = currentOutage(status.outage, now)
+  const prefix = outage?.appReachable === true
+    ? outage.reason === 'reset' || outage.reason === 'unreachable' ? '管理工具已连上星芒，' : '管理工具已连上星芒。'
+    : ''
   const hijackAge = status.hijack ? now - status.hijack.id : -1
   return {
     ...(status.serverSwitching ? { quiet: toolRouteServerSwitchingText } : {}),
-    ...(status.outage ? { outage: `${status.outage.appReachable ? '星芒服务连接正常。' : ''}${outageTexts[status.outage.reason]}` } : {}),
+    ...(outage ? { outage: prefix + outageTexts[outage.reason] } : {}),
     ...(status.hijack && hijackAge >= 0 && hijackAge < toolRouteHijackShownMs ? { hijack: hijackTexts[status.hijack.line ?? 'direct'] } : {}),
   }
 }

@@ -87,3 +87,22 @@ export function createLoginQuietPeriod(options: LoginQuietPeriodOptions): LoginQ
     end,
   }
 }
+
+// Before ready-to-show, a second launch can arrive with no main window yet,
+// or with only a secondary window visible. Remember the intent, not a window.
+export function createMainWindowReopen() {
+  let pending = false
+  let show: (() => void) | undefined
+  return {
+    request() {
+      if (show) show()
+      else pending = true
+    },
+    ready(showMainWindow: () => void) {
+      show = showMainWindow
+      if (!pending) return
+      pending = false
+      show()
+    },
+  }
+}

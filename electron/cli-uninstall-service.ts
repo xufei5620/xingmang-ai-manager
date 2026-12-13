@@ -16,6 +16,7 @@ import {
   buildClaudeRetainedVersionFilesCommand,
   buildClaudeRetainedVersionFilesReason,
   type ClaudeRetainedFiles,
+  type ClaudeNativeUninstallResult,
   uninstallVerifiedClaudeNativeInstallation,
 } from './claude-native-uninstall'
 import {
@@ -349,7 +350,7 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
       label: 'Grok CLI',
       platform: process.platform,
     })
-    // 官方安装脚本把 ~/.grok/bin 加进了当前用户的 PATH，卸完顺手拿掉。程序文件这时已经删完，所以不等它、
+    // 只移除由星芒追加且仍有归属标记的 Grok 用户 PATH 项。程序文件这时已经删完，所以不等它、
     // 也不算进卸载结果：以前等着它、只给 8 秒，慢机器上 PowerShell 冷启动一超时就把卸完的说成失败（已知48）。
     if (!managed) cliTerminalAccess.forgetUserPath('grok', result.directory)
     return []
@@ -468,6 +469,9 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
       const retainedGrokFiles: string[] = []
       for (let attempt = 0; attempt < 8 && current.installation; attempt += 1) {
         const installation = current.installation
+        if (options.reinstall && (attempt > 0 || provider !== 'claude' || installation.source !== 'native')) {
+          throw new Error('安装来源已变化，请重新检测后再操作')
+        }
         const uninstall = current.status.uninstall
           ?? cliUninstallCapability(provider, installation, { platform, windowsExecutionMode })
         if (!uninstall.available) {
@@ -594,25 +598,8 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
       invalidateCliUpdateCache(provider)
       // Linux：删掉这个工具的小启动器，星芒装的一个都不剩时把终端启动设置里加的几行也去掉。
       void cliTerminalAccess.release(provider)
-      const retainedReason = buildClaudeRetainedVersionFilesReason(
-        retainedClaudeVersionFiles,
-        process.platform,
-        retainedClaudeCommandFiles,
-      )
-      if (retainedReason) {
-        const retainedClaudeFiles = [...retainedClaudeCommandFiles, ...retainedClaudeVersionFiles]
-        const cleanUpAvailable = rememberUninstallLeftovers(provider, retainedClaudeFiles)
-        return {
-          outcome: 'manual-required',
-          previousVersion: initial.status.version,
-          error: retainedReason,
-          manualHelp: {
-            reason: retainedReason,
-            manualCommand: buildClaudeRetainedVersionFilesCommand(retainedClaudeFiles, process.platform),
-            ...(cleanUpAvailable ? { cleanUpAvailable } : {}),
-          },
-        }
-      }
+      const manual = claudeRemainder(provider, initial.status.version, retainedClaudeCommandFiles, retainedClaudeVersionFiles)
+      if (manual) return manual
       const retainedGrokReason = buildLinuxGrokRetainedFilesReason(retainedGrokFiles)
       if (retainedGrokReason) {
         const cleanUpAvailable = rememberUninstallLeftovers(provider, retainedGrokFiles)
@@ -640,5 +627,38 @@ export function createCliUninstallService(context: ServiceContext, dependencies:
     return finished
   }
 
-  return { uninstallCli, cleanUninstallLeftovers }
+  function claudeRemainder(provider: ProviderId, previousVersion: string | null, retainedClaudeCommandFiles: string[], retainedClaudeVersionFiles: string[], switched = false): ToolUninstallResult | null {
+    const detail = buildClaudeRetainedVersionFilesReason(
+      retainedClaudeVersionFiles,
+      process.platform,
+      retainedClaudeCommandFiles,
+    )
+    const retainedReason = switched ? detail?.replace('Claude Code 已卸载', 'Claude Code 已换用 npm 版') : detail
+    if (retainedReason) {
+      const retainedClaudeFiles = [...retainedClaudeCommandFiles, ...retainedClaudeVersionFiles]
+      const cleanUpAvailable = rememberUninstallLeftovers(provider, retainedClaudeFiles)
+      return {
+        outcome: 'manual-required',
+        previousVersion: previousVersion,
+        error: retainedReason,
+        manualHelp: {
+          reason: retainedReason,
+          manualCommand: buildClaudeRetainedVersionFilesCommand(retainedClaudeFiles, process.platform),
+          ...(cleanUpAvailable ? { cleanUpAvailable } : {}),
+        },
+      }
+    }
+    return null
+  }
+
+  // 仅在安装队列内由换装调用。绝不能像完整卸载那样循环删除随后露出的其他安装。
+  async function removeNativeClaudeForSwitch(commit: () => Promise<ClaudeNativeUninstallResult>, previousVersion: string | null): Promise<ToolUninstallResult> {
+    const retained = buildClaudeRetainedFiles(await commit(), process.platform)
+    uninstallLeftovers.delete('claude')
+    invalidateCliUpdateCache('claude')
+    return claudeRemainder('claude', previousVersion, retained.commandFiles, retained.versionFiles, true)
+      ?? { outcome: 'uninstalled', previousVersion }
+  }
+
+  return { uninstallCli, cleanUninstallLeftovers, removeNativeClaudeForSwitch }
 }

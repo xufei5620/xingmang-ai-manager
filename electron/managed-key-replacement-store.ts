@@ -5,7 +5,7 @@
  * 撤销前先把限制落盘，换新成功再删。
  *
  * 两条取舍：
- * - **只记限制，不记密钥**：这里只有剩余额度、是否不限额、到期时间三样，和托管 Key
+ * - **不记密钥**：只留额度、期限，和用尽后那把待调高额度的记录编号。和托管 Key
  *   缓存（managed-cli-key-store.ts，safeStorage 加密）分开放，这个文件被人看到也
  *   拿不到任何可以花钱的东西。
  * - **读坏了就抛错，不当没记过**：和加速线路偏好相反。那边丢了最多少记一次偏好，
@@ -28,6 +28,8 @@ export interface PendingKeyLimit {
   unlimitedQuota: boolean
   /** ISO 8601；null = 永不过期。 */
   expiredAt: string | null
+  /** 限额已经用完时，只有用户给这把补签的密钥调高额度，才能重新使用。 */
+  replacementId?: number
 }
 
 export interface ManagedKeyReplacementStore {
@@ -59,7 +61,11 @@ function parseLimit(value: unknown): PendingKeyLimit | null {
   if (typeof value.unlimitedQuota !== 'boolean') return null
   if (typeof value.remainQuota !== 'number' || !Number.isFinite(value.remainQuota)) return null
   if (value.expiredAt !== null && (typeof value.expiredAt !== 'string' || !Number.isFinite(Date.parse(value.expiredAt)))) return null
-  return { remainQuota: value.remainQuota, unlimitedQuota: value.unlimitedQuota, expiredAt: value.expiredAt }
+  const id = value.replacementId
+  if (id !== undefined && (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0
+    || value.unlimitedQuota || value.remainQuota > 0)) return null
+  return { remainQuota: value.remainQuota, unlimitedQuota: value.unlimitedQuota, expiredAt: value.expiredAt,
+    ...(id === undefined ? {} : { replacementId: id }) }
 }
 
 function emptyReplacements(): StoredReplacements {
@@ -130,7 +136,9 @@ export function createManagedKeyReplacementStore(options: { filePath: string }):
       for (const [key, entry] of Object.entries(stored.entries)) {
         if (key !== slot) entries[key] = entry
       }
-      entries[slot] = { remainQuota: limit.remainQuota, unlimitedQuota: limit.unlimitedQuota, expiredAt: limit.expiredAt }
+      const parsed = parseLimit(limit)
+      if (!parsed) throw new ManagedKeyReplacementUnreadableError()
+      entries[slot] = parsed
       const kept = Object.entries(entries)
       await write({ version: 1, entries: Object.fromEntries(kept.slice(Math.max(0, kept.length - MAX_ENTRIES))) })
     }),

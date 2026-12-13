@@ -934,7 +934,7 @@ describe('createAiVideoService', () => {
     }).then(() => null, (reason: unknown) => reason)
 
     expect((error as Error).message).toBe(aiVideoDiskFullMessage)
-    expect((error as Error).message).toBe('视频已生成并已扣费，但本机磁盘剩余空间不足，无法保存。请勿重新生成，释放部分空间后重新打开星芒，将自动取回。')
+    expect((error as Error).message).toBe('视频已生成，本机磁盘空间不足，未能保存。请勿重新生成，释放空间后重启星芒将尝试取回。费用以用量账单为准。')
     // The task stays on record, so the next launch fetches the clip again instead of anyone paying twice.
     expect(tasks.finish).not.toHaveBeenCalled()
     expect(tasks.remove).not.toHaveBeenCalled()

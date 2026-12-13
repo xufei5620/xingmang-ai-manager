@@ -12,6 +12,11 @@
  */
 import type { PackageSite } from './package-site'
 
+/** Windows 把 Claude Desktop 放到了别的盘时首页和出错框说的话（yoyo 2026-10-24 定稿，11-22 界面文案正式化改成书面口吻，盘符按这台电脑填）。 */
+export function buildClaudeDesktopOtherVolumeMessage(drive: string, systemDrive: string): string {
+  return `Claude Desktop 安装在 ${drive} 盘，星芒无法识别，需移回 ${systemDrive} 盘才能使用：请先完全退出 Claude，在 Windows 设置的「已安装的应用」中找到 Claude，点击「…」→「移动」并选择 ${systemDrive} 盘，再返回点击「重新检测」。如没有「移动」选项，请在 Windows 设置中搜索「新内容的保存位置」，将「新的应用将保存到」改回 ${systemDrive} 盘，再卸载 Claude，返回星芒重新安装。`
+}
+
 /**
  * Claude 官网的下载页：首页「去官网下载」和错误框「前往 Claude 官网」打开的都是它。
  * main.ts 的外链白名单经 externalClientOfficialDownloadUrls 按全等匹配收录这一条（I12）。

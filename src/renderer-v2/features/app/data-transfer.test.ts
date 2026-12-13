@@ -20,6 +20,17 @@ describe('data transfer wording', () => {
     expect(dataTransferExportMessage({ outputPath: '/Users/a/Desktop/x.json', conversations: 0 })).toContain('包含设置')
   })
 
+  it('reports phrase-only writes, duplicates, limits and guest deferral separately from unchanged settings', () => {
+    const base = { fileConversations: 0, filePhrases: 2, added: 0, updated: 0, skipped: 0, signedIn: true, settingsChanged: false }
+    const show = (added: number, existing: number, skipped: number) => dataTransferImportMessage({ ...base, phrases: { added, existing, skipped } })
+    expect(show(2, 0, 0)).toBe('已导入 2 条常用语。')
+    expect(show(0, 2, 0)).toBe('文件中的常用语均已存在于本机。')
+    expect(show(1, 0, 1)).toMatch(/已导入 1 条常用语。.*1 条常用语未导入.*30/)
+    expect(show(0, 0, 2)).not.toMatch(/设置|已导入/)
+    expect(dataTransferImportMessage({ ...base, signedIn: false })).toContain('2 条常用语需登录')
+    expect(dataTransferExportMessage({ outputPath: 'fixture.json', conversations: 0, phrases: 2 })).toContain('2 条常用语及设置')
+  })
+
   it('says what the import actually did', () => {
     expect(dataTransferImportMessage({ fileConversations: 23, added: 23, updated: 0, skipped: 0, signedIn: true, settingsChanged: true })).toBe('已导入 23 个对话及设置。')
     expect(dataTransferImportMessage({ fileConversations: 3, added: 0, updated: 0, skipped: 0, signedIn: true, settingsChanged: false })).toBe('文件中的对话均已存在于本机。')

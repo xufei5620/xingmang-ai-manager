@@ -35,6 +35,7 @@ import {
 import { compareVersionsBy, minimumSupportedNodeVersion, nodeVersionStatus, parseNodeReleaseVersion } from './versions'
 import { errorCodeClause, loggedFailureNextStep } from './failure-wording'
 import { classifyNetworkFailure, networkFailureCode } from './network-failure'
+import { discardResponseBody, readBoundedResponseText } from './bounded-response'
 import { fetchWithRedirectAllowlist } from './redirect-allowlist-fetch'
 
 export type NodeRuntimeNetworkRegion =
@@ -1183,70 +1184,33 @@ const defaultDependencies: NodeRuntimeInstallerDependencies = {
   removeTemporaryDirectory: (directory) => fs.promises.rm(directory, { recursive: true, force: true }),
 }
 
-async function consumeResponse(
-  fetchImplementation: typeof globalThis.fetch,
-  url: string,
-  timeoutMs: number,
-  maximumBytes: number,
-  signal: AbortSignal | undefined,
-  consume: (response: Response, maximumBytes: number) => Promise<string>,
-): Promise<string> {
-  throwIfAborted(signal)
-  const controller = new AbortController()
-  const abort = () => controller.abort(signal?.reason)
-  signal?.addEventListener('abort', abort, { once: true })
-  const timeout = setTimeout(() => controller.abort(new Error('请求超时')), timeoutMs)
-  try {
-    const response = await fetchTrustedNodeResource(url, {
-      method: 'GET',
-      signal: controller.signal,
-      headers: { Accept: 'application/json, text/plain, */*' },
-    }, fetchImplementation)
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    return await consume(response, maximumBytes)
-  } finally {
-    clearTimeout(timeout)
-    signal?.removeEventListener('abort', abort)
-  }
-}
-
-async function responseTextWithLimit(response: Response, maximumBytes: number): Promise<string> {
-  if (!response.body) throw new Error('服务器返回了空响应')
-  const declaredLength = Number(response.headers.get('content-length'))
-  if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) {
-    throw new Error('服务器响应超过大小限制')
-  }
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let received = 0
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    if (!value) continue
-    received += value.byteLength
-    if (received > maximumBytes) {
-      await reader.cancel()
-      throw new Error('服务器响应超过大小限制')
-    }
-    chunks.push(value)
-  }
-  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString('utf8')
-}
-
 async function fetchLimitedText(
   dependencies: Pick<NodeRuntimeInstallerDependencies, 'fetch'>,
   url: string,
   maximumBytes: number,
   signal?: AbortSignal,
 ): Promise<string> {
-  return consumeResponse(
-    dependencies.fetch,
-    url,
-    metadataTimeoutMs,
-    maximumBytes,
-    signal,
-    responseTextWithLimit,
-  )
+  throwIfAborted(signal)
+  const controller = new AbortController()
+  const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
+  const timeout = setTimeout(() => controller.abort(new Error('请求超时')), metadataTimeoutMs)
+  try {
+    const response = await fetchTrustedNodeResource(url, {
+      method: 'GET',
+      signal: requestSignal,
+      headers: { Accept: 'application/json, text/plain, */*' },
+    }, dependencies.fetch)
+    if (!response.ok) {
+      discardResponseBody(response.body)
+      throw new Error(`HTTP ${response.status}`)
+    }
+    if (!response.body) throw new Error('服务器返回了空响应')
+    return await readBoundedResponseText(response, maximumBytes, '服务器', {
+      guard: { signal: requestSignal }, oversizeMessage: '服务器响应超过大小限制',
+    })
+  } finally {
+    clearTimeout(timeout)
+  }
 }
 
 async function downloadMsi(

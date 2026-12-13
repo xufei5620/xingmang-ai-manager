@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Check, CreditCard, Gift, HelpCircle, Info, ReceiptText, RefreshCw, TriangleAlert, Wallet, X, XCircle, Zap } from 'lucide-react'
 import {
   BrandIcon,
@@ -16,27 +16,27 @@ import {
 } from '../../ui'
 import { AnimatedMoney, type NumberFlowFormat } from '../../ui/motion'
 import {
-  displayDate,
   dollars,
   errorMessage,
   FailureReason,
   ListReadFailure,
   Pagination,
   PlaceholderBar,
-  quotaMoney,
   RelativeTime,
   ResultNotice,
   useOperation,
   useRefreshRequest,
   useReloadWhenShown,
-  useResource,
 } from '../../business-common'
+import { useAccountRead } from './use-account-read'
+import { usePaymentOrders } from './use-payment-orders'
+import { useSharedSubscription } from '../app/balance-context'
+import { quotaWindowStale, subscriptionActiveAt, subscriptionMoney, subscriptionQuota } from '../../../../electron/subscription-summary'
 import { billingOptions } from '../../registry/business'
-import { accountSupports } from '../../account-context'
+import { accountScope, accountSiteId, accountSupports } from '../../account-context'
 import type { V2Bridge } from '../../types'
 import type {
   AccountBalance,
-  AccountPaymentWindowTerminalEvent,
   AccountSessionState,
   AccountSubscriptionBillingPreference,
   AccountSubscriptionPlan,
@@ -88,24 +88,12 @@ import {
   topupCreditedUsd,
   topupGift,
   validateTopupAmount,
-  type PaymentKind,
+  topupPaymentMethods,
 } from './recharge'
 import './account.css'
 
 type PaymentMethod = AccountTopupInfo['paymentMethods'][number]
 type Plan = AccountSubscriptionPlan
-
-/** 正在等结果的那一笔：右栏「等待支付结果」要的几样，下单那一刻记下来（金额、到账或开通什么、怎么付）。 */
-interface PendingPayment {
-  tradeNo: string | null
-  kind: PaymentKind
-  expiresAt: string | null
-  amount: string
-  detail: string
-  method: string
-  planName: string | null
-}
-type PaymentTerminal = AccountPaymentWindowTerminalEvent & { kind: PaymentKind; planName: string | null }
 
 function paymentBrand(method: Pick<PaymentMethod, 'provider' | 'type'>) {
   return method.provider === 'stripe'
@@ -202,6 +190,7 @@ export function AccountRecharge({
   changed,
   refresh,
   refreshRequest,
+  subscriptionApplication,
   subscriptionActivated,
   subscriptionPurchased,
   openOrders,
@@ -222,8 +211,8 @@ export function AccountRecharge({
   refresh: () => void
   /** 页头「刷新」点名到这一页时加一。 */
   refreshRequest?: number
-  /** 历史账号订阅开通后把工具换过去，返回换好的工具名；缺省 = 不换（旧行为）。 */
-  subscriptionActivated?: () => Promise<string[]>
+  subscriptionApplication?: { pending?: boolean; error?: string; group?: string; switched: string[]; current: string[] } | null
+  subscriptionActivated?: (group?: string) => Promise<void>
   subscriptionPurchased?: () => void
   openOrders?: (order: string | null) => void
   openHelp?: () => void
@@ -243,15 +232,25 @@ export function AccountRecharge({
     infoReadAt.current = Date.now()
     return api.getAccountTopupInfo()
   }, [api])
-  const info = useResource(loadInfo)
+  const info = useAccountRead(loadInfo)
+  const shared = useSharedSubscription()
+  const sharedCache = shared?.cache
+  const sharedScope = shared?.scope
+  const pageLoaded = useRef(false)
   const loadSubscriptions = useCallback(async () => {
+    if (sharedCache && sharedScope) {
+      try { return await sharedCache.readPage(sharedScope, pageLoaded.current) }
+      finally { pageLoaded.current = true }
+    }
     const [plans, subscriptions] = await Promise.all([
       api.getAccountSubscriptionPlans(),
       api.getAccountSubscriptionSelf(),
     ])
     return { plans, subscriptions }
-  }, [api])
-  const subscriptions = useResource(loadSubscriptions)
+  }, [api, sharedCache, sharedScope])
+  const subscriptions = useAccountRead(loadSubscriptions)
+  const self = shared ? shared.snapshot?.self : subscriptions.data?.subscriptions
+  const readFailed = Boolean(subscriptions.error || shared?.snapshot?.failed)
   function reloadAll() {
     void info.reload()
     void subscriptions.reload()
@@ -262,12 +261,14 @@ export function AccountRecharge({
   // 重读一次，摆着的就是后台现在的样子。一分钟内不重读第二次：每读一次，档位的实付都要
   // 逐档再试算一遍，来回点几下就会撞上服务端限流。
   const reloadIfStale = useRef(reloadAll)
-  reloadIfStale.current = () => {
-    if (Date.now() - infoReadAt.current >= rechargeReloadAfterMs) reloadAll()
-  }
+  useLayoutEffect(() => {
+    reloadIfStale.current = () => {
+      if (Date.now() - infoReadAt.current >= rechargeReloadAfterMs) reloadAll()
+    }
+  })
   useReloadWhenShown(shown, () => reloadIfStale.current())
   const shownRef = useRef(shown)
-  shownRef.current = shown
+  useLayoutEffect(() => { shownRef.current = shown }, [shown])
   useEffect(() => {
     function foreground() {
       if (shownRef.current && document.visibilityState !== 'hidden') reloadIfStale.current()
@@ -294,18 +295,63 @@ export function AccountRecharge({
   const [method, setMethod] = useState('')
   const [code, setCode] = useState('')
   const [codeError, setCodeError] = useState('')
-  // 报价连同同一时刻读到的优惠一起记：仅当实时复核发现金额/汇率或活动变动，或此前未展示出实付时才弹确认框。
-  // offer 为 null = 这次没读到充值信息，确认框不写赠送，不报一个可能已经没有的赠送。
+  // 询价、核对套餐时允许关闭。真正发出写入后不再假装能撤回，等主进程返回结果。
+  const checkoutRequest = useLatestRequest()
+  const scope = accountScope(session)
+  const submitting = useRef(false)
+  const [committed, setCommitted] = useState(false)
   const [quote, setQuote] = useState<(AccountTopupAmountQuote & {
-    offer: Pick<AccountTopupInfo, 'discounts' | 'creditMultiplier'> | null
+    offer: AccountTopupInfo
+    method: PaymentMethod
     changeReason: string | null
   }) | null>(null)
-  // 每问一次价开一轮，换档位、金额、渠道就把手上那轮作废：问价途中金额被换掉（停在这页时从活动卡片
-  // 又点了一档），回来的那次报价按的是旧金额，不认它，不然确认框和付款都照旧金额走。
-  const quoteRequest = useLatestRequest()
   function dropQuote() {
-    quoteRequest.invalidate()
+    if (submitting.current) return
+    checkoutRequest.invalidate()
     setQuote(null)
+  }
+  function closePurchase() {
+    if (submitting.current) return
+    checkoutRequest.invalidate()
+    setPurchase(null)
+  }
+  useLayoutEffect(() => {
+    if (shown === false) {
+      dropQuote()
+      closePurchase()
+    }
+  }, [shown])
+  useEffect(() => api.onAccountSessionChanged(next => {
+    if (!next.authenticated || accountScope(next) !== scope) checkoutRequest.invalidate()
+  }), [api, scope, checkoutRequest])
+  function beginSubmission() {
+    submitting.current = true
+    setCommitted(true)
+  }
+  function checkout(name: 'payment' | 'quote' | 'subscribe', action: (current: () => boolean) => Promise<boolean>, success: string) {
+    void operation.execute(name, async () => {
+      const latest = checkoutRequest.begin()
+      const current = () => operation.current() && latest()
+      try {
+        if (offline) throw new Error(offlineActionMessage)
+        const done = await action(current)
+        return done && current()
+      } catch (error) {
+        if (current()) throw error
+        return false
+      } finally {
+        if (operation.current()) {
+          submitting.current = false
+          setCommitted(false)
+        }
+      }
+    }, done => done ? success : null)
+  }
+  async function verifyOwner(current: () => boolean) {
+    const owner = await api.getAccountSession()
+    if (!current()) return null
+    if (!owner.authenticated || !owner.account || accountScope(owner) !== scope) throw new Error('账号刚刚切换，请重新核对。')
+    return owner
   }
   const [purchase, setPurchase] = useState<(Plan & { renewing?: boolean }) | null>(null)
   const [purchaseMethod, setPurchaseMethod] = useState('balance')
@@ -313,99 +359,46 @@ export function AccountRecharge({
   // 框开着时后台改了这个套餐（价格、内容）或者下架了：框顶那条说清楚；下架了付款按钮灰着（N3）。
   const [purchaseNotice, setPurchaseNotice] = useState<{ title: string; body: string; gone: boolean } | null>(null)
   const [redeemOpen, setRedeemOpen] = useState(false)
-  const [payment, setPayment] = useState<PendingPayment | null>(null)
-  const [paymentTerminal, setPaymentTerminal] = useState<PaymentTerminal | null>(null)
-  const [subscriptionTools, setSubscriptionTools] = useState<ReturnType<typeof subscriptionToolsNotice> | null>(null)
+  const orders = usePaymentOrders(api, scope, (order, event) => {
+    if (!operation.current()) return
+    if (event.status === 'closed' && event.confirming) return
+    changed()
+    if (event.status === 'success' && order.kind === 'subscription') {
+      void subscriptions.refresh()
+      applySubscriptionToTools(order.group)
+    }
+  })
+  const { payment } = orders
+  const [showTools, setShowTools] = useState(false)
   const paymentChange = useRef(onPaymentChange)
-  paymentChange.current = onPaymentChange
+  useLayoutEffect(() => { paymentChange.current = onPaymentChange }, [onPaymentChange])
   const openTradeNo = payment?.tradeNo ?? null
   const paymentOpen = Boolean(payment)
   useEffect(() => { paymentChange.current?.(paymentOpen ? openTradeNo : null) }, [openTradeNo, paymentOpen])
   const activated = useRef(subscriptionActivated)
-  activated.current = subscriptionActivated
+  useLayoutEffect(() => { activated.current = subscriptionActivated }, [subscriptionActivated])
   // 订阅开通（在线付款到账、余额买、兑换码兑成订阅）之后调一次。星芒账号不用换工具，只说一句；
   // 历史账号把用得上这份订阅的工具换一把放在订阅分组里的 Key。
-  function applySubscriptionToTools() {
-    subscriptionPurchased?.()
-    if (accountSupports(session, 'supportsSubscriptionPreference')) {
-      setSubscriptionTools(subscriptionToolsNotice({ followsPreference: true }))
-      return
-    }
-    const activate = activated.current
-    if (!activate) return
-    setSubscriptionTools({ tone: 'ok', title: '正在将工具切换为订阅额度', body: '切换完成前工具可正常使用。' })
-    activate().then(
-      (switched) => setSubscriptionTools(subscriptionToolsNotice({ followsPreference: false, switched })),
-      (error: unknown) => setSubscriptionTools(subscriptionToolsNotice({ followsPreference: false, error: errorMessage(error, '工具切换失败。') })),
-    )
+  function applySubscriptionToTools(group?: string) {
+    if (!operation.current()) return
+    if (!shared) subscriptionPurchased?.()
+    setShowTools(true)
+    if (!accountSupports(session, 'supportsSubscriptionPreference')) void activated.current?.(group)
   }
-  const applySubscriptionRef = useRef(applySubscriptionToTools)
-  applySubscriptionRef.current = applySubscriptionToTools
-  const paymentRef = useRef(payment)
-  const openingPayment = useRef<AccountPaymentWindowTerminalEvent[] | null>(null)
-  // 窗口关了、主进程还在后台确认的那笔订单号。结果晚到时即使提示已经收起，也要把结果摆出来。
-  const followUp = useRef<{ tradeNo: string; kind: PaymentKind; planName: string | null } | null>(null)
-  const acceptPaymentTerminal = (event: AccountPaymentWindowTerminalEvent) => {
-    const current = paymentRef.current
-    if (!current) {
-      const pending = followUp.current
-      if (!pending || !event.tradeNo || event.tradeNo !== pending.tradeNo || event.status === 'closed') return
-      followUp.current = null
-      setPaymentTerminal({ ...event, kind: pending.kind, planName: pending.planName })
-      changed()
-      reloadAll()
-      if (event.status === 'success' && pending.kind === 'subscription') applySubscriptionRef.current()
-      return
-    }
-    if (event.status === 'success' && (!event.tradeNo || event.tradeNo !== current.tradeNo)) return
-    if (event.tradeNo && current.tradeNo && event.tradeNo !== current.tradeNo) return
-    paymentRef.current = null
-    followUp.current = event.status === 'closed' && event.confirming && event.tradeNo
-      ? { tradeNo: event.tradeNo, kind: current.kind, planName: current.planName }
-      : null
-    setPayment(null)
-    setPaymentTerminal({ ...event, kind: current.kind, planName: current.planName })
-    changed()
-    reloadAll()
-    if (event.status === 'success' && current.kind === 'subscription') applySubscriptionRef.current()
-  }
-  // 支付回调是一次性事件：退订与重订之间到达的那一条没有人接，订单就此丢在
-  // 「等待支付结果」上。`changed` 由 AccountPage 每次渲染新建，再上一层 App.tsx 传的
-  // `onAccountChanged` 同样是行内箭头，所以把 `changed` 包成 useCallback 也挡不住
-  // ——余额 store 每 30 秒 publish 一次就会重订一次。改成让订阅只依赖 `api`，回调
-  // 本身从 ref 取最新的一份（与 pages-account 的 refreshGroupsRef 同一写法）。
-  const acceptPaymentTerminalRef = useRef(acceptPaymentTerminal)
-  acceptPaymentTerminalRef.current = acceptPaymentTerminal
-  function paymentOpened(result: PendingPayment) {
-    const buffered = openingPayment.current ?? []
-    openingPayment.current = null
-    paymentRef.current = result
-    followUp.current = null
-    setPaymentTerminal(null)
-    setSubscriptionTools(null)
-    setPayment(result)
-    for (const event of buffered) acceptPaymentTerminal(event)
-  }
+  const followsPreference = accountSupports(session, 'supportsSubscriptionPreference')
+  const subscriptionTools: ReturnType<typeof subscriptionToolsNotice> | null = !showTools ? null
+    : followsPreference ? subscriptionToolsNotice({ followsPreference: true,
+      preference: readFailed || subscriptions.loading ? null : self?.billingPreference })
+      : subscriptionApplication?.pending
+        ? { tone: 'warn', title: '订阅已开通，正在核对工具', body: '核对完成前请勿重复购买。' }
+        : subscriptionApplication?.error
+          ? subscriptionToolsNotice({ followsPreference: false, error: subscriptionApplication.error })
+          : subscriptionToolsNotice({ followsPreference: false, switched: subscriptionApplication?.switched ?? [], current: subscriptionApplication?.current })
+  const methods = topupPaymentMethods(info.data)
   useEffect(() => {
-    const available = info.data?.paymentMethods ?? []
-    setMethod((current) =>
-      available.some((item) => item.type === current)
-        ? current
-        : available[0]?.type ?? '',
-    )
-  }, [info.data?.paymentMethods])
-  useEffect(
-    () =>
-      api.onAccountPaymentWindowTerminal((event) => {
-        if (openingPayment.current) {
-          if (openingPayment.current.length < 8) openingPayment.current.push(event)
-          return
-        }
-        acceptPaymentTerminalRef.current(event)
-      }),
-    [api],
-  )
-  const methods = info.data?.paymentMethods ?? []
+    const available = topupPaymentMethods(info.data)
+    setMethod(previous => available.some(item => item.type === previous) ? previous : available[0]?.type ?? '')
+  }, [info.data])
   const paymentMethod =
     methods.find((item) => item.type === method) ?? methods[0]
   const topupMinimum = Math.max(
@@ -419,13 +412,25 @@ export function AccountRecharge({
   // 都在框下面说清楚，不然「充值」灰着没有一句话。
   const amountBad = Boolean(info.data) && amountValue === null
   const quoting = Boolean(info.data && paymentMethod) && !offline
+  // 同站、同账号、同渠道、同一份配置下按金额去重。换渠道或主动重读时重新试算。
+  const activeType = paymentMethod?.type
+  const quoteScope = useMemo(() => ({ scope, activeType, info: info.data }), [scope, activeType, info.data])
+  // 询价途中页面已刷新到新配置（例如渠道被停用），旧的一轮不能反过来覆盖它或提交。
+  useLayoutEffect(() => {
+    if (!submitting.current && (operation.busy === 'quote' || operation.busy === 'payment')) checkoutRequest.invalidate()
+  }, [quoteScope])
+  const historical = accountSiteId(session) === 'solov-api'
+  async function readQuote(amount: number, source: AccountTopupInfo | null) {
+    const preset = historical ? source?.presetPayableAmounts?.[amount] : undefined
+    return preset === undefined ? api.quoteAccountTopupAmount({ amount }) : { amount, payableAmount: preset }
+  }
   const tierQuotes = useTopupQuotes({
-    quote: async (value) => (await api.quoteAccountTopupAmount({ amount: value })).payableAmount,
+    quote: async value => (await readQuote(value, info.data)).payableAmount,
     presets: presetAmounts,
     // 选中的那个数也要问：它可能不在头几档里（活动卡片带来的、默认 10 不在后台的档位里），不问「实付」就一直转。
     custom: amountValue,
     enabled: quoting,
-    resetKey: info.data,
+    resetKey: quoteScope,
   })
   function tierView(value: number) {
     const state = tierQuotes.get(value)
@@ -455,158 +460,153 @@ export function AccountRecharge({
   const runway = afterUsd === null ? null : buildBalanceRunway({
     walletUsd: afterUsd,
     subscription: summary?.subscription ?? null,
+    subscriptionOnly: shared?.subscriptionOnly,
     subscriptionUnknown: summary?.subscriptionUnknown,
     weekUsageUsd: summary?.weekUsageUsd ?? null,
   })
-  const quoteCredited = quote ? topupCreditedUsd(quote.amount, quote.offer?.creditMultiplier ?? multiplier) : null
-  const quoteGift = quote?.offer ? topupGift(quote.amount, quote.offer) : null
-  async function openTopupPayment(
-    targetQuote: AccountTopupAmountQuote,
-    targetMethod: PaymentMethod,
-    credited: number,
-  ) {
-    const opened: Omit<PendingPayment, 'tradeNo'> = {
-      kind: 'topup',
-      expiresAt: null,
-      amount: `${payableSymbol(targetMethod.provider)}${targetQuote.payableAmount.toFixed(2)}`,
-      detail: creditedMoney(credited),
-      method: paymentMethodLabel(targetMethod),
-      planName: null,
-    }
-    openingPayment.current = []
-    try {
-      const result = await api.createAccountTopupPayment({
-        amount: targetQuote.amount,
-        paymentMethod: targetMethod.type,
-      })
-      paymentOpened({ ...opened, tradeNo: result.tradeNo })
-    } finally { openingPayment.current = null }
-  }
-  const quoteTopup = () => {
-    const request = quoteRequest.begin()
-    void operation.execute(
-      'quote',
-      async () => {
-        if (offline) throw new Error(offlineActionMessage)
-        const value = validateTopupAmount(Number(amountText), topupMinimum)
-        if (!paymentMethod) throw new Error('暂时没有可用的支付渠道。')
-        const shownState = tierQuotes.get(value)
-        const shownPayable = typeof shownState === 'number' ? shownState : null
-        const shownCredited = topupCreditedUsd(value, info.data?.creditMultiplier)
-        const shownGift = info.data ? topupGift(value, info.data) : null
-        const hadMultiplier = info.data?.creditMultiplier !== undefined
-        // 页面可能摆了很久，活动早就撤了或改了：充值信息和报价一起重新问；
-        // 核对无变动则直接拉起支付窗口，仅当实付/汇率/活动变动或未展示过实付时才弹确认框提醒。
-        const [fresh, next] = await Promise.all([
-          api.getAccountTopupInfo().catch(() => null),
-          api.quoteAccountTopupAmount({ amount: value }),
-        ])
-        if (fresh && !sameTopupInfo(info.data, fresh)) info.setData(fresh)
-        // 金额在问价途中换了：既不下单也不弹确认框，按钮回到「充值」，客户照新金额再点一次。
-        if (!request()) return false
-        const activeMethod = fresh
-          ? fresh.paymentMethods.find((item) => item.type === paymentMethod.type) ?? null
-          : paymentMethod
-        if (!activeMethod) throw new Error('当前支付方式暂不可用，请重新选择。')
-        const freshOffer = fresh ? { discounts: fresh.discounts, creditMultiplier: fresh.creditMultiplier } : null
-        const freshCredited = topupCreditedUsd(next.amount, fresh?.creditMultiplier ?? info.data?.creditMultiplier)
-        const freshGift = fresh ? topupGift(next.amount, fresh) : null
-        const decision = evaluateTopupCheckout({
-          shownPayable,
-          freshPayable: next.payableAmount,
-          shownCredited,
-          freshCredited,
-          shownGift,
-          freshGift,
-          freshInfoAvailable: Boolean(fresh),
-          hasMultiplier: hadMultiplier,
-        })
-        if (decision.action === 'direct') {
-          await openTopupPayment(next, activeMethod, freshCredited)
-          return true
-        }
-        setQuote({ ...next, offer: freshOffer, changeReason: decision.reason })
-        return false
-      },
-      (opened) => (opened ? '已打开支付窗口' : null),
-    )
-  }
-  const pay = () => {
-    if (!quote || !paymentMethod) return
-    void operation.execute(
-      'payment',
-      async () => {
-        await openTopupPayment(quote, paymentMethod, quoteCredited ?? quote.amount)
+  const quoteCredited = quote ? topupCreditedUsd(quote.amount, quote.offer.creditMultiplier) : null
+  const quoteGift = quote ? topupGift(quote.amount, quote.offer) : null
+  // 首次点充值和确认框再次提交都直接读最新数据。对照客户看过的那一份，不能拿后台刷新的新渠道替换。
+  function quoteTopup() {
+    const seen = quote?.offer ?? info.data
+    const selected = quote?.method ?? paymentMethod
+    if (!seen || !selected || payment) return
+    const value = quote?.amount ?? Number(amountText)
+    const displayed = quote?.payableAmount ?? tierQuotes.get(value)
+    checkout(quote ? 'payment' : 'quote', async current => {
+      validateTopupAmount(value, Math.max(seen.minTopup, selected.minTopup))
+      const reading = api.getAccountTopupInfo()
+      // 只使用本次重新取回的试算。星芒账号仍由独立的报价接口确定实付。
+      const [fresh, next] = await Promise.all([
+        reading,
+        historical ? reading.then(data => current() ? readQuote(value, data) : null) : api.quoteAccountTopupAmount({ amount: value }),
+      ])
+      if (!current() || !next) return false
+      const owner = await verifyOwner(current)
+      if (!owner || !current()) return false
+      if (!sameTopupInfo(info.data, fresh)) info.replace(fresh)
+      const active = topupPaymentMethods(fresh).find(item => item.type === selected.type && item.provider === selected.provider)
+      if (!active || !accountSupports(owner, 'supportsBilling')) {
         setQuote(null)
-      },
-      '已打开支付窗口',
-    )
+        throw new Error('当前支付方式暂不可用，请重新选择。')
+      }
+      const minimum = Math.max(fresh.minTopup, active.minTopup)
+      if (!isQuotableAmount(value, minimum)) setQuote(null)
+      validateTopupAmount(value, minimum)
+      const credited = topupCreditedUsd(value, fresh.creditMultiplier)
+      if (next.amount !== value || !Number.isFinite(next.payableAmount) || next.payableAmount <= 0
+        || !Number.isFinite(credited) || credited <= 0) throw new Error('本次报价无效，请重新核对充值金额。')
+      const decision = evaluateTopupCheckout({
+        shownPayable: typeof displayed === 'number' ? displayed : null,
+        freshPayable: next.payableAmount,
+        shownCredited: topupCreditedUsd(value, seen.creditMultiplier),
+        freshCredited: credited,
+        shownGift: topupGift(value, seen),
+        freshGift: topupGift(value, fresh),
+        freshInfoAvailable: true,
+        hasMultiplier: seen.creditMultiplier !== undefined,
+      })
+      const termsChanged = selected.name !== active.name || seen.paymentComplianceTermsVersion !== fresh.paymentComplianceTermsVersion
+      const offerChanged = seen.creditMultiplier !== fresh.creditMultiplier || seen.discounts[value] !== fresh.discounts[value]
+      if (decision.action === 'confirm' || termsChanged || offerChanged) {
+        const changeReason = termsChanged ? '支付方式或条款已变动，请重新核对。'
+          : decision.action === 'confirm' ? decision.reason : '活动优惠已变动，请重新核对。'
+        setQuote({ ...next, offer: fresh, method: active, changeReason })
+        return false
+      }
+      beginSubmission()
+      await orders.open(async () => {
+        const result = await api.createAccountTopupPayment({ amount: value, paymentMethod: active.type })
+        return { tradeNo: result.tradeNo, kind: 'topup', expiresAt: null, planName: null,
+          amount: `${payableSymbol(active.provider)}${next.payableAmount.toFixed(2)}`,
+          detail: creditedMoney(credited), method: paymentMethodLabel(active) }
+      }, current)
+      if (current()) setQuote(null)
+      return true
+    }, '已打开支付窗口')
   }
   const purchaseLine = purchase ? balancePurchaseLine(balanceUsd, purchase) : null
-  // 套餐列表重读回来、点付款之前都走这里：框里换成后台现在那份；价格、内容变了或者下架了，
-  // 框顶摆出那条并返回 false，付款先停下让客户再看一眼。
-  function followPlans(seen: Plan, fresh: readonly Plan[]): boolean {
-    const next = followPurchasePlan(seen, fresh)
-    const plan = next.plan
-    if (plan && plan !== seen) {
-      setPurchase(plan)
-      const channels = subscriptionPaymentMethods(plan, methods, info.data ?? undefined)
-      const short = balancePurchaseLine(balanceUsd, plan).short
-      setPurchaseMethod((current) => purchaseMethodFor(plan, channels, short, current))
-    }
-    const notice = purchasePlanNotice(next.change, seen, plan)
-    if (notice) setPurchaseNotice({ ...notice, gone: next.change === 'gone' })
-    // 又上架了：「已下架」那条和灰着的付款按钮一起收起；价格那条留着，客户还没再点过。
-    else setPurchaseNotice((current) => current?.gone ? null : current)
-    return next.change === 'none'
+  function purchaseChannels(plan: Plan, source: AccountTopupInfo | null) {
+    return accountSupports(session, 'supportsSubscriptionPayment') && source?.paymentComplianceConfirmed
+      ? subscriptionPaymentMethods(plan, source.paymentMethods, source) : []
   }
-  // 框开着时列表在后台重读过（窗口回到前台、付款结果回来）：框里跟着换，不再摆着旧价。
-  useEffect(() => {
+  function defaultPurchaseMethod(plan: Plan, source: AccountTopupInfo | null, previous?: string) {
+    const allowBalancePay = plan.allowBalancePay && accountSupports(session, 'supportsSubscriptionBalancePurchase')
+    return purchaseMethodFor({ allowBalancePay }, purchaseChannels(plan, source), balancePurchaseLine(balanceUsd, plan).short, previous)
+  }
+  // 服务端只接收编号。所有会影响本次付款的差异都先展示，续费意图独立于服务端返回的套餐对象。
+  function followPlans(seen: Plan & { renewing?: boolean }, fresh: readonly Plan[], source: AccountTopupInfo | null) {
+    const { change, plan } = followPurchasePlan(seen, fresh)
+    const notice = purchasePlanNotice(change, seen, plan, balance?.quotaPerUnit)
+    if (notice) {
+      if (plan) {
+        setPurchase({ ...plan, renewing: seen.renewing })
+        setPurchaseMethod(defaultPurchaseMethod(plan, source, purchaseMethod))
+      }
+      setPurchaseNotice({ ...notice, gone: !plan })
+      return false
+    }
+    if (!plan) return false
+    const available = defaultPurchaseMethod(plan, source, purchaseMethod)
+    if (available !== purchaseMethod) {
+      setPurchaseMethod(available)
+      setPurchaseNotice({ title: '支付方式已变动', body: available ? '请重新确认支付方式。' : '该套餐暂时没有可用的支付方式。', gone: false })
+      return false
+    }
+    setPurchaseNotice(previous => previous?.gone ? null : previous)
+    return true
+  }
+  useLayoutEffect(() => {
     const fresh = subscriptions.data?.plans
-    if (purchase && fresh) followPlans(purchase, fresh)
-  }, [subscriptions.data, purchase])
-  const purchasePlan = () => {
-    if (!purchase) return
+    if (purchase && fresh && !submitting.current && !followPlans(purchase, fresh, info.data)) checkoutRequest.invalidate()
+  }, [subscriptions.data, purchase, info.data])
+  function purchasePlan() {
+    if (!purchase || !purchaseMethod || purchaseNotice?.gone || payment) return
     const plan = purchase
-    void operation.execute(
-      'subscribe',
-      async () => {
-        // 服务端只认套餐编号、照这一刻的价扣：先按编号再读一遍，跟框里写的对不上就不下单。
-        const fresh = await api.getAccountSubscriptionPlans()
-        subscriptions.setData((current) => current && { ...current, plans: fresh })
-        if (!followPlans(plan, fresh)) return false
-        if (purchaseMethod === 'balance') {
-          if (!accountSupports(session, 'supportsSubscriptionBalancePurchase')) throw new Error('当前账号暂不支持余额购买订阅。')
-          if (purchaseLine?.short) throw new Error('余额不足，请选择其他支付方式')
-          await api.purchaseAccountSubscriptionWithBalance(plan.id)
-        } else {
-          if (!accountSupports(session, 'supportsSubscriptionPayment')) throw new Error('当前账号不支持在星芒中购买订阅。')
-          const payMethod = methods.find((item) => item.type === purchaseMethod)
-          if (!payMethod || payMethod.provider === 'waffo')
-            throw new Error('该支付渠道暂不支持订阅。')
-          openingPayment.current = []
-          try {
-            const result = await api.createAccountSubscriptionPayment(
-              buildSubscriptionPaymentInput(plan.id, payMethod),
-            )
-            paymentOpened({
-              ...result,
-              kind: 'subscription',
-              amount: planPriceText(plan),
-              detail: [plan.title, planDurationText(plan)].filter(Boolean).join(' '),
-              method: paymentMethodLabel(payMethod),
-              planName: plan.title,
-            })
-          } finally { openingPayment.current = null }
-        }
+    const byBalance = purchaseMethod === 'balance'
+    const selected = purchaseChannels(plan, info.data).find(channel => channel.type === purchaseMethod)
+    checkout('subscribe', async current => {
+      const [fresh, source] = await Promise.all([
+        api.getAccountSubscriptionPlans(),
+        byBalance ? info.data : api.getAccountTopupInfo(),
+      ])
+      if (!current()) return false
+      const owner = await verifyOwner(current)
+      if (!owner || !current()) return false
+      if (!byBalance && source && !sameTopupInfo(info.data, source)) info.replace(source)
+      subscriptions.replace(previous => previous && { ...previous, plans: fresh })
+      if (!followPlans(plan, fresh, source)) return false
+      if (byBalance) {
+        if (!plan.allowBalancePay || !accountSupports(owner, 'supportsSubscriptionBalancePurchase')) throw new Error('当前套餐暂不支持余额支付。')
+        if (purchaseLine?.short) throw new Error('余额不足，请选择其他支付方式')
+        beginSubmission()
+        await api.purchaseAccountSubscriptionWithBalance(plan.id)
+        if (!current()) return false
         setPurchase(null)
-        await subscriptions.reload()
+        await subscriptions.refresh()
+        if (!current()) return false
         changed()
-        if (purchaseMethod === 'balance') applySubscriptionToTools()
-        return true
-      },
-      (done) => !done ? null : purchaseMethod === 'balance' ? `${plan.title}已开通` : '已打开支付窗口',
-    )
+        applySubscriptionToTools(plan.upgradeGroup?.trim() || undefined)
+      } else {
+        const active = purchaseChannels(plan, source).find(channel => channel.type === purchaseMethod)
+        if (!accountSupports(owner, 'supportsSubscriptionPayment') || !active || !selected || active.provider !== selected.provider
+          || active.name !== selected.name || source?.paymentComplianceTermsVersion !== info.data?.paymentComplianceTermsVersion) {
+          setPurchaseNotice({ title: '支付方式已变动', body: '请重新核对当前支付方式。', gone: false })
+          return false
+        }
+        beginSubmission()
+        await orders.open(async () => {
+          const result = await api.createAccountSubscriptionPayment(buildSubscriptionPaymentInput(plan.id, active))
+          return {
+            ...result, kind: 'subscription', amount: planPriceText(plan),
+            detail: [plan.title, planDurationText(plan)].filter(Boolean).join(' '),
+            method: paymentMethodLabel(active), planName: plan.title, group: plan.upgradeGroup?.trim() || undefined,
+          }
+        }, current)
+        if (current()) setPurchase(null)
+      }
+      return true
+    }, byBalance ? `${plan.title}已${plan.renewing ? '续费' : '开通'}` : '已打开支付窗口')
   }
   // 报价、充值码、买套餐三个弹窗共用一个 operation：打开时先清掉上一回的报错，弹窗里也只摆
   // 自己那个动作的失败。先点的别的动作（算价、存扣费顺序）赶在弹窗开着时才失败，只上页头那条。
@@ -614,17 +614,15 @@ export function AccountRecharge({
     return operation.failed === name ? { error: operation.error, detail: operation.detail } : {}
   }
   function openPurchase(plan: Plan, renewing = false) {
-    const channels = subscriptionPaymentMethods(plan, methods, info.data ?? undefined)
-    const short = balancePurchaseLine(balanceUsd, plan).short
     operation.clear()
     setPurchaseNotice(null)
     setPurchase({ ...plan, renewing })
-    setPurchaseMethod(purchaseMethodFor(plan, channels, short))
+    setPurchaseMethod(defaultPurchaseMethod(plan, info.data))
   }
   const purchaseShortfall = purchase ? balancePurchaseShortfallUsd(balanceUsd, purchase) : null
   function topupForShortfall(shortfall: number) {
     const target = shortfallTopupAmount(shortfall, topupMinimum, multiplier)
-    setPurchase(null)
+    closePurchase()
     if (presetAmounts.includes(target)) {
       setPresetValue(target)
       setCustom('')
@@ -652,12 +650,13 @@ export function AccountRecharge({
         // 断网时在这里就说，不先等请求超时。
         if (offline) throw new Error(offlineActionMessage)
         const result = await api.redeemAccountTopupCode(value)
+        if (!operation.current()) return result
         setCode('')
         setRedeemOpen(false)
         changed()
-        void info.reload()
-        await subscriptions.reload()
-        if (result.type === 'subscription') applySubscriptionToTools()
+        void info.refresh()
+        await subscriptions.refresh()
+        if (operation.current() && result.type === 'subscription') applySubscriptionToTools()
         return result
       },
       (result) => redeemSuccessText(result, balance?.quotaPerUnit),
@@ -674,7 +673,7 @@ export function AccountRecharge({
         'preference',
         async () => {
           await api.updateAccountSubscriptionPreference(preference)
-          await subscriptions.reload()
+          if (operation.current()) await subscriptions.refresh()
         },
         '扣费顺序已保存',
       )
@@ -682,71 +681,73 @@ export function AccountRecharge({
   // 读不到就说读不到，手上有旧的一份也一样（同各页列表）：付完款再读订阅没成，不能还摆着「还没有订阅」。
   const infoFailed = Boolean(info.error) && !info.loading
   const noMethods = Boolean(info.data) && methods.length === 0
-  const subscriptionsFailed = Boolean(subscriptions.error) && !subscriptions.loading
+  const subscriptionsFailed = readFailed && !subscriptions.loading
   const plans = subscriptions.data?.plans ?? []
-  const ownSubscriptions = subscriptions.data?.subscriptions.allSubscriptions ?? []
-  const preference: AccountSubscriptionBillingPreference = subscriptions.data?.subscriptions.billingPreference ?? 'subscription_first'
+  const ownSubscriptions = self?.allSubscriptions ?? []
+  const preference: AccountSubscriptionBillingPreference = self?.billingPreference ?? 'subscription_first'
   // 扣费顺序只在用得上时摆：手上有订阅，或者已经改过（改成「只用订阅」以后订阅到期了，得改得回来）。
-  const showPreference = accountSupports(session, 'supportsSubscriptionPreference') && Boolean(subscriptions.data)
+  const showPreference = followsPreference && !readFailed && Boolean(self?.billingPreference)
     && (ownSubscriptions.length > 0 || preference !== 'subscription_first')
   const canBuy = (plan: Plan) => accountSupports(session, 'supportsSubscriptionPayment') || (plan.allowBalancePay && accountSupports(session, 'supportsSubscriptionBalancePurchase'))
-  const terminal = paymentTerminal ? paymentTerminalPresentation(paymentTerminal.status, paymentTerminal.confirming, paymentTerminal.kind) : null
-  const TerminalIcon = terminal ? resultIcons[terminal.tone] : Info
   const purchaseChoices: PayChoice[] = purchase ? [
-    ...(purchase.allowBalancePay ? [{
+    ...(purchase.allowBalancePay && accountSupports(session, 'supportsSubscriptionBalancePurchase') ? [{
       value: 'balance',
       label: '账号余额',
       description: purchaseLine?.text ?? '',
       leading: <Wallet size={16} />,
       disabled: purchaseLine?.short,
     }] : []),
-    ...subscriptionPaymentMethods(purchase, methods, info.data ?? undefined).map(channelChoice),
+    ...purchaseChannels(purchase, info.data).map(channelChoice),
   ] : []
   return (
     <>
-      <ResultNotice error={operation.error} detail={operation.detail} message={payment || paymentTerminal ? '' : operation.message} />
-      {paymentTerminal && terminal && (
-        <section
-          key={`${paymentTerminal.status}:${paymentTerminal.tradeNo ?? ''}`}
-          className={`v2-recharge-result is-${terminal.tone}${paymentTerminal.status === 'success' ? ' is-sheen' : ''}`}
-          role="status"
-          data-testid="account-payment-notice"
-        >
-          <span className="v2-recharge-result-icon" aria-hidden="true">
-            {paymentTerminal.status === 'success' ? <SuccessCheckBadge /> : <TerminalIcon size={16} strokeWidth={2.3} />}
-          </span>
-          <div className="v2-recharge-result-copy">
-            <h2>{terminal.title}</h2>
-            <p>
-              {paymentTerminalBody(paymentTerminal, paymentTerminal.kind, paymentTerminal.planName)}
-              {paymentTerminal.status === 'closed' && paymentTerminal.confirming && paymentTerminal.tradeNo && (
-                <small className="v2-business-payment-confirming">正在确认订单 {paymentTerminal.tradeNo} 是否到账…</small>
+      <ResultNotice error={operation.error} detail={operation.detail} message={payment || orders.results.length ? '' : operation.message} />
+      {orders.results.map(paymentTerminal => {
+        const terminal = paymentTerminalPresentation(paymentTerminal.status, paymentTerminal.confirming, paymentTerminal.kind)
+        const TerminalIcon = resultIcons[terminal.tone]
+        return (
+          <section
+            key={`${paymentTerminal.status}:${paymentTerminal.tradeNo ?? ''}`}
+            className={`v2-recharge-result is-${terminal.tone}${paymentTerminal.status === 'success' ? ' is-sheen' : ''}`}
+            role="status"
+            data-testid="account-payment-notice"
+          >
+            <span className="v2-recharge-result-icon" aria-hidden="true">
+              {paymentTerminal.status === 'success' ? <SuccessCheckBadge /> : <TerminalIcon size={16} strokeWidth={2.3} />}
+            </span>
+            <div className="v2-recharge-result-copy">
+              <h2>{terminal.title}</h2>
+              <p>
+                {paymentTerminalBody(paymentTerminal, paymentTerminal.kind, paymentTerminal.planName)}
+                {paymentTerminal.status === 'closed' && paymentTerminal.confirming && paymentTerminal.tradeNo && (
+                  <small className="v2-business-payment-confirming">正在确认订单 {paymentTerminal.tradeNo} 是否到账…</small>
+                )}
+              </p>
+              {paymentTerminal.status === 'success' && paymentTerminal.kind === 'topup' && balanceUsd !== null && (
+                <div className="v2-recharge-result-balance" data-testid="account-payment-balance-roll">
+                  <span>最新余额</span>
+                  <strong><AnimatedMoney value={balanceUsd} prefix="$" decimals={2} /></strong>
+                </div>
               )}
-            </p>
-            {paymentTerminal.status === 'success' && paymentTerminal.kind === 'topup' && balanceUsd !== null && (
-              <div className="v2-recharge-result-balance" data-testid="account-payment-balance-roll">
-                <span>最新余额</span>
-                <strong><AnimatedMoney value={balanceUsd} prefix="$" decimals={2} /></strong>
-              </div>
-            )}
-            {paymentTerminal.status !== 'success' && (openOrders || (paymentTerminal.status === 'unconfirmed' && openHelp)) && (
-              <div className="v2-recharge-result-actions">
-                {openOrders && (
-                  <Button size="sm" onClick={() => openOrders(paymentTerminal.tradeNo)} testId="account-payment-orders">
-                    查看我的订单
-                  </Button>
-                )}
-                {paymentTerminal.status === 'unconfirmed' && openHelp && (
-                  <Button size="sm" variant="ghost" icon={HelpCircle} onClick={openHelp}>
-                    联系客服
-                  </Button>
-                )}
-              </div>
-            )}
-          </div>
-          <Button variant="ghost" size="sm" icon={X} aria-label="收起提示" title="收起提示" onClick={() => setPaymentTerminal(null)} />
-        </section>
-      )}
+              {paymentTerminal.status !== 'success' && (openOrders || (paymentTerminal.status === 'unconfirmed' && openHelp)) && (
+                <div className="v2-recharge-result-actions">
+                  {openOrders && (
+                    <Button size="sm" onClick={() => openOrders(paymentTerminal.tradeNo)} testId="account-payment-orders">
+                      查看我的订单
+                    </Button>
+                  )}
+                  {paymentTerminal.status === 'unconfirmed' && openHelp && (
+                    <Button size="sm" variant="ghost" icon={HelpCircle} onClick={openHelp}>
+                      联系客服
+                    </Button>
+                  )}
+                </div>
+              )}
+            </div>
+            <Button variant="ghost" size="sm" icon={X} aria-label="收起提示" title="收起提示" onClick={() => orders.dismiss(paymentTerminal)} />
+          </section>
+        )
+      })}
       {subscriptionTools && (
         <Notice
           tone={subscriptionTools.tone}
@@ -754,12 +755,18 @@ export function AccountRecharge({
           body={subscriptionTools.body}
           actions={
             <>
-              {subscriptionTools.action === 'health' && openHealth && (
+              {subscriptionTools.action === 'refresh' && (
+                <Button size="sm" disabled={subscriptions.loading} onClick={() => void subscriptions.reload()}>刷新订阅</Button>
+              )}
+              {subscriptionTools.action === 'retry' && subscriptionActivated && (
+                <Button size="sm" testId="account-subscription-retry" onClick={() => void subscriptionActivated(subscriptionApplication?.group)}>重新核对工具</Button>
+              )}
+              {subscriptionTools.action === 'retry' && openHealth && (
                 <Button size="sm" onClick={openHealth} testId="account-subscription-health">
                   前往检查页
                 </Button>
               )}
-              <Button size="sm" onClick={() => setSubscriptionTools(null)}>收起提示</Button>
+              <Button size="sm" onClick={() => setShowTools(false)}>收起提示</Button>
             </>
           }
         />
@@ -904,11 +911,7 @@ export function AccountRecharge({
                 onClick={() =>
                   void operation.execute(
                     'close-payment',
-                    async () => {
-                      await api.closeAccountPaymentWindow()
-                      paymentRef.current = null
-                      setPayment(null)
-                    },
+                    orders.close,
                     '',
                   )
                 }
@@ -966,7 +969,8 @@ export function AccountRecharge({
                   <b><AnimatedMoney value={afterUsd} prefix="$" decimals={2} /></b>
                 </Row>
               )}
-              {runway?.days !== null && runway?.days !== undefined && (
+              {shared?.subscriptionOnly && <Row label="扣费顺序"><span>只用订阅，充值不增加订阅额度</span></Row>}
+              {!shared?.subscriptionOnly && runway?.days !== null && runway?.days !== undefined && (
                 <Row label="按近期用量"><span>{rechargeRunwayText(runway.days)}</span></Row>
               )}
             </div>
@@ -1012,12 +1016,19 @@ export function AccountRecharge({
           <ListReadFailure
             page="account-subscriptions"
             noun="订阅信息"
-            description={<FailureReason error={subscriptions.error} detail={subscriptions.detail} />}
+            description={<FailureReason error={subscriptions.error || '暂时无法读取订阅'} detail={subscriptions.detail} />}
             retry={() => void subscriptions.reload()}
           />
         ) : ownSubscriptions.length ? (
-          ownSubscriptions.map((subscription) => (
-            <ListRow
+          ownSubscriptions.map((subscription) => {
+            const now = shared?.now ?? Date.now()
+            const live = subscriptionActiveAt(subscription, now)
+            const status = subscription.status !== 'active' || live ? subscription.status
+              : Date.parse(subscription.endsAt) <= now ? 'expired' : 'pending'
+            const quota = subscriptionQuota(subscription, balance?.quotaPerUnit ?? 0, now)
+            const amount = quota.kind === 'unknown' ? '额度待核对' : quota.kind === 'unlimited' ? '不限额'
+              : `剩余 ${subscriptionMoney(quota.remainingUsd, dollars)}${subscriptionResetSuffix(subscription, null)}`
+            return <ListRow
               key={subscription.id}
               icon={Zap}
               title={
@@ -1026,21 +1037,23 @@ export function AccountRecharge({
                 )?.title ?? `订阅 ${subscription.planId}`)
               }
               badge={
-                <Pill tone={subscriptionStateFor(subscription.status).tone}>
-                  {subscriptionStateFor(subscription.status).label}
+                <Pill tone={subscriptionStateFor(status).tone}>
+                  {subscriptionStateFor(status).label}
                 </Pill>
               }
-              desc={subscription.quotaPeriods ? <>
+              desc={!live ? subscriptionExpiry(subscription.endsAt) : subscription.quotaPeriods ? <>
                 {subscription.quotaPeriods.map((period) => <span key={period.period} style={{ display: 'block' }}>
                   {{ daily: '日额度', weekly: '周额度', monthly: '月额度' }[period.period]}：
-                  已用 {quotaMoney(period.used, balance)} · {period.limitState === 'unlimited' ? '不限额'
-                    : period.limitState === 'unknown' ? '限额暂未提供'
-                    : `限额 ${quotaMoney(period.limit, balance)} · 剩余 ${quotaMoney(period.used === null ? null : Math.max(0, period.limit! - period.used), balance)}${subscriptionResetSuffix(subscription, period)}`}
+                  {quotaWindowStale(subscription, period, now) ? '本期用量待核对' : <>
+                    已用 {period.used === null ? '—' : subscriptionMoney(period.used, dollars)} · {period.limitState === 'unlimited' ? '不限额'
+                      : period.limitState === 'unknown' || period.limit === null ? '限额暂未提供'
+                      : `限额 ${subscriptionMoney(period.limit, dollars)} · 剩余 ${period.used === null ? '待核对' : subscriptionMoney(Math.max(0, period.limit - period.used), dollars)}${subscriptionResetSuffix(subscription, period)}`}
+                  </>}
                 </span>)}
                 <span>{subscriptionExpiry(subscription.endsAt)}</span>
-              </> : `剩余 ${quotaMoney(subscription.amountTotal === null || subscription.amountUsed === null ? null : Math.max(0, subscription.amountTotal - subscription.amountUsed), balance)}${subscriptionResetSuffix(subscription, null)} · ${subscriptionExpiry(subscription.endsAt)}`}
+              </> : `${amount} · ${subscriptionExpiry(subscription.endsAt)}`}
             />
-          ))
+          })
         ) : (
           <p>{subscriptions.loading ? '正在读取订阅…' : '暂无订阅'}</p>
         )}
@@ -1052,7 +1065,7 @@ export function AccountRecharge({
             <Notice tone="neutral" title="订阅仅供查看" body="该账号的订阅购买与扣费规则请在官方网站管理。" />}
           <div className="v2-recharge-plans">
             {plans.map((plan) => {
-              const own = planSubscription(plan, ownSubscriptions)
+              const own = planSubscription(plan, ownSubscriptions, shared?.now)
               const term = planTermText(plan, balance?.quotaPerUnit)
               return (
                 <section className="v2-acct-card v2-recharge-plan" key={plan.id}>
@@ -1099,21 +1112,23 @@ export function AccountRecharge({
       <Dialog
         open={Boolean(quote)}
         title="确认充值报价"
-        onClose={() => setQuote(null)}
+        onClose={dropQuote}
+        busy={committed}
         footer={
           <>
-            <Button onClick={() => setQuote(null)}>取消</Button>
+            <Button onClick={dropQuote} disabled={committed}>取消</Button>
             <Button
               variant="primary"
               icon={CreditCard}
               loading={operation.busy === 'payment'}
-              onClick={pay}
+              onClick={quoteTopup}
             >
               打开支付窗口
             </Button>
           </>
         }
       >
+        {committed && <p className="v2-acct-note">正在创建订单，已提交的订单无法在此撤回。</p>}
         {quote?.changeReason && (
           <div className="v2-recharge-quote-notice">
             <Notice tone="warn" title="充值报价已变动" body={quote.changeReason} testId="account-recharge-quote-changed" />
@@ -1127,8 +1142,8 @@ export function AccountRecharge({
                 <span className="v2-recharge-gift">{creditedMoney(quoteGift.bonus)}（多送 {quoteGift.percent}%）</span>
               </Row>
             )}
-            <Row label="应付金额"><b>{payableSymbol(paymentMethod?.provider)}{quote.payableAmount.toFixed(2)}</b></Row>
-            <Row label="支付方式"><span>{paymentMethod ? paymentMethodLabel(paymentMethod) : ''}</span></Row>
+            <Row label="应付金额"><b>{payableSymbol(quote.method.provider)}{quote.payableAmount.toFixed(2)}</b></Row>
+            <Row label="支付方式"><span>{paymentMethodLabel(quote.method)}</span></Row>
           </div>
         )}
         <p className="v2-acct-note">实际扣款以支付页面为准。支付完成后，支付窗口将自动关闭并刷新余额。</p>
@@ -1178,16 +1193,16 @@ export function AccountRecharge({
       <Dialog
         open={Boolean(purchase)}
         title={`${purchase?.renewing ? '续费' : '购买'}${purchase?.title ?? '订阅'}`}
-        onClose={() => setPurchase(null)}
-        busy={operation.busy === 'subscribe'}
+        onClose={closePurchase}
+        busy={committed}
         footer={
           <>
-            <Button onClick={() => setPurchase(null)} disabled={operation.busy === 'subscribe'}>取消</Button>
+            <Button onClick={closePurchase} disabled={committed}>取消</Button>
             <Button
               variant="primary"
               icon={purchaseMethod === 'balance' ? Wallet : CreditCard}
               loading={operation.busy === 'subscribe'}
-              disabled={!purchaseMethod || purchaseNotice?.gone}
+              disabled={!purchaseChoices.some(choice => choice.value === purchaseMethod && !choice.disabled) || purchaseNotice?.gone}
               onClick={purchasePlan}
             >
               {purchaseMethod === 'balance' && purchase ? `使用余额支付 ${planPriceText(purchase)}` : '打开支付窗口'}
@@ -1195,6 +1210,7 @@ export function AccountRecharge({
           </>
         }
       >
+        {committed && <p className="v2-acct-note">正在提交，已提交的订单无法在此撤回。</p>}
         {purchaseNotice && (
           <Notice tone="warn" title={purchaseNotice.title} body={purchaseNotice.body} testId="account-subscription-plan-changed" />
         )}
@@ -1205,11 +1221,14 @@ export function AccountRecharge({
           </div>
         )}
         <div className="v2-recharge-label">支付方式</div>
-        <PayChoices name="account-subscription-payment" choices={purchaseChoices} value={purchaseMethod} onChange={setPurchaseMethod} stacked />
+        {purchaseChoices.length ? <PayChoices name="account-subscription-payment"
+          choices={operation.busy === 'subscribe' ? purchaseChoices.map(choice => ({ ...choice, disabled: true })) : purchaseChoices}
+          value={purchaseMethod} onChange={setPurchaseMethod} stacked />
+          : <p className="v2-acct-note">该套餐暂时没有可用的支付方式。</p>}
         {purchaseLine?.short && purchaseShortfall !== null && !noMethods && Boolean(info.data) && (
           <div className="v2-recharge-shortfall">
             <span>当前余额不足，可先充值至少 ${purchaseShortfall} 后再用余额支付</span>
-            <Button size="sm" onClick={() => topupForShortfall(purchaseShortfall)} testId="account-subscription-topup-shortfall">
+            <Button size="sm" disabled={committed} onClick={() => topupForShortfall(purchaseShortfall)} testId="account-subscription-topup-shortfall">
               去充值差额
             </Button>
           </div>
@@ -1224,7 +1243,7 @@ export function AccountRecharge({
 // 读不出日期时照旧写原样。
 function subscriptionExpiry(endsAt: string): string {
   const day = shortDate(endsAt)
-  return day ? `${day}到期` : `到期 ${displayDate(endsAt)}`
+  return day ? `${day}到期` : '到期时间待核对'
 }
 
 /**
@@ -1282,18 +1301,34 @@ export function AccountOrders({
     () => api.getAccountTopupOrders({ page, pageSize: 20, keyword }),
     [api, page, keyword],
   )
-  const resource = useResource(load)
+  const resource = useAccountRead(load)
   useRefreshRequest(refreshRequest, () => void resource.reload())
   const failed = Boolean(resource.error) && !resource.loading
-  // 付款有了结果（到账、超时、没付成、窗口关了）都重读一次，状态跟着变。
-  useEffect(() => api.onAccountPaymentWindowTerminal(() => void resource.reload()), [api, resource.reload])
+  // 付款后必须越过付款前仍在途的列表读取。相同回执只刷新一次，关窗和到账是两次状态变化。
+  useEffect(() => {
+    let previous: string | null = null
+    let queued = false
+    const stop = api.onAccountPaymentWindowTerminal(event => {
+      if (!event.tradeNo && event.status === 'success') return
+      const key = event.tradeNo && `${event.status}:${event.tradeNo}`
+      if (key && key === previous) return
+      previous = key
+      if (queued) return
+      queued = true
+      queueMicrotask(() => {
+        if (queued) void resource.refresh()
+        queued = false
+      })
+    })
+    return () => { queued = false; stop() }
+  }, [api, resource.refresh])
   // 刚打开支付窗口：新下的那一单要出现在列表里，标着「支付窗口开着」。
   const seenTradeNo = useRef(openTradeNo ?? null)
   useEffect(() => {
     const next = openTradeNo ?? null
     if (next === seenTradeNo.current) return
     seenTradeNo.current = next
-    if (next) void resource.reload()
+    if (next) void resource.refresh()
   }, [openTradeNo])
   useEffect(() => {
     if (!paymentReturn) return

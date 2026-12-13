@@ -11,6 +11,7 @@ import type { DiagnosticFixKind } from './diagnostic-fixes'
 import { NewApiSessionChangedError, type NewApiClientService, type NewApiPasswordChangeOutcome } from './new-api-client'
 import { RealmAccountError } from './realm-account'
 import { ipcInvokeChannels, type AccountKeysPage } from './ipc-contract'
+import { configureRelocatedFolderAccess, setRelocatedFolderPolicy } from './relocated-folders'
 import { ipcChannelPolicies } from './ipc-channel-policy'
 import { listedProviderSessionProviders, providerSessionProviders } from './provider-sessions'
 import { resolveRelaySite, sub2ApiSupportServiceUrl, supportServiceUrl } from './relay-sites'
@@ -26,6 +27,12 @@ import { XINGMANG_AI_SKILL_KEY_NAME, XINGMANG_IMAGE_MCP_NO_NODE_WARNING, resolve
 import { noteRequestDiagnostics, requestDiagnosticsOf } from './request-diagnostics'
 import { passwordChangeUnconfirmedMessage } from './password-change-unconfirmed'
 import { PaymentCheckoutRejected } from './payment-window'
+import { sanitizeWorkflowV2 } from '../canvas-v2/src/persistence/workflow-sanitizer'
+import { createTimelineStore } from '../canvas-v2/src/timeline/timeline-store'
+import { parseCanvasProjectWorkflow } from './canvas-project-package'
+import { CanvasProjectStore } from './canvas-project-store'
+import { createVideoStudioProjectStore } from './video-studio-project-store'
+import { createVideoStudioToCanvasOpener } from './video-studio-to-canvas-migration'
 import { assetThumbnailUrl } from './asset-thumbnail'
 import type { AiOperationProgressObserver } from './ai-operation-progress'
 import { AiAnswerCutOffError, aiAnswerCutOffMessages } from './ai-answer-cut-off'
@@ -145,6 +152,7 @@ function serviceStub(): SystemService {
     getLastExternalClients: vi.fn(() => null),
     checkExternalClientConnection: vi.fn() as never,
     inspectInstallationQueue: vi.fn(() => ({ activeKeys: [], pendingKeys: [] })),
+    hasPendingToolConfigWrites: vi.fn(() => false),
     onInstallationQueueChange: vi.fn(() => () => undefined),
     enqueueCodexRemoteLaunch: vi.fn() as never,
     cleanupInstallLeftovers: vi.fn(async () => ({ removed: 0, freedBytes: 0, failed: 0 })),
@@ -1339,6 +1347,97 @@ describe('registerIpcHandlers', () => {
     dispose()
   })
 
+  it('checks only current product originals and latest results and exposes neither bytes nor paths', async () => {
+    const account = Object.assign(accountServiceStub(), { getSessionRevision: () => 12, getActiveSiteId: () => 'solov' as const })
+    vi.mocked(account.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 7 } } as never)
+    const session = { scope: 'xm-account:7', revision: 12 }
+    const directory = 'product:v1:' + session.scope
+    const version = (key: string) => ({ assetId: key.repeat(43), status: 'pending', reason: '', checks: 0, identity: 1, revision: 1 })
+    const shot = (keys: string[]) => ({ brief: '商品图', frame: 0, versions: keys.map(version), attempt: null })
+    const item = {
+      id: 'aaaa0000-1234-4444-bbbb-123456789abc', name: '演示商品', facts: '', keep: '', avoid: '', style: '',
+      identity: 1, revision: 1, role: 'main', checkEdges: false, reference: 'a'.repeat(43),
+      size: '1024x1024', quality: 'low', imageResolution: '1K',
+      shots: { main: shot(['b', 'c']), detail: shot(['d']), scene: shot(['s']) },
+    }
+    const index = JSON.stringify({ version: 1, current: item.id, items: [item] })
+    const chatHistory = {
+      read: vi.fn(async () => ({ index, conversations: [] })), write: vi.fn(async () => {}), idle: vi.fn(async () => {}),
+    }
+    const readOwned = vi.fn(async (id: number, assetId: string) => {
+      if (id !== 7 || assetId === 'd'.repeat(43)) throw new Error('missing')
+      // A valid PNG header with an edge that would trigger re-encoding on the inline route.
+      const bytes = Buffer.from('89504e470d0a1a0a0000000d4948445200000960000005a0080600000000000000', 'hex')
+      return { bytes, path: '/mock' }
+    })
+    const { dispose } = register(serviceStub(), 'C:\\app-data\\logs', undefined, account, undefined, undefined,
+      { aiAssets: { readOwned } } as never, { chatHistory })
+    try {
+      const read = async (binding: unknown) => electronMocks.handlers.get('chat-history:read')!(trustedEvent(), directory, binding)
+      await expect(read({ ...session, revision: 11 })).rejects.toThrow('账号')
+      expect(readOwned).not.toHaveBeenCalled()
+      await expect(read(session)).resolves.toEqual({
+        index, conversations: [], productSession: session, productImages: ['a', 'c', 's'].map(key => key.repeat(43)),
+        productOriginalOnly: true,
+      })
+      expect(readOwned.mock.calls).toEqual(['a', 'c', 'd', 's'].map(key => [7, key.repeat(43)]))
+    } finally { dispose() }
+  })
+
+  it('binds product files, reference edits and original saves to one verified realm and revision', async () => {
+    let revision = 12
+    let site: 'solov' | 'solov-api' = 'solov'
+    const account = Object.assign(accountServiceStub(), { getSessionRevision: () => revision, getActiveSiteId: () => site })
+    vi.mocked(account.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 7 } } as never)
+    const chatHistory = {
+      read: vi.fn(async () => ({ index: null, conversations: [] })), write: vi.fn(async () => undefined), idle: vi.fn(async () => undefined),
+    }
+    const imageService = { edit: vi.fn(async () => []), generate: vi.fn(async () => []), retryDownload: vi.fn(async () => []), cancelAll: vi.fn() }
+    const aiAssets = { saveAs: vi.fn(async (_uid: number, _id: string, authorize?: () => void) => {
+      revision++
+      authorize?.()
+      return true
+    }) }
+    const chatAttachments = { pick: vi.fn(async () => { site = 'solov-api'; return [] }) }
+    const { dispose } = register(serviceStub(), 'C:\\app-data\\logs', undefined, account, undefined, undefined,
+      { aiAssets, imageService, chatAttachments } as never, { chatHistory })
+    try {
+      const call = async (name: string, ...args: unknown[]) => electronMocks.handlers.get(name)!(trustedEvent(undefined, 9), ...args)
+      const productSession = { scope: 'xm-account:7', revision }
+      const scope = 'product:v1:xm-account:7'
+      for (const other of ['product:v1:api-account:7', 'product:v1:xm-account:8', 'product:v1:xm-account:guest']) {
+        await expect(call('chat-history:read', other)).rejects.toThrow('账号')
+      }
+      expect(chatHistory.read).not.toHaveBeenCalled()
+      await expect(call('chat-history:read', scope)).resolves.toEqual({ index: null, conversations: [], productSession })
+      const index = JSON.stringify({ version: 1, current: '', items: [] })
+      const input = { scope, productSession, index, keys: [], put: [] }
+      await expect(call('chat-history:write', { ...input, index: '{"path":"file:///bad"}' })).rejects.toThrow()
+      await expect(call('chat-history:write', { ...input, keys: ['extra'] })).rejects.toThrow()
+      await expect(call('chat-history:write', { ...input, productSession: undefined })).rejects.toThrow()
+      expect(chatHistory.write).not.toHaveBeenCalled()
+      await call('chat-history:write', input)
+      expect(chatHistory.write).toHaveBeenCalledExactlyOnceWith({ scope, index, keys: [], put: [] })
+      const id = 'a'.repeat(43)
+      const edit = { requestId: 'product-shot', group: '生图分组', model: 'gpt-image-2', prompt: '自然光', sourceAssetIds: [id] }
+      await expect(call('chat:generate-image', { ...edit, sourceAssetIds: undefined }, productSession)).rejects.toThrow()
+      await call('chat:generate-image', edit, productSession)
+      expect(imageService.edit).toHaveBeenCalledWith(9, { ...edit, expectedUserId: 7, productReference: true, assertCurrent: expect.any(Function) })
+      expect(imageService.generate).not.toHaveBeenCalled()
+      await expect(call('chat:save-asset', id, productSession)).rejects.toThrow('账号')
+      await expect(call('chat-history:write', input)).rejects.toThrow('账号')
+      await expect(call('chat:generate-image', edit, productSession)).rejects.toThrow('账号')
+      await expect(call('chat:retry-image-download', edit.requestId, productSession)).rejects.toThrow('账号')
+      expect(imageService.retryDownload).not.toHaveBeenCalled()
+      await expect(call('chat:pick-images', 1, { ...productSession, revision })).rejects.toThrow('账号')
+      await expect(call('chat-history:read', scope)).rejects.toThrow('账号')
+      chatHistory.read.mockImplementationOnce(async () => { revision++; return { index: null, conversations: [] } })
+      await expect(call('chat-history:read', 'product:v1:api-account:7')).rejects.toThrow('账号')
+      vi.mocked(account.getSessionState).mockReturnValue({ authenticated: false, account: null } as never)
+      await expect(call('chat-history:read', 'product:v1:api-account:7')).rejects.toThrow('账号')
+    } finally { dispose() }
+  })
+
   it('validates chat history requests, forwards them to the file store and keeps their content out of the log', async () => {
     const chatHistory = {
       read: vi.fn(async () => ({ index: '{"secret":"chat body"}', conversations: [{ key: 'a', content: 'chat body' }] })),
@@ -1994,12 +2093,15 @@ describe('registerIpcHandlers', () => {
 
       const outputPath = path.join(directory, 'moving.json')
       electronMocks.showSaveDialog.mockResolvedValueOnce({ canceled: false, filePath: outputPath })
-      await expect(exportData(trustedEvent(), { conversations: [{ id: 'c1', title: 'chat body' }] })).resolves.toEqual({ outputPath, conversations: 1, videoProjects: 0 })
+      await expect(exportData(trustedEvent(), { conversations: [{ id: 'c1', title: 'chat body' }], phrases: ['旧电脑上的话'] }))
+        .resolves.toEqual({ outputPath, conversations: 1, phrases: 1, videoProjects: 0 })
       expect(electronMocks.showSaveDialog.mock.calls[1][0].defaultPath.startsWith(directory)).toBe(true)
       const written = fs.readFileSync(outputPath, 'utf8')
       expect(JSON.parse(written)).toMatchObject({ format: 'xingmang-data-transfer', version: 1, settings: { theme: 'dark' }, conversations: [{ id: 'c1' }] })
       expect(written).not.toContain('secret-project')
       expect(written).not.toContain('officialProviders')
+      expect(JSON.parse(written).phrases).toEqual(['旧电脑上的话'])
+      expect(JSON.stringify(runtimeLog.log.mock.calls)).not.toContain('旧电脑上的话')
       expect(JSON.stringify(runtimeLog.log.mock.calls)).not.toContain('chat body')
       dispose()
     } finally { fs.rmSync(directory, { recursive: true, force: true }) }
@@ -2218,7 +2320,9 @@ describe('registerIpcHandlers', () => {
         const file = path.join(directory, '星芒聊天记录与设置.json')
         fs.writeFileSync(file, JSON.stringify({ format: 'xingmang-data-transfer', version: 1, settings: {}, conversations: [], works: { folder: '作品', ...summary } }))
         const worksTransfer = worksTransferStub()
-        const { runtimeLog, dispose } = register(serviceStub(), undefined, undefined, signedInAccount(), undefined, undefined, {}, { worksTransfer })
+        let revision = 1
+        const owner = Object.assign(signedInAccount(), { getSessionRevision: () => revision })
+        const { runtimeLog, dispose } = register(serviceStub(), undefined, undefined, owner, undefined, undefined, {}, { worksTransfer })
         const importData = electronMocks.handlers.get('data-transfer:import')!
         const importWorks = electronMocks.handlers.get('data-transfer:import-works')!
 
@@ -2229,6 +2333,11 @@ describe('registerIpcHandlers', () => {
 
         fs.mkdirSync(path.join(directory, '作品'))
         fs.writeFileSync(path.join(directory, '作品', 'xingmang-works.json'), JSON.stringify({ format: 'xingmang-works', version: 1, files: [{ path: `2026-11-20/xingmang-${id}.png`, bytes: 10 }], metadata: [] }))
+        electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [file] })
+        const old = await importData(trustedEvent()) as { works: { token: string } }
+        revision++
+        await expect(importWorks(trustedEvent(), old.works.token)).rejects.toThrow('请再次点击「导入」。')
+        expect(worksTransfer.importFrom).not.toHaveBeenCalled()
         electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [file] })
         const preview = await importData(trustedEvent()) as { works: { state: string; token: string } }
         expect(preview.works).toEqual({ images: 1, videos: 0, audios: 0, bytes: 10, state: 'ready', token: expect.any(String) })
@@ -2451,7 +2560,7 @@ describe('registerIpcHandlers', () => {
   })
 
   // 画图技能签 Codex Key 跟工具那一轮走同一层包装：读不到撤销后待补的额度记录就不签，不能绕过去另签一把不限额的。
-  it('does not let the image Skill issue a Codex key the tool round would hold back', async () => {
+  it.each(['unreadable', 'relogin'])('does not let the image Skill issue a Codex key the tool round would hold back (%s)', async (scenario) => {
     const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
     const service = serviceStub()
     vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://xm.solov.cc/v1' } } } as never)
@@ -2477,7 +2586,11 @@ describe('registerIpcHandlers', () => {
       xingmangAiSkill: { bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..')), userHome },
     }, {
       keyReplacements: {
-        get: vi.fn(async () => { throw new Error('密钥换新记录读取失败') }),
+        get: vi.fn(async () => {
+          if (scenario === 'unreadable') throw new Error('密钥换新记录读取失败')
+          vi.mocked(accountService.getSessionRevision!).mockReturnValue(2)
+          return null
+        }),
         set: vi.fn(async () => undefined),
         remove: vi.fn(async () => undefined),
         reset: vi.fn(async () => undefined),
@@ -2485,7 +2598,13 @@ describe('registerIpcHandlers', () => {
     })
 
     try {
-      await electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent())
+      const sync = electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent())
+      if (scenario === 'relogin') {
+        await expect(sync).rejects.toThrow()
+        expect(accountService.provisionCliKey).not.toHaveBeenCalled()
+        return
+      }
+      await sync
       expect(accountService.provisionCliKey).not.toHaveBeenCalledWith(expect.objectContaining({ name: managedCliKeyProfiles.codex.keyName }))
       expect(accountService.provisionCliKey).toHaveBeenCalledWith(expect.objectContaining({ name: XINGMANG_AI_SKILL_KEY_NAME }))
     } finally {
@@ -4370,6 +4489,23 @@ describe('registerIpcHandlers', () => {
     expect(service.switchToOfficialAccount).not.toHaveBeenCalled()
   })
 
+  it('declines a source switch before backup or restoration on a known native configuration conflict', async () => {
+    const service = serviceStub()
+    const create = vi.fn(() => ({ id: 'backup-1' }))
+    const restore = vi.fn()
+    const config = service.getConfig(false)
+    config.providers.codex = { ...config.providers.codex, configurationConflict: '请先检查 profile 设置' }
+    vi.mocked(service.getConfig).mockReturnValue(config)
+    register(service, undefined, undefined, undefined, undefined, undefined, {}, {
+      backupStore: { list: vi.fn(), create, inspect: vi.fn(), restore } as never,
+    })
+    const handler = electronMocks.handlers.get('config:switch-account-source')!
+    await expect(handler(trustedEvent(), 'codex', 'official')).rejects.toThrow(/profile/)
+    expect(create).not.toHaveBeenCalled()
+    expect(restore).not.toHaveBeenCalled()
+    expect(service.switchToOfficialAccount).not.toHaveBeenCalled()
+  })
+
   it('backs up before switching back to the official account and says what happened', async () => {
     const service = serviceStub()
     const create = vi.fn(() => ({ id: 'backup-1' }))
@@ -4622,6 +4758,29 @@ describe('registerIpcHandlers', () => {
     expect(() => handler(trustedEvent(), 'reuse')).toThrow('诊断参数格式错误')
     expect(parseDiagnosticsRunOptions({ reuseRecentScan: false })).toEqual({})
     expect(run).toHaveBeenCalledTimes(2)
+  })
+
+  it('validates one-time model check consent before dispatch and refuses mismatched targets', async () => {
+    const checkExternalConnection = vi.fn(async () => ({}) as never)
+    const checkConnection = vi.fn(async () => ({ ok: true }) as never)
+    register(undefined, undefined, undefined, undefined, undefined, undefined, {}, {
+      diagnosticsService: { run: vi.fn(), checkConnection, checkExternalConnection, exportLatest: vi.fn() },
+    })
+    const check = electronMocks.handlers.get('diagnostics:check-connection')!
+    const client = electronMocks.handlers.get('diagnostics:check-external-connection')!
+    const approval = { acknowledgeBilling: true, testId: 'a'.repeat(32) }
+    for (const bad of [true, { ...approval, acknowledgeBilling: 'true' }, { ...approval, testId: '' }, { ...approval, model: 'other' }]) {
+      expect(() => check(trustedEvent(), 'claude', bad)).toThrow('确认')
+      expect(() => client(trustedEvent(), 'claudeDesktop', bad)).toThrow('确认')
+    }
+    expect(() => check(trustedEvent(), 'codex', approval)).toThrow('确认')
+    expect(() => client(trustedEvent(), 'workbuddy', approval)).toThrow('确认')
+    expect(checkConnection).not.toHaveBeenCalled()
+    expect(checkExternalConnection).not.toHaveBeenCalled()
+    await check(trustedEvent(), 'claude', approval)
+    await client(trustedEvent(), 'claudeDesktop', approval)
+    expect(checkConnection).toHaveBeenCalledWith('claude', approval)
+    expect(checkExternalConnection).toHaveBeenCalledWith('claudeDesktop', approval)
   })
 
   it('checks the connection of the clients still managed and refuses the retired OpenCode', async () => {
@@ -5026,7 +5185,7 @@ describe('registerIpcHandlers', () => {
     // 不靠前后两个账号的编号对不对得上。
     it('does not resume a conversation once an account change has started during the record lookup', async () => {
       const accountWork = createAccountWorkGate({ revision: () => 0, assertReady: () => undefined })
-      const lookup = pending<{ workspace: string; sessionId: string | null }>()
+      const lookup = pending<{ workspace: string; sessionId: string | null; source: string }>()
       const service = serviceStub()
       const launched = launchThroughQueue(service)
       const { providerSessionsService } = register(service, undefined, undefined, undefined, undefined, undefined, { accountWork })
@@ -5034,7 +5193,7 @@ describe('registerIpcHandlers', () => {
 
       const result = electronMocks.handlers.get('cli:launch')!(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
       accountWork.abortQueued()
-      lookup.resolve({ workspace: nativeFolder('C:\\projects\\demo'), sessionId: '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b' })
+      lookup.resolve({ workspace: nativeFolder('C:\\projects\\demo'), sessionId: '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b', source: 'official' })
 
       await expect(result).rejects.toThrow('账号刚刚切换，请重试')
       expect(service.launchProvider).not.toHaveBeenCalled()
@@ -5140,7 +5299,7 @@ describe('registerIpcHandlers', () => {
     const service = serviceStub()
     register(service)
     const handler = electronMocks.handlers.get('external-clients:scan')!
-    for (const input of ['cachedOnly', { cachedOnly: 'yes' }, { cachedOnly: true, path: '/etc' }, [true], { only: 'claudeDesktop' }, { only: 'WorkBuddy' }, { only: 1 }, { only: 'workbuddy', cachedOnly: true }]) {
+    for (const input of ['cachedOnly', { cachedOnly: 'yes' }, { cachedOnly: true, path: '/etc' }, [true], { only: 'opencode' }, { only: 'claude' }, { only: 'claudeDesktop', path: '/etc' }, { only: 'claudeDesktop', cachedOnly: true }, { only: 'WorkBuddy' }, { only: 1 }, { only: 'workbuddy', cachedOnly: true }]) {
       await expect(Promise.resolve().then(() => handler(trustedEvent(), false, input)), JSON.stringify(input)).rejects.toThrow('客户端检测参数格式错误')
     }
     expect(service.scanExternalClients).not.toHaveBeenCalled()
@@ -5151,6 +5310,18 @@ describe('registerIpcHandlers', () => {
     expect(parseExternalClientScanOptions({ cachedOnly: true })).toEqual({ cachedOnly: true })
     expect(parseExternalClientScanOptions({ only: 'workbuddy' })).toEqual({ only: 'workbuddy' })
     expect(parseExternalClientScanOptions({ cachedOnly: false, only: 'workbuddy' })).toEqual({ only: 'workbuddy' })
+  })
+
+  it('inspects only Claude Desktop without route following or treating a restricted installation as missing', async () => {
+    const service = serviceStub()
+    const status = { tool: 'claudeDesktop', installed: false, detectionError: '安装位置受限' }
+    vi.mocked(service.scanExternalClient).mockResolvedValueOnce(status as never)
+    const { runtimeLog } = register(service)
+    const handler = electronMocks.handlers.get('external-clients:scan')!
+    await expect(handler(trustedEvent(), true, { only: 'claudeDesktop' })).resolves.toEqual([status])
+    expect(service.scanExternalClient).toHaveBeenCalledExactlyOnceWith('claudeDesktop')
+    expect(service.scanExternalClients).not.toHaveBeenCalled()
+    expect(vi.mocked(runtimeLog.log).mock.calls.filter(call => call[2] === 'external-clients:scan').at(-1)?.[3]).toBe('单独检测 Claude Desktop，检测未完成')
   })
 
   // 回到星芒窗口时只看 WorkBuddy 一家（yoyo 2026-11-18「改」）：不起整轮检测，检测失败照常记，日志不说成整轮检测完了。
@@ -5252,6 +5423,26 @@ describe('registerIpcHandlers', () => {
     await expect(electronMocks.handlers.get('config:configure-external-tool')!(trustedEvent(), 'workbuddy', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture' })).rejects.toThrow('重新选择密钥来源')
     expect(service.revealApiKey).not.toHaveBeenCalled()
     expect(service.configureExternalTool).not.toHaveBeenCalled()
+  })
+
+  it('binds manual model menu consent to this signed-in account before revealing a key', async () => {
+    const service = serviceStub()
+    const account = accountServiceStub()
+    vi.mocked(account.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 17 } } as never)
+    register(service, undefined, undefined, account)
+    const configure = electronMocks.handlers.get('config:configure-external-tool')!
+    const modelTest = { acknowledgeBilling: true, expectedAccountScope: 'xm-account:17' }
+    const request = { credential: { kind: 'manual', apiKey: 'sk-synthetic-fixture' }, model: 'claude-example', modelTest }
+    for (const wrong of [{ ...modelTest, acknowledgeBilling: 'yes' }, { ...modelTest, expectedAccountScope: 'api-account:17' },
+      { ...modelTest, expectedAccountScope: 'xm-account:18' }, { ...modelTest, url: 'https://example.test' }]) {
+      await expect(configure(trustedEvent(), 'claudeDesktop', { ...request, modelTest: wrong })).rejects.toThrow()
+    }
+    await expect(configure(trustedEvent(), 'workbuddy', request)).rejects.toThrow()
+    await expect(configure(trustedEvent(), 'claudeDesktop', { ...request, automatic: true })).rejects.toThrow()
+    expect(service.configureExternalTool).not.toHaveBeenCalled()
+    await configure(trustedEvent(), 'claudeDesktop', request)
+    expect(service.configureExternalTool).toHaveBeenCalledWith('claudeDesktop', expect.objectContaining({ model: request.model }),
+      expect.any(Function), 'manual', { confirmExtraModels: true })
   })
 
   it('rejects external-client account keys if the account changes while resolving the secret', async () => {
@@ -5451,6 +5642,7 @@ describe('registerIpcHandlers', () => {
     await expect(async () => electronMocks.handlers.get('external-clients:install')!(event, 'claudeDesktop')).rejects.toThrow(/^当前账号余额为 \$0，充值后即可安装。$/)
     // 「改用星芒安装」先卸后装：装不了就连卸也不做。
     await expect(async () => electronMocks.handlers.get('cli:uninstall')!(event, 'claude', { reinstall: true })).rejects.toThrow(/^当前账号余额为 \$0/)
+    await expect(async () => electronMocks.handlers.get('cli:install')!(event, 'claude', '1.2.3', true)).rejects.toThrow(/^当前账号余额为 \$0/)
     expect(service.installCli).not.toHaveBeenCalled()
     expect(service.uninstallCli).not.toHaveBeenCalled()
     expect(service.installCodexDesktop).not.toHaveBeenCalled()
@@ -5467,6 +5659,18 @@ describe('registerIpcHandlers', () => {
     await electronMocks.handlers.get('desktop:install-codex')!(event)
     expect(service.installCli).toHaveBeenCalledWith('codex', event.sender, undefined)
     expect(service.installCodexDesktop).toHaveBeenCalledTimes(1)
+  })
+
+  it('limits a confirmed native replacement to Claude with an exact version', async () => {
+    const service = serviceStub()
+    register(service)
+    const install = electronMocks.handlers.get('cli:install')!
+    for (const args of [['codex', '1.2.3', true], ['claude', undefined, true], ['claude', '1.2.3', 'true']]) {
+      await expect(install(trustedEvent(), ...args)).rejects.toThrow('换装')
+    }
+    expect(service.installCli).not.toHaveBeenCalled()
+    await install(trustedEvent(), 'claude', '1.2.3', true)
+    expect(service.installCli).toHaveBeenCalledWith('claude', expect.anything(), '1.2.3', expect.any(Function))
   })
 
   it('records failed maintenance calls without logging their arguments', async () => {
@@ -5839,7 +6043,68 @@ describe('registerIpcHandlers', () => {
     }
   })
 
-  it('opens a v1 video-studio project losslessly in canvas only from the trusted app page with validated inputs', async () => {
+  it('round trips the saved studio draft through the trusted handler, real stores and the kernel timeline', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-handoff-'))
+    const projects = new CanvasProjectStore(path.join(root, 'projects'))
+    const drafts = createVideoStudioProjectStore({ root: path.join(root, 'drafts') })
+    const scope = 'studio-user-7'
+    const image = 'I'.repeat(43), video = 'V'.repeat(43), music = 'M'.repeat(43)
+    const shot = {
+      id: 'shot-1', prompt: '海边', caption: '日出', image: { assetId: image },
+      clip: { assetId: video, thumbnailUrl: assetThumbnailUrl(video, 'video'), durationSeconds: 6 },
+      trimStart: 1, trimEnd: 2, requestId: 'req-1', unconfirmed: true, borrowed: true,
+    }
+    const draft = { version: 1, title: '清晨', settings: { secondsPerShot: 5 }, shots: [shot], music: { assetId: music, name: '配乐', durationSeconds: 3 } }
+    const put = [{ key: 'p1', content: JSON.stringify(draft) }]
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 7 } } as never)
+    const openCanvasProject = vi.fn(async () => true)
+    const openVideoProjectInCanvas = createVideoStudioToCanvasOpener({
+      projects, defaultProjectsDirectory: () => path.join(root, 'canvas'), openCanvasProject,
+      isCurrent: () => true,
+      assets: { resolveOwnedFilePath: async (owner, id, kind) => {
+        if (owner !== 7 || ![image + 'image', video + 'video', music + 'audio'].includes(id + kind)) throw new Error('unowned')
+        return 'unused'
+      } },
+    })
+    const { dispose } = register(serviceStub(), path.join(root, 'logs'), undefined, accountService, undefined, undefined, {}, { openVideoProjectInCanvas })
+    try {
+      await drafts.write({ scope, put, index: '[]', remove: [] })
+      const before = await drafts.read(scope)
+      const open = electronMocks.handlers.get('canvas:open-video-project')!
+      for (const version of [1, undefined]) {
+        const project = { ...JSON.parse(before.projects[0].content), version }
+        const result = await open(trustedEvent(), { projectKey: 'p1', name: draft.title, project }) as { projectId: string }
+        expect(openCanvasProject).toHaveBeenLastCalledWith(result.projectId)
+        const saved = await projects.open(7, result.projectId)
+        const parsed = sanitizeWorkflowV2(parseCanvasProjectWorkflow(saved.content).workflow)
+        expect(parsed?.warnings).toEqual([])
+        const workflow = parsed!.workflow
+        expect(workflow.nodes).toMatchObject([
+          { id: 'shot-image-1', kind: 'image-input', data: { result: { assetId: image, kind: 'image' } } },
+          { id: 'shot-video-1', kind: 'video-generate', data: { prompt: shot.prompt, result: { assetId: video, kind: 'video' }, candidateAssetIds: [video] } },
+          { id: 'studio-music', kind: 'audio-input', data: { result: { assetId: music, kind: 'audio' } } },
+        ])
+        expect(workflow.edges).toMatchObject([{ source: 'shot-image-1', sourceHandle: 'out:image', target: 'shot-video-1', targetHandle: 'in:images' }])
+        const sequence = workflow.sequences![0]
+        expect(sequence.audioClips).toMatchObject([{ assetId: music, durationSeconds: 3 }])
+        expect(sequence.subtitles).toMatchObject([{ clipId: shot.id, durationSeconds: 3, text: '日出' }])
+        expect(sequence.clips).toMatchObject([{
+          sourceNodeId: 'shot-video-1', assetId: video, requestId: 'req-1', unconfirmed: true, borrowed: true,
+          sourceDurationSeconds: 6, trimInSeconds: 1, trimOutSeconds: 4, durationSeconds: 3,
+        }])
+        const timeline = createTimelineStore(workflow.sequences, workflow.activeSequenceId)
+        expect(timeline.trimClip(shot.id, { trimInSeconds: 1.25 })).toMatchObject({ trimOutSeconds: 4, durationSeconds: 2.75 })
+      }
+      expect(await drafts.read(scope)).toEqual(before)
+      expect(await projects.list(8)).toEqual([])
+    } finally {
+      dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('opens a v1 video-studio project in canvas only from the trusted app page with validated inputs', async () => {
     const project = { version: 1, title: '咖啡馆', settings: { aspect: '16:9' }, shots: [] }
     const opened = { projectId: '11111111-1111-4111-8111-111111111111', projectName: '咖啡馆', opened: true, shotCount: 0 }
     const openVideoProjectInCanvas = vi.fn(async () => opened)
@@ -7522,24 +7787,51 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
   describe('Codex resume by record id (cli:launch fourth argument)', () => {
     it('resumes by the bare id once the record is found in the same folder', async () => {
       const { service, providerSessionsService } = register()
-      providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\demo'), sessionId: '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b' })
+      providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\demo'), sessionId: '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b', source: 'official' })
 
       await electronMocks.handlers.get('cli:launch')!(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
 
       expect(providerSessionsService.resolveResumeTarget).toHaveBeenCalledWith('codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
-      expect(service.launchProvider).toHaveBeenCalledWith('codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
+      expect(service.launchProvider).toHaveBeenCalledWith('codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b', undefined, expect.any(Function))
     })
 
-    it('falls back to the latest one in the folder when the record is gone or elsewhere', async () => {
+    it('refuses an unverified Codex source even with a matching id and folder', async () => {
+      const { service, providerSessionsService } = register()
+      const workspace = nativeFolder('C:\\projects\\demo')
+      const sessionId = '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b'
+      providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace, sessionId })
+      const handler = electronMocks.handlers.get('cli:launch')!
+      await expect(handler(trustedEvent(), 'codex', workspace, 'resumeLast', 'codex:' + sessionId)).rejects.toThrow(/来源/)
+      expect(service.launchProvider).not.toHaveBeenCalled()
+    })
+
+    it('rechecks the same id and source after waiting in the launch queue', async () => {
+      const { service, providerSessionsService } = register()
+      const handler = electronMocks.handlers.get('cli:launch')!
+      const workspace = nativeFolder('C:\\projects\\demo')
+      const sessionId = '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b'
+      const record = 'codex:' + sessionId
+      providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace, sessionId: sessionId.slice(0, -1) + 'a', source: 'official' })
+      await expect(handler(trustedEvent(), 'codex', workspace, 'resumeLast', record)).rejects.toThrow(/重试/)
+      expect(service.launchProvider).not.toHaveBeenCalled()
+      providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace, sessionId, source: 'official' })
+      await handler(trustedEvent(), 'codex', workspace, 'resumeLast', record)
+      const recheck = vi.mocked(service.launchProvider).mock.calls[0][5]
+      providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace, sessionId, source: 'solov' })
+      await expect(recheck!()).rejects.toThrow(/来源已变化/)
+      expect(providerSessionsService.resolveResumeTarget.mock.calls).toEqual([[record], [record], [record]])
+    })
+
+    it('refuses to launch a different conversation when the record is gone or elsewhere', async () => {
       const { service, providerSessionsService } = register()
       const handler = electronMocks.handlers.get('cli:launch')!
       providerSessionsService.resolveResumeTarget.mockRejectedValueOnce(new Error('未找到这条记录'))
-      await handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
-      expect(service.launchProvider).toHaveBeenLastCalledWith('codex', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')).rejects.toThrow(/重试/)
+      expect(service.launchProvider).not.toHaveBeenCalled()
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\other'), sessionId: '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b' })
-      await handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
-      expect(service.launchProvider).toHaveBeenLastCalledWith('codex', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')).rejects.toThrow(/重试/)
+      expect(service.launchProvider).not.toHaveBeenCalled()
     })
 
     it('rejects a record id for another tool, a new conversation or a malformed id', () => {
@@ -7567,32 +7859,32 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\demo'), sessionId: '6b1f3c2a-0d4e-4f5a-9b8c-7d6e5f4a3b2c' })
       await handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord)
       expect(providerSessionsService.resolveResumeTarget).toHaveBeenLastCalledWith(claudeRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', '6b1f3c2a-0d4e-4f5a-9b8c-7d6e5f4a3b2c')
+      expect(service.launchProvider).toHaveBeenLastCalledWith('claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', '6b1f3c2a-0d4e-4f5a-9b8c-7d6e5f4a3b2c', undefined, expect.any(Function))
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\demo'), sessionId: '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b' })
       await handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord)
       expect(providerSessionsService.resolveResumeTarget).toHaveBeenLastCalledWith(grokRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
+      expect(service.launchProvider).toHaveBeenLastCalledWith('grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b', undefined, expect.any(Function))
     })
 
-    it('falls back to the latest one in the folder when the record is gone, elsewhere or has no usable id', async () => {
+    it('refuses to launch a different conversation when the record is gone, elsewhere or has no usable id', async () => {
       const { service, providerSessionsService } = register()
       const handler = electronMocks.handlers.get('cli:launch')!
       providerSessionsService.resolveResumeTarget.mockRejectedValueOnce(new Error('未找到 claude 会话'))
-      await handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('claude', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord)).rejects.toThrow(/重试/)
+      expect(service.launchProvider).not.toHaveBeenCalled()
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\other'), sessionId: '6b1f3c2a-0d4e-4f5a-9b8c-7d6e5f4a3b2c' })
-      await handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('claude', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord)).rejects.toThrow(/重试/)
+      expect(service.launchProvider).not.toHaveBeenCalled()
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\demo'), sessionId: null })
-      await handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('grok', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord)).rejects.toThrow(/重试/)
+      expect(service.launchProvider).not.toHaveBeenCalled()
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: '', sessionId: '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b' })
-      await handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('grok', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord)).rejects.toThrow(/重试/)
+      expect(service.launchProvider).not.toHaveBeenCalled()
     })
 
     it('rejects a record of another tool or a record id that is not the record hash', () => {
@@ -9341,6 +9633,100 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
         }
       })
 
+      it('keeps the configured identity on a quota edit, and copies the updated cap on revoke', async () => {
+        const { service, accountService, managedCliKeys } = setup(accountKey({ remainQuota: 27 }))
+        vi.mocked(service.revealApiKey).mockReturnValue('sk-old')
+        await electronMocks.handlers.get('account:update-key')!(trustedEvent(), {
+          id: 7, name: codex.keyName, group: codex.group, remainQuota: 27, unlimitedQuota: false, expiredTime: -1,
+        })
+        expect(managedCliKeys.remove).not.toHaveBeenCalled()
+        const cached = [{ id: 7, provider: 'codex' as const, group: codex.group, name: codex.keyName, key: 'sk-old' }]
+        vi.mocked(managedCliKeys.read).mockResolvedValueOnce(cached).mockResolvedValueOnce(cached)
+        await expect(electronMocks.handlers.get('account:list-keys')!(trustedEvent(), {}))
+          .resolves.toMatchObject({ keys: [{ id: 7, managedProvider: 'codex' }] })
+        await electronMocks.handlers.get('account:revoke-key')!(trustedEvent(), 7)
+        await configureCodex()
+        expect(accountService.provisionCliKey).toHaveBeenCalledWith(expect.objectContaining({ fresh: true, remainQuota: 27 }))
+      })
+
+      it('does not save a key revoked while its model request was outstanding', async () => {
+        const { service, managedCliKeys } = setup(accountKey({}))
+        vi.mocked(managedCliKeys.read).mockResolvedValueOnce([
+          { id: 7, provider: 'codex', group: codex.group, name: codex.keyName, key: 'sk-old' },
+        ])
+        let release: (models: string[]) => void = () => {}
+        vi.mocked(service.fetchAvailableModels).mockReturnValueOnce(new Promise<string[]>((resolve) => { release = resolve }))
+        const pending = configureCodex()
+        await vi.waitFor(() => expect(service.fetchAvailableModels).toHaveBeenCalledOnce())
+        await electronMocks.handlers.get('account:revoke-key')!(trustedEvent(), 7)
+        release(['gpt-5.6-sol'])
+        await expect(pending).resolves.toMatchObject({ configured: [], failed: [{ provider: 'codex' }] })
+        expect(service.saveConfig).not.toHaveBeenCalled()
+      })
+
+      it('requires a dedicated expiry confirmation after the warning and keeps the original remaining quota', async () => {
+        const { accountService, service } = setup(accountKey({ expiredAt: '2020-01-01T00:00:00.000Z' }))
+        await electronMocks.handlers.get('account:revoke-key')!(trustedEvent(), 7)
+        const configure = async (input: Record<string, unknown>) => electronMocks.handlers.get('account:configure-managed-clis')!(
+          trustedEvent(), { providers: ['codex'], preferredModels: {}, ...input },
+        )
+        const confirmation = { intent: 'explicit', confirmExpiredReplacement: true }
+        await expect(configure({ confirmExpiredReplacement: true })).rejects.toThrow('到期')
+        await expect(configure({ ...confirmation, confirmExpiredReplacement: 'true' })).rejects.toThrow('到期')
+        await expect(configure(confirmation)).resolves.toMatchObject({ configured: [], failed: [{ provider: 'codex' }] })
+        await expect(configureCodex()).resolves.toMatchObject({ configured: [], failed: [{ provider: 'codex' }] })
+        await expect(configure({})).resolves.toMatchObject({ configured: [], failed: [{ provider: 'codex' }] })
+        expect(service.saveConfig).not.toHaveBeenCalled()
+        expect(accountService.provisionCliKey).not.toHaveBeenCalled()
+        await expect(configure(confirmation)).resolves.toEqual({ configured: ['codex'], failed: [] })
+        expect(accountService.provisionCliKey).toHaveBeenCalledTimes(1)
+        expect(accountService.provisionCliKey).toHaveBeenCalledWith(expect.objectContaining({
+          remainQuota: 5000, unlimitedQuota: false, expiredTime: -1, fresh: true,
+        }))
+      })
+
+      it('unlocks only the exact exhausted replacement after its limit is raised', async () => {
+        const { accountService, service } = setup(accountKey({ remainQuota: 0 }))
+        await electronMocks.handlers.get('account:revoke-key')!(trustedEvent(), 7)
+        await expect(configureCodex()).resolves.toMatchObject({ configured: [], failed: [{ provider: 'codex' }] })
+        const raised = accountKey({ id: 99, remainQuota: 50 })
+        const list = vi.mocked(accountService.listKeys)
+        const show = (key: typeof raised) => list.mockResolvedValue({ page: 1, pageSize: 100, total: 1, keys: [key] })
+        show({ ...raised, id: 101 })
+        await expect(configureCodex()).resolves.toMatchObject({ configured: [] })
+        show({ ...raised, group: 'other' })
+        await expect(configureCodex()).resolves.toMatchObject({ configured: [] })
+        show({ ...raised, remainQuota: 1 })
+        await expect(configureCodex()).resolves.toMatchObject({ configured: [] })
+        expect(service.saveConfig).not.toHaveBeenCalled()
+        expect(accountService.revealKey).not.toHaveBeenCalled()
+        show(raised)
+        vi.mocked(accountService.revealKey).mockResolvedValue('sk-raised-limit')
+        await expect(configureCodex()).resolves.toMatchObject({ configured: ['codex'], failed: [] })
+        expect(accountService.revealKey).toHaveBeenCalledWith(99)
+        expect(accountService.provisionCliKey).toHaveBeenCalledTimes(1)
+      })
+
+      it.each(['expired', 'exhausted'])('keeps an %s replacement blocked across restart and automatic sync', async (kind) => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-pending-cap-'))
+        const filePath = path.join(directory, 'limits.json')
+        try {
+          const expired = kind === 'expired'
+          const limited = accountKey(expired ? { expiredAt: '2020-01-01T00:00:00.000Z' } : { remainQuota: 0 })
+          const initial = setup(limited, createManagedKeyReplacementStore({ filePath }))
+          await electronMocks.handlers.get('account:revoke-key')!(trustedEvent(), 7)
+          await expect(configureCodex()).resolves.toMatchObject({ configured: [], failed: [{ provider: 'codex' }] })
+          expect(initial.service.saveConfig).not.toHaveBeenCalled()
+          const restarted = setup(accountKey({ id: 99, remainQuota: 1 }), createManagedKeyReplacementStore({ filePath }), false)
+          const automatic = () => electronMocks.handlers.get('account:configure-managed-clis')!(trustedEvent(), { providers: ['codex'], preferredModels: {} })
+          await expect(automatic()).resolves.toMatchObject({ configured: [], failed: [{ provider: 'codex' }] })
+          expect(restarted.accountService.provisionCliKey).not.toHaveBeenCalled()
+          expect(restarted.service.saveConfig).not.toHaveBeenCalled()
+        } finally {
+          fs.rmSync(directory, { recursive: true, force: true })
+        }
+      })
+
       it('replaces an unlimited, never-expiring key the ordinary way', async () => {
         const { accountService } = setup(accountKey({ unlimitedQuota: true, remainQuota: 0, expiredAt: null }))
 
@@ -9785,6 +10171,20 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(accountService.purchaseSubscriptionWithBalance).toHaveBeenCalledWith(3)
       expect(accountService.updateDisplayName).toHaveBeenCalledWith({ displayName: '新昵称' })
       expect(accountService.revokeOtherLoginSessions).toHaveBeenCalledWith()
+    })
+
+    it.each([
+      ['account:create-topup-payment', { amount: 20, paymentMethod: 'alipay' }],
+      ['account:create-subscription-payment', { planId: 3, provider: 'stripe' }],
+    ] as const)('drops %s before writing if the session changes while checking payment availability', async (channel, input) => {
+      const accountService = accountServiceStub()
+      let revision = 0
+      vi.mocked(accountService.getSessionRevision!).mockImplementation(() => revision)
+      const hiddenPaymentMethods = async () => { revision += 1; return [] }
+      register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, {}, { hiddenPaymentMethods })
+      await expect(electronMocks.handlers.get(channel)!(trustedEvent(), input)).rejects.toThrow('账号刚刚切换')
+      expect(accountService.createTopupPayment).not.toHaveBeenCalled()
+      expect(accountService.createSubscriptionPayment).not.toHaveBeenCalled()
     })
 
     // 外部审查五-新3：充值那条早就核对下单期间换没换账号，订阅那条漏了。服务器回来的是上一个账号的订单，
@@ -10520,6 +10920,74 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
         await expect(handler(trustedEvent(), value)).rejects.toThrow('新密码格式错误')
       }
       expect(electronMocks.writeText).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('account key session boundaries', () => {
+    function setup() {
+      let revision = 3
+      let site: 'solov' | 'solov-api' = 'solov'
+      const account = Object.assign(accountServiceStub(), { getSessionRevision: () => revision, getActiveSiteId: () => site })
+      vi.mocked(account.getSessionState).mockReturnValue({
+        authenticated: true,
+        account: { userId: 42, username: 'tester', group: 'default', role: 1, quota: 100, usedQuota: 0 },
+      })
+      const cache = { read: vi.fn(async () => []), remove: vi.fn(async () => undefined), save: vi.fn(async () => undefined) }
+      const service = serviceStub()
+      const chatKeyStore = { removeByKeyId: vi.fn(async () => undefined) }
+      register(service, undefined, undefined, account, undefined, cache, { chatKeyStore })
+      return {
+        account, cache, service, chatKeyStore,
+        relogin() { revision++ },
+        switchSite() { site = site === 'solov' ? 'solov-api' : 'solov' },
+      }
+    }
+
+    it.each(['switchSite', 'relogin'] as const)('stops before revealing, copying or revoking after %s during the local read', async (change) => {
+      const f = setup()
+      for (const name of ['account:copy-key', 'account:reveal-key', 'account:revoke-key']) {
+        f.cache.read.mockImplementationOnce(async () => { f[change](); return [] })
+        await expect(electronMocks.handlers.get(name)!(trustedEvent(), 88)).rejects.toThrow('会话已变更')
+        f.relogin()
+      }
+      expect(f.account.revealKey).not.toHaveBeenCalled()
+      expect(electronMocks.writeText).not.toHaveBeenCalled()
+      expect(f.account.revokeKey).not.toHaveBeenCalled()
+      expect(f.cache.remove).not.toHaveBeenCalled()
+    })
+
+    it.each(['switchSite', 'relogin'] as const)('checks again after model discovery on %s with the same user number', async (change) => {
+      const f = setup()
+      vi.mocked(f.account.revealKey).mockResolvedValue('fixture')
+      vi.mocked(f.service.fetchAvailableModels).mockImplementationOnce(async () => { f[change](); return ['gpt-5.6-sol'] })
+      await expect(electronMocks.handlers.get('account:configure-cli-with-key')!(trustedEvent(), {
+        provider: 'codex', keyId: 88, model: 'gpt-5.6-sol', mode: 'merge',
+      })).rejects.toThrow('会话已变更')
+      expect(f.service.saveConfig).not.toHaveBeenCalled()
+    })
+
+    it('rechecks the login at the head of the tool write queue', async () => {
+      const f = setup()
+      vi.mocked(f.account.revealKey).mockResolvedValue('fixture')
+      vi.mocked(f.service.fetchAvailableModels).mockResolvedValue(['gpt-5.6-sol'])
+      vi.mocked(f.service.saveConfig).mockImplementationOnce(async (_request, _preview, authorize) => {
+        f.relogin()
+        authorize?.()
+        return { files: [], backups: [] }
+      })
+      await expect(electronMocks.handlers.get('account:configure-cli-with-key')!(trustedEvent(), {
+        provider: 'codex', keyId: 88, model: 'gpt-5.6-sol', mode: 'merge',
+      })).rejects.toThrow('会话已变更')
+      expect(f.service.saveConfig).toHaveBeenCalledOnce()
+    })
+
+    it('never routes a late successful revocation to the next site caches', async () => {
+      const f = setup()
+      vi.mocked(f.account.revokeKey).mockImplementationOnce(async () => { f.switchSite() })
+      await electronMocks.handlers.get('account:revoke-key')!(trustedEvent(), 88)
+      expect(f.account.revokeKey).toHaveBeenCalledOnce()
+      expect(f.cache.remove).not.toHaveBeenCalled()
+      expect(f.chatKeyStore.removeByKeyId).not.toHaveBeenCalled()
     })
   })
 
@@ -11672,6 +12140,32 @@ describe('config:open-directory', () => {
     while (temporary.length) fs.rmSync(temporary.pop()!, { recursive: true, force: true })
   })
 
+  it.each(['claude', 'codex'] as const)('only opens the checked relocation of the %s directory for the same user', async (provider) => {
+    const providerRoots = roots()
+    providerRoots.codexHome = path.join(providerRoots.userHome, '.codex')
+    const lexical = path.join(providerRoots.userHome, '.' + provider)
+    const target = fs.realpathSync(roots().userHome)
+    const other = fs.realpathSync(roots().userHome)
+    const link = (value: string) => fs.symlinkSync(value, lexical, process.platform === 'win32' ? 'junction' : 'dir')
+    link(target)
+    register(serviceStub(), undefined, undefined, undefined, undefined, undefined, {}, { providerRoots })
+    const open = () => electronMocks.handlers.get('config:open-directory')!(trustedEvent(), provider)
+    const acceptsTarget = vi.fn((resolved: string) => resolved === target)
+    try {
+      configureRelocatedFolderAccess('trusted-only', { platform: 'win32', homeDirectory: providerRoots.userHome })
+      await expect(open()).rejects.toThrow('不能经过')
+      setRelocatedFolderPolicy({ homeDirectories: [providerRoots.userHome], acceptsTarget })
+      await expect(open()).resolves.toBe(true)
+      expect(acceptsTarget).toHaveBeenCalledTimes(1)
+      expect(electronMocks.openPath.mock.calls).toEqual([[target]])
+      fs.unlinkSync(lexical)
+      link(other)
+      await expect(open()).rejects.toThrow('不能经过')
+      expect(electronMocks.openPath).toHaveBeenCalledTimes(1)
+      expect(fs.readdirSync(other)).toEqual([])
+    } finally { setRelocatedFolderPolicy(null) }
+  })
+
   it('opens the folder itself, never a file inside it', async () => {
     const providerRoots = roots()
     const directory = path.join(providerRoots.userHome, '.claude')
@@ -11917,9 +12411,10 @@ describe('Antigravity channels', () => {
     expect(antigravity.switchSource).not.toHaveBeenCalled()
   })
 
-  it('accepts only the two account sources for the switch', () => {
+  it('accepts only the two sources and restoration of the protected backup', () => {
     expect(parseAntigravitySourceTarget('account')).toBe('account')
     expect(parseAntigravitySourceTarget('official')).toBe('official')
+    expect(parseAntigravitySourceTarget('restore')).toBe('restore')
     for (const input of [undefined, null, {}, ['official'], 'OFFICIAL', 'manual', 'desktop', 'official --force']) {
       expect(() => parseAntigravitySourceTarget(input)).toThrow('未知的账号来源')
     }
@@ -11995,6 +12490,44 @@ describe('Antigravity channels', () => {
     expect(antigravity.bindFollowKey).toHaveBeenLastCalledWith(null)
   })
 
+  it('guards a remembered home before opening agy and does nothing on refusal', async () => {
+    const { service, antigravity } = withAntigravity()
+    vi.mocked(service.readStoredConfig).mockReturnValue({ ...stubStoredConfig, workspace: os.homedir() })
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 1 })
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] })
+    register(service)
+    await expect(electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent())).resolves.toEqual({ declined: true })
+    expect(electronMocks.showMessageBox).toHaveBeenCalledWith(expect.objectContaining({ title: '该文件夹范围过大', defaultId: 0 }))
+    expect(antigravity.openCli).not.toHaveBeenCalled()
+    expect(service.updateStoredConfig).not.toHaveBeenCalled()
+  })
+
+  it('shares one picker confirmation with agy and asks again on the next open', async () => {
+    const { service, antigravity } = withAntigravity()
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 }).mockResolvedValueOnce({ response: 2 })
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [os.homedir()] })
+    register(service)
+    await electronMocks.handlers.get('workspace:choose')!(trustedEvent())
+    const open = () => electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), os.homedir())
+    await open()
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(1)
+    await open()
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(2)
+    expect(antigravity.openCli).toHaveBeenCalledTimes(2)
+  })
+
+  it('checks write access on the replacement folder for agy before queueing', async () => {
+    const { service, antigravity } = withAntigravity()
+    const folder = path.join(os.homedir(), 'project')
+    const probe = vi.fn(async () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }) })
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 1 }).mockResolvedValueOnce({ response: 2 })
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [folder] })
+    register(service, undefined, undefined, undefined, undefined, undefined, {}, { workspaceWriteCheck: { platform: 'win32', probe } })
+    await expect(electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), os.homedir())).resolves.toEqual({ declined: true })
+    expect(probe).toHaveBeenCalledWith(folder)
+    expect(antigravity.openCli).not.toHaveBeenCalled()
+  })
+
   it('opens agy in the chosen folder, or the remembered one, and refuses a folder that is not a string', async () => {
     const { service, antigravity } = withAntigravity()
     register(service)
@@ -12025,6 +12558,21 @@ describe('Antigravity channels', () => {
     for (let tick = 0; tick < 5; tick++) await Promise.resolve()
     expect(handedOver).toHaveLength(2)
     expect(handedOver.every((work) => work !== undefined && typeof work.run === 'function')).toBe(true)
+  })
+
+  it('keeps the clicked Antigravity install session while the remote feature gate is pending', async () => {
+    const { service, antigravity } = withAntigravity()
+    let release!: () => void
+    const statusRead = new Promise<void>((done) => { release = done })
+    const remoteFeatures = createRemoteFeatureGate({ settled: () => statusRead })
+    let revision = 1
+    const account = Object.assign(accountServiceStub(), { getSessionRevision: () => revision })
+    register(service, undefined, undefined, account, undefined, undefined, {}, { remoteFeatures })
+    const result = electronMocks.handlers.get('antigravity:install')!(trustedEvent(), 'cli')
+    revision++
+    release()
+    await expect(result).rejects.toThrow(/账号/)
+    expect(antigravity.install).not.toHaveBeenCalled()
   })
 
   it('refuses the installs and opens the status file switched off before the service hears of them', async () => {

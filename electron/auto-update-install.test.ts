@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { buildChatReplyQuitPrompt, buildUnfinishedRestartWorkPrompt, collectRestartWork } from './quit-blocking-tasks'
 import {
   BACKGROUND_RELAUNCH_WINDOW_MS,
   LAUNCH_INSTALL_WINDOW_MS,
@@ -150,6 +151,30 @@ describe('shouldStillInstallAtLaunch', () => {
       expect(shouldStillInstallAtLaunch(recheck({ mode, windowShown: mode === 'window', working: true }))).toBe(false)
       expect(shouldStillInstallAtLaunch(recheck({ mode, windowShown: mode === 'window', working: false }))).toBe(true)
     }
+  })
+
+  it('samples work started after the notice, including the handoff to a detached paid image', () => {
+    const idle = { renderer: [], image: false, canvas: false, configuration: false }
+    const proceed = (work: ReturnType<typeof collectRestartWork>) => shouldStillInstallAtLaunch(recheck({ working: work.length > 0 }))
+    expect(decideLaunchInstall(input({ working: collectRestartWork(idle).length > 0 }))).toBe('0.2.12')
+    for (const kind of ['chat', 'video-compose', 'video-image'] as const) {
+      const running = collectRestartWork({ ...idle, renderer: [kind], image: kind !== 'video-compose' })
+      expect(running).toEqual([kind])
+      expect(proceed(running)).toBe(false)
+    }
+    const receiving = collectRestartWork({ ...idle, image: true })
+    expect(proceed(receiving)).toBe(false)
+    expect(buildChatReplyQuitPrompt(receiving)?.message).toContain('扣费')
+    expect(buildUnfinishedRestartWorkPrompt(receiving)?.detail).toContain('图片')
+    const write = collectRestartWork({ ...idle, configuration: true })
+    expect(proceed(write)).toBe(false)
+    expect(buildUnfinishedRestartWorkPrompt(write)?.detail).toContain('配置')
+    expect(buildUnfinishedRestartWorkPrompt(write)?.detail).not.toContain('扣费')
+    expect(buildChatReplyQuitPrompt(write, true)?.buttons).toEqual(['等待完成', '仍然重启'])
+    expect(buildChatReplyQuitPrompt(['video-compose'])).toBeNull()
+    expect(buildChatReplyQuitPrompt(['video-compose'], true)?.message).toContain('合成')
+    expect(proceed(collectRestartWork({ ...idle, canvas: true }))).toBe(false)
+    expect(proceed(collectRestartWork(idle))).toBe(true)
   })
 
   it('backs off a background install once the window was opened or acceleration was turned on', () => {

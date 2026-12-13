@@ -185,6 +185,31 @@ describe('git-runtime-install', () => {
     expect(events.every((event) => !/PowerShell|bash|PATH/.test(event.message))).toBe(true)
   })
 
+  it('hands off a rejected mirror to the official source once without deleting a preexisting target', async () => {
+    const good = installerBytes(4)
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-git-runtime-test-'))
+    temporaryDirectories.push(directory)
+    const cached = path.join(directory, 'npmmirror-' + gitForWindowsInstallerFileName('x64'))
+    fs.writeFileSync(cached, 'TEST_CACHED')
+    const [mirror, official] = gitRuntimeDownloadSources('mainland-china', 'x64')
+    const cancel = vi.fn(() => new Promise<void>(() => undefined))
+    const fetch = vi.fn<typeof globalThis.fetch>(async input => String(input) === mirror.url
+      ? new Response(new ReadableStream({ cancel }), { status: 503 })
+      : streamResponse(good, official.url))
+    const deps = dependencies({
+      fetch, expectedSha256: () => createHash('sha256').update(good).digest('hex'),
+      createTemporaryDirectory: async () => directory, removeTemporaryDirectory: async () => undefined,
+    })
+    const result = await installGitRuntimeWith('x64', {
+      networkRegion: 'mainland-china', temporaryDirectoryMode: 'same-user', environment: userEnvironment,
+    }, deps)
+    expect(result.source).toBe('official')
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([mirror.url, official.url])
+    expect(deps.plans).toHaveLength(1)
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(fs.readFileSync(cached, 'utf8')).toBe('TEST_CACHED')
+  })
+
   it('never runs a download whose digest differs from the pinned one and falls back to the official source', async () => {
     const good = installerBytes(2)
     const tampered = installerBytes(3)

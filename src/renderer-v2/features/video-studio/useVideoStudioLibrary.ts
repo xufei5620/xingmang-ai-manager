@@ -20,7 +20,8 @@ export interface VideoStudioSource {
    * touch：客户动了它，时间记成现在（列表里排到前面）；模型表读完自动换默认模型这类不算。
    * urgent：马上交给主进程，不等攒一会儿。付费请求发出去之前记请求号用它，主进程等这一笔写完才提交（video:generate）。
    */
-  write(project: VideoStudioProject, options: { touch: boolean, urgent: boolean }): void
+  write(project: VideoStudioProject, options: { touch: boolean, urgent: boolean }): Promise<boolean> | undefined
+  retrySave?(): Promise<boolean>
   /** 没存下来时页面上那句提醒；存得下是空的。 */
   warning: string
 }
@@ -49,7 +50,7 @@ export interface VideoStudioLibrary {
   rename(id: string, name: string): void
   remove(id: string): void
   /** 手上没交出去的马上交，连同还在路上的都落定了才交回；不抛错。 */
-  flush(): Promise<void>
+  flush(id?: string): Promise<boolean>
 }
 
 interface Entry {
@@ -84,12 +85,12 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
   const versions = useRef(new Map<string, number>())
   const revisions = useRef(new Map<string, number>())
   const timer = useRef<number | null>(null)
-  const inFlight = useRef(new Set<Promise<void>>())
+  const inFlight = useRef(new Set<Promise<boolean>>())
   const mounted = useRef(true)
   const redraw = () => { if (mounted.current) setRevision((current) => current + 1) }
 
   // 主进程按收到的先后一笔一笔写（同一个账号排队），所以这里不等上一笔回来就能发下一笔，先后不会乱。
-  const send = (): Promise<void> => {
+  const send = (): Promise<boolean> => {
     if (timer.current !== null) { window.clearTimeout(timer.current); timer.current = null }
     const put = [...dirty.current].flatMap((id) => {
       const entry = entries.current.get(id)
@@ -97,14 +98,15 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
     })
     const remove = [...removed.current]
     dirty.current.clear(); removed.current.clear()
-    if (!put.length && !remove.length) return Promise.resolve()
+    if (!put.length && !remove.length) return Promise.resolve(true)
     const request = bridge.writeVideoStudioProjects({ scope, put: put.map(({ file }) => file), remove }).then(
-      () => { if (mounted.current && !dirty.current.size) setWarning('') },
+      () => { if (mounted.current && !dirty.current.size && !removed.current.size) setWarning(''); return true },
       () => {
         // 没存下：这几条还算没存，下一次改动、或者退出前那一次再试。之后又改过的那一条不用补，新的那一笔自己会管。
         for (const { id, version } of put) if (entries.current.has(id) && (versions.current.get(id) ?? 0) === version) dirty.current.add(id)
         for (const id of remove) removed.current.add(id)
-        if (mounted.current) setWarning(storageWarning)
+        if (mounted.current) setWarning(removed.current.size ? '视频删除结果保存失败，重新打开软件后视频可能再次出现。' : storageWarning)
+        return false
       },
     )
     inFlight.current.add(request)
@@ -113,12 +115,19 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
   }
   const sendRef = useRef(send)
   sendRef.current = send
-  const flush = async () => { void sendRef.current(); await Promise.allSettled([...inFlight.current]) }
+  const flush = async (id?: string) => {
+    void sendRef.current()
+    const version = id && versions.current.get(id)
+    await Promise.allSettled([...inFlight.current])
+    if (!id) return !dirty.current.size && !removed.current.size && !inFlight.current.size
+    return entries.current.has(id) && !dirty.current.has(id) && versions.current.get(id) === version
+  }
   const schedule = () => { if (timer.current === null) timer.current = window.setTimeout(() => { timer.current = null; void sendRef.current() }, saveDelayMs) }
   const mark = (id: string, urgent: boolean) => {
     versions.current.set(id, (versions.current.get(id) ?? 0) + 1)
     dirty.current.add(id)
-    if (urgent) void send(); else schedule()
+    if (urgent) return send()
+    schedule()
   }
 
   useEffect(() => {
@@ -142,7 +151,7 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
     const onHide = () => { void sendRef.current() }
     mounted.current = true
     window.addEventListener('pagehide', onHide)
-    const unregister = registerHistoryFlusher(flush)
+    const unregister = registerHistoryFlusher(async () => { await flush() })
     return () => {
       mounted.current = false
       window.removeEventListener('pagehide', onHide)
@@ -169,8 +178,9 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
     entry.item = { ...entry.item, project, ...(options.touch ? { updatedAt: Date.now() } : {}) }
     // 空白的那一条写了第一个字才算数；之后清空了也照留，删不删由客户自己定。
     if (!entry.listed && !isVideoStudioProjectEmpty(project)) entry.listed = true
-    if (entry.listed) mark(id, options.urgent)
+    const saved = entry.listed ? mark(id, options.urgent) : undefined
     redraw()
+    return saved
   }
   const revision = (id: string) => revisions.current.get(id) ?? 0
   const source = (id: string): VideoStudioSource => {
@@ -182,7 +192,8 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
         try { return restoreVideoStudioProject(JSON.parse(entry.content)) ?? entry.item.project } catch { return entry.item.project }
       },
       // 发出去以后这一条被外面换过（replace），拿着它的是照旧内容开的工作台：它再交来的不收。
-      write: (project, options) => { if (revision(id) === issued) write(id, project, options) },
+      write: (project, options) => revision(id) === issued ? write(id, project, options) : undefined,
+      retrySave: () => flush(id),
       warning,
     }
   }

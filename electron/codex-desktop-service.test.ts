@@ -1971,6 +1971,7 @@ describe('Codex Desktop launch acceleration', () => {
     temporaryDirectories.push(directory)
     const order: string[] = []
     const launches: string[][] = []
+    const inspectNativeProviderConfig = vi.fn(() => relayCodexConfig(directory))
     const service = createCodexDesktopService({
       // 桌面端只认系统代理，macOS 与 Windows 同理；这里用 macOS 那条路，因为
       // 它不需要 Windows 专用的进程探测就能走到真正的拉起。
@@ -1993,7 +1994,7 @@ describe('Codex Desktop launch acceleration', () => {
       },
       codexEnv: {},
       store: new AppSettingsStore(path.join(directory, 'settings.json'), directory),
-      inspectNativeProviderConfig: vi.fn(() => relayCodexConfig(directory)),
+      inspectNativeProviderConfig,
       spawnDetached: async () => { throw new Error('未使用') },
       downloadFetch: async () => { throw new Error('未使用') },
       ...(prepareAcceleration
@@ -2001,8 +2002,23 @@ describe('Codex Desktop launch acceleration', () => {
         : {}),
       ...(startup.prepareStartupRoute ? { prepareStartupRoute: startup.prepareStartupRoute } : {}),
     })
-    return { service, order, launches, target: { isDestroyed: () => false, send: vi.fn() } }
+    return { service, order, launches, inspectNativeProviderConfig, target: { isDestroyed: () => false, send: vi.fn() } }
   }
+
+  it('does not open the desktop app after the chosen provider changed during preparation', async () => {
+    const fixture = darwinLaunchFixture(async () => {
+      fixture.inspectNativeProviderConfig.mockReturnValue({ ...relayCodexConfig('mock'), apiKey: 'changed-fixture' })
+    })
+    await expect(fixture.service.launchCodexDesktop('open', fixture.target)).rejects.toThrow(/已变化/)
+    expect(fixture.launches).toHaveLength(0)
+  })
+
+  it('stops a desktop before starting acceleration when the profile is incompatible', async () => {
+    const fixture = darwinLaunchFixture(async () => undefined)
+    fixture.inspectNativeProviderConfig.mockReturnValue({ ...relayCodexConfig('mock'), configurationConflict: '请检查 profile' })
+    await expect(fixture.service.launchCodexDesktop('open', fixture.target)).rejects.toThrow(/profile/)
+    expect(fixture.order).toHaveLength(0)
+  })
 
   it('connects acceleration before the desktop app is started', async () => {
     const fixture = darwinLaunchFixture(async () => undefined)
@@ -2374,6 +2390,28 @@ describe('Codex Desktop install on macOS', () => {
     expect(failure.message).not.toContain('Codex 桌面端未能安装')
   })
 
+  it('rejects a late success after accepting a cancellation at first placement', async () => {
+    const f = macInstallFixture({
+      installMacosDesktopApp: async () => {
+        expect(f.service.cancelCodexDesktopInstall().cancelled).toBe(true)
+        return { version: '26.930.31730', path: '/Applications/ChatGPT.app' }
+      },
+    })
+    await expect(f.service.installCodexDesktop(f.target)).rejects.toMatchObject({ installCancelled: true })
+    expect(f.progress().some(([phase]) => phase === 'completed')).toBe(false)
+  })
+
+  it('refuses cancellation once first placement enters the final rename', async () => {
+    const f = macInstallFixture({
+      installMacosDesktopApp: async (options) => {
+        options.onInstallStarting?.()
+        expect(f.service.cancelCodexDesktopInstall()).toEqual({ cancelled: false, reason: expect.stringContaining('正在安装') })
+        return { version: '26.930.31730', path: '/Applications/ChatGPT.app' }
+      },
+    })
+    await expect(f.service.installCodexDesktop(f.target)).resolves.toMatchObject({ action: 'installed' })
+  })
+
   it('stops a cancelled install and reports it as cancelled', async () => {
     let release = (): void => {}
     const f = macInstallFixture({
@@ -2675,6 +2713,34 @@ describe('Codex Desktop official offline package', () => {
     temporaryDirectories.push(directory)
     return path.join(directory, 'ChatGPT-x64.msix')
   }
+
+  it('keeps a replacement placed during a failed signature inspection', async () => {
+    const destination = officialDestination()
+    const { fetchMock, requested } = officialFetch()
+    const failure = new Error('signature rejected')
+    await expect(downloadCodexDesktopOfficialPackage({
+      architecture: 'x64', destination, installedVersion: null, knownVersion: '26.930.1.0', fetchImplementation: fetchMock,
+      inspectPackage: async () => {
+        fs.renameSync(destination, destination + '.old')
+        fs.writeFileSync(destination, 'new job')
+        throw failure
+      },
+    })).rejects.toBe(failure)
+    expect(requested).toEqual([packageUrl])
+    expect(fs.readFileSync(destination, 'utf8')).toBe('new job')
+  })
+
+  it('preserves a previous file when the official download did not acquire its destination', async () => {
+    const destination = officialDestination()
+    fs.writeFileSync(destination, 'TEST_CACHED')
+    const { fetchMock, requested } = officialFetch()
+    await expect(downloadCodexDesktopOfficialPackage({
+      architecture: 'x64', destination, installedVersion: null, knownVersion: null, fetchImplementation: fetchMock,
+      inspectPackage: async () => officialMetadata('26.930.1.0'),
+    })).rejects.toMatchObject({ code: 'EEXIST' })
+    expect(requested).toEqual([manifestUrl, packageUrl])
+    expect(fs.readFileSync(destination, 'utf8')).toBe('TEST_CACHED')
+  })
 
   it('words the official download step the way the customer was told', () => {
     const storeFailed = { storeFailure: '无法连接微软商店' }

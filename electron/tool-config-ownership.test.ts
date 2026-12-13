@@ -12,7 +12,9 @@ import {
   providerConfigPaths,
   relayTemplateRevision,
   saveProviderConfig,
+  syncXingmangImageMcpConfigs,
 } from './config-files'
+import { buildXingmangImageMcpInvocation } from './xingmang-ai-mcp'
 import { createSystemService, permitsShadowedCodexRepair, planRestoredConfigOwnership, restoredAccountSide, sameNativeConfigSnapshot } from './system-service'
 import { managedKeyDigest } from './managed-cli-key-store'
 import type { RunningToolsReport } from './running-tools'
@@ -20,16 +22,20 @@ import { ToolConfigOwnershipStore } from './tool-config-ownership'
 import { XINGMANG_AI_CODEX_SKILL_STATE_FILE, resolveXingmangAiCodexSkillPath } from './xingmang-ai-skill'
 
 const directories: string[] = []
-function fixture() {
+function fixture(configReadCacheMs = 0) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-config-ownership-'))
   directories.push(root)
   const roots = { userHome: root, codexHome: path.join(root, '.codex') }
   const data = path.join(root, 'manager')
+  let revision = 0
+  const bumpRevision = () => { revision += 1 }
   let owner: string | null = JSON.stringify(['solov', 36])
   const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(JSON.stringify({ data: [{ id: 'fixture-model' }] }), { status: 200 }))
   const makeService = () => createSystemService(new AppSettingsStore(path.join(data, 'settings.json'), root), {
     providerRoots: roots, managerDataDirectory: data, relayFetch: fetch,
     getExternalClientAccountId: () => owner,
+    getExternalClientRevision: () => revision,
+    configReadCacheMs,
     // 真去查进程在 Windows CI 上会因为找不到 npm 落到「看不出开没开」，补缺省项那条路就一律跳过。
     inspectRunningToolsForTemplateFill: async () => ({ running: [], unknown: [], codexDesktopRunning: false, canRestartCodexDesktop: false }),
   })
@@ -41,7 +47,7 @@ function fixture() {
     const directory = path.join(data, 'tool-config-ownership')
     return path.join(directory, fs.readdirSync(directory)[0])
   }
-  return { root, roots, data, fetch, makeService, payload, ownership, current, setOwner, ownerFile }
+  return { root, roots, data, fetch, makeService, payload, ownership, current, setOwner, ownerFile, bumpRevision }
 }
 
 afterEach(() => { vi.restoreAllMocks(); for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true }) })
@@ -66,6 +72,19 @@ describe('durable tool configuration ownership', () => {
     expect(saved).not.toContain(f.payload.apiKey)
     await expect(f.makeService().saveConfig({ ...f.payload, apiKey: 'sk-managed-key' }, false, undefined, { source: 'account', automatic: true })).rejects.toThrow('来源未经确认')
     expect(f.current().apiKey).toBe(f.payload.apiKey)
+  })
+
+  it('does not replace another selected account key while subscription activation waits in the write queue', async () => {
+    const f = fixture()
+    const service = f.makeService()
+    const manual = service.saveConfig(f.payload, false, undefined, { source: 'account', automatic: false })
+    const subscription = service.saveConfig({ ...f.payload, apiKey: 'fixture-rotation' }, false, undefined, {
+      source: 'account', automatic: true, replacedKeyDigests: [managedKeyDigest('different-key')],
+    })
+    await manual
+    await expect(subscription).rejects.toThrow('连接来源已变化')
+    expect(f.current().apiKey).toBe(f.payload.apiKey)
+    expect(f.fetch).toHaveBeenCalledTimes(1)
   })
 
   it('allows explicit account selection, then permits automatic managed rotation', async () => {
@@ -545,6 +564,70 @@ describe('the config Grok\'s own installer leaves behind', () => {
     fs.writeFileSync(configPath, content, 'utf8')
     return configPath
   }
+
+  function registerImageMcp(f: ReturnType<typeof fixture>, service: ReturnType<typeof f.makeService>) {
+    const invocation = buildXingmangImageMcpInvocation(process.execPath, path.join(f.root, 'skill'))
+    const result = syncXingmangImageMcpConfigs(f.roots, invocation, {
+      codex: true,
+      onGrokInstallerWrite: service.rememberGrokInstallerMcp,
+    })
+    expect(result.warnings).toEqual([])
+    expect(result.registered).toContain('grok')
+  }
+
+  it('still connects an untouched npm install after the login skill registered its image tool first', async () => {
+    const f = fixture()
+    const config = seedGrok(f, '[cli]\ninstaller = "npm"\n')
+    const service = f.makeService()
+    registerImageMcp(f, service)
+    const mcp = TOML.parse(fs.readFileSync(config, 'utf8')).mcp_servers
+    expect(mcp).toHaveProperty('xingmang-image')
+    expect(service.getConfig(false).providers.grok.configurationOwnership).toBe('missing')
+    await service.saveConfig(grokPayload, false, undefined, { source: 'account', automatic: true })
+    expect(inspectProviderConfig('grok', f.roots)).toMatchObject({ matchesRelay: true, apiKey: grokPayload.apiKey })
+    const saved = TOML.parse(fs.readFileSync(config, 'utf8'))
+    expect(saved.mcp_servers).toEqual(mcp)
+    expect(saved.cli).toMatchObject({ installer: 'npm' })
+    expect(f.makeService().getConfig(false).providers.grok.configurationOwnership).toBe('account')
+  })
+
+  it.each(['modified', 'login', 'other owner', 'other site', 'new session', 'unproven'] as const)(
+    'refuses to infer consent from a Grok MCP table with %s state', async (state) => {
+      const f = fixture(3000)
+      const config = seedGrok(f, '[cli]\ninstaller = "npm"\n')
+      const service = f.makeService()
+      registerImageMcp(f, service)
+      expect(service.getConfig(false).providers.grok.configurationOwnership).toBe('missing')
+      if (state === 'modified') fs.appendFileSync(config, '\n[personal]\nflag = true\n')
+      if (state === 'login') fs.writeFileSync(path.join(path.dirname(config), 'auth.json'), '{}')
+      if (state === 'other owner') f.setOwner(JSON.stringify(['solov', 71]))
+      if (state === 'other site') f.setOwner(JSON.stringify(['solov-api', 36]))
+      if (state === 'new session') f.bumpRevision()
+      const reader = state === 'unproven' ? f.makeService() : service
+      expect(reader.getConfig(false).providers.grok.configurationOwnership).toBe('unknown')
+      const before = fs.readFileSync(config, 'utf8')
+      await expect(reader.saveConfig(grokPayload, false, undefined, { source: 'account', automatic: true }))
+        .rejects.toThrow('来源未经确认')
+      expect(f.fetch).not.toHaveBeenCalled()
+      expect(fs.readFileSync(config, 'utf8')).toBe(before)
+    },
+  )
+
+  it('rechecks Grok sign-in after the model request even when the TOML did not change', async () => {
+    const f = fixture()
+    const config = seedGrok(f, '[cli]\ninstaller = "npm"\n')
+    const service = f.makeService()
+    registerImageMcp(f, service)
+    const before = fs.readFileSync(config, 'utf8')
+    f.fetch.mockImplementationOnce(async () => {
+      fs.writeFileSync(path.join(path.dirname(config), 'auth.json'), '{}')
+      return Response.json({ data: [{ id: grokPayload.model }] })
+    })
+    await expect(service.saveConfig(grokPayload, false, undefined, { source: 'account', automatic: true }))
+      .rejects.toThrow('模型检测期间发生变化')
+    expect(f.fetch).toHaveBeenCalledOnce()
+    expect(fs.readFileSync(config, 'utf8')).toBe(before)
+  })
 
   it('connects a freshly installed Grok automatically and keeps the installer lines', async () => {
     const f = fixture()

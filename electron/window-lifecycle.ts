@@ -54,6 +54,9 @@ export interface WindowLifecycleOptions {
    * 缺省 = 旧行为，不推迟。
    */
   needsShutdownCleanup?(): boolean
+  /** 仅安装更新时复核保存期间新开始的工作。普通退出和系统关机不等它。 */
+  watchUpdateWork?(): () => boolean
+  onUpdateDeferred?(): void
   prepareToQuit(): Promise<void>
   flushWindowState(): Promise<void>
   show(): void
@@ -202,8 +205,13 @@ export function createWindowLifecycle(options: WindowLifecycleOptions): WindowLi
   const runQuit = async (installUpdate: boolean, budgetMs: number): Promise<WindowCloseResult> => {
     // The user already chose to quit. Saving placement or cleaning up a
     // background task must never veto that choice or wait on a renderer.
+    const newWork = installUpdate ? options.watchUpdateWork?.() : undefined
     await Promise.all([cleanup(options.prepareToQuit, budgetMs), cleanup(options.flushWindowState, budgetMs)])
     if (disposed) return 'cancelled'
+    if (!systemShuttingDown() && newWork?.()) {
+      options.onUpdateDeferred?.()
+      return cancelled()
+    }
     // Set before app.quit(): Electron emits before-quit synchronously.
     quitting = true
     // 安装器自己会结束进程，所以它排在 quitting 之后、app.quit() 之前：这一段

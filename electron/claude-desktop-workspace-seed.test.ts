@@ -15,6 +15,7 @@ import {
   parseDeliveredState,
   type ClaudeDesktopWorkspaceSeederOptions,
 } from './claude-desktop-workspace-seed'
+import { canCreateSymbolicLink } from './symlink-capability.test-support'
 import { desktopPackageBucketOrigin, setDesktopBucketObjectAccess } from './desktop-package-bucket'
 
 // The VM version Claude Desktop 4.4212.0 pins (probe run 41623510171, 2026-11-03).
@@ -132,6 +133,8 @@ describe('claude desktop workspace seed: names and places', () => {
     fs.writeFileSync(path.join(directory, 'vmlinuz'), 'kernel')
     fs.writeFileSync(path.join(directory, '.vmlinuz.origin'), sha)
     expect(await inspectClaudeDesktopWorkspaceFile(directory, { ...file, size: 4 }, sha)).toBe('ready')
+    expect(await inspectClaudeDesktopWorkspaceFile(directory, { ...file, rawSize: 7 }, sha)).toBe('cached')
+    expect(await inspectClaudeDesktopWorkspaceFile(directory, { ...file, rawSize: 6 }, sha)).toBe('ready')
     expect(await inspectClaudeDesktopWorkspaceFile(directory, file, 'b'.repeat(40))).toBe('missing')
   })
 
@@ -145,6 +148,24 @@ describe('claude desktop workspace seed: names and places', () => {
 })
 
 describe('claude desktop workspace seed: putting it in place', () => {
+  it.each(['win32', 'darwin'] as const)('rejects a truncated image with a matching origin on %s and repairs the cache only', async (platform) => {
+    const f = workspaceFixture({ platform })
+    const client = platform === 'win32' ? 'C:\\Program Files\\Claude\\Claude.exe' : '/Applications/Claude.app'
+    for (const file of f.files) {
+      fs.writeFileSync(path.join(f.bundleDirectory, file.name), '')
+      fs.writeFileSync(path.join(f.bundleDirectory, '.' + file.name + '.origin'), sha)
+    }
+    expect((await f.seeder.seed(client)).status).toBe('placed')
+    expect(f.fetchMock).toHaveBeenCalledTimes(2)
+    for (const file of f.files) {
+      expect(fs.statSync(path.join(f.bundleDirectory, file.name)).size).toBe(0)
+      expect(fs.readFileSync(path.join(f.bundleDirectory, file.name + '.zst'))).toEqual(f.contents.get(file.name))
+      expect(await inspectClaudeDesktopWorkspaceFile(f.bundleDirectory, file, sha)).toBe('cached')
+    }
+    expect((await f.seeder.seed(client)).status).toBe('ready')
+    expect(f.fetchMock).toHaveBeenCalledTimes(2)
+  })
+
   it('downloads the official files from the bucket and leaves them where Claude reads its cache', async () => {
     const f = workspaceFixture()
     const placed = vi.fn()
@@ -342,7 +363,7 @@ describe('claude desktop workspace seed: putting it in place', () => {
     expect(fs.readdirSync(f.bundleDirectory).some((name) => name.startsWith('xingmang-'))).toBe(false)
   })
 
-  it('refuses to write through a link planted as the cache file', async () => {
+  it.runIf(canCreateSymbolicLink)('refuses to write through a link planted as the cache file', async () => {
     const f = workspaceFixture()
     const elsewhere = path.join(f.root, 'elsewhere')
     fs.writeFileSync(elsewhere, 'keep')

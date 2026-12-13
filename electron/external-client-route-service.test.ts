@@ -37,14 +37,33 @@ function createService(fetchAvailableModels: (apiKey: string) => Promise<string[
     externalClientRuntime: runtime,
     ...options,
   })
-  return { runtime, service: createExternalClientRouteService(context, { fetchAvailableModels }) }
+  return { runtime, context, service: createExternalClientRouteService(context, { fetchAvailableModels }) }
 }
 
 describe('external client route service', () => {
+  it('keeps a newer forced inventory when an older read finishes last', async () => {
+    const { runtime, service } = createService(vi.fn(async () => []))
+    let release!: () => void
+    vi.mocked(runtime.scan).mockImplementationOnce(() => new Promise(resolve => {
+      release = () => resolve([])
+    })).mockResolvedValueOnce([{
+      tool: 'claudeDesktop', installed: false, running: false, path: null, version: null,
+      installDirectory: null, installSupported: false, launchSupported: false, installHint: null, detectionError: 'AppX unavailable',
+    }])
+    const first = service.scanExternalClients()
+    const fresh = await service.scanExternalClients(true)
+    release()
+    await first
+    expect(runtime.scan).toHaveBeenLastCalledWith({ force: true })
+    expect(service.getLastExternalClients()).toEqual(fresh)
+    expect(fresh[0].detectionError).toBe('AppX unavailable')
+  })
+
   it('runs config writes one at a time and lets the next one run after a failure', async () => {
     let releaseModels!: (models: string[]) => void
     const fetchAvailableModels = vi.fn(() => new Promise<string[]>((resolve) => { releaseModels = resolve }))
-    const { service } = createService(fetchAvailableModels)
+    const { service, context } = createService(fetchAvailableModels)
+    expect(context.hasPendingToolConfigWrites()).toBe(false)
     const settled: string[] = []
 
     const first = service.configureExternalTool('opencode', { apiKey: 'sk-first', model: 'gpt-fixture' })
@@ -53,12 +72,34 @@ describe('external client route service', () => {
       .catch((error: unknown) => { settled.push(`second:${(error as Error).message}`) })
     await vi.waitFor(() => expect(fetchAvailableModels).toHaveBeenCalledTimes(1))
     expect(settled).toEqual([])
+    expect(context.hasPendingToolConfigWrites()).toBe(true)
+    // The independent tool queue can finish without clearing the client takeover.
+    await expect(context.serializeConfigWrite(async () => 42)).resolves.toBe(42)
+    expect(context.hasPendingToolConfigWrites()).toBe(true)
 
     releaseModels([])
     await Promise.all([first, second])
+    expect(context.hasPendingToolConfigWrites()).toBe(false)
 
     expect(settled).toEqual(['first:当前密钥不支持所选模型，请重新检测', 'second:请选择有效模型'])
     expect(fetchAvailableModels).toHaveBeenCalledTimes(1)
+  })
+
+  it('holds restart from enqueue through the last config write and clears after rejection', async () => {
+    const { context, service } = createService(async () => [])
+    const scan = service.scanExternalClients()
+    expect(context.hasPendingToolConfigWrites()).toBe(false)
+    await scan
+    let finish!: () => void
+    const latch = new Promise<void>(resolve => { finish = resolve })
+    const first = context.serializeConfigWrite(async () => { throw new Error('fixture') })
+    const second = context.serializeConfigWrite(() => latch)
+    expect(context.hasPendingToolConfigWrites()).toBe(true)
+    await expect(first).rejects.toThrow('fixture')
+    expect(context.hasPendingToolConfigWrites()).toBe(true)
+    finish()
+    await second
+    expect(context.hasPendingToolConfigWrites()).toBe(false)
   })
 
   it('hands launching and cancelling a client to the runtime', async () => {

@@ -553,8 +553,28 @@ describe.runIf(process.platform === 'linux' && hasShell('bash'))('a new bash aft
     expect(result.stdout.toString()).toBe(`${launcherDirectory(home)}/codex\nmanaged-node hello\nold-node\n`)
   })
 
+  function loginFixture() {
+    const fixture = prepared()
+    // Login bash rebuilds PATH in /etc/profile before sourcing this disposable user's profile.
+    fs.writeFileSync(path.join(fixture.home, '.profile'), 'export PATH="$HOME/old-bin:/usr/bin:/bin"\n')
+    return fixture
+  }
+
+  it('keeps a user-installed codex first without dropping the managed launcher directory', async () => {
+    const { home, env: shellEnv } = loginFixture()
+    const existing = path.join(home, 'old-bin', 'codex')
+    fs.writeFileSync(existing, '', { mode: 0o755 })
+    await syncLinuxTerminalCommands({ reason: 'install', env: env(home), loginShell: '/bin/bash' })
+
+    const result = spawnSync('bash', ['-l', '-c', 'command -v codex; printf %s "$PATH"'], { env: shellEnv, cwd: home })
+    expect(result.status).toBe(0)
+    const [selected, searchPath] = result.stdout.toString().split('\n')
+    expect(selected).toBe(existing)
+    expect(searchPath.split(':')).toEqual([...shellEnv.PATH.split(':'), launcherDirectory(home)])
+  })
+
   it('finds the CLI by name in a login shell through ~/.profile', async () => {
-    const { home, env: shellEnv } = prepared()
+    const { home, env: shellEnv } = loginFixture()
     await syncLinuxTerminalCommands({ reason: 'install', env: env(home), loginShell: '/bin/bash' })
 
     const result = spawnSync('bash', ['-l', '-c', 'command -v codex'], { env: shellEnv, cwd: home })

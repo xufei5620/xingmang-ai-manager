@@ -10,6 +10,8 @@ import { createFixtureServer } from '../../../e2e/harness.mjs'
 import { fixtureMountSliceMs, openFixturePage, waitForFixtureMount } from '../../../e2e/fixture-readiness.mjs'
 import { assertNoToast, recordToasts, waitForToast } from '../../../e2e/toast-recording.mjs'
 import { enterWorkspaceWithoutAccount } from './guest-workspace.mjs'
+import { mockOnlineIfRequested } from './fixture-online.mjs'
+import { registerProductChecks } from './product-check.mjs'
 
 let server, browser, origin
 const artifacts = path.resolve('artifacts/renderer-v2-app')
@@ -47,9 +49,10 @@ async function pickOption(page, testId, value) {
   await page.getByTestId(`${testId}-option-${value}`).click()
 }
 // timezoneId pins the page to a time zone; omitted, it follows the machine the test runs on.
-async function open(query = '', clock = false, initScript = null, timezoneId = null) {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 820 }, ...(timezoneId ? { timezoneId } : {}) })
+async function open(query = '', clock = false, initScript = null, timezoneId = null, deviceScaleFactor = 1) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 820 }, deviceScaleFactor, ...(timezoneId ? { timezoneId } : {}) })
   await page.addInitScript(recordToasts)
+  await mockOnlineIfRequested(page)
   if (initScript) await page.addInitScript(initScript)
   // The host outlives a renderer reload and does not share the page's localStorage.
   const noticeReads = new Map()
@@ -76,6 +79,219 @@ async function clean(page) {
   assert.deepEqual(await page.evaluate(() => window.v2Test.errors), [])
   assert.deepEqual(await page.evaluate(() => window.v2Test.unexpected), [])
 }
+test('registration keeps consent visible in a short window and reduced motion includes the dialog backdrop', async () => {
+  const page = await open('guest=1')
+  try {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.getByTestId('welcome-register').click()
+    await page.getByTestId('register-code').waitFor()
+    await expect.poll(() => page.getByTestId('auth-agree').evaluate(input => {
+      const dialog = input.closest('dialog')
+      return {
+        visible: input.getBoundingClientRect().bottom <= dialog.querySelector('.xm-dialog-body').getBoundingClientRect().bottom,
+        motion: [getComputedStyle(dialog, '::backdrop'), getComputedStyle(input, '::after')].some(style =>
+          style.transitionDuration.split(',').some(value => Number.parseFloat(value) > 0)),
+      }
+    })).toEqual({ visible: true, motion: false })
+    await page.keyboard.press('Escape')
+    await expect(page.getByTestId('welcome-register')).toBeFocused()
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('a short window reveals active install progress and recovery without covering them with the guide footer', async () => {
+  const page = await open('guest=1')
+  try {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.getByTestId('welcome-steps').click()
+    await page.getByTestId('guide-route-grok').check()
+    await page.getByTestId('guide-next').click()
+    await signInBeforeGuideInstall(page)
+    await page.evaluate(() => window.v2Test.holdNextInstall())
+    await page.getByTestId('guide-install').click()
+    await page.waitForFunction(() => window.v2Test.calls.some(entry => entry.method === 'installCli'))
+    await page.evaluate(() => window.v2Test.emit('onInstallProgress', { provider: 'grok', state: 'output', stage: 'download', message: '已下载 98%', percent: 98 }))
+    const visible = target => target.evaluate(node => {
+      const bounds = node.closest('.xm-dialog-body').getBoundingClientRect()
+      const rect = node.getBoundingClientRect()
+      return rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1
+    })
+    await page.locator('.auth-install-ring-value').filter({ hasText: '98%' }).waitFor()
+    const progressVisible = await visible(page.getByTestId('guide-install-stepper'))
+    await page.evaluate(() => window.v2Test.releaseInstall('网络请求超时，请检查网络后重试'))
+    await page.getByTestId('guide-error').waitFor()
+    await expect.poll(() => visible(page.getByTestId('guide-error'))).toBe(true)
+    await expect.poll(() => visible(page.getByTestId('guide-retry'))).toBe(true)
+    assert.ok(progressVisible)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('session row actions and their focus ring fit inside the history table with larger text', async () => {
+  const page = await open('recentWorkspaces=1')
+  try {
+    await page.getByTestId('nav-sessions').click()
+    const row = page.getByTestId('sessions-row-claude:1')
+    await row.waitFor()
+    for (const [width, height, large] of [[1280, 820, false], [873, 509, true]]) {
+      await page.setViewportSize({ width, height })
+      await page.evaluate(value => { document.documentElement.dataset.largeText = String(value) }, large)
+      await expect.poll(() => row.evaluate(item => {
+        const wrap = item.closest('.xm-table-wrap')
+        const menu = item.querySelector('.v2-sessions-actions .xm-menu button')
+        return wrap.scrollWidth <= wrap.clientWidth + 1 && menu.getBoundingClientRect().right + 3 <= wrap.getBoundingClientRect().right
+      })).toBe(true)
+    }
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('a missing dialog chunk leaves the app usable and retries without reloading the renderer', async () => {
+  const page = await open()
+  try {
+    const trigger = page.getByTestId('tool-claude-connection')
+    await trigger.waitFor()
+    let blocked = 0
+    const chunk = /\/tools\/ToolConnectionDialog\.tsx(?:\?.*)?$/
+    const requests = new Set()
+    page.on('request', request => {
+      if (chunk.test(request.url())) requests.add(request.url())
+    })
+    await page.route(chunk, route => {
+      blocked++
+      return route.abort()
+    })
+    await page.evaluate(() => { window.fixtureSentinel = 'same window' })
+    await trigger.click()
+    const retry = page.getByRole('dialog').getByRole('button', { name: '重新加载', exact: true })
+    await expect(retry).toBeVisible()
+    assert.ok(blocked > 0)
+    await expect(page.getByTestId('sidebar')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(trigger).toBeFocused()
+    await page.unroute(chunk)
+    await trigger.click()
+    await retry.click()
+    await expect(page.getByTestId('tool-connection')).toBeVisible()
+    assert.ok(requests.size >= 2, 'retry must fetch a distinct module URL even if the browser cached the failure')
+    await page.keyboard.press('Escape')
+    await expect(trigger).toBeFocused()
+    assert.equal(await page.evaluate(() => window.fixtureSentinel), 'same window')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('a failed page import preserves navigation, the current account and in-page retry', async () => {
+  const page = await open()
+  try {
+    await page.getByTestId('tool-claude-primary').waitFor()
+    const actions = () => page.evaluate(() => window.v2Test.calls.filter(call => ['loginAccount', 'logoutAccount', 'installCli', 'configureManagedCliKeys'].includes(call.method)).length)
+    const before = await actions()
+    const chunk = /\/pages-business\.tsx(?:\?.*)?$/
+    const requests = new Set()
+    page.on('request', request => {
+      if (chunk.test(request.url())) requests.add(request.url())
+    })
+    await page.route(chunk, route => route.abort())
+    await page.getByTestId('nav-settings').click()
+    const retry = page.getByRole('button', { name: '重新加载', exact: true })
+    await expect(retry).toBeVisible()
+    await page.getByTestId('nav-home').click()
+    await expect(page.getByTestId('tool-claude-primary')).toBeVisible()
+    await page.unroute(chunk)
+    await page.getByTestId('nav-settings').click()
+    await retry.click()
+    await expect(page.getByTestId('settings-search')).toBeVisible()
+    assert.ok(requests.size >= 2, 'retry must fetch a distinct module URL even if the browser cached the failure')
+    assert.equal(await actions(), before)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 主进程迅速交给终端后 loading 已消失，第二次 click 仍属于同一次鼠标双击。
+test('home actions ignore the second press of one double click after a fast handoff but keep keyboard launches', async () => {
+  const page = await open('allInstalled=1&recentWorkspaces=1')
+  try {
+    const row = page.getByTestId('tool-claude-primary')
+    const launches = () => fixtureCalls(page, 'launchCli').then(calls => calls.length)
+    await expect(row).toBeEnabled()
+    await row.click()
+    await expect.poll(launches).toBe(1)
+    await expect(row).toBeEnabled()
+    await row.dispatchEvent('click', { detail: 2 })
+    await row.focus()
+    await page.keyboard.press('Enter')
+    await expect.poll(launches).toBe(2)
+    await expect(row).toBeEnabled()
+    await page.getByTestId('home-hero-open').dispatchEvent('click', { detail: 2 })
+    await row.click()
+    await expect.poll(launches).toBe(3)
+    await expect(row).toBeEnabled()
+    assert.equal(await launches(), 3)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('home distinguishes a missing desktop connection from an unreadable or unconfirmed one', async () => {
+  for (const [query, missing] of [
+    ['externalConfigError=claudeDesktop', false],
+    ['externalDetectionError=claudeDesktop', false],
+    ['externalOther=claudeDesktop', false],
+    ['', true],
+  ]) {
+    const page = await open(`allInstalled=1&externalInstalled=1&externalReady=workbuddy&${query}`)
+    try {
+      const lead = page.getByTestId('page-home').locator('.xm-page-head p')
+      await page.getByTestId('tool-row-claudeDesktop').waitFor()
+      await expect(page.getByTestId('home-rescan')).toBeEnabled()
+      await expect(lead).toHaveText(missing ? 'Claude Desktop 尚未关联当前账号。' : '请在工具卡片中查看配置状态。')
+      assert.equal((await fixtureCalls(page, 'configureExternalTool')).length, 0)
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
+test('home cards keep the full tool and vendor names with their connection control at desktop widths', async () => {
+  const page = await open('antigravity=installed&externalInstalled=1&allInstalled=1')
+  try {
+    await page.getByTestId('tool-antigravityCli-connection').waitFor()
+    for (const width of [1067, 1279, 1280]) {
+      await page.setViewportSize({ width, height: 820 })
+      const headings = page.locator('.v2-home-tool-grid .xm-tool-card-head')
+      await expect(headings).toHaveCount(8)
+      await expect.poll(() => headings.evaluateAll(nodes => nodes.flatMap(node => {
+        const names = [...node.querySelectorAll('strong,small')]
+        const start = node.querySelector('button').getBoundingClientRect().left
+        return names.filter(x => x.scrollWidth > x.clientWidth + 1 || x.getBoundingClientRect().right > start + 1).map(x => x.textContent)
+      }))).toEqual([])
+    }
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('compact creation keeps examples and the composer accessible at 110 percent with large text', async () => {
+  const page = await open()
+  try {
+    await page.setViewportSize({ width: 873, height: 509 })
+    await page.getByTestId('tool-claude-primary').waitFor()
+    await page.evaluate(() => { document.documentElement.dataset.largeText = 'true' })
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('chat-composer-input').waitFor()
+    await expect.poll(() => page.evaluate(() => {
+      const targets = ['chat-example-1', 'chat-examples-all', 'chat-composer-input', 'create-card-canvas', 'product-open']
+      return targets.filter(id => {
+        const node = document.querySelector('[data-testid="' + id + '"]')
+        if (!node) return true
+        const rect = node.getBoundingClientRect()
+        const x = rect.left + rect.width / 2
+        return [rect.top + 3, rect.bottom - 3].some(y => !node.contains(document.elementFromPoint(x, y)))
+      })
+    })).toEqual([])
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // v4 侧栏账号卡上没有「切换账号」了，它在个人中心「账号概览」底下那条「当前登录」上。
 // 切换框里的东西都在框里找。
 async function openAccountSwitcher(page) {
@@ -467,7 +683,7 @@ test('a never-configured client installed while signed in connects itself once w
     await row.getByRole('button', { name: '安装', exact: true }).click()
     await row.getByText('正在下载安装包', { exact: true }).waitFor()
     await page.evaluate(() => window.v2Test.releaseLaunch())
-    await waitForToast(page, 'Claude Desktop 已连接，请完全退出后在此点击「打开」；首次发送消息需等待组件下载完成')
+    await waitForToast(page, 'Claude Desktop 配置已保存，请完全退出后在此点击「打开」；首次发送消息需等待组件下载完成')
     await row.getByRole('button', { name: '打开', exact: true }).waitFor()
     assert.equal(await page.getByTestId('tool-claudeDesktop-source').innerText(), '当前账号')
     const saves = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureExternalTool').map((entry) => entry.args))
@@ -489,7 +705,7 @@ test('a WorkBuddy the customer installed themselves connects itself once it is d
     for (const gone of ['前往官网下载', '安装指南', '暂不支持']) assert.equal(await row.getByRole('button', { name: gone, exact: true }).count(), 0, gone)
     await page.evaluate(() => window.v2Test.setExternalStatus('workbuddy', { installed: true, pristine: true }))
     await button.click()
-    await waitForToast(page, '已连好 WorkBuddy，在它的模型列表里选「fixture-model」')
+    await waitForToast(page, 'WorkBuddy 配置已保存，请在模型列表里选「fixture-model」')
     await expect(page.getByTestId('tool-workbuddy-source')).toHaveText('当前账号')
     const saves = () => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureExternalTool').map((entry) => entry.args))
     assert.deepEqual(await saves(), [['workbuddy', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture-model', automatic: true }]])
@@ -515,7 +731,7 @@ test('coming back to the window looks at a missing WorkBuddy alone, at most ever
     assert.equal(await looks(), 0)
     await page.clock.setFixedTime(new Date(start.getTime() + 2 * 60_000 + 1_000))
     await page.evaluate(() => window.dispatchEvent(new Event('focus')))
-    await waitForToast(page, '已连好 WorkBuddy，在它的模型列表里选「fixture-model」')
+    await waitForToast(page, 'WorkBuddy 配置已保存，请在模型列表里选「fixture-model」')
     assert.equal(await looks(), 1)
     await page.clock.setFixedTime(new Date(start.getTime() + 10 * 60_000))
     await page.evaluate(() => window.dispatchEvent(new Event('focus')))
@@ -834,6 +1050,43 @@ test('Antigravity switches both cards to the official account from the source ch
     assert.deepEqual(await switches(), [['official'], ['account']])
     await clean(page)
   } finally { await page.close() }
+})
+
+test('Antigravity protects an external configuration and restores both cards from the other menu', async () => {
+  const page = await open('antigravity=external')
+  try {
+    const desktop = page.getByTestId('tool-row-antigravity'), cli = page.getByTestId('tool-row-antigravityCli')
+    for (const row of [desktop, cli]) await expect(row).toContainText('外部配置')
+    await expect(page.getByTestId('tool-antigravity-primary')).toHaveText('接管配置')
+    await page.getByTestId('tool-antigravity-primary').click()
+    for (const row of [desktop, cli]) await expect(row).toContainText('当前账号')
+    await cli.getByRole('button', { name: 'Antigravity 命令行更多操作', exact: true }).click()
+    await page.getByTestId('tool-antigravityCli-restore').click()
+    for (const row of [desktop, cli]) await expect(row).toContainText('外部配置')
+    const calls = await page.evaluate(() => window.v2Test.calls.filter(({ method }) => /^(open|switch)Antigravity/.test(method)).map(({ method, args }) => [method, ...args]))
+    assert.deepEqual(calls, [['switchAntigravitySource', 'account'], ['switchAntigravitySource', 'restore']])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('Antigravity refreshes both cards after a late external edit or a failed cleanup', async () => {
+  for (const mode of ['changed', 'cleanupFailure']) {
+    const page = await open('antigravity=' + mode)
+    try {
+      const desktop = page.getByTestId('tool-row-antigravity'), cli = page.getByTestId('tool-row-antigravityCli')
+      await expect(desktop.getByTestId('tool-antigravity-source')).toHaveText('当前账号')
+      if (mode === 'changed') await page.getByTestId('tool-antigravity-primary').click()
+      else {
+        await page.getByTestId('tool-antigravity-source').click()
+        await page.getByTestId('tool-antigravity-source-official').click()
+      }
+      for (const row of [desktop, cli]) {
+        await expect(row).toContainText(mode === 'changed' ? '外部配置' : '切换未完成')
+        await expect(row).not.toContainText('官方账号')
+      }
+      await clean(page)
+    } finally { await page.close() }
+  }
 })
 
 test('opening Claude Desktop says it is preparing the program while it downloads, then opens', async () => {
@@ -1707,7 +1960,7 @@ test('the home recent card resumes the last conversation of that folder (#292)',
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'launchCli'))
     const calls = await page.evaluate(() => window.v2Test.calls)
     assert.deepEqual(calls.filter((entry) => entry.method === 'launchCli').map((entry) => entry.args),
-      [['claude', 'C:\\work\\my-app', 'resumeLast']])
+      [['claude', 'C:\\work\\my-app', 'resumeLast', 'claude:1']])
     // 目录是记录里现成的,不该再弹一次目录选择器。
     assert.equal(calls.some((entry) => entry.method === 'chooseWorkspace'), false)
     await clean(page)
@@ -1746,7 +1999,7 @@ test('the card menu lists earlier chats of that tool, one per folder, and resume
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'launchCli'))
     await expect(dialog).toHaveCount(0)
     const calls = await page.evaluate(() => window.v2Test.calls)
-    assert.deepEqual(calls.filter((entry) => entry.method === 'launchCli').map((entry) => entry.args), [['claude', 'C:\\work\\my-app', 'resumeLast']])
+    assert.deepEqual(calls.filter((entry) => entry.method === 'launchCli').map((entry) => entry.args), [['claude', 'C:\\work\\my-app', 'resumeLast', 'claude:1']])
     // 文件夹是记录里现成的，不再弹选择框。
     assert.equal(calls.some((entry) => entry.method === 'chooseWorkspace'), false)
     await clean(page)
@@ -1857,7 +2110,7 @@ test('the home recent card offers no resume for a tool that is not installed (�
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'launchCli'))
     const calls = await page.evaluate(() => window.v2Test.calls)
     assert.deepEqual(calls.filter((entry) => entry.method === 'launchCli').map((entry) => entry.args),
-      [['claude', 'C:\\work\\my-app', 'resumeLast']])
+      [['claude', 'C:\\work\\my-app', 'resumeLast', 'claude:1']])
     assert.equal(calls.some((entry) => entry.method === 'chooseWorkspace'), false)
     await clean(page)
   } finally { await page.close() }
@@ -2224,7 +2477,7 @@ test('home 接着聊 checks the newest records first and holds back when a newer
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'launchCli'))
     assert.equal(await homeReads(), reads + 2)
     assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'launchCli').map((entry) => entry.args)),
-      [['claude', 'C:\\work\\my-app', 'resumeLast']])
+      [['claude', 'C:\\work\\my-app', 'resumeLast', 'claude:6']])
     assert.equal(await page.getByTestId('home-recent-replaced').count(), 0)
     await clean(page)
   } finally { await page.close() }
@@ -3232,6 +3485,41 @@ test('the first-run card keeps the usual sentence for a folder the user picked (
 
 // D46（新手流程 N2、N5）：引导最后一步那颗「打开」以前一律弹选择窗口，首页第一次「打开」早就替他新建了。
 // 现在跟首页同一套；「打开」「进入首页」在底栏，「选择其他文件夹…」给想自己挑的人。
+test('guide runtime still requires Node for installed npm tools', async () => {
+  const page = await open('noNode=1')
+  try {
+    await page.getByTestId('home-guide').click()
+    await page.getByTestId('guide-route-claude').check()
+    await page.getByTestId('guide-next').click()
+    await expect(page.getByTestId('guide-node')).toBeEnabled()
+    await expect(page.getByTestId('guide-next')).toBeDisabled()
+    await clean(page)
+  } finally { await page.close() }
+})
+
+for (const route of ['codex', 'claude', 'grok']) test(`guide runtime opens installed standalone ${route} without npm`, async () => {
+  const page = await open('allInstalled=1&nativeCodex=1&nativeInstall=1&noNode=1')
+  try {
+    await page.getByTestId('home-guide').click()
+    await page.getByTestId(`guide-route-${route}`).check()
+    await page.getByTestId('guide-next').click()
+    assert.equal(await page.getByTestId('guide-node').count(), 0)
+    for (let step = 0; step < 2 && !await page.getByTestId('guide-open-tool').count(); step++) {
+      assert.equal(await page.getByTestId('guide-next').isEnabled(), true)
+      await page.getByTestId('guide-next').click()
+    }
+    assert.equal(await page.getByTestId('guide-open-tool').isEnabled(), true)
+    assert.equal(await page.getByTestId('guide-terminal-check').count(), route === 'grok' ? 1 : 0)
+    await page.getByTestId('guide-open-tool').click()
+    await page.waitForFunction(() => window.v2Test.calls.some(entry => entry.method === 'launchCli'))
+    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'launchCli').map(entry => entry.args[0])), [route])
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some(entry => ['installNodeRuntime', 'installCli'].includes(entry.method))), false)
+    await clean(page)
+  } finally {
+    await page.close()
+  }
+})
+
 async function guideReadyFor(page, route) {
   await page.getByTestId('home-guide').click()
   await page.getByTestId(`guide-route-${route}`).check()
@@ -3524,10 +3812,12 @@ test('a squeezed tool card shortens its status badge, never its button, and keep
     ['emptyWallet=1', 'claude', '前往充值', '余额为零'],
   ]
   for (const [query, tool, label, status] of cases) {
-    const page = await open(query)
+    // 首页分组后，默认已安装区只有三张卡。补上桌面工具，实际挤到四列再量。
+    const page = await open(`${query}&externalInstalled=1`)
     try {
       const row = page.getByTestId(`tool-row-${tool}`)
       await row.locator('.xm-tool-card-actions > .xm-btn').filter({ hasText: label }).waitFor()
+      await expect.poll(() => row.evaluate(card => card.parentElement.childElementCount)).toBeGreaterThanOrEqual(4)
       // 默认窗口，和最小窗口自动缩到 0.9 以后的实际大小。
       for (const viewport of [{ width: 1280, height: 820 }, { width: 1067, height: 622 }]) {
         await page.setViewportSize(viewport)
@@ -3559,6 +3849,39 @@ test('a squeezed tool card shortens its status badge, never its button, and keep
   }
 })
 // 主路卡点 F4：余额是 $0 时首页上面说要先充值，工具卡和大卡的主按钮也是「前往充值」；「打开」照样能点。
+test('an empty wallet sends an install request to recharge without starting the installer', async () => {
+  const page = await open('emptyWallet=1&emptyOrders=1')
+  try {
+    const install = page.getByTestId('tool-grok-primary')
+    await expect(install).toHaveText('充值后安装')
+    await install.click()
+    await expect(page.locator('[data-testid="account-tabs"] [aria-selected="true"]')).toHaveText('充值订阅')
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some(entry => entry.method === 'installCli')), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('an empty wallet after installation confirms configuration but makes no promise of paid use', async () => {
+  const page = await open()
+  try {
+    // 有余额才开始安装。等安装完成时额度已用尽，配置结果仍要说明余额状态。
+    await expect(page.getByTestId('home-balance')).toContainText('$12.40')
+    await page.evaluate(() => window.v2Test.holdNextInstall())
+    await page.getByTestId('tool-grok-primary').click()
+    await page.waitForFunction(() => window.v2Test.calls.some(entry => entry.method === 'installCli'))
+    await page.evaluate(() => window.v2Test.setBalance(0))
+    await page.getByTestId('home-balance-refresh').click()
+    await page.getByTestId('tool-claude-recharge').waitFor()
+    await page.evaluate(() => window.v2Test.releaseInstall())
+    const line = page.getByTestId('home-bootstrap-done')
+    await line.waitFor()
+    assert.equal(await line.innerText(), '已为 Grok CLI 配置密钥，余额为零')
+    await page.getByTestId('tool-grok-recharge').waitFor()
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter(({ method }) => method === 'launchCli' || method === 'probeCodexResponses').length), 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('an empty wallet turns the main button on the tool cards into 去充值 and keeps 打开 one click away', async () => {
   const page = await open('emptyWallet=1')
   try {
@@ -3724,7 +4047,7 @@ test('the home 重新安装 does not reinstall over a CLI from an official insta
     await page.getByTestId('tool-claude-reinstall').click()
     const dialog = page.getByTestId('managed-switch-confirm')
     await dialog.getByText('是否改用星芒安装的 Claude Code？', { exact: true }).waitFor()
-    assert.match(await dialog.innerText(), /再安装 1\.2\.3。/)
+    assert.match(await dialog.innerText(), /并安装 1\.2\.3。/)
     // 点「取消」什么都不动，卡片上也不冒出一句「正在安装」。
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
     await dialog.waitFor({ state: 'detached' })
@@ -3738,8 +4061,7 @@ test('the home 重新安装 does not reinstall over a CLI from an official insta
     await dialog.getByRole('button', { name: '改用星芒安装', exact: true }).click()
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
     assert.deepEqual(await switched(), [
-      { method: 'uninstallCli', args: ['claude', { reinstall: true }] },
-      { method: 'installCli', args: ['claude', '1.2.3'] },
+      { method: 'installCli', args: ['claude', '1.2.3', true] },
     ])
     await clean(page)
   } finally { await page.close() }
@@ -3755,7 +4077,7 @@ test('switching the official-installer Claude Code to the app asks first, then u
     const dialog = page.getByTestId('managed-switch-confirm')
     await update.click()
     await dialog.getByText('是否改用星芒安装的 Claude Code？', { exact: true }).waitFor()
-    assert.match(await dialog.innerText(), /星芒将先卸载原版本，再安装 2\.0\.0。工具配置、账号数据和历史记录将保留，之后可在星芒中一键更新。/)
+    assert.match(await dialog.innerText(), /星芒将先下载并校验安装包，再卸载原版本并安装 2\.0\.0。工具配置、账号数据和历史记录将保留，卸载开始后不能取消，若安装失败，原版本无法自动恢复。/)
     // 点「取消」什么都不动。
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
     await dialog.waitFor({ state: 'detached' })
@@ -3766,12 +4088,11 @@ test('switching the official-installer Claude Code to the app asks first, then u
     await update.click()
     await dialog.getByRole('button', { name: '改用星芒安装', exact: true }).click()
     await row.getByText('更新到 v2.0.0 · 正在卸载', { exact: true }).waitFor()
-    assert.deepEqual((await switched()).map((entry) => entry.method), ['uninstallCli'])
+    assert.deepEqual((await switched()).map((entry) => entry.method), ['installCli'])
     await page.evaluate(() => window.v2Test.releaseUninstall())
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
     assert.deepEqual(await switched(), [
-      { method: 'uninstallCli', args: ['claude', { reinstall: true }] },
-      { method: 'installCli', args: ['claude', '2.0.0'] },
+      { method: 'installCli', args: ['claude', '2.0.0', true] },
     ])
     await row.getByText('v2.0.0', { exact: false }).waitFor()
     assert.equal(await update.count(), 0)
@@ -3802,24 +4123,52 @@ test('the uninstall step of a switch to the app cannot be cancelled, and asking 
     await page.evaluate(() => window.v2Test.releaseUninstall())
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
     assert.deepEqual(await switched(), [
-      { method: 'uninstallCli', args: ['claude', { reinstall: true }] },
-      { method: 'installCli', args: ['claude', '2.0.0'] },
+      { method: 'installCli', args: ['claude', '2.0.0', true] },
     ])
     await clean(page)
   } finally { await page.close() }
 })
-test('a switch whose install fails after the uninstall reports the failure and offers a fresh install', async () => {
+test('native replacement cancellation refreshes the still installed source before reporting it', async () => {
   const page = await open('cliUpdate=1&nativeInstall=1')
   try {
-    await page.evaluate(() => {
-      window.v2Test.fail = 'installCli'
-      window.v2Test.failMessage = 'Claude Code 安装失败：npm 官方源：网络连接中断'
-    })
+    await page.evaluate(() => window.v2Test.holdNextInstall())
+    const { row, switched } = await startManagedSwitch(page)
+    await row.getByTestId('tool-claude-cancel').click()
+    await page.waitForFunction(() => window.v2Test.calls.some(entry => entry.method === 'cancelCliInstall'))
+    await page.evaluate(() => window.v2Test.releaseInstall('Claude Code 安装已取消'))
+    await row.getByTestId('tool-claude-update').waitFor()
+    await waitForToast(page, '换装已取消。检测到 Claude Code v1.2.3，请核对安装来源后再试。')
+    assert.equal((await switched()).length, 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('native replacement checks the resulting version without promising a rollback', async () => {
+  for (const wrong of [false, true]) {
+    const page = await open('cliUpdate=1&nativeInstall=1' + (wrong ? '&wrongVersion=1' : ''))
+    try {
+      await startManagedSwitch(page)
+      if (wrong) {
+        await expect(page.getByTestId('operation-error')).toContainText('安装结果与所选版本或来源不一致')
+        const subsequent = await page.evaluate(() => window.v2Test.calls.slice(window.v2Test.calls.findIndex(entry => entry.method === 'installCli')))
+        assert.equal(subsequent.some(entry => entry.method === 'configureManagedCliKeys'), false)
+      }
+      else await waitForToast(page, 'Claude Code 已更新到 v2.0.0')
+      assert.doesNotMatch(await page.evaluate(() => JSON.stringify(window.__v2Toasts.entries)), /里退回/)
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
+test('a switch whose install fails after the uninstall reports the failure and offers a fresh install', async () => {
+  const page = await open('cliUpdate=1&nativeInstall=1&switchWriteFailure=1')
+  try {
     const { row, switched } = await startManagedSwitch(page)
     const failure = page.getByTestId('operation-error')
     await failure.waitFor()
-    assert.match(await failure.innerText(), /网络连接中断/)
-    assert.deepEqual((await switched()).map((entry) => entry.method), ['uninstallCli', 'installCli'])
+    assert.match(await failure.innerText(), /未检测到 Claude Code.*重新安装/)
+    assert.doesNotMatch(await failure.innerText(), /不受影响|仍可正常使用/)
+    assert.deepEqual((await switched()).map((entry) => entry.method), ['installCli'])
     // 官方那份已经卸掉了：刷新后这一行变回「安装」，再点一次就好，不再挂着旧版本的「更新」。
     await row.getByRole('button', { name: '安装', exact: true }).waitFor()
     assert.equal(await row.getByTestId('tool-claude-update').count(), 0)
@@ -3834,8 +4183,7 @@ test('a switch goes on to install when the uninstall leaves old version files be
     await page.getByTestId('manual-uninstall-reason').getByText('可能仍有 Claude Code 在运行', { exact: false }).waitFor()
     await row.getByText('v2.0.0', { exact: false }).waitFor()
     assert.deepEqual(await switched(), [
-      { method: 'uninstallCli', args: ['claude', { reinstall: true }] },
-      { method: 'installCli', args: ['claude', '2.0.0'] },
+      { method: 'installCli', args: ['claude', '2.0.0', true] },
     ])
     await clean(page)
   } finally { await page.close() }
@@ -3889,7 +4237,7 @@ test('a switch stops before uninstalling when the uninstall is handed to another
   try {
     const { row, switched } = await startManagedSwitch(handOff)
     await waitForToast(handOff, '已打开卸载窗口，请在该窗口中完成卸载后，返回点击「重新检测」。')
-    assert.deepEqual(await switched(), [{ method: 'uninstallCli', args: ['claude', { reinstall: true }] }])
+    assert.deepEqual(await switched(), [{ method: 'installCli', args: ['claude', '2.0.0', true] }])
     // 官方那份在转交之前已经卸掉了：刷新一次，这一行不再挂着它的「更新」。
     await row.getByRole('button', { name: '安装', exact: true }).waitFor()
     assert.equal(await row.getByTestId('tool-claude-update').count(), 0)
@@ -3909,6 +4257,7 @@ test('a switch stops before uninstalling when the uninstall is handed to another
     assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'uninstallCli' || entry.method === 'installCli')), [])
     await row.getByTestId('tool-claude-update').waitFor()
     await page.context().setOffline(false)
+    await mockOnlineIfRequested(page)
     await clean(page)
   } finally { await page.close() }
 })
@@ -4075,6 +4424,8 @@ test('the home card being installed shows plain progress, a bar once there is a 
     assert.equal(await row.locator('.xm-tool-card-progress').count(), 0)
     await page.evaluate(() => window.v2Test.emit('onInstallProgress', { provider: 'grok', state: 'output', stage: 'download', message: '已下载 38%', percent: 38 }))
     await expect(row.locator('.xm-tool-card-progress')).toContainText('38%')
+    await expect(page.getByTestId('home-hero').locator('h2')).toHaveText('Grok CLI')
+    await expect(page.getByTestId('home-hero')).toContainText('38%')
     await row.getByTestId('tool-grok-cancel').click()
     await expect(row.getByTestId('tool-grok-cancel')).toHaveText('正在停止')
     await page.evaluate(() => window.v2Test.releaseInstall('安装已取消'))
@@ -4100,12 +4451,14 @@ test('an install that finishes while signed out keeps the welcome page and leave
     await page.getByRole('dialog', { name: '退出登录？', exact: true }).getByRole('button', { name: '退出登录', exact: true }).click()
     await page.getByTestId('welcome-login').waitFor()
     const scansBefore = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'scanSystem').length)
+    const writesAtLogout = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureManagedCliKeys').length)
     await page.evaluate(() => window.v2Test.releaseInstall())
-    // 装完那一轮最后才重新检测：等到它，要同步 Key 的话早就同步过了。
+    // 装完后仍要检测本地状态，退出的账号不再写入。
     await page.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'scanSystem').length > count, scansBefore)
     // 装完不替退出的那个账号同步 Key：那一轮只会被「账号已变化」拦下，还会把欢迎页换成未登录的首页。
     await expect(page.getByTestId('welcome-login')).toBeVisible()
     const writesBefore = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureManagedCliKeys').length)
+    assert.equal(writesBefore, writesAtLogout)
     await page.getByTestId('welcome-login').click()
     await page.getByTestId('login-account').fill('fixture-user')
     await page.getByTestId('login-password').fill('fixture-password')
@@ -4145,6 +4498,284 @@ test('uninstall is hidden when native status cannot safely remove the tool', asy
     await clean(page)
   } finally { await page.close() }
 })
+// 游客只能登录，登录后保留工具和准备步骤。安装必须等用户再次确认。
+async function signInBeforeGuideInstall(page) {
+  const button = page.getByTestId('guide-install')
+  const guide = page.getByTestId('start-guide')
+  const route = await guide.getAttribute('data-guide-route')
+  const installs = () => page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'installCli').length)
+  await expect(button).toHaveText('登录后安装')
+  await expect(page.getByTestId('guide-install-gate-note')).toHaveAttribute('data-gate', 'login')
+  await button.click()
+  await page.getByTestId('login-dialog').waitFor()
+  assert.equal(await installs(), 0)
+  await submitGuideLogin(page)
+  await expect(guide).toHaveAttribute('data-guide-route', route)
+  await expect(guide).toHaveAttribute('data-guide-step', 'prepare')
+  await expect(button).toHaveText('安装')
+  await expect(button).toBeEnabled()
+  assert.equal(await installs(), 0)
+}
+
+async function submitGuideLogin(page, identifier = 'fixture-user') {
+  await page.getByTestId('login-account').fill(identifier)
+  await page.getByTestId('login-password').fill('fixture-password')
+  await page.getByTestId('auth-agree').check()
+  await page.getByTestId('login-submit').click()
+  await page.getByTestId('login-dialog').waitFor({ state: 'hidden' })
+}
+
+test('first login inventory does not repeat a post-login configuration read when the first scan finishes late', async () => {
+  const page = await open('guest=1&holdFirstScan=1&otherVolume=1')
+  try {
+    await page.getByTestId('welcome-login').click()
+    await submitGuideLogin(page)
+    await page.getByTestId('guide-pause').click()
+    await page.waitForFunction(() => window.v2Test.calls.some(e => e.method === 'scanExternalClients' && !e.args[1]?.cachedOnly))
+    await page.evaluate(() => window.v2Test.releaseScan())
+    await page.waitForFunction(() => window.v2Test.calls.some(e => e.method === 'inspectAntigravity'))
+    await page.getByTestId('nav-chat').click()
+    await page.getByRole('navigation', { name: '做过的东西列表' }).waitFor()
+    const calls = await fixtureCalls(page, 'scanExternalClients')
+    assert.deepEqual(calls, [[false, { cachedOnly: true }], [false]])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('slow startup update does not gate first use or installed native tools', async () => {
+  for (const guest of [true, false]) {
+    const page = await open('startupUpdate=1&holdUpdate=1&noNode=1&nativeInstall=1&allInstalled=1' + (guest ? '&guest=1' : ''))
+    try {
+      await page.waitForFunction(() => window.v2Test.calls.some(e => e.method === 'runStartupUpdate'))
+      if (guest) {
+        await page.getByTestId('welcome-steps').click()
+        await page.getByTestId('guide-route-claude').check()
+        await page.getByTestId('guide-pause').click()
+      } else {
+        await guideReadyFor(page, 'claude')
+        await page.getByTestId('guide-open-tool').click()
+        await page.waitForFunction(() => window.v2Test.calls.some(e => e.method === 'launchCli'))
+      }
+      assert.equal((await fixtureCalls(page, 'runStartupUpdate')).length, 1)
+      assert.equal((await fixtureCalls(page, 'installNodeRuntime')).length, 0)
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
+test('dashboard reads wait for key preparation, survive a held scan and are shared on return', async () => {
+  const page = await open('guest=1&bootstrapPending=1&holdFirstScan=1')
+  const dashboards = () => page.evaluate(() => window.v2Test.calls.filter(e => e.method === 'getAccountDashboard').map(e => e.args[1]))
+  try {
+    await page.getByTestId('welcome-login').click()
+    await submitGuideLogin(page)
+    await page.waitForFunction(() => window.v2Test.calls.some(e => e.method === 'syncManagedCliKeys'))
+    const early = await dashboards()
+    await page.getByTestId('guide-pause').click()
+    await page.evaluate(() => window.v2Test.releaseBootstrap())
+    await expect(page.locator('.v2-home-week-bar > i')).toHaveCount(7)
+    assert.deepEqual(early, [])
+    const total = await page.locator('.v2-home-week-head > b').innerText()
+    await page.getByTestId('sidebar-account-open').click()
+    await expect(page.locator('.v2-acct-week-head > b')).toHaveText(total)
+    await page.getByRole('tab', { name: '用量账单' }).click()
+    await expect(page.locator('.v2-usage-chart-col')).toHaveCount(7)
+    await page.getByTestId('account-back').click()
+    await expect(page.locator('.v2-home-week-head > b')).toHaveText(total)
+    assert.deepEqual(await dashboards(), Array(7).fill('xm-account:17'))
+    await page.evaluate(() => window.v2Test.releaseScan())
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('day charts refresh together after spending, reconnecting and reopening the same account', async () => {
+  const page = await open('allInstalled=1', 'fixed')
+  const home = page.locator('.v2-home-week-head > b')
+  const overview = page.locator('.v2-acct-week-head > b')
+  const count = () => page.evaluate(() => window.v2Test.calls.filter(e => e.method === 'getAccountDashboard').length)
+  try {
+    await expect(page.locator('.v2-home-week-bar > i')).toHaveCount(7)
+    const before = await home.innerText()
+    await page.getByTestId('sidebar-account-open').click()
+    await expect(overview).toHaveText(before)
+    assert.equal(await count(), 7)
+    await page.evaluate(() => window.v2Test.addSpend(500_000))
+    await page.getByTestId('account-refresh').click()
+    await expect(overview).not.toHaveText(before)
+    const refreshed = await overview.innerText()
+    assert.equal(await count(), 8)
+    await page.getByTestId('account-back').click()
+    await expect(home).toHaveText(refreshed)
+    assert.equal(await count(), 8)
+
+    await setBrowserOnline(page, false)
+    await expect(home).toHaveCount(0)
+    await page.evaluate(async () => {
+      const session = await window.xingmang.getAccountSession()
+      window.v2Test.addSpend(500_000)
+      window.v2Test.emit('onAccountSessionChanged', session)
+    })
+    assert.equal(await count(), 8)
+    await setBrowserOnline(page, true)
+    await expect(page.locator('.v2-home-week-bar > i')).toHaveCount(7)
+    await expect(home).not.toHaveText(refreshed)
+    assert.equal(await count(), 9)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('guide bootstrap allows navigation and pause while sync is held, then finishes once', async () => {
+  const page = await open('guest=1&bootstrapPending=1')
+  try {
+    await page.getByTestId('welcome-login').click()
+    await submitGuideLogin(page)
+    await page.waitForFunction(() => window.v2Test.calls.some(entry => entry.method === 'syncManagedCliKeys'))
+    assert.equal(await page.getByTestId('guide-pause').isDisabled(), false)
+    await page.getByTestId('guide-route-grok').check()
+    await page.getByTestId('guide-next').click()
+    await page.getByTestId('guide-install').waitFor()
+    assert.equal(await page.getByTestId('guide-install').isDisabled(), true)
+    await page.getByTestId('guide-back').click()
+    await page.getByTestId('guide-route-chat').check()
+    await page.getByTestId('guide-pause').click()
+    await page.evaluate(() => window.v2Test.releaseBootstrap())
+    await connectedBadge(page, 'claude').waitFor()
+    const methods = await page.evaluate(() => window.v2Test.calls.map(entry => entry.method))
+    for (const name of ['syncManagedCliKeys', 'configureManagedCliKeys']) assert.equal(methods.filter(m => m === name).length, 1)
+    assert.equal(methods.includes('installCli'), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+for (const route of ['claude', 'chat', 'grok']) test(`guest handoff keeps ${route} even after previous guide completion`, async () => {
+  const page = await open('guest=1', false, () => localStorage.setItem('xingmang-v2-guide:xm-account:17', 'codexDesktop'))
+  try {
+    await page.getByTestId('welcome-steps').click()
+    await page.getByTestId(`guide-route-${route}`).check()
+    await page.getByTestId('guide-next').click()
+    if (route === 'grok') {
+      await signInBeforeGuideInstall(page)
+      await page.evaluate(() => window.v2Test.holdNextInstall())
+      await page.getByTestId('guide-install').click()
+      await page.waitForFunction(() => window.v2Test.calls.some(entry => entry.method === 'installCli'))
+      await page.evaluate(() => window.v2Test.emit('onInstallProgress', { provider: 'grok', state: 'output', stage: 'download', message: '已下载 98%', percent: 98 }))
+      await page.locator('.auth-install-ring-value').filter({ hasText: '98%' }).waitFor()
+      assert.equal(await page.locator('[data-phase="key"]').getAttribute('data-status'), 'pending')
+      assert.equal(await page.getByTestId('guide-pause').isDisabled(), true)
+      await page.evaluate(() => window.v2Test.releaseInstall())
+    } else {
+      await page.getByTestId('guide-next').click()
+      await page.getByTestId('guide-login').click()
+      await submitGuideLogin(page)
+      assert.equal(await page.getByTestId('start-guide').getAttribute('data-guide-step'), 'connect')
+      await page.getByTestId('guide-next').click()
+    }
+    assert.equal(await page.getByTestId('start-guide').getAttribute('data-guide-route'), route)
+    await page.locator('[data-guide-step="ready"]').waitFor()
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('guest handoff requires fresh confirmation for a foreign source and switches only once', async () => {
+  const page = await open('guest=1&existing=1&unknown=1&bootstrapPending=1')
+  try {
+    await page.getByTestId('welcome-steps').click()
+    await page.getByTestId('guide-route-codex').check()
+    for (let step = 0; step < 2; step++) await page.getByTestId('guide-next').click()
+    const button = page.getByTestId('guide-switch-account')
+    await button.click()
+    await page.getByTestId('login-cancel').click()
+    await button.click()
+    await submitGuideLogin(page)
+    await page.waitForFunction(() => window.v2Test.calls.some(entry => entry.method === 'syncManagedCliKeys'))
+    await page.evaluate(() => window.v2Test.releaseBootstrap())
+    await button.filter({ hasText: '改用 fixture-user' }).waitFor()
+    const switches = () => page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'switchAccountSource').length)
+    assert.equal(await switches(), 0)
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some(entry => entry.method === 'configureManagedCliKeys' && entry.args[0].providers.includes('codex'))), false)
+    await button.evaluate(element => { element.click(); element.click() })
+    await page.locator('[data-guide-step="ready"]').waitFor()
+    assert.equal(await switches(), 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('guest handoff cancellation cannot transfer a foreign switch to an unrelated login', async () => {
+  const page = await open('guest=1&existing=1&unknown=1')
+  try {
+    await page.getByTestId('welcome-steps').click()
+    await page.getByTestId('guide-route-codex').check()
+    for (let step = 0; step < 2; step++) await page.getByTestId('guide-next').click()
+    await page.getByTestId('guide-switch-account').click()
+    await page.getByTestId('login-cancel').click()
+    await page.getByTestId('guide-pause').click()
+    await page.getByTestId('welcome-login').click()
+    await submitGuideLogin(page)
+    await page.waitForFunction(() => window.v2Test.calls.some(entry => entry.method === 'configureManagedCliKeys'))
+    assert.equal(await page.getByTestId('start-guide').getAttribute('data-guide-route'), 'codexDesktop')
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some(entry => entry.method === 'switchAccountSource')), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('guest handoff cannot write after an account change during the switch preflight', async () => {
+  const page = await open('guest=1&existing=1&unknown=1')
+  try {
+    await page.getByTestId('welcome-steps').click()
+    await page.getByTestId('guide-route-codex').check()
+    for (let step = 0; step < 2; step++) await page.getByTestId('guide-next').click()
+    const button = page.getByTestId('guide-switch-account')
+    await button.click()
+    await submitGuideLogin(page)
+    await button.filter({ hasText: '改用 fixture-user' }).waitFor()
+    await page.evaluate(() => window.v2Test.holdNextConfigRead())
+    await button.click()
+    await page.evaluate(() => {
+      window.v2Test.emit('onAccountSessionChanged', { authenticated: true, account: { userId: 18, username: 'next-user', group: 'default', role: 1, quota: 100, usedQuota: 0 } })
+      window.v2Test.releaseConfigRead()
+    })
+    await page.getByTestId('guide-route-chat').waitFor()
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some(entry => entry.method === 'switchAccountSource')), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('guide leaves a held initial scan without scheduling a second scan', async () => {
+  const page = await open('guest=1&holdFirstScan=1')
+  try {
+    await page.getByTestId('welcome-steps').click()
+    await page.waitForFunction(() => window.v2Test.calls.some(entry => entry.method === 'scanSystem'))
+    await page.getByTestId('guide-route-claude').check()
+    await page.getByTestId('guide-next').click()
+    await page.getByTestId('guide-back').click()
+    await page.getByTestId('guide-route-grok').check()
+    await page.getByTestId('guide-pause').click()
+    await page.evaluate(() => window.v2Test.releaseScan())
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'scanSystem').length), 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('guest handoff refuses a switch if the displayed source changed before confirmation', async () => {
+  const page = await open('guest=1&existing=1&unknown=1')
+  try {
+    await page.getByTestId('welcome-steps').click()
+    await page.getByTestId('guide-route-codex').check()
+    for (let step = 0; step < 2; step++) await page.getByTestId('guide-next').click()
+    await page.getByTestId('guide-switch-account').click()
+    await submitGuideLogin(page)
+    const button = page.getByTestId('guide-switch-account').filter({ hasText: '改用 fixture-user' })
+    await button.waitFor()
+    // 模拟客户在别处改成官方账号。此时引导画面上仍是刚才那份外站配置。
+    await page.evaluate(() => window.xingmang.switchAccountSource('codex', 'official'))
+    await button.click()
+    await page.getByTestId('guide-error').waitFor()
+    assert.equal(await page.getByTestId('guide-retry').count(), 0)
+    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'switchAccountSource').map(entry => entry.args[1])), ['official'])
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('login synchronizes account Keys, configures installed tools, and route selection does not install', async () => {
   const page = await open('guest=1')
   try {
@@ -4447,6 +5078,52 @@ test('an edited configuration says so on the row and can be written back on requ
   } finally { await page.close() }
 })
 
+test('an early offline release before the vault answers does no tool work for a guest and leaves login usable', async () => {
+  const page = await open('guest=1&restoring=unknown&startupUpdate=1&holdUpdate=1')
+  try {
+    await page.getByText('正在恢复登录').first().waitFor()
+    await page.waitForFunction(() => window.v2Test.calls.some(entry => entry.method === 'runStartupUpdate'))
+    await page.evaluate(() => window.v2Test.emit('onAccountSessionChanged', { authenticated: false, account: null }))
+    await page.getByTestId('welcome-login').click()
+    await page.getByTestId('login-account').waitFor()
+    const calls = await page.evaluate(() => window.v2Test.calls.map(entry => entry.method))
+    assert.deepEqual(calls.filter(method => ['scanSystem', 'getConfig', 'scanExternalClients', 'syncManagedCliKeys', 'configureManagedCliKeys', 'installCli', 'loginAccount'].includes(method)), [])
+    assert.equal(calls.filter(method => method === 'runStartupUpdate').length, 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('an early offline release starts the toolbox only when the retrying account is known', async () => {
+  const page = await open('allInstalled=1&restoring=unknown&rendererRestored=1&startupUpdate=1')
+  try {
+    await page.getByText('正在恢复登录').first().waitFor()
+    assert.equal((await fixtureCalls(page, 'scanSystem')).length, 0)
+    await page.evaluate(() => window.v2Test.emit('onAccountSessionChanged', { authenticated: false, account: null, restoring: { account: { siteId: 'solov', userId: 17 }, retrying: true } }))
+    await page.getByText('暂时无法连接，登录状态已保留').first().waitFor()
+    await connectedBadge(page, 'claude').waitFor()
+    const calls = await page.evaluate(() => window.v2Test.calls.map(entry => entry.method))
+    assert.equal(calls.filter(method => method === 'scanSystem').length, 1)
+    assert.deepEqual(calls.filter(method => ['loginAccount', 'runStartupUpdate', 'downloadUpdate', 'installUpdate', 'syncManagedCliKeys', 'configureManagedCliKeys'].includes(method)), [])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('an early offline release followed by login reads the toolbox for the settled identity only', async () => {
+  const page = await open('allInstalled=1&restoring=unknown')
+  try {
+    await page.getByText('正在恢复登录').first().waitFor()
+    assert.equal((await fixtureCalls(page, 'scanSystem')).length, 0)
+    const before = (await fixtureCalls(page, 'getPlatformCapabilities')).length
+    await page.evaluate(() => window.v2Test.emit('onAccountSessionChanged', { authenticated: true, account: { userId: 17, username: 'fixture-user', group: 'default', role: 1, quota: 6_200_000, usedQuota: 0 } }))
+    await connectedBadge(page, 'claude').waitFor()
+    await page.waitForFunction(() => window.v2Test.calls.some(entry => entry.method === 'syncManagedCliKeys'))
+    assert.equal((await fixtureCalls(page, 'syncManagedCliKeys')).length, 1)
+    assert.equal((await fixtureCalls(page, 'getPlatformCapabilities')).length, before + 1)
+    assert.equal((await fixtureCalls(page, 'loginAccount')).length, 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // 开机账号恢复超过启动画面的等待上限：先进首页，这期间一行都不许说「配置已变更」；
 // 恢复成功只补读一次配置，不整页重来、不再扫描一遍。
 test('a slow startup restore opens the home page first and settles ownership after one config re-read', async () => {
@@ -4520,7 +5197,7 @@ test('the create page lists films and canvas projects in one column with convers
     assert.equal(await page.getByTestId('create-item-video-fixture-film-cat').textContent(), '橘猫回家2 个镜头 · 已生成 0 段')
     assert.equal(await page.getByTestId('create-item-video-fixture-film-sea').textContent(), '海边那条尚未编写分镜')
     assert.equal(await page.getByTestId('create-item-canvas-fixture-canvas-poster').textContent(), '双 11 主图画布项目')
-    assert.equal(await page.getByTestId('chat-conversation-search').getAttribute('placeholder'), '搜索做过的东西')
+    assert.equal(await page.getByTestId('chat-conversation-search').getAttribute('placeholder'), '搜索作品')
     assert.equal((await page.getByTestId('chat-conversation-new').textContent()).trim(), '新建')
 
     // 说一句话：这段对话排进同一列，在「今天」最前面。
@@ -4568,7 +5245,7 @@ test('a kind with nothing in it says so, and an account that never made anything
   try {
     await empty.getByTestId('nav-chat').click()
     await empty.getByTestId('chat-empty').waitFor()
-    assert.equal(await empty.getByTestId('chat-conversation-empty').textContent(), '暂无内容。请在右侧输入框中输入您的需求。')
+    assert.equal(await empty.getByTestId('chat-conversation-empty').textContent(), '开始创作后，作品会列在这里。')
     // 那排筛选按这个账号能做哪几类列，不看做没做过。
     assert.deepEqual(await empty.getByRole('group', { name: '只看哪一类', exact: true }).getByRole('button').allTextContents(), ['全部', '对话', '视频', '画布'])
     await clean(empty)
@@ -4748,6 +5425,26 @@ test('shot cards keep their text boxes equally wide whether the shot has a clip 
   } finally { await page.close() }
 })
 
+test('retries a failed video removal directly from the list without generating or opening another project', async () => {
+  const page = await openCreate('videoFilms=1')
+  try {
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('create-item-menu-video-fixture-film-cat').click()
+    await page.getByTestId('create-video-remove-fixture-film-cat').click()
+    await page.evaluate(() => { window.v2Test.fail = 'writeVideoStudioProjects' })
+    await page.getByTestId('create-video-remove-confirm').getByRole('button', { name: '删除', exact: true }).click()
+    const retry = page.getByTestId('create-video-retry-save')
+    await expect(retry).toBeVisible()
+    assert.equal(await page.evaluate(() => window.v2Test.videoFilms().ids.length), 2)
+    await page.evaluate(() => { window.v2Test.fail = '' })
+    await retry.click()
+    await expect(retry).toHaveCount(0)
+    assert.deepEqual(await page.evaluate(() => window.v2Test.videoFilms().ids), ['fixture-film-sea'])
+    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter(row => row.method === 'writeVideoStudioProjects' || row.method === 'generateAiVideo').map(row => row.args[0].remove)), [['fixture-film-cat'], ['fixture-film-cat']])
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('a film opens from the column into its workbench on the right, and is renamed and deleted from there', async () => {
   const page = await openCreate('videoFilms=1')
   try {
@@ -4837,7 +5534,7 @@ test('a video made in a conversation is priced from the account price list, join
     await page.getByTestId('nav-chat').click()
     await page.waitForFunction(() => document.querySelector('[data-testid=chat-model]')?.dataset.preparing === 'false')
     // 起始页那句带上了「做视频」。价目先不读：不做视频的客户不用白读一次。
-    await page.getByTestId('chat-empty').getByText('提问、写作、绘图、制作视频均可在下方输入框中完成，额度与工具共用同一账号。', { exact: true }).waitFor()
+    await page.getByTestId('chat-empty').getByText('对话、图片和短视频与工具共用额度。', { exact: true }).waitFor()
     assert.equal((await fixtureCalls(page, 'getAccountPriceList')).length, 0)
     await page.getByTestId('chat-mode').getByRole('button', { name: '视频生成', exact: true }).click()
     await page.waitForFunction(() => document.querySelector('[data-testid=chat-model]')?.dataset.model === 'grok-imagine-video-1.5')
@@ -5021,22 +5718,22 @@ test('a canvas project shows its name and when it was changed, opens in the canv
   } finally { await page.close() }
 })
 
-test('the start page offers a film and the canvas under the examples, and says only once that the three pages were merged', async () => {
+test('the start page offers a storyboard and the independent workshop, and says only once that the three pages were merged', async () => {
   const page = await openCreate('videoFilms=1&canvasProjects=1')
   try {
     await page.getByTestId('nav-chat').click()
     const intro = page.getByTestId('create-intro')
     await intro.getByText('聊天、画布和视频剪辑已合并至此页', { exact: true }).waitFor()
     // 后半句是融合第 3 步有了作品库以后加的。
-    await intro.getByText('历史对话、画布项目和视频草稿均已保留在左侧列表中。生成的图片和视频可在左下角「作品库」中查看。', { exact: true }).waitFor()
+    await intro.getByText('旧对话、画布和分镜保留在左侧，图片和视频收在「作品库」。', { exact: true }).waitFor()
     const empty = page.getByTestId('chat-empty')
-    await empty.getByRole('heading', { name: '今天想创作什么？', exact: true }).waitFor()
-    await empty.getByText('提问、写作、绘图、制作视频均可在下方输入框中完成，额度与工具共用同一账号。', { exact: true }).waitFor()
+    await empty.getByRole('heading', { name: '快速创作', exact: true }).waitFor()
+    await empty.getByText('对话、图片和短视频与工具共用额度。', { exact: true }).waitFor()
     // 标题下面三个入口（全面方案第 30 件，yoyo 11-28 回「功能名入口」）：出图、出视频、对话，按着的就是输入框下现在那一档。
     assert.deepEqual(await empty.getByTestId('chat-start-modes').getByRole('button').allTextContents(), ['图片生成描述生成 · 参考图编辑', '视频生成描述生成 · 图片转视频', '智能对话问答 · 写作 · 翻译 · 编程'])
-    await page.getByTestId('create-start').getByText('进阶创作', { exact: true }).waitFor()
-    assert.equal(await page.getByTestId('create-card-video').textContent(), '分镜视频分镜编写 · 分段生成 · 字幕合成')
-    assert.equal(await page.getByTestId('create-card-canvas').textContent(), '无限画布多图组合 · 精修 · 模板 · 角色一致独立窗口')
+    await page.getByTestId('create-start').getByText('创作工坊', { exact: true }).waitFor()
+    assert.equal(await page.getByTestId('create-card-video').textContent(), '分镜视频新建分镜，逐段剪辑')
+    assert.equal(await page.getByTestId('create-card-canvas').textContent(), '创作工坊无限画布独立窗口')
 
     // 画布那张卡开的是画布窗口。
     await page.getByTestId('create-card-canvas').click()
@@ -5092,20 +5789,20 @@ test('the start cards sit fully above the composer in a short window without cha
       const bottom = messages.getBoundingClientRect().bottom
       const cards = [...messages.querySelectorAll('.create-card')]
       return {
-        top: getComputedStyle(empty).paddingTop,
+        top: cards.every((card) => card.getBoundingClientRect().top >= messages.getBoundingClientRect().top),
         scrolled: messages.scrollTop,
         cards: cards.length,
         hidden: cards.filter((card) => card.getBoundingClientRect().bottom > bottom + 0.5).map((card) => card.dataset.testid),
       }
     })
-    assert.deepEqual(await layout(), { top: '28px', scrolled: 0, cards: 2, hidden: [] })
+    assert.deepEqual(await layout(), { top: true, scrolled: 0, cards: 2, hidden: [] })
     // 只改高、宽留在 1280：宽不到 1272 时侧栏要等 matchMedia 回调、React 重画才收成窄条，改完尺寸立刻量会量到
     // 「窗口已经窄了、侧栏还是 224」的那一瞬，正文窄、卡高，慢 runner 上 680 那一下就量成被挡（#2166、#2168 各红一次）。
     // 1366 × 768 的笔记本侧栏本来就是展开的，量这种才是要守的情形。
     for (const height of [740, 680]) {
       await page.setViewportSize({ width: 1280, height })
       const shown = await layout()
-      assert.deepEqual({ ...shown, top: undefined }, { top: undefined, scrolled: 0, cards: 2, hidden: [] }, `${height}px tall`)
+      assert.deepEqual(shown, { top: true, scrolled: 0, cards: 2, hidden: [] }, `${height}px tall`)
     }
     await clean(page)
   } finally { await page.close() }
@@ -5146,7 +5843,7 @@ test('the start page line stays on one line at the design size and in the small 
     await page.getByTestId('create-start').waitFor()
     const lead = page.getByTestId('chat-empty').locator('p').first()
     await lead.waitFor()
-    assert.equal(await lead.innerText(), '提问、写作、绘图、制作视频均可在下方输入框中完成，额度与工具共用同一账号。')
+    assert.equal(await lead.innerText(), '对话、图片和短视频与工具共用额度。')
     const lines = () => lead.evaluate((paragraph) => {
       const range = document.createRange()
       range.selectNodeContents(paragraph)
@@ -5160,9 +5857,7 @@ test('the start page line stays on one line at the design size and in the small 
   } finally { await page.close() }
 })
 
-// 起始页在三档之间切换（点上面三个入口或输入框下面的切换），以前整页上下跳：切到智能对话多出两行例句，把「进阶创作」那组卡
-// 往下推八十多像素；切到图片、视频输入框又高出一行，下面那排切换跟着往上跳（yoyo 11-30「撕裂感」）。现在例句不露时照样
-// 占着地方，出图、出视频的几项选择排在输入框同一行右边：三档的卡、输入框和下面那排一个像素都不挪，打了字也不挪。
+// 三档与短草稿共用编辑高度，灵感另开对话框，打开、退出也不挤动工坊与输入区。
 test('switching between the three start modes or typing moves neither the cards nor the composer', async () => {
   const page = await openCreate('chatImage=1&chatVideo=1')
   try {
@@ -5180,11 +5875,15 @@ test('switching between the three start modes or typing moves neither the cards 
     await page.getByTestId('chat-start-mode-image').click()
     await page.getByTestId('chat-image-size').waitFor()
     assert.deepEqual(await layout(), text, 'image')
-    // 出图时换成出图的例句（走查第 4 条「两档例句」），问答那组不在了，点不到、读屏软件也读不到；三档都排两行，所以上面的卡不挪。
+    // 快捷示例只放两句，全部灵感里保留该模式原来的六句。
     const examples = page.getByTestId('chat-empty').locator('.chat-empty-examples').getByRole('button')
     assert.equal(await page.getByTestId('chat-example-1').textContent(), '咖啡店新品海报，暖色调')
     assert.equal(await page.getByTestId('chat-example-1').isVisible(), true)
-    assert.equal(await examples.count(), 6)
+    assert.equal(await examples.count(), 2)
+    await page.getByTestId('chat-examples-all').click()
+    assert.equal(await page.getByTestId('chat-inspiration-dialog').locator('[data-testid^="chat-example-"]').count(), 6)
+    await page.keyboard.press('Escape')
+    await page.getByTestId('chat-inspiration-dialog').waitFor({ state: 'detached' })
     assert.equal(await page.getByTestId('chat-empty').getByRole('button', { name: '帮我把这段话改得更通顺' }).count(), 0)
     // 几项选择跟输入框在同一行。
     const sameRow = (testId) => page.evaluate((id) => {
@@ -5199,7 +5898,11 @@ test('switching between the three start modes or typing moves neither the cards 
     assert.equal(await sameRow('chat-video-seconds'), true)
     assert.equal(await page.getByTestId('chat-example-1').textContent(), '橘猫在窗台伸懒腰，镜头缓慢推近')
     assert.equal(await page.getByTestId('chat-example-1').isVisible(), true)
-    assert.equal(await examples.count(), 6)
+    assert.equal(await examples.count(), 2)
+    await page.getByTestId('chat-examples-all').click()
+    assert.equal(await page.getByTestId('chat-inspiration-dialog').locator('[data-testid^="chat-example-"]').count(), 6)
+    await page.keyboard.press('Escape')
+    await page.getByTestId('chat-inspiration-dialog').waitFor({ state: 'detached' })
     await page.getByTestId('chat-start-mode-text').click()
     await page.getByTestId('chat-example-1').waitFor()
     assert.deepEqual(await layout(), text, 'back to text')
@@ -5263,7 +5966,7 @@ test('a historical account gets conversations and canvas projects on the create 
     assert.deepEqual(await page.getByRole('group', { name: '只看哪一类', exact: true }).getByRole('button').allTextContents(), ['全部', '对话', '画布'])
     await page.getByTestId('create-start').waitFor()
     // No video models on this account: the start page keeps the sentence without 「做视频」 and the third mode is greyed out.
-    await page.getByTestId('chat-empty').getByText('提问、写作、绘图均可在下方输入框中完成，额度与工具共用同一账号。', { exact: true }).waitFor()
+    await page.getByTestId('chat-empty').getByText('对话和图片与工具共用额度。', { exact: true }).waitFor()
     const videoMode = page.getByTestId('chat-mode').getByRole('button', { name: '视频生成', exact: true })
     assert.equal(await videoMode.isDisabled(), true)
     assert.equal(await videoMode.getAttribute('title'), '当前账号不支持生成视频')
@@ -5575,18 +6278,20 @@ test('a video opened from the library is laid out at its own shape before it pla
     assert.equal(await detail.getByRole('alert').count(), 0)
 
     // 窗口矮的时候画面跟着变矮，不被弹窗压着裁掉：进度条在最下面，裁掉就看不到了。
-    await page.setViewportSize({ width: 1100, height: 620 })
-    await page.waitForFunction(() => {
-      const video = document.querySelector('[data-testid="create-library-player"]')
-      return video && Math.abs(video.getBoundingClientRect().width / video.getBoundingClientRect().height - 16 / 9) < 0.02 && video.getBoundingClientRect().height < 320
-    })
-    const holder = await detail.locator('.create-library-media').boundingBox()
-    const short = await player.boundingBox()
-    assert.ok(short.y >= holder.y - 0.5 && short.y + short.height <= holder.y + holder.height + 0.5, `player ${Math.round(short.height)} high in a holder ${Math.round(holder.height)} high`)
-    // 弹窗里不用滚，下面那一排按钮也还在窗口里。
-    assert.deepEqual(await detail.locator('.xm-dialog-body').evaluate((body) => body.scrollHeight - body.clientHeight), 0)
-    const footer = await detail.getByTestId('create-library-open-video').boundingBox()
-    assert.ok(footer.y + footer.height <= 620)
+    for (const viewport of [{ width: 1100, height: 620 }, { width: 960, height: 560 }]) {
+      await page.setViewportSize(viewport)
+      await page.waitForFunction(() => {
+        const video = document.querySelector('[data-testid="create-library-player"]')
+        return video && Math.abs(video.getBoundingClientRect().width / video.getBoundingClientRect().height - 16 / 9) < 0.02 && video.getBoundingClientRect().height < 320
+      })
+      const holder = await detail.locator('.create-library-media').boundingBox()
+      const short = await player.boundingBox()
+      assert.ok(short.y >= holder.y - 0.5 && short.y + short.height <= holder.y + holder.height + 0.5, `player ${Math.round(short.height)} high in a holder ${Math.round(holder.height)} high`)
+      // 弹窗里不用滚，下面那一排按钮也还在窗口里。
+      assert.deepEqual(await detail.locator('.xm-dialog-body').evaluate((body) => body.scrollHeight - body.clientHeight), 0)
+      const footer = await detail.getByTestId('create-library-open-video').boundingBox()
+      assert.ok(footer.y + footer.height <= viewport.height)
+    }
     await clean(page)
   } finally { await page.close() }
 })
@@ -5598,7 +6303,7 @@ test('the third start card joins clips picked from the library into a new film w
     await page.getByTestId('nav-chat').click()
     const card = page.getByTestId('create-card-clips')
     await card.waitFor()
-    assert.equal(await card.textContent(), '片段合成作品库片段 · 字幕 · 配乐本机合成，不产生费用')
+    assert.equal(await card.textContent(), '片段合成本机合成，不产生费用')
     await card.click()
     const picker = page.getByTestId('create-library-picker')
     await picker.getByRole('heading', { name: '选择片段', exact: true }).waitFor()
@@ -5633,7 +6338,7 @@ test('the third start card joins clips picked from the library into a new film w
       assert.equal(await shot.getByTestId(`video-shot-clip-remove-${index}`).textContent(), '不使用此片段')
     }
     // 一共多长照片段本身算：成片 10 秒、镜头那段 5 秒。
-    assert.equal(await page.getByTestId('video-shots').locator('header small').textContent(), '2 个镜头 · 共约 15 秒')
+    assert.equal(await page.getByTestId('video-shots').locator('header small').textContent(), '计划 2 个镜头 · 共约 15 秒')
     assert.equal((await fixtureCalls(page, 'generateAiVideo')).length, 0)
     await page.waitForFunction(() => window.v2Test.videoFilms().ids.length === 3)
     assert.equal(await page.locator('.chat-conversation-list .chat-conversation-select').first().textContent(), '雨夜街头的橘猫2 个镜头 · 已生成 2 段')
@@ -5739,6 +6444,46 @@ test('a shot takes its start picture or a ready-made clip from the library', asy
     await clean(page)
   } finally { await page.close() }
 })
+
+for (const project of [false, true]) {
+  test(`library renames refresh the loaded pages and open detail in ${project ? 'a project' : 'the account'}`, async () => {
+    const page = await openCreate('library=many&canvasProjects=1&canvasWorks=many')
+    try {
+      await serveLibraryPictures(page)
+      await page.getByTestId('nav-chat').click()
+      await page.getByTestId(project ? 'create-item-canvas-fixture-canvas-poster' : 'create-library-open').click()
+      const prefix = project ? 'create-canvas-works' : 'create-library'
+      const pane = page.getByTestId(project ? prefix : 'create-library-pane')
+      await pane.getByTestId(`${prefix}-grid`).waitFor()
+      for (const wanted of project ? [33] : [48, 68]) {
+        await pane.getByTestId(`${prefix}-more`).click()
+        await pane.locator('[data-testid^="create-library-item-"]').nth(wanted - 1).waitFor()
+      }
+      const ids = await libraryTiles(pane)
+      const selected = ids.at(-1)
+      const tile = (id) => pane.getByTestId(`create-library-item-${id}`)
+      await tile(selected).click()
+      const detail = page.getByTestId('create-library-detail')
+      await detail.waitFor()
+      const rename = (id, name) => page.evaluate(([assetId, name]) => window.v2Test.renameLibraryAsset(assetId, name), [id, name])
+      // 首屏完全没变，末页原地改名，数量也没变。
+      await rename(selected, '末页新名')
+      await detail.getByRole('heading', { name: '末页新名', exact: true }).waitFor({ timeout: 4000 })
+      assert.equal(await tile(selected).getAttribute('title'), '末页新名')
+      // 连续事件涉及首屏、中间和末尾。重读后不能收掉已经展开的分页或显示旧详情。
+      await rename(ids[0], '首件新名')
+      await rename(ids[24], '中间新名')
+      await rename(selected, '末页定稿')
+      await detail.getByRole('heading', { name: '末页定稿', exact: true }).waitFor({ timeout: 4000 })
+      assert.deepEqual(await libraryTiles(pane), ids)
+      for (const [id, title] of [[ids[0], '首件新名'], [ids[24], '中间新名'], [selected, '末页定稿']]) {
+        assert.equal(await tile(id).getAttribute('aria-label'), title)
+      }
+      assert.ok((await fixtureCalls(page, 'listAiLibrary')).every(([arg]) => arg.limit <= 60))
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
 
 test('the library pages through a long list and keeps what was loaded when it is read again', async () => {
   const page = await openCreate('library=many&videoFilms=library&chatVideo=1')
@@ -6013,7 +6758,7 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
   } finally { await page.close() }
 })
 
-test('Phase 4: chat video adds to canvas and video project opens losslessly in unified studio with 5A fallback', async () => {
+test('Phase 4: chat video adds to canvas and video project opens as a copy in unified studio with 5A fallback', async () => {
   const page = await openCreate('videoFilms=library&chatVideo=1&canvasProjects=1')
   try {
     await page.getByTestId('nav-chat').click()
@@ -6031,7 +6776,7 @@ test('Phase 4: chat video adds to canvas and video project opens losslessly in u
     await toasts.getByText('已新建画布项目「雨夜街头霓虹」，并将此视频添加到其素材库', { exact: true }).waitFor()
     assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'video', assetId: chatVideoAssetId, newProjectName: '雨夜街头霓虹' }])
 
-    // 决策 5A：视频项目顶栏提供「在创作工坊中打开」，无损转入统一创作工坊且保留原视频工程不删不改。
+    // 决策 5A：视频项目顶栏提供「在创作工坊中打开」，将工程副本转入创作工坊且保留原视频工程不删不改。
     await page.getByTestId('create-item-video-fixture-film-cat').click()
     await page.getByTestId('create-video-pane').waitFor()
     const openInStudio = page.getByTestId('create-video-open-canvas')
@@ -6042,7 +6787,10 @@ test('Phase 4: chat video adds to canvas and video project opens losslessly in u
     const [handoffCall] = (await fixtureCalls(page, 'openVideoProjectInCanvas')).at(-1)
     assert.equal(handoffCall.projectKey, 'fixture-film-cat')
     assert.equal(handoffCall.name, '橘猫回家')
-    assert.ok(Array.isArray(handoffCall.project.shots) && handoffCall.project.shots.length > 0)
+    assert.equal(handoffCall.project.shots.length, 2)
+    assert.equal(handoffCall.project.shots[0].clip.durationSeconds, 5)
+    assert.equal(handoffCall.project.shots[0].clip.assetId, libraryId('libvid-cat-'))
+    assert.equal(handoffCall.project.shots[1].clip, undefined)
     assert.equal(await page.getByTestId('create-video-name').textContent(), '橘猫回家')
     await page.getByTestId('create-item-video-fixture-film-cat').waitFor()
     await clean(page)
@@ -6172,7 +6920,7 @@ test('the home recent card resumes a conversation before the startup scan finish
     await resume.click()
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'launchCli'))
     const calls = await page.evaluate(() => window.v2Test.calls)
-    assert.deepEqual(calls.filter((entry) => entry.method === 'launchCli').map((entry) => entry.args), [['claude', 'C:\\work\\my-app', 'resumeLast']])
+    assert.deepEqual(calls.filter((entry) => entry.method === 'launchCli').map((entry) => entry.args), [['claude', 'C:\\work\\my-app', 'resumeLast', 'claude:1']])
     assert.equal(await page.getByTestId('home-cached-scan').count(), 1, '检测还没跑完就已经接上了')
     await page.evaluate(() => window.v2Test.releaseScan())
     await page.getByTestId('home-cached-scan').waitFor({ state: 'detached' })
@@ -6318,6 +7066,27 @@ test('an edited configuration can be kept as it is and stops asking', async () =
   } finally { await page.close() }
 })
 
+test('online retry only revisits failed Codex after login with missing Grok and successful Claude', async () => {
+  const page = await open('guest=1&retryCodex=1&missingConfig=1')
+  try {
+    await page.getByTestId('welcome-login').click()
+    await submitGuideLogin(page)
+    await page.getByTestId('guide-pause').click()
+    await page.getByTestId('home-bootstrap-result').waitFor()
+    await connectedBadge(page, 'claude').waitFor()
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('online'))
+      window.dispatchEvent(new Event('online'))
+    })
+    await connectedBadge(page, 'codex').waitFor()
+    const calls = await page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'configureManagedCliKeys').map(entry => entry.args[0].providers))
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[1], ['codex'])
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'syncManagedCliKeys').length), 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('partial Key configuration keeps successful tools and retries recoverably', async () => {
   const page = await open('guest=1&allInstalled=1&bootstrapPartial=1')
   try {
@@ -6404,7 +7173,7 @@ test('logging in with a detected never-configured WorkBuddy connects it once, no
         && after.some((entry) => entry.method === 'scanExternalClients' && entry.args[1] === undefined)
     })
     await page.evaluate(() => window.v2Test.releaseConfiguredModels('codex'))
-    await waitForToast(page, '已连好 WorkBuddy，在它的模型列表里选「fixture-model」')
+    await waitForToast(page, 'WorkBuddy 配置已保存，请在模型列表里选「fixture-model」')
     await expect(page.getByTestId('tool-workbuddy-source')).toHaveText('当前账号')
     const saves = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureExternalTool').map((entry) => entry.args))
     assert.deepEqual(saves, [['workbuddy', { credential: { kind: 'configured', provider: 'codex' }, model: 'fixture-model', automatic: true }]])
@@ -6414,7 +7183,7 @@ test('logging in with a detected never-configured WorkBuddy connects it once, no
   } finally { await page.close() }
 })
 
-test('Key bootstrap progress locks the guide until the account operation settles', async () => {
+test('Key bootstrap reports progress but only locks tool actions until the account operation settles', async () => {
   const page = await open('guest=1&bootstrapPending=1')
   try {
     await page.getByTestId('welcome-login').click()
@@ -6425,7 +7194,14 @@ test('Key bootstrap progress locks the guide until the account operation settles
     const guide = page.getByTestId('start-guide')
     await guide.getByText('正在同步账号专属密钥').waitFor()
     assert.equal(await guide.getAttribute('data-busy'), 'true')
-    assert.equal(await page.getByTestId('guide-route-claude').isDisabled(), true)
+    await page.getByTestId('guide-route-claude').check()
+    await page.getByTestId('guide-next').click()
+    await page.getByTestId('guide-next').click()
+    assert.equal(await guide.getAttribute('data-guide-step'), 'connect')
+    assert.equal(await page.getByTestId('guide-next').isDisabled(), true)
+    assert.equal(await page.getByTestId('guide-config').count(), 0)
+    await page.getByTestId('guide-back').click()
+    await page.getByTestId('guide-back').click()
     await page.evaluate(() => window.v2Test.releaseBootstrap())
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'configureManagedCliKeys'))
     await page.getByTestId('guide-route-claude').waitFor({ state: 'visible' })
@@ -6465,7 +7241,9 @@ test('installing a new CLI while signed in writes only that provider Key', async
     await page.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'configureManagedCliKeys').length > count, before)
     const calls = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureManagedCliKeys'))
     assert.deepEqual(calls.at(-1).args[0].providers, ['grok'])
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'syncManagedCliKeys').length), 1)
     await connectedBadge(page, 'grok').waitFor()
+    await waitForToast(page, 'Grok 已安装。请新开终端运行 grok --version，找不到命令或版本不符时可从星芒打开。')
     await clean(page)
   } finally { await page.close() }
 })
@@ -6477,7 +7255,7 @@ test('the all-done key line on home goes away by itself after the toast reading 
   try {
     await page.getByTestId('tool-row-grok').getByText('未安装').waitFor()
     await page.getByTestId('tool-grok-primary').click()
-    const done = page.getByTestId('home-bootstrap-done').filter({ hasText: '已为 Grok CLI 配置密钥，可直接使用' })
+    const done = page.getByTestId('home-bootstrap-done').filter({ hasText: '已为 Grok CLI 配置密钥，请打开试用' })
     await done.waitFor()
     // 19 个字：2400 + 7 × 200 毫秒。
     await done.waitFor({ state: 'detached', timeout: 10_000 })
@@ -6500,10 +7278,15 @@ test('an updated tool row stays on the running install until the rescan lands', 
     await page.evaluate(() => window.v2Test.holdNextScan())
     await update.click()
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
-    await row.getByText('安装完成，正在同步账号密钥并刷新状态').waitFor()
+    await row.getByText('安装完成，正在刷新工具状态').waitFor()
+    const afterInstall = await page.evaluate(() => window.v2Test.calls.slice(window.v2Test.calls.findIndex(entry => entry.method === 'installCli')))
+    assert.equal(afterInstall.some(entry => entry.method === 'configureManagedCliKeys'), false, '点名版本未核实前不能写配置')
     assert.equal(await update.count(), 0, '刷新落地之前不能把「更新」按钮放回来')
     assert.equal(await row.getByText('v1.2.3', { exact: false }).count(), 0, '刷新落地之前不能把旧版本号放回来')
-    await page.evaluate(() => window.v2Test.releaseScan())
+    await page.evaluate(() => { window.v2Test.holdNextConfigRead(); window.v2Test.releaseScan() })
+    await row.getByText('安装完成，正在同步账号密钥并刷新状态').waitFor()
+    assert.equal(await update.count(), 0)
+    await page.evaluate(() => window.v2Test.releaseConfigRead())
     await row.getByText('v2.0.0', { exact: false }).waitFor()
     assert.equal(await update.count(), 0, '装到最新版之后不该还挂着「更新」')
     await clean(page)
@@ -6520,12 +7303,14 @@ test('cancelling during the key sync after an install says the step can no longe
     await update.waitFor()
     await page.evaluate(() => window.v2Test.holdNextScan())
     await update.click()
+    await row.getByText('安装完成，正在刷新工具状态').waitFor()
+    await page.evaluate(() => { window.v2Test.holdNextConfigRead(); window.v2Test.releaseScan() })
     await row.getByText('安装完成，正在同步账号密钥并刷新状态').waitFor()
     await row.getByTestId('tool-claude-cancel').click()
     await waitForToast(page, '此步骤已无法取消。')
     assert.equal(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'cancelCliInstall').length), 0)
     await expect(row.getByTestId('tool-claude-cancel')).toHaveText('取消')
-    await page.evaluate(() => window.v2Test.releaseScan())
+    await page.evaluate(() => window.v2Test.releaseConfigRead())
     await row.getByText('v2.0.0', { exact: false }).waitFor()
     assert.equal(await row.getByTestId('tool-claude-cancel').count(), 0)
     await clean(page)
@@ -7574,6 +8359,71 @@ test('when auto changes the line while tools are open, they quietly follow it', 
     for (const provider of ['claude', 'codex']) assert.equal(new URL(providers[provider].actualBaseUrl).origin, 'https://xm.solov.cc', provider)
     assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'inspectRunningTools')), false, '不再问开没开')
     assert.equal(await page.getByText('连接线路').count(), 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('startup follows login generations but ignores a same-login refresh', async () => {
+  const page = await open()
+  try {
+    await settleStartupBootstrap(page)
+    await publishAccountChange(page, 'refresh')
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal((await fixtureCalls(page, 'syncManagedCliKeys')).length, 1)
+    for (const [index, action] of ['relogin', 'roundtrip'].entries()) {
+      await publishAccountChange(page, action)
+      await page.waitForFunction(n => window.v2Test.calls.filter(c => c.method === 'fillToolTemplateDefaults').length >= n, index + 2)
+      await settleStartupBootstrap(page)
+      assert.equal((await fixtureCalls(page, 'syncManagedCliKeys')).length, index + 2)
+    }
+    await clean(page)
+  } finally { await page.close() }
+})
+
+for (const [site, query] of [['xm', ''], ['api', '&apiPackage=1&sub2api=1']]) {
+  test(`login covers startup after route notification on ${site}`, async () => {
+    const page = await open('guest=1&autoRelay=pending&bootstrapPending=1&codexMissing=1' + query)
+    try {
+      await page.getByTestId('welcome-login').click()
+      await submitGuideLogin(page, site === 'api' ? 'same@example.test' : 'fixture-user')
+      await page.getByTestId('guide-pause').click()
+      await page.waitForFunction(() => window.v2Test.calls.some(c => c.method === 'syncManagedCliKeys'))
+      await page.evaluate(() => window.v2Test.releaseBootstrap())
+      await page.waitForFunction(() => window.v2Test.calls.some(c => c.method === 'reportRendererError' && c.args[0]?.context === 'account-bootstrap'))
+      await settleStartupBootstrap(page)
+      const scans = (await fixtureCalls(page, 'scanSystem')).length
+      const reads = (await fixtureCalls(page, 'getConfig')).length
+      await page.evaluate(() => {
+        window.v2Test.setRelayRoute({ line: 'primary', settled: true })
+        window.v2Test.emit('onRelayRouteChanged', undefined)
+      })
+      await page.waitForFunction(n => window.v2Test.calls.filter(c => c.method === 'getConfig').length >= n + 2, reads)
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      assert.equal((await fixtureCalls(page, 'syncManagedCliKeys')).length, 1)
+      assert.equal((await fixtureCalls(page, 'scanSystem')).length, scans)
+      assert.equal((await fixtureCalls(page, 'configureManagedCliKeys')).length, 1)
+      assert.equal((await fixtureCalls(page, 'fillToolTemplateDefaults')).length, 0)
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+test('tool outage and recovery agree with the shell while the device stays online', async () => {
+  const page = await open('routeOutage=1&autoRelay=pending')
+  try {
+    const banner = page.getByTestId('home-route-outage')
+    const status = page.getByTestId('shell-network-location')
+    await expect(banner).toContainText('AI 工具线路暂时连不上。请重新检测，或换个网络再试。')
+    await expect(banner).not.toContainText('管理工具已连上')
+    assert.equal(await status.innerText(), '工具线路异常')
+    await page.evaluate(() => {
+      window.v2Test.setRelayRoute({ line: 'primary', settled: true })
+      window.v2Test.emit('onRelayRouteChanged', undefined)
+    })
+    await expect(banner).toHaveCount(0)
+    await expect(status).toHaveText('本机在线')
+    await page.getByTestId('home-rescan').click()
+    await expect(banner).toHaveCount(0)
     await clean(page)
   } finally { await page.close() }
 })
@@ -8932,6 +9782,112 @@ test('a key from another site is named for the account and switched from the row
   } finally { await page.close() }
 })
 
+for (const theme of ['light', 'dark']) test('native policy conflict preserves settings and offers a local way out in ' + theme, async () => {
+  const page = await open('nativeConflict=1&allInstalled=1&theme=' + theme)
+  try {
+    for (const [tool, reason] of [['codex', 'profile'], ['codexDesktop', 'profile'], ['grok', 'allowed_models'], ['claude', 'CLAUDE_CODE_USE_BEDROCK']]) {
+      const card = page.getByTestId('tool-row-' + tool)
+      await expect(card).toContainText('设置冲突')
+      await expect(card).toContainText(reason)
+      assert.equal(await card.getByText('立即修复').count(), 0)
+      await card.getByRole('button', { name: '查看原因' }).click()
+      const dialog = page.getByTestId('config-dialog')
+      await expect(dialog.getByTestId('tool-config-conflict')).toContainText(reason)
+      for (const control of ['tool-save-reset', 'tool-switch-account', 'tool-save-config', 'tool-detect-models']) {
+        assert.equal(await dialog.getByTestId(control).count(), 0)
+      }
+      assert.equal(await dialog.evaluate((el) => el.scrollWidth > el.clientWidth + 1), false)
+      await dialog.getByRole('button', { name: '打开配置文件夹' }).click()
+      await dialog.getByTestId('tool-conflict-refresh').click()
+      await expect(dialog.getByTestId('tool-config-conflict')).toBeVisible()
+      await dialog.getByRole('button', { name: '关闭', exact: true }).last().click()
+      await expect(dialog).toHaveCount(0)
+    }
+    const calls = await page.evaluate(() => window.v2Test.calls)
+    assert.deepEqual(calls.filter((call) => call.method === 'openProviderConfigDirectory').map((call) => call.args[0]), ['codex', 'codex', 'grok', 'claude'])
+    assert.equal(calls.some((call) => ['configureManagedCliKeys', 'switchAccountSource', 'saveConfig', 'launchCli', 'launchCodexDesktop', 'checkToolModels'].includes(call.method)), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('native policy conflict refresh reopens normal configuration after a local edit without saving anything', async () => {
+  const page = await open('nativeConflict=1&allInstalled=1')
+  try {
+    const card = page.getByTestId('tool-row-grok')
+    await card.getByRole('button', { name: '查看原因' }).click()
+    const dialog = page.getByTestId('config-dialog')
+    await expect(dialog.getByTestId('tool-config-conflict')).toBeVisible()
+    await page.evaluate(async () => {
+      const config = await window.xingmang.getConfig()
+      delete config.providers.grok.configurationConflict
+      config.providers.grok.matchesRelay = true
+      window.xingmang.getConfig = async () => structuredClone(config)
+    })
+    await dialog.getByTestId('tool-conflict-refresh').click()
+    await expect(dialog.getByTestId('tool-config-conflict')).toHaveCount(0)
+    await expect(dialog.getByTestId('tool-save-config')).toBeVisible()
+    await expect(card).not.toContainText('设置冲突')
+    const calls = await page.evaluate(() => window.v2Test.calls)
+    assert.equal(calls.some((call) => ['configureManagedCliKeys', 'switchAccountSource', 'saveConfig', 'launchCli'].includes(call.method)), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('native policy conflict is actionable from the guide and does not offer an automatic switch', async () => {
+  const page = await open('nativeConflict=1&allInstalled=1')
+  try {
+    await page.getByTestId('home-guide').click()
+    await page.getByTestId('guide-route-grok').check()
+    await page.getByTestId('guide-next').click()
+    await page.getByTestId('guide-next').click()
+    await expect(page.getByTestId('guide-config-conflict')).toContainText('allowed_models')
+    await expect(page.getByTestId('guide-switch-account')).toHaveCount(0)
+    await expect(page.getByTestId('guide-open-tool')).toHaveCount(0)
+    await page.getByTestId('guide-config').click()
+    await expect(page.getByTestId('tool-config-conflict')).toBeVisible()
+    await page.getByTestId('config-dialog').getByRole('button', { name: '关闭', exact: true }).last().click()
+    await page.getByTestId('guide-pause').click()
+    await expect(page.getByTestId('start-guide')).toHaveCount(0)
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some((call) => ['switchAccountSource', 'configureManagedCliKeys', 'launchCli'].includes(call.method))), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('a trusted project model leaves the global selection and provider alone when opening the CLI', async () => {
+  const page = await open('projectModel=1')
+  try {
+    const row = page.getByTestId('tool-row-codex')
+    await expect(row).toContainText('项目另选了模型')
+    await row.getByRole('button', { name: '更多操作' }).click()
+    await page.getByRole('menuitem', { name: '配置…', exact: true }).click()
+    await expect(page.getByTestId('tool-project-model')).toContainText('全局模型')
+    await page.getByTestId('config-dialog').getByRole('button', { name: '取消', exact: true }).click()
+    await page.evaluate(() => {
+      window.xingmang.checkToolModels = async () => ({ status: 'unavailable', model: 'fixture-model', replacement: 'other' })
+    })
+    await page.getByTestId('tool-codex-primary').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((call) => call.method === 'launchCli'))
+    const calls = await page.evaluate(() => window.v2Test.calls.map((call) => call.method))
+    assert.equal(calls.includes('checkToolModels'), false)
+    assert.equal(calls.includes('saveConfig'), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('a foreign default provider with ChatGPT tokens never shows an official source or starts by itself', async () => {
+  const page = await open('customCodex=1')
+  try {
+    const row = page.getByTestId('tool-row-codex')
+    await expect(row).toContainText('无法打开')
+    assert.equal(await row.getByText('官方账号').count(), 0)
+    await row.getByRole('button', { name: '更多操作' }).click()
+    await page.getByRole('menuitem', { name: '配置…', exact: true }).click()
+    await expect(page.getByTestId('tool-foreign-key-note')).toContainText('配置备份')
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some((call) => ['switchAccountSource', 'configureManagedCliKeys', 'launchCli'].includes(call.method))), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // 2026-10-02 客户报的「无法加载组织设置」：Codex 自己读不了 config.toml。行上的「立即修复」按现在用的账号把读不了的
 // 那份重新生成（repair，主进程里跟「重置为初始状态」一样整份重建），不换来源。
 test('a Codex config Codex cannot read is reset from either Codex row on the current account', async () => {
@@ -9877,6 +10833,51 @@ test('balances poll every minute only while the window has focus, pause while hi
   } finally { await page.close() }
 })
 
+test('waking after a day offline refreshes the same account once without reinstalling or issuing keys', async () => {
+  const page = await open('allInstalled=1', true)
+  const balance = page.getByTestId('home-balance')
+  const counts = () => page.evaluate(() => {
+    const calls = window.v2Test.calls
+    return {
+      writes: calls.filter(c => ['installCli', 'installRuntime', 'configureManagedCliKeys', 'syncManagedCliKeys', 'generateAiImage', 'generateAiVideo'].includes(c.method)).map(c => c.method),
+      reads: calls.filter(c => c.method === 'getAccountBalance').length,
+    }
+  })
+  const show = value => page.evaluate(state => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state })
+    document.dispatchEvent(new Event('visibilitychange'))
+    if (state === 'visible') window.dispatchEvent(new Event('focus'))
+  }, value)
+  try {
+    await expect(balance).toContainText('$12.40')
+    await expect(page.locator('.v2-home-week-bar > i')).toHaveCount(7)
+    const initial = await counts()
+    await setBrowserOnline(page, false)
+    await show('hidden')
+    await page.evaluate(() => {
+      window.v2Test.fail = 'getAccountBalance'
+      window.v2Test.failMessage = 'ETIMEDOUT'
+    })
+    await page.clock.fastForward(36 * 60 * 60 * 1000)
+    const asleep = await counts()
+    assert.ok(asleep.reads <= initial.reads + 1, 'missed polls must not be replayed')
+    await page.evaluate(() => {
+      window.v2Test.fail = ''
+      window.v2Test.setBalance(7.25)
+    })
+    await setBrowserOnline(page, true)
+    await show('visible')
+    await setBrowserOnline(page, true)
+    await expect(balance).toContainText('$7.25')
+    await expect(page.locator('.v2-home-week-bar > i')).toHaveCount(7)
+    await page.clock.fastForward(3000)
+    const resumed = await counts()
+    assert.equal(resumed.reads, asleep.reads + 1)
+    assert.deepEqual(resumed.writes, initial.writes)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('consumption completion refreshes after two seconds and merges notifications only for the active account', async () => {
   const page = await open('sub2api=1', true)
   const reads = () => page.evaluate(() => window.v2Test.calls.filter((call) => call.method === 'getAccountBalance').length)
@@ -10044,6 +11045,182 @@ test('relogin on an expired saved account opens the login dialog on that account
     await page.getByRole('dialog', { name: '切换账号', exact: true }).getByTestId('account-add').click()
     await page.getByRole('heading', { name: '登录历史账号' }).waitFor()
     assert.equal(await page.getByTestId('login-account').inputValue(), 'user@example.test')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+async function publishAccountChange(page, kind) {
+  await page.evaluate(async action => {
+    // The fixture stores the last event verbatim. sameLogin describes just that event.
+    const { sameLogin: _refresh, ...initial } = await window.xingmang.getAccountSession()
+    const emit = value => window.v2Test.emit('onAccountSessionChanged', value)
+    if (action === 'refresh') emit({ ...initial, sameLogin: true })
+    else if (action === 'logout') emit({ authenticated: false, account: null })
+    else if (action === 'site') emit({ ...initial, siteId: 'solov-api', realmId: 'api-account' })
+    else {
+      if (action === 'roundtrip') emit({ ...initial, account: { ...initial.account, userId: 18, username: 'next-user' } })
+      emit(initial)
+    }
+  }, kind)
+}
+
+// Only resolve the synthetic reply. None of these held actions reach the host.
+async function holdAccountReply(page, method) {
+  await page.evaluate(name => {
+    window.pendingReplies = []
+    window.xingmang[name] = () => new Promise((resolve, reject) => {
+      window.pendingReplies.push((error) => error ? reject(new Error(error)) : resolve())
+    })
+  }, method)
+}
+async function returnAccountReply(page, index, error = '') {
+  await page.evaluate(async ([at, message]) => {
+    window.pendingReplies[at](message)
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+  }, [index, error])
+}
+
+for (const transfer of [true, false]) {
+  test('account change boundary drops old replies without unlocking the next ' + (transfer ? 'transfer' : 'key write'), async () => {
+    const page = await open('keyOptions=1')
+    try {
+      await page.getByTestId('tool-row-codex').waitFor()
+      if (transfer) await page.evaluate(() => {
+        const profile = Object.getOwnPropertyDescriptor(window.xingmang, 'getAccountProfile').value
+        window.xingmang.getAccountProfile = async () => ({ ...await profile(), affQuota: 2_000_000 })
+      })
+      await holdAccountReply(page, transfer ? 'transferAccountAffiliateQuota' : 'saveConfigWithAccountKey')
+      await page.getByTestId('sidebar-account-open').click()
+      const dialog = page.getByRole('dialog', { name: transfer ? /返利转入余额/ : /将「custom-key」写入 Codex CLI/ })
+      const submit = dialog.getByRole('button', { name: transfer ? '转入余额' : '写入并改用当前账号', exact: true })
+      async function start(count) {
+        await page.getByRole('tab', { name: transfer ? '邀请返利' : '密钥管理' }).click()
+        if (transfer) await page.getByTestId('account-invite-transfer').click()
+        else {
+          await page.getByRole('button', { name: '将密钥 custom-key 配置到工具' }).click()
+          await page.getByRole('menuitem', { name: /^Codex CLI/ }).click()
+        }
+        await submit.click()
+        await page.waitForFunction(expected => window.pendingReplies.length === expected, count)
+      }
+      await start(1)
+      await publishAccountChange(page, transfer ? 'relogin' : 'roundtrip')
+      await expect(dialog).toHaveCount(0)
+      await start(2)
+      await publishAccountChange(page, 'refresh')
+      await page.keyboard.press('Escape')
+      await page.mouse.click(4, 4)
+      const cancel = dialog.getByRole('button', { name: '取消' })
+      await expect(cancel).toBeDisabled()
+      await expect(dialog.getByLabel(transfer ? '转入金额（美元）' : '选择模型')).toBeDisabled()
+      await expect(dialog.getByRole('status').filter({ hasText: '正在' })).toBeVisible()
+      const reads = () => page.evaluate(() => window.v2Test.calls.filter(row => ['getConfig', 'getAccountProfile', 'getAccountSession'].includes(row.method)).length)
+      const before = await reads()
+      await returnAccountReply(page, 0)
+      assert.equal(await reads(), before)
+      assert.equal(await page.evaluate(() => window.__v2Toasts.entries.some(row => /已转入余额|密钥已写入工具配置/.test(row.text))), false)
+      await expect(submit).toBeDisabled()
+      await returnAccountReply(page, 1, '请求超时，请稍后重试')
+      await expect(dialog).toContainText('超时')
+      await expect(cancel).toBeEnabled()
+      await submit.click()
+      await page.waitForFunction(() => window.pendingReplies.length === 3)
+      if (transfer) {
+        await publishAccountChange(page, 'site')
+        await expect(dialog).toHaveCount(0)
+        await returnAccountReply(page, 2, '原账号转入失败')
+        await expect(page.locator('body')).not.toContainText('原账号转入失败')
+      } else {
+        await returnAccountReply(page, 2)
+        await waitForToast(page, '密钥已写入工具配置')
+        await expect(dialog).toHaveCount(0)
+      }
+      assert.equal(await page.evaluate(() => window.pendingReplies.length), 3)
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+for (const moment of ['logout', 'relogin during scan']) {
+  test('account change boundary stops an obsolete managed key replacement at ' + moment, async () => {
+    const page = await open('keyOptions=1')
+    try {
+      await page.getByTestId('tool-row-codex').waitFor()
+      await page.evaluate(() => {
+        const list = Object.getOwnPropertyDescriptor(window.xingmang, 'getAccountKeys').value
+        window.xingmang.getAccountKeys = async () => {
+          const result = await list()
+          result.keys[1].managedProvider = 'codex'
+          return result
+        }
+      })
+      await holdAccountReply(page, 'revokeAccountKey')
+      await page.getByTestId('sidebar-account-open').click()
+      await page.getByRole('tab', { name: '密钥管理' }).click()
+      await page.getByRole('button', { name: '密钥 custom-key 的更多操作' }).click()
+      await page.getByRole('menuitem', { name: '撤销密钥' }).click()
+      const dialog = page.getByRole('dialog', { name: /撤销「custom-key」/ })
+      await expect(dialog).toContainText('将立即写入新密钥')
+      await dialog.getByRole('button', { name: '撤销', exact: true }).click()
+      await page.waitForFunction(() => window.pendingReplies.length === 1)
+      if (moment === 'logout') {
+        await publishAccountChange(page, 'logout')
+        await page.getByTestId('welcome-login').waitFor()
+        const start = await page.evaluate(() => window.v2Test.calls.length)
+        await returnAccountReply(page, 0)
+        const business = await page.evaluate(at => window.v2Test.calls.slice(at).map(row => row.method), start)
+        assert.deepEqual(business.filter(name => ['getAccountKeys', 'configureManagedCliKeys', 'syncManagedCliKeys'].includes(name)), [])
+      } else {
+        const start = await page.evaluate(() => {
+          window.v2Test.holdNextScan()
+          return window.v2Test.calls.length
+        })
+        await returnAccountReply(page, 0)
+        await page.waitForFunction(at => window.v2Test.calls.slice(at).some(row => row.method === 'scanSystem'), start)
+        await publishAccountChange(page, 'relogin')
+        await page.evaluate(() => window.v2Test.releaseScan())
+        await expect(dialog).toHaveCount(0)
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+        assert.equal(await page.evaluate(at => window.v2Test.calls.slice(at).some(row => row.method === 'configureManagedCliKeys'), start), false)
+      }
+      assert.equal(await page.evaluate(() => window.__v2Toasts.entries.some(row => row.text.includes('已撤销'))), false)
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+test('account change boundary drops uninstall confirmations and retries but keeps accepted local jobs', async () => {
+  const page = await open('allInstalled=1')
+  try {
+    const dialog = page.getByRole('dialog', { name: '卸载 Grok CLI？', exact: true })
+    const start = async () => {
+      await page.getByTestId('tool-row-grok').getByRole('button', { name: '更多操作' }).click()
+      await page.getByRole('menuitem', { name: '卸载…', exact: true }).click()
+      await dialog.waitFor()
+    }
+    const submit = dialog.getByRole('button', { name: '卸载 Grok CLI', exact: true })
+    await start()
+    await publishAccountChange(page, 'refresh')
+    await expect(submit).toBeEnabled()
+    await publishAccountChange(page, 'roundtrip')
+    await expect(dialog).toHaveCount(0)
+    await start()
+    await page.evaluate(() => { window.v2Test.fail = 'uninstallCli' })
+    await submit.click()
+    const retry = page.getByTestId('operation-error-retry')
+    await retry.waitFor()
+    await publishAccountChange(page, 'relogin')
+    await expect(retry).toHaveCount(0)
+    await expect(dialog).toHaveCount(0)
+    await page.evaluate(() => { window.v2Test.fail = ''; window.v2Test.holdNextUninstall() })
+    await start()
+    await submit.click()
+    await page.waitForFunction(() => window.v2Test.calls.filter(row => row.method === 'uninstallCli').length === 2)
+    await publishAccountChange(page, 'site')
+    await page.evaluate(() => window.v2Test.releaseUninstall())
+    await page.locator('[data-testid="tool-row-grok"][data-installed="false"]').waitFor()
+    await waitForToast(page, 'Grok CLI 已卸载，配置已保留')
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter(row => row.method === 'uninstallCli').length), 2)
     await clean(page)
   } finally { await page.close() }
 })
@@ -11710,20 +12887,20 @@ test('the connection self-check reports every installed CLI on its own, and an u
     // 每个工具一行：行首图标、「工具：结论」；第二句（测了什么）收进「详情」，在这一行下面展开（第 10 批，代替原来的抽屉）。
     const claude = page.getByTestId('health-connection-result-claude')
     await claude.waitFor()
-    await expect(claude.locator('.v2-health-line-text')).toHaveText('Claude Code：连接正常，claude-opus-5 可以直接使用')
-    await expect(claude.getByRole('img', { name: '正常', exact: true })).toHaveClass(/is-ok/)
-    assert.equal(await claude.getByText('已用 claude-opus-5 发送一次最小请求').count(), 0)
+    await expect(claude.locator('.v2-health-line-text')).toHaveText('Claude Code：模型清单包含 claude-opus-5，未验证实际调用')
+    await expect(claude.getByRole('img', { name: '已核对清单', exact: true })).toHaveClass(/is-ok/)
+    assert.equal(await claude.getByText('已用配置中的密钥核对模型清单，未向 claude-opus-5 发送消息').count(), 0)
     const claudeToggle = page.getByTestId('health-connection-details-claude')
     await claudeToggle.click()
     await expect(claudeToggle).toHaveText('收起')
     await expect(claudeToggle).toHaveAttribute('aria-expanded', 'true')
-    await claude.getByTestId('health-connection-details').getByText('已用 claude-opus-5 发送一次最小请求', { exact: true }).waitFor()
+    await claude.getByTestId('health-connection-details').getByText('已用配置中的密钥核对模型清单，未向 claude-opus-5 发送消息', { exact: true }).waitFor()
     // 一次只展开一行。只读探测的结论要如实说出来，不能照 Claude 那句「发过一次最小请求」套。
     await page.getByTestId('health-connection-details-codex').click()
     await expect(claude.getByTestId('health-connection-details')).toHaveCount(0)
     await expect(claudeToggle).toHaveText('详情')
     await page.getByTestId('health-connection-result-codex').getByTestId('health-connection-details')
-      .getByText('已核对当前账号的可用模型清单，gpt-6-astra 在其中', { exact: true }).waitFor()
+      .getByText('已用配置中的密钥核对模型清单，未向 gpt-6-astra 发送消息', { exact: true }).waitFor()
     await page.getByTestId('health-connection-details-codex').click()
     await expect(page.getByTestId('health-connection-details')).toHaveCount(0)
     for (const provider of ['grok']) {
@@ -11889,8 +13066,8 @@ test('the self-check key layer rewrites the current account Key in place and re-
     const calls = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureManagedCliKeys'))
     assert.deepEqual(calls.at(-1).args[0].providers, ['claude'])
     // 写完自己再测一遍：用户不用回到页头再点一次「测试连接」。
-    await expect(claude.getByRole('img', { name: '正常', exact: true })).toHaveClass(/is-ok/)
-    await expect(claude.locator('.v2-health-line-text')).toHaveText('Claude Code：连接正常，claude-opus-5 可以直接使用')
+    await expect(claude.getByRole('img', { name: '已核对清单', exact: true })).toHaveClass(/is-ok/)
+    await expect(claude.locator('.v2-health-line-text')).toHaveText('Claude Code：模型清单包含 claude-opus-5，未验证实际调用')
     await clean(page)
   } finally { await page.close() }
 })
@@ -11993,6 +13170,32 @@ test('settings reopens the onboarding guide, and the interface tour replays unti
     await page.getByTestId('settings-start-guide').click()
     await page.getByTestId('start-guide').waitFor()
     assert.equal(await page.getByTestId('page-tutorial').count(), 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the interface tour follows a visible account switch or gives neutral guidance', async () => {
+  const page = await open()
+  try {
+    await openAboutSettings(page)
+    await page.getByTestId('settings-replay-tour').click()
+    const tour = page.getByTestId('shell-guide-tip')
+    const target = page.locator('[data-coach-target]')
+    const switches = page.locator('[data-testid^="tool-row-"] button.v2-source-chip')
+    await tour.waitFor()
+    await switches.first().waitFor()
+    assert.ok(await switches.count() >= 2)
+    await switches.first().evaluate(button => { button.hidden = true })
+    await tour.getByRole('button', { name: '下一步', exact: true }).click()
+    await expect(target.locator('button.v2-source-chip:not([hidden])')).toBeVisible()
+    await expect(tour).toContainText('切换')
+    await switches.evaluateAll(buttons => buttons.forEach(button => { button.disabled = true }))
+    await expect(tour).not.toContainText('切换')
+    await expect(tour).toBeVisible()
+    await expect(target).toHaveCount(1)
+    await switches.first().evaluate(button => { button.hidden = false; button.disabled = false })
+    await expect(target.locator('button.v2-source-chip:enabled')).toBeVisible()
+    await expect(tour).toContainText('切换')
     await clean(page)
   } finally { await page.close() }
 })
@@ -13381,7 +14584,7 @@ test('the smallest window at 110% fits the collapsed sidebar and shortens a long
       assert.ok(status.barOverflow <= 0, `${os}: the status bar overflows by ${status.barOverflow}px`)
       assert.ok(status.userWidth <= 220.5 && status.userCut, `${os}: the long email is shortened: ${JSON.stringify(status)}`)
       assert.deepEqual([status.userText, status.userTitle], [email, email], `${os}: the full email stays on hover`)
-      assert.deepEqual([status.network, status.networkCut], ['网络正常', false], `${os}: the network status is shown in full`)
+      assert.deepEqual([status.network, status.networkCut], ['本机在线', false], `${os}: the network status is shown in full`)
       await clean(page)
     } finally { await page.close() }
   }
@@ -13608,7 +14811,7 @@ test('a chat page opened while an import is still saving waits for it and keeps 
     await expect(page.getByTestId('page-chat')).toHaveAttribute('data-loading', 'true')
     assert.equal(await chatHistoryCalls(page, 'readAiChatHistory'), 1)
     await page.evaluate(() => window.v2Test.releaseChatHistoryRead())
-    await waitForToast(page, '已导入 1 个对话。')
+    await waitForToast(page, '已导入 1 个对话。已导入 1 条常用语。')
     await page.getByTestId('chat-conversation-from-old-computer').waitFor()
     // 「常用的话」跟聊天记录一起搬过来（Fable 第二轮 Q7）。
     await page.getByTestId('chat-phrases-open').click()
@@ -13635,7 +14838,7 @@ test('the chat page on screen when an import lands reads it again instead of sav
     await input.fill('导入前打的字')
     await expect.poll(() => page.evaluate(() => window.v2Test.chatHistory().index)).toContain('导入前打的字')
     await page.evaluate(() => window.v2Test.releaseImport())
-    await waitForToast(page, '已导入 1 个对话。')
+    await waitForToast(page, '已导入 1 个对话。已导入 1 条常用语。')
     await page.getByTestId('chat-conversation-from-old-computer').waitFor()
     await expect(input).toHaveValue('导入前打的字')
     await input.fill('导入后接着打')
@@ -13652,7 +14855,7 @@ test('a second import brings over what the old computer said after the first one
     await page.getByTestId('tool-row-claude').waitFor()
     const settings = await openSettingsGroup(page, '备份迁移')
     await settings.getByTestId('settings-transfer-import').click()
-    await waitForToast(page, '已导入 1 个对话。')
+    await waitForToast(page, '已导入 1 个对话。已导入 1 条常用语。')
     await settings.getByTestId('settings-transfer-import').click()
     await waitForToast(page, '1 个对话已更新为文件中的内容。')
     await page.getByTestId('nav-chat').click()
@@ -13691,7 +14894,7 @@ test('moving to a new computer asks whether to bring the works, and brings them 
     assert.deepEqual(await exportCalls(), [false, true])
 
     await settings.getByTestId('settings-transfer-import').click()
-    await waitForToast(page, '已导入 1 个对话。已导入 120 件作品，另有 8 件已存在于本机。')
+    await waitForToast(page, '已导入 1 个对话。已导入 1 条常用语。已导入 120 件作品，另有 8 件已存在于本机。')
     assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'importAppWorks').map((entry) => entry.args)), [['fixture-works-token']])
     await clean(page)
   } finally { await page.close() }
@@ -13713,7 +14916,7 @@ test('moving to a new computer brings the canvas projects along with the works',
     await settings.getByText('已保存至「星芒数据导出-2026-11-22」文件夹，包含 128 件作品、3 个画布项目及设置。请将整个文件夹复制到新电脑，在此点击「导入」并选择其中的「星芒聊天记录与设置」文件。', { exact: true }).waitFor()
 
     await settings.getByTestId('settings-transfer-import').click()
-    await waitForToast(page, '已导入 1 个对话。已导入 120 件作品，另有 8 件已存在于本机。已导入 3 个画布项目，另有 1 个已存在于本机。')
+    await waitForToast(page, '已导入 1 个对话。已导入 1 条常用语。已导入 120 件作品，另有 8 件已存在于本机。已导入 3 个画布项目，另有 1 个已存在于本机。')
     assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'importAppWorks').map((entry) => entry.args)), [['fixture-works-token']])
     await clean(page)
   } finally { await page.close() }
@@ -13725,7 +14928,7 @@ test('a moved file without its works and canvas projects folders says both staye
     await page.getByTestId('tool-row-claude').waitFor()
     const settings = await openSettingsGroup(page, '备份迁移')
     await settings.getByTestId('settings-transfer-import').click()
-    await waitForToast(page, '已导入 1 个对话。未在文件所在位置找到「作品」和「画布项目」文件夹，作品和画布项目未导入。请将导出的整个文件夹复制到本机后再次导入。')
+    await waitForToast(page, '已导入 1 个对话。已导入 1 条常用语。未在文件所在位置找到「作品」和「画布项目」文件夹，作品和画布项目未导入。请将导出的整个文件夹复制到本机后再次导入。')
     assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'importAppWorks').length), 0)
     await clean(page)
   } finally { await page.close() }
@@ -13740,7 +14943,7 @@ test('pictures in a moved conversation show again when the works came along, and
     await page.getByTestId('tool-row-claude').waitFor()
     let settings = await openSettingsGroup(page, '备份迁移')
     await settings.getByTestId('settings-transfer-import').click()
-    await waitForToast(page, '已导入 1 个对话。已导入 120 件作品，另有 8 件已存在于本机。')
+    await waitForToast(page, '已导入 1 个对话。已导入 1 条常用语。已导入 120 件作品，另有 8 件已存在于本机。')
     await page.getByTestId('nav-chat').click()
     await page.getByTestId('chat-conversation-from-old-computer').click()
     const reply = page.getByTestId('chat-message-old-picture')
@@ -13754,10 +14957,10 @@ test('pictures in a moved conversation show again when the works came along, and
       .map((item) => [item.assets?.map((asset) => asset.assetId) ?? [], item.content]))
     await settings.getByTestId('settings-transfer-export').click()
     await ask.getByTestId('settings-transfer-works-include').click()
-    await settings.getByText('已保存至「星芒数据导出-2026-11-22」文件夹，包含 1 个对话、128 件作品及设置。请将整个文件夹复制到新电脑，在此点击「导入」并选择其中的「星芒聊天记录与设置」文件。', { exact: true }).waitFor()
+    await settings.getByText('已保存至「星芒数据导出-2026-11-22」文件夹，包含 1 个对话、1 条常用语、128 件作品及设置。请将整个文件夹复制到新电脑，在此点击「导入」并选择其中的「星芒聊天记录与设置」文件。', { exact: true }).waitFor()
     await settings.getByTestId('settings-transfer-export').click()
     await ask.getByTestId('settings-transfer-works-skip').click()
-    await settings.getByText('已保存「星芒聊天记录与设置-2026-11-22.json」，包含 1 个对话及设置。复制到新电脑后，请在此点击「导入」。', { exact: true }).waitFor()
+    await settings.getByText('已保存「星芒聊天记录与设置-2026-11-22.json」，包含 1 个对话、1 条常用语及设置。复制到新电脑后，请在此点击「导入」。', { exact: true }).waitFor()
     assert.deepEqual(await exportedPicture(), [[['p'.repeat(43)], '画好了'], [[], '画好了\n\n[图片未随记录迁移]']])
     await clean(page)
   } finally { await page.close() }
@@ -13769,7 +14972,7 @@ test('a moved conversation says its picture stayed behind when the works folder 
     await page.getByTestId('tool-row-claude').waitFor()
     const settings = await openSettingsGroup(page, '备份迁移')
     await settings.getByTestId('settings-transfer-import').click()
-    await waitForToast(page, '已导入 1 个对话。未在文件所在位置找到「作品」文件夹，作品未导入。请将导出的整个文件夹复制到本机后再次导入。')
+    await waitForToast(page, '已导入 1 个对话。已导入 1 条常用语。未在文件所在位置找到「作品」文件夹，作品未导入。请将导出的整个文件夹复制到本机后再次导入。')
     assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'importAppWorks').length), 0)
     await page.getByTestId('nav-chat').click()
     await page.getByTestId('chat-conversation-from-old-computer').click()
@@ -13789,7 +14992,7 @@ test('moving to a new computer brings the standing instructions along and says w
     await page.getByTestId('tool-row-claude').waitFor()
     let settings = await openSettingsGroup(page, '备份迁移')
     await settings.getByTestId('settings-transfer-import').click()
-    await waitForToast(page, '已导入 1 个对话及设置。给 AI 的长期嘱咐已导入，但部分工具未能写入，请在「设置 › 工具管理」中再次保存。')
+    await waitForToast(page, '已导入 1 个对话及设置。给 AI 的长期嘱咐已导入，但部分工具未能写入，请在「设置 › 工具管理」中再次保存。已导入 1 条常用语。')
     const calls = await page.evaluate(() => window.v2Test.calls)
     assert.deepEqual(calls.filter((entry) => entry.method === 'saveStandingInstructions').map((entry) => entry.args), [['回答请尽量简洁。']])
     settings = await openSettingsGroup(page, '工具管理')
@@ -13812,7 +15015,7 @@ test('moving to a new computer asks before replacing standing instructions writt
     await settings.getByTestId('settings-transfer-import').click()
     await expect(ask).toContainText('以下设置在本机已修改，与文件中的不同：给 AI 的长期嘱咐。')
     await ask.getByTestId('settings-transfer-keep').click()
-    await waitForToast(page, '已导入 1 个对话。')
+    await waitForToast(page, '已导入 1 个对话。已导入 1 条常用语。')
     assert.deepEqual(await saved(), [])
     await settings.getByTestId('settings-transfer-import').click()
     await ask.getByTestId('settings-transfer-overwrite').click()
@@ -13823,6 +15026,34 @@ test('moving to a new computer asks before replacing standing instructions writt
 })
 
 // D41：聊天页藏在设置页后面照样收回复。以前「导入」一点就把聊天页卸下，正在回复的那条被掐断，页面上什么也不说。
+test('import leaves a background video composition mounted and unlocks after its read fails', async () => {
+  const page = await openCreate('chatImport&library=1&videoFilms=compose')
+  try {
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('create-item-video-fixture-film-cat').click()
+    await page.getByTestId('video-compose').click()
+    await expect.poll(() => chatHistoryCalls(page, 'readAiVideoClipRange')).toBe(1)
+    const settings = await openSettingsGroup(page, '备份迁移')
+    const capsule = page.getByTestId('sidebar-background-task')
+    await expect(capsule).toHaveAccessibleName(/正在合成视频成片/)
+    await settings.getByTestId('settings-transfer-import').click()
+    await expect(settings.locator('.v2-business-notice.is-error')).toContainText('视频正在合成，请待合成结束后再导入。', { timeout: 4000 })
+    assert.equal(await chatHistoryCalls(page, 'importAppData'), 0)
+    await capsule.click()
+    await expect(page.getByTestId('video-compose-stop')).toBeVisible()
+    await page.evaluate(() => window.dispatchEvent(new Event('fixture-fail-compose')))
+    await expect(page.getByTestId('video-error')).toContainText('本地测试片段读取失败')
+    await expect(page.getByTestId('video-compose')).toBeEnabled()
+    assert.equal(await chatHistoryCalls(page, 'readAiVideoClipRange'), 1)
+    const retry = await openSettingsGroup(page, '备份迁移')
+    await expect(capsule).toHaveCount(0)
+    await retry.getByTestId('settings-transfer-import').click()
+    await waitForToast(page, '已导入 1 个对话。已导入 1 条常用语。')
+    assert.equal(await chatHistoryCalls(page, 'importAppData'), 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('importing while the chat is still replying waits for the reply instead of cutting it off', async () => {
   const page = await open('chatImport')
   try {
@@ -13844,8 +15075,2534 @@ test('importing while the chat is still replying waits for the reply instead of 
     await page.getByTestId('chat-send').waitFor()
     settings = await openSettingsGroup(page, '备份迁移')
     await settings.getByTestId('settings-transfer-import').click()
-    await waitForToast(page, '已导入 1 个对话。')
+    await waitForToast(page, '已导入 1 个对话。已导入 1 条常用语。')
     await expect(notice).toHaveCount(0)
     await clean(page)
   } finally { await page.close() }
+})
+
+// 安装器只成功一次，最后读状态的那一步失败。切走再回来，也只允许重读。
+for (const [id, method, query] of [
+  ['claude', 'installCli', 'emptyTools=1'], ['codex', 'installCli', 'codexMissing=1'], ['grok', 'installCli', ''],
+  ['codexDesktop', 'installCodexDesktop', 'emptyTools=1'], ['claudeDesktop', 'installExternalClient', ''],
+  ['antigravityCli', 'installAntigravity', 'antigravity=missing'], ['antigravity', 'installAntigravity', 'antigravity=missing'],
+]) {
+  test(`B02 only rechecks ${id} after setup completed but detection failed`, async () => {
+    const page = await open('failInstallCheck=1&' + query)
+    try {
+      const row = page.getByTestId('tool-row-' + id)
+      const button = row.getByRole('button', { name: '安装', exact: true })
+      await expect(button).toBeEnabled()
+      await button.evaluate((element) => { element.click(); element.click() })
+      const retry = row.getByRole('button', { name: '重新检测', exact: true })
+      await expect(retry).toBeEnabled({ timeout: 2500 })
+      await expect(page.getByTestId('operation-error')).toHaveCount(0)
+      await expect(row).not.toContainText('没装上')
+      await page.getByTestId('nav-settings').click()
+      await page.getByTestId('page-settings').waitFor()
+      await page.getByTestId('nav-home').click()
+      const count = () => page.evaluate(() => window.v2Test.calls.filter(entry => ['installCli', 'installCodexDesktop', 'installExternalClient', 'installAntigravity', 'configureManagedCliKeys', 'configureExternalTool'].includes(entry.method)).map(entry => entry.method))
+      const before = await count()
+      assert.equal(before.filter(name => name === method).length, 1)
+      await retry.click()
+      await expect(row.getByRole('button', { name: /^(打开|确认连接)$/ })).toBeEnabled()
+      assert.deepEqual(await count(), before)
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+test('B02 leaves a genuine installer failure retryable', async () => {
+  const page = await open()
+  try {
+    await page.getByTestId('tool-grok-primary').waitFor()
+    await page.evaluate(() => { window.v2Test.fail = 'installCli' })
+    await page.getByTestId('tool-grok-primary').click()
+    await expect(page.getByTestId('operation-error')).toContainText('本地测试操作失败')
+    await page.evaluate(() => { window.v2Test.fail = '' })
+    await page.getByTestId('operation-error-retry').click()
+    await expect(page.getByTestId('tool-grok-primary')).toHaveText('打开')
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'installCli').length), 2)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('B06 macOS checks an existing Codex desktop app without a no-op reinstall', async () => {
+  const page = await open('os=mac&desktopOnly=1')
+  try {
+    await page.getByTestId('tool-row-codexDesktop').getByRole('button', { name: /更多操作/ }).click()
+    await expect(page.getByTestId('tool-codexDesktop-configure')).toBeVisible()
+    assert.equal(await page.getByTestId('tool-codexDesktop-reinstall').count(), 0)
+    const before = await page.evaluate(() => window.v2Test.calls.length)
+    await page.getByTestId('tool-codexDesktop-check-update').click()
+    await page.waitForFunction(n => window.v2Test.calls.slice(n).some(entry => entry.method === 'scanSystem' && entry.args[0]), before)
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some(entry => entry.method === 'installCodexDesktop')), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('B08 waits for late Antigravity results before announcing an unchanged inventory', async () => {
+  const page = await open('antigravity=missing')
+  try {
+    await page.getByTestId('tool-antigravityCli-primary').waitFor()
+    await page.evaluate(() => {
+      window.xingmang.inspectAntigravity = () => new Promise(resolve => {
+        window.releaseAgy = () => resolve({ supported: true, cliInstalled: true, desktopInstalled: false, configured: true })
+      })
+    })
+    await page.getByTestId('home-rescan').click()
+    await page.waitForFunction(() => Boolean(window.releaseAgy))
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    await page.evaluate(() => window.releaseAgy())
+    await expect(page.getByTestId('tool-antigravityCli-primary')).toHaveText('打开')
+    assert.doesNotMatch(await page.evaluate(() => JSON.stringify(window.__v2Toasts.entries)), /工具和运行环境无变化/)
+    await page.getByTestId('home-rescan').click()
+    await page.evaluate(() => window.releaseAgy())
+    await waitForToast(page, '安装检查完成，工具和运行环境无变化')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('B09 distinguishes Claude login without email from unknown and signed out', async () => {
+  for (const [mode, label] of [['present', '已登录'], ['unknown', '登录状态未确认'], ['absent', '待登录']]) {
+    const page = await open('claudeLogin=' + mode)
+    try {
+      await page.getByRole('button', { name: 'Claude Code 更多操作', exact: true }).click()
+      await page.getByTestId('tool-claude-configure').click()
+      await expect(page.locator('.v2-official-summary')).toContainText(label, { timeout: 2500 })
+      if (mode !== 'absent') await expect(page.locator('.v2-official-summary')).not.toContainText('待登录')
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
+for (const [fixture, expected] of [['desktopOnly=1', ['codex']], ['', ['claude', 'codex']]]) {
+  test('B10 backs up the shared Codex config exactly once with ' + expected.join(' and '), async () => {
+    const page = await open(fixture)
+    try {
+      await page.getByTestId('tool-codexDesktop-primary').waitFor()
+      await page.evaluate(() => { window.xingmang.createBackup = async () => ({}) })
+      const card = await openBackupCard(page)
+      await card.getByTestId('backups-create').click()
+      const all = page.getByTestId('backups-create-all')
+      await expect(all).toBeEnabled({ timeout: 1500 })
+      await all.click()
+      await waitForToast(page, '备份完成')
+      const targets = () => page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'createBackup').map(entry => entry.args[0]))
+      assert.deepEqual((await targets()).sort(), expected)
+      await card.getByTestId('backups-create').click()
+      await page.getByTestId('backups-create-codex').click()
+      await expect.poll(async () => (await targets()).length).toBe(expected.length + 1)
+      assert.equal((await targets()).at(-1), 'codex')
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+for (const [query, name, label, destination] of [
+  ['', 'WorkBuddy', '重新检测 WorkBuddy', 'scanExternalClients'],
+  ['externalUnsupported=claudeDesktop&downloadClient=1', 'Claude Desktop', '前往官网下载 Claude Desktop', 'openExternal'],
+  ['os=mac&externalUnsupported=claudeDesktop', 'Claude Desktop', 'Claude Desktop 安装指南', 'tutorial'],
+]) {
+  test('B11 routes the command palette to ' + label, async () => {
+    const page = await open(query)
+    try {
+      await page.getByTestId('tool-row-workbuddy').waitFor()
+      await page.keyboard.press('Control+k')
+      await page.getByRole('searchbox', { name: '搜索或跳转' }).fill(name)
+      const item = page.locator('[data-testid^="command-result-tool:"]').filter({ hasText: name })
+      await expect(item).toContainText(label, { timeout: 1500 })
+      const start = await page.evaluate(() => window.v2Test.calls.length)
+      await item.click()
+      if (destination === 'tutorial') await page.getByTestId('page-tutorial').waitFor()
+      else await page.waitForFunction(([n, method]) => window.v2Test.calls.slice(n).some(entry => entry.method === method), [start, destination])
+      const calls = await page.evaluate(n => window.v2Test.calls.slice(n), start)
+      assert.equal(calls.some(entry => entry.method === 'installExternalClient'), false)
+      if (destination === 'openExternal') assert.deepEqual(calls.find(entry => entry.method === destination).args, ['https://claude.com/download'])
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+test('B11 recommends an installable tool on home and in the guide on a manual desktop platform', async () => {
+  for (const guest of [false, true]) {
+    const page = await open('os=mac&manualDesktop=1&emptyTools=1' + (guest ? '&guest=1' : ''))
+    try {
+      if (guest) {
+        await page.getByTestId('welcome-steps').click()
+        await expect(page.getByTestId('guide-route-codex')).toBeChecked()
+        await page.getByTestId('guide-route-codexDesktop').check()
+        await page.getByTestId('guide-next').click()
+        await expect(page.getByTestId('guide-install')).toHaveText('安装指南')
+        await page.getByTestId('guide-install').click()
+        await expect(page.getByTestId('page-tutorial')).toBeVisible()
+      } else {
+        await expect(page.getByTestId('home-hero-install')).toHaveText('安装 Codex CLI', { timeout: 2000 })
+        await page.getByTestId('home-hero-install').click()
+        await page.waitForFunction(() => window.v2Test.calls.some(entry => entry.method === 'installCli' && entry.args[0] === 'codex'))
+      }
+      assert.equal(await page.evaluate(() => window.v2Test.calls.some(entry => entry.method === 'installCodexDesktop')), false)
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
+test('B02 a version mismatch can recheck but never reruns the confirmed replacement', async () => {
+  const page = await open('cliUpdate=1&nativeInstall=1&wrongVersion=1')
+  try {
+    await startManagedSwitch(page)
+    await expect(page.getByTestId('operation-error')).toContainText('安装结果与所选版本或来源不一致')
+    const start = await page.evaluate(() => window.v2Test.calls.length)
+    await page.getByTestId('operation-error-retry').click()
+    await page.waitForFunction(n => window.v2Test.calls.slice(n).some(entry => entry.method === 'scanSystem'), start, { timeout: 2000 })
+    const after = await page.evaluate(n => window.v2Test.calls.slice(n).map(entry => entry.method), start)
+    assert.equal(after.some(name => ['installCli', 'uninstallCli', 'configureManagedCliKeys'].includes(name)), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('B02 an unconfirmed guide install offers only detection before continuing', async () => {
+  const page = await open('guest=1&failInstallCheck=1')
+  try {
+    await page.getByTestId('welcome-steps').click()
+    await page.getByTestId('guide-route-grok').check()
+    await page.getByTestId('guide-next').click()
+    await signInBeforeGuideInstall(page)
+    await page.getByTestId('guide-install').click()
+    await expect(page.getByTestId('start-guide')).toContainText('暂时无法确认工具是否已安装', { timeout: 2000 })
+    await expect(page.getByTestId('guide-install')).toHaveCount(0)
+    await expect(page.getByTestId('guide-next')).toBeDisabled()
+    await page.getByTestId('guide-installed-rescan').click()
+    await expect(page.getByTestId('guide-next')).toBeEnabled()
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'installCli').length), 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('B02 a Mac update with failed final detection waits before reopening', async () => {
+  const page = await open('os=mac&codexMacUpdate=1&failInstallCheck=1')
+  try {
+    await page.getByTestId('tool-codexDesktop-update').click()
+    await page.getByRole('button', { name: '关掉并更新', exact: true }).click()
+    const primary = page.getByTestId('tool-codexDesktop-primary')
+    await expect(primary).toHaveText('重新检测', { timeout: 2000 })
+    await primary.click()
+    await expect(primary).toHaveText('打开')
+    const calls = await page.evaluate(() => window.v2Test.calls)
+    assert.equal(calls.filter(entry => entry.method === 'installCodexDesktop').length, 1)
+    assert.equal(calls.some(entry => entry.method === 'launchCodexDesktop'), false)
+    assert.doesNotMatch(await page.evaluate(() => JSON.stringify(window.__v2Toasts.entries)), /已更新到/)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('Grok download cancellation allows a different install after a triple click and a page return', async () => {
+  const page = await open('emptyTools=1&missingConfig=1')
+  try {
+    const calls = () => page.evaluate(() => window.v2Test.calls
+      .filter(entry => ['installCli', 'cancelCliInstall', 'uninstallCli', 'launchCli', 'configureManagedCliKeys'].includes(entry.method))
+      .map(entry => [entry.method, entry.method === 'configureManagedCliKeys' ? entry.args[0].providers : entry.args[0]]))
+    await page.getByTestId('tool-row-grok').getByText('未安装').waitFor()
+    await page.evaluate(() => window.v2Test.holdNextInstall())
+    await page.getByTestId('tool-grok-primary').click({ clickCount: 3 })
+    await page.waitForFunction(() => window.v2Test.calls.some(c => c.method === 'installCli'))
+    await page.evaluate(() => window.v2Test.emit('onInstallProgress',
+      { provider: 'grok', state: 'output', stage: 'download', percent: 98, message: '已下载 98%' }))
+    // The install button can turn into Cancel between clicks in the same burst.
+    const cancel = page.getByTestId('tool-grok-cancel')
+    await cancel.dispatchEvent('click', { detail: 2 })
+    await cancel.dispatchEvent('click', { detail: 3 })
+    await expect(cancel).toBeEnabled()
+    assert.deepEqual(await calls(), [['installCli', 'grok']])
+    await cancel.click()
+    await expect(page.getByTestId('tool-grok-cancel')).toHaveText('正在停止')
+    await page.getByTestId('nav-settings').click()
+    await page.getByTestId('nav-home').click()
+    await expect(page.getByTestId('tool-grok-cancel')).toBeDisabled()
+    await page.evaluate(() => window.v2Test.releaseInstall('安装已取消'))
+    await expect(page.getByTestId('tool-grok-primary')).toHaveText('安装')
+    assert.deepEqual(await calls(), [['installCli', 'grok'], ['cancelCliInstall', 'grok']])
+    await page.getByTestId('tool-claude-primary').click()
+    await expect(page.getByTestId('tool-claude-primary')).toHaveText('打开')
+    assert.deepEqual(await calls(), [['installCli', 'grok'], ['cancelCliInstall', 'grok'],
+      ['installCli', 'claude'], ['configureManagedCliKeys', ['claude']]])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('B03 Grok hides cancel through commit and final validation without announcing success', async () => {
+  const page = await open()
+  try {
+    const row = page.getByTestId('tool-row-grok')
+    await row.getByText('未安装').waitFor()
+    await page.evaluate(() => window.v2Test.holdNextInstall())
+    await page.getByTestId('tool-grok-primary').click()
+    await expect(row.getByTestId('tool-grok-cancel')).toBeVisible()
+    for (const stage of ['install', 'final-check']) {
+      await page.evaluate(stage => window.v2Test.emit('onInstallProgress', { provider: 'grok', state: 'output', stage, message: 'fixture', cancellable: false }), stage)
+      await expect(row.getByTestId('tool-grok-cancel')).toHaveCount(0)
+      await expect(row.locator('.xm-tool-card-text')).toContainText(stage === 'install' ? '正在装到电脑上' : '正在进行最终检查')
+      await expect(row).not.toContainText('安装完成', { timeout: 1000 })
+    }
+    await page.evaluate(() => window.v2Test.releaseInstall())
+    await expect(page.getByTestId('tool-grok-primary')).toHaveText('打开')
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some(entry => entry.method === 'cancelCliInstall')), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+async function afterTutorialLayout(page) {
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+}
+
+test('startup paths keep a hidden or unmeasurable tutorial out of reading progress', async () => {
+  const page = await open()
+  try {
+    const article = page.getByTestId('tutorial-article')
+    const done = () => page.evaluate(() => JSON.parse(localStorage.getItem('xingmang-ui-v2:tutorial-progress') || '{}').start ?? 0)
+    const pane = page.getByTestId('page-viewport')
+    await page.getByTestId('nav-tutorial').click()
+    await page.getByTestId('tutorial-topic-start').click()
+    await expect(article).toBeVisible()
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    await page.getByTestId('nav-home').click()
+    await expect(article).toBeHidden()
+    await pane.evaluate((element) => {
+      element.scrollTop = element.scrollHeight
+      element.dispatchEvent(new Event('scroll'))
+      window.dispatchEvent(new Event('resize'))
+    })
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    await page.getByTestId('nav-tutorial').click()
+    await expect(article).toBeVisible()
+    await article.evaluate((element) => {
+      element.style.display = 'none'
+      window.dispatchEvent(new Event('resize'))
+    })
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    await article.evaluate((element) => {
+      element.style.removeProperty('display')
+      window.dispatchEvent(new Event('resize'))
+    })
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    const visibility = (state) => page.evaluate((value) => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value })
+      document.dispatchEvent(new Event('visibilitychange'))
+    }, state)
+    await visibility('hidden')
+    await pane.evaluate((element) => { element.scrollTop = element.scrollHeight })
+    await afterTutorialLayout(page)
+    await visibility('visible')
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    await pane.evaluate((element) => { element.scrollTop = 0 })
+    await afterTutorialLayout(page)
+    await article.locator('.v2-tutorial-step-links a').nth(2).click()
+    await expect.poll(done).toBe(2)
+    await page.getByTestId('nav-home').click()
+    await pane.evaluate((element) => { element.scrollTop = element.scrollHeight })
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 2)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('startup paths open the home Codex suggestion directly and override the previous chapter on every request', async () => {
+  const page = await open('allInstalled=1')
+  try {
+    const start = page.getByTestId('home-suggestion-codex')
+    const article = page.getByTestId('tutorial-article')
+    const back = page.getByTestId('tutorial-back')
+    await start.click()
+    await expect(article.locator('#tutorial-start-step-0')).toBeVisible()
+    await back.click()
+    await expect(page.getByTestId('tutorial-topic-start')).toBeFocused()
+    await page.getByTestId('tutorial-topic-chat').click()
+    await expect(article.locator('#tutorial-chat-step-0')).toBeVisible()
+    await page.getByTestId('nav-home').click()
+    await start.click()
+    await expect(article.locator('#tutorial-start-step-0')).toBeVisible()
+    await article.locator('.v2-tutorial-step-links a').nth(2).click()
+    await expect(page.getByTestId('tutorial-progress')).toBeVisible()
+    await page.getByTestId('nav-home').click()
+    await start.click()
+    await expect(article).toBeVisible()
+    await expect.poll(() => page.getByTestId('page-viewport').evaluate((element) => element.scrollTop)).toBe(0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('startup paths keep the title search responsive before the local chapters load, and re-open at the keyboard target', async () => {
+  const page = await open('', false, () => performance.setResourceTimingBufferSize(4000))
+  let release
+  let requested = false
+  const held = new Promise((resolve) => { release = resolve })
+  const chapters = /\/registry\/tutorials\.ts(?:\?|$)/
+  try {
+    await page.getByTestId('page-home').waitFor()
+    await setBrowserOnline(page, false)
+    assert.equal(await page.evaluate((pattern) => performance.getEntriesByType('resource').some((entry) => new RegExp(pattern).test(entry.name)), chapters.source), false)
+    await page.route(chapters, async (route) => { requested = true; await held; await route.fallback() })
+    const search = page.getByTestId('command-palette').getByRole('searchbox')
+    await page.keyboard.press('Control+k')
+    await expect(search).toBeFocused()
+    await search.fill('设置')
+    await expect(page.getByTestId('command-group-page')).toBeVisible()
+    await expect.poll(() => requested).toBe(true)
+    await search.press('Escape')
+    await expect(search).toHaveCount(0)
+    release()
+    await page.keyboard.press('Control+k')
+    await expect(search).toHaveValue('')
+    await search.fill('需重新读取')
+    await expect(page.getByTestId('command-result-tutorial:start')).toBeVisible()
+    await expect(search).toBeFocused()
+    await search.press('Enter')
+    await expect(page.locator('#tutorial-start-step-0')).toBeVisible()
+    await page.getByTestId('tutorial-back').click()
+    await expect(page.getByTestId('tutorial-topic-start')).toBeFocused()
+    await page.keyboard.press('Control+k')
+    await search.fill('需重新读取')
+    await page.getByTestId('command-result-tutorial:start').click()
+    await expect(page.locator('#tutorial-start-step-0')).toBeVisible()
+    await clean(page)
+  } finally { release(); await page.close() }
+})
+
+test('startup paths pause the welcome decorations under login and keep the sign-in form ready', async () => {
+  const page = await open('guest=1')
+  try {
+    const welcome = page.getByTestId('welcome-page')
+    const orbit = page.locator('.auth-orbit-ring')
+    await expect(orbit).toHaveCSS('animation-play-state', 'running')
+    await page.getByTestId('welcome-login').click()
+    await expect(page.getByTestId('login-account')).toBeFocused()
+    await expect(orbit).toHaveCSS('animation-play-state', 'paused')
+    // The button's short filter transition may still be settling. The CSS loops must already be paused.
+    assert.equal(await welcome.evaluate((element) => element.getAnimations({ subtree: true }).filter((animation) => animation instanceof CSSAnimation && animation.playState === 'running').length), 0)
+    await expect.poll(() => welcome.evaluate((element) => element.getAnimations({ subtree: true }).filter((animation) => animation.playState === 'running').length)).toBe(0)
+    await page.getByTestId('login-cancel').click()
+    await expect(orbit).toHaveCSS('animation-play-state', 'running')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('startup paths only fetch the two catalogs on demand, never on home or in settings', async () => {
+  const page = await open('', false, () => performance.setResourceTimingBufferSize(4000))
+  const catalogs = () => page.evaluate(() => performance.getEntriesByType('resource').flatMap(({ name }) => {
+    const match = /\/registry\/(plugin-icons|tutorials)\.ts$/.exec(new URL(name).pathname)
+    return match ? [match[1]] : []
+  }))
+  try {
+    await page.getByTestId('page-home').waitFor()
+    assert.deepEqual(await catalogs(), [])
+    await page.getByTestId('nav-settings').click()
+    await page.getByTestId('page-settings').waitFor()
+    assert.deepEqual(await catalogs(), [])
+    await page.evaluate(hubLinkList)
+    await page.getByTestId('nav-extensions').click()
+    await page.getByTestId('page-extensions').waitFor()
+    assert.deepEqual(await catalogs(), ['plugin-icons'])
+    await expect(page.getByTestId('page-extensions').locator('.xm-plugin-icon.is-brand svg').first()).toBeVisible()
+    await page.getByTestId('nav-tutorial').click()
+    await page.getByTestId('tutorial-topic-start').waitFor()
+    assert.deepEqual(await catalogs(), ['plugin-icons', 'tutorials'])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('startup paths keep the hidden chat mounted until its image completes, including across theme changes', async () => {
+  const page = await open('chatImage=1')
+  try {
+    await startHeldChatImage(page)
+    const chat = page.getByTestId('page-chat')
+    const generated = chat.locator('.chat-asset-preview[aria-label="查看生成图片"]')
+    const input = page.getByTestId('chat-composer-input')
+    await input.fill('下一条草稿')
+    await page.getByTestId('nav-home').click()
+    await expect(chat).toBeHidden()
+    await page.getByTestId('shell-theme-toggle').click()
+    await page.evaluate(() => window.v2Test.releaseChatImage())
+    await expect(generated).toHaveCount(1)
+    await page.getByTestId('nav-chat').click()
+    await expect(generated).toBeVisible()
+    await expect(input).toHaveValue('下一条草稿')
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'generateAiImage').length), 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('compact desktop puts the first installed tool actions inside the initial viewport in both themes', async () => {
+  const page = await open('theme=dark')
+  try {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await recentRead(page)
+    await page.getByTestId('tool-row-claude').waitFor()
+    for (const theme of ['dark', 'light']) {
+      if (theme === 'light') await page.getByTestId('shell-theme-toggle').click()
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+      const viewport = page.getByTestId('page-viewport')
+      assert.equal(await viewport.evaluate((node) => node.scrollLeft === 0 && node.scrollWidth <= node.clientWidth), true)
+      const installed = page.getByTestId('home-tools-installed')
+      await expect(installed.locator('[data-testid^="tool-row-"]')).toHaveCount(3)
+      for (const tool of ['claude', 'codex', 'codexDesktop']) {
+        const row = page.getByTestId('tool-row-' + tool)
+        await expect(row).toBeInViewport({ ratio: 1 })
+        await page.getByTestId('tool-' + tool + '-primary').click({ trial: true })
+      }
+      assert.equal(await viewport.evaluate((node) => node.scrollTop), 0)
+    }
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the tool inventory jump focuses its heading on home and across navigation without taking the next Tab', async () => {
+  const page = await open('recentWorkspaces=1')
+  try {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await recentRead(page)
+    const heading = page.getByTestId('home-your-tools').getByRole('heading', { name: '工具', exact: true })
+    for (const fromSettings of [false, true]) {
+      await page.getByTestId('page-viewport').evaluate((node) => { node.scrollTop = node.scrollHeight })
+      if (fromSettings) {
+        await page.getByTestId('nav-settings').click()
+        await page.getByTestId('page-settings').waitFor()
+      }
+      await page.getByTestId('statusbar-tools').press('Enter')
+      await expect(heading).toBeFocused()
+      await expect(heading).toBeInViewport({ ratio: 1 })
+      await expect(page.getByTestId('tool-claude-primary')).toBeInViewport({ ratio: 1 })
+      await page.keyboard.press('Tab')
+      assert.equal(await page.getByTestId('tool-row-claude').evaluate((row) => row.contains(document.activeElement)), true)
+    }
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('tool cards expand diagnostics from the keyboard and preserve the actual repair action', async () => {
+  const page = await open('detectionFailed=eperm')
+  try {
+    await page.setViewportSize({ width: 960, height: 560 })
+    const row = page.getByTestId('tool-row-claude')
+    await row.getByText('检测失败', { exact: true }).waitFor()
+    const show = row.getByRole('button', { name: '展开 Claude Code 详情', exact: true })
+    await expect(show).toHaveAttribute('aria-expanded', 'false')
+    await show.press('Enter')
+    const hide = row.getByRole('button', { name: '收起 Claude Code 详情', exact: true })
+    await expect(hide).toBeFocused()
+    await expect(hide).toHaveAttribute('aria-expanded', 'true')
+    const text = row.locator('.xm-tool-card-text')
+    assert.match(await text.innerText(), /导出报告并发送给客服/)
+    assert.equal(await text.evaluate((node) => node.scrollHeight <= node.clientHeight + 1 && node.scrollWidth <= node.clientWidth + 1), true)
+    await hide.press('Space')
+    await expect(show).toBeFocused()
+    const before = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'scanSystem').length)
+    await row.getByRole('button', { name: '重新检测', exact: true }).click()
+    await expect.poll(() => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'scanSystem').length)).toBe(before + 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('a sticky notification clears the creation composer without losing its own controls', async () => {
+  const page = await open('inviteLink=XM-7K2Q')
+  try {
+    await page.setViewportSize({ width: 960, height: 560 })
+    const toast = page.locator('.xm-toast').filter({ hasText: 'XM-7K2Q' })
+    await toast.waitFor()
+    await page.getByTestId('nav-chat').click()
+    const send = page.getByTestId('chat-send')
+    await send.waitFor()
+    const message = await toast.boundingBox()
+    const action = await send.boundingBox()
+    assert.ok(message.y + message.height <= action.y || message.x + message.width <= action.x)
+    await toast.getByRole('button', { name: '关闭' }).click()
+    await toast.waitFor({ state: 'detached' })
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the model orbit identifies Gemini as a model and keeps help within the compact welcome window', async () => {
+  const page = await open('guest=1')
+  try {
+    await page.setViewportSize({ width: 960, height: 560 })
+    const scene = page.getByTestId('welcome-orbit-scene')
+    await expect(scene).toContainText('Gemini 模型')
+    await expect(scene).not.toContainText('Gemini CLI')
+    assert.equal(await page.getByTestId('welcome-page').evaluate((node) => node.scrollWidth - node.clientWidth), 0)
+    await expect(page.getByTestId('welcome-support')).toBeInViewport({ ratio: 1 })
+    await page.getByTestId('welcome-login').click()
+    await expect(page.getByTestId('login-account')).toBeFocused()
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('settings and account selection indicators line up with the active control on entry and after keyboard input', async () => {
+  const page = await open('emptyOrders=1')
+  try {
+    await page.setViewportSize({ width: 960, height: 560 })
+    async function aligned(track) {
+      await expect(track.locator('button.is-active')).toBeVisible()
+      await expect.poll(() => track.evaluate((node) => {
+        const marker = node.querySelector('.xm-choice-indicator').getBoundingClientRect()
+        const target = node.querySelector('button.is-active').getBoundingClientRect()
+        return Math.abs(target.left - marker.left) <= 1 && Math.abs(target.width - marker.width) <= 1
+      })).toBe(true)
+    }
+    await page.getByTestId('nav-settings').click()
+    const zoom = page.getByTestId('page-settings').locator('.xm-setting-row').filter({ hasText: '界面缩放' }).locator('.xm-segment')
+    await aligned(zoom)
+    await zoom.locator('button.is-active').press('ArrowRight')
+    await expect(zoom.getByRole('button', { name: '90%', exact: true })).toBeFocused()
+    await aligned(zoom)
+    await page.getByTestId('sidebar-account-open').click()
+    const tabs = page.getByTestId('account-tabs')
+    await aligned(tabs)
+    await tabs.getByRole('tab', { name: '账号概览', exact: true }).press('ArrowRight')
+    await page.keyboard.press('Enter')
+    await expect(tabs.getByRole('tab', { name: '充值订阅', exact: true })).toHaveAttribute('aria-selected', 'true')
+    await aligned(tabs)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('compact home keeps the latest conversation and first tool actions in view, with older projects one button away', async () => {
+  const page = await open('recentWorkspaces=1')
+  try {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await recentRead(page)
+    await expect(page.getByTestId('home-recent-resume-claude:1')).toBeInViewport({ ratio: 1 })
+    await expect(page.getByTestId('tool-row-claude')).toBeInViewport({ ratio: 1 })
+    const more = page.getByTestId('home-recent-toggle')
+    await more.press('Enter')
+    await expect(more).toHaveAttribute('aria-expanded', 'true')
+    await expect(page.getByTestId('home-recent-open-directory-claude:3')).toBeVisible()
+    await expect(page.getByTestId('home-recent-missing-claude:2')).toBeVisible()
+    await more.press('Space')
+    await expect(more).toBeFocused()
+    await expect(page.getByTestId('tool-claude-primary')).toBeInViewport({ ratio: 1 })
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the linked installation mark requires both the account write and a confirmed install', async () => {
+  for (const failedCheck of [false, true]) {
+    const page = await open('emptyTools=1&missingConfig=1' + (failedCheck ? '&failInstallCheck=1' : ''))
+    try {
+      const card = page.getByTestId('tool-row-claude')
+      const mark = page.locator('.xm-toast .xm-toast-linked')
+      await expect(mark).toHaveCount(0)
+      await page.getByTestId('tool-claude-primary').click()
+      if (failedCheck) {
+        await expect(card.getByRole('button', { name: '重新检测', exact: true })).toBeEnabled()
+        await expect(mark).toHaveCount(0)
+      } else {
+        const receipt = page.locator('.xm-toast').filter({ hasText: '已安装，并已关联您的账号' })
+        await expect(receipt).toBeVisible()
+        await expect(mark).toHaveCount(1)
+        await expect(card.getByRole('button', { name: '打开', exact: true })).toBeEnabled()
+      }
+      assert.equal(await page.evaluate(() => window.v2Test.calls.filter((item) => item.method === 'installCli').length), 1)
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
+test('the compact creation desk keeps modes, example, workshop and composer reachable without scrolling or moving', async () => {
+  const page = await openCreate('chatImage=1&chatVideo=1&videoFilms=library&library=1&canvasProjects=1')
+  try {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('create-intro').waitFor()
+    await page.getByTestId('create-card-clips').waitFor()
+    await page.getByTestId('chat-example-1').waitFor()
+    const positions = () => page.evaluate(() => {
+      const blocked = []
+      const boxes = {}
+      for (const id of ['chat-start-mode-text', 'chat-start-mode-image', 'chat-start-mode-video', 'create-card-video', 'create-card-canvas', 'create-card-clips', 'chat-compose-box', 'chat-composer-input', 'chat-send', 'chat-example-1']) {
+        const el = document.querySelector(`[data-testid="${id}"]`)
+        const { x, y, right, bottom, width, height } = el.getBoundingClientRect()
+        if (x < 0 || y < 0 || right > innerWidth || bottom > innerHeight || !width || !height ||
+          !el.contains(document.elementFromPoint(x + width / 2, y + height / 2))) blocked.push(id)
+        // 文本可用宽度随右侧参数伸缩，外框四边、输入起点和行高均固定。
+        if (id !== 'chat-example-1') boxes[id] = id === 'chat-composer-input' ? [x, y, bottom] : [x, y, right, bottom]
+      }
+      return { blocked, boxes, top: document.querySelector('.chat-messages').scrollTop }
+    })
+    const initial = await positions()
+    assert.deepEqual(initial.blocked, [])
+    assert.equal(initial.top, 0)
+    const input = page.getByTestId('chat-composer-input')
+    for (const mode of ['image', 'video', 'text']) {
+      await page.getByTestId('chat-start-mode-' + mode).press('Enter')
+      if (mode !== 'text') await page.getByTestId('chat-' + mode + (mode === 'image' ? '-resolution' : '-seconds')).waitFor()
+      await page.waitForFunction(() => document.activeElement?.id === 'chatIn')
+      assert.equal(await input.evaluate((node) => node === document.activeElement), true)
+      assert.deepEqual(await positions(), initial, mode)
+      assert.equal(await page.getByTestId('chat-start-mode-' + mode).getAttribute('aria-pressed'), 'true')
+    }
+    await page.getByTestId('chat-sidebar-toggle').click()
+    assert.equal(await page.getByTestId('chat-sidebar-toggle').getAttribute('aria-expanded'), 'false')
+    await page.getByTestId('chat-sidebar-toggle').click()
+    assert.equal(await page.getByTestId('chat-sidebar-toggle').getAttribute('aria-expanded'), 'true')
+    const workshop = page.getByTestId('create-card-canvas')
+    assert.match(await workshop.textContent(), /创作工坊/)
+    await workshop.press('Enter')
+    await page.waitForFunction(() => window.v2Test.calls.some((c) => c.method === 'openCanvasWindow'))
+    assert.equal((await fixtureCalls(page, 'openCanvasWindow')).length, 1)
+    await page.getByTestId('create-card-video').click()
+    await page.getByTestId('video-idea-input').waitFor()
+    assert.equal(await page.getByTestId('create-video-open-canvas').count(), 0)
+    for (const method of ['createCanvasProject', 'openVideoProjectInCanvas', 'generateAiVideo', 'generateAiImage', 'startAiChat']) {
+      assert.deepEqual(await fixtureCalls(page, method), [], method)
+    }
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the compact storyboard uses the actual clip aspect, the requested empty frame and reachable generation controls', async () => {
+  const page = await openCreate('chatVideo=1&videoFilms=library&library=1')
+  try {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('create-item-video-fixture-film-cat').click()
+    await page.getByTestId('video-shot-prompt-0').waitFor()
+    const headings = await page.getByTestId('create-video-pane').locator('.video-studio .xm-card-head h2').evaluateAll((nodes) =>
+      nodes.map((node) => ({ name: node.textContent, clipped: node.scrollWidth > node.clientWidth + 1 })))
+    assert.equal(headings.length, 3)
+    assert.deepEqual(headings.filter((entry) => entry.clipped), [])
+    for (const [index, expected] of [[0, 16 / 9], [1, 9 / 16]]) {
+      const row = page.getByTestId('video-shot-' + index)
+      const ratio = await row.locator('.video-studio-thumb').evaluate((thumb) => {
+        const rect = thumb.getBoundingClientRect()
+        return rect.width / rect.height
+      })
+      assert.ok(Math.abs(ratio - expected) < 0.02, `shot ${index}: ${ratio} vs ${expected}`)
+      await row.getByTestId('video-shot-prompt-' + index).focus()
+      const generate = row.getByTestId('video-shot-generate-' + index)
+      await generate.scrollIntoViewIfNeeded()
+      assert.equal(await generate.evaluate((button) => {
+        const { x, y, width, height } = button.getBoundingClientRect()
+        const pane = button.closest('.create-studio')
+        return pane.scrollWidth <= pane.clientWidth && button.contains(document.elementFromPoint(x + width / 2, y + height / 2))
+      }), true)
+    }
+    await page.getByTestId('video-jump-export').press('Enter')
+    assert.equal(await page.getByTestId('video-result').evaluate((element) => element === document.activeElement), true)
+    await page.keyboard.press('Tab')
+    assert.equal(await page.getByTestId('video-result').getByRole('button', { name: '预览成片' }).evaluate((el) => el === document.activeElement), true)
+    await page.getByTestId('video-shot-generate-1').click()
+    await page.getByTestId('video-confirm').waitFor()
+    assert.match(await page.getByTestId('video-confirm').textContent(), /每段单独计费/)
+    assert.deepEqual(await fixtureCalls(page, 'generateAiVideo'), [])
+    await page.keyboard.press('Escape')
+    await page.getByTestId('video-confirm').waitFor({ state: 'detached' })
+    assert.deepEqual(await fixtureCalls(page, 'generateAiVideo'), [])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('continue uses the visible project, tolerates missing thumbnails and stays reachable with a canvas error', async () => {
+  const page = await openCreate('videoFilms=library&canvasProjects=1&canvasWorks=1&library=1&chatVideo=1')
+  try {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await serveLibraryPictures(page)
+    await page.getByTestId('nav-chat').click()
+    const resume = page.getByTestId('create-resume')
+    const row = page.getByTestId('create-item-video-fixture-film-cat')
+    const cover = row.locator('.chat-conversation-kind img')
+    await cover.waitFor()
+    assert.equal(await cover.getAttribute('src'), 'xingmang-asset://thumb/v2/video/' + libraryFilm)
+    // 原生图片载入错误不会冒泡到 window 的脚本错误收集器。
+    await cover.dispatchEvent('error', { bubbles: false, cancelable: false })
+    await row.locator('.chat-conversation-kind svg').waitFor()
+    assert.match(await resume.textContent(), /橘猫回家/)
+    await page.getByTestId('chat-conversation-search').fill('没有这部作品')
+    assert.equal(await resume.count(), 0)
+    await page.getByTestId('chat-conversation-search').fill('')
+    const composerBounds = await page.getByTestId('chat-compose-box').boundingBox()
+    await page.evaluate(() => { window.v2Test.fail = 'createCanvasProject'; window.v2Test.failMessage = '无法新建画布，请在项目中心重试。' })
+    await page.getByTestId('create-new-canvas').click()
+    await page.locator('.xm-toast').getByText('无法新建画布，请在项目中心重试。').waitFor()
+    await page.evaluate(() => { window.v2Test.fail = '' })
+    assert.deepEqual(await page.getByTestId('chat-compose-box').boundingBox(), composerBounds)
+    for (const id of ['create-resume', 'chat-composer-input', 'chat-send', 'create-card-canvas']) {
+      assert.equal(await page.getByTestId(id).evaluate((el) => {
+        const r = el.getBoundingClientRect()
+        return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+      }), true, id)
+    }
+    await resume.press('Enter')
+    await page.getByTestId('video-shot-prompt-0').waitFor()
+    assert.equal(await page.getByTestId('create-video-name').textContent(), '橘猫回家')
+    for (const [width, height] of [[1280, 820], [960, 560]]) {
+      await page.setViewportSize({ width, height })
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    }
+    assert.deepEqual(await fixtureCalls(page, 'openVideoProjectInCanvas'), [])
+    assert.deepEqual(await fixtureCalls(page, 'generateAiVideo'), [])
+    await page.getByTestId('create-video-back').click()
+    await page.waitForFunction(() => document.activeElement?.id === 'chatIn')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the latest failed reply stays in reach on resize and toast without pulling a reader back down', async () => {
+  const page = await openCreate('chatImage=1&chatVideo=1&canvasProjects=1')
+  try {
+    await page.setViewportSize({ width: 1280, height: 820 })
+    await page.getByTestId('nav-chat').click()
+    const ask = async (text) => {
+      await page.getByTestId('chat-composer-input').fill(text)
+      await page.getByTestId('chat-send').click()
+      await page.getByTestId('chat-stop').waitFor()
+      return (await fixtureCalls(page, 'startAiChat')).at(-1)[0].requestId
+    }
+    const first = await ask('写两句海报文案')
+    await page.evaluate((requestId) => {
+      window.v2Test.emit('onAiChatStream', { requestId, type: 'content', content: '茶山刚刚醒来，露水还留在芽尖。\n\n把清晨的第一缕光，泡进今天的第一杯茶。' })
+      window.v2Test.emit('onAiChatStream', { requestId, type: 'complete' })
+    }, first)
+    await page.getByTestId('chat-send').waitFor()
+    const next = await ask('改成八个字')
+    await page.evaluate((requestId) => window.v2Test.emit('onAiChatStream', { requestId, type: 'error', message: 'network error' }), next)
+    const retry = page.locator('.chat-message[data-status="error"] [data-testid^="chat-message-retry-"]')
+    await retry.waitFor()
+    const checkRetry = async () => {
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      assert.equal(await retry.evaluate((button) => {
+        const { x, y, width, height } = button.getBoundingClientRect()
+        return !button.disabled && button.contains(document.elementFromPoint(x + width / 2, y + height / 2))
+      }), true)
+    }
+    await checkRetry()
+    await page.setViewportSize({ width: 960, height: 560 })
+    await checkRetry()
+    await page.evaluate(() => { window.v2Test.fail = 'createCanvasProject' })
+    await page.getByTestId('create-new-canvas').click()
+    await page.locator('.xm-toast').first().waitFor()
+    await checkRetry()
+    const messages = page.locator('.chat-messages')
+    assert.ok(await messages.evaluate((el) => el.scrollTop > 80))
+    await messages.evaluate((el) => { el.scrollTop = 0 })
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    await page.setViewportSize({ width: 980, height: 575 })
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    assert.equal(await messages.evaluate((el) => el.scrollTop), 0)
+    assert.equal((await fixtureCalls(page, 'startAiChat')).length, 2)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('connection details reuse the current inspection for all eight cards with only the existing dialog activity reports', async () => {
+  const page = await open('allInstalled=1&antigravity=installed&externalInstalled=1&externalReady=claudeDesktop')
+  try {
+    const names = { claude: 'Claude Code', claudeDesktop: 'Claude Desktop', codex: 'Codex CLI', codexDesktop: 'Codex 桌面端',
+      antigravityCli: 'Antigravity 命令行', antigravity: 'Antigravity', grok: 'Grok CLI', workbuddy: 'WorkBuddy' }
+    await page.getByTestId('tool-claudeDesktop-source').waitFor()
+    const buttons = page.locator('[data-testid^="tool-row-"] [aria-haspopup="dialog"][data-testid$="-connection"]')
+    assert.equal(await buttons.count(), 8)
+    await page.evaluate(() => document.fonts.ready)
+    const requests = []
+    page.on('request', request => { if (!request.url().startsWith(origin + '/')) requests.push(request.resourceType()) })
+    // 从空闲开始计数。普通弹窗都必须告诉主进程暂缓回收窗口，关闭后再交还，不可为了省调用跳过这道保护。
+    const activity = () => page.evaluate(() => window.v2Test.calls.filter(call => call.method === 'reportWindowActivity').at(-1)?.args[0])
+    await expect.poll(activity).toEqual({ busy: false })
+    for (const [id, name] of Object.entries(names)) {
+      const start = await page.evaluate(() => window.v2Test.calls.length)
+      const trigger = page.getByTestId('tool-' + id + '-connection')
+      await trigger.press('Enter')
+      const dialog = page.getByTestId('tool-connection')
+      await expect(dialog).toContainText(name)
+      await expect(dialog).toContainText('接入详情')
+      await expect(dialog).toContainText('已找到')
+      if (['codex', 'codexDesktop', 'antigravity', 'antigravityCli'].includes(id)) await expect(dialog).toContainText('共用')
+      const text = await dialog.innerText()
+      assert.doesNotMatch(text, /sk-|Fixture|https?:|fixture-user|Gemini CLI|OpenCode|已扣费|已调用|免费/)
+      await page.keyboard.press('Escape')
+      await expect(dialog).toHaveCount(0)
+      await expect(trigger).toBeFocused()
+      await expect.poll(activity).toEqual({ busy: false })
+      const calls = await page.evaluate(i => window.v2Test.calls.slice(i).map(({ method, args }) => [method, ...args]), start)
+      assert.deepEqual(calls, [['reportWindowActivity', { busy: true }], ['reportWindowActivity', { busy: false }]], id)
+    }
+    assert.deepEqual(requests, [])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('connection details keep restricted Windows advice and perform a single isolated recheck at 960px', async () => {
+  const page = await open('otherVolume=1')
+  try {
+    await page.setViewportSize({ width: 960, height: 560 })
+    const trigger = page.getByTestId('tool-claudeDesktop-connection')
+    await trigger.click()
+    const dialog = page.getByTestId('tool-connection')
+    await expect(dialog).toContainText('识别受限')
+    await expect(dialog).toContainText('D 盘')
+    await expect(dialog).toContainText('C 盘')
+    await expect(dialog).toContainText('移动')
+    await expect(dialog).toContainText('新内容的保存位置')
+    assert.doesNotMatch(await dialog.innerText(), /未安装|没有找到|尚未安装/)
+    assert.equal(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth + 1 && node.getBoundingClientRect().height <= innerHeight), true)
+    await expect(page.getByTestId('connection-primary')).toHaveText('重新检测')
+    const reads = () => page.evaluate(() => window.v2Test.calls.filter(call => /^(scan|inspect|configure|install|switch|launch|probe|syncManaged|checkTool)/.test(call.method)).map(call => [call.method, ...call.args]))
+    const before = await reads()
+    await page.getByTestId('connection-primary').click()
+    await expect.poll(async () => (await reads()).slice(before.length)).toEqual([['scanExternalClients', true, { only: 'claudeDesktop' }]])
+    await expect(dialog).toContainText('识别受限')
+    await page.keyboard.press('Escape')
+    await expect(trigger).toBeFocused()
+    await page.getByTestId('tool-workbuddy-connection').click()
+    await expect(dialog).toContainText('自行安装')
+    await expect(page.getByTestId('connection-primary')).toHaveText('重新检测')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('connection details distinguish an installed app, a model listing, a declined launch and an open request', async () => {
+  const page = await open('nativeInstall=1&modelListed=1&launchDeclined=1')
+  try {
+    const dialog = page.getByTestId('tool-connection')
+    const inspect = page.getByTestId('tool-claude-connection')
+    await page.getByTestId('tool-claude-source').waitFor()
+    await inspect.click()
+    await expect(dialog).toContainText('原生安装')
+    await expect(dialog).toContainText('已核对本机设置')
+    await expect(dialog).toContainText('未确认可用模型')
+    await expect(dialog).toContainText('未确认打开')
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      await page.getByTestId('connection-primary').click()
+      await page.waitForFunction(n => window.v2Test.calls.filter(call => call.method === 'launchCli').length === n, attempt)
+      await inspect.click()
+      await expect(dialog).toContainText('清单已列出所设模型')
+      await expect(dialog).toContainText(attempt === 1 ? '未确认打开' : '已请求打开')
+      await expect(dialog).toContainText('实际使用待确认')
+    }
+    await page.getByTestId('connection-inspect').click()
+    await expect(dialog).toContainText('未确认可用模型')
+    await expect(dialog).toContainText('未确认打开')
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter(call => call.method === 'checkToolModels').length), 2)
+    await page.getByTestId('connection-health').click()
+    await expect(page.getByTestId('health-connection-run')).toBeFocused()
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some(call => /^check(Provider|ExternalClient)Connection$|probeCodexResponses/.test(call.method))), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('connection details discard the current source on project overrides or offline and keep historical usage private', async () => {
+  const page = await open('apiPackage=1&sub2api=1&launchOverride=1&modelListed=1')
+  try {
+    const dialog = page.getByTestId('tool-connection')
+    await page.getByTestId('tool-claude-source').waitFor()
+    const menu = page.getByRole('button', { name: 'Claude Code 更多操作', exact: true })
+    await menu.click()
+    await page.getByTestId('tool-claude-connection-menu').click()
+    await expect(dialog).toContainText('当前账号 · 历史账号')
+    await expect(dialog.getByTestId('connection-usage')).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    await expect(menu).toBeFocused()
+    await page.getByTestId('tool-claude-primary').click()
+    await page.waitForFunction(() => window.v2Test.calls.some(call => call.method === 'launchCli'))
+    await page.getByTestId('tool-claude-connection').click()
+    await expect(dialog).toContainText('项目有自己的设置')
+    await expect(dialog.getByTestId('connection-usage')).toHaveCount(0)
+    await expect(dialog).not.toContainText('已核对本机设置')
+    await expect(dialog).not.toContainText('清单已列出')
+    await setBrowserOnline(page, false)
+    await expect(dialog).toContainText('当前离线')
+    await expect(dialog).not.toContainText('当前账号 ·')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('connection details preserve existing native choices, inspect failures and do not claim manual quotas', async () => {
+  const page = await open('nativeConflict=1&allInstalled=1&externalInstalled=1&externalOther=claudeDesktop&externalLocalReady=claudeDesktop')
+  try {
+    const dialog = page.getByTestId('tool-connection')
+    await page.getByTestId('tool-claudeDesktop-connection').click()
+    await expect(dialog).toContainText('其他或未知')
+    await expect(dialog.getByTestId('connection-usage')).toHaveCount(0)
+    await expect(dialog).not.toContainText('已核对本机设置')
+    await page.keyboard.press('Escape')
+    await page.getByTestId('tool-codexDesktop-connection').click()
+    await expect(dialog).toContainText('已有自定义设置')
+    await expect(dialog).toContainText('共用')
+    await expect(page.getByTestId('connection-backups')).toBeVisible()
+    await page.getByTestId('connection-primary').click()
+    await expect(page.getByTestId('tool-config-conflict')).toContainText('profile')
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some(call => /^(saveProvider|launchCli|launchCodex|switchAccountSource|checkToolModels)/.test(call.method))), false)
+    await clean(page)
+  } finally { await page.close() }
+  const denied = await open('allInstalled=1&notEnabled=grok')
+  try {
+    await denied.getByTestId('home-bootstrap-result').waitFor()
+    await denied.getByTestId('tool-grok-connection').click()
+    await expect(denied.getByTestId('tool-connection')).toContainText('尚未开通')
+    await expect(denied.getByTestId('connection-primary')).toHaveText('联系客服')
+    await clean(denied)
+  } finally { await denied.close() }
+})
+
+test('connection details follow both Antigravity cards through takeover and restore without launching either', async () => {
+  const page = await open('antigravity=external')
+  try {
+    const dialog = page.getByTestId('tool-connection')
+    await page.getByTestId('tool-antigravity-connection').click()
+    await expect(dialog).toContainText('已保留外部配置')
+    await page.getByTestId('connection-primary').click()
+    await expect(page.getByTestId('tool-antigravityCli-source')).toHaveText('当前账号')
+    await page.getByTestId('tool-antigravityCli-connection').click()
+    await expect(dialog).toContainText('当前账号 · 星芒账号')
+    await page.keyboard.press('Escape')
+    await page.getByTestId('tool-row-antigravityCli').getByRole('button', { name: /更多操作/ }).click()
+    await page.getByTestId('tool-antigravityCli-restore').click()
+    await expect(page.getByTestId('tool-row-antigravity')).toContainText('外部配置')
+    await page.getByTestId('tool-antigravity-connection').click()
+    await expect(dialog).toContainText('已保留外部配置')
+    await expect(dialog).not.toContainText('已核对本机设置')
+    const calls = await page.evaluate(() => window.v2Test.calls.filter(call => /^(open|switch)Antigravity/.test(call.method)).map(call => [call.method, ...call.args]))
+    assert.deepEqual(calls, [['switchAntigravitySource', 'account'], ['switchAntigravitySource', 'restore']])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('connection details close on a site switch and cannot reuse an earlier matching account', async () => {
+  const page = await open('readOnlyAccountMatch=1&allInstalled=1')
+  try {
+    await matchedToolBadges(page, '已配置')
+    await settleMatchedBootstrap(page)
+    const dialog = page.getByTestId('tool-connection')
+    const trigger = page.getByTestId('tool-codex-connection')
+    await trigger.click()
+    await expect(dialog).toContainText('当前账号 · 星芒账号')
+    await page.evaluate(() => window.v2Test.emit('onAccountSessionChanged', { authenticated: true, siteId: 'solov-api', realmId: 'api-account',
+      account: { userId: 17, username: 'next-user', group: 'default', role: 1, quota: 1_000_000, usedQuota: 0 } }))
+    await expect(dialog).toHaveCount(0)
+    await matchedToolBadges(page, '密钥待确认')
+    await trigger.click()
+    await expect(dialog).toContainText('其他或未知')
+    await expect(dialog.getByTestId('connection-usage')).toHaveCount(0)
+    await expect(dialog).not.toContainText('已核对本机设置')
+    await expect(dialog).not.toContainText('当前账号 ·')
+    await assertNoMatchedKeyOperations(page)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('connection details recheck a newly installed WorkBuddy without automatically provisioning it', async () => {
+  const page = await open('workBuddyAppears=1')
+  try {
+    await page.getByTestId('tool-workbuddy-connection').click()
+    const dialog = page.getByTestId('tool-connection')
+    await expect(dialog).toContainText('自行安装')
+    const start = await page.evaluate(() => window.v2Test.calls.length)
+    await page.getByTestId('connection-primary').click()
+    await expect(dialog).toContainText('已找到')
+    await expect(page.getByTestId('connection-primary')).toHaveText('设置当前账号')
+    await page.keyboard.press('Escape')
+    await expect(page.getByTestId('home-client-workbuddy')).toBeEnabled()
+    const calls = await page.evaluate(i => window.v2Test.calls.slice(i).filter(call =>
+      /^(scanExternal|configureExternal|installExternal|list.*Models|check.*Connection|syncManaged|createAccountKey|launchExternal)/.test(call.method))
+      .map(call => [call.method, ...call.args]), start)
+    assert.deepEqual(calls, [['scanExternalClients', true, { only: 'workbuddy' }]])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('connection details recover only the inspected client after a failed whole scan', async () => {
+  const page = await open('externalInstalled=1&externalReady=workbuddy')
+  try {
+    await page.getByTestId('tool-workbuddy-source').waitFor()
+    await page.evaluate(() => { window.v2Test.fail = 'scanExternalClients' })
+    await page.getByTestId('home-rescan').click()
+    await page.getByTestId('home-external-error').waitFor()
+    await page.evaluate(() => { window.v2Test.fail = '' })
+    const dialog = page.getByTestId('tool-connection')
+    await page.getByTestId('tool-workbuddy-connection').click()
+    await expect(dialog).toContainText('检测未完成')
+    await page.getByTestId('connection-primary').click()
+    await expect(dialog).toContainText('已核对本机设置')
+    await page.keyboard.press('Escape')
+    await page.getByTestId('tool-claudeDesktop-connection').click()
+    await expect(dialog).toContainText('检测未完成')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+async function openBillingFixture(scenario, site, line, clock = false, strict = true) {
+  const page = await open('billingFixture=' + scenario + '&billingLine=' + line + (strict ? '' : '&singleMount=1') + (site === 'history' ? '&apiPackage=1&sub2api=1' : ''), clock)
+  await page.getByTestId('tool-claude-source').waitFor()
+  await expect.poll(async () => (await fixtureCalls(page, 'getAccountSubscriptionSelf')).length).toBe(1)
+  return page
+}
+
+async function buyFixturePlan(page, history) {
+  await page.getByTestId('nav-recharge').click()
+  await page.getByTestId('account-recharge-plans').getByRole('button', { name: '购买' }).click()
+  const dialog = page.getByRole('dialog', { name: '购买Claude 包月' })
+  await dialog.getByRole('button', { name: history ? '打开支付窗口' : /使用余额支付/ }).click()
+  await expect(dialog).toHaveCount(0)
+}
+
+for (const [retry, line] of [['manual', 'primary'], ['online', 'direct'], ['home', 'primary']]) {
+  test('paid historical subscription keeps the receipt and retries only the affected tool via ' + retry, async () => {
+    const page = await openBillingFixture('timeout', 'history', line)
+    try {
+      await buyFixturePlan(page, true)
+      await expect(page.getByText('订阅已开通，工具待核对')).toBeVisible()
+      await expect(page.getByText(/已付款，Claude 包月已开通/)).toBeVisible()
+      await expect(page.getByText(/暂时无法核对订阅分组.*无需重复购买/)).toBeVisible()
+      await expect(page.getByText('工具无需重新设置')).toHaveCount(0)
+      await expect(page.getByText(/自动使用订阅额度/)).toHaveCount(0)
+      const attempts = () => fixtureCalls(page, 'configureManagedCliKeys')
+      assert.equal((await attempts()).length, 1)
+      await page.evaluate(() => window.v2Test.emit('onAccountPaymentWindowTerminal', { tradeNo: 'FIXTURE-PAID', status: 'success' }))
+      if (retry === 'manual') await page.getByTestId('account-subscription-retry').click()
+      else if (retry === 'home') {
+        await page.getByTestId('nav-home').click()
+        const notice = page.getByTestId('home-bootstrap-result')
+        await expect(notice).toContainText('暂时无法核对订阅分组')
+        await page.getByTestId('tool-claude-connection').click()
+        const detail = page.getByTestId('tool-connection')
+        await expect(detail).toBeVisible()
+        await expect(detail.getByTestId('connection-usage')).toHaveCount(0)
+        await page.keyboard.press('Escape')
+        await notice.getByRole('button', { name: '重新同步' }).click()
+        await page.getByTestId('nav-recharge').click()
+      } else {
+        await setBrowserOnline(page, false)
+        await setBrowserOnline(page, true)
+        await setBrowserOnline(page, true)
+      }
+      await expect(page.getByText('订阅分组已写入并核对')).toBeVisible()
+      await expect(page.getByTestId('account-subscription-retry')).toHaveCount(0)
+      const calls = await attempts()
+      assert.equal(calls.length, 2)
+      for (const [input] of calls) {
+        assert.deepEqual(input.providers, ['claude'])
+        assert.deepEqual(input.subscriptionCheck, { userId: 17, kind: 'activate', group: 'Claude 包月' })
+      }
+      for (const method of ['createAccountSubscriptionPayment', 'syncManagedCliKeys']) assert.equal((await fixtureCalls(page, method)).length, 1, method)
+      assert.equal((await fixtureCalls(page, 'getAccountSubscriptionSelf')).length, 2)
+      for (const method of ['createAccountKey', 'checkToolModels', 'startAiChat', 'purchaseAccountSubscriptionWithBalance']) assert.equal((await fixtureCalls(page, method)).length, 0, method)
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+test('a pending subscription cannot resume after the same numeric account switches sites', async () => {
+  const page = await openBillingFixture('timeout', 'history', 'direct')
+  try {
+    await buyFixturePlan(page, true)
+    await expect(page.getByTestId('account-subscription-retry')).toBeVisible()
+    await page.evaluate(() => window.v2Test.emit('onAccountSessionChanged', {
+      authenticated: true, siteId: 'solov', realmId: 'xm-account',
+      account: { userId: 17, username: 'other-site', group: 'default', role: 1, quota: 1000000, usedQuota: 0 },
+    }))
+    await expect(page.getByTestId('account-subscription-retry')).toHaveCount(0)
+    await setBrowserOnline(page, false)
+    await setBrowserOnline(page, true)
+    await page.getByTestId('nav-home').click()
+    await expect.poll(() => page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'reportWindowActivity').at(-1)?.args[0])).toEqual({ busy: false })
+    const calls = await fixtureCalls(page, 'configureManagedCliKeys')
+    assert.equal(calls.filter(([request]) => request.subscriptionCheck).length, 1)
+    assert.equal((await fixtureCalls(page, 'createAccountSubscriptionPayment')).length, 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('paid historical subscription separates already matched and denied checks from a fresh write', async () => {
+  for (const scenario of ['existing', 'unauthorized']) {
+    const page = await openBillingFixture(scenario, 'history', 'direct')
+    try {
+      await buyFixturePlan(page, true)
+      await expect(page.getByText(scenario === 'existing' ? '订阅分组已核对' : '订阅已开通，工具待核对')).toBeVisible()
+      await expect(page.getByText('订阅分组已写入并核对')).toHaveCount(0)
+      if (scenario === 'unauthorized') await expect(page.getByText(/请重新登录后核对订阅/)).toBeVisible()
+      await setBrowserOnline(page, true)
+      assert.equal((await fixtureCalls(page, 'configureManagedCliKeys')).length, 1)
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
+test('wallet-only receipt reflects a later preference update without repurchasing or resyncing keys', async () => {
+  const page = await openBillingFixture('wallet', 'xm', 'direct', 'fixed')
+  try {
+    await buyFixturePlan(page, false)
+    await expect(page.getByText('工具无需重新设置')).toBeVisible()
+    await expect(page.getByTestId('account-recharge-preference')).toContainText('全部用量从余额扣除')
+    await expect(page.getByText('不使用订阅额度，全部用量从余额扣除。')).toHaveCount(2)
+    await expect(page.getByTestId('sidebar-account-days')).toContainText('100 天')
+    await page.getByTestId('account-recharge-preference').getByText('只用订阅', { exact: true }).click()
+    await expect(page.getByTestId('sidebar-account-days')).toContainText('10 天')
+    await expect(page.getByText('只用订阅，额度用尽后不会扣余额。')).toHaveCount(2)
+    await expect(page.getByText('只用订阅，充值不增加订阅额度')).toBeVisible()
+    assert.equal((await fixtureCalls(page, 'getAccountSubscriptionSelf')).length, 3)
+    assert.equal((await fixtureCalls(page, 'purchaseAccountSubscriptionWithBalance')).length, 1)
+    assert.equal((await fixtureCalls(page, 'configureManagedCliKeys')).length, 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('subscription-only expiry drops the estimate at the boundary without another query or a wallet fallback', async () => {
+  const page = await openBillingFixture('ending', 'xm', 'direct', true)
+  try {
+    const tags = ['home-balance-days', 'sidebar-account-days']
+    for (const id of tags) await expect(page.getByTestId(id)).toContainText('不足 1 天')
+    await page.clock.runFor(999)
+    for (const id of tags) await expect(page.getByTestId(id)).toContainText('不足 1 天')
+    await page.clock.runFor(1)
+    for (const id of tags) await expect(page.getByTestId(id)).toContainText('只用订阅，当前无可用额度')
+    assert.equal((await fixtureCalls(page, 'getAccountSubscriptionSelf')).length, 1)
+    await expect(page.getByTestId('nav-recharge-low')).toHaveCount(0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('subscription-only home, sidebar and overview share one read and never count the blocked wallet', async () => {
+  for (const scenario of ['empty', 'limited']) {
+    const page = await openBillingFixture(scenario, 'xm', 'primary', 'fixed')
+    try {
+      const label = scenario === 'empty' ? '只用订阅，当前无可用额度' : '预计可用 10 天'
+      for (const id of ['home-balance-days', 'sidebar-account-days']) await expect(page.getByTestId(id)).toContainText(label)
+      await expect(page.getByTestId('nav-recharge-low')).toHaveCount(0)
+      await page.getByTestId('sidebar-account-open').click()
+      await expect(page.getByTestId('account-overview-balance')).toContainText(label)
+      if (scenario === 'empty') {
+        await expect(page.getByTestId('account-overview-subscription')).toContainText('当前额度已用尽')
+        await expect(page.getByTestId('account-overview-subscription')).not.toContainText('即将用尽')
+      }
+      assert.equal((await fixtureCalls(page, 'getAccountSubscriptionSelf')).length, 1)
+      assert.equal((await fixtureCalls(page, 'getAccountSubscriptionPlans')).length, 1)
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
+for (const site of ['xm', 'history']) {
+  test('verified connection opens the existing usage bill only on demand for ' + site, async () => {
+    for (const line of ['primary', 'direct']) {
+      const page = await openBillingFixture('connection', site, line)
+      try {
+        await expect.poll(() => page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'reportWindowActivity').at(-1)?.args[0])).toEqual({ busy: false })
+        const reads = (await fixtureCalls(page, 'getAccountUsage')).length
+        await page.getByTestId('tool-claude-connection').click()
+        const dialog = page.getByTestId('tool-connection')
+        await expect(dialog).toContainText(site === 'history' ? '当前账号 · 历史账号' : '当前账号 · 星芒账号')
+        for (const text of ['提问时间', '模型', '密钥', '延迟', '其他客户端', '辅助请求', '预热', '收到回复']) await expect(dialog).toContainText(text)
+        const jump = dialog.getByTestId('connection-usage')
+        await expect(jump).toHaveCount(1)
+        assert.equal((await fixtureCalls(page, 'getAccountUsage')).length, reads)
+        await jump.click()
+        await expect(dialog).toHaveCount(0)
+        await expect(page.getByTestId('account-usage-section')).toBeVisible()
+        await expect.poll(async () => (await fixtureCalls(page, 'getAccountUsage')).length).toBeGreaterThan(reads)
+        const bills = await fixtureCalls(page, 'getAccountUsage')
+        assert.equal(bills.some(([input]) => input.pageSize > 1 && (site === 'history' ? Boolean(input.startDate) : !input.startDate)), true)
+        for (const method of ['configureManagedCliKeys', 'checkToolModels', 'createAccountKey', 'launchCli', 'startAiChat']) assert.equal((await fixtureCalls(page, method)).length, 0, method)
+        await clean(page)
+      } finally { await page.close() }
+    }
+  })
+}
+
+// 真 App + 假 IPC。只推进指定那一次读/写，测试不靠计时器猜哪张回执先到。
+async function openCheckout(scenario = 'wallet', site = 'xm', strict = true) {
+  const page = await openBillingFixture(scenario, site, 'primary', 'fixed', strict)
+  await page.evaluate(async (renewal) => {
+    const api = window.xingmang
+    const [plan] = await api.getAccountSubscriptionPlans()
+    if (renewal) plan.allowBalancePay = false
+    const info = await api.getAccountTopupInfo()
+    const channel = { name: '测试支付', type: 'alipay', provider: 'epay', color: null, icon: null, minTopup: 1 }
+    const state = window.checkout = { plan, info: { ...info, paymentMethods: [channel] }, payable: 10 }
+    api.getAccountTopupInfo = async () => structuredClone(state.info)
+    api.getAccountSubscriptionPlans = async () => state.plan ? [structuredClone(state.plan)] : []
+    api.quoteAccountTopupAmount = async ({ amount }) => ({ amount, payableAmount: amount === 10 ? state.payable : amount })
+    api.createAccountTopupPayment = async () => ({ opened: true, tradeNo: 'TOPUP-B' })
+    api.createAccountSubscriptionPayment = async () => ({ opened: true, tradeNo: 'PLAN-A', expiresAt: null })
+    window.v2Test.calls = []
+  }, scenario === 'limited')
+  await page.getByTestId('nav-recharge').click()
+  await page.getByTestId('account-recharge-plans').waitFor()
+  await expect.poll(async () => (await fixtureCalls(page, 'quoteAccountTopupAmount')).some(([x]) => x.amount === 4000)).toBe(true)
+  await expect(page.getByTestId('account-recharge-submit')).toBeEnabled()
+  return page
+}
+
+async function holdCheckout(page, method) {
+  await page.evaluate((name) => {
+    const api = window.xingmang
+    const previous = Object.getOwnPropertyDescriptor(api, name).value
+    api[name] = (...args) => new Promise((resolve, reject) => {
+      api[name] = previous
+      window.checkout.release = (fail) => fail ? reject(new Error('测试订单未创建')) : resolve(previous(...args))
+    })
+  }, method)
+}
+
+async function releaseCheckout(page, fail = false) {
+  await page.waitForFunction(() => Boolean(window.checkout.release))
+  await page.evaluate((reject) => {
+    window.checkout.release(reject)
+    delete window.checkout.release
+  }, fail)
+}
+
+async function checkoutDialog(page, renewing = false) {
+  const verb = renewing ? '续费' : '购买'
+  await page.getByTestId('account-recharge-plans').getByRole('button', { name: verb }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toHaveAccessibleName(verb + 'Claude 包月')
+  return dialog
+}
+
+async function receipt(page, tradeNo, status, confirming = false) {
+  await page.evaluate(event => window.v2Test.emit('onAccountPaymentWindowTerminal', event), { tradeNo, status, confirming })
+}
+
+for (const strict of [false, true]) {
+  test('checkout reads once per page and tier with StrictMode ' + strict, async () => {
+    const page = await openCheckout('wallet', 'xm', strict)
+    try {
+      const counts = {}
+      for (const name of ['getAccountTopupInfo', 'getAccountSubscriptionPlans', 'getAccountSubscriptionSelf', 'getAccountTopupOrders', 'getAccountProfile', 'getAccountSession', 'quoteAccountTopupAmount']) {
+        counts[name] = (await fixtureCalls(page, name)).length
+      }
+      console.info('checkout-mount', strict, JSON.stringify(counts))
+      assert.equal(counts.getAccountTopupInfo, 1)
+      assert.equal(counts.getAccountTopupOrders, 1)
+      assert.equal(counts.getAccountSubscriptionPlans, 1)
+      assert.equal(counts.quoteAccountTopupAmount, 4)
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+for (const disabled of [false, true]) {
+  test('checkout stops same-price plan replacement or revoked balance ' + disabled, async () => {
+    const page = await openCheckout()
+    try {
+      const dialog = await checkoutDialog(page)
+      await page.evaluate(off => {
+        if (off) window.checkout.plan.allowBalancePay = false
+        else Object.assign(window.checkout.plan, { title: '另一套餐', upgradeGroup: '另一分组' })
+      }, disabled)
+      await dialog.getByRole('button', { name: /使用余额支付/ }).click()
+      await expect(page.getByTestId('account-subscription-plan-changed')).toContainText(disabled ? '余额' : '另一分组')
+      assert.deepEqual(await fixtureCalls(page, 'purchaseAccountSubscriptionWithBalance'), [])
+      assert.deepEqual(await fixtureCalls(page, 'createAccountSubscriptionPayment'), [])
+      if (disabled) {
+        await expect(dialog.getByRole('button', { name: /使用余额支付/ })).toHaveCount(0)
+        await dialog.getByRole('button', { name: '取消' }).click()
+      } else {
+        await expect(dialog).toHaveAccessibleName('购买另一套餐')
+        await dialog.getByRole('button', { name: /使用余额支付/ }).click()
+        await expect(dialog).toHaveCount(0)
+        assert.deepEqual(await fixtureCalls(page, 'purchaseAccountSubscriptionWithBalance'), [[71]])
+      }
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+test('checkout retains renewal through a changed online plan and a fresh confirmation', async () => {
+  const page = await openCheckout('limited')
+  try {
+    const dialog = await checkoutDialog(page, true)
+    await page.evaluate(() => { window.checkout.plan.durationValue = 17 })
+    await dialog.getByRole('button', { name: '打开支付窗口' }).click()
+    await expect(page.getByTestId('account-subscription-plan-changed')).toContainText('17')
+    await expect(dialog).toHaveAccessibleName('续费Claude 包月')
+    assert.deepEqual(await fixtureCalls(page, 'createAccountSubscriptionPayment'), [])
+    await dialog.getByRole('button', { name: '打开支付窗口' }).click()
+    await expect(dialog).toHaveCount(0)
+    assert.deepEqual(await fixtureCalls(page, 'createAccountSubscriptionPayment'), [[{ planId: 71, provider: 'epay', paymentMethod: 'alipay' }]])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+for (const fail of [true, false]) {
+  test('checkout reconciles a closed subscription during topup creation, topup fails ' + fail, async () => {
+    const page = await openCheckout('existing', 'history')
+    try {
+      const dialog = await checkoutDialog(page)
+      await dialog.getByRole('button', { name: '打开支付窗口' }).click()
+      await expect(dialog).toHaveCount(0)
+      await receipt(page, 'PLAN-A', 'closed', true)
+      const notice = page.locator('section[data-testid="account-payment-notice"]')
+      await expect(notice).toContainText('正在确认订单 PLAN-A')
+      await expect(page.getByTestId('account-recharge-submit')).toBeEnabled()
+      await holdCheckout(page, 'createAccountTopupPayment')
+      await page.getByTestId('account-recharge-submit').click()
+      await page.waitForFunction(() => Boolean(window.checkout.release))
+      await receipt(page, 'PLAN-A', 'success')
+      await receipt(page, 'PLAN-A', 'success')
+      await releaseCheckout(page, fail)
+      await expect(notice).toContainText('订单 PLAN-A 已付款')
+      await expect.poll(async () => (await fixtureCalls(page, 'configureManagedCliKeys')).length).toBe(1)
+      await receipt(page, 'PLAN-A', 'closed', true)
+      await receipt(page, 'PLAN-A', 'failed')
+      if (!fail) {
+        await receipt(page, 'TOPUP-B', 'success')
+        await expect(page.getByTestId('account-payment-balance-roll')).toBeVisible()
+      }
+      assert.equal((await fixtureCalls(page, 'configureManagedCliKeys')).length, 1)
+      assert.equal((await fixtureCalls(page, 'createAccountTopupPayment')).length, 1)
+      assert.equal((await fixtureCalls(page, 'createAccountSubscriptionPayment')).length, 1)
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+for (const change of ['min', 'channel', 'disabled', 'gone', 'failed']) {
+  test('checkout rejects a stale topup condition ' + change, async () => {
+    const page = await openCheckout()
+    try {
+      await page.evaluate(reason => {
+        const { info } = window.checkout
+        if (reason === 'min') info.minTopup = 20
+        if (reason === 'channel') info.paymentMethods[0].minTopup = 20
+        if (reason === 'disabled') info.onlineTopupEnabled = false
+        if (reason === 'gone') info.paymentMethods = []
+        if (reason === 'failed') window.v2Test.fail = 'getAccountTopupInfo'
+      }, change)
+      const submit = page.getByTestId('account-recharge-submit')
+      await submit.click()
+      await expect.poll(async () => (await fixtureCalls(page, 'getAccountTopupInfo')).length).toBeGreaterThan(1)
+      await expect(submit).toHaveText('充值')
+      assert.deepEqual(await fixtureCalls(page, 'createAccountTopupPayment'), [])
+      await expect(page.getByRole('dialog')).toHaveCount(0)
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+test('checkout refreshes changed offers again and locks the submitted payment dialog', async () => {
+  const page = await openCheckout()
+  try {
+    await page.evaluate(() => { window.checkout.payable = 10.01 })
+    await page.getByTestId('account-recharge-submit').click()
+    const dialog = page.getByRole('dialog', { name: '确认充值报价' })
+    const pay = dialog.getByRole('button', { name: '打开支付窗口' })
+    await expect(dialog).toContainText('10.01')
+    await page.evaluate(() => { window.checkout.info.discounts[10] = 0.8 })
+    await pay.click()
+    await expect(page.getByTestId('account-recharge-quote-bonus')).toBeVisible()
+    assert.deepEqual(await fixtureCalls(page, 'createAccountTopupPayment'), [])
+    await holdCheckout(page, 'createAccountTopupPayment')
+    await pay.evaluate(button => { button.click(); button.click() })
+    await page.waitForFunction(() => Boolean(window.checkout.release))
+    await expect(dialog.getByRole('button', { name: '取消' })).toBeDisabled()
+    await page.keyboard.press('Escape')
+    await page.mouse.click(4, 4)
+    await expect(dialog).toBeVisible()
+    await releaseCheckout(page)
+    await expect(dialog).toHaveCount(0)
+    assert.deepEqual(await fixtureCalls(page, 'createAccountTopupPayment'), [[{ amount: 10, paymentMethod: 'alipay' }]])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 这两个页签也走真实导航和桥接层，固定当前时刻，只检查用户本次发出的明细查询。
+for (const history of [false, true]) {
+  test('billing filters retain the requested time window, calendar ' + history, async () => {
+    const page = await openBillingFixture('wallet', history ? 'history' : 'xm', 'direct', 'fixed')
+    try {
+      await page.evaluate(() => {
+        window.xingmang.getAccountUsage = async ({ page, pageSize }) => ({ page, pageSize, total: 42, records: [], stats: { quota: 0, rpm: 0, tpm: 0 } })
+      })
+      await page.getByTestId('sidebar-account-open').click()
+      await page.getByRole('tab', { name: '用量账单' }).click()
+      const last = async () => (await fixtureCalls(page, 'getAccountUsage')).filter(([input]) => input?.pageSize === 20).at(-1)?.[0]
+      const range = label => page.locator('.v2-usage-range').getByText(label, { exact: true }).click()
+      const filters = page.getByRole('tabpanel').locator('.v2-business-filters:visible')
+      await filters.getByTestId('account-filters-toggle').click()
+      if (!history) await range('24 小时')
+      await expect.poll(async () => history ? (await last())?.startDate : (await last())?.startTimestamp).toBe(history ? '2026-09-06' : Date.parse('2026-09-11T04:00:00Z') / 1000)
+      const before = await last()
+      await filters.getByLabel('模型名称').fill('fixture-model')
+      const apply = () => filters.getByRole('button', { name: '查询', exact: true }).click()
+      await apply()
+      await expect.poll(async () => (await last())?.modelName).toBe('fixture-model')
+      const dates = history ? ['startDate', 'endDate'] : ['startTimestamp', 'endTimestamp']
+      for (const key of dates) assert.equal((await last())[key], before[key], key)
+      await page.getByRole('tabpanel').getByRole('button', { name: '下一页' }).click()
+      await expect.poll(async () => (await last()).page).toBe(2)
+      for (const key of dates) assert.equal((await last())[key], before[key], key)
+      if (!history) {
+        for (const days of [7, 30]) {
+          await range(days + ' 天')
+          const expected = await page.evaluate(n => {
+            const day = new Date()
+            day.setDate(day.getDate() - n + 1)
+            return day.setHours(0, 0, 0, 0) / 1000
+          }, days)
+          await expect.poll(async () => (await last()).startTimestamp).toBe(expected)
+          assert.equal((await last()).page, 1)
+          assert.equal((await last()).modelName, 'fixture-model')
+        }
+      }
+      const start = history ? '2026-08-06' : '2026-08-06T07:30'
+      const end = history ? '2026-08-08' : '2026-08-08T12:15'
+      await filters.getByLabel(history ? '开始日期' : '开始时间').fill(start)
+      await filters.getByLabel(history ? '结束日期' : '结束时间').fill(end)
+      await apply()
+      const manual = history ? [start, end] : await page.evaluate(values => values.map(value => new Date(value).getTime() / 1000), [start, end])
+      await expect.poll(async () => (await last())[dates[0]]).toBe(manual[0])
+      if (!history) await range('24 小时')
+      for (const [i, key] of dates.entries()) assert.equal((await last())[key], manual[i], key)
+      await filters.getByRole('button', { name: '重置筛选' }).click()
+      await expect.poll(async () => (await last()).modelName).toBeFalsy()
+      for (const key of dates) assert.equal((await last())[key], before[key], key)
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+test('billing unavailable affiliate data stays unknown, retries and keeps only this identity’s last read', async () => {
+  const page = await openBillingFixture('wallet', 'history', 'primary', 'fixed')
+  try {
+    await page.evaluate(() => {
+      const profile = Object.getOwnPropertyDescriptor(window.xingmang, 'getAccountProfile').value
+      window.hasAffiliate = false
+      window.xingmang.getAccountProfile = async () => ({
+        ...await profile(), ...(window.hasAffiliate ? { affCode: 'INVITE-17', affCount: 7, affQuota: 12, affHistoryQuota: 50 } : { affiliateUnavailable: true }),
+      })
+    })
+    await page.getByTestId('sidebar-account-open').click()
+    const invite = page.getByRole('tab', { name: '邀请返利' })
+    await invite.click()
+    const retry = page.getByTestId('account-invite-retry')
+    const tab = page.getByRole('tabpanel')
+    await expect(retry).toBeVisible()
+    await expect(tab).not.toContainText(/0 人|暂无返利|已全部转入/)
+    await page.evaluate(() => { window.hasAffiliate = true })
+    await retry.click()
+    await expect(tab).toContainText('7 人')
+    await expect(page.getByTestId('account-invite-transfer')).toBeEnabled()
+    await page.evaluate(() => { window.hasAffiliate = false })
+    await page.getByTestId('account-refresh').click()
+    await expect(retry).toBeVisible()
+    await expect(tab).toContainText(/上次.*\d{2}:\d{2}/)
+    await expect(tab).toContainText('7 人')
+    await expect(page.getByTestId('account-invite-transfer')).toBeDisabled()
+    await page.evaluate(async () => {
+      const session = await window.xingmang.getAccountSession()
+      window.v2Test.emit('onAccountSessionChanged', { ...session, account: { ...session.account, userId: 18, username: 'next-user' } })
+    })
+    await expect(page.getByTestId('account-invite-code')).toHaveCount(0)
+    await page.getByTestId('sidebar-account-open').click()
+    await invite.click()
+    await expect(retry).toBeVisible()
+    await expect(tab).not.toContainText(/INVITE-17|7 人|上次.*\d{2}:\d{2}/)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('checkout cannot dismiss or duplicate an order already submitted from the quote dialog', async () => {
+  const page = await openCheckout()
+  try {
+    await page.evaluate(() => { window.checkout.payable = 10.01 })
+    await page.getByTestId('account-recharge-submit').click()
+    const dialog = page.getByRole('dialog', { name: '确认充值报价' })
+    const submit = dialog.getByRole('button', { name: '打开支付窗口' })
+    await holdCheckout(page, 'createAccountTopupPayment')
+    await submit.evaluate(button => { button.click(); button.click() })
+    await page.waitForFunction(() => Boolean(window.checkout.release))
+    await page.keyboard.press('Escape')
+    await page.mouse.click(4, 4)
+    await expect(dialog).toBeVisible()
+    await expect(dialog.getByRole('button', { name: '取消' })).toBeDisabled()
+    await receipt(page, 'TOPUP-B', 'success')
+    await receipt(page, 'TOPUP-B', 'closed', true)
+    await releaseCheckout(page)
+    await expect(page.getByTestId('account-payment-balance-roll')).toBeVisible()
+    await expect(dialog).toHaveCount(0)
+    assert.equal((await fixtureCalls(page, 'createAccountTopupPayment')).length, 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('checkout exposes Stripe for supported subscriptions only, never for a generic balance topup', async () => {
+  const page = await openCheckout()
+  try {
+    await page.evaluate(() => {
+      const { info, plan } = window.checkout
+      info.paymentMethods = [{ ...info.paymentMethods[0], type: 'stripe', provider: 'stripe', name: 'Stripe' }]
+      info.stripeTopupEnabled = true
+      info.onlineTopupEnabled = false
+      plan.allowBalancePay = false
+      plan.stripePriceId = 'price-fixture'
+    })
+    await page.getByTestId('account-refresh').click()
+    await expect(page.getByTestId('account-recharge-no-methods')).toBeVisible()
+    await expect(page.getByTestId('account-recharge-submit')).toBeDisabled()
+    assert.deepEqual(await fixtureCalls(page, 'createAccountTopupPayment'), [])
+    const dialog = await checkoutDialog(page)
+    await expect(dialog.getByRole('radio', { name: 'Stripe' })).toBeChecked()
+    await dialog.getByRole('button', { name: '打开支付窗口' }).click()
+    await expect(dialog).toHaveCount(0)
+    assert.deepEqual(await fixtureCalls(page, 'createAccountSubscriptionPayment'), [[{ planId: 71, provider: 'stripe' }]])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+for (const scenario of ['cancel', 'switch', 'lost-channel', 'withdrawn']) {
+  test('checkout stops before creating a subscription after ' + scenario, async () => {
+    const page = await openCheckout('limited')
+    try {
+      const dialog = await checkoutDialog(page, true)
+      if (scenario === 'lost-channel') await page.evaluate(() => { window.checkout.info.onlineTopupEnabled = false })
+      if (scenario === 'withdrawn') await page.evaluate(() => { window.checkout.plan = null })
+      await holdCheckout(page, 'getAccountSubscriptionPlans')
+      await dialog.getByRole('button', { name: '打开支付窗口' }).click()
+      await page.waitForFunction(() => Boolean(window.checkout.release))
+      if (scenario === 'cancel') await page.keyboard.press('Escape')
+      if (scenario === 'switch') await page.evaluate(async () => {
+        const session = await window.xingmang.getAccountSession()
+        window.v2Test.emit('onAccountSessionChanged', { ...session, account: { ...session.account, userId: 18 } })
+      })
+      await releaseCheckout(page)
+      if (scenario === 'cancel' || scenario === 'switch') await expect(dialog).toHaveCount(0)
+      else {
+        await expect(dialog.getByRole('button', { name: '打开支付窗口' })).toBeDisabled()
+        await expect(page.getByTestId('account-subscription-plan-changed')).toContainText(scenario === 'withdrawn' ? '下架' : '支付方式')
+      }
+      assert.deepEqual(await fixtureCalls(page, 'createAccountSubscriptionPayment'), [])
+      assert.deepEqual(await fixtureCalls(page, 'purchaseAccountSubscriptionWithBalance'), [])
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+test('checkout historical presets share one read per review and never reuse a changed fee for submission', async () => {
+  const page = await openBillingFixture('existing', 'history', 'primary', 'fixed', false)
+  try {
+    await page.evaluate(async () => {
+      const info = await window.xingmang.getAccountTopupInfo()
+      window.checkout = { changed: false }
+      window.xingmang.getAccountTopupInfo = async () => ({
+        ...info, amountOptions: [10, 35], discounts: {}, creditMultiplier: 1.5,
+        presetPayableAmounts: { 10: 10.2, 35: window.checkout.changed ? 35.71 : 35.7 },
+      })
+      window.xingmang.createAccountTopupPayment = async () => ({ opened: true, tradeNo: 'HISTORY' })
+      window.v2Test.calls = []
+    })
+    await page.getByTestId('nav-recharge').click()
+    await page.getByRole('button', { name: /到账 \$52\.50，实付 ¥35\.70，送 50%/ }).click()
+    await page.evaluate(() => { window.checkout.changed = true })
+    await page.getByTestId('account-recharge-submit').click()
+    const dialog = page.getByRole('dialog', { name: '确认充值报价' })
+    await expect(dialog).toContainText('¥35.71')
+    assert.deepEqual(await fixtureCalls(page, 'createAccountTopupPayment'), [])
+    await dialog.getByRole('button', { name: '打开支付窗口' }).click()
+    await expect(dialog).toHaveCount(0)
+    assert.equal((await fixtureCalls(page, 'getAccountTopupInfo')).length, 3)
+    assert.deepEqual(await fixtureCalls(page, 'quoteAccountTopupAmount'), [])
+    assert.deepEqual(await fixtureCalls(page, 'createAccountTopupPayment'), [[{ amount: 35, paymentMethod: 'alipay' }]])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('checkout keeps a receipt that arrives during a new quote even if the later order fails', async () => {
+  const page = await openCheckout('existing', 'history', false)
+  try {
+    const dialog = await checkoutDialog(page)
+    await dialog.getByRole('button', { name: '打开支付窗口' }).click()
+    await receipt(page, 'PLAN-A', 'closed', true)
+    await holdCheckout(page, 'getAccountTopupInfo')
+    await page.evaluate(() => { window.v2Test.fail = 'createAccountTopupPayment' })
+    await page.getByTestId('account-recharge-submit').click()
+    await page.waitForFunction(() => Boolean(window.checkout.release))
+    await receipt(page, 'PLAN-A', 'success')
+    await releaseCheckout(page)
+    await expect.poll(async () => (await fixtureCalls(page, 'createAccountTopupPayment')).length).toBe(1)
+    await expect(page.getByTestId('account-payment-notice')).toContainText('订单 PLAN-A 已付款')
+    assert.equal((await fixtureCalls(page, 'configureManagedCliKeys')).length, 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+for (const outcome of ['success', 'expired', 'failed', 'switch']) {
+  test('checkout correlates early and repeated terminal events by order and site ' + outcome, async () => {
+    const page = await openCheckout('existing', 'history', false)
+    try {
+      const dialog = await checkoutDialog(page)
+      await holdCheckout(page, 'createAccountSubscriptionPayment')
+      await dialog.getByRole('button', { name: '打开支付窗口' }).click()
+      await page.waitForFunction(() => Boolean(window.checkout.release))
+      if (outcome === 'switch') {
+        await page.evaluate(async () => {
+          const { account } = await window.xingmang.getAccountSession()
+          window.v2Test.emit('onAccountSessionChanged', { authenticated: true, account, siteId: 'solov', realmId: 'xm-account' })
+        })
+      }
+      await page.evaluate(status => {
+        const emit = (tradeNo, state) => window.v2Test.emit('onAccountPaymentWindowTerminal', { tradeNo, status: state, confirming: state === 'closed' })
+        for (let id = 0; id < 9; id++) emit('OTHER-' + id, 'success')
+        emit(null, 'success')
+        emit('PLAN-A', 'closed')
+        emit('PLAN-A', status === 'switch' ? 'success' : status)
+        emit('PLAN-A', 'success')
+      }, outcome)
+      await releaseCheckout(page)
+      await expect(dialog).toHaveCount(0)
+      await receipt(page, 'PLAN-A', 'closed', true)
+      await receipt(page, 'PLAN-A', 'success')
+      const notice = page.getByTestId('account-payment-notice')
+      if (outcome === 'switch') await expect(notice).toHaveCount(0)
+      else await expect(notice).toContainText(outcome === 'success' ? '订单 PLAN-A 已付款' : outcome === 'expired' ? '支付已超时' : '支付未完成')
+      const applied = (await fixtureCalls(page, 'configureManagedCliKeys')).filter(([input]) => input.subscriptionCheck)
+      assert.equal(applied.length, outcome === 'success' ? 1 : 0)
+      assert.equal((await fixtureCalls(page, 'createAccountSubscriptionPayment')).length, 1)
+      assert.deepEqual(await fixtureCalls(page, 'createAccountTopupPayment'), [])
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+for (const action of ['dismiss', 'minimum', 'eligibility']) {
+  test('checkout rechecks the final offer before topup and stops on ' + action, async () => {
+    const page = await openCheckout()
+    try {
+      await page.evaluate(() => { window.checkout.payable = 10.02 })
+      await page.getByTestId('account-recharge-submit').click()
+      const dialog = page.getByRole('dialog', { name: '确认充值报价' })
+      await expect(dialog).toContainText('¥10.02')
+      await holdCheckout(page, 'getAccountTopupInfo')
+      await dialog.getByRole('button', { name: '打开支付窗口' }).click()
+      await page.waitForFunction(() => Boolean(window.checkout.release))
+      if (action === 'dismiss') await page.keyboard.press('Escape')
+      else await page.evaluate(change => {
+        if (change === 'minimum') window.checkout.info.paymentMethods[0].minTopup = 20
+        else window.checkout.info.paymentComplianceConfirmed = false
+      }, action)
+      await releaseCheckout(page)
+      await expect(dialog).toHaveCount(0)
+      await expect(page.getByTestId('account-recharge-submit')).toHaveText('充值')
+      assert.deepEqual(await fixtureCalls(page, 'createAccountTopupPayment'), [])
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
+test('checkout discards a quote when the background read has already disabled the selected method', async () => {
+  const page = await openCheckout('wallet', 'xm', false)
+  try {
+    await holdCheckout(page, 'quoteAccountTopupAmount')
+    await page.getByTestId('account-recharge-submit').click()
+    await page.waitForFunction(() => Boolean(window.checkout.release))
+    await page.evaluate(() => { window.checkout.info.paymentMethods = [] })
+    await page.getByTestId('account-refresh').click()
+    await expect(page.getByTestId('account-recharge-no-methods')).toBeVisible()
+    await releaseCheckout(page)
+    await expect(page.getByTestId('account-recharge-submit')).toBeDisabled()
+    await expect(page.getByTestId('account-recharge-submit')).toHaveText('充值')
+    assert.deepEqual(await fixtureCalls(page, 'createAccountTopupPayment'), [])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('checkout refreshes a paid order beyond a held pending query and coalesces duplicate receipts', async () => {
+  const page = await openCheckout('wallet', 'xm', false)
+  try {
+    await holdCheckout(page, 'getAccountTopupOrders')
+    await page.getByTestId('account-recharge-submit').click()
+    await page.waitForFunction(() => Boolean(window.checkout.release))
+    await page.evaluate(() => {
+      window.xingmang.getAccountTopupOrders = async () => ({ page: 1, pageSize: 20, total: 1,
+        orders: [{ id: 2, amount: 10, money: 10, tradeNo: 'TOPUP-B', paymentMethod: 'alipay', paymentProvider: 'epay',
+          createdAt: '2026-09-12T00:00:00Z', completedAt: '2026-09-12T00:01:00Z', status: 'success' }] })
+      for (let i = 0; i < 3; i++) window.v2Test.emit('onAccountPaymentWindowTerminal', { tradeNo: 'TOPUP-B', status: 'success' })
+    })
+    await expect(page.getByTestId('account-payment-balance-roll')).toBeVisible()
+    await releaseCheckout(page)
+    await expect(page.getByTestId('account-orders-section')).toContainText('TOPUP-B')
+    assert.equal((await fixtureCalls(page, 'getAccountTopupOrders')).length, 3)
+    assert.equal((await fixtureCalls(page, 'createAccountTopupPayment')).length, 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('remote records show partial totals, distinguish a read failure from no history and retry the same filter', async () => {
+  const page = await open('allInstalled=1&recentWorkspaces=1')
+  try {
+    await page.evaluate(async () => {
+      const base = await window.xingmang.listProviderSessions()
+      window.xingmang.listProviderSessions = async ({ provider }) => {
+        const result = structuredClone(base)
+        if (!window.v2Test.recovered) {
+          Object.assign(result.capabilities.claude, { readable: false, reason: 'internal-path-do-not-show' })
+          result.items = result.items.filter((item) => item.provider !== 'claude')
+          result.stats.byProvider.claude = 0
+        }
+        if (provider !== 'all') result.items = result.items.filter((item) => item.provider === provider)
+        result.total = result.items.length
+        return result
+      }
+    })
+    await page.getByTestId('nav-sessions').click()
+    const sessions = page.getByTestId('page-sessions')
+    await expect(sessions.getByTestId('sessions-row-codex:4')).toBeVisible()
+    const warning = sessions.getByTestId('sessions-read-failure')
+    await expect(warning).toContainText(/Claude Code.*总数未知/)
+    await expect(sessions).not.toContainText('internal-path-do-not-show')
+    await expect(sessions.getByTestId('sessions-tool-claude')).not.toContainText('0')
+    if (process.env.REMOTE_PROOF_DIR) await page.screenshot({ path: path.join(process.env.REMOTE_PROOF_DIR, 'records-partial.png') })
+    await sessions.getByTestId('sessions-tool-claude').click()
+    await expect(sessions.getByTestId('sessions-row-codex:4')).toHaveCount(0)
+    await expect(warning).toContainText('Claude Code')
+    await expect(sessions.getByTestId('sessions-empty-open-tools')).toHaveCount(0)
+    await page.evaluate(() => { window.v2Test.recovered = true })
+    await warning.getByRole('button', { name: '重新读取' }).click()
+    await expect(sessions.getByTestId('sessions-row-claude:1')).toBeVisible()
+    await expect(warning).toHaveCount(0)
+    await expect(sessions.getByTestId('sessions-row-codex:4')).toHaveCount(0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('remote records keep the search and tool after deleting the last row of page three', async () => {
+  const page = await open('allInstalled=1&recentWorkspaces=1&sessionDelete=1')
+  try {
+    await page.evaluate(async () => {
+      const base = await window.xingmang.listProviderSessions()
+      const item = base.items[0]
+      const rows = Array.from({ length: 41 }, (_, i) => ({ ...item, id: 'claude:' + (41 - i), title: '会话 ' + (41 - i) }))
+      window.xingmang.listProviderSessions = async (query) => {
+        const deleted = window.v2Test.calls.some((call) => call.method === 'deleteProviderSession')
+        const total = deleted ? 40 : 41
+        const pages = Math.ceil(total / query.pageSize)
+        const page = Math.min(query.page, pages)
+        return { ...base, total, pages, page, items: rows.slice((page - 1) * query.pageSize, Math.min(total, page * query.pageSize)) }
+      }
+    })
+    await page.getByTestId('nav-sessions').click()
+    const sessions = page.getByTestId('page-sessions')
+    await sessions.getByTestId('sessions-tool-claude').click()
+    await sessions.getByTestId('sessions-search').fill('会话')
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'listProviderSessions' && entry.args[0]?.search === '会话'))
+    const next = sessions.getByRole('button', { name: '下一页' })
+    await next.click()
+    await expect(sessions.getByTestId('sessions-row-claude:21')).toBeVisible()
+    await next.click()
+    await sessions.getByTestId('sessions-view-claude:1').click()
+    await page.getByTestId('session-detail-delete').click()
+    await page.getByTestId('session-delete-confirm').getByRole('button', { name: '彻底删除' }).click()
+    await expect(sessions.getByTestId('sessions-row-claude:21')).toBeVisible()
+    await expect(sessions.locator('.v2-business-pagination')).toContainText('2 / 2')
+    await expect(next).toBeDisabled()
+    await sessions.getByRole('button', { name: '上一页' }).click()
+    await expect(sessions.getByTestId('sessions-row-claude:41')).toBeVisible()
+    const last = await page.evaluate(() => window.v2Test.calls.filter((call) => call.method === 'listProviderSessions' && call.args[0]?.pageSize === 20).at(-1).args[0])
+    assert.deepEqual([last.page, last.search, last.provider], [1, '会话', 'claude'])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('remote cached page reads the current computer model again when shown', async () => {
+  const page = await open('allInstalled=1')
+  try {
+    await page.evaluate(async () => {
+      const config = await window.xingmang.getConfig()
+      window.v2Test.follow = 'mock-default-first'
+      window.xingmang.getConfig = async () => {
+        const next = structuredClone(config)
+        next.providers.codex.model = window.v2Test.follow
+        return next
+      }
+    })
+    const model = page.getByTestId('settings-remote-model')
+    await page.getByTestId('nav-remote').click()
+    await expect(model).toContainText('mock-default-first')
+    await page.getByTestId('nav-home').click()
+    await expect(model).toBeHidden()
+    await page.evaluate(() => { window.v2Test.follow = 'mock-default-second' })
+    await page.getByTestId('nav-remote').click()
+    await expect(model).toContainText('mock-default-second')
+    await expect(model).not.toContainText('mock-default-first')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('remote home refuses an unverified resume and retries only the chosen record', async () => {
+  const page = await open('allInstalled=1&recentWorkspaces=1')
+  try {
+    const resume = page.getByTestId('home-recent-resume-claude:1')
+    await expect(resume).toBeEnabled()
+    const reason = '未能核对所选对话、服务来源或文件夹，请刷新记录后重试。'
+    await page.evaluate((message) => { window.v2Test.fail = 'launchCli'; window.v2Test.failMessage = message }, reason)
+    await resume.click()
+    await expect.poll(() => launchCliCalls(page)).toHaveLength(1)
+    const chosen = ['claude', 'C:\\work\\my-app', 'resumeLast', 'claude:1']
+    assert.deepEqual(await launchCliCalls(page), [chosen])
+    await expect(page.getByText(/未能核对所选对话/).first()).toBeVisible()
+    await page.evaluate(() => { window.v2Test.fail = '' })
+    await page.getByTestId('operation-error-retry').click()
+    await expect.poll(() => launchCliCalls(page)).toEqual([chosen, chosen])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('remote home does not open a new conversation if the chosen folder disappears', async () => {
+  const page = await open('allInstalled=1&recentWorkspaces=1&workspaceGone=1')
+  try {
+    await page.getByTestId('home-recent-resume-claude:1').click()
+    await expect(page.getByTestId('operation-error')).toBeVisible()
+    assert.deepEqual(await launchCliCalls(page), [['claude', 'C:\\work\\my-app', 'resumeLast', 'claude:1']])
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'chooseWorkspace')), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('remote records in dark mode paginate only the known rows when another source fails', async () => {
+  const page = await open('allInstalled=1&recentWorkspaces=1&theme=dark')
+  try {
+    await page.evaluate(async () => {
+      const base = await window.xingmang.listProviderSessions()
+      Object.assign(base.capabilities.codex, { available: false, readable: false, readFailed: true })
+      const rows = Array.from({ length: 21 }, (_, index) => ({ ...base.items[0], id: 'claude:' + (index + 1), title: '会话 ' + (index + 1) }))
+      base.stats = { total: rows.length, byProvider: { claude: rows.length, codex: 0, gemini: 0, grok: 0 } }
+      window.xingmang.listProviderSessions = async ({ page, pageSize }) => ({
+        ...base, page, pageSize, items: rows.slice((page - 1) * pageSize, page * pageSize), total: 21, pages: Math.ceil(21 / pageSize),
+      })
+    })
+    await page.getByTestId('nav-sessions').click()
+    const sessions = page.getByTestId('page-sessions')
+    await expect(sessions.getByTestId('sessions-read-failure')).toContainText(/Codex CLI.*总数未知/)
+    await sessions.getByRole('button', { name: '下一页' }).click()
+    await expect(sessions.getByTestId('sessions-row-claude:21')).toBeVisible()
+    await expect(sessions.locator('.v2-business-pagination')).toContainText('已读取 21 条')
+    await expect(sessions.getByTestId('sessions-tool-all')).not.toContainText(/\d/)
+    await expect(sessions.getByTestId('sessions-tool-claude')).toContainText('21')
+    if (process.env.REMOTE_PROOF_DIR) await page.screenshot({ path: path.join(process.env.REMOTE_PROOF_DIR, 'records-partial-dark.png') })
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('remote continuity requires a deliberate choice, drops a stale picker and can start fresh offline', async () => {
+  for (const theme of ['light', 'dark']) {
+    const page = await open('allInstalled=1&theme=' + theme)
+    try {
+      await page.evaluate(async () => {
+        const state = await window.xingmang.getCodexRemoteState()
+        const item = { id: '01a20101-8c39-7c23-a0e8-2036f142d454', title: '对话 1', folder: '~/projects/demo', updatedAt: 1795313244000 }
+        const fixture = window.v2Test.remoteChoice = { calls: [], reads: 0, offline: false, fail: false }
+        const pending = () => {
+          Object.assign(state, { workspaceDirectory: item.folder, conversationNeedsSelection: true, conversation: undefined, permission: 'readOnly' })
+          state.conversationRevision = (state.conversationRevision ?? 0) + 1
+          state.revision += 1
+          window.v2Test.emit('onCodexRemoteStateChanged', structuredClone(state))
+        }
+        window.v2Test.reselect = pending
+        window.xingmang.getCodexRemoteState = async () => structuredClone(state)
+        window.xingmang.listCodexRemoteConversations = async () => {
+          fixture.reads += 1
+          if (fixture.offline) throw new Error('读取失败')
+          return { supported: true, items: [item] }
+        }
+        window.xingmang.chooseCodexRemoteConversation = async (id) => {
+          fixture.calls.push(id)
+          if (fixture.fail) throw new Error('选择未保存，请重试。')
+          state.conversationNeedsSelection = undefined
+          state.conversation = id === item.id ? item : undefined
+          state.revision += 1
+          return structuredClone(state)
+        }
+        pending()
+      })
+      await page.getByTestId('nav-remote').click()
+      const row = page.getByTestId('settings-remote-conversation-row')
+      const openList = page.getByTestId('settings-remote-conversation')
+      const dialog = page.getByTestId('settings-remote-conversation-dialog')
+      const confirm = page.getByTestId('settings-remote-conversation-ok')
+      const pick = page.getByTestId('settings-remote-conversation-option')
+      const fresh = page.getByTestId('settings-remote-conversation-new')
+      const calls = () => page.evaluate(() => window.v2Test.remoteChoice.calls)
+      await expect(row).toContainText('重新选择')
+      await expect(row).not.toContainText('新对话，将在')
+      await openList.scrollIntoViewIfNeeded()
+      await page.screenshot({ path: path.join(artifacts, 'remote-pending-' + theme + '.png') })
+      await openList.click()
+      await expect(pick).toBeVisible()
+      assert.equal(await page.evaluate(() => window.v2Test.remoteChoice.reads), 1)
+      await expect(fresh).toHaveAttribute('aria-checked', 'false')
+      await expect(confirm).toBeDisabled()
+      await page.screenshot({ path: path.join(artifacts, 'remote-choice-' + theme + '.png') })
+      await pick.click()
+      await page.evaluate(() => window.v2Test.reselect())
+      await expect(dialog).toBeHidden()
+      assert.deepEqual(await calls(), [])
+      await openList.click()
+      await pick.click()
+      await page.evaluate(() => { window.v2Test.remoteChoice.fail = true })
+      await confirm.click()
+      await expect(page.getByTestId('settings-remote-conversation-error')).toContainText('未保存')
+      await expect(row).toContainText('重新选择')
+      await page.evaluate(() => { window.v2Test.remoteChoice.fail = false })
+      await confirm.click()
+      await expect(row).toContainText('继续「对话 1」')
+      await page.evaluate(() => { window.v2Test.remoteChoice.offline = true; window.v2Test.reselect() })
+      await expect(row).toContainText('重新选择')
+      await openList.click()
+      await expect(page.getByTestId('settings-remote-conversation-retry')).toBeVisible()
+      await expect(confirm).toBeDisabled()
+      await fresh.click()
+      await confirm.click()
+      await expect(row).toContainText('新对话，将在')
+      assert.equal(await page.evaluate(() => window.v2Test.remoteChoice.reads), 3)
+      assert.deepEqual(await calls(), ['01a20101-8c39-7c23-a0e8-2036f142d454', '01a20101-8c39-7c23-a0e8-2036f142d454', null])
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
+async function openCustomConnection(query = '') {
+  const page = await open(query)
+  await page.evaluate(desktopDocsList)
+  await page.getByTestId('nav-extensions').click()
+  await page.getByTestId('hub-installed').getByRole('button', { name: /docs/ }).waitFor()
+  await page.getByTestId('hub-add').click()
+  await page.getByTestId('hub-add-mcp').click()
+  return page
+}
+
+test('custom MCP selection clears every credential and refuses stale or unsupported records', async () => {
+  const page = await openCustomConnection()
+  try {
+    const dialog = page.getByRole('dialog', { name: '自定义连接' })
+    const submit = dialog.getByTestId('mcp-form-submit')
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByTestId('mcp-paste').fill(JSON.stringify({ mcpServers: {
+      first: { url: 'https://one.example.test/mcp', bearer_token_env_var: 'DOCS_TOKEN', headers: { 'X-Region': 'test' } },
+      old: { url: 'https://old.example.test/sse', type: 'sse' },
+      second: { url: 'https://two.example.test/mcp' },
+    } }))
+    await expect(dialog.getByTestId('mcp-auth-compatibility')).toContainText(/Claude Code.*无法/)
+    await expect(dialog.getByTestId('mcp-auth-compatibility')).toContainText(/Codex CLI.*保留/)
+    await expect(submit).toBeDisabled()
+    await dialog.getByTestId('mcp-form-tools-claude').click()
+    await expect(submit).toBeEnabled()
+    const advanced = dialog.getByText('高级认证设置', { exact: true })
+    if (!await dialog.getByLabel('OAuth Client ID').isVisible()) await advanced.click()
+    await dialog.getByLabel('OAuth Client ID').fill('example-id')
+    await dialog.getByLabel('OAuth Resource').fill('example-resource')
+    const choice = dialog.getByTestId('mcp-paste-choice')
+    await choice.selectOption('1')
+    await expect(dialog.getByTestId('mcp-paste-result')).toContainText('SSE')
+    await expect(dialog.getByTestId('mcp-source')).toHaveValue('')
+    await expect(submit).toBeDisabled()
+    await choice.press('Enter')
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter((c) => c.method === 'addMcpServer').length), 0)
+    await choice.selectOption('2')
+    await expect(dialog.getByTestId('mcp-name')).toHaveValue('second')
+    for (const label of ['登录信息的名称', 'OAuth Client ID', 'OAuth Resource', '请求头']) await expect(dialog.getByLabel(label)).toHaveValue('')
+    await submit.click()
+    await expect(dialog).toHaveCount(0)
+    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((c) => c.method === 'addMcpServer').map((c) => c.args[0])), [
+      { name: 'second', type: 'http', url: 'https://two.example.test/mcp' },
+    ])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('custom MCP checks the first target again and retries only outstanding writes', async () => {
+  const page = await openCustomConnection('allInstalled')
+  try {
+    const dialog = page.getByRole('dialog', { name: '自定义连接' })
+    await dialog.getByTestId('mcp-paste').fill('https://sample.example.test/mcp')
+    for (const id of ['codex', 'grok']) await dialog.getByTestId('mcp-form-tools-' + id).click()
+    await page.evaluate(() => {
+      // The fixture proxy resolves a method on invocation, so keep the actual stub before overriding it.
+      const read = Object.getOwnPropertyDescriptor(window.xingmang, 'listProviderExtensions').value
+      let failRead = true, failWrite = true
+      window.mcpWrites = []
+      window.xingmang.listProviderExtensions = async (id) => {
+        if (id === 'claude' && failRead) {
+          failRead = false
+          throw new Error('fixture unavailable')
+        }
+        return read(id)
+      }
+      window.xingmang.mutateProviderExtension = async (input) => {
+        window.mcpWrites.push(input.provider)
+        return read(input.provider)
+      }
+      window.xingmang.addMcpServer = async () => {
+        window.mcpWrites.push('codex')
+        if (failWrite) {
+          failWrite = false
+          throw new Error('写入失败')
+        }
+        return []
+      }
+    })
+    const submit = dialog.getByTestId('mcp-form-submit')
+    await submit.click()
+    await expect(dialog).toContainText(/Claude Code.*未添加/)
+    assert.deepEqual(await page.evaluate(() => window.mcpWrites), [])
+    await submit.click()
+    await expect(dialog).toContainText(/Claude Code.*已.*未验证/)
+    await expect(dialog).toContainText(/Codex CLI.*失败/)
+    await expect(dialog).toContainText(/Grok CLI.*未执行/)
+    await submit.click()
+    await expect(dialog).toHaveCount(0)
+    assert.deepEqual(await page.evaluate(() => window.mcpWrites), ['claude', 'codex', 'codex', 'grok'])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('desktop-only Codex filter blocks plugin installation from the keyboard while keeping MCP', async () => {
+  const page = await open('desktopOnly=1')
+  try {
+    await page.evaluate(desktopDocsList)
+    await page.getByTestId('nav-extensions').click()
+    await page.getByTestId('hub-filter').click()
+    await page.getByTestId('hub-filter-codex').click()
+    await page.getByTestId('hub-add').press('Enter')
+    for (const id of ['plugin', 'market']) await expect(page.getByTestId('hub-add-' + id)).toBeDisabled()
+    await page.getByTestId('hub-add-mcp').press('Enter')
+    await expect(page.getByTestId('mcp-form-tools-codex')).toBeEnabled()
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some((c) => ['addPlugin', 'addMarketplace', 'ensureProviderMarketplace'].includes(c.method))), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('custom MCP requires a fresh explicit replacement and abandons a pending list across accounts', async () => {
+  const page = await openCustomConnection('desktopOnly=1')
+  try {
+    const dialog = page.getByRole('dialog', { name: '自定义连接' })
+    await dialog.getByTestId('mcp-paste').fill('https://docs.example.test/mcp')
+    await dialog.getByTestId('mcp-form-submit').click()
+    const calls = () => page.evaluate(() => window.v2Test.calls.filter((c) => c.method === 'addMcpServer').map((c) => c.args[0]))
+    assert.deepEqual(await calls(), [])
+    await expect(dialog.getByTestId('mcp-form-submit')).toHaveText('替换此连接…')
+    await page.evaluate(() => { window.xingmang.addMcpServer = async () => { throw new Error('已取消替换') } })
+    await dialog.getByTestId('mcp-form-submit').click()
+    await expect(dialog).toContainText('已取消替换')
+    await expect(dialog.getByTestId('mcp-source')).toHaveValue('https://docs.example.test/mcp')
+    assert.deepEqual(await calls(), [{ type: 'http', name: 'docs', url: 'https://docs.example.test/mcp', replace: true }])
+    await page.evaluate(() => {
+      window.xingmang.listProviderExtensions = async () => new Promise((resolve) => {
+        window.releaseMcpRead = () => resolve({ provider: 'codex', capabilities: { mcp: { list: true } }, warnings: [], items: [] })
+      })
+    })
+    await dialog.getByTestId('mcp-name').fill('another')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await page.waitForFunction(() => Boolean(window.releaseMcpRead))
+    await page.evaluate(() => window.v2Test.emit('onAccountSessionChanged', { authenticated: true, siteId: 'solov', account: { userId: 18, username: 'next-user', group: 'default', role: 1, quota: 1_000_000, usedQuota: 0 } }))
+    await expect(dialog).toHaveCount(0)
+    // Switching accounts can return to the guide. Flush the suspended preflight
+    // and a render without depending on which page the next account starts on.
+    await page.evaluate(async () => {
+      window.releaseMcpRead()
+      await new Promise(requestAnimationFrame)
+      await new Promise(requestAnimationFrame)
+    })
+    assert.equal((await calls()).length, 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the Desktop message consent names the actual models and counts before testing', async () => {
+  const page = await open('externalInstalled=1&externalReady=claudeDesktop')
+  try {
+    await page.evaluate(() => {
+      window.xingmang.checkExternalClientConnection = async (tool, approval) => {
+        const base = { tool, siteId: 'solov', installed: true, model: 'claude-opus-5-5', detail: null,
+          endpoint: null, durationMs: 1, checkedAt: new Date().toISOString() }
+        if (approval) return { ...base, ok: false, layer: 'quota', verificationLevel: 'messages', status: 403,
+          model: 'claude-haiku-4-5', summary: '账号额度不足（HTTP 403）', nextStep: '请检查余额',
+          evidence: '默认型号 claude-opus-5-5 已收到回复，启动型号 claude-haiku-4-5 测试未通过。' }
+        return { ...base, ok: true, layer: 'network', verificationLevel: 'model-catalog', status: 200,
+          startupCheckModel: window.sameModel ? base.model : 'claude-haiku-4-5',
+          summary: '仅核对了模型清单，未验证实际调用', nextStep: '可单独实测', testId: '2'.repeat(32) }
+      }
+    })
+    const paid = () => page.evaluate(() => window.v2Test.calls.filter(entry =>
+      entry.method === 'checkExternalClientConnection' && entry.args[1]?.acknowledgeBilling).length)
+    await page.getByTestId('nav-health').click()
+    await page.getByTestId('health-connection-run').click()
+    const row = page.getByTestId('health-connection-result-claudeDesktop')
+    const details = page.getByTestId('health-connection-details-claudeDesktop')
+    await details.click()
+    const consent = row.getByRole('checkbox')
+    await expect(consent).toHaveAccessibleName(/claude-opus-5-5.*claude-haiku-4-5.*最多.*2 条.*可能扣费/)
+    await consent.check()
+    await details.click()
+    await details.click()
+    await expect(consent).not.toBeChecked()
+    await expect(row.getByTestId('health-message-run')).toBeDisabled()
+    assert.equal(await paid(), 0)
+    await consent.check()
+    await row.getByTestId('health-message-run').click()
+    await expect(row).toContainText('额度不足')
+    await expect(row).toContainText('启动型号 claude-haiku-4-5 测试未通过')
+    await expect(consent).toHaveCount(0)
+    assert.equal(await paid(), 1)
+    await page.evaluate(() => { window.sameModel = true })
+    await page.getByTestId('health-connection-run').click()
+    await expect(row).toContainText('未验证实际调用')
+    if (!await consent.isVisible()) await details.click()
+    await expect(consent).toHaveAccessibleName(/claude-opus-5-5.*1 条.*可能扣费/)
+    assert.equal(await paid(), 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the Claude catalogue needs separate single-use consent from its details and forgets it on account switch', async () => {
+  const page = await open('allInstalled=1')
+  try {
+    await page.getByTestId('nav-health').click()
+    const checks = () => page.evaluate(() => window.v2Test.calls.filter((entry) =>
+      entry.method === 'checkProviderConnection' && entry.args[0] === 'claude').map((entry) => entry.args))
+    await page.getByTestId('health-connection-run').click()
+    const row = page.getByTestId('health-connection-result-claude')
+    await expect(row).toContainText('未验证实际调用')
+    await page.getByTestId('health-connection-details-claude').press('Enter')
+    const consent = row.getByRole('checkbox')
+    const run = row.getByTestId('health-message-run')
+    await expect(run).toBeDisabled()
+    await consent.press('Space')
+    await consent.press('Space')
+    await expect(run).toBeDisabled()
+    assert.deepEqual(await checks(), [['claude']])
+    await consent.press('Space')
+    await run.press('Enter')
+    await expect(row).toContainText('测试消息已收到回复')
+    assert.deepEqual(await checks(), [['claude'], ['claude', { acknowledgeBilling: true, testId: '1'.repeat(32) }]])
+    await page.getByTestId('health-connection-run').click()
+    await expect(row).toContainText('未验证实际调用')
+    if (!await consent.isVisible()) await page.getByTestId('health-connection-details-claude').click()
+    await consent.check()
+    await page.evaluate(async () => {
+      const current = await window.xingmang.getAccountSession()
+      window.v2Test.emit('onAccountSessionChanged', { ...current, account: { ...current.account, userId: 18 } })
+    })
+    await expect(row).toHaveCount(0)
+    assert.equal((await checks()).filter((args) => args.length === 2).length, 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('a manual desktop menu test consumes permission on failure and a normal retry reads only the catalogue', async () => {
+  const page = await open('clientModels=1')
+  try {
+    await page.getByTestId('home-client-claudeDesktop').click()
+    const dialog = page.getByTestId('external-client-dialog')
+    await dialog.getByTestId('external-client-detect').click()
+    const consent = dialog.getByTestId('external-client-menu-consent')
+    await expect(consent).not.toBeChecked()
+    await consent.check()
+    await page.evaluate(() => {
+      window.xingmang.configureExternalTool = async () => { throw new Error('未能保存配置') }
+    })
+    const save = dialog.getByTestId('external-client-save')
+    await save.press('Enter')
+    await expect(dialog).toContainText('未能保存配置')
+    await expect(consent).not.toBeChecked()
+    await save.click()
+    await page.waitForFunction(() => window.v2Test.calls.filter((entry) => entry.method === 'configureExternalTool').length === 2)
+    const requests = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureExternalTool').map((c) => c.args[1]))
+    assert.deepEqual(requests.map((request) => request.modelTest), [{ acknowledgeBilling: true, expectedAccountScope: 'xm-account:17' }, undefined])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the support draft keeps actionable errors without optional tools, unused connections or private detail', async () => {
+  const page = await open('diagnosticIssues=1&diagnosticWarnings=2&allInstalled=1&connectionFailure=1')
+  try {
+    await page.evaluate(() => {
+      window.xingmang.getRuntimeLogs = async () => ({
+        generatedAt: new Date().toISOString(), directory: '/tmp', filePath: '/tmp/mock', sizeBytes: 0,
+        total: 0, truncated: false, counts: { debug: 0, info: 0, warn: 0, error: 0 }, sources: [], currentProcessId: 1, startedAt: new Date().toISOString(), entries: [],
+      })
+    })
+    await page.getByTestId('nav-health').click()
+    await page.getByTestId('health-connection-run').press('Enter')
+    await page.getByTestId('health-connection-result-grok').waitFor()
+    await page.getByTestId('health-contact-support').press('Enter')
+    const draft = page.getByTestId('feedback-description')
+    await expect(draft).toHaveValue(/示例问题 1/)
+    const message = await draft.inputValue()
+    assert.match(message, /Claude Code.*分组/)
+    assert.doesNotMatch(message, /示例工具|Grok|尚未|fixture|原话|503/)
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => ['copyFeedbackReport', 'exportFeedbackReport'].includes(entry.method))), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('phrase-only transfer reports the committed count after failure, does not duplicate on retry, and exports it', async () => {
+  const page = await open('chatImport&onlyPhrases&firstPhraseWriteFails')
+  try {
+    const settings = await openSettingsGroup(page, '备份迁移')
+    const start = settings.getByTestId('settings-transfer-import')
+    await start.press('Enter')
+    await expect(settings).toContainText('常用语写入失败')
+    assert.equal(await page.evaluate(() => window.v2Test.chatHistory().index), '')
+    await start.click()
+    await waitForToast(page, '已导入 1 条常用语。')
+    assert.deepEqual(await page.evaluate(() => JSON.parse(window.v2Test.chatHistory().index).phrases), ['旧电脑上存的一句'])
+    await start.click()
+    await waitForToast(page, '文件中的常用语均已存在于本机。')
+    assert.equal(await chatHistoryCalls(page, 'writeAiChatHistory'), 2)
+    await settings.getByTestId('settings-transfer-export').click()
+    await expect(settings).toContainText('包含 1 条常用语及设置')
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('chat-phrases-open').click()
+    await expect(page.getByTestId('chat-phrases-dialog').locator('.chat-phrase-text')).toHaveText('旧电脑上存的一句')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('a phrase survives a later settings failure and a late transfer preview cannot write under the next account', async () => {
+  const page = await open('chatImport&onlyPhrases&phraseSettings')
+  try {
+    await page.evaluate(() => { window.xingmang.saveSettings = async () => { throw new Error('设置保存失败') } })
+    const settings = await openSettingsGroup(page, '备份迁移')
+    const start = settings.getByTestId('settings-transfer-import')
+    await start.click()
+    await expect(settings).toContainText(/已导入 1 条常用语.*设置保存失败/)
+    assert.deepEqual(await page.evaluate(() => JSON.parse(window.v2Test.chatHistory().index).phrases), ['旧电脑上存的一句'])
+    await page.evaluate(() => window.v2Test.holdNextImport())
+    await start.click()
+    await expect.poll(() => chatHistoryCalls(page, 'importAppData')).toBe(2)
+    await page.evaluate(async () => {
+      const current = await window.xingmang.getAccountSession()
+      window.v2Test.emit('onAccountSessionChanged', { ...current, account: { ...current.account, userId: 18 } })
+      await new Promise(requestAnimationFrame)
+      window.v2Test.releaseImport()
+      await new Promise(requestAnimationFrame)
+      await new Promise(requestAnimationFrame)
+    })
+    assert.equal(await chatHistoryCalls(page, 'writeAiChatHistory'), 1)
+    assert.equal(await chatHistoryCalls(page, 'saveSettings'), 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+registerProductChecks({ test, open, clean })
+
+for (const theme of ['light', 'dark']) test('target feedback for desktop-only writes in ' + theme, async () => {
+  const page = await open('desktopOnly=1&missingConfig=1&bootstrapPending=1&emptyWallet=1&theme=' + theme
+    + (theme === 'dark' ? '&sub2api=1&billingFixture=wallet&autoRelay=pending&routeOutage=reachable' : '&autoRelay=pending&routeOutage=reachable'))
+  try {
+    await page.setViewportSize({ width: 1070, height: 627 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await page.waitForFunction(() => window.v2Test.calls.some(c => c.method === 'syncManagedCliKeys'))
+    await page.evaluate(() => { window.v2Test.holdNextConfigSave(); window.v2Test.releaseBootstrap() })
+    await page.waitForFunction(() => window.v2Test.calls.some(c => c.method === 'configureManagedCliKeys'))
+    const progress = page.getByTestId('home-bootstrap-progress')
+    await expect(progress).toContainText('正在为 Codex 桌面端写入密钥')
+    await page.screenshot({ path: path.join(artifacts, 'target-write-' + theme + '.png') })
+    for (const id of ['codex', 'claude']) {
+      const button = page.getByTestId('tool-' + id + '-primary')
+      await expect(button).toHaveText('充值后安装')
+      assert.equal(await button.isDisabled(), true)
+      assert.ok(await button.getAttribute('aria-describedby'))
+    }
+    await expect(page.getByTestId('tool-codexDesktop-primary')).toHaveText('写入中')
+    await expect(page.getByTestId('home-hero-open')).toHaveText('写入中')
+    await page.getByTestId('tool-codex-primary').scrollIntoViewIfNeeded()
+    await page.screenshot({ path: path.join(artifacts, 'target-cards-' + theme + '.png') })
+    await page.getByTestId('tool-codex-connection').click()
+    await expect(page.getByTestId('connection-primary')).toHaveText('充值后安装')
+    await expect(page.getByTestId('connection-primary')).toBeDisabled()
+    // 全新配置的恢复轮没有已连接账号要切换，保留原有的单独检测入口。
+    await expect(page.getByTestId('connection-inspect')).toBeEnabled()
+    await expect(page.getByTestId('tool-connection')).toContainText('请等待核对完成后再操作')
+    await page.keyboard.press('Escape')
+    await expect(page.getByTestId('tool-codex-connection')).toBeFocused()
+    await page.getByTestId('home-guide').scrollIntoViewIfNeeded()
+    await page.evaluate(() => { window.v2Test.holdNextConfigRead(); window.v2Test.releaseConfigSave() })
+    await expect(progress).toContainText('正在复核 Codex 桌面端')
+    await expect(page.getByTestId('home-hero-open')).toHaveText('复核中')
+    await expect(page.getByTestId('tool-codex-primary')).toHaveText('充值后安装')
+    await page.screenshot({ path: path.join(artifacts, 'target-review-' + theme + '.png') })
+    await page.evaluate(() => window.v2Test.releaseConfigRead())
+    await expect(page.getByTestId('home-bootstrap-done')).toHaveText('已为 Codex 桌面端配置密钥，余额为零')
+    if (theme === 'dark') await expect(page.getByTestId('home-low-balance')).toContainText('使用此账号按余额计费时，请先充值。')
+    if (theme === 'light') await expect(page.getByTestId('home-route-outage')).toContainText('管理工具已连上星芒，AI 工具线路暂时连不上。')
+    else await expect(page.getByTestId('home-route-outage')).toHaveCount(0)
+    if (theme === 'light') await expect(page.getByTestId('home-low-balance')).toContainText('当前账号余额为 $0。请先重新检测工具线路，连接恢复后如需按余额计费再充值。')
+    await page.screenshot({ path: path.join(artifacts, 'target-ready-' + theme + '.png') })
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+    await expect(page.getByTestId('home-hero-open')).toBeEnabled()
+    await expect(page.getByTestId('home-hero-recharge')).toBeEnabled()
+    await page.getByTestId('tool-codex-primary').click({ trial: true })
+    await page.setViewportSize({ width: 1280, height: 820 })
+    await page.getByTestId('home-guide').scrollIntoViewIfNeeded()
+    await page.screenshot({ path: path.join(artifacts, 'target-full-' + theme + '.png') })
+    assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter(c => c.method === 'configureManagedCliKeys').map(c => c.args[0].providers)), [['codex']])
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter(c => /^(installCli|launchCli|launchCodexDesktop)$/.test(c.method)).length), 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+for (const change of ['account', 'relogin', 'site', 'rescan', 'expiry']) test('target feedback scopes route evidence on ' + change, async () => {
+  const page = await open('routeOutage=reachable&autoRelay=pending', change === 'expiry')
+  try {
+    const banner = page.getByTestId('home-route-outage')
+    const footer = page.getByTestId('shell-network-location')
+    await expect(banner).toContainText('管理工具已连上星芒')
+    await expect(footer).toHaveText('工具线路异常')
+    if (change === 'rescan') {
+      await banner.getByRole('button', { name: '重新检测' }).click()
+      await expect(banner).toContainText('AI 工具线路暂时连不上')
+      await expect(banner).not.toContainText('管理工具已连上')
+      await expect(footer).toHaveText('工具线路异常')
+      await clean(page)
+      return
+    }
+    if (change === 'expiry') await page.clock.fastForward(30 * 60_000 + 100)
+    else await page.evaluate(mode => window.v2Test.emit('onAccountSessionChanged', { authenticated: true, siteId: mode === 'site' ? 'solov-api' : 'solov',
+      account: { userId: mode === 'account' ? 18 : 17, username: 'next-user', group: 'default', role: 1, quota: 1_000_000, usedQuota: 0 } }), change)
+    await expect(banner).toHaveCount(0)
+    await expect(footer).toHaveText('本机在线')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+for (const theme of ['light', 'dark']) test('controller outage survives manual inventory and a muted repeat in ' + theme, async () => {
+  const { createToolRouteController } = await server.ssrLoadModule('/electron/tool-route-controller.ts')
+  const { createToolRouteStatusBoard } = await server.ssrLoadModule('/electron/tool-route-status.ts')
+  const page = await open('emptyWallet=1&autoRelay=pending&theme=' + theme)
+  const probes = [], notices = [], events = [], timers = new Set()
+  let online = false, health = 0, publications = 0
+  const board = createToolRouteStatusBoard({
+    appReachable: async () => { health++; return true },
+    changed: () => { publications++ },
+  })
+  const controller = createToolRouteController({
+    preference: 'auto', readState: () => ({ line: 'direct', failures: {}, notices: {} }),
+    writeState: async () => {}, readStatus: async () => null,
+    probe: async line => { probes.push(line); return { ok: online, kind: online ? undefined : 'reset', addresses: [] } },
+    notify: notice => { notices.push(notice); board.notice(notice) },
+    log: (_, event, message, detail) => { if (event === 'relay.route.unreachable') events.push(detail.trigger) },
+    schedule: (callback, delay) => {
+      const timer = { callback, delay }
+      timers.add(timer)
+      return () => timers.delete(timer)
+    },
+  })
+  controller.subscribe(snapshot => { board.update(snapshot); publications++ })
+  async function finish() {
+    for (let i = 0; i < 3; i++) {
+      await new Promise(resolve => setImmediate(resolve))
+      const retry = [...timers].find(t => t.delay === 15000)
+      if (!retry) break
+      timers.delete(retry)
+      retry.callback()
+    }
+    const status = board.status(controller.snapshot())
+    assert.equal(publications, probes.length === 4 ? 2 : 1)
+    if (publications) await page.evaluate(value => {
+      window.v2Test.routeSnapshot = value
+      window.v2Test.emit('onRelayRouteChanged', 'tool-status')
+    }, status)
+    publications = 0
+    return status?.outage
+  }
+  try {
+    await page.setViewportSize({ width: 960, height: 560 })
+    const banner = page.getByTestId('home-route-outage')
+    const footer = page.getByTestId('shell-network-location')
+    controller.start()
+    const first = await finish()
+    await expect(banner).toContainText('管理工具已连上星芒')
+    await banner.getByRole('button', { name: '重新检测' }).click()
+    await page.waitForFunction(() => window.v2Test.calls.some(c => c.method === 'scanSystem' && c.args[1]?.recheckRoutes === true))
+    controller.recheck('manual')
+    await waitForToast(page, '安装检查完成，工具和运行环境无变化')
+    const effects = () => page.evaluate(() => window.v2Test.calls.filter(c =>
+      /^(scanSystem|configureManagedCliKeys|syncManagedCliKeys|getConfig|inspectAntigravity|scanExternalClients|listModels|checkExternalClientConnection)$/.test(c.method)).map(c => c.method))
+    const inventory = await effects()
+    await expect(banner).not.toContainText('管理工具已连上')
+    const retained = await banner.count()
+    await page.screenshot({ path: path.join(artifacts, 'inventory-' + theme + '.png') })
+    const repeat = await finish()
+    await page.screenshot({ path: path.join(artifacts, 'repeat-' + theme + '.png') })
+    assert.deepEqual(events, ['startup', 'manual'])
+    assert.equal(retained, 1)
+    assert.ok(repeat.id > first.id)
+    assert.equal(repeat.appReachable, false)
+    await expect(banner).toContainText('AI 工具线路暂时连不上')
+    await expect(banner).not.toContainText('管理工具已连上')
+    await expect(footer).toHaveText('工具线路异常')
+    online = true
+    controller.recheck('resume')
+    await finish()
+    await expect(banner).toHaveCount(0)
+    await expect(footer).toHaveText('本机在线')
+    online = false
+    controller.recheck('network')
+    await finish()
+    await expect(banner).toContainText('AI 工具线路暂时连不上')
+    await expect(footer).toHaveText('工具线路异常')
+    assert.equal(health, 1)
+    assert.equal(notices.length, 1)
+    assert.equal(probes.length, 13)
+    assert.deepEqual(await effects(), inventory)
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+    await page.screenshot({ path: path.join(artifacts, 'relapse-' + theme + '.png') })
+    await clean(page)
+  } finally { controller.dispose(); await page.close() }
+})
+
+for (const theme of ['light', 'dark']) test('historical site ignores tool-only events in ' + theme, async () => {
+  const page = await open('sub2api=1&billingFixture=wallet&emptyWallet=1&autoRelay=pending&routeOutage=reachable&theme=' + theme)
+  try {
+    await page.setViewportSize({ width: 960, height: 560 })
+    await expect(page.getByTestId('home-low-balance')).toContainText('使用此账号按余额计费时，请先充值。')
+    const extra = await page.evaluate(async () => {
+      const start = window.v2Test.calls.length
+      window.v2Test.emit('onRelayRouteChanged', 'tool-status')
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      return window.v2Test.calls.slice(start).filter(c => /^(getSettings|getConfig|scanSystem|scanExternalClients|configureManagedCliKeys)$/.test(c.method))
+    })
+    assert.deepEqual(extra, [])
+    await expect(page.getByTestId('home-route-outage')).toHaveCount(0)
+    await page.screenshot({ path: path.join(artifacts, 'history-' + theme + '.png') })
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('a delayed tool status read cannot undo recovery or a new login', async () => {
+  for (const change of ['recovery', 'login']) {
+    const page = await open('routeOutage=reachable&autoRelay=pending')
+    try {
+      const banner = page.getByTestId('home-route-outage')
+      await expect(banner).toContainText('管理工具已连上')
+      await page.evaluate(async change => {
+        // The proxy's getter returns a dispatcher. Restoring that wrapper as its own target would recurse.
+        const read = Object.getOwnPropertyDescriptor(window.xingmang, 'getSettings').value
+        const old = await window.xingmang.getSettings()
+        window.xingmang.getSettings = () => new Promise(resolve => {
+          window.releaseOldStatus = () => resolve(old)
+        })
+        window.v2Test.emit('onRelayRouteChanged', 'tool-status')
+        window.xingmang.getSettings = read
+        if (change === 'recovery') {
+          window.v2Test.setRelayRoute({ line: 'direct', settled: true })
+          window.v2Test.emit('onRelayRouteChanged', 'tool-status')
+        } else window.v2Test.emit('onAccountSessionChanged', { authenticated: true, siteId: 'solov',
+          account: { userId: 18, username: 'next-user', group: 'default', role: 1, quota: 1_000_000, usedQuota: 0 } })
+      }, change)
+      await expect(banner).toHaveCount(0)
+      await page.evaluate(async () => {
+        window.releaseOldStatus()
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      await expect(banner).toHaveCount(0)
+      await expect(page.getByTestId('shell-network-location')).toHaveText('本机在线')
+      await clean(page)
+    } finally { await page.close() }
+  }
 })

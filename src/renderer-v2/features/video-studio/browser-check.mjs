@@ -506,7 +506,7 @@ test('picks shots that were still generating back up after the page reopens, wit
 
   // 这两单钱已经扣了，点「停止生成」也拿不回来：不去停，接着等，镜头不变回「还没生成」。
   await page.getByTestId('video-generate-stop').click()
-  await page.getByTestId('video-notice').getByText(/其中 2 段已提交至服务端/).waitFor()
+  await page.getByTestId('video-notice').getByText(/其中 2 段仍在补查/).waitFor()
   assert.deepEqual(await studioCalls(page, 'cancel'), [])
   for (const index of [0, 1]) await page.getByTestId(`video-shot-${index}`).getByText('生成中').waitFor()
   assert.equal(await page.getByTestId('video-generate-all').count(), 0)
@@ -530,7 +530,7 @@ test('picks shots that were still generating back up after the page reopens, wit
 })
 
 // #1406 P1-1：点了「停止生成」，钱已经扣了的那几段不能变回「还没生成」，不然「生成剩下的」一点就是同一段付两次钱。
-test('stops a storyboard and the clips not yet sent, and keeps waiting for the ones already billed', async () => {
+test('stops a storyboard and unsent clips while checking requests that may still complete', async () => {
   const { page, errors } = await openStudio()
   await page.getByTestId('video-idea-input').fill('海边日落')
   await page.getByTestId('video-plan').click()
@@ -551,9 +551,10 @@ test('stops a storyboard and the clips not yet sent, and keeps waiting for the o
   await page.getByTestId('video-shot-0').getByText('生成失败').waitFor()
 
   await page.getByTestId('video-generate-stop').click()
-  await page.getByTestId('video-notice').getByText('已停止。其中 1 段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后自动放回对应镜头。').waitFor()
-  // 提示里没说作品文件夹，旁边就不挂「打开文件夹」。
-  assert.equal(await page.getByTestId('video-notice-folder').count(), 0)
+  await page.getByTestId('video-notice').getByText('已停止。其中 1 段仍在补查，服务端可能继续生成并计费。请勿重复提交，请在作品库和用量账单核对结果。').waitFor()
+  // 核对作品的入口只打开受控的作品目录，不重新派发生成。
+  await page.getByTestId('video-notice-folder').click()
+  assert.deepEqual(await studioCalls(page, 'folder'), ['ai-output'])
   assert.deepEqual((await studioCalls(page, 'cancel')).slice(1).sort(), [second.requestId, third.requestId].sort())
   // 已经交出去的那段拿原来的请求号接着等，镜头上还是「生成中」，卡片上也没有「生成剩下的」。
   await page.waitForFunction(() => window.videoStudioPage.pendingResumes().length === 1)
@@ -566,7 +567,7 @@ test('stops a storyboard and the clips not yet sent, and keeps waiting for the o
   // 再点一次停止：接着等的那段停不下来，不再去停它。
   await page.getByTestId('video-notice').getByRole('button', { name: '关闭' }).click()
   await page.getByTestId('video-generate-stop').click()
-  await page.getByTestId('video-notice').getByText(/其中 1 段已提交至服务端/).waitFor()
+  await page.getByTestId('video-notice').getByText(/其中 1 段仍在补查/).waitFor()
   assert.equal((await studioCalls(page, 'cancel')).length, 3)
 
   await page.evaluate((requestId) => window.videoStudioPage.finishResume(requestId, '#ff8800'), second.requestId)
@@ -586,7 +587,7 @@ test('stops a storyboard and the clips not yet sent, and keeps waiting for the o
 })
 
 // 连点「停止生成」：取消在途期间按钮禁用，且取消回复早于生成请求报错返回时再次点击，也不得重复发 cancelAiVideo 把已扣费状态覆盖成失败。
-test('ignores duplicate stop clicks while cancel is in flight or before generate settles, and still resumes billed clips', async () => {
+test('ignores duplicate stop clicks while cancel is in flight or before generate settles, and still checks the original clips', async () => {
   const { page, errors } = await openStudio()
   await writeStoryboard(page, '雨夜街头', { title: '雨夜', shots: [{ prompt: '路灯' }, { prompt: '积水' }] })
   await page.getByTestId('video-generate-all').click()
@@ -605,7 +606,7 @@ test('ignores duplicate stop clicks while cancel is in flight or before generate
   assert.deepEqual((await studioCalls(page, 'cancel')).sort(), [first.requestId, second.requestId].sort())
 
   await page.evaluate(() => window.videoStudioPage.releaseCancel())
-  await page.getByTestId('video-notice').getByText('已停止。其中 2 段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后自动放回对应镜头。').waitFor()
+  await page.getByTestId('video-notice').getByText('已停止。其中 2 段仍在补查，服务端可能继续生成并计费。请勿重复提交，请在作品库和用量账单核对结果。').waitFor()
   await page.waitForFunction(() => document.querySelector('[data-testid=video-generate-stop]')?.disabled === false)
   await page.waitForFunction(() => window.videoStudioPage.pendingResumes().length === 2)
   assert.deepEqual((await studioCalls(page, 'resume')).sort(), [first.requestId, second.requestId].sort())
@@ -623,12 +624,12 @@ test('ignores duplicate stop clicks while cancel is in flight or before generate
   const cancelsBefore = (await studioCalls(page, 'cancel')).length
   await page.evaluate(() => window.videoStudioPage.holdCancel('reject'))
   await page.getByTestId('video-generate-stop').click()
-  await page.getByTestId('video-notice').getByText(/其中 1 段已提交至服务端/).waitFor()
+  await page.getByTestId('video-notice').getByText(/其中 1 段仍在补查/).waitFor()
   assert.equal((await studioCalls(page, 'cancel')).length, cancelsBefore + 1)
 
   await page.getByTestId('video-notice').getByRole('button', { name: '关闭' }).click()
   await page.getByTestId('video-generate-stop').click()
-  await page.getByTestId('video-notice').getByText(/其中 1 段已提交至服务端/).waitFor()
+  await page.getByTestId('video-notice').getByText(/其中 1 段仍在补查/).waitFor()
   assert.equal((await studioCalls(page, 'cancel')).length, cancelsBefore + 1)
 
   await page.evaluate(() => window.videoStudioPage.releaseCancel())
@@ -642,7 +643,7 @@ test('ignores duplicate stop clicks while cancel is in flight or before generate
 })
 
 // #1406 P1-1：停下时刚交出去、主进程拿不到结果的那一段，按主进程那句报错算失败，不悄悄变回「还没生成」。
-test('marks a clip stopped mid-submission as failed when nothing comes back', async () => {
+test('marks a clip stopped mid-submission as uncertain when nothing comes back', async () => {
   const { page, errors } = await openStudio()
   await writeStoryboard(page, '山间小路', { title: '小路', shots: [{ prompt: '晨雾' }] })
   await page.getByTestId('video-generate-all').click()
@@ -652,7 +653,7 @@ test('marks a clip stopped mid-submission as failed when nothing comes back', as
   await page.getByTestId('video-generate-stop').click()
   await page.waitForFunction(() => window.videoStudioPage.pendingResumes().length === 1)
   await page.evaluate((requestId) => window.videoStudioPage.dropResume(requestId), clip.requestId)
-  await page.getByTestId('video-shot-0').getByText('生成失败').waitFor()
+  await page.getByTestId('video-shot-0').getByText('结果待确认', { exact: true }).waitFor()
   await page.getByTestId('video-shot-0').getByText('视频提交结果不明确，服务端可能已创建任务，请勿立即重复提交').waitFor()
   assert.equal((await studioCalls(page, 'generate')).length, 1)
   assert.deepEqual(errors, [])
@@ -679,7 +680,7 @@ test('keeps a clip whose submission went unanswered flagged after reopening, and
   await page.reload()
   await page.waitForFunction(() => window.videoStudioPage.pendingResumes().length === 1)
   assert.deepEqual([...new Set(await studioCalls(page, 'resume'))], [third.requestId])
-  await page.getByTestId('video-shot-0').getByText('生成失败').waitFor()
+  await page.getByTestId('video-shot-0').getByText('结果待确认', { exact: true }).waitFor()
   await page.getByTestId('video-shot-0').getByText(unclear).waitFor()
   // 主进程说第三段也是交出去了、没拿到任务号：同样提醒，不变回「还没生成」。
   await page.evaluate(([requestId, message]) => window.videoStudioPage.failResume(requestId, message), [third.requestId, unclear])
@@ -776,7 +777,7 @@ test('keeps the warning when paying again for an unanswered clip does not go thr
   await page.evaluate((requestId) => window.videoStudioPage.unsent(requestId), clip.requestId)
   await page.getByTestId('video-generate-stop').click()
   await page.getByTestId('video-shot-0').getByText(unclear).waitFor()
-  await page.getByTestId('video-shot-0').getByText('生成失败').waitFor()
+  await page.getByTestId('video-shot-0').getByText('结果待确认', { exact: true }).waitFor()
 
   // 这回被服务端拒了：上屏的是这一回的原因，再生成时确认框照样提醒可能多扣。
   await payAgain()
@@ -813,7 +814,7 @@ test('keeps the may-have-been-charged warning after reopening when the main proc
   for (const clip of [first, second, third]) await page.evaluate((requestId) => window.videoStudioPage.dropResume(requestId), clip.requestId)
   // 第一段是主进程没记下的那一单：照结果不明提醒。第二段主进程记得下（查不到就是没交出去或被拒了），第三段页面等到过结果：都回到「还没生成」。
   await page.getByTestId('video-shot-0').getByText(unclear).waitFor()
-  await page.getByTestId('video-shot-0').getByText('生成失败').waitFor()
+  await page.getByTestId('video-shot-0').getByText('结果待确认', { exact: true }).waitFor()
   await page.getByTestId('video-shot-1').getByText('尚未生成').waitFor()
   await page.getByTestId('video-shot-2').getByText('尚未生成').waitFor()
   assert.deepEqual(await studioCalls(page, 'generate'), [])
@@ -1140,6 +1141,7 @@ test('draws a shot picture with AI in the shared picture dialog before paying fo
   await dialog.getByTestId('video-draw-ok').click()
   await page.getByTestId('video-shot-draw-stop-0').click()
   await draw.waitFor()
+  await page.getByTestId('video-notice').getByText('已停止等待，服务端仍可能继续生成图片并计费。请在作品库和用量账单核对结果。').waitFor()
   assert.equal((await studioCalls(page, 'cancel-image')).length, 1)
   assert.equal(await page.getByTestId('video-shot-image-thumb-0').count(), 1)
   assert.equal(await page.getByTestId('video-shot-draw-error-0').count(), 0)
@@ -1442,7 +1444,8 @@ test('lays a picked song under the joined film, with the clip sound turned down 
   await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
   await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 2)
   const requests = await studioCalls(page, 'generate')
-  for (const input of requests) await page.evaluate((requestId) => window.videoStudioPage.finishClip(requestId, '#0000ff'), input.requestId)
+  // 配乐在成片末尾两秒淡出。给两次播放留出未衰减的采样段，另测末尾的音量。
+  for (const input of requests) await page.evaluate((requestId) => window.videoStudioPage.finishClip(requestId, '#0000ff', false, 2), input.requestId)
   for (const index of [0, 1]) await page.getByTestId(`video-shot-${index}`).getByText('已生成').waitFor()
 
   const add = page.getByTestId('video-music-add')
@@ -1469,11 +1472,13 @@ test('lays a picked song under the joined film, with the clip sound turned down 
   await page.getByTestId('video-result').waitFor({ timeout: fixtureReadyTimeoutMs })
   const [songId] = await studioCalls(page, 'read-music')
   assert.match(songId, /^v+\d+$/)
-  const inspected = await page.evaluate(() => window.videoStudioHarness.inspect(window.videoStudioPage.exported(), { loudness: [{ from: 0.1, to: 0.7 }, { from: 0.9, to: 1.4 }] }))
+  const inspected = await page.evaluate(() => window.videoStudioHarness.inspect(window.videoStudioPage.exported(), { loudness: [{ from: 0.1, to: 0.7 }, { from: 0.9, to: 1.4 }, { from: 3.85, to: 3.98 }] }))
   assert.ok(['aac', 'opus'].includes(inspected.audioCodec), 'clips without sound get a sound track from the song')
-  const [first, again] = inspected.loudness
+  near(inspected.audioDuration, 4, 0.08, 'the song covers both clips')
+  const [first, again, last] = inspected.loudness
   assert.ok(first > 0.1, `the song plays under the film (${first})`)
   assert.ok(again > 0.1, `the song starts over once it runs out (${again})`)
+  assert.ok(last < first / 5, `the song fades at the end of the film (${last})`)
   assert.equal(await page.getByTestId('video-error').count(), 0)
 
   // 换个原声音量，上一次的成片就跟现在对不上了，不再挂着。
@@ -1644,6 +1649,28 @@ test('says so when a film cannot be saved on this computer, and saves it once wr
 })
 
 // 打字时一个字一次改动，不必每个字都过一次主进程；发付费请求之前那一笔不等。
+test('a storyboard never dispatches a video on a rejected draft write and can retry saving alone', async () => {
+  const { page, errors } = await openStudio()
+  try {
+    await writeStoryboard(page, '日落', { title: '海边', shots: [{ prompt: '夕阳入海' }] })
+    await page.evaluate(() => window.videoStudioPage.flush())
+    await page.evaluate(() => window.videoStudioPage.failProjectWrites(true))
+    await page.getByTestId('video-generate-all').click()
+    await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
+    await page.getByTestId('video-storage-warning').waitFor()
+    assert.deepEqual(await studioCalls(page, 'generate'), [])
+    assert.equal(await page.getByTestId('video-shot-prompt-0').inputValue(), '夕阳入海')
+    await page.evaluate(() => window.videoStudioPage.failProjectWrites(false))
+    await page.getByTestId('video-retry-save').click()
+    await page.getByTestId('video-storage-warning').waitFor({ state: 'detached' })
+    await page.reload()
+    await page.getByTestId('video-shot-0').waitFor()
+    assert.deepEqual(await studioCalls(page, 'generate'), [])
+    assert.deepEqual(await studioCalls(page, 'resume'), [])
+    assert.deepEqual(errors, [])
+  } finally { await page.close() }
+})
+
 test('saves typing in batches, and writes a clip request down at once before it is sent', async () => {
   const { page, errors } = await openStudio()
   const before = await page.evaluate(() => window.videoStudioPage.projectWrites())

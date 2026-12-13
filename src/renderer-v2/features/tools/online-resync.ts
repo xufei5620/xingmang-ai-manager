@@ -1,3 +1,4 @@
+import type { AccountManagedCliConfigurationInput, ProviderId } from '../../../../electron/ipc-contract'
 import { classifyNetworkFailure } from '../../../../electron/network-failure'
 
 /**
@@ -15,6 +16,8 @@ export interface OnlineResyncState {
   scope: string | null
   /** 补跑是否正在进行。同一次补跑没结束前再来一个 online 事件不重复排队。 */
   running: boolean
+  providers?: readonly ProviderId[]
+  subscriptionCheck?: AccountManagedCliConfigurationInput['subscriptionCheck']
 }
 
 export interface OnlineResyncPlan {
@@ -25,7 +28,12 @@ export interface OnlineResyncPlan {
 
 /** 结果里与本模块有关的那一部分，只取这两个字段是为了不和 account-bootstrap 互相 import。 */
 export interface OnlineResyncOutcome {
-  result?: { networkBlocked: boolean }
+  result?: {
+    networkBlocked: boolean
+    subscriptionRetry?: { check: NonNullable<OnlineResyncState['subscriptionCheck']>; providers: readonly ProviderId[] }
+    failed?: readonly { provider: ProviderId }[]
+    keyChangeFailed?: readonly { provider: ProviderId }[]
+  }
   error?: string
 }
 
@@ -80,8 +88,25 @@ export function noteBootstrapOutcome(
   state: OnlineResyncState,
   scope: string,
   outcome: OnlineResyncOutcome | null | undefined,
+  onlyProviders?: readonly ProviderId[],
 ): OnlineResyncState {
-  if (bootstrapBlockedByNetwork(outcome)) return { scope, running: false }
+  // 期间装好另一家工具，不替原来那家清掉待补写记录。
+  const pending = onlyProviders && state.scope === scope
+    ? state.providers?.filter(id => !onlyProviders.includes(id)) ?? []
+    : []
+  if (bootstrapBlockedByNetwork(outcome)) {
+    // 已连接工具的分组变化要重新查缓存和订阅。普通补写只复查没写成的工具。
+    const result = outcome?.result
+    if (result?.subscriptionRetry) {
+      const { check, providers } = result.subscriptionRetry
+      return { scope, running: false, providers, subscriptionCheck: check }
+    }
+    const failed = result?.failed?.map(entry => entry.provider) ?? onlyProviders
+    const providers = [...new Set([...pending, ...(failed ?? [])])]
+    if (providers.length && !result?.keyChangeFailed?.length) return { scope, running: false, providers }
+    return { scope, running: false }
+  }
+  if (pending.length) return { scope, running: false, providers: pending }
   if (state.scope !== scope) return state
   return idleOnlineResync()
 }
@@ -95,5 +120,5 @@ export function noteBootstrapOutcome(
  */
 export function planOnlineResync(state: OnlineResyncState, scope: string | null): OnlineResyncPlan {
   if (!state.scope || state.running || state.scope !== scope) return { state, scope: null }
-  return { state: { scope: state.scope, running: true }, scope: state.scope }
+  return { state: { ...state, running: true }, scope: state.scope }
 }

@@ -8,6 +8,7 @@ import { classifyNetworkFailure } from './network-failure'
 import { noteRequestDiagnostics, requestDiagnosticsOf } from './request-diagnostics'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore, defaultAppSettings } from './app-settings'
+import { CliUpdateHistoryStore } from './cli-update-history'
 import { InstallationQueue } from './installation-queue'
 import { createAccountWorkGate } from './account-work-gate'
 import { ToolConfigOwnershipStore } from './tool-config-ownership'
@@ -181,7 +182,7 @@ function createService(options: SystemServiceOptions = {}) {
 async function createDarwinService(options: {
   workspace?: string
   configured?: boolean
-  accountMode?: 'relay' | 'official' | 'unknown'
+  accountMode?: 'relay' | 'official' | 'unknown' | 'custom-no-key'
   codexHome?: string
   macosCodexAppDetector?: () => Promise<MacosCodexAppInspection>
 } = {}) {
@@ -212,13 +213,14 @@ async function createDarwinService(options: {
     durationMs: 1,
   }))
   const accountMode = options.accountMode ?? (options.configured === false ? 'unknown' : 'relay')
+  const hasApiKey = accountMode === 'relay' || accountMode === 'unknown'
   const inspectConfig = vi.fn(() => ({
     baseUrl: 'https://xm.solov.cc/v1',
-    actualBaseUrl: accountMode === 'relay' ? 'https://xm.solov.cc/v1' : 'https://example.invalid',
+    actualBaseUrl: accountMode === 'relay' ? 'https://xm.solov.cc/v1' : accountMode === 'official' ? '' : 'https://example.invalid',
     exists: true,
-    hasApiKey: accountMode !== 'official',
+    hasApiKey,
     matchesRelay: accountMode === 'relay',
-    apiKey: accountMode === 'official' ? '' : 'sk-test-key',
+    apiKey: hasApiKey ? 'sk-test-key' : '',
     model: 'gpt-5.6-sol',
     dataDirectory: path.join(directory, '.codex'),
     dataDirectoryExists: true,
@@ -2551,6 +2553,30 @@ describe('createSystemService', () => {
     expect(relayFetch.mock.calls[0][0]).toBe('https://xm.solov.cc/v1/models')
   })
 
+  it('evicts revoked model access and ignores late probes without dropping another key or site', async () => {
+    let siteId = 'solov'
+    let finish: (value: Response) => void = () => {}
+    const relayFetch = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ data: [{ id: 'listed' }] }))
+    const service = createService({ getRelaySiteId: () => siteId, relayFetch })
+    await service.fetchAvailableModels('fixture-key')
+    await service.fetchAvailableModels('other-key')
+    siteId = 'solov-api'
+    await service.fetchAvailableModels('fixture-key')
+    siteId = 'solov'
+    relayFetch.mockReturnValueOnce(new Promise<Response>((resolve) => { finish = resolve }))
+    const late = service.fetchAvailableModels('fixture-key', { bypassCache: true })
+    service.invalidateKeyModels?.('fixture-key')
+    finish(Response.json({ data: [{ id: 'stale' }] }))
+    await expect(late).rejects.toThrow()
+    await service.fetchAvailableModels('other-key')
+    siteId = 'solov-api'
+    await service.fetchAvailableModels('fixture-key')
+    expect(relayFetch).toHaveBeenCalledTimes(4)
+    siteId = 'solov'
+    await expect(service.fetchAvailableModels('fixture-key')).resolves.toEqual(['listed'])
+    expect(relayFetch).toHaveBeenCalledTimes(5)
+  })
+
   it('bypasses the model cache when credentials are being revalidated', async () => {
     const service = createService()
     const fetchMock = vi.fn()
@@ -4055,6 +4081,152 @@ describe.runIf(process.platform === 'linux')('Linux managed npm install', () => 
     expect(stages.filter((stage, index) => stage !== stages[index - 1]))
       .toEqual(['version', 'download', 'verify', 'install', 'final-check'])
     expect(progress.filter((event) => event.state !== 'success' && !event.stage)).toEqual([])
+  })
+
+  it.each([
+    'cancel', 'invalid', 'changed', 'occupied', 'success', 'download', 'write', 'promotion',
+    'version', 'wrong-root', 'missing-launcher', 'replaced-command', 'replaced-version', 'new-version', 'locked', 'link-success',
+    'target-during-rename', 'concurrent-command', 'backup-not-retired', 'target-during-probe', 'target-probe-error',
+    'changed-on-promotion', 'locked-version', 'absolute-staging-link',
+  ])('keeps native Claude switch inside the verified installation turn: %s', async scenario => {
+    const fixture = linuxInstallFixture(() => '')
+    const home = fixture.homeDirectory
+    const native = path.join(home, '.local', 'bin', 'claude')
+    fs.mkdirSync(path.dirname(native), { recursive: true })
+    const versions = path.join(home, '.local', 'share', 'claude', 'versions')
+    const binary = path.join(versions, '2.0.1')
+    fs.mkdirSync(versions, { recursive: true })
+    fs.writeFileSync(binary, 'old program', { mode: 0o700 })
+    if (scenario === 'success') fs.writeFileSync(native, 'fixture')
+    else fs.symlinkSync(binary, native)
+    const version = '2.1.277'
+    const name = '@anthropic-ai/claude-code'
+    const prefix = path.join(home, '.local', 'share', 'XingMangAI', 'Cli', 'npm')
+    const root = path.join(prefix, 'lib', 'node_modules', name)
+    const events: string[] = []
+    let changed = false
+    function writePackage(directory: string, value: string) {
+      fs.mkdirSync(directory, { recursive: true })
+      fs.writeFileSync(path.join(directory, 'package.json'), JSON.stringify({ name, version: value, bin: { claude: 'cli.js' } }))
+    }
+    const run = fakeNpm(fixture, staged => {
+      expect(fs.existsSync(native)).toBe(true)
+      events.push('staged')
+      if (scenario === 'write') throw new Error('fixture write failure')
+      const stagedRoot = path.join(staged, 'lib', 'node_modules', name)
+      writePackage(stagedRoot, scenario === 'invalid' ? '1.0.0' : version)
+      fs.writeFileSync(path.join(stagedRoot, 'cli.js'), 'new program', { mode: 0o700 })
+      fs.mkdirSync(path.join(staged, 'bin'), { recursive: true })
+      if (scenario !== 'missing-launcher') {
+        const link = scenario === 'absolute-staging-link' ? path.join(stagedRoot, 'cli.js') : '../lib/node_modules/' + name + '/cli.js'
+        fs.symlinkSync(link, path.join(staged, 'bin', 'claude'))
+      }
+      if (scenario === 'replaced-command') {
+        fs.unlinkSync(native)
+        fs.writeFileSync(native, 'another command')
+      }
+      if (scenario === 'replaced-version') fs.writeFileSync(binary, 'another version')
+      if (scenario === 'new-version') fs.writeFileSync(path.join(versions, '2.0.2'), 'concurrent install')
+      changed = scenario === 'changed'
+      if (scenario === 'occupied') writePackage(root, '1.0.0')
+    })
+    const service = createSystemService(new AppSettingsStore(path.join(fixture.root, 'settings.json'), fixture.root), {
+      platform: 'linux',
+      registryFetch: async () => new Response(JSON.stringify({ name, version, dist: { integrity: fixture.integrity } })),
+      resolveCliCommand: async () => { throw new Error('no real CLI') },
+      resolveCliInstallation: async () => {
+        if (fs.existsSync(root)) {
+          if (scenario === 'target-during-probe' || scenario === 'target-probe-error') {
+            fs.writeFileSync(path.join(root, 'cli.js'), 'concurrent npm program')
+            if (scenario === 'target-probe-error') throw new Error('probe failed')
+          }
+          return { commandPath: path.join(prefix, 'bin', 'claude'), installDirectory: root,
+            packageRoot: scenario === 'wrong-root' ? fixture.userPrefix : root, npmPrefix: prefix,
+            packageVersion: scenario === 'version' ? '1.2.3' : version, source: 'npm' }
+        }
+        return fs.existsSync(native)
+          ? { commandPath: changed ? native + '-new' : native, installDirectory: path.dirname(native), source: 'native', packageRoot: null, npmPrefix: null }
+          : null
+      },
+      runCommand: async (spec, options) => {
+        if (spec.argv[0] === 'ci' && options?.cwd) {
+          events.push('download')
+          if (scenario === 'download') throw new Error('fixture download failure')
+          writePackage(path.join(options.cwd, 'node_modules', name), version)
+          if (scenario === 'cancel') expect(service.cancelCliInstall('claude').cancelled).toBe(true)
+        }
+        return run(spec, options)
+      },
+    })
+    const removed = vi.fn(() => {
+      events.push('removed')
+      expect(service.cancelCliInstall('claude').cancelled).toBe(false)
+    })
+    const target = { isDestroyed: () => false, send: vi.fn() }
+    const rename = fs.promises.rename
+    const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === prefix && path.basename(String(from)) !== 'previous-prefix') {
+        expect(service.cancelCliInstall('claude').cancelled).toBe(false)
+        if (scenario === 'promotion') throw new Error('fixture promotion failure')
+      }
+      if (scenario === 'locked' && String(from) === native) throw Object.assign(new Error('locked'), { code: 'EBUSY' })
+      if (scenario === 'backup-not-retired' && path.basename(String(to)) === 'superseded-prefix') {
+        throw new Error('fixture failed to retire backup')
+      }
+      if (String(from) === binary && scenario === 'locked-version') throw Object.assign(new Error('locked'), { code: 'EBUSY' })
+      await rename(from, to)
+      if (String(to) === prefix && scenario === 'changed-on-promotion') fs.writeFileSync(path.join(root, 'cli.js'), 'concurrent npm program')
+      if (String(from) === native) {
+        if (scenario === 'target-during-rename') fs.writeFileSync(path.join(root, 'cli.js'), 'concurrent npm program')
+        if (scenario === 'concurrent-command') fs.writeFileSync(native, 'another command')
+      }
+    })
+    const install = service.installCli('claude', target, version, removed).finally(() => spy.mockRestore())
+    if (scenario === 'locked-version') {
+      await install
+      expect(fs.readFileSync(binary, 'utf8')).toBe('old program')
+      expect(removed).toHaveBeenCalledWith(expect.objectContaining({
+        outcome: 'manual-required', error: expect.stringContaining('已换用 npm 版'),
+      }))
+    } else if (scenario === 'success' || scenario === 'link-success') {
+      await Promise.all([install, service.installCli('claude', target, version, removed)])
+      expect(events).toEqual(['download', 'staged', 'removed'])
+      expect(fs.existsSync(native)).toBe(false)
+      expect(fs.existsSync(path.join(root, 'package.json'))).toBe(true)
+      expect(fs.readFileSync(path.join(prefix, 'bin', 'claude'), 'utf8')).toBe('new program')
+      expect(fs.existsSync(binary)).toBe(false)
+    } else {
+      const reason = scenario === 'cancel' ? '安装已取消' : scenario === 'invalid' ? '暂存安装验证失败'
+        : scenario === 'occupied' ? '安装目录为空' : scenario === 'changed' ? '安装来源已变化' : /.+/
+      await expect(install).rejects.toThrow(reason)
+      expect(removed).not.toHaveBeenCalled()
+      expect(fs.existsSync(native)).toBe(true)
+      const expected = scenario === 'replaced-version' ? 'another version' : 'old program'
+      expect(fs.readFileSync(native, 'utf8')).toBe(['replaced-command', 'concurrent-command'].includes(scenario) ? 'another command' : expected)
+      if (scenario.startsWith('target-') || scenario === 'changed-on-promotion') {
+        expect(fs.readFileSync(path.join(root, 'cli.js'), 'utf8')).toBe('concurrent npm program')
+      }
+      expect(fs.readFileSync(binary, 'utf8')).toBe(expected)
+      if (scenario === 'new-version') expect(fs.readFileSync(path.join(versions, '2.0.2'), 'utf8')).toBe('concurrent install')
+      if (['promotion', 'version', 'wrong-root', 'missing-launcher'].includes(scenario)) expect(fs.existsSync(root)).toBe(false)
+    }
+  })
+
+  it('does not turn a failed history write into a failed update', async () => {
+    const fixture = linuxInstallFixture(() => '')
+    const prefix = path.join(fixture.homeDirectory, '.local', 'share', 'XingMangAI', 'Cli', 'npm')
+    writeCodexPackage(prefix, '0.1.0', true)
+    const record = vi.spyOn(CliUpdateHistoryStore.prototype, 'record').mockRejectedValueOnce(new Error('disk'))
+    const log = vi.fn()
+    try {
+      const service = createSystemService(new AppSettingsStore(path.join(fixture.root, 'settings.json'), fixture.root), {
+        platform: 'linux', runtimeLog: { log }, resolveCliInstallation: managedResolution(fixture),
+        runCommand: fakeNpm(fixture, staged => writeCodexPackage(staged, fixture.expectedVersion, true)),
+      })
+      await service.installCli('codex', { isDestroyed: () => false, send: vi.fn() })
+      expect(record).toHaveBeenCalledTimes(1)
+      expect(log).toHaveBeenCalledWith('warn', 'install', 'cli.update-history.write-failed', expect.any(String), expect.objectContaining({ provider: 'codex' }))
+    } finally { record.mockRestore() }
   })
 
   it('keeps a verified update when the cleanup after it was cut short, and sweeps the leftover later', async () => {
@@ -5578,8 +5750,18 @@ describe('variables kept from tools opened on every platform', () => {
     expect(launchExcludedEnvironmentVariables('claude', 'unknown')).toEqual([])
   })
 
+  it('ignores another Grok directory only for a managed relay launch without changing the parent', () => {
+    const env = { grok_home: 'another-profile', PATH: '/usr/bin' }
+    expect(launchExcludedEnvironmentVariables('grok', 'relay')).toEqual(['GROK_HOME'])
+    expect(withoutEnvironmentVariables(env, launchExcludedEnvironmentVariables('grok', 'relay'))).toEqual({ PATH: '/usr/bin' })
+    expect(env.grok_home).toBe('another-profile')
+    for (const mode of ['official', 'unknown'] as const) {
+      expect(launchExcludedEnvironmentVariables('grok', mode)).toEqual([])
+    }
+  })
+
   it('keeps nothing from the other tools', () => {
-    for (const provider of ['codex', 'gemini', 'grok'] as const) {
+    for (const provider of ['codex', 'gemini'] as const) {
       for (const accountMode of ['relay', 'official'] as const) {
         expect(launchExcludedEnvironmentVariables(provider, accountMode)).toEqual([])
       }
@@ -5623,10 +5805,10 @@ describe('login-shell variables kept from tools opened on macOS', () => {
       .toEqual(candidates.filter((name) => kept[name] === undefined).sort())
   })
 
-  it('drops nothing for Codex CLI and Grok CLI', () => {
+  it('only unsets the Grok folder for managed relay launches and leaves Codex alone', () => {
     for (const accountMode of ['relay', 'official'] as const) {
       expect(macosShellOverrideVariables('codex', accountMode)).toEqual([])
-      expect(macosShellOverrideVariables('grok', accountMode)).toEqual([])
+      expect(macosShellOverrideVariables('grok', accountMode)).toEqual(accountMode === 'relay' ? ['GROK_HOME'] : [])
     }
   })
 })
@@ -6201,7 +6383,9 @@ describe('Darwin Codex Desktop integration', () => {
 
   it('sends a macOS Codex desktop install to the Mac installer, which leaves an app that is already there alone', async () => {
     // 以前 Mac 上这一步直接拒绝（「由 Codex App 管理」）；现在走 Mac 安装器，认得出的那份不重装。
-    const { service, execute } = await createDarwinService()
+    const { service, execute, workspace } = await createDarwinService()
+    // Probe the fixture's real volume for both installation paths, not the runner's home volume.
+    vi.stubEnv('HOME', workspace)
     const target = { isDestroyed: () => false, send: vi.fn() }
 
     await expect(service.installCodexDesktop(target))
@@ -6223,6 +6407,14 @@ describe('Darwin Codex Desktop integration', () => {
       isDestroyed: () => false,
       send: vi.fn(),
     })).rejects.toThrow('ChatGPT 账号')
+    expect(resolveCli).not.toHaveBeenCalled()
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('does not treat a custom endpoint without a key as official on macOS', async () => {
+    const { service, resolveCli, execute } = await createDarwinService({ accountMode: 'custom-no-key' })
+    await expect(service.launchCodexDesktop('open', { isDestroyed: () => false, send: vi.fn() }))
+      .rejects.toThrow('自定义接口')
     expect(resolveCli).not.toHaveBeenCalled()
     expect(execute).not.toHaveBeenCalled()
   })
@@ -7620,6 +7812,19 @@ describe('trusting the workspace the user picked before opening a CLI', () => {
 
   // 这组用例的服务按 linux 平台构造，而判定按平台选路径语义：Windows 主机上的临时目录
   // 是 D:\ 开头，按 posix 看不是绝对路径，会被当成无效工作目录直接跳过。
+  it.runIf(process.platform !== 'win32')('stops before trust or launch if a project forces a different Claude backend', async () => {
+    const userHome = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-claude-project-')))
+    temporaryDirectories.push(userHome)
+    const workspace = path.join(userHome, 'project')
+    const file = path.join(workspace, '.claude', 'settings.local.json')
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const original = JSON.stringify({ env: { CLAUDE_CODE_USE_BEDROCK: '1' }, theme: 'dark' })
+    fs.writeFileSync(file, original)
+    await expect(launchService(userHome, 'claude').launchProvider('claude', workspace)).rejects.toThrow(/项目.*CLAUDE_CODE_USE_BEDROCK/)
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    expect(fs.existsSync(path.join(userHome, '.claude.json'))).toBe(false)
+  })
+
   it.runIf(process.platform !== 'win32')('logs project settings that override the current account with key names only', async () => {
     const userHome = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-launch-override-')))
     temporaryDirectories.push(userHome)
@@ -7630,8 +7835,8 @@ describe('trusting the workspace the user picked before opening a CLI', () => {
     }))
     const log = vi.fn()
 
-    // CLI 检测稳定答「没装」，打开必然失败；检查发生在它之前，日志照样记下。
-    await expect(launchService(userHome, 'claude', { log }).launchProvider('claude', workspace)).rejects.toThrow('未检测到 Claude Code')
+    // 项目能把请求送到别处，应在探测命令和写入信任前停止。
+    await expect(launchService(userHome, 'claude', { log }).launchProvider('claude', workspace)).rejects.toThrow('项目设置会覆盖连接或凭据')
 
     const entry = log.mock.calls.find((call) => call[2] === 'workspace.config-override')
     expect(entry?.slice(0, 3)).toEqual(['warn', 'config', 'workspace.config-override'])
@@ -8344,6 +8549,8 @@ describe('startup snapshot cache and probe limits', () => {
       return null
     })
     await probed.scanSystem(false)
+    // 等异步快照改名落盘后再清空临时目录，避免测试收尾遇到 ENOTEMPTY。
+    await waitForFile(path.join(directory, 'system-snapshot.json'))
     expect(scanProbeConcurrency).toBe(3)
     expect(peak).toBe(scanProbeConcurrency)
   })

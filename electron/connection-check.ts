@@ -60,7 +60,7 @@ export const connectionCheckLayerLabels: Readonly<Record<ConnectionCheckLayer, s
  * banner is decided by.
  *
  * `openai-models` is the read-only model catalogue the relay exposes at
- * `/v1/models`, and it is what the other three CLIs are probed with. It
+ * `/v1/models`, the default for all ordinary checks and restores. It
  * costs nothing on the account (no generation is billed), and because the
  * relay filters that list by the token's group it answers key -> group ->
  * model in one request, which a generation only answers by spending tokens.
@@ -85,8 +85,10 @@ export type ConnectionProbeProtocol = 'anthropic-messages' | 'openai-models'
 export interface ConnectionProbeReport {
   ok: boolean
   layer: ConnectionCheckLayer
-  /** Set only by the opt-in Codex tool-call check when both paid requests succeeded. */
-  verificationLevel?: 'responses-tool-json'
+  /** What was checked. Only ok + messages or responses-tool-json proves a model reply. */
+  verificationLevel?: 'local-config' | 'model-catalog' | 'messages' | 'responses-tool-json'
+  /** One-use reference for an optional, separately confirmed check of this same target. */
+  testId?: string
   /** 一句话结论，直接上屏。 */
   summary: string
   /** 用户下一步该做什么。 */
@@ -133,11 +135,13 @@ export interface ConnectionProbePlan {
   body: Record<string, unknown> | null
   /** 该工具启动时真正会发给服务的模型名。 */
   model: string
+  /** Claude Desktop 的启动检查可能用菜单里的另一项，同一份清单一起核对。 */
+  startupCheckModel?: string
   apiKey: string
 }
 
 /** classifyConnectionResponse 需要知道的探测身份，不含 Key。 */
-export type ConnectionProbeIdentity = Pick<ConnectionProbePlan, 'name' | 'protocol' | 'model'>
+export type ConnectionProbeIdentity = Pick<ConnectionProbePlan, 'name' | 'protocol' | 'model' | 'startupCheckModel'>
 
 interface LayerOutcome {
   layer: ConnectionCheckLayer
@@ -160,6 +164,7 @@ export interface ConnectionCheckDependencies {
    */
   site: RelaySite
   inspection: NativeConfigInspection
+  confirmedMessages?: true
   fetch?: typeof globalThis.fetch
   timeoutMs?: number
   maxResponseBytes?: number
@@ -232,9 +237,10 @@ function gatewayMessagesShape(): ProbeShape {
  * （AGENTS.md T2）：加第五个 CLI 时漏在这里是编译错，不是运行期静默套用别
  * 家的请求形状去撞一个错的结论。
  */
-function probeShape(provider: ProviderId): ProbeShape {
+function probeShape(provider: ProviderId, confirmedMessages?: true): ProbeShape {
   switch (provider) {
     case 'claude':
+      if (confirmedMessages !== true) return modelCatalogShape('v1/models')
       return {
         protocol: 'anthropic-messages',
         method: 'POST',
@@ -307,6 +313,7 @@ export function buildConnectionProbe(
   provider: ProviderId,
   site: RelaySite,
   inspection: NativeConfigInspection,
+  confirmedMessages?: true,
 ): ConnectionProbeBuild {
   const name = cliCatalog[provider].name
   // 「还没装/还没配」不是故障：结果页把它显示成未配置，不计进失败里。
@@ -362,7 +369,7 @@ export function buildConnectionProbe(
     })
   }
   const model = wireModel(provider, inspection.model || defaultCliModels[provider])
-  return planProbe(name, inspection.actualBaseUrl, probeShape(provider), model, inspection.apiKey)
+  return planProbe(name, inspection.actualBaseUrl, probeShape(provider, confirmedMessages), model, inspection.apiKey)
 }
 
 /**
@@ -480,7 +487,7 @@ export function classifyConnectionResponse(
     if (payload === null && looksLikeWebPage(response.bodyText)) return webPageInsteadOfApi()
     return probe.protocol === 'anthropic-messages'
       ? classifyGenerationSuccess(name, status, payload, model)
-      : classifyModelCatalogSuccess(name, status, payload, model)
+      : classifyModelCatalogSuccess(name, status, payload, model, probe.startupCheckModel)
   }
   // 「按工具分账」的上限用完也回 401，但它不是 Key 坏了：照 401 的老话去重新写入，
   // 会签出一把不限额的新 Key，把有人特意设的上限悄悄绕过去。
@@ -597,6 +604,7 @@ function classifyModelCatalogSuccess(
   status: number,
   payload: unknown,
   model: string,
+  startupCheckModel?: string,
 ): LayerOutcome & { ok: boolean } {
   if (!looksLikeModelCatalog(payload)) {
     return {
@@ -616,12 +624,20 @@ function classifyModelCatalogSuccess(
       nextStep: '请在首页将该工具的模型更换为列表中仍可用的模型，再重新自检',
     }
   }
+  if (startupCheckModel && !models.includes(startupCheckModel)) {
+    return {
+      ok: false,
+      layer: 'model',
+      summary: `清单包含默认型号 ${model}，但没有启动型号 ${startupCheckModel}`,
+      nextStep: '请在首页检查 Claude Desktop 的模型配置，保存后完全退出并重新打开客户端。',
+    }
+  }
   return {
     ok: true,
     layer: 'network',
-    summary: `连接正常，${model} 可以直接使用`,
-    nextStep: '无需处理',
-    evidence: `已核对当前账号的可用模型清单，${model} 在其中`,
+    summary: `模型清单包含 ${model}，未验证实际调用`,
+    nextStep: '可在工具中使用时确认实际回复。',
+    evidence: `已用配置中的密钥核对模型清单，未向 ${model} 发送消息`,
   }
 }
 
@@ -770,6 +786,7 @@ export async function runConnectionProbe(
   ): ConnectionProbeReport => ({
     ok: outcome.ok ?? false,
     layer: outcome.layer,
+    verificationLevel: build.kind === 'blocked' ? 'local-config' : build.plan.method === 'POST' ? 'messages' : 'model-catalog',
     summary: outcome.summary,
     nextStep: outcome.nextStep,
     ...(outcome.evidence ? { evidence: outcome.evidence } : {}),
@@ -894,6 +911,6 @@ export async function runConnectionCheck(
   dependencies: ConnectionCheckDependencies,
 ): Promise<ConnectionCheckResult> {
   const { provider, site, inspection } = dependencies
-  const report = await runConnectionProbe(buildConnectionProbe(provider, site, inspection), dependencies)
+  const report = await runConnectionProbe(buildConnectionProbe(provider, site, inspection, dependencies.confirmedMessages), dependencies)
   return { provider, siteId: site.id, ...report }
 }

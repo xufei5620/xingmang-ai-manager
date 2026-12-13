@@ -4,7 +4,7 @@ import type { AccountBalance, AccountUsageRecord } from '../../../../electron/ip
 import { Button, Dialog, Pill } from '../../ui'
 import { ClockTime, ResultNotice, useOperation } from '../../business-common'
 import { CopyActionButton } from './CopyActionButton'
-import { normalizedUsageTier, usageBillingMode, usageMoney, usageNumber, usagePerMillion, usagePriceFields, usageRatioText, usageSecondsText, usageTierCondition, usageUnitPrice } from './usage-detail-view'
+import { normalizedUsageTier, usageBillingMode, usageMoney, usageNumber, usagePerMillion, usagePriceFields, usageRatioText, usageSecondsText, usageTierCondition, usageTokenBill, usageUnitPrice } from './usage-detail-view'
 import { usageFailedFree, usageStatus } from './usage'
 
 function DetailRows({ rows }: { rows: Array<[string, ReactNode]> }) {
@@ -55,9 +55,10 @@ export function UsageDetails({ record, balance, onClose }: { record: AccountUsag
   const billing: Array<[string, ReactNode]> = [['计费模式', usageBillingMode(record)]]
   if (details.billingType) billing.push(['扣费来源', details.billingType === 'subscription' ? '订阅额度' : '账号余额'])
   if (details.matchedTier) billing.push(['命中阶梯', details.matchedTier])
-  // 输入、输出的单价写进下面那两行，这里只列别的单价（缓存、图片、音频）。
+  const actualCost = costs ? costs.actual : balance.quotaPerUnit > 0 ? record.quota / balance.quotaPerUnit : null
+  const tokenBill = usageTokenBill(record, actualCost, groupRatio)
   if (prices) for (const [field, label] of usagePriceFields) {
-    if (field === 'input' || field === 'output') continue
+    if (tokenBill && (field === 'input' || field === 'output')) continue
     if (prices[field] !== null && prices[field] !== undefined) billing.push([label, usageUnitPrice(prices[field])])
   }
   if (details.billingMode !== 'tiered_expr' && details.modelPrice !== null && details.modelPrice > 0) billing.push(['单次价格', `${usageMoney(details.modelPrice)}/次`])
@@ -70,13 +71,6 @@ export function UsageDetails({ record, balance, onClose }: { record: AccountUsag
     }
     if (costs.total !== null) billing.push(['倍率前费用', usageMoney(costs.total)])
   }
-  function tokenBill(label: string, tokens: number, price: number | null | undefined, cost: number | null | undefined): ReactNode {
-    const unit = usagePerMillion(price)
-    const known = cost !== null && cost !== undefined
-    if (!unit && !known) return null
-    return <BillRow key={label} label={label} detail={unit ? `${usageNumber(tokens)} Token × ${unit}` : `${usageNumber(tokens)} Token`} amount={known ? usageMoney(cost) : ''} />
-  }
-  const actualCost = costs ? costs.actual : balance.quotaPerUnit > 0 ? record.quota / balance.quotaPerUnit : null
   const priceColumns = usagePriceFields.filter(([field]) => tiers.some((tier) => tier.prices[field] !== null && tier.prices[field] !== undefined))
   const matches = tiers.filter((tier) => normalizedUsageTier(tier.label) && normalizedUsageTier(tier.label) === normalizedUsageTier(details.matchedTier))
   return <Dialog open title="调用详情" width={640} onClose={onClose} initialFocus={initialFocus} testId="usage-detail-dialog" footer={<>
@@ -86,12 +80,15 @@ export function UsageDetails({ record, balance, onClose }: { record: AccountUsag
   </>}>
     <div className="v2-usage-detail-summary" ref={initialFocus} tabIndex={-1}><Pill tone={status.tone}>{status.label}</Pill><Pill><span title={record.modelName || '未知模型'}>{record.modelName || '未知模型'}</span></Pill></div>
     <DetailRows rows={info} />
+    <p className="v2-usage-detail-note">原生工具一次操作可能产生多次请求，费用以当前账号账单为准。</p>
     {usageFailedFree(record) && <p className="v2-usage-detail-warn"><Info size={15} aria-hidden="true" />此次调用未完成，未产生扣费。工具通常会自动重试。</p>}
     <section className="v2-usage-detail-section" aria-label="计费明细"><h3>计费明细</h3>
       <DetailRows rows={billing} />
+      {!tokenBill && !costs && prices && <p className="v2-usage-detail-note">单价仅供参考，合计以服务端记录为准。</p>}
       <div className="v2-usage-bill">
-        {tokenBill(hasImageCosts ? '文本输入' : '输入', record.promptTokens, prices?.input, costs?.input)}
-        {tokenBill(hasImageCosts ? '文本输出' : '输出', record.completionTokens, prices?.output, costs?.output)}
+        {tokenBill?.map(row => <BillRow key={row.label} label={row.label} detail={row.detail} amount={usageMoney(row.amount)} />)}
+        {costs && costs.input !== null && <BillRow label={hasImageCosts ? '文本输入' : '输入'} amount={usageMoney(costs.input)} />}
+        {costs && costs.output !== null && <BillRow label={hasImageCosts ? '文本输出' : '输出'} amount={usageMoney(costs.output)} />}
         <BillRow label="合计" amount={usageMoney(actualCost)} total />
       </div>
     </section>

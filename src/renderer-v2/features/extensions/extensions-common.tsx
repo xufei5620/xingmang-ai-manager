@@ -3,6 +3,7 @@
 // Codex 插件目录、每一行能点什么、添加连接时的检查和解析、要 Python 或 uv 时那句提示、精选条目的详情。
 import { Check, Globe, Package, Server } from 'lucide-react'
 import { Pill } from '../../ui'
+import { errorMessage } from '../../business-common'
 import { scopeOptions } from '../../registry/business'
 import {
   curatedCommandLines,
@@ -617,7 +618,7 @@ export function parseHttpHeaders(value: string): Record<string, string> {
 
 /**
  * 勾上的别的工具里已经有同名连接的那几个。Codex、Grok 加同名的会把原来那条整条换掉，用户在那边自己配好的
- * 密钥就没了，所以加之前先问一遍各自的列表。读不到列表的工具不拦（和以前一样交给工具自己）。
+ * 密钥就没了，所以加之前先问一遍各自的列表。读不到其中一家也不开始写。
  */
 export async function mcpNameTakenIn(
   api: Pick<V2Bridge, 'listProviderExtensions'>,
@@ -628,7 +629,10 @@ export async function mcpNameTakenIn(
   const snapshots = await Promise.allSettled(targets.map((target) => api.listProviderExtensions(target)))
   return targets.filter((target, index) => {
     const read = snapshots[index]
-    if (read?.status !== 'fulfilled') return false
+    if (read?.status !== 'fulfilled' || read.value.provider !== target || !read.value.capabilities.mcp.list
+      || read.value.warnings.some((warning) => warning.includes('MCP'))) {
+      throw new Error(`${extensionToolName(target)} 的连接列表未能完整读取，本次未添加。请重新加载后重试。`)
+    }
     // Codex 的连接只有全局一层，项目里同名的也会盖住它，所以 Codex 不分层地看。
     const names = target === 'codex'
       ? read.value.items.filter((item) => item.kind === 'mcp').map((item) => item.id)
@@ -650,6 +654,32 @@ export function mcpCopyOffered(provider: Provider, item: ExtensionItem): boolean
     && item.operations.uninstall
 }
 
+export interface McpAuth {
+  bearerTokenEnvVar?: string
+  oauthClientId?: string
+  oauthResource?: string
+}
+
+export function mcpAuthProblem(provider: Provider, auth: McpAuth, desktopOnly: boolean, headers: string) {
+  const oauth = Boolean(auth.oauthClientId || auth.oauthResource)
+  if (provider !== 'codex' && (oauth || auth.bearerTokenEnvVar)) return '无法保留 Codex 的高级认证设置'
+  if (provider === 'codex' && oauth && desktopOnly) return '无法使用 OAuth 认证，需要安装 Codex CLI'
+  if (provider === 'codex' && oauth && headers.trim()) return '无法同时使用请求头与 OAuth 认证'
+  if (provider !== 'claude' && headers.includes('${')) return '无法保留请求头中引用的认证变量'
+  return null
+}
+
+export function mcpPartialFailure(targets: readonly Provider[], done: readonly Provider[], desktop: boolean, error: unknown): Error {
+  const failed = targets[done.length]
+  const rest = targets.slice(done.length + 1)
+  const reason = errorMessage(error, '请重新读取列表后重试。')
+  return new Error([
+    done.length ? `${extensionToolNames(done, desktop)} 已添加，连接未验证。` : '',
+    failed ? `${extensionToolName(failed, desktop)} 添加失败。${reason}` : reason,
+    rest.length ? `${extensionToolNames(rest, desktop)} 未执行。` : '',
+  ].join(''))
+}
+
 /**
  * 手填表单与「星芒精选」共用同一条提交路径：精选不另开一条通道，命令与参数照样过主进程
  * 的 safeIdentifier / argv 校验（I1、I5）。Codex 的 MCP 走它自己的原生接口，其余三家走
@@ -661,15 +691,17 @@ export async function submitMcpInstall(
   name: string,
   mcp: McpConfig,
   scope: 'user' | 'project',
-  advanced: {
-    bearerTokenEnvVar?: string
-    oauthClientId?: string
-    oauthResource?: string
-  } = {},
+  advanced: McpAuth = {},
+  replace = false,
 ) {
+  const request = replace ? { replace: true } : {}
+  if (mcp.type === 'http') {
+    const problem = mcpAuthProblem(provider, advanced, false, Object.values(mcp.headers ?? {}).join('\n'))
+    if (problem) throw new Error(problem)
+  }
   if (provider === 'codex') {
-    if (mcp.type === 'http') await api.addMcpServer({ name, ...mcp, ...advanced })
-    else await api.addMcpServer({ name, ...mcp })
+    if (mcp.type === 'http') await api.addMcpServer({ name, ...mcp, ...advanced, ...request })
+    else await api.addMcpServer({ name, ...mcp, ...request })
     return
   }
   await api.mutateProviderExtension({
@@ -679,6 +711,7 @@ export async function submitMcpInstall(
     id: name,
     scope,
     mcp,
+    ...request,
   })
 }
 

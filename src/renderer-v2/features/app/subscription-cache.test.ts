@@ -1,22 +1,70 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { AccountSubscriptionSelf } from '../../../../electron/ipc-contract'
+import type { AccountSubscriptionPlan, AccountSubscriptionSelf } from '../../../../electron/ipc-contract'
 import { createAccountSubscriptionCache, subscriptionCacheMaxAge, subscriptionFirstReadRetry } from './subscription-cache'
 
 const named: AccountSubscriptionSelf = {
   billingPreference: null, allSubscriptions: [],
-  activeSubscriptions: [{ id: 1, planId: 3, status: 'active', source: 'sub2api', groupName: '包月', amountTotal: null, amountUsed: null, startedAt: '', endsAt: '', nextResetAt: null }],
+  activeSubscriptions: [{ id: 1, planId: 3, status: 'active', source: 'sub2api', groupName: '包月', amountTotal: null, amountUsed: null, startedAt: '', endsAt: '2099-01-01T00:00:00Z', nextResetAt: null }],
 }
 const unnamed: AccountSubscriptionSelf = { ...named, activeSubscriptions: [{ ...named.activeSubscriptions[0], groupName: undefined }] }
 
 function fixture(self = named) {
   let clock = 1_000
   const readSelf = vi.fn<() => Promise<AccountSubscriptionSelf>>().mockResolvedValue(self)
-  const readPlanNames = vi.fn<() => Promise<ReadonlyMap<number, string>>>().mockResolvedValue(new Map([[3, '月卡']]))
-  const cache = createAccountSubscriptionCache({ readSelf, readPlanNames, now: () => clock })
+  const readPlanNames = vi.fn(async () => [{ id: 3, title: '月卡' } as AccountSubscriptionPlan])
+  const cache = createAccountSubscriptionCache({ readSelf, readPlans: readPlanNames, now: () => clock })
   return { cache, readSelf, readPlanNames, advance: (ms: number) => { clock += ms } }
 }
 
 describe('account subscription cache', () => {
+  it('does not accept a late pre-purchase or cross-site response after returning to the same account', async () => {
+    const { cache, readSelf } = fixture()
+    let resolve: (value: AccountSubscriptionSelf) => void = () => undefined
+    readSelf.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    const old = cache.refreshIfStale('a:17')
+    await cache.refreshIfStale('b:17')
+    await cache.refreshIfStale('a:17')
+    resolve(unnamed)
+    await old
+    expect(cache.getSnapshot().self).toBe(named)
+    expect(readSelf).toHaveBeenCalledTimes(3)
+    readSelf.mockRejectedValueOnce(new Error('HTTP 403'))
+    await cache.refreshNow('a:17')
+    expect(cache.getSnapshot()).toMatchObject({ failed: true, self: named })
+    await cache.refreshNow('a:17')
+    expect(cache.getSnapshot().failed).toBeFalsy()
+  })
+
+  it('binds the new scope before the balance arrives and blocks an old refresh even with identical ids', async () => {
+    const { cache, readSelf } = fixture()
+    cache.setScope('history:17')
+    expect(readSelf).not.toHaveBeenCalled()
+    await cache.readPage('history:17', false)
+    cache.setScope('xm:17')
+    expect(cache.getSnapshot().self).toBeNull()
+    await cache.refreshNow('history:17')
+    await expect(cache.readPage('history:17', true)).rejects.toThrow('账号已切换')
+    expect(readSelf).toHaveBeenCalledTimes(1)
+    readSelf.mockResolvedValueOnce({ ...named, activeSubscriptions: [{ ...named.activeSubscriptions[0], endsAt: '' }] })
+    await cache.refreshIfStale('xm:17')
+    expect(cache.getSnapshot()).toMatchObject({ scope: 'xm:17', failed: true, self: null })
+  })
+
+  it('shares the opening read with the wallet and reloads once on explicit refresh', async () => {
+    const { cache, readSelf, readPlanNames } = fixture()
+    const first = cache.refreshIfStale('a')
+    const second = cache.readPage('a', false)
+    await Promise.all([first, second])
+    expect(await cache.readPage('a', false)).toMatchObject({ subscriptions: named })
+    expect(readSelf).toHaveBeenCalledTimes(1)
+    expect(readPlanNames).toHaveBeenCalledTimes(1)
+    await cache.readPage('a', true)
+    expect(readSelf).toHaveBeenCalledTimes(2)
+    expect(readPlanNames).toHaveBeenCalledTimes(2)
+    await expect(cache.readPage('b', true)).rejects.toThrow(/账号/)
+    expect(readSelf).toHaveBeenCalledTimes(2)
+  })
+
   it('reads at most once per few minutes for the same account', async () => {
     const { cache, readSelf, advance } = fixture()
     await cache.refreshIfStale('a')

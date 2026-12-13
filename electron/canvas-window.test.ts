@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs'
 import os from 'node:os'
+import { crc32 } from 'node:zlib'
 import path from 'node:path'
 import type { SaveDialogOptions } from 'electron'
 import type { NewApiClientService } from './new-api-client'
@@ -114,6 +115,7 @@ vi.mock('electron', () => ({
 }))
 
 import { buildCanvasProjectPackage, parseCanvasProjectPackage } from './canvas-project-package'
+import { AiAssetStore } from './ai-asset-store'
 import { canvasHostChannels } from './canvas-contract'
 import { canvasContentSecurityPolicy } from './canvas-protocol'
 import {
@@ -196,6 +198,12 @@ function temporaryDirectory(): string {
 function temporaryCanvasDistDirectory(): string {
   const directory = temporaryDirectory()
   fs.writeFileSync(path.join(directory, 'index.html'), '<!doctype html><title>canvas fixture</title>', 'utf8')
+  return directory
+}
+
+function timelineDistDirectory(): string {
+  const directory = temporaryCanvasDistDirectory()
+  fs.writeFileSync(path.join(directory, 'desktop-timeline-v1'), '')
   return directory
 }
 
@@ -1900,6 +1908,61 @@ describe('createCanvasWindowController', () => {
     expect(parseCanvasProjectPackage(fs.readFileSync(target, 'utf8')).assets).toHaveLength(1)
   })
 
+  it('directs an oversized saved picture package to preview and imports the same file without widening plain Open', async () => {
+    const filePath = path.join(temporaryDirectory(), '带图片.xingcanvas')
+    // 合法 PNG，在 IEND 前放一个可忽略的私有块。编码后的包刚超过普通工作流上限。
+    const chunk = Buffer.alloc(15 * 1024 * 1024 + 12)
+    chunk.writeUInt32BE(chunk.length - 12)
+    chunk.write('xmAg', 4)
+    chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4)
+    const bytes = Buffer.concat([projectPng.subarray(0, -12), chunk, projectPng.subarray(-12)])
+    const aiAssets = new AiAssetStore({ outputRoot: temporaryDirectory() })
+    const { assetId: source } = await aiAssets.storeLocalBytes(7, bytes)
+    const storeBase64 = vi.spyOn(aiAssets, 'storeBase64')
+    const controller = createCanvasWindowController(controllerOptions({ aiAssets }))
+    await controller.open()
+    const event = trustedEvent()
+    electronMocks.showSaveDialog.mockResolvedValue({ canceled: false, filePath })
+    await electronMocks.handlers.get(canvasHostExportProjectChannel)!(event, '带图片.xingcanvas', projectWorkflow([source]))
+    expect(fs.statSync(filePath).size).toBeGreaterThan(20 * 1024 * 1024)
+    electronMocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [filePath] })
+    await expect(electronMocks.handlers.get(canvasHostPickFileChannel)!(event)).rejects.toThrow(/20 MiB.*更多操作.*导入工作流.*同一文件/)
+    expect(storeBase64).not.toHaveBeenCalled()
+    const preview = await electronMocks.handlers.get(canvasHostPreviewProjectChannel)!(event) as { previewId: string }
+    expect(preview).toMatchObject({ nodeCount: 1, assetCount: 1 })
+    expect(storeBase64).not.toHaveBeenCalled()
+    const result = await electronMocks.handlers.get(canvasHostImportProjectChannel)!(event, preview.previewId) as { content: string }
+    const target = JSON.parse(result.content).nodes[0].data.result.assetId
+    expect(target).not.toBe(source)
+    expect((await aiAssets.readOwned(7, target)).bytes.equals(bytes)).toBe(true)
+    expect(storeBase64).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps plain JSON capped, rejects oversized or fake packages and never bypasses the safe file checks', async () => {
+    const root = temporaryDirectory()
+    const filePath = path.join(root, 'graph.json')
+    const projectPath = path.join(root, 'graph.XINGCANVAS')
+    const controller = createCanvasWindowController(controllerOptions())
+    await controller.open()
+    const pick = electronMocks.handlers.get(canvasHostPickFileChannel)!
+    const preview = electronMocks.handlers.get(canvasHostPreviewProjectChannel)!
+    const event = trustedEvent()
+    electronMocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [filePath] })
+    const workflow = projectWorkflow([])
+    fs.writeFileSync(filePath, workflow)
+    await expect(pick(event)).resolves.toEqual({ name: 'graph.json', content: workflow })
+    fs.truncateSync(filePath, 20 * 1024 * 1024 + 1)
+    await expect(pick(event)).rejects.toThrow('画布导入文件超过 20480 KB 安全上限')
+    fs.linkSync(filePath, projectPath)
+    electronMocks.showOpenDialog.mockResolvedValue({ canceled: false, filePaths: [projectPath] })
+    await expect(pick(event)).rejects.toThrow('单链接普通文件')
+    fs.unlinkSync(filePath)
+    await expect(preview(event)).rejects.toThrow('不是有效 JSON')
+    fs.truncateSync(projectPath, 96 * 1024 * 1024 + 1)
+    await expect(pick(event)).rejects.toThrow(/超出 96 MiB/)
+    await expect(preview(event)).rejects.toThrow('画布项目导入文件超过 98304 KB 安全上限')
+  })
+
   it('never lets the canvas aim a project export at a startup directory', async () => {
     const controller = createCanvasWindowController(controllerOptions())
     await controller.open()
@@ -3511,6 +3574,96 @@ describe('canvas close confirmation', () => {
     expect(electronMocks.browserWindowOptions).toEqual([expect.objectContaining({ backgroundColor: canvasWindowBackgroundColor })])
   })
 
+
+  it('refuses an old canvas copying its first shot even if it invokes export directly', async () => {
+    const beginComposedWrite = vi.fn()
+    const controller = createCanvasWindowController(controllerOptions({ videoAssets: { beginComposedWrite } as never }))
+    await controller.open()
+    try {
+      expect(electronMocks.browserWindowOptions.at(-1)).not.toMatchObject({
+        webPreferences: { additionalArguments: expect.arrayContaining(['--xm-canvas-timeline-v1']) },
+      })
+      await expect(electronMocks.handlers.get(canvasHostChannels.beginLocalExport)!(trustedEvent())).rejects.toThrow('分镜视频')
+      expect(beginComposedWrite).not.toHaveBeenCalled()
+    } finally {
+      controller.dispose()
+    }
+  })
+
+  it('invalidates pending reads and unfinished exports on a project round trip, including close', async () => {
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const abort = vi.fn(async () => undefined)
+    const writeChunk = vi.fn()
+    const finish = vi.fn()
+    const options = controllerOptions({
+      canvasDistRoot: timelineDistDirectory(),
+      projects: { open: async (_userId: number, id: string) => ({ project: { id }, content: '{}' }) } as never,
+      videoAssets: {
+        readOwnedRange: vi.fn(async () => {
+          await pending
+          return { totalBytes: 1, asset: { mimeType: 'video/mp4' }, bytes: Buffer.from([1]) }
+        }),
+        beginComposedWrite: async () => ({ maximumBytes: 12, maximumChunkBytes: 4, writeChunk, finish, abort }),
+      } as never,
+    })
+    const controller = createCanvasWindowController(options)
+    await controller.open()
+    const open = electronMocks.handlers.get(canvasHostOpenProjectChannel)!
+    const begin = electronMocks.handlers.get(canvasHostChannels.beginLocalExport)!
+    const event = trustedEvent()
+    await open(event, 'first')
+    const { sessionId } = await begin(event) as { sessionId: string }
+    const read = electronMocks.handlers.get(canvasHostChannels.readMediaRange)!(event, {
+      mediaType: 'video', assetId: 'Z'.repeat(43), start: 0, end: 1,
+    })
+    await vi.waitFor(() => expect(options.videoAssets!.readOwnedRange).toHaveBeenCalledOnce())
+    await open(event, 'second')
+    await open(event, 'first')
+    release()
+    await expect(read).rejects.toThrow(/切换|变化/)
+    expect(abort).toHaveBeenCalledOnce()
+    expect(controller.hasActiveLocalExports()).toBe(false)
+    await expect(electronMocks.handlers.get(canvasHostChannels.writeLocalExportChunk)!(event, {
+      sessionId, position: 0, bytes: new Uint8Array([1]),
+    })).rejects.toThrow()
+    await expect(electronMocks.handlers.get(canvasHostChannels.finishLocalExport)!(event, sessionId)).rejects.toThrow()
+    expect(writeChunk).not.toHaveBeenCalled()
+    expect(finish).not.toHaveBeenCalled()
+    await begin(event)
+    await electronMocks.handlers.get(canvasHostCloseProjectChannel)!(event, 'first')
+    expect(abort).toHaveBeenCalledTimes(2)
+    controller.dispose()
+  })
+
+  it('keeps the final commit busy and suppresses a late receipt after the owner changes', async () => {
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const finish = vi.fn(async () => {
+      await pending
+      return { assetId: 'A'.repeat(43), mimeType: 'video/mp4', localUrl: '', fileName: 'clip.mp4' }
+    })
+    const onAssetsChanged = vi.fn()
+    const controller = createCanvasWindowController(controllerOptions({
+      canvasDistRoot: timelineDistDirectory(),
+      onAssetsChanged,
+      videoAssets: { beginComposedWrite: async () => ({ maximumBytes: 100, maximumChunkBytes: 4, finish, abort: vi.fn() }) } as never,
+    }))
+    await controller.open()
+    const event = trustedEvent()
+    const { sessionId } = await electronMocks.handlers.get(canvasHostChannels.beginLocalExport)!(event) as { sessionId: string }
+    const result = electronMocks.handlers.get(canvasHostChannels.finishLocalExport)!(event, sessionId)
+    await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce())
+    const busy = controller.hasActiveLocalExports()
+    controller.setAccountUser(13)
+    release()
+    await expect(result).rejects.toThrow(/切换|变化/)
+    expect(busy).toBe(true)
+    expect(controller.hasActiveLocalExports()).toBe(false)
+    expect(onAssetsChanged).not.toHaveBeenCalled()
+    controller.dispose()
+  })
+
   it('serves controlled streaming media range reads and chunked local exports, tracks active exports for G17, notifies main window, and aborts on account switch or close', async () => {
     const videoId = 'V'.repeat(43)
     const audioId = 'M'.repeat(43)
@@ -3542,11 +3695,15 @@ describe('canvas close confirmation', () => {
       readOwnedRange: vi.fn(async () => ({ asset: { mimeType: 'audio/mpeg' as const }, totalBytes: 64, bytes: Buffer.from('id3') })),
     }
     const controller = createCanvasWindowController(controllerOptions({
+      canvasDistRoot: timelineDistDirectory(),
       videoAssets: videoAssets as never,
       audioAssets: audioAssets as never,
       onAssetsChanged,
     }))
     await controller.open()
+    expect(electronMocks.browserWindowOptions.at(-1)).toMatchObject({
+      webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, additionalArguments: ['--xm-canvas-timeline-v1'] },
+    })
 
     const readMediaRange = electronMocks.handlers.get(canvasHostChannels.readMediaRange)!
     const beginLocalExport = electronMocks.handlers.get(canvasHostChannels.beginLocalExport)!

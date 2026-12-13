@@ -372,7 +372,7 @@ export function operationLogSection(failure: { message: string; detail?: string 
 export function presentOperationError(message: string, target?: OperationTarget): OperationErrorHint | null {
   const text = message.trim()
   if (!text) return null
-  if (undoFailed(text)) return null
+  if (undoFailed(text) || text.startsWith('Claude Code 换装未完成')) return null
   const key = classifyOperationError(text, target)
   if (key === 'unknown') return null
   const entry = errors[key]
@@ -398,5 +398,6 @@ export function presentOperationError(message: string, target?: OperationTarget)
  * 原话去认，这张规则表才对纯英文的失败也起作用。
  */
 export function presentOperationFailure(failure: { message: string; detail?: string | undefined; target?: OperationTarget | undefined }): OperationErrorHint | null {
+  if (failure.message.startsWith('Claude Code 换装未完成')) return null
   return presentOperationError(failure.message, failure.target) ?? (failure.detail ? presentOperationError(failure.detail, failure.target) : null)
 }

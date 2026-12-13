@@ -15,6 +15,8 @@ import type { RemoteChannelSectionProps } from './channel-sections'
 export const codexRemoteConversationText = {
   title: '手机端的对话',
   newHint: '新对话，将在上方文件夹中开始。',
+  reselect: '无法确认上次对话的归属，请重新选择对话或明确选择「新对话」。重选前发来的任务未提交，选好后请重发。',
+  reselectLead: '为保护隐私，已隐藏对话标题。请按文件夹和时间选择，确认后再发送消息。',
   chosenHint: (title: string, folder: string, time: string) => `继续「${title}」（${folder}，${time}）`,
   choose: '选择对话',
   busy: remoteConversationErrors.busy,
@@ -28,7 +30,7 @@ export const codexRemoteConversationText = {
   cancel: '取消',
   loading: '正在读取对话…',
   unreadable: remoteConversationErrors.unreadable,
-  empty: '本机暂无 Codex 对话。',
+  empty: '当前服务下没有可继续的 Codex 对话。请核对服务来源，或选择新对话。',
   unsupported: remoteConversationErrors.unsupported,
 } as const
 
@@ -73,7 +75,7 @@ export function ConversationRow({ snapshot, api, busy, run }: { snapshot: CodexR
     ? text.busy
     : chosen
       ? text.chosenHint(chosen.title, chosen.folder, remoteConversationTime(chosen.updatedAt))
-      : text.newHint
+      : snapshot.conversationNeedsSelection ? text.reselect : text.newHint
   return (
     <>
       <SettingRow
@@ -87,7 +89,7 @@ export function ConversationRow({ snapshot, api, busy, run }: { snapshot: CodexR
             onClick={() => setOpen(true)}
             testId="settings-remote-conversation"
           >
-            {text.choose}
+            {snapshot.conversationNeedsSelection ? '重新选择' : text.choose}
           </Button>
         }
         testId="settings-remote-conversation-row"
@@ -104,20 +106,24 @@ function ConversationDialog({ snapshot, api, busy, run, onClose }: { snapshot: C
   const loadList = useCallback(() => {
     const current = latest.begin()
     setState({ kind: 'loading' })
-    void api.listCodexRemoteConversations()
-      .then((list) => { if (current()) setState({ kind: 'loaded', list }) })
+    // 选择框已经关掉或因身份变化重新挂载时，不再为已失效的请求读取历史。
+    void Promise.resolve()
+      .then(() => current() ? api.listCodexRemoteConversations() : undefined)
+      .then((list) => { if (list && current()) setState({ kind: 'loaded', list }) })
       .catch(() => { if (current()) setState({ kind: 'failed' }) })
   }, [api, latest])
   useEffect(() => {
     loadList()
   }, [loadList])
-  const [selected, setSelected] = useState(snapshot.conversation?.id ?? newConversation)
+  const pending = snapshot.conversationNeedsSelection
+  const [selected, setSelected] = useState(snapshot.conversation?.id ?? (pending ? '' : newConversation))
   const [failure, setFailure] = useState('')
   const choosing = busy === 'conversation'
   const status = conversationListStatus(state)
   function confirm() {
+    if (!selected) return
     const target = selected === newConversation ? null : selected
-    if (target === (snapshot.conversation?.id ?? null)) {
+    if (!pending && target === (snapshot.conversation?.id ?? null)) {
       onClose()
       return
     }
@@ -136,12 +142,12 @@ function ConversationDialog({ snapshot, api, busy, run, onClose }: { snapshot: C
   const footer = (
     <>
       <Button onClick={onClose} disabled={choosing} testId="settings-remote-conversation-cancel">{text.cancel}</Button>
-      <Button variant="primary" loading={choosing} disabled={Boolean(busy) && !choosing} onClick={confirm} testId="settings-remote-conversation-ok">{text.ok}</Button>
+      <Button variant="primary" loading={choosing} disabled={!selected || (Boolean(busy) && !choosing)} onClick={confirm} testId="settings-remote-conversation-ok">{text.ok}</Button>
     </>
   )
   return (
     <Dialog open title={text.dialogTitle} onClose={onClose} busy={choosing} footer={footer} testId="settings-remote-conversation-dialog">
-      <p className="v2-remote-conversation-lead">{text.dialogLead}</p>
+      <p className="v2-remote-conversation-lead">{pending ? text.reselectLead : text.dialogLead}</p>
       <div className="v2-remote-conversation-list">
         <RadioCards label={text.dialogTitle} value={selected} options={conversationOptions(state, snapshot.conversation)} onChange={setSelected} layout="stack" testId="settings-remote-conversation-list" />
       </div>

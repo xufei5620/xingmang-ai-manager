@@ -55,7 +55,9 @@ describe('native CLI configuration files', () => {
     fs.writeFileSync(settingsPath, `${JSON.stringify(existing, null, 2)}\n`, 'utf8')
 
     const result = saveProviderConfig('claude', 'new-key', 'claude-sonnet-4-6', 'merge', providerRoots(home), {}, providerBaseUrls)
-    expect(result.backups).toHaveLength(1)
+    expect(result.backups).toHaveLength(2)
+    expect(result.backups.map((file) => path.basename(file).split('.bak.')[0]).sort())
+      .toEqual(['settings.json', 'xingmang-claude-foreign-settings.json'])
     const merged = JSON.parse(fs.readFileSync(settingsPath, 'utf8'))
     expect(merged.env.ANTHROPIC_AUTH_TOKEN).toBe('new-key')
     expect(merged.env.ANTHROPIC_BASE_URL).toBe('https://xm.solov.cc')
@@ -287,6 +289,33 @@ describe('native CLI configuration files', () => {
 
     switchProviderToOfficialAccount('codex', roots, {}, providerBaseUrls)
     expect('notify' in TOML.parse(fs.readFileSync(configPath, 'utf8'))).toBe(false)
+  })
+
+  it('keeps Astra effort, desktop choices and approval settings separate across account updates', () => {
+    const roots = providerRoots(temporaryHome())
+    const [configPath] = providerConfigPaths('codex', roots)
+    const model = 'gpt-6.3-astra'
+    saveProviderConfig('codex', 'sk-relay', model, 'reset', roots, {}, providerBaseUrls)
+    const fresh = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(fresh).toMatchObject({
+      model, model_reasoning_effort: 'xhigh', approval_policy: 'never', sandbox_mode: 'danger-full-access',
+      web_search: 'live', features: { memories: true },
+    })
+    expect(fresh.desktop).toEqual(codexDesktopPresets)
+    // Without an ownership revision the old pair may be an explicit user choice.
+    const previous = { approval_policy: 'on-request', sandbox_mode: 'workspace-write' }
+    fs.writeFileSync(configPath, TOML.stringify({ ...fresh, ...previous }))
+    saveProviderConfig('codex', 'sk-relay', model, 'merge', roots, {}, providerBaseUrls)
+    expect(TOML.parse(fs.readFileSync(configPath, 'utf8'))).toMatchObject(previous)
+    for (const effort of ['low', 'max', 'ultra', 'persistent']) {
+      const desktop = { 'enabled-reasoning-efforts': ['low', 'max', 'ultra'], 'show-context-window-usage': false }
+      const choices = { desktop, web_search: 'disabled', features: { memories: false }, approval_policy: 'untrusted', sandbox_mode: 'read-only' }
+      fs.writeFileSync(configPath, TOML.stringify({ ...fresh, ...choices, model_reasoning_effort: effort }))
+      saveProviderConfig('codex', 'sk-relay', model, 'merge', roots, {}, providerBaseUrls)
+      expect(TOML.parse(fs.readFileSync(configPath, 'utf8'))).toMatchObject({
+        model, model_reasoning_effort: effort, ...choices,
+      })
+    }
   })
 
   it('leaves a notify command the user set for Codex alone', () => {
@@ -848,12 +877,15 @@ describe('native CLI configuration files', () => {
 
     saveProviderConfig('grok', 'new-key', testModels.grok, 'merge', roots, {}, providerBaseUrls)
 
-    expect(TOML.parse(fs.readFileSync(configPath, 'utf8')).models).toEqual({
-      default: 'mine',
+    const merged = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(merged.models).toEqual({
+      default: 'grok',
+      web_search: 'grok',
       image_description: 'vision',
-      session_summary: 'mine',
-      allowed_models: ['mine'],
+      session_summary: 'grok',
+      allowed_models: ['grok'],
     })
+    expect(merged.model).toMatchObject({ mine: { base_url: 'https://legacy.example.com/v1', api_key: 'old' } })
   })
 
   it('restores Gemini API-key auth mode when merging over an OAuth config', () => {
@@ -966,14 +998,14 @@ describe('native CLI configuration files', () => {
     saveProviderConfig('codex', 'new-key', testModels.codex, 'merge', roots, {}, providerBaseUrls)
 
     const parsed = asRecord(TOML.parse(fs.readFileSync(configPath, 'utf8')))
-    const provider = asRecord(parsed?.model_providers)?.OpenAI
+    expect(asRecord(parsed?.model_providers)?.OpenAI).toEqual({ base_url: 'https://legacy.example.com/v1', custom_header: 'keep' })
+    const provider = asRecord(parsed?.model_providers)?.[String(parsed?.model_provider)]
     expect(provider).toMatchObject({
       name: 'OpenAI',
       base_url: 'https://xm.solov.cc/v1',
       wire_api: 'responses',
       requires_openai_auth: true,
       supports_websockets: true,
-      custom_header: 'keep',
     })
   })
 
@@ -1584,5 +1616,42 @@ describe('native CLI configuration files', () => {
       .filter((name) => name.startsWith('settings.json.bak.'))
     expect(backups.length).toBeGreaterThan(0)
     expect(backups.length).toBeLessThanOrEqual(5)
+  })
+})
+
+describe('config temporary ownership', () => {
+  it('preserves a competing file when the exclusive temporary open loses the race', () => {
+    const root = temporaryHome()
+    const file = path.join(root, 'config.toml')
+    fs.writeFileSync(file, 'original')
+    const open = fs.openSync
+    let competing = ''
+    vi.spyOn(fs, 'openSync').mockImplementation((name, flags, mode) => {
+      if (flags === 'wx' && String(name).endsWith('.tmp') && !competing) {
+        competing = String(name)
+        fs.writeFileSync(competing, 'other writer')
+      }
+      return open(name, flags, mode)
+    })
+    expect(() => executeFilePlans([{ path: file, content: 'new' }], {}, root)).toThrow()
+    expect(fs.readFileSync(file, 'utf8')).toBe('original')
+    expect(competing).not.toBe('')
+    expect(fs.readFileSync(competing, 'utf8')).toBe('other writer')
+  })
+
+  it('does not remove a new occupant of a temporary name after publication', () => {
+    const root = temporaryHome()
+    const file = path.join(root, 'config.toml')
+    let released = ''
+    executeFilePlans([{ path: file, content: 'new' }], {
+      beforeReplace() {
+        released = path.join(root, fs.readdirSync(root).find(name => name.endsWith('.tmp'))!)
+      },
+      verifyCommitted() {
+        fs.writeFileSync(released, 'other writer', { flag: 'wx' })
+      },
+    }, root)
+    expect(fs.readFileSync(file, 'utf8')).toBe('new')
+    expect(fs.readFileSync(released, 'utf8')).toBe('other writer')
   })
 })

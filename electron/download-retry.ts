@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import { createAwakeDeadline } from './awake-deadline'
+import { discardResponseBody, raceAbort, requestWithAbort } from './bounded-response'
 
 /**
  * 大安装包（Codex 桌面端、Node.js、Git、Python）下到一半网络断了，以前直接换下一条
@@ -174,12 +175,44 @@ export function isExpectedContentRange(value: string | null, offset: number, tot
     && Number(match[3]) === total
 }
 
-async function writeFully(file: fs.promises.FileHandle, chunk: Uint8Array, position: number): Promise<void> {
+async function writeFully(file: fs.promises.FileHandle, chunk: Uint8Array, state: { transferred: number }): Promise<void> {
   let written = 0
   while (written < chunk.byteLength) {
-    const result = await file.write(chunk, written, chunk.byteLength - written, position + written)
+    const result = await file.write(chunk, written, chunk.byteLength - written, state.transferred)
     if (result.bytesWritten <= 0) throw new Error('安装包写入磁盘失败')
     written += result.bytesWritten
+    state.transferred += result.bytesWritten
+  }
+}
+
+// wx owns a file, not its pathname. Never clean up a link or a replacement now
+// occupying the same name. Use bigint for the full Windows file index.
+function matchesDownload(targetPath: string, expected: fs.BigIntStats): boolean {
+  const current = fs.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false })
+  return Boolean(current?.isFile() && current.nlink === 1n && expected.nlink === 1n
+    && current.dev === expected.dev && current.ino === expected.ino && current.uid === expected.uid
+    && current.birthtimeNs === expected.birthtimeNs && current.size === expected.size)
+}
+
+function discardDownload(targetPath: string, expected: fs.BigIntStats): void {
+  try {
+    if (matchesDownload(targetPath, expected)) fs.unlinkSync(targetPath)
+  } catch {
+    // A failed cleanup must not hide why the download failed.
+  }
+}
+
+/** A rejected signature or hash may discard only the file handed to that check. */
+export async function verifyDownloadedFile<T>(targetPath: string, verify: () => Promise<T>): Promise<T> {
+  const identity = fs.lstatSync(targetPath, { bigint: true })
+  if (!identity.isFile() || identity.nlink !== 1n) throw new Error('下载文件必须是单链接普通文件')
+  try {
+    const result = await verify()
+    if (!matchesDownload(targetPath, identity)) throw new Error('下载文件已改变，请重试')
+    return result
+  } catch (error) {
+    discardDownload(targetPath, identity)
+    throw error
   }
 }
 
@@ -202,28 +235,25 @@ export async function downloadWithResume(options: ResumableDownloadOptions): Pro
   } = { file: null, transferred: 0, total: null, validator: { etag: null, lastModified: null } }
   let resumes = 0
   let failedResumesInARow = 0
+  let identity: fs.BigIntStats | undefined
 
   // One request plus its body. Transport failures come back as InterruptedTransfer;
   // everything the caller or this module rejects on purpose is thrown as is.
   async function transfer(resumeFrom: number | null): Promise<void> {
+    outer?.throwIfAborted()
     const attempt = new AbortController()
     const abortFromOuter = () => attempt.abort(outer?.reason)
-    if (outer?.aborted) abortFromOuter()
     outer?.addEventListener('abort', abortFromOuter, { once: true })
     const stalled = new DownloadStalledError()
-    // Not every body stream is wired to the request's signal, so a read is raced
-    // against the abort itself instead of trusting the stream to notice it.
-    const aborted = new Promise<never>((_resolve, reject) => {
-      attempt.signal.addEventListener('abort', () => reject(attempt.signal.reason), { once: true })
-    })
-    aborted.catch(() => undefined)
+    let response: Response | undefined
+    let consumed = false
     let timer = setTimeout(() => attempt.abort(stalled), responseTimeoutMs)
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
     try {
-      let response: Response
       try {
         const headers = resumeFrom === null ? {} : buildResumeHeaders(resumeFrom, state.validator)
-        response = await Promise.race([options.request(headers, attempt.signal), aborted])
+        response = await requestWithAbort(attempt.signal, () => options.request(headers, attempt.signal))
+        attempt.signal.throwIfAborted()
       } catch (error) {
         throw new InterruptedTransfer(attempt.signal.reason === stalled ? stalled : error)
       }
@@ -231,6 +261,7 @@ export async function downloadWithResume(options: ResumableDownloadOptions): Pro
 
       if (resumeFrom === null) {
         state.total = options.acceptResponse(response)
+        attempt.signal.throwIfAborted()
         if (state.total !== null && state.total > options.maximumBytes) throw new Error(options.oversizeMessage)
         state.validator = {
           etag: response.headers.get('etag'),
@@ -245,21 +276,33 @@ export async function downloadWithResume(options: ResumableDownloadOptions): Pro
         || !response.body
       ) {
         // 这条线路不支持接着下，或者文件已经换了：不拼接，交给调用方换线路。
-        await response.body?.cancel().catch(() => undefined)
         throw new ResumeRefused()
-      } else {
-        await state.file?.truncate(resumeFrom)
+      } else if (state.file) {
+        // All writes finish before another request. Do not truncate an unexpected new tail.
+        const partial = await state.file.stat({ bigint: true })
+        if (partial.size !== BigInt(resumeFrom) || !matchesDownload(options.targetPath, partial)) {
+          throw new Error('下载文件已改变，请重试')
+        }
       }
 
+      attempt.signal.throwIfAborted()
       const file = state.file
       if (!response.body || !file) throw new Error('服务器没有返回安装包内容')
       const total = state.total
       reader = response.body.getReader()
       while (true) {
+        attempt.signal.throwIfAborted()
         timer = setTimeout(() => attempt.abort(stalled), idleTimeoutMs)
         let chunk: ReadableStreamReadResult<Uint8Array>
         try {
-          chunk = await Promise.race([reader.read(), aborted])
+          // Empty chunks are not progress. Keep one deadline and allow timers to
+          // fire even if a stream repeatedly resolves reads synchronously.
+          while (true) {
+            attempt.signal.throwIfAborted()
+            chunk = await raceAbort(reader.read(), attempt.signal)
+            if (chunk.done || chunk.value?.byteLength) break
+            await new Promise<void>(resolve => setImmediate(resolve))
+          }
         } catch (error) {
           throw new InterruptedTransfer(attempt.signal.reason === stalled ? stalled : error)
         } finally {
@@ -268,18 +311,18 @@ export async function downloadWithResume(options: ResumableDownloadOptions): Pro
         // A read that already had data queued wins the race above even after an
         // abort; stop here instead of writing on until the queue runs dry.
         if (attempt.signal.aborted) throw new InterruptedTransfer(attempt.signal.reason)
-        if (chunk.done) break
-        if (!chunk.value?.byteLength) continue
+        if (chunk.done) {
+          consumed = true
+          break
+        }
         const next = state.transferred + chunk.value.byteLength
         if (next > options.maximumBytes || (total !== null && next > total)) {
-          await reader.cancel().catch(() => undefined)
           throw new Error(options.oversizeMessage)
         }
-        await writeFully(file, chunk.value, state.transferred)
-        // Hash only what reached the file, so a resume that truncates back to
-        // `transferred` leaves the digest and the file describing the same bytes.
+        await writeFully(file, chunk.value, state)
+        attempt.signal.throwIfAborted()
+        // Hash and report only a complete chunk. The byte count also tracks short writes for cleanup.
         hash.update(chunk.value)
-        state.transferred = next
         options.onProgress?.(next, total)
       }
       // A connection closed cleanly but early is the same break as a reset one.
@@ -289,7 +332,8 @@ export async function downloadWithResume(options: ResumableDownloadOptions): Pro
     } finally {
       clearTimeout(timer)
       outer?.removeEventListener('abort', abortFromOuter)
-      if (attempt.signal.aborted) await reader?.cancel().catch(() => undefined)
+      if (!consumed) discardResponseBody(reader ?? response?.body ?? null)
+      reader?.releaseLock()
     }
   }
 
@@ -316,21 +360,32 @@ export async function downloadWithResume(options: ResumableDownloadOptions): Pro
         if (resumes >= maximumResumes || failedResumesInARow >= resumeDelays.length) throw error.cause
         resumes += 1
         options.onResume?.(transferred, total)
-        await wait(resumeDelays[failedResumesInARow] ?? resumeDelays.at(-1) ?? 0, outer)
+        outer?.throwIfAborted()
+        const waiting = wait(resumeDelays[failedResumesInARow] ?? resumeDelays.at(-1) ?? 0, outer)
+        await (outer ? raceAbort(waiting, outer) : waiting)
         resumeFrom = transferred
       }
     }
     const finished = state.file
     if (!finished) throw new Error('服务器没有返回安装包内容')
+    outer?.throwIfAborted()
     await finished.sync()
+    identity = await finished.stat({ bigint: true })
     await finished.close()
     state.file = null
+    outer?.throwIfAborted()
+    if (identity.size !== BigInt(state.transferred) || !matchesDownload(options.targetPath, identity)) {
+      throw new Error('下载文件已改变，请重试')
+    }
     return { size: state.transferred, total: state.total, sha256: hash.digest(), resumes }
   } catch (error) {
     const opened = state.file
     state.file = null
-    await opened?.close().catch(() => undefined)
-    await fs.promises.rm(options.targetPath, { force: true }).catch(() => undefined)
+    if (opened) {
+      identity ??= await opened.stat({ bigint: true }).catch(() => undefined)
+      await opened.close().catch(() => undefined)
+    }
+    if (identity?.size === BigInt(state.transferred)) discardDownload(options.targetPath, identity)
     throw error
   }
 }

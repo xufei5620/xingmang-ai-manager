@@ -17,6 +17,7 @@ import {
   assertSafeDataFile,
   ensureSafeDataDirectory,
   readSafeUtf8File,
+  readSafeUtf8FileSync,
   removeSafeDataFile,
   renameWithTransientRetry,
   writeAtomicSafeUtf8File,
@@ -730,7 +731,9 @@ export function selectHistoryImageSkillGroup(groups: readonly { name: string; pl
     .filter((entry) => entry.name)
   // 同名的两个分组分不清该签哪个（签 Key 那头也会拒），名单里的名字只认唯一的那个。
   for (const candidate of HISTORY_IMAGE_SKILL_GROUP_NAMES) {
-    if (named.filter((entry) => entry.name === candidate).length === 1) return candidate
+    const matches = named.filter((entry) => entry.name === candidate)
+    if (matches.length > 1) return null
+    if (matches.length === 1) return !matches[0].platform || matches[0].platform === 'openai' ? candidate : null
   }
   const detected = named.filter((entry) => (
     entry.platform === 'openai'
@@ -738,7 +741,9 @@ export function selectHistoryImageSkillGroup(groups: readonly { name: string; pl
     && !/视频|video/i.test(entry.name)
   ))
   // 认到多个就不猜：签错分组是把钱扣到客户没想用的地方。
-  return detected.length === 1 ? detected[0].name : null
+  if (detected.length !== 1) return null
+  const name = detected[0].name
+  return named.filter((entry) => entry.name === name).length === 1 ? name : null
 }
 
 // 星芒AI 技能和画图工具默认只用 OpenAI 的图片模型。站上开了新的就用新的，没开就往下退；
@@ -788,7 +793,8 @@ async function fetchModelsQuietly(
   try {
     const models = await fetchAvailableModels(apiKey)
     return Array.isArray(models) ? models.filter((model): model is string => typeof model === 'string') : null
-  } catch {
+  } catch (error) {
+    if (isXingmangAiSkillSessionChangedError(error)) throw error
     return null
   }
 }
@@ -1332,13 +1338,18 @@ const MAX_SKILL_CONFIG_BYTES = 64 * 1024
 
 // 内容跟这次一样就不重写：每次开机都原子替换一遍，改的只是修改时间，开着同步盘的客户每次开机都要再传一遍。
 // 读不出来（没有、不安全、太大）照旧写，写的那一步自己会查。
-async function writeSkillConfig(targetDirectory: string, config: XingmangAiSkillConfig): Promise<void> {
+async function writeSkillConfig(
+  targetDirectory: string,
+  config: XingmangAiSkillConfig,
+  beforeReplace?: () => void,
+): Promise<void> {
   ensureSafeDataDirectory(targetDirectory, '星芒AI Skill 目录')
   const filePath = path.join(targetDirectory, XINGMANG_AI_CONFIG_FILE)
   const content = buildXingmangAiSkillConfig(config)
   const existing = await readSafeUtf8File(filePath, '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES).catch(() => null)
+  beforeReplace?.()
   if (existing === content) return
-  await writeAtomicSafeUtf8File(filePath, content, '星芒AI Skill 配置')
+  await writeAtomicSafeUtf8File(filePath, content, '星芒AI Skill 配置', { beforeReplace })
 }
 
 // 写进 sh 单引号里、或者单独占一行交给 AI 照抄的路径：带换行和 NUL 的不要，免得一个怪路径把启动入口写坏。
@@ -1421,6 +1432,26 @@ interface SkillSessionSnapshot {
   readonly siteId: string | undefined
 }
 
+// 只记录尚未结束的同步。新会话即使写出完全相同的内容，也会接管这份文件。
+const pendingSkillConfigs = new Map<string, { session: SkillSessionSnapshot; content: string }>()
+
+async function writeSessionConfig(
+  directory: string,
+  config: XingmangAiSkillConfig,
+  accountService: SkillAccountService,
+  session: SkillSessionSnapshot,
+): Promise<void> {
+  const check = () => assertSameSkillSession(accountService, session)
+  check()
+  await writeSkillConfig(directory, config, check)
+  pendingSkillConfigs.set(directory, { session, content: buildXingmangAiSkillConfig(config) })
+  check()
+}
+
+function skillDestinationMatches(siteId: string, baseUrl: string): boolean {
+  return relaySiteEndpointChoices(siteId).some(({ origin }) => relayProviderBaseUrlEquals(origin, baseUrl))
+}
+
 function captureSkillSession(accountService: SkillAccountService): SkillSessionSnapshot {
   return {
     userId: authenticatedUserId(accountService),
@@ -1495,11 +1526,8 @@ async function markXingmangAiSkillUnsupported(
   context: { installed: number; warnings: string[]; stale: { staleCopies?: XingmangAiSkillStaleCopy[] } },
 ): Promise<XingmangAiSkillSyncResult> {
   const { installed, warnings, stale } = context
-  const baseUrl = options.baseUrl && relaySiteEndpointIdForBaseUrl('solov-api', 'claude', options.baseUrl) !== null
-    ? options.baseUrl
-    : relaySiteEndpointChoices('solov-api')[0].origin
   const config: XingmangAiSkillConfig = {
-    baseUrl,
+    baseUrl: options.baseUrl ?? relaySiteEndpointChoices('solov-api')[0].origin,
     group: HISTORY_IMAGE_SKILL_GROUP_NAMES[0],
     ...(options.clientVersion ? { clientVersion: options.clientVersion } : {}),
     unsupported: true,
@@ -1508,8 +1536,9 @@ async function markXingmangAiSkillUnsupported(
     assertSameSkillSession(options.accountService, session)
     for (const directory of skillDirectoriesForConfig(options.userHome)) {
       try {
-        await writeSkillConfig(directory, config)
+        await writeSessionConfig(directory, config, options.accountService, session)
       } catch (error) {
+        assertSameSkillSession(options.accountService, session)
         warnings.push(directoryFailureMessage(error))
       }
     }
@@ -1527,6 +1556,33 @@ export async function syncXingmangAiSkill(
   options: XingmangAiSkillSyncOptions,
 ): Promise<XingmangAiSkillSyncResult> {
   const session = captureSkillSession(options.accountService)
+  try {
+    const result = await syncSkillForSession(options, session)
+    assertSameSkillSession(options.accountService, session)
+    return result
+  } catch (error) {
+    const expired = isXingmangAiSkillSessionChangedError(error)
+    if (!expired && isSameSkillSession(options.accountService, session)) throw error
+    // 原子替换已经发起时仍可能切号。排回目录队列，只清本轮仍持有且内容未变的配置。
+    await serializeSkillDirectoryWork(() => clearXingmangAiSkillSecretsInDirectories(options.userHome, {
+      matches: (directory, raw) => {
+        const pending = pendingSkillConfigs.get(directory)
+        return pending?.session === session && pending.content === raw
+      },
+    }))
+    if (expired) throw error
+    throw new NewApiSessionChangedError()
+  } finally {
+    for (const [directory, pending] of pendingSkillConfigs) {
+      if (pending.session === session) pendingSkillConfigs.delete(directory)
+    }
+  }
+}
+
+async function syncSkillForSession(
+  options: XingmangAiSkillSyncOptions,
+  session: SkillSessionSnapshot,
+): Promise<XingmangAiSkillSyncResult> {
   const bundledRoot = path.resolve(options.bundledRoot)
   const { installed, warnings, staleCopies = [] } = await installXingmangAiSkillFiles(bundledRoot, options.userHome, {
     officialCodex: options.officialCodex,
@@ -1538,8 +1594,41 @@ export async function syncXingmangAiSkill(
   assertSameSkillSession(options.accountService, session)
   const stale = staleCopies.length ? { staleCopies } : {}
 
+  // 先核线路，再判断是否支持画图。线路异常或分组查询失败只清已知的另一站密钥。
+  const site = session.siteId
+  async function clearForeignKeys(): Promise<void> {
+    if (site !== 'solov' && site !== 'solov-api') return
+    const other = site === 'solov' ? 'solov-api' : 'solov'
+    await serializeSkillDirectoryWork(() => clearXingmangAiSkillSecretsInDirectories(options.userHome, {
+      beforeReplace: () => assertSameSkillSession(options.accountService, session),
+      matches: (_, raw) => {
+        if (!raw) return false
+        try {
+          const config = parseXingmangAiSkillConfig(JSON.parse(raw))
+          return Boolean(config.apiKey || config.codexApiKey) && relaySiteEndpointIdForBaseUrl(other, 'claude', config.baseUrl) !== null
+        } catch {
+          return false
+        }
+      },
+    }))
+  }
+  if (site && !skillDestinationMatches(site, options.baseUrl ?? XINGMANG_AI_DEFAULT_BASE_URL)) {
+    await clearForeignKeys()
+    warnings.push('画图技能的连接地址与当前账号不匹配，这次没写密钥')
+    return {
+      ready: false,
+      installed,
+      reason: '星芒AI 生图密钥未完成初始化',
+      directoryWarnings: warnings,
+      ...stale,
+    }
+  }
   const [groups, hints] = await Promise.all([
-    options.accountService.listUsableGroups(),
+    options.accountService.listUsableGroups().catch(async (error) => {
+      assertSameSkillSession(options.accountService, session)
+      await clearForeignKeys()
+      throw error
+    }),
     options.loadAccountGroupHints ? options.loadAccountGroupHints().catch(() => null) : Promise.resolve(null),
   ])
   assertSameSkillSession(options.accountService, session)
@@ -1552,18 +1641,6 @@ export async function syncXingmangAiSkill(
     : resolveMappedGroup('image', groups, hints) ?? selectImageSkillGroup(groups)
   if (historical && !imageGroup) {
     return markXingmangAiSkillUnsupported(options, session, { installed, warnings, stale })
-  }
-  // 历史账号的 Key 只写成发往历史站自己的线路：没给地址、给的不是它的（比如兜底的星芒站地址），这次就不签不写，
-  // 免得画图脚本带着它的 Key 去连别的站。
-  if (historical && (!options.baseUrl || relaySiteEndpointIdForBaseUrl('solov-api', 'claude', options.baseUrl) === null)) {
-    warnings.push('历史账号的画图技能没有拿到历史站的连接地址，这次没写密钥')
-    return {
-      ready: false,
-      installed,
-      reason: '星芒AI 生图密钥未完成初始化',
-      ...(warnings.length ? { directoryWarnings: warnings } : {}),
-      ...stale,
-    }
   }
   const codexProfile = managedCliKeyProfiles.codex
   // 和命令行工具签 Codex Key 同一套认法：同名的 Key 在同一个分组里才会被复用，
@@ -1595,7 +1672,9 @@ export async function syncXingmangAiSkill(
     // 当前账号一把生图可用的密钥都拿不到时，不能让技能目录里继续留着上一个账号的明文密钥。
     await serializeSkillDirectoryWork(async () => {
       assertSameSkillSession(options.accountService, session)
-      await clearXingmangAiSkillSecretsInDirectories(options.userHome)
+      await clearXingmangAiSkillSecretsInDirectories(options.userHome, {
+        beforeReplace: () => assertSameSkillSession(options.accountService, session),
+      })
     })
     return {
       ready: false,
@@ -1646,12 +1725,13 @@ export async function syncXingmangAiSkill(
     for (const directory of skillDirectoriesForConfig(options.userHome)) {
       assertSameSkillSession(options.accountService, session)
       try {
-        await writeSkillConfig(directory, config)
+        await writeSessionConfig(directory, config, options.accountService, session)
         written += 1
         if (!firstMcpDirectory && bundledSkillFileExists(path.join(directory, 'scripts', 'mcp-server.mjs'))) {
           firstMcpDirectory = directory
         }
       } catch (error) {
+        assertSameSkillSession(options.accountService, session)
         warnings.push(directoryFailureMessage(error))
         continue
       }
@@ -1690,6 +1770,7 @@ export async function syncXingmangAiSkill(
       skillDirectory: mcpDirectory,
       officialCodex: options.officialCodex === true,
     })
+    assertSameSkillSession(options.accountService, session)
     for (const provider of report.registered ?? []) imageMcpRegistered.add(provider)
     // 配置文件被正在运行的工具占着、杀毒软件刚好在扫，隔一会儿往往就好了；
     // 先替客户自己再试一次，还不行才去界面上说。没装运行环境的那种再试也一样，不白等。
@@ -1700,6 +1781,7 @@ export async function syncXingmangAiSkill(
         skillDirectory: mcpDirectory,
         officialCodex: options.officialCodex === true,
       })
+      assertSameSkillSession(options.accountService, session)
       for (const provider of report.registered ?? []) imageMcpRegistered.add(provider)
     }
     imageMcpWarnings = report.warnings
@@ -1725,6 +1807,7 @@ async function registerImageMcp(
     const report = await syncImageMcp(input)
     return Array.isArray(report) ? { warnings: report } : report
   } catch (error) {
+    if (isXingmangAiSkillSessionChangedError(error)) throw error
     return { warnings: [directoryFailureMessage(error)] }
   }
 }
@@ -1750,11 +1833,12 @@ export function describeImageMcpWarnings(warnings: readonly string[]): string | 
 /**
  * 换线路时把生图技能 config.json 的 baseUrl 换到工具线路（xm 三线路 C9）。技能没有来源记录，
  * 所以认人改看 Key：keyId 或 codexKeyId 是当前账号的 Key（本软件替这个账号签发过）才改；地址
- * 只在它本来就是本站某条线路（含退役别名）或者缺省时才改，缺省的补写上。别的一律不碰。
+ * 只在它本来就是本站某条线路（含退役别名）时才改。缺省地址属于星芒站，历史站不接管。
  * 只换 baseUrl 那一处，Key 和分组原样；不经过同步 Key，也不问后端。返回改了几份。
  */
 export async function followXingmangAiSkillRoute(options: XingmangAiSkillRouteOptions): Promise<number> {
   assertSafeBaseUrl(options.baseUrl)
+  if (!skillDestinationMatches(options.siteId, options.baseUrl)) return 0
   return serializeSkillDirectoryWork(() => followXingmangAiSkillRouteInDirectories(options))
 }
 
@@ -1784,6 +1868,7 @@ async function followXingmangAiSkillRouteInDirectories(options: XingmangAiSkillR
     const owned = [existing.keyId, existing.codexKeyId].some((id) => id !== undefined && options.ownedKeyIds.has(id))
     if (!owned) continue
     const stated = typeof record.baseUrl === 'string' && record.baseUrl.trim() ? record.baseUrl : null
+    if (stated === null && options.siteId !== 'solov') continue
     if (stated !== null) {
       if (relayProviderBaseUrlEquals(stated, options.baseUrl)) continue
       if (relaySiteEndpointIdForBaseUrl(options.siteId, 'claude', stated) === null) continue
@@ -1814,7 +1899,10 @@ export async function clearXingmangAiSkillSecrets(
   })
 }
 
-async function clearXingmangAiSkillSecretsInDirectories(userHome: string): Promise<number> {
+async function clearXingmangAiSkillSecretsInDirectories(
+  userHome: string,
+  guard: { matches?: (directory: string, raw?: string) => boolean; beforeReplace?: () => void } = {},
+): Promise<number> {
   let cleared = 0
   for (const directory of skillDirectoriesForConfig(userHome)) {
     const filePath = path.join(directory, XINGMANG_AI_CONFIG_FILE)
@@ -1824,7 +1912,7 @@ async function clearXingmangAiSkillSecretsInDirectories(userHome: string): Promi
     } catch {
       raw = undefined
     }
-    if (raw === null) continue
+    if (raw === null || (guard.matches && !guard.matches(directory, raw))) continue
     let existing: XingmangAiSkillConfig
     try {
       existing = raw === undefined
@@ -1841,6 +1929,11 @@ async function clearXingmangAiSkillSecretsInDirectories(userHome: string): Promi
         baseUrl: existing.baseUrl,
         group: existing.group,
         ...(existing.codexGroup ? { codexGroup: existing.codexGroup } : {}),
+      }, () => {
+        guard.beforeReplace?.()
+        if (guard.matches && readSafeUtf8FileSync(filePath, '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES) !== raw) {
+          throw new Error('画图技能配置已更改')
+        }
       })
       cleared += 1
     } catch {

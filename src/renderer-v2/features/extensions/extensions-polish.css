@@ -160,3 +160,5 @@
     box-shadow: none;
   }
 }
+
+.v2-ext-form-fields { display: contents; }

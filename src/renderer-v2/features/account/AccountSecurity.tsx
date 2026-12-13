@@ -41,6 +41,8 @@ export async function runAccountPasswordChange(options: {
   onClose(): void
   onChanged(): void
   onLoggedOut?(): void
+  current?(): boolean
+  signedOut?(): void
   warn(message: string): void
   tracker?: Pick<VoluntaryLogoutTracker, 'beginPasswordChange'>
 }): Promise<void> {
@@ -56,6 +58,7 @@ export async function runAccountPasswordChange(options: {
   }
   if (!options.historical) {
     await change()
+    if (options.current?.() === false) return
     options.onClose()
     options.onChanged()
     return
@@ -74,6 +77,11 @@ export async function runAccountPasswordChange(options: {
     throw cause
   } finally {
     guard.finish()
+  }
+  if (options.current?.() === false) {
+    // 仅本次历史账号改密引起的登出可以回到欢迎页报成功；新登录会清掉这次登记。
+    if (guard.sessionEnded()) options.signedOut?.()
+    return
   }
   options.onClose()
   if (guard.sessionEnded()) return
@@ -128,6 +136,8 @@ function PasswordDialog({
                   onClose,
                   onChanged,
                   onLoggedOut,
+                  current: operation.current,
+                  signedOut: () => toast.show(copy.done, 'ok'),
                   warn: (message) => toast.show(message, 'warn'),
                 }),
                 copy.done,
@@ -218,6 +228,7 @@ function Devices({ api, onChanged, refreshRequest }: { api: V2Bridge; onChanged:
                   async () => {
                     if (target === 'others') await api.revokeOtherAccountLoginSessions()
                     else await api.revokeAccountLoginSession(target.sid)
+                    if (!operation.current()) return
                     setRevoke(null)
                     onChanged()
                     await resource.reload()

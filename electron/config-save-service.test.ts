@@ -3,12 +3,14 @@ import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { catalogFixture } from './config-files.test-support'
 import { AppSettingsStore } from './app-settings'
 import { providerBaseUrls, type ProviderId } from './catalog'
 import { resolveGrokWindowsShell } from './cli-hooks'
 import { codexConfigSnapshotPaths, inspectProviderConfig, providerConfigPaths, saveCodexDeepSeekConfig, saveProviderConfig, type NativeConfigInspection } from './config-files'
 import { createConfigSaveService, grokShellEnvironment, recoverBrokenConfigOwnership, withLegacyPermissionWidening } from './config-save-service'
 import { resolveEditorSettingsLocations } from './editor-claude-login-prompt'
+import { canCreateSymbolicLink } from './symlink-capability.test-support'
 import type { SystemServiceOptions, ToolStatus } from './system-service'
 import { createServiceContext } from './system-service-context'
 
@@ -57,6 +59,28 @@ function createService(options: SystemServiceOptions = {}) {
 }
 
 describe('config save service', () => {
+  it('reports only Claude official login presence without relying on email or exposing account data', () => {
+    const { service, userHome } = createService({ configReadCacheMs: 3000 })
+    const root = path.join(userHome, '.claude.json')
+    const credentials = path.join(userHome, '.claude', '.credentials.json')
+    const summary = () => service.buildConfigSummary(false).providers.claude
+    expect(summary().officialLoginPresent).toBe(false)
+    fs.writeFileSync(root, JSON.stringify({ oauthAccount: { accountUuid: 'fixture-private-id' } }))
+    expect(summary().officialLoginPresent).toBe(true)
+    expect(JSON.stringify(summary())).not.toContain('fixture-private-id')
+    expect(service.buildConfigSummary(true).providers.claude.officialLoginPresent).toBeUndefined()
+    fs.writeFileSync(root, '{')
+    expect(summary().officialLoginPresent).toBeNull()
+    fs.writeFileSync(root, '{}')
+    fs.writeFileSync(credentials, 'unreadable')
+    expect(summary().officialLoginPresent).toBeNull()
+    fs.writeFileSync(credentials, JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-not-for-ipc' } }))
+    expect(summary().officialLoginPresent).toBe(true)
+    expect(JSON.stringify(summary())).not.toContain('fixture-not-for-ipc')
+    fs.writeFileSync(credentials, '{}')
+    expect(summary().officialLoginPresent).toBe(false)
+  })
+
   it('saves Claude Code with the shared model list and the official key helper it was given', async () => {
     const { store, userHome, relayFetch, dependencies, service } = createService({ getExternalClientAccountId: () => 'user-1' })
     await store.setOfficialProvider('claude', true)
@@ -83,6 +107,112 @@ describe('config save service', () => {
       .rejects.toThrow('当前密钥不支持模型 claude-missing')
     expect(dependencies.moveOfficialCredentialsAside).not.toHaveBeenCalled()
     expect(dependencies.followManagedKeysNow).not.toHaveBeenCalled()
+  })
+
+  it('refuses an automatic rewrite after a new endpoint override without probing the replacement key', async () => {
+    const { root, service, relayFetch } = createService({ getExternalClientAccountId: () => 'solov:7' })
+    relayFetch.mockImplementation(async () => Response.json({ data: [{ id: 'gpt-fixture' }] }))
+    const payload = { provider: 'codex', apiKey: 'sk-current-fixture', model: 'gpt-fixture', mode: 'merge' } as const
+    await service.saveConfig(payload, false, undefined, { source: 'account', automatic: false })
+    const file = path.join(root, 'codex', 'config.toml')
+    const edited = 'chatgpt_base_url = "https://private.invalid"\n' + fs.readFileSync(file, 'utf8')
+    fs.writeFileSync(file, edited)
+    expect(service.buildConfigSummary(false).providers.codex).toMatchObject({ matchesRelay: false, codexCustomProvider: true })
+    relayFetch.mockClear()
+    await expect(service.saveConfig({ ...payload, apiKey: 'sk-another-fixture' }, false, undefined, {
+      source: 'account', automatic: true,
+    })).rejects.toThrow('来源未经确认')
+    expect(relayFetch).not.toHaveBeenCalled()
+    expect(fs.readFileSync(file, 'utf8')).toBe(edited)
+  })
+
+  it('distinguishes a trusted Codex project model from the global connection across saves, edits and workspace changes', async () => {
+    const { service, root, store, userHome } = createService({ platform: process.platform, configReadCacheMs: 3000 })
+    const workspace = path.join(root, 'work')
+    const nested = path.join(workspace, 'src')
+    const file = path.join(workspace, '.codex', 'config.toml')
+    const local = path.join(nested, '.codex', 'config.toml')
+    const project = 'model = "other-project-model"\n[model_providers.lab]\nbase_url = "https://project.invalid"\n'
+    const roots = { userHome, codexHome: path.join(root, 'codex') }
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.mkdirSync(path.dirname(local), { recursive: true })
+    fs.mkdirSync(path.join(workspace, '.git'))
+    fs.writeFileSync(file, project)
+    await store.update({ version: 2, workspace: nested })
+    saveProviderConfig('codex', 'sk-codex', 'gpt-fixture', 'reset', roots, {}, providerBaseUrls)
+    const config = () => service.buildConfigSummary(false).providers.codex
+    expect(config().workspaceModelOverride).toBeUndefined()
+    const global = codexConfigSnapshotPaths(roots).active
+    fs.appendFileSync(global, '\n[projects.' + JSON.stringify(workspace) + ']\ntrust_level = "trusted"\n')
+    expect(config()).toMatchObject({ workspaceModelOverride: true, model: 'gpt-fixture', matchesRelay: true })
+    expect(JSON.stringify(config())).not.toMatch(/other-project-model|project\.invalid/)
+    saveProviderConfig('codex', 'sk-codex', 'gpt-another', 'merge', roots, {}, providerBaseUrls)
+    expect(config()).toMatchObject({ workspaceModelOverride: true, model: 'gpt-another', matchesRelay: true })
+    expect(fs.readFileSync(file, 'utf8')).toBe(project)
+    fs.writeFileSync(local, 'model = "gpt-another"\n')
+    expect(config().workspaceModelOverride).toBeUndefined()
+    fs.writeFileSync(local, 'model = "local"\n')
+    expect(config().workspaceModelOverride).toBe(true)
+    fs.appendFileSync(global, '\n[projects.' + JSON.stringify(nested) + ']\ntrust_level = "untrusted"\n')
+    expect(config().workspaceModelOverride).toBeUndefined()
+    await store.update({ version: 2, workspace })
+    expect(config().workspaceModelOverride).toBe(true)
+    await store.update({ version: 2, workspace: path.join(root, 'elsewhere') })
+    expect(config().workspaceModelOverride).toBeUndefined()
+  })
+
+  async function trustedProjectModel() {
+    const { service, root, store, userHome } = createService({ platform: process.platform })
+    const workspace = path.join(root, 'work')
+    const file = path.join(workspace, '.codex', 'config.toml')
+    const roots = { userHome, codexHome: path.join(root, 'codex') }
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    await store.update({ version: 2, workspace })
+    saveProviderConfig('codex', 'sk-codex', 'gpt-fixture', 'reset', roots, {}, providerBaseUrls)
+    fs.appendFileSync(codexConfigSnapshotPaths(roots).active, '\n[projects.' + JSON.stringify(workspace) + ']\ntrust_level = "trusted"\n')
+    const config = () => service.buildConfigSummary(false).providers.codex
+    fs.writeFileSync(file, 'model = "project"\n')
+    expect(config().workspaceModelOverride).toBe(true)
+    return { file, root, config }
+  }
+
+  it.runIf(canCreateSymbolicLink)('does not read a project model through a file symbolic link', async () => {
+    const { file, root, config } = await trustedProjectModel()
+    const outside = path.join(root, 'outside.toml')
+    fs.writeFileSync(outside, 'model = "secret"\n')
+    fs.unlinkSync(file)
+    fs.symlinkSync(outside, file)
+    const reads = vi.spyOn(fs, 'openSync')
+    try {
+      expect(config().workspaceModelOverride).toBeUndefined()
+      expect(reads.mock.calls.some(([target]) => [file, outside].includes(String(target)))).toBe(false)
+    } finally {
+      reads.mockRestore()
+    }
+  })
+
+  it('rejects oversized and invalid project models, unrelated provider tables and linked directories', async () => {
+    const { file, root, config } = await trustedProjectModel()
+    for (const text of ['model = "other"\n#' + 'x'.repeat(256 * 1024), 'model = [', '[model_providers.lab]\nmodel = "unrelated"']) {
+      fs.writeFileSync(file, text)
+      expect(config().workspaceModelOverride).toBeUndefined()
+      expect(config().matchesRelay).toBe(true)
+    }
+    const outside = path.join(root, 'outside.toml')
+    fs.writeFileSync(outside, 'model = "secret"\n')
+    const directory = path.dirname(file)
+    fs.renameSync(directory, directory + '-old')
+    const external = path.join(root, 'external')
+    fs.mkdirSync(external)
+    fs.copyFileSync(outside, path.join(external, 'config.toml'))
+    fs.symlinkSync(external, directory, 'junction')
+    const reads = vi.spyOn(fs, 'openSync')
+    try {
+      expect(config().workspaceModelOverride).toBeUndefined()
+      expect(reads.mock.calls.some(([target]) => String(target) === file)).toBe(false)
+    } finally {
+      reads.mockRestore()
+    }
   })
 
   it('reads each tool config file once for the whole summary the home page asks for', () => {
@@ -207,7 +337,7 @@ describe('the DeepSeek platform source for Codex', () => {
     const log = vi.fn()
     const { root, userHome, service } = createService({ bundledCodexModelCatalogPath: path.join(os.tmpdir(), 'bundled-models.json'), runtimeLog: { log } as never })
     const roots = { userHome, codexHome: path.join(root, 'codex') }
-    saveCodexDeepSeekConfig(key, 'deepseek-flash', 'merge', roots, {}, providerBaseUrls, undefined, '{"models":[]}\n')
+    saveCodexDeepSeekConfig(key, 'deepseek-flash', 'merge', roots, {}, providerBaseUrls, undefined, catalogFixture('deepseek-flash'))
     fs.rmSync(path.join(roots.codexHome, 'xingmang-deepseek-models.json'))
 
     await service.guardCodexModelCatalogAtStartup()

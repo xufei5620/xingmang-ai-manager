@@ -184,6 +184,18 @@ describe('claude desktop vm code seed: putting it in place', () => {
     expect(fs.readdirSync(f.seedPaths.installDirectory)).toEqual([])
   })
 
+  it('finishes when the rejected metadata stream never finishes cancelling', async () => {
+    const f = vmFixture()
+    const cancel = vi.fn(() => new Promise<void>(() => undefined))
+    f.fetchMock.mockResolvedValueOnce(new Response(new ReadableStream({ cancel }), { status: 503 }))
+    const done = vi.fn()
+    const work = f.seeder.seed({ profileDirectory: f.profile, architecture: 'x64', pins: pins() }).then(done)
+    await vi.waitFor(() => expect(done).toHaveBeenCalledWith({ status: 'skipped', reason: 'metadata-failed' }), { interval: 5 })
+    await work
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(f.fetchMock).toHaveBeenCalledOnce()
+  })
+
   it('does not download without the official checksum', async () => {
     const f = vmFixture({ officialIntegrity: null })
     expect(await f.seeder.seed({ profileDirectory: f.profile, architecture: 'x64', pins: pins() })).toEqual({ status: 'skipped', reason: 'metadata-failed' })

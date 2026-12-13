@@ -106,6 +106,19 @@ describe('VideoStudioPage', () => {
     expect(markup).not.toContain('data-testid="video-result"')
   })
 
+  it('distinguishes an uncertain paid request from a confirmed failure and keeps the retry entry', () => {
+    const project = plannedProject()
+    const last = { ...project.shots[1], status: 'failed' as const, requestId: 'pending-clip', error: '视频提交结果不明确' }
+    const markup = render('ready', { ...project, shots: [project.shots[0], { ...last, unconfirmed: true }] })
+    expect(markup).toContain('1 段结果待确认，可能已扣费')
+    expect(markup).toContain('>结果待确认<')
+    expect(markup).toContain('data-testid="video-shot-generate-1"')
+    expect(markup).not.toContain('>生成失败<')
+    const refused = render('ready', { ...project, shots: [{ ...last, error: '任务被拒绝' }] })
+    expect(refused).toContain('>生成失败<')
+    expect(refused).not.toContain('结果待确认')
+  })
+
   it('shows a shot that was still generating when the app closed as generating again, not as never made', () => {
     const project = plannedProject()
     const reopened: VideoStudioProject = { ...project, shots: [project.shots[0], { ...project.shots[1], status: 'generating', requestId: 'shot-request' }] }
@@ -204,6 +217,39 @@ describe('VideoStudioPage', () => {
     expect(trimmed).toMatch(/data-testid="video-shot-trim-start-0"[^]*?<option value="1" selected="">1 秒<\/option>/)
     expect(trimmed).toMatch(/data-testid="video-shot-trim-end-0"[^]*?<option value="0.5" selected="">0.5 秒<\/option>/)
     expect(trimmed).toContain('2 个镜头 · 每段 6 秒 · 共约 11 秒')
+  })
+
+  it.each([0.9, 1, 1.49, 1.5, 5, undefined])('explains the minimum and only disables trims with no alternative at %s seconds', (durationSeconds) => {
+    const project = plannedProject()
+    const shot = { ...project.shots[0], clip: { ...clip('a'), durationSeconds } }
+    const markup = render('ready', { ...project, shots: [shot] })
+    for (const side of ['start', 'end']) {
+      const control = markup.match(new RegExp('<select[^>]*data-testid="video-shot-trim-' + side + '-0"[^>]*>'))?.[0]
+      expect(control).toBeTruthy()
+      if (durationSeconds !== undefined && durationSeconds < 1.5) {
+        expect(control).toContain('disabled')
+        const hint = control?.match(/aria-describedby="([^"]+)"/)?.[1]
+        expect(hint).toBeTruthy()
+        expect(markup).toContain('id="' + hint + '"')
+        expect(markup).toContain('剪辑后至少保留 1 秒')
+      } else {
+        expect(control).not.toContain('disabled')
+        expect(markup).toContain('<option value="0.5">0.5 秒</option>')
+        expect(markup).not.toContain('剪辑后至少保留')
+      }
+    }
+  })
+
+  it.each(['start', 'end'] as const)('keeps the %s trim reversible when it consumes the only half second', (side) => {
+    const project = plannedProject()
+    const shot = { ...project.shots[0], clip: { ...clip('a'), durationSeconds: 1.5 }, ...(side === 'start' ? { trimStart: 0.5 } : { trimEnd: 0.5 }) }
+    const markup = render('ready', { ...project, shots: [shot] })
+    for (const name of ['start', 'end']) {
+      const control = markup.match(new RegExp('<select[^>]*data-testid="video-shot-trim-' + name + '-0"[^>]*>'))?.[0]
+      expect(control).toBeTruthy()
+      expect(control?.includes('disabled')).toBe(name !== side)
+    }
+    expect(markup).toContain(side === 'start' ? '减少开头' : '减少结尾')
   })
 
   it('lets each shot pick its own length and stops saying every shot is as long once they differ', () => {

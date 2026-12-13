@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { trustedCommandEnvironment, windowsSystemExecutable } from './command-runner'
-import { environmentOverrideNames } from './diagnostics'
+import { clearableOverrideNames } from './diagnostics-override-checks'
 import {
   buildPowerShellConstrainedLanguageBranch,
   buildPowerShellEnvironmentBroadcastStatements,
@@ -139,7 +139,7 @@ function buildClearProviderOverridesConstrainedStatements(allowed: string): stri
  * 受限模式下删完由 setx 广播同一个消息。
  */
 export function buildClearProviderOverridesScript(): string {
-  const allowed = environmentOverrideNames.map((name) => `"${name}"`).join(',')
+  const allowed = clearableOverrideNames.map((name) => `"${name}"`).join(',')
   return [
     '$ErrorActionPreference = "Stop"',
     ...buildPowerShellConstrainedLanguageBranch(buildClearProviderOverridesConstrainedStatements(allowed)),
@@ -174,7 +174,7 @@ export function buildClearProviderOverridesScript(): string {
 function overrideNamesAfter(line: string, prefix: string): string[] {
   return line.slice(prefix.length).split(';')
     .map((entry) => entry.trim().toUpperCase())
-    .filter((entry) => environmentOverrideNames.includes(entry))
+    .filter((entry) => clearableOverrideNames.includes(entry))
 }
 
 export function parseClearProviderOverridesOutput(stdout: string): { cleared: string[]; machine: string[] } {
@@ -207,7 +207,7 @@ function buildFindProviderOverridesConstrainedStatements(allowed: string): strin
  * 各还设着哪几个。只答名字，不读值、不改任何东西；「设着」的认法和删的那条脚本一样（字符串类的值才算）。
  */
 export function buildFindProviderOverridesScript(): string {
-  const allowed = environmentOverrideNames.map((name) => `"${name}"`).join(',')
+  const allowed = clearableOverrideNames.map((name) => `"${name}"`).join(',')
   return [
     '$ErrorActionPreference = "Stop"',
     ...buildPowerShellConstrainedLanguageBranch(buildFindProviderOverridesConstrainedStatements(allowed)),
@@ -252,7 +252,7 @@ export interface ClearProviderOverridesOptions {
 
 export async function clearUserProviderOverrides(options: ClearProviderOverridesOptions): Promise<DiagnosticFixResult> {
   if ((options.platform ?? process.platform) !== 'win32') throw new Error('仅 Windows 支持在此删除这几项设置')
-  const targets = options.names.filter((name) => environmentOverrideNames.includes(name))
+  const targets = options.names.filter((name) => clearableOverrideNames.includes(name))
   if (!targets.length) return { kind: 'clear-user-overrides', fixed: 0, machineRemaining: false }
   const run = options.run ?? runPowerShell
   let result: { cleared: string[]; machine: string[] }

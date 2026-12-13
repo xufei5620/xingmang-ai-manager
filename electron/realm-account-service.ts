@@ -79,7 +79,8 @@ export interface RealmAccountService {
   listSavedAccounts(): Promise<SavedAccountSummary[]>
   switchSavedAccount(id: string): Promise<RealmAccountSessionState>
   removeSavedAccount(id: string): Promise<void>
-  restoreActive(): Promise<boolean>
+  /** 开机可在确认要恢复本包账号后预热工具，不传账号内容，也不等预热。 */
+  restoreActive(onRestoring?: () => Promise<void>): Promise<boolean>
   /** 开机恢复进行中时，正在恢复的那个账号；本机账号库读出来之前与恢复结束之后都是 null。 */
   restoringAccount(): { siteId: RealmAccountSiteId; userId: number } | null
   /**
@@ -441,7 +442,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       return true
     } finally { if (active !== candidate) dispose(candidate) }
   }
-  async function restoreActive(): Promise<boolean> {
+  async function restoreActive(onRestoring?: () => Promise<void>): Promise<boolean> {
     if (stalled && !busy) return retryStalled()
     return transition(async () => {
       const saved = await options.vault.active()
@@ -452,6 +453,7 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
       // 当作没登录，界面照平常显示欢迎页（yoyo 2026-12-04「照办」：不加提示屏，两套里都看不到对方的任何信息）。
       if (!accepts(savedSite(saved))) { markStalled(null); return false }
       restoring = owner
+      if (owner && onRestoring) void Promise.resolve().then(() => onRestoring()).catch(() => undefined)
       try {
         try { if (await restoreAllowingOneTimeout(saved)) return true } catch (error) {
           // 只有服务明确说登录失效（401）才清掉本机登录。联不上、维护、超时都不是
@@ -486,10 +488,12 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
   async function restoreAllowingOneTimeout(saved: RealmSavedAccount): Promise<boolean> {
     try { return await restore(saved) } catch (error) {
       if (!restoreTimedOut(error)) throw error
+      // 退避后已不可能剩够一次安全续期的时间，立即交给后台重试，释放账号切换锁。
+      if (prepareDeadline - Date.now() < startupRetryDelayMs + startupRetryMinimumBudgetMs) throw error
       await new Promise<void>((resolve) => { setTimeout(resolve, startupRetryDelayMs) })
       if (prepareDeadline - Date.now() < startupRetryMinimumBudgetMs) throw error
       const latest = await options.vault.get(saved).catch(() => null)
-      if (!latest) throw error
+      if (!latest || prepareDeadline - Date.now() < startupRetryMinimumBudgetMs) throw error
       return restore(latest)
     }
   }

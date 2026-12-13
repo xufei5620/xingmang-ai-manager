@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-11-11",
+  "updatedAt": "2026-12-12",
   "runtimeDependencies": [
     {
       "package": "@xyflow/react",
@@ -16,6 +16,14 @@
       "repository": "https://github.com/lucide-icons/lucide",
       "license": "ISC",
       "usage": "画布工具栏、历史与候选操作图标",
+      "adoption": "public-api"
+    },
+    {
+      "package": "mediabunny",
+      "version": "1.61.4",
+      "repository": "https://github.com/Vanilagy/mediabunny",
+      "license": "MPL-2.0",
+      "usage": "桌面时间轴按需解码本地素材、编码和分块封装 MP4",
       "adoption": "public-api"
     },
     {

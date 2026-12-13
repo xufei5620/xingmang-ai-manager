@@ -20,6 +20,9 @@ export interface BalanceRunway {
   low: boolean
   /** 钱包是 $0、也没有订阅（和首页 homeWalletEmpty 同一个判断）：几处不再说「不到 1 天就会用完」，改说用完了。缺省 = 不是。 */
   empty?: boolean
+  subscriptionOnly?: boolean
+  grouped?: boolean
+  cappedByExpiry?: boolean
 }
 
 /** 按最近用量不够这么多天就算余额低。 */
@@ -29,7 +32,10 @@ export const lowBalanceFallbackUsd = 5
 /** 进度条按这么多天算满。 */
 const fullRunwayDays = 30
 
-export function buildBalanceRunway({ walletUsd, subscription, subscriptionUnknown = false, weekUsageUsd }: {
+export function buildBalanceRunway({ walletUsd, subscription, subscriptionUnknown = false, weekUsageUsd, subscriptionOnly, now = Date.now() }: {
+  /** 订阅耗尽或到期后也不能丢掉此设置。 */
+  subscriptionOnly?: boolean
+  now?: number
   walletUsd: number | null
   subscription: UsableSubscription | null
   /** 订阅还没读到（刚登录、读失败）：subscription 的 null 不代表没有订阅。缺省 = 读到了。 */
@@ -37,25 +43,35 @@ export function buildBalanceRunway({ walletUsd, subscription, subscriptionUnknow
   /** 最近 7 天花了多少美元；没读到为 null。 */
   weekUsageUsd: number | null
 }): BalanceRunway | null {
-  if (walletUsd === null) return null
-  // 不知道有没有订阅，就算不出能花多少：不说还能用几天，也不挂「余额低」「余额为零」（F1）。
-  // 钱包 $0、靠订阅用的客户在这段时间里被说成「用完了」，比晚一会儿说更糟。
-  if (!subscription && subscriptionUnknown) return { usableUsd: null, days: null, low: false }
-  // 订阅额度会按天、按周或按月恢复（resetsAt）：剩下的只是这一期的，用完到点又回来，不能当一次性的钱
-  // 去除日均。每天 $10、每天用 $8 的客户下午剩 $2，按一次性算天天说「不到 1 天就会用完」（F2）。
-  // 订阅先扣、钱包兜底时，日均里有多少是订阅包掉的也分不出来，拿钱包单算同样会误报。这时同不限额的订阅：
-  // 不说还能用几天、不挂「余额低」，提醒只看订阅自己快到期（首页 subscriptionWarning）。
-  if (subscription?.resetsAt) return { usableUsd: null, days: null, low: false }
-  // 「只用订阅」的账号钱包里的钱不会被扣，只算订阅剩下的。
-  const usableUsd = !subscription ? walletUsd
-    : subscription.remainingUsd === null ? null
-      : subscription.subscriptionOnly ? subscription.remainingUsd
-        : walletUsd + subscription.remainingUsd
-  const days = usableUsd !== null && weekUsageUsd !== null && weekUsageUsd > 0
-    ? Math.max(0, Math.floor(usableUsd / (weekUsageUsd / 7)))
-    : null
-  const low = days !== null ? days < lowRunwayDays : usableUsd !== null && usableUsd < lowBalanceFallbackUsd
-  return { usableUsd, days, low, ...(!subscription && walletUsd <= 0 ? { empty: true as const } : {}) }
+  if (walletUsd === null || !Number.isFinite(walletUsd)) return null
+  const uncertain = { usableUsd: null, days: null, low: false }
+  if (!subscription && subscriptionUnknown) return uncertain
+  const only = subscriptionOnly || subscription?.subscriptionOnly
+  const until = subscription ? Date.parse(subscription.endsAt) : 0
+  if (subscription && !Number.isFinite(until)) return uncertain
+  if (until <= now) subscription = null
+  if (only && (!subscription || subscription.remainingUsd === 0)) {
+    return { usableUsd: 0, days: null, low: false, subscriptionOnly: true }
+  }
+  // 历史账号的不同分组不能相加；多个套餐或滚动额度也无法从总花费推断每份的扣费速度。
+  if (subscription?.byGroup) return { ...uncertain, grouped: true }
+  if (subscription && (subscription.resetsAt || subscription.multiple || subscription.remainingUsd === null
+    || !Number.isFinite(subscription.remainingUsd) || subscription.remainingUsd < 0)) return uncertain
+  const daily = weekUsageUsd !== null && Number.isFinite(weekUsageUsd) && weekUsageUsd > 0 ? weekUsageUsd / 7 : null
+  const wallet = only ? 0 : walletUsd
+  const extra = subscription?.remainingUsd ?? 0
+  const usableUsd = wallet + extra
+  let days: number | null = null
+  let cappedByExpiry = false
+  if (daily) {
+    const walletDays = Math.max(0, wallet) / daily
+    const term = Math.max(0, (until - now) / 86_400_000 - (subscription?.walletFirst ? walletDays : 0))
+    cappedByExpiry = extra > 0 && extra / daily > term
+    days = Math.floor(Math.max(0, wallet / daily + Math.min(extra / daily, term)))
+  }
+  const low = days !== null ? days < lowRunwayDays : usableUsd < lowBalanceFallbackUsd
+  return { usableUsd, days, low, ...(!subscription && walletUsd <= 0 ? { empty: true as const } : {}),
+    ...(only ? { subscriptionOnly: true } : {}), ...(cappedByExpiry ? { cappedByExpiry: true } : {}) }
 }
 
 /**
@@ -63,6 +79,7 @@ export function buildBalanceRunway({ walletUsd, subscription, subscriptionUnknow
  * 免得靠订阅用的客户刚打开软件就看到一片红（F1）。
  */
 export function balanceTier(walletUsd: number | null, subscription: UsableSubscription | null, subscriptionUnknown = false): 'ok' | 'warn' | 'bad' | 'zero' | 'neutral' {
+  if (subscription?.quotaUnknown || subscription?.byGroup) return 'neutral'
   if (subscription) return 'ok'
   if (walletUsd === null || subscriptionUnknown && walletUsd < 20) return 'neutral'
   return walletUsd <= 0 ? 'zero' : walletUsd < 5 ? 'bad' : walletUsd < 20 ? 'warn' : 'ok'
@@ -75,9 +92,11 @@ export function balanceRunwayEmpty(runway: BalanceRunway | null): runway is Bala
 
 /** 账号卡上那行小字；天数算不出来时为 null，那一行留给别的说明。 */
 export function balanceRunwayText(runway: BalanceRunway | null): string | null {
+  if (runway?.subscriptionOnly && runway.usableUsd === 0) return '只用订阅，当前无可用额度'
+  if (runway?.grouped) return '订阅按分组单独计费'
   if (!runway || runway.days === null) return null
   if (balanceRunwayEmpty(runway)) return '余额已用尽，请充值后使用'
-  const lead = runway.low ? '余额不足，' : '按近期用量，'
+  const lead = runway.subscriptionOnly ? '只用订阅，' : runway.cappedByExpiry ? '按有效期，' : runway.low ? '余额不足，' : '按近期用量，'
   if (runway.days > 365) return `${lead}可用一年以上`
   if (runway.days < 1) return `${lead}预计不足 1 天`
   return `${lead}预计可用 ${runway.days} 天`

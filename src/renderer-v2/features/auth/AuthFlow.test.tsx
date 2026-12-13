@@ -35,16 +35,24 @@ describe('renderer-v2 login form remember-password', () => {
   })
 })
 
+function expectLoginHeading(markup: string, title: string) {
+  const labelledBy = /<dialog\b[^>]*aria-labelledby="([^"]+)"/.exec(markup)?.[1]
+  expect(labelledBy).toBeTruthy()
+  const heading = /<h2 id="([^"]+)"><span class="auth-title"><span aria-hidden="true"><img [^>]+><\/span>([^<]+)<\/span><\/h2>/.exec(markup)
+  expect(heading?.[1]).toBe(labelledBy)
+  expect(heading?.[2]).toBe(title)
+}
+
 describe('renderer-v2 account dialogs in the v4 layout', () => {
   it('lays out the login like v4: no subtitle, the close button carries cancel, forgot sits beside remember', () => {
     const markup = render(false, { connectionSettings: () => null })
-    expect(markup).toMatch(/<h2 id="[^"]+">登录星芒账号<\/h2>/)
+    expectLoginHeading(markup, '登录星芒账号')
     expect(markup).not.toContain('xm-dialog-sub')
     expect(tagOf(markup, 'login-cancel')).toContain('data-modal-close="true"')
     expect(markup).toMatch(/class="auth-remember-row">.*data-testid="login-remember".*data-testid="login-forgot"[^>]*>找回密码</)
     expect(markup).toContain('placeholder="注册时填写的用户名或邮箱"')
     expect(markup).toMatch(/我已阅读并同意<\/label><button[^>]*data-testid="auth-terms"[^>]*>《用户协议》<\/button>和<button[^>]*data-testid="auth-privacy"[^>]*>《隐私政策》</)
-    expect(markup).toMatch(/class="auth-foot"><button[^>]*data-testid="login-submit"[^>]*><span>登录<\/span><\/button><div class="auth-alt">/)
+    expect(markup).toMatch(/class="auth-foot"><button[^>]*data-testid="login-submit"[^>]*><span>登录<\/span><svg[^>]*aria-hidden="true"[^>]*>.*?<\/svg><\/button><div class="auth-alt">/)
     expect(markup).toMatch(/没有账号？<button[^>]*data-testid="login-register"[^>]*>注册新账号</)
     expect(markup).toContain('data-testid="auth-connection-settings"')
   })
@@ -61,7 +69,7 @@ describe('renderer-v2 account dialogs in the v4 layout', () => {
 
   it('takes only the history account in the history package and offers no sign-up there', () => {
     const markup = render(false, { packageSite: 'api' })
-    expect(markup).toMatch(/<h2 id="[^"]+">登录历史账号<\/h2>/)
+    expectLoginHeading(markup, '登录历史账号')
     expect(markup).toContain('注册邮箱')
     expect(markup).not.toContain('账号来源')
     expect(markup).not.toContain('login-register')

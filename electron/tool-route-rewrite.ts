@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import * as TOML from '@iarna/toml'
+import { parseCodexToml } from './codex-config-syntax'
 
 /**
  * 换线路时只改配置里的那一个地址，文件其余字节原样（xm 三线路 C9）。整份重写会把客户自己的
@@ -92,10 +92,6 @@ function applyEdits(content: string, edits: readonly ValueEdit[], parse: Parser,
   return current
 }
 
-function parseToml(content: string): unknown {
-  return TOML.parse(content)
-}
-
 // 基本字符串的转义是 JSON 的子集外加几个 TOML 自己的写法；地址里不会有要转义的字符，
 // 真遇上原文换了一种转义写法，比对过不了，落到「定位不到」，不会改错。开关两边都只有 true / false
 // 一种写法；文件里别处的 true 换了，比对一样过不了。
@@ -112,12 +108,12 @@ function jsonForms(previous: string | boolean, next: string | boolean): { find: 
 
 /** TOML 里换几个字符串值；null = 定位不到，原文一个字都没动。 */
 export function rewriteTomlStrings(content: string, edits: readonly StringValueEdit[]): string | null {
-  return applyEdits(content, edits, parseToml, tomlForms)
+  return applyEdits(content, edits, parseCodexToml, tomlForms)
 }
 
 /** 同 rewriteTomlStrings，还能换开关（Codex 的 supports_websockets 跟着型号走）。 */
 export function rewriteTomlValues(content: string, edits: readonly ValueEdit[]): string | null {
-  return applyEdits(content, edits, parseToml, tomlForms)
+  return applyEdits(content, edits, parseCodexToml, tomlForms)
 }
 
 /** 严格 JSON（Claude Code 自己就按 JSON.parse 读）里换几个字符串值；null = 定位不到。 */
@@ -161,13 +157,13 @@ export function readEnvLineValue(content: string, name: string): string | null {
 
 /** 读出 TOML / JSON 里某个位置的字符串；读不懂或不是字符串 = null。 */
 export function readTomlString(content: string, path: readonly string[]): string | null {
-  const value = valueAt(parseOrNull(parseToml, content), path)
+  const value = valueAt(parseOrNull(parseCodexToml, content), path)
   return typeof value === 'string' ? value : null
 }
 
 /** 读出 TOML 里某个位置的开关；读不懂或不是 true / false = null。 */
 export function readTomlBoolean(content: string, path: readonly string[]): boolean | null {
-  const value = valueAt(parseOrNull(parseToml, content), path)
+  const value = valueAt(parseOrNull(parseCodexToml, content), path)
   return typeof value === 'boolean' ? value : null
 }
 

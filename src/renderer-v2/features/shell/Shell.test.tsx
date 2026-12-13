@@ -1,6 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import * as commandSearch from './command-search'
 import { Shell, commandShortcutHint, describeBackgroundCapsule, highlightCommandParts, parseCommandPrefix, prepareCommandPaletteResults } from './Shell'
 import { searchCommands } from './command-search'
 
@@ -266,9 +267,18 @@ describe('renderer-v2 v4 status bar', () => {
     expect(bar({ version: '0.2.19' })).toContain('>v0.2.19</button>')
   })
 
-  it('says 网络正常 with the country, and the line while game acceleration runs', () => {
-    expect(bar({ network: { region: 'outside-mainland-china', countryCode: 'jp', publicIp: '203.0.113.9', checkedAt: '2026-10-15T00:00:00.000Z', error: null } })).toContain('网络正常 · 日本')
+  it('says 本机在线 with the country, and the line while game acceleration runs', () => {
+    expect(bar({ network: { region: 'outside-mainland-china', countryCode: 'jp', publicIp: '203.0.113.9', checkedAt: '2026-10-15T00:00:00.000Z', error: null } })).toContain('本机在线 · 日本')
     expect(bar({ accelerationLine: '东京 2' })).toContain('加速中 · 东京 2')
+  })
+
+  it('keeps acceleration distinct from the tool line during an outage', () => {
+    const toolRouteStatus = { outage: { id: 1, reason: 'dns' as const, appReachable: true } }
+    const markup = bar({ toolRouteStatus, accelerationLine: '东京 2' })
+    expect(markup).toContain('工具线路异常 · 加速中')
+    expect(markup).toContain('东京 2；点击查看网络加速')
+    expect(markup).not.toContain('网络正常')
+    expect(bar({ toolRouteStatus: { serverSwitching: true } })).toContain('工具线路切换中')
   })
 
   it('shows 遥控中 only while a phone remote channel is on', () => {
@@ -410,4 +420,13 @@ describe('Raycast command palette helpers and Arc background task capsule', () =
       page: 'chat',
     })
   })
+})
+
+it('skips command search while the title palette is closed', () => {
+  const search = vi.spyOn(commandSearch, 'searchCommands')
+  try {
+    render()
+    render(2)
+    expect(search).not.toHaveBeenCalled()
+  } finally { search.mockRestore() }
 })

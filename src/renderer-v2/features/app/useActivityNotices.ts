@@ -5,6 +5,7 @@ import { accountSupports } from '../../account-context'
 import { platformApi } from '../../platform-api'
 import { presentTools, type ToolboxSnapshot } from '../tools/model'
 import { inAppToolUpdates, pendingExternalUpdates, pendingToolUpdates, readAnnouncedToolUpdates, rememberAnnouncedToolUpdates, unannouncedToolUpdates, updateNoticeKey } from '../tools/update-notice'
+import { useSharedSubscription } from './balance-context'
 import { buildBalanceRunway, useRunwayUsage } from './balance-runway'
 import type { AccountBalanceSnapshot } from './balance-store'
 import type { ToolsApi } from './runtime-context'
@@ -51,11 +52,13 @@ interface BalanceWatchOptions {
  * 主进程（electron/balance-alerts.ts）：窗口缩到托盘久了界面会被关掉，那时也得照样提醒。
  */
 export function useBalanceWatch({ toolsApi, session, scope, balanceState, subscription, subscriptionUnknown = false }: BalanceWatchOptions) {
+  const shared = useSharedSubscription()
   const balance = balanceState.balance
   const balanceAmount = balance && balance.quotaPerUnit > 0 ? balance.quota / balance.quotaPerUnit : null
   const supportsUsage = session.authenticated && accountSupports(session, 'supportsUsage')
   const runwayUsage = useRunwayUsage(toolsApi, supportsUsage ? scope : null, balanceState.updatedAt ?? undefined)
-  const runway = session.authenticated && balance ? buildBalanceRunway({
+  const runway = session.authenticated && balance && !balanceState.error ? buildBalanceRunway({
+    subscriptionOnly: shared?.subscriptionOnly,
     walletUsd: balanceAmount, subscription, subscriptionUnknown,
     weekUsageUsd: runwayUsage && balance.quotaPerUnit > 0 ? runwayUsage.weekQuota / balance.quotaPerUnit : null,
   }) : null

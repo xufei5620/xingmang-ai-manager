@@ -1,11 +1,18 @@
 import type { TutorialTopic } from '../../registry/tutorials'
 
+// 同一份注册表里的文章不随搜索词变化。按文章对象缓存，系统、站点不同的正文互不串用。
+const indexedText = new WeakMap<TutorialTopic, string>()
+
 /** 把一篇教程能被搜到的文字拼起来：标题、导语、关键词和每一步的全部说明。 */
 export function tutorialSearchText(topic: TutorialTopic) {
-  return [topic.title, topic.lead, ...topic.keywords, ...(topic.reminders ?? []), ...topic.steps.flatMap(step => [
+  const cached = indexedText.get(topic)
+  if (cached !== undefined) return cached
+  const text = [topic.title, topic.lead, ...topic.keywords, ...(topic.reminders ?? []), ...topic.steps.flatMap(step => [
     step.title, step.detail, step.where ?? '', step.expected ?? '', step.tip ?? '', step.example ?? '', ...(step.bullets ?? []),
     ...(step.extra ?? []).flatMap(note => [note.title, note.detail]),
   ])].join(' ').toLocaleLowerCase()
+  indexedText.set(topic, text)
+  return text
 }
 
 export function searchWords(query: string) {
@@ -14,8 +21,10 @@ export function searchWords(query: string) {
 
 /** 教程页和顶部搜索共用：输入的每个词都要在这篇教程里出现。 */
 export function tutorialMatchesSearch(topic: TutorialTopic, query: string) {
+  const words = searchWords(query)
+  if (!words.length) return true
   const text = tutorialSearchText(topic)
-  return searchWords(query).every(word => text.includes(word))
+  return words.every(word => text.includes(word))
 }
 
 /** 一段文字里有没有任何一个搜索词：补充说明只展开含词的那几条。 */

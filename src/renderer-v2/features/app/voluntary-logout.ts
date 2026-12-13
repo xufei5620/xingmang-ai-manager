@@ -14,6 +14,7 @@ export interface VoluntaryLogoutTracker {
   beginPasswordChange(): PasswordChangeLogoutHandle
   consumeExpectedLogout(): boolean
   resetDelayedLogout(): void
+  startLogin(): void
 }
 
 /**
@@ -23,16 +24,17 @@ export interface VoluntaryLogoutTracker {
  * 再留一次记号给它。改密码在个人中心深处，外壳在最外层，所以记号放在这一个模块里，不一层层往下传。
  */
 export function createVoluntaryLogoutTracker(): VoluntaryLogoutTracker {
-  let logoutCount = 0
+  const logouts = new Set<symbol>()
   const passwordChanges = new Set<{ ended: boolean }>()
   let delayedPasswordLogout = false
 
   async function runLogout<T>(work: () => Promise<T>): Promise<T> {
-    logoutCount += 1
+    const entry = Symbol()
+    logouts.add(entry)
     try {
       return await work()
     } finally {
-      logoutCount = Math.max(0, logoutCount - 1)
+      logouts.delete(entry)
     }
   }
 
@@ -53,7 +55,7 @@ export function createVoluntaryLogoutTracker(): VoluntaryLogoutTracker {
   }
 
   function consumeExpectedLogout(): boolean {
-    let expected = logoutCount > 0
+    let expected = logouts.size > 0
     if (passwordChanges.size > 0) {
       for (const entry of passwordChanges) entry.ended = true
       expected = true
@@ -65,6 +67,14 @@ export function createVoluntaryLogoutTracker(): VoluntaryLogoutTracker {
     return expected
   }
 
+  // 新登录不能消费上一次的退出标记，老请求的 finally 也只能清掉自己的登记。
+  function startLogin() {
+    logouts.clear()
+    for (const entry of passwordChanges) entry.ended = false
+    passwordChanges.clear()
+    resetDelayedLogout()
+  }
+
   function resetDelayedLogout(): void {
     delayedPasswordLogout = false
   }
@@ -74,6 +84,7 @@ export function createVoluntaryLogoutTracker(): VoluntaryLogoutTracker {
     beginPasswordChange,
     consumeExpectedLogout,
     resetDelayedLogout,
+    startLogin,
   }
 }
 

@@ -37,7 +37,7 @@ export interface SourceMenuInput {
 }
 
 // 两张卡读同一份配置的，菜单里多说一句：切一张，另一张跟着变。
-const sharedSourceNotes: Partial<Record<SourceMenuInput['provider'], string>> = {
+export const sharedSourceNotes: Partial<Record<SourceMenuInput['provider'], string>> = {
   codex: 'Codex CLI 与 Codex 桌面端共用此配置',
   antigravity: 'Antigravity 与 Antigravity 命令行共用此设置',
 }

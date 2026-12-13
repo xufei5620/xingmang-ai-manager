@@ -150,6 +150,15 @@ describe('Grok stable version redirects', () => {
     },
   )
 
+  it('does not request a missing stable file again after the primary redirected to it', async () => {
+    const fetchImpl = vi.fn<GrokVersionFetch>()
+      .mockResolvedValueOnce(hop(302, fallbackUrl, primaryUrl))
+      .mockResolvedValue(textResponse('', { status: 404 }, fallbackUrl))
+
+    await expect(fetchGrokStableVersion({ fetchImpl })).rejects.toThrow('HTTP 404')
+    expect(requestedUrls(fetchImpl)).toEqual([primaryUrl, fallbackUrl])
+  })
+
   it('resolves a relative redirect target against the hop that sent it', async () => {
     const fetchImpl = vi.fn<GrokVersionFetch>()
       .mockResolvedValueOnce(hop(302, '//storage.googleapis.com/grok-build-public-artifacts/cli/stable', primaryUrl))

@@ -104,15 +104,16 @@ function placeCoachmark(rect: DOMRect, bubble: DOMRect, placement: CoachPlacemen
   return { side: 'above', top: Math.max(coachEdge, rect.top - coachGap - bubble.height), left, arrow }
 }
 
-export function Coachmark({ open, target, placement = 'below', title, label, body, step, count, onNext, onClose, testId }: BaseProps & {
+export function Coachmark({ open, target, control, fallbackBody, placement = 'below', title, label, body, step, count, onNext, onClose, testId }: BaseProps & {
   /** 没有标题时读屏念 label（「界面导览，第 2 步」）。 */
   /** 给一串时按先后找第一个看得见的（指着的东西不在这一页时退回下一个）。 */
-  open: boolean; target: string | readonly string[]; placement?: CoachPlacement; title?: string; label?: string; body: string; step: number; count: number; onNext(): void; onClose(): void
+  open: boolean; target: string | readonly string[]; control?: string; fallbackBody?: string; placement?: CoachPlacement; title?: string; label?: string; body: string; step: number; count: number; onNext(): void; onClose(): void
 }) {
   const t = useUiText()
   const panel = useRef<HTMLDivElement>(null)
   const [position, setPosition] = useState<CSSProperties>({ visibility: 'hidden' })
   const [side, setSide] = useState<CoachSide>('below')
+  const [fallback, setFallback] = useState(false)
   const titleId = useId()
   const close = useRef(onClose); close.current = onClose
   useLayoutEffect(() => {
@@ -128,8 +129,15 @@ export function Coachmark({ open, target, placement = 'below', title, label, bod
       marked = next
     }
     const place = () => {
-      const candidates = (typeof target === 'string' ? [target] : target).map(selector => document.querySelector<HTMLElement>(selector))
-      const node = candidates.find(candidate => visibleBounds(candidate)) ?? null
+      const selectors = typeof target === 'string' ? [target] : target
+      const candidates = selectors.flatMap(selector => Array.from(document.querySelectorAll<HTMLElement>(selector)))
+        .filter(candidate => visibleBounds(candidate) && getComputedStyle(candidate).visibility === 'visible')
+      const actionable = control && candidates.find(candidate => {
+        const button = candidate.querySelector<HTMLElement>(control)
+        return button && visibleBounds(button) && getComputedStyle(button).visibility === 'visible'
+      })
+      setFallback(Boolean(control && !actionable))
+      const node = actionable || candidates[0] || null
       const rect = visibleBounds(node)
       if (!rect) { mark(null); setPosition({ visibility: 'hidden' }); return }
       mark(node)
@@ -139,14 +147,14 @@ export function Coachmark({ open, target, placement = 'below', title, label, bod
       setPosition({ top: placed.top, left: placed.left, visibility: 'visible' })
     }
     const observer = new MutationObserver(place)
-    observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['hidden', 'inert', 'class'] })
+    observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['hidden', 'inert', 'class', 'disabled'] })
     const escape = (event: KeyboardEvent) => { if (event.key === 'Escape' && !event.isComposing) { event.preventDefault(); event.stopPropagation(); close.current() } }
     place(); document.addEventListener('keydown', escape, true)
     window.addEventListener('scroll', place, true); window.addEventListener('resize', place)
     return () => { observer.disconnect(); mark(null); document.removeEventListener('keydown', escape, true); window.removeEventListener('scroll', place, true); window.removeEventListener('resize', place); if (element.matches(':popover-open')) element.hidePopover() }
-  }, [open, target, placement, step])
+  }, [open, target, control, placement, step, fallback])
   if (!open) return null
   return <div ref={panel} role="region" aria-labelledby={title ? titleId : undefined} aria-label={title ? undefined : label} className="xm-coachmark" data-side={side} style={position} data-testid={testId}>
-    <small>{step} / {count}</small>{title && <h2 id={titleId}>{title}</h2>}<p>{body}</p><footer><Button size="xs" variant="ghost" onClick={onClose}>{t('skip')}</Button><Button size="xs" variant="primary" onClick={onNext}>{t(step === count ? 'start' : 'next')}</Button></footer>
+    <small>{step} / {count}</small>{title && <h2 id={titleId}>{title}</h2>}<p>{fallback && fallbackBody ? fallbackBody : body}</p><footer><Button size="xs" variant="ghost" onClick={onClose}>{t('skip')}</Button><Button size="xs" variant="primary" onClick={onNext}>{t(step === count ? 'start' : 'next')}</Button></footer>
   </div>
 }

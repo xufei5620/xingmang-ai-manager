@@ -7,7 +7,7 @@ import {
   type AntigravityGatewayEnvironment,
 } from './antigravity-gateway'
 import { isRecord } from './input-guards'
-import { ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from './safe-local-data'
+import { ensureSafeDataDirectory, readSafeUtf8File, readSafeUtf8FileSync, writeAtomicSafeUtf8File } from './safe-local-data'
 
 // Antigravity 自己的设置文件 ~/.gemini/config/config.json（Windows 是 %USERPROFILE%\.gemini\config\config.json）：
 // 顶层的 gateway、models 两项就是「企业网关」那一套，命令行 agy 和桌面端都读它（CC Switch 4.0.45 先发现的）。
@@ -152,37 +152,76 @@ async function readConfigText(filePath: string): Promise<string | null> {
 }
 
 /** 文件里的网关设置（见 antigravityConfigGatewayValues）；没有文件、没有网关都是空的。 */
-export async function readAntigravityConfigFile(options: AntigravityConfigFileOptions): Promise<AntigravityEnvironmentValues> {
-  const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
-  return antigravityConfigGatewayValues(parseAntigravityConfig(await readConfigText(filePath)))
+// 不能只核对四个环境变量。缺菜单、停用的网关和自定义字段也都是客户的设置。
+export type AntigravityBlocks = Record<string, unknown>
+export const changedSettingsMessage = 'Antigravity 的连接设置已变化，请重新检测后再操作。'
+
+export function antigravityBlocks(config: Record<string, unknown> | null): AntigravityBlocks {
+  const result: AntigravityBlocks = {}
+  for (const key of [gatewayKey, modelsKey]) {
+    if (config && Object.hasOwn(config, key)) result[key] = config[key]
+  }
+  return result
 }
 
-/**
- * 写下整份网关设置。整份必须是 buildAntigravityGatewayEnvironment 的结果，少一样什么都不写。文件和它所在的两层文件夹
- * 都走 safe-local-data（I8）：路上有链接、文件是链接或有别的名字都拒绝，不跟过去；整份先写到旁边再换名（原子写，
- * 只有本人能读，里面有密钥）。文件读不懂（不是 JSON）时报错不写：那是 Antigravity 自己和客户的东西，不替它重写。
- */
+export async function readAntigravityBlocks(options: AntigravityConfigFileOptions): Promise<AntigravityBlocks> {
+  const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
+  return antigravityBlocks(parseAntigravityConfig(await readConfigText(filePath)))
+}
+
+export async function readAntigravityConfigFile(options: AntigravityConfigFileOptions): Promise<AntigravityEnvironmentValues> {
+  return antigravityConfigGatewayValues(await readAntigravityBlocks(options))
+}
+
+/** 只接受主进程核过归属的两块。排队期间别的字段有变化时，合并进最新文件；暂存后又变则停止。 */
+export async function replaceAntigravityBlocks(
+  options: AntigravityConfigFileOptions,
+  expected: AntigravityBlocks,
+  next: AntigravityBlocks,
+  assertCurrent: () => void,
+): Promise<AntigravityEnvironmentWriteOutcome> {
+  const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
+  const original = await readConfigText(filePath)
+  const config = parseAntigravityConfig(original) ?? {}
+  assertCurrent()
+  if (!sameJsonValue(antigravityBlocks(config), expected)) throw new Error(changedSettingsMessage)
+  if (sameJsonValue(expected, next)) return 'unchanged'
+  for (const key of [gatewayKey, modelsKey]) {
+    if (Object.hasOwn(next, key)) config[key] = next[key]
+    else delete config[key]
+  }
+  const content = serialize(config)
+  if (Buffer.byteLength(content) > maximumConfigBytes) throw new Error('Antigravity 的设置文件过大，已保留原文件')
+  ensureSafeDataDirectory(path.dirname(filePath), label)
+  await writeAtomicSafeUtf8File(filePath, content, label, {
+    beforeReplace() {
+      if (readSafeUtf8FileSync(filePath, label, maximumConfigBytes) !== original) throw new Error(changedSettingsMessage)
+      assertCurrent()
+    },
+  })
+  return 'written'
+}
+
+/** 未附归属证明的单独写入只允许创建或确认相同内容。 */
 export async function writeAntigravityConfigFile(
   environment: AntigravityGatewayEnvironment,
   options: AntigravityConfigFileOptions,
 ): Promise<AntigravityEnvironmentWriteOutcome> {
-  assertCompleteAntigravityEnvironment(environment)
-  const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
-  ensureSafeDataDirectory(path.dirname(filePath), label)
-  const content = planAntigravityConfigWrite(await readConfigText(filePath), environment)
-  if (content === null) return 'unchanged'
-  await writeAtomicSafeUtf8File(filePath, content, label)
-  return 'written'
+  const next = buildAntigravityConfigBlocks(environment)
+  const expected = await readAntigravityBlocks(options)
+  if (Object.keys(expected).length && !sameJsonValue(expected, next)) throw new Error(changedSettingsMessage)
+  return replaceAntigravityBlocks(options, expected, next, () => undefined)
 }
 
-/** 切回官方账号：拿掉星芒写的那份网关（planAntigravityConfigClear），别的不动。没有文件不建。 */
 export async function clearAntigravityConfigFile(
   options: AntigravityConfigFileOptions,
   isManaged: (values: AntigravityEnvironmentValues) => boolean,
 ): Promise<AntigravityEnvironmentClearOutcome> {
-  const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
-  const content = planAntigravityConfigClear(await readConfigText(filePath), isManaged)
-  if (content === null) return 'unchanged'
-  await writeAtomicSafeUtf8File(filePath, content, label)
+  const expected = await readAntigravityBlocks(options)
+  const values = antigravityConfigGatewayValues(expected)
+  if (!isManaged(values)) return 'unchanged'
+  assertCompleteAntigravityEnvironment(values)
+  if (!sameJsonValue(expected, buildAntigravityConfigBlocks(values))) return 'unchanged'
+  await replaceAntigravityBlocks(options, expected, {}, () => undefined)
   return 'removed'
 }

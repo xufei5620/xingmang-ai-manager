@@ -1,4 +1,4 @@
-import type { AiChatHistoryWrite, AiChatImageInput, AiChatStartInput, AiChatUpscaleInput, AiVideoGenerateInput, ChatConversationExportInput, XingmangApi } from '../../../../electron/ipc-contract'
+import type { ProductSession, AiChatHistoryWrite, AiChatImageInput, AiChatStartInput, AiChatUpscaleInput, AiVideoGenerateInput, ChatConversationExportInput, XingmangApi } from '../../../../electron/ipc-contract'
 import { AI_CHAT_LIMITS, buildChatCompletionsRequest, buildImageGenerationRequest, resolveAiModelCapability, supportsChatImageInput } from '../../../../electron/ai-chat-protocol'
 import { chatHistoryLogger } from './storage'
 
@@ -16,17 +16,17 @@ export function createChatApi(bridge: ChatBridge & Partial<ChatVideoBridge>) {
     listGroups: () => bridge.listAiChatGroups(),
     prepareGroup: (group: string) => bridge.prepareAiChatGroup(group),
     start: (input: AiChatStartInput) => { buildChatCompletionsRequest(input); return bridge.startAiChat(input) },
-    generateImage: (input: AiChatImageInput) => { buildImageGenerationRequest(input); if (input.sourceAssetIds?.length && !canEditImages(input.model)) throw new Error(noImageEditModelMessage); return bridge.generateAiImage(input) },
+    generateImage: (input: AiChatImageInput, ...binding: [product?: ProductSession]) => { buildImageGenerationRequest(input); if (input.sourceAssetIds?.length && !canEditImages(input.model)) throw new Error(noImageEditModelMessage); return bridge.generateAiImage(input, ...binding) },
     // 「重新下载」：出图扣过费没下下来时，主进程按这次出图的请求号照留着的链接再下一次，不发生图请求、不扣费。
-    retryImageDownload: (requestId: string) => bridge.retryAiImageDownload(requestId),
+    retryImageDownload: (requestId: string, ...binding: [product?: ProductSession]) => bridge.retryAiImageDownload(requestId, ...binding),
     cancel: (requestId: string) => bridge.cancelAiChat(requestId),
     subscribe: (listener: Parameters<ChatBridge['onAiChatStream']>[0]) => bridge.onAiChatStream(listener),
     copyAsset: (assetId: string) => bridge.copyAiChatAsset(assetId),
-    saveAsset: (assetId: string) => bridge.saveAiChatAsset(assetId),
+    saveAsset: (assetId: string, ...binding: [product?: ProductSession]) => bridge.saveAiChatAsset(assetId, ...binding),
     // 「变清晰」：在本机放大、另存一张进作品库，交回新的那张。
     upscaleAsset: (input: AiChatUpscaleInput) => bridge.upscaleAiChatAsset(input),
     assetMenu: (assetId: string) => bridge.showAiChatAssetMenu(assetId),
-    pickImages: (remaining: number) => bridge.pickAiChatImages(remaining),
+    pickImages: (remaining: number, ...binding: [product?: ProductSession]) => bridge.pickAiChatImages(remaining, ...binding),
     pasteImages: (remaining: number) => bridge.pasteAiChatImage(remaining),
     pickTextFiles: (remainingFiles: number, remainingCharacters: number) => bridge.pickAiChatTextFiles(remainingFiles, remainingCharacters),
     readHistory: (scope: string) => bridge.readAiChatHistory(scope),

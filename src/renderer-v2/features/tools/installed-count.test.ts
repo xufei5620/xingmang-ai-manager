@@ -16,10 +16,18 @@ describe('renderer-v2 installed tool count', () => {
     expect(installedToolCount(tools, external, antigravity, {})).toBe(6)
   })
 
-  it('counts a card that is installing right now, since the home card already shows its progress', () => {
+  it('keeps all three ongoing jobs separate from confirmed installations', () => {
     const antigravity = presentAntigravity({ supported: true, cliInstalled: false, desktopInstalled: false, configured: false })
     const jobs = { grok: { label: '正在安装' }, antigravity: { label: '正在安装' }, claudeDesktop: { label: '正在安装' } }
-    expect(installedToolCount([cli('grok', false)], [{ id: 'claudeDesktop', status: { installed: false } }], antigravity, jobs)).toBe(3)
+    const tools = [cli('grok', false)]
+    const external = [{ id: 'claudeDesktop', status: { installed: false } }]
+    expect(installedToolCount(tools, external, antigravity, jobs, 'installing')).toBe(3)
+    expect(installedToolCount(tools, external, antigravity, jobs)).toBe(0)
+  })
+
+  it('does not promote a queued first install or drop an installed tool during update', () => {
+    const jobs = { claude: { label: '排队中' }, grok: { label: '下载中' }, codex: { label: '正在更新' } }
+    expect(installedToolCount([cli('claude', false), cli('grok', false), cli('codex', true)], [], [], jobs)).toBe(1)
   })
 
   it('counts nothing when nothing is installed or no card is shown', () => {

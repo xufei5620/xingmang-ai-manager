@@ -1,0 +1,50 @@
+.v2-access-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.v2-access {
+  display: grid;
+  gap: 12px;
+  line-height: 1.6;
+  font-size: var(--font-small);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.v2-access dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 9px 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--surface-divider);
+  border-radius: var(--radius-card);
+  background: var(--panel-solid);
+}
+
+.v2-access :is(dl, dd, p) {
+  margin: 0;
+}
+
+.v2-access dd {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.v2-access small {
+  display: block;
+  color: var(--text-3);
+  font-weight: 400;
+  font-size: var(--font-micro);
+}
+
+.v2-access .v2-link-button {
+  justify-self: start;
+}
+
+.v2-access-note {
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid var(--gold);
+  color: var(--text);
+}

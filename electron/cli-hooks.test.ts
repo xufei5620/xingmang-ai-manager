@@ -525,6 +525,37 @@ describe('managed hook targets', () => {
     expect(managedCliHookTargets('claude', { hooks: { Stop: [own] } })).toEqual([])
   })
 
+  it('recognizes an existing Windows deployment through the drive namespace but still rejects stale targets', () => {
+    const scriptPath = path.win32.toNamespacedPath(windows.scriptPath)
+    const deployed = { ...windows, scriptPath }
+    const config: Record<string, unknown> = {}
+    applyCodexCliNotify(config, deployed)
+    const targets = managedCliHookTargets('codex', config)
+    expect(targets).toEqual([expected(deployed)])
+    const exists = (file: string) => [windows.nodeExecutable, windows.scriptPath, scriptPath].includes(file)
+    expect(cliHookTargetsStale(targets, [windows.scriptPath], { exists, platform: 'win32' })).toBe(false)
+    expect(cliHookTargetsStale(targets, ['C:\\old\\xingmang-hook.cjs'], { exists, platform: 'win32' })).toBe(true)
+    for (const missing of [scriptPath, windows.nodeExecutable]) {
+      expect(cliHookTargetsStale(targets, [windows.scriptPath], { exists: file => file !== missing, platform: 'win32' })).toBe(true)
+    }
+  })
+
+  it('does not adopt a user notification merely mentioning our script name', () => {
+    for (const notify of [
+      ['notify-send', 'xingmang-hook.cjs finished'],
+      ['node', '/custom/xingmang-hook.cjs', 'codex', '/custom/events'],
+      ['node', windows.scriptPath, 'personal', '/custom/events'],
+      ['node', windows.scriptPath + '.backup', 'codex', windows.eventsDirectory],
+    ]) {
+      const user = { notify: [...notify] }
+      expect(managedCliHookTargets('codex', user)).toEqual([])
+      applyCodexCliNotify(user, windows)
+      expect(user.notify).toEqual(notify)
+      removeCodexCliNotify(user)
+      expect(user.notify).toEqual(notify)
+    }
+  })
+
   it('calls the targets stale when a file is gone or the script is not the one this install ships', () => {
     const present = new Set([posix.nodeExecutable, posix.scriptPath])
     const exists = (file: string) => present.has(file)

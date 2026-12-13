@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -9,7 +11,7 @@ import { staleAccountMessage, type QueuedAccountWork } from './account-work-gate
 import type { AntigravityDesktopChineseOptions, AntigravityDesktopChineseWatch } from './antigravity-desktop-cdp'
 import { resolveBundledAntigravityChinesePackPath } from './antigravity-desktop-chinese'
 import type { AntigravityEnvironmentValues, AntigravityGatewayEnvironment } from './antigravity-gateway'
-import { readAntigravityConfigFile, writeAntigravityConfigFile } from './antigravity-config-file'
+import { buildAntigravityConfigBlocks, readAntigravityConfigFile } from './antigravity-config-file'
 import { ensureMacosAntigravityShellProfile, readMacosAntigravityEnvironment } from './antigravity-macos-environment'
 import {
   antigravityCliLaunchQueueKey,
@@ -36,7 +38,7 @@ import {
 import { CommandRunnerError, type CommandResult, type CommandSpec, type RunCommandOptions } from './command-runner'
 import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } from './powershell-constrained-language'
 import type { WindowsCliLaunchRequest } from './windows-elevation'
-import type { MacosTerminalLaunchPlan } from './macos-platform'
+import { buildMacosTerminalScript, type MacosTerminalLaunchPlan } from './macos-platform'
 
 const gatewayBaseUrl = 'https://xm-direct.solov.cc'
 const managedKey: AntigravityManagedKey = {
@@ -135,6 +137,7 @@ function harness(options: HarnessOptions = {}): Harness {
     queueKeys: [], settingsWrites: 0, writes: [], legacyClears: [], profiles: 0, commands: [], launches: [], windowsTerminals: [], macTerminals: [], logs: [], verifiedCli: [],
   }
   let macProcesses = options.macProcesses ?? ''
+  let stored: AntigravityEnvironmentValues = options.stored ?? {}
   let legacy: AntigravityEnvironmentValues = options.legacy ?? {}
   function clearLegacy(): 'removed' | 'unchanged' {
     if (!Object.keys(legacy).length) return 'unchanged'
@@ -163,15 +166,22 @@ function harness(options: HarnessOptions = {}): Harness {
     isPlainFile: (filePath) => files.has(filePath),
     isPlainDirectory: (directoryPath) => directories.has(directoryPath),
     assertWorkspace: () => undefined,
+    // 旧内存夹具中 stored 是已知的历史写入。真实文件夹具另核缓存或上一次落盘的指纹。
+    legacyKeyOwned: () => true,
     readSettingsFile: async () => {
       if (options.readFails) throw new Error('无法读取 Antigravity 的设置')
-      return options.stored ?? {}
+      return stored
     },
     writeSettingsFile: async (environment) => {
+      stored = environment
       state.writes.push(environment)
       return options.writeOutcome ?? 'written'
     },
-    clearSettingsFile: async (_fileOptions, isManaged) => isManaged(options.stored ?? {}) ? 'removed' : 'unchanged',
+    clearSettingsFile: async (_fileOptions, isManaged) => {
+      if (!isManaged(stored)) return 'unchanged'
+      stored = {}
+      return 'removed'
+    },
     hasWindowsEnvironment: async () => Boolean(legacy.AGY_LLM_GATEWAY_URL),
     readWindowsEnvironment: async () => legacy,
     readMacosEnvironment: async () => legacy,
@@ -377,7 +387,7 @@ describe('createAntigravityService inspect', () => {
 
   it('treats unreadable settings as not configured and logs why', async () => {
     const { service, logs } = harness({ files: [windowsCli], readFails: true })
-    await expect(service.inspect()).resolves.toEqual({ supported: true, cliInstalled: true, desktopInstalled: false, configured: false })
+    await expect(service.inspect()).resolves.toEqual({ supported: true, cliInstalled: true, desktopInstalled: false, configured: false, incomplete: true })
     expect(logs.map((entry) => entry.event)).toContain('antigravity.settings.read-failed')
   })
 
@@ -389,7 +399,276 @@ describe('createAntigravityService inspect', () => {
   })
 })
 
+describe('Antigravity shared source safety', () => {
+  const homes: string[] = []
+  afterEach(() => {
+    for (const home of homes.splice(0)) fs.rmSync(home, { force: true, recursive: true })
+  })
+
+  const other = {
+    gateway: { enabled: true, url: 'https://example.invalid', apiKey: 'fixture-private-foreign', custom: 3 },
+    models: { defaultModelId: 'local', list: [{ modelId: 'local', name: 'Local' }] },
+    userSettings: { theme: 'light' },
+  }
+
+  function shared(initial: object, extra: Partial<AntigravityServiceDependencies> = {}) {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'manager-agy-')))
+    homes.push(home)
+    const file = path.join(home, '.gemini', 'config', 'config.json')
+    const directory = path.join(home, 'manager')
+    const platform = process.platform === 'win32' ? 'win32' : 'darwin'
+    const save = (value: object) => fs.writeFileSync(file, JSON.stringify(value))
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    save(initial)
+    const read = () => JSON.parse(fs.readFileSync(file, 'utf8'))
+    const protectedValues = new Map<string, string>()
+    const confirm = vi.fn(async () => true)
+    const sign = vi.fn(resolveKey)
+    let source: AccountSourceTarget = 'account'
+    const h = harness({
+      platform, files: [macExecutable, path.join(home, '.local', 'bin', 'agy'), windowsCli, windowsDesktop], directories: [macBundle],
+      overrides: {
+        userHome: home, legacyKeyOwned: undefined, readSettingsFile: undefined, writeSettingsFile: undefined, clearSettingsFile: undefined,
+        accountOwner: () => 'site:7', accountSource: () => source, saveAccountSource: async (next) => { source = next },
+        cachedAccountKeys: async () => [managedKey.key], confirmTakeover: confirm,
+        protection: { directory, cipher: {
+          isEncryptionAvailable: () => true,
+          encryptString: (plain) => {
+            const id = String(protectedValues.size)
+            protectedValues.set(id, plain)
+            return Buffer.from(id)
+          },
+          decryptString: (data) => protectedValues.get(data.toString()) ?? '',
+        } },
+        ...extra,
+      },
+    })
+    h.service.bindFollowKey(sign)
+    return { ...h, read, save, sign, confirm, directory }
+  }
+
+  it('preserves an external gateway on open, install and follow, then restores only the two confirmed blocks', async () => {
+    const h = shared(other)
+    await expect(h.service.inspect()).resolves.toMatchObject({ external: true, configured: false })
+    await expect(h.service.openDesktop(h.sign)).rejects.toThrow(/外部|已有/)
+    await expect(h.service.openCli(macWorkspace, h.sign)).rejects.toThrow(/外部|已有/)
+    const installed = await h.service.install('desktop', h.sign)
+    expect(installed.configureError).toMatch(/外部|已有/)
+    await h.service.follow('route-changed')
+    await expect(h.service.configure(h.sign)).rejects.toThrow(/外部|已有/)
+    expect(h.read()).toEqual(other)
+    expect(h.confirm).not.toHaveBeenCalled()
+    expect(h.sign).not.toHaveBeenCalled()
+    expect(h.launches).toHaveLength(0)
+    h.confirm.mockResolvedValueOnce(false)
+    await expect(h.service.switchSource('account', h.sign)).rejects.toThrow(/保留|取消/)
+    expect(h.sign).not.toHaveBeenCalled()
+    expect(h.read()).toEqual(other)
+    const taken = await h.service.switchSource('account', h.sign)
+    expect(taken.status).toMatchObject({ configured: true, canRestore: true })
+    expect(h.sign).toHaveBeenCalledOnce()
+    expect(h.read().gateway.apiKey).toBe(managedKey.key)
+    const backup = fs.readdirSync(h.directory).map((name) => fs.readFileSync(path.join(h.directory, name), 'utf8')).join()
+    expect(backup.length).toBeGreaterThan(0)
+    h.save({ ...h.read(), userSettings: { theme: 'dark' } })
+    const restarted = createAntigravityService(h.deps)
+    const restored = await restarted.switchSource('restore', h.sign)
+    expect(restored.status).toMatchObject({ external: true, configured: false })
+    expect(restored.status.official).toBeUndefined()
+    expect(restored.status.canRestore).toBeUndefined()
+    expect(h.read()).toEqual({ ...other, userSettings: { theme: 'dark' } })
+    expect(h.sign).toHaveBeenCalledOnce()
+    for (const key of [managedKey.key, other.gateway.apiKey]) {
+      expect(JSON.stringify([installed, taken, restored, h.logs, backup])).not.toContain(key)
+    }
+  })
+
+  it('preserves a relay-shaped config without a matching owner, including on automatic follow', async () => {
+    const unmanaged = buildAntigravityConfigBlocks({ ...writtenEnvironment, AGY_LLM_GATEWAY_API_KEY: 'fixture-unowned' })
+    const h = shared(unmanaged)
+    await h.service.follow('account-changed')
+    expect(h.sign).not.toHaveBeenCalled()
+    await expect(h.service.inspect()).resolves.toMatchObject({ external: true, configured: false })
+    await expect(h.service.openDesktop(h.sign)).rejects.toThrow(/外部/)
+    expect(h.read()).toEqual(unmanaged)
+  })
+
+  it.each(['unavailable', 'plaintext', 'unreadable'])('leaves external blocks and keys alone when storage is %s', async (failure) => {
+    const h = shared(other)
+    const cipher = h.deps.protection!.cipher
+    if (failure === 'unavailable') cipher.isEncryptionAvailable = () => false
+    if (failure === 'plaintext') cipher.getSelectedStorageBackend = () => 'basic_text'
+    if (failure === 'unreadable') cipher.decryptString = () => { throw new Error(other.gateway.apiKey) }
+    await expect(h.service.switchSource('account', h.sign)).rejects.toThrow(/备份/)
+    expect(h.read()).toEqual(other)
+    expect(h.sign).not.toHaveBeenCalled()
+    expect(fs.existsSync(h.directory)).toBe(false)
+    expect(JSON.stringify(h.logs)).not.toContain(other.gateway.apiKey)
+  })
+
+  it.each(['session', 'file'])('checks the %s again when a transient config replacement is retried', async (change) => {
+    let revision = 1
+    const h = shared(other, { accountRevision: () => revision })
+    const rename = fs.promises.rename
+    let attempts = 0
+    const spy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (path.basename(String(to)) === 'config.json' && ++attempts === 1) {
+        if (change === 'session') revision++
+        else h.save({ ...other, userSettings: { changed: true } })
+        throw Object.assign(new Error('locked'), { code: 'EBUSY' })
+      }
+      return rename(from, to)
+    })
+    try {
+      await expect(h.service.switchSource('account', h.sign)).rejects.toThrow(/账号|变化/)
+    } finally { spy.mockRestore() }
+    expect(attempts).toBe(1)
+    expect(h.sign).toHaveBeenCalledOnce()
+    expect(h.read()).toEqual(change === 'file' ? { ...other, userSettings: { changed: true } } : other)
+    expect(fs.readdirSync(h.directory)).toEqual([])
+  })
+
+  it('checks a queued install revision before launching the installer or provisioning a key', async () => {
+    let revision = 1
+    const h = harness({ overrides: {
+      accountOwner: () => 'site:A', accountRevision: () => revision,
+      enqueue: async (_key, task) => { revision++; return task() },
+    } })
+    const sign = vi.fn(resolveKey)
+    await expect(h.service.install('desktop', sign)).rejects.toThrow(/账号/)
+    expect(h.deps.installDesktopWindows).not.toHaveBeenCalled()
+    expect(sign).not.toHaveBeenCalled()
+    expect(h.writes).toHaveLength(0)
+  })
+
+  it('renews neither keys nor config when the gateway has lost its menu before opening', async () => {
+    const h = shared({})
+    await h.service.configure(h.sign)
+    h.save({ gateway: h.read().gateway })
+    await expect(h.service.openDesktop(h.sign)).rejects.toThrow(/外部/)
+    await expect(h.service.switchSource('official', h.sign)).rejects.toThrow(/外部/)
+    expect(h.sign).toHaveBeenCalledOnce()
+    expect(h.launches).toHaveLength(0)
+    expect(h.read().models).toBeUndefined()
+    expect(h.read().gateway.enabled).toBe(true)
+  })
+
+  it('never takes over without protected storage, even when the gateway has no models', async () => {
+    const h = shared({ gateway: other.gateway }, { protection: undefined })
+    await expect(h.service.switchSource('account', h.sign)).rejects.toThrow(/备份/)
+    expect(h.sign).not.toHaveBeenCalled()
+    expect(h.read()).toEqual({ gateway: other.gateway })
+    expect((await h.service.inspect()).official).toBeUndefined()
+  })
+
+  it('checks again after confirmation, after signing, and before clearing or restoring a modified menu', async () => {
+    const h = shared(other)
+    h.confirm.mockImplementationOnce(async () => { h.save({ models: other.models }); return true })
+    await expect(h.service.switchSource('account', h.sign)).rejects.toThrow(/变化|修改/)
+    expect(h.sign).not.toHaveBeenCalled()
+    h.save({})
+    await h.service.inspect()
+    h.sign.mockImplementationOnce(async () => { h.save(other); return managedKey })
+    await expect(h.service.openDesktop(h.sign)).rejects.toThrow(/变化|修改|外部/)
+    expect(h.launches).toHaveLength(0)
+    expect(h.read()).toEqual(other)
+    await h.service.switchSource('account', h.sign)
+    const edited = { ...h.read(), models: { ...h.read().models, userField: 'keep' } }
+    for (const changed of [edited, { gateway: edited.gateway }]) {
+      h.save(changed)
+      await h.service.follow('account-changed')
+      await expect(h.service.switchSource('restore', h.sign)).rejects.toThrow()
+      await expect(h.service.switchSource('official', h.sign)).rejects.toThrow()
+      const status = await h.service.inspect()
+      expect(status.external).toBe(true)
+      expect(status.official).toBeUndefined()
+      expect(h.read()).toEqual(changed)
+    }
+    expect(h.sign).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not show Google when cleanup fails or when the file cannot be read', async () => {
+    for (const readFails of [false, true]) {
+      let source: AccountSourceTarget = 'account'
+      const h = harness({ files: [windowsDesktop], stored: writtenEnvironment, readFails, overrides: {
+        accountSource: () => source, saveAccountSource: async (next) => { source = next },
+        clearSettingsFile: async () => { throw new Error('清理失败') },
+      } })
+      await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow()
+      const status = await h.service.inspect()
+      expect(status.official).toBeUndefined()
+      expect(status.incomplete).toBe(true)
+    }
+  })
+
+  it('drops the signed install waiting on the settings queue after account change and retries only on request', async () => {
+    let owner = 'site:A'
+    function latch() {
+      let resolve!: () => void
+      const promise = new Promise<void>((done) => { resolve = done })
+      return { promise, resolve }
+    }
+    const waiting = latch()
+    const release = latch()
+    const sign = vi.fn(resolveKey)
+    const h = harness({ files: [windowsDesktop], overrides: {
+      accountOwner: () => owner, cachedAccountKeys: async () => owner === 'site:A' ? [managedKey.key] : ['fixture-b'],
+      serializeSettingsWrite: async (task) => { waiting.resolve(); await release.promise; return task() },
+    } })
+    h.service.bindFollowKey(sign)
+    const install = h.service.install('desktop', sign)
+    await waiting.promise
+    owner = 'site:B'
+    await h.service.follow('account-changed')
+    release.resolve()
+    const result = await install
+    expect(result.status.configured).toBe(false)
+    expect(result.configureError).toMatch(/账号/)
+    expect(sign).toHaveBeenCalledOnce()
+    expect(h.writes).toHaveLength(0)
+    sign.mockResolvedValueOnce({ ...managedKey, key: 'fixture-b' })
+    await h.service.configure(sign)
+    expect(sign).toHaveBeenCalledTimes(2)
+    expect(h.writes.map((item) => item.AGY_LLM_GATEWAY_API_KEY)).toEqual(['fixture-b'])
+  })
+
+  it.each(['install', 'open', 'manual', 'follow'] as const)('rejects stale routes during %s before any write or launch', async (kind) => {
+    let url = gatewayBaseUrl
+    const h = harness({ files: [windowsCli], stored: { ...writtenEnvironment, AGY_LLM_GATEWAY_API_KEY: 'fixture-old' },
+      overrides: { gatewayBaseUrl: () => url, accountOwner: () => 'site:A', cachedAccountKeys: async () => [managedKey.key] } })
+    const sign = vi.fn(async () => { url = 'https://xm.solov.cc'; return managedKey })
+    h.service.bindFollowKey(sign)
+    if (kind === 'follow') await h.service.follow('account-changed')
+    if (kind === 'install') expect((await h.service.install('cli', sign)).configureError).toMatch(/线路/)
+    if (kind === 'manual') await expect(h.service.configure(sign)).rejects.toThrow(/线路/)
+    if (kind === 'open') await expect(h.service.openCli(windowsWorkspace, sign)).rejects.toThrow(/线路/)
+    expect(sign).toHaveBeenCalledOnce()
+    expect(h.writes).toHaveLength(0)
+    expect(h.windowsTerminals).toHaveLength(0)
+  })
+})
+
 describe('createAntigravityService install', () => {
+  it('does not turn a final probe exception into another Antigravity installation', async () => {
+    const h = harness({ overrides: { isPlainFile: () => { throw new Error('fixture probe failed') } } })
+    const result = await h.service.install('cli', resolveKey)
+    expect(result.status).toMatchObject({ supported: true, incomplete: true, configured: false })
+    expect(h.deps.installCli).toHaveBeenCalledTimes(1)
+    expect(h.writes).toEqual([writtenEnvironment])
+  })
+
+  it('continues account setup once after a terminal PATH failure', async () => {
+    const h = harness({ files: [windowsCli], overrides: { installCli: async () => ({
+      version: '1.5.15', executablePath: windowsCli, source: 'bucket', userPath: 'failed',
+    }) } })
+    const sign = vi.fn(resolveKey)
+    const result = await h.service.install('cli', sign)
+    expect(result).toMatchObject({ terminalPathFailed: true, status: { cliInstalled: true, configured: true } })
+    expect(result.configureError).toBeUndefined()
+    expect(sign).toHaveBeenCalledTimes(1)
+    expect(h.writes).toEqual([writtenEnvironment])
+  })
+
   it('installs agy in the install queue, then writes settings from the resolved key', async () => {
     const progress: AntigravityProgress[] = []
     const h = harness({ files: [windowsCli], stored: writtenEnvironment })
@@ -519,11 +798,13 @@ describe('createAntigravityService configure', () => {
     expect(h.writes).toEqual([writtenEnvironment])
   })
 
-  it('reads the gateway address once per write', async () => {
+  it('does not sign or write when the initially selected address changes', async () => {
     let calls = 0
     const h = harness({ overrides: { gatewayBaseUrl: () => { calls += 1; return calls === 1 ? gatewayBaseUrl : 'https://xm.solov.cc' } } })
-    await h.service.configure(resolveKey)
-    expect(h.writes[0].AGY_LLM_GATEWAY_URL).toBe(gatewayBaseUrl)
+    const sign = vi.fn(resolveKey)
+    await expect(h.service.configure(sign)).rejects.toThrow('线路')
+    expect(sign).not.toHaveBeenCalled()
+    expect(h.writes).toEqual([])
   })
 
   it('never puts the key in a log entry, whatever the key', async () => {
@@ -962,8 +1243,9 @@ describe.runIf(process.platform !== 'win32')('createAntigravityService with real
       overrides: {
         userHome: home,
         env: { HOME: home, PATH: '/usr/bin:/bin' },
-        readSettingsFile: readAntigravityConfigFile,
-        writeSettingsFile: writeAntigravityConfigFile,
+        legacyKeyOwned: undefined,
+        readSettingsFile: undefined,
+        writeSettingsFile: undefined,
         clearSettingsFile: undefined,
         readMacosEnvironment: readMacosAntigravityEnvironment,
         clearMacosEnvironment: undefined,
@@ -1001,10 +1283,13 @@ describe.runIf(process.platform !== 'win32')('createAntigravityService with real
   })
 
   it('follows an account switch in the background', async () => {
-    const { h, home, dotfiles } = realFilesHarness({ accountOwner: () => 'solov:7', cachedAccountKeys: async () => [managedKey.key] })
-    // 上一个账号打开桌面端时留下的那份。
-    const previous = { ...writtenEnvironment, AGY_LLM_GATEWAY_API_KEY: 'sk-previous-account-0123456789' }
-    await writeAntigravityConfigFile(previous, { homeDirectory: home })
+    let owner = 'solov:6'
+    const previous = { ...managedKey, key: 'sk-previous-account-0123456789' }
+    const { h, home, dotfiles } = realFilesHarness({
+      accountOwner: () => owner, cachedAccountKeys: async () => [owner === 'solov:6' ? previous.key : managedKey.key],
+    })
+    await h.service.configure(async () => previous)
+    owner = 'solov:7'
     h.service.bindFollowKey(resolveKey)
 
     await h.service.follow('account-changed')
@@ -1062,6 +1347,34 @@ describe.runIf(process.platform !== 'win32')('createAntigravityService with real
 })
 
 describe('createAntigravityService openCli', () => {
+  it.each(['official', 'account'] as const)('discards stale login shell gateway variables for %s only in the agy launcher', async (source) => {
+    const h = harness({ platform: 'darwin', files: [macCli], overrides: { accountSource: () => source } })
+    await h.service.openCli(macWorkspace, resolveKey)
+    expect(h.macTerminals[0].clearedEnvironmentKeys).toEqual(Object.keys(writtenEnvironment))
+    expect(JSON.stringify(h.macTerminals[0])).not.toContain(managedKey.key)
+    expect(h.writes).toHaveLength(source === 'official' ? 0 : 1)
+  })
+
+  it.runIf(process.platform !== 'win32' && fs.existsSync('/bin/zsh'))('runs the agy launcher after the login shell exports old gateway values', async () => {
+    const h = harness({ platform: 'darwin', files: [macCli] })
+    await h.service.openCli(macWorkspace, resolveKey)
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-login-'))
+    try {
+      const launcherPath = path.join(fs.mkdtempSync(path.join(directory, 'launch-')), 'launch.zsh')
+      const script = buildMacosTerminalScript({
+        ...h.macTerminals[0], launcherPath, workspace: directory, env: { HOME: directory, PATH: '/usr/bin:/bin' },
+        executable: process.execPath, argv: ['-e', 'console.log(JSON.stringify(Object.keys(process.env).filter(key => key.startsWith("AGY_"))))'],
+      })
+      expect(script).not.toContain(managedKey.key)
+      fs.writeFileSync(launcherPath, script, { mode: 0o700 })
+      const inherited = Object.fromEntries(Object.keys(writtenEnvironment).map(key => [key, 'old']))
+      const { stdout } = await promisify(execFile)('/bin/zsh', ['-f', launcherPath], {
+        env: { HOME: directory, PATH: '/usr/bin:/bin', ...inherited, AGY_UNRELATED: 'keep' },
+      })
+      expect(JSON.parse(stdout.split('\n')[0])).toEqual(['AGY_UNRELATED'])
+    } finally { fs.rmSync(directory, { recursive: true, force: true }) }
+  })
+
   it('verifies agy, then opens PowerShell in the folder with this write\'s settings', async () => {
     const h = harness({ files: [windowsCli] })
     await h.service.openCli(windowsWorkspace, resolveKey)
@@ -1191,15 +1504,21 @@ describe('createAntigravityService follow', () => {
 
   function followHarness(options: FollowHarnessOptions = {}) {
     const onFollowed = vi.fn()
+    let latest = options.stored ?? {}
     const readSettingsFile = vi.fn(async () => {
       if (options.readFails) throw new Error('无法读取 Antigravity 的设置')
-      return options.stored ?? {}
+      return latest
     })
     const h = harness({
       files: [windowsCli, windowsDesktop],
       ...options,
       overrides: {
         readSettingsFile,
+        writeSettingsFile: async (environment) => {
+          latest = environment
+          h.writes.push(environment)
+          return options.writeOutcome ?? 'written'
+        },
         accountOwner: options.owner ?? (() => 'solov:7'),
         cachedAccountKeys: options.accountKeys ?? (async () => [managedKey.key]),
         gatewayRouteSettled: () => options.routeSettled ?? true,
@@ -1303,10 +1622,12 @@ describe('createAntigravityService follow', () => {
     }
   })
 
-  it('treats an unreadable account cache as no key, so the previous account\'s key still gets replaced', async () => {
+  it('does not replace a previous key when ownership still cannot be confirmed after signing', async () => {
     const h = followHarness({ stored: previousEnvironment, accountKeys: async () => { throw new Error('缓存坏了') } })
     await h.service.follow('account-changed')
-    expect(h.writes).toEqual([writtenEnvironment])
+    expect(h.resolver).toHaveBeenCalledOnce()
+    expect(h.writes).toEqual([])
+    expect(h.onFollowed).not.toHaveBeenCalled()
   })
 
   it('runs one round at a time and looks once more for calls that came in meanwhile', async () => {
@@ -1322,8 +1643,10 @@ describe('createAntigravityService follow', () => {
     const third = h.service.follow('route-changed')
     release()
     await Promise.all([first, second, third])
-    // 第一轮读一次，跑着时又叫的两次合成一轮再读一次。
-    expect(h.readSettingsFile).toHaveBeenCalledTimes(2)
+    // 第一轮读取、签发前、提交前后各核一次。其间的两次通知合成一次，只读已更新的设置。
+    expect(h.readSettingsFile).toHaveBeenCalledTimes(5)
+    expect(h.resolver).toHaveBeenCalledOnce()
+    expect(h.writes).toHaveLength(1)
   })
 
   it('asks to close a Windows app that was running when the settings changed behind its back, until it is closed', async () => {
@@ -1417,9 +1740,9 @@ describe('createAntigravityService retiring what an older version wrote', () => 
 
   it('only takes the old values away when the config file already has a gateway, or the customer chose their own Google account', async () => {
     const existing = harness({ files: [windowsDesktop], legacy: previousMenu, stored: ownGateway })
-    await existing.service.configure(resolveKey)
+    await expect(existing.service.configure(resolveKey)).rejects.toThrow(/外部/)
     expect(existing.legacyClears).toEqual([previousMenu])
-    expect(existing.writes).toEqual([writtenEnvironment])
+    expect(existing.writes).toEqual([])
 
     const official = harness({ files: [windowsDesktop], legacy: previousMenu, stored: writtenEnvironment, overrides: { accountSource: () => 'official', saveAccountSource: async () => undefined } })
     await official.service.switchSource('official', resolveKey)
@@ -1432,7 +1755,7 @@ describe('createAntigravityService retiring what an older version wrote', () => 
     const h = harness({
       files: [windowsDesktop],
       legacy: writtenEnvironment,
-      stored: ownGateway,
+      stored: writtenEnvironment,
       overrides: {
         clearWindowsEnvironment: async () => { order.push('clear'); return 'removed' },
         writeSettingsFile: async () => { order.push('write'); return 'written' },
@@ -1459,16 +1782,16 @@ describe('createAntigravityService retiring what an older version wrote', () => 
     expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.legacy-probe-failed')
   })
 
-  it('writes the settings even when the old values cannot be taken away, tries again on the next write, and not on every look', async () => {
+  it('keeps an external gateway when legacy removal fails and retries cleanup only on request', async () => {
     const clearWindowsEnvironment = vi.fn(async () => { throw new Error('无法确认 Antigravity 的连接设置是否已撤除，请重试') })
     const h = harness({ files: [windowsDesktop], legacy: previousMenu, stored: ownGateway, overrides: { clearWindowsEnvironment } })
     await h.service.inspect()
     await vi.waitFor(() => expect(clearWindowsEnvironment).toHaveBeenCalledTimes(1))
     await h.service.inspect()
     expect(clearWindowsEnvironment).toHaveBeenCalledTimes(1)
-    await expect(h.service.configure(resolveKey)).resolves.toMatchObject({ configured: false })
+    await expect(h.service.configure(resolveKey)).rejects.toThrow(/外部/)
     expect(clearWindowsEnvironment).toHaveBeenCalledTimes(2)
-    expect(h.writes).toEqual([writtenEnvironment])
+    expect(h.writes).toEqual([])
     expect(h.logs.filter((entry) => entry.event === 'antigravity.settings.legacy-failed')).toHaveLength(2)
   })
 
@@ -1477,6 +1800,7 @@ describe('createAntigravityService retiring what an older version wrote', () => 
       files: [windowsDesktop],
       legacy: writtenEnvironment,
       overrides: {
+        accountSource: () => 'official',
         saveAccountSource: async () => undefined,
         clearWindowsEnvironment: async () => { throw new Error('无法确认 Antigravity 的连接设置是否已撤除，请重试') },
       },
@@ -1586,7 +1910,10 @@ describe('createAntigravityService on the official account', () => {
   it('leaves a gateway the user set up themselves, and settings that are not there, alone', async () => {
     for (const stored of [ownGateway, {}]) {
       const h = officialHarness({ files: [windowsDesktop], source: 'account', stored })
-      await expect(h.service.switchSource('official', resolveKey)).resolves.toMatchObject({ status: { official: true } })
+      if (stored === ownGateway) {
+        await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow(/外部/)
+        await expect(h.service.inspect()).resolves.toMatchObject({ external: true, configured: false })
+      } else await expect(h.service.switchSource('official', resolveKey)).resolves.toMatchObject({ status: { official: true } })
       expect(h.clears).toEqual([])
       expect(h.stored()).toEqual(stored)
     }
@@ -1627,10 +1954,10 @@ describe('createAntigravityService on the official account', () => {
     expect([...h.saved, ...elevated.saved, ...h.clears, ...elevated.clears]).toEqual([])
   })
 
-  it('reports both cards on the official account without reading the settings', async () => {
+  it('reports an incomplete switch on both cards when a managed gateway remains', async () => {
     const h = officialHarness({ files: [windowsCli, windowsDesktop], stored: writtenEnvironment })
-    await expect(h.service.inspect()).resolves.toEqual({ supported: true, cliInstalled: true, desktopInstalled: true, configured: false, official: true })
-    expect(h.reads.count).toBe(0)
+    await expect(h.service.inspect()).resolves.toEqual({ supported: true, cliInstalled: true, desktopInstalled: true, configured: false, incomplete: true })
+    expect(h.reads.count).toBe(1)
   })
 
   it('opens the Windows app without a key, after taking away settings the app wrote', async () => {
@@ -1687,9 +2014,10 @@ describe('createAntigravityService on the official account', () => {
     for (const name of Object.keys(writtenEnvironment)) expect(h.windowsTerminals[0].env?.[name]).toBeUndefined()
 
     const own = officialHarness({ files: [windowsCli], stored: ownGateway, overrides: { env: { ...windowsEnv, ...ownGateway } } })
-    await own.service.openCli(windowsWorkspace, resolveKey)
+    await expect(own.service.openCli(windowsWorkspace, resolveKey)).rejects.toThrow(/外部/)
     expect(own.clears).toEqual([])
-    expect(own.windowsTerminals[0].env).toEqual(expect.objectContaining(ownGateway))
+    expect(own.stored()).toEqual(ownGateway)
+    expect(own.windowsTerminals).toEqual([])
   })
 
   it('opens agy on macOS after taking away the settings it would read', async () => {

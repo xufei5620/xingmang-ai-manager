@@ -10,6 +10,10 @@ export interface NativeCliUninstallOptions {
   label: string
   platform?: NodeJS.Platform
   removeDirectoryWhenEmpty?: boolean
+  /** Additional ownership checks for a prepared switch, immediately before each rename. */
+  beforeQuarantine?: () => void
+  /** Last switch check inside the existing reversible quarantine step. */
+  afterQuarantine?: () => void
   expectedSymbolicLinks?: Readonly<Record<string, string>>
   expectedSymbolicLinkIdentities?: Readonly<Record<string, NativeCliSymbolicLinkIdentity>>
   expectedSymbolicLinkRootDirectory?: string
@@ -422,6 +426,8 @@ async function moveVerifiedFilesToQuarantine(
   platform: NodeJS.Platform,
   expectedDirectoryIdentity?: NativeCliDirectoryIdentity,
   symbolicLinkTargetContext: VerifiedSymbolicLinkTargetContext | null = null,
+  beforeQuarantine?: () => void,
+  afterQuarantine?: () => void,
 ): Promise<void> {
   try {
     requirePlainDirectory(directory, directory, label, platform, expectedDirectoryIdentity)
@@ -439,6 +445,7 @@ async function moveVerifiedFilesToQuarantine(
           symbolicLinkTargetContext,
         )
       }
+      beforeQuarantine?.()
       await fs.promises.rename(file.filePath, file.quarantinePath)
       file.moved = true
       if (file.symbolicLinkTarget !== null) {
@@ -472,6 +479,7 @@ async function moveVerifiedFilesToQuarantine(
       )
     }
     requirePlainDirectory(directory, directory, label, platform, expectedDirectoryIdentity)
+    afterQuarantine?.()
   } catch (error) {
     const rollbackErrors: string[] = []
     for (const file of [...files].reverse()) {
@@ -484,6 +492,10 @@ async function moveVerifiedFilesToQuarantine(
           if ((pathError as NodeJS.ErrnoException).code !== 'ENOENT') throw pathError
         }
         await requireVerifiedQuarantineFile(file, label)
+        if (afterQuarantine) {
+          requirePlainDirectory(directory, directory, label, platform, expectedDirectoryIdentity)
+          if (fs.lstatSync(file.filePath, { throwIfNoEntry: false })) throw new Error('原路径已被其他文件占用')
+        }
         await fs.promises.rename(file.quarantinePath, file.filePath)
       } catch (rollbackError) {
         rollbackErrors.push(`${file.fileName}：${String(rollbackError)}`)
@@ -602,6 +614,8 @@ export async function uninstallVerifiedNativeCliFiles(
     platform,
     options.expectedDirectoryIdentity,
     symbolicLinkTargetContext,
+    options.beforeQuarantine,
+    options.afterQuarantine,
   )
 
   const retainedQuarantineFiles: string[] = []

@@ -11,6 +11,44 @@ const losAngeles = 'https://xm-direct.solov.cc'
 const cloudflare = 'https://xm.solov.cc'
 
 describe('createToolRouteProbe', () => {
+  it('bounds stalled proxy discovery and starts a real check on the next turn', async () => {
+    let held = true
+    const throughProxy = vi.fn(async () => proxyPassed)
+    const throughSystemProxy = vi.fn(async () => proxyPassed)
+    const probe = createToolRouteProbe({
+      timeoutMs: 40, direct: async () => passed,
+      systemProxyActive: () => held ? new Promise(() => {}) : Promise.resolve(true),
+      environmentProxies: () => held ? new Promise(() => {}) : Promise.resolve(['http://192.0.2.1:80']),
+      throughProxy, throughSystemProxy,
+    })
+    expect((await probe('direct')).ok).toBe(true)
+    expect(throughProxy).not.toHaveBeenCalled()
+    held = false
+    expect((await probe('direct')).ok).toBe(true)
+    expect(throughSystemProxy).toHaveBeenCalledTimes(1)
+    expect(throughProxy).toHaveBeenCalledTimes(1)
+  }, 1000)
+
+  it('charges proxy setup and requests to one budget and ignores late discovery', async () => {
+    vi.useFakeTimers()
+    try {
+      const throughSystemProxy = vi.fn(async () => proxyPassed)
+      const throughProxy = vi.fn((_proxy: string, _origin: string, _ms: number) => new Promise<ToolPathResult>(() => {}))
+      const probe = createToolRouteProbe({
+        timeoutMs: 260, direct: async () => reset,
+        systemProxyActive: () => new Promise(resolve => setTimeout(() => resolve(true), 600)), throughSystemProxy,
+        environmentProxies: () => new Promise(resolve => setTimeout(() => resolve(['http://192.0.2.1:80']), 210)), throughProxy,
+      })
+      const pending = probe('direct')
+      await vi.advanceTimersByTimeAsync(260)
+      expect(throughProxy.mock.calls[0][2]).toBe(50)
+      expect((await pending).kind).toBe('reset')
+      await vi.advanceTimersByTimeAsync(500)
+      expect(throughSystemProxy).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally { vi.useRealTimers() }
+  })
+
   it('only tests the direct path when no proxy is in use', async () => {
     const direct = vi.fn(async () => passed)
     const throughSystemProxy = vi.fn(async () => proxyPassed)
@@ -46,7 +84,7 @@ describe('createToolRouteProbe', () => {
     })
     expect(await probe('direct')).toEqual({ ok: false, kind: 'refused', addresses: ['192.0.2.10'] })
     expect(throughSystemProxy.mock.calls.map(([origin]) => origin)).toEqual([losAngeles, cloudflare])
-    expect(throughProxy.mock.calls).toEqual([
+    expect(throughProxy.mock.calls.map(args => args.slice(0, 2))).toEqual([
       ['http://127.0.0.1:7890', losAngeles], ['socks5://127.0.0.1:7891', losAngeles],
       ['http://127.0.0.1:7890', cloudflare], ['socks5://127.0.0.1:7891', cloudflare],
     ])

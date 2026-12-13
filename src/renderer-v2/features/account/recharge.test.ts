@@ -179,9 +179,12 @@ describe('recharge', () => {
 
   it('matches a plan card to its own active subscription but never to a Sub2API group id', () => {
     const own = subscription()
-    expect(planSubscription({ id: 7 }, [subscription({ status: 'expired' }), own])).toBe(own)
-    expect(planSubscription({ id: 8 }, [own])).toBeNull()
-    expect(planSubscription({ id: 7 }, [subscription({ source: 'sub2api' })])).toBeNull()
+    const last = Date.parse(own.endsAt)
+    expect(planSubscription({ id: 7 }, [subscription({ status: 'expired' }), own], last - 1000)).toBe(own)
+    expect(planSubscription({ id: 7 }, [own], last)).toBeNull()
+    expect(planSubscription({ id: 7 }, [own], Date.parse(own.startedAt) - 1)).toBeNull()
+    expect(planSubscription({ id: 8 }, [own], last - 1000)).toBeNull()
+    expect(planSubscription({ id: 7 }, [subscription({ source: 'sub2api' })], last - 1000)).toBeNull()
   })
 
   it('says how much of a plan is used and when it ends', () => {
@@ -192,9 +195,9 @@ describe('recharge', () => {
   })
 
   it('explains each billing order in one sentence', () => {
-    expect(billingPreferenceNote('subscription_first')).toBe('订阅额度用尽后自动改扣余额，使用不中断。')
-    expect(billingPreferenceNote('wallet_first')).toBe('余额用尽后扣除订阅额度。')
-    expect(billingPreferenceNote('subscription_only')).toBe('订阅额度用尽后停止使用，需续购订阅或更改扣费顺序。')
+    expect(billingPreferenceNote('subscription_first')).toBe('先扣订阅，订阅额度用尽后再扣余额。')
+    expect(billingPreferenceNote('wallet_first')).toBe('先扣余额，余额用尽后再扣订阅。')
+    expect(billingPreferenceNote('subscription_only')).toBe('只用订阅，额度用尽后不会扣余额。')
     expect(billingPreferenceNote('wallet_only')).toBe('不使用订阅额度，全部用量从余额扣除。')
   })
 
@@ -249,8 +252,7 @@ describe('recharge', () => {
 
   it('follows the plan in an open purchase dialog to what the server lists now', () => {
     const seen = plan()
-    const same = plan({ subtitle: '换了副标题', stripePriceId: 'price_1' })
-    // 对得上就换成后台现在那份（支付渠道这类跟着新的走），不报变化。
+    const same = plan()
     expect(followPurchasePlan(seen, [plan({ id: 8 }), same])).toEqual({ change: 'none', plan: same })
     expect(followPurchasePlan(seen, [plan({ id: 8 })])).toEqual({ change: 'gone', plan: null })
     expect(followPurchasePlan(seen, [])).toEqual({ change: 'gone', plan: null })
@@ -269,17 +271,33 @@ describe('recharge', () => {
     expect(followPurchasePlan(seen, [plan({ customSeconds: 60 })]).change).toBe('none')
   })
 
+  it('requires consent for changed benefits, purchase restrictions and payment products, even at the same price', () => {
+    for (const change of [
+      { title: '新月卡' }, { subtitle: '仅限周末' }, { upgradeGroup: '新分组' }, { downgradeGroup: '默认' },
+      { allowBalancePay: false }, { allowWalletOverflow: true }, { maxPurchasePerUser: 1 },
+      { stripePriceId: 'fixture' }, { creemProductId: 'fixture' }, { waffoPancakeProductId: 'fixture' },
+    ]) expect(followPurchasePlan(plan(), [plan(change)]).change, JSON.stringify(change)).toBe('terms')
+    const custom = plan({ quotaResetPeriod: 'custom', quotaResetCustomSeconds: 3600 })
+    expect(followPurchasePlan(custom, [{ ...custom, quotaResetCustomSeconds: 7200 }]).change).toBe('terms')
+    expect(followPurchasePlan(plan(), [plan({ quotaResetCustomSeconds: 60 })]).change).toBe('none')
+    const notice = purchasePlanNotice('price', plan(), plan({
+      title: '新月卡', priceAmount: 30, upgradeGroup: '新分组', allowBalancePay: false, stripePriceId: 'private-price-id',
+    }))
+    for (const detail of ['新月卡', '新分组', '余额', '¥29', '¥30', 'Stripe']) expect(notice?.body).toContain(detail)
+    expect(notice?.body).not.toContain('private-price-id')
+  })
+
   it('tells the customer what changed about the plan before they pay again', () => {
     expect(purchasePlanNotice('none', plan(), plan())).toBeNull()
     expect(purchasePlanNotice('price', plan(), plan({ priceAmount: 39 }))).toEqual({
       title: '价格已更新',
       body: '价格由 ¥29 调整为 ¥39，请确认后重新支付。',
     })
-    expect(purchasePlanNotice('price', { priceAmount: 5, currency: 'USD' }, { priceAmount: 9.9, currency: 'USD' })?.body)
+    expect(purchasePlanNotice('price', plan({ priceAmount: 5, currency: 'USD' }), plan({ priceAmount: 9.9, currency: 'USD' }))?.body)
       .toBe('价格由 $5 调整为 $9.90，请确认后重新支付。')
-    expect(purchasePlanNotice('terms', plan(), plan())).toEqual({
+    expect(purchasePlanNotice('terms', plan(), plan({ durationValue: 2 }))).toEqual({
       title: '套餐内容已更新',
-      body: '套餐的时长或额度已调整，价格不变，请确认后重新支付。',
+      body: '有效期由「1 个月」改为「2 个月」，请确认后重新支付。',
     })
     expect(purchasePlanNotice('gone', plan(), null)).toEqual({ title: '该套餐已下架', body: '请关闭此窗口，选择其他套餐。' })
   })

@@ -57,11 +57,13 @@ async function check(
   overrides: Partial<NativeConfigInspection> = {},
   site: RelaySite = xmSite,
   provider: ProviderId = 'claude',
+  confirmedMessages?: true,
 ): Promise<ConnectionCheckResult> {
   return runConnectionCheck({
     provider,
     site,
     inspection: inspection(overrides, site, provider),
+    confirmedMessages,
     fetch: fetchImpl,
     now: () => new Date('2026-09-18T12:00:00.000Z'),
     elapsed: (() => {
@@ -89,8 +91,8 @@ describe('buildConnectionProbe', () => {
     expect(build.outcome.nextStep).toContain('立即修复')
   })
 
-  it('builds a one-token Messages request against the configured base URL', () => {
-    const build = buildConnectionProbe('claude', xmSite, inspection())
+  it('builds a one-token Messages request against the configured base URL after confirmation', () => {
+    const build = buildConnectionProbe('claude', xmSite, inspection(), true)
     expect(build.kind).toBe('probe')
     if (build.kind !== 'probe') return
     expect(build.plan.url).toBe('https://xm.solov.cc/v1/messages')
@@ -106,7 +108,7 @@ describe('buildConnectionProbe', () => {
   })
 
   it('probes the second site with the same protocol and its own origin', () => {
-    const build = buildConnectionProbe('claude', apiSite, inspection({}, apiSite))
+    const build = buildConnectionProbe('claude', apiSite, inspection({}, apiSite), true)
     expect(build.kind).toBe('probe')
     if (build.kind !== 'probe') return
     expect(build.plan.url).toBe('https://api.solov.cc/v1/messages')
@@ -117,7 +119,7 @@ describe('buildConnectionProbe', () => {
     const build = buildConnectionProbe('claude', xmSite, inspection({
       actualBaseUrl: 'https://xm.solov.cc/',
       matchesRelay: true,
-    }))
+    }), true)
     expect(build.kind).toBe('probe')
     if (build.kind !== 'probe') return
     expect(build.plan.url).toBe('https://xm.solov.cc/v1/messages')
@@ -419,7 +421,8 @@ describe('classifyConnectionFailure', () => {
 
 describe('runConnectionCheck', () => {
   it('reports a working connection and keeps the key out of the result', async () => {
-    const result = await check(respondWith(200, { type: 'message', content: [], stop_reason: 'max_tokens' }))
+    const result = await check(respondWith(200, { type: 'message', content: [], stop_reason: 'max_tokens' }), {}, xmSite, 'claude', true)
+    expect(result.verificationLevel).toBe('messages')
     expect(result.ok).toBe(true)
     expect(result.layer).toBe('network')
     expect(result.endpoint).toBe('https://xm.solov.cc/v1/messages')
@@ -437,7 +440,7 @@ describe('runConnectionCheck', () => {
       Object.defineProperty(response, 'url', { value: 'https://xm.solov.cc/v1/messages' })
       return response
     }) as unknown as typeof globalThis.fetch
-    await check(fetchImpl)
+    await check(fetchImpl, {}, xmSite, 'claude', true)
     expect(calls).toHaveLength(1)
     expect(calls[0].init.method).toBe('POST')
     expect(calls[0].init.redirect).toBe('manual')
@@ -604,7 +607,7 @@ describe('runConnectionCheck', () => {
       apiSite,
     )
     expect(onApi.siteId).toBe('solov-api')
-    expect(onApi.endpoint).toBe('https://api.solov.cc/v1/messages')
+    expect(onApi.endpoint).toBe('https://api.solov.cc/v1/models')
   })
 
   it('never names a site in any user-facing string', async () => {
@@ -627,5 +630,27 @@ describe('runConnectionCheck', () => {
         expect(copy).not.toContain(new URL(site.websiteUrl).hostname)
       }
     }
+  })
+})
+
+describe('read-only by default', () => {
+  it('never submits a prompt during an ordinary, restore or source-switch verification on either site', async () => {
+    for (const site of [xmSite, apiSite]) {
+      const calls: RequestInit[] = []
+      const result = await runConnectionCheck({
+        site, provider: 'claude', inspection: inspection({}, site),
+        fetch: async (_url, init) => {
+          calls.push(init ?? {})
+          return Response.json({ data: [{ id: 'claude-opus-5' }] })
+        },
+      })
+      expect(calls.map((call) => [call.method, call.body])).toEqual([['GET', undefined]])
+      expect(result).toMatchObject({ ok: true, verificationLevel: 'model-catalog', endpoint: site.providerBaseUrls.claude + '/v1/models' })
+      expect(result.summary).toContain('未验证实际调用')
+      expect(result.summary).not.toMatch(/可以直接使用|调用成功/)
+      expect(JSON.stringify(result)).not.toContain(apiKey)
+    }
+    const blocked = await check(async () => { throw new Error('should not run') }, { matchesRelay: false })
+    expect(blocked).toMatchObject({ ok: false, verificationLevel: 'local-config', endpoint: null })
   })
 })

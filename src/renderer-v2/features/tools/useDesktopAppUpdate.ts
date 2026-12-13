@@ -4,6 +4,7 @@ import { operationFailureFrom } from '../../business-common'
 import type { LatestRequest } from '../../latest-request'
 import type { OperationFailure } from '../app/OperationErrorDialog'
 import type { AppToast, PendingConfirmation, Toolbox, ToolsApi } from '../app/runtime-context'
+import { installCheckPending } from './useToolbox'
 import { offlineActionMessage } from '../shell/online-status'
 import {
   desktopUpdateBlockedPrompt,
@@ -81,6 +82,7 @@ export function useDesktopAppUpdate(options: DesktopAppUpdateOptions) {
     setTargets((current) => ({ ...current, [tool]: target }))
     let updatedTo: string | null = null
     const gated: { gate?: InstallAccountGate } = {}
+    let confirmed = false
     try {
       const completed = await toolbox.run(tool, `正在安装 ${target}`, async () => {
         let outcome: Awaited<ReturnType<typeof toolsApi.updateMacDesktopApp>>
@@ -95,14 +97,18 @@ export function useDesktopAppUpdate(options: DesktopAppUpdateOptions) {
           ? outcome.result.action === 'updated' ? outcome.result.installedVersion : null
           : outcome.status.version && outcome.status.version !== before ? outcome.status.version : null
         // 重新检测也留在同一个任务里：任务一结束卡片就回落到更新前的快照，版本号会先退回旧的（同 install）。
-        await refresh(tool).catch(() => undefined)
+        if (!epoch() || !mounted.current) return
+        const status = tool === 'codexDesktop' ? await toolbox.checkInstalled(tool) : await toolbox.checkExternalInstalled(tool)
+        confirmed = Boolean(status)
       }, {
         cancel: () => tool === 'codexDesktop' ? toolsApi.cancelInstall(tool) : toolsApi.cancelExternalInstall(tool),
-        notice: { updating: true, unfinished: () => Boolean(gated.gate) },
+        notice: { updating: true, unfinished: () => Boolean(gated.gate) || !confirmed || !updatedTo },
       })
       // 没关它，也就不用帮它重新打开。
       if (gated.gate) { if (mounted.current) onInstallGate(gated.gate); return }
-      if (completed && updatedTo && mounted.current && epoch()) toast.show(desktopUpdatedMessage(tool, updatedTo), 'ok')
+      if (!completed || !mounted.current || !epoch()) return
+      if (!confirmed) { toast.show(installCheckPending, 'warn'); return }
+      if (updatedTo) toast.show(desktopUpdatedMessage(tool, updatedTo), 'ok')
     } catch (cause) {
       if (!mounted.current) return
       await refresh(tool).catch(() => undefined)
@@ -116,7 +122,8 @@ export function useDesktopAppUpdate(options: DesktopAppUpdateOptions) {
       if (mounted.current) setTargets((current) => withoutDesktopTool(current, tool))
     }
     // 星芒关掉的才帮它开；没更新成、旧版还开着的不用开。
-    if (closeRunning && mounted.current && !await runningNow(tool, true)) reopen(tool)
+    if (!closeRunning || !mounted.current || !epoch()) return
+    if (!await runningNow(tool, true) && mounted.current && epoch()) reopen(tool)
   }
 
   /** 卡片上的「看原因」：把那次的错误框再打开。 */

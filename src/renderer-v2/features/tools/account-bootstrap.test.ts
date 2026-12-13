@@ -26,6 +26,7 @@ import {
   type AccountBootstrapProgress,
   type AccountBootstrapResult,
 } from './account-bootstrap'
+import { idleOnlineResync, noteBootstrapOutcome } from './online-resync'
 import { networkFailureMessages } from '../../../../electron/network-failure'
 import { relayProviderBaseUrls } from '../../../../electron/relay-sites'
 import type { ActiveProviderId } from '../../../../electron/catalog'
@@ -87,6 +88,31 @@ const config = (): AppConfigSummary => ({
 const settings: AppSettingsV2 = { version: 2, workspace: 'C:\\work', theme: 'light', checkUpdatesOnStartup: false, runDiagnosticsOnStartup: false }
 
 describe('account managed Key bootstrap', () => {
+  it('keeps a native configuration conflict through login, named rewrite and verification', () => {
+    const current = config()
+    const warning = '请核对 allowed_models'
+    current.providers.grok = { ...missing(), exists: true, configurationConflict: warning }
+    const snapshot = system(['grok'])
+    for (const mode of ['login', 'rewrite'] as const) {
+      const plan = accountBootstrapPlan(snapshot, current, settings, mode, null, [], ['grok'])
+      expect(plan.targets).toEqual([])
+      expect(plan.skipped).toContainEqual({ provider: 'grok', reason: 'unknown', message: warning })
+    }
+    expect(configurationFailure(current, 'grok')).toBe(warning)
+  })
+
+  it('does not describe a custom provider as official just because ChatGPT tokens or a prior preference remain', () => {
+    const current = config()
+    current.providers.codex = { ...missing(), exists: true, codexAuthMode: 'chatgpt', codexCustomProvider: true }
+    current.providers.claude = { ...missing(), exists: true, claudeCustomCredential: true }
+    for (const mode of ['login', 'rewrite'] as const) {
+      const plan = accountBootstrapPlan(system(['codex', 'claude']), current,
+        { ...settings, officialProviders: ['codex', 'claude'] }, mode, null, [], ['codex', 'claude'])
+      expect(plan.targets).toEqual([])
+      expect(plan.skipped.map((item) => item.reason)).toEqual(['unknown', 'unknown'])
+    }
+  })
+
   it('includes Codex when only Desktop is installed and preserves official and third-party sources', () => {
     const snapshot = system(['claude', 'gemini', 'grok'])
     snapshot.desktopApps.codex = { ...snapshot.desktopApps.codex, installed: true, appVersion: '1.0.0' }
@@ -147,6 +173,9 @@ describe('account managed Key bootstrap', () => {
     const result = await bootstrapAccountTools(api, 17, () => undefined, 'rewrite', ['claude'], storage)
     expect(result.configured).toEqual(['claude'])
     expect(configure).toHaveBeenCalledWith(expect.objectContaining({ providers: ['claude'], intent: 'explicit' }))
+    expect(configure).not.toHaveBeenCalledWith(expect.objectContaining({ confirmExpiredReplacement: true }))
+    await bootstrapAccountTools(api, 17, () => undefined, 'rewrite', ['claude'], storage, undefined, undefined, undefined, true)
+    expect(configure).toHaveBeenLastCalledWith(expect.objectContaining({ providers: ['claude'], intent: 'explicit', confirmExpiredReplacement: true }))
   })
 
   it('syncs first, writes every installed missing provider except the retired Gemini CLI, and verifies the readback', async () => {
@@ -232,7 +261,37 @@ describe('account managed Key bootstrap', () => {
     expect(result.networkBlockedByCertificate).toBe(expected)
   })
 
-  it('does not report networkBlocked when a non-network warning rides along with a network failure', async () => {
+  it.each([
+    ['ETIMEDOUT', '分组不可用', true],
+    ['', 'ETIMEDOUT', false],
+    ['分组不可用', 'ETIMEDOUT', false],
+  ] as const)('registers online retry for installed Codex (%s) independently of missing Grok (%s)', async (failure, missing, expected) => {
+    const current = config()
+    const api: AccountBootstrapBridge = {
+      getAccountSession: async () => ({ authenticated: true, account: { userId: 17, username: 'member', quota: 0, usedQuota: 0, group: 'default', role: 1 } }),
+      syncManagedCliKeys: vi.fn(async () => ({ ready: [], failed: [
+        { provider: 'codex' as const, group: 'group', message: 'ETIMEDOUT' },
+        { provider: 'grok' as const, group: 'group', message: missing },
+      ] })),
+      scanSystem: async () => system(['codex']),
+      getSettings: async () => settings,
+      getConfig: async () => structuredClone(current),
+      configureManagedCliKeys: vi.fn(async () => {
+        if (failure) return { configured: [], failed: [{ provider: 'codex' as const, message: failure }] }
+        current.providers.codex = { ...current.providers.codex, exists: true, hasApiKey: true, matchesRelay: true,
+          actualBaseUrl: current.providers.codex.baseUrl, model: 'model', configurationOwnership: 'account' }
+        return { configured: ['codex' as const], failed: [] }
+      }),
+    }
+    const result = await bootstrapAccountTools(api, 17, undefined, 'login', undefined, memoryStorage())
+    expect(noteBootstrapOutcome(idleOnlineResync(), 'account', { result }).scope).toBe(expected ? 'account' : null)
+    expect(result.failed).toHaveLength(failure ? 1 : 0)
+    await bootstrapAccountTools(api, 17, undefined, 'rewrite', ['codex'], memoryStorage())
+    expect(api.syncManagedCliKeys).toHaveBeenCalledTimes(1)
+    expect(api.configureManagedCliKeys).toHaveBeenLastCalledWith(expect.objectContaining({ providers: ['codex'] }))
+  })
+
+  it('does not report networkBlocked when two installed tools have mixed failures', async () => {
     const current = config()
     const api: AccountBootstrapBridge = {
       getAccountSession: vi.fn(async () => ({ authenticated: true, account: { userId: 17, username: 'member', quota: 0, usedQuota: 0, group: 'default', role: 1 } })),
@@ -243,10 +302,13 @@ describe('account managed Key bootstrap', () => {
           { provider: 'codex' as ProviderId, group: 'group', message: '当前分组未返回可用模型' },
         ],
       })),
-      scanSystem: vi.fn(async () => system(['claude'])),
+      scanSystem: vi.fn(async () => system(['claude', 'codex'])),
       getSettings: vi.fn(async () => settings),
       getConfig: vi.fn(async () => structuredClone(current)),
-      configureManagedCliKeys: vi.fn(async () => ({ configured: [], failed: [{ provider: 'claude' as ProviderId, message: networkFailureMessages.dns }] })),
+      configureManagedCliKeys: vi.fn(async () => ({ configured: [], failed: [
+        { provider: 'claude' as ProviderId, message: networkFailureMessages.dns },
+        { provider: 'codex' as ProviderId, message: '当前分组未返回可用模型' },
+      ] })),
     }
 
     await expect(
@@ -358,6 +420,21 @@ describe('account managed Key bootstrap', () => {
       const quiet = await bootstrapAccountTools({ ...api, syncManagedCliKeys: vi.fn(async () => summary) }, 17, undefined, 'restore', undefined, memoryStorage())
       expect('imageToolInstalled' in quiet).toBe(false)
     }
+  })
+
+  it('does not register an online retry when only missing Grok times out', async () => {
+    const api: AccountBootstrapBridge = {
+      getAccountSession: async () => ({ authenticated: true, account: { userId: 17, username: 'member', quota: 0, usedQuota: 0, group: 'default', role: 1 } }),
+      syncManagedCliKeys: async () => ({ ready: [], failed: [{ provider: 'grok', group: 'group', message: 'ETIMEDOUT' }] }),
+      scanSystem: async () => system([]),
+      getSettings: async () => settings,
+      getConfig: async () => config(),
+      configureManagedCliKeys: vi.fn(),
+    }
+    const result = await bootstrapAccountTools(api, 17, undefined, 'restore', undefined, memoryStorage())
+    expect(result.networkBlocked).toBe(false)
+    expect(result.warnings).toEqual([])
+    expect(api.configureManagedCliKeys).not.toHaveBeenCalled()
   })
 
   it('keeps key sync failures of tools that are not installed off the home banner', async () => {
@@ -773,6 +850,16 @@ describe('account managed Key bootstrap', () => {
     // 参数为空（而不是 true）才不会清掉主进程的 npm 最新版与网络位置缓存。
     expect(scanSystem.mock.calls[0]).toEqual([])
   })
+  it('binds the first read to the login site even if the numeric id is identical', async () => {
+    const syncManagedCliKeys = vi.fn()
+    const api = {
+      getAccountSession: async () => ({ authenticated: true, siteId: 'solov-api', account: { userId: 17 } }),
+      getConfig: async () => config(), syncManagedCliKeys,
+    } as unknown as AccountBootstrapBridge
+    await expect(bootstrapAccountTools(api, 17, undefined, 'login', undefined, null, 'solov')).rejects.toThrow('账号已变化')
+    expect(syncManagedCliKeys).not.toHaveBeenCalled()
+  })
+
   it('rejects the same numeric user id when its platform changes during Key preparation', async () => {
     let reads = 0
     const configure = vi.fn()
@@ -884,6 +971,35 @@ describe('account key changes before the startup scan finishes', () => {
 
     expect(progress.find((entry) => entry.phase === 'inspecting')?.connectedKeyChanges).toEqual([])
     expect(api.configureManagedCliKeys).not.toHaveBeenCalled()
+  })
+
+  it('names only the planned targets and counts shared Codex settings once', async () => {
+    const progress: AccountBootstrapProgress[] = []
+    const scan = system([])
+    scan.desktopApps.codex.installed = true
+    const api: AccountBootstrapBridge = {
+      getAccountSession: async () => ({ authenticated: true, account: { userId: 17, username: 'member', quota: 0, usedQuota: 0, group: 'default', role: 1 } }),
+      syncManagedCliKeys: async () => ({ ready: [], failed: [] }),
+      scanSystem: async () => scan,
+      getSettings: async () => settings,
+      getConfig: async () => config(),
+      configureManagedCliKeys: vi.fn(async () => ({ configured: [], failed: [] })),
+    }
+    async function run() {
+      progress.length = 0
+      await bootstrapAccountTools(api, 17, item => progress.push(item), 'login', undefined, memoryStorage())
+      expect(progress.filter(p => p.phase !== 'configuring').every(p => !p.label.includes('写入'))).toBe(true)
+      return progress.find(p => p.phase === 'configuring')?.label
+    }
+    expect(await run()).toBe('正在为 Codex 桌面端写入密钥')
+    expect(progress.find(p => p.phase === 'verifying')?.label).toBe('正在复核 Codex 桌面端的配置')
+    scan.clis.codex.installed = true
+    expect(await run()).toBe('正在为 Codex 桌面端和 CLI 写入共用密钥')
+    scan.clis.claude.installed = true
+    expect(await run()).toMatch(/Claude Code、Codex（桌面端和 CLI）/)
+    scan.clis.claude.installed = scan.desktopApps.codex.installed = scan.clis.codex.installed = false
+    expect(await run()).toBeUndefined()
+    expect(api.configureManagedCliKeys).toHaveBeenCalledTimes(3)
   })
 
   it('leaves the answer open on a login, which rewrites connected tools too', async () => {
@@ -1207,7 +1323,7 @@ describe('a chosen account key on a line change', () => {
 
     expect(api.configureManagedCliKeys).toHaveBeenCalledWith({
       providers: ['codex'],
-      preferredModels: { claude: 'kept-model', codex: 'kept-model' },
+      preferredModels: { codex: 'kept-model' },
     })
   })
 })
@@ -1423,6 +1539,79 @@ describe('account keys left unwritten by an earlier round', () => {
     return { current, api }
   }
 
+  function historicalClaude(matched: boolean) {
+    const url = relayProviderBaseUrls('solov-api', 'primary').claude
+    return { ...owned(matched, !matched), baseUrl: url, actualBaseUrl: url }
+  }
+
+  it.each(['preview', 'scan'] as const)('stops a stale login or named key replacement during %s even for the same account', async step => {
+    const { api, current } = fixture({ ready: ready('codex'), failed: [] }, async () => ({ configured: ['codex'], failed: [] }))
+    let live = true
+    if (step === 'preview') vi.mocked(api.getConfig).mockImplementationOnce(async () => { live = false; return current })
+    else vi.mocked(api.scanSystem).mockImplementationOnce(async () => { live = false; return system(['codex']) })
+    const named = step === 'scan'
+    await expect(bootstrapAccountTools(api, 17, undefined, named ? 'rewrite' : 'login', named ? ['codex'] : undefined,
+      null, 'solov', undefined, () => live)).rejects.toThrow('账号已变化')
+    expect(api.syncManagedCliKeys).not.toHaveBeenCalled()
+    expect(api.configureManagedCliKeys).not.toHaveBeenCalled()
+  })
+
+  it('keeps a paid check away from a foreign address and cancels an earlier scan even if the same user returns', async () => {
+    const { current, api } = fixture({ ready: [], failed: [] }, async () => ({ configured: ['claude'], failed: [] }))
+    vi.mocked(api.getAccountSession).mockResolvedValue({ ...member, siteId: 'solov-api' })
+    const check = { kind: 'activate' as const, userId: 17 }
+    let active = true
+    const run = () => bootstrapAccountTools(api, 17, undefined, 'restore', undefined, null, 'solov-api', check, () => active)
+    expect((await run()).configured).toEqual([])
+    current.providers.claude = historicalClaude(true)
+    vi.mocked(api.scanSystem).mockImplementationOnce(async () => {
+      active = false
+      return system(['claude'])
+    })
+    await expect(run()).rejects.toThrow(/账号已变化/)
+    expect(api.configureManagedCliKeys).not.toHaveBeenCalled()
+    expect(api.syncManagedCliKeys).not.toHaveBeenCalled()
+  })
+
+  it('reports an unconfirmed subscription without touching the offline configuration and limits recovery to the matched tool', async () => {
+    const { current, api } = fixture({ ready: ready('claude', 'codex'), failed: [], subscriptionIssue: 'network' },
+      async () => ({ configured: [], failed: [], subscriptionCurrent: ['claude'] }))
+    current.providers.claude = historicalClaude(true)
+    current.providers.codex = owned(false)
+    vi.mocked(api.getAccountSession).mockResolvedValue({ ...member, siteId: 'solov-api' })
+    const result = await bootstrapAccountTools(api, 17, undefined, 'restore')
+    expect(api.configureManagedCliKeys).not.toHaveBeenCalled()
+    expect(result.networkBlocked).toBe(true)
+    expect(() => subscriptionSwitchResult(result)).toThrow(/订阅/)
+    const state = noteBootstrapOutcome(idleOnlineResync(), 'history', { result })
+    expect(state).toMatchObject({ providers: ['claude'], subscriptionCheck: { kind: 'restore', userId: 17 } })
+    const checked = await bootstrapAccountTools(api, 17, undefined, 'restore', state.providers, null, 'solov-api', state.subscriptionCheck)
+    expect(api.syncManagedCliKeys).toHaveBeenCalledTimes(1)
+    expect(api.configureManagedCliKeys).toHaveBeenCalledTimes(1)
+    expect(checked.subscriptionCurrent).toEqual(['claude'])
+    expect(checked.configured).toEqual([])
+  })
+
+  it('applies a paid subscription without full sync and requires a fresh account-key match after the write', async () => {
+    const { current, api } = fixture({ ready: [], failed: [] }, async () => ({ configured: ['claude'], failed: [] }))
+    current.providers.claude = historicalClaude(false)
+    current.providers.codex = owned(false)
+    vi.mocked(api.getAccountSession).mockResolvedValue({ ...member, siteId: 'solov-api' })
+    const check = { kind: 'activate' as const, group: 'Claude 包月', userId: 17 }
+    const run = () => bootstrapAccountTools(api, 17, undefined, 'restore', undefined, null, 'solov-api', check)
+    expect(() => subscriptionSwitchResult(undefined)).toThrow(/核对/)
+    const stale = await run()
+    expect(() => subscriptionSwitchResult(stale)).toThrow(/核对/)
+    current.providers.claude = historicalClaude(true)
+    expect(subscriptionSwitchResult(await run())).toEqual(['claude'])
+    expect(api.syncManagedCliKeys).not.toHaveBeenCalled()
+    expect(api.configureManagedCliKeys).toHaveBeenCalledTimes(2)
+    expect(api.configureManagedCliKeys).toHaveBeenCalledWith(expect.objectContaining({ providers: ['claude'], subscriptionCheck: check }))
+    vi.mocked(api.getAccountSession).mockResolvedValue({ ...member, siteId: 'solov' })
+    await expect(run()).rejects.toThrow(/账号/)
+    expect(api.configureManagedCliKeys).toHaveBeenCalledTimes(2)
+  })
+
   it('flags an owned connected config still holding a key the cache replaced', () => {
     const current = config()
     current.providers.claude = owned(false, true)
@@ -1526,7 +1715,6 @@ describe('account keys left unwritten by an earlier round', () => {
   })
 
   it('keeps saying nothing changed when no connected key had to move', () => {
-    expect(subscriptionSwitchResult(undefined)).toEqual([])
     expect(subscriptionSwitchResult({})).toEqual([])
     expect(subscriptionSwitchResult({ regrouped: [] })).toEqual([])
   })

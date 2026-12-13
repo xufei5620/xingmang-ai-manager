@@ -24,10 +24,11 @@ import {
   resolveDarwinGrokCanonicalSelection,
   stageDarwinGrokCanonicalSelection,
 } from './macos-grok'
-import { resolveNpmHomeDirectory, resolveUserNpmrcPath } from './npm-user-prefix'
+import { resolveNpmHomeDirectory, resolveSameUserNpmPrefix, resolveUserNpmrcPath } from './npm-user-prefix'
 import { sameLocalPathIdentity } from './path-identity'
 import { stageVerifiedNativeCli } from './trusted-native-cli'
 import { isNewerVersion } from './versions'
+import { inspectWindowsExecutableMachine } from './windows-processor'
 import type { WindowsCliExecutionMode } from './windows-elevation'
 
 export type CliInstallSource = 'npm' | 'native'
@@ -59,6 +60,7 @@ export interface CliInstallation {
 }
 
 export interface ResolveCliInstallationOptions {
+  windowsExecutionMode?: WindowsCliExecutionMode
   env?: NodeJS.ProcessEnv
   executablePath?: string | null
   npmExecutable?: string | null
@@ -302,7 +304,7 @@ function isFile(filePath: string): boolean {
  * macOS and Linux. Its postinstall replaces that placeholder with the native
  * Mach-O/ELF binary. Do not infer the interpreter from the suffix alone.
  */
-function isPosixNativeExecutable(filePath: string): boolean {
+export function isPosixNativeExecutable(filePath: string): boolean {
   let handle: number | null = null
   try {
     handle = fs.openSync(filePath, 'r')
@@ -633,12 +635,40 @@ export async function resolveCliInstallation(
     ?? await findNpmExecutable(env, commands)
   const npmGlobalRoot = options.npmGlobalRoot
     ?? await resolveNpmGlobalRoot(npmExecutable, env, options.queryNpmRoot)
+  // commandEnvironment 把 APPDATA/npm 补在原 PATH 前。只纠正这个兜底项，
+  // 不抢显式命令、托管目录或其他来源的位置。只选有对应启动器和包清单的前缀。
+  if (platform === 'win32' && options.windowsExecutionMode === 'same-user' && !options.executablePath
+    && (provider === 'claude' || provider === 'codex') && env.APPDATA
+    && equivalentPath(path.dirname(commands[0]), path.join(env.APPDATA, 'npm'), platform)) {
+    const configured = await resolveSameUserNpmPrefix({ env, platform })
+    const prefix = configured?.prefix ?? npmPrefixFromGlobalRoot(npmGlobalRoot)
+    const shim = prefix && commands.find(file => path.basename(file).toLowerCase() === provider + '.cmd'
+      && equivalentPath(path.dirname(file), prefix, platform))
+    if (shim && prefix && verifiedPackageRoot(packagePath(path.join(prefix, 'node_modules'), cliCatalog[provider].packageName), cliCatalog[provider].packageName)) {
+      commands.splice(commands.indexOf(shim), 1)
+      commands.unshift(shim)
+    }
+  }
+  // 普通权限换装失败后 npm 可能只留下清单或启动脚本。不能把仍在的原生入口配上那份残包的版本。
+  const nativeClaude = provider === 'claude' && platform === 'win32' && !options.executablePath
+    ? commands.find(command => nativeInstallBinDirectories(env, platform).some(directory =>
+      equivalentPath(command, path.join(directory, 'claude.exe'), platform)))
+    : undefined
+  let fallbackCommand = commands[0]
   for (const candidate of packageRootCandidates(provider, commands, env, npmGlobalRoot, platform)) {
     const packageRoot = verifiedPackageRoot(candidate, cliCatalog[provider].packageName)
     if (!packageRoot) continue
     const commandPath = closestCommandToPackage(commands, packageRoot, platform)
     const manifest = readManifest(packageRoot)
     const canonicalGlobalRoot = globalRootFromPackageRoot(packageRoot, cliCatalog[provider].packageName)
+    if (nativeClaude) {
+      const entry = packageBinPath(packageRoot, provider)
+      const shim = path.join(path.dirname(canonicalGlobalRoot), 'claude.cmd')
+      if (!entry || !isFile(shim) || (path.extname(entry).toLowerCase() === '.exe' && !await inspectWindowsExecutableMachine(entry))) {
+        fallbackCommand = nativeClaude
+        continue
+      }
+    }
     const reportedGlobalRoot = npmGlobalRoot && sameLocalPathIdentity(npmGlobalRoot, canonicalGlobalRoot)
       ? npmGlobalRoot
       : canonicalGlobalRoot
@@ -654,7 +684,7 @@ export async function resolveCliInstallation(
     }
   }
 
-  const commandPath = commands[0]
+  const commandPath = fallbackCommand
   let installDirectory: string
   try {
     installDirectory = fs.realpathSync.native?.(path.dirname(commandPath))
@@ -886,6 +916,7 @@ export async function resolveCliCommand(
   const env = commandEnvironment(envInput)
   const platform = options.platform ?? process.platform
   const installation = await resolveCliInstallation(provider, {
+    windowsExecutionMode,
     env,
     platform,
     ...(options.executablePath !== undefined ? { executablePath: options.executablePath } : {}),

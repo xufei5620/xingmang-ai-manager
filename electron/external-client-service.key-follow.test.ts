@@ -17,7 +17,7 @@ describe('Claude Desktop follows the key 星芒 replaced in Claude Code (#1113)'
   type AccountService = Parameters<typeof configureManagedClis>[0]
 
   // 账号后端：Claude Code 那一组签出来是新那把，别的工具各给一把不相干的。历史账号另外买了 Claude 包月。
-  function accountService(site: 'solov' | 'solov-api', subscribed = false): AccountService {
+  function accountService(site: 'solov' | 'solov-api', subscribed = false, endsAt = '2999-01-01T00:00:00Z'): AccountService {
     const claudeGroup = subscribed ? subscriptionGroup : resolveManagedCliKeyProfiles(site).claude.group
     return {
       getSessionState: () => ({ authenticated: true, account: { userId: 17 } }),
@@ -29,7 +29,7 @@ describe('Claude Desktop follows the key 星芒 replaced in Claude Code (#1113)'
         getSubscriptionSelf: async () => ({
           billingPreference: null, allSubscriptions: [],
           activeSubscriptions: subscribed ? [{ id: 1, planId: 1, status: 'active', source: 'sub2api', groupName: subscriptionGroup,
-            amountTotal: null, amountUsed: null, startedAt: '', endsAt: '', nextResetAt: null }] : [],
+            amountTotal: null, amountUsed: null, startedAt: '', endsAt, nextResetAt: null }] : [],
         }),
         listUsableGroups: async () => [
           ...(['claude', 'codex', 'grok'] as const).map((provider) => ({ name: resolveManagedCliKeyProfiles(site)[provider].group, description: '', ratio: 1,
@@ -111,6 +111,19 @@ describe('Claude Desktop follows the key 星芒 replaced in Claude Code (#1113)'
     await followed(f)
     expect(desktopKeyOf(file)).toBe(newKey)
     expect(fs.readFileSync(file, 'utf8')).toBe(before.replace(`"${oldKey}"`, `"${newKey}"`))
+  })
+
+  it('does not replace a working desktop key when an active subscription has no expiry', async () => {
+    const f = fixture({ site: 'solov-api', managedKeys: true })
+    const { file, before } = await connectBoth(f)
+    const account = accountService('solov-api', true, '')
+    const outcome = await configureManagedClis(account, f.service, ['claude'], {}, false, f.keyStore!, 'merge', 'automatic')
+    expect(outcome.subscriptionIssue).toBe('unknown')
+    expect(account.provisionCliKey).not.toHaveBeenCalled()
+    await f.service.scanExternalClients(true)
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+    expect(f.routeTimers).toEqual([])
+    expect(keyLogs(f)).toEqual([])
   })
 
   it.each(['solov', 'solov-api'] as const)('waits for a running Claude Desktop to quit on %s, then follows by itself', async (site) => {
@@ -206,10 +219,16 @@ describe('Claude Desktop follows the key 星芒 replaced in Claude Code (#1113)'
       ? Response.json({ id: 'msg', type: 'message', role: 'assistant', model: selectedModel, content: [], stop_reason: 'max_tokens' })
       : Response.json({ data: new Headers(init?.headers).get('authorization')?.includes(newKey) ? [{ id: selectedModel }] : [{ id: selectedModel }, { id: haiku }] }))
     const { file } = await connectBoth(f)
+    const messages = () => f.relayFetch.mock.calls.filter(([url]) => String(url).endsWith('/v1/messages'))
+    expect(messages()).toHaveLength(0)
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).inferenceModels).toEqual([selectedModel])
+    await f.service.configureExternalTool('claudeDesktop', { apiKey: oldKey, model: selectedModel }, undefined, 'configured', { confirmExtraModels: true })
+    expect(messages()).toHaveLength(1)
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).inferenceModels).toEqual([{ name: selectedModel }, { name: haiku }])
 
     await revokeClaudeCodeKey(f)
     await followed(f)
+    expect(messages()).toHaveLength(1)
     expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toMatchObject({ inferenceGatewayApiKey: newKey, inferenceModels: [{ name: selectedModel }] })
     expect(keyLogs(f)).toEqual([['info', 'config', 'external-client.key.followed', expect.any(String),
       { tool: 'claudeDesktop', route: 'primary', unsupportedModels: [haiku] }]])

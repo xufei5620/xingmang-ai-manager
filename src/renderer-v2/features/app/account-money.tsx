@@ -3,6 +3,7 @@ import type { AccountSessionState } from '../../../../electron/ipc-contract'
 import type { UsableSubscription } from '../../../../electron/subscription-summary'
 import type { AccountSummary } from '../account/AccountOverview'
 import { BalanceTierProvider } from '../../ui'
+import { useSharedSubscription } from './balance-context'
 import { balanceTier, type BalanceRunway } from './balance-runway'
 import type { AccountBalanceSnapshot, AccountBalanceStore } from './balance-store'
 import type { ToolsApi } from './runtime-context'
@@ -36,6 +37,7 @@ interface AccountMoneyProviderProps {
  * children 是根组件那一次就画好的，原样留着。
  */
 export function AccountMoneyProvider({ store, toolsApi, session, scope, subscription, subscriptionUnknown, children }: AccountMoneyProviderProps) {
+  const shared = useSharedSubscription()
   const balanceScope = session.authenticated ? scope : null
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
   const balanceState: AccountBalanceSnapshot = snapshot.scope === balanceScope
@@ -43,7 +45,7 @@ export function AccountMoneyProvider({ store, toolsApi, session, scope, subscrip
     : { scope: balanceScope, balance: null, loading: false, updatedAt: null, error: null, reads: 0, networkFailures: 0 }
   const { balanceAmount, runway, accountSummary } = useBalanceWatch({ toolsApi, session, scope, balanceState, subscription, subscriptionUnknown })
   return <AccountMoneyContext.Provider value={{ balanceState, balanceAmount, runway, accountSummary }}>
-    <BalanceTierProvider value={balanceTier(balanceAmount, subscription, subscriptionUnknown)}>{children}</BalanceTierProvider>
+    <BalanceTierProvider value={balanceState.error || shared?.subscriptionOnly ? 'neutral' : balanceTier(balanceAmount, subscription, subscriptionUnknown)}>{children}</BalanceTierProvider>
   </AccountMoneyContext.Provider>
 }
 

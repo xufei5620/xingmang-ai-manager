@@ -66,7 +66,35 @@ export function resolveInterruptibleInstallTask(
  * 画布出图在主进程里，宿主自己看。交给服务端在生成的视频不算：重开以后会接着取回来。
  * 「立即重启」电脑停下的也是这几样，用同一句问（confirmWindowsRestartWork）。
  */
-export type UnfinishedRestartWork = RendererRestartWork | 'canvas'
+export type UnfinishedRestartWork = RendererRestartWork | 'canvas' | 'image' | 'configuration'
+
+/** 用户已经同意中断的工作不再重复问。预告、保存期间新开始的工作不能沿用先前的同意。 */
+export function watchForNewRestartWork(
+  readWork: () => readonly (UnfinishedRestartWork | 'payment')[],
+  readQueue: () => InstallationQueueSnapshot,
+): () => boolean {
+  function installs() {
+    const snapshot = readQueue()
+    return [...snapshot.activeKeys, ...snapshot.pendingKeys].filter(key => describeInstallTask(key) !== null)
+  }
+  const work = new Set(readWork())
+  const tools = new Set(installs())
+  return () => readWork().some(kind => !work.has(kind)) || installs().some(key => !tools.has(key))
+}
+
+/** 停止等待后主进程可能还在收已付费的图。服务端已受理、重开能接着取的视频不算。 */
+export function collectRestartWork(input: {
+  renderer: readonly RendererRestartWork[]
+  image: boolean
+  canvas: boolean
+  configuration: boolean
+}): UnfinishedRestartWork[] {
+  const work: UnfinishedRestartWork[] = [...input.renderer]
+  if (input.image && !work.includes('chat') && !work.includes('video-image')) work.push('image')
+  if (input.canvas) work.push('canvas')
+  if (input.configuration) work.push('configuration')
+  return work
+}
 
 // 顺序和单子上那句一样；只列真在跑的那几样。
 const unfinishedRestartWorkPhrases: ReadonlyArray<readonly [UnfinishedRestartWork, string]> = [
@@ -75,6 +103,8 @@ const unfinishedRestartWorkPhrases: ReadonlyArray<readonly [UnfinishedRestartWor
   // 分镜图跟对话出图走同一份出图服务，停了不收，钱可能已经扣了（yoyo 2026-12-09 同意「分镜图也问」）。
   ['video-image', '视频剪辑仍在生成分镜图片'],
   ['canvas', '画布仍在生成'],
+  ['image', '仍在接收生成的图片'],
+  ['configuration', '工具或客户端配置尚未完成'],
 ]
 
 export interface UnfinishedRestartWorkPrompt {
@@ -97,7 +127,9 @@ export function buildUnfinishedRestartWorkPrompt(running: Iterable<UnfinishedRes
   return {
     kinds: listed.map(([kind]) => kind),
     message: '仍有任务未完成',
-    detail: `${sentence}。现在重启将停止这些任务，生成中的图片可能已产生扣费。`,
+    detail: present.size === 1 && present.has('configuration')
+      ? '工具或客户端配置尚未完成。现在重启会中断配置，建议等待完成。'
+      : `${sentence}。现在重启将停止这些任务，生成中的图片可能已产生扣费。`,
     buttons: ['等待完成', '仍然重启'],
   }
 }
@@ -175,8 +207,13 @@ export interface ChatReplyQuitPrompt {
  * 出图时退出同样会中断、钱可能已经扣了，所以字里带上出图和扣费，跟重启那一问说法一致
  * （yoyo 2026-12-09 同意「退出提示补出图」）。
  */
-export function buildChatReplyQuitPrompt(running: Iterable<UnfinishedRestartWork>): ChatReplyQuitPrompt | null {
+export function buildChatReplyQuitPrompt(running: Iterable<UnfinishedRestartWork>, relaunch = false): ChatReplyQuitPrompt | null {
   const present = new Set(running)
+  if (relaunch) {
+    const restart = buildUnfinishedRestartWorkPrompt(present)
+    return restart && { message: restart.detail, buttons: restart.buttons }
+  }
+  if (present.has('image')) return { message: '仍在接收生成的图片。现在退出可能收不到图片，生成图片可能已产生扣费。', buttons: ['等待完成', '仍然退出'] }
   if (present.has('chat')) return { message: '对话仍在回复或生成图片，现在退出将中断本次生成，生成图片可能已产生扣费。', buttons: ['等待完成', '仍然退出'] }
   // 视频剪辑画分镜图：主进程跟着关，图收不回来，所以写「中止」（yoyo 2026-12-09 同意「分镜图也问」）。
   // 跟对话同时在跑时只问对话那一句，一次只弹一个框。

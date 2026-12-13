@@ -30,12 +30,11 @@ function tutorialWords(id: string): string {
 
 describe('the pieces of the create page that are its own', () => {
   // 名字和关键词照全面方案第 30 件方案甲（yoyo 11-28 回「功能名入口」）。
-  it('offers a film and the canvas under the examples as advanced creation, named the way the customer has seen elsewhere', () => {
+  it('distinguishes a new storyboard from opening the independent workshop', () => {
     const html = renderToStaticMarkup(<CreateStartCards video onVideo={nothing} onCanvas={nothing} />)
     expect(html).toContain('data-testid="create-start"')
-    expect(text(html)).toBe('进阶创作'
-      + '分镜视频分镜编写 · 分段生成 · 字幕合成'
-      + '无限画布多图组合 · 精修 · 模板 · 角色一致独立窗口')
+    expect(text(html)).toBe('分镜视频新建分镜，逐段剪辑'
+      + '创作工坊无限画布独立窗口')
     expect(html.indexOf('data-testid="create-card-video"')).toBeLessThan(html.indexOf('data-testid="create-card-canvas"'))
     // 两张卡都是按钮：键盘走得到、读屏念得出。
     expect(html.match(/<button type="button" class="create-card"/g)).toHaveLength(2)
@@ -46,10 +45,11 @@ describe('the pieces of the create page that are its own', () => {
     const html = renderToStaticMarkup(<CreateStartCards video clips onVideo={nothing} onCanvas={nothing} onClips={nothing} />)
     expect(html.match(/<button type="button" class="create-card"/g)).toHaveLength(3)
     expect(html.indexOf('data-testid="create-card-canvas"')).toBeLessThan(html.indexOf('data-testid="create-card-clips"'))
-    expect(text(html)).toContain('片段合成作品库片段 · 字幕 · 配乐本机合成，不产生费用')
+    expect(text(html)).toContain('片段合成本机合成，不产生费用')
     // 往外的箭头只说「另开一个窗口」：画布那张有，本机合成那张没有。
-    expect(html.match(/<small><svg/g)).toHaveLength(1)
-    expect(html).toContain('<small>本机合成，不产生费用</small>')
+    expect(html.match(/data-opens="true"/g)).toHaveLength(1)
+    expect(html).toMatch(/data-opens="true" data-testid="create-card-canvas"[^]*?<strong>创作工坊<svg/)
+    expect(html).toContain('<span class="create-card-detail">本机合成，不产生费用</span>')
     // 没人接这张卡的地方不出它，免得点了没反应。
     expect(renderToStaticMarkup(<CreateStartCards video clips onVideo={nothing} onCanvas={nothing} />)).not.toContain('create-card-clips')
     expect(renderToStaticMarkup(<CreateStartCards video clips={false} onVideo={nothing} onCanvas={nothing} onClips={nothing} />)).not.toContain('create-card-clips')
@@ -133,7 +133,7 @@ describe('the pieces of the create page that are its own', () => {
   it('says once that the three pages were merged, and nothing before that is decided or after it is closed', () => {
     const shown = renderToStaticMarkup(<CreateIntro state="shown" ready hasEarlierWork onDecide={nothing} onDismiss={nothing} />)
     expect(shown).toContain('data-testid="create-intro"')
-    expect(text(shown)).toBe('聊天、画布和视频剪辑已合并至此页历史对话、画布项目和视频草稿均已保留在左侧列表中。生成的图片和视频可在左下角「作品库」中查看。')
+    expect(text(shown)).toBe('聊天、画布和视频剪辑已合并至此页旧对话、画布和分镜保留在左侧，图片和视频收在「作品库」。')
     expect(shown).toContain('<button')
     expect(renderToStaticMarkup(<CreateIntro state="undecided" ready hasEarlierWork onDecide={nothing} onDismiss={nothing} />)).toBe('')
     expect(renderToStaticMarkup(<CreateIntro state="gone" ready hasEarlierWork onDecide={nothing} onDismiss={nothing} />)).toBe('')
@@ -147,8 +147,10 @@ describe('the pieces of the create page that are its own', () => {
     expect(words).toContain('「创作」中没有「分镜视频」？')
     expect(html).toContain('<strong>分镜视频</strong>')
     expect(words).not.toContain('左侧视频剪辑')
-    expect(tutorialWords('canvas')).toContain('左侧创作 › 无限画布 › 项目中心')
-    expect(html).toContain('<strong>无限画布</strong>')
+    expect(tutorialWords('canvas')).toContain('左侧创作 › 创作工坊 › 项目中心')
+    expect(html).toContain('<strong>创作工坊<svg')
+    expect(text(html)).toContain('创作工坊无限画布独立窗口')
+    expect(tutorialWords('canvas')).toContain('独立窗口打开无限画布')
     // 改名以前的卡名一处都不留，不然教程让客户去点一张页面上没有的卡。
     for (const old of ['做一条带字幕的短视频', '在画布中分步创作', '用已有片段合成视频']) {
       expect(tutorialWords('video')).not.toContain(old)
@@ -195,6 +197,7 @@ describe('opening a video project in the unified canvas studio (5A fallback)', (
     expect(html).toContain('data-testid="create-video-name"')
     expect(html).toContain('data-testid="create-video-open-canvas"')
     expect(text(html)).toContain('在创作工坊中打开')
+    expect(html).toContain('工坊未显示时间轴时，可回到「分镜视频」剪辑和合成')
     expect(html).toContain('data-testid="create-video-rename"')
     expect(html).toContain('data-testid="create-video-remove"')
 

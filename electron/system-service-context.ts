@@ -133,6 +133,9 @@ export function buildToolStatusFromSettled(result: PromiseSettledResult<ToolStat
  */
 export function sameNativeConfigSnapshot(before: NativeConfigInspection, current: NativeConfigInspection): boolean {
   return toolConfigIdentity(current) === toolConfigIdentity(before) && current.updatedAt === before.updatedAt && current.model === before.model
+    && current.configurationConflict === before.configurationConflict && current.matchesRelay === before.matchesRelay
+    && current.grokInstallerOnly === before.grokInstallerOnly && current.grokLoginMode === before.grokLoginMode
+    && current.codexCustomProvider === before.codexCustomProvider && current.claudeCustomCredential === before.claudeCustomCredential
 }
 
 const maximumModelResponseBytes = 1024 * 1024
@@ -160,12 +163,19 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   const projectInstructionsState = new ProjectInstructionsStateStore(path.join(serviceOptions.managerDataDirectory ?? store.dataDirectory, 'project-instructions'))
   const cliUpdateHistory = new CliUpdateHistoryStore(path.join(serviceOptions.managerDataDirectory ?? store.dataDirectory, 'cli-update-history'))
   const toolRouteFollow = createToolRouteFollowStore(path.join(serviceOptions.managerDataDirectory ?? store.dataDirectory, 'tool-route-follow'))
-  let configWriteQueue: Promise<unknown> = Promise.resolve()
-  function serializeConfigWrite<T>(operation: () => Promise<T>): Promise<T> {
-    const next = configWriteQueue.then(operation, operation)
-    configWriteQueue = next.catch(() => undefined)
-    return next
+  // 工具配置和外部客户端接管各排各的队。入队就计入重启检查，失败也要销账。
+  let pendingConfigWrites = 0
+  function createConfigWriteQueue() {
+    let tail: Promise<unknown> = Promise.resolve()
+    return function enqueue<T>(operation: () => Promise<T>): Promise<T> {
+      pendingConfigWrites += 1
+      const task = tail.then(operation, operation).finally(() => { pendingConfigWrites -= 1 })
+      tail = task.catch(() => undefined)
+      return task
+    }
   }
+  const serializeConfigWrite = createConfigWriteQueue()
+  const queueExternalConfigWork = createConfigWriteQueue()
   const codexEnv = serviceOptions.codexEnv
     ?? { ...process.env, CODEX_HOME: providerRoots.codexHome }
   const relayRouting = serviceOptions.relayEndpointRouting ?? createRelayEndpointRoutingSnapshot(store.read().relayEndpointIds)
@@ -180,17 +190,37 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
   }
   // The account's site remains live. An explicit line is frozen until restart; under "auto" the
   // line may move mid-run, so each write and probe reads it once and uses that line throughout.
-  const inspectNativeProviderConfig = (provider: ProviderId) =>
-    (serviceOptions.inspectProviderConfig ?? inspectProviderConfig)(
+  // 登录会先登记画图 MCP，再给已安装的命令行写账号。仅沿用这一次会话里亲眼见到的安装原件，
+  // 换站、重新登录、文件被改或旁边出现官方登录就失效；不把这份证明写进来源记录。
+  let unchangedGrokInstaller: ((file: string) => boolean) | undefined
+  function rememberGrokInstallerMcp(unchanged: (file: string) => boolean): void {
+    const owner = serviceOptions.getExternalClientAccountId?.()
+    const revision = serviceOptions.getExternalClientRevision?.()
+    if (!owner || revision === undefined) return
+    unchangedGrokInstaller = (file) => serviceOptions.getExternalClientAccountId?.() === owner
+      && serviceOptions.getExternalClientRevision?.() === revision && unchanged(file)
+  }
+
+  function inspectNativeProviderConfig(provider: ProviderId): NativeConfigInspection {
+    const current = (serviceOptions.inspectProviderConfig ?? inspectProviderConfig)(
       provider,
       providerRoots,
       activeRelaySite().providerBaseUrls,
     )
+    if (provider === 'grok' && unchangedGrokInstaller) {
+      const file = current.files[0]
+      if (file?.exists && !file.notUtf8 && !current.hasApiKey && !current.actualBaseUrl && !current.grokLoginMode
+        && unchangedGrokInstaller(file.path)) return { ...current, grokInstallerOnly: true }
+      unchangedGrokInstaller = undefined
+    }
+    return current
+  }
   const resolveVerifiedCliCommand = serviceOptions.resolveCliCommand ?? resolveCliCommand
   const launchLinuxTerminalForService = serviceOptions.launchLinuxTerminal ?? launchLinuxTerminal
   const launchCliPowerShellForService = serviceOptions.launchCliPowerShell ?? launchCliPowerShell
   const launchMacosTerminalForService = serviceOptions.launchMacosTerminal ?? launchMacosTerminal
-  const resolveCliInstallationForService = serviceOptions.resolveCliInstallation ?? resolveCliInstallation
+  const resolveCliInstallationForService: typeof resolveCliInstallation = serviceOptions.resolveCliInstallation
+    ?? ((provider, options) => resolveCliInstallation(provider, { ...options, windowsExecutionMode }))
   const findExecutableForService = serviceOptions.findExecutable ?? findExecutable
   const executeCommand = serviceOptions.runCommand ?? runCommand
   const detectMacosCodexApp = serviceOptions.macosCodexAppDetector ?? inspectMacosCodexApp
@@ -448,6 +478,7 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
     platform,
     executionMode: windowsExecutionMode,
     isManaged: isManagedNpmInstallation,
+    grokUserBin: platform === 'win32' && process.env.USERPROFILE ? path.win32.join(process.env.USERPROFILE, '.grok', 'bin') : undefined,
     ensureUserPath: serviceOptions.ensureWindowsUserPath,
     removeUserPath: serviceOptions.removeWindowsUserPath,
     ensureShellProfile: serviceOptions.ensureMacosShellProfile,
@@ -585,6 +616,17 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
 
   // 问中转这把密钥能用哪些型号：保存配置、打开前核对型号、外部客户端写配置都要问，共用这一份两分钟的缓存。
   const modelAccessCache = new Map<string, { expiresAt: number; models: string[] }>()
+  const modelProbes = new Map<string, Set<AbortController>>()
+
+  function modelCacheKey(site: RelaySite, apiKey: string): string {
+    return `${site.id}:${relayApiProbeBaseUrl(site)}:${modelAccessCacheKey(apiKey)}`
+  }
+
+  function invalidateKeyModels(apiKey: string): void {
+    const key = modelCacheKey(activeRelaySite(), apiKey.trim())
+    modelAccessCache.delete(key)
+    for (const probe of modelProbes.get(key) ?? []) probe.abort()
+  }
 
   async function fetchAvailableModels(
     apiKeyInput: string,
@@ -611,7 +653,7 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
     // model list fetched from the previous site must not validate a model
     // that then gets written into a config aimed at the new site.
     const activeSite = options.site ?? activeRelaySite()
-    const cacheKey = `${activeSite.id}:${relayApiProbeBaseUrl(activeSite)}:${modelAccessCacheKey(apiKey)}`
+    const cacheKey = modelCacheKey(activeSite, apiKey)
     const cached = options.bypassCache ? undefined : modelAccessCache.get(cacheKey)
     if (cached) {
       modelAccessCache.delete(cacheKey)
@@ -620,6 +662,9 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
     }
 
     const controller = new AbortController()
+    const probes = modelProbes.get(cacheKey) ?? new Set<AbortController>()
+    modelProbes.set(cacheKey, probes)
+    probes.add(controller)
     const timeout = setTimeout(() => controller.abort(), 12_000)
     // 写 Key 前查模型没过时，日志要记得出走的哪条线路、服务器回了什么（request-diagnostics.ts）。
     let diagnostics: RequestDiagnostics | null = null
@@ -633,6 +678,8 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
       })
       diagnostics = responseDiagnostics(response)
       const body = await readBoundedResponseText(response, maximumModelResponseBytes, '模型接口')
+      // Even a transport which returned after cancellation cannot repopulate the cache.
+      controller.signal.throwIfAborted()
       if (!response.ok) {
         // 维护、网关错误、防护层验证页：写入 Key 与 AI 对话都经过这一步，按「服务
         // 暂时不可用」说，免得渲染层把「服务返回 503」猜成 Key 或分组出了问题。
@@ -677,6 +724,8 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
       }
       throw error
     } finally {
+      probes.delete(controller)
+      if (!probes.size) modelProbes.delete(cacheKey)
       clearTimeout(timeout)
     }
   }
@@ -694,10 +743,13 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
     cliUpdateHistory,
     toolRouteFollow,
     serializeConfigWrite,
+    queueExternalConfigWork,
+    hasPendingToolConfigWrites: () => pendingConfigWrites > 0,
     codexEnv,
     relayRouting,
     activeRelaySite,
     providerRelaySite,
+    rememberGrokInstallerMcp,
     inspectNativeProviderConfig,
     resolveVerifiedCliCommand,
     launchLinuxTerminalForService,
@@ -753,6 +805,7 @@ export function createServiceContext(store: AppSettingsStore, serviceOptions: Sy
     scheduleToolRouteTimer,
     untouchedSince,
     fetchAvailableModels,
+    invalidateKeyModels,
   }
 }
 

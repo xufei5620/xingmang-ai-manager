@@ -460,6 +460,18 @@ describe('claude desktop code seed: putting it in place', () => {
     expect(JSON.stringify(detail)).toContain('SHA-512')
   })
 
+  it('finishes when the rejected metadata stream never finishes cancelling', async () => {
+    const f = seedFixture()
+    const cancel = vi.fn(() => new Promise<void>(() => undefined))
+    f.fetchMock.mockResolvedValueOnce(new Response(new ReadableStream({ cancel }), { status: 503 }))
+    const done = vi.fn()
+    const work = f.seeder.prepare(client()).then(done)
+    await vi.waitFor(() => expect(done).toHaveBeenCalledWith({ status: 'skipped', reason: 'metadata-failed' }), { interval: 5 })
+    await work
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(f.fetchMock).toHaveBeenCalledOnce()
+  })
+
   it('does not download at all without the official registry\'s SHA-512', async () => {
     const f = seedFixture({ metadataStatus: 503 })
     expect(await f.seeder.prepare(client())).toEqual({ status: 'skipped', reason: 'metadata-failed' })

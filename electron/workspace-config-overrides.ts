@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import * as TOML from '@iarna/toml'
+import { parseCodexToml } from './codex-config-syntax'
 import { parse as parseJsonc, type ParseError } from 'jsonc-parser'
 import { readBoundedUtf8FileSync } from './bounded-file'
 import type { ProviderId } from './catalog'
@@ -79,7 +79,7 @@ export interface WorkspaceOverrideContext {
   claudeManagedDirectory?: string
 }
 
-const MAX_SETTINGS_BYTES = 256 * 1024
+export const MAX_SETTINGS_BYTES = 256 * 1024
 const MAX_MANAGED_DROP_INS = 32
 // Codex 往上找到 git 根为止；Gemini 找 .env 一直到盘根。层数再深也不该超过这个，
 // 超了就当没找到，免得一个诡异的挂载点让打开卡住。
@@ -107,8 +107,32 @@ function normalizeUrl(value: string): string {
 
 export function truthySwitch(value: unknown): boolean {
   if (typeof value === 'boolean') return value
+  if (typeof value === 'number') return value !== 0
   const text = nonEmptyString(value).toLowerCase()
   return text !== '' && text !== '0' && text !== 'false' && text !== 'no' && text !== 'off'
+}
+
+// Windows 环境变量不分大小写。只返回固定名单中的键，不透传用户输入。
+function enabledClaudeBackends(env: Record<string, unknown>): string[] {
+  const enabled = new Set(Object.keys(env).filter((key) => truthySwitch(env[key])).map((key) => key.toUpperCase()))
+  return claudePlatformSwitches.filter((name) => enabled.has(name))
+}
+
+export function claudeUserBackendConflict(settings: Record<string, unknown> | null): string | undefined {
+  if (settings?.env === undefined) return undefined
+  if (!isRecord(settings.env)) return '无法安全读取 Claude Code 的 settings.json，请先备份文件并核对 env 的格式，再重新检测。'
+  const [key] = enabledClaudeBackends(settings.env)
+  return key ? 'Claude Code 的用户设置指定了其他云服务。需要切换时，请先备份 settings.json，再将 env 里的 ' + key + ' 设为 0，然后重新检测。' : undefined
+}
+
+export function claudeWorkspaceConflict(overrides: readonly WorkspaceConfigOverride[]): string | undefined {
+  const conflict = overrides.find((entry) => entry.provider === 'claude' && !entry.launchUnaffected)
+  if (!conflict) return undefined
+  const key = claudePlatformSwitches.find((name) => conflict.keys.includes(name))
+  const problem = conflict.unreadable ? '无法核对' : key ? '启用了 ' + key : '会覆盖连接或凭据'
+  return conflict.scope === 'managed'
+    ? 'Claude Code 的管理策略' + problem + '。请联系管理员确认，星芒不会修改管理策略。'
+    : 'Claude Code 的项目设置' + problem + '。请核对项目的 .claude 设置或更换项目文件夹。'
 }
 
 function parseJsonRecord(text: string): Record<string, unknown> | null {
@@ -145,9 +169,7 @@ export function claudeSettingsOverrideKeys(text: string, current: CurrentProvide
   // 头；中转收到两把密钥认哪把说不准，所以只算「可能」。
   const apiKey = nonEmptyString(env.ANTHROPIC_API_KEY)
   if (apiKey && apiKey !== current.apiKey) findings.push({ key: 'ANTHROPIC_API_KEY', severity: 'possible' })
-  for (const key of claudePlatformSwitches) {
-    if (key in env && truthySwitch(env[key])) findings.push({ key, severity: 'blocking' })
-  }
+  for (const key of enabledClaudeBackends(env)) findings.push({ key, severity: 'blocking' })
   if (nonEmptyString(parsed.apiKeyHelper)) findings.push({ key: 'apiKeyHelper', severity: 'possible' })
   return findings
 }
@@ -160,7 +182,7 @@ export function codexProjectOverrideKeys(text: string, current: CurrentProviderA
   if (current.codexAuthMode === 'chatgpt' || !current.apiKey) return []
   let parsed: Record<string, unknown>
   try {
-    parsed = TOML.parse(text) as Record<string, unknown>
+    parsed = parseCodexToml(text)
   } catch {
     return []
   }
@@ -287,8 +309,8 @@ type ReadOutcome = { state: 'missing' } | { state: 'unreadable' } | { state: 're
 function readSettingsFile(file: string): ReadOutcome {
   try {
     fs.lstatSync(file)
-  } catch {
-    return { state: 'missing' }
+  } catch (error) {
+    return { state: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable' }
   }
   try {
     return { state: 'read', text: readBoundedUtf8FileSync(file, MAX_SETTINGS_BYTES, '项目设置文件') }
@@ -338,13 +360,16 @@ function inspectClaude(workspace: string, context: WorkspaceOverrideContext): Wo
   const dropInDirectory = api.join(managedDirectory, 'managed-settings.d')
   let dropIns: string[] = []
   try {
-    dropIns = fs.readdirSync(dropInDirectory, { withFileTypes: true })
-      .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.json'))
-      .map((entry) => entry.name)
-      .sort()
-      .slice(0, MAX_MANAGED_DROP_INS)
-  } catch {
-    dropIns = []
+    const directory = fs.lstatSync(dropInDirectory)
+    if (directory.isSymbolicLink() || !directory.isDirectory()) throw new Error('管理策略目录无法核对')
+    const entries = fs.readdirSync(dropInDirectory, { withFileTypes: true })
+      .filter((entry) => entry.name.toLowerCase().endsWith('.json'))
+    if (entries.length > MAX_MANAGED_DROP_INS || entries.some((entry) => !entry.isFile())) throw new Error('管理策略文件无法核对')
+    dropIns = entries.map((entry) => entry.name).sort()
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') results.push({
+      provider: 'claude', scope: 'managed', file: dropInDirectory, keys: [], severity: 'possible', unreadable: true,
+    })
   }
   for (const name of dropIns) {
     const finding = inspectFile('claude', 'managed', api.join(dropInDirectory, name), evaluate)
@@ -361,15 +386,19 @@ function inspectClaude(workspace: string, context: WorkspaceOverrideContext): Wo
   return results
 }
 
+// 从项目文件夹往上，最近的选择优先。没有 Git 仓库时只看工作目录本身。
+export function codexProjectDirectories(workspace: string, platform: NodeJS.Platform): string[] {
+  const api = pathApi(platform)
+  const ancestors = ancestorDirectories(workspace, platform)
+  const gitRootIndex = ancestors.findIndex((directory) => entryExists(api.join(directory, '.git')))
+  return ancestors.slice(0, gitRootIndex === -1 ? 1 : gitRootIndex + 1)
+}
+
 function inspectCodex(workspace: string, context: WorkspaceOverrideContext): WorkspaceConfigOverride[] {
   const api = pathApi(context.platform)
-  const ancestors = ancestorDirectories(workspace, context.platform)
-  // 没有 git 仓库时 Codex 只读工作目录这一层；有就一直读到 git 根。
-  const gitRootIndex = ancestors.findIndex((directory) => entryExists(api.join(directory, '.git')))
-  const directories = gitRootIndex === -1 ? ancestors.slice(0, 1) : ancestors.slice(0, gitRootIndex + 1)
   const userConfig = api.join(context.codexHome, 'config.toml')
   const results: WorkspaceConfigOverride[] = []
-  for (const directory of directories) {
+  for (const directory of codexProjectDirectories(workspace, context.platform)) {
     const file = api.join(directory, '.codex', 'config.toml')
     if (samePath(file, userConfig, context.platform)) continue
     const finding = inspectFile('codex', 'project', file, (text) => codexProjectOverrideKeys(text, context.current))

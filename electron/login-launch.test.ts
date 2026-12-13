@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createLoginQuietPeriod,
+  createMainWindowReopen,
   hasLoginLaunchArgument,
   loginLaunchArgument,
   resolveLoginLaunch,
@@ -95,5 +96,22 @@ describe('createLoginQuietPeriod', () => {
     vi.advanceTimersByTime(1)
     expect(await settled(quiet.whenOver())).toBe(true)
     expect(ends).toEqual(['timeout'])
+  })
+})
+
+describe('main window reopen', () => {
+  it('coalesces early double clicks, then reuses only the main window without opening on its own', () => {
+    const open = createMainWindowReopen()
+    const show = vi.fn()
+    open.request()
+    open.request()
+    expect(show).not.toHaveBeenCalled()
+    open.ready(show)
+    expect(show).toHaveBeenCalledOnce()
+    open.request()
+    expect(show).toHaveBeenCalledTimes(2)
+    const quiet = createMainWindowReopen()
+    quiet.ready(show)
+    expect(show).toHaveBeenCalledTimes(2)
   })
 })

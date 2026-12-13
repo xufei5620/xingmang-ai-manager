@@ -1163,7 +1163,7 @@ describe('ProviderExtensionService native mutations', () => {
       const calls: string[][] = []
       const invoke: ProviderCliInvoker = vi.fn(async (_provider, argv) => {
         calls.push([...argv])
-        if (argv[0] === 'extensions') return '[]'
+        if (argv[0] === 'extensions' || argv[1] === 'list') return '[]'
         return ''
       })
       const service = new ProviderExtensionService({
@@ -1180,7 +1180,7 @@ describe('ProviderExtensionService native mutations', () => {
         mcp: { type: 'stdio', command: 'npx', args: userArgs },
       })
 
-      const argv = calls[0]!
+      const argv = calls.find(([group, verb]) => group === 'mcp' && verb === 'add')!
       const separator = argv.indexOf('--')
       expect(separator).toBeGreaterThan(-1)
       const tail = argv.slice(separator + 1)
@@ -1204,7 +1204,7 @@ describe('ProviderExtensionService native mutations', () => {
       const calls: string[][] = []
       const invoke: ProviderCliInvoker = vi.fn(async (_provider, argv) => {
         calls.push([...argv])
-        if (argv[0] === 'extensions') return '[]'
+        if (argv[0] === 'extensions' || argv[1] === 'list') return '[]'
         return ''
       })
       const service = new ProviderExtensionService({
@@ -1221,7 +1221,7 @@ describe('ProviderExtensionService native mutations', () => {
         mcp: { type: 'stdio', command: 'npx', args: ['-y', '@acme/server@1.2.3'] },
       })
 
-      const argv = calls[0]!
+      const argv = calls.find(([group, verb]) => group === 'mcp' && verb === 'add')!
       expect(argv.filter((entry) => entry === 'npx')).toHaveLength(1)
       for (const entry of argv) {
         expect(entry.toLowerCase()).not.toMatch(/^(?:cmd|cmd\.exe|powershell|powershell\.exe|\/c|\/k)$/)
@@ -2578,6 +2578,7 @@ describe('ProviderExtensionService scope-preserving mutations', () => {
     expect(calls.filter((call) => call.provider === 'codex')).toEqual([])
     expect(snapshot.warnings).toEqual([])
     expect(snapshot.capabilities.mcp.list).toBe(true)
+    expect(snapshot.capabilities.plugin).toMatchObject({ list: false, install: false, reason: expect.stringContaining('Codex CLI') })
     expect(snapshot.items.filter((item) => item.kind === 'mcp').map((item) => [item.id, item.scope, item.enabled, item.operations.uninstall]))
       .toEqual([
         ['files', 'user', false, true],
@@ -3222,5 +3223,77 @@ describe('Claude Code plugin catalog', () => {
     await expect(service.mutate({ provider: 'claude', kind: 'plugin', action: 'install', id: 'cc-plugin-privacy@builtin' }))
       .rejects.toThrow('当前 Provider 不支持该原生操作')
     expect(invoke).not.toHaveBeenCalled()
+  })
+})
+
+describe('MCP write guard', () => {
+  const input = { provider: 'claude', kind: 'mcp', action: 'install', scope: 'user', id: 'demo',
+    mcp: { type: 'http', url: 'https://new.example.test/mcp', headers: { 'X-Example': 'synthetic' } } } as const
+  it('backs up only a confirmed user entry, preserves neighbours and never reuses another account’s approval', async () => {
+    const home = temporaryDirectory()
+    const file = path.join(home, '.claude.json')
+    const original = JSON.stringify({ keep: 21, mcpServers: { demo: { command: 'old' }, other: { command: 'keep' } } })
+    write(file, original)
+    let owner = 'one'
+    const confirm = vi.fn(async () => false)
+    const invoke = vi.fn(async () => '[]')
+    const service = new ProviderExtensionService({ homeDirectory: home, invoke, confirmMcpReplacement: confirm, readMcpIdentity: () => owner })
+    await expect(service.mutate(input)).rejects.toThrow('同名')
+    const replace = { ...input, replace: true }
+    await expect(service.mutate(replace)).rejects.toThrow('取消')
+    confirm.mockImplementationOnce(async () => { owner = 'two'; return true })
+    await expect(service.mutate(replace)).rejects.toThrow('变化')
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    expect(invoke).not.toHaveBeenCalled()
+    confirm.mockResolvedValueOnce(true)
+    await service.mutate(replace)
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ keep: 21, mcpServers: { demo: input.mcp, other: { command: 'keep' } } })
+    const backups = fs.readdirSync(home).filter((f) => f.includes('.bak'))
+    expect(backups).toHaveLength(1)
+    expect(fs.readFileSync(path.join(home, backups[0]!), 'utf8')).toBe(original)
+    expect(JSON.stringify(await service.list('claude'))).not.toContain('synthetic')
+  })
+
+  it('rolls back the verified user file if the approval changes at commit and rejects queued work for the previous account', async () => {
+    const home = temporaryDirectory()
+    const file = path.join(home, '.claude.json')
+    const original = JSON.stringify({ mcpServers: { demo: { command: 'old' } }, keep: true })
+    write(file, original)
+    let owner = 'one'
+    const invoke = vi.fn(async () => '[]')
+    const confirmMcpReplacement = vi.fn(async () => true)
+    const service = new ProviderExtensionService({
+      homeDirectory: home, invoke, confirmMcpReplacement,
+      readMcpIdentity: () => {
+        if (fs.readFileSync(file, 'utf8') !== original) owner = 'two'
+        return owner
+      },
+    })
+    const outcomes = await Promise.allSettled([
+      service.mutate({ ...input, replace: true }), service.mutate({ ...input, replace: true }),
+    ])
+    expect(outcomes.map((result) => result.status)).toEqual(['rejected', 'rejected'])
+    expect(owner).toBe('two')
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    expect(confirmMcpReplacement).toHaveBeenCalledTimes(1)
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('fails closed on unreadable and stale Grok lists without starting an add or downloading the Codex catalog', async () => {
+    const home = temporaryDirectory()
+    let result = 'bad json'
+    const invoke = vi.fn<ProviderCliInvoker>(async () => result)
+    const downloadFetch = vi.fn<typeof fetch>()
+    const service = new ProviderExtensionService({ homeDirectory: home, invoke, codexCliInstalled: async () => false, downloadFetch })
+    const add = { ...input, provider: 'grok' } as const
+    await expect(service.mutate(add)).rejects.toThrow()
+    result = JSON.stringify([{ name: 'demo', scope: 'user' }])
+    await expect(service.mutate(add)).rejects.toThrow('同名')
+    result = '[]'
+    write(path.join(home, '.grok', 'config.toml'), '[mcp_servers.demo]\ncommand = "secret"\n')
+    await expect(service.mutate(add)).rejects.toThrow('同名')
+    expect(invoke.mock.calls.every(([, argv]) => argv[1] === 'list')).toBe(true)
+    await expect(service.ensureMarketplace('codex')).rejects.toThrow('请先安装 Codex CLI')
+    expect(downloadFetch).not.toHaveBeenCalled()
   })
 })

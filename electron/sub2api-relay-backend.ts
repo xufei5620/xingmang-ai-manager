@@ -60,8 +60,7 @@ function accountProfile(profile: Sub2ApiProfile): NewApiAccountProfile {
 }
 
 function detailProfile(profile: Sub2ApiProfile): NewApiAccountProfileDetail {
-  // Usage/referral counters are unavailable in this adapter; their UI blocks
-  // are disabled by capabilities and must not present these placeholders.
+  // 邀请信息由 /user/aff 单独返回。读取失败时上层会明确标记这些占位数不可用。
   return { userId: Number(profile.userId), username: profile.username, displayName: profile.username,
     email: profile.email, group: null, quota: profile.balance, usedQuota: 0, requestCount: 0,
     affCode: null, affCount: 0, affQuota: 0, affHistoryQuota: 0, affRebateRatePercent: 0, invitees: [] }
@@ -130,11 +129,32 @@ function parseUsage(payload: unknown): NewApiAccountUsagePage {
   })
   const s = record(p.stats); return { page: num(p.page, 1), pageSize: num(p.page_size, 20), total: num(p.total, records.length), records, stats: { quota: num(s.total_actual_cost ?? s.total_cost), rpm: num(s.rpm), tpm: num(s.tpm) } }
 }
+// 沿用本适配器按分向上取整的试算。整数元 × 百分率恰是手续费的分数，按报文
+// 数值的十进制表示计算，避免 35 × 1.02 × 100 的浮点尾差多进一分。下单仍只传原金额。
+function historicalTopupQuote(amount: number, rate: number): number {
+  const [decimal, exponent = '0'] = Math.max(0, rate).toString().split('e')
+  const [whole, fraction = ''] = decimal.split('.')
+  const scale = fraction.length - Number(exponent)
+  const numerator = BigInt(amount) * BigInt(whole + fraction) * 10n ** BigInt(Math.max(0, -scale))
+  const denominator = 10n ** BigInt(Math.max(0, scale))
+  const cents = BigInt(amount) * 100n + (numerator + denominator - 1n) / denominator
+  const value = Number(cents) / 100
+  if (cents > BigInt(Number.MAX_SAFE_INTEGER) || BigInt(value.toFixed(2).replace('.', '')) !== cents) {
+    throw new RealmAccountError('INVALID')
+  }
+  return value
+}
+
 function parseTopupInfo(payload: unknown): NewApiTopupInfo {
   const p = record(payload); const methods = record(p.methods); const paymentMethods = Object.entries(methods).filter(([, value]) => record(value).available !== false).map(([type, value]) => { const x = record(value); return { name: str(x.display_name, type), type, provider: 'epay' as const, color: null, icon: null, minTopup: num(x.single_min) } })
   const rawOptions = Array.isArray(p.amount_options) ? p.amount_options.filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0) : []
   const amountOptions = rawOptions.length ? rawOptions.slice(0, 12) : [10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
-  return { onlineTopupEnabled: Boolean(p.payment_enabled ?? paymentMethods.length), stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods, minTopup: num(p.global_min ?? p.min_amount), amountOptions, discounts: {}, creditMultiplier: creditMultiplier(p.balance_recharge_multiplier), topupLink: null }
+  // 历史站所有档位使用这次 checkout-info 给出的同一费率。只交出试算结果，避免逐档再取相同的配置。
+  const presetPayableAmounts: Record<string, number> = {}
+  for (const amount of amountOptions) {
+    if (Number.isSafeInteger(amount)) presetPayableAmounts[amount] = historicalTopupQuote(amount, num(p.recharge_fee_rate))
+  }
+  return { presetPayableAmounts, onlineTopupEnabled: Boolean(p.payment_enabled ?? paymentMethods.length), stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: null, paymentMethods, minTopup: num(p.global_min ?? p.min_amount), amountOptions, discounts: {}, creditMultiplier: creditMultiplier(p.balance_recharge_multiplier), topupLink: null }
 }
 // Sub2API credits amount × balance_recharge_multiplier for every tier (no per-tier
 // bonus). Mirror its own page: anything not a finite positive number counts as 1.
@@ -218,6 +238,10 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
   let active: Session | null = null
   let revision = 0
   let provisionTail: Promise<unknown> = Promise.resolve()
+  // Per account and group, remember only what is needed to reconcile a lost
+  // create/reveal. Neither the API key nor session credentials live here.
+  type PendingIssue = { before: Set<string>; quota: number; expiresAt: string; id?: string }
+  const pendingIssues = new Map<string, PendingIssue>()
 
   function changed(): void { options.onSessionChange?.(active?.saved ?? null) }
   function capture(): Scope {
@@ -338,7 +362,7 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
       || (key.status === 'active' && !!key.expiresAt && !(Date.parse(key.expiresAt) > now()))
   }
   async function reveal(scope: Scope, key: Sub2ApiKeySummary): Promise<NewApiCliKeyResult> {
-    return { id: Number(key.id), name: key.name, key: await call(scope, (saved, abort) => native.revealKey(saved, key.id, abort)) }
+    return { id: Number(key.id), name: key.name, key: await call(scope, (saved, abort) => native.revealKey(saved, key.id, abort, key)) }
   }
   function keySettings(input: NewApiAccountKeyCreateInput): { name: string; quota: number; expiresAt: string; expiresInDays?: number } {
     const name = keyName(input.name)
@@ -350,12 +374,20 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
     return { name, quota: input.unlimitedQuota ? 0 : input.remainQuota, expiresAt,
       ...(expiresAt ? { expiresInDays: Math.ceil((input.expiredTime * 1000 - now()) / 86400000) } : {}) }
   }
-  async function create(scope: Scope, input: NewApiAccountKeyCreateInput, group: Sub2ApiGroupSummary): Promise<Sub2ApiKeySummary> {
+  async function create(
+    scope: Scope, input: NewApiAccountKeyCreateInput, group: Sub2ApiGroupSummary, issue?: PendingIssue,
+  ): Promise<Sub2ApiKeySummary> {
     const settings = keySettings(input)
     const created = await call(scope, (saved, abort) => native.createKey(saved, {
       name: settings.name, groupId: group.id, quota: settings.quota,
       ...(settings.expiresInDays === undefined ? {} : { expiresInDays: settings.expiresInDays }),
     }, abort), true)
+    if (issue) {
+      if (created.name !== settings.name || issue.before.has(created.id) || created.quota !== settings.quota) {
+        throw new RealmAccountError('PROTOCOL')
+      }
+      issue.id = created.id
+    }
     if (settings.expiresAt) {
       // Create accepts whole days only. Update applies the precise user date.
       return call(scope, (saved, abort) => native.updateKey(saved, created.id, {
@@ -425,8 +457,16 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
       const profile = await call(scope, (saved, abort) => native.getProfile(saved, abort))
       scope.entry.account = accountProfile(profile)
       const detail = detailProfile(profile)
-      let affiliate: Record<string, any> = {}
-      try { affiliate = record(await call(scope, (saved, abort) => native.getAffiliate(saved, abort))) } catch { /* affiliate module may be disabled */ }
+      let affiliate: Record<string, unknown>
+      try {
+        affiliate = record(await call(scope, (saved, abort) => native.getAffiliate(saved, abort)))
+      } catch {
+        assertCurrent(scope)
+        return { ...detail, affiliateUnavailable: true }
+      }
+      if (![affiliate.aff_count, affiliate.aff_quota, affiliate.aff_history_quota].every(Number.isFinite)) {
+        return { ...detail, affiliateUnavailable: true }
+      }
       const invitees = Array.isArray(affiliate.invitees) ? affiliate.invitees.slice(0, 100).map((entry) => { const item = record(entry); return { userId: num(item.user_id), email: maskedEmail(item.email), username: str(item.username), createdAt: iso(item.created_at) || null, totalRebate: num(item.total_rebate) } }) : []
       return { ...detail, affCode: str(affiliate.aff_code) || null, affCount: num(affiliate.aff_count), affQuota: num(affiliate.aff_quota), affHistoryQuota: num(affiliate.aff_history_quota), affRebateRatePercent: num(affiliate.effective_rebate_rate_percent), invitees }
     },
@@ -501,7 +541,26 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
         const groupName = captured.group ?? sub2ApiManagedCliKeyProfiles.codex.group
         const name = keyName(captured.name ?? sub2ApiManagedCliKeyProfiles.codex.keyName)
         const group = await resolveGroup(scope, groupName)
-        const sameName = (await allKeys(scope)).filter((key) => key.name === name && key.groupId === group.id)
+        const records = await allKeys(scope)
+        const sameName = records.filter((key) => key.name === name && key.groupId === group.id)
+        const input = { name, group: groupName, remainQuota: captured.remainQuota ?? 0,
+          unlimitedQuota: captured.unlimitedQuota ?? true, expiredTime: captured.expiredTime ?? -1 }
+        const slot = JSON.stringify([scope.entry.saved.userId, group.id, name, captured.purpose])
+        const verify = async (issue: PendingIssue, candidates: Sub2ApiKeySummary[]) => {
+          const settings = keySettings(input)
+          const matches = candidates.filter((key) => key.groupId === group.id && key.name === name
+            && !issue.before.has(key.id) && (!issue.id || key.id === issue.id)
+            && usable(key) && issue.quota === settings.quota && key.quota === issue.quota
+            && issue.expiresAt === settings.expiresAt
+            && (key.expiresAt ? Date.parse(key.expiresAt) === Date.parse(issue.expiresAt) : !issue.expiresAt))
+          if (matches.length !== 1) throw new Error('未能定位新记录，请刷新密钥列表后重试。本次不会重复创建。')
+          issue.id = matches[0].id
+          const result = await reveal(scope, matches[0])
+          pendingIssues.delete(slot)
+          return result
+        }
+        const issue = pendingIssues.get(slot)
+        if (issue) return verify(issue, sameName)
         // fresh: a revoked key's limits carry over, so an unlimited sibling must not be reused.
         const existing = captured.fresh ? undefined : sameName.filter(usable).sort((a, b) => Number(b.id) - Number(a.id))[0]
         // A used-up per-key cap is a deliberate limit: a fresh unlimited key
@@ -516,9 +575,18 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
         // chat-credential-coordinator.ts 管。
         if (!captured.fresh && captured.purpose !== 'chat' && sameName.some((key) => stoppedOnWeb(key)
           && (!existing || Number(key.id) > Number(existing.id)))) throw new Error(sub2ApiManagedKeyStoppedMessage)
-        const key = existing ?? await create(scope, { name, group: groupName, remainQuota: captured.remainQuota ?? 0,
-          unlimitedQuota: captured.unlimitedQuota ?? true, expiredTime: captured.expiredTime ?? -1 }, group)
-        return reveal(scope, key)
+        if (existing) return reveal(scope, existing)
+        const { quota, expiresAt } = keySettings(input)
+        const next = { before: new Set(records.map((key) => key.id)), quota, expiresAt }
+        pendingIssues.set(slot, next)
+        try {
+          const key = await create(scope, input, group, next)
+          return verify(next, [key])
+        } catch (error) {
+          if (error instanceof RealmAccountError && (error.code === 'FORBIDDEN' || error.code === 'RATE_LIMITED')
+            && !pendingIssues.get(slot)?.id) pendingIssues.delete(slot)
+          throw error
+        }
       })
       provisionTail = pending.catch(() => undefined)
       return pending
@@ -528,7 +596,7 @@ export function createSub2ApiRelayBackend(options: Sub2ApiRelayBackendOptions): 
       if (!Number.isSafeInteger(input.amount) || input.amount <= 0) throw new RealmAccountError('INVALID')
       const raw = record(await call(capture(), (saved, abort) => native.getPaymentCheckoutInfo(saved, abort)))
       const feeRate = num(raw.recharge_fee_rate)
-      const payableAmount = Math.ceil(input.amount * (1 + Math.max(0, feeRate) / 100) * 100) / 100
+      const payableAmount = historicalTopupQuote(input.amount, feeRate)
       return { amount: input.amount, payableAmount }
     },
     createTopupPayment: async (input) => {

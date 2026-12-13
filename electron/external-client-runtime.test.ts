@@ -704,6 +704,53 @@ describe('external desktop client lifecycle', () => {
     return value
   }
 
+  it('never patches a newer forced inventory with a late single-client result', async () => {
+    const f = fixture()
+    await f.runtime.scan()
+    const gate = deferred<ReturnType<typeof commandResult>>()
+    f.execute.mockImplementationOnce(() => gate.promise)
+    const stale = f.runtime.scanOne('workbuddy')
+    f.setInventory([candidate('workbuddy')])
+    expect((await f.runtime.scan({ force: true }))[0].installed).toBe(true)
+    gate.resolve(commandResult({ executable: powershell, argv: [] }, JSON.stringify({ clients: [] })))
+    expect((await stale).installed).toBe(false)
+    expect((await f.runtime.scan())[0].installed).toBe(true)
+    expect(f.execute).toHaveBeenCalledTimes(3)
+  })
+
+  it('bounds repeat inventory for a refused other volume while keeping force, fresh and recovery live', async () => {
+    let clock = 100
+    const f = fixture({ now: () => clock, verifyPath: appxIdentityRefused, inspectAppxVolumeLink: () => ({ drive: 'D' }) })
+    f.setInventory([appx(), candidate('workbuddy')])
+    for (let i = 0; i < 4; i++) {
+      const statuses = await f.runtime.scan()
+      expect(statuses[1]).toMatchObject({ installed: false, detectionError: buildClaudeDesktopOtherVolumeMessage('D', 'C') })
+      expect(statuses[0].installed).toBe(true)
+      clock += 500
+    }
+    expect(f.execute).toHaveBeenCalledTimes(1)
+    await f.runtime.scan({ force: true })
+    await f.runtime.scan({ fresh: true })
+    expect(f.execute).toHaveBeenCalledTimes(3)
+    f.setInventory([candidate('claudeDesktop')])
+    clock += 10_000
+    expect((await f.runtime.scan())[1]).toMatchObject({ installed: true, detectionError: null })
+    expect(f.execute).toHaveBeenCalledTimes(4)
+    f.setInventory([], { claudeDesktop: 'AppX unavailable' })
+    expect((await f.runtime.scan({ force: true }))[1].detectionError).toBe('AppX unavailable')
+    f.setInventory([])
+    expect((await f.runtime.scan())[1].installed).toBe(false)
+    expect(f.execute).toHaveBeenCalledTimes(6)
+  })
+
+  it('keeps the trusted-volume check for a single Claude Desktop details recheck', async () => {
+    const f = fixture({ verifyPath: appxIdentityRefused, inspectAppxVolumeLink: () => ({ drive: 'D' }) })
+    f.setInventory([appx()])
+    const client = await f.runtime.scanOne('claudeDesktop')
+    expect(client).toMatchObject({ tool: 'claudeDesktop', installed: false, path: null, detectionError: buildClaudeDesktopOtherVolumeMessage('D', 'C') })
+    expect(f.execute).toHaveBeenCalledTimes(1)
+  })
+
   it('explains a Claude package Windows keeps on another drive, and still refuses it', async () => {
     const inspectAppxVolumeLink = vi.fn(() => ({ drive: 'D' }))
     const f = fixture({ verifyPath: appxIdentityRefused, inspectAppxVolumeLink })

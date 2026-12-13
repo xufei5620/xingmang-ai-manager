@@ -228,7 +228,7 @@ export async function switchAccountSource(
   const verified = verdict === 'passed'
   const { hint, runningTools } = await runningHint()
   deps.log?.('info', 'account-source.switched', `${toolName(provider)} 已切到当前账号`, { provider, target, backupId, verified, verdict, layer: check?.layer ?? null, running: runningTools ?? null })
-  const status = verified ? '连接自检通过。'
+  const status = verified ? (check?.verificationLevel === 'model-catalog' ? '已核对模型清单，未验证实际调用。' : '连接自检通过。')
     : verdict === 'serviceUnavailable' ? `但本次未能确认可用：${networkFailureMessages.serviceUnavailable}`
       : verdict === 'quota' && check ? `但${check.summary}。${check.nextStep ? `${check.nextStep}。` : ''}`
         : check ? `本次未能确认可用：${check.summary}。`

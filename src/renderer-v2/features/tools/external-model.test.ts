@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { ExternalClientStatus } from '../../../../electron/ipc-contract'
-import { externalCcSwitchKeptExpired, presentExternalClients, readExternalCcSwitchKept, visibleExternalClients, writeExternalCcSwitchKept } from './external-model'
+import { externalCcSwitchKeptExpired, externalSetupAction, presentExternalClients, readExternalCcSwitchKept, visibleExternalClients, writeExternalCcSwitchKept } from './external-model'
 import { isToolId } from './model'
+import { describeConnection } from './tool-connection'
 
 const status: ExternalClientStatus = { tool: 'workbuddy', installed: false, version: null, path: null, installDirectory: null, running: false, installSupported: true, launchSupported: true, detectionError: null, installHint: null, configured: false, model: null, configurationSource: 'missing', configurationError: null }
 const present = (patch: Partial<ExternalClientStatus>) => presentExternalClients([{ ...status, ...patch }])[0]
@@ -169,4 +170,27 @@ describe('visibleExternalClients', () => {
     expect(visibleExternalClients('win', statuses)).toBe(statuses)
     expect(visibleExternalClients('mac', statuses)).toBe(statuses)
   })
+})
+
+it('only offers a manual download for the exact approved Claude Desktop URL', () => {
+  const client = { ...status, tool: 'claudeDesktop' as const, installSupported: false, officialDownloadUrl: 'https://claude.com/download' }
+  expect(externalSetupAction(client, false)).toBe('download')
+  expect(externalSetupAction({ ...client, officialDownloadUrl: client.officialDownloadUrl + '?next=other' }, false)).toBe('unavailable')
+  expect(externalSetupAction({ ...client, detectionError: 'unconfirmed' }, true)).toBe('scan')
+  expect(externalSetupAction({ ...client, tool: 'workbuddy', installSupported: true }, false)).toBe('scan')
+})
+
+it('requires current client ownership and complete settings, withholding old models and raw diagnostics', () => {
+  const client = { tool: 'claudeDesktop' as const, installed: true, configured: true, configurationReady: true,
+    configurationSource: 'xingmang' as const, model: 'claude-opus-5', version: 'v2.4.3' }
+  const details = (change: Partial<ExternalClientStatus>) => describeConnection(present({ ...client, ...change }), { account: '星芒账号' })
+  expect(details({}).source).toContain('当前账号')
+  expect(details({ officialAccount: true }).source).toContain('官方')
+  for (const change of [{ keyPending: true }, { routePending: true }, { configured: false }, { configurationReady: false },
+    { configurationError: 'C:/Fixture/example' }, { detectionError: 'sk-not-a-real-key' }]) {
+    const report = details(change)
+    expect(report.source).not.toContain('当前账号')
+    expect(JSON.stringify(report)).not.toMatch(/sk-|Fixture|claude-opus/)
+  }
+  expect(details({ detectionError: 'Claude Desktop 安装在 F 盘，星芒无法识别，需移回 E 盘才能使用。C:/Fixture' }).note).not.toContain('Fixture')
 })

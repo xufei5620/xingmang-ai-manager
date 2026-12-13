@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { describe, it } from 'vitest'
 import { createSub2ApiAccountClient, createSub2ApiSessionExecutor, provisionSub2ApiManagedCliKeys, type Sub2ApiAccountClientOptions } from './sub2api-account-client'
 import { parseRealmSavedAccount, RealmAccountError, type RealmSavedAccount } from './realm-account'
+import { subscriptionIssueFor } from './managed-cli-groups'
 import { networkFailureMessages, proxyAuthRequiredMessage } from './network-failure'
 
 const secret = 'private-access-token'
@@ -43,6 +44,15 @@ describe('sub2api user-account adapter', () => {
     await assert.rejects(example.client.authenticate({ ...input, identifier: 'not-an-email' }, signal()), hasCode('INVALID'))
     assert.equal(example.calls.length, 0)
   })
+  for (const [status, issue] of [[401, 'auth'], [403, 'forbidden'], [429, 'limited']] as const) {
+    it(`keeps subscription status ${status} out of offline recovery and omits the response detail`, async () => {
+      const example = fixture([Response.json({ message: 'fixture-untrusted-error' }, { status })])
+      await assert.rejects(example.client.getSubscriptions(saved(), 'all', signal()), (error: unknown) =>
+        subscriptionIssueFor(error) === issue && !String(error).includes('fixture-untrusted-error'))
+      assert.equal(example.calls.length, 1)
+    })
+  }
+
   it('classifies only the login POST 401 as rejected credentials', async () => {
     const example = fixture([new Response('', { status: 401 }), new Response('', { status: 401 })])
     await assert.rejects(example.client.authenticate(input, signal()), hasCode('LOGIN_REJECTED'))

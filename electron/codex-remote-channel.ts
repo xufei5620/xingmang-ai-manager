@@ -393,7 +393,11 @@ export interface CodexRemoteSnapshot {
   model?: string
   /** 「权限」选了「只读」才带；缺省 = 「默认」。 */
   permission?: 'readOnly'
-  /** 「手机端的对话」接着电脑上已有的哪一段；缺省 = 新对话，在正在用的文件夹里开。 */
+  /** 上次选过，但没有当前授权。不得预选新对话。 */
+  conversationNeedsSelection?: true
+  /** 仅在本次运行中区分不再有效的选择列表，不包含账号标识。 */
+  conversationRevision?: number
+  /** 这次明确选过的对话。 */
   conversation?: CodexRemoteConversationItem
   channels: Record<RemoteChannelId, CodexRemoteChannelSnapshot>
 }

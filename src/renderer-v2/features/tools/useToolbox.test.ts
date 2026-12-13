@@ -102,6 +102,16 @@ describe('WorkBuddy looked at again when the window comes back', () => {
     expect(shouldRecheckWorkBuddy([row('opencode')], 0, now, false)).toBe(false)
   })
 
+  it('keeps pending changes for a running client after a read-only inspection and does not auto-connect', () => {
+    const old = row('claudeDesktop', { installed: true, running: true, routePending: true, keyPending: true })
+    const read = row('claudeDesktop', { installed: true, running: true, pristine: true })
+    const [next] = withExternalStatus([old], read, 'inspect')
+    expect(next.keyPending).toBe(true)
+    expect(next.routePending).toBe(true)
+    expect(next.pristine).not.toBe(true)
+    expect(withExternalStatus([old], { ...read, running: false }, 'inspect')[0].keyPending).toBeUndefined()
+  })
+
   it('swaps in the row it looked at and leaves the others and a startup snapshot alone', () => {
     const statuses = [row('workbuddy'), row('claudeDesktop', { installed: true })]
     const found = row('workbuddy', { installed: true, path: 'C:\\WorkBuddy\\WorkBuddy.exe', pristine: true })

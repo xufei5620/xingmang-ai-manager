@@ -401,6 +401,8 @@ describe('recovery password change outcome', () => {
     expect(sessionMatchesLogin({ authenticated: true, account: login.account }, login, 'solov')).toBe(true)
     expect(sessionMatchesLogin({ authenticated: false, account: null, siteId: 'solov' }, login, 'solov')).toBe(false)
     expect(sessionMatchesLogin(null, login, 'solov')).toBe(false)
+    expect(sessionMatchesLogin({ authenticated: true, account: login.account }, { ...login, siteId: 'solov-api' }, 'solov')).toBe(false)
+    expect(sessionMatchesLogin({ authenticated: true, account: login.account, realmId: 'api-account' }, login, 'solov')).toBe(false)
     expect(sessionMatchesLogin({ authenticated: true, account: { ...login.account, userId: 8 }, siteId: 'solov' }, login, 'solov')).toBe(false)
     expect(sessionMatchesLogin({ authenticated: true, account: login.account, siteId: 'solov-api' }, login, 'solov')).toBe(false)
   })

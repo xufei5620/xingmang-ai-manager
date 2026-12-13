@@ -156,6 +156,40 @@ describe('voluntary-logout and password change session flow', () => {
     expect(warn).toHaveBeenCalledExactlyOnceWith(passwordChangeUnconfirmedNotice)
   })
 
+  it.each(['success', 'failure'] as const)('does not pass a late %s or delayed logout through to the next login', async outcome => {
+    const tracker = createVoluntaryLogoutTracker()
+    const notify = vi.fn()
+    const request = runAccountPasswordChange({
+      historical: true,
+      form: { originalPassword: 'old-password-1', password: 'new-password-2', confirmPassword: 'new-password-2' },
+      changePassword: async () => {
+        expect(tracker.consumeExpectedLogout()).toBe(true)
+        tracker.startLogin()
+        if (outcome === 'failure') throw new Error('请求超时')
+        return { changed: true }
+      },
+      current: () => false, signedOut: notify, onClose: notify, onChanged: notify, onLoggedOut: notify, warn: notify, tracker,
+    })
+    if (outcome === 'failure') await expect(request).rejects.toThrow()
+    else await request
+    expect(notify).not.toHaveBeenCalled()
+    expect(tracker.consumeExpectedLogout()).toBe(false)
+  })
+
+  it('does not let the previous logout release a new login’s pending logout', async () => {
+    const tracker = createVoluntaryLogoutTracker()
+    let finish = () => {}
+    const old = tracker.runLogout(() => new Promise<void>(resolve => { finish = resolve }))
+    tracker.startLogin()
+    expect(tracker.consumeExpectedLogout()).toBe(false)
+    await tracker.runLogout(async () => {
+      finish()
+      await old
+      expect(tracker.consumeExpectedLogout()).toBe(true)
+    })
+    expect(tracker.consumeExpectedLogout()).toBe(false)
+  })
+
   it('does not reload signed-in account details once the shell session is signed out', () => {
     expect(shouldReloadSignedInAccount(undefined)).toBe(true)
     expect(shouldReloadSignedInAccount({ authenticated: true, account: { userId: 9, username: 'alice', group: 'default', role: 1, quota: 0, usedQuota: 0 } })).toBe(true)

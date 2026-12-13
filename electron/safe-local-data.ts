@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { sameLocalPathIdentity } from './path-identity'
-import { resolveRelocatedPath } from './relocated-folders'
+import { resolveRelocatedPath, verifyPlainProfilePath } from './relocated-folders'
 
 function existingPathIsReparsePoint(filePath: string): boolean {
   try {
@@ -14,7 +14,13 @@ function existingPathIsReparsePoint(filePath: string): boolean {
 }
 
 export function assertNoReparseComponents(targetPath: string, label: string): void {
+  resolveCheckedLocalPath(targetPath, label)
+}
+
+/** 返回刚刚核验过的同一条路径。调用者不得再沿最初的联接交给系统。 */
+export function resolveCheckedLocalPath(targetPath: string, label: string): string {
   const resolved = resolveRelocatedPath(targetPath)
+  if (resolved === path.resolve(targetPath) && verifyPlainProfilePath(resolved)) return resolved
   const parsed = path.parse(resolved)
   const relative = resolved.slice(parsed.root.length)
   let current = parsed.root
@@ -30,6 +36,7 @@ export function assertNoReparseComponents(targetPath: string, label: string): vo
       throw new Error(`${label}不能经过符号链接或目录联接`)
     }
   }
+  return resolved
 }
 
 export interface ReparseComponent {
@@ -444,6 +451,8 @@ export async function writeAtomicSafeBinaryFile(
 }
 
 export interface SafeAtomicWriteOptions {
+  /** 提交前再比对原文件和操作归属。Windows 遇到占用重试时也逐次检查。 */
+  beforeReplace?: () => void
   /**
    * Compatibility escape hatch for callers that explicitly accept a
    * non-atomic replacement. Disabled by default for configuration/state data.
@@ -535,7 +544,7 @@ async function replaceSafeDataFile(
 ): Promise<void> {
   let lastError: unknown
   try {
-    await renameWithTransientRetry(temporaryPath, filePath)
+    await renameWithTransientRetry(temporaryPath, filePath, options.beforeReplace)
     return
   } catch (error) {
     if (!isTransientReplaceError(error)) throw error

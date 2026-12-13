@@ -70,9 +70,10 @@ export function planRestoredConfigOwnership(input: {
 export function restoredAccountSide(
   provider: ProviderId,
   restored: Pick<NativeConfigInspection, 'exists' | 'hasApiKey' | 'matchesRelay' | 'actualBaseUrl'
-    | 'codexAuthMode' | 'configBroken' | 'codexAuthBroken' | 'grokLoginMode'>,
+    | 'codexAuthMode' | 'configurationConflict' | 'codexCustomProvider' | 'claudeCustomCredential' | 'configBroken' | 'codexAuthBroken' | 'grokLoginMode'>,
 ): 'account' | 'official' | null {
   if (isRetiredProviderId(provider)) return null
+  if (restored.configurationConflict || restored.codexCustomProvider || restored.claudeCustomCredential) return null
   if (restored.configBroken === true || restored.codexAuthBroken === true) return null
   if (provider === 'codex' && restored.codexAuthMode === 'chatgpt') return restored.actualBaseUrl ? null : 'official'
   if (restored.hasApiKey && restored.matchesRelay) return 'account'
@@ -256,6 +257,7 @@ export function createOfficialCredentialService(context: ServiceContext) {
   async function switchToOfficialAccount(provider: ProviderId, mode: ConfigSavePayload['mode'] = 'merge') {
     return serializeConfigWrite(async () => {
       const current = inspectNativeProviderConfig(provider)
+      if (current.configurationConflict && mode === 'merge') throw new Error(current.configurationConflict)
       const activeSite = providerRelaySite(provider, current, true)
       const relayModel = relayModelBeforeOfficialSwitch(provider, current, activeSite)
       // 与 saveConfig 对称：先放回官方 Key，放不回就不切；切换失败再把 Key 挪开。

@@ -31,6 +31,33 @@ const relayConfig = (): ProviderConfigSummary => ({
 })
 
 describe('renderer tool source', () => {
+  it.each(['claude', 'codex', 'grok'] as const)('keeps a %s native configuration conflict separate from login, repair and a foreign key', (provider) => {
+    const config = { ...relayConfig(), configurationConflict: '请核对现有设置', codexAuthMode: 'chatgpt' as const, configurationOwnership: 'account' as const }
+    expect(sourceFor(config, provider, null)).toBe('unknown')
+    expect(connectionReady(config, provider, null)).toBe(false)
+    expect(readyOnceRepaired({ ...config, codexProviderShadowed: true }, provider, null)).toBe(false)
+    expect(foreignKeyKind(config, 'unknown')).toBeNull()
+    expect(accountSwitchTarget({ source: 'unknown', configurationConflict: config.configurationConflict, status: { installed: true } as ToolPresentation['status'] })).toBeNull()
+  })
+
+  it('distinguishes a selected custom provider and a standalone Claude key from an official login', () => {
+    const blank = { ...relayConfig(), actualBaseUrl: '', hasApiKey: false, matchesRelay: false }
+    const codex = { ...blank, codexCustomProvider: true, codexAuthMode: 'chatgpt' as const }
+    const claude = { ...blank, claudeCustomCredential: true }
+    expect(sourceFor(codex, 'codex')).toBe('unknown')
+    expect(sourceFor(claude, 'claude')).toBe('unknown')
+    expect(connectionReady(codex, 'codex')).toBe(false)
+    expect(connectionReady(claude, 'claude')).toBe(false)
+  })
+
+  it('recognises a Claude login without a separate settings file but never overrides custom sources', () => {
+    const login = { ...relayConfig(), exists: false, actualBaseUrl: '', hasApiKey: false, matchesRelay: false, officialLoginPresent: true }
+    expect(sourceFor(login, 'claude')).toBe('official')
+    expect(sourceFor({ ...login, actualBaseUrl: 'https://fixture.invalid' }, 'claude')).toBe('unknown')
+    expect(sourceFor({ ...login, claudeCustomCredential: true }, 'claude')).toBe('unknown')
+    expect(sourceFor({ ...login, officialLoginPresent: false }, 'claude')).toBe('missing')
+  })
+
   it('only advertises uninstall when native status confirms it is available', () => {
     expect(canUninstallTool({ uninstall: { available: true, reason: null, manualCommand: null } })).toBe(true)
     expect(canUninstallTool({ uninstall: { available: false, reason: '外部安装', manualCommand: 'manual' } })).toBe(false)
@@ -57,8 +84,17 @@ describe('renderer tool source', () => {
     // 没有密钥的、别的工具带着这个标记的（不会有），都不算。
     expect(sourceFor({ ...deepSeek, hasApiKey: false }, 'codex', storage)).not.toBe('deepseek')
     expect(sourceFor(deepSeek, 'claude', storage)).toBe('unknown')
-    // ChatGPT 登录顶掉了 auth.json：照旧按 ChatGPT 那一支判。
-    expect(sourceFor({ ...deepSeek, codexAuthMode: 'chatgpt' }, 'codex', storage)).toBe('official')
+    // 登录方式换成了 ChatGPT，地址还在另一家，不能把它当成已接通的官方账号。
+    const mixed = { ...deepSeek, codexAuthMode: 'chatgpt' as const }
+    expect(sourceFor(mixed, 'codex', storage)).toBe('unknown')
+    expect(connectionReady(mixed, 'codex', storage)).toBe(false)
+  })
+
+  it('never treats an unreadable file as a working connection', () => {
+    const config = { ...relayConfig(), configurationOwnership: 'account' as const }
+    expect(connectionReady({ ...config, configBroken: true }, 'claude')).toBe(false)
+    expect(connectionReady({ ...config, codexAuthBroken: true }, 'codex')).toBe(false)
+    expect(connectionReady({ ...config, codexAuthMode: 'chatgpt', actualBaseUrl: 'https://other.invalid', matchesRelay: false }, 'codex')).toBe(false)
   })
 
   it('keeps the account source but not readiness when Codex ignores the relay table', () => {

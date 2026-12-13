@@ -37,15 +37,20 @@ function createService(options: SystemServiceOptions = {}, inspectCodexDesktop =
     platform: 'linux',
     managerDataDirectory: root,
     providerRoots: { userHome: path.join(root, 'home'), codexHome: path.join(root, 'codex') },
+    fetchOfficialChatGptUsage: async () => null,
     findExecutable: async () => null,
     ...options,
   })
+  context.resolveServiceNpmGlobalRoot = vi.fn(async () => null)
+  context.cliTerminalAccess.sweepOnce = vi.fn(async () => undefined)
+  const find = options.findExecutable
+  if (find) context.findInstalledExecutable = command => find(command)
   const service = createSystemScanService(context, {
     providerEnvironment: () => ({}),
     inspectCodexDesktop,
-    inspectCodexDesktopUpdate: async () => desktopMissing,
+    inspectCodexDesktopUpdate: inspectCodexDesktop,
   })
-  return { store, service, inspectCodexDesktop }
+  return { store, service, inspectCodexDesktop, context }
 }
 
 function traceFetch(body: string) {
@@ -53,6 +58,61 @@ function traceFetch(body: string) {
 }
 
 describe('system scan service', () => {
+  it.each([false, true])('starts CLI probes after npm while Python, desktop and network are pending (npm rejects: %s)', async (rejectNpm) => {
+    vi.useFakeTimers()
+    try {
+      const start = Date.now()
+      const events: string[] = []
+      let active = 0
+      let peak = 0
+      async function probe(name: string, duration: number) {
+        events.push(name + '@' + (Date.now() - start))
+        peak = Math.max(peak, ++active)
+        await new Promise(resolve => setTimeout(resolve, duration))
+        active--
+      }
+      const { service } = createService({
+        findExecutable: async command => {
+          await probe(command, command === 'python' ? 100 : 10)
+          if (command === 'npm' && rejectNpm) throw new Error('npm failed')
+          return null
+        },
+        networkLocationFetch: async () => {
+          await new Promise(resolve => setTimeout(resolve, 150))
+          return new Response('ip=203.0.113.8\nloc=US\n')
+        },
+        resolveCliInstallation: async provider => {
+          await probe(provider, 20)
+          return null
+        },
+      }, vi.fn(async () => {
+        await probe('desktop', 110)
+        return desktopMissing
+      }))
+      const scan = service.scanSystem()
+      await vi.advanceTimersByTimeAsync(250)
+      expect(events.filter(event => /^(codex|claude|grok)@/.test(event)).map(event => Number(event.split('@')[1]))).toEqual([20, 40, 60])
+      const snapshot = await scan
+      expect(snapshot.runtime.npm.installed).toBe(false)
+      expect(Boolean(snapshot.runtime.npm.detectionFailed)).toBe(rejectNpm)
+      expect(peak).toBe(3)
+      expect(Date.parse(snapshot.checkedAt) - start).toBe(150)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('discards a scan crossing an installation revision before launcher maintenance', async () => {
+    const { service, context } = createService({ networkLocationFetch: traceFetch('ip=203.0.113.8\nloc=US\n'), resolveCliInstallation: async () => null })
+    const revision = vi.spyOn(context.installationQueue, 'revision', 'get').mockReturnValue(0)
+    const scan = service.scanSystem()
+    revision.mockReturnValue(1)
+    await expect(scan).rejects.toThrow('安装状态已变化')
+    expect(context.cliTerminalAccess.sweepOnce).not.toHaveBeenCalled()
+    await expect(service.scanSystem()).resolves.toHaveProperty('clis')
+    expect(context.cliTerminalAccess.sweepOnce).toHaveBeenCalledTimes(1)
+  })
+
   it('takes the region from a pinned mirror policy without probing the network', async () => {
     const networkLocationFetch = traceFetch('ip=203.0.113.8\nloc=US\n')
     const { store, service } = createService({ networkLocationFetch })

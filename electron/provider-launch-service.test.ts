@@ -16,7 +16,7 @@ import { type CliInstallation, UnrecognizedDarwinCliError } from './tool-install
 import type { WindowsMachinePaths } from './windows-machine-paths'
 
 // #1070 第 3 步把打开工具那一段搬成了 createProviderLaunchService。真正开终端的各条路仍由 system-service 的测试经
-// createSystemService 覆盖；这里钉住搬家新接上的那几处：打开前记下「从星芒打开过」、清掉「需重开生效」（这两份
+// createSystemService 覆盖；这里钉住搬家新接上的那几处：打开后记下「从星芒打开过」、清掉「需重开生效」（这两份
 // 记录现在在上下文里，线路跟随那边读同一份）、打开 Grok 前先修钩子，以及照旧排进安装队列。
 
 const temporaryDirectories: string[] = []
@@ -63,6 +63,40 @@ function createService(options: SystemServiceOptions = {}) {
 }
 
 describe('provider launch service', () => {
+  it.each(['backend', 'project', 'key'] as const)('rechecks the %s while resolving a CLI before handing it off to a terminal', async (change) => {
+    const launch = vi.fn(async () => { throw new Error('unexpected terminal') })
+    const { context, service, workspace, inspectCliTool } = createService({
+      // Use the native path parser for the real project. The other cases simulate Linux.
+      platform: change === 'project' && process.platform === 'win32' ? 'win32' : 'linux',
+      windowsExecutionMode: 'same-user',
+      launchCliPowerShell: launch,
+      launchLinuxTerminal: launch,
+      resolveCliCommand: async () => {
+        if (change === 'project') {
+          fs.mkdirSync(path.join(workspace, '.claude'), { recursive: true })
+          fs.writeFileSync(path.join(workspace, '.claude', 'settings.json'), JSON.stringify({ env: { CLAUDE_CODE_USE_VERTEX: '1' } }))
+        } else {
+          fs.writeFileSync(settings, JSON.stringify({ env: { ...env, ...(change === 'backend'
+            ? { CLAUDE_CODE_USE_BEDROCK: '1' } : { ANTHROPIC_AUTH_TOKEN: 'new-fixture' }) } }))
+        }
+        return { executable: '/opt/mock/claude', argv: [] }
+      },
+    })
+    const settings = path.join(context.providerRoots.userHome, '.claude', 'settings.json')
+    const env = { ANTHROPIC_AUTH_TOKEN: 'old-fixture', ANTHROPIC_BASE_URL: context.activeRelaySite().providerBaseUrls.claude }
+    fs.mkdirSync(path.dirname(settings), { recursive: true })
+    fs.writeFileSync(settings, JSON.stringify({ env }))
+    inspectCliTool.mockResolvedValue({
+      status: { ...absent, installed: true },
+      installation: { commandPath: '/opt/mock/claude', installDirectory: '/opt/mock', packageRoot: null, npmPrefix: null, source: 'native' },
+    })
+    context.toolRouteRestartPending.add('claude')
+    await expect(service.launchProvider('claude', workspace)).rejects.toThrow(/已变化|BEDROCK|VERTEX/)
+    expect(context.toolLaunchedAt.has('claude')).toBe(false)
+    expect(context.toolRouteRestartPending.has('claude')).toBe(true)
+    expect(launch).not.toHaveBeenCalled()
+  })
+
   it('refuses a workspace that is gone before touching anything', async () => {
     const { context, service, root, inspectCliTool } = createService()
 
@@ -107,14 +141,52 @@ describe('provider launch service', () => {
     expect(resolveCliCommand).toHaveBeenCalledOnce()
   })
 
-  it('records the launch in the shared records and repairs the Grok hooks first', async () => {
+
+  it('checks the selected record inside the queue immediately before handing over the terminal', async () => {
+    const launch = vi.fn()
+    const { service, workspace, inspectCliTool } = createService({
+      resolveCliCommand: async () => ({ executable: '/opt/mock/grok', argv: [] }),
+      launchLinuxTerminal: launch,
+    })
+    inspectCliTool.mockResolvedValue({
+      status: { ...absent, installed: true },
+      installation: { commandPath: '/opt/mock/grok', installDirectory: '/opt/mock', packageRoot: null, npmPrefix: null, source: 'native' },
+    })
+    const check = vi.fn(async () => { throw new Error('请重试所选对话') })
+    await expect(service.launchProvider('grok', workspace, 'resumeLast', '019a0000-0000-7000-8000-000000000001', undefined, check)).rejects.toThrow(/请重试所选对话/)
+    expect(check).toHaveBeenCalledTimes(1)
+    expect(launch).not.toHaveBeenCalled()
+  })
+
+  it('repairs the Grok hooks first but keeps the restart reminder when the CLI is missing', async () => {
     const { context, service, workspace, repairGrokHooksBeforeLaunch } = createService()
     context.toolRouteRestartPending.add('grok')
 
     await expect(service.launchProvider('grok', workspace)).rejects.toThrow('请先安装')
-    expect(context.toolLaunchedAt.has('grok')).toBe(true)
-    expect(context.toolRouteRestartPending.has('grok')).toBe(false)
+    expect(context.toolLaunchedAt.has('grok')).toBe(false)
+    expect(context.toolRouteRestartPending.has('grok')).toBe(true)
     expect(repairGrokHooksBeforeLaunch).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['failure', 'success', 'new route'])('records only a successful terminal handoff and respects newer route changes (%s)', async (outcome) => {
+    const { context, service, workspace, inspectCliTool } = createService({
+      resolveCliCommand: async () => ({ executable: '/opt/mock/grok', argv: [] }),
+      launchLinuxTerminal: async () => {
+        if (outcome === 'failure') throw new Error('terminal unavailable')
+        if (outcome === 'new route') context.toolRouteRestartPending.add('grok')
+        return { terminal: { id: 'gnome-terminal', label: 'mock', executable: '/opt/mock/terminal' }, attempts: [] }
+      },
+    })
+    inspectCliTool.mockResolvedValue({
+      status: { ...absent, installed: true },
+      installation: { commandPath: '/opt/mock/grok', installDirectory: '/opt/mock', packageRoot: null, npmPrefix: null, source: 'native' },
+    })
+    context.toolRouteRestartPending.add('grok')
+    const launch = service.launchProvider('grok', workspace)
+    if (outcome === 'failure') await expect(launch).rejects.toThrow(/未能打开 Grok CLI/)
+    else await expect(launch).resolves.toBeDefined()
+    expect(context.toolLaunchedAt.has('grok')).toBe(outcome !== 'failure')
+    expect(context.toolRouteRestartPending.has('grok')).toBe(outcome !== 'success')
   })
 
   it('does not repair hooks for tools other than Grok', async () => {

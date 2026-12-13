@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type KeyboardEvent, type ReactNode } 
 import { Check, FolderOpen, FolderPlus, Headset, Home, RefreshCw, TriangleAlert, Zap } from 'lucide-react'
 import { Button, Card, Confirm, Notice, PageHead, Pill, Segment, Select, SettingRow, Switch, useBalanceTier } from '../../../ui'
 import { dollars, ResultNotice, useOperation, useResource } from '../../../business-common'
+import { useLatestRequest } from '../../../latest-request'
 import { useSharedBalanceSelector } from '../../app/balance-context'
 import { isRemoteIdleCloseHours, isRemotePermission, remoteChannelIds, remoteIdleCloseHours } from '../../../../../electron/codex-remote-channel'
 import type { CodexRemoteChannelSnapshot, CodexRemoteSnapshot, RemoteChannelId, RemotePermission } from '../../../../../electron/ipc-contract'
@@ -673,7 +674,7 @@ export function CodexRemotePageView({ snapshot, api, busy, run, error, navigate,
         </Card>
         <Card title={text.sharedTitle} padding="none" testId="remote-shared">
           <WorkspaceRow snapshot={snapshot} api={api} busy={busy} run={run} />
-          <ConversationRow snapshot={snapshot} api={api} busy={busy} run={run} />
+          <ConversationRow key={snapshot.conversationRevision} snapshot={snapshot} api={api} busy={busy} run={run} />
           <PermissionRow snapshot={snapshot} api={api} busy={busy} run={run} />
           <ModelRow snapshot={snapshot} choices={modelChoices} api={api} busy={busy} run={run} navigate={navigate} />
           <SettingRow
@@ -776,20 +777,23 @@ function WorkspaceRow({ snapshot, api, busy, run }: { snapshot: CodexRemoteSnaps
  * 「手机端使用的模型」那张单：电脑上 Codex 配置里的模型，和首页 Codex「配置」里「默认模型」一样读当前账号能用的
  * （不列 isHiddenCodexModel 挡掉的）。读不到就只剩「与电脑端相同」，不报错：这一行不是非选不可。
  */
-function useRemoteModelChoices(api: V2Bridge): RemoteModelChoices {
+function useRemoteModelChoices(api: V2Bridge, active: boolean): RemoteModelChoices {
   const [choices, setChoices] = useState<RemoteModelChoices>({ computerModel: '', models: [], loaded: false })
+  const latest = useLatestRequest()
   useEffect(() => {
-    let current = true
+    if (!active) return
+    const current = latest.begin()
+    setChoices({ computerModel: '', models: [], loaded: false })
     void api.getConfig()
-      .then((config) => { if (current) setChoices((state) => ({ ...state, computerModel: config.providers.codex.model })) })
+      .then((config) => { if (current()) setChoices((state) => ({ ...state, computerModel: config.providers.codex.model })) })
       .catch(() => undefined)
     void api.listConfiguredModels('codex')
       .then(
-        (models) => { if (current) setChoices((state) => ({ ...state, models: models.filter((model) => !isHiddenCodexModel(model)), loaded: true })) },
-        () => { if (current) setChoices((state) => ({ ...state, loaded: true })) },
+        (models) => { if (current()) setChoices((state) => ({ ...state, models: models.filter((model) => !isHiddenCodexModel(model)), loaded: true })) },
+        () => { if (current()) setChoices((state) => ({ ...state, loaded: true })) },
       )
-    return () => { current = false }
-  }, [api])
+    return latest.invalidate
+  }, [api, active, latest])
   return choices
 }
 
@@ -810,14 +814,15 @@ function useIsMac(api: V2Bridge): boolean {
  * 左侧栏「手机遥控」（0.2.25）。操作的返回值、state-changed 事件和第一次读取的结果都是整份快照，按 revision
  * 只收新的那份（newerRemoteSnapshot；第一次读取经 createRemoteSnapshotKeeper，M16）。
  */
-export function CodexRemotePage({ api, navigate, onOpenHelp }: {
+export function CodexRemotePage({ api, navigate, onOpenHelp, active = true }: {
   api: V2Bridge
+  active?: boolean
   navigate?: (page: V2Page, section?: string) => void
   onOpenHelp?: () => void
 }) {
   const lowBalance = useRemoteLowBalance()
   const isMac = useIsMac(api)
-  const modelChoices = useRemoteModelChoices(api)
+  const modelChoices = useRemoteModelChoices(api, active)
   const [keeper] = useState(createRemoteSnapshotKeeper)
   const load = useCallback(async () => keeper.keep(await api.getCodexRemoteState()), [api, keeper])
   const resource = useResource(load)

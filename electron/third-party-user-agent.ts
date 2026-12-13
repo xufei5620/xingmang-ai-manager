@@ -1,3 +1,5 @@
+import { domainToUnicode } from 'node:url'
+
 // 星芒发出去的每个请求，User-Agent 都是 Electron 默认那一串，中间带着「xingmang-ai-manager/版本号」
 // （package.json 的 name，没有 productName），跟公开的 GitHub 仓库同名。Codex 镜像、查 IP 归属的几家、
 // npm 镜像、各家官网下载站、付款页……这些第三方的访问记录里看一眼、上 GitHub 一搜，就找到我们的仓库
@@ -39,6 +41,9 @@ export interface UserAgentPolicy {
 export function isOwnServiceHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/\.$/, '')
   if (host.length === 0) return false
+  // 部分 Node 版本会原样接受无法解码的 ACE 标签。无法确认主机时只用通用标识。
+  if (host.includes('xn--') && host.split('.').some(label =>
+    label.startsWith('xn--') && !/[^\x00-\x7f]/.test(domainToUnicode(label)))) return false
   if (ownServiceHosts.includes(host)) return true
   return ownServiceDomains.some((domain) => host === domain || host.endsWith(`.${domain}`))
 }

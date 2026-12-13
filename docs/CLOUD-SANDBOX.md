@@ -49,6 +49,8 @@ npm run selfcheck                                # 提 PR 前的四道自查，�
 
 ## 3. 跑测试时别踩的
 
+- **Linux 路径信任和写权限测试先查身份映射**（12-13 验）。以普通用户跑，先用 `id`、`cat /proc/self/uid_map` 和 `stat -c '%a %u %g %n' / /usr /usr/bin /usr/bin/true /tmp` 核对。只映射了当前用户的容器里，镜像的系统目录可能显示成无主，导致可信命令也被拒绝。可在独立测试命名空间里用当前普通用户持有的干净目录和镜像内同一份命令的只读副本，独立可写的 HOME 和 TMPDIR 用 0700，临时公共目录用 1777。不要修改系统目录、权限断言或真实用户设置。用 `command-runner`、`linux-path-trust` 和 `relocated-folders` 三组测试一起验证。
+
 - **浏览器套件跑着的时候，别在同一个工作目录里合 main 或改文件。** vite 夹具会读到改了一半的文件，冒出和改动无关的红。要边跑边干别的，另开一个工作目录：`git worktree add --detach <临时目录> <提交>`，在那里重新 `npm ci`（Electron 的下载缓存共用，不用重下）。（沿用 10-26）
 - **在新开的 worktree 里把主目录的 `node_modules` 软链过来省安装，有两个坑。**（沿用 11-09；`.gitignore` 那一行 11-11 验）
   1. 根 `.gitignore` 写的是 `node_modules/`（带斜杠），只挡目录、不挡软链，`git add -A` 会把这个链接提交进去。先往 `.git/info/exclude` 加一行 `/node_modules`，提交前 `git show --stat` 扫一眼。已经提交进去的那个提交别再挑回（`cherry-pick`、`merge`）主目录：git 会把主目录里真的 `node_modules` 删掉，换成一个指向它自己的坏链接，整个依赖就没了（11-11 踩过）。要挑，先在 worktree 里 `git rm --cached node_modules` 补一个提交，再连它一起挑；挑的时候加 `-n`、事后再 `git reset -- node_modules` 来不及，目录在挑的那一下就删了。真删了：从另一个装好的 worktree 把 `node_modules` 搬回来（锁文件一样才行），不然重新 `npm ci`。
@@ -61,6 +63,7 @@ npm run selfcheck                                # 提 PR 前的四道自查，�
 - **`npm test` 那三段是 `&&` 串起来的：`test:vitest` 红了，后面的 `test:scripts`、`test:browser` 根本没跑**（12-03 踩过）。`npm run selfcheck` 的汇总只打 vitest 那两行，看着像整道只红一条，其实后两段一条没跑。修好 vitest 那条以后，单独补跑 `npm run test:scripts` 和 `XINGMANG_E2E_CHROMIUM=/opt/pw-browsers/chromium npm run test:browser`（一共十分钟上下），两段结尾的汇总行都贴进 PR。
 - **`npm test` 和 `npm run test:v2` 可以在同一个目录里同时后台跑**，没冒过假红。（沿用 11-09）
 - **两个工作目录同时跑自查，别让两边同时跑到 `test:scripts`**（12-02 踩过）。`scripts/ci-install-chromium-deps.test.cjs` 的替身进程叫 `xmfakeaptget`，被测脚本和用例收尾都按这个名字全机找、全机杀，不分是哪一遍起的。两遍前后脚起跑，一边把另一边的替身杀了，另一边那条 `without the leftover cleanup the retry fails on the lock, as #695 did` 就红（期望退出码 1、实际 0），`npm test` 停在这里，后面的 `test:browser` 不跑。等另一边过了这一段，在红的那个目录单独重跑 `npm test`，是绿的。要并行跑，第二遍晚十分钟再起：`test:scripts` 排在 `test:vitest` 后面，那两条用例一共五秒上下。容器 4 核，同时跑两遍自查负载就满了，别开第三遍。
+- 使用精简的离线副本时，先在 /usr/bin:/bin 下用 sh、bash、zsh 分别执行 printenv PATH，并确认 zsh/regex 和 librt.so.1 可用。只复制 shell 而漏掉系统的 printenv 时，antigravity-macos-environment.test.ts 会读到空路径或报命令不存在。补齐原版程序及依赖后按原条件复验。
 - **容器里没有 zsh**（11-11 验），`electron/macos-platform.test.ts` 里真跑 zsh 的那批用例会自动跳过，不算失败。想让它们在容器里真跑，`apt-get install -y zsh`。（沿用 11-10）
 - **只在 Mac 上跑的用例（`it.runIf(process.platform === 'darwin')`）可以先在容器里粗跑一遍**（11-19 验）。写一个 setup 文件，里面只有 `Object.defineProperty(process, 'platform', { value: 'darwin' })`；再写一个 vitest 配置，`root` 指向仓库、`include` 列要跑的测试文件、`setupFiles` 指向它。两个文件都放仓库外面（草稿目录），配置里别 `import 'vitest/config'`（仓库外解析不到），直接 `export default ({ root, test: { … } })`，再 `npx vitest run --config <那个配置>`。`electron/macos-grok.test.ts`、`tool-installation.test.ts`、`macos-codex.test.ts` 这样跑 134 条全过。它只对注入了假 `codesign` 的用例有意义，真去调 `/usr/bin/codesign`、`open` 的过不了也不该当真；结论以 PR 上 Mac 作业为准，PR 里写明是这样跑的。
 - **首页卡片要配图时，现成的夹具截不到**（11-19 验）。`scripts/audit/v2-page-screenshot.mjs` 只收 `e2e/` 下的 `*-fixture.html`，而 `e2e/v2-business-fixture` 只渲染业务页，不渲染首页。临时在 `e2e/` 下放一对 `*-fixture.html` / `.tsx`：照 `src/renderer-v2/main.tsx` 引那几份样式（再加 `business.css`），用 `Shell` 包 `Home`，假数据照 `Home.test.tsx` 的 `render()` 写，`api` 用一个所有方法都回 `null` 的 `Proxy`。截完把这对文件删掉，别提交。

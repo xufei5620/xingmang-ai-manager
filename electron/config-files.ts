@@ -4,12 +4,14 @@ import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import * as TOML from '@iarna/toml'
 import { applyEdits, modify } from 'jsonc-parser'
-import { providerBaseUrls, type ProviderId } from './catalog'
-import { relayProviderBaseUrlEquals, relayProviderBaseUrlMatches, relaySiteEndpointIdForBaseUrl, relaySites } from './relay-sites'
+import { providerBaseUrls, providerIds, type ProviderId } from './catalog'
+import { relayProviderBaseUrlEquals, relayProviderBaseUrlMatches, relaySiteEndpointIdForBaseUrl, relaySiteProviderBaseUrlVariants, relaySites } from './relay-sites'
 import { readEnvLineValue, readJsonString, readTomlBoolean, readTomlString, rewriteEnvValue, rewriteJsonStrings, rewriteTomlStrings, rewriteTomlValues, type StringValueEdit, type ValueEdit } from './tool-route-rewrite'
 import { readBoundedFileSync } from './bounded-file'
-import { type RecordedConfigRead, statStamp } from './config-read-cache'
-import { isCodexConfigBroken, salvageCodexConfigText } from './codex-config-syntax'
+import { configPathStamp, type RecordedConfigRead, statStamp } from './config-read-cache'
+import { codexStartupConflict } from './codex-startup-config'
+import { mergeCodexToml, mergeGrokToml } from './codex-config-toml'
+import { isCodexConfigBroken, parseCodexToml, salvageCodexConfigText, unsupportedCodexToml } from './codex-config-syntax'
 import { isClaudeSettingsBroken, isCodexAuthBroken, isGeminiSettingsBroken } from './cli-config-health'
 import { tomlErrorLocation } from './toml-error-location'
 import { describeBrokenConfig, describeConfigReset } from './broken-config-advice'
@@ -85,7 +87,16 @@ import {
   type CliHookInvocation,
   type ManagedCliHookTarget,
 } from './cli-hooks'
-import { applyClaudeRelayModelPicker, claudeRelayModelPickerOutdated, claudeRelayModelPickerUpdates, removeClaudeRelayModelPicker } from './claude-model-picker'
+import { applyClaudeRelayModelPicker, claudeRelayModelPickerUpdates } from './claude-model-picker'
+import { claudeUserBackendConflict, codexProjectDirectories, MAX_SETTINGS_BYTES } from './workspace-config-overrides'
+import {
+  preserveClaudeModelChoices,
+  userSelectedClaudeValue,
+  readClaudeRelayFields,
+  updatedClaudeRelayFields,
+  withdrawClaudeRelayFields,
+  type ClaudeRelayFields,
+} from './claude-relay-settings'
 import { projectInstructionsDigest } from './project-instructions'
 import { withoutStandingInstructions } from './standing-instructions'
 import {
@@ -134,6 +145,8 @@ export interface NativeConfigInspection {
   exists: boolean
   hasApiKey: boolean
   matchesRelay: boolean
+  /** 原生工具会忽略或拒绝这份配置。只给固定的原因与处理办法，不带设置值、地址或凭据。 */
+  configurationConflict?: string
   apiKey: string
   model: string
   /** Gemini CLI's persisted auth selector; absent for other providers. */
@@ -151,6 +164,10 @@ export interface NativeConfigInspection {
   codexAuthMode?: 'apikey' | 'chatgpt' | null
   /** Codex config.toml 的 `model_provider`（连接名）；只给 Codex，没写时为 null。 */
   codexProviderName?: string | null
+  /** 顶层选择仍指向用户自己的服务，auth.json 里的 ChatGPT 登录不能证明正在使用官方接口。 */
+  codexCustomProvider?: boolean
+  /** 即使没配自定义地址，Claude 的另一份 Key 或 helper 也不能当作订阅登录。 */
+  claudeCustomCredential?: boolean
   /**
    * Codex 正在用的那张表接的是 DeepSeek 开放平台（客户自带 DeepSeek 密钥，isDeepSeekPlatformBaseUrl）。这份配置
    * 不是星芒写的中转配置（matchesRelay 照旧是 false），也不是外来的别家密钥：首页按「DeepSeek 开放平台」显示，
@@ -184,7 +201,7 @@ export interface NativeConfigInspection {
   /**
    * Grok 的 config.toml 里只有它自己的 npm 安装包装完写下的那一两行（isGrokInstallerOnlyConfig），旁边也没有
    * auth.json：客户一个字没填过、也没登录过 Grok 账号。来源记录据此当成「还没配置」，自动写入照样放行
-   * （总单 17）。只给 Grok；缺省 = 不是这种文件。
+   * （总单 17）。同一次登录先写入画图 MCP 时，只有主进程能证明整份文件仍是刚写的那份，才沿用这个判断。
    */
   grokInstallerOnly?: boolean
   dataDirectory: string
@@ -195,6 +212,10 @@ export interface NativeConfigInspection {
 
 /** Renderer-safe projection. The raw key never crosses the IPC boundary. */
 export interface NativeConfigSummary extends Omit<NativeConfigInspection, 'apiKey'> {
+  /** 只给界面显示本机 Claude 官方登录迹象。null 表示未能判断，不代表请求验证通过。 */
+  officialLoginPresent?: boolean | null
+  /** 上次选择的可信 Codex 项目另选了型号。model 始终是用户级值，不下发项目内容。 */
+  workspaceModelOverride?: boolean
   apiKeyPreview: string | null
   /** `changed` = 本程序替当前账号写过，之后被改动；判不准的仍是 `unknown`。 */
   configurationOwnership?: 'account' | 'manual' | 'unknown' | 'missing' | 'changed'
@@ -247,13 +268,23 @@ export interface NativeConfigSummary extends Omit<NativeConfigInspection, 'apiKe
 export function apiKeyPreview(apiKey: string): string | null {
   const value = apiKey.trim()
   if (!value) return null
+  if (value.length <= 5) return '•••••'
   if (value.length <= 9) return `${value.slice(0, Math.min(5, value.length))}...`
   return `${value.slice(0, 5)}${'•'.repeat(8)}${value.slice(-4)}`
 }
 
+// 自定义地址的路径、用户信息或查询参数都可能含有密钥。界面只需要公开线路的原值来核对站点。
+const publicProviderAddresses = new Set([
+  deepSeekPlatformBaseUrl, deepSeekPlatformBaseUrl + '/v1',
+  ...relaySites.flatMap((site) => providerIds.flatMap((id) =>
+    relaySiteProviderBaseUrlVariants(site.id, id).map(({ baseUrl }) => baseUrl))),
+])
+
 export function toNativeConfigSummary(inspection: NativeConfigInspection): NativeConfigSummary {
   const { apiKey, ...safe } = inspection
-  return { ...safe, apiKeyPreview: apiKeyPreview(apiKey) }
+  const address = safe.actualBaseUrl.trim().replace(/\/+$/, '').toLowerCase()
+  const actualBaseUrl = !safe.actualBaseUrl || publicProviderAddresses.has(address) ? safe.actualBaseUrl : '自定义地址'
+  return { ...safe, actualBaseUrl, apiKeyPreview: apiKeyPreview(apiKey) }
 }
 
 export interface NativeConfigSaveResult {
@@ -293,6 +324,9 @@ export type NativeConfigWriteMode = NativeConfigSaveMode | 'repair'
 
 export interface NativeConfigWriteHooks {
   beforeReplace?: (targetPath: string, index: number) => void
+  /** 多文件事务遇到并发保存时，只回滚仍是这一笔写入的内容。 */
+  shouldRollback?: (targetPath: string) => boolean
+  verifyCommitted?: () => void
 }
 
 export type FilePlan = FileWritePlan | FileRemovePlan
@@ -352,16 +386,19 @@ export function withRecordedConfigReads<T>(inspect: () => T): RecordedConfigRead
 }
 
 // 和 readText 同一套：不是单链接普通文件、读不了都当没有。
-function readConfigBytes(filePath: string): Buffer | null {
+function readConfigBytes(filePath: string, maximumBytes = MAX_NATIVE_CONFIG_BYTES): Buffer | null {
   const reads = inspectionReads
-  if (reads?.files.has(filePath)) return reads.files.get(filePath) ?? null
+  if (reads?.files.has(filePath)) {
+    const cached = reads.files.get(filePath)
+    return cached && cached.length <= maximumBytes ? cached : null
+  }
   let content: Buffer | null = null
   let stamp: string | null = null
   try {
     const info = fs.lstatSync(filePath)
     if (reads) stamp = statStamp(info)
     if (info.isFile() && info.nlink <= 1 && !info.isSymbolicLink()) {
-      content = readBoundedFileSync(filePath, MAX_NATIVE_CONFIG_BYTES, '配置文件')
+      content = readBoundedFileSync(filePath, maximumBytes, '配置文件')
     }
   } catch (error) {
     content = null
@@ -448,7 +485,7 @@ function parseToml(content: string): Record<string, unknown> {
     throw read.error
   }
   try {
-    const parsed = TOML.parse(content)
+    const parsed = parseCodexToml(content)
     reads?.set(content, { parsed })
     return parsed
   } catch (error) {
@@ -487,12 +524,21 @@ function requireJson(filePath: string, label: string, brokenTool?: string): Reco
   throw new Error(brokenTool ? describeBrokenConfig(brokenTool) : `${label} 不是有效的 JSON 对象，未执行修改`)
 }
 
-function requireToml(filePath: string, label: string, brokenTool?: string): Record<string, unknown> {
-  const content = requireConfigText(filePath, label)
+function requireToml(filePath: string, provider: 'codex' | 'grok', brokenTool?: string): Record<string, unknown> {
+  const content = requireConfigText(filePath, provider === 'codex' ? '现有 Codex config.toml' : '现有 Grok config.toml')
+  return parseRequiredToml(content, provider, brokenTool)
+}
+
+function parseRequiredToml(content: string | null, provider: 'codex' | 'grok', brokenTool?: string): Record<string, unknown> {
+  const label = provider === 'codex' ? '现有 Codex config.toml' : '现有 Grok config.toml'
   if (content === null) return {}
   try {
-    return TOML.parse(content)
+    return provider === 'codex' ? parseCodexToml(content) : TOML.parse(content)
   } catch (error) {
+    if (provider === 'grok' && error instanceof Error && error.message.startsWith('Inline lists must be a single type')) {
+      throw new Error('Grok 的配置中有混合类型的列表，无法安全合并。请先备份 config.toml，核对型号名单和其他列表。')
+    }
+    if (provider === 'codex' && !isCodexConfigBroken(Buffer.from(content), parseCodexToml)) throw new Error(unsupportedCodexToml)
     throw new Error(brokenTool
       ? describeBrokenConfig(brokenTool, tomlErrorLocation(error))
       : `${label} 无法解析，未执行修改${tomlErrorLocation(error)}`)
@@ -539,22 +585,6 @@ function denyClaudeRelayTool(permissions: Record<string, unknown>): void {
   permissions.deny = [...existing, ...missing]
 }
 
-/**
- * 切回官方 Claude 账号时只摘掉这几项：它们对 claude.ai 账号用户是有用的。其他 deny 项
- * 保留，deny 变空则连键一起删掉，避免留下空数组。
- */
-function allowClaudeRelayTool(parsed: Record<string, unknown>): void {
-  const permissions = parsed.permissions
-  if (!permissions || typeof permissions !== 'object' || Array.isArray(permissions)) return
-  const record = permissions as Record<string, unknown>
-  const current = record.deny
-  if (!Array.isArray(current)) return
-  const kept = current.filter((entry) => !claudeDeniedRelayTools.includes(entry))
-  if (kept.length === current.length) return
-  if (kept.length === 0) delete record.deny
-  else record.deny = kept
-}
-
 // Claude Code 的 WebFetch 每抓一个网页前，都先拿域名去问 api.anthropic.com 的
 // /api/web/domain_info「这个站能不能抓」。国内连不上那台主机：被拒时工具立刻报
 // 「Unable to verify if domain … is safe to fetch」，被静默丢包时先干等 30 秒再报同一句
@@ -565,7 +595,7 @@ function allowClaudeRelayTool(parsed: Record<string, unknown>): void {
 // 代价是少了 Anthropic 那份域名黑名单。它只对连得上官方的用户有意义，所以与 Artifact
 // 一样只在星芒来源下写，切回官方账号时撤掉。
 function skipClaudeWebFetchPreflight(parsed: Record<string, unknown>): void {
-  parsed.skipWebFetchPreflight = true
+  if (parsed.skipWebFetchPreflight === undefined) parsed.skipWebFetchPreflight = true
 }
 
 /**
@@ -740,6 +770,47 @@ function pointGrokXaiApiAtRelay(parsed: Record<string, unknown>, relayBaseUrl: s
 function turnOffGrokVideoTools(parsed: Record<string, unknown>): void {
   const features = fillableRecord(parsed, 'features')
   if (features && features.video_gen === undefined) features.video_gen = false
+}
+
+// Grok 1.0.92 的 allowed_models 按别名筛选。只改 default 时可能只有辅助请求走新地址，
+// 最终对话仍走名单中的旧服务。隐藏/禁用项还会按实际型号筛选。名单属于用户，不替他扩充。
+const grokAliasConflict = 'Grok 的 grok 别名已有其他连接或凭据。请先备份并核对 config.toml 中的 [model.grok]，再重新检测。'
+
+function grokModelConflict(parsed: Record<string, unknown> | null, proposedModel?: string): string | undefined {
+  const message = 'Grok 的型号名单与默认型号冲突。请在 config.toml 的 [models] 中核对 allowed_models、hidden_models 和 disabled_models，确认允许目标型号后再试。'
+  if (!parsed) return '无法安全读取 Grok 的型号设置。请先备份 config.toml，再检查 [models] 与 [model] 的写法。'
+  if ((parsed.models !== undefined && !isJsonRecord(parsed.models))
+    || (parsed.model !== undefined && !isJsonRecord(parsed.model))) return message
+  const models = isJsonRecord(parsed.models) ? parsed.models : {}
+  if (models.default !== undefined && (typeof models.default !== 'string' || !models.default.trim())) return message
+  const alias = nestedString(parsed, ['models', 'default']) || 'grok'
+  const tables = isJsonRecord(parsed.model) ? parsed.model : {}
+  for (const name of [alias, 'grok']) {
+    if (name in tables && (!Object.hasOwn(tables, name) || !isJsonRecord(tables[name]))) return message
+  }
+  if (!models.default && nestedString(parsed, ['model', 'grok', 'api_key'])
+    && !nestedString(parsed, ['model', 'grok', 'base_url'])) return grokAliasConflict
+  const model = proposedModel ?? nestedString(parsed, ['model', alias, 'model'])
+  for (const role of ['web_search', ...grokRelayModelRoles]) {
+    const selection = models[role]
+    if (selection === undefined || selection === alias) continue
+    if (typeof selection !== 'string' || !selection.trim()
+      || nestedString(parsed, ['model', selection, 'base_url']) || nestedString(parsed, ['model', selection, 'api_key'])) {
+      return 'Grok 的辅助请求另选了服务。请在 config.toml 的 [models] 中核对 web_search、session_summary 和 image_description，再重新检测。'
+    }
+  }
+  for (const name of ['allowed_models', 'hidden_models', 'disabled_models']) {
+    const policy = models[name]
+    if (policy === undefined) continue
+    if (!Array.isArray(policy) || policy.some((item) => typeof item !== 'string' || !item.trim())) return message
+    if (name === 'allowed_models') {
+      if (!policy.includes(alias)) return message
+      const url = nestedString(parsed, ['model', alias, 'base_url'])
+      if (alias !== 'grok' && !policy.includes('grok')
+        && !relaySites.some((site) => relayProviderBaseUrlMatches('grok', url, site.providerBaseUrls.grok))) return message
+    } else if (policy.includes(alias) || policy.includes(model)) return message
+  }
+  return undefined
 }
 
 function addManagedGrokModel(parsed: Record<string, unknown>): void {
@@ -1469,7 +1540,7 @@ export function inspectCodexDaemonAutoStart(
   const configPath = codexConfigSnapshotPaths(normalizeProviderConfigRoots(rootsInput)).active
   try {
     const content = readTrustConfigText(configPath, path.dirname(configPath), '现有 Codex config.toml')
-    return content === null ? null : codexDaemonAutoStartSetting(TOML.parse(content))
+    return content === null ? null : codexDaemonAutoStartSetting(parseCodexToml(content))
   } catch {
     return null
   }
@@ -1515,7 +1586,7 @@ export function inspectCodexRelayWebsockets(
   const configPath = codexConfigSnapshotPaths(normalizeProviderConfigRoots(rootsInput)).active
   try {
     const content = readTrustConfigText(configPath, path.dirname(configPath), '现有 Codex config.toml')
-    return content === null ? null : codexRelayWebsocketsSetting(TOML.parse(content), siteBaseUrl)
+    return content === null ? null : codexRelayWebsocketsSetting(parseCodexToml(content), siteBaseUrl)
   } catch {
     return null
   }
@@ -1559,6 +1630,9 @@ function applyCodexRelayConfig(
 ): void {
   migrateOwnReservedCodexProvider(parsed, providerName, siteBaseUrl)
   const previousModel = parsed.model
+  // 显式改用当前账号时，不能把此前独立指定的接口带到新来源。原值留在切换前的整份备份里。
+  delete parsed.openai_base_url
+  delete parsed.chatgpt_base_url
   parsed.model = model
   parsed.review_model = model
   parsed.model_provider = providerName
@@ -1761,6 +1835,8 @@ function dropOfficialCodexAliases(parsed: Record<string, unknown>): void {
  * forced_login_method 会顶掉 auth.json 里的 DeepSeek 密钥。
  */
 function applyCodexDeepSeekConfig(parsed: Record<string, unknown>, model: string, providerName: string): void {
+  delete parsed.openai_base_url
+  delete parsed.chatgpt_base_url
   parsed.model = model
   parsed.review_model = model
   parsed.model_provider = providerName
@@ -1861,8 +1937,9 @@ function createCodexDeepSeekConfigPlans(
   let currentParsed: Record<string, unknown> | null = null
   if (currentText) {
     try {
-      currentParsed = TOML.parse(currentText)
+      currentParsed = parseCodexToml(currentText)
     } catch (error) {
+      if (mode !== 'reset' && !isCodexConfigBroken(Buffer.from(currentText), parseCodexToml)) throw new Error(unsupportedCodexToml)
       if (mode !== 'reset') throw new Error(describeBrokenConfig('Codex', tomlErrorLocation(error)))
     }
   }
@@ -1888,7 +1965,7 @@ function createCodexDeepSeekConfigPlans(
     if (currentKind === 'deepseek' && currentParsed) {
       base = currentParsed
     } else if (storedDeepSeek) {
-      base = TOML.parse(storedDeepSeek)
+      base = parseCodexToml(storedDeepSeek)
     } else {
       base = cloneTomlRecord(currentParsed as Record<string, unknown>)
       // 别的来源那几处拿掉（imagegen 那条照留：DeepSeek 也画不了图）。存着的官方型号名单那一行也一起收回。
@@ -1898,7 +1975,7 @@ function createCodexDeepSeekConfigPlans(
     applyCodexDeepSeekConfig(base, model, codexDeepSeekProviderFor(base))
     if (cliHook) applyCodexCliNotify(base, cliHook)
     catalogInUse = applyCodexDeepSeekModelCatalog(base, catalog)
-    nextContent = tomlContent(base)
+    nextContent = mergeCodexToml(storedDeepSeek ?? currentText ?? '', base)
   }
 
   // 同 createCodexRelayConfigPlans：名单文件先落盘，再写指向它的配置；内容没变不重写。
@@ -1918,16 +1995,58 @@ function snapshotOfficialCodexConfigText(
   codexHome: string,
 ): string {
   if (classifyCodexConfigProfile(currentParsed, siteBaseUrl) === 'official') {
-    if (!isManagedCodexModelCatalogSetting(currentParsed.model_catalog_json)) return withTrailingNewline(currentText)
-    // 我们那份型号名单会整份顶掉 ChatGPT 登录时服务器下发的名单，官方快照里不能留着指向
-    // 它的那一行。只摘这一行，用户自己的官方设置一个不动。
-    const official = cloneTomlRecord(currentParsed)
-    removeCodexRelayModelCatalog(official)
-    return tomlContent(official)
+    return officialCodexDefaults(currentText, currentParsed, siteBaseUrl)
   }
   const cleaned = cloneTomlRecord(currentParsed)
   stripCodexRelayFromConfig(cleaned, siteBaseUrl, codexHome)
-  return tomlContent(cleaned)
+  return mergeCodexToml(currentText, cleaned)
+}
+
+// classifyCodexConfigProfile 用来分快照，旧版把第三方也存在 ChatGPT 那一份，不能用它判断实际登录。
+function customCodexProvider(parsed: Record<string, unknown>, siteBaseUrl: string): boolean {
+  if (parsed.openai_base_url !== undefined || parsed.chatgpt_base_url !== undefined) return true
+  if (classifyCodexConfigProfile(parsed, siteBaseUrl) !== 'official') return false
+  const name = nestedString(parsed, ['model_provider'])
+  if (!name || name === 'openai') return false
+  const entry = isJsonRecord(parsed.model_providers) ? parsed.model_providers[name] : undefined
+  return !isOfficialCodexAliasEntry(entry) || carriesCodexProviderCredentials(entry)
+}
+
+// 只撤回选中第三方服务的入口，不删除客户的表。旧配置仍可通过切换前的整份备份恢复。
+function officialCodexDefaults(text: string, parsed: Record<string, unknown>, siteBaseUrl: string): string {
+  const external = customCodexProvider(parsed, siteBaseUrl)
+  if (!external && !isManagedCodexModelCatalogSetting(parsed.model_catalog_json)
+    && !isManagedCodexDeepSeekModelCatalogSetting(parsed.model_catalog_json)) return withTrailingNewline(text)
+  const official = cloneTomlRecord(parsed)
+  if (external) {
+    const name = nestedString(parsed, ['model_provider'])
+    const url = nestedString(parsed, ['model_providers', name, 'base_url'])
+    if (name && name !== 'openai' && !/^https:\/\/api\.openai\.com\/v1\/?$/i.test(url)) {
+      delete official.model
+      delete official.review_model
+    }
+    delete official.model_provider
+    delete official.openai_base_url
+    delete official.chatgpt_base_url
+  }
+  removeCodexRelayModelCatalog(official)
+  removeCodexDeepSeekModelCatalog(official)
+  return mergeCodexToml(text, official)
+}
+
+// 当前文件中由客户维护的服务定义比旧快照新。账号专用表和携带凭据的表不从另一份快照搬过来。
+function carryCodexUserProviders(target: Record<string, unknown>, current: Record<string, unknown> | null, site: string): boolean {
+  if (!current || !isJsonRecord(current.model_providers)) return false
+  let changed = false
+  for (const [name, entry] of Object.entries(current.model_providers)) {
+    if (!isJsonRecord(entry) || isOwnCodexRelayEntry(entry, site) || isCodexDeepSeekEntry(entry)
+      || isOfficialCodexAliasEntry(entry) || carriesCodexProviderCredentials(entry)) continue
+    const providers = ensureRecord(target, 'model_providers')
+    if (isDeepStrictEqual(providers[name], entry) || carriesCodexProviderCredentials(providers[name])) continue
+    Object.defineProperty(providers, name, { value: entry, enumerable: true, configurable: true, writable: true })
+    changed = true
+  }
+  return changed
 }
 
 function readStoredCodexConfig(filePath: string, label: string): string | null {
@@ -1935,9 +2054,9 @@ function readStoredCodexConfig(filePath: string, label: string): string | null {
   const text = requireConfigText(filePath, label)
   if (!text || !text.trim()) return null
   try {
-    TOML.parse(text)
+    parseCodexToml(text)
   } catch {
-    // 只在 merge 时读它（切回当前账号要用这份），读不懂就指去重置（第三十批 C）。
+    if (!isCodexConfigBroken(Buffer.from(text), parseCodexToml)) throw new Error(unsupportedCodexToml)
     throw new Error(describeConfigReset('Codex', '星芒为 Codex 保存的配置无法读取'))
   }
   return withTrailingNewline(text)
@@ -1969,10 +2088,10 @@ function createCodexRelayConfigPlans(
   let currentParsed: Record<string, unknown> | null = null
   if (currentText) {
     try {
-      currentParsed = TOML.parse(currentText)
+      currentParsed = parseCodexToml(currentText)
     } catch (error) {
       if (mode !== 'reset') {
-        // Codex CLI 和 Codex 桌面端共用这一份，句子里只叫「Codex」（第三十批 C）。
+        if (!isCodexConfigBroken(Buffer.from(currentText), parseCodexToml)) throw new Error(unsupportedCodexToml)
         throw new Error(describeBrokenConfig('Codex', tomlErrorLocation(error)))
       }
     }
@@ -1998,12 +2117,13 @@ function createCodexRelayConfigPlans(
     catalogInUse = templateCatalog
     nextContent = buildCodexRelayConfigTemplate(model, existingCodexProvider(paths.active, siteBaseUrls.codex), siteBaseUrls.codex, cliHook, templateCatalog)
   } else if (storedRelay) {
-    const stored = TOML.parse(storedRelay)
+    const stored = parseCodexToml(storedRelay)
     if (widenLegacyPermissions) widenLegacyCodexRelayPermissions(stored)
+    carryCodexUserProviders(stored, currentParsed, siteBaseUrls.codex)
     applyCodexRelayConfig(stored, model, codexRelayProviderFor(stored, siteBaseUrls.codex, true), siteBaseUrls.codex)
     if (cliHook) applyCodexCliNotify(stored, cliHook)
     if (catalog !== undefined) catalogInUse = applyCodexRelayModelCatalog(stored, templateCatalog)
-    nextContent = tomlContent(stored)
+    nextContent = mergeCodexToml(storedRelay, stored)
   } else if (currentParsed) {
     // 没存过当前账号那份、现在接着 DeepSeek 开放平台：先去掉 DeepSeek 那几处（那张表、型号、DeepSeek 名单），
     // DeepSeek 才有的 max 档换回模板的 xhigh，再按当前账号写。
@@ -2015,7 +2135,7 @@ function createCodexRelayConfigPlans(
     applyCodexRelayConfig(currentParsed, model, codexRelayProviderFor(currentParsed, siteBaseUrls.codex, true), siteBaseUrls.codex)
     if (cliHook) applyCodexCliNotify(currentParsed, cliHook)
     if (catalog !== undefined) catalogInUse = applyCodexRelayModelCatalog(currentParsed, templateCatalog)
-    nextContent = tomlContent(currentParsed)
+    nextContent = mergeCodexToml(currentText ?? '', currentParsed)
   } else {
     catalogInUse = templateCatalog
     nextContent = buildCodexRelayConfigTemplate(model, defaultCodexRelayProvider, siteBaseUrls.codex, cliHook, templateCatalog)
@@ -2050,7 +2170,7 @@ function createCodexOfficialConfigPlans(
   // 客户也一样：坏文件照旧先备份再整份换掉。只更新（merge）仍然拒绝，不悄悄重置客户的设置。
   const currentParsed = !currentText ? null
     : mode === 'reset' ? parseTomlOrNull(currentText)
-      : requireToml(paths.active, '现有 Codex config.toml')
+      : requireToml(paths.active, 'codex')
   const currentKind = classifyCodexConfigProfile(currentParsed, siteBaseUrls.codex)
   if (currentText && currentKind === 'relay') {
     plans.push({ path: paths.relay, content: withTrailingNewline(currentText) })
@@ -2075,13 +2195,17 @@ function createCodexOfficialConfigPlans(
   }
   if (!currentParsed) return plans
   const storedChatgpt = readStoredCodexConfig(paths.chatgpt, '已保存的 ChatGPT Codex 配置')
-  if (storedChatgpt && classifyCodexConfigProfile(TOML.parse(storedChatgpt), siteBaseUrls.codex) === 'official') {
-    plans.push({ path: paths.active, content: officialContent(storedChatgpt) })
+  if (storedChatgpt && classifyCodexConfigProfile(parseCodexToml(storedChatgpt), siteBaseUrls.codex) === 'official') {
+    const stored = parseCodexToml(storedChatgpt)
+    const revised = carryCodexUserProviders(stored, currentParsed, siteBaseUrls.codex)
+    const official = officialCodexDefaults(revised ? mergeCodexToml(storedChatgpt, stored) : storedChatgpt, stored, siteBaseUrls.codex)
+    if (official !== storedChatgpt) plans.push({ path: paths.chatgpt, content: official })
+    plans.push({ path: paths.active, content: officialContent(official) })
     return plans
   }
   const cleaned = cloneTomlRecord(currentParsed)
   stripCodexRelayFromConfig(cleaned, siteBaseUrls.codex, path.dirname(paths.active))
-  const cleanContent = tomlContent(cleaned)
+  const cleanContent = officialCodexDefaults(mergeCodexToml(currentText ?? '', cleaned), cleaned, siteBaseUrls.codex)
   // Older versions could have stored another Xingmang site as the official
   // snapshot. Replace that polluted copy in the same file transaction.
   if (storedChatgpt) plans.push({ path: paths.chatgpt, content: cleanContent })
@@ -2098,7 +2222,8 @@ function codexConfigRepairMode(roots: ProviderConfigRoots): NativeConfigSaveMode
   const configPath = codexConfigSnapshotPaths(roots).active
   if (readFileBroken(configPath, isCodexConfigFileBroken)) return 'reset'
   const text = readConfigText(configPath)
-  return text && parseTomlOrNull(text) === null ? 'reset' : 'merge'
+  if (text && parseTomlOrNull(text) === null) throw new Error(unsupportedCodexToml)
+  return 'merge'
 }
 
 /**
@@ -2349,7 +2474,8 @@ export function claudeModelPickerNeedsRefresh(
   const providerRoot = providerConfigRoot('claude', roots)
   const [settingsPath] = providerConfigPaths('claude', roots)
   assertSafeConfigPath(settingsPath, providerRoot, 'file')
-  return claudeRelayModelPickerOutdated(requireJson(settingsPath, '现有 Claude settings.json'), availableModels, currentModel, seeded.claudeFallbackModel === true)
+  const settings = requireJson(settingsPath, '现有 Claude settings.json')
+  return Object.keys(claudePickerUpdates(settings, availableModels, currentModel, seeded.claudeFallbackModel === true, roots)).length > 0
 }
 
 /**
@@ -2377,7 +2503,7 @@ export function codexModelCatalogNeedsRefresh(
   const providerRoot = providerConfigRoot('codex', roots)
   const [configPath] = providerConfigPaths('codex', roots)
   assertSafeConfigPath(configPath, providerRoot, 'file')
-  const parsed = requireToml(configPath, '现有 Codex config.toml')
+  const parsed = requireToml(configPath, 'codex')
   if (expected === null) return codexRelayModelCatalogOutdated(parsed, null, null)
   const catalogPath = codexModelCatalogPath(roots)
   assertSafeConfigPath(catalogPath, providerRoot, 'file')
@@ -2399,7 +2525,7 @@ export function inspectCodexModelCatalogOnDisk(
   const providerRoot = providerConfigRoot('codex', roots)
   const [configPath] = providerConfigPaths('codex', roots)
   assertSafeConfigPath(configPath, providerRoot, 'file')
-  const setting = requireToml(configPath, '现有 Codex config.toml').model_catalog_json
+  const setting = requireToml(configPath, 'codex').model_catalog_json
   if (isManagedCodexModelCatalogSetting(setting)) {
     return { managed: true, content: codexModelCatalogTargetUsable(roots) ? readText(codexModelCatalogPath(roots)) : null }
   }
@@ -2429,7 +2555,7 @@ function sameTomlValue(left: unknown, right: unknown): boolean {
 function withoutManagedCodexModelCatalogLine(text: string, label: string, fileName: string): string | null {
   let parsed: Record<string, unknown>
   try {
-    parsed = TOML.parse(text)
+    parsed = parseCodexToml(text)
   } catch (error) {
     throw new Error(`${label} 无法解析，未执行修改${tomlErrorLocation(error)}`)
   }
@@ -2446,12 +2572,12 @@ function withoutManagedCodexModelCatalogLine(text: string, label: string, fileNa
     try {
       // 删掉的必须恰好是那一个键：读回来与「原样去掉它」逐项一致才用按行删的结果
       // （防的是多行字符串里刚好有一行长得一样）。
-      if (sameTomlValue(TOML.parse(next), parsed)) return next
+      if (sameTomlValue(parseCodexToml(next), parsed)) return next
     } catch {
       // 按行删坏了结构：下面整份重排。
     }
   }
-  return tomlContent(parsed)
+  return mergeCodexToml(text, parsed)
 }
 
 function codexConfigWithoutManagedCatalog(filePath: string, label: string, providerRoot: string, fileName: string): FilePlan | null {
@@ -2553,13 +2679,26 @@ function inspectProviderConfigFiles(
   // 以前的版本只换 base_url 接管过带别家凭据的表（#1083）：地址是星芒的，请求带的却是别家的 Key。
   // 这不是星芒写的中转配置（和 codexProviderShadowed 那种整张都是星芒的表不同），当不匹配：首页给
   // 「改用当前账号」，换型号、刷型号菜单、补缺省项这些自动改写也不碰它。
-  const foreignCredentials = provider === 'codex' && readCodexActiveProviderCarriesCredentials(paths[0])
+  const codex = provider === 'codex' ? readToml(paths[0]) : null
+  const broken = readConfigFilesBroken(provider, paths)
+  const configurationConflict = provider === 'grok' && files[0].exists
+    ? grokModelConflict(parseTomlOrNull(readConfigText(paths[0]) ?? ''))
+    : provider === 'claude' ? claudeConfigConflict(readJson(paths[0]), baseUrl)
+      : codex ? codexStartupConflict(codex, providerRoot, readConfigBytes)
+        : provider === 'codex' && !broken.configBroken && readConfigText(paths[0])?.trim() ? unsupportedCodexToml : undefined
+  const claude = provider === 'claude' ? readJson(paths[0]) : null
+  const claudeCustomCredential = !!(nestedString(claude, ['env', 'ANTHROPIC_API_KEY']) || nestedString(claude, ['apiKeyHelper']))
+  const codexAuthMode = provider === 'codex' ? readCodexAuthMode(paths) : null
+  const codexCustomProvider = !!codex && customCodexProvider(codex, baseUrl)
+  const foreignCredentials = provider === 'codex' && (codexCustomProvider || codexAuthMode === 'chatgpt' || readCodexActiveProviderCarriesCredentials(paths[0]))
   return {
     baseUrl,
     actualBaseUrl,
     exists: files.some((file) => file.exists),
     hasApiKey: Boolean(apiKey),
-    matchesRelay: Boolean(apiKey && actualBaseUrl && relayProviderBaseUrlMatches(provider, actualBaseUrl, baseUrl)) && !foreignCredentials,
+    matchesRelay: Boolean(apiKey && actualBaseUrl && relayProviderBaseUrlMatches(provider, actualBaseUrl, baseUrl)) && !foreignCredentials && !configurationConflict,
+    ...(configurationConflict ? { configurationConflict } : {}),
+    ...(claudeCustomCredential ? { claudeCustomCredential: true } : {}),
     apiKey,
     model,
     ...(authType !== undefined ? { authType } : {}),
@@ -2567,10 +2706,11 @@ function inspectProviderConfigFiles(
     officialAccountPlan: officialAccount.planLabel,
     officialAccountRenewsAt: officialAccount.renewsAt,
     ...(provider === 'codex' ? {
-      codexAuthMode: readCodexAuthMode(paths),
+      codexAuthMode,
+      ...(codexCustomProvider ? { codexCustomProvider } : {}),
       ...readCodexProviderSelection(paths, baseUrl),
     } : {}),
-    ...readConfigFilesBroken(provider, paths),
+    ...broken,
     ...(provider === 'grok' ? {
       grokLoginMode: readGrokLogin(path.dirname(paths[0]))?.mode ?? null,
       ...(readGrokInstallerOnly(files[0]) ? { grokInstallerOnly: true } : {}),
@@ -2749,11 +2889,11 @@ function withOfficialCodexAlias(officialText: string, providerName: string | nul
       ...Object.entries(alias).map(([key, value]) => `${key} = ${typeof value === 'string' ? tomlString(value) : String(value)}`),
       '',
     ].join('\n')
-    // 原文末尾是行内表 model_providers = { ... } 这类接不上的写法时，退回整份重写。
+    // 内联表不能在末尾直接追加，交给和接入中转相同的合并、读回检查。
     if (parseTomlOrNull(appended) !== null) return appended
   }
   ensureRecord(parsed, 'model_providers')[providerName] = alias
-  return tomlContent(parsed)
+  return mergeCodexToml(officialText, parsed)
 }
 
 /** 星芒替 Codex 存的那份当前账号配置；没有、读不了或读不懂都当没有，切官方不因它失败。 */
@@ -2781,7 +2921,7 @@ function existingCodexProvider(configPath: string, siteBaseUrl: string): string 
   if (content === null) return defaultCodexRelayProvider
   let parsed: Record<string, unknown>
   try {
-    parsed = TOML.parse(content)
+    parsed = parseCodexToml(content)
   } catch {
     // Reset is the documented escape hatch for a config the app can no longer
     // read, and first-run onboarding always resets. Refusing to overwrite an
@@ -2813,7 +2953,9 @@ function codexRelayProviderFor(parsed: Record<string, unknown>, siteBaseUrl: str
   const active = typeof parsed.model_provider === 'string' ? parsed.model_provider.trim() : ''
   const providers = isJsonRecord(parsed.model_providers) ? parsed.model_providers : {}
   function adoptable(name: string): boolean {
-    return !merging || !carriesCodexProviderCredentials(providers[name])
+    const entry = providers[name]
+    return !merging || entry === undefined || (!carriesCodexProviderCredentials(entry)
+      && (isOwnCodexRelayEntry(entry, siteBaseUrl) || isOfficialCodexAliasEntry(entry)))
   }
   // Keep a usable active name as is: Codex's resume picker filters sessions by
   // model_provider, so renaming it would hide the customer's earlier chats.
@@ -2917,7 +3059,7 @@ export function inspectCodexWorkspacePermissionsText(
 
   let parsed: Record<string, unknown>
   try {
-    parsed = TOML.parse(content)
+    parsed = parseCodexToml(content)
   } catch {
     return { ...base, error: 'Codex config.toml 无法解析' }
   }
@@ -2954,7 +3096,7 @@ export function trustCodexWorkspaceInConfigText(
   let parsed: Record<string, unknown> = {}
   if (content?.trim()) {
     try {
-      parsed = TOML.parse(content)
+      parsed = parseCodexToml(content)
     } catch {
       throw new Error('Codex config.toml 无法解析，未执行修改')
     }
@@ -2975,7 +3117,7 @@ export function trustCodexWorkspaceInConfigText(
     parsed.sandbox_mode = 'workspace-write'
     changed = true
   }
-  return { content: tomlContent(parsed), changed }
+  return { content: mergeCodexToml(content ?? '', parsed), changed }
 }
 
 /**
@@ -2987,7 +3129,7 @@ export function ensureCodexPermissionDefaultsInConfigText(
 ): { content: string; changed: boolean } {
   let parsed: Record<string, unknown>
   try {
-    parsed = TOML.parse(content)
+    parsed = parseCodexToml(content)
   } catch {
     throw new Error('Codex config.toml 无法解析，未执行修改')
   }
@@ -3000,7 +3142,7 @@ export function ensureCodexPermissionDefaultsInConfigText(
     parsed.sandbox_mode = codexRelaySandboxMode
     changed = true
   }
-  return { content: changed ? tomlContent(parsed) : withTrailingNewline(content), changed }
+  return { content: changed ? mergeCodexToml(content, parsed) : withTrailingNewline(content), changed }
 }
 
 /**
@@ -3136,6 +3278,8 @@ export function trustClaudeWorkspace(
 export interface XingmangImageMcpSyncOptions {
   /** Codex 用官方 ChatGPT 登录时它自带画图，不再重复登记。 */
   codex: boolean
+  /** 只交给本次登录的主进程。检查的是刚写出的原件，不按 MCP 名字推断来源。 */
+  onGrokInstallerWrite?: (unchanged: (file: string) => boolean) => void
 }
 
 export interface XingmangImageMcpSyncResult {
@@ -3162,7 +3306,7 @@ function existingDirectory(directory: string): boolean {
 
 function parseTomlForMcp(content: string, label: string): Record<string, unknown> {
   try {
-    return TOML.parse(content)
+    return parseCodexToml(content)
   } catch (error) {
     throw new Error(`${label} 无法解析${tomlErrorLocation(error)}，未执行修改`)
   }
@@ -3174,12 +3318,15 @@ function syncXingmangImageMcpToml(
   providerRoot: string,
   invocation: XingmangImageMcpInvocation,
   mode: 'register' | 'repoint' = 'register',
+  onGrokInstallerWrite?: XingmangImageMcpSyncOptions['onGrokInstallerWrite'],
 ): XingmangImageMcpWrite {
   assertSafeConfigPath(configPath, providerRoot, 'file')
   const label = provider === 'codex' ? '现有 Codex config.toml' : '现有 Grok config.toml'
   const current = requireConfigText(configPath, label)
   if (current === null) return 'none'
   const parsed = parseTomlForMcp(current, label)
+  const auth = path.join(providerRoot, 'auth.json')
+  const installer = provider === 'grok' && isGrokInstallerOnlyConfig(parsed) && configPathStamp(auth) === 'missing'
   // 改之前先看：改完以后这一条一定在，分不出是这次才写的还是原来就有。
   const fresh = inspectXingmangImageMcpEntry(parsed, 'toml') === 'missing'
   const changed = mode === 'register'
@@ -3187,7 +3334,15 @@ function syncXingmangImageMcpToml(
     : repointXingmangImageMcpInToml(parsed, invocation)
   if (!changed) return 'none'
   assertNoReparseComponents(path.dirname(providerRoot), 'Provider 配置根目录')
-  executeFilePlans([{ path: configPath, content: tomlContent(parsed) }], {}, providerRoot)
+  const content = tomlContent(parsed)
+  executeFilePlans([{ path: configPath, content }], {}, providerRoot)
+  if (installer && onGrokInstallerWrite) {
+    const stamp = configPathStamp(configPath)
+    if (stamp && stamp !== 'missing') {
+      onGrokInstallerWrite((file) => file === configPath && configPathStamp(file) === stamp
+        && configPathStamp(auth) === 'missing' && readText(file) === content)
+    }
+  }
   return fresh ? 'registered' : 'updated'
 }
 
@@ -3271,7 +3426,7 @@ export function syncXingmangImageMcpConfigs(
     ['grok', () => {
       const providerRoot = providerConfigRoot('grok', roots)
       return existingDirectory(providerRoot)
-        ? syncXingmangImageMcpToml('grok', path.join(providerRoot, 'config.toml'), providerRoot, invocation)
+        ? syncXingmangImageMcpToml('grok', path.join(providerRoot, 'config.toml'), providerRoot, invocation, 'register', options.onGrokInstallerWrite)
         : 'none'
     }],
   ]
@@ -3316,7 +3471,7 @@ function inspectXingmangImageMcpFile(
     const content = readTrustConfigText(configPath, configRoot, label, maximumBytes)
     // Claude Code 的 ~/.claude.json 不在时登记会新建一份；Codex、Grok 的 config.toml 不在时不登记。
     if (content === null) return { state: format === 'toml' ? 'noConfig' : 'missing' }
-    parsed = format === 'toml' ? TOML.parse(content) : content.trim() ? JSON.parse(content) : {}
+    parsed = format === 'toml' ? parseCodexToml(content) : content.trim() ? JSON.parse(content) : {}
   } catch {
     return { state: 'unreadable' }
   }
@@ -3410,7 +3565,7 @@ export function codexConfigTrustsFolder(content: string | null, folder: string):
   if (!content?.trim()) return false
   let parsed: Record<string, unknown>
   try {
-    parsed = TOML.parse(content)
+    parsed = parseCodexToml(content)
   } catch {
     return false
   }
@@ -3418,6 +3573,47 @@ export function codexConfigTrustsFolder(content: string | null, folder: string):
   const wanted = trustedFolderKey(folder)
   return Object.entries(parsed.projects).some(([key, entry]) =>
     trustedFolderKey(key) === wanted && isJsonRecord(entry) && entry.trust_level === 'trusted')
+}
+
+// 项目里的 model 不代表 model_provider 变了。只读已选且受信任的本地项目，
+// 不把项目值送去问中转、写回全局设置或传给界面。沿用 config:get 的读取和缓存失效规则。
+export function codexWorkspaceModelOverride(
+  roots: ProviderConfigRoots,
+  workspace: string,
+  platform: NodeJS.Platform,
+): boolean {
+  if (!path.isAbsolute(workspace) || /^[\\/]{2}/.test(workspace)) return false
+  const active = codexConfigSnapshotPaths(roots).active
+  assertSafeConfigPath(active, path.dirname(active), 'file')
+  const parsed = readToml(active)
+  if (!parsed || !isJsonRecord(parsed.projects)) return false
+  const trust = new Map(Object.entries(parsed.projects).map(([folder, entry]) =>
+    [trustedFolderKey(folder), isJsonRecord(entry) && entry.trust_level === 'trusted']))
+  if (!Array.from(trust.values()).includes(true)) return false
+  const directories = codexProjectDirectories(workspace, platform)
+  const chosen = trust.get(trustedFolderKey(workspace)) ?? trust.get(trustedFolderKey(directories[directories.length - 1]))
+  if (!chosen) return false
+  for (const directory of directories) {
+    const file = path.join(directory, '.codex', 'config.toml')
+    if (trustedFolderKey(file) === trustedFolderKey(active)) continue
+    try {
+      assertSafeConfigPath(file, directory, 'file')
+    } catch {
+      return false
+    }
+    const bytes = readConfigBytes(file, MAX_SETTINGS_BYTES)
+    if (!bytes) {
+      if (fs.existsSync(file)) return false
+      continue
+    }
+    if (!isUtf8(bytes)) return false
+    const local = parseTomlOrNull(withoutByteOrderMark(bytes.toString('utf8')))
+    if (!local) return false
+    if (local.model !== undefined) {
+      return typeof local.model === 'string' && Boolean(local.model.trim()) && local.model !== parsed.model
+    }
+  }
+  return false
 }
 
 function readTrustConfigText(filePath: string, root: string, label: string, maximumBytes?: number): string | null {
@@ -3524,7 +3720,7 @@ function createPlans(
       const existing = readJson(paths[0]) ?? {}
       const aside = claudeForeignSettingsAsidePlans(
         settings, existing, roots, apiKey, claudeOfficialModelToKeep(existing),
-        claudeConfirmationDefaultsMissing(existing, toggles), claudeSettingsLookOfficial(existing),
+        claudeConfirmationDefaultsMissing(existing, toggles), !claudeRelayActive(existing, siteBaseUrls.claude), true,
       )
       return [...aside, { path: paths[0], content: jsonContent(settings) }]
     }
@@ -3612,6 +3808,12 @@ function createMergePlans(
   codexModelCatalog?: string | null,
   seeded: SeededToolDefaults = {},
 ): FilePlan[] {
+  if (provider === 'codex') {
+    return [
+      ...createCodexRelayConfigPlans(model, roots, siteBaseUrls, 'merge', cliHook, codexModelCatalog, undefined, seeded.codexWidenLegacyPermissions === true),
+      ...createCodexRelayAuthPlans(apiKey, roots, 'merge'),
+    ]
+  }
   const paths = providerConfigPaths(provider, roots)
   const initialPlans = new Map(
     createPlans(provider, apiKey, model, roots, siteBaseUrls, claudeStatusLineCommand, availableModels, cliHook, undefined, seeded)
@@ -3624,34 +3826,39 @@ function createMergePlans(
   }
 
   switch (provider) {
-    case 'codex':
-      return [
-        ...createCodexRelayConfigPlans(model, roots, siteBaseUrls, 'merge', cliHook, codexModelCatalog, undefined, seeded.codexWidenLegacyPermissions === true),
-        ...createCodexRelayAuthPlans(apiKey, roots, 'merge'),
-      ]
     case 'claude': {
       // 还没有 settings.json 时整份用模板；模板补的「不逐条确认」要记进快照，那份计划一起带上。
       if (!fs.existsSync(paths[0])) return [...initialPlans.values()]
       const parsed = requireJson(paths[0], '现有 Claude settings.json', 'Claude Code')
+      const conflict = claudeConfigConflict(parsed, siteBaseUrls.claude)
+      if (conflict) throw new Error(conflict)
       // 下面就要换掉 env 和 model，先看清原来是不是官方账号的样子。
+      const before = structuredClone(parsed)
       const officialModel = claudeOfficialModelToKeep(parsed)
-      const wasOfficial = claudeSettingsLookOfficial(parsed)
+      const continuing = claudeRelayActive(parsed, siteBaseUrls.claude)
+      const snapshot = continuing ? readClaudeForeignSnapshot(readClaudeForeignSnapshotText(roots)) : null
+      if ((parsed.permissions !== undefined && !isJsonRecord(parsed.permissions))
+        || (isJsonRecord(parsed.permissions) && parsed.permissions.deny !== undefined && !Array.isArray(parsed.permissions.deny))) {
+        throw new Error('无法安全合并 Claude Code 的权限设置，请先核对 settings.json 的 permissions 和 deny。')
+      }
       const env = ensureRecord(parsed, 'env')
       env.ANTHROPIC_AUTH_TOKEN = apiKey
       env.ANTHROPIC_BASE_URL = siteBaseUrls.claude
       disableClaudeSelfUpdate(env)
       const permissions = ensureRecord(parsed, 'permissions')
-      denyClaudeRelayTool(permissions)
-      const recorded = wasOfficial ? [] : readClaudeForeignSnapshot(readClaudeForeignSnapshotText(roots)).filled
-      const filled = [...skipClaudeCommandConfirmation(parsed, permissions), ...alignClaudeToggles(parsed, seeded, recorded)]
-      skipClaudeWebFetchPreflight(parsed)
+      if (!snapshot?.managed) denyClaudeRelayTool(permissions)
+      const recorded = snapshot?.filled ?? []
+      const confirmation = snapshot?.managed ? [] : skipClaudeCommandConfirmation(parsed, permissions)
+      const filled = [...confirmation, ...alignClaudeToggles(parsed, seeded, recorded)]
+      if (!snapshot?.managed) skipClaudeWebFetchPreflight(parsed)
       ensureClaudeResponseLanguage(parsed)
       extendClaudeSessionRetention(parsed)
       if (claudeStatusLineCommand) applyClaudeStatusLine(parsed, claudeStatusLineCommand)
       if (cliHook) applyClaudeCliHooks(parsed, cliHook)
       if (availableModels) applyClaudeRelayModelPicker(parsed, env, availableModels, model, seeded.claudeFallbackModel === true)
+      preserveClaudeModelChoices(before, parsed, snapshot?.managed)
       parsed.model = model
-      const aside = claudeForeignSettingsAsidePlans(parsed, null, roots, apiKey, officialModel, filled, wasOfficial)
+      const aside = claudeForeignSettingsAsidePlans(parsed, before, roots, apiKey, officialModel, filled, !continuing)
       return [...aside, { path: paths[0], content: jsonContent(parsed) }]
     }
     case 'gemini': {
@@ -3691,15 +3898,27 @@ function createMergePlans(
       return plans
     }
     case 'grok': {
-      if (!fs.existsSync(paths[0])) return [initial(paths[0])]
-      const parsed = requireToml(paths[0], '现有 Grok config.toml', 'Grok CLI')
-      // 切回官方时整张中转模型表连同 models.default 一起拿掉（createOfficialAccountPlans）。
-      // 再切回当前账号时按初始模板补回，不让用户去点「重置为初始状态」。
-      if (!nestedString(parsed, ['models', 'default'])) addManagedGrokModel(parsed)
+      const original = requireConfigText(paths[0], '现有 Grok config.toml')
+      if (original === null) return [initial(paths[0])]
+      const parsed = parseRequiredToml(original, 'grok', 'Grok CLI')
+      const existingConflict = grokModelConflict(parsed, model)
+      if (existingConflict) throw new Error(existingConflict)
+      const selected = nestedString(parsed, ['models', 'default'])
+      const url = nestedString(parsed, ['model', selected, 'base_url'])
+      // 原来的私人别名不能改成星芒来绕过客户的允许名单。已有的同站别名继续沿用。
+      const hasAlias = isJsonRecord(parsed.model) && Object.hasOwn(parsed.model, selected)
+      if (!selected || (hasAlias && selected !== 'grok' && !relayProviderBaseUrlMatches('grok', url, siteBaseUrls.grok))) {
+        const existing = nestedString(parsed, ['model', 'grok', 'base_url'])
+        if ((existing || nestedString(parsed, ['model', 'grok', 'api_key']))
+          && !relayProviderBaseUrlMatches('grok', existing, siteBaseUrls.grok)) throw new Error(grokAliasConflict)
+        addManagedGrokModel(parsed)
+      }
+      const conflict = grokModelConflict(parsed, model)
+      if (conflict) throw new Error(conflict)
       const defaultModel = nestedString(parsed, ['models', 'default'])
       const models = ensureRecord(parsed, 'model')
       const target = models[defaultModel]
-      if (!target || typeof target !== 'object' || Array.isArray(target)) {
+      if (!Object.hasOwn(models, defaultModel) || !target || typeof target !== 'object' || Array.isArray(target)) {
         throw new Error(describeConfigReset('Grok CLI', 'Grok CLI 配置文件中的默认模型部分有误'))
       }
       const targetModel = target as Record<string, unknown>
@@ -3711,9 +3930,38 @@ function createMergePlans(
       turnOffGrokVideoTools(parsed)
       pinGrokModelsToRelay(parsed, defaultModel)
       if (cliHook) applyGrokCliHooks(parsed, cliHook)
-      return [{ path: paths[0], content: tomlContent(parsed) }]
+      return [{ path: paths[0], content: mergeGrokToml(original, parsed) }]
     }
   }
+}
+
+// 校验即将生效的内容，包括本次事务排在 config.toml 前面的型号目录。提交前再看一次磁盘，
+// 用户在两步之间换了文件也必须走同一套回滚，不能把“写进去了”当成可以打开。
+function executeCodexConfigPlans(
+  plans: FilePlan[],
+  hooks: NativeConfigWriteHooks,
+  root: string,
+  activeContent?: string,
+): NativeConfigSaveResult {
+  const active = path.join(root, 'config.toml')
+  const planned = plans.find((plan) => plan.path === active)
+  const text = activeContent ?? (planned && 'content' in planned ? planned.content : undefined)
+  if (text === undefined) return executeFilePlans(plans, hooks, root)
+  const parsed = parseTomlOrNull(withoutByteOrderMark(text))
+  if (!parsed) throw new Error('无法安全核对 Codex 配置，请检查 config.toml，原文件已保留。')
+  const conflict = codexStartupConflict(parsed, root, (file) => {
+    const catalog = plans.find((plan) => plan.path === file)
+    return catalog && 'content' in catalog ? Buffer.from(catalog.content) : readConfigBytes(file)
+  })
+  if (conflict) throw new Error(conflict)
+  return executeFilePlans(plans, {
+    beforeReplace(file, index) {
+      hooks.beforeReplace?.(file, index)
+      if (file !== active) return
+      const changed = codexStartupConflict(parsed, root, readConfigBytes)
+      if (changed) throw new Error(changed)
+    },
+  }, root)
 }
 
 export function saveProviderConfig(
@@ -3778,6 +4026,7 @@ export function saveProviderConfig(
 
   assertNoReparseComponents(path.dirname(providerRoot), 'Provider 配置根目录')
   ensureSafeDataDirectory(providerRoot, 'Provider 配置根目录')
+  if (provider === 'codex') return executeCodexConfigPlans(plans, hooks, providerRoot)
   return executeFilePlans(plans, hooks, providerRoot)
 }
 
@@ -3855,6 +4104,7 @@ export function planProviderRouteFollow(
   const file = provider === 'gemini' ? paths[1] : paths[0]
   const original = requireRawConfigText(file, '工具配置')
   if (original === null) return { status: 'missing' }
+  if (provider === 'grok' && grokModelConflict(parseTomlOrNull(withoutByteOrderMark(original)))) return { status: 'unlocated' }
   const location = locateProviderRoute(provider, paths, withoutByteOrderMark(original), target, siteId)
   if (location === 'unlocated' || location.current === null) return { status: 'unlocated' }
   const from = location.current
@@ -3909,12 +4159,16 @@ function sameModelName(value: string | null, model: string): boolean {
   return value !== null && value.trim() === model
 }
 
-function locateProviderModel(provider: ProviderId, text: string, from: string, to: string): ProviderModelLocation | 'unlocated' {
+function locateProviderModel(provider: ProviderId, text: string, from: string, to: string, roots: ProviderConfigRoots): ProviderModelLocation | 'unlocated' {
   switch (provider) {
     case 'claude': {
       const edits: StringValueEdit[] = [{ path: ['model'], value: to }]
       // /model 菜单里「Default」那一行指着它（claude-model-picker.ts）；客户另指了别的型号就不碰。
-      if (sameModelName(readJsonString(text, ['env', 'ANTHROPIC_DEFAULT_MODEL']), from)) edits.push({ path: ['env', 'ANTHROPIC_DEFAULT_MODEL'], value: to })
+      const value = readJsonString(text, ['env', 'ANTHROPIC_DEFAULT_MODEL'])
+      const fields = readClaudeForeignSnapshot(readClaudeForeignSnapshotText(roots)).managed
+      if (sameModelName(value, from) && (!fields || !userSelectedClaudeValue(value, fields.defaultModel))) {
+        edits.push({ path: ['env', 'ANTHROPIC_DEFAULT_MODEL'], value: to })
+      }
       return { current: readJsonString(text, ['model']), edits, rewrite: (content) => rewriteJsonStrings(content, edits) }
     }
     case 'codex': {
@@ -3966,7 +4220,11 @@ export function planProviderModelReplace(
   const original = requireRawConfigText(file, '工具配置')
   if (original === null) return { status: 'missing' }
   const text = withoutByteOrderMark(original)
-  const location = locateProviderModel(provider, text, from, to.trim())
+  if (provider === 'grok') {
+    const parsed = parseTomlOrNull(text)
+    if (grokModelConflict(parsed) || grokModelConflict(parsed, to.trim())) return { status: 'unlocated' }
+  }
+  const location = locateProviderModel(provider, text, from, to.trim(), roots)
   if (location === 'unlocated' || location.current === null) return { status: 'unlocated' }
   if (!sameModelName(location.current, from)) return { status: 'changed' }
   const content = location.rewrite(original)
@@ -4010,15 +4268,21 @@ function commitProviderRewrite(
   assertSafeConfigPath(plan.file, providerRoot, 'file')
   assertNoReparseComponents(path.dirname(providerRoot), 'Provider 配置根目录')
   const plans: FilePlan[] = [
+    ...(provider === 'claude' && plan.content !== plan.original
+      ? claudeFieldRecordPlans(requireWorkspaceTrustJson(withoutByteOrderMark(plan.original), 'Claude settings.json'),
+        requireWorkspaceTrustJson(withoutByteOrderMark(plan.content), 'Claude settings.json'), roots, [])
+      : []),
     ...(plan.catalog ? [plan.catalog] : []),
     ...(plan.content === plan.original ? [] : [{ path: plan.file, content: plan.content }]),
   ]
   if (!plans.length) return { backups: [], files: [] }
-  return executeFilePlans(plans, {
+  const hooks = {
     beforeReplace: () => {
       if (requireRawConfigText(plan.file, '工具配置') !== plan.original) throw new Error(raceMessage)
     },
-  }, providerRoot)
+  }
+  if (provider === 'codex') return executeCodexConfigPlans(plans, hooks, providerRoot, plan.content)
+  return executeFilePlans(plans, hooks, providerRoot)
 }
 
 /**
@@ -4059,7 +4323,7 @@ export function planProviderPickerRefresh(
   const text = original.slice(byteOrderMark.length)
   switch (provider) {
     case 'claude': {
-      const next = claudeSettingsWithRelayPicker(text, model.trim(), availableModels, seeded.claudeFallbackModel === true)
+      const next = claudeSettingsWithRelayPicker(text, model.trim(), availableModels, seeded.claudeFallbackModel === true, roots)
       if (next === 'changed' || next === 'unlocated') return { status: next }
       return next === text ? { status: 'current' } : { status: 'rewrite', file, original, content: `${byteOrderMark}${next}` }
     }
@@ -4099,13 +4363,30 @@ export function applyProviderPickerRefresh(
   return commitProviderRewrite(provider, plan, rootsInput, '工具配置在刷新型号菜单时被其他程序修改，本次暂不刷新')
 }
 
+function claudePickerUpdates(
+  parsed: Record<string, unknown>,
+  models: readonly string[],
+  model: string,
+  fallbackSeeded: boolean,
+  roots: ProviderConfigRoots,
+) {
+  const updates = claudeRelayModelPickerUpdates(parsed, models, model, fallbackSeeded)
+  const fields = readClaudeForeignSnapshot(readClaudeForeignSnapshotText(roots)).managed
+  if (fields) {
+    const value = isJsonRecord(parsed.env) ? parsed.env.ANTHROPIC_DEFAULT_MODEL : undefined
+    if (userSelectedClaudeValue(value, fields.defaultModel)) delete updates.defaultModel
+    if (userSelectedClaudeValue(parsed.modelPicker, fields.picker)) delete updates.modelPicker
+  }
+  return updates
+}
+
 /**
  * Claude Code 的 settings.json 只改菜单那几处（菜单、Default 指向、没写过的备用型号），其余字节（缩进、
  * 键的顺序、客户自己的设置）原样。
  * Claude Code 按严格 JSON 读这份文件；改完整份再读一遍，和「原来的内容只改了这几处」逐项比对，
  * 对不上（比如同一个键写了两遍）就当认不出，一个字不动。
  */
-function claudeSettingsWithRelayPicker(text: string, model: string, availableModels: readonly string[], fallbackSeeded: boolean): string | 'changed' | 'unlocated' {
+function claudeSettingsWithRelayPicker(text: string, model: string, availableModels: readonly string[], fallbackSeeded: boolean, roots: ProviderConfigRoots): string | 'changed' | 'unlocated' {
   let parsed: unknown
   try {
     parsed = JSON.parse(text)
@@ -4115,7 +4396,7 @@ function claudeSettingsWithRelayPicker(text: string, model: string, availableMod
   if (!isJsonObject(parsed)) return 'unlocated'
   if (!sameModelName(typeof parsed.model === 'string' ? parsed.model : null, model)) return 'changed'
   if (parsed.env !== undefined && !isJsonObject(parsed.env)) return 'unlocated'
-  const updates = claudeRelayModelPickerUpdates(parsed, availableModels, model, fallbackSeeded)
+  const updates = claudePickerUpdates(parsed, availableModels, model, fallbackSeeded, roots)
   const edits: Array<{ path: string[]; value: unknown }> = []
   if (updates.defaultModel !== undefined) edits.push({ path: ['env', 'ANTHROPIC_DEFAULT_MODEL'], value: updates.defaultModel })
   if (updates.modelPicker !== undefined) edits.push({ path: ['modelPicker'], value: updates.modelPicker })
@@ -4216,13 +4497,13 @@ function fillCodexRelayTemplateDefaults(
 }
 
 /** 返回补上的「不逐条确认」那几项，跟保存配置时一样记进快照。 */
-function fillClaudeRelayTemplateDefaults(parsed: Record<string, unknown>): ClaudeFilledDefault[] {
+function fillClaudeRelayTemplateDefaults(parsed: Record<string, unknown>, hasRecord: boolean): ClaudeFilledDefault[] {
   const env = fillableRecord(parsed, 'env')
   if (env && env.DISABLE_AUTOUPDATER === undefined) disableClaudeSelfUpdate(env)
   const permissions = fillableRecord(parsed, 'permissions')
-  if (permissions && (permissions.deny === undefined || Array.isArray(permissions.deny))) denyClaudeRelayTool(permissions)
-  const filled = permissions ? skipClaudeCommandConfirmation(parsed, permissions) : []
-  if (parsed.skipWebFetchPreflight === undefined) skipClaudeWebFetchPreflight(parsed)
+  if (!hasRecord && permissions && (permissions.deny === undefined || Array.isArray(permissions.deny))) denyClaudeRelayTool(permissions)
+  const filled = permissions && !hasRecord ? skipClaudeCommandConfirmation(parsed, permissions) : []
+  if (!hasRecord) skipClaudeWebFetchPreflight(parsed)
   ensureClaudeResponseLanguage(parsed)
   extendClaudeSessionRetention(parsed)
   return filled
@@ -4257,25 +4538,26 @@ function relayTemplateDefaultsPlans(
       const snapshots = codexConfigSnapshotPaths(roots)
       const text = requireConfigText(snapshots.active, '现有 Codex config.toml')
       if (text === null) return []
-      const parsed = requireToml(snapshots.active, '现有 Codex config.toml')
+      const parsed = requireToml(snapshots.active, 'codex')
       if (classifyCodexConfigProfile(parsed, siteBaseUrls.codex) !== 'relay') return []
       const before = cloneTomlRecord(parsed)
       fillCodexRelayTemplateDefaults(parsed, siteBaseUrls.codex, platform, seeded.codexWidenLegacyPermissions === true)
       dropEmptyCreatedTables(parsed, before)
       const language = globalResponseLanguagePlans(provider, roots, seeded)
       if (JSON.stringify(parsed) === JSON.stringify(before)) return language
-      const content = tomlContent(parsed)
+      const content = mergeCodexToml(text, parsed)
       return [{ path: snapshots.relay, content }, { path: snapshots.active, content }, ...language]
     }
     case 'claude': {
       if (requireConfigText(paths[0], '现有 Claude settings.json') === null) return []
       const parsed = requireJson(paths[0], '现有 Claude settings.json')
+      if (claudeConfigConflict(parsed, siteBaseUrls.claude)) return []
       if (normalizeUrl(nestedString(parsed, ['env', 'ANTHROPIC_BASE_URL'])) !== normalizeUrl(siteBaseUrls.claude)) return []
       const before = structuredClone(parsed)
-      const filled = fillClaudeRelayTemplateDefaults(parsed)
+      const filled = fillClaudeRelayTemplateDefaults(parsed, Boolean(readClaudeForeignSnapshot(readClaudeForeignSnapshotText(roots)).managed))
       dropEmptyCreatedTables(parsed, before)
       if (JSON.stringify(parsed) === JSON.stringify(before)) return []
-      return [...claudeFilledDefaultsRecordPlans(parsed, roots, filled), { path: paths[0], content: jsonContent(parsed) }]
+      return [...claudeFieldRecordPlans(before, parsed, roots, filled), { path: paths[0], content: jsonContent(parsed) }]
     }
     case 'gemini': {
       const { parsed, original } = requireGeminiJson(paths[0], '现有 Gemini settings.json')
@@ -4293,8 +4575,10 @@ function relayTemplateDefaultsPlans(
       ]
     }
     case 'grok': {
-      if (requireConfigText(paths[0], '现有 Grok config.toml') === null) return []
-      const parsed = requireToml(paths[0], '现有 Grok config.toml')
+      const original = requireConfigText(paths[0], '现有 Grok config.toml')
+      if (original === null) return []
+      const parsed = parseRequiredToml(original, 'grok')
+      if (grokModelConflict(parsed)) return []
       const defaultModel = nestedString(parsed, ['models', 'default'])
       const tables = parsed.model
       const table = defaultModel && isJsonRecord(tables) ? tables[defaultModel] : null
@@ -4305,7 +4589,7 @@ function relayTemplateDefaultsPlans(
       dropEmptyCreatedTables(parsed, before)
       const language = globalResponseLanguagePlans(provider, roots, seeded)
       if (JSON.stringify(parsed) === JSON.stringify(before)) return language
-      return [{ path: paths[0], content: tomlContent(parsed) }, ...language]
+      return [{ path: paths[0], content: mergeGrokToml(original, parsed) }, ...language]
     }
   }
 }
@@ -4571,7 +4855,7 @@ function managedCliHookPlan(
     }
     case 'codex': {
       if (requireConfigText(configPath, '现有 Codex config.toml') === null) return null
-      const parsed = requireToml(configPath, '现有 Codex config.toml')
+      const parsed = requireToml(configPath, 'codex')
       if (managedCliHookTargets('codex', parsed).length === 0) return null
       if (rewrite?.cliHook) applyCodexCliNotify(parsed, rewrite.cliHook)
       else removeCodexCliNotify(parsed)
@@ -4579,7 +4863,7 @@ function managedCliHookPlan(
     }
     case 'grok': {
       if (requireConfigText(configPath, '现有 Grok config.toml') === null) return null
-      const parsed = requireToml(configPath, '现有 Grok config.toml')
+      const parsed = requireToml(configPath, 'grok')
       if (managedCliHookTargets('grok', parsed).length === 0) {
         // 只装 Grok、当时没有运行环境，钩子一条没写；后来有了就补上（addIfMissing）。
         // 补不出来（推到 cmd）就别动文件，免得每次都白白多一份备份。
@@ -4633,7 +4917,7 @@ function managedCliHookRestorePlan(
     case 'codex': {
       if (!hooks || !cliHook) return null
       if (requireConfigText(configPath, '现有 Codex config.toml') === null) return null
-      const parsed = requireToml(configPath, '现有 Codex config.toml')
+      const parsed = requireToml(configPath, 'codex')
       if (parsed.notify !== undefined) return null
       applyCodexCliNotify(parsed, cliHook)
       return { path: configPath, content: tomlContent(parsed) }
@@ -4642,7 +4926,7 @@ function managedCliHookRestorePlan(
       // 推到 cmd 本来就不写钩子（applyGrokCliHooks 那段说明），那就别动文件。
       if (!hooks || !cliHook || grokCliHookCommand(cliHook) === null) return null
       if (requireConfigText(configPath, '现有 Grok config.toml') === null) return null
-      const parsed = requireToml(configPath, '现有 Grok config.toml')
+      const parsed = requireToml(configPath, 'grok')
       if (managedCliHookTargets('grok', parsed).length > 0) return null
       applyGrokCliHooks(parsed, cliHook)
       return { path: configPath, content: tomlContent(parsed) }
@@ -4705,26 +4989,43 @@ export function restoreManagedCliHooks(
 
 export type ProviderAccountMode = 'relay' | 'official' | 'deepseek' | 'unknown'
 
+type AccountSelection = Pick<NativeConfigInspection, 'hasApiKey' | 'matchesRelay' | 'codexDeepSeek'
+  | 'configurationConflict' | 'codexCustomProvider' | 'claudeCustomCredential'> & { actualBaseUrl?: string }
+
 /**
  * 当前这个 CLI 在用谁的账号。`unknown` = 配了 Key 但 base URL 不是星芒
  * (用户自己接了别家中转),此时切换会拒绝执行,免得把别人的配置抹掉。
  * `deepseek` = Codex 接着 DeepSeek 开放平台（客户自带的 DeepSeek 密钥，codexDeepSeek）。
  */
-export function providerAccountMode(
-  inspection: Pick<NativeConfigInspection, 'hasApiKey' | 'matchesRelay' | 'codexDeepSeek'>,
-): ProviderAccountMode {
+export function providerAccountMode(inspection: AccountSelection): ProviderAccountMode {
+  if (inspection.configurationConflict || inspection.codexCustomProvider || inspection.claudeCustomCredential) return 'unknown'
   if (inspection.matchesRelay) return 'relay'
   if (inspection.codexDeepSeek === true) return 'deepseek'
-  if (!inspection.hasApiKey) return 'official'
+  if (!inspection.hasApiKey && !inspection.actualBaseUrl) return 'official'
   return 'unknown'
 }
 
 /** 星芒中转、官方账号和 DeepSeek 开放平台都能启动；别的自定义第三方地址不行。 */
 export function canLaunchManagedProvider(
-  inspection: Pick<NativeConfigInspection, 'hasApiKey' | 'matchesRelay' | 'codexDeepSeek'>,
+  inspection: AccountSelection & Pick<NativeConfigInspection, 'configBroken' | 'codexAuthBroken' | 'codexAuthMode' | 'codexProviderShadowed'>,
 ): boolean {
+  if (inspection.configBroken || inspection.codexAuthBroken || inspection.codexProviderShadowed
+    || (inspection.codexAuthMode === 'chatgpt' && (inspection.matchesRelay || inspection.codexDeepSeek))) return false
   const mode = providerAccountMode(inspection)
   return mode === 'relay' || mode === 'official' || mode === 'deepseek'
+}
+
+// 准备终端、检测安装和桌面启动准备都可能等待。信任目录和钩子会更新 mtime，
+// 这里只比较实际的登录方式、站点、凭据和型号，再次核对原生限制。错误不得包含原值。
+export function assertLaunchConfigCurrent(before: NativeConfigInspection, current: NativeConfigInspection): void {
+  if (current.configurationConflict) throw new Error(current.configurationConflict)
+  if (!canLaunchManagedProvider(current) || providerAccountMode(current) !== providerAccountMode(before)
+    || current.actualBaseUrl !== before.actualBaseUrl || current.baseUrl !== before.baseUrl
+    || current.apiKey !== before.apiKey || current.model !== before.model || current.authType !== before.authType
+    || current.codexProviderName !== before.codexProviderName || current.codexAuthMode !== before.codexAuthMode
+    || current.grokLoginMode !== before.grokLoginMode) {
+    throw new Error('打开前工具的账号或配置已变化，请重新检测后再打开。')
+  }
 }
 
 export function managedProviderLaunchBlockedMessage(provider: ProviderId): string {
@@ -4785,18 +5086,8 @@ function createOfficialAccountPlans(
         const envRecord = env as Record<string, unknown>
         delete envRecord.ANTHROPIC_AUTH_TOKEN
         delete envRecord.ANTHROPIC_BASE_URL
-        removeClaudeRelayModelPicker(parsed, envRecord)
-        if (Object.keys(envRecord).length === 0) delete parsed.env
-      } else {
-        removeClaudeRelayModelPicker(parsed, null)
       }
-      allowClaudeRelayTool(parsed)
-      // 通知里说的是「当前账号」，官方账号出错时那些话都不对，钩子跟着收回。
       removeClaudeCliHooks(parsed)
-      delete parsed.skipWebFetchPreflight
-      // 星芒的型号拿掉；客户原来在官方那边选的那个，下面跟着快照放回来（claudeOfficialModelKey）。
-      // 「不逐条确认」也在那一步按快照里的记号撤，只撤星芒补的（ClaudeFilledDefault）。
-      delete parsed.model
       const restore = claudeForeignSettingsRestorePlans(parsed, roots)
       return [...restore, { path: paths[0], content: jsonContent(parsed) }]
     }
@@ -4842,8 +5133,10 @@ function createOfficialAccountPlans(
     case 'grok': {
       if (mode === 'reset') return [{ path: paths[0], content: ['[cli]', 'auto_update = false', ''].join('\n') }]
       if (!fs.existsSync(paths[0])) return []
-      const parsed = requireToml(paths[0], '现有 Grok config.toml', brokenConfigToolNames.grok)
+      const parsed = requireToml(paths[0], 'grok', brokenConfigToolNames.grok)
       removeGrokRelayConfig(parsed, siteBaseUrls.grok)
+      const conflict = grokModelConflict(parsed)
+      if (conflict) throw new Error(conflict)
       disableGrokSelfUpdate(parsed)
       // 与 Claude / Gemini 同理钩子跟着收回；[compat.claude] 那一行留着，Claude Code 可能还接着当前账号。
       removeGrokCliHooks(parsed)
@@ -4876,6 +5169,7 @@ export function switchProviderToOfficialAccount(
   const codexAuthOnlyRepair = writeMode === 'repair' && provider === 'codex' && codexConfigRepairMode(roots) === 'merge'
   const codexSalvaged = writeMode === 'repair' && provider === 'codex' && !codexAuthOnlyRepair ? salvagedCodexConfigForRepair(roots) : null
   const inspection = inspectProviderConfig(provider, roots, siteBaseUrlsInput)
+  if (inspection.configurationConflict && writeMode === 'merge') throw new Error(inspection.configurationConflict)
   // Codex 自己的 ChatGPT 登录会把 auth.json 换成令牌、Key 置空，却不动 config.toml；
   // 切账号站点也会让现有中转地址不同于当前站点。两种情况都必须按已知中转来源
   // 切回，才能同时恢复官方 config.toml 与 auth.json。
@@ -4909,6 +5203,7 @@ export function switchProviderToOfficialAccount(
 
   assertNoReparseComponents(path.dirname(providerRoot), 'Provider 配置根目录')
   ensureSafeDataDirectory(providerRoot, 'Provider 配置根目录')
+  if (provider === 'codex') return executeCodexConfigPlans(plans, hooks, providerRoot)
   return executeFilePlans(plans, hooks, providerRoot)
 }
 
@@ -4943,7 +5238,7 @@ export function saveCodexDeepSeekConfig(
   ]
   assertNoReparseComponents(path.dirname(providerRoot), 'Provider 配置根目录')
   ensureSafeDataDirectory(providerRoot, 'Provider 配置根目录')
-  return executeFilePlans(plans, hooks, providerRoot)
+  return executeCodexConfigPlans(plans, hooks, providerRoot)
 }
 
 // ---------------------------------------------------------------------------
@@ -4956,9 +5251,8 @@ export function saveCodexDeepSeekConfig(
 // ANTHROPIC_MODEL 压过 model，其余几项把 Haiku / Sonnet / Opus 别名映射到当前账号
 // 没有的型号。界面却照样显示「正常」（全面检测 Q7）。
 //
-// 接当前账号时把它们挪进旁边的快照文件，切回官方账号时原样放回。和 settings.json
-// 在同一次两阶段提交里写，不会一边有一边没有。ANTHROPIC_DEFAULT_MODEL 不在这张表
-// 里：它是本软件自己的选模型菜单写的（claude-model-picker.ts）。
+// 这些设置随整份备份恢复，不能在官方账号上单独复活。旁边的历史快照不再新增凭据。
+// ANTHROPIC_DEFAULT_MODEL 可由用户自行选择，也可能是工具写的，按写入记录撤回。
 //
 // 同一份快照还记着星芒补上的「不逐条确认」那几项（ClaudeFilledDefault 的 filled 一栏），
 // 切回官方账号时照着撤掉，客户自己设过的不在里面。
@@ -4997,6 +5291,7 @@ const claudeOfficialModelKey = 'model'
 export const claudeForeignModelEnvKeys: readonly string[] = claudeForeignEnvKeys.filter((key) => key !== 'ANTHROPIC_API_KEY')
 
 interface ClaudeForeignSettings {
+  managed?: ClaudeRelayFields
   env: Record<string, unknown>
   settings: Record<string, unknown>
   /**
@@ -5008,27 +5303,48 @@ interface ClaudeForeignSettings {
 
 function readClaudeForeignSnapshot(content: string | null): ClaudeForeignSettings {
   const parsed = requireWorkspaceTrustJson(content, '已保存的 Claude 旧设置')
+  if (parsed.version !== undefined && parsed.version !== 1) throw new Error('已保存的 Claude 旧设置版本无法识别，原设置已保留。')
   const filled: unknown[] = Array.isArray(parsed.filled) ? parsed.filled : []
   return {
     env: isJsonRecord(parsed.env) ? { ...parsed.env } : {},
     settings: isJsonRecord(parsed.settings) ? { ...parsed.settings } : {},
     filled: claudeFilledDefaults.filter((key) => filled.includes(key)),
+    managed: readClaudeRelayFields(parsed.managed, claudeDeniedRelayTools),
   }
 }
 
 function claudeForeignSnapshotContent(snapshot: ClaudeForeignSettings): string {
-  if (Object.keys(snapshot.env).length === 0 && Object.keys(snapshot.settings).length === 0 && snapshot.filled.length === 0) return ''
+  if (Object.keys(snapshot.env).length === 0 && Object.keys(snapshot.settings).length === 0 && snapshot.filled.length === 0 && !snapshot.managed) return ''
   return jsonContent({
     version: 1,
     env: snapshot.env,
     settings: snapshot.settings,
+    ...(snapshot.managed ? { managed: snapshot.managed } : {}),
     ...(snapshot.filled.length > 0 ? { filled: snapshot.filled } : {}),
   })
+}
+
+function claudeRelayActive(settings: Record<string, unknown>, site: string): boolean {
+  const url = nestedString(settings, ['env', 'ANTHROPIC_BASE_URL'])
+  return Boolean(url && nestedString(settings, ['env', 'ANTHROPIC_AUTH_TOKEN'])
+    && [site, ...relaySites.map((item) => item.providerBaseUrls.claude)].some((candidate) => relayProviderBaseUrlMatches('claude', url, candidate)))
+}
+
+function claudeConfigConflict(settings: Record<string, unknown> | null, site: string): string | undefined {
+  const backend = claudeUserBackendConflict(settings)
+  if (backend || !settings || !claudeRelayActive(settings, site)) return backend
+  if (nestedString(settings, ['env', 'ANTHROPIC_API_KEY']) || nestedString(settings, ['apiKeyHelper'])) {
+    return 'Claude Code 还设置了另一份凭据。请先备份 settings.json，核对 ANTHROPIC_API_KEY 和 apiKeyHelper，再重新检测。'
+  }
+  const override = claudeForeignModelEnvKeys.find((key) => nestedString(settings, ['env', key]))
+  if (override) return 'Claude Code 另设了型号。请先备份 settings.json，核对 env 里的 ' + override + '，再重新检测。'
+  return undefined
 }
 
 /** 没有 ANTHROPIC_AUTH_TOKEN，也没有 ANTHROPIC_BASE_URL：官方账号的样子（口径同 restoredAccountSide）。 */
 function claudeSettingsLookOfficial(settings: Record<string, unknown>): boolean {
   return !nestedString(settings, ['env', 'ANTHROPIC_AUTH_TOKEN']) && !nestedString(settings, ['env', 'ANTHROPIC_BASE_URL'])
+    && !nestedString(settings, ['env', 'ANTHROPIC_API_KEY']) && !settings.apiKeyHelper && !claudeUserBackendConflict(settings)
 }
 
 /**
@@ -5043,66 +5359,35 @@ function claudeOfficialModelToKeep(settings: Record<string, unknown>): string | 
 }
 
 /**
- * 纯函数：把 settings 里会顶掉当前账号的几项挪进快照（会改 settings）。返回新的
- * 快照内容；null = 没有可挪的，快照不用动。settings 里又出现了同一项（用户在这
- * 期间自己改过）时以新值为准。值等于这次要写的 Key 的 ANTHROPIC_API_KEY 只删不存：
- * 放回官方那份配置等于把当前账号的 Key 塞给官方。
- * officialModel：原来是官方账号时客户选的型号（claudeOfficialModelToKeep），记进快照，
- * 不动 settings；缺省 = 快照里的型号原样不动。
+ * 原来的地址、凭据、命令和型号只从整份备份恢复，不能从缺地址的旧快照拼回官方配置。
+ * 以前版本留下的快照原样保留，不再向其中复制用户的密钥或 helper。
  */
 export function moveClaudeForeignSettingsAside(
   settings: Record<string, unknown>,
   snapshotContent: string | null,
-  relayApiKey: string,
+  _relayApiKey: string,
   officialModel?: string,
 ): string | null {
-  const env = isJsonRecord(settings.env) ? settings.env : null
-  const envKeys = env ? claudeForeignEnvKeys.filter((key) => env[key] !== undefined) : []
-  const topLevelKeys = claudeForeignTopLevelKeys.filter((key) => settings[key] !== undefined)
-  if (envKeys.length === 0 && topLevelKeys.length === 0 && officialModel === undefined) return null
+  if (isJsonRecord(settings.env)) {
+    for (const key of claudeForeignEnvKeys) delete settings.env[key]
+    if (Object.keys(settings.env).length === 0) delete settings.env
+  }
+  for (const key of claudeForeignTopLevelKeys) delete settings[key]
+  if (officialModel === undefined) return null
   const snapshot = readClaudeForeignSnapshot(snapshotContent)
-  if (officialModel !== undefined) snapshot.settings[claudeOfficialModelKey] = officialModel
-  for (const key of envKeys) {
-    const value = env![key]
-    delete env![key]
-    if (key === 'ANTHROPIC_API_KEY' && typeof value === 'string' && value.trim() === relayApiKey) continue
-    snapshot.env[key] = value
-  }
-  for (const key of topLevelKeys) {
-    snapshot.settings[key] = settings[key]
-    delete settings[key]
-  }
-  if (env && Object.keys(env).length === 0) delete settings.env
+  snapshot.settings[claudeOfficialModelKey] = officialModel
   return claudeForeignSnapshotContent(snapshot)
 }
 
-/**
- * 纯函数：把快照里的几项放回 settings（会改 settings），返回是否放回过东西。已经
- * 有同名项（用户在这期间自己又设了）就以现有的为准。调用方随后清空快照。
- */
+/** 官方账号只取回原来明确属于官方的顶层型号。 */
 export function restoreClaudeForeignSettings(
   settings: Record<string, unknown>,
   snapshotContent: string | null,
 ): boolean {
-  const snapshot = readClaudeForeignSnapshot(snapshotContent)
-  let restored = false
-  const envEntries = Object.entries(snapshot.env)
-    .filter(([key]) => (claudeForeignEnvKeys as readonly string[]).includes(key))
-  if (envEntries.length > 0) {
-    const env = ensureRecord(settings, 'env')
-    for (const [key, value] of envEntries) {
-      if (env[key] !== undefined) continue
-      env[key] = value
-      restored = true
-    }
-  }
-  for (const [key, value] of Object.entries(snapshot.settings)) {
-    const known = key === claudeOfficialModelKey || (claudeForeignTopLevelKeys as readonly string[]).includes(key)
-    if (!known || settings[key] !== undefined) continue
-    settings[key] = value
-    restored = true
-  }
-  return restored
+  const model = readClaudeForeignSnapshot(snapshotContent).settings[claudeOfficialModelKey]
+  if (settings.model !== undefined || typeof model !== 'string' || !model.trim()) return false
+  settings.model = model
+  return true
 }
 
 /**
@@ -5215,27 +5500,26 @@ function readClaudeForeignSnapshotText(roots: ProviderConfigRoots): string | nul
   return requireConfigText(snapshotPath, '已保存的 Claude 旧设置')
 }
 
-/**
- * 接当前账号时：把会顶掉当前账号的几项挪走、记下星芒补上的「不逐条确认」那几项，需要时附上快照文件的写入计划。
- * filled / wasOfficial 见 recordClaudeFilledDefaults。
- */
 function claudeForeignSettingsAsidePlans(
   settings: Record<string, unknown>,
-  existing: Record<string, unknown> | null,
+  before: Record<string, unknown>,
   roots: ProviderConfigRoots,
   relayApiKey: string,
   officialModel: string | undefined,
   filled: readonly ClaudeFilledDefault[],
-  wasOfficial: boolean,
+  newSource: boolean,
+  reset = false,
 ): FilePlan[] {
-  // reset 从模板重建，原文件里的这几项要从 existing 里取；merge 时两者是同一个对象。
-  const source = existing ?? settings
   const current = readClaudeForeignSnapshotText(roots)
-  const moved = moveClaudeForeignSettingsAside(source, current, relayApiKey, officialModel)
-  const snapshot = recordClaudeFilledDefaults(moved ?? current, settings, filled, wasOfficial) ?? moved
-  // 只删掉了一把与这次相同的 Key、又本来没有快照时，不必为此建一个空文件。
-  if (snapshot === null || (snapshot === '' && current === null)) return []
-  return [{ path: claudeForeignSnapshotPath(roots), content: snapshot }]
+  const snapshot = readClaudeForeignSnapshot(current)
+  // 备份恢复不带旁边的快照，换过来源后旧记号不能作为撤回权限的依据。
+  if (newSource) delete snapshot.settings[claudeOfficialModelKey]
+  const original = claudeForeignSnapshotContent(snapshot)
+  const moved = moveClaudeForeignSettingsAside(settings, original, relayApiKey, officialModel) ?? original
+  const marked = readClaudeForeignSnapshot(recordClaudeFilledDefaults(moved, settings, filled, newSource) ?? moved)
+  marked.managed = updatedClaudeRelayFields(reset ? {} : before, settings, newSource ? undefined : snapshot.managed, claudeDeniedRelayTools, true)
+  const content = claudeForeignSnapshotContent(marked)
+  return content === current ? [] : [{ path: claudeForeignSnapshotPath(roots), content }]
 }
 
 /** 设置里切「仅允许 Claude Code 修改项目文件夹内的文件」时，当场改 settings.json 的结果。 */
@@ -5283,24 +5567,31 @@ export function applyClaudeToggle(
   return { outcome: 'written', result: executeFilePlans(plans, {}, providerRoot) }
 }
 
-/** 开机补设置那一轮补上「不逐条确认」时，同样记进快照。没补就不碰快照。 */
-function claudeFilledDefaultsRecordPlans(
+// 换型号、更新菜单和补模板的定点改写也要一起更新归属，不然切回官方会误认成客户手改。
+function claudeFieldRecordPlans(
+  before: Record<string, unknown>,
   settings: Record<string, unknown>,
   roots: ProviderConfigRoots,
   filled: readonly ClaudeFilledDefault[],
 ): FilePlan[] {
-  if (filled.length === 0) return []
-  const snapshot = recordClaudeFilledDefaults(readClaudeForeignSnapshotText(roots), settings, filled, false)
-  return snapshot === null ? [] : [{ path: claudeForeignSnapshotPath(roots), content: snapshot }]
+  const current = readClaudeForeignSnapshotText(roots)
+  const snapshot = readClaudeForeignSnapshot(recordClaudeFilledDefaults(current, settings, filled, false) ?? current)
+  snapshot.managed = updatedClaudeRelayFields(before, settings, snapshot.managed, claudeDeniedRelayTools, false)
+  const content = claudeForeignSnapshotContent(snapshot)
+  return content === current ? [] : [{ path: claudeForeignSnapshotPath(roots), content }]
 }
 
-/** 切回官方账号时：原样放回、撤掉星芒补上的那几项，并清空快照。没有快照就什么都不做。 */
 function claudeForeignSettingsRestorePlans(settings: Record<string, unknown>, roots: ProviderConfigRoots): FilePlan[] {
   const content = readClaudeForeignSnapshotText(roots)
-  if (content === null) return []
+  const snapshot = readClaudeForeignSnapshot(content)
+  withdrawClaudeRelayFields(settings, snapshot.managed)
+  if (isJsonRecord(settings.env) && Object.keys(settings.env).length === 0) delete settings.env
+  if (!content) return []
   restoreClaudeForeignSettings(settings, content)
   withdrawClaudeFilledDefaults(settings, content)
-  return content === '' ? [] : [{ path: claudeForeignSnapshotPath(roots), content: '' }]
+  delete snapshot.settings[claudeOfficialModelKey]
+  const retained = claudeForeignSnapshotContent({ ...snapshot, managed: undefined, filled: [] })
+  return retained === content ? [] : [{ path: claudeForeignSnapshotPath(roots), content: retained }]
 }
 
 // ---------------------------------------------------------------------------
@@ -5399,7 +5690,7 @@ export function restoreClaudeConsoleKey(rootsInput: ProviderConfigRoots = defaul
 /**
  * 这台电脑上是否已经有这个 CLI 的官方登录。只看文件是否在、字段是否在，不读、
  * 不解码任何令牌。`null` = 看不出来（Codex 把登录放进系统凭据库时文件里没有）。
- * 用途只有一个：切回官方后告诉用户要不要自己再登录一次。
+ * 供官方来源的界面提示使用，不能以此授权写入或判定联网验证成功。
  */
 export function inspectOfficialLogin(
   provider: ProviderId,
@@ -5422,7 +5713,11 @@ export function inspectOfficialLogin(
         parsed = null
       }
       if (parsed && (isJsonRecord(parsed.oauthAccount) || (typeof parsed.primaryApiKey === 'string' && parsed.primaryApiKey.trim()))) return true
-      return Boolean(readText(credentials)?.trim())
+      try {
+        const local = requireWorkspaceTrustJson(requireConfigText(credentials, 'Claude Code 官方登录记录'), 'Claude Code 官方登录记录')
+        if (isJsonRecord(local.claudeAiOauth)) return true
+        return parsed && !('oauthAccount' in parsed) && !('claudeAiOauth' in local) ? false : null
+      } catch { return null }
     }
     case 'codex': {
       const auth = readJson(providerConfigPaths('codex', roots)[1])

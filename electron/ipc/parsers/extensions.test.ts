@@ -115,3 +115,19 @@ describe('parseProviderExtensionMutation', () => {
     expect(() => parseProviderExtensionMutation({ provider: 'gemini', kind: 'mcp', action: 'install' })).toThrow('扩展操作格式错误')
   })
 })
+
+describe('MCP overwrite intent', () => {
+  it('accepts only literal booleans and never silently drops authentication on another tool', () => {
+    const codex = { name: 'demo', type: 'http', url: 'https://example.test/mcp' }
+    const other = { provider: 'claude', kind: 'mcp', action: 'install', id: 'demo', mcp: codex }
+    for (const replace of ['true', 1, {}, null]) {
+      expect(() => parseMcpInput({ ...codex, replace })).toThrow('替换')
+      expect(() => parseProviderExtensionMutation({ ...other, replace })).toThrow('替换')
+    }
+    expect(parseMcpInput({ ...codex, replace: true }).replace).toBe(true)
+    expect(parseProviderExtensionMutation({ ...other, replace: false }).replace).toBeUndefined()
+    for (const key of ['bearerTokenEnvVar', 'oauthClientId', 'oauth_resource', 'env_http_headers']) {
+      expect(() => parseProviderExtensionMutation({ ...other, mcp: { ...codex, [key]: 'TEST_NAME' } })).toThrow('认证')
+    }
+  })
+})

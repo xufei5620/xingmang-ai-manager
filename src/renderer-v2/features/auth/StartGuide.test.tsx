@@ -31,8 +31,65 @@ function render(tools: GuideToolState[], overrides: Partial<StartGuideProps> = {
   return renderToStaticMarkup(<StartGuide {...props} />)
 }
 
+it('cannot skip the guide connection step when a native policy blocks the configured account', () => {
+  const tool: GuideToolState = { id: 'grok', installed: true, configured: true, source: 'account', runtimeNotNeeded: true, configurationConflict: '请检查名单' }
+  expect(resolveGuideReadiness('grok', tool, true)).toEqual({ prepared: true, connected: false })
+  expect(guideCanSkipConnect('grok', tool, true)).toBe(false)
+})
+
 describe('renderer-v2 start guide first run', () => {
   afterEach(() => { vi.unstubAllGlobals() })
+
+  it('shows the actual background download in prepare and makes cancellation and help accessible', () => {
+    stubResumedGuide('claude', 'prepare')
+    const markup = render([guideTool({ installed: false, configured: false })], {
+      toolBusy: () => true,
+      toolProgress: () => ({ label: '正在下载', percent: 48 }),
+      installJob: () => ({ cancellable: true, cancelling: false }),
+      onCancelInstall: async () => ({ cancelled: true, reason: null }),
+      onHelp: () => undefined,
+    })
+    expect(markup).toContain('data-testid="guide-install-stepper"')
+    expect(markup).toContain('data-testid="guide-install-cancel"')
+    expect(markup).toContain('取消安装')
+    expect(markup).toMatch(/data-testid="guide-tool-status"[^>]*>安装中</)
+    expect(markup).not.toContain('>未安装<')
+    expect(markup).toContain('48%')
+  })
+
+  it('shows a pending cancellation and never counts an unrelated busy tool as this download', () => {
+    stubResumedGuide('claude', 'prepare')
+    const tool = guideTool({ installed: false, configured: false })
+    const pending = render([tool], {
+      installJob: () => ({ cancellable: true, cancelling: true }),
+      onCancelInstall: async () => ({ cancelled: true, reason: null }),
+    })
+    expect(pending).toContain('正在停止')
+    const unrelated = render([tool], { toolBusy: () => true, installJob: () => undefined })
+    expect(unrelated).not.toContain('data-testid="guide-install-cancel"')
+    expect(unrelated).not.toContain('data-testid="guide-install-stepper"')
+  })
+
+  it('describes Windows ChatGPT naming and login without claiming an unconfigured app is ready', () => {
+    stubResumedGuide('codexDesktop', 'connect')
+    const markup = render([guideTool({ id: 'codexDesktop', source: 'none', configured: false })])
+    expect(markup).toContain('开始菜单')
+    expect(markup).toContain('ChatGPT')
+    expect(markup).toContain('原厂登录页')
+    expect(markup).not.toContain('可直接使用')
+  })
+
+  it('does not confirm an unknown Claude login or tell a Claude user to sign in to ChatGPT', () => {
+    stubResumedGuide('claude', 'connect')
+    const uncertain = guideTool({ source: 'official', officialLoginUnknown: true })
+    expect(resolveGuideReadiness('claude', uncertain, true).connected).toBe(false)
+    const unknown = render([uncertain])
+    expect(unknown).toContain('登录状态未确认')
+    expect(unknown).not.toMatch(/已用 Claude 账号连好|尚未在 Claude Code 中登录/)
+    const absent = render([guideTool({ source: 'official', officialLoginRequired: true })])
+    expect(absent).toContain('使用 Claude 账号登录')
+    expect(absent).not.toContain('ChatGPT 账号登录')
+  })
 
   // D46（新手流程 N5）：「新开一个终端，敲这一条」新手看了会以为还要自己开终端，点「打开」星芒就替他敲了。
   it('hands over only the prompt to paste on the last step, not the terminal command', () => {
@@ -147,7 +204,7 @@ describe('renderer-v2 start guide first run', () => {
     stubResumedGuide('claude', 'ready')
     const markup = render([guideTool()], { onFailureAction: () => undefined, walletEmpty: true })
     expect(markup).toContain('data-testid="guide-wallet-empty"')
-    expect(markup).toContain('当前账号余额为 $0，充值后方可使用 AI 工具。充值即时生效，无需重新设置。')
+    expect(markup).toContain('当前账号余额为 $0。使用此账号按余额计费时，请先充值。')
     expect(markup).not.toContain('已准备好。打开工具，即可开始第一次任务。')
     expect(markup.match(/data-testid="guide-recharge-button"/g)).toHaveLength(1)
     // 紧跟在顶上那句后面，排在结果卡、第一句话前面。
@@ -160,7 +217,7 @@ describe('renderer-v2 start guide first run', () => {
     // D47：下面的结果卡跟着说先充值，不再两句叫人去打开。
     expect(markup).toContain('已读取设置。')
     expect(markup).toContain('>请先充值<')
-    expect(markup).toContain('充值后点击「打开」即可使用。')
+    expect(markup).toContain('余额到账后，请打开工具发送一条消息，确认能否收到回复。')
     expect(markup).not.toContain('打开工具验证')
     stubResumedGuide('chat', 'ready')
     const chat = render([guideTool()], { onFailureAction: () => undefined, walletEmpty: true })
@@ -352,7 +409,7 @@ describe('renderer-v2 start guide first run', () => {
     const current = render([guideTool({ version: '2.1.277' })])
     expect(current).toContain('Claude Code 已安装。')
     expect(current).toMatch(/data-testid="guide-tool-status"[^>]*>已安装</)
-    expect(current).toContain('已安装 v2.1.277，可直接使用')
+    expect(current).toContain('已安装 v2.1.277，可继续设置')
     expect(current).not.toContain('data-testid="guide-update"')
     const offer = { version: '2.1.277', target: '2.1.277', newer: true, knownIssue: false, manualHint: null }
     const notReady = render([guideTool({ version: '2.1.42', runtimeReady: false, update: offer })], { onInstallRuntime: async () => undefined })
@@ -947,11 +1004,21 @@ describe('renderer-v2 start guide while a tool is being installed', () => {
     expect(markup).not.toContain('data-testid="guide-install-stepper"')
   })
 
+  it('never treats download progress, failures or guest installs as verified credentials', () => {
+    for (const label of ['下载工具 98%', '下载完成', '验证失败', '未知阶段']) {
+      const phases = resolveGuideInstallPhases({ activity: 'install', label, percent: 98, installed: true, configured: true })
+      expect(phases.slice(2).map(p => p.status)).toEqual(['pending', 'pending'])
+    }
+    expect(resolveGuideInstallPhases({ activity: 'install', signedIn: true, phase: 'verifying' }).map(p => p.status)).toEqual(['done', 'done', 'active', 'pending'])
+    expect(resolveGuideInstallPhases({ activity: 'install', signedIn: true, phase: 'configured' }).map(p => p.status)).toEqual(['done', 'done', 'done', 'active'])
+    expect(resolveGuideInstallPhases({ activity: 'install', signedIn: false, label: '安装完成，正在同步账号密钥并刷新状态' }).slice(2).map(p => p.status)).toEqual(['pending', 'pending'])
+  })
+
   it('maps live install progress across the 4 visual onboarding phases', () => {
     expect(resolveGuideInstallPhases({ activity: 'runtime', label: '正在准备运行环境' }).map((p) => p.status)).toEqual(['active', 'pending', 'pending', 'pending'])
     expect(resolveGuideInstallPhases({ activity: 'install', label: '正在从国内镜像下载（35%）', percent: 35 }).map((p) => p.status)).toEqual(['done', 'active', 'pending', 'pending'])
     expect(resolveGuideInstallPhases({ activity: 'install', label: '正在写入星芒账号密钥', percent: 88 }).map((p) => p.status)).toEqual(['done', 'done', 'active', 'pending'])
-    expect(resolveGuideInstallPhases({ activity: 'install', label: '正在验通连接并完成就绪检查', percent: 98 }).map((p) => p.status)).toEqual(['done', 'done', 'done', 'active'])
+    expect(resolveGuideInstallPhases({ activity: 'install', label: '正在验通连接并完成就绪检查', percent: 98 }).map((p) => p.status)).toEqual(['done', 'done', 'active', 'pending'])
 
     stubResumedGuide('codexDesktop', 'prepare')
     const markup = render([guideTool({ id: 'codexDesktop', installed: false, configured: false })], {
@@ -962,7 +1029,7 @@ describe('renderer-v2 start guide while a tool is being installed', () => {
     expect(markup).toContain('检查运行环境')
     expect(markup).toContain('下载并安装工具')
     expect(markup).toContain('写入当前账号密钥')
-    expect(markup).toContain('验证连接')
+    expect(markup).toContain('刷新工具状态')
     expect(markup).toContain('>35%<')
   })
 })

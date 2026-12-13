@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { assertNoReparseComponents } from './safe-local-data'
+import { resolveCheckedLocalPath } from './safe-local-data'
 
 interface DirectoryInfo {
   isDirectory(): boolean
@@ -23,10 +23,10 @@ export interface ConfigDirectoryProbe {
 export function assertOpenableConfigDirectory(
   directory: string,
   probe: ConfigDirectoryProbe = {},
-): void {
-  const resolved = path.resolve(directory)
-  const assertNoReparse = probe.assertNoReparse ?? assertNoReparseComponents
-  assertNoReparse(resolved, '工具配置文件夹')
+): string {
+  const label = '工具配置文件夹'
+  const resolved = probe.assertNoReparse ? path.resolve(directory) : resolveCheckedLocalPath(directory, label)
+  probe.assertNoReparse?.(resolved, label)
   let info: DirectoryInfo
   try {
     info = (probe.lstat ?? fs.lstatSync)(resolved)
@@ -37,4 +37,5 @@ export function assertOpenableConfigDirectory(
     throw new Error('工具配置文件夹无法读取')
   }
   if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('工具配置文件夹必须是普通目录')
+  return resolved
 }

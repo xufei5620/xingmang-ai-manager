@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { mockOnlineIfRequested } from '../../testing/fixture-online.mjs'
 import { after, before, test } from 'node:test'
 import path from 'node:path'
 import fs from 'node:fs/promises'
@@ -21,6 +22,7 @@ before(async () => {
 after(async () => { await browser?.close(); await server?.close() })
 async function open(query = '', app = false) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
+  await mockOnlineIfRequested(page)
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url())
     if (url.hostname !== '127.0.0.1') return route.abort()
@@ -588,6 +590,7 @@ test('a signed-out guide asks for the login where the connection waits and offer
     assert.equal(await connected.getByTestId('guide-pause').count(), 0)
     assert.equal(await connected.getByTestId('guide-next').count(), 0)
     assert.match(await connected.locator('.auth-guide-count').innerText(), /第 4 步，共 4 步/)
+    assert.equal(await connected.getByTestId('guide-open-tool').isDisabled(), true)
     await connected.getByTestId('guide-ready-register').click()
     await connected.getByTestId('guide-ready-login').click()
     assert.deepEqual((await calls(connected)).map((item) => item.method).filter((method) => method !== 'detect'), ['guide-register', 'guide-login'])
@@ -927,7 +930,7 @@ test('an empty wallet puts top-up in view on the last step without scrolling', a
     await page.setViewportSize({ width: 1280, height: 620 })
     await page.getByTestId('guide-route-claude').check()
     while (await page.getByTestId('start-guide').getAttribute('data-guide-step') !== 'ready') await page.getByTestId('guide-next').click()
-    assert.equal(await page.getByTestId('guide-wallet-empty').innerText(), '当前账号余额为 $0，充值后方可使用 AI 工具。充值即时生效，无需重新设置。')
+    assert.equal(await page.getByTestId('guide-wallet-empty').innerText(), '当前账号余额为 $0。使用此账号按余额计费时，请先充值。')
     const body = page.locator('.xm-dialog-body')
     assert.equal(await body.evaluate((element) => element.scrollTop), 0)
     const box = await page.getByTestId('guide-recharge-button').boundingBox()
@@ -977,6 +980,17 @@ test('official login remains pending and a denied first-task copy offers selecta
 
 // yoyo 2026-12-02 真机：点了「安装」以后徽标还是「未安装」、按钮只是变灰，客户看不出已经在装；
 // 不带百分比的那句（弹授权窗口前那句）也要在引导里看得到。
+test('scopes the empty wallet during installation to this account', async () => {
+  const page = await open('scenario=guide&pending=install&walletEmpty=1')
+  try {
+    await page.getByTestId('guide-route-codexDesktop').check()
+    await page.getByTestId('guide-next').click()
+    await page.getByTestId('guide-install').click()
+    assert.equal(await page.getByTestId('guide-prepare-wallet-hint').innerText(), '当前账号余额为 $0。使用此账号按余额计费时，请先充值。')
+    await page.evaluate(() => window.authHarness.release('install'))
+  } finally { await page.close() }
+})
+
 test('an install in progress says so on the tool row and names the current stage', async () => {
   const notice = '接下来 Windows 将弹出授权窗口，显示「Windows PowerShell」，这是星芒在调用系统自带的安装工具，请点击「是」继续。'
   const page = await open(`scenario=guide&pending=install&jobLabel=${encodeURIComponent(notice)}`)
@@ -1026,8 +1040,15 @@ test('an old installed version is flagged with an update button that never block
     await page.getByTestId('guide-update').click()
     await page.getByTestId('guide-tool-status').filter({ hasText: '已安装' }).waitFor()
     assert.equal(await page.getByTestId('guide-update').count(), 0)
-    assert.match(await page.locator('.auth-guide-checklist').textContent(), /已安装 v2\.1\.277，可直接使用/)
+    // 安装完成后先核对工具行，再用已连接的账号走到就绪页。
+    const installedTool = page.locator('.auth-guide-check-row').filter({ has: page.getByTestId('guide-tool-status') })
+    assert.equal(await installedTool.locator('p').innerText(), '已安装 v2.1.277，可继续设置')
     assert.equal(await page.getByTestId('start-guide').getAttribute('data-guide-step'), 'prepare')
+    assert.deepEqual(await calls(page), [{ method: 'detect' }, { method: 'install', input: { route: 'claude', version: '2.1.277' } }])
+    assert.equal(await page.getByTestId('guide-next').isEnabled(), true)
+    await page.getByTestId('guide-next').click()
+    await page.locator('[data-guide-step="ready"]').waitFor()
+    assert.equal(await page.getByTestId('guide-open-tool').isEnabled(), true)
     assert.deepEqual(await calls(page), [{ method: 'detect' }, { method: 'install', input: { route: 'claude', version: '2.1.277' } }])
   } finally { await page.close() }
 })
@@ -1318,6 +1339,7 @@ test('a login without network waits for the network and then says to try again',
     await page.getByTestId('auth-error').filter({ hasText: '网络未连接，请联网后重试。' }).waitFor()
     await page.context().setOffline(true)
     await page.context().setOffline(false)
+    await mockOnlineIfRequested(page)
     await page.getByTestId('auth-message').filter({ hasText: '网络已恢复' }).waitFor()
     assert.equal(await page.getByTestId('auth-error').count(), 0)
     await page.getByTestId('auth-exit-retry').click()
@@ -1499,6 +1521,25 @@ test('registering without ticking the agreement asks once in a prompt and goes o
     assert.equal(await fallback.getByTestId('auth-agree').isChecked(), true)
     assert.deepEqual((await calls(fallback)).map((item) => item.method), ['register', 'login'])
   } finally { await fallback.close() }
+})
+
+test('registration with a lost session returns to login without registering twice', async () => {
+  const page = await open('scenario=register&sessionLost=1')
+  try {
+    await page.getByTestId('register-email').fill('fixture@example.test')
+    await page.getByTestId('register-code').fill('123456')
+    await page.getByTestId('register-user').fill('fixture-member')
+    await page.getByTestId('register-password').fill('fixture-password')
+    await page.getByTestId('auth-agree').check()
+    await page.getByTestId('register-submit').click()
+    await page.waitForFunction(() => document.documentElement.dataset.calls?.includes('login'))
+    await page.getByTestId('login-dialog').waitFor()
+    assert.match(await page.getByTestId('auth-message').innerText(), /账号已创建，自动登录未完成/)
+    assert.doesNotMatch(await page.getByTestId('auth-error').innerText(), /已自动填入/)
+    assert.equal(await page.getByTestId('login-account').inputValue(), 'fixture-member')
+    assert.equal(await page.getByTestId('login-password').inputValue(), '')
+    assert.deepEqual((await calls(page)).map(item => item.method), ['register', 'login'])
+  } finally { await page.close() }
 })
 
 test('recovery requests block closing and focus each next field only after completion', async () => {
@@ -2085,5 +2126,33 @@ test('alphanumeric 6-slot OTP supports typing, backspace, arrow navigation, past
       await otp.locator('.auth-otp-slot').evaluateAll((nodes) => nodes.map((node) => node.textContent)),
       ['3', 'f', 'a', '9', 'c', '1'],
     )
+  } finally { await page.close() }
+})
+
+test('the resend clock rests while hidden and accounts for elapsed time on return', async () => {
+  const page = await open('scenario=register')
+  try {
+    await page.clock.install({ time: new Date('2026-09-12T04:00:00Z') })
+    await page.clock.pauseAt(new Date('2026-09-12T04:00:01Z'))
+    const visibility = (state) => page.evaluate((value) => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value })
+      document.dispatchEvent(new Event('visibilitychange'))
+    }, state)
+    const resend = page.getByTestId('register-send-code')
+    await page.getByTestId('register-email').fill('fixture@example.test')
+    await resend.click()
+    await resend.filter({ hasText: '60 秒后重发' }).waitFor()
+    await visibility('hidden')
+    await page.clock.runFor(12_000)
+    assert.match(await resend.textContent(), /60 秒后重发/)
+    await visibility('visible')
+    await resend.filter({ hasText: '48 秒后重发' }).waitFor()
+    await page.clock.runFor(1_000)
+    await resend.filter({ hasText: '47 秒后重发' }).waitFor()
+    await visibility('hidden')
+    await page.clock.runFor(50_000)
+    await visibility('visible')
+    await resend.filter({ hasText: '获取验证码' }).waitFor()
+    assert.equal(await resend.isEnabled(), true)
   } finally { await page.close() }
 })

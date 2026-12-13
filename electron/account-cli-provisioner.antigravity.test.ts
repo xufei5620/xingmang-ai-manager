@@ -84,6 +84,37 @@ function modelService(answer: (key: string) => Promise<string[]>): ModelService 
 }
 
 describe('resolveAntigravityManagedKey', () => {
+  it('checks a still usable historical key before launch, preserves the cap and reuses the new group', async () => {
+    const entry = storedKey('gemini', { group: 'Gemini-Ultra' })
+    const store = memoryStore([entry, storedKey('codex')], 'solov-api')
+    const listKeys = vi.fn(async () => ({ page: 1, pageSize: 100, total: 1, keys: [{
+      id: entry.id, name: entry.name, group: entry.group, status: 1, maskedKey: '', remainQuota: 4, usedQuota: 1,
+      unlimitedQuota: false, createdAt: '', expiredAt: '2099-01-01T00:00:00Z', accessedAt: null,
+    }] }))
+    const { service, provisionCliKey, listUsableGroups } = accountService({
+      siteId: 'solov-api', listKeys, groups: [entry.group, 'Gemini 包月'].map(name => ({ name, platform: 'gemini' })),
+    })
+    const getSubscriptionSelf = vi.fn(async () => ({ activeSubscriptions: [{ status: 'active', groupName: 'Gemini 包月', endsAt: '2999-01-01T00:00:00Z' }] }))
+    service.getSubscriptionSelf = getSubscriptionSelf as unknown as AccountService['getSubscriptionSelf']
+    const lister = modelService(async () => models)
+    const open = () => resolveAntigravityManagedKey(service, lister, store)
+    getSubscriptionSelf.mockRejectedValueOnce(new Error('ETIMEDOUT'))
+    await expect(open()).rejects.toThrow(/订阅/)
+    expect(provisionCliKey).not.toHaveBeenCalled()
+    expect(lister.fetchAvailableModels).not.toHaveBeenCalled()
+    expect(store.cached[0]).toEqual(entry)
+    await expect(open()).resolves.toMatchObject({ group: 'Gemini 包月' })
+    await expect(open()).resolves.toMatchObject({ group: 'Gemini 包月' })
+    expect(getSubscriptionSelf).toHaveBeenCalledTimes(3)
+    expect(listUsableGroups).toHaveBeenCalledTimes(3)
+    expect(listKeys).toHaveBeenCalledTimes(1)
+    expect(provisionCliKey).toHaveBeenCalledTimes(1)
+    expect(provisionCliKey).toHaveBeenCalledWith(expect.objectContaining({ group: 'Gemini 包月', fresh: true,
+      remainQuota: 4, unlimitedQuota: false, expiredTime: Date.parse('2099-01-01T00:00:00Z') / 1000 }))
+    expect(lister.fetchAvailableModels).toHaveBeenCalledTimes(2)
+    expect(store.cached.find(key => key.provider === 'codex')).toEqual(storedKey('codex'))
+  })
+
   it('signs the Gemini group key on first use, caches it next to the others and answers its models', async () => {
     const { service, provisionCliKey } = accountService()
     const store = memoryStore([storedKey('claude')])

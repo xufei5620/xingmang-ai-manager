@@ -6,6 +6,7 @@ import { apiKeyDigest, type ConfigBackupAccountContext } from '../../backups'
 import { cliCatalog, providerIds, resolveManagedCliKeyProfiles, type ProviderId } from '../../catalog'
 import {
   inheritedKeySettings,
+  findAccountKeyById,
   inheritedKeyExpiredMessage,
   isUsedUpKeyLimit,
   managedKeyQuotaExhaustedMessage,
@@ -56,7 +57,8 @@ export interface IpcHandlerContext {
   exportedFiles: readonly string[]
   rememberExportedFile(filePath: string): void
   logDetectionFailures(lines: DetectionFailureLogLine[]): void
-  invalidateAccountKeyCaches(userId: number, keyId: number): Promise<void>
+  invalidateAccountKeyCaches(userId: number, keyId: number, edited?: { name: string; group: string }): Promise<void>
+  assertKeyCurrent(userId: number, keyId: number): void
   keyReplacements: ManagedKeyReplacementStore
   replacementSlot(userId: number, provider: ProviderId): string
   logManagedCliFailures(outcome: ManagedCliConfigurationOutcome): void
@@ -64,10 +66,11 @@ export interface IpcHandlerContext {
   automaticProvisioning: ManagedCliProvisioningService
   /** 用户亲手点的「重新写入密钥」：读坏的额度记录可以清掉再签。 */
   explicitProvisioning: ManagedCliProvisioningService
+  confirmedExpiryProvisioning: ManagedCliProvisioningService
   currentBackupAccountId(): string | null
   readBackupAccountContext(): Promise<ConfigBackupAccountContext | null>
   backupBeforeReset(provider: ProviderId): Promise<void>
-  assertAccountSessionUser(expectedUserId: number): void
+  captureAccountRoute(expectedUserId?: number): { current(): boolean; assertCurrent(): void }
   revealAccountKeySecret(id: unknown, expectedUserId?: number): Promise<string>
   /** 手机遥控的底座；main.ts 还没建好（或测试没给）时抛一句能上屏的话。飞书、微信两边的处理器共用。 */
   codexRemote(): CodexRemoteService
@@ -99,11 +102,33 @@ export function createIpcHandlerContext(
   }
   const service = options.systemService
   const accountService = options.accountService ?? createNewApiClient()
-  const invalidateAccountKeyCaches = async (userId: number, keyId: number): Promise<void> => {
+  // A request can outlive the cache entry it read. Scope the revocation to
+  // the issuing site, user and record, never to an entire provider or session.
+  const revoked = new Set<string>()
+  const keySlot = (userId: number, id: number) => JSON.stringify([
+    accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov', userId, id,
+  ])
+  function assertKeyCurrent(userId: number, keyId: number): void {
+    if (revoked.has(keySlot(userId, keyId))) throw new Error('密钥已撤销，请重新选择密钥')
+  }
+  const invalidateAccountKeyCaches: IpcHandlerContext['invalidateAccountKeyCaches'] = async (userId, keyId, edited) => {
+    if (!edited) revoked.add(keySlot(userId, keyId))
+    const { current } = captureAccountRoute()
+
     const invalidations = [
       ...(options.managedCliKeys ? [{
         cache: 'managed-cli',
-        run: () => options.managedCliKeys!.remove(userId, keyId),
+        run: async () => {
+          const store = options.managedCliKeys!
+          const cached = (await store.read(userId).catch(() => [])).find((entry) => entry.id === keyId)
+          if (!current()) return
+          if (cached) {
+            service.invalidateKeyModels?.(cached.key)
+            // Changing a cap or date does not change the tool's identity.
+            if (edited && cached.name === edited.name && cached.group === edited.group) return
+          }
+          await store.remove(userId, keyId)
+        },
       }] : []),
       ...(options.chatKeyStore ? [{
         cache: 'ai-chat',
@@ -144,9 +169,13 @@ export function createIpcHandlerContext(
         })
     }
   }
+  // 只有在同一个账号会话里刚刚看过「更换后不设到期时间」提示的工具，
+  // 才接受第二次点名更换。登录、后台同步、换站、重启都不是确认。
+  const expiryPrompts = new Map<string, { current: () => boolean; expiry: string | null; until: number }>()
   // explicit：用户亲手点的「重新写入密钥」「再换一次」。只有这一种能越过读坏的记录。
-  const provisioningAccountService = (explicit: boolean): Parameters<typeof configureManagedClis>[0] => ({
+  const provisioningAccountService = (explicit: boolean, confirmExpired = false): Parameters<typeof configureManagedClis>[0] => ({
     getSessionState: accountService.getSessionState.bind(accountService),
+    assertKeyCurrent,
     getSessionRevision: accountService.getSessionRevision?.bind(accountService),
     getActiveSiteId: accountService.getActiveSiteId?.bind(accountService),
     listUsableGroups: accountService.listUsableGroups.bind(accountService),
@@ -174,11 +203,13 @@ export function createIpcHandlerContext(
       const profiles = resolveManagedCliKeyProfiles(siteId)
       const provider = providerIds.find((entry) => profiles[entry].keyName === input.name)
       if (!userId || !provider) return accountService.provisionCliKey(input)
+      const { assertCurrent, current } = captureAccountRoute(userId)
       const slot = replacementSlot(userId, provider)
       let pending: Awaited<ReturnType<ManagedKeyReplacementStore['get']>>
       try {
         pending = await keyReplacements.get(slot)
       } catch {
+        assertCurrent()
         // 分不清原来有没有上限：自动签发一律停下说清楚；用户看过密钥页、亲手再点一次，
         // 才清掉坏记录照常签，免得以后每次都卡在这里。
         if (!explicit) {
@@ -187,31 +218,57 @@ export function createIpcHandlerContext(
         await keyReplacements.reset().catch(() => undefined)
         pending = null
       }
+      assertCurrent()
       if (!pending) return accountService.provisionCliKey(input)
+      const minimum = siteId === 'solov-api' ? 0.01 : 1
+      if (pending.replacementId !== undefined) {
+        // 额度用尽时后端不能签 0（表示无限制）。最小定额只用来让客户在
+        // 密钥管理里能调高。重登后不能把它当成一把可用的新密钥。
+        const key = await findAccountKeyById((query) => { assertCurrent(); return accountService.listKeys(query) }, pending.replacementId)
+        assertCurrent()
+        if (!key || key.group !== input.group || key.status !== 1
+          || (!key.unlimitedQuota && !(key.remainQuota > minimum))
+          || (key.expiredAt && !(Date.parse(key.expiredAt) > Date.now()))) throw new Error(managedKeyQuotaExhaustedMessage)
+        assertKeyCurrent(userId, key.id)
+        const secret = await accountService.revealKey(key.id)
+        assertCurrent()
+        assertKeyCurrent(userId, key.id)
+        await keyReplacements.remove(slot)
+        return { id: key.id, name: key.name, key: secret }
+      }
       let settings: ReturnType<typeof inheritedKeySettings>
       try {
-        // Sub2API 的额度是金额、new-api 的是整数额度单位，各取后端允许的最小正数。
-        settings = inheritedKeySettings(pending, siteId === 'solov-api' ? 0.01 : 1)
+        settings = inheritedKeySettings(pending, minimum)
       } catch (error) {
-        if (error instanceof Error && error.message === inheritedKeyExpiredMessage) {
-          await keyReplacements.remove(slot).catch(() => undefined)
+        if (!explicit || !(error instanceof Error) || error.message !== inheritedKeyExpiredMessage) throw error
+        const prompt = expiryPrompts.get(slot)
+        if (!confirmExpired || !prompt?.current() || prompt.expiry !== pending.expiredAt || prompt.until < Date.now()) {
+          expiryPrompts.set(slot, { current, expiry: pending.expiredAt, until: Date.now() + 5 * 60_000 })
+          throw error
         }
-        throw error
+        expiryPrompts.delete(slot)
+        settings = inheritedKeySettings({ ...pending, expiredAt: null }, minimum)
+          ?? { unlimitedQuota: true, remainQuota: 0, expiredTime: -1 }
       }
       if (!settings) {
         await keyReplacements.remove(slot).catch(() => undefined)
+        assertCurrent()
         return accountService.provisionCliKey(input)
       }
       const replacement = await accountService.provisionCliKey({ ...input, ...settings, fresh: true })
+      assertCurrent()
+      assertKeyCurrent(userId, replacement.id)
+      if (isUsedUpKeyLimit(pending)) {
+        await keyReplacements.set(slot, { ...pending, replacementId: replacement.id })
+        throw new Error(managedKeyQuotaExhaustedMessage)
+      }
       await keyReplacements.remove(slot).catch(() => undefined)
-      // 上限原本就用完了：新 Key 签了（这样「按工具分账」里有一把可以调高的），但额度
-      // 只有最小值，这里照直说，不当成换好了。
-      if (isUsedUpKeyLimit(pending)) throw new Error(managedKeyQuotaExhaustedMessage)
       return replacement
     },
   })
   const automaticProvisioning = provisioningAccountService(false)
   const explicitProvisioning = provisioningAccountService(true)
+  const confirmedExpiryProvisioning = provisioningAccountService(true, true)
   // 原话里常带着配置文件的绝对路径（I13）：进日志前把主目录换掉，同 config.ts 里切换来源那条日志。
   const logDetectionFailures = (lines: DetectionFailureLogLine[]) => {
     const home = options.providerRoots?.userHome ?? os.homedir()
@@ -262,20 +319,32 @@ export function createIpcHandlerContext(
       throw new Error(`未能先备份当前配置，本次未重置：${reason}`)
     }
   }
-  const assertAccountSessionUser = (expectedUserId: number): void => {
-    const session = accountService.getSessionState()
-    if (!session.authenticated || session.account?.userId !== expectedUserId) {
-      throw new Error('账号会话已变更，请重试')
+  // 客户端只守住单次联网。读本地记录、翻页、查模型、排队写入之间也可能换站或重新登录。
+  // 缓存按调用当下的站点分派，旧回执不能拿相同的用户编号去清新站的缓存。
+  function captureAccountRoute(expectedUserId?: number) {
+    const site = () => accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
+    const siteId = site()
+    const revision = accountService.getSessionRevision?.()
+    function current() {
+      if (site() !== siteId || accountService.getSessionRevision?.() !== revision) return false
+      if (expectedUserId === undefined) return true
+      const session = accountService.getSessionState()
+      return session.authenticated && session.account?.userId === expectedUserId
     }
+    function assertCurrent() {
+      if (!current()) throw new Error('账号会话已变更，请重试')
+    }
+    return { current, assertCurrent }
   }
   const revealAccountKeySecret = async (id: unknown, expectedUserId?: number): Promise<string> => {
     const keyId = parseAccountRevokeKeyId(id)
     const startingSession = accountService.getSessionState()
     const userId = expectedUserId
       ?? (startingSession.authenticated ? startingSession.account?.userId : undefined)
+    const { assertCurrent } = captureAccountRoute(userId)
     const assertStartingSessionIsCurrent = () => {
-      if (!userId) return
-      assertAccountSessionUser(userId)
+      assertCurrent()
+      if (userId) assertKeyCurrent(userId, keyId)
     }
     assertStartingSessionIsCurrent()
     if (userId && options.managedCliKeys) {
@@ -317,17 +386,19 @@ export function createIpcHandlerContext(
     rememberExportedFile,
     service,
     accountService,
+    assertKeyCurrent,
     invalidateAccountKeyCaches,
     keyReplacements,
     replacementSlot,
     logManagedCliFailures,
     automaticProvisioning,
     explicitProvisioning,
+    confirmedExpiryProvisioning,
     logDetectionFailures,
     currentBackupAccountId,
     readBackupAccountContext,
     backupBeforeReset,
-    assertAccountSessionUser,
+    captureAccountRoute,
     revealAccountKeySecret,
   }
 }

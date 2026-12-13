@@ -1,3 +1,5 @@
+import { classifyNetworkFailure } from './network-failure'
+import { RealmAccountError } from './realm-account'
 import {
   activeProviderIds,
   managedCliKeyProfiles,
@@ -255,7 +257,7 @@ export function markRecommendedChatGroup<T extends ManagedCliGroupCandidate>(
 }
 
 interface ManagedCliSubscriptionSnapshot {
-  activeSubscriptions: ReadonlyArray<{ status: string; groupName?: string; endsAt?: string }>
+  activeSubscriptions: ReadonlyArray<{ status: string; groupName?: string; startedAt?: string; endsAt?: string }>
 }
 
 export interface ManagedCliGroupAccountService {
@@ -278,7 +280,7 @@ export async function loadAccountGroupHints(
   }
 }
 
-/** 订阅会不会决定 Key 该放哪个分组。星芒账号的订阅不看分组、哪把 Key 都先扣订阅，只有历史账号要换。 */
+/** 订阅会不会决定 Key 该放哪个分组。星芒账号按扣费顺序结算、不按密钥分组换组，只有历史账号要换。 */
 export function subscriptionsBindKeyGroups(accountService: ManagedCliGroupAccountService): boolean {
   return accountService.getActiveSiteId?.() === 'solov-api' && typeof accountService.getSubscriptionSelf === 'function'
 }
@@ -287,13 +289,35 @@ export function activeSubscriptionGroupNames(snapshot: ManagedCliSubscriptionSna
   if (!snapshot || !Array.isArray(snapshot.activeSubscriptions)) throw new Error('当前订阅响应格式异常')
   return normalizeGroupNames(snapshot.activeSubscriptions.flatMap((subscription) => {
     if (subscription?.status !== 'active' || typeof subscription.groupName !== 'string') return []
+    if (subscription.startedAt && !(Date.parse(subscription.startedAt) <= now)) return []
     // 状态还没来得及翻成到期、时间已经过了的，不再往里放 Key。
     const endsAt = typeof subscription.endsAt === 'string' ? Date.parse(subscription.endsAt) : Number.NaN
-    return Number.isFinite(endsAt) && endsAt <= now ? [] : [{ name: subscription.groupName }]
+    return endsAt > now ? [{ name: subscription.groupName }] : []
   }))
 }
 
+/** 只传可识别的原因，不让服务端原文或账号数据跟着缓存状态进入界面。 */
+export type SubscriptionIssue = 'network' | 'tls' | 'auth' | 'forbidden' | 'limited' | 'unknown' | 'inactive'
+
+export function subscriptionIssueFor(error: unknown): SubscriptionIssue {
+  if (error instanceof RealmAccountError) {
+    if (error.code === 'FORBIDDEN') return 'forbidden'
+    if (error.code === 'RATE_LIMITED') return 'limited'
+    if (error.code === 'UNAUTHORIZED' || error.code === 'SIGNED_OUT') return 'auth'
+    if (error.code === 'UNAVAILABLE') return 'unknown'
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  if (/\b401\b|登录已失效|请重新登录/.test(message)) return 'auth'
+  if (/\b403\b|无权访问/.test(message)) return 'forbidden'
+  if (/\b429\b|请求过于频繁/.test(message)) return 'limited'
+  const reason = classifyNetworkFailure(error)
+  if (reason === 'tls' || reason === 'certDate') return 'tls'
+  return reason || /账号服务请求超时|账号服务请求失败/.test(message) ? 'network' : 'unknown'
+}
+
 export interface ManagedCliGroupListing {
+  /** 只在主进程这一轮操作内使用，签发或写入时再检查一次有效期。 */
+  subscriptionEnds?: ReadonlyMap<string, number>
   resolved: Record<ProviderId, ResolvedManagedCliGroup>
   /**
    * 服务端此刻列出的可用分组名（去重、校验过）。new-api 列的正是 Key 能用的那些（rc.40 的
@@ -312,24 +336,40 @@ export interface ManagedCliGroupListing {
  */
 export async function loadManagedCliGroupListing(
   accountService: ManagedCliGroupAccountService,
+  onFailure?: (issue: SubscriptionIssue) => void,
 ): Promise<ManagedCliGroupListing | null> {
   if (typeof accountService.listUsableGroups !== 'function') return null
   const siteId = accountService.getActiveSiteId?.()
   try {
-    const [groups, subscribedGroups, hints] = await Promise.all([
+    const [groups, snapshot, hints] = await Promise.all([
       accountService.listUsableGroups(),
       subscriptionsBindKeyGroups(accountService)
-        ? accountService.getSubscriptionSelf!().then((snapshot) => activeSubscriptionGroupNames(snapshot))
-        : Promise.resolve([]),
+        ? accountService.getSubscriptionSelf!()
+        : null,
       loadAccountGroupHints(accountService),
     ])
     // 读分组这段时间里切了站点，这份结果就不属于当前账号了，按「没拿到」处理。
     if (accountService.getActiveSiteId?.() !== siteId) return null
+    const subscribedGroups = snapshot ? activeSubscriptionGroupNames(snapshot) : []
+    const subscriptionEnds = new Map<string, number>()
+    if (subscriptionsBindKeyGroups(accountService)) {
+      if (!snapshot) throw new Error('当前订阅响应格式异常')
+      for (const item of snapshot.activeSubscriptions) {
+        if (item?.status !== 'active') continue
+        if (!isManagedCliGroupName(item.groupName) || !item.endsAt || !Number.isFinite(Date.parse(item.endsAt))
+          || (item.startedAt && !Number.isFinite(Date.parse(item.startedAt)))) throw new Error('订阅分组或有效期无法确认')
+        if (!subscribedGroups.includes(item.groupName) || (item.startedAt && Date.parse(item.startedAt) > Date.now())) continue
+        const end = Date.parse(item.endsAt)
+        subscriptionEnds.set(item.groupName, Math.max(subscriptionEnds.get(item.groupName) ?? 0, end))
+      }
+    }
     return {
+      ...(subscriptionEnds.size ? { subscriptionEnds } : {}),
       resolved: resolveManagedCliGroups(groups, siteId, subscribedGroups, hints),
       names: normalizeGroupNames(groups),
     }
-  } catch {
+  } catch (error) {
+    onFailure?.(subscriptionIssueFor(error))
     return null
   }
 }

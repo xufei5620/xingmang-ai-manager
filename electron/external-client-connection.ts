@@ -6,23 +6,16 @@ import {
   type ConnectionProbeDependencies,
   type ConnectionProbeReport,
 } from './connection-check'
+import { isCliModelName } from './cli-model-defaults'
+import { sanitizeUpstreamDetail } from './command-runner'
 import { externalClientNames } from './external-client-contract'
 import type { ExternalToolId } from './external-tool-config'
 
 /**
  * 外部客户端（WorkBuddy / Claude Desktop；OpenCode 2026-12-06 下架）的连接自检。
  *
- * 0.2.6 接进来之后，它们的保存流程一直自己承认「未验证实际模型调用」，检查页
- * 的连接自检也只列四个 CLI。用户在客户端里选了模型却得不到回话时，回到本软件
- * 看到的只有一句「已配好」，客服除了让他删掉重配一遍之外没有别的线索。
- *
- * 这里补上的是**能验证的那一半**：把客户端自己的配置文件回读一遍，用里面真正
- * 写着的那把密钥，向该客户端真正会打的那个星芒地址问一次。WorkBuddy 与
- * OpenCode 核对当前账号的模型清单：清单是按令牌分组过滤的，所以密钥、分组、
- * 模型三层一次问完，并且不花额度（与 Codex / Grok / Gemini 三个 CLI 的自检同一
- * 种探测，connection-check.ts）。Claude Desktop 不一样：它自己每次启动都会发一
- * 条一个字的检查消息，那条被拒就弹「凭据被拒」，而清单答不出余额这一层，所以
- * 照它的样子发同一条（gatewayMessagesShape），花它同样的一个字。
+ * 默认只读回本地配置、查询模型清单。仅在单次确认后才模拟 Claude Desktop 的启动检查，
+ * 单靠清单无法回答「余额是否足够」或「实际生成能否成功」。
  *
  * **不验证的那一半照实说**：客户端里真正聊天时的那些请求（WorkBuddy 的
  * `/chat/completions`、OpenCode 的 `/responses`、Claude Desktop 的会话）本机
@@ -33,6 +26,8 @@ import type { ExternalToolId } from './external-tool-config'
 
 export interface ExternalClientCheckResult extends ConnectionProbeReport {
   tool: ExternalToolId
+  /** 仅清单核对通过后提供，供确认单次实测的目标和最多发送条数。 */
+  startupCheckModel?: string
   /**
    * 当前 realm 的站点 id。只给日志和客服排查用：站点切换对用户无感，界面文案
    * 里永远不出现站点名（同 ConnectionCheckResult.siteId）。
@@ -44,6 +39,7 @@ export interface ExternalClientCheckResult extends ConnectionProbeReport {
 
 /** 探测所需的全部事实，由主进程从本机配置里读出来。含 Key，永不跨 IPC（I3）。 */
 export interface ExternalClientProbeInput {
+  confirmedMessages?: true
   tool: ExternalToolId
   installed: boolean
   /**
@@ -72,29 +68,18 @@ export interface ExternalClientProbeInput {
  * （AGENTS.md T2）：加第四个客户端时漏在这里是编译错。
  *
  * WorkBuddy 与 OpenCode 写的是自带 `/v1` 后缀的 codex 地址，拼上 `models` 落到
- * 已实测过的 `/v1/models`。Claude Desktop 的网关地址是站点的 claude 裸域，照它
- * 自己的启动检查发 `/v1/messages`：它弹不弹「凭据被拒」就看这一条。
+ * 已实测过的 `/v1/models`。Claude Desktop 的网关地址是站点的 Claude 裸域。
+ * 用户同意后才按启动检查发 `/v1/messages`：它弹不弹「凭据被拒」就看这一条。
  */
-function probeFor(tool: ExternalToolId, name: string, baseUrl: string, model: string, apiKey: string): ConnectionProbeBuild {
+function probeFor(tool: ExternalToolId, name: string, baseUrl: string, model: string, apiKey: string, confirmedMessages?: true): ConnectionProbeBuild {
   switch (tool) {
     case 'claudeDesktop':
-      return buildGatewayMessagesProbe(name, baseUrl, model, apiKey)
+      return confirmedMessages === true ? buildGatewayMessagesProbe(name, baseUrl, model, apiKey)
+        : buildModelCatalogProbe(name, baseUrl, 'v1/models', model, apiKey)
     case 'workbuddy':
       return buildModelCatalogProbe(name, baseUrl, 'models', model, apiKey)
     case 'opencode':
       return buildModelCatalogProbe(name, baseUrl, 'models', model, apiKey)
-  }
-}
-
-/** 成功时本机确实问过的那一句，与 probeFor 一一对应。 */
-function verifiedWording(tool: ExternalToolId, name: string, model: string): string {
-  switch (tool) {
-    case 'claudeDesktop':
-      return `已按 ${name} 启动时的检查方式，使用其配置中的密钥向 ${model} 发送一条单字测试消息，服务回复正常`
-    case 'workbuddy':
-      return `已使用 ${name} 配置中的密钥核对当前账号的可用模型列表，${model} 在列表中`
-    case 'opencode':
-      return `已使用 ${name} 配置中的密钥核对当前账号的可用模型列表，${model} 在列表中`
   }
 }
 
@@ -117,6 +102,12 @@ function blocked(
 export function buildExternalClientProbe(input: ExternalClientProbeInput): ConnectionProbeBuild {
   const name = externalClientNames[input.tool]
   const model = input.model
+  const startup = input.tool === 'claudeDesktop' ? input.startupCheckModel : null
+  // 两个名字都会出现在确认区。只允许型号，绝不把异常配置里的凭据当成型号发给界面或网关。
+  if ([model, startup].some(value => value && sanitizeUpstreamDetail(value, input.apiKey ? [input.apiKey] : []) !== value)
+    || (startup && startup !== model && !isCliModelName(startup))) {
+    return blocked('config', `${name} 的型号无法确认`, '请在首页重新选择模型后再检测。', null)
+  }
   if (!input.installed) {
     return blocked('unconfigured', `尚未检测到 ${name}`,
       '请先在首页安装该客户端或点击「重新检测」，安装完成后再返回自检', model)
@@ -147,19 +138,25 @@ export function buildExternalClientProbe(input: ExternalClientProbeInput): Conne
     return blocked('config', `${name} 的配置中未读取到可用的密钥或模型`,
       '请在首页为该客户端重新配置，保存后将自动重新检测', model)
   }
-  return probeFor(input.tool, name, input.baseUrl, model, input.apiKey)
+  const build = probeFor(input.tool, name, input.baseUrl, model, input.apiKey, input.confirmedMessages)
+  if (build.kind === 'probe' && build.plan.method === 'GET' && startup && startup !== model) {
+    build.plan.startupCheckModel = startup
+  }
+  return build
 }
 
-/**
- * 成功时换一套措辞：共用的归因表说的是「连接正常，X 可以直接使用」，那对一个
- * 本软件管不着其请求路径的第三方客户端是过头话。这里只说本机确实问出来的那
- * 几层，剩下的一句写明没验证。
- */
-function describeSuccess(tool: ExternalToolId, model: string | null): { summary: string; evidence: string } {
-  const label = model ?? '所选模型'
+function describeSuccess(tool: ExternalToolId, report: ConnectionProbeReport, second?: string | null) {
+  const label = report.model ?? '所选模型'
+  const tested = report.verificationLevel === 'messages'
+  const name = externalClientNames[tool]
+  const checked = tested && second
+    ? `已向默认型号 ${label} 和启动型号 ${second} 各发送一条单字测试消息，均收到回复`
+    : tested
+      ? `已按 ${name} 启动时的检查方式，使用其配置中的密钥向 ${label} 发送一条单字测试消息，服务回复正常`
+      : `已使用 ${name} 配置中的密钥核对模型清单，未发送测试消息`
   return {
-    summary: `当前账号的密钥和模型 ${label} 都可用`,
-    evidence: `${verifiedWording(tool, externalClientNames[tool], label)}；客户端中实际发起的对话由客户端自行发送，本机无法检测`,
+    summary: tested ? `当前账号的密钥和模型 ${label} 都可用` : report.summary,
+    evidence: `${checked}；客户端中实际发起的对话由客户端自行发送，本机无法检测`,
   }
 }
 
@@ -171,17 +168,22 @@ export async function runExternalClientCheck(
   const defaultReport = await runConnectionProbe(buildExternalClientProbe(input), dependencies)
   // 默认型号通了，Claude Desktop 开机检查挑的又是另一个时再照它问一次：它弹不弹「型号被拒」看的是那一个。
   // 那个不通就报那一条，结论里的型号也是它，和 Claude Desktop 横幅上点名的是同一个。
-  const startupModel = input.tool === 'claudeDesktop' ? input.startupCheckModel : null
-  const report = defaultReport.ok && startupModel && startupModel !== defaultReport.model
-    ? await runConnectionProbe(buildExternalClientProbe({ ...input, model: startupModel }), dependencies)
-      .then((startup) => startup.ok ? defaultReport : startup)
-    : defaultReport
-  const success = report.ok ? describeSuccess(input.tool, report.model) : null
+  const startup = input.tool === 'claudeDesktop' ? input.startupCheckModel || defaultReport.model : null
+  const second = defaultReport.verificationLevel === 'messages' && startup !== defaultReport.model ? startup : null
+  const extra = defaultReport.ok && second
+    ? await runConnectionProbe(buildExternalClientProbe({ ...input, model: second }), dependencies)
+    : null
+  const report = extra && !extra.ok ? extra : defaultReport
+  const success = report.ok ? describeSuccess(input.tool, report, second) : null
   return {
     tool: input.tool,
     siteId,
     installed: input.installed,
     ...report,
-    ...(success ? { summary: success.summary, evidence: success.evidence } : {}),
+    ...(report.ok && report.verificationLevel === 'model-catalog' && startup ? { startupCheckModel: startup } : {}),
+    ...success,
+    ...(!report.ok && second ? { evidence: extra
+      ? `默认型号 ${defaultReport.model} 已收到回复，启动型号 ${second} 测试未通过。`
+      : `默认型号 ${defaultReport.model} 测试未通过，未测试启动型号 ${second}。` } : {}),
   }
 }

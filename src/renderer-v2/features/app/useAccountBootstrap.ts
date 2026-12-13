@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react'
 import type { AccountSessionState, AppSettingsV2, ProviderId, XingmangApi } from '../../../../electron/ipc-contract'
 import type { ActiveProviderId } from '../../../../electron/catalog'
 import { useLatestRequest, type LatestRequest } from '../../latest-request'
 import { errorMessage } from '../../business-common'
 import { accountScope, type AccountSiteId } from '../../account-context'
 import type { AuthMode } from '../auth'
-import { KeyRewriteSkippedError, bootstrapAccountTools, describeAccountBootstrapFailure, describeAccountBootstrapResult, sessionChangeKeepsBootstrap, settleBootstrapToolFailure, skippedNamedProviders, subscriptionSwitchResult, type AccountBootstrapLogLine, type AccountBootstrapMode, type AccountBootstrapProgress, type AccountBootstrapResult } from '../tools/account-bootstrap'
+import { KeyRewriteSkippedError, bootstrapAccountTools, describeAccountBootstrapFailure, describeAccountBootstrapResult, sessionChangeKeepsBootstrap, settleBootstrapToolFailure, skippedNamedProviders, subscriptionSwitchResult, type AccountBootstrapLogLine, type AccountBootstrapMode, type AccountBootstrapProgress, type AccountBootstrapResult, type SubscriptionCheck } from '../tools/account-bootstrap'
 import { idleOnlineResync, noteBootstrapOutcome, planOnlineResync } from '../tools/online-resync'
 import { markDiagnosticsStale } from './environment-status'
 import { toolTemplateFilledNotice, type StartupNotice } from './startup-notice'
@@ -15,11 +15,21 @@ import type { AppToast, Toolbox } from './runtime-context'
 export interface AccountBootstrapView extends AccountBootstrapProgress {
   scope: string
   result?: AccountBootstrapResult
+  subscriptionCheck?: SubscriptionCheck
   /** result 落下来的时刻，首页「已完成…」那句据此到点收起（已知12）。 */
   finishedAt?: number
   error?: string
   /** 跟着连接线路悄悄改工具配置的那一轮（followRelayRoute）：首页不摆进度，出了错照常说。 */
   quiet?: boolean
+}
+
+export interface SubscriptionApplication {
+  scope: string
+  group?: string
+  pending?: boolean
+  switched: ActiveProviderId[]
+  current: ActiveProviderId[]
+  error?: string
 }
 
 interface AccountBootstrapOptions {
@@ -71,28 +81,42 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
   // 换了账号或退出登录：欠着的是上一个账号的，不再替它要（主进程那边也认账号）。
   useEffect(() => { templateFillRetry.stop() }, [templateFillRetry, scope, session.authenticated])
   const bootstrapRequest = useLatestRequest()
-  const bootstrapInFlight = useRef<{ scope: string; promise: Promise<void> } | null>(null)
-  const bootstrapAttempts = useRef(new Set<string>())
-  const suppressedRestores = useRef(new Set<string>())
+  const bootstrapInFlight = useRef<{ scope: string; login: boolean; promise: Promise<void> } | null>(null)
+  // 只有开机自动恢复需要去重。登录、切号已覆盖本次启动；设置快照和资料刷新不代表新登录。
+  const startupScope = useRef<string | null>(null)
+  const awaitingLoginEvent = useRef<string | null>(null)
+  const announcedScope = useRef<string | null>(null)
+  const queue = useLatestRequest()
+  const settingsReady = settings !== null
   const onlineResync = useRef(idleOnlineResync())
+  const subscriptionResync = useRef(idleOnlineResync())
+  const applicationRequest = useLatestRequest()
+  const [application, setApplication] = useState<SubscriptionApplication | null>(null)
+  const pendingApplication = useRef<SubscriptionCheck | null>(null)
   const resumeOnline = useRef<(() => void) | null>(null)
   const [accountBootstrap, setAccountBootstrap] = useState<AccountBootstrapView | null>(null)
   const accountBootstrapRef = useRef(accountBootstrap)
-  accountBootstrapRef.current = accountBootstrap
-  const runAccountBootstrap = useCallback(async (userId: number, mode: AccountBootstrapMode = 'restore', force = false, onlyProviders?: readonly ProviderId[], accountSite: AccountSiteId = siteId, quiet = false) => {
-    if (!settings || !Number.isSafeInteger(userId) || userId < 1) return
+  useLayoutEffect(() => { accountBootstrapRef.current = accountBootstrap }, [accountBootstrap])
+  const runAccountBootstrap = useCallback(async (userId: number, mode: AccountBootstrapMode = 'restore', force = false, onlyProviders?: readonly ProviderId[], accountSite: AccountSiteId = siteId, quiet = false, subscriptionCheck?: SubscriptionCheck, confirmExpiredReplacement?: true) => {
+    if (!settingsReady || !Number.isSafeInteger(userId) || userId < 1) return
     const bootstrapScope = accountScope({ siteId: accountSite, account: { userId } as AccountSessionState['account'] })
-    const attemptKey = `${bootstrapScope}:${mode}:${onlyProviders?.join(',') ?? 'all'}`
-    const existing = bootstrapInFlight.current?.scope === bootstrapScope ? bootstrapInFlight.current.promise : null
-    if (!force && bootstrapAttempts.current.has(attemptKey)) return existing ?? undefined
-    if (existing) await existing
-    bootstrapAttempts.current.add(attemptKey)
+    const automatic = !force && mode === 'restore' && !onlyProviders && !subscriptionCheck
+    const sameLogin = queue.capture()
+    // 前一轮结束时可能有多个等待者；每次醒来都要重新认登录和已占用的恢复机会。
+    while (true) {
+      const flight = bootstrapInFlight.current
+      if (!mounted.current || !sameLogin()) return
+      if (automatic && startupScope.current === bootstrapScope) return
+      if (!flight || flight.scope !== bootstrapScope) break
+      await flight.promise
+    }
+    if (automatic) startupScope.current = bootstrapScope
     const thisRound = bootstrapRequest.begin()
     const updateProgress = (progress: AccountBootstrapProgress) => {
       if (!mounted.current || !thisRound()) return
-      setAccountBootstrap({ ...progress, scope: bootstrapScope, ...(quiet ? { quiet } : {}) })
+      setAccountBootstrap({ ...progress, scope: bootstrapScope, subscriptionCheck, ...(quiet ? { quiet } : {}) })
     }
-    updateProgress({ phase: 'syncing', label: '正在同步账号专属密钥', percent: 5 })
+    updateProgress({ phase: 'syncing', label: subscriptionCheck ? '正在核对订阅账号' : '正在核对账号和本机配置', percent: 5 })
     // 结论要能被调用方读到：这个函数自己把失败收进首页的横幅，而「重新写入密钥」
     // 的人正站在「检查」页上，横幅在他看不见的地方。用对象而不是 let，是因为赋值
     // 发生在闭包里，TypeScript 会把 let 的类型收窄成初始值。
@@ -104,7 +128,7 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
     }
     const promise = (async () => {
       try {
-        const result = await bootstrapAccountTools(native, userId, updateProgress, mode, onlyProviders)
+        const result = await bootstrapAccountTools(native, userId, updateProgress, mode, onlyProviders, undefined, accountSite, subscriptionCheck, thisRound, confirmExpiredReplacement)
         outcome.result = result
         // 真往工具配置里写了（或顺手修了 Codex 认不出的老配置），状态栏那份检查结果就说不准了（已知6）。
         // 换了账号也照样算：文件已经改了。
@@ -114,22 +138,24 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
         // 这里让主进程给当前账号写过、版本落后的配置补一次缺省项；补不成只进日志，
         // 真补了才在角落说一句。工具开着没补成的交给 templateFillRetry 隔一阵再要，
         // 等结果这段时间换了账号就不跟了。
-        if (mode === 'restore') {
+        if (mounted.current && thisRound() && mode === 'restore' && !onlyProviders && !subscriptionCheck) {
           const sameAccount = accountEpoch.capture()
-          void Promise.resolve().then(() => native.fillToolTemplateDefaults()).then((filled) => {
+          void Promise.resolve().then(() => sameAccount() && thisRound() ? native.fillToolTemplateDefaults() : null).then((filled) => {
+            if (!filled || !sameAccount() || !thisRound()) return
             const notice = toolTemplateFilledNotice(filled.filled)
             if (notice) noteStartupCheck(notice)
-            if (sameAccount()) templateFillRetry.follow(filled)
+            templateFillRetry.follow(filled)
           }).catch(() => undefined)
         }
         if (!mounted.current || !thisRound()) return
-        setAccountBootstrap((current) => current && current.scope === bootstrapScope
-          ? { ...current, phase: 'verifying', label: result.failed.length ? '密钥同步完成，部分工具待处理' : '密钥已写入，正在刷新工具状态', percent: 100, result, finishedAt: Date.now() }
-          : current)
         setWorkspaceEntered(true)
         // 只重读配置，不再把整轮环境探测走第二遍：跟着 Key 变的只有配置状态，
         // 已装/版本/桌面端是首屏那遍刚探完的（见 useToolbox.refreshConfig）。
         await toolbox.refreshConfig().catch(() => undefined)
+        if (!mounted.current || !thisRound()) return
+        setAccountBootstrap((current) => current && current.scope === bootstrapScope
+          ? { ...current, phase: 'verifying', label: result.subscriptionIssue ? '订阅分组待核对' : result.failed.length ? '密钥同步完成，部分工具待处理' : '账号设置已核对', percent: 100, result, finishedAt: Date.now() }
+          : current)
         // 开机那一轮替客户修好了 Codex 认不出的老配置：没人点过按钮，轻轻说一句改了什么、
         // 原样在哪找回。点名重写的那一档由调用方自己报结果，这里不重复。
         if (mode !== 'rewrite' && result.repairedShadowed?.length) toast.show('已修复 Codex 配置文件，损坏的文件已备份', 'ok')
@@ -145,26 +171,40 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
         }))
       }
     })()
-    bootstrapInFlight.current = { scope: bootstrapScope, promise }
+    bootstrapInFlight.current = { scope: bootstrapScope, login: mode === 'login' && !onlyProviders && awaitingLoginEvent.current === bootstrapScope, promise }
     try { await promise } finally {
       if (bootstrapInFlight.current?.promise === promise) bootstrapInFlight.current = null
     }
-    onlineResync.current = noteBootstrapOutcome(onlineResync.current, bootstrapScope, outcome)
+    if (!mounted.current || !thisRound()) return
+    // 订阅查询与一般安装写入分开登记。查订阅失败不能把已成功的工具重新排进全量准备。
+    if (subscriptionCheck || outcome.result?.subscriptionRetry) {
+      const retry = noteBootstrapOutcome(idleOnlineResync(), bootstrapScope, outcome, onlyProviders)
+      subscriptionResync.current = retry.scope && subscriptionCheck && !retry.subscriptionCheck
+        ? { ...retry, subscriptionCheck } : retry
+    }
+    if (!subscriptionCheck) {
+      const result = outcome.result
+      const ordinary = result?.subscriptionRetry
+        ? { result: { ...result, subscriptionRetry: undefined, networkBlocked: Boolean(result.ordinaryNetworkBlocked) } }
+        : outcome
+      onlineResync.current = noteBootstrapOutcome(onlineResync.current, bootstrapScope, ordinary, onlyProviders)
+    }
     return outcome
-  }, [native, settings, toast.show, toolbox.refreshConfig, siteId, noteStartupCheck, templateFillRetry, accountEpoch, bootstrapRequest, mounted, setWorkspaceEntered])
+  }, [native, settingsReady, queue, toast.show, toolbox.refreshConfig, siteId, noteStartupCheck, templateFillRetry, accountEpoch, bootstrapRequest, mounted, setWorkspaceEntered])
   /**
    * 「重新写入密钥」与「密钥失效」的「一键修复」共用的入口：跑的就是装完工具后
    * 那条同样的重写流程（syncAfterToolInstalled 里的这一行），只是限定到指定的工具。
    * 主进程说不成的原因原样抛回给调用方，由它决定显示在哪，不在这里吞掉。
    */
-  const rewriteAccountKeys = useCallback(async (providers?: readonly ProviderId[]) => {
+  const rewriteAccountKeys = useCallback(async (providers?: readonly ProviderId[], confirmExpiredReplacement?: true) => {
     // 登录已经掉了就没有「当前账号」可写，这时该做的是把登录框打开，而不是报一句
     // 成功。返回值说的就是这次到底写没写。
     if (!session.authenticated || !session.account) { setAuth('login'); return false }
     // 点名某个工具 = 用户明确要求覆盖它，这一档才会去改写一份「被改动过」的配置；
     // 不点名的整轮修复照旧只碰来源确认过的那些，免得顺手改掉别的工具。
-    const outcome = await runAccountBootstrap(session.account.userId, providers ? 'rewrite' : 'login', true, providers)
-    if (outcome?.error) throw new Error(outcome.error)
+    const outcome = await runAccountBootstrap(session.account.userId, providers ? 'rewrite' : 'login', true, providers, siteId, false, undefined, confirmExpiredReplacement)
+    if (!outcome) return false
+    if (outcome.error) throw new Error(outcome.error)
     const failed = outcome?.result?.failed ?? []
     const relevant = providers ? failed.filter((entry) => providers.includes(entry.provider)) : failed
     if (relevant.length) throw new Error(relevant.map((entry) => entry.message).join('；'))
@@ -172,29 +212,74 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
     const skipped = skippedNamedProviders(outcome?.result, providers)
     if (skipped.length) throw new KeyRewriteSkippedError(skipped)
     return true
-  }, [runAccountBootstrap, session.account, session.authenticated, setAuth])
-  /**
-   * 订阅开通之后把用得上它的工具换过去。走的是开机恢复那一档：主进程这一轮发现哪家
-   * 工具的 Key 换进了订阅分组，就只改写那几家，其余已连好的工具不碰。
-   */
-  const applySubscriptionToTools = useCallback(async (): Promise<ActiveProviderId[]> => {
-    if (!session.authenticated || !session.account) return []
-    const outcome = await runAccountBootstrap(session.account.userId, 'restore', true)
-    if (outcome?.error) throw new Error(outcome.error)
-    return subscriptionSwitchResult(outcome?.result)
-  }, [runAccountBootstrap, session.account, session.authenticated])
+  }, [runAccountBootstrap, session.account, session.authenticated, setAuth, siteId])
+  const applySubscriptionToTools = useCallback(async (group?: string) => {
+    if (!session.authenticated || !session.account || siteId !== 'solov-api') return
+    const check: SubscriptionCheck = { kind: 'activate', userId: session.account.userId, ...(group ? { group } : {}) }
+    if (pendingApplication.current?.userId === check.userId && pendingApplication.current.group === group) return
+    const pending = subscriptionResync.current
+    const providers = pending.scope === scope && pending.subscriptionCheck?.kind === 'activate'
+      && pending.subscriptionCheck.group === group ? pending.providers : undefined
+    const current = applicationRequest.begin()
+    const initial: SubscriptionApplication = { scope, group, switched: [], current: [] }
+    pendingApplication.current = check
+    setApplication({ ...initial, pending: true })
+    try {
+      const outcome = await runAccountBootstrap(check.userId, 'restore', true, providers, siteId, false, check)
+      if (!current()) return
+      if (outcome?.error) throw new Error('暂时无法核对订阅和工具配置，请稍后重试。')
+      const switched = subscriptionSwitchResult(outcome?.result)
+      setApplication({ ...initial, switched, current: outcome?.result?.subscriptionCurrent ?? [] })
+    } catch (cause) {
+      if (current()) setApplication({ ...initial, error: errorMessage(cause, '暂时无法核对工具配置。') })
+    } finally {
+      if (pendingApplication.current === check) pendingApplication.current = null
+    }
+  }, [runAccountBootstrap, session.account, session.authenticated, siteId, scope, applicationRequest])
+  const retryAccountBootstrap = useCallback(() => {
+    if (!session.authenticated || !session.account || bootstrapInFlight.current?.scope === scope) return
+    const view = accountBootstrapRef.current
+    if (!view || view.scope !== scope) return
+    const check = view.subscriptionCheck ?? view.result?.subscriptionRetry?.check
+    if (check?.kind === 'activate') {
+      void applySubscriptionToTools(check.group)
+    } else if (check || view.result?.subscriptionIssue) {
+      const userId = session.account.userId
+      void runAccountBootstrap(userId, 'restore', true, view.result?.subscriptionRetry?.providers, siteId, false,
+        check ?? { userId, kind: 'restore' })
+    } else {
+      void runAccountBootstrap(session.account.userId, 'login', true)
+    }
+  }, [scope, session, runAccountBootstrap, siteId, applySubscriptionToTools])
+  useEffect(() => {
+    return () => {
+      applicationRequest.invalidate()
+      pendingApplication.current = null
+      subscriptionResync.current = idleOnlineResync()
+    }
+  }, [applicationRequest, scope, session.authenticated])
   useEffect(() => {
     if (boot === 'ready' && !auth && session.authenticated && session.account) {
-      const restoredScope = accountScope(session)
-      if (!suppressedRestores.current.delete(restoredScope)) void runAccountBootstrap(session.account.userId, 'restore', false, undefined, siteId, restoredBoot)
+      const userId = session.account.userId
+      // StrictMode 会立即清理首次挂载。不要让已清理的 effect 抢占本次恢复。
+      let active = true
+      queueMicrotask(() => {
+        if (active) void runAccountBootstrap(userId, 'restore', false, undefined, siteId, restoredBoot)
+      })
+      return () => { active = false }
     }
     if (!session.authenticated) {
+      startupScope.current = null
+      awaitingLoginEvent.current = null
+      announcedScope.current = null
+      queue.invalidate()
       bootstrapRequest.invalidate()
       bootstrapInFlight.current = null
       onlineResync.current = idleOnlineResync()
+      setApplication(null)
       setAccountBootstrap(null)
     }
-  }, [boot, runAccountBootstrap, session.account?.userId, session.authenticated, siteId, auth, restoredBoot])
+  }, [boot, runAccountBootstrap, session, siteId, auth, restoredBoot, queue, bootstrapRequest])
   /**
    * 断网时打开软件，Key 同步这一步必然失败，而引导段每次启动只跑一次，网络回来
    * 之后不会有人再去补。这里挂一次自动补跑：只在上一轮确实是被网络拦住时补，
@@ -206,10 +291,17 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
     if (boot !== 'ready' || !session.authenticated || !session.account) return
     const userId = session.account.userId
     function resume() {
+      const retry = planOnlineResync(subscriptionResync.current, scope)
+      subscriptionResync.current = retry.state
+      const check = retry.state.subscriptionCheck
+      if (retry.scope && check) {
+        if (check.kind === 'activate') void applySubscriptionToTools(check.group)
+        else void runAccountBootstrap(userId, 'restore', true, retry.state.providers, siteId, false, check)
+      }
       const plan = planOnlineResync(onlineResync.current, scope)
       onlineResync.current = plan.state
       if (!plan.scope) return
-      void runAccountBootstrap(userId, 'restore', true).then((outcome) => {
+      void runAccountBootstrap(userId, 'restore', true, plan.state.providers).then((outcome) => {
         // 补跑再失败不打扰用户——他并没有点任何东西。留一行给运行日志，客服排查
         // 「明明联网了 Key 还是没写上」时才有据可查。
         const reason = outcome?.error || outcome?.result?.failed.map((entry) => entry.message).join('；') || ''
@@ -223,7 +315,7 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
       resumeOnline.current = null
       window.removeEventListener('online', resume)
     }
-  }, [boot, native, runAccountBootstrap, scope, session.account?.userId, session.authenticated])
+  }, [boot, native, runAccountBootstrap, scope, session.account?.userId, session.authenticated, siteId, applySubscriptionToTools])
   // 代理恢复、门户认证做完时系统不会发 online 事件，只有请求重新成功才知道网回来了；
   // 这时同样补跑一次。planOnlineResync 挡住了和 online 事件撞在一起的重复补跑。
   // 要排在上面那个 effect 后面：两个在同一次提交里都重跑时，这里叫到的得是刚挂上的那个 resume。
@@ -234,33 +326,64 @@ export function useAccountBootstrap(options: AccountBootstrapOptions) {
   }, [offline])
   /** 会话事件来了：换到的不是在跑那一轮的账号，就让那一轮停下（sessionChangeKeepsBootstrap）。 */
   const followSessionChange = useCallback((next: AccountSessionState) => {
-    if (!sessionChangeKeepsBootstrap(bootstrapInFlight.current?.scope, next)) {
+    // 会话事件也可能来自同站同号重新登录，之前的付款续接授权到此为止。
+    const paid = Boolean(pendingApplication.current || accountBootstrapRef.current?.subscriptionCheck)
+    applicationRequest.invalidate()
+    pendingApplication.current = null
+    subscriptionResync.current = idleOnlineResync()
+    setApplication(null)
+    // 只有登录后立即发起的那一轮，才可能先于自己的登录广播开始。点名重写（含撤销后补签）
+    // 的授权属于点击时的登录，不能交给再一次登录的同名账号。
+    const flight = bootstrapInFlight.current
+    announcedScope.current = next.authenticated ? accountScope(next) : null
+    const ownEvent = sessionChangeKeepsBootstrap(awaitingLoginEvent.current, next)
+    awaitingLoginEvent.current = null
+    if (paid || !ownEvent || (flight && !flight.login)) {
+      queue.invalidate()
+      startupScope.current = null
       bootstrapRequest.invalidate()
       bootstrapInFlight.current = null
+      onlineResync.current = idleOnlineResync()
+      setAccountBootstrap(null)
     }
-  }, [bootstrapRequest])
+  }, [bootstrapRequest, applicationRequest, queue])
   /** 「切换账号」里换了号：在跑的那一轮作废，首页那条进度收起。 */
   const abandonAccountBootstrap = useCallback(() => {
+    queue.invalidate()
+    startupScope.current = null
+    awaitingLoginEvent.current = null
+    onlineResync.current = idleOnlineResync()
     bootstrapRequest.invalidate()
     bootstrapInFlight.current = null
+    applicationRequest.invalidate()
+    pendingApplication.current = null
+    subscriptionResync.current = idleOnlineResync()
+    setApplication(null)
     setAccountBootstrap(null)
-  }, [bootstrapRequest])
+  }, [bootstrapRequest, applicationRequest, queue])
   /** 刚登录、刚换号的账号由调用方自己跑一轮，开机恢复那一轮就不再跟着跑一次。 */
   const suppressRestore = useCallback((restoredScope: string) => {
-    suppressedRestores.current.add(restoredScope)
-  }, [])
+    queue.invalidate()
+    startupScope.current = restoredScope
+    awaitingLoginEvent.current = announcedScope.current === restoredScope ? null : restoredScope
+  }, [queue])
   /**
    * 客户自己把这个工具连好了：上一轮替它写密钥没写成的那一条从首页横幅、引导里收起（settleBootstrapToolFailure）。
    * 还在跑、没有结论的那一轮不动。
    */
   const settleToolKeyFailure = useCallback((provider: ProviderId) => {
+    const pending = onlineResync.current
+    if (pending.providers?.includes(provider)) {
+      const providers = pending.providers.filter(id => id !== provider)
+      onlineResync.current = providers.length ? { ...pending, providers } : idleOnlineResync()
+    }
     setAccountBootstrap((current) => {
       if (!current?.result) return current
       const result = settleBootstrapToolFailure(current.result, provider)
       return result === current.result ? current : { ...current, result }
     })
   }, [])
-  return { accountBootstrap, accountBootstrapRef, runAccountBootstrap, rewriteAccountKeys, applySubscriptionToTools, followSessionChange, abandonAccountBootstrap, suppressRestore, settleToolKeyFailure }
+  return { subscriptionApplication: application?.scope === scope ? application : null, accountBootstrap, accountBootstrapRef, runAccountBootstrap, retryAccountBootstrap, rewriteAccountKeys, applySubscriptionToTools, followSessionChange, abandonAccountBootstrap, suppressRestore, settleToolKeyFailure }
 }
 
 export type AccountBootstrap = ReturnType<typeof useAccountBootstrap>

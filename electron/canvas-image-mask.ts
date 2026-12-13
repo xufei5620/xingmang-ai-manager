@@ -222,23 +222,53 @@ async function deflateRows(width: number, height: number, raster: CanvasImageEdi
   const deflater = createDeflate()
   const chunks: Buffer[] = []
   let total = 0
+  // 整次压缩只监听一次终态。遇到背压最多挂起一行，终态也必须唤醒它。
+  let resume: (() => void) | undefined
+  let settled = false
+  function releaseRow() {
+    if (!resume) return
+    deflater.off('drain', releaseRow)
+    resume()
+    resume = undefined
+  }
   const finished = new Promise<void>((resolve, reject) => {
-    deflater.on('data', (chunk: Buffer) => {
+    function finish(error?: unknown) {
+      if (settled) return
+      settled = true
+      releaseRow()
+      deflater.off('end', onEnd)
+      deflater.off('close', onClose)
+      deflater.off('error', finish)
+      deflater.off('data', onData)
+      signal?.removeEventListener('abort', onAbort)
+      if (error === undefined) resolve()
+      else reject(error)
+    }
+    function onAbort() {
+      if (deflater.destroyed) return
+      deflater.destroy()
+      finish(signal?.reason ?? new Error('运行已取消'))
+    }
+    function onEnd() { finish() }
+    function onClose() { finish(new Error('蒙版压缩流提前关闭')) }
+    function onData(chunk: Buffer) {
       total += chunk.length
-      // A mask this large is refused anyway; stop holding the output.
       if (total > maximumCanvasImageMaskPngBytes) deflater.destroy(new Error('蒙版太复杂，做成的蒙版图片超过 4 MB，请减少笔画后重试'))
       else chunks.push(chunk)
-    })
-    deflater.once('end', resolve)
-    deflater.once('error', reject)
+    }
+    deflater.on('data', onData)
+    deflater.once('end', onEnd)
+    deflater.once('error', finish)
+    deflater.once('close', onClose)
+    signal?.addEventListener('abort', onAbort, { once: true })
   })
-  // Unhandled until awaited below, and a write after destroy rejects it early.
-  finished.catch(() => undefined)
+  // 写入过程中就可能失败，下面仍然 await 原始结果，保留错误原因。
+  void finished.catch(() => undefined)
   const rowBytes = 1 + width * 4
   try {
     for (let y = 0; y < height; y += 1) {
       if (signal?.aborted) throw signal.reason ?? new Error('运行已取消')
-      if (deflater.destroyed) break
+      if (settled || deflater.destroyed) break
       // Filter byte 0, then RGBA: opaque black keeps a pixel, alpha 0 repaints it.
       const row = Buffer.alloc(rowBytes)
       row.fill(keptPixel, 1)
@@ -247,15 +277,14 @@ async function deflateRows(width: number, height: number, raster: CanvasImageEdi
         const index = first + x
         if (raster.bits[index >> 3] & (1 << (index & 7))) row[1 + x * 4 + 3] = 0
       }
-      if (!deflater.write(row)) {
-        // close covers a destroy while waiting, which never drains.
-        await new Promise<void>((resolve) => {
-          deflater.once('drain', resolve)
-          deflater.once('close', resolve)
+      if (!deflater.write(row) && !settled && !deflater.destroyed) {
+        await new Promise<void>(resolve => {
+          resume = resolve
+          deflater.once('drain', releaseRow)
         })
       }
     }
-    if (!deflater.destroyed) deflater.end()
+    if (!settled && !deflater.destroyed) deflater.end()
     await finished
   } catch (error) {
     deflater.destroy()
@@ -272,6 +301,7 @@ async function deflateRows(width: number, height: number, raster: CanvasImageEdi
  * in memory uncompressed.
  */
 export async function buildCanvasImageMaskPng(value: CanvasImageEditMask, signal?: AbortSignal): Promise<Buffer> {
+  if (signal?.aborted) throw signal.reason ?? new Error('运行已取消')
   const raster = rasterizeCanvasImageEditMask(value)
   if (!raster.editedPixels) throw new Error('请先涂抹希望修改的区域，空蒙版不能生成')
   const header = Buffer.alloc(13)

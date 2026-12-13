@@ -198,6 +198,39 @@
   --panel:var(--panel-solid);
 }
 
+/* 桌面工作台。只接入主窗口两套 v4 主题，画布宿主和高对比继续使用各自的令牌。 */
+:root:where([data-theme]:not([data-skin], [data-host], .hc, [data-contrast="high"])) {
+  --motion-instant-base: 75ms;
+  --motion-fast-base: 135ms;
+  --motion-glide-base: 190ms;
+  --motion-popover-base: 145ms;
+  --motion-dialog-base: 180ms;
+  --motion-collapse-base: 195ms;
+  --ease-glide: cubic-bezier(.25,.8,.25,1);
+  --press-scale: .98;
+  --nav-accent-glow: none;
+  --nav-on: color-mix(in srgb, var(--gold) 13%, var(--rail));
+  --nav-on-sh: none;
+  --control-primary-shadow: inset 0 1px var(--line-3), 0 1px 3px var(--line);
+  --control-secondary-shadow: none;
+  --control-secondary-hover-shadow: none;
+  --surface-card-shadow: 0 0 0 1px var(--surface-hairline), 0 1px 3px var(--line);
+  --surface-card-hover-shadow: 0 0 0 1px var(--line-2), 0 2px 5px var(--line);
+  --surface-focus-shadow: 0 0 0 1px var(--soft-line), 0 2px 5px var(--line);
+  --surface-toast-shadow: 0 0 0 1px var(--pop-line), 0 4px 14px var(--overlay);
+  --control-segment-shadow: inset 0 0 0 1px var(--line-2), 0 1px 3px var(--line);
+  --cmd-trigger-bg: var(--input);
+  --cmd-trigger-shadow: inset 0 0 0 1px var(--line-2);
+  --cmd-trigger-hover-shadow: inset 0 0 0 1px var(--line-3);
+}
+
+:root {
+  --surface-section: color-mix(in srgb, var(--text) 3%, var(--panel-solid));
+  --surface-selection: color-mix(in srgb, var(--gold) 10%, var(--panel-solid));
+  --surface-menu-shadow: 0 6px 24px -8px var(--overlay), 0 1px 4px var(--line-2);
+  --control-keyboard-ring: 0 0 0 4px color-mix(in srgb, var(--focus) 18%, transparent);
+}
+
 /* UI v4.0 has no skins: the main window paints only by data-theme and never
    sets data-skin. These rules only reach the canvas window, which builds
    against this file (canvas-v2/vite.config.ts) and marks its document with

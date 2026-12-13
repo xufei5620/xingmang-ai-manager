@@ -9,7 +9,8 @@ import {
   type ManagedCliKeyLimit,
 } from '../../../../electron/account-key-quota'
 import type { AccountSiteId } from '../../account-context'
-import { ResultNotice, dollars, useOperation, useRefreshRequest, useResource } from '../../business-common'
+import { usageCost } from './usage'
+import { ResultNotice, useOperation, useRefreshRequest, useResource } from '../../business-common'
 import { useLatestRequest } from '../../latest-request'
 import { tools } from '../../registry/tools'
 import type { V2Bridge } from '../../types'
@@ -33,13 +34,13 @@ export function toolKeyLimitReached(limit: ManagedCliKeyLimit): boolean {
 
 export function toolKeyLimitDescription(limit: ManagedCliKeyLimit): string {
   if (!limit.key) return '暂无此密钥，在首页配置该工具后将自动创建。'
-  const used = `已用 ${dollars(limit.used)}`
+  const used = `已用 ${usageCost(limit.used)}`
   if (limit.unlimited) return `${used} · 不限额度`
   // 「上限剩余 $0.00」不告诉用户任何事:工具已经在报错了,而屏幕上只有一个零。
   // 目录里 noBalance 的正文(「充值到账后立即恢复」)在这里是错的——充值不会
   // 放开单个工具的上限,只有把上限改大才会,所以这句照 N4 的真实语义写。
   if (toolKeyLimitReached(limit)) return `${used} · 额度上限已用尽，该工具的请求将被拒绝；调高上限或留空即可恢复`
-  return `${used} · 上限剩余 ${dollars(limit.remaining)}`
+  return `${used} · 上限剩余 ${usageCost(limit.remaining)}`
 }
 
 /**
@@ -160,10 +161,14 @@ export function ToolKeyLimits({
         // 这里只改额度，名称、分组、到期日照这把密钥现在的样子写回去：下面列表、别的设备可能刚改过，
         // 这张卡上的还是打开时读的（F01）。整张列表翻完都没有这把，就照卡上的发，后台自己会说找不到。
         const live = latestKey.capture()
-        const latest = limit.key ? await findAccountKeyById((query) => api.getAccountKeys(query), limit.key.id) : null
-        if (!live()) return
+        const latest = limit.key ? await findAccountKeyById((query) => {
+          if (!operation.current() || !live()) throw new Error('账号已变化，请重新确认。')
+          return api.getAccountKeys(query)
+        }, limit.key.id) : null
+        if (!operation.current() || !live()) return
         const fresh = latest ? { ...limit, key: latest, group: latest.group || limit.group } : limit
         await api.updateAccountKey(buildManagedCliKeyLimitUpdate(fresh, amount, balance.quotaPerUnit, siteId))
+        if (!operation.current()) return
         setDrafts((current) => {
           const next = { ...current }
           delete next[limit.provider]

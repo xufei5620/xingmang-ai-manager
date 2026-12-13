@@ -1,6 +1,7 @@
 import type { AppSettingsV2Update, DataTransferExportResult, DataTransferImportPreview, DataTransferWorksSummary } from '../../../../electron/ipc-contract'
 import { formatDownloadBytes } from '../../registry/business'
-import { MAX_CONVERSATIONS } from '../chat/storage'
+import { MAX_CONVERSATIONS, type PhraseImportCounts } from '../chat/storage'
+import { MAX_CHAT_PHRASES } from '../chat/state'
 import { maxVideoStudioProjects } from '../video-studio/library'
 
 // 设置页「迁移到新电脑」的说法。放在这里是为了能单测，页面只管调用。
@@ -19,6 +20,7 @@ function joinWithAnd(parts: readonly string[]): string {
 export function dataTransferExportMessage(result: DataTransferExportResult): string {
   const parts = [
     result.conversations ? `${result.conversations} 个对话` : '',
+    result.phrases ? `${result.phrases} 条常用语` : '',
     result.videoProjects ? `${result.videoProjects} 条视频` : '',
     result.works?.count ? `${result.works.count} 件作品` : '',
     result.works?.canvasProjects ? `${result.works.canvasProjects} 个画布项目` : '',
@@ -127,6 +129,8 @@ export type DataTransferCanvasProjectsOutcome =
 export interface DataTransferImportOutcome {
   /** 文件里有几个对话。 */
   fileConversations: number
+  filePhrases?: number
+  phrases?: PhraseImportCounts
   /** 文件里有几条视频、几件作品、几个画布项目（没登录时那句话要报）。旧文件没有，当 0。 */
   fileVideos?: number
   fileWorks?: number
@@ -197,11 +201,12 @@ function canvasProjectsImportMessage(projects: DataTransferCanvasProjectsOutcome
 }
 
 export function dataTransferImportMessage(outcome: DataTransferImportOutcome): string {
-  const { fileConversations, fileVideos = 0, fileWorks = 0, fileCanvasProjects = 0, signedIn, settingsChanged } = outcome
+  const { fileConversations, filePhrases = 0, phrases, fileVideos = 0, fileWorks = 0, fileCanvasProjects = 0, signedIn, settingsChanged } = outcome
   const instructionsNote = outcome.standingInstructionsMissed ? standingInstructionsMissedText : ''
-  if (!signedIn && (fileConversations || fileVideos || fileWorks || fileCanvasProjects)) {
+  if (!signedIn && (fileConversations || filePhrases || fileVideos || fileWorks || fileCanvasProjects)) {
     const parts = [
       fileConversations ? `${fileConversations} 个对话` : '',
+      filePhrases ? `${filePhrases} 条常用语` : '',
       fileVideos ? `${fileVideos} 条视频` : '',
       fileWorks ? `${fileWorks} 件作品` : '',
       fileCanvasProjects ? `${fileCanvasProjects} 个画布项目` : '',
@@ -209,12 +214,15 @@ export function dataTransferImportMessage(outcome: DataTransferImportOutcome): s
     return `${settingsChanged ? '设置已导入。' : ''}${instructionsNote}文件中的 ${joinWithAnd(parts)}需登录后再次点击「导入」。`
   }
   const rest = [
+    phrases?.added ? `已导入 ${phrases.added} 条常用语。` : '',
+    phrases?.skipped ? `另有 ${phrases.skipped} 条常用语未导入，本机最多保存 ${MAX_CHAT_PHRASES} 条。请在聊天页整理后重试。` : '',
+    phrases?.existing && !phrases.added && !phrases.skipped && !fileConversations ? '文件中的常用语均已存在于本机。' : '',
     videosImportMessage(outcome.videosAdded ?? 0, outcome.videosSkipped ?? 0),
     worksImportMessage(outcome.works, outcome.canvasProjects),
     canvasProjectsImportMessage(outcome.canvasProjects, outcome.works),
   ].join('')
   // 文件里只有视频、作品、画布项目，设置又跟本机一样：不说「无需修改」，只说它们怎么样了。
-  if (!fileConversations && !settingsChanged && (fileVideos || outcome.works || outcome.canvasProjects)) return rest || '文件中的设置与本机一致，无需修改。'
+  if (!fileConversations && !settingsChanged && (filePhrases || fileVideos || outcome.works || outcome.canvasProjects)) return rest || '文件中的设置与本机一致，无需修改。'
   return `${conversationsImportMessage(outcome)}${instructionsNote}${rest}`
 }
 

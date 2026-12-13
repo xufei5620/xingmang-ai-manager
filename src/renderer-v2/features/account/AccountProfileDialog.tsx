@@ -42,6 +42,7 @@ export function AccountProfileDialog({
       async () => {
         if (!name.trim()) throw new Error('请填写显示名称')
         await api.updateAccountDisplayName({ displayName: name.trim() })
+        if (!operation.current()) return
         onSaved()
         onClose()
       },

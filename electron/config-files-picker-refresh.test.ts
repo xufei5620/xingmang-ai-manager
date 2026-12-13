@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { catalogFixture } from './config-files.test-support'
 import { buildClaudeRelayModelPicker } from './claude-model-picker'
 import {
   applyProviderPickerRefresh,
@@ -60,14 +61,14 @@ describe('refreshing the Codex model menu', () => {
     write(config, codexConfig)
     write(catalogPath, '{"models":["old"]}\n')
 
-    const plan = rewrite(planProviderPickerRefresh('codex', 'gpt-6.1-sol', [], r, '{"models":["new"]}\n'))
+    const plan = rewrite(planProviderPickerRefresh('codex', 'gpt-6.1-sol', [], r, catalogFixture('gpt-6.1-sol')))
     expect(plan.content).toBe(plan.original)
-    expect(plan.catalog).toEqual({ path: catalogPath, content: '{"models":["new"]}\n' })
+    expect(plan.catalog).toEqual({ path: catalogPath, content: catalogFixture('gpt-6.1-sol') })
     const result = applyProviderPickerRefresh('codex', plan, r)
 
     expect(result.files).toEqual([catalogPath])
     expect(fs.readFileSync(config, 'utf8')).toBe(codexConfig)
-    expect(fs.readFileSync(catalogPath, 'utf8')).toBe('{"models":["new"]}\n')
+    expect(fs.readFileSync(catalogPath, 'utf8')).toBe(catalogFixture('gpt-6.1-sol'))
     // 配置没动就不该多一份配置的备份。
     expect(fs.readdirSync(path.dirname(config)).filter((name) => name.startsWith('config.toml.'))).toEqual([])
   })
@@ -78,11 +79,11 @@ describe('refreshing the Codex model menu', () => {
     const unpointed = codexConfig.replace('model_catalog_json = "xingmang-models.json"\n', '')
     write(config, unpointed)
 
-    const plan = rewrite(planProviderPickerRefresh('codex', 'gpt-6.1-sol', [], r, '{"models":["new"]}\n'))
+    const plan = rewrite(planProviderPickerRefresh('codex', 'gpt-6.1-sol', [], r, catalogFixture('gpt-6.1-sol')))
     expect(plan.content).toBe(codexConfig)
     applyProviderPickerRefresh('codex', plan, r)
     expect(fs.readFileSync(config, 'utf8')).toBe(codexConfig)
-    expect(fs.readFileSync(codexModelCatalogPath(r), 'utf8')).toBe('{"models":["new"]}\n')
+    expect(fs.readFileSync(codexModelCatalogPath(r), 'utf8')).toBe(catalogFixture('gpt-6.1-sol'))
   })
 
   it('keeps Windows line endings, and falls back to the top of the file when a multi-line string looks like a table', () => {
@@ -136,7 +137,7 @@ describe('refreshing the Codex model menu', () => {
     const catalogPath = codexModelCatalogPath(r)
     write(config, codexConfig)
     write(catalogPath, '{"models":["old"]}\n')
-    const plan = rewrite(planProviderPickerRefresh('codex', 'gpt-6.1-sol', [], r, '{"models":["new"]}\n'))
+    const plan = rewrite(planProviderPickerRefresh('codex', 'gpt-6.1-sol', [], r, catalogFixture('gpt-6.1-sol')))
     const edited = `${codexConfig}# 客户刚改的\n`
     fs.writeFileSync(config, edited)
 

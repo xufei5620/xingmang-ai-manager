@@ -231,6 +231,15 @@ describe('Codex Responses tool roundtrip', () => {
     expect(calls).toHaveLength(1)
   })
 
+  it('does not attach a late service rejection to a different paid target', async () => {
+    let scope = 'one'
+    const service = createCodexResponsesProbeService(build, {
+      currentScope: () => scope,
+      fetch: async () => { scope = 'two'; return reply({ error: { message: 'invalid key' } }, 401) },
+    })
+    expect(await service.run()).toMatchObject({ ok: false, layer: 'config', detail: null })
+  })
+
   it('redacts transport errors and uses a fixed harmless tool', async () => {
     const fetch = vi.fn(async () => { throw new Error(`socket error ${key}`) }) as unknown as typeof globalThis.fetch
     const result = await runCodexResponsesProbe(build(), { fetch })

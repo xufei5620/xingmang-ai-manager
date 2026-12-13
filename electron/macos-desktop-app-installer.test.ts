@@ -1608,6 +1608,17 @@ describe('macOS installer for the Antigravity desktop app', () => {
 })
 
 describe('macOS installer from the Xingmang bucket', () => {
+  it.skipIf(process.platform === 'win32')('honours cancellation at first placement before committing the bundle', async () => {
+    const controller = new AbortController()
+    const stop = new Error('cancel at placement')
+    const f = bucketSetup('codexDesktop', {}, {
+      signal: controller.signal,
+      onProgress: ({ phase }) => { if (phase === 'installing') controller.abort(stop) },
+    })
+    await expect(installMacosDesktopApp(f.options)).rejects.toBe(stop)
+    expect(fs.existsSync(path.posix.join(f.applications, 'ChatGPT.app'))).toBe(false)
+  })
+
   it.skipIf(process.platform === 'win32')('installs the Codex desktop app from the bucket, outside the download route, after the same checks', async () => {
     const f = bucketSetup('codexDesktop')
     await expect(installMacosDesktopApp(f.options)).resolves.toEqual({ version: bucketCodexVersion, path: path.posix.join(f.applications, 'ChatGPT.app') })

@@ -1,6 +1,8 @@
 import {
   providerIds,
   type AccountSourceTarget,
+  type ActiveExternalToolId,
+  type AntigravitySourceTarget,
   type AntigravityTarget,
   type AppConfigSummary,
   type ChooseWorkspaceOptions,
@@ -22,7 +24,7 @@ import { readAllAccountKeys } from './key-selection'
 import { autoConnectExternalClient, describeExternalAutoConnect, type ExternalAutoConnectTrigger } from './external-client-auto-connect'
 import { errorMessage } from '../../business-common'
 import { createTtlCache } from './ttl-cache'
-import { createWeekSpendLoader } from './week-spend'
+import { weekSpendFor } from './week-spend'
 import { withoutRetiredSessions, type CliLaunchChoice } from './recent-workspaces'
 import { usageCalendarDate, usageDateRange } from '../../../../electron/usage-date-range'
 import { accountScope } from '../../account-context'
@@ -118,8 +120,12 @@ interface OwnedBalanceUsage {
 }
 
 async function loadBalanceUsage(bridge: XingmangApi): Promise<OwnedBalanceUsage> {
+  const check = await weekSpendFor(bridge).afterLogin('totals')
   const now = new Date()
   const session = await bridge.getAccountSession()
+  const scope = accountScope(session)
+  check(scope)
+  if (!session.authenticated || !session.account) throw new Error('请先登录')
   const calendar = session.siteId === 'solov-api' || session.realmId === 'api-account'
   const dates = usageDateRange({}, now)
   const monthDate = `${usageCalendarDate(now, dates.timezone).slice(0, 7)}-01`
@@ -132,7 +138,8 @@ async function loadBalanceUsage(bridge: XingmangApi): Promise<OwnedBalanceUsage>
     bridge.getAccountUsage(calendar ? { ...dates, page: 1, pageSize: 1 }
       : { type: 2, statsOnly: true, startTimestamp: endTimestamp - 7 * 86400, endTimestamp }),
   ])
-  return { scope: accountScope(session), usage: { monthQuota: month.stats.quota, weekQuota: week.stats.quota } }
+  check(scope)
+  return { scope, usage: { monthQuota: month.stats.quota, weekQuota: week.stats.quota } }
 }
 
 export function createToolsApi(bridge: XingmangApi) {
@@ -141,7 +148,7 @@ export function createToolsApi(bridge: XingmangApi) {
     load: () => bridge.listProviderSessions({ page: 1, pageSize: 60 }).then(withoutRetiredSessions),
   })
   const usageCache = createTtlCache({ ttlMs: balanceUsageTtlMs, load: () => loadBalanceUsage(bridge) })
-  const weekSpend = createWeekSpendLoader(bridge)
+  const weekSpend = weekSpendFor(bridge)
   return {
     /**
      * 三块分开结算（对照 legacy 的 runCoordinatedScan）。一份损坏的
@@ -184,8 +191,7 @@ export function createToolsApi(bridge: XingmangApi) {
     readExternal: (force = false) => bridge.scanExternalClients(force),
     // 只要上次落盘的那份，主进程不起盘点；本次启动已经真检测过、或没有旧结果时是空列表（已知13）。
     readCachedExternal: () => bridge.scanExternalClients(false, { cachedOnly: true }),
-    // 回到星芒窗口时只现看 WorkBuddy 这一家（yoyo 2026-11-18「改」）：主进程回的列表里只有它那一条。
-    readWorkBuddy: async (): Promise<ExternalClientStatus | null> => (await bridge.scanExternalClients(true, { only: 'workbuddy' })).find((status) => status.tool === 'workbuddy') ?? null,
+    inspectClient: async (only: ActiveExternalToolId): Promise<ExternalClientStatus | null> => (await bridge.scanExternalClients(true, { only })).find(status => status.tool === only) ?? null,
     installExternal: (id: ExternalToolId) => bridge.installExternalClient(id),
     // Mac 上首页「可更新到 v…」那一下：换掉装着的那一份（closeRunning = 客户点过「关掉并更新」）。
     updateMacDesktopApp: async (id: 'codexDesktop' | ExternalToolId, request: DesktopAppUpdateRequest) => {
@@ -212,8 +218,8 @@ export function createToolsApi(bridge: XingmangApi) {
     },
     // version 省略时由主进程按已验证版本名单与设置决定装哪个版本(N1);
     // 只有「回到推荐版本」会点名版本。
-    install: async (id: ToolId, version?: string) => {
-      const result = await (id === 'codexDesktop' ? bridge.installCodexDesktop() : bridge.installCli(id, version))
+    install: async (id: ToolId, version?: string, replaceNativeClaude = false) => {
+      const result = await (id === 'codexDesktop' ? bridge.installCodexDesktop() : replaceNativeClaude ? bridge.installCli(id, version, true) : bridge.installCli(id, version))
       recentSessions.invalidate()
       return result
     },
@@ -256,7 +262,7 @@ export function createToolsApi(bridge: XingmangApi) {
     installAntigravity: (target: AntigravityTarget) => bridge.installAntigravity(target),
     openAntigravityDesktop: () => bridge.openAntigravityDesktop(),
     openAntigravityCli: (workspace: string) => bridge.openAntigravityCli(workspace),
-    switchAntigravitySource: (target: AccountSourceTarget) => bridge.switchAntigravitySource(target),
+    switchAntigravitySource: (target: AntigravitySourceTarget) => bridge.switchAntigravitySource(target),
     chooseWorkspace: (options?: ChooseWorkspaceOptions) => options === undefined ? bridge.chooseWorkspace() : bridge.chooseWorkspace(options),
     // 首页「最近」卡只显示 3 条,但同一份记录还要推出每个工具最近用过的目录(N7),
     // 一页 3 条不够铺开几个工具。主进程本来就把全部会话读出来再切片,页大一点不多花钱。
@@ -334,6 +340,7 @@ export function createToolsApi(bridge: XingmangApi) {
       return owned && owned.scope === scope ? owned.usage : null
     },
     /** 让用量缓存立刻作废：换账号、首页点余额刷新时调。近 7 天的小柱子跟着一起作废（过完的那几天另记着，不会重查）。 */
+    dashboard: weekSpend,
     invalidateBalanceUsage: () => { usageCache.invalidate(); weekSpend.invalidate() },
     /** 首页余额卡「近 7 天花费」每天一根柱子（只给能按时段查看板的账号用）。 */
     weekSpend: (scope?: string) => weekSpend.read(scope),

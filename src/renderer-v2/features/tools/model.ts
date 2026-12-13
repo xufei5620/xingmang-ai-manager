@@ -35,6 +35,7 @@ export interface ToolPresentation {
   source: ToolSource
   model: string
   configured: boolean
+  configurationConflict?: string
   /**
    * 这个工具的配置目录已经在磁盘上（主进程 inspect 时看到的）。false 有两种
    * 情况：还没写过配置，或者这一遍配置整块没读到——两种都不该让「打开配置
@@ -220,11 +221,13 @@ export function sourceFor(
   provider: ProviderId,
   storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
 ): ToolSource {
+  if (config.configurationConflict || config.codexCustomProvider || config.claudeCustomCredential) return 'unknown'
   // Codex 自己的「用 ChatGPT 登录」会把 auth.json 改成 ChatGPT 令牌，却不动仍指向
   // 当前账号服务的 config.toml：令牌被发给服务，每次请求都 401。这不是官方账号，
   // 是一份被改成半截的配置，按「被改过」提示，首页给出修复与切回官方两条路。
   if (provider === 'codex' && config.codexAuthMode === 'chatgpt') {
-    return config.actualBaseUrl && relayProviderBaseUrlMatches(provider, config.actualBaseUrl, config.baseUrl) ? 'changed' : 'official'
+    if (!config.actualBaseUrl && !config.codexDeepSeek) return 'official'
+    return relayProviderBaseUrlMatches(provider, config.actualBaseUrl, config.baseUrl) ? 'changed' : 'unknown'
   }
   // 客户在配置框里选的 DeepSeek 开放平台：地址不是当前账号的站，但不是「别处的配置」，不提示改用当前账号。
   if (provider === 'codex' && config.codexDeepSeek === true && config.hasApiKey) return 'deepseek'
@@ -238,6 +241,8 @@ export function sourceFor(
     return config.configurationOwnership === 'changed' ? 'changed' : 'unknown'
   }
   if (config.actualBaseUrl && !config.matchesRelay) return 'unknown'
+  // Claude 的官方登录记录可先于 settings.json 出现，不能把它当成空白配置自动覆盖。
+  if (provider === 'claude' && !config.hasApiKey && !config.actualBaseUrl && config.officialLoginPresent === true) return 'official'
   if (config.exists && !config.hasApiKey && provider !== 'grok') return 'official'
   // Grok 的 config.toml 装好就有（软件写了关自动更新），没填密钥不等于用官方账号；
   // 只有 ~/.grok/auth.json 里真有一份登录，才算在用 Grok 账号。
@@ -250,8 +255,8 @@ export function sourceFor(
  * 官方 → 当前账号、当前账号（含手填、被改过）→ 官方，对所有有官方来源的工具都给。
  * 第三方配置与还没配置的不给：前者有专门的处理步骤，后者走「连接账号」。
  */
-export function accountSwitchTarget(tool: Pick<ToolPresentation, 'source' | 'status'>): AccountSourceTarget | null {
-  if (!tool.status.installed) return null
+export function accountSwitchTarget(tool: Pick<ToolPresentation, 'source' | 'status' | 'configurationConflict'>): AccountSourceTarget | null {
+  if (!tool.status.installed || tool.configurationConflict) return null
   // 来源没确认的（别家的 Key、同一个站上别的账号的 Key）同样一键改用当前账号：
   // 主进程先备份、再写入、再自检，连不上就恢复原样。
   if (tool.source === 'official' || tool.source === 'unknown') return 'account'
@@ -271,8 +276,8 @@ export function accountSwitchTarget(tool: Pick<ToolPresentation, 'source' | 'sta
  */
 export type ForeignKeyKind = 'otherSite' | 'otherAccount'
 
-export function foreignKeyKind(config: Pick<ProviderConfigSummary, 'matchesRelay'>, source: ToolSource): ForeignKeyKind | null {
-  if (source !== 'unknown') return null
+export function foreignKeyKind(config: Pick<ProviderConfigSummary, 'matchesRelay' | 'configurationConflict'>, source: ToolSource): ForeignKeyKind | null {
+  if (source !== 'unknown' || config.configurationConflict) return null
   return config.matchesRelay ? 'otherAccount' : 'otherSite'
 }
 
@@ -377,6 +382,8 @@ export function connectionReady(
   provider: ProviderId,
   storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
 ): boolean {
+  if (config.configBroken || config.codexAuthBroken || config.configurationConflict || config.codexCustomProvider || config.claudeCustomCredential) return false
+  if (provider === 'codex' && config.codexAuthMode === 'chatgpt' && (config.actualBaseUrl || config.codexDeepSeek)) return false
   const source = sourceFor(config, provider, storage)
   if (source === 'official') return true
   if (codexNeedsRepair(config, provider)) return false
@@ -453,6 +460,7 @@ export function presentTools(
       : status.updateAvailable === true
     result.push({ id, provider, name: definition.name, vendor: definition.vendor, status, source,
       model: config.model, configured: connectionReady(config, provider, storage),
+      ...(config.configurationConflict ? { configurationConflict: config.configurationConflict } : {}),
       configDirectoryReady: config.dataDirectoryExists === true,
       updateAvailable, currentVersion: version,
       latestVersion: status.latestVersion ?? null, versionAdvice, revertVersion,

@@ -6,6 +6,7 @@ import {
   ancestorDirectories,
   claudeManagedSettingsDirectory,
   claudeSettingsOverrideKeys,
+  claudeWorkspaceConflict,
   codexProjectOverrideKeys,
   describeOverride,
   displayOverrideFile,
@@ -244,6 +245,30 @@ describe('inspectWorkspaceConfigOverrides', () => {
   it('treats the home folder settings.json as the user file this app writes', () => {
     write(path.join(home, '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://other.example' } }))
     expect(inspectWorkspaceConfigOverrides('claude', home, context)).toEqual([])
+  })
+
+  it('leaves a managed backend unchanged and gives a redacted action for its administrator', () => {
+    const file = path.join(managed, 'managed-settings.d', '10-cloud.json')
+    const text = JSON.stringify({ env: { CLAUDE_CODE_USE_VERTEX: 'private-content' } })
+    write(file, text)
+    const message = claudeWorkspaceConflict(inspectWorkspaceConfigOverrides('claude', workspace, context))
+    expect(message).toMatch(/管理策略.*CLAUDE_CODE_USE_VERTEX.*管理员/)
+    expect(message).not.toContain('private-content')
+    expect(fs.readFileSync(file, 'utf8')).toBe(text)
+  })
+
+  it('stops when the policy directory is linked or exceeds the inspection bound', () => {
+    const directory = path.join(managed, 'managed-settings.d')
+    const target = path.join(root, 'elsewhere')
+    fs.mkdirSync(managed)
+    fs.mkdirSync(target)
+    write(path.join(target, 'hidden.json'), JSON.stringify({ env: { CLAUDE_CODE_USE_VERTEX: '1' } }))
+    fs.symlinkSync(target, directory, 'junction')
+    const conflict = () => claudeWorkspaceConflict(inspectWorkspaceConfigOverrides('claude', workspace, context))
+    expect(conflict()).toMatch(/管理策略.*无法核对/)
+    fs.unlinkSync(directory)
+    for (let index = 0; index < 33; index++) write(path.join(directory, index + '.json'), '{}')
+    expect(conflict()).toMatch(/管理策略.*无法核对/)
   })
 
   it('reports managed settings and drop-ins for Claude', () => {

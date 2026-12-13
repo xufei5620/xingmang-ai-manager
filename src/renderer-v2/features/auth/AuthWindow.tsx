@@ -10,6 +10,10 @@ export function AuthWindow({ children, platform, actions, variant }: { children:
   const os = platform ?? currentWindowOs()
   return <div className={`v2-root auth-window${variant ? ` auth-window-${variant}` : ''}`} data-os={os}>
     <header className="v2-titlebar" data-testid="window-titlebar">{actions && <div className="auth-window-actions">{actions}</div>}</header>
-    <div className="auth-window-content">{children}</div>
+    <div className="auth-window-content"
+      onScroll={(event) => { event.currentTarget.dataset.scrolling = 'true' }}
+      onScrollEnd={(event) => { delete event.currentTarget.dataset.scrolling }}>
+      {children}
+    </div>
   </div>
 }

@@ -61,8 +61,8 @@ export const guideRecommendedTool: ToolDef['id'] = 'codexDesktop';
 
 // Linux 上没有桌面端（ui-spec/04-pages.md：Linux 走 Codex CLI 或直接聊天）。推荐 Codex CLI，
 // 和 Linux 版教程第一章同一条路；Node.js 由星芒自己准备，新手一路「下一步」照样走得完。
-export function guideRecommendedToolFor(os: 'win' | 'mac' | 'linux'): ToolDef['id'] {
-  return os === 'linux' ? 'codex' : guideRecommendedTool;
+export function guideRecommendedToolFor(os: 'win' | 'mac' | 'linux', desktop?: { installed: boolean; installMode?: 'managed' | 'external' | 'unavailable' }): ToolDef['id'] {
+  return os === 'linux' || (desktop && !desktop.installed && desktop.installMode && desktop.installMode !== 'managed') ? 'codex' : guideRecommendedTool;
 }
 
 export const tools: ToolDef[] = [

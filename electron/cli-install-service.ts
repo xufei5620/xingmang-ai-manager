@@ -9,6 +9,9 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { claudeSwitchTarget } from './claude-switch'
+import { prepareClaudeNativeSwitch, type ClaudeNativeUninstallResult } from './claude-native-uninstall'
+import { sameLocalPathIdentity } from './path-identity'
 import { createAwakeClock } from './awake-deadline'
 import { readBoundedUtf8File } from './bounded-file'
 import { readBoundedResponseText } from './bounded-response'
@@ -94,7 +97,7 @@ import { npmPrefixGlobalRoot, resolveSameUserNpmPrefix } from './npm-user-prefix
 import { grokInstallStrategyFor, platformCapabilitiesFor } from './platform-capabilities'
 import { redactHomeDirectory } from './startup-log'
 import { withSystemCertificateTrust } from './system-certificate-trust'
-import type { NetworkRegion, NpmPackageReleaseMetadata, RendererMessageTarget, ToolStatus } from './system-service'
+import type { NetworkRegion, NpmPackageReleaseMetadata, RendererMessageTarget, ToolStatus, ToolUninstallResult } from './system-service'
 import { buildDarwinTrustedVerificationRunner, type ServiceContext } from './system-service-context'
 import type { CliInstallation, CliInstallDisplaySource } from './tool-installation'
 import { trustedInstallerCacheRoot } from './trusted-temp'
@@ -884,7 +887,10 @@ export async function finishClaudeInstallWithGit(
 }
 
 /** 装命令行工具要用、但归首页检测、装运行时、Codex 型号名单那几块管的几样，由 createSystemService 传进来。 */
+type NativeRemoval = (result: ToolUninstallResult) => void
+
 export interface CliInstallServiceDependencies {
+  removeNativeClaude?: (commit: () => Promise<ClaudeNativeUninstallResult>, previousVersion: string | null) => Promise<ToolUninstallResult>
   inspectNetworkRegion: () => Promise<NetworkRegion>
   withToolCertificateHint: (message: string, raw?: string) => Promise<string>
   inspectCliTool: (
@@ -933,7 +939,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     state: 'started' | 'output' | 'success' | 'error',
     message: string,
     percent?: number,
-    staged?: { stage: InstallProgressStage; elapsedMs?: number },
+    staged?: { stage: InstallProgressStage; elapsedMs?: number; cancellable?: false },
   ): void {
     // 界面只按阶段显示白话，原话（源名、SHA-512、包名、网址、npm 自己的英文）
     // 客服排查还要看，所以落进运行日志。心跳和下载百分比每隔几秒一条，不记。
@@ -950,6 +956,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
         message,
         percent,
         ...(staged ? { stage: staged.stage } : {}),
+        ...(staged?.cancellable === false ? { cancellable: false } : {}),
         ...(staged?.elapsedMs !== undefined ? { elapsedMs: staged.elapsedMs } : {}),
       })
     }
@@ -1024,11 +1031,13 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     target: RendererMessageTarget,
     requestedVersion?: string,
     cancellation?: InstallCancellationHandle,
+    onNativeRemoval?: NativeRemoval,
   ): Promise<void> {
     // 已经在装、排队期间被取消、或磁盘根本不够的，一条线路都不要起。
     if (installing.has(provider)) throw new Error(`${cliCatalog[provider].name} 正在安装中`)
     cancellation?.throwIfCancelled()
-    await assertNpmChannelOwnsCli(provider)
+    const replacement = onNativeRemoval ? await prepareClaudeSwitch(onNativeRemoval) : null
+    if (!replacement) await assertNpmChannelOwnsCli(provider)
     // 磁盘快满时 npm 会跑到一半才报 ENOSPC：用户白等几分钟，旧版本还可能已经被
     // 动过。所以一个字节都还没下之前先看一眼盘（读不到空间照常放行）。
     await assertInstallDiskSpace(`${cliCatalog[provider].name} 安装失败`)
@@ -1041,7 +1050,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       } else {
         await withDownloadAcceleration(
           (message) => sendInstallProgress(target, provider, 'output', message),
-          () => runCliInstall(provider, target, requestedVersion, cancellation),
+          () => runCliInstall(provider, target, requestedVersion, cancellation, replacement),
         )
       }
     } finally {
@@ -1103,12 +1112,60 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     })
   }
 
+  // 预检和实际写入之间可能隔着几分钟下载。重新识别，不能顺手卸掉用户刚换的另一份。
+  async function prepareClaudeSwitch(removed: NativeRemoval) {
+    const remove = dependencies.removeNativeClaude
+    async function inspectNative() {
+      const npm = await findInstalledExecutable('npm')
+      const probe = await inspectCliTool('claude', npm, await resolveServiceNpmGlobalRoot(npm))
+      if (!probe.status.installed || probe.status.installSource !== 'native' || !probe.status.uninstall?.available
+        || probe.status.uninstall.delegated || probe.installation?.source !== 'native') {
+        throw new Error('Claude Code 安装来源已变化，请重新检测后再操作')
+      }
+      return { installation: probe.installation, version: probe.status.version }
+    }
+    const before = await inspectNative()
+    if (!remove) throw new Error('当前无法换装 Claude Code')
+    const native = prepareClaudeNativeSwitch({
+      homeDirectory: os.homedir(), installDirectory: before.installation.installDirectory, platform,
+    }, before.installation.commandPath)
+    return {
+      async recheck() {
+        const next = await inspectNative()
+        if (next.installation.commandPath !== before.installation.commandPath || next.version !== before.version) {
+          throw new Error('Claude Code 安装来源已变化，请重新检测后再操作')
+        }
+        native.assertCurrent()
+      },
+      async commit(checkTarget: () => void) {
+        removed(await remove(() => native.commit(checkTarget), before.version))
+      },
+    }
+  }
+
   async function runCliInstall(
     provider: ProviderId,
     target: RendererMessageTarget,
     requestedVersion?: string,
     cancellation?: InstallCancellationHandle,
+    replacement?: Awaited<ReturnType<typeof prepareClaudeSwitch>> | null,
   ): Promise<void> {
+    let replacing = false
+    let switchTarget: ReturnType<typeof claudeSwitchTarget> | undefined
+    let checkTarget: (() => void) | undefined
+    async function beginReplacement() {
+      if (!replacement) return
+      cancellation?.throwIfCancelled()
+      cancellation?.seal(managedPrefixSwapSealReason)
+      replacing = true
+      // 此处只封住取消。原生入口保留到实际写入的新目标验证通过。
+      if (!occupancyProbeRoot) throw new Error('无法确认 Claude Code 安装目录为空，请重新检测后再操作')
+      switchTarget = claudeSwitchTarget(occupancyProbeRoot, platform)
+      switchTarget.assertEmpty()
+      await replacement.recheck()
+      switchTarget.assertEmpty()
+      sendInstallProgress(target, provider, 'output', '正在安装已校验的版本', undefined, { stage: 'install', cancellable: false })
+    }
     const grokInstallStrategy = provider === 'grok' ? grokInstallStrategyFor(platform) : null
     if (installing.has(provider)) throw new Error(`${cliCatalog[provider].name} 正在安装中`)
     // 排队等待期间点的取消在这里生效:队列把任务交给我们时才发现已经取消,
@@ -1197,33 +1254,33 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
           } finally {
             clearInterval(stallTicker)
           }
+          // 下载器可能在收到取消的同一轮返回。先兑现已接受的取消，再封存，最后才发不可中断的进度。
+          cancellation?.throwIfCancelled()
+          cancellation?.seal(grokBinarySwapSealReason)
           sendInstallProgress(
             target,
             provider,
             'output',
             `xAI 签名与文件校验通过（${downloadedGrokBinary.version}，SHA-256 ${downloadedGrokBinary.sha256Hex.slice(0, 16)}…）`,
             undefined,
-            { stage: 'install' },
+            { stage: 'install', cancellable: false },
           )
-          cancellation?.seal(grokBinarySwapSealReason)
-          const installed = await installDownloadedGrokBinary(downloadedGrokBinary, sameUserInstall
-            ? {
-                managedRoot: path.join(resolveCliUserHomeDirectory(process.env, platform), '.grok', 'bin'),
-                protectInstallDirectory: false,
+          const installed = await installDownloadedGrokBinary(downloadedGrokBinary, {
+            ...(sameUserInstall ? {
+              managedRoot: path.join(resolveCliUserHomeDirectory(process.env, platform), '.grok', 'bin'),
+              protectInstallDirectory: false,
+            } : {}),
+            verifyInstalled: async (candidate) => {
+              sendInstallProgress(target, provider, 'output', `${definition.name} 已写入，正在检查安装结果`, undefined, { stage: 'final-check', cancellable: false })
+              const { installation, status } = await inspectCliTool(provider, null, null, candidate.executablePath)
+              if (!installation || !status.installed || status.detectionFailed || status.version !== candidate.version
+                || path.resolve(installation.commandPath) !== path.resolve(candidate.executablePath)) {
+                throw new Error('Grok CLI 安装后验证失败：未识别到托管可执行文件或版本不一致')
               }
-            : {})
-          cancellation?.unseal()
+            },
+          })
           invalidateCliUpdateCache(provider)
-          sendInstallProgress(target, provider, 'output', `${definition.name} 已写入，正在检查安装结果`, undefined, { stage: 'final-check' })
-          const verification = await inspectCliTool(provider, null, null, installed.executablePath)
-          if (
-            !verification.installation
-            || !verification.status.version
-            || verification.status.version !== installed.version
-            || path.resolve(verification.installation.commandPath) !== path.resolve(installed.executablePath)
-          ) {
-            throw new Error('Grok CLI 安装后验证失败：未识别到托管可执行文件或版本不一致')
-          }
+          if (sameUserInstall) cliTerminalAccess.prepareGrok(installed.executablePath)
           await recordCliUpdate(provider, versionBeforeUpdate, installed.version, versionChoice.source === 'requested')
           sendInstallProgress(
             target,
@@ -1294,6 +1351,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
             : null
         }
         if (occupancyProbeRoot && fs.existsSync(occupancyProbeRoot)) {
+          if (replacement) throw new Error('已发现另一份 Claude Code 安装，请重新检测后再操作')
           updatingExistingInstall = true
           versionBeforeUpdate = await readPackageManifestVersion(
             path.join(occupancyProbeRoot, 'package.json'),
@@ -1653,6 +1711,12 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
           // 那条路没有暂存目录，后面 npm 直接写进正在用的工具目录，写完再查就晚了，旧版已经被盖掉；
           // 在这里查出缺了，记成这个源失败、换下一个源，旧版还没动（第二十八批 A）。Grok 的两条
           // npm 通道在自己的安装事务里核对。
+          if (replacement) {
+            const manifest = path.join(resolution, 'node_modules', ...definition.packageName.split('/'), 'package.json')
+            if (await readPackageManifestVersion(manifest, definition.name) !== trustedRelease.version) {
+              throw new Error('Claude Code 下载版本校验失败')
+            }
+          }
           if (provider !== 'grok') {
             await assertCliNativePackageInstalled(
               path.join(resolution, 'node_modules', ...definition.packageName.split('/')),
@@ -1720,6 +1784,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
               cancellation?.seal(managedPrefixSwapSealReason)
             }
             try {
+              if (writesInPlace) await beginReplacement()
               writingFolderInUse = writesInPlace
               await lifecycle()
               writingFolderInUse = false
@@ -1734,7 +1799,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
             } catch (error) {
               // 这个源没装成，换下一个源要重新下载，下载那段照样能取消。装成了就一直不让取消到结束：
               // 新版已经写进去了，这时再取消，界面会以为没装上。
-              if (writesInPlace) cancellation?.unseal()
+              if (writesInPlace && !replacing) cancellation?.unseal()
               throw error
             }
           }
@@ -1742,7 +1807,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
           installed = true
           break
         } catch (error) {
-          if (isInstallCancelledError(error)) throw error
+          if (replacing || isInstallCancelledError(error)) throw error
           cancellation?.throwIfCancelled()
           const detail = describeNpmCommandFailure(error)
           const label = registry === npmMirrorRegistry ? '国内 npm 镜像' : 'npm 官方源'
@@ -1801,8 +1866,25 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       const grokPostInstallVerified = provider === 'grok'
         && (grokInstallStrategy === 'darwin-official-npm' || grokInstallStrategy === 'linux-official-npm')
       if (managedNpmLayout && managedNpmTransaction && installPrefix) {
+        await beginReplacement()
         cancellation?.seal(managedPrefixSwapSealReason)
         let promotion: ManagedNpmReplaceResult | null = null
+        let changedDuringProbe = false
+        if (switchTarget) {
+          const staged = claudeSwitchTarget(managedCliPackageDirectory(installPrefix, definition.packageName, platform), platform)
+          checkTarget = await staged.pin(trustedRelease.version, managedNpmLayout.prefix)
+          switchTarget.assertEmpty()
+        }
+        function stillOwnsPromotion() {
+          try {
+            checkTarget?.()
+            return true
+          } catch {
+            // 新写入的文件已被接管。不能让通用回滚把别人的文件当成失败样本移走并删除。
+            changedDuringProbe = true
+            return false
+          }
+        }
         try {
           promotion = await replaceManagedNpmPrefixAtomically(
             managedNpmLayout.prefix,
@@ -1810,6 +1892,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
             managedNpmTransaction,
             async () => {
               invalidateCliUpdateCache(provider)
+              if (!stillOwnsPromotion()) return
               const promoted = await inspectCliTool(
                 provider,
                 npmExecutable,
@@ -1817,13 +1900,21 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
                   managedNpmLayout!.prefix,
                   ...(platform !== 'win32' ? ['lib', 'node_modules'] : ['node_modules']),
                 ),
-              )
+                switchTarget?.command,
+              ).catch((error) => {
+                if (!stillOwnsPromotion()) return null
+                throw error
+              })
+              if (!promoted || !stillOwnsPromotion()) return
               if (
                 !promoted.installation
                 || promoted.status.version !== trustedRelease.version
                 || !isManagedNpmInstallation(promoted.installation)
               ) {
-                throw new Error(`${definition.name} 提交后验证失败，已恢复更新前版本`)
+                throw new Error(`${definition.name} 提交后验证失败，请重新检测安装状态`)
+              }
+              if (switchTarget) {
+                switchTarget.verify(promoted.installation, trustedRelease.version)
               }
               verification = promoted
             },
@@ -1844,6 +1935,10 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
           if (!occupied) throw error
           throw new Error(occupied, { cause: error })
         }
+        if (changedDuringProbe) throw new Error('Claude Code 新版在检测期间发生变化，未移除原生入口，请重新检测并核对安装来源')
+        if (replacement && !promotion.backupRetired) {
+          throw new Error('Claude Code 新版安装目录未完成提交，未移除原生入口，请重新检测后再试')
+        }
         if (!promotion.backupRetired) {
           runtimeLog?.log(
             'warn',
@@ -1855,13 +1950,18 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
         }
       } else if (!grokPostInstallVerified) {
         const npmGlobalRoot = await resolveServiceNpmGlobalRoot(npmExecutable)
-        verification = await inspectCliTool(provider, npmExecutable, npmGlobalRoot)
+        checkTarget = await switchTarget?.pin(trustedRelease.version)
+        verification = await inspectCliTool(provider, npmExecutable, npmGlobalRoot, switchTarget?.command)
+        switchTarget?.verify(verification.installation, trustedRelease.version)
         if (verification.installation?.source === 'npm' && verification.installation.packageRoot) {
           await assertCliNativePackageInstalled(verification.installation.packageRoot)
         }
       }
       if (!grokPostInstallVerified && (
         !verification?.installation
+        || (replacement && verification.installation.source !== 'npm')
+        || (platform === 'win32' && sameUserNpmPrefix && (!verification.installation.npmPrefix
+          || !sameLocalPathIdentity(verification.installation.npmPrefix, sameUserNpmPrefix.prefix)))
         || verification.status.version !== trustedRelease.version
         || (managedNpmLayout && !isManagedNpmInstallation(verification.installation))
       )) {
@@ -1869,6 +1969,17 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       }
       // npm 每次安装都会把 .ps1 启动文件重新写回来，所以装完、更新完都要再清一遍。
       if (verification?.installation) await cliTerminalAccess.prepare({ provider, installation: verification.installation }, 'install')
+      if (replacement) {
+        if (!checkTarget || !verification?.installation?.packageRoot) throw new Error('未能核实 Claude Code 新版，请重新检测安装状态')
+        await assertCliNativePackageInstalled(verification.installation.packageRoot)
+        checkTarget()
+        sendInstallProgress(target, provider, 'output', '新版已通过检查，正在移除原生入口', undefined, { stage: 'install', cancellable: false })
+        try {
+          await replacement.commit(checkTarget)
+        } catch (error) {
+          throw new Error('新版已写入，原生入口切换未完成。请关闭 Claude Code，重新检测并核对安装来源；若两份都在，请勿手动删除，请联系客服。', { cause: error })
+        }
+      }
       await recordCliUpdate(provider, versionBeforeUpdate, verification?.status.version ?? null, versionChoice.source === 'requested')
       sendInstallProgress(
         target,
@@ -1914,7 +2025,9 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     }
   }
 
-  function installCli(provider: ProviderId, target: RendererMessageTarget, version?: string): Promise<void> {
+  function installCli(provider: ProviderId, target: RendererMessageTarget, version?: string, onNativeRemoval?: NativeRemoval): Promise<void> {
+    if (onNativeRemoval && (provider !== 'claude' || !version || !isExactCliVersion(version))) return Promise.reject(new Error('换装请求无效'))
+    const request = onNativeRemoval ? 'replace:' + version : version
     // 队列 key 刻意不含版本:同一个工具的两次安装必须串行(I11),
     // 让「更新」和「回到推荐版本」同时跑会互相看到半完成的全局目录。
     const key = `cli:install:${provider}`
@@ -1927,7 +2040,7 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
       // 复用只对同一个版本成立：「回到某个版本」并进正在跑的「更新」，会跟着报成功，
       // 装上的却是新版（#1061 第 9 条）。版本不同就直接拒，等这一次装完再点。
       // 不发进度：进度按工具发，发一条失败会写到正在跑的那次的进度行上。
-      if (installRequestedVersions.get(provider) !== version) {
+      if (installRequestedVersions.get(provider) !== request) {
         return Promise.reject(new Error(`${cliCatalog[provider].name} 正在安装中`))
       }
       return installationQueue.enqueue(key, () => installCliOperation(provider, target, version))
@@ -1935,13 +2048,13 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
     // 句柄在入队之前登记:排在别人后面等待的那次安装也要能取消,
     // 否则用户只能干等前一个工具装完。
     const cancellation = installCancellations.begin(key)
-    installRequestedVersions.set(provider, version)
+    installRequestedVersions.set(provider, request)
     let started = false
     const finished = installationQueue.enqueue(
       key,
       () => {
         started = true
-        return installCliOperation(provider, target, version, cancellation)
+        return installCliOperation(provider, target, version, cancellation, onNativeRemoval)
       },
       {
         signal: cancellation.signal,

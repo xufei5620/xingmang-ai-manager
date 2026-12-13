@@ -1,5 +1,6 @@
 import { accountScope, accountSiteId, type AccountSiteId } from '../../account-context'
 import {
+  type AccountManagedCliConfigurationInput,
   type AccountSessionState,
   type AppConfigSummary,
   type AppSettingsV2,
@@ -10,7 +11,7 @@ import {
   type XingmangApi,
 } from '../../../../electron/ipc-contract'
 import { tools } from '../../registry/tools'
-import { codexNeedsRepair, connectionReady, sourceFor } from './model'
+import { codexNeedsRepair, connectionReady, sourceFor, spacedName, type ToolId } from './model'
 import { userFacingErrorMessage } from '../../business-common'
 import { certificateBlockedFailures, networkBlockedFailures } from './online-resync'
 import { keySyncFailureText } from './key-sync-failure'
@@ -43,6 +44,10 @@ export interface AccountBootstrapProgress {
    * （Key 换了分组，或用户选的连接线路已重启生效）。没填 = 还不知道，或者是会重写已连好工具的登录、点名重写两档。
    */
   connectedKeyChanges?: ProviderId[]
+  /** 只供进度展示，不能据此提前解锁工具。 */
+  writing?: readonly ProviderId[]
+  /** 来自本轮实际检测，仅作展示。两个 Codex 入口仍只写一份配置。 */
+  targetTools?: readonly ToolId[]
 }
 
 /**
@@ -103,8 +108,23 @@ export function skippedNamedProviders(result: Pick<AccountBootstrapResult, 'skip
  * 订阅开通后那一轮的结论（App 的 applySubscriptionToTools）：换好的工具名单。该换 Key 的工具没换成
  * （新 Key 没签下来、写配置失败）就抛错，充值页据此说「工具还没换过去」，不说「不用重新设置」（#1079）。
  */
-export function subscriptionSwitchResult(result: Pick<AccountBootstrapResult, 'regrouped' | 'keyChangeFailed'> | undefined): ActiveProviderId[] {
-  const unswitched = result?.keyChangeFailed ?? []
+export type SubscriptionCheck = NonNullable<AccountManagedCliConfigurationInput['subscriptionCheck']>
+type SubscriptionIssue = NonNullable<Awaited<ReturnType<AccountBootstrapBridge['syncManagedCliKeys']>>['subscriptionIssue']>
+
+const subscriptionMessages: Record<SubscriptionIssue, string> = {
+  network: '暂时无法核对订阅分组，请检查网络后重试。',
+  tls: '连接安全检查未通过，请检查网络和系统时间。',
+  auth: '请重新登录后核对订阅。',
+  forbidden: '暂时无法读取订阅，请核对当前账号的权限。',
+  limited: '订阅查询较频繁，请稍后再试。',
+  inactive: '尚未查到匹配的生效订阅分组，请核对套餐和有效期。',
+  unknown: '暂时无法核对订阅和工具分组，请稍后重试。',
+}
+
+export function subscriptionSwitchResult(result: Pick<AccountBootstrapResult, 'regrouped' | 'keyChangeFailed' | 'subscriptionIssue'> | undefined): ActiveProviderId[] {
+  if (!result) throw new Error(subscriptionMessages.unknown)
+  if (result.subscriptionIssue) throw new Error(subscriptionMessages[result.subscriptionIssue])
+  const unswitched = result.keyChangeFailed ?? []
   if (unswitched.length) throw new Error(`${unswitched.map((entry) => keySyncFailureText(entry.provider, entry.message)).join('；')}。`)
   return result?.regrouped ?? []
 }
@@ -142,6 +162,11 @@ export interface AccountBootstrapPlan {
 }
 
 export interface AccountBootstrapResult {
+  subscriptionIssue?: SubscriptionIssue
+  subscriptionCurrent?: ActiveProviderId[]
+  subscriptionRetry?: { check: SubscriptionCheck; providers: ActiveProviderId[] }
+  /** 与订阅查询同时失败的常规写入，单独保留按工具补写的信号。 */
+  ordinaryNetworkBlocked?: boolean
   readyKeys: ActiveProviderId[]
   configured: ActiveProviderId[]
   failed: Array<{ provider: ActiveProviderId; message: string }>
@@ -228,6 +253,26 @@ export function sessionChangeKeepsBootstrap(
   next: Pick<AccountSessionState, 'authenticated' | 'account' | 'siteId' | 'realmId'>,
 ): boolean {
   return Boolean(inFlightScope && next.authenticated && next.account && accountScope(next) === inFlightScope)
+}
+
+function targetTools(system: SystemSnapshot, targets: readonly ActiveProviderId[]): ToolId[] {
+  return targets.flatMap((id): ToolId[] => {
+    if (id !== 'codex') return [id]
+    const ids: ToolId[] = []
+    if (system.clis.codex.installed) ids.push('codex')
+    if (system.desktopApps.codex.installed) ids.push('codexDesktop')
+    return ids
+  })
+}
+
+function configurationLabel(system: SystemSnapshot, targets: readonly ProviderId[], verifying = false) {
+  const shared = system.clis.codex.installed && system.desktopApps.codex.installed
+  if (!verifying && shared && targets.length === 1 && targets[0] === 'codex') return '正在为 Codex 桌面端和 CLI 写入共用密钥'
+  const names = targets.map(id => id === 'codex' && system.desktopApps.codex.installed
+    ? shared ? 'Codex（桌面端和 CLI）' : 'Codex 桌面端'
+    : nameOf(id))
+  if (verifying) return `正在复核 ${spacedName(names.join('、'))}的配置`
+  return `正在为 ${spacedName(names.join('、'))}写入密钥`
 }
 
 function installedState(system: SystemSnapshot, provider: ProviderId) {
@@ -332,6 +377,7 @@ export function accountBootstrapPlan(
   mode: AccountBootstrapMode = 'login',
   storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
   keyChanges: readonly ProviderId[] = [],
+  onlyProviders?: readonly ProviderId[],
 ): AccountBootstrapPlan {
   const explicitOfficial = new Set(settings.officialProviders ?? [])
   const targets: ActiveProviderId[] = []
@@ -342,6 +388,7 @@ export function accountBootstrapPlan(
 
   // 已下线的工具（Gemini）配置里还留着，这里一概不碰：不签 Key、不写配置、不算「没装」。
   for (const provider of activeProviderIds) {
+    if (onlyProviders && !onlyProviders.includes(provider)) continue
     const local = installedState(system, provider)
     const current = config.providers[provider]
     if (local.detectionFailed) {
@@ -362,10 +409,16 @@ export function accountBootstrapPlan(
     }
 
     const source = sourceFor(current, provider, storage)
-    const official =
-      explicitOfficial.has(provider) ||
-      (provider === 'codex' && current.codexAuthMode === 'chatgpt') ||
-      source === 'official'
+    // ChatGPT 登录和旧的官方偏好都不能证明实际连接仍指向官方。
+    if (source === 'unknown' || (provider === 'codex' && current.codexAuthMode === 'chatgpt' && source !== 'official')) {
+      skipped.push({
+        provider,
+        reason: 'unknown',
+        message: current.configurationConflict ?? `${nameOf(provider)} 保留来源尚未确认的已有配置`,
+      })
+      continue
+    }
+    const official = explicitOfficial.has(provider) || source === 'official'
     if (official) {
       skipped.push({
         provider,
@@ -380,14 +433,6 @@ export function accountBootstrapPlan(
         provider,
         reason: 'manual',
         message: `${nameOf(provider)} 保留手动填写的密钥`,
-      })
-      continue
-    }
-    if (source === 'unknown') {
-      skipped.push({
-        provider,
-        reason: 'unknown',
-        message: `${nameOf(provider)} 保留来源尚未确认的已有配置`,
       })
       continue
     }
@@ -477,6 +522,7 @@ export function configurationFailure(
   storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
 ): string | null {
   const current = config.providers[provider]
+  if (current.configurationConflict) return current.configurationConflict
   if (!current.hasApiKey) return configurationFailureMessages.missingKey
   if (!current.matchesRelay) return configurationFailureMessages.relayMismatch
   if (!current.model.trim()) return configurationFailureMessages.missingModel
@@ -509,19 +555,32 @@ export async function bootstrapAccountTools(
   mode: AccountBootstrapMode = 'login',
   onlyProviders?: readonly ProviderId[],
   storage: SourceMarkerStorage | null = getSourceMarkerStorage(),
+  loginSite?: AccountSiteId,
+  subscriptionCheck?: SubscriptionCheck,
+  stillCurrent?: () => boolean,
+  confirmExpiredReplacement?: true,
 ): Promise<AccountBootstrapResult> {
-  const expectedSiteId = await assertAccount(api, expectedUserId)
+  const expectedSiteId = await assertAccount(api, expectedUserId, loginSite)
+  function checkSession() {
+    if (stillCurrent && !stillCurrent()) throw new Error(subscriptionCheck ? '账号已变化，已停止本次订阅核对' : '账号已变化，已停止本次密钥配置')
+  }
+  checkSession()
+  if (subscriptionCheck && (expectedSiteId !== 'solov-api' || subscriptionCheck.userId !== expectedUserId || mode !== 'restore')) {
+    throw new Error('账号已变化，已停止本次订阅核对')
+  }
   // Key sync may issue server tokens and update the bundled Skill. If the
   // existing config cannot be read, stop before either side effect; discard
   // this preview and read again after sync when planning local writes.
   await api.getConfig()
   await assertAccount(api, expectedUserId, expectedSiteId)
-  onProgress({ phase: 'syncing', label: '正在同步账号专属密钥', percent: 15 })
+  checkSession()
+  onProgress({ phase: 'syncing', label: subscriptionCheck ? '正在核对订阅账号' : onlyProviders ? '正在核对工具配置' : '正在同步账号专属密钥', percent: 15 })
 
   let synchronized: Awaited<ReturnType<AccountBootstrapBridge['syncManagedCliKeys']>> | null = null
   let syncError = ''
   try {
-    synchronized = await api.syncManagedCliKeys()
+    // 首次登录和完整恢复保留 Skill / MCP 准备。点名操作由配置接口按计划取 Key。
+    if (!onlyProviders && !subscriptionCheck) synchronized = await api.syncManagedCliKeys()
   } catch (error) {
     // 这条不是给用户的主提示，而是拼进 warnings 的诊断行（「密钥同步阶段：…」已交代
     // 了场景），所以只脱敏、保留原文，不替换成一句通用文案。
@@ -529,26 +588,38 @@ export async function bootstrapAccountTools(
   }
 
   await assertAccount(api, expectedUserId, expectedSiteId)
+  checkSession()
+  // 登录时扫描可能等很久，等它返回再读配置，避免沿用扫描前的来源。恢复时要先判断哪些工具可提前打开。
+  const inspecting = { phase: 'inspecting' as const, label: '正在检查已安装工具和连接来源', percent: 40 }
+  const scanFirst = mode !== 'restore' || Boolean(onlyProviders || subscriptionCheck)
+  if (scanFirst) onProgress(inspecting)
+  const initialScan = scanFirst ? await api.scanSystem() : null
+  checkSession()
   // 先读本次启动的线路与新鲜配置，再宣布哪些工具能先打开，避免带着旧地址抢跑。
   const [config, settings] = await Promise.all([api.getConfig(), api.getSettings()])
   const routeChanges = activeProviderIds.filter((provider) => accountRouteMigrationNeeded(config.providers[provider], provider, settings, storage))
   // 这一轮换了分组的，加上上一轮换了 Key 没写进配置的（#1079）：开机恢复时已连好也照样重写。登录、点名重写两档本来就重写。
   const stale = mode === 'restore' ? staleAccountKeys(config, synchronized) : []
   const keyChanges = [...new Set([...(synchronized?.regrouped ?? []), ...stale])]
-  const connectedChanges = mode === 'restore' ? { connectedKeyChanges: [...new Set([...keyChanges, ...routeChanges])] } : {}
-  onProgress({ phase: 'inspecting', label: '正在检查已安装工具和连接来源', percent: 40, ...connectedChanges })
+  const connectedChanges = mode === 'restore' && !subscriptionCheck ? { connectedKeyChanges: [...new Set([...keyChanges, ...routeChanges])] } : {}
+  if (!scanFirst) onProgress({ ...inspecting, ...connectedChanges })
   // scanSystem 从不缓存安装状态，无需强制清掉下载源与网络位置缓存。
-  const system = await api.scanSystem()
+  const system = initialScan ?? await api.scanSystem()
   await assertAccount(api, expectedUserId, expectedSiteId)
-  const planned = accountBootstrapPlan(system, config, settings, mode, storage, keyChanges)
-  const permitted = onlyProviders ? new Set(onlyProviders) : null
-  const plan = permitted
-    ? {
-        ...planned,
-        targets: planned.targets.filter((provider) => permitted.has(provider)),
-        keepKeys: planned.keepKeys?.filter((provider) => permitted.has(provider)),
-      }
-    : planned
+  checkSession()
+  const managed = (provider: ProviderId) => {
+    const current = config.providers[provider]
+    return !config.ownershipPending && current.configurationOwnership === 'account'
+      && relaySiteEndpointIdForBaseUrl(expectedSiteId, provider, current.actualBaseUrl) !== null
+      && (current.configurationAccountMatched === true || current.configurationKeyReplaced === true)
+      && !configurationFailure(config, provider, storage)
+  }
+  // 开通与补查只核对已托管的工具。挑选按原有保护规则，主进程再按生效分组和本机密钥匹配收窄。
+  const plan = accountBootstrapPlan(system, config, settings, mode, storage, subscriptionCheck ? activeProviderIds : keyChanges, onlyProviders)
+  if (subscriptionCheck) {
+    plan.targets = plan.targets.filter(managed)
+    // 以实际登录站点与工具文件里的地址为准。偏好里可能还留着待重启的站点。
+  }
   const keepKeys = plan.keepKeys?.length ? { keepKeys: plan.keepKeys } : {}
 
   // 换了连接线路的工具开着也照样改（#941）：以前开着的先不改，客户不关工具、不点「重新同步」，它就一直
@@ -558,40 +629,58 @@ export async function bootstrapAccountTools(
     failed: [],
   }
   if (plan.targets.length) {
+    const writing = plan.targets.filter(provider => !plan.keepKeys?.includes(provider))
     onProgress({
       phase: 'configuring',
-      label: `正在给 ${plan.targets.length} 个工具写入密钥`,
+      label: subscriptionCheck ? '正在核对订阅分组和工具设置' : writing.length ? configurationLabel(system, writing) : '正在更新工具线路',
+      ...(!subscriptionCheck && writing.length > 0 && { writing }),
+      targetTools: targetTools(system, plan.targets),
       percent: 65,
       ...connectedChanges,
     })
+    checkSession()
     outcome = await api.configureManagedCliKeys({
       providers: plan.targets,
       preferredModels: plan.preferredModels,
       // 被改动过的配置在主进程那一侧也受「来源未确认就不自动改写」拦着，
       // 用户点名的这一次要说清楚是他自己要求的，才能穿过那道闸。
       ...(mode === 'rewrite' ? { intent: 'explicit' as const } : {}),
+      ...(mode === 'rewrite' && confirmExpiredReplacement ? { confirmExpiredReplacement } : {}),
       ...keepKeys,
+      ...(subscriptionCheck ? { subscriptionCheck } : {}),
     })
   }
 
   await assertAccount(api, expectedUserId, expectedSiteId)
-  onProgress({ phase: 'verifying', label: '正在复核密钥、服务地址和模型', percent: 88, ...connectedChanges })
+  checkSession()
+  onProgress({
+    phase: 'verifying', label: plan.targets.length ? configurationLabel(system, plan.targets, true) : '正在核对检查结果',
+    targetTools: targetTools(system, plan.targets), percent: 88, ...connectedChanges,
+  })
   // 一家都没写的（开机恢复时大多是这样）没有要复核的，不再多读一遍配置（0.2.24 深查 R3）。
   const verified = plan.targets.length ? await api.getConfig() : config
   await assertAccount(api, expectedUserId, expectedSiteId)
 
+  checkSession()
   const configured: ActiveProviderId[] = []
   const failed: Array<{ provider: ActiveProviderId; message: string }> = []
   const markerWarnings: string[] = []
+  const subscriptionCurrent: ActiveProviderId[] = []
   for (const provider of plan.targets) {
     const reported = outcome.failed.find((entry) => entry.provider === provider)
     if (reported) {
       failed.push({ provider, message: reported.message || '账号密钥配置失败' })
       continue
     }
-    let problem = outcome.configured.includes(provider)
+    const written = outcome.configured.includes(provider)
+    const confirmed = outcome.subscriptionCurrent?.includes(provider)
+    if (subscriptionCheck && !written && !confirmed) continue
+    let problem = written || confirmed
       ? configurationFailure(verified, provider, storage)
       : '账号密钥配置未返回成功结果'
+    if (subscriptionCheck && (verified.ownershipPending || !verified.providers[provider].configurationAccountMatched
+      || relaySiteEndpointIdForBaseUrl(expectedSiteId, provider, verified.providers[provider].actualBaseUrl) === null
+      || verified.providers[provider].configurationKeyReplaced)) problem = '尚未核对到订阅分组对应的密钥'
     // 说是写好了、地址却还在原来那条线路上：照「服务地址没对上」说，不另提线路（yoyo 10-8）。
     if (!problem && routeChanges.includes(provider)
       && !sameNativeRelayUrl(verified.providers[provider].actualBaseUrl, config.providers[provider].baseUrl)) {
@@ -599,6 +688,10 @@ export async function bootstrapAccountTools(
     }
     if (problem) {
       failed.push({ provider, message: problem })
+      continue
+    }
+    if (subscriptionCheck && !written) {
+      subscriptionCurrent.push(provider)
       continue
     }
     configured.push(provider)
@@ -614,13 +707,15 @@ export async function bootstrapAccountTools(
 
   // 主进程不再替已下线的工具签 Key；万一回来的结果里还带着它，这里也不说、不算。
   const readyKeys = (synchronized?.ready ?? []).map((entry) => entry.provider).filter(isActiveProviderId)
-  const syncFailed = activeEntries(synchronized?.failed ?? [])
-  // 没装的工具 Key 签不下来，用户在首页什么也做不了，点「重新同步」也还是那句；
-  // 等他真去装的时候，装完那一轮会只针对这个工具再写一次，失败原因在那时报。
-  const notInstalled = new Set(
-    plan.skipped.filter((entry) => entry.reason === 'not-installed').map((entry) => entry.provider),
-  )
+  // 写入的最终结果优先。只有已连好而跳过写入的工具还需单看签发结果。
+  const connected = new Set(plan.skipped.filter(entry => entry.reason === 'configured').map(entry => entry.provider))
+  const syncFailed = activeEntries(synchronized?.failed ?? []).filter(entry => connected.has(entry.provider))
+  const checked = subscriptionCheck ? plan.targets : activeProviderIds.filter(provider => connected.has(provider) && managed(provider))
+  const subscriptionIssue = checked.length && expectedSiteId === 'solov-api'
+    ? outcome.subscriptionIssue ?? synchronized?.subscriptionIssue
+    : undefined
   const warnings = [
+    ...(subscriptionIssue ? [subscriptionMessages[subscriptionIssue]] : []),
     ...(syncError ? [`密钥同步阶段：${syncError}`] : []),
     ...markerWarnings,
     ...(synchronized?.storageWarning
@@ -633,12 +728,6 @@ export async function bootstrapAccountTools(
       ? [synchronized.imageMcpWarning]
       : []),
     ...syncFailed
-      .filter(
-        (entry) =>
-          !notInstalled.has(entry.provider) &&
-          !configured.includes(entry.provider) &&
-          !failed.some((item) => item.provider === entry.provider),
-      )
       .map((entry) => keySyncFailureText(entry.provider, entry.message)),
   ]
 
@@ -646,30 +735,38 @@ export async function bootstrapAccountTools(
   // Key 签发失败、逐个工具的配置失败。加密缓存警告、来源标记警告和图片技能提示
   // 不在其列——它们换个网络也一样，拿来当断网证据会让补跑白跑。
   const failureSignals = [
-    ...(syncError ? [syncError] : []),
+    ...(syncError && connected.size ? [syncError] : []),
     ...syncFailed.map((entry) => entry.message),
     ...failed.map((entry) => entry.message),
   ]
 
   const repairedShadowed = configured.filter((provider) => plan.shadowRepairs?.includes(provider))
   const keyChangeFailed = [
-    ...failed.filter((entry) => keyChanges.includes(entry.provider)),
+    ...failed.filter((entry) => subscriptionCheck || keyChanges.includes(entry.provider)),
     // 已连好、这一轮却签不出新 Key 的：缓存里没有能接着用的那把才会去签（换了分组、缓存丢了），配置里还是旧那把。
-    ...syncFailed
-      .filter((entry) => plan.skipped.some((skip) => skip.provider === entry.provider && skip.reason === 'configured'))
-      .map(({ provider, message }) => ({ provider, message })),
+    ...syncFailed.map(({ provider, message }) => ({ provider, message })),
   ]
+  const subscriptionBlocked = subscriptionIssue === 'network'
+  const ordinaryNetworkBlocked = networkBlockedFailures(failureSignals)
+  const networkBlocked = subscriptionBlocked || ordinaryNetworkBlocked
+  const subscriptionRetry = subscriptionBlocked ? checked : subscriptionCheck && networkBlocked ? failed.map(entry => entry.provider) : []
   return {
     readyKeys,
     configured,
     failed,
     skipped: plan.skipped,
     warnings,
-    networkBlocked: networkBlockedFailures(failureSignals),
-    ...(certificateBlockedFailures(failureSignals) ? { networkBlockedByCertificate: true } : {}),
+    networkBlocked,
+    ...(subscriptionIssue ? { subscriptionIssue } : {}),
+    ...(subscriptionBlocked && !subscriptionCheck && ordinaryNetworkBlocked ? { ordinaryNetworkBlocked } : {}),
+    ...(subscriptionCurrent.length ? { subscriptionCurrent } : {}),
+    ...(subscriptionRetry.length ? { subscriptionRetry: {
+      check: subscriptionCheck ?? { kind: 'restore' as const, userId: expectedUserId }, providers: subscriptionRetry,
+    } } : {}),
+    ...(subscriptionIssue === 'tls' || certificateBlockedFailures(failureSignals) ? { networkBlockedByCertificate: true } : {}),
     ...(repairedShadowed.length ? { repairedShadowed } : {}),
-    ...(keyChanges.length
-      ? { regrouped: configured.filter((provider) => keyChanges.includes(provider)) }
+    ...(subscriptionCheck || keyChanges.length
+      ? { regrouped: subscriptionCheck ? configured : configured.filter((provider) => keyChanges.includes(provider)) }
       : {}),
     ...(keyChangeFailed.length ? { keyChangeFailed } : {}),
     ...(followed.length ? { routeFollowed: followed } : {}),

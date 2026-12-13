@@ -41,7 +41,19 @@ const busyOnMouseMove = `<!doctype html><button style="position:fixed;left:40px;
 test('a click that stalls after its mouse events went out carries the evidence on its error', async () => {
   const page = await stall.newPage()
   try {
-    await openFixturePage(page, `data:text/html;charset=utf-8,${encodeURIComponent(busyOnMouseMove)}`, (timeout) => page.getByRole('button').waitFor({ timeout }), { label: 'click stall fixture' })
+    await openFixturePage(page, 'about:blank', async (timeout) => {
+      const deadline = Date.now() + timeout
+      await page.setContent(busyOnMouseMove, { timeout })
+      await page.getByRole('button').waitFor({ timeout: Math.max(1, deadline - Date.now()) })
+    }, { label: 'click stall fixture' })
+    // Let the initial layout settle before starting the one-second click budget.
+    await page.evaluate(() => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('fixture did not paint')), 5_000)
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        clearTimeout(timer)
+        resolve()
+      }))
+    }))
     const started = Date.now()
     const error = await page.getByRole('button', { name: '更换头像', exact: true }).click({ timeout: 1_000 }).then(() => null, (failure) => failure)
     assert.ok(error, 'the click was meant to stall')
@@ -73,7 +85,11 @@ test('a click that stalls after its mouse events went out carries the evidence o
 test('on a page that is not stuck every probe answers and the screenshot is saved', async () => {
   const page = await stall.newPage()
   try {
-    await openFixturePage(page, `data:text/html;charset=utf-8,${encodeURIComponent('<!doctype html><dialog open>更换头像</dialog>')}`, (timeout) => page.locator('dialog').waitFor({ timeout }), { label: 'healthy page' })
+    await openFixturePage(page, 'about:blank', async (timeout) => {
+      const deadline = Date.now() + timeout
+      await page.setContent('<!doctype html><dialog open>更换头像</dialog>', { timeout })
+      await page.locator('dialog').waitFor({ timeout: Math.max(1, deadline - Date.now()) })
+    }, { label: 'healthy page' })
     const evidence = await takeClickStallEvidence(page, performance.now(), { probeTimeoutMs: 3_000, artifactsDir })
     assert.match(evidence, /- page\.evaluate on the stuck page: answered in \d+ms \(open dialogs 1, focused yes, visible, active element body\)/)
     assert.match(evidence, /- next animation frame on the stuck page: drawn in \d+ms/)

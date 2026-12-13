@@ -24,10 +24,11 @@ const pageLabels = new Map<string, string>(
 )
 
 describe('paid Codex check in HealthPage', () => {
-  it('stays hidden until the page knows Codex is installed and leaves the self-check wording alone', () => {
+  it('stays hidden before installation is known and explains that a live test needs separate consent', () => {
     const markup = renderToStaticMarkup(createElement(HealthPage, { api: {} as V2Bridge }))
     expect(markup).not.toContain('health-codex-responses')
-    expect(markup).toContain('确认各工具连接正常、账号有效；已安装的桌面端一并检测')
+    expect(markup).toContain('只核对本地配置和模型清单，不发送测试消息。需要实测时，请在结果详情中单独确认。')
+    expect(markup).not.toContain('确认各工具连接正常、账号有效')
   })
 })
 

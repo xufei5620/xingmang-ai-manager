@@ -25,7 +25,7 @@ export function accountKeyListFailureText(reason: string): string {
  * 所以直接点名让他选哪一个。
  */
 export function externalClientConnectedText(tool: ExternalToolId, model: string): string {
-  if (tool === 'claudeDesktop') return 'Claude Desktop 已连接，请完全退出后在此点击「打开」；首次发送消息需等待组件下载完成'
-  if (tool === 'workbuddy') return `已连好 WorkBuddy，在它的模型列表里选「${model}」`
-  return 'OpenCode 已连接，命令行版与桌面版均可使用'
+  if (tool === 'claudeDesktop') return 'Claude Desktop 配置已保存，请完全退出后在此点击「打开」；首次发送消息需等待组件下载完成'
+  if (tool === 'workbuddy') return `WorkBuddy 配置已保存，请在模型列表里选「${model}」`
+  return 'OpenCode 配置已保存，请打开命令行版或桌面版试用'
 }

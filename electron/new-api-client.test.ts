@@ -1858,6 +1858,13 @@ describe('billing, subscription, and login-session parsers', () => {
       .not.toMatch(/raw_gateway_response|internal_note|refresh_token|must-not-cross-parser/i)
   })
 
+  it('keeps a missing subscription limit or usage distinct from an explicit zero', () => {
+    const { activeSubscriptions } = parseSubscriptionSelf({ billing_preference: 'subscription_only',
+      subscriptions: [{ subscription: { id: 1, plan_id: 7 } }, { subscription: { id: 2, plan_id: 7, amount_total: 0, amount_used: 0 } }] })
+    expect(activeSubscriptions[0]).toMatchObject({ amountTotal: null, amountUsed: null })
+    expect(activeSubscriptions[1]).toMatchObject({ amountTotal: 0, amountUsed: 0 })
+  })
+
   it('normalizes billing preferences and strips payment tokens from subscription checkouts', () => {
     expect(parseSubscriptionSelf({ billing_preference: 'not-supported' })).toEqual({
       billingPreference: 'subscription_first',
@@ -1940,6 +1947,22 @@ describe('billing and subscription requests', () => {
       url: '',
     }))
     await expect(client.quoteTopupAmount({ amount: 10 })).rejects.toThrow('[REDACTED]')
+  })
+
+  it('never sends dedicated checkout methods to the generic topup form endpoint', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    for (const paymentMethod of ['stripe', ' Stripe ', 'creem', 'waffo', 'waffo_pancake']) {
+      await expect(client.createTopupPayment({ amount: 20, paymentMethod })).rejects.toThrow('支付渠道')
+    }
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('does not route Stripe subscriptions through the epay checkout', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    await expect(client.createSubscriptionPayment({ planId: 3, provider: 'epay', paymentMethod: 'stripe' })).rejects.toThrow('支付渠道')
+    expect(fetchImpl).not.toHaveBeenCalled()
   })
 
   it('creates a bounded payment form without exposing the upstream response envelope', async () => {
@@ -4275,6 +4298,63 @@ describe('provisionCliKey with plaintexts this machine already holds', () => {
       fresh: true,
       knownKeys: [{ id: 6, key: secret }],
     })).resolves.toEqual({ id: 8, name: 'tester-codex-pro', key: 'sk-fresh-secret' })
+  })
+})
+
+describe('managed key identity after issuance', () => {
+  const command = { name: managedCliKeyProfiles.codex.keyName, group: 'codex-pro', fresh: true, unlimitedQuota: false, remainQuota: 37 }
+  const created = { id: 6, user_id: 42, name: 'tester-codex-pro', group: command.group, status: 1, remain_quota: 37, unlimited_quota: false, expired_time: -1 }
+  const old = { ...created, id: 31, unlimited_quota: true }
+  const listing = (items: unknown[]) => jsonResponse({ success: true, data: { items, total: items.length } })
+  const reveal = () => jsonResponse({ success: true, data: { key: 'sk-test-replacement' } })
+  const issued = () => jsonResponse({ success: true })
+  const creates = (fn: ReturnType<typeof vi.fn<NewApiFetch>>) => fn.mock.calls.filter(([url, init]) => init?.method === 'POST' && String(url).endsWith('/api/token/'))
+
+  it('uses only the new id matching the owner, group and exact cap, even with larger ids', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl.mockResolvedValueOnce(usableGroupsResponse()).mockResolvedValueOnce(listing([old]))
+      .mockResolvedValueOnce(issued()).mockResolvedValueOnce(listing([old, created,
+        { ...created, id: 47, group: 'vip' }, { ...created, id: 48, user_id: 123 }, { ...created, id: 49, remain_quota: 100 }]))
+      .mockResolvedValueOnce(reveal())
+    await expect(client.provisionCliKey(command)).resolves.toMatchObject({ id: 6 })
+    expect(String(fetchImpl.mock.calls.at(-1)?.[0])).toBe(testBaseUrl + '/api/token/6/key')
+  })
+
+  it.each(['hidden', 'ambiguous', 'foreign id', 'restricted', 'wrong expiry'])('does not reveal a %s match', async (kind) => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    const candidates = kind === 'hidden' ? [] : kind === 'ambiguous' ? [created, { ...created, id: 7 }]
+      : kind === 'restricted' ? [{ ...created, allow_ips: '192.0.2.1' }]
+        : kind === 'wrong expiry' ? [{ ...created, expired_time: 1_990_000_000 }] : [created]
+    fetchImpl.mockResolvedValueOnce(usableGroupsResponse()).mockResolvedValueOnce(listing([old]))
+      .mockResolvedValueOnce(kind === 'foreign id' ? jsonResponse({ success: true, data: { id: old.id } }) : issued())
+      .mockResolvedValueOnce(listing([old, ...candidates])).mockResolvedValueOnce(reveal())
+    await expect(client.provisionCliKey(command)).rejects.toThrow('未能定位')
+    expect(fetchImpl).toHaveBeenCalledTimes(4)
+  })
+
+  it('checks again before retrying a replacement after a lost response, without replaying the write', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl.mockResolvedValueOnce(usableGroupsResponse()).mockResolvedValueOnce(listing([old]))
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+    await expect(client.provisionCliKey(command)).rejects.toThrow()
+    fetchImpl.mockResolvedValueOnce(usableGroupsResponse()).mockResolvedValueOnce(listing([old, created]))
+      .mockResolvedValueOnce(reveal())
+    await expect(client.provisionCliKey(command)).resolves.toMatchObject({ id: 6 })
+    expect(creates(fetchImpl)).toHaveLength(1)
+  })
+
+  it('does not repeat a create when a second listing is still stale', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl.mockResolvedValueOnce(usableGroupsResponse()).mockResolvedValueOnce(listing([]))
+      .mockResolvedValueOnce(issued()).mockResolvedValueOnce(listing([]))
+      .mockResolvedValueOnce(usableGroupsResponse()).mockResolvedValueOnce(listing([]))
+    await expect(client.provisionCliKey(command)).rejects.toThrow('未能定位')
+    await expect(client.provisionCliKey(command)).rejects.toThrow('未能定位')
+    expect(creates(fetchImpl)).toHaveLength(1)
   })
 })
 

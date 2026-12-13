@@ -1,5 +1,6 @@
 import type { AccountLoginResult, AccountSessionState, AccountSiteId } from '../../../../electron/ipc-contract'
 import { classifyNetworkFailure, networkFailureMessages, networkFailureReasonForMessage, resolveNetworkFailureMessage } from '../../../../electron/network-failure'
+import { accountSiteId } from '../../account-context'
 import { matchAccountError } from './account-errors'
 import { stripIpcErrorPrefix } from '../../ipc-error-prefix'
 import type { WindowOs } from '../app/window-os'
@@ -323,7 +324,8 @@ export function authErrorMessage(error: unknown, action: string): string {
  * 登录结果摆成已登录）。进软件、记密码之前都先问这一句。
  */
 export function sessionMatchesLogin(live: AccountSessionState | null, result: AccountLoginResult, siteId: AccountSiteId): boolean {
-  return Boolean(live?.authenticated && live.account && live.account.userId === result.account.userId && (live.siteId ?? 'solov') === siteId)
+  return Boolean(live?.authenticated && live.account && live.account.userId === result.account.userId && accountSiteId(live) === siteId
+    && accountSiteId(result) === siteId)
 }
 
 /**

@@ -90,7 +90,7 @@ export interface Sub2ApiAccountClient extends RealmSessionBackend {
   restore(saved: RealmSavedAccount, signal: AbortSignal, onRotation?: (saved: RealmSavedAccount) => void | Promise<void>): Promise<RealmSavedAccount>
   getBalance(saved: RealmSavedAccount, signal: AbortSignal): Promise<{ amount: string; unit: 'sub2api-balance' }>
   listKeys(saved: RealmSavedAccount, page: number, pageSize: number, signal: AbortSignal): Promise<{ items: Sub2ApiKeySummary[]; total: number }>
-  revealKey(saved: RealmSavedAccount, id: string, signal: AbortSignal): Promise<string>
+  revealKey(saved: RealmSavedAccount, id: string, signal: AbortSignal, expected?: Sub2ApiKeySummary): Promise<string>
   getKey(saved: RealmSavedAccount, id: string, signal: AbortSignal): Promise<Sub2ApiKeySummary>
   createKey(saved: RealmSavedAccount, input: Sub2ApiKeyCreateInput, signal: AbortSignal): Promise<Sub2ApiKeySummary>
   updateKey(saved: RealmSavedAccount, id: string, input: Sub2ApiKeyUpdateInput, signal: AbortSignal): Promise<Sub2ApiKeySummary>
@@ -379,8 +379,13 @@ export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions)
         if (response.status === 401) throw new RealmAccountError('UNAUTHORIZED')
         // 维护、网关错误、防护层验证页：服务那一侧的事，不能说成请求失败让用户去重试密码。
         if (!response.ok) {
-          throw new RealmAccountError(isServiceUnavailableResponse({ status: response.status,
-            json: isJsonContentType(response.headers.get('content-type')), headers: response.headers }) ? 'UNAVAILABLE' : 'NETWORK')
+          if (isServiceUnavailableResponse({ status: response.status,
+            json: isJsonContentType(response.headers.get('content-type')), headers: response.headers })) throw new RealmAccountError('UNAVAILABLE')
+          if (route === '/subscriptions' || route === '/groups/available' || (route === '/keys' && method === 'POST')) {
+            if (response.status === 403) throw new RealmAccountError('FORBIDDEN')
+            if (response.status === 429) throw new RealmAccountError('RATE_LIMITED')
+          }
+          throw new RealmAccountError('NETWORK')
         }
         if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body) protocol()
         const declaredLength = response.headers.get('content-length')
@@ -520,10 +525,12 @@ export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions)
       if (new Set(items.map((item) => item.id)).size !== items.length) protocol()
       return { items, total: data.total }
     },
-    revealKey: async (saved: RealmSavedAccount, id: string, signal: AbortSignal) => {
+    revealKey: async (saved: RealmSavedAccount, id: string, signal: AbortSignal, expected?: Sub2ApiKeySummary) => {
       const session = apiSession(saved)
       const data = await request(`/keys/${requireRealmUserId(id)}`, 'GET', undefined, session.credential.accessToken, signal)
       const summary = keySummary(data, session.userId)
+      if (expected && (summary.groupId !== expected.groupId || summary.name !== expected.name
+        || summary.status !== expected.status || summary.quota !== expected.quota || summary.expiresAt !== expected.expiresAt)) protocol()
       if (summary.id !== id || !isRealmRecord(data) || typeof data.key !== 'string' || !data.key || data.key.length > 4096
         || /[\s*\u0000-\u001f\u007f]/.test(data.key)) protocol()
       return data.key

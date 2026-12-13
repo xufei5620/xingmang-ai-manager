@@ -90,6 +90,8 @@ describe('searchCommands', () => {
       { key: 'page:chat', group: 'page', label: '创作', page: 'chat' },
       { key: 'action:open-canvas', group: 'action', label: '打开画布窗口', page: 'canvas' },
     ])
+    expect(searchCommands('创作工坊').some((item) => item.key === 'action:open-canvas')).toBe(true)
+    expect(searchCommands('分镜视频').some((item) => item.key === 'page:chat')).toBe(true)
     expect(searchCommands('工作流').some((item) => item.key === 'action:open-canvas')).toBe(true)
     expect(searchCommands('画布', { pageVisible: (page) => page !== 'canvas' }).some((item) => item.key === 'action:open-canvas')).toBe(false)
   })
@@ -167,7 +169,8 @@ describe('searchCommands', () => {
   })
 
   it('finds tutorial topics by the problem the customer describes', () => {
-    const hits = searchCommands('打不开')
+    expect(searchCommands('打不开')).toEqual([])
+    const hits = searchCommands('打不开', {}, tutorialTopics)
     expect(hits.length).toBeGreaterThan(0)
     expect(hits.every((item) => item.group === 'tutorial' && item.page === 'tutorial')).toBe(true)
     for (const item of hits) expect(tutorialTopics.some((topic) => topic.id === item.section)).toBe(true)
@@ -176,17 +179,19 @@ describe('searchCommands', () => {
   it('groups results as pages, actions, account center, settings, then tutorials', () => {
     const order = ['page', 'action', 'account', 'settings', 'tutorial']
     for (const word of ['账号', '密码', '版本', '更新']) {
-      const groups = searchCommands(word).map((item) => order.indexOf(item.group))
+      const groups = searchCommands(word, {}, tutorialTopics).map((item) => order.indexOf(item.group))
       expect(groups).toEqual([...groups].sort((left, right) => left - right))
     }
   })
 
   it('keeps only the most relevant tutorials so common words do not flood the list', () => {
-    expect(searchCommands('codex').filter((item) => item.group === 'tutorial').length).toBeLessThanOrEqual(maximumTutorialResults)
+    const tutorials = searchCommands('codex', {}, tutorialTopics).filter((item) => item.group === 'tutorial')
+    expect(tutorials.length).toBeGreaterThan(0)
+    expect(tutorials.length).toBeLessThanOrEqual(maximumTutorialResults)
   })
 
   it('puts a tutorial whose title matches ahead of one that only mentions the word', () => {
-    const tutorials = searchCommands('记录').filter((item) => item.group === 'tutorial')
+    const tutorials = searchCommands('记录', {}, tutorialTopics).filter((item) => item.group === 'tutorial')
     expect(tutorials[0]).toMatchObject({ section: 'sessions' })
   })
 
@@ -327,7 +332,7 @@ describe('searchCommands for single settings', () => {
     })
 
     it('finds a tool by its id and in any letter case', () => {
-      expect(searchCommands('workbuddy', { tools }).find((item) => item.group === 'tool')).toMatchObject({ label: '安装 WorkBuddy', action: 'installTool', tool: 'workbuddy' })
+      expect(searchCommands('workbuddy', { tools }).find((item) => item.group === 'tool')).toMatchObject({ label: '重新检测 WorkBuddy', action: 'scanTool', tool: 'workbuddy' })
       expect(searchCommands('CODEX', { tools }).filter((item) => item.group === 'tool').map((item) => item.label)).toEqual(['打开 Codex CLI', 'Codex CLI 配置'])
     })
 

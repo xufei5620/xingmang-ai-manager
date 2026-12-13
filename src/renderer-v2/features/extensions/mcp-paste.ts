@@ -9,7 +9,7 @@ import { mcpHttpHeaderNamePattern } from '../../../../electron/mcp-http-headers'
 
 export type PastedMcpConfig =
   | { type: 'stdio'; command: string; args: string[]; env: Record<string, string> }
-  | { type: 'http'; url: string; headers: Record<string, string>; bearerTokenEnvVar?: string }
+  | { type: 'http'; url: string; headers: Record<string, string>; bearerTokenEnvVar?: string; oauthClientId?: string; oauthResource?: string }
 
 export interface PastedMcpServer {
   /** 整理成「字母、数字和 - _」的名字；认不出名字时是空串，由用户自己填。 */
@@ -35,6 +35,7 @@ const noServer = '未在内容中找到启动命令或服务地址，可能复�
 const missing = '未在内容中找到启动命令或服务地址。'
 // 三家都认的是 streamable HTTP；Codex 根本不认 SSE，所以这里不替他悄悄换成 http，免得装上了却连不上。
 const sseProblem = '该配置使用旧版网络连接方式（SSE），无法在此添加。提供方通常还会提供以 /mcp 结尾的地址，请改为粘贴该配置。'
+const authProblem = '此处无法原样保留这条连接的认证设置。请按提供方说明单独配置，不要粘贴密钥代替变量。'
 const transportProblem = '该连接方式无法在此添加，请尝试提供方给出的其他配置。'
 const urlProblem = '服务地址需以 http:// 或 https:// 开头'
 
@@ -188,8 +189,15 @@ function readHttp(name: string, value: Record<string, unknown>): PastedMcpServer
     return failedServer(name, formatProblem('请求头'))
   }
   const trimmed = Object.fromEntries(Object.entries(headers).map(([key, entry]) => [key, entry.trim()]))
-  const bearer = firstText(value.bearer_token_env_var)
-  return namedServer(name, { type: 'http', url, headers: trimmed, ...(bearer ? { bearerTokenEnvVar: bearer } : {}) })
+  const auth: { bearerTokenEnvVar?: string; oauthClientId?: string; oauthResource?: string } = {}
+  for (const [key, alias] of [['bearerTokenEnvVar', 'bearer_token_env_var'], ['oauthClientId', 'oauth_client_id'], ['oauthResource', 'oauth_resource']] as const) {
+    const raw = value[key] ?? value[alias]
+    if (raw === undefined && !Object.hasOwn(value, key) && !Object.hasOwn(value, alias)) continue
+    if (typeof raw !== 'string' || !raw.trim() || (value[key] !== undefined && value[alias] !== undefined && value[key] !== value[alias])) return failedServer(name, authProblem)
+    if (key === 'bearerTokenEnvVar' && !envNamePattern.test(raw.trim())) return failedServer(name, authProblem)
+    auth[key] = raw.trim()
+  }
+  return namedServer(name, { type: 'http', url, headers: trimmed, ...auth })
 }
 
 function readServer(name: string, value: unknown): PastedMcpServer {
@@ -202,6 +210,7 @@ function readServer(name: string, value: unknown): PastedMcpServer {
       : url === null
         ? null
         : value.httpUrl === undefined && sseAddress(url) ? 'sse' : 'http')
+  if (['env_http_headers', 'envHttpHeaders', 'headersHelper', 'oauth', 'oauth_client_secret', 'oauthClientSecret', 'env_vars', 'auth', 'bearerToken', 'bearer_token'].some((key) => Object.hasOwn(value, key))) return failedServer(name, authProblem)
   if (kind === 'stdio') return readStdio(name, value)
   if (kind === 'http') return readHttp(name, value)
   return failedServer(name, kind === 'sse' ? sseProblem : kind === 'other' ? transportProblem : missing)
@@ -311,7 +320,7 @@ export function launchCommandSplitsArguments(source: string): boolean {
   return buildLaunchCommand(source, []).args.length > 0
 }
 
-const valueFlags = new Map<string, 'transport' | 'env' | 'header' | 'url' | 'bearer' | null>([
+const valueFlags = new Map<string, 'transport' | 'env' | 'header' | 'url' | 'bearer' | 'client' | 'resource' | null>([
   ['-t', 'transport'], ['--transport', 'transport'],
   ['-e', 'env'], ['--env', 'env'],
   ['-H', 'header'], ['--header', 'header'],
@@ -319,7 +328,7 @@ const valueFlags = new Map<string, 'transport' | 'env' | 'header' | 'url' | 'bea
   ['--bearer-token-env-var', 'bearer'],
   // 下面这些带一个值，但这里用不上（装到哪一层、OAuth 登录、工具筛选），跳过它们的值。
   ['-s', null], ['--scope', null], ['--client-id', null], ['--callback-port', null],
-  ['--oauth-client-id', null], ['--oauth-client-secret', null], ['--oauth-resource', null],
+  ['--oauth-client-id', 'client'], ['--oauth-client-secret', null], ['--oauth-resource', 'resource'],
   ['--oauth-client-registration', null], ['-c', null], ['--config', null], ['--enable', null],
   ['--disable', null], ['--description', null], ['--timeout', null], ['--include-tools', null],
   ['--exclude-tools', null],
@@ -341,7 +350,7 @@ function readMcpAddCommand(tokens: string[]): PastedMcpServer[] | null {
   const headers: Record<string, string> = {}
   let transport = ''
   let url = ''
-  let bearer = ''
+  const auth: Record<string, string> = {}
   let rest: string[] = []
   // Claude Code 的 -e、-H 能一次跟好几个值（-e A=1 B=2），接在后面、长得像的也算进去。
   let variadic: 'env' | 'header' | null = null
@@ -353,6 +362,7 @@ function readMcpAddCommand(tokens: string[]): PastedMcpServer[] | null {
     }
     const equals = token.startsWith('--') ? token.indexOf('=') : -1
     const flag = equals > 0 ? token.slice(0, equals) : token
+    if (['--oauth-client-secret', '--client-secret', '--oauth-client-registration'].includes(flag)) return [failedServer('', authProblem)]
     if (valueFlags.has(flag)) {
       const role = valueFlags.get(flag)
       const value = equals > 0 ? token.slice(equals + 1) : tokens[++index]
@@ -360,7 +370,9 @@ function readMcpAddCommand(tokens: string[]): PastedMcpServer[] | null {
       variadic = role === 'env' || role === 'header' ? role : null
       if (role === 'transport') transport = value.toLowerCase()
       else if (role === 'url') url = value
-      else if (role === 'bearer') bearer = value
+      else if (role === 'bearer') auth.bearerTokenEnvVar = value
+      else if (role === 'client') auth.oauthClientId = value
+      else if (role === 'resource') auth.oauthResource = value
       else if (role === 'env' && !addEnvAssignment(env, value)) return null
       else if (role === 'header' && !addHeaderLine(headers, value)) return null
       continue
@@ -378,8 +390,10 @@ function readMcpAddCommand(tokens: string[]): PastedMcpServer[] | null {
   if (transport && transport !== 'stdio' && transport !== 'http') return [failedServer(rawName, transportProblem)]
   const address = url || (transport !== 'stdio' && /^https?:\/\//i.test(trailing[0] ?? '') ? trailing[0] ?? '' : '')
   if (address) {
-    return [namedServer(rawName, { type: 'http', url: address, headers, ...(bearer ? { bearerTokenEnvVar: bearer } : {}) })]
+    if (Object.keys(env).length) return [failedServer(rawName, authProblem)]
+    return [readHttp(rawName, { url: address, headers, ...auth })]
   }
+  if (Object.keys(auth).length || Object.keys(headers).length) return [failedServer(rawName, authProblem)]
   const [command = '', ...args] = trailing
   if (!command) return [failedServer(rawName, missing)]
   return [namedServer(rawName, { type: 'stdio', command, args, env })]

@@ -172,21 +172,71 @@ async function resolveVerifiedVendorBinary(
   throw new Error(cliNativePackageMissingMessage('Grok CLI'))
 }
 
+type GrokExecutable = Pick<DarwinGrokCanonicalSelection, 'executablePath' | 'fileIdentity'>
+
+// npm 入口和用户目录的 grok 链接可能选中两份不同的程序。只缓存上一次比对相同的
+// 两个文件的身份，扫描时仍重读链接和文件属性。这个结果仅供显示版本，不能用于放行启动或卸载。
+let lastMatchingGrokPair: string | null = null
+
+function grokBinaryStamp({ fileIdentity: file }: GrokExecutable): string {
+  return [file.dev, file.ino, file.mode, file.size, file.ctimeNs, file.mtimeNs].join(':')
+}
+
+export async function readLinuxGrokNpmVersion(
+  homeDirectory: string,
+  commandPath: string,
+  packageRoot: string,
+  packageVersion: string | null,
+): Promise<string | null> {
+  function readPair() {
+    const root = fs.realpathSync(packageRoot)
+    if (path.basename(root) !== 'grok' || path.basename(path.dirname(root)) !== '@xai-official') return null
+    const entry = path.join(root, 'bin', 'grok')
+    const executablePath = path.join(root, 'bin', 'grok-native')
+    if (fs.readlinkSync(entry) !== './grok-native' || fs.realpathSync(entry) !== executablePath
+      || fs.realpathSync(commandPath) !== executablePath) return null
+
+    const canonical = resolveDarwinGrokCanonicalSelection(homeDirectory)
+    if (!packageVersion || npmLayoutVersion(canonical.linkTarget) !== packageVersion) return null
+    const fileIdentity = fs.lstatSync(executablePath, { bigint: true })
+    if (!fileIdentity.isFile() || (fileIdentity.mode & 0o111n) === 0n || fileIdentity.size !== canonical.fileIdentity.size) return null
+    const npm = { executablePath, fileIdentity }
+    assertOwnedSingleLinkFile(canonical)
+    assertOwnedSingleLinkFile(npm)
+    return { npm, canonical, stamp: grokBinaryStamp(npm) + '/' + grokBinaryStamp(canonical) }
+  }
+
+  try {
+    const pair = readPair()
+    if (!pair) return null
+    if (lastMatchingGrokPair !== pair.stamp) {
+      const [npm, canonical] = await Promise.all([hashSelectedExecutable(pair.npm), hashSelectedExecutable(pair.canonical)])
+      if (npm !== canonical || readPair()?.stamp !== pair.stamp) return null
+      lastMatchingGrokPair = pair.stamp
+    }
+    return packageVersion
+  } catch {
+    return null
+  }
+}
+
 /** Hashes the inode the selection was bound to, not whatever the path names by the time we read. */
-async function hashSelectedExecutable(selection: DarwinGrokCanonicalSelection): Promise<string> {
-  const handle = await fs.promises.open(selection.executablePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+async function hashSelectedExecutable(selection: GrokExecutable): Promise<string> {
+  const handle = await fs.promises.open(selection.executablePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
   try {
     const opened = await handle.stat({ bigint: true })
     if (
       !opened.isFile()
       || opened.dev !== selection.fileIdentity.dev
       || opened.ino !== selection.fileIdentity.ino
-      || opened.size > BigInt(maximumBinaryBytes)
+      || opened.size <= 0n || opened.size !== selection.fileIdentity.size || opened.size > BigInt(maximumBinaryBytes)
     ) {
       throw new Error('Grok CLI 程序文件在核对期间发生变化')
     }
     const hash = createHash('sha256')
-    for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk as Buffer)
+    // 两份程序各有数百兆。按块读到打开时的文件末尾，避免每次扫描调度数千次小读取。
+    const stream = handle.createReadStream({ autoClose: false, end: Number(opened.size) - 1, highWaterMark: 1024 * 1024 })
+    for await (const chunk of stream) hash.update(chunk as Buffer)
     return hash.digest('hex')
   } finally {
     await handle.close()
@@ -219,7 +269,7 @@ async function hashDecompressedVendorBinary(vendorPath: string): Promise<string>
   }
 }
 
-function assertOwnedSingleLinkFile(selection: DarwinGrokCanonicalSelection): void {
+function assertOwnedSingleLinkFile(selection: GrokExecutable): void {
   const ownerUid = process.getuid?.()
   const stats = fs.lstatSync(selection.executablePath)
   if (!stats.isFile() || stats.nlink !== 1 || (ownerUid !== undefined && stats.uid !== ownerUid)) {

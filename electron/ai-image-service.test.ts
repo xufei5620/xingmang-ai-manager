@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { aiImageKeptInMemoryMessage, aiImageKeptUnsavedMessage, buildImageDownloadFailureLog, chargedAfterStopAssetTag, createAiImageService, type AiImageAssetWriter, type AiImageDownloadFailureLog, type GeneratedAiAsset } from './ai-image-service'
+import { aiImageKeptInMemoryMessage, aiImageKeptUnsavedMessage, buildImageDownloadFailureLog, receivedAfterStopAssetTag, createAiImageService, type AiImageAssetWriter, type AiImageDownloadFailureLog, type GeneratedAiAsset } from './ai-image-service'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { networkFailureMessages } from './network-failure'
 import { relayQuotaFailureMessages } from './relay-quota-failure'
@@ -432,7 +432,7 @@ describe('AI image service', () => {
     }).then(() => null, (reason: unknown) => reason)
 
     expect((error as Error).message).toBe(aiImageKeptUnsavedMessage)
-    expect(aiImageKeptUnsavedMessage).toBe('图片已生成并已扣费，但未能存入作品库，已为您临时保存。请勿重新生成，释放部分空间后将自动存入作品库。')
+    expect(aiImageKeptUnsavedMessage).toBe('图片已生成，费用以用量账单为准。未能存入作品库，已为您临时保存。请勿重新生成，释放部分空间后将自动存入作品库。')
     expect((error as Error).cause).toBe(setAside)
   })
 
@@ -447,7 +447,7 @@ describe('AI image service', () => {
     }).then(() => null, (reason: unknown) => reason)
 
     expect((error as Error).message).toBe(aiImageKeptInMemoryMessage)
-    expect(aiImageKeptInMemoryMessage).toBe('图片已生成并已扣费，但本机暂时无法保存，已临时保存在星芒中，退出后将丢失。请勿重新生成，也请暂勿退出星芒，释放部分空间后将自动存入作品库。')
+    expect(aiImageKeptInMemoryMessage).toBe('图片已生成，费用以用量账单为准。本机暂时无法保存，已临时保存在星芒中，退出后将丢失。请勿重新生成，也请暂勿退出星芒，释放部分空间后将自动存入作品库。')
     expect((error as Error).cause).toBe(heldInMemory)
   })
 
@@ -790,6 +790,37 @@ describe('AI image service', () => {
     expect(assets.storeBase64).toHaveBeenCalledWith(7, 'data:image/png;base64,aGVsbG8=', { projectId: 'project-1', prompt: '换成夜景' })
   })
 
+  it('keeps a product reference intact in JSON and refuses a lossy resize before dispatch', async () => {
+    const fetchImpl = vi.fn(async () => response({
+      choices: [{ message: { content: '![image](data:image/png;base64,aGVsbG8=)' } }],
+    })) as unknown as typeof fetch
+    const prepareReference = vi.fn(() => pngHeader(1, 1))
+    const { service, assets } = setup(fetchImpl, { prepareReference })
+    const small = Buffer.concat([pngHeader(480, 640), Buffer.from('SYNTHETIC-OWNER')])
+    let bytes = small
+    const id = 'a'.repeat(43)
+    vi.mocked(assets.readOwned).mockImplementation(async () => ({
+      asset: { assetId: id, localUrl: 'xingmang-asset://image/' + id, mimeType: 'image/png', fileName: 'stored.png' }, bytes,
+    }))
+    const input = {
+      group: '图片模型', model: 'nano-banana-pro', prompt: '自然光', expectedUserId: 7,
+      sourceAssetIds: [id], productReference: true,
+    }
+    await service.edit(4, { ...input, requestId: 'product-small' })
+    const body = JSON.parse(String(vi.mocked(fetchImpl).mock.calls[0][1]?.body))
+    expect(body.messages[0].content[1].image_url.url).toBe('data:image/png;base64,' + small.toString('base64'))
+    bytes = pngHeader(2400, 1440)
+    await expect(service.edit(4, { ...input, requestId: 'product-rotated' })).rejects.toThrow('2048')
+    bytes = Buffer.concat([small, Buffer.alloc(2 * 1024 * 1024)])
+    await expect(service.edit(4, { ...input, requestId: 'product-large' })).rejects.toThrow('2 MB')
+    bytes = pngHeader(8000, 4001)
+    for (const model of ['nano-banana-pro', 'gpt-image-2']) {
+      await expect(service.edit(4, { ...input, model, requestId: 'product-huge-' + model })).rejects.toThrow('3200')
+    }
+    expect(prepareReference).not.toHaveBeenCalled()
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
   it('refuses a Gemini edit with a mask, or a reference that is not a picture, before anything is paid', async () => {
     const fetchImpl = vi.fn(async () => response({ choices: [{ message: { content: '![image](data:image/png;base64,aGVsbG8=)' } }] })) as unknown as typeof fetch
     const { service, assets, credentials } = setup(fetchImpl)
@@ -1106,8 +1137,8 @@ describe('canvas image service after a stop', () => {
     requests[0].resolve(response({ data: [{ b64_json: 'aGVsbG8=' }] }))
     await vi.waitFor(() => expect(onFinishedAfterStop).toHaveBeenCalledWith({ requestId: 'canvas-run:stopped', stored: 1 }))
     expect(assets.storeBase64).toHaveBeenCalledWith(7, 'aGVsbG8=', { projectId, prompt: '一只猫' })
-    expect(addTag).toHaveBeenCalledWith(7, ['asset-b64'], chargedAfterStopAssetTag, projectId)
-    expect(chargedAfterStopAssetTag).toBe('已停止，但已扣费')
+    expect(addTag).toHaveBeenCalledWith(7, ['asset-b64'], receivedAfterStopAssetTag, projectId)
+    expect(receivedAfterStopAssetTag).toBe('停止等待后收到')
     // The run is already recorded as stopped; nothing of the late result may report into it.
     expect(stages).toEqual([])
     expect(fetchImpl).toHaveBeenCalledTimes(1)
@@ -1187,8 +1218,8 @@ describe('canvas image service after a stop', () => {
     await vi.waitFor(() => expect(onFinishedAfterStop).toHaveBeenCalledTimes(2))
     expect(assets.storeBase64).toHaveBeenCalledWith(7, 'aGVsbG8=', { projectId, prompt: '关窗' })
     expect(assets.storeRemoteUrl).toHaveBeenCalledWith(7, 'https://images.example/late.png', { projectId, prompt: '换号' })
-    expect(addTag).toHaveBeenCalledWith(7, ['asset-b64'], chargedAfterStopAssetTag, projectId)
-    expect(addTag).toHaveBeenCalledWith(7, ['asset-url'], chargedAfterStopAssetTag, projectId)
+    expect(addTag).toHaveBeenCalledWith(7, ['asset-b64'], receivedAfterStopAssetTag, projectId)
+    expect(addTag).toHaveBeenCalledWith(7, ['asset-url'], receivedAfterStopAssetTag, projectId)
     expect(JSON.stringify([vi.mocked(assets.storeBase64).mock.calls, vi.mocked(assets.storeRemoteUrl).mock.calls, addTag.mock.calls])).not.toContain('9')
   })
 
@@ -1272,7 +1303,7 @@ describe('AI image service relay billing', () => {
     })) as unknown as typeof fetch
     const { service } = setup(fetchImpl)
     const reports: unknown[] = []
-    await service.generate(4, { requestId: 'billed', group: '生图分组', model: 'gpt-image-2', prompt: '一张图' }, {
+    await service.generate(4, { requestId: 'checking', group: '生图分组', model: 'gpt-image-2', prompt: '一张图' }, {
       onStage: () => undefined,
       onRelayDispatch: (sent) => { reports.push(['dispatch', sent]) },
       onRelayAnswer: (id) => { reports.push(['answer', id]) },
@@ -1306,5 +1337,21 @@ describe('AI image service relay billing', () => {
       onRelayDispatch: () => { throw new Error('boom') },
       onRelayAnswer: () => { throw new Error('boom') },
     })).resolves.toHaveLength(1)
+  })
+})
+
+describe('product reference dispatch', () => {
+  it('checks the session again after reading the owned original and before sending the paid edit', async () => {
+    const relay = vi.fn(async () => response({ data: [{ b64_json: 'aGVsbG8=' }] }))
+    const { service, assets } = setup(relay)
+    const read = vi.mocked(assets.readOwned)
+    const input = {
+      requestId: 'shot-session', group: '生图分组', model: 'gpt-image-2', prompt: '白底主图',
+      expectedUserId: 7, sourceAssetIds: ['p'.repeat(43)],
+      assertCurrent: () => { if (read.mock.calls.length) throw new Error('账号已切换') },
+    }
+    await expect(service.edit(4, input)).rejects.toThrow('账号已切换')
+    expect(read).toHaveBeenCalledWith(7, 'p'.repeat(43))
+    expect(relay).not.toHaveBeenCalled()
   })
 })

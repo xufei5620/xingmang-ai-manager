@@ -458,6 +458,39 @@ describe('WorkBuddy domestic and overseas editions (2026-11-18)', () => {
     expect(externalToolConfigPath('workbuddy', 'win32', { userHome: 'C:\\Users\\test', workBuddyEditions: ['overseas'] })).toBe('C:\\Users\\test\\.workbuddy-ai\\models.json')
   })
 
+  it.each(['create', 'save', 'route', 'key'])('rolls back both editions on a second replacement fault during %s', async (kind) => {
+    const home = temporaryHome()
+    const original = JSON.stringify([{ id: 'gpt-5.4', url: xm + '/chat/completions', apiKey: 'fixture-before' }])
+    const domestic = path.join(home, '.workbuddy', 'models.json')
+    if (kind !== 'create') folder(home, '.workbuddy', original)
+    const overseas = folder(home, '.workbuddy-ai', original)
+    const hooks = { beforeReplace(file: string) { if (file === overseas) throw new Error('second replacement refused') } }
+    const action = kind === 'key'
+      ? followExternalToolKey('workbuddy', platform, both(home), { baseUrl: xm, from: 'fixture-before', to: 'fixture-after', offered: ['gpt-5.4'] }, hooks)
+      : kind === 'route'
+        ? followExternalToolRoute('workbuddy', platform, both(home), { from: xm, to: 'https://xm-direct.solov.cc/v1', apiKey: 'fixture-before' }, hooks)
+        : saveExternalToolConfig('workbuddy', platform, both(home), { model: 'gpt-5.4', apiKey: 'fixture-after' }, hooks)
+    await expect(action).rejects.toThrow(/second replacement refused/)
+    expect(fs.readFileSync(overseas, 'utf8')).toBe(original)
+    if (kind === 'create') expect(fs.existsSync(domestic)).toBe(false)
+    else expect(fs.readFileSync(domestic, 'utf8')).toBe(original)
+    for (const file of [domestic, overseas]) expect(fs.readdirSync(path.dirname(file)).some((name) => name.endsWith('.tmp'))).toBe(false)
+  })
+
+  it.each(['first', 'second'])('preserves a concurrent edition edit on the %s target', async (side) => {
+    const home = temporaryHome()
+    const domestic = folder(home, '.workbuddy', '[]')
+    const overseas = folder(home, '.workbuddy-ai', '[]')
+    const edited = '[{"id":"local-edit"}]'
+    await expect(saveExternalToolConfig('workbuddy', platform, both(home), { apiKey: 'fixture-after', model: 'gpt-5.4' }, {
+      beforeReplace(file) {
+        if (file === overseas) fs.writeFileSync(side === 'first' ? domestic : overseas, edited)
+      },
+    })).rejects.toThrow(/变化|修改/)
+    expect(fs.readFileSync(domestic, 'utf8')).toBe(side === 'first' ? edited : '[]')
+    expect(fs.readFileSync(overseas, 'utf8')).toBe(side === 'second' ? edited : '[]')
+  })
+
   it('writes each installed edition its own models.json, domestic first, each with its own backup', async () => {
     const home = temporaryHome()
     const overseas = folder(home, '.workbuddy-ai', '[{"id":"mine","url":"https://own.example/v1/chat/completions","apiKey":"sk-own"}]\n')

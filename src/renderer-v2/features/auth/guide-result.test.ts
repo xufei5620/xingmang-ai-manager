@@ -12,6 +12,13 @@ const switched: AccountSourceSwitchResult = {
 }
 
 describe('guide setup result', () => {
+  it('never claims installation alone proves a working connection', () => {
+    const result = buildGuideSetupResult({ route: 'codexDesktop', tool: { ...codex, configured: false, source: 'none' }, signedIn: true, readiness: { prepared: true, connected: false }, name: 'Codex 桌面端', officialName: 'ChatGPT 账号' })
+    expect(result.install.detail).not.toContain('可直接使用')
+    expect(result.install.detail).toContain('连接')
+    expect(result.allClear).toBe(false)
+  })
+
   it('uses the detected installed version and keeps a recommended update separate from readiness', () => {
     const result = buildGuideSetupResult({ route: 'codexDesktop', tool: { ...codex, update: { version: '1.2.4', target: '1.2.4', newer: true, knownIssue: false, manualHint: null } }, signedIn: true, readiness: ready, name: 'Codex 桌面端', officialName: 'ChatGPT 账号' })
     expect(result.install.value).toBe('已安装（版本 1.2.3）')
@@ -142,7 +149,7 @@ describe('guide setup result empty wallet', () => {
     for (const [route, name] of [['claude', 'Claude Code'], ['codexDesktop', 'Codex 桌面端']] as const) {
       const result = buildGuideSetupResult({ route, tool: { ...codex, id: route }, signedIn: true, readiness: ready, name, officialName: 'ChatGPT 账号', walletEmpty: true })
       expect(result.connection.detail).toBe('已读取设置。')
-      expect(result.next).toEqual({ value: '请先充值', detail: '充值后点击「打开」即可使用。', tone: 'warn' })
+      expect(result.next).toEqual({ value: '请先充值', detail: '余额到账后，请打开工具发送一条消息，确认能否收到回复。', tone: 'warn' })
     }
     const verified = buildGuideSetupResult({ route: 'claude', tool: { ...codex, id: 'claude' }, signedIn: true, readiness: ready, name: 'Claude Code', officialName: 'Claude 账号', switched, walletEmpty: true })
     expect(verified.next.value).toBe('请先充值')
@@ -159,9 +166,9 @@ describe('guide setup result empty wallet', () => {
     // 没试通的改用自己带着出口（和最后一步顶上那句一样），不叠「先充值」。
     const unverified = buildGuideSetupResult({ route: 'claude', tool: { ...codex, id: 'claude' }, signedIn: true, readiness: ready, name: 'Claude Code', officialName: 'Claude 账号', switched: { ...switched, verified: false }, walletEmpty: true })
     expect(unverified.next.value).toBe('打开工具验证')
-    // 聊天没有「打开」，不在这次改的范围里。
+    // 能进入对话，不保证当前账号可以扣费。
     const chat = buildGuideSetupResult({ route: 'chat', signedIn: true, readiness: ready, name: '聊天', officialName: 'ChatGPT 账号', walletEmpty: true })
-    expect(chat.next.value).toBe('可以开始聊天')
+    expect(chat.next).toEqual({ value: '可进入对话', detail: '按余额计费时，请在余额到账后发送消息。', tone: 'warn' })
   })
 })
 

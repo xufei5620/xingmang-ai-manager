@@ -893,10 +893,12 @@ describe('native CLI configuration files', () => {
     saveProviderConfig('codex', 'sk-merge', testModels.codex, 'merge', roots, {}, providerBaseUrls)
 
     const parsed = asRecord(TOML.parse(fs.readFileSync(configPath, 'utf8')))!
-    expect(parsed.model_provider).toBe(table)
     const provider = asRecord(asRecord(parsed.model_providers)?.[table])
     expect(provider?.name).toBe(name)
-    expect(provider?.base_url).toBe('https://xm.solov.cc/v1')
+    expect(provider?.base_url).toBe(baseUrl)
+    if (baseUrl === providerBaseUrls.codex) expect(parsed.model_provider).toBe(table)
+    else expect(parsed.model_provider).not.toBe(table)
+    expect(asRecord(asRecord(parsed.model_providers)?.[String(parsed.model_provider)])?.base_url).toBe(providerBaseUrls.codex)
   })
 
   it.each(['merge', 'reset'] as const)('keeps non-GPT model IDs on Responses during %s', (mode) => {

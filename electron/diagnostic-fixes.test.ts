@@ -126,6 +126,7 @@ describe('clearable environment overrides', () => {
       ANTHROPIC_API_KEY: 'sk-x',
       OPENAI_BASE_URL: 'https://other.example/v1',
       CLAUDE_CONFIG_DIR: '/elsewhere/claude',
+      GROK_HOME: '/elsewhere/grok',
     }
     expect(clearableEnvironmentOverrides(env, [urls], '/home/user')).toEqual(['ANTHROPIC_API_KEY', 'OPENAI_BASE_URL'])
   })
@@ -177,7 +178,7 @@ describe('clearUserProviderOverrides', () => {
 
   it('does not start PowerShell when nothing on the allow-list is left to clear', async () => {
     let ran = false
-    const result = await clearUserProviderOverrides({ names: ['PATH', 'GEMINI_API_KEY'], platform: 'win32', run: async () => { ran = true; return '' } })
+    const result = await clearUserProviderOverrides({ names: ['PATH', 'GEMINI_API_KEY', 'GROK_HOME', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'CLAUDE_CODE_USE_VERTEX'], platform: 'win32', run: async () => { ran = true; return '' } })
     expect(ran).toBe(false)
     expect(result.fixed).toBe(0)
   })
@@ -191,6 +192,7 @@ describe('clearUserProviderOverrides', () => {
     expect(script).toContain('$allowed = @(')
     expect(script).toContain('"ANTHROPIC_API_KEY"')
     expect(script).not.toContain('GEMINI')
+    expect(script).not.toMatch(/GROK_HOME|CLAUDE_CONFIG_DIR|CODEX_HOME|CLAUDE_CODE_USE_VERTEX/)
     const fullLanguage = splitConstrainedLanguageBranch(script).fullLanguage
     expect(fullLanguage.indexOf('if (-not ($allowed -contains $name)) { continue }')).toBeLessThan(fullLanguage.indexOf('$key.DeleteValue($name, $false)'))
   })
@@ -320,6 +322,7 @@ describe('buildFindProviderOverridesScript', () => {
     expect(script).not.toContain('XINGMANG_CLEAR_OVERRIDES')
     expect(script).toContain('"ANTHROPIC_API_KEY"')
     expect(script).not.toContain('GEMINI')
+    expect(script).not.toMatch(/GROK_HOME|CLAUDE_CONFIG_DIR|CODEX_HOME|CLAUDE_CODE_USE_VERTEX/)
     for (const part of [splitConstrainedLanguageBranch(script).branch, splitConstrainedLanguageBranch(script).fullLanguage]) {
       expect(part).toContain('foreach ($name in ($env:XINGMANG_FIND_OVERRIDES -split ";")) {')
       expect(part).toContain('if (-not ($allowed -contains $name)) { continue }')

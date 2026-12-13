@@ -579,6 +579,10 @@ export function createHistoryWriter(api: { writeHistory: (input: AiChatHistoryWr
     } finally { running = null }
   }
   return {
+    // 写队列会合并等待中的快照。计费前核对真正写成的那份仍带着这一单。
+    hasVideoRequest(conversationId: string, requestId: string): boolean {
+      return committed?.conversations.get(conversationId)?.messages.some((message) => message.video?.requestId === requestId) ?? false
+    },
     save(state: ChatWorkspace): Promise<void> {
       pending = state
       // Start on a microtask so `running` is assigned before drain can clear it.
@@ -704,7 +708,8 @@ export function parseImportedConversations(values: unknown[], options: ChatTrans
  * 导入对话的结果：added 是导进来的新对话（含两边各聊过、另存的那一份），updated 是这台电脑上已有、
  * 换成了文件里更新那份的对话，skipped 是这台电脑存满 MAX_CONVERSATIONS 个、这次放不下的新对话。
  */
-export interface ChatImportResult { added: number; updated: number; skipped: number }
+export interface PhraseImportCounts { added: number; existing: number; skipped: number }
+export interface ChatImportResult { added: number; updated: number; skipped: number; phrases?: PhraseImportCounts }
 
 // 不带作品的导出（0.2.25 以前每一次都是）把图片、视频换成了接在正文后面的那一两句说明。比两边是不是同一条时
 // 去掉它：那样导过一次、现在带着作品再导，同一条消息一边是说明、一边是图，不去掉就被当成两边各聊各的，另存一份。
@@ -876,13 +881,20 @@ export async function importConversationsIntoHistory(
   const loaded = await readChatHistory(api, storage, scope)
   if (loaded.warning) throw new ChatStorageError('本机聊天记录当前无法读取，为避免数据丢失，本次未导入对话')
   const { state: merged, added, updated, skipped } = mergeImportedConversations(loaded.state, imported)
-  const phrases = mergeImportedPhrases(merged.phrases, importedPhrases)
-  if (!added && !updated && !phrases) return { added, updated, skipped }
+  // Compare exactly what the index will persist. Re-importing a redacted phrase
+  // must not spend another slot or report a second write.
+  const unique = [...new Set(importedPhrases.map(redactPersistentChatText))]
+  const phrases = mergeImportedPhrases(merged.phrases, unique)
+  const addedPhrases = phrases ? phrases.length - (merged.phrases?.length ?? 0) : 0
+  const existing = unique.filter((phrase) => merged.phrases?.includes(phrase)).length
+  const result: ChatImportResult = { added, updated, skipped }
+  if (unique.length) result.phrases = { added: addedPhrases, existing, skipped: unique.length - existing - addedPhrases }
+  if (!added && !updated && !phrases) return result
   const state = phrases ? { ...merged, phrases } : merged
   const plan = planHistoryWrite(state, loaded.saved)
   if (plan) await api.writeHistory(plan.write)
   loaded.afterFirstSave?.()
-  return { added, updated, skipped }
+  return result
 }
 
 function timeText(value: number): string {

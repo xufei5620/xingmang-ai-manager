@@ -50,10 +50,17 @@ import './sessions.css'
 
 // 已下线的 CLI（Gemini，yoyo 2026-10-14）不在这里：管理页不再列它的扩展、会话和备份。
 type Provider = ActiveProviderId
-type Session = Awaited<
-  ReturnType<V2Bridge['listProviderSessions']>
->['items'][number]
-// 记录页显示着、窗口回到前面时，离上次读不到这么久就不再读（同 useNetworkLocation 的 focusRefreshIntervalMs）。
+type SessionPage = Awaited<ReturnType<V2Bridge['listProviderSessions']>>
+type Session = SessionPage['items'][number]
+
+function failedProviders(data: SessionPage | null): Provider[] {
+  if (!data) return []
+  return Object.values(data.capabilities)
+    .filter((entry) => entry.readFailed || (entry.available && !entry.readable))
+    .map((entry) => entry.provider)
+    .filter(isProvider)
+}
+
 const recordsForegroundReloadMs = 30_000
 // 搜索框停手这么久才拿去搜（R-3，同密钥页、订单页）。
 const searchSettleMs = 300
@@ -286,9 +293,16 @@ export function SessionsPage({
       page,
       pageSize: 20,
       ...(reuseRecentScan ? { reuseRecentScan } : {}),
-    }).then(withoutRetiredSessions)
+    }).then((result) => ({ ...withoutRetiredSessions(result), requestedPage: page }))
   }, [api, provider, keyword, searchContent, page])
   const resource = useResource(load)
+  // 删除末页唯一一项后主进程已返回上一页。只校正这次读取的页码，不能改掉后来的翻页。
+  useEffect(() => {
+    const result = resource.data
+    if (result && result.page < result.requestedPage) {
+      setPage((current) => current === result.requestedPage ? result.page : current)
+    }
+  }, [resource.data])
   function reloadList() {
     listScanned.current = false
     return resource.reload()
@@ -301,6 +315,9 @@ export function SessionsPage({
   )
   const latestResource = useResource(latestLoad)
   const counts = sessionToolCounts(latestResource.error ? undefined : latestResource.data?.stats.byProvider)
+  const failed = failedProviders(resource.data).filter((id) => provider === 'all' || id === provider)
+  const unknownCounts = new Set([...failedProviders(latestResource.data), ...failed])
+  const partial = failed.length > 0 && !resource.error
   const operation = useOperation()
   // 导出存不进去时按「换个位置再存」说，不说安装目录（D16）。
   const exportTarget = operation.failed === 'export' ? 'export' : undefined
@@ -516,7 +533,7 @@ export function SessionsPage({
       items.push('divider', { label: '彻底删除', icon: Trash2, danger: true, disabled: busy, onSelect: () => setDeleting(session), testId: `sessions-menu-delete-${session.id}` })
     return items
   }
-  const showFilterBar = shouldShowSessionsFilterBar({
+  const showFilterBar = partial || shouldShowSessionsFilterBar({
     loading: resource.loading,
     error: resource.error,
     hasData: resource.data !== null,
@@ -558,11 +575,11 @@ export function SessionsPage({
             label="按工具筛选"
             value={provider}
             options={[
-              { value: 'all', label: '全部', count: counts?.all, testId: 'sessions-tool-all' },
+              { value: 'all', label: '全部', count: unknownCounts.size ? undefined : counts?.all, testId: 'sessions-tool-all' },
               ...visibleSessionToolOptions(providerOptions, installedProviders, counts, provider).map((option) => ({
                 value: option.value,
                 label: option.label,
-                count: counts && isProvider(option.value) ? counts[option.value] : undefined,
+                count: counts && isProvider(option.value) && !unknownCounts.has(option.value) ? counts[option.value] : undefined,
                 leading: <BrandIcon tool={option.value} size={16} />,
                 testId: `sessions-tool-${option.value}`,
               })),
@@ -608,7 +625,16 @@ export function SessionsPage({
         onReveal={(path) => api.revealExportedFile(path)}
         target={exportTarget}
       />
-      <Card padding="none">
+      {partial && (
+        <Notice
+          testId="sessions-read-failure"
+          tone="warn"
+          title={`${failed.map(providerName).join('、')} 的记录未能完整读取`}
+          body={resource.data?.items.length ? '只显示已读取的记录，总数未知。' : '暂时无法确定记录总数，请重新读取。'}
+          actions={<Button size="sm" loading={resource.loading} onClick={reloadRecords}>重新读取</Button>}
+        />
+      )}
+      {(!partial || Boolean(resource.data?.items.length)) && <Card padding="none">
         <ListState
           page="sessions"
           noun="记录"
@@ -618,7 +644,7 @@ export function SessionsPage({
           // 空状态说的是现在这份结果搜的那个词，不是框里还没停手的字。
           query={keyword}
           filtered={Boolean(keyword)}
-          retry={() => void reloadList()}
+          retry={reloadRecords}
           clear={() => setQuery('')}
           emptyDescription="通过首页打开工具后，对话记录将显示在此处。"
           searchTitle={searchContent ? `最近的对话中未找到「${keyword}」` : '未找到相关记录'}
@@ -729,9 +755,10 @@ export function SessionsPage({
           </table>
           </div>
         </ListState>
-      </Card>
+      </Card>}
       <Pagination
-        page={page}
+        partial={partial}
+        page={resource.data?.page ?? page}
         total={resource.data?.total ?? 0}
         failed={Boolean(resource.error)}
         onChange={setPage}

@@ -73,6 +73,15 @@ describe('home rescan fingerprint', () => {
     expect(rescanFingerprint(snapshot(), [{ ...pending, model: 'fixture-desktop-model' }])).not.toBe(before)
   })
 
+  it('includes both Antigravity cards and their shared source when comparing scans', () => {
+    const status = { supported: true, cliInstalled: false, desktopInstalled: false, configured: false }
+    const before = rescanFingerprint(snapshot(), [], status)
+    expect(rescanFingerprint(snapshot(), [], { ...status })).toBe(before)
+    for (const change of [{ cliInstalled: true }, { desktopInstalled: true }, { configured: true }, { official: true }, { external: true }, { incomplete: true }, { canRestore: true }] as const) {
+      expect(rescanFingerprint(snapshot(), [], { ...status, ...change })).not.toBe(before)
+    }
+  })
+
   it('notices a tool whose configured model changed', () => {
     const changed = snapshot()
     const before = rescanFingerprint(changed, [])

@@ -1,5 +1,4 @@
-/* 首页工具区与配置弹窗专属样式：全部使用 tokens.css 语义变量，零硬编码色值。
-   工具卡统一沿用 app.css 的 4 列 auto-fill 网格（minmax(220px, 1fr)），保持已安装/可安装上下分区纵缝对齐与 1280 宽紧挤卡片语义。 */
+/* 首页与配置弹窗。工具组使用 app.css 的弹性网格，保持厂商顺序。 */
 
 /* 深色模式下抬升首页近 7 天花费柱状图非今日柱对比度，避免融进暗底背景。 */
 :root[data-theme='dark'] .v2-home-week-bar > i {
@@ -18,55 +17,6 @@
   overflow: visible;
 }
 
-/* 首页 Hero 左右重心平衡：左卡纵向铺满并与右卡等高，空态时以精致内嵌微卡片消除 80px 死白空洞。 */
-.v2-home .v2-home-hero {
-  display: flex;
-  flex-direction: column;
-}
-
-.v2-home .v2-home-recent {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  padding: 6px 8px 10px;
-}
-
-.v2-home .v2-home-recent-empty.is-idle {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: 12px;
-  margin: 4px 10px 4px;
-  padding: 14px 16px;
-  border: 1px dashed var(--line-2);
-  border-radius: 10px;
-  corner-shape: squircle;
-  background: color-mix(in srgb, var(--panel-2) 55%, transparent);
-  color: var(--text-2);
-  font-size: var(--font-small);
-  line-height: 1.55;
-}
-
-.v2-home-recent-empty-icon {
-  flex: none;
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 9px;
-  corner-shape: squircle;
-  border: 1px solid var(--surface-hairline, var(--line));
-  background: var(--panel-solid);
-  color: var(--gold-tx);
-  box-shadow: var(--sh-1);
-}
-
-.v2-home-recent-empty-text {
-  min-width: 0;
-  color: var(--text-3);
-  text-wrap: pretty;
-}
 
 .v2-spotlight-surface::after,
 .v2-home-tool-grid .xm-tool-card::before {
@@ -83,7 +33,7 @@
   z-index: 1;
   background: radial-gradient(
     320px circle at var(--mx, 50%) var(--my, 0%),
-    color-mix(in srgb, var(--gold) 11%, transparent),
+    color-mix(in srgb, var(--gold) 4%, transparent),
     color-mix(in srgb, var(--text) 3.5%, transparent) 42%,
     transparent 72%
   );
@@ -92,7 +42,7 @@
 :root[data-theme='light'] .v2-spotlight-surface::after {
   background: radial-gradient(
     300px circle at var(--mx, 50%) var(--my, 0%),
-    color-mix(in srgb, var(--gold) 9.5%, transparent),
+    color-mix(in srgb, var(--gold) 5%, transparent),
     transparent 68%
   );
 }
@@ -110,7 +60,7 @@
   z-index: 0;
   background: radial-gradient(
     240px circle at var(--mx, 50%) var(--my, 0%),
-    color-mix(in srgb, var(--gold) 12%, transparent),
+    color-mix(in srgb, var(--gold) 4%, transparent),
     color-mix(in srgb, var(--text) 3%, transparent) 46%,
     transparent 74%
   );
@@ -119,7 +69,7 @@
 :root[data-theme='light'] .v2-home-tool-grid .xm-tool-card::before {
   background: radial-gradient(
     230px circle at var(--mx, 50%) var(--my, 0%),
-    color-mix(in srgb, var(--gold) 9%, transparent),
+    color-mix(in srgb, var(--gold) 4%, transparent),
     transparent 70%
   );
 }
@@ -134,18 +84,14 @@
 }
 
 /* 首页余额卡近 7 天花费区块：窄屏（960px–1440px）全 7 天标签零折行零裁切 + 全天悬浮/聚焦交互 Tooltip + 圆润柱顶与基线 */
-.v2-home .v2-home-week {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--surface-divider, var(--line));
-}
+
 
 .v2-home-week-stage {
   position: relative;
   display: flex;
   flex: 1;
-  flex-direction: column;
-  margin-top: 12px;
+  align-self: stretch;
+  min-width: 0;
 }
 
 .v2-home .v2-home-week-bars {
@@ -208,9 +154,8 @@
 }
 
 .v2-home .v2-home-week-day > span {
-  font-size: 11px;
+  font-size: var(--font-micro);
   line-height: 1.25;
-  letter-spacing: -0.02em;
   white-space: nowrap;
   overflow: visible;
   transition: color var(--motion-fast, 150ms) var(--ease-standard, ease);
@@ -310,44 +255,96 @@
   }
 }
 
-@media (max-width: 1120px) {
-  .v2-home .v2-home-balance {
-    padding-inline: 16px;
+.v2-home-recent-toggle {
+  display: none;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 5px;
+  border: none;
+  border-radius: 5px;
+  background: var(--panel-hover);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--font-small);
+  cursor: pointer;
+}
+.v2-home-recent-toggle:hover { background: var(--panel-2); }
+.v2-home-recent-toggle[aria-expanded='true'] svg { transform: rotate(180deg); }
+
+@media (max-height: 659px) {
+  .v2-content:has(.v2-home) { --v2-content-padding-top: 6px; }
+  .v2-page.v2-home { gap: 8px; }
+  .v2-home .v2-home-hero-main { padding: 12px 14px; gap: 12px; }
+  .v2-home .v2-home-hero-actions { margin-top: 11px; gap: 4px; }
+  .v2-home .v2-home-hero-actions > .xm-btn { padding-inline: 10px; }
+  .v2-home .v2-home-balance { padding: 9px 14px; }
+  .v2-home :is(.v2-home-hero, .v2-home-balance) { min-height: 142px; }
+  .v2-home .v2-home-week { margin-top: 4px; padding-top: 2px; gap: 8px; min-height: 0; max-height: 92px; }
+  .v2-home .v2-home-week-day { grid-template-rows: minmax(32px, 1fr) auto; }
+  .v2-home .v2-home-tools { gap: 6px; padding-top: 0; }
+  /* 最新一条直接续接。矮窗只按需展开其余两条，不在卡片内再套一个滚动区。 */
+  .v2-home-recent:not([data-empty]) { padding: 2px 8px; }
+  .v2-home-recent:has(.v2-home-recent-list) .v2-home-recent-head {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    gap: 12px;
+    padding: 0;
   }
+  .v2-home-recent:has(.v2-home-recent-list) h3 { display: none; }
+  .v2-home-recent-toggle { display: inline-flex; }
+  .v2-home-hero:has(.v2-home-recent-list) .v2-home-hero-copy > h2 { padding-right: 100px; }
+  .v2-home-hero:has(.v2-home-recent-toggle) .v2-home-hero-copy > h2 { padding-right: 190px; }
+  .v2-home-recent-list[data-expanded='false'] > :not(:first-child) { display: none; }
+  .v2-home-recent .v2-home-recent-row { min-height: 36px; }
+}
+/* 首页下方工具卡片精雕：版本号等宽对齐、来源胶囊与操作键等高（30px）、与上方 Hero 主 CTA 拉开层级避免视觉打架 */
+/* 详情按钮已有内边距。在四列布局先收回重复的间距，大字或较长的名称仍可换行。 */
+.v2-home-tool-grid .xm-tool-card-head {
+  gap: 4px;
 }
 
-/* 首页下方工具卡片精雕：版本号等宽对齐、来源胶囊与操作键等高（30px）、与上方 Hero 主 CTA 拉开层级避免视觉打架 */
+.v2-home-tool-grid .xm-tool-card-head > div {
+  margin-inline-start: 3px;
+}
+
+.v2-home-tool-grid .xm-tool-card-head :is(strong, small) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
 .v2-home-tool-grid .xm-tool-card-text {
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.01em;
 }
 
 .v2-home-tool-grid .xm-tool-card-foot {
-  padding-top: 10px;
-  border-top: 1px solid var(--surface-divider, var(--line));
+  padding-top: 7px;
+  border-top: 1px solid var(--surface-divider);
 }
 
 .v2-home .v2-source-chip {
-  height: var(--control-sm, 30px);
-  padding: 0 10px;
+  height: var(--control-sm);
+  padding: 0 8px;
   border-radius: var(--radius-input);
-  box-shadow: inset 0 0 0 1px var(--soft-line);
-  transition:
-    background var(--motion-fast, 150ms) var(--ease-standard, ease),
-    box-shadow var(--motion-fast, 150ms) var(--ease-standard, ease),
-    color var(--motion-fast, 150ms) var(--ease-standard, ease);
+  background: var(--panel-hover);
+  color: var(--text-2);
+  transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
 }
 
+
 .v2-home .v2-source-chip:hover:not(.is-static) {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--gold) 50%, var(--soft-line));
+  color: var(--text);
+  background: var(--panel-2);
 }
 
 @media not (forced-colors: active) {
   :root:not(.hc) .v2-home-tool-grid .xm-tool-card-actions > .xm-btn-primary:not([data-testid$='-recharge']) {
-    background: var(--btn-2-bg);
-    border-color: var(--btn-2-line);
+    background: var(--panel-2);
+    border-color: transparent;
     color: var(--text);
-    box-shadow: var(--control-secondary-shadow);
+    box-shadow: none;
     font-weight: 600;
   }
 

@@ -330,6 +330,8 @@ export interface NewApiAccountProfileDetail {
   usedQuota: number
   requestCount: number
   affCode: string | null
+  /** The separate referral read failed. Its placeholder counters must not be displayed or transferred. */
+  affiliateUnavailable?: boolean
   /** Number of users this account has referred -- shown on the 邀请 tab. */
   affCount: number
   /** Pending referral quota that can be transferred into wallet balance. */
@@ -363,6 +365,8 @@ export interface NewApiTopupInfo {
   minTopup: number
   amountOptions: number[]
   discounts: Record<string, number>
+  /** Historical checkout can price the listed tiers from this same read. Never reused for a later review. */
+  presetPayableAmounts?: Record<string, number>
   // Set only by accounts whose tiers are the amount paid: the balance credited is
   // amount × creditMultiplier. Absent = the tier is the amount credited (new-api).
   creditMultiplier?: number
@@ -1708,11 +1712,12 @@ function normalizeBillingPreference(value: unknown): NewApiBillingPreference {
     : 'subscription_first'
 }
 
-function paymentProvider(type: string): NewApiTopupPaymentMethod['provider'] {
+function paymentProvider(method: string): NewApiTopupPaymentMethod['provider'] {
+  const type = method.trim().toLowerCase()
   if (type === 'stripe') return 'stripe'
   if (type === 'creem') return 'creem'
   if (type === 'waffo') return 'waffo'
-  if (type === 'waffo_pancake') return 'waffo-pancake'
+  if (type === 'waffo_pancake' || type === 'waffo-pancake') return 'waffo-pancake'
   return 'epay'
 }
 
@@ -2026,8 +2031,8 @@ export function parseSubscription(payload: unknown): NewApiSubscription | null {
     planId,
     status: asString(subscription.status, '').slice(0, 32),
     source: asString(subscription.source, '').slice(0, 32),
-    amountTotal: finiteNumberFromWire(subscription.amount_total) ?? 0,
-    amountUsed: finiteNumberFromWire(subscription.amount_used) ?? 0,
+    amountTotal: finiteNumberFromWire(subscription.amount_total),
+    amountUsed: finiteNumberFromWire(subscription.amount_used),
     startedAt: unixSecondsToIso(subscription.start_time) ?? '',
     endsAt: unixSecondsToIso(subscription.end_time) ?? '',
     nextResetAt: unixSecondsToIso(subscription.next_reset_time),
@@ -2767,10 +2772,8 @@ export function knownCliKeyForRecord(
   return masked && masked === `sk-${secret.slice(0, 4)}**********${secret.slice(-4)}` ? known : null
 }
 
-// Step 2 of the CLI-key three-call flow (RECON 坑1): POST /api/token/ never
-// returns the new record's id, so it has to be found again by the unique
-// name buildCliKeyName() generated for it. A managed name is stable, so older
-// keys can share it: the one just created is the highest id.
+// Name-only lookup is for legacy list consumers. A name or a larger id cannot
+// establish ownership of the key a write just created (see issuedCliKey).
 export function findCliKeyIdByName(payload: unknown, name: string): number | null {
   let newest: number | null = null
   for (const entry of collectionEntries(payload)) {
@@ -2785,6 +2788,40 @@ export function findCliKeyIdByName(payload: unknown, name: string): number | nul
 export interface NewApiExistingCliKeyMatch {
   id: number
   name: string
+}
+
+// NEW usually returns only success on create. Keep the pre-write identity set,
+// never the secret. A delayed list or a refresh during reveal is a read retry.
+interface PendingCliIssue {
+  name: string
+  before: Set<number>
+  id?: number
+  unlimited: boolean
+  quota: number
+  expiry: number
+}
+
+function issuedCliKey(
+  records: unknown[], issue: PendingCliIssue, userId: number, group: string | undefined,
+): NewApiExistingCliKeyMatch {
+  const matches: NewApiExistingCliKeyMatch[] = []
+  for (const row of records) {
+    if (!isRecord(row) || row.name !== issue.name || (row.user_id !== undefined && row.user_id !== userId)) continue
+    const id = row.id
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0 || issue.before.has(id)
+      || (issue.id !== undefined && id !== issue.id)) continue
+    if (group) {
+      if (row.group !== group || row.status !== 1 || row.model_limits_enabled === true || asString(row.allow_ips, '').trim()) continue
+      // Some older lists omit the default unlimited/never-expiring fields.
+      // A non-default limit must always be positively confirmed.
+      if ((row.unlimited_quota ?? true) !== issue.unlimited || (!issue.unlimited && row.remain_quota !== issue.quota)
+        || (row.expired_time ?? -1) !== issue.expiry
+        || (issue.expiry !== -1 && issue.expiry <= Math.floor(Date.now() / 1000))) continue
+    }
+    matches.push({ id, name: issue.name })
+  }
+  if (matches.length !== 1) throw new Error('未能定位新记录，请刷新密钥列表后重试。本次不会重复创建。')
+  return matches[0]
 }
 
 const chatKeyNameSuffix = '对话'
@@ -3710,6 +3747,8 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
       const amount = validateTopupAmount(input.amount)
       const paymentMethod = input.paymentMethod.trim()
       if (!paymentMethod || paymentMethod.length > 64) throw new Error('支付方式格式错误')
+      // /api/user/pay 只接表单渠道。订阅的专用支付路径不能拿来给余额充值。
+      if (paymentProvider(paymentMethod) !== 'epay') throw new Error('当前支付渠道暂不支持余额充值。')
       const raw = await performRequest(
         ctx,
         topupPaymentPath,
@@ -3846,6 +3885,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     if (input.provider === 'epay') {
       const method = input.paymentMethod?.trim() ?? ''
       if (!method || method.length > 64) throw new Error('订阅支付方式格式错误')
+      if (paymentProvider(method) !== 'epay') throw new Error('订阅支付渠道与支付方式不匹配。')
       body.payment_method = method
     } else if (input.paymentMethod !== undefined) {
       throw new Error('当前订阅支付渠道不接受支付方式参数')
@@ -4137,8 +4177,11 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     if (!groups.some((entry) => entry.name === group)) throw new Error(`当前账号不可使用分组「${group}」`)
   }
 
-  const createKey = (input: NewApiAccountKeyCreateInput): Promise<void> => (
-    withSession(async (current) => {
+  const createKey = (input: NewApiAccountKeyCreateInput): Promise<void> => {
+    let submitted = false
+    return withSession(async (current) => {
+      // 续期只能重做写入前的查询。手建密钥可能故意同名，不能凭名字认领或重放。
+      if (submitted) throw new Error('密钥创建结果未确认，请先刷新密钥列表核对，避免重复创建。')
       const { name, group } = validateKeyEditorInput(input)
       await assertUsableGroup(current, group)
       const body = {
@@ -4148,6 +4191,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         unlimited_quota: input.unlimitedQuota,
         expired_time: input.expiredTime,
       }
+      submitted = true
       const raw = await performRequest(
         ctx,
         tokenCollectionPath,
@@ -4156,7 +4200,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
       )
       unwrapEnvelope(raw, '密钥创建', [current.accessToken])
     })
-  )
+  }
 
   const updateKey = (input: NewApiAccountKeyUpdateInput): Promise<void> => (
     withSession(async (current) => {
@@ -4398,14 +4442,17 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
       '工具密钥明文读取',
     )
     const keyData = unwrapEnvelope(keyRaw, '工具密钥明文读取', [current.accessToken])
+    if (isRecord(keyData) && ((keyData.id !== undefined && keyData.id !== match.id)
+      || (keyData.user_id !== undefined && keyData.user_id !== current.userId))) throw new Error('密钥记录已变化，请刷新后重试')
     const key = parseCliKeySecret(keyData)
     if (!key) throw new Error('工具密钥明文读取失败，请重试')
     return { id: match.id, name: match.name, key }
   }
 
-  const provisionCliKey = (input: NewApiProvisionCliKeyInput = {}): Promise<NewApiCliKeyResult> => (
-    withSession(async (current) => {
-      const requested = (input.name?.trim() || buildCliKeyName()).slice(0, 50)
+  const pendingIssues = new Map<string, PendingCliIssue>()
+  const provisionCliKey = (input: NewApiProvisionCliKeyInput = {}): Promise<NewApiCliKeyResult> => {
+    const requested = (input.name?.trim() || buildCliKeyName()).slice(0, 50)
+    return withSession(async (current) => {
       const group = input.group?.trim()
       // 新签的叫「用户名-分组」，AI 对话的再接「-对话」。命令行工具传的仍是这把 Key 以前的名字
       // （ipc.ts 靠它认是哪个工具）：以前签好的都叫它，认额度上限时两个名字一起认。对话传的是随机名，
@@ -4415,10 +4462,26 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         ? buildChatKeyName(current.profile.username, group)
         : buildAccountKeyName(current.profile.username, group))) || requested
       const names = name === requested || chat ? [requested] : [requested, name]
+      const slot = JSON.stringify([current.userId, group, chat, group && chat ? 'chat' : requested])
+      const verify = async (issue: PendingCliIssue, records: unknown[]): Promise<NewApiCliKeyResult> => {
+        assertCurrentOwner(current)
+        if (issue.unlimited !== (input.unlimitedQuota ?? true) || issue.quota !== (input.remainQuota ?? 0)
+          || issue.expiry !== (input.expiredTime ?? -1)) throw new Error('待核对的密钥额度或期限已变化，请先在密钥管理中核对。')
+        const match = issuedCliKey(records, issue, current.userId, group)
+        issue.id = match.id
+        const result = await revealCliKeyForSession(current, match)
+        assertCurrentOwner(current)
+        if (pendingIssues.get(slot) === issue) pendingIssues.delete(slot)
+        return result
+      }
+      let records: unknown[] = []
       if (group) {
         if (group.length > 128) throw new Error('CLI 密钥分组格式错误')
         await assertUsableGroup(current, group)
-        const records = await listAllTokenRecords(current)
+        records = (await listAllTokenRecords(current)).filter((row) => !isRecord(row)
+          || row.user_id === undefined || row.user_id === current.userId)
+        const pending = pendingIssues.get(slot)
+        if (pending) return verify(pending, records)
         // 两边只复用自己这一边签过的：对话认对话的名字；工具认它以前的固定名、「用户名-分组」，
         // 还有本软件以前给工具签的 xingmang-desktop-*。
         const reusable = chat
@@ -4454,20 +4517,33 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
         unlimited_quota: input.unlimitedQuota ?? true,
         expired_time: Number.isInteger(input.expiredTime) ? input.expiredTime : -1,
       }
+      // There is no idempotency token. Publish the intent before POST so
+      // concurrent callers, silent refresh and a manual retry all reconcile it.
+      const pending = pendingIssues.get(slot)
+      if (pending) return verify(pending, await listAllTokenRecords(current))
+      const issue: PendingCliIssue = {
+        name, unlimited: createBody.unlimited_quota, quota: createBody.remain_quota ?? 0, expiry: createBody.expired_time ?? -1,
+        before: new Set(records.flatMap((row) => isRecord(row) && typeof row.id === 'number' ? [row.id] : [])),
+      }
+      assertCurrentOwner(current)
+      pendingIssues.set(slot, issue)
       const createRaw = await performRequest(
         ctx,
         tokenCollectionPath,
         { method: 'POST', body: createBody, headers: authHeaders(current) },
         '工具密钥创建',
       )
-      unwrapEnvelope(createRaw, '工具密钥创建', [current.accessToken])
-
-      const id = findCliKeyIdByName(await listAllTokenRecords(current), name)
-      if (id === null) throw new Error('工具密钥已创建，但未能定位新记录，请重试')
-
-      return revealCliKeyForSession(current, { id, name })
+      // A definitive rejection leaves nothing to reconcile. A lost response,
+      // a 401 or a server error might have arrived *after* creation.
+      if ([400, 403, 422, 429].includes(createRaw.status)
+        || (createRaw.ok && isRecord(createRaw.payload) && createRaw.payload.success === false)) pendingIssues.delete(slot)
+      const created = unwrapEnvelope(createRaw, '工具密钥创建', [current.accessToken])
+      if (isRecord(created) && 'id' in created) {
+        issue.id = typeof created.id === 'number' && Number.isSafeInteger(created.id) && created.id > 0 ? created.id : -1
+      }
+      return verify(issue, await listAllTokenRecords(current))
     })
-  )
+  }
 
   // Deliberately does *not* go through withSession: this function IS
   // withSession's retry primitive (via performRefresh), so routing it back

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import { isDeepStrictEqual } from 'node:util'
+import { serializeMcpChange, writeMcpConnection, type McpWriteOptions } from './mcp-write'
 import * as TOML from '@iarna/toml'
 import { parse as parseYaml } from 'yaml'
 import { mapWithConcurrency } from './async-map'
@@ -120,7 +120,7 @@ export interface HttpMcpInput {
   headers?: Readonly<Record<string, string>>
 }
 
-export type AddMcpInput = StdioMcpInput | HttpMcpInput
+export type AddMcpInput = (StdioMcpInput | HttpMcpInput) & { replace?: boolean }
 
 /** 列给渲染层的 DTO，加上 Codex 原样给的条目；后者带着环境变量的值，只在主进程里用。 */
 interface McpServerList {
@@ -190,7 +190,9 @@ export type CodexInvoker = (
   options?: CodexInvocationOptions,
 ) => Promise<string>
 
-export interface CodexExtensionServiceOptions {
+export interface CodexExtensionServiceOptions extends McpWriteOptions {
+  /** 主进程额外核对工作目录中 CLI 看得到的项目和插件连接。 */
+  codexMcpLayer?: (name: string) => Promise<'absent' | 'user' | 'other'>
   userHome?: string
   codexHome?: string
   /** @deprecated Use userHome. */
@@ -1230,7 +1232,9 @@ export class CodexExtensionService {
   private readonly serializeConfigWrite: <T>(operation: () => Promise<T>) => Promise<T>
   private readonly cliInstalled: () => Promise<boolean>
 
+  private readonly mcpOptions: CodexExtensionServiceOptions
   constructor(options: CodexExtensionServiceOptions = {}) {
+    this.mcpOptions = options
     this.userHome = path.resolve(options.userHome ?? options.homeDirectory ?? os.homedir())
     this.codexHome = path.resolve(options.codexHome ?? path.join(this.userHome, '.codex'))
     this.repositoryRoot = this.normalizeRepositoryRoot(options.repositoryRoot)
@@ -1338,6 +1342,13 @@ export class CodexExtensionService {
   }
 
   async addMcpServer(input: AddMcpInput): Promise<McpServerDto[]> {
+    const root = this.repositoryRoot
+    const identity = this.mcpOptions.readMcpIdentity?.()
+    return serializeMcpChange('codex', () => this.addMcp(input, () =>
+      root === this.repositoryRoot && identity === this.mcpOptions.readMcpIdentity?.()))
+  }
+
+  private async addMcp(input: AddMcpInput, current: () => boolean): Promise<McpServerDto[]> {
     const name = assertSimpleName(input.name, 'MCP 名称')
     const argv = ['mcp', 'add', name]
     const sensitiveValues: string[] = []
@@ -1384,17 +1395,35 @@ export class CodexExtensionService {
       oauthRequested = Boolean(oauthClientId || oauthResource)
     }
 
-    if (headersRequested) {
-      // `codex mcp add` 没有请求头的开关（0.164.0 的 --help 只有 --url、--bearer-token-env-var 和 OAuth 那几项），
-      // 装没装 CLI 都照它自己的格式直接写 config.toml。OAuth 那两项只有命令当场登录时才用得上，这里写不进去。
-      if (oauthRequested) throw new Error('带请求头的连接无需填写 OAuth Client ID 和 OAuth Resource，请清空这两项后再添加。')
-      return this.addConfiguredMcpServer(name, entry)
-    }
-    if (!await this.cliInstalled()) {
-      // 这两项是 `codex mcp add` 当场去做 OAuth 登录时用的，config.toml 里没有对应的写法；界面上没装 CLI 时不给填。
-      if (oauthRequested) throw new Error('未安装 Codex CLI 时无法填写 OAuth Client ID 和 OAuth Resource，请先安装 Codex CLI。')
-      return this.addConfiguredMcpServer(name, entry)
-    }
+    if (headersRequested && oauthRequested) throw new Error('带请求头的连接无需填写 OAuth Client ID 和 OAuth Resource，请清空这两项后再添加。')
+    const cli = await this.cliInstalled()
+    if (!cli && oauthRequested) throw new Error('未安装 Codex CLI 时无法填写 OAuth Client ID 和 OAuth Resource，请先安装 Codex CLI。')
+    if (oauthRequested && input.replace) throw new Error('替换时无法保留 OAuth 登录步骤，请改用新名称添加。')
+    const layer = this.mcpOptions.codexMcpLayer
+    const result = await writeMcpConnection(this.mcpOptions, {
+      provider: 'codex', name, current, replace: input.replace, file: this.configPath,
+      visible: cli && layer ? () => layer(name) : undefined,
+    }, async () => {
+      if (cli && !headersRequested) return this.addNativeMcp(input, argv, sensitiveValues)
+      // 队列内同步创建。即使外部工具刚刚创建同名记录也不能替换。
+      mutateConfigToml(this.configPath, {
+        mutate: (config) => {
+          const servers = config.mcp_servers ?? {}
+          if (!isRecord(servers) || Object.hasOwn(servers, name)) throw new Error('已有同名连接或列表无法读取，请重新加载。')
+          config.mcp_servers = { ...servers, [name]: entry }
+          return true
+        },
+        editText: (source) => appendTomlText(source, { mcp_servers: { [name]: entry } }),
+      })
+      return this.listConfiguredMcpServers()
+    }, () => entry)
+    const reconciled = result ?? this.listConfiguredMcpServers()
+    if (!reconciled.some((server) => server.name === name)) throw new Error('MCP 配置写入后未通过 Codex 对账')
+    return reconciled
+  }
+
+  private async addNativeMcp(input: AddMcpInput, argv: string[], sensitiveValues: string[]): Promise<McpServerDto[]> {
+    const name = input.name
     try {
       await this.invoke(argv, { sensitiveValues, timeoutMs: 120_000 })
     } catch (error) {
@@ -1404,33 +1433,7 @@ export class CodexExtensionService {
       if (persisted && mcpServerMatchesInput(persisted, persistedEntry, input)) return servers
       throw withCommandOutput(error)
     }
-    const reconciled = await this.listMcpServers()
-    if (!reconciled.some((server) => server.name === name)) throw new Error('MCP 配置写入后未通过 Codex 对账')
-    return reconciled
-  }
-
-  /**
-   * 同名的整条换掉，和 `codex mcp add` 一样。原来那条单占表头时先整段拿掉、新的接在末尾，别的注释和排版不动；
-   * 只能整份重写时备份照留，这条通道回的是列表，带不出「注释可能丢失」那句。
-   */
-  private async addConfiguredMcpServer(name: string, entry: Record<string, unknown>): Promise<McpServerDto[]> {
-    await this.writeConfigToml({
-      mutate: (config) => {
-        if (!isRecord(config.mcp_servers)) config.mcp_servers = {}
-        const servers = config.mcp_servers as Record<string, unknown>
-        if (isDeepStrictEqual(servers[name], entry)) return false
-        servers[name] = entry
-        return true
-      },
-      editText: (source, before) => {
-        const existing = isRecord(before.mcp_servers) && name in before.mcp_servers
-        const base = existing ? removeTomlTableText(source, ['mcp_servers', name]) : source
-        return base === null ? null : appendTomlText(base, { mcp_servers: { [name]: entry } })
-      },
-    })
-    const reconciled = this.listConfiguredMcpServers()
-    if (!reconciled.some((server) => server.name === name)) throw new Error('MCP 配置写入后未通过 Codex 对账')
-    return reconciled
+    return this.listMcpServers()
   }
 
   private async removeConfiguredMcpServer(name: string): Promise<McpServerDto[]> {
@@ -1456,6 +1459,10 @@ export class CodexExtensionService {
   }
 
   async removeMcpServer(name: string): Promise<McpServerDto[]> {
+    return serializeMcpChange('codex', () => this.removeMcp(name))
+  }
+
+  private async removeMcp(name: string): Promise<McpServerDto[]> {
     assertSimpleName(name, 'MCP 名称')
     if (!await this.cliInstalled()) return this.removeConfiguredMcpServer(name)
     const before = await this.listMcpServers()
@@ -1540,6 +1547,7 @@ export class CodexExtensionService {
 
   async addPlugin(selector: string): Promise<PluginCatalogDto> {
     assertSelector(selector)
+    if (!await this.cliInstalled()) throw new Error('请先安装 Codex CLI，再添加插件。')
     await this.invoke(['plugin', 'add', selector, '--json']).catch((error: unknown) => {
       throw withCommandOutput(error)
     })
@@ -1587,6 +1595,7 @@ export class CodexExtensionService {
 
   async addMarketplace(input: AddMarketplaceInput): Promise<PluginCatalogDto> {
     const source = assertMarketplaceSource(input.source)
+    if (!await this.cliInstalled()) throw new Error('请先安装 Codex CLI，再添加插件市场。')
     const argv = ['plugin', 'marketplace', 'add', source]
     const ref = assertOptionalValue(input.ref, 'Git Ref')
     if (ref) argv.push('--ref', ref)

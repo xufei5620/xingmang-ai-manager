@@ -358,6 +358,27 @@ describe('window close coordination', () => {
     expect(options.quit).toHaveBeenCalledOnce()
   })
 
+  it('defers an update if new work starts during the final save and allows a later explicit quit', async () => {
+    let started = false
+    const installDownloadedUpdate = vi.fn()
+    const onUpdateDeferred = vi.fn()
+    const { lifecycle, options } = fixture({
+      confirmQuit: async (): Promise<QuitConfirmation> => 'install-update', installDownloadedUpdate, onUpdateDeferred,
+      watchUpdateWork: () => {
+        const known = started
+        return () => started && !known
+      },
+      flushWindowState: async () => { started = true },
+    })
+    expect(await lifecycle.requestQuit()).toBe('cancelled')
+    expect(lifecycle.isQuitting).toBe(false)
+    expect(onUpdateDeferred).toHaveBeenCalledOnce()
+    expect(options.quit).not.toHaveBeenCalled()
+    expect(installDownloadedUpdate).not.toHaveBeenCalled()
+    expect(await lifecycle.requestQuit()).toBe('quit-requested')
+    expect(installDownloadedUpdate).toHaveBeenCalledOnce()
+  })
+
   it('installs the downloaded update before quitting when the user takes the offer', async () => {
     const installDownloadedUpdate = vi.fn()
     const { options, lifecycle } = fixture({

@@ -109,3 +109,13 @@ describe('parseManagedCliConfigurationInput', () => {
       .toThrow('请逐个确认需要替换的工具配置')
   })
 })
+
+it('limits subscription checks to a valid account, automatic merge and a bounded group filter', () => {
+  const input = { providers: ['claude'], subscriptionCheck: { kind: 'activate', userId: 17, group: 'Claude 包月' } }
+  expect(parseManagedCliConfigurationInput(input)).toMatchObject(input)
+  for (const extra of [{ intent: 'explicit' }, { mode: 'reset' }, { mode: 'repair' }, { keepKeys: ['claude'] },
+    ...[{ userId: -1 }, { userId: '17' }, { kind: 'restore' }, { kind: 'other' }, { group: 'x'.repeat(129) }, { group: 'a\nb' }]
+      .map(change => ({ subscriptionCheck: { ...input.subscriptionCheck, ...change } }))]) {
+    expect(() => parseManagedCliConfigurationInput({ ...input, ...extra })).toThrow('订阅核对参数无效')
+  }
+})

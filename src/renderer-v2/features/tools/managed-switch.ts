@@ -24,13 +24,13 @@ export interface ManagedSwitchConfirmation {
 }
 
 /**
- * 确认框里的三句话，照 yoyo 2026-10-04 点过头的原话（另一颗按钮是 Confirm 默认的「取消」）。
+ * 提前说明原生版本的移除时机、不可取消阶段和恢复方式。
  * 「工具配置、账号数据和历史记录会保留」与卸载确认框是同一句：卸载只删程序本身。
  */
 export function managedSwitchConfirmation(version: string): ManagedSwitchConfirmation {
   return {
     title: '是否改用星芒安装的 Claude Code？',
-    body: `本机的 Claude Code 由官方安装器安装，星芒无法直接更新。点击「改用星芒安装」后，星芒将先卸载原版本，再安装 ${version}。工具配置、账号数据和历史记录将保留，之后可在星芒中一键更新。`,
+    body: `本机的 Claude Code 由官方安装器安装，星芒无法直接更新。星芒将先下载并校验安装包，再卸载原版本并安装 ${version}。工具配置、账号数据和历史记录将保留，卸载开始后不能取消，若安装失败，原版本无法自动恢复。请在首页重新安装，或使用官方安装器。`,
     okLabel: '改用星芒安装',
   }
 }

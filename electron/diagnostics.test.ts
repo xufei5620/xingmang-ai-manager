@@ -1599,6 +1599,17 @@ describe('diagnostics', () => {
       expect(folderOnly?.details?.fix).toBeUndefined()
     })
 
+    it('does not flag the managed Grok directory or offer to remove a different one', async () => {
+      const home = temporaryHome()
+      const input = dependencies(home)
+      input.env = { GROK_HOME: path.join(home, '.grok') }
+      expect(overrideItem(await runDiagnostics(input))?.state).toBe('pass')
+      input.env = { GROK_HOME: path.join(home, 'another') }
+      const item = overrideItem(await runDiagnostics({ ...input, platform: 'win32' }))
+      expect(item?.state).toBe('fail')
+      expect(item?.details?.fix).toBeUndefined()
+    })
+
     it('names the variables it found without ever reading their values', async () => {
       const home = temporaryHome()
       const input = dependencies(home)
@@ -1649,11 +1660,12 @@ describe('diagnostics', () => {
       expect(JSON.stringify(item)).not.toMatch(/must-not-leak|gateway\.example\.com/)
     })
 
-    // 这两个在沙箱里实测会让 CLI 绕开写入的配置（diagnostics-override-checks.ts 的 breaksAccount），
+    // 这些在沙箱里实测会让 CLI 绕开写入的配置（diagnostics-override-checks.ts 的 breaksAccount），
     // 用户在终端里跑就连不上当前账号，所以是待处理，开机提示也会数它。
     it.each([
       ['ANTHROPIC_API_KEY', 'sk-must-not-leak', 'Claude Code'],
       ['CLAUDE_CONFIG_DIR', '/must-not-leak/claude', 'Claude Code'],
+      ['GROK_HOME', '/must-not-leak/grok', 'Grok CLI'],
     ])('treats %s as a finding to handle because it takes the CLI off the current account', async (name, value, tool) => {
       const home = temporaryHome()
       const input = dependencies(home)
@@ -1825,11 +1837,12 @@ describe('diagnostics', () => {
 
         const details = overrideItem(await runDiagnostics(macosInput(home)))?.details
 
-        expect(details).toMatchObject({ count: 7 })
+        expect(details).toMatchObject({ count: 8 })
         expect(Object.entries(details ?? {}).filter(([key]) => key.startsWith('variable')).map(([, label]) => label)).toEqual([
           'ANTHROPIC_API_KEY（Claude Code，在 ~/.zshrc）',
           'CLAUDE_CONFIG_DIR（Claude Code，在 ~/.zshrc）',
           ...claudePlatformSwitches.map((name) => `${name}（Claude Code，在 ~/.zshrc）`),
+          'GROK_HOME（Grok CLI，在 ~/.zshrc）',
         ])
       })
 
@@ -2000,8 +2013,8 @@ describe('diagnostics', () => {
             checked.push(`${name} ${mode}`)
           }
         }
-        // ANTHROPIC_API_KEY、CLAUDE_CONFIG_DIR 和改走云厂商的五个开关，各三种账号。
-        expect(checked).toHaveLength(21)
+        // ANTHROPIC_API_KEY、CLAUDE_CONFIG_DIR、GROK_HOME 和改走云厂商的五个开关，各三种账号。
+        expect(checked).toHaveLength(24)
       })
     })
 

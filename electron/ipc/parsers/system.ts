@@ -1,6 +1,6 @@
 // 窗口、诊断、更新、检测、Node.js 安装、渲染层报错和「复制给客服」这几条通道的入参。
 import type { DiagnosticsRunOptions } from '../../diagnostics'
-import type { ExternalClientScanOptions } from '../../external-client-contract'
+import { isActiveExternalToolId, type ExternalClientScanOptions } from '../../external-client-contract'
 import { isFeedbackMessageType } from '../../feedback-message'
 import { isRecord } from '../../input-guards'
 import type { AppUninstallRequest, FeedbackMessageCopyRequest, NodeRuntimeInstallRequest, RendererActivity, RendererLogLevel, RendererRestartWork, UpdateInstallOptions, WindowsRestartOptions } from '../../ipc-contract'
@@ -71,11 +71,11 @@ export function parseExternalClientScanOptions(value: unknown): ExternalClientSc
   if (value === undefined) return {}
   if (!isRecord(value) || Object.keys(value).some((key) => key !== 'cachedOnly' && key !== 'only')
     || (value.cachedOnly !== undefined && typeof value.cachedOnly !== 'boolean')
-    || (value.only !== undefined && value.only !== 'workbuddy')
+    || (value.only !== undefined && !isActiveExternalToolId(value.only))
     // 上次的结果是每家一条的整份，只看一家是现看：两样一起要说不通。
     || (value.cachedOnly === true && value.only !== undefined)) throw new Error('客户端检测参数格式错误')
   if (value.cachedOnly === true) return { cachedOnly: true }
-  return value.only === 'workbuddy' ? { only: 'workbuddy' } : {}
+  return value.only === undefined ? {} : { only: value.only }
 }
 
 export function parseNodeRuntimeInstallRequest(value: unknown): NodeRuntimeInstallRequest {

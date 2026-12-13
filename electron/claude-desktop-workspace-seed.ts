@@ -173,12 +173,13 @@ async function regularFileSize(filePath: string): Promise<number | null> {
 }
 
 /**
- * 一个文件在 Claude 眼里是什么状态：ready（解开的那份在、版本号对，跟它的判法一样逐字比）、cached（缓存的压缩包
+ * 一个文件在 Claude 眼里是什么状态：ready（解开的那份非空，清单有原始大小时还要一致，版本号逐字比）、cached（缓存的压缩包
  * 在、大小对、版本号对，它下次要用会自己解开）、missing。
  */
-export async function inspectClaudeDesktopWorkspaceFile(bundleDirectory: string, file: Pick<ClaudeDesktopVmFile, 'name' | 'size'>, sha: string, paths: path.PlatformPath = path): Promise<'ready' | 'cached' | 'missing'> {
+export async function inspectClaudeDesktopWorkspaceFile(bundleDirectory: string, file: Pick<ClaudeDesktopVmFile, 'name' | 'size'> & Partial<Pick<ClaudeDesktopVmFile, 'rawSize'>>, sha: string, paths: path.PlatformPath = path): Promise<'ready' | 'cached' | 'missing'> {
   const filePaths = claudeDesktopWorkspaceFilePaths(bundleDirectory, file.name, paths)
-  if (await regularFileSize(filePaths.raw) !== null && await readMarker(filePaths.rawOrigin) === sha) return 'ready'
+  const size = await regularFileSize(filePaths.raw)
+  if (size !== null && size > 0 && (file.rawSize == null || size === file.rawSize) && await readMarker(filePaths.rawOrigin) === sha) return 'ready'
   if (await regularFileSize(filePaths.cache) === file.size && await readMarker(filePaths.cacheOrigin) === sha) return 'cached'
   return 'missing'
 }

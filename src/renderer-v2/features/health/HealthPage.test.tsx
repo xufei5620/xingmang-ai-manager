@@ -54,6 +54,19 @@ describe('HealthPage connection check request guard and background work', () => 
     expect(applied).toEqual([['claude:ok']])
   })
 
+  it('discards an old connection result after a configuration revision without running a new probe', async () => {
+    const { markDiagnosticsStale } = await import('../app/environment-status')
+    const pending = deferred<string[]>()
+    const collect = vi.fn(() => pending.promise)
+    const apply = vi.fn()
+    const running = createConnectionsLoader({ collect, apply }).load()
+    markDiagnosticsStale()
+    pending.resolve(['stale'])
+    await running
+    expect(apply).not.toHaveBeenCalled()
+    expect(collect).toHaveBeenCalledTimes(1)
+  })
+
   it('drops an in-flight connection check when the account session changes', async () => {
     const applied: string[][] = []
     const inFlight = deferred<string[]>()

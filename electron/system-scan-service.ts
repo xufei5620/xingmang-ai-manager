@@ -29,7 +29,7 @@ import { desktopUpdateFields } from './codex-desktop-service'
 import { cleanCommandOutput, commandEnvironment, runCommand, trustedCommandEnvironment } from './command-runner'
 import { readCodexAuthTokens } from './config-files'
 import { fetchGrokStableVersion } from './grok-update'
-import { resolveLinuxGrokInstalledVersion } from './linux-grok'
+import { readLinuxGrokNpmVersion, resolveLinuxGrokInstalledVersion } from './linux-grok'
 import { isCommandLineToolsShimBacked, isMacOsCommandLineToolsShim } from './macos-command-line-tools'
 import { DarwinCliProvenanceError } from './macos-code-signing'
 import { ensureDarwinGrokAgentLink, readDarwinGrokSelectionVersion, resolveDarwinGrokCanonicalSelection } from './macos-grok'
@@ -164,6 +164,7 @@ export function parseGrokLocalVersion(input: string): string | null {
 }
 
 interface GrokLocalVersionOptions {
+  npmInstallation?: Pick<CliInstallation, 'packageRoot' | 'packageVersion'>
   platform?: NodeJS.Platform
   homeDirectory?: string
   managedDirectory?: string | null
@@ -220,8 +221,11 @@ export async function readGrokLocalVersionForExecutable(
   }
   if (platform === 'linux') {
     // npm 的 postinstall 不写 version.json，版本在 ~/.grok/bin/grok 指向的文件名里（Linux 版拆分 ③）。
-    const version = resolveLinuxGrokInstalledVersion(options.homeDirectory ?? os.homedir(), executablePath)
+    const home = options.homeDirectory ?? os.homedir()
+    const version = resolveLinuxGrokInstalledVersion(home, executablePath)
     if (version) return version
+    const npm = options.npmInstallation
+    if (npm?.packageRoot) return readLinuxGrokNpmVersion(home, executablePath, npm.packageRoot, npm.packageVersion ?? null)
   }
   const executableDirectory = path.dirname(executablePath)
   const candidates = new Set<string>([
@@ -1033,7 +1037,9 @@ export function createSystemScanService(context: ServiceContext, dependencies: S
         // npm 装的那份（客户自己的 npm 前缀）打开时不走这条核对，读不出版本也照样能打开。
         unrecognized = installation.source === 'native' && probe.unrecognized
       } else if (provider === 'grok') {
-        version = await readGrokLocalVersionForExecutable(installation.commandPath)
+        version = await readGrokLocalVersionForExecutable(installation.commandPath, {
+          npmInstallation: platform === 'linux' && installation.source === 'npm' ? installation : undefined,
+        })
       }
       if (provider === 'grok') {
         if (platform === 'darwin') {
@@ -1423,7 +1429,7 @@ export function createSystemScanService(context: ServiceContext, dependencies: S
   // 四家 CLI 的 --version），CPU 与磁盘被挤满，整轮反而更慢，别的程序也跟着卡。
   // 起子进程的探测一次最多跑这么多个；网络位置这类只发请求的不占名额。
   const probeQueue = new BoundedOperationQueue({ maxActive: scanProbeConcurrency, maxQueued: 64 })
-  function limitedProbe<T>(probe: () => Promise<T>): Promise<T> {
+  async function limitedProbe<T>(probe: () => Promise<T>): Promise<T> {
     return probeQueue.enqueue(() => probe()).promise
   }
 
@@ -1435,27 +1441,43 @@ export function createSystemScanService(context: ServiceContext, dependencies: S
       officialChatGptCache = null
       forgetPreferredNodeDirectories()
     }
-    const [nodeResult, npmResult, pythonResult, gitResult, codexDesktopResult, networkResult, officialChatGptResult] = await Promise.allSettled([
-      limitedProbe(inspectNode),
-      limitedProbe(() => inspectTool('npm')),
-      limitedProbe(inspectPython),
-      limitedProbe(inspectGit),
-      limitedProbe(() => inspectCodexDesktopUpdate(forceRefresh)),
-      inspectNetworkLocation(forceRefresh),
-      inspectOfficialChatGptAccount(forceRefresh),
+    const revision = installationQueue.revision
+    function assertCurrentInstallation() {
+      if (installationQueue.revision !== revision) throw new Error('安装状态已变化，请重新检测')
+    }
+    // npm 与全局目录共用一个进程名额。目录一就绪就排入各 CLI，不等桌面更新、网络和 Python。
+    const nodeProbe = limitedProbe(inspectNode)
+    const npmProbe = limitedProbe(async () => {
+      const [result] = await Promise.allSettled([inspectTool('npm')])
+      const npm = buildToolStatusFromSettled(result)
+      const [root] = await Promise.allSettled([resolveServiceNpmGlobalRoot(npm.path)])
+      return { npm, root }
+    })
+    const local = npmProbe.then(async ({ npm, root }) => {
+      const cliProbes = await Promise.allSettled(activeProviderIds.map(id => limitedProbe(async () => {
+        if (root.status === 'rejected') throw root.reason
+        return inspectCliTool(id, npm.path, root.value)
+      })))
+      return { npm, cliProbes }
+    })
+    const [others, { npm, cliProbes }] = await Promise.all([
+      Promise.allSettled([
+        nodeProbe,
+        limitedProbe(inspectPython),
+        limitedProbe(inspectGit),
+        limitedProbe(() => inspectCodexDesktopUpdate(forceRefresh)),
+        inspectNetworkLocation(forceRefresh),
+        inspectOfficialChatGptAccount(forceRefresh),
+      ]),
+      local,
     ])
-    // 单个探测异常不再丢弃整份快照；失败项降级为可区分的「检测失败」状态
+    assertCurrentInstallation()
+    const [nodeResult, pythonResult, gitResult, codexDesktopResult, networkResult, officialChatGptResult] = others
     const node = buildToolStatusFromSettled(nodeResult)
-    const npm = buildToolStatusFromSettled(npmResult)
     const python = buildToolStatusFromSettled(pythonResult)
     const git = buildToolStatusFromSettled(gitResult)
     const codexDesktop = buildDesktopAppStatusFromSettled(codexDesktopResult)
     const network = buildNetworkLocationStatusFromSettled(networkResult)
-    const npmGlobalRoot = await resolveServiceNpmGlobalRoot(npm.path)
-    // 单个 CLI 探测异常不能伪装成“未安装”，否则维护页会自动勾选并重装。
-    const cliProbes = await Promise.allSettled(
-      activeProviderIds.map((id) => limitedProbe(() => inspectCliTool(id, npm.path, npmGlobalRoot))),
-    )
     const cliResults: ToolStatus[] = cliProbes.map(buildCliToolStatusFromSettled)
     // 老版本装的工具旁边还留着 .ps1 启动文件；每次打开软件后的第一轮检测顺手清掉，
     // 只动文件、不起 PowerShell，也不等它。Mac 上这一轮给以前装过、还没补终端设置的
@@ -1494,6 +1516,7 @@ export function createSystemScanService(context: ServiceContext, dependencies: S
       latestVersionBudgetMs,
       latestVersionBudget,
     )
+    assertCurrentInstallation()
     const scanSettings = store.read()
     const updateHistory = cliUpdateHistory.read()
     const scannedAt = Date.now()
@@ -1516,6 +1539,7 @@ export function createSystemScanService(context: ServiceContext, dependencies: S
       await store.update({ version: 2, codexDesktopInstallDisabled: false })
     }
 
+    assertCurrentInstallation()
     return {
       checkedAt: new Date().toISOString(),
       network,

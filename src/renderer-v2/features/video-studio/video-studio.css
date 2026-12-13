@@ -1,4 +1,13 @@
-/* 视频剪辑页：三张卡（想法、分镜、拼成一条视频），照 v4 普通内容页的卡片写法；原型没有这一页。 */
+/* 想法、分镜、合成。各段在普通文档流里，窄窗仍能看到预览和自己的操作。 */
+.video-studio { counter-reset: studio-step; }
+.video-studio .xm-card { box-shadow: none; border-color: transparent; min-width: 0; }
+.video-studio .xm-card-head { counter-increment: studio-step; height: auto; }
+.video-studio .xm-card-head h2 { min-width: 0; flex: none; max-width: 48%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.video-studio .xm-card-head h2::before { content: counter(studio-step, decimal-leading-zero); margin-right: 10px; color: var(--gold-tx); font-variant-numeric: tabular-nums; font-size: var(--font-small); }
+.video-studio .xm-card-head > div:first-child { flex: 1; align-items: center; }
+.video-studio .xm-card-actions { flex: none; }
+.video-studio-export { margin-top: 16px; min-width: 0; scroll-margin-top: 10px; border-radius: var(--radius-card); }
+.video-studio-export:focus-visible, .video-studio-result:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .video-studio-idea { display: grid; gap: 11px; }
 .video-studio-idea-summary { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .video-studio [data-testid='video-idea']:has(.video-studio-idea-collapse.is-collapsed) > .xm-card-head { border-bottom-color: transparent; }
@@ -23,33 +32,45 @@
 .video-studio-music-name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .video-studio-music-name svg { flex: none; color: var(--text-3); }
 .video-studio-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 12px; }
-.video-studio-hint { color: var(--text-3); font-size: 12px; line-height: 1.5; }
-/* 银金扫光文字（ShinyText）：用于「AI 正在编写分镜…」、逐镜生成与本机合成进行中状态。 */
-.video-studio-shiny-text { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; background-image: linear-gradient(110deg, var(--text-2) 0%, var(--text-2) 32%, var(--gold) 46%, var(--text) 52%, var(--gold-tx) 58%, var(--text-2) 72%, var(--text-2) 100%); background-size: 240% 100%; background-position: 100% 0; -webkit-background-clip: text; background-clip: text; color: transparent; animation: video-studio-shiny-sweep 2.4s linear infinite; }
+.video-studio-hint { color: var(--text-2); font-size: var(--font-small); line-height: 1.5; }
+.video-studio-shiny-text { display: inline-flex; align-items: center; gap: 6px; color: var(--gold-tx); font-weight: 500; }
 .video-studio-plan-status { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 99px; background: var(--soft); box-shadow: inset 0 0 0 1px var(--soft-line); font-size: 12.5px; line-height: 1.4; }
 .video-studio-plan-status > svg { flex: none; color: var(--gold); }
-@keyframes video-studio-shiny-sweep { 0% { background-position: 100% 0; } 100% { background-position: -140% 0; } }
-.video-studio-shots { display: grid; gap: 10px; margin: 0 0 12px; padding: 0; list-style: none; container-type: inline-size; }
-/* 右边那一列按最宽的「重新生成」+ 三个小按钮留出宽度，已生成、没生成、用现成片段的几张卡输入框一样宽。 */
-.video-studio-shot { display: grid; grid-template-columns: 128px minmax(0, 1fr) minmax(208px, auto); gap: 14px; padding: 12px; border-radius: 10px; corner-shape: squircle; background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); transition: box-shadow var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard); }
-.video-studio-shot:hover { box-shadow: inset 0 0 0 1px var(--line-2); }
-.video-studio-shot[data-status='generating'] { box-shadow: inset 0 0 0 1px var(--soft-line); }
-@container (max-width: 640px) {
-  .video-studio-shot { grid-template-columns: minmax(0, 1fr); }
-  .video-studio-shot-side { flex-direction: row; align-items: center; justify-content: space-between; }
+.video-studio-overview, .video-studio-overview > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.video-studio-overview { justify-content: space-between; margin: -6px 0 8px; font-size: var(--font-small); color: var(--text-2); }
+.video-studio-overview strong { font-variant-numeric: tabular-nums; color: var(--text); }
+.video-studio-caution { color: var(--warn-tx); }
+.video-studio-failed { color: var(--bad-tx); }
+.video-studio-shots { display: grid; gap: 4px; margin: 0 0 12px; padding: 0; list-style: none; }
+.video-studio-shot {
+  display: grid; align-content: start; grid-template-columns: clamp(114px, 22%, 156px) minmax(0, 1fr);
+  grid-template-rows: auto 1fr; gap: 8px 16px; min-width: 0; padding: 14px 10px;
+  border-top: 1px solid var(--surface-divider); border-radius: 8px;
+  transition: background-color var(--motion-fast) var(--ease-standard);
 }
-.video-studio-shot[data-status='failed'] { box-shadow: inset 0 0 0 1px var(--bad-soft); }
-.video-studio-shot-body { display: grid; align-content: start; gap: 8px; min-width: 0; }
-.video-studio-shot-body textarea { resize: vertical; }
-.video-studio-shot-side { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }
-.video-studio-shot-tools { display: flex; align-items: center; gap: 2px; }
+.video-studio-shot:focus-within { background: var(--panel-hover); box-shadow: inset 3px 0 var(--gold); }
+.video-studio-shot[data-status='generating'] { background: var(--info-bg); }
+.video-studio-shot[data-status='failed'] { box-shadow: inset 3px 0 var(--bad); }
+.video-studio-shot-side { display: grid; grid-template-columns: 100%; justify-items: center; gap: 7px; min-width: 0; }
+.video-studio-frame-info { display: flex; flex-wrap: wrap; justify-content: center; gap: 0 6px; white-space: nowrap; color: var(--text-2); text-align: center; font-size: var(--font-small); font-variant-numeric: tabular-nums; }
+.video-studio-frame-info:empty { display: none; }
+.video-studio-shot-body { display: grid; grid-column: 2; grid-row: 1 / 3; align-content: start; gap: 8px; min-width: 0; }
+.video-studio-shot-body textarea { resize: vertical; min-height: calc(2lh + 16px); }
+.video-studio-shot-tools { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-content: start; justify-items: center; gap: 4px 0; }
+.video-studio-shot-tools > [data-testid^='video-shot-generate-'] { grid-column: 1 / -1; width: 100%; }
+@media (height < 660px) {
+  .video-studio .xm-card-head { min-height: 40px; padding: 4px 10px; }
+  .video-studio .xm-card-body { padding: 10px; }
+  .video-studio-shot { padding: 10px 6px; gap: 6px 10px; }
+  .video-studio-shot-body { gap: 6px; }
+}
 .video-studio-shot-image { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 /* 时长和剪头剪尾三个下拉并排、不撑满整行：选项最长是「1.5 秒」「不剪」「15 秒」。1100 宽的窗口三个也排得下一行。 */
 .video-studio-shot-length { display: flex; flex-wrap: wrap; gap: 8px 12px; }
 .video-studio-shot-length .xm-field { flex: 0 0 auto; min-width: 100px; }
 .video-studio-shot-image-preview { position: relative; flex: none; width: 40px; height: 26px; overflow: hidden; border-radius: 4px; background: var(--soft); box-shadow: inset 0 0 0 1px var(--soft-line); }
 .video-studio-shot-image-preview img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-.video-studio-shot-error { margin: 0; color: var(--bad-tx); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.video-studio-shot-error { margin: 0; padding: 6px 10px; border-radius: 6px; background: var(--bad-soft); color: var(--bad-tx); font-size: var(--font-body); line-height: 1.6; overflow-wrap: anywhere; }
 /* 「AI 生成图片」的出图框（融合第 4 步）：画面、参考图、型号和那一排出图选项。 */
 .video-studio-draw { display: grid; gap: 12px; min-width: 0; }
 .video-studio-draw textarea { resize: vertical; }
@@ -62,17 +83,22 @@
 .video-studio-draw-reference > .xm-btn { position: absolute; top: 2px; right: 2px; background: var(--panel-solid); }
 /* 靠左、把两个按钮挤到右边：跟 business.css 的 .v2-dialog-footer-start 同一个意思，工作台单独摆着（没带那份样式）时也成立。 */
 .video-studio-draw-cost { min-width: 0; margin-right: auto; color: var(--text-3); font-size: 12px; line-height: 1.5; }
-/* 页面里放不了视频（主窗口不开 media-src），片段用第一帧缩略图代表，点了交给系统播放器。 */
-.video-studio-thumb { position: relative; display: grid; place-items: center; width: 128px; height: 80px; padding: 0; overflow: hidden; border: 0; border-radius: 8px; corner-shape: squircle; background: var(--soft); box-shadow: inset 0 0 0 1px var(--soft-line); color: var(--text-3); cursor: pointer; }
+/* 预览按钮按素材比例缩放，宽度和高度都受限；无封面时保留镜头编号。 */
+.video-studio-thumb {
+  position: relative; display: grid; place-items: center; aspect-ratio: var(--shot-ratio);
+  width: min(100%, 152px * var(--shot-ratio)); min-height: 0; height: auto;
+  padding: 0; overflow: hidden; border: 0; border-radius: 8px; corner-shape: squircle;
+  background: var(--win); box-shadow: inset 0 0 0 1px var(--line-2); color: var(--text-3); cursor: pointer;
+}
 .video-studio-thumb.is-empty, .video-studio-thumb.is-still { cursor: default; }
-.video-studio-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.video-studio-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .video-studio-thumb > svg { position: relative; box-sizing: content-box; padding: 6px; border-radius: 50%; background: color-mix(in srgb, var(--bg) 72%, transparent); color: var(--text); opacity: 0.9; }
 .video-studio-thumb > b { position: absolute; left: 6px; top: 6px; min-width: 18px; padding: 1px 5px; border-radius: 4px; background: color-mix(in srgb, var(--bg) 72%, transparent); color: var(--text); font-size: 11px; font-weight: 600; line-height: 16px; text-align: center; }
 .video-studio-thumb.is-empty > b { position: static; background: transparent; color: var(--text-3); font-size: 18px; }
 .video-studio-thumb:hover:not(.is-empty) > svg { opacity: 1; }
 .video-studio-progress { margin-top: 14px; }
-.video-studio-result { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin-top: 16px; padding-top: 16px; box-shadow: inset 0 1px 0 var(--line); }
-.video-studio-result .video-studio-thumb { width: 160px; height: 100px; }
+.video-studio-result { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin-top: 16px; padding: 14px; background: var(--panel-2); border-radius: 10px; }
+.video-studio-result .video-studio-thumb { max-width: 180px; }
 .video-studio-result-copy { display: grid; gap: 4px; min-width: 0; flex: 1 1 200px; }
 .video-studio-result-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
 .video-studio-result-copy small { color: var(--text-3); font-size: 12px; }
@@ -105,14 +131,12 @@
 .video-studio-sample-top > strong { font-size: 12.5px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .video-studio-sample-top > small { flex: none; color: var(--gold-tx, var(--gold)); font-size: 11px; font-weight: 500; }
 .video-studio-sample > p { margin: 0; color: var(--text-2); font-size: 11.5px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-@media (max-width: 960px) {
-  .video-studio-step-list, .video-studio-sample-grid { grid-template-columns: minmax(0, 1fr); }
-}
-[data-window-idle='true'] .video-studio-shiny-text { animation-play-state: paused; }
+.video-studio-step-list, .video-studio-sample-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr)); }
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(.video-studio-idea-collapse, .video-studio-sample, .video-studio-shot) { transition: none; transform: none; }
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .video-studio-shiny-text { animation: none; background: none; -webkit-background-clip: border-box; background-clip: border-box; color: var(--gold-tx); }
 :root:is(.hc, [data-contrast='high']) .video-studio-shiny-text { animation: none; background: none; -webkit-background-clip: border-box; background-clip: border-box; color: var(--text); }
 @media (prefers-reduced-motion: reduce) {
+  .video-studio-idea-collapse, .video-studio-sample, .video-studio-shot { transition: none; }
   .video-studio-shiny-text { animation: none; background: none; -webkit-background-clip: border-box; background-clip: border-box; color: var(--gold-tx); }
 }
 @media (forced-colors: active) {

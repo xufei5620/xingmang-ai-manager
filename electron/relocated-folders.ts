@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { isDarwinForeignWritablePath } from './darwin-path-trust'
 import { isLinuxForeignWritablePath } from './linux-path-trust'
-import { sameLocalPathIdentity } from './path-identity'
+import { sameLocalPathIdentity, verifyOrdinaryWindowsChain } from './path-identity'
 
 /**
  * Relocated user folders (「C 盘搬家」, `mklink /J`, a symlinked home on macOS).
@@ -172,6 +172,16 @@ export function configureRelocatedFolderAccess(
   return activePolicy
 }
 
+// The lexical test only narrows eligibility. It never proves ownership or
+// replaces either the relocation or the independent post-resolution walk.
+export function verifyPlainProfilePath(resolved: string, observations?: Map<string, fs.BigIntStats>): boolean {
+  if (process.platform !== 'win32' || activePolicy?.acceptsTarget !== acceptsWindowsRelocationTarget
+    || activePolicy.homeDirectories.length !== 1) return false
+  const home = activePolicy.homeDirectories[0]
+  if (!home || (resolved !== home && !resolved.startsWith(home + '\\'))) return false
+  return verifyOrdinaryWindowsChain(resolved, observations)
+}
+
 type ComponentState =
   | { kind: 'missing' }
   | { kind: 'plain' }
@@ -215,6 +225,7 @@ export function resolveRelocatedPath(
 ): string {
   const resolved = path.resolve(targetPath)
   if (!policy || policy.homeDirectories.length === 0) return resolved
+  if (policy === activePolicy && verifyPlainProfilePath(resolved)) return resolved
   const parsed = path.parse(resolved)
   const segments = resolved.slice(parsed.root.length).split(path.sep).filter(Boolean)
   let lexical = parsed.root

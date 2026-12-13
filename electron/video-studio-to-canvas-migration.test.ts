@@ -96,7 +96,7 @@ afterEach(() => {
 })
 
 describe('convertVideoStudioProjectToCanvasWorkflow', () => {
-  it('converts a v1 video-studio project losslessly into a valid PersistedWorkflowV2 preserving every critical billing and editing field', () => {
+  it('converts a v1 video-studio project into a valid PersistedWorkflowV2 preserving every critical billing and editing field', () => {
     const converted = convertVideoStudioProjectToCanvasWorkflow(sampleV1Project(), '咖啡馆清晨短片')
     expect(converted.shotCount).toBe(2)
 
@@ -119,7 +119,7 @@ describe('convertVideoStudioProjectToCanvasWorkflow', () => {
       durationSeconds: 4.4,
       sourceDurationSeconds: 5.4,
       trimInSeconds: 0.5,
-      trimOutSeconds: 0.5,
+      trimOutSeconds: 4.9,
       linkMode: 'slot-preserving',
       gain: 0.3,
       muted: false,
@@ -136,7 +136,7 @@ describe('convertVideoStudioProjectToCanvasWorkflow', () => {
       durationSeconds: 5,
       sourceDurationSeconds: 6,
       trimInSeconds: 1,
-      trimOutSeconds: 0,
+      trimOutSeconds: 6,
       requestId: 'req-shot-b',
       unrecorded: true,
       transitionOut: { kind: 'fade-black', durationSeconds: 0.8 },
@@ -169,6 +169,36 @@ describe('convertVideoStudioProjectToCanvasWorkflow', () => {
       'shot-video-2:video-generate',
       'studio-music:audio-input',
     ])
+  })
+
+  it('keeps real source points, never invents media length and does not extend short cuts', () => {
+    const convert = (durationSeconds: unknown, trimStart: unknown, trimEnd: unknown) => convertVideoStudioProjectToCanvasWorkflow({
+      settings: { secondsPerShot: 8 }, shots: [{ id: 'one', clip: { assetId: vidId1, durationSeconds }, trimStart, trimEnd }],
+    }, '短片').sequence.clips[0]
+    expect(convert(6, 1, 2)).toMatchObject({ sourceDurationSeconds: 6, trimInSeconds: 1, trimOutSeconds: 4, durationSeconds: 3 })
+    expect(convert(6, 1, undefined)).toMatchObject({ trimOutSeconds: 6, durationSeconds: 5 })
+    expect(convert(0.3, 0.1, 0)).toMatchObject({ trimOutSeconds: 0.3, durationSeconds: 0.2 })
+    expect(convert(1.2, 0.7, 0.3)).toMatchObject({ trimOutSeconds: 0.9, durationSeconds: 0.2 })
+    for (const invalid of [undefined, null, 0, -1, NaN, Infinity, '6', 0.001, 86_401]) {
+      expect(() => convert(invalid, 0, 0)).toThrow()
+    }
+    for (const invalid of [-1, '1', NaN, Infinity, 5.801, 6, 7]) {
+      expect(() => convert(6, invalid, 0)).toThrow()
+      expect(() => convert(6, 0, invalid)).toThrow()
+    }
+    const pending = convertVideoStudioProjectToCanvasWorkflow({ shots: [{ seconds: 5, requestId: 'req-a' }] }, '待生成').sequence.clips[0]
+    expect(pending).toMatchObject({ requestId: 'req-a', durationSeconds: 5 })
+    expect(pending).not.toHaveProperty('sourceDurationSeconds')
+  })
+
+  it('refuses forged normalized fields, missing media ids and conflicting first frames at the IPC boundary', () => {
+    for (const shot of [
+      { imageAssetId: imgId }, { image: { assetId: imgId }, imageAssetId: vidId2 }, { image: { assetId: '../file' } },
+      { image: { assetId: imgId, url: 'file:///bad' } }, { clip: { assetId: 'bad' } }, { trimEnd: 1 },
+      { clip: { assetId: vidId1, durationSeconds: 6 }, trimOutSeconds: 2 },
+    ]) {
+      expect(() => parseOpenVideoProjectInCanvasInput({ projectKey: 'p1', name: '旧工程', project: { shots: [shot] } })).toThrow()
+    }
   })
 
   it('sanitizes path-like labels so converted workflows always pass parseCanvasProjectWorkflow', () => {
@@ -206,16 +236,16 @@ describe('createVideoStudioToCanvasOpener', () => {
     const projects = new CanvasProjectStore(projectsRoot)
     const openCanvasProject = vi.fn(async () => true)
     const opener = createVideoStudioToCanvasOpener({
-      projects,
+      projects, isCurrent: () => true, assets: { resolveOwnedFilePath: async () => 'unused' },
       defaultProjectsDirectory: () => defaultRoot,
       openCanvasProject,
     })
 
-    const result = await opener(userId, {
+    const result = await opener(userId, parseOpenVideoProjectInCanvasInput({
       projectKey: 'proj-1',
       name: '咖啡馆清晨短片',
       project: sampleV1Project(),
-    })
+    }))
 
     expect(result).toMatchObject({
       projectName: '咖啡馆清晨短片',
@@ -233,21 +263,50 @@ describe('createVideoStudioToCanvasOpener', () => {
     expect(fs.readFileSync(legacyFile, 'utf8')).toBe(legacyPayload)
   })
 
+  it('checks ownership before creating folders and rolls back a stale save on the original store', async () => {
+    const projects = new CanvasProjectStore(temporaryRoot('migration-scoped-'))
+    const defaultRoot = path.join(temporaryRoot('migration-scoped-docs-'), 'canvas')
+    const input = parseOpenVideoProjectInCanvasInput({ projectKey: 'p1', name: '旧工程', project: sampleV1Project() })
+    let current = true
+    const openCanvasProject = vi.fn(async () => true)
+    const resolveOwnedFilePath = vi.fn(async (_owner: number, id: string) => {
+      if (id === musicId) throw new Error('unowned')
+      return 'unused'
+    })
+    const opener = createVideoStudioToCanvasOpener({
+      projects, assets: { resolveOwnedFilePath }, isCurrent: () => current,
+      defaultProjectsDirectory: () => defaultRoot, openCanvasProject,
+    })
+    await expect(opener(userId, input)).rejects.toThrow('当前账号')
+    expect(resolveOwnedFilePath).toHaveBeenCalledWith(7, musicId, 'audio')
+    expect(fs.existsSync(defaultRoot)).toBe(false)
+    resolveOwnedFilePath.mockResolvedValue('unused')
+    const save = projects.save.bind(projects)
+    vi.spyOn(projects, 'save').mockImplementationOnce(async (...args) => {
+      const saved = await save(...args)
+      current = false
+      return saved
+    })
+    await expect(opener(userId, input)).rejects.toThrow('账号已切换')
+    expect(await projects.list(userId)).toEqual([])
+    expect(openCanvasProject).not.toHaveBeenCalled()
+  })
+
   it('rolls back the created project and folder atomically if saving or opening fails', async () => {
     const projectsRoot = temporaryRoot('xingmang-mig-rb-projects-')
     const defaultRoot = path.join(temporaryRoot('xingmang-mig-rb-docs-'), '星芒画布')
     const projects = new CanvasProjectStore(projectsRoot)
     const opener = createVideoStudioToCanvasOpener({
-      projects,
+      projects, isCurrent: () => true, assets: { resolveOwnedFilePath: async () => 'unused' },
       defaultProjectsDirectory: () => defaultRoot,
       openCanvasProject: vi.fn(async () => { throw new Error('窗口打开失败') }),
     })
 
-    await expect(opener(userId, {
+    await expect(opener(userId, parseOpenVideoProjectInCanvasInput({
       projectKey: 'proj-rb',
       name: '失败回滚工程',
       project: sampleV1Project(),
-    })).rejects.toThrow('窗口打开失败')
+    }))).rejects.toThrow('窗口打开失败')
 
     expect(await projects.list(userId)).toEqual([])
     expect(fs.existsSync(path.join(defaultRoot, '失败回滚工程'))).toBe(false)

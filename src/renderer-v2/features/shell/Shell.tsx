@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FocusEvent, type MouseEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type MouseEvent, type ReactNode, type RefObject } from 'react'
 import { ArrowRight, ArrowUpRight, Bell, CircleHelp, CreditCard, Download, Gauge, Images, LogOut, Moon, PanelLeft, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Sun, Zap, type LucideIcon } from 'lucide-react'
 import { AnimatedMoney, AnimatePresence, Button, Coachmark, Dialog, Input, Logo, ShinyText, Tooltip, focusable, m, resolveMotionSpring } from '../../ui'
 import { shellNavigation, shellTour, type ShellNavigationEntry } from '../../registry/shell'
@@ -14,6 +14,7 @@ import { balanceRunwayMeter, balanceRunwayText, type BalanceRunway } from '../ap
 import { readLocalPreference, writeLocalPreference } from '../app/preferences'
 import { rowFocusEvent } from '../app/row-focus'
 import { isBackShortcut } from '../app/useAppNavigation'
+import type { RelayToolRouteStatus } from '../tools/route-label'
 import type { RendererRestartWork, SystemSnapshot } from '../../../../electron/ipc-contract'
 import { activeRestartWork, subscribeBackgroundWork } from '../../background-work'
 import type { PackageSite } from '../../../../electron/package-site'
@@ -23,7 +24,6 @@ import { OfflineBanner } from './OfflineBanner'
 import { offlineActionMessage } from './online-status'
 import { useOnlineStatus } from './useOnlineStatus'
 import { commandGroupLabels, searchCommands, type CommandAction, type CommandResult, type CommandTool } from './command-search'
-import { tutorialTopicsFor } from '../../registry/tutorials'
 import { shortcutTools } from '../../registry/tools'
 import { accelerationBonusSeconds, isAccelerationBonusCode, type AccelerationRedemptionResult } from '../../../../electron/acceleration-contract'
 
@@ -79,6 +79,8 @@ interface Adapter {
   tools?: readonly CommandTool[]
   openTool?(id: string): void
   installTool?(id: string): void
+  scanTools?(): void
+  manualTool?(id: string): void
   configureTool?(id: string): void
   redeemAccelerationCode?(code: string): Promise<AccelerationRedemptionResult | null>
 }
@@ -105,6 +107,7 @@ interface ShellProps {
   /** Observed network location, refreshed after a connection change. */
   network?: SystemSnapshot['network']
   networkRefreshing?: boolean
+  toolRouteStatus?: RelayToolRouteStatus
   /** 游戏加速连着时的线路名；状态栏网络那一项写「加速中 · 线路名」。缺省 = 没在加速。 */
   accelerationLine?: string
   /** 手机遥控 Codex 有渠道开着：状态栏亮「手机遥控中」，点了去设置里那张卡。缺省 = 没开。 */
@@ -313,7 +316,63 @@ function useNarrowWindow() {
   return narrow
 }
 
-export function Shell({ activePage, accountTab, account, platform, packageSite, adapter, theme, environment, balance, version, update, updateEntry, network, networkRefreshing = false, accelerationLine, remoteActive = false, installedCount, updatableCount = 0, unread, announcementOpen = false, banner, notification, tourOpen, onTourClose, children }: ShellProps) {
+// 商品上新、分镜和聊天共用正文。由外壳量一次整摞提示，来回切换时不重复订阅。
+function useToastClearance(viewport: RefObject<HTMLElement | null>, active: boolean) {
+  useLayoutEffect(() => {
+    const main = viewport.current
+    if (!active || !main || typeof MutationObserver === 'undefined') return
+    const stack = document.querySelector<HTMLElement>('.xm-toasts')
+    if (!stack) return
+    let disposed = false
+    let queued = false
+    let inDialog = false
+    let height = 0
+    const clear = () => {
+      height = 0
+      main.style.removeProperty('--v2-toast-height')
+      main.style.removeProperty('--v2-dialog-toast-height')
+    }
+    const measure = () => {
+      if (disposed) return
+      const next = stack.childElementCount ? Math.ceil(stack.getBoundingClientRect().height) : 0
+      // 弹窗只在新提示可能遮住标题时让位。提示先到期也别把确认按钮挪到鼠标下。
+      if (next === height || (inDialog && next < height)) return
+      height = next
+      if (height) main.style.setProperty(inDialog ? '--v2-dialog-toast-height' : '--v2-toast-height', `${height}px`)
+      else clear()
+    }
+    // 侧栏收放时外壳已按正文外框重新定位提示，避免同时观察两者的尺寸形成循环。
+    const observer = new MutationObserver(measure)
+    const sync = () => {
+      queued = false
+      if (disposed) return
+      clear()
+      inDialog = Boolean(document.querySelector('dialog[open]'))
+      if (inDialog) observer.disconnect()
+      else observer.observe(stack, { childList: true, subtree: true, characterData: true })
+      measure()
+    }
+    // 原生弹窗打开后提示移到窗口顶端。等这一轮开关落定，包括嵌套弹窗和卸载时的 close()。
+    const onToggle = (event: Event) => {
+      if (event.target instanceof HTMLDialogElement && !queued) {
+        queued = true
+        queueMicrotask(sync)
+      } else if (inDialog && event.target === stack && (event as ToggleEvent).newState === 'open') queueMicrotask(measure)
+    }
+    document.addEventListener('beforetoggle', onToggle, true)
+    window.addEventListener('resize', measure)
+    sync()
+    return () => {
+      disposed = true
+      observer.disconnect()
+      window.removeEventListener('resize', measure)
+      document.removeEventListener('beforetoggle', onToggle, true)
+      clear()
+    }
+  }, [active, viewport])
+}
+
+export function Shell({ activePage, accountTab, account, platform, packageSite, adapter, theme, environment, balance, version, update, updateEntry, network, networkRefreshing = false, toolRouteStatus, accelerationLine, remoteActive = false, installedCount, updatableCount = 0, unread, announcementOpen = false, banner, notification, tourOpen, onTourClose, children }: ShellProps) {
   const { offline } = useOnlineStatus()
   const [tourStep, setTourStep] = useState(0)
   useEffect(() => { if (tourOpen) setTourStep(0) }, [tourOpen])
@@ -415,13 +474,30 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
       rootStyle.removeProperty('--v2-notification-offset')
     }
   }, [notification])
-  const commandPrefix = parseCommandPrefix(query)
-  const rawResults = searchCommands(commandPrefix.term, {
-    accountTabVisible: adapter.accountTabVisible, pageVisible: adapter.pageVisible, settingsItemVisible: adapter.settingsItemVisible,
-    theme: adapter.toggleTheme ? theme : undefined, signedIn: account.signedIn && Boolean(adapter.logout), tools: adapter.tools,
-  }, tutorialTopicsFor(platform, packageSite))
-  const results = prepareCommandPaletteResults(rawResults, query, recentPagesRef.current)
-  const bonusAction = Boolean(commandPrefix.mode === 'all' && adapter.redeemAccelerationCode && isAccelerationBonusCode(query))
+  const commandPrefix = command ? parseCommandPrefix(query) : null
+  const bonusAction = Boolean(commandPrefix?.mode === 'all' && adapter.redeemAccelerationCode && isAccelerationBonusCode(query))
+  const searchChapters = Boolean(commandPrefix?.mode === 'all' && commandPrefix.term && !bonusAction)
+  const [chapters, setChapters] = useState<typeof import('../../registry/tutorials') | null>(null)
+  const [chaptersFailed, setChaptersFailed] = useState(false)
+  // 本地全文按需载入。页面、工具和操作立即可用，后到的教程只追加在最后，不抢焦点。
+  useEffect(() => {
+    if (!searchChapters || chapters || chaptersFailed) return
+    let current = true
+    void import('../../registry/tutorials').then(
+      (registry) => { if (current) setChapters(registry) },
+      () => { if (current) setChaptersFailed(true) },
+    )
+    return () => { current = false }
+  }, [searchChapters, chapters, chaptersFailed])
+  const term = commandPrefix?.term
+  const results = useMemo(() => {
+    if (term === undefined || bonusAction) return []
+    const rawResults = searchCommands(term, {
+      accountTabVisible: adapter.accountTabVisible, pageVisible: adapter.pageVisible, settingsItemVisible: adapter.settingsItemVisible,
+      theme: adapter.toggleTheme ? theme : undefined, signedIn: account.signedIn && Boolean(adapter.logout), tools: adapter.tools,
+    }, searchChapters ? chapters?.tutorialTopicsFor(platform, packageSite) : undefined)
+    return prepareCommandPaletteResults(rawResults, query, recentPagesRef.current)
+  }, [term, query, bonusAction, adapter, theme, account.signedIn, searchChapters, chapters, platform, packageSite])
   const resultCount = bonusAction ? 1 : results.length
   useEffect(() => () => { bonusFlight.current = null }, [])
   // 结果比列表高时，用方向键选到下面的项或搜索词改变时同步滚动到当前选中项。
@@ -432,7 +508,7 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     commandEpoch.invalidate()
     setCommand(true); setQuery(''); setSelection(0); setBonusFeedback(null)
   }
-  function closeCommand() { commandEpoch.invalidate(); setCommand(false) }
+  function closeCommand() { commandEpoch.invalidate(); setCommand(false); setQuery(''); setChaptersFailed(false) }
   function openResult(item: CommandResult) {
     closeCommand()
     if (item.action === 'check') { if (adapter.startCheck) adapter.startCheck(); else adapter.navigate?.('health') }
@@ -440,6 +516,8 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     else if (item.action === 'help') adapter.openHelp?.()
     else if (item.action === 'logout') adapter.logout?.()
     else if (item.action === 'openTool' && item.tool) adapter.openTool?.(item.tool)
+    else if (item.action === 'scanTool') adapter.scanTools?.()
+    else if (item.action === 'manualTool' && item.tool) adapter.manualTool?.(item.tool)
     else if (item.action === 'installTool' && item.tool) adapter.installTool?.(item.tool)
     else if (item.action === 'configureTool' && item.tool) adapter.configureTool?.(item.tool)
     else adapter.navigate?.(item.page, item.section)
@@ -485,7 +563,7 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
   const accountNote = account.email ?? (account.signedIn ? undefined : '登录后自动配密钥')
   const runway = account.signedIn ? account.runway ?? null : null
   const runwayLine = balanceRunwayText(runway)
-  const lowBalance = Boolean(runway?.low)
+  const lowBalance = Boolean(runway?.low && !runway.subscriptionOnly && !runway.cappedByExpiry)
   const emptyBalance = runway?.empty === true
   const balanceFailed = account.signedIn && Boolean(account.balanceError) && !account.balanceLoading
   const accountLabel = account.signedIn
@@ -551,13 +629,15 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     }
     measure()
     const observer = new ResizeObserver(measure)
-    observer.observe(element)
+    // 通知只改变滚动区的内侧空间，不改变正文外框的位置。
+    observer.observe(element, { box: 'border-box' })
     return () => {
       observer.disconnect()
       root.style.removeProperty('--v2-content-top')
       root.style.removeProperty('--v2-content-left')
     }
   }, [])
+  useToastClearance(viewport, activePage === 'home' || activePage === 'chat')
   function skipToContent(event: MouseEvent<HTMLAnchorElement>) {
     // 不改地址栏的 hash：只把焦点交给正文区，和切页时的落点一致。
     event.preventDefault()
@@ -662,6 +742,10 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
   }
   const pageLabel = pageRegistry.find((page) => page.id === activePage)?.label
   const accountTabLabel = activePage === 'account' ? accountTabs.find((tab) => tab.value === accountTab)?.label : undefined
+  const routeWarning = toolRouteStatus?.outage ? '工具线路异常' : toolRouteStatus?.serverSwitching ? '工具线路切换中' : ''
+  const locationText = networkRefreshing ? '正在检测网络位置…' : accelerationLine ? `加速中 · ${accelerationLine}` : networkStatusLabel(network)
+  const networkText = routeWarning ? routeWarning + (accelerationLine ? ' · 加速中' : '') : locationText
+  const networkTitle = networkRefreshing ? '正在检测当前网络出口' : network?.error ? '网络位置未知' : networkLocationLabel(network)
   const environmentLabel = offline ? '网络未连接' : environment?.label ?? '环境待检测'
   const environmentDot = offline ? ' is-bad' : environment?.tone === 'ok' ? ' is-ok' : environment?.tone === 'warn' ? ' is-warn' : ''
   // 历史账号没有用户名时是邮箱，状态栏放不下会省略，悬停看全文（#1133 第 3 条）。
@@ -769,22 +853,22 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
           {/* 断网时只说「没网」，不再写一句「网络正常」。网络位置的全文（国家和 IP）在悬停说明里。
               加速中点它进「设置 › 网络加速」（v4 原型），不再是刷新网络位置；后台正测着位置时也点得动（#1104 第 10 条）。 */}
           {!offline && <button type="button" className="v2-network-location network-location" data-testid="shell-network-location"
-            aria-label={accelerationLine ? `加速中 · ${accelerationLine}，查看网络加速` : '刷新网络位置'} aria-busy={networkRefreshing}
+            aria-label={routeWarning ? `${networkText}，${accelerationLine ? '查看网络加速' : '刷新网络位置'}` : accelerationLine ? `加速中 · ${accelerationLine}，查看网络加速` : '刷新网络位置'} aria-busy={networkRefreshing}
             disabled={accelerationLine ? !adapter.navigate : networkRefreshing || !adapter.refreshNetwork}
-            title={networkRefreshing ? '正在检测当前网络出口' : `${network?.error ?? networkLocationLabel(network)}；${accelerationLine ? '点击查看网络加速' : '点击刷新网络位置'}`}
+            title={`${routeWarning ? routeWarning + '；本机在线；' : ''}${networkTitle}；${routeWarning && accelerationLine ? accelerationLine + '；' : ''}${accelerationLine ? '点击查看网络加速' : '点击刷新网络位置'}`}
             onClick={accelerationLine ? () => adapter.navigate?.('acceleration') : adapter.refreshNetwork}>
-            <span aria-live="polite">{networkRefreshing ? '正在检测网络位置…' : accelerationLine ? `加速中 · ${accelerationLine}` : networkStatusLabel(network)}</span>
+            <span aria-live="polite">{networkText}</span>
           </button>}
           {remoteActive && <button type="button" className="v2-status-remote" onClick={() => adapter.navigate?.('remote')} disabled={!adapter.navigate} title="遥控已开启，点击查看或关闭" data-testid="statusbar-remote"><i className="v2-dot is-accent" />遥控中</button>}
           <span className="v2-status-spacer" />
-          {installedCount !== undefined && <button type="button" onClick={() => adapter.navigate?.('home')} data-testid="statusbar-tools">已装 {installedCount} 个工具</button>}
+          {installedCount !== undefined && <button type="button" title="查看工具列表" onClick={() => adapter.navigate?.('home', 'tools')} data-testid="statusbar-tools">已装 {installedCount} 个工具</button>}
           <button type="button" className={`v2-status-version${update ? ' has-update' : ''}`} onClick={update === 'ready' ? adapter.installUpdate ?? adapter.openUpdates : adapter.openUpdates} data-testid="statusbar-version">{versionLabel}</button>
         </footer>
         {notification && <div ref={notificationRef} className="v2-notification">{notification}</div>}
       </div>
     </div>
     {/* 没有标题行（读屏照样念「搜索或跳转」）；框顶钉在窗口约六分之一处，打字时不跳。 */}
-    {command && <Dialog open headless title={commandTitle} onClose={closeCommand} width={640} initialFocus={searchRef} testId="command-palette">
+    {commandPrefix && <Dialog open headless title={commandTitle} onClose={closeCommand} width={640} initialFocus={searchRef} testId="command-palette">
       <div className="v2-command-search">
         <Search size={17} aria-hidden="true" />
         {commandPrefix.mode !== 'all' && (
@@ -850,7 +934,9 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
           </div>
         })}</div>
       {bonusFeedback && <p role={bonusFeedback.error ? 'alert' : 'status'} data-testid="command-acceleration-feedback">{bonusFeedback.text}</p>}
-      {!resultCount && <div className="v2-command-empty">
+      {searchChapters && !chapters && !resultCount
+        ? <p role="status" className="v2-command-empty">{chaptersFailed ? '教程未能加载，请关闭搜索后重试。' : '正在搜索教程…'}</p>
+        : !resultCount && <div className="v2-command-empty">
         <p role="status">{`未找到与「${(commandPrefix.term || query.trim()).slice(0, 40)}」相关的内容`}</p>
         {adapter.searchTutorial && (commandPrefix.term || query.trim()) && <Button size="sm" icon={Search} onClick={searchTutorial} testId="command-search-tutorial">{`在教程中搜索「${(commandPrefix.term || query.trim()).slice(0, 40)}」`}</Button>}
       </div>}
@@ -859,6 +945,7 @@ export function Shell({ activePage, accountTab, account, platform, packageSite, 
     {/* 导览只在首页放（#1104 第 12 条）：第二步讲的是首页的工具卡片，开在别的页上只能指着侧栏的「首页」念卡片的说明。
         引导里点了「前往对话」「前往充值」就先不出来，等回到首页再放，不把人从刚选的那一页拽走；放到一半去了别的页也先收起，回首页接着放。 */}
     <Coachmark open={Boolean(tourOpen && !command && activePage === 'home')} target={tour.target} placement={'placement' in tour ? tour.placement : undefined}
+      control={'control' in tour ? tour.control : undefined} fallbackBody={'fallbackBody' in tour ? tour.fallbackBody : undefined}
       body={typeof tour.body === 'string' ? tour.body : platform === 'mac' ? tour.body.mac : tour.body.win} label={`界面导览，第 ${tourStep + 1} 步`}
       step={tourStep + 1} count={shellTour.length} onNext={() => tourStep + 1 === shellTour.length ? onTourClose?.() : setTourStep((value) => value + 1)} onClose={() => onTourClose?.()} testId="shell-guide-tip" />
   </div>

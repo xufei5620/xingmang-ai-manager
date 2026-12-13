@@ -543,7 +543,7 @@ export function SettingsPage({
     [api],
   )
   // quiet：导入时设置只是其中一半，存好了由导入那句一起说，不另弹「已保存」。
-  const update = async (patch: Omit<SettingsUpdate, 'version'>, options?: { quiet?: boolean }) => {
+  const update = async (patch: Omit<SettingsUpdate, 'version'>, options?: { quiet?: boolean; failure?: (error: unknown) => Error }) => {
     closeBehaviorRefresher.invalidate()
     pendingRef.current += 1
     setPending((value) => value + 1)
@@ -556,6 +556,7 @@ export function SettingsPage({
       }
       return true
     } catch (error) {
+      if (options?.failure) throw options.failure(error)
       setSaveError(errorMessage(error))
       return false
     } finally {
@@ -574,53 +575,64 @@ export function SettingsPage({
   // 导入的长期嘱咐有工具没写上：「工具管理」那一格下面照样列出是哪家、为什么，保存按钮可以直接再点（第三轮复查第 7 条）。
   const [standingInstructionsMissed, setStandingInstructionsMissed] = useState<{ lines: string[] } | null>(null)
   // 对话先导入：它更可能出错，出错时设置还没动。作品最后导：最慢，也最可能缺空间，前面的不受它影响。
+  const transfers = useLatestRequest()
+  useEffect(() => api.onAccountSessionChanged(() => {
+    transfers.invalidate()
+    setImportAsk(null)
+    setExportAsk(null)
+  }), [api, transfers])
   const applyImport = async (
     preview: DataTransferImportPreview,
     conversations: Conversation[],
     overwrite: boolean,
   ) => {
+    const current = transfers.capture()
     const videoProjects = preview.videoProjects ?? []
-    const { added, updated, skipped, videosAdded, videosSkipped } = chatTransfer
-      ? await chatTransfer.importConversations(conversations, readChatPhrases(preview.phrases), videoProjects)
-      : { added: 0, updated: 0, skipped: 0, videosAdded: 0, videosSkipped: 0 }
+    const incoming = readChatPhrases(preview.phrases)
+    const { added, updated, skipped, videosAdded, videosSkipped, phrases } = chatTransfer
+      ? await chatTransfer.importConversations(conversations, incoming, videoProjects)
+      : { added: 0, updated: 0, skipped: 0, videosAdded: 0, videosSkipped: 0, phrases: undefined }
+    if (!current()) return null
     const patch = overwrite
       ? settingsPatchFrom(preview.settings, preview.conflictingSettings)
       : settingsPatchFrom(preview.settings)
     // 「匿名使用统计」不在 settings.json，走和那个开关同一条路写（X-3）；拿不到系统设置就不碰它。
     const anonymousUsage = systemApi ? anonymousUsageFrom(preview, overwrite) : undefined
-    const settingsFailed = () =>
-      new Error(
-        added
-          ? `已导入 ${added} 个对话，但设置保存失败，请再次点击「导入」`
-          : '设置保存失败，请再次点击「导入」',
-      )
-    if (patch && !(await update(patch, { quiet: true }))) throw settingsFailed()
+    const savedParts = [
+      added && `${added} 个对话`, phrases?.added && `${phrases.added} 条常用语`, videosAdded && `${videosAdded} 条视频`,
+    ].filter(Boolean)
+    const receipt = savedParts.length ? `已导入 ${savedParts.join('、')}，但` : ''
+    // 同一条错误带上已经落盘的部分，避免页顶单独的设置错误盖住导入结果。
+    const settingsFailed = (error: unknown) => {
+      const detail = errorMessage(error)
+      return new Error(`${receipt}设置保存失败。${detail === '设置保存失败' ? '' : detail + ' '}请再次点击「导入」。`, { cause: error })
+    }
+    if (patch) await update(patch, { quiet: true, failure: settingsFailed })
+    if (!current()) return null
     // 主题：有系统界面设置时，开机用哪套颜色看的是那边的主题偏好（platform-api.ts 的 bindPlatformAppearance），
     // settings.json 里那一项只是跟着它；只写设置文件的话当下变了色，重开又变回原来的（D24）。再走一遍主题卡片那条路。
     const theme = systemApi ? patch?.theme : undefined
     if (systemApi && (theme || anonymousUsage !== undefined)) {
       try {
         if (theme) setSystemState(await systemApi.setThemePreference(theme))
+        if (!current()) return null
         if (anonymousUsage !== undefined) setSystemState(await systemApi.setPrivacyPreference('anonymousUsage', anonymousUsage))
       } catch (error) {
-        // 和上面 update 一样：页顶红条说哪儿坏了，导入那句说设置没存上。
-        setSaveError(errorMessage(error))
-        throw settingsFailed()
+        throw settingsFailed(error)
       }
     }
     // 「给 AI 的长期嘱咐」也不在 settings.json：走设置页保存嘱咐那一条，写进三家工具的说明文件。
+    if (!current()) return null
     const instructions = standingInstructionsFrom(preview, overwrite)
     let instructionsMissed = false
     if (instructions !== undefined) {
       const saved = await api.saveStandingInstructions(instructions).catch((error: unknown) => {
-        setSaveError(errorMessage(error))
-        throw settingsFailed()
+        throw settingsFailed(error)
       })
       const missed = standingInstructionsMissedLines(saved)
       // 三家都没写上时这段话没记下：跟设置没存上一样说，页顶红条说是哪家、为什么。
       if (!saved.tools.some((tool) => tool.outcome !== 'skipped' && tool.outcome !== 'failed')) {
-        setSaveError(missed.join(' '))
-        throw settingsFailed()
+        throw settingsFailed(missed.join(' '))
       }
       resource.setData((previous) =>
         previous ? { ...previous, settings: { ...previous.settings, standingInstructions: saved.text || undefined } } : previous,
@@ -628,11 +640,18 @@ export function SettingsPage({
       instructionsMissed = missed.length > 0
       setStandingInstructionsMissed(instructionsMissed ? { lines: missed } : null)
     }
-    const { works, canvasProjects } = chatTransfer ? await importWorks(preview) : {}
+    if (!current()) return null
+    const { works, canvasProjects } = chatTransfer ? await importWorks(preview).catch((error: unknown) => {
+      if (!receipt) throw error
+      throw new Error(`${receipt}作品导入未完成。${errorMessage(error)}`, { cause: error })
+    }) : {}
+    if (!current()) return null
     // 导进来的画布项目里生成的作品也进了作品库，创作页同样要重读。
     if ((works?.kind === 'done' && works.added) || (canvasProjects?.kind === 'done' && canvasProjects.added)) chatTransfer?.reloadCreate()
-    return dataTransferImportMessage({
+    const text = dataTransferImportMessage({
       fileConversations: conversations.length,
+      filePhrases: new Set(incoming).size,
+      phrases,
       fileVideos: videoProjects.length,
       fileWorks: preview.works ? worksCount(preview.works) : 0,
       fileCanvasProjects: preview.canvasProjects?.count ?? 0,
@@ -647,6 +666,10 @@ export function SettingsPage({
       settingsChanged: Boolean(patch) || anonymousUsage !== undefined || instructions !== undefined,
       ...(instructionsMissed ? { standingInstructionsMissed: true } : {}),
     })
+    const incomplete = phrases?.skipped || skipped || videosSkipped || instructionsMissed
+      || (works && (works.kind !== 'done' || works.failed))
+      || (canvasProjects && (canvasProjects.kind !== 'done' || canvasProjects.failed || canvasProjects.full))
+    return { text, incomplete: Boolean(incomplete) }
   }
   // 画布项目跟作品走同一次导入：要从「作品」里拿回项目生成的作品，空间也是一起估的。
   const importWorks = async (
@@ -676,8 +699,8 @@ export function SettingsPage({
       setWorksBusy(null)
     }
   }
-  const importDone = (message: string | null) => {
-    if (message) showToast(message, 'ok')
+  const importDone = (message: Awaited<ReturnType<typeof applyImport>>) => {
+    if (message) showToast(message.text, message.incomplete ? 'warn' : 'ok')
     return null
   }
   const startImport = () =>
@@ -686,8 +709,10 @@ export function SettingsPage({
       async () => {
         // 聊天在回复或出图就先不动，连文件也不让选（D41）。
         chatTransfer?.assertChatIdle()
+        setSaveError('')
+        const current = transfers.begin()
         const preview = await api.importAppData()
-        if (!preview) return null
+        if (!preview || !current()) return null
         // 作品这次能一起导进来，对话里的图片、视频才原样留着；否则换成一句说明，不留打不开的空格。
         const conversations = parseImportedConversations(preview.conversations, { withWorks: preview.works?.state === 'ready' })
         if (preview.conflictLabels.length) {
@@ -712,11 +737,17 @@ export function SettingsPage({
   // 当前账号作品库里有作品时先问一句带不带（「搬作品改」）；量不出来就照旧只导聊天记录和设置，不拦导出。
   const [exportAsk, setExportAsk] = useState<DataTransferWorksSummary | null>(null)
   const exportData = async (includeWorks: boolean) => {
+    const current = transfers.capture()
     const chat = chatTransfer ? await chatTransfer.exportChat({ withWorks: includeWorks }) : { conversations: [] }
-    if (!includeWorks) return api.exportAppData(chat)
+    if (!current()) return null
+    if (!includeWorks) {
+      const result = await api.exportAppData(chat)
+      return current() ? result : null
+    }
     setWorksBusy('export')
     try {
-      return await api.exportAppData({ ...chat, includeWorks: true })
+      const result = await api.exportAppData({ ...chat, includeWorks: true })
+      return current() ? result : null
     } finally {
       setWorksBusy(null)
     }
@@ -733,7 +764,9 @@ export function SettingsPage({
       'transfer-export',
       async () => {
         if (chatTransfer) {
+          const current = transfers.begin()
           const works = await api.inspectAppWorks().catch(() => null)
+          if (!current()) return null
           if (works && worksExportWorthAsking(works)) {
             setExportAsk(works)
             return null

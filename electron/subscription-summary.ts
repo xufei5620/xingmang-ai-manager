@@ -26,6 +26,11 @@ export interface UsableSubscription {
   lowRemaining: boolean
   /** 扣费偏好是「只用订阅」：到期或用完后不会转去扣余额。 */
   subscriptionOnly: boolean
+  walletFirst?: boolean
+  byGroup?: boolean
+  quotaUnknown?: boolean
+  unlimited?: boolean
+  multiple?: boolean
   /** 剩余额度下次恢复的时间；不限额、不会再恢复或读不到时为 null，缺省同 null。 */
   resetsAt?: string | null
 }
@@ -97,28 +102,55 @@ export function subscriptionResetAt(subscription: ResettableSubscription & Pick<
   return resetsAt
 }
 
-function remainingOf(subscription: NewApiSubscription, quotaPerUnit: number): { usable: boolean; remainingUsd: number | null } {
+export function subscriptionActiveAt(subscription: ResettableSubscription, now: number): boolean {
+  return subscription.status === 'active' && (!subscription.startedAt || Date.parse(subscription.startedAt) <= now)
+    && Date.parse(subscription.endsAt) > now
+}
+
+/** 窗口刚跨期时上一次的用量不能再扣，也不能凭本机时间把它补满。 */
+export function quotaWindowStale(subscription: ResettableSubscription, period: SubscriptionQuotaPeriod, now: number): boolean {
+  if (!period.windowStartedAt) return false
+  const started = Date.parse(period.windowStartedAt)
+  if (!Number.isFinite(started) || started > now) return true
+  const next = quotaPeriodResetAt(subscription, period, started)
+  return !!next && Date.parse(next) <= now
+}
+
+type SubscriptionQuota =
+  | { kind: 'unknown'; remainingUsd: null }
+  | { kind: 'unlimited'; remainingUsd: null }
+  | { kind: 'limited'; remainingUsd: number; used: number; total: number }
+
+export function subscriptionQuota(subscription: NewApiSubscription, quotaPerUnit: number, now: number): SubscriptionQuota {
   if (subscription.quotaPeriods) {
-    // Sub2API reports independent daily/weekly/monthly USD windows. The tightest
-    // limited window decides whether a request can be billed right now.
-    let remaining: number | null = null
+    // 历史账号按独立美元窗口取最紧的一档，不除以新站的额度单位。
+    let tightest: SubscriptionQuota = { kind: 'unlimited', remainingUsd: null }
+    let unknown = subscription.quotaPeriods.length === 0
     for (const period of subscription.quotaPeriods) {
-      if (period.limitState !== 'limited' || period.limit === null || period.used === null) continue
-      const left = Math.max(0, period.limit - period.used)
-      remaining = remaining === null ? left : Math.min(remaining, left)
+      if (period.limitState === 'unlimited') continue
+      const { limit, used } = period
+      if (period.limitState !== 'limited' || limit === null || !Number.isFinite(limit) || limit <= 0
+        || used === null || !Number.isFinite(used) || used < 0 || quotaWindowStale(subscription, period, now)) {
+        unknown = true
+        continue
+      }
+      const left = Math.max(0, limit - used)
+      if (tightest.remainingUsd === null || left < tightest.remainingUsd) tightest = { kind: 'limited', used, total: limit, remainingUsd: left }
     }
-    return { usable: remaining === null || remaining > 0, remainingUsd: remaining }
+    return unknown && tightest.remainingUsd !== 0 ? { kind: 'unknown', remainingUsd: null } : tightest
   }
-  // new-api: amount_total 0 means the plan has no quota cap.
-  const total = subscription.amountTotal ?? 0
-  if (total <= 0) return { usable: true, remainingUsd: null }
-  const left = Math.max(0, total - (subscription.amountUsed ?? 0))
-  return { usable: left > 0, remainingUsd: quotaPerUnit > 0 ? left / quotaPerUnit : null }
+  const { amountTotal: total, amountUsed: used, nextResetAt } = subscription
+  if (total === 0) return { kind: 'unlimited', remainingUsd: null }
+  if (total === null || !Number.isFinite(total) || total < 0 || used === null || !Number.isFinite(used) || used < 0
+    || !Number.isFinite(quotaPerUnit) || quotaPerUnit <= 0 || (nextResetAt && !(Date.parse(nextResetAt) > now))) {
+    return { kind: 'unknown', remainingUsd: null }
+  }
+  return { kind: 'limited', total: total / quotaPerUnit, used: used / quotaPerUnit, remainingUsd: Math.max(0, total - used) / quotaPerUnit }
 }
 
 /**
  * 有生效中、没过期、还有剩余额度的订阅，且扣费偏好不是「只用余额」时，返回到期
- * 最晚的那一份；否则 null（界面一切照旧按钱包说）。
+ * 最晚的那一份。没有能扣的订阅时仍须单独遵守「只用订阅」。
  */
 export function resolveUsableSubscription(
   self: Pick<NewApiSubscriptionSelf, 'billingPreference' | 'activeSubscriptions'> | null | undefined,
@@ -129,12 +161,14 @@ export function resolveUsableSubscription(
   if (preference === 'wallet_only') return null
   let best: UsableSubscription | null = null
   let bestEnds = 0
+  let eligible = 0
   for (const subscription of self.activeSubscriptions) {
-    if (subscription.status !== 'active') continue
+    if (!subscriptionActiveAt(subscription, now)) continue
     const ends = Date.parse(subscription.endsAt)
-    if (!Number.isFinite(ends) || ends <= now) continue
-    const { usable, remainingUsd } = remainingOf(subscription, quotaPerUnit)
-    if (!usable || ends <= bestEnds) continue
+    const { kind, remainingUsd } = subscriptionQuota(subscription, quotaPerUnit, now)
+    if (remainingUsd === 0) continue
+    eligible++
+    if (ends <= bestEnds) continue
     bestEnds = ends
     best = {
       name: subscription.groupName?.trim() || planNames?.get(subscription.planId)?.trim() || null,
@@ -143,10 +177,14 @@ export function resolveUsableSubscription(
       expiringSoon: ends - now <= subscriptionExpiringDays * 86_400_000,
       lowRemaining: remainingUsd !== null && remainingUsd < subscriptionLowUsd,
       subscriptionOnly: preference === 'subscription_only',
+      ...(preference === 'wallet_first' ? { walletFirst: true } : {}),
+      ...(subscription.source === 'sub2api' || subscription.quotaPeriods ? { byGroup: true } : {}),
+      ...(kind === 'unknown' ? { quotaUnknown: true } : {}),
+      ...(kind === 'unlimited' ? { unlimited: true } : {}),
       resetsAt: remainingUsd === null ? null : subscriptionResetAt(subscription, now),
     }
   }
-  return best
+  return best && eligible > 1 ? { ...best, multiple: true } : best
 }
 
 /**
@@ -184,9 +222,15 @@ export function subscriptionResetTime(resetsAt: string, now: Date = new Date()):
  * 「剩余 $3.20 · 明天 00:00 恢复 · 10月3日到期」；读不到恢复时间就不写中间那截，不限额时只说到期日
  * （D60）。money 由调用方给，托盘和首页的金额写法不一样。
  */
+export function subscriptionMoney(amount: number, money: (usd: number) => string): string {
+  return amount > 0 && amount < 0.01 ? '< $0.01' : money(amount)
+}
+
 export function subscriptionSummaryText(subscription: UsableSubscription, money: (usd: number) => string, now: Date = new Date()): string {
   const end = `${subscriptionEndDate(subscription.endsAt, now)}到期`
+  if (subscription.quotaUnknown) return `额度待核对 · ${end}`
+  if (subscription.unlimited) return `不限额 · ${end}`
   if (subscription.remainingUsd === null) return end
   const reset = subscription.resetsAt ? subscriptionResetTime(subscription.resetsAt, now) : null
-  return [`剩余 ${money(subscription.remainingUsd)}`, reset && `${reset} 恢复`, end].filter(Boolean).join(' · ')
+  return [`剩余 ${subscriptionMoney(subscription.remainingUsd, money)}`, reset && `${reset} 恢复`, end].filter(Boolean).join(' · ')
 }

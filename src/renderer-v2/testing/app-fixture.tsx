@@ -1,6 +1,7 @@
-import { StrictMode } from 'react'
+import { Fragment, StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import QRCode from 'qrcode'
+import { version as packageVersion } from '../../../package.json'
 import { ipcEventChannels, type AntigravityStatus, type AiLibraryEntry, type AppSettingsV2, type AppConfigSummary, type AccountSessionState, type ExternalClientStatus, type ExternalToolId, type MultiProviderSessionPage, type ProviderId, type RelayRouteLine, type RelayRouteLines, type RelayRoutePreferences, type SystemSnapshot, type XingmangApi, type AiChatHistorySnapshot, type CanvasProjectListEntry } from '../../../electron/ipc-contract'
 import RendererV2App from '../App'
 import { createPreviewAccelerationApi } from './acceleration-fixture'
@@ -72,13 +73,28 @@ let settings: AppSettingsV2 = { version: 2, workspace: rememberStoredWorkspace ?
   ...(query.has('crashNotice') ? {} : { crashReportingNoticeShown: true as const }),
   ...(query.has('chineseUnanswered') ? {} : { codexDesktopChineseRuntimePatch: 'enabled' as const }) }
 // ?longUsername：历史账号没有用户名时界面上写的是邮箱，用一个真实长度的（42 字）。
-const account = { userId: 17, username: query.has('longUsername') ? 'zhangwei.developer2026@company-mail.com.cn' : 'fixture-user', group: 'default', role: 1, quota: 6_200_000, usedQuota: 0 }
+const account = { userId: 17, username: query.has('productDemo') ? '拾光小店' : query.has('longUsername') ? 'zhangwei.developer2026@company-mail.com.cn' : 'fixture-user', group: 'default', role: 1, quota: 6_200_000, usedQuota: 0 }
 let inviteLinkTaken = false
 let session: AccountSessionState = { authenticated: query.get('guest') !== '1', account: query.get('guest') === '1' ? null : account }
 const sub2ApiMetadata = { siteId: 'solov-api' as const, realmId: 'api-account' as const, capabilities: { supportsRegistration: false, supportsPasswordReset: false, supportsKeyManagement: true, supportsUsage: false, supportsBilling: false, supportsSubscriptions: false, supportsProfileUpdate: true, supportsSessionManagement: false, supportsAutoKeyProvision: true, supportsAccountSession: true } }
 if (query.has('sub2api')) session = { ...session, ...sub2ApiMetadata }
+// 默认历史账号刻意模拟缺少能力的旧宿主。以下场景使用两站当前能力，仍全部走本页的合成响应。
+const billingFixture = query.get('billingFixture')
+if (billingFixture && session.siteId === 'solov-api') {
+  session.capabilities = { ...sub2ApiMetadata.capabilities, supportsUsage: true, supportsBilling: true,
+    supportsSubscriptions: true, supportsSubscriptionPayment: true, supportsSubscriptionPreference: false,
+    supportsSubscriptionBalancePurchase: false, supportsDashboard: true, supportsDashboardTrends: false, supportsTasks: false }
+}
+let paidPlan = billingFixture === 'limited' || billingFixture === 'empty' || billingFixture === 'ending'
+let billingOrder: Awaited<ReturnType<XingmangApi['getAccountSubscriptionSelf']>>['billingPreference']
+  = billingFixture === 'wallet' ? 'wallet_only' : 'subscription_only'
+let groupChecks = 0
+const fixturePlan = { id: 71, title: 'Claude 包月', subtitle: '', priceAmount: 2, currency: 'USD',
+  durationUnit: 'day' as const, durationValue: 10, customSeconds: 0, allowBalancePay: !query.has('sub2api'),
+  allowWalletOverflow: false, maxPurchasePerUser: 0, totalAmount: null, upgradeGroup: 'Claude 包月', downgradeGroup: '',
+  quotaResetPeriod: 'never' as const, quotaResetCustomSeconds: 0, stripePriceId: null, creemProductId: null, waffoPancakeProductId: null }
 // 开机账号恢复超过启动画面的等待上限：会话先答「正在恢复 17 号账号」（restoring=solov-api 恢复的是历史账号）。
-if (query.has('restoring')) session = { authenticated: false, account: null, restoring: { account: { siteId: query.get('restoring') === 'solov-api' ? 'solov-api' : 'solov', userId: account.userId } } }
+if (query.has('restoring')) session = { authenticated: false, account: null, restoring: { account: query.get('restoring') === 'unknown' ? null : { siteId: query.get('restoring') === 'solov-api' ? 'solov-api' : 'solov', userId: account.userId } } }
 // 两套包各认一种账号（yoyo 2026-12-04，同主进程 realm-account-service 的 accountSite）：?apiPackage 只认历史账号，不带只认星芒账号。
 const fixtureAccountSite = query.has('apiPackage') ? 'solov-api' as const : 'solov' as const
 // Settings deliberately retain the historical site: active session owns routing.
@@ -88,6 +104,11 @@ if (query.has('mergeRoute')) settings = { ...settings, toolRouteRewrite: 'merge'
 // ?autoRelay=direct|primary|pending：星芒账号线路没选过（「自动」），后台查出来走直连 / 退回了默认线路 /
 // 还没查出来（直连适配第二步）。不带它时照旧写死一条线路，别的用例不会被开机那一轮迁移带着走。
 const storedRoutes: RelayRoutePreferences = query.has('autoRelay') ? { 'solov-api': 'primary' } : { solov: query.has('directRelayActive') ? 'direct' : 'primary', 'solov-api': 'primary' }
+if (billingFixture) {
+  const site = session.siteId ?? 'solov'
+  settings.relaySiteId = site
+  storedRoutes[site] = query.get('billingLine') === 'direct' ? 'direct' : 'primary'
+}
 settings.relayEndpointIds = storedRoutes
 settings = { ...settings, activeRelayEndpointIds: { solov: storedRoutes.solov ?? 'auto', 'solov-api': storedRoutes['solov-api'] ?? 'auto' } }
 let autoRelayLine: RelayRouteLine = { line: query.get('autoRelay') === 'direct' ? 'direct' : 'primary', settled: query.get('autoRelay') !== 'pending' }
@@ -106,7 +127,12 @@ function fixtureRememberWorkspace(workspace: string, chosenOnSettingsPage: boole
   const kept = chosenOnSettingsPage ? Date.now() : workspace === settings.workspace ? workspaceChosenAt : undefined
   settings = { ...rest, workspace, ...(kept === undefined ? {} : { workspaceChosenAt: kept }) }
 }
+const routeDetectedAt = Date.now()
 function settingsView(): AppSettingsV2 {
+  if (window.v2Test && Object.hasOwn(window.v2Test, 'routeSnapshot')) return { ...settings, relayRouteLines: fixtureRouteLines(), relayToolRouteStatus: window.v2Test.routeSnapshot }
+  if (query.has('routeOutage') && !autoRelayLine.settled) {
+    return { ...settings, relayRouteLines: fixtureRouteLines(), relayToolRouteStatus: { outage: { id: routeDetectedAt, reason: 'reset', appReachable: query.get('routeOutage') === 'reachable' } } }
+  }
   return { ...settings, relayRouteLines: fixtureRouteLines() }
 }
 const status = { installed: true, version: '1.2.3', path: 'C:\\Fixture\\bin', installDirectory: 'C:\\Fixture', latestVersion: '1.2.3', updateAvailable: false,
@@ -116,6 +142,7 @@ const externalStatuses: ExternalClientStatus[] = (['workbuddy', 'claudeDesktop']
   tool, installed: query.has('clientModels') || query.has('externalInstalled'), version: '1.2.3', path: `C:\\Fixture\\${tool}.exe`, installDirectory: 'C:\\Fixture', running: false,
   // 同主进程：WorkBuddy 星芒不装、不给下载（yoyo 2026-11-18「下线」），没装时首页是「重新检测」。
   installSupported: tool !== 'workbuddy' && query.get('externalUnsupported') !== tool, launchSupported: true, detectionError: query.get('externalDetectionError') === tool ? '客户端路径读取失败' : null,
+  ...(tool === 'claudeDesktop' && query.has('downloadClient') ? { officialDownloadUrl: 'https://claude.com/download' } : {}),
   installHint: query.get('externalUnsupported') === tool ? '当前平台请从官方页面手动安装' : null,
   configured: query.get('externalReady') === tool, model: query.get('externalReady') === tool ? 'fixture-model' : null,
   configurationSource: query.get('externalOther') === tool ? 'other' : query.get('externalReady') === tool ? 'xingmang' : 'missing',
@@ -131,8 +158,9 @@ const externalOwnerSite = session.siteId ?? 'solov'
 const antigravityMode = query.get('antigravity')
 const antigravityStatus: AntigravityStatus = { supported: antigravityMode !== null,
   cliInstalled: antigravityMode !== null && antigravityMode !== 'missing', desktopInstalled: antigravityMode !== null && antigravityMode !== 'missing',
-  configured: antigravityMode === 'installed' || antigravityMode === 'closeFirst',
-  ...(antigravityMode === 'official' ? { official: true as const } : {}) }
+  configured: ['installed', 'closeFirst', 'changed', 'cleanupFailure'].includes(antigravityMode ?? ''),
+  ...(antigravityMode === 'official' ? { official: true as const } : {}),
+  ...(antigravityMode === 'external' ? { external: true as const } : {}) }
 const configValue = { exists: true, hasApiKey: true, matchesRelay: true, configurationOwnership: 'account' as const, baseUrl: 'https://xm.solov.cc/v1', actualBaseUrl: 'https://xm.solov.cc/v1', model: 'fixture-model', apiKeyPreview: 'sk-***', dataDirectory: 'C:\\Fixture', dataDirectoryExists: true, files: [], updatedAt: null }
 const config: AppConfigSummary = { workspace: settings.workspace, providers: { claude: { ...configValue }, codex: { ...configValue }, gemini: { ...configValue }, grok: { ...configValue } } }
 if (query.has('restoreDirectRoute')) {
@@ -155,12 +183,13 @@ function reportRoutedConfig() {
     current.matchesRelay = current.hasApiKey && Boolean(current.actualBaseUrl) && relayProviderBaseUrlMatches(provider, current.actualBaseUrl, current.baseUrl)
   }
 }
-if (query.has('routedSwitch') || query.has('autoRelay')) {
+if (billingFixture || query.has('routedSwitch') || query.has('autoRelay')) {
   for (const provider of Object.keys(config.providers) as ProviderId[]) {
     config.providers[provider] = { ...config.providers[provider], actualBaseUrl: activeSiteBaseUrls()[provider], updatedAt: '2026-09-07T00:00:00Z' }
   }
   reportRoutedConfig()
 }
+if (billingFixture) config.providers.claude.configurationAccountMatched = true
 if (query.has('cliMissingModels')) for (const provider of Object.values(config.providers)) provider.model = ''
 const detectedModelsByProvider: Record<ProviderId, string[]> = {
   claude: ['claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5', ...(query.has('cliModelHints') ? ['claude-opus-6'] : []), 'fixture-model'],
@@ -188,6 +217,15 @@ if (query.has('unknown')) { config.providers.codex.matchesRelay = false; config.
 if (query.has('codexDeepSeek')) config.providers.codex = { ...config.providers.codex, codexDeepSeek: true, matchesRelay: false, actualBaseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', apiKeyPreview: 'sk-de••••cdef', configurationOwnership: 'manual' }
 // ?codexBroken：Codex 自己读不了 config.toml（主进程 configBroken），重置之后才好。
 if (query.has('codexBroken')) config.providers.codex.configBroken = true
+if (query.has('nativeConflict')) {
+  for (const [id, reason] of [
+    ['codex', 'Codex 启用了旧版 profile，请备份 config.toml，只注释顶层 profile 这一行。'],
+    ['claude', '请先备份 settings.json，再将 env 里的 CLAUDE_CODE_USE_BEDROCK 设为 0。'],
+    ['grok', '请检查 [models] 的 allowed_models，确认允许目标型号后再试。'],
+  ] as const) config.providers[id] = { ...config.providers[id], configurationConflict: reason, matchesRelay: false }
+}
+if (query.has('projectModel')) config.providers.codex.workspaceModelOverride = true
+if (query.has('customCodex')) config.providers.codex = { ...config.providers.codex, codexCustomProvider: true, matchesRelay: false, actualBaseUrl: 'https://lab.invalid', codexAuthMode: 'chatgpt', hasApiKey: false }
 // ?codexUnreadable：同上，再照真机那样星芒也读不出中转地址和型号（2026-11-18 客户：中文用户名吃掉了反斜杠），
 // 工具就成了「没连上」，打开时走到「配置文件坏了」那一句。
 if (query.has('codexUnreadable')) config.providers.codex = { ...config.providers.codex, configBroken: true, matchesRelay: false, actualBaseUrl: '', model: '' }
@@ -229,9 +267,19 @@ const system: SystemSnapshot = { checkedAt: '2026-09-07T01:00:00Z',
 if (query.has('nodeVersionUnknown')) {
   system.runtime.node = { ...system.runtime.node, version: 'custom build', tooOld: false, versionStatus: 'unknown' }
 }
-if (query.has('desktopOnly')) {
+// 旧夹具故意省略运行依赖表，覆盖向后兼容。noNode 同时模拟当前平台能力和安装来源。
+if (query.has('noNode')) system.clis.claude.installSource = 'npm'
+if (query.has('desktopOnly') || query.has('noNode')) {
   system.runtime.node = { ...system.runtime.node, installed: false, version: null, path: null }
   system.runtime.npm = { ...system.runtime.npm, installed: false, version: null, path: null }
+}
+if (query.has('claudeLogin')) Object.assign(config.providers.claude, {
+  hasApiKey: false, actualBaseUrl: '', matchesRelay: false, apiKeyPreview: null, configurationOwnership: 'unknown',
+  officialLoginPresent: query.get('claudeLogin') === 'unknown' ? null : query.get('claudeLogin') === 'present',
+})
+let failInstallCheck = query.has('failInstallCheck')
+if (query.has('emptyTools')) system.desktopApps.codex = { ...system.desktopApps.codex, installed: false, version: null, appVersion: null, path: null }
+if (query.has('desktopOnly') || query.has('emptyTools')) {
   for (const provider of Object.keys(system.clis) as ProviderId[]) system.clis[provider] = { ...system.clis[provider], installed: false, version: null, path: null }
 }
 // 有可用更新的 CLI：首页工具行会挂出「更新」按钮。
@@ -306,7 +354,7 @@ if (query.has('uninstallUnavailable')) {
     },
   }
 }
-declare global { interface Window { v2Test: { calls: Array<{ method: string; args: unknown[] }>; unexpected: string[]; errors: string[]; fail: string; failMessage: string; emit(name: string, payload: unknown): void; releaseBootstrap(): void; releaseLaunch(): void; holdNextExternalScan(): void; releaseExternalScan(): void; holdNextConfigRead(): void; releaseConfigRead(): void; holdAccountKeys(): void; releaseAccountKeys(): void; holdNextScan(): void; releaseScan(): void; setExternalStatus(tool: ExternalToolId, patch: Partial<ExternalClientStatus>): void; releaseBalance(error?: string): void; holdNextBalance(): void; setBalance(amount: number): void; addSpend(quota: number): void; releaseKeyMetadata(provider: ProviderId): void; holdConfiguredModels(provider: ProviderId): void; releaseConfiguredModels(provider: ProviderId): void; releaseNoticeMark(id: string): void; setNotice(value: Awaited<ReturnType<XingmangApi['getAccountNotice']>>): void; timelineFixture(): ReturnType<typeof timelineFixture>; holdNextConfigSave(): void; releaseConfigSave(error?: string): void; holdNextResponses(): void; releaseResponses(): void; holdNextAccountSession(): void; releaseAccountSession(): void; signOutAccountPageSessionReads(): void; accountPageSessionSignedOutServed(): number; dropSessionSilently(): void; holdNextUninstall(): void; releaseUninstall(): void; holdNextInstall(): void; releaseInstall(error?: string): void; holdNextNodeInstall(): void; releaseNodeInstall(): void; addRecentSession(id: string, provider: ProviderId, cwd: string, updatedAt: number): void; setRelayRoute(line: RelayRouteLine): void; setToolsRunning(running: boolean): void; setAntigravityConfigured(configured: boolean): void; holdNextImport(): void; releaseImport(): void; holdNextChatHistoryRead(): void; releaseChatHistoryRead(): void; chatHistory(): { ids: string[]; index: string }; releaseChatImage(): void; releaseChatVideo(): void; setCanvasProjects(projects: CanvasProjectListEntry[]): void; videoFilms(scope?: string): { index: string | null; ids: string[] } } } }
+declare global { interface Window { v2Test: { routeSnapshot?: AppSettingsV2['relayToolRouteStatus']; calls: Array<{ method: string; args: unknown[] }>; unexpected: string[]; errors: string[]; fail: string; failMessage: string; emit(name: string, payload: unknown): void; renameLibraryAsset(assetId: string, name: string): void; releaseBootstrap(): void; releaseLaunch(): void; holdNextExternalScan(): void; releaseExternalScan(): void; holdNextConfigRead(): void; releaseConfigRead(): void; holdAccountKeys(): void; releaseAccountKeys(): void; holdNextScan(): void; releaseScan(): void; setExternalStatus(tool: ExternalToolId, patch: Partial<ExternalClientStatus>): void; releaseBalance(error?: string): void; holdNextBalance(): void; setBalance(amount: number): void; addSpend(quota: number): void; releaseKeyMetadata(provider: ProviderId): void; holdConfiguredModels(provider: ProviderId): void; releaseConfiguredModels(provider: ProviderId): void; releaseNoticeMark(id: string): void; setNotice(value: Awaited<ReturnType<XingmangApi['getAccountNotice']>>): void; timelineFixture(): ReturnType<typeof timelineFixture>; holdNextConfigSave(): void; releaseConfigSave(error?: string): void; holdNextResponses(): void; releaseResponses(): void; holdNextAccountSession(): void; releaseAccountSession(): void; signOutAccountPageSessionReads(): void; accountPageSessionSignedOutServed(): number; dropSessionSilently(): void; holdNextUninstall(): void; releaseUninstall(): void; holdNextInstall(): void; releaseInstall(error?: string): void; holdNextNodeInstall(): void; releaseNodeInstall(): void; addRecentSession(id: string, provider: ProviderId, cwd: string, updatedAt: number): void; setRelayRoute(line: RelayRouteLine): void; setToolsRunning(running: boolean): void; setAntigravityConfigured(configured: boolean): void; holdNextImport(): void; releaseImport(): void; holdNextChatHistoryRead(): void; releaseChatHistoryRead(): void; chatHistory(): { ids: string[]; index: string }; releaseChatImage(): void; releaseChatVideo(): void; setCanvasProjects(projects: CanvasProjectListEntry[]): void; videoFilms(scope?: string): { index: string | null; ids: string[] } } } }
 const listeners = new Map<string, Set<(payload: unknown) => void>>()
 let releaseBootstrap: () => void = () => undefined
 let releaseLaunch: () => void = () => undefined
@@ -412,6 +460,12 @@ const fixtureLibrary: AiLibraryEntry[] = query.has('library') ? [
 function addFixtureLibraryEntry(entry: AiLibraryEntry) {
   if (!fixtureLibrary.some((item) => item.assetId === entry.assetId)) fixtureLibrary.unshift(entry)
 }
+if (query.get('videoFilms') === 'compose') {
+  const cat = fixtureFilms[0].project
+  fixtureFilms[0] = { ...fixtureFilms[0], project: { ...cat, shots: [{
+    ...cat.shots[0], status: 'done', clip: { assetId: fixtureLibraryClipId, thumbnailUrl: assetThumbnailUrl(fixtureLibraryClipId, 'video'), width: 1280, height: 720, durationSeconds: 5 },
+  }] } }
+}
 if (query.get('videoFilms') === 'library') {
   const cat = fixtureFilms[0].project
   fixtureFilms[0] = { ...fixtureFilms[0], project: {
@@ -449,14 +503,19 @@ let canvasProjects: CanvasProjectListEntry[] = query.has('canvasProjects')
   ? [{ id: 'fixture-canvas-poster', name: '双 11 主图', updatedAt: Date.now() - 2 * 3_600_000, ...(query.has('canvasWorks') ? { cover: { assetId: fixtureCanvasCoverId, mediaType: 'image' as const } } : {}) }, { id: 'fixture-canvas-old', name: '门店海报', updatedAt: Date.now() - 9 * 86_400_000 }]
   : []
 const configSaveMethods = new Set(['saveConfig', 'saveConfigWithAccountKey', 'configureManagedCliKeys', 'switchToOfficialAccount', 'switchAccountSource', 'saveSettings'])
-window.v2Test = { calls: [], unexpected: [], errors: [], fail: '', failMessage: '', emit(name, payload) { if (name === 'onAccountSessionChanged') session = payload as AccountSessionState; listeners.get(name)?.forEach((listener) => listener(payload)) }, releaseBootstrap() { releaseBootstrap() }, releaseLaunch() { releaseLaunch() }, holdNextExternalScan() { holdExternalScan = true }, releaseExternalScan() { releaseExternalScan() }, holdNextConfigRead() { holdConfigRead = true }, releaseConfigRead() { releaseConfigRead() }, holdAccountKeys() { heldAccountKeys = heldAccountKeys ?? [] }, releaseAccountKeys() { const held = heldAccountKeys ?? []; heldAccountKeys = null; for (const resolve of held) resolve() }, holdNextScan() { holdScan = true }, releaseScan() { releaseScan() }, setExternalStatus(tool, patch) { Object.assign(externalStatuses.find((entry) => entry.tool === tool)!, patch) }, releaseBalance(error) { releaseBalance(error) }, holdNextBalance() { nextBalanceHeld = true }, setBalance(amount) { balanceOverride = amount }, addSpend(quota) { extraSpend += quota }, releaseKeyMetadata(provider) { pendingKeyMetadata.get(provider)?.(); pendingKeyMetadata.delete(provider) }, holdConfiguredModels(provider) { heldConfiguredModels.set(provider, heldConfiguredModels.get(provider) ?? []) }, releaseConfiguredModels(provider) { const held = heldConfiguredModels.get(provider) ?? []; heldConfiguredModels.delete(provider); for (const resolve of held) resolve() }, releaseNoticeMark(id) { pendingNoticeMarks.get(id)?.(); pendingNoticeMarks.delete(id) }, setNotice(value) { noticeOverride = value }, timelineFixture() { return timelineFixture() }, holdNextConfigSave() { nextConfigSaveHeld = true }, releaseConfigSave(error) { releaseConfigSave(error) }, holdNextResponses() { nextResponsesHeld = true }, releaseResponses() { releaseResponses() }, holdNextAccountSession() { nextAccountSessionHeld = true }, releaseAccountSession() { releaseAccountSession() }, signOutAccountPageSessionReads() { accountPageSessionSignedOut = true }, accountPageSessionSignedOutServed() { return accountPageSessionSignedOutServed }, dropSessionSilently() { session = { authenticated: false, account: null } }, holdNextUninstall() { nextUninstallHeld = true }, releaseUninstall() { releaseUninstall() }, holdNextInstall() { nextInstallHeld = true }, releaseInstall(error) { releaseInstall(error) }, holdNextNodeInstall() { nextNodeInstallHeld = true }, releaseNodeInstall() { releaseNodeInstall() }, addRecentSession(id, provider, cwd, updatedAt) { recentWorkspaceSessions.unshift(recentWorkspaceSession(id, provider, cwd, updatedAt)) }, setRelayRoute(line) { autoRelayLine = line; reportRoutedConfig() }, setToolsRunning(running) { fixtureToolsRunning = running }, setAntigravityConfigured(configured) { antigravityStatus.configured = configured }, holdNextImport() { nextImportHeld = true }, releaseImport() { releaseImport() }, holdNextChatHistoryRead() { nextChatHistoryReadHeld = true }, releaseChatHistoryRead() { releaseChatHistoryRead() }, chatHistory() { const index = [...chatHistoryFiles.values()][0]?.index ?? ''; return { ids: index ? (JSON.parse(index) as { conversations: Array<{ id: string }> }).conversations.map((entry) => entry.id) : [], index } }, releaseChatImage() { releaseChatImage() }, releaseChatVideo() { releaseChatVideo() }, setCanvasProjects(projects) { canvasProjects = projects }, videoFilms(scope = fixtureVideoScope) { const stored = videoProjectFiles.get(scope); return { index: stored?.index ?? null, ids: [...(stored?.projects.keys() ?? [])] } } }
+window.v2Test = { renameLibraryAsset(assetId, name) {
+  const item = fixtureLibrary.find((entry) => entry.assetId === assetId)
+  if (!item) throw new Error('测试作品不存在')
+  item.name = name
+  window.v2Test.emit('onAiAssetsChanged', { mediaType: item.mediaType, reason: 'updated', assetId })
+}, calls: [], unexpected: [], errors: [], fail: '', failMessage: '', emit(name, payload) { if (name === 'onAccountSessionChanged') session = payload as AccountSessionState; listeners.get(name)?.forEach((listener) => listener(payload)) }, releaseBootstrap() { releaseBootstrap() }, releaseLaunch() { releaseLaunch() }, holdNextExternalScan() { holdExternalScan = true }, releaseExternalScan() { releaseExternalScan() }, holdNextConfigRead() { holdConfigRead = true }, releaseConfigRead() { releaseConfigRead() }, holdAccountKeys() { heldAccountKeys = heldAccountKeys ?? [] }, releaseAccountKeys() { const held = heldAccountKeys ?? []; heldAccountKeys = null; for (const resolve of held) resolve() }, holdNextScan() { holdScan = true }, releaseScan() { releaseScan() }, setExternalStatus(tool, patch) { Object.assign(externalStatuses.find((entry) => entry.tool === tool)!, patch) }, releaseBalance(error) { releaseBalance(error) }, holdNextBalance() { nextBalanceHeld = true }, setBalance(amount) { balanceOverride = amount }, addSpend(quota) { extraSpend += quota }, releaseKeyMetadata(provider) { pendingKeyMetadata.get(provider)?.(); pendingKeyMetadata.delete(provider) }, holdConfiguredModels(provider) { heldConfiguredModels.set(provider, heldConfiguredModels.get(provider) ?? []) }, releaseConfiguredModels(provider) { const held = heldConfiguredModels.get(provider) ?? []; heldConfiguredModels.delete(provider); for (const resolve of held) resolve() }, releaseNoticeMark(id) { pendingNoticeMarks.get(id)?.(); pendingNoticeMarks.delete(id) }, setNotice(value) { noticeOverride = value }, timelineFixture() { return timelineFixture() }, holdNextConfigSave() { nextConfigSaveHeld = true }, releaseConfigSave(error) { releaseConfigSave(error) }, holdNextResponses() { nextResponsesHeld = true }, releaseResponses() { releaseResponses() }, holdNextAccountSession() { nextAccountSessionHeld = true }, releaseAccountSession() { releaseAccountSession() }, signOutAccountPageSessionReads() { accountPageSessionSignedOut = true }, accountPageSessionSignedOutServed() { return accountPageSessionSignedOutServed }, dropSessionSilently() { session = { authenticated: false, account: null } }, holdNextUninstall() { nextUninstallHeld = true }, releaseUninstall() { releaseUninstall() }, holdNextInstall() { nextInstallHeld = true }, releaseInstall(error) { releaseInstall(error) }, holdNextNodeInstall() { nextNodeInstallHeld = true }, releaseNodeInstall() { releaseNodeInstall() }, addRecentSession(id, provider, cwd, updatedAt) { recentWorkspaceSessions.unshift(recentWorkspaceSession(id, provider, cwd, updatedAt)) }, setRelayRoute(line) { autoRelayLine = line; reportRoutedConfig() }, setToolsRunning(running) { fixtureToolsRunning = running }, setAntigravityConfigured(configured) { antigravityStatus.configured = configured }, holdNextImport() { nextImportHeld = true }, releaseImport() { releaseImport() }, holdNextChatHistoryRead() { nextChatHistoryReadHeld = true }, releaseChatHistoryRead() { releaseChatHistoryRead() }, chatHistory() { const index = [...chatHistoryFiles.values()][0]?.index ?? ''; return { ids: index ? (JSON.parse(index) as { conversations: Array<{ id: string }> }).conversations.map((entry) => entry.id) : [], index } }, releaseChatImage() { releaseChatImage() }, releaseChatVideo() { releaseChatVideo() }, setCanvasProjects(projects) { canvasProjects = projects }, videoFilms(scope = fixtureVideoScope) { const stored = videoProjectFiles.get(scope); return { index: stored?.index ?? null, ids: [...(stored?.projects.keys() ?? [])] } } }
 if (query.has('startupConfigFail')) window.v2Test.fail = 'getConfig'
 // subscriptionReadFail：订阅一直读不到（网络抖、服务端慢），不知道这个账号有没有订阅（F1）。
 if (query.has('subscriptionReadFail')) window.v2Test.fail = 'getAccountSubscriptionSelf'
 window.addEventListener('error', (event) => window.v2Test.errors.push(event.message))
 window.addEventListener('unhandledrejection', (event) => window.v2Test.errors.push(String(event.reason)))
 // ?elevated：星芒这次本身就带着管理员权限在跑（自带 Administrator 之类），装东西不弹授权窗口（已知19）。
-const capabilities = { platform: query.get('os') === 'mac' ? 'macos' : query.get('os') === 'linux' ? 'linux' : 'windows', architecture: 'x64', isMac: query.get('os') === 'mac', nodeRuntimeInstall: query.has('runtimeExternal') ? 'external' : 'managed', pythonRuntimeInstall: query.has('runtimeExternal') ? 'external' : 'managed', cliInstall: { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' }, codexDesktop: { install: 'managed', launch: true, uninstall: query.get('os') !== 'mac', windowsStore: true }, ...(query.has('elevated') ? { processElevated: true } : {}), ...(query.has('apiPackage') ? { packageSite: 'api' as const } : {}) } as const
+const capabilities = { platform: query.get('os') === 'mac' ? 'macos' : query.get('os') === 'linux' ? 'linux' : 'windows', architecture: 'x64', isMac: query.get('os') === 'mac', nodeRuntimeInstall: query.has('runtimeExternal') ? 'external' : 'managed', pythonRuntimeInstall: query.has('runtimeExternal') ? 'external' : 'managed', ...(query.has('noNode') ? { cliNeedsNodeRuntime: { claude: true, codex: true, gemini: true, grok: ['mac', 'linux'].includes(query.get('os') ?? '') } } : {}), cliInstall: { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' }, codexDesktop: { install: query.has('manualDesktop') ? 'external' : 'managed', launch: true, uninstall: query.get('os') !== 'mac', windowsStore: true }, ...(query.has('elevated') ? { processElevated: true } : {}), ...(query.has('apiPackage') ? { packageSite: 'api' as const } : {}) } as const
 const balance = { quota: 6_200_000, usedQuota: 0, quotaPerUnit: 500_000, quotaDisplayType: 'USD', usdExchangeRate: 7.3, displayAmount: 12.4 }
 /** ?runningTools：问到的工具都还开着，问到 Codex 时桌面端也开着，且能替用户重开。 */
 function fixtureRunningTools(providers: readonly ProviderId[]) {
@@ -492,6 +551,25 @@ function fixtureSetArchived(nativeId: string, archived: boolean) {
   item.archived = archived
   return { sessionId: nativeId, archived, backupPath: 'C:\\Fixture\\backup', rolloutPath: item.sourcePath, operationId: `fixture-${nativeId}` }
 }
+let replacingClaude = false
+async function uninstallFixture(provider: ProviderId) {
+  if (nextUninstallHeld) {
+    nextUninstallHeld = false
+    await new Promise<void>((resolve) => { releaseUninstall = resolve })
+  }
+  const previousVersion = system.clis[provider].version
+  system.clis[provider] = { ...system.clis[provider], installed: false, version: null, path: null, installDirectory: null, installSource: undefined }
+  // 管理员模式下的第二轮：官方安装器那份已经卸掉，剩下的交给普通窗口去卸，等客户在那边卸完。
+  if (query.has('uninstallHandOff')) return { outcome: 'delegated' as const, previousVersion }
+  // 程序已经卸掉，只剩几个旧版本文件删不掉（Claude Code 还开着）。
+  if (query.has('uninstallLeftovers')) {
+    const reason = 'Claude Code 已卸载，但有 1 个旧版本文件未能删除，可能仍有 Claude Code 在运行。'
+    return { outcome: 'manual-required' as const, previousVersion, error: reason,
+      manualHelp: { reason, manualCommand: 'Remove-Item -LiteralPath "C:\\Users\\Fixture\\.local\\share\\claude\\versions\\1.2.3"', cleanUpAvailable: true } }
+  }
+  return { outcome: 'uninstalled' as const, previousVersion }
+}
+
 const methods = {
   listAccelerationLines: async () => query.has('accelerationPreview') ? accelerationDemo.listAccelerationLines?.('xm-account:17') ?? [] : [],
   pingAccelerationLine: async (_scope: string, lineId: string) => {
@@ -561,6 +639,7 @@ const methods = {
   },
   getAccountBalance: async () => {
     const value = session.siteId === 'solov-api' ? { ...balance, quota: 12.4, quotaPerUnit: 1 } : { ...balance }
+    if (billingFixture) { value.displayAmount = 100; value.quota = 100 * value.quotaPerUnit }
     if (session.account?.userId === 18) { value.displayAmount = 24.8; value.quota = 24.8 * value.quotaPerUnit }
     if (balanceOverride !== null) { value.displayAmount = balanceOverride; value.quota = balanceOverride * value.quotaPerUnit }
     if (nextBalanceHeld || (query.has('balancePending') && ++balanceReads === 1)) await new Promise<void>((resolve, reject) => {
@@ -569,7 +648,8 @@ const methods = {
     })
     return value
   },
-  getAccountUsage: async () => ({ page: 1, pageSize: 1, total: 0, records: [], stats: { quota: 1_000_000 + extraSpend, rpm: 0, tpm: 0 } }),
+  getAccountTasks: async ({ page = 1, pageSize = 10 }) => ({ page, pageSize, total: 0, tasks: [] }),
+  getAccountUsage: async () => ({ page: 1, pageSize: 1, total: 0, records: [], stats: { quota: billingFixture ? (session.siteId === 'solov-api' ? 7 : 3_500_000) : 1_000_000 + extraSpend, rpm: 0, tpm: 0 } }),
   // 首页余额卡和个人中心账号概览的「近 7 天花费」都是一天查一次看板（v4 批 04、批 06）：按星期几回一个固定的数，
   // 柱子有高有低。
   getAccountDashboard: async (input) => {
@@ -578,8 +658,29 @@ const methods = {
     return { startTimestamp: input.startTimestamp ?? 0, endTimestamp: input.endTimestamp ?? 0, buckets: [], models: [], quota, count: quota ? 3 : 0, tokens: quota * 2, discardedCount: 0, coverage: 'range' as const }
   },
   // 个人中心一打开就是账号概览，「我的订阅」卡读一次。这里没有订阅。
-  getAccountSubscriptionSelf: async () => ({ billingPreference: null, activeSubscriptions: [], allSubscriptions: [] }),
-  getAccountSubscriptionPlans: async () => [],
+  getAccountSubscriptionSelf: async () => {
+    const history = session.siteId === 'solov-api'
+    const subscriptions = paidPlan ? [{ id: 33, planId: history ? 4 : fixturePlan.id, status: 'active', source: history ? 'sub2api' : 'order',
+      ...(history ? { groupName: fixturePlan.title, quotaPeriods: [{ period: 'daily' as const, limit: 5, used: 1, limitState: 'limited' as const, windowStartedAt: null }] } : {}),
+      amountTotal: history ? null : 28_000_000, amountUsed: history ? null : billingFixture === 'empty' ? 28_000_000 : 0,
+      startedAt: new Date(Date.now() - 60000).toISOString(), endsAt: new Date(Date.now() + (billingFixture === 'ending' ? 1000 : 864000000)).toISOString(), nextResetAt: null }] : []
+    return { billingPreference: billingFixture && !history ? billingOrder : null, activeSubscriptions: subscriptions, allSubscriptions: subscriptions }
+  },
+  getAccountSubscriptionPlans: async () => billingFixture ? [fixturePlan] : [],
+  quoteAccountTopupAmount: async input => ({ amount: input.amount, payableAmount: input.amount }),
+  purchaseAccountSubscriptionWithBalance: async () => {
+    if (billingFixture !== 'wallet') throw new Error('未启用模拟余额购买')
+    paidPlan = true
+    return { purchased: true as const }
+  },
+  updateAccountSubscriptionPreference: async preference => { billingOrder = preference; return preference },
+  createAccountSubscriptionPayment: async () => {
+    if (!billingFixture || session.siteId !== 'solov-api') throw new Error('未启用模拟支付')
+    paidPlan = true
+    const event = { status: 'success', tradeNo: 'FIXTURE-PAID' }
+    window.v2Test.emit('onAccountPaymentWindowTerminal', event)
+    return { opened: true as const, tradeNo: event.tradeNo, expiresAt: null }
+  },
   // 主进程替用户绕开连不上的代理：改成直连以后余额照常读得到（只演这一种结果）。
   bypassBrokenProxy: async () => {
     if (window.v2Test.fail === 'getAccountBalance') window.v2Test.fail = ''
@@ -604,8 +705,11 @@ const methods = {
       weixin: { channel: 'weixin' as const, hasCredential: false, accountLabel: null, enabled: false, status: { state: 'stopped' as const }, boundPeer: null, pairing: null },
     },
   }),
-  getUpdateState: async () => ({ phase: query.has('startupUpdate') || query.has('updateCheckFail') ? 'idle' : 'disabled', currentVersion: '0.1.31', availableVersion: null, releaseName: null, releaseNotesText: null, checkedAt: null, progress: null, error: null, development: true, ...(query.has('justUpdated') ? { installedRelease: { justUpdated: true, previousVersion: '0.1.30', notes: ['更新装完第一次打开会告诉你已经更新到哪一版。', '更新页能看到当前这一版改了什么。'] } } : {}) }),
-  runStartupUpdate: async () => { throw new Error('本地更新源暂时不可用') },
+  getUpdateState: async () => ({ phase: query.has('startupUpdate') || query.has('updateCheckFail') ? 'idle' : 'disabled', currentVersion: query.has('productDemo') ? packageVersion : '0.1.31', availableVersion: null, releaseName: null, releaseNotesText: null, checkedAt: null, progress: null, error: null, development: true, ...(query.has('justUpdated') ? { installedRelease: { justUpdated: true, previousVersion: '0.1.30', notes: ['更新装完第一次打开会告诉你已经更新到哪一版。', '更新页能看到当前这一版改了什么。'] } } : {}) }),
+  runStartupUpdate: async () => {
+    if (query.has('holdUpdate')) await new Promise<void>(() => {})
+    throw new Error('本地更新源暂时不可用')
+  },
   // 用户自己点「检查更新」时失败的那一条，与启动时自动跑的那一条分开：前者仍要
   // 在更新页上报错，后者只挂一条可关掉的提示。
   checkForUpdates: async () => {
@@ -651,7 +755,7 @@ const methods = {
       model: 'fixture-model', summary: '当前账号的密钥和模型 fixture-model 都可用', nextStep: '无需处理',
       evidence: '已用配置里的密钥核对当前账号的可用模型清单，fixture-model 在其中；客户端中实际发起的对话由客户端自行发送，本机无法检测' }
   },
-  checkProviderConnection: async (provider) => {
+  checkProviderConnection: async (provider, approval) => {
     const base = { provider, siteId: 'solov', detail: null as string | null, status: 200 as number | null, durationMs: 12, checkedAt: new Date().toISOString() }
     if (provider === 'grok') {
       return { ...base, ok: false, layer: 'unconfigured' as const, summary: '还没有给 Grok CLI 写入星芒配置', nextStep: '请在首页为该工具写入星芒密钥，完成后再进行自检', endpoint: null, model: null, status: null }
@@ -665,9 +769,18 @@ const methods = {
       return { ...base, ok: false, layer: 'group' as const, summary: '当前账号分组下没有可用渠道（HTTP 503）', nextStep: '请在「个人中心」确认该工具对应的套餐仍在有效期内，再点击「重新写入密钥」重新签发', endpoint: 'https://fixture.invalid/v1/messages', model: 'claude-opus-5', detail: '当前分组下无可用渠道', status: 503 }
     }
     if (query.has('connectionUnavailable') && provider === 'codex') throw new Error('自检没能完成')
-    return provider === 'codex'
-      ? { ...base, ok: true, layer: 'network' as const, summary: '连接正常，gpt-6-astra 可以直接使用', nextStep: '无需处理', evidence: '已核对当前账号的可用模型清单，gpt-6-astra 在其中', endpoint: 'https://fixture.invalid/v1/models', model: 'gpt-6-astra' }
-      : { ...base, ok: true, layer: 'network' as const, summary: '连接正常，claude-opus-5 可以直接使用', nextStep: '无需处理', evidence: '已用 claude-opus-5 发送一次最小请求', endpoint: 'https://fixture.invalid/v1/messages', model: 'claude-opus-5' }
+    if (approval?.acknowledgeBilling === true && provider === 'claude') return {
+      ...base, ok: true, layer: 'network' as const, verificationLevel: 'messages' as const,
+      summary: '测试消息已收到回复', nextStep: '无需处理', evidence: '已用 claude-opus-5 发送一次最小请求',
+      endpoint: 'https://fixture.invalid/v1/messages', model: 'claude-opus-5',
+    }
+    const model = provider === 'codex' ? 'gpt-6-astra' : 'claude-opus-5'
+    return {
+      ...base, ok: true, layer: 'network' as const, verificationLevel: 'model-catalog' as const,
+      ...(provider === 'claude' ? { testId: '1'.repeat(32) } : {}),
+      summary: `模型清单包含 ${model}，未验证实际调用`, nextStep: '请在工具中确认',
+      evidence: `已用配置中的密钥核对模型清单，未向 ${model} 发送消息`, endpoint: 'https://fixture.invalid/v1/models', model,
+    }
   },
   probeCodexResponses: async (acknowledgeBilling, expectedAccountScope) => {
     if (!acknowledgeBilling) throw new Error('请先勾选确认：本次检测将消耗当前账号少量额度')
@@ -688,6 +801,10 @@ const methods = {
       detail: null, status: 200, durationMs: 15, checkedAt: new Date().toISOString() }
   },
   scanSystem: async (_force, options) => {
+    if (failInstallCheck && _force && window.v2Test.calls.some(entry => ['installCli', 'installCodexDesktop'].includes(entry.method))) {
+      failInstallCheck = false
+      throw new Error('安装后系统检测超时')
+    }
     // 同主进程：开机首屏先拿上次落盘的结果（Grok 那时还没装），真扫描随后才回来。
     if (options?.acceptCached && query.has('cachedScan')) {
       const cached = structuredClone(system)
@@ -725,6 +842,10 @@ const methods = {
     return result
   },
   scanExternalClients: async (_force, options) => {
+    if (failInstallCheck && window.v2Test.calls.some(entry => entry.method === 'installExternalClient')) {
+      failInstallCheck = false
+      throw new Error('安装后客户端检测超时')
+    }
     // 同主进程：开机那一读只要上次落盘的那份，没有就是空列表。?externalCached 时上次的结果是
     // WorkBuddy 已装好、已配好（这次真检测回来的照夹具的默认值，没装）。
     if (options?.cachedOnly) {
@@ -734,12 +855,21 @@ const methods = {
         cachedAt: '2026-10-05T10:00:00.000Z' }))
     }
     // 回到星芒窗口时只看 WorkBuddy 一家（yoyo 2026-11-18「改」）：同主进程，回的列表里只有它那一条。
-    if (options?.only === 'workbuddy') return structuredClone(externalStatuses.filter((entry) => entry.tool === 'workbuddy'))
+    if (options?.only === 'workbuddy') {
+      const only = structuredClone(externalStatuses.filter(entry => entry.tool === 'workbuddy'))
+      if (query.has('workBuddyAppears')) Object.assign(only[0], { installed: true, pristine: true })
+      return only
+    }
     const result = structuredClone(externalStatuses)
+    if (query.has('otherVolume')) {
+      const claude = result.find(entry => entry.tool === 'claudeDesktop')
+      if (claude) Object.assign(claude, { installed: false, detectionError: 'Claude Desktop 安装在 D 盘，星芒无法识别，需移回 C 盘才能使用。' })
+    }
     if (query.has('externalAccountOwned') && (!session.authenticated || session.account?.userId !== account.userId || (session.siteId ?? 'solov') !== externalOwnerSite)) {
       const owned = result.find((entry) => entry.tool === query.get('externalAccountOwned'))
       if (owned?.configured) Object.assign(owned, { configured: false, configurationSource: 'other' })
     }
+    if (options?.only) return result.filter(entry => entry.tool === options.only)
     if (holdExternalScan) { holdExternalScan = false; await new Promise<void>((resolve) => { releaseExternalScan = resolve }) }
     return result
   },
@@ -752,9 +882,14 @@ const methods = {
     // 同主进程：没登录照样装好，设置没写成的那句随结果回来。
     if (!session.authenticated) return { status: structuredClone(antigravityStatus), configureError: '请先登录账号，再设置 Antigravity' }
     antigravityStatus.configured = true
+    if (failInstallCheck) return { status: { supported: true, cliInstalled: false, desktopInstalled: false, configured: false, incomplete: true } }
     return { status: structuredClone(antigravityStatus) }
   },
   openAntigravityDesktop: async () => {
+    if (antigravityMode === 'changed') {
+      antigravityStatus.external = true
+      throw new Error('已保留 Antigravity 的外部配置。')
+    }
     if (!antigravityStatus.official) antigravityStatus.configured = true
     return antigravityMode === 'closeFirst' ? { opened: false, closeFirst: true as const } : { opened: true }
   },
@@ -764,6 +899,21 @@ const methods = {
   },
   // 同主进程 switchSource：切回官方撤掉星芒写的设置，改用当前账号重新写；两张卡共用这一份。
   switchAntigravitySource: async (target) => {
+    if (target === 'restore') {
+      antigravityStatus.configured = false
+      antigravityStatus.external = true
+      delete antigravityStatus.canRestore
+      return { status: structuredClone(antigravityStatus), message: '已恢复 Antigravity 原来的外部配置。' }
+    }
+    if (target === 'official' && antigravityMode === 'cleanupFailure') {
+      antigravityStatus.configured = false
+      antigravityStatus.incomplete = true
+      throw new Error('未能移除原网关，请重试。')
+    }
+    if (antigravityStatus.external && target === 'account') {
+      delete antigravityStatus.external
+      antigravityStatus.canRestore = true
+    }
     if (target === 'official') {
       antigravityStatus.configured = false
       antigravityStatus.official = true
@@ -819,8 +969,13 @@ const methods = {
     return null
   },
   // 首页活动卡片按它列档位：110 付 100、240 付 200、4000 付 2000。
+  ...(billingFixture || query.has('emptyOrders') ? {
+    getAccountTopupOrders: async ({ page = 1, pageSize = 20 }: Parameters<XingmangApi['getAccountTopupOrders']>[0]) => ({ page, pageSize, total: 0, orders: [] }),
+  } : {}),
   getAccountTopupInfo: async () => ({ onlineTopupEnabled: true, stripeTopupEnabled: false, creemTopupEnabled: false, waffoPancakeTopupEnabled: false, redemptionEnabled: true, paymentComplianceConfirmed: true, paymentComplianceTermsVersion: '1',
-    paymentMethods: [], minTopup: 1, amountOptions: [10, 110, 240, 4000], discounts: { 110: 100 / 110, 240: 200 / 240, 4000: 0.5 }, topupLink: null }),
+    paymentMethods: billingFixture && session.siteId === 'solov-api'
+      ? [{ type: 'alipay', name: '模拟支付', provider: 'epay' as const, color: null, icon: null, minTopup: 1 }] : [],
+    minTopup: 1, amountOptions: [10, 110, 240, 4000], discounts: { 110: 100 / 110, 240: 200 / 240, 4000: 0.5 }, topupLink: null }),
   getAccountNotice: async () => {
     if (noticeOverride) return noticeOverride
     if (query.has('noticeTimeline')) return { id: 'newapi-timeline-fixture', text: query.has('noticeCollection') ? collectionFixture : '', bulletins: timelineFixture() }
@@ -868,6 +1023,7 @@ const methods = {
   // codexOlderSessions：Codex 聊过两次，只是都比首页取的最近 60 条旧，列表里一条也没有（已知40）。
   listProviderSessions: async () => ({ items: query.has('recentWorkspaces') ? recentWorkspaceSessions.map((item) => ({ ...item })) : [], page: 1, pageSize: 60, total: query.has('recentWorkspaces') ? recentWorkspaceSessions.length : 0, pages: 1, stats: { total: query.has('recentWorkspaces') ? recentWorkspaceSessions.length : query.has('codexOlderSessions') ? 2 : 0, byProvider: { claude: query.has('recentWorkspaces') ? 3 : 0, codex: query.has('recentWorkspaces') ? 1 : query.has('codexOlderSessions') ? 2 : 0, gemini: query.has('recentWorkspaces') ? 1 : 0, grok: 0 } }, capabilities: { claude: sessionCapability('claude'), codex: sessionCapability('codex'), gemini: sessionCapability('gemini'), grok: sessionCapability('grok') } }),
   openProviderSessionDirectory: async () => true,
+  openProviderConfigDirectory: async () => true,
   getProviderSessionDetail: async (id: string) => {
     const item = recentWorkspaceSessions.find((entry) => entry.id === id)
     if (!item) throw new Error('会话不存在。')
@@ -951,41 +1107,40 @@ const methods = {
     system.runtime.python = { ...system.runtime.python, installed: true, version: '3.13.7', path: 'C:\\Users\\Fixture\\AppData\\Local\\Programs\\Python\\Python313\\python.exe' }
     return { installed: true as const, action: 'installed' as const, method: 'exe' as const, source: 'python-org' as const, version: '3.13.7', architecture: 'x64' as const, pathRefreshRequired: true }
   },
-  installCli: async (provider) => {
+  installCli: async (provider, version, replace) => {
     // 停在半路，好看「安装中」那一行；releaseInstall 带一句话就当没装上（取消也是这样结束的）。
     if (nextInstallHeld) {
       nextInstallHeld = false
       await new Promise<void>((resolve, reject) => { releaseInstall = (error) => error ? reject(new Error(error)) : resolve() })
     }
+    let removed
+    if (replace) {
+      replacingClaude = true
+      window.v2Test.emit('onInstallProgress', { provider, state: 'output', message: '正在卸载' })
+      try {
+        removed = await uninstallFixture(provider)
+        if (removed.outcome === 'delegated') return removed
+        if (query.has('switchWriteFailure')) throw new Error('Claude Code 安装失败：网络连接中断 ETIMEDOUT')
+      } finally { replacingClaude = false }
+    }
     if (query.has('installPermissionDenied')) throw new Error(`Grok CLI 安装失败：npm 官方源：EPERM: operation not permitted, mkdir`)
-    system.clis[provider] = { ...system.clis[provider], installed: true, version: '2.0.0', latestVersion: '2.0.0', updateAvailable: false }
+    system.clis[provider] = { ...system.clis[provider], installed: true, version: query.has('wrongVersion') ? '1.1.0' : version ?? '2.0.0', latestVersion: '2.0.0', updateAvailable: false, ...(replace ? { installSource: 'npm' as const } : {}) }
+    return removed
   },
   // 同主进程：取消只是递个话，那次安装自己报错结束（测试里用 releaseInstall 放行）。
-  cancelCliInstall: async () => ({ cancelled: true, reason: null }),
+  cancelCliInstall: async () => replacingClaude ? { cancelled: false, reason: '此步骤已无法取消。' } : { cancelled: true, reason: null },
   // 同主进程：卸完这一份就不在了，也不再带安装来源。
-  uninstallCli: async (provider) => {
-    if (nextUninstallHeld) {
-      nextUninstallHeld = false
-      await new Promise<void>((resolve) => { releaseUninstall = resolve })
-    }
-    const previousVersion = system.clis[provider].version
-    system.clis[provider] = { ...system.clis[provider], installed: false, version: null, path: null, installDirectory: null, installSource: undefined }
-    // 管理员模式下的第二轮：官方安装器那份已经卸掉，剩下的交给普通窗口去卸，等客户在那边卸完。
-    if (query.has('uninstallHandOff')) return { outcome: 'delegated' as const, previousVersion }
-    // 程序已经卸掉，只剩几个旧版本文件删不掉（Claude Code 还开着）。
-    if (query.has('uninstallLeftovers')) {
-      const reason = 'Claude Code 已卸载，但有 1 个旧版本文件未能删除，可能仍有 Claude Code 在运行。'
-      return { outcome: 'manual-required' as const, previousVersion, error: reason,
-        manualHelp: { reason, manualCommand: 'Remove-Item -LiteralPath "C:\\Users\\Fixture\\.local\\share\\claude\\versions\\1.2.3"', cleanUpAvailable: true } }
-    }
-    return { outcome: 'uninstalled' as const, previousVersion }
-  },
+  uninstallCli: uninstallFixture,
   // 「一键清理」：第一次那个文件还被占着，第二次删掉了。
   cleanUninstallLeftovers: async () => {
     leftoverCleanups += 1
     return { remaining: leftoverCleanups === 1 ? 1 : 0 }
   },
   installCodexDesktop: async () => {
+    if (!system.desktopApps.codex.installed) {
+      system.desktopApps.codex = { ...system.desktopApps.codex, installed: true, version: '1.2.3', appVersion: '1.2.3' }
+      return { action: 'installed' as const, previousVersion: null, installedVersion: '1.2.3' }
+    }
     if (!query.has('codexMacUpdate')) return { action: 'unchanged' as const, previousVersion: '1.2.3', installedVersion: '1.2.3' }
     if (nextInstallHeld) {
       nextInstallHeld = false
@@ -1064,7 +1219,8 @@ const methods = {
     ? fixtureRunningTools(providers)
     : { running: [], unknown: [], codexDesktopRunning: false, canRestartCodexDesktop: false },
   // modelGone：Claude Code 里设的默认模型当前账号用不了，打开前该问一句；换过之后就不再问。
-  checkToolModels: async (provider: ProviderId) => query.has('modelGone') && provider === 'claude' && config.providers.claude.model !== 'claude-opus-5-5'
+  checkToolModels: async (provider: ProviderId) => query.has('modelListed') ? { status: 'ok' as const, pickerRefreshed: false }
+    : query.has('modelGone') && provider === 'claude' && config.providers.claude.model !== 'claude-opus-5-5'
     ? { status: 'unavailable' as const, model: config.providers.claude.model, replacement: 'claude-opus-5-5' }
     : { status: 'skipped' as const },
   // cliModelHints：服务状态文件的型号表把 Claude Code 的默认换成 claude-opus-6、Codex 的换成 gpt-fixture。
@@ -1118,6 +1274,7 @@ const methods = {
     // ?regrouped=claude：这个工具的 Key 换了分组（买了订阅、订阅到期），开机这一轮要给已连好的它换 Key。
     // 同主进程：已下线的 Gemini CLI 不再领 Key。
     const providers = ['claude', 'codex', 'grok'] as ProviderId[]
+    if (query.has('retryCodex')) return { ready: [], failed: [{ provider: 'grok' as const, group: 'group', message: '分组不可用' }] }
     const regrouped = providers.filter((provider) => query.get('regrouped') === provider)
     // ?imageSkillStale：画图技能里有客户改过的文件、没自动换成新版，首页出带「更新」的那句；点过「更新」换好以后不再带。
     const imageSkillStale = query.has('imageSkillStale') && !imageSkillUpdated ? { imageSkillStale: '0123456789abcdef0123456789abcdef' } : {}
@@ -1139,9 +1296,18 @@ const methods = {
     return { updated: true }
   },
   configureManagedCliKeys: async (input) => {
+    if (input.subscriptionCheck) {
+      if (++groupChecks === 1 && billingFixture === 'timeout') return { subscriptionIssue: 'network' as const, configured: [], failed: [] }
+      if (billingFixture === 'unauthorized') return { subscriptionIssue: 'auth' as const, configured: [], failed: [] }
+      if (billingFixture === 'existing') return { subscriptionCurrent: ['claude' as const], configured: [], failed: [] }
+    }
     const configured: ProviderId[] = []
     const failed: Array<{ provider: ProviderId; message: string }> = []
     for (const provider of input.providers) {
+      if (query.has('retryCodex') && provider === 'codex' && window.v2Test.calls.filter(entry => entry.method === 'configureManagedCliKeys').length === 1) {
+        failed.push({ provider, message: 'ETIMEDOUT' })
+        continue
+      }
       if (query.has('bootstrapPartial') && provider === 'claude' && window.v2Test.calls.filter((entry) => entry.method === 'configureManagedCliKeys').length === 1) {
         failed.push({ provider, message: 'Claude 分组暂时不可用' })
         continue
@@ -1189,7 +1355,9 @@ const methods = {
   // 「验证密钥」：两个型号都在；要它没过就用 v2Test.fail 带上主进程那几句。
   checkCodexDeepSeekKey: async () => ({ models: ['deepseek-flash', 'deepseek-v4-pro'] as DeepSeekCodexModel[] }),
   refreshOfficialChatGptUsage: async () => ({ planLabel: 'Plus', renewsAt: null, resetCredits: null, windows: [{ id: 'weekly', label: '周限额', remainingPercent: 72, resetAt: null }], checkedAt: new Date().toISOString() }),
-  listAiChatGroups: async () => [{ name: 'fixture-group', description: '本地测试分组', ratio: 1 }],
+  listAiChatGroups: async () => query.has('productDemo')
+    ? [{ name: '图片创作', description: '图片编辑', ratio: 1, image: true }]
+    : [{ name: 'fixture-group', description: '本地测试分组', ratio: 1 }],
   openCanvasWindow: async () => undefined,
   // 照主进程那份的规矩列：垃圾桶和音频不在这里；film 只认点名的那几段视频；搜索对名字、那句描述、画布项目的名字，或者页面先搜到的编号。
   // 带了 canvasProjectId 就只列那个画布项目里生成的（只是放在它节点上的不算），各类的数也只数这一份。
@@ -1221,6 +1389,11 @@ const methods = {
     const height = 512 * input.scale
     addFixtureLibraryEntry({ assetId, mediaType: 'image', createdAt: new Date().toISOString(), mimeType: 'image/png', fileName: `xingmang-${assetId}.png`, ...(input.prompt ? { prompt: input.prompt } : {}) })
     return { assetId, localUrl: `xingmang-asset://${assetId}`, mimeType: 'image/png' as const, fileName: `xingmang-${assetId}.png`, width, height }
+  },
+  readAiVideoClipRange: async () => {
+    if (query.get('videoFilms') !== 'compose') throw new Error('测试未启用片段读取')
+    await new Promise<void>((resolve) => window.addEventListener('fixture-fail-compose', () => resolve(), { once: true }))
+    throw new Error('本地测试片段读取失败')
   },
   saveAiVideo: async () => ({ saved: true }),
   openAiVideo: async () => undefined,
@@ -1260,7 +1433,7 @@ const methods = {
     canvasProjects = [created, ...canvasProjects]
     return { projectId: created.id, projectName: created.name, created: true, assetId: input.assetId, mediaType: input.mediaType }
   },
-  // Phase 4 决策 5A：「在创作工坊中打开」把 video-studio 工程无损转存为画布项目，绝不删改原工程。
+  // Phase 4 决策 5A：「在创作工坊中打开」把 video-studio 工程副本转存为画布项目，绝不删改原工程。
   openVideoProjectInCanvas: async (input) => {
     const created = { id: `fixture-canvas-video-${canvasProjects.length + 1}`, name: input.name, updatedAt: Date.now() }
     canvasProjects = [created, ...canvasProjects]
@@ -1316,6 +1489,7 @@ const methods = {
     return structuredClone(chatHistoryFiles.get(scope) ?? { index: null, conversations: [] })
   },
   writeAiChatHistory: async (input) => {
+    if (query.has('firstPhraseWriteFails') && importAppDataCount === 1) throw new Error('常用语写入失败，请重试')
     if (!query.has('chatImport')) return
     const files = new Map((chatHistoryFiles.get(input.scope)?.conversations ?? []).map((file) => [file.key, file.content]))
     for (const file of input.put) files.set(file.key, file.content)
@@ -1327,6 +1501,10 @@ const methods = {
       await new Promise<void>((resolve) => { releaseImport = resolve })
     }
     importAppDataCount += 1
+    if (query.has('onlyPhrases')) return {
+      conversations: [], phrases: ['旧电脑上存的一句', '旧电脑上存的一句'], conflictLabels: [], conflictingSettings: { version: 2 },
+      settings: { version: 2, ...(query.has('phraseSettings') ? { reducedMotion: true } : {}) },
+    }
     const messages = [{ id: 'old-message', role: 'user' as const, content: '旧电脑上问过的话', reasoning: '', status: 'complete' as const, createdAt: 1 }]
     if (query.has('chatImportContinued') && importAppDataCount > 1) messages.push({ id: 'old-message-later', role: 'user' as const, content: '旧电脑上后来又问的', reasoning: '', status: 'complete' as const, createdAt: 2 })
     // ?transferPicture：旧电脑上那个对话里有一张出好的图，文件是带着作品导出的，图原样在文件里。
@@ -1352,8 +1530,8 @@ const methods = {
     ? { ...fixtureWorks, ...(query.has('transferCanvasProjects') ? { bytes: fixtureWorks.bytes + 35 * 1024 ** 2, canvasProjects: 3, canvasProjectsUnreachable: 1 } : {}) }
     : { images: 0, videos: 0, audios: 0, bytes: 0 },
   exportAppData: async (input) => input.includeWorks
-    ? { outputPath: 'C:\\Users\\fixture\\Downloads\\星芒数据导出-2026-11-22\\星芒聊天记录与设置.json', conversations: input.conversations.length, videoProjects: input.videoProjects?.length ?? 0, works: { folderName: '星芒数据导出-2026-11-22', count: 128, ...(query.has('transferCanvasProjects') ? { canvasProjects: 3 } : {}) } }
-    : { outputPath: 'C:\\Users\\fixture\\Downloads\\星芒聊天记录与设置-2026-11-22.json', conversations: input.conversations.length, videoProjects: input.videoProjects?.length ?? 0 },
+    ? { outputPath: 'C:\\Users\\fixture\\Downloads\\星芒数据导出-2026-11-22\\星芒聊天记录与设置.json', conversations: input.conversations.length, phrases: input.phrases?.length ?? 0, videoProjects: input.videoProjects?.length ?? 0, works: { folderName: '星芒数据导出-2026-11-22', count: 128, ...(query.has('transferCanvasProjects') ? { canvasProjects: 3 } : {}) } }
+    : { outputPath: 'C:\\Users\\fixture\\Downloads\\星芒聊天记录与设置-2026-11-22.json', conversations: input.conversations.length, phrases: input.phrases?.length ?? 0, videoProjects: input.videoProjects?.length ?? 0 },
   importAppWorks: async (token) => {
     if (token !== 'fixture-works-token') throw new Error('请再次点击「导入」。')
     return { status: 'done' as const, added: 120, existing: 8, failed: 0, ...(query.has('transferCanvasProjects') ? { canvasProjects: { added: 3, existing: 1, full: 0, failed: 0 } } : {}) }
@@ -1400,4 +1578,5 @@ const api = new Proxy(methods, { get(target, name) {
   }
 } }) as unknown as XingmangApi
 window.xingmang = api
-createRoot(document.getElementById('root')!).render(<StrictMode><RendererV2App api={api} accelerationPreview={query.has('accelerationPreview')} /></StrictMode>)
+const FixtureRoot = query.has('singleMount') ? Fragment : StrictMode
+createRoot(document.getElementById('root')!).render(<FixtureRoot><RendererV2App api={api} accelerationPreview={query.has('accelerationPreview')} /></FixtureRoot>)

@@ -1,10 +1,11 @@
+import { useRef } from 'react'
 import type { Dispatch, RefObject, SetStateAction } from 'react'
-import type { AccountSessionState, AccountSourceTarget, AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravitySourceSwitchResult, AntigravityTarget } from '../../../../electron/ipc-contract'
+import type { AccountSessionState, AntigravitySourceTarget, AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravitySourceSwitchResult, AntigravityTarget } from '../../../../electron/ipc-contract'
 import type { LatestRequest } from '../../latest-request'
 import type { AuthMode } from '../auth'
 import type { AppToast, Toolbox, ToolsApi } from '../app/runtime-context'
 import { antigravityCloseFirstNotice, antigravityInstallNotice, antigravityJobKey, antigravityPreparingLabel, antigravityWorkspaceGoneNotice, openAntigravityCliIn } from './antigravity'
-import { cliLaunchWaitsOn, desktopLaunchWaitsOn, launchWaitLabel } from './launch-notice'
+import { cliLaunchWaitsOn, desktopLaunchWaitsOn, launchDeclined, launchWarning, launchWaitLabel } from './launch-notice'
 import { installAccountGateOf, type InstallAccountGate } from './install-gate'
 import { jobToolName } from './tool-jobs'
 
@@ -28,6 +29,8 @@ interface AntigravityActionsOptions {
  */
 export function useAntigravityActions(options: AntigravityActionsOptions) {
   const { toolsApi, toolbox, toast, session, mounted, accountEpoch, setAuth, installGate, onInstallGate } = options
+  const refresh = useRef(toolbox.refreshAntigravity)
+  refresh.current = toolbox.refreshAntigravity
 
   // 装好以后主进程接着按当前账号写设置；没写成（没登录、服务暂时不可用）也算装好了，那句原因随结果回来。
   async function install(target: AntigravityTarget) {
@@ -46,11 +49,21 @@ export function useAntigravityActions(options: AntigravityActionsOptions) {
       if (outcome.gate) { if (mounted.current) onInstallGate(outcome.gate); return }
       const result = outcome.result
       if (!completed || !result || !mounted.current) return
-      toolbox.noteAntigravityStatus(result.status)
-      if (!epoch()) return
+      if (!epoch()) {
+        void refresh.current()
+        toast.show('账号已变化，请在当前账号下重新确认 Antigravity 的连接设置。', 'warn')
+        return
+      }
+      const detected = target === 'cli' ? result.status.cliInstalled : result.status.desktopInstalled
+      toolbox.noteAntigravityStatus(detected ? result.status : { ...result.status, configured: false, incomplete: true })
       const notice = antigravityInstallNotice(target, result)
       toast.show(notice.text, notice.tone)
-    } catch (cause) { if (mounted.current && epoch()) throw cause }
+    } catch (cause) {
+      if (!mounted.current) return
+      void refresh.current()
+      if (epoch()) throw cause
+      toast.show('账号已变化，已停止原账号的设置。请重新检测 Antigravity。', 'warn')
+    }
   }
 
   /**
@@ -58,6 +71,10 @@ export function useAntigravityActions(options: AntigravityActionsOptions) {
    * 没记住过或客户点了「选择其他文件夹…」就先弹选择窗口；记住的那个不在了，提示一句再弹（openAntigravityCliIn）。
    */
   async function open(target: AntigravityTarget, chooseFolder = false) {
+    if (toolbox.antigravity?.incomplete) {
+      await toolbox.refreshAntigravity()
+      return
+    }
     const official = toolbox.antigravity?.official === true
     if (!official && (!session.authenticated || !session.account)) { setAuth('login'); return }
     const epoch = accountEpoch.capture()
@@ -67,7 +84,19 @@ export function useAntigravityActions(options: AntigravityActionsOptions) {
       if (target === 'cli') {
         const opened = await openAntigravityCliIn(chooseFolder ? undefined : toolbox.snapshot?.config.rememberedWorkspace, {
           choose: () => toolsApi.chooseWorkspace(),
-          open: (workspace) => toolbox.run(key, launchWaitLabel(toolbox.jobs, jobToolName, cliLaunchWaitsOn(antigravityJobKey('cli'))), () => toolsApi.openAntigravityCli(workspace)),
+          open: async (workspace) => {
+            let opened = false
+            await toolbox.run(key, launchWaitLabel(toolbox.jobs, jobToolName, cliLaunchWaitsOn(antigravityJobKey('cli'))), async () => {
+              const result = await toolsApi.openAntigravityCli(workspace)
+              if (!current() || launchDeclined(result)) return
+              opened = true
+              const warning = launchWarning(result)
+              if (warning) toast.show(warning, 'warn')
+              // 目录提醒也能选另一个项目，主进程已按同一记忆策略存好。
+              if (result) void toolbox.refreshSavedConfig(current).catch(() => undefined)
+            })
+            return opened
+          },
           current,
           missing: () => toast.show(antigravityWorkspaceGoneNotice, 'warn'),
           // 主进程选完就记下了，首页手上那份配置里还是旧的（多半就是刚才那个不在的）：重读一次，
@@ -82,31 +111,44 @@ export function useAntigravityActions(options: AntigravityActionsOptions) {
       if (!opened || !mounted.current) return
       void toolbox.refreshAntigravity()
       if (epoch() && outcome.result?.closeFirst) toast.show(antigravityCloseFirstNotice, 'warn')
-    } catch (cause) { if (mounted.current && epoch()) throw cause }
+    } catch (cause) {
+      if (mounted.current) void refresh.current()
+      if (current()) throw cause
+    }
   }
 
   /**
    * 两张卡读同一份设置，一起切：切回官方账号撤掉星芒写的设置（不用登录），改用当前账号按当前账号写一份（没登录先去登录）。
    * 进度挂在点的那张卡上，两张卡的新状态随结果回来；主进程那句提示照原样上屏（同 Claude Desktop 卡上的切换）。
    */
-  async function switchSource(id: AntigravityTarget, target: AccountSourceTarget) {
+  async function switchSource(id: AntigravityTarget, target: AntigravitySourceTarget) {
     if (target === 'account' && (!session.authenticated || !session.account)) { setAuth('login'); return }
     const epoch = accountEpoch.capture()
     const outcome: { result?: AntigravitySourceSwitchResult } = {}
     try {
-      await toolbox.run(`switch:${antigravityJobKey(id)}`, target === 'account' ? '正在改用当前账号' : '正在切回官方账号', async () => {
+      await toolbox.run(`switch:${antigravityJobKey(id)}`, target === 'restore' ? '正在恢复原配置' : target === 'account' ? '正在改用当前账号' : '正在切回官方账号', async () => {
         try {
           outcome.result = await toolsApi.switchAntigravitySource(target)
         } finally {
           // 没切成也重读一次：主进程可能已经记下了客户选的那个，只是设置没改完。
-          if (!outcome.result && mounted.current) void toolbox.refreshAntigravity()
+          if (!outcome.result && mounted.current) void refresh.current()
         }
       })
-    } catch (cause) { if (mounted.current && epoch()) throw cause }
+    } catch (cause) {
+      if (!mounted.current || !epoch()) return
+      if (cause instanceof Error && cause.message.includes('已保留 Antigravity 的外部配置。')) {
+        toast.show('已保留 Antigravity 的外部配置。', 'warn')
+        return
+      }
+      throw cause
+    }
     const result = outcome.result
     if (!result || !mounted.current) return
+    if (!epoch()) { void refresh.current(); return }
     toolbox.noteAntigravityStatus(result.status)
-    if (epoch()) toast.show(result.message, 'ok')
+    const confirmed = target === 'restore' ? result.status.external : target === 'account' ? result.status.configured : result.status.official
+    if (!confirmed || result.status.incomplete) toast.show('Antigravity 切换未完成，请重新检测。', 'warn')
+    else toast.show(result.message, 'ok')
   }
 
   return { installAntigravity: install, openAntigravity: open, switchAntigravitySource: switchSource }

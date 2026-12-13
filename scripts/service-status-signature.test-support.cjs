@@ -25,15 +25,23 @@ function createTestSigner() {
 /** 建好临时目录：scripts、node_modules 指回仓库，electron/update-package-signature.ts 只钉 pinnedKeys。 */
 function createPinnedWorkspace(prefix, pinnedKeys) {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
-  fs.symlinkSync(path.join(ROOT, 'scripts'), path.join(workspace, 'scripts'))
-  fs.symlinkSync(path.join(ROOT, 'node_modules'), path.join(workspace, 'node_modules'))
-  fs.mkdirSync(path.join(workspace, 'electron'))
-  const lines = pinnedKeys.map((key) => `  '${key}',`).join('\n')
-  fs.writeFileSync(
-    path.join(workspace, 'electron', 'update-package-signature.ts'),
-    `// update-signing-keys:begin\nexport const updateSigningPublicKeys: readonly string[] = [\n${lines}\n]\n// update-signing-keys:end\n`,
-  )
-  return workspace
+  // 两个目录只供测试脚本定位依赖，Windows 普通用户可创建目录联接。仍由 Node 保留入口链接。
+  const kind = process.platform === 'win32' ? 'junction' : 'dir'
+  try {
+    for (const name of ['scripts', 'node_modules']) {
+      fs.symlinkSync(path.join(ROOT, name), path.join(workspace, name), kind)
+    }
+    fs.mkdirSync(path.join(workspace, 'electron'))
+    const lines = pinnedKeys.map((key) => `  '${key}',`).join('\n')
+    fs.writeFileSync(
+      path.join(workspace, 'electron', 'update-package-signature.ts'),
+      `// update-signing-keys:begin\nexport const updateSigningPublicKeys: readonly string[] = [\n${lines}\n]\n// update-signing-keys:end\n`,
+    )
+    return workspace
+  } catch (error) {
+    fs.rmSync(workspace, { recursive: true, force: true })
+    throw error
+  }
 }
 
 module.exports = { PRESERVE_SYMLINKS, createPinnedWorkspace, createTestSigner }

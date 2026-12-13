@@ -3,6 +3,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import * as TOML from '@iarna/toml'
+import { expandInlineCodexProviders, parseCodexToml, unsupportedCodexToml } from './codex-config-syntax'
 import { staleConfigBackups, uniqueConfigBackupPath } from './config-file-backups'
 import { noteToolConfigWrite } from './config-read-cache'
 import { isRecord } from './input-guards'
@@ -201,6 +202,10 @@ function findTomlSection(
   keyPath: readonly string[],
   index?: number,
 ): { header: number; end: number } | null {
+  if (!keyPath.length) {
+    const first = lines.findIndex((line) => tomlHeader(lineText(line)) !== null)
+    return { header: -1, end: first < 0 ? lines.length : first }
+  }
   let header = -1
   let seen = 0
   for (let line = 0; line < lines.length; line += 1) {
@@ -247,7 +252,10 @@ export function setTomlKeyText(
   key: string,
   value: unknown,
 ): string | null {
-  const literal = tomlScalarLiteral(value)
+  // Grok 在已有 [models] 中补一项字符串名单。原有的多行数组不在这里改。
+  const literal = Array.isArray(value) && value.every((item) => typeof item === 'string')
+    ? `[${value.map(tomlScalarLiteral).join(', ')}]`
+    : tomlScalarLiteral(value)
   if (literal === null) return null
   const lines = source.split(/(?<=\n)/)
   const range = findTomlSection(lines, section.keyPath, section.index)
@@ -420,4 +428,73 @@ function editTomlEntryText(
     content = setTomlKeyText(content, section, key, value)
   }
   return content
+}
+
+// 配置合并既会补若干个顶层选择，也会改一张已有服务表。先用原来的按行工具，
+// 表头撞上多行字符串、内联表不能直接改等情况靠整份重新解析拦下。
+function editTomlFields(
+  source: string,
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+  keyPath: readonly string[] = [],
+): string | null {
+  let text: string | null = source
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    const was = before[key]
+    const now = after[key]
+    if (isDeepStrictEqual(was, now)) continue
+    if (text === null) return null
+    if (isTomlTable(now)) {
+      if (isTomlTable(was)) text = editTomlFields(text, was, now, [...keyPath, key])
+      else if (was === undefined) text = appendTomlText(text, nestTomlValue([...keyPath, key], now))
+      else return null
+    } else if (now === undefined) {
+      if (isTomlTable(was)) text = removeTomlTableText(text, [...keyPath, key])
+      else if (!keyPath.length) {
+        const match = new RegExp('^[ \\t]*(?:' + keySpellings(key) + ')[ \\t]*=[^\\n]*(?:\\n|$)', 'm')
+        text = text.replace(match, '')
+      } else return null
+    } else if (Array.isArray(now) && !keyPath.length && was === undefined) {
+      const newline: string = text.includes('\r\n') ? '\r\n' : '\n'
+      const line: string = TOML.stringify({ [key]: now }).replace(/\r?\n/g, newline)
+      text = line + text
+    } else {
+      text = setTomlKeyText(text, { keyPath }, key, now)
+    }
+  }
+  return text
+}
+
+/** Grok 使用标准 TOML 解析器。和 Codex 一样，只有完整读回与计划相符才可采用按行修改。 */
+export function mergeGrokToml(source: string, expected: Record<string, unknown>): string {
+  try {
+    const candidate = editTomlFields(source, TOML.parse(source), expected)
+    const { content, rewritten } = renderTomlEdit(source, expected, candidate)
+    if (!rewritten || isDeepStrictEqual(TOML.parse(content), expected)) return content
+  } catch {
+    // 解析器的错误可能带原文，不能把配置内容交给界面或日志。
+  }
+  throw new Error('Grok 配置合并后无法核对原有设置，未执行修改')
+}
+
+export function mergeCodexToml(source: string, expected: Record<string, unknown>): string {
+  try {
+    const before = parseCodexToml(source)
+    const expanded = !isTomlTable(before.model_providers) || isDeepStrictEqual(before.model_providers, expected.model_providers)
+      ? null : expandInlineCodexProviders(source)
+    const original = expanded && isDeepStrictEqual(parseCodexToml(expanded), before) ? expanded : source
+    const candidate = editTomlFields(original, before, expected)
+    if (candidate !== null && isDeepStrictEqual(parseCodexToml(candidate), expected)) return candidate
+  } catch {
+    // 行内改动有歧义时，仅对旧解析器也能读回的内容尝试原有的整表合并。
+  }
+  try {
+    // 旧解析器读不了的原文不能走它的整份重排。能重排的也要读回核对，以免丢失大整数等值。
+    TOML.parse(source)
+    const { content } = renderTomlEdit(source, expected, null)
+    if (isDeepStrictEqual(parseCodexToml(content), expected)) return content
+  } catch {
+    // Parser diagnostics include excerpts of the configuration.
+  }
+  throw new Error(unsupportedCodexToml)
 }

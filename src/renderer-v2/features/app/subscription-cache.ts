@@ -1,8 +1,10 @@
-import type { AccountSubscriptionSelf } from '../../../../electron/ipc-contract'
+import type { AccountSubscriptionPlan, AccountSubscriptionSelf } from '../../../../electron/ipc-contract'
 
 export interface AccountSubscriptionCacheSnapshot {
   scope: string | null
   self: AccountSubscriptionSelf | null
+  failed?: boolean
+  plans?: AccountSubscriptionPlan[]
   /** 套餐 id → 名字；订阅本身带了名字（历史账号）时不去读套餐列表。 */
   planNames: ReadonlyMap<number, string>
   /**
@@ -15,10 +17,13 @@ export interface AccountSubscriptionCacheSnapshot {
 export interface AccountSubscriptionCache {
   getSnapshot(): AccountSubscriptionCacheSnapshot
   subscribe(listener: () => void): () => void
+  /** 换站或换号立即清空上一个账号，不依赖余额请求先完成。 */
+  setScope(scope: string | null): void
   /** 换了账号，或上次读过超过 maxAge 才真去读；其余时候什么都不做。 */
   refreshIfStale(scope: string | null): Promise<void>
-  /** 刚买好订阅：不等 maxAge，读完手上这一次（它可能是付款前发出的）再读一次。 */
+  /** 刚买好订阅，废弃付款前的旧请求并立即重读。 */
   refreshNow(scope: string | null): Promise<void>
+  readPage(scope: string, force: boolean): Promise<{ subscriptions: AccountSubscriptionSelf; plans: AccountSubscriptionPlan[] }>
   dispose(): void
 }
 
@@ -34,9 +39,9 @@ export const subscriptionFirstReadRetry = 30_000
 
 const empty: AccountSubscriptionCacheSnapshot = { scope: null, self: null, planNames: new Map(), readAt: null }
 
-export function createAccountSubscriptionCache({ readSelf, readPlanNames, now = Date.now, maxAge = subscriptionCacheMaxAge, firstReadRetry = subscriptionFirstReadRetry }: {
+export function createAccountSubscriptionCache({ readSelf, readPlans, now = Date.now, maxAge = subscriptionCacheMaxAge, firstReadRetry = subscriptionFirstReadRetry }: {
   readSelf: () => Promise<AccountSubscriptionSelf>
-  readPlanNames: () => Promise<ReadonlyMap<number, string>>
+  readPlans: () => Promise<AccountSubscriptionPlan[]>
   now?: () => number
   maxAge?: number
   firstReadRetry?: number
@@ -47,6 +52,14 @@ export function createAccountSubscriptionCache({ readSelf, readPlanNames, now = 
   // A failed read counts as an attempt, so an outage does not turn every
   // balance refresh into a second request.
   let attemptedAt: number | null = null
+  let generation = 0
+  let planRead: Promise<AccountSubscriptionPlan[]> | null = null
+  function plansForPage() {
+    if (planRead) return planRead
+    const current = readPlans().finally(() => { if (planRead === current) planRead = null })
+    planRead = current
+    return current
+  }
   // Failures in a row before this account was ever read. Only these shorten
   // the wait: once a read has landed the old value stays on screen, so the
   // usual few-minute rhythm is fine.
@@ -58,34 +71,47 @@ export function createAccountSubscriptionCache({ readSelf, readPlanNames, now = 
     for (const listener of listeners) listener()
   }
 
-  function refreshIfStale(scope: string | null): Promise<void> {
-    if (disposed) return Promise.resolve()
-    if (scope !== snapshot.scope) {
+  function setScope(scope: string | null) {
+    if (!disposed && scope !== snapshot.scope) {
+      generation++
+      planRead = null
+      inFlight = null
       attemptedAt = null
       firstReadFailures = 0
       publish({ ...empty, scope })
     }
+  }
+
+  function refreshIfStale(scope: string | null): Promise<void> {
+    if (disposed) return Promise.resolve()
+    setScope(scope)
     if (!scope) return Promise.resolve()
     if (inFlight?.scope === scope) return inFlight.promise
     const wait = firstReadFailures > 0 ? Math.min(maxAge, firstReadRetry * 2 ** (firstReadFailures - 1)) : maxAge
     if (attemptedAt !== null && now() - attemptedAt < wait) return Promise.resolve()
     attemptedAt = now()
+    const turn = generation
     const flight = { scope, promise: Promise.resolve() }
     flight.promise = (async () => {
       try {
         const self = await readSelf()
+        if (disposed || generation !== turn) return
+        if (self.activeSubscriptions.some(item => item.status === 'active'
+          && (!Number.isFinite(Date.parse(item.endsAt)) || (item.startedAt && !Number.isFinite(Date.parse(item.startedAt)))))) {
+          throw new Error('订阅有效期暂时无法核对')
+        }
         const needsNames = self.activeSubscriptions.some((subscription) => !subscription.groupName)
-        const planNames = needsNames ? await readPlanNames().catch(() => snapshot.planNames) : snapshot.planNames
-        if (!disposed && snapshot.scope === scope) {
+        const plans = needsNames || snapshot.plans ? await plansForPage().catch(() => undefined) : undefined
+        if (!disposed && generation === turn) {
           firstReadFailures = 0
-          publish({ scope, self, planNames, readAt: now() })
+          const planNames = plans ? new Map(plans.map(plan => [plan.id, plan.title])) : snapshot.planNames
+          publish({ scope, self, plans, planNames, readAt: now() })
         }
       } catch {
-        // Keep what was read last for this account: one failed read must not
-        // bring back the "余额只剩 $0" warning for a customer on a subscription.
-        // Nothing read yet means readAt stays null, which the screens treat as
-        // "unknown", never as "no subscription".
-        if (!disposed && snapshot.scope === scope && snapshot.readAt === null) firstReadFailures++
+        if (!disposed && generation === turn) {
+          if (snapshot.readAt === null) firstReadFailures++
+          publish({ ...snapshot, failed: true })
+        }
       } finally {
         if (inFlight === flight) inFlight = null
       }
@@ -95,13 +121,30 @@ export function createAccountSubscriptionCache({ readSelf, readPlanNames, now = 
   }
 
   async function refreshNow(scope: string | null): Promise<void> {
-    if (!scope || scope !== snapshot.scope) return refreshIfStale(scope)
-    if (inFlight?.scope === scope) await inFlight.promise
+    if (!scope || scope !== snapshot.scope) return
+    // 购买前发出的响应不再发布。旧账号的回调也不能把缓存切回去。
+    generation++
+    inFlight = null
+    planRead = null
     attemptedAt = null
     return refreshIfStale(scope)
   }
 
+  async function readPage(scope: string, force: boolean) {
+    if (disposed || snapshot.scope !== scope) throw new Error('账号已切换，请重新读取订阅')
+    const request = force ? refreshNow(scope) : refreshIfStale(scope)
+    const turn = generation
+    await request
+    if (disposed || turn !== generation || snapshot.failed || !snapshot.self) throw new Error('暂时无法读取订阅，请稍后重试')
+    const plans = snapshot.plans ?? await plansForPage()
+    if (disposed || turn !== generation) throw new Error('账号已切换，请重新读取订阅')
+    if (!snapshot.plans) publish({ ...snapshot, plans, planNames: new Map(plans.map(plan => [plan.id, plan.title])) })
+    return { subscriptions: snapshot.self, plans }
+  }
+
   return {
+    setScope,
+    readPage,
     getSnapshot: () => snapshot,
     subscribe(listener) {
       listeners.add(listener)

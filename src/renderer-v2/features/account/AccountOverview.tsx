@@ -1,17 +1,19 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { ChevronRight, LogOut, Monitor, RefreshCw, Users, Zap } from 'lucide-react'
+import { ChevronRight, CreditCard, KeyRound, LogOut, Monitor, RefreshCw, UserPlus, Users, Wallet, Zap } from 'lucide-react'
 import { Button, Dialog, Pill } from '../../ui'
 import { AnimatedMoney } from '../../ui/motion'
 import { dollars, PlaceholderBar, ResultNotice, useOperation, useRefreshRequest, useResource } from '../../business-common'
-import { accountSiteId, accountSupports } from '../../account-context'
+import { accountScope, accountSiteId, accountSupports } from '../../account-context'
 import { accountSwitchAnchor, billingOptions, type AccountLanding } from '../../registry/business'
 import type { V2Bridge } from '../../types'
 import type { AccountSessionState } from '../../../../electron/ipc-contract'
 import { isActiveProviderId } from '../../../../electron/catalog'
-import { subscriptionEndDate, type UsableSubscription } from '../../../../electron/subscription-summary'
+import { usageCost } from './usage'
+import { subscriptionEndDate, subscriptionMoney, type UsableSubscription } from '../../../../electron/subscription-summary'
+import { useWeekSpendRevision, weekSpendFor, weekSpendLabel } from '../tools/week-spend'
 import { accountSources } from '../auth/state'
-import { useSharedAccountBalance } from '../app/balance-context'
-import { balanceRunwayEmpty, type BalanceRunway } from '../app/balance-runway'
+import { useSharedAccountBalance, useSharedSubscription } from '../app/balance-context'
+import { balanceRunwayEmpty, balanceRunwayText, type BalanceRunway } from '../app/balance-runway'
 import { balanceStatusText } from '../shell/balance-status'
 import { useOnlineStatus } from '../shell/useOnlineStatus'
 import { logoutChatImageNote } from '../../chat-image-work'
@@ -20,11 +22,9 @@ import {
   countAccountKeys,
   inviteRateText,
   keyCountText,
-  localSpendDays,
   runwayDaysText,
   spendBarHeights,
   spendDayTitle,
-  spendSegmentQuery,
   subscriptionOverview,
   subscriptionOverviewText,
 } from './account-center'
@@ -54,32 +54,34 @@ function Row({ label, value, muted }: { label: string; value: ReactNode; muted?:
 }
 
 /** 近 7 天每天花了多少：只星芒账号有按天的数（supportsDashboardTrends），一天一段读。 */
-function useWeekSpend(api: V2Bridge, enabled: boolean, quotaPerUnit: number, refreshRequest?: number) {
+function useWeekSpend(api: V2Bridge, scope: string | null, quotaPerUnit: number, refreshRequest?: number) {
+  const reader = weekSpendFor(api)
+  const revision = useWeekSpendRevision(reader)
   const load = useCallback(async () => {
-    if (!enabled) return null
-    const days = localSpendDays(new Date())
-    const totals = await Promise.all(days.map(async (day, index) =>
-      (await api.getAccountDashboard(spendSegmentQuery(day, index === days.length - 1))).quota))
-    return days.map((day, index) => ({ ...day, usd: quotaPerUnit > 0 ? totals[index] / quotaPerUnit : 0 }))
-  }, [api, enabled, quotaPerUnit])
+    if (!scope || quotaPerUnit <= 0) return null
+    const { days } = await reader.read(scope)
+    return { revision, days: days.map(({ start, quota }, index) => ({
+      start, label: weekSpendLabel(start, index === days.length - 1), usd: quota / quotaPerUnit,
+    })) }
+  }, [reader, revision, scope, quotaPerUnit])
   const resource = useResource(load)
   useRefreshRequest(refreshRequest, () => void resource.reload())
-  return resource
+  return resource.data?.revision === revision && scope ? resource.data.days : null
 }
 
 function WeekSpend({ days, totalUsd }: { days: Array<{ start: number; label: string; usd: number }> | null; totalUsd: number | null }) {
-  if (!days) return totalUsd === null ? null : <div className="v2-acct-week"><div className="v2-acct-week-head"><span>近 7 天花费</span><b>{dollars(totalUsd)}</b></div></div>
+  if (!days) return totalUsd === null ? null : <div className="v2-acct-week"><div className="v2-acct-week-head"><span>近 7 天花费</span><b>{usageCost(totalUsd)}</b></div></div>
   const heights = spendBarHeights(days.map((day) => day.usd))
   const total = days.reduce((sum, day) => sum + day.usd, 0)
   const last = days.length - 1
   return (
     <div className="v2-acct-week" data-testid="account-overview-week">
-      <div className="v2-acct-week-head"><span>近 7 天花费</span><b>{dollars(total)}</b></div>
-      <div className="v2-acct-week-bars" role="img" aria-label={days.map((day) => spendDayTitle(day, dollars(day.usd))).join('；')}>
+      <div className="v2-acct-week-head"><span>近 7 天花费</span><b>{usageCost(total)}</b></div>
+      <div className="v2-acct-week-bars" role="img" aria-label={days.map((day) => spendDayTitle(day, usageCost(day.usd))).join('；')}>
         {days.map((day, index) => (
-          <div key={day.start} className={`v2-acct-week-col${index === last ? ' is-today' : ''}`} title={spendDayTitle(day, dollars(day.usd))}>
+          <div key={day.start} className={`v2-acct-week-col${index === last ? ' is-today' : ''}`} title={spendDayTitle(day, usageCost(day.usd))}>
             <div className="v2-acct-week-track">
-              <i style={{ height: `${heights[index]}%` }}>{index === last && <em>{dollars(day.usd)}</em>}</i>
+              <i style={{ height: `${heights[index]}%` }}>{index === last && <em>{usageCost(day.usd)}</em>}</i>
             </div>
             <span>{day.label}</span>
           </div>
@@ -138,14 +140,24 @@ export function AccountOverview({
   const supportsKeys = accountSupports(session, 'supportsKeyManagement')
   const supportsDevices = accountSupports(session, 'supportsSessionManagement')
   const trends = accountSupports(session, 'supportsDashboardTrends')
-  const week = useWeekSpend(api, trends, balance.quotaPerUnit, refreshRequest)
+  const week = useWeekSpend(api, trends && session.authenticated && active !== false ? accountScope(session) : null, balance.quotaPerUnit, refreshRequest)
   // 订阅、密钥把数、登录设备台数各读各的，一样没读到只空着那一行，不挡别的卡。
+  const shared = useSharedSubscription()
+  const sharedCache = shared?.cache
   const subscriptionLoad = useCallback(async () => {
-    if (!supportsSubscriptions) return null
+    if (!supportsSubscriptions || sharedCache) return null
     const [self, plans] = await Promise.all([api.getAccountSubscriptionSelf(), api.getAccountSubscriptionPlans().catch(() => [])])
     return subscriptionOverview(self, { now: Date.now(), quotaPerUnit: balance.quotaPerUnit, planNames: new Map(plans.map((plan) => [plan.id, plan.title])) })
-  }, [api, supportsSubscriptions, balance.quotaPerUnit])
-  const subscription = useResource(subscriptionLoad)
+  }, [api, supportsSubscriptions, balance.quotaPerUnit, sharedCache])
+  const local = useResource(subscriptionLoad)
+  const subscription = shared ? {
+    data: shared.snapshot?.failed ? null : subscriptionOverview(shared.snapshot?.self, {
+      now: shared.now, quotaPerUnit: balance.quotaPerUnit, planNames: shared.snapshot?.planNames,
+    }),
+    loading: !shared.snapshot?.self && !shared.snapshot?.failed,
+    error: shared.snapshot?.failed ? '暂时无法读取订阅' : '',
+    reload: () => shared.cache.refreshNow(shared.scope),
+  } : local
   const keysLoad = useCallback(async () => {
     if (!supportsKeys) return null
     return countAccountKeys((query) => api.getAccountKeys(query), (provider) => isActiveProviderId(provider))
@@ -168,6 +180,11 @@ export function AccountOverview({
   const runway = summary?.runway
   const usable = summary?.subscription
   const plan = subscription.data
+  const planState = plan?.availability === 'unknown' ? '额度待核对'
+    : plan?.availability === 'exhausted' ? '当前额度已用尽'
+    : plan?.expiring ? '即将到期'
+    : plan?.availability === 'unlimited' ? '不限额'
+    : plan?.short ? '即将用尽' : '生效中'
   // 读完了、没出错、也没有生效中的订阅：「暂无订阅」。重读时手上那份先留着。
   const subscriptionSettled = !plan && !subscription.loading && !subscription.error
   const preference = plan && accountSupports(session, 'supportsSubscriptionPreference') && plan.preference
@@ -179,7 +196,7 @@ export function AccountOverview({
       <div className="v2-acct-overview">
         <section className="v2-acct-card is-focus" data-testid="account-overview-balance">
           <div className="v2-acct-card-head">
-            <h2>账号余额</h2>
+            <h2><Wallet size={17} aria-hidden="true" />账号余额</h2>
             {supportsUsage && <MoreLink label="用量账单" onClick={() => onNavigate('usage')} />}
           </div>
           <div className="v2-acct-balance-top">
@@ -192,18 +209,19 @@ export function AccountOverview({
           {balanceState.error && <p role="status" className="v2-balance-error" title={balanceState.error}>更新失败，显示上次余额</p>}
           {!supportsUsage && <p className="v2-acct-note">这是当前账号的可用余额，消费记录可在官方网站查看。</p>}
           {usable?.name && usable.remainingUsd !== null && (
-            <p className="v2-acct-note">另有{usable.name} {dollars(usable.remainingUsd)}，{subscriptionEndDate(usable.endsAt)}到期</p>
+            <p className="v2-acct-note">{usable.subscriptionOnly ? '只用订阅 · ' : '另有'}{usable.name} {subscriptionMoney(usable.remainingUsd, dollars)}，{subscriptionEndDate(usable.endsAt)}到期</p>
           )}
+          {runway?.days == null && balanceRunwayText(runway ?? null) && <p className="v2-acct-note">{balanceRunwayText(runway ?? null)}</p>}
           {runway?.days !== null && runway?.days !== undefined && (
             <p className={`v2-acct-days${runway.low ? ' is-low' : ''}`}>{balanceRunwayEmpty(runway) ? '余额已经用完' : runwayDaysText(runway.days)}</p>
           )}
-          <WeekSpend days={trends ? week.data ?? null : null} totalUsd={trends ? null : summary?.weekUsageUsd ?? null} />
+          <WeekSpend days={week} totalUsd={trends ? null : summary?.weekUsageUsd ?? null} />
         </section>
         {supportsSubscriptions && (
           <section className="v2-acct-card" data-testid="account-overview-subscription">
             <div className="v2-acct-card-head">
-              <h2>我的订阅</h2>
-              {plan ? <Pill tone={plan.short ? 'warn' : 'ok'}>{plan.short ? '即将用尽' : '生效中'}</Pill>
+              <h2><CreditCard size={17} aria-hidden="true" />我的订阅</h2>
+              {plan ? <Pill tone={plan.availability === 'unknown' ? 'neutral' : plan.short ? 'warn' : 'ok'}>{planState}</Pill>
                 : subscriptionSettled && <Pill tone="neutral">暂无订阅</Pill>}
             </div>
             {subscription.error ? (
@@ -214,21 +232,21 @@ export function AccountOverview({
                 {plan.usedUsd !== null && plan.totalUsd !== null && (
                   <>
                     <div className={`v2-acct-bar${plan.short ? ' is-warn' : ''}`}><i style={{ width: `${Math.round(plan.usedUsd / plan.totalUsd * 100)}%` }} /></div>
-                    <Row label="已用额度" value={`${dollars(plan.usedUsd)} / ${dollars(plan.totalUsd)}`} />
+                    <Row label="已用额度" value={`${subscriptionMoney(plan.usedUsd, dollars)} / ${subscriptionMoney(plan.totalUsd, dollars)}`} />
                   </>
                 )}
                 {preference && <Row label="扣费顺序" value={preference} />}
               </>
             ) : subscriptionSettled ? (
-              <p className="v2-acct-note">当前按实际用量从账户余额扣费；开通订阅套餐可获得固定周期额度。</p>
+              <p className="v2-acct-note">{shared?.subscriptionOnly ? '当前只用订阅，没有生效中的套餐。可在「扣费顺序」中调整。' : '当前没有生效中的订阅。'}</p>
             ) : <PlaceholderBar width="12em" />}
             {supportsBilling && (plan || subscriptionSettled) && (
-              <div className="v2-acct-links"><MoreLink label={plan ? plan.short ? '前往续费' : '查看套餐' : '查看套餐'} onClick={() => onNavigate('recharge')} /></div>
+              <div className="v2-acct-links"><MoreLink label={plan?.expiring && plan.availability !== 'unknown' ? '前往续费' : '查看套餐'} onClick={() => onNavigate('recharge')} /></div>
             )}
           </section>
         )}
         <section className="v2-acct-well" data-testid="account-overview-security">
-          <h2>密钥与设备</h2>
+          <h2><KeyRound size={17} aria-hidden="true" />密钥与设备</h2>
           {supportsKeys && <Row label="密钥" value={keys.data ? keyCountText(keys.data.total, keys.data.inUse) : keys.error ? '—' : <PlaceholderBar width="4em" />} />}
           <Row label="登录设备" value={!supportsDevices ? '这个账号不提供管理' : devices.data !== null ? `${devices.data} 台` : devices.error ? '—' : <PlaceholderBar width="3em" />} muted={!supportsDevices} />
           <div className="v2-acct-links">
@@ -238,7 +256,7 @@ export function AccountOverview({
         </section>
         {supportsBilling && (
           <section className="v2-acct-well" data-testid="account-overview-invite">
-            <div className="v2-acct-well-head"><h2>邀请好友</h2><span>{inviteRateText(profile.affRebateRatePercent)}</span></div>
+            <div className="v2-acct-well-head"><h2><UserPlus size={17} aria-hidden="true" />邀请好友</h2><span>{inviteRateText(profile.affRebateRatePercent)}</span></div>
             <Row label="已邀请" value={`${profile.affCount} 人`} />
             <Row label="累计获得返利" value={balance.quotaPerUnit > 0 ? dollars(profile.affHistoryQuota / balance.quotaPerUnit) : '—'} />
             <div className="v2-acct-links"><MoreLink label="查看邀请码" onClick={() => onNavigate('invite')} /></div>
@@ -271,6 +289,7 @@ export function AccountOverview({
                   'logout',
                   async () => {
                     await (onLogout ? onLogout() : api.logoutAccount())
+                    if (!operation.current()) return
                     setLogout(false)
                     changed()
                   },

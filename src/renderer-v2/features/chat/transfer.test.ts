@@ -138,7 +138,7 @@ describe('exporting right after a reply finished', () => {
 // D41：聊天页藏在设置页后面照样收回复。以前「导入」一点就把聊天页卸下，正在回复、出图的那条被掐断，出图那条可能照样扣了费。
 describe('importing conversations while the chat is replying', () => {
   const tokens: symbol[] = []
-  function busy(label: string, restartWork?: 'chat' | 'video-compose') {
+  function busy(label: string, restartWork?: 'chat' | 'video-compose' | 'video-image') {
     const token = Symbol(label)
     tokens.push(token)
     markBackgroundWork(token, true, restartWork)
@@ -164,11 +164,37 @@ describe('importing conversations while the chat is replying', () => {
     expect(unmountChat).toHaveBeenCalledOnce()
   })
 
+  it.each([
+    ['video-compose', '视频正在合成，请待合成结束后再导入。'],
+    ['video-image', '正在生成分镜图片，请待生成结束后再导入。'],
+  ] as const)('protects %s before choosing a file, in the import queue and at the works reload', async (kind, message) => {
+    const files = memoryFiles()
+    const unmountChat = vi.fn()
+    const transfer = createChatTransfer(files.bridge, memoryStorage(), scope, unmountChat)
+    const imported = [conversation('from-old-computer')]
+    // 已选过文件，卸载前还在等同账号的队列。
+    const queued = transfer.importConversations(imported)
+    const token = busy(kind, kind)
+    const blocked = expect(queued).rejects.toThrow(message)
+    transfer.reloadCreate()
+    await blocked
+    expect(() => transfer.assertChatIdle()).toThrow(message)
+    await expect(transfer.importConversations(imported)).rejects.toThrow(message)
+    expect(unmountChat).not.toHaveBeenCalled()
+    expect(files.bridge.readAiChatHistory).not.toHaveBeenCalled()
+    expect(files.bridge.writeVideoStudioProjects).not.toHaveBeenCalled()
+    markBackgroundWork(token, false)
+    await expect(transfer.importConversations(imported)).resolves.toMatchObject({ added: 1 })
+    expect(unmountChat).toHaveBeenCalledOnce()
+    transfer.reloadCreate()
+    expect(unmountChat).toHaveBeenCalledTimes(2)
+  })
+
   it('is not held up by other work that the chat page does not do', async () => {
     const files = memoryFiles()
     const transfer = createChatTransfer(files.bridge, memoryStorage(), scope, () => undefined)
     busy('tool-jobs')
-    busy('video-compose', 'video-compose')
+    busy('account-bootstrap')
     expect(() => transfer.assertChatIdle()).not.toThrow()
     expect(await transfer.importConversations([conversation('from-old-computer')])).toEqual({ added: 1, updated: 0, skipped: 0, videosAdded: 0, videosSkipped: 0 })
   })
@@ -180,6 +206,21 @@ describe('importing conversations while the chat is replying', () => {
 
 // Fable 第二轮 Q7：「常用的话」跟聊天记录存在一起，迁移到新电脑时一起带走。
 describe('moving saved phrases to a new computer', () => {
+  it('counts only committed phrases, retries a failed write, and deduplicates the persisted representation', async () => {
+    const files = memoryFiles()
+    const transfer = createChatTransfer(files.bridge, memoryStorage(), scope, () => undefined)
+    const phrases = ['简要回答', '简要回答', 'sk-fixturesecret000000000000000000000']
+    files.bridge.writeAiChatHistory.mockRejectedValueOnce(new Error('写入失败'))
+    await expect(transfer.importConversations([], phrases)).rejects.toThrow('写入失败')
+    expect((await transfer.exportChat()).phrases).toEqual([])
+    expect((await transfer.importConversations([], phrases)).phrases).toEqual({ added: 2, existing: 0, skipped: 0 })
+    const stored = (await transfer.exportChat()).phrases
+    expect(stored).toHaveLength(2)
+    expect(stored.join('')).not.toContain('fixturesecret')
+    expect((await transfer.importConversations([], phrases)).phrases).toEqual({ added: 0, existing: 2, skipped: 0 })
+    expect(files.bridge.writeAiChatHistory).toHaveBeenCalledTimes(2)
+  })
+
   it('exports the saved phrases with the conversations', async () => {
     const files = memoryFiles()
     const storage = memoryStorage()
@@ -194,7 +235,9 @@ describe('moving saved phrases to a new computer', () => {
     const storage = memoryStorage()
     await createHistoryWriter(files.api, null).save({ ...createWorkspace(scope), conversations: [conversation('here')], phrases: ['本机的一句', '两边都有'] })
     const transfer = createChatTransfer(files.bridge, storage, scope, () => undefined)
-    expect(await transfer.importConversations([conversation('here')], ['两边都有', '旧电脑的一句'])).toEqual({ added: 0, updated: 0, skipped: 0, videosAdded: 0, videosSkipped: 0 })
+    expect(await transfer.importConversations([conversation('here')], ['两边都有', '旧电脑的一句'])).toEqual({
+      added: 0, updated: 0, skipped: 0, phrases: { added: 1, existing: 1, skipped: 0 }, videosAdded: 0, videosSkipped: 0,
+    })
     expect((await loadChatHistory(files.api, storage, scope)).state.phrases).toEqual(['本机的一句', '两边都有', '旧电脑的一句'])
   })
 
@@ -212,7 +255,12 @@ describe('moving saved phrases to a new computer', () => {
     const storage = memoryStorage()
     const present = Array.from({ length: 29 }, (_, index) => `本机第 ${index} 句`)
     await createHistoryWriter(files.api, null).save({ ...createWorkspace(scope), phrases: present })
-    await createChatTransfer(files.bridge, storage, scope, () => undefined).importConversations([], ['旧电脑甲', '旧电脑乙'])
+    const transfer = createChatTransfer(files.bridge, storage, scope, () => undefined)
+    const result = await transfer.importConversations([], ['旧电脑甲', '旧电脑乙', '旧电脑乙', present[0]!])
+    expect(result.phrases).toEqual({ added: 1, existing: 1, skipped: 1 })
+    files.bridge.writeAiChatHistory.mockClear()
+    expect((await transfer.importConversations([], ['旧电脑甲', '旧电脑乙'])).phrases).toEqual({ added: 0, existing: 1, skipped: 1 })
+    expect(files.bridge.writeAiChatHistory).not.toHaveBeenCalled()
     expect((await loadChatHistory(files.api, storage, scope)).state.phrases).toEqual([...present, '旧电脑甲'])
   })
 })
@@ -223,6 +271,14 @@ describe('moving creation videos to a new computer', () => {
     const project = { ...createVideoStudioProject({ ...defaultVideoStudioSettings(), idea }), shots: [{ id: 'shot-0', prompt: '镜头', caption: '', status: 'idle' as const }] }
     return serializeVideoStudioItem({ id, updatedAt: 5, project })
   }
+
+  it('preserves the phrase receipt if a later video write fails', async () => {
+    const files = memoryFiles()
+    const transfer = createChatTransfer(files.bridge, memoryStorage(), scope, () => undefined)
+    files.bridge.writeVideoStudioProjects.mockRejectedValueOnce(new Error('视频写入失败'))
+    await expect(transfer.importConversations([], ['用中文回答'], [video('film-3', '海边')])).rejects.toThrow(/已导入 1 条常用语.*视频/)
+    expect((await transfer.exportChat()).phrases).toEqual(['用中文回答'])
+  })
 
   it('exports the videos this account has with the conversations', async () => {
     const files = memoryFiles()

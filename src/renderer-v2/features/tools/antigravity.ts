@@ -15,9 +15,12 @@ export function presentAntigravity(status: AntigravityStatus | null) {
   return antigravityTools.map((definition) => ({
     ...definition,
     installed: definition.target === 'cli' ? status.cliInstalled : status.desktopInstalled,
-    configured: status.configured,
+    configured: status.configured && !status.external && !status.incomplete,
+    external: status.external === true,
+    incomplete: status.incomplete === true,
+    canRestore: status.canRestore === true,
     // 两张卡读同一份设置，切回官方账号是一起切的。
-    official: status.official === true,
+    official: status.official === true && !status.external && !status.incomplete,
   }))
 }
 
@@ -61,16 +64,29 @@ const unwrittenSettingsNotice = '但当前账号的连接设置未能写入。�
  */
 export function antigravityInstallNotice(
   target: AntigravityTarget,
+  result: Pick<AntigravityInstallResult, 'configureError' | 'terminalPathFailed'> & { status?: Partial<AntigravityStatus> },
+): { text: string; tone: 'ok' | 'warn' } {
+  const detected = target === 'cli' ? result.status?.cliInstalled : result.status?.desktopInstalled
+  if (detected === false) return { text: `${spacedName(antigravityName(target))}安装步骤已结束，最新状态未确认，请重新检测。`, tone: 'warn' }
+  const notice = antigravityConnectionNotice(target, result)
+  if (!result.terminalPathFailed) return notice
+  return { tone: 'warn', text: notice.text + ' 终端入口未设置，可从星芒「打开」。如需在终端使用，请检查用户 Path 中的 %LOCALAPPDATA%\\agy\\bin，重开终端后运行 where agy 核对。' }
+}
+
+function antigravityConnectionNotice(
+  target: AntigravityTarget,
   result: Pick<AntigravityInstallResult, 'configureError'> & { status?: Partial<AntigravityStatus> },
 ): { text: string; tone: 'ok' | 'warn' } {
   const name = spacedName(antigravityName(target))
-  // 选了官方账号：主进程装好就完，没写设置，打开后客户自己登录谷歌账号。
-  if (result.status?.official) return { text: `${name}已安装，打开后请使用您自己的 Google 账号登录`, tone: 'ok' }
   if (result.configureError) {
     const reason = userFacingErrorMessage(result.configureError)
     if (speaksChinese(reason)) return { text: `${name}已安装。${redactSecretPatterns(reason)}`, tone: 'warn' }
     return { text: `${name}已安装，${unwrittenSettingsNotice}`, tone: 'warn' }
   }
+  if (result.status?.external) return { text: name + '已安装，已保留外部配置。请从系统打开或在卡片上接管配置。', tone: 'warn' }
+  // 选了官方账号：主进程装好就完，没写设置，打开后客户自己登录谷歌账号。
+  if (result.status?.official && !result.status.incomplete) return { text: `${name}已安装，打开后请使用您自己的 Google 账号登录`, tone: 'ok' }
+  if (!result.status?.configured || result.status.incomplete) return { text: name + '已安装，连接状态尚未确认，请重新检测。', tone: 'warn' }
   return { text: `${name}已安装，并已关联当前账号`, tone: 'ok' }
 }
 

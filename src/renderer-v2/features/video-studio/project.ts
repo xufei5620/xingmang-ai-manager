@@ -410,7 +410,7 @@ export function videoStudioTrimOptions(shot: Pick<VideoStudioShot, 'clip' | 'tri
   const current = (side === 'start' ? shot.trimStart : shot.trimEnd) ?? 0
   const other = (side === 'start' ? shot.trimEnd : shot.trimStart) ?? 0
   const duration = shot.clip?.durationSeconds ?? shotSeconds
-  return videoStudioTrimChoices.filter((choice) => choice === current || duration - other - choice >= minimumTrimmedSeconds)
+  return videoStudioTrimChoices.filter((choice) => choice === 0 || choice === current || duration - other - choice >= minimumTrimmedSeconds)
 }
 
 /**

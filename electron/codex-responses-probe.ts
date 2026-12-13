@@ -267,6 +267,9 @@ export async function runCodexResponsesProbe(
 
   try {
     const first = await request(buildCodexResponsesRequest(plan.model))
+    if (dependencies.isCurrent?.() === false) {
+      return finish('config', '当前账号或 Codex 设置已变化，未发送第二次请求', '请确认当前账号后重新勾选检查', first.status)
+    }
     if ('ok' in first) return first
     if (asRecord(first.payload)?.status === 'incomplete') {
       return finish('protocol', '模型未完成回答即已停止', '这并不表示账号有问题，请更换模型或稍后重试', first.status)
@@ -275,20 +278,17 @@ export async function runCodexResponsesProbe(
     if (!call) {
       return finish('protocol', '模型未按要求调用测试工具', '该模型可能无法使用工具，Codex 工作时也可能出错；请更换模型后重试，或联系客服', first.status)
     }
-    if (dependencies.isCurrent?.() === false) {
-      return finish('config', '当前账号或 Codex 设置已变化，未发送第二次请求', '请确认当前账号后重新勾选检查', first.status)
-    }
     const resultMarker = dependencies.markerFactory?.() ?? `XINGMANG_${randomBytes(12).toString('hex')}`
     const second = await request(buildCodexResponsesRequest(plan.model, call, resultMarker))
+    if (dependencies.isCurrent?.() === false) {
+      return finish('config', '当前账号或 Codex 设置已变化，本次结果无效', '请确认当前账号后重新勾选检查', second.status)
+    }
     if ('ok' in second) return second
     if (asRecord(second.payload)?.status === 'incomplete') {
       return finish('protocol', '模型未完成回答即已停止', '这并不表示账号有问题，请更换模型或稍后重试', second.status)
     }
     if (!inspectCodexResponsesFinalAnswer(second.payload, resultMarker)) {
       return finish('protocol', '模型未能读取测试工具的结果', '请稍后重试；如持续出现，请联系客服', second.status)
-    }
-    if (dependencies.isCurrent?.() === false) {
-      return finish('config', '当前账号或 Codex 设置已变化，本次结果无效', '请确认当前账号后重新勾选检查', second.status)
     }
     return finish(
       'network',
@@ -299,6 +299,7 @@ export async function runCodexResponsesProbe(
       true,
     )
   } catch (error) {
+    if (dependencies.isCurrent?.() === false) return finish('config', '当前账号或 Codex 设置已变化，本次结果无效', '请确认当前账号后重新勾选检查')
     const outcome = classifyConnectionFailure(error)
     const detail = sanitizeUpstreamDetail(error instanceof Error ? error.message : '', [plan.apiKey]) || null
     return finish(outcome.layer, outcome.summary, outcome.nextStep, null, detail)

@@ -41,11 +41,11 @@ Claude Desktop 的“已配好”依据当前生效的本地第三方推理配�
 
 ## 连接自检
 
-保存配置之后，主进程会把刚写下去的配置回读一遍，用读回来的那把 Key 向该客户端真正会打的那个站点地址问一次：WorkBuddy 与 OpenCode 核对一次当前账号的可用模型清单；Claude Desktop 照它自己网关的启动检查发同一条消息（`POST /v1/messages`，Bearer，内容为 `.`，`max_tokens: 1`）。结论显示在保存成功的提示里，检查页的“连接自检”也按同一条路把已安装的客户端与四个 CLI 排在一起。归因层、结果条渲染与四个 CLI 共用同一份（`electron/connection-check.ts`）。
+保存后主进程回读配置，默认只使用当前账号、当前线路下已确认归属的密钥核对模型清单（`GET /v1/models`）。检查页和恢复后的普通自检也只读清单。结果分别说明本地配置、清单核对和实际消息验证到了哪一步。
 
-只有归属当前账号已确认（`configured`）的配置才会被拿去发请求：未安装、未配置、指向别处或读不出来时一律停在“未配置 / 本地配置”那一层，不发送任何请求，也不回显该配置现在指向哪里。清单是按令牌所属分组过滤的，因此密钥、分组、模型三层一次问完且不花额度。
+未安装、未配置、指向其他来源或无法安全读取时，停在本地判断，不发送测试请求，也不回显其他来源的地址或凭据。清单可读不能证明余额足够、协议可用或模型能回复。
 
-Claude Desktop 为什么不查清单：它每次启动、每次点「Check again」都会拿配置里的密钥发上面那条一个字的消息，中转回 401 或 403 就弹“Couldn't sign in to Gateway / The provider rejected your credentials”（2.9939.4 安装包里的网关探测，403 对静态密钥也算凭据被拒）。new-api 查清单不走计费：账号余额不足时清单照样 200，这条消息却回 403（“用户额度不足”），于是 0.2.13 及以前星芒说“正常”、客户端说“凭据被拒”。照它发同一条，自检就能说出“账号额度不足”这类真正的原因；代价是每次自检花这个模型一个输出 token，与 Claude Code 的自检相同。
+Claude Desktop 原生网关的启动检查会向 `POST /v1/messages` 发一条消息（Bearer，内容为 `.`，`max_tokens: 1`）。原生工具的行为不变。星芒只在检查页详情中另行确认可能扣费后，才对当前默认型号做一次这样的实测。若启动型号不同且默认型号通过，再试启动型号，合计最多两条。Claude Code 对应的一次确认只发一条测试消息。实测绑定本次清单结果，账号、配置或客户端变化后需重新检测。
 
 **这次自检不验证的部分**：客户端里真正聊天时的请求（WorkBuddy 的 `/chat/completions`、OpenCode 的 `/responses`、Claude Desktop 的会话）由客户端进程发出，本机测不到，成功结论里会写明这一点。外部客户端的 Key 是用户显式选的，自检不会替换或重新签发它。
 
@@ -65,7 +65,7 @@ Claude Desktop 为什么不查清单：它每次启动、每次点「Check again
 
 ## 腾讯 WorkBuddy
 
-目标产品是腾讯 WorkBuddy AI 桌面客户端。已安装的 5.5.6 源码确认默认用户级配置为 `~/.workbuddy/models.json`，Windows 对应 `%USERPROFILE%\.workbuddy\models.json`；海外版「WorkBuddy AI」用 `~/.workbuddy-ai/models.json`。两个版本都装着时各写各的那份，每份是一笔单独的事务（`ExternalToolPathRoots.workBuddyEditions`）。此前写入用户目录 `.codebuddy/models.json` 是桌面模型列表未加载的直接原因；桌面默认不会回退读取这个全局路径。项目级 `<workspace>/.codebuddy/models.json` 属于另一层配置，不能代替全局文件。不使用同名现场服务管理产品的 npm 模板，也不创建 `~/.config/workbuddy/config.json`。
+目标产品是腾讯 WorkBuddy AI 桌面客户端。已安装的 5.5.6 源码确认默认用户级配置为 `~/.workbuddy/models.json`，Windows 对应 `%USERPROFILE%\.workbuddy\models.json`；海外版「WorkBuddy AI」用 `~/.workbuddy-ai/models.json`。两个版本都装着时，首次写入、换密钥、换线路分别将本次需更改的文件放在同一笔事务里。先按版本准备临时文件和备份，逐次替换前核对全部文件，失败时只回滚仍是本次写入的内容。此前写入用户目录 `.codebuddy/models.json` 是桌面模型列表未加载的直接原因；桌面默认不会回退读取这个全局路径。项目级 `<workspace>/.codebuddy/models.json` 属于另一层配置，不能代替全局文件。不使用同名现场服务管理产品的 npm 模板，也不创建 `~/.config/workbuddy/config.json`。
 
 新模型的核心结构如下，地址由当前账号站点决定：
 
@@ -85,7 +85,11 @@ Claude Desktop 为什么不查清单：它每次启动、每次点「Check again
 
 写入器按模型 `id` 更新所选条目，保留其他模型、已有名称、厂商字段及未知字段。已有对象中的非空 `availableModels` 白名单追加所选模型，保留其余内容；缺省或空列表继续表示全部模型。存储原始模型 ID，运行时的 `custom-local:` 前缀由 WorkBuddy 自行处理。缺省能力字段与桌面自定义表单默认值一致：`supportsToolCall: true`、`supportsImages: false`、`supportsReasoning: false`、`useCustomProtocol: false`；已有显式值保留。这些是表单默认值，不代表已验证上游支持对应能力，也不会凭模型名称推断上下文长度。
 
-保存先准备临时文件和原文件备份，再验证原文件与账号上下文未变化后替换；失败尝试回滚。非法 JSON、重复字段、错误字段类型及不安全路径会拒绝写入。保存后重新进入 WorkBuddy 的模型设置页，确认模型出现后再选择；必要时由用户结束当前工作并重启客户端，工具不会自动结束会话。源码存在文件监听和约 1 秒防抖同步，但已打开的设置列表不直接监听这次同步，不能仅凭文件回读就宣称桌面已加载。项目级配置可能覆盖同 ID 的用户配置。
+遇到 `WORKBUDDY_CONFIG_DIR` 或 `WORKBUDDY_DATA_FOLDER_NAME` 重定向，无法确认客户端正在读取的目录时，首页显示位置无法确认，自动和手动连接、跟随以及复测都停止。不会进入环境变量指定的路径，也不会改写默认目录。
+
+保存后仅验证本次选择的型号。各个已安装版本都必须有这一条，型号可见，地址相符，密钥与选择相同且归属当前账号。清单请求成功后再核对安装版本和文件。其他型号通过验证、旧快照里显示已连接，均不能代替这一步。
+
+非法 JSON、重复字段、错误字段类型及不安全路径会拒绝写入。保存后重新进入 WorkBuddy 的模型设置页，确认模型出现后再选择；必要时由用户结束当前工作并重启客户端，工具不会自动结束会话。源码存在文件监听和约 1 秒防抖同步，但已打开的设置列表不直接监听这次同步，不能仅凭文件回读就宣称桌面已加载。项目级配置可能覆盖同 ID 的用户配置。
 
 官方依据：[WorkBuddy 模型配置](https://www.workbuddy.ai/docs/zh/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Model)、[models.json 配置指南](https://www.codebuddy.ai/docs/zh/cli/models)。
 
@@ -98,6 +102,8 @@ Claude Desktop 为什么不查清单：它每次启动、每次点「Check again
 2026-09-18 已从实际安装的桌面版 5.5.6 `app.asar` 核实路径、模型字段、保存和刷新行为，证据见 [桌面配置契约](../artifacts/workbuddy-model-contract-2026-09-18/report.md)。这次源码核实同样不代表真实模型调用已经通过。
 
 ## Claude Desktop
+
+连接请求入队时记录站点、会话、账号与线路。自动连接出队后先检查客户端是否关闭、是否从未配置，符合条件才查询型号，提交前再检查一次。只有手动保存并明确勾选实测才试其他型号，候选最多七个，并发上限为三，派发前复核账号、安装及菜单。工作区种子检查解压文件时同时核对版本标记和非零长度，清单有原始字节数时也核对大小。有问题时沿用原下载限制和校验规则，只补压缩缓存，保留客户端解压的文件。
 
 使用官方 **Claude Desktop on 3P** 的 gateway 配置，支持这一能力的客户端可为 Chat、Cowork 和 Code 提供第三方推理。本功能不向普通 MCP 文件写入空 `mcpServers`，也不把 Claude Code 的环境变量当作桌面端 gateway 配置。
 
@@ -116,7 +122,7 @@ Claude Desktop 为什么不查清单：它每次启动、每次点「Check again
 
 当前界面使用 `bearer`；底层模块也验证并支持官方的 `x-api-key` 选项。显式选择 `static` 凭据，避免保留的 helper/SSO 配置接管本次 Key。模型列表使用完整 ID；不根据名称推断模型能力。
 
-`inferenceModels` 就是 Claude Desktop 里的型号菜单：3.6556.2 安装包里清单写满完整型号名时不再问 `/v1/models`，菜单只有清单上的几个，第一个是默认。所以保存时选中的排第一，其余是当前 Key 列着的 `claude-*` 型号（版本新的在前，连同选中的最多 8 个），每个先照 Claude Desktop 的启动检查发一个字（同上面那条，8 秒超时，最多同时 3 个），回得了的才写进去，没通的只进运行日志（`claude-desktop-models.ts`）。只有一个时照旧写成字符串，多个时写成 `{ "name": ... }`，后面那段的开机修复就认不出、不会把它改回一个。检查页的连接自检除了默认型号，还会用 Claude Desktop 启动检查挑的那个型号（有 Haiku 先挑 Haiku，再 Sonnet、Opus）各问一次，那个不通就报那个，和它横幅上点名的是同一个。
+`inferenceModels` 对应 Claude Desktop 的型号菜单。3.6556.2 安装包里清单写满完整型号名时不再问 `/v1/models`，第一项为默认型号。普通保存把所选型号排在第一，保留同账号、同线路、同密钥的现有菜单中仍在清单内的其他型号。首次手动确认实测时按版本顺序挑选其他 `claude-*` 型号，单次超时 8 秒，只补入通过的候选（`claude-desktop-models.ts`）。只有一个时用字符串，多个时用 `{ "name": ... }`，避免误触发旧版修复。
 
 ### 开发模式与本地第三方推理
 
@@ -134,7 +140,7 @@ Claude Desktop 为什么不查清单：它每次启动、每次点「Check again
 
 保存涉及 `configLibrary/<UUID>.json`（上面的 gateway 字段）、`configLibrary/_meta.json`（`entries` 与当前 `appliedId`）、第三方目录的 `claude_desktop_config.json`（`deploymentMode: "3p"`），以及原生和第三方目录的 `developer_settings.json`（`allowDevTools: true`）。为星芒配置维护独立条目，保留用户原有配置列表、MCP、偏好及其他文件内容；重复保存复用本工具关联的配置。所有文件先验证、备份，提交失败尝试回滚，界面只返回路径和结果，不返回凭据。
 
-保存以后账号新上的 Claude 型号，开机时由主进程在后台补进菜单（`claude-desktop-model-topup.ts`，0.2.24 起）：安静期过、登录恢复完再等 30 秒，只对星芒替当前账号写的、正在用的、地址在当前线路上的那一份，按今天保存会挑的那几个算，菜单里还没有的照同一条启动检查各发一个字，通了的放到默认那个后面。原来的项一个不删、默认不动，最多攒到 12 个（重新保存一次回到最新的 8 个）；写成多个时字符串写法的项换成 `{ "name": ... }`。Claude Desktop 开着就这次不补，写之前再盘点一次。哪些算新上的记在工具箱数据目录的 `external-clients/claude-desktop-models/<配置编号>.json`：每次补完记下这把 Key 当时列着的型号（Key 只存摘要），下次只试记录里没有的，所以客户自己从菜单里拿掉的不会被补回来；没试通的不记，下次开机再试。没写清单、由 Claude Desktop 自己问网关要的，和下面 0.2.12 那串写法，都不补。
+开机不再探测或补充新型号。保存时再次选择同一默认型号并勾选实测，才会尝试补充当前账号已启用的星芒菜单（`claude-desktop-model-topup.ts`）。只加不减，默认不动，最多 12 个。客户端开着、配置已变、未设置清单或仍是旧版待修复配置时不补。按配置编号在工具箱数据目录记录上次列出的型号，密钥只留摘要。用户主动移除的型号不会被补回来，未试通的可在下次确认后重试。
 
 0.2.12 曾把当前 Key 能用的全部 `claude-*` 型号不加核对地写进 `inferenceModels`（#685），客户端因此发消息没有回复（推测是启动检查和起标题这类后台小活挑中了中转列着但发不通的型号）；#746 起改回只写所选的一个，0.2.23 起改成上一段那样只多写试通了的。已经写成多个的，升级后开机由 `claude-desktop-model-repair.ts` 修一次：只认工具箱归属记录认领得到的那份配置，且清单逐项对得上当年的写法（所选在前，其余为去重并按名字排好的 `claude-*`，最多 20 个）、网关地址是星芒的，才改回第一项，其余字段不动并留 `.bak`；认不准的不碰、只记日志。查完记在工具箱数据目录的 `migrations/` 下，不再重复检查。
 

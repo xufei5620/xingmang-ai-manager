@@ -19,13 +19,13 @@ describe('createToolRouteStatusBoard', () => {
     expect(board.status(snapshot({ serverSwitching: true }))).toEqual({ serverSwitching: true })
   })
 
-  it('shows the outage from the notice until the lines come back, saying whether the app itself still connects', async () => {
+  it('publishes current failures independently of the notice and only enriches the matching round', async () => {
     const changed = vi.fn()
     let clock = 1_000
     const board = createToolRouteStatusBoard({ appReachable: async () => true, changed, now: () => clock })
     const down = snapshot({ outage: { reason: 'certificate', since: 900 } })
-    // 控制器在限频内没叫提示：只有状态，不给提示。
-    expect(board.status(down)).toBeUndefined()
+    board.update(down)
+    expect(board.status(down)?.outage).toEqual({ id: 1_000, reason: 'certificate', appReachable: false })
 
     board.notice({ kind: 'outage', reason: 'certificate' })
     await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(1))
@@ -34,20 +34,23 @@ describe('createToolRouteStatusBoard', () => {
     clock = 2_000
     board.update(down)
     expect(changed).toHaveBeenCalledTimes(1)
+    expect(board.status(down)?.outage).toEqual({ id: 2_000, reason: 'certificate', appReachable: false })
     board.update(snapshot())
-    expect(changed).toHaveBeenCalledTimes(2)
     expect(board.status(snapshot())).toBeUndefined()
-    // 又全挂了，快照有了原因，但这次没到提示的时候：不再给。
-    expect(board.status(down)).toBeUndefined()
+    clock = 3_000
+    board.update(down)
+    expect(board.status(down)?.outage).toEqual({ id: 3_000, reason: 'certificate', appReachable: false })
+    expect(changed).toHaveBeenCalledTimes(1)
   })
 
   it('drops a reachability answer that comes back after the lines recovered', async () => {
     const changed = vi.fn()
     const answer = deferred<boolean>()
     const board = createToolRouteStatusBoard({ appReachable: () => answer.promise, changed })
+    board.update(snapshot({ outage: { reason: 'reset', since: 1 } }))
     board.notice({ kind: 'outage', reason: 'reset' })
     board.update(snapshot())
-    answer.resolve(false)
+    answer.resolve(true)
     await answer.promise
     await Promise.resolve()
     expect(changed).not.toHaveBeenCalled()
@@ -57,9 +60,27 @@ describe('createToolRouteStatusBoard', () => {
   it('counts an unanswerable reachability check as the app not connecting either', async () => {
     const changed = vi.fn()
     const board = createToolRouteStatusBoard({ appReachable: async () => { throw new Error('offline') }, changed, now: () => 5 })
+    board.update(snapshot({ outage: { reason: 'dns', since: 1 } }))
     board.notice({ kind: 'outage', reason: 'dns' })
-    await vi.waitFor(() => expect(changed).toHaveBeenCalled())
+    await new Promise(resolve => setImmediate(resolve))
+    expect(changed).not.toHaveBeenCalled()
     expect(board.status(snapshot({ outage: { reason: 'dns', since: 1 } }))).toEqual({ outage: { id: 5, reason: 'dns', appReachable: false } })
+  })
+
+  it('rejects stale health from a muted repeat or another cause even with a frozen clock', async () => {
+    for (const reason of ['reset', 'dns'] as const) {
+      const answer = deferred<boolean>()
+      const changed = vi.fn()
+      const board = createToolRouteStatusBoard({ appReachable: () => answer.promise, changed, now: () => 7 })
+      board.update(snapshot({ outage: { reason: 'reset', since: 1 } }))
+      board.notice({ kind: 'outage', reason: 'reset' })
+      const next = snapshot({ outage: { reason, since: 1 } })
+      board.update(next)
+      answer.resolve(true)
+      await new Promise(resolve => setImmediate(resolve))
+      expect(board.status(next)?.outage).toEqual({ id: 7, reason, appReachable: false })
+      expect(changed).not.toHaveBeenCalled()
+    }
   })
 
   it('keeps the hijack notice for half an hour', () => {

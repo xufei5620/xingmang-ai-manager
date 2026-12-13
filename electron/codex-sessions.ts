@@ -7,6 +7,7 @@ import readline from 'node:readline'
 import { backup, DatabaseSync, type SQLOutputValue } from 'node:sqlite'
 import { readBoundedUtf8FileSync } from './bounded-file'
 import { sameLocalPathIdentity } from './path-identity'
+import { codexThreadProvider, readCodexConversationSource } from './codex-session-source'
 import { resolveRelocatedPath } from './relocated-folders'
 import {
   appendSafeUtf8File,
@@ -153,6 +154,7 @@ export interface CodexSessionRecoveryWarning {
 }
 
 export interface CodexSessionsOptions {
+  getSiteId?(): string
   codexHome?: string
   managerDataDirectory?: string
   databasePath?: string
@@ -531,6 +533,7 @@ async function validateRollout(
   codexHome: string,
   rolloutPath: string,
   sessionId: string,
+  resume?: Pick<ThreadRow, 'modelProvider' | 'cwd'>,
 ): Promise<string> {
   if (!rolloutPath) throw new Error('会话缺少 rollout_path，已拒绝操作')
   const safePath = ensureInside(codexHome, rolloutPath, 'rollout_path')
@@ -560,6 +563,10 @@ async function validateRollout(
   const payload = asRecord(record?.payload)
   if (record?.type !== 'session_meta' || asString(payload?.id) !== sessionId) {
     throw new Error('rollout 首条 session_meta.id 与 SQLite 会话 ID 不匹配')
+  }
+  if (resume && (!payload || !asString(payload.cwd).trim() || !sameLocalPathIdentity(asString(payload.cwd), resume.cwd)
+    || (('model_provider' in payload || 'modelProvider' in payload) && codexThreadProvider(payload) !== resume.modelProvider))) {
+    throw new Error('无法核对该对话的来源或文件夹，请刷新记录后重试。')
   }
   return sameLocalPathIdentity(safePath, rolloutRealPath) ? safePath : rolloutRealPath
 }
@@ -849,6 +856,7 @@ export class CodexSessionsService {
   readonly backupDirectory: string
   readonly trashDirectory: string
   readonly operationJournalPath: string
+  private readonly getSiteId?: () => string
   private readonly now: () => number
   private readonly maxJsonLineBytes: number
   private readonly onRecoveryWarning: NonNullable<CodexSessionsOptions['onRecoveryWarning']>
@@ -869,6 +877,7 @@ export class CodexSessionsService {
     this.backupDirectory = path.join(this.managerDataDirectory, 'backups')
     this.trashDirectory = path.join(this.managerDataDirectory, 'trash')
     this.operationJournalPath = path.join(this.managerDataDirectory, 'operations.jsonl')
+    this.getSiteId = options.getSiteId
     this.now = options.now ?? Date.now
     this.maxJsonLineBytes = positiveInteger(
       options.maxJsonLineBytes,
@@ -974,6 +983,16 @@ export class CodexSessionsService {
       ...summary,
       items: await Promise.all(rows.map((row) => toSummary(row, this.codexHome))),
     }
+  }
+
+  /** 按主键只读原生记录和首行元数据，不扫描全文，不改历史连接名。 */
+  async resumeTarget(sessionId: string): Promise<{ workspace: string; sessionId: string; source: string }> {
+    const { row, schema } = this.readThread(sessionId)
+    if (!schema.status.readable || row.archived || !row.cwd || row.id !== sessionId) throw new Error('未能核对所选对话，请刷新记录后重试。')
+    await validateRollout(this.codexHome, row.rolloutPath, row.id, row)
+    const source = readCodexConversationSource(this.codexHome, row.modelProvider, this.getSiteId?.())
+    if (!source) throw new Error('无法核对该对话与当前服务的来源，请检查配置后重试。')
+    return { workspace: row.cwd, sessionId: row.id, source }
   }
 
   async detail(sessionId: string): Promise<CodexSessionDetail> {

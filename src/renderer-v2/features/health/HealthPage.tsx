@@ -39,6 +39,7 @@ import { spacedName } from '../tools/model'
 import { homeNodeElevationNotice } from '../tools/elevation-notice'
 import { runtimeInstallButtonShown } from '../tools/runtime-install-guide'
 import { gitHostPlatform } from '../../../../electron/git-runtime'
+import { useOnlineStatus } from '../shell/useOnlineStatus'
 import { connectionCheckView } from '../tools/connection-check'
 import { accountScope, sessionRestoring, signedInSiteId } from '../../account-context'
 import { useBackgroundWork } from '../../background-work'
@@ -53,6 +54,7 @@ import { firstProblemAnchor, useRowFocus } from '../app/row-focus'
 import { diagnosticsRevision, publishDiagnosticsCounts, useDiagnosticsRevision } from '../app/environment-status'
 import { diagnosticFixConfirm, diagnosticFixKind, diagnosticFixLabel, diagnosticFixLabels, diagnosticFixMessage } from '../app/diagnostic-fix'
 import { setFeedbackDraftIntent } from '../app/feedback-draft-intent'
+import { healthSupportDraft } from './support-draft'
 import { canReplaceNode, nodeReplaceOffered } from '../tools/node-replace'
 import type { V2Bridge, V2Page } from '../../types'
 import type {
@@ -217,7 +219,7 @@ function diagnosticRank(state: string) {
 export function connectionRowStatus(row: Pick<ConnectionRow, 'result'>): { label: string; tone: 'ok' | 'warn' | 'bad' | 'neutral' } {
   if (!row.result) return { label: '检测未完成', tone: 'bad' }
   const view = connectionCheckView(row.result)
-  if (view.tone === 'ok') return { label: '正常', tone: 'ok' }
+  if (view.tone === 'ok') return { label: view.statusLabel, tone: 'ok' }
   if (view.tone === 'neutral') return { label: view.statusLabel, tone: 'neutral' }
   return { label: '有问题', tone: view.tone }
 }
@@ -250,6 +252,16 @@ function diagnosticTone(item: Diagnostic, group: DiagnosticGroup): StateTone {
   return item.state === 'pass' ? 'ok' : item.state === 'warn' ? 'warn' : 'bad'
 }
 
+function messageConsent(result: ConnectionCheck | ExternalClientCheck): string {
+  const model = result.model ?? '当前型号'
+  if ('tool' in result && result.tool === 'claudeDesktop') {
+    const startup = result.startupCheckModel
+    if (!startup) return '本次检查默认和启动型号，最多发送 2 条测试消息，可能扣费'
+    if (startup !== model) return `先测试默认型号 ${model}，收到回复后再测试启动型号 ${startup}，最多发送 2 条消息，可能扣费`
+  }
+  return `向 ${model} 发送 1 条测试消息，可能扣费`
+}
+
 /**
  * 连接自检每个工具一行：行首图标、「{工具}：{结论}」，右边是能就地处理的那颗按钮；原来的第二句（怎么做、
  * 测了什么、服务的原话）点「详情」在这一行下面展开。未配置的工具是灰的、不是红的：一个只用 Claude Code 的
@@ -257,6 +269,7 @@ function diagnosticTone(item: Diagnostic, group: DiagnosticGroup): StateTone {
  */
 function ConnectionRowItem({
   row,
+  onTest,
   navigate,
   canRewriteKey,
   onRewriteKey,
@@ -264,12 +277,15 @@ function ConnectionRowItem({
   onToggle,
 }: {
   row: ConnectionRow
+  onTest?: () => void
   navigate?: (page: V2Page, section?: string) => void
   canRewriteKey?: boolean
   onRewriteKey?: (provider: Provider) => void
   open: boolean
   onToggle: (row: ConnectionRow) => void
 }) {
+  const [confirmed, setConfirmed] = useState(false)
+  useEffect(() => { setConfirmed(false) }, [open, row])
   const status = connectionRowStatus(row)
   const icon = <StateIcon tone={status.tone} label={status.label} />
   if (!row.result) {
@@ -293,6 +309,15 @@ function ConnectionRowItem({
         {open && (
           <div className="v2-health-more" id={detailsId} data-testid="health-connection-details">
             <p>{view.body}</p>
+            {!row.result.ok && row.result.verificationLevel === 'messages' && row.result.evidence && <p>{row.result.evidence}</p>}
+            {onTest && <>
+              <label className="v2-health-consent">
+                <input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />
+                {messageConsent(row.result)}
+              </label>
+              <Button size="sm" disabled={!confirmed} testId="health-message-run"
+                onClick={() => { setConfirmed(false); onTest() }}>实测一次</Button>
+            </>}
             {view.detail && (
               <details className="v2-connection-note">
                 <summary>服务的原话（联系客服时可以附上）</summary>
@@ -397,8 +422,9 @@ export function createConnectionsLoader<T>(options: {
   return {
     async load(): Promise<void> {
       const current = request.begin()
+      const revision = diagnosticsRevision()
       const rows = await options.collect()
-      if (current()) options.apply(rows)
+      if (current() && diagnosticsRevision() === revision) options.apply(rows)
     },
     invalidate(): void {
       request.invalidate()
@@ -459,7 +485,8 @@ export function HealthPage({
   const [connectionDetailsId, setConnectionDetailsId] = useState<string | null>(null)
   const [proxyClearItem, setProxyClearItem] = useState<Diagnostic | null>(null)
   const [fixing, setFixing] = useState<DiagnosticFixKind | null>(null)
-  const [connections, setConnections] = useState<ConnectionRow[] | null>(null)
+  const { offline } = useOnlineStatus()
+  const [lastCheck, setConnections] = useState<{ revision: number; rows: ConnectionRow[] } | null>(null)
   const [connectionBusy, setConnectionBusy] = useState(false)
   const connectionsInFlight = useRef(0)
   const connectionsEpoch = useLatestRequest()
@@ -479,6 +506,7 @@ export function HealthPage({
   // 状态栏已经退回「环境待检测」。这一页就是看检查结果的地方，跟着重查一次，两处说的才一样（已知6）。
   // 还在查就等这一轮查完再查：它开跑时环境还没改。
   const revision = useDiagnosticsRevision()
+  const connections = !offline && lastCheck?.revision === revision ? lastCheck.rows : null
   useEffect(() => {
     let current = true
     void Promise.allSettled([api.scanSystem(false), api.getPlatformCapabilities()]).then(([system, platform]) => {
@@ -509,7 +537,7 @@ export function HealthPage({
       createConnectionsLoader({
         request: connectionsEpoch,
         collect: () => collectConnectionRows(api, machineSnapshot.current),
-        apply: setConnections,
+        apply: rows => setConnections({ revision: diagnosticsRevision(), rows }),
       }),
     [api, connectionsEpoch],
   )
@@ -529,6 +557,18 @@ export function HealthPage({
       unsubscribe()
     }
   }, [api, connectionsLoader, responsesEpoch])
+  // 切来源、改配置或离线后不沿用旧的通过结果，也不为刷新状态自动再跑一遍收费检测。
+  useEffect(() => {
+    if (offline || active === false) {
+      connectionsLoader.invalidate()
+      setConnections(null)
+    }
+    setConnectionDetailsId(null)
+    responsesEpoch.invalidate()
+    setResponsesConsent(false)
+    setResponsesResult(null)
+    setResponsesError(null)
+  }, [revision, offline, active, connectionsLoader, responsesEpoch])
   const withConnectionBusy = async <T,>(work: () => Promise<T>): Promise<T> => {
     connectionsInFlight.current += 1
     setConnectionBusy(true)
@@ -540,13 +580,31 @@ export function HealthPage({
     }
   }
   const loadConnections = () => connectionsLoader.load()
-  // Claude Code 的自检要花账上的几个 token，所以整组只在用户点按钮时跑一次，
-  // 不跟着 diagnostics:run 走；其余三个工具走只读的模型清单，不产生花费。
+  // 只读检查绝不带实测确认。逐项实测消耗上一次清单核对留下的单次凭条。
   const runConnectionCheck = async () => {
     await withConnectionBusy(loadConnections)
   }
+  const testMessage = async (row: ConnectionRow) => {
+    const testId = row.result?.testId
+    if (!testId || connectionsInFlight.current || active === false || offline || !lastCheck) return
+    const approval = { acknowledgeBilling: true, testId } as const
+    const current = connectionsEpoch.begin()
+    await withConnectionBusy(async () => {
+      let updated: ConnectionRow
+      try {
+        const result = row.id === 'claude' ? await api.checkProviderConnection('claude', approval)
+          : await api.checkExternalClientConnection('claudeDesktop', approval)
+        updated = { ...row, result }
+      } catch (error) {
+        updated = { ...row, result: null, error: errorMessage(error) }
+      }
+      if (current() && diagnosticsRevision() === lastCheck.revision) {
+        setConnections({ ...lastCheck, rows: lastCheck.rows.map((item) => item === row ? updated : item) })
+      }
+    })
+  }
   const runCodexResponsesProbe = async () => {
-    if (!responsesConsent || responsesInFlight.current) return
+    if (!responsesConsent || responsesInFlight.current || active === false || offline) return
     responsesInFlight.current = true
     setResponsesBusy(true)
     setResponsesConsent(false)
@@ -564,6 +622,10 @@ export function HealthPage({
       }
       // 与主进程的计费作用域同一算法：只认已登录的账号，否则是访客。
       const startedScope = accountScope(started)
+      if (accountSession && accountScope(accountSession) !== startedScope) {
+        setResponsesError('账号已变化，请重新勾选确认。')
+        return
+      }
       const result = await api.probeCodexResponses(true, startedScope)
       const currentScope = accountScope(await api.getAccountSession())
       if (requestEpoch() && startedScope === currentScope) {
@@ -708,14 +770,7 @@ export function HealthPage({
     )
   function contactSupportWithResults() {
     if (!navigate) return
-    const issues = [...groups.problem, ...groups.optional].map((item) => `· ${item.title}（${diagnosticStateLabel(item.state)}）`)
-    const brokenConnections = (connections ?? []).filter((row) => !row.result || !row.result.ok).map((row) => `· ${row.name}：${row.result ? connectionCheckView(row.result).title : (row.error ?? '自检未完成')}`)
-    const lines = [
-      '我刚在「检查」页完成检查，需要协助排查以下情况：',
-      ...(issues.length ? ['异常或待处理检查项：', ...issues] : ['完整检查项目均显示正常。']),
-      ...(brokenConnections.length ? ['连接自检异常：', ...brokenConnections] : []),
-    ]
-    setFeedbackDraftIntent(lines.join('\n'))
+    setFeedbackDraftIntent(healthSupportDraft(diagnostics, connections ?? []))
     navigate('feedback', 'form')
   }
   const diagnosticRow = (item: Diagnostic, group: DiagnosticGroup) => {
@@ -1037,12 +1092,12 @@ export function HealthPage({
       ) : <Card padding="none">{resultState(null)}</Card>}
       <section className="v2-health-group" aria-labelledby="health-connection-title">
         <div className="v2-health-group-head"><h2 id="health-connection-title">连接自检</h2></div>
-        <div className="xm-card xm-card-none" data-testid="health-connection">
+        <div className="xm-card xm-card-none" data-testid="health-connection" data-anchor="connections">
           <div className="xm-list-row v2-health-row">
             <span className="v2-health-tile" aria-hidden="true"><Globe2 size={15} /></span>
             <div className="xm-row-main">
               <div className="xm-row-title">测试连接</div>
-              <div className="xm-row-desc">确认各工具连接正常、账号有效；已安装的桌面端一并检测</div>
+              <div className="xm-row-desc">只核对本地配置和模型清单，不发送测试消息。需要实测时，请在结果详情中单独确认。</div>
               {connectionBusy && (
                 <p className="v2-health-checking-hint" role="status" data-testid="health-connection-checking">
                   <span className="v2-health-shiny-text">正在逐项测试工具连接…</span>
@@ -1054,6 +1109,8 @@ export function HealthPage({
                     <ConnectionRowItem
                       key={row.id}
                       row={row}
+                      onTest={!connectionBusy && row.result?.testId && (row.id === 'claude' || row.id === 'claudeDesktop')
+                        ? () => void testMessage(row) : undefined}
                       navigate={navigate}
                       canRewriteKey={row.provider !== null && rewritableKeys?.includes(row.provider)}
                       onRewriteKey={onRewriteKey ? (provider) => void rewriteKey(provider) : undefined}

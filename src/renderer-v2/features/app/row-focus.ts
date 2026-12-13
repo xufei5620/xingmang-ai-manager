@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, type RefObject } from 'react'
  * 「切换账号」，落到页头那颗按钮。页面切换只传页面名，要翻到的那一行先放在这里，页面把那一行
  * 画出来以后取走（同 settings-group-intent）。
  */
-export type RowFocusPage = 'settings' | 'health' | 'account'
+export type RowFocusPage = 'home' | 'settings' | 'health' | 'account'
 
 /** 检查页上「第一项问题」：开机提示的「立即查看」不知道是哪一项，由检查页自己换成那一项的 code。 */
 export const firstProblemAnchor = 'first-problem'
@@ -53,9 +53,12 @@ function rowFor(root: HTMLElement, anchor: string): HTMLElement | null {
 
 function highlight(row: HTMLElement) {
   row.dispatchEvent(new Event(rowFocusEvent, { bubbles: true }))
-  row.scrollIntoView?.({ block: 'center' })
+  // 工具区有多行卡片，先让标题和第一排动作都在视口内，Tab 再进入卡片。
+  const heading = row.matches('h2[tabindex="-1"]')
+  row.scrollIntoView?.({ block: heading ? 'start' : 'center' })
   // 键盘用户回车打开的，焦点直接给那一行能操作的第一个控件，不用再从页头一路 Tab 过来。
-  row.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)')?.focus({ preventScroll: true })
+  const target = heading ? row : row.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)')
+  target?.focus({ preventScroll: true })
   row.dataset.anchorFocus = 'true'
   window.setTimeout(() => { delete row.dataset.anchorFocus }, highlightMs)
 }

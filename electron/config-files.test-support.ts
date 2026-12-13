@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { providerConfigPaths, saveProviderConfig } from './config-files'
 import { providerBaseUrls, type ProviderId } from './catalog'
+import { readBundledCodexModelCatalog, resolveBundledCodexModelCatalogPath } from './codex-model-catalog'
 import type { CliHookInvocation } from './cli-hooks'
 
 // config-files*.test.ts 六个文件共用的夹具。这些用例都在临时目录里真的写配置文件，原来挤在一个 359 条的文件里，
@@ -41,6 +42,12 @@ export const uninterruptedFeatures = { instant_interrupt: false, defer_mailbox_p
 export const codexDesktopPresets = {
   'show-context-window-usage': true,
   'enabled-reasoning-efforts': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+}
+
+// 用随包的本地型号资料做可读性回归，只有 slug 的占位文件会让原生 Codex 在启动时退出。
+export function catalogFixture(slug: string): string {
+  const entry = readBundledCodexModelCatalog(resolveBundledCodexModelCatalogPath(process.cwd())).models[0]
+  return JSON.stringify({ models: [{ ...entry, slug }] }) + '\n'
 }
 
 export function temporaryHome(): string {

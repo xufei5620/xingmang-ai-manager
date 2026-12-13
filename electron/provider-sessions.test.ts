@@ -75,10 +75,12 @@ function writeJsonLines(filePath: string, entries: Array<unknown | string>): voi
   )
 }
 
-function seedCodexSession(codexHome: string, id: string, title: string): void {
+function seedCodexSession(codexHome: string, id: string, title: string): string {
+  // Windows verifies the identity of every component before it resumes a rollout.
+  const cwd = fs.mkdtempSync(path.join(path.dirname(codexHome), 'project-'))
   const rolloutPath = path.join(codexHome, 'sessions', `${id}.jsonl`)
   writeJsonLines(rolloutPath, [
-    { type: 'session_meta', payload: { id, cwd: 'C:/codex' } },
+    { type: 'session_meta', payload: { id, cwd } },
     {
       timestamp: '2026-07-24T00:00:00.000Z',
       type: 'response_item',
@@ -115,7 +117,7 @@ function seedCodexSession(codexHome: string, id: string, title: string): void {
       1_721_779_900,
       1_721_780_000,
       title,
-      'C:/codex',
+      cwd,
       'xingmang',
       'gpt-5.6-sol',
       20,
@@ -126,6 +128,7 @@ function seedCodexSession(codexHome: string, id: string, title: string): void {
   } finally {
     database.close()
   }
+  return cwd
 }
 
 function codexSummary(id = 'codex-native'): {
@@ -339,6 +342,37 @@ describe('ProviderSessionsService.resolveResumeTarget', () => {
   const grokUuid = '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b'
   const codexUuid = '019a0000-0000-7000-8000-000000000001'
 
+
+  it('rechecks the real conversation source and rollout before handing a record to Codex', async () => {
+    const data = fixture()
+    const cwd = seedCodexSession(data.codexHome, codexUuid, '旧对话')
+    const sessions = service(data, new CodexSessionsService({
+      codexHome: data.codexHome, managerDataDirectory: path.join(data.root, 'manager-data'),
+    }))
+    const config = path.join(data.codexHome, 'config.toml')
+    const route = '[model_providers.xingmang]\nname = "OpenAI"\nrequires_openai_auth = true\nwire_api = "responses"\n'
+    const record = 'codex:' + codexUuid
+    const file = path.join(data.codexHome, 'sessions', codexUuid + '.jsonl')
+    const original = fs.readFileSync(file, 'utf8')
+    for (const entry of ['', route + 'env_key = "OTHER"', route + 'base_url = "https://other.invalid/v1"', route + 'base_url = "https://xm.solov.cc/v1"']) {
+      fs.writeFileSync(config, 'model_provider = "openai"\n' + entry)
+      await expect(sessions.resolveResumeTarget(record)).rejects.toThrow(/来源/)
+    }
+    fs.writeFileSync(config, 'model_provider = "openai"\n' + route)
+    await expect(sessions.resolveResumeTarget(record)).resolves.toMatchObject({ workspace: cwd, sessionId: codexUuid })
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+    const other = fs.mkdtempSync(path.join(data.root, 'other-'))
+    for (const conflict of [{ model_provider: 'other' }, { cwd: other }, { id: grokUuid }]) {
+      writeJsonLines(file, [{ type: 'session_meta', payload: { id: codexUuid, cwd, ...conflict } }])
+      await expect(sessions.resolveResumeTarget(record)).rejects.toThrow()
+    }
+    fs.writeFileSync(file, original)
+    await expect(sessions.resolveResumeTarget(record)).resolves.toMatchObject({ workspace: cwd, sessionId: codexUuid })
+    const db = new DatabaseSync(path.join(data.codexHome, 'state_5.sqlite'))
+    try { db.exec('UPDATE threads SET archived = 1') } finally { db.close() }
+    await expect(sessions.resolveResumeTarget(record)).rejects.toThrow()
+  })
+
   function seedResumable(data: Fixture): void {
     // Claude Code 按文件名找对话；老版本续聊另起的文件里，开头几行还是上一段的 sessionId。
     writeJsonLines(path.join(data.claude, 'project-a', `${claudeUuid}.jsonl`), [
@@ -367,16 +401,20 @@ describe('ProviderSessionsService.resolveResumeTarget', () => {
   it('gives the folder and the id each tool resumes by, taking the Claude Code file name first', async () => {
     const data = fixture()
     seedResumable(data)
-    const sessions = service(data, codexReader([{ ...codexSummary(codexUuid), cwd: 'C:/codex' }]))
+    const cwd = seedCodexSession(data.codexHome, codexUuid, '按编号继续')
+    fs.writeFileSync(path.join(data.codexHome, 'config.toml'), '[model_providers.xingmang]\nname = "OpenAI"\nrequires_openai_auth = true\n')
+    const sessions = service(data, new CodexSessionsService({
+      codexHome: data.codexHome, managerDataDirectory: path.join(data.root, 'manager-data'),
+    }))
     const ids = await idsByFolder(sessions)
 
     await expect(sessions.resolveResumeTarget(ids['C:/claude']!)).resolves.toEqual({ workspace: 'C:/claude', sessionId: claudeUuid })
     await expect(sessions.resolveResumeTarget(ids['C:/claude-b']!)).resolves.toEqual({ workspace: 'C:/claude-b', sessionId: claudeUuid.replace('6b1f', '7c2e') })
     await expect(sessions.resolveResumeTarget(ids['C:/grok']!)).resolves.toEqual({ workspace: 'C:/grok', sessionId: grokUuid })
-    await expect(sessions.resolveResumeTarget(ids['C:/codex']!)).resolves.toEqual({ workspace: 'C:/codex', sessionId: codexUuid })
+    await expect(sessions.resolveResumeTarget(ids[cwd]!)).resolves.toEqual({ workspace: cwd, sessionId: codexUuid, source: 'official' })
   })
 
-  it('gives no id when the record holds nothing shaped like one, so the launch falls back to the latest in the folder', async () => {
+  it('gives no id when the record holds nothing shaped like one, so the launcher can reject the selected record', async () => {
     const data = fixture()
     seedResumable(data)
     const sessions = service(data)
@@ -1205,6 +1243,23 @@ describe('ProviderSessionsService.list recent-scan reuse (R-3)', () => {
     expect(codex.list).toHaveBeenCalledTimes(codexListCallsPerSweep * 2)
   })
 
+  it('distinguishes an unreadable source directory from an empty one and retries the failed scan', async () => {
+    const data = fixture()
+    seedExternalSessions(data)
+    const sessions = service(data, codexReader([]))
+    const read = vi.spyOn(fsPromises, 'opendir').mockRejectedValueOnce(Object.assign(new Error('mock denied'), { code: 'EACCES' }))
+    try {
+      const failed = await sessions.list({ provider: 'claude' })
+      expect(failed.items).toHaveLength(0)
+      expect(failed.capabilities.claude.readFailed).toBe(true)
+      const recovered = await sessions.list({ provider: 'claude', reuseRecentScan: true })
+      expect(recovered.items.length).toBeGreaterThan(0)
+      expect(recovered.capabilities.claude.readFailed).toBeFalsy()
+    } finally {
+      read.mockRestore()
+    }
+  })
+
   it('does not keep a failed sweep for the next request', async () => {
     const data = fixture()
     const codex = codexReader()
@@ -1212,7 +1267,7 @@ describe('ProviderSessionsService.list recent-scan reuse (R-3)', () => {
     const { sessions } = clockedService(data, codex)
 
     const failed = await sessions.list({ provider: 'codex' })
-    expect(failed.capabilities.codex.readable).toBe(false)
+    expect(failed.capabilities.codex).toMatchObject({ readable: false, readFailed: true })
     const retried = await sessions.list({ provider: 'codex', reuseRecentScan: true })
 
     expect(retried.capabilities.codex.readable).toBe(true)

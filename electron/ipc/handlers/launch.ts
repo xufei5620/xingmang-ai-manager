@@ -26,7 +26,7 @@ import { cliCatalog, isActiveProviderId, type ProviderId } from '../../catalog'
 import { runWhenOn } from '../../remote-feature-gate'
 import { toolLaunchOffMessage } from '../../remote-features'
 import type { CliLaunchMode, CliLaunchResult } from '../../system-service'
-import { staleAccountMessage, type AccountWorkGate } from '../../account-work-gate'
+import { staleAccountMessage, type QueuedAccountWork as LaunchAccountWork } from '../../account-work-gate'
 import {
   parseChooseWorkspaceOptions,
   parseCliLaunchMode,
@@ -36,7 +36,8 @@ import {
 } from '../parsers/tools'
 import type { IpcHandlerContext } from './context'
 
-type LaunchAccountWork = ReturnType<AccountWorkGate['queue']>
+// agy 不是 ProviderId，但必须走同一个目录选择、单次确认和试写流程。
+type WorkspaceTool = ProviderId | { open: (workspace: string) => Promise<void> }
 
 // 点「打开」时记下的账号，在试写、查记录这些等待以后换过或正在换（N5）：后面的提问框不再弹，跟排队时换了
 // 账号一样回「账号刚刚切换，请重试」，让用户在现在这个账号下重新点。真正挡住打开的是队列里那道 run。
@@ -52,7 +53,7 @@ function sameLaunchWorkspace(left: string, right: string): boolean {
     : a === b
 }
 
-export function registerLaunchHandlers(ctx: IpcHandlerContext): void {
+export function registerLaunchHandlers(ctx: IpcHandlerContext) {
   const { options, registerTrustedHandler, service, externalShell } = ctx
   function documentsDirectory(): string | null {
     if (!options.documentsDirectory) return path.join(os.homedir(), 'Documents')
@@ -221,31 +222,52 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): void {
     return workspace
   })
   registerTrustedHandler('repository:get-context', () => options.extensionService.getRepositoryContext())
-  /**
-   * 记录这边核对一遍再交给命令行:记录还在、而且就在要打开的这个文件夹里,才按
-   * 记录里读出的编号接;查不到(刚被删、数据库暂时读不了)、文件夹对不上或认不出
-   * 编号,就退回按目录找最近一条 —— 也就是加这个参数之前的行为,不会因此打不开。
-   */
-  async function verifiedResumeSessionId(recordId: string, workspace: string): Promise<string | null> {
-    try {
-      const recorded = await options.providerSessionsService.resolveResumeTarget(recordId)
-      if (!recorded.workspace || !sameLaunchWorkspace(recorded.workspace, workspace)) return null
-      return recorded.sessionId
-    } catch {
-      return null
+  interface VerifiedResume {
+    sessionId: string
+    recheck(): Promise<void>
+  }
+
+  // 记录入口必须坚持用户点的那一条。第一次在询问文件夹前读，第二次在安装队列内启动终端前读。
+  async function verifiedResume(recordId: string, workspace: string, accountWork?: LaunchAccountWork): Promise<VerifiedResume> {
+    async function read() {
+      try {
+        const target = await options.providerSessionsService.resolveResumeTarget(recordId)
+        if (target.workspace && target.sessionId && sameLaunchWorkspace(target.workspace, workspace)
+          && (!recordId.startsWith('codex:') || (target.source && recordId === 'codex:' + target.sessionId))) {
+          return { sessionId: target.sessionId, source: target.source }
+        }
+      } catch {
+        // 不把本地路径或数据库错误交给界面，也不能回退到同目录的其他记录。
+      }
+      throw new Error('未能核对所选对话、服务来源或文件夹，请刷新记录后重试。')
+    }
+    const selected = await read()
+    return {
+      sessionId: selected.sessionId,
+      async recheck() {
+        const current = await read()
+        assertLaunchAccountCurrent(accountWork)
+        if (current.sessionId !== selected.sessionId || current.source !== selected.source) {
+          throw new Error('所选对话或服务来源已变化，请刷新记录后重试。')
+        }
+      },
     }
   }
+
   function launchProviderWith(
-    provider: ProviderId,
+    provider: WorkspaceTool,
     target: string,
     launchMode: CliLaunchMode,
-    resumeSessionId: string | null,
+    resume: VerifiedResume | null,
     accountWork: LaunchAccountWork | undefined,
-  ) {
-    if (accountWork) return service.launchProvider(provider, target, launchMode, resumeSessionId, accountWork)
-    return resumeSessionId === null
-      ? service.launchProvider(provider, target, launchMode)
-      : service.launchProvider(provider, target, launchMode, resumeSessionId)
+  ): Promise<CliLaunchResult> {
+    if (typeof provider !== 'string') {
+      assertLaunchAccountCurrent(accountWork)
+      return provider.open(target).then(() => ({}))
+    }
+    if (resume) return service.launchProvider(provider, target, launchMode, resume.sessionId, accountWork, resume.recheck)
+    if (accountWork) return service.launchProvider(provider, target, launchMode, null, accountWork)
+    return service.launchProvider(provider, target, launchMode)
   }
   // 点下去那一刻就记下是哪个账号（N5）。以前要等续聊查询、打开前试写、问完文件夹都做完，真要排进安装队列
   // 时才记，这中间换了账号，上一个账号点的「打开」就按新账号的配置打开。记下的这份不算账号工作，换账号不用
@@ -270,18 +292,18 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): void {
     return launchForClickedAccount((accountWork) => runWhenOn(options.remoteFeatures, `launch:${provider}`, toolLaunchOffMessage(cliCatalog[provider].name), () => {
       if (resumeRecordId === null) return launchCliInWorkspace(event, provider, target, launchMode, null, accountWork)
       return (async () => {
-        const resumeSessionId = await verifiedResumeSessionId(resumeRecordId, target)
+        const resume = await verifiedResume(resumeRecordId, target, accountWork)
         assertLaunchAccountCurrent(accountWork)
-        return launchCliInWorkspace(event, provider, target, launchMode, resumeSessionId, accountWork)
+        return launchCliInWorkspace(event, provider, target, launchMode, resume, accountWork)
       })()
     }))
   })
   function launchCliInWorkspace(
     event: IpcMainInvokeEvent,
-    provider: ProviderId,
+    provider: WorkspaceTool,
     target: string,
     launchMode: CliLaunchMode,
-    resumeSessionId: string | null,
+    resume: VerifiedResume | null,
     accountWork: LaunchAccountWork | undefined,
   ) {
     const sensitivity = classifyLocalWorkspace(target)
@@ -290,7 +312,7 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): void {
       || !sensitiveWorkspaceAsksAtLaunch(sensitivity, launchMode === 'resumeLast')
       || consumeConfirmedSensitiveWorkspace(target)
     ) {
-      return launchUnlessUnwritable(event, provider, target, launchMode, resumeSessionId, sensitivity, accountWork)
+      return launchUnlessUnwritable(event, provider, target, launchMode, resume, sensitivity, accountWork)
     }
     // 首页「打开」从记录推出来的目录、最近记录、记录页「接着上次对话」、老版本记住的目录都
     // 不经过选择器，所以在这里再问一次。续接对话换了目录就接不上，那一问只给「暂不打开」，
@@ -299,7 +321,7 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): void {
       const parentWindow = BrowserWindow.fromWebContents(event.sender) ?? undefined
       const allowChooseAnother = launchMode === 'new'
       const decision = await askAboutSensitiveWorkspace(parentWindow, sensitivity, allowChooseAnother)
-      if (decision === 'continue') return launchUnlessUnwritable(event, provider, target, launchMode, resumeSessionId, sensitivity, accountWork)
+      if (decision === 'continue') return launchUnlessUnwritable(event, provider, target, launchMode, resume, sensitivity, accountWork)
       let replacement: string | null = null
       if (decision === 'create') {
         replacement = await createStarterWorkspaceOrExplain(parentWindow, '接下来会重新打开文件夹选择窗口，可以在里面自己新建一个文件夹再选它。')
@@ -324,31 +346,32 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): void {
   // 系统目录和存密钥的目录不试写，问完直接打开。
   function launchUnlessUnwritable(
     event: IpcMainInvokeEvent,
-    provider: ProviderId,
+    provider: WorkspaceTool,
     target: string,
     launchMode: CliLaunchMode,
-    resumeSessionId: string | null,
+    resume: VerifiedResume | null,
     sensitivity: SensitiveWorkspaceKind | null,
     accountWork: LaunchAccountWork | undefined,
   ) {
     const writeCheckPlatform = options.workspaceWriteCheck?.platform ?? process.platform
     if (!shouldCheckWorkspaceWritable(sensitivity, writeCheckPlatform)) {
-      return launchProviderWith(provider, target, launchMode, resumeSessionId, accountWork)
+      return launchProviderWith(provider, target, launchMode, resume, accountWork)
     }
-    return launchIfWritable(event, provider, target, launchMode, resumeSessionId, accountWork)
+    return launchIfWritable(event, provider, target, launchMode, resume, accountWork)
   }
   // 受控文件夹访问、安全软件的文档保护开着时，工具照样起得来，但 AI 一改文件就是一串
   // 英文 EPERM，客户只看到「说改了但文件没变」。以前写信任、生成 AGENTS.md 失败只记一条
   // warn（system-service.ts），这里在打开前先试写一次，写不进就先说一句。
   async function launchIfWritable(
     event: IpcMainInvokeEvent,
-    provider: ProviderId,
+    tool: WorkspaceTool,
     target: string,
     launchMode: CliLaunchMode,
-    resumeSessionId: string | null,
+    resume: VerifiedResume | null,
     accountWork: LaunchAccountWork | undefined,
   ) {
     const startedAt = Date.now()
+    const provider = typeof tool === 'string' ? tool : 'antigravityCli'
     const writability = await inspectWorkspaceWritable(target, options.workspaceWriteCheck ? { probe: options.workspaceWriteCheck.probe } : {})
     // 不记路径（I13）：客服要的是结果和耗时。
     options.runtimeLog.log(writability === 'denied' || writability === 'read-only' ? 'warn' : 'info', 'config', 'workspace.write-check', writability === 'denied'
@@ -359,10 +382,10 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): void {
     assertLaunchAccountCurrent(accountWork)
     // 盘本身只读（光盘、写保护的 U 盘）不是受控文件夹访问，下面那一问的原因对不上：不拦，打开后首页说一句（D17）。
     if (writability === 'read-only') {
-      const result = await launchProviderWith(provider, target, launchMode, resumeSessionId, accountWork)
+      const result = await launchProviderWith(tool, target, launchMode, resume, accountWork)
       return { ...result, workspaceReadOnly: true }
     }
-    if (writability !== 'denied') return launchProviderWith(provider, target, launchMode, resumeSessionId, accountWork)
+    if (writability !== 'denied') return launchProviderWith(tool, target, launchMode, resume, accountWork)
     const parentWindow = BrowserWindow.fromWebContents(event.sender) ?? undefined
     const prompt = buildWorkspaceNotWritablePrompt({ allowCreate: launchMode === 'new' })
     const messageBoxOptions = {
@@ -380,7 +403,7 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): void {
       : await dialog.showMessageBox(messageBoxOptions)
     if (answer.response === prompt.continueIndex) {
       options.runtimeLog.log('info', 'config', 'workspace.write-check.continued', '文件夹不让写入，用户仍然照常打开', { provider })
-      return launchProviderWith(provider, target, launchMode, resumeSessionId, accountWork)
+      return launchProviderWith(tool, target, launchMode, resume, accountWork)
     }
     let replacement: string | null = null
     if (answer.response === prompt.createIndex) {
@@ -394,7 +417,7 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): void {
     }
     consumeConfirmedSensitiveWorkspace(replacement)
     await rememberWorkspace(replacement)
-    return launchProviderWith(provider, replacement, launchMode, null, accountWork)
+    return launchProviderWith(tool, replacement, launchMode, null, accountWork)
   }
   registerTrustedHandler('desktop:launch-codex', (event, mode: unknown) => {
     const launchMode = parseDesktopLaunchMode(mode)
@@ -402,4 +425,5 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): void {
       ? service.launchCodexDesktop(launchMode, event.sender, { accountWork })
       : service.launchCodexDesktop(launchMode, event.sender)))
   })
+  return launchCliInWorkspace
 }

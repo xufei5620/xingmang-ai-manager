@@ -219,23 +219,11 @@ export function folderConversations(
   return sessions.filter((session) => session.provider === provider && latest.has(session.id)).slice(0, limit)
 }
 
-/**
- * 「继续对话」交给启动那一层的东西。Codex 自己的 `resume --last` 只在当前连接名下找,
- * 切过官方 / 当前账号之后会找不到、直接开个新对话;所以 Codex 带上这条记录的 id,
- * 由主进程核对后按 id 接。其余三家按目录找最近一条本来就找得到,照旧。
- */
+/** 首页和记录页都交给主进程按所选记录核对，不能让命令行再按目录猜最近的一条。 */
 export type CliLaunchChoice = CliLaunchMode | { resumeSessionId: string }
 
-export function resumeLaunchChoice(session: Pick<SessionSummary, 'id' | 'provider'>): CliLaunchChoice {
-  return session.provider === 'codex' ? { resumeSessionId: session.id } : 'resumeLast'
-}
+export const resumeLaunchChoice = recordResumeChoice
 
-/**
- * 记录页的「继续对话」（0.2.25 S1）：三家命令行都能按对话编号接上任意一条（Codex 的 `resume <编号>`、
- * Claude Code 和 Grok CLI 的 `--resume <编号>`），所以都带上这条记录的 id，由主进程从记录里读出编号、
- * 核对过文件夹再按编号接，点哪条接哪条，同一文件夹里更早的那几条也能接。首页只放每个文件夹最近的
- * 那一条，照旧用 resumeLaunchChoice。
- */
 export function recordResumeChoice(session: Pick<SessionSummary, 'id' | 'provider'>): CliLaunchChoice {
   return session.provider === 'codex' || session.provider === 'claude' || session.provider === 'grok'
     ? { resumeSessionId: session.id }
@@ -250,13 +238,9 @@ export function recordResumable(session: Pick<SessionSummary, 'archived' | 'cwd'
   return !session.archived && session.cwd.trim() !== ''
 }
 
-/**
- * 「继续对话」点下去之前要不要先读一份最新的记录再对一次（已知4）。按文件夹接最近一条的那三家要：
- * 手上的列表可能是在终端里聊之前读的，刚聊的那条不在，按钮还挂在同一文件夹更早那条上。
- * Codex 带着记录 id 接，点哪条接哪条，不用对。
- */
+/** 首页仍为 Claude Code 和 Grok 检查列表是否过期；这道提示不替代启动前的记录核对。 */
 export function resumeNeedsRecheck(session: Pick<SessionSummary, 'id' | 'provider'>): boolean {
-  return typeof resumeLaunchChoice(session) !== 'object'
+  return session.provider !== 'codex'
 }
 
 /**

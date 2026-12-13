@@ -1,4 +1,7 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { canvasAutosaveGraphSignature, canvasAutosaveSignature } from '../canvas-v2/src/persistence/canvas-autosave'
 import { desktopCanvasCapabilities } from './canvas-contract'
 import {
   canvasFeatureEnabled,
@@ -29,6 +32,18 @@ describe('desktop canvas capabilities as the synced kernel reads them', () => {
     const declared = desktopCanvasCapabilities.features as Partial<Record<CanvasHostFeature, boolean>>
     for (const feature of Object.keys(profile.features) as CanvasHostFeature[]) {
       expect(canvasFeatureEnabled(feature, profile), feature).toBe(declared[feature] === true)
+    }
+  })
+
+  it('requires a composition-capable kernel to track timeline-only edits and sequence switches', () => {
+    if (!fs.existsSync(path.join(__dirname, '../canvas-v2/src/timeline/composition-binding.ts'))) return
+    const sequence = { id: 'one', name: '第一版', aspectRatio: '16:9' as const, fps: 24, clips: [] }
+    const workflow = { nodes: [], edges: [], sequences: [sequence, { ...sequence, id: 'two' }], activeSequenceId: 'one' }
+    const switched = { ...workflow, activeSequenceId: 'two' }
+    const edited = { ...workflow, sequences: [{ ...sequence, fps: 30 }, workflow.sequences[1]] }
+    for (const signature of [canvasAutosaveSignature, canvasAutosaveGraphSignature]) {
+      expect(signature(switched)).not.toBe(signature(workflow))
+      expect(signature(edited)).not.toBe(signature(workflow))
     }
   })
 

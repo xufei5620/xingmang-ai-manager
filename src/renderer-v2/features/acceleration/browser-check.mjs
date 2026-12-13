@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { mockOnlineIfRequested } from '../../testing/fixture-online.mjs'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
@@ -18,6 +19,7 @@ after(async () => { await browser?.close(); await server?.close() })
 
 async function open(query = 'accelerationPreview=1', { initScript } = {}) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 860 } })
+  await mockOnlineIfRequested(page)
   if (initScript) await page.addInitScript(initScript)
   await page.clock.install({ time: new Date('2026-09-14T00:00:00Z') })
   await page.clock.pauseAt(new Date('2026-09-14T00:00:01Z'))
@@ -50,7 +52,7 @@ async function goToAcceleration(page) {
   await page.getByTestId('nav-settings').click()
   await networkTab(page).click()
 }
-// 状态栏网络那一项只写「网络正常 · 国家」或「加速中 · 线路名」，国家和 IP 在悬停说明里。
+// 状态栏网络那一项只写「本机在线 · 国家」或「加速中 · 线路名」，国家和 IP 在悬停说明里。
 function locationTitled(page, place) {
   return page.locator(`[data-testid="shell-network-location"][title^="${place}；"]`)
 }
@@ -258,7 +260,7 @@ test('network location refreshes on connect and disconnect, stays synced on othe
     const location = page.getByTestId('shell-network-location')
     await location.click()
     await locationTitled(page, '中国 · 198.51.100.18').waitFor()
-    assert.equal(await location.innerText(), '网络正常 · 中国')
+    assert.equal(await location.innerText(), '本机在线 · 中国')
     const scansBefore = await page.evaluate(() => window.v2Test.calls.filter(call => call.method === 'scanSystem').length)
     await page.getByTestId('acceleration-session-start').click()
     await locationTitled(page, '新加坡 · 203.0.113.24').waitFor()
@@ -279,7 +281,7 @@ test('network location refreshes on connect and disconnect, stays synced on othe
     await locationTitled(page, '中国 · 198.51.100.18').waitFor()
     await page.evaluate(() => { window.v2Test.fail = 'refreshNetworkLocation' })
     await location.click()
-    await page.locator('[data-testid="shell-network-location"]:not([title^="中国"])').filter({ hasText: /^网络正常$/ }).waitFor()
+    await page.locator('[data-testid="shell-network-location"]:not([title^="中国"])').filter({ hasText: /^本机在线$/ }).waitFor()
     await page.evaluate(() => { window.v2Test.fail = '' })
     await location.click()
     await locationTitled(page, '中国 · 198.51.100.18').waitFor()

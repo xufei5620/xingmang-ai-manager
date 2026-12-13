@@ -10,12 +10,13 @@
 // 2. 用主进程真正写配置的那个函数（config-files.ts 的 saveProviderConfig，参数照
 //    config-save-service.ts 登录后自动写的那一笔：merge、状态行、提醒钩子、Codex 型号名单）
 //    把配置写进一个临时主目录，地址照常是两个站的正式地址。
-// 3. 写完只做一件事：把文件里的站点地址换成本机假中转的地址（cli-config-smoke-relay.cjs），
+// 3. 在正式站点映射下先读回并检查启动资格，再把生效副本的地址换成本机假中转的地址，
 //    别的一个字不动。换不到就说明配置里根本没写当前账号的地址，直接算失败。
 // 4. 用干净的环境（不带任何 ANTHROPIC_* / OPENAI_* / 代理变量）跑一句话，断言：正常退出、
 //    打出了假中转的回答、对话请求送到了假中转、带的是写进去的那把密钥、型号是配置里那个、
 //    WebSocket 没发 new-api 不认的消息。
-// 5. 加 --compare-with <git 引用> 时，那个引用上钉的版本和现在不一样的工具，旧版本也照样跑一遍，
+// 5. 另用真实 CLI 验证手动配置、换站及同一编号换账号后重试（cli-config-smoke-scenarios.cjs）。
+// 6. 加 --compare-with <git 引用> 时，那个引用上钉的版本和现在不一样的工具，旧版本也照样跑一遍，
 //    把两版发出去的请求（路径、请求头名、beta 标记、请求体字段、WebSocket 消息类型）列成差异表。
 //    差异只报不拦：新冒出来的东西就是要到真中转上重点看的（建议第 3 条：抬版新旧对照）。
 //
@@ -23,12 +24,18 @@
 // fake string; no environment variable from the runner reaches the CLI, so a
 // stray ANTHROPIC_BASE_URL or OPENAI_API_KEY cannot quietly redirect a run (or
 // rescue a config that no longer works). Commands run through execFile with
-// argv arrays, never a shell (AGENTS.md I1).
+// argv arrays. Linux launch checks also exercise the product-generated /bin/sh
+// launcher as a file, never a command string (AGENTS.md I1).
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { execFile, execFileSync } = require('node:child_process')
 const { startFakeRelay, isModelRequest } = require('./cli-config-smoke-relay.cjs')
+
+class SmokeFailure extends Error {}
+function check(ok, reason) {
+  if (!ok) throw new SmokeFailure(reason)
+}
 
 const root = path.resolve(__dirname, '..')
 // 假密钥：长得像中转的 sk- 密钥，好让写配置那一步的格式检查照常走，但谁都不认。
@@ -44,14 +51,19 @@ const CACHE_DIRECTORY = path.join(root, 'node_modules', '.cache', 'xingmang-cli-
 // 主进程里写配置要用到的全部东西。打成一份 CommonJS 放进 node_modules/.cache：
 // 第三方包（@iarna/toml、jsonc-parser）留成 require，从仓库的 node_modules 里找。
 const APP_MODULE_ENTRY = [
-  "export { saveProviderConfig } from './electron/config-files'",
+  "export { saveProviderConfig, inspectProviderConfig, providerConfigPaths, switchProviderToOfficialAccount, providerAccountMode, canLaunchManagedProvider, assertLaunchConfigCurrent } from './electron/config-files'",
+  "export { parseCodexToml } from './electron/codex-config-syntax'",
+  "export { createAccountWorkGate, staleAccountMessage } from './electron/account-work-gate'",
+  "export { buildAccountIdentity, createAccountIdentityTracker } from './electron/account-identity-tracker'",
+  "export { providerCommandEnvironment, interactiveTerminalEnvironment, sameUserTerminalEnvironment, launchExcludedEnvironmentVariables, withoutEnvironmentVariables } from './electron/provider-launch-service'",
+  "export { buildLinuxTerminalScript } from './electron/linux-terminal'",
   "export { relaySites, relaySiteEndpointChoices } from './electron/relay-sites'",
   "export { defaultCliModels } from './electron/cli-model-defaults'",
   "export { cliVerifiedVersions } from './electron/cli-verified-versions'",
   "export { activeProviderIds, cliCatalog } from './electron/catalog'",
   "export { resolveClaudeStatusLineScriptPath, buildClaudeStatusLineCommand } from './electron/claude-status-line'",
   "export { resolveCliHookScriptPath, buildCliHookInvocation, cliHookEventsDirectory } from './electron/cli-hooks'",
-  "export { resolveBundledCodexModelCatalogPath, readBundledCodexModelCatalog, buildCodexRelayModelCatalog, codexModelCatalogListsModel, codexModelCatalogContent, codexCliAcceptsModelCatalog } from './electron/codex-model-catalog'",
+  "export { codexModelCatalogFileName, resolveBundledCodexModelCatalogPath, readBundledCodexModelCatalog, buildCodexRelayModelCatalog, codexModelCatalogListsModel, codexModelCatalogContent, codexCliAcceptsModelCatalog } from './electron/codex-model-catalog'",
 ].join('\n')
 
 /** 每个工具怎么跑一句话。都是一次性的无界面模式，答完就退。 */
@@ -101,11 +113,11 @@ function runCommand(file, argv, options) {
       timeout: options.timeoutMs,
       maxBuffer: MAX_CAPTURED_BYTES * 8,
       shell: false,
-    }, (error, stdout, stderr) => {
+    }, (error, stdout) => {
       resolve({
         code: error && typeof error.code === 'number' ? error.code : error ? 1 : 0,
         timedOut: Boolean(error && (error.killed || error.signal)),
-        output: `${stdout || ''}${stderr || ''}`.slice(-MAX_CAPTURED_BYTES),
+        output: stdout || '',
       })
     })
     // Nobody types into these children; an open stdin makes Codex wait for input.
@@ -126,7 +138,7 @@ async function installCli(definition, version, installRoot) {
     ], { cwd: root, env: process.env, timeoutMs: INSTALL_TIMEOUT_MS })
     if (last.code === 0 && fs.existsSync(executable)) return executable
   }
-  throw new Error(`装不上 ${definition.name} ${version}：\n${last ? last.output.slice(-2000) : ''}`)
+  throw new SmokeFailure(`装不上 ${definition.name} ${version}，退出码 ${last?.code}`)
 }
 
 /**
@@ -134,7 +146,7 @@ async function installCli(definition, version, installRoot) {
  * Claude 的状态行、三家的提醒钩子、Codex 的型号名单。状态行和钩子指向仓库里随包的那两个脚本，
  * node 用跑这个脚本的这一份（客户那边是星芒托管的那份）。
  */
-function writeCustomerConfig(app, provider, site, home) {
+function writeCustomerConfig(app, provider, site, home, { key = FAKE_KEY, hooks = {} } = {}) {
   const model = app.defaultCliModels[provider]
   const availableModels = [model]
   const roots = { userHome: home, codexHome: path.join(home, '.codex') }
@@ -151,11 +163,22 @@ function writeCustomerConfig(app, provider, site, home) {
   if (provider === 'codex') {
     const official = app.readBundledCodexModelCatalog(app.resolveBundledCodexModelCatalogPath(root))
     const catalog = app.buildCodexRelayModelCatalog(official, availableModels)
-    codexModelCatalog = catalog && app.codexModelCatalogListsModel(catalog, model) ? app.codexModelCatalogContent(catalog) : null
+    const version = app.cliVerifiedVersions.codex.recommended.version
+    check(catalog && app.codexModelCatalogListsModel(catalog, model)
+      && app.codexCliAcceptsModelCatalog({ installed: true, version }, catalog) === 'accepted', '推荐版不能使用生成的型号目录')
+    codexModelCatalog = app.codexModelCatalogContent(catalog)
   }
-  const result = app.saveProviderConfig(provider, FAKE_KEY, model, 'merge', roots, {}, site.providerBaseUrls,
+  app.saveProviderConfig(provider, key, model, 'merge', roots, hooks, site.providerBaseUrls,
     statusLine, availableModels, cliHook, codexModelCatalog, {})
-  return { model, files: result.files.map((file) => (typeof file === 'string' ? file : file.path)) }
+  // 管理器只认登记过的站点。用尚未换成本机地址的原件判断，不能给 127.0.0.1 开例外。
+  const current = app.inspectProviderConfig(provider, roots, site.providerBaseUrls)
+  check(app.canLaunchManagedProvider(current) && app.providerAccountMode(current) === 'relay'
+    && current.matchesRelay && current.actualBaseUrl === site.providerBaseUrls[provider]
+    && current.apiKey === key && current.model === model, '管理器读回的站点、凭据或型号不符')
+  for (const other of app.relaySites) {
+    if (other.id !== site.id) check(!app.inspectProviderConfig(provider, roots, other.providerBaseUrls).matchesRelay, '另一站点误认配置')
+  }
+  return { model, current, files: app.providerConfigPaths(provider, roots) }
 }
 
 /** 把文本里出现的这几个 origin 全换成 target，返回新文本和换了几处。 */
@@ -223,6 +246,22 @@ function cliEnvironment(home, { isRoot = typeof process.getuid === 'function' &&
   return env
 }
 
+// 只给本次子进程。测试仍须由宿主隔绝外网，不能靠遥测开关代替网络隔离。
+function nativeEnvironment(home) {
+  return {
+    ...cliEnvironment(home),
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    DISABLE_AUTOUPDATER: '1',
+    DISABLE_TELEMETRY: '1',
+    DISABLE_ERROR_REPORTING: '1',
+    GROK_DISABLE_AUTOUPDATER: '1',
+    GROK_DISABLE_TELEMETRY: '1',
+    DO_NOT_TRACK: '1',
+    OTEL_SDK_DISABLED: 'true',
+    CODEX_DISABLE_UPDATE_CHECK: '1',
+  }
+}
+
 function modelsOf(entry) {
   return entry.transport === 'websocket' ? entry.models : [entry.model].filter(Boolean)
 }
@@ -237,7 +276,7 @@ function isMemoryGenerationRequest(entry) {
 }
 
 /** 一次运行算不算过。返回发现的问题，空数组就是过了。 */
-function judgeRun(result, requests, expectedModel, timeoutMs = RUN_TIMEOUT_MS) {
+function judgeRun(result, requests, expectedModel, timeoutMs = RUN_TIMEOUT_MS, reply = REPLY_TEXT) {
   const problems = []
   if (result.timedOut) problems.push(`${timeoutMs / 1000} 秒内没跑完，被强制结束`)
   else if (result.code !== 0) problems.push(`退出码 ${result.code}`)
@@ -247,13 +286,21 @@ function judgeRun(result, requests, expectedModel, timeoutMs = RUN_TIMEOUT_MS) {
     problems.push('没有一条对话请求送到假中转：CLI 没认配置里的地址')
   } else {
     if (modelRequests.some((entry) => entry.credential !== 'expected')) problems.push('对话请求带的不是星芒写进配置的那把密钥')
+    const turns = conversationRequests.flatMap((entry) => entry.turns)
+    if (turns.filter((kind) => kind === 'primary').length !== 1) problems.push('必须且只能有一次主请求')
+    if (conversationRequests.some((entry) => modelsOf(entry).length !== entry.turns.length)) problems.push('对话请求缺少型号')
     const models = [...new Set(conversationRequests.flatMap(modelsOf))]
     const wrong = models.filter((model) => model !== expectedModel)
     if (wrong.length > 0) problems.push(`请求里的型号是 ${wrong.join('、')}，配置里写的是 ${expectedModel}`)
   }
   const rejected = [...new Set(requests.flatMap((entry) => entry.rejectedTypes || []))]
   if (rejected.length > 0) problems.push(`WebSocket 发了中转不认的消息：${rejected.join('、')}`)
-  if (!result.timedOut && result.code === 0 && !String(result.output).includes(REPLY_TEXT)) problems.push('输出里没有假中转的回答')
+  if (!result.timedOut && result.code === 0) {
+    const occurrences = result.output.split(reply).length - 1
+    if (!occurrences) problems.push('标准输出里没有假中转的回答')
+    if (occurrences > 1) problems.push('标准输出里有重复的回答')
+    if (/smoke-(?:warmup|auxiliary)/.test(result.output)) problems.push('标准输出里混入辅助请求的回答')
+  }
   return problems
 }
 
@@ -294,33 +341,54 @@ function diffShapes(before, after) {
   return changes
 }
 
-async function smokeOnce({ app, relay, provider, site, executable, workRoot }) {
-  const home = fs.mkdtempSync(path.join(workRoot, `home-${provider}-`))
-  const workspace = fs.mkdtempSync(path.join(workRoot, `workspace-${provider}-`))
-  const written = writeCustomerConfig(app, provider, site, home)
-  const swapped = pointConfigAtRelay(written.files, site.providerBaseUrls, relay.origin)
-  if (swapped === 0) {
-    return { provider, siteId: site.id, model: written.model, problems: ['写出来的配置里没有当前账号的地址'], requests: [], output: '' }
+// 只将当前生效文件复制到另一个空目录。账号快照和备份不交给引擎，原件可供后续切换、回滚核对。
+function engineHome(app, provider, site, written, workRoot, target) {
+  check(/^http:\/\/127\.0\.0\.1:\d+$/.test(target), '模拟服务地址不是环回地址')
+  const home = fs.mkdtempSync(path.join(workRoot, 'engine-'))
+  const roots = { userHome: home, codexHome: path.join(home, '.codex') }
+  const files = app.providerConfigPaths(provider, roots)
+  fs.mkdirSync(path.dirname(files[0]), { recursive: true })
+  written.files.forEach((source, index) => fs.copyFileSync(source, files[index]))
+  for (const name of ['AGENTS.md', 'CLAUDE.md', 'GROK.md', app.codexModelCatalogFileName]) {
+    const source = path.join(path.dirname(written.files[0]), name)
+    if (!fs.existsSync(source)) continue
+    const destination = path.join(path.dirname(files[0]), name)
+    fs.copyFileSync(source, destination)
+    files.push(destination)
   }
-  // 自动化测试绝不对线上发请求（AGENTS.md 第 1 节）：哪个文件里还留着线上地址，宁可不跑。
-  const leftover = leftoverHosts(written.files, productionHosts(app))
-  if (leftover.length > 0) {
-    return { provider, siteId: site.id, model: written.model, problems: [`换完地址以后配置里还留着线上地址 ${leftover.join('、')}，为了不对线上发请求，这一项没有跑`], requests: [], output: '' }
+  check(pointConfigAtRelay(files, site.providerBaseUrls, target) > 0, '配置里没有当前站点地址')
+  check(!leftoverHosts(files, productionHosts(app)).length, '配置里仍有线上地址，取消运行')
+  const actual = app.inspectProviderConfig(provider, roots, site.providerBaseUrls)
+  const expected = target + (provider === 'claude' ? '' : '/v1')
+  check(actual.actualBaseUrl === expected && actual.apiKey === written.current.apiKey && actual.model === written.model,
+    '环回配置未指向目标服务')
+  if (provider === 'codex') {
+    const config = app.parseCodexToml(fs.readFileSync(files[0], 'utf8'))
+    check(config.model_catalog_json === app.codexModelCatalogFileName
+      && fs.existsSync(path.join(roots.codexHome, app.codexModelCatalogFileName)), 'Codex 缺少本地型号目录，取消运行')
+  } else if (provider === 'grok') {
+    const config = require('@iarna/toml').parse(fs.readFileSync(files[0], 'utf8'))
+    check(config.endpoints?.xai_api_base_url === expected, 'Grok 附加工具地址不在本机，取消运行')
   }
+  return home
+}
+
+async function smokeOnce({ app, relay, provider, site, executable, workRoot, written, beforeTurn, reply = REPLY_TEXT }) {
+  const config = written || writeCustomerConfig(app, provider, site, fs.mkdtempSync(path.join(workRoot, 'source-')))
+  const home = engineHome(app, provider, site, config, workRoot, relay.origin)
+  const workspace = fs.mkdtempSync(path.join(workRoot, 'workspace-'))
   const start = relay.requests.length
-  const result = await runCommand(executable, cliRunners[provider].argv(), {
-    cwd: workspace,
-    env: cliEnvironment(home),
-    timeoutMs: RUN_TIMEOUT_MS,
-  })
+  const options = { cwd: workspace, env: nativeEnvironment(home), timeoutMs: RUN_TIMEOUT_MS }
+  const launch = await beforeTurn?.({ home, executable, options })
+  check(relay.requests.length === start, '离线配置检查产生了请求')
+  const argv = cliRunners[provider].argv()
+  const result = await (launch ? launch(argv) : runCommand(executable, argv, options))
   const requests = relay.requests.slice(start)
   return {
-    provider,
-    siteId: site.id,
-    model: written.model,
-    problems: judgeRun(result, requests, written.model),
+    provider, siteId: site.id, model: config.model,
+    code: result.code, readBack: true, stdout: result.output.includes(reply),
+    problems: judgeRun(result, requests, config.model, RUN_TIMEOUT_MS, reply),
     requests,
-    output: result.output.split(FAKE_KEY).join('***'),
   }
 }
 
@@ -330,7 +398,7 @@ function parseArguments(argv) {
     const value = argv[index]
     if (value === '--compare-with') options.compareWith = argv[++index] || null
     else if (value === '--report') options.report = argv[++index] || null
-    else throw new Error(`不认识的参数：${value}`)
+    else throw new SmokeFailure('不认识的参数')
   }
   return options
 }
@@ -369,14 +437,16 @@ function delay(ms) {
 }
 
 async function main() {
-  if (process.platform === 'win32') throw new Error('主链路冒烟只在 Linux、macOS 上跑（CI 用的是 Linux）')
+  if (process.platform === 'win32') throw new SmokeFailure('主链路冒烟只在 Linux、macOS 上跑（CI 用的是 Linux）')
   const options = parseArguments(process.argv.slice(2))
   const app = loadAppModules()
   const providers = app.activeProviderIds.filter((provider) => cliRunners[provider] && app.cliVerifiedVersions[provider]?.recommended)
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-cli-config-smoke-'))
   const installRoot = path.join(CACHE_DIRECTORY, 'clis')
-  const relay = await startFakeRelay({ key: FAKE_KEY, replyText: REPLY_TEXT })
+  const relay = await startFakeRelay({ key: FAKE_KEY, replyText: REPLY_TEXT, prompt: PROMPT })
   const runs = []
+  const executables = {}
+  let scenarios = []
   const comparisons = []
   let comparisonError = null
   try {
@@ -384,20 +454,28 @@ async function main() {
       const definition = app.cliCatalog[provider]
       const version = app.cliVerifiedVersions[provider].recommended.version
       const executable = await installCli(definition, version, installRoot)
+      executables[provider] = executable
+      const versionCheck = await runCommand(executable, ['--version'], {
+        cwd: workRoot, env: nativeEnvironment(fs.mkdtempSync(path.join(workRoot, 'version-'))), timeoutMs: RUN_TIMEOUT_MS,
+      })
+      check(versionCheck.code === 0 && versionCheck.output.trim().split(/\s+/).includes(version), '实际 CLI 版本与推荐版本不符')
       for (const site of app.relaySites) {
         const run = await smokeOnce({ app, relay, provider, site, executable, workRoot })
         runs.push({ ...run, version })
         console.log(`${definition.name} ${version} @ ${site.id}: ${run.problems.length ? `未通过（${run.problems.join('；')}）` : '通过'}`)
-        if (run.problems.length) console.log(run.output.slice(-4000))
       }
     }
+    const { runScenarios } = require('./cli-config-smoke-scenarios.cjs')
+    scenarios = await runScenarios({
+      app, workRoot, executables, smokeOnce, writeCustomerConfig, runCommand, nativeEnvironment, prompt: PROMPT, check, SmokeFailure,
+    })
     if (options.compareWith) {
       // 对照只报不拦：读不到 base 的名单、装不上旧版本，都只写进 summary，不让作业变红。
       let baseVersions = null
       try {
         baseVersions = loadVersionsAt(options.compareWith)
-      } catch (error) {
-        comparisonError = `读不到 \`${options.compareWith}\` 上的推荐版本名单，这次没有对照（${String(error && error.message || error).split('\n')[0]}）`
+      } catch {
+        comparisonError = '读不到对照版本的推荐名单，这次没有对照'
       }
       for (const provider of baseVersions ? providers : []) {
         const current = app.cliVerifiedVersions[provider].recommended.version
@@ -416,8 +494,8 @@ async function main() {
             baseProblems: before.problems,
             changes: diffShapes(requestShape(before.requests), requestShape(after.requests)),
           })
-        } catch (error) {
-          comparisons.push({ provider, base, current, baseProblems: [`旧版本没装上：${String(error && error.message || error).split('\n')[0]}`], changes: null })
+        } catch {
+          comparisons.push({ provider, base, current, baseProblems: ['旧版本未能完成本机对照'], changes: null })
         }
       }
     }
@@ -426,7 +504,7 @@ async function main() {
     await removeWorkRoot(workRoot)
   }
 
-  const failed = runs.filter((run) => run.problems.length > 0)
+  const failed = [...runs.filter((run) => run.problems.length > 0), ...scenarios.filter((row) => !row.passed)]
   const lines = [
     '## 主链路冒烟',
     '',
@@ -438,6 +516,8 @@ async function main() {
     '| --- | --- | --- | --- | --- | --- |',
     ...runs.map((run) => `| ${app.cliCatalog[run.provider].name} | \`${run.version}\` | \`${run.siteId}\` | \`${run.model}\` | ${run.problems.length ? '未通过' : '通过'} | ${run.problems.join('；') || '请求带着写进去的密钥和型号送到了假中转，回答打出来了'} |`),
   ]
+  lines.push('', '### 已有配置、跨站和账号变更', '',
+    ...scenarios.map((row) => `- ${app.cliCatalog[row.provider].name} ${row.name}　${row.passed ? '通过' : row.problem}`))
   for (const run of runs) {
     const shape = requestShape(run.requests)
     if (run.siteId !== app.relaySites[0].id) continue
@@ -465,14 +545,14 @@ async function main() {
   }
   renderSummary(lines)
   if (options.report) {
-    fs.writeFileSync(options.report, `${JSON.stringify({ runs: runs.map(({ output: _output, ...run }) => run), comparisons }, null, 2)}\n`, 'utf8')
+    fs.writeFileSync(options.report, `${JSON.stringify({ runs, scenarios, comparisons }, null, 2)}\n`, 'utf8')
   }
   if (failed.length > 0) process.exitCode = 1
 }
 
 if (require.main === module) {
   main().catch((error) => {
-    console.error(error && error.stack ? error.stack : error)
+    console.error(error instanceof SmokeFailure ? error.message : '主链路检查未完成，已省略原始程序输出')
     process.exitCode = 1
   })
 }
@@ -481,6 +561,7 @@ module.exports = {
   FAKE_KEY,
   REPLY_TEXT,
   cliEnvironment,
+  nativeEnvironment,
   diffShapes,
   judgeRun,
   leftoverHosts,

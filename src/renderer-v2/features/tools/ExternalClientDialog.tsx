@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
+import { accountScope, sessionRestoring } from '../../account-context'
+import { useLatestRequest } from '../../latest-request'
 import { Check, RefreshCw, Save } from 'lucide-react'
 import type { AccountKey, AccountKeyOptions, AppConfigSummary, ExternalClientConfigResult, ExternalClientCredential, ExternalToolId, ProviderId, XingmangApi } from '../../../../electron/ipc-contract'
 import { BrandIcon, Button, Dialog, Input, Notice, Select, useToast } from '../../ui'
@@ -17,7 +19,7 @@ import { beginBusinessOperation, errorMessage } from '../../business-common'
 // 这句改成实话（yoyo 10-31 回「检查改」）。
 const clientHints: Record<ExternalToolId, string> = {
   claudeDesktop: '保存后请完全退出并重新打开 Claude Desktop。首次使用及每次自动升级后，需从 Claude 官网下载组件（最大 1.6GB），本机须能连接 Claude 官网。',
-  workbuddy: '请选择支持调用工具的模型，保存后在 WorkBuddy 的模型列表中选择该模型。',
+  workbuddy: '请选择支持调用工具的模型，保存后在 WorkBuddy 的模型列表中选择该模型。首次打开可能还需登录腾讯账号。',
   opencode: '命令行版与桌面版共用此配置。',
 }
 
@@ -69,6 +71,17 @@ export function ExternalClientDialog({ api, tool, signedIn, ready = false, versi
   const [result, setResult] = useState<ExternalClientConfigResult | null>(null)
   // 「检测并保存」检测完了但替客户挑不了模型，停在这里还没保存：说一句，焦点放到「默认模型」上（#1104 第 6 条）。
   const [pickModel, setPickModel] = useState(false)
+  const [menuConsent, setMenuConsent] = useState(false)
+  const request = useLatestRequest()
+  useEffect(() => {
+    setMenuConsent(false)
+  }, [tool, source, secret, model, liveConfig])
+  useEffect(() => api.onAccountSessionChanged(() => {
+    request.invalidate()
+    setMenuConsent(false)
+    setModels([])
+    setResult(null)
+  }), [api, request])
   const modelField = useRef<HTMLDivElement>(null)
   const alive = useRef(true)
   const lock = useRef(false)
@@ -144,30 +157,40 @@ export function ExternalClientDialog({ api, tool, signedIn, ready = false, versi
       if (issue) { setSecretError(issue); return null }
     }
     if (lock.current) return null
+    const currentRequest = request.begin()
+    setMenuConsent(false)
     lock.current = true; setBusy('models'); setError(''); setResult(null); setPickModel(false)
     try {
       const selected = credential(from)
       const values = selected.kind === 'configured' ? await api.listConfiguredModels(selected.provider)
         : selected.kind === 'account' ? await api.listAccountKeyModels(selected.keyId) : await api.listModels(selected.apiKey)
-      if (!alive.current) return null
+      if (!alive.current || !currentRequest()) return null
       setModels(values)
       const kept = detectedClientModel(tool, current, values)
       setModel(kept ?? values[0] ?? '')
       if (!values.length) setError('该密钥无可用模型，请更换密钥后重新检测。')
       return { values, kept }
-    } catch (cause) { if (alive.current) { setModels([]); setError(modelCheckFailure(cause)) } return null }
+    } catch (cause) { if (alive.current && currentRequest()) { setModels([]); setError(modelCheckFailure(cause)) } return null }
     finally { lock.current = false; if (alive.current) setBusy('') }
   }
-  async function save(chosen: string, list: readonly string[]) {
+  async function save(chosen: string, list: readonly string[], testMenu = false) {
     if (lock.current || !list.includes(chosen)) return
+    const currentRequest = request.begin()
+    setMenuConsent(false)
     lock.current = true; setBusy('save'); setError(''); setResult(null); setPickModel(false)
     const finish = beginBusinessOperation(`配置 ${definition.name}`)
     try {
-      const saved = await api.configureExternalTool(tool, { credential: credential(), model: chosen, ...(tool === 'opencode' ? { protocol } : {}) })
-      if (!alive.current) return
+      const session = testMenu ? await api.getAccountSession() : null
+      if (!alive.current || !currentRequest()) return
+      if (testMenu && (!session?.authenticated || !session.account || sessionRestoring(session))) throw new Error('请登录后再确认本次实测。')
+      const saved = await api.configureExternalTool(tool, {
+        credential: credential(), model: chosen, ...(tool === 'opencode' ? { protocol } : {}),
+        ...(session ? { modelTest: { acknowledgeBilling: true, expectedAccountScope: accountScope(session) } } : {}),
+      })
+      if (!alive.current || !currentRequest()) return
       setResult(saved); setDirty(false); onSaved()
       if (saved.connection && connectionCheckView(saved.connection).tone === 'ok') toast.show(externalClientConnectedText(tool, chosen), 'ok')
-    } catch (cause) { if (alive.current) setError(errorMessage(cause)) }
+    } catch (cause) { if (alive.current && currentRequest()) setError(errorMessage(cause)) }
     finally { finish(); lock.current = false; if (alive.current) setBusy('') }
   }
   // 「检测并保存」：先检测，选中的型号拿得准（原来就配着的、Claude Desktop 认得出的 Claude）
@@ -208,7 +231,7 @@ export function ExternalClientDialog({ api, tool, signedIn, ready = false, versi
   return <Dialog open title={ready ? `${definition.name} 配置` : `连接 ${definition.name}`} width={640}
     onClose={onClose} busy={Boolean(busy)} dirty={dirty} testId="external-client-dialog" notice={dialogNotice}
     footer={<>{!savedDone && <DialogExitButton disabled={Boolean(busy)}>取消</DialogExitButton>}<Button variant="primary" icon={savedDone ? Check : Save} loading={busy === 'save'} disabled={Boolean(busy) || (!savedDone && (detected ? !model || !models.includes(model) : source === 'manual' && !secret.trim()))}
-      onClick={() => savedDone ? onClose() : void (detected ? save(model, models) : detectThenSave())} testId="external-client-save">{savedDone ? '完成并关闭' : detected ? '保存配置' : '检测并保存'}</Button></>}>
+      onClick={() => savedDone ? onClose() : void (detected ? save(model, models, tool === 'claudeDesktop' && menuConsent) : detectThenSave())} testId="external-client-save">{savedDone ? '完成并关闭' : detected ? '保存配置' : '检测并保存'}</Button></>}>
     <div className="v2-client-head"><BrandIcon tool={tool} /><strong>{definition.name}</strong>{version && <span>v{version.replace(/^v/, '')}</span>}</div>
     <p className="v2-field-note">{externalClientHint(tool, codeSeeded)}</p>
     {busy === 'load' && <p className="v2-loading-hint" role="status" data-testid="external-client-loading"><RefreshCw size={16} className="xm-spin" aria-hidden="true" /><span>正在读取工具配置与可用密钥…</span></p>}
@@ -224,7 +247,12 @@ export function ExternalClientDialog({ api, tool, signedIn, ready = false, versi
         {pickModel ? <p className="v2-field-note" role="status" data-testid="external-client-pick-model">{tool === 'claudeDesktop'
           ? '该密钥不含 Claude 模型，Claude Desktop 无法使用。请在「访问密钥」中更换密钥后点击「检测模型」。'
           : '尚未保存。请在「默认模型」中选择模型后点击「保存配置」。'}</p>
-          : detected && models.includes(model) && <p className="v2-ok-line"><Check size={13} aria-hidden="true" />该密钥可用 {new Set(models).size} 个模型，{model} 可用</p>}
+          : detected && models.includes(model) && <p className="v2-ok-line"><Check size={13} aria-hidden="true" />模型清单共 {new Set(models).size} 项，包含 {model}，未验证实际调用。</p>}
+        {tool === 'claudeDesktop' && signedIn && detected && !savedDone && models.includes(model) &&
+          <label className="v2-field-note"><input type="checkbox" data-testid="external-client-menu-consent"
+            checked={menuConsent} onChange={(event) => setMenuConsent(event.target.checked)} />
+            本次保存时实测并补充其他 Claude 型号（最多 7 条测试消息，可能扣费）
+          </label>}
       </div>
       {tool === 'opencode' && <div className="xm-field"><Select label="模型类型" value={protocol} options={[{ value: 'responses', label: 'Codex / GPT 系列模型' }, { value: 'chat-completions', label: '其他模型' }]} onChange={(event) => { setProtocol(event.target.value as typeof protocol); setDirty(true); setResult(null) }} testId="external-client-protocol" /><p className="v2-field-note">请根据上方所选模型选择；如不确定，请选择与模型名称对应的选项。</p></div>}
     </fieldset>

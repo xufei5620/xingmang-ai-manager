@@ -7,6 +7,9 @@ import { runtimeButtonLabel, runtimeHomebrewCommand } from '../features/tools/ru
 import type { WindowOs } from '../features/app/window-os';
 import { gitLinuxInstallCommand } from '../../../electron/git-runtime';
 import { accountSiteFor, type PackageSite } from '../../../electron/package-site';
+import { updateDiskCleanupDetail, updateDiskCleanupDetailFor, updateDiskCleanupTitle } from './update-disk';
+
+export { linuxUpdateDiskCleanupSteps, updateDiskCleanupDetail, updateDiskCleanupDetailFor, updateDiskCleanupSteps, updateDiskCleanupStepsFor, updateDiskCleanupTitle } from './update-disk';
 
 export type TutorialIllustrationId = 'desktop-home' | 'desktop-install' | 'desktop-config' | 'desktop-project' | 'desktop-message' | 'home' | 'account' | 'install' | 'config' | 'launch' | 'chat' | 'canvas' | 'extensions' | 'skills' | 'plugins' | 'backup' | 'health';
 
@@ -71,26 +74,6 @@ export interface TutorialTopic {
 // 只能提前告诉客户该怎么点：点「拒绝」看上去像被退出登录，客户会以为更新坏了。
 export const macKeychainTutorialTitle = 'Mac 更新后弹出钥匙串密码框？';
 export const macKeychainTutorialDetail = 'Mac 上更新后首次打开，系统可能提示「星芒AI管理工具」要使用钥匙串中「xingmang-ai-manager Safe Storage」的信息。这是星芒在读取本机保存的登录信息：请输入本机开机密码并点击「始终允许」，更新后通常仅提示一次。如点击「拒绝」，将视同退出登录，下次打开时会再次提示。Windows 不会出现此提示。';
-
-// 「设置 › 版本更新」里「磁盘空间不够」那条提示的「查看清理方法」展开的就是这段。只讲点哪里、删什么，不出现
-// 缓存、临时目录这类词；删之前先看清楚是什么，别让客户把项目文件清掉。
-export const updateDiskCleanupTitle = '磁盘空间不足导致无法下载更新？';
-// 清理步骤单独导出：「必须更新」那层门里也用它，但门里进不了「设置 › 版本更新」，收尾那句换成门自己的按钮。
-export const updateDiskCleanupSteps = 'Windows：打开「设置 → 系统 → 存储」，点击「临时文件」，勾选「回收站」「临时文件」「Windows 更新清理」后点击「删除文件」；再将「下载」「桌面」中不需要的大文件移至其他磁盘或 U 盘。Mac：点击左上角苹果标志 →「系统设置 → 通用 → 储存空间」，按建议清理并清空废纸篓。请勿删除项目文件夹。';
-// 清理完以后会怎样：三个系统说法相同，接在各自的步骤后面。
-const updateDiskCleanupFollowUp = '清理出空间后，如已开启「自动下载更新」，将自动下载；如未开启，请前往「设置 › 版本更新」点击「下载更新」。';
-export const updateDiskCleanupDetail = `${updateDiskCleanupSteps}${updateDiskCleanupFollowUp}`;
-// Linux 各家桌面的设置页不一样，只说每台都有的「文件」和回收站。
-export const linuxUpdateDiskCleanupSteps = '打开「文件」（文件管理器），清空「回收站」，再删除「下载」「桌面」中不需要的大文件，或移至 U 盘。请勿删除项目文件夹。';
-
-export function updateDiskCleanupStepsFor(os: WindowOs): string {
-  return os === 'linux' ? linuxUpdateDiskCleanupSteps : updateDiskCleanupSteps;
-}
-
-// 版本更新卡「查看清理方法」展开的整段：Linux 版不能给 Windows / Mac 的设置路径（Linux 首发随 0.2.27）。
-export function updateDiskCleanupDetailFor(os: WindowOs): string {
-  return `${updateDiskCleanupStepsFor(os)}${updateDiskCleanupFollowUp}`;
-}
 
 // 第一章的登录这一步和读完的两句提醒，Windows / Mac 版和 Linux 版共用。
 const signInTutorialStep: TutorialStep = {
@@ -518,8 +501,8 @@ export const tutorialTopics: readonly TutorialTopic[] = [
     steps: [
       {
         title: '打开画布，创建一个练习项目',
-        where: '左侧创作 › 无限画布 › 项目中心',
-        detail: '请先为本次创作新建一个项目，已有项目可直接打开。',
+        where: '左侧创作 › 创作工坊 › 项目中心',
+        detail: '创作工坊会在独立窗口打开无限画布。已有项目可以直接打开，也可以新建。',
         bullets: ['点击「新建项目」，输入名称。', '点击「创建」，无需选择文件夹。如需保存到其他位置，请点击「换个位置创建…」。'],
         expected: '进入带项目名称的画布。',
         illustration: 'canvas',
@@ -592,7 +575,7 @@ export const tutorialTopics: readonly TutorialTopic[] = [
         bullets: ['点击「生成全部 … 段」，核对确认框内容后点击「开始生成」。', '如对某段不满意，请点击其「重新生成」，将再次扣费；原片段仍保留在作品库中。', '如开头停滞或结尾变形，可使用「开头剪掉」「结尾剪掉」裁去几秒，无需重新生成。'],
         expected: '每个镜头均显示「已生成」，点击左侧缩略图可用播放器查看该片段。',
         extra: [
-          { title: '如何中途停止？', detail: '点击「停止生成」。已提交至服务端的片段仍将生成并扣费。' },
+          { title: '如何中途停止？', detail: '点击「停止生成」。服务端仍可能继续生成并计费，请在作品库和用量账单核对结果。' },
           { title: '提示余额不足？', detail: '点击提示中的「前往充值」，充值完成后返回点击生成。' },
         ],
         action: '前往视频剪辑生成片段',

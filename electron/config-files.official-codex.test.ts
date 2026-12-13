@@ -263,7 +263,8 @@ describe('switching a provider back to the official subscription account', () =>
 
     const liveAfterRelay = asRecord(TOML.parse(fs.readFileSync(configPath, 'utf8')))
     expect(liveAfterRelay?.model).toBe(testModels.codex)
-    expect(asRecord(asRecord(liveAfterRelay?.model_providers)?.OpenAI)?.base_url).toBe('https://xm.solov.cc/v1')
+    expect(asRecord(asRecord(liveAfterRelay?.model_providers)?.OpenAI)?.base_url).toBe('https://api.openai.com/v1')
+    expect(asRecord(asRecord(liveAfterRelay?.model_providers)?.[String(liveAfterRelay?.model_provider)])?.base_url).toBe(providerBaseUrls.codex)
     expect(fs.readFileSync(configs.chatgpt, 'utf8')).toContain('gpt-5.3-codex-spark')
     expect(fs.readFileSync(configs.chatgpt, 'utf8')).toContain('E:\\\\work\\\\demo')
     expect(fs.readFileSync(configs.chatgpt, 'utf8')).toContain('https://api.openai.com/v1')
@@ -630,7 +631,7 @@ describe('switching a provider back to the official subscription account', () =>
       })
     })
 
-    it('rewrites the whole official config when its providers are an inline table that cannot be extended', () => {
+    it('extends the official provider list even when it is a closed inline table', () => {
       const home = temporaryHome()
       const roots = providerRoots(home)
       const configs = codexConfigSnapshotPaths(roots)

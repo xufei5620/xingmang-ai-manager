@@ -1,5 +1,6 @@
 // 账号密钥的查询、新建、修改、删除，以及把密钥写进工具配置的入参。
 import { accountKeyNameMaxBytes, accountKeyNameTooLongMessage, activeProviderIds, isActiveProviderId, isProviderId, isRetiredProviderId, utf8Length } from '../../catalog'
+import { isManagedCliGroupName } from '../../managed-cli-groups'
 import { isRecord } from '../../input-guards'
 import type {
   AccountKeyCliConfigurationInput,
@@ -74,6 +75,10 @@ export function parseManagedCliConfigurationInput(value: unknown): AccountManage
   }
   if (value.intent !== undefined && value.intent !== 'automatic' && value.intent !== 'explicit') throw new Error('CLI 配置意图无效')
   if (value.intent === 'explicit' && providers.length !== 1) throw new Error('请逐个确认需要替换的工具配置')
+  if (value.confirmExpiredReplacement !== undefined && (value.confirmExpiredReplacement !== true
+    || value.intent !== 'explicit' || (value.mode !== undefined && value.mode !== 'merge'))) {
+    throw new Error('密钥到期确认无效')
+  }
   if (value.keepKeys !== undefined && !Array.isArray(value.keepKeys)) throw new Error('CLI 配置目标格式错误')
   const keepKeys = (value.keepKeys ?? []).map((provider) => {
     if (!isActiveProviderId(provider) || !providers.includes(provider)) throw new Error('沿用现有密钥的工具不在这次的配置目标里')
@@ -82,11 +87,24 @@ export function parseManagedCliConfigurationInput(value: unknown): AccountManage
   if (new Set(keepKeys).size !== keepKeys.length) throw new Error('CLI 配置目标不能重复')
   // 点名重写是客户要换成自动那把，和「沿用现有密钥」相反，一起来说明渲染层算错了。
   if (value.intent === 'explicit' && keepKeys.length) throw new Error('CLI 配置意图无效')
+  let subscriptionCheck: AccountManagedCliConfigurationInput['subscriptionCheck']
+  if (value.subscriptionCheck !== undefined) {
+    const check = value.subscriptionCheck
+    if (!isRecord(check) || typeof check.userId !== 'number' || !Number.isSafeInteger(check.userId) || check.userId < 1
+      || (check.kind !== 'activate' && check.kind !== 'restore')
+      || (check.group !== undefined && (check.kind !== 'activate' || !isManagedCliGroupName(check.group)))
+      || value.intent === 'explicit' || keepKeys.length || (value.mode !== undefined && value.mode !== 'merge')) {
+      throw new Error('订阅核对参数无效')
+    }
+    subscriptionCheck = { kind: check.kind, userId: check.userId, ...(check.group ? { group: check.group } : {}) }
+  }
   return {
     providers,
     preferredModels,
+    ...(subscriptionCheck ? { subscriptionCheck } : {}),
     ...(value.mode === undefined ? {} : { mode: value.mode }),
     ...(value.intent === undefined ? {} : { intent: value.intent }),
+    ...(value.confirmExpiredReplacement ? { confirmExpiredReplacement: true } : {}),
     ...(keepKeys.length ? { keepKeys } : {}),
   }
 }

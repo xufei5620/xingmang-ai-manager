@@ -1,13 +1,13 @@
 // 主窗口业务通道的处理器：Antigravity（命令行 agy 和桌面端）的检测、一键装、带着设置打开、切换账号。
 // 密钥在这里按需签（手里有账号的只有这一层），交给 antigravity-service.ts 去写；明文不回渲染层（I3）。
 import { resolveAntigravityManagedKey, type AntigravityManagedKey } from '../../account-cli-provisioner'
-import type { AccountSourceTarget } from '../../account-source-switch'
 import type { QueuedAccountWork } from '../../account-work-gate'
-import type { AntigravityProgress, AntigravityService, AntigravityTarget } from '../../antigravity-service'
+import type { AntigravityProgress, AntigravityService, AntigravitySourceTarget, AntigravityTarget } from '../../antigravity-service'
 import { runWhenOn } from '../../remote-feature-gate'
 import { toolInstallOffMessage, toolLaunchOffMessage } from '../../remote-features'
 import { parseWorkspace } from '../parsers/tools'
 import type { IpcHandlerContext } from './context'
+import type { registerLaunchHandlers } from './launch'
 
 const antigravityNames = { cli: 'Antigravity 命令行', desktop: 'Antigravity' } as const
 const signInFirstMessage = '请先登录账号，再设置 Antigravity'
@@ -17,12 +17,12 @@ export function parseAntigravityTarget(value: unknown): AntigravityTarget {
   return value
 }
 
-export function parseAntigravitySourceTarget(value: unknown): AccountSourceTarget {
-  if (value !== 'account' && value !== 'official') throw new Error('未知的账号来源')
+export function parseAntigravitySourceTarget(value: unknown): AntigravitySourceTarget {
+  if (value !== 'account' && value !== 'official' && value !== 'restore') throw new Error('未知的账号来源')
   return value
 }
 
-export function registerAntigravityHandlers(ctx: IpcHandlerContext): () => void {
+export function registerAntigravityHandlers(ctx: IpcHandlerContext, launchInWorkspace: ReturnType<typeof registerLaunchHandlers>): () => void {
   const { options, registerTrustedHandler, service, accountService, automaticProvisioning, explicitProvisioning } = ctx
 
   function antigravity(): AntigravityService {
@@ -63,8 +63,12 @@ export function registerAntigravityHandlers(ctx: IpcHandlerContext): () => void 
       if (!sender.isDestroyed()) sender.send('antigravity:install-progress', progress)
     }
     const feature = parsed === 'cli' ? 'install:antigravityCli' : 'install:antigravityDesktop'
+    // 第一次读取开关也可能在排队。安装不占用账号工作锁，进入安装队列前仍要核对点击时的会话。
+    const revision = accountService.getSessionRevision?.()
     return runWhenOn(options.remoteFeatures, feature, toolInstallOffMessage(antigravityNames[parsed]), async () => {
+      if (accountService.getSessionRevision?.() !== revision) throw new Error('账号已变化，请重新安装 Antigravity。')
       await ctx.assertInstallAccount(parsed === 'cli' ? 'antigravityCli' : 'antigravityDesktop')
+      if (accountService.getSessionRevision?.() !== revision) throw new Error('账号已变化，请重新安装 Antigravity。')
       return antigravity().install(parsed, resolveKey, report)
     })
   })
@@ -80,10 +84,11 @@ export function registerAntigravityHandlers(ctx: IpcHandlerContext): () => void 
     return antigravity().switchSource(parsed, resolveKey)
   })
 
-  registerTrustedHandler('antigravity:open-cli', (_event, workspace: unknown) => {
+  registerTrustedHandler('antigravity:open-cli', (event, workspace: unknown) => {
     const target = parseWorkspace(workspace, service.readStoredConfig().workspace, process.platform)
     return forClickedAccount(async (accountWork) => (
-      runWhenOn(options.remoteFeatures, 'launch:antigravityCli', toolLaunchOffMessage(antigravityNames.cli), () => antigravity().openCli(target, resolveKey, accountWork))
+      runWhenOn(options.remoteFeatures, 'launch:antigravityCli', toolLaunchOffMessage(antigravityNames.cli), () =>
+        launchInWorkspace(event, { open: folder => antigravity().openCli(folder, resolveKey, accountWork) }, target, 'new', null, accountWork))
     ))
   })
 

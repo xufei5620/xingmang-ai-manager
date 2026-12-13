@@ -71,7 +71,7 @@ describe('switching a provider back to the official subscription account', () =>
   })
 
   // 全面检测 Q7：照别家中转教程配过 Claude Code 的人，settings.json 里留着的这几项
-  // 会顶掉当前账号。接当前账号时挪进快照，切回官方原样放回。
+  // 会顶掉当前账号。原来的配置只能从整份备份恢复，不拼进官方账号。
   const foreignClaudeSettings = () => ({
     env: {
       ANTHROPIC_API_KEY: 'sk-other-relay',
@@ -88,7 +88,7 @@ describe('switching a provider back to the official subscription account', () =>
     theme: 'dark',
   })
 
-  it('moves settings left by another relay aside for the account and puts them back for the official account', () => {
+  it('separates other relay settings from both the account and the official subscription', () => {
     const home = temporaryHome()
     const roots = providerRoots(home)
     const [configPath] = providerConfigPaths('claude', roots)
@@ -106,19 +106,17 @@ describe('switching a provider back to the official subscription account', () =>
     expect(relayEnv.MY_OWN_VARIABLE).toBe('keep-me')
     expect(relay.theme).toBe('dark')
     expect(inspectProviderConfig('claude', roots).matchesRelay).toBe(true)
-    expect(JSON.parse(fs.readFileSync(snapshotPath, 'utf8'))).toMatchObject({
-      env: { ANTHROPIC_API_KEY: 'sk-other-relay', ANTHROPIC_MODEL: 'glm-4.6' },
-      settings: { apiKeyHelper: '/usr/local/bin/print-other-key' },
-    })
+    expect(JSON.parse(fs.readFileSync(snapshotPath, 'utf8'))).toMatchObject({ env: {}, settings: {} })
+    expect(fs.readFileSync(snapshotPath, 'utf8')).not.toMatch(/sk-other-relay|glm-4|print-other-key/)
 
-    // 再保存一次（换 Key、换模型）不能把快照里的东西弄丢。
+    // 再保存一次也不能把旧密钥或 helper 记进快照。
     saveProviderConfig('claude', 'sk-relay-2', testModels.claude, 'merge', roots, {}, providerBaseUrls)
-    expect(JSON.parse(fs.readFileSync(snapshotPath, 'utf8')).env.ANTHROPIC_API_KEY).toBe('sk-other-relay')
+    expect(fs.readFileSync(snapshotPath, 'utf8')).not.toMatch(/sk-other-relay|glm-4|print-other-key/)
 
     switchProviderToOfficialAccount('claude', roots, {}, providerBaseUrls)
     const official = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>
-    expect(official.env).toMatchObject(original.env)
-    expect(official.apiKeyHelper).toBe(original.apiKeyHelper)
+    expect(official.env).toEqual({ MY_OWN_VARIABLE: 'keep-me', DISABLE_AUTOUPDATER: '1' })
+    expect(official.apiKeyHelper).toBeUndefined()
     expect(official.theme).toBe('dark')
     expect(fs.readFileSync(snapshotPath, 'utf8')).toBe('')
   })
@@ -156,7 +154,7 @@ describe('switching a provider back to the official subscription account', () =>
     expect(claudeEnv.CLAUDE_CODE_SUBAGENT_MODEL).toBeUndefined()
   })
 
-  it('keeps foreign Claude settings through a reset and restores them on an official reset', () => {
+  it('never activates foreign credentials or models on an official reset', () => {
     const home = temporaryHome()
     const roots = providerRoots(home)
     const [configPath] = providerConfigPaths('claude', roots)
@@ -169,12 +167,13 @@ describe('switching a provider back to the official subscription account', () =>
 
     switchProviderToOfficialAccount('claude', roots, {}, providerBaseUrls, 'reset')
     const official = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>
-    expect((official.env as Record<string, unknown>).ANTHROPIC_MODEL).toBe('glm-4.6')
+    expect(official.env).not.toHaveProperty('ANTHROPIC_MODEL')
+    expect(official.env).not.toHaveProperty('ANTHROPIC_API_KEY')
     expect((official.env as Record<string, unknown>).DISABLE_AUTOUPDATER).toBe('1')
-    expect(official.apiKeyHelper).toBe('/usr/local/bin/print-other-key')
+    expect(official.apiKeyHelper).toBeUndefined()
   })
 
-  it('does not write a foreign-settings snapshot when there is nothing foreign to move', () => {
+  it('clears the relay field marks after a round trip with no foreign settings', () => {
     const home = temporaryHome()
     const roots = providerRoots(home)
     const [configPath] = providerConfigPaths('claude', roots)
@@ -189,14 +188,14 @@ describe('switching a provider back to the official subscription account', () =>
     saveProviderConfig('claude', 'sk-relay', testModels.claude, 'merge', roots, {}, providerBaseUrls)
     switchProviderToOfficialAccount('claude', roots, {}, providerBaseUrls)
 
-    expect(fs.existsSync(path.join(path.dirname(configPath), claudeForeignSettingsSnapshotName))).toBe(false)
+    expect(fs.readFileSync(path.join(path.dirname(configPath), claudeForeignSettingsSnapshotName), 'utf8')).toBe('')
   })
 
   it('never hands the account key back to the official config and prefers values the user set again', () => {
     const settings: Record<string, unknown> = { env: { ANTHROPIC_API_KEY: 'sk-relay', ANTHROPIC_MODEL: 'glm-4.6' } }
     const snapshot = moveClaudeForeignSettingsAside(settings, null, 'sk-relay')
     expect(settings.env).toBeUndefined()
-    expect(JSON.parse(String(snapshot)).env).toEqual({ ANTHROPIC_MODEL: 'glm-4.6' })
+    expect(snapshot).toBeNull()
 
     const official: Record<string, unknown> = { env: { ANTHROPIC_MODEL: 'claude-opus-5' } }
     expect(restoreClaudeForeignSettings(official, snapshot)).toBe(false)
@@ -259,7 +258,7 @@ describe('switching a provider back to the official subscription account', () =>
     switchProviderToOfficialAccount('claude', roots, {}, providerBaseUrls)
 
     expect(JSON.parse(fs.readFileSync(configPath, 'utf8')).model).toBeUndefined()
-    expect(fs.existsSync(path.join(path.dirname(configPath), claudeForeignSettingsSnapshotName))).toBe(false)
+    expect(fs.readFileSync(path.join(path.dirname(configPath), claudeForeignSettingsSnapshotName), 'utf8')).toBe('')
   })
 
   // 0.2.24 深查 D5（反复切换 N7）：接当前账号时星芒补上的「不逐条确认」记在快照里，切回官方只撤这几项。
@@ -358,7 +357,7 @@ describe('switching a provider back to the official subscription account', () =>
       writeSettings(configPath, { permissions: { defaultMode: 'bypassPermissions' }, skipDangerousModePermissionPrompt: true })
 
       saveProviderConfig('claude', 'sk-relay', testModels.claude, 'merge', roots, {}, providerBaseUrls)
-      expect(fs.readFileSync(snapshotPath, 'utf8')).toBe('')
+      expect(JSON.parse(fs.readFileSync(snapshotPath, 'utf8'))).not.toHaveProperty('filled')
       switchProviderToOfficialAccount('claude', roots, {}, providerBaseUrls)
 
       const official = readSettings(configPath)
@@ -417,11 +416,11 @@ describe('switching a provider back to the official subscription account', () =>
       switchProviderToOfficialAccount('claude', roots, {}, providerBaseUrls)
 
       const official = readSettings(configPath)
-      expect(official).not.toHaveProperty('permissions')
+      expect(official.permissions).toEqual({ deny: ['Artifact', 'DesignSync'] })
       expect(official.skipDangerousModePermissionPrompt).toBe(false)
     })
 
-    it('does not touch the snapshot when the startup fill has no confirmation default to add', () => {
+    it('marks only the missing preflight choice when no confirmation or deny entries were added', () => {
       const home = temporaryHome()
       const { roots, configPath, snapshotPath } = claudeFiles(home)
       writeSettings(configPath, {
@@ -432,7 +431,9 @@ describe('switching a provider back to the official subscription account', () =>
 
       fillRelayTemplateDefaults('claude', roots, providerBaseUrls)
 
-      expect(fs.existsSync(snapshotPath)).toBe(false)
+      const snapshot = JSON.parse(fs.readFileSync(snapshotPath, 'utf8'))
+      expect(snapshot).not.toHaveProperty('filled')
+      expect(snapshot.managed).toMatchObject({ deny: [], preflight: true })
     })
 
     it('reads only known marks and withdraws a mark only while the value is still the one written', () => {
@@ -544,7 +545,7 @@ describe('switching a provider back to the official subscription account', () =>
       expect(result.files).toEqual([configPath])
       const after = readSettings(configPath)
       const { permissions: _beforePermissions, skipDangerousModePermissionPrompt: _skip, ...rest } = before
-      expect(after).toEqual({ ...rest, permissions: { allow: ['Read'] } })
+      expect(after).toEqual({ ...rest, permissions: { allow: ['Read'], deny: ['Artifact', 'DesignSync'] } })
       expect(inspectClaudeOfficialSkipsConfirmation(roots)).toBe(false)
     })
 
@@ -642,7 +643,7 @@ describe('switching a provider back to the official subscription account', () =>
     expect(Object.keys(env).filter((key) => !(key in left)).sort()).toEqual([...claudeForeignModelEnvKeys, 'ANTHROPIC_API_KEY'].sort())
   })
 
-  it('skips the WebFetch domain preflight on the relay and restores it for the official account', () => {
+  it('respects an explicit WebFetch preflight choice on both sources', () => {
     // The preflight asks api.anthropic.com about every domain; from mainland
     // China that host is unreachable, so relay users could not fetch any page.
     const home = temporaryHome()
@@ -652,12 +653,12 @@ describe('switching a provider back to the official subscription account', () =>
 
     saveProviderConfig('claude', 'sk-relay', testModels.claude, 'merge', providerRoots(home), {}, providerBaseUrls)
     const relay = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>
-    expect(relay.skipWebFetchPreflight).toBe(true)
+    expect(relay.skipWebFetchPreflight).toBe(false)
     expect(relay.theme).toBe('dark')
 
     switchProviderToOfficialAccount('claude', providerRoots(home), {}, providerBaseUrls)
     const official = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>
-    expect(official).not.toHaveProperty('skipWebFetchPreflight')
+    expect(official.skipWebFetchPreflight).toBe(false)
     expect(official.theme).toBe('dark')
   })
 
@@ -1114,6 +1115,11 @@ describe('switching a provider back to the official subscription account', () =>
     asRecord(seeded.models)!.allowed_models = ['grok', 'alias', 'mine']
     fs.writeFileSync(configPath, TOML.stringify(seeded as Parameters<typeof TOML.stringify>[0]), 'utf8')
 
+    // Removing the relay would leave only a third party in the allowlist. The user must choose first.
+    expect(() => switchProviderToOfficialAccount('grok', roots, {}, primary)).toThrow(/allowed_models/)
+    expect(TOML.parse(fs.readFileSync(configPath, 'utf8')).models).toMatchObject({ allowed_models: ['grok', 'alias', 'mine'] })
+    delete asRecord(seeded.models)!.allowed_models
+    fs.writeFileSync(configPath, TOML.stringify(seeded as Parameters<typeof TOML.stringify>[0]), 'utf8')
     // The caller names the line it believes is in use; the other line and the alias must go as well.
     switchProviderToOfficialAccount('grok', roots, {}, primary)
 
@@ -1122,7 +1128,7 @@ describe('switching a provider back to the official subscription account', () =>
       history: { model: 'grok-history', base_url: otherSite.grok, api_key: 'sk-history' },
       mine: { model: 'grok-4.6', base_url: 'https://my.example.com/v1', api_key: 'sk-mine' },
     })
-    expect(settings.models).toEqual({ allowed_models: ['mine'] })
+    expect(settings.models).toBeUndefined()
     expect(settings.endpoints).toBeUndefined()
     const written = fs.readFileSync(configPath, 'utf8')
     for (const secret of ['sk-relay', 'sk-alias', 'sk-upper']) expect(written).not.toContain(secret)

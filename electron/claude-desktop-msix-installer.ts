@@ -339,7 +339,6 @@ async function downloadClaudeDesktopPackage(
     if (download.size !== total) throw new Error(`Claude 官网的安装包下载不完整：应为 ${total} 字节，实际 ${download.size} 字节`)
     return { size: download.size, sha256Base64: download.sha256.toString('base64') }
   } catch (error) {
-    await fs.promises.rm(destination, { force: true }).catch(() => undefined)
     if (options.signal?.aborted) throw options.signal.reason ?? new Error('安装已取消。')
     if (error instanceof DownloadStalledError || (error instanceof Error && error.name === 'AbortError')) {
       throw new Error('Claude 官网连接或下载超时')

@@ -136,6 +136,7 @@ import {
 import { type DesktopAppUpdateRequest, type ExternalClientConfigResult, type ExternalClientLaunchResult, type ExternalClientSourceSwitchResult, type ExternalClientStatus, type ExternalClientRuntimeStatus } from './external-client-contract'
 import { createExternalClientRuntime } from './external-client-runtime'
 import type { MacosDesktopLatestVersionLookup } from './macos-desktop-app-update'
+import type { ModelTestConsent } from './model-test'
 import { type ExternalClientCheckResult } from './external-client-connection'
 import {
   buildDarwinTrustedVerificationRunner,
@@ -151,6 +152,7 @@ import type { StandingInstructionsSaveResult } from './standing-instructions'
 import { createOfficialCredentialService, type RestoreConfigBackupInput } from './official-credential-service'
 import { createToolRouteFollowService } from './tool-route-follow-service'
 import { createExternalClientRouteService } from './external-client-route-service'
+import type { AntigravitySettingsOptions } from './antigravity-settings'
 import { createAntigravityService, type AntigravityService } from './antigravity-service'
 import { codexRemoteLaunchQueueKey, createProviderLaunchService, interactiveTerminalEnvironment, providerCommandEnvironment, sameUserTerminalEnvironment } from './provider-launch-service'
 import { createSystemScanService } from './system-scan-service'
@@ -470,6 +472,13 @@ export interface RendererMessageTarget {
 
 export type CodexDesktopLaunchMode = 'open' | 'restart'
 
+/** 主进程的自动写入约束，不进渲染层载荷。订阅换组只接受已核过的旧托管密钥。 */
+export interface AccountConfigWrite {
+  source: 'account'
+  automatic: boolean
+  replacedKeyDigests?: readonly string[]
+}
+
 export interface SystemService {
   readStoredConfig(): AppSettings
   updateStoredConfig(update: AppSettingsUpdate): Promise<AppSettings>
@@ -480,7 +489,7 @@ export interface SystemService {
     payload: ConfigSavePayload,
     previewOnboarding: boolean,
     assertBeforeWrite?: () => void,
-    ownership?: { source: 'account'; automatic: boolean },
+    ownership?: AccountConfigWrite,
   ): Promise<ReturnType<typeof saveProviderConfig>>
   switchToOfficialAccount(provider: ProviderId, mode?: ConfigSavePayload['mode']): ReturnType<typeof switchProviderToOfficialAccount> | Promise<ReturnType<typeof switchProviderToOfficialAccount>>
   /** 「验证密钥」：替客户问一次 DeepSeek 这把密钥能不能用（deepseek-key-check.ts）。可选 = 旧实现不提供。 */
@@ -552,6 +561,7 @@ export interface SystemService {
    * operation 里不能再排这一队，那会自己等自己。可选 = 旧实现不提供，调用方直接写。
    */
   serializeToolConfigWrite?<T>(operation: () => Promise<T>): Promise<T>
+  rememberGrokInstallerMcp?(unchanged: (file: string) => boolean): void
   scanSystem(forceRefresh?: boolean): Promise<SystemSnapshot>
   /** 手上现成的扫描结果（正在跑的，或 `maxAgeMs` 以内跑完且之后没装卸过东西的）；没有就是 null，不会新起一轮。 */
   recentScan(maxAgeMs: number): Promise<SystemSnapshot> | null
@@ -570,7 +580,7 @@ export interface SystemService {
   restartWindows(): Promise<void>
   installPythonRuntime(target: RendererMessageTarget): Promise<PythonRuntimeInstallResult>
   installGitRuntime(target: RendererMessageTarget): Promise<GitRuntimeInstallResult>
-  installCli(provider: ProviderId, target: RendererMessageTarget, version?: string): Promise<void>
+  installCli(provider: ProviderId, target: RendererMessageTarget, version?: string, onNativeRemoval?: (result: ToolUninstallResult) => void): Promise<void>
   cancelCliInstall(provider: ProviderId): InstallCancellationOutcome
   uninstallCli(provider: ProviderId, options?: CliUninstallOptions): Promise<ToolUninstallResult>
   /** 「一键清理」：只删这个工具上次卸载时记下的那几个文件，删前再核对一遍（已知48）。 */
@@ -584,7 +594,7 @@ export interface SystemService {
   inspectCodexDesktopUpdate(forceRefresh?: boolean): Promise<DesktopAppStatus>
   /** resumeSessionId 只在按记录续接（Codex、Claude Code、Grok CLI）时由 ipc.ts 核对过后传入，见 cliLaunchArgv。 */
   /** accountWork：排在安装后面的这段不算账号工作，轮到它执行时才算（#1085）。 */
-  launchProvider(provider: ProviderId, workspace: string, mode?: CliLaunchMode, resumeSessionId?: string | null, accountWork?: QueuedAccountWork): Promise<CliLaunchResult>
+  launchProvider(provider: ProviderId, workspace: string, mode?: CliLaunchMode, resumeSessionId?: string | null, accountWork?: QueuedAccountWork, recheckResume?: () => Promise<void>): Promise<CliLaunchResult>
   inspectCodexDesktop(): Promise<DesktopAppStatus>
   inspectCodexDesktopLocale(): Promise<CodexDesktopLocaleStatus>
   inspectCodexWorkspacePermissions(): CodexWorkspacePermissionStatus
@@ -635,9 +645,11 @@ export interface SystemService {
   /** 退出时停掉换线路的几个定时器。 */
   disposeToolRoutes?(): void
   /** routed：星芒自己用的（AI 工作区），「自动」时直连没走通当场改走默认线路；缺省查的是工具会用的那条线路。 */
+  /** 撤销后清掉本站这把密钥的型号缓存，拦住仍在路上的查询。 */
+  invalidateKeyModels?(apiKey: string): void
   fetchAvailableModels(apiKey: string, options?: { bypassCache?: boolean; routed?: boolean }): Promise<string[]>
   /** writeOptions.automatic：装好或登录以后自动连的那一次（D7），客户端不再是从没配置过、或开着时一个字不写。 */
-  configureExternalTool(tool: ExternalToolId, options: ExternalToolConfigOptions, assertBeforeWrite?: () => void, keySource?: ExternalClientKeySource, writeOptions?: { automatic?: boolean }): Promise<ExternalClientConfigResult>
+  configureExternalTool(tool: ExternalToolId, options: ExternalToolConfigOptions, assertBeforeWrite?: () => void, keySource?: ExternalClientKeySource, writeOptions?: { automatic?: boolean; confirmExtraModels?: true }): Promise<ExternalClientConfigResult>
   scanExternalClients(force?: boolean): Promise<ExternalClientStatus[]>
   /**
    * 只现看这一家（回到星芒窗口时看 WorkBuddy 装好没有）：不起整轮盘点、不跟线路，结果并进几分钟内复用的那份
@@ -658,6 +670,7 @@ export interface SystemService {
   checkExternalClientConnection(
     tool: ExternalToolId,
     knownStatus?: ExternalClientRuntimeStatus | null,
+    approval?: ModelTestConsent,
   ): Promise<ExternalClientCheckResult>
   /** request 只有 Mac 上首页「可更新到 v…」那一下才传（见 DesktopAppUpdateRequest）。 */
   installExternalClient(tool: ExternalToolId, target: RendererMessageTarget, request?: DesktopAppUpdateRequest): Promise<ExternalClientStatus>
@@ -666,11 +679,8 @@ export interface SystemService {
   launchExternalClient(tool: ExternalToolId, target?: RendererMessageTarget): Promise<ExternalClientLaunchResult>
   /** 首页 Claude Desktop 卡上的一键切换：只改它登录页那个选择，星芒那份配置留着。 */
   switchExternalClientSource(tool: ExternalToolId, target: 'account' | 'official', assertBeforeWrite?: () => void): Promise<ExternalClientSourceSwitchResult>
-  /**
-   * 开机后台替 Claude Desktop 把当前账号新上的 Claude 型号补进菜单：只补星芒替当前账号写的那一份，只加不减、
-   * 默认那个不动，它开着就这次不补。从不抛错。可选 = 旧实现不提供。
-   */
-  topUpClaudeDesktopModels?(): Promise<void>
+  /** 只在手动确认后补充同一份菜单；未传确认时零请求。这个内部参数不跨 IPC。 */
+  topUpClaudeDesktopModels?(approved?: { apiKey: string; model: string; assertCurrent(): void }): Promise<void>
   /**
    * 开机后台替已经装着的 Claude Desktop 从星芒下载站放好 Cowork 工作区（claude-desktop-workspace-seed.ts）。
    * 没装、放过了、盘不够、远程关了都不下；从不抛错。可选 = 旧实现不提供。
@@ -682,6 +692,7 @@ export interface SystemService {
    */
   antigravity?: AntigravityService
   /** 安装队列当前的状态，退出前判断有没有安装正在跑时用。 */
+  hasPendingToolConfigWrites(): boolean
   inspectInstallationQueue(): InstallationQueueSnapshot
   /** 安装队列每有一项开始或结束就回调一次；装东西时挡住自动睡眠用。 */
   onInstallationQueueChange(listener: (snapshot: InstallationQueueSnapshot) => void): () => void
@@ -762,6 +773,8 @@ export interface SystemServiceOptions {
   }
   /** Stable realm + user identity; null while logged out. Never inferred from the relay URL. */
   getExternalClientAccountId?: () => string | null
+  /** 包括退出再登录同一账号，已排队的探测和写入都不能跨会话。 */
+  getExternalClientRevision?: () => number
   /**
    * 当前账号的托管 Key 缓存（managed-cli-key-store.ts），读出来带着每家被换掉的那几把的指纹。Claude Desktop
    * 跟着 Claude Code 换 Key 要用（#1113）；明文只在主进程里用，永不跨 IPC（I3）。缺省 = 不跟着换。
@@ -791,6 +804,8 @@ export interface SystemServiceOptions {
   onToolRouteFollowed?: () => void
   /** 换账号、换线路以后替 Antigravity 改完了设置：叫一声，界面只重读那两张卡（main.ts 发 antigravity:settings-followed）。 */
   onAntigravityFollowed?: () => void
+  antigravityProtection?: AntigravitySettingsOptions['protection']
+  confirmAntigravityTakeover?: () => Promise<boolean>
   /** Codex 有个对话太大、换到线路 2 的重开提示出了：叫一声，main.ts 再发一条系统通知（客户这会儿多半在 Codex 里）。 */
   onCodexPayloadRestart?: () => void
   /** 设置快照里那条「新开 Codex 对话」的提示（codex-payload-limit.ts）；没有给 undefined。缺省 = 没有。 */
@@ -934,10 +949,10 @@ export interface SystemServiceOptions {
    * 把 Windows 上工具所在的目录补进当前用户的 PATH，让用户自己开的终端也能直接
    * 敲工具名。缺省 = 不改（测试与旧行为），只有 main.ts 接真实现。
    */
-  ensureWindowsUserPath?: (directory: string) => Promise<UserPathOutcome>
+  ensureWindowsUserPath?: (directory: string, grok?: true) => Promise<UserPathOutcome>
   /**
-   * Windows 上卸掉 ~/.grok/bin 里的 Grok 后，把这个目录从当前用户的 PATH 里拿掉（官方安装脚本
-   * 加的那一段）。缺省 = 不改（测试里不起 PowerShell），只有 main.ts 接真实现。
+   * Windows 上卸掉 ~/.grok/bin 里的 Grok 后，只移除由星芒添加且仍可核实归属的用户 PATH 项。
+   * 缺省 = 不改（测试里不起 PowerShell），只有 main.ts 接真实现。
    */
   removeWindowsUserPath?: (directory: string) => Promise<UserPathRemoval>
   /**
@@ -1239,6 +1254,9 @@ export function createSystemService(
     // 都是外部客户端跟 Key、跟线路用的同一份。跟上了叫界面只重读那两张卡（复查 A 第 2 轮第 2 条）。
     gatewayRouteSettled: () => relayRouting.selection(context.activeRelaySite().id) !== undefined,
     accountOwner: () => serviceOptions.getExternalClientAccountId?.() ?? null,
+    accountRevision: serviceOptions.getExternalClientRevision,
+    protection: serviceOptions.antigravityProtection,
+    confirmTakeover: serviceOptions.confirmAntigravityTakeover,
     ...(readCurrentManagedCliKeys ? { cachedAccountKeys: async () => antigravityAccountKeys(await readCurrentManagedCliKeys()) } : {}),
     onFollowed: () => serviceOptions.onAntigravityFollowed?.(),
     // 首页卡上选的账号（切回官方账号 / 改用当前账号），同命令行工具的 officialProviders 落在设置文件里。
@@ -1417,10 +1435,11 @@ export function createSystemService(
     installGitRuntime,
     takeBackUnreadableCodexModelCatalog,
     refreshOutdatedManagedNodeRuntime,
+    removeNativeClaude: (commit, version) => removeNativeClaudeForSwitch(commit, version),
   })
 
   // 卸载命令行工具那一段在 cli-uninstall-service.ts（#1070 第 3 步）。
-  const { uninstallCli, cleanUninstallLeftovers } = createCliUninstallService(context, {
+  const { uninstallCli, cleanUninstallLeftovers, removeNativeClaudeForSwitch } = createCliUninstallService(context, {
     inspectCliTool,
     invalidateCliUpdateCache,
     forgetCodexModelCatalogReaders,
@@ -1516,6 +1535,8 @@ export function createSystemService(
     checkCodexDeepSeekKey,
     saveCodexDeepSeek,
     serializeToolConfigWrite: serializeConfigWrite,
+    hasPendingToolConfigWrites: context.hasPendingToolConfigWrites,
+    rememberGrokInstallerMcp: context.rememberGrokInstallerMcp,
     repairCliHooks,
     setClaudeWriteBoundary,
     setClaudeCommitAttribution,
@@ -1573,6 +1594,7 @@ export function createSystemService(
     fillToolTemplateDefaults: fillToolTemplateDefaultsThenSyncPickers,
     stopTemplateFillWaits,
     fetchAvailableModels,
+    invalidateKeyModels: context.invalidateKeyModels,
     configureExternalTool,
     scanExternalClients,
     scanExternalClient,

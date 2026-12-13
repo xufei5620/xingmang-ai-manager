@@ -1000,6 +1000,27 @@ describe('Sub2API RelayBackend adapter', () => {
     expect(f.state.keys.find((key) => key.id === 33)).toMatchObject({ name: profile.keyName, quota: 3 })
   })
 
+  it.each(['create', 'reveal'])('recovers only the capped replacement after an uncertain %s', async (step) => {
+    const f = fixture()
+    await f.client.login(loginInput)
+    const profile = sub2ApiManagedCliKeyProfiles.codex
+    const input = { name: profile.keyName, group: profile.group, fresh: true, unlimitedQuota: false, remainQuota: 3, expiredTime: -1 }
+    f.state.keys = [keyRecord(11, { name: input.name })]
+    f.state.override = ({ url, init, body }) => {
+      if (step === 'create' && url.pathname.endsWith('/keys') && init.method === 'POST') {
+        f.state.keys.push(keyRecord(12, body))
+        throw new TypeError('fetch failed')
+      }
+      if (step === 'reveal' && url.pathname.endsWith('/keys/12')) return new Response('', { status: 503 })
+      return undefined
+    }
+    await expect(f.client.provisionCliKey(input)).rejects.toThrow()
+    f.state.override = undefined
+    await expect(f.client.provisionCliKey(input)).resolves.toMatchObject({ id: 12 })
+    expect(f.calls.filter(({ url, init }) => url.pathname.endsWith('/keys') && init.method === 'POST')).toHaveLength(1)
+    expect(f.state.keys.map((key) => key.quota)).toEqual([0, 3])
+  })
+
   it('creates the four requested groups once even with concurrent provisioning', async () => {
     const f = fixture()
     await f.client.login(loginInput)
@@ -1175,5 +1196,52 @@ describe('Sub2API RelayBackend adapter', () => {
     expect(f.calls.at(-1)).toMatchObject({ init: { method: 'PUT' }, body: { old_password: 'old-password', new_password: 'new-password' } })
     expect(f.getSavedAccount()).toBeNull()
     expect(f.onSessionChange).toHaveBeenLastCalledWith(null)
+  })
+})
+
+describe('historical checkout and referral reads', () => {
+  it.each([
+    [35, 2, 35.7], [35, 2.0001, 35.71], [29, 1, 29.29], [10, 2.5, 10.25],
+    [1, 0.001, 1.01], [1, 1e-7, 1.01], [100, 0.29, 100.29], [5000, 0, 5000], [10, -1, 10],
+  ])('quotes %s at %s percent in cents independent of the credit multiplier', async (amount, rate, payableAmount) => {
+    const f = fixture()
+    f.state.override = ({ url }) => url.pathname.endsWith('/payment/checkout-info')
+      ? json({ recharge_fee_rate: rate, balance_recharge_multiplier: 1.5 }) : undefined
+    await f.client.login(loginInput)
+    await expect(f.client.quoteTopupAmount({ amount })).resolves.toEqual({ amount, payableAmount })
+    expect(f.calls.some(({ url }) => url.pathname.endsWith('/payment/orders'))).toBe(false)
+  })
+
+  it('previews every historical preset from a single fresh checkout response without making an order', async () => {
+    const f = fixture()
+    let rate = 2
+    f.state.override = ({ url }) => url.pathname.endsWith('/payment/checkout-info')
+      ? json({ payment_enabled: true, amount_options: [10, 35], recharge_fee_rate: rate, balance_recharge_multiplier: 1.5 }) : undefined
+    await f.client.login(loginInput)
+    await expect(f.client.getTopupInfo()).resolves.toMatchObject({ presetPayableAmounts: { 10: 10.2, 35: 35.7 } })
+    rate = 2.0001
+    await expect(f.client.getTopupInfo()).resolves.toMatchObject({ presetPayableAmounts: { 10: 10.21, 35: 35.71 } })
+    expect(f.calls.filter(({ url }) => url.pathname.endsWith('/payment/checkout-info'))).toHaveLength(2)
+    expect(f.calls.some(({ url }) => url.pathname.endsWith('/payment/orders'))).toBe(false)
+  })
+
+  it('does not show an unrepresentable cent value as a valid quote', async () => {
+    const f = fixture()
+    f.state.override = ({ url }) => url.pathname.endsWith('/payment/checkout-info') ? json({ recharge_fee_rate: 2 }) : undefined
+    await f.client.login(loginInput)
+    await expect(f.client.quoteTopupAmount({ amount: Number.MAX_SAFE_INTEGER })).rejects.toThrow()
+  })
+
+  it('distinguishes an unavailable affiliate endpoint from a real zero without losing the profile', async () => {
+    const f = fixture()
+    let failed = true
+    f.state.override = ({ url }) => url.pathname.endsWith('/user/aff') ? failed
+      ? new Response(null, { status: 503 }) : json({ aff_count: 0, aff_quota: 0, aff_history_quota: 0 }) : undefined
+    await f.client.login(loginInput)
+    await expect(f.client.getProfile()).resolves.toMatchObject({ username: 'user-7', affiliateUnavailable: true })
+    failed = false
+    const fresh = await f.client.getProfile()
+    expect(fresh.affiliateUnavailable).not.toBe(true)
+    expect(fresh.affCount).toBe(0)
   })
 })

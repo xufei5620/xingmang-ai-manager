@@ -254,9 +254,10 @@ function buildEnsureUserPathConstrainedStatements(): string[] {
  * without signing out. Under ConstrainedLanguage the statements above do the
  * same with registry cmdlets, reg.exe and setx.exe.
  */
-export function buildEnsureUserPathScript(): string {
+export function buildEnsureUserPathScript(grok = false): string {
   return [
     '$ErrorActionPreference = "Stop"',
+    ...(grok ? [grokPathGuard] : []),
     ...buildPowerShellConstrainedLanguageBranch(buildEnsureUserPathConstrainedStatements()),
     '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
     '$target = [IO.Path]::GetFullPath($env:XINGMANG_ADD_PATH).TrimEnd("\\")',
@@ -283,6 +284,10 @@ export function buildEnsureUserPathScript(): string {
     '  if ((Test-ListsTarget $machine) -or (Test-ListsTarget $raw)) { "present"; return }',
     '  $next = if ($raw.Trim()) { $raw.TrimEnd(";") + ";" + $target } else { $target }',
     '  $key.SetValue("Path", $next, $kind)',
+    ...(grok ? [
+      '  $owner = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Software\\XingMangAI")',
+      '  try { $owner.SetValue("AddedGrokBin", $target) } finally { $owner.Close() }',
+    ] : []),
     '} finally {',
     '  $key.Close()',
     '}',
@@ -297,7 +302,11 @@ export function parseEnsureUserPathOutput(stdout: string): UserPathOutcome {
   throw new Error('无法确认命令行工具目录是否已加入当前用户的设置')
 }
 
+// 受限模式不能核对归属标记时不改 Grok 的 PATH。
+const grokPathGuard = 'if ($ExecutionContext.SessionState.LanguageMode -ne "FullLanguage") { throw "Cannot verify Grok PATH ownership" }'
+
 export interface EnsureUserPathOptions {
+  grok?: boolean
   /** PATH this process started with; when it already lists the directory, no PowerShell is started. */
   inheritedPath?: string
   runPowerShell?: (script: string, env: NodeJS.ProcessEnv) => Promise<string>
@@ -340,9 +349,10 @@ export async function ensureDirectoryOnWindowsUserPath(
     throw new Error('命令行工具目录无效')
   }
   const inherited = options.inheritedPath ?? process.env.Path ?? process.env.PATH
-  if (pathListIncludesDirectory(inherited, directory)) return 'present'
+  // 同一窗口卸载再安装时，继承的 PATH 仍可能含有刚删除的目录。
+  if (!options.grok && pathListIncludesDirectory(inherited, directory)) return 'present'
   const run = options.runPowerShell ?? runPowerShellScript
-  const stdout = await run(buildEnsureUserPathScript(), {
+  const stdout = await run(buildEnsureUserPathScript(options.grok), {
     ...trustedCommandEnvironment(),
     XINGMANG_ADD_PATH: directory,
     ...constrainedLanguageExecutables(),
@@ -380,9 +390,10 @@ function buildRemoveUserPathConstrainedStatements(): string[] {
  * was written. Nothing is written when no entry matches, and the machine PATH
  * is never touched. Under ConstrainedLanguage the statements above do the same.
  */
-export function buildRemoveUserPathScript(): string {
+export function buildRemoveUserPathScript(grok = false): string {
   return [
     '$ErrorActionPreference = "Stop"',
+    ...(grok ? [grokPathGuard] : []),
     ...buildPowerShellConstrainedLanguageBranch(buildRemoveUserPathConstrainedStatements()),
     '$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
     '$target = [IO.Path]::GetFullPath($env:XINGMANG_REMOVE_PATH).TrimEnd("\\")',
@@ -398,6 +409,17 @@ export function buildRemoveUserPathScript(): string {
     'try {',
     '  if (-not ($key.GetValueNames() -contains "Path")) { "absent"; return }',
     '  $raw = [string]$key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)',
+    ...(grok ? [
+      '  $owner = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\\XingMangAI", $true)',
+      '  if ($null -eq $owner) { "absent"; return }',
+      '  try {',
+      '    if ($owner.GetValue("AddedGrokBin", "") -cne $target) { "absent"; return }',
+      '    $owner.DeleteValue("AddedGrokBin")',
+      '  } finally { $owner.Close() }',
+      '  $hits = 0',
+      '  foreach ($item in ($raw -split ";")) { if (Test-IsTarget $item) { if ($item -cne $target) { "absent"; return }; $hits++ } }',
+      '  if ($hits -ne 1) { "absent"; return }',
+    ] : []),
     '  $kept = @()',
     '  $removed = $false',
     '  foreach ($entry in ($raw -split ";")) {',
@@ -422,6 +444,7 @@ export function parseRemoveUserPathOutput(stdout: string): UserPathRemoval {
 }
 
 export interface RemoveUserPathOptions {
+  grok?: boolean
   runPowerShell?: (script: string, env: NodeJS.ProcessEnv) => Promise<string>
 }
 
@@ -439,7 +462,7 @@ export async function removeDirectoryFromWindowsUserPath(
     throw new Error('命令行工具目录无效')
   }
   const run = options.runPowerShell ?? runPowerShellScript
-  const stdout = await run(buildRemoveUserPathScript(), {
+  const stdout = await run(buildRemoveUserPathScript(options.grok), {
     ...trustedCommandEnvironment(),
     XINGMANG_REMOVE_PATH: directory,
     ...constrainedLanguageExecutables(),
@@ -489,7 +512,8 @@ export interface CliTerminalAccessOptions {
   /** Whether an install lives in the app's admin-owned managed prefix; may throw. */
   isManaged: (installation: CliTerminalAccessTarget['installation']) => boolean
   /** Absent = never touch PATH (tests and hosts other than the desktop app). */
-  ensureUserPath?: (directory: string) => Promise<UserPathOutcome>
+  grokUserBin?: string
+  ensureUserPath?: (directory: string, grok?: true) => Promise<UserPathOutcome>
   /** The way back for `forgetUserPath`. Absent = never touch PATH, as above. */
   removeUserPath?: (directory: string) => Promise<UserPathRemoval>
   /**
@@ -517,6 +541,7 @@ export interface TerminalCommandsSyncResult {
 }
 
 export interface CliTerminalAccess {
+  prepareGrok(executable: string): void
   /** Never throws; failures only reach the log. */
   prepare(target: CliTerminalAccessTarget, reason: 'install' | 'startup'): Promise<void>
   /** The first call sweeps every detected install; later calls do nothing. */
@@ -696,13 +721,28 @@ export function createCliTerminalAccess(options: CliTerminalAccessOptions): CliT
     if (linux) syncTerminalCommands(provider, 'uninstall')
   }
 
-  // Not awaited, like ensureUserPath: the files are already gone, so the
-  // "uninstalled" message should not wait for a cold PowerShell start, and a
-  // failure only leaves an entry that points at an empty directory.
+  // 仅串行处理本窗口的 Grok 用户 PATH 操作，避免卸载被迟到的添加覆盖。
+  // 终端接入失败不改变已验证的文件安装结果。
+  let grokTurn = Promise.resolve()
+  function prepareGrok(executable: string): void {
+    const bin = options.grokUserBin
+    const ensure = options.ensureUserPath
+    if (!bin || !ensure || options.platform !== 'win32' || options.executionMode !== 'same-user'
+      || path.win32.join(bin, 'grok.exe').toLowerCase() !== executable.toLowerCase()) return
+    grokTurn = grokTurn.then(async () => {
+      const outcome = await ensure(bin, true)
+      options.log?.('info', 'cli.user-path.checked', '已核对 Grok 用户目录，请在新终端确认命令版本', { provider: 'grok', outcome })
+    }).catch(error => {
+      options.log?.('warn', 'cli.user-path.failed', '未能设置 Grok 终端目录，可从星芒打开', { provider: 'grok', error: describe(error) })
+    })
+  }
+
   function forgetUserPath(provider: ProviderId, directory: string): void {
     const removeUserPath = options.removeUserPath
     if (options.platform !== 'win32' || !removeUserPath) return
-    void Promise.resolve().then(() => removeUserPath(directory)).then((outcome) => {
+    if (provider !== 'grok' || options.executionMode !== 'same-user'
+      || (options.grokUserBin && path.win32.normalize(directory).toLowerCase() !== options.grokUserBin.toLowerCase())) return
+    grokTurn = grokTurn.then(() => removeUserPath(directory)).then((outcome) => {
       options.log?.('info', 'cli.user-path.removed', outcome === 'removed'
         ? '工具目录已从当前用户的 PATH 中去掉'
         : '工具目录不在当前用户的 PATH 中', { provider, outcome })
@@ -714,5 +754,5 @@ export function createCliTerminalAccess(options: CliTerminalAccessOptions): CliT
     })
   }
 
-  return { prepare, sweepOnce, release, forgetUserPath }
+  return { prepare, prepareGrok, sweepOnce, release, forgetUserPath }
 }

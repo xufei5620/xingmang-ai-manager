@@ -8,7 +8,7 @@ import {
   maximumAntigravityDesktopArtifactBytes,
   parseAntigravityDesktopFeed,
 } from './antigravity-desktop-release'
-import { readBoundedResponseText } from './bounded-response'
+import { discardResponseBody, readBoundedResponseText } from './bounded-response'
 import { CommandRunnerError, type CommandResult } from './command-runner'
 import {
   describeDesktopBucketFallback,
@@ -149,6 +149,8 @@ export interface InstallMacosDesktopAppOptions {
   fetch: typeof globalThis.fetch
   runProcess(plan: MacosDesktopAppProcess): Promise<CommandResult>
   onProgress?(event: MacosDesktopAppInstallProgress): void
+  /** 首装：封存取消与最终改名之间没有等待。更新仍由 onReplaceStarting 负责。 */
+  onInstallStarting?(): void
   /** 系统的「应用程序」目录；只给测试换成临时目录。 */
   systemApplicationsDirectory?: string
   /** 测试接缝：下载断了以后等多久再接着下，缺省按真实时间等。 */
@@ -526,17 +528,18 @@ async function fetchRelease(
   signal: AbortSignal | undefined,
 ): Promise<MacosDesktopRelease | null> {
   const timeout = AbortSignal.timeout(feedTimeoutMs)
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
   const hops: URL[] = []
   const response = await fetchMacosDesktopResource(tool, source.feedUrl(context), {
     // GitHub 给发布页附件（SHA256SUMS 这类）的是 application/octet-stream，不按 Accept 换内容。
     headers: { Accept: source.feedFormat === 'json' ? 'application/json' : source.feedFormat === 'xml' ? 'application/xml' : '*/*' },
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    signal: requestSignal,
   }, fetchImplementation, (hop) => hops.push(hop))
   if (response.status !== 200) {
-    await response.body?.cancel().catch(() => undefined)
+    discardResponseBody(response.body)
     throw new Error(`版本信息返回 HTTP ${response.status}`)
   }
-  const text = await readBoundedResponseText(response, maximumFeedBytes, '版本信息')
+  const text = await readBoundedResponseText(response, maximumFeedBytes, '版本信息', { guard: { signal: requestSignal } })
   if (source.feedFormat !== 'json') return source.selectRelease(text, context, hops)
   let feed: unknown
   try {
@@ -757,12 +760,14 @@ async function placeBundle(
   source: MacosDesktopAppSource,
   bundle: string,
   destination: string,
-  runProcess: InstallMacosDesktopAppOptions['runProcess'],
+  options: InstallMacosDesktopAppOptions,
 ): Promise<void> {
   const nameTaken = () => new MacosDesktopInstallError(macosDesktopNameTakenMessage(source.applicationName), `${destination} 在安装过程中出现了`)
   // rename 会把一个空目录直接顶掉，所以动手前再看一次：客户的东西一律不覆盖。
   if (await lstatOrNull(destination)) throw nameTaken()
   try {
+    options.signal?.throwIfAborted()
+    options.onInstallStarting?.()
     await fs.promises.rename(bundle, destination)
     return
   } catch (error) {
@@ -772,8 +777,9 @@ async function placeBundle(
   // 「应用程序」里任何时候都不会出现拷了一半的应用。
   const temporary = path.posix.join(path.posix.dirname(destination), `${copyNamePrefix(destination)}${randomBytes(6).toString('hex')}`)
   try {
-    await runProcess({ executable: '/usr/bin/ditto', argv: [bundle, temporary], timeoutMs: copyTimeoutMs })
+    await options.runProcess({ executable: '/usr/bin/ditto', argv: [bundle, temporary], timeoutMs: copyTimeoutMs })
     if (await lstatOrNull(destination)) throw nameTaken()
+    options.signal?.throwIfAborted()
     await fs.promises.rename(temporary, destination)
   } finally {
     await removeTree(temporary).catch(() => undefined)
@@ -1213,7 +1219,6 @@ export async function installMacosDesktopApp(options: InstallMacosDesktopAppOpti
       request: (headers, signal) => fetchMacosDesktopResource(options.tool, release.url, { headers, signal }, options.fetch),
       acceptResponse: (response) => {
         if (response.status !== 200) {
-          void response.body?.cancel().catch(() => undefined)
           throw new Error(`安装包下载返回 HTTP ${response.status}`)
         }
         const declared = Number(response.headers.get('content-length'))
@@ -1325,7 +1330,7 @@ export async function installMacosDesktopApp(options: InstallMacosDesktopAppOpti
       return { version: unpacked.version, path: destination }
     }
     report('installing', '正在放入「应用程序」')
-    await placeBundle(source, unpacked.bundle, destination, options.runProcess)
+    await placeBundle(source, unpacked.bundle, destination, options)
     return { version: unpacked.version, path: destination }
   } catch (error) {
     // 取消不是装失败：原样交回去，让调用方说「已取消」而不是「没下载下来」。

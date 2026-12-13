@@ -22,7 +22,7 @@ import type { V2Bridge } from '../../types'
 import type { AccountBalance, AccountDashboardData, AccountTaskRecord, AccountUsageQuery, AccountUsageRecord } from '../../../../electron/ipc-contract'
 import { usageDateRange } from '../../../../electron/usage-date-range'
 import type { AccountSiteId } from '../../account-context'
-import { spendSegmentQuery } from './account-center'
+import { useWeekSpendRevision, weekSpendFor } from '../tools/week-spend'
 import { ToolUsage } from './ToolUsage'
 import { UsageDetails } from './UsageDetails'
 import './account.css'
@@ -151,35 +151,31 @@ export function usageTooltipPlacement(
 
 /**
  * 用量看板要的数。星芒账号「7 天」「30 天」每根柱子按本地日、本地周各问一次再合起来（见 usageSegments），
- * 「24 小时」问一次按小时的桶；历史账号后台只回全部时间的累计，问一次就够。每次读都算到「现在」：
- * 分页切走再回来、点页头「刷新」，都要看到刚刚的用量。切换时间周期时保留旧柱平滑过渡，不清屏闪烁。
+ * 「24 小时」问一次按小时的桶；历史账号后台只回全部时间的累计。七天快照与首页、概览共享，
+ * 用户明确刷新时绕过快照。同一账号和线路切换时间周期时保留旧柱平滑过渡。
  */
-function useUsageDashboard(api: V2Bridge, enabled: boolean, trends: boolean, range: UsageRange, refreshRequest?: number) {
-  const load = useCallback(async (): Promise<DashboardView | null> => {
-    if (!enabled) return null
-    const now = new Date()
-    const endTimestamp = Math.floor(now.getTime() / 1000)
-    if (!trends) {
-      const data = await api.getAccountDashboard({ startTimestamp: endTimestamp - 7 * 86_400, endTimestamp })
-      return { totals: data, bars: null }
-    }
+function useUsageDashboard(api: V2Bridge, scope: string | null, trends: boolean, range: UsageRange, refreshRequest?: number) {
+  const reader = weekSpendFor(api)
+  const revision = useWeekSpendRevision(reader)
+  const load = useCallback(async (): Promise<(DashboardView & { revision: number }) | null> => {
+    if (!scope) return null
+    const { now, parts } = await reader.readDashboard(scope, trends ? range : 'summary')
+    const summary = parts.find(part => part.coverage === 'all-time-summary')
+    if (!trends || summary) return { revision, totals: summary ?? parts[0], bars: null }
     if (range === '1') {
-      const startTimestamp = usageRangeStart('1', now)
-      const data = await api.getAccountDashboard({ startTimestamp, endTimestamp })
-      return { totals: data, bars: data.coverage === 'all-time-summary' ? null : usageHourBlocks(startTimestamp, now, data.buckets) }
+      return { revision, totals: parts[0], bars: usageHourBlocks(usageRangeStart('1', now), now, parts[0].buckets) }
     }
     const segments = usageSegments(range, now)
-    const parts = await Promise.all(segments.map((segment, index) => api.getAccountDashboard(spendSegmentQuery(segment, index === segments.length - 1))))
-    if (parts.some((part) => part.coverage === 'all-time-summary')) return { totals: parts[parts.length - 1], bars: null }
-    return { totals: mergeDashboards(parts), bars: segments.map((segment, index) => ({ ...segment, quota: parts[index].quota, count: parts[index].count })) }
-  }, [api, enabled, trends, range])
+    return { revision, totals: mergeDashboards(parts), bars: segments.map((segment, index) => ({ ...segment, quota: parts[index].quota, count: parts[index].count })) }
+  }, [reader, revision, scope, trends, range])
   const resource = useResource(load)
   useRefreshRequest(refreshRequest, () => void resource.reload())
-  const lastDataRef = useRef<DashboardView | null>(null)
-  if (!enabled) lastDataRef.current = null
-  else if (resource.data) lastDataRef.current = resource.data
-  const refreshing = resource.loading && !resource.data && Boolean(lastDataRef.current)
-  const data = resource.data ?? (refreshing ? lastDataRef.current : null)
+  const lastDataRef = useRef<typeof resource.data>(null)
+  const current = scope && resource.data?.revision === revision ? resource.data : null
+  if (!scope || lastDataRef.current?.revision !== revision) lastDataRef.current = null
+  if (current) lastDataRef.current = current
+  const refreshing = resource.loading && !current && Boolean(lastDataRef.current)
+  const data = current ?? (refreshing ? lastDataRef.current : null)
   return { ...resource, data, refreshing }
 }
 
@@ -576,6 +572,7 @@ function AccountCalls({
   trends,
   range,
   models,
+  hasSummary,
   refreshRequest,
   switcher,
 }: {
@@ -584,6 +581,7 @@ function AccountCalls({
   siteId: AccountSiteId
   trends: boolean
   range: UsageRange
+  hasSummary: boolean
   /** 看板那段时间里的模型，「常用模型」从这里挑。 */
   models: AccountDashboardData['models']
   refreshRequest?: number
@@ -616,7 +614,8 @@ function AccountCalls({
     const ranged = today ?? (trends && !calendar && filter.startTimestamp === undefined && filter.endTimestamp === undefined
       ? { startTimestamp: usageRangeStart(range, new Date()), endTimestamp: Math.floor(Date.now() / 1000) }
       : {})
-    return api.getAccountUsage({ ...ranged, ...filter, ...quickFilterQuery(quick), page, pageSize })
+    // 空时间框会带着 undefined。只在两端都空时补默认范围，避免模型筛选把它抹掉。
+    return api.getAccountUsage({ ...filter, ...ranged, ...quickFilterQuery(quick), page, pageSize })
   }, [api, page, pageSize, filter, quick, trends, calendar, range, timezone])
   const resource = useResource(load)
   useRefreshRequest(refreshRequest, () => void resource.reload())
@@ -630,7 +629,7 @@ function AccountCalls({
   ]
   const records = resource.data?.records ?? []
   const filtered = quick !== 'all' || Object.values(filter).some((value) => value !== undefined && value !== '')
-  const empty = usageEmptyText(filtered, quick === 'fail' || filter.type === 5)
+  const empty = usageEmptyText(filtered, quick === 'fail' || filter.type === 5, hasSummary && page === 1)
   return (
     <>
       <div className="v2-usage-toolbar">
@@ -717,7 +716,7 @@ function AccountCalls({
                 model: <span className="v2-usage-mono v2-usage-cell-ellipsis" title={row.modelName}>{row.modelName}</span>,
                 key: <span className="v2-usage-cell-ellipsis" title={row.tokenName || undefined}>{row.tokenName || '—'}</span>,
                 tokens: <span className="v2-usage-nowrap">{`${row.promptTokens.toLocaleString('en-US')} / ${row.completionTokens.toLocaleString('en-US')}`}</span>,
-                amount: <span className="v2-usage-nowrap">{usageCostShown(row) ? usageQuotaCost(row.quota, balance) : '—'}</span>,
+                amount: <span className="v2-usage-nowrap">{!usageCostShown(row) ? '—' : row.details.costs ? usageCost(row.details.costs.actual) : usageQuotaCost(row.quota, balance)}</span>,
                 status: <Pill tone={status.tone}>{status.label}</Pill>,
               }
             })}
@@ -926,6 +925,7 @@ export function AccountUsagePage({
   siteId,
   username,
   accountScope,
+  dashboardScope,
   dashboard: dashboardOn,
   trends,
   calls: callsOn,
@@ -941,6 +941,7 @@ export function AccountUsagePage({
   /** 当前账号的用户名，「各工具累计用量」靠它认星芒新签的「用户名-分组」那几把。 */
   username?: string
   accountScope: string
+  dashboardScope: string | null
   /** 这个账号有没有用量看板、按天的趋势、调用明细、异步任务。 */
   dashboard: boolean
   trends: boolean
@@ -953,7 +954,7 @@ export function AccountUsagePage({
   refreshRequest?: number
 }) {
   const [range, setRange] = useState<UsageRange>('7')
-  const dashboard = useUsageDashboard(api, dashboardOn, trends, range, refreshRequest)
+  const dashboard = useUsageDashboard(api, dashboardOn ? dashboardScope : null, trends, range, refreshRequest)
   const views = (['calls', 'tasks', 'prices'] as const).filter((item) => item === 'calls' ? callsOn : item === 'tasks' ? tasksOn : pricesOn)
   const shown: UsageView = views.includes(view) ? view : views[0] ?? 'calls'
   // 价格表头一回切过去才挂上去读，之后来回切不再重读。
@@ -987,6 +988,7 @@ export function AccountUsagePage({
                 trends={trends}
                 range={range}
                 models={dashboard.data?.totals.models ?? []}
+                hasSummary={dashboardOn && !dashboard.loading && !dashboard.error && Boolean(dashboard.data && (dashboard.data.totals.count > 0 || dashboard.data.totals.quota > 0))}
                 refreshRequest={refreshRequest}
                 switcher={<ViewSwitch view="calls" views={views} onChange={switchView} />}
               />

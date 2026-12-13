@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
   Archive,
   ChevronLeft,
@@ -19,6 +19,10 @@ import { isChineseSentence } from '../../electron/chinese-sentence'
 import { isCodexDesktopProbeFailure, isCodexDesktopUnrecognizedProbeResult } from '../../electron/codex-desktop-probe-failure'
 import { stripIpcErrorPrefix } from './ipc-error-prefix'
 import { useLatestRequest } from './latest-request'
+
+// 只有个人中心受登录更替约束。离开某一页并不撤销操作，本机任务也照常报告结果。
+export const AccountOperationContext = createContext<(() => boolean) | undefined>(undefined)
+function alwaysCurrent() { return true }
 
 const pendingOperations = new Map<symbol, string>()
 export function pendingBusinessOperations() {
@@ -284,7 +288,15 @@ export function useResource<T>(load: () => Promise<T>) {
     void reload()
     return latest.invalidate
   }, [reload, latest])
-  return { data, setData, loading, error, detail, reload }
+  // 例如提交前直接复核得到了更新的数据，不能再让之前的页面读取把它覆盖回去。
+  function replace(value: Parameters<typeof setData>[0]) {
+    latest.invalidate()
+    setLoading(false)
+    setError('')
+    setDetail('')
+    setData(value)
+  }
+  return { data, setData, loading, error, detail, reload, replace }
 }
 /**
  * 去过的页面换走时只藏起来、不卸载（App.tsx 的 visitedPages，切页不丢筛选和滚动），useResource 也就
@@ -332,6 +344,7 @@ export interface OperationNotice {
  * 那颗按钮要给人点。失败照旧是页顶红条，由各页在切换工具、页签时 clear()。
  */
 export function useOperation() {
+  const current = useContext(AccountOperationContext) ?? alwaysCurrent
   const toast = useToast()
   const [busy, setBusy] = useState('')
   const [message, setMessage] = useState('')
@@ -349,7 +362,7 @@ export function useOperation() {
       | string
       | ((result: T) => string | OperationNotice | null) = '操作已完成',
   ) => {
-    if (lock.current) return false
+    if (!current() || lock.current) return false
     lock.current = true
     const finish = beginBusinessOperation(name)
     setBusy(name)
@@ -360,6 +373,7 @@ export function useOperation() {
     setRevealPath('')
     try {
       const result = await action()
+      if (!current()) return false
       // A native save dialog the user dismisses resolves with null instead of
       // throwing, so a resolver may decline the success line rather than let the
       // page claim an export that never happened.
@@ -372,6 +386,7 @@ export function useOperation() {
       }
       return true
     } catch (cause) {
+      if (!current()) return false
       const failure = failureWithDetail(cause)
       setError(failure.message)
       setDetail(failure.detail ?? '')
@@ -380,10 +395,11 @@ export function useOperation() {
     } finally {
       finish()
       lock.current = false
-      setBusy('')
+      if (current()) setBusy('')
     }
   }
   return {
+    current,
     busy,
     message,
     revealPath,
@@ -687,12 +703,14 @@ export function Pagination({
   page,
   total,
   size = 20,
+  partial = false,
   failed = false,
   onChange,
 }: {
   page: number
   total: number
   size?: number
+  partial?: boolean
   /** 这一页的列表读取失败了。 */
   failed?: boolean
   onChange: (page: number) => void
@@ -701,7 +719,7 @@ export function Pagination({
   if (failed || pages <= 1) return null
   return (
     <div className="v2-business-pagination">
-      <span>共 {total} 条</span>
+      <span>{partial ? '已读取' : '共'} {total} 条</span>
       <Button
         size="sm"
         icon={ChevronLeft}

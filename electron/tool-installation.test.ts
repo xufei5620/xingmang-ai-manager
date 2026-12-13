@@ -982,6 +982,27 @@ describe('CLI installation resolution', () => {
     })
   })
 
+  it.each(['claude', 'codex'] as const)('selects the active Windows npm prefix over the injected APPDATA fallback for %s', async provider => {
+    const home = temporaryDirectory()
+    const old = path.join(home, 'AppData', 'npm')
+    const active = path.join(home, 'current')
+    const name = provider === 'claude' ? '@anthropic-ai/claude-code' : '@openai/codex'
+    const stale = write(path.join(old, provider + '.cmd'))
+    const shim = write(path.join(active, provider + '.cmd'))
+    npmPackage(old, name, provider)
+    const root = npmPackage(active, name, provider)
+    write(path.join(root, 'package.json'), JSON.stringify({ name, version: '2.0.0' }))
+    const options = {
+      platform: 'win32' as const, env: { PATH: [old, active].join(path.delimiter), APPDATA: path.dirname(old), USERPROFILE: home },
+      npmExecutable: null, npmGlobalRoot: path.join(active, 'node_modules'),
+    }
+    await expect(resolveCliInstallation(provider, { ...options, windowsExecutionMode: 'same-user' })).resolves.toMatchObject({
+      commandPath: shim, packageRoot: fs.realpathSync(root), packageVersion: '2.0.0', npmPrefix: active,
+    })
+    await expect(resolveCliInstallation(provider, { ...options, windowsExecutionMode: 'trusted-only' })).resolves.toMatchObject({ commandPath: stale })
+    await expect(resolveCliInstallation(provider, { ...options, windowsExecutionMode: 'same-user', executablePath: stale })).resolves.toMatchObject({ commandPath: stale })
+  })
+
   it('uses APPDATA and npm_config_prefix package roots', async () => {
     const home = temporaryDirectory()
     const appDataPrefix = path.join(home, 'AppData', 'Roaming', 'npm')

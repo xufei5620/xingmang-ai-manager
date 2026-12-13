@@ -49,6 +49,7 @@ export function registerAccountBillingHandlers(ctx: IpcHandlerContext): void {
     const parent = BrowserWindow.fromWebContents(event.sender) ?? undefined
     const revision = accountService.getSessionRevision?.()
     return hiddenPaymentMethods().then((hidden) => {
+      if (accountService.getSessionRevision?.() !== revision) throw new Error('账号刚刚切换，请重试')
       assertPaymentMethodShown(parsed.paymentMethod, hidden)
       return accountService.createTopupPayment(parsed)
     }).then(async (checkout) => {
@@ -114,6 +115,7 @@ export function registerAccountBillingHandlers(ctx: IpcHandlerContext): void {
     const parent = BrowserWindow.fromWebContents(event.sender) ?? undefined
     const revision = accountService.getSessionRevision?.()
     return hiddenPaymentMethods().then((hidden) => {
+      if (accountService.getSessionRevision?.() !== revision) throw new Error('账号刚刚切换，请重试')
       assertPaymentMethodShown(subscriptionPaymentType(parsed), hidden)
       return accountService.createSubscriptionPayment(parsed)
     }).then(async (checkout) => {

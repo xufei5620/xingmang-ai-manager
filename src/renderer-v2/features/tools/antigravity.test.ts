@@ -45,8 +45,20 @@ describe('renderer-v2 Antigravity cards', () => {
     expect(antigravityProgressLabel({ phase: 'preparing' })).toBe('正在确认安装版本…')
   })
 
+  it('shows a terminal PATH failure separately from account setup and allows opening by path', () => {
+    for (const configureError of [undefined, '设置失败']) {
+      const notice = antigravityInstallNotice('cli', { terminalPathFailed: true, configureError, status })
+      expect(notice.tone).toBe('warn')
+      expect(notice.text).toContain(configureError ?? '已关联当前账号')
+      expect(notice.text).toContain('%LOCALAPPDATA%')
+      expect(notice.text).toContain('打开')
+    }
+  })
+
   it('says the program is installed even when the settings could not be written, and why', () => {
-    expect(antigravityInstallNotice('cli', {})).toEqual({ text: 'Antigravity 命令行已安装，并已关联当前账号', tone: 'ok' })
+    expect(antigravityInstallNotice('cli', {})).toEqual({ text: 'Antigravity 命令行已安装，连接状态尚未确认，请重新检测。', tone: 'warn' })
+    expect(antigravityInstallNotice('desktop', { status: { configured: false, external: true } }).text).toContain('保留外部配置')
+    expect(antigravityInstallNotice('desktop', { status: { configured: false, incomplete: true } }).tone).toBe('warn')
     expect(antigravityInstallNotice('desktop', { configureError: '服务暂时不可用，请稍后重试' }))
       .toEqual({ text: 'Antigravity 已安装。服务暂时不可用，请稍后重试', tone: 'warn' })
   })
@@ -65,7 +77,11 @@ describe('renderer-v2 Antigravity cards', () => {
   })
 
   it('tells someone on their own Google account to sign in after opening instead of claiming the current account', () => {
-    const official = { ...status, configured: false, official: true as const }
+    const official = { ...status, desktopInstalled: true, configured: false, official: true as const }
+    const unconfirmed = antigravityInstallNotice('desktop', { status: { ...official, desktopInstalled: false } })
+    expect(unconfirmed.tone).toBe('warn')
+    expect(unconfirmed.text).toContain('重新检测')
+    expect(unconfirmed.text).not.toContain('已安装')
     expect(antigravityInstallNotice('desktop', { status: official })).toEqual({ text: 'Antigravity 已安装，打开后请使用您自己的 Google 账号登录', tone: 'ok' })
     expect(antigravityInstallNotice('cli', { status: official })).toEqual({ text: 'Antigravity 命令行已安装，打开后请使用您自己的 Google 账号登录', tone: 'ok' })
     expect(antigravityInstallNotice('cli', { status })).toEqual({ text: 'Antigravity 命令行已安装，并已关联当前账号', tone: 'ok' })

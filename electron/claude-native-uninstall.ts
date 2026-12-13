@@ -251,10 +251,87 @@ function isRemovableVersionFile(stats: fs.Stats, ownerUid: number | undefined): 
     && (ownerUid === undefined || stats.uid === ownerUid)
 }
 
+// 换装只认下载前看到的文件。目录身份另查，文件还要能认出同一 inode 上的改写。
+function switchIdentity(file: string): string {
+  const s = fs.lstatSync(file, { bigint: true })
+  return [s.dev, s.ino, s.mode, s.uid, s.gid, s.nlink, s.size, s.ctimeNs, s.mtimeNs, s.birthtimeNs].join(':')
+}
+
+export function prepareClaudeNativeSwitch(options: UninstallVerifiedClaudeNativeInstallationOptions, commandPath: string) {
+  const platform = options.platform ?? process.platform
+  const layout = buildClaudeNativeLayout(options.homeDirectory, platform)
+  const owner = platform === 'win32' ? undefined : process.getuid?.()
+  const changed = () => new Error('Claude Code 原安装已变化，请重新检测后再操作')
+  if (!sameLocalPathIdentity(commandPath, layout.commandPath)
+    || !sameLocalPathIdentity(options.installDirectory, layout.binDirectory)
+    || !requirePlainDataDirectory(layout.binDirectory, owner)) throw changed()
+  const bin = directoryIdentity(fs.lstatSync(layout.binDirectory))
+  const versions = resolveVerifiedVersionsDirectory(layout, owner)
+  const command = switchIdentity(layout.commandPath)
+  const stats = fs.lstatSync(layout.commandPath)
+  if (stats.isSymbolicLink()) buildVerifiedCommandLinkPlan(layout, versions, owner, platform)
+  else if (!isRemovableVersionFile(stats, owner)) throw changed()
+
+  const versionFiles = new Map<string, string>()
+  const originalDirectory = versions && switchIdentity(versions.directory)
+  if (versions) {
+    for (const name of fs.readdirSync(versions.directory)) {
+      if (!isClaudeVersionFileName(name, platform)) continue
+      const file = path.join(versions.directory, name)
+      versionFiles.set(file, switchIdentity(file))
+    }
+  }
+
+  function assertDirectoriesAndVersions() {
+    const current = requirePlainDataDirectory(layout.binDirectory, owner)
+    if (!current || bin.dev !== current.dev || bin.ino !== current.ino || bin.mode !== current.mode || bin.uid !== current.uid) throw changed()
+    const now = resolveVerifiedVersionsDirectory(layout, owner)
+    if ((now && switchIdentity(now.directory)) !== originalDirectory) throw changed()
+    for (const [file, identity] of versionFiles) {
+      if (switchIdentity(file) !== identity) throw changed()
+    }
+  }
+
+  function assertCurrent() {
+    assertDirectoriesAndVersions()
+    if (switchIdentity(layout.commandPath) !== command) throw changed()
+  }
+
+  async function commit(checkTarget: () => void): Promise<ClaudeNativeUninstallResult> {
+    assertCurrent()
+    checkTarget()
+    return uninstallClaude(options, {
+      beforeCommand() {
+        assertCurrent()
+        checkTarget()
+      },
+      afterCommand() {
+        assertDirectoriesAndVersions()
+        if (lstatOrNull(layout.commandPath)) throw changed()
+        checkTarget()
+      },
+      beforeVersion(file) {
+        if (!versions || lstatOrNull(layout.commandPath)) throw changed()
+        assertVersionsDirectoryUnchanged(versions, owner)
+        if (versionFiles.get(file) !== switchIdentity(file)) throw changed()
+        checkTarget()
+      },
+    })
+  }
+  return { assertCurrent, commit }
+}
+
+interface SwitchChecks {
+  beforeCommand(): void
+  afterCommand(): void
+  beforeVersion(file: string): void
+}
+
 async function removeVerifiedVersionFiles(
   versions: VerifiedVersionsDirectory,
   ownerUid: number | undefined,
   platform: NodeJS.Platform,
+  checks?: SwitchChecks,
 ): Promise<Pick<ClaudeNativeUninstallResult, 'removedVersionFiles' | 'retainedVersionFiles'>> {
   assertVersionsDirectoryUnchanged(versions, ownerUid)
   const removedVersionFiles: string[] = []
@@ -264,6 +341,10 @@ async function removeVerifiedVersionFiles(
     .sort()
   for (const name of names) {
     const filePath = path.join(versions.directory, name)
+    if (checks) {
+      // 竞态出现的文件既不能删，也不能交给稍后的「一键清理」。
+      try { checks.beforeVersion(filePath) } catch { continue }
+    }
     const stats = lstatOrNull(filePath)
     if (!stats || stats.isDirectory()) continue
     if (!isRemovableVersionFile(stats, ownerUid)) {
@@ -278,6 +359,7 @@ async function removeVerifiedVersionFiles(
         expectedDirectory: versions.directory,
         expectedDirectoryIdentity: versions.identity,
         fileNames: [name],
+        beforeQuarantine: checks ? () => checks.beforeVersion(filePath) : undefined,
         label,
         platform,
         removeDirectoryWhenEmpty: false,
@@ -288,6 +370,9 @@ async function removeVerifiedVersionFiles(
         removedVersionFiles.push(filePath)
       }
     } catch {
+      if (checks) {
+        try { checks.beforeVersion(filePath) } catch { continue }
+      }
       if (lstatOrNull(filePath)) retainedVersionFiles.push(filePath)
     }
   }
@@ -320,6 +405,13 @@ function removeDirectoryIfEmpty(directory: string, expected: NativeCliDirectoryI
 export async function uninstallVerifiedClaudeNativeInstallation(
   options: UninstallVerifiedClaudeNativeInstallationOptions,
 ): Promise<ClaudeNativeUninstallResult> {
+  return uninstallClaude(options)
+}
+
+async function uninstallClaude(
+  options: UninstallVerifiedClaudeNativeInstallationOptions,
+  checks?: SwitchChecks,
+): Promise<ClaudeNativeUninstallResult> {
   const platform = options.platform ?? process.platform
   const layout = buildClaudeNativeLayout(options.homeDirectory, platform)
   const ownerUid = platform === 'win32' ? undefined : process.getuid?.()
@@ -335,6 +427,8 @@ export async function uninstallVerifiedClaudeNativeInstallation(
     label,
     platform,
     removeDirectoryWhenEmpty: false,
+    beforeQuarantine: checks?.beforeCommand,
+    afterQuarantine: checks?.afterCommand,
     ...linkPlan,
   })
   if (!versions) {
@@ -344,9 +438,11 @@ export async function uninstallVerifiedClaudeNativeInstallation(
       retainedQuarantineFiles: commandResult.retainedQuarantineFiles,
     }
   }
-  const cleanup = await removeVerifiedVersionFiles(versions, ownerUid, platform)
-  removeDirectoryIfEmpty(versions.directory, versions.identity)
-  removeDirectoryIfEmpty(layout.dataDirectory, null)
+  const cleanup = await removeVerifiedVersionFiles(versions, ownerUid, platform, checks)
+  if (!checks) {
+    removeDirectoryIfEmpty(versions.directory, versions.identity)
+    removeDirectoryIfEmpty(layout.dataDirectory, null)
+  }
   return {
     ...cleanup,
     retainedQuarantineFiles: commandResult.retainedQuarantineFiles,

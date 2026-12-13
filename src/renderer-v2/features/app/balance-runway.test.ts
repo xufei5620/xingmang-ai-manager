@@ -3,10 +3,38 @@ import type { UsableSubscription } from '../../../../electron/subscription-summa
 import { balanceRunwayMeter, balanceRunwayText, balanceTier, buildBalanceRunway } from './balance-runway'
 
 function plan(overrides: Partial<UsableSubscription> = {}): UsableSubscription {
-  return { name: '月卡', remainingUsd: 20, endsAt: '2026-11-01T00:00:00Z', expiringSoon: false, lowRemaining: false, subscriptionOnly: false, ...overrides }
+  return { name: '月卡', remainingUsd: 20, endsAt: '2099-11-01T00:00:00Z', expiringSoon: false, lowRemaining: false, subscriptionOnly: false, ...overrides }
 }
 
 describe('balance runway', () => {
+  it('never spends wallet funds in subscription-only mode, including the instant a plan ends', () => {
+    const now = Date.parse('2026-12-12T00:00:00Z')
+    const subscription = plan({ subscriptionOnly: true, remainingUsd: 56, endsAt: new Date(now + 10 * 86400000).toISOString() })
+    const base = { walletUsd: 100, weekUsageUsd: 7, subscriptionOnly: true, now }
+    expect(buildBalanceRunway({ ...base, subscription })?.days).toBe(10)
+    expect(buildBalanceRunway({ ...base, subscription, now: Date.parse(subscription.endsAt) - 1000 })?.days).toBe(0)
+    for (const expired of [subscription, { ...subscription, remainingUsd: 0 }, null]) {
+      const result = buildBalanceRunway({ ...base, subscription: expired, now: Date.parse(subscription.endsAt) })
+      expect(result).toMatchObject({ usableUsd: 0, days: null, low: false })
+      expect(balanceRunwayText(result)).toContain('只用订阅')
+    }
+    expect(buildBalanceRunway({ ...base, subscription: { ...subscription, remainingUsd: 1 } })?.days).toBe(1)
+    expect(buildBalanceRunway({ ...base, subscription: { ...subscription, remainingUsd: 0 } })?.days).toBeNull()
+  })
+
+  it('only counts the portion spendable before expiry in the selected order', () => {
+    const now = Date.parse('2026-12-12T00:00:00Z')
+    const base = { walletUsd: 4, weekUsageUsd: 7, now }
+    const limited = plan({ remainingUsd: 56, endsAt: new Date(now + 10 * 86400000).toISOString() })
+    expect(buildBalanceRunway({ ...base, subscription: { ...limited, walletFirst: true } })?.days).toBe(10)
+    expect(buildBalanceRunway({ ...base, subscription: limited })?.days).toBe(14)
+    expect(buildBalanceRunway({ ...base, subscription: { ...limited, walletFirst: true }, walletUsd: 100 })?.days).toBe(100)
+    expect(buildBalanceRunway({ ...base, subscription: { ...limited, byGroup: true } })?.days).toBeNull()
+    expect(buildBalanceRunway({ ...base, subscription: limited, weekUsageUsd: Infinity })?.days).toBeNull()
+    expect(buildBalanceRunway({ ...base, subscription: limited, weekUsageUsd: 0 })?.days).toBeNull()
+    expect(buildBalanceRunway({ ...base, subscription: null, walletUsd: 0.001 })?.empty).toBeUndefined()
+  })
+
   it('divides the wallet by the average daily spend of the last seven days', () => {
     expect(buildBalanceRunway({ walletUsd: 30, subscription: null, weekUsageUsd: 14 })).toEqual({ usableUsd: 30, days: 15, low: false })
   })
@@ -17,7 +45,7 @@ describe('balance runway', () => {
   })
 
   it('leaves the wallet out when the account only spends its subscription', () => {
-    expect(buildBalanceRunway({ walletUsd: 100, subscription: plan({ remainingUsd: 3, subscriptionOnly: true }), weekUsageUsd: 7 })).toEqual({ usableUsd: 3, days: 3, low: true })
+    expect(buildBalanceRunway({ walletUsd: 100, subscription: plan({ remainingUsd: 3, subscriptionOnly: true }), weekUsageUsd: 7 })).toEqual({ usableUsd: 3, days: 3, low: true, subscriptionOnly: true })
   })
 
   it('calls it low below seven days, whatever the amount', () => {

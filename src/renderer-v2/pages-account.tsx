@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ChevronDown,
   ChevronLeft,
@@ -34,7 +34,9 @@ import {
   Tabs,
 } from './ui'
 import './features/account/account.css'
+import { useAccountRead } from './features/account/use-account-read'
 import {
+  displayDate,
   errorMessage,
   failureWithDetail,
   FailureReason,
@@ -44,6 +46,7 @@ import {
   overflowedPage,
   quotaMoney,
   ResultNotice,
+  AccountOperationContext,
   useOperation,
   useRefreshRequest,
   useResource,
@@ -58,10 +61,12 @@ import {
 } from './registry/business'
 import { tools } from './registry/tools'
 import type { V2Bridge } from './types'
-import { accountOrigin, accountSiteId, accountSupports, visibleAccountTab, accountKeyQuota, type AccountSiteId } from './account-context'
+import { weekSpendFor } from './features/tools/week-spend'
+import { accountOrigin, accountScope, accountSiteId, accountSupports, visibleAccountTab, accountKeyQuota, type AccountSiteId } from './account-context'
 import type { AccountSessionState } from '../../electron/ipc-contract'
 import { isActiveProviderId, type ActiveProviderId } from '../../electron/catalog'
-import { findAccountKeyById } from '../../electron/account-key-quota'
+import type { BusinessActions } from './business-actions'
+import { findAccountKeyById, inheritedKeyExpiredMessage, isUsedUpKeyLimit, managedKeyQuotaExhaustedMessage } from '../../electron/account-key-quota'
 import { useLatestRequest } from './latest-request'
 import { resolveRelaySite } from '../../electron/ipc-contract'
 import { LocalAvatar } from './LocalAvatar'
@@ -93,6 +98,7 @@ import {
 } from './features/account/account-center'
 import type { LoginTarget } from './features/auth/api'
 import { accountSources } from './features/auth/state'
+import type { SubscriptionApplication } from './features/app/useAccountBootstrap'
 import { KeyRewriteSkippedError } from './features/tools/account-bootstrap'
 import { requestRowFocus, useRowFocus } from './features/app/row-focus'
 import {
@@ -315,6 +321,7 @@ export function AccountPage({
   onConfigureTool,
   onToolConfigSaved,
   toolConfigConfirmed,
+  subscriptionApplication,
   onSubscriptionActivated,
   onSubscriptionPurchased,
   onOpenHelp,
@@ -345,15 +352,16 @@ export function AccountPage({
   /** 打开「切换账号」框；缺省 = 概览「当前登录」那颗按钮灰着。 */
   onSwitchAccount?: () => void
   /** 撤销了工具正在用的 Key 之后，给那个工具换一把新的；缺省 = 不自动换（旧行为）。 */
-  onRewriteKey?: (provider: Provider) => Promise<boolean>
+  onRewriteKey?: BusinessActions['onRewriteKey']
   /** 打开某个工具的设置；自动换新不适用时（手填等），这是用户的下一步。缺省 = 不给按钮。 */
   onConfigureTool?: (provider: Provider) => void
   /** 「配置到工具」写成功后让首页重读配置；缺省 = 不通知（旧行为）。 */
   onToolConfigSaved?: () => void
   /** 某个工具的设置已保存并读回；每次加一。缺省 = 没有这个信号（旧行为）。 */
   toolConfigConfirmed?: ToolConfigConfirmation | null
-  /** 订阅开通后把用得上它的工具换过去，返回换好的工具；缺省 = 不换（旧行为）。 */
-  onSubscriptionActivated?: () => Promise<Provider[]>
+  /** 订阅开通和联网补查共用同一份核对结果。 */
+  subscriptionApplication?: SubscriptionApplication | null
+  onSubscriptionActivated?: (group?: string) => Promise<void>
   /** 订阅开通后让首页、侧栏那行订阅马上重读；缺省 = 等它自己几分钟后再读。 */
   onSubscriptionPurchased?: () => void
   /** 打开「联系客服」；缺省 = 不给这个按钮。 */
@@ -373,7 +381,8 @@ export function AccountPage({
 }) {
   const pageRef = useRef<HTMLElement>(null)
   const tabChange = useRef(onTabChange)
-  tabChange.current = onTabChange
+  const currentLogin = useContext(AccountOperationContext)
+  useLayoutEffect(() => { tabChange.current = onTabChange }, [onTabChange])
   const [tab, setTab] = useState<AccountTab>(resolveAccountLanding(initialTab).tab)
   // 「我的订单」按哪个订单号打开：外面付款回跳（paymentReturn）和充值页的「查看我的订单」
   // 共用一个递增编号，同一个订单号再点一次也会重新查。
@@ -406,9 +415,9 @@ export function AccountPage({
     const session = await api.getAccountSession()
     return session.authenticated ? session : null
   }, [api])
-  const sessionRead = useResource(loadSession)
+  const sessionRead = useAccountRead(loadSession)
   // 外壳手上的登录状态跟着主进程的广播走；页面自己这份只在挂上、点刷新、改了东西时读。页面去过
-  // 就只藏不卸，同一个账号重新登录作用域不变、页面也不重挂，所以页面读到过一次「没登录」，外壳
+  // 就只藏不卸。页面读到过一次「没登录」，外壳
   // 后来登上了，页面还停在「登录后查看个人中心」，点「登录账号」再登几次都回不来（0.2.19 的
   // Windows 真机上底栏同时写着「已登录」）。外壳说登着就按外壳的摆。
   const shellSession = accountSession?.authenticated ? accountSession : null
@@ -421,6 +430,7 @@ export function AccountPage({
   // 一致了（页面读到了登录，或外壳也说没登录）才算翻篇，免得两边来回问。
   const shellRecheckAsked = useRef(false)
   useEffect(() => {
+    if (currentLogin?.() === false) return
     if (sessionRead.data || !shellSession) { shellRecheckAsked.current = false; return }
     if (!readSignedOut || shellRecheckAsked.current) return
     shellRecheckAsked.current = true
@@ -428,7 +438,7 @@ export function AccountPage({
   }, [readSignedOut, sessionRead.data, shellSession])
   const shellSessionSeen = useRef(accountSession)
   const latestAccountSession = useRef(accountSession)
-  latestAccountSession.current = accountSession
+  useLayoutEffect(() => { latestAccountSession.current = accountSession }, [accountSession])
   useEffect(() => {
     if (shellSessionSeen.current === accountSession) return
     shellSessionSeen.current = accountSession
@@ -442,11 +452,16 @@ export function AccountPage({
   const detailsScope = session && shouldReloadSignedInAccount(accountSession) ? `${accountOrigin(session)}:${session.account?.userId ?? ''}` : ''
   // 已经读到过的资料、余额：刷新或改了东西以后再读没读到，手上这份留着，只在要它的那页顶上
   // 说一声（同改版前）。换了账号不沿用。
-  const keptDetails = useRef<{ scope: string; profile: Profile | null; balance: Balance | null } | null>(null)
+  const keptDetails = useRef<{
+    scope: string
+    profile: Profile | null
+    balance: Balance | null
+    affiliate: { profile: Profile; readAt: number } | null
+  } | null>(null)
   // 和 useResource 一样只认最后发出去的那次：先发后到的旧结果上不了屏，也不能顶掉留着的那份。
   const detailsRequest = useLatestRequest()
   const loadDetails = useCallback(async () => {
-    if (!detailsScope || !shouldReloadSignedInAccount(latestAccountSession.current)) return null
+    if (currentLogin?.() === false || !detailsScope || !shouldReloadSignedInAccount(latestAccountSession.current)) return null
     const request = detailsRequest.begin()
     const [profile, balance] = await Promise.allSettled([
       api.getAccountProfile(),
@@ -457,18 +472,22 @@ export function AccountPage({
       }) : api.getAccountBalance(),
     ])
     const kept = keptDetails.current?.scope === detailsScope ? keptDetails.current : null
+    // 历史账号的资料和返利分两次读取。资料可用不代表返利为零，旧返利也不能覆盖最新用户名等资料。
+    const affiliate = profile.status === 'fulfilled' && !profile.value.affiliateUnavailable
+      ? { profile: profile.value, readAt: Date.now() } : kept?.affiliate ?? null
     const next = {
+      affiliate,
       profile: profile.status === 'fulfilled' ? profile.value : kept?.profile ?? null,
       profileFailure: profile.status === 'rejected' ? failureWithDetail(profile.reason) : null,
       balance: balance.status === 'fulfilled' ? balance.value : kept?.balance ?? null,
       balanceFailure: balance.status === 'rejected' ? failureWithDetail(balance.reason) : null,
     }
-    if (request()) {
-      keptDetails.current = { scope: detailsScope, profile: next.profile, balance: next.balance }
+    if (request() && currentLogin?.() !== false) {
+      keptDetails.current = { scope: detailsScope, profile: next.profile, balance: next.balance, affiliate }
     }
     return next
-  }, [api, balanceStore, detailsScope])
-  const details = useResource(loadDetails)
+  }, [api, balanceStore, detailsScope, currentLogin])
+  const details = useAccountRead(loadDetails)
   const profile = details.data?.profile ?? null
   const balance = balanceStore && balanceState.balance ? balanceState.balance : details.data?.balance ?? null
   const detailsSettled = Boolean(details.data) || (!details.loading && Boolean(details.error))
@@ -497,19 +516,22 @@ export function AccountPage({
     return null
   })
   const reloadAccount = () => {
+    if (currentLogin?.() === false) return
     void balanceStore?.refresh('manual')
     void sessionRead.reload()
     void details.reload()
     onAccountChanged?.()
   }
   const changed = () => {
-    if (!shouldReloadSignedInAccount(latestAccountSession.current)) return
+    if (currentLogin?.() === false || !shouldReloadSignedInAccount(latestAccountSession.current)) return
+    weekSpendFor(api).invalidate()
     void balanceStore?.refresh('mutation')
-    void sessionRead.reload()
-    void details.reload()
+    void sessionRead.refresh()
+    void details.refresh()
     onAccountChanged?.()
   }
   function refreshAll() {
+    if (activeTab === 'overview' || activeTab === 'usage') weekSpendFor(api).invalidate()
     reloadAccount()
     setRefreshRequest((current) => ({ tab: activeTab, sequence: current.sequence + 1 }))
   }
@@ -566,6 +588,7 @@ export function AccountPage({
             siteId={accountSiteId(session)}
             username={session.account?.username}
             accountScope={`${origin}:${accountId}`}
+            dashboardScope={session.authenticated && active !== false && activeTab === 'usage' ? accountScope(session) : null}
             dashboard={visibleAccountTab('dashboard', session)}
             trends={accountSupports(session, 'supportsDashboardTrends')}
             calls={accountSupports(session, 'supportsUsage')}
@@ -605,7 +628,10 @@ export function AccountPage({
               changed={changed}
               refresh={reloadAccount}
               refreshRequest={refresh}
-              subscriptionActivated={onSubscriptionActivated ? async () => (await onSubscriptionActivated()).map(keyToolName) : undefined}
+              subscriptionActivated={onSubscriptionActivated}
+              subscriptionApplication={subscriptionApplication ? { ...subscriptionApplication,
+                switched: subscriptionApplication.switched.map(keyToolName), current: subscriptionApplication.current.map(keyToolName),
+              } : null}
               subscriptionPurchased={onSubscriptionPurchased}
               openOrders={openOrders}
               openHelp={onOpenHelp}
@@ -642,17 +668,31 @@ export function AccountPage({
             onOpenKeys={visibleAccountTab('keys', session) ? () => setTab('keys') : undefined}
           />
         )
-      case 'invite':
+      case 'invite': {
+        const affiliate = details.data?.affiliate
+        const unavailable = Boolean(profile?.affiliateUnavailable || details.data?.profileFailure)
         return profile && balance && site && (
-          <AccountInvite
-            api={api}
-            profile={profile}
-            balance={balance}
-            changed={changed}
-            inviteBaseUrl={site.websiteUrl}
-            wholeOnly={accountSiteId(session) === 'solov-api'}
-          />
+          <>
+            {unavailable && (
+              <Notice
+                tone="warn"
+                title="邀请返利暂时无法获取"
+                body={affiliate ? `以下为上次读取的记录（${displayDate(affiliate.readAt)}），请刷新后再转入余额。` : '请稍后重新读取邀请人数和返利。'}
+                actions={<Button size="sm" icon={RefreshCw} loading={details.loading} onClick={() => void details.reload()} testId="account-invite-retry">重试</Button>}
+              />
+            )}
+            {affiliate && <AccountInvite
+              api={api}
+              profile={affiliate.profile}
+              unavailable={unavailable}
+              balance={balance}
+              changed={changed}
+              inviteBaseUrl={site.websiteUrl}
+              wholeOnly={accountSiteId(session) === 'solov-api'}
+            />}
+          </>
         )
+      }
     }
   }
   const source = session ? accountSources[accountSiteId(session)].label : ''
@@ -817,7 +857,7 @@ function AccountKeys({
   /** 当前账号的用户名，「每个工具的额度上限」靠它认星芒新签的「用户名-分组」那几把。 */
   username?: string
   keyTools?: readonly KeyToolTarget[]
-  onRewriteKey?: (provider: Provider) => Promise<boolean>
+  onRewriteKey?: BusinessActions['onRewriteKey']
   onConfigureTool?: (provider: Provider) => void
   onToolConfigSaved?: () => void
   toolConfigConfirmed?: ToolConfigConfirmation | null
@@ -851,6 +891,7 @@ function AccountKeys({
   // 免得一处显示刚设的上限、另一处还是旧的（F01）。
   const [keysWritten, setKeysWritten] = useState(0)
   const reloadAfterWrite = () => {
+    if (!operation.current()) return
     setKeysWritten((count) => count + 1)
     return resource.reload()
   }
@@ -888,7 +929,7 @@ function AccountKeys({
   // 撤销了工具在用的 Key、自动换新却没成：记下是哪个工具，好给一颗「重新更换」。
   // skipped = 这个工具的配置不归自动流程管（手填、来源没确认等），再换一次也还是跳过，
   // 要给的是「前往配置」（#478）。
-  const [replaceFailed, setReplaceFailed] = useState<{ provider: Provider; skipped: boolean } | null>(null)
+  const [replaceFailed, setReplaceFailed] = useState<{ provider: Provider; skipped: boolean; limit?: string } | null>(null)
   // 点「前往配置」只是打开了设置窗口，用户可能取消，也可能保存失败，工具手里还是那把撤销掉的
   // Key。所以警告要等那个工具的设置真的保存、并读回之后才收起（#546）。只认点开之后
   // 新来的信号，之前留下的那次不算。
@@ -1016,10 +1057,14 @@ function AccountKeys({
           // 现在的样子写回去，不拿编辑框打开那一刻的旧数整条盖上去（F01）。整张列表翻完都没有这把，
           // 就照框里的发，后台自己会说找不到。
           const live = keyEdit.capture()
-          const latest = await findAccountKeyById((query) => api.getAccountKeys(query), editing.id)
-          if (!live()) return null
+          const latest = await findAccountKeyById((query) => {
+            if (!operation.current() || !live()) throw new Error('账号或编辑内容已变化，请重新确认。')
+            return api.getAccountKeys(query)
+          }, editing.id)
+          if (!operation.current() || !live()) return null
           const input = keyEditUpdate(editing.id, changes, latest ?? editing)
           await api.updateAccountKey(input)
+          if (!operation.current()) return null
           closeEditor()
           await reloadAfterWrite()
           return input.name
@@ -1034,6 +1079,7 @@ function AccountKeys({
           expiredTime: keyExpiredTime(expiry, { custom: customExpiry, current: -1, now: Date.now() }),
         }
         await api.createAccountKey(input)
+        if (!operation.current()) return null
         groupsRequest.invalidate()
         setCreated(input.name)
         await reloadAfterWrite()
@@ -1041,21 +1087,30 @@ function AccountKeys({
       },
       (saved) => saved && editing && editing !== 'new' ? `已保存「${saved}」` : '',
     )
-  // 失败只记下工具，不把主进程的原话摆出来：这里要告诉用户的只有「点哪里」。
-  const replaceKey = async (provider: Provider): Promise<boolean> => {
+  // 限制相关的两句要说清楚，再次更换前让客户知道期限会怎样变。
+  const replaceKey = async (provider: Provider, confirmExpiredReplacement?: true): Promise<boolean> => {
+    if (!operation.current()) return false
     let skipped = false
-    const replaced = await onRewriteKey?.(provider).catch((error: unknown) => {
+    let limit: string | undefined
+    const replaced = await onRewriteKey?.(provider, confirmExpiredReplacement).catch((error: unknown) => {
       skipped = error instanceof KeyRewriteSkippedError
+      if (error instanceof Error) {
+        limit = [inheritedKeyExpiredMessage, managedKeyQuotaExhaustedMessage].find(message => error.message.includes(message))
+      }
       return false
     }) ?? false
-    setReplaceFailed(replaced ? null : { provider, skipped })
+    if (!operation.current()) return false
+    setReplaceFailed(replaced ? null : { provider, skipped, limit })
     return replaced
   }
   const retryReplaceKey = (provider: Provider) =>
     operation.execute(
       'replace',
       async () => {
-        if (!(await replaceKey(provider))) throw new Error(`${keyToolName(provider)} 仍未更换为新密钥，请检查网络后重试。`)
+        const confirmed = replaceFailed?.provider === provider && replaceFailed.limit === inheritedKeyExpiredMessage
+        if (!(await replaceKey(provider, confirmed ? true : undefined))) {
+          throw new Error(replaceFailed?.limit ?? `${keyToolName(provider)} 仍未更换为新密钥，请检查网络后重试。`)
+        }
         await reloadAfterWrite()
       },
       `${keyToolName(provider)} 已更换为新密钥`,
@@ -1082,7 +1137,10 @@ function AccountKeys({
       return
     }
     revealing.current = key.id
-    void operation.execute('reveal', async () => setRevealed({ id: key.id, key: await api.revealAccountKey(key.id) }), '')
+    void operation.execute('reveal', async () => {
+      const value = await api.revealAccountKey(key.id)
+      if (operation.current()) setRevealed({ id: key.id, key: value })
+    }, '')
   }
   function configureTo(key: AccountKey, provider: Provider) {
     setSelected({ key, provider })
@@ -1094,7 +1152,7 @@ function AccountKeys({
       'models',
       async () => {
         const values = await api.listAccountKeyModels(key.id)
-        if (!requestId()) return
+        if (!operation.current() || !requestId()) return
         setModels(values)
         setModel(values[0] ?? '')
         setModelsLoaded(true)
@@ -1202,7 +1260,7 @@ function AccountKeys({
         <Notice
           tone="warn"
           title={`${keyToolName(replaceFailed.provider)} 暂时无法使用`}
-          body={`已撤销的密钥正被 ${keyToolName(replaceFailed.provider)} 使用，新密钥未能更换。请点击「重新更换」。`}
+          body={replaceFailed.limit ?? `已撤销的密钥正被 ${keyToolName(replaceFailed.provider)} 使用，新密钥未能更换。请点击「重新更换」。`}
           testId="account-key-replace-failed"
           actions={
             <Button
@@ -1213,7 +1271,7 @@ function AccountKeys({
               testId="account-key-replace-retry"
               onClick={() => void retryReplaceKey(replaceFailed.provider)}
             >
-              重新更换
+              {replaceFailed.limit === inheritedKeyExpiredMessage ? '确认更换为无期限密钥' : '重新更换'}
             </Button>
           }
         />
@@ -1497,14 +1555,16 @@ function AccountKeys({
                     'revoke',
                     async () => {
                       await api.revokeAccountKey(removing.id)
+                      if (!operation.current()) return null
                       // 换新也算在这一下里：确认按钮一直转着，直到新 Key 写进工具。
                       const provider = onRewriteKey && isProvider(removing.managedProvider) ? removing.managedProvider : undefined
                       const replaced = provider ? await replaceKey(provider) : false
+                      if (!operation.current()) return null
                       setRemoving(null)
                       await reloadAfterWrite()
                       return { name: removing.name, provider: provider && replaced ? provider : null }
                     },
-                    (result) => result.provider
+                    (result) => !result ? null : result.provider
                       ? `已撤销「${result.name}」，${keyToolName(result.provider)} 已更换为新密钥`
                       : `已撤销「${result.name}」`,
                   )
@@ -1519,7 +1579,11 @@ function AccountKeys({
         {isProvider(removing?.managedProvider) && (
           <p>
             {onRewriteKey
-              ? `${keyToolName(removing.managedProvider)} 正在使用该密钥，将立即写入新密钥，不影响使用。`
+              ? removing.expiredAt && Date.parse(removing.expiredAt) <= Date.now()
+                ? `${keyToolName(removing.managedProvider)} 的密钥已到期，撤销后不会自动解除到期限制。`
+                : isUsedUpKeyLimit(removing)
+                  ? `${keyToolName(removing.managedProvider)} 的额度已用完，撤销后需调高额度才能继续使用。`
+                  : `${keyToolName(removing.managedProvider)} 正在使用该密钥。更换成功后将立即写入新密钥，保留原有额度和期限。`
               : `${keyToolName(removing.managedProvider)} 正在使用该密钥，撤销后将无法连接。`}
           </p>
         )}
@@ -1529,9 +1593,10 @@ function AccountKeys({
         open={Boolean(selected)}
         title={selected ? `是否将「${selected.key.name}」写入 ${toolTargets.find((target) => target.provider === selected.provider)?.name ?? keyToolName(selected.provider)}？` : ''}
         onClose={closeConfigure}
+        busy={operation.busy === 'configure'}
         footer={
           <>
-            <Button onClick={closeConfigure}>取消</Button>
+            <Button onClick={closeConfigure} disabled={operation.busy === 'configure'}>取消</Button>
             <Button
               variant="primary"
               icon={KeyRound}
@@ -1549,6 +1614,7 @@ function AccountKeys({
                         model,
                         mode: 'merge',
                       })
+                      if (!operation.current()) return
                       writeManualSourceMarker(
                         getSourceMarkerStorage(),
                         providerBaseUrls[provider],
@@ -1573,7 +1639,9 @@ function AccountKeys({
       >
         <ResultNotice error={operation.error} detail={operation.detail} target={configureFailureTarget} />
         <p>写入后将改用当前账号，用量从余额中扣除。原配置将自动备份。{selected?.provider === 'codex' && 'Codex CLI 与桌面端共用同一份配置。'}</p>
+        {operation.busy === 'configure' && <p role="status">正在写入工具配置，请稍候。</p>}
         <Select
+          disabled={operation.busy === 'configure'}
           aria-label="选择模型"
           options={models.map((value) => ({ value, label: value }))}
           value={model}
@@ -1594,6 +1662,7 @@ function AccountKeys({
 function AccountInvite({
   api,
   profile,
+  unavailable,
   balance,
   changed,
   inviteBaseUrl,
@@ -1604,12 +1673,15 @@ function AccountInvite({
   balance: Balance
   changed: () => void
   inviteBaseUrl: string
+  unavailable: boolean
   /** 历史账号：后台只收一次全转，金额框固定为全额、不让改（余额 F4）。 */
   wholeOnly: boolean
 }) {
   const operation = useOperation()
   const [transfer, setTransfer] = useState(false)
   const [amount, setAmount] = useState('')
+  const transferring = operation.busy === 'transfer'
+  useEffect(() => { if (unavailable && !transferring) setTransfer(false) }, [unavailable, transferring])
   // 页面上只摆邀请码：完整链接里有站点地址，界面上不出现站点名；复制出去的还是完整链接。
   const invite = buildAccountInviteLink(inviteBaseUrl, profile.affCode)
   const rawInviteCode = profile.affCode?.trim() || ''
@@ -1668,7 +1740,7 @@ function AccountInvite({
             <Button
               size="sm"
               icon={Zap}
-              disabled={profile.affQuota <= 0}
+              disabled={unavailable || profile.affQuota <= 0}
               onClick={() => {
                 // 默认金额按点开这一刻的可转余额算。转出一部分后资料会重读，但这张卡不会重新挂上，
                 // 只在挂上时算一次的话，再点开还是上一次的数，可能比现在剩下的还多。
@@ -1678,7 +1750,7 @@ function AccountInvite({
               testId="account-invite-transfer"
             >
               {/* 没有可转的分两种：赚过、都转完了，和从来没赚过（后者写「已全部转入」像是转过了）。 */}
-              {profile.affQuota > 0 ? '转入余额' : profile.affHistoryQuota > 0 ? '已全部转入' : '暂无返利'}
+              {unavailable ? '待刷新' : profile.affQuota > 0 ? '转入余额' : profile.affHistoryQuota > 0 ? '已全部转入' : '暂无返利'}
             </Button>
           </div>
         </section>
@@ -1724,7 +1796,8 @@ function AccountInvite({
         </section>
       )}
       <Dialog
-        open={transfer}
+        open={transfer && (!unavailable || transferring)}
+        busy={transferring}
         // 标题写这次要转的数：星芒账号可以只转一部分，以前填了 $3 这里还写全部可转的数（余额 F8-1）。
         title={`是否将 ${quotaMoney(affiliateTransferTitleQuota({
           wholeOnly,
@@ -1735,11 +1808,11 @@ function AccountInvite({
         onClose={() => setTransfer(false)}
         footer={
           <>
-            <Button onClick={() => setTransfer(false)}>取消</Button>
+            <Button onClick={() => setTransfer(false)} disabled={transferring}>取消</Button>
             <Button
               variant="primary"
               icon={Zap}
-              loading={operation.busy === 'transfer'}
+              loading={transferring}
               onClick={() =>
                 void operation.execute(
                   'transfer',
@@ -1752,6 +1825,7 @@ function AccountInvite({
                     })
                     if (quota === null) throw new Error('转入金额不能超过可用返利。')
                     await api.transferAccountAffiliateQuota({ quota })
+                    if (!operation.current()) return quota
                     setTransfer(false)
                     changed()
                     return quota
@@ -1766,7 +1840,9 @@ function AccountInvite({
         }
       >
         <p>转入后可直接用于调用模型，且不可转回返利。</p>
+        {transferring && <p role="status">正在转入余额，请稍候。</p>}
         <Input
+          disabled={transferring}
           label="转入金额（美元）"
           type="number"
           min="0.01"

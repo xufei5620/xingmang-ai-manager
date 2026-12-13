@@ -1,7 +1,7 @@
 .auth-welcome, .auth-welcome *, .auth-guide, .auth-guide *, .auth-form, .auth-form *, .auth-splash, .auth-splash * { box-sizing: border-box; }
 .auth-window-content { flex: 1; min-height: 0; overflow: auto; }
 /* v4 欢迎页：窗口条透明、没有底线，和下面的星空连成一片；右上角只有深浅色切换（窗口按钮由系统画）。 */
-.auth-window-welcome { background: radial-gradient(ellipse at 80% 34%, color-mix(in srgb, var(--xm-sky) 12%, transparent), transparent 54%), radial-gradient(ellipse at 24% 14%, color-mix(in srgb, var(--xm-gold) 8%, transparent), transparent 56%), var(--welcome); }
+.auth-window-welcome { background: radial-gradient(ellipse at 76% 40%, color-mix(in srgb, var(--gold) 8%, transparent), transparent 48%), var(--welcome); }
 .auth-window-welcome > .v2-titlebar { position: relative; z-index: 2; background: transparent; box-shadow: none; }
 .auth-window-actions { display: flex; align-items: center; gap: 4px; margin-left: auto; -webkit-app-region: no-drag; }
 /* 不定最小高度：窗口够高时铺满，矮了就按内容的高度来，外面那层滚动，最下面的客服二维码滚一下就看得到。 */
@@ -18,6 +18,8 @@
    所以星空和星轨里慢慢变的这几样都按 steps() 每 0.2 秒才换一档，时长、起点都取 0.2 秒的整数倍，
    几样东西在同一拍上一起换，一秒只重画五次；只有轨道每秒换 30 档，它占的地方小。 */
 .auth-stars, .auth-stars-twinkle { position: absolute; inset: 0; z-index: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.auth-welcome > .auth-stars { mask-image: linear-gradient(100deg, transparent 15%, var(--text) 82%); opacity: .68; }
+.auth-welcome :is(.auth-stars-twinkle, .auth-meteor) { animation-iteration-count: 1; }
 .auth-stars { background: radial-gradient(circle 62vw at 50% 125%, var(--welcome-horizon), transparent); }
 .auth-star-links { opacity: var(--welcome-links); }
 .auth-star-links line { stroke: var(--welcome-star); stroke-width: .6; }
@@ -29,25 +31,27 @@
 .auth-stars-twinkle[data-group='2'] { animation-duration: 3.2s; animation-timing-function: steps(16); animation-delay: -.4s; }
 .auth-stars-twinkle[data-group='3'] { animation-duration: 2.6s; animation-timing-function: steps(13); animation-delay: -2s; }
 .auth-stars-twinkle[data-group='4'] { animation-duration: 2.2s; animation-timing-function: steps(11); animation-delay: -1.2s; }
-/* 流星：每 11 秒从右上往左下划一道，划 1.4 秒，跟 0.2.18 一样。 */
+/* 欢迎页只播放一次流星和星点闪烁，保留原有星轨节拍。 */
 .auth-meteor { position: absolute; z-index: 0; left: 86%; top: 12%; width: 85px; height: 1.4px; margin-top: -.7px; border-radius: 1px; background: linear-gradient(90deg, var(--accent), transparent); transform-origin: 0 50%; opacity: 0; pointer-events: none; animation: auth-meteor 11s linear infinite; }
 :root[data-theme='light'] .auth-meteor { animation-name: auth-meteor-light; }
 .auth-welcome-hero, .auth-welcome-foot { position: relative; z-index: 1; }
-.auth-welcome-hero { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 20px; padding: 8px 64px 20px; }
-.auth-welcome-copy { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 18px; }
+.auth-welcome-hero { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 24px; padding: 10px clamp(44px, 7.5vw, 124px) 24px; }
+.auth-welcome-copy { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: clamp(16px, 2.8vh, 26px); }
 .auth-welcome-brand { display: flex; align-items: center; gap: 4px; margin-left: -8px; }
-.auth-welcome-copy h1 { margin: 0; color: var(--text); font-size: var(--font-display); line-height: 1.18; font-weight: 700; letter-spacing: .5px; text-wrap: balance; }
-.auth-welcome-lead { margin: 0; max-width: 440px; color: var(--text-2); font-size: 15px; line-height: 1.7; }
-.auth-welcome-cta { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
-.auth-welcome-cta .xm-btn { height: 40px; padding-inline: 22px; }
-.auth-welcome-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; font-size: 13px; }
+.auth-welcome-copy h1 { margin: 0; color: var(--text); font-size: clamp(var(--font-display), 4vw, 60px); font-weight: 700; line-height: 1.16; letter-spacing: -.02em; text-wrap: balance; }
+.auth-welcome-lead { margin: 0; max-width: 26em; color: var(--text-2); font-size: var(--font-h2); line-height: 1.75; text-wrap: pretty; }
+.auth-welcome-cta { display: flex; align-items: center; gap: 12px; margin-top: 4px; }
+.auth-welcome-cta .xm-btn { height: 44px; padding-inline: 24px; font-size: var(--font-h2); }
+.auth-welcome-cta .xm-btn-primary { min-width: 144px; justify-content: space-between; }
+.auth-welcome-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; font-size: var(--font-small); }
 .auth-welcome-links > button { padding: 0; border: 0; background: none; color: var(--text-3); font: inherit; cursor: pointer; }
 .auth-welcome-links > button:hover { color: var(--text-2); }
 .auth-welcome-links > button:first-child { color: var(--gold-tx); font-weight: 600; }
 .auth-welcome-links > button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
 /* 星轨跟着这一栏的宽度走：最大 440 见方，窗口窄时一起缩，几个工具的位置按百分比算，缩了也还在圈上。 */
-.auth-orbit-scene { position: relative; justify-self: center; width: min(440px, 100%); aspect-ratio: 1; }
-.auth-orbit-ellipses { position: absolute; inset: -24%; pointer-events: none; }
+.auth-orbit-scene { position: relative; justify-self: center; width: min(470px, 100%, 61vh); aspect-ratio: 1; }
+.auth-orbit-caption { position: absolute; inset: auto 0 0; text-align: center; color: var(--text-2); font-size: var(--font-small); }
+.auth-orbit-ellipses { position: absolute; inset: -17%; overflow-x: clip; pointer-events: none; }
 .auth-orbit-ellipses i { position: absolute; left: 0; top: 14%; width: 100%; height: 64%; border: 1px solid color-mix(in srgb, var(--xm-sky) 25%, transparent); border-radius: 50%; transform: rotate(-27deg); }
 .auth-orbit-ellipses i::after { content: ''; position: absolute; top: 12%; left: 10%; width: 6px; height: 6px; background: var(--xm-sky); border-radius: 50%; box-shadow: 0 0 14px var(--xm-sky); }
 .auth-orbit-ellipses i:nth-child(2) { inset: 16% 5%; width: 90%; height: 66%; transform: rotate(30deg); border-color: color-mix(in srgb, var(--xm-gold) 26%, transparent); animation: auth-orbit-breathe 9s steps(45) infinite alternate; }
@@ -65,25 +69,39 @@
 .auth-orbit-satellite[data-position='2'] { left: 32.9%; top: 96.98%; }
 .auth-orbit-satellite[data-position='3'] { left: 3.02%; top: 32.9%; }
 /* 0.2.18 的胶囊背后还有一层毛玻璃；它跟着轨道一直在动，每帧都要重新模糊身后的画面，换成更不透明的底色。 */
-.auth-orbit-planet { display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 12px 0 8px; border: 1px solid var(--welcome-dash); border-radius: 99px; color: var(--text-2); background: color-mix(in srgb, var(--panel-solid) 92%, transparent); box-shadow: 0 4px 14px color-mix(in srgb, var(--xm-navy) 40%, transparent); font-size: 12px; font-weight: 500; white-space: nowrap; animation: auth-spin 40s steps(1200) infinite reverse; }
+.auth-orbit-planet { display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px 0 10px; border: 1px solid var(--line-2); border-radius: 99px; color: var(--text); background: var(--panel-solid); box-shadow: var(--surface-card-shadow); font-size: var(--font-body); font-weight: 500; white-space: nowrap; animation: auth-spin 40s steps(1200) infinite reverse; }
+.auth-orbit-planet[data-model] { border-style: dashed; }
 .auth-orbit-core { position: absolute; left: 50%; top: 50%; width: 150px; height: 150px; display: grid; place-items: center; transform: translate(-50%, -50%); pointer-events: none; }
 .auth-orbit-core::before { content: ''; position: absolute; inset: 0; background: radial-gradient(circle, var(--welcome-core) 0%, transparent 68%); animation: auth-core 3.6s steps(9) infinite; }
 .auth-orbit-core .xm-logo { position: relative; width: 118px; height: auto; }
-.auth-welcome-foot { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: start; gap: 24px; padding: 22px 64px 28px; box-shadow: inset 0 1px 0 var(--line); }
-.auth-welcome-feature, .auth-welcome-support { display: flex; align-items: flex-start; gap: 10px; min-width: 0; color: var(--text-3); font-size: 12.5px; line-height: 1.6; }
-.auth-welcome-feature > svg { flex: none; margin-top: 2px; color: var(--gold-tx); }
-.auth-welcome-feature strong, .auth-welcome-support strong { display: block; margin-bottom: 2px; color: var(--text); font-size: 13.5px; font-weight: 600; }
+.auth-welcome-foot { display: grid; grid-template-columns: .92fr 1fr 1.1fr minmax(230px, 1.1fr); align-items: center; gap: clamp(16px, 2.2vw, 32px); padding: 22px clamp(36px, 5vw, 96px); background: var(--panel-solid); box-shadow: inset 0 1px var(--surface-divider); }
+.auth-welcome-feature, .auth-welcome-support { display: flex; align-items: flex-start; gap: 10px; min-width: 0; color: var(--text-2); font-size: var(--font-small); line-height: 1.55; }
+.auth-welcome-feature > svg { flex: none; margin-top: 3px; color: var(--text-2); }
+.auth-welcome-feature strong, .auth-welcome-support strong { display: block; margin-bottom: 4px; color: var(--text); font-size: var(--font-body); font-weight: 600; }
 .auth-welcome-feature p, .auth-welcome-support p { margin: 0; text-wrap: pretty; }
+.auth-welcome-support { border-left: 1px solid var(--line-2); padding-left: clamp(14px, 2vw, 32px); }
 /* 二维码比原型的占位图大一圈：太小了手机扫不出来。 */
 .auth-welcome-support > img { width: 76px; height: 76px; padding: 5px; flex: none; border-radius: 8px; background: var(--panel-solid); box-shadow: var(--tile-ring); object-fit: contain; }
 .auth-welcome-support > svg { flex: none; color: var(--gold-tx); }
-.auth-welcome-support .xm-btn { margin-top: 2px; padding-inline: 0; }
+.auth-welcome-support .xm-btn { margin-top: 2px; padding-inline: 0; color: var(--gold-tx); }
+@media (max-height: 659px) {
+  .auth-welcome-hero { padding: 4px 5vw 12px; }
+  .auth-welcome-copy { gap: 12px; }
+  .auth-welcome-copy h1 { font-size: var(--font-display); }
+  .auth-welcome-cta .xm-btn { height: 40px; }
+  .auth-welcome-foot { gap: 14px; padding: 14px 4vw; }
+  .auth-welcome-feature { gap: 7px; }
+  .auth-orbit-scene { width: min(340px, 100%, 62vh); }
+  .auth-orbit-caption { bottom: -6px; }
+  .auth-orbit-core .xm-logo { width: 96px; }
+}
 /* 开机提示卡（「已更新到 …」那种）在主界面里放正文左下角、状态栏上面；欢迎页没有侧栏和状态栏，放那里会压住
    左边那行链接和底下四格。欢迎页上改放右上角、窗口条下面，只盖着星轨那片不能点的装饰；最高到底下四格上沿
    （那一排约 144 高），改动列表再长就在卡里滚，不压住「打开客服」。 */
 .auth-window-welcome ~ .v2-startup-notices { left: auto; right: 20px; top: calc(var(--topbar-height) + 12px); bottom: auto; max-width: calc(100vw - 40px); max-height: calc(100vh - var(--topbar-height) - 192px); }
 /* 窗口没焦点、看不见时停在原地，回来接着转；减少动画、系统要求少动画、低配电脑一律不动。
    !important：动画写在比这里更具体的选择器上，不加就停不全。 */
+.auth-window-content[data-scrolling] .auth-welcome *, .auth-window-content[data-scrolling] .auth-welcome *::before, .auth-window-content[data-scrolling] .auth-welcome *::after,
 .auth-welcome[data-motion-idle='true'] *, .auth-welcome[data-motion-idle='true'] *::before, .auth-welcome[data-motion-idle='true'] *::after { animation-play-state: paused !important; }
 .auth-welcome[data-motion-paused='true'] *, .auth-welcome[data-motion-paused='true'] *::before, .auth-welcome[data-motion-paused='true'] *::after { animation: none !important; }
 /* 只动 transform 和 opacity，合成器自己转，不用每帧重新排版、重算样式（批次性能要求 批03 第 1 条）。 */
@@ -97,7 +115,26 @@
 @keyframes auth-meteor { 0% { opacity: 0; transform: translate(0, 0) rotate(-19.3deg); } 3.18% { opacity: .57; transform: translate(-8vw, 5.5vh) rotate(-19.3deg); } 6.36% { opacity: .8; transform: translate(-16vw, 11vh) rotate(-19.3deg); } 9.55% { opacity: .57; transform: translate(-24vw, 16.5vh) rotate(-19.3deg); } 12.73%, 100% { opacity: 0; transform: translate(-32vw, 22vh) rotate(-19.3deg); } }
 @keyframes auth-meteor-light { 0% { opacity: 0; transform: translate(0, 0) rotate(-19.3deg); } 3.18% { opacity: .32; transform: translate(-8vw, 5.5vh) rotate(-19.3deg); } 6.36% { opacity: .45; transform: translate(-16vw, 11vh) rotate(-19.3deg); } 9.55% { opacity: .32; transform: translate(-24vw, 16.5vh) rotate(-19.3deg); } 12.73%, 100% { opacity: 0; transform: translate(-32vw, 22vh) rotate(-19.3deg); } }
 /* v4 登录、注册、找回密码、两步验证：没有副标题；主按钮在底部通栏，下面一行是去别处的链接。 */
+.auth-title { display: inline-flex; align-items: center; gap: 10px; font-size: 19px; }
+.auth-title > span { display: grid; place-items: center; }
+.xm-dialog:has(.auth-form) > header { align-items: center; padding: 18px 22px 12px; border: 0; }
+.xm-dialog:has(.auth-form) .xm-dialog-body { padding-inline: 24px; padding-top: 10px; }
+.xm-dialog:has(.auth-form) .xm-modal-content > footer { padding: 12px 24px 18px; background: transparent; border: 0; }
 .auth-form { display: flex; flex-direction: column; gap: 14px; }
+.auth-register-fields { display: grid; gap: inherit; align-items: start; }
+.auth-form .xm-field > label { font-size: var(--font-body); }
+.auth-form .xm-field input:not([type="checkbox"]) { height: 40px; }
+.auth-form .xm-field input:not([type="checkbox"]):focus { background-color: var(--panel-solid); }
+.auth-form .xm-field input[aria-invalid="true"]:not([type="checkbox"]) { background-color: color-mix(in srgb, var(--bad) 5%, var(--input)); }
+.auth-form .xm-field em { line-height: 1.55; }
+@media (max-height: 659px) {
+  .xm-dialog:has(.auth-form) > header { padding-block: 12px 6px; }
+  .xm-dialog:has(.auth-form) .xm-modal-content > footer { padding-block: 6px 14px; }
+  .auth-form { gap: 10px; }
+  .xm-dialog:has(.auth-register-fields) { --dialog-top: 5vh; }
+  .auth-register-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .auth-form .xm-field input:not([type="checkbox"]) { height: var(--control-md); }
+}
 .auth-lead { margin: 0; color: var(--text-2); font-size: 13.5px; line-height: 1.7; text-wrap: pretty; }
 .auth-source { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
 .auth-source-label { color: var(--text-2); font-size: 12.5px; font-weight: 500; }
@@ -143,7 +180,7 @@
 }
 .auth-field-optional { margin-left: 8px; color: var(--text-3); font-weight: 400; }
 .auth-error, .auth-message, .auth-note { display: flex; align-items: flex-start; gap: 8px; margin: 0; padding: 9px 12px; border-radius: 10px; corner-shape: squircle; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; text-wrap: pretty; }
-.auth-error { background: var(--bad-soft); color: var(--bad-tx); }
+.auth-error { background: var(--bad-soft); color: var(--bad-tx); box-shadow: inset 3px 0 var(--bad); }
 .auth-message, .auth-note { background: var(--panel); color: var(--text-2); box-shadow: inset 0 0 0 1px var(--line); font-size: 12.5px; }
 .auth-error > svg, .auth-message > svg, .auth-note > svg { flex: none; margin-top: 2px; }
 .auth-error > span, .auth-message > span, .auth-note > span { min-width: 0; }
@@ -178,8 +215,8 @@
 .auth-exits { flex-wrap: wrap; margin-top: -4px; }
 .auth-footer-spacer { flex: 1; }
 .auth-foot { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
-.auth-foot > .xm-btn { width: 100%; height: 40px; font-size: 14px; font-weight: 600; }
-.auth-alt { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; row-gap: 6px; color: var(--text-3); font-size: 13px; text-align: center; }
+.auth-foot > .xm-btn { width: 100%; height: 42px; font-size: var(--font-body); font-weight: 600; }
+.auth-alt { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; row-gap: 6px; color: var(--text-2); font-size: 13px; text-align: center; }
 .auth-alt > span + span::before { content: ''; display: inline-block; width: 1px; height: 12px; margin: 0 10px; background: var(--line-2); vertical-align: -1px; }
 /* 临时密码一栏：标签、密码（默认遮住）、显示、复制排一行。 */
 .auth-temp-password { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; border-radius: 10px; corner-shape: squircle; background: var(--panel); box-shadow: inset 0 0 0 1px var(--line); }
@@ -382,6 +419,8 @@
 
 /* 首次装机 4 阶段可视化步进卡（环形进度 + 银金扫光当前态 + 绿勾已完成节点） */
 .auth-install-stepper {
+  /* 从状态文字切到数值进度条时，给增加的一行高度和页脚留出间距。 */
+  scroll-margin-bottom: 14px;
   display: grid;
   gap: 14px;
   padding: 16px;

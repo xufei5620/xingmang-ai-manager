@@ -54,7 +54,7 @@ html[data-theme-switching='true'] *::after { transition: none !important; }
 .v2-nav-item > span:not(.v2-nav-active-pill) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 .v2-nav-item > svg { flex: none; }
 .v2-nav-active-pill { position: absolute; inset: 0; z-index: 0; border-radius: inherit; background: var(--nav-on); box-shadow: var(--nav-on-sh); pointer-events: none; }
-.v2-nav-active-pill::before { content: ''; position: absolute; left: 2px; top: 50%; width: 2.5px; height: 14px; border-radius: 99px; transform: translateY(-50%); background: var(--gold); box-shadow: var(--nav-accent-glow); }
+.v2-nav-active-pill::before { content: ''; position: absolute; left: 2px; top: 50%; width: 3px; height: 18px; border-radius: 99px; transform: translateY(-50%); background: var(--gold); box-shadow: var(--nav-accent-glow); }
 .v2-nav-item:not(.is-active):hover { background: var(--panel-hover); color: var(--text); }
 .v2-nav-item.is-active { color: var(--text); background: var(--nav-on); box-shadow: var(--nav-on-sh); font-weight: 600; }
 .v2-nav-item.is-active > svg:first-child { color: var(--gold); }
@@ -84,9 +84,9 @@ html[data-theme-switching='true'] *::after { transition: none !important; }
 .sidebar-collapsed .v2-bg-task-wrap .xm-tooltip-anchor { width: 100%; }
 
 /* 账号卡：头像、名字、套餐，下面余额、还能用多久的进度条和小字；右上角极淡标志留白装饰，不压底字。 */
-.v2-account-entry { position: relative; margin-top: 10px; flex: none; overflow: hidden; border: 1px solid transparent; border-radius: 12px; background: radial-gradient(200px 90px at 0% 0%, var(--glow), transparent 72%) padding-box, linear-gradient(var(--panel-solid), var(--panel-solid)) padding-box, var(--edge) border-box; box-shadow: var(--surface-card-shadow); transition: box-shadow var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
-.v2-account-entry:hover { box-shadow: var(--surface-card-hover-shadow); transform: translateY(var(--hover-lift)); }
-.v2-account-entry.is-active { background: radial-gradient(200px 90px at 0% 0%, var(--glow), transparent 72%) padding-box, linear-gradient(var(--panel-solid), var(--panel-solid)) padding-box, linear-gradient(var(--gold), var(--gold)) border-box; }
+.v2-account-entry { position: relative; flex: none; overflow: hidden; margin-top: 10px; border: 1px solid var(--surface-hairline); border-radius: var(--radius-card); background: var(--panel-solid); transition: border-color var(--motion-fast) var(--ease-standard); }
+.v2-account-entry:hover { border-color: var(--line-3); }
+.v2-account-entry.is-active { background: var(--surface-selection); border-color: var(--soft-line); }
 .v2-account-main { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: stretch; width: 100%; padding: 12px 12px 11px; border: 0; border-radius: 12px; background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .v2-account-top { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .v2-account-entry .v2-local-avatar-36, .v2-account-placeholder { width: 36px; height: 36px; border-radius: 10px; font-size: var(--font-body); }
@@ -103,7 +103,7 @@ html[data-theme-switching='true'] *::after { transition: none !important; }
 .v2-account-balance { display: flex; align-items: baseline; gap: 6px; min-width: 0; margin-top: 12px; color: var(--text-3); font-size: var(--font-small-compact); }
 .v2-account-balance strong { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--num); font: 650 17px/1.2 var(--font); letter-spacing: -.2px; font-variant-numeric: tabular-nums; }
 .v2-account-balance-placeholder { display: block; width: 72px; height: 14px; margin-left: auto; align-self: center; border-radius: 4px; background: var(--panel-2); }
-.v2-account-meter { display: block; height: 5px; margin-top: 8px; border-radius: 99px; background: var(--track); overflow: hidden; }
+.v2-account-meter { display: block; height: 3px; margin-top: 8px; border-radius: 99px; background: var(--track); overflow: hidden; }
 .v2-account-meter > i { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--gold), var(--sw-on)); }
 .v2-account-days { display: block; margin-top: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: var(--font-small-compact); }
 .v2-account-entry.is-low :is(.v2-account-balance strong, .v2-account-days) { color: var(--warn-tx); }
@@ -140,13 +140,14 @@ html[data-theme-switching='true'] *::after { transition: none !important; }
 .v2-workspace { display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; background: var(--bg); background-image: var(--glow-top); background-repeat: no-repeat; }
 .v2-workspace > .v2-topbar, .v2-workspace > .v2-content, .v2-workspace > .v2-statusbar, .v2-workspace > .v2-announcement-banner, .v2-workspace > .v2-promo-card, .v2-workspace > .v2-promo-bar, .v2-workspace > .v2-offline-banner { position: relative; z-index: 1; }
 /* 从教程正文行动按钮跳出后，在目标页顶部挂出轻量化可关闭返回条，避免单向传送迷路。 */
-/* 顶部与首页公告横幅：左侧 3px 星芒金微饰条 + 温润渐变底色（高权重压过 app.css 通用灰条）。 */
+/* 顶栏公告醒目，首页公告内嵌在工具区上方。 */
 .v2-workspace .v2-announcement-banner { position: relative; padding: 0 10px 0 16px; border-bottom-color: var(--surface-divider); background: var(--announcement-banner-bg); color: var(--text); }
 .v2-workspace .v2-announcement-banner::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--gold); pointer-events: none; }
 .v2-workspace .v2-announcement-banner > svg { flex: none; color: var(--gold-tx); }
 .v2-workspace .v2-announcement-banner > strong { font-weight: 600; color: var(--text); }
 .v2-workspace .v2-announcement-banner > span { color: var(--text-2); }
-.v2-workspace .v2-home-notice-slot > .v2-announcement-banner { overflow: hidden; border-radius: 10px; box-shadow: inset 0 0 0 1px var(--soft-line); }
+.v2-workspace .v2-home-notice-slot > .v2-announcement-banner { min-height: 32px; height: auto; padding: 2px 8px 2px 12px; overflow: hidden; border-radius: var(--radius-input); background: var(--panel-hover); box-shadow: none; }
+.v2-home-notice-slot > .v2-announcement-banner::before { display: none; }
 /* 顶栏：左边「在哪一页」，正中搜索相对工作区精确居中，右边深浅色、公告、帮助三个图标；整条能拖动窗口。
    Windows/Linux 右上角系统窗口键的留白放在右列操作组内侧，避免把中间搜索框推偏到左边。 */
 .v2-topbar { height: var(--topbar-height); flex: none; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 12px; padding: 0 18px; box-shadow: inset 0 -1px 0 var(--surface-divider); -webkit-app-region: drag; }
@@ -156,9 +157,11 @@ html[data-theme-switching='true'] *::after { transition: none !important; }
 .v2-topbar :is(button, a, input) { -webkit-app-region: no-drag; }
 .v2-crumb { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; color: var(--text-3); font-size: 13px; }
 .v2-crumb strong { overflow: hidden; text-overflow: ellipsis; color: var(--text); font-weight: 600; }
-.v2-command-trigger { display: flex; align-items: center; gap: 8px; width: 300px; height: 30px; padding: 0 6px 0 10px; border: 0; border-radius: 9px; background: var(--cmd-trigger-bg); box-shadow: var(--cmd-trigger-shadow); color: var(--text-3); cursor: pointer; font-size: 13px; transition: box-shadow var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard); }
+.v2-command-trigger { display: flex; align-items: center; gap: 10px; width: clamp(235px, calc(40vw - 90px), 360px); height: 31px; padding: 0 6px 0 12px; border: 0; border-radius: var(--radius-input); background: var(--cmd-trigger-bg); box-shadow: var(--cmd-trigger-shadow); color: var(--text-3); cursor: pointer; font-size: 13px; transition: box-shadow var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard); }
 .v2-command-trigger:hover { background: var(--cmd-trigger-hover-bg); box-shadow: var(--cmd-trigger-hover-shadow); color: var(--text); }
-.v2-command-trigger span { flex: 1; text-align: left; }
+.v2-command-trigger span { flex: 1; text-align: left; color: var(--text-2); }
+.v2-command-trigger:focus-visible { box-shadow: var(--control-keyboard-ring); }
+.v2-topbar .v2-command-trigger kbd { border: 0; background: var(--panel-2); box-shadow: none; }
 .v2-command-trigger kbd, .v2-command-esc, .v2-command-hint kbd { font: var(--font-micro) var(--mono); padding: 1px 6px; border: 1px solid var(--line-2); border-bottom-width: 1.5px; border-radius: 5px; background: var(--kbd-bg); box-shadow: var(--control-kbd-shadow); color: var(--text-2); }
 .v2-topbar-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; min-width: 0; }
 .v2-topbar-icon { position: relative; width: 30px; height: 30px; flex: none; display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--text-2); cursor: pointer; transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-instant) var(--ease-spring); }
@@ -167,7 +170,10 @@ html[data-theme-switching='true'] *::after { transition: none !important; }
 .v2-unread { position: absolute; top: 6px; right: 6px; display: block; width: 7px; height: 7px; border-radius: 4px; background: var(--gold); box-shadow: 0 0 0 2px var(--bg); }
 /* 正文最宽 1000：窗口再宽只是两边留白变多；窗口窄了留白从 32 一路收到 16，正文先保住 1000。
    百分比按工作区的宽度算，滚动条照旧贴着窗口右边。上边的留白写成变量：页面里吸顶的东西（教程的「第几步」细条）要往上提这么多才贴着正文顶边。 */
-.v2-content { --v2-content-padding-top: 28px; min-height: 0; min-width: 0; flex: 1; overflow: auto; padding: var(--v2-content-padding-top) max(16px, calc((100% - 1000px) / 2)) 40px; }
+.v2-content:has(.v2-home) { --v2-content-padding-top: 12px; }
+.v2-content { --v2-content-padding-top: 24px; min-height: 0; min-width: 0; flex: 1; overflow: auto; padding: var(--v2-content-padding-top) max(16px, calc((100% - 1000px) / 2)) 40px; }
+/* 留在滚动区外，滚动首页时操作也不会滑到提示下面。弹窗打开后提示改在窗口顶部。 */
+.v2-content { border-top: var(--v2-toast-height, 0px) solid transparent; }
 /* 切页微空间入场：极克制 140ms 淡入轻抬，不卸载保活页面（ChatPage / CreatePage），首次加载不触发。 */
 .v2-content[data-page-enter='a'] > .v2-page-host > :not([hidden]),
 .v2-content[data-page-enter='a'] > :not(.v2-page-host):not([hidden]) { animation: v2-page-enter-a 140ms var(--ease-spring); }
@@ -186,7 +192,10 @@ html[data-theme-switching='true'] *::after { transition: none !important; }
 .v2-statusbar > :is(span, button):not(.v2-status-spacer) + :is(span, button):not(.v2-status-spacer)::before { content: ''; position: absolute; left: -3px; top: 50%; width: 1px; height: 10px; transform: translateY(-50%); background: var(--line); pointer-events: none; }
 .v2-statusbar button { border: 0; background: transparent; color: inherit; cursor: pointer; transition: background var(--motion-instant) var(--ease-standard), color var(--motion-instant) var(--ease-standard); }
 .v2-statusbar > button:hover:not(:disabled) { background: var(--panel-hover); color: var(--text); }
+.v2-statusbar > button:focus-visible { outline-offset: -2px; }
 .v2-statusbar .v2-status-version { flex: none; }
+.v2-statusbar > [data-testid='statusbar-tools'] { flex: none; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.v2-statusbar > [data-testid='statusbar-tools']::after { content: ''; width: 5px; height: 5px; border: solid currentColor; border-width: 1px 1px 0 0; transform: rotate(-45deg) translateY(1px); }
 .v2-status-spacer { flex: 1; }
 /* 历史账号没有用户名时这里写邮箱（最长 256 字）。最宽 220、放不下先省略它，全文在悬停说明里；
    收缩比重压得很大，状态栏再挤也是它先让，网络状态和加速线路名不先被吃成「网…」（#1133 第 3 条）。 */
@@ -204,7 +213,8 @@ html[data-theme-switching='true'] *::after { transition: none !important; }
 .v2-dot.is-bad { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
 .v2-dot.is-accent { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .v2-notification { position: absolute; right: 20px; bottom: calc(var(--statusbar-height) + 12px); width: 420px; max-width: calc(100% - 40px); z-index: var(--z-notice); }
-.v2-notification > .xm-notice { box-shadow: var(--shadow); }
+.v2-notification > .xm-notice { box-shadow: var(--surface-pop-shadow); }
+.v2-content-chat ~ .v2-notification { top: calc(var(--v2-content-top) + 8px); bottom: auto; right: 12px; max-height: 32vh; overflow: auto; }
 /* 启动期后台检查的提示（v4）放在正文左下角、状态栏上面：标题栏并进顶栏以后，右上角是顶栏的三个图标键和
    Windows 的系统键，往下一点就是各页页头右边那颗主按钮（检查页的「重新检查」、备份页的「重新加载」这些），
    提示卡没关掉之前点不到；右下角是短提示和更新通知。左边跟着侧栏走（外壳量好写在 --v2-content-left）。

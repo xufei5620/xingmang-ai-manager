@@ -255,7 +255,11 @@ export function removeGeminiCliHooks(settings: Record<string, unknown>): void {
 }
 
 function isManagedCodexNotify(value: unknown): boolean {
-  return Array.isArray(value) && value.some((arg) => typeof arg === 'string' && arg.includes(CLI_HOOK_SCRIPT_NAME))
+  // 只接管自己写出的四段参数。用户的通知命令可能在消息文本或别的脚本名中提到同名文件。
+  if (!Array.isArray(value) || value.length !== 4 || value[2] !== 'codex' || !value.every(arg => typeof arg === 'string')) return false
+  const script = path.win32.normalize(value[1])
+  const suffix = path.win32.sep + CLI_HOOK_SCRIPT_RELATIVE.join(path.win32.sep)
+  return (path.posix.isAbsolute(value[1]) ? script : script.toLowerCase()).endsWith(suffix)
 }
 
 /**
@@ -410,7 +414,9 @@ export function managedCliHookTargets(tool: CliHookTool, config: Record<string, 
 function comparablePath(value: string, platform: NodeJS.Platform): string {
   const pathApi = platform === 'win32' ? path.win32 : path.posix
   const resolved = pathApi.normalize(value)
-  return platform === 'win32' ? resolved.toLowerCase() : resolved
+  if (platform !== 'win32') return resolved
+  // Windows 可给同一盘符绝对路径加上长路径前缀。两个文件是否仍存在已在比较前单独检查。
+  return (/^[a-z]:\\/i.test(resolved) ? path.win32.toNamespacedPath(resolved) : resolved).toLowerCase()
 }
 
 /**

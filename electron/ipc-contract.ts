@@ -44,13 +44,15 @@ import type {
 } from './external-tool-config'
 export type { ExternalToolConfigOptions, ExternalToolConfigSaveResult, ExternalToolId } from './external-tool-config'
 import type { DesktopAppUpdateRequest, ExternalClientConfigRequest, ExternalClientConfigResult, ExternalClientScanOptions, ExternalClientSourceSwitchResult, ExternalClientStatus, ExternalClientInstallProgress, ExternalClientLaunchProgress, ExternalClientLaunchResult } from './external-client-contract'
+import type { ModelTestConsent } from './model-test'
 import type { ExternalClientCheckResult } from './external-client-connection'
-import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravityProgress, AntigravitySourceSwitchResult, AntigravityStatus, AntigravityTarget } from './antigravity-service'
-export type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravityProgress, AntigravitySourceSwitchResult, AntigravityStatus, AntigravityTarget } from './antigravity-service'
+import type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravityProgress, AntigravitySourceSwitchResult, AntigravitySourceTarget, AntigravityStatus, AntigravityTarget } from './antigravity-service'
+export type { AntigravityDesktopLaunchResult, AntigravityInstallResult, AntigravityProgress, AntigravitySourceSwitchResult, AntigravitySourceTarget, AntigravityStatus, AntigravityTarget } from './antigravity-service'
 export type { ExternalClientCheckResult } from './external-client-connection'
 export type { ActiveExternalToolId, DesktopAppUpdateRequest, ExternalClientConfigRequest, ExternalClientConfigResult, ExternalClientCredential, ExternalClientScanOptions, ExternalClientSourceSwitchResult, ExternalClientStatus, ExternalClientRuntimeStatus, ExternalClientConnectionStatus, ExternalClientInstallProgress, ExternalClientLaunchProgress, ExternalClientLaunchResult } from './external-client-contract'
 import type {
   ManagedCliConfigurationOutcome,
+  ManagedSubscriptionCheck,
   ManagedCliKeySyncSummary,
 } from './account-cli-provisioner'
 import type {
@@ -611,11 +613,15 @@ export interface AccountManagedCliConfigurationInput {
   preferredModels: Partial<Record<ProviderId, string>>
   mode?: ConfigSavePayload['mode']
   intent?: 'automatic' | 'explicit'
+  /** 仅用户在看过到期提醒后，点名确认这一把不再设置期限。 */
+  confirmExpiredReplacement?: true
   /**
    * providers 里只跟着连接线路换地址、Key 沿用配置里那把的几家（#1159）：配置里那把不是自动签的托管 Key，
    * 是客户在密钥页、配置窗口自己选的。只传工具名，Key 不跨进程。缺省 = 一律写托管 Key。
    */
   keepKeys?: ProviderId[]
+  /** 历史账号只核对已托管的订阅工具，不覆盖其他来源。 */
+  subscriptionCheck?: ManagedSubscriptionCheck
 }
 
 export type RendererLogLevel = 'info' | 'warn' | 'error'
@@ -737,13 +743,25 @@ export interface AiChatHistoryFile {
   content: string
 }
 
+/** 仅商品项目使用。主进程仍以当前登录会话为准，页面只能要求核对，不能指定另一个身份。 */
+export interface ProductSession {
+  scope: string
+  revision: number
+}
+
 export interface AiChatHistorySnapshot {
+  productSession?: ProductSession
+  /** 仅复核商品项目时返回。来自持久化的当前款，原图和三项任务各自最新版中仍可读取的编号。 */
+  productImages?: string[]
+  /** 当前原图超出对话附图上限，只能选择可按原文件提交的编辑模型。 */
+  productOriginalOnly?: boolean
   /** null = 这个账号在新存储里还没有记录（首次使用，或还没从旧的本机存储搬过来）。 */
   index: string | null
   conversations: AiChatHistoryFile[]
 }
 
 export interface AiChatHistoryWrite {
+  productSession?: ProductSession
   scope: string
   index: string
   /** 索引引用的全部对话；不在这里的对话文件会在索引写好之后删掉。 */
@@ -892,7 +910,7 @@ export interface CanvasProjectMediaResult {
   mediaType: CanvasProjectMediaType
 }
 
-/** 主窗口「在创作工坊中打开」通道入参：把 video-studio v1 工程无损转存并在画布窗口打开（绝不删改原工程）。 */
+/** 主窗口「在创作工坊中打开」通道入参：把 video-studio v1 工程转存为副本并在画布窗口打开（绝不删改原工程）。 */
 export interface OpenVideoProjectInCanvasInput {
   projectKey: string
   name: string
@@ -953,6 +971,8 @@ export interface DataTransferExportResult {
   /** 聊天记录与设置那份文件；带作品时在新建的文件夹里（「打开所在位置」定位到它）。 */
   outputPath: string
   conversations: number
+  /** 只带常用语条数，旧版本无此项。 */
+  phrases?: number
   /** 带走了几条视频；旧版本不回。 */
   videoProjects?: number
   /** 带作品导出时才有：新建的文件夹叫什么、实际导出了几件作品、几个画布项目（没有项目不带）。 */
@@ -1191,6 +1211,8 @@ export interface InstallProgress {
   message: string
   /** 缺省 = 旧行为：界面直接显示 message。 */
   stage?: InstallProgressStage
+  /** 主进程进入不可中断的替换阶段。 */
+  cancellable?: false
   /** 心跳行才有：这一步已经等了多久。 */
   elapsedMs?: number
   /**
@@ -1307,12 +1329,12 @@ export interface XingmangInvokeContract {
   /** 写好设置再打开桌面端；开着的那一份拿不到这次的设置时不打开，回 closeFirst 请客户先关掉。 */
   openAntigravityDesktop: IpcInvokeDefinition<'antigravity:open-desktop', [], AntigravityDesktopLaunchResult>
   /** 写好设置，在选的文件夹里开一个终端跑 agy；workspace 缺省用记住的那个工作目录。 */
-  openAntigravityCli: IpcInvokeDefinition<'antigravity:open-cli', [workspace?: string], void>
+  openAntigravityCli: IpcInvokeDefinition<'antigravity:open-cli', [workspace?: string], CliLaunchResult | void>
   /**
    * 首页 Antigravity 卡上的「切回官方账号 / 改用当前账号」：两张卡共用一份设置，一起切。official 撤掉星芒写的设置，
-   * Antigravity 回到谷歌登录；account 按当前账号签一把写下去。回两张卡的新状态和一句提示（不带密钥，I3）。
+   * Antigravity 回到谷歌登录；account 经核实后接入当前账号，restore 恢复接管前的配置。回两张卡的新状态和一句提示（不带密钥，I3）。
    */
-  switchAntigravitySource: IpcInvokeDefinition<'antigravity:switch-source', [target: AccountSourceTarget], AntigravitySourceSwitchResult>
+  switchAntigravitySource: IpcInvokeDefinition<'antigravity:switch-source', [target: AntigravitySourceTarget], AntigravitySourceSwitchResult>
   /**
    * 首页 Claude Desktop 卡上的一键切换：只改它登录页那个选择（官方登录 / 第三方），星芒那份配置留着。
    * 只有 Claude Desktop 支持；切回当前账号时那份用不上了回 reconnect，界面接着打开配置窗口。
@@ -1413,7 +1435,7 @@ export interface XingmangInvokeContract {
   /** Windows 上按当前用户静默安装钉死版本的 Git for Windows；其余平台直接报错。 */
   installGitRuntime: IpcInvokeDefinition<'runtime:install-git', [], GitRuntimeInstallResult>
   /** version 省略时由主进程按已验证版本名单与设置决定装哪个版本(N1)。 */
-  installCli: IpcInvokeDefinition<'cli:install', [provider: ProviderId, version?: string], void>
+  installCli: IpcInvokeDefinition<'cli:install', [provider: ProviderId, version?: string, replaceNativeClaude?: true], void | ToolUninstallResult>
   /** 中止正在进行的安装或更新;已经走到写入工具目录那一步时会被拒绝并给出原因。 */
   cancelCliInstall: IpcInvokeDefinition<'cli:cancel-install', [provider: ProviderId], InstallCancelResult>
   /** options 省略 = 只卸载；reinstall = 「换成星芒装的」那一次，主进程先看盘够不够装回来再动手。 */
@@ -1831,16 +1853,16 @@ export interface XingmangInvokeContract {
   listAiChatGroups: IpcInvokeDefinition<'chat:list-groups', [], AiChatGroupSummary[]>
   prepareAiChatGroup: IpcInvokeDefinition<'chat:prepare-group', [group: string], AiChatPreparedGroup>
   startAiChat: IpcInvokeDefinition<'chat:start', [input: AiChatStartInput], { requestId: string; accepted: true }>
-  generateAiImage: IpcInvokeDefinition<'chat:generate-image', [input: AiChatImageInput], AiChatAsset[]>
+  generateAiImage: IpcInvokeDefinition<'chat:generate-image', [input: AiChatImageInput, product?: ProductSession], AiChatAsset[]>
   /** 出图扣过费、照链接没下下来时，按这次出图的请求号再下一次；链接只在主进程里，不过来。 */
-  retryAiImageDownload: IpcInvokeDefinition<'chat:retry-image-download', [requestId: string], AiChatAsset[]>
+  retryAiImageDownload: IpcInvokeDefinition<'chat:retry-image-download', [requestId: string, product?: ProductSession], AiChatAsset[]>
   cancelAiChat: IpcInvokeDefinition<'chat:cancel', [requestId: string], AiChatCancelResult>
   copyAiChatAsset: IpcInvokeDefinition<'chat:copy-asset', [assetId: string], void>
-  saveAiChatAsset: IpcInvokeDefinition<'chat:save-asset', [assetId: string], { saved: boolean }>
+  saveAiChatAsset: IpcInvokeDefinition<'chat:save-asset', [assetId: string, product?: ProductSession], { saved: boolean }>
   showAiChatAssetMenu: IpcInvokeDefinition<'chat:asset-menu', [assetId: string], void>
   /** 在本机把这张图放大变清晰，另存进作品库（AI 作品文件夹），原图不动；交回新存的那一张。 */
   upscaleAiChatAsset: IpcInvokeDefinition<'chat:upscale-asset', [input: AiChatUpscaleInput], AiChatAsset>
-  pickAiChatImages: IpcInvokeDefinition<'chat:pick-images', [remaining: number], AiChatAsset[]>
+  pickAiChatImages: IpcInvokeDefinition<'chat:pick-images', [remaining: number, product?: ProductSession], AiChatAsset[]>
   /** Ctrl+V 贴图：剪贴板里的截图，没有截图时是在文件夹里复制的图片文件；remaining 是这条消息还能加几张。 */
   pasteAiChatImage: IpcInvokeDefinition<'chat:paste-image', [remaining: number], AiChatAsset[]>
   /** 系统选文件框选文字类文件，读出来的字交回去；remainingChars 是这条消息还能放多少字。 */
@@ -1854,7 +1876,7 @@ export interface XingmangInvokeContract {
    * 已经出完就直接回片段；没有这一单（没交出去、服务端说失败了）回 null。只查不提交，停下同样用 video:cancel。
    */
   resumeAiVideo: IpcInvokeDefinition<'video:resume', [requestId: string], AiVideoClip | null>
-  /** 停下 video:generate、video:resume 或 video-studio:plan。已经交给服务端的视频照样生成、照样扣费（mayStillComplete）。 */
+  /** 停下 video:generate、video:resume 或 video-studio:plan。mayStillComplete 仅表示服务端可能继续处理，不能据此判定是否计费或退款。 */
   cancelAiVideo: IpcInvokeDefinition<'video:cancel', [requestId: string], AiChatCancelResult>
   /** 作品库里一段视频的全部字节，给页面拼片用。 */
   readAiVideoClip: IpcInvokeDefinition<'video:read-clip', [assetId: string], Uint8Array>
@@ -1883,7 +1905,7 @@ export interface XingmangInvokeContract {
   /** 这个账号存着的视频（分镜、设置、片段编号），一条一个文件（总单 #79）。 */
   readVideoStudioProjects: IpcInvokeDefinition<'video-studio:read-projects', [scope: string], VideoStudioProjectsSnapshot>
   writeVideoStudioProjects: IpcInvokeDefinition<'video-studio:write-projects', [input: VideoStudioProjectsWrite], void>
-  readAiChatHistory: IpcInvokeDefinition<'chat-history:read', [scope: string], AiChatHistorySnapshot>
+  readAiChatHistory: IpcInvokeDefinition<'chat-history:read', [scope: string, checkProductFiles?: ProductSession], AiChatHistorySnapshot>
   writeAiChatHistory: IpcInvokeDefinition<'chat-history:write', [input: AiChatHistoryWrite], void>
   /** 聊天页把退出前那一次存完了（不管存没存成），回 onAiChatHistoryFlushRequested 给的编号。 */
   confirmAiChatHistoryFlushed: IpcInvokeDefinition<'chat-history:flushed', [requestId: string], void>
@@ -1899,14 +1921,14 @@ export interface XingmangInvokeContract {
   importAppWorks: IpcInvokeDefinition<'data-transfer:import-works', [token: string], DataTransferWorksImportResult>
   /**
    * 连接自检：用该工具配置文件里真正写着的 Key、服务地址和模型，向星芒服务
-   * 发一次最小请求，把失败归到网络 / 密钥 / 额度 / 分组 / 模型 / 协议中的
+   * 默认只查询模型清单。Claude 单次确认后可发测试消息。把失败归到网络 / 密钥 / 额度 / 分组 / 模型 / 协议中的
    * 一层；没配过的工具归到「未配置」，不算失败。diagnostics:run 的
    * XINGMANG_NETWORK 只读一次不用登录的状态接口，证明网络通不证明能用，所以这条单独成通道、
    * 只在用户点按钮时才跑。一次调用只测一个工具，结果页按工具各调一次。
    */
   checkProviderConnection: IpcInvokeDefinition<
     'diagnostics:check-connection',
-    [provider: ProviderId],
+    [provider: ProviderId, approval?: ModelTestConsent],
     ConnectionCheckResult
   >
   /**
@@ -1926,7 +1948,7 @@ export interface XingmangInvokeContract {
    */
   checkExternalClientConnection: IpcInvokeDefinition<
     'diagnostics:check-external-connection',
-    [tool: ExternalToolId],
+    [tool: ExternalToolId, approval?: ModelTestConsent],
     ExternalClientCheckResult
   >
   getAccountKeyOptions: IpcInvokeDefinition<'account:get-key-options', [provider: ProviderId], AccountKeyOptions>
@@ -2007,7 +2029,8 @@ export interface XingmangEventContract {
    * 那两张卡，不借线路那一声，免得把三个外部客户端再检测一遍（复查 A 第 2 轮第 2 条）。
    */
   onAntigravitySettingsFollowed: IpcEventDefinition<'antigravity:settings-followed', undefined>
-  onAccountSessionChanged: IpcEventDefinition<'account:session-changed', AccountSessionState>
+  /** 同一次登录的续期或资料刷新只更新快照。只发这个标记，不传账号服务的代数。 */
+  onAccountSessionChanged: IpcEventDefinition<'account:session-changed', AccountSessionState & { sameLogin?: true }>
   onAccountUsageChanged: IpcEventDefinition<'account:usage-changed', AccountUsageChangedEvent>
   /** 本机账号存储被重建。载荷为空：备份文件名与账号内容都不跨 IPC。 */
   onAccountVaultRecovered: IpcEventDefinition<'account:vault-recovered', undefined>
@@ -2063,9 +2086,9 @@ export interface XingmangEventContract {
   /**
    * 选「自动」的站换了线路（electron/relay-route-controller.ts）：开机后第一次查出结论、直连
    * 连不上改走默认线路、直连好了切回来。载荷为空：界面重读设置里的 relayRouteLines，再把
-   * 工具迁过去（开着的也迁，#941）。
+   * 工具迁过去（开着的也迁，#941）。'tool-status' 只更新工具线路提示，不触发配置跟随。
    */
-  onRelayRouteChanged: IpcEventDefinition<'network:relay-route-changed', undefined>
+  onRelayRouteChanged: IpcEventDefinition<'network:relay-route-changed', undefined | 'tool-status'>
   onCodexRemoteStateChanged: IpcEventDefinition<'codex-remote:state-changed', CodexRemoteSnapshot>
 }
 

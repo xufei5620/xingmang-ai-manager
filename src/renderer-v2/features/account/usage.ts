@@ -217,8 +217,9 @@ export function usageFailedFree(record: Pick<AccountUsageRecord, 'type' | 'quota
 }
 
 /** 明细空着时那两句：选了「失败」、筛过、没筛三种（字表批07）。 */
-export function usageEmptyText(filtered: boolean, failOnly: boolean): { title: string; description: string } {
+export function usageEmptyText(filtered: boolean, failOnly: boolean, hasSummary = false): { title: string; description: string } {
   if (failOnly) return { title: '该时间段无失败的调用', description: '请调整筛选条件。' }
+  if (!filtered && hasSummary) return { title: '暂未查到调用明细', description: '汇总已有用量，明细可能稍后更新。请稍后刷新。' }
   return filtered ? { title: '该时间段暂无调用', description: '请调整筛选条件。' } : { title: '该时间段暂无调用', description: '' }
 }
 

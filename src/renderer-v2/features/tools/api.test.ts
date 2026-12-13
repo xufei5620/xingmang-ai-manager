@@ -3,9 +3,54 @@ import { providerIds, type XingmangApi } from '../../../../electron/ipc-contract
 import { balanceUsageTtlMs, createToolsApi, recentSessionsTtlMs, withConfigFailure, withToolboxConfig } from './api'
 
 describe('home balance usage queries', () => {
+  it('lets the two chart lanes start first after login without waiting for chart data', async () => {
+    const order: string[] = []
+    let release = () => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    const api = createToolsApi({
+      getAccountSession: async () => ({ siteId: 'solov', authenticated: true, account: { userId: 7 } }),
+      getAccountUsage: async () => { order.push('total'); return { stats: { quota: 3 } } },
+      getAccountDashboard: async () => { order.push('day'); await held; return { quota: 1, coverage: 'range' } },
+    } as unknown as XingmangApi)
+    const scope = 'xm-account:7'
+    api.dashboard.setSession(scope, 'primary', true)
+    const usage = api.balanceUsage(scope)
+    const week = api.weekSpend(scope)
+    await Promise.resolve()
+    expect(order).toEqual([])
+    api.dashboard.release()
+    try {
+      await expect(usage).resolves.toEqual({ monthQuota: 3, weekQuota: 3 })
+      expect(order).toEqual(['day', 'day', 'total', 'total'])
+    } finally {
+      release()
+      await week
+    }
+    expect(order.filter(item => item === 'day')).toHaveLength(7)
+  })
+
+  it('drops waiting totals when the line changes while the first chart reads start', async () => {
+    const scope = 'xm-account:7'
+    const totals = vi.fn(async () => ({ stats: { quota: 3 } }))
+    const api = createToolsApi({
+      getAccountSession: async () => ({ siteId: 'solov', authenticated: true, account: { userId: 7 } }),
+      getAccountUsage: totals,
+      getAccountDashboard: async () => {
+        api.dashboard.setSession(scope, 'direct')
+        return { quota: 1, coverage: 'range' }
+      },
+    } as unknown as XingmangApi)
+    api.dashboard.setSession(scope, 'primary', true)
+    const usage = api.balanceUsage(scope)
+    const week = api.weekSpend(scope)
+    api.dashboard.release()
+    await Promise.all([expect(week).rejects.toThrow(), expect(usage).rejects.toThrow()])
+    expect(totals).not.toHaveBeenCalled()
+  })
+
   it.each(['solov', 'solov-api'] as const)('keeps the %s date contract when loading month/week usage', async (siteId) => {
     const getAccountUsage = vi.fn(async () => ({ stats: { quota: 3 } }))
-    const bridge = { getAccountSession: async () => ({ siteId }), getAccountUsage } as unknown as XingmangApi
+    const bridge = { getAccountSession: async () => ({ siteId, authenticated: true, account: { userId: 7 } }), getAccountUsage } as unknown as XingmangApi
     expect(await createToolsApi(bridge).balanceUsage()).toEqual({ monthQuota: 3, weekQuota: 3 })
     expect(getAccountUsage).toHaveBeenCalledTimes(2)
     for (const call of getAccountUsage.mock.calls as unknown as Array<[Record<string, unknown>]>) {

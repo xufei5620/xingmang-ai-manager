@@ -1,6 +1,6 @@
 import type { AccountKey, AccountKeyUpdateInput, AccountLoginSession, AccountSubscriptionBillingPreference, AccountSubscriptionSelf } from '../../../../electron/ipc-contract'
 import { accountKeyExpiredTime, accountKeyQuota, type AccountKeyQuotaSite } from '../../../../electron/account-key-quota'
-import { subscriptionExpiringDays, subscriptionLowUsd } from '../../../../electron/subscription-summary'
+import { subscriptionActiveAt, subscriptionExpiringDays, subscriptionLowUsd, subscriptionQuota } from '../../../../electron/subscription-summary'
 import { accountKeyNameMaxBytes, truncateUtf8, utf8Length } from '../../../../electron/catalog'
 import { passwordChangeUnconfirmedMessage } from '../../../../electron/password-change-unconfirmed'
 import { stripIpcErrorPrefix } from '../../ipc-error-prefix'
@@ -86,24 +86,11 @@ export interface SubscriptionOverview {
   /** 已用和总额（美元）；不限额或后台没给能算的数时为 null，就不画进度条。 */
   usedUsd: number | null
   totalUsd: number | null
-  /** 快到期或快用完：标签写「快用完了」，链接写「前往续费」。 */
+  availability?: 'unknown' | 'unlimited' | 'exhausted'
+  expiring?: boolean
+  /** 有明确依据时才提示到期或余额偏低。 */
   short: boolean
   preference: AccountSubscriptionBillingPreference | null
-}
-
-function usageOf(subscription: Subscription, quotaPerUnit: number): { used: number; total: number } | null {
-  if (subscription.quotaPeriods) {
-    // 历史账号按日、周、月各有一个上限，最紧的那个说了算（同 subscription-summary）。
-    let tightest: { used: number; total: number } | null = null
-    for (const period of subscription.quotaPeriods) {
-      if (period.limitState !== 'limited' || period.limit === null || period.used === null || period.limit <= 0) continue
-      if (!tightest || period.limit - period.used < tightest.total - tightest.used) tightest = { used: period.used, total: period.limit }
-    }
-    return tightest
-  }
-  const total = subscription.amountTotal ?? 0
-  if (total <= 0 || !(quotaPerUnit > 0)) return null
-  return { used: (subscription.amountUsed ?? 0) / quotaPerUnit, total: total / quotaPerUnit }
 }
 
 /**
@@ -117,20 +104,24 @@ export function subscriptionOverview(
   if (!self) return null
   let best: Subscription | null = null
   for (const subscription of self.activeSubscriptions) {
-    if (subscription.status !== 'active') continue
+    if (!subscriptionActiveAt(subscription, now)) continue
     const ends = Date.parse(subscription.endsAt)
     if (!Number.isFinite(ends) || ends <= now) continue
     if (!best || ends > Date.parse(best.endsAt)) best = subscription
   }
   if (!best) return null
-  const usage = usageOf(best, quotaPerUnit)
-  const remaining = usage ? Math.max(0, usage.total - usage.used) : null
+  const quota = subscriptionQuota(best, quotaPerUnit, now)
+  const usage = quota.kind === 'limited' ? quota : null
+  const remaining = quota.remainingUsd
+  const expiring = Date.parse(best.endsAt) - now <= subscriptionExpiringDays * dayMs
   return {
     name: best.groupName?.trim() || planNames?.get(best.planId)?.trim() || null,
     endsAt: best.endsAt,
     usedUsd: usage ? Math.min(usage.used, usage.total) : null,
     totalUsd: usage ? usage.total : null,
-    short: Date.parse(best.endsAt) - now <= subscriptionExpiringDays * dayMs || (remaining !== null && remaining < subscriptionLowUsd),
+    ...(quota.kind !== 'limited' ? { availability: quota.kind } : remaining === 0 ? { availability: 'exhausted' as const } : {}),
+    ...(expiring ? { expiring } : {}),
+    short: expiring || (remaining !== null && remaining < subscriptionLowUsd),
     preference: self.billingPreference,
   }
 }

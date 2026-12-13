@@ -1,3 +1,5 @@
+import { useContext } from 'react'
+import { AccountOperationContext } from '../../business-common'
 import { Button, Card, ListRow, useToast } from '../../ui'
 import type { AccountSiteId } from '../../account-context'
 import { otherAppsAnchor } from '../../registry/business'
@@ -32,10 +34,13 @@ export function OtherAppsCard({
   copyText?: (text: string) => Promise<void>
 }) {
   const toast = useToast()
+  const current = useContext(AccountOperationContext)
   // 点按钮当下就写：Electron 45 里窗口没焦点时页面写不进剪贴板，先等别的再写，客户一切走就失败。
   async function copy(url: string): Promise<boolean> {
+    if (current?.() === false) return false
     let ok = false
     await copyOtherAppAddress(url, copyText, (text, tone) => {
+      if (current?.() === false) return
       toast.show(text, tone)
       ok = tone === 'ok'
     })

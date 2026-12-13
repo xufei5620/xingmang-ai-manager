@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { platformApi } from '../../platform-api'
+import { aiVideoUnconfirmedSubmissionMessage } from '../../../../electron/ai-video-submission'
 import { chatTextFileFullMessage } from '../../../../electron/ai-chat-protocol'
 import type { AiChatAsset, AiChatGroupSummary, AiVideoClip, AiVideoGenerateInput } from '../../../../electron/ipc-contract'
 import { canEditImages, chatLimits, inspectModel, validateChatRequest, validateImageRequest, type ChatApi } from './api'
@@ -8,25 +9,31 @@ import { autosaveDelay, ChatStorageError, conversationLimitMessage, createHistor
 import { useLatestRequest } from '../../latest-request'
 import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { videoStudioErrorMessage } from '../video-studio/useVideoStudio'
-import { buildChatVideoRequest, chatVideoBilledNotice, chatVideoBusyMessage, chatVideoFailedMessage, chatVideoRetry, chatVideoSecondsFor, completeChatVideo, maxParallelChatVideos, pendingChatVideos, settleChatVideo, type ChatVideoProgress } from './video'
+import { buildChatVideoRequest, chatVideoCheckingNotice, chatVideoBusyMessage, chatVideoFailedMessage, chatVideoRetry, chatVideoSecondsFor, completeChatVideo, maxParallelChatVideos, pendingChatVideos, settleChatVideo, type ChatVideoProgress } from './video'
 import { useOnlineStatus } from '../shell/useOnlineStatus'
 import { applySharedImageSettings, fitImageOptions, readSharedImageSettings, sharedImageSettingsOf, subscribeSharedImageSettings, writeSharedImageSettings } from './image-settings'
 import { isWindowInFront } from '../tools/install-notice'
 
 export interface GroupPreparation { phase: 'loading' | 'ready' | 'error'; models: string[]; error?: string; warning?: string }
 interface CarriedDraft { conversationId: string; text: string; fromDraft: boolean }
-interface SendOptions { prompt?: string; retryId?: string; editId?: string }
+export interface SendOptions { prompt?: string; retryId?: string; editId?: string }
+export interface VideoConfirmation {
+  source: Conversation
+  settings: ChatSettings
+  options: SendOptions
+  current: () => boolean
+  restoreEdit?: () => void
+}
 interface PendingRequest { conversationId: string; assistantId: string; mode: ChatMode; epoch: () => boolean; cancelRequested?: boolean; failureDuringCancel?: unknown }
 /**
- * 点了停止以后主进程那边这一单是什么情况（同视频工作台）：billed 是已经交给服务端（钱扣了、停不下来，cancel 报错时也按这个算，
- * 宁可多等一会儿也不让客户再付一次）；stopped 是还没交出去就停住了；finished 是停下时它已经自己结束了，按它自己的结果收尾。
+ * checking 仅表示仍有可能完成（含取消回执丢失），只查原请求。stopped 是派发前停止，finished 以原请求的结果为准。
  */
-type VideoStopOutcome = 'billed' | 'stopped' | 'finished'
+type VideoStopOutcome = 'checking' | 'stopped' | 'finished'
 /**
  * 一段在出、或者在接回的视频。saving：请求号正在存盘，还没交出去；submitted：交给主进程了；
- * resuming：只查不交（那一单的钱已经付过了，停了也省不下钱，「停止」不碰它）。
+ * resuming：只查不交，不能从取消回执推断费用。
  */
-interface VideoRun { phase: 'saving' | 'submitted' | 'resuming'; stop?: Promise<VideoStopOutcome>; stopRequested?: boolean }
+interface VideoRun { phase: 'saving' | 'submitted' | 'resuming'; before?: Conversation; stop?: Promise<VideoStopOutcome>; stopRequested?: boolean }
 
 export function useChatController(api: ChatApi, scope: string, initial: LoadedChatHistory, active = true) {
   const [writer] = useState(() => createHistoryWriter(api, initial.saved, initial.afterFirstSave))
@@ -234,8 +241,36 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
       if (alive.current) void refreshActions.current.refreshGroups()
     }, 0)
   }
-  // 付了钱的片段、等着的请求号都马上存，不等自动保存攒那一会儿。存失败了窗口里的内容还在，红条由自动保存那一路报。
-  const saveNow = (): Promise<void> => persist.current ? writer.save(stateRef.current).then(() => undefined, () => undefined) : Promise.resolve()
+  const [savingDraftId, setSavingDraftId] = useState('')
+  const [retryingSave, setRetryingSave] = useState(false)
+  const retrying = useRef(false)
+  const videoSaveFailed = useRef(false)
+  const saveNow = async (): Promise<boolean> => {
+    if (!persist.current) return false
+    const owner = epoch.capture()
+    try {
+      await writer.save(stateRef.current)
+      if (!owner()) return false
+      videoSaveFailed.current = false
+      setStorageError('')
+      return true
+    } catch (reason) {
+      if (owner() && !videoSaveFailed.current) setStorageError(`${reason instanceof ChatStorageError ? reason.message : '聊天记录未能保存到本机'}。当前内容仍保留在窗口中，请勿关闭窗口。`)
+      return false
+    }
+  }
+  const retrySave = async () => {
+    if (retrying.current || !persist.current) return
+    const owner = epoch.capture()
+    retrying.current = true
+    setRetryingSave(true)
+    const saved = await saveNow()
+    retrying.current = false
+    if (owner()) {
+      setRetryingSave(false)
+      if (saved) setNotice('聊天记录已保存。本次只保存记录，未发起新请求。')
+    }
+  }
   const endVideoRun = (requestId: string, run: VideoRun) => {
     if (videoRuns.current.get(requestId) !== run) return
     videoRuns.current.delete(requestId)
@@ -263,10 +298,9 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
       const message = videoStudioErrorMessage(reason, chatVideoFailedMessage)
       const outcome = run.stop ? await run.stop : 'finished'
       if (!alive.current || !owner() || videoRuns.current.get(requestId) !== run) return
-      if (outcome === 'billed') {
-        // 主进程说这一单可能照样出、照样扣费：钱已经花了，接着等它回来。主进程那边没有这一单（提交到一半就停了）时，
-        // 按刚才那句报错算没成功，不让它悄悄变回「已停止」。
-        next = () => resumeVideo(requestId, () => settleVideo(requestId, (item) => settleChatVideo(item, message)))
+      if (outcome === 'checking') {
+        // 取消后连原任务也查不到，仍不能据此判定提交失败。
+        next = () => resumeVideo(requestId, () => settleVideo(requestId, (item) => settleChatVideo(item, aiVideoUnconfirmedSubmissionMessage)))
         return
       }
       settleVideo(requestId, (item) => settleChatVideo(item, outcome === 'stopped' ? undefined : message))
@@ -283,24 +317,48 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
     videoRuns.current.set(requestId, run)
     void awaitVideo(requestId, run, () => video.resume(requestId), onMissing ? () => onMissing(run) : undefined)
   }
-  /**
-   * 新交一单：这一步开始花钱。请求号已经在那条回复上，先等它存进本机再交给主进程：交完就崩了、断电了，
-   * 重开以后也拿得回这一段（同视频工作台）。存的这一小会儿里点了停止，就不交了。
-   */
-  async function submitVideo(input: AiVideoGenerateInput) {
+  function restoreBeforeDispatch(before: Conversation, requestId: string) {
+    commit((workspace) => changeConversation(workspace, before.id, (item) => {
+      if (!item.messages.some((message) => message.requestId === requestId)) return item
+      return { ...item, messages: before.messages, draft: before.draft, draftImages: before.draftImages, draftFiles: before.draftFiles }
+    }))
+  }
+
+  /** 持久化包含请求号的记录，收到成功回执后重新核对，再交给主进程。 */
+  async function submitVideo(input: AiVideoGenerateInput, approval: VideoConfirmation) {
     const video = api.video
     if (!video) return
     const owner = epoch.capture()
-    const run: VideoRun = { phase: 'saving' }
+    const run: VideoRun = { phase: 'saving', before: approval.source }
     videoRuns.current.set(input.requestId, run)
-    await saveNow()
+    const before = approval.source
+    setSavingDraftId(before.id)
+    const saved = await saveNow() && writer.hasVideoRequest(before.id, input.requestId)
     if (!alive.current || !owner() || videoRuns.current.get(input.requestId) !== run) return
-    if (run.stopRequested) {
-      settleVideo(input.requestId, (message) => settleChatVideo(message))
+    setSavingDraftId((id) => id === before.id ? '' : id)
+    const current = activeConversation(stateRef.current)
+    const prepared = preparationsRef.current[input.group]
+    const ready = approval.current() && current.id === before.id && !offlineRef.current
+      && current.messages.some((item) => item.requestId === input.requestId && item.video?.requestId === input.requestId)
+      && groupsRef.current.some((group) => group.name === input.group)
+      && prepared?.phase === 'ready' && prepared.models.includes(input.model)
+    if (!saved || !ready || run.stopRequested) {
       endVideoRun(input.requestId, run)
+      // 只撤回尚未交出的这一笔。编辑、重试之前的回复以及已经存在的请求号都要保留。
+      restoreBeforeDispatch(before, input.requestId)
+      if (approval.current() && current.id === before.id) approval.restoreEdit?.()
+      if (!saved) {
+        videoSaveFailed.current = true
+        setNotice('本次视频请求未提交，已保留原内容。')
+        setStorageError('聊天记录未能保存到本机，本次视频请求未提交。请保留窗口，重试保存后再确认生成。')
+      } else {
+        setNotice('本次视频请求未提交，已保留原内容。')
+        void saveNow()
+      }
       return
     }
     run.phase = 'submitted'
+    run.before = undefined
     void awaitVideo(input.requestId, run, () => video.generate(input))
   }
   const stopVideo = async (requestId: string) => {
@@ -308,12 +366,12 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
     if (!video || !run || run.stop) return
     if (run.phase === 'saving') { run.stopRequested = true; return }
     // 在接回的那一单停不了（钱已经付过）。记下点过停止：主进程要是说没有这一单，就不再替客户重新交一单。
-    if (run.phase === 'resuming') { run.stopRequested = true; setNotice(chatVideoBilledNotice); return }
-    const stop: Promise<VideoStopOutcome> = video.cancel(requestId).then((result) => !result.canceled ? 'finished' : result.mayStillComplete ? 'billed' : 'stopped', () => 'billed')
+    if (run.phase === 'resuming') { run.stopRequested = true; setNotice(chatVideoCheckingNotice); return }
+    const stop: Promise<VideoStopOutcome> = video.cancel(requestId).then((result) => !result.canceled ? 'finished' : result.mayStillComplete ? 'checking' : 'stopped', () => 'checking')
     run.stop = stop
     const outcome = await stop
     if (!alive.current || !owner()) return
-    if (outcome === 'billed') setNotice(chatVideoBilledNotice)
+    if (outcome === 'checking') setNotice(chatVideoCheckingNotice)
     else if (outcome === 'finished') { run.stop = undefined; setNotice('任务已结束或正在返回结果，请稍候确认最后状态') }
   }
   useEffect(() => {
@@ -348,8 +406,12 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
       window.clearTimeout(interactionTimer.current); interactionTimer.current = undefined
       for (const requestId of requests.current.keys()) void api.cancel(requestId).catch(() => undefined)
       requests.current.clear()
-      // 在出的视频不停：钱已经花了，主进程接着出，下次打开拿请求号接回来。
+      // 只撤回尚未派发的占位。重新订阅时不能把它当成已交给主进程的任务去接回。
+      for (const [requestId, run] of videoRuns.current) {
+        if (run.phase === 'saving' && run.before) restoreBeforeDispatch(run.before, requestId)
+      }
       videoRuns.current.clear()
+      setSavingDraftId('')
     }
   }, [api, scope])
   useEffect(() => {
@@ -375,9 +437,7 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
     unsavedSince.current = since
     const timer = window.setTimeout(() => {
       unsavedSince.current = null
-      writer.save(stateRef.current).then(() => { if (alive.current) setStorageError('') }, (reason: unknown) => {
-        if (alive.current) setStorageError(`${reason instanceof ChatStorageError ? reason.message : '聊天记录未能保存到本机'}。当前内容仍保留在窗口中，请勿关闭窗口。`)
-      })
+      void saveNow()
     }, autosaveDelay(since, now))
     return () => window.clearTimeout(timer)
   }, [state])
@@ -445,7 +505,7 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
     const group = activeConversation(stateRef.current).settings.group
     if (group && !preparations[group]) void prepareGroup(group)
   }
-  const send = async (options: SendOptions = {}) => {
+  const send = async (options: SendOptions = {}, approval?: VideoConfirmation) => {
     const current = activeConversation(stateRef.current)
     const owner = epoch.capture()
     if (!alive.current || isGenerating(current)) return
@@ -456,7 +516,15 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
     if (!stateRef.current.conversations.some((item) => item.id === current.id) && stateRef.current.conversations.length >= MAX_CONVERSATIONS) { setError(conversationLimitMessage); return }
     // 重新生成一条视频回复：上一单还记着请求号的，先看拿它怎么办（chatVideoRetry）。看的是那条回复当时的模式。
     const retried = options.retryId ? current.messages.find((message) => message.id === options.retryId) : undefined
-    const videoTurn = options.retryId ? retried?.settings?.mode === 'video' : current.settings.mode === 'video'
+    const settings = retried?.settings ?? current.settings
+    const videoTurn = settings.mode === 'video'
+    if (videoTurn || approval) {
+      if (!approval || !approval.current() || approval.source !== current || settings !== approval.settings || options !== approval.options || !videoTurn) {
+        setError('对话或视频设置已更改，请重新确认')
+        return
+      }
+      if (!persist.current || videoSaveFailed.current) return
+    }
     const videoRetry = chatVideoRetry(videoTurn ? retried : undefined)
     if (videoTurn && !api.video) { setError('该模型当前不可用，请更换模型后发送'); return }
     if (videoTurn ? videoRuns.current.size >= maxParallelChatVideos : requests.current.size >= 4) { setError(videoTurn ? chatVideoBusyMessage : '已有 4 个对话正在处理，请等待其中一个完成后再发送'); return }
@@ -464,24 +532,29 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
       const plan = planTurn(current, { prompt: options.prompt ?? current.draft, images: current.draftImages, files: current.draftFiles, requestId: videoRetry.kind === 'fresh' ? createId() : videoRetry.requestId, assistantId: createId(), userMessageId: createId(), ...(videoRetry.kind === 'reuse' ? { videoUnconfirmed: true } : {}), ...options })
       // 发送按钮灰着时 Enter 也不发，走到这里的是「编辑后重新发送」「重新生成」和断网横幅上的「重试」：按卡在哪一步说。
       if (!groupsRef.current.some((group) => group.name === plan.settings.group)) { setError(!groupsLoaded && groupLoading ? '正在获取模型，请稍后发送' : '该模型当前不可用，请更换模型后发送'); return }
-      const prepared = preparations[plan.settings.group]
+      const prepared = preparationsRef.current[plan.settings.group]
       if (prepared?.phase !== 'ready' || !prepared.models.includes(plan.settings.model)) { setError(!prepared || prepared.phase === 'loading' ? '模型准备中，请稍后发送' : prepared.phase === 'error' ? '模型尚未就绪，请先点击模型菜单中的「刷新模型」再发送' : '请先选择模型'); return }
       const textInput = { requestId: plan.requestId, group: plan.settings.group, model: plan.settings.model, messages: plan.messages, parameters: plan.settings.parameters }
       const capability = inspectModel(plan.settings.model)
       const imageInput = { requestId: plan.requestId, group: plan.settings.group, model: plan.settings.model, prompt: plan.prompt, size: plan.settings.size, quality: capability.kind === 'image' && capability.qualities.length ? plan.settings.quality : undefined, imageResolution: plan.settings.imageResolution, ...(plan.images.length ? { sourceAssetIds: plan.images.map((image) => image.assetId) } : {}) }
       if (plan.settings.mode === 'video') {
+        if (!approval || !approval.current()) return
         const videoInput = (requestId: string) => buildChatVideoRequest(plan.settings, plan.prompt, plan.images[0]?.assetId, requestId)
         commit((workspace) => saveConversation(workspace, plan.conversation))
         setError(''); setNotice('')
-        if (videoRetry.kind !== 'resume') { void submitVideo(videoInput(plan.requestId)); return }
+        if (videoRetry.kind !== 'resume') { void submitVideo(videoInput(plan.requestId), approval); return }
         // 上一单没等到结果就失败了：先拿它的请求号接回，接得回来就不用再付一次钱。主进程确实没有这一单，
         // 才换一个新的请求号重新交（客户已经在确认框里点过头）。
         resumeVideo(plan.requestId, (run) => {
           // 接回期间点了停止：停下以后不再花钱，这一条回到「已停止」。
-          if (run.stopRequested) { settleVideo(plan.requestId, (message) => settleChatVideo(message, undefined, true)); return }
+          if (run.stopRequested || !approval.current() || activeConversation(stateRef.current).id !== current.id) {
+            commit((workspace) => changeConversation(workspace, current.id, () => current))
+            void saveNow()
+            return
+          }
           const requestId = createId()
           commit((workspace) => updateRequest(workspace, plan.requestId, (message) => message.video ? { ...message, requestId, video: { requestId } } : message))
-          void submitVideo(videoInput(requestId))
+          void submitVideo(videoInput(requestId), approval)
         })
         return
       }
@@ -541,7 +614,7 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
       if (result.canceled) {
         commit((workspace) => updateRequest(workspace, requestId, (item) => item.status === 'complete' || item.status === 'error' ? item : ({ ...item, status: 'canceled', mayStillComplete: result.mayStillComplete || item.mayStillComplete })))
         requests.current.delete(requestId)
-        setNotice(result.mayStillComplete ? '已停止等待，服务端仍可能继续处理并计费，请勿立即重复提交' : '已停止接收，已产生的用量仍按服务端记录结算')
+        setNotice(result.mayStillComplete ? '已停止等待，服务端仍可能继续处理并计费。请勿重复提交，请在作品库和用量账单核对结果。' : '已停止接收，已产生的用量仍按服务端记录结算')
       } else {
         request.cancelRequested = false
         if ('failureDuringCancel' in request) {
@@ -645,9 +718,9 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
   }
   const renameSavedConversation = (id: string, title: string) => commit((workspace) => changeConversation(workspace, id, (item) => renameConversation(item, title)))
   const pinConversation = (id: string, pinned: boolean) => commit((workspace) => changeConversation(workspace, id, (item) => setConversationPinned(item, pinned)))
-  const retryOfflineSend = () => {
+  const offlineSendOptions = () => {
     const pending = offlineRetry.current
-    return send(pending && pending.conversationId === activeConversation(stateRef.current).id ? pending.options : {})
+    return pending && pending.conversationId === activeConversation(stateRef.current).id ? pending.options : {}
   }
   // 正在回答的对话删不掉，所以有对话在生成时整个不动，界面上那颗按钮也是灰的。
   // 没发出去的草稿也存在本机，一起换成空白的，不然清空后它马上又冒出来；分组、模型和参数照旧。
@@ -660,7 +733,7 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
   const deleteFrom = (id: string) => { if (!isGenerating(activeConversation(stateRef.current))) updateActive((item) => { const index = item.messages.findIndex((message) => message.id === id); return index < 0 ? item : { ...item, messages: item.messages.slice(0, index) } }) }
   // 以前的记录没读出来：这一回不往本机写，免得空记录盖掉原文件；页面上给「重新读取」。
   const historyUnreadable = Boolean(initial.warning)
-  return { site, attaching, sizeRule, sizeRuleRevealed, revealSizeRule: () => setSizeRuleRevealed(true), pickImages, pasteImage, reuseImage, animateImage, removeImage, videoProgress, imageDownloads, retryImageDownload, state, conversation, groups, groupsLoaded, groupLoading, groupError, preparations, error, notice, storageError, historyUnreadable, setError, setNotice, changeSettings, selectModel, selectMode, refreshGroups, refreshModels, refreshOnInteraction, newConversation, continueInNew, retryOfflineSend, clearAllConversations, dismissLengthNotice, openConversation, removeConversation, renameConversation: renameSavedConversation, pinConversation, clearConversation, deleteFrom, send, stop, setDraft: (draft: string) => updateActive((item) => ({ ...item, draft })), updateConversation: updateActive, pickFiles, removeFile, savePhrase, removePhrase }
+  return { site, retryingSave, retrySave, savingDraft: savingDraftId === conversation.id, videoSaveBlocked: historyUnreadable || videoSaveFailed.current, attaching, sizeRule, sizeRuleRevealed, revealSizeRule: () => setSizeRuleRevealed(true), pickImages, pasteImage, reuseImage, animateImage, removeImage, videoProgress, imageDownloads, retryImageDownload, state, conversation, groups, groupsLoaded, groupLoading, groupError, preparations, error, notice, storageError, historyUnreadable, setError, setNotice, changeSettings, selectModel, selectMode, refreshGroups, refreshModels, refreshOnInteraction, newConversation, continueInNew, offlineSendOptions, clearAllConversations, dismissLengthNotice, openConversation, removeConversation, renameConversation: renameSavedConversation, pinConversation, clearConversation, deleteFrom, send, stop, setDraft: (draft: string) => updateActive((item) => ({ ...item, draft })), updateConversation: updateActive, pickFiles, removeFile, savePhrase, removePhrase }
 }
 
 function normalizeModel(settings: ChatSettings): ChatSettings {

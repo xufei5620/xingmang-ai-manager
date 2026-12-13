@@ -10,16 +10,13 @@ import {
   type PersistedTimelineSubtitle,
   type PersistedWorkflowSequence,
 } from './canvas-project-package'
+import type { CanvasProjectAssetManager } from './canvas-project-asset-manager'
 import { displayCanvasProjectName, type CanvasProjectStore } from './canvas-project-store'
 import { isRecord } from './input-guards'
 import type { OpenVideoProjectInCanvasInput, OpenVideoProjectInCanvasResult } from './ipc-contract'
 import { MAX_VIDEO_STUDIO_PROJECT_FILE_BYTES, videoStudioProjectKeyPattern } from './video-studio-project-store'
 
-// Phase 4 第 2 层老数据无损迁移适配层（决策 5A 1 小版本平滑兜底）：
-// - 将 0.2.25–0.2.27 video-studio v1 工程纯函数转换为合法 PersistedWorkflowV2（线性分镜节点链 + sequences 单轨序列 + 字幕 + 配乐）；
-// - 强制保留 100% 关键业务与防重扣字段：requestId、unconfirmed、unrecorded、borrowed、trimStart/trimEnd、music.assetId、exported.assetId；
-// - 绝不删改原 video-studio 磁盘文件或 localStorage，100% 守住 4 层回滚安全网。
-
+// 只读原工程。生成计划与已生成的素材分开处理，不能用计划时长填补缺失的媒体元数据。
 const ASSET_ID_PATTERN = /^[A-Za-z0-9_-]{43}$/
 const UNSAFE_LOCATION_PREFIX = /^(?:[a-zA-Z]:[\\/]|\\\\|\/|https?:|data:|file:)/i
 const CONTROL_CHARS = /[\x00-\x1F\x7F]/g
@@ -58,7 +55,7 @@ export interface VideoStudioMigrationShot {
 export interface VideoStudioMigrationMusic {
   assetId: string
   name: string
-  durationSeconds?: number
+  durationSeconds: number
   clipSound: 'normal' | 'quiet' | 'off'
 }
 
@@ -98,7 +95,13 @@ export interface ConvertedVideoStudioWorkflow {
   shotCount: number
 }
 
+interface ParsedVideoProjectInput extends OpenVideoProjectInCanvasInput {
+  project: VideoStudioMigrationProject
+}
+
 export interface VideoStudioToCanvasOpenerOptions {
+  assets: Pick<CanvasProjectAssetManager, 'resolveOwnedFilePath'>
+  isCurrent: () => boolean
   projects: Pick<CanvasProjectStore, 'create' | 'save' | 'setArchived' | 'remove'>
   defaultProjectsDirectory: () => string
   openCanvasProject: (projectId: string) => Promise<boolean>
@@ -106,7 +109,7 @@ export interface VideoStudioToCanvasOpenerOptions {
 
 export type VideoStudioToCanvasOpener = (
   userId: number,
-  input: OpenVideoProjectInCanvasInput,
+  input: ParsedVideoProjectInput,
 ) => Promise<OpenVideoProjectInCanvasResult>
 
 function cleanSingleLineText(value: unknown, maximum: number): string {
@@ -150,10 +153,16 @@ function positiveInteger(value: unknown, maximum: number): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= maximum ? value : undefined
 }
 
+function assertFields(value: Record<string, unknown>, fields: readonly string[]): void {
+  if (Object.keys(value).some((field) => !fields.includes(field))) throw new Error(videoStudioMigrationMessages.malformed)
+}
+
 function parseClipRef(value: unknown): VideoStudioMigrationShot['clip'] | undefined {
-  if (!isRecord(value)) return undefined
+  if (value === undefined) return undefined
+  if (!isRecord(value)) throw new Error(videoStudioMigrationMessages.malformed)
+  assertFields(value, ['assetId', 'thumbnailUrl', 'width', 'height', 'durationSeconds'])
   const assetId = validAssetId(value.assetId)
-  if (!assetId) return undefined
+  if (!assetId) throw new Error(videoStudioMigrationMessages.malformed)
   const width = positiveInteger(value.width, 16_384)
   const height = positiveInteger(value.height, 16_384)
   const durationSeconds = positiveFinite(value.durationSeconds, 86_400)
@@ -179,6 +188,10 @@ function parseMigrationProject(value: unknown): VideoStudioMigrationProject {
   if (value.version !== undefined && value.version !== 1) {
     throw new Error('不支持的视频工程版本')
   }
+  assertFields(value, ['version', 'title', 'settings', 'shots', 'music', 'exported'])
+  if (!Array.isArray(value.shots) || (value.settings !== undefined && !isRecord(value.settings))) {
+    throw new Error(videoStudioMigrationMessages.malformed)
+  }
   const rawSettings = isRecord(value.settings) ? value.settings : {}
   const aspectCandidate = rawSettings.aspect
   const aspect: PersistedWorkflowSequence['aspectRatio'] = (
@@ -195,17 +208,33 @@ function parseMigrationProject(value: unknown): VideoStudioMigrationProject {
     ? rawSettings.captionPosition
     : 'bottom'
 
-  const rawShots = Array.isArray(value.shots) ? value.shots : []
+  const rawShots = value.shots
   if (rawShots.length > MAXIMUM_MIGRATED_SHOTS) {
     throw new Error('视频工程镜头数量超出安全上限')
   }
-  const shots: VideoStudioMigrationShot[] = rawShots.map((entry, index) => {
+  const shots: VideoStudioMigrationShot[] = Array.from(rawShots, (entry, index) => {
     if (!isRecord(entry)) throw new Error(videoStudioMigrationMessages.malformed)
-    const imageAssetId = isRecord(entry.image) ? validAssetId(entry.image.assetId) : undefined
+    // 只接受工作台的嵌套 image。imageAssetId、候选列表、宿主路径与账号字段均不能由调用方补进来。
+    assertFields(entry, [
+      'id', 'prompt', 'caption', 'image', 'seconds', 'clip', 'borrowed', 'trimStart', 'trimEnd',
+      'requestId', 'unconfirmed', 'unrecorded', 'drawing', 'drawError', 'status', 'stage', 'progress', 'delayed', 'error',
+    ])
+    let imageAssetId: string | undefined
+    if (entry.image !== undefined) {
+      if (!isRecord(entry.image)) throw new Error(videoStudioMigrationMessages.malformed)
+      assertFields(entry.image, ['assetId', 'url'])
+      imageAssetId = validAssetId(entry.image.assetId)
+      if (!imageAssetId || (entry.image.url !== undefined && entry.image.url !== `xingmang-asset://image/${imageAssetId}`)) {
+        throw new Error(videoStudioMigrationMessages.malformed)
+      }
+    }
     const clip = parseClipRef(entry.clip)
     const seconds = positiveFinite(entry.seconds, 60)
     const trimStart = nonNegativeFinite(entry.trimStart, 86_400)
     const trimEnd = nonNegativeFinite(entry.trimEnd, 86_400)
+    if ((entry.trimStart !== undefined && trimStart === undefined) || (entry.trimEnd !== undefined && trimEnd === undefined)
+      || (!clip && (trimStart || trimEnd))) throw new Error(`第 ${index + 1} 段的裁剪时间无效，请检查原视频工程`)
+    if (clip && clip.durationSeconds === undefined) throw new Error(`无法确认第 ${index + 1} 段的源时长，请在作品库检查原视频后重试`)
     const requestId = typeof entry.requestId === 'string' && entry.requestId.trim().length > 0
       ? safeNonPathId(entry.requestId, '', 160) || undefined
       : undefined
@@ -226,19 +255,18 @@ function parseMigrationProject(value: unknown): VideoStudioMigrationProject {
   })
 
   let music: VideoStudioMigrationMusic | undefined
-  if (isRecord(value.music)) {
-    const musicAssetId = validAssetId(value.music.assetId)
-    if (musicAssetId) {
-      const clipSound = value.music.clipSound === 'quiet' || value.music.clipSound === 'off'
-        ? value.music.clipSound
-        : 'normal'
-      const durationSeconds = positiveFinite(value.music.durationSeconds, 86_400)
-      music = {
-        assetId: musicAssetId,
-        name: safeNonPathLabel(cleanSingleLineText(value.music.name, 160), '背景音乐', 160),
-        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
-        clipSound,
-      }
+  if (value.music !== undefined) {
+    if (!isRecord(value.music)) throw new Error(videoStudioMigrationMessages.malformed)
+    assertFields(value.music, ['assetId', 'name', 'durationSeconds', 'clipSound'])
+    const assetId = validAssetId(value.music.assetId)
+    if (!assetId) throw new Error(videoStudioMigrationMessages.malformed)
+    const durationSeconds = positiveFinite(value.music.durationSeconds, 86_400)
+    if (!durationSeconds) throw new Error('无法确认配乐时长，请在作品库检查配乐后重试')
+    music = {
+      assetId,
+      name: safeNonPathLabel(cleanSingleLineText(value.music.name, 160), '背景音乐', 160),
+      durationSeconds,
+      clipSound: value.music.clipSound === 'quiet' || value.music.clipSound === 'off' ? value.music.clipSound : 'normal',
     }
   }
 
@@ -269,7 +297,7 @@ function parseMigrationProject(value: unknown): VideoStudioMigrationProject {
   }
 }
 
-export function parseOpenVideoProjectInCanvasInput(value: unknown): OpenVideoProjectInCanvasInput {
+export function parseOpenVideoProjectInCanvasInput(value: unknown): ParsedVideoProjectInput {
   if (!isRecord(value)) throw new Error(videoStudioMigrationMessages.malformed)
   const keys = Object.keys(value)
   if (keys.some((key) => key !== 'projectKey' && key !== 'name' && key !== 'project')) {
@@ -311,16 +339,16 @@ function musicTrackGain(clipSound: VideoStudioMigrationMusic['clipSound']): numb
   return 0.3
 }
 
-/**
- * 纯函数：将 0.2.25–0.2.27 video-studio v1 工程无损转换为合法 PersistedWorkflowV2。
- * 强制保留 requestId、unconfirmed、unrecorded、borrowed、trimStart/trimEnd、music.assetId、exported.assetId，
- * 并由 parseCanvasProjectWorkflow 复核 100% 合规。
- */
-export function convertVideoStudioProjectToCanvasWorkflow(
-  rawProject: unknown,
-  rawName: string,
-): ConvertedVideoStudioWorkflow {
-  const project = parseMigrationProject(rawProject)
+export function convertVideoStudioProjectToCanvasWorkflow(rawProject: unknown, rawName: string): ConvertedVideoStudioWorkflow {
+  return buildVideoStudioWorkflow(parseMigrationProject(rawProject), rawName)
+}
+
+// 去掉二进制浮点相减产生的尾差。保留源的真实出点，不把短片段延长到任意的最小时长。
+function cutSeconds(seconds: number): number {
+  return Number(seconds.toFixed(9))
+}
+
+function buildVideoStudioWorkflow(project: VideoStudioMigrationProject, rawName: string): ConvertedVideoStudioWorkflow {
   const projectName = cleanSingleLineText(rawName, MAXIMUM_PROJECT_NAME_LENGTH) || project.title || '视频工程'
   const sequenceName = safeNonPathLabel(projectName, '主序列', MAXIMUM_PROJECT_NAME_LENGTH)
 
@@ -365,7 +393,7 @@ export function convertVideoStudioProjectToCanvasWorkflow(
         source: imageNodeId,
         sourceHandle: 'out:image',
         target: videoNodeId,
-        targetHandle: 'in:image',
+        targetHandle: 'in:images',
       })
     }
 
@@ -386,6 +414,7 @@ export function convertVideoStudioProjectToCanvasWorkflow(
       settings: nodeSettings,
     }
     if (shot.clip) {
+      videoData.candidateAssetIds = [shot.clip.assetId]
       videoData.result = {
         kind: 'video',
         assetId: shot.clip.assetId,
@@ -409,10 +438,12 @@ export function convertVideoStudioProjectToCanvasWorkflow(
     if (usedClipIds.has(clipId)) clipId = `clip-${shotNumber}-${usedClipIds.size + 1}`
     usedClipIds.add(clipId)
 
-    const sourceDuration = shot.clip?.durationSeconds ?? seconds
+    const sourceDuration = shot.clip?.durationSeconds
     const trimInSeconds = shot.trimStart ?? 0
-    const trimOutSeconds = shot.trimEnd ?? 0
-    const durationSeconds = Math.max(0.5, Number((sourceDuration - trimInSeconds - trimOutSeconds).toFixed(3)))
+    // 旧工作台记录从末尾去掉的长度，画布记录源上的绝对出点。未生成的镜头只占一个计划时段。
+    const trimOutSeconds = shot.trimEnd ? cutSeconds((sourceDuration ?? 0) - shot.trimEnd) : sourceDuration ?? seconds
+    const durationSeconds = cutSeconds(trimOutSeconds - trimInSeconds)
+    if (durationSeconds < 0.2) throw new Error(`第 ${shotNumber} 段裁剪后不足 0.2 秒，请在原视频工程中调整裁剪`)
     const isLast = index === shotCount - 1
     const transitionOut: PersistedTimelineClip['transitionOut'] = !isLast && project.settings.transition === 'fade'
       ? { kind: 'dissolve', durationSeconds: 0.5 }
@@ -426,9 +457,9 @@ export function convertVideoStudioProjectToCanvasWorkflow(
       ...(shot.clip ? { assetId: shot.clip.assetId } : {}),
       mediaKind: 'video',
       label: `镜头 ${shotNumber}`,
-      startSeconds: Number(cursorSeconds.toFixed(3)),
+      startSeconds: cursorSeconds,
       durationSeconds,
-      sourceDurationSeconds: Number(sourceDuration.toFixed(3)),
+      ...(sourceDuration !== undefined ? { sourceDurationSeconds: sourceDuration } : {}),
       trimInSeconds,
       trimOutSeconds,
       linkMode: 'slot-preserving',
@@ -454,7 +485,7 @@ export function convertVideoStudioProjectToCanvasWorkflow(
       })
     }
 
-    cursorSeconds += durationSeconds
+    cursorSeconds = cutSeconds(cursorSeconds + durationSeconds)
   }
 
   const audioClips: PersistedTimelineAudioClip[] = []
@@ -471,7 +502,7 @@ export function convertVideoStudioProjectToCanvasWorkflow(
           kind: 'audio',
           assetId: project.music.assetId,
           localUrl: `xingmang-asset://audio/${project.music.assetId}`,
-          ...(project.music.durationSeconds !== undefined ? { durationSeconds: project.music.durationSeconds } : {}),
+          durationSeconds: project.music.durationSeconds,
         },
         settings: { title: project.music.name },
       },
@@ -482,7 +513,7 @@ export function convertVideoStudioProjectToCanvasWorkflow(
       assetId: project.music.assetId,
       label: project.music.name,
       startSeconds: 0,
-      durationSeconds: Number(Math.max(1, project.music.durationSeconds ?? (cursorSeconds || project.settings.secondsPerShot)).toFixed(3)),
+      durationSeconds: project.music.durationSeconds,
       trimInSeconds: 0,
       gain: musicTrackGain(project.music.clipSound),
       muted: false,
@@ -521,7 +552,7 @@ export function convertVideoStudioProjectToCanvasWorkflow(
   }
 
   const content = JSON.stringify(workflow)
-  // 自校验：确保任何老工程转换结果 100% 通过主进程白名单校验器。
+  // 落盘前再走画布自己的持久化白名单。
   const verified = parseCanvasProjectWorkflow(content)
   return {
     content,
@@ -531,14 +562,33 @@ export function convertVideoStudioProjectToCanvasWorkflow(
   }
 }
 
-/**
- * 主窗口「在创作工坊中打开」通道执行器：
- * 把指定 video-studio 工程无损转存为新的画布项目并打开画布窗口，绝不删改原 video-studio 文件或 localStorage。
- */
 export function createVideoStudioToCanvasOpener(options: VideoStudioToCanvasOpenerOptions): VideoStudioToCanvasOpener {
-  return async function openVideoProjectInCanvas(userId, input) {
-    const parsed = parseOpenVideoProjectInCanvasInput(input)
-    const converted = convertVideoStudioProjectToCanvasWorkflow(parsed.project, parsed.name)
+  function assertCurrent(): void {
+    if (!options.isCurrent()) throw new Error('账号已切换，请重新打开原工程')
+  }
+
+  return async function openVideoProjectInCanvas(userId, parsed) {
+    assertCurrent()
+    const converted = buildVideoStudioWorkflow(parsed.project, parsed.name)
+    const verified = new Set<string>()
+    async function requireOwned(kind: 'image' | 'video' | 'audio', assetId: string): Promise<void> {
+      const key = kind + assetId
+      if (verified.has(key)) return
+      assertCurrent()
+      try {
+        await options.assets.resolveOwnedFilePath(userId, assetId, kind)
+      } catch {
+        throw new Error('当前账号的作品库中找不到工程引用的素材，请检查后重试')
+      }
+      verified.add(key)
+    }
+    for (const shot of parsed.project.shots) {
+      if (shot.imageAssetId) await requireOwned('image', shot.imageAssetId)
+      if (shot.clip) await requireOwned('video', shot.clip.assetId)
+    }
+    if (parsed.project.music) await requireOwned('audio', parsed.project.music.assetId)
+    if (parsed.project.exported) await requireOwned('video', parsed.project.exported.assetId)
+    assertCurrent()
 
     let directory: string
     try {
@@ -551,7 +601,9 @@ export function createVideoStudioToCanvasOpener(options: VideoStudioToCanvasOpen
     try {
       const created = await options.projects.create(userId, parsed.name, directory)
       createdProjectId = created.project.id
+      assertCurrent()
       const saved = await options.projects.save(userId, created.project.id, converted.content)
+      assertCurrent()
       const opened = await options.openCanvasProject(saved.id)
       return {
         projectId: saved.id,

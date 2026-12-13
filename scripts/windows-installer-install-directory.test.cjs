@@ -373,15 +373,12 @@ test('an old uninstaller that gives up gets a Chinese retry dialog instead of th
   assert.match(cancel, /^\s*SetErrorLevel 2\n\s*Quit\n\s*$/)
 })
 
-test('retrying force-closes the app by absolute path, leaves its terminal windows alone and runs the old uninstaller again', () => {
+test('retrying never kills a process or its terminal windows and runs the old uninstaller again', () => {
   const handle = bodyOf(readCustomInclude(), 'Function xingmangHandleOldUninstallResult', 'FunctionEnd')
   const retry = handle.slice(handle.indexOf('xingmangOldUninstallRetry:'))
-  const kill = retry.match(/nsExec::Exec `([^`]+)`/)
-  assert.ok(kill, 'the retry does not close the app')
-  // 系统目录里的绝对路径，不查 PATH（I14）；参数全是编译期常量（I1）。
-  assert.equal(kill[1], '"$SYSDIR\\taskkill.exe" /F /IM "${APP_EXECUTABLE_FILENAME}"')
-  // /T 会连星芒打开的命令行窗口一起关掉，那是客户正在用的。
-  assert.doesNotMatch(kill[1], /\/T\b/)
+  // No external command at all, even by absolute path. An image name cannot identify an installation.
+  assert.doesNotMatch(handle, /nsExec::|\bExec(?:Wait|Shell)?\b|System::|nsProcess::|taskkill|\/IM\b|\/T\b|\/F\b/i)
+  assert.deepEqual([...retry.matchAll(/\bCall (\S+)/g)].map(match => match[1]), ['uninstallOldVersion', 'uninstallOldVersion'])
   assert.match(retry, /Push "SHELL_CONTEXT"\n\s*Call uninstallOldVersion\n\s*Goto xingmangOldUninstallCheck\n/)
   // 走回开头再看一遍结果：没起来照常装、成功就往下装、又失败再问。
   assert.ok(handle.indexOf('xingmangOldUninstallCheck:') < handle.indexOf('${If} ${Errors}'))
@@ -395,4 +392,41 @@ test('the upgrade helpers live in the installer half only', () => {
   // 放进卸载程序那一半就是没人调用的函数，-WX 下打包当场失败。
   assert.ok(installerHalf.includes('Function xingmangForgetMissingInstalledEntries'))
   assert.ok(installerHalf.includes('Function xingmangHandleOldUninstallResult'))
+})
+
+test('a failed upgrade explains the actual exit code, safe exit and recovery even in silent mode', () => {
+  const contents = readCustomInclude()
+  const handle = bodyOf(contents, 'Function xingmangHandleOldUninstallResult', 'FunctionEnd')
+  const prompt = handle.match(/MessageBox (MB_RETRYCANCEL[^ ]+) "([^"]+)"/)
+  assert.ok(prompt)
+  for (const flag of ['MB_DEFBUTTON2', 'MB_TOPMOST', 'MB_SETFOREGROUND']) assert.ok(prompt[1].includes(flag))
+  for (const words of ['卸载程序', '$R0', '保存', '星芒项目', '任务', '托盘', '退出', '重试', '取消', '重启', '客服']) {
+    assert.ok(prompt[2].includes(words), words)
+  }
+  assert.match(handle, /DetailPrint "[^"]*代码[^"]*\$R0/)
+  assert.doesNotMatch(handle, /\/SD\b|安全软件|安全防护|360|火绒|电脑管家|没动|照样能用|被别的程序占着/)
+  const remove = bodyOf(contents, 'Function un.xingmangRemoveInstalledFiles', 'FunctionEnd')
+  // Both the legacy and the manifest rollback must still be attempted.
+  assert.equal((remove.match(/Call un\.restoreFiles\n\s*Pop \$R[07]\n\s*Abort "旧版文件/g) ?? []).length, 2)
+  assert.doesNotMatch(remove, /还在运行，或文件被别的程序占用/)
+})
+
+test('a silent or repeated failure always asks again with cancellation as default', () => {
+  const handle = bodyOf(readCustomInclude(), 'Function xingmangHandleOldUninstallResult', 'FunctionEnd')
+  const retry = handle.slice(handle.indexOf('xingmangOldUninstallRetry:'))
+  assert.equal((handle.match(/MessageBox /g) ?? []).length, 1)
+  assert.match(handle, /MB_RETRYCANCEL\|[^\n]*MB_DEFBUTTON2[^\n]*可能会关闭[^\n]* IDRETRY xingmangOldUninstallRetry/)
+  assert.equal((retry.match(/Call uninstallOldVersion\s*Goto xingmangOldUninstallCheck/g) ?? []).length, 2)
+  assert.doesNotMatch(retry, /\b(?:Sleep|SendMessage|PostMessage|FindWindow|SetErrorLevel|Quit)\b/)
+})
+
+test('both installer scopes offer a retry and run only the corresponding old uninstaller', () => {
+  const contents = readCustomInclude()
+  const handle = bodyOf(contents, 'Function xingmangHandleOldUninstallResult', 'FunctionEnd')
+  for (const [macro, key] of [['customUnInstallCheck', 'SHELL_CONTEXT'], ['customUnInstallCheckCurrentUser', 'HKEY_CURRENT_USER']]) {
+    const body = bodyOf(contents, '!macro ' + macro + '\n', '!macroend')
+    assert.ok(body.includes('StrCpy $xingmangOldScope "' + key + '"'))
+    assert.match(body, /Call xingmangHandleOldUninstallResult/)
+  }
+  assert.match(handle, /\$\{If\} \$xingmangOldScope == "HKEY_CURRENT_USER"\s*Push "HKEY_CURRENT_USER"\s*Call uninstallOldVersion\s*Goto xingmangOldUninstallCheck\s*\$\{EndIf\}\s*Push "SHELL_CONTEXT"\s*Call uninstallOldVersion\s*Goto xingmangOldUninstallCheck/)
 })

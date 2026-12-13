@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Check, Info, TriangleAlert, X, XCircle } from 'lucide-react';
+import { Logo } from './brand';
 import { Progress } from './core';
 import { AnimatePresence, MotionRoot, isDocumentReducedMotion, m, readMotionTimeScale, resolveMotionSpring, useInsideMotionRoot, useIsPresent } from './motion';
 import { useUiText, type BaseProps, type Icon, type Tone } from './shared';
@@ -16,8 +17,8 @@ export function Notice({ tone, icon = Info, title, body, actions, onDismiss, pro
 // the toast's own dismiss so it closes only once the action worked; a failed
 // copy leaves the line up for the reader to select by hand.
 export type ToastAction = { label: string; onSelect: (dismiss: () => void) => void };
-export type ToastItem = { id: number; text: string; tone: Tone; action?: ToastAction };
-const ToastContext = createContext<{ show: (text: string, tone?: Tone, action?: ToastAction) => void }>({ show: () => undefined });
+export type ToastItem = { id: number; text: string; tone: Tone; action?: ToastAction; mark?: 'linked' };
+const ToastContext = createContext<{ show: (text: string, tone?: Tone, action?: ToastAction, mark?: ToastItem['mark']) => void }>({ show: () => undefined });
 /** Same-copy toast deduplication: replace an active identical toast and reset its countdown while capping unique items to max (3). */
 export function enqueueToast(current: readonly ToastItem[], next: ToastItem, max = 3): ToastItem[] {
   const deduped = current.filter(
@@ -48,9 +49,9 @@ export function ToastProvider({ children, testId }: BaseProps & { children: Reac
   const itemsCountRef = useRef(0);
   const latestIdRef = useRef<number | null>(null);
   itemsCountRef.current = items.length;
-  const show = useCallback((text: string, tone: Tone = 'neutral', action?: ToastAction) => {
+  const show = useCallback((text: string, tone: Tone = 'neutral', action?: ToastAction, mark?: ToastItem['mark']) => {
     const id = ++sequence.current;
-    setItems(current => enqueueToast(current, { id, text, tone, action }));
+    setItems(current => enqueueToast(current, { id, text, tone, action, mark }));
   }, []);
   const dismiss = useCallback((id: number) => {
     setItems(current => current.filter(item => item.id !== id));
@@ -98,6 +99,7 @@ export function ToastProvider({ children, testId }: BaseProps & { children: Reac
               text={item.text}
               tone={item.tone}
               action={item.action}
+              mark={item.mark}
               onDismiss={dismiss}
             />
           ))}
@@ -109,7 +111,7 @@ export function ToastProvider({ children, testId }: BaseProps & { children: Reac
 }
 // Each toast owns its countdown so hovering one pauses only that one; the
 // remaining time survives the pause instead of restarting from the full length.
-function TimedToast({ id, text, tone, action, onDismiss }: { id: number; text: string; tone: Tone; action?: ToastAction; onDismiss: (id: number) => void }) {
+function TimedToast({ id, text, tone, action, mark, onDismiss }: ToastItem & { onDismiss: (id: number) => void }) {
   const isPresent = useIsPresent();
   const [paused, setPaused] = useState(false);
   const remaining = useRef(toastDurationMs(text, tone, Boolean(action)));
@@ -132,17 +134,17 @@ function TimedToast({ id, text, tone, action, onDismiss }: { id: number; text: s
     : { duration: 0.14 * scale, ease: [0.4, 0, 1, 1] as const };
   const t = useUiText();
   const Mark = tone === 'ok' ? Check : tone === 'warn' || tone === 'bad' ? TriangleAlert : Info;
-  // Keep initial x=0, scale=1, y=8 so frame 0 hugs the 16px right edge and clears the status bar.
+  // Enter without shifting the underlying page or taking focus.
   return (
     <m.div
       layout="position"
       className={'xm-toast xm-tone-' + tone + (isPresent ? '' : ' is-exiting')}
       role={isPresent ? 'status' : undefined}
       aria-hidden={!isPresent || undefined}
-      style={{ transformOrigin: 'right bottom' }}
-      initial={reduced ? { opacity: 1, y: 0 } : { opacity: 0, y: 8 }}
+      style={{ transformOrigin: 'center top' }}
+      initial={reduced ? { opacity: 1, y: 0 } : { opacity: 0, y: -5 }}
       animate={{ opacity: 1, y: 0 }}
-      exit={reduced ? { opacity: 0, transition: { duration: 0 } } : { opacity: 0, y: 4, scale: 0.97, transition: exitTransition }}
+      exit={reduced ? { opacity: 0, transition: { duration: 0 } } : { opacity: 0, y: -3, scale: 0.99, transition: exitTransition }}
       transition={{
         layout: spring,
         y: spring,
@@ -153,7 +155,9 @@ function TimedToast({ id, text, tone, action, onDismiss }: { id: number; text: s
       onFocus={() => setPaused(true)}
       onBlur={() => setPaused(false)}
     >
-      <Mark size={15} strokeWidth={2.3} aria-hidden="true" />
+      {mark === 'linked' && tone === 'ok'
+        ? <span className="xm-toast-linked" aria-hidden="true"><Logo kind="symbol" height={22} /><Check size={13} strokeWidth={3} /></span>
+        : <Mark size={15} strokeWidth={2.3} aria-hidden="true" />}
       <span>{text}</span>
       {action && (
         <button className="xm-toast-action" onClick={() => action.onSelect(dismissSelf)} type="button">

@@ -10,7 +10,7 @@ const stageText: Record<Exclude<InstallProgressStage, 'raw-output'>, string> = {
   'switch-route': '当前下载线路不稳定，已切换线路继续安装…',
   verify: '正在校验下载文件的完整性…',
   install: '正在装到电脑上…',
-  'final-check': '安装完成，正在进行最终检查…',
+  'final-check': '正在进行最终检查…',
 }
 
 export function formatWaitedDuration(elapsedMs: number): string {

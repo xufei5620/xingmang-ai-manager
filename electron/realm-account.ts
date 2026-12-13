@@ -46,7 +46,7 @@ export interface RealmSessionBackend {
 
 export type RealmErrorCode = 'INVALID' | 'UNSUPPORTED' | 'DISABLED' | 'BUSY' | 'STALE' | 'SIGNED_OUT'
   | 'STORAGE' | 'SAVED_EXPIRED' | 'ACCOUNT_LIMIT' | 'NETWORK' | 'UNAVAILABLE' | 'TIMEOUT' | 'ABORTED' | 'UNAUTHORIZED' | 'LOGIN_REJECTED' | 'TWO_FACTOR_REQUIRED' | 'PROTOCOL'
-  | 'OTHER_PACKAGE'
+  | 'OTHER_PACKAGE' | 'FORBIDDEN' | 'RATE_LIMITED'
 
 const messages: Record<RealmErrorCode, string> = {
   INVALID: '账号参数无效', UNSUPPORTED: '当前账号暂不支持此功能', DISABLED: '当前账号服务尚未启用',
@@ -62,6 +62,7 @@ const messages: Record<RealmErrorCode, string> = {
   NETWORK: '账号服务请求失败，请重试',
   UNAVAILABLE: networkFailureMessages.serviceUnavailable,
   TIMEOUT: '账号服务请求超时', ABORTED: '操作已取消', UNAUTHORIZED: '登录已失效，请重新登录',
+  FORBIDDEN: '当前账号无权读取订阅或分组', RATE_LIMITED: '查询过于频繁，请稍后重试',
   LOGIN_REJECTED: '账号或密码错误，请检查后重试',
   TWO_FACTOR_REQUIRED: '此账号需要双重验证，请先在官方网站完成验证', PROTOCOL: '账号服务响应格式不兼容',
   // 两套包各认一种账号（package-site.ts）。界面上本来就不给登另一种账号的入口，走到这里说明入参被改过或界面没跟上，

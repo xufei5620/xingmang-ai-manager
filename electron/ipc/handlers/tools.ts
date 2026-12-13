@@ -7,6 +7,7 @@ import { runWhenOn } from '../../remote-feature-gate'
 import { toolInstallOffMessage } from '../../remote-features'
 import { parseNodeRuntimeInstallRequest, parseWindowsRestartOptions } from '../parsers/system'
 import { parseCliInstallVersion, parseCliUninstallOptions, parseCodexDesktopLocale } from '../parsers/tools'
+import type { ToolUninstallResult } from '../../system-service'
 import type { IpcHandlerContext } from './context'
 
 export function registerToolHandlers(ctx: IpcHandlerContext): void {
@@ -70,9 +71,10 @@ export function registerToolHandlers(ctx: IpcHandlerContext): void {
       throw error
     }
   })
-  registerTrustedHandler('cli:install', async (event, provider: unknown, version: unknown) => {
+  registerTrustedHandler('cli:install', async (event, provider: unknown, version: unknown, replace: unknown) => {
     if (!isActiveProviderId(provider)) throw new Error('未知的 CLI 类型')
     const requestedVersion = parseCliInstallVersion(version)
+    if (replace !== undefined && (replace !== true || provider !== 'claude' || !requestedVersion)) throw new Error('换装请求无效')
     const providerName = cliCatalog[provider].name
     await options.remoteFeatures?.assertOn(`install:${provider}`, toolInstallOffMessage(providerName))
     await assertInstallAccount(provider)
@@ -81,8 +83,11 @@ export function registerToolHandlers(ctx: IpcHandlerContext): void {
       ...(requestedVersion ? { requestedVersion } : {}),
     })
     try {
-      await service.installCli(provider, event.sender, requestedVersion)
+      let removed: ToolUninstallResult | undefined
+      if (replace) await service.installCli(provider, event.sender, requestedVersion, result => { removed = result })
+      else await service.installCli(provider, event.sender, requestedVersion)
       options.runtimeLog.log('info', 'maintenance', 'cli.install.completed', `${providerName} 安装或更新完成`, { provider })
+      return removed
     } catch (error) {
       // 用户按的取消不是故障,记成 info,免得诊断导出里一片红。
       if (isInstallCancelledError(error)) {

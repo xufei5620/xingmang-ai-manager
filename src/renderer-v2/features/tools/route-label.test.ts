@@ -32,18 +32,18 @@ describe('toolRouteHomeTexts', () => {
   })
 
   it('explains an outage by its cause and says first when the app itself still connects', () => {
-    expect(toolRouteHomeTexts({ outage: { id: 1, reason: 'certificate', appReachable: false } }, 0).outage)
+    expect(toolRouteHomeTexts({ outage: { id: 1, reason: 'certificate', appReachable: false } }, 1).outage)
       .toBe('当前网络正在拦截星芒的加密连接（证书已被替换），AI 工具暂时无法连接。请切换网络（如手机热点）后重试；公司或学校网络请联系网络管理员。')
-    expect(toolRouteHomeTexts({ outage: { id: 1, reason: 'dns', appReachable: true } }, 0).outage)
-      .toBe('星芒服务连接正常。本机暂时无法解析星芒的地址，AI 工具无法连接。请切换网络后重试。')
+    expect(toolRouteHomeTexts({ outage: { id: 1, reason: 'dns', appReachable: true } }, 1).outage)
+      .toBe('管理工具已连上星芒。本机暂时无法解析 AI 工具线路的地址，AI 工具无法连接。请切换网络后重试。')
     for (const reason of ['reset', 'unreachable'] as const) {
-      expect(toolRouteHomeTexts({ outage: { id: 1, reason, appReachable: false } }, 0).outage)
-        .toBe('当前网络阻断了星芒的连接，AI 工具暂时无法连接。请切换网络（如手机热点）后重试。')
+      expect(toolRouteHomeTexts({ outage: { id: 1, reason, appReachable: false } }, 1).outage)
+        .toBe('AI 工具线路暂时连不上。请重新检测，或换个网络再试。')
     }
   })
 
   it('tells the customer to change DNS when the address itself was pointed elsewhere', () => {
-    expect(toolRouteHomeTexts({ outage: { id: 1, reason: 'hijack', appReachable: false } }, 0).outage)
+    expect(toolRouteHomeTexts({ outage: { id: 1, reason: 'hijack', appReachable: false } }, 1).outage)
       .toBe('本机使用的 DNS（域名解析服务）返回了错误的星芒地址，AI 工具暂时无法连接。请将 DNS 改为 223.5.5.5 和 119.29.29.29，或切换网络（如手机热点）后重试。')
   })
 
@@ -61,4 +61,10 @@ describe('toolRouteHomeTexts', () => {
     expect(shown).toBe('当前网络将星芒线路1的地址解析到了其他位置，已自动改用线路2，不影响使用。星芒不会修改本机的任何设置。')
     expect(shown).not.toMatch(/DNS|洛杉矶|CF/)
   })
+})
+
+it('drops expired and future outage evidence including app reachability', () => {
+  const outage = { id: 10, reason: 'unreachable' as const, appReachable: true }
+  expect(toolRouteHomeTexts({ outage }, 11).outage).toBe('管理工具已连上星芒，AI 工具线路暂时连不上。请重新检测，或换个网络再试。')
+  for (const now of [9, 10 + 30 * 60_000]) expect(toolRouteHomeTexts({ outage }, now)).toEqual({})
 })

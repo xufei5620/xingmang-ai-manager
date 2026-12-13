@@ -54,6 +54,7 @@ import {
   codexFullAccessTemplateRevision,
   codexModelCatalogTargetUsable,
   codexOfficialAliasPending,
+  codexWorkspaceModelOverride,
   fillRelayTemplateDefaults,
   applyClaudeToggle,
   type ClaudeToggle,
@@ -61,6 +62,7 @@ import {
   inspectCodexModelCatalogOnDisk,
   inspectManagedCliHookParts,
   inspectManagedCliHookTargets,
+  inspectOfficialLogin,
   inspectRetiredGeminiIntegrations,
   managedGlobalResponseLanguagePresent,
   type NativeConfigInspection,
@@ -85,7 +87,7 @@ import {
 } from './config-files'
 import { type EditorId, ensureEditorClaudeLoginPromptDisabled } from './editor-claude-login-prompt'
 import type { MacosCodexAppInspection } from './macos-codex-app'
-import { isReplacedManagedKey, type StoredManagedCliKey } from './managed-cli-key-store'
+import { isReplacedManagedKey, managedKeyDigest, type StoredManagedCliKey } from './managed-cli-key-store'
 import {
   type RelayEndpointId,
   relayProviderBaseUrlEquals,
@@ -101,7 +103,7 @@ import {
   replaceRemovedCliHooks,
 } from './removed-cli-hooks'
 import { emptyRunningToolsReport, type RunningToolsReport } from './running-tools'
-import type { AppConfigSummary, CodexDeepSeekSavePayload, CodexReadinessStatus, ConfigSavePayload, ToolStatus } from './system-service'
+import type { AccountConfigWrite, AppConfigSummary, CodexDeepSeekSavePayload, CodexReadinessStatus, ConfigSavePayload, ToolStatus } from './system-service'
 import { checkDeepSeekKey, DeepSeekKeyCheckError } from './deepseek-key-check'
 import { deepSeekKeyMessages, type DeepSeekKeyCheckResult, isDeepSeekCodexModel, normalizeDeepSeekKey } from './deepseek-platform'
 import type { ClaudeToggleResult } from './ipc-contract'
@@ -311,9 +313,11 @@ export function createCachedProbe<T>(probe: () => Promise<T>, ttlMs: number, now
 
 /** config:get 每次要从磁盘读的那几样，几秒内接着用（config-read-cache.ts）。 */
 interface ConfigFileReads {
+  workspaceModelOverride: boolean
   routeRecords: ToolRouteFollowState['providers']
   providers: Record<ProviderId, {
     current: NativeConfigInspection
+    officialLoginPresent?: boolean | null
     hooks: { stale: boolean; shellChanged: boolean; missing: boolean } | null
     ownership: ToolConfigOwnership
   }>
@@ -444,7 +448,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     const owner = serviceOptions.getExternalClientAccountId?.() ?? null
     const ccSwitchInstalled = inspectCcSwitchInstalled(providerRoots.userHome)
     const rememberedWorkspace = rememberedWorkspaceFor(stored.workspace)
-    const { routeRecords, providers } = readConfigFiles(previewOnboarding, owner)
+    const { routeRecords, providers, workspaceModelOverride } = readConfigFiles(previewOnboarding, owner, rememberedWorkspace)
     const result = {
       workspace: stored.workspace,
       ...(rememberedWorkspace ? { rememberedWorkspace } : {}),
@@ -452,9 +456,11 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       ...(rememberedWorkspace && stored.workspaceChosenAt !== undefined ? { rememberedWorkspaceChosenAt: stored.workspaceChosenAt } : {}),
       providers: Object.fromEntries(
         providerIds.map((id) => {
-          const { current, hooks, ownership } = providers[id]
+          const { current, hooks, ownership, officialLoginPresent } = providers[id]
           return [id, {
             ...toNativeConfigSummary(current),
+            ...(officialLoginPresent !== undefined ? { officialLoginPresent } : {}),
+            ...(id === 'codex' && workspaceModelOverride ? { workspaceModelOverride: true } : {}),
             configurationOwnership: ownership,
             configurationAccountMatched: Boolean(owner) && current.hasApiKey && current.matchesRelay
               && cachedKeys.some((entry) => entry.provider === id && entry.key === current.apiKey),
@@ -493,26 +499,36 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     return result
   }
 
-  function readConfigFiles(previewOnboarding: boolean, owner: string | null): ConfigFileReads {
+  function readConfigFiles(previewOnboarding: boolean, owner: string | null, workspace: string | null): ConfigFileReads {
     // 读的结果跟着这几样变：引导预览不看钩子，来源要比对账号，「是不是当前线路」要比对站点地址。
-    const key = JSON.stringify([previewOnboarding, owner, activeRelaySite().providerBaseUrls])
+    // 同站同账号重新登录也要重读，上一轮为 Grok 登记画图工具时核过的安装原件只在那次登录有效。
+    const key = JSON.stringify([previewOnboarding, owner, serviceOptions.getExternalClientRevision?.(), workspace, activeRelaySite().providerBaseUrls])
     // 各家的配置文件夹也盯着：多了、少了一份文件（官方登录写出 auth.json、挪开一份），文件夹本身就变了。
     const watched = providerIds.flatMap((id) => {
       const paths = providerConfigPaths(id, providerRoots)
       return [path.dirname(paths[0]), ...paths]
     })
+    if (!previewOnboarding) watched.push(path.join(providerRoots.userHome, '.claude.json'), path.join(path.dirname(providerConfigPaths('claude', providerRoots)[0]), '.credentials.json'))
     // 看配置和看钩子读的是同一份文件，这一整遍只读一遍。
     return configReads.read(key, watched, () => withRecordedConfigReads(() => ({
       routeRecords: toolRouteFollow.read().providers,
+      workspaceModelOverride: !previewOnboarding && !!workspace && codexWorkspaceModelOverride(providerRoots, workspace, platform),
       providers: Object.fromEntries(providerIds.map((id) => {
         const current = inspectNativeProviderConfig(id)
         return [id, {
           current,
+          // 只在可能走官方来源时读取登录迹象，避免每次检测已配置的中转都解析会话记录。
+          officialLoginPresent: id === 'claude' && !previewOnboarding && !current.hasApiKey && !current.actualBaseUrl ? inspectClaudeLogin() : undefined,
           hooks: previewOnboarding ? null : managedCliHooksState(id),
           ownership: configOwnership.read(id, current, owner),
         }]
       })) as ConfigFileReads['providers'],
     })))
+  }
+
+  function inspectClaudeLogin(): boolean | null {
+    try { return inspectOfficialLogin('claude', providerRoots) }
+    catch { return null }
   }
 
   function inspectCodexReadiness(previewOnboarding: boolean): CodexReadinessStatus {
@@ -1222,7 +1238,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     payload: ConfigSavePayload,
     previewOnboarding: boolean,
     assertBeforeWrite?: () => void,
-    ownership?: { source: 'account'; automatic: boolean },
+    ownership?: AccountConfigWrite,
   ) {
     const owner = serviceOptions.getExternalClientAccountId?.() ?? null
     const assertOwner = () => {
@@ -1234,11 +1250,20 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       assertOwner()
       if (ownership?.source === 'account' && !owner) throw new Error('请先登录账号再配置账号密钥')
       const before = inspectNativeProviderConfig(payload.provider)
+      if (before.configurationConflict && payload.mode === 'merge') throw new Error(before.configurationConflict)
       const previousOwnership = configOwnership.read(payload.provider, before, owner)
+      // 排队期间用户可能改选了同账号另一把密钥。写临时来源标记前核对，之后由 assertUnchanged 守住同一份文件。
+      if (ownership?.replacedKeyDigests && (previousOwnership !== 'account' || !before.apiKey
+        || !ownership.replacedKeyDigests.includes(managedKeyDigest(before.apiKey)))) {
+        throw new Error('工具连接来源已变化，请重新核对')
+      }
       // `changed`（我们写过、之后被改动）同样不在放行之列：自动写入永远不覆盖
       // 用户或工具自己改出来的配置，首页只会提示，改不改由用户点。
       const shadowRepair = ownership?.automatic === true && permitsShadowedCodexRepair(payload.provider, before, previousOwnership, payload.apiKey)
-      if (ownership?.automatic && previousOwnership !== 'account' && previousOwnership !== 'missing' && !shadowRepair) {
+      // 自定义地址、额外凭据等不会全部写进旧版归属记录。以眼下生效的来源为准，在询问型号前停止。
+      const foreign = before.codexCustomProvider || before.claudeCustomCredential || before.codexAuthMode === 'chatgpt'
+        || (before.hasApiKey && !before.matchesRelay)
+      if (ownership?.automatic && (foreign || (previousOwnership !== 'account' && previousOwnership !== 'missing' && !shadowRepair))) {
         throw new Error('已有工具配置的来源未经确认，已保留原配置；请在工具配置中明确选择账号密钥')
       }
       if (ownership?.automatic && store.read().officialProviders?.includes(payload.provider)) {

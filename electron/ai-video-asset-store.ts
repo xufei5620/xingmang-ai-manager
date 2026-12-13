@@ -60,7 +60,7 @@ export interface AiVideoComposedWriteSession {
   readonly maximumBytes: number
   readonly maximumChunkBytes: number
   writeChunk(position: number, chunk: Uint8Array | Buffer): Promise<AiVideoComposedWriteChunkResult>
-  finish(): Promise<AiStoredVideoAsset>
+  finish(assertCurrent?: () => void): Promise<AiStoredVideoAsset>
   abort(): Promise<void>
 }
 
@@ -465,7 +465,7 @@ export class AiVideoAssetStore {
           return { writtenBytes: buffer.length, totalBytes }
         })
       },
-      finish(): Promise<AiStoredVideoAsset> {
+      finish(assertCurrent?: () => void): Promise<AiStoredVideoAsset> {
         return enqueue(async () => {
           if (settled || !handle) throw new Error('视频导出会话已结束')
           settled = true
@@ -481,6 +481,8 @@ export class AiVideoAssetStore {
             const active = handle
             handle = null
             await active.close()
+            // Validation and sync may outlive the initiating canvas project.
+            assertCurrent?.()
             assertNoReparseComponents(directory, FILE_LABEL)
             await fs.promises.link(temporaryPath, filePath)
             linked = true

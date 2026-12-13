@@ -55,7 +55,9 @@ async function openUsageDetails(page) {
 }
 
 test('Sub2API subscriptions show independent quotas and never offer unsupported writes or tasks', async () => {
-  const page = await fixture('page=account&sub2apiReliability=1&subscriptionExternal=1')
+  // 套餐的有效期是夹具里固定的 2026 年 9 月，核对进行中的额度窗口也用这段时间。
+  const page = await fixture('page=account&sub2apiReliability=1&subscriptionExternal=1',
+    next => next.clock.setFixedTime(new Date('2026-09-12T04:00:01Z')))
   try {
     // 用量账单里没有「生成任务」这一节。
     await page.getByRole('tab', { name: '用量账单', exact: true }).click()
@@ -231,7 +233,11 @@ test('the usage range drives the stats, one bar per local day or week and the ca
     // 调用明细跟着同一段时间查。
     await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls || '[]').some((call) => call.name === 'query-usage'))
     assert.equal((await lastUsage()).startTimestamp, midnight)
-    await page.getByTestId('account-usage-section').getByText('该时间段暂无调用', { exact: true }).waitFor()
+    // 汇总已有 77 次请求，明细还没查到。不能把这两项相互矛盾的返回说成没有调用。
+    const details = page.getByTestId('account-usage-section')
+    await details.getByText('暂未查到调用明细', { exact: true }).waitFor()
+    await details.getByText('汇总已有用量，明细可能稍后更新。请稍后刷新。', { exact: true }).waitFor()
+    assert.equal(await details.getByText('该时间段暂无调用', { exact: true }).count(), 0)
 
     const range = page.getByRole('group', { name: '统计时间' })
     await range.getByRole('button', { name: '24 小时', exact: true }).click()
@@ -329,6 +335,26 @@ test('account views distinguish summary-only, failed reads and valid empty resul
   }
 })
 
+test('cached input is billed once and incomplete arithmetic never replaces the service total', async () => {
+  for (const kind of ['tiered', 'legacy', 'missing', 'sub2-missing']) {
+    const page = await fixture(`page=account&usageDetail=${kind}`)
+    try {
+      const dialog = await openUsageDetails(page)
+      const text = await dialog.locator('section[aria-label="计费明细"]').innerText()
+      assert.doesNotMatch(text, /368,531 Token ×/)
+      if (kind === 'tiered') {
+        assert.match(text, /未缓存输入\s*531 Token × \$25 \/ 百万\s*\$0\.013275/)
+        assert.match(text, /缓存读取\s*368,000 Token × \$2 \/ 百万\s*\$0\.7360/)
+        assert.match(text, /输出\s*311 Token × \$75 \/ 百万\s*\$0\.023325/)
+        assert.match(text, /合计\s*\$0\.7726/)
+      } else {
+        assert.doesNotMatch(text, /Token ×/)
+        assert.match(text, kind === 'sub2-missing' ? /合计\s*未提供/ : /合计\s*\$0\.7726/)
+      }
+    } finally { await page.close() }
+  }
+})
+
 test('usage details include request metadata, token counts, exact billed cost and the matched dynamic price tier', async () => {
   await fs.mkdir(path.resolve('artifacts/usage-details'), { recursive: true })
   for (const theme of ['light', 'dark']) {
@@ -341,7 +367,7 @@ test('usage details include request metadata, token counts, exact billed cost an
       assert.match(summary, /xingmang-desktop-codex[\s\S]*GPT-中转\/订阅，倍率 1×[\s\S]*16 秒[\s\S]*4\.8 秒[\s\S]*xhigh/)
       assert.match(summary, /输入 Token\s*368,531[\s\S]*输出 Token\s*311[\s\S]*缓存读取\s*368,000/)
       const billing = dialog.locator('section[aria-label="计费明细"]')
-      for (const expected of ['动态计费', 'long', '368,531 Token × $25 / 百万', '311 Token × $75 / 百万', '$2/M', '1×', '$0.7726']) assert.ok((await billing.innerText()).includes(expected), expected)
+      for (const expected of ['动态计费', 'long', '531 Token × $25 / 百万', '368,000 Token × $2 / 百万', '311 Token × $75 / 百万', '$2/M', '1×', '$0.7726']) assert.ok((await billing.innerText()).includes(expected), expected)
       const table = dialog.getByRole('table')
       assert.equal(await table.locator('tbody tr').count(), 2)
       assert.equal(await table.locator('.is-matched').count(), 1)
@@ -366,8 +392,9 @@ test('usage details retain ordinary cache prices and distinguish missing prices 
       const billing = dialog.locator('section[aria-label="计费明细"]')
       const text = await dialog.innerText()
       if (kind === 'legacy') {
-        // 输入、输出的单价写在下面那两行里：「N Token × $3 / 百万」。
-        assert.match(await billing.innerText(), /按 Token 计费[\s\S]*\$0\.3\/M[\s\S]*用户专属倍率\s*0\.5×[\s\S]*输入\s*[\d,]+ Token × \$3 \/ 百万[\s\S]*输出\s*[\d,]+ Token × \$15 \/ 百万/)
+        // 这条历史记录含两种缓存写入，现有单价与合计无法核平。可查看报价，但不能列成扣费算式。
+        assert.match(await billing.innerText(), /按 Token 计费[\s\S]*输入\s*\$3\/M[\s\S]*输出\s*\$15\/M[\s\S]*\$0\.3\/M[\s\S]*用户专属倍率\s*0\.5×[\s\S]*单价仅供参考[\s\S]*合计\s*\$0\.7726/)
+        assert.doesNotMatch(await billing.innerText(), /Token ×/)
         assert.match(text, /缓存写入（5 分钟）\s*1,000[\s\S]*缓存写入（1 小时）\s*500/)
         assert.equal(await dialog.getByRole('table').count(), 0)
       } else if (kind === 'missing' || kind === 'unknown-tier') {
@@ -417,7 +444,7 @@ test('names the server sends too long to break stay inside their card, cut short
     const name = option.locator('.v2-recharge-pay-copy strong')
     assert.equal(await staysInside(name, option), true)
     assert.equal(await cutShort(name), true)
-    assert.match(await option.getAttribute('title'), /^Stripe-SuperLong\w+XYZ$/)
+    assert.match(await option.getAttribute('title'), /^微信支付-SuperLong\w+XYZ$/)
 
     // 调用详情：状态牌照常，模型名牌缩到弹窗放得下。
     const dialog = await openUsageDetails(page)
@@ -600,7 +627,7 @@ test('an unread profile keeps the account pages and only blocks the ones that ne
     assert.equal(await page.locator('.v2-acct-hero p').innerText(), '当前账号资料获取失败')
     assert.equal(await page.getByRole('tab').count(), 6)
     await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
-    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true }).waitFor()
     await page.getByTestId('account-orders-section').getByText('TEST-ORDER').waitFor()
     // 账号安全什么都不等，照常能进。
     await page.getByRole('tab', { name: '账号安全', exact: true }).click()
@@ -737,7 +764,7 @@ test('recharge stays open when subscriptions fail and says when the top-up detai
   try {
     await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
     const panel = page.getByRole('tabpanel').filter({ visible: true })
-    await panel.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
+    await panel.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true }).waitFor()
     assert.equal(await panel.getByTestId('account-recharge-submit').isDisabled(), false)
     await panel.getByText('订阅信息暂时无法获取', { exact: true }).waitFor()
     await panel.getByTestId('account-subscriptions-retry').waitFor()
@@ -954,8 +981,23 @@ test('the empty transfer button tells a drained rebate from one never earned', a
   }
 })
 
+test('an active subscription is no longer live at the exact expiry instant', async () => {
+  const page = await fixture('page=account&subscriptionStates=1',
+    next => next.clock.setFixedTime(new Date('2026-10-01T00:00:00Z')))
+  try {
+    await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
+    const panel = page.getByRole('tabpanel').filter({ visible: true })
+    const first = panel.locator('.xm-row-title').filter({ hasText: '月卡一号' }).locator('.xm-pill')
+    assert.equal(await first.innerText(), '已到期')
+  } finally {
+    await page.close()
+  }
+})
+
 test('subscription rows name each state in Chinese instead of the value the server sent', async () => {
-  const page = await fixture('page=account&subscriptionStates=1')
+  // The active fixture ends at 2026-10-01T00:00Z. Check all five labels before that cutoff on every runner.
+  const page = await fixture('page=account&subscriptionStates=1',
+    next => next.clock.setFixedTime(new Date('2026-09-30T23:59:59Z')))
   try {
     await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
     const panel = page.getByRole('tabpanel').filter({ visible: true })
@@ -1302,13 +1344,29 @@ test('revoking a key a tool is using warns first and puts a fresh key back witho
     await page.getByRole('tab', { name: '密钥管理', exact: true }).click()
     await page.getByTestId('account-key-in-use-1').getByText('Claude Code 在用').waitFor()
     const dialog = await revokeTestKey(page)
-    assert.match(await dialog.innerText(), /撤销后该密钥将立即失效且无法恢复。[\s\S]*Claude Code 正在使用该密钥，将立即写入新密钥，不影响使用。/)
+    assert.match(await dialog.innerText(), /撤销后该密钥将立即失效且无法恢复。[\s\S]*Claude Code 正在使用该密钥。更换成功后将立即写入新密钥，保留原有额度和期限。/)
     await dialog.getByRole('button', { name: '撤销', exact: true }).click()
     await waitForToast(page, '已撤销「Test key」，Claude Code 已更换为新密钥')
     assert.equal(await page.getByTestId('account-key-replace-failed').count(), 0)
     const names = (await calls(page)).map((call) => [call.name, call.args])
     assert.deepEqual(names.filter(([name]) => name === 'revokeAccountKey' || name === 'rewriteKey'),
       [['revokeAccountKey', 1], ['rewriteKey', 'claude']])
+  } finally { await page.close() }
+})
+
+test('an expired replacement needs the separate no-expiry confirmation', async () => {
+  const page = await fixture('page=account&keyInUse=1&replaceExpired=1')
+  try {
+    const dialog = await revokeTestKey(page)
+    assert.match(await dialog.innerText(), /撤销后不会自动解除到期限制/)
+    await dialog.getByRole('button', { name: '撤销', exact: true }).click()
+    const notice = page.getByTestId('account-key-replace-failed')
+    await notice.waitFor()
+    assert.match(await notice.innerText(), /保留原有额度限制，新密钥不设到期时间/)
+    assert.equal((await calls(page)).filter(call => call.name === 'expiryConfirmed').length, 0)
+    await notice.getByRole('button', { name: '确认更换为无期限密钥', exact: true }).click()
+    await waitForToast(page, 'Claude Code 已更换为新密钥')
+    assert.deepEqual((await calls(page)).filter(call => call.name === 'expiryConfirmed').map(call => call.args), ['claude'])
   } finally { await page.close() }
 })
 
@@ -2340,7 +2398,7 @@ test('a custom connection checks its name first and then goes to every tool pick
     await dialog.getByText('名称只能用字母、数字和 - _，最多 40 位', { exact: true }).waitFor()
     await page.getByTestId('mcp-name').fill('test-extension')
     await submit.click()
-    await dialog.getByText('已存在名为「test-extension」的连接，请更换名称', { exact: true }).waitFor()
+    await dialog.getByText('Claude Code 已存在名为「test-extension」的连接。请更换名称，或核对后替换这条全局连接。', { exact: true }).waitFor()
     assert.equal((await callsNamed(page, 'extension')).length, 0)
     await page.getByTestId('mcp-name').fill('my-db')
     // 只给 Claude Code 时能选「当前项目」；勾上 Codex CLI（只有全局一层）就只剩「我的（全局）」，两边都装成全局。
@@ -2350,7 +2408,7 @@ test('a custom connection checks its name first and then goes to every tool pick
     assert.deepEqual(await scope.locator('option').allTextContents(), ['我的（全局）'])
     assert.equal(await scope.inputValue(), 'user')
     await submit.click()
-    await page.getByText('已添加「my-db」，给 Claude Code、Codex CLI 使用，下次打开工具时生效', { exact: true }).waitFor()
+    await page.getByText('已添加「my-db」，给 Claude Code、Codex CLI 使用，连接未验证', { exact: true }).waitFor()
     assert.deepEqual((await callsNamed(page, 'extension')).map((call) => call.args), [
       { provider: 'claude', kind: 'mcp', action: 'install', id: 'my-db', scope: 'user', mcp: { type: 'stdio', command: 'npx', args: [], env: {} } },
     ])
@@ -2379,7 +2437,7 @@ test('a whole command line in the launch box goes to the tool as the program and
     assert.equal(await source.getAttribute('aria-describedby'), await splitHint.getAttribute('id'))
     assert.equal(await source.inputValue(), 'npx -y @amap/amap-maps-mcp-server')
     await dialog.getByTestId('mcp-form-submit').click()
-    await page.getByText('已添加「amap」，给 Claude Code 使用，下次打开工具时生效', { exact: true }).waitFor()
+    await page.getByText('已添加「amap」，给 Claude Code 使用，连接未验证', { exact: true }).waitFor()
     assert.deepEqual((await callsNamed(page, 'extension')).map((call) => call.args.mcp), [
       { type: 'stdio', command: 'npx', args: ['-y', '@amap/amap-maps-mcp-server'], env: {} },
     ])
@@ -2391,7 +2449,7 @@ test('a whole command line in the launch box goes to the tool as the program and
     await source.fill('"C:\\Program Files\\My Tool\\tool.exe" --stdio')
     await splitHint.waitFor()
     await dialog.getByTestId('mcp-form-submit').click()
-    await page.getByText('已添加「local-tool」，给 Claude Code 使用，下次打开工具时生效', { exact: true }).waitFor()
+    await page.getByText('已添加「local-tool」，给 Claude Code 使用，连接未验证', { exact: true }).waitFor()
     assert.deepEqual((await callsNamed(page, 'extension')).map((call) => call.args.mcp).slice(1), [
       { type: 'stdio', command: 'C:\\Program Files\\My Tool\\tool.exe', args: ['--stdio'], env: {} },
     ])
@@ -2426,14 +2484,15 @@ test('a pasted provider config fills the custom connection and carries its heade
     await dialog.getByText('已自动填写下方各项。ROOT 仍为说明中的示例文字，请替换为实际内容后点击「添加」。每次添加一个，添加后可再次粘贴同一段内容并选择下一个。', { exact: true }).waitFor()
     assert.equal(await dialog.getByTestId('mcp-source').inputValue(), 'npx')
     await dialog.getByTestId('mcp-paste-choice').selectOption('0')
-    // 他自己改过的名字，再选一次也不动。
+    // 改选后名称也跟着当前记录，仍可在提交前手动改名。
     await dialog.getByTestId('mcp-name').fill('my-docs')
     await dialog.getByTestId('mcp-paste-choice').selectOption('1')
     await dialog.getByTestId('mcp-paste-choice').selectOption('0')
-    assert.equal(await dialog.getByTestId('mcp-name').inputValue(), 'my-docs')
+    assert.equal(await dialog.getByTestId('mcp-name').inputValue(), 'docs')
+    await dialog.getByTestId('mcp-name').fill('my-docs')
     await dialog.getByTestId('mcp-form-tools-codex').click()
     await dialog.getByTestId('mcp-form-submit').click()
-    await page.getByText('已添加「my-docs」，给 Claude Code、Codex CLI 使用，下次打开工具时生效', { exact: true }).waitFor()
+    await page.getByText('已添加「my-docs」，给 Claude Code、Codex CLI 使用，连接未验证', { exact: true }).waitFor()
     const headers = { Authorization: 'Bearer sk-docs' }
     assert.deepEqual((await callsNamed(page, 'extension')).map((call) => call.args), [
       { provider: 'claude', kind: 'mcp', action: 'install', id: 'my-docs', scope: 'user', mcp: { type: 'http', url: 'https://docs.example.test/mcp', headers } },
@@ -2478,7 +2537,7 @@ test('a connection added in Claude Code is copied to the tools that do not have 
     await expect(tools.getByTestId('hub-install-tools-codex')).toContainText('已安装')
     await expect(tools.getByTestId('hub-install-tools-grok')).toHaveAttribute('aria-pressed', 'true')
     await dialog.getByTestId('hub-install-submit').click()
-    await waitForToast(page, '已安装「docs」，给 Grok CLI 使用，下次打开工具时生效')
+    await waitForToast(page, '已安装「docs」，给 Grok CLI 使用，连接未验证')
     await dialog.waitFor({ state: 'detached' })
     assert.deepEqual((await callsNamed(page, 'copy-mcp')).map((call) => call.args), [{ from: 'claude', to: 'grok', name: 'docs' }])
     assert.equal((await callsNamed(page, 'extension')).length, 0)
@@ -2623,7 +2682,7 @@ test('backup restore requires preview and confirmation before touching files', a
     // 恢复完当场测一次连接，结论留在备份卡上。
     await page
       .getByTestId('backups-restore-check')
-      .getByText('连接正常，gpt-6-astra 可以直接使用')
+      .getByText('模型清单包含 gpt-6-astra，未验证实际调用')
       .waitFor()
     assert.equal(
       (await calls(page)).find((call) => call.name === 'check-connection').args,
@@ -3425,21 +3484,21 @@ test('recharge presets show credited, paid and bonus, and unchanged quotes open 
   const page = await fixture('page=account&topupBonus=1')
   try {
     await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
-    const plain = page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true })
-    const bonus = page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true })
+    const plain = page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true })
+    const bonus = page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true })
     await plain.waitFor()
     await bonus.click()
     assert.equal(await bonus.getAttribute('aria-pressed'), 'true')
     const summary = page.getByTestId('account-recharge-summary')
     const breakdown = page.getByTestId('account-recharge-breakdown')
     assert.match(await flat(summary), /^本次充值 \$20 到账/)
-    assert.equal(await flat(breakdown), '实付 16.00 其中活动赠送 $4（多送 25%） 充值后余额 $30.00')
+    assert.equal(await flat(breakdown), '实付 ¥16.00 其中活动赠送 $4（多送 25%） 充值后余额 $30.00')
     await plain.click()
-    assert.equal(await flat(breakdown), '实付 10.00 充值后余额 $20.00')
+    assert.equal(await flat(breakdown), '实付 ¥10.00 充值后余额 $20.00')
     // 自定义金额一填，快捷金额就不再选中；清空又回到刚才那一档。
     await page.getByLabel('自定义金额').fill('37')
-    await breakdown.getByText('37.00', { exact: true }).waitFor()
-    assert.equal(await flat(breakdown), '实付 37.00 充值后余额 $47.00')
+    await breakdown.getByText('¥37.00', { exact: true }).waitFor()
+    assert.equal(await flat(breakdown), '实付 ¥37.00 充值后余额 $47.00')
     assert.equal(await plain.getAttribute('aria-pressed'), 'false')
     await page.getByLabel('自定义金额').fill('')
     assert.equal(await plain.getAttribute('aria-pressed'), 'true')
@@ -3450,8 +3509,9 @@ test('recharge presets show credited, paid and bonus, and unchanged quotes open 
     await page.getByText('等待支付结果', { exact: true }).waitFor()
     assert.equal(await page.getByRole('dialog', { name: '确认充值报价' }).count(), 0)
     const notice = page.getByTestId('account-payment-notice')
-    assert.match(await flat(notice), /16\.00.*到账 \$20.*支付方式 Stripe/)
+    assert.match(await flat(notice), /16\.00.*到账 \$20.*支付方式 微信支付/)
     assert.deepEqual(await topupPaymentAmounts(page), [20])
+    assert.equal((await calls(page)).find(call => call.name === 'create-topup-payment').args.paymentMethod, 'wxpay')
   } finally {
     await page.close()
   }
@@ -3460,16 +3520,16 @@ test('recharge presets show credited, paid and bonus, and unchanged quotes open 
 test('the quote dialog asks for the current promotion instead of the one the page loaded with', async () => {
   const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
   try {
-    await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).click()
+    await page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true }).click()
     await page.evaluate(() => window.endTopupPromotion())
     await page.getByTestId('account-recharge-submit').click()
     const quote = page.getByRole('dialog', { name: '确认充值报价' })
     await quote.getByTestId('account-recharge-quote-changed').waitFor()
-    await quote.getByText('20.00', { exact: true }).waitFor()
-    assert.match(await flat(quote), /应付金额 20\.00/)
+    await quote.getByText('¥20.00', { exact: true }).waitFor()
+    assert.match(await flat(quote), /应付金额 ¥20\.00/)
     assert.equal(await quote.getByTestId('account-recharge-quote-bonus').count(), 0)
     // 卡片也跟着这次读到的换掉，不再挂「送 25%」。
-    await page.getByRole('button', { name: '到账 $20，实付 20.00', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $20，实付 ¥20.00', exact: true }).waitFor()
     assert.equal(await page.getByText('送 25%', { exact: true }).count(), 0)
   } finally {
     await page.close()
@@ -3480,7 +3540,7 @@ test('the recharge page rereads offers when the customer comes back to it, at mo
   const page = await fixture('page=account&accountTab=recharge&topupBonus=1', (next) => next.clock.install())
   try {
     const reads = async () => (await calls(page)).filter((call) => call.name === 'get-topup-info').length
-    await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true }).waitFor()
     assert.equal(await reads(), 1)
     await page.evaluate(() => window.endTopupPromotion())
     // 分页一切过去，重读（如果要读）就在同一次提交里发出去了：等到分页选中再数。
@@ -3492,12 +3552,12 @@ test('the recharge page rereads offers when the customer comes back to it, at mo
     await open('账号安全')
     await open('充值订阅')
     assert.equal(await reads(), 1)
-    assert.equal(await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).count(), 1)
+    assert.equal(await page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true }).count(), 1)
 
     await page.clock.fastForward(61_000)
     await open('账号安全')
     await open('充值订阅')
-    await page.getByRole('button', { name: '到账 $20，实付 20.00', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $20，实付 ¥20.00', exact: true }).waitFor()
     assert.equal(await reads(), 2)
     assert.equal(await page.getByText('送 25%', { exact: true }).count(), 0)
 
@@ -3526,12 +3586,12 @@ test('a tier picked on the home activity card arrives preselected on the recharg
   const page = await fixture('page=account&accountTab=recharge&rechargeAmount=20&topupBonus=1')
   try {
     const breakdown = page.getByTestId('account-recharge-breakdown')
-    await breakdown.getByText('16.00', { exact: true }).waitFor()
+    await breakdown.getByText('¥16.00', { exact: true }).waitFor()
     // 是快捷金额里的一档：选中那一档，自定义金额空着。
     assert.equal(await page.getByLabel('自定义金额').inputValue(), '')
-    assert.equal(await flat(breakdown), '实付 16.00 其中活动赠送 $4（多送 25%） 充值后余额 $30.00')
+    assert.equal(await flat(breakdown), '实付 ¥16.00 其中活动赠送 $4（多送 25%） 充值后余额 $30.00')
     assert.equal(
-      await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).getAttribute('aria-pressed'),
+      await page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true }).getAttribute('aria-pressed'),
       'true',
     )
   } finally {
@@ -3544,9 +3604,9 @@ test('an amount outside the quick tiers is still quoted on the summary', async (
   const page = await fixture('page=account&accountTab=recharge&rechargeAmount=30')
   try {
     const breakdown = page.getByTestId('account-recharge-breakdown')
-    await breakdown.getByText('30.00', { exact: true }).waitFor()
+    await breakdown.getByText('¥30.00', { exact: true }).waitFor()
     assert.equal(await page.getByLabel('自定义金额').inputValue(), '30')
-    assert.equal(await flat(breakdown), '实付 30.00 充值后余额 $40.00')
+    assert.equal(await flat(breakdown), '实付 ¥30.00 充值后余额 $40.00')
   } finally {
     await page.close()
   }
@@ -3557,7 +3617,7 @@ test('a default amount below the minimum says why recharging is unavailable', as
   try {
     await page.getByText('充值金额不能低于 20，请输入整数', { exact: true }).waitFor()
     assert.equal(await page.getByTestId('account-recharge-submit').isDisabled(), true)
-    await page.getByRole('button', { name: /^到账 \$20，实付 20\.00/ }).click()
+    await page.getByRole('button', { name: /^到账 \$20，实付 ¥20\.00/ }).click()
     assert.equal(await page.getByText('充值金额不能低于 20，请输入整数', { exact: true }).count(), 0)
     assert.equal(await page.getByTestId('account-recharge-submit').isDisabled(), false)
   } finally {
@@ -3569,7 +3629,7 @@ test('changing the recharge channel invalidates the previous quote', async () =>
   const page = await fixture('page=account&multiPayment=1')
   try {
     await page.getByRole('tab', { name: '充值订阅', exact: true }).click()
-    await page.getByRole('radio', { name: 'Stripe', exact: true }).check()
+    await page.getByRole('radio', { name: '微信支付', exact: true }).check()
     // 刚输入自定义金额、右侧实付尚未算完时点充值，仍由确认框兜底展示实付金额。
     await page.getByLabel('自定义金额').fill('15')
     await page.getByTestId('account-recharge-submit').click()
@@ -3604,14 +3664,14 @@ const topupPaymentAmounts = async (page) =>
 test('the recharge form is locked while the price is being confirmed, so the quote and payment keep the chosen tier', async () => {
   const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
   try {
-    const ten = page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true })
-    const twenty = page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true })
+    const ten = page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true })
+    const twenty = page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true })
     await ten.waitFor()
     await twenty.click()
     await holdTopupQuote(page)
     assert.equal(await ten.isDisabled(), true)
     assert.equal(await page.getByLabel('自定义金额').isDisabled(), true)
-    assert.equal(await page.getByRole('radio', { name: 'Stripe', exact: true }).isDisabled(), true)
+    assert.equal(await page.getByRole('radio', { name: '微信支付', exact: true }).isDisabled(), true)
     // 算价途中点另一档：点不动，选中的还是 20。
     await ten.click({ force: true })
     assert.equal(await twenty.getAttribute('aria-pressed'), 'true')
@@ -3628,12 +3688,12 @@ test('the recharge form is locked while the price is being confirmed, so the quo
 test('a tier picked on the home activity card while the price is being confirmed drops the stale quote', async () => {
   const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
   try {
-    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
-    await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).click()
+    await page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true }).click()
     await holdTopupQuote(page)
     // 停在充值页时从首页活动卡片又点了 10 那一档。
     await page.evaluate(() => window.pickRechargeTier(10))
-    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true, pressed: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true, pressed: true }).waitFor()
 
     // 按 20 问回来的那次不认：不弹确认框、也不按 20 下单，按钮回到「充值」。
     await page.evaluate(() => window.topupQuoteHarness.release())
@@ -3682,7 +3742,7 @@ test('each recharge dialog opens without the error left by the previous one', as
 test('a price check that fails while the redeem dialog is open stays out of that dialog', async () => {
   const page = await fixture('page=account&accountTab=recharge')
   try {
-    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $10，实付 ¥10.00', exact: true }).waitFor()
     await holdTopupQuote(page)
     await page.getByTestId('account-recharge-redeem-open').click()
     const redeem = page.getByRole('dialog', { name: '兑换充值码' })
@@ -4901,6 +4961,31 @@ test('cancelling the password dialog drops the typed secrets and Esc confirms be
 // 0.2.25 扩展合并方案第二版：精选、外接工具、技能、插件合成一页「插件」。
 const hub = 'page=extensions&installedProviders=claude,codex'
 
+test('keyboard navigation into an extension and back keeps focus in the original list', async () => {
+  const page = await fixture(`${hubAllTools}&extensionOk&claudeMcp=docs`)
+  try {
+    await hubCatalogReady(page)
+    const back = page.getByTestId('hub-back')
+    for (const origin of [
+      page.getByTestId('hub-open-plugin-code-review-claude-plugins-official'),
+      page.getByTestId('hub-installed').getByRole('button', { name: /docs/ }),
+    ]) {
+      await origin.focus()
+      await page.keyboard.press('Enter')
+      await expect(back).toBeFocused()
+      await page.keyboard.press('Tab')
+      assert.equal(await page.getByTestId('hub-detail').evaluate(element => element.contains(document.activeElement)), true)
+      await page.keyboard.press('Shift+Tab')
+      await expect(back).toBeFocused()
+      await page.keyboard.press('Enter')
+      await expect(origin).toBeFocused()
+      await expect(origin).toBeInViewport()
+    }
+  } finally {
+    await page.close()
+  }
+})
+
 test('the plugins page groups the recommended entries and folds each official group at four', async () => {
   const page = await fixture(hub)
   try {
@@ -4951,7 +5036,7 @@ test('installing from the plugins page puts a recommended connection into every 
     await expect(submit).toHaveText('安装')
     await tools.getByTestId('hub-install-tools-codex').click()
     await submit.click()
-    await waitForToast(page, '已安装「逐步思考」，给 Claude Code、Codex CLI 使用，下次打开工具时生效')
+    await waitForToast(page, '已安装「逐步思考」，给 Claude Code、Codex CLI 使用，连接未验证')
     assert.deepEqual((await callsNamed(page, 'extension')).map((call) => [call.args.provider, call.args.kind, call.args.action, call.args.id]), [['claude', 'mcp', 'install', 'sequential-thinking']])
     assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args.name), ['sequential-thinking'])
   } finally {
@@ -5167,7 +5252,7 @@ test('the phone remote page continues an existing Codex conversation or goes bac
 
 test('the phone remote conversation list explains an empty list, an unchecked Codex, a failed read and a refused folder', async () => {
   for (const [query, status] of [
-    ['remoteConversations=none', '本机暂无 Codex 对话。'],
+    ['remoteConversations=none', '当前服务下没有可继续的 Codex 对话。请核对服务来源，或选择新对话。'],
     ['remoteConversations=old', '当前 Codex 版本暂不支持继续已有对话，请选择新对话。'],
     ['remoteConversations=broken', '无法读取对话列表，请稍后重试。'],
   ]) {

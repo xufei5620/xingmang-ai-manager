@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Check, Clapperboard, Copy, Download, FolderOpen, Info, KeyRound, LogIn, MessageSquare, Play, RefreshCw, Settings, Terminal, UserPlus, UserRound, Zap, type LucideIcon } from 'lucide-react'
 import type { AccountSourceSwitchResult, ProviderConfigSummary, ProviderId } from '../../../../electron/ipc-contract'
 import { BrandIcon, Button, Dialog, Pill, Progress, useToast } from '../../ui'
@@ -17,7 +17,8 @@ import { useLatestRequest } from '../../latest-request'
 import { redactSecretPatterns } from '../../../../electron/redaction-patterns'
 import { buildSupportBundle, type SupportFailure, type SupportIdentityInput } from '../app/SupportIdentity'
 import { errors } from '../../registry/errors'
-import { clearGuideLoginHandoff, clearGuideProgress, getGuideStorage, readGuideLoginHandoff, readGuideProgress, writeGuideLoginHandoff, writeGuideProgress } from './guide-progress'
+import type { AccountBootstrapPhase } from '../tools/account-bootstrap'
+import { type GuideProgress, clearGuideLoginHandoff, clearGuideProgress, getGuideStorage, readGuideLoginHandoff, readGuideProgress, writeGuideLoginHandoff, writeGuideProgress } from './guide-progress'
 import { buildGuideSetupResult, walletEmptyLead, type GuideSetupResult } from './guide-result'
 import './auth.css'
 
@@ -29,6 +30,7 @@ export interface GuideToolState {
   id: GuideToolRoute
   installed: boolean
   configured: boolean
+  configurationConflict?: string
   source: 'account' | 'official' | 'manual' | 'unknown' | 'none'
   version?: string
   runtimeReady?: boolean
@@ -41,6 +43,7 @@ export interface GuideToolState {
   installMode?: 'managed' | 'external' | 'unavailable'
   /** 来源是官方账号，但这个 CLI 里还没完成官方登录（R-G7）。 */
   officialLoginRequired?: boolean
+  officialLoginUnknown?: boolean
   /** 装着的版本建议先换掉（旧了，或有已知问题）；缺省 = 不提。只是建议，不挡「下一步」。 */
   update?: ToolUpdateOffer | null
   model?: string
@@ -69,19 +72,33 @@ export interface GuideToolState {
    */
   keySyncFailure?: { text: string; retry: boolean }
 }
+interface GuideProgressNotice {
+  label: string
+  percent?: number
+  phase?: AccountBootstrapPhase | 'configured'
+}
+
 export interface StartGuideProps {
   platform: 'win' | 'mac' | 'linux'
   tools: readonly GuideToolState[]
   signedIn: boolean
   busy?: boolean
+  initialProgress?: GuideProgress
+  preparing?: boolean
+  preparationLabel?: string
+  toolBusy?: (route: GuideToolRoute) => boolean
+  installJob?: (route: GuideToolRoute) => { cancellable?: boolean; cancelling?: boolean } | undefined
+  onCancelInstall?: (route: GuideToolRoute) => Promise<{ cancelled: boolean; reason: string | null }>
+  beforeToolAction?: (route: GuideToolRoute) => Promise<void>
   /**
    * 正在跑的那件事做到哪一步。label 是首页工具卡片上同一句；percent 缺省 = 这一段报不出百分比
    * （微软商店下载、弹授权窗口前那句），只写字、不画进度条。
    */
   progress?: { label: string; percent?: number }
+  toolProgress?: (route: GuideToolRoute) => GuideProgressNotice | undefined
   onDetect: () => Promise<void>
   /** version：点名装哪个版本（「更新」到推荐版本时）；缺省 = 按名单或最新版。 */
-  onInstall: (route: GuideToolRoute, version?: string) => Promise<void>
+  onInstall: (route: GuideToolRoute, version?: string) => Promise<boolean | void>
   onInstallRuntime?: () => Promise<void>
   resumeKey?: string
   onConfigure: (route: GuideToolRoute) => Promise<void>
@@ -111,7 +128,7 @@ export interface StartGuideProps {
    * 「充值后更新」这类，点了去登录（登好回到这一步）或去充值。缺省 = 不拦。
    */
   installGate?: InstallAccountGate | null
-  onLogin: () => void
+  onLogin: (progress: GuideProgress) => void
   /**
    * 选了「做图、做视频」、还没登录时点「下一步」：先去登录，登好了就算走完引导、进视频剪辑页。
    * 登录以后引导会按新账号重开，「登好了接着走完」只能由调用方记着。缺省 = 调 onLogin，
@@ -121,7 +138,7 @@ export interface StartGuideProps {
   /** 第一步给不给「做图、做视频」：当前账号用不了视频剪辑（历史账号）时不给。缺省 = 给。 */
   createAvailable?: boolean
   /** 最后一步没登录时的「注册新账号」；缺省 = 不给这颗按钮。 */
-  onRegister?: () => void
+  onRegister?: (progress: GuideProgress) => void
   /**
    * chooseFolder：「选择其他文件夹…」那一下，弹选择窗口（只对命令行工具有意义）。缺省 = 跟首页那颗「打开」
    * 一样落在 opensIn 说的地方。回 false = 没打开（选文件夹时关了窗口、「暂不打开」），引导停在这一步。
@@ -166,12 +183,13 @@ function spaceBefore(name: string): string {
  * A Codex config that carries no relay key only tells us the user picked the
  * official account; the ChatGPT session itself lives in auth.json and shows up
  * as `codexAuthMode`. Treating the two as one made the guide report "已连接"
- * for someone who still has to sign in the first time they open Codex. The
- * other CLIs keep their official login outside the config files this app
- * reads, so nothing can be asserted about them and nothing is blocked.
+ * for someone who still has to sign in the first time they open Codex.
+ * For Claude, only an explicit absence means another login is required.
  */
-export function guideOfficialLoginRequired(provider: ProviderId, source: GuideToolState['source'], summary: Pick<ProviderConfigSummary, 'codexAuthMode'> | null | undefined): boolean {
-  return provider === 'codex' && source === 'official' && summary?.codexAuthMode !== 'chatgpt'
+export function guideOfficialLoginRequired(provider: ProviderId, source: GuideToolState['source'], summary: Pick<ProviderConfigSummary, 'codexAuthMode' | 'officialLoginPresent'> | null | undefined): boolean {
+  if (source !== 'official') return false
+  if (provider === 'claude') return summary?.officialLoginPresent === false
+  return provider === 'codex' && summary?.codexAuthMode !== 'chatgpt'
 }
 
 const installFailureKeys = new Set<string>(['toolRunning', 'installBlocked', 'downloadTimeout', 'downloadUnreachable', 'downloadSourceError', 'officialRegistryUnreachable', 'diskFull', 'certDate', 'tlsIntercepted', 'toolCertOutdatedNode', 'toolCertElevated', 'elevationDeclined', 'permission'])
@@ -368,7 +386,7 @@ export function guideToolStatus(installed: boolean, update: Pick<ToolUpdateOffer
 export function resolveGuideReadiness(route: GuideRoute | null, state: GuideToolState | undefined, signedIn: boolean) {
   if (!route) return { prepared: false, connected: false }
   if (!isGuideToolRoute(route)) return { prepared: true, connected: signedIn }
-  return { prepared: Boolean(state && state.installed && !state.detectionError && state.supported !== false && state.installMode !== 'unavailable' && (!guideNeedsNodeRuntime(route, state) || state.runtimeReady === true)), connected: Boolean(state && !state.detectionError && state.source !== 'none' && !state.officialLoginRequired
+  return { prepared: Boolean(state && state.installed && !state.detectionError && state.supported !== false && state.installMode !== 'unavailable' && (!guideNeedsNodeRuntime(route, state) || state.runtimeReady === true)), connected: Boolean(state && !state.configurationConflict && !state.detectionError && (signedIn || state.source !== 'account') && state.source !== 'none' && !state.officialLoginRequired && !state.officialLoginUnknown
     // 来源没确认的只放行 Key 就在当前账号那个站上、确实能用的两种；别的站的 Key 在这里用不了。
     && (state.source !== 'unknown' || state.keyState === 'otherAccount' || state.keyState === 'changed')
     && (state.configured || state.source === 'official')) }
@@ -412,8 +430,7 @@ export interface GuideInstallPhase {
 }
 
 /**
- * 将装机/更新中的实时进度文案与百分比映射为 4 个清晰可视化阶段，
- * 消灭 1–5 分钟装机只有一条细进度条的黑盒焦虑。
+ * 百分比只属于当前下载。安装回执才能进入连接阶段，旧配置和“正在复核”都不能证明写入成功。
  */
 export function resolveGuideInstallPhases(input: {
   label?: string
@@ -422,35 +439,25 @@ export function resolveGuideInstallPhases(input: {
   runtimeNotNeeded?: boolean
   installed?: boolean
   configured?: boolean
+  signedIn?: boolean
+  phase?: GuideProgressNotice['phase']
   activity: 'install' | 'update' | 'runtime' | null
 }): GuideInstallPhase[] {
   const text = input.label ?? ''
-  const percent = typeof input.percent === 'number' && Number.isFinite(input.percent)
-    ? Math.max(0, Math.min(100, input.percent))
-    : null
-  let activeIndex = 0
-  if (input.activity === 'runtime' || (/运行环境|Node\.js|准备环境/i.test(text) && !/下载|安装.*工具|写入密钥/i.test(text))) {
-    activeIndex = 0
-  } else if (/验通|验证|复核|完成|就绪/i.test(text) || (percent !== null && percent >= 96)) {
-    activeIndex = 3
-  } else if (/密钥|配置|写入|同步|关联/i.test(text) || (percent !== null && percent >= 84)) {
-    activeIndex = 2
-  } else if (input.activity === 'install' || input.activity === 'update' || percent !== null || /下载|安装|解压|更新|镜像|授权|PowerShell/i.test(text)) {
-    const waitingEnv = !input.runtimeNotNeeded && input.runtimeReady === false && /检测|环境/i.test(text) && (percent === null || percent < 15)
-    activeIndex = waitingEnv ? 0 : 1
-  } else if (input.installed && input.configured) {
-    activeIndex = 4
-  } else if (input.installed) {
-    activeIndex = 2
-  } else if (input.runtimeReady || input.runtimeNotNeeded) {
-    activeIndex = 1
-  }
+  const runtime = input.activity === 'runtime' || /运行环境|Node\.js|准备环境/.test(text)
+  const connecting = input.signedIn !== false && !/失败|取消|下载/.test(text)
+    && (input.phase || /正在写入.*密钥|正在同步账号密钥|正在验通连接/.test(text))
+  // configured 仅来自这一轮写入后的配置回读，不代表已经通过联网测试。
+  const activeIndex = runtime ? 0 : !connecting ? 1 : input.phase === 'configured' ? 3 : 2
+  const connectionLabel = input.signedIn === false ? '登录后连接账号'
+    : input.phase === 'verifying' ? '复核账号配置'
+      : input.phase === 'inspecting' || input.phase === 'syncing' ? '核对连接方式' : '写入当前账号密钥'
 
   const definitions: ReadonlyArray<{ id: GuideInstallPhase['id']; label: string }> = [
     { id: 'env', label: '检查运行环境' },
     { id: 'install', label: input.activity === 'update' ? '下载并更新工具' : '下载并安装工具' },
-    { id: 'key', label: '写入当前账号密钥' },
-    { id: 'verify', label: '验证连接' },
+    { id: 'key', label: connectionLabel },
+    { id: 'verify', label: '刷新工具状态' },
   ]
   return definitions.map((item, index) => ({
     ...item,
@@ -470,6 +477,9 @@ function GuideInstallStepper({
   progress?: { label: string; percent?: number }
   pending: string
 }) {
+  const panel = useRef<HTMLElement>(null)
+  // 矮窗口下进度会落在固定页脚之后。只在进度区出现时滚动，不随每个百分比抢滚动位置。
+  useLayoutEffect(() => { panel.current?.scrollIntoView({ block: 'nearest', behavior: 'instant' }) }, [])
   const activePhase = phases.find((item) => item.status === 'active') ?? phases[phases.length - 1]
   const hasPercent = typeof progress?.percent === 'number' && Number.isFinite(progress.percent)
   const percent = hasPercent ? Math.max(0, Math.min(100, Math.round(progress.percent!))) : null
@@ -477,7 +487,7 @@ function GuideInstallStepper({
   const circumference = 2 * Math.PI * radius
   const dashOffset = percent !== null ? circumference * (1 - percent / 100) : circumference * 0.72
   return (
-    <section className="auth-install-stepper" aria-label="安装进度阶段" data-testid="guide-install-stepper">
+    <section ref={panel} className="auth-install-stepper" aria-label="安装进度阶段" data-testid="guide-install-stepper">
       <div className="auth-install-stepper-head">
         <div className={`auth-install-ring${percent === null ? ' is-indeterminate' : ''}`} aria-hidden="true">
           <svg viewBox="0 0 42 42">
@@ -495,7 +505,7 @@ function GuideInstallStepper({
         </div>
         <div className="auth-install-stepper-copy">
           <strong className="auth-install-stepper-title">{activePhase.label}</strong>
-          <span className="auth-install-stepper-sub">正在为 {spaceAfter(name)}自动完成准备，无需手动配置</span>
+          <span className="auth-install-stepper-sub">正在准备 {name}，安装后请确认连接方式</span>
         </div>
       </div>
       <ol className="auth-install-phases">
@@ -564,12 +574,14 @@ function GuideFirstTaskPrompt({ prompt, copiedNotice, disabled }: { prompt: stri
   </div>
 }
 
-function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, onDetect, onInstall, onInstallRuntime, resumeKey, onConfigure, onSwitchAccount, onBootstrapRetry, accountName = null, onFailureAction, canReplaceNode = false, walletEmpty = false, installGate = null, onLogin, onCreateLogin, createAvailable = true, onRegister, onLaunch, onComplete, onBack, onHelp, support, onFailure }: StartGuideProps) {
+function ScopedStartGuide({ platform, tools, signedIn, busy = false, initialProgress, preparing, preparationLabel, toolBusy, installJob, onCancelInstall, beforeToolAction, toolProgress, progress: fallbackProgress, onDetect, onInstall, onInstallRuntime, resumeKey, onConfigure, onSwitchAccount, onBootstrapRetry, accountName = null, onFailureAction, canReplaceNode = false, walletEmpty = false, installGate = null, onLogin, onCreateLogin, createAvailable = true, onRegister, onLaunch, onComplete, onBack, onHelp, support, onFailure }: StartGuideProps) {
   // 「登录后安装」那一下记着走到哪了：登好以后引导按新账号重开，没走过的接着回到「准备工具」这一步。
-  const [restored] = useState(() => readGuideProgress(getGuideStorage(), resumeKey, platform) ?? (signedIn ? readGuideLoginHandoff(getGuideStorage(), platform) : null))
-  const recommended = guideRecommendedToolFor(platform)
+  const [restored] = useState(() => initialProgress ?? readGuideProgress(getGuideStorage(), resumeKey, platform) ?? (signedIn ? readGuideLoginHandoff(getGuideStorage(), platform) : null))
+  const recommended = guideRecommendedToolFor(platform, tools.find((entry) => entry.id === guideRecommendedTool))
   const options = toolRegistry.filter((item) => !item.hidden?.(platform)).sort((a, b) => Number(b.id === recommended) - Number(a.id === recommended) || a.shortcutIndex - b.shortcutIndex)
-  const [route, setRoute] = useState<GuideRoute | null>(() => defaultGuideRoute(restored?.route, options.map((item) => item.id), recommended))
+  // 平台能力可能后到。只调整默认推荐，保留用户选择和登录前进度。
+  const [selection, setRoute] = useState(restored?.route)
+  const route = defaultGuideRoute(selection, options.map((item) => item.id), recommended)
   const [step, setStep] = useState<GuideStep>(restored?.step ?? 'choose')
   const [pending, setPending] = useState('')
   const [error, setError] = useState('')
@@ -582,9 +594,8 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const [supportCopy, setSupportCopy] = useState<{ state: 'ok' | 'failed'; text: string } | null>(null)
   // 这一轮引导里改用过的是哪个工具、结果如何：第 4 步据此说「已改用」还是「没能确认能用」。
   const [switched, setSwitched] = useState<{ route: GuideRoute; result: AccountSourceSwitchResult } | null>(null)
-  // 改用、重新同步成功后替用户点「下一步」；还没登录时先去登录，登好了接着改。
+  // 改用、重新同步成功后替用户点「下一步」。跨登录只恢复步骤，必须对新账号和最新来源再确认。
   const advanceAfterSwitch = useRef<GuideRoute | null>(null)
-  const switchAfterLogin = useRef<GuideRoute | null>(null)
   // 「做图、做视频」点「下一步」时还没登录：先去登录，登好了（引导还开着的话）就在这里走完。
   const createAfterLogin = useRef(false)
   const [storageWarning, setStorageWarning] = useState('')
@@ -594,15 +605,21 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const advanceAfterInstall = useRef<GuideRoute | null>(null)
   const owner = useLatestRequest()
   const heading = useRef<HTMLHeadingElement>(null)
+  const failureMessage = useRef<HTMLParagraphElement>(null)
+  useLayoutEffect(() => {
+    if (error) failureMessage.current?.scrollIntoView({ block: 'start', behavior: 'instant' })
+  }, [error])
   useEffect(() => () => { lock.current = false }, [])
   useEffect(() => { heading.current?.focus() }, [step])
-  useEffect(() => { if (restored && isGuideToolRoute(restored.route) && restored.step !== 'choose') void run('检测工具', onDetect) }, [])
+  useEffect(() => { if (!initialProgress && !preparing && restored && isGuideToolRoute(restored.route) && restored.step !== 'choose') void run('检测工具', onDetect) }, [])
   useEffect(() => { if (signedIn) clearGuideLoginHandoff(getGuideStorage()) }, [])
   const tool = tools.find((item) => item.id === route)
   const definition = toolRegistry.find((item) => item.id === route)
   const name = route === 'chat' ? '星芒聊天' : definition?.name ?? ''
   const readiness = resolveGuideReadiness(route, tool, signedIn)
-  const skipConnect = guideCanSkipConnect(route, tool, signedIn)
+  // 游客能查看已装工具、进首页，但不能拿上次登录留下的配置直接打开。
+  const guestPreview = !signedIn && tool?.source === 'account' && tool.configured && readiness.prepared
+  const skipConnect = guestPreview || guideCanSkipConnect(route, tool, signedIn)
   // 工具还没装、缺的运行环境又都能代装时，这一步只剩一颗「安装」：它会先把
   // 环境装上再装工具。工具已经装了却缺环境（比如 Node 版本太旧）时没有「安装」
   // 可点，运行环境那一行照旧给自己的按钮，不然用户会卡在这一步。
@@ -618,18 +635,22 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   // Mac、Linux 按能力判断（Mac 第十六批 2 起、Linux 版拆分 ② 起由本软件准备）。Mac 以前照旧写
   // 「在应用外安装」、按钮叫「安装指南」，点下去其实是星芒自己去下（已知9）。
   const runtimeByApp = platform === 'win' || tools.some((entry) => entry.runtimeAutoPrepare === true)
+  const readyTitle = guestPreview ? '确认账号' : '准备就绪'
   const currentStep = steps.findIndex((item) => item.id === step)
-  const locked = busy || Boolean(pending)
+  // 检测可离开。写入、安装和打开仍持有向导锁，外部任务只挡相应工具的操作。
+  const navigationLocked = busy || Boolean(pending && pending !== '检测工具')
+  const waiting = isGuideToolRoute(route) && Boolean(preparing || toolBusy?.(route))
+  const locked = busy || waiting || Boolean(pending)
   const saveProgress = (chosen: GuideRoute, currentStep: GuideStep) => {
     if (!writeGuideProgress(getGuideStorage(), resumeKey, { route: chosen, step: currentStep })) setStorageWarning('引导进度保存失败，当前步骤可继续')
     else setStorageWarning('')
   }
-  const choose = (chosen: GuideRoute) => { if (locked) return; createAfterLogin.current = false; setRoute(chosen); setSwitched(null); setError(''); setFailed(null); saveProgress(chosen, 'choose') }
+  const choose = (chosen: GuideRoute) => { if (navigationLocked) return; createAfterLogin.current = false; setRoute(chosen); setSwitched(null); setError(''); setFailed(null); saveProgress(chosen, 'choose') }
   const install = () => {
     if (!isGuideToolRoute(route)) return
     const chosen = route
     const ticket = owner.capture()
-    void run('安装工具', async () => { await onInstall(chosen); if (ticket()) advanceAfterInstall.current = chosen })
+    void run('安装工具', async () => { const installed = await onInstall(chosen); if (installed !== false && ticket()) advanceAfterInstall.current = chosen })
   }
   // 更新不接「装好后替他点下一步」：工具本来就装好了，更新被取消时版本没变，
   // 跟着往下走会让人以为已经更完。
@@ -637,7 +658,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
     if (!isGuideToolRoute(route) || !update || update.manualHint) return
     const chosen = route
     const version = update.version ?? undefined
-    void run('更新工具', () => onInstall(chosen, version))
+    void run('更新工具', async () => { await onInstall(chosen, version) })
   }
   useEffect(() => {
     if (!advanceAfterInstall.current) return
@@ -654,12 +675,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
     advanceAfterSwitch.current = null
     move('ready')
   }, [step, route, locked, readiness.prepared, readiness.connected])
-  useEffect(() => {
-    if (!switchAfterLogin.current || !signedIn || locked) return
-    if (step !== 'connect' || route !== switchAfterLogin.current) { switchAfterLogin.current = null; return }
-    switchAfterLogin.current = null
-    switchAccount()
-  }, [signedIn, locked, step, route])
+  const requestLogin = () => { if (route) onLogin({ route, step }) }
   const move = (nextStep: GuideStep) => { setStep(nextStep); if (route) saveProgress(route, nextStep) }
   const complete = (chosen: GuideRoute, landing: GuideLanding, options?: { launched?: boolean }) => {
     clearGuideProgress(getGuideStorage(), resumeKey)
@@ -677,16 +693,22 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
     if (locked || !isGuideToolRoute(route)) return
     if (gate === 'login') {
       writeGuideLoginHandoff(getGuideStorage(), { route, step: 'prepare' })
-      onLogin()
+      onLogin({ route, step: 'prepare' })
       return
     }
     onFailureAction?.('recharge')
   }
   const run = async (action: string, work: () => Promise<void>) => {
-    if (lock.current || busy) return
+    if (lock.current || busy || (waiting && action !== '检测工具')) return
     const ticket = owner.capture()
     lock.current = true; setPending(action); setError(''); setFailed(null); setFailureExits([]); setFailureNote(null); setSupportCopy(null)
-    try { await work() }
+    let started = false
+    try {
+      if (action !== '检测工具' && isGuideToolRoute(route) && beforeToolAction) await beforeToolAction(route)
+      if (!ticket()) return
+      started = true
+      await work()
+    }
     catch (reason) {
       if (!ticket()) return
       const failure = action === '安装工具' ? guideInstallFailure(reason, name, canReplaceNode, Boolean(support)) : guideStepFailure(reason, action, Boolean(support))
@@ -694,7 +716,8 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
       setError(failure.message)
       setFailureNote(note)
       onFailure?.(note)
-      setFailed({ action, work })
+      // 复核未通过时原回调持有旧配置，不能让「重试」绕过重新选择。
+      if (started) setFailed({ action, work })
       if (action === '改用当前账号' && onFailureAction) setFailureExits(guideFailureExits(reason))
       else if (guideInstallActions.has(action) && onFailureAction) setFailureExits(guideInstallExits(reason, canReplaceNode))
     }
@@ -714,7 +737,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const switchAccount = () => {
     if (!isGuideToolRoute(route) || !onSwitchAccount || locked) return
     const chosen = route
-    if (!signedIn) { switchAfterLogin.current = chosen; onLogin(); return }
+    if (!signedIn) { requestLogin(); return }
     const ticket = owner.capture()
     void run('改用当前账号', async () => {
       const result = await onSwitchAccount(chosen)
@@ -728,7 +751,7 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
     if (signedIn) { complete('create', 'video'); return }
     if (onCreateLogin) { onCreateLogin(); return }
     createAfterLogin.current = true
-    onLogin()
+    requestLogin()
   }
   useEffect(() => {
     if (!createAfterLogin.current || !signedIn || locked) return
@@ -743,11 +766,11 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
     void run('确认连接', async () => { if (await onBootstrapRetry(chosen) && ticket()) advanceAfterSwitch.current = chosen })
   }
   const next = () => {
-    if (locked || !route) return
+    if (navigationLocked || !route || (step === 'connect' && locked)) return
     if (step === 'choose' && route === 'create') { startCreate(); return }
-    if (step === 'choose') { move('prepare'); if (isGuideToolRoute(route)) void run('检测工具', onDetect) }
-    else if (step === 'prepare' && readiness.prepared) move(skipConnect ? 'ready' : 'connect')
-    else if (step === 'connect' && readiness.prepared && readiness.connected) move('ready')
+    if (step === 'choose') { setRoute(route); move('prepare'); if (!waiting && isGuideToolRoute(route)) void run('检测工具', onDetect) }
+    else if (step === 'prepare' && readiness.prepared) move(!locked && skipConnect ? 'ready' : 'connect')
+    else if (step === 'connect' && readiness.prepared && (readiness.connected || guestPreview)) move('ready')
     setError(''); setFailed(null)
   }
   const launch = (chooseFolder = false) => {
@@ -769,7 +792,8 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   const officialName = isGuideToolRoute(route) ? officialAccountNames[route === 'codexDesktop' ? 'codex' : route] ?? '官方账号' : '官方账号'
   const switchLabel = switchAccountLabel(accountName)
   // 来源没确认时按 Key 的归属分三种说法；没接「改用」的调用方仍走旧的「打开配置」那条路。
-  const foreign = tool?.source === 'unknown' && onSwitchAccount ? tool.keyState ?? 'otherSite' : null
+  const conflict = tool?.configurationConflict
+  const foreign = !conflict && tool?.source === 'unknown' && onSwitchAccount ? tool.keyState ?? 'otherSite' : null
   const codexShared = route === 'codex' || route === 'codexDesktop' ? 'Codex CLI 与 Codex 桌面端共用此设置，将同步修改。' : ''
   const foreignLead = { otherSite: `${name} 现在用的不是当前账号的密钥。`, otherAccount: `${name} 当前使用的密钥可能不属于当前账号。`, changed: `${name} 的配置在软件之外被改动过。` }
   const switchButton = signedIn ? switchLabel : '登录后改用我的账号'
@@ -777,10 +801,10 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   // 别处的 Key 是被跳过、不是没写成，照旧走「改用」那条路。
   const keySyncFailure = isGuideToolRoute(route) && signedIn && !foreign && !readiness.connected ? tool?.keySyncFailure ?? null : null
   const offerKeySync = Boolean(keySyncFailure?.retry && onBootstrapRetry)
-  const foreignCallout = { otherSite: `点击「${switchButton}」继续。修改前将自动备份当前设置。`, otherAccount: `可直接使用，但用量可能计入其他账号。点击「${switchButton}」切换为当前账号，修改前将自动备份。`, changed: `当前仍可使用。如需恢复为当前账号的设置，请点击「${switchButton}」，修改前将自动备份。` }
+  const foreignCallout = { otherSite: `点击「${switchButton}」继续。修改前将自动备份当前设置。`, otherAccount: `用量可能计入其他账号。点击「${switchButton}」切换为当前账号，修改前将自动备份。`, changed: `如需恢复为当前账号的设置，请点击「${switchButton}」，修改前将自动备份。` }
   // 官方账号本来就能用，「改用」只是旁边一颗次要按钮；没登录时不给，免得点了先弹登录。
-  const offerSwitch = Boolean(onSwitchAccount && (foreign || (tool?.source === 'official' && signedIn)))
-  const switchedHere = switched && switched.route === route ? switched.result : null
+  const offerSwitch = Boolean(!conflict && onSwitchAccount && (foreign || (tool?.source === 'official' && signedIn)))
+  const switchedHere = switched && switched.route === route && switched.result.target === tool?.source ? switched.result : null
   const sourceLabel = tool?.source === 'official' ? tool.officialLoginRequired ? `${officialName}（未登录）` : officialName : tool?.source === 'account' ? '当前账号' : tool?.source === 'manual' ? '自己的密钥' : tool?.source === 'unknown' ? '正在使用其他来源的配置' : '尚未选择连接方式'
   // 切换的回执：失败时原因一定要留着（余额不足、网络不通），只去掉和标题重复的开头；
   // 真有备份编号才说能找回。
@@ -792,107 +816,146 @@ function ScopedStartGuide({ platform, tools, signedIn, busy = false, progress, o
   }
   // 有「更新 Node.js」时它才是出路：排在「重试」前面、当主按钮，和错误框一个规矩。
   const replaceFirst = Boolean(onFailureAction && failureExits.some((action) => action.id === 'replaceNode'))
-  const result = route ? buildGuideSetupResult({ route, tool, signedIn, readiness, name, officialName, accountName, switched: switchedHere, walletEmpty }) : null
+  const result = route && !waiting ? buildGuideSetupResult({ route, tool, signedIn, readiness, name, officialName, accountName, switched: switchedHere, walletEmpty }) : null
   // 第 3 步：没装好、没登录、已用当前账号或官方账号连好、聊天这几种照 v4 一张卡说清；别处的 Key、官方账号还没登录、
   // 手动填的密钥这些要人看一眼的，照旧是说明加按钮，下面再带结果卡。
-  const connectCard = !isGuideToolRoute(route) || foreign || tool?.officialLoginRequired || !readiness.prepared ? null
+  const connectCard = conflict ? <p className="auth-guide-callout" data-testid="guide-config-conflict">{conflict}</p>
+    : !isGuideToolRoute(route) || foreign || tool?.officialLoginRequired || tool?.officialLoginUnknown || !readiness.prepared ? null
     : tool?.source === 'official' ? <GuideStateCard tone="ok" icon={Check} title={`已用${spaceBefore(officialName)}连好 ${name}`}>费用由官方订阅承担，不扣除当前账号余额。如需改用当前账号，请在首页工具卡片上切换。</GuideStateCard>
       : tool?.source === 'account' && readiness.connected && signedIn ? <GuideStateCard tone="ok" icon={Check} title={`已用当前账号连好 ${name}`}>账号专属密钥已写入，与账号余额共用额度，无需额外填写。</GuideStateCard>
         : !signedIn && !readiness.connected ? <GuideStateCard tone="off" icon={UserRound} title="登录后自动连接">登录后将自动为 {name} 写入专属密钥，无需手动配置。</GuideStateCard>
           : null
-  const notPrepared = isGuideToolRoute(route) && !readiness.prepared ? <GuideStateCard tone="off" icon={Download} title={`${spaceAfter(name)}尚未安装`}>请返回上一步完成安装后再连接。</GuideStateCard> : null
-  const readyToOpen = readiness.prepared && readiness.connected
+  const notPrepared = !waiting && isGuideToolRoute(route) && !readiness.prepared
+    ? tool?.detectionError ? <GuideStateCard tone="off" icon={RefreshCw} title="检测未完成">请重新检测工具状态。</GuideStateCard>
+      : <GuideStateCard tone="off" icon={Download} title={`${spaceAfter(name)}尚未安装`}>请返回上一步完成安装后再连接。</GuideStateCard> : null
+  const readyToOpen = !waiting && readiness.prepared && readiness.connected
   const showRecharge = Boolean(step === 'ready' && onFailureAction && route && readyToOpen && result?.usesAccountBalance)
   const unverifiedSwitch = switchedHere?.target === 'account' && !switchedHere.verified
   // 余额是 $0 时打开了也用不了：顶上那句换成首页的原话，「前往充值」紧跟在下面当主按钮，
   // 不用往下翻（主路卡点 F3）。「打开」照样能点，只是退成次按钮。没试通的改用自己带着出口，不叠这一套。
   const walletFirst = Boolean(showRecharge && result?.walletEmpty && !unverifiedSwitch)
   // 第 3 步还没连好时「下一步」灰着，悬停说一句还差什么（W81）；正忙着的时候灰着是别的原因，不说这句。
-  const connectPending = step === 'connect' && (!readiness.prepared || !readiness.connected)
+  const connectPending = step === 'connect' && (!readiness.prepared || (!readiness.connected && !guestPreview))
   const preparePending = step === 'prepare' && !readiness.prepared
-  const nextDisabled = locked || !route || preparePending || connectPending
+  const nextDisabled = navigationLocked || (step === 'connect' && locked) || !route || preparePending || connectPending
   const nextTitle = locked ? undefined : preparePending ? '请先完成运行环境与工具安装' : connectPending ? '请先完成上一项连接' : undefined
-  const installing = pending === '安装工具'
+  const job = isGuideToolRoute(route) ? installJob?.(route) : undefined
+  const installing = pending === '安装工具' || (Boolean(job) && !tool?.installed && pending !== '更新工具')
+  const jobActive = Boolean(job)
+  const [stopHint, setStopHint] = useState('')
+  const cancellation = useLatestRequest()
+  useEffect(() => {
+    setStopHint('')
+    return cancellation.invalidate
+  }, [route, jobActive, cancellation])
+  async function cancelInstallation() {
+    if (!isGuideToolRoute(route) || !job?.cancellable || job.cancelling || !onCancelInstall) return
+    const current = cancellation.begin()
+    try {
+      const outcome = await onCancelInstall(route)
+      if (current()) setStopHint(outcome.cancelled ? '正在停止安装，请等待检测结果。' : outcome.reason || '此步骤已无法取消。')
+    } catch {
+      if (current()) setStopHint('未能确认取消结果，请等待安装结束后重新检测。')
+    }
+  }
+
   // 「安装指南」交给软件外面去装，按钮不转圈、徽标也不改「安装中」。
-  const activity = installing && tool?.installMode !== 'external' ? 'install' : pending === '更新工具' ? 'update' : null
+  const activity = installing && tool?.installMode !== 'external' ? 'install' : pending === '更新工具' || job ? 'update' : null
   const toolStatus = guideToolStatus(Boolean(tool?.installed), update, activity)
   const installStepperActivity: 'install' | 'update' | 'runtime' | null = activity ?? (pending === '准备环境' ? 'runtime' : null)
-  const showInstallStepper = step === 'prepare' && isGuideToolRoute(route) && locked && (installStepperActivity !== null || Boolean(progress))
+  const showInstallStepper = step === 'prepare' && isGuideToolRoute(route)
+    && (installStepperActivity !== null || (busy && Boolean(fallbackProgress)))
+  const currentProgress = isGuideToolRoute(route) ? toolProgress?.(route) : undefined
+  const progress = currentProgress ?? fallbackProgress
   const installPhases = showInstallStepper ? resolveGuideInstallPhases({
-    label: progress?.label,
+    signedIn, phase: currentProgress?.phase, label: progress?.label,
     percent: progress?.percent,
     runtimeReady: tool?.runtimeReady,
     runtimeNotNeeded: tool?.runtimeNotNeeded || route === 'codexDesktop',
-    installed: tool?.installed,
-    configured: tool?.configured,
     activity: installStepperActivity,
   }) : null
-  const pause = () => { if (locked) return; if (route) saveProgress(route, step); onBack?.() }
+  const pause = () => { if (navigationLocked) return; if (route) saveProgress(route, step); onBack?.() }
   const footer = <>
-    {step !== 'ready' && onBack && <Button variant="ghost" disabled={locked} onClick={pause} testId="guide-pause">稍后继续</Button>}
-    {onHelp && <Button variant="ghost" disabled={locked} onClick={onHelp} testId="guide-help">需要帮助</Button>}
+    {step !== 'ready' && onBack && <Button variant="ghost" disabled={navigationLocked} onClick={pause} testId="guide-pause">稍后继续</Button>}
+    {onHelp && <Button variant="ghost" disabled={navigationLocked && !job} onClick={onHelp} testId="guide-help">需要帮助</Button>}
     <span className="auth-footer-spacer" />
     <span className="auth-guide-count">第 {currentStep + 1} 步，共 4 步</span>
-    {step !== 'choose' && <Button variant="secondary" disabled={locked} onClick={() => { setError(''); move(steps[currentStep - 1].id) }} testId="guide-back">上一步</Button>}
+    {step !== 'choose' && <Button variant="secondary" disabled={navigationLocked} onClick={() => {
+      if (pending === '检测工具') { owner.invalidate(); lock.current = false; setPending('') }
+      setError(''); setFailed(null); move(steps[currentStep - 1].id)
+    }} testId="guide-back">上一步</Button>}
     {step !== 'ready' && !(step === 'connect' && foreign === 'otherSite') && <Button variant={nextDisabled ? 'secondary' : 'primary'} disabled={nextDisabled} title={nextTitle} onClick={next} testId="guide-next">下一步</Button>}
     {/* 最后一步的「打开」「进入首页」放在底栏，跟「上一步」排在一起，内容再长也不用往下翻（D46，新手流程 N5）。 */}
     {step === 'ready' && <>
-      <Button variant="secondary" disabled={locked || !route} onClick={() => { if (route) complete(route, 'home') }} testId="guide-home">进入首页</Button>
+      <Button variant="secondary" disabled={navigationLocked || !route} onClick={() => { if (route) complete(route, 'home') }} testId="guide-home">进入首页</Button>
       <Button variant={(signedIn || readyToOpen) && !walletFirst ? 'primary' : 'secondary'} icon={route === 'chat' ? MessageSquare : Play} loading={pending === '打开工具'} disabled={locked || !readyToOpen} onClick={() => launch()} testId={route === 'chat' ? 'guide-chat' : 'guide-open-tool'}>{route === 'chat' ? '前往创作' : `打开 ${name}`}</Button>
     </>}
   </>
-  return <Dialog open title="新手引导" width={640} testId="onboarding-page" busy={locked} onClose={pause} initialFocus={heading} footer={footer}>
+  return <Dialog open title="新手引导" width={640} testId="onboarding-page" busy={navigationLocked} onClose={pause} initialFocus={heading} footer={footer}>
     <div className="auth-guide" data-testid="start-guide" data-guide-step={step} data-guide-route={route ?? ''} aria-busy={locked} data-busy={locked}>
-      <ol className="auth-stepper start-guide-steps" aria-label="首次使用进度">{steps.map((item, index) => <li key={item.id} aria-current={item.id === step ? 'step' : undefined} data-completed={index < currentStep}><i aria-hidden="true" /><span>{item.title}</span></li>)}</ol>
+      <ol className="auth-stepper start-guide-steps" aria-label="首次使用进度">{steps.map((item, index) => <li key={item.id} aria-current={item.id === step ? 'step' : undefined} data-completed={index < currentStep}><i aria-hidden="true" /><span>{item.id === 'ready' ? readyTitle : item.title}</span></li>)}</ol>
       {/* 步骤名已经在上面那条进度里；这一行只给读屏和换步时落焦点用。 */}
-      <h3 ref={heading} tabIndex={-1} className="auth-guide-heading" data-testid="guide-heading">{steps[currentStep].title}</h3>
+      <h3 ref={heading} tabIndex={-1} className="auth-guide-heading" data-testid="guide-heading">{step === 'ready' ? readyTitle : steps[currentStep].title}</h3>
       <div className="auth-guide-body">
-        {step === 'choose' && <><p className="auth-guide-lead">请选择一项，之后可随时安装其他工具。</p><fieldset className="auth-guide-choices" disabled={locked}><legend>开始方式</legend>{options.map((item) => <label className="auth-guide-choice" data-selected={route === item.id} key={item.id}><input type="radio" name="start-guide-route" value={item.id} checked={route === item.id} onChange={() => choose(item.id as GuideRoute)} data-testid={`guide-route-${item.id}`} /><BrandIcon tool={item.id} size={40} variant="tile" /><span className="auth-guide-choice-text"><strong>{item.name}{item.id === recommended && <Pill tone="accent" testId="guide-recommended">推荐</Pill>}</strong><span>{guideChoiceNote(item.id, platform)}</span></span></label>)}<label className="auth-guide-choice" data-selected={route === 'chat'}><input type="radio" name="start-guide-route" value="chat" checked={route === 'chat'} onChange={() => choose('chat')} data-testid="guide-route-chat" /><span className="auth-guide-chat-tile"><MessageSquare size={18} aria-hidden="true" /></span><span className="auth-guide-choice-text"><strong>在星芒中直接提问</strong><span>无需安装，在「创作」中提问</span></span></label>{(createAvailable || route === 'create') && <label className="auth-guide-choice" data-selected={route === 'create'}><input type="radio" name="start-guide-route" value="create" checked={route === 'create'} onChange={() => choose('create')} data-testid="guide-route-create" /><span className="auth-guide-chat-tile"><Clapperboard size={18} aria-hidden="true" /></span><span className="auth-guide-choice-text"><strong>生成图片和视频</strong><span>无需安装，在「创作」中使用画布和视频</span></span></label>}</fieldset></>}
+        {step === 'choose' && <><p className="auth-guide-lead">请选择一项，之后可随时安装其他工具。</p><fieldset className="auth-guide-choices" disabled={navigationLocked}><legend>开始方式</legend>{options.map((item) => <label className="auth-guide-choice" data-selected={route === item.id} key={item.id}><input type="radio" name="start-guide-route" value={item.id} checked={route === item.id} onChange={() => choose(item.id as GuideRoute)} data-testid={`guide-route-${item.id}`} /><BrandIcon tool={item.id} size={40} variant="tile" /><span className="auth-guide-choice-text"><strong>{item.name}{item.id === recommended && <Pill tone="accent" testId="guide-recommended">推荐</Pill>}</strong><span>{guideChoiceNote(item.id, platform)}</span></span></label>)}<label className="auth-guide-choice" data-selected={route === 'chat'}><input type="radio" name="start-guide-route" value="chat" checked={route === 'chat'} onChange={() => choose('chat')} data-testid="guide-route-chat" /><span className="auth-guide-chat-tile"><MessageSquare size={18} aria-hidden="true" /></span><span className="auth-guide-choice-text"><strong>在星芒中直接提问</strong><span>无需安装，在「创作」中提问</span></span></label>{(createAvailable || route === 'create') && <label className="auth-guide-choice" data-selected={route === 'create'}><input type="radio" name="start-guide-route" value="create" checked={route === 'create'} onChange={() => choose('create')} data-testid="guide-route-create" /><span className="auth-guide-chat-tile"><Clapperboard size={18} aria-hidden="true" /></span><span className="auth-guide-choice-text"><strong>生成图片和视频</strong><span>无需安装，在「创作」中使用画布和视频</span></span></label>}</fieldset></>}
         {step === 'prepare' && route === 'chat' && <GuideStateCard tone="ok" icon={Check} title="无需准备">在「创作」中直接提问，费用从当前账号余额扣除。</GuideStateCard>}
         {step === 'prepare' && isGuideToolRoute(route) && <>
           <p className="auth-guide-lead">{readiness.prepared ? update ? `${name} 已安装，但${update.knownIssue ? '该版本存在已知问题，使用时可能出错' : '版本较旧'}，建议先${update.manualHint ? '用它原来的方式更新' : `点击「${updateLabel}」`}。${update.knownIssue ? '' : '也可不更新，直接点击「下一步」。'}` : `${name} 已安装。` : oneButton ? '请点击「安装」，所需运行环境将一并安装。' : `核对 ${name} 的安装状态，再按顺序准备。`}</p>
-          {!tool || tool.detectionError ? <p className="auth-error" role="alert">暂时无法确认工具是否已安装，请重新检测。</p> : <div className="auth-guide-checklist">
+          {waiting && !tool ? <p role="status">正在检测工具…</p> : !tool || tool.detectionError ? <p className="auth-error" role="alert">暂时无法确认工具是否已安装，请重新检测。</p> : <div className="auth-guide-checklist">
             {guideNeedsNodeRuntime(route, tool) && <div className="auth-guide-check-row"><Terminal size={20} aria-hidden="true" /><div><strong>运行环境</strong><p>{tool.runtimeReady ? '运行环境已就绪' : oneButton ? '安装时将一并安装' : runtimeByApp ? '命令行工具需要运行环境' : '在应用外安装完成后回来重新检测'}</p></div><Pill tone={tool.runtimeReady ? 'ok' : oneButton ? 'neutral' : 'warn'}>{tool.runtimeReady ? '已就绪' : oneButton ? '自动准备' : '待准备'}</Pill>{!tool.runtimeReady && !oneButton && onInstallRuntime && <Button variant="primary" size="sm" icon={Download} disabled={locked} onClick={() => void run('准备环境', onInstallRuntime)} testId="guide-node">{runtimeByApp ? '一键安装' : '安装指南'}</Button>}</div>}
-            <div className="auth-guide-check-row"><BrandIcon tool={route} size={26} /><div><strong>{name}</strong><p>{installing ? signedIn ? '正在安装并配置账号…' : '正在安装…' : activity === 'update' ? '正在更新…' : tool.installed ? `已安装${tool.version ? ` v${tool.version}` : ''}${update?.target ? `，${update.newer ? '新版' : '推荐版本'}是 ${update.target}` : readiness.prepared ? '，可直接使用' : ''}` : '未安装'}</p></div><Pill tone={toolStatus.tone} testId="guide-tool-status">{toolStatus.label}</Pill>{update && !update.manualHint && <Button size="sm" icon={Download} loading={activity === 'update'} disabled={locked} onClick={gatedUpdate && installGate ? () => stopAtInstallGate(installGate) : updateTool} testId="guide-update">{activity === 'update' ? toolStatus.label : gatedUpdate && installGate ? installAccountGateLabel(installGate, '更新') : updateLabel}</Button>}{!tool.installed && tool.supported !== false && tool.installMode !== 'unavailable' && <Button variant={!guideNeedsNodeRuntime(route, tool) || oneButton || tool.runtimeReady ? 'primary' : 'secondary'} size="sm" icon={Download} disabled={locked || (!oneButton && guideNeedsNodeRuntime(route, tool) && !tool.runtimeReady)} loading={activity === 'install'} onClick={gatedInstall && installGate ? () => stopAtInstallGate(installGate) : install} testId="guide-install">{activity === 'install' ? toolStatus.label : tool.installMode === 'external' ? '安装指南' : gatedInstall && installGate ? installAccountGateLabel(installGate, '安装') : '安装'}</Button>}</div>
+            <div className="auth-guide-check-row"><BrandIcon tool={route} size={26} /><div><strong>{name}</strong><p>{installing ? signedIn ? '正在安装并配置账号…' : '正在安装…' : activity === 'update' ? '正在更新…' : tool.installed ? `已安装${tool.version ? ` v${tool.version}` : ''}${update?.target ? `，${update.newer ? '新版' : '推荐版本'}是 ${update.target}` : readiness.prepared ? '，可继续设置' : ''}` : '未安装'}</p></div><Pill tone={toolStatus.tone} testId="guide-tool-status">{toolStatus.label}</Pill>{update && !update.manualHint && <Button size="sm" icon={Download} loading={activity === 'update'} disabled={locked} onClick={gatedUpdate && installGate ? () => stopAtInstallGate(installGate) : updateTool} testId="guide-update">{activity === 'update' ? toolStatus.label : gatedUpdate && installGate ? installAccountGateLabel(installGate, '更新') : updateLabel}</Button>}{!tool.installed && tool.supported !== false && tool.installMode !== 'unavailable' && <Button variant={!guideNeedsNodeRuntime(route, tool) || oneButton || tool.runtimeReady ? 'primary' : 'secondary'} size="sm" icon={Download} disabled={locked || (!oneButton && guideNeedsNodeRuntime(route, tool) && !tool.runtimeReady)} loading={activity === 'install'} onClick={gatedInstall && installGate ? () => stopAtInstallGate(installGate) : install} testId="guide-install">{activity === 'install' ? toolStatus.label : tool.installMode === 'external' ? '安装指南' : gatedInstall && installGate ? installAccountGateLabel(installGate, '安装') : '安装'}</Button>}</div>
             {update?.manualHint && <p className="auth-hint" data-testid="guide-update-manual">{update.manualHint}</p>}
             {(tool.supported === false || tool.installMode === 'unavailable') && <p className="auth-error">当前平台暂不支持该工具，请返回选择其他开始方式。</p>}
           </div>}
-          <div><Button variant="ghost" size="sm" icon={RefreshCw} disabled={locked} onClick={() => void run('检测工具', onDetect)} testId="guide-installed-rescan">已安装，重新检测</Button></div>
+          <div className="auth-form-actions">
+            {job?.cancellable && onCancelInstall && <Button size="sm" disabled={job.cancelling} onClick={() => void cancelInstallation()} testId="guide-install-cancel">{job.cancelling ? '正在停止' : '取消安装'}</Button>}
+            <Button variant="ghost" size="sm" icon={RefreshCw} disabled={locked} onClick={() => void run('检测工具', onDetect)} testId="guide-installed-rescan">已安装，重新检测</Button>
+          </div>
+          {job && (stopHint || !job.cancellable) && <p className="auth-hint" role="status" data-testid="guide-install-cancel-status">{stopHint || '当前步骤无法取消，请等待安装完成。'}</p>}
           {showInstallStepper && installPhases && (
             <GuideInstallStepper name={name} phases={installPhases} progress={progress} pending={pending} />
           )}
         </>}
         {step === 'prepare' && isGuideToolRoute(route) && installGate && (gatedInstall || gatedUpdate) && <p className="auth-guide-note" data-testid="guide-install-gate-note" data-gate={installGate}><Info size={15} aria-hidden="true" /><span>{installAccountGateNotice(installGate)}</span></p>}
-        {step === 'prepare' && !signedIn && !(isGuideToolRoute(route) && (gatedInstall || gatedUpdate)) && <p className="auth-guide-note"><Info size={15} aria-hidden="true" /><span>登录后会自动连接账号。</span></p>}
-        {step === 'connect' && route === 'chat' && <>{signedIn ? <GuideStateCard tone="ok" icon={Check} title="账号已就绪">创作与各工具共用当前账号的余额。</GuideStateCard> : <GuideStateCard tone="off" icon={UserRound} title="登录后即可使用">登录后即可在「创作」中提问，无需任何配置。</GuideStateCard>}{!signedIn && <div className="auth-form-actions"><Button variant="primary" icon={LogIn} onClick={onLogin} testId="guide-login">登录账号</Button></div>}</>}
-        {step === 'connect' && isGuideToolRoute(route) && readiness.prepared && <>
+        {step === 'prepare' && installing && walletEmpty && !installGate && <p className="auth-guide-note" data-testid="guide-prepare-wallet-hint"><Info size={15} aria-hidden="true" /><span>{walletEmptyLead}</span></p>}
+        {step === 'prepare' && !signedIn && !(isGuideToolRoute(route) && (gatedInstall || gatedUpdate)) && !error && !showInstallStepper && <p className="auth-hint">{tool?.installMode === 'external' ? '登录后会自动连接账号。' : '登录后可确认账号和连接方式。'}</p>}
+        {step === 'connect' && route === 'chat' && <>{signedIn ? <GuideStateCard tone="ok" icon={Check} title="账号已就绪">创作与各工具共用当前账号的余额。</GuideStateCard> : <GuideStateCard tone="off" icon={UserRound} title="登录后即可使用">登录后即可在「创作」中提问，无需任何配置。</GuideStateCard>}{!signedIn && <div className="auth-form-actions"><Button variant="primary" icon={LogIn} onClick={requestLogin} testId="guide-login">登录账号</Button></div>}</>}
+        {platform === 'win' && route === 'codexDesktop' && (step === 'connect' || step === 'ready') && (
+          <p className="auth-hint" data-testid="guide-codex-windows">开始菜单中可能显示为 ChatGPT。打开后在侧栏切换到 Codex。请在星芒中设置密钥，勿粘贴到原厂登录页。已打开的应用需退出后重新打开。</p>
+        )}
+        {step === 'connect' && isGuideToolRoute(route) && !waiting && readiness.prepared && <>
           {keySyncFailure && <p className="auth-error" role="alert" data-testid="guide-key-sync-failure">{keySyncFailure.text}</p>}
-          {connectCard ?? <>{foreign ? <p className="auth-guide-lead" data-testid="guide-foreign-key" data-key-state={foreign}>{foreignLead[foreign]}</p> : <p className="auth-guide-lead">{name} 的连接方式：<strong>{sourceLabel}</strong></p>}<p className="auth-guide-callout" data-testid={tool?.officialLoginRequired ? 'guide-official-login' : undefined}>{foreign ? `${foreignCallout[foreign]}${codexShared}` : tool?.source === 'unknown' ? '原有配置已保留。请先查看处理步骤，确认需保留的设置后再选择连接方式。' : tool?.officialLoginRequired ? `当前选择的是官方账号，但尚未在 ${name} 中登录。请打开 ${name}，并使用 ChatGPT 账号登录后重新检测，或在配置中改用当前账号。` : readiness.connected ? '当前连接已确认。如需更换密钥、模型或工作文件夹，请打开配置。' : '打开配置选择连接来源、密钥、模型和工作文件夹，确认后保存。'}</p></>}
+          {connectCard ?? <>{foreign ? <p className="auth-guide-lead" data-testid="guide-foreign-key" data-key-state={foreign}>{foreignLead[foreign]}</p> : <p className="auth-guide-lead">{name} 的连接方式：<strong>{sourceLabel}</strong></p>}<p className="auth-guide-callout" data-testid={tool?.officialLoginRequired ? 'guide-official-login' : undefined}>{foreign ? `${foreignCallout[foreign]}${codexShared}` : tool?.source === 'unknown' ? '原有配置已保留。请先查看处理步骤，确认需保留的设置后再选择连接方式。' : tool?.officialLoginUnknown ? `登录状态未确认。请在 ${name} 中核对官方账号后重新检测。` : tool?.officialLoginRequired ? `当前选择的是官方账号，但尚未在 ${name} 中登录。请打开 ${name}，并使用 ${officialName}登录后重新检测，或在配置中改用当前账号。` : readiness.connected ? '当前连接已确认。如需更换密钥、模型或工作文件夹，请打开配置。' : '打开配置选择连接来源、密钥、模型和工作文件夹，确认后保存。'}</p></>}
           {officialNote && <p className="auth-hint" data-testid="guide-official-note">{officialNote}</p>}{tool?.model && <p className="auth-hint">模型：{tool.model}</p>}{tool?.workspace && <p className="auth-hint">工作文件夹：{tool.workspace}</p>}
-          <div className="auth-form-actions">{!signedIn && !foreign && !readiness.connected && <Button variant="primary" icon={LogIn} disabled={locked} onClick={onLogin} testId="guide-login">登录账号</Button>}{offerKeySync && <Button variant="primary" icon={KeyRound} disabled={locked} onClick={retryKeySync} testId="guide-key-sync-retry">重新同步</Button>}{offerSwitch && <Button icon={KeyRound} variant={foreign === 'otherSite' ? 'primary' : 'secondary'} loading={pending === '改用当前账号'} disabled={locked} onClick={switchAccount} testId="guide-switch-account">{switchButton}</Button>}{foreign !== 'otherSite' && <><Button icon={Settings} variant={readiness.connected || offerSwitch || offerKeySync || !signedIn ? 'secondary' : 'primary'} disabled={locked} onClick={() => void run('确认连接', () => onConfigure(route))} testId="guide-config">{tool?.source === 'unknown' && !foreign ? '查看已有配置处理步骤' : readiness.connected ? '查看连接配置' : '前往连接'}</Button><Button variant="ghost" icon={RefreshCw} disabled={locked} onClick={() => void run('检测工具', onDetect)} testId="guide-connection-rescan">重新检测</Button></>}</div>
+          <div className="auth-form-actions">{!signedIn && !conflict && !foreign && !readiness.connected && <Button variant="primary" icon={LogIn} disabled={locked} onClick={requestLogin} testId="guide-login">登录账号</Button>}{offerKeySync && <Button variant="primary" icon={KeyRound} disabled={locked} onClick={retryKeySync} testId="guide-key-sync-retry">重新同步</Button>}{offerSwitch && <Button icon={KeyRound} variant={foreign === 'otherSite' ? 'primary' : 'secondary'} loading={pending === '改用当前账号'} disabled={locked} onClick={switchAccount} testId="guide-switch-account">{switchButton}</Button>}{foreign !== 'otherSite' && <><Button icon={Settings} variant={readiness.connected || offerSwitch || offerKeySync || !signedIn ? 'secondary' : 'primary'} disabled={locked} onClick={() => void run('确认连接', () => onConfigure(route))} testId="guide-config">{conflict ? '查看处理方式' : tool?.source === 'unknown' && !foreign ? '查看已有配置处理步骤' : readiness.connected ? '查看连接配置' : '前往连接'}</Button><Button variant="ghost" icon={RefreshCw} disabled={locked} onClick={() => void run('检测工具', onDetect)} testId="guide-connection-rescan">重新检测</Button></>}</div>
           {!connectCard && result && <GuideResultCard result={result} />}
         </>}
         {(step === 'connect' || step === 'ready') && notPrepared}
         {step === 'ready' && <>
-          {readiness.prepared && <p className="auth-guide-lead" data-testid={walletFirst ? 'guide-wallet-empty' : undefined}>{walletFirst ? walletEmptyLead : route === 'chat' ? '请从一个问题开始，逐步熟悉星芒。' : readiness.connected ? unverifiedSwitch ? `${name} 已改用当前账号，但未能确认连接可用。` : `${name} 已准备好。打开工具，即可开始第一次任务。` : '工具或配置状态已变化，请返回复核。'}</p>}
+          {!waiting && readiness.prepared && <p className="auth-guide-lead" data-testid={walletFirst ? 'guide-wallet-empty' : undefined}>{guestPreview ? '已有账号设置，请先登录再打开工具。' : walletFirst ? walletEmptyLead : route === 'chat' ? '请从一个问题开始，逐步熟悉星芒。' : readiness.connected ? unverifiedSwitch ? `${name} 已改用当前账号，但未能确认连接可用。` : `${name} 已准备好。打开工具，即可开始第一次任务。` : '工具或配置状态已变化，请返回复核。'}</p>}
           {walletFirst && route && <div className="auth-form-actions" data-testid="guide-recharge"><Button variant="primary" icon={Zap} disabled={locked} onClick={() => recharge(route)} testId="guide-recharge-button">前往充值</Button></div>}
           {/* 「已用当前账号连好。想换密钥或模型，点这里」引导里不再出（D46）：新手用不着，下面一行已经写着用的是当前账号。 */}
           {switchedHere && <div className="auth-hint auth-guide-connected" data-testid="guide-switched-note" data-backup-id={switchedHere.backupId.trim() || undefined}><p>{switchReceipt(switchedHere)}</p>{switchedHere.target === 'account' && !switchedHere.verified && onFailureAction && guideFailureExits(switchedHere.message).map((action) => <Button key={action.id} size="sm" disabled={locked} onClick={() => onFailureAction(action.id)} testId={`guide-exit-${action.id}`}>{action.label}</Button>)}</div>}
-          {result && <GuideResultCard result={result} collapse />}
+          {result && !guestPreview && <GuideResultCard result={result} collapse />}
           {/* 只给那句中文：「新开一个终端，敲这一条」引导里不给（D46），点「打开」星芒就替他敲了，首页那份照旧。 */}
+          {platform === 'win' && route === 'grok' && readyToOpen && <p className="auth-hint" data-testid="guide-terminal-check">可从星芒打开 Grok。如需在终端使用，请新开终端运行 grok --version，确认能看到版本号。</p>}
           {definition?.firstRun && readyToOpen && <FirstRunSteps key={`${route}:${tool?.freshFolder === true}`} name={name} firstRun={definition.firstRun} testId="guide-first-run" freshFolder={tool?.freshFolder === true} withCommand={false} />}
           {result?.prompt && readyToOpen && <GuideFirstTaskPrompt key={route} prompt={result.prompt} copiedNotice={route === 'chat' ? '已复制，请粘贴到对话中发送' : `已复制，请粘贴到 ${spaceAfter(name)}中发送`} disabled={locked} />}
           <div className="auth-guide-ready-actions">
-            {!signedIn && !readyToOpen && <Button variant="primary" icon={LogIn} disabled={locked} onClick={onLogin} testId="guide-ready-login">前往登录</Button>}
+            {!signedIn && !readyToOpen && <Button variant="primary" icon={LogIn} disabled={locked} onClick={requestLogin} testId="guide-ready-login">前往登录</Button>}
             {offerOtherFolder && readyToOpen && <Button variant="secondary" icon={FolderOpen} disabled={locked} onClick={() => launch(true)} testId="guide-open-tool-choose-folder">{chooseWorkspaceLabel}</Button>}
             {showRecharge && !walletFirst && route && <span className="auth-guide-recharge" data-testid="guide-recharge"><Button variant="ghost" icon={Zap} disabled={locked} onClick={() => recharge(route)} testId="guide-recharge-button">前往充值</Button></span>}
-            {!signedIn && readyToOpen && <Button variant="secondary" icon={LogIn} disabled={locked} onClick={onLogin} testId="guide-ready-login">前往登录</Button>}
-            {!signedIn && onRegister && <Button variant="secondary" icon={UserPlus} disabled={locked} onClick={onRegister} testId="guide-ready-register">注册新账号</Button>}
+            {!signedIn && readyToOpen && <Button variant="secondary" icon={LogIn} disabled={locked} onClick={requestLogin} testId="guide-ready-login">前往登录</Button>}
+            {!signedIn && onRegister && <Button variant="secondary" icon={UserPlus} disabled={locked} onClick={() => route && onRegister({ route, step })} testId="guide-ready-register">注册新账号</Button>}
             <span className="auth-footer-spacer" />
             <Button variant="ghost" size="sm" icon={RefreshCw} disabled={locked} onClick={() => void run('检测工具', onDetect)} testId="guide-ready-rescan">重新检测</Button>
           </div>
         </>}
-        {!showInstallStepper && pending && <p className="auth-hint" role="status">正在{pending}，请稍候</p>}{!showInstallStepper && progress && locked && (typeof progress.percent === 'number' ? <Progress value={progress.percent} label={progress.label} testId="guide-progress" /> : <p className="auth-hint" role="status" data-testid="guide-progress-text">{progress.label}</p>)}{error && <p className="auth-error" role="alert" data-testid="guide-error">{error}</p>}{error && failureNote?.detail && <details className="auth-guide-raw" open={!failureNote.reason} data-testid="guide-error-raw"><summary>原始信息（供客服查看）</summary><pre>{failureNote.detail}</pre></details>}{error && (replaceFirst || failed || (support && failureNote) || (onFailureAction && failureExits.some((action) => action.id !== 'replaceNode'))) && <div className="auth-form-actions auth-guide-exits">{error && replaceFirst && failed && <Button variant="primary" disabled={locked} onClick={() => onFailureAction?.('replaceNode', () => void run(failed.action, failed.work))} testId="guide-exit-replaceNode">更新 Node.js</Button>}{error && failed && <Button icon={RefreshCw} disabled={locked} onClick={() => void run(failed.action, failed.work)} testId="guide-retry">重试</Button>}{error && support && failureNote && <Button icon={Copy} disabled={locked} onClick={copySupport} testId="guide-copy-support">复制给客服</Button>}{error && onFailureAction && failureExits.filter((action) => action.id !== 'replaceNode').map((action) => <Button key={action.id} disabled={locked} onClick={() => onFailureAction(action.id)} testId={`guide-exit-${action.id}`}>{action.label}</Button>)}</div>}{error && supportCopy && <p className="auth-hint" role="status" data-testid="guide-copy-support-status">{supportCopy.state === 'ok' ? '已复制，请发送给客服' : '复制失败，请手动选中以下内容复制'}</p>}{error && supportCopy?.state === 'failed' && <pre className="auth-guide-support-text" data-testid="guide-copy-support-text">{supportCopy.text}</pre>}{storageWarning && <p className="auth-hint" role="status">{storageWarning}</p>}
+        {!pending && preparationLabel && <p className="auth-hint" role="status">{preparationLabel}</p>}
+        {waiting && tool && !pending && !preparationLabel && step !== 'choose' && <p className="auth-hint" role="status">正在核对工具和账号设置，完成后即可操作。</p>}
+        {!showInstallStepper && pending && <p className="auth-hint" role="status">正在{pending}，请稍候</p>}{!showInstallStepper && progress && (busy || pending) && (typeof progress.percent === 'number' ? <Progress value={progress.percent} label={progress.label} testId="guide-progress" /> : <p className="auth-hint" role="status" data-testid="guide-progress-text">{progress.label}</p>)}
+        {error && <p ref={failureMessage} className="auth-error" role="alert" data-testid="guide-error">{error}</p>}
+        {error && failureNote?.detail && <details className="auth-guide-raw" open={!failureNote.reason} data-testid="guide-error-raw"><summary>原始信息（供客服查看）</summary><pre>{failureNote.detail}</pre></details>}{error && (replaceFirst || failed || (support && failureNote) || (onFailureAction && failureExits.some((action) => action.id !== 'replaceNode'))) && <div className="auth-form-actions auth-guide-exits">{error && replaceFirst && failed && <Button variant="primary" disabled={locked} onClick={() => onFailureAction?.('replaceNode', () => void run(failed.action, failed.work))} testId="guide-exit-replaceNode">更新 Node.js</Button>}{error && failed && <Button icon={RefreshCw} disabled={locked} onClick={() => void run(failed.action, failed.work)} testId="guide-retry">重试</Button>}{error && support && failureNote && <Button icon={Copy} disabled={locked} onClick={copySupport} testId="guide-copy-support">复制给客服</Button>}{error && onFailureAction && failureExits.filter((action) => action.id !== 'replaceNode').map((action) => <Button key={action.id} disabled={locked} onClick={() => onFailureAction(action.id)} testId={`guide-exit-${action.id}`}>{action.label}</Button>)}</div>}{error && supportCopy && <p className="auth-hint" role="status" data-testid="guide-copy-support-status">{supportCopy.state === 'ok' ? '已复制，请发送给客服' : '复制失败，请手动选中以下内容复制'}</p>}{error && supportCopy?.state === 'failed' && <pre className="auth-guide-support-text" data-testid="guide-copy-support-text">{supportCopy.text}</pre>}{storageWarning && <p className="auth-hint" role="status">{storageWarning}</p>}
       </div>
     </div>
   </Dialog>

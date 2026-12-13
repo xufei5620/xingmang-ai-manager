@@ -19,7 +19,7 @@ import { configBackupSuffix, staleConfigBackups, uniqueConfigBackupPath } from '
 import { noteToolConfigWrite } from './config-read-cache'
 import type { FilePlan, FileRemovePlan, NativeConfigSaveResult, NativeConfigWriteHooks } from './config-files'
 import { assertNoReparseComponents, renameWithTransientRetrySync } from './safe-local-data'
-import { resolveRelocatedPath } from './relocated-folders'
+import { activeRelocatedFolderPolicy, resolveRelocatedPath, verifyPlainProfilePath } from './relocated-folders'
 import { configLinkRefusalMessage } from './config-link-refusal'
 import { configWriteBlockerMessage, type ConfigWriteBlocker } from './config-write-blocker'
 
@@ -193,7 +193,7 @@ export function explainConfigWriteFailure(
 }
 
 /** 符号链接、硬链接都算：dotfiles 工具两种都做。 */
-function isLinkedFile(info: fs.Stats): boolean {
+function isLinkedFile(info: fs.Stats | fs.BigIntStats): boolean {
   return info.isSymbolicLink() || (info.isFile() && info.nlink > 1)
 }
 
@@ -210,13 +210,14 @@ function linkedConfigError(filePath: string, kind: 'file' | 'folder', detail: st
 /**
  * 配置文件本身是链接时，要赶在下面逐级检查之前认出来：那一步把它报成「不能经过符号链接或目录联接」，
  * 界面于是说「文件夹被搬到了别的位置」，客户去「检查」页也找不到是哪个文件夹（#1100 第2条）。
- * 这里只是先认、换个说法，后面的检查一个不少；读不到就交给后面照原样报。
+ * 这里只是先认、换个说法，后面的检查一个不少。普通路径已见到的变化当场拒绝，通用分支读不到仍交给后面报。
  */
-function assertConfigFileNotLinked(resolvedPath: string, shownPath: string): void {
-  let info: fs.Stats
+function assertConfigFileNotLinked(resolvedPath: string, shownPath: string, ordinary: ConfigChain | null): void {
+  let info: fs.Stats | fs.BigIntStats
   try {
-    info = fs.lstatSync(resolvedPath)
-  } catch {
+    info = configEntry(resolvedPath, ordinary)
+  } catch (error) {
+    if (ordinary && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     return
   }
   if (isLinkedFile(info)) throw linkedConfigError(shownPath, 'file', `配置目标不是单链接普通文件，已拒绝写入：${resolvedPath}`)
@@ -270,6 +271,7 @@ type PreparedFilePlan = FilePlan & {
   backupPath: string | null
   existed: boolean
   temporaryPath: string
+  pendingTemporary: boolean
   /** 写回前那份原文不是合法 UTF-8（见 NotUtf8ConfigRewrite）。 */
   notUtf8: boolean
 }
@@ -337,9 +339,11 @@ function pruneBackups(filePath: string, providerRoot: string): void {
   }
 }
 
-function writeDurableUtf8(filePath: string, content: string, providerRoot: string): void {
+function writeDurableUtf8(plan: PreparedFilePlan & { content: string }, providerRoot: string): void {
+  const { temporaryPath: filePath, content } = plan
   assertSafeConfigPath(filePath, providerRoot, 'file')
   const descriptor = fs.openSync(filePath, 'wx', 0o600)
+  plan.pendingTemporary = true
   try {
     fs.writeFileSync(descriptor, content, { encoding: 'utf8' })
     fs.fsyncSync(descriptor)
@@ -356,31 +360,77 @@ function removeIfPresent(filePath: string): void {
   }
 }
 
+type ConfigChain = ReadonlyMap<string, fs.BigIntStats>
+
+// Only the exact, already resolved direct child can prove both operands in
+// one descent. Special spellings and relocated roots still need both resolvers.
+function ordinaryConfigChild(file: string, root: string): ConfigChain | null {
+  if (process.platform !== 'win32' || file.length >= 260 || path.win32.dirname(file) !== root
+    || activeRelocatedFolderPolicy()?.homeDirectories[0] === file
+    || path.win32.resolve(root) !== root || path.win32.resolve(file) !== file
+    || /(?:^|\\)(?:con|conin\$|conout\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|\\|$)|[\x00-\x1f]/i.test(file)) return null
+  const chain = new Map<string, fs.BigIntStats>()
+  if (!verifyPlainProfilePath(file, chain) || !chain.has(root) || chain.get(file)?.isDirectory()) return null
+  return chain
+}
+
+function assertUnchangedEntry(before: fs.BigIntStats | undefined, now: fs.BigIntStats): void {
+  if (!before || now.isSymbolicLink() || before.dev !== now.dev || before.ino !== now.ino
+    || before.mode !== now.mode || before.nlink !== now.nlink || before.birthtimeNs !== now.birthtimeNs
+    || (before.isFile() && (before.size !== now.size || before.mtimeNs !== now.mtimeNs || before.ctimeNs !== now.ctimeNs))) {
+    throw new Error('配置路径身份已改变')
+  }
+}
+
+function configEntry(name: string, ordinary: ConfigChain | null): fs.Stats | fs.BigIntStats {
+  if (!ordinary) return fs.lstatSync(name)
+  try {
+    const info = fs.lstatSync(name, { bigint: true })
+    assertUnchangedEntry(ordinary.get(name), info)
+    return info
+  } catch (error) {
+    if (ordinary.has(name) && (error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('配置路径已消失')
+    throw error
+  }
+}
+
 export function assertSafeConfigPath(filePath: string, rootDirectory: string, target: 'file' | 'parent'): void {
   // A profile moved to another disk is judged at where it lives now; any link the
   // relocation policy does not accept stays in the path and is rejected below.
-  const root = resolveRelocatedPath(rootDirectory)
-  const resolved = resolveRelocatedPath(filePath)
+  const ordinary = ordinaryConfigChild(filePath, rootDirectory)
+  const root = ordinary ? rootDirectory : resolveRelocatedPath(rootDirectory)
+  const resolved = ordinary ? filePath : resolveRelocatedPath(filePath)
   const relative = path.relative(root, resolved)
   if (!relative || relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative)) {
     throw new Error(`配置路径越过 Provider 根目录，已拒绝写入：${filePath}`)
   }
 
-  assertNoReparseComponents(root, 'Provider 配置根目录')
-  if (target === 'file') assertConfigFileNotLinked(resolved, filePath)
+  if (!ordinary) assertNoReparseComponents(root, 'Provider 配置根目录')
+  if (target === 'file') assertConfigFileNotLinked(resolved, filePath, ordinary)
   const stopAt = target === 'parent' ? path.dirname(resolved) : resolved
-  assertNoReparseComponents(stopAt, '配置路径')
+  if (ordinary) {
+    // Even a parent-only check must independently revisit the leaf (or its
+    // absence). Losing eligibility here is a race, never a reason to retry.
+    const current = new Map<string, fs.BigIntStats>()
+    if (!verifyPlainProfilePath(resolved, current) || current.size !== ordinary.size) {
+      throw new Error('配置路径已改变')
+    }
+    for (const [name, info] of current) assertUnchangedEntry(ordinary.get(name), info)
+  } else {
+    assertNoReparseComponents(stopAt, '配置路径')
+  }
 
   let canonicalRoot: string | null = null
   try {
-    const rootInfo = fs.lstatSync(root)
+    const rootInfo = configEntry(root, ordinary)
     if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) {
       throw new Error(`配置根目录不是安全的本地目录：${root}`)
     }
     canonicalRoot = fs.realpathSync.native(root)
+    if (ordinary && canonicalRoot !== root) throw new Error('配置根目录位置已改变')
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('配置根目录')) throw error
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+    if (ordinary || (error as NodeJS.ErrnoException).code !== 'ENOENT') {
       throw new Error(`无法验证配置根目录：${root}`)
     }
   }
@@ -389,9 +439,9 @@ export function assertSafeConfigPath(filePath: string, rootDirectory: string, ta
   let current = root
   for (const segment of segments) {
     current = path.join(current, segment)
-    let info: fs.Stats
+    let info: fs.Stats | fs.BigIntStats
     try {
-      info = fs.lstatSync(current)
+      info = configEntry(current, ordinary)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
       throw error
@@ -408,6 +458,7 @@ export function assertSafeConfigPath(filePath: string, rootDirectory: string, ta
     }
     if (canonicalRoot) {
       const canonical = fs.realpathSync.native(current)
+      if (ordinary && canonical !== current) throw new Error('配置路径位置已改变')
       const canonicalRelative = path.relative(canonicalRoot, canonical)
       if (
         canonicalRelative.startsWith(`..${path.sep}`)
@@ -421,7 +472,7 @@ export function assertSafeConfigPath(filePath: string, rootDirectory: string, ta
 
   if (target === 'file') {
     try {
-      const info = fs.lstatSync(resolved)
+      const info = configEntry(resolved, ordinary)
       if (isLinkedFile(info)) throw linkedConfigError(filePath, 'file', `配置目标不是单链接普通文件，已拒绝写入：${resolved}`)
       if (!info.isFile()) {
         throw new Error(`配置目标不是单链接普通文件，已拒绝写入：${resolved}`)
@@ -480,6 +531,7 @@ function prepareFilePlans(plans: FilePlan[], providerRoot: string): PreparedFile
       ...plan,
       existed,
       backupPath: existed ? uniqueConfigBackupPath(plan.path, suffix) : null,
+      pendingTemporary: false,
       temporaryPath: `${plan.path}.xingmang-${randomUUID()}.tmp`,
       // 拿掉的那份整个挪走、不经解码，不用看。
       notUtf8: existed && !isRemovePlan(plan) && existingConfigNotUtf8(plan.path),
@@ -490,12 +542,14 @@ function prepareFilePlans(plans: FilePlan[], providerRoot: string): PreparedFile
 function rollbackCommittedPlans(
   committed: PreparedFilePlan[],
   providerRoot: string,
+  shouldRollback?: NativeConfigWriteHooks['shouldRollback'],
 ): Error[] {
   const rollbackErrors: Error[] = []
   for (const plan of [...committed].reverse()) {
     if (plan.existed && plan.backupPath) {
       const rollbackPath = `${plan.path}.xingmang-rollback-${randomUUID()}.tmp`
       let rollbackCopyCreated = false
+      const changed = new Error('配置已由其他程序修改，保留现有内容')
       try {
         assertSafeSourceAndTarget(plan.backupPath, rollbackPath, providerRoot)
         fs.copyFileSync(plan.backupPath, rollbackPath, fs.constants.COPYFILE_EXCL)
@@ -503,11 +557,14 @@ function rollbackCommittedPlans(
         renameWithTransientRetrySync(
           rollbackPath,
           plan.path,
-          () => assertSafeSourceAndTarget(rollbackPath, plan.path, providerRoot),
+          () => {
+            if (shouldRollback && !shouldRollback(plan.path)) throw changed
+            assertSafeSourceAndTarget(rollbackPath, plan.path, providerRoot)
+          },
         )
         rollbackCopyCreated = false
       } catch (error) {
-        rollbackErrors.push(error instanceof Error ? error : new Error(String(error)))
+        if (error !== changed) rollbackErrors.push(error instanceof Error ? error : new Error(String(error)))
       }
       if (rollbackCopyCreated) {
         try {
@@ -519,6 +576,7 @@ function rollbackCommittedPlans(
       }
     } else {
       try {
+        if (shouldRollback && !shouldRollback(plan.path)) continue
         assertSafeConfigPath(plan.path, providerRoot, 'file')
         removeIfPresent(plan.path)
       } catch (error) {
@@ -537,7 +595,9 @@ function cleanupPreparedPlans(
   for (const plan of prepared) {
     try {
       assertSafeConfigPath(plan.temporaryPath, providerRoot, 'file')
-      removeIfPresent(plan.temporaryPath)
+      // A failed exclusive open never acquired this name. After a successful
+      // write rename the name is free again. Neither entry is ours to unlink.
+      if (plan.pendingTemporary) removeIfPresent(plan.temporaryPath)
     } catch (error) {
       cleanupErrors.push(error instanceof Error ? error : new Error(String(error)))
     }
@@ -574,7 +634,7 @@ export function executeFilePlans(
       if (isRemovePlan(plan)) continue
       assertSafeConfigPath(plan.path, providerRoot, 'parent')
       fs.mkdirSync(path.dirname(plan.path), { recursive: true })
-      writeDurableUtf8(plan.temporaryPath, plan.content, providerRoot)
+      writeDurableUtf8(plan, providerRoot)
     }
     for (const plan of prepared) {
       if (plan.backupPath) {
@@ -595,11 +655,13 @@ export function executeFilePlans(
         hooks.beforeReplace?.(plan.path, index)
         assertSafeSourceAndTarget(source, target, providerRoot)
       })
+      plan.pendingTemporary = isRemovePlan(plan)
       committed.push(plan)
     }
+    hooks.verifyCommitted?.()
   } catch (error) {
     const recoveryErrors = [
-      ...rollbackCommittedPlans(committed, providerRoot),
+      ...rollbackCommittedPlans(committed, providerRoot, hooks.shouldRollback),
       ...cleanupPreparedPlans(prepared, providerRoot),
     ]
     if (recoveryErrors.length) {

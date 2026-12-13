@@ -256,6 +256,16 @@ describe('Antigravity CLI install location', () => {
 })
 
 describe('Antigravity CLI install on Windows', () => {
+  it('keeps the verified executable after a terminal PATH failure without leaking the error', async () => {
+    const item = artifact('windows_amd64')
+    const ensureWindowsUserPath = vi.fn(async () => { throw new Error('private path details') })
+    const result = await installAntigravityCli(windowsOptions(item, { ensureWindowsUserPath }))
+    expect(result.userPath).toBe('failed')
+    expect(JSON.stringify(result)).not.toContain('private path details')
+    expect(fs.readFileSync(result.executablePath)).toEqual(item.installed)
+    expect(ensureWindowsUserPath).toHaveBeenCalledTimes(1)
+  })
+
   it('installs Google\'s signed build from the bucket and adds the folder to the user PATH', async () => {
     const item = artifact('windows_amd64')
     const winTarget = { directory: target.directory, executablePath: path.join(target.directory, 'agy.exe') }

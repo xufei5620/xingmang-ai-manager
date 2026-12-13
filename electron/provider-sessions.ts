@@ -38,6 +38,8 @@ export interface ProviderSessionCapability {
   provider: ProviderSessionProvider
   available: boolean
   readable: boolean
+  /** 本次扫描出错；与尚无本地记录目录区分。 */
+  readFailed?: boolean
   readonly: boolean
   source: 'sqlite-jsonl' | 'jsonl' | 'json-jsonl'
   reason: string
@@ -136,7 +138,9 @@ export interface ProviderSessionPage {
 export interface ProviderSessionResumeTarget {
   /** 这条对话当时在哪个文件夹里跑的。 */
   workspace: string
-  /** 交给命令行的对话编号（裸 UUID）；认不出时为 null，打开时退回按文件夹接最近一条。 */
+  /** 主进程在打开前再核对一遍来源，不随列表下发。 */
+  source?: string
+  /** 交给命令行的对话编号（裸 UUID），认不出时禁止按记录打开。 */
   sessionId: string | null
 }
 
@@ -155,6 +159,7 @@ export interface ProviderSessionDeleteResult {
 }
 
 export interface CodexSessionReader {
+  resumeTarget?: CodexSessionsService['resumeTarget']
   capabilities(): CodexSessionsCapabilities
   list(query?: { archive?: 'all' | 'active' | 'archived'; page?: number; pageSize?: number }): Promise<CodexSessionPage>
   detail(sessionId: string): Promise<CodexSessionDetail>
@@ -207,6 +212,7 @@ interface DiscoveryResult {
 
 /** 一个工具扫一遍的结果：它的全部会话，外部工具另记扫完时会话目录还在不在。 */
 interface ProviderSweep {
+  incomplete?: boolean
   items: ProviderSessionSummary[]
   available: boolean
 }
@@ -368,11 +374,12 @@ function statTimestamp(stat: fs.Stats, kind: 'created' | 'updated'): number | nu
   return Number.isFinite(value) && value > 0 ? value : null
 }
 
-async function existingDirectory(root: string): Promise<boolean> {
+async function existingDirectory(root: string, scanning = false): Promise<boolean> {
   try {
     const info = await fsPromises.lstat(root)
     return info.isDirectory() && !info.isSymbolicLink()
-  } catch {
+  } catch (error) {
+    if (scanning && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('无法读取本地会话目录')
     return false
   }
 }
@@ -482,7 +489,7 @@ async function discoverFiles(
   accept: (filePath: string) => boolean,
   maximum: number,
 ): Promise<DiscoveryResult> {
-  if (!await existingDirectory(root)) return { files: [], skipped: 0, errors: 0 }
+  if (!await existingDirectory(root, true)) return { files: [], skipped: 0, errors: 0 }
   const realRoot = await fsPromises.realpath(root)
   const rootInfo = await fsPromises.lstat(root)
   if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) {
@@ -1096,17 +1103,19 @@ export class ProviderSessionsService {
         if (current !== 'codex') {
           const capability = capabilities[current]
           capability.available = sweep.available
-          capability.readable = capability.available
-          capability.reason = capability.available
+          if (sweep.incomplete) capability.readFailed = true
+          capability.readable = capability.available && (!sweep.incomplete || providerItems.length > 0)
+          capability.reason = sweep.incomplete ? '未能完整读取本地会话目录' : capability.available
             ? `已读取 ${providerItems.length} 个本地会话；该 Provider 仅开放只读管理`
             : '未找到本地会话目录'
-          capability.operations.list = capability.available
-          capability.operations.detail = capability.available
-          capability.operations.exportMarkdown = capability.available
-          capability.operations.delete = capability.available
+          capability.operations.list = capability.readable
+          capability.operations.detail = capability.readable
+          capability.operations.exportMarkdown = capability.readable
+          capability.operations.delete = capability.readable
         }
       } catch (error) {
         const capability = capabilities[current]
+        capability.readFailed = true
         capability.readable = false
         capability.reason = error instanceof Error ? error.message : String(error)
         capability.operations.list = false
@@ -1244,14 +1253,14 @@ export class ProviderSessionsService {
    * 那个 id。三家都只认标准 UUID 格式的编号；Claude Code 的编号就是记录文件名（`--resume`
    * 按它找文件，老版本续聊时另起的文件里开头几行还带着上一段的 sessionId，所以文件名优先），
    * Grok CLI 是 summary.json 里的 info.id（没有就是会话文件夹名）。认不出就给 null，
-   * 启动那边退回按文件夹接最近一条，跟以前一样。
+   * 启动那边会停止并提示重新核对，不能把用户选中的对话换成另一条。
    */
   async resolveResumeTarget(id: string): Promise<ProviderSessionResumeTarget> {
     const provider = providerFromId(id)
     if (provider === 'codex') {
-      const session = (await this.listCodexSessions()).find((item) => item.id === id)
-      if (!session) throw new Error('未找到这条记录')
-      return { workspace: session.cwd, sessionId: resumableSessionId([session.nativeId]) }
+      const nativeId = resumableSessionId([id.slice('codex:'.length)])
+      if (!nativeId || !this.codexService.resumeTarget) throw new Error('未找到这条记录')
+      return this.codexService.resumeTarget(nativeId)
     }
     const session = await this.resolveExternalSummary(provider, id)
     if (provider === 'claude') {
@@ -1311,7 +1320,7 @@ export class ProviderSessionsService {
     // Deletion never trusts the cached id → path mapping: the root is swept
     // again so the candidate is one discoverFiles just proved to be a
     // single-link regular file reached without links from inside the root.
-    const candidates = await this.sourceCandidates(provider)
+    const { candidates } = await this.sourceCandidates(provider)
     const candidate = candidates.find((entry) => stableSessionId(provider, this.roots[provider], entry.keyPath) === id)
     if (!candidate) throw new Error('未找到该记录，可能已被删除')
     const targets = await deletionTargets(candidate, this.roots[provider], candidates)
@@ -1406,7 +1415,10 @@ export class ProviderSessionsService {
     const entry: ProviderSweepEntry = { promise: started, settledAt: null }
     this.sweeps.set(provider, entry)
     entry.promise.then(
-      () => { entry.settledAt = this.now() },
+      (sweep) => {
+        if (!sweep.incomplete) entry.settledAt = this.now()
+        else if (this.sweeps.get(provider) === entry) this.sweeps.delete(provider)
+      },
       () => {
         // A failed sweep is never reused: the next request tries again.
         if (this.sweeps.get(provider) === entry) this.sweeps.delete(provider)
@@ -1417,8 +1429,7 @@ export class ProviderSessionsService {
 
   private async sweepProvider(provider: ProviderSessionProvider): Promise<ProviderSweep> {
     if (provider === 'codex') return { items: await this.listCodexSessions(), available: true }
-    const items = await this.listExternalSessions(provider)
-    return { items, available: await existingDirectory(this.roots[provider]) }
+    return this.listExternalSessions(provider)
   }
 
   private async listCodexSessions(): Promise<ProviderSessionSummary[]> {
@@ -1441,8 +1452,8 @@ export class ProviderSessionsService {
 
   private async sourceCandidates(
     provider: Exclude<ProviderSessionProvider, 'codex'>,
-  ): Promise<SourceCandidate[]> {
-    const candidates = await this.discoverSourceCandidates(provider)
+  ): Promise<{ candidates: SourceCandidate[]; errors: number }> {
+    const { candidates, errors } = await this.discoverSourceCandidates(provider)
     for (const candidate of candidates) {
       const id = stableSessionId(provider, this.roots[provider], candidate.keyPath)
       this.candidateIndex.delete(id)
@@ -1451,16 +1462,17 @@ export class ProviderSessionsService {
     while (this.candidateIndex.size > MAX_PROBE_CACHE_ENTRIES) {
       this.candidateIndex.delete(this.candidateIndex.keys().next().value as string)
     }
-    return candidates
+    return { candidates, errors }
   }
 
   private async discoverSourceCandidates(
     provider: Exclude<ProviderSessionProvider, 'codex'>,
-  ): Promise<SourceCandidate[]> {
+  ): Promise<{ candidates: SourceCandidate[]; errors: number }> {
     const root = this.roots[provider]
     if (provider === 'claude') {
       const discovery = await discoverFiles(root, isClaudeTranscriptFile, this.maxFilesPerProvider)
-      return claudeConversationFiles(discovery.files).map((sourcePath) => ({ provider, keyPath: sourcePath, sourcePath }))
+      const candidates = claudeConversationFiles(discovery.files).map((sourcePath) => ({ provider, keyPath: sourcePath, sourcePath }))
+      return { candidates, errors: discovery.errors }
     }
     if (provider === 'gemini') {
       const discovery = await discoverFiles(
@@ -1468,7 +1480,8 @@ export class ProviderSessionsService {
         (file) => /^session-.*\.(json|jsonl)$/i.test(path.basename(file)),
         this.maxFilesPerProvider,
       )
-      return discovery.files.map((sourcePath) => ({ provider, keyPath: sourcePath, sourcePath }))
+      const candidates = discovery.files.map((sourcePath) => ({ provider, keyPath: sourcePath, sourcePath }))
+      return { candidates, errors: discovery.errors }
     }
     const discovery = await discoverFiles(
       root,
@@ -1484,18 +1497,19 @@ export class ProviderSessionsService {
       grouped.set(directory, entry)
     }
     if (grouped.size > this.maxFilesPerProvider) throw new Error(`会话文件超过安全上限 ${this.maxFilesPerProvider}`)
-    return [...grouped.entries()].map(([keyPath, files]) => ({
+    const candidates = [...grouped.entries()].map(([keyPath, files]) => ({
       provider,
       keyPath,
       sourcePath: files.history ?? files.summary as string,
       summaryPath: files.summary,
     }))
+    return { candidates, errors: discovery.errors }
   }
 
   private async listExternalSessions(
     provider: Exclude<ProviderSessionProvider, 'codex'>,
-  ): Promise<ProviderSessionSummary[]> {
-    const candidates = await this.sourceCandidates(provider)
+  ): Promise<ProviderSweep> {
+    const { candidates, errors } = await this.sourceCandidates(provider)
     const items: ProviderSessionSummary[] = []
     const seen = new Set<string>()
     for (const candidate of candidates) {
@@ -1514,8 +1528,8 @@ export class ProviderSessionsService {
     // A full sweep of one root is the only moment the cache can tell a deleted
     // session from one that simply was not asked for, so pruning happens here
     // and never on a single-session probe.
-    this.probeCache.pruneScope(provider, seen)
-    return items
+    if (!errors) this.probeCache.pruneScope(provider, seen)
+    return { items, available: await existingDirectory(this.roots[provider]), incomplete: errors > 0 }
   }
 
   private async probeFingerprint(candidate: SourceCandidate, stat: fs.Stats): Promise<string> {
@@ -1602,7 +1616,7 @@ export class ProviderSessionsService {
     provider: Exclude<ProviderSessionProvider, 'codex'>,
     id: string,
   ): Promise<SourceCandidate> {
-    const candidates = await this.sourceCandidates(provider)
+    const { candidates } = await this.sourceCandidates(provider)
     const candidate = candidates.find((entry) => stableSessionId(provider, this.roots[provider], entry.keyPath) === id)
     if (!candidate) throw new Error(`未找到 ${provider} 会话`)
     return candidate

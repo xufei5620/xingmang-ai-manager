@@ -383,10 +383,10 @@ describe('latestSessionIdsByWorkspace', () => {
 
 describe('resumeLaunchChoice', () => {
   // Codex 自己按目录找最近一条时还看连接名,切过账号就找不到,所以带上这条记录的 id。
-  it('resumes Codex by the record id and the other tools by folder', () => {
+  it('resumes each supported CLI by the selected record id', () => {
     expect(resumeLaunchChoice({ id: 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b', provider: 'codex' })).toEqual({ resumeSessionId: 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b' })
-    expect(resumeLaunchChoice({ id: 'claude:1', provider: 'claude' })).toBe('resumeLast')
-    expect(resumeLaunchChoice({ id: 'grok:1', provider: 'grok' })).toBe('resumeLast')
+    expect(resumeLaunchChoice({ id: 'claude:1', provider: 'claude' })).toEqual({ resumeSessionId: 'claude:1' })
+    expect(resumeLaunchChoice({ id: 'grok:1', provider: 'grok' })).toEqual({ resumeSessionId: 'grok:1' })
   })
 })
 

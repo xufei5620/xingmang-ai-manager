@@ -10,6 +10,7 @@ import {
   mutateCodexConfigToml,
   removeTomlTableText,
   renderTomlEdit,
+  mergeGrokToml,
   setTomlKeyText,
   type CodexTomlMutation,
 } from './codex-config-toml'
@@ -53,6 +54,12 @@ function enableSkill(skillPath: string, enabled: boolean): Pick<CodexTomlMutatio
     editText: (source, before, after) => editTomlArrayTableText(source, ['skills', 'config'], before, after),
   }
 }
+
+describe('mergeGrokToml', () => {
+  it('does not disclose configuration excerpts on a parse failure', () => {
+    expect(() => mergeGrokToml('private = [invalid', {})).toThrow(/^Grok 配置合并/)
+  })
+})
 
 describe('setTomlKeyText', () => {
   it('replaces only the value and keeps the trailing comment and line endings', () => {

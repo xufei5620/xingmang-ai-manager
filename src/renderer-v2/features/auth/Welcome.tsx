@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ArrowUpRight, Clapperboard, KeyRound, MessageCircle, Moon, Sun, Zap } from 'lucide-react'
+import { ArrowRight, ArrowUpRight, Clapperboard, KeyRound, MessageCircle, Moon, Sun, Zap } from 'lucide-react'
 import type { LegalDocumentKind } from '../../../../electron/ipc-contract'
 import { BrandIcon, Button, Logo } from '../../ui'
 import { welcomeOrbitItems } from '../../registry/tools'
@@ -13,8 +13,11 @@ export interface WelcomeProps {
   /** 缺省 = 这套包不能注册（历史站那套），不给「注册新账号」。 */
   onRegister?: () => void
   onSteps: () => void
+  guidePaused?: boolean
   onHelp: () => void
   onLegal: (kind: LegalDocumentKind) => void
+  /** 登录、引导等弹窗盖住欢迎页时只停装饰，保留背景和原动画位置。 */
+  covered?: boolean
   reducedMotion?: boolean
   onReducedMotionChange: (paused: boolean) => void
   /** 窗口条右上角的深浅色切换；不给 onThemeToggle 就不出这个按钮。 */
@@ -62,7 +65,7 @@ function useWindowActive(): boolean {
   return active
 }
 
-export function Welcome({ onLogin, onRegister, onSteps, onHelp, onLegal, reducedMotion = false, onReducedMotionChange, theme, onThemeToggle, supportQrUrl, platform }: WelcomeProps) {
+export function Welcome({ onLogin, onRegister, onSteps, guidePaused, onHelp, onLegal, covered = false, reducedMotion = false, onReducedMotionChange, theme, onThemeToggle, supportQrUrl, platform }: WelcomeProps) {
   const [systemReduced, setSystemReduced] = useState(() => typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches)
   useEffect(() => {
     const media = matchMedia('(prefers-reduced-motion: reduce)')
@@ -74,7 +77,7 @@ export function Welcome({ onLogin, onRegister, onSteps, onHelp, onLegal, reduced
   const active = useWindowActive()
   const paused = reducedMotion || systemReduced || lowEnd
   const themeToggle = onThemeToggle ? <button type="button" className="v2-topbar-icon" aria-label="切换深浅色" title="切换深浅色" onClick={onThemeToggle} data-testid="welcome-theme">{theme === 'dark' ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}</button> : null
-  return <AuthWindow platform={platform} variant="welcome" actions={themeToggle}><main className="auth-welcome welcome-page welcome-v4" data-testid="welcome-page" data-motion-paused={paused} data-motion-idle={!active}>
+  return <AuthWindow platform={platform} variant="welcome" actions={themeToggle}><main className="auth-welcome welcome-page welcome-v4" data-testid="welcome-page" data-motion-paused={paused} data-motion-idle={covered || !active}>
     {/* 0.2.18 的满屏星空、连线和流星，不再用整窗画布逐帧重画（批次性能要求 批03 第 2 条）。 */}
     <WelcomeStarfield />
     <div className="auth-welcome-hero">
@@ -82,31 +85,32 @@ export function Welcome({ onLogin, onRegister, onSteps, onHelp, onLegal, reduced
         {/* 标志加侧栏那份「星芒 AI」字样，横版标志下面那行英文名不放。 */}
         <div className="auth-welcome-brand"><Logo kind="symbol" height={64} /><Logo kind="wordmark" height={40} /></div>
         <h1>安装即用的<br />AI 编程工具</h1>
-        <p className="auth-welcome-lead">一个账号，畅用多款 AI 编程工具。运行环境、安装与密钥均自动配置，无需输入命令或修改配置文件。</p>
-        <div className="auth-welcome-cta"><Button variant="primary" onClick={onLogin} testId="welcome-login">登录</Button>{onRegister && <Button onClick={onRegister} testId="welcome-register">注册新账号</Button>}</div>
+        <p className="auth-welcome-lead">登录后选择工具，一键安装并连接当前账号。已有工具也可以直接接入。</p>
+        <div className="auth-welcome-cta"><Button variant="primary" iconRight={ArrowRight} onClick={onLogin} testId="welcome-login">登录</Button>{onRegister && <Button onClick={onRegister} testId="welcome-register">注册新账号</Button>}</div>
         <div className="auth-welcome-links">
-          <button type="button" onClick={onSteps} data-testid="welcome-steps">查看使用步骤</button>
+          <button type="button" onClick={onSteps} data-testid="welcome-steps">{guidePaused ? '继续查看使用步骤' : '查看使用步骤'}</button>
           <button type="button" onClick={() => onLegal('user-agreement')} data-testid="welcome-terms">用户协议</button>
           <button type="button" onClick={() => onLegal('privacy-policy')} data-testid="welcome-privacy">隐私政策</button>
           {!lowEnd && <button type="button" onClick={() => onReducedMotionChange(!reducedMotion)} data-testid="welcome-motion">{reducedMotion ? '开启动画' : '减少动画'}</button>}
         </div>
       </div>
-      <div className="auth-orbit-scene" role="img" aria-label="星芒与 AI 编程工具的星轨" data-testid="welcome-orbit-scene">
+      <div className="auth-orbit-scene" role="img" aria-label="星芒与 AI 编程工具、Gemini 模型的星轨" data-testid="welcome-orbit-scene">
         {/* 10-16 yoyo 定：星轨照 0.2.18 的样子（斜着的三道椭圆、星芒的光和光柱、虚线轨道），v4 原型那一圈细线不用。 */}
         <div className="auth-orbit-ellipses" aria-hidden="true"><i /><i /><i /><b /></div>
         <div className="auth-orbit-glow" aria-hidden="true" />
         <div className="auth-orbit-beam" aria-hidden="true" />
         {/* 一圈轨道整体转，四颗每隔 90° 一个、各自反着转回来保持正着：转到哪个角度都不会叠在一起。
             只动 transform（批次性能要求 批03 第 1 条），不再动自定义属性、left 这些每帧都要重排的东西。 */}
-        <div className="auth-orbit-ring">{welcomeOrbitItems.map((item, index) => <span className="auth-orbit-satellite" data-position={index} key={item.key}><span className="auth-orbit-planet"><BrandIcon tool={item.tool} model={item.model} size={22} variant="xs" />{item.name}</span></span>)}</div>
+        <div className="auth-orbit-ring">{welcomeOrbitItems.map((item, index) => <span className="auth-orbit-satellite" data-position={index} key={item.key}><span className="auth-orbit-planet" data-model={item.model ? true : undefined}><BrandIcon tool={item.tool} model={item.model} size={22} variant="xs" />{item.name}</span></span>)}</div>
         <div className="auth-orbit-core"><Logo kind="symbol" height={105} /></div>
+        <span className="auth-orbit-caption">Gemini 模型无需单独安装</span>
       </div>
     </div>
     <div className="auth-welcome-foot">
-      <div className="auth-welcome-feature"><Zap size={16} aria-hidden="true" /><div><strong>无需输入命令</strong><p>一键完成安装，失败时自动还原。</p></div></div>
-      <div className="auth-welcome-feature"><KeyRound size={16} aria-hidden="true" /><div><strong>一个账号就够</strong><p>每个工具的密钥自动配好，额度共用。</p></div></div>
+      <div className="auth-welcome-feature"><Zap size={16} aria-hidden="true" /><div><strong>无需输入命令</strong><p>自动检测并准备运行环境。</p></div></div>
+      <div className="auth-welcome-feature"><KeyRound size={16} aria-hidden="true" /><div><strong>一个账号就够</strong><p>工具共用账号额度，按需配置密钥。</p></div></div>
       <div className="auth-welcome-feature"><Clapperboard size={16} aria-hidden="true" /><div><strong>不止写代码</strong><p>聊天、出图、画布、视频剪辑，用的是同一个账号。</p></div></div>
-      <div className="auth-welcome-support" data-testid="welcome-support">{supportQrUrl ? <img src={supportQrUrl} alt="微信客服二维码" /> : <MessageCircle size={28} aria-hidden="true" />}<div><strong>安装遇到问题？联系客服</strong><p>微信扫码咨询，安装、充值到账等问题均可联系。</p><Button variant="ghost" size="xs" iconRight={ArrowUpRight} onClick={onHelp} testId="welcome-help">打开客服</Button></div></div>
+      <div className="auth-welcome-support" data-testid="welcome-support">{supportQrUrl ? <img src={supportQrUrl} alt="微信客服二维码" /> : <MessageCircle size={28} aria-hidden="true" />}<div><strong>安装遇到问题？</strong><p>微信扫码咨询客服。</p><Button variant="ghost" size="xs" iconRight={ArrowUpRight} onClick={onHelp} testId="welcome-help">打开客服</Button></div></div>
     </div>
   </main></AuthWindow>
 }

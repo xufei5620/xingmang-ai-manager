@@ -475,10 +475,9 @@ function unqueueShot(shot: VideoStudioShot): VideoStudioShot {
 }
 
 /**
- * 点了停下以后，主进程那边这一单是什么情况：billed 是已经交给服务端（钱扣了、停不下来，cancel 报错时也按这个算，
- * 宁可多等一会儿也不让客户再付一次）；stopped 是还没交出去就停住了；finished 是停下时它已经自己结束了，按它自己的结果收尾。
+ * checking 表示仍有可能完成，继续补查。stopped 是派发前停止，finished 以原请求的结果为准。
  */
-type StopOutcome = 'billed' | 'stopped' | 'finished'
+type StopOutcome = 'checking' | 'stopped' | 'finished'
 
 /**
  * 排着队的一镜，连同客户在确认框里点头时的设置：轮到它时照这份出片，不看那之后的设置。页面刚打开、模型表还没读完时
@@ -515,8 +514,9 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
   const queue = useRef<QueuedShot[]>([])
   const running = useRef(new Map<string, string>())
   const canceled = useRef(new Map<string, Promise<StopOutcome>>())
-  // 在接回的那几单：只查不提交，停了也省不下钱，「停止生成」不去碰它们，免得这一镜又变回「还没生成」。
-  const billed = useRef(new Set<string>())
+  const saving = useRef(new Set<string>())
+  // 正在补查的请求无需再次取消。
+  const checking = useRef(new Set<string>())
   const composeAbort = useRef<AbortController | null>(null)
   // 点过「停止生成图片」的那几次画图：主进程随后回的「已取消」不当成没画出来。
   const stoppedDrawings = useRef(new Set<string>())
@@ -528,7 +528,7 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
     if (next === projectRef.current) return
     projectRef.current = next
     setProjectState(next)
-    sourceRef.current.write(next, { touch, urgent })
+    return sourceRef.current.write(next, { touch, urgent })
   }
   const changeSettings = (patch: Partial<VideoStudioSettings>, how?: CommitOptions) => commit((current) => changeVideoStudioSettings(current, patch), how)
   const settleModels = () => {
@@ -676,10 +676,9 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
       const stop = canceled.current.get(requestId)
       const outcome = stop ? await stop : 'finished'
       if (!alive()) return
-      if (outcome === 'billed') {
-        // 主进程说这一单可能照样出、照样扣费：钱已经花了，接着等它回来挂回这一镜。主进程那边没有这一单
-        // （提交到一半就停了，拿不到结果）时，按刚才那句报错算失败，不让它悄悄变回「还没生成」。
-        next = () => resumeClip(shotId, requestId, () => commit((current) => updateVideoStudioShot(current, shotId, (item) => item.requestId === requestId ? settleShot(item, message) : item), { urgent: true }))
+      if (outcome === 'checking') {
+        // 查无记录也不能断定没提交，保留不确定状态，防止自动重发。
+        next = () => resumeClip(shotId, requestId, () => commit((current) => updateVideoStudioShot(current, shotId, (item) => item.requestId === requestId ? settleShot(item, aiVideoUnconfirmedSubmissionMessage) : item), { urgent: true }))
         return
       }
       commit((current) => updateVideoStudioShot(current, shotId, (item) => item.requestId === requestId
@@ -703,11 +702,11 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
     finishedClips.current = []
     announceVideo(first)
   }
-  /** 接回已经交给服务端的那一单：只查不提交，那一单的钱已经付过了。停下不碰它。 */
+  /** 接回原请求，只查不提交。 */
   function resumeClip(shotId: string, requestId: string, onMissing?: () => void) {
-    billed.current.add(requestId)
+    checking.current.add(requestId)
     void awaitClip(shotId, requestId, () => bridge.resumeAiVideo(requestId), onMissing).finally(() => {
-      if (running.current.get(shotId) !== requestId) billed.current.delete(requestId)
+      if (running.current.get(shotId) !== requestId) checking.current.delete(requestId)
     })
   }
   /**
@@ -720,12 +719,23 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
     if (!shot) return
     const unconfirmed = shot.unconfirmed === true && shot.requestId === requestId
     // 沿用的请求号这回是新交出去的一单，停下时要去停它，不能还按「在接回的」或旧取消状态跳过。
-    billed.current.delete(requestId)
+    checking.current.delete(requestId)
     canceled.current.delete(requestId)
-    // 请求号先交给主进程存下，再提交这一单：主进程等这一笔写完才往外发（video:generate 里等 videoStudioProjects.idle()），
-    // 提交完就崩了，重开以后也拿得回这一段。
-    commit((current) => updateVideoStudioShot(current, shotId, (item) => ({ ...shotWithoutRun(item), status: 'generating', requestId, ...(unconfirmed ? { unconfirmed } : {}) })), { urgent: true })
-    void awaitClip(shotId, requestId, () => bridge.generateAiVideo(buildVideoStudioClipRequest(settings, shot, requestId)))
+    // 必须等包含这个请求号的那笔写入成功。队列空闲只能说明它已结束，不能证明它写成了。
+    const alive = owner.capture(), going = stops.capture()
+    const saved = commit((current) => updateVideoStudioShot(current, shotId, (item) => ({ ...shotWithoutRun(item), status: 'generating', requestId, ...(unconfirmed ? { unconfirmed } : {}) })), { urgent: true })
+    saving.current.add(requestId)
+    void awaitClip(shotId, requestId, async () => {
+      const written = await saved
+      saving.current.delete(requestId)
+      if (!alive() || !going() || !written || projectRef.current.shots.find((item) => item.id === shotId)?.requestId !== requestId) {
+        if (alive() && !written) setError('分镜未能保存，本次片段请求未提交。请先重试保存，再确认生成。')
+        return null
+      }
+      return bridge.generateAiVideo(buildVideoStudioClipRequest(settings, shot, requestId))
+    }, () => {
+      commit((current) => updateVideoStudioShot(current, shotId, (item) => item.requestId === requestId ? unqueueShot(shot) : item), { touch: false })
+    })
   }
   /**
    * 轮到这一镜。上一单没等到结果就失败了的（「暂时查不到进度」这类，服务端多半还在出），先拿记着的请求号接回：
@@ -775,18 +785,18 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
     pump()
   }
   /**
-   * 全部停下：排着队的和还没交给服务端的不再发。已经交给服务端的停不下来、钱已经扣了，接着等它回来挂回原来的镜头，
+   * 全部停下：排着队的和还没交给服务端的不再发。可能已经提交的，继续查原请求，
    * 不能让它变回「还没生成」——那样「生成剩下的」一点就是同一段再付一次钱。
    * 取消请求在途、或取消已回复但生成请求尚未结束时再次触发停止，复用已有的那一次取消 Promise，不重复调 cancelAiVideo，
-   * 避免第二次拿到「已不存在」把已扣费的 `'billed'` 覆盖成 `'finished'` 导致已扣费镜头错标失败。
+   * 避免第二次拿到「已不存在」而把待补查镜头错标失败。
    */
   const stopGenerating = async () => {
     const alive = owner.capture()
     stops.invalidate()
     const queued = queue.current.splice(0)
     commit((current) => queued.reduce((next, { id }) => updateVideoStudioShot(next, id, (shot) => shot.status === 'queued' ? unqueueShot(shot) : shot), current))
-    const requests = [...running.current.values()]
-    const toCancel = requests.filter((requestId) => !billed.current.has(requestId))
+    const requests = [...running.current.values()].filter((id) => !saving.current.has(id))
+    const toCancel = requests.filter((requestId) => !checking.current.has(requestId))
     let stillRunning = requests.length - toCancel.length
     if (toCancel.length) {
       stoppingCount.current += 1
@@ -796,19 +806,19 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
           let stop = canceled.current.get(requestId)
           if (!stop) {
             stop = bridge.cancelAiVideo(requestId).then(
-              (result) => !result.canceled ? 'finished' : result.mayStillComplete ? 'billed' : 'stopped',
-              () => 'billed',
+              (result) => !result.canceled ? 'finished' : result.mayStillComplete ? 'checking' : 'stopped',
+              () => 'checking',
             )
             canceled.current.set(requestId, stop)
           }
-          if (await stop === 'billed') stillRunning += 1
+          if (await stop === 'checking') stillRunning += 1
         }))
       } finally {
         stoppingCount.current = Math.max(0, stoppingCount.current - 1)
         if (alive() && stoppingCount.current === 0) setStopping(false)
       }
     }
-    if (alive() && stillRunning) setNotice(`已停止。其中 ${stillRunning} 段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后自动放回对应镜头。`)
+    if (alive() && stillRunning) setNotice(`已停止。其中 ${stillRunning} 段仍在补查，服务端可能继续生成并计费。请勿重复提交，请在作品库和用量账单核对结果。`)
   }
 
   const compose = async () => {
@@ -913,7 +923,7 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
       stoppedDrawings.current.delete(requestId)
     }
   }
-  // 「停止生成图片」：已经交给服务端的这一张照样扣费（出图框里说过）。主进程说已经画完、正在回的，就等它回来照常换上。
+  // 「停止生成图片」：可能已提交的图片提示用户核对结果。主进程说已经画完、正在回的，就等它回来照常换上。
   const stopDrawing = async (id: string) => {
     const requestId = projectRef.current.shots.find((item) => item.id === id)?.drawing
     if (!requestId || stoppedDrawings.current.has(requestId)) return
@@ -922,8 +932,10 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
     try {
       const result = await bridge.cancelAiChat(requestId)
       if (!alive()) return
-      if (result.canceled) commit((current) => finishVideoStudioShotDrawing(current, id, requestId, 'stopped'))
-      else stoppedDrawings.current.delete(requestId)
+      if (result.canceled) {
+        commit((current) => finishVideoStudioShotDrawing(current, id, requestId, 'stopped'))
+        if (result.mayStillComplete) setNotice('已停止等待，服务端仍可能继续生成图片并计费。请在作品库和用量账单核对结果。')
+      } else stoppedDrawings.current.delete(requestId)
     } catch {
       stoppedDrawings.current.delete(requestId)
     }
@@ -960,6 +972,13 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
   return {
     site, project, groups, preparations, catalogLoading, catalogError, planning: Boolean(planning), stopping, composeState, error, notice, storageWarning: source.warning, busy,
     catalogs: buildVideoStudioCatalogs(groups, preparations),
+    retrySave: async () => {
+      const alive = owner.capture()
+      if (await sourceRef.current.retrySave?.() && alive()) {
+        setError('')
+        setNotice('分镜已保存。本次只保存草稿，未发起新请求。')
+      }
+    },
     setError, setNotice, changeSettings, refreshModels, writePlan, stopPlan, generate, stopGenerating, compose, stopCompose, openClip, saveClip, openFolder,
     selectVideoModel: (model: string, group: string) => commit((current) => selectVideoStudioVideoModel(current, model, group)),
     setShotSeconds: (id: string, seconds: number) => commit((current) => setVideoStudioShotSeconds(current, id, seconds)),

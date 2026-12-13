@@ -1,7 +1,7 @@
 // 一键检测里「电脑里另外设过的设置」那几项（#1070 第 9 步，从 diagnostics.ts 的 runDiagnostics 原样搬来）：环境变量和
 // 终端设置文件里另外设的工具地址、密钥（会不会盖过当前账号、Windows 上能不能一键清掉，还有被忽略的 CODEX_HOME）、
 // 项目文件夹里的设置、Codex 文件夹里的 .env、Claude Code 跑命令前问不问、个人文件夹里早先留下的项目说明和信任设置。
-// 「点这里就好」清环境变量用的名单 environmentOverrideNames 也在这里（diagnostic-fixes.ts 对照它）。
+// 「点这里就好」清环境变量用的名单 clearableOverrideNames 也在这里（diagnostic-fixes.ts 对照它）。
 //
 // 各类检查共用的那份在 diagnostics-context.ts；这里只 import diagnostics.ts 的类型，免得两个文件互相 require。
 import fs from 'node:fs'
@@ -76,8 +76,7 @@ interface EnvironmentOverrideMatch {
  * 看文件。
  *
  * 只读、只提醒：代删别人设的变量等于改用户的机器，而且本进程也删不掉别的 shell
- * 的环境。Grok 的同类变量没有在本仓实测过（`GROK_DISABLE_AUTOUPDATER` 是唯一
- * 核实过的一个，与中转地址无关），按 T12 的口径宁缺勿猜，等实测再补。
+ * 的环境。Grok CLI 1.0.92 的 inspect --json 实测 GROK_HOME 会让它读取另一个配置目录。
  *
  * breaksAccount 的取值是 2026-09-22 在沙箱里实测的（Claude Code 2.1.277、Codex
  * 0.155.1、Gemini CLI 0.60.0；配置按 config-files.ts 的模板写，base URL 指本地假
@@ -117,6 +116,7 @@ const ENVIRONMENT_OVERRIDE_VARIABLES: readonly EnvironmentOverrideVariable[] = [
   { name: 'OPENAI_BASE_URL', provider: 'codex', kind: 'baseUrl', breaksAccount: false },
   { name: 'OPENAI_API_KEY', provider: 'codex', kind: 'secret', breaksAccount: false },
   { name: 'CODEX_HOME', provider: 'codex', kind: 'directory', breaksAccount: false },
+  { name: 'GROK_HOME', provider: 'grok', kind: 'directory', breaksAccount: true },
 ]
 
 /** 与 defaultProxyVariables 同法：Windows 的环境变量名大小写不敏感。 */
@@ -460,17 +460,17 @@ function withShellSettingsOverrides(
 }
 
 /**
- * Mac 上从星芒打开这个工具时，启动脚本会不会先把它的这几个变量去掉（system-service.ts 的
- * macosShellOverrideVariables）：Claude Code 只在用星芒账号时去掉。只拿来问 breaksAccount 的那几个；
+ * Mac 上从星芒打开这个工具时，启动脚本会不会先把它的这几个变量去掉（provider-launch-service.ts 的
+ * macosShellOverrideVariables）：Claude Code、Grok CLI 只在用星芒账号时去掉。只拿来问 breaksAccount 的那几个；
  * 两边对不上时 diagnostics.test.ts 会红。
  */
 function droppedByMacosLauncher(provider: ProviderId, relayProviders: ReadonlySet<ProviderId>): boolean {
-  return provider === 'claude' && relayProviders.has(provider)
+  return (provider === 'claude' || provider === 'grok') && relayProviders.has(provider)
 }
 
 /**
  * 检查页「删除这些设置」能替用户删的那几个名字：盖过当前账号的地址、密钥、模型。
- * 指向别的文件夹的那两个（CLAUDE_CONFIG_DIR、CODEX_HOME）不删：它们指着用户自己的
+ * 指向别的文件夹的变量（CLAUDE_CONFIG_DIR、CODEX_HOME、GROK_HOME）不删：它们指着用户自己的
  * 一整份配置，删了等于把他原来的设置、记录换了个地方，这个得他自己决定。
  * 改走云厂商的开关也不删：设它的人多半自己在终端里用 Bedrock、Vertex，从星芒打开时已经不带了
  * （#1157 第 11 条），删掉会让他自己那套用不了，同样得他自己决定。
@@ -481,12 +481,16 @@ export function clearableEnvironmentOverrides(
   userHome: string,
 ): string[] {
   return collectEnvironmentOverrides(env, accountBaseUrls, userHome)
-    .filter((match) => match.overriding && match.kind !== 'directory' && match.kind !== 'switch')
+    .filter((match) => match.overriding && clearableOverrideNames.includes(match.name))
     .map((match) => match.name)
 }
 
-/** 名单外的名字一律不碰；清除脚本那一侧再对照一遍。 */
 export const environmentOverrideNames: readonly string[] = ENVIRONMENT_OVERRIDE_VARIABLES.map((variable) => variable.name)
+
+/** 只读检查的目录和后端开关也不能出现在清除脚本的允许名单中。 */
+export const clearableOverrideNames: readonly string[] = ENVIRONMENT_OVERRIDE_VARIABLES
+  .filter(({ kind }) => kind !== 'directory' && kind !== 'switch')
+  .map(({ name }) => name)
 
 /**
  * Windows 上有能删的，就在结论里挂上「删除这些设置」（details.fix，详情抽屉不显示它）。只挂在「待处理」上：

@@ -28,7 +28,7 @@ const FEATURE_HEADERS = ['anthropic-version', 'x-codex-beta-features']
 function credentialVerdict(headers, key) {
   const values = [headers.authorization, headers['x-api-key']].filter((value) => typeof value === 'string' && value)
   if (values.length === 0) return 'missing'
-  return values.some((value) => value === key || value === `Bearer ${key}`) ? 'expected' : 'other'
+  return values.every((value) => value === key || value === `Bearer ${key}`) ? 'expected' : 'other'
 }
 
 function splitList(value) {
@@ -53,9 +53,10 @@ function describeHttpRequest(request, body, key) {
   const parsed = parseJson(body)
   return {
     transport: 'http',
+    turns: [],
     method: request.method,
     path: pathOf(request.url),
-    query: String(request.url || '').includes('?') ? String(request.url).split('?')[1] : '',
+    query: String(request.url || '').endsWith('?beta=true') ? 'beta=true' : '',
     headers: Object.keys(request.headers).filter((name) => !VOLATILE_HEADERS.has(name)).sort(),
     credential: credentialVerdict(request.headers, key),
     anthropicBeta: splitList(request.headers['anthropic-beta']),
@@ -70,6 +71,22 @@ function describeHttpRequest(request, body, key) {
 function isModelRequest(entry) {
   if (entry.transport === 'websocket') return entry.messageTypes.includes('response.create')
   return entry.method === 'POST' && ['/v1/messages', '/v1/responses', '/v1/chat/completions'].includes(entry.path)
+}
+
+// 对话、预热和辅助请求分别返回不同的标记。只记判定，不保存提示词或正文。
+function turnKind(parsed, prompt) {
+  if (!prompt) return 'primary'
+  const input = parsed?.input ?? parsed?.messages
+  const users = Array.isArray(input) ? input.filter((item) => item?.role === 'user') : []
+  if (parsed?.generate === false) return 'warmup'
+  const texts = users.flatMap(({ content }) => Array.isArray(content) ? content : [content])
+    .map((part) => typeof part === 'string' ? part : part?.text)
+    .filter((text) => typeof text === 'string')
+  // Grok 1.0.92 的两个辅助请求也引述同一问题，但只有主对话带有多段用户上下文和完整工具集。
+  if (typeof parsed?.model === 'string' && parsed.model.startsWith('grok-')) {
+    return users.length > 1 && parsed.tools?.length > 1 && texts.some((text) => text.includes(prompt)) ? 'primary' : 'auxiliary'
+  }
+  return texts.some((text) => text.trim() === prompt) ? 'primary' : 'auxiliary'
 }
 
 function responseObject(id, model, status, output, usage) {
@@ -245,7 +262,13 @@ function acceptKey(key) {
  * 起假中转。返回 origin（给配置里换地址用）、requests（按到达顺序记下的每一条请求）、close()。
  * replyText 是每次回答的全文，CLI 把它打出来就说明这一轮走完了。
  */
-function startFakeRelay({ key, replyText }) {
+function startFakeRelay({ key, replyText, prompt }) {
+  function answer(entry, parsed) {
+    const kind = turnKind(parsed, prompt)
+    entry.turns.push(kind)
+    if (kind === 'primary') entry.toolCount = Array.isArray(parsed?.tools) ? parsed.tools.length : 0
+    return kind === 'primary' ? replyText : `smoke-${kind}`
+  }
   if (typeof key !== 'string' || key.length < 16) throw new Error('假中转要一把至少 16 个字符的假密钥')
   const requests = []
   const sockets = new Set()
@@ -270,10 +293,10 @@ function startFakeRelay({ key, replyText }) {
         return writeJson(response, 200, { object: 'list', data: [] })
       }
       if (entry.method === 'POST' && entry.path === '/v1/messages/count_tokens') return writeJson(response, 200, { input_tokens: 10 })
-      if (entry.method === 'POST' && entry.path === '/v1/messages') return answerAnthropic(response, parsed, replyText)
-      if (entry.method === 'POST' && entry.path === '/v1/chat/completions') return answerChatCompletions(response, parsed, replyText)
+      if (entry.method === 'POST' && entry.path === '/v1/messages') return answerAnthropic(response, parsed, answer(entry, parsed))
+      if (entry.method === 'POST' && entry.path === '/v1/chat/completions') return answerChatCompletions(response, parsed, answer(entry, parsed))
       if (entry.method === 'POST' && entry.path === '/v1/responses') {
-        const { events, final } = responsesEvents(parsed && parsed.model, replyText)
+        const { events, final } = responsesEvents(parsed && parsed.model, answer(entry, parsed))
         return parsed && parsed.stream === true ? writeSse(response, events) : writeJson(response, 200, final)
       }
       // CLI 自己的连通性探测（Claude Code 的 HEAD /api/hello、Grok 的 GET /）：答 200，照样记下。
@@ -345,7 +368,7 @@ function startFakeRelay({ key, replyText }) {
         if (type !== 'response.create') continue
         if (parsed && typeof parsed.model === 'string') entry.models.push(parsed.model)
         entry.bodyKeys = [...new Set([...entry.bodyKeys, ...Object.keys(parsed).filter((name) => name !== 'type')])].sort()
-        for (const event of responsesEvents(parsed.model, replyText).events) socket.write(encodeFrame(0x1, JSON.stringify(event)))
+        for (const event of responsesEvents(parsed.model, answer(entry, parsed)).events) socket.write(encodeFrame(0x1, JSON.stringify(event)))
       }
     })
     socket.on('error', () => {})

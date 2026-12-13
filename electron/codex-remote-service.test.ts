@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { buildAccountIdentity, createAccountIdentityTracker } from './account-identity-tracker'
 import { AppServerRequestError, AppServerTimeoutError, type AppServerProcess } from './codex-remote-app-server'
 import type {
   CodexRemoteSnapshot,
@@ -64,7 +65,7 @@ import {
   startedSandboxExceeds,
   validateRemoteWorkspace,
 } from './codex-remote-service'
-import type { RemoteFileChangeLine } from './codex-remote-text'
+import { remoteMessages, type RemoteFileChangeLine } from './codex-remote-text'
 
 const roots: string[] = []
 const apiKey = 'sk-xingmang-0123456789abcdef'
@@ -438,6 +439,7 @@ async function setup(options: {
   /** 渠道能取图（YF-14）；imageStore 缺省跟着它，设成 false 就是有渠道能取、底座没处存。 */
   images?: boolean
   imageStore?: boolean
+  imageSavedGate?: Promise<void>
   /** 渠道一连就抛（FakeFailingChannel）。 */
   startFails?: boolean
   /** 这台 Windows 电脑登录的账号本身就带管理员权限（CodexRemoteServiceOptions.alwaysElevatedAccount）。 */
@@ -502,6 +504,7 @@ async function setup(options: {
           imageSaveWaiters.splice(imageSaveWaiters.indexOf(waiter), 1)
           waiter.resolve()
         }
+        if (options.imageSavedGate) await options.imageSavedGate
         return saved
       },
       async remove(paths) {
@@ -598,7 +601,7 @@ async function turnStarted(s: Setup, count: number, index = 0): Promise<FakeCode
 
 /** 手机上收到过几次「帮助」那段话。 */
 function helpReplies(channel: FakeChannel): number {
-  return channel.texts().filter((line) => line.startsWith('直接发送消息即可让 Codex 执行任务。')).length
+  return channel.texts().filter((line) => line === remoteMessages.help || line === remoteMessages.conversationHelp).length
 }
 
 /** 等「状态」的回复发出去：同一个渠道的消息一条条处理，它前面那几条这时都处理完了。 */
@@ -2729,6 +2732,7 @@ describe('codex-remote-service turns', () => {
     const s = await setup({ spawnGate: new Promise<void>((resolve) => { release = resolve }) })
     const channel = await enabledAndPaired(s)
     channel.handlers?.onInbound(text(alice, '跑一下测试'))
+    await s.spawnAsked(1) // 已收到回执不等于进程创建已经开始；先确定卡在假进程的启动闩上。
     await channel.sentUntil(() => channel.texts().includes('已收到，Codex 开始处理。'))
     await s.service.setChannelEnabled('feishu', false)
     release()
@@ -2781,6 +2785,7 @@ describe('codex-remote-service turns', () => {
     const s = await setup({ spawnGate: new Promise<void>((resolve) => { release = resolve }) })
     const channel = await enabledAndPaired(s)
     channel.handlers?.onInbound(text(alice, '跑一下测试'))
+    await s.spawnAsked(1) // 已收到回执不等于进程创建已经开始；先确定卡在假进程的启动闩上。
     await channel.sentUntil(() => channel.texts().includes('已收到，Codex 开始处理。'))
     s.service.dispose()
     release()
@@ -4835,7 +4840,7 @@ function codexSeconds(day: number, hour: number, minute: number): number {
 }
 
 function codexThread(id: string, cwd: string, preview: string, updatedAt: number, extra: Record<string, unknown> = {}): Record<string, unknown> {
-  return { id, cwd, preview, name: null, updatedAt, ephemeral: false, parentThreadId: null, source: 'vscode', ...extra }
+  return { id, cwd, preview, name: null, updatedAt, ephemeral: false, parentThreadId: null, source: 'vscode', modelProvider: 'openai', ...extra }
 }
 
 /**
@@ -4845,7 +4850,8 @@ function codexThread(id: string, cwd: string, preview: string, updatedAt: number
 function resumeReply(threadId: string, cwd: string, permission: Record<string, unknown> = fitsDefault, rules: string | null = null): Record<string, unknown> {
   return {
     result: {
-      thread: { id: threadId, cwd },
+      thread: { id: threadId, cwd, modelProvider: 'openai' },
+      modelProvider: 'openai',
       cwd,
       model: 'gpt-5.5',
       reasoningEffort: 'medium',
@@ -4880,12 +4886,14 @@ function sentRules(params: Record<string, unknown>): string | null {
 }
 
 interface ConversationSetup {
+  root: string
   s: Setup
   workspace: string
   other: string
 }
 
 async function conversationSetup(options: {
+  restart?: string
   list?: (folders: { workspace: string; other: string }) => Array<Record<string, unknown>>
   /** rules：这份对话现在套着的规矩，由下面 thread/settings/update 记下（跟真 Codex 一样）。 */
   resume?: (params: Record<string, unknown>, folders: { workspace: string; other: string }, rules: string | null) => Record<string, unknown>
@@ -4894,7 +4902,7 @@ async function conversationSetup(options: {
   codexVersion?: string | null
   images?: boolean
 } = {}): Promise<ConversationSetup> {
-  const root = tempRoot()
+  const root = options.restart ?? tempRoot()
   const workspace = path.join(root, 'home', 'projects', 'demo')
   const other = path.join(root, 'home', 'projects', 'other')
   fs.mkdirSync(other, { recursive: true })
@@ -4908,7 +4916,9 @@ async function conversationSetup(options: {
   // 按本机的路径规矩起服务：文件夹是真建出来的，Windows 上是 C:\…，按 darwin 的规矩会认不出主目录、取不对文件夹名。
   const s = await setup({
     root,
+    ...(options.restart ? { workspace: false, credential: false } : {}),
     platform: process.platform,
+    configRead: { result: { config: { model_provider: 'openai' } } },
     ...(options.images ? { images: true } : {}),
     ...(options.codexVersion === null ? {} : { codexVersion: options.codexVersion ?? '0.169.0' }),
     codexReplies: {
@@ -4924,8 +4934,8 @@ async function conversationSetup(options: {
       },
     },
   })
-  await s.store.updateSettings((settings) => { settings.workspaceDirectories = [workspace, other] })
-  return { s, workspace, other }
+  if (!options.restart) await s.store.updateSettings((settings) => { settings.workspaceDirectories = [workspace, other] })
+  return { s, workspace, other, root }
 }
 
 async function phoneReply(channel: FakeChannel, body: string): Promise<string> {
@@ -4956,7 +4966,7 @@ describe('codex-remote-service continuing a Codex conversation from the phone', 
   it('says there is nothing to continue when no conversation is in an added folder', async () => {
     const { s } = await conversationSetup({ list: () => [] })
     const channel = await enabledAndPaired(s)
-    expect(await phoneReply(channel, '对话')).toBe('电脑端已添加的文件夹中暂无 Codex 对话，发送消息即可开始新对话。')
+    expect(await phoneReply(channel, '对话')).toBe('当前服务在已添加的文件夹中没有可继续的 Codex 对话。请核对服务来源，或发送「新对话」。')
   })
 
   it('does not offer existing conversations on a Codex older than the first version it was tried on', async () => {
@@ -5002,7 +5012,8 @@ describe('codex-remote-service continuing a Codex conversation from the phone', 
       .toEqual(['thread/resume', 'thread/settings/update', 'thread/resume'])
     const settings = await s.store.readSettings()
     expect(settings.workspaceDirectory).toBe(other)
-    expect(settings.conversation).toMatchObject({ threadId: threadB, title: '整理接口文档', folder: other })
+    expect(settings).not.toHaveProperty('conversation')
+    expect(settings.conversationNeedsSelection).toBe(true)
     expect((await s.service.snapshot()).conversation).toMatchObject({ id: threadB, title: '整理接口文档', folder: path.join('~', 'projects', 'other') })
     channel.handlers?.onInbound(text(alice, '再改一下'))
     await codex.requestedUntil('turn/start', 1)
@@ -5045,7 +5056,7 @@ describe('codex-remote-service continuing a Codex conversation from the phone', 
     expect(await phoneReply(channel, '对话 2')).toBe('当前 Codex 版本暂不支持继续已有对话，请发送「新对话」开始新对话。')
     const settings = await s.store.readSettings()
     expect(settings.workspaceDirectory).toBe(workspace)
-    expect(settings.conversation).toBeUndefined()
+    expect(settings.conversationNeedsSelection).toBeUndefined()
     expect(s.logDetails.find((entry) => entry.event === 'remote.conversation-rules-unconfirmed')?.detail).toEqual({ version: '0.180.0', reason: 'not-in-effect' })
     // 这一版记下了：再列、再选、电脑上打开列表都直接说不支持，不再接上去试。
     expect(await phoneReply(channel, '对话')).toBe('当前 Codex 版本暂不支持继续已有对话，请发送「新对话」开始新对话。')
@@ -5107,7 +5118,7 @@ describe('codex-remote-service continuing a Codex conversation from the phone', 
     const { s } = await conversationSetup()
     const channel = await enabledAndPaired(s)
     await phoneReply(channel, '对话')
-    expect(await phoneReply(channel, '对话 3')).toBe('不存在第 3 个对话，请发送「对话」查看列表。')
+    expect(await phoneReply(channel, '对话 3')).toBe('当前列表没有第 3 个对话，请发送「对话」重新查看。')
     await phoneReply(channel, '对话 2')
     expect(await phoneReply(channel, '对话 2')).toBe('当前已在该对话中。')
     channel.handlers?.onInbound(text(alice, '跑一下测试'))
@@ -5122,7 +5133,7 @@ describe('codex-remote-service continuing a Codex conversation from the phone', 
     expect(await phoneReply(channel, '对话 2')).toBe('无法继续该对话，请稍后重试，或发送「新对话」开始新对话。')
     const settings = await s.store.readSettings()
     expect(settings.workspaceDirectory).toBe(workspace)
-    expect(settings.conversation).toBeUndefined()
+    expect(settings.conversationNeedsSelection).toBeUndefined()
   })
 
   it('goes back to a new conversation when the phone sends 新对话', async () => {
@@ -5131,7 +5142,7 @@ describe('codex-remote-service continuing a Codex conversation from the phone', 
     await phoneReply(channel, '对话')
     await phoneReply(channel, '对话 2')
     expect(await phoneReply(channel, '新对话')).toBe('已开始新对话。')
-    expect((await s.store.readSettings()).conversation).toBeUndefined()
+    expect((await s.store.readSettings()).conversationNeedsSelection).toBeUndefined()
     channel.handlers?.onInbound(text(alice, '跑一下测试'))
     await s.codex[0].requestedUntil('turn/start', 1)
     expect(s.codex[0].requests('thread/start')).toHaveLength(1)
@@ -5240,7 +5251,8 @@ describe('codex-remote-service choosing the phone conversation on the computer',
     await s.service.chooseConversation(threadB)
     const snapshot = await s.service.useWorkspace(path.join('~', 'projects', 'demo'))
     expect(snapshot.conversation).toBeUndefined()
-    expect((await s.store.readSettings()).conversation).toBeUndefined()
+    expect(snapshot.conversationNeedsSelection).toBe(true)
+    expect((await s.store.readSettings()).conversationNeedsSelection).toBe(true)
   })
 
   it('tells the phone this Codex cannot continue conversations when it does not take the remote rules, without sending the message', async () => {
@@ -5357,7 +5369,7 @@ describe('codex-remote-service conversation helpers', () => {
       ],
     })
     expect(listed.map((entry) => entry.title)).toEqual(['修复 登录页 报错', '整理接口文档', `${'很长'.repeat(19)}很…`])
-    expect(listed[0]).toEqual({ threadId: threadA, title: '修复 登录页 报错', cwd: workspace, updatedAt: 1_795_313_244_000 })
+    expect(listed[0]).toEqual({ threadId: threadA, title: '修复 登录页 报错', cwd: workspace, updatedAt: 1_795_313_244_000, modelProvider: 'openai' })
     expect(readListedConversations({ data: 'nope' })).toEqual([])
   })
 
@@ -5368,10 +5380,10 @@ describe('codex-remote-service conversation helpers', () => {
   })
 
   it('only counts the chosen conversation while its folder is the one in use', () => {
-    const conversation = { threadId: threadA, title: '修复登录页报错', folder: workspace, updatedAt: 1 }
-    expect(resolveChosenConversation({ conversation, workspaceDirectory: workspace })).toEqual(conversation)
-    expect(resolveChosenConversation({ conversation, workspaceDirectory: '/Users/a/projects/other' })).toBeNull()
-    expect(resolveChosenConversation({ workspaceDirectory: workspace })).toBeNull()
+    const conversation = { threadId: threadA, cwd: workspace }
+    expect(resolveChosenConversation(conversation, workspace, 'darwin')).toEqual(conversation)
+    expect(resolveChosenConversation(conversation, '/Users/a/projects/other', 'darwin')).toBeNull()
+    expect(resolveChosenConversation(null, workspace, 'darwin')).toBeNull()
   })
 })
 
@@ -5466,5 +5478,742 @@ describe('codex-remote-service resetting Codex on account or config change', () 
     const fresh = await turnStarted(s, 1, 1)
     expect(fresh).toBe(s.codex[1])
     expect(fresh.kills).toEqual([])
+  })
+})
+
+function remoteGate() {
+  let release!: () => void
+  const wait = new Promise<void>((resolve) => { release = resolve })
+  return { wait, release }
+}
+
+async function flushPhone(channel: FakeChannel, peer = alice) {
+  const count = helpReplies(channel)
+  channel.handlers?.onInbound(text(peer, '帮助'))
+  await channel.sentUntil(() => helpReplies(channel) > count)
+}
+
+function finishRemote(codex: FakeCodex, id: string, answer: string, threadId = 'th-1') {
+  codex.notify('item/completed', { threadId, turnId: id, item: { type: 'agentMessage', phase: 'final_answer', text: answer } })
+  codex.notify('turn/completed', { threadId, turn: { id, status: 'completed' } })
+}
+
+describe('remote session ownership', () => {
+  it('invalidates the persisted selection before the first new prompt, but not on a model edit', async () => {
+    const { s } = await conversationSetup()
+    const channel = await enabledAndPaired(s)
+    await s.service.listConversations()
+    await s.service.chooseConversation(threadA)
+    expect((await s.service.setModel('gpt-5.5')).conversation?.id).toBe(threadA)
+    const reset = s.service.resetCodexSession('account-changed')
+    channel.handlers?.onInbound(text(alice, '新账号的请求'))
+    await reset
+    await flushPhone(channel)
+    expect(s.codex.flatMap((server) => server.requests('thread/resume'))).toHaveLength(0)
+    expect(s.codex.flatMap((server) => server.requests('thread/start'))).toHaveLength(0)
+    expect(s.codex.flatMap((server) => server.requests('turn/start'))).toHaveLength(0)
+    expect((await s.service.snapshot()).conversation).toBeUndefined()
+    expect((await s.service.snapshot()).conversationNeedsSelection).toBe(true)
+    await phoneReply(channel, '新对话')
+    channel.handlers?.onInbound(text(alice, '明确提交给新对话'))
+    const fresh = await turnStarted(s, 1, 1)
+    expect(fresh.requests('thread/resume')).toHaveLength(0)
+    expect(fresh.requests('thread/start')).toHaveLength(1)
+    expect((await s.store.readSettings()).conversationNeedsSelection).toBeUndefined()
+  })
+
+  it('rejects a stale chooser and a late list even when an earlier account returns', async () => {
+    const { s } = await conversationSetup()
+    const channel = await enabledAndPaired(s)
+    await s.service.listConversations()
+    await phoneReply(channel, '对话')
+    await s.service.resetCodexSession('account-changed')
+    await s.service.resetCodexSession('account-changed')
+    await expect(s.service.chooseConversation(threadA)).rejects.toThrow()
+    const gate = remoteGate()
+    const replies = new Map([['thread/list', gate.wait]])
+    const held = await setup({ replyGates: replies, codexVersion: '0.169.0', codexReplies: {
+      'thread/list': () => ({ result: { data: [codexThread(threadA, s.workspace, '旧标题', 123)] } }),
+    } })
+    const reading = held.service.listConversations()
+    await held.codexSpawned(1)
+    await held.codex[0].requestedUntil('thread/list')
+    await held.service.resetCodexSession('account-changed')
+    gate.release()
+    await expect(reading).rejects.toThrow()
+    await expect(held.service.chooseConversation(threadA)).rejects.toThrow()
+  })
+
+  it('never revives an unowned selection on restart, including after a failed cleanup', async () => {
+    const root = tempRoot()
+    const s = await setup({ root })
+    const file = path.join(root, 'data', 'codex-remote', 'settings.json')
+    fs.writeFileSync(file, JSON.stringify({
+      ...await s.store.readSettings(),
+      conversation: { threadId: threadA, folder: s.workspace, title: '旧标题', updatedAt: 123 },
+    }))
+    s.service.dispose()
+    const restarted = await setup({ root, workspace: false, credential: false })
+    expect((await restarted.service.snapshot()).conversation).toBeUndefined()
+    expect((await restarted.service.snapshot()).conversationNeedsSelection).toBe(true)
+    await restarted.service.setChannelEnabled('feishu', true)
+    const channel = restarted.channels[0]
+    await restarted.service.startPairing('feishu')
+    channel.handlers?.onInbound(text(alice, '000042'))
+    await channel.sentUntil(() => channel.texts().some((line) => line.includes('配对成功')))
+    expect(await phoneReply(channel, '继续')).toContain('未提交')
+    expect(restarted.codex).toHaveLength(0)
+    expect(fs.readFileSync(file, 'utf8')).not.toContain('旧标题')
+  })
+
+  it('drops queued text, a held download and unsent images on a site switch and back', async () => {
+    const s = await setup({ images: true })
+    const channel = await enabledAndPaired(s) as FakeImageChannel
+    const gate = remoteGate()
+    for (const ref of ['saved', 'slow']) channel.images.set(ref, { ok: true, bytes: pngBytes })
+    channel.gates.set('slow', gate.wait)
+    channel.handlers?.onInbound(imageMessage(alice, ['saved']))
+    channel.handlers?.onInbound(imageMessage(alice, ['slow'], '旧图说明'))
+    await channel.fetchedUntil(2)
+    channel.handlers?.onInbound(text(alice, '旧队列'))
+    const identity = createAccountIdentityTracker()
+    identity.advance(buildAccountIdentity('solov', 42, 1))
+    for (const site of ['solov-api', 'solov'] as const) {
+      if (identity.advance(buildAccountIdentity(site, 42, 1))) await s.service.resetCodexSession('account-changed')
+    }
+    gate.release()
+    await flushPhone(channel)
+    expect(s.codex).toHaveLength(0)
+    const codex = await prompted(s, channel, '新请求')
+    expect(codex.requests('turn/start')[0].params).toMatchObject({ input: [{ type: 'text', text: '新请求' }] })
+    await vi.waitFor(() => expect(storedImages(s.imageDirectory)).toHaveLength(0))
+  })
+
+  it('cannot attach a late file or failed fetch after the old channel is replaced', async () => {
+    const s = await setup({ images: true })
+    const channel = await enabledAndPaired(s) as FakeImageChannel
+    const gate = remoteGate()
+    channel.gates.set('old', gate.wait)
+    channel.handlers?.onInbound(imageMessage(alice, ['old'], '旧图'))
+    await channel.fetchedUntil(1)
+    await s.service.reconnectChannel('feishu')
+    gate.release()
+    channel.handlers?.onInbound(text(alice, '废弃连接'))
+    const live = s.channels[1]
+    const codex = await prompted(s, live, '只发新请求')
+    expect(codex.requests('turn/start')[0].params).toMatchObject({ input: [{ text: '只发新请求' }] })
+    expect(live.texts().join('')).not.toContain('图片')
+  })
+
+  it('clears the last prompt, its images, the receipt and the failed outbound answer together', async () => {
+    const s = await setup({ images: true })
+    const channel = await enabledAndPaired(s) as FakeImageChannel
+    channel.images.set('first', { ok: true, bytes: pngBytes })
+    channel.handlers?.onInbound(imageMessage(alice, ['first'], '旧任务'))
+    const codex = await turnStarted(s, 1)
+    channel.offline = true
+    finishRemote(codex, 'tu-1', '旧结果')
+    await vi.waitFor(() => expect(s.logs).toContain('remote.answer-undelivered'))
+    await s.service.resetCodexSession('account-changed')
+    channel.offline = false
+    channel.handlers?.onStatus({ state: 'connecting' })
+    channel.handlers?.onStatus({ state: 'connected' })
+    channel.handlers?.onInbound(text(alice, '重试'))
+    await flushPhone(channel)
+    expect(channel.texts().join('')).not.toMatch(/旧结果|旧任务/)
+    expect(channel.texts().join('')).toContain('暂无可重新发送')
+    expect((await s.service.snapshot()).lastRequest).toBeUndefined()
+    expect(s.codex).toHaveLength(1)
+    await vi.waitFor(() => expect(storedImages(s.imageDirectory)).toHaveLength(0))
+  })
+
+  it('does not accept stale turn IDs or failures from a retired app-server that reused a thread ID', async () => {
+    const s = await setup()
+    const channel = await enabledAndPaired(s)
+    const old = await prompted(s, channel)
+    old.holdExit = true
+    const retiring = s.service.resetCodexSession('account-changed')
+    channel.handlers?.onInbound(text(alice, '新任务'))
+    const live = await turnStarted(s, 1, 1)
+    finishRemote(old, 'tu-1', '旧进程')
+    old.exitNow()
+    await retiring
+    expect((await s.service.snapshot()).task).toBe('running')
+    finishRemote(live, 'tu-1', '新进程')
+    await flushPhone(channel)
+    expect(channel.texts().join('')).not.toContain('旧进程')
+    expect(channel.texts().join('')).toContain('新进程')
+    expect((await s.service.snapshot()).task).toBe('idle')
+  })
+})
+
+async function sharedRemoteThread() {
+  const { s } = await conversationSetup()
+  const feishu = await enabledAndPaired(s)
+  const peer: RemotePeer = { channel: 'weixin', userId: 'paired-phone' }
+  await s.service.saveChannelCredential('weixin', 'fixture', 'fixture', { verifiedPeerUserId: peer.userId })
+  await s.service.setChannelEnabled('weixin', true)
+  await s.service.listConversations()
+  await s.service.chooseConversation(threadA)
+  return { s, codex: s.codex[0], phones: [{ channel: feishu, peer: alice }, { channel: s.channels[1], peer }] }
+}
+
+describe('remote turn ownership', () => {
+  it.each([0, 1])('routes same-thread early and late events to the active phone only, starting on channel %i', async (first) => {
+    const { s, codex, phones } = await sharedRemoteThread()
+    const a = phones[first]
+    const b = phones[1 - first]
+    a.channel.handlers?.onInbound(text(a.peer, '第一轮'))
+    await codex.requestedUntil('turn/start')
+    finishRemote(codex, 'tu-1', '第一轮结果', threadA)
+    await flushPhone(a.channel, a.peer)
+    const gate = remoteGate()
+    codex.replyGates.set('turn/start', gate.wait)
+    b.channel.handlers?.onInbound(text(b.peer, '第二轮'))
+    await codex.requestedUntil('turn/start', 2)
+    finishRemote(codex, 'tu-1', '过期回复', threadA)
+    finishRemote(codex, 'tu-2', '第二轮结果', threadA)
+    gate.release()
+    await flushPhone(b.channel, b.peer)
+    expect((await s.service.snapshot()).task).toBe('idle')
+    expect(a.channel.texts().filter((line) => line.includes('第一轮结果'))).toHaveLength(1)
+    expect(a.channel.texts().join('')).not.toMatch(/第二轮结果|过期回复/)
+    expect(b.channel.texts().filter((line) => line.includes('第二轮结果'))).toHaveLength(1)
+    expect(b.channel.texts().join('')).not.toMatch(/第一轮结果|过期回复/)
+    expect(codex.requests('turn/interrupt')).toHaveLength(0)
+  })
+
+  it('reserves a shared selection before either channel finishes resuming it', async () => {
+    const { s, codex, phones: [a, b] } = await sharedRemoteThread()
+    const gate = remoteGate()
+    codex.replyGates.set('thread/resume', gate.wait)
+    a.channel.handlers?.onInbound(text(a.peer, '占用对话'))
+    await codex.requestedUntil('thread/resume')
+    b.channel.handlers?.onInbound(text(b.peer, '不应开始'))
+    await flushPhone(b.channel, b.peer)
+    gate.release()
+    await codex.requestedUntil('turn/start')
+    expect(b.channel.texts().join('')).toContain('正在处理上一条')
+    await s.service.stopTurnFromComputer()
+    expect(codex.requests('turn/start')).toHaveLength(1)
+    expect((await s.service.snapshot()).task).toBe('idle')
+  })
+
+  it('retires an early failure without interrupting it and lets the next channel stop its own turn', async () => {
+    const { s, codex, phones: [a, b] } = await sharedRemoteThread()
+    const gate = remoteGate()
+    codex.replyGates.set('turn/start', gate.wait)
+    a.channel.handlers?.onInbound(text(a.peer, '第一轮'))
+    await codex.requestedUntil('turn/start')
+    codex.notify('turn/completed', { threadId: threadA, turn: { id: 'tu-1', status: 'failed', error: { message: '前一轮失败' } } })
+    gate.release()
+    await flushPhone(a.channel, a.peer)
+    expect(a.channel.texts().join('')).toContain('前一轮失败')
+    b.channel.handlers?.onInbound(text(b.peer, '第二轮'))
+    await codex.requestedUntil('turn/start', 2)
+    b.channel.handlers?.onInbound(text(b.peer, '停止'))
+    await flushPhone(b.channel, b.peer)
+    expect(codex.requests('turn/interrupt').map((request) => request.params)).toEqual([{ threadId: threadA, turnId: 'tu-2' }])
+    finishRemote(codex, 'tu-2', '已取消的回复', threadA)
+    expect((await s.service.snapshot()).task).toBe('idle')
+    expect(b.channel.texts().join('')).not.toContain('已取消的回复')
+  })
+
+  it('coalesces retry with the very first delivery before the inbox can read settings', async () => {
+    const s = await setup()
+    const channel = await enabledAndPaired(s)
+    const codex = await prompted(s, channel)
+    const gate = remoteGate()
+    const sending = remoteGate()
+    const send = channel.send.bind(channel)
+    vi.spyOn(channel, 'send').mockImplementationOnce(async (...args) => {
+      sending.release()
+      await gate.wait
+      return send(...args)
+    })
+    finishRemote(codex, 'tu-1', '只发送一次')
+    await sending.wait
+    channel.handlers?.onInbound(text(alice, '重试'))
+    gate.release()
+    await flushPhone(channel)
+    expect(codex.requests('turn/start')).toHaveLength(1)
+    expect(channel.texts().filter((line) => line.includes('只发送一次'))).toHaveLength(1)
+    expect(channel.texts().join('')).toContain('未重新执行')
+  })
+
+  it('resends only the missing suffix after a partial failure, once across retry and reconnect', async () => {
+    const s = await setup()
+    const channel = await enabledAndPaired(s)
+    const codex = await prompted(s, channel)
+    channel.capabilities.maxTextLength = 100
+    const send = channel.send.bind(channel)
+    vi.spyOn(channel, 'send').mockImplementationOnce(send).mockRejectedValueOnce(new Error('temporary'))
+    finishRemote(codex, 'tu-1', '首段' + '长'.repeat(94) + '\n尾段')
+    await vi.waitFor(() => expect(s.logs).toContain('remote.answer-undelivered'))
+    channel.handlers?.onInbound(text(alice, '重试'))
+    channel.handlers?.onStatus({ state: 'connecting' })
+    channel.handlers?.onStatus({ state: 'connected' })
+    await flushPhone(channel)
+    expect(codex.requests('turn/start')).toHaveLength(1)
+    expect(channel.texts().filter((line) => line.includes('首段'))).toHaveLength(1)
+    expect(channel.texts().filter((line) => line.includes('尾段'))).toHaveLength(1)
+  })
+
+  it('retries following the computer after a failed read, until the new setting is actually applied', async () => {
+    const s = await setup()
+    const channel = await enabledAndPaired(s)
+    await s.service.setModel('gpt-5.5')
+    const codex = await prompted(s, channel)
+    finishRemote(codex, 'tu-1', '完成一')
+    await s.service.setModel(null)
+    codex.configRead = { error: { code: -32603, message: 'busy' } }
+    channel.handlers?.onInbound(text(alice, '第二轮'))
+    await codex.requestedUntil('turn/start', 2)
+    expect(codex.requests('turn/start')[1].params).not.toHaveProperty('model')
+    finishRemote(codex, 'tu-2', '完成二')
+    codex.configRead = { result: { config: { model: 'gpt-6.2' } } }
+    channel.handlers?.onInbound(text(alice, '第三轮'))
+    await codex.requestedUntil('turn/start', 3)
+    expect(codex.requests('turn/start')[2].params).toMatchObject({ model: 'gpt-6.2' })
+    expect(channel.texts().join('')).toContain('上一轮的模型')
+    finishRemote(codex, 'tu-3', '完成三')
+    channel.handlers?.onInbound(text(alice, '第四轮'))
+    await codex.requestedUntil('turn/start', 4)
+    expect(codex.requests('turn/start')[3].params).not.toHaveProperty('model')
+  })
+})
+
+describe('remote conversation source checks', () => {
+  const relay = { base_url: 'https://xm.solov.cc/v1', requires_openai_auth: true, wire_api: 'responses' }
+  const official = { name: 'OpenAI', requires_openai_auth: true, wire_api: 'responses' }
+
+  it.each(['openai', 'managed'])('keeps %s conversations with the implicit Codex 0.171 backend through both resumes and follow-up turns', async (modelProvider) => {
+    const { s } = await conversationSetup({
+      codexVersion: '0.171.0',
+      list: ({ workspace }) => [codexThread(threadA, workspace, '第一段 对话', 123, { modelProvider })],
+      resume: (params, folders, rules) => {
+        const { result } = resumeReply(String(params.threadId), folders.workspace, fitsDefault, rules)
+        return { result: { ...isRecordParams(result), modelProvider, thread: { id: threadA, cwd: folders.workspace, modelProvider } } }
+      },
+    })
+    const phone = await enabledAndPaired(s)
+    await s.service.listConversations()
+    const codex = s.codex[0]
+    const config = { model_provider: modelProvider, model_providers: { managed: relay } }
+    const backend = 'https://chatgpt.com/backend-api/'
+    // 0.171.0 的 config/read 会返回这个默认值，用户层和项目层并没有配。
+    const effective = { config: { ...config, chatgpt_base_url: backend }, origins: {}, layers: [{ config }, { config: {} }] }
+    codex.configRead = { result: effective }
+    expect(await s.service.listConversations()).toMatchObject({ supported: true, items: [{ id: threadA }] })
+    await s.service.chooseConversation(threadA)
+    await prompted(s, phone)
+    expect(codex.requests('thread/resume').map((request) => request.params)).toMatchObject([{ threadId: threadA }, { threadId: threadA }])
+    finishRemote(codex, 'tu-1', '已完成', threadA)
+    await flushPhone(phone)
+    phone.handlers?.onInbound(text(alice, '再继续'))
+    await turnStarted(s, 2)
+    expect(codex.requests('turn/start')[1].params).toMatchObject({ threadId: threadA })
+    expect(codex.requests('thread/start')).toHaveLength(0)
+    finishRemote(codex, 'tu-2', '已完成', threadA)
+    await flushPhone(phone)
+    codex.configRead = { result: { ...effective, layers: [{ config }, { config: { chatgpt_base_url: backend } }] } }
+    phone.handlers?.onInbound(text(alice, '来源变了不能发送'))
+    await s.stateUntil((snapshot) => snapshot.lastRequest?.state === 'failed' || snapshot.task === 'running')
+    expect(codex.requests('turn/start')).toHaveLength(2)
+  })
+
+  it.each(['hidden', 'moved', 'missing', 'external', 'credential', 'site', 'alias-change', 'contradictory'])('stops before resuming a stale selection (%s)', async (change) => {
+    let visible = true
+    const { s } = await conversationSetup({ list: ({ workspace, other }) => !visible && change === 'hidden' ? [] : [
+      codexThread(threadA, !visible && change === 'moved' ? other : workspace, '选定', 123, {
+        modelProvider: !visible && change === 'missing' ? undefined : 'old',
+        ...(!visible && change === 'contradictory' ? { model_provider: 'other' } : {}),
+      }),
+    ] })
+    const phone = await enabledAndPaired(s)
+    await phoneReply(phone, '状态')
+    const before = await s.service.listConversations()
+    const codex = s.codex[0]
+    const config = (old: Record<string, unknown>) => ({ result: { config: { model_provider: 'openai', model_providers: { old } } } })
+    codex.configRead = config(official)
+    await s.service.listConversations()
+    await s.service.chooseConversation(threadA)
+    visible = false
+    if (change === 'external') codex.configRead = config({ ...relay, base_url: 'https://other.invalid/v1' })
+    if (change === 'credential') codex.configRead = config({ ...official, env_key: 'UNRELATED_ACCOUNT' })
+    if (change === 'site') codex.configRead = config(relay)
+    if (change === 'alias-change') codex.configRead = { result: { config: { model_provider: 'old', model_providers: { old: relay } } } }
+    phone.handlers?.onInbound(text(alice, '不能发送'))
+    await s.stateUntil((snapshot) => snapshot.lastRequest?.state === 'failed' || snapshot.task === 'running')
+    expect(codex.requests('thread/resume')).toHaveLength(0)
+    expect(codex.requests('turn/start')).toHaveLength(0)
+    expect((await s.service.snapshot()).task).toBe('idle')
+    expect(before).toEqual({ supported: true, items: [] })
+    expect(phone.texts().join('')).not.toContain('已删除')
+  })
+
+  it.each(['first', 'nested', 'confirmed', 'other-folder'])('declines conflicting engine metadata before a prompt (%s)', async (change) => {
+    const { s } = await conversationSetup({ resume: (params, folders, rules) => {
+      const { result } = resumeReply(String(params.threadId), folders.workspace, fitsDefault, rules)
+      const mismatch = change === 'first' || (change === 'confirmed' && !!rules)
+      return { result: { ...isRecordParams(result), modelProvider: mismatch ? 'elsewhere' : 'openai',
+        thread: { id: params.threadId, cwd: change === 'other-folder' ? folders.other : folders.workspace, modelProvider: change === 'nested' ? 'foreign' : 'openai' } } }
+    } })
+    const phone = await enabledAndPaired(s)
+    await s.service.listConversations()
+    await s.service.chooseConversation(threadA)
+    phone.handlers?.onInbound(text(alice, '不发给其他来源'))
+    await s.stateUntil((snapshot) => snapshot.lastRequest?.state === 'failed' || snapshot.task === 'running')
+    expect(s.codex[0].requests('turn/start')).toHaveLength(0)
+    expect(s.codex[0].requests('thread/settings/update')).toHaveLength(change === 'confirmed' ? 1 : 0)
+  })
+
+  it('honours an official alias without widening the phone list and rechecks it on the following turn', async () => {
+    const { s } = await conversationSetup({
+      list: ({ workspace }) => [codexThread(threadA, workspace, '电脑别名', 123, { modelProvider: 'previous' })],
+      resume: (params, folders, rules) => {
+        const { result } = resumeReply(String(params.threadId), folders.workspace, fitsDefault, rules)
+        return { result: { ...isRecordParams(result), modelProvider: 'previous', thread: { id: threadA, cwd: folders.workspace, modelProvider: 'previous' } } }
+      },
+    })
+    const phone = await enabledAndPaired(s)
+    await s.service.listConversations()
+    const codex = s.codex[0]
+    codex.configRead = { result: { config: { model_provider: 'openai', model_providers: { previous: official } } } }
+    expect(await phoneReply(phone, '对话')).toContain('电脑别名')
+    expect(await phoneReply(phone, '对话 1')).toContain('已切换')
+    await prompted(s, phone)
+    finishRemote(codex, 'tu-1', '已完成', threadA)
+    await flushPhone(phone)
+    codex.configRead = { result: { config: { model_provider: 'openai', model_providers: { previous: { ...relay, env_key: 'OTHER' } } } } }
+    phone.handlers?.onInbound(text(alice, '第二条不能发送'))
+    await s.stateUntil((snapshot) => snapshot.lastRequest?.state === 'failed' || snapshot.task === 'running')
+    expect(codex.requests('turn/start')).toHaveLength(1)
+    for (const call of codex.requests('thread/list')) expect(call.params).not.toHaveProperty('modelProviders')
+  })
+})
+
+describe('remote callback isolation', () => {
+  it('deduplicates an old queued message redelivered before its original queue drains', async () => {
+    const s = await setup({ images: true })
+    const phone = await enabledAndPaired(s) as FakeImageChannel
+    const gate = remoteGate()
+    phone.gates.set('first', gate.wait)
+    phone.handlers?.onInbound(imageMessage(alice, ['first']))
+    await phone.fetchedUntil(1)
+    const queued = text(alice, '旧消息被重投')
+    phone.handlers?.onInbound(queued)
+    await s.service.resetCodexSession('account-changed')
+    phone.handlers?.onInbound(queued)
+    await flushPhone(phone)
+    gate.release()
+    expect(s.codex).toHaveLength(0)
+    expect(phone.texts().join('')).not.toContain('Codex 开始处理')
+  })
+
+  it('discards a held image write and accepts a new request before that write returns', async () => {
+    const gate = remoteGate()
+    const s = await setup({ images: true, imageSavedGate: gate.wait })
+    const phone = await enabledAndPaired(s) as FakeImageChannel
+    phone.images.set('held', { ok: true, bytes: pngBytes })
+    phone.handlers?.onInbound(imageMessage(alice, ['held'], '不要提交'))
+    await s.imagesSaved(1)
+    await s.service.resetCodexSession('account-changed')
+    const codex = await prompted(s, phone, '新消息')
+    gate.release()
+    await s.imagesRemoved(1)
+    await flushPhone(phone)
+    expect(codex.requests('turn/start').map((request) => request.params)).toMatchObject([{ input: [{ text: '新消息' }] }])
+    expect(storedImages(s.imageDirectory)).toHaveLength(0)
+  })
+
+  it('blocks the retiring adapter throughout a credential replacement even with the same phone id', async () => {
+    const s = await setup({ images: true })
+    const old = await enabledAndPaired(s) as FakeImageChannel
+    const gate = remoteGate()
+    const started = remoteGate()
+    const write = s.store.writeCredential.bind(s.store)
+    vi.spyOn(s.store, 'writeCredential').mockImplementationOnce(async (...args) => {
+      started.release()
+      await gate.wait
+      return write(...args)
+    })
+    const replacing = s.service.saveChannelCredential('feishu', 'replacement-fixture', 'replacement', { verifiedPeerUserId: alice.userId })
+    await started.wait
+    const read = vi.spyOn(s.store, 'readSettings')
+    old.handlers?.onInbound(imageMessage(alice, ['retired'], '旧配置收到的内容'))
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    const calls = read.mock.calls.length
+    gate.release()
+    await replacing
+    expect(calls).toBe(0)
+    expect(old.fetched).toHaveLength(0)
+    const live = s.channels[1]
+    old.handlers?.onInbound(text(alice, '迟到消息'))
+    const codex = await prompted(s, live, '当前消息')
+    expect(codex.requests('turn/start').map((request) => request.params)).toMatchObject([{ input: [{ text: '当前消息' }] }])
+  })
+
+  it('never writes an old approval card body back after an account switch', async () => {
+    const s = await setup({ approvalCards: true })
+    const phone = await enabledAndPaired(s) as FakeApprovalCardChannel
+    const codex = await prompted(s, phone)
+    const gate = remoteGate()
+    const sent = remoteGate()
+    vi.spyOn(phone, 'sendApproval').mockImplementationOnce(async () => {
+      sent.release()
+      await gate.wait
+      return 'delayed-card'
+    })
+    void codex.ask('item/commandExecution/requestApproval', commandRequest)
+    await sent.wait
+    await s.service.resetCodexSession('account-changed')
+    gate.release()
+    await flushPhone(phone)
+    expect(phone.approvalUpdates).toEqual([])
+    expect((await s.service.snapshot()).pendingApprovals).toBe(0)
+  })
+
+  it('honours a failure returned directly by turn/start even without a completion event', async () => {
+    const s = await setup({ codexReplies: {
+      'turn/start': () => ({ result: { turn: { id: 'tu-1', status: 'failed', error: { message: '启动时失败' } } } }),
+    } })
+    const phone = await enabledAndPaired(s)
+    const codex = await prompted(s, phone)
+    await flushPhone(phone)
+    expect((await s.service.snapshot()).task).toBe('idle')
+    finishRemote(codex, 'tu-1', '无效完成')
+    expect(phone.texts().filter((line) => line.includes('启动时失败'))).toHaveLength(1)
+    expect(phone.texts().join('')).not.toContain('无效完成')
+  })
+})
+
+async function selectedBeforeRestart() {
+  const { s, root } = await conversationSetup()
+  await enabledAndPaired(s)
+  await s.service.setAutoStart(true)
+  await s.service.setPermission('readOnly')
+  await s.service.listConversations()
+  expect((await s.service.chooseConversation(threadA)).conversation?.id).toBe(threadA)
+  s.service.dispose()
+  return root
+}
+
+async function restartRemote(root: string, options: Parameters<typeof conversationSetup>[0] = {}) {
+  const { s } = await conversationSetup({ ...options, restart: root, images: true })
+  await s.service.startOnLaunch()
+  const phone = s.channels[0] as FakeImageChannel
+  expect(phone).toBeDefined()
+  return { s, phone }
+}
+
+describe('remote cold continuity', () => {
+  it('stores no title or id and sends neither text nor pictures until an explicit choice', async () => {
+    const root = await selectedBeforeRestart()
+    const raw = fs.readFileSync(path.join(root, 'data', 'codex-remote', 'settings.json'), 'utf8')
+    expect(raw).not.toContain(threadA)
+    expect(raw).not.toContain('修复登录页报错')
+    const { s, phone } = await restartRemote(root)
+    expect(await s.service.snapshot()).toMatchObject({ conversationNeedsSelection: true, permission: 'readOnly', autoStart: true })
+    expect((await s.service.snapshot()).conversation).toBeUndefined()
+    phone.images.set('private', { ok: true, bytes: pngBytes })
+    const held = text(alice, '继续之前的工作')
+    phone.handlers?.onInbound(held)
+    phone.handlers?.onInbound(imageMessage(alice, ['private'], '附图说明'))
+    phone.handlers?.onInbound(text(alice, '重试'))
+    await flushPhone(phone)
+    expect(phone.texts().join('')).toContain('未提交')
+    expect(phone.texts().join('')).not.toMatch(/修复登录页报错|附图说明|继续之前的工作/)
+    expect(phone.fetched).toHaveLength(0)
+    expect(s.codex).toHaveLength(0)
+    expect((await s.service.snapshot()).lastRequest).toBeUndefined()
+    expect(await phoneReply(phone, '对话 1')).toContain('「对话」')
+    expect(s.codex).toHaveLength(0)
+    const offered = await phoneReply(phone, '对话')
+    expect(offered).toContain('demo')
+    expect(offered).not.toMatch(/修复登录页报错|整理接口文档|别处的对话/)
+    expect(await phoneReply(phone, '对话 1')).toContain('已切换')
+    expect((await s.service.snapshot()).conversation?.id).toBe(threadA)
+    expect(JSON.stringify(s.snapshots)).not.toContain('修复登录页报错')
+    phone.handlers?.onInbound(held)
+    phone.handlers?.onInbound(text(alice, '重试'))
+    await flushPhone(phone)
+    const codex = s.codex[0]
+    expect(codex.requests('turn/start')).toHaveLength(0)
+    phone.handlers?.onInbound(text(alice, '明确重发'))
+    await codex.requestedUntil('turn/start')
+    expect(codex.requests('turn/start')[0].params).toMatchObject({
+      threadId: threadA, input: [{ type: 'text', text: '明确重发' }], sandboxPolicy: { type: 'readOnly', networkAccess: false },
+    })
+    expect(codex.requests('thread/start')).toHaveLength(0)
+    finishRemote(codex, 'tu-1', '唯一交付', threadA)
+    await flushPhone(phone)
+    expect(phone.texts().filter((line) => line.includes('唯一交付'))).toHaveLength(1)
+    expect(codex.requests('turn/start')).toHaveLength(1)
+  })
+
+  it.each(['phone', 'computer'])('keeps a deliberate new conversation on the %s across another restart', async (mode) => {
+    const root = await selectedBeforeRestart()
+    const { s, phone } = await restartRemote(root)
+    expect((await s.service.snapshot()).conversationNeedsSelection).toBe(true)
+    if (mode === 'phone') expect(await phoneReply(phone, '新对话')).toBe('已开始新对话。')
+    else await s.service.chooseConversation(null)
+    expect((await s.service.snapshot()).conversationNeedsSelection).toBeUndefined()
+    s.service.dispose()
+    const again = await restartRemote(root)
+    const server = await prompted(again.s, again.phone)
+    expect(server.requests('thread/start')).toHaveLength(1)
+    expect(server.requests('thread/resume')).toHaveLength(0)
+    expect(server.requests('turn/start')).toHaveLength(1)
+  })
+
+  it('keeps the block after an offline listing, a stale record and an interrupted write', async () => {
+    const root = await selectedBeforeRestart()
+    let visible = true
+    const { s, phone } = await restartRemote(root, {
+      list: ({ workspace }) => visible ? [codexThread(threadA, workspace, '不公开', 123)] : [],
+    })
+    expect((await s.service.snapshot()).conversationNeedsSelection).toBe(true)
+    phone.offline = true
+    phone.handlers?.onInbound(text(alice, '对话'))
+    await vi.waitFor(() => expect(phone.failed.length).toBeGreaterThan(0))
+    phone.offline = false
+    expect(await phoneReply(phone, '对话 1')).toContain('「对话」')
+    await phoneReply(phone, '对话')
+    visible = false
+    expect(await phoneReply(phone, '对话 1')).toContain('无法继续')
+    const server = s.codex[0]
+    expect(server.requests('thread/resume')).toHaveLength(0)
+    visible = true
+    await phoneReply(phone, '对话')
+    const save = s.store.updateSettings.bind(s.store)
+    vi.spyOn(s.store, 'updateSettings').mockImplementationOnce(save).mockRejectedValueOnce(new Error('offline'))
+    expect(await phoneReply(phone, '对话 1')).toContain('未保存')
+    expect((await s.service.snapshot()).conversationNeedsSelection).toBe(true)
+    await phoneReply(phone, '不能发送')
+    expect(server.requests('turn/start')).toHaveLength(0)
+    expect(server.requests('thread/start')).toHaveLength(0)
+    const afterCrash = await restartRemote(root)
+    expect((await afterCrash.s.service.snapshot()).conversationNeedsSelection).toBe(true)
+    await phoneReply(afterCrash.phone, '继续')
+    expect(afterCrash.s.codex).toHaveLength(0)
+  })
+
+  it('numbers only visible records and does not reveal a title after reselecting', async () => {
+    const { s, phone } = await restartRemote(await selectedBeforeRestart())
+    const listed = await phoneReply(phone, '对话')
+    expect(listed).toContain('2. 对话 2（other')
+    expect(listed).not.toContain('对话 3')
+    const gate = remoteGate()
+    const server = s.codex[0]
+    server.replyGates.set('thread/resume', gate.wait)
+    phone.handlers?.onInbound(text(alice, '对话 2'))
+    await server.requestedUntil('thread/resume')
+    phone.handlers?.onInbound(text(alice, '尚未确认时收到的任务'))
+    gate.release()
+    await flushPhone(phone)
+    expect(server.requests('turn/start')).toHaveLength(0)
+    expect((await s.service.snapshot()).conversation?.id).toBe(threadB)
+    expect(await phoneReply(phone, '对话')).not.toMatch(/修复登录页报错|整理接口文档/)
+    expect(JSON.stringify(await s.service.listConversations())).not.toMatch(/修复登录页报错|整理接口文档/)
+  })
+
+  it('does not substitute a new thread if the selected record disappears while the computer is offline', async () => {
+    const { s, phone } = await restartRemote(await selectedBeforeRestart(), {
+      resume: () => ({ error: { code: -32603, message: 'not available' } }),
+    })
+    await s.service.listConversations()
+    await s.service.chooseConversation(threadA)
+    phone.handlers?.onInbound(text(alice, '恢复失败'))
+    await phone.sentUntil(() => phone.texts().some((line) => line.includes('无法继续')))
+    const server = s.codex[0]
+    expect(server.requests('thread/resume')).toHaveLength(1)
+    expect(server.requests('thread/start')).toHaveLength(0)
+    expect(server.requests('turn/start')).toHaveLength(0)
+    expect((await s.service.snapshot()).task).toBe('idle')
+    await phoneReply(phone, '新对话')
+    await phoneReply(phone, '重试')
+    expect(server.requests('turn/start')).toHaveLength(0)
+  })
+
+  it('does not redeliver an old answer through a replacement with the same label and peer id', async () => {
+    const { s, phone } = await restartRemote(await selectedBeforeRestart())
+    await s.store.updateSettings((settings) => { settings.channels.feishu!.accountLabel = 'same-label' })
+    await phoneReply(phone, '对话')
+    await phoneReply(phone, '对话 1')
+    const server = await prompted(s, phone)
+    phone.offline = true
+    finishRemote(server, 'tu-1', '只能交给原连接', threadA)
+    await vi.waitFor(() => expect(s.logs).toContain('remote.answer-undelivered'))
+    await s.service.saveChannelCredential('feishu', 'new-binding', 'same-label', { verifiedPeerUserId: alice.userId })
+    const replacement = s.channels.at(-1)!
+    await flushPhone(replacement)
+    expect(replacement.texts().filter((line) => line.includes('只能交给原连接'))).toHaveLength(0)
+    expect(server.requests('turn/start')).toHaveLength(1)
+    expect((await s.service.snapshot()).conversationNeedsSelection).toBe(true)
+  })
+
+  it('does not retry a failed submission on another record in the same folder', async () => {
+    const { s, phone } = await restartRemote(await selectedBeforeRestart(), {
+      list: ({ workspace }) => [codexThread(threadA, workspace, '甲', 100), codexThread(threadC, workspace, '乙', 99)],
+      resume: ({ threadId }, { workspace }, rules) => threadId === threadA
+        ? { error: { code: -32603, message: 'not available' } }
+        : resumeReply(threadC, workspace, fitsDefault, rules),
+    })
+    await s.service.listConversations()
+    await s.service.chooseConversation(threadA)
+    phone.handlers?.onInbound(text(alice, '内容仅发给上一条对话'))
+    await phone.sentUntil(() => phone.texts().some((line) => line.includes('无法继续')))
+    await s.service.listConversations()
+    await s.service.chooseConversation(threadC)
+    phone.handlers?.onInbound(text(alice, '重试'))
+    await flushPhone(phone)
+    expect(phone.texts().join('')).not.toContain('内容仅发给上一条对话')
+    expect(s.codex[0].requests('turn/start')).toHaveLength(0)
+  })
+
+  it('does not reuse a same-name binding or a queued picker from before a change', async () => {
+    const { s, phone } = await restartRemote(await selectedBeforeRestart())
+    await s.store.updateSettings((settings) => { settings.channels.feishu!.accountLabel = 'same-label' })
+    await phoneReply(phone, '对话')
+    await phoneReply(phone, '对话 1')
+    const server = s.codex[0]
+    await s.service.listConversations()
+    await s.service.saveChannelCredential('feishu', 'replacement', 'same-label', { verifiedPeerUserId: alice.userId })
+    await expect(s.service.chooseConversation(threadA)).rejects.toThrow()
+    const replacement = s.channels.at(-1)!
+    await flushPhone(replacement)
+    expect(await phoneReply(replacement, '继续')).toContain('未提交')
+    expect((await s.service.snapshot()).conversationNeedsSelection).toBe(true)
+    expect(server.requests('turn/start')).toHaveLength(0)
+    expect(server.requests('thread/start')).toHaveLength(0)
+  })
+
+  it('rejects stale selections after switching directories, credentials or the bound peer', async () => {
+    const root = await selectedBeforeRestart()
+    const { s, phone } = await restartRemote(root)
+    const list = await s.service.listConversations()
+    expect(JSON.stringify(list)).not.toContain('修复登录页报错')
+    await s.service.chooseConversation(threadA)
+    await s.service.useWorkspace(path.join('~', 'projects', 'other'))
+    await s.service.useWorkspace(path.join('~', 'projects', 'demo'))
+    expect((await s.service.snapshot()).conversationNeedsSelection).toBe(true)
+    await expect(s.service.chooseConversation(threadA)).rejects.toThrow()
+    await s.service.listConversations()
+    await s.service.chooseConversation(threadA)
+    await s.service.resetCodexSession('config-changed')
+    expect((await s.service.snapshot()).conversationNeedsSelection).toBe(true)
+    await s.service.listConversations()
+    await s.service.chooseConversation(threadA)
+    await s.service.unbind('feishu')
+    await s.service.startPairing('feishu')
+    phone.handlers?.onInbound(text(mallory, '000042'))
+    await phone.sentUntil(() => phone.texts().some((line) => line.includes('配对成功')))
+    await flushPhone(phone, mallory)
+    phone.handlers?.onInbound(text(mallory, '原来的工作'))
+    await flushPhone(phone, mallory)
+    expect((await s.service.snapshot()).conversationNeedsSelection).toBe(true)
+    expect(s.codex.flatMap((server) => server.requests('turn/start'))).toHaveLength(0)
+    expect(s.codex.flatMap((server) => server.requests('thread/start'))).toHaveLength(0)
   })
 })

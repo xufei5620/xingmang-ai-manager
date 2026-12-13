@@ -12,6 +12,8 @@
 
 遇到超时类失败先原样复跑一遍 `npm test`（它已经是串行 + 30s 超时）。符号链接那 12 条默认跳过；想在本机真跑，开启 Windows 开发人员模式或以管理员身份运行即可，`electron/symlink-capability.test-support.ts` 会自动探测到。#40 已关闭；基线与上表不符请新开一个 issue（标 `area:test` 和对应的 `env:*`）。
 
+Claude Desktop 工作区缓存的链接防护用例同样使用 `symlink-capability.test-support.ts` 探测，能创建符号链接时必须运行。发布状态签名测试只在临时目录替换公钥，Windows 上用目录联接指向 `scripts` 和 `node_modules`，保留 Node 的两个 `--preserve-symlinks` 选项。清理时删除临时目录，不递归进入链接目标。产品目录的链接检查保持原有规则。
+
 ## Node 版本：本机必须跟 CI 一致（22）
 
 仓库根的 `.nvmrc` 钉的是 **22**，和 `quality` 工作流一致。用别的大版本**可能连测试都跑不完**。

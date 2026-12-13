@@ -206,6 +206,9 @@ describe('subscription groups', () => {
     expect(activeSubscriptionGroupNames({ activeSubscriptions: [
       { status: 'active', groupName: 'Claude 包月', endsAt: '2026-10-25T00:00:00Z' },
       { status: 'active', groupName: 'GPT 包月', endsAt: '2026-09-24T00:00:00Z' },
+      { status: 'active', groupName: '刚好到期', endsAt: new Date(now).toISOString() },
+      { status: 'active', groupName: '下一期', startedAt: new Date(now + 1000).toISOString(), endsAt: new Date(now + 2000).toISOString() },
+      { status: 'active', groupName: '起始时间无效', startedAt: 'unknown', endsAt: new Date(now + 2000).toISOString() },
       { status: 'expired', groupName: 'Grok 包月' },
       { status: 'active' },
     ] }, now)).toEqual(['Claude 包月'])
@@ -217,9 +220,18 @@ describe('loadManagedCliGroups', () => {
     const resolved = await loadManagedCliGroups({
       listUsableGroups: async () => [{ name: 'Claude 包月', platform: 'anthropic' }, ...named(...providerIds.map((p) => sub2ApiManagedCliKeyProfiles[p].group))],
       getActiveSiteId: () => 'solov-api',
-      getSubscriptionSelf: async () => ({ activeSubscriptions: [{ status: 'active', groupName: 'Claude 包月' }] }),
+      getSubscriptionSelf: async () => ({ activeSubscriptions: [{ status: 'active', groupName: 'Claude 包月', endsAt: '2999-01-01T00:00:00Z' }] }),
     })
     expect(resolved?.claude).toEqual({ group: 'Claude 包月', source: 'subscription' })
+  })
+
+  it('leaves an active group with missing expiry unconfirmed', async () => {
+    const listing = await loadManagedCliGroups({
+      listUsableGroups: async () => named('Claude 包月'),
+      getActiveSiteId: () => 'solov-api',
+      getSubscriptionSelf: async () => ({ activeSubscriptions: [{ status: 'active', groupName: 'Claude 包月', endsAt: '' }] }),
+    })
+    expect(listing).toBeNull()
   })
 
   it('reports null rather than "no subscription" when subscriptions cannot be read', async () => {

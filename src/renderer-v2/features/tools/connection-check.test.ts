@@ -235,3 +235,7 @@ describe('connectionCheckView rewrite action', () => {
     expect(`${view.title} ${view.body}`).not.toContain('solov')
   })
 })
+
+it('does not invent a paid request when a successful report did not specify its evidence', () => {
+  expect(connectionCheckView(result({ ok: true, evidence: undefined })).body).toBe('自检通过，未提供具体的验证方式。')
+})

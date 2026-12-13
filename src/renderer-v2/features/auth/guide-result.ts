@@ -41,10 +41,10 @@ interface GuideSetupInput {
 }
 
 /**
- * 新账号的余额本来就是 0，装好、连好以后发第一句话就会失败（主路卡点 F3）。
+ * 只描述按当前账号余额计费的前提，充值并不能保证安装、配置和线路都已就绪。
  * 跟首页那条提示（Home.tsx 的 lowBalanceText(0)）用同一句原话，测试钉住两处一致。
  */
-export const walletEmptyLead = '当前账号余额为 $0，充值后方可使用 AI 工具。充值即时生效，无需重新设置。'
+export const walletEmptyLead = '当前账号余额为 $0。使用此账号按余额计费时，请先充值。'
 
 // 和「改用 xxx」按钮用同一种截断，免得同一个名字在两处长短不一。
 function currentAccountLabel(accountName: string | null | undefined): string {
@@ -53,7 +53,7 @@ function currentAccountLabel(accountName: string | null | undefined): string {
   return `当前账号 ${name.length > 16 ? `${name.slice(0, 15).join('')}…` : name.join('')}`
 }
 
-function installationResult(route: GuideRoute, tool: GuideToolState | undefined, prepared: boolean): GuideResultRow {
+function installationResult(route: GuideRoute, tool: GuideToolState | undefined, prepared: boolean, connected: boolean): GuideResultRow {
   if (route === 'chat') return { value: '无需安装', detail: '对话功能内置于星芒，可直接提问。', tone: 'ok' }
   if (!tool || tool.detectionError) return { value: '暂未获取', detail: '请点击「重新检测」。', tone: 'warn' }
   if (!tool.installed) return { value: '尚未安装', detail: '请返回上一步完成安装。', tone: 'warn' }
@@ -62,8 +62,8 @@ function installationResult(route: GuideRoute, tool: GuideToolState | undefined,
   const how = update?.manualHint ? '用它原来的安装方式更新' : '更新'
   const detail = !prepared ? '准备工作尚未完成，请返回上一步按提示补全。'
     : update?.knownIssue ? `当前版本存在已知问题，建议${how}至 ${update.target || update.version}。`
-      : update ? `有新版本 ${update.target || update.version} 可用，可稍后${how}，不影响当前使用。`
-        : '可直接使用。'
+      : update ? `有新版本 ${update.target || update.version} 可用，可稍后${how}。`
+        : connected ? '已完成安装。' : '请先完成连接设置。'
   return { value: version ? `已安装（版本 ${version}）` : '已安装', detail, tone: !prepared || update ? 'warn' : 'ok' }
 }
 
@@ -74,10 +74,18 @@ function connectionResult(input: GuideSetupInput): { row: GuideResultRow; billin
     ? { row: { value: current, detail: '进入对话即可提问。', tone: 'ok' }, billing: '从当前账号余额扣除。', usesAccountBalance: true }
     : { row: { value: '未登录', detail: '登录后即可对话。', tone: 'warn' }, billing: '尚未使用，不产生费用。' }
   if (!tool || tool.detectionError) return { row: { value: '暂未获取', detail: '请点击「重新检测」。', tone: 'warn' }, billing: '读取设置后显示。' }
+  if (tool.configurationConflict) return {
+    row: { value: '设置冲突', detail: tool.configurationConflict, tone: 'warn' },
+    billing: '确认连接后显示。',
+  }
   // 刚在引导里切过来源时，以这次切换的结果为准：检测快照可能还没跟上，
   // 不能让刚点完的人看不到任何回执。
   const source = switched ? switched.target : tool.source
   if (source === 'official') {
+    if (tool.officialLoginUnknown && !switched) return {
+      row: { value: '登录状态未确认', detail: `请在 ${name} 中核对官方账号后重新检测。`, tone: 'warn' },
+      billing: '使用官方账号时不扣除当前账号余额。',
+    }
     const loginRequired = switched?.target === 'official' ? switched.loginRequired : tool.officialLoginRequired
     return {
       row: loginRequired
@@ -92,8 +100,8 @@ function connectionResult(input: GuideSetupInput): { row: GuideResultRow; billin
   }
   if (source === 'unknown') return {
     // 别家的站认不出来，只说是不是当前账号的，不说对方是谁（和第 3 步的提示一致）。
-    row: tool.keyState === 'otherAccount' ? { value: '可能不是当前账号的密钥', detail: '可以使用，但用量可能计入其他账号。', tone: 'warn' }
-      : tool.keyState === 'changed' ? { value: '设置被改过', detail: '已在星芒外被修改，当前仍可使用。', tone: 'warn' }
+    row: tool.keyState === 'otherAccount' ? { value: '可能不是当前账号的密钥', detail: readiness.connected ? '可以使用，但用量可能计入其他账号。' : '请先确认连接方式，避免用量计入其他账号。', tone: 'warn' }
+      : tool.keyState === 'changed' ? { value: '设置被改过', detail: readiness.connected ? '已在星芒外被修改，当前仍可使用。' : '已在星芒外被修改，请重新确认连接方式。', tone: 'warn' }
         : tool.keyState === 'otherSite' ? { value: '不是当前账号的密钥', detail: '切换为当前账号后即可继续使用。', tone: 'warn' }
           : { value: '其他来源的配置', detail: '原有配置已保留，请查看处理方式。', tone: 'warn' },
     billing: '可能不从当前账号扣费。改用当前账号后，将从当前账号扣费。',
@@ -131,14 +139,17 @@ export function buildGuideSetupResult(input: GuideSetupInput): GuideSetupResult 
   const topUpFirst = walletEmpty && !(input.switched?.target === 'account' && !input.switched.verified)
   const next: GuideResultRow = !readiness.prepared
     ? { value: '请返回上一步', detail: '工具准备就绪后，请点击「重新检测」。', tone: 'warn' }
+    : input.tool?.configurationConflict
+      ? { value: '请先核对原有设置', detail: '处理后请点击「重新检测」。', tone: 'warn' }
     : !readiness.connected
       ? { value: '请先设置账号', detail: '保存设置或在工具中登录后，请点击「重新检测」。', tone: 'warn' }
       : route === 'chat'
-        ? { value: '可以开始聊天', detail: '请发送以下内容进行测试。', tone: 'neutral' }
+        ? topUpFirst ? { value: '可进入对话', detail: '按余额计费时，请在余额到账后发送消息。', tone: 'warn' }
+          : { value: '可以开始聊天', detail: '请发送以下内容进行测试。', tone: 'neutral' }
         : topUpFirst
-          ? { value: '请先充值', detail: '充值后点击「打开」即可使用。', tone: 'warn' }
+          ? { value: '请先充值', detail: '余额到账后，请打开工具发送一条消息，确认能否收到回复。', tone: 'warn' }
           : { value: '打开工具验证', detail: keyedDesktop ? '打开后请在左侧栏顶部将模式切换为「Codex」，然后发送以下内容进行测试。' : prompt ? '打开后请发送以下内容进行测试。' : '打开后可输入任意问题进行测试。', tone: 'neutral' }
-  const install = installationResult(route, input.tool, readiness.prepared)
+  const install = installationResult(route, input.tool, readiness.prepared, readiness.connected)
   return {
     install,
     connection: connection.row,

@@ -5,7 +5,7 @@ import path from 'node:path'
 import { inspectAppxVolumeLink } from './appx-volume-link'
 import type { ClaudeDesktopCodeSeedOutcome, ClaudeDesktopSeedClient } from './claude-desktop-code-seed'
 import {
-  buildClaudeDesktopInstallFailureMessage, classifyClaudeDesktopInstallFailure, isPlainClaudeDesktopInstallMessage,
+  buildClaudeDesktopOtherVolumeMessage, buildClaudeDesktopInstallFailureMessage, classifyClaudeDesktopInstallFailure, isPlainClaudeDesktopInstallMessage,
 } from './claude-desktop-install-failure'
 import { describeClaudeDesktopMsixDownload, installClaudeDesktopFromBucket, installClaudeDesktopFromOfficial } from './claude-desktop-msix-installer'
 import { describeDesktopBucketFallback, DesktopBucketUnavailableError, type DesktopBucketOptions } from './desktop-package-bucket'
@@ -95,7 +95,7 @@ interface LocatedClient {
   /** 只有 WorkBuddy 有：认出来的是哪一版。 */
   edition?: WorkBuddyEdition
 }
-interface Inspection { clients: LocatedClient[]; errors: Partial<Record<ExternalToolId, string>>; timings?: ExternalClientInventoryTimings }
+interface Inspection { refusedVolume?: boolean; clients: LocatedClient[]; errors: Partial<Record<ExternalToolId, string>>; timings?: ExternalClientInventoryTimings }
 interface InspectionScope {
   /** 只给展示用的检测：可以认之前验过、文件没变的签名（Mac 上只认几分钟内的）。装、打开从不传。 */
   reuseSignatures?: boolean
@@ -289,10 +289,7 @@ function errorText(error: unknown): string {
   return cleanCommandOutput(error instanceof Error ? error.message : String(error)).slice(0, 1500)
 }
 
-/** Windows 把 Claude Desktop 放到了别的盘时首页和出错框说的话（yoyo 2026-10-24 定稿，11-22 界面文案正式化改成书面口吻，盘符按这台电脑填）。 */
-export function buildClaudeDesktopOtherVolumeMessage(drive: string, systemDrive: string): string {
-  return `Claude Desktop 安装在 ${drive} 盘，星芒无法识别，需移回 ${systemDrive} 盘才能使用：请先完全退出 Claude，在 Windows 设置的「已安装的应用」中找到 Claude，点击「…」→「移动」并选择 ${systemDrive} 盘，再返回点击「重新检测」。如没有「移动」选项，请在 Windows 设置中搜索「新内容的保存位置」，将「新的应用将保存到」改回 ${systemDrive} 盘，再卸载 Claude，返回星芒重新安装。`
-}
+export { buildClaudeDesktopOtherVolumeMessage } from './claude-desktop-install-failure'
 
 function installStateMessage(detectionError: string): string {
   return claudeDesktopOtherVolumePattern.test(detectionError) ? detectionError : `无法确认当前安装状态：${detectionError}`
@@ -754,7 +751,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
   let inFlightScan: { promise: Promise<ExternalClientRuntimeStatus[]>; generation: number } | null = null
   const now = options.now ?? Date.now
   const scanCacheTtlMs = options.scanCacheTtlMs ?? defaultScanCacheTtlMs
-  let cachedScan: { statuses: ExternalClientRuntimeStatus[]; at: number } | null = null
+  let cachedScan: { statuses: ExternalClientRuntimeStatus[]; at: number; ttl: number } | null = null
   // 装、卸、打开都会让在飞的那次盘点过时：它的结果照样交给已经在等它的人，但不落进缓存，
   // 之后再来要结果的也不再并进它。
   let scanGeneration = 0
@@ -871,6 +868,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
       for (const tool of tools) if (textValue(rawErrors[tool])) errors[tool] = textValue(rawErrors[tool])!
     }
     const scriptErrors = { ...errors }
+    let refusedVolume = false
     const details = scriptErrorDetails(data.errorDetails)
     const clients: LocatedClient[] = []
     for (const raw of data.clients.slice(0, 100)) {
@@ -906,14 +904,18 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
         clients.push({ tool, path: canonical, version: versionValue(item.version), running: item.running === true, ...(applicationId ? { applicationId } : {}), ...(program ? { edition: program.edition } : {}) })
       } catch (error) {
         errors[tool] = errorText(error)
-        if (item.family !== undefined && errors[tool] === appxPathIdentityMessage) errors[tool] = otherVolumeMessage(item) ?? errors[tool]
+        if (tool === 'claudeDesktop') {
+          const reason = item.family !== undefined && errors[tool] === appxPathIdentityMessage ? otherVolumeMessage(item) : null
+          refusedVolume = Boolean(reason)
+          if (reason) errors[tool] = reason
+        }
       }
     }
     for (const client of clients) delete errors[client.tool]
     // 原话只配脚本自己说的那句：这一行最后报的要是这边核对路径、签名时另起的错，它就对不上了。
     // 打开前只看了一家，没看的那几家不算「这次没有原话」，免得下一轮检测把同一句再记一遍。
     for (const tool of scope.only ? [scope.only] : tools) noteDetectionErrorDetail(tool, errors[tool] === scriptErrors[tool] ? errors[tool] : undefined, details[tool])
-    return { clients, errors, timings: { powershellMs: result.durationMs, ...scriptTimings(data.timings) } }
+    return { clients, errors, refusedVolume, timings: { powershellMs: result.durationMs, ...scriptTimings(data.timings) } }
   }
 
   /** 包目录、Info.plist、主程序三处的身份和时间；主程序名不像样或读不到时给 null，那一次就现验。 */
@@ -1040,7 +1042,10 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
       const after = () => currentScan()
       return running.promise.then(after, after)
     }
-    if (!running && !scanOptions.force && !scanOptions.fresh && cachedScan && now() - cachedScan.at < scanCacheTtlMs) return Promise.resolve(cachedScan.statuses)
+    if (!running && !scanOptions.force && !scanOptions.fresh && cachedScan) {
+      const age = now() - cachedScan.at
+      if (age >= 0 && age < cachedScan.ttl) return Promise.resolve(cachedScan.statuses)
+    }
     return currentScan()
   }
   // 并进正在跑的那次；它起跑之后作废过的（刚装好、刚卸掉、刚打开），读的是那之前的机器，
@@ -1055,8 +1060,15 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
     const generation = scanGeneration
     const promise = Promise.all([inspect({ reuseSignatures: true }), resolveWinget()]).then(async ([inspection, winget]) => {
       const statuses = await withUpdateOffers(tools.map((tool) => status(tool, inspection, winget)))
-      // 检测出错的那次不缓存：老电脑上一次 PowerShell 超时不该让界面连着几分钟报错。
-      if (generation === scanGeneration && statuses.every((entry) => !entry.detectionError)) cachedScan = { statuses, at: now() }
+      if (generation === scanGeneration) {
+        // 仅短暂复用已确认的非系统卷拒绝。它始终是不可用状态，不能据此启动或写配置。
+        // 其他错误（含 PowerShell 超时）立即重试，也不能继续用上次成功的旧快照。
+        const errors = statuses.filter(entry => entry.detectionError)
+        const refusedVolume = inspection.refusedVolume && errors.length === 1
+          && errors[0].tool === 'claudeDesktop' && !errors[0].installed
+        cachedScan = errors.length && !refusedVolume ? null
+          : { statuses, at: now(), ttl: refusedVolume ? Math.min(scanCacheTtlMs, 5000) : scanCacheTtlMs }
+      }
       return statuses
     })
     const started = { promise, generation }
@@ -1072,25 +1084,26 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
   async function scanOne(tool: ExternalToolId): Promise<ExternalClientRuntimeStatus> {
     if (!isExternalToolId(tool)) throw new Error('未知客户端')
     const generation = scanGeneration
+    const cached = cachedScan
     const [inspection, winget] = await Promise.all([inspect({ only: tool, reuseSignatures: true }), resolveWinget()])
     const [entry] = await withUpdateOffers([status(tool, inspection, winget)])
-    const cached = cachedScan
-    if (generation === scanGeneration && cached && !entry.detectionError) {
-      cachedScan = { ...cached, statuses: cached.statuses.map((item) => item.tool === tool ? entry : item) }
+    if (generation === scanGeneration && cached && cached === cachedScan) {
+      cachedScan = entry.detectionError ? null : { ...cached, statuses: cached.statuses.map((item) => item.tool === tool ? entry : item) }
     }
     return entry
   }
   /**
    * Mac 上没有 winget 一类的系统安装器：下载官方包、核对签名、放进「应用程序」都在这一步。
-   * 放进去是整个改名（跨盘时先拷到旁边的临时名字再改名），哪一步停下都不会留下半个应用，
-   * 所以从头到尾都接受取消，不封存。
+   * 最终放置前可取消。和更新一样，开始改名就封存，不能已经装好了还答复「已取消」。
    */
-  async function installOnMac(tool: ExternalToolId, report: (phase: ExternalClientInstallProgress['phase'], message: string, percent?: number | null) => void, signal: AbortSignal): Promise<void> {
+  async function installOnMac(tool: ExternalToolId, report: (phase: ExternalClientInstallProgress['phase'], message: string, percent?: number | null) => void, cancellation: InstallCancellationHandle): Promise<void> {
+    const signal = cancellation.signal
     await options.assertDiskSpace?.(`${definitions[tool].name} 安装失败`)
     await (options.installMacosDesktopApp ?? installMacosDesktopApp)({
       tool, architecture, userHome, environment: options.env ?? process.env, fetch: options.fetch ?? fetch,
       runProcess: (plan) => execute({ executable: plan.executable, argv: [...plan.argv] }, { env: environment(), trustedOnly: false, timeoutMs: plan.timeoutMs, maxOutputBytes: 2 * 1024 * 1024, signal }),
       onProgress: (event) => report(event.phase, event.message, event.percent),
+      onInstallStarting: () => cancellation.seal(installSealReason(tool)),
       signal,
       // Claude Desktop、OpenCode 先从星芒自己的存储桶下（国内直连）；只有问官方那一路接下载线路。
       ...(options.bucketDownloads ? { bucket: options.bucketDownloads } : {}),
@@ -1243,7 +1256,7 @@ export function createExternalClientRuntime(options: ExternalClientRuntimeOption
         if (current.installed) { report('completed', '客户端已安装，无需重复安装', 100); return current }
         if (current.detectionError) throw new Error(installStateMessage(current.detectionError))
         if (!current.installSupported) throw new Error(current.installHint || '当前系统不支持一键安装')
-        if (platform === 'darwin') await installOnMac(tool, report, cancellation.signal)
+        if (platform === 'darwin') await installOnMac(tool, report, cancellation)
         // Windows 上 Claude Desktop 先从星芒自己的存储桶装；装上了就不再走后面那几路。
         const bucketInstalled = platform === 'win32' && tool === 'claudeDesktop'
           && await installClaudeDesktopFromBucketOnWindows(report, cancellation)

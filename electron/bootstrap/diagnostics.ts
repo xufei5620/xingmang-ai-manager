@@ -2,6 +2,7 @@
 // 以及反馈报告里「工具环境」「运行环境」「自检结果」三段。反馈报告只读诊断和扫描上一次留下的结果，
 // 生成报告不重跑探测，所以这两样放在一起。
 import path from 'node:path'
+import { createModelTestGuard, probeTarget, type ModelTestConsent } from '../model-test'
 import { app } from 'electron'
 import type { AiAssetStore } from '../ai-asset-store'
 import { providerIds, type ProviderId } from '../catalog'
@@ -43,6 +44,7 @@ export interface DiagnosticsWiringOptions {
   runtimeLog: RuntimeLogStore
   /** 账号服务建得比这里晚，用到时再取。 */
   readBillingAccountScope: () => string
+  sessionRevision?: () => number
   /** AI 工作区建得比这里晚，用到时再取当前站点那份。 */
   currentBusiness: () => Pick<RealmBusiness, 'aiOutputPlacement'>
   assetStore: () => Pick<AiAssetStore, 'assertWritable'>
@@ -120,16 +122,36 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
   // 最近一次连接自检的结论，只留进报告的那几项（没有 Key、没有地址、没有站
   // 点名）。键是四个工具，所以天然有界。
   const latestConnectionChecks = new Map<ProviderId, FeedbackConnectionRecord>()
-  function codexProbeContext() {
+  const claudeTest = createModelTestGuard()
+  const owner = () => probeTarget(readBillingAccountScope(), options.sessionRevision?.())
+  let savedOwner: string | undefined
+  function reportOwner() {
+    const current = owner()
+    if (savedOwner !== current) {
+      savedOwner = current
+      latestConnectionChecks.clear()
+      latestDiagnostics = null
+      latestDiagnosticsKeys = []
+    }
+    return current
+  }
+  function currentReport() {
+    reportOwner()
+    return latestDiagnostics
+  }
+  function probeContext(provider: ProviderId) {
     const site = toolRouting.resolve(systemService.readStoredConfig().relaySiteId)
     const inspection = inspectProviderConfig(
-      'codex', rootedOptions.system.providerRoots, site.providerBaseUrls,
+      provider, rootedOptions.system.providerRoots, site.providerBaseUrls,
     )
-    return { site, inspection }
+    const target = probeTarget(owner(), provider, site.id, inspection.actualBaseUrl, inspection.baseUrl,
+      inspection.apiKey, inspection.model, inspection.matchesRelay, inspection.codexProviderShadowed,
+      inspection.hasApiKey, inspection.exists)
+    return { site, inspection, target }
   }
   const codexResponsesProbe = createCodexResponsesProbeService(
     () => {
-      const { site, inspection } = codexProbeContext()
+      const { site, inspection } = probeContext('codex')
       return buildConnectionProbe('codex', site, inspection)
     },
     {
@@ -137,13 +159,7 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
       fetch: observedRelayFetch,
       // The Key stays in main-process memory. Re-reading it after the first
       // response prevents a second paid request after account/source changes.
-      currentScope: () => {
-        const { site, inspection } = codexProbeContext()
-        return JSON.stringify([
-          readBillingAccountScope(), site.id, inspection.actualBaseUrl,
-          inspection.apiKey, inspection.model, inspection.matchesRelay,
-        ])
-      },
+      currentScope: () => probeContext('codex').target,
     },
   )
   // 诊断导出与反馈报告都要把本机真正写着的那几把 Key 当敏感值剔掉：现读一遍，再补上跑出这份报告那一轮读到的。
@@ -159,6 +175,7 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
   }
   const diagnosticsService = {
     run: async (options: DiagnosticsRunOptions = {}) => {
+      const started = reportOwner()
       const [{ diagnosticsScanReuseMs, runDiagnostics }, { lookupWithPublicDns, lookupWithSystemDns }] = await Promise.all([
         import('../diagnostics'),
         import('../diagnostics-dns-check'),
@@ -220,6 +237,7 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
         // 「项目文件夹中的设置」看的是用户最近一次选的项目文件夹，每次检查现读。
         workspace: systemService.readStoredConfig().workspace,
       })
+      if (started !== reportOwner()) throw new Error('账号已变化，请重新检查。')
       latestDiagnostics = report
       latestDiagnosticsKeys = runKeys
       return report
@@ -246,15 +264,16 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
     // 自检跟着用户当前所在的站点走，探测和对账读同一个 RelaySite ——
     // 与 system-service.ts 的 inspectNativeProviderConfig 同参，否则换过
     // 站点的用户会被告知一份好配置「指错了地方」。站点名只进日志不上屏。
-    checkConnection: async (provider: ProviderId) => {
-      const site = toolRouting.resolve(systemService.readStoredConfig().relaySiteId)
-      const result = await runConnectionCheck({
-        provider,
-        site,
-        inspection: inspectProviderConfig(provider, rootedOptions.system.providerRoots, site.providerBaseUrls),
-        // 测的是工具配置里写的那个地址，工具走哪条就测哪条（observed，不换不重发）。
-        fetch: observedRelayFetch,
+    checkConnection: async (provider: ProviderId, approval?: ModelTestConsent) => {
+      reportOwner()
+      const { site, inspection, target } = probeContext(provider)
+      const run = () => runConnectionCheck({
+        provider, site, inspection, fetch: observedRelayFetch,
+        ...(approval ? { confirmedMessages: true } : {}),
       })
+      const result = await (approval ? claudeTest.run(approval, target, run) : run())
+      if (probeContext(provider).target !== target) throw new Error('账号或配置已变化，请重新检测。')
+      if (!approval && provider === 'claude' && result.ok) result.testId = claudeTest.offer(target)
       latestConnectionChecks.set(provider, {
         ok: result.ok,
         layer: result.layer,
@@ -271,14 +290,15 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
     },
     // 外部客户端的自检由 system-service 出面：Key、地址与归属都只有它算得出
     // 来，主进程这一层只负责把它接到通道上。
-    checkExternalConnection: (tool: ExternalToolId) => systemService.checkExternalClientConnection(tool),
+    checkExternalConnection: (tool: ExternalToolId, approval?: ModelTestConsent) => approval
+      ? systemService.checkExternalClientConnection(tool, undefined, approval) : systemService.checkExternalClientConnection(tool),
     // 预览反馈报告时据此提醒先去检查：与报告里写不写「还没做过自检」读的是同一份结果。
     hasSelfCheckResult: () => hasFeedbackSelfCheck({
-      report: latestDiagnostics,
+      report: currentReport(),
       readConnection: (provider) => latestConnectionChecks.get(provider) ?? null,
     }),
     exportLatest: () => {
-      if (!latestDiagnostics) throw new Error('请先运行一次健康诊断')
+      if (!currentReport() || !latestDiagnostics) throw new Error('请先运行一次健康诊断')
       return createDiagnosticsExport(latestDiagnostics, {
         ...rootedOptions.diagnosticExport,
         sensitiveValues: sensitiveKeyValues('export'),
@@ -324,7 +344,7 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
           : null,
         executionMode: process.platform === 'win32' ? windowsCliExecutionMode : null,
         executionProbeFailure: windowsCliExecution.probeFailure?.reason ?? null,
-        certificateTrust: latestDiagnostics?.items.find((item) => item.code === 'CERTIFICATE_TRUST')?.summary ?? null,
+        certificateTrust: currentReport()?.items.find((item) => item.code === 'CERTIFICATE_TRUST')?.summary ?? null,
         relayRoute: resolveFeedbackRelayRoute(relayRouting, systemService.readStoredConfig().relaySiteId),
         toolRoute: resolveFeedbackToolRoute(toolRouting, systemService.readStoredConfig().relaySiteId),
         toolRouteCertificate: toolRouting.resolve(systemService.readStoredConfig().relaySiteId).id === 'solov' ? toolRouteController.certificateFailure() : null,
@@ -343,7 +363,7 @@ export function createDiagnostics(options: DiagnosticsWiringOptions) {
       // 一份报告只读一遍各家配置，用到才读：读不了的那家只记一条日志，不是每行一条。
       let sensitiveValues: string[] | undefined
       return buildFeedbackSelfCheckLines({
-        report: latestDiagnostics,
+        report: currentReport(),
         readConnection: (provider) => latestConnectionChecks.get(provider) ?? null,
         now: new Date(),
         // 诊断结论本身不该带 Key，但这份报告是要发到客服群里的，所以跟诊断导出

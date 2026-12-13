@@ -71,7 +71,7 @@ describe('buildExternalClientProbe', () => {
   it('sends Claude Desktop the same one-character check its gateway sends on every launch', () => {
     // Claude Desktop 2.9939.4 的网关探测：Bearer、anthropic-version、内容「.」、max_tokens 1。
     // 它被拒（401 或 403）就是「Couldn't sign in to Gateway」那条横幅，所以形状一个字段都不改。
-    const build = buildExternalClientProbe(input(desktopInput()))
+    const build = buildExternalClientProbe(input(desktopInput({ confirmedMessages: true })))
     expect(build.kind).toBe('probe')
     if (build.kind !== 'probe') return
     expect(build.plan).toMatchObject({
@@ -187,7 +187,7 @@ describe('runExternalClientCheck', () => {
       sent.push({ url: String(url), init })
       return generation()(url, init)
     }) as typeof globalThis.fetch
-    const result = await check(recorder, desktopInput())
+    const result = await check(recorder, desktopInput({ confirmedMessages: true }))
 
     expect(sent).toHaveLength(1)
     expect(sent[0].url).toBe('https://xm.solov.cc/v1/messages')
@@ -209,27 +209,27 @@ describe('runExternalClientCheck', () => {
         ? Response.json({ error: { message: `模型 ${model} 不存在` } }, { status: 404 })
         : generation()(url, init)
     }) as typeof globalThis.fetch
-    const ok = await check(recorder, desktopInput({ startupCheckModel: 'claude-haiku-4-5' }))
+    const ok = await check(recorder, desktopInput({ confirmedMessages: true, startupCheckModel: 'claude-haiku-4-5' }))
     expect(sent).toEqual(['claude-opus-5-5', 'claude-haiku-4-5'])
     expect(ok).toMatchObject({ ok: true, model: 'claude-opus-5-5', summary: '当前账号的密钥和模型 claude-opus-5-5 都可用' })
 
     // 默认的通、开机检查挑的那个不通：Claude Desktop 会弹「型号被拒」，这里也照实报那一个。
     sent.length = 0
     failing.add('claude-haiku-4-5')
-    expect(await check(recorder, desktopInput({ startupCheckModel: 'claude-haiku-4-5' })))
+    expect(await check(recorder, desktopInput({ confirmedMessages: true, startupCheckModel: 'claude-haiku-4-5' })))
       .toMatchObject({ ok: false, layer: 'model', status: 404, model: 'claude-haiku-4-5' })
     expect(sent).toEqual(['claude-opus-5-5', 'claude-haiku-4-5'])
 
     // 默认的就不通：先报默认的，不再多问一次。
     sent.length = 0
     failing.add('claude-opus-5-5')
-    expect(await check(recorder, desktopInput({ startupCheckModel: 'claude-haiku-4-5' }))).toMatchObject({ ok: false, model: 'claude-opus-5-5' })
+    expect(await check(recorder, desktopInput({ confirmedMessages: true, startupCheckModel: 'claude-haiku-4-5' }))).toMatchObject({ ok: false, model: 'claude-opus-5-5' })
     expect(sent).toEqual(['claude-opus-5-5'])
 
     // 同一个型号只问一次；别的客户端不看它。
     sent.length = 0
     failing.clear()
-    await check(recorder, desktopInput({ startupCheckModel: 'claude-opus-5-5' }))
+    await check(recorder, desktopInput({ confirmedMessages: true, startupCheckModel: 'claude-opus-5-5' }))
     expect(sent).toEqual(['claude-opus-5-5'])
     let calls = 0
     const counted: typeof globalThis.fetch = (async () => {
@@ -254,7 +254,7 @@ describe('runExternalClientCheck', () => {
   })
 
   it('does not take a model catalogue as an answer to the Claude Desktop check', async () => {
-    const result = await check(catalogue(['claude-opus-5-5']), desktopInput())
+    const result = await check(catalogue(['claude-opus-5-5']), desktopInput({ confirmedMessages: true }))
 
     expect(result).toMatchObject({ ok: false, layer: 'protocol' })
   })
@@ -269,5 +269,77 @@ describe('runExternalClientCheck', () => {
 
     expect(calls).toBe(0)
     expect(result).toMatchObject({ ok: false, layer: 'unconfigured', installed: false, endpoint: null })
+  })
+})
+
+describe('Claude Desktop startup model and message receipts', () => {
+  const model = 'claude-opus-5-5'
+  const startupCheckModel = 'claude-haiku-4-5'
+
+  it('checks both model names in one catalogue response without sending a message', async () => {
+    for (const visible of [[model, startupCheckModel], [model], []]) {
+      const methods: string[] = []
+      const result = await check(async (url, init) => {
+        methods.push(init?.method ?? '')
+        return catalogue(visible)(url, init)
+      }, desktopInput({ startupCheckModel }))
+      expect(methods).toEqual(['GET'])
+      expect(result.ok).toBe(visible.includes(startupCheckModel))
+      expect(result.verificationLevel).toBe('model-catalog')
+      if (result.ok) expect(result).toMatchObject({ model, startupCheckModel })
+      else if (visible.length) expect(result.summary).toContain(startupCheckModel)
+      expect(result.summary).not.toContain('回复正常')
+    }
+  })
+
+  it('reports both responses, or the exact failure and the model not attempted', async () => {
+    for (const failAt of [0, 1, 2]) {
+      const sent: string[] = []
+      const report = await check(async (url, init) => {
+        sent.push(JSON.parse(String(init?.body)).model)
+        if (sent.length === failAt) return failAt === 1
+          ? rejection(401, '无效的令牌')(url, init)
+          : rejection(403, '用户额度不足')(url, init)
+        return generation()(url, init)
+      }, desktopInput({ confirmedMessages: true, startupCheckModel }))
+      expect(sent).toEqual(failAt === 1 ? [model] : [model, startupCheckModel])
+      expect(report.evidence).toContain(model)
+      expect(report.evidence).toContain(startupCheckModel)
+      if (failAt === 1) {
+        expect(report).toMatchObject({ ok: false, model, layer: 'credential' })
+        expect(report.evidence).toContain('未测试')
+      } else if (failAt === 2) {
+        expect(report).toMatchObject({ ok: false, model: startupCheckModel, layer: 'quota' })
+        expect(report.evidence).toContain('默认型号')
+      } else {
+        expect(report).toMatchObject({ ok: true, model })
+        expect(report.evidence).toContain('各发送')
+      }
+    }
+  })
+
+  it('never sends or exposes a credential copied into the startup model', async () => {
+    for (const confirmedMessages of [undefined, true] as const) {
+      let calls = 0
+      const result = await check(async () => { calls++; return Response.json({}) },
+        desktopInput({ confirmedMessages, startupCheckModel: apiKey }))
+      expect(calls).toBe(0)
+      expect(result).toMatchObject({ ok: false, layer: 'config' })
+      expect(JSON.stringify(result)).not.toContain(apiKey)
+    }
+  })
+})
+
+describe('read-only by default', () => {
+  it('never sends a test message for either the default or the startup model during a catalogue check', async () => {
+    const calls: string[] = []
+    const report = await check(async (url, init) => {
+      calls.push(String(init?.method) + ' ' + String(url))
+      return Response.json({ data: [{ id: 'claude-opus-5-5' }, { id: 'claude-haiku-4-5' }] })
+    }, desktopInput({ startupCheckModel: 'claude-haiku-4-5' }))
+    expect(calls).toEqual(['GET https://xm.solov.cc/v1/models'])
+    expect(report).toMatchObject({ ok: true, verificationLevel: 'model-catalog' })
+    expect(report.summary).toContain('未验证实际调用')
+    expect(report.evidence).not.toMatch(/回复正常|单字测试/)
   })
 })

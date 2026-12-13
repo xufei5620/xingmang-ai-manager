@@ -162,18 +162,18 @@ describe('CanvasProjectAssetManager', () => {
     const inWorkspace = await manager.storeBase64(7, png, { projectId: ownFolder, prompt: '一只猫' })
     const projectContext = await manager.forProject(7, ownFolder)
     await projectContext.media.updateMetadata(7, inWorkspace.assetId, { tags: ['角色'] })
-    await manager.addImageTag(7, [inWorkspace.assetId], '已停止，但已扣费', ownFolder)
+    await manager.addImageTag(7, [inWorkspace.assetId], '停止等待后收到', ownFolder)
     await expect(projectContext.media.listOwnedPage(7)).resolves.toMatchObject({
-      items: [expect.objectContaining({ assetId: inWorkspace.assetId, tags: ['角色', '已停止，但已扣费'], source: 'generated', prompt: '一只猫' })],
+      items: [expect.objectContaining({ assetId: inWorkspace.assetId, tags: ['角色', '停止等待后收到'], source: 'generated', prompt: '一只猫' })],
     })
     await expect(globalContext.metadata.getMany(7, [inWorkspace.assetId])).resolves.toEqual({})
 
     const inLibrary = await manager.storeBase64(7, png, { projectId: sharedLibrary })
-    await manager.addImageTag(7, [inLibrary.assetId], '已停止，但已扣费', sharedLibrary)
+    await manager.addImageTag(7, [inLibrary.assetId], '停止等待后收到', sharedLibrary)
     await expect(globalContext.metadata.getMany(7, [inLibrary.assetId])).resolves.toMatchObject({
-      [inLibrary.assetId]: { tags: ['已停止，但已扣费'] },
+      [inLibrary.assetId]: { tags: ['停止等待后收到'] },
     })
-    await expect(manager.addImageTag(7, [inLibrary.assetId], '已停止，但已扣费')).rejects.toThrow('项目尚未选择')
+    await expect(manager.addImageTag(7, [inLibrary.assetId], '停止等待后收到')).rejects.toThrow('项目尚未选择')
   })
 
   it('puts a picture paid for before a stop into the paying account library with the stop tag', async () => {
@@ -232,7 +232,7 @@ describe('CanvasProjectAssetManager', () => {
     const paying = await manager.forProject(7, projectId)
     await expect(paying.media.listOwnedPage(7)).resolves.toMatchObject({
       total: 1,
-      items: [expect.objectContaining({ mediaType: 'image', source: 'generated', prompt: '一只猫', tags: ['已停止，但已扣费'] })],
+      items: [expect.objectContaining({ mediaType: 'image', source: 'generated', prompt: '一只猫', tags: ['停止等待后收到'] })],
     })
     await expect((await manager.forProject(9, projectId)).media.listOwnedPage(9)).resolves.toMatchObject({ total: 0 })
   })
@@ -542,6 +542,39 @@ describe('the account-wide library the main window lists (融合第 5 步)', () 
     expect(ids(await failing.listLibrary(7))).toEqual([chatImage.assetId])
     const plain = new CanvasProjectAssetManager({ projects: { list: vi.fn(async () => []), getUsableWorkspaceDirectory: vi.fn(async () => null) }, global: globalContext, create: distinct })
     expect(ids(await plain.listLibrary(7))).toEqual([chatImage.assetId])
+  })
+
+  it('does not put a stale folder read back in either library after an asset rename', async () => {
+    const projects = new CanvasProjectStore(temporaryRoot('xingmang-rename-project-'))
+    const projectId = (await projects.create(7, '画布', temporaryRoot('xingmang-rename-works-'))).project.id
+    const manager = new CanvasProjectAssetManager({
+      projects, global: distinct(temporaryRoot('xingmang-rename-account-')), create: distinct, now: () => 1000,
+    })
+    const image = await manager.storeBase64(7, png, { projectId })
+    const folder = await manager.forProject(7, projectId)
+    const original = folder.media.listOwnedLibraryRows
+    let notify!: () => void
+    let release!: () => void
+    const started = new Promise<void>((resolve) => { notify = resolve })
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    vi.spyOn(folder.media, 'listOwnedLibraryRows').mockImplementationOnce(async (userId) => {
+      const rows = await original(userId)
+      notify()
+      await gate
+      return rows
+    })
+    const older = manager.listLibrary(7, { canvasProjectId: projectId })
+    await started
+    await folder.media.rename(7, image.assetId, '新的封面')
+    manager.invalidateLibrarySnapshots()
+    const renamed = { assetId: image.assetId, name: '新的封面' }
+    expect((await manager.listLibrary(7)).items).toMatchObject([renamed])
+    release()
+    await older
+    expect((await manager.listLibrary(7, { canvasProjectId: projectId })).items).toMatchObject([renamed])
+    expect((await manager.listLibrary(7)).items).toMatchObject([renamed])
+    expect((await folder.media.listOwnedPage(7)).items[0].displayName).toBe('新的封面')
+    expect((await folder.media.readOwnedDetail(7, image.assetId)).displayName).toBe('新的封面')
   })
 
   it('reads the project list and each folder at most once in five seconds, and shows a new work at once', async () => {

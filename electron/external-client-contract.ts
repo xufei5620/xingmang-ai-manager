@@ -115,11 +115,8 @@ export interface ExternalClientStatus extends ExternalClientRuntimeStatus, Exter
 /** 首页开机那一次可以只要上次落盘的结果（见 SystemService.cachedExternalClients）；其余调用方不传。 */
 export interface ExternalClientScanOptions {
   cachedOnly?: boolean
-  /**
-   * 只看 WorkBuddy 这一家（见 SystemService.scanExternalClient）：客户自己装好以后回到星芒窗口，首页那一行还写着
-   * 「未安装」时悄悄看一眼（yoyo 2026-11-18「改」）。回的列表里只有这一条，不起整轮盘点。
-   */
-  only?: 'workbuddy'
+  /** 接入详情单独复检，或回到窗口时只看 WorkBuddy。只读这一家的安装和配置，不跟随线路、不预备工作区。 */
+  only?: ActiveExternalToolId
 }
 
 // OpenCode 下架（yoyo 2026-12-06「整个下架」）：星芒不再显示、检测、安装、打开、连接它，换线路、换 Key 也不再改它的
@@ -207,6 +204,8 @@ export interface ExternalClientConfigRequest {
    * 不写、报错，免得盖掉客户这几秒里自己刚保存的那份。缺省 = 客户自己点的保存（旧行为）。
    */
   automatic?: true
+  /** A single manual save only, never stored or forwarded to the client. */
+  modelTest?: { acknowledgeBilling: true; expectedAccountScope: string }
 }
 
 export interface ExternalClientConfigResult {
@@ -267,6 +266,15 @@ export function parseExternalClientConfigRequest(input: unknown): ExternalClient
   } else throw new Error('请选择密钥来源')
   if (value.protocol !== undefined && value.protocol !== 'responses' && value.protocol !== 'chat-completions') throw new Error('客户端接口类型无效')
   if (value.automatic !== undefined && value.automatic !== true) throw new Error('客户端配置参数无效')
-  return { credential, model: text(value.model, '模型名称', 256), ...(value.protocol ? { protocol: value.protocol } : {}),
+  let modelTest: ExternalClientConfigRequest['modelTest']
+  if (value.modelTest !== undefined) {
+    const grant = record(value.modelTest)
+    if (value.automatic || Object.keys(grant).length !== 2 || grant.acknowledgeBilling !== true
+      || typeof grant.expectedAccountScope !== 'string' || !/^(xm|api)-account:[1-9]\d{0,14}$/.test(grant.expectedAccountScope)) {
+      throw new Error('请重新确认本次型号实测。')
+    }
+    modelTest = { acknowledgeBilling: true, expectedAccountScope: grant.expectedAccountScope }
+  }
+  return { credential, ...(modelTest ? { modelTest } : {}), model: text(value.model, '模型名称', 256), ...(value.protocol ? { protocol: value.protocol } : {}),
     ...(value.automatic === true ? { automatic: true as const } : {}) }
 }

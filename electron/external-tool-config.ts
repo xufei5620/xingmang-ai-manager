@@ -355,8 +355,17 @@ export function resolveExternalToolProbeCredential(
   rootsInput: ExternalToolPathRoots,
   expectedBaseUrl: string,
   belongsToCurrentAccount?: (apiKey: string) => boolean,
+  expected?: ExternalToolProbeCredential,
 ): ExternalToolProbeCredential | null {
-  // 两版 WorkBuddy 都装着时，哪一份是星芒替这个账号写的就交哪一份（国内版在前）。
+  // 保存后的复测只认刚选的那一条，两版必须都能看到同一型号、同一地址、同一把已确认归属的密钥。
+  // 后台换线路/换 Key 仍可查找其中一版上的旧条目。
+  if (tool === 'workbuddy' && expected) {
+    for (const roots of workBuddyEditionRoots(rootsInput)) {
+      const result = inspectExternalToolFile(tool, platform, roots, expectedBaseUrl, belongsToCurrentAccount, expected.model)
+      if (!result.configured || result.model !== expected.model || result.apiKey !== expected.apiKey) return null
+    }
+    return expected
+  }
   for (const roots of tool === 'workbuddy' ? workBuddyEditionRoots(rootsInput) : [rootsInput]) {
     const result = inspectExternalToolFile(tool, platform, roots, expectedBaseUrl, belongsToCurrentAccount)
     if (result.configured && result.apiKey && result.model) return { apiKey: result.apiKey, model: result.model }
@@ -402,6 +411,7 @@ function inspectExternalToolFile(
   rootsInput: ExternalToolPathRoots,
   expectedBaseUrl: string,
   belongsToCurrentAccount?: (apiKey: string) => boolean,
+  expectedModel?: string,
 ): ExternalToolInspection {
   const missing: ExternalToolInspection = { configured: false, model: null, configurationSource: 'missing', configurationError: null, apiKey: null }
   try {
@@ -414,7 +424,8 @@ function inspectExternalToolFile(
       const current = parseConfig(tool, content)
       const allowed = Array.isArray(current) ? undefined : stringArray(current.availableModels, 'availableModels')
       const models = workBuddyModels(current)
-      const selected = models.find((entry) => (!allowed?.length || allowed.includes(String(entry.id))) && isKey(entry.apiKey)
+      const selected = models.find((entry) => (expectedModel === undefined || entry.id === expectedModel)
+        && (!allowed?.length || allowed.includes(String(entry.id))) && isKey(entry.apiKey)
         && typeof entry.url === 'string' && entry.url.replace(/\/+$/, '') === `${endpoint}/chat/completions`
         && (!belongsToCurrentAccount || belongsToCurrentAccount(entry.apiKey as string)))
       // 一条指着星芒的模型都没有才算没接过星芒（D7，2026-11-18 起）：客户自己加的别家模型不算，WorkBuddy 自己建的
@@ -476,7 +487,7 @@ export async function saveExternalToolConfig(
       const files = readExternalToolFiles(tool, platform, roots)
       return { files, content: mergeExternalToolConfig(tool, files.target.content, options) }
     })
-    return combinedSaveResult(plans.map(({ files, content }) => commitExternalToolFiles(files, [{ path: files.target.path, content }], hooks)))
+    return commitWorkBuddyFiles(plans, hooks)
   }
   const files = readExternalToolFiles(tool, platform, rootsInput)
   const content = applyConfigEdits(files.target.content, openCodeEdits(mergedOpenCodeConfig(files.snapshots), normalized))
@@ -484,8 +495,21 @@ export async function saveExternalToolConfig(
 }
 
 /** 几份 models.json 各自提交完：路径报第一份（国内版在前），备份和写过的文件都列上。 */
-function combinedSaveResult(results: readonly ExternalToolConfigSaveResult[]): ExternalToolConfigSaveResult {
-  return { path: results[0].path, backups: results.flatMap((result) => result.backups), files: results.flatMap((result) => result.files), supportsRelay: true }
+// 两版只用主目录下两个固定路径。全部暂存、全部备份后才替换，失败时只撤仍是本次写入的文件。
+function commitWorkBuddyFiles(
+  entries: { files: ReturnType<typeof readExternalToolFiles>; content: string }[],
+  hooks: NativeConfigWriteHooks,
+): ExternalToolConfigSaveResult {
+  const plans = entries.map(({ files, content }) => ({ path: files.target.path, content }))
+  const first = entries[0].files
+  if (entries.length === 1) return commitExternalToolFiles(first, plans, hooks)
+  const snapshots = entries.flatMap(({ files }) => files.snapshots)
+  const saved = commitExternalToolFiles({ ...first, configRoot: path.dirname(first.configRoot), snapshots }, plans, {
+    ...hooks,
+    shouldRollback: (target) => readSafeUtf8FileSync(target, '外部客户端配置', MAX_EXTERNAL_CONFIG_BYTES)
+      === plans.find((plan) => plan.path === target)?.content,
+  })
+  return { ...saved, path: first.target.path }
 }
 
 /**
@@ -518,7 +542,7 @@ export async function followExternalToolRoute(
       return edits.length ? [{ files, content: applyConfigEdits(files.target.content, edits, true) }] : []
     })
     if (!plans.length) configError('在换线路前已变化')
-    return combinedSaveResult(plans.map(({ files, content }) => commitExternalToolFiles(files, [{ path: files.target.path, content }], hooks)))
+    return commitWorkBuddyFiles(plans, hooks)
   }
   const files = readExternalToolFiles(tool, platform, rootsInput)
   return commitExternalToolFiles(files, openCodeFieldPlans(files, { baseUrl: from, apiKey }, 'baseURL', to, '换线路'), hooks)
@@ -561,7 +585,9 @@ export async function followExternalToolKey(
     if (!found.some(({ owned }) => owned.length)) configError('在换密钥前已变化')
     const plans = found.filter(({ edits }) => edits.length)
     if (!plans.length) configError('里的型号新密钥都不支持')
-    const saved = combinedSaveResult(plans.map(({ files, edits }) => commitExternalToolFiles(files, [{ path: files.target.path, content: applyConfigEdits(files.target.content, edits, true) }], hooks)))
+    const saved = commitWorkBuddyFiles(plans.map(({ files, edits }) => ({
+      files, content: applyConfigEdits(files.target.content, edits, true),
+    })), hooks)
     const unsupported = found.flatMap(({ owned }) => owned.filter(({ model }) => !change.offered.includes(model)).map(({ model }) => model))
     return { ...saved, unsupportedModels: [...new Set(unsupported)] }
   }
@@ -646,19 +672,23 @@ function commitExternalToolFiles(
 ): ExternalToolConfigSaveResult {
   for (const plan of plans) if (Buffer.byteLength(plan.content, 'utf8') > MAX_EXTERNAL_CONFIG_BYTES) configError('合并结果超过 2 MB 安全上限')
   // 所有格式校验均先于目录创建及事务，拒绝配置时不产生文件副作用。
-  ensureSafeDataDirectory(files.configRoot, '外部客户端配置目录')
+  for (const plan of plans) ensureSafeDataDirectory(path.dirname(plan.path), '外部客户端配置目录')
+  function checkSnapshots(count: number): void {
+    const written = new Map(plans.slice(0, count).map((plan) => [plan.path, plan.content]))
+    for (const snapshot of files.snapshots) {
+      const expected = written.has(snapshot.path) ? written.get(snapshot.path) : snapshot.content
+      if (readSafeUtf8FileSync(snapshot.path, '外部客户端配置', MAX_EXTERNAL_CONFIG_BYTES) !== expected) {
+        throw new Error('外部客户端配置在保存前已变化，请重新检测后重试')
+      }
+    }
+  }
   const saved = executeFilePlans(plans, {
     beforeReplace(filePath, index) {
       hooks.beforeReplace?.(filePath, index)
-      // 一次改两个文件时，排在前面的那个已经换成了这次写的内容，拿它比，不拿读出来时的。
-      const written = new Map(plans.slice(0, index).map((plan) => [plan.path, plan.content]))
-      for (const snapshot of files.snapshots) {
-        const expected = written.has(snapshot.path) ? written.get(snapshot.path) : snapshot.content
-        if (readSafeUtf8FileSync(snapshot.path, '外部客户端配置', MAX_EXTERNAL_CONFIG_BYTES) !== expected) {
-          throw new Error('外部客户端配置在保存前已变化，未执行修改，请重试')
-        }
-      }
+      checkSnapshots(index)
     },
+    shouldRollback: hooks.shouldRollback,
+    verifyCommitted: hooks.shouldRollback ? () => checkSnapshots(plans.length) : undefined,
   }, files.configRoot)
   return { path: plans[plans.length - 1].path, ...saved, supportsRelay: true }
 }

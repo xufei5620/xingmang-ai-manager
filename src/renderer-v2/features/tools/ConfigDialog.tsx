@@ -84,9 +84,44 @@ export interface ConfigDialogProps {
  */
 export function ConfigDialog(props: ConfigDialogProps) {
   if (!isToolId(props.tool)) return null
+  const conflict = props.config.providers[providerFor(props.tool)].configurationConflict
+  if (conflict) return <ConfigConflictDialog {...props} conflict={conflict} />
   if (props.initialModelFilter === 'non-gpt' && providerFor(props.tool) === 'codex') return <OtherModelsDialog {...props} />
   return <RegisteredToolConfigDialog {...props} />
 }
+
+// 先处理原生策略冲突。此时不取账号密钥、检测默认模型或挂载重置入口。
+function ConfigConflictDialog({ tool, api, conflict, onBackups, onClose, onRefresh }: ConfigDialogProps & { conflict: string }) {
+  const [busy, setBusy] = useState<'open' | 'refresh' | null>(null)
+  const [error, setError] = useState('')
+  const request = useLatestRequest()
+  const name = tools.find((item) => item.id === tool)!.name
+  async function run(action: 'open' | 'refresh') {
+    if (busy) return
+    const current = request.begin()
+    setBusy(action)
+    setError('')
+    try {
+      if (action === 'open') await api.openConfigDirectory(tool)
+      else await onRefresh()
+    } catch (cause) {
+      if (current()) setError(errorMessage(cause))
+    } finally {
+      if (current()) setBusy(null)
+    }
+  }
+  return <Dialog open title={name + ' 设置冲突'} width={480} onClose={onClose} busy={Boolean(busy)} testId="config-dialog"
+    footer={<><DialogExitButton disabled={Boolean(busy)}>关闭</DialogExitButton>
+      <Button variant="primary" icon={RefreshCw} loading={busy === 'refresh'} disabled={Boolean(busy)} onClick={() => void run('refresh')} testId="tool-conflict-refresh">重新检测</Button></>}>
+    <p className="v2-callout is-warn" data-testid="tool-config-conflict">{conflict}</p>
+    <p>已保留原有设置。{providerFor(tool) === 'codex' ? 'Codex CLI 和桌面端共用这份配置。' : ''}处理后请重新检测。</p>
+    <div className="v2-inline-actions"><Button icon={FolderOpen} disabled={Boolean(busy)} loading={busy === 'open'} onClick={() => void run('open')}>打开配置文件夹</Button>
+      {onBackups && <DialogExitButton icon={Archive} disabled={Boolean(busy)} after={onBackups}>查看配置备份</DialogExitButton>}</div>
+    {error && <p className="v2-callout is-bad" role="alert">{error}</p>}
+  </Dialog>
+}
+
+const missingAccountKeyInfo = '尚未获取当前账号的密钥信息，请稍候或点击「刷新密钥」。'
 
 function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource: requestedSource, strictKeyFormat = false, onOfficialQuota, onClose, onRepair, onRefresh, onSaved, onKeyWritten, onLogin, onKeys, onBackups, accountName = null, onSwitchAccount }: ConfigDialogProps) {
   const [edited, setEdited] = useState<ConfigDraft | null>(null)
@@ -202,7 +237,10 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
     setMetadataLoading(true)
     setMetadataError('')
     void api.readKeyOptions(tool).then((value) => {
-      if (active.current && owner()) setMetadata(value)
+      if (active.current && owner()) {
+        setMetadata(value)
+        setError(current => current === missingAccountKeyInfo ? '' : current)
+      }
     }).catch((cause) => {
       if (active.current && owner()) setMetadataError(errorMessage(cause, '当前密钥信息暂时无法获取'))
     }).finally(() => {
@@ -369,7 +407,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
     if (target.source === 'account' && !signedIn && !current) { onLogin(); return false }
     if (target.source === 'account') {
       if (current && !native.hasApiKey) { setError('当前工具没有可保留的密钥，请重新选择。'); return false }
-      if (automatic && (!metadata || metadataLoading || metadataError)) { setError('尚未获取当前账号的密钥信息，请稍候或点击「刷新密钥」。'); return false }
+      if (automatic && (!metadata || metadataLoading || metadataError)) { setError(missingAccountKeyInfo); return false }
       if (!current && !automatic && !chosen) { setError('所选密钥已不可用，请重新选择。'); return false }
       if (!current && !automatic && (keysLoading || keyError)) { setError('请先获取最新的账号密钥列表。'); return false }
       if (!automatic && !target.model) { setError('请选择默认模型。'); return false }
@@ -512,11 +550,13 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
   const officialName = officialAccountNames[provider] ?? '官方账号'
   const officialEmail = native.officialAccountEmail
   const officialPlan = native.officialAccountPlan
+  const officialLogin = officialEmail ? true : provider === 'claude' ? native.officialLoginPresent ?? null : provider === 'codex' && native.codexAuthMode === 'chatgpt'
+  const officialStatus = officialLogin === null ? '登录状态未确认' : officialLogin ? '已登录' : '待登录'
   // 官方来源仍然可选,但它的限制要跟选项一起出现,而不是等用户选完再弹窗。
   const officialNote = definition.sources.includes('official') ? officialAccountNotes[provider] : null
   const sourceCards: RadioCardOption[] = [
     { value: 'account', label: '当前账号', badge: <Pill tone="accent">推荐</Pill>, description: '按用量从当前账号扣费', testId: 'tool-source-account' },
-    ...(definition.sources.includes('official') ? [{ value: 'official', label: officialName, description: officialEmail ? officialPlan ? `已登录 ${officialPlan}` : '已登录' : '使用您的官方订阅', testId: 'tool-source-official' }] : []),
+    ...(definition.sources.includes('official') ? [{ value: 'official', label: officialName, description: officialLogin ? officialPlan ? `已登录 ${officialPlan}` : '已登录' : '使用您的官方订阅', testId: 'tool-source-official' }] : []),
     { value: 'manual', label: '手动填写密钥', description: '粘贴星芒创建的密钥', testId: 'tool-manual-key' },
     ...(offersDeepSeek ? [{ value: 'deepseek', label: 'DeepSeek 开放平台', description: '使用您在 DeepSeek 开放平台创建的密钥，费用由 DeepSeek 结算', testId: 'tool-source-deepseek' }] : []),
   ]
@@ -525,9 +565,9 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
     : usingCurrentKey
       ? { name: metadata?.current.name || '名称未确认', group: metadata?.current.group || '分组未确认', preview: metadata?.current.preview || native.apiKeyPreview || '密钥预览未提供' }
       : usingAutomaticKey
-        ? { name: metadata?.automatic.name || '正在读取', group: metadata?.automatic.group || '分组尚未获取', preview: '保存时自动准备' }
+        ? { name: metadata?.automatic.name || (!signedIn ? '登录后读取' : metadataError ? '暂未获取' : '正在读取'), group: metadata?.automatic.group || '分组尚未获取', preview: '保存时自动准备' }
         : { name: selectedKey?.name || '密钥已不可用', group: selectedKey?.group || '分组未确认', preview: selectedKey?.maskedKey || '密钥预览未提供' }
-  const automaticLabel = metadata
+  const automaticLabel = !signedIn ? '自动准备 · 登录后读取账号信息' : metadata
     ? '自动准备（推荐）'
     : metadataError ? '自动准备 · 账号信息暂时无法获取' : '自动准备 · 正在读取账号信息'
   const keyOptions: PickerOption[] = [
@@ -552,9 +592,11 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
     : draft.source !== 'official' && draft.source !== 'unknown' && !detectedForDraft
       && !(detectTried && draft.source === 'account' && !usingAutomaticKey)
   const saving = busy === '保存配置' || busy === '检测并保存'
-  const primaryLabel = saving ? '正在保存' : done ? '完成' : needsDetect ? '检测并保存' : '保存配置'
+  const needsLogin = draft.source === 'account' && !signedIn && !usingCurrentKey
+  const primaryLabel = saving ? '正在保存' : done ? '完成' : needsLogin ? '登录星芒账号' : needsDetect ? '检测并保存' : '保存配置'
   function primary() {
     if (done) { onClose(); return }
+    if (needsLogin) { onLogin(); return }
     if (draft.source === 'deepseek') { if (readyToSave(draft, models)) commit('merge', draft) }
     else if (draft.source === 'account' && usingAutomaticKey && needsDetect) void saveAndDetectModels()
     else if (needsDetect) void detectThenSave()
@@ -587,10 +629,11 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
     footer={<><span className="v2-dialog-footer-start v2-config-foot-note">{done ? '上方账号、密钥与模型未修改；下方文件夹等设置已立即生效。' : '仅修改账号、密钥和模型（修改前自动备份）；下方设置已立即生效。'}</span><DialogExitButton disabled={Boolean(busy)}>取消</DialogExitButton>
       <Button variant="primary" icon={done ? undefined : Save} loading={saving} disabled={Boolean(busy) || (!done && draft.source === 'unknown')} onClick={primary} testId="tool-save-config">{primaryLabel}</Button></>}>
     <fieldset className="v2-config-controls" disabled={Boolean(busy)}>
+    {provider === 'codex' && native.workspaceModelOverride && <p className="v2-callout" data-testid="tool-project-model">上次选择的可信项目另选了模型。这里显示的是全局模型，保存不会修改项目设置。</p>}
     {/* 读不了的文件，这里改什么都存不进去（只更新会被拒），出路是「立即修复」，放在最上面先说（2026-11-18 客户在这里来回点）。 */}
     {broken && onRepair && <><p className="v2-callout is-bad" data-testid="tool-broken-config-note">{brokenConfigDetails[broken]}</p><div className="v2-inline-actions">
       <DialogExitButton variant="primary" after={() => onRepair(tool)} testId="tool-repair-config">立即修复</DialogExitButton></div></>}
-    {draft.source === 'unknown' && <><p className="v2-callout is-warn" data-testid="tool-foreign-key-note">{foreignKeyKind(native, 'unknown') === 'otherAccount' ? '该密钥可能不属于当前账号，用量可能计入其他账号。' : '该工具当前使用的不是当前账号的密钥，无法在此打开。'}点击「{switchLabel}」更换为您的密钥，修改前将先备份当前设置。</p><div className="v2-inline-actions">{onSwitchAccount
+    {draft.source === 'unknown' && <><p className="v2-callout is-warn" data-testid="tool-foreign-key-note">{foreignKeyKind(native, 'unknown') === 'otherAccount' ? '该密钥可能不属于当前账号，用量可能计入其他账号。' : '该工具当前使用的不是当前账号的密钥，无法在此打开。'}点击「{switchLabel}」更换为您的密钥，修改前将先备份当前设置。{provider === 'codex' || provider === 'claude' ? '切回官方账号不会启用第三方连接。要恢复原来的服务，请在配置备份中选择切换前的版本。' : ''}</p><div className="v2-inline-actions">{onSwitchAccount
       ? <Button variant="primary" icon={KeyRound} loading={busy === '改用当前账号'} onClick={() => void switchAccount()} testId="tool-switch-account">{signedIn ? switchLabel : '登录后改用我的账号'}</Button>
       : <Button onClick={() => change({ source: 'account' })}>{switchLabel}</Button>}</div></>}
       {/* 来源没确认时三张卡都不选中：一键改用当前账号最省事，没登录的人还能挑「手动填写密钥」。 */}
@@ -598,7 +641,8 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
         layout={sourceCards.length > 3 ? 'grid' : 'row'} onChange={(value) => {
           if (value === 'account' || value === 'manual' || value === 'official' || value === 'deepseek') changeSource(value)
         }} />{officialNote && <p data-testid="tool-source-note">{officialNote}</p>}</div>
-      {draft.source === 'unknown' ? null : draft.source === 'official' ? <><div className="v2-official-summary"><BrandIcon tool={tool} /><div><strong>{officialEmail || `使用 ${officialName}`}</strong><p>{officialEmail ? [officialPlan, '不扣当前账号余额'].filter(Boolean).join('，') : `尚未登录。保存后请打开 ${definition.name}，按提示登录官方账号`}</p></div><Pill tone={officialEmail ? 'ok' : 'warn'}>{officialEmail ? '已登录' : '待登录'}</Pill></div>
+      {draft.source === 'unknown' ? null : draft.source === 'official' ? <><div className="v2-official-summary"><BrandIcon tool={tool} /><div><strong>{officialEmail || `使用 ${officialName}`}</strong><p>{officialLogin ? [officialPlan, '不扣当前账号余额'].filter(Boolean).join('，')
+        : officialLogin === null ? `请在 ${definition.name} 中确认官方账号的登录状态` : `尚未登录。保存后请打开 ${definition.name}，按提示登录官方账号`}</p></div><Pill tone={officialLogin ? 'ok' : 'warn'}>{officialStatus}</Pill></div>
         {provider === 'codex' && officialEmail && onOfficialQuota && <div><DialogExitLink after={onOfficialQuota} testId="tool-official-quota">查看 ChatGPT 账号额度</DialogExitLink></div>}</>
       : draft.source === 'deepseek' ? <>
         <div className="v2-config-key"><Input label="DeepSeek 密钥" password mono autoComplete="off" testId="tool-deepseek-secret" value={draft.secret} error={secretError || undefined}

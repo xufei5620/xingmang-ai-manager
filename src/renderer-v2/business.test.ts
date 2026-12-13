@@ -109,15 +109,20 @@ describe('v2 business boundaries', () => {
   })
 
   it('tells the customer whether their tools now draw on the subscription', () => {
-    expect(subscriptionToolsNotice({ followsPreference: true }).body).toBe('工具请求将按「扣费顺序」优先使用订阅额度。')
+    for (const [preference, pattern] of [
+      ['wallet_only', /仅余额|只扣余额|全部用量从余额/], ['subscription_only', /只用订阅|仅订阅/],
+      ['subscription_first', /优先使用订阅|先扣订阅/], ['wallet_first', /先扣余额|优先使用余额/],
+      [null, /未能确认|暂时无法确认/],
+    ] as const) expect(subscriptionToolsNotice({ followsPreference: true, preference }).body).toMatch(pattern)
     expect(subscriptionToolsNotice({ followsPreference: false, switched: ['Claude Code', 'Codex'] })).toMatchObject({
-      tone: 'ok', title: '工具已改用订阅额度', body: expect.stringContaining('Claude Code、Codex'),
+      tone: 'ok', title: '订阅分组已写入并核对', body: expect.stringContaining('Claude Code、Codex'),
     })
-    expect(subscriptionToolsNotice({ followsPreference: false, switched: [] }).title).toBe('工具无需重新设置')
+    expect(subscriptionToolsNotice({ followsPreference: false, switched: [] }).title).toContain('保留原配置')
     expect(subscriptionToolsNotice({ followsPreference: false, error: '网络连接失败。' })).toMatchObject({
-      tone: 'warn', body: expect.stringContaining('重新写入密钥'), action: 'health',
+      tone: 'warn', body: expect.stringContaining('无需重复购买'), action: 'retry',
     })
-    expect(subscriptionToolsNotice({ followsPreference: true }).action).toBeUndefined()
+    expect(subscriptionToolsNotice({ followsPreference: true, preference: 'wallet_only' }).action).toBeUndefined()
+    expect(subscriptionToolsNotice({ followsPreference: true }).action).toBe('refresh')
   })
 
   it('names every subscription state in Chinese and never shows the raw server value', () => {

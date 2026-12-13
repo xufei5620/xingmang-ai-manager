@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -109,11 +110,13 @@ describe('codex-remote-store', () => {
     }
   })
 
-  // 权限两档：盘上只认「只读」，别的（含有人手改成的完全访问）一律当缺省「默认」，不会读出比默认更宽的。
-  it('reads back the chosen conversation only when every field looks right', () => {
+  it('keeps only the re-selection requirement for legacy conversations, even malformed ones', () => {
     const folder = path.resolve('/w/demo')
     const conversation = { threadId: '01a20102-19e8-7b23-968d-694964b4899f', title: '修复登录页报错', folder, updatedAt: 1_795_313_244_000 }
-    expect(parseCodexRemoteSettings({ version: 1, conversation }).conversation).toEqual(conversation)
+    const migrated = parseCodexRemoteSettings({ version: 1, conversation })
+    expect(migrated).not.toHaveProperty('conversation')
+    expect(migrated.conversationNeedsSelection).toBe(true)
+    expect(parseCodexRemoteSettings(migrated)).toEqual(migrated)
     for (const broken of [
       { ...conversation, threadId: '../../etc/passwd' },
       { ...conversation, title: '' },
@@ -123,10 +126,20 @@ describe('codex-remote-store', () => {
       { ...conversation, updatedAt: 1.5 },
       'conversation',
     ]) {
-      expect(parseCodexRemoteSettings({ version: 1, conversation: broken })).not.toHaveProperty('conversation')
+      const guarded = parseCodexRemoteSettings({ version: 1, conversation: broken })
+      expect(guarded).not.toHaveProperty('conversation')
+      expect(guarded.conversationNeedsSelection).toBe(true)
     }
   })
 
+  it('never takes a title or a thread id from arbitrary legacy data', () => {
+    fc.assert(fc.property(fc.jsonValue(), fc.string(), (title, threadId) => {
+      const parsed = parseCodexRemoteSettings({ version: 1, permission: 'readOnly', conversation: { title, threadId } })
+      expect(parsed).toEqual({ ...emptyCodexRemoteSettings(), permission: 'readOnly', conversationNeedsSelection: true })
+    }))
+  })
+
+  // 权限两档：盘上只认「只读」，别的（含有人手改成的完全访问）一律当缺省「默认」，不会读出比默认更宽的。
   it('reads back read-only permission and treats anything else as the default level', () => {
     expect(parseCodexRemoteSettings({ version: 1, permission: 'readOnly' }).permission).toBe('readOnly')
     for (const value of ['default', 'fullAccess', 'danger-full-access', 'never', '', null, 1, ['readOnly']]) {

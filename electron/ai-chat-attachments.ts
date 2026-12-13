@@ -15,6 +15,13 @@ export const CHAT_ATTACHMENT_LIMITS = {
   referenceSourceBytes: 64 * 1024 * 1024,
 } as const
 
+/** 商品原图不能为适配对话接口而重编码，否则可能丢失方向、透明度和权属标记。只检查头部。 */
+export function productReferenceNeedsOriginal(bytes: Buffer): boolean {
+  const { width, height } = inspectAiImage(bytes)
+  if (!width || !height || width * height > 32_000_000) throw new Error('商品图片尺寸无法读取或超过 3200 万像素，请更换原图')
+  return bytes.length > CHAT_ATTACHMENT_LIMITS.storedBytes || Math.max(width, height) > CHAT_ATTACHMENT_LIMITS.maxEdge
+}
+
 export interface ChatImageCodecImage {
   width: number
   height: number
@@ -45,7 +52,7 @@ export interface ChatAttachmentServiceOptions {
 }
 
 export interface ChatAttachmentService {
-  pick(userId: number, remaining: number): Promise<AiStoredAsset[]>
+  pick(userId: number, remaining: number, authorizeOriginal?: () => void): Promise<AiStoredAsset[]>
   paste(userId: number, remaining: number): Promise<AiStoredAsset[]>
   readDataUri(userId: number, assetId: string): Promise<string>
 }
@@ -123,10 +130,21 @@ export function createChatAttachmentService(options: ChatAttachmentServiceOption
     return assets
   }
 
-  async function pick(userId: number, remaining: number): Promise<AiStoredAsset[]> {
+  async function pick(userId: number, remaining: number, authorizeOriginal?: () => void): Promise<AiStoredAsset[]> {
     assertRemaining(remaining)
     const paths = await options.pickFiles()
     if (!paths.length) return []
+    // A product reference is a library original, never an inline chat attachment. Keep
+    // its metadata and bytes intact. The edit service still applies its transport bounds.
+    if (authorizeOriginal) {
+      authorizeOriginal()
+      if (remaining !== 1 || paths.length !== 1) throw new Error('每款请选择一张商品原图')
+      const bytes = await options.store.readLocalFile(paths[0], CHAT_ATTACHMENT_LIMITS.sourceBytes)
+        .catch(() => { throw new Error('商品原图无法读取或超过 20 MB，请检查文件后重试') })
+      authorizeOriginal()
+      productReferenceNeedsOriginal(bytes)
+      return [await options.store.storeLocalBytes(userId, bytes)]
+    }
     return storeFiles(userId, remaining, paths)
   }
 

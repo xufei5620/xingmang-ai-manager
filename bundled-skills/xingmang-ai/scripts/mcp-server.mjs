@@ -312,10 +312,13 @@ async function readConfig() {
   } catch {
     throw new ImageError('画图工具的服务地址无效，请打开管理工具重新登录当前账号')
   }
-  // 与生图技能同一个顺序：先用 Codex Key，被拒再换生图分组 Key。
+  // 历史站只用独立画图密钥。旧配置混有 Codex 密钥时也不拿它试。
+  const host = new URL(origin).hostname
+  const historical = host === 'api.solov.cc' || host === 'api-direct.solov.cc'
   const keys = []
   for (const [field, source] of [['codexApiKey', 'codex'], ['apiKey', 'image']]) {
     const value = typeof parsed[field] === 'string' ? parsed[field].trim() : ''
+    if (historical && (source === 'codex' || (typeof parsed.codexApiKey === 'string' && value === parsed.codexApiKey.trim()))) continue
     if (value.startsWith('sk-') && !keys.some((entry) => entry.value === value)) keys.push({ source, value })
   }
   if (keys.length === 0) {

@@ -19,6 +19,7 @@ import { ProviderExtensionService } from './provider-extensions'
 import { CodexSessionsService } from './codex-sessions'
 import { ProviderSessionsService } from './provider-sessions'
 import type { ExternalToolId } from './external-tool-config'
+import type { ModelTestConsent } from './model-test'
 import type { ExternalClientCheckResult } from './external-client-connection'
 import { isTrustedIpcSenderUrl, type ApplicationUrlPolicy } from './security'
 import type { SystemSnapshot, SystemService } from './system-service'
@@ -157,9 +158,9 @@ export interface IpcRegistrationOptions {
   storageUsage?: StorageUsageService
   diagnosticsService: {
     run(options?: DiagnosticsRunOptions): Promise<DiagnosticsReport>
-    checkConnection(provider: ProviderId): Promise<ConnectionCheckResult>
+    checkConnection(provider: ProviderId, approval?: ModelTestConsent): Promise<ConnectionCheckResult>
     probeCodexResponses?: (expectedAccountScope: string) => Promise<ConnectionProbeReport>
-    checkExternalConnection(tool: ExternalToolId): Promise<ExternalClientCheckResult>
+    checkExternalConnection(tool: ExternalToolId, approval?: ModelTestConsent): Promise<ExternalClientCheckResult>
     exportLatest(): string
     /** 检查页「清掉这条旧设置」；缺省 = stale-proxy-environment.ts 的真实现。 */
     clearStaleProxy?(): Promise<StaleProxyClearResult>
@@ -498,8 +499,8 @@ export function registerIpcHandlers(options: IpcRegistrationOptions): () => void
   registerSystemHandlers(ctx)
   const disposeConfig = registerConfigHandlers(ctx)
   registerExternalClientHandlers(ctx)
-  const disposeAntigravity = registerAntigravityHandlers(ctx)
-  registerLaunchHandlers(ctx)
+  const launchInWorkspace = registerLaunchHandlers(ctx)
+  const disposeAntigravity = registerAntigravityHandlers(ctx, launchInWorkspace)
   registerToolHandlers(ctx)
   registerWindowHandlers(ctx)
   registerUpdateHandlers(ctx)

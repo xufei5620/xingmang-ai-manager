@@ -8,7 +8,7 @@ describe('installProgressLabel', () => {
     expect(installProgressLabel({ message: '国内 npm 镜像安装失败，正在切换npm 官方源 https://registry.npmjs.org/', stage: 'switch-route' })).toBe('当前下载线路不稳定，已切换线路继续安装…')
     expect(installProgressLabel({ message: '完整依赖图与官方 SHA-512 对账通过', stage: 'verify' })).toBe('正在校验下载文件的完整性…')
     expect(installProgressLabel({ message: 'x', stage: 'install' })).toBe('正在装到电脑上…')
-    expect(installProgressLabel({ message: 'x', stage: 'final-check' })).toBe('安装完成，正在进行最终检查…')
+    expect(installProgressLabel({ message: 'x', stage: 'final-check' })).toBe('正在进行最终检查…')
   })
 
   it('turns a download heartbeat into a plain elapsed-time sentence', () => {

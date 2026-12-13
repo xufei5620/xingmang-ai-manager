@@ -1,11 +1,11 @@
 import { accountSections, accountTabs, settingsGroups, settingsItems, type SettingsItem } from '../../registry/business'
 import { pageRegistry, pageSearchKeywords, type PageId } from '../../registry/pages'
-import { tutorialTopics, type TutorialTopic } from '../../registry/tutorials'
+import type { TutorialTopic } from '../../registry/tutorials'
 import { searchWords, tutorialSearchText } from '../tutorial/tutorial-search'
 
 export type CommandGroup = 'page' | 'tool' | 'action' | 'account' | 'settings' | 'tutorial'
 /** 不只是跳页的那几条：开始检查、切换深浅色、打开帮助与客服、退出登录，「工具」组的打开、安装、配置。 */
-export type CommandAction = 'check' | 'theme' | 'help' | 'logout' | 'openTool' | 'installTool' | 'configureTool'
+export type CommandAction = 'check' | 'theme' | 'help' | 'logout' | 'openTool' | 'installTool' | 'configureTool' | 'scanTool' | 'manualTool'
 
 /** 「工具」组按它列：装了的给「打开」「配置」，没装的给「安装」（v4 批 04）；configurable=false 只给「打开」。 */
 export interface CommandTool {
@@ -13,6 +13,7 @@ export interface CommandTool {
   name: string
   installed: boolean
   configurable?: boolean
+  setup?: 'scan' | 'install' | 'guide' | 'download' | 'unavailable'
 }
 
 /** 聊天页的「参数设置」对话框；App 收到这个 section 时让聊天页把它打开。 */
@@ -115,7 +116,7 @@ function actionEntries(options: CommandSearchOptions): Entry[] {
     actionEntry('help', '帮助与客服', { page: 'feedback', action: 'help' }, ['客服', '帮助', '联系', '二维码', '人工']),
     actionEntry('log', '运行日志', { page: 'feedback', section: 'log' }, ['日志', '报错', '错误记录', '出错记录', '安装日志', '安装记录']),
     // 侧栏的「画布 ↗」并进「创作」以后，从这里还是一步就开画布窗口（落在它的项目中心）。
-    ...((options.pageVisible?.('canvas') ?? true) ? [actionEntry('open-canvas', '打开画布窗口', { page: 'canvas' }, ['画布', '无限画布', '工作流', '节点', '项目中心'])] : []),
+    ...((options.pageVisible?.('canvas') ?? true) ? [actionEntry('open-canvas', '打开画布窗口', { page: 'canvas' }, ['画布', '无限画布', '创作工坊', '工作流', '节点', '项目中心'])] : []),
     // 参数按对话保存：落到聊天页当前那段对话，打开它的参数对话框。
     // 聊天顶上的「看做过的图」挪成了「创作」左下角的「作品库」（融合第 3 步），从这里也找得到。
     ...((options.pageVisible?.('chat') ?? true) ? [actionEntry('create-library', '作品库', { page: 'chat', section: createLibrarySection }, ['作品', '素材', '素材库', '做过的图', '图片', '视频', '成片', '片段'])] : []),
@@ -127,6 +128,12 @@ function actionEntries(options: CommandSearchOptions): Entry[] {
 function toolEntries(options: CommandSearchOptions): Entry[] {
   return (options.tools ?? []).flatMap(tool => {
     const entry = (action: CommandAction, label: string): Entry => ({ result: { key: `tool:${action}:${tool.id}`, group: 'tool', label, page: 'home', action, tool: tool.id }, label, keywords: [tool.id, tool.name] })
+    if (tool.setup === 'scan' || (!tool.installed && tool.id === 'workbuddy')) return [entry('scanTool', `重新检测 ${tool.name}`)]
+    if (!tool.installed) {
+      if (tool.setup === 'unavailable') return []
+      if (tool.setup === 'guide') return [entry('manualTool', `${tool.name} 安装指南`)]
+      if (tool.setup === 'download') return [entry('manualTool', `前往官网下载 ${tool.name}`)]
+    }
     return tool.installed
       ? [entry('openTool', `打开 ${tool.name}`), ...(tool.configurable === false ? [] : [entry('configureTool', `${tool.name} 配置`)])]
       : [entry('installTool', `安装 ${tool.name}`)]
@@ -167,9 +174,9 @@ function tutorialEntries(topics: readonly TutorialTopic[]): Entry[] {
 
 /**
  * 顶部搜索的结果：页面、工具、操作、个人中心、设置（分组和每一行）、教程主题六组，组内按命中程度排。
- * 什么都没输入时先列操作、再列页面。
+ * 什么都没输入时先列操作、再列页面。由调用方传入本站、当前系统的教程，正文还没载入时先搜其余五组。
  */
-export function searchCommands(query: string, options: CommandSearchOptions = {}, topics: readonly TutorialTopic[] = tutorialTopics): CommandResult[] {
+export function searchCommands(query: string, options: CommandSearchOptions = {}, topics: readonly TutorialTopic[] = []): CommandResult[] {
   const words = searchWords(query)
   if (!words.length) return [...actionEntries(options), ...pageEntries(options)].map(entry => entry.result)
   const entries = [...pageEntries(options), ...toolEntries(options), ...actionEntries(options), ...accountEntries(options), ...settingsEntries(options), ...tutorialEntries(topics)]

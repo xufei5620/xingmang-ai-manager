@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { assertOpenableConfigDirectory } from './config-directory'
+import { setRelocatedFolderPolicy } from './relocated-folders'
 import { providerConfigRoot } from './codex-home'
 
 const created: string[] = []
@@ -52,6 +53,26 @@ describe('config directory opening', () => {
     // 目录在用户可写区,攻击者放一个联接就能让资源管理器打开别的位置。
     const info = { isDirectory: () => true, isSymbolicLink: () => true }
     expect(() => assertOpenableConfigDirectory('/fixture/.claude', { lstat: () => info })).toThrow('必须是普通目录')
+  })
+
+  it('never follows a second link planted at the accepted destination during the check', () => {
+    const home = fs.realpathSync(temporaryHome())
+    const directory = path.join(home, '.claude')
+    const link = (to: string, from: string) => fs.symlinkSync(to, from, process.platform === 'win32' ? 'junction' : 'dir')
+    const destination = path.join(home, 'moved')
+    fs.mkdirSync(destination)
+    link(destination, directory)
+    let checked = 0
+    setRelocatedFolderPolicy({ homeDirectories: [home], acceptsTarget: () => {
+      checked++
+      fs.renameSync(destination, path.join(home, 'saved'))
+      link(temporaryHome(), destination)
+      return true
+    } })
+    try {
+      expect(() => assertOpenableConfigDirectory(directory)).toThrow('不能经过')
+      expect(checked).toBe(1)
+    } finally { setRelocatedFolderPolicy(null) }
   })
 
   it('refuses a path whose parents pass through a reparse point', () => {

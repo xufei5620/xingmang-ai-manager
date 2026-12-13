@@ -23,7 +23,7 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
   const {
     options, registerTrustedHandler, startupGate, service, accountService, externalShell,
     logManagedCliFailures, automaticProvisioning, currentBackupAccountId, readBackupAccountContext,
-    backupBeforeReset, assertAccountSessionUser, revealAccountKeySecret,
+    backupBeforeReset, captureAccountRoute, revealAccountKeySecret,
   } = ctx
   registerTrustedHandler('config:get', () => {
     // 账号还在恢复：此时读到的会话是未登录，来源判定没有账号可比，一律只会是
@@ -95,8 +95,8 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
   registerTrustedHandler('config:open-directory', async (_event, provider: unknown) => {
     if (!isActiveProviderId(provider)) throw new Error('未知的 CLI 类型')
     const directory = providerConfigRoot(provider, options.providerRoots ?? defaultProviderConfigRoots())
-    assertOpenableConfigDirectory(directory)
-    await externalShell.openPath(directory)
+    const checked = assertOpenableConfigDirectory(directory)
+    await externalShell.openPath(checked)
     return true
   })
   registerTrustedHandler('config:configure-external-tool', async (_event, tool: unknown, input: unknown) => {
@@ -104,16 +104,31 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
       throw new Error('未知的外部客户端类型')
     }
     const parsed = parseExternalClientConfigRequest(input)
-    const revision = accountService.getSessionRevision?.()
+    if (parsed.modelTest && tool !== 'claudeDesktop') throw new Error('此工具不支持实测其他型号。')
+    const owner = parsed.credential.kind === 'account' ? accountService.getSessionState().account?.userId : undefined
+    const route = captureAccountRoute(owner)
     const assertCurrent = () => {
-      if (revision !== undefined && accountService.getSessionRevision?.() !== revision) throw new Error('账号已变化，请重新配置')
+      if (!route.current()) throw new Error('账号已变化，请重新配置')
+      if (parsed.modelTest) {
+        const state = accountService.getSessionState()
+        const siteId = accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
+        const realm = siteId === 'solov-api' ? 'api-account' : 'xm-account'
+        if (!state.authenticated || !state.account || parsed.modelTest.expectedAccountScope !== `${realm}:${state.account.userId}`) {
+          throw new Error('账号已变化，请重新确认本次型号实测。')
+        }
+        if (parsed.credential.kind === 'configured' && apiKey && service.revealApiKey(parsed.credential.provider, options.previewOnboarding) !== apiKey) {
+          throw new Error('密钥来源已变化，请重新检测。')
+        }
+      }
     }
-    let apiKey: string
+    let apiKey = ''
+    assertCurrent()
     if (parsed.credential.kind === 'account') {
-      const userId = accountService.getSessionState().account?.userId
-      if (!userId) throw new Error('请先登录星芒账号')
-      apiKey = await revealAccountKeySecret(parsed.credential.keyId, userId)
-      assertAccountSessionUser(userId)
+      if (!owner) throw new Error('请先登录星芒账号')
+      apiKey = await revealAccountKeySecret(parsed.credential.keyId, owner).catch((error) => {
+        assertCurrent()
+        throw error
+      })
     } else if (parsed.credential.kind === 'configured') {
       const provider = parsed.credential.provider
       const config = service.getConfig(options.previewOnboarding).providers[provider]
@@ -128,9 +143,11 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
     assertCurrent()
     // 记下这把是从哪来的：Claude Code 换 Key 时，客户自己填的那把不跟着换（#1113）。
     // automatic 是装好或登录以后星芒自动连的那一次（D7）：主进程写之前再核一遍「从没配置过、没开着」。
+    const request = { apiKey, model: parsed.model, protocol: parsed.protocol }
+    if (parsed.modelTest) return service.configureExternalTool(tool, request, assertCurrent, parsed.credential.kind, { confirmExtraModels: true })
     return parsed.automatic
-      ? service.configureExternalTool(tool, { apiKey, model: parsed.model, protocol: parsed.protocol }, assertCurrent, parsed.credential.kind, { automatic: true })
-      : service.configureExternalTool(tool, { apiKey, model: parsed.model, protocol: parsed.protocol }, assertCurrent, parsed.credential.kind)
+      ? service.configureExternalTool(tool, request, assertCurrent, parsed.credential.kind, { automatic: true })
+      : service.configureExternalTool(tool, request, assertCurrent, parsed.credential.kind)
   })
   registerTrustedHandler('config:switch-to-official-account', (_event, provider: unknown, mode: unknown) => {
     if (!isActiveProviderId(provider)) throw new Error('未知的 CLI 类型')
@@ -213,6 +230,9 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
   })
   async function switchAccountSourceOnce(provider: ProviderId, target: 'account' | 'official') {
     if (target === 'account' && !accountService.getSessionState().account?.userId) throw new Error('请先登录账号，再改用当前账号')
+    // 已知配置冲突先交还客户处理，不发起签发、备份和失败后的整份回滚。写入处还会现读再核对。
+    const conflict = service.getConfig(options.previewOnboarding).providers[provider]?.configurationConflict
+    if (conflict) throw new Error(conflict)
     // 与备份页同一套账号上下文：备份里记下哪些 Key 是当前账号签发的，回滚后
     // 恢复出来的配置照样按来源登记，首页不会因此冒出「配置被改过」。
     const identity = currentBackupAccountId()

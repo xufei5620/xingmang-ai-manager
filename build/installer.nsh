@@ -388,16 +388,10 @@
       Pop $R0
     FunctionEnd
 
-    # 旧版本的卸载程序还是没把旧文件挪开时（退出码不是 0），模板只弹一句英文「Failed to uninstall
-    # old application files. Please try running the installer again.: 2」就退出：客户看不懂，也没有
-    # 下一步，而更新器拉起的静默升级里这是客户唯一能看到的东西。这里换成中文说清楚，给「重试」。
-    # 走到这里旧卸载程序已经把挪开的放回去了，旧版本原样能用；点「取消」跟模板一样以 2 退出。
-    #
-    # 重试前把还开着的星芒强行关掉：模板自己靠 PowerShell 找安装目录下的进程，PowerShell 用不了的
-    # 电脑上退回按名字找，而按整台电脑安装时那一句不带强制，缩在托盘里的星芒关不掉。taskkill 用
-    # 系统目录里的绝对路径（I14）；不带 /T，星芒打开的命令行窗口是客户在用的，不跟着关。
-    #
-    # 旧卸载程序根本没起来（文件没了、被策略拦了）时跟模板一样，当没有旧版本，照常装。
+    # 静默升级时这是客户唯一看到的出口。非零退出码不能说明原因，也不能证明旧文件已经全部恢复。
+    # 旧版卸载程序自己会检查运行状态。按程序名结束进程会连其他用户的副本一起关，重试只交回原卸载程序。
+    # 模板依次处理整机和当前用户的旧版，重试要回到出错的那个范围。
+    Var xingmangOldScope
     Function xingmangHandleOldUninstallResult
       xingmangOldUninstallCheck:
         ${If} ${Errors}
@@ -407,16 +401,16 @@
         ${If} $R0 == 0
           Return
         ${EndIf}
-        DetailPrint "旧版本的卸载程序没能挪开旧文件。"
-        DetailPrint "（排查用代码：$R0）"
-        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION|MB_TOPMOST|MB_SETFOREGROUND "新版本这次没装上：旧版本的文件被别的程序占着，挪不走。旧版本没动，照样能用。$\r$\n$\r$\n点「重试」会先关掉还开着的星芒，再装一次。$\r$\n$\r$\n还是不行：先暂时退出 360、火绒、电脑管家这类安全软件，再点「重试」；再不行就重启电脑后重新安装。" IDRETRY xingmangOldUninstallRetry
+        DetailPrint "旧版卸载程序未能完成，返回代码 $R0。"
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION|MB_DEFBUTTON2|MB_TOPMOST|MB_SETFOREGROUND "安装未完成。旧版卸载程序返回代码 $R0。$\r$\n$\r$\n请先保存所有星芒项目，等正在运行的任务结束，再从右下角托盘退出星芒。$\r$\n$\r$\n「重试」会再次运行旧版卸载程序，可能会关闭仍在运行的星芒。「取消」会停止本次安装。$\r$\n$\r$\n多次失败请取消，保存工作并重启电脑后重新安装。仍不成功，请把代码 $R0 和安装时的系统提示发给客服。" IDRETRY xingmangOldUninstallRetry
         SetErrorLevel 2
         Quit
       xingmangOldUninstallRetry:
-        nsExec::Exec `"$SYSDIR\taskkill.exe" /F /IM "${APP_EXECUTABLE_FILENAME}"`
-        Pop $R0
-        # 被结束的进程占着的文件要等它真退了才放开。
-        Sleep 1000
+        ${If} $xingmangOldScope == "HKEY_CURRENT_USER"
+          Push "HKEY_CURRENT_USER"
+          Call uninstallOldVersion
+          Goto xingmangOldUninstallCheck
+        ${EndIf}
         Push "SHELL_CONTEXT"
         Call uninstallOldVersion
         Goto xingmangOldUninstallCheck
@@ -644,7 +638,7 @@
             Push ""
             Call un.restoreFiles
             Pop $R0
-            Abort "星芒AI管理工具还在运行，或文件被别的程序占用。请先退出软件（包括右下角托盘里的图标），再重新安装。"
+            Abort "旧版文件未能全部移开。请先保存星芒项目，等待任务结束，再从右下角托盘退出星芒后重新安装。"
           ${EndIf}
         ${EndIf}
         SetOutPath $TEMP
@@ -679,7 +673,7 @@
             Push ""
             Call un.restoreFiles
             Pop $R7
-            Abort "星芒AI管理工具还在运行，或文件被别的程序占用。请先退出软件（包括右下角托盘里的图标），再重新安装。"
+            Abort "旧版文件未能全部移开。请先保存星芒项目，等待任务结束，再从右下角托盘退出星芒后重新安装。"
           ${EndIf}
         ${Else}
           ${If} ${FileExists} "$INSTDIR\$R6\*.*"
@@ -750,6 +744,12 @@
 # 模板跑完旧版本的卸载程序后在这里看结果（installUtil.nsh 的 handleUninstallResult）；定义了这个宏，
 # 模板自己那句英文提示就不再出现，见 xingmangHandleOldUninstallResult。
 !macro customUnInstallCheck
+  StrCpy $xingmangOldScope "SHELL_CONTEXT"
+  Call xingmangHandleOldUninstallResult
+!macroend
+
+!macro customUnInstallCheckCurrentUser
+  StrCpy $xingmangOldScope "HKEY_CURRENT_USER"
   Call xingmangHandleOldUninstallResult
 !macroend
 

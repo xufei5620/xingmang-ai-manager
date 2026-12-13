@@ -43,9 +43,9 @@ describe('renderer v2 network location label', () => {
 
   it('shows only the country on the status bar and leaves the IP to the tooltip', () => {
     const located = { region: 'mainland-china' as const, countryCode: 'CN', publicIp: '203.0.113.8', checkedAt: '2026-09-08T00:00:00.000Z', error: null }
-    expect(networkStatusLabel(located)).toBe('网络正常 · 中国')
-    expect(networkStatusLabel({ ...located, publicIp: null })).toBe('网络正常 · 中国')
-    expect(networkStatusLabel({ ...located, region: 'unknown', countryCode: null })).toBe('网络正常')
-    expect(networkStatusLabel(undefined)).toBe('网络正常')
+    expect(networkStatusLabel(located)).toBe('本机在线 · 中国')
+    expect(networkStatusLabel({ ...located, publicIp: null })).toBe('本机在线 · 中国')
+    expect(networkStatusLabel({ ...located, region: 'unknown', countryCode: null })).toBe('本机在线')
+    expect(networkStatusLabel(undefined)).toBe('本机在线')
   })
 })

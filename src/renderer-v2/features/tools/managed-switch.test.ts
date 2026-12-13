@@ -24,7 +24,7 @@ describe('managed switch confirmation', () => {
   it('uses the approved wording with the version filled in', () => {
     expect(managedSwitchConfirmation('2.1.277')).toEqual({
       title: '是否改用星芒安装的 Claude Code？',
-      body: '本机的 Claude Code 由官方安装器安装，星芒无法直接更新。点击「改用星芒安装」后，星芒将先卸载原版本，再安装 2.1.277。工具配置、账号数据和历史记录将保留，之后可在星芒中一键更新。',
+      body: '本机的 Claude Code 由官方安装器安装，星芒无法直接更新。星芒将先下载并校验安装包，再卸载原版本并安装 2.1.277。工具配置、账号数据和历史记录将保留，卸载开始后不能取消，若安装失败，原版本无法自动恢复。请在首页重新安装，或使用官方安装器。',
       okLabel: '改用星芒安装',
     })
   })

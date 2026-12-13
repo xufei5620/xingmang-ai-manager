@@ -20,6 +20,7 @@ import {
   type ManagedCliGroupAccountService,
   type ManagedCliGroupListing,
   type ResolvedManagedCliGroup,
+  type SubscriptionIssue,
 } from './managed-cli-groups'
 import type { ManagedCliGroupCheck, ManagedSkillKeys, StoredManagedCliKey } from './managed-cli-key-store'
 import { networkFailureMessages } from './network-failure'
@@ -43,7 +44,15 @@ export interface ManagedCliKeyFailure {
   serviceUnavailable?: boolean
 }
 
+export interface ManagedSubscriptionCheck {
+  userId: number
+  kind: 'activate' | 'restore'
+  /** 付款单对应的分组名只能缩小范围，不能替代服务端的生效订阅。 */
+  group?: string
+}
+
 export interface ManagedCliKeySyncSummary {
+  subscriptionIssue?: SubscriptionIssue
   ready: ManagedCliKeyStatus[]
   failed: ManagedCliKeyFailure[]
   /**
@@ -74,6 +83,8 @@ export interface ManagedCliKeySyncSummary {
 }
 
 export interface ManagedCliConfigurationOutcome {
+  subscriptionIssue?: SubscriptionIssue
+  subscriptionCurrent?: ProviderId[]
   configured: ProviderId[]
   failed: Array<{ provider: ProviderId; message: string; serviceUnavailable?: boolean }>
 }
@@ -99,6 +110,8 @@ export interface ManagedCliKeyStoreLike {
 }
 
 interface ResolvedManagedCliKeys {
+  subscriptionIssue?: SubscriptionIssue
+  subscriptionEnds?: ReadonlyMap<string, number>
   keys: StoredManagedCliKey[]
   failed: ManagedCliKeyFailure[]
   regrouped: ProviderId[]
@@ -115,6 +128,8 @@ type ManagedKeyAccountService = Pick<RelayBackendClient,
      * 缺省 = 只用程序自带的那份。挂在这里是因为分组对照也挂在这里：两样都只搭启动时那次读取的便车。
      */
     getCliModelHints?: () => Promise<CliModelHints | null>
+    /** 校验本次操作取得的记录在异步读写期间没有被当前账号撤销。 */
+    assertKeyCurrent?: (userId: number, keyId: number) => void
     /**
      * 不等、手上现有的分组对照：状态文件这次启动还没读成过给 undefined（说不准对照改没改），读成过给那份里的
      * 对照（没写对照是 null）。三把都缓存、还没到该查的时候只拿它比一下对照改没改，不为它等状态文件（#1157
@@ -160,6 +175,7 @@ function withKeyCacheTurn<T>(keyStore: ManagedCliKeyStoreLike | undefined, userI
 interface AccountSessionCapture {
   readonly userId: number
   readonly revision: number | null
+  readonly siteId: string | undefined
 }
 
 function authenticatedSession(accountService: ManagedKeyAccountService): AccountSessionCapture {
@@ -168,7 +184,7 @@ function authenticatedSession(accountService: ManagedKeyAccountService): Account
   if (!session.authenticated || !userId) throw new Error('请先登录星芒账号')
   const revision = accountService.getSessionRevision?.()
   if (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 0)) throw new AccountSessionChangedError()
-  return { userId, revision: revision ?? null }
+  return { userId, revision: revision ?? null, siteId: accountService.getActiveSiteId?.() }
 }
 
 function assertSameAuthenticatedUser(
@@ -178,6 +194,7 @@ function assertSameAuthenticatedUser(
   const session = accountService.getSessionState()
   const revision = accountService.getSessionRevision?.()
   if (!session.authenticated || session.account?.userId !== expected.userId
+    || expected.siteId !== accountService.getActiveSiteId?.()
     || (expected.revision !== null && revision !== expected.revision)) {
     throw new AccountSessionChangedError()
   }
@@ -395,7 +412,8 @@ async function regroupedKeyLimits(
   if (expiredTime !== -1 && expiredTime * 1000 <= Date.now()) {
     throw new Error(siteId === 'solov-api' ? sub2ApiManagedKeyStoppedMessage : managedKeyStoppedMessage)
   }
-  if (isUsedUpKeyLimit(current)) throw new Error(managedKeyQuotaExhaustedMessage)
+  if (current.status === 4 || isUsedUpKeyLimit(current)) throw new Error(managedKeyQuotaExhaustedMessage)
+  if (current.status !== 1) throw new Error(siteId === 'solov-api' ? sub2ApiManagedKeyStoppedMessage : managedKeyStoppedMessage)
   // Sub2API 的额度是金额、new-api 的是整数额度单位，各取后端允许的最小正数（同撤销后换新那条）。
   return inheritedKeySettings(current, siteId === 'solov-api' ? 0.01 : 1)
 }
@@ -423,14 +441,27 @@ function usableCachedKeys(
   return scopedCache ? [...cached] : cached.filter((entry) => entry.group === profiles[entry.provider].group)
 }
 
+function checkSubscriptionEnd(ends: ReadonlyMap<string, number> | undefined, group: string): void {
+  if ((ends?.get(group) ?? Infinity) <= Date.now()) throw new Error('订阅已到期，请刷新订阅信息')
+}
+
+type SubscriptionScope = {
+  check: ManagedSubscriptionCheck
+  ownership: (keys: readonly StoredManagedCliKey[], provider: ProviderId) => 'current' | 'replaced' | null
+}
+
 async function resolveManagedCliKeys(
   accountService: ManagedKeyAccountService,
   capture: AccountSessionCapture,
   keyStore?: ManagedCliKeyStoreLike,
+  requested: readonly ProviderId[] = activeProviderIds,
+  scope?: SubscriptionScope,
 ): Promise<ResolvedManagedCliKeys> {
+  const candidates = activeProviderIds.filter(provider => requested.includes(provider))
+  const full = !scope && candidates.length === activeProviderIds.length
   const serviceKey = accountService as object
   const userId = capture.userId
-  const resolutionKey = `${userId}:${capture.revision ?? 'legacy'}`
+  const resolutionKey = `${capture.siteId ?? ''}:${userId}:${capture.revision ?? 'legacy'}:${candidates.join(',')}:${scope ? JSON.stringify(scope.check) : 'sync'}`
   let serviceResolutions = inFlightResolutions.get(serviceKey)
   const existing = serviceResolutions?.get(resolutionKey)
   if (existing) return existing
@@ -446,6 +477,8 @@ async function resolveManagedCliKeys(
       try {
         cached = await keyStore.read(userId)
       } catch (error) {
+        // 点名写入读不到整份缓存时不能拿部分结果覆盖，也无法核对原来的限额。
+        if (!full) throw error
         // A damaged ciphertext or unavailable OS keychain must not trap a new
         // machine in onboarding. Keep the read API explicit for callers that
         // need to distinguish corruption, but let provisioning rebuild the
@@ -460,7 +493,9 @@ async function resolveManagedCliKeys(
     assertSameAuthenticatedUser(accountService, capture)
     const profiles = resolveManagedCliKeyProfiles(accountService.getActiveSiteId?.())
     const activeSiteId = accountService.getActiveSiteId?.()
-    const usableCache = usableCachedKeys(cached, profiles, activeSiteId, keyStore?.getSiteId?.())
+    const cacheSite = keyStore?.getSiteId?.()
+    const foreign = cacheSite !== undefined && activeSiteId !== undefined && cacheSite !== activeSiteId
+    const usableCache = usableCachedKeys(cached, profiles, activeSiteId, cacheSite)
     // 历史账号例外：订阅是在服务端买、在服务端到期的，本机缓存看不出来，
     // 每次都得问一次，否则买了订阅工具也还在扣余额。
     const everyKeyCached = !subscriptionsBindKeyGroups(accountService) && activeProviderIds.every((provider) => (
@@ -468,8 +503,11 @@ async function resolveManagedCliKeys(
     ))
     let listing: ManagedCliGroupListing | null = null
     let groupCheck: { checks: Map<string, CachedGroupCheck>; scope: string; record: CachedGroupCheck } | null = null
+    let subscriptionIssue: SubscriptionIssue | undefined
     if (!everyKeyCached) {
-      listing = await loadManagedCliGroupListing(accountService)
+      listing = await loadManagedCliGroupListing(accountService, issue => { subscriptionIssue = issue })
+      if (!subscriptionsBindKeyGroups(accountService) || listing) subscriptionIssue = undefined
+      else subscriptionIssue ??= 'unknown'
     } else if (keyStore) {
       const checks = storeScopedMap(cachedGroupChecks, keyStore)
       const scope = `${activeSiteId ?? ''}:${userId}`
@@ -481,11 +519,23 @@ async function resolveManagedCliKeys(
         // 记的是这次查分组真用上的那份对照：查的时候已经等过状态文件，这里不再多等。
         const hints = accountGroupHintsFingerprint(await loadAccountGroupHints(accountService))
         groupCheck = { checks, scope, record: { at: Date.now(), succeeded: listing !== null, hints } }
-        await rememberGroupCheck(keyStore, checks, scope, userId, groupCheck.record)
+        // 点名检查不延后其他工具的下次分组检查。
+        if (full) await rememberGroupCheck(keyStore, checks, scope, userId, groupCheck.record)
       }
     }
     const resolvedGroups = listing?.resolved ?? null
     assertSameAuthenticatedUser(accountService, capture)
+    // 订阅补写不能顺手初始化另一把密钥，只有在用、归属仍匹配且服务端确认过的组才进入签发循环。
+    const targets = scope ? candidates.filter(provider => {
+      const resolved = resolvedGroups?.[provider]
+      if (!resolved || resolved.source === 'fallback' || !usableCache.some(entry => entry.provider === provider)) return false
+      if (scope.check.kind === 'activate' && (resolved.source !== 'subscription'
+        || (scope.check.group && scope.check.group !== resolved.group))) return false
+      return Boolean(scope.ownership(usableCache, provider))
+    }) : candidates
+    if (scope && !targets.length) {
+      return { keys: [], failed: [], regrouped: [], subscriptionIssue: subscriptionIssue ?? 'inactive' }
+    }
     const groupFor = (provider: ProviderId): string => {
       const resolved = resolvedGroups?.[provider]
       const cachedGroup = usableCache.find((entry) => entry.provider === provider)?.group
@@ -517,7 +567,7 @@ async function resolveManagedCliKeys(
 
     // 下线的工具（Gemini CLI）不再签 Key：历史账号多半已经没有它的分组，签不出来会让每次登录都报一条失败。
     const username = accountService.getSessionState().account?.username
-    for (const provider of activeProviderIds) {
+    for (const provider of targets) {
       if (keys.has(provider)) continue
       const group = groupFor(provider)
       const previous = usableCache.find((entry) => entry.provider === provider)
@@ -532,12 +582,15 @@ async function resolveManagedCliKeys(
           guardsLimits = limits !== null
           assertSameAuthenticatedUser(accountService, capture)
         }
+        checkSubscriptionEnd(listing?.subscriptionEnds, group)
+        if (scope && !scope.ownership(usableCache, provider)) throw new Error('工具连接来源已变化，请重新核对')
         const result = await accountService.provisionCliKey({
           name: profiles[provider].keyName,
           group,
           ...regroupedKeyInput(limits),
         })
         assertSameAuthenticatedUser(accountService, capture)
+        accountService.assertKeyCurrent?.(userId, result.id)
         keys.set(provider, {
           id: result.id,
           provider,
@@ -552,17 +605,17 @@ async function resolveManagedCliKeys(
         fetchedFromServer = true
       } catch (error) {
         rethrowAccountSessionChange(error)
-        if (guardsLimits && previous) retained.set(provider, previous)
+        if ((guardsLimits || scope) && previous) retained.set(provider, previous)
         if (groupCheck && listing && previous) {
           if (listing.names.includes(previous.group)) {
             // 三把都缓存、对照改了却没换过去：旧那把的分组还在、照样能用，接着用它，过一会儿再试。
             keys.set(provider, previous)
-            if (keyStore) await rememberGroupCheck(keyStore, groupCheck.checks, groupCheck.scope, userId, { ...groupCheck.record, succeeded: false })
+            if (full && keyStore) await rememberGroupCheck(keyStore, groupCheck.checks, groupCheck.scope, userId, { ...groupCheck.record, succeeded: false })
             continue
           }
           if (retained.has(provider)) {
             // 分组没了，旧那把却得留着（见 retained）：缓存还是全的，过一会儿就再查一次、照实报，不等到明天。
-            if (keyStore) await rememberGroupCheck(keyStore, groupCheck.checks, groupCheck.scope, userId, { ...groupCheck.record, succeeded: false })
+            if (full && keyStore) await rememberGroupCheck(keyStore, groupCheck.checks, groupCheck.scope, userId, { ...groupCheck.record, succeeded: false })
           } else {
             // 分组没了，旧那把已经用不了：从缓存里拿掉，下一轮照常重签、照实报失败，不再拿它当「已连好」。
             droppedDeadKey = true
@@ -579,14 +632,17 @@ async function resolveManagedCliKeys(
     }
 
     let storageWarning: string | undefined
-    if (keyStore && (fetchedFromServer || droppedDeadKey)) {
+    if (keyStore && !foreign && (fetchedFromServer || droppedDeadKey)) {
       try {
         assertSameAuthenticatedUser(accountService, capture)
         // 下线工具以前签的那把还留在缓存里，不因为这次保存丢掉；只是不再交出去写配置。
         const cachedKeys = providerIds.flatMap((provider) => {
-          const entry = keys.get(provider) ?? retained.get(provider)
+          const entry = targets.some(target => target === provider)
+            ? keys.get(provider) ?? retained.get(provider)
+            : cached.find(item => item.provider === provider)
           return entry ? [entry] : []
         })
+        for (const key of cachedKeys) accountService.assertKeyCurrent?.(userId, key.id)
         const saved = cacheRevision === undefined
           ? await keyStore.save(userId, cachedKeys)
           : await keyStore.save(userId, cachedKeys, cacheRevision)
@@ -600,12 +656,14 @@ async function resolveManagedCliKeys(
 
     assertSameAuthenticatedUser(accountService, capture)
     return {
-      keys: activeProviderIds.flatMap((provider) => {
+      keys: targets.flatMap((provider) => {
         const entry = keys.get(provider)
         return entry ? [entry] : []
       }),
       failed,
       regrouped,
+      ...(subscriptionIssue ? { subscriptionIssue } : {}),
+      ...(listing?.subscriptionEnds ? { subscriptionEnds: listing.subscriptionEnds } : {}),
       ...(storageWarning ? { storageWarning } : {}),
     }
   })
@@ -629,6 +687,7 @@ export async function syncManagedCliKeySummary(
   return {
     ready: result.keys.map(({ provider, group, name }) => ({ provider, group, name })),
     failed: result.failed,
+    ...(result.subscriptionIssue ? { subscriptionIssue: result.subscriptionIssue } : {}),
     ...(result.regrouped.length ? { regrouped: result.regrouped } : {}),
     ...(result.storageWarning ? { storageWarning: result.storageWarning } : {}),
   }
@@ -676,7 +735,7 @@ async function cacheReplacementKey(
 
 export async function configureManagedClis(
   accountService: ManagedKeyAccountService,
-  systemService: Pick<SystemService, 'fetchAvailableModels' | 'saveConfig' | 'noteRouteFollowRestart'>,
+  systemService: Pick<SystemService, 'fetchAvailableModels' | 'saveConfig' | 'noteRouteFollowRestart'> & Partial<Pick<SystemService, 'getConfig'>>,
   providers: readonly ProviderId[],
   preferredModels: Partial<Record<ProviderId, string>>,
   previewOnboarding: boolean,
@@ -684,24 +743,46 @@ export async function configureManagedClis(
   mode: ConfigSavePayload['mode'] = 'merge',
   intent: 'automatic' | 'explicit' = 'automatic',
   keepKeys: readonly ProviderId[] = [],
+  subscriptionCheck?: ManagedSubscriptionCheck,
 ): Promise<ManagedCliConfigurationOutcome> {
   if (providers.length === 0) return { configured: [], failed: [] }
   const capture = authenticatedSession(accountService)
   const userId = capture.userId
+  if (subscriptionCheck && (capture.siteId !== 'solov-api' || !subscriptionsBindKeyGroups(accountService)
+    || subscriptionCheck.userId !== userId || !keyStore || keyStore.getSiteId?.() !== capture.siteId
+    || previewOnboarding || mode !== 'merge' || intent !== 'automatic' || keepKeys.length)) throw new AccountSessionChangedError()
+  const scope: SubscriptionScope | undefined = subscriptionCheck ? {
+    check: subscriptionCheck,
+    ownership(keys, provider) {
+      assertSameAuthenticatedUser(accountService, capture)
+      const config = systemService.getConfig?.(previewOnboarding, keys)
+      const current = config?.providers[provider]
+      if (config?.ownershipPending || !current || current.configurationOwnership !== 'account'
+        || !current.hasApiKey || !current.matchesRelay || current.configurationConflict) return null
+      return current.configurationAccountMatched ? 'current' : current.configurationKeyReplaced ? 'replaced' : null
+    },
+  } : undefined
   // 换线路这一轮沿用配置里那把的几家（#1159）用不上托管 Key。点名重写不在此列：那是客户要换成自动那把。
   const kept = new Set(intent === 'explicit' ? [] : keepKeys.filter((provider) => providers.includes(provider)))
   const needsManagedKeys = providers.some((provider) => !kept.has(provider))
   // 和签 Key 一起等；真到挑型号那一步才用得上。全是沿用的就不去问服务端：换线路多半正赶上网络不好。
-  const pendingModelHints = needsManagedKeys ? loadCliModelHints(accountService) : Promise.resolve(null)
-  const synchronized: Pick<ResolvedManagedCliKeys, 'keys' | 'failed'> = needsManagedKeys
-    ? await resolveManagedCliKeys(accountService, capture, keyStore)
-    : { keys: [], failed: [] }
+  let pendingModelHints = needsManagedKeys && !scope ? loadCliModelHints(accountService) : null
+  const synchronized: ResolvedManagedCliKeys = needsManagedKeys
+    ? await resolveManagedCliKeys(accountService, capture, keyStore, providers.filter(provider => !kept.has(provider)), scope)
+    : { keys: [], failed: [], regrouped: [] }
   assertSameAuthenticatedUser(accountService, capture)
   const keys = new Map(synchronized.keys.map((entry) => [entry.provider, entry]))
   const syncFailures = new Map(synchronized.failed.map((entry) => [entry.provider, entry]))
   const outcome: ManagedCliConfigurationOutcome = { configured: [], failed: [] }
-
+  if (synchronized.subscriptionIssue) outcome.subscriptionIssue = synchronized.subscriptionIssue
+  if (scope && (synchronized.subscriptionIssue || synchronized.storageWarning)) {
+    return { ...outcome, subscriptionIssue: synchronized.subscriptionIssue ?? 'unknown' }
+  }
+  const checkedCache = scope && keyStore ? await keyStore.read(userId) : []
+  const cacheRevision = scope && keyStore?.captureRevision?.()
+  assertSameAuthenticatedUser(accountService, capture)
   for (const provider of providers) {
+    if (scope && !keys.has(provider) && !syncFailures.has(provider)) continue
     if (kept.has(provider)) {
       // 客户在密钥页「写进工具」、配置窗口自己选的那把：Key 和型号原样，只跟着线路换地址。空 Key 交给 saveConfig
       // 沿用配置里那把，它照旧只认来源是当前账号、之后没人动过的配置，也照旧拿这把查一遍型号还在不在。
@@ -732,12 +813,32 @@ export async function configureManagedClis(
       }))
       continue
     }
-    try {
+    const checkedKey = scope ? checkedCache.find(entry => entry.provider === provider) : undefined
+    const checkBeforeWrite = () => {
       assertSameAuthenticatedUser(accountService, capture)
+      accountService.assertKeyCurrent?.(userId, managedKey!.id)
+      checkSubscriptionEnd(synchronized.subscriptionEnds, managedKey!.group)
+      // saveConfig 会在写入中途暂记手动来源，这道跨阶段守卫只核对会话、有效期和缓存。
+      if (scope && (cacheRevision !== keyStore?.captureRevision?.() || checkedKey?.key !== managedKey!.key)) {
+        throw new Error('工具连接来源已变化，请重新核对')
+      }
+    }
+    try {
+      checkBeforeWrite()
+      const source = scope?.ownership(checkedCache, provider)
+      if (scope && !source) throw new Error('工具连接来源已变化，请重新核对')
+      if (source === 'current') {
+        (outcome.subscriptionCurrent ??= []).push(provider)
+        continue
+      }
+      pendingModelHints ??= loadCliModelHints(accountService)
       let models: string[]
       try {
         models = await systemService.fetchAvailableModels(managedKey.key, { bypassCache: true })
       } catch (error) {
+        checkBeforeWrite()
+        // 订阅核对只使用刚确认的那把，不能因限流、认证或型号查询失败再换一次。
+        if (scope) throw error
         // 额度上限用完的 401 不是凭据失效：重签只会换来一把不限额的新 Key。
         if (isKeyQuotaExhaustedMessage(error instanceof Error ? error.message : String(error))) {
           throw new Error(managedKeyQuotaExhaustedMessage)
@@ -755,13 +856,17 @@ export async function configureManagedClis(
         // 换到别的分组重签同样照抄旧那把的限制（O03）；上限用完、已经到期、读不到就停在这里。
         const limits = group === managedKey.group ? null : await regroupedKeyLimits(accountService, managedKey, siteId)
         assertSameAuthenticatedUser(accountService, capture)
+        checkBeforeWrite()
         // 先从缓存拿掉失效的那把，下面重签没成也不会下次再拿它去试；拿不掉只是多试一次，不挡重签。
         // 照抄了限制的、上面停下的都不拿：下一轮还要靠它认出这是换组，签成了下面会整条换掉。
         if (keyStore && !limits) await keyStore.remove(userId, managedKey.id).catch(() => undefined)
         assertSameAuthenticatedUser(accountService, capture)
         // 分组被拒、又认不出别的分组可换：同一个分组里重签只会拿回同一把，照服务端原话报。
         if (groupRejected && group === managedKey.group) throw error
+        checkBeforeWrite()
         const replacement = await accountService.provisionCliKey({ name: profile.keyName, group, ...regroupedKeyInput(limits) })
+        checkBeforeWrite()
+        accountService.assertKeyCurrent?.(userId, replacement.id)
         assertSameAuthenticatedUser(accountService, capture)
         if (keyStore && listing) {
           noteKeyRetirement(keyStore, retirementSlot(siteId, userId, provider), managedKey, { id: replacement.id, group }, listing, siteId,
@@ -775,7 +880,8 @@ export async function configureManagedClis(
           key: replacement.key,
         }
         keys.set(provider, managedKey)
-        if (keyStore) await cacheReplacementKey(keyStore, userId, managedKey, () => assertSameAuthenticatedUser(accountService, capture))
+        if (keyStore) await cacheReplacementKey(keyStore, userId, managedKey, checkBeforeWrite)
+        checkBeforeWrite()
         models = await systemService.fetchAvailableModels(managedKey.key, { bypassCache: true })
       }
       assertSameAuthenticatedUser(accountService, capture)
@@ -783,12 +889,14 @@ export async function configureManagedClis(
       const model = resolveDefaultCliModel(provider, models, preferredModels[provider], await pendingModelHints)
       if (!model) throw new Error('当前分组未返回可用于交互的默认模型，请选择其他分组或手动配置模型')
       const payload: ConfigSavePayload = { provider, apiKey: managedKey.key, model, mode }
-      assertSameAuthenticatedUser(accountService, capture)
+      checkBeforeWrite()
+      if (scope && scope.ownership(checkedCache, provider) !== 'replaced') throw new Error('工具连接来源已变化，请重新核对')
       await systemService.saveConfig(
         payload,
         previewOnboarding,
-        () => assertSameAuthenticatedUser(accountService, capture),
-        { source: 'account', automatic: intent !== 'explicit' },
+        checkBeforeWrite,
+        { source: 'account', automatic: intent !== 'explicit',
+          ...(scope ? { replacedKeyDigests: checkedKey?.replacedKeyDigests ?? [] } : {}) },
       )
       assertSameAuthenticatedUser(accountService, capture)
       outcome.configured.push(provider)
@@ -877,8 +985,14 @@ async function resolveAntigravityManagedKeyInTurn(
   const previous = usableCachedKeys(cached, profiles, siteId, keyStore?.getSiteId?.())
     .find((entry) => entry.provider === 'gemini')
 
+  // 历史账号即使能列型号，也可能仍在普通组。与签发复用同一份结果，核对失败保留旧设置。
+  const bound = subscriptionsBindKeyGroups(accountService)
+  const checked = bound ? await loadManagedCliGroupListing(accountService) : null
+  assertSession()
+  if (bound && (!checked || checked.resolved.gemini.source === 'fallback')) throw new Error('暂时无法核对 Antigravity 的订阅分组，请稍后重试')
+  const changing = previous && checked && checked.resolved.gemini.group !== previous.group
   let rejection: { error: unknown; groupRejected: boolean } | null = null
-  if (previous) {
+  if (previous && !changing) {
     let models: string[] | null = null
     try {
       models = await modelService.fetchAvailableModels(previous.key, { bypassCache: true })
@@ -891,11 +1005,12 @@ async function resolveAntigravityManagedKeyInTurn(
       rejection = { error, groupRejected }
     }
     assertSession()
+    checkSubscriptionEnd(checked?.subscriptionEnds, previous.group)
     if (models) return antigravityKey(previous, models)
   }
 
   // 失效也可能是分组改名，签之前先问服务端。组列表暂不可用时沿用旧那把已确认过的组名，再没有才用出厂名。
-  const listing = await loadManagedCliGroupListing(accountService)
+  const listing = checked ?? await loadManagedCliGroupListing(accountService)
   assertSession()
   const resolved = listing?.resolved.gemini
   const identified = resolved?.source !== 'fallback' ? resolved?.group : undefined
@@ -913,15 +1028,17 @@ async function resolveAntigravityManagedKeyInTurn(
     assertSession()
   }
   // 失效的那把先从缓存里拿掉，下面重签没成也不会下次再拿它去试。照抄了限制的不拿：下一次还要靠它认出这是换组。
-  if (previous && keyStore && !limits) {
+  if (previous && keyStore && !limits && !changing) {
     await keyStore.remove(userId, previous.id).catch(() => undefined)
     assertSession()
   }
+  checkSubscriptionEnd(listing?.subscriptionEnds, group)
   const result = await accountService.provisionCliKey({ name: profile.keyName, group, ...regroupedKeyInput(limits) })
   assertSession()
   const entry: StoredManagedCliKey = { id: result.id, provider: 'gemini', group, name: result.name, key: result.key }
   if (keyStore) await cacheReplacementKey(keyStore, userId, entry, assertSession)
   const models = await modelService.fetchAvailableModels(entry.key, { bypassCache: true })
   assertSession()
+  checkSubscriptionEnd(listing?.subscriptionEnds, group)
   return antigravityKey(entry, models)
 }

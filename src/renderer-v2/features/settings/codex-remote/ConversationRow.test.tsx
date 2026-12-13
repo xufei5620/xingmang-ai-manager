@@ -45,7 +45,7 @@ describe('codex remote conversation row', () => {
     expect(text.newOptionHint).toBe('在上方选择的文件夹中开始新对话。')
     expect(text.itemHint('~/projects/demo', '11-21 18:30')).toBe('~/projects/demo · 11-21 18:30')
     expect(text.note('默认')).toBe('继续已有对话时，如对话原有权限超出遥控允许的范围，将调整为「默认」，在电脑端继续时也将保持。遥控的规则（不发送密钥和密码、回复简洁等）也将保留在该对话中。请勿在电脑端和手机端同时向同一对话发送消息。')
-    expect([text.ok, text.cancel, text.loading, text.unreadable, text.empty]).toEqual(['确定', '取消', '正在读取对话…', '无法读取对话列表，请稍后重试。', '本机暂无 Codex 对话。'])
+    expect([text.ok, text.cancel, text.loading, text.unreadable, text.empty]).toEqual(['确定', '取消', '正在读取对话…', '无法读取对话列表，请稍后重试。', '当前服务下没有可继续的 Codex 对话。请核对服务来源，或选择新对话。'])
     expect(text.unsupported).toBe('当前 Codex 版本暂不支持继续已有对话，请选择新对话。')
   })
 
@@ -53,6 +53,14 @@ describe('codex remote conversation row', () => {
     expect(row(snapshot())).toContain('<strong>手机端的对话</strong><p>新对话，将在上方文件夹中开始。</p>')
     expect(row(snapshot({ conversation: chosen }))).toContain('<p>继续「修复登录页报错」（~/projects/demo，11-21 18:30）</p>')
     expect(chooseButton(row(snapshot()))).not.toContain('disabled')
+  })
+
+  it('asks for re-selection without presenting a new conversation as already chosen', () => {
+    const pending = row(snapshot({ conversationNeedsSelection: true }))
+    expect(pending).toContain('重新选择')
+    expect(pending).toContain('未提交')
+    expect(pending).not.toContain(codexRemoteConversationText.newHint)
+    expect(chooseButton(pending)).not.toContain('disabled')
   })
 
   it('holds the choice while Codex is working on a phone message', () => {
@@ -80,7 +88,7 @@ describe('codex remote conversation row', () => {
     expect(conversationListStatus({ kind: 'loading' })).toBe('正在读取对话…')
     expect(conversationListStatus({ kind: 'failed' })).toBe('无法读取对话列表，请稍后重试。')
     expect(conversationListStatus({ kind: 'loaded', list: { supported: false } })).toBe('当前 Codex 版本暂不支持继续已有对话，请选择新对话。')
-    expect(conversationListStatus({ kind: 'loaded', list: { supported: true, items: [] } })).toBe('本机暂无 Codex 对话。')
+    expect(conversationListStatus({ kind: 'loaded', list: { supported: true, items: [] } })).toBe('当前服务下没有可继续的 Codex 对话。请核对服务来源，或选择新对话。')
     expect(conversationListStatus({ kind: 'loaded', list: { supported: true, items: [other] } })).toBeNull()
   })
 })

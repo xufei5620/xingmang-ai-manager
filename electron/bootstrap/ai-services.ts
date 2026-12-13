@@ -572,7 +572,7 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       backend: definition.backend,
       credentials: chatCredentials,
       // 对话页（含视频剪辑画分镜图）点停止、换号时，已经发出去的图跟画布一样照样收完，存进付钱那个账号的
-      // 作品库并打上「已停止，但已扣费」：钱扣了图不丢（yoyo 2026-12-09 同意「停了也收图」）。对话里那条回复不回填。
+      // 作品库并打上「停止等待后收到」，便于核对结果（yoyo 2026-12-09 同意「停了也收图」）。对话里那条回复不回填。
       finishDispatchedAfterStop: true,
       onFinishedAfterStop: (outcome) => {
         if ('error' in outcome) runtimeLog.log('warn', 'chat', 'image.after-stop.failed', '停止后继续收的图没收到', outcome)

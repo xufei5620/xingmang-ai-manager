@@ -312,7 +312,9 @@ async function readSkillConfig(skillRoot) {
   const keys = []
   const codexApiKey = typeof parsed.codexApiKey === 'string' ? parsed.codexApiKey.trim() : ''
   const apiKey = typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : ''
-  if (codexApiKey.startsWith('sk-')) keys.push({ source: 'codex', apiKey: codexApiKey })
+  const host = new URL(assertHttpsOrigin(baseUrl)).hostname
+  const historical = host === 'api.solov.cc' || host === 'api-direct.solov.cc'
+  if (!historical && codexApiKey.startsWith('sk-')) keys.push({ source: 'codex', apiKey: codexApiKey })
   if (apiKey.startsWith('sk-') && apiKey !== codexApiKey) keys.push({ source: 'image', apiKey })
   if (keys.length === 0) {
     if (parsed.unsupported === true) fail(UNSUPPORTED_ACCOUNT_MESSAGE)

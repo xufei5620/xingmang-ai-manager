@@ -41,6 +41,14 @@ const summary = summaryOf([
 const [claude, codex, grok] = summary.rows
 
 describe('per-tool usage summary', () => {
+  it('keeps sub-cent charges visible in the table and the headline', () => {
+    const small = summaryOf([key({ id: 1, name: 'xingmang-desktop-claude', unlimitedQuota: false, remainQuota: 400, usedQuota: 1600 })])
+    expect(toolUsageUsed(small.rows[0])).toBe('$0.0032')
+    expect(toolUsageRemaining(small.rows[0])).toBe('$0.0008')
+    expect(toolUsageAllowance(small.rows[0])).toBe('$0.0040')
+    expect(toolUsageHeadline(small)).toContain('$0.0032')
+  })
+
   it('splits the account total across the tools that have a managed key', () => {
     expect(summary.rows.map((row) => row.provider)).toEqual(['claude', 'codex', 'grok'])
     expect(summary.used).toBe(8)

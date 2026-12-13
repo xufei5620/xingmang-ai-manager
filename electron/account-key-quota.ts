@@ -179,7 +179,7 @@ export function isUsedUpKeyLimit(key: { remainQuota: number; unlimitedQuota: boo
   return !key.unlimitedQuota && !(key.remainQuota > 0)
 }
 
-export const inheritedKeyExpiredMessage = '原密钥已到期，本次未自动更换。如需继续使用，请再次点击，将更换为新密钥。'
+export const inheritedKeyExpiredMessage = '原密钥已到期，本次未自动更换。再次确认更换会保留原有额度限制，新密钥不设到期时间。'
 
 export interface ManagedCliKeyLimit {
   provider: ProviderId

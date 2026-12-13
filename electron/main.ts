@@ -12,6 +12,7 @@ import {
   powerMonitor,
   powerSaveBlocker,
   protocol,
+  safeStorage,
   screen,
   session,
   shell,
@@ -62,8 +63,8 @@ import { createCanvasProjectMediaIntake } from './canvas-project-media-intake'
 import { createVideoStudioToCanvasOpener } from './video-studio-to-canvas-migration'
 import { createStorageUsageService } from './storage-usage-service'
 import { launchArgumentsRelaunchedWithout } from './launch-argument-relaunch'
-import { createLoginQuietPeriod, hasLoginLaunchArgument, loginQuietPeriodMs, resolveLoginLaunch, shouldRevealInitialWindow, windowsAppUserModelId } from './login-launch'
-import { buildChatReplyQuitPrompt, buildUnfinishedRestartWorkPrompt, confirmQuitInterruptions, confirmUpdateRestart, confirmWindowsRestartWork, isRollbackInstall, resolveInstallableUpdateOnQuit, resolveInterruptibleInstallTask, waitForUpdateInstallFailure, waitForWindowsUpdateHandoff, type ChatReplyQuitPrompt, type InterruptibleInstallTask, type UnfinishedRestartWork, type UnfinishedRestartWorkPrompt } from './quit-blocking-tasks'
+import { createLoginQuietPeriod, createMainWindowReopen, hasLoginLaunchArgument, loginQuietPeriodMs, resolveLoginLaunch, shouldRevealInitialWindow, windowsAppUserModelId } from './login-launch'
+import { buildChatReplyQuitPrompt, buildUnfinishedRestartWorkPrompt, collectRestartWork, confirmQuitInterruptions, confirmUpdateRestart, watchForNewRestartWork, confirmWindowsRestartWork, isRollbackInstall, resolveInstallableUpdateOnQuit, resolveInterruptibleInstallTask, waitForUpdateInstallFailure, waitForWindowsUpdateHandoff, type ChatReplyQuitPrompt, type InterruptibleInstallTask, type UnfinishedRestartWork, type UnfinishedRestartWorkPrompt } from './quit-blocking-tasks'
 import { createUpdateInstallPrompter } from './update-install-prompt'
 import { LAUNCH_INSTALL_NOTICE_MS, QUIT_INSTALL_NOTICE_MS, buildAutoInstallNotice, canInstallUnattended, createPendingUpdateStore, decideLaunchInstall, decideQuitInstall, isBackgroundInstallFailed, isRelaunchAfterBackgroundInstall, memoizeUnattendedInstall, quitInstallPrompt, resolveDownloadedVersionToRecord, resolveLaunchInstallMode, resolveRecordToWriteAtLaunch, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, undoQuitInstallAttempt, type LaunchInstallAttempt, type LaunchInstallMode, type QuitInstallAttempt } from './auto-update-install'
 import { createWindowResponsivenessGuard } from './window-responsiveness'
@@ -118,7 +119,7 @@ import { createCanvasWindowController } from './canvas-window'
 import { resolveCodexHomeContext } from './codex-home'
 import { runCodexContextLimitsMigration } from './codex-config-migration'
 import { runClaudeDesktopModelRepair } from './claude-desktop-model-repair'
-import { claudeDesktopModelTopUpStartupDelayMs } from './claude-desktop-model-topup'
+import { scheduleClaudeDesktopStartup } from './bootstrap/claude-desktop-startup'
 import { findExecutable, isTrustedHighIntegrityExecutable, trustedCommandEnvironment } from './command-runner'
 import { CodexExtensionService, isCodexCliInstalled, sumSkillImportLeftoverSweeps } from './codex-extensions'
 import { CodexSessionsService } from './codex-sessions'
@@ -134,6 +135,7 @@ import { createAccountWorkGate } from './account-work-gate'
 import { createAccountStartupGate } from './account-startup-gate'
 import { createAccountRestoreRetry } from './account-restore-retry'
 import { ProviderExtensionService } from './provider-extensions'
+import type { McpWriteOptions } from './mcp-write'
 import { ProviderSessionsService } from './provider-sessions'
 import { guardProcessOutputStreams } from './process-stream-errors'
 import { ensureCiUserAgentMarker } from './ci-user-agent'
@@ -663,16 +665,6 @@ function resolveMainWindowUrl(theme: AppTheme): string {
   return url.toString()
 }
 
-function focusExistingWindow(): boolean {
-  const window = BrowserWindow.getAllWindows()[0]
-  if (!window || window.isDestroyed()) return false
-  if (window.isMinimized()) window.restore()
-  if (!window.isVisible()) window.show()
-  window.focus()
-  reloadIfRendererGone(window)
-  return true
-}
-
 // 崩溃询问框里选了「先不管」，界面进程就一直没回来；只把窗口叫到前面，用户看到的
 // 还是那块空白（#1061 第 12 项）。
 function reloadIfRendererGone(window: BrowserWindow): void {
@@ -946,11 +938,12 @@ process.on('uncaughtExceptionMonitor', (error) => {
 const singleInstanceDisabledForDevelopment = !app.isPackaged
   && process.env.XINGMANG_DISABLE_SINGLE_INSTANCE === '1'
 const hasSingleInstanceLock = singleInstanceDisabledForDevelopment
+  || app.hasSingleInstanceLock()
   || app.requestSingleInstanceLock()
 if (!hasSingleInstanceLock) {
   app.quit()
 } else {
-  let focusWhenWindowIsReady = false
+  const mainWindowReopen = createMainWindowReopen()
   const deepLinkInbox = createExternalDeepLinkInbox()
   let receiveDeepLink = (raw: string) => { deepLinkInbox.accept(raw) }
   for (const argument of process.argv) receiveDeepLink(argument)
@@ -975,7 +968,7 @@ if (!hasSingleInstanceLock) {
       if (hasLoginLaunchArgument(argv)) return
       // 双击的是画布项目：顶到最前面的是画布（没登录才露出主窗口，见 openPendingCanvasProjectFile）。
       if (openedCanvasProjectFile) return
-      if (!focusExistingWindow()) focusWhenWindowIsReady = true
+      mainWindowReopen.request()
     })
   }
 
@@ -992,7 +985,7 @@ if (!hasSingleInstanceLock) {
           isTrustedExecutable: (executable) => isTrustedHighIntegrityExecutable(executable, process.env),
         })
     // 客服要先分清是哪个发行版（linux-os-release.ts），检查页之外的「复制给客服」也带上。
-    const linuxSystemNameRead = linuxTrayHost ? readLinuxSystemName() : null
+    const linuxSystemNameRead = linuxTrayHost ? readLinuxSystemName().catch(() => null) : null
     let linuxSystemLabel: string | null = null
     // Mac 菜单要在建主窗口之前设上，「设置…」（⌘,）点下去时才去找主窗口；主窗口建好之前点了不做事。
     let navigateFromAppMenu: ((target: RendererNavigationTarget) => void) | null = null
@@ -1352,6 +1345,7 @@ if (!hasSingleInstanceLock) {
     }
     let readAccountSiteId: () => string = () => 'solov'
     let readExternalClientAccountId: () => string | null = () => null
+    let readExternalClientRevision = () => 0
     // Codex 有个对话太大、要客户新开对话的那条提示（codex-payload-limit.ts）：系统服务放进设置快照，下面开始盯会话记录。
     const codexPayloadNotices = createCodexPayloadNoticeBoard()
     // 客户正看着星芒时角落那张卡就够了，不另弹系统通知（同付款到账那条）。主窗口建得比这里晚，用到时才读。
@@ -1418,6 +1412,7 @@ if (!hasSingleInstanceLock) {
         status: () => readAccountSiteId() === 'solov' ? toolRouteStatusBoard.status(toolRouteController.snapshot()) : undefined,
       },
       getExternalClientAccountId: () => readExternalClientAccountId(),
+      getExternalClientRevision: () => readExternalClientRevision(),
       readCurrentManagedCliKeys: () => readCurrentManagedCliKeys(),
       readOtherManagedCliKeyAccounts: () => readOtherManagedCliKeyAccounts(),
       getToolRouteRewriteMode: () => toolRouteRewriteMode,
@@ -1427,6 +1422,17 @@ if (!hasSingleInstanceLock) {
       // 改完界面重读设置和配置：首页的线路标签、重开提示都在那里面。
       onToolRouteFollowed: () => notifyRelayRouteChanged(),
       onAntigravityFollowed: () => notifyAntigravitySettingsFollowed(),
+      antigravityProtection: { directory: managerDataDirectory, cipher: safeStorage },
+      confirmAntigravityTakeover: async () => {
+        const main = managedMainWindow
+        if (!main || main.isDestroyed()) return false
+        const answer = await dialog.showMessageBox(main, {
+          type: 'warning', title: 'Antigravity 连接设置', message: '要接管 Antigravity 的外部配置吗？',
+          detail: '桌面端和命令行共用这份配置。星芒会先在本机加密备份原网关和型号列表，再将两项改为当前账号。其他设置保留。以后可从工具卡片的更多操作中恢复原配置。请先完全退出两端。',
+          buttons: ['保留原配置', '备份并接管'], defaultId: 0, cancelId: 0,
+        })
+        return answer.response === 1 && !main.isDestroyed()
+      },
       onCodexPayloadRestart: () => notifyCodexPayload('codexPayloadSwitched', String(Date.now())),
       codexPayloadNotice: () => codexPayloadNotices.current(),
       windowsExecutionMode: windowsCliExecutionMode,
@@ -1437,8 +1443,8 @@ if (!hasSingleInstanceLock) {
       measureInstallLeftovers,
       ...(process.platform === 'win32'
         ? {
-            ensureWindowsUserPath: (directory: string) => ensureDirectoryOnWindowsUserPath(directory),
-            removeWindowsUserPath: (directory: string) => removeDirectoryFromWindowsUserPath(directory),
+            ensureWindowsUserPath: (directory: string, grok?: true) => ensureDirectoryOnWindowsUserPath(directory, { grok }),
+            removeWindowsUserPath: (directory: string) => removeDirectoryFromWindowsUserPath(directory, { grok: true }),
           }
         : {}),
       ...(process.platform === 'darwin'
@@ -1530,6 +1536,7 @@ if (!hasSingleInstanceLock) {
     const storedSettings = systemService.readStoredConfig()
     const sessionsService = new CodexSessionsService({
       ...rootedOptions.sessions,
+      getSiteId: () => readAccountSiteId(),
       managerDataDirectory: path.join(managerDataDirectory, 'sessions'),
       onRecoveryWarning: (warning) => {
         runtimeLog.log('warn', 'sessions', warning.code, warning.message, warning.detail)
@@ -1550,16 +1557,32 @@ if (!hasSingleInstanceLock) {
     const codexCliInstalled = () => isCodexCliInstalled(rootedOptions.codexExtensions.env)
     // 移除的技能都挪进同一个回收站：Codex 的，和 Claude Code、Grok CLI 的。
     const skillTrashDirectory = path.join(managerDataDirectory, 'trash', 'skills')
+    const mcpWrites: McpWriteOptions = {
+      serializeConfigWrite: systemService.serializeToolConfigWrite,
+      readMcpIdentity: () => buildAccountIdentity(accounts.getSiteId(), accountService.getSessionState().account?.userId, accountService.getSessionRevision!()),
+      confirmMcpReplacement: async (provider, name) => {
+        const owner = mainWindow
+        if (!owner || owner.isDestroyed()) return false
+        const answer = await dialog.showMessageBox(owner, {
+          type: 'warning', buttons: ['取消', '备份并替换'], defaultId: 0, cancelId: 0, noLink: true,
+          message: `替换 ${cliCatalog[provider].name} 的全局连接「${name}」？`,
+          detail: '原连接的启动方式和认证设置都会替换。星芒会先备份配置文件，替换后仍需核对连接。',
+        })
+        return answer.response === 1 && owner === mainWindow && !owner.isDestroyed()
+      },
+    }
     const extensionService = new CodexExtensionService({
       ...rootedOptions.codexExtensions,
       repositoryRoot: storedSettings.workspace,
       trashDirectory: skillTrashDirectory,
       windowsExecutionMode: windowsCliExecutionMode,
-      serializeConfigWrite: systemService.serializeToolConfigWrite,
+      ...mcpWrites,
+      codexMcpLayer: (name) => providerExtensionService.mcpLayer('codex', name),
       cliInstalled: codexCliInstalled,
     })
-    const providerExtensionService = new ProviderExtensionService({
+    const providerExtensionService: ProviderExtensionService = new ProviderExtensionService({
       ...rootedOptions.providerExtensions,
+      ...mcpWrites,
       repositoryRoot: storedSettings.workspace,
       windowsExecutionMode: windowsCliExecutionMode,
       codexCliInstalled,
@@ -1592,6 +1615,7 @@ if (!hasSingleInstanceLock) {
       readDocumentsDirectory,
       runtimeLog,
       readBillingAccountScope: () => readBillingAccountScope(),
+      sessionRevision: () => readExternalClientRevision(),
       currentBusiness: () => currentBusiness(),
       assetStore: () => assetStore,
     })
@@ -2094,11 +2118,12 @@ if (!hasSingleInstanceLock) {
         relayRouteController.ensureWatching(siteId)
         if (state.restoring) relayRouteController.ensureWatching(state.restoring.account.siteId)
         const identity = buildAccountIdentity(siteId, state.account?.userId, accounts.client.getSessionRevision!())
-        sendToMainWindow('onAccountSessionChanged', state)
+        const changed = accountIdentity.advance(identity)
+        sendToMainWindow('onAccountSessionChanged', changed ? state : { ...state, sameLogin: true })
         noteAccountChangedForVersionReport?.()
         // 换了人或退出：开票窗口关掉，上一个人的开票登录清掉；续期这类同一个人的变化它自己会略过。
         invoicePortalWindow.setAccount(invoicePortalIdentity(siteId, state))
-        if (!accountIdentity.advance(identity)) return
+        if (!changed) return
         // 只在换了人时才让加速作废在路上的请求：续期换凭据、付款后刷新也会走到这里，
         // 那时推进加速的代数会让正在查的状态报「账号已变更」，查询途中还会把正在跑的加速停掉。
         void acceleration?.onAccountChanged().catch((error) => runtimeLog.exception('network', 'acceleration.account-change.failed', error))
@@ -2210,6 +2235,7 @@ if (!hasSingleInstanceLock) {
     function externalClientOwner(siteId: string, userId: number): string {
       return JSON.stringify([siteId, userId])
     }
+    readExternalClientRevision = () => accountService.getSessionRevision!()
     readExternalClientAccountId = () => {
       const state = accountService.getSessionState()
       return state.authenticated && state.account ? externalClientOwner(accounts.getSiteId(), state.account.userId) : null
@@ -2602,7 +2628,15 @@ if (!hasSingleInstanceLock) {
         error instanceof Error ? error.message : '星芒AI Skill 默认安装失败',
       )
     })
-    const accountRestore = accounts.restoreActive()
+    // 复用迁移后、本站校验过的那次账号库读取。预热和联网恢复并行，首页共用同一轮扫描。
+    // 安静期内退出或换了账号，就把检测交给新会话，不拿旧登录触发扫描。
+    const accountRestore = accounts.restoreActive(async () => {
+      const revision = accounts.client.getSessionRevision?.()
+      await startupQuiet.whenOver()
+      if (revision !== accounts.client.getSessionRevision?.()) return
+      if (!accounts.restoringAccount() && !accounts.stalledAccount() && !accounts.client.getSessionState().authenticated) return
+      await systemService.scanSystem()
+    })
     const accountSessionReady = accountRestore.then(() => undefined).catch((error) => {
       runtimeLog.exception('account', 'session.restore.failed', error)
     })
@@ -2639,14 +2673,6 @@ if (!hasSingleInstanceLock) {
         if (cached && !latestTraySystem) { latestTraySystem = cached; applicationTray?.updateSnapshot() }
       }).catch(() => undefined)
     }
-    // 首页那遍扫描不必等窗口和启动画面：和账号恢复一起现在就跑起来，渲染层随后那次读取
-    // 直接接上它（scanSystem 同一时刻只跑一轮）。结果由那次读取照常交给托盘与日志。
-    // 只在有账号要恢复时预热：没有账号的新用户先落在欢迎页，那里本来不检测工具；而
-    // Windows 上一轮检测要起好几段 PowerShell，白跑一轮只是给欢迎页添负担。这几段
-    // 权限检查已经先异步探测再读缓存（primeTrustedWindowsMachinePath），不占主线程。
-    void startupQuiet.whenOver().then(() => vault.active()).then((saved) => {
-      if (saved) void systemService.scanSystem().catch(() => undefined)
-    }).catch(() => undefined)
     // 以前装到一半被关掉留下的下载没人认领，低配电脑的 C 盘会被它慢慢吃掉。安静期过后再
     // 等一会儿，让开机那一阵的检测先跑完，再在后台清；不弹提示，只记日志。
     void startupQuiet.whenOver().then(() => new Promise<void>((resolve) => {
@@ -2676,18 +2702,14 @@ if (!hasSingleInstanceLock) {
     void startupQuiet.whenOver().then(() => systemService.reclaimRetiredToolIntegrations?.()).catch(() => undefined)
     // 卸了星芒再装回来：卸载时收回的做完提醒、防睡和状态栏，按卸载时留下的记录补回。没登录的也补。
     void startupQuiet.whenOver().then(() => systemService.restoreCliHooksRemovedByUninstall?.()).catch(() => undefined)
-    // Claude Desktop 的型号菜单只在客户保存配置那一刻写，账号新上的型号它看不到：开机替他补进去，只加不减、默认的不动，
-    // 它开着就这次不补（external-client-route-service.ts 的 topUpClaudeDesktopModels）。要按当前账号查型号，等登录恢复完；
-    // 再等开机那一阵检测跑完。要联网一个个试，放后台，不等它。
-    void startupQuiet.whenOver().then(() => accountSessionReady).then(() => new Promise<void>((resolve) => {
-      setTimeout(resolve, claudeDesktopModelTopUpStartupDelayMs).unref()
-    })).then(() => systemService.topUpClaudeDesktopModels?.()).catch(() => undefined)
-    // Claude Desktop 的 Cowork 工作区（约 1.3 GB）国内从它官网下不动：开机检测跑完再等一会儿，替已经装着的从星芒
-    // 下载站放好（external-client-route-service.ts 的 seedClaudeDesktopWorkspace）。放过的、盘不够的不下；下载站只给
-    // 确认有余额的账号下（yoyo 2026-12-13），所以等登录恢复完再看。
-    void startupQuiet.whenOver().then(() => accountSessionReady).then(() => new Promise<void>((resolve) => {
-      setTimeout(resolve, claudeDesktopModelTopUpStartupDelayMs).unref()
-    })).then(() => systemService.seedClaudeDesktopWorkspace?.()).catch(() => undefined)
+    // 工作区预放先等登录恢复，下载时仍由存储桶核验当前账号。启动时不探测型号。
+    const stopClaudeDesktopStartup = scheduleClaudeDesktopStartup({
+      platform: process.platform,
+      quiet: startupQuiet.whenOver().then(() => accountSessionReady),
+      online: () => net.isOnline(),
+      downloadingUpdate: () => updaterService.getState().phase === 'downloading',
+      system: systemService,
+    })
     // 启动画面最多为账号恢复等 3 秒，明确断网就不等（yoyo 2026-09-22 拍板）。
     const accountStartupGate = createAccountStartupGate({
       settled: accountSessionReady,
@@ -2696,9 +2718,10 @@ if (!hasSingleInstanceLock) {
       restoringAccount: () => accounts.restoringAccount(),
     })
     // 联不上、服务维护、超时都不算登录失效：登录留在本机，隔一会儿自己再试。
+    let preparingToQuit = false
     const accountRestoreRetry = createAccountRestoreRetry({
       restore: () => accounts.restoreActive(),
-      stalled: () => accounts.stalledAccount() !== null,
+      stalled: () => !preparingToQuit && accounts.stalledAccount() !== null,
       onFailure: (error, attempt) => runtimeLog.exception('account', 'session.restore.retry-failed', error, { attempt }),
     })
     // 预算先到时界面拿到的是「正在恢复」。恢复成功会照常发一次会话变化；没恢复
@@ -2825,6 +2848,7 @@ if (!hasSingleInstanceLock) {
       applicationTray?.updateSnapshot()
     }
     const codexRemote = createCodexRemote({
+      getSiteId: () => readAccountSiteId(),
       managerDataDirectory,
       runtimeLog,
       fetch: chromiumSessionFetch(session.defaultSession),
@@ -3086,11 +3110,22 @@ if (!hasSingleInstanceLock) {
         }),
         onChanged: (event) => currentBusiness().notifyAiAssetsChanged(event),
       }),
-      openVideoProjectInCanvas: createVideoStudioToCanvasOpener({
-        projects: canvasProjects,
-        defaultProjectsDirectory: defaultCanvasProjectsDirectory,
-        openCanvasProject: (projectId) => canvasController.openProject(projectId),
-      }),
+      openVideoProjectInCanvas: (userId, input) => {
+        // 固定本次操作的站点，连失败回滚都不能经动态分发落到新站同号账号。
+        const business = currentBusiness()
+        const revision = accountService.getSessionRevision?.()
+        return createVideoStudioToCanvasOpener({
+          projects: business.canvasProjects,
+          assets: business.canvasProjectAssets,
+          isCurrent: () => {
+            const session = accountService.getSessionState()
+            return session.authenticated && session.account?.userId === userId && business === currentBusiness()
+              && revision === accountService.getSessionRevision?.()
+          },
+          defaultProjectsDirectory: defaultCanvasProjectsDirectory,
+          openCanvasProject: (projectId) => canvasController.openProject(projectId),
+        })(userId, input)
+      },
       notifyAiAssetsChanged: (event) => currentBusiness().notifyAiAssetsChanged(event),
       // 「新建画布」：主窗口左栏一键建空白项目，项目表跟画布窗口用的是同一份；画布窗口自己没有这个入口（canvas-blank-project.ts）。
       createCanvasProject: createBlankCanvasProjectCreator({ projects: canvasProjects, defaultProjectsDirectory: defaultCanvasProjectsDirectory }),
@@ -3101,6 +3136,7 @@ if (!hasSingleInstanceLock) {
         // 画图脚本的启动入口用的 Node 和画图工具登记的是同一份找法。
         resolveScriptNode: async () => (await resolveImageNode())?.executable ?? null,
         syncImageMcp: async (input) => {
+          const revision = readExternalClientRevision()
           // 电脑上没装 Node.js 时改用 Codex 桌面端自带的那份；登录和每次开机恢复登录都会走到这里重新找一遍。
           const node = await resolveImageNode()
           if (!node) return [XINGMANG_IMAGE_MCP_NO_NODE_WARNING]
@@ -3111,8 +3147,10 @@ if (!hasSingleInstanceLock) {
           // 改的是 Codex、Grok 的 config.toml 和 Claude 的 settings.json、.claude.json，和保存配置排同一队（#1061 第 1 条）。
           // 连同这一次才登记上的那几家一起交回去：首页据此说一句「画图工具已安装至…」（A4）。
           const register = async () => {
+            if (revision !== readExternalClientRevision()) throw new Error('账号已变化，请重新同步')
             const { warnings, registered } = syncXingmangImageMcpConfigs(rootedOptions.system.providerRoots, invocation, {
               codex: !input.officialCodex,
+              onGrokInstallerWrite: systemService.rememberGrokInstallerMcp,
             })
             return { warnings, registered }
           }
@@ -3128,6 +3166,7 @@ if (!hasSingleInstanceLock) {
         : {}),
     })
     quitCleanup.add('cli-hook-events', () => cliHookEvents.dispose())
+    quitCleanup.add('claude-desktop-startup', () => stopClaudeDesktopStartup())
     quitCleanup.add('keep-awake', () => {
       cliKeepAwake.dispose()
       unsubscribeInstallKeepAwakeQueue()
@@ -3181,6 +3220,7 @@ if (!hasSingleInstanceLock) {
       codexRemote.dispose()
     })
     quitCleanup.add('business-services', () => {
+      accountRestoreRetry.dispose()
       for (const business of businesses.values()) {
         business.chatService.dispose()
         business.imageService.cancelAll()
@@ -3199,15 +3239,16 @@ if (!hasSingleInstanceLock) {
     quitCleanup.add('updater', () => updaterService.dispose())
     // 问不出来也当没有：关窗直接退出、开机自启照常弹窗，窗口不会藏到看不见的地方去。
     const trayHostAvailable = linuxTrayHost ? await linuxTrayHost : true
-    if (linuxSystemNameRead) {
-      linuxSystemLabel = await linuxSystemNameRead
+    // 发行版名只用来排查问题。读得慢时先开窗，托盘能否接住窗口仍须先查清。
+    if (linuxSystemNameRead) void linuxSystemNameRead.then((label) => {
+      linuxSystemLabel = label
       runtimeLog.log('info', 'main', 'linux.desktop', trayHostAvailable ? 'Linux 桌面环境' : 'Linux 桌面环境：任务栏上没有放托盘图标的地方，关闭窗口会直接退出', {
         system: linuxSystemLabel,
         ...describeLinuxDesktopSession(process.env),
         waylandIme: linuxImeSwitches.length > 0,
         trayHost: trayHostAvailable,
       })
-    }
+    }).catch(() => undefined)
     attachTrayAvailability(() => applicationTray?.available ?? false)
     // 必须在建窗口之前写好：界面一加载就读设置，之后再改它看不见。还没读回来（起进程特别慢的电脑）
     // 这次就不管，下次打开再看；写不进去也不挡窗口，只记日志。
@@ -3302,9 +3343,13 @@ if (!hasSingleInstanceLock) {
     // 界面开着的对话框不算：从更新页点「重启并安装」时那个确认框自己就开着，所以不看 rendererBusy。
     // 打开时自动装也看这一份（launchInstallWork，O07）。
     const runningRestartWork = (): UnfinishedRestartWork[] => {
-      const running: UnfinishedRestartWork[] = [...(mainRendererRelease?.rendererWork ?? [])]
-      if ([...businesses.values()].some((business) => business.canvasImageService.hasPendingWork() || business.canvasRuns.hasActiveRuns()) || canvasController.hasActiveLocalExports()) running.push('canvas')
-      return running
+      const sites = [...businesses.values()]
+      return collectRestartWork({
+        renderer: mainRendererRelease?.rendererWork ?? [],
+        image: sites.some(business => business.imageService.hasPendingWork()),
+        canvas: sites.some(business => business.canvasImageService.hasPendingWork() || business.canvasRuns.hasActiveRuns()) || canvasController.hasActiveLocalExports(),
+        configuration: systemService.hasPendingToolConfigWrites(),
+      })
     }
     const unfinishedRestartWork = (): UnfinishedRestartWorkPrompt | null => buildUnfinishedRestartWorkPrompt(runningRestartWork())
     const confirmUnfinishedRestartWork = async (prompt: UnfinishedRestartWorkPrompt): Promise<boolean> => {
@@ -3382,7 +3427,7 @@ if (!hasSingleInstanceLock) {
         business.videoService.hasActiveRequests() || business.chatVideoService.hasActiveRequests()
       )),
       // 视频剪辑的拼片在界面里跑，主进程看不到，跟对话出字、开着的对话框一起由界面报忙闲（#1411）。
-      rendererBusy: () => mainRendererRelease?.rendererBusy === true,
+      rendererBusy: () => mainRendererRelease?.rendererBusy === true || runningRestartWork().length > 0,
       // 跳框时会把主窗口叫到最前面，点了「现在安装」付款页跟着关掉；付款窗口开着就先不问（同托盘省内存那条）。
       paymentWindowOpen: () => paymentWindow.isOpen(),
       attempted: (version) => pendingUpdateRecord.attemptedVersion === version || pendingUpdateRecord.quitAttemptedVersion === version,
@@ -3472,8 +3517,29 @@ if (!hasSingleInstanceLock) {
     }
     // 启动参数里带着的那个（双击文件把星芒拉起来的情况），和窗口建好之前 Mac 发来的 open-file。
     openPendingCanvasProjectFile()
+    const watchUpdateWork = () => watchForNewRestartWork(launchInstallWork, () => systemService.inspectInstallationQueue())
+    const retractQuitInstall = () => {
+      const undone = undoQuitInstallAttempt(pendingUpdateRecord, quitInstallAttempt)
+      quitInstallAttempt = null
+      if (!undone) return
+      pendingUpdateRecord = undone
+      runtimeLog.log('info', 'updater', 'install.quit-interrupted', '本次未交给安装器，下次打开再装')
+      void pendingUpdateStore.write(pendingUpdateRecord).catch((cause: unknown) => {
+        runtimeLog.exception('updater', 'pending.record-failed', cause)
+      })
+    }
+    const resumeAfterDeferredUpdate = () => {
+      preparingToQuit = false
+      accountRestoreRetry.schedule()
+      void codexRemote.quitAborted().catch(() => undefined)
+    }
     let trayHintShown = false
     const lifecycle = createWindowLifecycle({
+      watchUpdateWork,
+      onUpdateDeferred: () => {
+        retractQuitInstall()
+        resumeAfterDeferredUpdate()
+      },
       readPreference: () => systemService.readStoredConfig().closeBehavior ?? 'ask',
       trayAvailable: () => applicationTray?.available ?? false,
       requestCloseDecision: async () => {
@@ -3518,11 +3584,12 @@ if (!hasSingleInstanceLock) {
         // 没有安装在跑、聊天没在回复、也没有装好的更新时这里不做任何 IO，也不弹窗：关窗冒烟
         // 测试的预算就那几秒。先问会被打断的（工具在装、聊天在回复，D39），再问更新。
         if (mainWindow.isDestroyed()) return 'quit'
+        const newWork = watchUpdateWork()
         const interruption = await confirmQuitInterruptions({
           installTask: () => resolveInterruptibleInstallTask(systemService.inspectInstallationQueue()),
           confirmInstall: confirmInterruptingInstall,
-          // 跟重启装更新那一问看的是同一份（界面报上来的 rendererWork）；不看 rendererBusy，开着的对话框不算在回复。
-          chatReply: () => buildChatReplyQuitPrompt(mainRendererRelease?.rendererWork ?? []),
+          // 普通退出仍按 D39 问，菜单重开按 D10。已发出的图片即使页面不再等待，主进程也可能还在接收。
+          chatReply: () => buildChatReplyQuitPrompt(runningRestartWork(), relaunchRequested),
           // 头一问问着的时候主窗口没了，照常退出。
           confirmChatReply: async (prompt) => mainWindow.isDestroyed() || await confirmChatReplyQuit(prompt),
           log: (event, message) => runtimeLog.log('info', 'window', event, message),
@@ -3565,6 +3632,8 @@ if (!hasSingleInstanceLock) {
             runtimeLog.log('info', 'window', 'quit.update-later', `系统正在关机、重启或注销，这次不装 ${version}，下次打开再装`)
             return 'quit'
           }
+          // 在预告期间又开始了任务，退出也撤回，不能只取消安装后照样关掉窗口。
+          if (newWork()) return 'cancel'
           // 退出时同一个版本只自动装一次：授权窗被点了「否」时软件已经退了，下次打开要从
           // 这条记录认出「没装上」，不再每次退出都弹授权窗口。写不进去也照装，最多多问一次。
           // 记在等完通知之后：等的那一下系统开始关机的话，这条记录会让下次打开不再自动装。
@@ -3573,6 +3642,10 @@ if (!hasSingleInstanceLock) {
           await pendingUpdateStore.write(pendingUpdateRecord).catch((cause: unknown) => {
             runtimeLog.exception('updater', 'pending.record-failed', cause)
           })
+          if (newWork() && !lifecycle.isSystemShuttingDown) {
+            retractQuitInstall()
+            return 'cancel'
+          }
           return 'install-update'
         }
         runtimeLog.log('info', 'window', 'quit.update-downloaded', `退出前确认安装更新：${update.version ?? '版本未知'}`)
@@ -3629,7 +3702,8 @@ if (!hasSingleInstanceLock) {
         return hold
       },
       prepareToQuit: async () => {
-        accountRestoreRetry.dispose()
+        // 安装交接可能撤回。先暂停会话重试，真正退出时再销毁。
+        preparingToQuit = true
         // 这里只等两秒，没收完的由加速辅助进程在退出后接着改回（Mac 上可能还要输一次电脑密码）。2026-10-25 客户
         // 日志里打开 Codex 时自动连的那一次只有「已连接」、没有「已断开」：它是重开星芒时在这里收回的，日志里却一个字都没留。
         if (acceleration?.hasPossibleSession()) runtimeLog.log('info', 'network', 'acceleration.quit.stop', '退出前断开加速、改回网络设置')
@@ -3728,14 +3802,7 @@ if (!hasSingleInstanceLock) {
         lifecycle.noteSystemPowerOff()
         // 刚退出、自动装已经记下「试过了」，安装器还没装完（装完它会自己结束进程）：关机会把
         // 它一起结束。撤回这条记录，下次打开照常自动装；没来得及写成，就和以前一样提示上次没装上。
-        const undone = undoQuitInstallAttempt(pendingUpdateRecord, quitInstallAttempt)
-        quitInstallAttempt = null
-        if (!undone) return
-        pendingUpdateRecord = undone
-        runtimeLog.log('info', 'updater', 'install.quit-interrupted', '关机打断了退出时的安装，下次打开再装')
-        void pendingUpdateStore.write(pendingUpdateRecord).catch((cause: unknown) => {
-          runtimeLog.exception('updater', 'pending.record-failed', cause)
-        })
+        retractQuitInstall()
       }
       powerMonitor.on('shutdown', onPowerOff)
       quitCleanup.add('power-off-watch', () => { powerMonitor.off('shutdown', onPowerOff) })
@@ -3853,10 +3920,13 @@ if (!hasSingleInstanceLock) {
     // 再放行，别被当成用户关窗又问一遍「顺手装上吗」。
     updateQuitHandoff = {
       prepare: () => {
+        const newWork = watchUpdateWork()
         const preparation = lifecycle.prepareUpdateQuit()
         if (!preparation) return undefined
         runtimeLog.log('info', 'updater', 'install.quit-prepare', '安装更新前先完成退出清理')
         return preparation.then(() => {
+          // 走安装器原有的失败撤回路径，保留下好的版本，不关画布或付款页。
+          if (newWork() && !lifecycle.isSystemShuttingDown) throw new Error('有新任务开始，已暂缓安装。请等任务完成后重试。')
           // 与 quit() 一样：画布窗口会拦自己的关闭，不先放掉它，安装器发起的
           // 退出（Mac 上是先关所有窗口）会被它挡住。只关窗口、不拆画布：安装器
           // 没起来时星芒照常开着，画布还要能再打开（下面 abort 里放回来）。
@@ -3874,7 +3944,7 @@ if (!hasSingleInstanceLock) {
         if (!lifecycle.abortUpdateQuit()) return
         canvasController.resumeAfterAbortedQuit()
         // 安装器没启动起来（Windows 提权框点了「否」、包不在了）：星芒还开着，退出前跟手机说的「星芒关了」要补一句（打磨 B8）。
-        void codexRemote.quitAborted().catch(() => undefined)
+        resumeAfterDeferredUpdate()
       },
     }
     const trayAssets = path.join(app.getAppPath(), 'assets', 'brand', 'v3')
@@ -3965,12 +4035,9 @@ if (!hasSingleInstanceLock) {
     })
     // 客户回到星芒窗口：等着外部客户端退出再换线路的，看一眼退了没有（xm 三线路 C11）。
     mainWindow.on('focus', () => systemService.recheckPendingExternalRoutes?.())
-    if (focusWhenWindowIsReady) {
-      mainWindow.once('ready-to-show', () => {
-        focusWhenWindowIsReady = false
-        focusExistingWindow()
-      })
-    }
+    mainWindow.once('ready-to-show', () => {
+      mainWindowReopen.ready(showMainWindow)
+    })
     if (updaterService.getState().phase !== 'disabled') {
       const checkForUpdates = () => {
         // 已经下好一版时定时检查只看有没有比它新的（updater.ts 的 refreshDownloaded），一样新就原样留着，
@@ -3985,7 +4052,7 @@ if (!hasSingleInstanceLock) {
       periodicUpdateTimer.unref()
     }
     app.on('activate', () => {
-      showMainWindow()
+      mainWindowReopen.request()
     })
   }).catch((error) => {
     console.error('Application startup failed:', error)

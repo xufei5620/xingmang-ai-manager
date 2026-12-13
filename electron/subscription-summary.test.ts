@@ -27,6 +27,33 @@ function self(subscriptions: NewApiSubscription[], billingPreference: NewApiSubs
 const options = { now, quotaPerUnit: 500_000 }
 
 describe('resolveUsableSubscription', () => {
+  it('uses a half-open time range and never treats missing quota, stale usage or a new cycle as free credit', () => {
+    const until = new Date(now + 1000).toISOString()
+    const live = subscription({ endsAt: until })
+    expect(resolveUsableSubscription(self([live]), options)?.remainingUsd).toBe(8)
+    expect(resolveUsableSubscription(self([live]), { ...options, now: now + 1000 })).toBeNull()
+    expect(resolveUsableSubscription(self([subscription({ startedAt: until })]), options)).toBeNull()
+    for (const row of [subscription({ amountTotal: null }), subscription({ amountUsed: null }),
+      subscription({ nextResetAt: new Date(now).toISOString() }),
+      subscription({ quotaPeriods: [{ period: 'weekly', limitState: 'unknown', limit: null, used: 0, windowStartedAt: null }] })]) {
+      const result = resolveUsableSubscription(self([row], 'subscription_only'), options)
+      expect(result).toMatchObject({ remainingUsd: null, quotaUnknown: true })
+      expect(subscriptionSummaryText(result!, String, new Date(now))).toContain('待核对')
+    }
+    expect(resolveUsableSubscription(self([subscription({ amountTotal: 0 })]), options)).toMatchObject({ unlimited: true })
+    expect(resolveUsableSubscription(self([subscription()], 'wallet_first'), options)?.walletFirst).toBe(true)
+  })
+
+  it('keeps independent history-account USD windows out of wallet estimates and invalidates lapsed windows', () => {
+    const daily = { period: 'daily' as const, limit: 1, used: 0.999, limitState: 'limited' as const, windowStartedAt: new Date(now - day + 1000).toISOString() }
+    const row = subscription({ source: 'sub2api', quotaPeriods: [daily] })
+    const result = resolveUsableSubscription(self([row]), options)
+    expect(result?.remainingUsd).toBeCloseTo(0.001)
+    expect(result?.byGroup).toBe(true)
+    expect(subscriptionSummaryText(result!, amount => '$' + amount.toFixed(2), new Date(now))).not.toContain('$0.00')
+    expect(resolveUsableSubscription(self([row]), { ...options, now: now + 1000 })?.quotaUnknown).toBe(true)
+  })
+
   it('reports the remaining dollars and end date of an active new-api subscription', () => {
     const result = resolveUsableSubscription(self([subscription()]), { ...options, planNames: new Map([[7, '月卡']]) })
     expect(result).toMatchObject({ name: '月卡', remainingUsd: 8, expiringSoon: false, lowRemaining: false, subscriptionOnly: false })

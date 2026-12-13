@@ -9,7 +9,7 @@ import {
   videoStartImageLimitMessage, type ChatMessage, type ChatSettings, type Conversation,
 } from './state'
 import {
-  buildChatVideoRequest, chatVideoBilledNotice, chatVideoBusyMessage, chatVideoDetail, chatVideoDuration, chatVideoFailedMessage, chatVideoMade, chatVideoProgressText, chatVideoRetry,
+  buildChatVideoRequest, chatVideoCheckingNotice, chatVideoBusyMessage, chatVideoDetail, chatVideoDuration, chatVideoFailedMessage, chatVideoMade, chatVideoProgressText, chatVideoRetry,
   chatVideoSecondsChoices, chatVideoSecondsFor, chatVideoSource, completeChatVideo, maxParallelChatVideos, pendingChatVideos, settleChatVideo,
 } from './video'
 
@@ -207,8 +207,8 @@ describe('v2 chat video settling', () => {
     ])
   })
 
-  it('says plainly that a submitted clip cannot be stopped', () => {
-    expect(chatVideoBilledNotice).toBe('该片段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后保留在此处。')
+  it('asks the user to check the outcome without asserting a debit or a refund', () => {
+    expect(chatVideoCheckingNotice).toBe('服务端可能仍在生成视频并计费。正在查询原任务，请勿重复提交。请在作品库和用量账单核对结果。')
   })
 })
 

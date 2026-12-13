@@ -22,6 +22,7 @@ import type { CodexDesktopService } from './codex-desktop-service'
 import { type CodexDesktopGlobalStateStatus, inspectCodexDesktopGlobalState } from './codex-desktop-state'
 import { commandEnvironment, trustedCommandEnvironment } from './command-runner'
 import {
+  assertLaunchConfigCurrent,
   canLaunchManagedProvider,
   claudeForeignModelEnvKeys,
   type CodexWorkspacePermissionStatus,
@@ -58,6 +59,7 @@ import { assertTrustedElevatedCliCommand, WindowsCliLaunchError } from './window
 import { withAppendedWindowsPath } from './windows-live-path'
 import {
   claudePlatformSwitches,
+  claudeWorkspaceConflict,
   describeOverride,
   inspectWorkspaceConfigOverrides,
   launchOverrideNotice,
@@ -192,7 +194,8 @@ export function providerCommandEnvironment(
 }
 
 /**
- * 三个平台从星芒打开工具时都不交给它的变量（已知45 跟进，#1081）。只管 Claude Code 用星芒账号的时候：
+ * 三个平台从星芒打开工具时都不交给它的变量（已知45 跟进，#1081）。只管用星芒账号的时候：
+ * - Grok CLI 1.0.92 实测 GROK_HOME 会把整个配置目录换走，包括默认模型和请求地址。
  * - 检查页实测会绕开当前账号的那两个（diagnostics-override-checks.ts 的 breaksAccount）：ANTHROPIC_API_KEY 会换掉 Key，
  *   CLAUDE_CONFIG_DIR 让它整个不读星芒写的 ~/.claude。这一次不交给工具不等于改客户的电脑，他系统里的设置
  *   一个字不动，所以 Windows、Linux 和 Mac 一样不带，不再只靠检查页提示。
@@ -201,9 +204,8 @@ export function providerCommandEnvironment(
  * - 改走云厂商的那几个开关（workspace-config-overrides.ts 的 claudePlatformSwitches，#1157 第 11 条）：
  *   CLAUDE_CODE_USE_BEDROCK 这类一打开，Claude Code 连地址带登录都换成云厂商的，星芒写的 settings.json
  *   里没有同名项，盖不住它。客户给自己终端里的 Claude Code 用 Bedrock、Vertex 照旧，这里只是这一次不带。
- *   settings.json 里客户自己写的同名项不挪（那是他设的值，挪不挪要 yoyo 定）。
- * 用自己的 Claude 账号时照旧都带：这些可能就是客户自己的 Key、登录和型号（切回官方账号时星芒也把他原来的
- * ANTHROPIC_API_KEY 放回 settings.json）。ANTHROPIC_BASE_URL、ANTHROPIC_AUTH_TOKEN 盖不过 settings.json 的
+ *   用户级和项目设置中启用的后端会在打开前拦下，不改动原有设置。
+ * 用户自行启动的终端环境保持不变。ANTHROPIC_BASE_URL、ANTHROPIC_AUTH_TOKEN 盖不过 settings.json 的
  * env 段，不在里面。
  */
 const claudeRelayLaunchExcludedVariables: readonly string[] = [
@@ -214,7 +216,9 @@ const claudeRelayLaunchExcludedVariables: readonly string[] = [
 ]
 
 export function launchExcludedEnvironmentVariables(provider: ProviderId, accountMode: ProviderAccountMode): readonly string[] {
-  return provider === 'claude' && accountMode === 'relay' ? claudeRelayLaunchExcludedVariables : []
+  if (accountMode !== 'relay') return []
+  if (provider === 'grok') return ['GROK_HOME']
+  return provider === 'claude' ? claudeRelayLaunchExcludedVariables : []
 }
 
 /** 名字不分大小写：Windows 上 `anthropic_model` 和大写是同一个变量（同 providerCommandEnvironment）。 */
@@ -231,16 +235,17 @@ export function withoutEnvironmentVariables(env: NodeJS.ProcessEnv, names: reado
  * - Claude Code：没有另加的，Key、配置目录、选型号和改走云厂商的那几个三个平台一样，只在用星芒账号时去掉。
  * - Gemini CLI：同 Windows、Linux 上的 providerCommandEnvironment，星芒管的这五个不论哪种账号都不用客户 shell
  *   里的，要给的值启动时另给。
- * - Codex：CODEX_HOME 星芒每次都自己写，OPENAI_* 盖不过 config.toml。Grok 没实测过，不猜。
+ * - Codex：CODEX_HOME 星芒每次都自己写，OPENAI_* 盖不过 config.toml。
+ * - Grok CLI：和另外两个平台一样，只在用星芒账号时去掉 GROK_HOME。
  */
 export function macosShellOverrideVariables(provider: ProviderId, accountMode: ProviderAccountMode): readonly string[] {
   switch (provider) {
     case 'claude':
+    case 'grok':
       return launchExcludedEnvironmentVariables(provider, accountMode)
     case 'gemini':
       return managedGeminiVariables
     case 'codex':
-    case 'grok':
       return []
   }
 }
@@ -445,15 +450,37 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     workspace: string,
     mode: CliLaunchMode,
     resumeSessionId: string | null,
+    recheckResume?: () => Promise<void>,
   ): Promise<CliLaunchResult> {
     const nativeConfig = inspectNativeProviderConfig(provider)
     if (!canLaunchManagedProvider(nativeConfig)) {
-      throw new Error(managedProviderLaunchBlockedMessage(provider))
+      throw new Error(nativeConfig.configurationConflict ?? managedProviderLaunchBlockedMessage(provider))
     }
     assertWorkspaceDirectory(workspace, platform, '项目文件夹不存在，请重新选择')
-    // 从星芒打开的窗口读的是现在的配置：之前标的「需重开生效」说的不是它了（C19 另按「开着」算 Gemini）。
-    toolLaunchedAt.set(provider, Date.now())
-    toolRouteRestartPending.delete(provider)
+    const overrides = inspectLaunchConfigOverrides(provider, workspace, nativeConfig)
+    if (overrides.conflict) throw new Error(overrides.conflict)
+    function verifyBeforeLaunch(): void {
+      const current = inspectNativeProviderConfig(provider)
+      assertLaunchConfigCurrent(nativeConfig, current)
+      if (provider === 'claude') {
+        const { conflict } = inspectLaunchConfigOverrides(provider, workspace, current)
+        if (conflict) throw new Error(conflict)
+      }
+    }
+    // 只撤回打开前的重开提醒。终端没起来就放回去，等待期间新换的线路仍要提醒。
+    async function openTerminal<T>(start: () => Promise<T>): Promise<T> {
+      if (recheckResume) await recheckResume()
+      verifyBeforeLaunch()
+      const pending = toolRouteRestartPending.delete(provider)
+      try {
+        const result = await start()
+        toolLaunchedAt.set(provider, Date.now())
+        return result
+      } catch (error) {
+        if (pending) toolRouteRestartPending.add(provider)
+        throw error
+      }
+    }
     if (provider === 'grok') await repairGrokHooksBeforeLaunch()
 
     const definition = cliCatalog[provider]
@@ -546,7 +573,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
       }
     }
     const launchResult: CliLaunchResult = {
-      ...inspectLaunchConfigOverrides(provider, workspace, nativeConfig),
+      ...overrides,
       ...(workspaceReadOnly ? { workspaceReadOnly } : {}),
     }
     const accountMode = providerAccountMode(nativeConfig)
@@ -577,13 +604,17 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     if (!installation) throw new Error(`未检测到 ${definition.name}，请先安装`)
 
     if (platform === 'win32') {
-      let command
       try {
-        command = await resolveVerifiedCliCommand(provider, providerEnv, windowsExecutionMode)
+        const command = await resolveVerifiedCliCommand(provider, providerEnv, windowsExecutionMode, { npmExecutable: npmPath, npmGlobalRoot })
         if (windowsExecutionMode === 'trusted-only') {
           assertTrustedElevatedCliCommand(command, definition.name)
         }
-        await launchCliPowerShellForService({
+        // 提权终端的环境仍须先过滤 NODE_OPTIONS 等注入变量（I2）。UTF-8 输出只在 Windows 上补（D77）。
+        const environment = await withoutDeadLoopbackProxies(withPythonUtf8Output(interactiveTerminalEnvironment(
+          providerEnv,
+          windowsExecutionMode === 'trusted-only' ? trustedCommandEnvironment : sameUserTerminalEnvironment,
+        )), provider)
+        await openTerminal(() => launchCliPowerShellForService({
           executable: command.executable,
           argv: cliLaunchArgv(provider, command.argv, mode, {
             installedVersion: installedStatus.version,
@@ -591,17 +622,8 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
           }),
           workspace,
           title: `${definition.name} · 星芒AI`,
-          // The broker starts this terminal with Start-Process, so it inherits
-          // the elevated token. Without the trusted base, NODE_OPTIONS and the
-          // other injection variables would cross the integrity boundary and
-          // run attacker code as administrator. assertTrustedElevatedCliCommand
-          // only vets the executable path and cannot see the environment.
-          // Python 输出按 UTF-8 只在 Windows 上补（D77）：Mac、Linux 上它跟着系统语言走，那边一般本来就是 UTF-8。
-          env: await withoutDeadLoopbackProxies(withPythonUtf8Output(interactiveTerminalEnvironment(
-            providerEnv,
-            windowsExecutionMode === 'trusted-only' ? trustedCommandEnvironment : sameUserTerminalEnvironment,
-          )), provider),
-        })
+          env: environment,
+        }))
       } catch (error) {
         if (error instanceof WindowsCliLaunchError) {
           // 错误框只说原因；PowerShell 和 Node 交回来的原文记在这一条里，路径按主目录脱敏（I13）。
@@ -627,7 +649,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
           darwinStagingRetention: 'retained',
           ...(nodeDirectories.length ? { nodeDirectories } : {}),
         })
-        await launchMacosTerminalForService(buildDarwinCliLaunchPlan(
+        await openTerminal(() => launchMacosTerminalForService(buildDarwinCliLaunchPlan(
           {
             ...command,
             argv: cliLaunchArgv(provider, command.argv, mode, { installedVersion: installedStatus.version, resumeSessionId }),
@@ -635,7 +657,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
           workspace,
           withSystemCertificateTrust(providerEnv),
           macosShellOverrideVariables(provider, accountMode),
-        ))
+        )))
       } catch (error) {
         // open 交回来的退出码和原话挂在 cause 上，随这次失败一起进运行日志。窗口开了、工具没起来的，
         // 同 Windows、Linux 另记一条 terminal.failed（SH-3）。
@@ -659,7 +681,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
         provider,
       )
       const command = await resolveVerifiedCliCommand(provider, providerEnv, windowsExecutionMode)
-      const opened = await launchLinuxTerminalForService({
+      const opened = await openTerminal(() => launchLinuxTerminalForService({
         executable: command.executable,
         argv: cliLaunchArgv(provider, command.argv, mode, { installedVersion: installedStatus.version, resumeSessionId }),
         workspace,
@@ -667,7 +689,7 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
         env: environment,
         // 交给已经开着的命令窗口程序时，工具拿到的是那个程序自己的环境，上面去掉的得在脚本里再去一次。
         ...(excludedVariables.length ? { clearedEnvironmentKeys: excludedVariables } : {}),
-      })
+      }))
       runtimeLog?.log('info', 'system', 'terminal.opened', `${definition.name} 已在「${opened.terminal.label}」里打开`, {
         provider,
         terminal: opened.terminal.id,
@@ -714,14 +736,13 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
   }
 
   /**
-   * 项目文件夹里（或公司统一下发）的设置会盖过当前账号时，打开照常，只带回一句
-   * 提醒并记一条日志。只读，不动那些文件；查的过程出任何错都不能挡住打开。
+   * 只读检查项目和管理策略。Claude 可能把密钥送到别处，必须在写入信任或创建进程之前停止。
    */
   function inspectLaunchConfigOverrides(
     provider: ProviderId,
     workspace: string,
     nativeConfig: NativeConfigInspection,
-  ): CliLaunchResult {
+  ): CliLaunchResult & { conflict?: string } {
     const definition = cliCatalog[provider]
     try {
       const overrides = inspectWorkspaceConfigOverrides(provider, workspace, {
@@ -745,15 +766,17 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
           providerRoots.userHome,
         )),
       })
+      const conflict = claudeWorkspaceConflict(overrides)
+      if (conflict) return { conflict }
       const notice = launchOverrideNotice(definition.name, overrides)
       return notice ? { configOverrideNotice: notice } : {}
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
-      runtimeLog?.log('warn', 'config', 'workspace.config-override.failed', `${definition.name} 未能检查项目文件夹里的设置，将不影响打开`, {
+      runtimeLog?.log('warn', 'config', 'workspace.config-override.failed', `${definition.name} 未能检查项目文件夹里的设置`, {
         provider,
         reason: redactHomeDirectory(reason, providerRoots.userHome),
       })
-      return {}
+      return provider === 'claude' ? { conflict: '无法核对 Claude Code 的项目设置，请重新检测。' } : {}
     }
   }
 
@@ -763,9 +786,10 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     mode: CliLaunchMode = 'new',
     resumeSessionId: string | null = null,
     accountWork?: QueuedAccountWork,
+    recheckResume?: () => Promise<void>,
   ): Promise<CliLaunchResult> {
     async function launch(): Promise<CliLaunchResult> {
-      const result = await launchProviderOperation(provider, workspace, mode, resumeSessionId)
+      const result = await launchProviderOperation(provider, workspace, mode, resumeSessionId, recheckResume)
       const stored = store.read()
       const rememberedWorkspace = rememberedWorkspaceFor(stored.workspace)
       return {

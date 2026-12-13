@@ -15,9 +15,11 @@ type AppSettings = Awaited<ReturnType<V2Bridge['getSettings']>>
 type Provider = ActiveProviderId
 /**
  * installed：装好了；restart：运行环境要重启电脑才算装完；skipped：没有开始（取消、已在装或要自己下载）；
+ * unconfirmed：安装步骤已结束，最新状态未核实，只能重做检测。
+ * unchanged：主进程确认版本未变。
  * declined：客户在「改用星芒安装」确认框里点了取消，什么都没动，也不用说什么。
  */
-export type ToolInstallOutcome = 'installed' | 'restart' | 'skipped' | 'declined'
+export type ToolInstallOutcome = 'installed' | 'restart' | 'skipped' | 'declined' | 'unconfirmed' | 'unchanged'
 /** 「联系客服」卡上的几样：二维码按当前账号换，身份行和最近一次出错由 App 算好（同帮助与客服弹窗）。 */
 export interface FeedbackSupport {
   qr?: string
@@ -79,7 +81,7 @@ export type BusinessActions = {
    * 连接自检的密钥 / 分组层给出的「重新写入密钥」：复用装完工具后那条同样的重写
    * 流程（App 的 syncAfterToolInstalled），失败时把主进程的原话抛出来，页面照实显示。
    */
-  onRewriteKey?: (provider: Provider) => Promise<boolean>
+  onRewriteKey?: (provider: Provider, confirmExpiredReplacement?: true) => Promise<boolean>
   /** 哪几个工具的配置确实来自当前账号——只有它们重写得动（见 rewritableKeyProviders）。 */
   rewritableKeys?: readonly Provider[]
   /**

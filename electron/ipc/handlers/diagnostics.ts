@@ -1,6 +1,7 @@
 // 主窗口业务通道的处理器：检查页的自检、连接检查、导出诊断报告、清旧代理设置、打开文件夹、就地修复。
 // #1070 第 7 步从 ipc.ts 原样搬来：按域一个文件，ipc.ts 只管组装，各域共用的东西在 context.ts。
 import { dialog } from 'electron'
+import { parseModelTestConsent } from '../../model-test'
 import os from 'node:os'
 import { resolveStarterWorkspaceContainer } from '../../starter-workspace'
 import { cliCatalog, isActiveProviderId, type ProviderId } from '../../catalog'
@@ -51,9 +52,15 @@ export function registerDiagnosticsHandlers(ctx: IpcHandlerContext): void {
       return result
     }
   }
-  registerTrustedHandler('diagnostics:check-connection', (_event, provider: unknown) => {
+  registerTrustedHandler('diagnostics:check-connection', (_event, provider: unknown, consent: unknown) => {
     if (!isActiveProviderId(provider)) throw new Error('未知的 CLI 类型')
-    return options.diagnosticsService.checkConnection(provider).then((result) => explainRejectedManagedKey(provider, result))
+    const revision = accountService.getSessionRevision?.()
+    const result = consent === undefined ? options.diagnosticsService.checkConnection(provider)
+      : options.diagnosticsService.checkConnection(provider, parseModelTestConsent(provider, consent))
+    return result.then((value) => explainRejectedManagedKey(provider, value)).then((value) => {
+      if (revision !== accountService.getSessionRevision?.()) throw new Error('账号已变化，请重新检测。')
+      return value
+    })
   })
 
   registerTrustedHandler('diagnostics:probe-codex-responses', (_event, acknowledgeBilling: unknown, expectedAccountScope: unknown) => {
@@ -66,9 +73,10 @@ export function registerDiagnosticsHandlers(ctx: IpcHandlerContext): void {
     return options.diagnosticsService.probeCodexResponses(expectedAccountScope)
   })
 
-  registerTrustedHandler('diagnostics:check-external-connection', (_event, tool: unknown) => {
+  registerTrustedHandler('diagnostics:check-external-connection', (_event, tool: unknown, consent: unknown) => {
     if (!isActiveExternalToolId(tool)) throw new Error('未知的外部客户端类型')
-    return options.diagnosticsService.checkExternalConnection(tool)
+    return consent === undefined ? options.diagnosticsService.checkExternalConnection(tool)
+      : options.diagnosticsService.checkExternalConnection(tool, parseModelTestConsent(tool, consent))
   })
   registerTrustedHandler('diagnostics:clear-stale-proxy', () => {
     const clear = options.diagnosticsService.clearStaleProxy ?? (() => clearStaleUserProxyVariables())

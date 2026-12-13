@@ -26,7 +26,7 @@ import path from 'node:path'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import zlib from 'node:zlib'
-import { readBoundedResponseText } from './bounded-response'
+import { discardResponseBody, readBoundedResponseText } from './bounded-response'
 import { readDiskSpace, installMinimumFreeBytes, type DiskSpaceReading } from './disk-space'
 import type { ExternalClientLaunchProgress } from './external-client-contract'
 import { downloadWithResume, DownloadStalledError } from './download-retry'
@@ -828,7 +828,7 @@ export function createClaudeDesktopCodeSeeder(options: ClaudeDesktopCodeSeederOp
         maximumRedirects: 0,
       })
       if (!landing.response.ok) {
-        await landing.response.body?.cancel().catch(() => undefined)
+        discardResponseBody(landing.response.body)
         throw new Error(`npm 官方源 HTTP ${landing.response.status}`)
       }
       body = await readBoundedResponseText(landing.response, npmMetadataLimitBytes, 'npm 官方源包元数据', { guard: { signal: requestSignal } })

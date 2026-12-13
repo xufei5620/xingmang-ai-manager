@@ -659,7 +659,7 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
       return { outcome: 'switched', path: fromCcSwitch ? metadataPath : configPath, backups: saved.backups,
         ...(moved ? { moved: { from: route, apiKey } } : {}), ...(fromCcSwitch ? { fromCcSwitch: true } : {}) }
     }),
-    saveGateway: (input: ClaudeDesktopGatewayInput): Promise<ClaudeDesktopConfigResult> => serial(async () => {
+    saveGateway: (input: ClaudeDesktopGatewayInput, beforeCommit?: () => Promise<void>): Promise<ClaudeDesktopConfigResult> => serial(async () => {
       const gateway = buildClaudeDesktopGatewayConfig(input)
       assertContext()
       await options.assertUnmanaged?.()
@@ -699,6 +699,10 @@ export function createClaudeDesktopConfigService(options: ClaudeDesktopConfigOpt
       for (const plan of plans) assertWithinSizeLimit(plan.content)
       await options.assertUnmanaged?.()
       assertContext()
+      if (beforeCommit) {
+        await beforeCommit()
+        assertContext()
+      }
       const saved = commitClaudeDesktopFiles(plans, snapshots, assertContext)
       return {
         path: gatewayPath, ...saved, mode: 'local', supportsRelay: true, restartRequired: true, connectionVerified: false,

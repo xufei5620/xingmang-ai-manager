@@ -24,7 +24,7 @@ import {
   type ApplicationUrlPolicy,
 } from './canvas-protocol'
 import { resolveAllowedExternalUrl } from './security'
-import { readBoundedUtf8File } from './bounded-file'
+import { BoundedFileSizeError, readBoundedUtf8File } from './bounded-file'
 import { assertNoReparseComponents, writeAtomicSafeUtf8File } from './safe-local-data'
 import type { RelayBackendClient } from './relay-backend'
 import type { SystemService } from './system-service'
@@ -195,7 +195,7 @@ interface ActiveCanvasLocalExport {
   sessionId: string
   senderId: number
   userId: number
-  projectId?: string
+  assertCurrent(): void
   context?: CanvasProjectAssetContext
   session: AiVideoComposedWriteSession
 }
@@ -515,6 +515,8 @@ export function createCanvasWindowController(
     rendererRoot: options.canvasDistRoot,
     packagedBaseUrl: canvasPackagedBaseUrl,
   }
+  // 仅在打开画布时检查桌面构建的兼容标记。项目和启动网址不能开启导出。
+  let timelineReady = false
   const externalShell = options.externalShell ?? createExternalShellLauncher()
   const inspectRendererSandbox = options.inspectRendererSandbox ?? createLinuxRendererSandboxGate({
     platform: process.platform,
@@ -567,9 +569,31 @@ export function createCanvasWindowController(
   // 画布窗口每换上一张新页面（崩溃或卡死后的重新加载等）就加一，见 createWindow 里的 did-navigate。
   let canvasPageLoads = 0
 
+  // Returning to the same project or user must not revive a read or staging file from a previous visit.
+  const mediaScopes = new Map<number, object>()
+  function localMediaGuard(sender: IpcMainInvokeEvent['sender'], userId: number): () => void {
+    const owner = sender.id
+    const site = options.accountService.getActiveSiteId?.()
+    const scope = mediaScopes.get(owner) ?? {}
+    mediaScopes.set(owner, scope)
+    return () => {
+      if (sender.isDestroyed() || hostClosed()) throw new Error('画布窗口已关闭，请重新导出')
+      assertCanvasUserUnchanged(userId)
+      if (mediaScopes.get(owner) !== scope || site !== options.accountService.getActiveSiteId?.()) {
+        throw new Error('当前账号或画布项目已切换，请重新导出')
+      }
+    }
+  }
+
   function abortLocalExportsForSender(senderId: number): void {
     localRangeQueues.get(senderId)?.shutdown()
     localRangeQueues.delete(senderId)
+    invalidateProjectMedia(senderId)
+  }
+
+  function invalidateProjectMedia(senderId: number): void {
+    // A project change cannot reset the per-window read budget. Older reads drain under the same limit.
+    mediaScopes.delete(senderId)
     for (const [sessionId, entry] of localExportSessions) {
       if (entry.senderId !== senderId) continue
       localExportSessions.delete(sessionId)
@@ -578,11 +602,22 @@ export function createCanvasWindowController(
   }
 
   function abortAllLocalExports(): void {
+    mediaScopes.clear()
     for (const queue of localRangeQueues.values()) queue.shutdown()
     localRangeQueues.clear()
     for (const [sessionId, entry] of localExportSessions) {
       localExportSessions.delete(sessionId)
       void entry.session.abort().catch(() => undefined)
+    }
+  }
+
+  // Opening and committing are both in flight even when no writable session ID is exposed.
+  function holdLocalExport(senderId: number): () => void {
+    pendingLocalExports.set(senderId, (pendingLocalExports.get(senderId) ?? 0) + 1)
+    return () => {
+      const remaining = (pendingLocalExports.get(senderId) ?? 1) - 1
+      if (remaining <= 0) pendingLocalExports.delete(senderId)
+      else pendingLocalExports.set(senderId, remaining)
     }
   }
 
@@ -744,7 +779,15 @@ export function createCanvasWindowController(
   // 打开、新建项目要等读盘或选文件夹，这中间画布崩了、换上了新页面的话，新页面停在项目中心，
   // 不能把旧页面开的项目记到它头上：只在发起时那张页面还在时才记。
   function rememberOpenProject(ownerId: number, pageLoad: number, userId: number, projectId: string): void {
-    if (pageLoad === canvasPageLoads) activeProjects.set(ownerId, { userId, projectId })
+    if (pageLoad !== canvasPageLoads) return
+    const previous = activeProjects.get(ownerId)
+    if (previous?.projectId !== projectId || previous.userId !== userId) invalidateProjectMedia(ownerId)
+    activeProjects.set(ownerId, { userId, projectId })
+  }
+
+  function forgetActiveProject(ownerId: number): void {
+    activeProjects.delete(ownerId)
+    invalidateProjectMedia(ownerId)
   }
 
   async function activeAssetContext(ownerId: number, userId: number) {
@@ -871,8 +914,15 @@ export function createCanvasWindowController(
       : await dialog.showOpenDialog(dialogOptions)
     if (result.canceled || !result.filePaths[0]) return null
     const filePath = result.filePaths[0]
-    const content = await readBoundedUtf8File(filePath, maximumPickedFileBytes, '画布导入文件')
-    return { name: path.basename(filePath), content }
+    try {
+      const content = await readBoundedUtf8File(filePath, maximumPickedFileBytes, '画布导入文件')
+      return { name: path.basename(filePath), content }
+    } catch (error) {
+      // 普通打开会把全文发给画布。含图包只在「导入工作流」由主进程验包、预览和重映射，扩展名不授予扩大读取的权限。
+      if (!(error instanceof BoundedFileSizeError) || path.extname(filePath).toLowerCase() !== '.xingcanvas') throw error
+      if (error.size > BigInt(maximumCanvasProjectBytes)) throw new Error('文件超出 96 MiB 项目包上限，请精简素材后重新导出。')
+      throw new Error('文件超过普通工作流的 20 MiB 上限。如果是含素材的项目包，请在「更多操作」中点击「导入工作流」，选择同一文件，核对预览后导入。')
+    }
   })
 
   registerCanvasHandler(canvasHostNotifyChannel, (_event, titleInput, bodyInput) => {
@@ -1082,7 +1132,7 @@ export function createCanvasWindowController(
     await options.projects.remove(userId, projectId)
     options.projectAssets?.forgetProject(userId, projectId)
     for (const [senderId, active] of activeProjects) {
-      if (active.userId === userId && active.projectId === projectId) activeProjects.delete(senderId)
+      if (active.userId === userId && active.projectId === projectId) forgetActiveProject(senderId)
     }
     // The dialog may have stayed open a long time: look again, so a folder swapped for a link meanwhile is left alone.
     const confirmedFolder = folderToTrash ? canvasProjectFolderToTrash(folderToTrash, options.defaultProjectsDirectory?.()) : null
@@ -1108,7 +1158,7 @@ export function createCanvasWindowController(
     const updated = await options.projects.setArchived(userId, projectId, archivedInput)
     assertCanvasUserUnchanged(userId)
     const active = activeProjects.get(event.sender.id)
-    if (archivedInput && active?.userId === userId && active.projectId === projectId) activeProjects.delete(event.sender.id)
+    if (archivedInput && active?.userId === userId && active.projectId === projectId) forgetActiveProject(event.sender.id)
     return updated
   })
 
@@ -1122,7 +1172,7 @@ export function createCanvasWindowController(
     const projectId = requiredCanvasString(projectIdInput, '画布项目标识', 64)
     const active = activeProjects.get(event.sender.id)
     if (!active || active.userId !== userId || active.projectId !== projectId) return false
-    activeProjects.delete(event.sender.id)
+    forgetActiveProject(event.sender.id)
     return true
   })
 
@@ -1579,13 +1629,14 @@ export function createCanvasWindowController(
   registerCanvasHandler(canvasHostReadMediaRangeChannel, async (event, input): Promise<CanvasReadMediaRangeResult> => {
     const parsed = parseCanvasReadMediaRangeInput(input)
     const userId = authenticatedCanvasUserId()
+    const assertCurrent = localMediaGuard(event.sender, userId)
     return runLocalRangeRead(event.sender.id, async () => {
-      assertCanvasUserUnchanged(userId)
+      assertCurrent()
       const active = activeProjects.get(event.sender.id)
       const currentContext = active && active.userId === userId
         ? await options.projectAssets?.forProject(userId, active.projectId)
         : undefined
-      assertCanvasUserUnchanged(userId)
+      assertCurrent()
 
       const readFromContext = async (context: CanvasProjectAssetContext): Promise<CanvasReadMediaRangeResult> => {
         if (parsed.mediaType === 'video') {
@@ -1599,65 +1650,62 @@ export function createCanvasWindowController(
       if (currentContext) {
         try {
           const result = await readFromContext(currentContext)
-          assertCanvasUserUnchanged(userId)
+          assertCurrent()
           return result
         } catch {
+          assertCurrent()
           // 迁入工坊的视频或全局配乐可能位于账号全局作品库或其他项目，回落按当前账号定位。
         }
       }
 
       if (options.projectAssets) {
         const holder = await options.projectAssets.holderOf(userId, parsed.mediaType, parsed.assetId)
-        assertCanvasUserUnchanged(userId)
+        assertCurrent()
         const result = await readFromContext(holder)
-        assertCanvasUserUnchanged(userId)
+        assertCurrent()
         return result
       }
 
       if (parsed.mediaType === 'video') {
         if (!options.videoAssets) throw new Error('画布视频资产库未就绪')
         const result = await options.videoAssets.readOwnedRange(userId, parsed.assetId, (totalBytes) => selectCanvasClosedRange(parsed, totalBytes, 'video'))
-        assertCanvasUserUnchanged(userId)
+        assertCurrent()
         return { totalBytes: result.totalBytes, mimeType: result.asset.mimeType, bytes: result.bytes }
       }
       if (!options.audioAssets) throw new Error('画布音频资产库未就绪')
       const result = await options.audioAssets.readOwnedRange(userId, parsed.assetId, (totalBytes) => selectCanvasClosedRange(parsed, totalBytes, 'audio'))
-      assertCanvasUserUnchanged(userId)
+      assertCurrent()
       return { totalBytes: result.totalBytes, mimeType: result.asset.mimeType, bytes: result.bytes }
     })
   })
 
   registerCanvasHandler(canvasHostBeginLocalExportChannel, async (event): Promise<CanvasBeginLocalExportResult> => {
     const userId = authenticatedCanvasUserId()
+    if (!timelineReady) throw new Error('当前工坊不支持合成，请回到「分镜视频」剪辑和合成')
     const projectId = activeProjectId(event.sender.id, userId)
+    const assertCurrent = localMediaGuard(event.sender, userId)
     const context = projectId ? await options.projectAssets?.forProject(userId, projectId) : undefined
-    assertCanvasUserUnchanged(userId)
+    assertCurrent()
     const store = context?.videos ?? options.videoAssets
     if (!store) throw new Error('画布视频导出库未就绪')
     if (activeLocalExportCountForSender(event.sender.id) >= maximumCanvasLocalExportSessions) {
       throw new Error('同时进行的画布导出任务过多，请等待完成后重试')
     }
-    pendingLocalExports.set(event.sender.id, (pendingLocalExports.get(event.sender.id) ?? 0) + 1)
+    const release = holdLocalExport(event.sender.id)
     let session: AiVideoComposedWriteSession
     try {
       session = await store.beginComposedWrite(userId)
     } finally {
-      const remaining = (pendingLocalExports.get(event.sender.id) ?? 1) - 1
-      if (remaining <= 0) pendingLocalExports.delete(event.sender.id)
-      else pendingLocalExports.set(event.sender.id, remaining)
+      release()
     }
     try {
-      if (event.sender.isDestroyed() || hostClosed()) throw new Error('画布窗口已关闭，请重新导出')
-      assertCanvasUserUnchanged(userId)
-      if (projectId && activeProjects.get(event.sender.id)?.projectId !== projectId) {
-        throw new Error('当前画布项目已切换，请重新导出')
-      }
+      assertCurrent()
     } catch (error) {
       await session.abort().catch(() => undefined)
       throw error
     }
     const sessionId = randomUUID()
-    localExportSessions.set(sessionId, { sessionId, senderId: event.sender.id, userId, projectId, context, session })
+    localExportSessions.set(sessionId, { sessionId, senderId: event.sender.id, userId, assertCurrent, context, session })
     return {
       sessionId,
       maximumBytes: session.maximumBytes,
@@ -1670,17 +1718,12 @@ export function createCanvasWindowController(
     const active = localExportSessions.get(parsed.sessionId)
     if (!active || active.senderId !== event.sender.id) throw new Error('本次导出已结束，请重新导出')
     try {
-      assertCanvasUserUnchanged(active.userId)
+      active.assertCurrent()
+      const receipt = await active.session.writeChunk(parsed.position, parsed.bytes)
+      active.assertCurrent()
+      return receipt
     } catch (error) {
-      localExportSessions.delete(parsed.sessionId)
-      await active.session.abort().catch(() => undefined)
-      throw error
-    }
-    try {
-      return await active.session.writeChunk(parsed.position, parsed.bytes)
-    } catch (error) {
-      localExportSessions.delete(parsed.sessionId)
-      await active.session.abort().catch(() => undefined)
+      if (localExportSessions.delete(parsed.sessionId)) await active.session.abort().catch(() => undefined)
       throw error
     }
   })
@@ -1691,35 +1734,42 @@ export function createCanvasWindowController(
     if (!active || active.senderId !== event.sender.id) throw new Error('本次导出已结束，请重新导出')
     localExportSessions.delete(sessionId)
     try {
-      assertCanvasUserUnchanged(active.userId)
+      active.assertCurrent()
     } catch (error) {
       await active.session.abort().catch(() => undefined)
       throw error
     }
-    const asset = await active.session.finish()
-    if (active.context) {
-      await active.context.media.setSource(active.userId, asset.assetId, 'generated', undefined, { notify: false }).catch((error: unknown) => {
-        options.runtimeLog.log('warn', 'canvas', 'asset.source.persist.failed', '本地导出成片已保存，但来源信息保存失败', {
-          assetId: asset.assetId,
-          reason: error instanceof Error ? error.message : String(error),
-        })
-      })
-    }
-    options.projectAssets?.invalidateLibrarySnapshots(active.userId)
+    const release = holdLocalExport(event.sender.id)
     try {
-      options.onAssetsChanged?.({ mediaType: 'video', reason: 'created', assetId: asset.assetId })
-    } catch {
-      // 通知失败不得中断已原子落盘的成片返回。
-    }
-    return {
-      assetId: asset.assetId,
-      localUrl: asset.localUrl,
-      mimeType: asset.mimeType,
-      fileName: asset.fileName,
-      taskId: `local-export:${sessionId}`,
-      ...(asset.width !== undefined ? { width: asset.width } : {}),
-      ...(asset.height !== undefined ? { height: asset.height } : {}),
-      ...(asset.durationSeconds !== undefined ? { durationSeconds: asset.durationSeconds } : {}),
+      const asset = await active.session.finish(active.assertCurrent)
+      active.assertCurrent()
+      if (active.context) {
+        await active.context.media.setSource(active.userId, asset.assetId, 'generated', undefined, { notify: false }).catch((error: unknown) => {
+          options.runtimeLog.log('warn', 'canvas', 'asset.source.persist.failed', '本地导出成片已保存，但来源信息保存失败', {
+            assetId: asset.assetId,
+            reason: error instanceof Error ? error.message : String(error),
+          })
+        })
+      }
+      active.assertCurrent()
+      options.projectAssets?.invalidateLibrarySnapshots(active.userId)
+      try {
+        options.onAssetsChanged?.({ mediaType: 'video', reason: 'created', assetId: asset.assetId })
+      } catch {
+        // 通知失败不得中断已原子落盘的成片返回。
+      }
+      return {
+        assetId: asset.assetId,
+        localUrl: asset.localUrl,
+        mimeType: asset.mimeType,
+        fileName: asset.fileName,
+        taskId: `local-export:${sessionId}`,
+        ...(asset.width !== undefined ? { width: asset.width } : {}),
+        ...(asset.height !== undefined ? { height: asset.height } : {}),
+        ...(asset.durationSeconds !== undefined ? { durationSeconds: asset.durationSeconds } : {}),
+      }
+    } finally {
+      release()
     }
   })
 
@@ -2017,6 +2067,12 @@ export function createCanvasWindowController(
 
   async function createWindow(launch: CanvasLaunchRoute = {}): Promise<void> {
     assertCanvasDistPresent()
+    try {
+      const marker = fs.lstatSync(path.join(options.canvasDistRoot, 'desktop-timeline-v1'), { throwIfNoEntry: false })
+      timelineReady = marker?.isFile() === true && marker.size === 0
+    } catch {
+      timelineReady = false
+    }
     const sandbox = await inspectRendererSandbox()
     if (sandbox.kind !== 'sandboxed') {
       options.runtimeLog.log('error', 'canvas', 'sandbox.refused', '画布所需的系统沙箱没有生效，已拒绝打开', {
@@ -2040,6 +2096,7 @@ export function createCanvasWindowController(
       icon: path.join(app.getAppPath(), 'assets', 'brand', 'v3', 'app-icon.png'),
       webPreferences: {
         preload: path.join(__dirname, 'canvas-preload.js'),
+        additionalArguments: timelineReady ? ['--xm-canvas-timeline-v1'] : [],
         ...canvasRendererIsolation,
         devTools: !app.isPackaged,
       },

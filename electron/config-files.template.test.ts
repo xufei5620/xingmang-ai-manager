@@ -34,6 +34,7 @@ import {
   directoryFileSnapshot,
   providerRoots,
   removeTemporaryHomes,
+  catalogFixture,
   temporaryHome,
   testModels,
   uninterruptedFeatures,
@@ -792,8 +793,8 @@ describe('the global reply language Codex and Grok read', () => {
 })
 
 describe('the Codex model catalog Xingmang writes', () => {
-  const catalog = '{\n  "models": [\n    {\n      "slug": "gpt-6.1-sol"\n    }\n  ]\n}\n'
-  const otherCatalog = '{\n  "models": [\n    {\n      "slug": "gpt-6-astra"\n    }\n  ]\n}\n'
+  const catalog = catalogFixture('gpt-6.1-sol')
+  const otherCatalog = catalogFixture('gpt-6-astra')
 
   function saveCodex(roots: ReturnType<typeof providerRoots>, mode: 'reset' | 'merge', modelCatalog?: string | null, hooks = {}) {
     return saveProviderConfig('codex', 'sk-relay', testModels.codex, mode, roots, hooks, providerBaseUrls, undefined, undefined, undefined, modelCatalog)
@@ -858,6 +859,7 @@ describe('the Codex model catalog Xingmang writes', () => {
     fs.mkdirSync(roots.codexHome, { recursive: true })
     fs.writeFileSync(configPath, 'model_catalog_json = "my-models.json"\n', 'utf8')
 
+    fs.writeFileSync(path.join(roots.codexHome, 'my-models.json'), otherCatalog)
     saveCodex(roots, 'merge', catalog)
     expect(readConfig(roots).model_catalog_json).toBe('my-models.json')
     expect(fs.existsSync(codexModelCatalogPath(roots))).toBe(false)

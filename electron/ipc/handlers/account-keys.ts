@@ -53,20 +53,22 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   const {
     options, registerTrustedHandler, service, accountService, sensitiveClipboard, invalidateAccountKeyCaches,
     keyReplacements, replacementSlot, logManagedCliFailures, automaticProvisioning, explicitProvisioning,
-    backupBeforeReset, assertAccountSessionUser, revealAccountKeySecret,
+    backupBeforeReset, captureAccountRoute, revealAccountKeySecret,
   } = ctx
   // 撤销前先认出这是不是某个工具在用、又设了上限或到期时间的 Key。读不到就先不撤：
   // 撤完再想知道新 Key 该照抄什么已经无从查起。
-  const limitedManagedKey = async (userId: number, keyId: number): Promise<{ provider: ProviderId; key: AccountKey } | null> => {
+  const limitedManagedKey = async (userId: number, keyId: number, assertCurrent: () => void): Promise<{ provider: ProviderId; key: AccountKey } | null> => {
     if (!options.managedCliKeys || options.previewOnboarding) return null
     // 本机记录读坏了（#475）：分不清这是不是哪个工具在用的 Key，不能当成「不是」。
     const cachedEntries = await options.managedCliKeys.read(userId).catch(() => null)
+    assertCurrent()
     const cached = cachedEntries?.find((entry) => entry.id === keyId)
     if (cachedEntries && !cached) return null
     let key: AccountKey | null
     try {
-      key = await findAccountKeyById((query) => accountService.listKeys(query), keyId)
+      key = await findAccountKeyById((query) => { assertCurrent(); return accountService.listKeys(query) }, keyId)
     } catch (error) {
+      assertCurrent()
       if (error instanceof Error && error.message === accountKeyListTooLongMessage) throw error
       throw new Error('未能获取该密钥的额度设置，暂未撤销。请稍后重试。')
     }
@@ -83,8 +85,11 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
     return { provider: cached.provider, key }
   }
   registerTrustedHandler('account:sync-managed-cli-keys', async () => {
+    const { assertCurrent } = captureAccountRoute()
     await options.startupQuiet?.whenOver()
+    assertCurrent()
     const summary = await syncManagedCliKeySummary(automaticProvisioning, options.managedCliKeys)
+    assertCurrent()
     if (!options.xingmangAiSkill) return summary
     try {
       const skill = await syncXingmangAiSkill({
@@ -153,7 +158,8 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:configure-managed-clis', (_event, input: unknown) => {
     const parsed = parseManagedCliConfigurationInput(input)
     const configure = () => configureManagedClis(
-      parsed.intent === 'explicit' ? explicitProvisioning : automaticProvisioning,
+      parsed.confirmExpiredReplacement ? ctx.confirmedExpiryProvisioning :
+        parsed.intent === 'explicit' ? explicitProvisioning : automaticProvisioning,
       service,
       parsed.providers,
       parsed.preferredModels,
@@ -162,6 +168,7 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
       parsed.mode,
       parsed.intent,
       parsed.keepKeys,
+      parsed.subscriptionCheck,
     ).then((outcome) => {
       logManagedCliFailures(outcome)
       return outcome
@@ -169,7 +176,11 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
     // 「立即修复」（repair）也是先备份再动手，跟重置一样。
     if (parsed.mode !== 'reset' && parsed.mode !== 'repair') return configure()
     return (async () => {
-      for (const provider of parsed.providers) await backupBeforeReset(provider)
+      const { assertCurrent } = captureAccountRoute()
+      for (const provider of parsed.providers) {
+        await backupBeforeReset(provider)
+        assertCurrent()
+      }
       return configure()
     })()
   })
@@ -181,7 +192,9 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   // any failure degrades to the unmarked list, the pre-existing behavior.
   const markKeysInUse = async (page: AccountKeysPage, userId: number | undefined): Promise<AccountKeysPage> => {
     if (!userId || !options.managedCliKeys || options.previewOnboarding) return page
+    const { assertCurrent } = captureAccountRoute()
     const cached = await options.managedCliKeys.read(userId).catch(() => [])
+    assertCurrent()
     if (accountService.getSessionState().account?.userId !== userId) return page
     const inUse = new Map<number, ProviderId>()
     for (const entry of cached) {
@@ -203,16 +216,22 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:list-keys', (_event, input: unknown) => {
     const { keyword, ...query } = parseAccountKeysQuery(input)
     const userId = accountService.getSessionState().account?.userId
+    const { assertCurrent } = captureAccountRoute(userId)
     const listed = keyword
-      ? searchAccountKeys((pageQuery) => accountService.listKeys(pageQuery), keyword, query.page ?? 1, query.pageSize ?? 20)
+      ? searchAccountKeys((pageQuery) => { assertCurrent(); return accountService.listKeys(pageQuery) }, keyword, query.page ?? 1, query.pageSize ?? 20)
       : accountService.listKeys(query)
-    return listed.then((page) => markKeysInUse(page, userId))
+    return listed.then((page) => {
+      assertCurrent()
+      return markKeysInUse(page, userId)
+    })
   })
   registerTrustedHandler('account:list-groups', () => accountService.listUsableGroups())
   registerTrustedHandler('account:revoke-key', async (_event, id: unknown) => {
     const keyId = parseAccountRevokeKeyId(id)
     const userId = accountService.getSessionState().account?.userId
-    const limited = userId ? await limitedManagedKey(userId, keyId) : null
+    const { current, assertCurrent } = captureAccountRoute()
+    const limited = userId ? await limitedManagedKey(userId, keyId, assertCurrent) : null
+    assertCurrent()
     // 先落盘再撤销：撤销成功后软件随时可能被关，换新那一步要能在下次打开时照着签。
     const slot = userId && limited ? replacementSlot(userId, limited.provider) : null
     if (slot && limited) {
@@ -226,59 +245,72 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
         throw new Error('未能保存该密钥的额度设置，暂未撤销。请稍后重试。')
       }
     }
+    assertCurrent()
     try {
       await accountService.revokeKey(keyId)
     } catch (error) {
       // 撤销报错不等于没撤成：服务端可能撤了、只是回话丢了（#475）。只有在列表里
       // 还看得见这把 Key 时才确定没撤，删掉记下的限制；看不见或查不了就留着，
       // 换新时照抄，宁可多限一次也不悄悄放开。
-      if (slot) {
-        const stillThere = await findAccountKeyById((query) => accountService.listKeys(query), keyId)
+      if (slot && current()) {
+        const stillThere = await findAccountKeyById((query) => { assertCurrent(); return accountService.listKeys(query) }, keyId)
           .then((key) => key !== null, () => false)
-        if (stillThere) await keyReplacements.remove(slot).catch(() => undefined)
+        if (stillThere && current()) await keyReplacements.remove(slot).catch(() => undefined)
       }
       throw error
     }
-    if (userId) await invalidateAccountKeyCaches(userId, keyId)
+    if (userId && current()) await invalidateAccountKeyCaches(userId, keyId)
   })
   // 「启用」不动这把密钥的明文、名字和分组，本机记着的工具密钥照旧对得上，所以不清缓存
-  // （update-key 清，是因为改了分组或名字以后缓存里那条就不准了）。
+  // （update-key 只在改了分组或名字时清掉工具身份）。
   registerTrustedHandler('account:enable-key', async (_event, id: unknown) => {
     const keyId = parseAccountRevokeKeyId(id)
     if (!accountService.enableKey) throw new Error('当前账号暂不支持在此启用密钥')
     await accountService.enableKey(keyId)
   })
   registerTrustedHandler('account:copy-key', async (_event, id: unknown) => {
+    const { assertCurrent } = captureAccountRoute()
     const key = await revealAccountKeySecret(id)
+    assertCurrent()
     await sensitiveClipboard.write(key)
   })
   registerTrustedHandler('account:reveal-key', (_event, id: unknown) => revealAccountKeySecret(id))
   registerTrustedHandler('account:list-key-models', async (_event, id: unknown) => {
     const userId = accountService.getSessionState().account?.userId
     if (!userId) throw new Error('请先登录星芒账号')
+    const { assertCurrent } = captureAccountRoute(userId)
     const apiKey = await revealAccountKeySecret(id, userId)
-    assertAccountSessionUser(userId)
+    assertCurrent()
     const models = await service.fetchAvailableModels(apiKey)
-    assertAccountSessionUser(userId)
+    assertCurrent()
+    ctx.assertKeyCurrent(userId, parseAccountRevokeKeyId(id))
     return models
   })
   registerTrustedHandler('account:configure-cli-with-key', async (_event, input: unknown) => {
     const parsed = parseAccountKeyCliConfigurationInput(input)
     const userId = accountService.getSessionState().account?.userId
     if (!userId) throw new Error('请先登录星芒账号')
+    const route = captureAccountRoute(userId)
+    const assertCurrent = () => {
+      route.assertCurrent()
+      ctx.assertKeyCurrent(userId, parsed.keyId)
+    }
     const apiKey = await revealAccountKeySecret(parsed.keyId, userId)
-    assertAccountSessionUser(userId)
+    assertCurrent()
     const models = await service.fetchAvailableModels(apiKey)
-    assertAccountSessionUser(userId)
+    assertCurrent()
     if (!models.includes(parsed.model)) throw new Error('所选密钥当前不支持该模型，请重新检测')
-    if (parsed.mode === 'reset') await backupBeforeReset(parsed.provider)
+    if (parsed.mode === 'reset') {
+      await backupBeforeReset(parsed.provider)
+      assertCurrent()
+    }
     const result = await service.saveConfig({
       provider: parsed.provider,
       apiKey,
       model: parsed.model,
       mode: parsed.mode,
-    }, options.previewOnboarding, () => assertAccountSessionUser(userId), { source: 'account', automatic: false })
-    assertAccountSessionUser(userId)
+    }, options.previewOnboarding, assertCurrent, { source: 'account', automatic: false })
+    assertCurrent()
     return result
   })
   registerTrustedHandler('account:create-key', (_event, input: unknown) => (
@@ -287,8 +319,9 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:update-key', async (_event, input: unknown) => {
     const parsed = parseAccountKeyUpdateInput(input, accountService.getActiveSiteId?.() === 'solov-api')
     const userId = accountService.getSessionState().account?.userId
+    const { current } = captureAccountRoute()
     await accountService.updateKey(parsed)
-    if (userId) await invalidateAccountKeyCaches(userId, parsed.id)
+    if (userId && current()) await invalidateAccountKeyCaches(userId, parsed.id, parsed)
   })
   registerTrustedHandler('account:get-key-options', (_event, provider: unknown) => {
     // 入参校验必须同步抛出，所以这里不把整个 handler 改成 async。
@@ -296,9 +329,11 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
     // 分组在进入 resolveAccountKeyOptions 之前读好：那里从捕获账号快照到第一次
     // 落盘读取必须保持同步，中间插一次网络等待会把账号切换的判定窗口拉宽。
     return (async () => {
+      const { assertCurrent } = captureAccountRoute()
       const managedCliGroups = accountService.getSessionState().authenticated
         ? await loadManagedCliGroups(automaticProvisioning)
         : null
+      assertCurrent()
       return resolveAccountKeyOptions({ provider, systemService: service, accountService,
         managedCliKeys: options.managedCliKeys,
         chatKeyStore: options.chatKeyStore?.read ? { read: (userId) => options.chatKeyStore!.read!(userId) } : undefined,

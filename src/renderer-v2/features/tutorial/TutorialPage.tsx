@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { AppWindow, Archive, ArrowLeft, ArrowLeftRight, ArrowRight, BookOpen, Braces, CheckCircle2, ChevronLeft, Clapperboard, Clock, Clock3, Code2, Compass, Copy, CreditCard, Download, InfinityIcon, Laptop, LifeBuoy, MessageSquare, MessageSquareWarning, Package, Plug, Rocket, Search, SlidersHorizontal, Smartphone, Sparkles, Terminal, Undo2, type LucideIcon } from 'lucide-react'
 import { Button, Card, Chips, Empty, PageHead, Pill, SearchInput } from '../../ui'
 import type { BusinessActions } from '../../pages-maintenance'
 import { tutorialCategories, tutorialTopicsFor, type TutorialCategoryFilter, type TutorialTopic } from '../../registry/tutorials'
 import { useLatestRequest } from '../../latest-request'
+import { rowFocusEvent } from '../app/row-focus'
 import { currentWindowOs, type WindowOs } from '../app/window-os'
 import type { V2Page } from '../../types'
 import type { PackageSite } from '../../../../electron/package-site'
@@ -130,7 +131,7 @@ export type TutorialPageProps = Omit<BusinessActions, 'navigate'> & {
   packageSite?: PackageSite
 }
 
-export function TutorialPage({ navigate, openGuide, openHelp, topic, os, packageSite }: TutorialPageProps) {
+export function TutorialPage({ active = true, navigate, openGuide, openHelp, topic, os, packageSite }: TutorialPageProps) {
   const tutorialTopics = tutorialTopicsFor(os ?? currentWindowOs(), packageSite)
   const [view, setView] = useState(() => initialView(tutorialTopics, topic))
   const [focusExtra, setFocusExtra] = useState(() => topic?.extra ? { title: topic.extra, sequence: topic.sequence } : null)
@@ -141,7 +142,7 @@ export function TutorialPage({ navigate, openGuide, openHelp, topic, os, package
   const page = useRef<HTMLElement>(null)
   const article = useRef<HTMLElement>(null)
   const head = useRef<HTMLElement>(null)
-  const matching = tutorialTopics.filter(entry => tutorialMatchesSearch(entry, view.query))
+  const matching = useMemo(() => view.query.trim() ? tutorialTopics.filter(entry => tutorialMatchesSearch(entry, view.query)) : tutorialTopics, [tutorialTopics, view.query])
   const topics = view.category === 'all' ? matching : matching.filter(entry => entry.category === view.category)
   const current = view.open === null ? undefined : tutorialTopics.find(entry => entry.id === view.open)
   // 上一篇、下一篇在点进来的那一组里走；从别处直接打开的、或者这一篇不在当前筛选里，就在全部教程里走。
@@ -160,7 +161,8 @@ export function TutorialPage({ navigate, openGuide, openHelp, topic, os, package
 
   useEffect(() => {
     if (!topic) return
-    // The shell keeps this page mounted; each guide request must clear the old search.
+    // 指名打开时以本次请求为准，外壳不能再恢复旧文章的滚动位置。
+    page.current?.dispatchEvent(new Event(rowFocusEvent, { bubbles: true }))
     opening.current = { step: 0, focus: false }
     setView(initialView(tutorialTopics, topic))
     setFocusExtra(topic.extra ? { title: topic.extra, sequence: topic.sequence } : null)
@@ -202,47 +204,60 @@ export function TutorialPage({ navigate, openGuide, openHelp, topic, os, package
   }, [focusExtra, current?.id, searchKey])
 
   useEffect(() => {
+    if (!active) return
     setReadingStep(0)
     setHeadHidden(false)
     jumped.current = null
-    const container = scrollParent(article.current)
-    if (!current || !container) return
-    const pane = container
+    const element = article.current
+    const pane = scrollParent(element)
+    if (!current || !element || !pane) return
     const reading = current
     let frame = 0
-    function measure() {
+    let lastTop = pane.scrollTop
+    let lastHeight = pane.scrollHeight
+    function measure(scrolled: boolean) {
       frame = 0
       const header = head.current
-      if (!header) return
-      const top = pane.getBoundingClientRect().top
+      if (!header || article.current !== element || !element?.isConnected || !pane || document.visibilityState === 'hidden') return
+      const box = element.getBoundingClientRect()
+      const viewport = pane.getBoundingClientRect()
+      const top = viewport.top
+      const position = pane.scrollTop
+      // 切页共用同一个滚动区。恢复位置、窗口变大或内容重排只校准吸顶条，不算往下阅读。
+      const advanced = scrolled && position > lastTop && pane.scrollHeight === lastHeight
+      lastTop = position
+      lastHeight = pane.scrollHeight
+      if (!box.width || !box.height || !pane.clientHeight || box.bottom <= top || box.top >= viewport.bottom || getComputedStyle(element).visibility !== 'visible') return
       setHeadHidden(header.getBoundingClientRect().bottom <= top)
       const pinned = jumped.current
-      if (pinned && Math.abs(pane.scrollTop - pinned.scrollTop) < 2) {
+      if (pinned && Math.abs(position - pinned.scrollTop) < 2) {
         setReadingStep(pinned.index)
-        markRead(reading, pinned.index)
         return
       }
       jumped.current = null
-      const steps = [...(article.current?.querySelectorAll<HTMLElement>('.v2-tutorial-steps > li') ?? [])]
-      const atEnd = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 2
+      const steps = [...element.querySelectorAll<HTMLElement>('.v2-tutorial-steps > li')]
+      const atEnd = position + pane.clientHeight >= pane.scrollHeight - 2
       // 细条约 36 高，一步的开头越过细条下面一点就算读到这一步；跳过去的落点（scroll-margin-top）在这条线以内。
       const index = readingStepAt(steps.map(step => step.getBoundingClientRect().top - top), atEnd ? pane.clientHeight - 1 : 60)
       setReadingStep(index)
-      // 读到第几步，它前面那几步就算读完了；真往下滚到了底才算整篇读完，刚打开、一下都没滚时不算。
-      markRead(reading, atEnd && pane.scrollTop > 0 ? reading.steps.length : index)
+      if (advanced) markRead(reading, atEnd ? reading.steps.length : index)
     }
-    function schedule() {
-      if (!frame) frame = requestAnimationFrame(measure)
+    function schedule(event: Event) {
+      if (frame && event.type === 'scroll') return
+      if (frame) cancelAnimationFrame(frame)
+      frame = document.visibilityState === 'hidden' ? 0 : requestAnimationFrame(() => measure(event.type === 'scroll'))
     }
-    measure()
+    measure(false)
     pane.addEventListener('scroll', schedule, { passive: true })
     window.addEventListener('resize', schedule)
+    document.addEventListener('visibilitychange', schedule)
     return () => {
       if (frame) cancelAnimationFrame(frame)
       pane.removeEventListener('scroll', schedule)
       window.removeEventListener('resize', schedule)
+      document.removeEventListener('visibilitychange', schedule)
     }
-  }, [current?.id])
+  }, [active, current])
 
   useEffect(() => {
     try { window.sessionStorage.setItem(viewKey, JSON.stringify(view)) } catch { /* Reading remains usable without storage. */ }
@@ -275,11 +290,14 @@ export function TutorialPage({ navigate, openGuide, openHelp, topic, os, package
   }
 
   function jumpToStep(index: number) {
-    if (!current) return
-    document.getElementById(`tutorial-${current.id}-step-${index}`)?.scrollIntoView({ block: 'start', behavior: 'instant' })
+    if (!active || !current || document.visibilityState === 'hidden') return
+    const target = document.getElementById(`tutorial-${current.id}-step-${index}`)
+    if (!target?.offsetHeight || !article.current?.contains(target) || getComputedStyle(target).visibility !== 'visible') return
+    target.scrollIntoView({ block: 'start', behavior: 'instant' })
     const pane = scrollParent(article.current)
     jumped.current = pane ? { index, scrollTop: pane.scrollTop } : null
     setReadingStep(index)
+    markRead(current, index)
   }
 
   const support = openHelp && <Button onClick={openHelp} testId="tutorial-contact-support">联系客服</Button>

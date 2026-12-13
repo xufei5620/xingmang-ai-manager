@@ -1,8 +1,8 @@
 /* 个人中心与充值转化页专属样式：全部使用 tokens.css 语义变量，零硬编码色值。 */
 
-/* 个人中心一级导航：Apple / Stripe / Linear 风格底部星芒金滑行下划线 Tab，与页内分段控件拉开层级 */
+/* 滚动页签的金色标记留在可见区域内，和页内分段选择器区分。 */
 .v2-acct-tabs-host {
-  margin-bottom: 18px;
+  margin-bottom: 14px;
   max-width: 100%;
 }
 
@@ -17,9 +17,8 @@
   height: 40px;
   padding: 0 14px;
   border-radius: 7px 7px 0 0;
-  font-size: 13.5px;
+  font-size: var(--font-body);
   font-weight: 500;
-  letter-spacing: 0.01em;
 }
 
 .v2-acct-tabs-host > .xm-tabs > button:hover:not(:disabled):not(.is-active) {
@@ -33,11 +32,11 @@
 }
 
 .v2-acct-tabs-host > .xm-tabs > .xm-choice-indicator {
-  height: 2.5px;
-  bottom: -1px;
+  height: 3px;
+  bottom: 0;
   border-radius: 99px;
   background: var(--gold);
-  box-shadow: 0 -1px 8px var(--accent-glow);
+
 }
 
 :root.hc .v2-acct-tabs-host > .xm-tabs > .xm-choice-indicator {
@@ -227,9 +226,31 @@
   padding-bottom: 24px;
 }
 
+.v2-acct-overview h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--font-h2);
+}
+
+.v2-acct-overview h2 > svg { color: var(--text-2); flex: none; }
+.v2-acct-overview .is-focus h2 > svg { color: var(--gold-tx); }
+
+.v2-acct-overview .v2-acct-more {
+  min-height: 26px;
+  font-size: var(--font-small);
+  color: var(--gold-tx);
+}
+
+.v2-acct-overview .v2-acct-more:hover { text-decoration: underline; text-underline-offset: 3px; }
+.v2-acct-overview .v2-acct-kv { font-size: var(--font-body); font-variant-numeric: tabular-nums; }
+.v2-acct-overview .v2-acct-links { border-top: 1px solid var(--surface-divider); padding-top: 8px; }
+.v2-acct-overview .v2-acct-card:not(.is-focus) .v2-acct-note { max-width: 27em; font-size: var(--font-body); }
+.v2-acct-overview .v2-acct-week-col > span { font-size: var(--font-small-compact); }
+
 .v2-business-account .v2-acct-week-bars {
   gap: 0;
-  height: 88px;
+  height: 74px;
 }
 
 .v2-business-account .v2-acct-week-track {
@@ -241,7 +262,7 @@
 .v2-business-account .v2-acct-week-track > i {
   width: 46%;
   max-width: 16px;
-  min-height: 2px;
+  min-height: 0;
   border-radius: 4px 4px 1px 1px;
   background: color-mix(in srgb, var(--text-3) 28%, transparent);
 }

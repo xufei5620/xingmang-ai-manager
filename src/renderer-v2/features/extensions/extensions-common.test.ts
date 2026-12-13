@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { mcpCopyOffered, mcpNameTakenIn, parseHttpHeaders } from './extensions-common'
+import { submitMcpInstall, mcpCopyOffered, mcpNameTakenIn, parseHttpHeaders } from './extensions-common'
 import type { V2Bridge } from '../../types'
 
 type Snapshot = Awaited<ReturnType<V2Bridge['listProviderExtensions']>>
@@ -55,8 +55,9 @@ describe('mcpNameTakenIn', () => {
     })
     const api: Pick<V2Bridge, 'listProviderExtensions'> = { listProviderExtensions }
 
-    // Codex 不分层：项目里同名的会盖住全局那条。Grok 只看要装进去的那一层；读不到列表的 Claude Code 不拦。
-    expect(await mcpNameTakenIn(api, ['claude', 'codex', 'grok'], 'github', 'user')).toEqual(['codex'])
+    // Codex 不分层：项目里同名的会盖住全局那条。Grok 只看要装进去的那一层。任一目标读不到都不能假定为空。
+    await expect(mcpNameTakenIn(api, ['claude', 'codex', 'grok'], 'github', 'user')).rejects.toThrow('Claude Code')
+    expect(await mcpNameTakenIn(api, ['codex', 'grok'], 'github', 'user')).toEqual(['codex'])
     expect(await mcpNameTakenIn(api, ['codex', 'grok'], 'github', 'project')).toEqual(['codex', 'grok'])
     expect(await mcpNameTakenIn(api, ['grok'], 'docs', 'user')).toEqual([])
     expect(await mcpNameTakenIn(api, [], 'github', 'user')).toEqual([])
@@ -80,5 +81,22 @@ describe('mcpCopyOffered', () => {
     expect(mcpCopyOffered('claude', { ...item, operations: { ...item.operations, uninstall: false } })).toBe(false)
     expect(mcpCopyOffered('claude', { ...item, installed: false })).toBe(false)
     expect(mcpCopyOffered('claude', { ...item, kind: 'skill' })).toBe(false)
+  })
+})
+
+describe('custom connection safety', () => {
+  it('refuses stale, partial or mismatched target lists even when empty', async () => {
+    const current = snapshot('claude', [])
+    for (const result of [snapshot('codex', []), { ...current, warnings: ['MCP 配置读取失败'] },
+      { ...current, capabilities: { ...current.capabilities, mcp: { list: false, reason: '无法读取' } } }]) {
+      await expect(mcpNameTakenIn({ listProviderExtensions: async () => result }, ['claude'], 'new', 'user')).rejects.toThrow('Claude Code')
+    }
+  })
+  it('never submits a downgraded bearer or OAuth configuration', async () => {
+    const api = { addMcpServer: vi.fn(), mutateProviderExtension: vi.fn() }
+    for (const advanced of [{ bearerTokenEnvVar: 'EXAMPLE_TOKEN' }, { oauthResource: 'files' }, { oauthClientId: 'desk' }]) {
+      await expect(submitMcpInstall(api, 'claude', 'test', { type: 'http', url: 'https://example.test' }, 'user', advanced)).rejects.toThrow('认证')
+    }
+    expect(api.mutateProviderExtension).not.toHaveBeenCalled()
   })
 })

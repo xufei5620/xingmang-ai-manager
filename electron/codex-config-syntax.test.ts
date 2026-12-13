@@ -1,7 +1,7 @@
 import * as TOML from '@iarna/toml'
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { isCodexConfigBroken, salvageCodexConfigText } from './codex-config-syntax'
+import { isCodexConfigBroken, parseCodexToml, salvageCodexConfigText } from './codex-config-syntax'
 
 const relayConfig = [
   'model_provider = "XingmangAI"',
@@ -27,6 +27,24 @@ function broken(text: string): boolean {
 const unclosedHeader = 'Unexpected character, expected whitespace, . or ]'
 const missingCommaOrBracket = 'Invalid character, expected whitespace, comma (,) or close bracket (])'
 const unterminatedInline = 'Unterminated inline array'
+
+describe('parseCodexToml', () => {
+  it('accepts newer escapes only inside basic strings and keeps literal content unchanged', () => {
+    fc.assert(fc.property(fc.integer({ min: 0, max: 255 }), fc.boolean(), (byte, crlf) => {
+      const literal = '\\x' + byte.toString(16).padStart(2, '0')
+      const text = ['# }', 'item = {', '  a = "' + literal + '\\e", # }',
+        "  b = '" + literal + "\\e',", '  c = "\\\\e",', '  d = "#",', '}'].join(crlf ? '\r\n' : '\n')
+      expect(parseCodexToml(text)).toEqual({ item: { a: String.fromCharCode(byte, 27), b: literal + '\\e', c: '\\e', d: '#' } })
+    }))
+  })
+
+  it('keeps malformed escapes, unclosed keys and missing commas invalid', () => {
+    for (const text of ['m = "\\x1"', 'm = "\\xpg"', 'x = {\na=1\nb=2\n}', '[model_providers.\n']) {
+      expect(() => parseCodexToml(text)).toThrow()
+    }
+    expect(broken('[model_providers.\n')).toBe(true)
+  })
+})
 
 describe('isCodexConfigBroken', () => {
   it('accepts the config the app writes, with or without a byte order mark', () => {

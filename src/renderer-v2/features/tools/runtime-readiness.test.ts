@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { SystemSnapshot } from '../../../../electron/ipc-contract'
 import { platformCapabilitiesFor } from '../../../../electron/platform-capabilities'
-import { cliInstallStageLabel, cliNeedsNodeRuntime, cliRuntimeBlockMessage, nodeRuntimeReady, planCliInstall, prepareSharedRuntime, runtimeStageFailureMessage } from './runtime-readiness'
+import { cliInstallStageLabel, cliNeedsNodeRuntime, cliNeedsNodeToRun, cliRuntimeBlockMessage, nodeRuntimeReady, planCliInstall, prepareSharedRuntime, runtimeStageFailureMessage } from './runtime-readiness'
 
 const base = { installed: true, version: '1.0.0', path: null, installDirectory: null }
 
@@ -78,6 +78,14 @@ describe('planCliInstall', () => {
 })
 
 describe('cliNeedsNodeRuntime', () => {
+  it.each(['claude', 'codex'] as const)('only exempts an installed native %s from the run dependency', provider => {
+    const windows = platformCapabilitiesFor('win32', 'x64')
+    expect(cliNeedsNodeToRun(windows, provider, { installed: true, installSource: 'native' })).toBe(false)
+    expect(cliNeedsNodeToRun(windows, provider, { installed: false, installSource: 'native' })).toBe(true)
+    expect(cliNeedsNodeToRun(windows, provider, { installed: true, installSource: 'npm' })).toBe(true)
+    expect(cliNeedsNodeRuntime(windows, provider)).toBe(true)
+  })
+
   it('reads the platform table and treats a missing table as needing Node', () => {
     const windows = platformCapabilitiesFor('win32', 'x64')
     expect(cliNeedsNodeRuntime(windows, 'grok')).toBe(false)

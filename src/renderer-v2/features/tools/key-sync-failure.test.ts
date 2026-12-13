@@ -62,8 +62,8 @@ describe('key sync failure wording', () => {
 })
 
 describe('key sync failure for one tool', () => {
-  const offline = '当前网络不可用，已安装的工具可正常使用；联网后将自动写入密钥。'
-  const certificate = '连接星芒时被网络设备拦截，本次密钥未写入。已安装的工具可正常使用；请稍候一两分钟后点击「重新同步」，如仍失败，请切换网络（如手机热点）。'
+  const offline = '当前网络不可用。请联网后等待密钥自动同步，再确认工具连接状态。'
+  const certificate = '连接星芒时被网络设备拦截，本次密钥未写入。请稍候一两分钟后点击「重新同步」，如仍失败，请切换网络（如手机热点）。'
   function result(overrides: { failed?: Array<{ provider: 'claude' | 'codex' | 'grok'; message: string }>; networkBlocked?: boolean; networkBlockedByCertificate?: boolean } = {}) {
     return { result: { failed: [], networkBlocked: false, ...overrides } }
   }

@@ -206,6 +206,7 @@ describe('main process quit cleanup', () => {
       'usage-stats',
       'acceleration-power',
       'cli-hook-events',
+      'claude-desktop-startup',
       'keep-awake',
       'routes',
       'acceleration-notices',
@@ -250,6 +251,7 @@ describe('main process quit cleanup', () => {
       ],
       'acceleration-power': ["powerMonitor.off('suspend', onSuspend)", "powerMonitor.off('resume', onResume)"],
       'cli-hook-events': ['cliHookEvents.dispose()'],
+      'claude-desktop-startup': ['stopClaudeDesktopStartup()'],
       'keep-awake': [
         'cliKeepAwake.dispose()',
         'unsubscribeInstallKeepAwakeQueue()',
@@ -287,6 +289,7 @@ describe('main process quit cleanup', () => {
       ipc: ['unregisterIpcHandlers()'],
       'codex-remote': ['unsubscribeRemoteFeatureFollowers()', 'codexRemote.dispose()'],
       'business-services': [
+        'accountRestoreRetry.dispose()',
         'business.chatService.dispose()',
         'business.imageService.cancelAll()',
         'business.canvasImageService.cancelAll()',
@@ -439,6 +442,21 @@ describe('main process launch install', () => {
     const launchWork = variableInitializer('launchInstallWork')
     expect(launchWork).toContain('runningRestartWork()')
     expect(launchWork).toContain('paymentWindow.isOpen()')
+    const running = variableInitializer('runningRestartWork')
+    expect(running).toContain('business.imageService.hasPendingWork()')
+    expect(running).toContain('systemService.hasPendingToolConfigWrites()')
+    expect(running).toContain('canvasController.hasActiveLocalExports()')
+    expect(running).toContain('mainRendererRelease?.rendererWork')
+    expect(running).not.toContain('videoService.hasActiveRequests()')
+    const quit = variableInitializer('lifecycle')
+    const notice = quit.indexOf('QUIT_INSTALL_NOTICE_MS')
+    const record = quit.indexOf('quitInstallAttempt = {', notice)
+    expect(notice).toBeGreaterThan(0)
+    expect(record).toBeGreaterThan(notice)
+    expect(quit.slice(notice, record)).toContain('newWork()')
+    expect(quit.slice(record, quit.indexOf("return 'install-update'", record))).toContain('newWork()')
+    const handoff = source.text.slice(source.text.indexOf('updateQuitHandoff = {'))
+    expect(handoff.slice(handoff.indexOf('preparation.then'), handoff.indexOf('canvasController.suspendForQuit'))).toContain('newWork()')
     // 重启装更新前那一问读的也是这一份，两边说的「在忙」不会走样。
     expect(variableInitializer('unfinishedRestartWork')).toContain('buildUnfinishedRestartWorkPrompt(runningRestartWork())')
   })
@@ -910,5 +928,49 @@ describe('main process startup imports', () => {
     // 二维码只在扫码付款、扫码登录时画；检查页那一套只在跑检查、点「点这里就好」时用，都到那时才加载。
     expect(packages.has('qrcode')).toBe(false)
     expect(['diagnostics.ts', 'diagnostic-fixes.ts', 'diagnostics-dns-check.ts'].filter((file) => loaded.has(file))).toEqual([])
+  })
+})
+
+describe('desktop reopen and startup dependencies', () => {
+  it('warms only from the startup restore and keeps the quiet period in front of the scan', () => {
+    const text = mainSource().source.getFullText()
+    const startup = text.slice(text.indexOf('const accountRestore ='), text.indexOf('const accountStartupGate ='))
+    expect(startup).not.toContain('vault.active()')
+    expect(startup).toMatch(/accounts\.restoreActive\(async \(\) => \{[\s\S]*?await startupQuiet\.whenOver\(\)[\s\S]*?systemService\.scanSystem\(\)/)
+  })
+
+  it('defers optional desktop work behind the quiet period, active scans, installs and updates', () => {
+    const text = mainSource().source.getFullText()
+    const optional = text.slice(text.indexOf('const stopClaudeDesktopStartup ='), text.indexOf('const accountStartupGate ='))
+    expect(optional).toContain('scheduleClaudeDesktopStartup(')
+    expect(optional).toContain('quiet: startupQuiet.whenOver()')
+    // 只推迟无需登录的工作区准备，启动和会话恢复都不能触发需要付费确认的补型号。
+    expect(optional).not.toContain('sessionReady')
+    expect(text).not.toContain('topUpClaudeDesktopModels')
+    expect(text).toMatch(/createAccountStartupGate\(\{\s+settled: accountSessionReady,/)
+    expect(optional).toContain("updaterService.getState().phase === 'downloading'")
+    expect(optional).toContain('net.isOnline()')
+    expect(text).not.toContain('systemService.seedClaudeDesktopWorkspace?.()')
+  })
+
+  it('waits for tray availability but never blocks the first window on an optional distribution label', () => {
+    const text = mainSource().source.getFullText()
+    const startup = text.slice(text.indexOf('const trayHostAvailable ='), text.indexOf('const mainWindow = createWindow'))
+    expect(startup).toContain('await linuxTrayHost')
+    expect(startup).not.toContain('await linuxSystemNameRead')
+    expect(startup).toContain('linuxSystemNameRead.then')
+  })
+
+  it('reuses the early lock and targets the ready main window rather than the first secondary window', () => {
+    const { source } = mainSource()
+    const text = source.getFullText()
+    expect(text).toMatch(/app\.hasSingleInstanceLock\(\)\s*\|\| app\.requestSingleInstanceLock\(\)/)
+    expect(text).not.toContain('BrowserWindow.getAllWindows()[0]')
+    const second = text.slice(text.indexOf("app.on('second-instance'"), text.indexOf('void app.whenReady().then('))
+    expect(second).toContain('hasLoginLaunchArgument(argv)')
+    expect(second).toContain('if (openedCanvasProjectFile) return')
+    expect(second).toContain('mainWindowReopen.request()')
+    expect(text).toMatch(/mainWindow\.once\('ready-to-show', \(\) => \{\s*mainWindowReopen\.ready\(showMainWindow\)/)
+    expect(text).toMatch(/app\.on\('activate', \(\) => \{\s*mainWindowReopen\.request\(\)/)
   })
 })

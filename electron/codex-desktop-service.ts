@@ -36,6 +36,7 @@ import {
   type runCommand,
 } from './command-runner'
 import {
+  assertLaunchConfigCurrent,
   canLaunchManagedProvider,
   managedProviderLaunchBlockedMessage,
   type NativeConfigInspection,
@@ -77,7 +78,9 @@ import {
 import { macosDesktopInstallFailedMessage, macosDesktopUpdateFailedMessage } from './macos-desktop-install-failure'
 import { resolveSystemWingetExecutable, type SystemWingetResolution } from './node-runtime'
 import { describeProbeFailure } from './probe-failure'
-import { downloadWithResume, DownloadStalledError, type ResumableDownloadOptions } from './download-retry'
+import { discardResponseBody, raceAbort, readBoundedResponseText } from './bounded-response'
+import { fetchWithRedirectAllowlist } from './redirect-allowlist-fetch'
+import { downloadWithResume, DownloadStalledError, verifyDownloadedFile, type ResumableDownloadOptions } from './download-retry'
 import {
   describeDesktopBucketFallback,
   DesktopBucketIndexStaleError,
@@ -156,7 +159,6 @@ const codexDesktopOfficialLabel = 'OpenAI 官网'
 export const codexDesktopOfficialDownloadLimitMs = 10 * 60_000
 // 刚开始那半分钟速度还没稳（建连接、TCP 慢启动），不据此放弃。
 export const codexDesktopSlowDownloadGraceMs = 30_000
-const codexDesktopRedirectStatuses = new Set([301, 302, 303, 307, 308])
 // 与官方版本清单里登记的 storeProductId 是同一个（parseCodexDesktopUpdateManifest 钉住）。
 const codexDesktopStoreProductId = '9PLM9XGG6VKS'
 const codexDesktopStoreInstallTimeoutMs = 15 * 60_000
@@ -593,29 +595,16 @@ export async function fetchTrustedCodexDesktopResource(
   init: RequestInit,
   fetchImplementation: typeof fetch,
 ): Promise<Response> {
-  const original = validateCodexDesktopResourceUrl(sourceUrl, sourceUrl)
-  let current = original
-  const visited = new Set<string>()
-  for (let redirectCount = 0; redirectCount <= maximumCodexDesktopRedirects; redirectCount += 1) {
-    if (visited.has(current.href)) throw new Error('Codex Desktop 下载发生了循环重定向')
-    visited.add(current.href)
-    const response = await fetchImplementation(current.href, { ...init, redirect: 'manual' })
-    if (response.url) {
-      const responseUrl = validateCodexDesktopResourceUrl(response.url, original.href)
-      if (responseUrl.href !== current.href) {
-        throw new Error('Codex Desktop 下载绕过了受限重定向策略')
-      }
-    }
-    if (!codexDesktopRedirectStatuses.has(response.status)) return response
-    if (redirectCount === maximumCodexDesktopRedirects) {
-      throw new Error('Codex Desktop 下载重定向次数过多')
-    }
-    const location = response.headers.get('location')
-    if (!location) throw new Error('Codex Desktop 下载重定向缺少 Location')
-    await response.body?.cancel().catch(() => undefined)
-    current = validateCodexDesktopResourceUrl(new URL(location, current).href, original.href)
-  }
-  throw new Error('Codex Desktop 下载重定向次数过多')
+  return fetchWithRedirectAllowlist(sourceUrl, init, fetchImplementation, {
+    label: 'Codex Desktop 下载',
+    maximumRedirects: maximumCodexDesktopRedirects,
+    validate: candidate => validateCodexDesktopResourceUrl(candidate, sourceUrl),
+    messages: {
+      loop: 'Codex Desktop 下载发生了循环重定向',
+      bypass: 'Codex Desktop 下载绕过了受限重定向策略',
+      missingLocation: 'Codex Desktop 下载重定向缺少 Location',
+    },
+  })
 }
 
 /**
@@ -739,8 +728,9 @@ export function shouldTryCodexDesktopStoreUpdate(
  * 只认 parseCodexDesktopUpdateManifest 核得过产品 ID 和包身份的清单；8 秒超时，正文 256 KB 封顶，
  * 跳转照 fetchTrustedCodexDesktopResource 的规矩核（I10）。
  */
-export async function fetchCodexDesktopOfficialVersion(fetchImplementation: typeof fetch): Promise<string> {
+export async function fetchCodexDesktopOfficialVersion(fetchImplementation: typeof fetch, cancel?: AbortSignal): Promise<string> {
   const controller = new AbortController()
+  const signal = cancel ? AbortSignal.any([controller.signal, cancel]) : controller.signal
   const timeout = setTimeout(() => controller.abort(), 8_000)
   try {
     const response = await fetchTrustedCodexDesktopResource(codexDesktopUpdateManifestUrl, {
@@ -749,33 +739,23 @@ export async function fetchCodexDesktopOfficialVersion(fetchImplementation: type
         'Cache-Control': 'no-cache, no-store, max-age=0',
         Pragma: 'no-cache',
       },
-      signal: controller.signal,
+      signal,
     }, fetchImplementation)
-    if (!response.ok) throw new Error(`返回 HTTP ${response.status}`)
     const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
-    if (!contentType.includes('application/json')) throw new Error('返回的不是 JSON 响应')
-    const declaredLength = Number(response.headers.get('content-length'))
-    if (Number.isFinite(declaredLength) && declaredLength > 256 * 1024) {
-      throw new Error('更新清单响应过大')
+    if (!response.ok || !contentType.includes('application/json')) {
+      discardResponseBody(response.body)
+      if (!response.ok) throw new Error(`返回 HTTP ${response.status}`)
+      throw new Error('返回的不是 JSON 响应')
     }
     if (!response.body) throw new Error('更新清单没有响应正文')
-
-    const reader = response.body.getReader()
-    const chunks: Uint8Array[] = []
-    let received = 0
-    while (true) {
-      const chunk = await reader.read()
-      if (chunk.done) break
-      if (!chunk.value?.byteLength) continue
-      received += chunk.value.byteLength
-      if (received > 256 * 1024) throw new Error('更新清单响应过大')
-      chunks.push(chunk.value)
-    }
-    const manifestText = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString('utf8')
+    const manifestText = await readBoundedResponseText(response, 256 * 1024, '更新清单', {
+      guard: { signal }, oversizeMessage: '更新清单响应过大',
+    })
     const manifest = parseCodexDesktopUpdateManifest(manifestText)
     if (!manifest) throw new Error('schema、产品 ID 或包身份校验失败')
     return manifest.buildVersion
   } catch (error) {
+    cancel?.throwIfAborted()
     if (error instanceof Error && error.name === 'AbortError') throw new Error('查询超时')
     throw error
   } finally {
@@ -870,7 +850,6 @@ export async function downloadCodexDesktopPackage(
     }
     return { transferred: download.size, total, sha256Base64: download.sha256.toString('base64') }
   } catch (error) {
-    await fs.promises.rm(destination, { force: true }).catch(() => undefined)
     // 取消和超时都会中止这次请求，但用户看到的原因必须分得开：靠 cancelSignal
     // 判断，而不是把两者都说成「下载超时」。reason 兜一层：本函数是导出的，调用方
     // 给的信号不一定带 reason，少了这一层就会 throw undefined。
@@ -962,7 +941,7 @@ export async function downloadCodexDesktopOfficialPackage(
   let version = options.knownVersion
   if (!version) {
     try {
-      version = await fetchCodexDesktopOfficialVersion(fetchImplementation)
+      version = await fetchCodexDesktopOfficialVersion(fetchImplementation, signal)
     } catch (error) {
       signal?.throwIfAborted()
       const detail = error instanceof Error ? error.message : String(error)
@@ -987,17 +966,15 @@ export async function downloadCodexDesktopOfficialPackage(
     signal,
     options.resumeOptions,
   )
-  try {
+  return verifyDownloadedFile(destination, async () => {
     signal?.throwIfAborted()
     options.onValidating?.()
     const metadata = await (options.inspectPackage ?? inspectCodexDesktopPackageFile)(destination)
+    signal?.throwIfAborted()
     const validationError = codexDesktopPackageValidationError(metadata, expectedVersion, architecture)
     if (validationError) throw new Error(validationError)
     return { status: 'downloaded', version: metadata.version, download }
-  } catch (error) {
-    await fs.promises.rm(destination, { force: true }).catch(() => undefined)
-    throw error
-  }
+  })
 }
 
 export interface CodexDesktopBucketDownloadOptions {
@@ -1060,20 +1037,18 @@ export async function downloadCodexDesktopBucketPackage(
       ? noCodexDesktopAlternativeSpeed
       : (probeSignal) => measureCodexDesktopOfficialSpeed(architecture, fetchImplementation, probeSignal),
   })
-  try {
+  return verifyDownloadedFile(destination, async () => {
     signal?.throwIfAborted()
     options.onValidating?.()
     const metadata = await (options.inspectPackage ?? inspectCodexDesktopPackageFile)(destination)
+    signal?.throwIfAborted()
     const validationError = codexDesktopPackageValidationError(metadata, release.version, architecture)
     if (validationError) throw new Error(validationError)
     if (metadata.version !== release.version) {
       throw new Error(`安装包版本 ${metadata.version} 与存储桶清单版本 ${release.version} 不一致`)
     }
     return { status: 'downloaded', version: metadata.version, download }
-  } catch (error) {
-    await fs.promises.rm(destination, { force: true }).catch(() => undefined)
-    throw error
-  }
+  })
 }
 
 /**
@@ -2672,7 +2647,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     codexDesktopManifestProbePromise = null
   }
 
-  async function inspectCodexDesktopManifestBundle(): Promise<DesktopManifestProbeBundle> {
+  async function inspectCodexDesktopManifestBundle(knownBucketVersion?: string): Promise<DesktopManifestProbeBundle> {
     if (codexDesktopManifestCache && codexDesktopManifestCache.expiresAt > Date.now()) {
       return codexDesktopManifestCache.value
     }
@@ -2707,7 +2682,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       const architecture = process.arch
       const [officialResult, bucketResult] = await Promise.allSettled([
         fetchCodexDesktopOfficialVersion(downloadFetch),
-        readCodexDesktopBucketVersion(architecture),
+        knownBucketVersion ?? readCodexDesktopBucketVersion(architecture),
       ])
       const { bundle, failed } = buildCodexDesktopManifestBundle(officialResult, bucketResult, checkedAt)
       if (generation === codexDesktopManifestGeneration) {
@@ -3295,6 +3270,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         message: event.message,
       }),
       ...(signal ? { signal } : {}),
+      onInstallStarting: () => cancellation?.seal(codexDesktopInstallSealReason),
       ...(detectionUnfinished
         ? { detectionUnfinished: { message: codexDesktopDetectionUnfinishedMessage, rejectedPaths: current?.rejectedPaths ?? [] } }
         : {}),
@@ -3302,6 +3278,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       ...(bucketDownloads ? { bucket: bucketDownloads } : {}),
       withVendorDownloadRoute: withDownloadRoute,
     })
+    cancellation?.throwIfCancelled()
     sendCodexDesktopInstallProgress(target, {
       phase: 'completed',
       percent: 100,
@@ -3423,7 +3400,9 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     if (bucketResult) return bucketResult
     cancellation?.throwIfCancelled()
     invalidateCodexDesktopManifestCache()
-    const manifestBundle = await inspectCodexDesktopManifestBundle()
+    // Reuse only a version already read from the fresh, validated index in this install.
+    const probe = inspectCodexDesktopManifestBundle(attempt.bucketVersion)
+    const manifestBundle = await (cancellation ? raceAbort(probe, cancellation.signal) : probe)
     cancellation?.throwIfCancelled()
     if (attempt.storeUnavailable) {
       // 商店、官网离线安装包、过期的存储桶的先后不变；只是这台电脑根本没有商店，空等那一步没有意义。
@@ -3727,8 +3706,11 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       throw new Error('macOS 不支持重启 Codex，请使用打开操作唤起现有应用')
     }
     const nativeConfig = inspectNativeProviderConfig('codex')
+    function verifyBeforeLaunch(): void {
+      assertLaunchConfigCurrent(nativeConfig, inspectNativeProviderConfig('codex'))
+    }
     if (!canLaunchManagedProvider(nativeConfig)) {
-      throw new Error(managedProviderLaunchBlockedMessage('codex'))
+      throw new Error(nativeConfig.configurationConflict ?? managedProviderLaunchBlockedMessage('codex'))
     }
     if (platform === 'darwin') {
       // Desktop ships its own runtime. Requiring `codex app` here blocks a
@@ -3747,6 +3729,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       const startupRoute = await prepareStartupBeforeLaunch(!desktopApp.running)
       const appArguments = startupRoute.kind === 'none' ? [] : [formatCodexStartupMacArgument(startupRoute.hostResolverRules)]
       try {
+        verifyBeforeLaunch()
         await executeCommand(buildMacosCodexAppLaunchPlan(desktopApp.path, workspace, codexEnv.CODEX_HOME, appArguments), {
           ...(workspace === null ? {} : { cwd: workspace }),
           env: trustedCommandEnvironment(codexEnv),
@@ -3806,6 +3789,13 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
     const shouldInjectChinese = Boolean(launchOptions.injectChinese)
       && needsFreshActivation
     const startupRoute = await prepareStartupBeforeLaunch(needsFreshActivation, shouldInjectChinese, desktopApp.version)
+    // 等待加速期间换过来源时，不能关掉旧窗口，也不能回退到另一种启动方式。
+    try {
+      verifyBeforeLaunch()
+    } catch (error) {
+      if (startupRoute.kind === 'tunnel') startupRoute.release()
+      throw error
+    }
     const startupArguments = startupRoute.kind === 'none'
       ? ''
       : formatCodexStartupWindowsArgument(startupRoute.hostResolverRules)
@@ -3873,6 +3863,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       workspaceLaunchDelivered = true
     }
     const launchFresh = async (): Promise<void> => {
+      verifyBeforeLaunch()
       try {
         await launchWithWorkspace()
       } catch (error) {
@@ -3884,6 +3875,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         // activation works. Do not retry the URL through Explorer: that is
         // precisely the path which can open the workspace as a folder.
         console.warn(`[codex-launch] 工作区参数激活不可用，回退 AppsFolder：${message}`)
+        verifyBeforeLaunch()
         await launchWithExplorer()
       }
     }
@@ -3898,6 +3890,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
       try {
         if (shouldInjectChinese) {
           cdpPort = await getAvailableLoopbackPort()
+          verifyBeforeLaunch()
           activationProcessId = await activateCodexDesktopWithCdp(desktopAppPath, cdpPort, undefined, startupArguments)
           cdpActivationProcessId = activationProcessId
           // CDP activation starts a fresh Electron process. The official
@@ -3907,6 +3900,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
           // Same two-step activation as the CDP path (#976 verified the flag
           // on this route): the first activation starts the process with the
           // startup argument, the deep link then attaches the workspace.
+          verifyBeforeLaunch()
           activationProcessId = await activateCodexDesktop(desktopAppPath, startupArguments)
           await launchFresh()
         } else {

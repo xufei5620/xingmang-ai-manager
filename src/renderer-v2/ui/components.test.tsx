@@ -4,6 +4,7 @@ import { Search } from 'lucide-react';
 import { enqueueToast, ToastProvider } from './feedback';
 import { AnimatedMoney, AnimatePresence, MotionRoot, m } from './index';
 import { Button, Card, Chips, ChoiceMenu, Input, Menu, Notice, Pill, Progress, Segment, ShinyText, Slider, Switch, Tabs, Toast, ToolRow, toastDurationMs } from './components';
+import { siAlipay, siGit, siNodedotjs, siNpm, siPython, siStripe, siWechat } from 'simple-icons';
 import { BrandIcon } from './brand';
 import { GeminiIcon } from './vendor-icons';
 import { chatModelVendor, chatModelVendors } from '../features/chat/state';
@@ -184,4 +185,13 @@ describe('renderer-v2 component contract', () => {
     const quiet = renderToStaticMarkup(<ShinyText active={false}>已就绪</ShinyText>);
     expect(quiet).toBe('<span class="xm-shiny-text">已就绪</span>');
   });
+});
+
+it('keeps the exact upstream path, title and colour of each synchronous runtime and payment mark', () => {
+  for (const [tool, icon] of Object.entries({ node: siNodedotjs, npm: siNpm, python: siPython, git: siGit, stripe: siStripe, alipay: siAlipay, wechat: siWechat })) {
+    const markup = renderToStaticMarkup(<BrandIcon tool={tool} />);
+    expect(markup).toContain(`aria-label="${icon.title}"`);
+    expect(markup).toContain(`fill="#${icon.hex}"`);
+    expect(markup).toContain(`<path d="${icon.path}"`);
+  }
 });

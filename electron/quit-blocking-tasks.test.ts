@@ -15,6 +15,7 @@ import {
   resolveInterruptibleInstallTask,
   waitForUpdateInstallFailure,
   waitForWindowsUpdateHandoff,
+  watchForNewRestartWork,
   type ChatReplyQuitPrompt,
   type InterruptibleInstallTask,
   type QuitInterruptionConfirmation,
@@ -152,6 +153,24 @@ function updateSnapshot(overrides: Partial<UpdateSnapshot> = {}): UpdateSnapshot
 }
 
 describe('unfinished work before restarting to install an update', () => {
+  it('only holds the handoff for work that started after the choice, including a queued install', () => {
+    const work: Array<'image' | 'payment' | 'configuration'> = ['image']
+    const queue = { activeKeys: ['cli:install:claude'], pendingKeys: [] as string[] }
+    for (const kind of ['payment', 'configuration'] as const) {
+      const started = watchForNewRestartWork(() => work, () => queue)
+      expect(started()).toBe(false)
+      work.push(kind)
+      expect(started()).toBe(true)
+      work.pop()
+      expect(started()).toBe(false)
+    }
+    const started = watchForNewRestartWork(() => work, () => queue)
+    queue.pendingKeys.push('cli:launch:codex')
+    expect(started()).toBe(false)
+    queue.pendingKeys.push('cli:install:codex')
+    expect(started()).toBe(true)
+  })
+
   it('says nothing when none of the listed work is running', () => {
     expect(buildUnfinishedRestartWorkPrompt([])).toBeNull()
   })

@@ -402,6 +402,10 @@ describe('Codex relay model catalog', () => {
     expect(parseCodexModelCatalog(codexModelCatalogContent(old)).rejected).toEqual([])
     const current = fitCodexModelCatalogToCli(offered, { installed: true, version: 'codex-cli 0.177.3' }, bundled)!
     expect((current.models[0].supported_reasoning_levels as Array<{ effort: string }>).map((level) => level.effort)).toContain('persistent')
+    const six = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+    expect((astra.supported_reasoning_levels as Array<{ effort: string }>).map(level => level.effort)).toEqual(six)
+    expect((current.models[0].supported_reasoning_levels as Array<{ effort: string }>).map(level => level.effort)).toEqual([...six, 'persistent'])
+    expect(current.models[0].default_reasoning_level).toBe('low')
   })
 
   it('keeps the catalog as it is when there is no Codex CLI or its version cannot be read', () => {

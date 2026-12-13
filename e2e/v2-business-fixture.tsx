@@ -14,7 +14,7 @@ import type {
 import type { AccountPaymentWindowTerminalEvent, AccountSubscriptionPlan, FeedbackMessageCopyRequest, ProviderId } from '../electron/ipc-contract'
 import { usageDetailFixture } from '../src/renderer-v2/testing/usage-fixture'
 import { platformCapabilitiesFor } from '../electron/platform-capabilities'
-import { accountKeyEnableExpiredMessage } from '../electron/account-key-quota'
+import { accountKeyEnableExpiredMessage, inheritedKeyExpiredMessage } from '../electron/account-key-quota'
 import { KeyRewriteSkippedError } from '../src/renderer-v2/features/tools/account-bootstrap'
 import { settingsPageAlias } from '../src/renderer-v2/registry/pages'
 import { settingsItems } from '../src/renderer-v2/registry/business'
@@ -720,14 +720,19 @@ const key = {
 // 撤销工具在用的 Key：keyInUse 让那把 Test key 标成 Claude Code 在用；
 // replaceFails=N 让自动换新的前 N 次失败，好看到「重新更换」那条出路。
 const keyInUse = query.has('keyInUse')
+if (query.has('replaceExpired')) key.expiredAt = '2001-01-01T00:00:00.000Z'
 let replaceFailures = Number(query.get('replaceFails') ?? 0)
 // replaceSkipped：那个工具的配置是手填的，自动换新把它跳过（#478）。
 const replaceSkipped = query.has('replaceSkipped')
 // revokeHold：撤销密钥的请求挂着不回，好看执行中这几秒弹窗还能不能关（#1099 第 2 条）。
 let releaseHeldRevoke: (() => void) | undefined
 window.releaseRevoke = () => { releaseHeldRevoke?.(); releaseHeldRevoke = undefined }
-async function rewriteKey(provider: ProviderId) {
+async function rewriteKey(provider: ProviderId, confirmExpiredReplacement?: true) {
   record('rewriteKey', provider)
+  if (query.has('replaceExpired')) {
+    if (!confirmExpiredReplacement) throw new Error(inheritedKeyExpiredMessage)
+    record('expiryConfirmed', provider)
+  }
   if (replaceSkipped) throw new KeyRewriteSkippedError([{ provider, reason: 'manual', message: 'Claude Code 保留手动填写的密钥' }])
   if (replaceFailures <= 0) return true
   replaceFailures--
@@ -1209,36 +1214,19 @@ const apiMethods = {
     redemptionEnabled: true,
     paymentComplianceConfirmed: true,
     paymentComplianceTermsVersion: '1',
-    // noPayment：后台一个支付渠道都没开，只能用充值码兑换。
-    paymentMethods: query.has('noPayment') ? [] : query.has('multiPayment')
-      ? [
-          {
-            name: 'Stripe',
-            type: 'stripe',
-            provider: 'stripe' as const,
-            color: null,
-            icon: null,
-            minTopup: 1,
-          },
-          {
-            name: '支付宝',
-            type: 'alipay',
-            provider: 'epay' as const,
-            color: null,
-            icon: null,
-            minTopup: 20,
-          },
-        ]
-      : [
-          {
-            name: longName ? `Stripe-${longName}` : 'Stripe',
-            type: 'stripe',
-            provider: 'stripe' as const,
-            color: null,
-            icon: null,
-            minTopup: 1,
-          },
-        ],
+    // 余额仅走表单渠道。外部订阅另有 Stripe 专用结账，两种用途不能混用。
+    paymentMethods: query.has('noPayment') ? [] : [
+      ...(query.has('subscriptionExternal') ? [{
+        name: 'Stripe', type: 'stripe', provider: 'stripe' as const, color: null, icon: null, minTopup: 1,
+      }] : []),
+      {
+        name: longName ? `微信支付-${longName}` : '微信支付',
+        type: 'wxpay', provider: 'epay' as const, color: null, icon: null, minTopup: 1,
+      },
+      ...(query.has('multiPayment') ? [{
+        name: '支付宝', type: 'alipay', provider: 'epay' as const, color: null, icon: null, minTopup: 20,
+      }] : []),
+    ],
     // highMinimum：最低充值额比默认那档 10 还高。
     minTopup: query.has('highMinimum') ? 20 : 1,
     amountOptions: [10, 20],
@@ -1597,7 +1585,7 @@ const apiMethods = {
     return {
       provider, siteId: 'solov', ok: true, layer: 'network' as const, status: 200, durationMs: 12,
       checkedAt: new Date().toISOString(), detail: null, endpoint: null, model: 'gpt-6-astra',
-      summary: '连接正常，gpt-6-astra 可以直接使用', nextStep: '无需处理',
+      verificationLevel: 'model-catalog' as const, summary: '模型清单包含 gpt-6-astra，未验证实际调用', nextStep: '请在工具中确认',
       evidence: '已核对当前账号的可用模型清单，gpt-6-astra 在其中',
     }
   },
@@ -1762,6 +1750,7 @@ const apiMethods = {
     throw new Error('测试下载失败')
   },
   onUpdateState: () => () => undefined,
+  onAccountSessionChanged: () => () => {},
   onAccountPaymentWindowTerminal: (listener: (event: AccountPaymentWindowTerminalEvent) => void) => {
     paymentWindowTerminalSubscriptions++
     paymentWindowTerminalListeners.add(listener)

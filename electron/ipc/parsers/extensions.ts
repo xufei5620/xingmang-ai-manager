@@ -7,6 +7,11 @@ import type { ProviderExtensionMutation } from '../../provider-extensions'
 import type { McpCopyInput } from '../../ipc-contract'
 import { optionalString, requiredString, stringArray } from './common'
 
+function replacementRequest(value: Record<string, unknown>): { replace?: boolean } {
+  if (value.replace !== undefined && typeof value.replace !== 'boolean') throw new Error('替换连接的选项格式错误')
+  return value.replace ? { replace: true } : {}
+}
+
 export function parseMcpInput(value: unknown): AddMcpInput {
   if (!isRecord(value)) throw new Error('MCP 配置格式错误')
   const name = requiredString(value.name, 'MCP 名称', 128)
@@ -22,6 +27,7 @@ export function parseMcpInput(value: unknown): AddMcpInput {
     }
     return {
       type: 'stdio',
+      ...replacementRequest(value),
       name,
       command: requiredString(value.command, 'MCP 命令'),
       args: mcpArguments(value.args),
@@ -32,6 +38,7 @@ export function parseMcpInput(value: unknown): AddMcpInput {
   const headers = parseMcpHeaders(value.headers)
   return {
     type: 'http',
+    ...replacementRequest(value),
     name,
     url: requiredString(value.url, 'MCP 地址'),
     bearerTokenEnvVar: optionalString(value.bearerTokenEnvVar, 'Bearer Token 环境变量名', 128),
@@ -109,6 +116,12 @@ export function parseProviderExtensionMutation(value: unknown): ProviderExtensio
   let mcp: ProviderExtensionMutation['mcp']
   if (value.mcp !== undefined) {
     if (!isRecord(value.mcp)) throw new Error('MCP 安装配置格式错误')
+    const supplied = value.mcp
+    const advanced = ['bearerTokenEnvVar', 'bearer_token_env_var', 'oauthClientId', 'oauth_client_id',
+      'oauthResource', 'oauth_resource', 'env_http_headers', 'envHttpHeaders', 'oauth', 'oauthClientSecret', 'oauth_client_secret']
+    if (advanced.some((key) => Object.hasOwn(supplied, key))) {
+      throw new Error('该工具无法保留此认证设置，请分开添加。')
+    }
     if (value.mcp.type === 'http') {
       const headers = parseMcpHeaders(value.mcp.headers)
       mcp = {
@@ -145,6 +158,7 @@ export function parseProviderExtensionMutation(value: unknown): ProviderExtensio
     source: optionalString(value.source, '扩展来源'),
     scope: scope as ProviderExtensionMutation['scope'],
     mcp,
+    ...replacementRequest(value),
     ...(value.trust === true ? { trust: true } : {}),
   }
 }

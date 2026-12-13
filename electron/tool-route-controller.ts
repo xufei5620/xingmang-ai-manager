@@ -269,6 +269,7 @@ export function createToolRouteController(dependencies: ToolRouteControllerDepen
   let current = line0
   let round: { trigger: string; failures: number; firstFailureAt: number | null } | null = null
   let roundBusy = false
+  let pendingRecheck: string | null = null
   let reportedAt: number | null = null
   let switchedAt: number | null = null
   let incidentSince: number | null = null
@@ -417,6 +418,13 @@ export function createToolRouteController(dependencies: ToolRouteControllerDepen
 
   // 定时查当前线路；不在最高的线路上时另外按冷却期查更高的那条。
   function watch(): void {
+    // 手动重查和网络恢复可能撞上旧探测。没有下一次失败复查时，合并补一轮。
+    if (pendingRecheck && !round && !roundBusy) {
+      const trigger = pendingRecheck
+      pendingRecheck = null
+      beginRound(trigger)
+      return
+    }
     setWatch(toolRouteRecheckIntervalMs, () => beginRound('scheduled'))
   }
 
@@ -491,6 +499,8 @@ export function createToolRouteController(dependencies: ToolRouteControllerDepen
   async function checkCurrent(): Promise<void> {
     const active = round
     if (!active || roundBusy) return
+    // 已按原来的间隔开始下一次检查，无需额外排队。
+    pendingRecheck = null
     const token = epoch
     const line = current
     roundBusy = true
@@ -511,8 +521,8 @@ export function createToolRouteController(dependencies: ToolRouteControllerDepen
     active.failures += 1
     active.firstFailureAt ??= now()
     const label = await classify(line, result)
-    roundBusy = false
     if (disposed || token !== epoch || round !== active) return
+    roundBusy = false
     if (result.certificates && certificateFailure?.certificates === result.certificates) certificateFailure = { ...certificateFailure, label }
     log('info', 'relay.route.check-failed', '工具线路这次探测没通', {
       line, failures: active.failures, trigger: active.trigger, failure: result.kind, label,
@@ -638,10 +648,10 @@ export function createToolRouteController(dependencies: ToolRouteControllerDepen
     const reason = hijacked ? 'hijack' : outageReason(failure.kind)
     log('warn', 'relay.route.unreachable', '工具线路的候选这会儿都不通，配置先不改', { line: current, reason, trigger: active.trigger })
     // 服务端切换等够了、CF 也不通：改按三线全挂提示，「服务端正在切换」那一行同时收起。
-    const changed = incidentSince !== null || !outage || outage.reason !== reason
+    // 即使原因相同，这也是一轮新结论。只有主动提醒受下面的冷却限制。
     incidentSince = null
     if (!outage || outage.reason !== reason) outage = { reason, since: outage?.since ?? now() }
-    if (changed) emit()
+    emit()
     notice({ kind: 'outage', reason })
     watch()
   }
@@ -718,7 +728,8 @@ export function createToolRouteController(dependencies: ToolRouteControllerDepen
       if (!automatic || disposed) return
       // 睡眠前后的结果不连成一段。
       if (trigger === 'resume') recoveryStreak = 0
-      beginRound(trigger)
+      if (roundBusy) pendingRecheck = trigger
+      else beginRound(trigger)
     },
     reportFailure(trigger) {
       if (!automatic || disposed || round || roundBusy) return

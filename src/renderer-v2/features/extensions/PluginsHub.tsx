@@ -243,7 +243,6 @@ export function PluginsHub({
   active?: boolean
 }) {
   const { usable, codexViaDesktop } = extensionUsableTools(installedProviders, codexDesktopInstalled)
-  const pluginTools = installedProviders
   const [view, setView] = useState<HubView>('plugins')
   const [tab, setTab] = useState<'recommended' | 'custom'>('recommended')
   const [filter, setFilter] = useState<HubFilter>('all')
@@ -252,6 +251,18 @@ export function PluginsHub({
   const [expanded, setExpanded] = useState<Partial<Record<HubGroup, boolean>>>({})
   const [dismissedWarnings, setDismissedWarnings] = useState<string[]>([])
   const main = useRef<HTMLDivElement>(null)
+  // 列表与详情互相卸载。只在用户主动进出时交接焦点，刷新、切换分类和后台失败不抢焦点。
+  const [focusRoute, setFocusRoute] = useState<{ key: string; installed: boolean } | null>(null)
+  const backButton = useRef<HTMLButtonElement>(null)
+  const listButton = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => {
+    if (!focusRoute) return
+    const target = backButton.current ?? listButton.current
+      ?? main.current?.querySelector<HTMLButtonElement>('.v2-hub-nav [aria-current="page"]')
+    if (!target?.checkVisibility() || target.closest('[inert], [aria-hidden="true"]')) return
+    target.focus({ preventScroll: true })
+    target.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+  }, [focusRoute])
   // 老页面名（精选、外接工具、技能、插件）跳过来时落到哪一栏：挂上时取一次，已经挂着就等它叫。
   useLayoutEffect(() => {
     function take() {
@@ -287,6 +298,8 @@ export function PluginsHub({
   })
   const data = resource.data
   const snapshots = useMemo<HubSnapshots>(() => data?.snapshots ?? {}, [data])
+  const pluginTools = useMemo(() => activeProviderIds.filter((id) =>
+    installedProviders?.includes(id) && snapshots[id]?.capabilities.plugin?.install !== false), [installedProviders, snapshots])
   const health = useHubMcpHealth(api)
   const operation = useOperation()
   const toast = useToast()
@@ -368,10 +381,16 @@ export function PluginsHub({
     setInstalling((current) => ({ entry, initial, key: (current?.key ?? 0) + 1 }))
   }
   const openAdd = (form: ExtensionAddRequest['form'], kind: 'mcp' | 'plugin', provider: Provider) => {
+    if (kind === 'plugin' && !pluginTools.includes(provider)) return
     operation.clear()
     setAddRequest((current) => ({ form, kind, provider, key: (current?.key ?? 0) + 1 }))
   }
-  const openDetail = (entry: HubEntry) => {
+  const closeDetail = (entry: HubEntry) => {
+    setFocusRoute({ key: entry.key, installed: focusRoute?.key === entry.key && focusRoute.installed })
+    setDetailKey(null)
+  }
+  const openDetail = (entry: HubEntry, installed = false) => {
+    setFocusRoute({ key: entry.key, installed })
     setDetailKey(entry.key)
     main.current?.scrollTo({ top: 0 })
   }
@@ -461,7 +480,7 @@ export function PluginsHub({
       automatic ? () => null : provider === 'codex' ? '插件目录已下载，下方为可安装的插件。' : '官方插件市场已添加，下方为可安装的插件。',
     )
   const codexCatalogAutoTried = useRef(false)
-  const codexCatalogMissing = (!pluginTools || pluginTools.includes('codex')) && snapshots.codex?.marketplace?.registered === false
+  const codexCatalogMissing = pluginTools.includes('codex') && snapshots.codex?.marketplace?.registered === false
   useEffect(() => {
     if (!codexCatalogMissing || codexCatalogAutoTried.current || operation.busy) return
     codexCatalogAutoTried.current = true
@@ -518,7 +537,7 @@ export function PluginsHub({
     const id = entry.key.replace(/[^\p{L}\p{N}_-]+/gu, '-')
     return (
       <div key={entry.key} className="v2-hub-row" onPointerMove={updateRowSpotlight} data-testid={`hub-row-${id}`}>
-        <button type="button" className="v2-hub-row-open" aria-label={hubRowLabel(entry)} onClick={() => openDetail(entry)} data-testid={`hub-open-${id}`}>
+        <button ref={focusRoute?.key === entry.key && !focusRoute.installed ? listButton : null} type="button" className="v2-hub-row-open" aria-label={hubRowLabel(entry)} onClick={() => openDetail(entry)} data-testid={`hub-open-${id}`}>
           <PluginIcon source={entryIcon(entry)} fallback={entryFallback(entry)} size={38} />
           <span className="v2-hub-row-main">
             <strong>{entry.name}</strong>
@@ -599,7 +618,7 @@ export function PluginsHub({
   }
 
   function officialExtra(vendor: 'claude' | 'codex') {
-    if (pluginTools && !pluginTools.includes(vendor))
+    if (!pluginTools.includes(vendor))
       return (
         <div className="v2-hub-missing" data-testid={`hub-${vendor}-missing`}>
           <span>{vendor === 'codex' ? '安装 Codex CLI 后可查看 GPT 官方插件。' : '安装 Claude Code 后可查看 Claude 官方插件。'}</span>
@@ -666,7 +685,7 @@ export function PluginsHub({
               </div>
             </div>
           )}
-          {markets.length > 0 && (!pluginTools || pluginTools.includes('codex')) && (filter === 'all' || filter === 'codex') && (
+          {markets.length > 0 && pluginTools.includes('codex') && (filter === 'all' || filter === 'codex') && (
             <section className="v2-hub-section" data-testid="plugins-custom-markets">
               <h2><span>自己添加的市场</span></h2>
               <div className="v2-hub-markets">
@@ -935,7 +954,7 @@ export function PluginsHub({
     const network = curated ? curatedNetworkLabels[curated.network] : null
     return (
       <div className="v2-hub-detail" data-testid="hub-detail">
-        <button type="button" className="v2-hub-back" onClick={() => setDetailKey(null)} data-testid="hub-back">
+        <button ref={backButton} type="button" className="v2-hub-back" onClick={() => closeDetail(entry)} data-testid="hub-back">
           <ChevronLeft size={16} aria-hidden="true" />
           {view === 'skills' ? '技能' : '插件'}
         </button>
@@ -1030,6 +1049,7 @@ export function PluginsHub({
             label: '添加插件',
             icon: Package,
             testId: 'hub-add-plugin',
+            disabled: filter === 'all' ? pluginTools.length === 0 : !pluginTools.includes(filter),
             onSelect: () => {
               if (filter === 'all') setChoosingTool(true)
               else openAdd('add', 'plugin', filter)
@@ -1101,7 +1121,7 @@ export function PluginsHub({
             const warning = entryWarning(entry)
             return (
               <li key={entry.key}>
-                <button type="button" className={detailKey === entry.key ? 'is-on' : undefined} onClick={() => openDetail(entry)}>
+                <button ref={focusRoute?.key === entry.key && focusRoute.installed ? listButton : null} type="button" className={detailKey === entry.key ? 'is-on' : undefined} onClick={() => openDetail(entry, true)}>
                   <PluginIcon source={entryIcon(entry)} fallback={entryFallback(entry)} size={18} />
                   <span className="v2-hub-installed-name">{entry.name}</span>
                   {warning && <i className="v2-hub-warn" title={warning} aria-label={warning} role="img" />}
@@ -1159,7 +1179,7 @@ export function PluginsHub({
                     items={(['all', ...activeProviderIds] as const).map((value) => ({
                       label: value === 'all' ? '全部' : extensionFamilies[value].name,
                       checked: filter === value,
-                      hint: value !== 'all' && !toolsReady(value) ? '未安装' : undefined,
+                      hint: value !== 'all' && !toolsReady(value) ? '未安装' : value === 'codex' && codexViaDesktop && view === 'plugins' ? '仅连接' : undefined,
                       testId: `hub-filter-${value}`,
                       onSelect: () => setFilter(value),
                     }))}
@@ -1239,14 +1259,13 @@ export function PluginsHub({
           }}
         />
       )}
-      {addRequest && (
+      {addRequest && (addRequest.kind !== 'plugin' || pluginTools.includes(addRequest.provider)) && (
         <ExtensionAddDialog
           key={addRequest.key}
           api={api}
           kind={addRequest.kind}
           provider={addRequest.provider}
           request={addRequest}
-          items={addSnapshot?.items ?? []}
           runtimes={addSnapshot?.runtimes ?? runtimes}
           pythonInstall={pythonInstall}
           usable={addRequest.kind === 'plugin' ? pluginTools : usable}
