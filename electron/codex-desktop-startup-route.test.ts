@@ -5,6 +5,7 @@ import {
   buildCodexStartupHostResolverRules,
   buildCodexStartupTunnelUrl,
   chromiumProxyResultIsDirect,
+  codexDesktopReadsStartupGateSafely,
   createCodexDesktopStartupRouteCoordinator,
   formatCodexStartupMacArgument,
   formatCodexStartupWindowsArgument,
@@ -340,6 +341,43 @@ describe('createCodexDesktopStartupRouteCoordinator', () => {
     const running = coordinatorFixture()
     await expect(running.coordinator.prepare({ launchArgumentsUsable: false, chineseByRuntimePatch: true })).resolves.toEqual({ kind: 'none' })
     expect(running.issueTicket).not.toHaveBeenCalled()
+  })
+
+  it('lets a Codex that reads the gate safely fetch it through the tunnel even with the runtime patch, so it can remember Chinese', async () => {
+    // 26.1201 fixed the Settings freeze; reading the gate once (with analytics
+    // on) lets Codex keep Chinese for later Start-menu launches.
+    const f = coordinatorFixture({ probeDirect: vi.fn(async () => true) })
+
+    const route = await f.coordinator.prepare({ launchArgumentsUsable: true, chineseByRuntimePatch: true, startupGateSafe: true })
+
+    expect(route).toMatchObject({ kind: 'tunnel', hostResolverRules: 'MAP ab.chatgpt.com 127.0.0.1:43210' })
+    expect(f.issueTicket).toHaveBeenCalledTimes(1)
+    expect(f.ensureAccelerated).not.toHaveBeenCalled()
+    expect(f.log).toHaveBeenCalledWith('info', 'codex-desktop.startup-route.remember-gate', expect.any(String), undefined)
+    expect(f.log).not.toHaveBeenCalledWith('info', 'codex-desktop.startup-route.runtime-patch', expect.any(String), undefined)
+  })
+
+  it('falls back like an unpatched launch when a gate-safe Codex cannot use the tunnel', async () => {
+    const noTicket = vi.fn(async () => { throw new Error('Codex 中文启动凭证失败，服务返回 HTTP 404') })
+    const skipped = vi.fn(async (): Promise<CodexDesktopAccelerationOutcome> => ({ status: 'skipped', reason: 'no-account' }))
+    const context = { launchArgumentsUsable: true, chineseByRuntimePatch: true, startupGateSafe: true }
+
+    // No route of its own: still fail fast, so the window does not sit white for half a minute.
+    const offline = coordinatorFixture({ issueTicket: noTicket, ensureAccelerated: skipped })
+    await expect(offline.coordinator.prepare(context)).resolves.toEqual({ kind: 'fast-fail', hostResolverRules: 'MAP ab.chatgpt.com 127.0.0.1:1' })
+
+    // The customer's own proxy reaches the gate: leave it be so Codex can read and remember it.
+    const proxied = coordinatorFixture({ issueTicket: noTicket, ensureAccelerated: skipped, resolveSystemProxy: vi.fn(async () => 'PROXY 127.0.0.1:7890') })
+    await expect(proxied.coordinator.prepare(context)).resolves.toEqual({ kind: 'none' })
+  })
+
+  it('treats only Codex 26.1201 and later as reading the startup gate safely', () => {
+    for (const version of ['26.1201.5006.0', '26.1209.5187.0', '26.1201.41126', '26.1209.41427', ' 26.1204.51411 ', '27.105.1.0', '26.1201']) {
+      expect(codexDesktopReadsStartupGateSafely(version)).toBe(true)
+    }
+    for (const version of ['26.1123.12889.0', '26.1120.6357', '25.1231.1.0', '', 'v26.1209.0.0', '26.1209.0.0-beta', '26', null, undefined]) {
+      expect(codexDesktopReadsStartupGateSafely(version)).toBe(false)
+    }
   })
 
   it('routes the startup request through the tunnel without touching acceleration', async () => {

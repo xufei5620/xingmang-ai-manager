@@ -47,6 +47,32 @@ describe('bringing an older account config up to the current template', () => {
     fs.writeFileSync(filePath, content)
   }
 
+  it('hands Codex analytics back once for an account config written by an older template', () => {
+    // Revision 9: the relay used to write [analytics] enabled = false, which also
+    // stops Codex Desktop from remembering its startup gate (Chinese UI).
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const configPath = codexConfigSnapshotPaths(roots).active
+    saveProviderConfig('codex', 'sk-relay', testModels.codex, 'reset', roots, {}, providerBaseUrls)
+    expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls)).toBe(false)
+    const older = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    delete older.otel
+    older.analytics = { enabled: false }
+    fs.writeFileSync(configPath, TOML.stringify(older as Parameters<typeof TOML.stringify>[0]), 'utf8')
+
+    expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls)).toBe(true)
+    expect(fillRelayTemplateDefaults('codex', roots, providerBaseUrls, {})).not.toBeNull()
+    const filled = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(filled).not.toHaveProperty('analytics')
+    expect(filled.otel).toEqual({ metrics_exporter: 'none' })
+    expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls)).toBe(false)
+
+    // A user who turned analytics off with something else in the table keeps it.
+    filled.analytics = { enabled: false, note: 'mine' }
+    fs.writeFileSync(configPath, TOML.stringify(filled as Parameters<typeof TOML.stringify>[0]), 'utf8')
+    expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls)).toBe(false)
+  })
+
   it('fills only the Codex keys an older template never wrote and keeps what the user set', () => {
     const home = temporaryHome()
     const roots = providerRoots(home)
@@ -76,7 +102,8 @@ describe('bringing an older account config up to the current template', () => {
     expect(parsed.sandbox_mode).toBe('workspace-write')
     expect(parsed.check_for_update_on_startup).toBe(false)
     expect(parsed.disable_response_storage).toBeUndefined()
-    expect(asRecord(parsed.analytics)?.enabled).toBe(false)
+    expect(parsed.analytics).toBeUndefined()
+    expect(asRecord(parsed.otel)?.metrics_exporter).toBe('none')
     expect(asRecord(parsed.features)?.prevent_idle_sleep).toBe(false)
     expect(asRecord(parsed.features)?.daemon_auto_start).toBe(false)
     expect(asRecord(parsed.features)).toMatchObject(uninterruptedFeatures)
