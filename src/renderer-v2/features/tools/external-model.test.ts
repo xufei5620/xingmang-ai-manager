@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ExternalClientStatus } from '../../../../electron/ipc-contract'
-import { presentExternalClients, visibleExternalClients } from './external-model'
+import { externalCcSwitchKeptExpired, presentExternalClients, readExternalCcSwitchKept, visibleExternalClients, writeExternalCcSwitchKept } from './external-model'
 import { isToolId } from './model'
 
 const status: ExternalClientStatus = { tool: 'workbuddy', installed: false, version: null, path: null, installDirectory: null, running: false, installSupported: true, launchSupported: true, detectionError: null, installHint: null, configured: false, model: null, configurationSource: 'missing', configurationError: null }
@@ -115,6 +115,45 @@ describe('external client lifecycle presentation', () => {
     // A pending route says it first: the route moves in the same pass before the key does.
     expect(present({ installed: true, running: true, version: 'v2.0', model: 'gpt-5.4', configurationSource: 'other', routePending: true, routeRecheck: true, keyPending: true }).detail)
       .toBe('v2.0 · 运行中 · 正在运行，完全退出后将自动切换到当前线路')
+  })
+})
+
+// yoyo 2026-12-13「桌面端接管」：只认 CC Switch 加的那份（主进程按它固定的编号标 ccSwitchProfile）。
+describe('Claude Desktop taken over by CC Switch', () => {
+  const takenOver: Partial<ExternalClientStatus> = { tool: 'claudeDesktop', installed: true, version: '1.2.3', configurationSource: 'other', configurationReady: true, model: 'claude-sonnet-other', ccSwitchProfile: true }
+
+  it('says CC Switch took it over instead of showing a green ready row with another model', () => {
+    const value = present(takenOver)
+    expect(value).toMatchObject({ ready: true, action: 'launch', configurationStatus: 'ccSwitch', detail: '正在使用 CC Switch 中的设置，未使用当前账号' })
+  })
+
+  it('goes back to the plain row once the customer kept it, or when the profile is the current account\'s', () => {
+    expect(presentExternalClients([{ ...status, ...takenOver }], { ccSwitchKept: true })[0].configurationStatus).toBe('ready')
+    expect(present({ ...takenOver, configured: true, configurationSource: 'xingmang' }).configurationStatus).toBe('ready')
+  })
+
+  it('lets an unreadable configuration or the official login speak first', () => {
+    expect(present({ ...takenOver, configurationError: 'config denied' }).configurationStatus).toBe('unconfigured')
+    expect(present({ ...takenOver, officialAccount: true }).configurationStatus).toBe('official')
+  })
+
+  it('remembers keeping the profile and forgets it once a real scan shows another profile in use', () => {
+    const map = new Map<string, string>()
+    const storage = { getItem: (key: string) => map.get(key) ?? null, setItem: (key: string, value: string) => { map.set(key, value) }, removeItem: (key: string) => { map.delete(key) } }
+    expect(readExternalCcSwitchKept(storage)).toBe(false)
+    writeExternalCcSwitchKept(storage, true)
+    expect(readExternalCcSwitchKept(storage)).toBe(true)
+    writeExternalCcSwitchKept(storage, false)
+    expect(readExternalCcSwitchKept(storage)).toBe(false)
+    expect(readExternalCcSwitchKept(null)).toBe(false)
+
+    const desktop = { ...status, ...takenOver } as ExternalClientStatus
+    expect(externalCcSwitchKeptExpired([desktop])).toBe(false)
+    expect(externalCcSwitchKeptExpired([{ ...desktop, ccSwitchProfile: undefined }])).toBe(true)
+    expect(externalCcSwitchKeptExpired([{ ...desktop, ccSwitchProfile: undefined, cachedAt: '2026-12-13T00:00:00.000Z' }])).toBe(false)
+    expect(externalCcSwitchKeptExpired([{ ...desktop, ccSwitchProfile: undefined, detectionError: '检测超时' }])).toBe(false)
+    expect(externalCcSwitchKeptExpired([{ ...desktop, ccSwitchProfile: undefined, configurationError: 'config denied' }])).toBe(false)
+    expect(externalCcSwitchKeptExpired([status])).toBe(false)
   })
 })
 

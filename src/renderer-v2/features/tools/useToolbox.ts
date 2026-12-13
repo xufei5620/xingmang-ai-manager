@@ -69,6 +69,19 @@ export function shouldRecheckWorkBuddy(statuses: readonly ExternalClientStatus[]
     && row !== undefined && !row.installed && !row.detectionError && !row.cachedAt
 }
 
+/** 回到星芒窗口时重读工具设置的最短间隔：来回切窗口不反复读盘。 */
+export const configFocusRereadMs = 10_000
+
+/**
+ * 回到星芒窗口时要不要悄悄重读一次命令行工具的设置（yoyo 2026-12-13「CC四件全做」的「接管页头」）：
+ * 客户在 CC Switch 这类软件里切换完回来，卡片和页头就跟着变，不用重开星芒或点「重新检测」。
+ * 手上还没有快照、摆的是开机先画的上次结果、正在检测、离上次重读不到 10 秒的，都不读。
+ */
+export function shouldRereadConfigOnFocus(input: { hasSnapshot: boolean; cached: boolean; scanning: boolean; lastReadAt: number | null; now: number }): boolean {
+  return input.hasSnapshot && !input.cached && !input.scanning
+    && (input.lastReadAt === null || input.now - input.lastReadAt >= configFocusRereadMs)
+}
+
 /** 只看了一家回来：换掉那一行，别的行原样不动；手上是开机先摆的上次结果时不并（真的那轮会整份换掉）。 */
 export function withExternalStatus(statuses: ExternalClientStatus[], next: ExternalClientStatus): ExternalClientStatus[] {
   if (statuses.some((entry) => entry.cachedAt) || !statuses.some((entry) => entry.tool === next.tool)) return statuses
@@ -210,6 +223,34 @@ export function useToolbox(bridge: XingmangApi | null, enabled: boolean, scope: 
       document.removeEventListener('visibilitychange', recheck)
     }
   }, [bridge, enabled, scope])
+  // 回到星芒窗口：悄悄重读一次命令行工具的设置（见 shouldRereadConfigOnFocus）。不转圈；读失败或读的时候
+  // 别处刚重读过、换了账号，这次的结果就不要，首页照旧，点「重新检测」才算数。
+  const configFocusReadAt = useRef<number | null>(null)
+  useEffect(() => {
+    if (!bridge || !enabled) return
+    function reread() {
+      if (document.visibilityState === 'hidden' || !bridge) return
+      const now = Date.now()
+      const current = snapshotRef.current
+      if (!shouldRereadConfigOnFocus({ hasSnapshot: current !== null, cached: Boolean(current?.system.cachedAt), scanning: scansInFlight.current > 0, lastReadAt: configFocusReadAt.current, now })) return
+      configFocusReadAt.current = now
+      const requestScope = currentScope.current
+      const unchanged = configRevision.capture()
+      void createToolsApi(bridge).readConfigPartition().then(({ config }) => {
+        if (!config || !active.current || currentScope.current !== requestScope || !unchanged()) return
+        configRevision.invalidate()
+        latestConfig.current = config
+        setSnapshot((snapshot) => withToolboxConfig(snapshot, config))
+        setFailures((failures) => withConfigFailure(failures, null))
+      })
+    }
+    window.addEventListener('focus', reread)
+    document.addEventListener('visibilitychange', reread)
+    return () => {
+      window.removeEventListener('focus', reread)
+      document.removeEventListener('visibilitychange', reread)
+    }
+  }, [bridge, enabled])
   // 打开客户端以后：先把那一行写成「运行中」，再在后台悄悄核一次（主进程打开后已作废缓存）。
   const noteExternalLaunched = useCallback((tool: ExternalToolId) => {
     if (currentScope.current !== scope) return

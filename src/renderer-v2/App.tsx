@@ -20,7 +20,8 @@ import { OfficialQuotaDialog } from './features/tools/OfficialQuotaDialog'
 import { Home, homeWalletEmpty } from './features/tools/Home'
 import { rescanFingerprint } from './features/tools/rescan-change'
 import { workspaceChoiceChanged } from './features/tools/recent-workspaces'
-import { externalClientReady, presentExternalClients, visibleExternalClients } from './features/tools/external-model'
+import { externalCcSwitchKeptExpired, externalClientReady, presentExternalClients, readExternalCcSwitchKept, visibleExternalClients, writeExternalCcSwitchKept } from './features/tools/external-model'
+import { getSourceMarkerStorage } from './features/tools/source-marker'
 import { presentAntigravity } from './features/tools/antigravity'
 import { installedToolCount } from './features/tools/installed-count'
 import { createToolsApi } from './features/tools/api'
@@ -32,6 +33,7 @@ import { managedSwitchConfirmation } from './features/tools/managed-switch'
 import { RestartReminder, RuntimeRestartDialog } from './features/tools/RuntimeRestartDialog'
 import { guideJobProgress, useToolbox } from './features/tools/useToolbox'
 import { ManualUninstallDialog } from './features/tools/ManualUninstall'
+import { CcSwitchExitFirstDialog, CcSwitchRestoredDialog, needsCcSwitchExitFirst } from './features/tools/cc-switch-restore'
 import { operationFailureFrom, dollars, userFacingErrorMessage } from './business-common'
 import { rewriteKeyAction, operationTargetOf } from './operation-error'
 import { autoUpdateBubbleBody, settingsItemAvailable, updateBubbleTitle, updateFailureLabel, updateInstallActionLabel, updateSidebarEntry, updatesTutorialTopic, type SettingsItem } from './registry/business'
@@ -202,6 +204,10 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   // 首页一键切换账号来源之后 Codex 桌面端还开着：问一次要不要替用户重开，记下切到了哪边。
   const [switchRestartOffer, setSwitchRestartOffer] = useState<AccountSourceTarget | null>(null)
   const [ccSwitchReminder, setCcSwitchReminder] = useState(false)
+  // CC Switch 转发方式接管的工具点了「一键恢复」：先请客户退出 CC Switch，点「继续恢复」才动手（先退再恢复）。
+  const [ccSwitchExitFirst, setCcSwitchExitFirst] = useState<ToolId | null>(null)
+  // Claude Desktop 被 CC Switch 接管时客户点过「保留当前配置」（桌面端接管），见 external-model.ts。
+  const [externalCcSwitchKept, setExternalCcSwitchKept] = useState(() => readExternalCcSwitchKept(getSourceMarkerStorage()))
   // 首页提示区交出来的那一格和剩下的位置：公告、活动画进去，跟首页自己的提示一起最多两条。
   const [homeNoticeSlot, setHomeNoticeSlot] = useState<HTMLElement | null>(null)
   const [homeNoticeRoom, setHomeNoticeRoom] = useState(2)
@@ -345,6 +351,24 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       if (!await repairBrokenToolConfig(id)) return
       confirmToolKeyWritten(id)
       retry?.()
+    }, id)
+  }
+  function keepExternalCcSwitch(id: ExternalToolId) {
+    writeExternalCcSwitchKept(getSourceMarkerStorage(), true)
+    setExternalCcSwitchKept(true)
+    toast.show(`已确认，${spacedName(clientConnections.find((client) => client.id === id)?.name ?? '客户端')}将保持当前配置，不再提醒`, 'ok')
+  }
+  // Claude Desktop 已经不在用 CC Switch 那份了：「保留当前配置」那个记号作废，下次再被接管照样提醒。
+  useEffect(() => {
+    if (!externalCcSwitchKept || !externalCcSwitchKeptExpired(toolbox.externalClients)) return
+    writeExternalCcSwitchKept(getSourceMarkerStorage(), false)
+    setExternalCcSwitchKept(false)
+  }, [externalCcSwitchKept, toolbox.externalClients])
+  // 首页卡片上「改用当前账号 / 切回官方账号 / 一键恢复」。afterCcSwitchExit：从「请先退出 CC Switch」框点的「继续恢复」，
+  // 恢复完不再弹「已恢复为当前账号」那个框。
+  function switchAccountFromHome(id: ToolId, target: AccountSourceTarget, afterCcSwitchExit = false) {
+    void perform(target === 'account' ? '改用当前账号' : '切回官方账号', async () => {
+      if (await switchToolAccount(id, target, { afterCcSwitchExit })) confirmToolKeyWritten(id)
     }, id)
   }
   const { openCodexDesktopStore, runOperationAction, runGuideFailureAction } = useFailureActions({
@@ -516,7 +540,10 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       onRewriteKey={(id) => void perform(rewriteKeyAction, async () => {
         if (await rewriteAccountKeys([providerFor(id)]) && mounted.current) toast.show(`已重新写入 ${spacedName(tools.find((tool) => tool.id === id)?.name ?? '工具')}的密钥，改动前的配置已备份`, 'ok')
       }, id)} onKeepConfig={(id) => void perform('保留当前配置', () => keepCurrentToolConfig(id))}
-      onSwitchAccount={(id, target) => void perform(target === 'account' ? '改用当前账号' : '切回官方账号', async () => { if (await switchToolAccount(id, target)) confirmToolKeyWritten(id) }, id)}
+      onSwitchAccount={(id, target) => {
+        if (target === 'account' && needsCcSwitchExitFirst(toolbox.snapshot?.config.providers[providerFor(id)])) { setCcSwitchExitFirst(id); return }
+        switchAccountFromHome(id, target)
+      }}
       onRepairHooks={(id) => void perform('修提醒设置', () => repairToolHooks(id), id)}
       onRepairConfig={(id) => repairBrokenConfig(id)}
       onOpenConfigDirectory={(id) => void perform('打开配置文件夹', () => toolsApi.openConfigDirectory(id))}
@@ -524,7 +551,8 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       onOpenAntigravity={(target, chooseFolder) => void perform(target === 'cli' ? '打开工具' : '打开客户端', () => openAntigravity(target, chooseFolder))}
       onSwitchAntigravitySource={(card, target) => void perform(target === 'account' ? '改用当前账号' : '切回官方账号', () => switchAntigravitySource(card, target))}
       onInstallExternal={(id) => void perform('安装客户端', () => installExternal(id))} onCancelInstallExternal={(id) => void perform('取消安装', () => cancelInstall(id))} onLaunchExternal={(id) => void perform('打开客户端', () => launchExternal(id))}
-      onSwitchExternalSource={(id, target) => void perform(target === 'account' ? '改用当前账号' : '切回官方账号', () => switchExternalSource(id, target))} onOpenExternalDownload={(url) => void perform('打开下载页', () => app.openExternal(url))}
+      onSwitchExternalSource={(id, target) => void perform(target === 'account' ? '改用当前账号' : '切回官方账号', () => switchExternalSource(id, target))}
+      externalCcSwitchKept={externalCcSwitchKept} onKeepExternalConfig={keepExternalCcSwitch} onOpenExternalDownload={(url) => void perform('打开下载页', () => app.openExternal(url))}
       onConfigureExternal={setExternalClient} onCodexModels={() => { setCodexModelFilter('non-gpt'); setConfigSource(null); setConfigTool(platform?.codexDesktop.launch ? 'codexDesktop' : 'codex') }}
       onRuntime={(runtime) => void perform('准备环境', () => installRuntime(runtime))} onNavigate={navigate} onGuide={() => setGuide(true)} onBootstrapRetry={() => { if (session.account) void runAccountBootstrap(session.account.userId, 'login', true) }} onHelp={() => setHelp(true)} />}</AccountBalanceSelect>
       : null}
@@ -735,10 +763,10 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
         ? <Button variant="primary" testId="account-read-relogin" onClick={() => { setAccountReadError(null); setAuth('login') }}>重新登录</Button>
         : <Button variant="primary" testId="account-read-retry" onClick={() => { setAccountReadError(null); void reloadAccount() }}>重试</Button>}
     </>}><p role="alert">{accountReadError.message}</p></Dialog>}
-    {ccSwitchReminder && <Dialog open title="请先退出 CC Switch" onClose={() => setCcSwitchReminder(false)} width={480} testId="cc-switch-reminder"
-      footer={<Button variant="primary" onClick={() => setCcSwitchReminder(false)}>知道了</Button>}>
-      <p>该工具曾通过 CC Switch 配置。CC Switch 运行时会覆盖刚修改的设置，如不再使用，请完全退出 CC Switch（包括托盘图标）。</p>
-    </Dialog>}
+    {ccSwitchExitFirst && <CcSwitchExitFirstDialog name={providerFor(ccSwitchExitFirst) === 'codex' ? 'Codex' : tools.find((tool) => tool.id === ccSwitchExitFirst)?.name ?? '该工具'}
+      onCancel={() => setCcSwitchExitFirst(null)}
+      onContinue={() => { setCcSwitchExitFirst(null); switchAccountFromHome(ccSwitchExitFirst, 'account', true) }} />}
+    {ccSwitchReminder && <CcSwitchRestoredDialog onClose={() => setCcSwitchReminder(false)} />}
     {commandConfirmation && <CommandConfirmationDialog busy={commandConfirmation === 'answering'}
       onAnswer={(choice) => void perform(choice === 'ask' ? '恢复为每次询问' : '保持当前设置', () => answerCommandConfirmation(choice))} />}
     {switchRestartOffer && <Dialog open title="Codex 桌面端正在运行" onClose={() => setSwitchRestartOffer(null)} busy={Boolean(toolbox.jobs['launch:codexDesktop'])} footer={<>

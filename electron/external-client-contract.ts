@@ -90,6 +90,11 @@ export interface ExternalClientConnectionStatus {
    */
   officialAccount?: boolean
   /**
+   * Claude Desktop 正在用的是 CC Switch 加的那份（它固定的编号，见 cc-switch-leftover.ts），不是当前账号的：
+   * 首页据此写「已被接管」、给「一键恢复」（yoyo 2026-12-13「桌面端接管」）。缺省 = 不是。只有 Claude Desktop 会有。
+   */
+  ccSwitchProfile?: boolean
+  /**
    * 这个客户端从没配置过：星芒和客户都没给它写过配置，也没登过别家（决定单 D7）。装好或登录以后只有这样的
    * 才替客户自动连一次。WorkBuddy 是每一版的 models.json 里都没有指向星芒的模型、星芒也没替当前账号配过它
    * （2026-11-18 起：客户自己加的别家模型不算配置过，自动连只加一条、不碰他的）；OpenCode 是全局配置文件一个都

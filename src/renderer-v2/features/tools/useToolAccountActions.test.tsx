@@ -211,6 +211,25 @@ describe('useToolAccountActions account epoch and mount guards', () => {
     expect(harness.getRefreshCount()).toBe(1)
   })
 
+  // yoyo 2026-12-13「先退再恢复」：普通方式恢复完提醒一句；转发方式之前已经请客户退出过，不再弹。
+  it('reminds about CC Switch after restoring a plain takeover only', async () => {
+    const plain = createHarness({ claudePatch: { ccSwitchLeftover: 'provider' } })
+    await plain.actions.switchToolAccount('claude', 'account')
+    expect(plain.ccReminders).toEqual([true])
+
+    const quitFirst = createHarness({ claudePatch: { ccSwitchLeftover: 'provider' } })
+    await quitFirst.actions.switchToolAccount('claude', 'account', { afterCcSwitchExit: true })
+    expect(quitFirst.ccReminders).toEqual([])
+
+    const forwarded = createHarness({ claudePatch: { ccSwitchLeftover: 'proxy' } })
+    await forwarded.actions.switchToolAccount('claude', 'account')
+    expect(forwarded.ccReminders).toEqual([])
+
+    const official = createHarness({ claudePatch: { ccSwitchLeftover: 'provider' } })
+    await official.actions.switchToolAccount('claude', 'official')
+    expect(official.ccReminders).toEqual([])
+  })
+
   it('suppresses repairToolHooks toast and refresh after an account change or unmount', async () => {
     const pending = deferred<Awaited<ReturnType<ToolsApi['repairHooks']>>>()
     const harness = createHarness({ repairHooks: () => pending.promise })

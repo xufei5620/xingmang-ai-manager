@@ -611,6 +611,32 @@ describe('external client system-service integration', () => {
     expect(f.relayFetch).not.toHaveBeenCalled()
   })
 
+  // yoyo 2026-12-13「桌面端接管」：CC Switch 把 Claude Desktop 指到它那份以后，首页认出来、一键恢复指回星芒那份。
+  it('recognizes Claude Desktop switched to the CC Switch profile and restores the toolbox profile with the approved message', async () => {
+    const f = fixture()
+    const saved = await f.service.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel })
+    const libraryDirectory = path.dirname(saved.path)
+    const metadataPath = path.join(libraryDirectory, '_meta.json')
+    const ownId = path.basename(saved.path, '.json')
+    const ccSwitchId = '00000000-0000-4000-8000-000000157210'
+    fs.writeFileSync(path.join(libraryDirectory, `${ccSwitchId}.json`), JSON.stringify({
+      inferenceProvider: 'gateway', inferenceGatewayBaseUrl: 'https://api.other-relay.example', inferenceGatewayApiKey: 'sk-cc-switch-provider', inferenceModels: ['claude-sonnet-other'],
+    }), 'utf8')
+    fs.writeFileSync(metadataPath, JSON.stringify({ appliedId: ccSwitchId, entries: [{ id: ownId, name: '星芒 AI' }, { id: ccSwitchId, name: 'CC Switch' }] }), 'utf8')
+    f.relayFetch.mockClear()
+    expect((await f.service.scanExternalClients()).find((entry) => entry.tool === 'claudeDesktop')).toMatchObject({ configured: false, ccSwitchProfile: true, model: 'claude-sonnet-other' })
+
+    const restored = await f.service.switchExternalClientSource('claudeDesktop', 'account')
+    expect(restored).toEqual({ tool: 'claudeDesktop', target: 'account', outcome: 'switched', backups: expect.any(Array),
+      message: '已恢复为当前账号，请完全退出 Claude Desktop 后重新打开。' })
+    expect(JSON.parse(fs.readFileSync(metadataPath, 'utf8'))).toMatchObject({ appliedId: ownId })
+    const status = (await f.service.scanExternalClients()).find((entry) => entry.tool === 'claudeDesktop')
+    expect(status).toMatchObject({ configured: true, configurationSource: 'xingmang' })
+    expect(status).not.toHaveProperty('ccSwitchProfile')
+    expect(JSON.stringify(restored)).not.toContain(selectedKey)
+    expect(f.relayFetch).not.toHaveBeenCalled()
+  })
+
   it.each(['workbuddy', 'opencode'] as const)('does not offer %s an official login to switch to', async (tool) => {
     const f = fixture()
     await expect(f.service.switchExternalClientSource(tool, 'official')).rejects.toThrow('未知的外部客户端类型')
