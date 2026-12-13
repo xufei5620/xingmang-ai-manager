@@ -19,16 +19,33 @@ jobs:
           curl -fsSL "$(jq -r '.platforms["windows-x64"].artifact.url' latest.json)" -o codex.msix
           curl -fsSL "$(jq -r '.platforms["macos-arm64"].artifact.url' latest.json)" -o codex-mac.zip
           ls -la codex.msix codex-mac.zip
-      - name: Extract asar archives
+      - name: Extract JS files from asar archives
         run: |
-          set -eu
-          mkdir -p win mac
-          unzip -l codex.msix | grep -i '\.asar' || true
+          set -u
+          mkdir -p win mac tool
           unzip -q -o codex.msix 'app/resources/*.asar' -d win || true
-          unzip -l codex-mac.zip | grep -i 'Resources/[a-z]*\.asar$' || true
           unzip -q -o codex-mac.zip '*/Contents/Resources/*.asar' -d mac || true
           find win mac -name '*.asar' -exec ls -la {} \;
-          for f in $(find win mac -name '*.asar'); do npx --yes @electron/asar@3 extract "$f" "$f.x"; done
+          (cd tool && npm init -y >/dev/null && npm i --silent @electron/asar@3 >/dev/null)
+          cat > tool/x.cjs <<'JS'
+          const asar = require('@electron/asar')
+          const fs = require('fs')
+          const path = require('path')
+          const [archive, out] = process.argv.slice(2)
+          let n = 0
+          for (const f of asar.listPackage(archive)) {
+            if (!/\.(m?js|cjs)$/.test(f)) continue
+            try {
+              const buf = asar.extractFile(archive, f.replace(/^[\\/]/, ''))
+              const dest = path.join(out, f)
+              fs.mkdirSync(path.dirname(dest), { recursive: true })
+              fs.writeFileSync(dest, buf)
+              n++
+            } catch {}
+          }
+          console.log(archive, 'js files:', n)
+          JS
+          for f in $(find win mac -name '*.asar'); do node tool/x.cjs "$f" "$f.x"; done
       - name: Grep Statsig storage and analytics wiring
         run: |
           set -u
@@ -40,6 +57,8 @@ jobs:
             grep -rho --include='*.js' -E '.{0,200}analytics\??\.enabled.{0,200}' "$d" | head -12
             echo "---- statsig cached evaluations key"
             grep -rho --include='*.js' -E '.{0,160}cached\.evaluations.{0,160}' "$d" | head -4
+            echo "---- statsig client key context"
+            grep -rho --include='*.js' -E '.{0,700}client-sYWqzCYMRkUg4DqqiZcR5DGTNl2iD7zNJY0HoeDLzxR.{0,700}' "$d" | head -3
             echo "---- enable_i18n count"
             grep -rho --include='*.js' 'enable_i18n' "$d" | wc -l
           done
