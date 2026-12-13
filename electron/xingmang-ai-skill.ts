@@ -718,8 +718,9 @@ export function selectImageSkillGroup(groups: readonly { name: string }[]): stri
 
 /**
  * 历史账号那套后端（Sub2API）出图的分组。分组名跟星芒账号是两份：画布给历史账号默认用的就是 GPT-image2
- * （canvas-v2 的 sub2ApiCanvasMediaPreferences）。Sub2API 只让接 OpenAI（或 Grok）上游、后台勾了「允许图片生成」的
- * 分组出图，画图脚本默认用 OpenAI 的图片模型，所以名单外只认接 OpenAI 上游、名字一看就是出图的那一个。
+ * （canvas-v2 的 sub2ApiCanvasMediaPreferences，2026-12-13 服务端实测生成、改图都通）。Sub2API 只让接 OpenAI（或 Grok）
+ * 上游、后台勾了「允许图片生成」的分组出图（接 Gemini 的分组图片接口直接 404，Grok 那边眼下没有出图的账号），
+ * 画图脚本默认用 OpenAI 的图片模型，所以名单外只认接 OpenAI 上游、名字一看就是出图的那一个。
  */
 export const HISTORY_IMAGE_SKILL_GROUP_NAMES = ['GPT-image2'] as const
 const HISTORY_IMAGE_SKILL_GROUP_NAME_PATTERN = /image|图片|生图|画图|绘图/i
@@ -1542,8 +1543,9 @@ export async function syncXingmangAiSkill(
     options.loadAccountGroupHints ? options.loadAccountGroupHints().catch(() => null) : Promise.resolve(null),
   ])
   assertSameSkillSession(options.accountService, session)
-  // 历史账号那套后端（Sub2API）只认它自己的出图分组，也不签 Codex 那把：它接 OpenAI 上游的分组默认不许出图，
-  // 每张图都要先被 Codex 那把拒一次（403）才换过来，还多在客户电脑上放一把明文。
+  // 历史账号那套后端（Sub2API）只用出图分组那一把，不签 Codex 那把：分组要后台另开「允许图片生成」才出图，开没开
+  // 客户端看不见（2026-12-13 服务端核过 Codex_pro 开着，换了也看不出来），专门出图、画布也用的那个分组最稳；
+  // 一张图只走一个分组，扣费也只落在一处，客户电脑上也少放一把明文。
   const historical = session.siteId === 'solov-api'
   const imageGroup = historical
     ? selectHistoryImageSkillGroup(groups)
