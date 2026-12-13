@@ -26,7 +26,9 @@
   用它自己写死的 gpt-6.1-terra 整理记忆，请求头带 `x-openai-memgen-request`。密钥照样要是写进去的那把，只有它一条、
   没有客户那句话的照样算失败。
 - 0.177.3 连本机假中转核过：Codex 正常回答、退出码 0；记忆那一条被中转拒了（503）也不影响回答、不往屏幕上报错；第二次启动
-  没有新对话可整理时不再发。GPT-6.x 这一代（Responses Lite）用密钥时请求里本来就不带搜索工具，「实时」只对 GPT-5.5 这类
-  起作用（带一件 `external_web_access = true` 的 `web_search`）。
-- 没演过：中转上 effort `max`（等探测那一轮）、GPT-5.5 的实时搜索、记忆那两个型号在历史账号站有没有；
+  没有新对话可整理时不再发。网页搜索两种走法：GPT-5.5 这类在对话请求里带一件 `external_web_access = true` 的
+  `web_search`；GPT-6.x 这一代（Responses Lite）请求里没有它，改由 Codex 自己的 `web.run`（代码模式里的 `tools.web__run`）
+  在模型要搜时另发 `POST {base_url}/alpha/search`，带客户密钥，请求体是 `id`、`model`、`input`（整段对话）、
+  `commands.search_query`、`settings.external_web_access`。中转回错时模型拿到报错照样回答，不中断。
+- 没演过：中转上 effort `max`（等探测那一轮）、中转上真搜（GPT-5.5 的托管搜索、GPT-6.x 的 `/v1/alpha/search`）、记忆那两个型号在历史账号站有没有；
   老版桌面端（26.1201 及更早）读这份推理档位清单；桌面端里的显示。

@@ -1355,8 +1355,9 @@ export const codexRelayDesktopReasoningEfforts: readonly string[] = ['low', 'med
  * - [desktop] enabled-reasoning-efforts：见 codexRelayDesktopReasoningEfforts。
  * - [features] memories：Codex 记忆（缺省关）。打开后每次启动在后台挑最多 2 个闲置 6 小时以上、10 天内的
  *   旧对话总结成记忆，用的是 Codex 写死的 gpt-6-luna / gpt-6.1-terra，走客户的密钥扣费，yoyo 知道这一点后定的开。
- * - 顶层 web_search = "live"：网页搜索用实时。0.90 起就认这个值，更早的不认这个键、当没写。GPT-6.x 这一代
- *   （Responses Lite）用密钥时 Codex 请求里本来就不带搜索工具，这一项只对 GPT-5.5 这类起作用（0.177.3 连假中转看过）。
+ * - 顶层 web_search = "live"：网页搜索用实时。0.90 起就认这个值，更早的不认这个键、当没写。GPT-5.5 这类在
+ *   对话请求里带托管的 web_search 工具；GPT-6.x 这一代（Responses Lite）用的是 Codex 自己的 web.run，搜的时候
+ *   另发 POST {base_url}/alpha/search（0.177.3 连假中转看过；中转那边接不接得住看渠道，没在线上演过）。
  * - 记忆开了以后第一次启动 Codex 就另起一条 gpt-6.1-terra 的整理请求，被中转拒了也不影响回答。
  *
  * 跟别的模板项一样，每个键只在缺省时写，客户写过的（哪怕是 false、别的档位、旧写法的

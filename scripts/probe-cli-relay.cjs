@@ -283,9 +283,10 @@ function runCommand(file, argv, options) {
  * wire_api 与 model_reasoning_effort:0.155.0 那次回归改的正是请求里的推理摘要。
  * effort 缺省是模板写的 xhigh;「持续」「Max」那两轮只换这一项,别的一字不改。
  *
- * web_search = "live" 跟模板一样(2026-12-13 起)。0.177.3 连本机假中转看过:GPT-6.x 这一代
- * (Responses Lite)用密钥时请求里根本不带搜索工具,写不写都一样;GPT-5.5 这类才带一件
- * external_web_access = true 的 web_search,默认型号这一轮测不到它。
+ * web_search = "live" 跟模板一样(2026-12-13 起)。0.177.3 连本机假中转看过:GPT-5.5 这类在对话请求里
+ * 带一件 external_web_access = true 的 web_search;GPT-6.x 这一代(Responses Lite)请求里没有它,
+ * 改由 Codex 自己的 web.run 在模型要搜时另发 POST {base_url}/alpha/search。探测只说一句话,
+ * 两种搜索都不会真发,这一项只为让配置和客户那份一样。
  * 权限两项不照模板的「从不请求审批 + 完整访问权限」写:探测在 CI 的机器上真跑 codex exec,
  * 只读沙箱让它碰不了这台机器;沙箱档位不进请求体,只读不影响探测的结论。
  */
