@@ -9,7 +9,7 @@ import { externalClientDetectionFailures } from './detection-failures'
 import type { IpcHandlerContext } from './context'
 
 export function registerExternalClientHandlers(ctx: IpcHandlerContext): void {
-  const { options, registerTrustedHandler, service, accountService, logDetectionFailures } = ctx
+  const { options, registerTrustedHandler, service, accountService, logDetectionFailures, assertInstallAccount } = ctx
   registerTrustedHandler('external-clients:scan', async (_event, force: unknown, input: unknown) => {
     if (force !== undefined && typeof force !== 'boolean') throw new Error('客户端检测参数格式错误')
     // 上次的结果只用来先把首页那几行画出来：不起盘点、不记检测失败，真的结果回来再说。
@@ -23,9 +23,10 @@ export function registerExternalClientHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('external-clients:install', (_event, tool: unknown, request: unknown) => {
     if (!isActiveExternalToolId(tool)) throw new Error('未知的外部客户端类型')
     const update = parseDesktopAppUpdateRequest(request)
-    return runWhenOn(options.remoteFeatures, `install:${tool}`, toolInstallOffMessage(externalClientNames[tool]), () => (
-      update ? service.installExternalClient(tool, _event.sender, update) : service.installExternalClient(tool, _event.sender)
-    ))
+    return runWhenOn(options.remoteFeatures, `install:${tool}`, toolInstallOffMessage(externalClientNames[tool]), async () => {
+      await assertInstallAccount(tool)
+      return update ? service.installExternalClient(tool, _event.sender, update) : service.installExternalClient(tool, _event.sender)
+    })
   })
   registerTrustedHandler('external-clients:cancel-install', (_event, tool: unknown) => {
     if (!isActiveExternalToolId(tool)) throw new Error('未知的外部客户端类型')

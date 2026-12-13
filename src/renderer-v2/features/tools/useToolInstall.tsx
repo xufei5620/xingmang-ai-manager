@@ -27,6 +27,7 @@ import { clientLaunchWaitLabel, externalLaunchWarning } from './launch-notice'
 import { externalAutoConnectAttemptKey, externalAutoConnectEligible, externalDetectedAutoConnectTarget, type ExternalAutoConnectOutcome } from './external-client-auto-connect'
 import { externalClientConnectedText } from './external-client-notice'
 import { installedToolSyncLabel } from './useToolbox'
+import { installAccountGateOf, type InstallAccountGate } from './install-gate'
 
 interface ToolInstallOptions {
   app: AppApi
@@ -51,6 +52,10 @@ interface ToolInstallOptions {
   setConfirmation: Dispatch<SetStateAction<PendingConfirmation | null>>
   setOperationError: Dispatch<SetStateAction<OperationFailure | null>>
   setExternalClient: Dispatch<SetStateAction<ExternalToolId | null>>
+  /** 没登录、余额为 $0 时不让装（install-gate.ts）：这时点安装、更新就交给 onInstallGate，不往下装。 */
+  installGate: InstallAccountGate | null
+  /** 说一句先登录、先充值，并打开登录框或充值页；主进程拦下的那一次也走这里。 */
+  onInstallGate(gate: InstallAccountGate): void
 }
 
 /**
@@ -58,7 +63,7 @@ interface ToolInstallOptions {
  * 工具卡上（toolbox.run）；装完把账号密钥写进去再重新检测，这一段也算在同一个任务里。
  */
 export function useToolInstall(options: ToolInstallOptions) {
-  const { app, toolsApi, toolbox, toast, perform, platform, session, scope, latestScope, offline, offlineNow, mounted, accountEpoch, accountKeysReady, runAccountBootstrap, refreshRecent, navigate, setAuth, setConfirmation, setOperationError, setExternalClient } = options
+  const { app, toolsApi, toolbox, toast, perform, platform, session, scope, latestScope, offline, offlineNow, mounted, accountEpoch, accountKeysReady, runAccountBootstrap, refreshRecent, navigate, setAuth, setConfirmation, setOperationError, setExternalClient, installGate, onInstallGate } = options
   // 首页卡片上正在装的是更新、回到推荐版本还是退回（v4 批 04）：进度那一行开头说清楚。
   const [installIntents, setInstallIntents] = useState<Partial<Record<ToolId, ToolInstallIntent>>>({})
   // 首页卡片上第一次装没装上的原因：卡片写「没装上：…，已撤回」，「看原因」再弹一次同一个错误框。
@@ -81,6 +86,7 @@ export function useToolInstall(options: ToolInstallOptions) {
     if (management === 'external' && state.platform.platform === 'linux') { toast.show(`${tools.find((tool) => tool.id === id)?.name ?? '该工具'}暂不支持在本机一键安装。`, 'neutral'); return 'skipped' }
     if (management === 'external') { navigate('tutorial', macDesktopTutorialTopic); toast.show('当前系统需手动下载安装，教程中提供完整步骤。', 'neutral'); return 'skipped' }
     if (offline) { toast.show(offlineActionMessage, 'warn'); return 'skipped' }
+    if (installGate) { onInstallGate(installGate); return 'skipped' }
     const definition = tools.find((tool) => tool.id === id)
     const toolName = definition?.name ?? '工具'
     const plan = id === 'codexDesktop'
@@ -107,6 +113,8 @@ export function useToolInstall(options: ToolInstallOptions) {
     let uninstalling = false
     let finishing = false
     let outcome: ToolInstallOutcome = 'installed'
+    // 按钮没拦住、主进程查出来没登录或余额为 $0（install-account-gate.ts）：没装，也不算失败，任务结束后说一句、去登录或充值。
+    const gated: { gate?: InstallAccountGate } = {}
     // 认不出来路的那份旁边另装一份（R1）是第一次装星芒自己的，不说成「已更新」。
     const updating = Boolean(current?.status.installed) && !isUnrecognizedInstall(current?.status)
     // 收尾必须留在同一个安装任务里。任务一结束工具行就回落到安装前的快照：
@@ -141,6 +149,9 @@ export function useToolInstall(options: ToolInstallOptions) {
           if (!await uninstallBeforeSwitch(id, toolName)) { outcome = 'skipped'; return }
         }
         catch (cause) {
+          // 主进程先看账号再卸：拦下时官方那份还在，不用刷新。
+          gated.gate = installAccountGateOf(cause) ?? undefined
+          if (gated.gate) { outcome = 'skipped'; return }
           void toolbox.refresh(true).catch(() => undefined)
           throw cause
         }
@@ -156,6 +167,8 @@ export function useToolInstall(options: ToolInstallOptions) {
         // 环境已经装好、工具没装上：刷新一次，下次再点只剩装工具这一段。
         // 换装时官方那份已经卸掉了：刷新后这一行变回「安装」，再点一次就好。
         if (plan.prepare.length > 0 || switchVersion) void toolbox.refresh(true).catch(() => undefined)
+        gated.gate = installAccountGateOf(cause) ?? undefined
+        if (gated.gate) { outcome = 'skipped'; return }
         throw cause
       }
       finishing = true
@@ -163,6 +176,7 @@ export function useToolInstall(options: ToolInstallOptions) {
       const keyWritten = await syncAfterToolInstalled(id)
       if (done) done.keyWritten = keyWritten
     }, { cancel: async () => preparing ? { cancelled: false, reason: '正在准备运行环境，此步骤无法取消；准备完成后将继续安装工具。' } : uninstalling || finishing ? { cancelled: false, reason: '此步骤已无法取消。' } : toolsApi.cancelInstall(id), notice: { updating, unfinished: () => outcome !== 'installed' } })
+    if (gated.gate && mounted.current) onInstallGate(gated.gate)
     // run 返回 false 只有两种：用户取消了，或同一个工具已经有一次安装在跑。
     return finished ? outcome : 'skipped'
   }
@@ -275,19 +289,29 @@ export function useToolInstall(options: ToolInstallOptions) {
     retry?.()
   }
   async function installExternal(id: ExternalToolId) {
+    if (installGate) { onInstallGate(installGate); return }
     const epoch = accountEpoch.capture()
     const connect: { outcome?: ExternalAutoConnectOutcome } = {}
     let connecting = false
+    const gated: { gate?: InstallAccountGate } = {}
     try {
       // 装好以后从没配置过的，在同一个任务里替他连一次（决定单 D7），进度那一行用命令行工具装完时那句。
       // 没登录、换了账号、配过别家或开着的，照旧停在「确认连接」。
       const completed = await toolbox.run(id, '正在安装', async (report) => {
-        const status = await toolsApi.installExternal(id)
+        let status: ExternalClientStatus
+        try { status = await toolsApi.installExternal(id) }
+        catch (cause) {
+          // 同 install：主进程查出没登录或余额为 $0，没装，不算失败。
+          gated.gate = installAccountGateOf(cause) ?? undefined
+          if (gated.gate) return
+          throw cause
+        }
         if (!session.authenticated || !session.account || scope !== latestScope.current || !epoch() || !externalAutoConnectEligible(status)) return
         connecting = true
         report(installedToolSyncLabel)
         connect.outcome = await toolsApi.autoConnectExternal(status, 'install', epoch)
-      }, { cancel: async () => connecting ? { cancelled: false, reason: '此步骤已无法取消。' } : toolsApi.cancelExternalInstall(id), notice: {} })
+      }, { cancel: async () => connecting ? { cancelled: false, reason: '此步骤已无法取消。' } : toolsApi.cancelExternalInstall(id), notice: { unfinished: () => Boolean(gated.gate) } })
+      if (gated.gate) { if (mounted.current) onInstallGate(gated.gate); return }
       if (!completed || !mounted.current || !epoch()) return
       await toolbox.refreshExternal()
       if (!mounted.current || !epoch()) return
@@ -462,6 +486,8 @@ export function useToolInstall(options: ToolInstallOptions) {
     const target = version?.replace(/^v/, '')
     const goingBack = intent === 'rollback' && current !== undefined && recommendedVersionVerb(current) === '回到'
     if (goingBack && target && current?.currentVersion) {
+      // 拦着时先说先登录、先充值，别先问一句「回到推荐版本？」点了确认才说装不了。
+      if (installGate) { onInstallGate(installGate); return }
       const installed = current.currentVersion.replace(/^v/, '')
       setConfirmation({ title: `回到推荐版本 v${target}？`, label: `回到 v${target}`, tool: id,
         body: <><p>{`现在装的是 v${installed}，比星芒验证过的版本新。遇到问题时可以回到 v${target}。`}</p><p>配置和历史会话均会保留。</p></>,

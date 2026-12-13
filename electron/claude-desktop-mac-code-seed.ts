@@ -38,7 +38,7 @@ import {
 } from './claude-desktop-component-manifest'
 import { claudeCodeMacObjectKey, resolveClaudeCodeMacPin, type ClaudeCodeMacPin } from './claude-desktop-component-keys'
 import type { ClaudeDesktopComponentTarget } from './claude-desktop-workspace-seed'
-import { desktopPackageBucketOrigin, fetchDesktopBucketResource } from './desktop-package-bucket'
+import { desktopBucketObjectsAllowed, desktopPackageBucketOrigin, fetchDesktopBucketResource } from './desktop-package-bucket'
 import { installMinimumFreeBytes, readDiskSpace, type DiskSpaceReading } from './disk-space'
 import { downloadWithResume, DownloadStalledError } from './download-retry'
 import { statForeignAsar } from './foreign-asar'
@@ -60,6 +60,7 @@ export type ClaudeDesktopMacCodeSkipReason =
   | 'started-meanwhile'
   | 'install-in-progress'
   | 'recently-failed'
+  | 'account-not-eligible'
   | 'extract-failed'
   | 'write-failed'
   | 'timeout'
@@ -453,7 +454,7 @@ function installInProgress(): MacSeedSkip {
 // 这几样是「这一版这次没放成、过一阵再试可能就好」：后台同一版 30 分钟内不再试，免得首页每刷一次就白下一遍。
 const retryableSkipReasons = new Set<ClaudeDesktopMacCodeSkipReason>(['disk-space', 'download-failed', 'extract-failed', 'write-failed', 'timeout'])
 // 后台那次碰到这几样不记日志：开关关着、刚失败过，首页每刷一次都会碰到。
-const quietBackgroundSkipReasons = new Set<ClaudeDesktopMacCodeSkipReason>(['unsupported-platform', 'remote-off', 'recently-failed'])
+const quietBackgroundSkipReasons = new Set<ClaudeDesktopMacCodeSkipReason>(['unsupported-platform', 'remote-off', 'recently-failed', 'account-not-eligible'])
 
 export function createClaudeDesktopMacCodeSeeder(options: ClaudeDesktopMacCodeSeederOptions): ClaudeDesktopMacCodeSeeder {
   const timeoutMs = options.timeoutMs ?? claudeDesktopMacCodeSeedTimeoutMs
@@ -650,6 +651,8 @@ export function createClaudeDesktopMacCodeSeeder(options: ClaudeDesktopMacCodeSe
     if (!launching && failed !== undefined && now() - failed >= 0 && now() - failed < claudeDesktopMacCodeBackgroundRetryMs) {
       throw new MacSeedSkip('recently-failed', '这一版刚才没放成，后台过一阵再试', { version: pin.version })
     }
+    // 下载站只给确认有余额的账号下（yoyo 2026-12-13）：没登录、余额为 $0、一时读不到都不下，也不算失败，登好、充好下次再放。
+    if (!await desktopBucketObjectsAllowed()) throw new MacSeedSkip('account-not-eligible', '当前账号未确认有余额，这次不替 Claude Desktop 放程序', { version: pin.version })
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs)
     timer.unref?.()
@@ -686,7 +689,7 @@ export function createClaudeDesktopMacCodeSeeder(options: ClaudeDesktopMacCodeSe
       if (!(background && quietBackgroundSkipReasons.has(reason)) && !repeated) {
         if (background) loggedBackgroundSkips.add(reason)
         // 这几样是「本来就不该做」或者「等会儿再说」，不是出了岔子。
-        const quiet = reason === 'unsupported-platform' || reason === 'remote-off' || reason === 'recently-failed' || reason === 'install-in-progress'
+        const quiet = reason === 'unsupported-platform' || reason === 'remote-off' || reason === 'recently-failed' || reason === 'install-in-progress' || reason === 'account-not-eligible'
         log(quiet ? 'info' : 'warn', 'claude-desktop.mac-code-seed.skipped', message, { reason, ...(background ? { background: true } : {}), ...detail })
       }
       return { status: 'skipped', reason }

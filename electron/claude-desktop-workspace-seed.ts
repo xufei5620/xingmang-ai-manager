@@ -32,7 +32,7 @@ import {
   type ClaudeDesktopVmPlatformKey,
 } from './claude-desktop-component-manifest'
 import { claudeDesktopVmPlatformKey, claudeDesktopWorkspaceObjectKey } from './claude-desktop-component-keys'
-import { desktopPackageBucketOrigin, fetchDesktopBucketResource } from './desktop-package-bucket'
+import { desktopBucketObjectsAllowed, desktopPackageBucketOrigin, fetchDesktopBucketResource } from './desktop-package-bucket'
 import { readDiskSpace, installMinimumFreeBytes, type DiskSpaceReading } from './disk-space'
 import { downloadWithResume, DownloadStalledError } from './download-retry'
 import { statForeignAsar } from './foreign-asar'
@@ -53,6 +53,7 @@ export type ClaudeDesktopWorkspaceSkipReason =
   | 'target-unresolved'
   | 'recently-delivered'
   | 'recently-failed'
+  | 'account-not-eligible'
   | 'disk-space'
   | 'download-failed'
   | 'write-failed'
@@ -353,6 +354,10 @@ export function createClaudeDesktopWorkspaceSeeder(options: ClaudeDesktopWorkspa
     if (lastFailure !== undefined && now() - lastFailure < claudeDesktopWorkspaceRetryCooldownMs && lastFailure <= now()) {
       throw new WorkspaceSkip('recently-failed', '刚才从下载站下工作区没下成，过一阵再试', { sha: sha.slice(0, 12) })
     }
+    // 下载站只给确认有余额的账号下（yoyo 2026-12-13）：没登录、余额为 $0、一时读不到都不下，也不算失败，登好、充好下次再放。
+    if (!await desktopBucketObjectsAllowed()) {
+      throw new WorkspaceSkip('account-not-eligible', '当前账号未确认有余额，这次不替 Claude Desktop 下工作区', { sha: sha.slice(0, 12) })
+    }
     const total = missing.reduce((sum, file) => sum + file.size, 0)
     const needed = missing.reduce((sum, file) => sum + file.size + (file.rawSize ?? file.size * rawSizeFallbackRatio), 0) + installMinimumFreeBytes
     const space = await diskSpace(target.profileDirectory).catch(() => null)
@@ -420,7 +425,7 @@ export function createClaudeDesktopWorkspaceSeeder(options: ClaudeDesktopWorkspa
     const pending = seedNow(clientPath).catch((error: unknown): ClaudeDesktopWorkspaceSeedOutcome => {
       if (error instanceof WorkspaceSkip) {
         // 这几样是「本来就不该做」，不是出了岔子。
-        const quiet = ['unsupported-platform', 'not-same-user', 'remote-off', 'recently-delivered', 'recently-failed'].includes(error.reason)
+        const quiet = ['unsupported-platform', 'not-same-user', 'remote-off', 'recently-delivered', 'recently-failed', 'account-not-eligible'].includes(error.reason)
         log(quiet ? 'info' : 'warn', 'claude-desktop.workspace-seed.skipped', error.message, { reason: error.reason, ...error.detail })
         return { status: 'skipped', reason: error.reason }
       }
