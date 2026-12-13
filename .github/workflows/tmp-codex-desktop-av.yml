@@ -1,0 +1,111 @@
+# 临时：核 Codex 桌面端（最新 Mac 包）用密钥登录时怎么附音频、视频（GPT-6.3 Astra），核完就删
+name: tmp-codex-desktop-av
+
+on:
+  push:
+    branches: [claude/project-thread-7y9unn]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download newest Codex desktop (Apple Silicon) from the official appcast
+        run: |
+          set -euo pipefail
+          mkdir -p work && cd work
+          curl -fsSL https://persistent.oaistatic.com/codex-app-prod/appcast.xml -o appcast.xml
+          python3 - <<'PY'
+          import re
+          xml = open('appcast.xml', encoding='utf-8').read()
+          items = re.findall(r'<item>(.*?)</item>', xml, re.S)
+          best = None
+          for it in items:
+              ver = re.search(r'<sparkle:version>([^<]+)</sparkle:version>', it)
+              short = re.search(r'<sparkle:shortVersionString>([^<]+)</sparkle:shortVersionString>', it)
+              url = re.search(r'<enclosure[^>]*url="([^"]+)"', it)
+              date = re.search(r'<pubDate>([^<]+)</pubDate>', it)
+              if not (ver and url):
+                  continue
+              key = int(re.sub(r'\D', '', ver.group(1)) or 0)
+              row = (key, ver.group(1), short.group(1) if short else '', url.group(1), date.group(1) if date else '')
+              if best is None or row[0] > best[0]:
+                  best = row
+          print('newest', best[1:])
+          open('url.txt', 'w').write(best[3])
+          PY
+          curl -fsSL "$(cat url.txt)" -o app.zip
+          ls -la app.zip
+          unzip -q app.zip -d app
+          find app -maxdepth 4 -name '*.app' | head
+          find app -name '*.asar' | head -20
+          echo '--- windows store feed'
+          curl -fsSL https://persistent.oaistatic.com/codex-app-prod/windows-store-update.json | head -c 600; echo
+      - name: Extract asar archives
+        run: |
+          set -euo pipefail
+          cd work
+          i=0
+          find app -name '*.asar' -not -path '*/node_modules/*' | while read -r a; do
+            i=$((i+1)); out="x/$(basename "$a" .asar)"
+            mkdir -p "$out"
+            npx --yes @electron/asar extract "$a" "$out" || echo "extract failed: $a"
+          done
+          du -sh x/* || true
+      - name: Scan for audio and video handling
+        env:
+          LIMIT: '8'
+          WIDTH: '400'
+        run: |
+          set -euo pipefail
+          cd work
+          cat > scan.py <<'PY'
+          import os, re, sys
+          root = sys.argv[1]
+          pats = [
+            'video_read', 'input_video_reference', 'video_metadata_call', 'videoUnderstanding', 'video_understanding', 'VideoUnderstanding',
+            'input_audio', 'localAudio', 'audioUnderstanding', 'audio_understanding', 'AudioUnderstanding',
+            'video/mp4', 'video/webm', 'video/quicktime', 'ffmpeg', 'purpose:"user_data"', '"user_data"',
+          ]
+          limit_per = int(os.environ.get('LIMIT', '6'))
+          width = int(os.environ.get('WIDTH', '350'))
+          counts = {p: 0 for p in pats}
+          files_hit = {p: set() for p in pats}
+          shown = {p: 0 for p in pats}
+          for dp, dn, fn in os.walk(root):
+              for n in fn:
+                  if not n.endswith(('.js', '.mjs', '.cjs', '.json', '.html')):
+                      continue
+                  path = os.path.join(dp, n)
+                  try:
+                      data = open(path, 'rb').read().decode('utf-8', 'replace')
+                  except Exception:
+                      continue
+                  for p in pats:
+                      for m in re.finditer(re.escape(p), data):
+                          counts[p] += 1
+                          files_hit[p].add(os.path.relpath(path, root))
+                          if shown[p] < limit_per:
+                              shown[p] += 1
+                              s = max(0, m.start() - width); e = min(len(data), m.end() + width)
+                              snip = data[s:e].replace('\n', ' ')
+                              print(f'=== [{p}] {os.path.relpath(path, root)} @{m.start()}')
+                              print(snip)
+          print('##### SUMMARY')
+          for p in pats:
+              print(p, counts[p], sorted(files_hit[p])[:8])
+          PY
+          python3 scan.py x
+      - name: Bundled codex binary strings
+        run: |
+          set -euo pipefail
+          cd work
+          find app -type f -name codex -perm -u+x | head -5
+          for b in $(find app -type f -name codex -perm -u+x | head -2); do
+            echo "== $b"; strings -n 6 "$b" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+(-alpha\.[0-9]+)?$' | head -3 || true
+            strings -n 6 "$b" | grep -E -o '.{0,80}(video_read|input_video_reference|video_metadata_call|LocalVideo|localVideo).{0,80}' | head -20 || true
+            echo "input_audio count: $(strings -n 6 "$b" | grep -c input_audio || true)"
+          done
