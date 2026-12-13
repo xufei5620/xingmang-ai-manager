@@ -378,7 +378,7 @@ Key 走的型号菜单）不用抬。
 
 | 工具 | `recommended` | `blocked` | 依据 |
 |---|---|---|---|
-| Claude Code | `2.1.337`（2026-12-07） | `[2.1.265, 2.1.268)`、`[2.1.275, 2.1.277)`、`[2.1.304, 2.1.305)` | 上游 changelog 三条网关回归；抬到 2.1.281、2.1.289、2.1.291、2.1.296、2.1.302、2.1.310、2.1.319、2.1.326、2.1.330、2.1.337 的依据见下文（2.1.303、2.1.316 那两次核过、没合，分别并进 2.1.310、2.1.319；2.1.332、2.1.333 核过、没合，一起并进 2.1.337） |
+| Claude Code | `2.1.346`（2026-12-13） | `[2.1.265, 2.1.268)`、`[2.1.275, 2.1.277)`、`[2.1.304, 2.1.305)` | 上游 changelog 三条网关回归；抬到 2.1.281、2.1.289、2.1.291、2.1.296、2.1.302、2.1.310、2.1.319、2.1.326、2.1.330、2.1.346 的依据见下文（2.1.303、2.1.316 那两次核过、没合，分别并进 2.1.310、2.1.319；2.1.332、2.1.333、2.1.337 核过、没合，一起并进 2.1.346） |
 | Codex CLI | `0.177.3`（2026-12-12） | `[0.155.0, 0.155.1)` | 上游 release note 与 PR #46467（见上一节）；抬到 0.156.1、0.160.0、0.160.1、0.162.1、0.164.0、0.167.0、0.169.0、0.171.0、0.177.3 的依据见下文（0.163.0、0.166.0 核过、没合；0.172.0、0.174.0 在 #2237 里核过、没合） |
 | Gemini CLI | `0.62.0`（2026-10-05） | 无 | 当前 npm `latest`；抬到 0.61.0、0.62.0 的依据见下文。**2026-10-14 下线**：星芒不再装、不再显示它，这一条留着只因为名单要覆盖全部 `ProviderId`（`catalog.ts` 的退役名单），不再抬 |
 | Grok CLI | `1.0.92`（2026-11-23） | 无 | 当前 npm `latest` 且是 xAI stable；本地假接口核过接当前账号的四项配置（1.0.44、1.0.46、1.0.52、1.0.62、1.0.70、1.0.77、1.0.92 各一遍，见下文；1.0.62 核过、没合） |
@@ -390,6 +390,7 @@ Key 走的型号菜单）不用抬。
 - 2026-12-01 合并前 Claude Code 出了 2.1.333，npm `latest` 不再是 2.1.332，同一次改钉 2.1.333（Codex 0.172.0 仍是 `latest`，不动）：`cli-relay-probe` 在 `solov` 上 Claude Code 2.1.333、Codex 0.172.0 都通过，「中转收不收结构化输出」报「收」，两条的 `verifiedSites` 是 `['solov']`；`solov-api` 照旧不测。这一次没合（main 上仍是 2.1.330、0.171.0）。
 - 2026-12-07 每周巡检：npm `latest` 换成 Claude Code 2.1.337、Codex 0.174.0，上一条那次还没合，同一个 PR 改钉这两版，`verifiedSites` 先写空数组，`cli-relay-probe` 在 `solov` 上 Claude Code 2.1.337、Codex 0.174.0 都通过后填回 `['solov']`；`solov-api` 照旧不测。Codex 0.174.0 带着那两个新请求头（见下文）照常拿到回复。「中转收不收结构化输出」这次报「没测出」：本地假接口上钩子拿到回答、拿到不是 JSON 的回答、被 400 拒、一直 5xx 四种情形，2.1.333 与 2.1.337 的调试日志逐字相同，不是写法变了；探测脚本这次起在说明里写明是哪一种（见「谁来验」）。
 - 2026-12-12 抬到 Codex 0.177.3：`cli-relay-probe` 在 `solov` 上默认型号一轮、新加的「持续」一轮（`gpt-6.3-astra`）都通过，`verifiedSites` 是 `['solov']`；Claude Code 同一次照旧通过。
+- 2026-12-13 不等 0.2.27 发完，Claude Code 改钉当时的 npm `latest` 2.1.346（上面 12-01、12-07 两次都没合），Codex 取 main 上的 0.177.3、这次不动；`verifiedSites` 先写空数组，等 `cli-relay-probe` 在 `solov` 上跑过再填；`solov-api` 照旧不测。
 - Claude Code 第一次用共用那把 Key（GPT 分组），中转答「分组 GPT 下模型 claude-opus-5-5 无可用渠道」；换成 Claude 分组的 `XINGMANG_CLI_PATROL_KEY_CLAUDE` 后通过。
 - `solov-api` 上两家都是 401（Codex 看到的是 `INVALID_API_KEY`）。那是历史账号站 `api.solov.cc`，星芒账号签的 Key 在那边本来就认不了。yoyo 同日定「历史站不测」：探测跳过它（`scripts/probe-cli-relay.cjs` 的 `UNPROBED_SITES`），summary 里写明「未在中转实测」。
 - Grok 不在探测范围里。
@@ -755,7 +756,7 @@ tmux 里开交互模式，空 HOME 走完选配色、安全须知、信任文件
 `user`），2.1.333 多一个 `cc-plugin-verbs@builtin`，并给每条加了 `displayName`、`summary`、`category`、`defaultEnabled`。
 星芒插件页（`provider-extensions.ts` 的 `pluginItem`）按 `scope` 认不出它们是自带的，会当成客户装的插件列出来。要不要藏，另开线程查。
 
-**2.1.333 → 2.1.337（2026-12-07 每周巡检）：没有网关回归，网关把出错改写过的 400 / 422 会自己重发。**
+**2.1.333 → 2.1.337（2026-12-07 每周巡检；核过、没合，12-13 并进 2.1.346）：没有网关回归，网关把出错改写过的 400 / 422 会自己重发。**
 2.1.334～2.1.337 逐条读过（`CHANGELOG.md`），大部分是企业管理控制台、Bedrock / Agent Platform / Foundry、VS Code 面板、插件与 mod。和接中转有关的：
 
 - 2.1.334：*Fixed sessions stuck behind a gateway that rewrites API errors: an unknown 400 or 422 is silently resent, then without earlier
@@ -773,10 +774,46 @@ MCP 信息多一个 `built_in`，我们都不写）。`install.cjs`、包里的�
 沙箱（做法同上，2.1.333 一起重跑当对照，逐项相同）：`claude -p "hi"` 两版都拿到回复、只带 `Authorization`，请求体字段、请求头的名字、
 `anthropic-beta` 头一样，主请求 12 个工具（含工具搜索和 1 个延迟加载占位）；假接口对工具搜索一律回 400 时被拒三次、第四次不带它
 （21 个工具）拿到回复；假接口对每个请求都回 400（模拟中转报额度用完）时两版都发 6 次（3 次带工具搜索、3 次不带），最后报出中转原话、
-退出码 1，2.1.334 那条重发没有让次数变多；`--model haiku` 仍发 `claude-haiku-5-5`；`/context` 仍是 1m；主型号回 503 时换到备用的
+退出码 1，2.1.334 那条重发没有让次数变多；`--model haiku` 仍发 `claude-haiku-5-5`；`/context` 仍是 1m（这是显示，自动压缩窗口 2.1.334 起已是 400K，见下一段）；主型号回 503 时换到备用的
 Sonnet 5.5。tmux 里开交互模式，五屏两版逐字相同，只差版本号和答完后随机的结束语。`claude plugin list --json`（含 `--available`）两版
 逐字相同，还是那 5 个 `@builtin` 自带插件。
 中转实测：2026-12-07 `cli-relay-probe` 在 `solov` 上真跑 2.1.337 通过；「中转收不收结构化输出」报「没测出」（见上面 `verifiedSites` 记录那一条）；`solov-api` 照 11-09 的决定不测。
+
+**2.1.337 → 2.1.346（2026-12-13，不等 0.2.27 发完改钉当时的 latest）：没有网关回归，接着聊的几处修好；`/context` 改按自动压缩窗口显示。**
+npm 上没有 2.1.338、2.1.342～2.1.344；2.1.339～2.1.341、2.1.345、2.1.346 逐条读过（`CHANGELOG.md`），大部分是 Bedrock / Vertex / Foundry、
+企业网关与自建 runner、VS Code 面板、插件与 mod。和接中转有关的：
+
+- 2.1.346：*Added `cc_entrypoint` … to `metadata.user_id` in requests through an LLM gateway; `CLAUDE_CODE_ATTRIBUTION_HEADER=0` leaves it out*。
+  假接口上看到 `metadata.user_id` 仍是同一段 JSON 字符串（`device_id`、`account_uuid`、`session_id`），只多一项 `"cc_entrypoint":"sdk-cli"`（`-p` 时）。
+  中转按 JSON 读这一段就不受影响；`solov` 上的实测见下。
+- 2.1.346：网关有自己的型号名时，接着聊丢掉之前的思考和提示缓存修好；2.1.345：经 `ANTHROPIC_BASE_URL` 接着聊时换成另一个型号 ID、下一句失败修好。
+- 2.1.345：经 `ANTHROPIC_BASE_URL` 代理时子代理的状态行少花很多 token；npm 在 Node 18 / 20 上不写版本号装成 2.1.197 修好（我们钉具体版本、随包 Node 24）。
+- 2.1.341：新加 `customHeadersHelper`（给需要短期令牌的网关加请求头），我们不用。
+- 2.1.339：对话接着在另一个账号或组织上继续前，终端里先问一句（退出、换登录、复制一份接着聊）；2.1.341：`claude -p` 接着聊另一个账号或
+  API 密钥的对话前停下（逐步放开，`--allow-account-switch` 或 `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` 放行）。星芒自己不起 `-p`、不接着聊；
+  客户换了账号（星芒换一把密钥）以后自己 `--continue`，沙箱里两版都照常接着聊，没出现这个提示（见下）。
+- 2.1.340：Windows 上 Bash 处理反斜杠改成跟 Git Bash 一样，提醒检查技能和说明里连写两个反斜杠的命令；2.1.341：PreToolUse 钩子把反斜杠
+  改成两个的命令大多拒跑。随包的 `bundled-skills/xingmang-ai` 里没有连写两个反斜杠的命令，星芒也不装 PreToolUse 钩子。Windows 上没演过。
+
+**`/context` 的分母变了，行为没变。** 2.1.346 的 `claude -p /context` 显示 `23.1k / 400k`，2.1.337 同样的配置显示 `23.1k / 1m`。
+原因在 2.1.334：*Changed auto-compact's per-model auto setting to near 400K on most current 1M models, `-p` and SDK runs too (rolling out; on now
+with third-party providers or telemetry off)*——经第三方地址时已经开了，`/autocompact` 在 2.1.337、2.1.346 上都写 `auto (400k tokens)`；
+2.1.336 起状态行的百分比按这个窗口算（原话说跟 `/context` 一样），沙箱里 `-p /context` 的分母到 2.1.346 才换成它，中间哪一版换的没逐版装来查。假接口把用量报成 50 万时，交互里两版都提示
+*Raised this conversation's auto-compact window from 400k to 1m tokens* 而不压缩，报成 99 万时两版都先压缩再回答。也就是说 2.1.337
+起客户的长对话已经是这样：慢慢涨到 40 万附近会压缩，已经超过的提到 100 万。设置里写 `autoCompactWindow: 1000000`（或环境变量
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000`）回到 `/ 1m`。模板照 2026-10-06 的决定不写，交给 Claude Code 自己定。
+
+没碰我们写的配置：`permissions`、`skipWebFetchPreflight`、`skipDangerousModePermissionPrompt`、`effortLevel`、`language`、`cleanupPeriodDays`、
+`statusLine`、钩子、`DISABLE_AUTOUPDATER`、`fallbackModel`、`modelPicker` 都没有相关条目。`install.cjs`（sha256 `49e8406d…44eb`）、包里的文件列表、
+`bin` 与 `optionalDependencies` 的写法与 2.1.337 逐字相同，安装路径不用动。
+
+沙箱（做法同上，2.1.337 一起重跑当对照，逐项相同，只差交互里随机的结束语和信任文件夹那屏一处大小写）：`claude -p "hi"` 两版都拿到回复、
+只带 `Authorization`，请求体字段、请求头的名字、`anthropic-beta` 头一样，主请求 12 个工具（含工具搜索和 1 个延迟加载占位）；假接口对工具搜索
+一律回 400 时被拒三次、第四次不带它（21 个工具）拿到回复；对每个请求都回 400 时两版都发 6 次后报出中转原话、退出码 1；一直回 503 时两版
+重试次数一样；`--model haiku` 仍发 `claude-haiku-5-5`；主型号回 503 时换到备用的 Sonnet 5.5；prompt 钩子拿到 `{"ok":true}`、拿到
+`{"ok":false}`、结构化输出被 400 拒三种结果两版一样，探测脚本的判定也一样。先用一把密钥聊一句、换一把密钥再 `-p --continue` 和交互
+`--continue`，两版都照常接着聊、请求带的是新密钥，没出现换账号的提示（第二次打开两版都先问一次要不要把 auto 模式设成默认，跟这次无关）。
+tmux 里开交互模式，五屏两版相同。`claude plugin list --json`（含 `--available`）两版字段一样，还是那 5 个 `@builtin` 自带插件。
 
 **Codex 0.155.1 → 0.156.1（2026-09-23）：为了 GPT-6 Sol / Luna。** OpenAI 9 月 22 日发布
 `gpt-6-sol` 与 `gpt-6-luna`。Codex 按自带的模型目录（`codex-rs/models-manager/models.json`）决定

@@ -113,9 +113,12 @@ describe('cliVerifiedVersions coverage', () => {
     // request size easier to live with; 2.1.333 fixes one more proxy decompression
     // error and adds no gateway regression; 2.1.334-2.1.337 only resend a request a
     // gateway rejects with an unknown 400 or 422 and stop /model choking on a null
-    // display_name, and against the same fake endpoint 2.1.337 sends what 2.1.333 does.
-    expect(cliVerifiedVersions.claude.recommended?.version).toBe('2.1.337')
-    expect(findBlockedCliVersion('claude', '2.1.337')).toBeNull()
+    // display_name, and against the same fake endpoint 2.1.337 sends what 2.1.333 does;
+    // 2.1.339-2.1.346 add cc_entrypoint to metadata.user_id behind a gateway and fix
+    // resumed gateway sessions losing their model ID, thinking and cache, and against
+    // the same fake endpoint 2.1.346 sends what 2.1.337 does.
+    expect(cliVerifiedVersions.claude.recommended?.version).toBe('2.1.346')
+    expect(findBlockedCliVersion('claude', '2.1.346')).toBeNull()
     expect(findBlockedCliVersion('claude', '2.1.276')?.fixed).toBe('2.1.277')
     expect(findBlockedCliVersion('claude', '2.1.304')?.fixed).toBe('2.1.305')
     expect(findBlockedCliVersion('claude', '2.1.305')).toBeNull()
