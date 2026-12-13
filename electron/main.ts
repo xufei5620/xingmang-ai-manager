@@ -141,7 +141,8 @@ import { installThirdPartyUserAgentPolicy } from './third-party-user-agent'
 import { configureRelocatedFolderAccess } from './relocated-folders'
 import { createRemoteFeatureGate } from './remote-feature-gate'
 import { createInstallAccountCheck } from './install-account-gate'
-import { setDesktopBucketObjectAccess } from './desktop-package-bucket'
+import { setDesktopBucketObjectAccess, setDesktopBucketObjectSigner } from './desktop-package-bucket'
+import { createDesktopBucketTicketSigner } from './desktop-bucket-ticket'
 import { RuntimeLogStore } from './runtime-log'
 import { hostNotifier } from './platform/host-notification-bridge'
 import { hiddenWindowNotification, hostNotificationMessage, type PlatformHostNotification } from './platform/notifications'
@@ -2619,6 +2620,18 @@ if (!hasSingleInstanceLock) {
       sessionPending: () => accounts.restoringAccount() !== null || accounts.stalledAccount() !== null,
     })
     setDesktopBucketObjectAccess(() => installAccountCheck.allowsBucketObjects())
+    // 桶里的安装包改用临时地址下（yoyo 2026-12-13「桶那边也要有凭证」，desktop-bucket-ticket.ts）：按包问教程站上的小服务，
+    // 带当前登录的凭证；服务还没上线时照旧用公开地址，服务说没登录、余额为 $0 时这次不走桶。
+    setDesktopBucketObjectSigner(createDesktopBucketTicketSigner({
+      site: packageSite,
+      accountScope: () => {
+        const state = accountService.getSessionState()
+        return state.authenticated && state.account ? `${accounts.getSiteId()}:${state.account.userId}` : null
+      },
+      authorize: (call, rejected) => accounts.withServiceAuthorization(call, rejected),
+      fetch: downloadFetch,
+      onUnavailable: (reason) => runtimeLog.log('info', 'install', 'desktop-bucket.ticket-unavailable', '没要到存储桶的临时地址，这次照旧用公开地址', { reason }),
+    }))
     if (startupQuiet.active()) {
       runtimeLog.log('info', 'main', 'launch.quiet-started', '开机自动启动，检测和更新稍后再做', { durationMs: loginQuietPeriodMs })
       // 托盘在安静期里先用上次落盘的检测结果（能打开哪些工具），真扫描回来再换掉。

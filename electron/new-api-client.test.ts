@@ -4493,6 +4493,60 @@ describe('issueCodexStartupTicket', () => {
   })
 })
 
+describe('withServiceAuthorization', () => {
+  function rotatedTokenResponse(): Response {
+    return jsonResponse({ success: true, message: '', data: { access_token: 'rotated-token', access_expires_at: null } })
+  }
+
+  it('lends the account headers to one call without sending anything itself', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    const seen: Array<Readonly<Record<string, string>>> = []
+    await expect(client.withServiceAuthorization(async (headers) => { seen.push(headers); return 'issued' }, () => false)).resolves.toBe('issued')
+    expect(seen).toEqual([{ Authorization: 'Bearer test-access-token-abc', 'New-Api-User': '42' }])
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('renews the access token once when the other service did not recognise it', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl.mockResolvedValueOnce(rotatedTokenResponse())
+    const seen: string[] = []
+    const result = await client.withServiceAuthorization(async (headers) => {
+      seen.push(headers.Authorization)
+      return seen.length === 1 ? 'login-required' : 'issued'
+    }, (value) => value === 'login-required')
+    expect(result).toBe('issued')
+    expect(seen).toEqual(['Bearer test-access-token-abc', 'Bearer rotated-token'])
+    expect(String(fetchImpl.mock.calls[0][0])).toBe(`${testBaseUrl}/api/user/auth/refresh`)
+  })
+
+  it('hands back a second refusal and keeps the account signed in', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl.mockResolvedValueOnce(rotatedTokenResponse())
+    const call = vi.fn(async () => 'login-required')
+    await expect(client.withServiceAuthorization(call, (value) => value === 'login-required')).resolves.toBe('login-required')
+    expect(call).toHaveBeenCalledTimes(2)
+    expect(client.isAuthenticated()).toBe(true)
+  })
+
+  it('keeps the account signed in when the renewal itself is refused', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    fetchImpl.mockResolvedValueOnce(refreshRejectedResponse())
+    await expect(client.withServiceAuthorization(async () => 'login-required', (value) => value === 'login-required')).rejects.toThrow()
+    expect(client.isAuthenticated()).toBe(true)
+  })
+
+  it('lends nothing when signed out', async () => {
+    const signedOut = createNewApiClient({ baseUrl: testBaseUrl, fetchImpl: vi.fn<NewApiFetch>() })
+    const call = vi.fn(async () => 'issued')
+    await expect(signedOut.withServiceAuthorization(call, () => false)).rejects.toThrow()
+    expect(call).not.toHaveBeenCalled()
+  })
+})
+
 describe('parseCodexStartupTicket', () => {
   it('accepts a url-safe ticket with a short bounded lifetime', () => {
     expect(parseCodexStartupTicket({ ticket: 'A-b_'.repeat(10), expires_in: 600 })).toEqual({ ticket: 'A-b_'.repeat(10), expiresInSeconds: 600 })

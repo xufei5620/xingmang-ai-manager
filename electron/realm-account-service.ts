@@ -36,6 +36,13 @@ export interface RealmAccountClientHandle {
    * hold. Never rejects; backends without a logout endpoint omit it.
    */
   endSavedSession?(saved: RealmSavedAccount): Promise<void>
+  /**
+   * Main process only: lends the credential of the session this handle holds to one request to another
+   * Xingmang service (the bucket download ticket, desktop-bucket-ticket.ts). A rejection there is treated
+   * as an expired credential: renewed once and asked again; a second rejection comes back as is and never
+   * signs the account out. Handles that cannot lend it omit this.
+   */
+  withServiceAuthorization?<T>(call: (headers: Readonly<Record<string, string>>) => Promise<T>, rejected: (result: T) => boolean): Promise<T>
 }
 export interface RealmAccountServiceOptions {
   vault: RealmAccountVault
@@ -84,6 +91,11 @@ export interface RealmAccountService {
   migrateLegacy(): Promise<void>
   latestLoginHint(): Promise<RealmLoginHintSummary | null>
   loginHintOwner(identifier: string): Promise<RealmAccountOwner | null>
+  /**
+   * 主进程专用：当前登录的那个账号的凭证借给发往星芒自己另一个服务的一次请求（存储桶临时地址）。
+   * 没登录、正在换账号、这种账号借不了都抛错；借的途中换了人也抛（STALE），借到的结果不算数。
+   */
+  withServiceAuthorization<T>(call: (headers: Readonly<Record<string, string>>) => Promise<T>, rejected: (result: T) => boolean): Promise<T>
 }
 interface RuntimeHandle extends RealmAccountClientHandle {
   siteId: RealmAccountSiteId
@@ -638,5 +650,24 @@ export function createRealmAccountService(options: RealmAccountServiceOptions): 
     restoringAccount: () => restoring ? { ...restoring } : null,
     stalledAccount: () => stalled ? { ...stalled } : null,
     latestLoginHint: async () => { await migrateLegacy(); return options.vault.latestLoginHint() },
-    loginHintOwner: async (identifier: string) => { await migrateLegacy(); return options.vault.loginHintOwner(identifier) } })
+    loginHintOwner: async (identifier: string) => { await migrateLegacy(); return options.vault.loginHintOwner(identifier) },
+    withServiceAuthorization })
+
+  async function withServiceAuthorization<T>(call: (headers: Readonly<Record<string, string>>) => Promise<T>, rejected: (result: T) => boolean): Promise<T> {
+    if (busy) throw new RealmAccountError('BUSY')
+    const captured = active
+    const epoch = revision
+    if (!captured.withServiceAuthorization || !captured.client.getSessionState().authenticated) throw new RealmAccountError('UNSUPPORTED')
+    // Same guard as the client proxy above: a renewal made during the loan is persisted before the
+    // answer counts, and a login, switch or sign-out that happened meanwhile wins.
+    const assertCurrent = () => {
+      if (active !== captured || epoch !== revision || busy) throw new RealmAccountError('STALE')
+    }
+    try {
+      const result = await captured.withServiceAuthorization(call, rejected)
+      await captured.persistence
+      assertCurrent()
+      return result
+    } catch (error) { assertCurrent(); throw error }
+  }
 }

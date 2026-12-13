@@ -5,9 +5,9 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   describeDesktopBucketFallback, DesktopBucketAccessDeniedError, desktopBucketIndexMaximumAgeMs, desktopBucketIndexUrl, desktopBucketObjectsAllowed,
-  desktopBucketResponseTime, desktopPackageBucketOrigin, DesktopBucketIndexStaleError, setDesktopBucketObjectAccess, DesktopBucketUnavailableError, downloadDesktopBucketPackage, fetchDesktopBucketResource,
+  desktopBucketResponseTime, desktopPackageBucketOrigin, DesktopBucketIndexStaleError, setDesktopBucketObjectAccess, setDesktopBucketObjectSigner, DesktopBucketUnavailableError, downloadDesktopBucketPackage, fetchDesktopBucketResource,
   isDesktopAlternativeClearlyFaster, isDesktopBucketDownloadTooSlow, isDesktopBucketIndexStale,
-  measureDesktopDownloadSpeed, parseDesktopBucketIndex, readDesktopBucketPackage, validateDesktopBucketUrl,
+  measureDesktopDownloadSpeed, parseDesktopBucketIndex, readDesktopBucketPackage, validateDesktopBucketUrl, validateSignedDesktopBucketUrl,
   type DesktopAlternativeSpeed, type DesktopBucketDownloadProgress, type DesktopBucketPackage, type DesktopBucketPackageId,
 } from './desktop-package-bucket'
 
@@ -123,6 +123,7 @@ async function temporaryFile(): Promise<string> {
 
 afterEach(async () => {
   setDesktopBucketObjectAccess(null)
+  setDesktopBucketObjectSigner(null)
   vi.restoreAllMocks()
   await Promise.all(temporaryDirectories.splice(0).map((directory) => fs.promises.rm(directory, { recursive: true, force: true })))
 })
@@ -351,6 +352,102 @@ describe('desktop package bucket access for the current account', () => {
     expect(await desktopBucketObjectsAllowed()).toBe(true)
     setDesktopBucketObjectAccess(async () => { throw new Error('读取账号余额超时') })
     expect(await desktopBucketObjectsAllowed()).toBe(false)
+  })
+})
+
+function signedObjectUrl(objectUrlValue: string, signature = 'sig'): string {
+  return `${objectUrlValue}?q-sign-algorithm=sha1&q-ak=AKID&q-sign-time=1%3B2&q-key-time=1%3B2&q-header-list=host&q-url-param-list=&q-signature=${signature}`
+}
+
+describe('desktop package bucket temporary addresses', () => {
+  it('downloads packages through the address the ticket service signed', async () => {
+    const payload = Buffer.alloc(4096, 0x5a)
+    const item = release(payload)
+    const signedUrlFor = vi.fn(async () => signedObjectUrl(item.url))
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => packageResponse(payload, { 'content-length': String(payload.byteLength) }))
+    await expect(downloadDesktopBucketPackage(item, await temporaryFile(), { fetch })).resolves.toMatchObject({ size: payload.byteLength })
+    expect(signedUrlFor).toHaveBeenCalledWith(new URL(item.url).pathname.slice(1), expect.objectContaining({ renew: false }))
+    expect(fetch).toHaveBeenCalledWith(signedObjectUrl(item.url), expect.objectContaining({ redirect: 'manual', credentials: 'omit' }))
+  })
+
+  it('keeps using the public address while the service is not there', async () => {
+    const served = new Response('ok', { status: 200 })
+    setDesktopBucketObjectSigner({ signedUrlFor: async () => null })
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => served)
+    const url = objectUrl('xingmang/offline/grok/windows-x64/sha256-abc/grok.exe')
+    await expect(fetchDesktopBucketResource(url, {}, fetch)).resolves.toBe(served)
+    expect(fetch).toHaveBeenCalledWith(url, expect.anything())
+  })
+
+  it('reads the indexes without asking for a temporary address', async () => {
+    const signedUrlFor = vi.fn(async () => 'unused')
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    const served = new Response('{}', { status: 200 })
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => served)
+    await expect(fetchDesktopBucketResource(objectUrl('chatgpt/latest.json'), {}, fetch)).resolves.toBe(served)
+    expect(signedUrlFor).not.toHaveBeenCalled()
+    expect(fetch).toHaveBeenCalledWith(objectUrl('chatgpt/latest.json'), expect.anything())
+  })
+
+  it('does not ask for a temporary address when the account check already said no', async () => {
+    const signedUrlFor = vi.fn(async () => 'unused')
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    setDesktopBucketObjectAccess(async () => false)
+    await expect(fetchDesktopBucketResource(objectUrl('xingmang/offline/grok/a.exe'), {}, async () => new Response('x'))).rejects.toBeInstanceOf(DesktopBucketAccessDeniedError)
+    expect(signedUrlFor).not.toHaveBeenCalled()
+  })
+
+  it('asks for a new address when the bucket refuses the old one, at most twice', async () => {
+    const url = objectUrl('xingmang/offline/grok/windows-x64/sha256-abc/grok.exe')
+    let issued = 0
+    const signedUrlFor = vi.fn(async (_key: string, _options: { renew: boolean }) => signedObjectUrl(url, `sig-${++issued}`))
+    setDesktopBucketObjectSigner({ signedUrlFor })
+    const fetch = vi.fn<typeof globalThis.fetch>(async (input) => new Response('denied', { status: String(input).endsWith('sig-2') ? 200 : 403 }))
+    await expect(fetchDesktopBucketResource(url, {}, fetch)).resolves.toMatchObject({ status: 200 })
+    expect(signedUrlFor.mock.calls.map(([, options]) => options.renew)).toEqual([false, true])
+
+    issued = 10
+    signedUrlFor.mockClear()
+    fetch.mockImplementation(async () => new Response('denied', { status: 403 }))
+    await expect(fetchDesktopBucketResource(url, {}, fetch)).resolves.toMatchObject({ status: 403 })
+    expect(signedUrlFor.mock.calls.map(([, options]) => options.renew)).toEqual([false, true, true])
+  })
+
+  it('stops using the bucket when the service refuses the account', async () => {
+    const payload = Buffer.alloc(4096, 0x5a)
+    const destination = await temporaryFile()
+    setDesktopBucketObjectSigner({ signedUrlFor: async () => { throw new DesktopBucketUnavailableError('临时地址服务说当前账号余额为 $0，不从存储桶下载') } })
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => packageResponse(payload, { 'content-length': String(payload.byteLength) }))
+    const failure = await downloadDesktopBucketPackage(release(payload), destination, { fetch }).catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(DesktopBucketUnavailableError)
+    expect(fetch).not.toHaveBeenCalled()
+    expect(fs.existsSync(destination)).toBe(false)
+  })
+
+  it.each([
+    ['another host', (url: string) => signedObjectUrl(url).replace(new URL(desktopPackageBucketOrigin).host, 'evil.example')],
+    ['another file', (url: string) => signedObjectUrl(`${url}.other`)],
+    ['plain http', (url: string) => signedObjectUrl(url).replace('https:', 'http:')],
+    ['a port', (url: string) => signedObjectUrl(url).replace(new URL(desktopPackageBucketOrigin).host, `${new URL(desktopPackageBucketOrigin).host}:8443`)],
+    ['user info', (url: string) => signedObjectUrl(url).replace('https://', 'https://user:pass@')],
+    ['a fragment', (url: string) => `${signedObjectUrl(url)}#x`],
+    ['no signature', (url: string) => url],
+    ['not an address', () => 'not a url'],
+  ] as const)('refuses a temporary address with %s', async (_label, build) => {
+    const url = objectUrl('xingmang/offline/grok/windows-x64/sha256-abc/grok.exe')
+    expect(() => validateSignedDesktopBucketUrl(build(url), new URL(url))).toThrow(DesktopBucketUnavailableError)
+    setDesktopBucketObjectSigner({ signedUrlFor: async () => build(url) })
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response('x'))
+    await expect(fetchDesktopBucketResource(url, {}, fetch)).rejects.toBeInstanceOf(DesktopBucketUnavailableError)
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('still refuses a redirect from the signed address', async () => {
+    const url = objectUrl('xingmang/offline/grok/windows-x64/sha256-abc/grok.exe')
+    setDesktopBucketObjectSigner({ signedUrlFor: async () => signedObjectUrl(url) })
+    await expect(fetchDesktopBucketResource(url, {}, async () => new Response(null, { status: 302, headers: { location: 'https://evil.example/' } })))
+      .rejects.toThrow('存储桶返回了跳转（HTTP 302）')
   })
 })
 
