@@ -86,7 +86,9 @@ describe('renderer-v2 account dialogs in the v4 layout', () => {
     expect(markup).toContain('注册星芒账号')
     expect(tagOf(markup, 'register-cancel')).toContain('data-modal-close="true"')
     expect(markup).toMatch(/data-testid="register-submit"[^>]*>.*注册并登录</)
-    expect(markup).toContain('准备就绪后即可「注册并登录」。')
+    // While the account service is still being read, the top line already says so; no second line above the button.
+    expect(markup).toContain('正在准备注册…')
+    expect(markup).not.toContain('register-submit-hint')
     expect(markup).toContain('placeholder="最多 20 位"')
     // One password box with its own show/hide eye; no second box to type it again (D49).
     expect(markup).toContain('data-testid="register-password"')
@@ -107,15 +109,23 @@ describe('renderer-v2 account dialogs in the v4 layout', () => {
   it('starts password recovery with a bar stepper and a way back to login', () => {
     const markup = render(false, { initialMode: 'recovery' })
     expect(markup).toContain('找回星芒账号密码')
-    expect(markup).toMatch(/<ol class="auth-stepper"[^>]*><li aria-current="step"[^>]*><i aria-hidden="true"><\/i><span>获取邮件<\/span>/)
+    expect(markup).toMatch(/<ol class="auth-stepper"[^>]*><li aria-current="step"[^>]*><i aria-hidden="true"><\/i><span>填写邮箱<\/span>/)
     expect(markup).toContain('请填写注册邮箱，系统将发送包含重置码的邮件。')
+    expect(markup).toMatch(/<span>填写邮箱<\/span>.*<span>输入重置码<\/span>.*<span>设置新密码<\/span>/)
     expect(markup).toMatch(/data-testid="forgot-send"[^>]*>.*发送重置邮件</)
     expect(markup).toMatch(/已想起密码？<button[^>]*data-testid="forgot-back-login"[^>]*>返回登录</)
+    // The history set's website and support sentence never shows in this set.
+    expect(markup).not.toContain('历史账号')
+    expect(markup).not.toContain('forgot-help')
   })
 
   it('sends a history account to its website with the shorter wording', () => {
     const markup = render(false, { initialMode: 'recovery', packageSite: 'api' })
-    expect(markup).toContain('如官网未提供找回入口，请联系官网客服。')
+    expect(markup).toContain('历史账号需前往官网找回密码。如无法找回，请')
+    expect(markup).not.toContain('官网客服')
+    // 「联系客服」opens the in-app support when the host offers it, and stays plain text otherwise.
+    expect(markup).toContain('如无法找回，请联系客服。')
+    expect(render(false, { initialMode: 'recovery', packageSite: 'api', onHelp: () => undefined })).toMatch(/如无法找回，请<button[^>]*data-testid="forgot-help"[^>]*>联系客服<\/button>。/)
     expect(markup).toContain('data-testid="forgot-open-website"')
     expect(markup).toContain('data-testid="forgot-back-login"')
   })

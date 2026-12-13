@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FocusEvent, type ReactNode } from 'react'
-import { ArrowRight, CircleAlert, Copy, ExternalLink, Eye, EyeOff, Headset, Info, KeyRound, LogIn, Mail, RefreshCw, RotateCcw, UserPlus } from 'lucide-react'
+import { ArrowRight, CircleAlert, Copy, ExternalLink, Eye, EyeOff, Headset, Info, KeyRound, LogIn, Mail, RefreshCw, RotateCcw } from 'lucide-react'
 import type { AccountLoginResult, AccountStatus, LegalDocumentKind } from '../../../../electron/ipc-contract'
 import { normalizeEmailVerificationCode } from '../../../../electron/email-verification-code'
 import { Button, Confirm, Dialog, Input } from '../../ui'
@@ -110,6 +110,8 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const [recoveryStep, setRecoveryStep] = useState<1 | 2 | 3>(1)
   const [recoveryEmail, setRecoveryEmail] = useState(isEmail(initialIdentifier) ? initialIdentifier : '')
   const [recoveryText, setRecoveryText] = useState('')
+  // 找回第 1、2 步各只有一格：填漏、填错的红字挂在那一格下面、框变红，跟注册框一样。
+  const [recoveryErrors, setRecoveryErrors] = useState<{ email?: string; token?: string }>({})
   // 账号服务重置后给的随机密码。先只在内存里拿来登录、再换成客户设的；只有没换成或客户选「先不设」时才亮出来。
   const [newPassword, setNewPassword] = useState('')
   const [tempShown, setTempShown] = useState(false)
@@ -214,7 +216,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const changeMode = (next: AuthMode, nextIdentifier?: string) => {
     if (locked.current || (next === 'register' && !packageAccounts.registration)) return
     epoch.invalidate()
-    setMode(next); setError(''); setMessage(''); setFailure(null); setBrowserAuthentication(false); setFieldErrors({}); setAgreeError(''); leaveTwoFactor(); clearRecoveredPassword()
+    setMode(next); setError(''); setMessage(''); setFailure(null); setBrowserAuthentication(false); setFieldErrors({}); setAgreeError(''); setRecoveryErrors({}); leaveTwoFactor(); clearRecoveredPassword()
     if (next === 'register') { setPassword(''); setRemember(false) }
     if (nextIdentifier !== undefined) { setIdentifier(nextIdentifier); setPassword(''); loginTouched.current = true }
     if (next === 'recovery') { setRecoveryStep(1); const email = normalizeLoginAccount(identifier); if (isEmail(email)) setRecoveryEmail(email) }
@@ -235,13 +237,15 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
     try { await work(current) } catch (reason) { if (current()) showFailure(reason, action) }
     finally { if (current()) { locked.current = false; setBusy(false) } }
   }
-  const submitLogin = () => {
+  // agreedNow：刚在弹框里点了「同意并登录」，勾选还没落进状态，这一次直接按勾上算。
+  const submitLogin = (agreedNow = false) => {
     // 像注册那样，把邮箱里中文输入法打出来的全角＠、句号当场改在框里（F2）；用户名只去首尾空格，框里不动。
     const account = normalizeLoginAccount(identifier)
     if (account !== identifier.trim()) setIdentifier(account)
     if (!account || !password) { setError('请输入账号和密码'); return }
-    if (!agreed) { setError('请先同意用户协议和隐私政策'); return }
     if (siteId === 'solov-api' && !isEmail(account)) { setError('历史账号请使用注册邮箱登录'); return }
+    // 没勾协议：跟注册一样弹框问一句，点「同意并登录」就接着登，不再只报一句红字让人回去找那个小勾。
+    if (!agreed && !agreedNow) { setAgreePrompt(true); return }
     const login = { username: account, password, siteId }
     void run('登录', async (current) => {
       let result: AccountLoginResult
@@ -378,7 +382,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
     const email = checkEmail()
     if (!isEmail(email)) { setFieldErrors((errors) => ({ ...errors, email: '请填写正确的邮箱' })); return }
     if (registerCooldown.seconds || !passesTypoCheck(email)) return
-    void run('发送验证码', async (current) => { await api.sendVerification(email); if (current()) { registerCooldown.start(); setCodeSent(true); setCodeSentTo(email); setMessage(`验证码已发送至 ${email}。如数分钟内未收到，请检查垃圾邮件。`) } })
+    void run('发送验证码', async (current) => { await api.sendVerification(email); if (current()) { registerCooldown.start(); setCodeSent(true); setCodeSentTo(email) } })
   }
   // agreedNow：刚在弹框里点了「同意并注册」，勾选还没落进状态，这一次直接按勾上算。
   const submitRegistration = (agreedNow = false) => {
@@ -418,6 +422,11 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
       if (current()) { setRegistration((previous) => ({ ...previous, password: '', code: '' })); onAuthenticated(result, { notice: '注册成功，已自动登录' }) }
     })
   }
+  const agreeAndLogin = () => {
+    setAgreePrompt(false)
+    setAgreed(true)
+    submitLogin(true)
+  }
   const agreeAndRegister = () => {
     setAgreePrompt(false)
     updateRegistration('agreed', true)
@@ -432,19 +441,24 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const sendReset = () => {
     if (!source.supportsPasswordReset) return
     const email = checkRecoveryEmail()
-    if (!isEmail(email)) { setError('请填写注册邮箱'); return }
+    // 第 2 步的「重新发送」也走这里：那一步没有邮箱框，填错了退回第 1 步，红字挂在邮箱框下面。
+    if (!isEmail(email)) { setRecoveryStep(1); setRecoveryErrors({ email: '请填写注册邮箱' }); return }
     if (resetCooldown.seconds) return
+    setRecoveryErrors({})
+    const resend = recoveryStep === 2
     void run('发送重置邮件', async (current) => {
       await api.sendReset(email, siteId)
-      if (current()) { resetCooldown.start(); setRecoveryStep(2); setMessage('如该邮箱已注册，数分钟内将收到重置邮件。如未收到，请检查垃圾邮件。') }
+      // 发到了哪个邮箱、收到以后做什么，写在第 2 步输入框上面；重新发送的再在下面说一句。
+      if (current()) { resetCooldown.start(); setRecoveryStep(2); if (resend) setMessage('重置邮件已重新发送。') }
     })
   }
   const submitReset = () => {
     if (!source.supportsPasswordReset) return
     const email = checkRecoveryEmail()
-    if (!isEmail(email)) { setError('请先填写有效的注册邮箱'); return }
+    if (!isEmail(email)) { setRecoveryStep(1); setRecoveryErrors({ email: '请先填写有效的注册邮箱' }); return }
     const parsed = parseRecoveryCode(recoveryText, source.website)
-    if (!parsed.ok) { setError(parsed.error); return }
+    if (!parsed.ok) { setRecoveryErrors({ token: parsed.error }); return }
+    setRecoveryErrors({})
     void run('重置密码', async (current) => {
       const result = await api.reset({ email, token: parsed.token }, siteId)
       if (current()) { clearRecoveredPassword(); setNewPassword(result.newPassword); setRecoveryStep(3); setRecoveryText('') }
@@ -543,7 +557,6 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const forgotInline = Boolean(failure && exitsVisible && failure.kind === 'credentials' && mode === 'login' && !twoFactor && source.supportsPasswordReset)
   const exitButtons = failure && exitsVisible ? [
     ['offline', 'unreachable', 'network', 'unknown'].includes(failure.kind) && isRetryableAction(failure.action) && <Button key="retry" size="xs" icon={RefreshCw} disabled={busy} onClick={() => { if (isRetryableAction(failure.action)) retryFailure(failure.action) }} testId="auth-exit-retry">重试</Button>,
-    failure.kind === 'credentials' && mode === 'login' && !twoFactor && packageAccounts.registration && <Button key="register" size="xs" icon={UserPlus} disabled={busy} onClick={() => changeMode('register')} testId="auth-exit-register">没有账号？立即注册</Button>,
     failure.kind === 'code' && mode === 'register' && status?.emailVerificationEnabled && <Button key="code" size="xs" icon={Mail} disabled={busy || Boolean(registerCooldown.seconds)} onClick={sendVerification} testId="auth-exit-code">{registerCooldown.seconds ? `${registerCooldown.seconds} 秒后重新获取` : '重新获取验证码'}</Button>,
     failure.kind === 'taken' && mode === 'register' && <Button key="login" size="xs" icon={LogIn} disabled={busy} onClick={() => changeMode('login', normalizeEmail(registration.email))} testId="auth-exit-login">使用该邮箱登录</Button>,
     failure.kind === 'taken' && mode === 'register' && <Button key="forgot" size="xs" icon={KeyRound} disabled={busy} onClick={() => goRecovery(normalizeEmail(registration.email))} testId="auth-exit-forgot">找回密码</Button>,
@@ -565,12 +578,12 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const recoveryResetStep = mode === 'recovery' && source.supportsPasswordReset
   // 底部那排：主按钮通栏，下面一行是「去注册 / 回去登录 / 历史账号 / 切换连接线路」这些去别处的链接。
   const primary = twoFactor ? <Button variant="primary" loading={busy} onClick={submitTwoFactor} testId="login-2fa-submit">{busy ? '正在登录…' : '登录'}</Button>
-    : mode === 'login' ? <Button variant="primary" loading={busy} onClick={submitLogin} testId="login-submit">{busy ? '正在登录…' : '登录'}</Button>
+    : mode === 'login' ? <Button variant="primary" loading={busy} onClick={() => submitLogin()} testId="login-submit">{busy ? '正在登录…' : '登录'}</Button>
       : mode === 'register' ? <Button variant="primary" loading={busy} disabled={!status || !status.registerEnabled || !status.passwordRegisterEnabled} onClick={() => submitRegistration()} testId="register-submit">{busy ? '正在注册…' : '注册并登录'}</Button>
         : !source.supportsPasswordReset ? <Button variant="primary" icon={ExternalLink} loading={busy} onClick={openAccountWebsite} testId="forgot-open-website">前往历史账号官网</Button>
           : recoveryStep === 1 ? <Button variant="primary" loading={busy} disabled={Boolean(resetCooldown.seconds)} onClick={sendReset} testId="forgot-send">{resetCooldown.seconds ? `${resetCooldown.seconds} 秒后重发` : '发送重置邮件'}</Button>
             : recoveryStep === 2 ? <Button variant="primary" loading={busy} onClick={submitReset} testId="forgot-reset">下一步</Button>
-              : !tempShown ? <Button variant="primary" loading={busy} onClick={submitNewPassword} testId="forgot-set-submit">{busy ? '正在登录…' : '设好并登录'}</Button>
+              : !tempShown ? <Button variant="primary" loading={busy} onClick={submitNewPassword} testId="forgot-set-submit">{busy ? '正在登录…' : '设置并登录'}</Button>
                 : recovered ? <Button variant="primary" icon={ArrowRight} loading={busy} onClick={continueWithTempPassword} testId="forgot-continue">继续</Button>
                   : <Button variant="primary" loading={busy} onClick={loginWithTempPassword} testId="forgot-finish">{busy ? '正在登录…' : '用临时密码登录'}</Button>
   const routesLink = Boolean(connectionSettings) && !(mode === 'recovery' && recoveryStep === 3)
@@ -589,6 +602,8 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   const dirty = !twoFactor && Boolean((password && (mode !== 'login' || loginTouched.current)) || registration.password || recoveryText || (mode === 'recovery' && newPassword && !tempShown))
   // 原来底部「取消」「返回」的 test id 挪到 × 上，跟着它的意思走。
   const closeTestId = twoFactor ? 'login-2fa-back' : mode === 'login' ? 'login-cancel' : mode === 'register' ? 'register-cancel' : undefined
+  const agreeFor = mode === 'login' ? 'login' : 'register'
+  const agreeVerb = agreeFor === 'login' ? '登录' : '注册'
   const title = twoFactor ? '两步验证' : mode === 'login' ? `登录${source.label}` : mode === 'register' ? '注册星芒账号' : `找回${source.label}密码`
   return <><Dialog open title={title} width={480} onClose={twoFactor ? leaveTwoFactorStep : close} closeTestId={closeTestId} busy={busy} dirty={dirty} testId={`${mode === 'recovery' ? 'forgot-password' : mode}-dialog`} footer={footer}>
     <div className="auth-form" aria-busy={busy} data-busy={busy} onKeyDown={(event) => { if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.target instanceof HTMLButtonElement || event.target instanceof HTMLTextAreaElement || busy) return; event.preventDefault(); if (twoFactor) submitTwoFactor(); else if (mode === 'login') submitLogin(); else if (mode === 'register') submitRegistration(); else if (recoveryStep === 1) sendReset(); else if (recoveryStep === 2) submitReset(); else if (!tempShown) submitNewPassword() }}>
@@ -606,7 +621,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
         {agreement(agreed, setAgreed)}
       </>}
       {mode === 'register' && <>
-        {statusError && <div className="auth-status-error" role="alert"><p className="auth-error" data-testid="register-status-error"><CircleAlert size={15} aria-hidden="true" /><span>{statusError}</span></p><Button size="sm" icon={RefreshCw} onClick={() => setStatusRevision((value) => value + 1)} testId="register-status-retry">重新读取</Button></div>}
+        {statusError && <p className="auth-error auth-status-error" role="alert"><CircleAlert size={15} aria-hidden="true" /><span data-testid="register-status-error">{statusError}</span><Button size="xs" icon={RefreshCw} onClick={() => setStatusRevision((value) => value + 1)} testId="register-status-retry">重新读取</Button></p>}
         {!status && !statusError && <p className="auth-hint" role="status" data-testid="register-status-loading">{statusRetrying ? '网络响应较慢，正在重试…' : '正在准备注册…'}</p>}
         {status && (!status.registerEnabled || !status.passwordRegisterEnabled) && <p className="auth-error" role="alert"><CircleAlert size={15} aria-hidden="true" /><span>目前暂未开放账号注册</span></p>}
         {status?.turnstileCheckEnabled && <div className="auth-note auth-register-turnstile" role="status" data-testid="register-turnstile-notice"><Info size={15} aria-hidden="true" /><div><span>当前注册需要安全验证，需在浏览器中前往官网完成注册，注册后再回到星芒登录即可。</span><div><Button size="xs" variant="secondary" icon={ExternalLink} disabled={busy} onClick={openAccountWebsite} testId="register-open-website">前往官网注册</Button></div></div></div>}
@@ -623,6 +638,8 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
             disabled={busy}
           />
         )}
+        {/* 发到了哪个邮箱就写在验证码格子正下方；邮箱改了这句跟着收起来，免得说的是旧地址。 */}
+        {status?.emailVerificationEnabled && codeSentTo && codeSentTo === normalizeEmail(registration.email) && <p className="auth-hint auth-code-sent" role="status" data-testid="register-code-sent">验证码已发送至 {codeSentTo}。如数分钟内未收到，请检查垃圾邮件。</p>}
         {field('用户名', 'register-user', registration.username, updateUsername, { autoComplete: 'username', placeholder: '最多 20 位', error: fieldErrors.username, maxLength: 20 })}
         {/* 设新密码的框不加 maxLength：粘进来的长密码会被悄悄截短，账号按截短的设好，客户拿原密码就登不上。超长的整串留在框里，交给长度规则当场说。 */}
         {field('密码', 'register-password', registration.password, (value) => updateRegistration('password', value), { password: true, autoComplete: 'new-password', placeholder: '8 至 20 位', error: fieldErrors.password })}
@@ -630,17 +647,15 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
           : <div className="auth-more">{link('有邀请码？', 'register-invite-toggle', () => { setInviteOpen(true); setFocusTarget('register-invite') })}</div>}
         {agreement(registration.agreed, (value) => updateRegistration('agreed', value))}
         {agreeError && <em className="auth-agree-error" role="alert" data-testid="register-agree-error">{agreeError}</em>}
-        {/* 按钮灰着却不说为什么，客户只会一遍遍去点。 */}
-        {!status && <p className="auth-hint" data-testid="register-submit-hint">{statusError ? '需连接账号服务后才能「注册并登录」。' : '准备就绪后即可「注册并登录」。'}</p>}
       </>}
-      {mode === 'recovery' && !source.supportsPasswordReset && <p className="auth-note" data-testid="forgot-official-help"><Info size={15} aria-hidden="true" /><span>历史账号不支持在星芒中重置密码。请前往历史账号官网找回；如官网未提供找回入口，请联系官网客服。</span></p>}
+      {mode === 'recovery' && !source.supportsPasswordReset && <p className="auth-note" data-testid="forgot-official-help"><Info size={15} aria-hidden="true" /><span>历史账号需前往官网找回密码。如无法找回，请{onHelp ? link('联系客服', 'forgot-help', onHelp) : '联系客服'}。</span></p>}
       {recoveryResetStep && !twoFactor && <>
-        <ol className="auth-stepper" aria-label="找回密码进度">{['获取邮件', '粘贴重置码', '设新密码'].map((text, index) => <li key={text} aria-current={recoveryStep === index + 1 ? 'step' : undefined} data-completed={index + 1 < recoveryStep}><i aria-hidden="true" /><span>{text}</span></li>)}</ol>
-        {recoveryStep === 1 && <><p className="auth-lead">请填写注册邮箱，系统将发送包含重置码的邮件。</p>{field('注册邮箱', 'forgot-email', recoveryEmail, setRecoveryEmail, { type: 'email', autoComplete: 'email', placeholder: 'name@example.com' })}</>}
-        {recoveryStep === 2 && <>{field('重置码或邮件链接', 'forgot-token', recoveryText, setRecoveryText, { placeholder: '请粘贴邮件中的重置码或完整链接', autoComplete: 'off', mono: true })}<div className="auth-link-row">{link('修改邮箱', 'forgot-change-email', () => { setRecoveryStep(1); setError('') })}{link(resetCooldown.seconds ? `${resetCooldown.seconds} 秒后重发` : '重新发送', 'forgot-resend', sendReset, busy || Boolean(resetCooldown.seconds))}</div></>}
+        <ol className="auth-stepper" aria-label="找回密码进度">{['填写邮箱', '输入重置码', '设置新密码'].map((text, index) => <li key={text} aria-current={recoveryStep === index + 1 ? 'step' : undefined} data-completed={index + 1 < recoveryStep}><i aria-hidden="true" /><span>{text}</span></li>)}</ol>
+        {recoveryStep === 1 && <><p className="auth-lead">请填写注册邮箱，系统将发送包含重置码的邮件。</p>{field('注册邮箱', 'forgot-email', recoveryEmail, (value) => { setRecoveryEmail(value); setRecoveryErrors({}) }, { type: 'email', autoComplete: 'email', placeholder: 'name@example.com', error: recoveryErrors.email })}</>}
+        {recoveryStep === 2 && <><p className="auth-lead" data-testid="forgot-sent-lead">如 {recoveryEmail} 已注册，数分钟内将收到重置邮件。请将邮件中的重置码或链接粘贴到下方；如未收到，请检查垃圾邮件。</p>{field('重置码或邮件链接', 'forgot-token', recoveryText, (value) => { setRecoveryText(value); setRecoveryErrors({}) }, { placeholder: '请粘贴邮件中的重置码或完整链接', autoComplete: 'off', mono: true, error: recoveryErrors.token })}<div className="auth-link-row">{link('修改邮箱', 'forgot-change-email', () => { setRecoveryStep(1); setError(''); setMessage(''); setRecoveryErrors({}) })}{link(resetCooldown.seconds ? `${resetCooldown.seconds} 秒后重发` : '重新发送', 'forgot-resend', sendReset, busy || Boolean(resetCooldown.seconds))}</div></>}
         {recoveryStep === 3 && !tempShown && <>
           {field('新密码', 'forgot-set-password', chosen.password, (value) => updateChosen('password', value), { password: true, autoComplete: 'new-password', placeholder: '8 至 20 位', error: chosenErrors.password })}
-          {field('再次输入', 'forgot-set-confirm', chosen.confirm, (value) => updateChosen('confirm', value), { password: true, autoComplete: 'new-password', placeholder: '和上面一样', error: chosenErrors.confirm })}
+          {field('确认新密码', 'forgot-set-confirm', chosen.confirm, (value) => updateChosen('confirm', value), { password: true, autoComplete: 'new-password', placeholder: '请再次输入新密码', error: chosenErrors.confirm })}
           {sessionOnly ? <p className="auth-hint" data-testid="forgot-session-only">{sessionOnlyLoginNotice}</p> : rememberBox('forgot-remember')}
         </>}
         {recoveryStep === 3 && tempShown && <><div className="auth-temp-password"><label htmlFor="forgot-new-password">临时密码</label><Input id="forgot-new-password" testId="forgot-new-password" readOnly type={reveal ? 'text' : 'password'} value={newPassword} aria-label="临时密码" mono /><Button variant="ghost" size="xs" icon={reveal ? EyeOff : Eye} onClick={() => setReveal(!reveal)} testId="forgot-show-password">{reveal ? '隐藏' : '显示'}</Button><Button variant="ghost" size="xs" icon={Copy} onClick={copyPassword} disabled={busy} testId="forgot-copy-password">复制</Button></div>{copyFallback && <p className="auth-hint">请选中临时密码并复制，然后返回登录。</p>}</>}
@@ -652,7 +667,7 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
       {mode !== 'recovery' && status?.turnstileCheckEnabled && onHelp && !exitsVisible && <Button variant="ghost" onClick={onHelp} testId="auth-verification-help">打开帮助</Button>}
     </div>
   </Dialog>
-    {/* 跟注册框并排挂，不放进它里面：放进去的话按键会一路冒到注册框的回车、Tab 处理上。点两份协议看完回来，框还在。 */}
-    <Confirm open={agreePrompt} title={<>注册前请阅读并同意{link('《用户协议》', 'register-agree-terms', () => setLegal('user-agreement'))}和{link('《隐私政策》', 'register-agree-privacy', () => setLegal('privacy-policy'))}。</>} body={null} okLabel="同意并注册" cancelLabel="取消" onOk={agreeAndRegister} onClose={() => setAgreePrompt(false)} testId="register-agree-prompt" />
+    {/* 跟登录、注册框并排挂，不放进它里面：放进去的话按键会一路冒到注册框的回车、Tab 处理上。点两份协议看完回来，框还在。 */}
+    <Confirm open={agreePrompt} title={<>{agreeVerb}前请阅读并同意{link('《用户协议》', `${agreeFor}-agree-terms`, () => setLegal('user-agreement'))}和{link('《隐私政策》', `${agreeFor}-agree-privacy`, () => setLegal('privacy-policy'))}。</>} body={null} okLabel={`同意并${agreeVerb}`} cancelLabel="取消" onOk={agreeFor === 'login' ? agreeAndLogin : agreeAndRegister} onClose={() => setAgreePrompt(false)} testId={`${agreeFor}-agree-prompt`} />
   </>
 }

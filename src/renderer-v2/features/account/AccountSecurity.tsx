@@ -143,7 +143,7 @@ function PasswordDialog({
       <p>{copy.dialog}</p>
       <Input label="原密码" password value={originalPassword} placeholder="现在用的密码" onChange={(event) => setOriginal(event.target.value)} autoComplete="current-password" />
       <Input label="新密码" password value={password} placeholder={`${rules.minimum} 至 ${rules.maximum} 位`} onChange={(event) => setPassword(event.target.value)} autoComplete="new-password" />
-      <Input label="再次输入" password value={confirmPassword} placeholder="和上面一样" onChange={(event) => setConfirm(event.target.value)} autoComplete="new-password" />
+      <Input label="确认新密码" password value={confirmPassword} placeholder="请再次输入新密码" onChange={(event) => setConfirm(event.target.value)} autoComplete="new-password" />
     </Dialog>
   )
 }
