@@ -1,3 +1,7 @@
+## 用户
+
+- 被 CC Switch 改过设置的工具，首页会提示并可一键恢复为当前账号（Claude Desktop 同样适用）。
+
 ## 开发
 
 - 被 CC Switch 改过设置的提示和恢复（yoyo 2026-12-13「CC四件全做」，方案 doc「CC Switch 改掉设置后星芒怎么提示和恢复」，CC Switch 4.0.54 源码核对）：
