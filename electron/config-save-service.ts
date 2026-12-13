@@ -51,6 +51,7 @@ import {
   claudeModelPickerNeedsRefresh,
   codexModelCatalogNeedsRefresh,
   codexDeepSeekModelCatalogTargetUsable,
+  codexFullAccessTemplateRevision,
   codexModelCatalogTargetUsable,
   codexOfficialAliasPending,
   fillRelayTemplateDefaults,
@@ -131,6 +132,20 @@ export function permitsShadowedCodexRepair(
   const key = apiKey.trim()
   return provider === 'codex' && previousOwnership === 'unknown' && before.codexProviderShadowed === true
     && before.hasApiKey && before.matchesRelay && key.length > 0 && before.apiKey === key
+}
+
+/**
+ * 老客户的 Codex 权限要不要这一次换成完整访问（yoyo 12-13「老客户也改」）：来源记录说这份配置是第 9 版模板
+ * 以前星芒写的才换。没有记录（客户自己的配置、记录丢了）不换；已经是第 9 版的不再换，客户换完以后改回去的
+ * 星芒不再动。换哪几个值由 config-files.ts 的 widenLegacyCodexRelayPermissions 决定。
+ */
+export function withLegacyPermissionWidening(
+  provider: ProviderId,
+  seeded: SeededToolDefaults,
+  templateRevision: number | null,
+): SeededToolDefaults {
+  if (provider !== 'codex' || templateRevision === null || templateRevision >= codexFullAccessTemplateRevision) return seeded
+  return { ...seeded, codexWidenLegacyPermissions: true }
 }
 
 /**
@@ -1277,6 +1292,8 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       const source = ownership?.source ?? (payload.apiKey.trim() ? 'manual'
         : keptOwnership === 'account' || keptOwnership === 'manual' ? keptOwnership : 'unknown')
       const restoreOwnership = configOwnership.remember(payload.provider, before)
+      // 下一行把记录改成「手动、没有版本号」，模板版本要在那之前读。
+      const seeded = withLegacyPermissionWidening(payload.provider, seededFor(payload.provider), configOwnership.templateRevision(payload.provider, before))
       await configOwnership.write(payload.provider, before, 'manual', owner)
       let result: ReturnType<typeof saveProviderConfig>
       try {
@@ -1285,7 +1302,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
         // 不会留下「配置已是当前账号、官方 Key 还在抢道」的半切换状态（#477）。
         const movedConsoleKey = payload.provider === 'claude' && moveOfficialCredentialsAside()
         try {
-          result = saveProviderConfig(payload.provider, apiKey, payload.model, payload.mode, providerRoots, {}, activeSite.providerBaseUrls, statusLineCommand, availableModels, cliHook, codexModelCatalog, seededFor(payload.provider))
+          result = saveProviderConfig(payload.provider, apiKey, payload.model, payload.mode, providerRoots, {}, activeSite.providerBaseUrls, statusLineCommand, availableModels, cliHook, codexModelCatalog, seeded)
         } catch (error) {
           if (movedConsoleKey) throw withCredentialUndo(error, restoreOfficialCredentialsNow, '原登录留下的官方密钥已暂时移开，切回官方账号时将放回')
           throw error
@@ -1554,7 +1571,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
           // 已经齐了（多半是新模板写的，只是记录里还没有版本号）就只记版本号，不留备份。
           // 真要补才先做一份与保存配置同样的整套备份，「设置 › 备份迁移」里能找回补之前的样子；
           // 备份不成就不补。
-          const seeded = seededFor(provider)
+          const seeded = withLegacyPermissionWidening(provider, seededFor(provider), configOwnership.templateRevision(provider, inspectNativeProviderConfig(provider)))
           const pending = relayTemplateDefaultsPending(provider, providerRoots, site.providerBaseUrls, process.platform, seeded)
           if (pending) backup?.(provider)
           const result = pending ? fillRelayTemplateDefaults(provider, providerRoots, site.providerBaseUrls, {}, process.platform, seeded) : null

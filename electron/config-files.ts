@@ -906,6 +906,12 @@ export interface SeededToolDefaults {
   claudeWritesInsideProject?: boolean
   /** 设置里「Claude Code 提交代码时不署名」开着（同类对比 备选 6），同上。缺省 = 关。 */
   claudeHidesCommitAttribution?: boolean
+  /**
+   * 这份 Codex 配置是第 9 版模板以前写的（来源记录里的模板版本低于 codexFullAccessTemplateRevision）：
+   * 星芒以前替客户写的「按请求 + 工作空间写入」这一次换成完整访问（widenLegacyCodexRelayPermissions）。
+   * 写完记录就到了第 9 版，以后不再换。缺省 = 不换。
+   */
+  codexWidenLegacyPermissions?: boolean
 }
 
 const MAX_GLOBAL_RESPONSE_LANGUAGE_BYTES = 64 * 1024
@@ -1304,13 +1310,36 @@ export function applyCodexRelayMachineDefaults(
 }
 
 // 当前账号的 Codex 默认「从不请求审批 + 完整访问权限」：2026-12-13 yoyo 亲手打「同意Codex默认完整访问」。
-// 这是放宽安全的默认值，只写在客户没写过这两个键的地方（新装的模板、保存配置时缺的、开机补设置时缺的、
-// 打开桌面端前缺的）；
-// 这次以前星芒替老客户写下的「按请求 + 工作空间写入」跟客户自己选的分不开，一律不动。DeepSeek 开放平台
+// 这是放宽安全的默认值，写在客户没写过这两个键的地方（新装的模板、保存配置时缺的、开机补设置时缺的、
+// 打开桌面端前缺的）；以前星芒替老客户写下的「按请求 + 工作空间写入」也换一次（yoyo 12-13「老客户也改」，
+// 见 widenLegacyCodexRelayPermissions），客户自己挑的别的值不动。DeepSeek 开放平台
 // 来源和官方账号那份不在这次同意的范围里，照旧。手机遥控不受影响：它每一轮都自己带「按请求」，接着桌面端
 // 开的对话时也降回手机那一档（codex-remote-service.ts 的 resumedPermissionFits）。
 export const codexRelayApprovalPolicy = 'never'
 export const codexRelaySandboxMode = 'danger-full-access'
+
+// 老客户也换（yoyo 12-13「老客户也改」）：第几版模板起默认是完整访问。来源记录里的模板版本低于它的
+// Codex 配置，下一次开机补设置或保存配置时换一次（SeededToolDefaults.codexWidenLegacyPermissions）。
+export const codexFullAccessTemplateRevision = 9
+
+/**
+ * 把星芒以前替客户写的权限两项换成现在的默认。只认星芒写过的那一对：批准策略是「按请求」或没写、
+ * 沙盒是「工作空间写入」或没写，两项都对得上才换；有一项是别的值（只读、不信任时才问……）就是客户
+ * 自己挑过的，两项都不动，免得拼出「从不请求审批 + 只读」这种命令全跑不成的组合。写了权限配置档
+ * （permission_profile / default_permissions）的同样不动，那是另一套写法。
+ *
+ * 客户自己选的「按请求」跟星芒写的分不出来，也会被换掉（回 yoyo 时写明了）。只换这一次：换完来源记录
+ * 记下第 9 版，以后客户在 Codex 里改回去，星芒不再动它。
+ */
+export function widenLegacyCodexRelayPermissions(parsed: Record<string, unknown>): void {
+  if (parsed.permission_profile !== undefined || parsed.default_permissions !== undefined) return
+  const approval = parsed.approval_policy
+  const sandbox = parsed.sandbox_mode
+  if (approval !== undefined && approval !== 'on-request') return
+  if (sandbox !== undefined && sandbox !== 'workspace-write') return
+  parsed.approval_policy = codexRelayApprovalPolicy
+  parsed.sandbox_mode = codexRelaySandboxMode
+}
 
 // Codex 桌面端「设置 → 常规 → 可用推理级别」，比桌面端自己的缺省（26.1209：低、中、高、极高、Ultra、持续）
 // 多一档 Max（yoyo「推理加Max」）。这一行要 OpenAI 的开关服务点头才显示，星芒密钥客户多半看不到、也就加不了，
@@ -1901,6 +1930,8 @@ function createCodexRelayConfigPlans(
   // 「立即修复」从读不了的 config.toml 里救回来的那份（salvagedCodexConfigForRepair），当作现在的配置来合并；
   // 缺省 = 读文件本身。
   salvaged?: string,
+  // 见 SeededToolDefaults.codexWidenLegacyPermissions。
+  widenLegacyPermissions = false,
 ): FilePlan[] {
   const paths = codexConfigSnapshotPaths(roots)
   const plans: FilePlan[] = []
@@ -1943,6 +1974,7 @@ function createCodexRelayConfigPlans(
     nextContent = buildCodexRelayConfigTemplate(model, existingCodexProvider(paths.active, siteBaseUrls.codex), siteBaseUrls.codex, cliHook, templateCatalog)
   } else if (storedRelay) {
     const stored = TOML.parse(storedRelay)
+    if (widenLegacyPermissions) widenLegacyCodexRelayPermissions(stored)
     applyCodexRelayConfig(stored, model, codexRelayProviderFor(stored, siteBaseUrls.codex, true), siteBaseUrls.codex)
     if (cliHook) applyCodexCliNotify(stored, cliHook)
     if (catalog !== undefined) catalogInUse = applyCodexRelayModelCatalog(stored, templateCatalog)
@@ -1954,6 +1986,7 @@ function createCodexRelayConfigPlans(
       stripCodexRelayFromConfig(currentParsed, siteBaseUrls.codex)
       if (currentParsed.model_reasoning_effort === 'max') currentParsed.model_reasoning_effort = 'xhigh'
     }
+    if (widenLegacyPermissions) widenLegacyCodexRelayPermissions(currentParsed)
     applyCodexRelayConfig(currentParsed, model, codexRelayProviderFor(currentParsed, siteBaseUrls.codex, true), siteBaseUrls.codex)
     if (cliHook) applyCodexCliNotify(currentParsed, cliHook)
     if (catalog !== undefined) catalogInUse = applyCodexRelayModelCatalog(currentParsed, templateCatalog)
@@ -3568,7 +3601,7 @@ function createMergePlans(
   switch (provider) {
     case 'codex':
       return [
-        ...createCodexRelayConfigPlans(model, roots, siteBaseUrls, 'merge', cliHook, codexModelCatalog),
+        ...createCodexRelayConfigPlans(model, roots, siteBaseUrls, 'merge', cliHook, codexModelCatalog, undefined, seeded.codexWidenLegacyPermissions === true),
         ...createCodexRelayAuthPlans(apiKey, roots, 'merge'),
       ]
     case 'claude': {
@@ -4127,11 +4160,18 @@ function withManagedCodexModelCatalogLine(text: string): string | null {
 // 7：Codex 没写的补上回复途中不发「打断」那几项（keepCodexRelayResponsesUninterrupted，2026-11-06）。
 // 8：Grok 没写的补 [features] video_gen = false，关掉国内下不了片的做视频工具（turnOffGrokVideoTools，2026-11-17）。
 // 9：Codex 没写的补上下文用量显示、推理档位加 Max、记忆、实时网页搜索（applyCodexRelayDesktopPresets），
-//    权限两项缺省时补成「从不请求审批 + 完整访问权限」（2026-12-13）。
+//    权限两项缺省时补成「从不请求审批 + 完整访问权限」；星芒以前写的「按请求 + 工作空间写入」也换一次
+//    （widenLegacyCodexRelayPermissions，要调用方按来源记录的版本号传 codexWidenLegacyPermissions，2026-12-13）。
 export const relayTemplateRevision = 9
 
-function fillCodexRelayTemplateDefaults(parsed: Record<string, unknown>, siteBaseUrl: string, platform: NodeJS.Platform): void {
+function fillCodexRelayTemplateDefaults(
+  parsed: Record<string, unknown>,
+  siteBaseUrl: string,
+  platform: NodeJS.Platform,
+  widenLegacyPermissions = false,
+): void {
   if (parsed.check_for_update_on_startup === undefined) parsed.check_for_update_on_startup = false
+  if (widenLegacyPermissions) widenLegacyCodexRelayPermissions(parsed)
   if (parsed.approval_policy === undefined) parsed.approval_policy = codexRelayApprovalPolicy
   if (parsed.sandbox_mode === undefined) parsed.sandbox_mode = codexRelaySandboxMode
   if (parsed.analytics === undefined || isJsonRecord(parsed.analytics)) disableCodexRelayAnalytics(parsed)
@@ -4192,7 +4232,7 @@ function relayTemplateDefaultsPlans(
       const parsed = requireToml(snapshots.active, '现有 Codex config.toml')
       if (classifyCodexConfigProfile(parsed, siteBaseUrls.codex) !== 'relay') return []
       const before = cloneTomlRecord(parsed)
-      fillCodexRelayTemplateDefaults(parsed, siteBaseUrls.codex, platform)
+      fillCodexRelayTemplateDefaults(parsed, siteBaseUrls.codex, platform, seeded.codexWidenLegacyPermissions === true)
       dropEmptyCreatedTables(parsed, before)
       const language = globalResponseLanguagePlans(provider, roots, seeded)
       if (JSON.stringify(parsed) === JSON.stringify(before)) return language
@@ -4259,7 +4299,8 @@ export function relayTemplateDefaultsPending(
 /**
  * 给一份「当前账号的」配置只补模板里缺的那几项：键缺省才写，用户写过的值（哪怕写的是
  * false）一律不动，Key、服务地址、型号、钩子、状态行这些也都不碰。唯一换值的是 Codex
- * 线路显示名：只换星芒自己那张表上一字不差的老模板值 XingmangAI（第 3 版）。Codex、Grok 的配置
+ * 线路显示名：只换星芒自己那张表上一字不差的老模板值 XingmangAI（第 3 版）；调用方传了
+ * codexWidenLegacyPermissions 时，Codex 权限两项是星芒以前写的那一对也换成完整访问（第 9 版）。Codex、Grok 的配置
  * 目录里一份全局说明都没有时另放一份「用中文回复」（第 6 版）。配置不是指向当前
  * 账号服务的（切回了官方、换了别家）就什么都不做。写入与保存配置同一套两阶段提交、
  * 留 .bak、失败回滚（I9）。返回 null = 这份配置已经齐了，没写任何文件。

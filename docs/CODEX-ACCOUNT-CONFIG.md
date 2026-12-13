@@ -49,7 +49,7 @@ CLI 和桌面端使用同一个有效 Codex 配置目录。正式版优先使用
 
 主进程校验 Key 的可用模型和账号/站点状态后才写入。对于 Codex：
 
-- `merge` 优先使用当前星芒配置，或切回星芒时恢复的星芒快照；更新 `model`、`review_model`、`model_provider` 和 provider 的地址、`wire_api`、认证要求。未设置权限策略时补入 `approval_policy = "never"`、`sandbox_mode = "danger-full-access"`（2026-12-13 yoyo 亲手打「同意Codex默认完整访问」；以前写的 `on-request` / `workspace-write` 保留），已有值保留。桌面端那几项预设（上下文用量、推理档位加 Max、Codex 记忆、实时网页搜索）同样只补没写过的，见 `applyCodexRelayDesktopPresets`。
+- `merge` 优先使用当前星芒配置，或切回星芒时恢复的星芒快照；更新 `model`、`review_model`、`model_provider` 和 provider 的地址、`wire_api`、认证要求。未设置权限策略时补入 `approval_policy = "never"`、`sandbox_mode = "danger-full-access"`（2026-12-13 yoyo 亲手打「同意Codex默认完整访问」），已有值保留；唯一的例外是来源记录早于第 9 版模板、两项正好是以前写的 `on-request` / `workspace-write` 的，换成新的一对一次（yoyo「老客户也改」，`widenLegacyCodexRelayPermissions`）。桌面端那几项预设（上下文用量、推理档位加 Max、Codex 记忆、实时网页搜索）同样只补没写过的，见 `applyCodexRelayDesktopPresets`。
 - `auth.json` 和 `xingmang-auth-apikey.json` 写入仅包含 `OPENAI_API_KEY` 的内容；切走前的 ChatGPT tokens 另存为官方登录快照。
 - 成功后移除 `officialProviders` 中的 `codex` 并恢复星芒AI技能开关。
 

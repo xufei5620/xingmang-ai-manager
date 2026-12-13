@@ -23,6 +23,7 @@ import {
   providerConfigPaths,
   saveProviderConfig,
   switchProviderToOfficialAccount,
+  widenLegacyCodexRelayPermissions,
 } from './config-files'
 import { providerBaseUrls, type ProviderId } from './catalog'
 import { projectInstructionsDigest } from './project-instructions'
@@ -94,8 +95,8 @@ describe('bringing an older account config up to the current template', () => {
   })
 
   it('keeps the Codex permissions and desktop settings an existing customer already has at startup', () => {
-    // Older templates wrote 按请求 + 工作空间写入; nobody can tell those apart from a
-    // customer's own pick, so the wider default only lands where the key is missing.
+    // Without the caller saying the config predates the full-access template (its
+    // ownership record decides that), the wider default only lands where the key is missing.
     const home = temporaryHome()
     const roots = providerRoots(home)
     const configPath = codexConfigSnapshotPaths(roots).active
@@ -133,6 +134,112 @@ describe('bringing an older account config up to the current template', () => {
       'show-context-window-usage': false,
       'enabled-reasoning-efforts': ['low', 'medium'],
     })
+  })
+
+  it('swaps the permissions older templates wrote for full access once the caller says the config predates it', () => {
+    // yoyo 12-13「老客户也改」: the ownership record shows a template older than revision 9.
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const configPath = codexConfigSnapshotPaths(roots).active
+    writeFile(configPath, [
+      'model_provider = "XingmangAI"',
+      'model = "gpt-5.5"',
+      'approval_policy = "on-request"',
+      'sandbox_mode = "workspace-write"',
+      'web_search = "disabled"',
+      '',
+      '[model_providers.XingmangAI]',
+      'name = "OpenAI"',
+      `base_url = "${providerBaseUrls.codex}"`,
+      'wire_api = "responses"',
+      '',
+      '[features]',
+      'memories = false',
+      '',
+      '[desktop]',
+      'show-context-window-usage = false',
+      'enabled-reasoning-efforts = ["low", "medium"]',
+      '',
+    ].join('\n'))
+    const widen = { codexWidenLegacyPermissions: true }
+
+    expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls, 'darwin', widen)).toBe(true)
+    expect(fillRelayTemplateDefaults('codex', roots, providerBaseUrls, {}, 'darwin', widen)).not.toBeNull()
+
+    const parsed = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(parsed.approval_policy).toBe('never')
+    expect(parsed.sandbox_mode).toBe('danger-full-access')
+    // Everything else the customer set stays as it was.
+    expect(parsed.web_search).toBe('disabled')
+    expect(asRecord(parsed.features)?.memories).toBe(false)
+    expect(parsed.desktop).toEqual({ 'show-context-window-usage': false, 'enabled-reasoning-efforts': ['low', 'medium'] })
+    // Once swapped there is nothing left to do, flag or not.
+    expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls, 'darwin', widen)).toBe(false)
+  })
+
+  it('only swaps the exact permission pair older templates wrote', () => {
+    function widened(input: Record<string, unknown>): Record<string, unknown> {
+      const parsed = structuredClone(input)
+      widenLegacyCodexRelayPermissions(parsed)
+      return parsed
+    }
+    const full = { approval_policy: 'never', sandbox_mode: 'danger-full-access' }
+    expect(widened({})).toEqual(full)
+    expect(widened({ approval_policy: 'on-request', sandbox_mode: 'workspace-write' })).toEqual(full)
+    expect(widened({ approval_policy: 'on-request' })).toEqual(full)
+    expect(widened({ sandbox_mode: 'workspace-write' })).toEqual(full)
+    expect(widened(full)).toEqual(full)
+    // One side picked by the customer keeps both: never + read-only would run nothing.
+    for (const kept of [
+      { approval_policy: 'on-request', sandbox_mode: 'read-only' },
+      { approval_policy: 'untrusted', sandbox_mode: 'workspace-write' },
+      { approval_policy: 'on-failure' },
+      { sandbox_mode: 'read-only' },
+      { approval_policy: { granular: { sandbox_approval: true } }, sandbox_mode: 'workspace-write' },
+      { permission_profile: 'locked', approval_policy: 'on-request', sandbox_mode: 'workspace-write' },
+      { default_permissions: 'workspace', approval_policy: 'on-request' },
+    ]) expect(widened(kept)).toEqual(kept)
+  })
+
+  it('never touches anything but the old permission pair, with random inputs', () => {
+    const value = fc.oneof(fc.constantFrom('on-request', 'workspace-write', 'never', 'read-only', 'untrusted'), fc.string(), fc.boolean())
+    fc.assert(fc.property(
+      fc.option(value, { nil: undefined }),
+      fc.option(value, { nil: undefined }),
+      fc.dictionary(fc.constantFrom('model', 'web_search', 'permission_profile', 'default_permissions'), value),
+      (approval, sandbox, rest) => {
+        const parsed: Record<string, unknown> = { ...structuredClone(rest) }
+        if (approval !== undefined) parsed.approval_policy = approval
+        if (sandbox !== undefined) parsed.sandbox_mode = sandbox
+        const before = structuredClone(parsed)
+        widenLegacyCodexRelayPermissions(parsed)
+        const oldPair = (approval === undefined || approval === 'on-request')
+          && (sandbox === undefined || sandbox === 'workspace-write')
+          && rest.permission_profile === undefined && rest.default_permissions === undefined
+        expect(parsed).toEqual(oldPair ? { ...before, approval_policy: 'never', sandbox_mode: 'danger-full-access' } : before)
+      },
+    ))
+  })
+
+  it('swaps the old permission pair when the customer saves again, but only when told to', () => {
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const configPath = codexConfigSnapshotPaths(roots).active
+    saveProviderConfig('codex', 'sk-fixture', testModels.codex, 'reset', roots, {}, providerBaseUrls)
+    const older = fs.readFileSync(configPath, 'utf8')
+      .replace('approval_policy = "never"', 'approval_policy = "on-request"')
+      .replace('sandbox_mode = "danger-full-access"', 'sandbox_mode = "workspace-write"')
+    writeFile(configPath, older)
+
+    saveProviderConfig('codex', 'sk-fixture', testModels.codex, 'merge', roots, {}, providerBaseUrls)
+    let parsed = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(parsed.approval_policy).toBe('on-request')
+    expect(parsed.sandbox_mode).toBe('workspace-write')
+
+    saveProviderConfig('codex', 'sk-fixture', testModels.codex, 'merge', roots, {}, providerBaseUrls, undefined, undefined, undefined, undefined, { codexWidenLegacyPermissions: true })
+    parsed = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(parsed.approval_policy).toBe('never')
+    expect(parsed.sandbox_mode).toBe('danger-full-access')
   })
 
   it('fills each missing desktop preset on its own and respects the older ways of setting web search', () => {
