@@ -135,9 +135,8 @@ Windows 上提示找不到 `node` 时，读取 `<本技能目录>\scripts\node-p
 
 | 模型 | 价格（每张） | 说明 |
 |---|---|---|
-| `gpt-image-2.6-flare`、`gpt-image-2.5-flare` | 1K、2K $0.2，4K $0.3 | 默认这一类，各画质同价 |
+| `gpt-image-2.6-flare`、`gpt-image-2.5-flare`、`gpt-image-2` | 1K、2K $0.2，4K $0.3 | 默认这一类，各画质同价 |
 | `gpt-image-2.6-sunburst`、`gpt-image-2.5-sunburst` | 同上 | 慢一些，偏精修 |
-| `gpt-image-2` | 1K $0.2，2K、4K 以用量记录为准 | 默认这一类里排最后，前两款都无法使用时才换到它 |
 | `nano-banana-2`（即 `gemini-3.1-flash-image`） | $0.2 | Nano Banana 2 |
 | `nano-banana-pro` | $0.3，4K $0.4 | Nano Banana Pro |
 | `nano-banana-3` | 以用量记录为准 | Nano Banana 3（谷歌最新），支持 1K、2K、4K 和改图 |
