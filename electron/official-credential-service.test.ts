@@ -43,6 +43,97 @@ function readRootConfig(userHome: string): Record<string, unknown> {
 }
 
 describe('official credential service', () => {
+  describe('restoreConfigBackup', () => {
+    it('runs disk restore, ownership adoption and official marker alignment in a single non-reentrant write slot without interleaving', async () => {
+      const steps: string[] = []
+      const owner = JSON.stringify(['solov', 7])
+      const { context, store, roots, userHome, service } = createService({
+        getExternalClientAccountId: () => owner,
+      })
+      await store.setOfficialProvider('claude', true)
+      fs.writeFileSync(path.join(userHome, '.claude.json'), JSON.stringify({ primaryApiKey: 'sk-ant-console', theme: 'dark' }))
+
+      let releaseInFlight!: () => void
+      const inFlight = context.serializeConfigWrite(async () => {
+        steps.push('in-flight:start')
+        await new Promise<void>((resolve) => { releaseInFlight = resolve })
+        steps.push('in-flight:end')
+      })
+
+      const restoring = service.restoreConfigBackup({
+        restore: async () => {
+          steps.push('restore:disk')
+          saveProviderConfig('claude', 'sk-account-claude', 'claude-sonnet-5', 'reset', roots, {}, providerBaseUrls)
+          return { provider: 'claude' as const, restoredBackupId: 'b1' }
+        },
+        isAccountKey: (key) => {
+          steps.push('restore:adopt')
+          return key === 'sk-account-claude'
+        },
+        fromBackupsPage: true,
+        alignAccountSource: true,
+      })
+
+      // 模拟恢复排队期间同时进来的后台线路跟随 / 生图 MCP 同步：必须等恢复、登记来源、对齐官方记号全部做完才轮到它。
+      const trailingWrite = context.serializeConfigWrite(async () => {
+        steps.push(`trailing:official=${(store.read().officialProviders ?? []).includes('claude')}:ownership=${context.configOwnership.read('claude', context.inspectNativeProviderConfig('claude'), owner)}`)
+      })
+
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      expect(steps).toEqual(['in-flight:start'])
+
+      releaseInFlight()
+      await expect(restoring).resolves.toEqual({ provider: 'claude', restoredBackupId: 'b1' })
+      await Promise.all([inFlight, trailingWrite])
+
+      expect(steps).toEqual([
+        'in-flight:start',
+        'in-flight:end',
+        'restore:disk',
+        'restore:adopt',
+        'trailing:official=false:ownership=account',
+      ])
+      expect(store.read().officialProviders ?? []).not.toContain('claude')
+      expect(readRootConfig(userHome)).toEqual({ theme: 'dark' })
+    })
+
+    it('reports adopt and align failures through callbacks without failing an already-written restore', async () => {
+      const adoptErrors: Array<[string, string]> = []
+      const alignErrors: Array<[string, string]> = []
+      const { store, roots, userHome, service } = createService({
+        getExternalClientAccountId: () => JSON.stringify(['solov', 7]),
+      })
+      await store.setOfficialProvider('claude', true)
+      // 让 .claude.json 变成目录，使 moveClaudeConsoleKeyAside 抛错，触发 onAlignError，但 officialProviders 仍对齐。
+      fs.mkdirSync(path.join(userHome, '.claude.json'))
+      vi.spyOn(store, 'setOfficialProvider').mockResolvedValueOnce(store.read())
+
+      const result = await service.restoreConfigBackup({
+        restore: () => {
+          saveProviderConfig('claude', 'sk-account-claude', 'claude-sonnet-5', 'reset', roots, {}, providerBaseUrls)
+          return { provider: 'claude' as const, restoredBackupId: 'b2' }
+        },
+        isAccountKey: () => {
+          throw new Error('adopt boom')
+        },
+        fromBackupsPage: true,
+        alignAccountSource: true,
+        onAdoptError: (provider, error) => {
+          adoptErrors.push([provider, error instanceof Error ? error.message : String(error)])
+        },
+        onAlignError: (provider, error) => {
+          alignErrors.push([provider, error instanceof Error ? error.message : String(error)])
+        },
+      })
+
+      expect(result).toEqual({ provider: 'claude', restoredBackupId: 'b2' })
+      expect(adoptErrors).toEqual([['claude', 'adopt boom']])
+      expect(alignErrors).toHaveLength(1)
+      expect(alignErrors[0]?.[0]).toBe('claude')
+      expect(alignErrors[0]?.[1]).toContain('官方密钥未能移开')
+    })
+  })
+
   it('moves the Claude Console key aside and puts it back under the context home', () => {
     const logged: string[] = []
     const { service, userHome } = createService({ runtimeLog: { log: (_level, _source, event) => { logged.push(event) } } })
@@ -242,5 +333,32 @@ describe('official credential service', () => {
       await Promise.all([pendingWrite, answered])
       expect(JSON.parse(fs.readFileSync(configPath, 'utf8'))).toEqual({ theme: 'dark' })
     })
+  })
+
+  it('notifies Codex remote control only when Codex switches source or restores a backup, without failing on listener errors', async () => {
+    const onCodexConfigChanged = vi.fn()
+    const logged: string[] = []
+    const { roots, service } = createService({
+      onCodexConfigChanged,
+      runtimeLog: { log: (_level, _source, event) => { logged.push(event) } },
+    })
+    saveProviderConfig('codex', 'sk-relay', 'gpt-5.5', 'merge', roots, {}, providerBaseUrls)
+    saveProviderConfig('grok', 'sk-relay', 'grok-code-fast', 'merge', roots, {}, providerBaseUrls)
+
+    await service.switchToOfficialAccount('grok')
+    await service.adoptRestoredConfig('claude', () => false)
+    await service.setOfficialSourcePreference('claude', true)
+    expect(onCodexConfigChanged).not.toHaveBeenCalled()
+
+    await service.switchToOfficialAccount('codex')
+    expect(onCodexConfigChanged).toHaveBeenCalledTimes(1)
+
+    await service.adoptRestoredConfig('codex', () => false)
+    expect(onCodexConfigChanged).toHaveBeenCalledTimes(2)
+
+    onCodexConfigChanged.mockRejectedValueOnce(new Error('remote reset boom'))
+    await expect(service.setOfficialSourcePreference('codex', false)).resolves.toBeUndefined()
+    expect(onCodexConfigChanged).toHaveBeenCalledTimes(3)
+    expect(logged).toContain('remote.config-change.failed')
   })
 })

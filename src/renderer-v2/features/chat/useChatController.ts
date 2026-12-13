@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { platformApi } from '../../platform-api'
 import { chatTextFileFullMessage } from '../../../../electron/ai-chat-protocol'
 import type { AiChatAsset, AiChatGroupSummary, AiVideoClip, AiVideoGenerateInput } from '../../../../electron/ipc-contract'
-import { chatLimits, inspectModel, validateChatRequest, validateImageRequest, type ChatApi } from './api'
-import { activeConversation, addDraftImages, applyStreamEvent, attachmentErrorMessage, chatImageDownloadRetryFailure, offersImageDownloadRetry, recoverImages, type ChatImageDownloadRetry, autoConversationTitle, buildChatCatalog, changeConversation, chatErrorMessage, completeImages, continueInNewConversation, createConversation, createId, isConversationTooLongMessage, isGenerating, offlineSendMessage, pendingChatGroups, pickChatGroup, planTurn, removeDraftImage, renameConversation, saveConversation, setConversationPinned, settleChatModel, updateRequest, type ChatMessage, type ChatMode, type ChatSettings, type ChatSite, type ChatWorkspace, type Conversation, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, removeDraftFile, addChatPhrase, removeChatPhrase, pastedNothingMessage, customImageSizeRule, videoStartImageLimitMessage } from './state'
+import { canEditImages, chatLimits, inspectModel, validateChatRequest, validateImageRequest, type ChatApi } from './api'
+import { activeConversation, addDraftImages, applyStreamEvent, attachmentErrorMessage, chatImageDownloadRetryFailure, offersImageDownloadRetry, recoverImages, type ChatImageDownloadRetry, autoConversationTitle, buildChatCatalog, changeConversation, chatErrorMessage, completeImages, continueInNewConversation, createConversation, createId, isConversationTooLongMessage, isGenerating, offlineSendMessage, pendingChatGroups, pickChatGroup, planTurn, removeDraftImage, renameConversation, saveConversation, setConversationPinned, settleChatModel, updateRequest, type ChatMessage, type ChatMode, type ChatSettings, type ChatSite, type ChatWorkspace, type Conversation, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, removeDraftFile, addChatPhrase, removeChatPhrase, pastedNothingMessage, customImageSizeRule, videoStartImageLimitMessage, pickImageEditModel, imageEditModelSwitchedNotice } from './state'
 import { autosaveDelay, ChatStorageError, conversationLimitMessage, createHistoryWriter, MAX_CONVERSATIONS, registerHistoryFlusher, unreadableConversationsNotice, type LoadedChatHistory } from './storage'
 import { useLatestRequest } from '../../latest-request'
 import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
@@ -591,6 +591,17 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
   // 对话里生成的图拿来接着改：换到「生成图片」，这张图当参考图放进输入框。图已经在主进程存着，不用再读一遍。
   const reuseImage = (asset: AiChatAsset) => {
     if (activeConversation(stateRef.current).settings.mode !== 'image') selectMode('image')
+    // 客户点的就是「继续编辑」：当前模型改不了图时换成同一分组里能改的，并说一声（单价可能跟着变，不悄悄换）。
+    // 同一分组里一个能改的都没有就不换，输入框照旧提示去换模型（yoyo 2026-12-09 同意「改图换型号」）。
+    const current = activeConversation(stateRef.current).settings
+    if (current.model && !canEditImages(current.model)) {
+      const model = pickImageEditModel(buildChatCatalog(groupsRef.current, preparationsRef.current, 'image'), current.group)
+      if (model) {
+        updateActive((item) => ({ ...item, settings: normalizeModel({ ...item.settings, model, group: current.group }) }))
+        rememberImageSettings(normalizeModel({ ...current, model }))
+        setNotice(imageEditModelSwitchedNotice(model))
+      }
+    }
     return attachImages(async () => [asset])
   }
   // 「用此图生成视频」：换到「生成视频」，这张图当开头图放进输入框（只收一张，原来放着的换掉），当初那句描述填回去

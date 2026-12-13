@@ -13,6 +13,8 @@ import { codexImagegenSkillPath } from './codex-builtin-imagegen'
 import { writeCodexDesktopLocale } from './codex-desktop-locale'
 import { classifyCodexConfigProfile, codexConfigSnapshotPaths, saveProviderConfig, switchProviderToOfficialAccount } from './config-files'
 import type { ManagedSkillKeys, StoredManagedCliKey } from './managed-cli-key-store'
+import { NewApiSessionChangedError } from './new-api-client'
+import { RealmAccountError } from './realm-account'
 import type { RelayBackendClient } from './relay-backend'
 import {
   BUNDLED_SKILL_NAME_LINE,
@@ -33,6 +35,7 @@ import {
   XINGMANG_AI_SKILL_DIRECTORY,
   XINGMANG_AI_SKILL_KEY_NAME,
   XINGMANG_IMAGE_MCP_NO_NODE_WARNING,
+  HISTORY_IMAGE_SKILL_GROUP_NAMES,
   adoptRestoredXingmangAiSkillOff,
   applyXingmangAiSkillEnabledFlag,
   assertBundledXingmangAiSkill,
@@ -51,6 +54,7 @@ import {
   resolveXingmangAiBundledSkillRoot,
   resolveXingmangAiCodexSkillPath,
   resolveXingmangAiSkillDirectories,
+  selectHistoryImageSkillGroup,
   selectImageSkillGroup,
   selectXingmangAiImageModel,
   selectXingmangAiImageModels,
@@ -98,6 +102,18 @@ function loggedInAccount(options: {
     } as unknown as Pick<RelayBackendClient, 'getSessionState' | 'listUsableGroups' | 'provisionCliKey'>,
     provisionCliKey,
   }
+}
+
+// 历史账号（Sub2API）：分组带平台，一个接 Codex、一个出图。
+function historicalAccount(options: { groups?: Array<{ name: string; platform?: string }> } = {}) {
+  const account = loggedInAccount({
+    groups: options.groups ?? [
+      { name: 'Codex_pro', platform: 'openai' },
+      { name: 'GPT-image2', platform: 'openai' },
+    ],
+  })
+  Object.assign(account.accountService, { getActiveSiteId: () => 'solov-api' as const })
+  return account
 }
 
 async function readInstalledConfig(userHome: string, rootIndex = 0): Promise<string> {
@@ -157,6 +173,43 @@ describe('xingmang-ai-skill', () => {
     ])).toBe('图片模型中转')
   })
 
+  it('picks the history image group by its known name, else the one OpenAI group that is plainly for images', () => {
+    expect(HISTORY_IMAGE_SKILL_GROUP_NAMES).toEqual(['GPT-image2'])
+    expect(selectHistoryImageSkillGroup([
+      { name: 'Codex_pro', platform: 'openai' },
+      { name: 'GPT-image2', platform: 'openai' },
+      { name: '图片高速', platform: 'openai' },
+    ])).toBe('GPT-image2')
+    expect(selectHistoryImageSkillGroup([
+      { name: 'Codex_pro', platform: 'openai' },
+      { name: ' 图片模型 ', platform: 'OpenAI' },
+    ])).toBe('图片模型')
+  })
+
+  it('does not guess a history image group from other platforms, video groups, duplicates or several candidates', () => {
+    expect(selectHistoryImageSkillGroup([{ name: 'Codex_pro', platform: 'openai' }])).toBeNull()
+    expect(selectHistoryImageSkillGroup([{ name: 'Gemini-image', platform: 'gemini' }])).toBeNull()
+    expect(selectHistoryImageSkillGroup([{ name: '图片模型' }])).toBeNull()
+    expect(selectHistoryImageSkillGroup([{ name: 'image-video', platform: 'openai' }])).toBeNull()
+    expect(selectHistoryImageSkillGroup([
+      { name: 'image-a', platform: 'openai' },
+      { name: 'image-b', platform: 'openai' },
+    ])).toBeNull()
+    // Two groups both named GPT-image2 cannot be told apart, by name or by the fallback detection.
+    expect(selectHistoryImageSkillGroup([
+      { name: 'GPT-image2', platform: 'openai' },
+      { name: 'GPT-image2', platform: 'openai' },
+    ])).toBeNull()
+  })
+
+  it('reads the unsupported mark only from a config that carries no key', () => {
+    const base = { baseUrl: 'https://api.solov.cc', group: 'GPT-image2' }
+    expect(parseXingmangAiSkillConfig({ ...base, unsupported: true }).unsupported).toBe(true)
+    expect(parseXingmangAiSkillConfig({ ...base, unsupported: 'true' }).unsupported).toBeUndefined()
+    expect(parseXingmangAiSkillConfig({ ...base, unsupported: true, apiKey: 'sk-test-image-group-secret-12345678' }).unsupported)
+      .toBeUndefined()
+  })
+
   it('picks the newest OpenAI image model the account can use', () => {
     expect(selectXingmangAiImageModel(['gpt-5.5', 'gpt-image-2', 'gpt-image-2.5-flare', 'gpt-image-2.6-flare'])).toBe('gpt-image-2.6-flare')
     expect(selectXingmangAiImageModel(['gpt-5.5', 'gpt-image-2', 'gpt-image-2.5-flare'])).toBe('gpt-image-2.5-flare')
@@ -176,8 +229,8 @@ describe('xingmang-ai-skill', () => {
   it('falls back to another listed model the drawing script accepts instead of an absent gpt-image-2', () => {
     expect(selectXingmangAiImageModel(['gpt-image-1', 'gpt-image-2.5-sunburst'])).toBe('gpt-image-2.5-sunburst')
     expect(selectXingmangAiImageModel(['gpt-image-1', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst'])).toBe('gpt-image-2.6-sunburst')
-    // gpt-image-1 is retired upstream and gpt-image-1.5 is listed by some keys but not served:
-    // the automatic pick stays on the known names.
+    // Names outside the default chain, such as the retired gpt-image-1 and 1.5 an account might still
+    // list, never become the automatic pick.
     expect(selectXingmangAiImageModel([' gpt-image-1 ', 'gpt-image-1.5'])).toBeNull()
     expect(selectXingmangAiImageModel(['gpt-image-1.5', 'gpt-image-3', 'gemini-3.1-flash-image'])).toBeNull()
     expect(selectXingmangAiImageModel([])).toBeNull()
@@ -201,10 +254,10 @@ describe('xingmang-ai-skill', () => {
     for (const model of [...XINGMANG_AI_IMAGE_MODEL_PREFERENCE, ...XINGMANG_AI_IMAGE_MODEL_FALLBACKS, 'gpt-image-3']) {
       expect(OPENAI_IMAGE_MODEL_PATTERN.test(model), model).toBe(true)
     }
-    for (const model of ['nano-banana-2', 'nano-banana-pro', 'gemini-3.1-flash-image', 'gemini-3-pro-image', 'gemini-3-pro-image-preview']) {
+    for (const model of ['nano-banana-2', 'nano-banana-pro', 'gemini-3.1-flash-image', 'gemini-3-pro-image', 'gemini-3-pro-image-preview', 'nano-banana-3', 'nano-banana-2.1', 'gemini-nano-banana-3', 'gemini-nano-banana-2.1']) {
       expect(GEMINI_IMAGE_MODEL_PATTERN.test(model), model).toBe(true)
     }
-    for (const model of ['gemini-3.1-pro', 'gemini-image', 'nano-banana-', 'nano-banana-2/../x', 'gemini-3.1-flash-image:generateContent']) {
+    for (const model of ['gemini-3.1-pro', 'gemini-image', 'nano-banana-', 'nano-banana-2/../x', 'gemini-3.1-flash-image:generateContent', 'gemini-nano-banana-', 'gemini-nano-banana-3/../x']) {
       expect(GEMINI_IMAGE_MODEL_PATTERN.test(model), model).toBe(false)
     }
     for (const model of ['grok-imagine-image', 'grok-imagine-image-2.0', 'grok-imagine-image-quality']) {
@@ -645,6 +698,170 @@ describe('xingmang-ai-skill', () => {
       bundledRoot,
       userHome: await temporaryHome(),
     })).resolves.toMatchObject({ ready: false, reason: '星芒AI 生图密钥未完成初始化' })
+  })
+
+  it('clears leftover secrets across .agents, .claude and .grok when switching to an account without usable Codex or image keys', async () => {
+    const userHome = await temporaryHome()
+    await seedOptionalToolHomes(userHome)
+    const previous = loggedInAccount()
+    await expect(syncXingmangAiSkill({ accountService: previous.accountService, bundledRoot, userHome }))
+      .resolves.toMatchObject({ ready: true, configured: 3 })
+    const directories = resolveXingmangAiSkillDirectories(userHome)
+    expect(directories).toHaveLength(3)
+    for (const directory of directories) {
+      const config = parseXingmangAiSkillConfig(JSON.parse(await readFile(path.join(directory, XINGMANG_AI_CONFIG_FILE), 'utf8')))
+      expect(config.apiKey).toBe('sk-test-image-group-secret-12345678')
+      expect(config.codexApiKey).toBe('sk-test-codex-group-secret-12345678')
+    }
+
+    const provision = vi.fn(async () => { throw new Error('当前账号不可使用分组「GPT」') })
+    const next = loggedInAccount({ groups: [{ name: 'default' }], provision })
+    next.accountService.getSessionState = vi.fn(() => ({ authenticated: true, account: { userId: 22 } })) as never
+
+    await expect(syncXingmangAiSkill({ accountService: next.accountService, bundledRoot, userHome }))
+      .resolves.toMatchObject({ ready: false, reason: '当前账号没有可用的 Codex 或图片模型密钥' })
+
+    for (const directory of directories) {
+      const raw = await readFile(path.join(directory, XINGMANG_AI_CONFIG_FILE), 'utf8')
+      expect(raw).not.toContain('sk-')
+      const config = parseXingmangAiSkillConfig(JSON.parse(raw))
+      expect(config.apiKey).toBeUndefined()
+      expect(config.codexApiKey).toBeUndefined()
+    }
+  })
+
+  it('writes only the history image-group key toward the history line for a historical account', async () => {
+    const userHome = await temporaryHome()
+    await seedOptionalToolHomes(userHome)
+    const { accountService, provisionCliKey } = historicalAccount()
+    const fetchAvailableModels = vi.fn(async () => ['gpt-5.5', 'gpt-image-2'])
+
+    await expect(syncXingmangAiSkill({ accountService, bundledRoot, userHome, baseUrl: 'https://api-direct.solov.cc', fetchAvailableModels }))
+      .resolves.toEqual({ ready: true, group: 'GPT-image2', installed: 3, configured: 3 })
+    // No Codex key: its group does not draw on this backend, and every picture would be refused once first.
+    expect(provisionCliKey.mock.calls).toEqual([[{ name: XINGMANG_AI_SKILL_KEY_NAME, group: 'GPT-image2' }]])
+    expect(fetchAvailableModels.mock.calls).toEqual([['sk-test-image-group-secret-12345678']])
+    for (const directory of resolveXingmangAiSkillDirectories(userHome)) {
+      const written = JSON.parse(await readFile(path.join(directory, XINGMANG_AI_CONFIG_FILE), 'utf8'))
+      expect(written).toMatchObject({ baseUrl: 'https://api-direct.solov.cc', group: 'GPT-image2', apiKey: 'sk-test-image-group-secret-12345678', model: 'gpt-image-2' })
+      expect(written).not.toHaveProperty('codexApiKey')
+      expect(written).not.toHaveProperty('unsupported')
+    }
+  })
+
+  it('replaces the previous account\'s keys with the unsupported mark when the historical account has no image group', async () => {
+    const userHome = await temporaryHome()
+    await seedOptionalToolHomes(userHome)
+    await syncXingmangAiSkill({ accountService: loggedInAccount().accountService, bundledRoot, userHome })
+    const { accountService, provisionCliKey } = historicalAccount({ groups: [{ name: 'Codex_pro', platform: 'openai' }] })
+    accountService.getSessionState = vi.fn(() => ({ authenticated: true, account: { userId: 22 } })) as never
+
+    await expect(syncXingmangAiSkill({ accountService, bundledRoot, userHome, baseUrl: 'https://api.solov.cc', clientVersion: '0.2.27' }))
+      .resolves.toEqual({ ready: false, installed: 0, unsupported: true })
+    expect(provisionCliKey).not.toHaveBeenCalled()
+    for (const directory of resolveXingmangAiSkillDirectories(userHome)) {
+      const raw = await readFile(path.join(directory, XINGMANG_AI_CONFIG_FILE), 'utf8')
+      expect(raw).not.toContain('sk-')
+      expect(JSON.parse(raw)).toEqual({ baseUrl: 'https://api.solov.cc', group: 'GPT-image2', clientVersion: '0.2.27', unsupported: true })
+    }
+  })
+
+  it('marks a historical account unsupported when its image group lists nothing the scripts can draw with', async () => {
+    const userHome = await temporaryHome()
+    const { accountService } = historicalAccount()
+    const fetchAvailableModels = vi.fn(async () => ['gpt-5.5', 'claude-sonnet-5'])
+
+    await expect(syncXingmangAiSkill({ accountService, bundledRoot, userHome, baseUrl: 'https://api.solov.cc', fetchAvailableModels }))
+      .resolves.toMatchObject({ ready: false, unsupported: true })
+    const raw = await readInstalledConfig(userHome)
+    expect(raw).not.toContain('sk-')
+    expect(parseXingmangAiSkillConfig(JSON.parse(raw)).unsupported).toBe(true)
+  })
+
+  it('still writes the history image key when its model list cannot be read', async () => {
+    const userHome = await temporaryHome()
+    const { accountService } = historicalAccount()
+    const fetchAvailableModels = vi.fn(async () => { throw new Error('network down') })
+
+    await expect(syncXingmangAiSkill({ accountService, bundledRoot, userHome, baseUrl: 'https://api.solov.cc', fetchAvailableModels }))
+      .resolves.toMatchObject({ ready: true, group: 'GPT-image2' })
+    expect(parseXingmangAiSkillConfig(JSON.parse(await readInstalledConfig(userHome))).apiKey).toBe('sk-test-image-group-secret-12345678')
+  })
+
+  it('never issues or writes a historical key toward an address that is not a history line', async () => {
+    for (const baseUrl of [undefined, 'https://xm.solov.cc', 'https://xm-direct.solov.cc']) {
+      const userHome = await temporaryHome()
+      const { accountService, provisionCliKey } = historicalAccount()
+
+      await expect(syncXingmangAiSkill({ accountService, bundledRoot, userHome, ...(baseUrl ? { baseUrl } : {}) }))
+        .resolves.toMatchObject({ ready: false, reason: '星芒AI 生图密钥未完成初始化' })
+      expect(provisionCliKey).not.toHaveBeenCalled()
+      for (const directory of resolveXingmangAiSkillDirectories(userHome)) {
+        expect(fs.existsSync(path.join(directory, XINGMANG_AI_CONFIG_FILE)), String(baseUrl)).toBe(false)
+      }
+    }
+  })
+
+  it('rethrows NewApiSessionChangedError and RealmAccountError STALE from provisionCliKey instead of swallowing them', async () => {
+    const userHome = await temporaryHome()
+    const changed = loggedInAccount({
+      provision: vi.fn(async () => { throw new NewApiSessionChangedError() }),
+    })
+    await expect(syncXingmangAiSkill({ accountService: changed.accountService, bundledRoot, userHome }))
+      .rejects.toThrow(NewApiSessionChangedError)
+
+    const stale = loggedInAccount({
+      provision: vi.fn(async () => { throw new RealmAccountError('STALE') }),
+    })
+    await expect(syncXingmangAiSkill({ accountService: stale.accountService, bundledRoot, userHome }))
+      .rejects.toThrow(RealmAccountError)
+  })
+
+  it('aborts before writing config.json or registering MCP when the session changes during async model detection', async () => {
+    const userHome = await temporaryHome()
+    await seedOptionalToolHomes(userHome)
+    let sessionState = { authenticated: true, account: { userId: 9 } }
+    let revision = 1
+    const account = loggedInAccount()
+    const accountService = Object.assign(account.accountService, {
+      getSessionState: vi.fn(() => sessionState) as never,
+      getSessionRevision: vi.fn(() => revision),
+      getActiveSiteId: () => 'solov' as const,
+    })
+    const syncImageMcp = vi.fn(async () => [])
+
+    await expect(syncXingmangAiSkill({
+      accountService,
+      bundledRoot,
+      userHome,
+      syncImageMcp,
+      fetchAvailableModels: async () => {
+        sessionState = { authenticated: true, account: { userId: 18 } }
+        revision = 2
+        return ['gpt-image-2.6-flare']
+      },
+    })).rejects.toThrow(NewApiSessionChangedError)
+
+    for (const directory of resolveXingmangAiSkillDirectories(userHome)) {
+      expect(fs.existsSync(path.join(directory, XINGMANG_AI_CONFIG_FILE))).toBe(false)
+    }
+    expect(syncImageMcp).not.toHaveBeenCalled()
+  })
+
+  it('skips queued secret clearing when shouldClear reports that a new Xingmang session is already active', async () => {
+    const userHome = await temporaryHome()
+    await seedOptionalToolHomes(userHome)
+    const { accountService } = loggedInAccount()
+    await syncXingmangAiSkill({ accountService, bundledRoot, userHome })
+
+    expect(await clearXingmangAiSkillSecrets(userHome, { shouldClear: () => false })).toBe(0)
+    expect(parseXingmangAiSkillConfig(JSON.parse(await readInstalledConfig(userHome))).apiKey)
+      .toBe('sk-test-image-group-secret-12345678')
+
+    expect(await clearXingmangAiSkillSecrets(userHome, { shouldClear: () => true })).toBe(3)
+    for (const directory of resolveXingmangAiSkillDirectories(userHome)) {
+      expect(await readFile(path.join(directory, XINGMANG_AI_CONFIG_FILE), 'utf8')).not.toContain('sk-')
+    }
   })
 
   it('follows the published group map once the image and Codex groups are renamed on the site', async () => {
@@ -1941,14 +2158,31 @@ describe('xingmang-ai-skill reusing plaintexts this machine already holds', () =
     expect(store.saveSkillKeys).not.toHaveBeenCalled()
   })
 
-  it('does not remember keys when the login changed before it could save them', async () => {
+  it('does not remember or write keys when the login changed before it could save them', async () => {
     const userHome = await temporaryHome()
-    const account = loggedInAccount()
+    let revision = 3
+    const account = loggedInAccount({
+      provision: vi.fn(async (input: { name?: string; group?: string } = {}) => {
+        const image = input.name === XINGMANG_AI_SKILL_KEY_NAME
+        if (image) revision = 4
+        return {
+          id: image ? 42 : 7,
+          name: input.name ?? 'generated',
+          key: image ? 'sk-test-image-group-secret-12345678' : 'sk-test-codex-group-secret-12345678',
+        }
+      }),
+    })
     const store = keyStore()
+    const accountService = Object.assign(account.accountService, {
+      getActiveSiteId: () => 'solov' as const,
+      getSessionRevision: () => revision,
+    })
 
-    await syncXingmangAiSkill({ accountService: onSite(account, [3, 4]), bundledRoot, userHome, keyStore: store })
+    await expect(syncXingmangAiSkill({ accountService, bundledRoot, userHome, keyStore: store }))
+      .rejects.toThrow(NewApiSessionChangedError)
 
     expect(store.saveSkillKeys).not.toHaveBeenCalled()
+    expect(fs.existsSync(path.join(resolveXingmangAiSkillDirectories(userHome)[0], XINGMANG_AI_CONFIG_FILE))).toBe(false)
   })
 
   it('goes on revealing as before when the cache cannot be read or saved', async () => {

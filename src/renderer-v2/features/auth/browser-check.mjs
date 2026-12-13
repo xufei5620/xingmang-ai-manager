@@ -86,7 +86,14 @@ test('login preserves drafts through legal documents and only authenticates afte
     await page.getByTestId('login-account').fill('fixture-member')
     await page.getByTestId('login-password').fill('fixture-password')
     await page.getByTestId('login-submit').click()
-    await page.getByTestId('auth-error').filter({ hasText: '请先同意' }).waitFor()
+    // 没勾协议：跟注册一样弹框问一句，不再只报一句红字；点「取消」什么都不发，勾也不替他打。
+    const prompt = page.getByTestId('login-agree-prompt')
+    await prompt.waitFor()
+    assert.equal(await page.getByTestId('auth-error').count(), 0)
+    assert.deepEqual(await calls(page), [])
+    await prompt.getByRole('button', { name: '取消' }).click()
+    await page.waitForFunction(() => document.querySelector('[data-testid="login-agree-prompt"]') === null)
+    assert.equal(await page.getByTestId('auth-agree').isChecked(), false)
     assert.deepEqual(await calls(page), [])
     await page.getByTestId('auth-terms').click()
     await page.getByRole('heading', { name: 'Test Agreement' }).waitFor()
@@ -102,18 +109,61 @@ test('login preserves drafts through legal documents and only authenticates afte
   } finally { await page.close() }
 })
 
-test('registration status read retries once, names proxy software, and explains the disabled button', async () => {
+test('logging in without ticking the agreement asks once in a prompt and goes on from 同意并登录', async () => {
+  const page = await open()
+  try {
+    await page.getByTestId('login-account').fill('fixture-member')
+    await page.getByTestId('login-password').fill('fixture-password')
+    await page.getByTestId('login-submit').click()
+    const prompt = page.getByTestId('login-agree-prompt')
+    await prompt.waitFor()
+    assert.equal((await prompt.getByRole('heading').innerText()).trim(), '登录前请阅读并同意《用户协议》和《隐私政策》。')
+    assert.equal(await page.getByText('请先同意用户协议和隐私政策').count(), 0)
+    // Reading an agreement from the prompt comes back to the prompt with the form intact.
+    await page.getByTestId('login-agree-terms').click()
+    await page.getByRole('heading', { name: 'Test Agreement' }).waitFor()
+    await page.getByTestId('legal-document-close').click()
+    await prompt.waitFor()
+    assert.equal(await page.getByTestId('login-password').inputValue(), 'fixture-password')
+    assert.deepEqual(await calls(page), [])
+    await prompt.getByRole('button', { name: '同意并登录' }).click()
+    await page.waitForFunction(() => document.documentElement.dataset.calls?.includes('authenticated'))
+    assert.deepEqual((await calls(page)).find((item) => item.method === 'login').input, { username: 'fixture-member', password: 'fixture-password', siteId: 'solov' })
+  } finally { await page.close() }
+  // 同意并登录 ticks the box for real: a failed login leaves it ticked, so the next try does not ask again.
+  const failing = await open('fail=1')
+  try {
+    await failing.getByTestId('login-account').fill('person@example.test')
+    await failing.getByTestId('login-password').fill('fixture-password')
+    await failing.getByTestId('login-submit').click()
+    await failing.getByTestId('login-agree-prompt').getByRole('button', { name: '同意并登录' }).click()
+    await failing.getByTestId('auth-error').filter({ hasText: '账号或密码不正确' }).waitFor()
+    assert.equal(await failing.getByTestId('auth-agree').isChecked(), true)
+    await failing.getByTestId('login-submit').click()
+    await failing.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls || '[]').filter((item) => item.method === 'login').length === 2)
+    assert.equal(await failing.getByTestId('login-agree-prompt').count(), 0)
+  } finally { await failing.close() }
+})
+
+test('registration status read retries once, names proxy software, and offers the retry on the same red line', async () => {
   const page = await open('scenario=register&statusFail=timeout&statusFailures=2')
   try {
     await page.getByTestId('register-status-loading').filter({ hasText: '正在重试' }).waitFor()
     await page.getByTestId('register-status-error').filter({ hasText: '如开启了加速器或代理软件，请先关闭' }).waitFor()
     assert.equal(await page.evaluate(() => document.documentElement.dataset.statusSites), 'solov,solov')
     assert.equal(await page.getByTestId('register-submit').isDisabled(), true)
-    await page.getByTestId('register-submit-hint').filter({ hasText: '需连接账号服务后才能' }).waitFor()
+    // 连不上只在顶上说一次：「重新读取」在红字同一行的右边，按钮上方不再另写一行「需连接账号服务后才能…」。
+    const line = page.locator('.auth-status-error')
+    assert.equal(await line.getByTestId('register-status-retry').count(), 1)
+    const text = await line.getByTestId('register-status-error').boundingBox()
+    const retry = await line.getByTestId('register-status-retry').boundingBox()
+    assert.ok(retry.x >= text.x + text.width - 1, 'the retry button sits to the right of the red text')
+    assert.ok(retry.y < text.y + text.height && retry.y + retry.height > text.y, 'the retry button shares the red text line')
+    assert.equal(await page.getByTestId('register-submit-hint').count(), 0)
+    assert.equal(await page.getByText('需连接账号服务后才能', { exact: false }).count(), 0)
     await page.getByTestId('register-status-retry').click()
     await page.getByTestId('register-send-code').waitFor()
     assert.equal(await page.getByTestId('register-submit').isDisabled(), false)
-    assert.equal(await page.getByTestId('register-submit-hint').count(), 0)
   } finally { await page.close() }
 })
 
@@ -151,6 +201,10 @@ test('registration preserves its completed result when the following real login 
     await page.getByText('请填写邮件中的验证码', { exact: true }).waitFor()
     // 表单 F8：邮件里的验证码是字母数字混着的，格子不再说「6 位数字」；大写、全角、夹着的空格提交前替他理顺。
     assert.equal(await page.getByTestId('register-code').getAttribute('placeholder'), '邮件里的 6 位验证码')
+    // 提示字跟着等宽字体走时数字两边空出一大块（「邮件里的  6  位验证码」）：提示字跟旁边的普通框同一种字体，输进去的码照旧等宽。
+    const fonts = await page.getByTestId('register-code').evaluate((el) => ({ value: getComputedStyle(el).fontFamily, placeholder: getComputedStyle(el, '::placeholder').fontFamily, plain: getComputedStyle(document.querySelector('[data-testid="register-user"]')).fontFamily }))
+    assert.equal(fonts.placeholder, fonts.plain)
+    assert.notEqual(fonts.value, fonts.plain)
     await page.getByTestId('register-code').fill(' ３ＦＡ 9C1 ')
     await page.getByTestId('register-submit').click()
     await page.getByTestId('login-dialog').waitFor()
@@ -169,11 +223,16 @@ test('recovery validates reset links and keeps the generated password available 
     await page.getByTestId('forgot-send').click()
     await page.getByTestId('forgot-token').fill('https://xm.solov.cc/reset?token=one&token=two')
     await page.getByTestId('forgot-reset').click()
-    await page.getByTestId('auth-error').filter({ hasText: '多个重置码' }).waitFor()
+    // 填错的红字挂在重置码那一格下面、框变红，跟注册框一样，不再是框外面单独一条红条。
+    await page.waitForFunction(() => document.getElementById('forgot-token')?.getAttribute('aria-invalid') === 'true')
+    assert.match(await fieldError(page, 'forgot-token'), /多个重置码/)
+    assert.equal(await page.getByTestId('auth-error').count(), 0)
     assert.deepEqual((await calls(page)).map((item) => item.method), ['send-reset'])
     await page.getByTestId('forgot-token').fill('https://api.solov.cc/reset?token=one%2Btwo')
+    assert.equal(await page.getByTestId('forgot-token').getAttribute('aria-invalid'), 'false')
     await page.getByTestId('forgot-reset').click()
-    await page.getByTestId('auth-error').filter({ hasText: '不属于所选账号来源' }).waitFor()
+    await page.waitForFunction(() => document.getElementById('forgot-token')?.getAttribute('aria-invalid') === 'true')
+    assert.match(await fieldError(page, 'forgot-token'), /不属于所选账号来源/)
     assert.deepEqual((await calls(page)).map((item) => item.method), ['send-reset'])
     await page.getByTestId('forgot-token').fill('https://xm.solov.cc/reset?token=one%2Btwo')
     await page.getByTestId('forgot-reset').click()
@@ -191,6 +250,46 @@ test('recovery validates reset links and keeps the generated password available 
     assert.deepEqual(recorded.find((item) => item.method === 'reset').input, { email: 'person@gmail.com', token: 'one+two', siteId: 'solov' })
     assert.deepEqual(recorded.find((item) => item.method === 'login').input, { username: 'person@gmail.com', password: 'new-test-password', siteId: 'solov' })
     assert.equal(recorded.find((item) => item.method === 'notice').input, '已使用临时密码登录，请及时修改密码')
+  } finally { await page.close() }
+})
+
+// 一格下面那句红字：Input 用 aria-describedby 指过去，按它读，不靠样式类名。
+async function fieldError(page, testId) {
+  return page.getByTestId(testId).evaluate((el) => (el.getAttribute('aria-describedby') || '').split(' ').filter(Boolean).map((id) => document.getElementById(id)?.textContent ?? '').join(' ').trim())
+}
+
+test('recovery says where the reset mail went above the code box and puts a missing field under its own box', async () => {
+  const page = await open('scenario=recovery')
+  try {
+    assert.deepEqual(await page.locator('.auth-stepper li span').allInnerTexts(), ['填写邮箱', '输入重置码', '设置新密码'])
+    await page.getByTestId('forgot-send').click()
+    await page.waitForFunction(() => document.getElementById('forgot-email')?.getAttribute('aria-invalid') === 'true')
+    assert.equal(await fieldError(page, 'forgot-email'), '请填写注册邮箱')
+    assert.equal(await page.getByTestId('auth-error').count(), 0)
+    assert.deepEqual(await calls(page), [])
+    await page.getByTestId('forgot-email').fill('person@example.test')
+    assert.equal(await page.getByTestId('forgot-email').getAttribute('aria-invalid'), 'false')
+    await page.clock.install()
+    await page.getByTestId('forgot-send').click()
+    // 发到了哪个邮箱、收到以后做什么，写在输入框上面；按钮上方不再另挂一块灰底提示。
+    const lead = page.getByTestId('forgot-sent-lead')
+    await lead.waitFor()
+    assert.equal((await lead.innerText()).trim(), '如 person@example.test 已注册，数分钟内将收到重置邮件。请将邮件中的重置码或链接粘贴到下方；如未收到，请检查垃圾邮件。')
+    const leadBox = await lead.boundingBox()
+    const tokenBox = await page.getByTestId('forgot-token').boundingBox()
+    assert.ok(leadBox.y + leadBox.height <= tokenBox.y, 'the note sits above the code box')
+    assert.equal(await page.getByTestId('auth-message').count(), 0)
+    await page.getByTestId('forgot-reset').click()
+    await page.waitForFunction(() => document.getElementById('forgot-token')?.getAttribute('aria-invalid') === 'true')
+    assert.equal(await fieldError(page, 'forgot-token'), '请粘贴邮件里的重置码或链接')
+    assert.equal(await page.getByTestId('auth-error').count(), 0)
+    // 等冷却过了再点「重新发送」：下面说一句已重新发送，上面那句照旧。
+    await page.clock.fastForward(61_000)
+    await page.getByTestId('forgot-resend').filter({ hasText: '重新发送' }).waitFor()
+    await page.getByTestId('forgot-resend').click()
+    await page.getByTestId('auth-message').filter({ hasText: '重置邮件已重新发送。' }).waitFor()
+    assert.equal(await lead.count(), 1)
+    assert.deepEqual((await calls(page)).map((item) => item.method), ['send-reset', 'send-reset'])
   } finally { await page.close() }
 })
 
@@ -1069,8 +1168,17 @@ test('a mistyped mailbox is pointed out before the code is sent, and can still b
     assert.equal(await page.getByTestId('register-email').inputValue(), '123456@qq.com')
     assert.equal(await page.getByTestId('register-email-suggestion').count(), 0)
     await page.getByTestId('register-send-code').click()
-    await page.getByTestId('auth-message').filter({ hasText: '验证码已发送至 123456@qq.com。如数分钟内未收到，请检查垃圾邮件。' }).waitFor()
+    await page.getByTestId('register-code-sent').filter({ hasText: '验证码已发送至 123456@qq.com。如数分钟内未收到，请检查垃圾邮件。' }).waitFor()
     assert.deepEqual((await calls(page)).filter((item) => item.method === 'verification').map((item) => item.input), ['123456@qq.com'])
+    // 「已发送」那句贴在验证码格子正下方、用户名框上面，不再是按钮上方那块带底色的提示。
+    assert.equal(await page.getByTestId('auth-message').count(), 0)
+    const code = await page.getByTestId('register-code-otp').boundingBox()
+    const sent = await page.getByTestId('register-code-sent').boundingBox()
+    const user = await page.getByTestId('register-user').boundingBox()
+    assert.ok(sent.y >= code.y + code.height - 1 && sent.y + sent.height <= user.y, 'the sent note sits between the code boxes and the username field')
+    // 换了邮箱，这句说的就是旧地址了，跟着收起来。
+    await page.getByTestId('register-email').fill('654321@qq.com')
+    assert.equal(await page.getByTestId('register-code-sent').count(), 0)
   } finally { await page.close() }
   const insisting = await open('scenario=register')
   try {
@@ -1080,6 +1188,10 @@ test('a mistyped mailbox is pointed out before the code is sent, and can still b
     await insisting.getByTestId('register-send-code').click()
     await insisting.getByTestId('register-send-code').filter({ hasText: '秒后重发' }).waitFor()
     assert.deepEqual((await calls(insisting)).filter((item) => item.method === 'verification').map((item) => item.input), ['someone@gmial.com'])
+    // 发出去以后「请再次点击」那半句不再挂着，不然客户以为没发成又去点；前半句和「使用此地址」照留。
+    await insisting.getByTestId('register-code-sent').filter({ hasText: '验证码已发送至 someone@gmial.com' }).waitFor()
+    await insisting.getByTestId('register-email-suggestion').filter({ hasText: '您是否要填写 someone@gmail.com？使用此地址' }).waitFor()
+    assert.equal(await insisting.getByTestId('register-email-suggestion').filter({ hasText: '请再次点击' }).count(), 0)
   } finally { await insisting.close() }
 })
 
@@ -1100,7 +1212,7 @@ test('a full-width at sign and full stop are corrected instead of rejected', asy
     await page.getByTestId('register-email').fill(' 123456＠qq。com ')
     assert.equal(await page.getByTestId('register-user').inputValue(), '123456')
     await page.getByTestId('register-send-code').click()
-    await page.getByTestId('auth-message').filter({ hasText: '验证码已发送至 123456@qq.com' }).waitFor()
+    await page.getByTestId('register-code-sent').filter({ hasText: '验证码已发送至 123456@qq.com' }).waitFor()
     assert.equal(await page.getByTestId('register-email').inputValue(), '123456@qq.com')
     assert.equal(await page.getByText('请填写正确的邮箱', { exact: true }).count(), 0)
   } finally { await page.close() }
@@ -1213,7 +1325,7 @@ test('a login without network waits for the network and then says to try again',
   } finally { await page.close() }
 })
 
-test('a wrong password offers password recovery and registration under the red text', async () => {
+test('a wrong password offers password recovery in the red text and registration only once, at the bottom', async () => {
   const page = await open('fail=1')
   try {
     await page.getByTestId('login-account').fill('person@example.test')
@@ -1222,7 +1334,10 @@ test('a wrong password offers password recovery and registration under the red t
     await page.getByTestId('login-submit').click()
     await page.getByTestId('auth-error').filter({ hasText: '账号或密码不正确' }).waitFor()
     assert.equal(await page.getByTestId('auth-exit-retry').count(), 0)
-    await page.getByTestId('auth-exit-register').waitFor()
+    // 注册只在弹窗最底下那一行「没有账号？注册新账号」，红字下面不再另放一颗「没有账号？立即注册」；红字下面剩「联系客服」。
+    await page.getByTestId('auth-exits').getByTestId('auth-exit-help').waitFor()
+    assert.equal(await page.getByTestId('auth-exit-register').count(), 0)
+    assert.equal(await page.getByTestId('login-register').count(), 1)
     // 「找回密码」跟在红字那一行里，不在下面那排出口里。
     assert.equal(await page.getByTestId('auth-error').getByTestId('auth-exit-forgot').count(), 1)
     assert.equal(await page.getByTestId('auth-exits').getByTestId('auth-exit-forgot').count(), 0)
@@ -1760,11 +1875,16 @@ test('historical account recovery opens its official source and never sends a re
     await page.getByTestId('login-account').fill('same@example.test')
     await page.getByTestId('login-forgot').click()
     await page.getByTestId('forgot-official-help').waitFor()
+    assert.equal((await page.getByTestId('forgot-official-help').innerText()).trim(), '历史账号需前往官网找回密码。如无法找回，请联系客服。')
     assert.equal(await page.getByTestId('forgot-send').count(), 0)
     assert.equal(await page.getByTestId('forgot-token').count(), 0)
     await page.getByTestId('forgot-open-website').click()
     await page.waitForFunction(() => document.documentElement.dataset.calls?.includes('external'))
     assert.deepEqual(await calls(page), [{ method: 'external', input: 'https://api.solov.cc' }])
+    // 句末「联系客服」打开软件里的客服，跟登录失败时那颗一样。
+    await page.getByTestId('forgot-official-help').getByTestId('forgot-help').click()
+    await page.waitForFunction(() => document.documentElement.dataset.calls?.includes('help'))
+    assert.deepEqual((await calls(page)).map((entry) => entry.method), ['external', 'help'])
     await page.getByTestId('forgot-back-login').click()
     assert.equal(await page.getByRole('heading', { name: '登录历史账号' }).count(), 1)
     assert.equal(await page.getByTestId('login-account').inputValue(), 'same@example.test')
@@ -1885,4 +2005,85 @@ test('the history package login and the registration password carry the same Cap
     await typeWithCapsLock(registration, 'register-password', true)
     await registration.getByTestId('register-password-caps').waitFor()
   } finally { await registration.close() }
+})
+
+// 记住密码只带出账号和密码，「同意用户协议」不替客户预先勾上（yoyo 2026-12-11「协议不预勾」）；
+// 没勾就点登录时弹框问一句（yoyo 2026-12-13「登录八处全改」里的「登录弹同意」）。
+test('remembered credentials fill the login form but leave the agreement unticked and ask for it in the prompt', async () => {
+  const page = await open('remembered=1')
+  try {
+    await page.waitForFunction(() => document.querySelector('[data-testid="login-password"]')?.value === 'solov-remembered-password')
+    assert.equal(await page.getByTestId('auth-agree').isChecked(), false)
+    await page.getByTestId('login-submit').click()
+    const prompt = page.getByTestId('login-agree-prompt')
+    await prompt.waitFor()
+    assert.deepEqual(await calls(page), [])
+    await prompt.getByRole('button', { name: '取消' }).click()
+    await page.waitForFunction(() => document.querySelector('[data-testid="login-agree-prompt"]') === null)
+    assert.equal(await page.getByTestId('auth-agree').isChecked(), false)
+    await page.getByTestId('auth-agree').check()
+    await page.getByTestId('login-submit').click()
+    await page.waitForFunction(() => document.documentElement.dataset.calls?.includes('authenticated'))
+    assert.deepEqual((await calls(page)).find((entry) => entry.method === 'login').input, {
+      username: 'same@example.test',
+      password: 'solov-remembered-password',
+      siteId: 'solov',
+    })
+  } finally { await page.close() }
+})
+
+test('blank registration points out the unticked agreement inline alongside field errors without popping the confirm dialog', async () => {
+  const page = await open('scenario=register')
+  try {
+    await page.getByTestId('register-submit').click()
+    await page.getByText('请填写正确的邮箱', { exact: true }).waitFor()
+    await page.getByTestId('register-agree-error').waitFor()
+    assert.equal(await page.getByTestId('register-agree-error').innerText(), '请阅读并勾选同意《用户协议》和《隐私政策》')
+    assert.equal(await page.getByTestId('register-agree-prompt').count(), 0)
+    await page.getByTestId('auth-agree').check()
+    assert.equal(await page.getByTestId('register-agree-error').count(), 0)
+  } finally { await page.close() }
+})
+
+test('alphanumeric 6-slot OTP supports typing, backspace, arrow navigation, paste normalization and error state', async () => {
+  const page = await open('scenario=register')
+  try {
+    const otp = page.getByTestId('register-code-otp')
+    const input = page.getByTestId('register-code')
+    await otp.waitFor()
+    assert.equal(await otp.locator('.auth-otp-slot').count(), 6)
+
+    // 报错三态红框：空提交后挂上 data-invalid="true"。
+    await page.getByTestId('register-submit').click()
+    assert.equal(await otp.getAttribute('data-invalid'), 'true')
+
+    // 字母+数字混排逐字输入、自动前进跳格、Backspace 回跳与左右方向键移动。
+    await input.click()
+    await page.keyboard.type('3fA')
+    assert.equal(await otp.getAttribute('data-invalid'), null)
+    assert.deepEqual(
+      await otp.locator('.auth-otp-slot').evaluateAll((nodes) => nodes.map((node) => node.textContent)),
+      ['3', 'f', 'A', '', '', ''],
+    )
+    assert.equal(await otp.locator('.auth-otp-slot[data-active="true"]').getAttribute('data-slot-index'), '3')
+
+    await page.keyboard.press('Backspace')
+    assert.deepEqual(
+      await otp.locator('.auth-otp-slot').evaluateAll((nodes) => nodes.map((node) => node.textContent)),
+      ['3', 'f', '', '', '', ''],
+    )
+    assert.equal(await otp.locator('.auth-otp-slot[data-active="true"]').getAttribute('data-slot-index'), '2')
+
+    await page.keyboard.press('ArrowLeft')
+    assert.equal(await otp.locator('.auth-otp-slot[data-active="true"]').getAttribute('data-slot-index'), '1')
+    await page.keyboard.press('ArrowRight')
+    assert.equal(await otp.locator('.auth-otp-slot[data-active="true"]').getAttribute('data-slot-index'), '2')
+
+    // 整段粘贴清洗全角、空格与十六进制大小写。
+    await input.fill(' ３ＦＡ 9C1 ')
+    assert.deepEqual(
+      await otp.locator('.auth-otp-slot').evaluateAll((nodes) => nodes.map((node) => node.textContent)),
+      ['3', 'f', 'a', '9', 'c', '1'],
+    )
+  } finally { await page.close() }
 })

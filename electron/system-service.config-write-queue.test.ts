@@ -4,6 +4,7 @@ import path from 'node:path'
 import * as TOML from '@iarna/toml'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
+import { ConfigBackupStore } from './backups'
 import { createCodexDesktopService, type CodexDesktopService } from './codex-desktop-service'
 import { readCodexDesktopLocale } from './codex-desktop-locale'
 import { createSystemService, writeQueuedWithin, type DesktopAppStatus } from './system-service'
@@ -183,7 +184,7 @@ function createFixture(platform: NodeJS.Platform) {
     return { saving, release: query.release }
   }
 
-  return { configPath, workspace, store, service, launch, target, readConfig, seedRelayConfig, startSaveHeldAtModelQuery }
+  return { root, configPath, workspace, store, service, launch, target, readConfig, seedRelayConfig, startSaveHeldAtModelQuery }
 }
 
 async function settle(): Promise<void> {
@@ -269,5 +270,49 @@ describe('system-service config writes outside the save queue (#1061 item 1)', (
 
     await expect(save.saving).resolves.toBeDefined()
     await expect(queued).resolves.toBe('registered')
+  })
+
+  it('queues backup restore behind an in-flight save and blocks background writers until restore, adopt and align all finish', async () => {
+    const fixture = createFixture('darwin')
+    await fixture.seedRelayConfig()
+    const backupStore = new ConfigBackupStore({
+      userDataDirectory: fixture.root,
+      providerRoots: { userHome: path.join(fixture.root, 'home'), codexHome: path.dirname(fixture.configPath) },
+    })
+    const backup = backupStore.create('codex', 'manual')
+    await fixture.store.setOfficialProvider('codex', true)
+
+    const save = await fixture.startSaveHeldAtModelQuery()
+    const order: string[] = []
+    const restoring = fixture.service.restoreConfigBackup({
+      restore: () => {
+        order.push('restore')
+        return backupStore.restore(backup.id)
+      },
+      isAccountKey: (key) => {
+        order.push(`adopt:${key}`)
+        return key === 'sk-first-fixture'
+      },
+      fromBackupsPage: true,
+      alignAccountSource: true,
+    })
+    const backgroundWrite = fixture.service.serializeToolConfigWrite!(async () => {
+      order.push(`background:official=${(fixture.store.read().officialProviders ?? []).includes('codex')}`)
+    })
+
+    await settle()
+    // 保存还在查模型时，备份恢复不能提前动磁盘，否则保存落地前核快照会炸。
+    expect(order).toEqual([])
+    save.release()
+
+    await expect(save.saving).resolves.toBeDefined()
+    await expect(restoring).resolves.toMatchObject({ provider: 'codex', restoredBackupId: backup.id })
+    await backgroundWrite
+    expect(order).toEqual([
+      'restore',
+      'adopt:sk-first-fixture',
+      'background:official=false',
+    ])
+    expect(fixture.service.revealApiKey('codex', false)).toBe('sk-first-fixture')
   })
 })

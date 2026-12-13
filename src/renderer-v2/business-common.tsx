@@ -141,7 +141,7 @@ export function detectionFailureMessage(value: string | null | undefined) {
   return detectionFailureCopy.other
 }
 
-// 只在说不出具体原因时用；指到「反馈与客服」页而不是让人自己去翻日志。
+// 只在说不出具体原因时用；指到「反馈与客服」页而不是让人自己去翻日志（反馈页自己报错时由 FeedbackPage 换成扫码那句）。
 const genericFailure = '操作失败，请重试；如仍失败，请在「反馈与客服」页将报告发送给客服。'
 
 export function errorMessage(error: unknown, fallback = genericFailure) {
@@ -659,8 +659,16 @@ export function ListState({
     )
   return (
     <>
-      {loading && <span role="status">正在刷新…</span>}
       {children}
+      {loading && (
+        <span
+          className="xm-visually-hidden"
+          role="status"
+          data-testid={`${page}-refreshing`}
+        >
+          正在刷新…
+        </span>
+      )}
     </>
   )
 }

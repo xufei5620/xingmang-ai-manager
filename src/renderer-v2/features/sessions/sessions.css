@@ -1,0 +1,359 @@
+/* 记录页按日分组时间线、整行微移悬停与舒展角色气泡详情卡片：全部使用 tokens.css 语义变量。 */
+
+/* 按日分组时间线头标行 */
+.v2-sessions-table tbody tr.v2-sessions-day-row:hover {
+  background: transparent;
+}
+
+.v2-sessions-table tbody tr.v2-sessions-day-row td {
+  height: auto;
+  padding: 12px 14px 6px;
+  background: var(--panel);
+  box-shadow: inset 0 -1px 0 var(--surface-divider);
+}
+
+.v2-sessions-table tbody tr.v2-sessions-day-row:first-child td {
+  padding-top: 10px;
+}
+
+.v2-sessions-day-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.v2-sessions-day-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--gold);
+  box-shadow: 0 0 0 3px var(--soft);
+}
+
+.v2-sessions-day-row[data-day-bucket='older'] .v2-sessions-day-dot {
+  background: var(--text-3);
+  box-shadow: 0 0 0 3px var(--panel-2);
+}
+
+.v2-sessions-day-label {
+  color: var(--text);
+  font-size: var(--font-small-compact);
+  font-weight: 600;
+  letter-spacing: .01em;
+  white-space: nowrap;
+}
+
+.v2-sessions-day-count {
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: var(--panel-2);
+  color: var(--text-3);
+  font-size: var(--font-micro);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.v2-sessions-day-line {
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, var(--line-2), transparent);
+}
+
+/* 整行可点 + 柔和悬停微移与右侧细箭头 */
+.v2-sessions-table tbody tr.v2-sessions-item-row {
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+
+.v2-sessions-table tbody tr.v2-sessions-item-row td:first-child {
+  position: relative;
+  padding-left: 16px;
+}
+
+.v2-sessions-table tbody tr.v2-sessions-item-row td:first-child::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: var(--gold);
+  opacity: 0;
+  transform: scaleY(.5);
+  transition:
+    opacity var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-spring);
+}
+
+.v2-sessions-table tbody tr.v2-sessions-item-row:hover td:first-child::before,
+.v2-sessions-table tbody tr.v2-sessions-item-row:has(.v2-sessions-open:focus-visible) td:first-child::before {
+  opacity: 1;
+  transform: scaleY(1);
+}
+
+.v2-sessions-open {
+  transition: transform var(--motion-fast) var(--ease-spring);
+}
+
+.v2-sessions-table tbody tr.v2-sessions-item-row:hover .v2-sessions-open {
+  transform: translateX(2px);
+}
+
+.v2-sessions-open-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.v2-sessions-open-head > strong {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+.v2-sessions-open-chevron {
+  flex: none;
+  color: var(--text-3);
+  opacity: .28;
+  transform: translateX(-2px);
+  transition:
+    opacity var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-spring),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.v2-sessions-table tbody tr.v2-sessions-item-row:hover .v2-sessions-open-head > strong,
+.v2-sessions-open:hover .v2-sessions-open-head > strong,
+.v2-sessions-open:focus-visible .v2-sessions-open-head > strong {
+  color: var(--gold-tx);
+}
+
+.v2-sessions-table tbody tr.v2-sessions-item-row:hover .v2-sessions-open-chevron,
+.v2-sessions-open:focus-visible .v2-sessions-open-chevron {
+  opacity: 1;
+  color: var(--gold-tx);
+  transform: translateX(1px);
+}
+
+.v2-sessions-search-content .xm-checkbox {
+  flex: none;
+}
+
+/* 记录详情弹窗元数据行：清脆发丝分隔、对齐一致、右侧微交互操作收口。 */
+.v2-session-detail-head {
+  padding-bottom: 2px;
+}
+
+.v2-session-detail-kv {
+  padding: 2px 16px;
+  border-radius: 13px;
+  corner-shape: squircle;
+  background: color-mix(in srgb, var(--panel-2) 56%, var(--panel));
+  box-shadow: inset 0 0 0 1px var(--surface-hairline);
+}
+
+.v2-session-detail-kv > div {
+  min-height: 36px;
+  gap: 14px;
+}
+
+.v2-session-detail-kv > div + div {
+  box-shadow: inset 0 1px 0 var(--surface-divider);
+}
+
+.v2-session-detail-kv dt {
+  width: 78px;
+  font-size: var(--font-small-compact);
+  font-weight: 500;
+  color: var(--text-3);
+}
+
+.v2-session-detail-kv dd {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.v2-session-detail-kv dd > .v2-link-button {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: var(--font-small-compact);
+  font-weight: 500;
+  transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+}
+
+.v2-session-detail-kv dd > .v2-link-button:hover:not(:disabled) {
+  background: var(--soft);
+  text-decoration: none;
+}
+
+.v2-session-detail-kv dd > .xm-btn {
+  margin-left: auto;
+}
+
+/* 舒展会话详情：消除单条短消息左侧大片留白，独立角色微标 + 精致聊天气泡圆角排版。 */
+.v2-session-transcript > h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  color: var(--text-2);
+  font-size: var(--font-small);
+  font-weight: 600;
+}
+
+.v2-transcript {
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  corner-shape: squircle;
+  background: color-mix(in srgb, var(--panel-2) 56%, var(--panel));
+  box-shadow: inset 0 0 0 1px var(--surface-hairline);
+}
+
+.v2-transcript .v2-transcript-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  align-self: stretch;
+  width: 100%;
+  max-width: 100%;
+  gap: 6px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--font-small);
+}
+
+.v2-transcript .v2-transcript-card.v2-transcript-me,
+.v2-transcript .v2-transcript-card.v2-transcript-ai {
+  align-self: stretch;
+  width: 100%;
+  max-width: 100%;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+}
+
+.v2-transcript-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  padding-left: 2px;
+}
+
+.v2-transcript-avatar {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  corner-shape: squircle;
+  background: var(--panel-solid);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+
+.v2-transcript-role {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 20px;
+  font-size: var(--font-micro);
+  font-weight: 600;
+  letter-spacing: .01em;
+  line-height: 1;
+}
+
+.v2-transcript-role.is-user {
+  color: var(--gold-tx);
+}
+
+.v2-transcript-role.is-user::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--gold);
+  box-shadow: 0 0 0 3px var(--soft);
+  flex: none;
+}
+
+.v2-transcript-role.is-ai {
+  color: var(--text-2);
+}
+
+.v2-transcript .v2-transcript-card-body {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 4px 14px 14px 14px;
+  corner-shape: squircle;
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.v2-transcript .v2-transcript-me .v2-transcript-card-body {
+  width: fit-content;
+  min-width: min(220px, 100%);
+  max-width: 100%;
+  background: color-mix(in srgb, var(--bubble-user) 70%, var(--panel-solid));
+  box-shadow: inset 0 0 0 1px var(--soft-line), var(--surface-highlight-top);
+}
+
+.v2-transcript .v2-transcript-ai .v2-transcript-card-body {
+  width: 100%;
+  padding: 11px 14px;
+  background: var(--panel-solid);
+  box-shadow: inset 0 0 0 1px var(--surface-hairline), var(--surface-card-shadow);
+}
+
+.v2-transcript .v2-transcript-activity {
+  margin: -4px 0 2px 4px;
+  max-width: calc(100% - 4px);
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(
+  .v2-sessions-table tbody tr.v2-sessions-item-row,
+  .v2-sessions-table tbody tr.v2-sessions-item-row td:first-child::before,
+  .v2-sessions-open,
+  .v2-sessions-open-head > strong,
+  .v2-sessions-open-chevron
+) {
+  transition: none;
+  transform: none;
+}
+
+:root:is(.hc, [data-contrast='high']) :is(.v2-session-detail-kv, .v2-transcript, .v2-transcript .v2-transcript-card-body) {
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+
+@media (forced-colors: active) {
+  .v2-sessions-day-dot,
+  .v2-transcript-role.is-user::before {
+    background: Highlight;
+    box-shadow: none;
+  }
+  .v2-session-detail-kv,
+  .v2-transcript,
+  .v2-transcript .v2-transcript-card-body {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+}

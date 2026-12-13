@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BookOpen, Download, ListChecks, MessageSquare, RotateCcw, Zap } from 'lucide-react'
 import { flushSync } from 'react-dom'
 import type { AccountSessionState, AccountSourceSwitchResult, AccountSourceTarget, ExternalToolId, LegalDocumentKind, XingmangApi } from '../../electron/ipc-contract'
@@ -20,7 +20,8 @@ import { OfficialQuotaDialog } from './features/tools/OfficialQuotaDialog'
 import { Home, homeWalletEmpty } from './features/tools/Home'
 import { rescanFingerprint } from './features/tools/rescan-change'
 import { workspaceChoiceChanged } from './features/tools/recent-workspaces'
-import { externalClientReady, presentExternalClients, visibleExternalClients } from './features/tools/external-model'
+import { externalCcSwitchKeptExpired, externalClientReady, presentExternalClients, readExternalCcSwitchKept, visibleExternalClients, writeExternalCcSwitchKept } from './features/tools/external-model'
+import { getSourceMarkerStorage } from './features/tools/source-marker'
 import { presentAntigravity } from './features/tools/antigravity'
 import { installedToolCount } from './features/tools/installed-count'
 import { createToolsApi } from './features/tools/api'
@@ -32,6 +33,7 @@ import { managedSwitchConfirmation } from './features/tools/managed-switch'
 import { RestartReminder, RuntimeRestartDialog } from './features/tools/RuntimeRestartDialog'
 import { guideJobProgress, useToolbox } from './features/tools/useToolbox'
 import { ManualUninstallDialog } from './features/tools/ManualUninstall'
+import { CcSwitchExitFirstDialog, CcSwitchRestoredDialog, needsCcSwitchExitFirst } from './features/tools/cc-switch-restore'
 import { operationFailureFrom, dollars, userFacingErrorMessage } from './business-common'
 import { rewriteKeyAction, operationTargetOf } from './operation-error'
 import { autoUpdateBubbleBody, settingsItemAvailable, updateBubbleTitle, updateFailureLabel, updateInstallActionLabel, updateSidebarEntry, updatesTutorialTopic, type SettingsItem } from './registry/business'
@@ -39,7 +41,7 @@ import { homeToolOrder, tools } from './registry/tools'
 import { activeProviderIds } from '../../electron/catalog'
 import { clientConnections } from './registry/clients'
 import type { PageId } from './registry/pages'
-import { Button, Confirm, Dialog, Notice, Switch, ToastProvider, useToast, useReducedMotion } from './ui'
+import { Button, Confirm, Dialog, MotionRoot, Notice, Switch, ToastProvider, useToast, useReducedMotion } from './ui'
 import { bridge as getBridge } from './bridge'
 import { useLatestRequest } from './latest-request'
 import { SavedAccounts } from './SavedAccounts'
@@ -187,6 +189,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   const [help, setHelp] = useState(false)
   const [accelerationHelp, setAccelerationHelp] = useState(false)
   const [switcher, setSwitcher] = useState(false)
+  const [switcherBusy, setSwitcherBusy] = useState(false)
   // 配置弹窗里「查看 ChatGPT 账号额度」打开的那个（首页「…」里的那个由首页自己开）。
   const [officialQuotaOpen, setOfficialQuotaOpen] = useState(false)
   const [announcementOpen, setAnnouncementOpen] = useState(false)
@@ -201,6 +204,10 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   // 首页一键切换账号来源之后 Codex 桌面端还开着：问一次要不要替用户重开，记下切到了哪边。
   const [switchRestartOffer, setSwitchRestartOffer] = useState<AccountSourceTarget | null>(null)
   const [ccSwitchReminder, setCcSwitchReminder] = useState(false)
+  // CC Switch 转发方式接管的工具点了「一键恢复」：先请客户退出 CC Switch，点「继续恢复」才动手（先退再恢复）。
+  const [ccSwitchExitFirst, setCcSwitchExitFirst] = useState<ToolId | null>(null)
+  // Claude Desktop 被 CC Switch 接管时客户点过「保留当前配置」（桌面端接管），见 external-model.ts。
+  const [externalCcSwitchKept, setExternalCcSwitchKept] = useState(() => readExternalCcSwitchKept(getSourceMarkerStorage()))
   // 首页提示区交出来的那一格和剩下的位置：公告、活动画进去，跟首页自己的提示一起最多两条。
   const [homeNoticeSlot, setHomeNoticeSlot] = useState<HTMLElement | null>(null)
   const [homeNoticeRoom, setHomeNoticeRoom] = useState(2)
@@ -288,7 +295,8 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   }, [rescanBefore, toast, toolbox.error, toolbox.externalClients, toolbox.externalError, toolbox.externalLoading, toolbox.loading, toolbox.snapshot])
   const {
     page, setPage, chatScope, setChatScope, chatParametersPending, setChatParametersPending, createVideoPending, setCreateVideoPending, createLibraryPending, setCreateLibraryPending, visitedPages, settingsGroup, setSettingsGroup,
-    accountTab, shownAccountTab, setShownAccountTab, tutorialTopic, settingsRequest, healthRequest, feedbackRequest, navigate, searchTutorial, startCheck,
+    accountTab, shownAccountTab, setShownAccountTab, tutorialTopic, settingsRequest, healthRequest, feedbackRequest,
+    navigate, goBack, accountBackLabel, goBackFromAccount, resetNavigationHistory, searchTutorial, startCheck,
   } = useAppNavigation({ app, perform, toast, accelerationAvailable, restoring, restoreRetrying, authenticated: session.authenticated, scope, setAuth, setGuide })
   // 设置页的「重看界面导览」：回到首页立刻重播一遍，同时把「还没看完」记进本机，
   // 这样中途关掉软件下次还能接着看。
@@ -302,7 +310,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     cancelPendingLaunchDialogs, prepareToolLaunch, launch, requestLaunch, requestLaunchWhenFree, requestLaunchInLastWorkspace,
   } = useToolLaunch({ native, app, toolsApi, toolbox, toast, perform, settings, setSettings, platform, os, scope, mounted, accountEpoch, accountBootstrapRef, switchToolAccount, openToolConfig, setSwitchRestartOffer })
   const closeAccountDialogs = useCallback(() => { setConfigTool(null); setExternalClient(null) }, [])
-  const leaveWorkspace = useCallback(() => { setGuide(false); setPage('home'); setWorkspaceEntered(false) }, [setPage])
+  const leaveWorkspace = useCallback(() => { setGuide(false); resetNavigationHistory(); setPage('home'); setWorkspaceEntered(false) }, [resetNavigationHistory, setPage])
   const finishGuide = (id: GuideRoute, landing: GuideLanding, options?: { launched?: boolean }) => {
     if (!writeLocalPreference(`xingmang-v2-guide:${scope}`, id)) toast.show('工具已就绪，但引导偏好保存失败。', 'warn')
     setWorkspaceEntered(true)
@@ -343,6 +351,24 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       if (!await repairBrokenToolConfig(id)) return
       confirmToolKeyWritten(id)
       retry?.()
+    }, id)
+  }
+  function keepExternalCcSwitch(id: ExternalToolId) {
+    writeExternalCcSwitchKept(getSourceMarkerStorage(), true)
+    setExternalCcSwitchKept(true)
+    toast.show(`已确认，${spacedName(clientConnections.find((client) => client.id === id)?.name ?? '客户端')}将保持当前配置，不再提醒`, 'ok')
+  }
+  // Claude Desktop 已经不在用 CC Switch 那份了：「保留当前配置」那个记号作废，下次再被接管照样提醒。
+  useEffect(() => {
+    if (!externalCcSwitchKept || !externalCcSwitchKeptExpired(toolbox.externalClients)) return
+    writeExternalCcSwitchKept(getSourceMarkerStorage(), false)
+    setExternalCcSwitchKept(false)
+  }, [externalCcSwitchKept, toolbox.externalClients])
+  // 首页卡片上「改用当前账号 / 切回官方账号 / 一键恢复」。afterCcSwitchExit：从「请先退出 CC Switch」框点的「继续恢复」，
+  // 恢复完不再弹「已恢复为当前账号」那个框。
+  function switchAccountFromHome(id: ToolId, target: AccountSourceTarget, afterCcSwitchExit = false) {
+    void perform(target === 'account' ? '改用当前账号' : '切回官方账号', async () => {
+      if (await switchToolAccount(id, target, { afterCcSwitchExit })) confirmToolKeyWritten(id)
     }, id)
   }
   const { openCodexDesktopStore, runOperationAction, runGuideFailureAction } = useFailureActions({
@@ -514,7 +540,10 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       onRewriteKey={(id) => void perform(rewriteKeyAction, async () => {
         if (await rewriteAccountKeys([providerFor(id)]) && mounted.current) toast.show(`已重新写入 ${spacedName(tools.find((tool) => tool.id === id)?.name ?? '工具')}的密钥，改动前的配置已备份`, 'ok')
       }, id)} onKeepConfig={(id) => void perform('保留当前配置', () => keepCurrentToolConfig(id))}
-      onSwitchAccount={(id, target) => void perform(target === 'account' ? '改用当前账号' : '切回官方账号', async () => { if (await switchToolAccount(id, target)) confirmToolKeyWritten(id) }, id)}
+      onSwitchAccount={(id, target) => {
+        if (target === 'account' && needsCcSwitchExitFirst(toolbox.snapshot?.config.providers[providerFor(id)])) { setCcSwitchExitFirst(id); return }
+        switchAccountFromHome(id, target)
+      }}
       onRepairHooks={(id) => void perform('修提醒设置', () => repairToolHooks(id), id)}
       onRepairConfig={(id) => repairBrokenConfig(id)}
       onOpenConfigDirectory={(id) => void perform('打开配置文件夹', () => toolsApi.openConfigDirectory(id))}
@@ -522,13 +551,14 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       onOpenAntigravity={(target, chooseFolder) => void perform(target === 'cli' ? '打开工具' : '打开客户端', () => openAntigravity(target, chooseFolder))}
       onSwitchAntigravitySource={(card, target) => void perform(target === 'account' ? '改用当前账号' : '切回官方账号', () => switchAntigravitySource(card, target))}
       onInstallExternal={(id) => void perform('安装客户端', () => installExternal(id))} onCancelInstallExternal={(id) => void perform('取消安装', () => cancelInstall(id))} onLaunchExternal={(id) => void perform('打开客户端', () => launchExternal(id))}
-      onSwitchExternalSource={(id, target) => void perform(target === 'account' ? '改用当前账号' : '切回官方账号', () => switchExternalSource(id, target))} onOpenExternalDownload={(url) => void perform('打开下载页', () => app.openExternal(url))}
+      onSwitchExternalSource={(id, target) => void perform(target === 'account' ? '改用当前账号' : '切回官方账号', () => switchExternalSource(id, target))}
+      externalCcSwitchKept={externalCcSwitchKept} onKeepExternalConfig={keepExternalCcSwitch} onOpenExternalDownload={(url) => void perform('打开下载页', () => app.openExternal(url))}
       onConfigureExternal={setExternalClient} onCodexModels={() => { setCodexModelFilter('non-gpt'); setConfigSource(null); setConfigTool(platform?.codexDesktop.launch ? 'codexDesktop' : 'codex') }}
       onRuntime={(runtime) => void perform('准备环境', () => installRuntime(runtime))} onNavigate={navigate} onGuide={() => setGuide(true)} onBootstrapRetry={() => { if (session.account) void runAccountBootstrap(session.account.userId, 'login', true) }} onHelp={() => setHelp(true)} />}</AccountBalanceSelect>
       : null}
     {(Object.keys(visitedPages) as PageId[]).filter((id) => visitedPages[id] === scope || id === page).map((id) => <div key={id === 'settings' ? `settings:${settingsRequest}` : id === 'health' ? `health:${healthRequest}` : id} hidden={page !== id} inert={page !== id}>
       <Suspense fallback={pageLoading}>
-        <BusinessPage api={native} page={id} active={page === id} onLogout={logoutVoluntarily} logoutNote={logoutJobsNote(toolbox.jobs, jobToolName)} accountTab={accountTab.value} accountTabRequest={accountTab.sequence} onAccountTabChange={setShownAccountTab} accountRechargeAmount={accountTab.rechargeAmount} accountSession={session} accountKeyTools={accountKeyTools} tutorialTopic={tutorialTopic ?? undefined} packageSite={platform?.packageSite} paymentReturn={paymentReturn} navigate={navigate} openLogin={(target) => { setAuthTarget(target ?? null); setAuth('login') }} openHelp={() => setHelp(true)} openLegal={setLegal}
+        <BusinessPage api={native} page={id} active={page === id} onLogout={logoutVoluntarily} logoutNote={logoutJobsNote(toolbox.jobs, jobToolName)} onAccountBack={goBackFromAccount} accountBackLabel={accountBackLabel} accountTab={accountTab.value} accountTabRequest={accountTab.sequence} onAccountTabChange={setShownAccountTab} accountRechargeAmount={accountTab.rechargeAmount} accountSession={session} accountKeyTools={accountKeyTools} tutorialTopic={tutorialTopic ?? undefined} packageSite={platform?.packageSite} paymentReturn={paymentReturn} navigate={navigate} openLogin={(target) => { setAuthTarget(target ?? null); setAuth('login') }} openHelp={() => setHelp(true)} openLegal={setLegal}
           switchAccount={() => setSwitcher(true)} appSettings={settings ?? undefined}
           updateAvailable={Boolean(update && !update.error && (update.phase === 'available' || update.phase === 'downloading' || update.phase === 'downloaded'))}
           accelerating={acceleration.snapshot.state?.phase === 'active'}
@@ -568,7 +598,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     {!session.authenticated && !restoring && !workspaceEntered ? <Welcome platform={os} onLogin={() => setAuth('login')} onRegister={packageAccounts.registration ? () => setAuth('register') : undefined} onSteps={() => setGuide(true)} onHelp={() => setHelp(true)} onLegal={setLegal}
         theme={settings?.theme} onThemeToggle={toggleTheme}
         reducedMotion={settings?.reducedMotion} supportQrUrl={qr} onReducedMotionChange={(reducedMotion) => void perform('保存外观', async () => setSettings(await app.savePreferences({ version: 2, reducedMotion })))} />
-        : <AccountMoneyView key={scope}>{(money) => <AppFrame activePage={page} account={{ signedIn: session.authenticated, supportsBilling: accountSupports(session, 'supportsBilling'), supportsAnnouncements: session.authenticated, identity: avatarIdentity, displayName: restoreRetrying ? '暂时无法连接，登录状态已保留' : restoring ? '正在恢复登录' : session.account?.username, email: restoreRetrying ? '将自动重试，无需重新登录' : restoring ? '网络较慢时需稍候' : undefined, restoring: restoreRetrying ? 'retrying' : restoring ? 'pending' : undefined, sourceTag: siteId === 'solov-api' ? accountSources[siteId].label : undefined, balance: money.balanceAmount === null ? undefined : dollars(money.balanceAmount), subscription: subscription ? `订阅：${subscriptionSummaryText(subscription, dollars)}` : undefined, balanceLoading: money.balanceState.loading, balanceUpdatedAt: money.balanceState.updatedAt, balanceError: money.balanceState.error,
+        : <AccountMoneyView key={scope}>{(money) => <AppFrame activePage={page} account={{ signedIn: session.authenticated, supportsBilling: accountSupports(session, 'supportsBilling'), supportsAnnouncements: session.authenticated, identity: avatarIdentity, displayName: restoreRetrying ? '暂时无法连接，登录状态已保留' : restoring ? '正在恢复登录' : session.account?.username, email: restoreRetrying ? '将自动重试，无需重新登录' : restoring ? '网络较慢时需稍候' : undefined, restoring: restoreRetrying ? 'retrying' : restoring ? 'pending' : undefined, sourceTag: siteId === 'solov-api' ? accountSources[siteId].label : undefined, balance: money.balanceAmount === null ? undefined : dollars(money.balanceAmount), balanceAmount: money.balanceAmount, subscription: subscription ? `订阅：${subscriptionSummaryText(subscription, dollars)}` : undefined, balanceLoading: money.balanceState.loading, balanceUpdatedAt: money.balanceState.updatedAt, balanceError: money.balanceState.error,
             plan: session.authenticated && !restoring && money.balanceAmount !== null ? subscription ? subscription.name ?? undefined : subscriptionUnknown ? undefined : '按量付费' : undefined, runway: money.runway }} platform={os} packageSite={platform?.packageSite}
           accountTab={page === 'account' ? shownAccountTab : undefined} theme={settings?.theme} announcementOpen={announcementOpen}
           update={update && !update.error ? update.phase === 'downloaded' ? 'ready' : update.phase === 'available' || update.phase === 'downloading' ? 'available' : undefined : undefined}
@@ -583,7 +613,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
           networkRefreshing={networkLocation.snapshot.busy}
           banner={banner}
           notification={notification}
-          adapter={{ navigate, searchTutorial, accountTabVisible: (tab) => !session.authenticated || visibleAccountTab(tab, session), pageVisible: (id) => id === 'video' ? videoAvailable : id !== 'acceleration' || accelerationAvailable,
+          adapter={{ navigate, goBack, searchTutorial, accountTabVisible: (tab) => !session.authenticated || visibleAccountTab(tab, session), pageVisible: (id) => id === 'video' ? videoAvailable : id !== 'acceleration' || accelerationAvailable,
             settingsItemVisible: (item: SettingsItem) => settingsItemAvailable(item, { mac: os === 'mac', autoUpdate: Boolean(update?.autoUpdateSupported), acceleration: accelerationAvailable, historyPackage: platform?.packageSite === 'api' }), refreshNetwork: () => { void networkLocation.refresh() }, openAccount: () => navigate('account'), switchAccount: () => setSwitcher(true), topUp: () => navigate('account', accountSupports(session, 'supportsBilling') ? 'recharge' : 'overview'), refreshBalance: () => { void balanceStore.refresh('manual') },
             ...(accelerationAvailable ? { redeemAccelerationCode: async (code: string) => {
               if (!session.authenticated) throw new Error('请先登录星芒账号，再领取加速时长。')
@@ -651,7 +681,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       if (options?.rememberError) toast.show(options.rememberError, 'warn')
     }} />}
     {legal && <LegalDocument api={authApi} kind={legal} onClose={() => setLegal(null)} />}
-    {switcher && <Dialog open title="切换账号" width={480} onClose={() => setSwitcher(false)} footer={<Button onClick={() => setSwitcher(false)} testId="account-switcher-done">完成</Button>}><SavedAccounts api={native} onAccountChanged={(result) => { abandonAccountBootstrap(); if (result) suppressRestore(accountScope({ siteId: siteIdForOrigin(result.origin) ?? undefined, account: { userId: result.userId } as AccountSessionState['account'] })); if (!result || !accountSwitchNeedsAttention(result)) setSwitcher(false); setPaymentReturn(undefined); void perform('刷新账号', reloadAccount) }} onLogin={(target) => { setSwitcher(false); setAuthTarget(target ?? null); setAuth('login') }} /></Dialog>}
+    {switcher && <AccountSwitcherDialog open busy={switcherBusy} onClose={() => setSwitcher(false)}><SavedAccounts api={native} onBusyChange={setSwitcherBusy} onAccountChanged={(result) => { abandonAccountBootstrap(); if (result) suppressRestore(accountScope({ siteId: siteIdForOrigin(result.origin) ?? undefined, account: { userId: result.userId } as AccountSessionState['account'] })); if (!result || !accountSwitchNeedsAttention(result)) setSwitcher(false); setPaymentReturn(undefined); void perform('刷新账号', reloadAccount) }} onLogin={(target) => { setSwitcher(false); setAuthTarget(target ?? null); setAuth('login') }} /></AccountSwitcherDialog>}
     {externalClient && <ExternalClientDialog key={`${scope}:${externalClient}`} api={native} tool={externalClient} signedIn={session.authenticated} strictKeyFormat={siteId === 'solov'}
       liveConfig={toolbox.failures.some((failure) => failure.partition === 'config') ? null : toolbox.snapshot?.config ?? null}
       ready={externalClientReady(toolbox.externalClients, externalClient)} version={toolbox.externalClients.find((client) => client.tool === externalClient)?.version ?? null}
@@ -733,10 +763,10 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
         ? <Button variant="primary" testId="account-read-relogin" onClick={() => { setAccountReadError(null); setAuth('login') }}>重新登录</Button>
         : <Button variant="primary" testId="account-read-retry" onClick={() => { setAccountReadError(null); void reloadAccount() }}>重试</Button>}
     </>}><p role="alert">{accountReadError.message}</p></Dialog>}
-    {ccSwitchReminder && <Dialog open title="请先退出 CC Switch" onClose={() => setCcSwitchReminder(false)} width={480} testId="cc-switch-reminder"
-      footer={<Button variant="primary" onClick={() => setCcSwitchReminder(false)}>知道了</Button>}>
-      <p>该工具曾通过 CC Switch 配置。CC Switch 运行时会覆盖刚修改的设置，如不再使用，请完全退出 CC Switch（包括托盘图标）。</p>
-    </Dialog>}
+    {ccSwitchExitFirst && <CcSwitchExitFirstDialog name={providerFor(ccSwitchExitFirst) === 'codex' ? 'Codex' : tools.find((tool) => tool.id === ccSwitchExitFirst)?.name ?? '该工具'}
+      onCancel={() => setCcSwitchExitFirst(null)}
+      onContinue={() => { setCcSwitchExitFirst(null); switchAccountFromHome(ccSwitchExitFirst, 'account', true) }} />}
+    {ccSwitchReminder && <CcSwitchRestoredDialog onClose={() => setCcSwitchReminder(false)} />}
     {commandConfirmation && <CommandConfirmationDialog busy={commandConfirmation === 'answering'}
       onAnswer={(choice) => void perform(choice === 'ask' ? '恢复为每次询问' : '保持当前设置', () => answerCommandConfirmation(choice))} />}
     {switchRestartOffer && <Dialog open title="Codex 桌面端正在运行" onClose={() => setSwitchRestartOffer(null)} busy={Boolean(toolbox.jobs['launch:codexDesktop'])} footer={<>
@@ -763,8 +793,40 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   </AccountMoneyProvider></OnlineStatusContext.Provider></AccountBalanceContext.Provider>
 }
 
+export function AccountSwitcherDialog({
+  open,
+  busy,
+  onClose,
+  children,
+}: {
+  open: boolean
+  busy: boolean
+  onClose: () => void
+  children: ReactNode
+}) {
+  function close() {
+    if (!busy) onClose()
+  }
+  return (
+    <Dialog
+      open={open}
+      title="切换账号"
+      width={480}
+      busy={busy}
+      onClose={close}
+      footer={
+        <Button onClick={close} disabled={busy} testId="account-switcher-done">
+          完成
+        </Button>
+      }
+    >
+      {children}
+    </Dialog>
+  )
+}
+
 export default function RendererV2App({ api, accelerationPreview = false }: { api?: XingmangApi; accelerationPreview?: boolean }) {
   const native = api ?? getBridge()
   if (!native) return <Splash phase="请从桌面应用打开工具箱" error="浏览器页面未连接本机服务。" />
-  return <FailureBoundary native={native}><ToastProvider><RuntimeApp native={native} accelerationPreview={accelerationPreview} /></ToastProvider></FailureBoundary>
+  return <FailureBoundary native={native}><MotionRoot><ToastProvider><RuntimeApp native={native} accelerationPreview={accelerationPreview} /></ToastProvider></MotionRoot></FailureBoundary>
 }

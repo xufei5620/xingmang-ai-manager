@@ -342,7 +342,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
     store, serviceOptions, platform, windowsExecutionMode, providerRoots, runtimeLog, configOwnership, toolRouteFollow,
     serializeConfigWrite, relayRouting, activeRelaySite, providerRelaySite, inspectNativeProviderConfig,
     detectMacosCodexApp, findInstalledExecutable, credentialFailureReason, refreshWindowsLivePath,
-    currentWindowsLivePath, untouchedSince, fetchAvailableModels,
+    currentWindowsLivePath, untouchedSince, fetchAvailableModels, notifyRemoteCodexConfigChanged,
   } = context
   const {
     inspectCliTool,
@@ -675,12 +675,19 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       })
     }
     const cli = await codexCliForModelCatalog.read()
-    const catalog = fitCodexModelCatalogToCli(offered, cli)
+    const catalog = fitCodexModelCatalogToCli(offered, cli, official)
+    const kept = new Set(catalog?.models.map((entry) => entry.slug) ?? [])
     if (catalog?.models.length !== offered.models.length) {
-      const kept = new Set(catalog?.models.map((entry) => entry.slug) ?? [])
       runtimeLog?.log('info', 'config', 'codex-model-catalog.cli-too-old-for-models', '这台电脑上的 Codex 命令行够不上几个新型号，这几个先不进菜单', {
         cliVersion: cli?.version ?? null,
         skipped: offered.models.map((entry) => entry.slug).filter((slug) => !kept.has(slug)),
+      })
+    }
+    const fellBack = offered.models.filter((entry) => kept.has(entry.slug) && !catalog?.models.includes(entry)).map((entry) => entry.slug)
+    if (fellBack.length) {
+      runtimeLog?.log('info', 'config', 'codex-model-catalog.cli-too-old-borrowed', '这台电脑上的 Codex 命令行够不上几个新型号的官方资料，先借同系列旧一档的资料', {
+        cliVersion: cli?.version ?? null,
+        models: fellBack,
       })
     }
     if (!catalog) return null
@@ -1326,6 +1333,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       assertOwner()
       await store.setOfficialProvider(payload.provider, false)
       if (payload.provider === 'codex') await applyXingmangAiSkillForCodexAccount(false)
+      await notifyRemoteCodexConfigChanged(payload.provider)
       managedKeyReplaced = ownership?.source === 'account' && apiKey !== before.apiKey
       return result
     })
@@ -1371,6 +1379,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       const plan = planProviderModelReplace(provider, from, to, providerRoots, codexModelCatalog)
       if (plan.status !== 'rewrite') throw new Error(plan.status === 'changed' ? '工具中的型号已被修改，本次不更换' : '工具配置中未找到型号设置位置，本次不更换')
       applyProviderModelReplace(provider, plan, providerRoots)
+      await notifyRemoteCodexConfigChanged(provider)
     })
   }
 
@@ -1818,6 +1827,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       // 不是官方账号，也不是当前账号：「选了官方账号」的记号清掉；星芒AI技能照当前账号那样开着（DeepSeek 没有自带画图）。
       await store.setOfficialProvider('codex', false)
       await applyXingmangAiSkillForCodexAccount(false)
+      await notifyRemoteCodexConfigChanged('codex')
       return result
     })
   }

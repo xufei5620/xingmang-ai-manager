@@ -775,9 +775,16 @@ async function main() {
     assert.equal(summaries[0].userId, 7)
     assert.doesNotMatch(JSON.stringify(summaries), /fixture-(xm|api)|cookie|accessToken|refreshToken/)
     const stats = await foldFixtureStats()
-    // Gemini CLI 下线后只替三家签 Key，两个站都不再要 Gemini 分组。
-    assert.deepEqual(new Set(stats.groups.api), new Set(['Codex_pro', 'Claude-MAX(不限客户端)', 'grok-heavy']))
-    assert.equal(stats.groups.api.length, 3)
+    // Gemini CLI 下线后只替三家签 Key，两个站都不再要 Gemini 分组；历史账号的画图技能另签出图分组那一把（#2364）。
+    assert.deepEqual(new Set(stats.groups.api), new Set(['Codex_pro', 'Claude-MAX(不限客户端)', 'grok-heavy', 'GPT-image2']))
+    assert.equal(stats.groups.api.length, 4)
+    // The image skill writes the historical account's own key toward the historical line, without a Codex key.
+    const historySkillPath = path.join(userHome, '.agents', 'skills', 'images', 'config.json')
+    const readHistorySkill = () => fs.readFile(historySkillPath, 'utf8').then((raw) => JSON.parse(raw), () => null)
+    await expect.poll(readHistorySkill, { timeout: fixtureReadyTimeoutMs })
+      .toMatchObject({ baseUrl: 'https://api.solov.cc', group: 'GPT-image2', apiKey: expect.stringMatching(/^sk-/) })
+    const historySkill = await readHistorySkill()
+    assert.equal(historySkill.codexApiKey, undefined)
     assert.equal(stats.groups.xm.length, 0)
     assert.deepEqual(new Set(fixtureTotals.keyGroups.solov).size, 3)
     assert.deepEqual(stats.calls.filter((call) => generationRoute.test(call.route)), [])

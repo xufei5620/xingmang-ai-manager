@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   antigravityDefaultModel,
   antigravityGatewayVariableNames,
+  antigravityImageModels,
   antigravityOfficialModels,
   antigravityOrchestratorModel,
   buildAntigravityGatewayEnvironment,
@@ -46,6 +47,29 @@ describe('buildAntigravityModelMenu', () => {
 
   it('rebuilds a menu it wrote earlier unchanged, as following a line change does', () => {
     const written = buildAntigravityModelMenu(screenshotListing)
+    expect(buildAntigravityModelMenu(written)).toEqual(written)
+  })
+
+  it('adds one built-in image model after the chat models when the group lists one', () => {
+    expect(buildAntigravityModelMenu([...screenshotListing, 'gemini-3.1-flash-image']))
+      .toEqual(['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-pro-orchestrator', 'gemini-3.1-flash-image'])
+    expect(buildAntigravityModelMenu(['gemini-4-carbon', 'gemini-3-pro-image'])).toEqual(['gemini-4-carbon', 'gemini-3-pro-image'])
+  })
+
+  it('offers only the first image model in its own order however many the group lists', () => {
+    expect(buildAntigravityModelMenu(['gemini-2.5-flash-image', 'gemini-3-pro-image', 'gemini-3.1-flash-image', 'gemini-4-neon']))
+      .toEqual(['gemini-4-neon', 'gemini-3.1-flash-image'])
+    expect(buildAntigravityModelMenu(['gemini-2.5-flash-image', 'gemini-3-pro-image', 'gemini-4-neon']))
+      .toEqual(['gemini-4-neon', 'gemini-3-pro-image'])
+  })
+
+  it('leaves out image model names Antigravity would show as chat models instead', () => {
+    expect(buildAntigravityModelMenu([...screenshotListing, 'nano-banana-pro-preview', 'gemini-nano-banana-2.1', 'gemini-nano-banana-3', 'nano-banana-3', 'nano-banana-pro']))
+      .toEqual(['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-pro-orchestrator'])
+  })
+
+  it('keeps the image model when it rebuilds a menu it wrote, as following a line change does', () => {
+    const written = buildAntigravityModelMenu([...screenshotListing, 'gemini-3.1-flash-image'])
     expect(buildAntigravityModelMenu(written)).toEqual(written)
   })
 
@@ -128,7 +152,7 @@ describe('buildAntigravityGatewayEnvironment', () => {
 
 describe('antigravity-gateway with random inputs', () => {
   const modelName = fc.oneof(
-    fc.constantFrom(...antigravityOfficialModels, antigravityOrchestratorModel, 'gemini-3.8-flash', 'gemini-4-neon-max', 'gemini-3.1-pro-preview'),
+    fc.constantFrom(...antigravityOfficialModels, ...antigravityImageModels, antigravityOrchestratorModel, 'gemini-3.8-flash', 'gemini-4-neon-max', 'gemini-3.1-pro-preview', 'nano-banana-pro-preview'),
     fc.string({ maxLength: 20 }),
   )
 
@@ -145,9 +169,11 @@ describe('antigravity-gateway with random inputs', () => {
       expect(menu[0] === antigravityDefaultModel).toBe(listed.has(antigravityDefaultModel))
       const official = antigravityOfficialModels.filter((model) => listed.has(model))
       if (official.length) {
-        // Only the official models that were listed, in the official order, then the orchestrator when Neon and Hydrogen are there.
+        // Only the official models that were listed, in the official order, then the orchestrator when Neon and Hydrogen are there,
+        // then at most one image model for the built-in image generator.
         const orchestrator = listed.has('gemini-4-neon') && listed.has('gemini-4-hydrogen') ? [antigravityOrchestratorModel] : []
-        expect(menu).toEqual([...official, ...orchestrator])
+        const image = antigravityImageModels.filter((model) => listed.has(model)).slice(0, 1)
+        expect(menu).toEqual([...official, ...orchestrator, ...image])
       } else {
         // Nothing listed and usable is left off when the official menu has nothing to offer.
         expect(menu.length).toBe([...listed].filter(isCliModelName).length)

@@ -169,5 +169,5 @@ export function canvasRunChargeText(total: CanvasRunChargeTotal, options: { pref
 }
 
 export function canvasRunChargeHint(total: CanvasRunChargeTotal): string {
-  return `到你账号的用量记录里按请求号对出来的实扣；待核对是没对上的，以用量页为准${total.approximate ? '。视频任务站点事后还可能退补，所以标「约」' : ''}`
+  return `按请求编号与您账号用量记录核对的实际扣费；「待核对」表示尚未核对上，以用量记录为准。${total.approximate ? '视频任务事后可能退补，因此标注「约」。' : ''}`
 }

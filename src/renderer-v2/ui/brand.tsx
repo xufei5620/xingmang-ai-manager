@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { BriefcaseBusiness, CircleHelp, type LucideIcon } from 'lucide-react';
-import { AntigravityIcon, ChatGLMIcon, ClaudeIcon, DeepSeekIcon, GeminiIcon, GrokIcon, MiniMaxIcon, MoonshotIcon, OpenAIIcon, QwenIcon, ZhipuIcon } from './vendor-icons';
+import { AntigravityIcon, ChatGLMIcon, ClaudeIcon, DeepSeekIcon, GeminiIcon, GrokIcon, JimengIcon, MiniMaxIcon, MoonshotIcon, OpenAIIcon, QwenIcon, ZhipuIcon } from './vendor-icons';
 import { siAlipay, siGit, siNodedotjs, siNpm, siPython, siStripe, siWechat } from 'simple-icons';
 import microLight from '../../../assets/brand/v3/micro32-standard.svg';
 import microDark from '../../../assets/brand/v3/micro32-dark.svg';
@@ -17,12 +17,13 @@ import { useUiText, type BaseProps } from './shared';
 import type { CSSProperties } from 'react';
 
 export type ToolId = string;
-const brandComponents = { Claude: ClaudeIcon, OpenAI: OpenAIIcon, Gemini: GeminiIcon, Grok: GrokIcon, DeepSeek: DeepSeekIcon, Qwen: QwenIcon, ChatGLM: ChatGLMIcon, Moonshot: MoonshotIcon, MiniMax: MiniMaxIcon, Zhipu: ZhipuIcon } as const;
+const brandComponents = { Claude: ClaudeIcon, OpenAI: OpenAIIcon, Gemini: GeminiIcon, Grok: GrokIcon, DeepSeek: DeepSeekIcon, Qwen: QwenIcon, ChatGLM: ChatGLMIcon, Moonshot: MoonshotIcon, MiniMax: MiniMaxIcon, Zhipu: ZhipuIcon, Jimeng: JimengIcon } as const;
 const environmentBrands = { node: siNodedotjs, npm: siNpm, python: siPython, git: siGit, stripe: siStripe, alipay: siAlipay, wechat: siWechat } as const;
 // 跟聊天模型菜单的分节（features/chat/state.ts 的 vendorPatterns）认同一批前缀：菜单把 sora、veo、qwq 这些归到哪家，
-// 按钮和回复头像就画哪家的标。即梦在 vendor-icons 里没有现成的标，仍落到问号。
-function modelBrand(model: string) { return /^claude/i.test(model) ? 'Claude' : /^(gpt|o\d|chatgpt|codex|dall-e|sora)/i.test(model) ? 'OpenAI' : /^(gemini|imagen|veo|nano-banana)/i.test(model) ? 'Gemini' : /^grok/i.test(model) ? 'Grok' : /^deepseek/i.test(model) ? 'DeepSeek' : /^(qwen|qwq|qvq)/i.test(model) ? 'Qwen' : /^(chatglm|glm)/i.test(model) ? 'ChatGLM' : /^(kimi|moonshot)/i.test(model) ? 'Moonshot' : /^(minimax|abab|hailuo)/i.test(model) ? 'MiniMax' : /^(zhipu|智谱|cogview)/i.test(model) ? 'Zhipu' : ''; }
-export function BrandIcon({ tool, model, size = 24, variant = 'inline', testId }: BaseProps & { tool?: ToolId; model?: string; size?: number; variant?: 'tile' | 'inline' | 'xs' }) {
+// 按钮、菜单每一行和回复头像就画哪家的标。
+function modelBrand(model: string) { return /^claude/i.test(model) ? 'Claude' : /^(gpt|o\d|chatgpt|codex|dall-e|sora)/i.test(model) ? 'OpenAI' : /^(gemini|imagen|veo|nano-banana)/i.test(model) ? 'Gemini' : /^grok/i.test(model) ? 'Grok' : /^deepseek/i.test(model) ? 'DeepSeek' : /^(qwen|qwq|qvq)/i.test(model) ? 'Qwen' : /^(chatglm|glm)/i.test(model) ? 'ChatGLM' : /^(kimi|moonshot)/i.test(model) ? 'Moonshot' : /^(minimax|abab|hailuo)/i.test(model) ? 'MiniMax' : /^(zhipu|智谱|cogview)/i.test(model) ? 'Zhipu' : /^jimeng/i.test(model) ? 'Jimeng' : ''; }
+// unknown='blank'：认不出是哪家时留一块同样大的空白（模型菜单里一行一个标，名字照样对齐），不画问号，也不拿别家的标顶替。
+export function BrandIcon({ tool, model, size = 24, variant = 'inline', unknown = 'help', testId }: BaseProps & { tool?: ToolId; model?: string; size?: number; variant?: 'tile' | 'inline' | 'xs'; unknown?: 'help' | 'blank' }) {
   const t = useUiText();
   const definition = tools.find(item => item.id === tool || item.name === tool) ?? clientConnections.find(item => item.id === tool || item.name === tool) ?? antigravityTools.find(item => item.id === tool || item.name === tool);
   const key = definition?.brandIcon ?? modelBrand(model ?? tool ?? '');
@@ -30,7 +31,7 @@ export function BrandIcon({ tool, model, size = 24, variant = 'inline', testId }
   const environment = environmentBrands[tool as keyof typeof environmentBrands];
   const imageSize = variant === 'tile' ? Math.round(size * .6) : size;
   return <span className={'xm-brand xm-brand-' + variant} style={{ width: size, height: size }} data-testid={testId}>
-    {Icon ? <Icon size={imageSize} role="img" aria-label={definition?.vendor ?? model ?? tool ?? ''} /> : environment ? <svg viewBox="0 0 24 24" width={imageSize} height={imageSize} role="img" aria-label={environment.title} fill={'#' + environment.hex}><path d={environment.path} /></svg> : <CircleHelp size={imageSize} aria-label={t('unknownTool')} />}
+    {Icon ? <Icon size={imageSize} role="img" aria-label={definition?.vendor ?? model ?? tool ?? ''} /> : environment ? <svg viewBox="0 0 24 24" width={imageSize} height={imageSize} role="img" aria-label={environment.title} fill={'#' + environment.hex}><path d={environment.path} /></svg> : unknown === 'blank' ? null : <CircleHelp size={imageSize} aria-label={t('unknownTool')} />}
   </span>;
 }
 // 深色界面里本身是黑色的品牌标（GitHub、Vercel）换成白色，不然看不见；别的照品牌色原样画。

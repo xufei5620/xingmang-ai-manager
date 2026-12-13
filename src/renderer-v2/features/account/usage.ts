@@ -76,18 +76,21 @@ export function usageSegments(range: Exclude<UsageRange, '1'>, now: Date): Usage
 }
 
 /** 「24 小时」的柱子：从起点到现在按本地钟点每四小时一根，「0 点」「4 点」…；后台按小时的桶落进对应那根。 */
-export function usageHourBlocks(startSeconds: number, now: Date, buckets: AccountDashboardData['buckets']): Array<UsageSegment & { quota: number }> {
+export function usageHourBlocks(startSeconds: number, now: Date, buckets: AccountDashboardData['buckets']): Array<UsageSegment & { quota: number; count: number }> {
   const offset = now.getTimezoneOffset() * 60_000
   const size = blockHours * hourMs
-  const blocks: Array<UsageSegment & { quota: number }> = []
+  const blocks: Array<UsageSegment & { quota: number; count: number }> = []
   for (let start = Math.floor((startSeconds * 1000 - offset) / size) * size + offset; start < now.getTime(); start += size) {
     const date = new Date(start)
-    blocks.push({ start, end: start + size, label: `${date.getHours()} 点`, title: `${monthDay(date)} ${date.getHours()} 点`, quota: 0 })
+    blocks.push({ start, end: start + size, label: `${date.getHours()} 点`, title: `${monthDay(date)} ${date.getHours()} 点`, quota: 0, count: 0 })
   }
   for (const bucket of buckets) {
     const at = bucket.timestamp * 1000
     const block = blocks.find((item) => at >= item.start && at < item.end) ?? (at < (blocks[0]?.start ?? 0) ? blocks[0] : undefined)
-    if (block) block.quota += bucket.quota
+    if (block) {
+      block.quota += bucket.quota
+      block.count += bucket.count
+    }
   }
   return blocks
 }

@@ -1,27 +1,43 @@
 // 主窗口业务通道的处理器：视频剪辑页出视频片段、写分镜、存成片。
 // 片段和成片都放进全局作品库，和对话里出的图片同一处。界面只拿编号、缩略图、宽高和时长；
 // 文件路径不出主进程，打开、另存都由这边按编号找文件。
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { BrowserWindow, dialog, type OpenDialogOptions, type WebContents } from 'electron'
+import { BrowserWindow, dialog, type IpcMainInvokeEvent, type OpenDialogOptions, type WebContents } from 'electron'
 import { assetThumbnailUrl } from '../../asset-thumbnail'
 import { BoundedOperationQueue } from '../../bounded-operation-queue'
 import { CanvasGenerationAdmission } from '../../canvas-generation-admission'
 import { AiAnswerCutOffError } from '../../ai-answer-cut-off'
+import type { AiAudioAssetStore } from '../../ai-audio-asset-store'
 import type { AiOperationProgressStage } from '../../ai-operation-progress'
-import type { AiStoredVideoAsset } from '../../ai-video-asset-store'
+import type { AiStoredVideoAsset, AiVideoAssetStore, AiVideoComposedWriteSession } from '../../ai-video-asset-store'
 import type { AiVideoProgressObserver } from '../../ai-video-service'
-import { ipcEventChannels, type AiVideoClip, type AiVideoProgressEvent, type VideoStudioMusic } from '../../ipc-contract'
+import {
+  ipcEventChannels,
+  type AiAssetRangeReadResult,
+  type AiVideoClip,
+  type AiVideoProgressEvent,
+  type VideoStudioAbortExportResult,
+  type VideoStudioBeginExportResult,
+  type VideoStudioMusic,
+  type VideoStudioWriteExportChunkResult,
+} from '../../ipc-contract'
 import { videoStudioOffMessage } from '../../remote-features'
 import { buildVideoStudioPlanMessages, parseVideoStudioPlanJson, videoStudioMusicUnreadableMessage, videoStudioPlanTooLongMessage } from '../../video-studio-plan'
 import { parseVideoStudioProjectsScope, parseVideoStudioProjectsWrite } from '../../video-studio-project-store'
 import { requiredString } from '../parsers/common'
 import {
   parseAiAudioAssetId,
+  parseAiAudioRangeReadInput,
   parseAiVideoAssetId,
   parseAiVideoGenerateInput,
+  parseAiVideoRangeReadInput,
   parseVideoSaveName,
   parseVideoStudioExportBytes,
+  parseVideoStudioExportSessionId,
   parseVideoStudioPlanInput,
+  parseVideoStudioWriteExportChunkInput,
+  type AiAssetRangeReadInput,
 } from '../parsers/ai-video'
 import type { IpcHandlerContext } from './context'
 
@@ -37,6 +53,282 @@ const unrecordedFlushDelayMs = 500
 // 写进作品库失败（磁盘满、没权限）时音频库那句原话照说；别的（格式不认、太大、读的时候文件变了）对客户来说
 // 都是「这首歌用不了」，换成页面上同一句。
 const musicStorageFailure = '作品未能存入保存位置'
+
+/** 单个窗口允许同时开启的流式导出会话上限，防止页面异常/投毒无限占用临时文件句柄。 */
+export const maximumActiveExportSessionsPerSender = 2
+// 分片流读单片 ≤ 4 MB，按窗口限制并发 8 路（峰值 ≤ 32 MB），兼顾多片段按需拉片吞吐与内存防洪。
+const maximumConcurrentRangeReadsPerSender = 8
+const maximumQueuedRangeReadsPerSender = 64
+
+/** 6 条流式媒体读写 IPC 通道名（供底座 D 统一登记进 ipc-contract / preload / ipc-channel-policy 并注册）。 */
+export const aiVideoStreamingChannels = {
+  readClipRange: 'video:read-clip-range',
+  readMusicRange: 'video-studio:read-music-range',
+  beginExport: 'video-studio:begin-export',
+  writeExportChunk: 'video-studio:write-export-chunk',
+  finishExport: 'video-studio:finish-export',
+  abortExport: 'video-studio:abort-export',
+} as const
+
+export type AiVideoStreamingChannel = (typeof aiVideoStreamingChannels)[keyof typeof aiVideoStreamingChannels]
+
+export type {
+  AiAssetRangeReadResult,
+  VideoStudioAbortExportResult,
+  VideoStudioBeginExportResult,
+  VideoStudioWriteExportChunkResult,
+}
+
+export type AiVideoStreamingVideoStore = Pick<AiVideoAssetStore, 'readOwnedRange' | 'beginComposedWrite'>
+export type AiVideoStreamingAudioStore = Pick<AiAudioAssetStore, 'readOwnedRange'>
+
+export interface AiVideoStreamingHandlerDeps {
+  currentUserId: () => number
+  videoAssets: () => AiVideoStreamingVideoStore
+  videoStoreOf: (userId: number, assetId: string) => Promise<Pick<AiVideoAssetStore, 'readOwnedRange'>>
+  audioAssets: () => AiVideoStreamingAudioStore
+  observeSender?: (sender: WebContents) => void
+  onExportFinished?: (clip: AiVideoClip) => void
+  randomSessionId?: () => string
+}
+
+export interface AiVideoStreamingHandlerSet {
+  readClipRange: (event: Pick<IpcMainInvokeEvent, 'sender'>, input: unknown) => Promise<AiAssetRangeReadResult>
+  readMusicRange: (event: Pick<IpcMainInvokeEvent, 'sender'>, input: unknown) => Promise<AiAssetRangeReadResult>
+  beginExport: (event: Pick<IpcMainInvokeEvent, 'sender'>) => Promise<VideoStudioBeginExportResult>
+  writeExportChunk: (event: Pick<IpcMainInvokeEvent, 'sender'>, input: unknown) => Promise<VideoStudioWriteExportChunkResult>
+  finishExport: (event: Pick<IpcMainInvokeEvent, 'sender'>, sessionId: unknown) => Promise<AiVideoClip>
+  abortExport: (event: Pick<IpcMainInvokeEvent, 'sender'>, sessionId: unknown) => Promise<VideoStudioAbortExportResult>
+  cleanupSender: (senderId: number) => Promise<void>
+  activeSessionCount: (senderId?: number) => number
+}
+
+export type AiVideoStreamingRegistrar = (
+  channel: AiVideoStreamingChannel,
+  handler: (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown,
+) => void
+
+interface ActiveExportSession {
+  sessionId: string
+  senderId: number
+  userId: number
+  session: AiVideoComposedWriteSession
+}
+
+function selectClosedRange(
+  parsed: AiAssetRangeReadInput,
+  totalBytes: number,
+  label: string,
+): { start: number; end: number } | null {
+  if (parsed.start === undefined || parsed.end === undefined) return null
+  if (parsed.start >= totalBytes || parsed.end > totalBytes) {
+    throw new Error(`读取${label}失败，请重试`)
+  }
+  return { start: parsed.start, end: parsed.end - 1 }
+}
+
+function currentUserIdOrNull(currentUserId: () => number): number | null {
+  try {
+    return currentUserId()
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 构造 6 条受控流式媒体 IPC 处理器：
+ * - 每片流读进入与落盘前均二次复核 currentUserId()，换号立即拦截；
+ * - 单窗口限制最多 2 个并发活跃导出会话（含并发创建占位计数），跨窗口 sessionId 严格隔离；
+ * - 发送者销毁或中途换号/登出自动 abort() 关联导出会话并清理临时文件。
+ */
+export function createAiVideoStreamingHandlers(deps: AiVideoStreamingHandlerDeps): AiVideoStreamingHandlerSet {
+  const sessions = new Map<string, ActiveExportSession>()
+  const pendingBegins = new Map<number, number>()
+  const rangeQueues = new Map<number, BoundedOperationQueue>()
+  const observedSenders = new WeakSet<WebContents>()
+  const nextSessionId = deps.randomSessionId ?? randomUUID
+
+  const cleanupSender = async (senderId: number): Promise<void> => {
+    rangeQueues.get(senderId)?.shutdown()
+    rangeQueues.delete(senderId)
+    const owned: ActiveExportSession[] = []
+    for (const [sessionId, entry] of sessions) {
+      if (entry.senderId === senderId) {
+        sessions.delete(sessionId)
+        owned.push(entry)
+      }
+    }
+    await Promise.all(owned.map((entry) => entry.session.abort().catch(() => undefined)))
+  }
+
+  const observeSender = (sender: WebContents): void => {
+    deps.observeSender?.(sender)
+    if (observedSenders.has(sender)) return
+    observedSenders.add(sender)
+    sender.once('destroyed', () => {
+      void cleanupSender(sender.id)
+    })
+  }
+
+  const runRangeRead = <T>(sender: WebContents, operation: () => Promise<T>): Promise<T> => {
+    observeSender(sender)
+    let queue = rangeQueues.get(sender.id)
+    if (!queue) {
+      queue = new BoundedOperationQueue({
+        maxActive: maximumConcurrentRangeReadsPerSender,
+        maxQueued: maximumQueuedRangeReadsPerSender,
+      })
+      rangeQueues.set(sender.id, queue)
+    }
+    return queue.enqueue(operation).promise
+  }
+
+  const activeCountForSender = (senderId: number): number => {
+    let count = pendingBegins.get(senderId) ?? 0
+    for (const entry of sessions.values()) {
+      if (entry.senderId === senderId) count += 1
+    }
+    return count
+  }
+
+  const getOwnedSession = (senderId: number, sessionId: string): ActiveExportSession => {
+    const entry = sessions.get(sessionId)
+    if (!entry || entry.senderId !== senderId) throw new Error('本次合成已结束，请重新合成')
+    return entry
+  }
+
+  const readClipRange: AiVideoStreamingHandlerSet['readClipRange'] = async (event, input) => {
+    const parsed = parseAiVideoRangeReadInput(input)
+    deps.videoAssets()
+    const expectedUserId = deps.currentUserId()
+    return runRangeRead(event.sender, async () => {
+      const userId = deps.currentUserId()
+      if (userId !== expectedUserId) throw new Error('账号已切换，请重新读取视频')
+      const store = await deps.videoStoreOf(userId, parsed.assetId)
+      if (deps.currentUserId() !== expectedUserId) throw new Error('账号已切换，请重新读取视频')
+      const result = await store.readOwnedRange(expectedUserId, parsed.assetId, (totalBytes) => selectClosedRange(parsed, totalBytes, '视频'))
+      return { totalBytes: result.totalBytes, mimeType: result.asset.mimeType, bytes: result.bytes }
+    })
+  }
+
+  const readMusicRange: AiVideoStreamingHandlerSet['readMusicRange'] = async (event, input) => {
+    const parsed = parseAiAudioRangeReadInput(input)
+    const store = deps.audioAssets()
+    const expectedUserId = deps.currentUserId()
+    return runRangeRead(event.sender, async () => {
+      const userId = deps.currentUserId()
+      if (userId !== expectedUserId) throw new Error('账号已切换，请重新读取音频')
+      const result = await store.readOwnedRange(expectedUserId, parsed.assetId, (totalBytes) => selectClosedRange(parsed, totalBytes, '音频'))
+      return { totalBytes: result.totalBytes, mimeType: result.asset.mimeType, bytes: result.bytes }
+    })
+  }
+
+  const beginExport: AiVideoStreamingHandlerSet['beginExport'] = async (event) => {
+    const store = deps.videoAssets()
+    const userId = deps.currentUserId()
+    observeSender(event.sender)
+    if (activeCountForSender(event.sender.id) >= maximumActiveExportSessionsPerSender) {
+      throw new Error('同时进行的视频导出任务过多，请等待完成后重试')
+    }
+    pendingBegins.set(event.sender.id, (pendingBegins.get(event.sender.id) ?? 0) + 1)
+    let session: AiVideoComposedWriteSession
+    try {
+      session = await store.beginComposedWrite(userId)
+    } finally {
+      const remaining = (pendingBegins.get(event.sender.id) ?? 1) - 1
+      if (remaining <= 0) pendingBegins.delete(event.sender.id)
+      else pendingBegins.set(event.sender.id, remaining)
+    }
+    if (event.sender.isDestroyed() || currentUserIdOrNull(deps.currentUserId) !== userId) {
+      await session.abort().catch(() => undefined)
+      throw new Error('账号已切换或窗口已关闭，请重新导出视频')
+    }
+    const sessionId = nextSessionId()
+    sessions.set(sessionId, { sessionId, senderId: event.sender.id, userId, session })
+    return {
+      sessionId,
+      maximumBytes: session.maximumBytes,
+      maximumChunkBytes: session.maximumChunkBytes,
+    }
+  }
+
+  const writeExportChunk: AiVideoStreamingHandlerSet['writeExportChunk'] = async (event, input) => {
+    const parsed = parseVideoStudioWriteExportChunkInput(input)
+    const active = getOwnedSession(event.sender.id, parsed.sessionId)
+    if (currentUserIdOrNull(deps.currentUserId) !== active.userId) {
+      sessions.delete(parsed.sessionId)
+      await active.session.abort().catch(() => undefined)
+      throw new Error('账号已切换，请重新导出视频')
+    }
+    try {
+      return await active.session.writeChunk(parsed.position, parsed.bytes)
+    } catch (error) {
+      sessions.delete(parsed.sessionId)
+      await active.session.abort().catch(() => undefined)
+      throw error
+    }
+  }
+
+  const finishExport: AiVideoStreamingHandlerSet['finishExport'] = async (event, sessionId) => {
+    const id = parseVideoStudioExportSessionId(sessionId)
+    const active = getOwnedSession(event.sender.id, id)
+    sessions.delete(id)
+    if (currentUserIdOrNull(deps.currentUserId) !== active.userId) {
+      await active.session.abort().catch(() => undefined)
+      throw new Error('账号已切换，请重新导出视频')
+    }
+    const asset = await active.session.finish()
+    const clip = toAiVideoClip(asset)
+    try {
+      deps.onExportFinished?.(clip)
+    } catch {
+      // 通知失败不得中断已原子落盘的成片结果。
+    }
+    return clip
+  }
+
+  const abortExport: AiVideoStreamingHandlerSet['abortExport'] = async (event, sessionId) => {
+    const id = parseVideoStudioExportSessionId(sessionId)
+    const active = sessions.get(id)
+    if (!active || active.senderId !== event.sender.id) return { aborted: false }
+    sessions.delete(id)
+    await active.session.abort()
+    return { aborted: true }
+  }
+
+  return {
+    readClipRange,
+    readMusicRange,
+    beginExport,
+    writeExportChunk,
+    finishExport,
+    abortExport,
+    cleanupSender,
+    activeSessionCount(senderId?: number) {
+      if (senderId === undefined) return sessions.size
+      let count = 0
+      for (const entry of sessions.values()) {
+        if (entry.senderId === senderId) count += 1
+      }
+      return count
+    },
+  }
+}
+
+/** 将 6 条流式媒体处理器批量挂载到信任注册器（底座 D 扩展 ipc-contract 后直接调用即可）。 */
+export function registerAiVideoStreamingHandlers(
+  register: AiVideoStreamingRegistrar,
+  deps: AiVideoStreamingHandlerDeps,
+): AiVideoStreamingHandlerSet {
+  const streaming = createAiVideoStreamingHandlers(deps)
+  register(aiVideoStreamingChannels.readClipRange, (event, input) => streaming.readClipRange(event, input))
+  register(aiVideoStreamingChannels.readMusicRange, (event, input) => streaming.readMusicRange(event, input))
+  register(aiVideoStreamingChannels.beginExport, (event) => streaming.beginExport(event))
+  register(aiVideoStreamingChannels.writeExportChunk, (event, input) => streaming.writeExportChunk(event, input))
+  register(aiVideoStreamingChannels.finishExport, (event, sessionId) => streaming.finishExport(event, sessionId))
+  register(aiVideoStreamingChannels.abortExport, (event, sessionId) => streaming.abortExport(event, sessionId))
+  return streaming
+}
 
 /** 页面上显示的歌名：文件名去掉扩展名，控制字符和连着的空白并成一个空格，太长截断。 */
 export function videoStudioMusicName(filePath: string): string {
@@ -256,7 +548,11 @@ export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
     const store = videoAssets()
     // 存进拼它的那个账号：排队时换了号，也不能存进新号的作品库。
     const userId = currentUserId()
-    return transferClip(event.sender, async () => toAiVideoClip(await store.storeComposed(userId, parsed)))
+    return transferClip(event.sender, async () => {
+      const clip = toAiVideoClip(await store.storeComposed(userId, parsed))
+      options.notifyAiAssetsChanged?.({ mediaType: 'video', reason: 'created', assetId: clip.assetId })
+      return clip
+    })
   })
 
   // 配乐：歌的路径来自系统对话框，不来自渲染层（I5）；存进作品库时照音频库那套检查（单链接普通文件、大小上限、
@@ -280,6 +576,7 @@ export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
       if (error instanceof Error && error.message.startsWith(musicStorageFailure)) throw error
       throw new Error(videoStudioMusicUnreadableMessage)
     }
+    options.notifyAiAssetsChanged?.({ mediaType: 'audio', reason: 'imported', assetId: asset.assetId })
     return { assetId: asset.assetId, name: videoStudioMusicName(filePath), ...(asset.durationSeconds ? { durationSeconds: asset.durationSeconds } : {}) }
   })
 
@@ -289,6 +586,33 @@ export function registerAiVideoHandlers(ctx: IpcHandlerContext): void {
     currentUserId()
     // 跟读片段同一队：歌也可能上百兆，排到了再认一次账号。
     return transferClip(event.sender, async () => (await store.readOwned(currentUserId(), id)).bytes)
+  })
+
+  // 6 条受控分片流读与原子流写成片通道（Phase 3 底座 B + D 总装）：突破整包 IPC 内存墙。
+  registerAiVideoStreamingHandlers(registerTrustedHandler, {
+    currentUserId,
+    videoAssets: () => {
+      const store = videoAssets()
+      if (!store.readOwnedRange || !store.beginComposedWrite) throw new Error('视频作品库未就绪')
+      return {
+        readOwnedRange: store.readOwnedRange.bind(store),
+        beginComposedWrite: store.beginComposedWrite.bind(store),
+      }
+    },
+    videoStoreOf: async (userId, assetId) => {
+      const store = await videoStoreOf(userId, assetId)
+      if (!store.readOwnedRange) throw new Error('视频作品库未就绪')
+      return { readOwnedRange: store.readOwnedRange.bind(store) }
+    },
+    audioAssets: () => {
+      const store = audioAssets()
+      if (!store.readOwnedRange) throw new Error('音频作品库未就绪')
+      return { readOwnedRange: store.readOwnedRange.bind(store) }
+    },
+    observeSender,
+    onExportFinished: (clip) => {
+      options.notifyAiAssetsChanged?.({ mediaType: 'video', reason: 'created', assetId: clip.assetId })
+    },
   })
 
   // 视频的分镜一条一个文件（总单 #79）。同聊天记录那两条：不等账号（换账号途中，上一个账号最后那一次保存还要落下去），

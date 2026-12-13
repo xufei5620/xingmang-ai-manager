@@ -73,7 +73,7 @@ Codex 还自带一个画图技能 `imagegen`（装在 `$CODEX_HOME/skills/.syste
 
 ## 用哪个模型
 
-默认只用 OpenAI 的 gpt-image 系列。登录同步时（`syncXingmangAiSkill`）主进程拿技能的两把 Key 各查一次 `GET /v1/models`，合起来按 `XINGMANG_AI_IMAGE_MODEL_PREFERENCE`（`gpt-image-2.6-flare` → `gpt-image-2.5-flare` → `gpt-image-2`）再 `XINGMANG_AI_IMAGE_MODEL_FALLBACKS`（`gpt-image-2.6-sunburst` → `gpt-image-2.5-sunburst`）的顺序，把账号列表里有的排成一串：第一个写进 `config.json` 的 `model`，后面的写进 `fallbackModels`（可以是空数组）。两把都没查到、或查到了但一个都没有，就两样都不写，画图照旧用 `gpt-image-2`，日志记一句。sunburst 慢、偏精修，flare 和 `gpt-image-2` 在时不当默认。`gpt-image-1` 官方已经下了，`gpt-image-1.5` 站上调不通，都不挑，点名也在本地拒掉。AI 对话的图片默认（`chat/state.ts` 的 `DEFAULT_IMAGE_MODELS`）和图片分组次序（`ai-chat-protocol.ts` 的 `IMAGE_GROUP_MODEL_ORDER`）跟这串同一个顺序，测试钉住。
+默认只用 OpenAI 的 gpt-image 系列。登录同步时（`syncXingmangAiSkill`）主进程拿技能的两把 Key 各查一次 `GET /v1/models`，合起来按 `XINGMANG_AI_IMAGE_MODEL_PREFERENCE`（`gpt-image-2.6-flare` → `gpt-image-2.5-flare` → `gpt-image-2`）再 `XINGMANG_AI_IMAGE_MODEL_FALLBACKS`（`gpt-image-2.6-sunburst` → `gpt-image-2.5-sunburst`）的顺序，把账号列表里有的排成一串：第一个写进 `config.json` 的 `model`，后面的写进 `fallbackModels`（可以是空数组）。两把都没查到、或查到了但一个都没有，就两样都不写，画图照旧用 `gpt-image-2`，日志记一句。sunburst 慢、偏精修，flare 和 `gpt-image-2` 在时不当默认。`gpt-image-1`、`gpt-image-1.5` 2026-12-10 站上已下架，不在这串里，本地也不再单独拒，点名了照别的 gpt-image 型号处理。AI 对话的图片默认（`chat/state.ts` 的 `DEFAULT_IMAGE_MODELS`）和图片分组次序（`ai-chat-protocol.ts` 的 `IMAGE_GROUP_MODEL_ORDER`）跟这串同一个顺序，测试钉住。
 
 画图工具把 `model` 当默认值（`tools/list` 的 schema 默认值跟着它走）。AI 没点名、或点的就是这个默认值时，**只有这个型号现在用不了**才按 `fallbackModels` 依次换下一个再试，只换账号列表里有的；老版本写的 `config.json` 没有 `fallbackModels`，照旧只换回 `gpt-image-2`。AI 点名要别的 gpt-image 型号、而它现在用不了时（0.2.25，D2；实际数据里是点了这个账号没有的不带后缀的 `gpt-image-2.5`），同样改用这一串里的型号，各型号同价；以前是只用那个、把上游的 `No available compatible accounts` 原样交回去。点名 Nano Banana、Grok 的仍然只用那个：换成别家，价格和画风都不一样。换了型号会在结果里说「〈原型号〉 目前无法使用，已改用 〈新型号〉。」（脚本打在 stderr）。
 
@@ -84,6 +84,8 @@ Codex 还自带一个画图技能 `imagegen`（装在 `$CODEX_HOME/skills/.syste
 余额不足（两个脚本的 `isInsufficientBalance`，认法跟主程序 `relay-quota-failure.ts` 同一套；0.2.25，D1）：认出来就只发这一个请求，回「当前账号余额不足，无法生成这张图片（需要 $0.20，剩余 $0.14）。请在管理工具中充值后重试。」。两把 Key 是同一个账户，换 Key、换型号一样没钱；以前一次调用最多发 10 个请求，有用户 1 分钟发了 90 个。金额从服务端原话里取、保留两位，只认带美元符号的，取不到就不写金额。Key 自己设的上限用完（`pre_consume_token_quota_failed`）不算余额不足，照旧换另一把 Key。
 
 Nano Banana（`nano-banana-2` / `gemini-3.1-flash-image`、`nano-banana-pro`）和 Grok（`grok-imagine-image` 系列）只在点名时用，只用图片模型分组那把 Key（GPT 分组没有这些模型，没有那把 Key 就直接提示登录或开通，不发请求）。Nano Banana 走 Gemini 原生接口 `POST /v1beta/models/{model}:generateContent`（站上 Gemini 渠道走 Images API 会回 500「only imagen models are supported」），鉴权头用 `x-goog-api-key`（2026-11-11 实测它和 `Bearer` 站上都认），尺寸用 `imageConfig.imageSize`（1K/2K/4K）加 `aspectRatio`，图从 `candidates[].content.parts[].inlineData` 取，改图时参考图放进 `parts`。Grok 走 `/v1/images/generations`（改图 `/v1/images/edits`），要 `response_format: b64_json`；实测只出 1280x720，传 `aspect_ratio` 也不变，所以不传尺寸。两家回的都是 JPEG。
+
+谷歌的正式型号名在图片模型分组里叫别的名字（2026-12-10 站上在图片模型分组上架 `nano-banana-3`、`nano-banana-2.1`）：两个脚本的 `IMAGE_GROUP_MODEL_NAMES` / `imageGroupModelName` 在认型号之前就把 `gemini-nano-banana-3`、`gemini-nano-banana-2.1`、`gemini-3-pro-image` 换成 `nano-banana-3`、`nano-banana-2.1`、`nano-banana-pro`，后面发请求、结果里写的都是换过的名字。谷歌型号照旧只用图片模型分组那把 Key，不用 Gemini 分组的（yoyo 12-10 定）。
 
 认型号三处用同一套规则（主进程 `OPENAI_IMAGE_MODEL_PATTERN` / `GEMINI_IMAGE_MODEL_PATTERN` / `GROK_IMAGE_MODEL_PATTERN`、`mcp-server.mjs`、技能脚本 `generate.mjs`，测试钉住一致）；`config.json` 的默认模型只收 `gpt-image-*`。以前画图工具只认写死的 5 个，站上新出的型号会被悄悄换回 `gpt-image-2`（#1059）。工具 schema 的 `model` 不列枚举，只给默认值和一句说明；点名认不出的型号时，报错里列出能用的型号。
 
@@ -151,7 +153,7 @@ Nano Banana（`nano-banana-2` / `gemini-3.1-flash-image`、`nano-banana-pro`）�
 ## 安全边界
 
 - Key 不写进任何工具的配置，只通过环境变量 `XINGMANG_IMAGE_CONFIG_PATH` 告诉脚本 `config.json` 在哪；脚本先用 Codex Key，401/403/429/503 时换生图分组 Key。上游报错里的 `sk-…`、`Bearer …` 打码。中转没说原因时（只有状态码，或者 new-api 拿 `openai_error` 这类错误类别名充当原因），两个脚本都换成「〈模型〉这次没能出图/改图，图片服务没说原因」加一句该怎么办；画图工具把原话写进 stderr（宿主记进日志，不进对话），命令行脚本的 stderr 就是 AI 读的，原话不打（0.2.25 总单第 51 项，Mac 验收 R9）。
-- 发请求（带 Key）只连 `https://xm.solov.cc` / `https://api.solov.cc` / `https://xm-direct.solov.cc` 的 `/v1/images/generations`、`/v1/images/edits` 与 Nano Banana 的 `/v1beta/models/{model}:generateContent`，拒绝重定向，300 秒超时（管到读完响应体），响应 32MB 上限，模型只收上面三套规则认得出的。回包里只有图片链接时另按链接取一次图（不带 Key，规矩见上一节）。
+- 发请求（带 Key）只连 `https://xm.solov.cc` / `https://api.solov.cc` / `https://xm-direct.solov.cc` / `https://api-direct.solov.cc` 的 `/v1/images/generations`、`/v1/images/edits` 与 Nano Banana 的 `/v1beta/models/{model}:generateContent`，拒绝重定向，300 秒超时（管到读完响应体），响应 32MB 上限，模型只收上面三套规则认得出的。回包里只有图片链接时另按链接取一次图（不带 Key，规矩见上一节）。
 - 改图读取的原图：必须是绝对路径、单个普通文件（拒符号链接，lstat 与 fstat 同一文件）、不超过 64MB、按文件头判定为 PNG/JPEG/WebP，最多 4 张。被提示词注入要求「改一下 ~/.ssh/id_rsa」时，内容校验会拒绝上传。读进来以后先缩小、再按上游的三道限制查一遍才上传（单张 20MB，见下面「参考图上传前先缩小」）。
 - 写文件只有一种：把画好的原图存成一个新文件，位置由脚本自己定（见「画好以后交回什么」），不收调用方给的路径，不覆盖、不删除任何已有文件。
 - 退出账号只清 Key，工具条目保留；调用时会提示重新登录，不会用旧凭据。

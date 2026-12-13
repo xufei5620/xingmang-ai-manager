@@ -1,6 +1,10 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { maximumCanvasProjectImageNameLength, parseCanvasProjectImageInput } from './canvas-project-image'
+import {
+  maximumCanvasProjectImageNameLength,
+  parseCanvasProjectImageInput,
+  parseCanvasProjectMediaInput,
+} from './canvas-project-image'
 
 const assetId = 'a'.repeat(43)
 const projectId = '11111111-1111-4111-8111-111111111111'
@@ -67,5 +71,64 @@ describe('parseCanvasProjectImageInput with random inputs', () => {
         expect(parsed.newProjectName).toBe(parsed.newProjectName.trim())
       }
     }))
+  })
+})
+
+describe('parseCanvasProjectMediaInput', () => {
+  it('accepts image, video, or audio with either an existing project or a new project name', () => {
+    for (const mediaType of ['image', 'video', 'audio'] as const) {
+      expect(parseCanvasProjectMediaInput({ mediaType, assetId, projectId })).toEqual({ mediaType, assetId, projectId })
+      expect(parseCanvasProjectMediaInput({ mediaType, assetId, newProjectName: '  新项目  ' })).toEqual({
+        mediaType,
+        assetId,
+        newProjectName: '新项目',
+      })
+    }
+  })
+
+  it('rejects missing or unknown mediaType, extra fields, or paths', () => {
+    for (const value of [
+      undefined,
+      null,
+      { assetId, projectId },
+      { mediaType: 'pdf', assetId, projectId },
+      { mediaType: 'all', assetId, projectId },
+      { mediaType: 'video', assetId, projectId, filePath: 'C:\\a.mp4' },
+      { mediaType: 'audio', assetId, projectId, userId: 8 },
+      { mediaType: 'image', assetId, projectId, newProjectName: '重复目标' },
+      { mediaType: 'video', assetId },
+    ]) {
+      expect(() => parseCanvasProjectMediaInput(value)).toThrow(malformed)
+    }
+  })
+
+  it('never lets through anything beyond mediaType + one assetId + one target on random inputs', () => {
+    const idText = fc.string({ maxLength: 60 })
+    const anything = fc.anything({ maxDepth: 2 })
+    fc.assert(fc.property(
+      fc.dictionary(
+        fc.constantFrom('mediaType', 'assetId', 'projectId', 'newProjectName', 'filePath', 'userId'),
+        fc.oneof(anything, idText, fc.constantFrom('image', 'video', 'audio'), fc.constant(assetId), fc.constant(projectId)),
+      ),
+      (value) => {
+        let parsed: ReturnType<typeof parseCanvasProjectMediaInput>
+        try {
+          parsed = parseCanvasProjectMediaInput(value)
+        } catch (error) {
+          expect((error as Error).message).toBe(malformed)
+          return
+        }
+        expect(['image', 'video', 'audio']).toContain(parsed.mediaType)
+        expect(parsed.assetId).toMatch(/^[A-Za-z0-9_-]{43}$/)
+        if ('projectId' in parsed) {
+          expect(Object.keys(parsed).sort()).toEqual(['assetId', 'mediaType', 'projectId'])
+          expect(parsed.projectId).toMatch(/^[a-f0-9-]{36}$/)
+        } else {
+          expect(Object.keys(parsed).sort()).toEqual(['assetId', 'mediaType', 'newProjectName'])
+          expect(parsed.newProjectName.length).toBeGreaterThan(0)
+          expect(parsed.newProjectName).toBe(parsed.newProjectName.trim())
+        }
+      },
+    ))
   })
 })

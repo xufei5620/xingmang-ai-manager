@@ -797,6 +797,18 @@ describe('AiAssetStore remote image retries', () => {
     expect(describeAiAssetDownloadFailure(null)).toBeNull()
     expect(describeAiAssetDownloadFailure(Object.assign(new Error('x'), { code: 'AI_IMAGE_DOWNLOAD_FAILED' }))).toEqual({ attempts: 1 })
   })
+
+  it('asks only once when told not to retry, so an expired link answers at once instead of after the retry pauses', async () => {
+    const fetchImpl = sequenceFetch(() => new Response(null, { status: 404 }))
+    const store = new AiAssetStore({ ...storeOptions(), fetchImpl, downloadRetryDelaysMs: [60_000, 60_000] })
+
+    const startedAt = Date.now()
+    const error = await failureOf(store.storeRemoteUrl(42, link, undefined, { retry: false }))
+
+    expect(Date.now() - startedAt).toBeLessThan(10_000)
+    expect(fetchImpl).toHaveBeenCalledOnce()
+    expect(describeAiAssetDownloadFailure(error)).toEqual({ attempts: 1, host: 'download.example', httpStatus: 404 })
+  })
 })
 
 describe('AiAssetStore native operations', () => {

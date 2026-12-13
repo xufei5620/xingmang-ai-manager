@@ -215,37 +215,107 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
   return { status, items: listed, warning, reload: () => setAttempt((value) => value + 1), create, get: (id: string) => entries.current.get(id)?.item ?? null, source, replace, revision, rename, remove, flush }
 }
 
+export interface VideoStudioSessionState {
+  openId: string | null
+  /** 仍挂载保活的视频编号（当前打开的视频 + 所有后台仍在运行中的视频），保持稳定顺序不触发 React 重挂。 */
+  mountedIds: readonly string[]
+  /** 当前正在编写分镜、生成片段、画分镜图或合成视频的项目编号集合（按项目 ID 隔离，不再全局互斥）。 */
+  busyIds: ReadonlySet<string>
+}
+
+export const initialVideoStudioSessionState: VideoStudioSessionState = {
+  openId: null,
+  mountedIds: [],
+  busyIds: new Set(),
+}
+
+/** 切到或打开指定视频：其他项目在忙时不阻塞；保留所有在忙后台项目并清理已空闲的非当前项目。 */
+export function openVideoStudioSession(state: VideoStudioSessionState, id: string): VideoStudioSessionState {
+  const kept = state.mountedIds.filter((entry) => entry === id || state.busyIds.has(entry))
+  const mountedIds = kept.includes(id) ? kept : [...kept, id]
+  if (
+    state.openId === id
+    && mountedIds.length === state.mountedIds.length
+    && mountedIds.every((entry, index) => entry === state.mountedIds[index])
+  ) {
+    return state
+  }
+  return { ...state, openId: id, mountedIds }
+}
+
+/** 启动时在后台静默挂载仍有未完成出片的视频，不抢走当前打开项。 */
+export function mountBackgroundVideoStudioSessions(state: VideoStudioSessionState, ids: readonly string[]): VideoStudioSessionState {
+  const additions = ids.filter((id) => !state.mountedIds.includes(id))
+  if (!additions.length) return state
+  return { ...state, mountedIds: [...state.mountedIds, ...additions] }
+}
+
+/** 按项目 ID 独立更新忙碌态：仅标记自身，绝不干扰其他项目的编辑、切换或新建。 */
+export function setVideoStudioSessionBusy(state: VideoStudioSessionState, id: string, busy: boolean): VideoStudioSessionState {
+  if (state.busyIds.has(id) === busy) return state
+  const busyIds = new Set(state.busyIds)
+  if (busy) busyIds.add(id)
+  else busyIds.delete(id)
+  return { ...state, busyIds }
+}
+
+/** 删除指定视频：仅当该条自身正在处理中时拒绝（返回 null），其余一律允许移除并清理挂载状态。 */
+export function removeVideoStudioSession(state: VideoStudioSessionState, id: string): VideoStudioSessionState | null {
+  if (state.busyIds.has(id)) return null
+  const openId = state.openId === id ? null : state.openId
+  const mountedIds = state.mountedIds.filter((entry) => entry !== id)
+  if (openId === state.openId && mountedIds.length === state.mountedIds.length) return state
+  return { ...state, openId, mountedIds }
+}
+
 /**
- * 右边现在开着哪一条视频。只有一条开着：出着的片段、画着的图、拼着的片都挂在开着的那一条上，
- * 所以它手上有事时不换别的、也不删它（busy 由工作台报上来）。
+ * 按项目 ID 隔离的视频并发会话管理：
+ * - 任一项目在编写分镜、生成片段、画分镜图或合成视频时，保留在 mountedIds 后台保活运转；
+ * - 用户可自由切换到其他项目编辑/预览、新建项目或回对话聊天，不再被全局单布尔锁阻塞；
+ * - 仅锁定正在处理中的那个具体项目 ID 的删除与外部片段覆写。
  */
 export function useVideoStudioSession(library: Pick<VideoStudioLibrary, 'create' | 'get' | 'remove'>) {
-  const [openId, setOpenId] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
-  const blocked = (id: string | null) => openId !== null && openId !== id && busy
+  const [state, setState] = useState<VideoStudioSessionState>(initialVideoStudioSessionState)
+  const stateRef = useRef(state)
+  stateRef.current = state
+  const commitState = (updater: (current: VideoStudioSessionState) => VideoStudioSessionState) => {
+    const next = updater(stateRef.current)
+    if (next === stateRef.current) return
+    stateRef.current = next
+    setState(next)
+  }
   return {
-    openId,
-    busy,
-    setBusy,
-    /** 打开这一条。开着的另一条还有事在做就不换（busy），没有这一条是 missing。 */
-    open: (id: string): 'opened' | 'busy' | 'missing' => {
+    openId: state.openId,
+    mountedIds: state.mountedIds,
+    busyIds: state.busyIds,
+    busy: state.busyIds.size > 0,
+    isBusy: (id: string) => stateRef.current.busyIds.has(id),
+    setBusy: (id: string, busy: boolean) => {
+      commitState((current) => setVideoStudioSessionBusy(current, id, busy))
+    },
+    /** 打开这一条。其他项目在忙时不阻塞；没有这一条是 missing。 */
+    open: (id: string): 'opened' | 'missing' => {
       if (!library.get(id)) return 'missing'
-      if (blocked(id)) return 'busy'
-      if (openId !== id) { setBusy(false); setOpenId(id) }
+      commitState((current) => openVideoStudioSession(current, id))
       return 'opened'
     },
-    /** 新开一条空的并打开它。存满了是 full。 */
-    start: (): { id: string } | 'busy' | 'full' => {
+    /** 启动时在后台静默挂载仍有生成中片段的项目，不切换当前页面。 */
+    mountBackground: (ids: readonly string[]) => {
+      const existing = ids.filter((id) => Boolean(library.get(id)))
+      if (!existing.length) return
+      commitState((current) => mountBackgroundVideoStudioSessions(current, existing))
+    },
+    /** 新开一条空的并打开它。不再被其他在忙视频阻塞；存满了是 full。 */
+    start: (): { id: string } | 'full' => {
       const id = library.create()
       if (!id) return 'full'
-      if (blocked(id)) return 'busy'
-      if (openId !== id) { setBusy(false); setOpenId(id) }
+      commitState((current) => openVideoStudioSession(current, id))
       return { id }
     },
-    /** 删掉这一条。开着的正是它、而且手上有事时不删。 */
+    /** 删掉这一条。仅当该条自身手上有事时拒绝。 */
     remove: (id: string): boolean => {
-      if (openId === id && busy) return false
-      if (openId === id) { setBusy(false); setOpenId(null) }
+      if (stateRef.current.busyIds.has(id)) return false
+      commitState((current) => removeVideoStudioSession(current, id) ?? current)
       library.remove(id)
       return true
     },

@@ -8,7 +8,7 @@ import { ShotImageDialog, type ShotImageDialogProps } from './ShotImageDialog'
 function unused(): never { throw new Error('not expected during a static render') }
 
 const groups = [{ name: 'default', description: '', ratio: 1, recommended: true }, { name: '图片模型', description: '', ratio: 1, image: true }]
-const catalog = [{ model: 'gpt-image-2', groups: ['图片模型'] }, { model: 'gemini-3.1-flash-image', groups: ['图片模型'] }, { model: 'grok-imagine-image', groups: ['default'] }]
+const catalog = [{ model: 'gpt-image-2', groups: ['图片模型'] }, { model: 'gemini-3.1-flash-image', groups: ['图片模型'] }, { model: 'jimeng_high_aes_general_v21_L', groups: ['图片模型'] }, { model: 'grok-imagine-image', groups: ['default'] }]
 const prices: AccountPriceList = { rows: [{ model: 'grok-imagine-image', group: 'default', kind: 'call', perCall: 0.04 }, { model: 'gpt-image-2', group: '图片模型', kind: 'token', input: 10, output: 40 }] }
 
 function studio(image = catalog, patch: Partial<ShotImageDialogProps['studio']> = {}): ShotImageDialogProps['studio'] {
@@ -76,7 +76,10 @@ describe('video studio shot picture dialog', () => {
 
   it('offers reference pictures only on a model that can edit pictures', () => {
     expect(render()).toMatch(/<button title="添加参考图后，将参照该图片生成"(?![^>]*disabled)[^>]*data-testid="video-draw-attach"[^>]*>[^]*?添加参考图/)
+    // Gemini 的参考图跟着它出图的对话请求发，照样能加。
     writeSharedImageSettings('solov:7', { model: 'gemini-3.1-flash-image', group: '图片模型', size: '1024x1024', quality: 'auto', imageResolution: '1K' }, null)
+    expect(render()).toMatch(/<button title="添加参考图后，将参照该图片生成"(?![^>]*disabled)[^>]*data-testid="video-draw-attach"/)
+    writeSharedImageSettings('solov:7', { model: 'jimeng_high_aes_general_v21_L', group: '图片模型', size: '1024x1024', quality: 'auto', imageResolution: '1K' }, null)
     expect(render()).toMatch(/<button title="当前模型不支持图片编辑，请更换支持图片编辑的模型后再添加图片"[^>]*data-testid="video-draw-attach" disabled=""/)
   })
 

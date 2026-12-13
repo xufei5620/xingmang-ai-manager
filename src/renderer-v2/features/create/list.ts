@@ -38,6 +38,11 @@ export function resolveCreateFilter(filter: CreateFilter, kinds: readonly Create
   return filter === 'all' || filter === 'chat' || kinds.includes(filter) ? filter : 'all'
 }
 
+/** 打开或新建某一项时，如果当前筛选把这一类藏起来了，自动回到「全部」，让左栏清晰高亮当前打开项。 */
+export function ensureSelectionVisibleFilter(filter: CreateFilter, selectedKind: CreateKind): CreateFilter {
+  return filter === 'all' || filter === selectedKind ? filter : 'all'
+}
+
 /** 视频和画布项目只按名字搜；对话照旧连内容一起搜（chat/state 的 filterConversations）。 */
 export function filterCreateExtras(items: readonly CreateExtraItem[], search: string): CreateExtraItem[] {
   const keyword = search.trim().toLocaleLowerCase()

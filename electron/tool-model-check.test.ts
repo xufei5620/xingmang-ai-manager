@@ -405,12 +405,23 @@ describe('tool model check', () => {
       await expect(gone.checker.check('codex')).resolves.toEqual({ status: 'unavailable', model: 'gpt-5-retired', replacement: 'gpt-7' })
 
       const previous = setup({
-        listModels: vi.fn(async () => ['gpt-6-astra', 'gpt-7']),
+        listModels: vi.fn(async () => ['gpt-6.3-astra', 'gpt-7']),
         modelHints: vi.fn(async () => ({ codex: { default: 'gpt-7' } })),
         upgradeOffered: () => false,
         markUpgradeOffered: vi.fn(async () => undefined),
+      }, { codex: { apiKey: 'sk', model: 'gpt-6.3-astra', identity: 'x' } })
+      await expect(previous.checker.check('codex')).resolves.toEqual({ status: 'upgrade', model: 'gpt-6.3-astra', replacement: 'gpt-7' })
+    })
+
+    it('does not ask a Codex config on GPT-6 Astra to move to GPT-6.3 Astra', async () => {
+      const markUpgradeOffered = vi.fn(async () => undefined)
+      const { checker } = setup({
+        listModels: vi.fn(async () => ['gpt-6-astra', 'gpt-6.3-astra']),
+        upgradeOffered: () => false,
+        markUpgradeOffered,
       }, { codex: { apiKey: 'sk', model: 'gpt-6-astra', identity: 'x' } })
-      await expect(previous.checker.check('codex')).resolves.toEqual({ status: 'upgrade', model: 'gpt-6-astra', replacement: 'gpt-7' })
+      await expect(checker.check('codex')).resolves.toMatchObject({ status: 'ok' })
+      expect(markUpgradeOffered).not.toHaveBeenCalled()
     })
 
     it('falls back to the bundled table when the published one cannot be read', async () => {

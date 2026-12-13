@@ -9,7 +9,9 @@ import { canEditImages, chatLimits, inspectModel, noImageEditModelMessage } from
 import { ChatImage } from '../chat/ChatImage'
 import { ImageOptionMenus } from '../chat/ImageOptions'
 import { fitImageOptions, readSharedImageSettings, writeSharedImageSettings, type ImageOptionValues } from '../chat/image-settings'
-import { chatModelVendor, chatModelVendors, customImageSizeRule, pickChatGroup, type ChatCatalogEntry } from '../chat/state'
+import { chatModelMenuSections } from '../chat/model-menu'
+import { chatModelDisplayName } from '../chat/model-names'
+import { customImageSizeRule, isChatImageGroup, pickChatGroup, type ChatCatalogEntry } from '../chat/state'
 import { videoStudioImageModelChoice, videoStudioImageOptions, videoStudioImageSettingsToShare, videoStudioPlainText, type VideoStudioImageDraft, type VideoStudioSettings } from './project'
 import { videoStudioPerCallUsd, videoStudioQuoteText } from './prices'
 import { videoStudioErrorMessage, type VideoStudioController } from './useVideoStudio'
@@ -67,7 +69,7 @@ export function ShotImageDialog({ index, prompt, redrawing, settings, accountSco
   const values = videoStudioImageOptions(model, settings.aspect, shared, touched)
   const sizeRule = capability ? customImageSizeRule({ mode: 'image', model, size: values.size }) : ''
   const preparing = studio.catalogLoading || Object.values(studio.preparations).some((preparation) => preparation.phase === 'loading')
-  const billing = (entry: ChatCatalogEntry) => entry.model === model && entry.groups.includes(group) ? group : pickChatGroup(entry.groups, { current: group, mode: 'image', groups: studio.groups, site: studio.site })
+  const billing = (entry: ChatCatalogEntry) => pickChatGroup(entry.groups, { current: group, mode: 'image', groups: studio.groups, site: studio.site })
   const selectModel = (value: string) => {
     const entry = catalog.find((item) => item.model === value)
     if (!entry) return
@@ -77,9 +79,9 @@ export function ShotImageDialog({ index, prompt, redrawing, settings, accountSco
     // 换了型号：框里改过的尺寸新型号不收就放下，回到按画面挑的那个（同对话里换型号）。
     setTouched(({ size, ...rest }) => size !== undefined && fitImageOptions(entry.model, { ...values, size }).size === size ? { ...rest, size } : rest)
   }
-  const vendors = chatModelVendors.map((vendor) => ({ vendor, entries: catalog.filter((entry) => chatModelVendor(entry.model) === vendor) })).filter((section) => section.entries.length > 0)
+  const vendors = chatModelMenuSections(catalog, { value: model, onChange: selectModel, inImageGroup: (name) => isChatImageGroup(name, studio.groups) })
   const sections = vendors.length
-    ? vendors.map(({ vendor, entries }) => ({ label: vendor, value: model, options: entries.map((entry) => ({ value: entry.model, label: entry.model, hint: `${billing(entry)}分组` })), onChange: selectModel }))
+    ? vendors
     : [{ label: '模型', value: '', options: [], empty: preparing ? '正在读取模型' : studio.catalogError || '暂无可用的图片模型', onChange: () => undefined }]
 
   const canEdit = Boolean(model) && canEditImages(model)
@@ -132,7 +134,7 @@ export function ShotImageDialog({ index, prompt, redrawing, settings, accountSco
       <div className="video-studio-draw-options">
         <span className="video-studio-model">
           <ChoiceMenu label="模型" align="start" testId="video-image-model-menu"
-            anchor={<Button variant="ghost" size="sm" iconRight={ChevronDown} title={[group, model].filter(Boolean).join(' · ') || undefined} data-model={model} data-group={group} testId="video-image-model"><span aria-hidden="true"><BrandIcon model={model} size={16} /></span><span className="video-studio-model-name">{model || (preparing ? '正在读取模型' : '暂无可用模型')}</span></Button>}
+            anchor={<Button variant="ghost" size="sm" iconRight={ChevronDown} title={model || undefined} data-model={model} data-group={group} testId="video-image-model"><span aria-hidden="true"><BrandIcon model={model} size={16} /></span><span className="video-studio-model-name">{chatModelDisplayName(model) || (preparing ? '正在读取模型' : '暂无可用模型')}</span></Button>}
             sections={sections} actions={[{ label: '刷新模型', icon: RefreshCw, loading: preparing, keepOpen: true, onSelect: () => void studio.refreshModels(), testId: 'video-image-model-refresh' }]} />
         </span>
         {capability && <ImageOptionMenus capability={capability} values={values} customSize={customSize} onCustomSize={setCustomSize} testIdPrefix="video-draw"

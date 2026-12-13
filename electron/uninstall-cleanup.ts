@@ -170,8 +170,10 @@ async function removeOwnedTree(directory: string, depth: number, tree: OwnedTree
       // Refuses links (not a regular file) and hard-linked files alike.
       await removeSafeDataFile(child, tree.label)
     } catch (error) {
-      cleared = false
-      reportTreeFailure(tree, report, error)
+      if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
+        cleared = false
+        reportTreeFailure(tree, report, error)
+      }
     }
   }
   if (!cleared) return false
@@ -192,11 +194,22 @@ export async function clearChatHistory(dataDirectory: string, report?: (line: st
   return cleared
 }
 
-// 勾选项的全部内容。两样各清各的，一样失败不耽误另一样。
+// 手机遥控目录（bootstrap/codex-remote.ts）：飞书 App Secret、微信机器人令牌（safeStorage 加密）、
+// 绑定的手机账号与工作文件夹（settings.json），以及手机发来暂存的图片（images/）。勾选清除登录记录时
+// 一并删掉，避免下一个用这台电脑的人重装后直接沿用机器人凭据和配对身份。
+export const codexRemoteDirectoryName = 'codex-remote'
+const codexRemoteTree: OwnedTree = { report: 'codex remote', label: '手机遥控记录', maxDepth: 2 }
+
+export async function clearCodexRemoteRecords(dataDirectory: string, report?: (line: string) => void): Promise<boolean> {
+  return removeOwnedTree(path.join(dataDirectory, codexRemoteDirectoryName), 0, codexRemoteTree, report)
+}
+
+// 勾选项的全部内容。几样各清各的，一样失败不耽误别的。
 export async function clearLoginAndChatRecords(dataDirectory: string, report?: (line: string) => void): Promise<boolean> {
   const login = await clearLoginRecords(dataDirectory, report)
   const chat = await clearChatHistory(dataDirectory, report)
-  return login && chat
+  const remote = await clearCodexRemoteRecords(dataDirectory, report)
+  return login && chat && remote
 }
 
 // 自动更新的缓存目录：Windows 上每次安装（自动更新也算）安装程序都把自己整份拷进来一份

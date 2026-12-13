@@ -5,6 +5,7 @@ vi.mock('electron', () => ({
 }))
 vi.mock('qrcode', () => ({ default: { toDataURL: vi.fn(async () => 'data:image/png;base64,AA==') } }))
 
+import fc from 'fast-check'
 import QRCode from 'qrcode'
 import { classifyNetworkFailure } from './network-failure'
 import type { NewApiPaymentForm, NewApiTopupOrderStatus } from './new-api-client'
@@ -132,6 +133,16 @@ describe('validatePaymentForm', () => {
       'https://xm.solov.cc',
       'https://pay.example.com',
     ])
+    expect(result.allowedHostSuffixes).toEqual([])
+  })
+
+  it('grants Alipay cashier hosts only to a form posted to the official Alipay gateway', () => {
+    const result = validatePaymentForm(paymentForm({
+      action: 'https://openapi.alipay.com/gateway.do?charset=utf-8',
+      allowedOrigin: 'https://openapi.alipay.com',
+    }))
+    expect([...result.allowedOrigins]).toEqual(['https://xm.solov.cc', 'https://openapi.alipay.com'])
+    expect(result.allowedHostSuffixes).toEqual(['.alipay.com'])
   })
 
   it.each([
@@ -183,6 +194,21 @@ describe('validatePaymentUrl', () => {
     const result = validatePaymentUrl('https://checkout.example.com/session#token=opaque')
     expect(result.url).toBe('https://checkout.example.com/session#token=opaque')
     expect([...result.allowedOrigins]).toEqual(['https://xm.solov.cc', 'https://checkout.example.com'])
+    expect(result.allowedHostSuffixes).toEqual([])
+  })
+
+  it('lets an official Alipay gateway URL continue onto Alipay-owned cashier hosts only', () => {
+    const result = validatePaymentUrl('https://openapi.alipay.com/gateway.do?charset=utf-8&method=alipay.trade.page.pay')
+    expect([...result.allowedOrigins]).toEqual(['https://xm.solov.cc', 'https://openapi.alipay.com'])
+    expect(result.allowedHostSuffixes).toEqual(['.alipay.com'])
+  })
+
+  it.each([
+    'https://openapi.alipay.com.evil.test/gateway.do',
+    'https://checkout.alipay.com.example.com/gateway.do',
+    'https://evilalipay.com/gateway.do',
+  ])('does not treat a look-alike gateway as Alipay: %s', (url) => {
+    expect(validatePaymentUrl(url).allowedHostSuffixes).toEqual([])
   })
 
   it.each([
@@ -210,6 +236,33 @@ describe('payment navigation policy', () => {
   it('never lets the Alipay or WeChat app-launch links through', () => {
     expect(isAllowedPaymentNavigationUrl(alipayAppLaunchUrl, origins)).toBe(false)
     expect(isAllowedPaymentNavigationUrl(weixinAppLaunchUrl, origins)).toBe(false)
+    expect(isAllowedPaymentNavigationUrl(alipayAppLaunchUrl, origins, ['.alipay.com'])).toBe(false)
+  })
+
+  it('keeps Alipay cashier hosts blocked unless the window started on the official gateway', () => {
+    expect(isAllowedPaymentNavigationUrl('https://unitradeprod.alipay.com/acq/cashierReturn.htm', origins)).toBe(false)
+    expect(isAllowedPaymentNavigationUrl('https://excashier.alipay.com/standard/auth.htm', origins)).toBe(false)
+  })
+
+  it('allows Alipay-owned HTTPS hosts on the default port when the gateway suffix is granted', () => {
+    const suffixes = ['.alipay.com']
+    expect(isAllowedPaymentNavigationUrl('https://unitradeprod.alipay.com/acq/cashierReturn.htm', origins, suffixes)).toBe(true)
+    expect(isAllowedPaymentNavigationUrl('https://excashier.alipay.com/standard/auth.htm?payOrderId=1', origins, suffixes)).toBe(true)
+    expect(isAllowedPaymentNavigationUrl('https://EXCASHIER.ALIPAY.COM/standard/auth.htm', origins, suffixes)).toBe(true)
+    expect(isAllowedPaymentNavigationUrl('http://excashier.alipay.com/standard/auth.htm', origins, suffixes)).toBe(false)
+    expect(isAllowedPaymentNavigationUrl('https://excashier.alipay.com:8443/standard/auth.htm', origins, suffixes)).toBe(false)
+    expect(isAllowedPaymentNavigationUrl('https://user:pass@excashier.alipay.com/', origins, suffixes)).toBe(false)
+    expect(isAllowedPaymentNavigationUrl('https://evilalipay.com/', origins, suffixes)).toBe(false)
+    expect(isAllowedPaymentNavigationUrl('https://excashier.alipay.com.evil.test/', origins, suffixes)).toBe(false)
+    expect(isAllowedPaymentNavigationUrl('https://attacker.example/', origins, suffixes)).toBe(false)
+  })
+
+  it('never allows a host outside the granted suffix with random inputs', () => {
+    fc.assert(fc.property(fc.domain(), (host) => {
+      const lower = host.toLowerCase()
+      fc.pre(lower !== 'alipay.com' && !lower.endsWith('.alipay.com'))
+      return !isAllowedPaymentNavigationUrl(`https://${host}/pay`, new Set<string>(), ['.alipay.com'])
+    }))
   })
 
   it('names only the scheme of an Alipay or WeChat app-launch link', () => {
@@ -610,6 +663,35 @@ describe('createPaymentWindowController', () => {
     redirectHandler(blockedRedirect, 'https://pay.example.com.evil.test/')
     expect(blockedRedirect.preventDefault).toHaveBeenCalledOnce()
     expect(harness.onBlockedNavigation).toHaveBeenCalledTimes(2)
+  })
+
+  it('follows the official Alipay gateway redirect to its own cashier and still blocks other hosts', async () => {
+    const harness = createHarness()
+    await harness.controller.openUrl('https://openapi.alipay.com/gateway.do?method=alipay.trade.page.pay', undefined, 'USR1')
+    const navigationHandler = harness.webContentsEvents.get('will-navigate')!
+    const redirectHandler = harness.webContentsEvents.get('will-redirect')!
+
+    const cashier = { preventDefault: vi.fn() }
+    redirectHandler(cashier, 'https://unitradeprod.alipay.com/acq/cashierReturn.htm?sign=opaque')
+    navigationHandler(cashier, 'https://excashier.alipay.com/standard/auth.htm?payOrderId=opaque')
+    expect(cashier.preventDefault).not.toHaveBeenCalled()
+
+    const blocked = { preventDefault: vi.fn() }
+    redirectHandler(blocked, 'https://attacker.example/')
+    redirectHandler(blocked, 'https://excashier.alipay.com.evil.test/')
+    expect(blocked.preventDefault).toHaveBeenCalledTimes(2)
+    expect(harness.onBlockedNavigation).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps blocking Alipay cashier hosts when the payment did not start on the official gateway', async () => {
+    const harness = createHarness()
+    await harness.controller.openUrl('https://pay.example.com/cashier', undefined, 'USR2')
+    const redirectHandler = harness.webContentsEvents.get('will-redirect')!
+
+    const event = { preventDefault: vi.fn() }
+    redirectHandler(event, 'https://excashier.alipay.com/standard/auth.htm')
+    expect(event.preventDefault).toHaveBeenCalledOnce()
+    expect(harness.onBlockedNavigation).toHaveBeenCalledOnce()
   })
 
   it('closes for the in-app button and force destroys', async () => {

@@ -15,7 +15,7 @@ export interface RunResultCollectionDialogProps extends RunCollectionAccess {
   onClose(): void
 }
 const statusLabels: Record<string, string> = { running: '运行中', succeeded: '已完成', partial: '部分完成', failed: '失败', cancelled: '已取消', interrupted: '已中断' }
-function when(value?: string): string { if (!value) return '时间待核对'; const date = new Date(value); return Number.isFinite(date.getTime()) ? date.toLocaleString() : '时间待核对' }
+function when(value?: string): string { if (!value) return '时间待核对'; const date = new Date(value); return Number.isFinite(date.getTime()) ? date.toLocaleString('zh-CN', { hour12: false }) : '时间待核对' }
 function nodeLabel(item?: RunCollectionItem): string { return item ? builtinNodeRegistry.resolve(item.nodeKind)?.title ?? item.nodeKind : '待核对原候选' }
 function previewAsset(entry: RunCollectionVerified): CanvasRunCandidate['asset'] | undefined {
   const asset = entry.asset

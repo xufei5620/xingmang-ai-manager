@@ -194,9 +194,7 @@ test('the command palette has no title bar, stays put while the results change a
     await search.fill('qqqq')
     await page.getByText('未找到与「qqqq」相关的内容').waitFor()
     assert.equal((await palette.boundingBox()).y, top, 'fewer results do not move the box either')
-    // 搜索框里有字时第一下 Esc 先清空（浏览器自带的），第二下关框，和原来一样。
-    await page.keyboard.press('Escape')
-    assert.equal(await search.inputValue(), '')
+    // 输入搜索词后按 1 次 Esc 直接关闭命令面板（与底部「Esc 关闭」提示一致），不再被原生 search 清空吞掉第一下。
     await page.keyboard.press('Escape')
     await page.getByTestId('command-palette').waitFor({ state: 'detached' })
     await clean(page)

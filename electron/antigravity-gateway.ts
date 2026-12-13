@@ -59,6 +59,25 @@ const antigravityOrchestratorNeeds: readonly string[] = ['gemini-4-neon', 'gemin
  */
 export const antigravityDefaultModel = 'gemini-4-neon'
 
+/**
+ * 内置生图用的型号（yoyo 12-10 选「接上生图」）。Antigravity 的内置生图（image-generator 子代理调 generate_image）
+ * 走网关时只从型号清单里找它认得的生图型号；清单里一个都没有就报「no image generation models available」，
+ * 请求都不发。2026-12-10 GitHub 临时机器对本机假接口实测（agy 1.5.27，Windows、Linux）：清单里有下面任何一个，
+ * 它就拿同一把密钥发 `POST <地址>/v1beta/models/<型号>:generateContent`（不是流式，只带提示词和 imageConfig.aspectRatio），
+ * 回来的图存进对话目录；这三个不进聊天的模型菜单。`nano-banana-pro-preview`、`gemini-nano-banana-2.1`、
+ * `gemini-nano-banana-3`、`nano-banana-3` 它不拿来生图（照样报上面那句），还会被当成聊天型号原名多出一行，所以不收；
+ * 中转 Gemini 分组里这几个名字能出图也没用（同日第二轮，run 48492764772）。桌面端 2.39.0 的 language_server 里
+ * 认的是同一串名字（只搜了字符串，没演过）。0.2.25、0.2.26 把分组全部型号写进菜单，分组有 gemini-3.1-flash-image
+ * 时本来就能生图（同一轮用那时的四个环境变量实测过）；0.2.27 菜单改成官方四行（#2288）把它丢了，这里补回来。
+ * 认得的同时有几个时挑哪个没分清（3-pro-image 排在 3.1-flash-image 前面时用了前者，是看先后还是它自己偏好不知道），
+ * 所以只放一个，按这里的先后挑分组里列出的第一个：Nano Banana 2 在前，Pro 其次。分组里没有就不放。
+ */
+export const antigravityImageModels: readonly string[] = [
+  'gemini-3.1-flash-image',
+  'gemini-3-pro-image',
+  'gemini-2.5-flash-image',
+]
+
 // genai 是 Gemini 原生接口，中转的 Gemini 分组走的就是它。另一种 openai 打 /v1/chat/completions，思考强度
 // 换成 reasoning_effort，型号名照样会被改写（第八轮实测），没有好处。
 const antigravityWireProtocol = 'genai'
@@ -69,7 +88,8 @@ const invalidGatewayUrlMessage = '连接地址无效，未修改 Antigravity 的
 /**
  * 型号菜单就是 AGY_LLM_GATEWAY_MODELS：逗号隔开，整份就是菜单，第一个是默认。yoyo 12-04 问能不能跟官方展示的一样：
  * 这把密钥当时列出的型号里，只留官方菜单里有的那几个（antigravityOfficialModels），照官方的先后排，默认排第一；
- * 编排器要的型号都列出来了，再在后面补上编排器。菜单跟着分组走：中转那边拿掉哪个型号，菜单里就少哪一行，不用改这里。
+ * 编排器要的型号都列出来了，再在后面补上编排器；分组里有内置生图认得的型号（antigravityImageModels），最后再放一个，
+ * 它不进聊天菜单，只给内置生图用。菜单跟着分组走：中转那边拿掉哪个型号，菜单里就少哪一行，不用改这里。
  * 留下的不按能不能用再筛，用了报错另说（11-23 定的）。一个官方型号都没列出来时（别的站的分组型号名不一样）照旧整份放进去，
  * 免得菜单是空的、设置写不成；默认在里面就排第一，其余照列表原来的先后。
  *
@@ -88,6 +108,8 @@ export function buildAntigravityModelMenu(models: readonly string[]): string[] {
     ? [antigravityDefaultModel, ...official.filter((model) => model !== antigravityDefaultModel)]
     : official
   if (antigravityOrchestratorNeeds.every((model) => usable.includes(model))) menu.push(antigravityOrchestratorModel)
+  const imageModel = antigravityImageModels.find((model) => usable.includes(model))
+  if (imageModel) menu.push(imageModel)
   return menu
 }
 

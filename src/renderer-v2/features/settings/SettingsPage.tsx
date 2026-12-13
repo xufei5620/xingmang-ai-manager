@@ -4,6 +4,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   BookOpen,
+  Check,
   Compass,
   Download,
   FileText,
@@ -11,6 +12,7 @@ import {
   HeartPulse,
   RefreshCw,
   RotateCcw,
+  Search,
   Zap,
 } from 'lucide-react'
 import {
@@ -75,12 +77,16 @@ import {
   type DataTransferWorksOutcome,
 } from '../app/data-transfer'
 import { useBackgroundWork } from '../../background-work'
+import { createLatestRequest, useLatestRequest, type LatestRequest } from '../../latest-request'
 import type { V2Bridge } from '../../types'
 import type { ClaudeToggleResult, DataTransferImportPreview, DataTransferWorksSummary } from '../../../../electron/ipc-contract'
 import type { PlatformSystemState } from '../../../../electron/platform/contract'
 import { accountSiteFor, type PackageSite } from '../../../../electron/package-site'
 import { platformApi } from '../../platform-api'
 import type { BusinessActions } from '../../business-actions'
+import './settings.css'
+
+export const settingsAutoSavedFlashMs = 1800
 
 type AppSettings = Awaited<ReturnType<V2Bridge['getSettings']>>
 type SettingsUpdate = Parameters<V2Bridge['saveSettings']>[0]
@@ -217,6 +223,46 @@ export function OnboardingTourRow({ replayTour }: { replayTour: () => void }) {
   )
 }
 
+/**
+ * 窗口回到前台重读「关闭窗口时」的请求纪元守卫（AGENTS.md T6）：既防连续两次 focus / visibilitychange 慢读盖快读，
+ * 也防重读在途时用户改了设置并很快保存完（pending 已归零），慢旧的 getSettings() 回来把刚保存的新值盖回去。
+ */
+export function createCloseBehaviorRefresher(options: {
+  request?: LatestRequest
+  isVisible?: () => boolean
+  isWriting: () => boolean
+  getSettings: () => Promise<Pick<AppSettings, 'closeBehavior'>>
+  applyCloseBehavior: (closeBehavior: AppSettings['closeBehavior']) => void
+}) {
+  const request = options.request ?? createLatestRequest()
+  return {
+    refresh(): Promise<void> {
+      if (options.isVisible && !options.isVisible()) return Promise.resolve()
+      if (options.isWriting()) return Promise.resolve()
+      const current = request.begin()
+      return options
+        .getSettings()
+        .then((latest) => {
+          if (!current() || options.isWriting()) return
+          options.applyCloseBehavior(latest.closeBehavior)
+        })
+        .catch(() => undefined)
+    },
+    invalidate(): void {
+      request.invalidate()
+    },
+  }
+}
+
+/** 顶栏切深浅色后，降级分支（无平台桥或未读到平台状态时）把设置页缓存的 settings.theme 同步到最新值。 */
+export function syncSettingsTheme<S extends { theme?: string }, T extends { settings: S }>(
+  previous: T | null,
+  theme: S['theme'] | undefined,
+): T | null {
+  if (!previous || theme === undefined || previous.settings.theme === theme) return previous
+  return { ...previous, settings: { ...previous.settings, theme } }
+}
+
 export function SettingsPage({
   api,
   navigate,
@@ -238,7 +284,9 @@ export function SettingsPage({
   /** 备份卡恢复成功后回调，用来让首页重读配置。 */
   onBackupRestored?: Parameters<typeof BackupCard>[0]['onRestored']
 }) {
+  const closeBehaviorRequest = useLatestRequest()
   const load = useCallback(async () => {
+    closeBehaviorRequest.invalidate()
     const [settings, capabilities, update] = await Promise.all([
       api.getSettings(),
       api.getWindowCapabilities(),
@@ -246,7 +294,7 @@ export function SettingsPage({
       api.getUpdateState().catch(() => null),
     ])
     return { settings, capabilities, update }
-  }, [api])
+  }, [api, closeBehaviorRequest])
   const resource = useResource(load)
   const setResourceData = resource.setData
   useEffect(() => {
@@ -268,6 +316,13 @@ export function SettingsPage({
       return { ...previous, settings: { ...previous.settings, checkUpdatesOnStartup, autoUpdate } }
     })
   }, [checkUpdatesOnStartup, autoUpdate, setResourceData])
+  // 顶栏切深浅色会更新全局设置；降级分支（无平台桥或平台状态未就绪）读的是 settings.theme，
+  // 这一页开着时也要跟着同步，避免设置页主题卡片还高亮旧主题。
+  const appTheme = appSettings?.theme
+  useEffect(() => {
+    if (appTheme === undefined) return
+    setResourceData((previous) => syncSettingsTheme(previous, appTheme))
+  }, [appTheme, setResourceData])
   // 「要输入管理员密码才能装」这句现在只在「自动下载更新」那一行说（原来更新页顶上那段跟着推送变），
   // 这一页开着时也跟着主进程推来的更新状态走，别停在打开时读到的那一份。
   useEffect(() => api.onUpdateState((update) => {
@@ -346,7 +401,32 @@ export function SettingsPage({
     }
   }, [systemApi, systemAttempt])
   // 做成了的结果改成会自己消失的小提示，页面不再往下跳；没做成的照旧在页顶出红条。
-  const toasted = (text: string) => () => {
+  const [group, setGroup] = useState<SettingsGroupId>('appearance')
+  const [autoSaved, setAutoSaved] = useState<{ group: SettingsGroupId; tick: number } | null>(null)
+  const autoSavedTimer = useRef<number | null>(null)
+  const activeGroupRef = useRef<SettingsGroupId>(group)
+  activeGroupRef.current = group
+  const clearAutoSaved = useCallback(() => {
+    if (autoSavedTimer.current !== null) {
+      window.clearTimeout(autoSavedTimer.current)
+      autoSavedTimer.current = null
+    }
+    setAutoSaved(null)
+  }, [])
+  useEffect(() => () => {
+    if (autoSavedTimer.current !== null) window.clearTimeout(autoSavedTimer.current)
+  }, [])
+  const flashAutoSaved = useCallback(() => {
+    if (autoSavedTimer.current !== null) window.clearTimeout(autoSavedTimer.current)
+    const targetGroup = activeGroupRef.current
+    setAutoSaved((current) => ({ group: targetGroup, tick: (current?.tick ?? 0) + 1 }))
+    autoSavedTimer.current = window.setTimeout(() => {
+      autoSavedTimer.current = null
+      setAutoSaved(null)
+    }, settingsAutoSavedFlashMs)
+  }, [])
+  const toasted = (text: string, autoSavePill = false) => () => {
+    if (autoSavePill) flashAutoSaved()
     showToast(text, 'ok')
     return null
   }
@@ -381,7 +461,6 @@ export function SettingsPage({
         (status) => `当前：${proxySummaryText(status.summary)}`,
       )
   }
-  const [group, setGroup] = useState<SettingsGroupId>('appearance')
   // 左栏「搜索设置」里输的字；有字时右边换成搜到的那几行，可以直接在那儿改。
   const [search, setSearch] = useState('')
   // 从检查页「去处理」跳进来时直接落在要去的那一组。放在副作用里取，严格模式下
@@ -398,27 +477,32 @@ export function SettingsPage({
   pendingRef.current = pending
   // 关闭询问框里勾了「记住我的选择」是主进程直接写的设置。窗口缩到托盘再点开时，
   // 这一页可能还开着旧的「每次询问」，想改回来点它也没反应，所以回到窗口时重读这一项。
-  useEffect(() => {
-    function refreshCloseBehavior() {
-      if (document.visibilityState !== 'visible') return
-      void api
-        .getSettings()
-        .then((latest) => {
-          if (pendingRef.current > 0) return
+  const closeBehaviorRefresher = useMemo(
+    () =>
+      createCloseBehaviorRefresher({
+        request: closeBehaviorRequest,
+        isVisible: () => document.visibilityState === 'visible',
+        isWriting: () => pendingRef.current > 0,
+        getSettings: () => api.getSettings(),
+        applyCloseBehavior: (closeBehavior) => {
           resource.setData((previous) =>
-            previous &&
-            previous.settings.closeBehavior !== latest.closeBehavior
+            previous && previous.settings.closeBehavior !== closeBehavior
               ? {
                   ...previous,
                   settings: {
                     ...previous.settings,
-                    closeBehavior: latest.closeBehavior,
+                    closeBehavior,
                   },
                 }
               : previous,
           )
-        })
-        .catch(() => undefined)
+        },
+      }),
+    [api, closeBehaviorRequest, resource.setData],
+  )
+  useEffect(() => {
+    function refreshCloseBehavior() {
+      void closeBehaviorRefresher.refresh()
     }
     window.addEventListener('focus', refreshCloseBehavior)
     document.addEventListener('visibilitychange', refreshCloseBehavior)
@@ -426,7 +510,7 @@ export function SettingsPage({
       window.removeEventListener('focus', refreshCloseBehavior)
       document.removeEventListener('visibilitychange', refreshCloseBehavior)
     }
-  }, [api, resource.setData])
+  }, [closeBehaviorRefresher])
   const [saveError, setSaveError] = useState('')
   const [shortcuts, setShortcuts] = useState(false)
   // 显示方式要重开软件才生效：改完就在这一行下面给「现在重开」「稍后」。
@@ -460,16 +544,22 @@ export function SettingsPage({
   )
   // quiet：导入时设置只是其中一半，存好了由导入那句一起说，不另弹「已保存」。
   const update = async (patch: Omit<SettingsUpdate, 'version'>, options?: { quiet?: boolean }) => {
+    closeBehaviorRefresher.invalidate()
+    pendingRef.current += 1
     setPending((value) => value + 1)
     setSaveError('')
     try {
       await writer({ version: 2, ...patch })
-      if (!options?.quiet) showToast('已保存', 'ok')
+      if (!options?.quiet) {
+        flashAutoSaved()
+        showToast('已保存', 'ok')
+      }
       return true
     } catch (error) {
       setSaveError(errorMessage(error))
       return false
     } finally {
+      pendingRef.current = Math.max(0, pendingRef.current - 1)
       setPending((value) => value - 1)
     }
   }
@@ -676,6 +766,7 @@ export function SettingsPage({
       },
       (result) => {
         const shown = notice(result)
+        flashAutoSaved()
         showToast(shown.text, shown.tone)
         return null
       },
@@ -746,6 +837,7 @@ export function SettingsPage({
           setSystemState(await systemApi.setThemePreference('system'))
           setSystemState(await systemApi.setHighContrast(false))
         }
+        if (saved) flashAutoSaved()
         return saved
       },
       (saved) => (saved ? '已恢复默认外观' : null),
@@ -803,7 +895,7 @@ export function SettingsPage({
                 'platform-theme',
                 async () =>
                   setSystemState(await systemApi.setThemePreference(theme)),
-                toasted('主题偏好已保存'),
+                toasted('主题偏好已保存', true),
               )
             else if (theme !== 'system') void update({ theme })
           }}
@@ -857,7 +949,7 @@ export function SettingsPage({
                 'contrast',
                 async () =>
                   setSystemState(await systemApi.setHighContrast(enabled)),
-                toasted('高对比度偏好已保存'),
+                toasted('高对比度偏好已保存', true),
               )
             }
           />
@@ -951,7 +1043,10 @@ export function SettingsPage({
                 'startup',
                 async () =>
                   setSystemState(await systemApi.setStartup(enabled)),
-                '',
+                () => {
+                  flashAutoSaved()
+                  return ''
+                },
               )
             }
           />
@@ -1245,7 +1340,7 @@ export function SettingsPage({
                             enabled,
                           ),
                         ),
-                      toasted('通知偏好已保存'),
+                      toasted('通知偏好已保存', true),
                     )
                   }
                 />
@@ -1316,7 +1411,7 @@ export function SettingsPage({
                       enabled,
                     ),
                   ),
-                toasted(enabled ? '已打开，每天最多发一次匿名使用情况' : '已关闭，不再发送使用情况'),
+                toasted(enabled ? '已打开，每天最多发一次匿名使用情况' : '已关闭，不再发送使用情况', true),
               )
             }
           />
@@ -1429,6 +1524,7 @@ export function SettingsPage({
   // 小标题右边的那句、卡片上面的那条：桌面通知关着时提醒项都不会响；线路存好了要重开才用上。
   const sectionNotes: Partial<Record<SettingsSectionId, ReactNode>> = {
     reminders: settings?.desktopNotifications === false ? '桌面通知已关闭，以下提醒均不会显示' : undefined,
+    routes: '仅影响当前账号服务的连接线路',
   }
   const sectionLeads: Partial<Record<SettingsSectionId, ReactNode>> = settings
     ? {
@@ -1444,6 +1540,7 @@ export function SettingsPage({
   function openGroup(value: SettingsGroupId) {
     setSearch('')
     setGroup(value)
+    clearAutoSaved()
   }
   let content: ReactNode = (
     <Card>
@@ -1537,6 +1634,7 @@ export function SettingsPage({
       setSystemAttempt((value) => value + 1)
     }
   }
+  const ActiveGroupIcon = settingsGroupIcons[group]
   return (
     <section
       ref={pageRef}
@@ -1622,10 +1720,22 @@ export function SettingsPage({
           aria-labelledby={searching ? undefined : `v2-settings-${group}`}
           className="v2-settings-panel"
         >
-          {/* 「正在保存更改…」挂在组名右边，不单独占一行，存的时候页面不往下跳。 */}
+          {/* 「正在保存更改…」与 1.8s「已自动保存 ✓」微胶囊挂在组名右侧，不单独占行，保存时页面零抖动。 */}
           <div className="v2-settings-panel-head">
+            <span className="v2-settings-head-icon" aria-hidden="true">
+              {searching ? <Search size={15} /> : <ActiveGroupIcon size={15} />}
+            </span>
             <h2>{searching ? `搜索「${search.trim()}」` : settingsGroups.find((item) => item.value === group)?.label}</h2>
-            {pending > 0 && <span role="status">正在保存更改…</span>}
+            <span className="v2-settings-head-status">
+              {pending > 0 ? (
+                <span role="status">正在保存更改…</span>
+              ) : !searching && autoSaved?.group === group ? (
+                <span key={autoSaved.tick} className="v2-settings-autosaved" role="status" data-testid="settings-autosaved">
+                  <span>已自动保存</span>
+                  <Check size={12} strokeWidth={2.6} aria-hidden="true" />
+                </span>
+              ) : null}
+            </span>
           </div>
           {settings && searching && <p className="v2-settings-panel-lead">找到 {hits.length} 项，可直接在此修改</p>}
           {content}

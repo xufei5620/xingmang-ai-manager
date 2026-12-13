@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Plus, Trash2, X } from 'lucide-react'
 import type { SavedAccount } from '../../electron/ipc-contract'
-import { Button, Dialog, Input, ListRow, Notice, Pill } from './ui'
+import { Button, Dialog, ListRow, Notice, Pill } from './ui'
 import {
   ListState,
   ResultNotice,
@@ -29,16 +29,19 @@ import type { LoginTarget } from './features/auth/api'
 import { offersCodexDesktopRestart } from '../../electron/running-tools'
 import { currentWindowOs, type WindowOs } from './features/app/window-os'
 import { chatImageSwitchWarning, chatImageWorkActive } from './chat-image-work'
+import './saved-accounts.css'
 
 export function SavedAccounts({
   api,
   onAccountChanged,
   onLogin,
+  onBusyChange,
   variant = 'dialog',
 }: {
   api: V2Bridge
   onAccountChanged?: (result?: AccountSwitchSyncResult) => void
   onLogin?: (target?: LoginTarget) => void
+  onBusyChange?: (busy: boolean) => void
   /**
    * card = 摆在页面卡片里的样子：没有别的账号时只留一句话和「添加另一个账号」，「同步到工具」默认
    * 收起。v4 的账号概览不再列保存的账号（只在「切换账号」框里），眼下没有页面用它。缺省 = 「切换账号」框。
@@ -58,6 +61,13 @@ export function SavedAccounts({
   }, [api])
   const resource = useResource(load)
   const operation = useOperation()
+  const busy = Boolean(operation.busy)
+  useEffect(() => {
+    onBusyChange?.(busy)
+  }, [busy, onBusyChange])
+  useEffect(() => () => {
+    onBusyChange?.(false)
+  }, [onBusyChange])
   const syncLoad = useCallback(() => readAccountSyncContext(api), [api])
   const sync = useResource(syncLoad)
   // 切换账号时，原本就在用账号密钥的工具默认一起换过去，不然切完工具还在花上一个
@@ -81,6 +91,7 @@ export function SavedAccounts({
   // 对话页还在出图时点了「切换」、「添加另一个账号」或「重新登录该账号」：先问一句，点「仍然切换」才接着做（D44）。
   const [imageBusyNext, setImageBusyNext] = useState<ImageBusyNext | null>(null)
   const waitForImage = useRef<HTMLButtonElement>(null)
+  const syncFieldPrefix = useId()
   function isCurrent(account: { userId: number; origin: string }) {
     return Boolean(
       resource.data?.session.authenticated &&
@@ -132,7 +143,10 @@ export function SavedAccounts({
   const alone = variant === 'card' && Boolean(resource.data) && !resource.data?.accounts.some((account) => !isCurrent(account))
   const switchedTo = result ? resource.data?.accounts.find((account) => account.id === result.accountId)?.username : undefined
   return (
-    <div data-testid="saved-accounts-list">
+    <div
+      className={variant === 'dialog' ? 'v2-saved-accounts is-dialog' : 'v2-saved-accounts'}
+      data-testid="saved-accounts-list"
+    >
       {variant === 'dialog' && <p className="v2-saved-accounts-lead">切换后，下方勾选的工具将同步更换为新账号的密钥。</p>}
       <ResultNotice {...operation} />
       {result && (
@@ -263,67 +277,62 @@ export function SavedAccounts({
             {desktopClientsHint && <p data-testid="account-sync-desktop-clients">{desktopClientsHint}</p>}
             <ResultNotice error={sync.error} detail={sync.detail} />
             {sync.loading && <p role="status">正在检查工具配置…</p>}
-            {candidates.map((candidate) => (
-              <Input
-                key={candidate.provider}
-                type="checkbox"
-                label={candidate.name}
-                hint={`${candidate.reason}${candidate.eligible ? '' : '，保持原配置'}`}
-                checked={
-                  candidate.eligible && selected.includes(candidate.provider)
-                }
-                disabled={
-                  !candidate.eligible || sync.loading || Boolean(operation.busy)
-                }
-                testId={`account-sync-${candidate.provider}`}
-                onChange={(event) =>
-                  setChoices((values) => ({
-                    ...values,
-                    [candidate.provider]: event.target.checked,
-                  }))
-                }
-              />
-            ))}
+            {candidates.map((candidate) => {
+              const fieldId = `${syncFieldPrefix}-${candidate.provider}`
+              const hintId = `${fieldId}-help`
+              return (
+                <div key={candidate.provider} className="xm-field">
+                  <label htmlFor={fieldId}>{candidate.name}</label>
+                  <input
+                    id={fieldId}
+                    type="checkbox"
+                    className="xm-checkbox"
+                    checked={
+                      candidate.eligible && selected.includes(candidate.provider)
+                    }
+                    disabled={
+                      !candidate.eligible || sync.loading || Boolean(operation.busy)
+                    }
+                    aria-describedby={hintId}
+                    data-testid={`account-sync-${candidate.provider}`}
+                    onChange={(event) =>
+                      setChoices((values) => ({
+                        ...values,
+                        [candidate.provider]: event.target.checked,
+                      }))
+                    }
+                  />
+                  <small id={hintId}>{`${candidate.reason}${candidate.eligible ? '' : '，保持原配置'}`}</small>
+                </div>
+              )
+            })}
           </details>
-          <div className="v2-business-card-inset">
+          <div className={variant === 'dialog' ? 'v2-saved-accounts-foot' : 'v2-business-card-inset'}>
             <Button icon={Plus} onClick={() => unlessChatImageBusy({ login: undefined })} testId="account-add">
               添加另一个账号
             </Button>
           </div>
         </>
       )}
-      <Dialog
+      <SavedAccountRemoveDialog
         open={Boolean(remove)}
-        title="移除保存账号？"
+        busy={operation.busy === 'remove'}
+        error={operation.error}
+        detail={operation.detail}
         onClose={() => setRemove(null)}
-        footer={
-          <>
-            <Button onClick={() => setRemove(null)}>取消</Button>
-            <Button
-              variant="danger"
-              icon={Trash2}
-              loading={operation.busy === 'remove'}
-              onClick={() => {
-                if (remove)
-                  void operation.execute(
-                    'remove',
-                    async () => {
-                      await api.removeSavedAccount(remove)
-                      setRemove(null)
-                      await resource.reload()
-                    },
-                    '保存账号已移除',
-                  )
-              }}
-            >
-              移除
-            </Button>
-          </>
-        }
-      >
-        <p>只移除本机保存的登录信息。已写入工具的密钥不会改变。</p>
-        <ResultNotice error={operation.error} detail={operation.detail} />
-      </Dialog>
+        onConfirm={() => {
+          if (remove)
+            void operation.execute(
+              'remove',
+              async () => {
+                await api.removeSavedAccount(remove)
+                setRemove(null)
+                await resource.reload()
+              },
+              '保存账号已移除',
+            )
+        }}
+      />
       {/* 单子（D44）只定了这一句和两个按钮，没有标题：标题行藏起来，这一句同时当框的名字。 */}
       <Dialog
         open={Boolean(imageBusyNext)}
@@ -413,6 +422,48 @@ export function savedAccountLoginTarget(account: { origin: string; username: str
   if (!siteId) return undefined
   const identifier = account.username.trim()
   return { siteId, identifier: siteId === 'solov-api' && !isEmail(identifier) ? '' : identifier }
+}
+
+export function SavedAccountRemoveDialog({
+  open,
+  busy,
+  error,
+  detail,
+  onClose,
+  onConfirm,
+}: {
+  open: boolean
+  busy: boolean
+  error?: string
+  detail?: string
+  onClose: () => void
+  onConfirm: () => void
+}) {
+  function close() {
+    if (!busy) onClose()
+  }
+  return (
+    <Dialog
+      open={open}
+      title="移除保存账号？"
+      busy={busy}
+      testId="saved-account-remove-dialog"
+      onClose={close}
+      footer={
+        <>
+          <Button onClick={close} disabled={busy}>
+            取消
+          </Button>
+          <Button variant="danger" icon={Trash2} loading={busy} onClick={onConfirm}>
+            移除
+          </Button>
+        </>
+      }
+    >
+      <p>只移除本机保存的登录信息。已写入工具的密钥不会改变。</p>
+      <ResultNotice error={error} detail={detail} />
+    </Dialog>
+  )
 }
 
 /** 主进程 SAVED_EXPIRED 那句（electron/realm-account.ts）；只认它，不认当前账号过期。 */

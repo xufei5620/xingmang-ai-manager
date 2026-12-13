@@ -30,12 +30,18 @@ const MAX_SAME_NAME_FILES = 99
 // 以前这里只认写死的 5 个，站上换代后主程序写进来的新型号会被悄悄换回 gpt-image-2（#1059）。
 // 默认只用 OpenAI 的 gpt-image 系列；Nano Banana 和 Grok 要点名才用，只走图片模型分组的 Key。
 const OPENAI_IMAGE_MODEL_PATTERN = /^gpt-image-[a-z0-9][a-z0-9._-]{0,63}$/i
-const RETIRED_OPENAI_IMAGE_MODEL_PATTERN = /^gpt-image-1(?:[.-]|$)/i
-const GEMINI_IMAGE_MODEL_PATTERN = /^(?:nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
+const GEMINI_IMAGE_MODEL_PATTERN = /^(?:(?:gemini-)?nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
 const GROK_IMAGE_MODEL_PATTERN = /^grok-imagine-image(?:-[a-z0-9][a-z0-9._-]{0,63})?$/i
+// 谷歌的正式型号名在图片模型分组里叫另一个名字（2026-12-10 站上上架 nano-banana-3、nano-banana-2.1）。谷歌型号只用
+// 图片模型分组的 Key，发请求前换成站上的名字；不换的话站上回「无可用渠道」。与技能脚本一致，测试钉住。
+const IMAGE_GROUP_MODEL_NAMES = new Map([
+  ['gemini-nano-banana-3', 'nano-banana-3'],
+  ['gemini-nano-banana-2.1', 'nano-banana-2.1'],
+  ['gemini-3-pro-image', 'nano-banana-pro'],
+])
 const SUPPORTED_MODELS_HINT = [
   'OpenAI：gpt-image-2.6-flare、gpt-image-2.5-flare、gpt-image-2、gpt-image-2.6-sunburst、gpt-image-2.5-sunburst（gpt-image- 开头的新型号也行）',
-  'Nano Banana：nano-banana-2（即 gemini-3.1-flash-image）、nano-banana-pro',
+  'Nano Banana：nano-banana-2（即 gemini-3.1-flash-image）、nano-banana-3、nano-banana-2.1、nano-banana-pro（写谷歌的名字 gemini-nano-banana-3、gemini-nano-banana-2.1、gemini-3-pro-image 也行）',
   'Grok：grok-imagine-image、grok-imagine-image-2.0、grok-imagine-image-quality',
   '不填 model 就用登录时按当前账号挑好的那个。',
 ].join('\n')
@@ -60,6 +66,7 @@ const ALLOWED_RELAY_ORIGINS = new Set([
   'https://xm.solov.cc',
   'https://api.solov.cc',
   'https://xm-direct.solov.cc',
+  'https://api-direct.solov.cc',
 ])
 // 这几种状态换一把 Key 可能就过了（这把 Key 失效、所在分组没有这个型号、限流、上游忙），与生图技能一致。
 const SWITCH_KEY_STATUSES = new Set([401, 403, 429, 503])
@@ -70,6 +77,14 @@ const MODEL_UNAVAILABLE_PATTERN = /model_not_found|无可用渠道|no available 
 
 function isModelUnavailable(status, code, message) {
   return status === 404 || MODEL_UNAVAILABLE_CODES.has(code) || MODEL_UNAVAILABLE_PATTERN.test(typeof message === 'string' ? message : '')
+}
+// 当前账号不能在 AI 工具里出图：管理工具登录同步时没找到能出图的分组（config.json 里写 unsupported、不写 Key），
+// 或者图片服务说这个分组没开出图、这类分组不出图。换 Key、换型号、重新登录都一样，直接说暂不支持。与生图技能脚本一致，测试钉住。
+const UNSUPPORTED_ACCOUNT_MESSAGE = '当前账号暂不支持在 AI 工具中生成图片，如需开通请联系客服。'
+const IMAGE_NOT_ENABLED_PATTERN = /image generation is not enabled for this group|images api is not supported for this platform/i
+
+function isImageGenerationNotEnabled(message) {
+  return IMAGE_NOT_ENABLED_PATTERN.test(typeof message === 'string' ? message : '')
 }
 // 余额不足：认的是服务端自己写死的错误码和那几句话，和主程序 relay-quota-failure.ts 认的是同一套。两把 Key 是
 // 同一个账户，换 Key、换型号都一样没钱，认出来就立刻停。刻意不认光秃秃的 insufficient_quota 和「令牌额度不足」：
@@ -239,17 +254,19 @@ function relayErrorCode(payload) {
 }
 
 function modelFamily(model) {
-  if (OPENAI_IMAGE_MODEL_PATTERN.test(model)) return RETIRED_OPENAI_IMAGE_MODEL_PATTERN.test(model) ? null : 'openai'
+  if (OPENAI_IMAGE_MODEL_PATTERN.test(model)) return 'openai'
   if (GEMINI_IMAGE_MODEL_PATTERN.test(model)) return 'gemini'
   if (GROK_IMAGE_MODEL_PATTERN.test(model)) return 'grok'
   return null
 }
 
+/** 谷歌的正式型号名换成图片模型分组里的名字；别的原样返回。 */
+function imageGroupModelName(model) {
+  return IMAGE_GROUP_MODEL_NAMES.get(model.toLowerCase()) ?? model
+}
+
 function unsupportedModelMessage(model) {
-  const reason = RETIRED_OPENAI_IMAGE_MODEL_PATTERN.test(model)
-    ? `${model} 已经下线，用不了。`
-    : `不认识图片模型「${model}」。`
-  return `${reason}能用的有：\n${SUPPORTED_MODELS_HINT}`
+  return `不认识图片模型「${model}」。能用的有：\n${SUPPORTED_MODELS_HINT}`
 }
 
 // 发给图片服务的请求带上是哪个脚本、管理工具是哪一版（优化需求 E1）：以前 User-Agent 只是 node，服务端分不清请求是
@@ -301,7 +318,10 @@ async function readConfig() {
     const value = typeof parsed[field] === 'string' ? parsed[field].trim() : ''
     if (value.startsWith('sk-') && !keys.some((entry) => entry.value === value)) keys.push({ source, value })
   }
-  if (keys.length === 0) throw new ImageError('当前账号还没有可以画图的 Key，请打开管理工具登录')
+  if (keys.length === 0) {
+    if (parsed.unsupported === true) throw new ImageError(UNSUPPORTED_ACCOUNT_MESSAGE)
+    throw new ImageError('当前账号还没有可以画图的 Key，请打开管理工具登录')
+  }
   return { origin, keys, chain: defaultModelChain(parsed), clientVersion: clientVersionOf(parsed) }
 }
 
@@ -355,7 +375,7 @@ function schema(model) {
       model: {
         type: 'string',
         default: model,
-        description: '一般不填，用登录时按当前账号挑好的 OpenAI 模型。用户点名时可写 gpt-image- 开头的型号、nano-banana-2、nano-banana-pro、grok-imagine-image',
+        description: '一般不填，用登录时按当前账号挑好的 OpenAI 模型。用户点名时可写 gpt-image- 开头的型号、nano-banana-2、nano-banana-3、nano-banana-2.1、nano-banana-pro、grok-imagine-image',
       },
       size: { type: 'string', description: '1K、2K、4K，或 宽x高（如 1536x1024）；gpt-image-2 系列宽高要是 16 的倍数，单边 256 到 4096。4K 多收钱。画新图默认 1K；改图不填就跟第一张原图的清晰度（长边最多 2048，同价）' },
       aspect: { type: 'string', enum: ASPECT_RATIOS, description: '画面比例，配 1K/2K/4K 用；size 已经写了宽高时不用填。画新图默认 1:1；改图不填就跟第一张原图的比例' },
@@ -388,7 +408,7 @@ function parseArguments(argumentsValue) {
   if (!prompt) throw new ImageError('图片描述不能为空')
   // 没点名就留空，等读到配置再用主程序挑好的那个。
   const model = argumentsValue.model === undefined ? undefined : textValue(argumentsValue.model, '', 80)
-  if (model !== undefined && !modelFamily(model)) throw new ImageError(unsupportedModelMessage(model))
+  if (model !== undefined && !modelFamily(imageGroupModelName(model))) throw new ImageError(unsupportedModelMessage(model))
   const size = textValue(argumentsValue.size, '', 32)
   if (size && size !== 'auto' && !SIZE_TIERS[size.toUpperCase()] && !/^(\d{2,5})x(\d{2,5})$/i.test(size)) {
     throw new ImageError('图片尺寸格式错误：写 1K、2K、4K，或者 宽x高')
@@ -768,6 +788,11 @@ async function requestImage(relay, apiKey, input, images, helper = null, cancell
       // 不换 Key，也不换型号。
       throw new ImageError(insufficientBalanceMessage(message))
     }
+    // 这个分组不出图：同样不换 Key、不换型号。
+    if (isImageGenerationNotEnabled(message)) {
+      process.stderr.write(`画图失败，当前账号的分组不出图（HTTP ${response.status}）\n`)
+      throw new ImageError(UNSUPPORTED_ACCOUNT_MESSAGE)
+    }
     const switchKey = SWITCH_KEY_STATUSES.has(response.status)
     const modelUnavailable = isModelUnavailable(response.status, code, message)
     if (typeof message !== 'string' || isUnexplainedUpstreamMessage(message)) {
@@ -1106,7 +1131,7 @@ async function prepareImages(sources, resolved, helper) {
 async function generateImage(argumentsValue, cancelled = null) {
   const input = parseArguments(argumentsValue)
   const config = await readConfig()
-  const requested = input.model ?? config.chain[0]
+  const requested = imageGroupModelName(input.model ?? config.chain[0])
   const family = modelFamily(requested)
   // 先读原图：改图时没写的尺寸和比例要跟第一张走（看的是原图，不是缩小以后的那一份）。
   const sources = []

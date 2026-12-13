@@ -6,15 +6,16 @@
 export type ImageModelFamily = 'gpt-image' | 'gemini-image' | 'images-api' | 'jimeng' | 'grok-image'
 
 const gptImagePattern = /^gpt-image-[a-z0-9][a-z0-9._-]*$/i
-// gpt-image-1.5 没有访问权限（项目权限 403），桌面同样标成不可用、不列；带日期的快照版刻意不列，用不带日期的那个。
-const unlistedGptImagePattern = /^gpt-image-1\.5(?:-|$)|-\d{4}-\d{2}-\d{2}$/i
+// 带日期的快照版刻意不列，用不带日期的那个。
+const unlistedGptImagePattern = /-\d{4}-\d{2}-\d{2}$/i
 const jimengPattern = /^jimeng_[a-z0-9][a-z0-9_]*$/i
 const grokImagePattern = /^grok-imagine-image(?:-[a-z0-9][a-z0-9._-]*)?$/i
 // 名字一看就是视频的不当出图型号（桌面 #1059 同一条）。sora 只认后面跟版本号的：不少中转把出图型号叫 sora_image。
 const videoLikePattern = /^minimax-h\d|(?:^|[-_./])(?:sora-?(?:\d|$)|(?:video|veo|kling|vidu|seedance|hailuo|t2v|i2v)(?:$|[-_./\d]))/i
 // Nano Banana 和新版 Gemini 出图（nano-banana-2、nano-banana-pro、gemini-3-pro-image-preview 这类），桌面照
-// gemini-3.1-flash-image 的接法走。
-const geminiImagePattern = /^(?:nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
+// gemini-3.1-flash-image 的接法走。谷歌 2026-12 起的新款带 gemini- 前缀也叫 Nano Banana（gemini-nano-banana-3、
+// gemini-nano-banana-2.1），xm「图片模型」分组里同一款叫 nano-banana-3、nano-banana-2.1，两种写法都认。
+const geminiImagePattern = /^(?:(?:gemini-)?nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
 // Gemini 2.x 出图和 nano-banana 原版只出 1K。
 const singleResolutionGeminiPattern = /^(?:gemini-[12][.-]|nano-banana$)/i
 // 走 Images 接口、尺寸交给服务定的别家：dall-e、imagen、通义 qwen-image / z-image、万相 t2i、Flux、豆包 seedream。

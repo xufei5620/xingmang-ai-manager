@@ -1,0 +1,222 @@
+/* 设置页 PowerToys SettingsCard 质感、分组标题图标徽章与「已自动保存 ✓」微胶囊。
+   全部色彩与阴影走 tokens.css 语义变量，深浅与高对比度自动适配。 */
+
+[data-page-id='settings'] .v2-business-settings-grid {
+  gap: 28px;
+}
+
+[data-page-id='settings'] .v2-settings-side {
+  gap: 14px;
+}
+
+[data-page-id='settings'] .v2-settings-side .xm-search {
+  height: 34px;
+  border-radius: 9px;
+  border-color: var(--line-2);
+  background: var(--panel-solid);
+  box-shadow: var(--surface-card-shadow);
+}
+
+[data-page-id='settings'] .v2-settings-side .xm-search:hover:not(:focus-within) {
+  border-color: var(--line-3);
+}
+
+[data-page-id='settings'] .v2-business-subnav {
+  gap: 3px;
+}
+
+[data-page-id='settings'] .v2-settings-panel {
+  gap: 14px;
+}
+
+[data-page-id='settings'] .v2-settings-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 30px;
+}
+
+.v2-settings-head-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  corner-shape: squircle;
+  background: var(--soft);
+  box-shadow: inset 0 0 0 1px var(--soft-line);
+  color: var(--gold-tx);
+}
+
+.v2-settings-head-status {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  min-height: 22px;
+}
+
+/* 即时设置切换后在分组标题右侧安静浮现 1.8s 的微胶囊，不推挤布局。 */
+.v2-settings-autosaved {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 99px;
+  background: var(--ok-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 30%, transparent);
+  color: var(--ok-tx);
+  font-size: var(--font-micro);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  animation: v2-settings-autosaved-in var(--motion-fast) var(--ease-spring) both;
+}
+
+.v2-settings-autosaved > svg {
+  flex: none;
+}
+
+@keyframes v2-settings-autosaved-in {
+  from {
+    opacity: 0;
+    transform: translateY(-2px) scale(.95);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* PowerToys SettingsCard 层次：精致卡片边线、微抬感行交互与统一发丝分隔线。 */
+[data-page-id='settings'] .v2-settings-block {
+  gap: 8px;
+}
+
+[data-page-id='settings'] .v2-settings-section {
+  padding: 10px 4px 3px;
+}
+
+[data-page-id='settings'] .v2-settings-section h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-2);
+  font-size: var(--font-small-compact);
+  font-weight: 600;
+  letter-spacing: .01em;
+}
+
+[data-page-id='settings'] .v2-settings-section h3::before {
+  content: '';
+  width: 3px;
+  height: 11px;
+  border-radius: 2px;
+  background: var(--gold);
+  opacity: .75;
+  flex: none;
+}
+
+[data-page-id='settings'] .v2-settings-panel .xm-card {
+  border-color: var(--surface-hairline);
+  box-shadow: var(--surface-card-shadow);
+  transition: border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard);
+}
+
+[data-page-id='settings'] .v2-settings-panel .xm-card:hover {
+  border-color: var(--line-2);
+}
+
+[data-page-id='settings'] .v2-settings-panel .xm-setting-row {
+  padding: 14px 18px;
+  border-top-color: var(--surface-divider);
+  transition: background var(--motion-fast) var(--ease-standard);
+}
+
+[data-page-id='settings'] .v2-settings-panel .xm-setting-row:not(.is-wide):hover {
+  background: color-mix(in srgb, var(--panel-hover) 44%, transparent);
+}
+
+[data-page-id='settings'] .v2-settings-panel .xm-setting-row strong {
+  font-weight: 600;
+  color: var(--text);
+}
+
+[data-page-id='settings'] .v2-settings-panel .xm-setting-row p {
+  margin-top: 3px;
+  color: var(--text-2);
+}
+
+[data-page-id='settings'] .v2-business-subnav button {
+  position: relative;
+  height: 35px;
+  padding: 0 11px;
+  border-radius: 9px;
+  transition:
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard),
+    transform var(--motion-instant) var(--ease-spring);
+}
+
+[data-page-id='settings'] .v2-business-subnav button:hover:not(.is-active) {
+  background: color-mix(in srgb, var(--panel-hover) 62%, transparent);
+}
+
+[data-page-id='settings'] .v2-business-subnav button.is-active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: var(--gold);
+}
+
+[data-page-id='settings'] .v2-business-subnav button:active {
+  transform: scale(var(--press-scale));
+}
+
+@media (max-width: 1060px) {
+  [data-page-id='settings'] .v2-business-settings-grid {
+    grid-template-columns: 172px minmax(0, 1fr);
+    gap: 20px;
+  }
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .v2-settings-autosaved {
+  animation: none;
+}
+
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) [data-page-id='settings'] :is(.xm-card, .xm-setting-row, .v2-business-subnav button) {
+  transition: none;
+  transform: none;
+}
+
+:root:is(.hc, [data-contrast='high']) [data-page-id='settings'] .v2-settings-panel .xm-setting-row:not(.is-wide):hover {
+  background: var(--panel-hover);
+}
+
+:root:is(.hc, [data-contrast='high']) [data-page-id='settings'] .v2-settings-side .xm-search {
+  border-color: var(--line-3);
+  box-shadow: none;
+}
+
+:root:is(.hc, [data-contrast='high']) .v2-settings-autosaved {
+  box-shadow: inset 0 0 0 1px var(--ok);
+}
+
+:root:is(.hc, [data-contrast='high']) .v2-settings-head-icon {
+  box-shadow: inset 0 0 0 1px var(--gold);
+}
+
+@media (forced-colors: active) {
+  .v2-settings-autosaved,
+  .v2-settings-head-icon,
+  .v2-settings-motion-note {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+}

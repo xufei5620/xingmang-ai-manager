@@ -114,6 +114,7 @@ import {
   type WorkflowNode,
   type WorkflowNodeData,
 } from './model'
+import { CanvasTimelineDockHost, type PersistedTimelineSlice } from './components/timeline/CanvasTimelineDockHost'
 import { runWorkflow, type NodeInputs } from './engine/engine'
 import { createHostExecutors } from './engine/executors'
 import { hostBridge } from './host'
@@ -292,7 +293,7 @@ import {
   projectRunRecordToNodes,
   selectNodeCandidate,
 } from './runtime/run-projection'
-import { BookmarkPlus, Building2, ChevronDown, Magnet, Unplug, Crosshair, FolderOpen, Focus, History, Image as ImageIcon, LayoutGrid, ListChecks, Map as MapIcon, MessageSquareText, MoreHorizontal, PanelRight, Play, Plus, Redo2, Search, SlidersHorizontal, Sparkles, Undo2, Video, X } from 'lucide-react'
+import { BookmarkPlus, Building2, ChevronDown, Magnet, Unplug, Crosshair, FolderOpen, Focus, History, Image as ImageIcon, LayoutGrid, ListChecks, Map as MapIcon, MessageSquareText, MoreHorizontal, PanelRight, Play, Plus, Redo2, Search, SlidersHorizontal, Sparkles, Trees, Undo2, Video, X } from 'lucide-react'
 import { canvasNodeDocumentRecord, useCanvasDocument } from './store/use-canvas-document'
 import type { InsertionViewportToken } from './store/insertion-viewport-history'
 import type { CanvasDocumentState, CanvasMediaGroups } from './store/canvas-state'
@@ -1554,6 +1555,24 @@ function CanvasWorkspace({
   const [renamingNode, setRenamingNode] = useState<{ id: string; name: string } | null>(null)
   const [arrangeMenuOpen, setArrangeMenuOpen] = useState(false)
   const [contextMenu, setContextMenu] = useState<CanvasContextMenuState | null>(null)
+  const [timelinePersisted, setTimelinePersisted] = useState<PersistedTimelineSlice>({})
+  const timelinePersistedRef = useRef<PersistedTimelineSlice>({})
+  const [timelineHydrationRevision, setTimelineHydrationRevision] = useState(0)
+  const hydrateWorkflowTimeline = useCallback((workflow: Pick<WorkflowFile, 'sequences' | 'activeSequenceId'> | null | undefined) => {
+    const next: PersistedTimelineSlice = workflow?.sequences?.length
+      ? { sequences: workflow.sequences, ...(workflow.activeSequenceId ? { activeSequenceId: workflow.activeSequenceId } : {}) }
+      : {}
+    timelinePersistedRef.current = next
+    setTimelinePersisted(next)
+    setTimelineHydrationRevision((rev) => rev + 1)
+  }, [])
+  const handleTimelinePersistedChange = useCallback((next: PersistedTimelineSlice) => {
+    const normalized: PersistedTimelineSlice = next.sequences?.length
+      ? { sequences: next.sequences, ...(next.activeSequenceId ? { activeSequenceId: next.activeSequenceId } : {}) }
+      : {}
+    timelinePersistedRef.current = normalized
+    setTimelinePersisted(normalized)
+  }, [])
   const [batchImageRelated, setBatchImageRelated] = useState<{ sources: BatchImageRelatedSource[]; scope: string; preferredCenter?: XYPosition } | null>(null)
   const batchImageRelatedRef = useRef<typeof batchImageRelated>(null)
   const [batchImageRelatedError, setBatchImageRelatedError] = useState<string | undefined>()
@@ -2117,6 +2136,7 @@ function CanvasWorkspace({
       setSelectedDraft(drafts[0] ? { writerId: drafts[0].writerId, revision: drafts[0].revision } : null)
       projectHydrationRef.current = true
       execute({ type: 'replace-document', document: nextDocument, resetHistory: true })
+      hydrateWorkflowTimeline(workflow)
       setDirtyNodeIds(dirtyCanvasNodeIds(workflow.nodes))
       setActiveProject(opened.project)
       setProjects((current) => [opened.project, ...current.filter((project) => project.id !== opened.project.id)])
@@ -6734,7 +6754,7 @@ function CanvasWorkspace({
         const pending = { graph, scope, ...(agentExecution ? { agentExecution } : {}) }
         inspectPendingAgentExecution(pending)
         setPendingCanvasRun(pending)
-        setBanner('请确认运行范围和本次额度风险')
+        setBanner('请确认本次运行的范围和费用')
         return
       } catch (error) {
         setBanner(error instanceof Error ? error.message : String(error))
@@ -7025,7 +7045,7 @@ function CanvasWorkspace({
     const current = readWorkshopSetup(), preflight = current?.setup.preflight
     if (!current?.graph || !current.setup.canReviewRun || !preflight) { setWorkshopSetupError('准备条件已变化，请按最新清单补充后重试'); return }
     if (rejectPendingMedia(preflight) || rejectUnavailableGroups(preflight)) { closeWorkshopSetup(); return }
-    closeWorkshopSetup(); setRunPreflight(preflight); setPendingCanvasRun({ graph: current.graph, scope: preflight.scope }); setBanner('请确认运行范围和本次额度风险')
+    closeWorkshopSetup(); setRunPreflight(preflight); setPendingCanvasRun({ graph: current.graph, scope: preflight.scope }); setBanner('请确认本次运行的范围和费用')
   }, [readWorkshopSetup, rejectPendingMedia, rejectUnavailableGroups, closeWorkshopSetup])
 
   const cancel = () => {
@@ -7047,9 +7067,13 @@ function CanvasWorkspace({
     nodes: nodes.map(toWorkflowNode),
     edges: edges.map(toWorkflowEdge),
     viewport: { ...viewport },
+    ...(typeof timelinePersisted !== 'undefined' && timelinePersisted.sequences?.length ? {
+      sequences: timelinePersisted.sequences,
+      ...(timelinePersisted.activeSequenceId ? { activeSequenceId: timelinePersisted.activeSequenceId } : {}),
+    } : {}),
   })
 
-  const workflowSerialization = useMemo(() => inspectCanvasWorkflowSnapshot(workflowSnapshot(), canvasCapabilities().project), [activeProject?.id, activeProject?.name, nodes, edges, viewport, mediaGroups])
+  const workflowSerialization = useMemo(() => inspectCanvasWorkflowSnapshot(workflowSnapshot(), canvasCapabilities().project), [activeProject?.id, activeProject?.name, nodes, edges, viewport, mediaGroups, timelinePersisted])
   const serializationErrorRef = useRef<string | null>(null)
   const latestBrowserSnapshotRef = useRef<({ project: CanvasStoredProjectSummary } & CanvasWorkflowSnapshot) | null>(null)
   latestBrowserSnapshotRef.current = activeProject ? { project: activeProject, ...workflowSerialization } : null
@@ -7063,7 +7087,17 @@ function CanvasWorkspace({
       const project = latestBrowserSnapshotRef.current?.project
       if (!project || project.id !== activeProjectIdRef.current) throw new Error('当前协作工程尚未核对。')
       const graph = getGraphSnapshot()
-      return serializeWorkflow({ ...createEmptyWorkflow(project.name), mediaGroups: { ...mediaGroupsRef.current }, nodes: graph.nodes.map(toWorkflowNode), edges: graph.edges.map(toWorkflowEdge), viewport: { ...currentReactFlowRef.current.getViewport() } })
+      return serializeWorkflow({
+        ...createEmptyWorkflow(project.name),
+        mediaGroups: { ...mediaGroupsRef.current },
+        nodes: graph.nodes.map(toWorkflowNode),
+        edges: graph.edges.map(toWorkflowEdge),
+        viewport: { ...currentReactFlowRef.current.getViewport() },
+        ...(timelinePersistedRef.current.sequences?.length ? {
+          sequences: timelinePersistedRef.current.sequences,
+          ...(timelinePersistedRef.current.activeSequenceId ? { activeSequenceId: timelinePersistedRef.current.activeSequenceId } : {}),
+        } : {}),
+      })
     },
     selectedNodeIds: () => getGraphSnapshot().nodes.filter((node) => node.selected).map((node) => node.id),
     onState: (state) => {
@@ -7083,6 +7117,7 @@ function CanvasWorkspace({
         cancelInsertionViewportFocus()
         createdNodeFocusRef.current?.cancel()
         documentController.applyRemoteDocument(workflowDocument(workflow))
+        hydrateWorkflowTimeline(workflow)
         setDirtyNodeIds(dirtyCanvasNodeIds(workflow.nodes))
       }
       graphRef.current = getGraphSnapshot()
@@ -7782,6 +7817,7 @@ function CanvasWorkspace({
     lastAutosaveGraphSignatureRef.current = null
     persistBrowserDraft(activeProject, serialization.content, draft.cloudVersion)
     execute({ type: 'replace-document', document, resetHistory: true })
+    hydrateWorkflowTimeline(workflow)
     setDirtyNodeIds(new Set(workflow.nodes.map((node) => node.id)))
     restoreCanvasViewport(document.viewport)
     setAutoSaveState(conflict ? 'failed' : 'pending')
@@ -8330,6 +8366,7 @@ function CanvasWorkspace({
         if (!prepared || !current()) return
         retainCurrentImportDraft()
         execute({ type: 'replace-document', document: prepared.document })
+        hydrateWorkflowTimeline(workflow)
         restoreCanvasViewport(prepared.document.viewport)
         const warnings = [...result.warnings, ...prepared.warnings]
         setBanner(canvasHostKind === 'desktop' ? desktopProjectImportBanner(false, '', warnings) : `已导入工作流${warnings.length ? `；${warnings.join('；')}` : ''}`)
@@ -8398,6 +8435,7 @@ function CanvasWorkspace({
       if (!prepared) return
       retainCurrentImportDraft()
       execute({ type: 'replace-document', document: prepared.document })
+      hydrateWorkflowTimeline(workflow)
       restoreCanvasViewport(prepared.document.viewport)
       const warnings = [...(project?.warnings ?? []), ...prepared.warnings]
       setBanner(warnings.length ? `已打开「${workflow.name}」；${warnings.join('；')}` : `已打开「${workflow.name}」`)
@@ -9029,16 +9067,16 @@ function CanvasWorkspace({
         </div>
         <div className="canvas-toolbar-group canvas-toolbar-actions">
           {canvasCapabilities().features.scenarioTemplates && <>
-            <button type="button" className="canvas-icon-command" title="电商创作：材质、风格与商品视角" aria-label="电商创作" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openCommerceCreation}><ImageIcon size={15} /><span>电商创作</span></button>
-            <button type="button" className="canvas-icon-command" title="室内一键渲染：空间、天气与光线" aria-label="室内渲染" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openInteriorCreation}><Building2 size={15} /><span>室内渲染</span></button>
-            <button type="button" className="canvas-icon-command" title="室外渲染、景观、立面、风格与门头改造" aria-label="室外创作" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openExteriorCreation}><Building2 size={15} /><span>室外创作</span></button>
-            <button type="button" className="canvas-icon-command" title="故事板画风、剧情、输入图片与宫格布局" aria-label="故事板" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openStoryboardCreation}><Video size={15} /><span>故事板</span></button>
+            <button type="button" className="canvas-icon-command canvas-labeled-command" title="电商创作：材质、风格与商品视角" aria-label="电商创作" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openCommerceCreation}><ImageIcon size={15} /><span>电商创作</span></button>
+            <button type="button" className="canvas-icon-command canvas-labeled-command" title="室内一键渲染：空间、天气与光线" aria-label="室内渲染" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openInteriorCreation}><Building2 size={15} /><span>室内渲染</span></button>
+            <button type="button" className="canvas-icon-command canvas-labeled-command" title="室外渲染、景观、立面、风格与门头改造" aria-label="室外创作" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openExteriorCreation}><Trees size={15} /><span>室外创作</span></button>
+            <button type="button" className="canvas-icon-command canvas-labeled-command" title="故事板画风、剧情、输入图片与宫格布局" aria-label="故事板" disabled={!projectCanEdit || running || startingRuns > 0} onClick={openStoryboardCreation}><Video size={15} /><span>故事板</span></button>
           </>}
-          {projectCanRun && agentScope && <button type="button" className={`canvas-icon-command canvas-agent-command${agentOpen ? ' is-active' : ''}`} title="Canvas Agent · 描述需求并规划节点" aria-label="Canvas Agent" aria-pressed={agentOpen} onClick={() => { setFocusMode(false); setMediaConfigOpen(false); setQuickInsert(null); setMoreActionsOpen(false); setAgentOpen((open) => !open) }}><Sparkles size={15} /><span>Agent</span></button>}
+          {projectCanRun && agentScope && <button type="button" className={`canvas-icon-command canvas-labeled-command canvas-agent-command${agentOpen ? ' is-active' : ''}`} title="Canvas Agent · 描述需求并规划节点" aria-label="Canvas Agent" aria-pressed={agentOpen} onClick={() => { setFocusMode(false); setMediaConfigOpen(false); setQuickInsert(null); setMoreActionsOpen(false); setAgentOpen((open) => !open) }}><Sparkles size={15} /><span>Agent</span></button>}
           <button
             ref={quickInsertTriggerRef}
             type="button"
-            className="canvas-icon-command canvas-quick-command"
+            className="canvas-icon-command canvas-labeled-command canvas-quick-command"
             title="快速创建 (Ctrl+K)"
             aria-label="快速创建"
             disabled={!projectCanEdit}
@@ -9409,7 +9447,11 @@ function CanvasWorkspace({
           onDelete={deleteSelection}
         />
         })()}
-        {projectCanEdit && nodes.length === 0 && !quickInsert && <div className={`canvas-empty-state${storageMode === 'cloud' ? ' canvas-web-empty' : ''}`}>
+        {projectCanEdit && nodes.length === 0 && !quickInsert && <div className={`canvas-empty-state${storageMode === 'cloud' ? ' canvas-web-empty' : ' canvas-empty-guided'}`}>
+          {storageMode !== 'cloud' && <>
+            <h2 className="canvas-empty-title">开始创作</h2>
+            <p className="canvas-empty-hint">选择模板并填写画面描述即可生成；也可以新建生成节点，自行连接提示词和素材。</p>
+          </>}
           {storageMode === 'cloud' && <>
             <span className="canvas-web-empty-mark" aria-hidden="true">✳</span>
             <span className="canvas-web-empty-eyebrow">YOUR NEXT IDEA STARTS HERE</span>
@@ -9643,6 +9685,28 @@ function CanvasWorkspace({
         </CanvasInspector>
       )}
       </div>
+      {canvasCapabilities().features.timelineDock && (
+        <CanvasTimelineDockHost
+          projectKey={layerEditorScope}
+          persisted={timelinePersisted}
+          hydrationRevision={timelineHydrationRevision}
+          nodes={nodes}
+          selectedNodeIds={selectedNodeIds}
+          imageModel={mediaGroups.imageModel}
+          videoModel={mediaGroups.videoModel}
+          onPersistedChange={handleTimelinePersistedChange}
+          onLocateNode={locateNode}
+          onAppendDirectorGraph={(directorNodes, directorEdges) => {
+            execute({
+              type: 'add-nodes',
+              nodes: directorNodes.map((entry) => canvasNodeDocumentRecord(toCanvasNode(entry))),
+              edges: directorEdges,
+            })
+            void reactFlow.fitView({ nodes: directorNodes.map((entry) => ({ id: entry.id })), padding: 0.2, duration: 220 })
+          }}
+          onBanner={setBanner}
+        />
+      )}
       <ModelSuggestions />
       {runResultCollectionSession && runResultCollectionSession.runtimeScope === layerEditorScope && projectCanRun && <RunResultCollectionDialog
         key={runResultCollectionSession.runtimeScope}

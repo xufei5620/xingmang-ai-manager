@@ -188,4 +188,14 @@ describe('renderer-v2 list empty states', () => {
     const markup = emptyList({ action: <><button type="button">添加</button><button type="button">看看精选</button></> })
     expect(markup).toContain('<div class="xm-empty-actions"><button type="button">添加</button><button type="button">看看精选</button></div>')
   })
+
+  it('keeps refreshing status visually hidden after rows so reloading does not shift the list', () => {
+    const markup = renderToStaticMarkup(
+      <ListState page="backups" noun="备份" loading error="" count={2} retry={() => undefined}>
+        <div className="xm-list-row">行 1</div>
+      </ListState>,
+    )
+    expect(markup).toContain('<div class="xm-list-row">行 1</div><span class="xm-visually-hidden" role="status" data-testid="backups-refreshing">正在刷新…</span>')
+    expect(markup).not.toContain('<span role="status">正在刷新…</span>')
+  })
 })

@@ -21,6 +21,11 @@ function visibleBounds(element: HTMLElement | null): DOMRect | null {
 // through and goes the moment the pointer leaves (v4 原型 `.rail [data-tip]`).
 export type TooltipPlacement = 'below' | 'right'
 
+// Tooltip 悬停预热与冷却：鼠标快速掠过工具栏不闪现，连续查看相邻图标时立刻衔接；键盘聚焦始终瞬开。
+const tooltipWarmupMs = 360
+const tooltipCooldownMs = 500
+let lastTooltipClosedAt = 0
+
 export function Tooltip({ text, children, testId, placement = 'below' }: BaseProps & { text: string; children: ReactNode; placement?: TooltipPlacement }) {
   const [open, setOpen] = useState(false)
   const [position, setPosition] = useState<CSSProperties>({ visibility: 'hidden' })
@@ -28,8 +33,15 @@ export function Tooltip({ text, children, testId, placement = 'below' }: BasePro
   const panel = useRef<HTMLDivElement>(null)
   const id = useId()
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  function show() { clearTimeout(timer.current); setOpen(true) }
-  function hide() { clearTimeout(timer.current); if (placement === 'right') setOpen(false); else timer.current = setTimeout(() => setOpen(false), 100) }
+  function showNow() { clearTimeout(timer.current); setOpen(true) }
+  function showHover() {
+    clearTimeout(timer.current)
+    const delay = Date.now() - lastTooltipClosedAt < tooltipCooldownMs ? 0 : tooltipWarmupMs
+    if (delay === 0) setOpen(true)
+    else timer.current = setTimeout(() => setOpen(true), delay)
+  }
+  function closeTip() { lastTooltipClosedAt = Date.now(); setOpen(false) }
+  function hide() { clearTimeout(timer.current); if (placement === 'right') closeTip(); else timer.current = setTimeout(closeTip, 100) }
   useEffect(() => () => clearTimeout(timer.current), [])
   useLayoutEffect(() => {
     const element = panel.current
@@ -42,16 +54,17 @@ export function Tooltip({ text, children, testId, placement = 'below' }: BasePro
     const place = () => {
       const rect = visibleBounds(trigger)
       if (!rect) { setOpen(false); return }
-      const panelRect = element.getBoundingClientRect()
+      const panelWidth = element.offsetWidth || element.getBoundingClientRect().width
+      const panelHeight = element.offsetHeight || element.getBoundingClientRect().height
       if (placement === 'right') {
-        const top = Math.max(8, Math.min(rect.top + (rect.height - panelRect.height) / 2, innerHeight - panelRect.height - 8))
-        setPosition({ top, left: Math.max(8, Math.min(rect.right + 10, innerWidth - panelRect.width - 8)), visibility: 'visible' })
+        const top = Math.max(8, Math.min(rect.top + (rect.height - panelHeight) / 2, innerHeight - panelHeight - 8))
+        setPosition({ top, left: Math.max(8, Math.min(rect.right + 10, innerWidth - panelWidth - 8)), visibility: 'visible' })
         return
       }
-      const top = rect.bottom + panelRect.height + 8 < innerHeight ? rect.bottom + 8 : Math.max(8, rect.top - panelRect.height - 8)
-      setPosition({ top, left: Math.max(8, Math.min(rect.left, innerWidth - panelRect.width - 8)), visibility: 'visible' })
+      const top = rect.bottom + panelHeight + 8 < innerHeight ? rect.bottom + 8 : Math.max(8, rect.top - panelHeight - 8)
+      setPosition({ top, left: Math.max(8, Math.min(rect.left, innerWidth - panelWidth - 8)), visibility: 'visible' })
     }
-    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.stopPropagation(); event.preventDefault(); setOpen(false) } }
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.stopPropagation(); event.preventDefault(); closeTip() } }
     place()
     window.addEventListener('scroll', place, true); window.addEventListener('resize', place)
     document.addEventListener('keydown', escape, true)
@@ -62,8 +75,8 @@ export function Tooltip({ text, children, testId, placement = 'below' }: BasePro
       document.removeEventListener('keydown', escape, true)
     }
   }, [open, id, placement])
-  return <span className="xm-tooltip-anchor" ref={anchor} onMouseEnter={show} onMouseLeave={hide} onFocusCapture={show} onBlurCapture={hide} data-testid={testId}>
-    {children}{open && <div id={id} ref={panel} role="tooltip" className="xm-tooltip-panel" data-placement={placement} style={position} onMouseEnter={show} onMouseLeave={hide}>{text}</div>}
+  return <span className="xm-tooltip-anchor" ref={anchor} onMouseEnter={showHover} onMouseLeave={hide} onFocusCapture={showNow} onBlurCapture={hide} data-testid={testId}>
+    {children}{open && <div id={id} ref={panel} role="tooltip" className="xm-tooltip-panel" data-placement={placement} style={position} onMouseEnter={showNow} onMouseLeave={hide}>{text}</div>}
   </span>
 }
 

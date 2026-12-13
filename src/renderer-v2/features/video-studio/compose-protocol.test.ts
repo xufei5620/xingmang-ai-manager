@@ -4,11 +4,15 @@ import {
   addVideoStudioClipBytes,
   maxVideoStudioClipBytes,
   maxVideoStudioMusicBytes,
+  maxVideoStudioStreamChunkBytes,
   maxVideoStudioTotalBytes,
   minVideoStudioTotalBytes,
   parseVideoStudioComposeRequest,
+  parseVideoStudioStreamComposeRequest,
   parseVideoStudioWorkerMessage,
   parseVideoStudioWorkerReply,
+  parseVideoStudioWorkerRpcResponse,
+  parseVideoStudioWorkerStartMessage,
   videoStudioTotalBytesLimit,
 } from './compose-protocol'
 
@@ -183,5 +187,69 @@ describe('video studio compose protocol', () => {
     expect(parseVideoStudioWorkerReply({ kind: 'failed', message: '' })).toBeNull()
     expect(parseVideoStudioWorkerReply({ kind: 'log' })).toBeNull()
     expect(parseVideoStudioWorkerReply('done')).toBeNull()
+  })
+
+  it('parses streaming compose requests, start messages, RPC responses and chunked worker replies', () => {
+    const streamRequest = parseVideoStudioStreamComposeRequest({
+      clips: [{ sourceId: 'clip-1', byteLength: 45 * megabyte, trimStart: 0.5, caption: '片头', extra: true }],
+      options,
+      music: { sourceId: 'music-1', byteLength: 8 * megabyte, gain: 0.4 },
+      clipGain: 0.8,
+      encoding: { container: 'auto', mp4FastStart: 'fragmented', preferWebmWithoutAac: true },
+      maxReadCacheBytes: 2 * megabyte,
+      chunkBytes: 2 * megabyte,
+    })
+    expect(streamRequest).toEqual({
+      clips: [{ sourceId: 'clip-1', byteLength: 45 * megabyte, trimStart: 0.5, trimEnd: undefined, caption: '片头' }],
+      options,
+      music: { sourceId: 'music-1', byteLength: 8 * megabyte, gain: 0.4 },
+      clipGain: 0.8,
+      encoding: { video: undefined, audio: undefined, container: 'auto', mp4FastStart: 'fragmented', preferWebmWithoutAac: true },
+      maxReadCacheBytes: 2 * megabyte,
+      chunkBytes: 2 * megabyte,
+    })
+
+    expect(parseVideoStudioWorkerStartMessage({ kind: 'compose-stream', request: streamRequest }).kind).toBe('compose-stream')
+    expect(() => parseVideoStudioStreamComposeRequest({ clips: [{ sourceId: '../bad' }], options })).toThrow('片段标识无效')
+    expect(() => parseVideoStudioStreamComposeRequest({ clips: [{ sourceId: 'clip-1', byteLength: maxVideoStudioClipBytes + 1 }], options }))
+      .toThrow('单段最大 512 MB')
+    expect(() => parseVideoStudioStreamComposeRequest({ clips: [{ sourceId: 'clip-1' }], options, chunkBytes: maxVideoStudioStreamChunkBytes + 1 }))
+      .toThrow('合成时出现问题')
+
+    // Worker -> main RPC messages & done-stream.
+    const chunkBuf = new ArrayBuffer(1024)
+    expect(parseVideoStudioWorkerReply({ kind: 'read-size', requestId: 1, sourceId: 'clip-1' }))
+      .toEqual({ kind: 'read-size', requestId: 1, sourceId: 'clip-1' })
+    expect(parseVideoStudioWorkerReply({ kind: 'read-chunk', requestId: 2, sourceId: 'clip-1', start: 0, end: maxVideoStudioStreamChunkBytes }))
+      .toEqual({ kind: 'read-chunk', requestId: 2, sourceId: 'clip-1', start: 0, end: maxVideoStudioStreamChunkBytes })
+    expect(parseVideoStudioWorkerReply({ kind: 'read-chunk', requestId: 2, sourceId: 'clip-1', start: 0, end: maxVideoStudioStreamChunkBytes + 1 })).toBeNull()
+    expect(parseVideoStudioWorkerReply({ kind: 'write-chunk', requestId: 3, position: 64, data: chunkBuf }))
+      .toEqual({ kind: 'write-chunk', requestId: 3, position: 64, data: chunkBuf })
+    expect(parseVideoStudioWorkerReply({ kind: 'write-chunk', requestId: 3, position: -1, data: chunkBuf })).toBeNull()
+    expect(parseVideoStudioWorkerReply({ kind: 'write-chunk', requestId: 3, position: 0, data: new ArrayBuffer(0) })).toBeNull()
+    const streamResult = {
+      mimeType: 'video/mp4',
+      container: 'mp4' as const,
+      videoCodec: 'avc' as const,
+      audioCodec: 'aac' as const,
+      width: 1280,
+      height: 720,
+      duration: 12,
+      totalBytesWritten: 4096,
+    }
+    expect(parseVideoStudioWorkerReply({ kind: 'done-stream', result: { ...streamResult, extra: 1 } }))
+      .toEqual({ kind: 'done-stream', result: streamResult })
+
+    // Main -> worker RPC responses.
+    expect(parseVideoStudioWorkerRpcResponse({ kind: 'read-size-result', requestId: 1, byteLength: 9000 }))
+      .toEqual({ kind: 'read-size-result', requestId: 1, byteLength: 9000 })
+    expect(parseVideoStudioWorkerRpcResponse({ kind: 'read-chunk-result', requestId: 2, data: chunkBuf }))
+      .toEqual({ kind: 'read-chunk-result', requestId: 2, data: chunkBuf })
+    expect(parseVideoStudioWorkerRpcResponse({ kind: 'write-chunk-ok', requestId: 3 }))
+      .toEqual({ kind: 'write-chunk-ok', requestId: 3 })
+    expect(parseVideoStudioWorkerRpcResponse({ kind: 'rpc-error', requestId: 4, message: '读取失败' }))
+      .toEqual({ kind: 'rpc-error', requestId: 4, message: '读取失败' })
+    expect(parseVideoStudioWorkerRpcResponse({ kind: 'read-chunk-result', requestId: 2, data: new ArrayBuffer(0) })).toBeNull()
+    expect(parseVideoStudioWorkerRpcResponse({ kind: 'read-size-result', requestId: 1, byteLength: 0 })).toBeNull()
   })
 })

@@ -33,6 +33,10 @@ export interface CanvasHostFeatures {
   fileDownload?: boolean
   /** Added after desktop v1: the menu paste reads the system clipboard. */
   clipboardRead?: boolean
+  /** Phase 4: bottom three-state timeline editing dock inside the canvas window. */
+  timelineDock?: boolean
+  /** Phase 4: local streaming media range read and atomic local export bridge. */
+  localCompose?: boolean
 }
 
 export type CanvasHostFeature = keyof CanvasHostFeatures
@@ -52,7 +56,7 @@ export interface CanvasHostCapabilities {
   promptPresetNameMaxLength: number
   imageResolutions: {
     byModel: Readonly<Record<string, readonly CanvasCapabilityImageResolution[]>>
-    /** Any other gpt-image-* model the account lists, except gpt-image-1.5. */
+    /** Any other gpt-image-* model the account lists. */
     otherGptImage: readonly CanvasCapabilityImageResolution[]
     /** Every other model. Left out, it is 1K: the host sends no resolution at all. */
     otherModels?: readonly CanvasCapabilityImageResolution[]
@@ -115,7 +119,7 @@ export interface CanvasCapabilityProfile {
 const featureNames: readonly CanvasHostFeature[] = [
   'quote', 'accountSummary', 'imageEditMask', 'textGenerate', 'textWebSearch', 'imageTools', 'frameExtract',
   'scenarioTemplates', 'routerStrategy', 'generateAudio', 'referenceOrder', 'cloud', 'agentExecution', 'byteUpload',
-  'promptPresetGroups', 'fileDownload', 'clipboardRead',
+  'promptPresetGroups', 'fileDownload', 'clipboardRead', 'timelineDock', 'localCompose',
 ]
 
 const imageResolutionValues: readonly CanvasCapabilityImageResolution[] = ['1K', '2K', '4K']
@@ -160,7 +164,6 @@ export const v2EquivalentCapabilities: CanvasCapabilityProfile = freezeProfile({
     byModel: new Map([
       ['gpt-image-2', imageResolutionValues],
       ['gemini-3.1-flash-image', imageResolutionValues],
-      ['gpt-image-1', ['1K']],
       ['jimeng_high_aes_general_v21_L', ['1K']],
       ['grok-imagine-image', ['1K']],
       ['grok-imagine-image-2.0', ['1K']],
@@ -338,6 +341,6 @@ export function canvasImageModelResolutions(model: string, profile: CanvasCapabi
     ?? [...profile.imageResolutions.byModel].find(([id]) => id.toLowerCase() === name.toLowerCase())?.[1]
   if (listed) return listed
   const lower = name.toLowerCase()
-  if (lower.startsWith('gpt-image-') && !lower.startsWith('gpt-image-1.5')) return profile.imageResolutions.otherGptImage
+  if (lower.startsWith('gpt-image-')) return profile.imageResolutions.otherGptImage
   return profile.imageResolutions.otherModels
 }

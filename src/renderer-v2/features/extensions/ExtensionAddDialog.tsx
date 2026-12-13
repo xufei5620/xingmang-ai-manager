@@ -425,16 +425,24 @@ export function ExtensionAddDialog({
           value={source}
           onChange={(event) => setSource(event.target.value)}
           placeholder={
-            kind === 'mcp' && form === 'add'
-              ? transport === 'http'
-                ? 'https://example.com/mcp'
-                : '比如：从提供方说明里复制的启动命令'
-              : undefined
+            form === 'market'
+              ? '例如：owner/repo 或插件市场仓库地址'
+              : kind === 'mcp' && form === 'add'
+                ? transport === 'http'
+                  ? 'https://example.com/mcp'
+                  : '比如：从提供方说明里复制的启动命令'
+                : kind === 'plugin' && form === 'add'
+                  ? '例如：owner/repo 或插件名@市场名'
+                  : undefined
           }
           hint={
-            kind === 'mcp' && form === 'add' && transport === 'stdio' && launchCommandSplitsArguments(source)
-              ? '已自动拆分后续参数'
-              : undefined
+            form === 'market'
+              ? '填写 GitHub 仓库（如 owner/repo）或完整市场链接，添加后即可在列表中浏览并安装插件。'
+              : kind === 'mcp' && form === 'add' && transport === 'stdio' && launchCommandSplitsArguments(source)
+                ? '已自动拆分后续参数'
+                : kind === 'plugin' && form === 'add'
+                  ? '按插件作者提供的名称、标识或仓库地址填写。'
+                  : undefined
           }
           mono
           testId={`${page}-source`}

@@ -1,8 +1,20 @@
-/* 「插件」页（0.2.25 精选、外接工具、技能、插件合成一页）和它的几个对话框。旧四页删了，这里只留合并页还在用的。 */
+/* 「插件」页（0.2.25 精选、外接工具、技能、插件合成一页）和它的几个对话框。废除 236px 常驻二级侧栏，收口到顶部紧凑分段栏。 */
 
-/* 「自定义连接」里收起来的附加参数、附加设置。 */
-.v2-ext-more { display: grid; gap: 10px; }
-.v2-ext-more > summary { cursor: pointer; color: var(--text-2); font-size: var(--font-small); }
+/* 「自定义连接」与「技术细节」里收起来的折叠块：替换丑陋原生实心三角为克制旋转箭头。 */
+.v2-ext-more,
+.v2-curated-tech { display: grid; gap: 10px; }
+.v2-ext-more > summary,
+.v2-curated-tech > summary { display: inline-flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; color: var(--text-2); font-size: var(--font-small); font-weight: 500; user-select: none; }
+.v2-ext-more > summary::-webkit-details-marker,
+.v2-curated-tech > summary::-webkit-details-marker { display: none; }
+.v2-ext-more > summary::before,
+.v2-curated-tech > summary::before { content: ''; width: 5px; height: 5px; margin-left: 2px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform var(--motion-fast) var(--ease-standard); flex: none; }
+.v2-ext-more[open] > summary::before,
+.v2-curated-tech[open] > summary::before { transform: rotate(45deg); }
+.v2-ext-more > summary:hover,
+.v2-curated-tech > summary:hover { color: var(--text); }
+.v2-ext-more > summary:focus-visible,
+.v2-curated-tech > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 4px; }
 
 /* 「给这些工具用」：一排可按下的小块，点不了的灰着并写明为什么。 */
 .v2-ext-tool-picker { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -15,46 +27,55 @@
 .v2-ext-tool-picker button[aria-pressed="true"] .v2-ext-tool-picker-check { background: var(--gold); box-shadow: none; color: var(--pri-tx); }
 .v2-ext-tool-picker-note { font-size: 11.5px; color: var(--text-3); }
 
-/* 「插件」页（扩展合并方案第二版）：左边一窄栏，右边内容最宽 820 居中，版式照 GPT 桌面端插件页。 */
-.v2-hub { display: grid; grid-template-columns: 236px minmax(0, 1fr); height: 100%; min-height: 0; }
-.v2-hub-side { display: flex; flex-direction: column; gap: 1px; min-height: 0; padding: 18px 10px; overflow: auto; border-right: 1px solid var(--line); }
-.v2-hub-nav { display: flex; flex-direction: column; gap: 1px; }
-.v2-hub-nav button, .v2-hub-installed button { display: flex; align-items: center; gap: 9px; width: 100%; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--text-2); font: inherit; text-align: left; cursor: pointer; }
-.v2-hub-nav button { height: 34px; font-size: 13.5px; }
-.v2-hub-nav button:hover, .v2-hub-installed button:hover { background: var(--panel-hover); color: var(--text); }
-.v2-hub-nav button.is-on { background: var(--nav-on); color: var(--text); font-weight: 600; box-shadow: var(--nav-on-sh); }
-.v2-hub-side-label { display: flex; justify-content: space-between; padding: 16px 10px 6px; color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums; }
-.v2-hub-installed { display: flex; flex-direction: column; gap: 1px; margin: 0; padding: 0; list-style: none; }
-.v2-hub-installed button { height: 32px; font-size: 13px; }
-.v2-hub-installed button.is-on { background: var(--panel-hover); color: var(--text); }
-.v2-hub-installed .xm-plugin-icon { border-radius: 5px; box-shadow: none; background: transparent; }
-.v2-hub-installed .xm-plugin-icon.is-image { background: var(--surface-logo-tile); }
-.v2-hub-installed-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.v2-hub-warn { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
-.v2-hub-side-empty { margin: 0; padding: 4px 10px; color: var(--text-3); font-size: 12.5px; }
-.v2-hub-main { min-height: 0; overflow: auto; container-type: inline-size; padding: 30px max(28px, calc((100% - 820px) / 2)) 40px; }
+/* 「插件」页：单列全宽，顶部收口「插件 / 技能 / 推荐 / 自己加的 / 已安装(N)」，1280 窄屏双列简介充分舒展。 */
+.v2-hub { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.v2-hub-main { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; padding: 24px max(28px, calc((100% - 960px) / 2)) 40px; }
 .v2-hub-inner { display: flex; flex-direction: column; gap: 0; }
 .v2-hub-inner > .xm-notice { margin-bottom: 14px; }
 .v2-hub-head { display: flex; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
 .v2-hub-head-copy { flex: 1; min-width: 200px; }
-.v2-hub-head h1 { margin: 0; color: var(--text); font-size: 26px; font-weight: 700; line-height: 34px; }
-.v2-hub-head p { margin: 4px 0 0; color: var(--text-2); font-size: 13.5px; }
-.v2-hub-tools { display: flex; align-items: center; gap: 8px; }
+.v2-hub-head h1 { margin: 0; color: var(--text); font-size: 24px; font-weight: 700; line-height: 32px; }
+.v2-hub-head p { margin: 3px 0 0; color: var(--text-2); font-size: 13px; }
+.v2-hub-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .v2-hub-tools .xm-search { width: 200px; }
-.v2-hub-tabs { display: flex; gap: 6px; margin: 22px 0 6px; }
-.v2-hub-tabs button { display: inline-flex; align-items: center; height: 32px; padding: 0 16px; border: 0; border-radius: 16px; background: transparent; color: var(--text-2); font: inherit; font-size: 13px; cursor: pointer; }
-.v2-hub-tabs button:hover { color: var(--text); }
-.v2-hub-tabs button.is-on { background: var(--panel-hover); color: var(--text); font-weight: 600; box-shadow: inset 0 0 0 1px var(--line); }
+
+/* 顶部统一分段切换栏 + 紧凑已安装横向条。 */
+.v2-hub-top { display: flex; flex-direction: column; gap: 10px; margin: 16px 0 4px; padding-bottom: 12px; border-bottom: 1px solid var(--surface-divider); }
+.v2-hub-topbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 12px; }
+.v2-hub-nav { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; corner-shape: squircle; background: var(--panel-2); }
+.v2-hub-nav button { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border: 0; border-radius: 7px; corner-shape: squircle; background: transparent; color: var(--text-2); font: inherit; font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard); }
+.v2-hub-nav button:hover { color: var(--text); }
+.v2-hub-nav button.is-on { background: var(--seg-on); color: var(--text); font-weight: 600; box-shadow: var(--control-segment-shadow); }
+.v2-hub-nav button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.v2-hub-tabs { margin: 0; }
+.v2-hub-tabs .xm-tabs.xm-tabs-pill { padding: 3px; border-radius: 10px; }
+.v2-hub-tabs .xm-tabs.xm-tabs-pill button { height: 30px; font-size: 13px; }
+.v2-hub-tabs .xm-tabs.xm-tabs-pill > .xm-choice-indicator { top: 3px; bottom: 3px; }
+.v2-hub-installed-meta { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; min-width: 0; }
+.v2-hub-side-label { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 99px; background: var(--panel-2); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-2); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.v2-hub-count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 99px; background: var(--soft); color: var(--soft-tx); font-size: 11.5px; font-weight: 600; }
+.v2-hub-side-empty { margin: 0; color: var(--text-3); font-size: 12px; white-space: nowrap; }
+.v2-hub-installed { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; margin: 0; padding: 2px 0; list-style: none; overflow-x: auto; scrollbar-width: thin; }
+.v2-hub-installed li { flex: none; }
+.v2-hub-installed button { display: inline-flex; align-items: center; gap: 7px; height: 32px; max-width: 240px; padding: 0 10px 0 8px; border: 1px solid var(--line); border-radius: 9px; corner-shape: squircle; background: var(--panel); color: var(--text-2); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard); }
+.v2-hub-installed button:hover { background: var(--panel-hover); border-color: var(--line-2); color: var(--text); }
+.v2-hub-installed button.is-on { background: var(--soft); border-color: var(--soft-line); color: var(--text); font-weight: 600; }
+.v2-hub-installed button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.v2-hub-installed .xm-plugin-icon { border-radius: 5px; box-shadow: none; background: transparent; }
+.v2-hub-installed .xm-plugin-icon.is-image { background: var(--surface-logo-tile); }
+.v2-hub-installed-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v2-hub-warn { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
+
 .v2-hub-list { display: flex; flex-direction: column; }
-.v2-hub-section { margin-top: 22px; }
-.v2-hub-section > h2 { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin: 0 0 6px; color: var(--text); font-size: 15px; font-weight: 650; }
+.v2-hub-section { margin-top: 20px; }
+.v2-hub-section > h2 { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin: 0 0 8px; color: var(--text); font-size: 15px; font-weight: 650; }
 .v2-hub-section > h2 > button { display: inline-flex; align-items: center; gap: 4px; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
 .v2-hub-section > h2 svg { color: var(--text-3); }
 .v2-hub-section > h2 small { color: var(--text-3); font-size: 12px; font-weight: 400; }
 .v2-hub-section > .xm-notice { margin: 6px 0 10px; }
-.v2-hub-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 20px; row-gap: 2px; }
+.v2-hub-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 18px; row-gap: 4px; }
 .v2-hub-grid-top { margin-top: 16px; }
-.v2-hub-row { display: flex; align-items: center; gap: 4px; min-width: 0; padding-right: 6px; border-radius: 12px; transition: background var(--duration-fast) var(--ease-standard); }
+.v2-hub-row { display: flex; align-items: center; gap: 8px; min-width: 0; padding-right: 10px; border-radius: 12px; transition: background var(--duration-fast) var(--ease-standard); }
 .v2-hub-row:hover, .v2-hub-row:focus-within { background: var(--panel-hover); }
 .v2-hub-row-open { display: flex; flex: 1; align-items: center; gap: 12px; min-width: 0; padding: 10px; border: 0; border-radius: 12px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .v2-hub-row-main { flex: 1; min-width: 0; }
@@ -67,18 +88,26 @@
 .v2-hub-mark.is-na { opacity: .3; }
 .v2-hub-act { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 8px; color: var(--text-2); }
 span.v2-hub-act { color: var(--text-3); }
+.v2-hub-install-btn { display: inline-flex; flex: none; align-items: center; justify-content: center; height: 28px; padding: 0 11px; border: 1px solid var(--btn-2-line); border-radius: 7px; corner-shape: squircle; background: var(--btn-2-bg); color: var(--text); font: inherit; font-size: 12.5px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
+.v2-hub-install-btn:hover:not(:disabled) { background: var(--btn-2-hover); border-color: var(--btn-2-line-hover); }
+.v2-hub-install-btn:active:not(:disabled) { transform: scale(var(--press-scale)); }
+.v2-hub-install-btn:disabled { opacity: .45; cursor: not-allowed; }
+.v2-hub-install-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .v2-hub-note { margin: 18px 10px 0; color: var(--text-3); font-size: 12px; line-height: 1.6; }
 .v2-hub-link, .v2-hub-inline-link { padding: 0; border: 0; background: transparent; color: var(--text-2); font: inherit; cursor: pointer; }
 .v2-hub-link { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; margin: 10px 10px 0; font-size: 12.5px; }
 .v2-hub-link:hover, .v2-hub-inline-link:hover { color: var(--text); text-decoration: underline; }
 .v2-hub-inline-link { text-decoration: underline; text-underline-offset: 2px; }
-.v2-hub-empty { margin: 16px 10px 0; color: var(--text-3); font-size: 13px; line-height: 1.6; }
+.v2-hub-empty-card { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; margin-top: 20px; padding: 36px 24px; border: 1px dashed var(--line-2); border-radius: 14px; corner-shape: squircle; background: var(--panel); text-align: center; }
+.v2-hub-empty-icon { display: inline-grid; place-items: center; width: 42px; height: 42px; border-radius: 12px; background: var(--panel-2); color: var(--text-2); box-shadow: inset 0 0 0 1px var(--line); }
+.v2-hub-empty { margin: 0; max-width: 460px; color: var(--text-2); font-size: 13px; line-height: 1.6; }
+.v2-hub-empty-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 4px; }
 .v2-hub-missing { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 6px 0 10px; padding: 12px 14px; border-radius: 12px; background: var(--panel); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-2); font-size: 13px; }
 .v2-hub-missing > span { flex: 1; min-width: 180px; }
 .v2-hub-markets { display: flex; flex-direction: column; gap: 2px; }
 .v2-hub-market { display: flex; align-items: center; gap: 12px; padding: 10px; border-radius: 12px; }
 .v2-hub-market:hover { background: var(--panel-hover); }
-.v2-hub-back { display: inline-flex; align-items: center; gap: 2px; align-self: flex-start; margin-bottom: 14px; padding: 0; border: 0; background: transparent; color: var(--text-2); font: inherit; font-size: 13px; cursor: pointer; }
+.v2-hub-back { display: inline-flex; align-items: center; gap: 2px; align-self: flex-start; margin: 12px 0 14px; padding: 0; border: 0; background: transparent; color: var(--text-2); font: inherit; font-size: 13px; cursor: pointer; }
 .v2-hub-back:hover { color: var(--text); }
 .v2-hub-detail { display: flex; flex-direction: column; }
 .v2-hub-detail-head { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
@@ -102,11 +131,23 @@ span.v2-hub-act { color: var(--text-3); }
 .v2-hub-about p:last-child { margin-bottom: 0; }
 .v2-hub-about .v2-business-kv { margin: 6px 0 10px; }
 .v2-hub-remove { margin-top: 18px; }
+
+/* 安装与添加对话框：简洁引导语 + 紧凑折叠技术细节，保 1280 视口下工具选择完整可见。 */
+.v2-hub-dialog-lead { margin: 0; color: var(--text-2); font-size: var(--font-small); line-height: 1.55; }
+.v2-curated-details { display: flex; flex-direction: column; gap: 8px; }
+.v2-curated-summary { margin: 0; color: var(--text); font-size: 13.5px; line-height: 1.55; }
+.v2-curated-kv { gap: 6px 12px; margin: 0; font-size: 12.5px; }
+.v2-curated-tech { gap: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel-2); }
+.v2-curated-tech > summary { font-size: 12px; color: var(--text-3); }
+.v2-curated-tech-kv { gap: 4px 10px; margin: 0; font-size: 12px; grid-template-columns: minmax(0, 1fr); }
+.v2-curated-tech-kv dt { font-size: 11.5px; }
+.v2-curated-note { margin: 0; color: var(--text-3); font-size: 12px; line-height: 1.5; }
+
 /* 安装框里「装到哪里」：一家一行，能勾的整行是一颗按钮，不能勾的灰着写为什么。 */
 .v2-hub-picker { display: flex; flex-direction: column; overflow: hidden; border-radius: 10px; box-shadow: inset 0 0 0 1px var(--line); }
 .v2-hub-picker-row { display: flex; align-items: center; gap: 10px; padding-right: 12px; }
 .v2-hub-picker-row + .v2-hub-picker-row { border-top: 1px solid var(--line); }
-.v2-hub-picker-row > button { display: flex; flex: 1; align-items: center; gap: 10px; min-width: 0; padding: 11px 12px; border: 0; background: transparent; color: var(--text-2); font: inherit; text-align: left; cursor: pointer; }
+.v2-hub-picker-row > button { display: flex; flex: 1; align-items: center; gap: 10px; min-width: 0; padding: 9px 12px; border: 0; background: transparent; color: var(--text-2); font: inherit; text-align: left; cursor: pointer; }
 .v2-hub-picker-row > button:hover:not(:disabled) { background: var(--panel-hover); }
 .v2-hub-picker-row > button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .v2-hub-picker-row > button:disabled { cursor: default; }
@@ -116,10 +157,11 @@ span.v2-hub-act { color: var(--text-3); }
 .v2-hub-picker-text strong { color: var(--text); font-size: 13.5px; font-weight: 600; }
 .v2-hub-picker-text small { color: var(--text-3); font-size: 12px; }
 .v2-hub-picker-text .v2-hub-picker-note { color: var(--text-2); }
-/* 右边那一栏窄到放不下两列时一行一条：跟着这一栏自己的宽度走，不加窗口断点（窗口只有 1280 / 660 两个断点）。 */
-@container (max-width: 600px) {
+/* 内容区窄到放不下两列时自动切单列：跟着自身容器宽度走，不加窗口断点。 */
+@container (max-width: 680px) {
   .v2-hub-grid { grid-template-columns: minmax(0, 1fr); }
   .v2-hub-tools .xm-search { width: 160px; }
+  .v2-hub-installed-meta { margin-left: 0; }
 }
 .v2-hub-path-row { display: flex; align-items: flex-end; gap: 8px; }
 .v2-hub-path-row > .xm-field { flex: 1; min-width: 0; }

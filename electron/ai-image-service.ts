@@ -1,7 +1,9 @@
 import {
   AI_CHAT_ENDPOINTS,
+  buildGeminiImageEditRequest,
   buildImageGenerationRequest,
   resolveAiModelCapability,
+  type GeminiImageGenerationRequestBody,
   type ImageQuality,
   type ImageResolution,
 } from './ai-chat-protocol'
@@ -9,7 +11,8 @@ import {
   BoundedOperationQueue,
   type BoundedOperationHandle,
 } from './bounded-operation-queue'
-import { AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE, AI_IMAGE_KEPT_UNSAVED_ERROR_CODE, describeAiAssetDownloadFailure, inspectAiImage, type AiAssetDownloadFailureDetail } from './ai-asset-store'
+import { AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE, AI_IMAGE_KEPT_UNSAVED_ERROR_CODE, describeAiAssetDownloadFailure, inspectAiImage, type AiAssetDownloadFailureDetail, type AiRemoteDownloadOptions } from './ai-asset-store'
+import { imageEditMaskUnsupportedMessage } from './ai-image-model-catalog'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { readBoundedResponseBytes } from './bounded-response'
 import type { ChatCredentialCoordinator } from './chat-credential-coordinator'
@@ -53,7 +56,7 @@ export interface AiImageAssetWriter {
   /** 发请求前试写一次保存位置；写不进就在扣费之前停下（见 AiAssetStore.assertWritable）。 */
   assertWritable?(userId: number, projectId?: string): Promise<void>
   storeBase64(userId: number, value: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }): Promise<GeneratedAiAsset>
-  storeRemoteUrl(userId: number, url: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }): Promise<GeneratedAiAsset>
+  storeRemoteUrl(userId: number, url: string, metadata?: { revisedPrompt?: string; projectId?: string; prompt?: string }, downloadOptions?: AiRemoteDownloadOptions): Promise<GeneratedAiAsset>
   readOwned(userId: number, assetId: string, projectId?: string): Promise<{ asset: GeneratedAiAsset; bytes: Buffer }>
   /** 给刚存好的图追加一个标签，客户自己加的不动。只有画布那份实现。 */
   addTag?(userId: number, assetIds: readonly string[], tag: string, projectId?: string): Promise<void>
@@ -352,7 +355,7 @@ export function createAiImageService(options: {
   /**
    * 画布那份打开：停止、关窗、换号时，已经发出去的请求不掐断，照样收完、存进付钱的那个账号并打上
    * 标签，钱扣了图不丢（#1394 第 6 条）。还没发出去的照旧取消，原来的总超时照旧算。
-   * AI 对话页那份不开，停止照旧掐断。
+   * AI 对话页那份 2026-12-09 起也开（yoyo 同意「停了也收图」），收完的图只进作品库，不回填那条回复。
    */
   finishDispatchedAfterStop?: boolean
   onFinishedAfterStop?(outcome: AiImageAfterStopOutcome): void
@@ -360,6 +363,11 @@ export function createAiImageService(options: {
   onRemoteDownloadFailed?(entry: AiImageDownloadFailureLog): void
   /** 测试用：记着的链接到没到期按它算。 */
   now?: () => number
+  /**
+   * 走对话接口发的参考图（Gemini）发出去之前先缩一缩，交回要发的字节（生产里是 ai-chat-attachments.ts 的
+   * prepareImageReference）。不给就原样发。改图接口那条路不经过它。
+   */
+  prepareReference?(bytes: Buffer): Buffer
 }) {
   const baseUrl = new URL(options.baseUrl)
   if (baseUrl.protocol !== 'https:' || baseUrl.username || baseUrl.password) {
@@ -594,10 +602,17 @@ export function createAiImageService(options: {
     progress?: AiOperationProgressObserver,
   ): Promise<GeneratedAiAsset[]> {
     const capability = resolveAiModelCapability(input.model)
-    if (capability.kind !== 'image' || !capability.supportsEdits) {
+    if (capability.kind !== 'image') {
+      throw new Error('当前模型不支持图片编辑，请换用支持编辑的图像模型')
+    }
+    if (input.mask && !capability.supportsMask) {
+      throw new Error(imageEditMaskUnsupportedMessage)
+    }
+    if (!capability.supportsEdits) {
       throw new Error('当前模型不支持图片编辑，请换用支持编辑的图像模型')
     }
     const fields = buildImageGenerationRequest(input)
+    if ('messages' in fields) return editThroughChat(senderId, input, fields, progress)
     if (!('prompt' in fields) || !('n' in fields)) {
       throw new Error('当前模型不支持 Images API 图片编辑')
     }
@@ -647,6 +662,50 @@ export function createAiImageService(options: {
           Authorization: `Bearer ${credential.apiKey}`,
         },
         body: form,
+        redirect: 'error',
+        signal,
+      })
+    }, progress)
+  }
+
+  // Gemini: the relay's edits endpoint does not take it, so the references
+  // ride along in the same chat request its pictures are drawn with. They are
+  // read here, for the account the credential names, exactly like the
+  // multipart path; the renderer only ever named them by id.
+  async function editThroughChat(
+    senderId: number,
+    input: AiImageEditInput,
+    fields: GeminiImageGenerationRequestBody,
+    progress?: AiOperationProgressObserver,
+  ): Promise<GeneratedAiAsset[]> {
+    const sourceAssetIds = requiredSourceAssetIds(input.sourceAssetIds)
+    if (input.mask) throw new Error(imageEditMaskUnsupportedMessage)
+    return runImageOperation(senderId, input, async (credential, signal, markDispatched) => {
+      const references: string[] = []
+      let sourceBytes = 0
+      for (const assetId of sourceAssetIds) {
+        const source = input.projectId
+          ? await options.assets.readOwned(credential.userId, assetId, input.projectId)
+          : await options.assets.readOwned(credential.userId, assetId)
+        sourceBytes += source.bytes.byteLength
+        if (sourceBytes > MAXIMUM_EDIT_SOURCE_BYTES) throw new Error('图片编辑参考图总大小超过 64 MB 安全上限')
+        if (signal.aborted) throw signal.reason
+        const bytes = options.prepareReference ? options.prepareReference(source.bytes) : source.bytes
+        // The type the bytes actually are, not the one on record: shrinking
+        // may have turned a PNG into a JPEG.
+        references.push(`data:${inspectAiImage(bytes).mimeType};base64,${bytes.toString('base64')}`)
+      }
+      const body = buildGeminiImageEditRequest(fields, references)
+      if (signal.aborted) throw signal.reason
+      markDispatched()
+      return fetchImpl(new URL(AI_CHAT_ENDPOINTS.chatCompletions, baseUrl), {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${credential.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
         redirect: 'error',
         signal,
       })
@@ -705,7 +764,9 @@ export function createAiImageService(options: {
     while (held.entries.length > 0) {
       const [entry] = held.entries
       try {
-        held.recovered.push(await options.assets.storeRemoteUrl(held.userId, entry.url, entry.metadata))
+        // 客户点的「重新下载」只要一次：出图那一轮已经隔着停顿再要过，现在还是 404 多半是链接过期了，
+        // 再自动等 2、5、10、20 秒只是让客户对着转圈白等 37 秒，最后还是同一句「已过期」。没下成客户可以再点。
+        held.recovered.push(await options.assets.storeRemoteUrl(held.userId, entry.url, entry.metadata, { retry: false }))
         held.entries.shift()
       } catch (error) {
         if (isAssetDownloadError(error)) {

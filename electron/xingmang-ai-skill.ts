@@ -5,9 +5,10 @@ import { IMAGE_SKILL_GROUP_NAMES } from './ai-chat-protocol'
 import { cliCatalog, managedCliKeyProfiles, providerIds, type ProviderId } from './catalog'
 import { resolveManagedCliGroup, resolveMappedGroup, type AccountGroupHints } from './managed-cli-groups'
 import { sameManagedSkillKey, type ManagedSkillKeys, type StoredManagedCliKey } from './managed-cli-key-store'
-import type { NewApiKnownCliKey } from './new-api-client'
+import { NewApiSessionChangedError, type NewApiKnownCliKey } from './new-api-client'
+import { RealmAccountError } from './realm-account'
 import type { RelayBackendClient } from './relay-backend'
-import { relayProviderBaseUrlEquals, relaySiteEndpointIdForBaseUrl } from './relay-sites'
+import { relayProviderBaseUrlEquals, relaySiteEndpointChoices, relaySiteEndpointIdForBaseUrl } from './relay-sites'
 import { rewriteJsonStrings } from './tool-route-rewrite'
 import { editTomlArrayTableText, mutateCodexConfigToml } from './codex-config-toml'
 import { syncCodexImagegenForAccount } from './codex-builtin-imagegen'
@@ -113,6 +114,11 @@ export interface XingmangAiSkillConfig {
    * 哪个脚本、哪一版发的。缺省 = 老版本写的配置，脚本写 unknown。
    */
   clientVersion?: string
+  /**
+   * 当前账号在站上没有能出图的分组（只有历史账号会写）。两个画图脚本见到它就直接说「当前账号暂不支持」，
+   * 不再叫客户去登录：他明明登着。这时配置里一把 Key 都没有。缺省 = 照旧按 Key 判断。
+   */
+  unsupported?: boolean
 }
 
 export interface XingmangAiSkillInstallResult {
@@ -152,6 +158,11 @@ export interface XingmangAiSkillSyncResult {
   imageMcpRegistered?: ProviderId[]
   /** 同 XingmangAiSkillInstallResult.staleCopies；不算进 directoryWarnings（那里只放没做成的事）。缺省 = 没有。 */
   staleCopies?: XingmangAiSkillStaleCopy[]
+  /**
+   * 当前账号在站上没有能出图的分组，技能配置写成了「暂不支持」（只有历史账号）。这不是出错：首页不提，
+   * 客户在 AI 工具里叫它画图时由脚本说。缺省 = 不是这种情况。
+   */
+  unsupported?: boolean
 }
 
 /** syncImageMcp 交回来的：没登记上的原因，和这一次才登记上的那几家。只回一个数组时就是原因，没有新登记的。 */
@@ -705,17 +716,41 @@ export function selectImageSkillGroup(groups: readonly { name: string }[]): stri
   return null
 }
 
+/**
+ * 历史账号那套后端（Sub2API）出图的分组。分组名跟星芒账号是两份：画布给历史账号默认用的就是 GPT-image2
+ * （canvas-v2 的 sub2ApiCanvasMediaPreferences，2026-12-13 服务端实测生成、改图都通）。Sub2API 只让接 OpenAI（或 Grok）
+ * 上游、后台勾了「允许图片生成」的分组出图（接 Gemini 的分组图片接口直接 404，Grok 那边眼下没有出图的账号），
+ * 画图脚本默认用 OpenAI 的图片模型，所以名单外只认接 OpenAI 上游、名字一看就是出图的那一个。
+ */
+export const HISTORY_IMAGE_SKILL_GROUP_NAMES = ['GPT-image2'] as const
+const HISTORY_IMAGE_SKILL_GROUP_NAME_PATTERN = /image|图片|生图|画图|绘图/i
+
+export function selectHistoryImageSkillGroup(groups: readonly { name: string; platform?: string }[]): string | null {
+  const named = groups.map((entry) => ({ name: entry.name.trim(), platform: entry.platform?.trim().toLowerCase() ?? '' }))
+    .filter((entry) => entry.name)
+  // 同名的两个分组分不清该签哪个（签 Key 那头也会拒），名单里的名字只认唯一的那个。
+  for (const candidate of HISTORY_IMAGE_SKILL_GROUP_NAMES) {
+    if (named.filter((entry) => entry.name === candidate).length === 1) return candidate
+  }
+  const detected = named.filter((entry) => (
+    entry.platform === 'openai'
+    && HISTORY_IMAGE_SKILL_GROUP_NAME_PATTERN.test(entry.name)
+    && !/视频|video/i.test(entry.name)
+  ))
+  // 认到多个就不猜：签错分组是把钱扣到客户没想用的地方。
+  return detected.length === 1 ? detected[0].name : null
+}
+
 // 星芒AI 技能和画图工具默认只用 OpenAI 的图片模型。站上开了新的就用新的，没开就往下退；
 // 只按当前账号的 Key 实际查得到的模型挑，不猜。sunburst 慢、偏精修，不当首选，flare 和 gpt-image-2 都没有时才轮到。
 // 这个顺序跟 AI 对话（ai-chat-protocol.ts 的图片分组次序、chat/state.ts 的 DEFAULT_IMAGE_MODELS）一致，测试钉住。
-// gpt-image-1 官方已经下了，gpt-image-1.5 站上调不通，都不挑。
 export const XINGMANG_AI_DEFAULT_IMAGE_MODEL = 'gpt-image-2'
 export const XINGMANG_AI_IMAGE_MODEL_PREFERENCE = ['gpt-image-2.6-flare', 'gpt-image-2.5-flare', XINGMANG_AI_DEFAULT_IMAGE_MODEL] as const
 export const XINGMANG_AI_IMAGE_MODEL_FALLBACKS = ['gpt-image-2.6-sunburst', 'gpt-image-2.5-sunburst'] as const
 // 画图脚本（mcp-server.mjs、generate.mjs）认型号用的是同一套，测试钉住三处一致。
 // OpenAI 这条也管 config.json 里的默认模型；Nano Banana 和 Grok 只在点名时用，不进默认。
 export const OPENAI_IMAGE_MODEL_PATTERN = /^gpt-image-[a-z0-9][a-z0-9._-]{0,63}$/i
-export const GEMINI_IMAGE_MODEL_PATTERN = /^(?:nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
+export const GEMINI_IMAGE_MODEL_PATTERN = /^(?:(?:gemini-)?nano-banana(?:-[a-z0-9][a-z0-9._-]{0,63})?|gemini-[a-z0-9][a-z0-9._-]{0,63}-image(?:-[a-z0-9][a-z0-9._-]{0,63})?)$/i
 export const GROK_IMAGE_MODEL_PATTERN = /^grok-imagine-image(?:-[a-z0-9][a-z0-9._-]{0,63})?$/i
 /** config.json 里的 fallbackModels 最多认几个：现在的默认链一共 5 个，留点余量，手改得很长的截掉。 */
 const MAX_IMAGE_FALLBACK_MODELS = 8
@@ -733,17 +768,17 @@ export function selectXingmangAiImageModel(models: readonly string[]): string | 
 
 /**
  * 两把 Key 各查一次，合起来挑：画图脚本先用 Codex Key、被拒再换生图分组 Key，哪把能画都算。
- * 都没查到（断网、服务器忙），或查到了但一个能挑的都没有，返回空：config.json 不写 model，
- * 画图照旧用 gpt-image-2，日志记一句。
+ * 查到了但一个能挑的都没有，返回空：config.json 不写 model，画图照旧用 gpt-image-2，日志记一句。
+ * 都没查到（断网、服务器忙、没给查法）返回 null，调用方照「查到了、没有能挑的」那样写。
  */
 async function detectXingmangAiImageModels(
   fetchAvailableModels: XingmangAiSkillSyncOptions['fetchAvailableModels'],
   apiKeys: readonly string[],
-): Promise<string[]> {
-  if (!fetchAvailableModels || apiKeys.length === 0) return []
+): Promise<string[] | null> {
+  if (!fetchAvailableModels || apiKeys.length === 0) return null
   const lists = await Promise.all(apiKeys.map((apiKey) => fetchModelsQuietly(fetchAvailableModels, apiKey)))
   const answered = lists.filter((models): models is string[] => models !== null)
-  return answered.length ? selectXingmangAiImageModels(answered.flat()) : []
+  return answered.length ? selectXingmangAiImageModels(answered.flat()) : null
 }
 
 async function fetchModelsQuietly(
@@ -797,6 +832,8 @@ export function parseXingmangAiSkillConfig(raw: unknown): XingmangAiSkillConfig 
   const codexKeyId = optionalPositiveId(record.codexKeyId)
   const codexKeyName = optionalShortName(record.codexKeyName)
   const clientVersion = optionalClientVersion(record.clientVersion)
+  // 「暂不支持」和 Key 不会同时出现：写的时候就不带 Key，手改得两样都有的，照有 Key 读（脚本也是先看 Key）。
+  const unsupported = record.unsupported === true && !apiKey && !codexApiKey
   return {
     baseUrl,
     group,
@@ -810,6 +847,7 @@ export function parseXingmangAiSkillConfig(raw: unknown): XingmangAiSkillConfig 
     ...(codexKeyName ? { codexKeyName } : {}),
     ...(codexApiKey ? { codexApiKey } : {}),
     ...(clientVersion ? { clientVersion } : {}),
+    ...(unsupported ? { unsupported: true } : {}),
   }
 }
 
@@ -1359,6 +1397,11 @@ async function writeSkillLauncher(targetDirectory: string, nodeExecutable: strin
   await writeGeneratedSkillFile(nodePathFile, `${nodeExecutable}\n`, 0o644)
 }
 
+export function isXingmangAiSkillSessionChangedError(error: unknown): boolean {
+  return error instanceof NewApiSessionChangedError
+    || (error instanceof RealmAccountError && (error.code === 'STALE' || error.code === 'BUSY' || error.code === 'SIGNED_OUT'))
+}
+
 async function provisionSkillKey(
   accountService: SkillAccountService,
   input: { name: string; group: string },
@@ -1366,8 +1409,39 @@ async function provisionSkillKey(
 ): Promise<{ id: number; name: string; key: string } | null> {
   try {
     return await accountService.provisionCliKey(knownKeys.length ? { ...input, knownKeys } : input)
-  } catch {
+  } catch (error) {
+    if (isXingmangAiSkillSessionChangedError(error)) throw error
     return null
+  }
+}
+
+interface SkillSessionSnapshot {
+  readonly userId: number
+  readonly revision: number | undefined
+  readonly siteId: string | undefined
+}
+
+function captureSkillSession(accountService: SkillAccountService): SkillSessionSnapshot {
+  return {
+    userId: authenticatedUserId(accountService),
+    revision: accountService.getSessionRevision?.(),
+    siteId: accountService.getActiveSiteId?.(),
+  }
+}
+
+function isSameSkillSession(accountService: SkillAccountService, expected: SkillSessionSnapshot): boolean {
+  const current = accountService.getSessionState()
+  return Boolean(
+    current.authenticated
+    && current.account?.userId === expected.userId
+    && accountService.getSessionRevision?.() === expected.revision
+    && accountService.getActiveSiteId?.() === expected.siteId,
+  )
+}
+
+function assertSameSkillSession(accountService: SkillAccountService, expected: SkillSessionSnapshot): void {
+  if (!isSameSkillSession(accountService, expected)) {
+    throw new NewApiSessionChangedError()
   }
 }
 
@@ -1400,25 +1474,59 @@ async function readKnownSkillKeys(
 async function rememberSkillKeys(
   keyStore: XingmangAiSkillKeyStore | undefined,
   accountService: SkillAccountService,
-  session: { userId: number; revision: number | undefined },
+  session: SkillSessionSnapshot,
   previous: ManagedSkillKeys | undefined,
   next: ManagedSkillKeys,
 ): Promise<void> {
   if (!keyStore?.saveSkillKeys) return
   if (sameManagedSkillKey(previous?.codex, next.codex) && sameManagedSkillKey(previous?.image, next.image)) return
-  const current = accountService.getSessionState()
-  if (!current.authenticated || current.account?.userId !== session.userId
-    || accountService.getSessionRevision?.() !== session.revision) return
+  if (!isSameSkillSession(accountService, session)) return
   await keyStore.saveSkillKeys(session.userId, next).catch(() => undefined)
+}
+
+/**
+ * 当前账号在站上没有能出图的分组（只有历史账号走到这里）：每份技能配置换成不带 Key 的「暂不支持」，上一个账号的
+ * 明文一并清掉。以前这时只清 Key，脚本读到空配置就叫客户「打开管理工具并登录当前账号」，他明明登着，以为软件坏了。
+ * 写不成的那份照旧留着它原来的样子，原因进日志；整件事不算出错，首页不提。
+ */
+async function markXingmangAiSkillUnsupported(
+  options: XingmangAiSkillSyncOptions,
+  session: SkillSessionSnapshot,
+  context: { installed: number; warnings: string[]; stale: { staleCopies?: XingmangAiSkillStaleCopy[] } },
+): Promise<XingmangAiSkillSyncResult> {
+  const { installed, warnings, stale } = context
+  const baseUrl = options.baseUrl && relaySiteEndpointIdForBaseUrl('solov-api', 'claude', options.baseUrl) !== null
+    ? options.baseUrl
+    : relaySiteEndpointChoices('solov-api')[0].origin
+  const config: XingmangAiSkillConfig = {
+    baseUrl,
+    group: HISTORY_IMAGE_SKILL_GROUP_NAMES[0],
+    ...(options.clientVersion ? { clientVersion: options.clientVersion } : {}),
+    unsupported: true,
+  }
+  await serializeSkillDirectoryWork(async () => {
+    assertSameSkillSession(options.accountService, session)
+    for (const directory of skillDirectoriesForConfig(options.userHome)) {
+      try {
+        await writeSkillConfig(directory, config)
+      } catch (error) {
+        warnings.push(directoryFailureMessage(error))
+      }
+    }
+  })
+  return {
+    ready: false,
+    installed,
+    unsupported: true,
+    ...(warnings.length ? { directoryWarnings: warnings } : {}),
+    ...stale,
+  }
 }
 
 export async function syncXingmangAiSkill(
   options: XingmangAiSkillSyncOptions,
 ): Promise<XingmangAiSkillSyncResult> {
-  const session = {
-    userId: authenticatedUserId(options.accountService),
-    revision: options.accountService.getSessionRevision?.(),
-  }
+  const session = captureSkillSession(options.accountService)
   const bundledRoot = path.resolve(options.bundledRoot)
   const { installed, warnings, staleCopies = [] } = await installXingmangAiSkillFiles(bundledRoot, options.userHome, {
     officialCodex: options.officialCodex,
@@ -1427,36 +1535,68 @@ export async function syncXingmangAiSkill(
     // 下面登记画图工具时会换到改名后的位置，所以只在这里改名。
     renameLegacyDirectory: true,
   })
+  assertSameSkillSession(options.accountService, session)
   const stale = staleCopies.length ? { staleCopies } : {}
 
   const [groups, hints] = await Promise.all([
     options.accountService.listUsableGroups(),
     options.loadAccountGroupHints ? options.loadAccountGroupHints().catch(() => null) : Promise.resolve(null),
   ])
-  const imageGroup = resolveMappedGroup('image', groups, hints) ?? selectImageSkillGroup(groups)
+  assertSameSkillSession(options.accountService, session)
+  // 历史账号那套后端（Sub2API）只用出图分组那一把，不签 Codex 那把：分组要后台另开「允许图片生成」才出图，开没开
+  // 客户端看不见（2026-12-13 服务端核过 Codex_pro 开着，换了也看不出来），专门出图、画布也用的那个分组最稳；
+  // 一张图只走一个分组，扣费也只落在一处，客户电脑上也少放一把明文。
+  const historical = session.siteId === 'solov-api'
+  const imageGroup = historical
+    ? selectHistoryImageSkillGroup(groups)
+    : resolveMappedGroup('image', groups, hints) ?? selectImageSkillGroup(groups)
+  if (historical && !imageGroup) {
+    return markXingmangAiSkillUnsupported(options, session, { installed, warnings, stale })
+  }
+  // 历史账号的 Key 只写成发往历史站自己的线路：没给地址、给的不是它的（比如兜底的星芒站地址），这次就不签不写，
+  // 免得画图脚本带着它的 Key 去连别的站。
+  if (historical && (!options.baseUrl || relaySiteEndpointIdForBaseUrl('solov-api', 'claude', options.baseUrl) === null)) {
+    warnings.push('历史账号的画图技能没有拿到历史站的连接地址，这次没写密钥')
+    return {
+      ready: false,
+      installed,
+      reason: '星芒AI 生图密钥未完成初始化',
+      ...(warnings.length ? { directoryWarnings: warnings } : {}),
+      ...stale,
+    }
+  }
   const codexProfile = managedCliKeyProfiles.codex
   // 和命令行工具签 Codex Key 同一套认法：同名的 Key 在同一个分组里才会被复用，
   // 认到别处就会在另一个分组里再签一把。站上改了本名、对照写上新名字以后也跟着走。
   const codexGroup = resolveManagedCliGroup('codex', groups, undefined, [], hints).group
   const { usable, known, skillKeys } = await readKnownSkillKeys(options.keyStore, options.accountService, session.userId)
-  const codex = await provisionSkillKey(options.accountService, {
+  assertSameSkillSession(options.accountService, session)
+  const codex = historical ? null : await provisionSkillKey(options.accountService, {
     name: codexProfile.keyName,
     group: codexGroup,
   }, known)
+  assertSameSkillSession(options.accountService, session)
   const image = imageGroup
     ? await provisionSkillKey(options.accountService, {
       name: XINGMANG_AI_SKILL_KEY_NAME,
       group: imageGroup,
     }, known)
     : null
+  assertSameSkillSession(options.accountService, session)
   // 这次没取到的那一把（断网、服务器忙）留着上次记的，下次还认得；账号没有图片分组了才拿掉图片那把。
-  const rememberedCodex = codex ? { ...codex, group: codexGroup } : skillKeys?.codex
+  const rememberedCodex = codex ? { ...codex, group: codexGroup } : historical ? undefined : skillKeys?.codex
   const rememberedImage = image && imageGroup ? { ...image, group: imageGroup } : imageGroup ? skillKeys?.image : undefined
   await rememberSkillKeys(usable ? options.keyStore : undefined, options.accountService, session, skillKeys, {
     ...(rememberedCodex ? { codex: rememberedCodex } : {}),
     ...(rememberedImage ? { image: rememberedImage } : {}),
   })
+  assertSameSkillSession(options.accountService, session)
   if (!codex && !image) {
+    // 当前账号一把生图可用的密钥都拿不到时，不能让技能目录里继续留着上一个账号的明文密钥。
+    await serializeSkillDirectoryWork(async () => {
+      assertSameSkillSession(options.accountService, session)
+      await clearXingmangAiSkillSecretsInDirectories(options.userHome)
+    })
     return {
       ready: false,
       installed,
@@ -1467,10 +1607,17 @@ export async function syncXingmangAiSkill(
   }
 
   const group = imageGroup || codexGroup
-  const [model, ...fallbackModels] = await detectXingmangAiImageModels(
+  const detected = await detectXingmangAiImageModels(
     options.fetchAvailableModels,
     [codex?.key, image?.key].filter((key): key is string => Boolean(key)),
   )
+  assertSameSkillSession(options.accountService, session)
+  // 历史账号的出图分组查得到、里面却一个画图脚本认得的 OpenAI 图片模型都没有：写进去也是每张都失败，
+  // 跟没有出图分组一样说「暂不支持」。没查到（断网、服务器忙）不算，照旧写，画图时再说。
+  if (historical && detected !== null && detected.length === 0) {
+    return markXingmangAiSkillUnsupported(options, session, { installed, warnings, stale })
+  }
+  const [model, ...fallbackModels] = detected ?? []
   const config: XingmangAiSkillConfig = {
     baseUrl: options.baseUrl ?? XINGMANG_AI_DEFAULT_BASE_URL,
     group,
@@ -1491,27 +1638,33 @@ export async function syncXingmangAiSkill(
 
   // 找不到、找的时候出错都按没有 Node 写：启动入口照样先试终端里的 node。
   const scriptNode = options.resolveScriptNode ? await options.resolveScriptNode().catch(() => null) : null
-  let configured = 0
-  let mcpDirectory: string | null = null
-  for (const directory of skillDirectoriesForConfig(options.userHome)) {
-    try {
-      await writeSkillConfig(directory, config)
-      configured += 1
-      if (!mcpDirectory && bundledSkillFileExists(path.join(directory, 'scripts', 'mcp-server.mjs'))) {
-        mcpDirectory = directory
+  assertSameSkillSession(options.accountService, session)
+  const { configured, mcpDirectory } = await serializeSkillDirectoryWork(async () => {
+    assertSameSkillSession(options.accountService, session)
+    let written = 0
+    let firstMcpDirectory: string | null = null
+    for (const directory of skillDirectoriesForConfig(options.userHome)) {
+      assertSameSkillSession(options.accountService, session)
+      try {
+        await writeSkillConfig(directory, config)
+        written += 1
+        if (!firstMcpDirectory && bundledSkillFileExists(path.join(directory, 'scripts', 'mcp-server.mjs'))) {
+          firstMcpDirectory = directory
+        }
+      } catch (error) {
+        warnings.push(directoryFailureMessage(error))
+        continue
       }
-    } catch (error) {
-      warnings.push(directoryFailureMessage(error))
-      continue
+      if (!options.resolveScriptNode) continue
+      // 只进日志：启动入口没写成不影响画图工具，脚本也还能直接用 node 跑。
+      try {
+        await writeSkillLauncher(directory, scriptNode, options.platform ?? process.platform)
+      } catch (error) {
+        warnings.push(`画图脚本的启动入口没写成：${directoryFailureMessage(error)}`)
+      }
     }
-    if (!options.resolveScriptNode) continue
-    // 只进日志：启动入口没写成不影响画图工具，脚本也还能直接用 node 跑。
-    try {
-      await writeSkillLauncher(directory, scriptNode, options.platform ?? process.platform)
-    } catch (error) {
-      warnings.push(`画图脚本的启动入口没写成：${directoryFailureMessage(error)}`)
-    }
-  }
+    return { configured: written, mcpDirectory: firstMcpDirectory }
+  })
   if (configured === 0) {
     return {
       ready: false,
@@ -1532,6 +1685,7 @@ export async function syncXingmangAiSkill(
   // 第一次和再试的那一次各登记上几家都算：第一次登记上的，再试时已经在了，不会再报一遍。
   const imageMcpRegistered = new Set<ProviderId>()
   if (options.syncImageMcp && mcpDirectory) {
+    assertSameSkillSession(options.accountService, session)
     let report = await registerImageMcp(options.syncImageMcp, {
       skillDirectory: mcpDirectory,
       officialCodex: options.officialCodex === true,
@@ -1541,6 +1695,7 @@ export async function syncXingmangAiSkill(
     // 先替客户自己再试一次，还不行才去界面上说。没装运行环境的那种再试也一样，不白等。
     if (report.warnings.length && !report.warnings.includes(XINGMANG_IMAGE_MCP_NO_NODE_WARNING)) {
       await delay(options.imageMcpRetryDelayMs ?? IMAGE_MCP_RETRY_DELAY_MS)
+      assertSameSkillSession(options.accountService, session)
       report = await registerImageMcp(options.syncImageMcp, {
         skillDirectory: mcpDirectory,
         officialCodex: options.officialCodex === true,
@@ -1644,19 +1799,37 @@ async function followXingmangAiSkillRouteInDirectories(options: XingmangAiSkillR
   return rewritten
 }
 
-export async function clearXingmangAiSkillSecrets(userHome: string): Promise<number> {
-  return serializeSkillDirectoryWork(() => clearXingmangAiSkillSecretsInDirectories(userHome))
+export interface ClearXingmangAiSkillSecretsOptions {
+  /** 排到队头真正动文件前再确认一次：切走或退出后若已经登上了新的星芒账号，不顶掉新账号的密钥。 */
+  shouldClear?: () => boolean
+}
+
+export async function clearXingmangAiSkillSecrets(
+  userHome: string,
+  options: ClearXingmangAiSkillSecretsOptions = {},
+): Promise<number> {
+  return serializeSkillDirectoryWork(async () => {
+    if (options.shouldClear && !options.shouldClear()) return 0
+    return clearXingmangAiSkillSecretsInDirectories(userHome)
+  })
 }
 
 async function clearXingmangAiSkillSecretsInDirectories(userHome: string): Promise<number> {
   let cleared = 0
   for (const directory of skillDirectoriesForConfig(userHome)) {
     const filePath = path.join(directory, XINGMANG_AI_CONFIG_FILE)
-    const raw = await readSafeUtf8File(filePath, '星芒AI Skill 配置', 16 * 1024)
-    if (!raw) continue
+    let raw: string | null | undefined
+    try {
+      raw = await readSafeUtf8File(filePath, '星芒AI Skill 配置', MAX_SKILL_CONFIG_BYTES)
+    } catch {
+      raw = undefined
+    }
+    if (raw === null) continue
     let existing: XingmangAiSkillConfig
     try {
-      existing = parseXingmangAiSkillConfig(JSON.parse(raw))
+      existing = raw === undefined
+        ? { baseUrl: XINGMANG_AI_DEFAULT_BASE_URL, group: IMAGE_SKILL_GROUP_NAMES[0] }
+        : parseXingmangAiSkillConfig(JSON.parse(raw))
     } catch {
       existing = {
         baseUrl: XINGMANG_AI_DEFAULT_BASE_URL,

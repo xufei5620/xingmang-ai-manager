@@ -669,4 +669,61 @@ describe('holderOf', () => {
     await expect(globalContext.images.readOwned(8, made.assetId)).rejects.toThrow(missingAiAssetMessages.image)
     await expect(manager.holderOf(0, 'image', made.assetId)).rejects.toThrow('画布项目账号标识无效')
   })
+
+  it('invalidates cached library snapshots immediately, emits sanitized change events, and resolves audio holders', async () => {
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const workspace = temporaryRoot('xingmang-invalidate-ws-')
+    const events: unknown[] = []
+    let clock = 2_000_000
+    let seed = 10
+    const makeContext = (outputRoot: string) => {
+      const localSeed = (seed += 1)
+      let drawn = 0
+      return createCanvasProjectAssetContext(
+        new AiAssetStore({ outputRoot, now, randomBytes: (size) => { drawn += 1; return Buffer.alloc(size, (localSeed * 16 + drawn) & 0xff) } }),
+        new AiVideoAssetStore({ outputRoot, now }),
+        new AiAudioAssetStore({ outputRoot, now }),
+        new AiAssetMetadataStore({ outputRoot, now }),
+        async () => undefined,
+      )
+    }
+    const sortedIds = (page: Awaited<ReturnType<CanvasProjectAssetManager['listLibrary']>>) => (
+      page.items.map((item) => item.assetId).sort()
+    )
+    const listLibrarySources = vi.fn(async () => [{ id: projectId, name: '实时项目', workspaceStatus: 'ready' as const, assetIds: [] }])
+    const manager = new CanvasProjectAssetManager({
+      projects: {
+        list: vi.fn(async () => [{ id: projectId, workspaceConfigured: true }] as never),
+        getUsableWorkspaceDirectory: vi.fn(async () => workspace),
+        listLibrarySources,
+      },
+      global: makeContext(temporaryRoot('xingmang-invalidate-global-')),
+      create: makeContext,
+      now: () => clock,
+      onAssetChanged: (event) => { events.push(event) },
+    })
+    const first = await manager.storeBase64(7, png, { projectId })
+    const clip = await manager.storeMp4(7, mp4(), { taskId: 'video_realtime', projectId })
+    expect(events).toEqual([
+      { mediaType: 'image', reason: 'created', assetId: first.assetId },
+      { mediaType: 'video', reason: 'created', assetId: clip.assetId },
+    ])
+    expect(sortedIds(await manager.listLibrary(7))).toEqual([first.assetId, clip.assetId].sort())
+    expect(listLibrarySources).toHaveBeenCalledTimes(1)
+
+    // Write directly into the project folder without advancing the 5s clock, then invalidate snapshots.
+    const folder = await manager.forProject(7, projectId)
+    const direct = await folder.images.storeBase64(7, png)
+    expect(sortedIds(await manager.listLibrary(7))).not.toContain(direct.assetId)
+    manager.invalidateLibrarySnapshots(7)
+    expect(sortedIds(await manager.listLibrary(7))).toContain(direct.assetId)
+    expect(listLibrarySources).toHaveBeenCalledTimes(2)
+
+    // holderOf resolves audio assets stored inside project workspaces too.
+    const audioPath = path.join(temporaryRoot('xingmang-invalidate-audio-'), 'bgm.mp3')
+    fs.writeFileSync(audioPath, Buffer.concat([Buffer.from('ID3\x04\x00\x00\x00\x00\x00\x00', 'binary'), Buffer.from('audio')]))
+    const audio = await folder.audios.storeLocalFile(7, audioPath)
+    const audioHolder = await manager.holderOf(7, 'audio', audio.assetId)
+    expect(audioHolder).toBe(folder)
+  })
 })

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { CHAT_ATTACHMENT_LIMITS, createChatAttachmentService, prepareChatImage, type ChatAttachmentStore, type ChatImageCodec } from './ai-chat-attachments'
+import { CHAT_ATTACHMENT_LIMITS, createChatAttachmentService, prepareChatImage, prepareImageReference, type ChatAttachmentStore, type ChatImageCodec } from './ai-chat-attachments'
 import type { AiStoredAsset } from './ai-asset-store'
 
 function png(width: number, height: number, size = 64): Buffer {
@@ -62,6 +62,22 @@ describe('prepareChatImage', () => {
     expect(() => prepareChatImage(Buffer.from('not an image at all, just text'), codec(10))).toThrow('PNG、JPG 和 WebP')
     expect(() => prepareChatImage(Buffer.alloc(CHAT_ATTACHMENT_LIMITS.sourceBytes + 1), codec(10))).toThrow('20 MB')
     expect(() => prepareChatImage(png(5000, 2500), { decode: () => null })).toThrow('无法打开')
+  })
+})
+
+describe('prepareImageReference', () => {
+  // Gemini 带参考图走对话接口：作品库里 4K 的成图比对话附图的 20 MB 原图上限还大，照样收，缩到对话附图那个标准再发。
+  it('takes a library picture larger than a chat attachment source and shrinks it like one', () => {
+    const images = codec(1000)
+    const result = prepareImageReference(png(4096, 4096, CHAT_ATTACHMENT_LIMITS.sourceBytes + 1), images)
+    expect(result.readUInt32BE(16)).toBe(2048)
+    expect(images.decode).toHaveBeenCalledWith(expect.any(Buffer), CHAT_ATTACHMENT_LIMITS.maxEdge)
+  })
+
+  it('keeps a reference that already fits and refuses one past the edit source limit', () => {
+    const bytes = png(800, 600)
+    expect(prepareImageReference(bytes, codec(10))).toBe(bytes)
+    expect(() => prepareImageReference(Buffer.alloc(CHAT_ATTACHMENT_LIMITS.referenceSourceBytes + 1), codec(10))).toThrow('64 MB')
   })
 })
 

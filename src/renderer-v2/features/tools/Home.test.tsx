@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { Home, bootstrapNoticeExpiresAt, cliHooksAutoRepairedText, homeMoneyNotice, homeToolRequest, homeWalletEmpty, hookRepairsToAnnounce, lowBalanceText, parseAnnouncedHookRepairs, pickFirstRunTool, recentResumeOffered, type HomeProps } from './Home'
+import { Home, bootstrapNoticeExpiresAt, cliHooksAutoRepairedText, formatHomeWeekTooltip, homeMoneyNotice, homeToolGridClass, homeToolRequest, homeWalletEmpty, homeWeekTooltipEdge, hookRepairsToAnnounce, lowBalanceText, parseAnnouncedHookRepairs, pickFirstRunTool, recentResumeOffered, spotlightDisabled, type HomeProps } from './Home'
 import { presentTools, type ToolboxSnapshot } from './model'
 import type { ProviderId } from '../../../../electron/ipc-contract'
 import type { ToolboxPartitionFailure, ToolsApi } from './api'
@@ -1505,6 +1505,13 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
   // 以前用 CC Switch 配过的电脑：登录后软件不改来源没确认的配置，工具还连着以前那家，
   // 以前首页只挂一个中性的「正在使用其他来源的配置」。现在要说清是 CC Switch，并给一颗按钮。
   describe('a tool still configured by CC Switch', () => {
+    function buttonTag(markup: string, testId: string): string {
+      const index = markup.indexOf(`data-testid="${testId}"`)
+      expect(index, `没有渲染出 ${testId}`).toBeGreaterThan(-1)
+      const opening = markup.lastIndexOf('<', index)
+      const start = markup.startsWith('<button', opening) ? opening : markup.indexOf('<button', index)
+      return markup.slice(start, markup.indexOf('>', start) + 1)
+    }
     function ccSwitchSnapshot(leftover: 'proxy' | 'provider', extra: Record<string, unknown> = {}): ToolboxSnapshot {
       const base = snapshot({ claude: cliStatus, codex: cliStatus, grok: cliStatus, gemini: cliStatus })
       return {
@@ -1518,14 +1525,34 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
       } as unknown as ToolboxSnapshot
     }
 
-    it('names CC Switch and offers to switch the tool to the current account', () => {
+    it('names CC Switch and offers a one-click restore to the current account', () => {
       const markup = render({}, undefined, { snapshot: ccSwitchSnapshot('provider'), onSwitchAccount: () => undefined, onKeepConfig: () => undefined })
       expect(markup).toContain('>已被接管<')
       expect(markup).toContain('正在使用 CC Switch 中选择的连接，未使用当前账号')
-      expect(markup).toContain('data-testid="tool-claude-replace-cc-switch"')
-      expect(markup).toContain('改用当前账号')
+      // yoyo 2026-12-13「恢复按钮改」：客户找的是「改回来」，按钮就叫「一键恢复」，悬停说清会先备份。
+      const button = buttonTag(markup, 'tool-claude-replace-cc-switch')
+      expect(button).toContain('title="恢复为当前账号的设置，原设置将自动备份"')
+      expect(markup).toContain('>一键恢复<')
       expect(markup).not.toContain('>别处的配置<')
       expect(markup).not.toContain('solov')
+    })
+
+    // yoyo 2026-12-13「接管页头」：卡片黄着时页头不能还说「均已配置」。
+    it('says in the page header which tool CC Switch took over', () => {
+      const markup = render({}, undefined, { snapshot: ccSwitchSnapshot('provider'), onSwitchAccount: () => undefined })
+      expect(markup).toContain('Claude Code 已被 CC Switch 接管，请在下方卡片中处理。')
+      expect(markup).not.toContain('已安装的工具均已配置')
+    })
+
+    it('lists a takeover and a key from elsewhere side by side in the page header', () => {
+      const base = ccSwitchSnapshot('provider')
+      const both = { ...base, config: { ...base.config, providers: { ...base.config.providers, codex: {
+        ...providerConfig, matchesRelay: false, actualBaseUrl: 'https://api.other-relay.example/v1', baseUrl: 'https://api.other-relay.example/v1', configurationOwnership: 'unknown',
+      } } } } as unknown as ToolboxSnapshot
+      const markup = render({}, undefined, { snapshot: both, onSwitchAccount: () => undefined })
+      expect(markup).toContain('Claude Code 已被 CC Switch 接管，Codex 未使用当前账号，请在下方卡片中处理。')
+      // 别家地址的那张卡按钮照旧，不改成「一键恢复」。
+      expect(markup).toContain('data-testid="tool-codex-use-account"')
     })
 
     it('warns that a proxy takeover only works while CC Switch is running', () => {
@@ -1542,6 +1569,48 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
       const markup = render({}, undefined, { snapshot: ccSwitchSnapshot('provider') })
       expect(markup).toContain('>已被接管<')
       expect(markup).not.toContain('data-testid="tool-claude-replace-cc-switch"')
+    })
+
+    // yoyo 2026-12-13「桌面端接管」：以前是绿色「已配置」写着别家的型号名，客户看不出被换过。
+    describe('Claude Desktop switched to the profile CC Switch added', () => {
+      const desktop = {
+        tool: 'claudeDesktop', installed: true, version: '1.2.3', path: null, installDirectory: null, running: false,
+        installSupported: true, launchSupported: true, detectionError: null, installHint: null,
+        configured: false, configurationReady: true, model: 'claude-sonnet-other', configurationSource: 'other', configurationError: null, ccSwitchProfile: true,
+      } as unknown as HomeProps['externalClients'][number]
+      function desktopRow(markup: string): string {
+        const start = markup.indexOf('data-testid="tool-row-claudeDesktop"')
+        const next = markup.indexOf('data-testid="tool-row-', start + 1)
+        expect(start, '没有渲染出 Claude Desktop 那一行').toBeGreaterThan(-1)
+        return markup.slice(start, next < 0 ? undefined : next)
+      }
+
+      it('marks the card taken over and offers a one-click restore', () => {
+        const markup = render({}, undefined, { externalClients: [desktop], onSwitchExternalSource: () => undefined, onKeepExternalConfig: () => undefined })
+        const row = desktopRow(markup)
+        expect(row).toContain('>已被接管<')
+        expect(row).toContain('正在使用 CC Switch 中的设置，未使用当前账号')
+        expect(row).not.toContain('claude-sonnet-other')
+        expect(buttonTag(row, 'tool-claudeDesktop-replace-cc-switch')).toContain('title="恢复为当前账号的设置，原设置将自动备份"')
+        expect(row).toContain('>一键恢复<')
+        expect(row).not.toContain('data-testid="tool-claudeDesktop-primary"')
+        expect(markup).toContain('Claude Desktop 已被 CC Switch 接管，请在下方卡片中处理。')
+      })
+
+      it('leaves the profile alone once the customer chose to keep it', () => {
+        const markup = render({}, undefined, { externalClients: [desktop], onSwitchExternalSource: () => undefined, externalCcSwitchKept: true })
+        const row = desktopRow(markup)
+        expect(row).not.toContain('已被接管')
+        expect(row).not.toContain('一键恢复')
+        expect(markup).not.toContain('Claude Desktop 已被 CC Switch 接管')
+      })
+
+      it('does not call a profile the current account owns taken over', () => {
+        const owned = { ...desktop, configured: true, configurationSource: 'xingmang' } as typeof desktop
+        const markup = render({}, undefined, { externalClients: [owned], onSwitchExternalSource: () => undefined })
+        expect(desktopRow(markup)).not.toContain('已被接管')
+        expect(markup).not.toContain('CC Switch')
+      })
     })
   })
 
@@ -1771,7 +1840,7 @@ describe('renderer-v2 home balance for subscription customers', () => {
 
   it('writes the minus sign in front of the dollar sign on the balance card and keeps the notice in step', () => {
     const markup = render({}, undefined, { balance: { ...empty, quota: -15_000, displayAmount: -0.03 } })
-    expect(markup).toMatch(/data-testid="home-balance"[^>]*>-\$0\.03</)
+    expect(markup).toMatch(/data-testid="home-balance"[^>]*><span class="xm-tabular-nums">-\$0\.03<\/span><\/strong>/)
     expect(markup).toContain('当前账号已欠费 $0.03，请充值后继续使用')
     expect(markup).not.toContain('$-0.03')
     expect(markup).not.toContain('当前账号余额是 $0')
@@ -2244,7 +2313,7 @@ describe('renderer-v2 home v4 top cards', () => {
 
   it('draws no day count and no warning on the balance card while the subscription is unread', () => {
     const markup = render({}, undefined, { account, accountScope: scope, balance: balance(0), api: api(14), subscriptionUnknown: true })
-    expect(markup).toContain('data-testid="home-balance">$0.00<')
+    expect(markup).toContain('data-testid="home-balance"><span class="xm-tabular-nums">$0.00</span></strong>')
     expect(markup).not.toContain('data-testid="home-balance-days"')
     expect(markup).not.toContain('data-testid="home-low-balance"')
     expect(markup).not.toContain('余额已用尽')
@@ -2273,7 +2342,7 @@ describe('renderer-v2 home v4 top cards', () => {
 
   it('shows the balance, how many days it lasts and one bar per day of the last week', () => {
     const markup = render({}, undefined, { account, accountScope: scope, balance: balance(21), supportsUsageTrend: true, api: api(14, [1, 2, 0, 3, 2, 4, 2]) })
-    expect(markup).toContain('data-testid="home-balance">$21.00<')
+    expect(markup).toContain('data-testid="home-balance"><span class="xm-tabular-nums">$21.00</span></strong>')
     expect(markup).toContain('按近期用量预计可用 10 天')
     expect(markup).toContain('近 7 天花费')
     expect(markup).toContain('<b>$14.00</b>')
@@ -2549,5 +2618,55 @@ describe('renderer-v2 home Antigravity cards', () => {
     const hero = markup.slice(markup.indexOf('data-testid="home-hero"'), markup.indexOf('data-testid="home-recent-card"'))
     expect(hero).toContain('正在安装 Claude Code…')
     expect(hero).toContain('data-testid="home-hero-cancel"')
+  })
+
+  it('keeps tool grids on the unified four-column class across 1-4 card counts', () => {
+    expect(homeToolGridClass(1)).toBe('v2-home-tool-grid')
+    expect(homeToolGridClass(2)).toBe('v2-home-tool-grid')
+    expect(homeToolGridClass(3)).toBe('v2-home-tool-grid')
+    expect(homeToolGridClass(4)).toBe('v2-home-tool-grid')
+    const missing = { ...cliStatus, installed: false, version: null, path: null, installDirectory: null }
+    const base = snapshot({ claude: cliStatus, codex: cliStatus, grok: missing, gemini: missing })
+    const threeInstalled = {
+      ...base,
+      platform: { platform: 'windows', cliInstall: { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' }, codexDesktop: { install: 'managed', launch: true, uninstall: true } },
+      system: { ...base.system, desktopApps: { codex: { ...cliStatus, appVersion: '1.0.0' } } },
+    } as unknown as ToolboxSnapshot
+    const workbuddy = {
+      tool: 'workbuddy', installed: false, version: null, path: null, installDirectory: null, running: false,
+      installSupported: false, launchSupported: false, detectionError: null, installHint: null,
+    } as unknown as HomeProps['externalClients'][number]
+    const markup = render({}, undefined, { snapshot: threeInstalled, externalClients: [workbuddy] })
+    expect(markup).toContain('data-testid="home-tools-installed"><h3 class="v2-home-tool-group-title">已安装</h3><div class="v2-home-tool-grid">')
+    expect(markup).toContain('安装 WorkBuddy 后，星芒将自动关联当前账号')
+    expect(markup).toContain('data-testid="tool-workbuddy-install-note"')
+  })
+
+  it('wires spotlight surface classes on hero and balance cards and disables spotlight on low-end, reduced-motion or high-contrast roots', () => {
+    const markup = render({})
+    expect(markup).toContain('class="v2-home-hero v2-spotlight-surface"')
+    expect(markup).toContain('class="v2-home-balance v2-spotlight-surface"')
+    const makeRoot = (dataset: Record<string, string>, classes: string[] = []) => ({
+      dataset,
+      classList: { contains: (name: string) => classes.includes(name) } as DOMTokenList,
+    })
+    expect(spotlightDisabled(null)).toBe(true)
+    expect(spotlightDisabled(makeRoot({}))).toBe(false)
+    expect(spotlightDisabled(makeRoot({ lowEnd: 'true' }))).toBe(true)
+    expect(spotlightDisabled(makeRoot({ reducedMotion: 'true' }))).toBe(true)
+    expect(spotlightDisabled(makeRoot({ systemReducedMotion: 'true' }))).toBe(true)
+    expect(spotlightDisabled(makeRoot({ reduceMotion: '1' }))).toBe(true)
+    expect(spotlightDisabled(makeRoot({}, ['hc']))).toBe(true)
+  })
+
+  it('formats Home 7-day spend tooltip labels and avoids clipping at both chart edges', () => {
+    const start = new Date(2026, 9, 8, 0, 0, 0).getTime()
+    expect(formatHomeWeekTooltip({ start, usd: 1.2 }, false)).toEqual({ label: '10月8日 周四', amount: '$1.20' })
+    expect(formatHomeWeekTooltip({ start, usd: 0.48 }, true)).toEqual({ label: '今天 · 10月8日', amount: '$0.48' })
+    expect(homeWeekTooltipEdge(0, 7)).toBe('left')
+    expect(homeWeekTooltipEdge(1, 7)).toBe('near-left')
+    expect(homeWeekTooltipEdge(3, 7)).toBe('center')
+    expect(homeWeekTooltipEdge(5, 7)).toBe('near-right')
+    expect(homeWeekTooltipEdge(6, 7)).toBe('right')
   })
 })

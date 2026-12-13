@@ -138,6 +138,75 @@ export interface WorkflowEdge {
   targetHandle: string
 }
 
+export type TimelineClipMediaKind = 'video' | 'image'
+export type TimelineClipLinkMode = 'slot-preserving' | 'follow-duration' | 'unlinked'
+export type TimelineTransitionKind = 'cut' | 'dissolve' | 'fade-black'
+export type TimelineSubtitlePosition = 'bottom' | 'center' | 'top'
+export type TimelineSubtitleSize = 'sm' | 'md' | 'lg'
+export type TimelineAudioTrack = 'a1-voice' | 'a2-music'
+export type WorkflowSequenceAspectRatio = '16:9' | '9:16' | '1:1' | '4:3' | '3:4'
+
+export interface PersistedTimelineTransition {
+  kind: TimelineTransitionKind
+  durationSeconds: number
+}
+
+export interface PersistedTimelineClip {
+  id: string
+  sourceNodeId?: string
+  takeId?: string
+  assetId?: string
+  mediaKind: TimelineClipMediaKind
+  label: string
+  startSeconds: number
+  durationSeconds: number
+  sourceDurationSeconds?: number
+  trimInSeconds: number
+  trimOutSeconds: number
+  linkMode?: TimelineClipLinkMode
+  gain?: number
+  muted?: boolean
+  borrowed?: boolean
+  requestId?: string
+  unconfirmed?: boolean
+  unrecorded?: boolean
+  transitionOut?: PersistedTimelineTransition
+}
+
+export interface PersistedTimelineSubtitle {
+  id: string
+  clipId?: string
+  text: string
+  startSeconds: number
+  durationSeconds: number
+  position?: TimelineSubtitlePosition
+  size?: TimelineSubtitleSize
+}
+
+export interface PersistedTimelineAudioClip {
+  id: string
+  track: TimelineAudioTrack
+  assetId?: string
+  label: string
+  startSeconds: number
+  durationSeconds: number
+  trimInSeconds?: number
+  gain: number
+  muted?: boolean
+  fadeOutSeconds?: number
+}
+
+export interface PersistedWorkflowSequence {
+  id: string
+  name: string
+  aspectRatio: WorkflowSequenceAspectRatio
+  fps: number
+  clips: PersistedTimelineClip[]
+  subtitles?: PersistedTimelineSubtitle[]
+  audioClips?: PersistedTimelineAudioClip[]
+  exportedAssetId?: string
+}
+
 export interface WorkflowFile {
   /** v1 remains accepted in memory until all legacy construction sites migrate. */
   schemaVersion: 1 | 2
@@ -153,6 +222,8 @@ export interface WorkflowFile {
   }
   nodes: WorkflowNode[]
   edges: WorkflowEdge[]
+  sequences?: PersistedWorkflowSequence[]
+  activeSequenceId?: string
 }
 
 /** 每种节点的输出端口类型(输入端口见 nodeInputKinds)。 */

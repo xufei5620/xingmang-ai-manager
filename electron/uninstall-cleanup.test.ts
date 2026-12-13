@@ -13,8 +13,10 @@ import { uninstallCleanupArgument, uninstallClearLoginArgument } from './uninsta
 import {
   chatHistoryDirectoryNames,
   clearChatHistory,
+  clearCodexRemoteRecords,
   clearLoginRecords,
   clearUpdaterCache,
+  codexRemoteDirectoryName,
   describeCleanupFailure,
   hasProxyRecoveryRecords,
   inspectUninstallAccount,
@@ -313,6 +315,48 @@ describe('uninstall cleanup', () => {
     expect(report).toHaveBeenCalledWith('chat history: 聊天记录不能经过符号链接或目录联接')
   })
 
+  it('names the Codex remote folder bootstrap/codex-remote.ts writes and disposes remote control on Mac uninstall', () => {
+    const bootstrap = fs.readFileSync(path.join(__dirname, 'bootstrap', 'codex-remote.ts'), 'utf8')
+    expect(bootstrap).toContain("path.join(options.managerDataDirectory, 'codex-remote')")
+    expect(codexRemoteDirectoryName).toBe('codex-remote')
+    const main = readMainWiringSource()
+    expect(main).toContain('codexRemote.dispose()')
+    expect(main).toContain('return clearLoginAndChatRecords(managerDataDirectory, report)')
+  })
+
+  it('clears the Codex remote credentials, pairing settings and staged images while leaving everything else alone', async () => {
+    const dataDirectory = temporaryDataDirectory()
+    const remoteImages = path.join(dataDirectory, 'codex-remote', 'images')
+    fs.mkdirSync(remoteImages, { recursive: true })
+    fs.writeFileSync(path.join(dataDirectory, 'codex-remote', 'settings.json'), '{"version":1}')
+    fs.writeFileSync(path.join(dataDirectory, 'codex-remote', 'credential-feishu.bin'), 'enc-feishu')
+    fs.writeFileSync(path.join(dataDirectory, 'codex-remote', 'credential-weixin.bin'), 'enc-weixin')
+    fs.writeFileSync(path.join(remoteImages, '0123456789abcdef0123456789abcdef.png'), 'img')
+    fs.writeFileSync(path.join(dataDirectory, 'managed-cli-keys.dat'), 'keys')
+    fs.writeFileSync(path.join(dataDirectory, 'settings.json'), '{}')
+
+    await expect(clearCodexRemoteRecords(dataDirectory)).resolves.toBe(true)
+    expect(fs.readdirSync(dataDirectory).sort()).toEqual(['managed-cli-keys.dat', 'settings.json'])
+    await expect(clearCodexRemoteRecords(dataDirectory)).resolves.toBe(true)
+  })
+
+  it('refuses a linked file or folder inside codex-remote without deleting through the redirect', async () => {
+    const dataDirectory = temporaryDataDirectory()
+    const elsewhere = temporaryDataDirectory()
+    fs.writeFileSync(path.join(elsewhere, 'secret.bin'), 'not ours')
+    const remoteDir = path.join(dataDirectory, 'codex-remote')
+    fs.mkdirSync(remoteDir, { recursive: true })
+    fs.linkSync(path.join(elsewhere, 'secret.bin'), path.join(remoteDir, 'credential-feishu.bin'))
+    fs.writeFileSync(path.join(remoteDir, 'settings.json'), '{}')
+    fs.symlinkSync(elsewhere, path.join(remoteDir, 'images'), 'junction')
+    const report = vi.fn()
+
+    await expect(clearCodexRemoteRecords(dataDirectory, report)).resolves.toBe(false)
+    expect(fs.existsSync(path.join(remoteDir, 'settings.json'))).toBe(false)
+    expect(fs.readFileSync(path.join(elsewhere, 'secret.bin'), 'utf8')).toBe('not ours')
+    expect(report).toHaveBeenCalledWith('codex remote: 手机遥控记录必须是单链接普通文件')
+  })
+
   it('clears login records only when asked, before proxy recovery, and reports what remains', async () => {
     const order: string[] = []
     await expect(runUninstallCleanup({
@@ -354,6 +398,9 @@ describe('uninstall cleanup', () => {
       fs.writeFileSync(path.join(dataDirectory, 'account-session.dat'), 'session')
       fs.mkdirSync(path.join(dataDirectory, 'chat-history'))
       fs.writeFileSync(path.join(dataDirectory, 'chat-history', 'index.json'), '{}')
+      fs.mkdirSync(path.join(dataDirectory, 'codex-remote', 'images'), { recursive: true })
+      fs.writeFileSync(path.join(dataDirectory, 'codex-remote', 'settings.json'), '{}')
+      fs.writeFileSync(path.join(dataDirectory, 'codex-remote', 'credential-feishu.bin'), 'enc')
       const app = {
         isPackaged: true,
         getPath: vi.fn(() => dataDirectory),
@@ -367,6 +414,7 @@ describe('uninstall cleanup', () => {
       await expect(exited).resolves.toBe(0)
       expect(fs.existsSync(path.join(dataDirectory, 'account-session.dat'))).toBe(remains)
       expect(fs.existsSync(path.join(dataDirectory, 'chat-history'))).toBe(remains)
+      expect(fs.existsSync(path.join(dataDirectory, 'codex-remote'))).toBe(remains)
       expect(removeUpdaterCache).toHaveBeenCalledTimes(1)
     }
   })

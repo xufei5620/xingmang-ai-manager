@@ -212,6 +212,91 @@ describe('AiAudioAssetStore', () => {
     expect((error as Error).message).toBe('作品未能存入保存位置，请稍后重试；如持续失败，请联系客服')
     expect(classifyStorageFailure(error)).toBe('disk-full')
   })
+
+  it('reads only the requested byte range of an owned audio asset under full integrity checks', async () => {
+    const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-audio-range-'))
+    const sourceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-audio-range-src-'))
+    roots.push(outputRoot, sourceRoot)
+    const wavBytes = pcmWav(2)
+    const m4aBytes = m4a()
+    const wavPath = path.join(sourceRoot, 'track.wav')
+    const m4aPath = path.join(sourceRoot, 'track.m4a')
+    const mp3Path = path.join(sourceRoot, 'track.mp3')
+    fs.writeFileSync(wavPath, wavBytes)
+    fs.writeFileSync(m4aPath, m4aBytes)
+    fs.writeFileSync(mp3Path, mp3())
+
+    const store = new AiAudioAssetStore({ outputRoot, now: () => new Date('2026-08-14T12:00:00.000Z') })
+    const wavAsset = await store.storeLocalFile(36, wavPath)
+    const m4aAsset = await store.storeLocalFile(36, m4aPath)
+    const mp3Asset = await store.storeLocalFile(36, mp3Path)
+
+    const seenTotals: number[] = []
+    await expect(store.readOwnedRange(36, wavAsset.assetId, (total) => {
+      seenTotals.push(total)
+      return { start: 100, end: 255 }
+    })).resolves.toEqual({
+      asset: { mimeType: 'audio/wav' },
+      totalBytes: wavBytes.length,
+      bytes: wavBytes.subarray(100, 256),
+    })
+    expect(seenTotals).toEqual([wavBytes.length])
+
+    await expect(store.readOwnedRange(36, m4aAsset.assetId, () => ({ start: 0, end: 15 }))).resolves.toEqual({
+      asset: { mimeType: 'audio/mp4' },
+      totalBytes: m4aBytes.length,
+      bytes: m4aBytes.subarray(0, 16),
+    })
+    await expect(store.readOwnedRange(36, mp3Asset.assetId, () => ({ start: 3, end: 9 }))).resolves.toEqual({
+      asset: { mimeType: 'audio/mpeg' },
+      totalBytes: mp3().length,
+      bytes: mp3().subarray(3, 10),
+    })
+
+    // Probe-only (select => null) reads only the opening magic bytes, never the rest of the file.
+    let bytesReadFromHandle = 0
+    const open = fs.promises.open
+    const openSpy = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args)
+      const originalRead = handle.read.bind(handle)
+      handle.read = (async (...readArgs: Parameters<typeof handle.read>) => {
+        const result = await originalRead(...readArgs)
+        bytesReadFromHandle += result.bytesRead
+        return result
+      }) as typeof handle.read
+      return handle
+    })
+    await expect(store.readOwnedRange(36, wavAsset.assetId, () => null)).resolves.toEqual({
+      asset: { mimeType: 'audio/wav' },
+      totalBytes: wavBytes.length,
+      bytes: Buffer.alloc(0),
+    })
+    expect(bytesReadFromHandle).toBeLessThanOrEqual(12)
+    openSpy.mockRestore()
+
+    // Ownership isolation and invalid ranges.
+    await expect(store.readOwnedRange(37, wavAsset.assetId, () => null)).rejects.toThrow('该音频已不在本机')
+    await expect(store.readOwnedRange(36, wavAsset.assetId, (total) => ({ start: 0, end: total }))).rejects.toThrow('读取范围无效')
+    await expect(store.readOwnedRange(36, wavAsset.assetId, () => ({ start: 10, end: 5 }))).rejects.toThrow('读取范围无效')
+    await expect(store.readOwnedRange(36, wavAsset.assetId, () => ({ start: -1, end: 5 }))).rejects.toThrow('读取范围无效')
+
+    // Hard links, tampered content, TOCTOU changes and external deletion are rejected.
+    const filePath = await store.resolveOwnedFilePath(36, wavAsset.assetId)
+    fs.linkSync(filePath, `${filePath}.link`)
+    await expect(store.readOwnedRange(36, wavAsset.assetId, () => null)).rejects.toThrow('无效或超过安全上限')
+    fs.rmSync(`${filePath}.link`)
+
+    await expect(store.readOwnedRange(36, wavAsset.assetId, () => {
+      fs.appendFileSync(filePath, Buffer.from('extra'))
+      return { start: 0, end: 15 }
+    })).rejects.toThrow('在读取过程中发生变化')
+
+    fs.writeFileSync(filePath, Buffer.from('<html>not audio</html>'))
+    await expect(store.readOwnedRange(36, wavAsset.assetId, () => ({ start: 0, end: 3 }))).rejects.toThrow('音频内容无效')
+
+    fs.rmSync(filePath)
+    await expect(store.readOwnedRange(36, wavAsset.assetId, () => null)).rejects.toThrow(/^该音频已不在本机，可能已被移动或删除。$/)
+  })
 })
 
 /** A profile whose 文档 was moved to "another disk" and left a junction behind (「C 盘搬家」). */

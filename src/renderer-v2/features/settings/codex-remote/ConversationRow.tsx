@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { MessagesSquare } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+import { MessagesSquare, RefreshCw } from 'lucide-react'
 import { Button, Dialog, SettingRow } from '../../../ui'
 import { errorMessage } from '../../../business-common'
 import { useLatestRequest } from '../../../latest-request'
@@ -101,12 +101,16 @@ function ConversationDialog({ snapshot, api, busy, run, onClose }: { snapshot: C
   const text = codexRemoteConversationText
   const latest = useLatestRequest()
   const [state, setState] = useState<ListState>({ kind: 'loading' })
-  useEffect(() => {
+  const loadList = useCallback(() => {
     const current = latest.begin()
+    setState({ kind: 'loading' })
     void api.listCodexRemoteConversations()
       .then((list) => { if (current()) setState({ kind: 'loaded', list }) })
       .catch(() => { if (current()) setState({ kind: 'failed' }) })
   }, [api, latest])
+  useEffect(() => {
+    loadList()
+  }, [loadList])
   const [selected, setSelected] = useState(snapshot.conversation?.id ?? newConversation)
   const [failure, setFailure] = useState('')
   const choosing = busy === 'conversation'
@@ -141,7 +145,25 @@ function ConversationDialog({ snapshot, api, busy, run, onClose }: { snapshot: C
       <div className="v2-remote-conversation-list">
         <RadioCards label={text.dialogTitle} value={selected} options={conversationOptions(state, snapshot.conversation)} onChange={setSelected} layout="stack" testId="settings-remote-conversation-list" />
       </div>
-      {status ? <p className="v2-remote-conversation-status" role="status" data-testid="settings-remote-conversation-status">{status}</p> : null}
+      {status ? (
+        <div
+          className={state.kind === 'failed' ? 'v2-remote-conversation-status is-failed' : 'v2-remote-conversation-status'}
+          role="status"
+          data-testid="settings-remote-conversation-status"
+        >
+          <span>{status}</span>
+          {state.kind === 'failed' && (
+            <Button
+              size="xs"
+              icon={RefreshCw}
+              onClick={loadList}
+              testId="settings-remote-conversation-retry"
+            >
+              重试
+            </Button>
+          )}
+        </div>
+      ) : null}
       {failure ? <p className="v2-remote-conversation-error" role="alert" data-testid="settings-remote-conversation-error">{failure}</p> : null}
       <p className="v2-remote-conversation-note">{text.note(snapshot.permission === 'readOnly' ? '只读' : '默认')}</p>
     </Dialog>

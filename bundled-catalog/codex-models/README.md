@@ -5,9 +5,9 @@
 | 项 | 值 |
 | --- | --- |
 | 仓库 | <https://github.com/openai/codex> |
-| tag | `rust-v0.174.0`（提交 `2d42293d1d32079068f1e4ed8aa70fdbf146ec01`） |
+| tag | `rust-v0.177.3`（提交 `58a34cdec07973026e933ce8ee6d436df11d22b9`） |
 | 路径 | `codex-rs/models-manager/models.json` |
-| sha256 | `d50b6749506d97e5f334dbabcb666eb1689f423cf3e88cfabdcf3c536b873068` |
+| sha256 | `46a084eb29fd60c0c70794695f30cf0a427f02622e5c5888001bd010de64d8cb` |
 | 许可 | Apache-2.0，`LICENSE` 与 `NOTICE` 原样拷自同一 tag 的仓库根目录 |
 
 ## 为什么不能改
@@ -22,3 +22,4 @@
 2. 改 `electron/codex-model-catalog.ts` 的 `bundledCodexModelCatalogSource`：`tag` 与 `sha256`（`sha256sum models.json`）。改这份 README 的表格。
 3. 跑 `npx vitest run electron/codex-model-catalog.test.ts`：每个型号都要读得进（`rejected` 为空），要求的最低命令行版本（`codexModelCatalogRequiredCliVersion`）不能高过推荐版本。新名单要是用了 `codexModelCatalogEntryProblem` 不认识的固定取值，先查上游 `codex-rs/protocol/src/openai_models.rs` 再放进白名单。
 4. 用真二进制核一遍：推荐版本的命令行、桌面端当前带的那版 Codex，各在临时 `CODEX_HOME` 里写一份指向新名单的 `config.toml`，跑 `codex debug models` 能列出全部型号、`codex exec` 不报 `Model metadata ... not found`。读不进的版本要么抬 `codexModelCatalogMinimumCliVersion`（命令行）或 `codexDesktopModelCatalogMinimumBuild`（桌面端那一批），要么这次不换。
+5. 新型号官方标的最低版本比客户装的命令行新时，那一项不会丢：`fitCodexModelCatalogToCli` 从这份名单里那版命令行读得懂的同系列型号借资料顶上（2026-12-12 换 `rust-v0.177.3` 时加，GPT-6.3 Astra 标 0.177.0）。换完拿上一个推荐版本的命令行读一次按它筛过的名单，确认新型号还在、借的是哪一项。

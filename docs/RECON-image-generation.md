@@ -11,7 +11,7 @@
 |---|---|
 | Base URL | `https://xm.solov.cc` |
 | 文生图端点 | GPT Image / 即梦 / Grok 使用 `POST /v1/images/generations`；Gemini 3.1 Flash Image 使用 `POST /v1/chat/completions` |
-| 图生图端点 | `POST /v1/images/edits`（**multipart/form-data，不接受 JSON**） |
+| 图生图端点 | GPT Image / Grok 使用 `POST /v1/images/edits`（**multipart/form-data，不接受 JSON**）；Gemini 出图带参考图仍走 `POST /v1/chat/completions`，参考图作为 `image_url` data URI 跟在文字后面（见 §4.3 末尾） |
 | 鉴权 | `Authorization: Bearer sk-xxx`（星芒后台「API 密钥」页签发） |
 | 令牌分组 | 令牌须属于包含目标模型的分组；无限画布默认使用 `生图分组` |
 | 超时建议 | **客户端 ≥ 300 秒**。4K high 实测最长 183 秒；网关侧 nginx 已放宽到 1800s，瓶颈只在客户端 |
@@ -26,8 +26,7 @@
 |---|---|---|---|---|
 | `gpt-image-2` | OpenAI 官方 | generations / edits | **b64_json** | ✅ 主力，实测最稳 |
 | `gpt-image-2-2026-04-21` | OpenAI 官方 | 同上 | b64_json | ✅（`gpt-image-2` 的实际快照版，行为一致） |
-| `gpt-image-1` | OpenAI 官方 | 同上 | b64_json | ✅ 可用，但同画质成本高于 image-2，无理由不选 |
-| `gpt-image-1.5` | OpenAI 官方 | — | — | ❌ 项目权限 403，**暂不可用，不要暴露给用户** |
+| `gpt-image-1`、`gpt-image-1.5` | OpenAI 官方 | — | — | ❌ 2026-12-10 站上已下架，客户端不再单独处理 |
 | `jimeng_high_aes_general_v21_L` | 火山引擎即梦 | 仅 generations | **url**（字节 CDN） | ✅ 可用；便宜、快（8–20s），中文语义好 |
 | `gemini-3.1-flash-image` | Google Gemini | chat completions | `message.content` 内的 Markdown data URL | ✅ 2026-08-19 生产实测 200；约 25.6s |
 
@@ -40,7 +39,6 @@
 | 模型 | 规则 | 非法时的报错 |
 |---|---|---|
 | gpt-image-2 系 | **任意尺寸，但宽、高都必须是 16 的倍数**（如 1536x1152、3840x2160、720x1280） | `Invalid size 'WxH'. Width and height must both be divisible by 16.` |
-| gpt-image-1 | 仅 `1024x1024` / `1024x1536` / `1536x1024` / `auto` 四选一 | `Invalid size ... Supported sizes are 1024x1024, 1024x1536, 1536x1024, and auto.` |
 | 即梦 | `1024x1024` 等常规尺寸 | — |
 | Gemini 3.1 Flash Image | 前端尺寸预设映射为 `extra_body.google.image_config.aspect_ratio`；当前支持 1:1、4:3、3:4、16:9、9:16、3:2、2:3、5:4、4:5、21:9 | 不支持的比例在付费请求前拦截 |
 
@@ -115,7 +113,9 @@ UI 对所有模型显示三个档位；不支持的 2K/4K 保持可见但禁用�
 }
 ```
 
-响应图片位于 `choices[].message.content`，形如 `![image](data:image/jpeg;base64,...)`。主进程只提取 PNG/JPEG/WebP，校验实际文件魔数后立即写入账号/项目资产目录；base64 不得进入 renderer、日志或工作流 JSON。该模型当前不支持 `/v1/images/edits`，图像编辑节点必须在请求前拒绝。
+响应图片位于 `choices[].message.content`，形如 `![image](data:image/jpeg;base64,...)`。主进程只提取 PNG/JPEG/WebP，校验实际文件魔数后立即写入账号/项目资产目录；base64 不得进入 renderer、日志或工作流 JSON。
+
+Gemini 不支持 `/v1/images/edits`（New API 的 Gemini 适配器没有这个模式，2026-12-10 对 rc.52 核过）。带参考图时照旧发上面这条对话请求，只是 `messages[0].content` 换成内容数组：第一段是 `{"type":"text"}` 的描述，后面每张参考图一段 `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`。New API 把 data URI 换成 Gemini 的 `inlineData`，`TEXT + IMAGE` 输出和 `image_config` 不受影响（relaykit `relayconvert/internal/oai_chat/to_gemini_chat_req.go`，2026-07 的 v0.1.0 到 2026-11 的 v0.3.9 都是这样；relaykit 是 New API 仓库里单独的 Go 模块，主模块 zip 里没有，要另从 `proxy.golang.org/github.com/!quantum!nous/new-api/relaykit/@v/` 下）。客户端（`ai-image-service.ts` 的 `editThroughChat`）先把每张参考图缩到对话附图那个标准（长边 2048、2 MB 以内，`prepareImageReference`），不发蒙版。线上渠道实际照不照着参考图出图，2026-12-10 还没在线上实测过。
 
 ---
 
@@ -135,7 +135,7 @@ curl -X POST https://xm.solov.cc/v1/images/edits \
   -F "image[]=@origin.png;type=image/png"
 ```
 
-- 仅 gpt-image 系支持 edits；即梦不支持
+- 仅 gpt-image 系（和 Grok 图片）支持 edits；即梦不支持；Gemini 走对话接口带参考图（见 §4.3 末尾）
 - 成本增量小：1 张 720×1280 原图仅 +857 输入 token（≈总成本 +6%），大头永远在输出
 
 ---
@@ -198,7 +198,7 @@ curl -X POST https://xm.solov.cc/v1/images/edits \
 
 ## 8. 给画布的集成建议清单
 
-1. **模型下拉使用服务端列表与本地能力表的交集**：当前显示 `gpt-image-2`（默认）、`gemini-3.1-flash-image`、`gpt-image-1`、即梦和已验证的 Grok 图片模型；隐藏 1.5 和快照版
+1. **模型下拉使用服务端列表与本地能力表的交集**：当前显示 `gpt-image-2`（默认）、`gemini-3.1-flash-image`、即梦和已验证的 Grok 图片模型；隐藏快照版
 2. **quality 显式传参**，默认 `low`；"高清出图"按钮才用 `high`，并在 UI 上提示费用与耗时差
 3. **尺寸预设 + 自定义校验**：预设 1024²、1536×1152（4:3）、1280×720（16:9）、720×1280（9:16）、3840×2160（4K）；自定义输入实时校验 16 倍数
 4. **草稿→定稿工作流**：构图阶段 low（约 0.09 元/张），确认后同参数 high 重出（比全程 high 省 95%）

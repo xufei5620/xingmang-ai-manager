@@ -9,6 +9,7 @@ import {
   CanvasSource,
   canEncodeAudio,
   canEncodeVideo,
+  CustomSource,
   FLAC,
   Input,
   MATROSKA,
@@ -19,15 +20,39 @@ import {
   Output,
   QTFF,
   QUALITY_HIGH,
+  StreamTarget,
   WAVE,
   WEBM,
+  WebMOutputFormat,
   type InputAudioTrack,
   type InputVideoTrack,
+  type OutputFormat,
+  type Source,
+  type StreamTargetChunk,
+  type Target,
   type WrappedCanvas,
 } from 'mediabunny'
 import { layoutVideoStudioCaption, paintVideoStudioCaption, videoStudioCaptionFont, type VideoStudioCaptionStyle } from './captions'
-import { videoStudioMusicUnreadableMessage, type VideoStudioComposeProgress, type VideoStudioComposeRequest, type VideoStudioComposeResult, type VideoStudioComposeStage } from './compose-protocol'
-import { chooseVideoStudioEncoding, type VideoStudioEncodeProbe } from './encoding'
+import {
+  defaultVideoStudioStreamReadCacheBytes,
+  defaultVideoStudioStreamWriteChunkBytes,
+  maxVideoStudioStreamChunkBytes,
+  maxVideoStudioStreamReadCacheBytes,
+  minVideoStudioStreamReadCacheBytes,
+  videoStudioMusicUnreadableMessage,
+  type VideoStudioComposeProgress,
+  type VideoStudioComposeRequest,
+  type VideoStudioComposeResult,
+  type VideoStudioComposeStage,
+  type VideoStudioStreamComposeResult,
+} from './compose-protocol'
+import {
+  chooseVideoStudioContainerEncoding,
+  type VideoStudioEncodeProbe,
+  type VideoStudioEncodingPreference,
+  type VideoStudioMp4FastStart,
+  type VideoStudioOutputContainer,
+} from './encoding'
 import { isVideoStudioAbort, throwIfVideoStudioAborted, VideoStudioError } from './errors'
 import { createVideoStudioMusicMixer, type VideoStudioMusicMixer, type VideoStudioMusicSource } from './music'
 import { createVideoStudioPcmAssembler, type VideoStudioDecodedAudio, type VideoStudioPcmAssembler, type VideoStudioPcmChunk } from './pcm'
@@ -38,6 +63,7 @@ import {
   videoStudioFadeLevel,
   videoStudioSamplesPerFrame,
   videoStudioSourceFrameTimes,
+  type VideoStudioRenderOptions,
   type VideoStudioRenderPlan,
   type VideoStudioSegment,
 } from './timeline'
@@ -49,12 +75,56 @@ export interface VideoStudioComposeHooks {
   probe?: VideoStudioEncodeProbe
 }
 
+export interface VideoStudioByteSource {
+  getSize(): Promise<number>
+  /** 按左闭右开区间 [start, end) 拉取字节，单次跨度受 maxChunkBytes（≤ 4 MB）约束。 */
+  read(start: number, end: number): Promise<Uint8Array>
+  dispose?(): void | Promise<void>
+}
+
+export interface VideoStudioByteSink {
+  /** 按绝对文件偏移写入数据块，单块受 maxChunkBytes（≤ 4 MB）约束。 */
+  write(position: number, data: Uint8Array): Promise<void>
+  close?(): Promise<void>
+  abort?(reason?: unknown): Promise<void>
+}
+
+export interface VideoStudioStreamComposeClipInput {
+  source: VideoStudioByteSource
+  trimStart?: number
+  trimEnd?: number
+  caption?: string
+}
+
+export interface VideoStudioStreamComposeInput {
+  clips: VideoStudioStreamComposeClipInput[]
+  options: VideoStudioRenderOptions
+  sink: VideoStudioByteSink
+  music?: { source: VideoStudioByteSource, gain: number }
+  clipGain?: number
+  encoding?: VideoStudioEncodingPreference
+  maxReadCacheBytes?: number
+  chunkBytes?: number
+}
+
+export interface VideoStudioCustomSourceOptions {
+  maxCacheBytes?: number
+  maxChunkBytes?: number
+}
+
+export interface VideoStudioStreamTargetOptions {
+  chunkSize?: number
+  maxChunkBytes?: number
+  onWritten?(totalBytesWritten: number): void
+}
+
 interface ReadClip {
   input: Input
   video: InputVideoTrack
   audio: InputAudioTrack | null
   start: number
   end: number
+  disposed: boolean
 }
 
 // 进度三段的分量：读片段很快，几乎全部时间花在逐帧画和编码上。
@@ -100,9 +170,145 @@ function createProgressReporter(onProgress: VideoStudioComposeHooks['onProgress'
   }
 }
 
-async function readClip(data: ArrayBuffer, index: number): Promise<ReadClip> {
+function clampInteger(value: number | undefined, minimum: number, maximum: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(maximum, Math.max(minimum, Math.floor(value)))
+}
+
+/**
+ * 将按需分片字节源包装为 mediabunny CustomSource（fileSystem 预取策略 + 有界缓存）。
+ * 若上层某次请求超过 maxChunkBytes（默认 2 MB，硬顶 4 MB），自动经 ReadableStream 逐块拉片，
+ * 绝不把整段大视频读入内存或发出超过 4 MB 的 IPC 分片请求。
+ */
+export function createVideoStudioCustomSource(
+  source: VideoStudioByteSource,
+  options: VideoStudioCustomSourceOptions = {},
+): CustomSource {
+  const maxCacheSize = clampInteger(
+    options.maxCacheBytes,
+    minVideoStudioStreamReadCacheBytes,
+    maxVideoStudioStreamReadCacheBytes,
+    defaultVideoStudioStreamReadCacheBytes,
+  )
+  const maxChunkBytes = clampInteger(
+    options.maxChunkBytes,
+    64 * 1024,
+    maxVideoStudioStreamChunkBytes,
+    defaultVideoStudioStreamWriteChunkBytes,
+  )
+  let sizePromise: Promise<number> | null = null
+
+  function resolveSize(): Promise<number> {
+    if (!sizePromise) {
+      sizePromise = Promise.resolve().then(() => source.getSize()).then((size) => {
+        if (!Number.isSafeInteger(size) || size <= 0) throw new VideoStudioError('视频片段大小无效')
+        return size
+      })
+    }
+    return sizePromise
+  }
+
+  return new CustomSource({
+    maxCacheSize,
+    prefetchProfile: 'fileSystem',
+    getSize: resolveSize,
+    read(start: number, end: number) {
+      if (end - start <= maxChunkBytes) {
+        return source.read(start, end)
+      }
+      let cursor = start
+      return new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (cursor >= end) {
+            controller.close()
+            return
+          }
+          const sliceEnd = Math.min(end, cursor + maxChunkBytes)
+          const bytes = await source.read(cursor, sliceEnd)
+          if (bytes.byteLength === 0) {
+            controller.close()
+            return
+          }
+          cursor += bytes.byteLength
+          controller.enqueue(bytes)
+        },
+      })
+    },
+    dispose() {
+      return source.dispose?.()
+    },
+  })
+}
+
+/**
+ * 将主进程原子流式写入会话包装为 mediabunny StreamTarget：
+ * - 开启 chunked 合并写以减少 IPC 次数，同时硬限单次写块 ≤ 4 MB；
+ * - WritableStream.write 串行 await sink.write，天然对编码器施加背压，避免未落盘数据在内存中堆积。
+ */
+export function createVideoStudioStreamTarget(
+  sink: VideoStudioByteSink,
+  options: VideoStudioStreamTargetOptions = {},
+): { target: StreamTarget, totalBytesWritten: () => number } {
+  const maxChunkBytes = clampInteger(
+    options.maxChunkBytes,
+    64 * 1024,
+    maxVideoStudioStreamChunkBytes,
+    maxVideoStudioStreamChunkBytes,
+  )
+  const chunkSize = clampInteger(
+    options.chunkSize,
+    64 * 1024,
+    maxChunkBytes,
+    Math.min(defaultVideoStudioStreamWriteChunkBytes, maxChunkBytes),
+  )
+  let maxEndOffset = 0
+
+  const writable = new WritableStream<StreamTargetChunk>({
+    async write(chunk) {
+      const { data, position } = chunk
+      if (data.byteLength === 0) return
+      let offset = 0
+      while (offset < data.byteLength) {
+        const nextEnd = Math.min(data.byteLength, offset + maxChunkBytes)
+        const slice = offset === 0 && nextEnd === data.byteLength ? data : data.subarray(offset, nextEnd)
+        await sink.write(position + offset, slice)
+        const writtenEnd = position + nextEnd
+        if (writtenEnd > maxEndOffset) {
+          maxEndOffset = writtenEnd
+          options.onWritten?.(maxEndOffset)
+        }
+        offset = nextEnd
+      }
+    },
+    async close() {
+      await sink.close?.()
+    },
+    async abort(reason) {
+      await sink.abort?.(reason)
+    },
+  })
+
+  return {
+    target: new StreamTarget(writable, { chunked: true, chunkSize }),
+    totalBytesWritten() {
+      return maxEndOffset
+    },
+  }
+}
+
+/** 按容器与流式模式创建 mediabunny OutputFormat（MP4 流式默认 fastStart: false 零整包内存缓存，也支持 fragmented 与 WebM）。 */
+export function createVideoStudioOutputFormat(
+  container: VideoStudioOutputContainer,
+  options: { mp4FastStart?: VideoStudioMp4FastStart, streaming?: boolean } = {},
+): OutputFormat {
+  if (container === 'webm') return new WebMOutputFormat()
+  const fastStart = options.mp4FastStart ?? (options.streaming ? false : 'in-memory')
+  return new Mp4OutputFormat({ fastStart })
+}
+
+async function readClipFromSource(source: Source, index: number): Promise<ReadClip> {
   const label = `第 ${index + 1} 段`
-  const input = new Input({ source: new BufferSource(data), formats: readableFormats })
+  const input = new Input({ source, formats: readableFormats })
   try {
     if (!await input.canRead()) throw new VideoStudioError(`${label}不是能读的视频文件（支持 MP4、MOV、WebM）`)
     const video = await input.getPrimaryVideoTrack()
@@ -111,7 +317,7 @@ async function readClip(data: ArrayBuffer, index: number): Promise<ReadClip> {
     let audio = await input.getPrimaryAudioTrack()
     if (audio && !await audio.canDecode()) throw new VideoStudioError(`${label}片段的音频格式本机无法解码`)
     if (audio && await audio.computeDuration() <= await audio.getFirstTimestamp()) audio = null
-    return { input, video, audio, start: await video.getFirstTimestamp(), end: await video.computeDuration() }
+    return { input, video, audio, start: await video.getFirstTimestamp(), end: await video.computeDuration(), disposed: false }
   } catch (error) {
     input.dispose()
     if (error instanceof VideoStudioError) throw error
@@ -119,8 +325,8 @@ async function readClip(data: ArrayBuffer, index: number): Promise<ReadClip> {
   }
 }
 
-async function readMusic(data: ArrayBuffer): Promise<ReadMusic> {
-  const input = new Input({ source: new BufferSource(data), formats: musicFormats })
+async function readMusicFromSource(source: Source): Promise<ReadMusic> {
+  const input = new Input({ source, formats: musicFormats })
   try {
     if (!await input.canRead()) throw new VideoStudioError(videoStudioMusicUnreadableMessage)
     const track = await input.getPrimaryAudioTrack()
@@ -251,49 +457,77 @@ async function addSegmentAudio(
   }
 }
 
-/**
- * 把几段片段按顺序拼成一个 MP4：统一成同一个画面大小（裁边或补黑边）、烧进字幕、
- * 声音重采样后接在一起，没有声音的片段那一段是静音。整个成片在内存里组装，结束时
- * 一次交回字节。可以在页面里直接调，也可以放进后台线程（compose-worker.ts）。
- */
-export async function composeVideoStudio(request: VideoStudioComposeRequest, hooks: VideoStudioComposeHooks = {}): Promise<VideoStudioComposeResult> {
+interface ComposePipelineClip {
+  source: Source
+  trimStart?: number
+  trimEnd?: number
+  caption?: string
+}
+
+interface ComposePipelineInput {
+  clips: ComposePipelineClip[]
+  options: VideoStudioRenderOptions
+  target: Target
+  streaming: boolean
+  music?: { source: Source, gain: number }
+  clipGain?: number
+  encoding?: VideoStudioEncodingPreference
+}
+
+interface ComposePipelineMetadata {
+  mimeType: string
+  container: VideoStudioOutputContainer
+  videoCodec: VideoStudioComposeResult['videoCodec']
+  audioCodec: VideoStudioComposeResult['audioCodec']
+  width: number
+  height: number
+  duration: number
+}
+
+async function runComposePipeline(
+  input: ComposePipelineInput,
+  hooks: VideoStudioComposeHooks,
+): Promise<ComposePipelineMetadata> {
   const { signal } = hooks
   const report = createProgressReporter(hooks.onProgress)
   throwIfVideoStudioAborted(signal)
   const clips: ReadClip[] = []
   let music: ReadMusic | null = null
   let output: Output | null = null
-  const clipGain = request.clipGain ?? 1
+  const clipGain = input.clipGain ?? 1
   try {
-    for (const [index, clip] of request.clips.entries()) {
-      clips.push(await readClip(clip.data, index))
+    for (const [index, clip] of input.clips.entries()) {
+      clips.push(await readClipFromSource(clip.source, index))
       throwIfVideoStudioAborted(signal)
-      report('reading', clips.length / request.clips.length)
+      report('reading', clips.length / input.clips.length)
     }
-    if (request.music) {
-      music = await readMusic(request.music.data)
+    if (input.music) {
+      music = await readMusicFromSource(input.music.source)
       throwIfVideoStudioAborted(signal)
     }
     const plan = buildVideoStudioRenderPlan(clips.map((clip, index) => ({
       start: clip.start,
       end: clip.end,
-      trimStart: request.clips[index].trimStart,
-      trimEnd: request.clips[index].trimEnd,
-      caption: request.clips[index].caption,
-    })), request.options)
-    const encoding = await chooseVideoStudioEncoding(
+      trimStart: input.clips[index].trimStart,
+      trimEnd: input.clips[index].trimEnd,
+      caption: input.clips[index].caption,
+    })), input.options)
+    const encoding = await chooseVideoStudioContainerEncoding(
       { width: plan.width, height: plan.height, frameRate: plan.frameRate, sampleRate: videoStudioAudioSampleRate, numberOfChannels: videoStudioAudioChannels },
       Boolean(music) || (clipGain > 0 && clips.some((clip) => clip.audio)),
       hooks.probe ?? mediabunnyEncodeProbe,
-      request.encoding,
+      input.encoding,
     )
     throwIfVideoStudioAborted(signal)
 
     const canvas = new OffscreenCanvas(plan.width, plan.height)
     const context = canvas.getContext('2d', { alpha: false })
     if (!context) throw new VideoStudioError('本机不支持后台渲染画面，无法导出视频')
-    const target = new BufferTarget()
-    output = new Output({ format: new Mp4OutputFormat({ fastStart: 'in-memory' }), target })
+    const format = createVideoStudioOutputFormat(encoding.container, {
+      mp4FastStart: input.encoding?.mp4FastStart,
+      streaming: input.streaming,
+    })
+    output = new Output({ format, target: input.target })
     const videoSource = new CanvasSource(canvas, { codec: encoding.video, quality: QUALITY_HIGH, keyFrameInterval: 2 })
     output.addVideoTrack(videoSource, { frameRate: plan.frameRate })
     const audioSource = encoding.audio ? new AudioSampleSource({ codec: encoding.audio, quality: QUALITY_HIGH }) : null
@@ -301,12 +535,12 @@ export async function composeVideoStudio(request: VideoStudioComposeRequest, hoo
     await output.start()
 
     const totalAudioFrames = plan.frameCount * videoStudioSamplesPerFrame(plan.frameRate)
-    const mixer: VideoStudioMusicMixer | null = music && request.music
+    const mixer: VideoStudioMusicMixer | null = music && input.music
       ? createVideoStudioMusicMixer(musicSource(music, signal), {
         sampleRate: videoStudioAudioSampleRate,
         chunkFrames: videoStudioAudioSampleRate,
         totalFrames: totalAudioFrames,
-        gain: request.music.gain,
+        gain: input.music.gain,
         fadeFrames: musicFadeSeconds * videoStudioAudioSampleRate,
       })
       : null
@@ -340,9 +574,14 @@ export async function composeVideoStudio(request: VideoStudioComposeRequest, hoo
       })
       : null
 
-    const captionStyle = { size: request.options.captionSize, position: request.options.captionPosition }
+    const captionStyle = { size: input.options.captionSize, position: input.options.captionPosition }
+    // 记录每个源片段最后一次出现的分段位置：用完立即 dispose() 释放 CustomSource 缓存与解码器内存。
+    const lastSegmentForClip = new Map<number, number>()
+    for (const [segmentIndex, segment] of plan.segments.entries()) {
+      lastSegmentForClip.set(segment.clipIndex, segmentIndex)
+    }
     let framesDone = 0
-    for (const segment of plan.segments) {
+    for (const [segmentIndex, segment] of plan.segments.entries()) {
       const clip = clips[segment.clipIndex]
       await renderSegmentFrames(clip, segment, plan, captionStyle, context, videoSource, () => {
         framesDone += 1
@@ -350,22 +589,107 @@ export async function composeVideoStudio(request: VideoStudioComposeRequest, hoo
       }, signal)
       // 一段画面接着这一段的声音，两条轨在复用器里始终只差十几秒，不会一条跑到另一条前面太远。
       if (assembler) await addSegmentAudio(clip, segment, plan, assembler, clipGain, signal)
+      if (lastSegmentForClip.get(segment.clipIndex) === segmentIndex && !clip.disposed) {
+        clip.disposed = true
+        clip.input.dispose()
+      }
     }
     if (assembler) await assembler.finish(totalAudioFrames)
 
     report('finishing', 0)
     throwIfVideoStudioAborted(signal)
     await output.finalize()
-    const data = target.buffer
-    if (!data) throw new VideoStudioError('成片写入失败，请重试')
     const mimeType = await output.getMimeType()
     report('finishing', 1)
-    return { data, mimeType, videoCodec: encoding.video, audioCodec: encoding.audio, width: plan.width, height: plan.height, duration: plan.duration }
+    return {
+      mimeType,
+      container: encoding.container,
+      videoCodec: encoding.video,
+      audioCodec: encoding.audio,
+      width: plan.width,
+      height: plan.height,
+      duration: plan.duration,
+    }
   } catch (error) {
     if (output && output.state !== 'finalized' && output.state !== 'canceled') await output.cancel().catch(() => undefined)
     throw error
   } finally {
-    for (const clip of clips) clip.input.dispose()
+    for (const clip of clips) {
+      if (!clip.disposed) {
+        clip.disposed = true
+        clip.input.dispose()
+      }
+    }
     music?.input.dispose()
+  }
+}
+
+/**
+ * 把几段片段按顺序拼成一个 MP4：统一成同一个画面大小（裁边或补黑边）、烧进字幕、
+ * 声音重采样后接在一起，没有声音的片段那一段是静音。整个成片在内存里组装，结束时
+ * 一次交回字节。保留既有签名以 100% 兼容原有调用与单测。
+ */
+export async function composeVideoStudio(request: VideoStudioComposeRequest, hooks: VideoStudioComposeHooks = {}): Promise<VideoStudioComposeResult> {
+  const target = new BufferTarget()
+  const metadata = await runComposePipeline({
+    clips: request.clips.map((clip) => ({
+      source: new BufferSource(clip.data),
+      trimStart: clip.trimStart,
+      trimEnd: clip.trimEnd,
+      caption: clip.caption,
+    })),
+    options: request.options,
+    target,
+    streaming: false,
+    ...(request.music ? { music: { source: new BufferSource(request.music.data), gain: request.music.gain } } : {}),
+    ...(request.clipGain === undefined ? {} : { clipGain: request.clipGain }),
+    encoding: request.encoding,
+  }, hooks)
+  const data = target.buffer
+  if (!data) throw new VideoStudioError('成片写入失败，请重试')
+  return {
+    data,
+    mimeType: metadata.mimeType,
+    videoCodec: metadata.videoCodec,
+    audioCodec: metadata.audioCodec,
+    width: metadata.width,
+    height: metadata.height,
+    duration: metadata.duration,
+  }
+}
+
+/**
+ * 流式合成内核：通过 CustomSource 按需分片拉取源视频/配乐，通过 StreamTarget 按块流式输出，
+ * 每段渲染完即刻释放解复用器缓冲，避免多段长视频同时驻留内存触及 OOM 墙。
+ */
+export async function composeVideoStudioStream(
+  input: VideoStudioStreamComposeInput,
+  hooks: VideoStudioComposeHooks = {},
+): Promise<VideoStudioStreamComposeResult> {
+  const sourceOptions: VideoStudioCustomSourceOptions = {
+    maxCacheBytes: input.maxReadCacheBytes,
+    maxChunkBytes: input.chunkBytes,
+  }
+  const { target, totalBytesWritten } = createVideoStudioStreamTarget(input.sink, {
+    chunkSize: input.chunkBytes,
+    maxChunkBytes: input.chunkBytes,
+  })
+  const metadata = await runComposePipeline({
+    clips: input.clips.map((clip) => ({
+      source: createVideoStudioCustomSource(clip.source, sourceOptions),
+      trimStart: clip.trimStart,
+      trimEnd: clip.trimEnd,
+      caption: clip.caption,
+    })),
+    options: input.options,
+    target,
+    streaming: true,
+    ...(input.music ? { music: { source: createVideoStudioCustomSource(input.music.source, sourceOptions), gain: input.music.gain } } : {}),
+    ...(input.clipGain === undefined ? {} : { clipGain: input.clipGain }),
+    encoding: input.encoding,
+  }, hooks)
+  return {
+    ...metadata,
+    totalBytesWritten: totalBytesWritten(),
   }
 }

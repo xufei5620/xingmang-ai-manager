@@ -1,5 +1,6 @@
 import { inspectModel } from './api'
-import { defaultChatSettings, imageSizeFits, pickChatGroup, type ChatCatalogEntry, type ChatGroupContext, type ChatSettings } from './state'
+import { defaultChatSettings, imageSizeFits, isChatImageGroup, pickChatGroup, type ChatCatalogEntry, type ChatGroupContext, type ChatSettings } from './state'
+import { preferredChatModelEntry } from './model-names'
 
 /**
  * 出图用的那一份设置（融合第 4 步）：对话里「生成图片」那一档和视频工作台「AI 生成图片」的出图框记的是同一份，
@@ -112,9 +113,11 @@ export function fitImageOptions<T extends Pick<ChatSettings, 'size' | 'quality' 
  */
 export function applySharedImageSettings(settings: ChatSettings, shared: SharedImageSettings | null, catalog: readonly ChatCatalogEntry[], context: ChatGroupContext): ChatSettings {
   if (settings.mode !== 'image' || !shared) return settings
-  const entry = catalog.find((item) => item.model === shared.model)
+  // 记的是只在别的分组有的型号、图片分组里有同一个模型的另一个名字：换成图片分组那个（同 settleChatModel）。
+  const found = catalog.find((item) => item.model === shared.model)
+  const entry = found && preferredChatModelEntry(catalog, found, (name) => isChatImageGroup(name, context.groups))
   const model = entry ? entry.model : settings.model
-  const group = entry ? entry.groups.includes(shared.group) ? shared.group : pickChatGroup(entry.groups, { ...context, current: settings.group, mode: 'image' }) : settings.group
+  const group = entry ? pickChatGroup(entry.groups, { ...context, current: entry.groups.includes(shared.group) ? shared.group : settings.group, mode: 'image' }) : settings.group
   const next = fitImageOptions(model, { ...settings, model, group, size: shared.size, quality: shared.quality, imageResolution: shared.imageResolution })
   return next.model === settings.model && next.group === settings.group && next.size === settings.size && next.quality === settings.quality && next.imageResolution === settings.imageResolution ? settings : next
 }

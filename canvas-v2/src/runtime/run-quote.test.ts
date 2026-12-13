@@ -51,15 +51,15 @@ describe('canvas run quote', () => {
   it('counts requests it cannot price instead of guessing', () => {
     const quote = buildCanvasRunQuote({ items: [item({}), item({ model: 'unlisted', requestCount: 2 }), item({ group: '没有的分组' }), item({ model: undefined })] }, snapshot)!
     expect(quote).toMatchObject({ pricedRequests: 1, unknownRequests: 4 })
-    expect(canvasRunQuoteText({ state: 'ready', quote })).toBe('预计约 $0.06，另有 4 次价格未知')
+    expect(canvasRunQuoteText({ state: 'ready', quote })).toBe('预计约 $0.06，另有 4 次价格暂未获取')
     // Prototype keys are not prices.
     expect(buildCanvasRunQuote({ items: [item({ model: 'constructor', group: 'constructor' })] }, snapshot)).toMatchObject({ pricedRequests: 0, unknownRequests: 1 })
   })
 
-  it('says 价格未知 when the host cannot price the account at all', () => {
+  it('says 价格暂未获取 when the host cannot price the account at all', () => {
     const quote = buildCanvasRunQuote({ items: [item({ requestCount: 2 })] }, null)!
     expect(quote).toEqual({ estimateUsd: 0, pricedRequests: 0, unknownRequests: 2, approximate: false })
-    expect(canvasRunQuoteText({ state: 'ready', quote })).toBe('价格未知')
+    expect(canvasRunQuoteText({ state: 'ready', quote })).toBe('价格暂未获取')
   })
 
   it('marks an estimate, never shows a small charge as free, and says it is working while it asks', () => {

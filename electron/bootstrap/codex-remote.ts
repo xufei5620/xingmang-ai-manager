@@ -44,6 +44,10 @@ export interface CodexRemoteBootstrapOptions {
   suspended?(): boolean
   /** 手机上发「状态」时报的余额（美元，YF-18）；没登录、读不到回 null。 */
   readBalanceUsd?(): Promise<number | null>
+  /** 测试接缝：缺省取 process.platform。 */
+  platform?: NodeJS.Platform
+  /** 测试接缝：非 Windows 上核对当前进程是否为 root（uid 0），缺省取 process.getuid。 */
+  getuid?(): number
 }
 
 const elevatedMessage = '星芒正以管理员身份运行，为保障安全，此时无法开启遥控。请以普通方式重新打开星芒。'
@@ -79,21 +83,29 @@ export function isAlwaysElevatedWindowsAccount(
  * 以及账号本身就带管理员权限的那种（isAlwaysElevatedWindowsAccount）。右键「以管理员身份运行」（trusted-only）
  * 照旧不许。标签读不出来时 highIntegrity 是缺省，这时的 same-user 确认不了是哪一种：两步都探测失败时是按
  * 普通用户兜底（windows-elevation 2026-09-23 的产品决定，为了让命令行工具照常能装能开），遥控不跟着放行。
+ *
+ * 非 Windows（macOS、Linux）从不提权，但一旦以 root（uid 0）运行，拉起的 Codex 和它执行的每条命令都带 root 权限，
+ * 同样禁止开启手机遥控（T5）。
  */
 export function resolveCodexRemoteAvailability(
   platform: NodeJS.Platform,
   execution: CodexRemoteWindowsExecution,
+  getuid: (() => number) | undefined = process.getuid,
 ): string | null {
-  if (platform !== 'win32') return null
+  if (platform !== 'win32') {
+    return typeof getuid === 'function' && getuid() === 0 ? elevatedMessage : null
+  }
   if (execution.mode !== 'same-user') return elevatedMessage
   if (execution.highIntegrity === false || isAlwaysElevatedWindowsAccount(platform, execution)) return null
   return unconfirmedMessage
 }
 
 export function createCodexRemote(options: CodexRemoteBootstrapOptions): CodexRemoteService {
+  const platform = options.platform ?? process.platform
+  const getuid = options.getuid ?? process.getuid
   const env = commandEnvironment(options.codexEnv)
   const directory = path.join(options.managerDataDirectory, 'codex-remote')
-  const store = new CodexRemoteStore(directory, safeStorage)
+  const store = new CodexRemoteStore(directory, safeStorage, platform)
   return new CodexRemoteService({
     store,
     imageStore: createRemoteImageStore(path.join(directory, 'images')),
@@ -101,6 +113,7 @@ export function createCodexRemote(options: CodexRemoteBootstrapOptions): CodexRe
     fetch: options.fetch,
     appVersion: options.appVersion,
     homeDirectory: options.homeDirectory,
+    platform,
     log: (level, event, detail) => options.runtimeLog.log(level, 'codex-remote', event, `手机遥控：${event}`, detail),
     spawnCodex: () => options.enqueueLaunch(() => spawnCodexAppServer({
       env,
@@ -113,9 +126,9 @@ export function createCodexRemote(options: CodexRemoteBootstrapOptions): CodexRe
       return key ? [key] : []
     },
     // 管理员身份那句在前：那句告诉他自己能怎么办。
-    inspectAvailability: () => resolveCodexRemoteAvailability(process.platform, options.windowsExecution)
+    inspectAvailability: () => resolveCodexRemoteAvailability(platform, options.windowsExecution, getuid)
       ?? (options.suspended?.() ? codexRemoteOffMessage : null),
-    alwaysElevatedAccount: isAlwaysElevatedWindowsAccount(process.platform, options.windowsExecution),
+    alwaysElevatedAccount: isAlwaysElevatedWindowsAccount(platform, options.windowsExecution),
     checkCodexReady: async () => (await isCodexCliInstalled(options.codexEnv)
       ? null
       : '本机尚未安装 Codex CLI，请先在首页完成安装。'),

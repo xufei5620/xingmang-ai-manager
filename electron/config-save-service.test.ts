@@ -116,6 +116,27 @@ describe('config save service', () => {
     await first
     expect(dependencies.inspectCliTool).not.toHaveBeenCalled()
   })
+
+  it('notifies Codex remote control after writing Codex or DeepSeek config, and stays silent for previews or other tools', async () => {
+    const onCodexConfigChanged = vi.fn()
+    const deepSeekFetch = vi.fn<typeof fetch>(async () => Response.json({ data: [{ id: 'deepseek-flash' }, { id: 'deepseek-v4-pro' }] }))
+    const { relayFetch, service } = createService({
+      getExternalClientAccountId: () => 'user-1',
+      onCodexConfigChanged,
+      deepSeekFetch,
+    })
+    relayFetch.mockImplementation(async () => Response.json({ data: [{ id: 'claude-fixture' }, { id: 'gpt-fixture' }] }))
+
+    await service.saveConfig({ provider: 'claude', apiKey: 'sk-claude', model: 'claude-fixture', mode: 'merge' }, false)
+    await service.saveConfig({ provider: 'codex', apiKey: 'sk-codex', model: 'gpt-fixture', mode: 'merge' }, true)
+    expect(onCodexConfigChanged).not.toHaveBeenCalled()
+
+    await service.saveConfig({ provider: 'codex', apiKey: 'sk-codex', model: 'gpt-fixture', mode: 'merge' }, false)
+    expect(onCodexConfigChanged).toHaveBeenCalledTimes(1)
+
+    await service.saveCodexDeepSeek({ provider: 'codex', source: 'deepseek', apiKey: 'sk-deepseek12345678', model: 'deepseek-flash', mode: 'merge' }, false)
+    expect(onCodexConfigChanged).toHaveBeenCalledTimes(2)
+  })
 })
 
 // Codex「DeepSeek 开放平台」来源：先问 DeepSeek 再写，来源记成「手动」（自动写入只认当前账号的配置）。

@@ -32,6 +32,29 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
     options, registerTrustedHandler, startupGate, accountSessionReady, service, accountService,
     sensitiveClipboard,
   } = ctx
+  const clearSkillSecrets = async (): Promise<void> => {
+    if (!options.xingmangAiSkill) return
+    await clearXingmangAiSkillSecrets(options.xingmangAiSkill.userHome).catch((error) => {
+      options.runtimeLog.log(
+        'warn',
+        'account',
+        'xingmang-ai-skill.clear',
+        error instanceof Error ? error.message : '星芒AI Skill 配置清理失败',
+      )
+    })
+  }
+  const currentSkillOwner = (): string | null => {
+    const state: AccountSessionState = accountService.getSessionState()
+    if (!state.authenticated || !state.account) return null
+    const siteId = state.siteId ?? accountService.getActiveSiteId?.() ?? options.realmAccounts?.getSiteId() ?? 'solov'
+    return `${siteId}:${state.account.userId}`
+  }
+  const clearSkillSecretsWhenAccountChanged = async (previousOwner: string | null): Promise<void> => {
+    const nextOwner = currentSkillOwner()
+    if ((previousOwner !== null && previousOwner !== nextOwner) || nextOwner?.startsWith('solov-api:')) {
+      await clearSkillSecrets()
+    }
+  }
   registerTrustedHandler('account:get-status', (_event, siteId: unknown) => (
     options.realmAccounts && siteId !== undefined
       ? options.realmAccounts.getPublicClient(parseAccountSiteId(siteId)).getStatus()
@@ -85,33 +108,34 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
     const siteId = isRecord(input) && input.siteId !== undefined ? parseAccountSiteId(input.siteId) : undefined
     if (!options.realmAccounts) {
       if (siteId !== undefined && siteId !== 'solov') throw new Error('当前账号服务不支持该账号来源')
-      return accountService.login(parsed)
+      const previousOwner = currentSkillOwner()
+      const result = await accountService.login(parsed)
+      await clearSkillSecretsWhenAccountChanged(previousOwner)
+      return result
     }
     await accountSessionReady
-    return options.realmAccounts.login({ ...parsed, siteId })
+    const previousOwner = currentSkillOwner()
+    const result = await options.realmAccounts.login({ ...parsed, siteId })
+    await clearSkillSecretsWhenAccountChanged(previousOwner)
+    return result
   })
   registerTrustedHandler('account:submit-two-factor-code', async (_event, code: unknown) => {
     const parsed = parseTwoFactorCode(code)
     // 待验证的登录只由账号服务那一层保管；没有它就没有可接的第二步。
     if (!options.realmAccounts) throw new NewApiTwoFactorExpiredError()
     await accountSessionReady
-    return options.realmAccounts.completeTwoFactorLogin(parsed)
+    const previousOwner = currentSkillOwner()
+    const result = await options.realmAccounts.completeTwoFactorLogin(parsed)
+    await clearSkillSecretsWhenAccountChanged(previousOwner)
+    return result
   })
   registerTrustedHandler('account:logout', async () => {
     options.chatService?.cancelAll()
     options.imageService?.cancelAll()
+    options.videoService?.cancelAll()
     options.paymentWindow.destroy()
     const result = await (options.realmAccounts ? options.realmAccounts.logout() : accountService.logout())
-    if (options.xingmangAiSkill) {
-      await clearXingmangAiSkillSecrets(options.xingmangAiSkill.userHome).catch((error) => {
-        options.runtimeLog.log(
-          'warn',
-          'account',
-          'xingmang-ai-skill.clear',
-          error instanceof Error ? error.message : '星芒AI Skill 配置清理失败',
-        )
-      })
-    }
+    await clearSkillSecrets()
     return result
   })
   registerTrustedHandler('account:get-session', async () => {
@@ -135,7 +159,14 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:switch-saved', (_event, idInput: unknown) => {
     const id = requiredString(idInput, '已保存账号标识', 64)
     if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('已保存账号标识无效')
-    if (options.realmAccounts) return accountSessionReady.then(() => options.realmAccounts!.switchSavedAccount(id))
+    if (options.realmAccounts) {
+      return accountSessionReady.then(async () => {
+        const previousOwner = currentSkillOwner()
+        const next = await options.realmAccounts!.switchSavedAccount(id)
+        await clearSkillSecretsWhenAccountChanged(previousOwner)
+        return next
+      })
+    }
     if (switchingSavedAccount) {
       if (switchingSavedAccountId === id) return switchingSavedAccount
       throw new Error('正在切换账号，请稍后重试')
@@ -144,6 +175,7 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
     switchingSavedAccount = (async () => {
       await accountSessionReady.catch(() => undefined)
       const previous = accountService.getSessionState()
+      const previousOwner = currentSkillOwner()
       const previousRevision = accountService.getSessionRevision?.()
       const previousOrigin = accountOrigin()
       if (previous.authenticated && previous.account && savedAccountId(previousOrigin, previous.account.userId) === id) return previous
@@ -162,6 +194,7 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
         options.imageService?.cancelUser(previous.account.userId)
       }
       options.paymentWindow.destroy()
+      await clearSkillSecretsWhenAccountChanged(previousOwner)
       return accountService.getSessionState()
     })().finally(() => { switchingSavedAccount = null; switchingSavedAccountId = null })
     return switchingSavedAccount
@@ -267,6 +300,7 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
     // is signed in afterwards.
     const siteId = options.realmAccounts?.getSiteId() ?? 'solov'
     const account = accountService.getSessionState().account
+    const previousOwner = currentSkillOwner()
     // A failed call does not mean the password is unchanged (N6): the reply
     // may have been lost after the server stored the new one, or the login
     // may have moved on after it said yes. Keeping the old remembered
@@ -276,10 +310,12 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
     let outcome: NewApiPasswordChangeOutcome | undefined
     return accountService.changePassword(parsed, (next) => { outcome = next }).then(async (result) => {
       if (account) await replaceRememberedPassword(siteId, account, parsed.newPassword)
+      await clearSkillSecretsWhenAccountChanged(previousOwner)
       return result
     }, async (error: unknown) => {
       if (account && outcome === 'changed') await replaceRememberedPassword(siteId, account, parsed.newPassword)
       else if (account && outcome === 'unconfirmed') await replaceRememberedPassword(siteId, account, null)
+      await clearSkillSecretsWhenAccountChanged(previousOwner)
       // The underlying failure (a timeout, a gateway page) would send the user
       // to check the network and try again, and that retry's current-password
       // check fails if the first change landed. Say what is actually known;
@@ -296,7 +332,9 @@ export function registerAccountHandlers(ctx: IpcHandlerContext): void {
     if (result.current) {
       options.chatService?.cancelAll()
       options.imageService?.cancelAll()
+      options.videoService?.cancelAll()
       options.paymentWindow.destroy()
+      await clearSkillSecrets()
     }
     return result
   })

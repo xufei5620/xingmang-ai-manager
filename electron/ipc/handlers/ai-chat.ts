@@ -119,10 +119,14 @@ export function registerAiChatHandlers(ctx: IpcHandlerContext): void {
     }
     // 描述只影响作品库里的标题和搜索；清晰版已经存下了，记不上也不该让这次算失败。
     if (prompt && options.mediaAssets?.setSource) {
-      await options.mediaAssets.setSource(userId, stored.assetId, 'generated', prompt).catch((error: unknown) => options.runtimeLog.log(
+      const persistSource = options.notifyAiAssetsChanged
+        ? options.mediaAssets.setSource(userId, stored.assetId, 'generated', prompt, { notify: false })
+        : options.mediaAssets.setSource(userId, stored.assetId, 'generated', prompt)
+      await persistSource.catch((error: unknown) => options.runtimeLog.log(
         'warn', 'ai-chat', 'image-upscale.source.persist-failed', '清晰版已保存，但描述没记上', { reason: error instanceof Error ? error.message : String(error) },
       ))
     }
+    options.notifyAiAssetsChanged?.({ mediaType: 'image', reason: 'created', assetId: stored.assetId })
     return stored
   })
   // The picker and the clipboard are read here, never handed in by the

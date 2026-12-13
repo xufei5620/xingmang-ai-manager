@@ -340,7 +340,7 @@ function codeList(values) {
 // exited. rmSync's own maxRetries only retries the final rmdir of a directory whose
 // children it listed once, so a file the hook creates after that listing keeps the
 // rmdir failing with ENOTEMPTY through every retry (CI on #2229, and again on #2237
-// with all six runs passing). Retrying the whole removal lists the children again.
+// and #2359 with all six runs passing). Retrying the whole removal lists the children again.
 async function removeWorkRoot(workRoot, { attempts = 10, delayMs = 200, remove = fs.rmSync, wait = delay } = {}) {
   for (let attempt = 1; ; attempt += 1) {
     try {

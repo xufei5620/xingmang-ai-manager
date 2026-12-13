@@ -237,7 +237,7 @@ function ok() {
 }
 
 test('MCP server accepts only the registered HTTPS origins', async () => {
-  for (const baseUrl of ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc']) {
+  for (const baseUrl of ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc', 'https://api-direct.solov.cc']) {
     await withServer({ apiKey: 'sk-fixture-not-real', baseUrl }, ok, async ({ call, requests }) => {
       const result = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'fixture' } })
       assert.equal(result.result.isError, undefined, baseUrl)
@@ -251,7 +251,7 @@ test('MCP server accepts only the registered HTTPS origins', async () => {
 test('MCP server refuses unregistered scheme host port credentials and URL suffixes before sending a key', async () => {
   // 38.147.105.28:8443 是服务端关掉的临时测试入口，直连改走 xm-direct.solov.cc 以后也不再放行。
   for (const baseUrl of ['https://38.147.105.28:8443', 'http://xm.solov.cc', 'https://xm.solov.cc:8443',
-    'https://api.solov.cc:8443', 'https://xm-direct.solov.cc:8443',
+    'https://api.solov.cc:8443', 'https://xm-direct.solov.cc:8443', 'https://api-direct.solov.cc:8443',
     'https://38.147.105.28', 'https://38.147.105.28:8444', 'http://38.147.105.28:8443',
     'https://38.147.105.29:8443', 'https://xm.solov.cc.evil.example', 'https://anything.solov.cc',
     'https://user:password@38.147.105.28:8443', 'https://38.147.105.28:8443?key=fixture',
@@ -581,6 +581,64 @@ test('MCP server stops at the first request when the account balance is too low'
   })
 })
 
+const unsupportedAccountSentence = '当前账号暂不支持在 AI 工具中生成图片，如需开通请联系客服。'
+
+// The desktop app writes this when the account has no group that can draw: a base URL, no key.
+const unsupportedConfig = { unsupported: true, group: 'GPT-image2' }
+
+// Sub2API handler/openai_images.go: the group exists but its image switch is off.
+function imageGenerationNotEnabled() {
+  return { status: 403, body: { error: { type: 'permission_error', message: 'Image generation is not enabled for this group' } } }
+}
+
+test('MCP server says the account cannot draw, without sending anything, when the app found no image group', async () => {
+  await withServer(unsupportedConfig, ok, async ({ call, requests }) => {
+    const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(failed.result.isError, true)
+    assert.deepEqual(failed.result.content, [{ type: 'text', text: unsupportedAccountSentence }])
+    assert.equal(requests.length, 0)
+  })
+})
+
+test('MCP server ignores the unsupported mark when the config carries a key after all', async () => {
+  await withServer({ ...unsupportedConfig, apiKey: 'sk-image-not-real' }, ok, async ({ call, requests }) => {
+    const generated = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(generated.result.isError, undefined)
+    assert.equal(requests.length, 1)
+  })
+})
+
+test('MCP server stops at the first request when the group does not allow images', async () => {
+  // Another key or another model hits the same switch; asking the customer to sign in again would not help either.
+  const config = {
+    codexApiKey: 'sk-codex-not-real',
+    apiKey: 'sk-image-not-real',
+    model: 'gpt-image-2.6-flare',
+    fallbackModels: ['gpt-image-2.5-flare', 'gpt-image-2'],
+  }
+  await withServer(config, imageGenerationNotEnabled, async ({ call, requests, child }) => {
+    let log = ''
+    child.stderr.on('data', (chunk) => { log += chunk })
+    const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(failed.result.isError, true)
+    assert.deepEqual(failed.result.content, [{ type: 'text', text: unsupportedAccountSentence }])
+    assert.equal(requests.length, 1)
+    assert.match(log, /分组不出图（HTTP 403）/)
+  })
+})
+
+test('MCP server stops at the first request when the group platform has no image API', async () => {
+  // Sub2API routes/gateway.go answers 404 for groups whose platform does not draw: not a missing model.
+  function notSupported() {
+    return { status: 404, body: { error: { type: 'not_found_error', message: 'Images API is not supported for this platform' } } }
+  }
+  await withServer({ apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }, notSupported, async ({ call, requests }) => {
+    const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.deepEqual(failed.result.content, [{ type: 'text', text: unsupportedAccountSentence }])
+    assert.equal(requests.length, 1)
+  })
+})
+
 test('MCP server still switches keys when only the first key hit its own spending limit', async () => {
   // A key's own cap is not the account balance: the other key may well have room.
   function respond(request) {
@@ -865,6 +923,47 @@ test('MCP server draws Nano Banana through the Gemini native endpoint with only 
   })
 })
 
+// 2026-12-10 站上在图片模型分组上架 nano-banana-3、nano-banana-2.1：谷歌的正式名字在这个分组里没有，发请求前换成站上的名字，
+// 只用图片模型分组那把 Key（yoyo 定：不用 Gemini 分组的）。
+const googleNames = [
+  ['gemini-nano-banana-3', 'nano-banana-3'],
+  ['gemini-nano-banana-2.1', 'nano-banana-2.1'],
+  ['gemini-3-pro-image', 'nano-banana-pro'],
+]
+
+test('MCP server sends the image group names for the Google names of Nano Banana 3, 2.1 and Pro', async () => {
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }
+  await withServer(config, geminiOk, async ({ call, requests }) => {
+    for (const [index, [google, imageGroup]] of googleNames.entries()) {
+      const generated = await call('tools/call', {
+        name: 'generate_image',
+        arguments: { prompt: 'a lighthouse', model: google, size: '4K', aspect: '16:9' },
+      })
+      assert.equal(generated.result.isError, undefined, google)
+      assert.equal(requests[index].url, `/v1beta/models/${imageGroup}:generateContent`)
+      assert.equal(requests[index].googleKey, 'sk-image-not-real')
+      assert.deepEqual(jsonBody(requests[index]).generationConfig.imageConfig, { aspectRatio: '16:9', imageSize: '4K' })
+      assert.match(generated.result.content[1].text, new RegExp(`^已用 ${imageGroup.replace('.', '\\.')} 画好。`))
+      assert.doesNotMatch(generated.result.content[1].text, /目前无法使用/)
+    }
+    // The image group names themselves go out unchanged, and the Codex key is never tried for them.
+    for (const [, imageGroup] of googleNames) {
+      const generated = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', model: imageGroup } })
+      assert.equal(generated.result.isError, undefined, imageGroup)
+      assert.equal(requests.at(-1).url, `/v1beta/models/${imageGroup}:generateContent`)
+    }
+    assert.ok(requests.every((request) => request.googleKey === 'sk-image-not-real'))
+    assert.equal(requests.length, googleNames.length * 2)
+  })
+  // Without an image key the Google names are refused like any Nano Banana, before anything is sent.
+  await withServer({ codexApiKey: 'sk-codex-not-real' }, geminiOk, async ({ call, requests }) => {
+    const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', model: 'gemini-nano-banana-3' } })
+    assert.equal(refused.result.isError, true)
+    assert.match(refused.result.content[0].text, /^nano-banana-3 只能用图片模型分组画图/)
+    assert.equal(requests.length, 0)
+  })
+})
+
 test('MCP server refuses Nano Banana and Grok without an image key before sending anything', async () => {
   await withServer({ codexApiKey: 'sk-codex-not-real' }, geminiOk, async ({ call, requests }) => {
     for (const model of ['nano-banana-2', 'grok-imagine-image']) {
@@ -1045,14 +1144,22 @@ test('MCP server draws Grok images through the Images API asking for base64 and 
   })
 })
 
-test('MCP server tells the AI that retired GPT Image 1 models are gone', async () => {
-  await withServer({ apiKey: 'sk-test-not-real' }, ok, async ({ call, requests }) => {
-    for (const model of ['gpt-image-1', 'gpt-image-1.5', 'gpt-image-1-mini']) {
-      const refused = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', model } })
-      assert.equal(refused.result.isError, true)
-      assert.match(refused.result.content[0].text, new RegExp(`${model.replace(/\./g, '\\.')} 已经下线`))
+test('MCP server sends a retired GPT Image 1 name like any other and moves to the account default when it is refused', async () => {
+  // GPT Image 1 and 1.5 left the service on 2026-12-10. The name is no longer refused here: the service answers for it.
+  const config = { apiKey: 'sk-test-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }
+  function retired(request) {
+    return jsonBody(request).model.startsWith('gpt-image-1')
+      ? { status: 503, body: { error: { message: 'No available compatible accounts' } } }
+      : ok()
+  }
+  await withServer(config, retired, async ({ call, requests }) => {
+    for (const model of ['gpt-image-1', 'gpt-image-1.5']) {
+      requests.length = 0
+      const moved = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'x', model } })
+      assert.equal(moved.result.isError, undefined, model)
+      assert.match(moved.result.content[1].text, /^已用 gpt-image-2\.6-flare 画好。/)
+      assert.deepEqual(requests.map((request) => jsonBody(request).model), [model, 'gpt-image-2.6-flare'])
     }
-    assert.equal(requests.length, 0)
   })
 })
 
@@ -1082,6 +1189,44 @@ test('MCP server keeps answering after an oversized request line', async () => {
 })
 
 const generatePath = path.resolve(__dirname, '..', 'bundled-skills', 'xingmang-ai', 'scripts', 'generate.mjs')
+
+// 「C 盘搬家」把用户目录换成联接后，AI 照着说明敲的路径还是搬家前那条：Node 给脚本的 import.meta.url 是实际位置，
+// argv[1] 是敲进来的那条。以前两边直接比，对不上就什么都不做、退出码 0，客户看到的是出图「成功」却没有图。
+test('generate.mjs still runs when started through a junction to the skill folder', async () => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'xingmang-image-junction-')))
+  try {
+    const link = path.join(root, 'moved-home-scripts')
+    // A junction needs no privilege on Windows; other systems ignore the type and make a symbolic link.
+    await symlink(scriptsRoot, link, 'junction')
+    const child = spawn(process.execPath, [path.join(link, 'generate.mjs'), '--help'], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => { stdout += chunk })
+    const code = await new Promise((resolve) => child.once('close', resolve))
+    assert.equal(code, 0)
+    assert.match(stdout, /用法：node generate\.mjs/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('generate.mjs recognizes its own entry across Windows path casing and relocated folders', async () => {
+  const { isSameGenerateEntry } = await import(pathToFileURL(generatePath).href)
+  const moduleUrl = 'file:///C:/Users/Alice/skills/images/scripts/generate.mjs'
+  // Stands in for realpathSync.native on a machine whose C:\Users\Alice was moved to D:\Relocated\Alice.
+  function relocated(candidate) {
+    return candidate.replace(/^c:\\users\\alice/i, 'D:\\Relocated\\Alice')
+  }
+  assert.equal(isSameGenerateEntry(undefined, moduleUrl, 'win32', relocated), false)
+  assert.equal(isSameGenerateEntry('', moduleUrl, 'win32', relocated), false)
+  assert.equal(isSameGenerateEntry('c:\\users\\alice\\skills\\images\\scripts\\generate.mjs', moduleUrl, 'win32', relocated), true)
+  assert.equal(isSameGenerateEntry('d:\\relocated\\alice\\skills\\images\\scripts\\generate.mjs', moduleUrl, 'win32', relocated), true)
+  assert.equal(isSameGenerateEntry('C:\\Users\\Alice\\skills\\images\\scripts\\other.mjs', moduleUrl, 'win32', relocated), false)
+  // POSIX paths stay case-sensitive.
+  const posixUrl = 'file:///Users/Alice/skills/images/scripts/generate.mjs'
+  assert.equal(isSameGenerateEntry('/Users/Alice/skills/images/scripts/generate.mjs', posixUrl, 'darwin', (p) => p), true)
+  assert.equal(isSameGenerateEntry('/users/alice/skills/images/scripts/generate.mjs', posixUrl, 'linux', (p) => p), false)
+})
 
 /**
  * Runs the skill's fallback CLI from a copied skill directory against a fake
@@ -1213,11 +1358,6 @@ test('generate script refuses models it cannot draw with and lists the ones it c
   assert.match(refused.stderr, /grok-imagine-image/)
   assert.equal(refused.requests.length, 0)
 
-  const retired = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, ['--model', 'gpt-image-1.5'])
-  assert.equal(retired.code, 1)
-  assert.match(retired.stderr, /gpt-image-1\.5 已经下线/)
-  assert.equal(retired.requests.length, 0)
-
   const legacy = await runGenerate({ apiKey: 'sk-test-not-real' }, ok, [])
   assert.equal(legacy.code, 0, legacy.stderr)
   assert.deepEqual(requestedModels(legacy.requests), ['gpt-image-2'])
@@ -1266,6 +1406,38 @@ test('generate script stops at the first request when the account balance is too
   assert.equal(failed.stdout, '')
   assert.equal(failed.stderr.trim(), insufficientBalanceSentence)
   assert.equal(failed.requests.length, 1)
+})
+
+test('generate script says the account cannot draw, without sending anything, when the app found no image group', async () => {
+  const failed = await runGenerate(unsupportedConfig, ok, [])
+  assert.equal(failed.code, 1)
+  assert.equal(failed.stdout, '')
+  assert.equal(failed.stderr.trim(), unsupportedAccountSentence)
+  assert.equal(failed.requests.length, 0)
+})
+
+test('generate script stops at the first request when the group does not allow images', async () => {
+  const config = {
+    codexApiKey: 'sk-codex-not-real',
+    apiKey: 'sk-image-not-real',
+    model: 'gpt-image-2.6-flare',
+    fallbackModels: ['gpt-image-2.5-flare', 'gpt-image-2'],
+  }
+  const failed = await runGenerate(config, imageGenerationNotEnabled, [])
+  assert.equal(failed.code, 1)
+  assert.equal(failed.stderr.trim(), unsupportedAccountSentence)
+  assert.equal(failed.requests.length, 1)
+})
+
+test('generate script and the MCP server say the same sentence when the account cannot draw', async () => {
+  const { UNSUPPORTED_ACCOUNT_MESSAGE, isImageGenerationNotEnabled } = await import(pathToFileURL(generatePath).href)
+  assert.equal(UNSUPPORTED_ACCOUNT_MESSAGE, unsupportedAccountSentence)
+  const server = await readFile(serverPath, 'utf8')
+  assert.ok(server.includes(`const UNSUPPORTED_ACCOUNT_MESSAGE = '${unsupportedAccountSentence}'`))
+  assert.equal(isImageGenerationNotEnabled('Image generation is not enabled for this group'), true)
+  assert.equal(isImageGenerationNotEnabled('Images API is not supported for this platform'), true)
+  assert.equal(isImageGenerationNotEnabled('model_not_found'), false)
+  assert.equal(isImageGenerationNotEnabled(undefined), false)
 })
 
 test('generate script and the MCP server agree on what counts as an empty balance and how to say it', async () => {
@@ -1900,6 +2072,37 @@ test('generate script draws Nano Banana through the Gemini native endpoint with 
   assert.equal(noKey.requests.length, 0)
 })
 
+test('generate script sends the image group names for the Google names of Nano Banana 3, 2.1 and Pro', async () => {
+  const config = { codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }
+  for (const [google, imageGroup] of googleNames) {
+    const drawn = await runGenerate(config, geminiOk, ['--model', google, '--size', '4K'])
+    assert.equal(drawn.code, 0, drawn.stderr)
+    assert.equal(drawn.requests.length, 1)
+    assert.equal(drawn.requests[0].url, `/v1beta/models/${imageGroup}:generateContent`)
+    assert.equal(drawn.requests[0].googleKey, 'sk-image-not-real')
+    assert.match(drawn.stderr, new RegExp(`已用 ${imageGroup.replace('.', '\\.')} 出图`))
+  }
+  const { imageGroupModelName } = await import(pathToFileURL(generatePath).href)
+  for (const [google, imageGroup] of googleNames) {
+    assert.equal(imageGroupModelName(google), imageGroup)
+    assert.equal(imageGroupModelName(google.toUpperCase()), imageGroup)
+  }
+  for (const model of ['nano-banana-3', 'nano-banana-pro', 'gemini-3.1-flash-image', 'gpt-image-2', 'gemini-nano-banana-4']) {
+    assert.equal(imageGroupModelName(model), model)
+  }
+  // The MCP server carries the same table and looks it up before it checks the model name.
+  const generate = await readFile(generatePath, 'utf8')
+  const server = await readFile(serverPath, 'utf8')
+  for (const shared of [
+    ...googleNames.map(([google, imageGroup]) => `  ['${google}', '${imageGroup}'],`),
+    '  return IMAGE_GROUP_MODEL_NAMES.get(model.toLowerCase()) ?? model',
+    "'Nano Banana：nano-banana-2（即 gemini-3.1-flash-image）、nano-banana-3、nano-banana-2.1、nano-banana-pro（写谷歌的名字 gemini-nano-banana-3、gemini-nano-banana-2.1、gemini-3-pro-image 也行）',",
+  ]) {
+    assert.ok(generate.includes(shared), shared)
+    assert.ok(server.includes(shared), shared)
+  }
+})
+
 test('generate script draws Grok through the Images API and says size is not supported', async () => {
   const drawn = await runGenerate({ codexApiKey: 'sk-codex-not-real', apiKey: 'sk-image-not-real' }, grokOk, [
     '--model', 'grok-imagine-image', '--aspect', '1:1',
@@ -2013,7 +2216,7 @@ test('bundled image skill names neither the brand nor a site address where the A
   }
   const expectedAddresses = {
     'generate.mjs': ['https://xm.solov.cc'],
-    'mcp-server.mjs': ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc'],
+    'mcp-server.mjs': ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc', 'https://api-direct.solov.cc'],
     'image-download.mjs': null,
     'image-preview.mjs': null,
     'jpeg-js-decoder.cjs': null,
@@ -2858,6 +3061,31 @@ test('bundled JPEG decoder reads baseline, progressive, restart-interval, subsam
   assert.ok(red > 200 && green < 60 && blue < 60, `top-left is red: ${[red, green, blue]}`)
   const corner = pixel(390, 290)
   assert.ok(corner[2] > 200 && corner[0] < 60 && corner[1] < 60, `bottom-right is blue: ${corner}`)
+})
+
+test('bundled JPEG decoder keeps the raw channels of Adobe APP14 transformCode=0 (RGB) JPEGs', async () => {
+  const { decodeJpegRgb } = await import(pathToFileURL(referenceShrinkPath).href)
+  const base = sceneJpeg(32, 32)
+  function withAdobeApp14(jpegBytes, transformCode) {
+    // APP14 marker (0xFF 0xEE), length 14 (2 + 12 bytes payload: 'Adobe\0' + version + flags0 + flags1 + transformCode).
+    const app14 = Buffer.from([
+      0xff, 0xee, 0x00, 0x0e,
+      0x41, 0x64, 0x6f, 0x62, 0x65, 0x00,
+      0x64, 0x00, 0x00, 0x00, 0x00, transformCode,
+    ])
+    return Buffer.concat([jpegBytes.subarray(0, 2), app14, jpegBytes.subarray(2)])
+  }
+
+  // In sceneJpeg(32, 32), top-left is pure red encoded as YCbCr ≈ (76, 85, 255).
+  // Marked as Adobe transformCode=0 (RGB), those raw channel values must NOT be YCbCr-transformed into (255, 0, 0).
+  const adobeRgb = decodeJpegRgb(withAdobeApp14(base, 0))
+  const rgbPixel = [...adobeRgb.data.subarray(0, 3)]
+  assert.ok(rgbPixel[0] < 100 && rgbPixel[1] < 110 && rgbPixel[2] > 230, `Adobe RGB raw channels kept: ${rgbPixel}`)
+
+  // Marked as Adobe transformCode=1 (YCbCr), standard YCbCr->RGB conversion still applies.
+  const adobeYcc = decodeJpegRgb(withAdobeApp14(base, 1))
+  const yccPixel = [...adobeYcc.data.subarray(0, 3)]
+  assert.ok(yccPixel[0] > 200 && yccPixel[1] < 60 && yccPixel[2] < 60, `Adobe YCbCr converted to red: ${yccPixel}`)
 })
 
 test('bundled JPEG decoder refuses what it cannot read well instead of guessing', async () => {

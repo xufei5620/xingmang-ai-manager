@@ -110,7 +110,7 @@ export function resolveCommerceImageRequest(value: CommerceTask, input: ImageReq
     if (input.size !== 'auto' || input.imageResolution !== undefined && input.imageResolution !== '1K') throw new Error('材质优化 B 的尺寸由原图和倍率唯一决定，请保留自动尺寸与 1K 清晰度')
     const controls = imageRequestModelControls(input.model)
     const unavailable = `当前模型无法精确输出派生尺寸 ${target.size}；请更换原图、请求倍率或模型`
-    if (!controls.supportsSize || controls.fixedSizes && !controls.fixedSizes.includes(target.size)) throw new Error(unavailable)
+    if (!controls.supportsSize) throw new Error(unavailable)
     next.size = target.size
     try {
       const body = buildImageRequestParameters(next)

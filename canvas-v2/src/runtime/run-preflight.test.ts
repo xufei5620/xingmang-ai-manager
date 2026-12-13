@@ -60,7 +60,7 @@ describe('paid node prompt admission', () => {
     expect(result.items.find((item) => item.nodeId === 'target')).toMatchObject({ action: 'execute', paid: true, requestCount: 2 })
     expect(result.items.find((item) => item.nodeId === 'words')).toMatchObject({ action: 'execute', paid: true, requestCount: 1 })
     expect(result).toMatchObject({ canStart: true, requestCount: 3, paidRequestCount: 3, textRequestCount: 3 })
-    expect(result.warnings).toContain('这次最多扣费生成 3 次；发出去没收到结果的不会自动重发')
+    expect(result.warnings).toContain('本次最多产生 3 次付费生成；已发出但未返回结果的请求不会自动重发')
   })
   it('does not treat an image input or a text edge to a different node as a prompt', () => {
     const value = graph('image-edit')
@@ -170,10 +170,10 @@ describe('image request parameter preflight', () => {
     expect(preflight('gpt-image-2', '2K', '1024x1024').canStart).toBe(true)
   })
 
-  it('blocks a retained wide ratio after switching to GPT Image 1', () => {
-    const result = preflight('gpt-image-1', '1K', '1280x720')
+  it('blocks a retained size the selected model cannot take', () => {
+    const result = preflight('gpt-image-2', '1K', '1000x1000')
     expect(result).toMatchObject({ canStart: false, blockedCount: 1, paidRequestCount: 0 })
-    expect(result.items[0].reason).toContain('GPT Image 1 仅支持')
+    expect(result.items[0].reason).toContain('GPT Image 2 宽高须为 16 的倍数')
   })
 })
 

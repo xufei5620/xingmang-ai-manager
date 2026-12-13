@@ -222,8 +222,6 @@ describe('video studio project', () => {
     expect(size('jimeng_high_aes_general_v21_L', '9:16')).toBe('576x1024')
     // Fixed-size models get the size whose shape is closest to the frame.
     expect(size('gemini-3.1-flash-image', '9:16')).toBe('720x1280')
-    expect(size('gpt-image-1', '9:16')).toBe('1024x1536')
-    expect(size('gpt-image-1', '16:9')).toBe('1536x1024')
     expect(size('grok-imagine-image', '16:9')).toBe('auto')
     // The remembered size already has the frame's shape: it is kept.
     expect(size('gpt-image-2', '16:9', { size: '1536x1024', quality: 'high', imageResolution: '2K' })).toBe('1536x1024')
@@ -231,7 +229,7 @@ describe('video studio project', () => {
     expect(videoStudioImageOptions('gpt-image-2', '9:16', { size: '1536x1024', quality: 'high', imageResolution: '2K' }, {})).toEqual({ size: '720x1280', quality: 'high', imageResolution: '2K' })
     // What the model does not take falls back to its own default.
     expect(videoStudioImageOptions('gemini-3.1-flash-image', '1:1', { size: '1040x1040', quality: 'high', imageResolution: '4K' }, {})).toEqual({ size: '1024x1024', quality: 'auto', imageResolution: '4K' })
-    expect(videoStudioImageOptions('gpt-image-1', '1:1', { size: '1024x1024', quality: 'medium', imageResolution: '4K' }, {})).toEqual({ size: '1024x1024', quality: 'medium', imageResolution: '1K' })
+    expect(videoStudioImageOptions('jimeng_high_aes_general_v21_L', '1:1', { size: '1024x1024', quality: 'medium', imageResolution: '4K' }, {})).toEqual({ size: '1024x1024', quality: 'auto', imageResolution: '1K' })
     // What the customer changed in the dialog wins, even a size against the frame or one still being typed.
     expect(videoStudioImageOptions('gpt-image-2', '9:16', { size: '1536x1024', quality: 'high', imageResolution: '2K' }, { size: '1024x1024', quality: 'low' })).toEqual({ size: '1024x1024', quality: 'low', imageResolution: '2K' })
     expect(videoStudioImageOptions('gpt-image-2', '9:16', null, { size: '10x' }).size).toBe('10x')

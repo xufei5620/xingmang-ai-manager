@@ -91,11 +91,11 @@ export const cliVerifiedVersions: Record<ProviderId, CliVersionCompatibility> = 
   },
   codex: {
     recommended: {
-      version: '0.174.0',
-      verifiedAt: '2026-12-07',
+      version: '0.177.3',
+      verifiedAt: '2026-12-12',
       verifiedSites: ['solov'],
-      note: '当前 npm latest(12-07 每周巡检改钉 0.174.0),随包型号名单的 tag 换成 rust-v0.174.0(models.json、LICENSE、NOTICE 与 rust-v0.172.0 逐字相同,sha256 不变;openai_models.rs 必填字段不变,只删了名单里没用到的可选字段 web_search_provider、加了几个可选字段,字符串换成内部缓存类型,读法不变);0.173.0、0.174.0 的 release note 没有一条改自定义 model_providers 的 base_url / wire_api / requires_openai_auth 或 auth.json 的读法,从 HTTPS 网关自动发现型号名单(#63807)我们用本地 model_catalog_json 不走;0.174.0 每个请求多带两个请求头 x-codex-exclude: tools,usage.attribution 与 x-codex-exclude-stream-fields: delta.sequence_number,reasoning.added.encrypted_content(#62863、#63461、#63479),请上游少回回显的工具清单、用量归属和几个流式字段;沙箱(0.172.0 一起重跑当对照):星芒写的那份 config.toml 两版都读得进、doctor 列出的改动项相同,生图技能仍关着,debug models 列出全部 14 个型号,exec 只发一次 POST /v1/responses、请求体字段与取值一样(没有新加 reasoning.summary),只多那两个请求头;假接口照常回全部字段(中转不转这两个头)和按头省掉这几个字段两种回法,两版 exec 都收完、退出码 0;12-07 每周巡检另核了 --no-daemon exec、app-server 一轮到 turn/completed、接对话两路(collaborationMode 再接答回来一字不差,turn/start 的 additionalContext 在 gpt-6.2-sol 与 gpt-5.5 上都送到模型),交互首屏只多输入框上下两条分隔线;2026-12-07 cli-relay-probe 在 solov(xm.solov.cc)上用默认型号真跑 0.174.0 通过(带着那两个请求头,中转照常回复)。此前 0.172.0:可选的 stdio MCP 服务用到时才启动(#62366)、codex exec resume 恢复沙箱设置(#62194)、服务商报错一到就报出并写明是哪一级额度(#62329、#62356),2026-11-30 在 solov 上实测通过,solov-api 按 11-09 的决定不测',
-      userNote: '已修复继续以前的任务时安全设置未恢复的问题，出错时的提示也更及时',
+      note: '当前 npm latest(2026-12-11 发布),随包型号名单换成同一 tag rust-v0.177.3:比 rust-v0.171.0 只多 gpt-6.3-astra(七档推理 low…ultra 加 persistent「持续」,官方标 minimal_client_version 0.177.0,输入可带 audio),其余型号只改了 priority,openai_models.rs 的必填字段与固定取值不变;命令行还没升到 0.177.0 的客户由 fitCodexModelCatalogToCli 借 gpt-6.2-astra 的资料照样列出 6.3 Astra(没有「持续」),不再整项去掉;0.172.0～0.177.3 的 release note 没有一条改自定义 model_providers 的 base_url / wire_api / requires_openai_auth / auth.json 的读法,新加的 installation ID 头(#65183)、服务商可选 usage_url(#65168)、网关地址允许本机 HTTP(#66319)对星芒写的配置无影响;「持续」在请求里写成 reasoning.effort = "disabled",另加 <persistent_mode> 开发者消息,0.177.0 起再加 24 小时预算;沙箱本地假接口(0.171.0 一起重跑当对照):npm run smoke:cli-config 三家双站都过,Codex 只多 x-codex-exclude、x-codex-exclude-stream-fields 两个请求头;debug models 与 app-server model/list 里 gpt-6.3-astra 带 persistent 且为默认,exec 选 persistent 发出 effort "disabled" 拿到回复;0.155～0.176 的八个版本读新名单都能列出并用 6.3 Astra;手机遥控的 resume / collaborationMode 回显 / turn/start additionalContext 在 gpt-6.2-sol、gpt-5.5、gpt-6.3-astra 上都过;2026-12-12 cli-relay-probe 在 solov(xm.solov.cc)上默认型号一轮、gpt-6.3-astra「持续」一轮都真跑通过,solov-api 按 11-09 的决定不测',
+      userNote: '新增 GPT-6.3 Astra 型号，可选用「持续」推理强度处理长时间运行的任务',
     },
     blocked: [
       {

@@ -100,9 +100,9 @@ describe('AI聊天页面纯逻辑', () => {
   it('formats elapsed image time and derives sizes from each model policy', () => {
     expect(formatAiChatElapsed(8.9)).toBe('8 秒')
     expect(formatAiChatElapsed(125)).toBe('2:05')
-    const gpt1 = resolveAiModelCapability('gpt-image-1')
+    const gemini = resolveAiModelCapability('gemini-3.1-flash-image')
     const jimeng = resolveAiModelCapability('jimeng_high_aes_general_v21_L')
-    expect(gpt1.kind === 'image' && imageSizeOptions(gpt1)).toContain('1024x1536')
+    expect(gemini.kind === 'image' && imageSizeOptions(gemini)).toContain('1024x1536')
     expect(jimeng.kind === 'image' && imageSizeOptions(jimeng)).toEqual(['1024x1024'])
   })
 })

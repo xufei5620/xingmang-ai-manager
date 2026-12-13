@@ -91,5 +91,6 @@ function v2NodeData(node: PersistedWorkflowNodeV2, store: CanvasProjectStore): P
  */
 export function workflowForHostProject(workflow: PersistedWorkflowV2, store: CanvasProjectStore): PersistedWorkflowV2 {
   if (store.nodeDataFields === 'kernel') return workflow
-  return { ...workflow, nodes: workflow.nodes.map((node) => ({ ...node, data: v2NodeData(node, store) })) }
+  const { sequences: _sequences, activeSequenceId: _activeSequenceId, ...legacyWorkflow } = workflow
+  return { ...legacyWorkflow, nodes: workflow.nodes.map((node) => ({ ...node, data: v2NodeData(node, store) })) }
 }

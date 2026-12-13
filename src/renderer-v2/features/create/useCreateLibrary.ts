@@ -1,9 +1,44 @@
 import { useEffect, useRef, useState } from 'react'
-import type { AiLibraryEntry, AiLibraryPage, XingmangApi } from '../../../../electron/ipc-contract'
+import type { AiAssetsChangedEvent, AiLibraryEntry, AiLibraryPage, XingmangApi } from '../../../../electron/ipc-contract'
 import { useLatestRequest } from '../../latest-request'
 import { cleanLibrarySearch, libraryPageSize, maxLibraryMatchedIds, type LibraryKind } from './library'
 
-export type CreateLibraryBridge = Pick<XingmangApi, 'listAiLibrary'>
+export type CreateLibraryBridge = Pick<XingmangApi, 'listAiLibrary'> & Partial<Pick<XingmangApi, 'onAiAssetsChanged'>>
+
+export const LIBRARY_ASSET_CHANGE_DEBOUNCE_MS = 120
+
+/**
+ * 订阅主进程的资产变更事件并防抖触发静默刷新（Phase 3 死结 ③）：
+ * - 作品库只展示图片与视频，纯音频事件不触发无谓重查；
+ * - 批量写入或导入时 120ms 窗口内多次广播合并为一次静默刷新；
+ * - 未提供 `onAiAssetsChanged` 的旧测试替身优雅回退为空退订。
+ */
+export function subscribeLibraryAssetChanges(
+  bridge: Pick<CreateLibraryBridge, 'onAiAssetsChanged'>,
+  onRefresh: () => void,
+  debounceMs = LIBRARY_ASSET_CHANGE_DEBOUNCE_MS,
+): () => void {
+  if (typeof bridge.onAiAssetsChanged !== 'function') return () => {}
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let disposed = false
+  const unsubscribe = bridge.onAiAssetsChanged((event?: AiAssetsChangedEvent) => {
+    if (disposed) return
+    if (event?.mediaType === 'audio') return
+    if (timer !== null) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = null
+      if (!disposed) onRefresh()
+    }, debounceMs)
+  })
+  return () => {
+    disposed = true
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+    unsubscribe()
+  }
+}
 
 export interface CreateLibrary {
   /** unreadable：这一次没读出来，页面上说一句、给「重试」。 */
@@ -70,7 +105,18 @@ export function useCreateLibrary(bridge: CreateLibraryBridge, active: boolean, f
         setCounts(page.counts)
         setStatus('ready')
         const shown = listedRef.current
-        const unchanged = !replace && shown.total === page.total && shown.items.length >= page.items.length && page.items.every((item, index) => shown.items[index]?.assetId === item.assetId)
+        const unchanged = !replace
+          && shown.total === page.total
+          && shown.items.length >= page.items.length
+          && page.items.every((item, index) => {
+            const previous = shown.items[index]
+            return previous?.assetId === item.assetId
+              && previous?.name === item.name
+              && previous?.prompt === item.prompt
+              && previous?.canvas?.projectId === item.canvas?.projectId
+              && previous?.canvas?.projectName === item.canvas?.projectName
+              && previous?.canvas?.used === item.canvas?.used
+          })
         if (!unchanged) setListed({ items: page.items, total: page.total, hasMore: page.hasMore })
       },
       () => {
@@ -93,6 +139,11 @@ export function useCreateLibrary(bridge: CreateLibraryBridge, active: boolean, f
     const onFocus = () => loadRef.current(false)
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
+  }, [active, bridge])
+  // 主进程任一路径写入/删改素材时实时静默刷新，告别 5 秒延迟。
+  useEffect(() => {
+    if (!active) return
+    return subscribeLibraryAssetChanges(bridge, () => loadRef.current(false))
   }, [active, bridge])
   // 又拼好了一条成片：各类的数要重新数。
   const firstFilmKey = useRef(filmKey)

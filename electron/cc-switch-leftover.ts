@@ -28,6 +28,17 @@ export const ccSwitchProxyPlaceholder = 'PROXY_MANAGED'
 export const ccSwitchDataDirectoryName = '.cc-switch'
 
 /**
+ * CC Switch 给 Claude Desktop 加的那份配置的固定编号（src-tauri/src/claude_desktop_config.rs 的 PROFILE_ID，
+ * 2026-12-13 读 4.0.54 源码核过）。它切换时在 configLibrary/_meta.json 里登记这一份并把 appliedId 指向它，
+ * 星芒那份原样留着。只认这个编号：客户自己在 Claude Desktop 里配的别家照旧不算被接管。
+ */
+export const ccSwitchClaudeDesktopProfileId = '00000000-0000-4000-8000-000000157210'
+
+export function isCcSwitchClaudeDesktopProfile(id: unknown): boolean {
+  return typeof id === 'string' && id.toLowerCase() === ccSwitchClaudeDesktopProfileId
+}
+
+/**
  * 只看数据目录在不在，不读里面的数据库：那是别人的数据，读了也不会让结论更准。
  * 符号链接、联接不算（I8），读不到当作没装。
  */

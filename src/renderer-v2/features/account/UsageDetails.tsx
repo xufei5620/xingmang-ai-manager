@@ -1,8 +1,9 @@
 import { useRef, type ReactNode } from 'react'
-import { Copy, Info } from 'lucide-react'
+import { Info } from 'lucide-react'
 import type { AccountBalance, AccountUsageRecord } from '../../../../electron/ipc-contract'
 import { Button, Dialog, Pill } from '../../ui'
 import { ClockTime, ResultNotice, useOperation } from '../../business-common'
+import { CopyActionButton } from './CopyActionButton'
 import { normalizedUsageTier, usageBillingMode, usageMoney, usageNumber, usagePerMillion, usagePriceFields, usageRatioText, usageSecondsText, usageTierCondition, usageUnitPrice } from './usage-detail-view'
 import { usageFailedFree, usageStatus } from './usage'
 
@@ -28,10 +29,10 @@ export function UsageDetails({ record, balance, onClose }: { record: AccountUsag
   const exclusiveRatio = details.userGroupRatio !== null && details.userGroupRatio >= 0 ? details.userGroupRatio : null
   const groupRatio = exclusiveRatio ?? details.groupRatio
   function copyRequestId() {
-    void operation.execute('copy-request-id', () => navigator.clipboard.writeText(record.requestId), '请求 ID 已复制，发送给客服即可查询此次调用')
+    return operation.execute('copy-request-id', () => navigator.clipboard.writeText(record.requestId), '请求 ID 已复制，发送给客服即可查询此次调用')
   }
   const info: Array<[string, ReactNode]> = [
-    ['请求 ID', record.requestId ? <span className="v2-usage-detail-copy"><span className="v2-usage-detail-mono">{record.requestId}</span><Button variant="ghost" size="xs" icon={Copy} aria-label="复制请求 ID" title="复制请求 ID" onClick={copyRequestId} /></span> : '未提供'],
+    ['请求 ID', record.requestId ? <span className="v2-usage-detail-copy"><span className="v2-usage-detail-mono">{record.requestId}</span><CopyActionButton variant="ghost" size="xs" ariaLabel="复制请求 ID" title="复制请求 ID" onCopy={copyRequestId} /></span> : '未提供'],
     ['时间', <ClockTime value={record.createdAt} />],
     ['密钥', record.tokenName || '未提供'],
     ['分组', record.group ? groupRatio !== null ? `${record.group}，倍率 ${usageRatioText(groupRatio)}` : record.group : '未提供'],
@@ -79,7 +80,7 @@ export function UsageDetails({ record, balance, onClose }: { record: AccountUsag
   const priceColumns = usagePriceFields.filter(([field]) => tiers.some((tier) => tier.prices[field] !== null && tier.prices[field] !== undefined))
   const matches = tiers.filter((tier) => normalizedUsageTier(tier.label) && normalizedUsageTier(tier.label) === normalizedUsageTier(details.matchedTier))
   return <Dialog open title="调用详情" width={640} onClose={onClose} initialFocus={initialFocus} testId="usage-detail-dialog" footer={<>
-    <Button variant="ghost" icon={Copy} disabled={!record.requestId} onClick={copyRequestId}>复制请求 ID</Button>
+    <CopyActionButton variant="ghost" label="复制请求 ID" disabled={!record.requestId} onCopy={copyRequestId} />
     <span className="v2-usage-detail-spacer" />
     <Button onClick={onClose}>关闭</Button>
   </>}>

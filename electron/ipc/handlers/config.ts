@@ -221,19 +221,23 @@ export function registerConfigHandlers(ctx: IpcHandlerContext): () => void {
       wasOfficial: (id) => (service.readStoredConfig().officialProviders ?? []).includes(id),
       createBackup: (id) => options.backupStore.create(id, 'pre-save', undefined, context),
       restoreBackup: async (id) => {
-        const result = options.backupStore.restore(id, context)
-        const stillCurrent = context !== null && currentBackupAccountId() === identity
+        let stillCurrent = false
+        const restore = () => {
+          const restored = options.backupStore.restore(id, context)
+          stillCurrent = context !== null && currentBackupAccountId() === identity
+          return restored
+        }
+        const isAccountKey = (apiKey: string) => (
+          stillCurrent && currentBackupAccountId() === identity && context !== null && context.keyDigests.has(apiKeyDigest(apiKey))
+        )
         // 同 backups:restore：配置已经恢复，登记来源失败只记日志，不算回滚失败。
-        try {
-          await service.adoptRestoredConfig(result.provider, (apiKey) => (
-            stillCurrent && context.keyDigests.has(apiKeyDigest(apiKey))
-          ))
-        } catch (error) {
+        const onAdoptError = (restoredProvider: ProviderId, error: unknown) => {
           options.runtimeLog.log('warn', 'config', 'account-source.adopt-failed', '切换回滚已恢复配置，但没能登记这份配置的来源', {
-            provider: result.provider,
+            provider: restoredProvider,
             reason: error instanceof Error ? error.message : String(error),
           })
         }
+        await service.restoreConfigBackup({ restore, isAccountKey, onAdoptError })
       },
       writeAccountConfig: async (id) => {
         // 工具自己读不了的配置，只更新要照着原文件改，只会报「写错了」；来源没确认时配置窗口里

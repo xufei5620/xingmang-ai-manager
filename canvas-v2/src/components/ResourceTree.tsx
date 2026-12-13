@@ -86,7 +86,7 @@ export function ResourceTree({ readOnly, nodes, onSelect, onRename, onGroup, onL
           <button type="button" role="menuitem" disabled={readOnly} onClick={() => { closeMenu(); onLock([row.id], !row.locked) }}>{row.locked ? <LockOpen size={12} /> : <Lock size={12} />}{row.locked ? '解锁位置' : '锁定位置'}</button>
         </ResourceTreeMenu>}
       </div>)}
-      {!tree.rows.length && <p className="resource-tree-empty">{nodes.length ? '没有匹配资源，试试名称或节点 ID。' : '画布还没有节点。打开节点库，开始创作。'}</p>}
+      {!tree.rows.length && <p className="resource-tree-empty">{nodes.length ? '未找到匹配的资源，请尝试其他名称。' : '画布还没有节点。打开节点库，开始创作。'}</p>}
     </div>
     <footer>{readOnly ? '只读浏览 · 可定位、预览和导出' : query.trim() || type ? `匹配 ${tree.matches} 项 · 保留所属分组` : '折叠只影响列表 · 改名、编组和锁定支持撤销'}</footer>
   </section>

@@ -2,6 +2,7 @@
 // 右边那张「联系客服」卡。pages-maintenance.tsx 照旧转出这里的导出名；各业务页共用的参数类型在 business-actions.ts。
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  Check,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -41,7 +42,6 @@ import { feedbackTabs, type FeedbackTabValue } from '../../registry/business'
 import { useBackgroundWork } from '../../background-work'
 import { feedbackMessageTypes, isFeedbackMessageType, type FeedbackMessageType } from '../../../../electron/feedback-message'
 import { subscribeFeedbackDraftIntent, takeFeedbackDraftIntent } from '../app/feedback-draft-intent'
-import { SupportIdentity } from '../app/SupportIdentity'
 import {
   anyRuntimeLogValue,
   filterRuntimeLogs,
@@ -63,6 +63,7 @@ import type {
   RuntimeLogSnapshot,
 } from '../../../../electron/ipc-contract'
 import type { BusinessActions } from '../../business-actions'
+import './feedback.css'
 
 /** 与上面筛选条的说法一致；英文级别名只进导出的报告。 */
 const runtimeLogLevelLabels: Readonly<Record<string, string>> = {
@@ -75,6 +76,63 @@ const runtimeLogLevelLabels: Readonly<Record<string, string>> = {
 const runtimeLogLimit = 500
 /** 日志列表先铺这么多条，最后一行「再显示 100 条」。 */
 const runtimeLogPage = 100
+/** 复制给客服按钮原地切换为「已复制 ✓」的持续时长（毫秒）。 */
+export const feedbackCopyFlashMs = 1500
+const selfFeedbackErrorFallback = '操作失败，请重试；如仍失败，请截图当前界面，并扫描右侧二维码联系客服。'
+
+/** 反馈与客服页自身操作失败时不再套娃引导「去反馈与客服页」，改为引导右侧扫码或截图联系客服。 */
+export function feedbackOperationError(error: string): string {
+  if (!error) return ''
+  return error.includes('请在「反馈与客服」页') ? selfFeedbackErrorFallback : error
+}
+
+/** 反馈页右侧客服卡账号信息行：保留与通用 SupportIdentity 一致的 testId，并为复制按钮补充 1.5s 原地「已复制 ✓」反馈。 */
+function FeedbackSupportIdentity({
+  line,
+  lastFailure,
+  onCopy,
+}: {
+  line: string
+  lastFailure?: string | undefined
+  onCopy: () => void
+}) {
+  const [copied, setCopied] = useState(false)
+  const timer = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (timer.current !== null) window.clearTimeout(timer.current)
+  }, [])
+  const copy = () => {
+    onCopy()
+    if (timer.current !== null) window.clearTimeout(timer.current)
+    setCopied(true)
+    timer.current = window.setTimeout(() => {
+      timer.current = null
+      setCopied(false)
+    }, feedbackCopyFlashMs)
+  }
+  return (
+    <div className="v2-support-identity" data-testid="feedback-support-identity">
+      <p>联系客服时请一并提供：</p>
+      <div>
+        <code data-testid="feedback-support-identity-line">{line}</code>
+        <span className="v2-fb-id-copy-wrap" data-copied={copied ? 'true' : undefined}>
+          <Button
+            size="sm"
+            icon={copied ? Check : undefined}
+            onClick={copy}
+            testId="feedback-support-copy"
+          >
+            <span className="v2-fb-copy-label">
+              <span className={copied ? 'is-hidden' : 'is-visible'} aria-hidden={copied || undefined}>复制</span>
+              <span className={copied ? 'is-visible' : 'is-hidden'} aria-hidden={!copied || undefined}>已复制</span>
+            </span>
+          </Button>
+        </span>
+      </div>
+      {lastFailure && <p data-testid="feedback-support-last-failure">{lastFailure}</p>}
+    </div>
+  )
+}
 
 // 预览过了 30 分钟，主进程会按最新日志重生成再复制/导出；提示要让客户知道拿到的是新的那份。
 export function feedbackCopyNotice(result: FeedbackReportCopyResult) {
@@ -133,6 +191,11 @@ export function FeedbackPage({
   // 留言写了还没复制出去：窗口缩到托盘久了主进程会关掉界面省内存（renderer-release.ts），再叫出来字就没了。
   // 登记成手上有事，界面就不关；复制出去以后没再改过的不算，免得一直占着内存。
   const [copiedDescription, setCopiedDescription] = useState('')
+  const [copiedFlash, setCopiedFlash] = useState(false)
+  const copyFlashTimer = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (copyFlashTimer.current !== null) window.clearTimeout(copyFlashTimer.current)
+  }, [])
   useBackgroundWork('feedback-draft', description.trim() !== '' && description !== copiedDescription)
   const formRef = useRef<HTMLElement>(null)
   // 外面点名要看「运行日志」（错误框「查看日志」、顶部搜索、帮助弹窗）：页面早就挂着，只是藏着，换到那个页签；
@@ -141,6 +204,7 @@ export function FeedbackPage({
   useEffect(() => {
     if (!feedbackRequest || handledRequest.current === feedbackRequest.sequence) return
     handledRequest.current = feedbackRequest.sequence
+    operation.clear()
     setTab(feedbackRequest.tab)
     if (feedbackRequest.tab !== 'log') return
     setQuery('')
@@ -220,6 +284,12 @@ export function FeedbackPage({
         attachReport,
       })
       setCopiedDescription(description)
+      if (copyFlashTimer.current !== null) window.clearTimeout(copyFlashTimer.current)
+      setCopiedFlash(true)
+      copyFlashTimer.current = window.setTimeout(() => {
+        copyFlashTimer.current = null
+        setCopiedFlash(false)
+      }, feedbackCopyFlashMs)
       support?.open()
       if (reportMissing) toast.show('反馈报告生成失败，已复制您填写的内容，请发送给客服', 'warn')
       return reportMissing === true
@@ -239,52 +309,79 @@ export function FeedbackPage({
         aria-label="留言反馈"
         data-testid="feedback-form"
       >
-        <div className="v2-fb-field">
-          <span id="feedback-type-label">类型</span>
-          <Segment options={[...feedbackMessageTypes]} value={type} onChange={(value) => { if (isFeedbackMessageType(value)) setType(value) }} label="类型" testId="feedback-type" />
+        <div className="v2-fb-flow-head">
+          <h2>将问题和反馈报告发送给客服</h2>
+          <p>运行日志不会自动上传。按以下两步复制后，粘贴发送给微信客服，便于快速定位问题。</p>
         </div>
-        <Textarea
-          label="问题描述"
-          rows={5}
-          value={description}
-          placeholder="例如：点击「打开」后终端窗口闪退"
-          error={descriptionError || undefined}
-          onChange={(event) => {
-            setDescription(event.target.value)
-            if (descriptionError && event.target.value.trim()) setDescriptionError('')
-          }}
-          testId="feedback-description"
-        />
-        <Input
-          label="联系方式（可选）"
-          value={contact}
-          placeholder="微信号或邮箱（将一并复制，便于客服联系您）"
-          onChange={(event) => setContact(event.target.value)}
-          testId="feedback-contact"
-        />
-        <div className="v2-fb-attach">
-          <div className="v2-fb-attach-text">
-            <strong id="feedback-attach-label">附带反馈报告</strong>
-            <p>已自动隐去密钥和个人路径<button type="button" className="v2-fb-link" onClick={preview} disabled={operation.busy === 'preview'} data-testid="feedback-preview">预览反馈报告</button></p>
+        <div className="v2-fb-step v2-fb-step-input" data-testid="feedback-step-1">
+          <div className="v2-fb-step-head">
+            <span className="v2-fb-step-num" aria-hidden="true">1</span>
+            <strong>填写问题描述</strong>
+            <span>请写明操作步骤和出现的现象</span>
           </div>
-          <Switch checked={attachReport} onChange={setAttachReport} aria-label="附带反馈报告" testId="feedback-attach" />
+          <div className="v2-fb-field">
+            <span id="feedback-type-label">类型</span>
+            <Segment options={[...feedbackMessageTypes]} value={type} onChange={(value) => { if (isFeedbackMessageType(value)) setType(value) }} label="类型" testId="feedback-type" />
+          </div>
+          <Textarea
+            label="问题描述"
+            rows={4}
+            value={description}
+            placeholder="例如：点击「打开」后终端窗口闪退"
+            error={descriptionError || undefined}
+            onChange={(event) => {
+              setDescription(event.target.value)
+              if (descriptionError && event.target.value.trim()) setDescriptionError('')
+            }}
+            testId="feedback-description"
+          />
+          <Input
+            label="联系方式（可选）"
+            value={contact}
+            placeholder="微信号或邮箱（将一并复制，便于客服联系您）"
+            onChange={(event) => setContact(event.target.value)}
+            testId="feedback-contact"
+          />
         </div>
-        <div className="v2-fb-submit">
-          <span className="v2-fb-submit-hint">点击后将复制内容并打开客服页，粘贴发送即可。</span>
-          <Button
-            variant="primary"
-            icon={Copy}
-            loading={operation.busy === 'send'}
-            onClick={copyToSupport}
-            testId="feedback-send"
-          >
-            复制给客服
-          </Button>
+        <div className="v2-fb-step v2-fb-step-pack" data-testid="feedback-step-2">
+          <div className="v2-fb-step-head">
+            <span className="v2-fb-step-num" aria-hidden="true">2</span>
+            <strong>复制反馈内容并联系微信客服</strong>
+          </div>
+          <div className="v2-fb-attach">
+            <div className="v2-fb-attach-text">
+              <strong id="feedback-attach-label" className="v2-fb-attach-title">
+                <ShieldCheck size={15} aria-hidden="true" />
+                附带反馈报告
+              </strong>
+              <p>已自动隐去密钥和个人路径<button type="button" className="v2-fb-link" onClick={preview} disabled={operation.busy === 'preview'} data-testid="feedback-preview">预览反馈报告</button></p>
+            </div>
+            <Switch checked={attachReport} onChange={setAttachReport} aria-label="附带反馈报告" testId="feedback-attach" />
+          </div>
+          <div className="v2-fb-submit">
+            <span className="v2-fb-submit-hint">
+              {copiedFlash ? '反馈内容已复制，请粘贴发送给微信客服。' : '点击后将复制内容并打开微信客服，粘贴发送即可。'}
+            </span>
+            <span className="v2-fb-copy-wrap" data-copied={copiedFlash ? 'true' : undefined}>
+              <Button
+                variant="primary"
+                icon={copiedFlash ? Check : Copy}
+                loading={operation.busy === 'send'}
+                onClick={copyToSupport}
+                testId="feedback-send"
+              >
+                <span className="v2-fb-copy-label">
+                  <span className={copiedFlash ? 'is-hidden' : 'is-visible'} aria-hidden={copiedFlash || undefined}>复制给客服</span>
+                  <span className={copiedFlash ? 'is-visible' : 'is-hidden'} aria-hidden={!copiedFlash || undefined}>已复制</span>
+                </span>
+              </Button>
+            </span>
+          </div>
         </div>
       </section>
       <div className="v2-fb-side">
         {support && (
-          <section className="v2-acct-card is-focus v2-fb-support" data-testid="feedback-support-card">
+          <section className={`v2-acct-card is-focus v2-fb-support${copiedFlash ? ' is-guided' : ''}`} data-testid="feedback-support-card">
             <h2>联系客服</h2>
             <div className="v2-fb-support-qr">
               {support.qr && <img src={support.qr} alt="微信客服二维码" />}
@@ -295,7 +392,7 @@ export function FeedbackPage({
                 <button type="button" className="v2-fb-link" onClick={support.open} data-testid="feedback-support-open">在浏览器打开</button>
               </div>
             </div>
-            <SupportIdentity line={support.identity} lastFailure={support.lastFailure} onCopy={support.copyIdentity} testIdPrefix="feedback-support" />
+            <FeedbackSupportIdentity line={support.identity} lastFailure={support.lastFailure} onCopy={support.copyIdentity} />
           </section>
         )}
         <section className="v2-acct-well v2-fb-try" data-testid="feedback-try">
@@ -508,11 +605,16 @@ export function FeedbackPage({
             : undefined,
         }))}
         value={tab}
-        onChange={(value) => setTab(value === 'log' ? 'log' : 'form')}
+        onChange={(value) => {
+          const next = value === 'log' ? 'log' : 'form'
+          if (next !== tab) operation.clear()
+          setTab(next)
+        }}
         testId="feedback-tabs"
       />
       <ResultNotice
         {...operation}
+        error={feedbackOperationError(operation.error)}
         onReveal={(path) => api.revealExportedFile(path)}
         target={exportTarget}
       />
@@ -594,6 +696,7 @@ export function FeedbackPage({
         )}
         <ResultNotice
           {...operation}
+          error={feedbackOperationError(operation.error)}
           onReveal={(path) => api.revealExportedFile(path)}
           target={exportTarget}
         />
@@ -612,7 +715,7 @@ export function FeedbackPage({
           <>
             <p>清除后无法恢复。如需提交反馈，建议先保留日志。</p>
             <p>仅清除运行日志，不会删除工具配置、账号或对话记录。</p>
-            <ResultNotice error={operation.error} detail={operation.detail} />
+            <ResultNotice error={feedbackOperationError(operation.error)} detail={operation.detail} />
           </>
         }
         okLabel="清除"

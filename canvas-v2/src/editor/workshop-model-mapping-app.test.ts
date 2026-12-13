@@ -58,7 +58,7 @@ function fixture() {
   const groupA: CanvasGroupSummary = { name: 'source-a', description: '本人多用途 A', ratio: 1, purposes: ['image', 'video', 'text'], revision: 7, connectionStatus: 'ready', videoProtocol: 'relay-videos' }
   const groupB: CanvasGroupSummary = { name: 'source-b', description: '本人图片 B', ratio: 1, purposes: ['image'], revision: 3, connectionStatus: 'ready' }
   const groupsRef = { current: [groupA, groupB] }, prepared: Record<string, CanvasPreparedGroup> = {
-    'source-a': { group: groupA.name, models: ['gpt-4o-mini', 'gpt-image-1', 'grok-imagine-video'], purposes: groupA.purposes, videoProtocol: groupA.videoProtocol, revision: groupA.revision, keyCreated: false },
+    'source-a': { group: groupA.name, models: ['gpt-4o-mini', 'gpt-image-2.5-flare', 'grok-imagine-video'], purposes: groupA.purposes, videoProtocol: groupA.videoProtocol, revision: groupA.revision, keyCreated: false },
     'source-b': { group: groupB.name, models: ['gpt-image-2'], purposes: groupB.purposes, revision: groupB.revision, keyCreated: false },
   }
   const access = { current: { projectId: 'project-a', denied: false, access: { canEdit: true, canRun: true } } }
@@ -75,7 +75,7 @@ function fixture() {
     workshopModelMappingSessionRef, workshopModelMappingRevisionRef, workshopModelMappingBusyRef, workshopModelMappingCatalogRef, workshopModelMappingChoicesRef, workshopModelMappingReviewRef, workshopSetupSessionRef,
     layerEditorOwnerRef, activeProjectIdRef, projectEpochRef, draftActionsEnabledRef, projectCanEditRef, projectCanRunRef, projectTransitionRef, draftRecoveryPendingRef, saveConflictRef, agentMountedRef, activeRunsRef, startingRunsRef, pendingRunProjectionIdsRef, resumingTaskIdsRef, groupsRef, readGroupCatalog,
     hostBridge: () => host, getGraphSnapshot: current, execute, graphRef, setBanner,
-    nodeSourceCatalogRef: { current: {} }, mediaModelsRef: { current: { image: ['gpt-image-1'], video: ['grok-imagine-video'], text: ['gpt-4o-mini'] } }, imageAssetDimensions: {}, assetCatalog: [], workshopSetupAssets: {},
+    nodeSourceCatalogRef: { current: {} }, mediaModelsRef: { current: { image: ['gpt-image-2.5-flare'], video: ['grok-imagine-video'], text: ['gpt-4o-mini'] } }, imageAssetDimensions: {}, assetCatalog: [], workshopSetupAssets: {},
     confirmedRunGroups: () => ({ image: 'source-a', video: 'source-a', text: 'source-a', videoProtocol: 'relay-videos' }),
     setWorkshopModelMappingSession: (value: MappingSession | null) => { state.session = value }, setWorkshopModelMappingCatalog: (value: CanvasNodeSourceCatalog) => { state.catalog = value }, setWorkshopModelMappingChoices: (value: WorkshopModelMappingChoice[]) => { state.choices = value }, setWorkshopModelMappingReview: (value: MappingReview | null) => { state.review = value }, setWorkshopModelMappingBusy: (value: boolean) => { state.busy = value }, setWorkshopModelMappingError: (value: string | undefined) => { state.error = value }, setWorkshopSetupOpen: (value: boolean) => { state.setupOpen = value }, setWorkshopSetupError: (value: string | undefined) => { state.setupError = value }, setDirtyNodeIds: (update: (previous: Set<string>) => Set<string>) => { state.dirty = update(state.dirty) },
   }
@@ -102,7 +102,7 @@ function fixture() {
   function choices() {
     if (!workshopModelMappingSessionRef.current) throw Error('Mapping not open')
     const input = { nodes: workshopModelMappingNodes(current().nodes), nodeIds: workshopModelMappingSessionRef.current.nodeIds, groups: workshopModelMappingSessionRef.current.groups, catalog: workshopModelMappingCatalogRef.current }
-    return buildWorkshopModelMapping(input).rows.map((row) => ({ rowId: row.id, group: 'source-a', model: row.purpose === 'image' ? 'gpt-image-1' : row.purpose === 'video' ? 'grok-imagine-video' : 'gpt-4o-mini' }))
+    return buildWorkshopModelMapping(input).rows.map((row) => ({ rowId: row.id, group: 'source-a', model: row.purpose === 'image' ? 'gpt-image-2.5-flare' : row.purpose === 'video' ? 'grok-imagine-video' : 'gpt-4o-mini' }))
   }
   async function review() { await open(); call('changeWorkshopModelMapping', choices()); call('reviewWorkshopModelMapping'); expect(state.review, state.error).not.toBeNull() }
   return { state, call, current, patch, patchData, scope, open, review, choices, host, access, prepared, readGroupCatalog, groupsRef, execute, documentController, graphRef, setBanner, workshopModelMappingSessionRef, workshopModelMappingBusyRef, workshopModelMappingReviewRef, workshopModelMappingChoicesRef, workshopSetupSessionRef, layerEditorOwnerRef, activeProjectIdRef, projectEpochRef, draftActionsEnabledRef, projectCanEditRef, projectCanRunRef, projectTransitionRef, draftRecoveryPendingRef, saveConflictRef, agentMountedRef, activeRunsRef, startingRunsRef, pendingRunProjectionIdsRef, resumingTaskIdsRef }
@@ -124,7 +124,7 @@ describe('actual App workshop bulk model mapping callbacks', () => {
     const after = structuredClone(f.current())
     for (const id of ['text', 'image-a', 'image-b', 'video']) {
       const original = before.nodes.find((node) => node.id === id)!, changed = after.nodes.find((node) => node.id === id)!
-      expect(changed.data.group).toBe('source-a'); expect(changed.data.model).toBe(id === 'text' ? 'gpt-4o-mini' : id === 'video' ? 'grok-imagine-video' : 'gpt-image-1')
+      expect(changed.data.group).toBe('source-a'); expect(changed.data.model).toBe(id === 'text' ? 'gpt-4o-mini' : id === 'video' ? 'grok-imagine-video' : 'gpt-image-2.5-flare')
       for (const key of ['prompt', 'size', 'quality', 'imageResolution', 'imageCandidateCount', 'seconds', 'result', 'candidateAssetIds', 'outputText', 'settings'] as const) expect(changed.data[key]).toEqual(original.data[key])
     }
     expect(after.nodes.find((node) => node.id === 'outside')).toEqual(before.nodes.find((node) => node.id === 'outside'))
@@ -134,11 +134,11 @@ describe('actual App workshop bulk model mapping callbacks', () => {
     f.documentController.redo(); expect(f.current()).toEqual(after)
     expect(f.host.refreshProjectAccess).toHaveBeenCalledOnce(); expect(f.readGroupCatalog).toHaveBeenLastCalledWith(true); expect(f.host.startRun).not.toHaveBeenCalled()
   })
-  it('retains an incompatible size as a visible pending draft without starting a run', async () => {
-    const f = fixture(); f.patchData('image-b', { size: '1536x1152' }); await f.review()
-    expect(f.state.review?.issues).toEqual(expect.arrayContaining([expect.objectContaining({ nodeId: 'image-b', message: expect.stringContaining('GPT Image 1 仅支持 1024x1024、1024x1536、1536x1024 或 auto') })]))
+  it('retains an incompatible resolution as a visible pending draft without starting a run', async () => {
+    const f = fixture(); f.patchData('image-b', { imageResolution: '4K' }); await f.review()
+    expect(f.state.review?.issues).toEqual(expect.arrayContaining([expect.objectContaining({ nodeId: 'image-b', message: expect.stringContaining('尚未接入 2K/4K') })]))
     await f.call<Promise<void>>('applyWorkshopModelMapping')
-    expect(f.current().nodes.find((node) => node.id === 'image-b')?.data).toMatchObject({ model: 'gpt-image-1', size: '1536x1152' })
+    expect(f.current().nodes.find((node) => node.id === 'image-b')?.data).toMatchObject({ model: 'gpt-image-2.5-flare', imageResolution: '4K' })
     expect(f.host.startRun).not.toHaveBeenCalled()
   })
   it('does not invalidate review for selection camera or refreshed source-list ordering', async () => {
@@ -179,7 +179,7 @@ describe('actual App workshop bulk model mapping callbacks', () => {
     expect(f.current()).toEqual(before); expect(f.execute).not.toHaveBeenCalled(); expect(f.host.startRun).not.toHaveBeenCalled()
   })
   const documentChanges: Array<[string, (f: Fixture) => void]> = [
-    ['model', (f) => f.patchData('image-a', { model: 'gpt-image-1' })],
+    ['model', (f) => f.patchData('image-a', { model: 'gpt-image-2.5-flare' })],
     ['fixed group', (f) => f.patchData('image-a', { group: 'source-b' })],
     ['parameter', (f) => f.patchData('image-a', { quality: 'high' })],
     ['prompt', (f) => f.patchData('image-a', { prompt: 'changed independently' })],
@@ -197,7 +197,7 @@ describe('actual App workshop bulk model mapping callbacks', () => {
     await f.call<Promise<void>>('applyWorkshopModelMapping'); expect(f.current()).toEqual(before); expect(f.execute).not.toHaveBeenCalled(); expect(f.state.error).toContain('来源目录已变化')
   })
   it('rejects refreshed model-list changes even when source metadata revision was not updated', async () => {
-    const f = fixture(); await f.review(); const before = structuredClone(f.current()); f.prepared['source-a'].models = ['gpt-image-1', 'grok-imagine-video']
+    const f = fixture(); await f.review(); const before = structuredClone(f.current()); f.prepared['source-a'].models = ['gpt-image-2.5-flare', 'grok-imagine-video']
     await f.call<Promise<void>>('applyWorkshopModelMapping'); expect(f.current()).toEqual(before); expect(f.execute).not.toHaveBeenCalled(); expect(f.state.error).toContain('模型目录已变化')
   })
   it.each(['denied', 'edit', 'run', 'project'] as const)('honors refreshed host access %s before committing', async (key) => {

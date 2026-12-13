@@ -10,6 +10,7 @@ import {
   XINGMANG_IMAGE_MCP_NO_NODE_WARNING,
   describeImageMcpWarnings,
   describeXingmangAiSkillStaleCopy,
+  isXingmangAiSkillSessionChangedError,
   syncXingmangAiSkill,
   updateStaleXingmangAiSkillCopies,
   xingmangAiSkillStaleFingerprint,
@@ -84,7 +85,7 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:sync-managed-cli-keys', async () => {
     await options.startupQuiet?.whenOver()
     const summary = await syncManagedCliKeySummary(automaticProvisioning, options.managedCliKeys)
-    if (!options.xingmangAiSkill || accountService.getActiveSiteId?.() === 'solov-api') return summary
+    if (!options.xingmangAiSkill) return summary
     try {
       const skill = await syncXingmangAiSkill({
         // 跟上面工具那一轮同一层包装：撤销后待补的额度设置照抄，读不到记录就停下，不另签一把不限额的 Codex Key。
@@ -124,10 +125,17 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
         if (!imageMcpWarning) return stale || installed ? { ...summary, ...stale, ...installed } : summary
         return { ...summary, ...stale, ...installed, imageMcpWarning, ...(imageMcpNeedsNode ? { imageMcpNeedsNode } : {}) }
       }
+      // 账号在站上没有能出图的分组（历史账号）：技能里写的是「暂不支持」，客户在 AI 工具里叫它画图时由脚本说。
+      // 这不是没做成的事，首页不提，只进日志。
+      if (skill.unsupported) {
+        options.runtimeLog.log('info', 'account', 'xingmang-ai-skill.sync', '当前账号没有能出图的分组，画图技能写成暂不支持')
+        return stale ? { ...summary, ...stale } : summary
+      }
       const imageSkillWarning = skill.reason || '星芒AI 生图密钥未完成初始化'
       options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.sync', imageSkillWarning)
       return { ...summary, ...stale, imageSkillWarning }
     } catch (error) {
+      if (isXingmangAiSkillSessionChangedError(error)) throw error
       const imageSkillWarning = error instanceof Error ? error.message : '星芒AI Skill 同步失败'
       options.runtimeLog.log('warn', 'account', 'xingmang-ai-skill.sync', imageSkillWarning)
       return { ...summary, imageSkillWarning }

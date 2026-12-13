@@ -61,18 +61,18 @@ function RunSummaryFigures({ duration, charge }: { duration: string; charge: Can
 
 const statusLabel: Record<string, string> = {
   running: '运行中', succeeded: '已完成', partial: '部分完成', failed: '失败',
-  cancelled: '已取消', interrupted: '已中断', cached: '缓存', skipped: '跳过',
+  cancelled: '已取消', interrupted: '已中断', cached: '沿用上次结果', skipped: '已跳过',
   queued: '排队中', cancelling: '正在取消',
 }
 
 const stageLabel: Record<string, string> = {
-  validating: '检查节点输入',
-  'resolving-cache': '检查本地缓存',
-  'waiting-slot': '等待执行槽位',
-  submitting: '提交生成请求',
-  processing: '服务端处理中',
-  downloading: '下载生成结果',
-  saving: '保存到工作目录',
+  validating: '核对输入',
+  'resolving-cache': '查找可沿用的结果',
+  'waiting-slot': '排队中',
+  submitting: '正在提交',
+  processing: '正在生成',
+  downloading: '正在下载结果',
+  saving: '正在保存到项目文件夹',
 }
 
 /**

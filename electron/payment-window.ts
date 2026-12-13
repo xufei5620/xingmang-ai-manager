@@ -75,9 +75,17 @@ export interface ValidatedPaymentForm {
   action: string
   actionOrigin: string
   allowedOrigins: ReadonlySet<string>
+  /** 除了上面这几个 origin，还放行哪些主机后缀（只有从支付宝官方网关起步时才有，见 resolvePaymentHostSuffixes）。 */
+  allowedHostSuffixes: readonly string[]
   encodedBody: string
   fields: readonly Readonly<NewApiPaymentFormField>[]
   tradeNo: string | null
+}
+
+/** 付款窗口里的导航可以去哪：origin 全等的几个，加上（只有支付宝官方网关起步时才有的）主机后缀。 */
+export interface PaymentNavigationAllowList {
+  allowedOrigins: ReadonlySet<string>
+  allowedHostSuffixes: readonly string[]
 }
 
 export interface PaymentWindowControllerOptions {
@@ -253,6 +261,27 @@ function parseCredentialFreeHttpsUrl(value: unknown, label: string, allowFragmen
 export interface ValidatedPaymentUrl {
   url: string
   allowedOrigins: ReadonlySet<string>
+  allowedHostSuffixes: readonly string[]
+}
+
+// 支付宝官方「电脑网站支付」：账号服务给的付款地址落在支付宝开放平台的网关上，网关一打开就 302 到支付宝
+// 自己的收银台（unitradeprod、excashier 等，都是 alipay.com 的子域）。只放行付款地址那一个 origin 时，
+// 这一跳被 will-redirect 拦下，窗口停在一张白页上，客户付不了钱。所以只在付款从这个网关起步时，额外放行
+// alipay.com 的 HTTPS 子域；别的付款地址照旧只认 origin 全等。
+const officialAlipayGatewayOrigins: ReadonlySet<string> = new Set(['https://openapi.alipay.com'])
+const officialAlipayCashierHostSuffix = '.alipay.com'
+
+/**
+ * 付款从这个 origin 起步时，导航还额外放行哪些主机后缀。只有支付宝官方网关有（`.alipay.com`），
+ * 别的一律是空的。后缀带前导点，`evilalipay.com` 这类长得像的配不上。
+ *
+ * 为什么放宽这一步不多给攻击面（AGENTS.md I15 那一问：付款页被换掉以后，这个能力能干什么）：
+ * 付款地址本来就由后端决定、它自己的 origin 本来就放行，后端被冒充时冒充者直接给自己的域名就行，
+ * 用不着这条；这条只在起点恰好是支付宝官方网关时生效，多放行的也只有支付宝自己的子域。窗口照旧
+ * 不挂 preload、sandbox、每次随机分区、权限与下载全拒，标题照旧写出当前所在的域名。
+ */
+export function resolvePaymentHostSuffixes(origin: string): readonly string[] {
+  return officialAlipayGatewayOrigins.has(origin) ? Object.freeze([officialAlipayCashierHostSuffix]) : Object.freeze([])
 }
 
 export function validatePaymentUrl(value: string): ValidatedPaymentUrl {
@@ -260,6 +289,7 @@ export function validatePaymentUrl(value: string): ValidatedPaymentUrl {
   return Object.freeze({
     url: parsed.href,
     allowedOrigins: new Set([accountOrigin, parsed.origin]),
+    allowedHostSuffixes: resolvePaymentHostSuffixes(parsed.origin),
   })
 }
 
@@ -323,6 +353,7 @@ export function validatePaymentForm(form: NewApiPaymentForm): ValidatedPaymentFo
     action: action.href,
     actionOrigin: action.origin,
     allowedOrigins: new Set([accountOrigin, action.origin]),
+    allowedHostSuffixes: resolvePaymentHostSuffixes(action.origin),
     encodedBody,
     fields: Object.freeze(fields),
     tradeNo,
@@ -349,13 +380,20 @@ export function buildPaymentWindowTitle(url: string): string {
 export function isAllowedPaymentNavigationUrl(
   value: string,
   allowedOrigins: ReadonlySet<string>,
+  allowedHostSuffixes: readonly string[] = [],
 ): boolean {
   try {
     const parsed = new URL(value)
     return parsed.protocol === 'https:'
       && parsed.username === ''
       && parsed.password === ''
-      && (allowedOrigins.has(parsed.origin) || parsed.origin === paymentCallbackOrigin)
+      && (
+        allowedOrigins.has(parsed.origin)
+        || parsed.origin === paymentCallbackOrigin
+        // Suffix grants are host-only: an explicit port would let a different
+        // service on the same host through, so only the default HTTPS port counts.
+        || (parsed.port === '' && allowedHostSuffixes.some((suffix) => suffix.startsWith('.') && parsed.hostname.endsWith(suffix)))
+      )
   } catch {
     return false
   }
@@ -518,12 +556,13 @@ export function createPaymentWindowController(
 
   async function openTarget(
     targetUrl: string,
-    allowedOrigins: ReadonlySet<string>,
+    navigation: PaymentNavigationAllowList,
     parent?: BrowserWindow,
     loadOptions?: Electron.LoadURLOptions,
     tradeNo: string | null = null,
     expiresAt: string | null = null,
   ): Promise<void> {
+    const { allowedOrigins, allowedHostSuffixes } = navigation
     stopMonitoring()
     // 一次只跟一笔订单：开了新的付款，上一笔关窗后的后台确认就交给「我的订单」。
     stopFollowUp()
@@ -597,11 +636,11 @@ export function createPaymentWindowController(
       if (!window.isDestroyed()) window.setTitle(windowTitle)
     })
     window.webContents.setWindowOpenHandler(({ url }) => {
-      if (!isAllowedPaymentNavigationUrl(url, allowedOrigins)) options.onBlockedNavigation?.(url)
+      if (!isAllowedPaymentNavigationUrl(url, allowedOrigins, allowedHostSuffixes)) options.onBlockedNavigation?.(url)
       return { action: 'deny' }
     })
     const guardNavigation = (event: Electron.Event, url: string) => {
-      if (isAllowedPaymentNavigationUrl(url, allowedOrigins)) return
+      if (isAllowedPaymentNavigationUrl(url, allowedOrigins, allowedHostSuffixes)) return
       event.preventDefault()
       options.onBlockedNavigation?.(url)
     }
@@ -715,7 +754,7 @@ export function createPaymentWindowController(
     async open(form, parent) {
       openRequestGeneration += 1
       const validated = validatePaymentForm(form)
-      await openTarget(validated.action, validated.allowedOrigins, parent, {
+      await openTarget(validated.action, validated, parent, {
           extraHeaders: 'Content-Type: application/x-www-form-urlencoded\r\nCache-Control: no-store\r\n',
           postData: [{
             type: 'rawData',
@@ -726,7 +765,7 @@ export function createPaymentWindowController(
     async openUrl(url, parent, tradeNo = null) {
       openRequestGeneration += 1
       const validated = validatePaymentUrl(url)
-      await openTarget(validated.url, validated.allowedOrigins, parent, undefined, tradeNo)
+      await openTarget(validated.url, validated, parent, undefined, tradeNo)
     },
     async openQrCode(input, parent) {
       const requestGeneration = ++openRequestGeneration
@@ -742,7 +781,7 @@ export function createPaymentWindowController(
       // image only; the window never navigates to weixin:// or any QR URL.
       const html = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><title>安全支付 - 星芒AI</title><style>body{font-family:system-ui,sans-serif;background:#f5f6f7;color:#152b33;display:flex;justify-content:center;margin:0;padding:32px}main{background:#fff;padding:24px 32px;border-radius:12px;text-align:center;box-shadow:0 2px 12px #0002}img{width:360px;height:360px;image-rendering:auto}p{margin:10px 0;color:#456}strong{color:#152b33}</style></head><body><main><h2>扫码支付</h2><img alt="支付二维码" src="${escapeHtml(image)}"><p>金额：<strong>${escapeHtml(formatPaymentQrAmount(validated.amount, validated.currency))}</strong></p>${validated.tradeNo ? `<p>订单号：${escapeHtml(validated.tradeNo)}</p>` : ''}${deadline ? `<p>请在${escapeHtml(deadline)} 前完成付款</p>` : ''}</main></body></html>`
       const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
-      await openTarget(dataUrl, new Set([accountOrigin]), parent, undefined, validated.tradeNo, validated.expiresAt)
+      await openTarget(dataUrl, { allowedOrigins: new Set([accountOrigin]), allowedHostSuffixes: [] }, parent, undefined, validated.tradeNo, validated.expiresAt)
     },
     close() {
       openRequestGeneration += 1

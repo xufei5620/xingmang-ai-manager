@@ -10,6 +10,9 @@ export const CHAT_ATTACHMENT_LIMITS = {
   storedBytes: 2 * 1024 * 1024,
   // 长边超过这个数就缩小。各家看图模型收到更大的图也会自己缩，发大了只是更慢更贵。
   maxEdge: 2048,
+  // 出图带参考图、走对话接口发出去的（Gemini）：参考图可以是作品库里 4K 的成图，原图上限跟改图接口那份一样放到 64 MB；
+  // 发出去的照样按上面两条缩，Gemini 收到大图也会自己缩，发大了只是更慢。
+  referenceSourceBytes: 64 * 1024 * 1024,
 } as const
 
 export interface ChatImageCodecImage {
@@ -54,10 +57,10 @@ const tooLargeMessage = `图片过大，压缩后仍超过 ${CHAT_ATTACHMENT_LIM
  * shrinks it: PNG first so screenshots of text stay sharp, then JPEG at
  * falling quality. Throws a message the user can act on when nothing fits.
  */
-export function prepareChatImage(bytes: Buffer, codec: ChatImageCodec): Buffer {
+export function prepareChatImage(bytes: Buffer, codec: ChatImageCodec, sourceBytes: number = CHAT_ATTACHMENT_LIMITS.sourceBytes): Buffer {
   const { storedBytes, maxEdge } = CHAT_ATTACHMENT_LIMITS
-  if (bytes.length > CHAT_ATTACHMENT_LIMITS.sourceBytes) {
-    throw new Error(`图片过大，单张不能超过 ${CHAT_ATTACHMENT_LIMITS.sourceBytes / 1024 / 1024} MB`)
+  if (bytes.length > sourceBytes) {
+    throw new Error(`图片过大，单张不能超过 ${sourceBytes / 1024 / 1024} MB`)
   }
   let inspection: ReturnType<typeof inspectAiImage>
   try {
@@ -81,6 +84,11 @@ export function prepareChatImage(bytes: Buffer, codec: ChatImageCodec): Buffer {
     if (jpeg.length > 0 && jpeg.length <= storedBytes) return jpeg
   }
   throw new Error(tooLargeMessage)
+}
+
+/** 出图的参考图走对话接口发出去之前（Gemini）缩成对话附图那个标准；本来就够小的原样不动。 */
+export function prepareImageReference(bytes: Buffer, codec: ChatImageCodec): Buffer {
+  return prepareChatImage(bytes, codec, CHAT_ATTACHMENT_LIMITS.referenceSourceBytes)
 }
 
 export function createChatAttachmentService(options: ChatAttachmentServiceOptions): ChatAttachmentService {

@@ -1,0 +1,422 @@
+/* 首页工具区与配置弹窗专属样式：全部使用 tokens.css 语义变量，零硬编码色值。
+   工具卡统一沿用 app.css 的 4 列 auto-fill 网格（minmax(220px, 1fr)），保持已安装/可安装上下分区纵缝对齐与 1280 宽紧挤卡片语义。 */
+
+/* 深色模式下抬升首页近 7 天花费柱状图非今日柱对比度，避免融进暗底背景。 */
+:root[data-theme='dark'] .v2-home-week-bar > i {
+  background: color-mix(in srgb, var(--text-3) 38%, transparent);
+}
+
+/* 首页 Hero、余额卡与工具卡 Cursor Spotlight 微聚光灯（零 React 重渲染，60fps 跟随 CSS 变量 --mx / --my） */
+.v2-spotlight-surface {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+/* 余额卡需让 7 日花费悬浮气泡干净越过柱顶呼吸区而不被裁切；::after 自带 border-radius: inherit 天然贴合圆角不溢出。 */
+.v2-home .v2-home-balance.v2-spotlight-surface {
+  overflow: visible;
+}
+
+/* 首页 Hero 左右重心平衡：左卡纵向铺满并与右卡等高，空态时以精致内嵌微卡片消除 80px 死白空洞。 */
+.v2-home .v2-home-hero {
+  display: flex;
+  flex-direction: column;
+}
+
+.v2-home .v2-home-recent {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 6px 8px 10px;
+}
+
+.v2-home .v2-home-recent-empty.is-idle {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 12px;
+  margin: 4px 10px 4px;
+  padding: 14px 16px;
+  border: 1px dashed var(--line-2);
+  border-radius: 10px;
+  corner-shape: squircle;
+  background: color-mix(in srgb, var(--panel-2) 55%, transparent);
+  color: var(--text-2);
+  font-size: var(--font-small);
+  line-height: 1.55;
+}
+
+.v2-home-recent-empty-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  corner-shape: squircle;
+  border: 1px solid var(--surface-hairline, var(--line));
+  background: var(--panel-solid);
+  color: var(--gold-tx);
+  box-shadow: var(--sh-1);
+}
+
+.v2-home-recent-empty-text {
+  min-width: 0;
+  color: var(--text-3);
+  text-wrap: pretty;
+}
+
+.v2-spotlight-surface::after,
+.v2-home-tool-grid .xm-tool-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--motion-fast, 160ms) var(--ease-standard, ease);
+}
+
+.v2-spotlight-surface::after {
+  z-index: 1;
+  background: radial-gradient(
+    320px circle at var(--mx, 50%) var(--my, 0%),
+    color-mix(in srgb, var(--gold) 11%, transparent),
+    color-mix(in srgb, var(--text) 3.5%, transparent) 42%,
+    transparent 72%
+  );
+}
+
+:root[data-theme='light'] .v2-spotlight-surface::after {
+  background: radial-gradient(
+    300px circle at var(--mx, 50%) var(--my, 0%),
+    color-mix(in srgb, var(--gold) 9.5%, transparent),
+    transparent 68%
+  );
+}
+
+.v2-spotlight-surface:hover::after {
+  opacity: 1;
+}
+
+.v2-home-tool-grid .xm-tool-card {
+  position: relative;
+  isolation: isolate;
+}
+
+.v2-home-tool-grid .xm-tool-card::before {
+  z-index: 0;
+  background: radial-gradient(
+    240px circle at var(--mx, 50%) var(--my, 0%),
+    color-mix(in srgb, var(--gold) 12%, transparent),
+    color-mix(in srgb, var(--text) 3%, transparent) 46%,
+    transparent 74%
+  );
+}
+
+:root[data-theme='light'] .v2-home-tool-grid .xm-tool-card::before {
+  background: radial-gradient(
+    230px circle at var(--mx, 50%) var(--my, 0%),
+    color-mix(in srgb, var(--gold) 9%, transparent),
+    transparent 70%
+  );
+}
+
+.v2-home-tool-grid .xm-tool-card > * {
+  position: relative;
+  z-index: 1;
+}
+
+.v2-home-tool-grid .xm-tool-card:hover::before {
+  opacity: 1;
+}
+
+/* 首页余额卡近 7 天花费区块：窄屏（960px–1440px）全 7 天标签零折行零裁切 + 全天悬浮/聚焦交互 Tooltip + 圆润柱顶与基线 */
+.v2-home .v2-home-week {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--surface-divider, var(--line));
+}
+
+.v2-home-week-stage {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  margin-top: 12px;
+}
+
+.v2-home .v2-home-week-bars {
+  margin-top: 0;
+  column-gap: 2px;
+}
+
+.v2-home .v2-home-week-day {
+  cursor: pointer;
+  outline: none;
+  border-radius: 6px;
+}
+
+.v2-home .v2-home-week-day:focus-visible .v2-home-week-bar > i {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.v2-home .v2-home-week-bar {
+  box-shadow: 0 1px 0 var(--line-2);
+}
+
+.v2-home .v2-home-week-bar > i {
+  width: 48%;
+  max-width: 16px;
+  min-height: 4px;
+  border-radius: 5px 5px 1.5px 1.5px;
+  transition:
+    background var(--motion-fast, 150ms) var(--ease-standard, ease),
+    opacity var(--motion-fast, 150ms) var(--ease-standard, ease),
+    transform var(--motion-fast, 150ms) var(--ease-spring, ease),
+    box-shadow var(--motion-fast, 150ms) var(--ease-standard, ease);
+}
+
+.v2-home .v2-home-week-day.is-zero .v2-home-week-bar > i {
+  background: color-mix(in srgb, var(--text-3) 22%, transparent);
+}
+
+:root[data-theme='dark'] .v2-home .v2-home-week-day.is-zero .v2-home-week-bar > i {
+  background: color-mix(in srgb, var(--text-3) 32%, transparent);
+}
+
+.v2-home-week-stage.has-hover .v2-home-week-day:not(.is-hovered) .v2-home-week-bar > i {
+  opacity: 0.45;
+}
+
+.v2-home-week-stage.has-hover .v2-home-week-bar > i > em {
+  opacity: 0;
+}
+
+.v2-home .v2-home-week-bar > i > em {
+  transition: opacity var(--motion-fast, 140ms) var(--ease-standard, ease);
+}
+
+.v2-home .v2-home-week-day.is-hovered .v2-home-week-bar > i,
+.v2-home .v2-home-week-day:hover .v2-home-week-bar > i {
+  background: linear-gradient(180deg, var(--gold), color-mix(in srgb, var(--gold) 68%, transparent));
+  box-shadow: 0 2px 10px -2px var(--accent-glow);
+  transform: scaleX(1.06);
+}
+
+.v2-home .v2-home-week-day > span {
+  font-size: 11px;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  overflow: visible;
+  transition: color var(--motion-fast, 150ms) var(--ease-standard, ease);
+}
+
+.v2-home .v2-home-week-day.is-hovered > span {
+  color: var(--gold-tx);
+  font-weight: 600;
+}
+
+.v2-home-week-tooltip {
+  position: absolute;
+  bottom: calc(100% - 12px);
+  z-index: 12;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid color-mix(in srgb, var(--gold) 32%, var(--line-2));
+  border-radius: 8px;
+  corner-shape: squircle;
+  background: var(--pop-translucent, var(--pop));
+  backdrop-filter: var(--overlay-blur, none);
+  box-shadow: var(--surface-pop-shadow, var(--sh-2));
+  pointer-events: none;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  transition: left var(--motion-fast, 140ms) var(--ease-spring, ease);
+  animation: v2-home-week-tip-in calc(140ms * var(--motion-scale, 1)) var(--ease-spring, ease) both;
+}
+
+.v2-home-week-tooltip::after {
+  content: '';
+  position: absolute;
+  bottom: -5px;
+  left: 50%;
+  width: 8px;
+  height: 8px;
+  border-right: 1px solid color-mix(in srgb, var(--gold) 32%, var(--line-2));
+  border-bottom: 1px solid color-mix(in srgb, var(--gold) 32%, var(--line-2));
+  background: var(--pop-translucent, var(--pop));
+  transform: translateX(-50%) rotate(45deg);
+}
+
+.v2-home-week-tooltip.is-edge-left {
+  transform: translateX(-14%);
+}
+
+.v2-home-week-tooltip.is-edge-left::after {
+  left: 14%;
+}
+
+.v2-home-week-tooltip.is-edge-near-left {
+  transform: translateX(-34%);
+}
+
+.v2-home-week-tooltip.is-edge-near-left::after {
+  left: 34%;
+}
+
+.v2-home-week-tooltip.is-edge-near-right {
+  transform: translateX(-66%);
+}
+
+.v2-home-week-tooltip.is-edge-near-right::after {
+  left: 66%;
+}
+
+.v2-home-week-tooltip.is-edge-right {
+  transform: translateX(-86%);
+}
+
+.v2-home-week-tooltip.is-edge-right::after {
+  left: 86%;
+}
+
+.v2-home-week-tooltip-date {
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.25;
+}
+
+.v2-home-week-tooltip-amount {
+  color: var(--num);
+  font: 600 12.5px/1.25 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes v2-home-week-tip-in {
+  from {
+    opacity: 0;
+    margin-bottom: -4px;
+  }
+  to {
+    opacity: 1;
+    margin-bottom: 0;
+  }
+}
+
+@media (max-width: 1120px) {
+  .v2-home .v2-home-balance {
+    padding-inline: 16px;
+  }
+}
+
+/* 首页下方工具卡片精雕：版本号等宽对齐、来源胶囊与操作键等高（30px）、与上方 Hero 主 CTA 拉开层级避免视觉打架 */
+.v2-home-tool-grid .xm-tool-card-text {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+}
+
+.v2-home-tool-grid .xm-tool-card-foot {
+  padding-top: 10px;
+  border-top: 1px solid var(--surface-divider, var(--line));
+}
+
+.v2-home .v2-source-chip {
+  height: var(--control-sm, 30px);
+  padding: 0 10px;
+  border-radius: var(--radius-input);
+  box-shadow: inset 0 0 0 1px var(--soft-line);
+  transition:
+    background var(--motion-fast, 150ms) var(--ease-standard, ease),
+    box-shadow var(--motion-fast, 150ms) var(--ease-standard, ease),
+    color var(--motion-fast, 150ms) var(--ease-standard, ease);
+}
+
+.v2-home .v2-source-chip:hover:not(.is-static) {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--gold) 50%, var(--soft-line));
+}
+
+@media not (forced-colors: active) {
+  :root:not(.hc) .v2-home-tool-grid .xm-tool-card-actions > .xm-btn-primary:not([data-testid$='-recharge']) {
+    background: var(--btn-2-bg);
+    border-color: var(--btn-2-line);
+    color: var(--text);
+    box-shadow: var(--control-secondary-shadow);
+    font-weight: 600;
+  }
+
+  :root:not(.hc) .v2-home-tool-grid .xm-tool-card:hover .xm-tool-card-actions > .xm-btn-primary:not([data-testid$='-recharge']):not(:disabled),
+  :root:not(.hc) .v2-home-tool-grid .xm-tool-card-actions > .xm-btn-primary:not([data-testid$='-recharge']):is(:hover, :focus-visible):not(:disabled) {
+    background: var(--pri);
+    border-color: transparent;
+    color: var(--pri-tx);
+    box-shadow: var(--control-primary-shadow);
+  }
+}
+
+:root.hc .v2-spotlight-surface::after,
+:root.hc .v2-home-tool-grid .xm-tool-card::before,
+[data-low-end='true'] .v2-spotlight-surface::after,
+[data-low-end='true'] .v2-home-tool-grid .xm-tool-card::before,
+:is([data-system-reduced-motion='true'], [data-reduce-motion='1'], [data-reduced-motion='true']) .v2-spotlight-surface::after,
+:is([data-system-reduced-motion='true'], [data-reduce-motion='1'], [data-reduced-motion='true']) .v2-home-tool-grid .xm-tool-card::before {
+  display: none;
+}
+
+:is([data-system-reduced-motion='true'], [data-reduce-motion='1'], [data-reduced-motion='true']) .v2-home-week-tooltip {
+  animation: none;
+}
+
+:is([data-system-reduced-motion='true'], [data-reduce-motion='1'], [data-reduced-motion='true']) .v2-home-week-tooltip,
+:is([data-system-reduced-motion='true'], [data-reduce-motion='1'], [data-reduced-motion='true']) .v2-home .v2-home-week-bar > i,
+:is([data-system-reduced-motion='true'], [data-reduce-motion='1'], [data-reduced-motion='true']) .v2-home .v2-home-week-bar > i > em,
+:is([data-system-reduced-motion='true'], [data-reduce-motion='1'], [data-reduced-motion='true']) .v2-home .v2-home-week-day > span,
+:is([data-system-reduced-motion='true'], [data-reduce-motion='1'], [data-reduced-motion='true']) .v2-home .v2-source-chip {
+  transition: none;
+}
+
+/* 工具配置弹窗：把立即生效区收口进独立微底色分区，并为折叠 summary 补上清晰旋转箭头。 */
+.v2-config-instant {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--panel);
+}
+
+.v2-config-instant > .v2-config-divider {
+  margin: 0;
+}
+
+.v2-config-disclosure > summary {
+  list-style: none;
+}
+
+.v2-config-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.v2-config-chevron {
+  flex: none;
+  color: var(--text-3);
+  transition:
+    transform var(--motion-fast, 120ms) var(--ease-standard, ease),
+    color var(--motion-fast, 120ms) var(--ease-standard, ease);
+}
+
+.v2-config-disclosure[open] > summary > .v2-config-chevron {
+  transform: rotate(90deg);
+  color: var(--text-2);
+}
+
+:is([data-system-reduced-motion='true'], [data-reduce-motion='1'], [data-reduced-motion='true']) .v2-config-chevron {
+  transition: none;
+}

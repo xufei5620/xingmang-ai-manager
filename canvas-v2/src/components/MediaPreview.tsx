@@ -525,7 +525,7 @@ export function MediaLightbox({ asset, title, createdAt, onClose, onAssetMenu, o
     }}>
       <div className="media-lightbox-toolbar">
         <span>{title || (asset.width && asset.height ? `${asset.width} × ${asset.height}` : mediaLabel)}</span>
-        {createdAt && <time dateTime={createdAt}>{new Date(createdAt).toLocaleString()}</time>}
+        {createdAt && <time dateTime={createdAt}>{new Date(createdAt).toLocaleString('zh-CN', { hour12: false })}</time>}
         {(onPrevious || onNext) && (
           <>
             <button type="button" title="上一个素材" aria-label="上一个素材" disabled={!onPrevious} onClick={() => onPrevious?.()}><ChevronLeft size={18} /></button>

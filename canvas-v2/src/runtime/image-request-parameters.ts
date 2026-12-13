@@ -22,12 +22,10 @@ const imageQualities = new Set(['low', 'medium', 'high', 'auto', 'standard', 'hd
 const gptImageQualities = new Set(['low', 'medium', 'high', 'auto'])
 const nativeImageResolutions: readonly ImageRequestResolution[] = ['1K', '2K', '4K']
 const baselineImageResolutions: readonly ImageRequestResolution[] = ['1K']
-const gptImage1Sizes: readonly string[] = ['1024x1024', '1024x1536', '1536x1024', 'auto']
 
 export interface ImageRequestModelControls {
   supportsSize: boolean
   supportsQuality: boolean
-  fixedSizes?: readonly string[]
 }
 
 /** Shared wire facts, kept independent of UI presets to avoid an import cycle. */
@@ -35,7 +33,6 @@ export function imageRequestModelControls(model: string): ImageRequestModelContr
   const name = model.trim().toLowerCase()
   if (providerSizedModels.has(name)) return { supportsSize: false, supportsQuality: false }
   if (name === 'gemini-3.1-flash-image') return { supportsSize: true, supportsQuality: false }
-  if (name === 'gpt-image-1') return { supportsSize: true, supportsQuality: true, fixedSizes: gptImage1Sizes }
   // 按名字认出来的同家型号照这一家的规矩：即梦、Grok 和走 Images 接口的别家由服务定尺寸（通义只认几种固定尺寸，
   // seedream 4.5 最小就是 2K，替它定的尺寸会被拒），Gemini 不发画质。
   const family = imageModelFamily(model)
@@ -121,14 +118,12 @@ export function buildImageRequestParameters(input: ImageRequestParametersInput):
     const size = validateGptImage2Size(validateImageSize(input.size === undefined ? '1024x1024' : input.size))
     body.size = validateGptImage2Size(scaleGptImage2Size(size, resolution))
   } else if (controls.supportsSize && input.size !== undefined) {
-    const size = validateImageSize(input.size)
-    if (controls.fixedSizes && !controls.fixedSizes.includes(size)) throw new ImageRequestParameterError('GPT Image 1 仅支持 1024x1024、1024x1536、1536x1024 或 auto，请更换画面比例')
-    body.size = size
+    body.size = validateImageSize(input.size)
   }
   // Retain editor values when switching models, but never send controls that
   // the selected adapter ignores. A provider-sized output has no promised px.
   if (controls.supportsQuality && input.quality !== undefined) {
-    const qualities = knownGptImage2 || model.toLowerCase() === 'gpt-image-1' ? gptImageQualities : imageQualities
+    const qualities = knownGptImage2 ? gptImageQualities : imageQualities
     if (!qualities.has(input.quality)) throw new ImageRequestParameterError('图像质量参数不受支持')
     body.quality = input.quality
   }

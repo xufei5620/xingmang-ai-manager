@@ -417,6 +417,8 @@ async function setup(options: {
   replyGates?: ReadonlyMap<string, Promise<unknown>>
   /** 设了就等它好了才交出 Codex 的密钥：模拟读配置读得慢。 */
   secretsGate?: Promise<unknown>
+  /** 自定义读取 Codex 正在使用的脱敏密钥列表；缺省返回固定 apiKey。 */
+  readCodexSecrets?: () => Promise<readonly string[]>
   /** 电脑上的钟，缺省 Date.now。 */
   now?: () => number
   /** 起出来的每份 Codex 回 config/read 用的（FakeCodex.configRead）。 */
@@ -553,7 +555,7 @@ async function setup(options: {
     },
     readCodexSecrets: async () => {
       await options.secretsGate
-      return [apiKey]
+      return options.readCodexSecrets ? options.readCodexSecrets() : [apiKey]
     },
     inspectAvailability: () => unavailable.reason,
     ...(options.alwaysElevatedAccount ? { alwaysElevatedAccount: true } : {}),
@@ -5370,5 +5372,99 @@ describe('codex-remote-service conversation helpers', () => {
     expect(resolveChosenConversation({ conversation, workspaceDirectory: workspace })).toEqual(conversation)
     expect(resolveChosenConversation({ conversation, workspaceDirectory: '/Users/a/projects/other' })).toBeNull()
     expect(resolveChosenConversation({ workspaceDirectory: workspace })).toBeNull()
+  })
+})
+
+describe('codex-remote-service resetting Codex on account or config change', () => {
+  it('stops an idle app-server, clears threadId, and refreshes redaction secrets immediately within the 60s TTL', async () => {
+    let clock = 1_700_000_000_000
+    let currentKey = 'sk-xingmang-oldaccount0123456789'
+    const s = await setup({
+      now: () => clock,
+      readCodexSecrets: async () => (currentKey ? [currentKey] : []),
+    })
+    const channel = await enabledAndPaired(s)
+    const first = await prompted(s, channel, '第一句')
+    first.notify('item/completed', {
+      threadId: 'th-1',
+      turnId: 'tu-1',
+      item: { id: 'm-1', type: 'agentMessage', phase: 'final_answer', text: `当前密钥 ${currentKey}` },
+    })
+    first.notify('turn/completed', { threadId: 'th-1', turn: { id: 'tu-1', status: 'completed' } })
+    await channel.sentUntil(() => channel.texts().some((line) => line.includes('当前密钥')))
+    expect(channel.texts().join('\n')).not.toContain(currentKey)
+    await s.stateUntil((snapshot) => snapshot.task === 'idle')
+
+    // 仅过 5 秒（远在 60s secretsTtlMs 内），切换账号并写入新密钥。
+    clock += 5_000
+    const nextKey = 'sk-xingmang-newaccount9876543210'
+    currentKey = nextKey
+    await s.service.resetCodexSession('account-changed')
+
+    expect(first.kills.length).toBeGreaterThan(0)
+    expect(s.logs).toContain('remote.codex-session-reset')
+    channel.sent.length = 0
+
+    // 下一条手机消息必须拉起新 app-server、开启新对话，并立即遮住新账号密钥。
+    channel.handlers?.onInbound(text(alice, '第二句', { sentAt: clock }))
+    const second = await turnStarted(s, 1, 1)
+    expect(second).not.toBe(first)
+    expect(second.requests('thread/start')).toHaveLength(1)
+    expect(channel.texts().some((line) => line.includes('当前为新对话，Codex 无法读取此前的对话内容。'))).toBe(true)
+
+    second.notify('item/completed', {
+      threadId: 'th-1',
+      turnId: 'tu-1',
+      item: { id: 'm-2', type: 'agentMessage', phase: 'final_answer', text: `换号后输出 ${nextKey}` },
+    })
+    second.notify('turn/completed', { threadId: 'th-1', turn: { id: 'tu-1', status: 'completed' } })
+    await channel.sentUntil(() => channel.texts().some((line) => line.includes('换号后输出')))
+    expect(channel.texts().join('\n')).not.toContain(nextKey)
+  })
+
+  it('declines pending approvals and stops an active turn when the account or Codex source changes', async () => {
+    const s = await setup({ approvalCards: true })
+    const channel = (await enabledAndPaired(s)) as FakeApprovalCardChannel
+    const codex = await prompted(s, channel)
+    void codex.ask('item/commandExecution/requestApproval', commandRequest)
+    await approvalCardsSent(channel, 1)
+    expect((await s.service.snapshot()).task).toBe('waiting-approval')
+
+    await s.service.resetCodexSession('config-changed')
+
+    expect(codex.kills.length).toBeGreaterThan(0)
+    await vi.waitFor(() => expect(channel.approvalUpdates).toHaveLength(1))
+    expect(channel.approvalUpdates[0]?.outcome).toBe('declined')
+    const snapshot = await s.service.snapshot()
+    expect(snapshot.task).toBe('idle')
+    expect(snapshot.pendingApprovals).toBe(0)
+    expect(snapshot.lastRequest?.state).toBe('stopped')
+    await channel.sentUntil(() => channel.texts().includes('已停止。'))
+  })
+
+  it('retires an app-server that finishes starting after a session reset', async () => {
+    let releaseSpawn!: () => void
+    let gate: Promise<void> | undefined = new Promise<void>((resolve) => { releaseSpawn = resolve })
+    const s = await setup({
+      get spawnGate() {
+        return gate
+      },
+    })
+    const channel = await enabledAndPaired(s)
+    channel.handlers?.onInbound(text(alice, '切换前发来的话'))
+    await s.spawnAsked(1)
+
+    await s.service.resetCodexSession('account-changed')
+    gate = undefined
+    releaseSpawn()
+    await s.codexSpawned(1)
+    await vi.waitFor(() => expect(s.codex[0].kills.length).toBeGreaterThan(0))
+    expect(s.logs).toContain('remote.codex-start-abandoned')
+    expect((await s.service.snapshot()).codexStartFailed).toBeUndefined()
+
+    channel.handlers?.onInbound(text(alice, '切换后重新发的话'))
+    const fresh = await turnStarted(s, 1, 1)
+    expect(fresh).toBe(s.codex[1])
+    expect(fresh.kills).toEqual([])
   })
 })

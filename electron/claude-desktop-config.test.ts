@@ -1193,6 +1193,75 @@ describe('Claude Desktop official login switch', () => {
     expectSnapshot(previous)
   })
 
+  // yoyo 2026-12-13「桌面端接管」：CC Switch 4.0.54 在配置库里加一份固定编号的「CC Switch」并把 appliedId 指过去，
+  // 星芒那份原样留着（src-tauri/src/claude_desktop_config.rs 的 MetaPatch）。
+  describe('after CC Switch switched it to its own profile', () => {
+    const ccSwitchId = '00000000-0000-4000-8000-000000157210'
+    async function takenOver() {
+      const f = fixture()
+      const saved = await f.service.saveGateway(input)
+      const metadata = read(f.metadataPath) as { entries: unknown[] }
+      const ccSwitchPath = path.join(f.profileDirectory, 'configLibrary', `${ccSwitchId}.json`)
+      write(ccSwitchPath, { ...read(saved.path), inferenceGatewayBaseUrl: 'https://api.other-relay.example', inferenceGatewayApiKey: 'sk-cc-switch-provider', inferenceModels: ['claude-sonnet-other'] })
+      write(f.metadataPath, { ...metadata, appliedId: ccSwitchId, entries: [...metadata.entries, { id: ccSwitchId, name: 'CC Switch' }] })
+      write(f.configPath, { deploymentMode: '3p' })
+      return { f, saved, ccSwitchPath }
+    }
+
+    it('flags the CC Switch profile only while it is in use and not the current account\'s', async () => {
+      const { f, saved } = await takenOver()
+      expect(await f.service.inspectConnection(input.baseUrl, belongs)).toEqual({ configured: false, configurationReady: true, model: 'claude-sonnet-other',
+        configurationSource: 'other', configurationError: null, ccSwitchProfile: true })
+      // 官方登录时 Claude Desktop 不读第三方那几份，不算被接管。
+      write(f.configPath, { deploymentMode: '1p' })
+      expect(await f.service.inspectConnection(input.baseUrl, belongs)).not.toHaveProperty('ccSwitchProfile')
+      // 客户自己在 Claude Desktop 里配的别家（别的编号）照旧不提示。
+      write(f.configPath, { deploymentMode: '3p' })
+      const metadata = read(f.metadataPath) as { entries: Array<{ id: string }> }
+      write(path.join(f.profileDirectory, 'configLibrary', `${otherId}.json`), { ...read(saved.path), inferenceGatewayApiKey: 'sk-someone-else' })
+      write(f.metadataPath, { ...metadata, appliedId: otherId, entries: [...metadata.entries, { id: otherId, name: '别人的' }] })
+      expect(await f.service.inspectConnection(input.baseUrl, belongs)).not.toHaveProperty('ccSwitchProfile')
+    })
+
+    it('points Claude Desktop back at the toolbox profile without refilling it and leaves CC Switch\'s profile alone', async () => {
+      const { f, saved, ccSwitchPath } = await takenOver()
+      const others = snapshot([saved.path, ccSwitchPath, f.configPath, markerPath(f)])
+      const metadataBefore = fs.readFileSync(f.metadataPath, 'utf8')
+
+      const result = await f.service.useGatewayLogin(input.baseUrl, belongs)
+      expect(result).toMatchObject({ outcome: 'switched', path: f.metadataPath, fromCcSwitch: true })
+      const metadata = read(f.metadataPath) as { appliedId: string; entries: Array<{ id: string; name: string }> }
+      expect(metadata.appliedId).toBe(read(markerPath(f)).id)
+      expect(metadata.entries.map((entry) => entry.name)).toEqual(['星芒 AI', 'CC Switch'])
+      expect(result.outcome === 'switched' ? result.backups.map((file) => fs.readFileSync(file, 'utf8')) : []).toEqual([metadataBefore])
+      expectSnapshot(others)
+      expect(JSON.stringify(result)).not.toContain(input.apiKey)
+      expect(await f.service.inspectConnection(input.baseUrl, belongs)).toEqual({ configured: true, configurationReady: true, model: 'claude-opus-5',
+        configurationSource: 'xingmang', configurationError: null })
+    })
+
+    it('asks to connect again without writing when the toolbox profile cannot be pointed back at', async () => {
+      const { f } = await takenOver()
+      const files = [f.configPath, f.metadataPath]
+      // 星芒那份的密钥不是当前账号的。
+      const previous = snapshot(files)
+      expect(await f.service.useGatewayLogin(input.baseUrl, () => false)).toEqual({ outcome: 'reconnect' })
+      expectSnapshot(previous)
+      // 星芒那份不在配置库的登记里了：指回去 Claude Desktop 就读不到。
+      const metadata = read(f.metadataPath) as { entries: Array<{ id: string }> }
+      write(f.metadataPath, { ...metadata, entries: metadata.entries.filter((entry) => entry.id === ccSwitchId) })
+      const unlisted = snapshot(files)
+      expect(await f.service.useGatewayLogin(input.baseUrl, belongs)).toEqual({ outcome: 'reconnect' })
+      expectSnapshot(unlisted)
+      // 星芒从没替这台电脑写过。
+      const fresh = fixture()
+      write(fresh.metadataPath, { entries: [{ id: ccSwitchId, name: 'CC Switch' }], appliedId: ccSwitchId })
+      write(path.join(fresh.profileDirectory, 'configLibrary', `${ccSwitchId}.json`), { inferenceProvider: 'gateway', inferenceGatewayBaseUrl: 'https://api.other-relay.example', inferenceGatewayApiKey: 'sk-cc-switch-provider' })
+      write(fresh.configPath, { deploymentMode: '3p' })
+      expect(await fresh.service.useGatewayLogin(input.baseUrl, belongs)).toEqual({ outcome: 'reconnect' })
+    })
+  })
+
   it('leaves the choice alone when the client is on another gateway or already on the requested login', async () => {
     const f = fixture()
     const saved = await f.service.saveGateway(input)

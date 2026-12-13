@@ -138,8 +138,8 @@ describe('chat credential coordinator', () => {
   it('filters and orders the production image group models before exposing them', async () => {
     const context = setup()
     vi.mocked(context.modelService.fetchAvailableModels).mockResolvedValue([
-      'gpt-image-1.5',
-      'gpt-image-1',
+      'gpt-image-3',
+      'gpt-4o',
       'gpt-image-2-2026-04-21',
       'jimeng_high_aes_general_v21_L',
       'gpt-image-2',
@@ -148,21 +148,21 @@ describe('chat credential coordinator', () => {
     expect(prepared.models).toEqual([
       'gpt-image-2',
       'jimeng_high_aes_general_v21_L',
-      // Retired upstream, so it is no longer ordered; still listed after the curated ones.
-      'gpt-image-1',
+      // Not in the curated order, so it follows the curated ones.
+      'gpt-image-3',
     ])
   })
 
   it('curates the renamed image group from the group map without a client release', async () => {
     const loadAccountGroupHints = vi.fn(async () => ({ image: ['画图-新名字', '图片模型-中转/订阅'] }))
     const context = setup({ groups: ['codex-pro', '画图-新名字'], loadAccountGroupHints })
-    vi.mocked(context.modelService.fetchAvailableModels).mockResolvedValue(['gpt-4o', 'gpt-image-1', 'gpt-image-2'])
+    vi.mocked(context.modelService.fetchAvailableModels).mockResolvedValue(['gpt-4o', 'gpt-image-3', 'gpt-image-2'])
 
     await expect(context.coordinator.prepareGroup('画图-新名字')).resolves.toMatchObject({
-      models: ['gpt-image-2', 'gpt-image-1'],
+      models: ['gpt-image-2', 'gpt-image-3'],
     })
     await expect(context.coordinator.prepareGroup('codex-pro')).resolves.toMatchObject({
-      models: ['gpt-4o', 'gpt-image-1', 'gpt-image-2'],
+      models: ['gpt-4o', 'gpt-image-3', 'gpt-image-2'],
     })
     expect(loadAccountGroupHints).toHaveBeenCalledTimes(2)
   })
@@ -397,11 +397,11 @@ describe('chat credential coordinator on new-api: preparing a group signs no key
   it('still curates the image group from the group map', async () => {
     const context = setup({
       groups: ['画图-新名字'],
-      groupModels: { '画图-新名字': ['gpt-4o', 'gpt-image-1', 'gpt-image-2', 'gpt-image-2-2026-04-21'] },
+      groupModels: { '画图-新名字': ['gpt-4o', 'gpt-image-3', 'gpt-image-2', 'gpt-image-2-2026-04-21'] },
       loadAccountGroupHints: vi.fn(async () => ({ image: ['画图-新名字'] })),
     })
 
-    await expect(context.coordinator.prepareGroup('画图-新名字')).resolves.toMatchObject({ models: ['gpt-image-2', 'gpt-image-1'] })
+    await expect(context.coordinator.prepareGroup('画图-新名字')).resolves.toMatchObject({ models: ['gpt-image-2', 'gpt-image-3'] })
   })
 
   it('tells a group the account cannot use apart from a group with no models', async () => {

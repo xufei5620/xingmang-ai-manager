@@ -1,7 +1,9 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { Search } from 'lucide-react';
-import { Button, Card, Chips, ChoiceMenu, Input, Menu, Notice, Pill, Progress, Segment, Slider, Switch, Tabs, Toast, ToolRow, toastDurationMs } from './components';
+import { enqueueToast, ToastProvider } from './feedback';
+import { AnimatedMoney, AnimatePresence, MotionRoot, m } from './index';
+import { Button, Card, Chips, ChoiceMenu, Input, Menu, Notice, Pill, Progress, Segment, ShinyText, Slider, Switch, Tabs, Toast, ToolRow, toastDurationMs } from './components';
 import { BrandIcon } from './brand';
 import { GeminiIcon } from './vendor-icons';
 import { chatModelVendor, chatModelVendors } from '../features/chat/state';
@@ -113,11 +115,11 @@ describe('renderer-v2 component contract', () => {
     }
   });
   it('draws the mark of the vendor the chat model menu files each model under', () => {
-    // 即梦 has no mark in vendor-icons yet, and 其他 is by definition unknown.
-    const marks: Record<string, string[]> = { OpenAI: ['OpenAI'], Claude: ['Claude'], Gemini: ['Gemini'], Grok: ['Grok'], DeepSeek: ['DeepSeek'], 通义千问: ['Qwen'], '智谱 GLM': ['ChatGLM', 'Zhipu'], Kimi: ['MoonshotAI'], MiniMax: ['Minimax'] };
-    expect(Object.keys(marks).sort()).toEqual(chatModelVendors.filter(vendor => vendor !== '即梦' && vendor !== '其他').sort());
+    // 其他 is by definition unknown.
+    const marks: Record<string, string[]> = { OpenAI: ['OpenAI'], Claude: ['Claude'], Gemini: ['Gemini'], Grok: ['Grok'], DeepSeek: ['DeepSeek'], 通义千问: ['Qwen'], '智谱 GLM': ['ChatGLM', 'Zhipu'], Kimi: ['MoonshotAI'], MiniMax: ['Minimax'], 即梦: ['Jimeng'] };
+    expect(Object.keys(marks).sort()).toEqual(chatModelVendors.filter(vendor => vendor !== '其他').sort());
     const models = ['gpt-5.6-sol', 'chatgpt-4o-latest', 'codex-mini', 'o3-mini', 'o5-mini', 'dall-e-3', 'sora-2', 'claude-sonnet-4-5', 'gemini-3-pro', 'imagen-4.0', 'nano-banana-pro', 'veo-3', 'grok-4', 'deepseek-v4-flash',
-      'qwen3-max', 'qwq-32b', 'qvq-max', 'chatglm-6b', 'glm-5', 'zhipu-x', 'cogview-4', 'kimi-k2', 'moonshot-v1-8k', 'minimax-m2', 'abab6.5s', 'hailuo-02'];
+      'qwen3-max', 'qwq-32b', 'qvq-max', 'chatglm-6b', 'glm-5', 'zhipu-x', 'cogview-4', 'kimi-k2', 'moonshot-v1-8k', 'minimax-m2', 'abab6.5s', 'hailuo-02', 'jimeng_high_aes_general_v21_L', 'gemini-nano-banana-3'];
     for (const model of models) {
       const html = renderToStaticMarkup(<BrandIcon model={model} />);
       expect(html, model).not.toContain('circle-help');
@@ -128,7 +130,7 @@ describe('renderer-v2 component contract', () => {
     const marks: Array<[{ tool?: string; model?: string }, string]> = [
       [{ tool: 'claude' }, 'Claude'], [{ tool: 'codex' }, 'OpenAI'], [{ tool: 'grok' }, 'Grok'],
       [{ model: 'gemini-3-pro' }, 'Gemini'], [{ model: 'deepseek-v4-flash' }, 'DeepSeek'], [{ model: 'qwen3-max' }, 'Qwen'], [{ model: 'glm-5' }, 'ChatGLM'],
-      [{ model: 'kimi-k2' }, 'MoonshotAI'], [{ model: 'minimax-m2' }, 'Minimax'], [{ model: 'zhipu-x' }, 'Zhipu'],
+      [{ model: 'kimi-k2' }, 'MoonshotAI'], [{ model: 'minimax-m2' }, 'Minimax'], [{ model: 'zhipu-x' }, 'Zhipu'], [{ model: 'jimeng-4.0' }, 'Jimeng'],
     ];
     for (const [props, title] of marks) {
       const html = renderToStaticMarkup(<BrandIcon {...props} size={20} />);
@@ -139,6 +141,12 @@ describe('renderer-v2 component contract', () => {
     expect(renderToStaticMarkup(<BrandIcon tool="claude" />)).toContain('fill="#D97757"');
     expect(renderToStaticMarkup(<BrandIcon tool="codex" />)).toContain('fill="currentColor"');
   });
+  it('leaves a blank of the same size rather than a question mark when a menu row has no known vendor', () => {
+    const blank = renderToStaticMarkup(<BrandIcon model="other-model" size={16} unknown="blank" />);
+    expect(blank).toBe('<span class="xm-brand xm-brand-inline" style="width:16px;height:16px"></span>');
+    expect(renderToStaticMarkup(<BrandIcon model="other-model" size={16} />)).toContain('circle-help');
+    expect(renderToStaticMarkup(<BrandIcon model="gpt-5.6-sol" size={16} unknown="blank" />)).toContain('<title>OpenAI</title>');
+  });
   it('gives every copy of a gradient mark its own gradient ids', () => {
     const html = renderToStaticMarkup(<div><GeminiIcon size={16} /><GeminiIcon size={16} /></div>);
     const defined = [...html.matchAll(/ id="([^"]+)"/g)].map(match => match[1]);
@@ -146,5 +154,34 @@ describe('renderer-v2 component contract', () => {
     expect(defined).toHaveLength(6);
     expect(new Set(defined).size).toBe(6);
     expect(used.sort()).toEqual([...defined].sort());
+  });
+  it('deduplicates repeated toasts with identical text and tone while keeping up to three unique items', () => {
+    const a = { id: 1, text: '已复制', tone: 'ok' as const };
+    const b = { id: 2, text: '保存成功', tone: 'ok' as const };
+    const aAgain = { id: 3, text: '已复制', tone: 'ok' as const };
+    const afterDup = enqueueToast([a, b], aAgain);
+    expect(afterDup.map(item => item.id)).toEqual([2, 3]);
+    const c = { id: 4, text: '第三条', tone: 'neutral' as const };
+    const d = { id: 5, text: '第四条', tone: 'neutral' as const };
+    expect(enqueueToast(enqueueToast(afterDup, c), d).map(item => item.id)).toEqual([3, 4, 5]);
+  });
+  it('re-exports MotionRoot, AnimatedMoney, m and AnimatePresence from ui/index and renders ToastProvider cleanly under SSR', () => {
+    const html = renderToStaticMarkup(
+      <MotionRoot>
+        <ToastProvider testId="ssr-toasts">
+          <AnimatePresence>
+            <m.div key="demo" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
+              <AnimatedMoney value={128.5} prefix="$" decimals={2} data-testid="ssr-money" />
+            </m.div>
+          </AnimatePresence>
+        </ToastProvider>
+      </MotionRoot>,
+    );
+    expect(html).toContain('data-testid="ssr-toasts"');
+    expect(html).toContain('class="xm-tabular-nums" data-testid="ssr-money">$128.50</span>');
+    const shiny = renderToStaticMarkup(<ShinyText testId="shiny-demo">AI 正在思考…</ShinyText>);
+    expect(shiny).toBe('<span class="xm-shiny-text is-active" data-testid="shiny-demo">AI 正在思考…</span>');
+    const quiet = renderToStaticMarkup(<ShinyText active={false}>已就绪</ShinyText>);
+    expect(quiet).toBe('<span class="xm-shiny-text">已就绪</span>');
   });
 });

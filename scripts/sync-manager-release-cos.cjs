@@ -342,7 +342,7 @@ async function syncManagerRelease(options) {
   await stage('cos-validate-index', { version: plan.version }, function () { return buildIndex(plan, previous, config.publicBaseUrl) })
   // The updater manifests belong beside their relative payloads. The root
   // pointer is an independent JSON index with absolute URLs and is touched
-  // only after every immutable object has passed a full public readback.
+  // only after every immutable object has passed a full readback.
   const ordered = [...plan.files].sort((left, right) => Number(left.kind === 'manifest') - Number(right.kind === 'manifest'))
   for (const file of ordered) {
     const context = { version: plan.version, platform: file.platform, architecture: file.architecture }

@@ -1002,7 +1002,9 @@ describe('createSystemService', () => {
     expect(borrowed).toEqual({ ...sibling, slug: 'gpt-6.3-sol', display_name: 'GPT-6.3-Sol', availability_nux: null, upgrade: null })
   })
 
-  it('keeps the rest of the Codex menu for a CLI too old for GPT-6.2, instead of dropping the whole catalog', async () => {
+  // 命令行 0.160.0 够不上 GPT-6.2 官方那份资料（0.166.0）：以前这两个型号直接不进菜单，2026-12-12 换上 GPT-6.3
+  // Astra（0.177.0）的名单起改成借它读得懂的同系列旧一档资料，跟账号上了资料里还没有的新型号时一样。
+  it('keeps GPT-6.2 in the Codex menu for a CLI too old for its official entry, on an older sibling\'s data', async () => {
     const f = codexCatalogFixture()
     f.account.models = ['gpt-5.5', 'gpt-6.1-sol', 'gpt-6.2-astra', 'gpt-6.2-sol']
     f.installCodexCli('0.160.0')
@@ -1010,7 +1012,11 @@ describe('createSystemService', () => {
     await f.save()
 
     expect(f.catalogSetting()).toBe('xingmang-models.json')
-    expect(f.catalogSlugs()).toEqual(['gpt-6.1-sol', 'gpt-5.5'])
+    expect(f.catalogSlugs()).toEqual(['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-5.5'])
+    const written = JSON.parse(fs.readFileSync(f.catalogPath, 'utf8')) as { models: Array<Record<string, unknown>> }
+    expect(written.models[0]).toMatchObject({ slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', minimal_client_version: '0.153.0' })
+    expect(written.models[1]).toMatchObject({ slug: 'gpt-6.2-astra', display_name: 'GPT-6.2-Astra', minimal_client_version: '0.153.0' })
+    expect(written.models[2]).toMatchObject({ slug: 'gpt-6.1-sol', display_name: 'GPT-6.1-Sol', minimal_client_version: '0.153.0' })
   })
 
   it('writes the catalog when only a Codex desktop app from a release that reads it is on this computer', async () => {
@@ -1046,7 +1052,8 @@ describe('createSystemService', () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     const f = codexCatalogFixture()
     await f.save()
-    f.installCodexCli('0.150.0')
+    // 0.147.0 起才读得懂不带 base_instructions 的资料（codexModelCatalogMinimumCliVersion）。
+    f.installCodexCli('0.146.0')
     letCatalogReaderProbesExpire()
 
     await f.save()

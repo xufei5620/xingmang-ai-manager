@@ -37,7 +37,7 @@ describe('independent image request count', () => {
     const preflight = buildCanvasRunPreflight({ graph, scope: { kind: 'all' }, imageModels: ['gpt-image-1'], videoModels: [], cachedNodeIds: ['image'] })
     expect(preflight).toMatchObject({ canStart: true, requestCount: count, paidRequestCount: count, imageRequestCount: count })
     expect(preflight.items[0].requestCount).toBe(count)
-    expect(preflight.warnings.join(' ')).toContain(`这次最多扣费生成 ${count} 次`)
+    expect(preflight.warnings.join(' ')).toContain(`本次最多产生 ${count} 次付费生成`)
   })
 
   it('keeps legacy omitted counts omitted while disclosing one possible request', () => {

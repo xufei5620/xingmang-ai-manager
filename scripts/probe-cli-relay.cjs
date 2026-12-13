@@ -291,13 +291,14 @@ function runCommand(file, argv, options) {
  * Codex 的 config.toml。字段与 config-files.ts 的 buildCodexRelayConfigTemplate
  * 一致 —— 探测的价值全在「请求体和客户装到的那一份配置长得一样」,尤其是
  * wire_api 与 model_reasoning_effort:0.155.0 那次回归改的正是请求里的推理摘要。
+ * effort 缺省是模板写的 xhigh;「持续」那一轮换成 persistent,别的一字不改。
  */
-function codexProbeConfigText(baseUrl, model) {
+function codexProbeConfigText(baseUrl, model, effort = 'xhigh') {
   return [
     'model_provider = "xingmang"',
     `model = ${JSON.stringify(model)}`,
     `review_model = ${JSON.stringify(model)}`,
-    'model_reasoning_effort = "xhigh"',
+    `model_reasoning_effort = ${JSON.stringify(effort)}`,
     'approval_policy = "on-request"',
     'sandbox_mode = "read-only"',
     '',
@@ -340,10 +341,10 @@ const probeRunners = {
   },
   codex: {
     baseUrlFor: (site) => site.providerBaseUrls.codex,
-    prepare: (home, baseUrl, secret, model) => {
+    prepare: (home, baseUrl, secret, model, effort) => {
       const codexHome = path.join(home, '.codex')
       fs.mkdirSync(codexHome, { recursive: true })
-      fs.writeFileSync(path.join(codexHome, 'config.toml'), codexProbeConfigText(baseUrl, model), 'utf8')
+      fs.writeFileSync(path.join(codexHome, 'config.toml'), codexProbeConfigText(baseUrl, model, effort), 'utf8')
       // 与 config-files.ts 的 buildCodexApiKeyAuth 同形:只有 OPENAI_API_KEY,
       // 不掺 ChatGPT tokens。0600 —— 这是整条链路上密钥唯一一次落盘。
       fs.writeFileSync(path.join(codexHome, 'auth.json'), `${JSON.stringify({ OPENAI_API_KEY: secret })}\n`, { encoding: 'utf8', mode: 0o600 })
@@ -371,23 +372,55 @@ async function resolveGlobalCli(command) {
   throw new Error(`装完之后找不到 ${command} 可执行文件`)
 }
 
-async function probeSite(provider, executable, site, version, key, model) {
+/**
+ * 随包型号名单里带「持续」档(persistent)的第一个菜单型号;没有是 null。
+ *
+ * 「持续」在请求里写成 reasoning.effort = "disabled"(openai/codex 的 reasoning_effort.rs),
+ * 另加一段持续模式的开发者消息,跟别的档位走的不是一回事:中转和它背后的上游认不认这个值,
+ * 默认型号那一轮测不出来。2026-12-12 名单换成 rust-v0.177.3、菜单里有了 GPT-6.3 Astra 的
+ * 「持续」起,每次抬 Codex 都另跑这一轮。名单读的是星芒随包的那份,它与推荐版本同一个 tag。
+ */
+function codexPersistentProbeModel(catalog) {
+  const models = catalog && Array.isArray(catalog.models) ? catalog.models : []
+  const entry = models.find((model) => model && typeof model.slug === 'string' && model.visibility === 'list'
+    && Array.isArray(model.supported_reasoning_levels)
+    && model.supported_reasoning_levels.some((level) => level && level.effort === 'persistent'))
+  return entry ? entry.slug : null
+}
+
+/** 默认型号之外另跑的几轮:现在只有 Codex 的「持续」档。没有就是空数组。 */
+function extraProbePasses(provider, catalog) {
+  if (provider !== 'codex') return []
+  const model = codexPersistentProbeModel(catalog)
+  return model ? [{ model, effort: 'persistent', label: `「持续」档 ${model}` }] : []
+}
+
+async function probeSite(provider, executable, site, version, key, model, pass = null) {
   const { secret, variable } = key
   const runner = probeRunners[provider]
   const baseUrl = runner.baseUrlFor(site)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-cli-home-'))
   try {
-    runner.prepare(home, baseUrl, secret, model)
+    runner.prepare(home, baseUrl, secret, model, pass ? pass.effort : undefined)
     const result = await runCommand(executable, runner.argv(model), {
       cwd: home,
       env: runner.environment(baseUrl, secret, home),
       timeoutMs: PROBE_TIMEOUT_MS,
     })
     const classified = classifyProbe(result, variable)
-    return { provider, siteId: site.id, baseUrl, version, output: redact(displayOutput(result.output), secret), ...classified }
+    return {
+      provider, siteId: site.id, baseUrl, version, ...(pass ? { pass: pass.label } : {}),
+      output: redact(displayOutput(result.output), secret), ...classified,
+    }
   } finally {
     fs.rmSync(home, { recursive: true, force: true })
   }
+}
+
+/** summary 表格「工具」那一格:另跑的那几轮在名字后面写明是哪一轮。 */
+function probeResultLabel(result, cliCatalog) {
+  const name = cliCatalog[result.provider].name
+  return result.pass ? `${name}（${result.pass}）` : name
 }
 
 function renderSummary(lines) {
@@ -415,6 +448,7 @@ async function main() {
     .map((site) => `- \`${site.id}\`：**未在中转实测**（${UNPROBED_SITES[site.id]}）`)
   const { defaultCliModels } = loadTypeScriptModule('electron/cli-model-defaults.ts')
   const { cliCatalog } = loadTypeScriptModule('electron/catalog.ts')
+  const bundledCodexModels = JSON.parse(fs.readFileSync(path.join(root, 'bundled-catalog', 'codex-models', 'models.json'), 'utf8'))
   const providers = pinnedProviders(cliVerifiedVersions)
 
   if (providers.length === 0) {
@@ -461,6 +495,11 @@ async function main() {
     for (const site of sites) {
       results.push(await probeSite(provider, executable, site, recommended.version, resolveProbeKey(provider, process.env), defaultCliModels[provider]))
     }
+    for (const pass of extraProbePasses(provider, bundledCodexModels)) {
+      for (const site of sites) {
+        results.push(await probeSite(provider, executable, site, recommended.version, resolveProbeKey(provider, process.env), pass.model, pass))
+      }
+    }
     if (provider === 'claude') {
       for (const site of sites) {
         structuredOutputResults.push(await probeStructuredOutputs(executable, site, resolveProbeKey(provider, process.env), defaultCliModels[provider]))
@@ -479,7 +518,7 @@ async function main() {
     '',
     '| 工具 | 版本 | 站点 | 结论 | 说明 |',
     '| --- | --- | --- | --- | --- |',
-    ...results.map((result) => `| ${cliCatalog[result.provider].name} | \`${result.version}\` | \`${result.siteId}\` | ${result.verdict === 'ok' ? '通过' : '未通过'} | ${result.detail} |`),
+    ...results.map((result) => `| ${probeResultLabel(result, cliCatalog)} | \`${result.version}\` | \`${result.siteId}\` | ${result.verdict === 'ok' ? '通过' : '未通过'} | ${result.detail} |`),
     ...(unprobedLines.length ? ['', '不探测的站点：', ...unprobedLines] : []),
     '',
     '跑通的站点 id 请写进名单里对应那条 `recommended` 的 `verifiedSites`，当前分别是：',
@@ -487,7 +526,7 @@ async function main() {
     ...structuredOutputSummaryLines(structuredOutputResults),
   ]
   for (const result of results.filter((entry) => entry.verdict !== 'ok')) {
-    lines.push('', `<details><summary><code>${result.provider}</code> @ <code>${result.siteId}</code> 的输出</summary>`, '', '```', result.output || '(没有输出)', '```', '', '</details>')
+    lines.push('', `<details><summary><code>${result.provider}</code>${result.pass ? `（${result.pass}）` : ''} @ <code>${result.siteId}</code> 的输出</summary>`, '', '```', result.output || '(没有输出)', '```', '', '</details>')
   }
   renderSummary(lines)
   if (!ok) process.exitCode = 1
@@ -500,4 +539,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { structuredOutputProbeSettings, structuredOutputProbeArgv, classifyStructuredOutputProbe, structuredOutputSummaryLines, probedSites, UNPROBED_SITES, resolveProbeKey, PROVIDER_KEY_VARIABLES, classifyProbe, claudeStreamEvidence, displayOutput, probeSite, summarize, redact, probeRunners, codexProbeConfigText, pinnedProviders, PROBED_PROVIDERS, KEY_VARIABLE }
+module.exports = { codexPersistentProbeModel, extraProbePasses, probeResultLabel, structuredOutputProbeSettings, structuredOutputProbeArgv, classifyStructuredOutputProbe, structuredOutputSummaryLines, probedSites, UNPROBED_SITES, resolveProbeKey, PROVIDER_KEY_VARIABLES, classifyProbe, claudeStreamEvidence, displayOutput, probeSite, summarize, redact, probeRunners, codexProbeConfigText, pinnedProviders, PROBED_PROVIDERS, KEY_VARIABLE }

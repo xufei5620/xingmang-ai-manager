@@ -10,7 +10,7 @@ import { RunInspector } from './RunInspector'
 // 跑完以后的「实扣」（桌面仓画布完善第 2b 条第 3 步）：运行面板和检查器「消耗」怎么写。
 
 const at = '2026-11-10T05:00:00.000Z'
-const hint = '到你账号的用量记录里按请求号对出来的实扣；待核对是没对上的，以用量页为准'
+const hint = '按请求编号与您账号用量记录核对的实际扣费；「待核对」表示尚未核对上，以用量记录为准。'
 
 function attempt(attemptId: string, charge?: CanvasRunRecord['nodes'][number]['attempts'][number]['charge']): CanvasRunRecord['nodes'][number]['attempts'][number] {
   return { attemptId, fingerprint: 'f'.repeat(64), state: 'succeeded', startedAt: at, completedAt: at, durationMs: 3_200, cached: false, candidates: [], ...(charge ? { charge } : {}) }

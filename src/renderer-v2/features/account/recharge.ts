@@ -11,7 +11,7 @@ import type {
 import { orderStates, subscriptionStates } from '../../registry/business'
 import { dollars } from '../../business-common'
 import { buildTopupBonus, type TopupBonus } from './topup-bonus'
-import { formatAmount } from './topup-tier'
+import { creditedMoney, formatAmount } from './topup-tier'
 import { runwayDaysText, shortDate } from './account-center'
 import { quotaPeriodResetAt, subscriptionResetAt, subscriptionResetTime } from '../../../../electron/subscription-summary'
 
@@ -342,8 +342,24 @@ export function shortfallTopupAmount(shortfallUsd: number, minimum: number, cred
 }
 
 /**
+ * 某个档位或自定义输入金额按当前折扣折算后的实付本金（美元口径）。
+ * 折扣表定义「付款 = 到账 × ratio」，无折扣或自定义金额直接按面值算。
+ */
+export function topupPrincipalUsd(
+  amount: number,
+  discounts: Record<string, number> | null | undefined,
+): number {
+  const ratio = discounts?.[String(amount)]
+  if (typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0 && ratio < 1) {
+    return Math.round(amount * ratio * 100) / 100
+  }
+  return amount
+}
+
+/**
  * 当后台按充值档位配置了阶梯赠送时，找出比当前输入金额更高、且赠送比例严格更高一级的最小档位，
  * 用于在「本次充值」摘要下方提示用户差一点即可享受更高赠送。
+ * gap 按折后实付本金差额计算（例如 $110 到账档实付 $100、$240 到账档实付 $200，二者相差 $100 而非 $130）。
  */
 export function nextTopupBonusIncentive(
   amount: number,
@@ -352,6 +368,7 @@ export function nextTopupBonusIncentive(
   if (!offer || offer.creditMultiplier !== undefined || !offer.discounts) return null
   if (!Number.isSafeInteger(amount) || amount <= 0) return null
   const currentPercent = topupGift(amount, offer)?.percent ?? 0
+  const currentPrincipal = topupPrincipalUsd(amount, offer.discounts)
   const candidates = Object.keys(offer.discounts)
     .map((key) => Number(key))
     .filter((target) => Number.isSafeInteger(target) && target > amount)
@@ -359,10 +376,23 @@ export function nextTopupBonusIncentive(
   for (const target of candidates) {
     const gift = topupGift(target, offer)
     if (gift && gift.percent > currentPercent) {
-      return { targetAmount: target, gap: target - amount, percent: gift.percent }
+      const targetPrincipal = topupPrincipalUsd(target, offer.discounts)
+      const gap = Math.max(0, Math.round((targetPrincipal - currentPrincipal) * 100) / 100)
+      return { targetAmount: target, gap, percent: gift.percent }
     }
   }
   return null
+}
+
+/**
+ * 凑单升档提示句：差额为正时显示「再充 $X 可享多送 Y%」，若当前自填本金已不低于目标档实付本金，
+ * 直接提示切到此档即可享更高赠送，避免出现「再充 $0」或负数。
+ */
+export function topupBonusIncentiveText(
+  incentive: { targetAmount: number; gap: number; percent: number },
+): string {
+  if (incentive.gap > 0) return `再充 ${creditedMoney(incentive.gap)} 可享多送 ${incentive.percent}%`
+  return `选择 ${creditedMoney(incentive.targetAmount)} 档可享多送 ${incentive.percent}%`
 }
 
 /**
@@ -497,4 +527,46 @@ export const invoicePortalOpenFailed = '开票中心打开失败，请稍后重�
 /** 「本次充值」里「按最近用量」后面那句：跟账号概览同一套说法（runwayDaysText），左边已经写了「按最近用量」，这里去掉打头那几个字。 */
 export function rechargeRunwayText(days: number): string {
   return runwayDaysText(days).replace(/^按近期用量/, '')
+}
+
+export interface TopupCheckoutCheckInput {
+  shownPayable: number | null
+  freshPayable: number
+  shownCredited: number
+  freshCredited: number
+  shownGift: TopupBonus | null
+  freshGift: TopupBonus | null
+  freshInfoAvailable: boolean
+  hasMultiplier: boolean
+}
+
+export type TopupCheckoutDecision =
+  | { action: 'direct' }
+  | { action: 'confirm'; reason: string | null }
+
+function sameTopupGift(left: TopupBonus | null, right: TopupBonus | null): boolean {
+  if (left === null && right === null) return true
+  if (left === null || right === null) return false
+  return Math.abs(left.bonus - right.bonus) < 0.005 && left.percent === right.percent
+}
+
+/**
+ * 右侧摘要已经实时展示了到账、实付与活动赠送。点「充值」实时复核后，
+ * 价格、到账与赠送都未变动时直接拉起支付窗；仅当价格/汇率/活动发生变动，
+ * 或此前页面尚未展示出实付金额时，才弹确认框提醒核对。
+ */
+export function evaluateTopupCheckout(input: TopupCheckoutCheckInput): TopupCheckoutDecision {
+  if (!input.freshInfoAvailable && (input.shownGift !== null || input.hasMultiplier)) {
+    return { action: 'confirm', reason: '未能确认最新活动优惠，请核对最新报价后再支付。' }
+  }
+  if (input.shownPayable === null) {
+    return { action: 'confirm', reason: null }
+  }
+  if (Math.abs(input.shownPayable - input.freshPayable) >= 0.005) {
+    return { action: 'confirm', reason: '实付金额已更新，请核对最新报价后再支付。' }
+  }
+  if (Math.abs(input.shownCredited - input.freshCredited) >= 0.005 || !sameTopupGift(input.shownGift, input.freshGift)) {
+    return { action: 'confirm', reason: '活动赠送或到账额度已更新，请核对最新报价后再支付。' }
+  }
+  return { action: 'direct' }
 }

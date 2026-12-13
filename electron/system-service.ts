@@ -148,7 +148,7 @@ import {
 import { createCliInstallService } from './cli-install-service'
 import { createConfigSaveService } from './config-save-service'
 import type { StandingInstructionsSaveResult } from './standing-instructions'
-import { createOfficialCredentialService } from './official-credential-service'
+import { createOfficialCredentialService, type RestoreConfigBackupInput } from './official-credential-service'
 import { createToolRouteFollowService } from './tool-route-follow-service'
 import { createExternalClientRouteService } from './external-client-route-service'
 import { createAntigravityService, type AntigravityService } from './antigravity-service'
@@ -541,6 +541,11 @@ export interface SystemService {
    * 对不齐抛错，配置照样是恢复出来的那份。
    */
   alignRestoredAccountSource(provider: ProviderId): Promise<void>
+  /**
+   * 恢复一份工具配置备份：写回磁盘、登记来源（adoptRestoredConfig）、按需对齐官方记号（alignRestoredAccountSource）
+   * 排在保存配置那一队里一次做完，后台改配置的插不进来。备份页的恢复和切换账号失败的回滚都走它。
+   */
+  restoreConfigBackup<T extends { provider: ProviderId }>(input: RestoreConfigBackupInput<T>): Promise<T>
   /**
    * 排进保存配置那一队再改工具配置（#1061 第 1 条）：主进程别处替客户改配置的（画图工具登记、
    * 星芒AI技能跟着账号开关）用它，不然保存查模型那一会儿改了文件，保存就报配置在检测期间变了。
@@ -958,6 +963,11 @@ export interface SystemServiceOptions {
    * 闲着就停掉、等它退出，正在干活就抛给客户看的那句。缺省 = 没有遥控（测试与旧行为）。
    */
   releaseCodexRemote?: (action: CodexRemoteReleaseAction) => Promise<void>
+  /**
+   * Codex 的账号来源或密钥配置改写后通知手机遥控（codex-remote-service.ts 的 resetCodexSession）：
+   * 停掉常驻的旧 app-server、清掉旧对话编号并让脱敏表下次立即重读新密钥。缺省 = 没有遥控（测试与旧行为）。
+   */
+  onCodexConfigChanged?: () => void | Promise<void>
 }
 
 // 定义随用它的 preferredNodeDirectories 搬进了 system-service-context.ts，这里照旧导出。
@@ -1039,6 +1049,9 @@ export {
 export {
   planRestoredConfigOwnership,
   restoredAccountSide,
+} from './official-credential-service'
+export type {
+  RestoreConfigBackupInput,
 } from './official-credential-service'
 // 外部客户端搬进 external-client-route-service.ts 时一起带走的那些（#1070 第 3 步），测试和别处照旧从这里拿。
 export {
@@ -1337,6 +1350,7 @@ export function createSystemService(
     adoptRestoredConfig,
     setOfficialSourcePreference,
     alignRestoredAccountSource,
+    restoreConfigBackup,
     restoreOfficialCredentials,
     claudeCommandConfirmationQuestionPending,
     answerClaudeCommandConfirmation,
@@ -1517,6 +1531,7 @@ export function createSystemService(
     inspectOfficialLogin: (provider) => inspectOfficialLogin(provider, providerRoots),
     adoptRestoredConfig,
     alignRestoredAccountSource,
+    restoreConfigBackup,
     scanSystem,
     recentScan: (maxAgeMs: number) => coalescedScan.recent(maxAgeMs),
     cachedScan,

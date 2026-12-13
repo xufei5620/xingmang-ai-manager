@@ -6,6 +6,7 @@ import { AppSettingsStore } from './app-settings'
 import { createCliUninstallService, type CliUninstallServiceDependencies } from './cli-uninstall-service'
 import { createServiceContext } from './system-service-context'
 import type { SystemServiceOptions } from './system-service'
+import type { UnelevatedCommandWindowRequest } from './windows-elevation'
 
 // #1070 第 3 步把卸载那一段搬成了 createCliUninstallService。卸的全过程仍由 system-service 的测试经
 // createSystemService 覆盖；这里钉住搬家新接上的那几处：传进来的读工具状态、装着的时候不让卸、
@@ -91,5 +92,78 @@ describe('cli uninstall service', () => {
     const { service } = createService()
 
     await expect(service.cleanUninstallLeftovers('claude')).resolves.toEqual({ remaining: 0 })
+  })
+
+  // Why this is safe across the elevation boundary (AGENTS.md I2/T4, I14):
+  // When the manager runs elevated (`windowsExecutionMode === 'trusted-only'`), an npm CLI installed
+  // outside the machine-protected managed prefix sits in a user-writable directory whose package
+  // scripts must never execute under the Administrator token. Delegating the uninstall through
+  // `explorer.exe` still spawns the initial `explorer.exe` broker child from the elevated process, so
+  // `cli-uninstall-service` must pass `trustedCommandEnvironment` built against fixed
+  // `WindowsMachinePaths` rather than leaving `launchUnelevatedCommandWindow` to inherit raw
+  // `process.env` (which may carry `NODE_OPTIONS`, `.NET` startup/profiler hooks, or user-writable
+  // `PATH` entries across the high-integrity child creation call).
+  it('passes a trustedCommandEnvironment-sanitized env when delegating user-writable npm uninstall on elevated Windows', async () => {
+    const machinePaths = {
+      systemRoot: 'D:\\Windows',
+      system32: 'D:\\Windows\\System32',
+      programFiles: 'D:\\Program Files',
+      programFilesX86: 'D:\\Program Files (x86)',
+      programData: 'D:\\ProgramData',
+    }
+    const userNpmPrefix = 'D:\\Users\\alice\\AppData\\Roaming\\npm'
+    const packageRoot = `${userNpmPrefix}\\node_modules\\@anthropic-ai\\claude-code`
+    const inspectCliTool = vi.fn(async () => ({
+      status: {
+        installed: true,
+        version: '2.1.300',
+        path: `${userNpmPrefix}\\claude.cmd`,
+        installDirectory: packageRoot,
+      },
+      installation: {
+        commandPath: `${userNpmPrefix}\\claude.cmd`,
+        installDirectory: packageRoot,
+        packageRoot,
+        npmPrefix: userNpmPrefix,
+        source: 'npm' as const,
+      },
+    }))
+    const delegatedRequests: UnelevatedCommandWindowRequest[] = []
+    const { service } = createService(
+      {
+        inspectCliTool,
+        launchUnelevatedWindow: async (request) => { delegatedRequests.push(request) },
+        resolveMachinePaths: () => machinePaths,
+        readProcessEnvironment: () => ({
+          PATH: `${userNpmPrefix};D:\\Windows\\System32`,
+          NODE_OPTIONS: '--require=D:\\Users\\alice\\hook.js',
+          COR_ENABLE_PROFILING: '1',
+          DOTNET_STARTUP_HOOKS: 'D:\\Users\\alice\\Hook.dll',
+          PSModulePath: 'D:\\Users\\alice\\Documents\\PowerShell\\Modules',
+          SAFE_FLAG: '1',
+        }),
+      },
+      {
+        platform: 'win32',
+        windowsExecutionMode: 'trusted-only',
+      },
+    )
+
+    await expect(service.uninstallCli('claude')).resolves.toEqual({
+      outcome: 'delegated',
+      previousVersion: '2.1.300',
+    })
+    expect(delegatedRequests).toHaveLength(1)
+    const request = delegatedRequests[0]!
+    expect(request.commandLine).toBe('npm.cmd uninstall -g @anthropic-ai/claude-code')
+    expect(request.machinePaths).toEqual(machinePaths)
+    expect(request.env?.SAFE_FLAG).toBe('1')
+    expect(request.env?.NODE_OPTIONS).toBeUndefined()
+    expect(request.env?.COR_ENABLE_PROFILING).toBeUndefined()
+    expect(request.env?.DOTNET_STARTUP_HOOKS).toBeUndefined()
+    expect(request.env?.PSModulePath).not.toContain('Users\\alice')
+    expect(request.env?.SystemRoot).toBe('D:\\Windows')
+    expect(request.env?.PATH).toContain('D:\\Windows\\System32')
+    expect(request.env?.PATH).not.toContain('Users\\alice')
   })
 })

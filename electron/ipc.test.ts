@@ -8,7 +8,8 @@ import { mergeAppSettings, type AppSettings, type AppSettingsUpdate } from './ap
 import type { NativeConfigSaveResult } from './config-files'
 import type { ConnectionCheckResult } from './connection-check'
 import type { DiagnosticFixKind } from './diagnostic-fixes'
-import type { NewApiClientService, NewApiPasswordChangeOutcome } from './new-api-client'
+import { NewApiSessionChangedError, type NewApiClientService, type NewApiPasswordChangeOutcome } from './new-api-client'
+import { RealmAccountError } from './realm-account'
 import { ipcInvokeChannels, type AccountKeysPage } from './ipc-contract'
 import { ipcChannelPolicies } from './ipc-channel-policy'
 import { listedProviderSessionProviders, providerSessionProviders } from './provider-sessions'
@@ -93,7 +94,7 @@ const stubStoredConfig: AppSettings = {
 }
 
 function serviceStub(): SystemService {
-  return {
+  const stub: SystemService = {
     readStoredConfig: vi.fn((): AppSettings => ({ ...stubStoredConfig })),
     // Mirrors the real store's merge so the settings:save tests below assert
     // the actual round-trip contract (absent field = keep the stored value),
@@ -151,7 +152,30 @@ function serviceStub(): SystemService {
     cancelExternalClientInstall: vi.fn(() => ({ cancelled: false, reason: '正在安装 Claude Desktop，此步骤中断将留下未安装完成的程序，请等待安装结束。' })),
     launchExternalClient: vi.fn(async () => ({})),
     switchExternalClientSource: vi.fn(async (tool, target) => ({ tool, target, outcome: 'switched' as const, backups: [], message: '已切回官方账号' })),
+    restoreConfigBackup: vi.fn() as never,
   }
+  // The real one runs these steps inside the config write queue (official-credential-service.test.ts pins that);
+  // here it walks the same steps through the stub's own mocks so the handler tests can see what each step was given.
+  vi.mocked(stub.restoreConfigBackup).mockImplementation(async (input) => {
+    const result = await input.restore()
+    try {
+      if (input.fromBackupsPage) await stub.adoptRestoredConfig(result.provider, input.isAccountKey, { fromBackupsPage: true })
+      else await stub.adoptRestoredConfig(result.provider, input.isAccountKey)
+    } catch (error) {
+      if (!input.onAdoptError) throw error
+      input.onAdoptError(result.provider, error)
+    }
+    if (input.alignAccountSource) {
+      try {
+        await stub.alignRestoredAccountSource(result.provider)
+      } catch (error) {
+        if (!input.onAlignError) throw error
+        input.onAlignError(result.provider, error)
+      }
+    }
+    return result
+  })
+  return stub
 }
 
 // Always injected by register() below (default parameter), so no test ever
@@ -244,7 +268,7 @@ function trustedEvent(url = 'http://localhost:5173/', senderId = 101) {
 }
 
 type ChatIpcOverrides = Partial<Pick<Parameters<typeof registerIpcHandlers>[0],
-  'accountCredentialsForSite' | 'realmAccounts' | 'accountWork' | 'accountSessionReady' | 'announcementReads' | 'acceleration' | 'chatKeyStore' | 'chatCredentials' | 'chatService' | 'imageService' | 'aiAssets' | 'xingmangAiSkill' | 'savedAccounts' | 'getWindowCapabilities' | 'takeExternalDeepLink' | 'onRendererError'>>
+  'accountCredentialsForSite' | 'realmAccounts' | 'accountWork' | 'accountSessionReady' | 'announcementReads' | 'acceleration' | 'chatKeyStore' | 'chatCredentials' | 'chatService' | 'imageService' | 'videoService' | 'aiAssets' | 'xingmangAiSkill' | 'savedAccounts' | 'getWindowCapabilities' | 'takeExternalDeepLink' | 'onRendererError'>>
 
 function updaterStub(): UpdaterService {
   const state = {
@@ -570,17 +594,19 @@ describe('registerIpcHandlers', () => {
     expect(onRendererActivity).toHaveBeenLastCalledWith(event.sender, { busy: true, work: ['video-compose', 'chat'] })
     await report(event, { busy: true, work: ['chat', 'chat'] })
     expect(onRendererActivity).toHaveBeenLastCalledWith(event.sender, { busy: true, work: ['chat'] })
+    await report(event, { busy: true, work: ['video-image', 'video-compose', 'chat'] })
+    expect(onRendererActivity).toHaveBeenLastCalledWith(event.sender, { busy: true, work: ['video-image', 'video-compose', 'chat'] })
     await report(event, { busy: false, work: [] })
     expect(onRendererActivity).toHaveBeenLastCalledWith(event.sender, { busy: false })
     for (const bad of [
       undefined, null, { busy: 'yes' }, { busy: false, extra: 1 }, [true],
       { busy: true, work: 'chat' }, { busy: true, work: ['canvas'] }, { busy: true, work: [1] },
       // Never more entries than there are kinds: the list stays bounded however the renderer is driven.
-      { busy: true, work: ['chat', 'chat', 'chat'] },
+      { busy: true, work: ['chat', 'chat', 'chat', 'chat'] },
     ]) {
       await expect(Promise.resolve().then(() => report(trustedEvent(), bad))).rejects.toThrow('界面忙闲报告格式错误')
     }
-    expect(onRendererActivity).toHaveBeenCalledTimes(4)
+    expect(onRendererActivity).toHaveBeenCalledTimes(5)
   })
 
   it('hands every notice the renderer reads to the host so a released window can tell when a new one arrives', async () => {
@@ -2702,12 +2728,47 @@ describe('registerIpcHandlers', () => {
     }
   })
 
-  it('keeps the image Skill out of the historical account realm', async () => {
+  it('writes the historical account its own image-group key toward the history line, without a Codex key', async () => {
+    const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
+    const service = serviceStub()
+    vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://api-direct.solov.cc/v1' } } } as never)
+    vi.mocked(service.fetchAvailableModels).mockResolvedValue(['gpt-image-2'])
+    const accountService = Object.assign(accountServiceStub(), { getActiveSiteId: () => 'solov-api' as const })
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 9 } } as never)
+    vi.mocked(accountService.listUsableGroups).mockResolvedValue([
+      { name: 'Codex_pro', description: 'openai', ratio: 1, platform: 'openai' },
+      { name: 'GPT-image2', description: 'openai', ratio: 1, platform: 'openai' },
+    ])
+    vi.mocked(accountService.provisionCliKey).mockImplementation(async (input) => ({
+      id: input?.name === XINGMANG_AI_SKILL_KEY_NAME ? 42 : 7,
+      name: input?.name ?? 'key',
+      key: input?.name === XINGMANG_AI_SKILL_KEY_NAME ? 'sk-ipc-history-image-secret-123456' : 'sk-ipc-history-codex-secret-123456',
+    }))
+    register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, {
+      read: vi.fn(async () => []), save: vi.fn(), remove: vi.fn(), captureRevision: vi.fn(() => 1),
+    }, {
+      xingmangAiSkill: { bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..')), userHome },
+    })
+
+    try {
+      const result = await electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent())
+      expect(result).not.toHaveProperty('imageSkillWarning')
+      expect(accountService.provisionCliKey).toHaveBeenCalledWith({ name: XINGMANG_AI_SKILL_KEY_NAME, group: 'GPT-image2' })
+      const written = JSON.parse(fs.readFileSync(path.join(userHome, '.agents', 'skills', 'images', 'config.json'), 'utf8'))
+      expect(written).toMatchObject({ baseUrl: 'https://api-direct.solov.cc', group: 'GPT-image2', apiKey: 'sk-ipc-history-image-secret-123456' })
+      expect(written).not.toHaveProperty('codexApiKey')
+    } finally {
+      fs.rmSync(userHome, { recursive: true, force: true })
+    }
+  })
+
+  it('never writes a historical key into the image Skill toward a line of the other site', async () => {
     const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
     const service = serviceStub()
     vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://xm-direct.solov.cc/v1' } } } as never)
     const accountService = Object.assign(accountServiceStub(), { getActiveSiteId: () => 'solov-api' as const })
     vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 9 } } as never)
+    vi.mocked(accountService.listUsableGroups).mockResolvedValue([{ name: 'GPT-image2', description: 'openai', ratio: 1, platform: 'openai' }])
     register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, {
       read: vi.fn(async () => []), save: vi.fn(), remove: vi.fn(), captureRevision: vi.fn(() => 1),
     }, {
@@ -2716,8 +2777,98 @@ describe('registerIpcHandlers', () => {
 
     try {
       await electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent())
-      expect(service.getConfig).not.toHaveBeenCalled()
+      expect(accountService.provisionCliKey).not.toHaveBeenCalledWith(expect.objectContaining({ name: XINGMANG_AI_SKILL_KEY_NAME }))
       expect(fs.existsSync(path.join(userHome, '.agents', 'skills', 'images', 'config.json'))).toBe(false)
+    } finally {
+      fs.rmSync(userHome, { recursive: true, force: true })
+    }
+  })
+
+  it('replaces leftover image Skill secrets across .agents, .claude and .grok with the unsupported mark when the historical account has no image group', async () => {
+    const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
+    fs.mkdirSync(path.join(userHome, '.claude'), { recursive: true })
+    fs.mkdirSync(path.join(userHome, '.grok'), { recursive: true })
+    let siteId: 'solov' | 'solov-api' = 'solov'
+    const service = serviceStub()
+    vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://xm.solov.cc/v1' } } } as never)
+    vi.mocked(service.fetchAvailableModels).mockResolvedValue(['gpt-image-2'])
+    const accountService = Object.assign(accountServiceStub(), { getActiveSiteId: () => siteId })
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 9 } } as never)
+    vi.mocked(accountService.listUsableGroups).mockResolvedValue([{ name: 'GPT', description: '', ratio: 1 }, { name: '图片模型', description: '', ratio: 1 }])
+    vi.mocked(accountService.provisionCliKey).mockImplementation(async (input) => ({
+      id: input?.name === XINGMANG_AI_SKILL_KEY_NAME ? 42 : 7,
+      name: input?.name ?? 'key',
+      key: input?.name === XINGMANG_AI_SKILL_KEY_NAME ? 'sk-ipc-old-image-secret-123456' : 'sk-ipc-old-codex-secret-123456',
+    }))
+    register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, {
+      read: vi.fn(async () => []), save: vi.fn(), remove: vi.fn(), captureRevision: vi.fn(() => 1),
+    }, {
+      xingmangAiSkill: { bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..')), userHome },
+    })
+
+    try {
+      await electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent())
+      const configPaths = [
+        path.join(userHome, '.agents', 'skills', 'images', 'config.json'),
+        path.join(userHome, '.claude', 'skills', 'images', 'config.json'),
+        path.join(userHome, '.grok', 'skills', 'images', 'config.json'),
+      ]
+      for (const configPath of configPaths) {
+        expect(fs.readFileSync(configPath, 'utf8')).toContain('sk-ipc-old-image-secret-123456')
+      }
+
+      siteId = 'solov-api'
+      vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://api.solov.cc/v1' } } } as never)
+      vi.mocked(accountService.listUsableGroups).mockResolvedValue([{ name: 'Codex_pro', description: 'openai', ratio: 1, platform: 'openai' }])
+      const result = await electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent())
+
+      // Not a failure the home page should report: the scripts say it when the customer asks for a picture.
+      expect(result).not.toHaveProperty('imageSkillWarning')
+      for (const configPath of configPaths) {
+        const raw = fs.readFileSync(configPath, 'utf8')
+        expect(raw).not.toContain('sk-')
+        expect(JSON.parse(raw)).toMatchObject({ baseUrl: 'https://api.solov.cc', unsupported: true })
+      }
+    } finally {
+      fs.rmSync(userHome, { recursive: true, force: true })
+    }
+  })
+
+  it('rethrows session-change errors from syncXingmangAiSkill instead of returning an imageSkillWarning', async () => {
+    const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
+    const service = serviceStub()
+    vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://xm.solov.cc/v1' } } } as never)
+    const accountService = Object.assign(accountServiceStub(), { getActiveSiteId: () => 'solov' as const })
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 9 } } as never)
+    vi.mocked(accountService.listUsableGroups).mockResolvedValue([{ name: '图片模型', description: '', ratio: 1 }])
+    const cached = providerIds.map((provider, index) => ({
+      id: index + 1,
+      provider,
+      group: managedCliKeyProfiles[provider].group,
+      name: managedCliKeyProfiles[provider].keyName,
+      key: `sk-cached-${provider}-123456`,
+    }))
+    let failure: Error = new RealmAccountError('STALE')
+    vi.mocked(accountService.provisionCliKey).mockImplementation(async (input) => {
+      if (input?.name === XINGMANG_AI_SKILL_KEY_NAME) throw failure
+      return { id: 7, name: input?.name ?? 'key', key: 'sk-ipc-fixture-123456' }
+    })
+    register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, {
+      read: vi.fn(async () => cached),
+      save: vi.fn(),
+      remove: vi.fn(),
+      captureRevision: vi.fn(() => 1),
+      readGroupCheck: vi.fn(async () => ({ at: Date.now(), succeeded: true, hints: 'null' })),
+    }, {
+      xingmangAiSkill: { bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..')), userHome },
+    })
+
+    try {
+      await expect(electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent()))
+        .rejects.toThrow(RealmAccountError)
+      failure = new NewApiSessionChangedError()
+      await expect(electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent()))
+        .rejects.toThrow(NewApiSessionChangedError)
     } finally {
       fs.rmSync(userHome, { recursive: true, force: true })
     }
@@ -5549,6 +5700,139 @@ describe('registerIpcHandlers', () => {
     const bare = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountServiceStub())
     try {
       expect(() => electronMocks.handlers.get('canvas:add-project-image')!(trustedEvent(), { assetId, projectId })).toThrow('暂时无法添加到画布，请稍后重试。')
+    } finally {
+      bare.dispose()
+    }
+  })
+
+  it('adds an owned image, video, or audio to a canvas project only from the trusted app page with validated inputs', async () => {
+    const assetId = 'a'.repeat(43)
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const added = { projectId, projectName: '剪辑素材库', created: false, assetId, mediaType: 'video' as const }
+    const addMediaToCanvasProject = vi.fn(async () => added)
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 7 } } as never)
+    const { dispose } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, {}, { addMediaToCanvasProject })
+    try {
+      const add = electronMocks.handlers.get('canvas:add-project-media')!
+      expect(() => add(trustedEvent('https://attacker.example/'), { mediaType: 'video', assetId, projectId })).toThrow('已拒绝来自非应用页面的操作请求')
+      for (const input of [
+        undefined,
+        { assetId, projectId },
+        { mediaType: 'pdf', assetId, projectId },
+        { mediaType: 'video', assetId, projectId, filePath: 'C:\\a.mp4' },
+        { mediaType: 'audio', assetId, projectId, userId: 8 },
+        { mediaType: 'video', assetId, projectId, newProjectName: '冲突' },
+      ]) {
+        expect(() => add(trustedEvent(), input)).toThrow('添加到画布的请求格式错误')
+      }
+      expect(addMediaToCanvasProject).not.toHaveBeenCalled()
+
+      await expect(add(trustedEvent(), { mediaType: 'video', assetId, projectId })).resolves.toEqual(added)
+      expect(addMediaToCanvasProject).toHaveBeenLastCalledWith(7, { mediaType: 'video', assetId, projectId })
+      await expect(add(trustedEvent(), { mediaType: 'audio', assetId, newProjectName: ' 配乐项目 ' })).resolves.toEqual(added)
+      expect(addMediaToCanvasProject).toHaveBeenLastCalledWith(7, { mediaType: 'audio', assetId, newProjectName: '配乐项目' })
+
+      vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false } as never)
+      expect(() => add(trustedEvent(), { mediaType: 'video', assetId, projectId })).toThrow('请先登录星芒账号')
+      expect(addMediaToCanvasProject).toHaveBeenCalledTimes(2)
+    } finally {
+      dispose()
+    }
+
+    const bare = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountServiceStub())
+    try {
+      expect(() => electronMocks.handlers.get('canvas:add-project-media')!(trustedEvent(), { mediaType: 'video', assetId, projectId })).toThrow('暂时无法添加到画布，请稍后重试。')
+    } finally {
+      bare.dispose()
+    }
+  })
+
+  it('registers all 6 streaming media IPC handlers behind sender trust checks and broadcasts asset change on finish', async () => {
+    const clipId = 'c'.repeat(43)
+    const musicId = 'm'.repeat(43)
+    const finishedId = 'f'.repeat(43)
+    const notifyAiAssetsChanged = vi.fn()
+    const writeChunk = vi.fn(async (position: number, bytes: Buffer) => ({ writtenBytes: bytes.byteLength, totalBytes: position + bytes.byteLength }))
+    const finish = vi.fn(async () => ({ assetId: finishedId, localUrl: `xingmang-asset://video/${finishedId}`, mimeType: 'video/mp4' as const, fileName: 'out.mp4', width: 1280, height: 720, durationSeconds: 5 }))
+    const abort = vi.fn(async () => undefined)
+    const videoAssets = {
+      readOwned: vi.fn(),
+      storeComposed: vi.fn(),
+      resolveOwnedFilePath: vi.fn(),
+      saveAs: vi.fn(),
+      readOwnedRange: vi.fn(async () => ({ asset: { mimeType: 'video/mp4' as const }, totalBytes: 100, bytes: Buffer.from('abcd') })),
+      beginComposedWrite: vi.fn(async () => ({ assetId: finishedId, maximumBytes: 512 * 1024 * 1024, maximumChunkBytes: 4 * 1024 * 1024, writeChunk, finish, abort })),
+    }
+    const audioAssets = {
+      storeLocalFile: vi.fn(),
+      readOwned: vi.fn(),
+      readOwnedRange: vi.fn(async () => ({ asset: { mimeType: 'audio/mpeg' as const }, totalBytes: 50, bytes: Buffer.from('xy') })),
+    }
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 7 } } as never)
+    const { dispose } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, {}, {
+      videoAssets,
+      audioAssets,
+      notifyAiAssetsChanged,
+    })
+    try {
+      const readClipRange = electronMocks.handlers.get('video:read-clip-range')!
+      const readMusicRange = electronMocks.handlers.get('video-studio:read-music-range')!
+      const beginExport = electronMocks.handlers.get('video-studio:begin-export')!
+      const writeExportChunk = electronMocks.handlers.get('video-studio:write-export-chunk')!
+      const finishExport = electronMocks.handlers.get('video-studio:finish-export')!
+      const abortExport = electronMocks.handlers.get('video-studio:abort-export')!
+
+      for (const handler of [readClipRange, readMusicRange, beginExport, writeExportChunk, finishExport, abortExport]) {
+        expect(() => handler(trustedEvent('https://attacker.example/'))).toThrow('已拒绝来自非应用页面的操作请求')
+      }
+
+      const event = trustedEvent()
+      await expect(readClipRange(event, { assetId: clipId, start: 0, end: 4 })).resolves.toMatchObject({ totalBytes: 100, mimeType: 'video/mp4' })
+      await expect(readMusicRange(event, { assetId: musicId, start: 0, end: 2 })).resolves.toMatchObject({ totalBytes: 50, mimeType: 'audio/mpeg' })
+
+      const started = await beginExport(event) as { sessionId: string }
+      await expect(writeExportChunk(event, { sessionId: started.sessionId, position: 0, bytes: new Uint8Array([1, 2, 3]) })).resolves.toEqual({ writtenBytes: 3, totalBytes: 3 })
+      await expect(finishExport(event, started.sessionId)).resolves.toMatchObject({ assetId: finishedId, width: 1280, height: 720, durationSeconds: 5 })
+      expect(notifyAiAssetsChanged).toHaveBeenCalledWith({ mediaType: 'video', reason: 'created', assetId: finishedId })
+
+      const second = await beginExport(event) as { sessionId: string }
+      await expect(abortExport(event, second.sessionId)).resolves.toEqual({ aborted: true })
+      expect(abort).toHaveBeenCalledTimes(1)
+    } finally {
+      dispose()
+    }
+  })
+
+  it('opens a v1 video-studio project losslessly in canvas only from the trusted app page with validated inputs', async () => {
+    const project = { version: 1, title: '咖啡馆', settings: { aspect: '16:9' }, shots: [] }
+    const opened = { projectId: '11111111-1111-4111-8111-111111111111', projectName: '咖啡馆', opened: true, shotCount: 0 }
+    const openVideoProjectInCanvas = vi.fn(async () => opened)
+    const accountService = accountServiceStub()
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 7 } } as never)
+    const { dispose } = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, {}, { openVideoProjectInCanvas })
+    try {
+      const open = electronMocks.handlers.get('canvas:open-video-project')!
+      expect(() => open(trustedEvent('https://attacker.example/'), { projectKey: 'p1', name: '咖啡馆', project })).toThrow('已拒绝来自非应用页面的操作请求')
+      for (const bad of [undefined, { projectKey: '../bad', name: '咖啡馆', project }, { projectKey: 'p1', name: '  ', project }, { projectKey: 'p1', name: '咖啡馆', project, filePath: 'C:\\a' }]) {
+        expect(() => open(trustedEvent(), bad)).toThrow('打开视频工程的请求格式错误')
+      }
+      expect(openVideoProjectInCanvas).not.toHaveBeenCalled()
+
+      await expect(open(trustedEvent(), { projectKey: 'p1', name: ' 咖啡馆 ', project })).resolves.toEqual(opened)
+      expect(openVideoProjectInCanvas).toHaveBeenCalledWith(7, expect.objectContaining({ projectKey: 'p1', name: '咖啡馆' }))
+
+      vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: false } as never)
+      expect(() => open(trustedEvent(), { projectKey: 'p1', name: '咖啡馆', project })).toThrow('请先登录星芒账号')
+      expect(openVideoProjectInCanvas).toHaveBeenCalledTimes(1)
+    } finally {
+      dispose()
+    }
+
+    const bare = register(serviceStub(), 'C:\\app-data\\logs', undefined, accountServiceStub())
+    try {
+      expect(() => electronMocks.handlers.get('canvas:open-video-project')!(trustedEvent(), { projectKey: 'p1', name: '咖啡馆', project })).toThrow('暂时无法在创作工坊中打开该视频工程，请稍后重试。')
     } finally {
       bare.dispose()
     }
@@ -9748,12 +10032,27 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(paymentWindow.open).not.toHaveBeenCalled()
     })
 
-    it('validates session IDs and cancels active AI work after revoking the current session', async () => {
+    it('validates session IDs, cancels active AI/video work, and clears image Skill secrets after revoking the current session', async () => {
+      const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-revoke-session-'))
       const sid = '123e4567-e89b-42d3-a456-426614174000'
       const accountService = accountServiceStub()
       vi.mocked(accountService.revokeLoginSession).mockResolvedValue({ revokedSid: sid, current: true })
       const chatService = { cancelAll: vi.fn(() => 2), dispose: vi.fn() }
       const imageService = { cancelAll: vi.fn(() => 1) }
+      const videoService = { generate: vi.fn(), resumeRequest: vi.fn(), cancel: vi.fn(), cancelSender: vi.fn(), cancelAll: vi.fn(() => 1) }
+      for (const root of [['.agents', 'skills'], ['.claude', 'skills'], ['.grok', 'skills']] as const) {
+        const directory = path.join(userHome, ...root, 'images')
+        fs.mkdirSync(directory, { recursive: true })
+        fs.writeFileSync(path.join(directory, '.xingmang-managed.json'), '{"version":1,"files":{}}\n', 'utf8')
+        fs.writeFileSync(path.join(directory, 'SKILL.md'), '---\nname: images\n---\n', 'utf8')
+        fs.writeFileSync(path.join(directory, 'config.json'), JSON.stringify({
+          baseUrl: 'https://xm.solov.cc',
+          group: '图片模型',
+          apiKey: 'sk-revoke-current-image-secret-123456',
+          codexGroup: 'GPT',
+          codexApiKey: 'sk-revoke-current-codex-secret-123456',
+        }, null, 2), 'utf8')
+      }
       const { paymentWindow } = register(
         serviceStub(),
         'C:\\app-data\\logs',
@@ -9761,28 +10060,53 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
         accountService,
         undefined,
         undefined,
-        { chatService, imageService } as never,
+        {
+          chatService: chatService as never,
+          imageService: imageService as never,
+          videoService,
+          xingmangAiSkill: { bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..')), userHome },
+        },
       )
       const handler = electronMocks.handlers.get('account:revoke-login-session')!
 
-      await expect(handler(trustedEvent(), sid)).resolves.toEqual({ revokedSid: sid, current: true })
-      expect(accountService.revokeLoginSession).toHaveBeenCalledWith(sid)
-      expect(chatService.cancelAll).toHaveBeenCalledOnce()
-      expect(imageService.cancelAll).toHaveBeenCalledOnce()
-      expect(paymentWindow.destroy).toHaveBeenCalledOnce()
+      try {
+        await expect(handler(trustedEvent(), sid)).resolves.toEqual({ revokedSid: sid, current: true })
+        expect(accountService.revokeLoginSession).toHaveBeenCalledWith(sid)
+        expect(chatService.cancelAll).toHaveBeenCalledOnce()
+        expect(imageService.cancelAll).toHaveBeenCalledOnce()
+        expect(videoService.cancelAll).toHaveBeenCalledOnce()
+        expect(paymentWindow.destroy).toHaveBeenCalledOnce()
+        for (const root of [['.agents', 'skills'], ['.claude', 'skills'], ['.grok', 'skills']] as const) {
+          const raw = fs.readFileSync(path.join(userHome, ...root, 'images', 'config.json'), 'utf8')
+          expect(raw).not.toContain('sk-')
+        }
 
-      for (const value of ['', '../current', 'not-a-uuid', 'x'.repeat(65), 42]) {
-        await expect(handler(trustedEvent(), value)).rejects.toThrow()
+        for (const value of ['', '../current', 'not-a-uuid', 'x'.repeat(65), 42]) {
+          await expect(handler(trustedEvent(), value)).rejects.toThrow()
+        }
+        expect(accountService.revokeLoginSession).toHaveBeenCalledTimes(1)
+      } finally {
+        fs.rmSync(userHome, { recursive: true, force: true })
       }
-      expect(accountService.revokeLoginSession).toHaveBeenCalledTimes(1)
     })
 
-    it('does not cancel active AI work when revoking a non-current session', async () => {
+    it('does not cancel active AI/video work or clear image Skill secrets when revoking a non-current session', async () => {
+      const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-revoke-other-'))
       const sid = '123e4567-e89b-42d3-a456-426614174000'
       const accountService = accountServiceStub()
       vi.mocked(accountService.revokeLoginSession).mockResolvedValue({ revokedSid: sid, current: false })
       const chatService = { cancelAll: vi.fn(() => 0), dispose: vi.fn() }
       const imageService = { cancelAll: vi.fn(() => 0) }
+      const videoService = { generate: vi.fn(), resumeRequest: vi.fn(), cancel: vi.fn(), cancelSender: vi.fn(), cancelAll: vi.fn(() => 0) }
+      const skillDirectory = path.join(userHome, '.agents', 'skills', 'images')
+      fs.mkdirSync(skillDirectory, { recursive: true })
+      fs.writeFileSync(path.join(skillDirectory, '.xingmang-managed.json'), '{"version":1,"files":{}}\n', 'utf8')
+      fs.writeFileSync(path.join(skillDirectory, 'SKILL.md'), '---\nname: images\n---\n', 'utf8')
+      fs.writeFileSync(path.join(skillDirectory, 'config.json'), JSON.stringify({
+        baseUrl: 'https://xm.solov.cc',
+        group: '图片模型',
+        apiKey: 'sk-keep-current-image-secret-123456',
+      }, null, 2), 'utf8')
       const { paymentWindow } = register(
         serviceStub(),
         'C:\\app-data\\logs',
@@ -9790,14 +10114,62 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
         accountService,
         undefined,
         undefined,
-        { chatService, imageService } as never,
+        {
+          chatService: chatService as never,
+          imageService: imageService as never,
+          videoService,
+          xingmangAiSkill: { bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..')), userHome },
+        },
       )
 
-      await expect(electronMocks.handlers.get('account:revoke-login-session')!(trustedEvent(), sid))
-        .resolves.toEqual({ revokedSid: sid, current: false })
-      expect(chatService.cancelAll).not.toHaveBeenCalled()
-      expect(imageService.cancelAll).not.toHaveBeenCalled()
-      expect(paymentWindow.destroy).not.toHaveBeenCalled()
+      try {
+        await expect(electronMocks.handlers.get('account:revoke-login-session')!(trustedEvent(), sid))
+          .resolves.toEqual({ revokedSid: sid, current: false })
+        expect(chatService.cancelAll).not.toHaveBeenCalled()
+        expect(imageService.cancelAll).not.toHaveBeenCalled()
+        expect(videoService.cancelAll).not.toHaveBeenCalled()
+        expect(paymentWindow.destroy).not.toHaveBeenCalled()
+        expect(fs.readFileSync(path.join(skillDirectory, 'config.json'), 'utf8')).toContain('sk-keep-current-image-secret-123456')
+      } finally {
+        fs.rmSync(userHome, { recursive: true, force: true })
+      }
+    })
+
+    it('clears previous account image Skill secrets immediately when switching saved accounts', async () => {
+      const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-switch-saved-skill-'))
+      const skillDirectory = path.join(userHome, '.agents', 'skills', 'images')
+      fs.mkdirSync(skillDirectory, { recursive: true })
+      fs.writeFileSync(path.join(skillDirectory, '.xingmang-managed.json'), '{"version":1,"files":{}}\n', 'utf8')
+      fs.writeFileSync(path.join(skillDirectory, 'SKILL.md'), '---\nname: images\n---\n', 'utf8')
+      fs.writeFileSync(path.join(skillDirectory, 'config.json'), JSON.stringify({
+        baseUrl: 'https://xm.solov.cc',
+        group: '图片模型',
+        apiKey: 'sk-user-a-image-secret-123456',
+        codexGroup: 'GPT',
+        codexApiKey: 'sk-user-a-codex-secret-123456',
+      }, null, 2), 'utf8')
+      let sessionState = { authenticated: true, siteId: 'solov' as 'solov' | 'solov-api', account: { userId: 9 } }
+      const accountService = accountServiceStub()
+      vi.mocked(accountService.getSessionState).mockImplementation(() => sessionState as never)
+      const targetId = savedAccountId('https://api.solov.cc', 9)
+      const realmAccounts = {
+        switchSavedAccount: vi.fn(async () => {
+          sessionState = { authenticated: true, siteId: 'solov-api', account: { userId: 9 } }
+          return sessionState as never
+        }),
+        getSiteId: () => sessionState.siteId,
+      }
+      register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, {
+        realmAccounts: realmAccounts as never,
+        xingmangAiSkill: { bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..')), userHome },
+      })
+
+      try {
+        await electronMocks.handlers.get('account:switch-saved')!(trustedEvent(), targetId)
+        expect(fs.readFileSync(path.join(skillDirectory, 'config.json'), 'utf8')).not.toContain('sk-')
+      } finally {
+        fs.rmSync(userHome, { recursive: true, force: true })
+      }
     })
   })
 
@@ -11098,12 +11470,15 @@ describe('IPC channel log and account policies', () => {
       'antigravity:switch-source',
       // 「添加到画布」：图片和项目都按当前账号认，抄进的是当前账号的项目。
       'canvas:add-project-image',
+      // 「添加到画布」（多模态）：图片、视频、音频和项目都按当前账号认，仅主窗口单向调用。
+      'canvas:add-project-media',
       // 「新建画布」：建在当前账号名下。
       'canvas:create-project',
       // 「创作」左边那一列里的画布项目：列的是当前账号的，打开时编号也在当前账号的项目里认。
       'canvas:list-projects',
       'canvas:open',
       'canvas:open-project',
+      'canvas:open-video-project',
       'cli:launch',
       // 「迁移到新电脑」带作品：量的、导入的都是当前账号作品库里的作品。
       'data-transfer:import-works',
@@ -11116,14 +11491,19 @@ describe('IPC channel log and account policies', () => {
       'library:list',
       'tools:check-models',
       // 出视频、分镜和作品库：凭据和作品都按当前账号找。
+      'video-studio:begin-export',
+      'video-studio:finish-export',
       'video-studio:pick-music',
       'video-studio:plan',
       'video-studio:read-music',
+      'video-studio:read-music-range',
       'video-studio:store-export',
+      'video-studio:write-export-chunk',
       'video:cancel',
       'video:generate',
       'video:open',
       'video:read-clip',
+      'video:read-clip-range',
       'video:resume',
       'video:save-as',
     ])
@@ -11205,10 +11585,13 @@ describe('IPC channel log and account policies', () => {
         'update:get-state',
         'update:startup',
         'video-studio:read-music',
+        'video-studio:read-music-range',
         'video-studio:read-projects',
+        'video-studio:write-export-chunk',
         'video-studio:write-projects',
         'video:cancel',
         'video:read-clip',
+        'video:read-clip-range',
         'window:report-activity',
         'window:set-mode',
         'window:set-theme',
@@ -11406,6 +11789,34 @@ describe('backup handlers and account key ownership', () => {
     register(serviceStub(), undefined, undefined, undefined, undefined, undefined, {}, { backupStore: backupStore as never })
     expect(() => electronMocks.handlers.get('backups:restore')!(trustedEvent(), '')).toThrow('备份 ID格式错误')
     expect(backupStore.restore).not.toHaveBeenCalled()
+  })
+
+  it('restores through restoreConfigBackup only, from the backups page and from a failed switch alike', async () => {
+    const backupStore = backupStoreStub()
+    const service = serviceStub()
+    const calls: Array<{ fromBackupsPage?: boolean; alignAccountSource?: boolean }> = []
+    service.restoreConfigBackup = vi.fn(async (input) => {
+      calls.push({ fromBackupsPage: input.fromBackupsPage, alignAccountSource: input.alignAccountSource })
+      const restored = await input.restore()
+      expect(input.isAccountKey('sk-managed-codex')).toBe(true)
+      return restored
+    })
+    vi.mocked(service.switchToOfficialAccount).mockRejectedValueOnce(new Error('写入失败'))
+    backupStore.create.mockReturnValue({ id: 'b-switch' })
+    const { accountService, managedCliKeys } = signedIn(['sk-managed-codex'])
+    register(service, undefined, undefined, accountService, undefined, managedCliKeys, {}, { backupStore: backupStore as never })
+
+    await expect(electronMocks.handlers.get('backups:restore')!(trustedEvent(), 'b1')).resolves.toMatchObject({ provider: 'codex' })
+    await expect(electronMocks.handlers.get('config:switch-account-source')!(trustedEvent(), 'codex', 'official'))
+      .rejects.toThrow('已恢复到切换前的配置')
+
+    expect(calls).toEqual([
+      { fromBackupsPage: true, alignAccountSource: true },
+      { fromBackupsPage: undefined, alignAccountSource: undefined },
+    ])
+    // Neither handler records the source or flips the marker on its own, outside the queued restore.
+    expect(service.adoptRestoredConfig).not.toHaveBeenCalled()
+    expect(service.alignRestoredAccountSource).not.toHaveBeenCalled()
   })
 })
 

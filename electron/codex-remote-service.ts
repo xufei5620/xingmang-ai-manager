@@ -216,6 +216,9 @@ export const autoStartRetryMs = 3 * 60_000
 /** 电脑上要更新还是卸载 Codex：遥控里的 Codex 正在干活时，挡下来的那句按这个说。 */
 export type CodexRemoteReleaseAction = 'update' | 'uninstall'
 
+/** 触发重置常驻 Codex 会话的原因：切换/退出星芒账号，或 Codex 账号来源与配置改写。 */
+export type CodexRemoteResetReason = 'account-changed' | 'config-changed'
+
 /** 遥控里的 Codex 正在干活，不替客户停它（#1407 P3-3，yoyo 10-29「按推荐」）。 */
 export const codexRemoteBusyMessages: Readonly<Record<CodexRemoteReleaseAction, string>> = {
   update: '遥控中的 Codex 正在处理任务，请待其完成后再更新，或先在「遥控」页关闭遥控。',
@@ -1300,6 +1303,7 @@ export class CodexRemoteService {
   private readonly folderSwitches = new Set<Promise<void>>()
   private codex: CodexAppServerClient | null = null
   private codexStarting: Promise<CodexAppServerClient> | null = null
+  private codexEpoch = 0
   /**
    * 手机上最近一条因为电脑上的 Codex 起不来没做（YK-5）：手机上收到那句，电脑卡片上也要看得见。
    * 下次 Codex 起来了、或者遥控全关了就清掉。
@@ -1423,6 +1427,52 @@ export class CodexRemoteService {
     clearTimeout(timer)
     // 等不到就照常往下装：真撞上占用时，安装那边会数进程、说成「文件被占用」。
     if (!exited) this.options.log('warn', 'remote.codex-release-timeout', { action })
+  }
+
+  /**
+   * 账号切换、退出登录，或 Codex 的账号来源与配置（中转 ⇄ 官方、手动密钥、DeepSeek、备份恢复）变了以后调：
+   * 停掉常驻的旧 `codex app-server`（正在跑的轮次与待确认审批一并收掉，免得继续扣旧账号额度或拿旧凭据干活），
+   * 清掉各渠道的对话编号 `threadId`，并把 `secretsReadAt` 归零让下一次发消息立即重读脱敏密钥。
+   */
+  async resetCodexSession(reason: CodexRemoteResetReason = 'config-changed'): Promise<void> {
+    if (this.disposed) return
+    this.secretsReadAt = 0
+    this.codexEpoch += 1
+    const hadStartFailure = this.codexStartFailed
+    this.codexStartFailed = false
+    const wasStarting = this.codexStarting !== null
+    this.codexStarting = null
+    const client = this.codex
+    this.codex = null
+    this.codexVersion = null
+    this.fileChanges.clear()
+    let interruptedTurns = 0
+    let droppedThreads = 0
+    for (const id of remoteChannelIds) {
+      const runtime = this.runtimes[id]
+      for (const entry of this.pendingFor(id)) entry.settle('decline')
+      const turn = runtime.turn
+      if (turn) {
+        interruptedTurns += 1
+        turn.stoppedByUser = true
+        this.settleTurn(runtime, turn, 'stopped')
+        this.clearTurn(runtime)
+        if (turn.id) this.retireTurn(runtime, turn.id)
+        void this.sendText(runtime, remoteMessages.interrupted)
+      }
+      if (runtime.threadId) droppedThreads += 1
+      this.dropThread(runtime)
+    }
+    if (client) await this.retireClient(client)
+    if (client || wasStarting || interruptedTurns > 0 || droppedThreads > 0) {
+      this.options.log('info', 'remote.codex-session-reset', {
+        reason,
+        hadCodex: client !== null || wasStarting,
+        interruptedTurns,
+        droppedThreads,
+      })
+    }
+    if (hadStartFailure || interruptedTurns > 0) await this.emit()
   }
 
   async snapshot(): Promise<CodexRemoteSnapshot> {
@@ -3856,6 +3906,7 @@ export class CodexRemoteService {
   private ensureCodex(): Promise<CodexAppServerClient> {
     if (this.codex?.running) return Promise.resolve(this.codex)
     if (!this.codexStarting) {
+      const epoch = this.codexEpoch
       const starting = (async () => {
         const client = new CodexAppServerClient({
           spawn: () => this.options.spawnCodex(),
@@ -3875,12 +3926,12 @@ export class CodexRemoteService {
           await this.retireClient(client)
           throw error
         }
-        // 起 Codex 的这一会儿，电脑上可能已经把遥控全关了、星芒在退出。这时 stopCodex 还看不到这一份，
-        // 不在这里收掉，它就一直开着没人管，留到下次关遥控或退出（#1407 P3-1）。
-        if (this.disposed || !this.hasEnabledChannel()) {
+        // 起 Codex 的这一会儿，电脑上可能已经把遥控全关了、星芒在退出，或者刚切了账号与 Codex 配置（codexEpoch 变了）。
+        // 这时 stopCodex / resetCodexSession 还看不到这一份，不在这里收掉，旧配置的进程就一直开着没人管（#1407 P3-1）。
+        if (this.disposed || !this.hasEnabledChannel() || this.codexEpoch !== epoch) {
           this.options.log('info', 'remote.codex-start-abandoned')
           await this.retireClient(client)
-          throw new Error('遥控已关闭')
+          throw new Error(this.codexEpoch !== epoch ? 'Codex 配置已变更' : '遥控已关闭')
         }
         this.codex = client
         this.codexVersion = readCodexVersion(initialize)

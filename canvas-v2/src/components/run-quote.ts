@@ -6,7 +6,7 @@ import { buildCanvasRunQuote, readCanvasPriceSnapshot, type CanvasRunQuoteView }
 /**
  * 「预计约 $x」 for the preflight on screen. Asks the host once per preflight
  * (the host keeps its own cache); a failed or malformed answer prices nothing,
- * which reads 价格未知 rather than a made-up number. Null where the host
+ * which reads 价格暂未获取 rather than a made-up number. Null where the host
  * offers no price list, or when nothing in the run is paid.
  */
 export function useCanvasRunQuote(preflight: CanvasRunPreflight | null, enabled: boolean): CanvasRunQuoteView | null {

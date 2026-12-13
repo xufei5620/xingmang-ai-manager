@@ -639,6 +639,7 @@ function contentTypesMatch(actual, expected, accepted = []) {
 // 只有各同步作业自己的那份清单能覆盖写；安装包一律按内容命名、带 x-cos-forbid-overwrite，传上去就换不掉。
 // 新加同步作业要把它的清单加进来：各作业自己的测试用假桶碰不到这里，漏了只会在第一次真跑时失败（#2149），
 // 所以 cos-sync-utils.test.cjs 的两条 pointer contract 用例逐个脚本核对。
+// 这几份也是存储桶上锁（私有读）以后仍然公开的清单，同步读它们不带凭证，见 createCosStore 的 readHeaders。
 const OVERWRITABLE_POINTER_KEYS = Object.freeze([
   'xingmang/latest.json',
   // 历史站那套星芒（0.2.27 起）另一份下载清单，教程站 docs-sub 读它。
@@ -685,6 +686,17 @@ function createCosStore(configuration, options = {}) {
     return new URL(`https://${uploadHost}/${objectPath(key)}`)
   }
 
+  // 存储桶要改成私有读（只留各份清单公开，见 OVERWRITABLE_POINTER_KEYS）：上锁以后安装包只有带凭证才读得到，
+  // 回读不带凭证，上锁当天所有同步都会红。所以每次读都照它将来的读者那样读：那几份清单客户端和教程站都不带
+  // 凭证读，照旧匿名，顺带核住「上锁以后客户还读得到」；其余一律带同步密钥签名。签名在每次尝试里现算，重试
+  // 不会拿一份过期签名；只签 host，跟客户下载用的是同一个上海地址。
+  function readHeaders(key, method) {
+    if (OVERWRITABLE_POINTER_KEYS.includes(key)) return undefined
+    const headers = { host }
+    headers.authorization = buildCosAuthorization({ secretId: config.secretId, secretKey: config.secretKey, method, pathname: decodeURIComponent(new URL(publicUrl(key)).pathname), headers, now: options.now ? options.now() : Math.floor(Date.now() / 1000) })
+    return headers
+  }
+
   function reportRetry(input) {
     return function ({ attempt, delayMs, error }) {
       if (typeof input.onRetry === 'function') input.onRetry({ attempt, delayMs, error })
@@ -697,7 +709,7 @@ function createCosStore(configuration, options = {}) {
 
   async function inspect(key, input = {}) {
     try {
-      const result = await read(function () { return inspectResource({ url: publicUrl(key), allowedHosts: [host], maxBytes: MAX_FILE_BYTES }, options) }, input)
+      const result = await read(function () { return inspectResource({ url: publicUrl(key), allowedHosts: [host], maxBytes: MAX_FILE_BYTES, headers: readHeaders(key, 'HEAD') }, options) }, input)
       return { bytes: result.bytes, etag: result.etag, contentType: result.contentType, sha256: result.headers['x-cos-meta-sha256'] }
     } catch (error) {
       if (error.status === 404) return null
@@ -706,19 +718,19 @@ function createCosStore(configuration, options = {}) {
   }
 
   async function readJson(key, input = {}) {
-    return read(function () { return fetchJson({ url: publicUrl(key), allowedHosts: [host], missingOk: true }, options) }, input)
+    return read(function () { return fetchJson({ url: publicUrl(key), allowedHosts: [host], missingOk: true, headers: readHeaders(key, 'GET') }, options) }, input)
   }
 
   async function verify(key, hash, input) {
     const result = await read(function () {
-      return performRequest({ url: publicUrl(key), allowedHosts: [host], maxBytes: hash.bytes, expectedBytes: hash.bytes, expectedSha256: hash.sha256, onProgress: input.onProgress }, options)
+      return performRequest({ url: publicUrl(key), allowedHosts: [host], headers: readHeaders(key, 'GET'), maxBytes: hash.bytes, expectedBytes: hash.bytes, expectedSha256: hash.sha256, onProgress: input.onProgress }, options)
     }, input)
     if (!contentTypesMatch(result.headers['content-type'], input.contentType, input.acceptedContentTypes)) throw new Error('COS 文件的 Content-Type 与预期不一致')
     return { key, url: publicUrl(key), bytes: hash.bytes, sha256: hash.sha256, contentType: result.headers['content-type'], etag: result.etag }
   }
 
   // A write is repeated only once it is proven not to have happened. After a
-  // transient PUT failure, an immutable object that the full public readback
+  // transient PUT failure, an immutable object that the full signed readback
   // reports missing (404) is still absent, and x-cos-forbid-overwrite turns a
   // late landing of the first PUT into a refusal rather than a replacement.
   // The mutable latest pointer is repeated only when the request never left
@@ -751,10 +763,10 @@ function createCosStore(configuration, options = {}) {
       try {
         await performRequest({ url: url.href, allowedHosts: [uploadHost], method: 'PUT', headers, body: await createBody(), uploadBytes: hash.bytes, onProgress: input.onProgress, maxBytes: MAX_JSON_BYTES }, options)
       } catch (error) { putError = error }
-      // A lost PUT response does not justify another write: first confirm the complete public object.
+      // A lost PUT response does not justify another write: first read the complete object back.
       try { return await verify(key, hash, input) } catch (readbackError) {
         if (putError) throw transferFailure('cos-upload-unconfirmed', 'COS 上传未确认成功；已尝试读取核验，请检查远程状态后再重试', { put: putError, readback: readbackError })
-        throw transferFailure('cos-readback-failed', 'COS 上传后的公共下载核验失败，请检查远程状态', { readback: readbackError })
+        throw transferFailure('cos-readback-failed', 'COS 上传后的完整回读核验失败，请检查远程状态', { readback: readbackError })
       }
     }, { policy: RETRY_POLICIES.write, shouldRetry: function (error) { return canRepeatPut(input, error) }, onRetry: reportRetry(input), ...pacing })
   }
@@ -821,8 +833,8 @@ function createCosStore(configuration, options = {}) {
     // A second complete is only sent when the first provably never reached
     // COS; there is never a rollback, and never an abort after complete.
     try { return await verify(key, hash, input) } catch (readbackError) {
-      if (uploadError) throw transferFailure('cos-upload-unconfirmed', 'COS 分块上传未确认成功；已尝试完整公共回读，请核对远程状态', { put: uploadError, readback: readbackError })
-      throw transferFailure('cos-readback-failed', 'COS 分块上传后的完整公共下载核验失败', { readback: readbackError })
+      if (uploadError) throw transferFailure('cos-upload-unconfirmed', 'COS 分块上传未确认成功；已尝试完整回读，请核对远程状态', { put: uploadError, readback: readbackError })
+      throw transferFailure('cos-readback-failed', 'COS 分块上传后的完整回读核验失败', { readback: readbackError })
     }
   }
 
@@ -834,7 +846,7 @@ function createCosStore(configuration, options = {}) {
   }
 
   // A read-only counterpart of publishFile for objects that must already be
-  // public: a missing object is a failure here, never a reason to upload.
+  // published: a missing object is a failure here, never a reason to upload.
   async function verifyFile(key, input) {
     validateObjectKey(key)
     if (!Number.isSafeInteger(input.expectedBytes) || input.expectedBytes < 0

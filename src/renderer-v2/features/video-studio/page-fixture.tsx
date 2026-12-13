@@ -2,6 +2,8 @@ import { StrictMode, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { AccountPriceList, AiChatAsset, AiChatImageInput, AiVideoClip, AiVideoGenerateInput, AiVideoProgressEvent, VideoStudioPlan, VideoStudioPlanInput, XingmangApi } from '../../../../electron/ipc-contract'
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
+import { activeRestartWork } from '../../background-work'
+import { chatImageWorkActive } from '../../chat-image-work'
 import { ToastProvider } from '../../ui'
 import { AccountBalanceContext } from '../app/balance-context'
 import { createAccountBalanceStore } from '../app/balance-store'
@@ -68,7 +70,7 @@ const priceList: AccountPriceList = query.get('prices') === '1'
   ] }
   : { rows: [] }
 const groups = [{ name: 'GPT', description: '聊天', ratio: 1, recommended: true }, { name: '图片模型', description: '图片和视频', ratio: 1 }]
-const groupModels: Record<string, string[]> = { GPT: ['gpt-5.6-sol', 'claude-test'], 图片模型: ['gpt-image-2', 'gemini-3.1-flash-image', 'grok-imagine-video-1.5', 'minimax-h3-base'] }
+const groupModels: Record<string, string[]> = { GPT: ['gpt-5.6-sol', 'claude-test'], 图片模型: ['gpt-image-2', 'gemini-3.1-flash-image', 'jimeng_high_aes_general_v21_L', 'grok-imagine-video-1.5', 'minimax-h3-base'] }
 function record(method: string, input?: unknown) { calls.push({ method, input }) }
 function nextAssetId(): string {
   assetCounter += 1
@@ -241,10 +243,14 @@ declare global {
       pendingDrawings(): Array<{ requestId: string, prompt: string, size?: string, model: string }>
       finishDrawing(requestId: string, assetId: string): void
       failDrawing(requestId: string, message: string): void
+      /** 重启、退出前主进程会点名的那几样，和换账号、退出登录前要不要问一句（画分镜图时都要）。 */
+      askFirst(): { restartWork: string[], imageWork: boolean }
       balance(): number | null
       /** 左边那一列里会列出来的视频，新的在前；open 是现在开着的那一条。 */
-      films(): Array<{ id: string, name: string, progress: string, open: boolean }>
-      /** 新开一条空的并打开；开着的那一条手上有事是 busy。 */
+      films(): Array<{ id: string, name: string, progress: string, open: boolean, busy: boolean }>
+      busyIds(): string[]
+      mountedIds(): string[]
+      /** 新开一条空的并打开；不再被其他在忙视频阻塞。 */
       newFilm(): string
       openFilm(id: string): string
       removeFilm(id: string): boolean
@@ -293,8 +299,11 @@ window.videoStudioPage = {
     drawings.delete(requestId)
     drawing?.reject(new Error(`Error invoking remote method 'chat:generate-image': Error: ${message}`))
   },
+  askFirst: () => ({ restartWork: activeRestartWork(), imageWork: chatImageWorkActive() }),
   balance: () => balanceStore?.getSnapshot().balance?.displayAmount ?? null,
-  films: () => host.library?.items.map((item) => ({ id: item.id, name: videoStudioItemName(item), progress: videoStudioDraftProgress(item.project), open: item.id === host.session?.openId })) ?? [],
+  films: () => host.library?.items.map((item) => ({ id: item.id, name: videoStudioItemName(item), progress: videoStudioDraftProgress(item.project), open: item.id === host.session?.openId, busy: host.session?.isBusy(item.id) ?? false })) ?? [],
+  busyIds: () => [...(host.session?.busyIds ?? [])],
+  mountedIds: () => [...(host.session?.mountedIds ?? [])],
   newFilm: () => { const started = host.session?.start(); return typeof started === 'object' ? started.id : started ?? 'loading' },
   openFilm: (id) => host.session?.open(id) ?? 'loading',
   removeFilm: (id) => host.session?.remove(id) ?? false,
@@ -315,7 +324,7 @@ function Studio() {
   const session = useVideoStudioSession(library)
   host.library = library
   host.session = session
-  const { openId } = session
+  const { openId, mountedIds } = session
   useEffect(() => {
     if (library.status !== 'ready' || openId) return
     const latest = library.items[0]
@@ -323,8 +332,20 @@ function Studio() {
   }, [library.status, openId])
   const common = { bridge: bridge as XingmangApi, accountScope, site: 'solov' as const, onLogin: () => record('login'), onOpenAccount: (tab: 'recharge' | 'keys') => record('account', tab) }
   if (access !== 'ready') return <VideoStudioPage {...common} access={access} source={emptySource} />
-  if (!openId) return null
-  return <VideoStudioPage key={openId} {...common} access="ready" source={library.source(openId)} onBusyChange={session.setBusy} />
+  if (!mountedIds.length) return null
+  return <>
+    {mountedIds.map((id) => (
+      <VideoStudioPage
+        key={`${id}:${library.revision(id)}`}
+        {...common}
+        access="ready"
+        active={id === openId}
+        visible={id === openId}
+        source={library.source(id)}
+        onBusyChange={(busy) => session.setBusy(id, busy)}
+      />
+    ))}
+  </>
 }
 
 createRoot(document.getElementById('root')!).render(<StrictMode><AccountBalanceContext.Provider value={balanceStore}><ToastProvider><div style={{ maxWidth: 1000, margin: '0 auto', padding: 24 }}>

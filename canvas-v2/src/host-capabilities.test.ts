@@ -22,7 +22,7 @@ function declaration(overrides: Partial<CanvasHostCapabilities> = {}): CanvasHos
     imageCandidates: { maximum: 2 },
     videoCandidates: { maximum: 1 },
     promptPresetNameMaxLength: 160,
-    imageResolutions: { byModel: { 'gemini-3.1-flash-image': ['1K', '2K', '4K'], 'gpt-image-1': ['1K'] }, otherGptImage: ['1K', '2K'] },
+    imageResolutions: { byModel: { 'gemini-3.1-flash-image': ['1K', '2K', '4K'], 'grok-imagine-image': ['1K'] }, otherGptImage: ['1K', '2K'] },
     video: {
       siteIds: ['solov'], protocols: ['relay-videos'], seconds: { minimum: 1, maximum: 15 },
       dimensions: ['1280x720'], miniMaxResolutions: ['480p', '720p'], miniMaxAspectRatios: ['16:9'],
@@ -87,6 +87,13 @@ describe('canvas host capabilities', () => {
     expect(profile.features.textGenerate).toBe(false)
     expect(profile.features.fileDownload).toBe(false)
     expect(profile.features.clipboardRead).toBe(false)
+    expect(profile.features.timelineDock).toBe(false)
+    expect(profile.features.localCompose).toBe(false)
+    const unified = resolveCanvasCapabilities(declaration({
+      features: { ...declaration().features, timelineDock: true, localCompose: true },
+    }))
+    expect(unified.features.timelineDock).toBe(true)
+    expect(unified.features.localCompose).toBe(true)
     expect(profile.imageCandidates.maximum).toBe(2)
     expect(profile.promptPresets).toEqual({ nameMaxLength: 160 })
     expect(profile.project).toEqual({ nodeDataFields: 'kernel', settingsArrayMaximum: 4_096, noteText: { maximumLength: 100_000, plainTextOnly: false } })
@@ -133,9 +140,8 @@ describe('canvas host capabilities', () => {
   it('looks up image resolutions by model, then gpt-image, then everything else', () => {
     const profile = resolveCanvasCapabilities(declaration())
     expect(canvasImageModelResolutions('gemini-3.1-flash-image', profile)).toEqual(['1K', '2K', '4K'])
-    expect(canvasImageModelResolutions(' GPT-IMAGE-1 ', profile)).toEqual(['1K'])
+    expect(canvasImageModelResolutions(' GROK-IMAGINE-IMAGE ', profile)).toEqual(['1K'])
     expect(canvasImageModelResolutions('gpt-image-3', profile)).toEqual(['1K', '2K'])
-    expect(canvasImageModelResolutions('gpt-image-1.5', profile)).toEqual(['1K'])
     expect(canvasImageModelResolutions('flux-pro', profile)).toEqual(['1K'])
     const generous = resolveCanvasCapabilities(declaration({ imageResolutions: { byModel: {}, otherGptImage: ['1K'], otherModels: ['4K', '1K'] } }))
     expect(canvasImageModelResolutions('flux-pro', generous)).toEqual(['1K', '4K'])

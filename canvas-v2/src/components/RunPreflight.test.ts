@@ -91,7 +91,7 @@ describe('run preflight recovery actions', () => {
     const html = markup(preflight)
     expect(html).toContain('data-node-id="generation"')
     expect(html).not.toContain('打开生成配置')
-    expect(html).toContain('1 个节点还不能运行，照下面写的原因改好再运行。')
+    expect(html).toContain('1 个节点暂无法运行，请按下方原因修改后再运行。')
     expect(html).not.toContain('阻塞')
   })
 
@@ -123,8 +123,8 @@ describe('run preflight drama parse billing', () => {
     const graph: CanvasRunGraph = { nodes: [{ id: 'parse', kind: 'drama-parse', definitionVersion: 1, data: { prompt: '第一场：雨夜，林青推门进来。', model: 'gpt-4.1', group: 'provider' } }], edges: [] }
     const preflight = buildCanvasRunPreflight({ graph, scope: { kind: 'all' }, imageModels: [], videoModels: [], textModels: ['gpt-4.1'] })
     const html = markup(preflight)
-    expect(html).toContain('<strong>2</strong><span>文字请求</span>')
-    expect(html).toContain('最多生成 2 次，每次都扣费，价格以来源为准')
-    expect(html).toContain('这次最多扣费生成 2 次')
+    expect(html).toContain('<strong>2</strong><span>次文字生成</span>')
+    expect(html).toContain('最多生成 2 次，每次单独计费，价格以所选来源为准')
+    expect(html).toContain('本次最多产生 2 次付费生成')
   })
 })

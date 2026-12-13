@@ -2,7 +2,8 @@ import { aiVideoUnconfirmedSubmissionMessage } from '../../../../electron/ai-vid
 import type { ImageSizePolicy } from '../../../../electron/ai-chat-protocol'
 import type { AiChatGroupSummary, AiChatImageInput, AiVideoClip, AiVideoGenerateInput, AiVideoProgressEvent, VideoStudioMusic, VideoStudioPlan } from '../../../../electron/ipc-contract'
 import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
-import { buildChatCatalog, DEFAULT_VIDEO_MODELS, pickChatGroup, resolveDefaultChatModel, type ChatCatalogEntry, type ChatGroupContext, type ChatGroupPreparation, type ChatSite } from '../chat/state'
+import { buildChatCatalog, DEFAULT_VIDEO_MODELS, isChatImageGroup, pickChatGroup, resolveDefaultChatModel, type ChatCatalogEntry, type ChatGroupContext, type ChatGroupPreparation, type ChatSite } from '../chat/state'
+import { preferredChatModelEntry } from '../chat/model-names'
 import { defaultImageOptions, fitImageOptions, type ImageOptionValues, type SharedImageSettings } from '../chat/image-settings'
 import { inspectModel } from '../chat/api'
 import { readVideoClip, readVideoRequestId } from './clip'
@@ -253,7 +254,8 @@ export function settleVideoStudioModels(settings: VideoStudioSettings, catalogs:
 function settleOne(model: string, group: string, catalog: readonly ChatCatalogEntry[], context: VideoStudioModelContext, mode: 'text' | 'image', fallback: (models: string[]) => string): { model: string, group: string } {
   const pick = (entry: ChatCatalogEntry) => ({ model: entry.model, group: pickChatGroup(entry.groups, { groups: context.groups, site: context.site, current: group, mode }) })
   const remembered = model ? catalog.find((entry) => entry.model === model) : undefined
-  if (remembered) return pick(remembered)
+  // 同对话里出图那一档：同一个模型图片分组里有另一个名字的，换成图片分组那个（chat/state.ts 的 settleChatModel）。
+  if (remembered) return pick(mode === 'text' ? remembered : preferredChatModelEntry(catalog, remembered, (name) => isChatImageGroup(name, context.groups)))
   if (!context.settled || !catalog.length) return { model, group }
   const chosen = catalog.find((entry) => entry.model === fallback(catalog.map((item) => item.model)))
   return chosen ? pick(chosen) : { model, group }
@@ -583,8 +585,9 @@ export function buildVideoStudioImageRequest(draft: VideoStudioImageDraft, reque
  */
 export function videoStudioImageModelChoice(shared: Pick<SharedImageSettings, 'model' | 'group'> | null, settings: Pick<VideoStudioSettings, 'imageModel' | 'imageGroup'>, catalog: readonly ChatCatalogEntry[], context: ChatGroupContext): { model: string, group: string } {
   const pick = (model: string, group: string) => {
-    const entry = model ? catalog.find((item) => item.model === model) : undefined
-    return entry ? { model: entry.model, group: entry.groups.includes(group) ? group : pickChatGroup(entry.groups, { ...context, current: '', mode: 'image' }) } : null
+    const found = model ? catalog.find((item) => item.model === model) : undefined
+    const entry = found && preferredChatModelEntry(catalog, found, (name) => isChatImageGroup(name, context.groups))
+    return entry ? { model: entry.model, group: pickChatGroup(entry.groups, { ...context, current: group, mode: 'image' }) } : null
   }
   return (shared && pick(shared.model, shared.group)) ?? pick(settings.imageModel, settings.imageGroup) ?? pick(resolveDefaultChatModel('image', catalog.map((item) => item.model)), '') ?? { model: '', group: '' }
 }

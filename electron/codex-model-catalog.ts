@@ -63,9 +63,9 @@ export function isManagedCodexDeepSeekModelCatalogSetting(value: unknown): boole
 /** 随包那份官方名单从哪来。换版本时整份照拷、三项一起改，测试按 sha256 钉住。 */
 export const bundledCodexModelCatalogSource = Object.freeze({
   repository: 'openai/codex',
-  tag: 'rust-v0.174.0',
+  tag: 'rust-v0.177.3',
   path: 'codex-rs/models-manager/models.json',
-  sha256: 'd50b6749506d97e5f334dbabcb666eb1689f423cf3e88cfabdcf3c536b873068',
+  sha256: '46a084eb29fd60c0c70794695f30cf0a427f02622e5c5888001bd010de64d8cb',
 })
 
 export const BUNDLED_CODEX_MODEL_CATALOG_RELATIVE_PATH = ['bundled-catalog', 'codex-models', 'models.json'] as const
@@ -158,7 +158,7 @@ function hasInstructions(entry: Record<string, unknown>): boolean {
 
 /**
  * 这一项能不能被 Codex 读进去；能返回 null，不能返回原因。规则来自 openai_models.rs 的
- * 必填字段与固定取值（rust-v0.147.0～rust-v0.174.0 一致）。
+ * 必填字段与固定取值（rust-v0.147.0～rust-v0.177.3 一致）。
  */
 export function codexModelCatalogEntryProblem(entry: unknown): string | null {
   if (!isRecord(entry)) return '不是对象'
@@ -349,18 +349,42 @@ function codexCliVersionOf(cli: { installed: boolean; version: string | null }):
  * 登录的客户下发名单时一样一个一个筛。以前是整份不写，名单里多出一个新型号（GPT-6.2 要 0.166.0），
  * 没升级命令行的客户就连已经在用的那几个也一起丢了菜单。没装命令行、读不出版本时原样返回，交给
  * codexCliAcceptsModelCatalog 去判断；筛完菜单里一个能显示的都不剩返回 null，跟账号一个都对不上同样处理。
+ *
+ * 给了官方名单（official）时，够不上的 GPT 型号先不扔：从官方名单里这一版命令行读得懂的同系列型号借一份资料
+ * 顶上（同 buildCodexRelayModelCatalog 借资料），菜单里照样有它，只是用旧一档的提示词和推理档位。2026-12-12
+ * 换上 rust-v0.177.3 的名单，GPT-6.3 Astra 官方标 0.177.0；换名单前没升级命令行的客户看得到借 6.2 Astra 资料
+ * 的它，换名单后不该反而看不到，选它当默认型号的更不该连整份名单一起丢掉。
  */
 export function fitCodexModelCatalogToCli(
   catalog: CodexModelCatalog,
   cli: { installed: boolean; version: string | null } | null,
+  official?: CodexModelCatalog,
 ): CodexModelCatalog | null {
   const version = cli?.installed ? codexCliVersionOf(cli) : null
   if (!version) return catalog
-  const models = catalog.models.filter((entry) => {
+  const readable = (entry: Record<string, unknown>): boolean => {
     const required = entry.minimal_client_version
     return typeof required !== 'string' || !VERSION_PATTERN.test(required) || !isNewerVersion(version, required)
+  }
+  const bases = official?.models.filter((entry) => typeof entry.slug === 'string' && entry.visibility === 'list'
+    && entry.supported_in_api === true && readable(entry)) ?? []
+  const models = catalog.models.flatMap((entry) => {
+    if (readable(entry)) return [entry]
+    const fallback = olderSiblingEntryForCli(bases, entry.slug)
+    return fallback ? [fallback] : []
   })
   return models.some((entry) => entry.visibility === 'list') ? { models } : null
+}
+
+/** 命令行够不上的 GPT 对话型号，从它读得懂的同系列型号里挑最新的那一项借资料；不是这类型号、或借不到，是 null。 */
+function olderSiblingEntryForCli(bases: ReadonlyArray<Record<string, unknown>>, slug: unknown): Record<string, unknown> | null {
+  if (typeof slug !== 'string' || !/^gpt-/i.test(slug) || !isCliModelName(slug) || isNonInteractiveCliModel(slug)) return null
+  const baseSlugs = bases.flatMap((entry) => typeof entry.slug === 'string' && entry.slug !== slug ? [entry.slug] : [])
+  const from = resolveOlderSiblingModel(baseSlugs, slug)
+  const base = from === null ? undefined : bases.find((entry) => entry.slug === from)
+  if (!base) return null
+  const borrowed = borrowCodexModelEntry(base, slug)
+  return codexModelCatalogEntryProblem(borrowed) === null ? borrowed : null
 }
 
 /** 写这份名单所需的最低 Codex 版本：读得懂它的底线，与每个型号官方标的最低客户端版本，取最高。 */

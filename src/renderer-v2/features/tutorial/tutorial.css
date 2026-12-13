@@ -2,21 +2,24 @@
 .v2-tutorial-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; }
 .v2-tutorial-filter > .xm-chips { flex: 1 1 auto; min-width: 0; }
 .v2-tutorial-filter > .xm-search { width: 250px; height: var(--control-sm); }
-.v2-tutorial-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.v2-tutorial-card { position: relative; display: flex; flex-direction: column; gap: 14px; padding: 18px; border: 1px solid var(--line); border-radius: var(--radius-card); corner-shape: squircle; background: var(--panel-solid); box-shadow: var(--surface-card-shadow); }
-.v2-tutorial-card:hover { border-color: var(--line-2); }
+.v2-tutorial-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; animation: v2-tutorial-enter var(--motion-fast) var(--ease-spring) both; }
+.v2-tutorial-card { position: relative; display: flex; flex-direction: column; gap: 14px; padding: 18px; border: 1px solid var(--surface-hairline); border-radius: var(--radius-card); corner-shape: squircle; background: var(--panel-solid); box-shadow: var(--surface-card-shadow); transition: border-color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
+.v2-tutorial-card:hover { border-color: var(--line-2); box-shadow: var(--surface-card-hover-shadow); transform: translateY(var(--hover-lift)); }
 /* 第一张（全部、没在搜时）是「从这里开始」：左上角一团金色的光，顶边一道金线。 */
 .v2-tutorial-card.is-lead { border-color: var(--soft-line); background: radial-gradient(460px 170px at 0% 0%, var(--glow, var(--accent-soft)), transparent 70%), var(--panel-solid); }
+.v2-tutorial-card.is-lead:hover { border-color: var(--gold); }
 .v2-tutorial-card.is-lead::before { content: ''; position: absolute; top: -1px; left: 18px; right: 40%; height: 1px; background: linear-gradient(90deg, transparent, var(--gold, var(--accent)) 40%, transparent); opacity: .8; }
 .v2-tutorial-card-head { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
 .v2-tutorial-card-head > div { min-width: 0; }
-.v2-tutorial-card h2 { margin: 0; font-size: var(--font-body-l); font-weight: 600; line-height: 1.45; }
+.v2-tutorial-card h2 { margin: 0; font-size: var(--font-body-l); font-weight: 600; line-height: 1.45; transition: color var(--motion-fast) var(--ease-standard); }
+.v2-tutorial-card:hover h2 { color: var(--gold-tx); }
 /* 说明最多两行：长的那几篇（Mac 上装桌面端）不把同一行的另一张卡片撑高一截。 */
 .v2-tutorial-card-head p { display: -webkit-box; margin: 3px 0 0; overflow: hidden; color: var(--text-2); font-size: var(--font-small); line-height: 1.6; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
-.v2-tutorial-tile { display: grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 9px; corner-shape: squircle; background: var(--panel-2); box-shadow: var(--tile-ring); color: var(--text); }
+.v2-tutorial-tile { display: grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 9px; corner-shape: squircle; background: var(--panel-2); box-shadow: var(--tile-ring); color: var(--text); transition: background var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
+.v2-tutorial-card:hover .v2-tutorial-tile { background: var(--soft); box-shadow: inset 0 0 0 1px var(--soft-line); color: var(--gold-tx); transform: scale(1.04); }
 .v2-tutorial-card.is-lead .v2-tutorial-tile { background: var(--soft); box-shadow: inset 0 0 0 1px var(--soft-line); color: var(--gold-tx, var(--accent)); }
 .v2-tutorial-card-steps { display: flex; gap: 4px; margin-top: auto; }
-.v2-tutorial-card-steps > i { flex: 1; height: 5px; border-radius: 3px; background: var(--track, var(--line-2)); }
+.v2-tutorial-card-steps > i { flex: 1; height: 5px; border-radius: 3px; background: var(--track, var(--line-2)); transition: background var(--motion-fast) var(--ease-standard); }
 .v2-tutorial-card-steps > i.is-done { background: var(--fill, var(--accent)); }
 .v2-tutorial-card-foot { display: flex; align-items: center; gap: 10px; }
 .v2-tutorial-card-foot > span { flex: 1; min-width: 0; color: var(--text-2); font-size: var(--font-small); font-variant-numeric: tabular-nums; }
@@ -26,30 +29,35 @@
 .v2-tutorial-back:focus-visible,
 .v2-tutorial-extra > summary:focus-visible,
 .v2-tutorial-step-links a:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.v2-tutorial-article { min-width: 0; scroll-margin-top: 16px; }
+.v2-tutorial-article { min-width: 0; scroll-margin-top: 16px; animation: v2-tutorial-enter var(--motion-fast) var(--ease-spring) both; }
 .v2-tutorial-article:focus { outline: none; }
 .v2-tutorial-article:focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
-.v2-tutorial-article-head { padding: 24px; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--panel-solid); }
+.v2-tutorial-article-head { padding: 24px; border: 1px solid var(--surface-hairline); border-radius: var(--radius-card); corner-shape: squircle; background: var(--panel-solid); box-shadow: var(--surface-card-shadow); }
 .v2-tutorial-meta { display: flex; align-items: center; gap: 12px; color: var(--text-2); font-size: var(--font-small); }
 .v2-tutorial-meta > span { display: inline-flex; align-items: center; gap: 6px; }
 .v2-tutorial-article h2 { margin: 16px 0 10px; font-size: var(--font-h1); line-height: 1.4; }
 .v2-tutorial-article-head > p { margin: 0; line-height: 1.8; color: var(--text-2); }
-.v2-tutorial-step-links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; padding-top: 20px; margin-top: 20px; border-top: 1px solid var(--line); }
-.v2-tutorial-step-links a { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: var(--font-small); text-decoration: none; }
-.v2-tutorial-step-links a:hover { color: var(--accent); text-decoration: underline; }
-.v2-tutorial-step-links a > span { color: var(--accent); font-family: var(--mono); }
+.v2-tutorial-step-links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; padding-top: 16px; margin-top: 20px; border-top: 1px solid var(--surface-divider); }
+.v2-tutorial-step-links a { display: flex; align-items: center; gap: 8px; padding: 6px 8px; margin: 0 -8px; border-radius: 8px; color: var(--text-2); font-size: var(--font-small); text-decoration: none; transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
+.v2-tutorial-step-links a:hover { background: var(--panel-hover); color: var(--text); transform: translateX(2px); }
+.v2-tutorial-step-links a > span { display: inline-grid; place-items: center; flex: none; width: 20px; height: 20px; border-radius: 6px; background: var(--soft); color: var(--gold-tx); font-family: var(--mono); font-size: var(--font-micro); font-weight: 600; }
 .v2-tutorial-steps { list-style: none; padding: 0; margin: 20px 0 0; display: grid; gap: 20px; }
 /* 吸顶条约 36 高、叠在正文上面不占位置：开头滚出去时显示出来，正文不会往下跳。
    sticky 的范围是滚动区扣掉上边留白以后的那一块，top 写成负的留白才贴着正文顶边；只在贴住时显示，所以上沿不画边、不带圆角。 */
-.v2-tutorial-progress { position: sticky; top: calc(-1 * var(--v2-content-padding-top, 0px)); z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 36px; margin: 0 0 -36px; padding: 0 6px 0 14px; border: 1px solid var(--line-2); border-top: 0; border-radius: 0 0 var(--radius-input) var(--radius-input); background: var(--panel-solid); box-shadow: var(--surface-card-shadow); color: var(--text-2); font-size: var(--font-small); }
+.v2-tutorial-progress { position: sticky; top: calc(-1 * var(--v2-content-padding-top, 0px)); z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 10px; box-sizing: border-box; height: 36px; margin: 0 0 -36px; padding: 0 6px 0 8px; border: 1px solid var(--line-2); border-top: 0; border-radius: 0 0 var(--radius-input) var(--radius-input); background: var(--pop-translucent); backdrop-filter: var(--overlay-blur); box-shadow: var(--surface-card-shadow); color: var(--text-2); font-size: var(--font-small); }
 .v2-tutorial-progress[hidden] { display: none; }
-.v2-tutorial-progress > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v2-tutorial-progress-back { display: inline-flex; align-items: center; flex-shrink: 0; gap: 2px; height: 24px; padding: 0 7px 0 4px; border: 0; border-radius: 6px; background: none; color: var(--text-2); font: inherit; font-size: var(--font-small); font-weight: 500; cursor: pointer; transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard); }
+.v2-tutorial-progress-back:hover { background: var(--panel-hover); color: var(--text); }
+.v2-tutorial-progress-back:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.v2-tutorial-progress-title { flex: 1; min-width: 0; padding-left: 10px; border-left: 1px solid var(--line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .v2-tutorial-progress-dots { display: flex; flex-shrink: 0; gap: 6px; }
-.v2-tutorial-progress-dots > button { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 1px solid var(--line-2); border-radius: 50%; background: transparent; color: var(--text-2); font: 600 var(--font-micro) var(--mono); cursor: pointer; }
+.v2-tutorial-progress-dots > button { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 1px solid var(--line-2); border-radius: 50%; background: transparent; color: var(--text-2); font: 600 var(--font-micro) var(--mono); cursor: pointer; transition: background var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-spring); }
 .v2-tutorial-progress-dots > button:hover { background: var(--panel-hover); color: var(--text); }
+.v2-tutorial-progress-dots > button:active { transform: scale(var(--press-scale)); }
 .v2-tutorial-progress-dots > button[aria-current='step'] { border-color: var(--accent); background: var(--accent); color: var(--accent-fg); }
 .v2-tutorial-progress-dots > button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.v2-tutorial-steps > li { scroll-margin-top: 54px; padding: 24px; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--panel-solid); }
+.v2-tutorial-steps > li { scroll-margin-top: 54px; padding: 24px; border: 1px solid var(--surface-hairline); border-radius: var(--radius-card); corner-shape: squircle; background: var(--panel-solid); box-shadow: var(--surface-card-shadow); transition: border-color var(--motion-fast) var(--ease-standard); }
+.v2-tutorial-steps > li:hover { border-color: var(--line-2); }
 .v2-tutorial-step-title { display: flex; align-items: center; gap: 12px; }
 .v2-tutorial-step-title > span { display: grid; place-items: center; flex: 0 0 30px; width: 30px; height: 30px; border-radius: var(--radius-input); background: var(--accent-soft); color: var(--accent); font: 600 var(--font-body) var(--mono); }
 .v2-tutorial-step-title h3 { margin: 0; font-size: var(--font-h2); line-height: 1.5; }
@@ -80,3 +88,19 @@
 .v2-tutorial-support { display: flex; align-items: center; gap: 8px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--text-2); font-size: var(--font-small); }
 /* 搜索命中的字：浅黄底，字色不变。 */
 .v2-tutorial-hit { padding: 0 1px; border-radius: 3px; background: color-mix(in srgb, var(--xm-gold) 32%, transparent); color: inherit; }
+@keyframes v2-tutorial-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(.v2-tutorial-grid, .v2-tutorial-article) { animation: none; }
+:is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) :is(.v2-tutorial-card, .v2-tutorial-card h2, .v2-tutorial-tile, .v2-tutorial-step-links a, .v2-tutorial-progress-dots > button, .v2-tutorial-steps > li) { transition: none; transform: none; }
+@media (max-width: 1080px) {
+  .v2-tutorial-filter > .xm-search { width: 210px; max-width: 100%; }
+  .v2-tutorial-card { padding: 16px; gap: 12px; }
+}
+@media (max-width: 960px) {
+  .v2-tutorial-step-links { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 860px) {
+  .v2-tutorial-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .v2-tutorial-grid, .v2-tutorial-article { animation: none; }
+}

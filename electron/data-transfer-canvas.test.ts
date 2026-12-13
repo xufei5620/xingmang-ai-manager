@@ -376,4 +376,66 @@ describe('parseCanvasProjectsManifest', () => {
     fs.writeFileSync(path.join(parent, CANVAS_PROJECTS_FOLDER_NAME, CANVAS_PROJECTS_MANIFEST_FILE), manifest([]))
     await expect(inspectCanvasProjectsFolder(dataFile)).resolves.toMatchObject({ state: 'ready', manifest: { projects: [] } })
   })
+
+  it('round-trips a project carrying timeline sequences and stays backward-compatible with legacy projects without sequences', async () => {
+    const old = computer('seq-old')
+    const seqProject = (await old.projects.create(userId, '含时间轴项目', temporaryRoot('seq-ws'))).project
+    const legacyProject = (await old.projects.create(userId, '旧版无时间轴项目', temporaryRoot('legacy-ws'))).project
+    const clip = await old.manager.storeMp4(userId, mp4(), { taskId: 'seq_clip', projectId: seqProject.id })
+    const exportedClip = await old.manager.storeMp4(userId, mp4(), { taskId: 'seq_export', projectId: seqProject.id })
+    const picture = await old.manager.storeBase64(userId, png, { projectId: legacyProject.id })
+
+    const seqWorkflow = JSON.stringify({
+      schemaVersion: 2,
+      name: '含时间轴项目',
+      viewport: { x: 0, y: 0, zoom: 1 },
+      nodes: [{
+        id: 'node-v1',
+        kind: 'video-generate',
+        definitionVersion: 1,
+        position: { x: 0, y: 0 },
+        data: { prompt: '海浪', model: 'minimax-h3-base', result: { kind: 'video', assetId: clip.assetId, localUrl: `xingmang-asset://video/${clip.assetId}` } },
+      }],
+      edges: [],
+      sequences: [{
+        id: 'seq-1',
+        name: '主序列',
+        aspectRatio: '16:9',
+        fps: 30,
+        clips: [{
+          id: 'clip-1',
+          sourceNodeId: 'node-v1',
+          assetId: clip.assetId,
+          mediaKind: 'video',
+          label: '镜头 1',
+          startSeconds: 0,
+          durationSeconds: 5,
+          trimInSeconds: 0,
+          trimOutSeconds: 0,
+          borrowed: true,
+          requestId: 'req-seq-1',
+        }],
+        subtitles: [{ id: 'sub-1', clipId: 'clip-1', text: '海边黄昏', startSeconds: 0, durationSeconds: 5, position: 'bottom', size: 'md' }],
+        exportedAssetId: exportedClip.assetId,
+      }],
+      activeSequenceId: 'seq-1',
+    })
+    await old.projects.save(userId, seqProject.id, seqWorkflow)
+    await old.projects.save(userId, legacyProject.id, workflowWith('旧版无时间轴项目', [{ kind: 'image', assetId: picture.assetId }], false))
+
+    const exported = await exportFrom(old)
+    const fresh = computer('seq-new')
+    const outcome = await importInto(fresh, exported)
+    expect(outcome).toMatchObject({ status: 'done', canvasProjects: { added: 2, existing: 0, full: 0, failed: 0 } })
+
+    const reopenedSeq = JSON.parse((await fresh.projects.open(userId, seqProject.id)).content)
+    expect(reopenedSeq.activeSequenceId).toBe('seq-1')
+    expect(reopenedSeq.sequences).toHaveLength(1)
+    expect(reopenedSeq.sequences[0].exportedAssetId).toBe(exportedClip.assetId)
+    expect(reopenedSeq.sequences[0].clips[0]).toMatchObject({ assetId: clip.assetId, borrowed: true, requestId: 'req-seq-1' })
+
+    const reopenedLegacy = JSON.parse((await fresh.projects.open(userId, legacyProject.id)).content)
+    expect(reopenedLegacy).not.toHaveProperty('sequences')
+    expect(reopenedLegacy).not.toHaveProperty('activeSequenceId')
+  })
 })

@@ -39,6 +39,7 @@ import type { CanvasAccountLibraryQuery } from './canvas-project-asset-manager'
 import type { AiVideoService } from './ai-video-service'
 import type { ChatCredentialCoordinator } from './chat-credential-coordinator'
 import type {
+  AiAssetsChangedEvent,
   RememberedAccountLogin,
   RendererActivity,
   RendererErrorPayload,
@@ -101,6 +102,8 @@ import { registerDataTransferHandlers } from './ipc/handlers/data-transfer'
 import type { AccountWorksTransfer } from './data-transfer-works'
 import type { BlankCanvasProjectCreator } from './canvas-blank-project'
 import type { CanvasProjectImageIntake } from './canvas-project-image-intake'
+import type { CanvasProjectMediaIntake } from './canvas-project-media-intake'
+import type { VideoStudioToCanvasOpener } from './video-studio-to-canvas-migration'
 import type { ImageUpscaleService } from './image-upscale-service'
 import { registerCodexRemoteHandlers } from './ipc/handlers/codex-remote'
 import { registerCodexRemoteWeixinHandlers } from './ipc/handlers/codex-remote-weixin'
@@ -115,7 +118,7 @@ export interface AccountAssetLookup {
   listLibrary(userId: number, query: CanvasAccountLibraryQuery): Promise<AiMediaLibraryPage>
   holderOf(userId: number, kind: 'image' | 'video', assetId: string): Promise<{
     images: Pick<AiAssetStore, 'copy' | 'saveAs' | 'contextMenu' | 'readOwned'>
-    videos: Pick<AiVideoAssetStore, 'readOwned' | 'resolveOwnedFilePath' | 'saveAs'>
+    videos: Pick<AiVideoAssetStore, 'readOwned' | 'resolveOwnedFilePath' | 'saveAs'> & Partial<Pick<AiVideoAssetStore, 'readOwnedRange'>>
   }>
 }
 
@@ -290,6 +293,12 @@ export interface IpcRegistrationOptions {
   // 「添加到画布」（融合第 5 步的「放进画布」）：把当前账号的一张图抄一份进他选的画布项目的素材库。认图、认项目、
   // 怎么抄都在 canvas-project-image-intake.ts；入参先由处理器按字段白名单认过。缺省 = 报「暂时无法添加」。
   addImageToCanvasProject?: CanvasProjectImageIntake
+  // 「添加到画布」（Phase 3 死结 ②）：支持图片、视频、音频三种素材入画布项目（canvas-project-media-intake.ts）。
+  addMediaToCanvasProject?: CanvasProjectMediaIntake
+  // 「在创作工坊中打开」（Phase 4 决策 5A）：无损转存 video-studio 工程并在画布打开（video-studio-to-canvas-migration.ts）。
+  openVideoProjectInCanvas?: VideoStudioToCanvasOpener
+  // 资产写入/导入/删除/还原后的脱敏实时广播钩子（ai-asset-change-notifier.ts）。缺省 = 静默跳过（旧测试兼容）。
+  notifyAiAssetsChanged?: (event: AiAssetsChangedEvent) => void
   // 「新建画布」：给当前账号在「文档 › 星芒画布」里建一个空白项目（canvas-blank-project.ts）。缺省 = 报「暂时无法新建」。
   createCanvasProject?: BlankCanvasProjectCreator
   // Backing store for the "记住密码" credential (account-credential-store.ts,
@@ -339,6 +348,7 @@ export interface IpcRegistrationOptions {
   // 视频剪辑页出视频片段；片段和拼好的成片都放进这个全局作品库（画布的全局素材也是它）。
   videoService?: Pick<AiVideoService, 'generate' | 'resumeRequest' | 'cancel' | 'cancelSender' | 'cancelAll'>
   videoAssets?: Pick<AiVideoAssetStore, 'readOwned' | 'storeComposed' | 'resolveOwnedFilePath' | 'saveAs'>
+    & Partial<Pick<AiVideoAssetStore, 'readOwnedRange' | 'beginComposedWrite'>>
   // 「创作 › 作品库」列当前账号做过的图片和视频（融合第 3 步）。只用它不读文件的那一个列法；改名、删除这些主窗口不碰。
   // setSource 只给「变清晰」另存的那一张记上当初的描述，作品库按它显示标题。
   mediaAssets?: Pick<AiMediaAssetService, 'listOwnedLibrary'> & Partial<Pick<AiMediaAssetService, 'setSource'>>
@@ -349,7 +359,7 @@ export interface IpcRegistrationOptions {
   // 只有读，没有往项目文件夹里写的。缺省 = 只认 AI 作品文件夹（第 3 步的样子）。
   accountAssets?: AccountAssetLookup
   // 视频剪辑的配乐：客户选的歌存进这个作品库的音频那一格，拼片时再按编号读回来。
-  audioAssets?: Pick<AiAudioAssetStore, 'storeLocalFile' | 'readOwned'>
+  audioAssets?: Pick<AiAudioAssetStore, 'storeLocalFile' | 'readOwned'> & Partial<Pick<AiAudioAssetStore, 'readOwnedRange'>>
   // 「迁移到新电脑」带上当前账号作品库里的作品（「搬作品改」）：量多大、导出、导入都在它里面，路径不出主进程。
   worksTransfer?: AccountWorksTransfer
   transformSystemSnapshot?: (snapshot: SystemSnapshot) => SystemSnapshot

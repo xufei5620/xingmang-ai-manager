@@ -5,7 +5,7 @@ import { relayQuotaFailureMessages } from '../../../../electron/relay-quota-fail
 import { missingAiAssetMessages } from '../../../../electron/ai-asset-missing'
 import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { buildChatCompletionsRequest, IMAGE_GROUP_MODEL_ORDER } from '../../../../electron/ai-chat-protocol'
-import { activeConversation, isGeneratingImage, addDraftImages, applyStreamEvent, attachmentErrorMessage, autoConversationTitle, buildChatCatalog, chatAssetSaveErrorMessage, chatImageDownloadRetryFailure, offersImageDownloadRetry, recoverImages, chatCutOffNotice, chatCutOffNotices, chatErrorAction, chatErrorMessage, chatExampleDraft, chatExamples, chatModelVendor, chatModelVendors, continueInNewConversation, conversationContextShare, conversationDay, conversationReplyTooLongMessage, conversationTooLongMessage, createConversation, createWorkspace, DEFAULT_CHAT_GROUP, DEFAULT_CHAT_MODEL, draftLengthError, DEFAULT_IMAGE_MODELS, defaultChatSettings, filterConversations, groupConversationList, groupConversationsByDay, MAX_CONVERSATION_TITLE_LENGTH, renameConversation, setConversationPinned, isConversationTooLongMessage, noImageModelMessage, pendingChatGroups, pickChatGroup, planTurn, recommendedChatGroup, removeDraftImage, resolveChatModel, resolveDefaultChatModel, saveConversation, settleChatModel, shouldPasteScreenshot, shouldSendOnEnter, shouldShowLengthNotice, type ChatMessage, type ChatSettings, type ChatWorkspace, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, imageModeFilesMessage, messageWithFiles, removeDraftFile, shouldShowOfflineReplyNotice, offlineReplyNotice, addChatPhrase, draftWithPhrase, removeChatPhrase, MAX_CHAT_PHRASES, MAX_CHAT_PHRASE_LENGTH, customImageSizeRule, imageSizeFits } from './state'
+import { activeConversation, imageEditModelSwitchedNotice, pickImageEditModel, isGeneratingImage, addDraftImages, applyStreamEvent, attachmentErrorMessage, autoConversationTitle, buildChatCatalog, chatAssetSaveErrorMessage, chatImageDownloadRetryFailure, offersImageDownloadRetry, recoverImages, chatCutOffNotice, chatCutOffNotices, chatErrorAction, chatErrorMessage, chatExampleDraft, chatExamples, chatImageExamples, chatVideoExamples, chatModelVendor, chatModelVendors, continueInNewConversation, conversationContextShare, conversationDay, conversationReplyTooLongMessage, conversationTooLongMessage, createConversation, createWorkspace, DEFAULT_CHAT_GROUP, DEFAULT_CHAT_MODEL, draftLengthError, DEFAULT_IMAGE_MODELS, defaultChatSettings, filterConversations, groupConversationList, groupConversationsByDay, MAX_CONVERSATION_TITLE_LENGTH, renameConversation, setConversationPinned, isConversationTooLongMessage, noImageModelMessage, pendingChatGroups, pickChatGroup, planTurn, recommendedChatGroup, removeDraftImage, resolveChatModel, resolveDefaultChatModel, saveConversation, settleChatModel, shouldPasteScreenshot, shouldSendOnEnter, shouldShowLengthNotice, type ChatMessage, type ChatSettings, type ChatWorkspace, addDraftFiles, draftFileRoom, fileAttachmentErrorMessage, fileTruncationNotice, imageModeFilesMessage, messageWithFiles, removeDraftFile, shouldShowOfflineReplyNotice, offlineReplyNotice, addChatPhrase, draftWithPhrase, removeChatPhrase, MAX_CHAT_PHRASES, MAX_CHAT_PHRASE_LENGTH, customImageSizeRule, imageSizeFits } from './state'
 import { createParameterDraft, parseParameters } from './parameters'
 import { historyKey, importLegacyHistory, parseHistorySnapshot, planHistoryWrite, readWorkspace } from './storage'
 import { canEditImages, chatLimits, inspectModel, noImageEditModelMessage, validateImageRequest } from './api'
@@ -69,6 +69,31 @@ describe('v2 chat request transitions', () => {
     expect(pickChatGroup(['default', 'odd'], { current: '', mode: 'text', groups: [{ name: 'default', ratio: 1 }, { name: 'odd', ratio: 'n/a' }] })).toBe('default')
     expect(pickChatGroup(['default'], { current: '', mode: 'text', groups })).toBe('default')
     expect(pickChatGroup([], { current: 'GPT', mode: 'text', groups })).toBe('')
+  })
+
+  it('moves a picture or video conversation onto the image group whenever that group offers the model', () => {
+    // yoyo 2026-12-10: the image group bills pictures; a conversation still on another group that also has the model moves over.
+    const groups = [{ name: 'GPT', ratio: 1 }, { name: 'Gemini', ratio: 1 }, { name: '图片模型', ratio: 1 }]
+    expect(pickChatGroup(['Gemini', '图片模型'], { current: 'Gemini', mode: 'image', groups })).toBe('图片模型')
+    expect(pickChatGroup(['GPT', '图片模型'], { current: 'GPT', mode: 'video', groups })).toBe('图片模型')
+    expect(pickChatGroup(['Gemini', '图片模型'], { current: '图片模型', mode: 'image', groups })).toBe('图片模型')
+    // No image group carries it: the conversation keeps its own group.
+    expect(pickChatGroup(['GPT', 'Gemini'], { current: 'Gemini', mode: 'image', groups })).toBe('Gemini')
+    // Chat is untouched: the conversation's group still comes first.
+    expect(pickChatGroup(['GPT', '图片模型'], { current: 'GPT', mode: 'text', groups })).toBe('GPT')
+  })
+
+  it('swaps a remembered Gemini-only picture model for the same model the image group lists under another name', () => {
+    const groups = [{ name: 'Gemini', ratio: 1 }, { name: '图片模型', ratio: 1 }]
+    const catalog = [{ model: 'gemini-3-pro-image', groups: ['Gemini'] }, { model: 'nano-banana-pro', groups: ['图片模型'] }, { model: 'gemini-3.1-flash-image', groups: ['Gemini', '图片模型'] }]
+    const image = (model: string, group: string) => ({ ...defaultChatSettings(), mode: 'image' as const, model, group })
+    const context = { pending: new Set<string>(), groups }
+    expect(settleChatModel(image('gemini-3-pro-image', 'Gemini'), catalog, context)).toEqual({ model: 'nano-banana-pro', group: '图片模型' })
+    expect(settleChatModel(image('gemini-3.1-flash-image', 'Gemini'), catalog, context)).toEqual({ model: 'gemini-3.1-flash-image', group: '图片模型' })
+    // The image group has not answered yet: nothing to swap to, so the conversation stays until it does.
+    expect(settleChatModel(image('gemini-3-pro-image', 'Gemini'), [catalog[0]], { pending: new Set(['图片模型']), groups })).toEqual({ model: 'gemini-3-pro-image', group: 'Gemini' })
+    // A chat conversation never swaps models.
+    expect(settleChatModel({ ...image('gemini-3-pro-image', 'Gemini'), mode: 'text' }, catalog, context)).toEqual({ model: 'gemini-3-pro-image', group: 'Gemini' })
   })
 
   it('prefers the image group the main process marks once the image group is renamed', () => {
@@ -485,7 +510,7 @@ describe('v2 chat request transitions', () => {
     expect('pinned' in setConversationPinned(pinned, false)).toBe(false)
   })
   it('uses the authoritative model protocol for media capabilities and validation', () => {
-    expect(inspectModel('gpt-image-1.5')).toMatchObject({ available: false, hidden: true })
+    expect(inspectModel('gpt-image-2-2026-04-21')).toMatchObject({ available: true, hidden: true })
     expect(inspectModel('gpt-image-2')).toMatchObject({ kind: 'image', resolutions: ['1K', '2K', '4K'] })
     expect(() => validateImageRequest({ model: 'gpt-image-2', prompt: 'a scene', size: '1011x1000' })).toThrow()
   })
@@ -512,6 +537,23 @@ describe('v2 chat request transitions', () => {
     expect(imageSizeFits('1008x1024', { kind: 'allow-list', values: ['1024x1024'], default: '1024x1024' })).toBe(false)
     expect(imageSizeFits('1008x1024', { kind: 'divisible', divisor: 16, min: 256, max: 4096, default: '1024x1024' })).toBe(true)
     expect(imageSizeFits('1000x1024', { kind: 'divisible', divisor: 16, min: 256, max: 4096, default: '1024x1024' })).toBe(false)
+  })
+})
+
+describe('v2 chat image edit model pick', () => {
+  it('picks a model that edits images within the same group, default image models first', () => {
+    const catalog = [
+      { model: 'jimeng_high_aes_general_v21_L', groups: ['图片模型'] },
+      { model: 'gpt-image-2', groups: ['图片模型', 'GPT'] },
+      { model: 'gpt-image-2.6-flare', groups: ['GPT'] },
+    ]
+    expect(pickImageEditModel(catalog, '图片模型')).toBe('gpt-image-2')
+    expect(pickImageEditModel(catalog, 'GPT')).toBe('gpt-image-2.6-flare')
+    // Nothing that edits in that group: leave it to the existing hint, do not move the billing group.
+    expect(pickImageEditModel([{ model: 'jimeng_high_aes_general_v21_L', groups: ['图片模型'] }, { model: 'gpt-image-2', groups: ['GPT'] }], '图片模型')).toBeNull()
+    // A Gemini image model edits too, so a group holding only that one has something to switch to.
+    expect(pickImageEditModel([{ model: 'gemini-3-pro-image', groups: ['Gemini'] }], 'Gemini')).toBe('gemini-3-pro-image')
+    expect(imageEditModelSwitchedNotice('gpt-image-2')).toBe('已切换为支持图片编辑的模型：gpt-image-2')
   })
 })
 
@@ -679,12 +721,17 @@ describe('v2 chat attached images', () => {
     expect(retried.prompt).toBe('把背景换成海边')
     expect(planTurn(drawing, { prompt: '一只猫', requestId: 'r', assistantId: 'a', userMessageId: 'u' }).images).toEqual([])
     expect(() => planTurn(drawing, { prompt: '', images: [image('A')], requestId: 'r', assistantId: 'a', userMessageId: 'u' })).toThrow('请先输入消息内容')
-    for (const model of ['gemini-3.1-flash-image', 'jimeng_high_aes_general_v21_L']) {
+    for (const model of ['jimeng_high_aes_general_v21_L', 'doubao-seedream-4-0-250828']) {
       const other = { ...drawing, settings: { ...drawing.settings, model } }
       expect(() => planTurn(other, { prompt: 'x', images: [image('A')], requestId: 'r', assistantId: 'a', userMessageId: 'u' })).toThrow(noImageEditModelMessage)
     }
+    // Gemini 的参考图跟着它出图的对话请求发（yoyo 12-10 截图：gemini-3-pro-image 的参考图按钮是灰的）。
+    for (const model of ['gemini-3.1-flash-image', 'gemini-3-pro-image', 'nano-banana-pro', 'gemini-2.5-flash-image']) {
+      const gemini = { ...drawing, settings: { ...drawing.settings, model } }
+      expect(planTurn(gemini, { prompt: 'x', images: [image('A')], requestId: 'r', assistantId: 'a', userMessageId: 'u' }).images, model).toEqual([image('A')])
+      expect(canEditImages(model), model).toBe(true)
+    }
     expect(canEditImages('grok-imagine-image')).toBe(true)
-    expect(canEditImages('gpt-image-1.5')).toBe(false)
     expect(canEditImages('gpt-test')).toBe(false)
     expect(chatErrorMessage(new Error(noImageEditModelMessage))).toBe(noImageEditModelMessage)
   })
@@ -765,6 +812,19 @@ describe('v2 chat empty-page examples', () => {
   it('offers everyday writing and translation next to the coding examples', () => {
     expect(chatExamples).toEqual(['帮我把这段话改得更通顺', '把下面的内容翻译成英文', '帮我写一条朋友圈文案，卖的是……', '这个 Excel 公式怎么写：我想……', '帮我写一个批量重命名文件的脚本', '这段报错是什么意思'])
     expect(new Set(chatExamples).size).toBe(chatExamples.length)
+  })
+
+  it('offers six short picture and six short video examples, none of them a question for the chat', () => {
+    expect(chatImageExamples).toEqual(['咖啡店新品海报，暖色调', '电商主图：白色运动鞋，纯白背景', '小红书封面：秋日露营', '国风山水插画，手机壁纸', '柴犬穿宇航服，三维卡通风格', '护肤品产品图，柔和自然光'])
+    expect(chatVideoExamples).toEqual(['橘猫在窗台伸懒腰，镜头缓慢推近', '咖啡倒入杯中的慢动作特写', '城市夜景延时，车流灯光', '海浪拍打礁石，航拍视角', '一朵花从含苞到盛开', '运动鞋 360 度旋转展示'])
+    for (const examples of [chatImageExamples, chatVideoExamples]) {
+      expect(new Set(examples).size).toBe(examples.length)
+      // 整句填进去就能直接发：不是半句话，也不跟对话那档的例句重。
+      for (const example of examples) {
+        expect(chatExampleDraft(example)).toBe(example)
+        expect(chatExamples).not.toContain(example)
+      }
+    }
   })
 
   it('fills a half-sentence example without its trailing ellipsis so typing just continues', () => {

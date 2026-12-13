@@ -119,7 +119,7 @@ function assetName(asset: CanvasAssetSummary): string {
 
 function assetCreatedAt(asset: CanvasAssetSummary): string {
   const date = new Date(asset.createdAt)
-  return Number.isNaN(date.getTime()) ? asset.createdAt : date.toLocaleString()
+  return Number.isNaN(date.getTime()) ? asset.createdAt : date.toLocaleString('zh-CN', { hour12: false })
 }
 
 
@@ -860,7 +860,7 @@ function PersonalAssetTray({ page, query, loading, onQueryChange, onRefresh, onI
                 <div><dt>创建时间</dt><dd>{assetCreatedAt(asset)}</dd></div>
                 <div><dt>来源</dt><dd>{asset.officialSource ? `官方素材 · ${asset.officialSource.title}` : asset.source === 'generated' ? 'AI 生成' : asset.source === 'imported' ? '本地导入' : '历史素材'}</dd></div>
                 {asset.officialSource && <><div><dt>出处</dt><dd>{asset.officialSource.attribution}</dd></div><div><dt>使用说明</dt><dd>{asset.officialSource.licenseLabel}</dd></div></>}
-                {asset.lastUsedAt && <div><dt>最近使用</dt><dd>{new Date(asset.lastUsedAt).toLocaleString()}</dd></div>}
+                {asset.lastUsedAt && <div><dt>最近使用</dt><dd>{new Date(asset.lastUsedAt).toLocaleString('zh-CN', { hour12: false })}</dd></div>}
                 {asset.lineage && <div><dt>生成来源</dt><dd>{asset.lineage.sourceAssetIds.length} 个上游素材</dd></div>}
                 {/* Shown in full: this panel exists to give the exact value, and
                     a truncated hash cannot be copied. */}

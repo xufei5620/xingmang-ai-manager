@@ -1,7 +1,10 @@
+import type { ChildProcess } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildClaudeRetainedVersionFilesCommand } from './claude-native-uninstall'
 import { cliExitHintLines } from './cli-exit-hint'
 import { buildCodexAppxElevationScript, buildCodexAppxUacBrokerScript } from './codex-desktop-appx'
@@ -24,6 +27,7 @@ import {
   inspectCurrentWindowsProcessHighIntegrity,
   inspectWindowsElevationCapability,
   inspectCurrentWindowsTokenElevationType,
+  launchUnelevatedCommandWindow,
   parseWindowsElevationCapability,
   parseWindowsMandatoryLabelRid,
   parseWindowsTokenElevationType,
@@ -44,6 +48,8 @@ import {
   type WindowsAdministratorProbeOptions,
 } from './windows-elevation'
 import { scanPowerShell, unbalancedBracket } from './powershell-script-scan.test-support'
+import { setRelocatedFolderPolicy } from './relocated-folders'
+import { canCreateSymbolicLink } from './symlink-capability.test-support'
 import type { WindowsMachinePaths } from './windows-machine-paths'
 
 const testMachinePaths: WindowsMachinePaths = {
@@ -1294,5 +1300,227 @@ describe('unelevated uninstall command window', () => {
     expect(() => buildUnelevatedCommandScript('npm.cmd uninstall -g x', { ...text, title: ' ' }, chcp)).toThrow('命令符号')
     expect(() => buildUnelevatedCommandScript('npm.cmd uninstall -g x', text, 'chcp.com')).toThrow('chcp 路径')
     expect(() => buildUnelevatedCommandScript('npm.cmd uninstall -g x', text, 'C:\\系统\\chcp.com')).toThrow('chcp 路径')
+  })
+
+  // Why this is safe across the elevation boundary (AGENTS.md I1, I2/T4, I8, I14):
+  // 1. High-integrity write confinement (I8): `launchUnelevatedCommandWindow` executes inside the
+  //    elevated main process while writing `xingmang-uninstall-<uuid>.cmd` into `os.tmpdir()` (`%TEMP%`),
+  //    which medium-integrity processes control. `{ flag: 'wx' }` (`CREATE_NEW`) only refuses a final
+  //    leaf symlink; the Windows kernel still traverses any NTFS directory junction (`mklink /J`, which
+  //    requires no admin or symlink privilege) on parent components with the caller's Administrator
+  //    token, allowing a medium-integrity process to redirect the write into All Users Startup or
+  //    another privileged system directory. Walking every path component with both
+  //    `assertNoReparseComponents` and `findReparseComponent` before and after `writeFile` — and
+  //    again before error-path `unlink` — guarantees no symlink or junction is traversed across the
+  //    integrity boundary, even if a same-user relocated-folder policy were ever left active.
+  // 2. High-integrity broker spawn hygiene (I1, I2/T4, I14): Although `explorer.exe` forwards shell
+  //    activation to the interactive desktop shell running under the logged-on user's token, the
+  //    initial `explorer.exe` stub child starts with the parent's Administrator token (and stays
+  //    alive if no shell is running). Resolving `explorer.exe` strictly from `machinePaths.systemRoot`
+  //    with canonical `realpath` verification, pinning `cwd` to `machinePaths.systemRoot`, passing
+  //    `shell: false` with an argv array, and filtering `request.env ?? process.env` through
+  //    `trustedCommandEnvironment` prevents untrusted `PATH` entries, loader/profiler hooks
+  //    (`COR_*`, `CORECLR_*`, `DOTNET_STARTUP_HOOKS`, `NODE_OPTIONS`, `ELECTRON_*`, `PSModulePath`),
+  //    or spoofed `SystemRoot`/`COMSPEC` from crossing into the elevated child creation path.
+  describe('launchUnelevatedCommandWindow elevation boundary', () => {
+    const tempRoots: string[] = []
+
+    function createTempRoot(): string {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-unelevated-win-'))
+      tempRoots.push(directory)
+      return directory
+    }
+
+    function fakeSpawnRecorder() {
+      const calls: Array<{
+        command: string
+        args: readonly string[]
+        options: Record<string, unknown>
+        child: EventEmitter & { unref: ReturnType<typeof vi.fn> }
+      }> = []
+      const spawnProcess = ((command: string, args: readonly string[], options: Record<string, unknown>) => {
+        const child = Object.assign(new EventEmitter(), { unref: vi.fn() })
+        calls.push({ command, args, options, child })
+        return child as unknown as ChildProcess
+      }) as unknown as typeof import('node:child_process').spawn
+      return { calls, spawnProcess }
+    }
+
+    afterEach(() => {
+      setRelocatedFolderPolicy(null)
+      for (const root of tempRoots.splice(0)) {
+        fs.rmSync(root, { recursive: true, force: true })
+      }
+    })
+
+    it('sanitizes both inherited and caller-supplied environments through trustedCommandEnvironment before spawning Explorer', async () => {
+      const poisonedEnv: NodeJS.ProcessEnv = {
+        PATH: ['D:\\Users\\attacker\\bin', testMachinePaths.system32].join(path.win32.delimiter),
+        NODE_OPTIONS: '--require=D:\\Users\\attacker\\preload.js',
+        COR_ENABLE_PROFILING: '1',
+        CORECLR_PROFILER: '{11111111-1111-1111-1111-111111111111}',
+        DOTNET_STARTUP_HOOKS: 'D:\\Users\\attacker\\Hook.dll',
+        ELECTRON_RUN_AS_NODE: '1',
+        npm_config_prefix: 'D:\\Users\\attacker\\npm',
+        BROWSER: 'D:\\Users\\attacker\\evil.exe',
+        COMSPEC: 'D:\\Users\\attacker\\cmd.exe',
+        SystemRoot: 'D:\\Users\\attacker\\Windows',
+        SAFE_MARKER: 'preserved',
+      }
+
+      for (const mode of ['inherited', 'explicit'] as const) {
+        const tempDir = createTempRoot()
+        const { calls, spawnProcess } = fakeSpawnRecorder()
+        await launchUnelevatedCommandWindow(
+          {
+            commandLine: 'npm.cmd uninstall -g @anthropic-ai/claude-code',
+            text,
+            machinePaths: testMachinePaths,
+            ...(mode === 'explicit' ? { env: poisonedEnv } : {}),
+          },
+          {
+            platform: 'win32',
+            baseEnv: poisonedEnv,
+            tempDirectory: () => tempDir,
+            isExplorerFile: (candidate) => candidate === 'D:\\Windows\\explorer.exe',
+            spawnProcess,
+          },
+        )
+
+        expect(calls).toHaveLength(1)
+        const call = calls[0]!
+        expect(call.command).toBe('D:\\Windows\\explorer.exe')
+        expect(call.args).toHaveLength(1)
+        expect(call.args[0]).toMatch(/xingmang-uninstall-[0-9a-f-]{36}\.cmd$/)
+        expect(fs.existsSync(call.args[0]!)).toBe(true)
+        expect(call.options).toMatchObject({
+          cwd: 'D:\\Windows',
+          detached: true,
+          shell: false,
+          stdio: 'ignore',
+          windowsHide: false,
+        })
+        const spawnedEnv = call.options.env as NodeJS.ProcessEnv
+        expect(spawnedEnv.SAFE_MARKER).toBe('preserved')
+        expect(spawnedEnv.NODE_OPTIONS).toBeUndefined()
+        expect(spawnedEnv.COR_ENABLE_PROFILING).toBeUndefined()
+        expect(spawnedEnv.CORECLR_PROFILER).toBeUndefined()
+        expect(spawnedEnv.DOTNET_STARTUP_HOOKS).toBeUndefined()
+        expect(spawnedEnv.ELECTRON_RUN_AS_NODE).toBeUndefined()
+        expect(spawnedEnv.npm_config_prefix).toBeUndefined()
+        expect(spawnedEnv.BROWSER).toBeUndefined()
+        expect(spawnedEnv.COMSPEC).toBeUndefined()
+        expect(spawnedEnv.SystemRoot).toBe('D:\\Windows')
+        expect(spawnedEnv.WINDIR).toBe('D:\\Windows')
+        expect(spawnedEnv.PATH).toContain('D:\\Windows\\System32')
+        expect(spawnedEnv.PATH).not.toContain('attacker')
+        expect(call.child.unref).toHaveBeenCalledTimes(1)
+      }
+    })
+
+    it('refuses to write through an NTFS directory junction in temp even if a relocated-folder policy is set', async () => {
+      const root = createTempRoot()
+      const privilegedTarget = path.join(root, 'startup-target')
+      const plantedTemp = path.join(root, 'user-temp-junction')
+      fs.mkdirSync(privilegedTarget)
+      fs.symlinkSync(privilegedTarget, plantedTemp, 'junction')
+      setRelocatedFolderPolicy({
+        homeDirectories: [root],
+        acceptsTarget: () => true,
+      })
+      const { calls, spawnProcess } = fakeSpawnRecorder()
+
+      await expect(launchUnelevatedCommandWindow(
+        {
+          commandLine: 'npm.cmd uninstall -g @anthropic-ai/claude-code',
+          text,
+          machinePaths: testMachinePaths,
+        },
+        {
+          platform: 'win32',
+          tempDirectory: () => plantedTemp,
+          isExplorerFile: () => true,
+          spawnProcess,
+        },
+      )).rejects.toThrow('符号链接或目录联接')
+
+      expect(fs.readdirSync(privilegedTarget)).toEqual([])
+      expect(calls).toEqual([])
+    })
+
+    it.runIf(canCreateSymbolicLink)('refuses to write through a directory symbolic link in the temporary path', async () => {
+      const root = createTempRoot()
+      const target = path.join(root, 'redirected-target')
+      const link = path.join(root, 'temp-symlink')
+      fs.mkdirSync(target)
+      fs.symlinkSync(target, link, 'dir')
+      const { calls, spawnProcess } = fakeSpawnRecorder()
+
+      await expect(launchUnelevatedCommandWindow(
+        {
+          commandLine: 'npm.cmd uninstall -g @anthropic-ai/claude-code',
+          text,
+          machinePaths: testMachinePaths,
+        },
+        {
+          platform: 'win32',
+          tempDirectory: () => link,
+          isExplorerFile: () => true,
+          spawnProcess,
+        },
+      )).rejects.toThrow('符号链接或目录联接')
+
+      expect(fs.readdirSync(target)).toEqual([])
+      expect(calls).toEqual([])
+    })
+
+    it('rejects a redirected Explorer executable and refuses error-path deletion across a late junction swap', async () => {
+      const tempParent = createTempRoot()
+      const realTemp = path.join(tempParent, 'temp')
+      const decoyTarget = path.join(tempParent, 'decoy')
+      fs.mkdirSync(realTemp)
+      fs.mkdirSync(decoyTarget)
+      const { calls, spawnProcess } = fakeSpawnRecorder()
+
+      await expect(launchUnelevatedCommandWindow(
+        {
+          commandLine: 'npm.cmd uninstall -g @anthropic-ai/claude-code',
+          text,
+          machinePaths: testMachinePaths,
+        },
+        {
+          platform: 'win32',
+          tempDirectory: () => realTemp,
+          isExplorerFile: () => true,
+          realPath: () => 'D:\\Users\\attacker\\explorer.exe',
+          spawnProcess,
+        },
+      )).rejects.toThrow('符号链接或目录联接')
+      expect(calls).toEqual([])
+
+      await launchUnelevatedCommandWindow(
+        {
+          commandLine: 'npm.cmd uninstall -g @anthropic-ai/claude-code',
+          text,
+          machinePaths: testMachinePaths,
+        },
+        {
+          platform: 'win32',
+          tempDirectory: () => realTemp,
+          isExplorerFile: () => true,
+          spawnProcess,
+        },
+      )
+      expect(calls).toHaveLength(1)
+      const scriptFileName = path.basename(calls[0]!.args[0]!)
+      const decoyFile = path.join(decoyTarget, scriptFileName)
+      fs.writeFileSync(decoyFile, 'keep')
+      fs.rmSync(realTemp, { recursive: true, force: true })
+      fs.symlinkSync(decoyTarget, realTemp, 'junction')
+
+      calls[0]!.child.emit('error', new Error('spawn failed'))
+      for (let step = 0; step < 10; step += 1) await Promise.resolve()
+      expect(fs.readFileSync(decoyFile, 'utf8')).toBe('keep')
+    })
   })
 })

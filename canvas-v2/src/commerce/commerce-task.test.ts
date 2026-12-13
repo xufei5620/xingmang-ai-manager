@@ -22,22 +22,22 @@ describe('commerce task contract and exact native dimensions', () => {
   it('derives exactly 1024 square from an owned 512 square and a two-times intent', () => {
     const task = { ...defaultCommerceTask('material-b'), kind: 'material-b' as const, strength: .35, upscale: 2 }
     expect(resolveCommerceTargetSize(task, { width: 512, height: 512 })).toEqual({ width: 1024, height: 1024, size: '1024x1024' })
-    expect(resolveCommerceImageRequest(task, { model: 'gpt-image-1', prompt: '', size: 'auto', imageResolution: '1K' }, { width: 512, height: 512 })).toMatchObject({ size: '1024x1024', imageResolution: '1K' })
+    expect(resolveCommerceImageRequest(task, { model: 'gpt-image-2', prompt: '', size: 'auto', imageResolution: '1K' }, { width: 512, height: 512 })).toMatchObject({ size: '1024x1024', imageResolution: '1K' })
     expect(() => assertCommerceOutputSize(task, { width: 512, height: 512 }, { width: 1024, height: 1024 })).not.toThrow()
     expect(() => assertCommerceOutputSize(task, { width: 512, height: 512 }, { width: 1024, height: 1023 })).toThrow('不能标记')
-    expect(() => resolveCommerceImageRequest(task, { model: 'gpt-image-1', prompt: '', size: 'auto' }, { width: 192, height: 128 })).toThrow('当前模型无法精确输出派生尺寸 384x256；请更换原图、请求倍率或模型')
+    expect(() => resolveCommerceImageRequest(task, { model: 'gpt-image-2', prompt: '', size: 'auto' }, { width: 192, height: 128 })).toThrow('当前模型无法精确输出派生尺寸 384x256；请更换原图、请求倍率或模型')
   })
   it.each([
-    [{ model: 'gpt-image-1', size: 'auto' }, { width: 192, height: 128 }],
+    [{ model: 'gpt-image-2', size: 'auto' }, { width: 192, height: 128 }],
     [{ model: 'grok-imagine-image', size: 'auto' }, { width: 512, height: 512 }],
-    [{ model: 'gpt-image-1', size: '1024x1024' }, { width: 512, height: 512 }],
+    [{ model: 'gpt-image-2', size: '1024x1024' }, { width: 512, height: 512 }],
     [{ model: 'gpt-image-2', size: 'auto', imageResolution: '2K' as const }, { width: 512, height: 512 }],
-    [{ model: 'gpt-image-1', size: 'auto' }, undefined],
+    [{ model: 'gpt-image-2', size: 'auto' }, undefined],
   ])('rejects impossible or conflicting upscale requests %#', (input, dimensions) => {
     expect(() => resolveCommerceImageRequest({ version: 1, kind: 'material-b', preserve: [], strength: .35, upscale: 2 }, { ...input, prompt: '' }, dimensions)).toThrow()
   })
   it('keeps strength in reviewable prose and never emits a native denoise control', () => {
-    const result = resolveCommerceImageRequest(defaultCommerceTask('material-a'), { model: 'gpt-image-1', prompt: '保留原文', size: '1024x1024' })
+    const result = resolveCommerceImageRequest(defaultCommerceTask('material-a'), { model: 'gpt-image-2', prompt: '保留原文', size: '1024x1024' })
     expect(result.prompt).toContain('35%')
     expect(result.prompt).toContain('保留原文')
     expect(result).not.toHaveProperty('strength')

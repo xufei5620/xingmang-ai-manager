@@ -1471,7 +1471,8 @@ test('Codex model lists leave out grok-4.6 while the Grok CLI still offers it', 
     await list.getByRole('radio', { name: 'grok-4.7' }).waitFor()
     const choices = await list.getByRole('radio').allTextContents()
     assert.equal(choices.length, 2)
-    assert.equal(choices.some((label) => label.includes('gpt-6-astra')), true)
+    // 这把密钥还没有 gpt-6.3-astra：「Codex 默认」标在登录自动配置会退回的 gpt-6-astra 上，换回 GPT 的那一项还在。
+    assert.equal(choices.some((label) => label.includes('gpt-6-astra') && label.includes('Codex 默认')), true)
     assert.equal(choices.some((label) => label.includes('grok-4.6')), false)
     await page.keyboard.press('Escape')
     await page.getByTestId('codex-other-models-dialog').waitFor({ state: 'hidden' })
@@ -4596,7 +4597,8 @@ test('the column lists what it could read and names the kind it could not', asyn
   }
 })
 
-// 创作页复查第 9 条：视频列表这一次没读出来，小字后面有「重新读取」，点了再读一遍；读出来那行字就没了。画布那一类没有这个按钮。
+// 创作页复查第 9 条：视频列表这一次没读出来，小字后面有「重新读取」，点了再读一遍；读出来那行字就没了。
+// 画布那一类同样有（创作页深查第 5 条）。
 test('the unread films note offers a reread that lists them once they can be read', async () => {
   const page = await openCreate('videoFilms=1&canvasProjects=1')
   try {
@@ -4624,9 +4626,20 @@ test('the unread films note offers a reread that lists them once they can be rea
     await canvas.evaluate(() => { window.v2Test.fail = 'listCanvasProjects' })
     await canvas.getByTestId('nav-chat').click()
     await canvas.getByTestId('create-item-video-fixture-film-cat').waitFor()
-    await canvas.getByTestId('create-list-note').waitFor()
-    assert.equal(await canvas.getByTestId('create-list-note-retry').count(), 0)
+    const retry = canvas.getByTestId('create-list-note-retry')
+    await retry.waitFor()
+    assert.equal(await retry.textContent(), '重新读取')
+    assert.deepEqual(await canvas.getByTestId('create-list-note').allTextContents(), ['画布项目读取失败'])
+    // 还读不出来：照旧那一行字，按钮还在。
+    const before = await canvas.evaluate(() => window.v2Test.calls.filter((call) => call.method === 'listCanvasProjects').length)
+    await retry.click()
+    await canvas.waitForFunction((count) => window.v2Test.calls.filter((call) => call.method === 'listCanvasProjects').length > count && document.querySelector('[data-testid="create-list-note-retry"]'), before)
+    assert.deepEqual(await canvas.getByTestId('create-list-note').allTextContents(), ['画布项目读取失败'])
+    assert.equal(await canvas.getByTestId('create-item-canvas-fixture-canvas-poster').count(), 0)
     await canvas.evaluate(() => { window.v2Test.fail = '' })
+    await canvas.getByTestId('create-list-note-retry').click()
+    await canvas.getByTestId('create-item-canvas-fixture-canvas-poster').waitFor()
+    await canvas.getByTestId('create-list-note').waitFor({ state: 'detached' })
     await clean(canvas)
   } finally { await canvas.close() }
 })
@@ -4708,6 +4721,29 @@ test('a joined film says so first in the column, where the narrow column no long
     await expect(row).toHaveText('橘猫回家已合成 · 2 个镜头')
     assert.equal(await row.locator('.chat-conversation-text > span').evaluate((line) => line.scrollWidth <= line.clientWidth), true)
     await expect(page.getByTestId('create-item-video-fixture-film-sea')).toHaveText('海边那条尚未编写分镜')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 创作界面走查第 8 条：右边那一列原来随「重新生成」「生成」的字变宽变窄，两张卡的输入框一宽一窄，「结尾剪掉」单独掉到下一行。
+test('shot cards keep their text boxes equally wide whether the shot has a clip or not, with the length pickers on one line', async () => {
+  const page = await openCreate('library=1&videoFilms=library')
+  try {
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('create-item-video-fixture-film-cat').click()
+    await page.getByTestId('video-shot-prompt-1').waitFor()
+    for (const [width, height] of [[1280, 820], [1100, 680]]) {
+      await page.setViewportSize({ width, height })
+      const shots = await page.locator('.video-studio-shot').evaluateAll((items) => items.map((item) => ({
+        clip: Boolean(item.querySelector('button.video-studio-thumb')),
+        right: Math.round(item.querySelector('textarea').getBoundingClientRect().right),
+        lines: new Set([...item.querySelectorAll('.video-studio-shot-length .xm-field')].map((field) => Math.round(field.getBoundingClientRect().top))).size,
+      })))
+      // 第一镜用着作品库里的一段（有「重新生成」和剪头剪尾），第二镜还没有。
+      assert.deepEqual(shots.map((shot) => shot.clip), [true, false], `${width}`)
+      assert.equal(shots[0].right, shots[1].right, `${width}: ${JSON.stringify(shots)}`)
+      assert.deepEqual(shots.map((shot) => shot.lines), [1, 1], `${width}`)
+    }
     await clean(page)
   } finally { await page.close() }
 })
@@ -4923,16 +4959,16 @@ test('the new canvas button makes a blank canvas project and opens the canvas wi
     await clean(stay)
   } finally { await stay.close() }
 
-  // 一个画布项目都没有，筛「画布」：说「暂无画布项目。」，下面一颗「新建画布」；别的类空着照旧说「该分类下暂无内容。」。
+  // 一个画布项目都没有，筛「画布」：说「暂无画布项目。」并引导点顶栏唯一一颗「新建画布」（不再重复冒出第二颗按钮）；别的类空着照旧说「该分类下暂无内容。」。
   const empty = await openCreate()
   try {
     await empty.getByTestId('nav-chat').click()
     await empty.getByTestId('chat-empty').waitFor()
     await empty.getByTestId('create-filter-canvas').click()
     assert.equal(await empty.getByTestId('chat-conversation-empty').textContent(), '暂无画布项目。')
-    const again = empty.getByTestId('create-empty-new-canvas')
-    assert.equal((await again.textContent()).trim(), '新建画布')
-    await again.click()
+    assert.equal(await empty.getByTestId('create-empty-new-canvas').count(), 0)
+    assert.equal(await empty.locator('.chat-conversations button', { hasText: '新建画布' }).count(), 1)
+    await empty.getByTestId('create-new-canvas').click()
     await empty.getByTestId('create-item-canvas-fixture-canvas-blank-1').waitFor()
     assert.deepEqual(await fixtureCalls(empty, 'openCanvasProject'), [['fixture-canvas-blank-1']])
     await empty.getByTestId('create-filter-chat').click()
@@ -5144,8 +5180,11 @@ test('switching between the three start modes or typing moves neither the cards 
     await page.getByTestId('chat-start-mode-image').click()
     await page.getByTestId('chat-image-size').waitFor()
     assert.deepEqual(await layout(), text, 'image')
-    // 例句是问答，出图时不露，也点不到、读屏软件读不到。
-    assert.equal(await page.getByTestId('chat-example-1').isVisible(), false)
+    // 出图时换成出图的例句（走查第 4 条「两档例句」），问答那组不在了，点不到、读屏软件也读不到；三档都排两行，所以上面的卡不挪。
+    const examples = page.getByTestId('chat-empty').locator('.chat-empty-examples').getByRole('button')
+    assert.equal(await page.getByTestId('chat-example-1').textContent(), '咖啡店新品海报，暖色调')
+    assert.equal(await page.getByTestId('chat-example-1').isVisible(), true)
+    assert.equal(await examples.count(), 6)
     assert.equal(await page.getByTestId('chat-empty').getByRole('button', { name: '帮我把这段话改得更通顺' }).count(), 0)
     // 几项选择跟输入框在同一行。
     const sameRow = (testId) => page.evaluate((id) => {
@@ -5158,6 +5197,9 @@ test('switching between the three start modes or typing moves neither the cards 
     await page.getByTestId('chat-video-aspect').waitFor()
     assert.deepEqual(await layout(), text, 'video')
     assert.equal(await sameRow('chat-video-seconds'), true)
+    assert.equal(await page.getByTestId('chat-example-1').textContent(), '橘猫在窗台伸懒腰，镜头缓慢推近')
+    assert.equal(await page.getByTestId('chat-example-1').isVisible(), true)
+    assert.equal(await examples.count(), 6)
     await page.getByTestId('chat-start-mode-text').click()
     await page.getByTestId('chat-example-1').waitFor()
     assert.deepEqual(await layout(), text, 'back to text')
@@ -5471,7 +5513,7 @@ test('a video opened from the library plays in the page, leads back to its film 
     const detail = page.getByTestId('create-library-detail')
     await detail.getByRole('heading', { name: '橘猫回家', exact: true }).waitFor()
     await detail.getByText('出自视频「橘猫回家」 · 今天 11:15 · 1280 × 720', { exact: true }).waitFor()
-    assert.deepEqual(await detail.locator('footer').getByRole('button').allTextContents(), ['添加到视频', '另存视频', '用播放器打开'])
+    assert.deepEqual(await detail.locator('footer').getByRole('button').allTextContents(), ['添加到视频', '添加到画布', '另存视频', '用播放器打开'])
     await detail.getByTestId('create-library-save-video').click()
     await waitForToast(page, '视频已保存')
     // 另存时先填好的文件名是那条视频的名字。
@@ -5870,7 +5912,7 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
     // 「变清晰」（全面方案第 26 件）跟在「添加到画布」后面。
     assert.deepEqual(await page.locator('.chat-asset-actions').first().locator('button').evaluateAll((buttons) => buttons.map((button) => button.getAttribute('data-testid').replace(/^(chat-message-(?:retry|delete))-.+$/, '$1'))),
       ['chat-asset-reuse', 'chat-asset-animate', 'chat-asset-canvas', 'chat-asset-upscale-button', 'chat-asset-copy', 'chat-asset-save', 'chat-asset-menu', 'chat-message-retry', 'chat-message-delete'])
-    assert.deepEqual(await fixtureCalls(page, 'addImageToCanvasProject'), [])
+    assert.deepEqual(await fixtureCalls(page, 'addMediaToCanvasProject'), [])
 
     // 菜单：标题、「新建画布项目」、左边那一列里的画布项目和各自什么时候改的。
     await add.click()
@@ -5879,11 +5921,11 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
     await menu.getByText('选择要添加到的画布项目', { exact: true }).waitFor()
     assert.deepEqual(await menu.getByRole('menuitem').allTextContents(), ['新建画布项目', '双 11 主图今天 10:00 修改', '门店海报11 月 11 日 12:00 修改'])
 
-    // 选了现成的项目：只交图片编号和项目编号；提示上带「打开画布」，点了把画布开在那个项目上。
+    // 选了现成的项目：只交媒体类型、素材编号和项目编号；提示上带「打开画布」，点了把画布开在那个项目上。
     await page.getByTestId('chat-asset-canvas-fixture-canvas-poster').click()
     const toasts = page.locator('.xm-toasts').getByRole('status')
     await toasts.getByText('已添加到画布项目「双 11 主图」的素材库', { exact: true }).waitFor()
-    assert.deepEqual(await fixtureCalls(page, 'addImageToCanvasProject'), [[{ assetId: generated, projectId: 'fixture-canvas-poster' }]])
+    assert.deepEqual(await fixtureCalls(page, 'addMediaToCanvasProject'), [[{ mediaType: 'image', assetId: generated, projectId: 'fixture-canvas-poster' }]])
     assert.deepEqual(await fixtureCalls(page, 'openCanvasProject'), [])
     await toasts.getByRole('button', { name: '打开画布', exact: true }).click()
     await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'openCanvasProject'))
@@ -5894,7 +5936,7 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
     await add.click()
     await page.getByTestId('chat-asset-canvas-new').click()
     await toasts.getByText('已新建画布项目「一只橘猫坐在窗台上，午后阳光，水彩风格」，并将此图添加到其素材库', { exact: true }).waitFor()
-    assert.deepEqual((await fixtureCalls(page, 'addImageToCanvasProject')).at(-1), [{ assetId: generated, newProjectName: '一只橘猫坐在窗台上，午后阳光，水彩风格' }])
+    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'image', assetId: generated, newProjectName: '一只橘猫坐在窗台上，午后阳光，水彩风格' }])
     await page.getByTestId('create-item-canvas-fixture-canvas-new-3').waitFor()
     assert.equal(await page.getByTestId('create-item-canvas-fixture-canvas-new-3').textContent(), '一只橘猫坐在窗台上，午后阳光，水彩风格画布项目')
     // 菜单里也跟着多一项。
@@ -5903,7 +5945,7 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
     await page.keyboard.press('Escape')
 
     // 没添加成：主进程说的中文原话上屏；说的是英文（系统的报错）就换成兜底句。
-    await page.evaluate(() => { window.v2Test.fail = 'addImageToCanvasProject'; window.v2Test.failMessage = '该画布项目的工作文件夹当前无法访问，图片未添加。' })
+    await page.evaluate(() => { window.v2Test.fail = 'addMediaToCanvasProject'; window.v2Test.failMessage = '该画布项目的工作文件夹当前无法访问，图片未添加。' })
     await add.click()
     await page.getByTestId('chat-asset-canvas-fixture-canvas-old').click()
     await toasts.getByText('该画布项目的工作文件夹当前无法访问，图片未添加。', { exact: true }).waitFor()
@@ -5926,13 +5968,13 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
     await menu.waitFor()
     await page.getByTestId('create-library-canvas-fixture-canvas-old').click()
     await toasts.getByText('已添加到画布项目「门店海报」的素材库', { exact: true }).waitFor()
-    assert.deepEqual((await fixtureCalls(page, 'addImageToCanvasProject')).at(-1), [{ assetId: libraryPoster, projectId: 'fixture-canvas-old' }])
+    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'image', assetId: libraryPoster, projectId: 'fixture-canvas-old' }])
     assert.equal(await detail.count(), 1)
     // 新建时的名字取这张图记着的那句描述。
     await addFromLibrary.click()
     await page.getByTestId('create-library-canvas-new').click()
     await toasts.getByText('已新建画布项目「双 11 促销海报，红金配色」，并将此图添加到其素材库', { exact: true }).waitFor()
-    assert.deepEqual((await fixtureCalls(page, 'addImageToCanvasProject')).at(-1), [{ assetId: libraryPoster, newProjectName: '双 11 促销海报，红金配色' }])
+    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'image', assetId: libraryPoster, newProjectName: '双 11 促销海报，红金配色' }])
     await page.keyboard.press('Escape')
     await detail.waitFor({ state: 'detached' })
     // 小框开着时右下角的提示在弹窗后面、点不到（「添加到视频」的「查看」也一样）；提示带按钮不会自己消失，
@@ -5942,17 +5984,67 @@ test('a picture is added to a canvas project the user picks, or to a new one, fr
     await page.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'openCanvasProject').length > count, openedBefore)
     assert.match((await fixtureCalls(page, 'openCanvasProject')).at(-1)[0], /^fixture-canvas-new-\d+$/)
 
-    // 没记着描述的图：新项目叫「未命名项目」。视频下面没有这个按钮。
+    // 没记着描述的图：新项目叫「未命名项目」。
     await pane.getByTestId(`create-library-item-${libraryCat}`).click()
     await detail.getByTestId('create-library-canvas').click()
     await page.getByTestId('create-library-canvas-new').click()
     await toasts.getByText('已新建画布项目「未命名项目」，并将此图添加到其素材库', { exact: true }).waitFor()
-    assert.deepEqual((await fixtureCalls(page, 'addImageToCanvasProject')).at(-1), [{ assetId: libraryCat, newProjectName: '未命名项目' }])
+    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'image', assetId: libraryCat, newProjectName: '未命名项目' }])
     await page.keyboard.press('Escape')
     await detail.waitFor({ state: 'detached' })
+
+    // Phase 4：作品库里的视频同样支持「添加到画布」，走 mediaType='video' 且 Toast 带「打开画布」。
     await pane.getByTestId(`create-library-item-${libraryClip}`).click()
     await detail.getByTestId('create-library-save-video').waitFor()
-    assert.equal(await detail.getByTestId('create-library-canvas').count(), 0)
+    const addVideoFromLibrary = detail.getByTestId('create-library-canvas')
+    await addVideoFromLibrary.waitFor()
+    assert.equal(await addVideoFromLibrary.getAttribute('title'), '将此视频添加到画布项目的素材库')
+    await addVideoFromLibrary.click()
+    await page.getByTestId('create-library-canvas-fixture-canvas-poster').click()
+    await toasts.getByText('已添加到画布项目「双 11 主图」的素材库', { exact: true }).waitFor()
+    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'video', assetId: libraryClip, projectId: 'fixture-canvas-poster' }])
+    await page.keyboard.press('Escape')
+    await detail.waitFor({ state: 'detached' })
+    const openedBeforeVideoToast = (await fixtureCalls(page, 'openCanvasProject')).length
+    await toasts.filter({ hasText: '已添加到画布项目「双 11 主图」的素材库' }).getByRole('button', { name: '打开画布', exact: true }).click()
+    await page.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'openCanvasProject').length > count, openedBeforeVideoToast)
+    assert.equal((await fixtureCalls(page, 'openCanvasProject')).at(-1)[0], 'fixture-canvas-poster')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('Phase 4: chat video adds to canvas and video project opens losslessly in unified studio with 5A fallback', async () => {
+  const page = await openCreate('videoFilms=library&chatVideo=1&canvasProjects=1')
+  try {
+    await page.getByTestId('nav-chat').click()
+    await page.waitForFunction(() => document.querySelector('[data-testid=chat-model]')?.dataset.preparing === 'false')
+    await page.getByTestId('chat-mode').getByRole('button', { name: '视频生成', exact: true }).click()
+    await page.waitForFunction(() => document.querySelector('[data-testid=chat-model]')?.dataset.model === 'grok-imagine-video-1.5')
+    await makeChatVideo(page, '雨夜街头霓虹')
+    const chatVideoAssetId = (await fixtureCalls(page, 'generateAiVideo')).at(-1)[0].requestId.replace(/[^A-Za-z0-9_-]/g, '').padEnd(43, 'c').slice(0, 43)
+    const addChatVideo = page.getByTestId('chat-video-canvas')
+    await addChatVideo.waitFor()
+    assert.equal(await addChatVideo.getAttribute('title'), '将此视频添加到画布项目的素材库')
+    await addChatVideo.click()
+    await page.getByTestId('chat-video-canvas-new').click()
+    const toasts = page.locator('.xm-toasts').getByRole('status')
+    await toasts.getByText('已新建画布项目「雨夜街头霓虹」，并将此视频添加到其素材库', { exact: true }).waitFor()
+    assert.deepEqual((await fixtureCalls(page, 'addMediaToCanvasProject')).at(-1), [{ mediaType: 'video', assetId: chatVideoAssetId, newProjectName: '雨夜街头霓虹' }])
+
+    // 决策 5A：视频项目顶栏提供「在创作工坊中打开」，无损转入统一创作工坊且保留原视频工程不删不改。
+    await page.getByTestId('create-item-video-fixture-film-cat').click()
+    await page.getByTestId('create-video-pane').waitFor()
+    const openInStudio = page.getByTestId('create-video-open-canvas')
+    await openInStudio.waitFor()
+    assert.equal((await openInStudio.textContent()).trim(), '在创作工坊中打开')
+    await openInStudio.click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'openVideoProjectInCanvas'))
+    const [handoffCall] = (await fixtureCalls(page, 'openVideoProjectInCanvas')).at(-1)
+    assert.equal(handoffCall.projectKey, 'fixture-film-cat')
+    assert.equal(handoffCall.name, '橘猫回家')
+    assert.ok(Array.isArray(handoffCall.project.shots) && handoffCall.project.shots.length > 0)
+    assert.equal(await page.getByTestId('create-video-name').textContent(), '橘猫回家')
+    await page.getByTestId('create-item-video-fixture-film-cat').waitFor()
     await clean(page)
   } finally { await page.close() }
 })
@@ -6464,7 +6556,7 @@ async function startHeldChatImage(page) {
   await page.getByTestId('chat-send').click()
   await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'generateAiImage'))
 }
-const chatImageSwitchWarning = '对话正在生成图片，切换账号将中止生成，可能已产生扣费。'
+const chatImageSwitchWarning = '创作页正在生成图片。切换账号后，已发出的图片仍可能计费，生成完成后将存入原账号的作品库。'
 async function switchCalls(page) { return page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'switchSavedAccount').length) }
 
 test('switching accounts while the chat page draws an image asks first; waiting keeps the account and a finished image no longer asks (D44)', async () => {
@@ -6565,7 +6657,7 @@ test('the logout prompt says the chat image stops while one is drawing, from eit
       await page.waitForFunction(() => document.querySelector('[data-testid=page-chat] .chat-generating') === null)
       dialog = await logoutDialog()
       await dialog.getByText('已配置的工具将保留。', { exact: true }).waitFor()
-      await expect(dialog).not.toContainText('对话正在生成图片')
+      await expect(dialog).not.toContainText('创作页正在生成图片')
       await dialog.getByRole('button', { name: '退出登录', exact: true }).click()
       await page.getByTestId('welcome-login').waitFor()
       await clean(page)
@@ -8558,21 +8650,21 @@ test('an unreadable announcement collection offers both a retry and the allowlis
     await page.getByTestId('announcement-open').click()
     const popover = page.getByTestId('announcement-popover')
     const popoverAlert = popover.getByRole('alert')
-    await popoverAlert.getByText('公告加载失败，请点击「重新读取」，或前往官网查看。', { exact: true }).waitFor()
-    await popoverAlert.getByRole('button', { name: '重新读取', exact: true }).waitFor()
+    await popoverAlert.getByText('公告加载失败，请点击「刷新」，或前往官网查看。', { exact: true }).waitFor()
+    await popoverAlert.getByRole('button', { name: '刷新', exact: true }).waitFor()
     const openedSites = () => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'openExternal').map((entry) => entry.args[0]))
     await popoverAlert.getByTestId('announcement-open-site').click()
     await expect.poll(openedSites).toEqual(['https://xm.solov.cc'])
-    // 小框里点「重新读取」读好了，进大框；大框里再读一次又读不出来，官网按钮也在。
+    // 小框里点「刷新」读好了，进大框；大框里再读一次又读不出来，官网按钮也在。
     await page.evaluate(() => window.v2Test.setNotice(null))
-    await popoverAlert.getByRole('button', { name: '重新读取', exact: true }).click()
+    await popoverAlert.getByRole('button', { name: '刷新', exact: true }).click()
     await popover.getByTestId('announcement-list').getByRole('button', { name: /^图片模型上线/ }).click()
     const dialog = page.getByRole('dialog', { name: '公告', exact: true })
     await dialog.getByRole('button', { name: '返回列表' }).click()
     await page.evaluate((notice) => window.v2Test.setNotice(notice), unreadable)
-    await dialog.getByRole('button', { name: '重新读取', exact: true }).click()
+    await dialog.getByRole('button', { name: '刷新', exact: true }).click()
     const dialogAlert = dialog.getByRole('alert')
-    await dialogAlert.getByText('公告加载失败，请点击「重新读取」，或前往官网查看。', { exact: true }).waitFor()
+    await dialogAlert.getByText('公告加载失败，请点击「刷新」，或前往官网查看。', { exact: true }).waitFor()
     await dialogAlert.getByTestId('announcement-open-site').click()
     await expect.poll(openedSites).toEqual(['https://xm.solov.cc', 'https://xm.solov.cc'])
     await clean(page)
@@ -9295,11 +9387,12 @@ test('a new timeline entry shows up with the next balance refresh without anothe
   } finally { await page.close() }
 })
 
-test('recharge activity card lists bonus tiers and an activity bar stays on top after it is dismissed', async () => {
+test('recharge activity card lists bonus tiers and dismissing clears its activity bar and bell unread dot', async () => {
   // 公告里的截止按北京时间算（时间数字格式 N-5）。钉在洛杉矶，看不是北京时间的电脑上补不补「（北京时间）」。
   const page = await open('', true, () => { document.hasFocus = () => true }, 'America/Los_Angeles')
   try {
     await page.getByTestId('tool-row-codex').waitFor()
+    const bellDot = page.getByTestId('announcement-open').locator('.v2-unread')
     await page.evaluate(() => {
       const hour = 60 * 60 * 1000
       const recharge = { id: `newapi-${'e'.repeat(64)}`, type: 'ongoing', publishedAt: new Date(Date.now() - hour).toISOString(), extra: '活动截止：2026-09-20 23:59', content: '**国庆礼遇 · 中秋同庆｜充值满赠**\nxm.solov.cc · 单笔充值最高送 100%' }
@@ -9309,6 +9402,7 @@ test('recharge activity card lists bonus tiers and an activity bar stays on top 
     await page.clock.fastForward(60_000)
     const card = page.getByTestId('announcement-promo-card')
     await card.waitFor()
+    await bellDot.waitFor()
     await card.getByTestId('announcement-promo-tier-4000').waitFor()
     assert.equal(await card.getByTestId('announcement-promo-tier-10').count(), 0)
     assert.equal((await card.textContent()).includes('solov'), false)
@@ -9317,13 +9411,28 @@ test('recharge activity card lists bonus tiers and an activity bar stays on top 
     // 大卡片在说活动时，首页不挂活动条，也不再出灰条。
     assert.equal(await page.getByTestId('announcement-promo-bar').count(), 0)
     assert.equal(await page.getByTestId('announcement-banner').count(), 0)
+    // 点「不再提醒此活动」后，该充值活动同步从活动条移除，只剩未处理的邀请活动。
     await card.getByTestId('announcement-promo-dismiss').click()
     const bar = page.getByTestId('announcement-promo-bar')
     await bar.waitFor()
-    assert.deepEqual(await bar.locator('.v2-promo-bar-item').allTextContents(), ['充值满赠9月20日（北京时间）截止，还剩 8 天', '邀请有礼'])
+    assert.deepEqual(await bar.locator('.v2-promo-bar-item').allTextContents(), ['邀请有礼'])
     await page.getByTestId('announcement-promo-bar-close').click()
     await bar.waitFor({ state: 'hidden' })
+    await bellDot.waitFor({ state: 'hidden' })
     assert.equal(await card.count(), 0)
+    // 单条充值活动点「不再提醒此活动」：卡片与活动条一并消除，铃铛红点彻底熄灭。
+    await page.evaluate(() => {
+      const hour = 60 * 60 * 1000
+      const solo = { id: `newapi-${'9'.repeat(64)}`, type: 'ongoing', publishedAt: new Date(Date.now() - hour).toISOString(), extra: '活动截止：2026-09-20 23:59', content: '**周年充值满赠**\n单笔充值最高送 100%' }
+      window.v2Test.setNotice({ id: 'newapi-promo-solo', text: '', bulletins: [solo] })
+    })
+    await page.clock.fastForward(60_000)
+    await card.waitFor()
+    await bellDot.waitFor()
+    await card.getByTestId('announcement-promo-dismiss').click()
+    await card.waitFor({ state: 'hidden' })
+    await bellDot.waitFor({ state: 'hidden' })
+    assert.equal(await page.getByTestId('announcement-promo-bar').count(), 0)
     await clean(page)
   } finally { await page.close() }
 })
@@ -9345,7 +9454,7 @@ test('NewAPI read states survive collection updates and stay isolated between ac
     await list.getByRole('button', { name: '第二条 未读' }).click()
     await dialog.getByRole('button', { name: '返回列表' }).click()
     await page.evaluate((notice) => window.v2Test.setNotice(notice), makeNotice('更新后的内容'))
-    await dialog.getByRole('button', { name: '重新读取' }).click()
+    await dialog.getByRole('button', { name: '刷新' }).click()
     await list.getByRole('button', { name: '第一条 未读' }).waitFor()
     assert.deepEqual(await list.locator('.v2-announcement-read-state').allTextContents(), ['未读', '已读'])
     await dialog.getByRole('button', { name: '关闭', exact: true }).click()
@@ -9631,8 +9740,8 @@ test('Sub2API announcements keep server-read and empty states and recover from r
       }
       assert.deepEqual(await page.evaluate(() => window.v2Test.calls.filter((call) => call.method === 'markAccountNoticeRead')), [])
       await page.evaluate(() => { window.v2Test.fail = 'getAccountNotice' })
-      // 看过一条的还在大框里，用底下的「重新读取」；小框没有这个键，收起再打开就会重新读，读坏了小框里才给「重新读取」。
-      if (query.includes('noticesRead')) await dialog.getByRole('button', { name: '重新读取' }).click()
+      // 看过一条的还在大框里，用底下的「刷新」；小框没有这个键，收起再打开就会重新读，读坏了小框里才给「刷新」。
+      if (query.includes('noticesRead')) await dialog.getByRole('button', { name: '刷新' }).click()
       else {
         await page.getByTestId('announcement-open').click()
         await dialog.waitFor({ state: 'hidden' })
@@ -9641,7 +9750,7 @@ test('Sub2API announcements keep server-read and empty states and recover from r
       await dialog.getByRole('alert').getByText('公告加载失败，请稍后点击铃铛图标重试。').waitFor()
       assert.equal(await page.getByText('本地测试操作失败').count(), 0)
       await page.evaluate(() => { window.v2Test.fail = '' })
-      await dialog.getByRole('button', { name: '重新读取' }).click()
+      await dialog.getByRole('button', { name: '刷新' }).click()
       await dialog.getByText(query.includes('noticeEmpty') ? '暂无公告' : '服务通知', { exact: true }).waitFor()
       await clean(page)
     } finally { await page.close() }
@@ -9998,11 +10107,35 @@ test('Sub2API keeps fractional key limits and changing its password returns to l
     await page.getByTestId('account-security-password').click()
     await page.getByLabel('原密码', { exact: true }).fill('old-test-password')
     await page.getByLabel('新密码', { exact: true }).fill('long-new-test-password-for-sub2api')
-    await page.getByLabel('再次输入', { exact: true }).fill('long-new-test-password-for-sub2api')
+    await page.getByLabel('确认新密码', { exact: true }).fill('long-new-test-password-for-sub2api')
+    const callsBeforePasswordChange = await page.evaluate(() => window.v2Test.calls.length)
     await page.getByRole('button', { name: '保存新密码', exact: true }).click()
     await page.getByTestId('welcome-login').waitFor()
-    await page.getByText('当前登录已结束，请重新登录。', { exact: true }).waitFor()
+    await waitForToast(page, '密码已修改，请用新密码重新登录')
+    await assertNoToast(page, '当前登录已结束，请重新登录。')
+    const callsAfterPasswordChange = await page.evaluate((start) => window.v2Test.calls.slice(start).map((entry) => entry.method), callsBeforePasswordChange)
+    assert.equal(callsAfterPasswordChange.includes('getAccountProfile'), false)
+    assert.equal(callsAfterPasswordChange.includes('getAccountBalance'), false)
     assert.equal(await page.getByTestId('account-overview-balance').count(), 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('NewAPI changing its password stays signed in without warning that the login ended', async () => {
+  const page = await open()
+  try {
+    await page.getByTestId('tool-row-codex').waitFor()
+    await page.getByTestId('sidebar-account-open').click()
+    await page.getByTestId('account-overview-balance').waitFor()
+    await page.getByTestId('account-tabs').getByRole('tab', { name: '账号安全', exact: true }).click()
+    await page.getByTestId('account-security-password').click()
+    await page.getByLabel('原密码', { exact: true }).fill('old-test-pw')
+    await page.getByLabel('新密码', { exact: true }).fill('new-test-pw-123')
+    await page.getByLabel('确认新密码', { exact: true }).fill('new-test-pw-123')
+    await page.getByRole('button', { name: '保存新密码', exact: true }).click()
+    await waitForToast(page, '密码已修改，本机保持登录')
+    await assertNoToast(page, '当前登录已结束，请重新登录。')
+    assert.equal(await page.getByTestId('welcome-login').count(), 0)
     await clean(page)
   } finally { await page.close() }
 })
@@ -10179,8 +10312,8 @@ async function openConfigAdvanced(page) {
 
 const defaultModelCases = [
   { tool: 'claude', provider: 'claude', model: 'claude-opus-5-5' },
-  { tool: 'codex', provider: 'codex', model: 'gpt-6-astra' },
-  { tool: 'codexDesktop', provider: 'codex', model: 'gpt-6-astra' },
+  { tool: 'codex', provider: 'codex', model: 'gpt-6.3-astra' },
+  { tool: 'codexDesktop', provider: 'codex', model: 'gpt-6.3-astra' },
   { tool: 'grok', provider: 'grok', model: 'grok-4.6' },
 ]
 // 没登录时欢迎页挡在前面（本机有 Key 也一样）。配好模型的工具走完使用步骤进首页再开配置；
@@ -10455,7 +10588,7 @@ test('configuration lists the current key models on open without changing the se
     await model.locator('option[value="gpt-6-astra"]').waitFor({ state: 'attached' })
     await expect(page.getByTestId('tool-detect-models')).toBeEnabled()
     assert.equal(await model.inputValue(), 'fixture-model')
-    assert.deepEqual(await model.locator('option').evaluateAll((options) => options.map((option) => option.value)), ['codex-auto-review', 'gpt-6-astra', 'fixture-model'])
+    assert.deepEqual(await model.locator('option').evaluateAll((options) => options.map((option) => option.value)), ['codex-auto-review', 'gpt-6-astra', 'gpt-6.3-astra', 'fixture-model'])
     const calls = await page.evaluate((from) => window.v2Test.calls.slice(from), start)
     const reads = calls.filter((entry) => entry.method === 'listConfiguredModels').map((entry) => entry.args)
     assert.ok(reads.length >= 1)
@@ -11566,8 +11699,8 @@ test('a handed-off uninstall whose rescan failed still reports the failure (know
 })
 
 // 功能 N2 扩展：自检原来只测 Claude Code，另外三个工具配错了只能自己猜。
-test('the connection self-check reports every CLI on its own, and an unconfigured tool is not a failure', async () => {
-  const page = await open()
+test('the connection self-check reports every installed CLI on its own, and an unconfigured tool is not a failure', async () => {
+  const page = await open('allInstalled=1')
   try {
     await page.getByTestId('nav-health').click()
     const run = page.getByTestId('health-connection-run')
@@ -11606,6 +11739,19 @@ test('the connection self-check reports every CLI on its own, and an unconfigure
     // 已下线的 Gemini CLI 不再自检，也不占一行。
     assert.equal(order.includes('gemini'), false)
     await expect(run).toHaveText('再测一次')
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the connection self-check skips uninstalled CLI tools instead of reporting unconfigured noise', async () => {
+  const page = await open()
+  try {
+    await page.getByTestId('nav-health').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'scanSystem'))
+    await page.getByTestId('health-connection-run').click()
+    await page.getByTestId('health-connection-result-claude').waitFor()
+    await page.getByTestId('health-connection-result-codex').waitFor()
+    assert.equal(await page.getByTestId('health-connection-result-grok').count(), 0)
     await clean(page)
   } finally { await page.close() }
 })
@@ -11694,7 +11840,7 @@ test('the paid Codex check stays hidden when Codex is not installed', async () =
 })
 
 test('a self-check failure is attributed per tool and never takes the other tools down with it', async () => {
-  const page = await open('connectionFailure=1&connectionUnavailable=1')
+  const page = await open('allInstalled=1&connectionFailure=1&connectionUnavailable=1')
   try {
     await page.getByTestId('nav-health').click()
     await page.getByTestId('health-connection-run').click()
@@ -13361,7 +13507,6 @@ test('the status bar says whether the environment is fine and follows the latest
   const unchecked = await open()
   try {
     const environment = unchecked.getByTestId('statusbar-environment')
-    // 开机没跑检查：灰点，不猜。
     assert.equal(await environment.textContent(), '环境待检测')
     assert.equal(await environment.locator('.v2-dot').getAttribute('class'), 'v2-dot')
     await environment.click()

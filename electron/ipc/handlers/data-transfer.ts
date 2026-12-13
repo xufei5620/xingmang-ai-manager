@@ -186,6 +186,9 @@ export function registerDataTransferHandlers(ctx: IpcHandlerContext): void {
     }
     if (result.status === 'no-space') return result
     if (result.metadataFailed) options.runtimeLog.log('warn', 'data-transfer', 'works.import.metadata-failed', '作品已导入，名字、标签没带上')
+    if (result.added > 0 || (result.canvasProjects?.added ?? 0) > 0) {
+      options.notifyAiAssetsChanged?.({ mediaType: 'all', reason: 'imported' })
+    }
     return {
       status: 'done',
       added: result.added,

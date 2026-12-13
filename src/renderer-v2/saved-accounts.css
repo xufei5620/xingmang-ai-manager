@@ -1,0 +1,38 @@
+/* 切换账号弹窗：在矮屏视口下保持「添加另一个账号」始终粘附在弹窗可视底边，避免被长列表或「同步到工具」挤出可视区。 */
+.v2-saved-accounts.is-dialog {
+  display: flex;
+  flex-direction: column;
+}
+.v2-saved-accounts.is-dialog .v2-saved-accounts-lead {
+  margin: 0 0 8px;
+  line-height: 1.5;
+}
+.v2-saved-accounts.is-dialog .v2-business-account-sync {
+  margin: 8px 0 4px;
+  padding: 10px 0 4px;
+}
+.v2-saved-accounts.is-dialog .v2-business-account-sync > p {
+  margin: 4px 0;
+  line-height: 1.5;
+}
+.v2-saved-accounts.is-dialog .v2-business-account-sync .xm-field {
+  padding: 6px 0;
+  gap: 2px 12px;
+  scroll-margin-bottom: 64px;
+}
+.v2-saved-accounts .v2-business-account-sync .xm-field > .xm-checkbox {
+  align-self: center;
+  justify-self: end;
+}
+.v2-saved-accounts-foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  margin-top: 8px;
+  padding: 12px 0 6px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-dialog-background);
+  box-shadow: 0 6px 0 var(--surface-dialog-background);
+}

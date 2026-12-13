@@ -82,6 +82,24 @@ test('Button preserves submit semantics, loading and password feedback associati
     const password = page.getByTestId('gallery-password');
     assert.equal(await password.getAttribute('aria-invalid'), 'true');
     assert.equal(await password.evaluate(el => document.getElementById(el.getAttribute('aria-describedby')).textContent), '请检查密码');
+    // The plain input rule (input:not([type=checkbox])) is more specific than a bare .has-error, so the red
+    // border never showed and only the text under the field said which one was wrong. Hover and focus keep it red.
+    const badBorder = () => password.evaluate(el => {
+      const probe = document.createElement('i');
+      probe.style.color = 'var(--bad)';
+      el.parentElement.append(probe);
+      const bad = getComputedStyle(probe).color;
+      probe.remove();
+      return { border: getComputedStyle(el).borderTopColor, bad };
+    });
+    let colors = await badBorder();
+    assert.equal(colors.border, colors.bad);
+    await password.hover();
+    colors = await badBorder();
+    assert.equal(colors.border, colors.bad);
+    await password.focus();
+    colors = await badBorder();
+    assert.equal(colors.border, colors.bad);
     await page.getByRole('button', { name: '显示密码' }).click();
     assert.equal(await password.getAttribute('type'), 'text');
     assert.equal(await password.inputValue(), 'draft-secret');

@@ -1,7 +1,12 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
 
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+
 const {
+  codexPersistentProbeModel, extraProbePasses, probeResultLabel,
   structuredOutputProbeSettings, structuredOutputProbeArgv, classifyStructuredOutputProbe, structuredOutputSummaryLines,
   probedSites, UNPROBED_SITES, resolveProbeKey, PROVIDER_KEY_VARIABLES, classifyProbe, claudeStreamEvidence, displayOutput, summarize, redact, probeRunners, codexProbeConfigText, pinnedProviders,
   PROBED_PROVIDERS, KEY_VARIABLE,
@@ -304,4 +309,51 @@ test('the structured-output section names the fix and is left out when Claude wa
   // whether the relay takes structured outputs is a property of the relay,
   // not a regression of the pinned version.
   assert.ok(lines.some((line) => line.includes('CLAUDE_CODE_DISABLE_STRUCTURED_OUTPUTS') && line.includes('不让作业变红')))
+})
+
+test('the Codex persistent pass runs on the first menu model of the bundled catalog that offers the level', () => {
+  // persistent goes out as reasoning.effort "disabled" plus a developer
+  // message of its own, so the default-model pass says nothing about whether
+  // the relay and its upstream take it.
+  const bundled = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'bundled-catalog', 'codex-models', 'models.json'), 'utf8'))
+  assert.equal(codexPersistentProbeModel(bundled), 'gpt-6.3-astra')
+  const level = (effort) => ({ effort, description: effort })
+  assert.equal(codexPersistentProbeModel({ models: [
+    { slug: 'gpt-hidden', visibility: 'hide', supported_reasoning_levels: [level('persistent')] },
+    { slug: 'gpt-plain', visibility: 'list', supported_reasoning_levels: [level('xhigh'), level('ultra')] },
+    { slug: 'gpt-long', visibility: 'list', supported_reasoning_levels: [level('xhigh'), level('persistent')] },
+  ] }), 'gpt-long')
+  assert.equal(codexPersistentProbeModel({ models: [{ slug: 'gpt-plain', visibility: 'list', supported_reasoning_levels: [level('xhigh')] }] }), null)
+  assert.equal(codexPersistentProbeModel(null), null)
+  assert.equal(codexPersistentProbeModel({}), null)
+})
+
+test('only Codex gets the extra persistent pass, and only while its catalog offers one', () => {
+  const catalog = { models: [{ slug: 'gpt-long', visibility: 'list', supported_reasoning_levels: [{ effort: 'persistent', description: '' }] }] }
+  assert.deepEqual(extraProbePasses('codex', catalog), [{ model: 'gpt-long', effort: 'persistent', label: '「持续」档 gpt-long' }])
+  assert.deepEqual(extraProbePasses('claude', catalog), [])
+  assert.deepEqual(extraProbePasses('codex', { models: [] }), [])
+})
+
+test('the persistent pass changes nothing in the Codex config but the reasoning level', () => {
+  const regular = codexProbeConfigText('https://relay.invalid/v1', 'gpt-6.3-astra')
+  const persistent = codexProbeConfigText('https://relay.invalid/v1', 'gpt-6.3-astra', 'persistent')
+  assert.match(persistent, /^model_reasoning_effort = "persistent"$/m)
+  assert.equal(persistent.replace('"persistent"', '"xhigh"'), regular)
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-probe-test-'))
+  try {
+    probeRunners.codex.prepare(home, 'https://relay.invalid/v1', 'sk-probe', 'gpt-6.3-astra', 'persistent')
+    assert.equal(fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8'), persistent)
+    probeRunners.codex.prepare(home, 'https://relay.invalid/v1', 'sk-probe', 'gpt-6-astra')
+    assert.match(fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8'), /^model_reasoning_effort = "xhigh"$/m)
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('the job summary names the extra pass a row belongs to', () => {
+  const cliCatalog = { codex: { name: 'Codex' } }
+  assert.equal(probeResultLabel({ provider: 'codex' }, cliCatalog), 'Codex')
+  assert.equal(probeResultLabel({ provider: 'codex', pass: '「持续」档 gpt-6.3-astra' }, cliCatalog), 'Codex（「持续」档 gpt-6.3-astra）')
 })

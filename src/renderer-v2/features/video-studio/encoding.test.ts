@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { chooseVideoStudioEncoding, type VideoStudioAudioCodec, type VideoStudioEncodeProbe, type VideoStudioVideoCodec } from './encoding'
+import {
+  chooseVideoStudioContainerEncoding,
+  chooseVideoStudioEncoding,
+  type VideoStudioAudioCodec,
+  type VideoStudioEncodeProbe,
+  type VideoStudioVideoCodec,
+} from './encoding'
 
 const output = { width: 1280, height: 720, frameRate: 30, sampleRate: 48_000, numberOfChannels: 2 }
 
@@ -57,5 +63,31 @@ describe('video studio encoding', () => {
   it('explains what is missing when nothing can encode', async () => {
     await expect(chooseVideoStudioEncoding(output, false, probe([], []))).rejects.toThrow('本机系统没有可用的视频编码器，无法导出视频')
     await expect(chooseVideoStudioEncoding(output, true, probe(['avc'], []))).rejects.toThrow('本机系统没有可用的音频编码器，无法导出带声音的视频')
+  })
+
+  it('chooses MP4 by default and supports Linux WebM + Opus fallback paths', async () => {
+    // Default keeps MP4.
+    await expect(chooseVideoStudioContainerEncoding(output, true, probe(['avc', 'vp9'], ['aac', 'opus'])))
+      .resolves.toEqual({ container: 'mp4', video: 'avc', audio: 'aac' })
+
+    // Explicit webm forces WebM-compatible codecs (VP9/AV1 + Opus).
+    await expect(chooseVideoStudioContainerEncoding(output, true, probe(['avc', 'vp9'], ['aac', 'opus']), { container: 'webm' }))
+      .resolves.toEqual({ container: 'webm', video: 'vp9', audio: 'opus' })
+
+    // Auto falls back to WebM + Opus when H.264 is unavailable (VP9 + Opus only).
+    await expect(chooseVideoStudioContainerEncoding(output, true, probe(['vp9'], ['opus']), { container: 'auto' }))
+      .resolves.toEqual({ container: 'webm', video: 'vp9', audio: 'opus' })
+
+    // Auto with preferWebmWithoutAac degrades to WebM + Opus on Linux without AAC.
+    await expect(chooseVideoStudioContainerEncoding(output, true, probe(['avc', 'vp9'], ['opus']), {
+      container: 'auto',
+      preferWebmWithoutAac: true,
+    })).resolves.toEqual({ container: 'webm', video: 'vp9', audio: 'opus' })
+
+    // Explicit webm reports missing codecs cleanly.
+    await expect(chooseVideoStudioContainerEncoding(output, false, probe(['avc'], []), { container: 'webm' }))
+      .rejects.toThrow('本机系统没有可用的视频编码器，无法导出视频')
+    await expect(chooseVideoStudioContainerEncoding(output, true, probe(['vp9'], ['aac']), { container: 'webm' }))
+      .rejects.toThrow('本机系统没有可用的音频编码器，无法导出带声音的视频')
   })
 })

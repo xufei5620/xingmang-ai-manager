@@ -50,7 +50,7 @@ export function AssetCategoryManagerDialog(props: AssetCategoryManagerDialogProp
   const pending = operation.pending
   return <AssetCategoryDialogFrame title="管理素材分类" canClose={!reading && operation.canClose} onClose={props.onClose}>
     {props.recoveryNotice}
-    <p>分类只整理你的素材库，不会改动画布内容或原文件。</p>
+    <p>分类仅用于整理您的素材库，不会改动画布内容或原文件。</p>
     {pending && <div className="asset-category-dialog-review" role="status"><strong>上次分类操作尚未确认</strong><p>{pending.action === 'create-category' ? `创建分类：${pending.name}` : pending.action === 'rename-category' ? `改名为：${pending.name}` : pending.action === 'delete-category' ? `删除分类：${directory?.items.find((item) => item.id === pending?.id)?.name || pending.id}` : '移动素材分类'}</p><p>保留原操作编号和内容。先核对结果，不会重新创建请求。</p><button type="button" disabled={operation.busy || props.disabled} onClick={() => void operation.inspect()}>核对原分类操作</button>{operation.missing && <button type="button" disabled={operation.busy || props.disabled} onClick={() => void operation.retry()}>沿用原操作重试</button>}</div>}
     {operation.error && <p role="alert">{operation.error}</p>}
     {readError && <p role="alert">{readError}</p>}

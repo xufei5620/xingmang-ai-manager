@@ -128,6 +128,18 @@ describe('storage card', () => {
     expect(rowMarkup(markup, 'downloads')).toContain('正在安装工具，请在安装完成后清理')
   })
 
+  it('disables clean buttons for thumbnails and downloads when they occupy 0 KB', () => {
+    const markup = render({
+      reports: {
+        ...settled,
+        thumbnails: { bytes: 0 },
+        downloads: { bytes: 0, installing: false },
+      },
+    })
+    expect(button(markup, 'settings-storage-clean-thumbnails')).toContain('disabled')
+    expect(button(markup, 'settings-storage-clean-downloads')).toContain('disabled')
+  })
+
   it('says 正在计算… on every row and the total before anything is back, and 无法计算 on a row that failed', () => {
     const pending = render({ reports: {} })
     expect(pending.match(/正在计算…/g)).toHaveLength(7)

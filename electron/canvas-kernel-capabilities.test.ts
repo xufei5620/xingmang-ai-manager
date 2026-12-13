@@ -34,6 +34,6 @@ describe('desktop canvas capabilities as the synced kernel reads them', () => {
 
   it('offers 2K and 4K for Gemini 3.1 Flash Image as the desktop declares', () => {
     expect(canvasImageModelResolutions('gemini-3.1-flash-image', profile)).toEqual(['1K', '2K', '4K'])
-    expect(canvasImageModelResolutions('gpt-image-1', profile)).toEqual(['1K'])
+    expect(canvasImageModelResolutions('grok-imagine-image', profile)).toEqual(['1K'])
   })
 })

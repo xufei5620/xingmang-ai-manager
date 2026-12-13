@@ -58,7 +58,7 @@ export function parseCanvasPriceSnapshot(value: unknown): CanvasPriceSnapshot | 
 
 /**
  * Asks the host for its price list. A missing method, a failed read or a
- * malformed answer all price nothing (null), which reads 价格未知 rather than a
+ * malformed answer all price nothing (null), which reads 价格暂未获取 rather than a
  * made-up number.
  */
 export async function readCanvasPriceSnapshot(read: (() => Promise<unknown>) | undefined): Promise<CanvasPriceSnapshot | null> {
@@ -101,11 +101,11 @@ function moneyText(usd: number): string {
   return usd > 0 && usd < 0.005 ? '不到 $0.01' : `约 ${accountBalanceText(usd)}`
 }
 
-/** The words after 「这次最多扣费生成 N 次，」. */
+/** The words after 「本次最多产生 N 次付费生成，」. */
 export function canvasRunQuoteText(view: CanvasRunQuoteView): string {
   if (view.state === 'loading') return '正在算预计多少钱'
   const { quote } = view
-  if (quote.pricedRequests === 0) return '价格未知'
+  if (quote.pricedRequests === 0) return '价格暂未获取'
   const estimate = `预计${moneyText(quote.estimateUsd)}${quote.approximate ? '（估算）' : ''}`
-  return quote.unknownRequests > 0 ? `${estimate}，另有 ${quote.unknownRequests} 次价格未知` : estimate
+  return quote.unknownRequests > 0 ? `${estimate}，另有 ${quote.unknownRequests} 次价格暂未获取` : estimate
 }

@@ -7,7 +7,7 @@ import { buildCanvasRunPreflight, canvasRunPaidNotice, dramaParseMaximumRequestC
 import { cachedNodeIdsForPreflight } from './pinned-reuse'
 
 // 桌面 0.2.25 总单第 57 项（Mac 验收 R15）：场景入口跑完、什么都不动再「运行全部」，
-// 确认框还写「最多扣费生成 7 次」，实际全用了上次的结果、一分没扣。上限照写（只有宿主能证明指纹对得上），
+// 确认框还写「最多产生 7 次付费生成」，实际全用了上次的结果、一分没扣。上限照写（只有宿主能证明指纹对得上），
 // 只把上次的结果还在、没改过的那部分标成通常不扣费。
 
 const sha = 'a'.repeat(43)
@@ -46,24 +46,24 @@ describe('run preflight for paid nodes that still show an unchanged result', () 
     expect(result.items.find((item) => item.nodeId === 'photo')).toMatchObject({ action: 'cached', paid: false })
     expect(result.items.find((item) => item.nodeId === 'photo')).not.toHaveProperty('keptResult')
     expect(canvasRunPaidNotice(result)).toEqual({
-      beforeQuote: `要扣费的节点上次都出过结果，之后也没改过，这次通常直接用上次的结果，不扣费。万一对不上要重新生成，最多扣费生成 ${upperBound} 次`,
+      beforeQuote: `需付费的节点均已有结果且未修改，本次通常沿用上次结果，不会产生扣费；如需重新生成，最多产生 ${upperBound} 次付费生成`,
       afterQuote: '。',
     })
     const html = markup(result)
-    expect(html).toContain(`万一对不上要重新生成，最多扣费生成 ${upperBound} 次，<span class="run-preflight-quote"`)
-    expect(html).toContain('预计约 $0.18</span>。中途点停止只是不再等')
+    expect(html).toContain(`如需重新生成，最多产生 ${upperBound} 次付费生成，<span class="run-preflight-quote"`)
+    expect(html).toContain('预计约 $0.18</span>。运行中点击「停止」仅停止等待')
     expect(html).toContain(keptResultReason)
-    expect(html).not.toContain('这次最多扣费生成')
+    expect(html).not.toContain('本次最多产生')
   })
 
   it('names only the reusable part when some paid nodes were edited or never ran', () => {
     const result = inspect(['photo', 'words'])
     expect(result).toMatchObject({ paidRequestCount: upperBound, keptResultRequestCount: 1 })
-    expect(result.items.find((item) => item.nodeId === 'image')).toMatchObject({ action: 'execute', reason: '输入跟上次一样就用上次的结果，不一样才重新生成（会扣费）' })
+    expect(result.items.find((item) => item.nodeId === 'image')).toMatchObject({ action: 'execute', reason: '输入与上次相同时沿用上次结果，否则重新生成（会产生扣费）' })
     expect(result.items.find((item) => item.nodeId === 'image')).not.toHaveProperty('keptResult')
     expect(canvasRunPaidNotice(result)).toEqual({
-      beforeQuote: `这次最多扣费生成 ${upperBound} 次`,
-      afterQuote: '。其中 1 次是上次出过结果、之后没改过的节点，通常直接用上次的结果，不扣费。',
+      beforeQuote: `本次最多产生 ${upperBound} 次付费生成`,
+      afterQuote: '。其中 1 次对应的节点已有结果且未修改，通常沿用上次结果，不会产生扣费。',
     })
   })
 
@@ -71,16 +71,16 @@ describe('run preflight for paid nodes that still show an unchanged result', () 
     const result = inspect([])
     expect(result).not.toHaveProperty('keptResultRequestCount')
     expect(result.items.some((item) => item.keptResult)).toBe(false)
-    expect(canvasRunPaidNotice(result)).toEqual({ beforeQuote: `这次最多扣费生成 ${upperBound} 次`, afterQuote: '。输入跟上次一样的直接用上次的结果，不扣费。' })
-    expect(canvasRunPaidNotice(inspect([], { kind: 'to-node', nodeId: 'image' }))).toEqual({ beforeQuote: '这次最多扣费生成 3 次', afterQuote: '。选中的节点会重新生成，前面的节点输入没变就用上次的结果。' })
+    expect(canvasRunPaidNotice(result)).toEqual({ beforeQuote: `本次最多产生 ${upperBound} 次付费生成`, afterQuote: '。输入与上次相同的节点将沿用上次结果，不会产生扣费。' })
+    expect(canvasRunPaidNotice(inspect([], { kind: 'to-node', nodeId: 'image' }))).toEqual({ beforeQuote: '本次最多产生 3 次付费生成', afterQuote: '。选中的节点将重新生成；之前的节点输入未变时沿用上次结果。' })
   })
 
   it('never calls the node picked for Run to here reusable, even when a caller lists it', () => {
     const result = inspect(['photo', 'words', 'image'], { kind: 'to-node', nodeId: 'image' })
-    expect(result.items.find((item) => item.nodeId === 'image')).toMatchObject({ action: 'execute', reason: '这个节点重新生成，会扣费' })
+    expect(result.items.find((item) => item.nodeId === 'image')).toMatchObject({ action: 'execute', reason: '此节点将重新生成，会产生扣费' })
     expect(result.items.find((item) => item.nodeId === 'image')).not.toHaveProperty('keptResult')
     expect(result).toMatchObject({ paidRequestCount: 3, keptResultRequestCount: 1 })
-    expect(canvasRunPaidNotice(result).afterQuote).toBe('。其中 1 次是上次出过结果、之后没改过的节点，通常直接用上次的结果，不扣费；选中的节点会重新生成。')
+    expect(canvasRunPaidNotice(result).afterQuote).toBe('。其中 1 次对应的节点已有结果且未修改，通常沿用上次结果，不会产生扣费；选中的节点将重新生成。')
   })
 
   it('matches what the canvas passes in: a succeeded, unedited result counts, an edited one does not', () => {

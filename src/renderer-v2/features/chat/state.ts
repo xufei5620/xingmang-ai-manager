@@ -10,6 +10,7 @@ import { rawErrorMessage, speaksChinese, userFacingErrorMessage } from '../../bu
 import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { canEditImages, canReadImages, canStartVideoFromImage, chatLimits, inspectModel, noImageEditModelMessage } from './api'
 import { redactPersistentChatText } from './storage'
+import { chatModelDisplayName, preferredChatModelEntry } from './model-names'
 
 // video：「视频生成」那一档（融合第 2 步）。老版本读到不认识的档当成「智能对话」。
 export type ChatMode = 'text' | 'image' | 'video'
@@ -186,17 +187,22 @@ const imageGroupNames = new Set<string>(IMAGE_SKILL_GROUP_NAMES)
  * 同一个模型好几个分组都有时，按哪个分组计费（yoyo 10-25 定的次序）：这段对话正在用的分组 → 出图挑图片分组、
  * 聊天挑推荐分组 → 价格倍率低的 → 后台列的先后。candidates 已经按后台列的先后排好。图片分组认主进程在分组列表上
  * 标的（含服务状态文件分组对照里改过的本名），写死的名字照认。
+ * 出图、出视频时图片分组排在正在用的分组前面（yoyo 2026-12-10）：图片分组有的就用图片分组，正在用别的分组的对话
+ * 也换过来。菜单里早就不选分组了，客户看不出换了分组，只是按图片分组计费。
  */
 export interface ChatGroupContext { groups: readonly (Pick<AiChatGroupSummary, 'name' | 'recommended'> & Partial<Pick<AiChatGroupSummary, 'ratio' | 'image'>>)[]; site?: ChatSite }
+export function isChatImageGroup(name: string, groups: ChatGroupContext['groups']): boolean {
+  return imageGroupNames.has(name) || groups.some((group) => group.name === name && group.image === true)
+}
 export function pickChatGroup(candidates: readonly string[], context: ChatGroupContext & { current: string; mode: ChatMode }): string {
   if (!candidates.length) return ''
+  const imageGroup = (name: string) => isChatImageGroup(name, context.groups)
+  // 视频模型按出图的规矩挑分组：先挑图片分组，视频模型都在那里（同视频工作台）。
+  const imageCandidate = context.mode !== 'text' ? candidates.find(imageGroup) : undefined
+  if (imageCandidate && !(context.current && candidates.includes(context.current) && imageGroup(context.current))) return imageCandidate
   if (context.current && candidates.includes(context.current)) return context.current
   const recommended = recommendedChatGroup(context.groups, context.site)
-  const imageGroup = (name: string) => imageGroupNames.has(name) || context.groups.some((group) => group.name === name && group.image === true)
-  // 视频模型按出图的规矩挑分组：先挑图片分组，视频模型都在那里（同视频工作台）。
-  const preferred = context.mode !== 'text'
-    ? candidates.find(imageGroup)
-    : candidates.find((name) => name === recommended)
+  const preferred = context.mode === 'text' ? candidates.find((name) => name === recommended) : undefined
   if (preferred) return preferred
   const ratioOf = (name: string) => groupRatio(context.groups.find((group) => group.name === name)?.ratio)
   return candidates.reduce((best, name) => ratioOf(name) < ratioOf(best) ? name : best)
@@ -213,7 +219,8 @@ export function settleChatModel(settings: ChatSettings, catalog: readonly ChatCa
   if (settings.model && context.pending.has(settings.group)) return unchanged
   const pick = (entry: ChatCatalogEntry) => ({ model: entry.model, group: pickChatGroup(entry.groups, { ...context, current: settings.group, mode: settings.mode }) })
   const remembered = settings.model ? catalog.find((entry) => entry.model === settings.model) : undefined
-  if (remembered) return pick(remembered)
+  // 出图记着的是 gemini-3-pro-image 这种只在别的分组有的，图片分组里有同一个模型（nano-banana-pro）：换成图片分组那个。
+  if (remembered) return pick(settings.mode === 'text' ? remembered : preferredChatModelEntry(catalog, remembered, (group) => isChatImageGroup(group, context.groups)))
   if (settings.model && context.keepMissing) return unchanged
   const first = catalog.find((entry) => entry.model === (settings.mode === 'image' ? DEFAULT_IMAGE_MODELS[0] : settings.mode === 'video' ? DEFAULT_VIDEO_MODELS[0] : DEFAULT_CHAT_MODEL))
   if (!settled && !settings.model && first) return pick(first)
@@ -221,6 +228,19 @@ export function settleChatModel(settings: ChatSettings, catalog: readonly ChatCa
   const fallback = resolveDefaultChatModel(settings.mode, catalog.map((entry) => entry.model))
   const entry = catalog.find((item) => item.model === fallback)
   return entry ? pick(entry) : unchanged
+}
+
+/**
+ * 「基于此图继续编辑」时当前模型改不了图：在同一个分组里挑一个能改的（创作页深查第 4 条，yoyo 回「改图换型号」）。
+ * 只在同一分组里挑，计费分组不跟着换；默认那几个出图模型优先，其次照菜单里的先后。一个都没有交回 null，照旧那句提示。
+ */
+export function pickImageEditModel(catalog: readonly ChatCatalogEntry[], group: string): string | null {
+  const editable = catalog.filter((entry) => entry.groups.includes(group) && canEditImages(entry.model)).map((entry) => entry.model)
+  return DEFAULT_IMAGE_MODELS.find((model) => editable.includes(model)) ?? editable[0] ?? null
+}
+
+export function imageEditModelSwitchedNotice(model: string): string {
+  return `已切换为支持图片编辑的模型：${chatModelDisplayName(model)}`
 }
 
 export function activeConversation(state: ChatWorkspace): Conversation { return state.conversations.find((item) => item.id === state.activeId) ?? state.draftConversation }
@@ -714,6 +734,9 @@ export function shouldPasteScreenshot(clipboard: { items: Iterable<{ kind: strin
 export const chatExamples: readonly string[] = ['帮我把这段话改得更通顺', '把下面的内容翻译成英文', '帮我写一条朋友圈文案，卖的是……', '这个 Excel 公式怎么写：我想……', '帮我写一个批量重命名文件的脚本', '这段报错是什么意思']
 /** 带「……」的示例是半句话：填进去时去掉省略号，光标停在末尾，客户接着往下打，不用先删掉它。 */
 export function chatExampleDraft(example: string): string { return example.replace(/…+$/, '') }
+// 图片生成、视频生成两档各一组（创作界面走查第 4 条「两档例句」），原来那块只占着地方、空着。句子写短是有意的：三档都排两行，切换时下面「进阶创作」那组卡不跳。
+export const chatImageExamples: readonly string[] = ['咖啡店新品海报，暖色调', '电商主图：白色运动鞋，纯白背景', '小红书封面：秋日露营', '国风山水插画，手机壁纸', '柴犬穿宇航服，三维卡通风格', '护肤品产品图，柔和自然光']
+export const chatVideoExamples: readonly string[] = ['橘猫在窗台伸懒腰，镜头缓慢推近', '咖啡倒入杯中的慢动作特写', '城市夜景延时，车流灯光', '海浪拍打礁石，航拍视角', '一朵花从含苞到盛开', '运动鞋 360 度旋转展示']
 
 // 「常用」里最多存几条、一条最长多少字。一条是一句常说的话或一段固定要求，不是一篇文章。
 export const MAX_CHAT_PHRASES = AI_CHAT_PHRASE_LIMITS.count

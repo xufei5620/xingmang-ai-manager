@@ -58,6 +58,8 @@ import { resolveRealmDataRoots } from './realm-data-roots'
 import { listCanvasProjectAssetDirectories } from './canvas-project-store'
 import { createBlankCanvasProjectCreator } from './canvas-blank-project'
 import { createCanvasProjectImageIntake } from './canvas-project-image-intake'
+import { createCanvasProjectMediaIntake } from './canvas-project-media-intake'
+import { createVideoStudioToCanvasOpener } from './video-studio-to-canvas-migration'
 import { createStorageUsageService } from './storage-usage-service'
 import { launchArgumentsRelaunchedWithout } from './launch-argument-relaunch'
 import { createLoginQuietPeriod, hasLoginLaunchArgument, loginQuietPeriodMs, resolveLoginLaunch, shouldRevealInitialWindow, windowsAppUserModelId } from './login-launch'
@@ -167,6 +169,7 @@ import { registerIpcHandlers, type AppWindowMode, type IpcRegistrationOptions } 
 import { removeMacLoginItem, removeMacManagedTools, resolveMacAppBundlePath, runMacUninstall } from './macos-uninstall'
 import { clearLoginAndChatRecords, clearUpdaterCache, removeCliHooksRememberingRestore, resolveUpdaterCacheDirectory } from './uninstall-cleanup'
 import {
+  clearXingmangAiSkillSecrets,
   installXingmangAiSkillFiles,
   resolveXingmangAiBundledSkillRoot,
   XINGMANG_IMAGE_MCP_NO_NODE_WARNING,
@@ -228,7 +231,7 @@ import { claudeDesktopOfflinePackagesUrlFor } from './claude-desktop-install-fai
 import { accountSiteFor, resolvePackageSite } from './package-site'
 import { createCodexRemote } from './bootstrap/codex-remote'
 import { createCodexRemoteKeepAwake } from './codex-remote-keep-awake'
-import { remoteChannelsReadyToEnable, type CodexRemoteReleaseAction } from './codex-remote-service'
+import { remoteChannelsReadyToEnable, type CodexRemoteReleaseAction, type CodexRemoteResetReason } from './codex-remote-service'
 import { feishuDeveloperConsoleUrl, type CodexRemoteSnapshot } from './codex-remote-channel'
 import { deepSeekPlatformApiKeysUrl } from './deepseek-platform'
 
@@ -1029,6 +1032,11 @@ if (!hasSingleInstanceLock) {
     session.defaultSession.setDevicePermissionHandler(() => false)
     // 默认会话建出来时 session-created 已经挂过了，这里只是保底，同一个会话不会挂两遍。
     applyThirdPartyUserAgentPolicy(session.defaultSession)
+    // 纵深防御兜底：xingmang-canvas:// 的主防线是 canvas-window.ts 通过 protocol.handle +
+    // createCanvasProtocolHandler 在协议回包层直接注入 CSP 与 nosniff（同时覆盖文档、ES Module
+    // 与 Web Worker，因为 Electron 的 webRequest.onHeadersReceived 管不到 Worker 脚本）。这里保留
+    // 一层 session 级兜底清洗，确保任何经默认会话返回的 xingmang-canvas:// 文档响应都只保留唯一一份
+    // 标准 canvasContentSecurityPolicy。
     session.defaultSession.webRequest.onHeadersReceived(
       { urls: [`${canvasProtocolScheme}://*/*`] },
       (details, callback) => callback({
@@ -1375,6 +1383,7 @@ if (!hasSingleInstanceLock) {
     // Windows 上装、卸 Codex 前让手机遥控放开它那份 Codex（#1407 P3-3）。遥控建得比系统服务晚，建好以后换成真的；
     // 在那之前遥控还没起过 Codex，没什么要放开。
     let releaseCodexRemote: (action: CodexRemoteReleaseAction) => Promise<void> = async () => undefined
+    let resetCodexRemoteSession: (reason: CodexRemoteResetReason) => Promise<void> = async () => undefined
     // 状态文件关掉的功能（商业级差距 G04，remote-features.ts）：跟着更新快照的 featuresOff 变，下面建好更新服务就接上。
     // 点了才做的事等状态文件这一次读完再看；状态文件的读取跟更新服务一起建，比这里晚，用到时才取。
     const remoteFeatures = createRemoteFeatureGate({ settled: () => serviceStatusMonitor?.settled() ?? Promise.resolve(null) })
@@ -1495,6 +1504,7 @@ if (!hasSingleInstanceLock) {
       ...(prepareClaudeDesktopLaunch ? { prepareClaudeDesktopLaunch } : {}),
       remoteFeatureOff: (feature) => remoteFeatures.isOff(feature),
       releaseCodexRemote: (action) => releaseCodexRemote(action),
+      onCodexConfigChanged: () => resetCodexRemoteSession('config-changed'),
     })
     const { unsubscribeToolRoutes, onRouteResume, routeOnlineTimer } = startToolRouteFollowing(networkRoutes, {
       systemService,
@@ -2036,6 +2046,8 @@ if (!hasSingleInstanceLock) {
       return phase === 'active' || phase === 'connecting' || phase === 'stopping'
     }
     const createAccountClient = createAccountClientFactory({ vault, routes: networkRoutes, runtimeLog })
+    // 画布控制器在下面才建（它要用到这里建的账号服务）。换账号一开始就要叫停它正等着的关闭确认，所以先留个空位，建好再接上。
+    let cancelPendingCanvasClose: (() => void) | undefined
     const accounts = createRealmAccountService({
       vault,
       createClient: createAccountClient,
@@ -2048,6 +2060,9 @@ if (!hasSingleInstanceLock) {
       quiesce: async () => {
         // 排在安装后面还没轮到的「打开」当场出队，不陪前面的安装等到超时（#1085）。
         accountWork.abortQueued()
+        // 主窗口点开另一个画布项目时，画布在问「要不要关掉当前项目」，这次点击占着账号工作（canvas:open-project）。
+        // 不当场取消，下面等账号工作做完就要陪它等到关闭确认超时（60 秒），换账号、退出登录一直转圈。
+        cancelPendingCanvasClose?.()
         await acceleration?.stopAll()
         const previous = businesses.get(accounts.getSiteId())
         previous?.chatService.cancelAll()
@@ -2099,6 +2114,7 @@ if (!hasSingleInstanceLock) {
         trayAcceleration?.reset()
         accelerationExpiry?.reset()
         accelerationInterruption?.reset()
+        void resetCodexRemoteSession('account-changed').catch((error) => runtimeLog.exception('codex-remote', 'remote.account-change.failed', error))
         applicationTray?.updateSnapshot()
         canvasController.setAccountUser(null)
         canvasController.setAccountUser(state.account?.userId ?? null)
@@ -2115,6 +2131,11 @@ if (!hasSingleInstanceLock) {
             void current.videoService.resumeUser(userId).catch((error) => runtimeLog.exception('canvas', 'video.resume.failed', error))
             // 视频剪辑页上次关掉时还在出的视频：取回来放进作品库。
             void current.chatVideoService.resumeUser(userId).catch((error) => runtimeLog.exception('ai-chat', 'video.resume.failed', error))
+          } else {
+            void clearXingmangAiSkillSecrets(os.homedir(), {
+              shouldClear: () => accounts.getSiteId() !== 'solov'
+                || (!accounts.client.getSessionState().authenticated && !accounts.restoringAccount() && !accounts.stalledAccount()),
+            }).catch((error) => runtimeLog.log('warn', 'account', 'xingmang-ai-skill.clear', error instanceof Error ? error.message : '星芒AI Skill 配置清理失败'))
           }
           // 没登录时双击的画布项目文件，登录好了接着打开。
           openPendingCanvasProjectFile()
@@ -2122,6 +2143,11 @@ if (!hasSingleInstanceLock) {
           // 上一个账号写的那份换成这个账号的（复查 A 第 1 轮第 3 条）。开机恢复登录那一次等安静期过了再看。
           void startupQuiet.whenOver().then(() => systemService.antigravity?.follow('account-changed'))
             .catch((error) => runtimeLog.exception('config', 'antigravity.follow.failed', error))
+        } else if (!state.restoring) {
+          void clearXingmangAiSkillSecrets(os.homedir(), {
+            shouldClear: () => accounts.getSiteId() !== 'solov'
+              || (!accounts.client.getSessionState().authenticated && !accounts.restoringAccount() && !accounts.stalledAccount()),
+          }).catch((error) => runtimeLog.log('warn', 'account', 'xingmang-ai-skill.clear', error instanceof Error ? error.message : '星芒AI Skill 配置清理失败'))
         }
       },
     })
@@ -2442,6 +2468,7 @@ if (!hasSingleInstanceLock) {
       projectAssets: canvasProjectAssets,
       defaultProjectsDirectory: defaultCanvasProjectsDirectory,
       trashProjectFolder: (directory) => shell.trashItem(directory),
+      onAssetsChanged: (event) => currentBusiness().notifyAiAssetsChanged(event),
       readAccountSummary: readCanvasAccountSummary,
       readPriceSnapshot: readCanvasPriceSnapshot,
     })
@@ -2449,6 +2476,7 @@ if (!hasSingleInstanceLock) {
     // constructed. Seed its ownership record so the first real account
     // transition is delivered to an already-open canvas window exactly once.
     canvasController.setAccountUser(accountService.getSessionState().account?.userId ?? null)
+    cancelPendingCanvasClose = () => canvasController.cancelPendingClose('星芒账号正在切换，已取消画布关闭确认')
     // 付款窗口、开票窗口打开前都按它设一次连法。星芒整个改了直连（系统代理指着关掉的代理软件），这两个页面也直连；
     // 只是连星芒站点那一路直连时，付款商、开票中心的页面照旧经代理走，代理软件还开着、只是不转发星芒。
     function externalPageProxyMode(): PaymentWindowProxyMode {
@@ -2792,6 +2820,7 @@ if (!hasSingleInstanceLock) {
     // 客户自己打开了「打开星芒时自动打开遥控」（YF-9，默认关）才替他连配对过人的渠道；没打开时什么都不做。
     void codexRemote.startOnLaunch().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.auto-start.failed', cause))
     releaseCodexRemote = (action) => codexRemote.releaseCodex(action)
+    resetCodexRemoteSession = (reason) => codexRemote.resetCodexSession(reason)
     // 状态文件关掉、放开了哪样：开着的遥控当场停（设置页跟着换那句话），「下好了」那句和托盘加速那一行跟着改。
     const unsubscribeRemoteFeatureFollowers = remoteFeatures.subscribe(() => {
       void codexRemote.applyAvailability().catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.suspend.failed', cause))
@@ -3014,6 +3043,24 @@ if (!hasSingleInstanceLock) {
           reason: error instanceof Error ? error.message : String(error),
         }),
       }),
+      // 「添加到画布」（Phase 3 死结 ②）：支持图片、视频、音频三种素材入画布项目；仅主窗口单向通道（I15）。
+      addMediaToCanvasProject: createCanvasProjectMediaIntake({
+        projects: canvasProjects,
+        assets: canvasProjectAssets,
+        defaultProjectsDirectory: defaultCanvasProjectsDirectory,
+        onSourceError: (error, context) => runtimeLog.log('warn', 'canvas', 'asset.source.persist.failed', '素材已添加到画布项目，但来源信息保存失败', {
+          assetId: context.assetId,
+          mediaType: context.mediaType,
+          reason: error instanceof Error ? error.message : String(error),
+        }),
+        onChanged: (event) => currentBusiness().notifyAiAssetsChanged(event),
+      }),
+      openVideoProjectInCanvas: createVideoStudioToCanvasOpener({
+        projects: canvasProjects,
+        defaultProjectsDirectory: defaultCanvasProjectsDirectory,
+        openCanvasProject: (projectId) => canvasController.openProject(projectId),
+      }),
+      notifyAiAssetsChanged: (event) => currentBusiness().notifyAiAssetsChanged(event),
       // 「新建画布」：主窗口左栏一键建空白项目，项目表跟画布窗口用的是同一份；画布窗口自己没有这个入口（canvas-blank-project.ts）。
       createCanvasProject: createBlankCanvasProjectCreator({ projects: canvasProjects, defaultProjectsDirectory: defaultCanvasProjectsDirectory }),
       xingmangAiSkill: {
@@ -3225,7 +3272,7 @@ if (!hasSingleInstanceLock) {
     // 打开时自动装也看这一份（launchInstallWork，O07）。
     const runningRestartWork = (): UnfinishedRestartWork[] => {
       const running: UnfinishedRestartWork[] = [...(mainRendererRelease?.rendererWork ?? [])]
-      if ([...businesses.values()].some((business) => business.canvasImageService.hasPendingWork() || business.canvasRuns.hasActiveRuns())) running.push('canvas')
+      if ([...businesses.values()].some((business) => business.canvasImageService.hasPendingWork() || business.canvasRuns.hasActiveRuns()) || canvasController.hasActiveLocalExports()) running.push('canvas')
       return running
     }
     const unfinishedRestartWork = (): UnfinishedRestartWorkPrompt | null => buildUnfinishedRestartWorkPrompt(runningRestartWork())
@@ -3749,7 +3796,8 @@ if (!hasSingleInstanceLock) {
         },
         removeUpdaterCache: () => clearUpdaterCache(resolveUpdaterCacheDirectory(), report),
         clearLoginRecords: async () => {
-          // 界面的本地存储由 Chromium 开着，先让它自己清，免得退出时把刚删的写回来。
+          // 遥控连接和界面的本地存储还开着，先停掉、清掉，免得退出前这一下把刚删的凭据或设置写回来。
+          codexRemote.dispose()
           await session.defaultSession.clearStorageData({ storages: ['localstorage'] }).catch(() => undefined)
           return clearLoginAndChatRecords(managerDataDirectory, report)
         },

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Archive, Check, Copy, Eye, FolderOpen, KeyRound, RefreshCw, Save, ShieldCheck } from 'lucide-react'
+import { Archive, Check, ChevronRight, Copy, Eye, FolderOpen, KeyRound, RefreshCw, Save, ShieldCheck } from 'lucide-react'
 import type { AccountKey, AccountSourceSwitchResult, AppConfigSummary, CliModelHints, CodexDesktopLocaleStatus, CodexWorkspacePermissionStatus } from '../../../../electron/ipc-contract'
 import { resolveCliModelDefault, resolveDefaultCliModel } from '../../../../electron/cli-model-defaults'
 import { defaultDeepSeekCodexModel, deepSeekKeyIssue, deepSeekKeyMessages, isDeepSeekCodexModel, type DeepSeekCodexModel } from '../../../../electron/deepseek-platform'
@@ -18,6 +18,7 @@ import { OtherModelsDialog } from './OtherModelsDialog'
 import { errorMessage, FailureReason, failureWithDetail } from '../../business-common'
 import { useLatestRequest } from '../../latest-request'
 import { currentWindowOs } from '../app/window-os'
+import './tools.css'
 
 type SourceChoice = 'account' | 'official' | 'manual' | 'deepseek' | 'unknown'
 // 保存这类操作失败时连原话一起留着，红字和页顶红条一个认法（FailureReason）：认得出是「工具正在
@@ -583,7 +584,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
   </> : undefined
   return <Dialog open title={`${definition.name} 配置`} subtitle={provider === 'codex' ? 'Codex CLI 与 Codex 桌面端共用此配置，在任一端修改效果相同' : undefined} width={640}
     onClose={onClose} busy={Boolean(busy)} dirty={draft.dirty} testId="config-dialog" notice={dialogNotice}
-    footer={<><span className="v2-dialog-footer-start v2-config-foot-note">仅修改账号、密钥和模型，修改前将自动备份。</span><DialogExitButton disabled={Boolean(busy)}>取消</DialogExitButton>
+    footer={<><span className="v2-dialog-footer-start v2-config-foot-note">{done ? '上方账号、密钥与模型未修改；下方文件夹等设置已立即生效。' : '仅修改账号、密钥和模型（修改前自动备份）；下方设置已立即生效。'}</span><DialogExitButton disabled={Boolean(busy)}>取消</DialogExitButton>
       <Button variant="primary" icon={done ? undefined : Save} loading={saving} disabled={Boolean(busy) || (!done && draft.source === 'unknown')} onClick={primary} testId="tool-save-config">{primaryLabel}</Button></>}>
     <fieldset className="v2-config-controls" disabled={Boolean(busy)}>
     {/* 读不了的文件，这里改什么都存不进去（只更新会被拒），出路是「立即修复」，放在最上面先说（2026-11-18 客户在这里来回点）。 */}
@@ -621,11 +622,13 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
             {native.hasApiKey && <Button size="sm" variant="ghost" icon={Eye} onClick={() => void run('读取密钥', async () => { const secret = await api.reveal(tool); if (active.current) change({ secret, validatedSecret: '' }) })}>读取当前密钥</Button>}</div>}
         {modelField}
       </>}
-    <div className="v2-config-divider"><span>立即生效（改完直接应用，无需保存）</span></div>
-    <Input label="打开工具时进入的文件夹" readOnly mono value={config.workspace} error={config.workspace ? undefined : '请选择打开工具时进入的文件夹'}
-      addon={<Button size="sm" onClick={() => void run('选择文件夹', async () => { if (await api.chooseWorkspace()) await onRefresh() })}>选择文件夹</Button>} />
+    <div className="v2-config-instant">
+      <div className="v2-config-divider"><span>立即生效（改完直接应用，无需保存）</span></div>
+      <Input label="打开工具时进入的文件夹" readOnly mono value={config.workspace} error={config.workspace ? undefined : '请选择打开工具时进入的文件夹'}
+        addon={<Button size="sm" onClick={() => void run('选择文件夹', async () => { if (await api.chooseWorkspace()) await onRefresh() })}>选择文件夹</Button>} />
+    </div>
     {tool === 'codexDesktop' && <details className="v2-config-disclosure" data-testid="tool-config-language" onToggle={(event) => { if (event.currentTarget.open) loadDesktopState() }}>
-      <summary><span>界面语言与文件夹权限</span>{locale?.installed && <small>{locale.configuredLocale === 'zh-CN' ? '中文界面' : '跟随系统语言'}</small>}</summary>
+      <summary><ChevronRight size={14} className="v2-config-chevron" aria-hidden="true" /><span>界面语言与文件夹权限</span>{locale?.installed && <small>{locale.configuredLocale === 'zh-CN' ? '中文界面' : '跟随系统语言'}</small>}</summary>
       <div className="v2-config-disclosure-body">
         <div className="xm-field"><span className="v2-field-label">Codex 界面语言</span><Segment label="Codex 界面语言" testId="tool-codex-language" activation="manual" value={locale?.installed ? locale.configuredLocale === 'zh-CN' ? 'zh-CN' : 'system' : ''}
           options={[{ value: 'zh-CN', label: '启用中文界面' }, { value: 'system', label: '跟随系统语言' }]} onChange={changeLocale} />
@@ -636,7 +639,7 @@ function RegisteredToolConfigDialog({ api, tool, config, signedIn, initialSource
           <button type="button" className="v2-link-button" onClick={() => void run('查看文件夹权限', async () => { const result = await api.getPermissions(); if (active.current) setPermission(result) })}>查看文件夹权限</button>
           {permission && permission.trustLevel !== 'trusted' && <Button size="sm" onClick={() => void run('信任当前文件夹', async () => { const result = await api.trustWorkspace(); if (active.current) { setPermission(result.status); setLocaleText(describeWorkspaceTrustResult(result.changed, os)) } })}>信任当前文件夹</Button>}</div>
       </div></details>}
-    <details className="v2-config-disclosure" data-testid="tool-config-advanced"><summary><span>高级</span><small>配置文件位置、重置</small></summary>
+    <details className="v2-config-disclosure" data-testid="tool-config-advanced"><summary><ChevronRight size={14} className="v2-config-chevron" aria-hidden="true" /><span>高级</span><small>配置文件位置、重置</small></summary>
       <div className="v2-config-disclosure-body">
         {native.files.map((file) => <div className="v2-path-row" key={file.path}><code>{file.path}</code>{!file.exists && <Pill>尚未创建</Pill>}<Button variant="ghost" size="sm" icon={Copy} aria-label="复制路径" title="复制路径" onClick={() => copyPath(file.path)} /></div>)}
         <div className="v2-inline-actions"><Button size="sm" icon={FolderOpen} onClick={() => void run('打开配置文件夹', async () => { await api.openConfigDirectory(tool) })}>打开配置文件夹</Button>

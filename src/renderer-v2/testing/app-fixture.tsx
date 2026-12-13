@@ -164,7 +164,7 @@ if (query.has('routedSwitch') || query.has('autoRelay')) {
 if (query.has('cliMissingModels')) for (const provider of Object.values(config.providers)) provider.model = ''
 const detectedModelsByProvider: Record<ProviderId, string[]> = {
   claude: ['claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5', ...(query.has('cliModelHints') ? ['claude-opus-6'] : []), 'fixture-model'],
-  codex: ['codex-auto-review', 'gpt-6-astra', 'fixture-model'],
+  codex: ['codex-auto-review', 'gpt-6-astra', 'gpt-6.3-astra', 'fixture-model'],
   gemini: ['gemini-3.7-flash', 'gemini-3.8-flash-high', 'fixture-model'],
   grok: ['grok-4', 'grok-4.6', 'fixture-model'],
 }
@@ -1083,8 +1083,10 @@ const methods = {
   ],
   createAccountKey: async () => undefined,
   changeAccountPassword: async () => {
-    session = { ...session, authenticated: false, account: null }
-    window.v2Test.emit('onAccountSessionChanged', session)
+    if (session.siteId === 'solov-api') {
+      session = { ...session, authenticated: false, account: null }
+      window.v2Test.emit('onAccountSessionChanged', session)
+    }
     return { changed: true as const }
   },
   listConfiguredModels: async (provider: ProviderId) => {
@@ -1246,6 +1248,26 @@ const methods = {
     const created = { id: `fixture-canvas-new-${canvasProjects.length + 1}`, name: input.newProjectName, updatedAt: Date.now() }
     canvasProjects = [created, ...canvasProjects]
     return { projectId: created.id, projectName: created.name, created: true }
+  },
+  // Phase 3/4 统一多媒体「添加到画布」（图片 / 视频 / 音频）。
+  addMediaToCanvasProject: async (input) => {
+    if ('projectId' in input) {
+      const project = canvasProjects.find((entry) => entry.id === input.projectId)
+      if (!project) throw new Error('未找到该画布项目，可能已归档或删除。')
+      return { projectId: project.id, projectName: project.name, created: false, assetId: input.assetId, mediaType: input.mediaType }
+    }
+    const created = { id: `fixture-canvas-new-${canvasProjects.length + 1}`, name: input.newProjectName, updatedAt: Date.now() }
+    canvasProjects = [created, ...canvasProjects]
+    return { projectId: created.id, projectName: created.name, created: true, assetId: input.assetId, mediaType: input.mediaType }
+  },
+  // Phase 4 决策 5A：「在创作工坊中打开」把 video-studio 工程无损转存为画布项目，绝不删改原工程。
+  openVideoProjectInCanvas: async (input) => {
+    const created = { id: `fixture-canvas-video-${canvasProjects.length + 1}`, name: input.name, updatedAt: Date.now() }
+    canvasProjects = [created, ...canvasProjects]
+    const shotCount = input.project && typeof input.project === 'object' && 'shots' in input.project && Array.isArray((input.project as { shots?: unknown }).shots)
+      ? (input.project as { shots: unknown[] }).shots.length
+      : 0
+    return { projectId: created.id, projectName: created.name, opened: !query.has('canvasStay'), shotCount }
   },
   readVideoStudioProjects: async (scope) => {
     const stored = videoProjectFiles.get(scope)
