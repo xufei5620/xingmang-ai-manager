@@ -2728,12 +2728,47 @@ describe('registerIpcHandlers', () => {
     }
   })
 
-  it('keeps the image Skill out of the historical account realm', async () => {
+  it('writes the historical account its own image-group key toward the history line, without a Codex key', async () => {
+    const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
+    const service = serviceStub()
+    vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://api-direct.solov.cc/v1' } } } as never)
+    vi.mocked(service.fetchAvailableModels).mockResolvedValue(['gpt-image-2'])
+    const accountService = Object.assign(accountServiceStub(), { getActiveSiteId: () => 'solov-api' as const })
+    vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 9 } } as never)
+    vi.mocked(accountService.listUsableGroups).mockResolvedValue([
+      { name: 'Codex_pro', description: 'openai', ratio: 1, platform: 'openai' },
+      { name: 'GPT-image2', description: 'openai', ratio: 1, platform: 'openai' },
+    ])
+    vi.mocked(accountService.provisionCliKey).mockImplementation(async (input) => ({
+      id: input?.name === XINGMANG_AI_SKILL_KEY_NAME ? 42 : 7,
+      name: input?.name ?? 'key',
+      key: input?.name === XINGMANG_AI_SKILL_KEY_NAME ? 'sk-ipc-history-image-secret-123456' : 'sk-ipc-history-codex-secret-123456',
+    }))
+    register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, {
+      read: vi.fn(async () => []), save: vi.fn(), remove: vi.fn(), captureRevision: vi.fn(() => 1),
+    }, {
+      xingmangAiSkill: { bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..')), userHome },
+    })
+
+    try {
+      const result = await electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent())
+      expect(result).not.toHaveProperty('imageSkillWarning')
+      expect(accountService.provisionCliKey).toHaveBeenCalledWith({ name: XINGMANG_AI_SKILL_KEY_NAME, group: 'GPT-image2' })
+      const written = JSON.parse(fs.readFileSync(path.join(userHome, '.agents', 'skills', 'images', 'config.json'), 'utf8'))
+      expect(written).toMatchObject({ baseUrl: 'https://api-direct.solov.cc', group: 'GPT-image2', apiKey: 'sk-ipc-history-image-secret-123456' })
+      expect(written).not.toHaveProperty('codexApiKey')
+    } finally {
+      fs.rmSync(userHome, { recursive: true, force: true })
+    }
+  })
+
+  it('never writes a historical key into the image Skill toward a line of the other site', async () => {
     const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
     const service = serviceStub()
     vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://xm-direct.solov.cc/v1' } } } as never)
     const accountService = Object.assign(accountServiceStub(), { getActiveSiteId: () => 'solov-api' as const })
     vi.mocked(accountService.getSessionState).mockReturnValue({ authenticated: true, account: { userId: 9 } } as never)
+    vi.mocked(accountService.listUsableGroups).mockResolvedValue([{ name: 'GPT-image2', description: 'openai', ratio: 1, platform: 'openai' }])
     register(service, 'C:\\app-data\\logs', undefined, accountService, undefined, {
       read: vi.fn(async () => []), save: vi.fn(), remove: vi.fn(), captureRevision: vi.fn(() => 1),
     }, {
@@ -2742,14 +2777,14 @@ describe('registerIpcHandlers', () => {
 
     try {
       await electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent())
-      expect(service.getConfig).not.toHaveBeenCalled()
+      expect(accountService.provisionCliKey).not.toHaveBeenCalledWith(expect.objectContaining({ name: XINGMANG_AI_SKILL_KEY_NAME }))
       expect(fs.existsSync(path.join(userHome, '.agents', 'skills', 'images', 'config.json'))).toBe(false)
     } finally {
       fs.rmSync(userHome, { recursive: true, force: true })
     }
   })
 
-  it('clears leftover image Skill secrets across .agents, .claude and .grok when syncing on the historical account realm', async () => {
+  it('replaces leftover image Skill secrets across .agents, .claude and .grok with the unsupported mark when the historical account has no image group', async () => {
     const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-ai-skill-ipc-'))
     fs.mkdirSync(path.join(userHome, '.claude'), { recursive: true })
     fs.mkdirSync(path.join(userHome, '.grok'), { recursive: true })
@@ -2783,11 +2818,16 @@ describe('registerIpcHandlers', () => {
       }
 
       siteId = 'solov-api'
-      await electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent())
+      vi.mocked(service.getConfig).mockReturnValue({ providers: { codex: { baseUrl: 'https://api.solov.cc/v1' } } } as never)
+      vi.mocked(accountService.listUsableGroups).mockResolvedValue([{ name: 'Codex_pro', description: 'openai', ratio: 1, platform: 'openai' }])
+      const result = await electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent())
 
+      // Not a failure the home page should report: the scripts say it when the customer asks for a picture.
+      expect(result).not.toHaveProperty('imageSkillWarning')
       for (const configPath of configPaths) {
         const raw = fs.readFileSync(configPath, 'utf8')
         expect(raw).not.toContain('sk-')
+        expect(JSON.parse(raw)).toMatchObject({ baseUrl: 'https://api.solov.cc', unsupported: true })
       }
     } finally {
       fs.rmSync(userHome, { recursive: true, force: true })

@@ -237,7 +237,7 @@ function ok() {
 }
 
 test('MCP server accepts only the registered HTTPS origins', async () => {
-  for (const baseUrl of ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc']) {
+  for (const baseUrl of ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc', 'https://api-direct.solov.cc']) {
     await withServer({ apiKey: 'sk-fixture-not-real', baseUrl }, ok, async ({ call, requests }) => {
       const result = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'fixture' } })
       assert.equal(result.result.isError, undefined, baseUrl)
@@ -251,7 +251,7 @@ test('MCP server accepts only the registered HTTPS origins', async () => {
 test('MCP server refuses unregistered scheme host port credentials and URL suffixes before sending a key', async () => {
   // 38.147.105.28:8443 是服务端关掉的临时测试入口，直连改走 xm-direct.solov.cc 以后也不再放行。
   for (const baseUrl of ['https://38.147.105.28:8443', 'http://xm.solov.cc', 'https://xm.solov.cc:8443',
-    'https://api.solov.cc:8443', 'https://xm-direct.solov.cc:8443',
+    'https://api.solov.cc:8443', 'https://xm-direct.solov.cc:8443', 'https://api-direct.solov.cc:8443',
     'https://38.147.105.28', 'https://38.147.105.28:8444', 'http://38.147.105.28:8443',
     'https://38.147.105.29:8443', 'https://xm.solov.cc.evil.example', 'https://anything.solov.cc',
     'https://user:password@38.147.105.28:8443', 'https://38.147.105.28:8443?key=fixture',
@@ -578,6 +578,64 @@ test('MCP server stops at the first request when the account balance is too low'
     assert.deepEqual(failed.result.content, [{ type: 'text', text: insufficientBalanceSentence }])
     assert.equal(requests.length, 1)
     assert.match(log, /余额不足（HTTP 403）/)
+  })
+})
+
+const unsupportedAccountSentence = '当前账号暂不支持在 AI 工具中生成图片，如需开通请联系客服。'
+
+// The desktop app writes this when the account has no group that can draw: a base URL, no key.
+const unsupportedConfig = { unsupported: true, group: 'GPT-image2' }
+
+// Sub2API handler/openai_images.go: the group exists but its image switch is off.
+function imageGenerationNotEnabled() {
+  return { status: 403, body: { error: { type: 'permission_error', message: 'Image generation is not enabled for this group' } } }
+}
+
+test('MCP server says the account cannot draw, without sending anything, when the app found no image group', async () => {
+  await withServer(unsupportedConfig, ok, async ({ call, requests }) => {
+    const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(failed.result.isError, true)
+    assert.deepEqual(failed.result.content, [{ type: 'text', text: unsupportedAccountSentence }])
+    assert.equal(requests.length, 0)
+  })
+})
+
+test('MCP server ignores the unsupported mark when the config carries a key after all', async () => {
+  await withServer({ ...unsupportedConfig, apiKey: 'sk-image-not-real' }, ok, async ({ call, requests }) => {
+    const generated = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(generated.result.isError, undefined)
+    assert.equal(requests.length, 1)
+  })
+})
+
+test('MCP server stops at the first request when the group does not allow images', async () => {
+  // Another key or another model hits the same switch; asking the customer to sign in again would not help either.
+  const config = {
+    codexApiKey: 'sk-codex-not-real',
+    apiKey: 'sk-image-not-real',
+    model: 'gpt-image-2.6-flare',
+    fallbackModels: ['gpt-image-2.5-flare', 'gpt-image-2'],
+  }
+  await withServer(config, imageGenerationNotEnabled, async ({ call, requests, child }) => {
+    let log = ''
+    child.stderr.on('data', (chunk) => { log += chunk })
+    const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.equal(failed.result.isError, true)
+    assert.deepEqual(failed.result.content, [{ type: 'text', text: unsupportedAccountSentence }])
+    assert.equal(requests.length, 1)
+    assert.match(log, /分组不出图（HTTP 403）/)
+  })
+})
+
+test('MCP server stops at the first request when the group platform has no image API', async () => {
+  // Sub2API routes/gateway.go answers 404 for groups whose platform does not draw: not a missing model.
+  function notSupported() {
+    return { status: 404, body: { error: { type: 'not_found_error', message: 'Images API is not supported for this platform' } } }
+  }
+  await withServer({ apiKey: 'sk-image-not-real', model: 'gpt-image-2.6-flare', fallbackModels: ['gpt-image-2'] }, notSupported, async ({ call, requests }) => {
+    const failed = await call('tools/call', { name: 'generate_image', arguments: { prompt: 'a cat' } })
+    assert.deepEqual(failed.result.content, [{ type: 'text', text: unsupportedAccountSentence }])
+    assert.equal(requests.length, 1)
   })
 })
 
@@ -1348,6 +1406,38 @@ test('generate script stops at the first request when the account balance is too
   assert.equal(failed.stdout, '')
   assert.equal(failed.stderr.trim(), insufficientBalanceSentence)
   assert.equal(failed.requests.length, 1)
+})
+
+test('generate script says the account cannot draw, without sending anything, when the app found no image group', async () => {
+  const failed = await runGenerate(unsupportedConfig, ok, [])
+  assert.equal(failed.code, 1)
+  assert.equal(failed.stdout, '')
+  assert.equal(failed.stderr.trim(), unsupportedAccountSentence)
+  assert.equal(failed.requests.length, 0)
+})
+
+test('generate script stops at the first request when the group does not allow images', async () => {
+  const config = {
+    codexApiKey: 'sk-codex-not-real',
+    apiKey: 'sk-image-not-real',
+    model: 'gpt-image-2.6-flare',
+    fallbackModels: ['gpt-image-2.5-flare', 'gpt-image-2'],
+  }
+  const failed = await runGenerate(config, imageGenerationNotEnabled, [])
+  assert.equal(failed.code, 1)
+  assert.equal(failed.stderr.trim(), unsupportedAccountSentence)
+  assert.equal(failed.requests.length, 1)
+})
+
+test('generate script and the MCP server say the same sentence when the account cannot draw', async () => {
+  const { UNSUPPORTED_ACCOUNT_MESSAGE, isImageGenerationNotEnabled } = await import(pathToFileURL(generatePath).href)
+  assert.equal(UNSUPPORTED_ACCOUNT_MESSAGE, unsupportedAccountSentence)
+  const server = await readFile(serverPath, 'utf8')
+  assert.ok(server.includes(`const UNSUPPORTED_ACCOUNT_MESSAGE = '${unsupportedAccountSentence}'`))
+  assert.equal(isImageGenerationNotEnabled('Image generation is not enabled for this group'), true)
+  assert.equal(isImageGenerationNotEnabled('Images API is not supported for this platform'), true)
+  assert.equal(isImageGenerationNotEnabled('model_not_found'), false)
+  assert.equal(isImageGenerationNotEnabled(undefined), false)
 })
 
 test('generate script and the MCP server agree on what counts as an empty balance and how to say it', async () => {
@@ -2126,7 +2216,7 @@ test('bundled image skill names neither the brand nor a site address where the A
   }
   const expectedAddresses = {
     'generate.mjs': ['https://xm.solov.cc'],
-    'mcp-server.mjs': ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc'],
+    'mcp-server.mjs': ['https://xm.solov.cc', 'https://api.solov.cc', 'https://xm-direct.solov.cc', 'https://api-direct.solov.cc'],
     'image-download.mjs': null,
     'image-preview.mjs': null,
     'jpeg-js-decoder.cjs': null,

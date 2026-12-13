@@ -66,6 +66,7 @@ const ALLOWED_RELAY_ORIGINS = new Set([
   'https://xm.solov.cc',
   'https://api.solov.cc',
   'https://xm-direct.solov.cc',
+  'https://api-direct.solov.cc',
 ])
 // 这几种状态换一把 Key 可能就过了（这把 Key 失效、所在分组没有这个型号、限流、上游忙），与生图技能一致。
 const SWITCH_KEY_STATUSES = new Set([401, 403, 429, 503])
@@ -76,6 +77,14 @@ const MODEL_UNAVAILABLE_PATTERN = /model_not_found|无可用渠道|no available 
 
 function isModelUnavailable(status, code, message) {
   return status === 404 || MODEL_UNAVAILABLE_CODES.has(code) || MODEL_UNAVAILABLE_PATTERN.test(typeof message === 'string' ? message : '')
+}
+// 当前账号不能在 AI 工具里出图：管理工具登录同步时没找到能出图的分组（config.json 里写 unsupported、不写 Key），
+// 或者图片服务说这个分组没开出图、这类分组不出图。换 Key、换型号、重新登录都一样，直接说暂不支持。与生图技能脚本一致，测试钉住。
+const UNSUPPORTED_ACCOUNT_MESSAGE = '当前账号暂不支持在 AI 工具中生成图片，如需开通请联系客服。'
+const IMAGE_NOT_ENABLED_PATTERN = /image generation is not enabled for this group|images api is not supported for this platform/i
+
+function isImageGenerationNotEnabled(message) {
+  return IMAGE_NOT_ENABLED_PATTERN.test(typeof message === 'string' ? message : '')
 }
 // 余额不足：认的是服务端自己写死的错误码和那几句话，和主程序 relay-quota-failure.ts 认的是同一套。两把 Key 是
 // 同一个账户，换 Key、换型号都一样没钱，认出来就立刻停。刻意不认光秃秃的 insufficient_quota 和「令牌额度不足」：
@@ -309,7 +318,10 @@ async function readConfig() {
     const value = typeof parsed[field] === 'string' ? parsed[field].trim() : ''
     if (value.startsWith('sk-') && !keys.some((entry) => entry.value === value)) keys.push({ source, value })
   }
-  if (keys.length === 0) throw new ImageError('当前账号还没有可以画图的 Key，请打开管理工具登录')
+  if (keys.length === 0) {
+    if (parsed.unsupported === true) throw new ImageError(UNSUPPORTED_ACCOUNT_MESSAGE)
+    throw new ImageError('当前账号还没有可以画图的 Key，请打开管理工具登录')
+  }
   return { origin, keys, chain: defaultModelChain(parsed), clientVersion: clientVersionOf(parsed) }
 }
 
@@ -775,6 +787,11 @@ async function requestImage(relay, apiKey, input, images, helper = null, cancell
       process.stderr.write(`画图失败，余额不足（HTTP ${response.status}）\n`)
       // 不换 Key，也不换型号。
       throw new ImageError(insufficientBalanceMessage(message))
+    }
+    // 这个分组不出图：同样不换 Key、不换型号。
+    if (isImageGenerationNotEnabled(message)) {
+      process.stderr.write(`画图失败，当前账号的分组不出图（HTTP ${response.status}）\n`)
+      throw new ImageError(UNSUPPORTED_ACCOUNT_MESSAGE)
     }
     const switchKey = SWITCH_KEY_STATUSES.has(response.status)
     const modelUnavailable = isModelUnavailable(response.status, code, message)

@@ -161,6 +161,15 @@ export function isModelUnavailable(status, code, message) {
   return status === 404 || MODEL_UNAVAILABLE_CODES.has(code) || MODEL_UNAVAILABLE_PATTERN.test(typeof message === 'string' ? message : '')
 }
 
+// 当前账号不能在 AI 工具里出图：管理工具登录同步时没找到能出图的分组（config.json 里写 unsupported、不写 Key），
+// 或者图片服务说这个分组没开出图、这类分组不出图。换 Key、换型号、重新登录都一样，直接说暂不支持。与画图工具一致，测试钉住。
+export const UNSUPPORTED_ACCOUNT_MESSAGE = '当前账号暂不支持在 AI 工具中生成图片，如需开通请联系客服。'
+const IMAGE_NOT_ENABLED_PATTERN = /image generation is not enabled for this group|images api is not supported for this platform/i
+
+export function isImageGenerationNotEnabled(message) {
+  return IMAGE_NOT_ENABLED_PATTERN.test(typeof message === 'string' ? message : '')
+}
+
 // 图片服务报错时给 AI 和客户的那句话（优化需求 D4）。以前把上游的话原样交出去，客户看到过整段写给 AI 的英文、
 // `No available compatible accounts` 这样的内部说法。型号用不了、内容审核不通过各有固定说法；中文原话保留（去掉
 // 末尾的请求编号）；没有中文的不交给 AI 转述，按是哪一类换成固定的一句。与画图工具一致，测试钉住。
@@ -306,6 +315,7 @@ async function readSkillConfig(skillRoot) {
   if (codexApiKey.startsWith('sk-')) keys.push({ source: 'codex', apiKey: codexApiKey })
   if (apiKey.startsWith('sk-') && apiKey !== codexApiKey) keys.push({ source: 'image', apiKey })
   if (keys.length === 0) {
+    if (parsed.unsupported === true) fail(UNSUPPORTED_ACCOUNT_MESSAGE)
     fail('config.json 里还没有 API Key。请先在管理工具里登录当前账号，工具会写入 Codex Key，并在可用时补上生图分组 Key。')
   }
   // 主程序登录同步时按当前账号实际能用的 OpenAI 图片模型排好顺序：model 是第一个，fallbackModels 是后面的。
@@ -839,6 +849,8 @@ function upstreamFailure(result, context) {
   if (isInsufficientBalance(result.status, code, message)) {
     return new GenerateError(insufficientBalanceMessage(message))
   }
+  // 这个分组不出图：同样不换 Key、不换型号。
+  if (isImageGenerationNotEnabled(message)) return new GenerateError(UNSUPPORTED_ACCOUNT_MESSAGE)
   const switchKey = [401, 403, 429, 503].includes(result.status)
   const modelUnavailable = isModelUnavailable(result.status, code, message)
   if (typeof message !== 'string' || isUnexplainedUpstreamMessage(message)) {
