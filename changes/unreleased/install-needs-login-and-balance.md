@@ -1,7 +1,3 @@
-## 用户
-
-- 安装和更新工具前需先登录账号；当前账号余额为 $0 时，需先充值再安装或更新。打开、卸载已安装的工具不受影响。
-
 ## 开发
 
 - 没登录、余额为 $0 时不让装（yoyo 2026-12-13 点「不让装」，字回「装前登录字」）。主进程 `install-account-gate.ts` 按当前账号判断：没登录、余额为 $0 且没有能用的订阅（历史账号订阅额度算有余额，同首页 `homeWalletEmpty`）时，`cli:install`、`cli:uninstall` 带 reinstall、`desktop:install-codex`、`external-clients:install`、`antigravity:install` 在交给服务之前抛 `InstallAccountGateError`（日志 `install.account-gate.refused`）；余额一时读不到、开机还在恢复登录时不拦。没加 IPC 通道，`ipc.ts` 只多一个 `installAccountCheck` 选项。
