@@ -390,7 +390,7 @@ Key 走的型号菜单）不用抬。
 - 2026-12-01 合并前 Claude Code 出了 2.1.333，npm `latest` 不再是 2.1.332，同一次改钉 2.1.333（Codex 0.172.0 仍是 `latest`，不动）：`cli-relay-probe` 在 `solov` 上 Claude Code 2.1.333、Codex 0.172.0 都通过，「中转收不收结构化输出」报「收」，两条的 `verifiedSites` 是 `['solov']`；`solov-api` 照旧不测。这一次没合（main 上仍是 2.1.330、0.171.0）。
 - 2026-12-07 每周巡检：npm `latest` 换成 Claude Code 2.1.337、Codex 0.174.0，上一条那次还没合，同一个 PR 改钉这两版，`verifiedSites` 先写空数组，`cli-relay-probe` 在 `solov` 上 Claude Code 2.1.337、Codex 0.174.0 都通过后填回 `['solov']`；`solov-api` 照旧不测。Codex 0.174.0 带着那两个新请求头（见下文）照常拿到回复。「中转收不收结构化输出」这次报「没测出」：本地假接口上钩子拿到回答、拿到不是 JSON 的回答、被 400 拒、一直 5xx 四种情形，2.1.333 与 2.1.337 的调试日志逐字相同，不是写法变了；探测脚本这次起在说明里写明是哪一种（见「谁来验」）。
 - 2026-12-12 抬到 Codex 0.177.3：`cli-relay-probe` 在 `solov` 上默认型号一轮、新加的「持续」一轮（`gpt-6.3-astra`）都通过，`verifiedSites` 是 `['solov']`；Claude Code 同一次照旧通过。
-- 2026-12-13 不等 0.2.27 发完，Claude Code 改钉当时的 npm `latest` 2.1.346（上面 12-01、12-07 两次都没合），Codex 取 main 上的 0.177.3、这次不动；`verifiedSites` 先写空数组，等 `cli-relay-probe` 在 `solov` 上跑过再填；`solov-api` 照旧不测。
+- 2026-12-13 不等 0.2.27 发完，Claude Code 改钉当时的 npm `latest` 2.1.346（上面 12-01、12-07 两次都没合），Codex 取 main 上的 0.177.3、这次不动；`verifiedSites` 先写空数组，`cli-relay-probe` 在 `solov` 上 Claude Code 2.1.346 通过、「中转收不收结构化输出」报「收」后填回 `['solov']`（同一次 Codex 0.177.3 默认型号、「持续」两轮也通过）；`solov-api` 照旧不测。
 - Claude Code 第一次用共用那把 Key（GPT 分组），中转答「分组 GPT 下模型 claude-opus-5-5 无可用渠道」；换成 Claude 分组的 `XINGMANG_CLI_PATROL_KEY_CLAUDE` 后通过。
 - `solov-api` 上两家都是 401（Codex 看到的是 `INVALID_API_KEY`）。那是历史账号站 `api.solov.cc`，星芒账号签的 Key 在那边本来就认不了。yoyo 同日定「历史站不测」：探测跳过它（`scripts/probe-cli-relay.cjs` 的 `UNPROBED_SITES`），summary 里写明「未在中转实测」。
 - Grok 不在探测范围里。
@@ -814,6 +814,7 @@ with third-party providers or telemetry off)*——经第三方地址时已经�
 `{"ok":false}`、结构化输出被 400 拒三种结果两版一样，探测脚本的判定也一样。先用一把密钥聊一句、换一把密钥再 `-p --continue` 和交互
 `--continue`，两版都照常接着聊、请求带的是新密钥，没出现换账号的提示（第二次打开两版都先问一次要不要把 auto 模式设成默认，跟这次无关）。
 tmux 里开交互模式，五屏两版相同。`claude plugin list --json`（含 `--available`）两版字段一样，还是那 5 个 `@builtin` 自带插件。
+中转实测：2026-12-13 `cli-relay-probe` 在 `solov` 上真跑 2.1.346 通过，「中转收不收结构化输出」报「收」，`metadata.user_id` 多出的 `cc_entrypoint` 没让中转拒收；`solov-api` 照 11-09 的决定不测。
 
 **Codex 0.155.1 → 0.156.1（2026-09-23）：为了 GPT-6 Sol / Luna。** OpenAI 9 月 22 日发布
 `gpt-6-sol` 与 `gpt-6-luna`。Codex 按自带的模型目录（`codex-rs/models-manager/models.json`）决定
