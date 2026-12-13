@@ -1033,6 +1033,12 @@ export interface NewApiClientService extends RelayBackendClient {
   // Codex startup tunnel presents; see issueCodexStartupTicket below for why a
   // refusal there never signs the account out.
   issueCodexStartupTicket(): Promise<NewApiCodexStartupTicket>
+  // Main-process-only. Lends the two auth headers of the current session to
+  // one request to another Xingmang service (the bucket download ticket
+  // service, desktop-bucket-ticket.ts). When that service rejects them it is
+  // treated as an expired access token: refreshed once and asked again; a
+  // second rejection is returned as is and never signs the account out.
+  withServiceAuthorization<T>(call: (headers: Readonly<Record<string, string>>) => Promise<T>, rejected: (result: T) => boolean): Promise<T>
   // Exchanges the captured refresh cookie for a new access_token. Every
   // authenticated call already retries through this same path once on a 401
   // (see withSession below); exposed directly too for a caller that wants to
@@ -4573,6 +4579,22 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     return parseCodexStartupTicket(unwrapEnvelope(raw, label, [current.accessToken]))
   })
 
+  // 存储桶临时地址（desktop-bucket-ticket.ts）也是星芒自己另一个服务发的，规矩同上：那边说凭证不对，先续一次再问；
+  // 续过还不认就照原样交回去，由调用方当成「这次不走桶」，不碰登录。续期本身被拒照旧抛出。
+  const withServiceAuthorization = <T>(
+    call: (headers: Readonly<Record<string, string>>) => Promise<T>,
+    rejected: (result: T) => boolean,
+  ): Promise<T> => requestGate.shared(async () => {
+    let current = requireSession()
+    let result = await call(authHeaders(current))
+    assertCurrentOwner(current)
+    if (!rejected(result)) return result
+    current = await refreshCurrentSession(current)
+    result = await call(authHeaders(current))
+    assertCurrentOwner(current)
+    return result
+  })
+
   const restoreSession = async (persisted: NewApiPersistableSession): Promise<boolean> => {
     if (session) return true
     return switchSession(persisted)
@@ -4626,6 +4648,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     revokeOtherLoginSessions,
     provisionCliKey,
     issueCodexStartupTicket,
+    withServiceAuthorization,
     refreshAccessToken,
     getPersistableSession,
     getSessionRevision: () => authAttemptGeneration,

@@ -409,16 +409,47 @@ export class DesktopBucketAccessDeniedError extends DesktopBucketUnavailableErro
   }
 }
 
-/** The bucket serves objects directly, so any redirect means something in between is answering. */
-export async function fetchDesktopBucketResource(
-  url: string,
-  init: RequestInit,
-  fetchImplementation: typeof fetch,
-): Promise<Response> {
-  const target = validateDesktopBucketUrl(url)
-  if (!isDesktopBucketIndexPath(target.pathname) && !await desktopBucketObjectsAllowed()) throw new DesktopBucketAccessDeniedError()
-  const response = await fetchImplementation(target.href, { ...init, redirect: 'manual', credentials: 'omit' })
-  if (response.url && response.url !== target.href) {
+/**
+ * 桶里的安装包改用临时地址下（yoyo 2026-12-13「桶那边也要有凭证」；桶最后改成只有清单公开，见
+ * desktop-bucket-ticket.ts）。signedUrlFor 给出这个对象的临时地址；给 null 是发临时地址的服务还没上线，
+ * 照旧用公开地址；抛 DesktopBucketUnavailableError（服务说没登录、余额为 $0）就这次不走桶。
+ * renew = 上一个临时地址被桶拒了（多半是过期），别用记着的那个，重新要一个。
+ */
+export interface DesktopBucketObjectSigner {
+  signedUrlFor(key: string, options: { renew: boolean; signal?: AbortSignal | null }): Promise<string | null>
+}
+
+let objectSigner: DesktopBucketObjectSigner | null = null
+
+/** main.ts 开机时接上（desktop-bucket-ticket.ts）；测试直接装。没接的照旧走公开地址。 */
+export function setDesktopBucketObjectSigner(signer: DesktopBucketObjectSigner | null): void {
+  objectSigner = signer
+}
+
+/** 一次下载里临时地址被桶拒了以后最多重要几次（约定：下载途中地址过期，重新要一次接着下，最多 2 次）。 */
+const maximumSignedUrlRenewals = 2
+
+/**
+ * 服务给的临时地址只认「桶 origin + 原 key + 签名查询串」：主机、路径、端口对不上，或者没有签名，
+ * 当成服务给错了，整个不认（I10）。
+ */
+export function validateSignedDesktopBucketUrl(value: string, target: URL): URL {
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    throw new DesktopBucketUnavailableError('临时下载地址格式无效')
+  }
+  if (url.protocol !== target.protocol || url.host !== target.host || url.username || url.password || url.hash
+    || url.pathname !== target.pathname || !url.searchParams.has('q-sign-algorithm') || !url.searchParams.has('q-signature')) {
+    throw new DesktopBucketUnavailableError('临时下载地址不是这个文件的')
+  }
+  return url
+}
+
+async function fetchDesktopBucketTarget(href: string, init: RequestInit, fetchImplementation: typeof fetch): Promise<Response> {
+  const response = await fetchImplementation(href, { ...init, redirect: 'manual', credentials: 'omit' })
+  if (response.url && response.url !== href) {
     await response.body?.cancel().catch(() => undefined)
     throw new Error('存储桶的下载被转到了别的地址')
   }
@@ -427,6 +458,27 @@ export async function fetchDesktopBucketResource(
     throw new Error(`存储桶返回了跳转（HTTP ${response.status}）`)
   }
   return response
+}
+
+/** The bucket serves objects directly, so any redirect means something in between is answering. */
+export async function fetchDesktopBucketResource(
+  url: string,
+  init: RequestInit,
+  fetchImplementation: typeof fetch,
+): Promise<Response> {
+  const target = validateDesktopBucketUrl(url)
+  if (isDesktopBucketIndexPath(target.pathname)) return fetchDesktopBucketTarget(target.href, init, fetchImplementation)
+  if (!await desktopBucketObjectsAllowed()) throw new DesktopBucketAccessDeniedError()
+  const signer = objectSigner
+  if (!signer) return fetchDesktopBucketTarget(target.href, init, fetchImplementation)
+  const key = target.pathname.slice(1)
+  for (let renewals = 0; ; renewals += 1) {
+    const signed = await signer.signedUrlFor(key, { renew: renewals > 0, signal: init.signal })
+    if (signed === null) return fetchDesktopBucketTarget(target.href, init, fetchImplementation)
+    const response = await fetchDesktopBucketTarget(validateSignedDesktopBucketUrl(signed, target).href, init, fetchImplementation)
+    if (response.status !== 403 || renewals >= maximumSignedUrlRenewals) return response
+    await response.body?.cancel().catch(() => undefined)
+  }
 }
 
 /**

@@ -248,6 +248,7 @@ function accountServiceStub(): NewApiClientService {
     revokeOtherLoginSessions: vi.fn() as never,
     provisionCliKey: vi.fn() as never,
     issueCodexStartupTicket: vi.fn() as never,
+    withServiceAuthorization: vi.fn() as never,
     refreshAccessToken: vi.fn() as never,
     getPersistableSession: vi.fn(() => null),
     getSessionRevision: vi.fn(() => 0),

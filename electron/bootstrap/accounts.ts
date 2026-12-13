@@ -133,6 +133,17 @@ export function createAccountClientFactory(options: AccountClientFactoryOptions)
       return { ...backend, restore: (record) => {
         held = record.credential
         return backend.restore(record)
+      }, withServiceAuthorization: async <T>(call: (headers: Readonly<Record<string, string>>) => Promise<T>, rejected: (result: T) => boolean): Promise<T> => {
+        // 借的是它手上那份访问令牌（sub2api-relay-backend.ts 不改，只读它报出来的那条记录）。那边说不认时，先让它
+        // 照自己的老规矩续一次：发一次要登录的查询，令牌过期了它会续期，再经 onSessionChange 报来新的那份。
+        const first = backend.getSavedAccount()?.credential
+        if (first?.kind !== 'sub2api') throw new Error('当前没有可用的历史账号登录')
+        const result = await call({ Authorization: `Bearer ${first.accessToken}` })
+        if (!rejected(result)) return result
+        await backend.client.getBalance()
+        const next = backend.getSavedAccount()?.credential
+        if (next?.kind !== 'sub2api' || next.accessToken === first.accessToken) return result
+        return call({ Authorization: `Bearer ${next.accessToken}` })
       } }
     }
     let client: ReturnType<typeof createNewApiClient>
@@ -151,7 +162,7 @@ export function createAccountClientFactory(options: AccountClientFactoryOptions)
       onCredentialRotation: (persisted, previous) => persistRotation(siteId, { realmId: 'xm-account', userId: String(persisted.userId) },
         { kind: 'new-api', cookies: previous.cookies }, { kind: 'new-api', cookies: persisted.cookies }),
       onSessionChange: () => onSessionChange(saved()) })
-    return { client, getSavedAccount: saved, restore: async (record) => {
+    return { client, getSavedAccount: saved, withServiceAuthorization: (call, rejected) => client.withServiceAuthorization(call, rejected), restore: async (record) => {
       if (record.realmId !== 'xm-account' || record.credential.kind !== 'new-api') throw new Error('账号凭据与当前账号不匹配')
       return client.restoreSession({ userId: Number(record.userId), cookies: [...record.credential.cookies] })
     }, endSavedSession: async (record) => {

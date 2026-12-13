@@ -258,3 +258,82 @@ describe('a late startup retry against a fresh login of the same account', () =>
     expect((await vault.get(owner))?.credential).toMatchObject({ accessToken: 'fresh-access' })
   })
 })
+
+// 存储桶临时地址（desktop-bucket-ticket.ts）借当前登录的凭证：两种账号各借各的那份，借出去的只在主进程里用。
+describe('lending the current login to the bucket ticket service', () => {
+  function start(fetchImpl: (url: string | URL, init?: RequestInit) => Promise<Response>) {
+    const vault = createSessionRealmAccountVault()
+    const createClient = createAccountClientFactory({
+      vault,
+      routes: { relayRouting: {}, proxyBypass: {}, routedAccountRelayFetch: fetchImpl, routedAccountFetch: fetchImpl } as unknown as AccountClientFactoryOptions['routes'],
+      runtimeLog: runtimeLog() as unknown as RuntimeLogStore,
+    })
+    return createRealmAccountService({ vault, createClient, quiesce: async () => undefined, startupRetryDelayMs: 0 })
+  }
+
+  it('lends the 星芒 account headers', async () => {
+    const fetchImpl = vi.fn(async (url: string | URL) => {
+      const pathname = new URL(String(url)).pathname
+      if (pathname === '/api/user/login') {
+        return json({ success: true, message: '', data: { access_token: 'fixture-access', access_expires_at: null,
+          user: { id: 7, username: 'fixture', group: 'default', role: 1, quota: 0, used_quota: 0 } } }, 200,
+        { 'set-cookie': 'refresh_token=fixture-cookie; Path=/; HttpOnly' })
+      }
+      throw new TypeError(`unexpected request in tests: ${pathname}`)
+    })
+    const accounts = start(fetchImpl)
+    await accounts.login({ username: 'fixture', password: 'fixture-password', siteId: 'solov' })
+    fetchImpl.mockClear()
+    await expect(accounts.withServiceAuthorization(async (headers) => headers, () => false))
+      .resolves.toEqual({ Authorization: 'Bearer fixture-access', 'New-Api-User': '7' })
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('lends the history account token and renews it once through the account client', async () => {
+    const user = { id: 42, username: 'history', email: 'history@example.test', balance: 1, status: 'active' }
+    let expired = false
+    const fetchImpl = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const pathname = new URL(String(url)).pathname
+      const token = new Headers(init?.headers).get('authorization')
+      const ok = (data: unknown) => json({ code: 0, message: 'success', data })
+      if (pathname === '/api/v1/auth/login') return ok({ access_token: 'history-access', refresh_token: 'history-refresh', token_type: 'Bearer', user })
+      if (pathname === '/api/v1/auth/me' || pathname === '/api/v1/user/profile') {
+        if (token === 'Bearer history-access' && !expired) return ok(user)
+        if (token === 'Bearer history-access-2') return ok(user)
+        return json({ code: 401, message: 'Unauthorized' }, 401)
+      }
+      if (pathname === '/api/v1/auth/refresh') return ok({ access_token: 'history-access-2', refresh_token: 'history-refresh-2', token_type: 'Bearer' })
+      throw new TypeError(`unexpected request in tests: ${pathname}`)
+    })
+    const accounts = start(fetchImpl)
+    await accounts.login({ username: 'history@example.test', password: 'fixture-password', siteId: 'solov-api' })
+
+    await expect(accounts.withServiceAuthorization(async (headers) => headers, () => false)).resolves.toEqual({ Authorization: 'Bearer history-access' })
+
+    expired = true
+    const seen: string[] = []
+    const result = await accounts.withServiceAuthorization(async (headers) => {
+      seen.push(headers.Authorization)
+      return seen.length === 1 ? 'login-required' : 'issued'
+    }, (value) => value === 'login-required')
+    expect(result).toBe('issued')
+    expect(seen).toEqual(['Bearer history-access', 'Bearer history-access-2'])
+    expect(accounts.client.getSessionState()).toMatchObject({ authenticated: true, account: { userId: 42 } })
+  })
+
+  it('hands back the history refusal when the token did not change', async () => {
+    const user = { id: 42, username: 'history', email: 'history@example.test', balance: 1, status: 'active' }
+    const fetchImpl = vi.fn(async (url: string | URL) => {
+      const pathname = new URL(String(url)).pathname
+      const ok = (data: unknown) => json({ code: 0, message: 'success', data })
+      if (pathname === '/api/v1/auth/login') return ok({ access_token: 'history-access', refresh_token: 'history-refresh', token_type: 'Bearer', user })
+      if (pathname === '/api/v1/auth/me' || pathname === '/api/v1/user/profile') return ok(user)
+      throw new TypeError(`unexpected request in tests: ${pathname}`)
+    })
+    const accounts = start(fetchImpl)
+    await accounts.login({ username: 'history@example.test', password: 'fixture-password', siteId: 'solov-api' })
+    const call = vi.fn(async () => 'login-required')
+    await expect(accounts.withServiceAuthorization(call, (value) => value === 'login-required')).resolves.toBe('login-required')
+    expect(call).toHaveBeenCalledTimes(1)
+  })
+})
