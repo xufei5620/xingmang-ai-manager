@@ -1,0 +1,18 @@
+# 临时：核 Grok 1.0.112 Windows 版跑钩子挑哪个 shell（和 1.0.104 对照），核完就删。
+name: tmp-grok-shell-probe
+on:
+  push:
+    branches:
+      - claude/project-thread-uc298u
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Probe Grok Windows shell choice
+        run: node scripts/tmp-grok-shell-probe.cjs

@@ -107,7 +107,7 @@ export const cliVerifiedVersions: Record<ProviderId, CliVersionCompatibility> = 
   },
   grok: {
     recommended: {
-      version: '1.0.104',
+      version: '1.0.112',
       verifiedAt: '2026-12-07',
       verifiedSites: [],
       note: '当前 npm latest 与 xAI stable;没有可读的变更记录(程序里的更新记录从 x.ai 取,沙箱连不上),本地假接口上重核出图地址、型号名单、标题型号、视频工具关着与钩子几项配置仍然生效,装插件不带 --trust 仍拒装、带了一次装好,结果与 1.0.92 逐条相同;Windows 包在沙箱里核不了(x.ai 被代理拦),星芒存储桶里没有这一版时照旧从 xAI 下载',
