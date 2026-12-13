@@ -56,7 +56,7 @@ function memoryMultipart({ loseComplete = false, errorComplete = false, complete
         // signs the explicitly declared header-list, not every wire header.
         delete headers['accept-encoding']
         assert.equal(input.headers.authorization, buildCosAuthorization({ secretId: config.secretId, secretKey: config.secretKey, method: input.method, pathname: decodeURIComponent(url.pathname), query, headers, now: now() }))
-        if (input.method !== 'DELETE') assert.equal(headers['content-md5'], digest(call.body, 'md5', 'base64'))
+        if (!['DELETE', 'GET', 'HEAD'].includes(input.method)) assert.equal(headers['content-md5'], digest(call.body, 'md5', 'base64'))
       }
       if (input.method === 'POST' && Object.hasOwn(query, 'uploads')) {
         assert.equal(input.headers['x-cos-forbid-overwrite'], 'true')
@@ -627,7 +627,7 @@ test('an existing conflicting immutable object is fully read and never starts mu
 test('a completed object with corrupt public content fails the unchanged full readback gate', async t => {
   const data = await fixture(t)
   const transport = memoryMultipart({ corruptReadback: true })
-  await assert.rejects(store(transport).publishFile(key, data.filePath, data.input), /公共下载核验失败/)
+  await assert.rejects(store(transport).publishFile(key, data.filePath, data.input), /完整回读核验失败/)
   assert.equal(transport.calls.filter(call => call.method === 'DELETE').length, 0)
 })
 
@@ -760,7 +760,7 @@ test('a caller deadline replaces the seventy-five minute default and out-of-rang
   }
 })
 
-test('global acceleration carries every multipart write while readbacks stay on the regional download host', async t => {
+test('global acceleration carries every multipart write while signed readbacks stay on the regional download host', async t => {
   const data = await fixture(t)
   const regional = `${config.bucket}.cos.ap-shanghai.myqcloud.com`
   const accelerated = `${config.bucket}.cos.accelerate.myqcloud.com`
@@ -776,8 +776,9 @@ test('global acceleration carries every multipart write while readbacks stay on 
   for (const call of transport.calls) {
     const write = !['HEAD', 'GET'].includes(call.method)
     assert.equal(call.url.hostname, write ? accelerated : regional, call.method)
-    assert.equal(Boolean(call.headers.authorization), write, call.method)
-    if (write) assert.equal(call.headers.host, accelerated)
+    // Every request is signed (the transport checks each signature); reads for the regional host.
+    assert.ok(call.headers.authorization, call.method)
+    assert.equal(call.headers.host, write ? accelerated : regional, call.method)
   }
   // COS reports slow-network errors from the acceleration endpoint too, and
   // they are diagnosed and retried exactly as on the regional one.
