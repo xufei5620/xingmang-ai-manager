@@ -448,9 +448,9 @@ describe('claude desktop mac code seed: in the background', () => {
     expect(await f.seeder.prepare(client())).toEqual({ status: 'skipped', reason: 'account-not-eligible' })
     expect(f.log).toHaveBeenCalledWith('info', 'claude-desktop.mac-code-seed.skipped', expect.any(String), expect.objectContaining({ reason: 'account-not-eligible' }))
     expect(f.fetchMock).not.toHaveBeenCalled()
-    // 不算失败：后台那次不等半小时。
+    // 不算失败：后台那次不等半小时，有了余额马上去下（放不放得进去要看文件权限，Windows 上放不进去，这里不管）。
     allowed = true
-    expect((await f.seeder.seed(claudeApp)).status).not.toBe('skipped')
+    expect(await f.seeder.seed(claudeApp)).not.toEqual({ status: 'skipped', reason: 'account-not-eligible' })
     expect(f.fetchMock).toHaveBeenCalledTimes(1)
   })
 
