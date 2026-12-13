@@ -244,6 +244,93 @@ function structuredOutputSummaryLines(results) {
   ]
 }
 
+/**
+ * GPT-6.x 用密钥时,Codex 的网页搜索不在对话请求里:模型要搜时,Codex 自己的 web.run 另发
+ * POST {base_url}/alpha/search(rust-v0.177.0 的 ext/web-search 与 codex-api endpoint/search.rs;
+ * 0.177.3 连本机假中转看过)。中转那头 new-api rc.22 起有这条路由,但只有 Codex、Sub2API、NewAPI、
+ * 高级自定义这几类渠道接得住,每次按一次 web_search_preview 计费。yoyo 12-14「加搜索探测」:看 xm 接不接得住。
+ *
+ * 这一轮不起 CLI,照 0.177.3 发的样子直接发一次:要不要搜是模型自己定的,起 CLI 说一句话多半测不到它,
+ * 还要多花一轮对话的钱。只报不拦,跟结构化输出那一节一样。
+ */
+const CODEX_WEB_SEARCH_QUERY = 'OpenAI Codex changelog'
+const CODEX_WEB_SEARCH_TIMEOUT_MS = 60_000
+const CODEX_WEB_SEARCH_MAX_BYTES = 64 * 1024
+
+/** 请求体与 0.177.3 发的同形:id、model、input(对话)、commands.search_query、settings、max_output_tokens。 */
+function codexWebSearchProbeRequest(baseUrl, model, id) {
+  return {
+    url: `${String(baseUrl).replace(/\/+$/, '')}/alpha/search`,
+    body: {
+      id,
+      model,
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: `搜一下 ${CODEX_WEB_SEARCH_QUERY}` }] }],
+      commands: { search_query: [{ q: CODEX_WEB_SEARCH_QUERY }] },
+      settings: { allowed_callers: ['direct'], external_web_access: true },
+      max_output_tokens: 10000,
+    },
+  }
+}
+
+/** 下结论。分组、凭据、余额、5xx 这类说明不了中转接不接得住,一律算没测出。 */
+function classifyCodexWebSearchProbe({ status, text, error }) {
+  if (error) return { verdict: 'unknown', detail: `请求没发成(${String(error).slice(0, 200)}),这次判定不了` }
+  const body = String(text || '')
+  const excerpt = body.replace(/\s+/g, ' ').trim().slice(0, 300)
+  if (status >= 200 && status < 300) {
+    let parsed = null
+    try { parsed = JSON.parse(body) } catch { parsed = null }
+    if (parsed && typeof parsed === 'object' && (typeof parsed.output === 'string' || Array.isArray(parsed.results))) {
+      const results = Array.isArray(parsed.results) ? parsed.results.length : 0
+      return { verdict: 'accepted', detail: `搜到了,回了 ${results} 条结果` }
+    }
+    return { verdict: 'unknown', detail: `回了 ${status},但不是 Codex 认得的搜索结果:${excerpt}` }
+  }
+  if (/does not support \/v1\/alpha\/search/i.test(body)) return { verdict: 'rejected', detail: `当前分组的渠道接不住这种请求:${excerpt}` }
+  if (/无可用渠道|无可用的渠道|no available channel/i.test(body)) return { verdict: 'rejected', detail: `分组里没有能接这种请求的渠道:${excerpt}` }
+  if (status === 404 || status === 405) return { verdict: 'rejected', detail: `中转没有这条路(${status}):${excerpt}` }
+  if (status === 401 || status === 403) return { verdict: 'unknown', detail: `密钥不认(${status}),这次判定不了` }
+  if (status === 402 || status === 429 || /余额不足|quota/i.test(body)) return { verdict: 'unknown', detail: `额度不够或限流(${status}),这次判定不了` }
+  return { verdict: 'unknown', detail: `回了 ${status}:${excerpt}` }
+}
+
+async function probeCodexWebSearch(site, key, model, fetchImpl = fetch) {
+  const { secret } = key
+  const { url, body } = codexWebSearchProbeRequest(probeRunners.codex.baseUrlFor(site), model, `xingmang-probe-${Date.now()}`)
+  let outcome
+  try {
+    const response = await fetchImpl(url, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', originator: 'codex_exec' },
+      body: JSON.stringify(body),
+      // 带着密钥,不跟跳转。
+      redirect: 'error',
+      signal: AbortSignal.timeout(CODEX_WEB_SEARCH_TIMEOUT_MS),
+    })
+    const text = (await response.text()).slice(0, CODEX_WEB_SEARCH_MAX_BYTES)
+    outcome = classifyCodexWebSearchProbe({ status: response.status, text })
+  } catch (error) {
+    outcome = classifyCodexWebSearchProbe({ error: error && error.message ? error.message : error })
+  }
+  return { siteId: site.id, model, verdict: outcome.verdict, detail: redact(outcome.detail, secret) }
+}
+
+/** summary 里「GPT-6.x 网页搜索」那一节。没探测 Codex 时没有这一节。 */
+function codexWebSearchSummaryLines(results) {
+  if (results.length === 0) return []
+  const labels = { accepted: '接得住', rejected: '**接不住**', unknown: '没测出' }
+  return [
+    '',
+    '### Codex：中转接不接得住 GPT-6.x 的网页搜索',
+    '',
+    '不影响上面的结论，也不让作业变红。GPT-6.x 用密钥时 Codex 要搜就另发 `POST {base_url}/alpha/search`；接不住时模型拿到报错、不搜照常回答。接不住要服务端给这个分组配 Codex、Sub2API 或 NewAPI 类的渠道（见 `docs/CLI-VERIFIED-VERSIONS.md`「Codex 记忆与网页搜索」）。',
+    '',
+    '| 站点 | 型号 | 结论 | 说明 |',
+    '| --- | --- | --- | --- |',
+    ...results.map((result) => `| \`${result.siteId}\` | \`${result.model}\` | ${labels[result.verdict] || '没测出'} | ${result.detail} |`),
+  ]
+}
+
 /** 只有 rejected 才让作业变红 —— 那是名单要挡的那一类。其余是探测自身的问题,也要红,但文案不同。 */
 function summarize(results) {
   if (results.some((result) => result.verdict === 'rejected')) return { ok: false, headline: '推荐版本在中转上被拒绝,不要合入' }
@@ -492,6 +579,7 @@ async function main() {
 
   const results = []
   const structuredOutputResults = []
+  const webSearchResults = []
   for (const provider of providers) {
     const recommended = cliVerifiedVersions[provider].recommended
     const install = await runCommand('npm', [
@@ -510,6 +598,11 @@ async function main() {
     for (const pass of extraProbePasses(provider, bundledCodexModels)) {
       for (const site of sites) {
         results.push(await probeSite(provider, executable, site, recommended.version, resolveProbeKey(provider, process.env), pass.model, pass))
+      }
+    }
+    if (provider === 'codex') {
+      for (const site of sites) {
+        webSearchResults.push(await probeCodexWebSearch(site, resolveProbeKey(provider, process.env), defaultCliModels[provider]))
       }
     }
     if (provider === 'claude') {
@@ -536,6 +629,7 @@ async function main() {
     '跑通的站点 id 请写进名单里对应那条 `recommended` 的 `verifiedSites`，当前分别是：',
     ...providers.map((provider) => `- ${cliCatalog[provider].name}：\`[${cliVerifiedVersions[provider].recommended.verifiedSites.join(', ')}]\``),
     ...structuredOutputSummaryLines(structuredOutputResults),
+    ...codexWebSearchSummaryLines(webSearchResults),
   ]
   for (const result of results.filter((entry) => entry.verdict !== 'ok')) {
     lines.push('', `<details><summary><code>${result.provider}</code>${result.pass ? `（${result.pass}）` : ''} @ <code>${result.siteId}</code> 的输出</summary>`, '', '```', result.output || '(没有输出)', '```', '', '</details>')
@@ -551,4 +645,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { codexEffortProbeModel, codexPersistentProbeModel, extraProbePasses, probeResultLabel, structuredOutputProbeSettings, structuredOutputProbeArgv, classifyStructuredOutputProbe, structuredOutputSummaryLines, probedSites, UNPROBED_SITES, resolveProbeKey, PROVIDER_KEY_VARIABLES, classifyProbe, claudeStreamEvidence, displayOutput, probeSite, summarize, redact, probeRunners, codexProbeConfigText, pinnedProviders, PROBED_PROVIDERS, KEY_VARIABLE }
+module.exports = { codexWebSearchProbeRequest, classifyCodexWebSearchProbe, probeCodexWebSearch, codexWebSearchSummaryLines, codexEffortProbeModel, codexPersistentProbeModel, extraProbePasses, probeResultLabel, structuredOutputProbeSettings, structuredOutputProbeArgv, classifyStructuredOutputProbe, structuredOutputSummaryLines, probedSites, UNPROBED_SITES, resolveProbeKey, PROVIDER_KEY_VARIABLES, classifyProbe, claudeStreamEvidence, displayOutput, probeSite, summarize, redact, probeRunners, codexProbeConfigText, pinnedProviders, PROBED_PROVIDERS, KEY_VARIABLE }

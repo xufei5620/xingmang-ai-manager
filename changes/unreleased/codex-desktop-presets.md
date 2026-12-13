@@ -22,6 +22,9 @@
   `[tools] web_search = true/false`）不动；随机输入测试钉住。`relayTemplateRevision` 8 → 9：老客户下次开机（Codex 没开着时）补一次，先备份。
 - 中转探测（`probe-cli-relay.cjs`）Codex 多跑一轮 Max 档（名单里第一个带 max 的菜单型号，现在是 gpt-6.3-astra，请求里原样发
   `reasoning.effort = "max"`），探测配置跟模板一样带 `web_search = "live"`。
+- 中转探测另加一节「中转接不接得住 GPT-6.x 的网页搜索」（yoyo「加搜索探测」）：照 0.177.3 发的样子直接发一次
+  `POST {base_url}/alpha/search`（`probeCodexWebSearch`，不跟跳转、密钥不进 summary），按回话分「接得住 / 接不住 / 没测出」。
+  只报不拦，跟结构化输出那一节一样；每跑一次花一次搜索的钱。
 - 主链路冒烟（`cli-config-smoke.cjs`）的型号核对不算 Codex 记忆的整理请求：开了记忆以后第一次启动，Codex 另起一条连接、
   用它自己写死的 gpt-6.1-terra 整理记忆，请求头带 `x-openai-memgen-request`。密钥照样要是写进去的那把，只有它一条、
   没有客户那句话的照样算失败。
@@ -30,5 +33,6 @@
   `web_search`；GPT-6.x 这一代（Responses Lite）请求里没有它，改由 Codex 自己的 `web.run`（代码模式里的 `tools.web__run`）
   在模型要搜时另发 `POST {base_url}/alpha/search`，带客户密钥，请求体是 `id`、`model`、`input`（整段对话）、
   `commands.search_query`、`settings.external_web_access`。中转回错时模型拿到报错照样回答，不中断。
-- 没演过：中转上 effort `max`（等探测那一轮）、中转上真搜（GPT-5.5 的托管搜索、GPT-6.x 的 `/v1/alpha/search`）、记忆那两个型号在历史账号站有没有；
+- 中转探测（CI 的 cli-relay-probe）在 solov 上用 0.177.3 跑了 Max 档 gpt-6.3-astra，请求成功返回。
+- 没演过：中转上真搜（GPT-5.5 的托管搜索、GPT-6.x 的 `/v1/alpha/search`）、记忆那两个型号在历史账号站有没有；
   老版桌面端（26.1201 及更早）读这份推理档位清单；桌面端里的显示。
