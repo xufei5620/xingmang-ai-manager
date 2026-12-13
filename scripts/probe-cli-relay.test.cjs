@@ -407,6 +407,30 @@ test('the web search probe keeps the key out of what it reports and does not fol
   assert.equal(thrown.verdict, 'unknown')
 })
 
+test('the web search probe judges by the plain output Codex 0.177.3 requires, not by the encrypted copy', () => {
+  const both = classifyCodexWebSearchProbe({ status: 200, text: JSON.stringify({ encrypted_output: 'gAAAA', output: 'result text', results: [{}, {}] }) })
+  assert.equal(both.verdict, 'accepted')
+  assert.match(both.detail, /明文结果 11 字/)
+  assert.match(both.detail, /results 2 条/)
+  // Codex cannot read a reply without output at all: the model gets an error, as if it never searched.
+  const encryptedOnly = classifyCodexWebSearchProbe({ status: 200, text: JSON.stringify({ encrypted_output: 'gAAAA', results: [] }) })
+  assert.equal(encryptedOnly.verdict, 'rejected')
+  assert.match(encryptedOnly.detail, /encrypted_output/)
+  assert.equal(encryptedOnly.detail.includes('gAAAA'), false)
+  assert.equal(classifyCodexWebSearchProbe({ status: 200, text: '{"something":"else"}' }).verdict, 'unknown')
+  assert.equal(classifyCodexWebSearchProbe({ status: 200, text: '', truncated: true }).verdict, 'unknown')
+})
+
+test('the web search probe reads a reply far larger than 64KB to the end', async () => {
+  const reply = JSON.stringify({ encrypted_output: 'x'.repeat(200 * 1024), output: 'result text', results: [{}] })
+  async function fakeFetch() {
+    return { status: 200, text: async () => reply }
+  }
+  const site = { id: 'solov', providerBaseUrls: { codex: 'https://relay.example/v1' } }
+  const result = await probeCodexWebSearch(site, { variable: KEY_VARIABLE, secret: 'sk-probe-secret-value-123456' }, 'gpt-6.3-astra', fakeFetch)
+  assert.equal(result.verdict, 'accepted')
+})
+
 test('the web search section only appears when Codex was probed', () => {
   assert.deepEqual(codexWebSearchSummaryLines([]), [])
   const lines = codexWebSearchSummaryLines([{ siteId: 'solov', model: 'gpt-6.3-astra', verdict: 'rejected', detail: '中转没有这条路(404)' }])
