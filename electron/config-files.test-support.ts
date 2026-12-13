@@ -37,6 +37,11 @@ export const testModels: Record<ProviderId, string> = {
 }
 // Codex must not send response.interrupt over the relay's WebSocket (see keepCodexRelayResponsesUninterrupted).
 export const uninterruptedFeatures = { instant_interrupt: false, defer_mailbox_preemption: true }
+// What the current-account Codex config presets for the desktop app (see applyCodexRelayDesktopPresets).
+export const codexDesktopPresets = {
+  'show-context-window-usage': true,
+  'enabled-reasoning-efforts': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+}
 
 export function temporaryHome(): string {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-config-test-'))

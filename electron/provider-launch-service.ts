@@ -359,8 +359,8 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     launchOptions: { injectChinese?: boolean; accountWork?: QueuedAccountWork } = {},
   ): Promise<CodexDesktopLaunchResult> {
     // Configs created before the permission picker was introduced often omit
-    // both legacy fields. Add only missing defaults so a mirror-installed
-    // Desktop gets the same interactive baseline as a local installation.
+    // both legacy fields. Add only the missing ones, with the same values the
+    // current-account template writes (config-files.ts codexRelayApprovalPolicy).
     try {
       // Only normalize configs managed by Xingmang. An official/custom Codex
       // profile is user-owned and must remain byte-for-byte untouched here.

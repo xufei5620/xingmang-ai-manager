@@ -227,17 +227,27 @@ function modelsOf(entry) {
   return entry.transport === 'websocket' ? entry.models : [entry.model].filter(Boolean)
 }
 
+/**
+ * Codex 记忆（[features] memories，2026-12-13 起星芒替客户打开）在后台另起的整理请求：第一次启动就有一条，
+ * 型号是 Codex 自己写死的 gpt-6.1-terra / gpt-6-luna，单独一条连接，请求头带 x-openai-memgen-request
+ * （0.177.3 连本机假中转核过）。它不是客户敲的那句话，型号对不上配置是正常的；密钥照样得是写进去的那把。
+ */
+function isMemoryGenerationRequest(entry) {
+  return Array.isArray(entry.headers) && entry.headers.includes('x-openai-memgen-request')
+}
+
 /** 一次运行算不算过。返回发现的问题，空数组就是过了。 */
 function judgeRun(result, requests, expectedModel, timeoutMs = RUN_TIMEOUT_MS) {
   const problems = []
   if (result.timedOut) problems.push(`${timeoutMs / 1000} 秒内没跑完，被强制结束`)
   else if (result.code !== 0) problems.push(`退出码 ${result.code}`)
   const modelRequests = requests.filter(isModelRequest)
-  if (modelRequests.length === 0) {
+  const conversationRequests = modelRequests.filter((entry) => !isMemoryGenerationRequest(entry))
+  if (conversationRequests.length === 0) {
     problems.push('没有一条对话请求送到假中转：CLI 没认配置里的地址')
   } else {
     if (modelRequests.some((entry) => entry.credential !== 'expected')) problems.push('对话请求带的不是星芒写进配置的那把密钥')
-    const models = [...new Set(modelRequests.flatMap(modelsOf))]
+    const models = [...new Set(conversationRequests.flatMap(modelsOf))]
     const wrong = models.filter((model) => model !== expectedModel)
     if (wrong.length > 0) problems.push(`请求里的型号是 ${wrong.join('、')}，配置里写的是 ${expectedModel}`)
   }

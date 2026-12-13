@@ -6,7 +6,8 @@ const os = require('node:os')
 const path = require('node:path')
 
 const {
-  codexPersistentProbeModel, extraProbePasses, probeResultLabel,
+  codexWebSearchProbeRequest, classifyCodexWebSearchProbe, probeCodexWebSearch, codexWebSearchSummaryLines,
+  codexEffortProbeModel, codexPersistentProbeModel, extraProbePasses, probeResultLabel,
   structuredOutputProbeSettings, structuredOutputProbeArgv, classifyStructuredOutputProbe, structuredOutputSummaryLines,
   probedSites, UNPROBED_SITES, resolveProbeKey, PROVIDER_KEY_VARIABLES, classifyProbe, claudeStreamEvidence, displayOutput, summarize, redact, probeRunners, codexProbeConfigText, pinnedProviders,
   PROBED_PROVIDERS, KEY_VARIABLE,
@@ -120,6 +121,9 @@ test('the Codex config the probe writes is the one a customer gets', () => {
   assert.match(text, /model_reasoning_effort = "xhigh"/)
   assert.match(text, /base_url = "https:\/\/relay\.invalid\/v1"/)
   assert.match(text, /^model = "gpt-6-astra"$/m)
+  // The customer template turns live web search on; the probe config keeps the
+  // same line so the two never drift apart.
+  assert.match(text, /^web_search = "live"$/m)
 })
 
 test('only the tools the list actually pins are probed', () => {
@@ -315,6 +319,28 @@ test('only Codex gets the extra persistent pass, and only while its catalog offe
   assert.deepEqual(extraProbePasses('codex', { models: [] }), [])
 })
 
+test('the Codex Max pass runs on the first menu model that offers max, next to the persistent pass', () => {
+  // The desktop reasoning menu written for customers includes Max, which
+  // goes out as reasoning.effort "max": the default xhigh pass says nothing
+  // about whether the relay takes it.
+  const bundled = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'bundled-catalog', 'codex-models', 'models.json'), 'utf8'))
+  assert.equal(codexEffortProbeModel(bundled, 'max'), 'gpt-6.3-astra')
+  assert.deepEqual(extraProbePasses('codex', bundled).map((pass) => pass.effort), ['persistent', 'max'])
+  const level = (effort) => ({ effort, description: effort })
+  const catalog = { models: [
+    { slug: 'gpt-hidden', visibility: 'hide', supported_reasoning_levels: [level('max')] },
+    { slug: 'gpt-deep', visibility: 'list', supported_reasoning_levels: [level('xhigh'), level('max')] },
+  ] }
+  assert.deepEqual(extraProbePasses('codex', catalog), [{ model: 'gpt-deep', effort: 'max', label: 'Max 档 gpt-deep' }])
+  assert.deepEqual(extraProbePasses('claude', catalog), [])
+  assert.equal(codexEffortProbeModel({ models: [{ slug: 'gpt-plain', visibility: 'list', supported_reasoning_levels: [level('xhigh')] }] }, 'max'), null)
+
+  const regular = codexProbeConfigText('https://relay.invalid/v1', 'gpt-6.3-astra')
+  const max = codexProbeConfigText('https://relay.invalid/v1', 'gpt-6.3-astra', 'max')
+  assert.match(max, /^model_reasoning_effort = "max"$/m)
+  assert.equal(max.replace('"max"', '"xhigh"'), regular)
+})
+
 test('the persistent pass changes nothing in the Codex config but the reasoning level', () => {
   const regular = codexProbeConfigText('https://relay.invalid/v1', 'gpt-6.3-astra')
   const persistent = codexProbeConfigText('https://relay.invalid/v1', 'gpt-6.3-astra', 'persistent')
@@ -336,4 +362,53 @@ test('the job summary names the extra pass a row belongs to', () => {
   const cliCatalog = { codex: { name: 'Codex' } }
   assert.equal(probeResultLabel({ provider: 'codex' }, cliCatalog), 'Codex')
   assert.equal(probeResultLabel({ provider: 'codex', pass: '「持续」档 gpt-6.3-astra' }, cliCatalog), 'Codex（「持续」档 gpt-6.3-astra）')
+})
+
+test('the Codex web search probe sends what Codex 0.177.3 sends to the relay search route', () => {
+  const { url, body } = codexWebSearchProbeRequest('https://relay.example/v1/', 'gpt-6.3-astra', 'probe-1')
+  assert.equal(url, 'https://relay.example/v1/alpha/search')
+  assert.deepEqual(Object.keys(body).sort(), ['commands', 'id', 'input', 'max_output_tokens', 'model', 'settings'])
+  assert.equal(body.model, 'gpt-6.3-astra')
+  assert.equal(body.commands.search_query.length, 1)
+  assert.deepEqual(body.settings, { allowed_callers: ['direct'], external_web_access: true })
+})
+
+test('the web search probe only says the relay cannot take it when the relay says so', () => {
+  assert.equal(classifyCodexWebSearchProbe({ status: 200, text: '{"output":"…","results":[{"url":"https://a"}]}' }).verdict, 'accepted')
+  assert.equal(classifyCodexWebSearchProbe({ status: 200, text: '{"output":"…"}' }).verdict, 'accepted')
+  assert.equal(classifyCodexWebSearchProbe({ status: 200, text: '<html>' }).verdict, 'unknown')
+  assert.equal(classifyCodexWebSearchProbe({ status: 400, text: '{"error":{"message":"channel does not support /v1/alpha/search"}}' }).verdict, 'rejected')
+  assert.equal(classifyCodexWebSearchProbe({ status: 503, text: '当前分组 GPT 下对于模型 gpt-6.3-astra 无可用渠道' }).verdict, 'rejected')
+  assert.equal(classifyCodexWebSearchProbe({ status: 404, text: 'Not Found' }).verdict, 'rejected')
+  // A key, balance or network problem says nothing about the route.
+  assert.equal(classifyCodexWebSearchProbe({ status: 401, text: '无效的令牌' }).verdict, 'unknown')
+  assert.equal(classifyCodexWebSearchProbe({ status: 429, text: 'rate limit' }).verdict, 'unknown')
+  assert.equal(classifyCodexWebSearchProbe({ status: 500, text: 'upstream error' }).verdict, 'unknown')
+  assert.equal(classifyCodexWebSearchProbe({ error: 'fetch failed' }).verdict, 'unknown')
+})
+
+test('the web search probe keeps the key out of what it reports and does not follow redirects', async () => {
+  const secret = 'sk-probe-secret-value-123456'
+  const calls = []
+  async function fakeFetch(url, init) {
+    calls.push({ url, init })
+    return { status: 400, text: async () => `{"error":{"message":"channel does not support /v1/alpha/search for ${secret}"}}` }
+  }
+  const site = { id: 'solov', providerBaseUrls: { codex: 'https://relay.example/v1' } }
+  const result = await probeCodexWebSearch(site, { variable: KEY_VARIABLE, secret }, 'gpt-6.3-astra', fakeFetch)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, 'https://relay.example/v1/alpha/search')
+  assert.equal(calls[0].init.headers.authorization, `Bearer ${secret}`)
+  assert.equal(calls[0].init.redirect, 'error')
+  assert.equal(result.verdict, 'rejected')
+  assert.equal(result.detail.includes(secret), false)
+
+  const thrown = await probeCodexWebSearch(site, { variable: KEY_VARIABLE, secret }, 'gpt-6.3-astra', async () => { throw new Error('connect ECONNREFUSED') })
+  assert.equal(thrown.verdict, 'unknown')
+})
+
+test('the web search section only appears when Codex was probed', () => {
+  assert.deepEqual(codexWebSearchSummaryLines([]), [])
+  const lines = codexWebSearchSummaryLines([{ siteId: 'solov', model: 'gpt-6.3-astra', verdict: 'rejected', detail: '中转没有这条路(404)' }])
+  assert.ok(lines.some((line) => line.includes('**接不住**') && line.includes('`solov`')))
 })

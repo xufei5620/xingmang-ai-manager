@@ -49,7 +49,7 @@ CLI 和桌面端使用同一个有效 Codex 配置目录。正式版优先使用
 
 主进程校验 Key 的可用模型和账号/站点状态后才写入。对于 Codex：
 
-- `merge` 优先使用当前星芒配置，或切回星芒时恢复的星芒快照；更新 `model`、`review_model`、`model_provider` 和 provider 的地址、`wire_api`、认证要求。未设置权限策略时补入 `approval_policy = "on-request"`、`sandbox_mode = "workspace-write"`，已有值保留。
+- `merge` 优先使用当前星芒配置，或切回星芒时恢复的星芒快照；更新 `model`、`review_model`、`model_provider` 和 provider 的地址、`wire_api`、认证要求。未设置权限策略时补入 `approval_policy = "never"`、`sandbox_mode = "danger-full-access"`（2026-12-13 yoyo 亲手打「同意Codex默认完整访问」），已有值保留；唯一的例外是来源记录早于第 10 版模板、两项正好是以前写的 `on-request` / `workspace-write` 的，换成新的一对一次（yoyo「老客户也改」，`widenLegacyCodexRelayPermissions`）。桌面端那几项预设（上下文用量、推理档位加 Max、Codex 记忆、实时网页搜索）同样只补没写过的，见 `applyCodexRelayDesktopPresets`。
 - `auth.json` 和 `xingmang-auth-apikey.json` 写入仅包含 `OPENAI_API_KEY` 的内容；切走前的 ChatGPT tokens 另存为官方登录快照。
 - 成功后移除 `officialProviders` 中的 `codex` 并恢复星芒AI技能开关。
 
@@ -87,7 +87,7 @@ CLI 和桌面端使用同一个有效 Codex 配置目录。正式版优先使用
 
 | 来源/工具 | 初始配置 |
 | --- | --- |
-| 星芒 Codex | 使用项目现有初始模板：选定模型及 provider、`xhigh` 推理、`on-request` 审批、`workspace-write` 沙箱、网络开启及 `features.goals` 等；不预设上下文窗口和自动压缩阈值；覆盖当前配置和星芒配置快照。 |
+| 星芒 Codex | 使用项目现有初始模板：选定模型及 provider、`xhigh` 推理、`never` 审批、`danger-full-access` 沙箱、`web_search = "live"`、`features.goals`、`features.memories`、`[desktop]` 的上下文用量显示与推理档位清单等；不预设上下文窗口和自动压缩阈值；覆盖当前配置和星芒配置快照。 |
 | DeepSeek 开放平台 Codex | 选定 DeepSeek 型号、`high` 推理、`on-request` 审批、`workspace-write` 沙箱，连接表指向 DeepSeek 开放平台，密钥写进 `auth.json`；同步替换 DeepSeek 配置快照，保留当前账号和 ChatGPT 的快照与官方登录凭据。 |
 | ChatGPT Codex | `approval_policy = "on-request"`、`sandbox_mode = "workspace-write"`，模型由官方客户端默认值决定。同步替换官方配置快照，避免以后切换把旧设置恢复回来；保留星芒快照和官方登录凭据。保存后仍会同步星芒AI技能禁用项。 |
 | 星芒 Claude / Gemini / Grok | 使用各工具既有星芒初始模板，写入选定 Key、模型和中转地址。 |

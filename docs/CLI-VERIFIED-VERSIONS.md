@@ -190,6 +190,9 @@ Claude Code 的 `fallbackModel`（settings.json，型号数组，最多认三个
 | Codex 的后台服务 | `~/.codex/config.toml` 的 `[features] daemon_auto_start`；从本软件打开时另带 `--no-daemon`（已装 ≥ 0.156.0） | 0.157.0 起开：交互会话自动拉起多窗口共享用的后台服务，退出 Codex 后仍常驻 | `false`（用户写过就不动；切回 ChatGPT 不收回） | 低配电脑上是没人要的常驻开销；Windows 上外层 Job Object 不许脱离时直接报错退出。`codex agents` 自己会按需拉起服务，不受影响；0.155.x 只在日志记一行未知键 |
 | Codex 的型号名单 | `~/.codex/config.toml` 顶层的 `model_catalog_json`，指向同目录的 `xingmang-models.json` | 只用二进制自带的名单（桌面端自带的 Codex 常比命令行旧，26.930 那批没有 GPT-6.1 Sol） | 随包官方名单里当前 Key 能用的那几项，原样照抄（用户自己设过就不动；命令行低于名单要求的版本、桌面端早于 26.917 那批不写；切回 ChatGPT 收回） | 不写的话中转开了新型号，桌面端菜单里也选不到；见 `docs/CODEX-ACCOUNT-CONFIG.md`「型号名单」 |
 | Codex 在 Windows 上的沙箱档位 | `~/.codex/config.toml` 的 `[windows] sandbox`（只在 Windows 上写） | 未设：第一次跑命令弹英文沙箱设置，推荐档还要一次管理员确认 | `"unelevated"`（用户写过就不动；切回 ChatGPT 不收回） | `sandbox_mode` 仍是 `workspace-write`，只是换成不需要提权的实现；按 0.156.1 源码（`tui/src/app/platform_actions.rs`）配了档位就不再弹引导，**Windows 真机没验证** |
+| Codex 的审批与沙箱 | `~/.codex/config.toml` 顶层的 `approval_policy` / `sandbox_mode` | 按目录信任决定，桌面端每次改动都要点批准 | `"never"` / `"danger-full-access"`（2026-12-13 起，yoyo 亲手打「同意Codex默认完整访问」；用户写过就不动；以前星芒写的 `on-request` / `workspace-write` 那一对按 yoyo「老客户也改」换一次，见下「老客户的配置怎么跟上这张表」第 10 版；切回 ChatGPT 不收回） | 放宽安全：AI 不问就能改电脑上的文件、联网、装东西。手机遥控每轮自己带 `on-request`，不受影响 |
+| Codex 桌面端的显示与推理档位 | `~/.codex/config.toml` 的 `[desktop] show-context-window-usage` / `enabled-reasoning-efforts` | 不显示上下文用量；档位清单没有 Max（26.1209：low…xhigh、ultra、persistent） | `true`；`["low", "medium", "high", "xhigh", "max", "ultra"]`（用户写过就不动；切回 ChatGPT 不收回） | 「可用推理级别」那一行要 OpenAI 的开关服务点头才显示，星芒密钥客户多半看不到、自己加不了 Max；不写 persistent，没登 ChatGPT 时桌面端自己补 |
+| Codex 记忆与网页搜索 | `~/.codex/config.toml` 的 `[features] memories`、顶层 `web_search` | 记忆关；网页搜索缓存（完整访问时 Codex 自己升成实时） | `true`；`"live"`（用户写过就不动，旧写法 `[features] web_search_request` / `web_search_cached`、`[tools] web_search = true/false` 也算写过；切回 ChatGPT 不收回） | 记忆开了以后第一次启动就有一条 gpt-6.1-terra 的整理请求（请求头 `x-openai-memgen-request`），之后每次启动挑最多 2 个闲置 6 小时以上的旧对话用 gpt-6-luna 总结，走客户密钥扣费，失败不影响回答；GPT-5.5 这类在对话请求里带托管的 `web_search`；GPT-6.x 这一代（Responses Lite）改由 Codex 自己的 `web.run` 另发 `POST {base_url}/alpha/search`（new-api rc.22 起有这条路由，按一次 `web_search_preview` 计费，只有 Codex、Sub2API、NewAPI、自定义这几类渠道接得住）。两条都是 0.177.3 连假中转看过，中转上真搜没演过 |
 | Claude 里别家中转留下的设置 | `~/.claude/settings.json` 的 `env.ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` / `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` 与顶层 `apiKeyHelper` | 用户自己写的，原样生效 | 接当前账号时挪进 `~/.claude/xingmang-claude-foreign-settings.json`，切回官方原样放回（当时已有同名项就不覆盖） | 它们会顶掉当前账号的 Key 或型号，界面却显示正常（全面检测 Q7） |
 | Grok 的型号名单与附带型号 | `~/.grok/config.toml` 的 `[models] allowed_models` / `session_summary` / `image_description` | 名单不限（内置 grok-4.6、grok-4.5 也在）；标题钉在字面量 `grok-4.6` | 只留中转那一项，标题与看图都用它（用户写过就不动） | 内置型号走 xAI 自己的服务，国内连不上、也不走当前账号；中转型号不叫 grok-4.6 时标题会悄悄失败 |
 | Grok 的钩子（提醒与防睡） | `~/.grok/config.toml` 的 `[compat.claude] hooks` 与 `[[hooks.*]]` | 兼容开：顺手跑 `~/.claude/settings.json` 的钩子；自己没有钩子 | 兼容关（用户写过就不动）；每轮开始 / 结束 / 出错 / 打断 / 等人 / 退出各挂一条起随包脚本的命令。Windows 上按 Grok 会挑的 shell 写 PowerShell 或 sh 写法，推不出来（`GROK_SHELL=cmd`）就不写 | Grok 不认 Claude 钩子的 `args`，兼容开着每轮报错；没有自己的钩子就没有中文提醒、也挡不住睡眠 |
@@ -364,6 +367,11 @@ Claude Code 的 `fallbackModel`（settings.json，型号数组，最多认三个
 - 第 6 版的 Codex、Grok 全局说明（配置目录里没有任何一份时放的那份「用中文回复」`AGENTS.md`）不是配置里的键，
   但在工具配置目录里，所以进 `fillRelayTemplateDefaults` 的同一次两阶段提交（`globalResponseLanguagePlans`），保存配置时也一起写。
 - 第 8 版（2026-11-17）补的是 Grok 的 `[features] video_gen = false`（K5），只在没写过这一项时补。
+- 第 9 版（2026-12-13）收回星芒以前写的 `[analytics] enabled = false`、补 `[otel] metrics_exporter = "none"`（#2371）。
+- 第 10 版（2026-12-14）补 Codex 桌面端那几项预设，另有一处**换值**：yoyo 定「老客户也改」，记录版本低于 10 的
+  Codex 配置，权限两项正好是以前模板写的「`on-request` + `workspace-write`」（或没写）时换成「`never` +
+  `danger-full-access`」（`widenLegacyCodexRelayPermissions`）。开机补设置和保存配置都按来源记录的版本号决定
+  换不换（`withLegacyPermissionWidening`），换完记下第 10 版，客户以后改回去不再动；有一项是别的值就两项都不动。
 
 **规矩：往 `fillCodex/Claude/Gemini/GrokRelayTemplateDefaults` 里加了新的一项，就把
 `relayTemplateRevision` 加一**，否则老客户拿不到。只在保存路径里加、不进补缺清单的项（比如跟着
