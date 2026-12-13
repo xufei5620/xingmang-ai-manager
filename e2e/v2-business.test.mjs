@@ -4889,7 +4889,7 @@ test('cancelling the password dialog drops the typed secrets and Esc confirms be
       await Promise.all([
         reopened.getByLabel('原密码', { exact: true }).inputValue(),
         reopened.getByLabel('新密码', { exact: true }).inputValue(),
-        reopened.getByLabel('再次输入', { exact: true }).inputValue(),
+        reopened.getByLabel('确认新密码', { exact: true }).inputValue(),
       ]),
       ['', '', ''],
     )

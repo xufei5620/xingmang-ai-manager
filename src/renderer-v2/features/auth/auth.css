@@ -149,8 +149,12 @@
 .auth-error > span, .auth-message > span, .auth-note > span { min-width: 0; }
 .auth-register-turnstile > div { display: grid; gap: 8px; min-width: 0; }
 .auth-error .auth-link { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
-.auth-status-error { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
-.auth-status-error > .auth-error { align-self: stretch; }
+/* 连不上账号服务：「重新读取」跟红字同一行放在右边，不再另起一行。 */
+.auth-status-error { align-items: center; }
+.auth-status-error > span { flex: 1; }
+.auth-status-error > .xm-btn { flex: none; }
+/* 「验证码已发送至 …」贴在验证码格子正下方，不跟下一格隔一整个间距。 */
+.auth-code-sent { margin-top: -6px; }
 .auth-hint { margin: 0; color: var(--text-2); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
 /* 链接样式的按钮：金色字、悬停加下划线，照 v4 的 .link。 */
 .auth-link { padding: 0; border: 0; background: none; color: var(--gold-tx); font: inherit; font-weight: 500; cursor: pointer; }
