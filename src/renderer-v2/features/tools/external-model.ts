@@ -14,15 +14,52 @@ export function visibleExternalClients(os: WindowOs, statuses: ExternalClientSta
   return os === 'linux' ? noExternalClients : statuses
 }
 
-/** Presentation only: external clients never enter the provider/configuration ToolId union. */
-export function presentExternalClients(statuses: ExternalClientStatus[]) {
+/** Claude Desktop 被 CC Switch 换成它那份时，卡上中间那行（yoyo 2026-12-13「桌面端接管」）。 */
+export const externalCcSwitchDetail = '正在使用 CC Switch 中的设置，未使用当前账号'
+
+const externalCcSwitchKeptKey = 'xingmang-v2:claude-desktop-cc-switch-kept:v1'
+
+/**
+ * 客户在 Claude Desktop 卡的「…」里点过「保留当前配置」：他就是要用 CC Switch 那份，不再提醒。
+ * 只记在本机界面这一侧（同命令行工具的「保留当前配置」），一键恢复或重新保存成功后清掉。
+ */
+export function readExternalCcSwitchKept(storage: Pick<Storage, 'getItem'> | null): boolean {
+  try { return storage?.getItem(externalCcSwitchKeptKey) === '1' } catch { return false }
+}
+
+export function writeExternalCcSwitchKept(storage: Pick<Storage, 'setItem' | 'removeItem'> | null, kept: boolean): void {
+  try {
+    if (kept) storage?.setItem(externalCcSwitchKeptKey, '1')
+    else storage?.removeItem(externalCcSwitchKeptKey)
+  } catch { /* 存不下就是下次还提醒，不碍事。 */ }
+}
+
+/**
+ * 认下过 CC Switch 那份以后，真检测回来的 Claude Desktop 已经不在用它那份了（一键恢复了、重新保存了、在 CC Switch
+ * 里切走了）：这个记号作废，下次再被接管照样提醒。开机先摆的上次结果、检测出错的那一行不算数。
+ */
+export function externalCcSwitchKeptExpired(statuses: readonly ExternalClientStatus[]): boolean {
+  const desktop = statuses.find((entry) => entry.tool === 'claudeDesktop')
+  return desktop !== undefined && desktop.installed && !desktop.cachedAt && !desktop.detectionError && !desktop.configurationError
+    && desktop.ccSwitchProfile !== true
+}
+
+/**
+ * Presentation only: external clients never enter the provider/configuration ToolId union.
+ * ccSwitchKept：客户选过「保留当前配置」，CC Switch 那份照旧当作别处的设置，不说「已被接管」。
+ */
+export function presentExternalClients(statuses: ExternalClientStatus[], options: { ccSwitchKept?: boolean } = {}) {
   return clientConnections.flatMap((definition) => {
     const status = statuses.find((entry) => entry.tool === definition.id)
     if (!status) return []
     // Claude Desktop 选了官方登录：用的是客户自己的 Claude 账号，能直接打开，不是没连上。
     const official = status.officialAccount === true && !status.configurationError
     const ready = official || (!status.configurationError && (status.configurationReady ?? (status.configured || status.configurationSource === 'other')))
-    const configurationStatus: 'ready' | 'official' | 'unknownSource' | 'unconfigured' = !ready ? 'unconfigured' : official ? 'official'
+    // 正在用的是 CC Switch 加的那份（只认它固定的编号，主进程 ccSwitchProfile）：照样打得开，但没在用当前账号，
+    // 以前这里是绿色「已配置」还写着别家的型号名，客户看不出被换过（「桌面端接管」）。
+    const ccSwitch = ready && !official && status.ccSwitchProfile === true && !status.configured && options.ccSwitchKept !== true
+    const configurationStatus: 'ready' | 'official' | 'unknownSource' | 'unconfigured' | 'ccSwitch' = !ready ? 'unconfigured' : official ? 'official'
+      : ccSwitch ? 'ccSwitch'
       : status.configurationReady === true || status.configured ? 'ready' : 'unknownSource'
     // WorkBuddy 星芒不装、不给下载（yoyo 2026-11-18「下线」）：没装时按钮是「重新检测」，客户自己装好后点一下就认得出。
     const action = status.detectionError || (!status.installed && status.tool === 'workbuddy') ? 'scan' : !status.installed ? 'install' : ready ? 'launch' : 'configure'
@@ -31,6 +68,7 @@ export function presentExternalClients(statuses: ExternalClientStatus[]) {
       disabled: action === 'install' ? !status.installSupported : action === 'launch' ? !status.launchSupported : false,
       detail: detectionFailureMessage(status.detectionError) ?? snapshotErrorMessage(status.configurationError) ?? (!status.installed ? status.installHint ?? definition.vendor
         : official ? [officialAccountNames.claude, version, status.running ? '运行中' : null].filter(Boolean).join(' · ')
+        : ccSwitch ? externalCcSwitchDetail
         : [version, status.running ? '运行中' : null,
           // 换了线路、客户端开着这次没换成（第四十三批 A）：这时摆模型名，客户看不出这一行还连着原来那条。
           status.running && status.routePending ? status.routeRecheck ? '正在运行，完全退出后将自动切换到当前线路' : '连接线路暂未变更，请完全退出后点击「重新检测」'

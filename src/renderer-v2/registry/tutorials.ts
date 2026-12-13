@@ -1190,7 +1190,7 @@ export const tutorialTopics: readonly TutorialTopic[] = [
           { title: statuses.tool.cliHooksStale[0], detail: '软件写入工具的提醒设置（完成或出错时通知、运行时阻止电脑休眠）仍指向原位置，常见于卸载后更换文件夹重装、移动过软件或重新安装过 Node.js。工具仍可使用，但每次会多显示一行错误。软件打开时将自动修复：先备份原设置（可在「设置 › 备份迁移」中找回），再仅修改相关几行。未自动修复，或该设置并非软件为当前账号写入时，卡片上将显示「立即修复」，点击即可修复。' },
           { title: statuses.tool.otherSiteKey[0], detail: '该工具中的密钥不属于当前账号，无法在此打开。点击卡片上的「改用当前账号」即可使用，修改前将先备份原设置（可在「设置 › 备份迁移」中找回）。Codex CLI 与 Codex 桌面端共用一份设置，将同时修改。' },
           { title: statuses.tool.otherAccountKey[0], detail: '工具可以使用，但无法确认该密钥属于当前账号，用量可能计入其他账号（常见于在同一台电脑上切换账号登录）。请点击卡片上的「改用当前账号」切换为您的账号，修改前将先备份。' },
-          { title: statuses.tool.ccSwitch[0], detail: '该工具曾通过 CC Switch 配置，目前仍连接 CC Switch 中选择的服务。点击卡片上的「改用当前账号」将先备份原设置（可在「设置 › 备份迁移」中找回），再切换为当前账号；如需继续使用 CC Switch，请在「…」中选择「保留当前配置」。如不再使用 CC Switch，请将其退出，以免设置被改回。' },
+          { title: statuses.tool.ccSwitch[0], detail: '该工具曾通过 CC Switch 配置，目前仍连接 CC Switch 中选择的服务。点击卡片上的「一键恢复」将先备份原设置（可在「设置 › 备份迁移」中找回），再恢复为当前账号；如需继续使用 CC Switch，请在「…」中选择「保留当前配置」。之后如在 CC Switch 中再次切换，设置会再次被修改。' },
           { title: statuses.tool.detectionFailed[0], detail: '检测失败不代表未安装。请先查看具体原因，处理后重新检测。' },
           { title: '该文件夹范围过大', detail: '用户主目录、磁盘根目录、桌面、下载、文档等范围过大，请改选具体的项目文件夹，或直接点击提示中的「新建项目文件夹」。如仍选择本次打开，不会将该目录标记为可信，也不会自动生成项目说明。' },
         ],

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { ccSwitchDataDirectoryName, ccSwitchProxyPlaceholder, inspectCcSwitchInstalled, resolveCcSwitchLeftover } from './cc-switch-leftover'
+import { ccSwitchDataDirectoryName, ccSwitchProxyPlaceholder, inspectCcSwitchInstalled, isCcSwitchClaudeDesktopProfile, resolveCcSwitchLeftover } from './cc-switch-leftover'
 
 const homes: string[] = []
 
@@ -47,5 +47,14 @@ describe('cc-switch-leftover', () => {
 
   it('leaves an empty configuration alone', () => {
     expect(resolveCcSwitchLeftover({ apiKey: '', hasApiKey: false, actualBaseUrl: '' }, true)).toBeNull()
+  })
+
+  // CC Switch 4.0.54 src-tauri/src/claude_desktop_config.rs 的 PROFILE_ID。
+  it('recognises only the fixed id CC Switch gives its Claude Desktop profile', () => {
+    expect(isCcSwitchClaudeDesktopProfile('00000000-0000-4000-8000-000000157210')).toBe(true)
+    expect(isCcSwitchClaudeDesktopProfile('00000000-0000-4000-8000-000000157210'.toUpperCase())).toBe(true)
+    expect(isCcSwitchClaudeDesktopProfile('00000000-0000-4000-8000-000000000001')).toBe(false)
+    expect(isCcSwitchClaudeDesktopProfile(null)).toBe(false)
+    expect(isCcSwitchClaudeDesktopProfile(undefined)).toBe(false)
   })
 })

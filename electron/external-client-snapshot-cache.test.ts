@@ -65,6 +65,15 @@ describe('external client snapshot cache', () => {
     expect(parsed?.[0]).not.toHaveProperty('keyPending')
   })
 
+  // 同命令行工具：开机先摆的上次结果不下「被 CC Switch 接管」的结论，真的检测回来再说。
+  it('does not carry a CC Switch takeover into the first paint', () => {
+    const scanned = clients()
+    scanned[1] = { ...scanned[1], configured: false, configurationReady: true, configurationSource: 'other', ccSwitchProfile: true }
+    const parsed = parseExternalClientSnapshotCache(serializeExternalClientSnapshotCache(scanned, new Date('2026-10-05T10:00:05.000Z'))!)
+    expect(parsed?.[1]).toMatchObject({ tool: 'claudeDesktop', configurationReady: true, configurationSource: 'other' })
+    expect(parsed?.[1]).not.toHaveProperty('ccSwitchProfile')
+  })
+
   it('remembers that Claude Desktop is on its official login so the first paint does not call it unconnected', () => {
     const scanned = clients()
     scanned[1] = { ...scanned[1], configured: false, configurationReady: false, configurationSource: 'other', officialAccount: true }

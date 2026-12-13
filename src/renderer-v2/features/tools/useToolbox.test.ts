@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ExternalClientStatus } from '../../../../electron/ipc-contract'
-import { guideJobProgress, planConfigRefresh, shouldRecheckWorkBuddy, withExternalRunning, withExternalStatus, workBuddyFocusRecheckMs } from './useToolbox'
+import { configFocusRereadMs, guideJobProgress, planConfigRefresh, shouldRecheckWorkBuddy, shouldRereadConfigOnFocus, withExternalRunning, withExternalStatus, workBuddyFocusRecheckMs } from './useToolbox'
 
 describe('post key-sync refresh plan', () => {
   it('only re-reads the config once a snapshot is on screen', () => {
@@ -15,6 +15,27 @@ describe('post key-sync refresh plan', () => {
 
   it('falls back to a scan only when the first-paint scan failed and left nothing', () => {
     expect(planConfigRefresh({ hasSnapshot: false, scansInFlight: false })).toBe('rescan')
+  })
+})
+
+// yoyo 2026-12-13「CC四件全做」：客户在 CC Switch 里切完回到星芒，卡片和页头不用重开就跟着变。
+describe('tool settings re-read when the window comes back', () => {
+  const now = 10_000_000
+  const ready = { hasSnapshot: true, cached: false, scanning: false, lastReadAt: null, now }
+
+  it('re-reads once a real snapshot is on screen and nothing is scanning', () => {
+    expect(shouldRereadConfigOnFocus(ready)).toBe(true)
+    expect(shouldRereadConfigOnFocus({ ...ready, lastReadAt: now - configFocusRereadMs })).toBe(true)
+  })
+
+  it('does not re-read again within ten seconds, so switching windows back and forth stays cheap', () => {
+    expect(shouldRereadConfigOnFocus({ ...ready, lastReadAt: now - configFocusRereadMs + 1 })).toBe(false)
+  })
+
+  it('leaves the first paint and a running scan alone', () => {
+    expect(shouldRereadConfigOnFocus({ ...ready, hasSnapshot: false })).toBe(false)
+    expect(shouldRereadConfigOnFocus({ ...ready, cached: true })).toBe(false)
+    expect(shouldRereadConfigOnFocus({ ...ready, scanning: true })).toBe(false)
   })
 })
 
