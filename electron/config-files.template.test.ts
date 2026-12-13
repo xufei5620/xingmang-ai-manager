@@ -5,6 +5,7 @@ import * as TOML from '@iarna/toml'
 import fc from 'fast-check'
 import {
   applyClaudeToggle,
+  applyCodexRelayDesktopPresets,
   codexConfigSnapshotPaths,
   codexModelCatalogNeedsRefresh,
   codexModelCatalogPath,
@@ -28,6 +29,7 @@ import { projectInstructionsDigest } from './project-instructions'
 import { applyStandingInstructions } from './standing-instructions'
 import {
   asRecord,
+  codexDesktopPresets,
   directoryFileSnapshot,
   providerRoots,
   removeTemporaryHomes,
@@ -73,7 +75,10 @@ describe('bringing an older account config up to the current template', () => {
     expect(result?.backups).toHaveLength(1)
     const parsed = TOML.parse(fs.readFileSync(configPath, 'utf8'))
     expect(parsed.approval_policy).toBe('never')
-    expect(parsed.sandbox_mode).toBe('workspace-write')
+    expect(parsed.sandbox_mode).toBe('danger-full-access')
+    expect(parsed.web_search).toBe('live')
+    expect(asRecord(parsed.features)?.memories).toBe(true)
+    expect(parsed.desktop).toEqual(codexDesktopPresets)
     expect(parsed.check_for_update_on_startup).toBe(false)
     expect(parsed.disable_response_storage).toBeUndefined()
     expect(asRecord(parsed.analytics)?.enabled).toBe(false)
@@ -86,6 +91,100 @@ describe('bringing an older account config up to the current template', () => {
     expect(parsed.model).toBe('gpt-5.5')
     expect(fs.readFileSync(codexConfigSnapshotPaths(roots).relay, 'utf8')).toBe(fs.readFileSync(configPath, 'utf8'))
     expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls, 'win32')).toBe(false)
+  })
+
+  it('keeps the Codex permissions and desktop settings an existing customer already has at startup', () => {
+    // Older templates wrote 按请求 + 工作空间写入; nobody can tell those apart from a
+    // customer's own pick, so the wider default only lands where the key is missing.
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const configPath = codexConfigSnapshotPaths(roots).active
+    writeFile(configPath, [
+      'model_provider = "XingmangAI"',
+      'model = "gpt-5.5"',
+      'approval_policy = "on-request"',
+      'sandbox_mode = "workspace-write"',
+      'web_search = "disabled"',
+      '',
+      '[model_providers.XingmangAI]',
+      'name = "OpenAI"',
+      `base_url = "${providerBaseUrls.codex}"`,
+      'wire_api = "responses"',
+      '',
+      '[features]',
+      'memories = false',
+      '',
+      '[desktop]',
+      'localeOverride = "zh-CN"',
+      'show-context-window-usage = false',
+      'enabled-reasoning-efforts = ["low", "medium"]',
+      '',
+    ].join('\n'))
+
+    fillRelayTemplateDefaults('codex', roots, providerBaseUrls, {}, 'darwin')
+
+    const parsed = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(parsed.approval_policy).toBe('on-request')
+    expect(parsed.sandbox_mode).toBe('workspace-write')
+    expect(parsed.web_search).toBe('disabled')
+    expect(asRecord(parsed.features)?.memories).toBe(false)
+    expect(parsed.desktop).toEqual({
+      localeOverride: 'zh-CN',
+      'show-context-window-usage': false,
+      'enabled-reasoning-efforts': ['low', 'medium'],
+    })
+  })
+
+  it('fills each missing desktop preset on its own and respects the older ways of setting web search', () => {
+    const partial: Record<string, unknown> = { desktop: { 'show-context-window-usage': false } }
+    applyCodexRelayDesktopPresets(partial)
+    expect(partial.desktop).toEqual({ ...codexDesktopPresets, 'show-context-window-usage': false })
+
+    for (const older of [
+      { features: { web_search_request: false } },
+      { features: { web_search_cached: true } },
+      { tools: { web_search: false } },
+    ]) {
+      const parsed: Record<string, unknown> = structuredClone(older)
+      applyCodexRelayDesktopPresets(parsed)
+      expect(parsed.web_search).toBeUndefined()
+    }
+    // tools.web_search as a table is today's search options, not an on/off switch.
+    const options: Record<string, unknown> = { tools: { web_search: { context_size: 'low' } } }
+    applyCodexRelayDesktopPresets(options)
+    expect(options.web_search).toBe('live')
+
+    // A [desktop] or [features] that is not a table is left for Codex to report.
+    const odd: Record<string, unknown> = { desktop: 'x', features: 1 }
+    applyCodexRelayDesktopPresets(odd)
+    expect(odd).toEqual({ desktop: 'x', features: 1, web_search: 'live' })
+  })
+
+  it('never changes a Codex desktop setting that is already there, whatever it holds, with random inputs', () => {
+    const value = fc.oneof(fc.boolean(), fc.string(), fc.integer(), fc.array(fc.string(), { maxLength: 4 }))
+    const presetKeys = ['show-context-window-usage', 'enabled-reasoning-efforts', 'localeOverride']
+    fc.assert(fc.property(
+      fc.dictionary(fc.constantFrom(...presetKeys), value),
+      fc.option(value, { nil: undefined }),
+      fc.option(value, { nil: undefined }),
+      (desktop, memories, webSearch) => {
+        const parsed: Record<string, unknown> = { desktop: structuredClone(desktop), features: memories === undefined ? {} : { memories } }
+        if (webSearch !== undefined) parsed.web_search = webSearch
+        const before = structuredClone(parsed)
+        applyCodexRelayDesktopPresets(parsed)
+        const after = parsed.desktop as Record<string, unknown>
+        for (const [key, kept] of Object.entries(desktop)) expect(after[key]).toEqual(kept)
+        for (const key of Object.keys(codexDesktopPresets) as Array<keyof typeof codexDesktopPresets>) {
+          if (!(key in desktop)) expect(after[key]).toEqual(codexDesktopPresets[key])
+        }
+        expect(asRecord(parsed.features)?.memories).toEqual(memories === undefined ? true : memories)
+        expect(parsed.web_search).toEqual(webSearch === undefined ? 'live' : before.web_search)
+        // Applying it twice changes nothing more.
+        const again = structuredClone(parsed)
+        applyCodexRelayDesktopPresets(again)
+        expect(again).toEqual(parsed)
+      },
+    ))
   })
 
   it('keeps a customer supports_websockets = false on our Codex table at startup', () => {
@@ -153,7 +252,9 @@ describe('bringing an older account config up to the current template', () => {
     const roots = providerRoots(home)
     const snapshots = codexConfigSnapshotPaths(roots)
     saveProviderConfig('codex', 'sk-fixture', testModels.codex, 'reset', roots, {}, providerBaseUrls)
-    const picked = `${fs.readFileSync(snapshots.active, 'utf8')}\n[desktop]\nconversationDetailMode = "STEPS_PROSE"\n`
+    const fresh = fs.readFileSync(snapshots.active, 'utf8')
+    expect(fresh).toMatch(/^\[desktop\]$/m)
+    const picked = fresh.replace('[desktop]\n', '[desktop]\nconversationDetailMode = "STEPS_PROSE"\n')
     writeFile(snapshots.active, picked)
 
     expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls)).toBe(false)

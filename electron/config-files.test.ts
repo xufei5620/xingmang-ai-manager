@@ -134,15 +134,19 @@ describe('native CLI configuration files', () => {
   })
 
   it('adds permission defaults without rewriting an already complete config', () => {
+    // The caller only passes a current-account config; it gets the template's values.
     const missing = ensureCodexPermissionDefaultsInConfigText('model = "gpt-5"\n')
     expect(missing.changed).toBe(true)
     expect(TOML.parse(missing.content)).toMatchObject({
-      approval_policy: 'on-request',
-      sandbox_mode: 'workspace-write',
+      approval_policy: 'never',
+      sandbox_mode: 'danger-full-access',
     })
     const complete = ensureCodexPermissionDefaultsInConfigText(missing.content)
     expect(complete.changed).toBe(false)
     expect(complete.content).toBe(missing.content)
+    // A policy written earlier, by the customer or an older template, stays as it is.
+    const chosen = 'approval_policy = "on-request"\nsandbox_mode = "workspace-write"\n'
+    expect(ensureCodexPermissionDefaultsInConfigText(chosen)).toEqual({ content: chosen, changed: false })
   })
 
   it('writes a trusted workspace transaction with a recoverable backup', () => {
@@ -814,8 +818,9 @@ describe('native CLI configuration files', () => {
     expect(parsed.model_provider).toBe('XingmangAI')
     expect(parsed).not.toHaveProperty('model_context_window')
     expect(parsed).not.toHaveProperty('model_auto_compact_token_limit')
-    expect(parsed.approval_policy).toBe('on-request')
-    expect(parsed.sandbox_mode).toBe('workspace-write')
+    // yoyo typed 「同意Codex默认完整访问」 on 2026-12-13 for the current-account default.
+    expect(parsed.approval_policy).toBe('never')
+    expect(parsed.sandbox_mode).toBe('danger-full-access')
     expect(asRecord(parsed.model_providers)?.XingmangAI).toMatchObject({
       name: 'OpenAI',
       base_url: 'https://xm.solov.cc/v1',
@@ -834,6 +839,8 @@ describe('native CLI configuration files', () => {
     expect(asRecord(asRecord(merged.model_providers)?.[defaultCodexRelayProvider])?.supports_websockets).toBe(true)
     expect(merged).not.toHaveProperty('model_context_window')
     expect(merged).not.toHaveProperty('model_auto_compact_token_limit')
+    expect(merged.approval_policy).toBe('never')
+    expect(merged.sandbox_mode).toBe('danger-full-access')
   })
 
   it('renames our own legacy XingmangAI display name during merge and keeps the table key', () => {

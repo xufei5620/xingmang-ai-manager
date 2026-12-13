@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as TOML from '@iarna/toml'
 import {
+  applyCodexRelayDesktopPresets,
   applyCodexRelayMachineDefaults,
   codexConfigSnapshotPaths,
   codexDaemonAutoStartSetting,
@@ -30,6 +31,7 @@ import {
   removeTemporaryHomes,
   statusLineCommand,
   temporaryHome,
+  codexDesktopPresets,
   testModels,
   uninterruptedFeatures,
 } from './config-files.test-support'
@@ -313,6 +315,7 @@ describe('native CLI configuration files', () => {
       expect(asRecord(TOML.parse(fs.readFileSync(file, 'utf8')))?.desktop).toEqual({
         localeOverride: 'zh-CN',
         conversationDetailMode: 'STEPS_COMMANDS',
+        ...codexDesktopPresets,
       })
     }
 
@@ -333,9 +336,10 @@ describe('native CLI configuration files', () => {
       return asRecord(TOML.parse(fs.readFileSync(configPath, 'utf8')))?.desktop
     }
 
-    expect(savedDesktop('[desktop]\nconversationDetailMode = "STEPS_EXECUTION"\n')).toEqual({ conversationDetailMode: 'STEPS_EXECUTION' })
-    expect(savedDesktop('[desktop]\nlocaleOverride = "zh-CN"\n')).toEqual({ localeOverride: 'zh-CN' })
-    expect(savedDesktop(null)).toBeUndefined()
+    expect(savedDesktop('[desktop]\nconversationDetailMode = "STEPS_EXECUTION"\n')).toEqual({ conversationDetailMode: 'STEPS_EXECUTION', ...codexDesktopPresets })
+    expect(savedDesktop('[desktop]\nlocaleOverride = "zh-CN"\n')).toEqual({ localeOverride: 'zh-CN', ...codexDesktopPresets })
+    // Only the display presets go in; no detail mode the customer never picked.
+    expect(savedDesktop(null)).toEqual(codexDesktopPresets)
   })
 
   it('writes no hooks at all when none are given', () => {
@@ -632,13 +636,14 @@ describe('native CLI configuration files', () => {
 
     saveProviderConfig('codex', 'sk-relay', testModels.codex, 'reset', roots, {}, providerBaseUrls)
     const fresh = TOML.parse(fs.readFileSync(configPath, 'utf8'))
-    expect(fresh.features).toEqual({ ...uninterruptedFeatures, goals: true, prevent_idle_sleep: true, daemon_auto_start: false })
+    expect(fresh.features).toEqual({ ...uninterruptedFeatures, goals: true, prevent_idle_sleep: true, daemon_auto_start: false, memories: true })
     expect(fresh.suppress_unstable_features_warning).toBe(true)
     expect(fresh.windows).toEqual(expectedWindows)
     // The spelled-out template and the merge path must agree, or a fresh install and a
     // merged config would behave differently.
     const reapplied = structuredClone(fresh)
     applyCodexRelayMachineDefaults(reapplied)
+    applyCodexRelayDesktopPresets(reapplied)
     expect(reapplied).toEqual(fresh)
 
     const existingRoots = providerRoots(temporaryHome())
@@ -647,7 +652,7 @@ describe('native CLI configuration files', () => {
     fs.writeFileSync(existingPath, '[custom_official]\nenabled = true\n', 'utf8')
     saveProviderConfig('codex', 'sk-relay', testModels.codex, 'merge', existingRoots, {}, providerBaseUrls)
     const merged = TOML.parse(fs.readFileSync(existingPath, 'utf8'))
-    expect(merged.features).toEqual({ ...uninterruptedFeatures, prevent_idle_sleep: true, daemon_auto_start: false })
+    expect(merged.features).toEqual({ ...uninterruptedFeatures, prevent_idle_sleep: true, daemon_auto_start: false, memories: true })
     expect(merged.suppress_unstable_features_warning).toBe(true)
     expect(merged.windows).toEqual(expectedWindows)
     expect(merged.custom_official).toEqual({ enabled: true })

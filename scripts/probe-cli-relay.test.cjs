@@ -6,7 +6,7 @@ const os = require('node:os')
 const path = require('node:path')
 
 const {
-  codexPersistentProbeModel, extraProbePasses, probeResultLabel,
+  codexEffortProbeModel, codexPersistentProbeModel, extraProbePasses, probeResultLabel,
   structuredOutputProbeSettings, structuredOutputProbeArgv, classifyStructuredOutputProbe, structuredOutputSummaryLines,
   probedSites, UNPROBED_SITES, resolveProbeKey, PROVIDER_KEY_VARIABLES, classifyProbe, claudeStreamEvidence, displayOutput, summarize, redact, probeRunners, codexProbeConfigText, pinnedProviders,
   PROBED_PROVIDERS, KEY_VARIABLE,
@@ -120,6 +120,9 @@ test('the Codex config the probe writes is the one a customer gets', () => {
   assert.match(text, /model_reasoning_effort = "xhigh"/)
   assert.match(text, /base_url = "https:\/\/relay\.invalid\/v1"/)
   assert.match(text, /^model = "gpt-6-astra"$/m)
+  // The customer template turns live web search on; the probe config keeps the
+  // same line so the two never drift apart.
+  assert.match(text, /^web_search = "live"$/m)
 })
 
 test('only the tools the list actually pins are probed', () => {
@@ -313,6 +316,28 @@ test('only Codex gets the extra persistent pass, and only while its catalog offe
   assert.deepEqual(extraProbePasses('codex', catalog), [{ model: 'gpt-long', effort: 'persistent', label: '「持续」档 gpt-long' }])
   assert.deepEqual(extraProbePasses('claude', catalog), [])
   assert.deepEqual(extraProbePasses('codex', { models: [] }), [])
+})
+
+test('the Codex Max pass runs on the first menu model that offers max, next to the persistent pass', () => {
+  // The desktop reasoning menu written for customers includes Max, which
+  // goes out as reasoning.effort "max": the default xhigh pass says nothing
+  // about whether the relay takes it.
+  const bundled = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'bundled-catalog', 'codex-models', 'models.json'), 'utf8'))
+  assert.equal(codexEffortProbeModel(bundled, 'max'), 'gpt-6.3-astra')
+  assert.deepEqual(extraProbePasses('codex', bundled).map((pass) => pass.effort), ['persistent', 'max'])
+  const level = (effort) => ({ effort, description: effort })
+  const catalog = { models: [
+    { slug: 'gpt-hidden', visibility: 'hide', supported_reasoning_levels: [level('max')] },
+    { slug: 'gpt-deep', visibility: 'list', supported_reasoning_levels: [level('xhigh'), level('max')] },
+  ] }
+  assert.deepEqual(extraProbePasses('codex', catalog), [{ model: 'gpt-deep', effort: 'max', label: 'Max 档 gpt-deep' }])
+  assert.deepEqual(extraProbePasses('claude', catalog), [])
+  assert.equal(codexEffortProbeModel({ models: [{ slug: 'gpt-plain', visibility: 'list', supported_reasoning_levels: [level('xhigh')] }] }, 'max'), null)
+
+  const regular = codexProbeConfigText('https://relay.invalid/v1', 'gpt-6.3-astra')
+  const max = codexProbeConfigText('https://relay.invalid/v1', 'gpt-6.3-astra', 'max')
+  assert.match(max, /^model_reasoning_effort = "max"$/m)
+  assert.equal(max.replace('"max"', '"xhigh"'), regular)
 })
 
 test('the persistent pass changes nothing in the Codex config but the reasoning level', () => {

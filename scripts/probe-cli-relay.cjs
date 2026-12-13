@@ -281,7 +281,13 @@ function runCommand(file, argv, options) {
  * Codex 的 config.toml。字段与 config-files.ts 的 buildCodexRelayConfigTemplate
  * 一致 —— 探测的价值全在「请求体和客户装到的那一份配置长得一样」,尤其是
  * wire_api 与 model_reasoning_effort:0.155.0 那次回归改的正是请求里的推理摘要。
- * effort 缺省是模板写的 xhigh;「持续」那一轮换成 persistent,别的一字不改。
+ * effort 缺省是模板写的 xhigh;「持续」「Max」那两轮只换这一项,别的一字不改。
+ *
+ * web_search = "live" 跟模板一样(2026-12-13 起)。0.177.3 连本机假中转看过:GPT-6.x 这一代
+ * (Responses Lite)用密钥时请求里根本不带搜索工具,写不写都一样;GPT-5.5 这类才带一件
+ * external_web_access = true 的 web_search,默认型号这一轮测不到它。
+ * 权限两项不照模板的「从不请求审批 + 完整访问权限」写:探测在 CI 的机器上真跑 codex exec,
+ * 只读沙箱让它碰不了这台机器;沙箱档位不进请求体,只读不影响探测的结论。
  */
 function codexProbeConfigText(baseUrl, model, effort = 'xhigh') {
   return [
@@ -291,6 +297,7 @@ function codexProbeConfigText(baseUrl, model, effort = 'xhigh') {
     `model_reasoning_effort = ${JSON.stringify(effort)}`,
     'approval_policy = "on-request"',
     'sandbox_mode = "read-only"',
+    'web_search = "live"',
     '',
     '[model_providers.xingmang]',
     // Codex 认官方线路只看 name == "OpenAI"，对上了请求体会变（不再去掉官方专用字段），
@@ -363,26 +370,40 @@ async function resolveGlobalCli(command) {
 }
 
 /**
- * 随包型号名单里带「持续」档(persistent)的第一个菜单型号;没有是 null。
+ * 随包型号名单里带某一档推理强度的第一个菜单型号;没有是 null。
  *
- * 「持续」在请求里写成 reasoning.effort = "disabled"(openai/codex 的 reasoning_effort.rs),
+ * 「持续」(persistent)在请求里写成 reasoning.effort = "disabled"(openai/codex 的 reasoning_effort.rs),
  * 另加一段持续模式的开发者消息,跟别的档位走的不是一回事:中转和它背后的上游认不认这个值,
  * 默认型号那一轮测不出来。2026-12-12 名单换成 rust-v0.177.3、菜单里有了 GPT-6.3 Astra 的
  * 「持续」起,每次抬 Codex 都另跑这一轮。名单读的是星芒随包的那份,它与推荐版本同一个 tag。
+ *
+ * Max(max)原样发 reasoning.effort = "max"。2026-12-13 起星芒替客户把它放进桌面端的推理档位
+ * (config-files.ts 的 codexRelayDesktopReasoningEfforts),中转认不认同样只有另跑一轮才知道。
  */
-function codexPersistentProbeModel(catalog) {
+function codexEffortProbeModel(catalog, effort) {
   const models = catalog && Array.isArray(catalog.models) ? catalog.models : []
   const entry = models.find((model) => model && typeof model.slug === 'string' && model.visibility === 'list'
     && Array.isArray(model.supported_reasoning_levels)
-    && model.supported_reasoning_levels.some((level) => level && level.effort === 'persistent'))
+    && model.supported_reasoning_levels.some((level) => level && level.effort === effort))
   return entry ? entry.slug : null
 }
 
-/** 默认型号之外另跑的几轮:现在只有 Codex 的「持续」档。没有就是空数组。 */
+function codexPersistentProbeModel(catalog) {
+  return codexEffortProbeModel(catalog, 'persistent')
+}
+
+const codexExtraProbeEfforts = [
+  { effort: 'persistent', name: '「持续」档' },
+  { effort: 'max', name: 'Max 档' },
+]
+
+/** 默认型号之外另跑的几轮:Codex 的「持续」档和 Max 档,名单里哪档没有就不跑哪档。 */
 function extraProbePasses(provider, catalog) {
   if (provider !== 'codex') return []
-  const model = codexPersistentProbeModel(catalog)
-  return model ? [{ model, effort: 'persistent', label: `「持续」档 ${model}` }] : []
+  return codexExtraProbeEfforts.flatMap(({ effort, name }) => {
+    const model = codexEffortProbeModel(catalog, effort)
+    return model ? [{ model, effort, label: `${name} ${model}` }] : []
+  })
 }
 
 async function probeSite(provider, executable, site, version, key, model, pass = null) {
@@ -529,4 +550,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { codexPersistentProbeModel, extraProbePasses, probeResultLabel, structuredOutputProbeSettings, structuredOutputProbeArgv, classifyStructuredOutputProbe, structuredOutputSummaryLines, probedSites, UNPROBED_SITES, resolveProbeKey, PROVIDER_KEY_VARIABLES, classifyProbe, claudeStreamEvidence, displayOutput, probeSite, summarize, redact, probeRunners, codexProbeConfigText, pinnedProviders, PROBED_PROVIDERS, KEY_VARIABLE }
+module.exports = { codexEffortProbeModel, codexPersistentProbeModel, extraProbePasses, probeResultLabel, structuredOutputProbeSettings, structuredOutputProbeArgv, classifyStructuredOutputProbe, structuredOutputSummaryLines, probedSites, UNPROBED_SITES, resolveProbeKey, PROVIDER_KEY_VARIABLES, classifyProbe, claudeStreamEvidence, displayOutput, probeSite, summarize, redact, probeRunners, codexProbeConfigText, pinnedProviders, PROBED_PROVIDERS, KEY_VARIABLE }
