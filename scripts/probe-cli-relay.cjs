@@ -255,7 +255,8 @@ function structuredOutputSummaryLines(results) {
  */
 const CODEX_WEB_SEARCH_QUERY = 'OpenAI Codex changelog'
 const CODEX_WEB_SEARCH_TIMEOUT_MS = 60_000
-const CODEX_WEB_SEARCH_MAX_BYTES = 64 * 1024
+// 12-14 头一次真跑,回话里光加密的那份就把原先的 64KB 撑满了,截断以后读不出 Codex 要的明文 output。
+const CODEX_WEB_SEARCH_MAX_BYTES = 8 * 1024 * 1024
 
 /** 请求体与 0.177.3 发的同形:id、model、input(对话)、commands.search_query、settings、max_output_tokens。 */
 function codexWebSearchProbeRequest(baseUrl, model, id) {
@@ -272,19 +273,36 @@ function codexWebSearchProbeRequest(baseUrl, model, id) {
   }
 }
 
-/** 下结论。分组、凭据、余额、5xx 这类说明不了中转接不接得住,一律算没测出。 */
-function classifyCodexWebSearchProbe({ status, text, error }) {
+/**
+ * 下结论。Codex 0.177.3 的 SearchResponse 只有明文 output 是必填的(encrypted_output、results 可选,
+ * codex-api/src/search.rs):回了 200 却没有 output,Codex 整份读不了,模型拿到的是报错,跟没搜一样。
+ * 分组、凭据、余额、5xx 这类说明不了中转接不接得住,一律算没测出。
+ */
+function classifyCodexWebSearchProbe({ status, text, error, truncated = false }) {
   if (error) return { verdict: 'unknown', detail: `请求没发成(${String(error).slice(0, 200)}),这次判定不了` }
   const body = String(text || '')
   const excerpt = body.replace(/\s+/g, ' ').trim().slice(0, 300)
   if (status >= 200 && status < 300) {
+    if (truncated) return { verdict: 'unknown', detail: `回了 ${status},但回话超过 ${CODEX_WEB_SEARCH_MAX_BYTES / 1024 / 1024}MB 没读完,这次判定不了` }
     let parsed = null
     try { parsed = JSON.parse(body) } catch { parsed = null }
-    if (parsed && typeof parsed === 'object' && (typeof parsed.output === 'string' || Array.isArray(parsed.results))) {
-      const results = Array.isArray(parsed.results) ? parsed.results.length : 0
-      return { verdict: 'accepted', detail: `搜到了,回了 ${results} 条结果` }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { verdict: 'unknown', detail: `回了 ${status},但不是 JSON:${excerpt}` }
     }
-    return { verdict: 'unknown', detail: `回了 ${status},但不是 Codex 认得的搜索结果:${excerpt}` }
+    const keys = Object.keys(parsed).sort().join('、') || '(空)'
+    const results = Array.isArray(parsed.results) ? parsed.results.length : null
+    const encrypted = typeof parsed.encrypted_output === 'string' ? parsed.encrypted_output.length : null
+    const extras = [
+      results === null ? '没有 results' : `results ${results} 条`,
+      encrypted === null ? null : `另带加密结果 ${encrypted} 字`,
+    ].filter(Boolean).join(',')
+    if (typeof parsed.output === 'string') {
+      return { verdict: 'accepted', detail: `Codex 读得了:明文结果 ${parsed.output.length} 字,${extras}` }
+    }
+    if (encrypted !== null) {
+      return { verdict: 'rejected', detail: `回了结果,但只有加密的那份、没有 Codex 要的明文 output,Codex 读不了(回话里的键:${keys})` }
+    }
+    return { verdict: 'unknown', detail: `回了 ${status},但不是 Codex 认得的搜索结果(回话里的键:${keys})` }
   }
   if (/does not support \/v1\/alpha\/search/i.test(body)) return { verdict: 'rejected', detail: `当前分组的渠道接不住这种请求:${excerpt}` }
   if (/无可用渠道|无可用的渠道|no available channel/i.test(body)) return { verdict: 'rejected', detail: `分组里没有能接这种请求的渠道:${excerpt}` }
@@ -307,8 +325,9 @@ async function probeCodexWebSearch(site, key, model, fetchImpl = fetch) {
       redirect: 'error',
       signal: AbortSignal.timeout(CODEX_WEB_SEARCH_TIMEOUT_MS),
     })
-    const text = (await response.text()).slice(0, CODEX_WEB_SEARCH_MAX_BYTES)
-    outcome = classifyCodexWebSearchProbe({ status: response.status, text })
+    const full = await response.text()
+    const truncated = Buffer.byteLength(full, 'utf8') > CODEX_WEB_SEARCH_MAX_BYTES
+    outcome = classifyCodexWebSearchProbe({ status: response.status, text: truncated ? '' : full, truncated })
   } catch (error) {
     outcome = classifyCodexWebSearchProbe({ error: error && error.message ? error.message : error })
   }
