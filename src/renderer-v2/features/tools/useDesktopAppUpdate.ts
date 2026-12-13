@@ -12,6 +12,7 @@ import {
   withoutDesktopTool,
   type DesktopUpdateTool,
 } from './desktop-update'
+import { installAccountGateOf, type InstallAccountGate } from './install-gate'
 
 interface DesktopAppUpdateOptions {
   toolsApi: ToolsApi
@@ -24,6 +25,9 @@ interface DesktopAppUpdateOptions {
   setOperationError: Dispatch<SetStateAction<OperationFailure | null>>
   /** 星芒关掉的那一份帮它重新打开：走首页同一个「打开」。 */
   reopen(tool: DesktopUpdateTool): void
+  /** 没登录、余额为 $0 时不让更新（install-gate.ts），同首页别的安装、更新。 */
+  installGate: InstallAccountGate | null
+  onInstallGate(gate: InstallAccountGate): void
 }
 
 /**
@@ -33,7 +37,7 @@ interface DesktopAppUpdateOptions {
  * 或者没更新成而旧版关着，都帮它重新打开。
  */
 export function useDesktopAppUpdate(options: DesktopAppUpdateOptions) {
-  const { toolsApi, toolbox, toast, offline, mounted, accountEpoch, setConfirmation, setOperationError, reopen } = options
+  const { toolsApi, toolbox, toast, offline, mounted, accountEpoch, setConfirmation, setOperationError, reopen, installGate, onInstallGate } = options
   // 正在更新的那一次要更到哪一版：进度那一行开头写「更新到 v…」。
   const [targets, setTargets] = useState<Partial<Record<DesktopUpdateTool, string>>>({})
   // 没更新成的那几个：卡片写「没更新成，旧版还在，照常能用」，「看原因」再弹一次同一个错误框。
@@ -53,6 +57,7 @@ export function useDesktopAppUpdate(options: DesktopAppUpdateOptions) {
   async function request(tool: DesktopUpdateTool, version: string) {
     if (offline) { toast.show(offlineActionMessage, 'warn'); return }
     if (toolbox.jobs[tool] || checking.current.has(tool)) return
+    if (installGate) { onInstallGate(installGate); return }
     const target = version.replace(/^v/, '')
     checking.current.add(tool)
     let running: boolean
@@ -75,9 +80,17 @@ export function useDesktopAppUpdate(options: DesktopAppUpdateOptions) {
     setOperationError(null)
     setTargets((current) => ({ ...current, [tool]: target }))
     let updatedTo: string | null = null
+    const gated: { gate?: InstallAccountGate } = {}
     try {
       const completed = await toolbox.run(tool, `正在安装 ${target}`, async () => {
-        const outcome = await toolsApi.updateMacDesktopApp(tool, { update: true, closeRunning })
+        let outcome: Awaited<ReturnType<typeof toolsApi.updateMacDesktopApp>>
+        try { outcome = await toolsApi.updateMacDesktopApp(tool, { update: true, closeRunning }) }
+        catch (cause) {
+          // 按钮没拦住、主进程查出没登录或余额为 $0：它先看账号再动手，开着的那份没被关掉，不算失败。
+          gated.gate = installAccountGateOf(cause) ?? undefined
+          if (gated.gate) return
+          throw cause
+        }
         updatedTo = outcome.kind === 'codexDesktop'
           ? outcome.result.action === 'updated' ? outcome.result.installedVersion : null
           : outcome.status.version && outcome.status.version !== before ? outcome.status.version : null
@@ -85,8 +98,10 @@ export function useDesktopAppUpdate(options: DesktopAppUpdateOptions) {
         await refresh(tool).catch(() => undefined)
       }, {
         cancel: () => tool === 'codexDesktop' ? toolsApi.cancelInstall(tool) : toolsApi.cancelExternalInstall(tool),
-        notice: { updating: true },
+        notice: { updating: true, unfinished: () => Boolean(gated.gate) },
       })
+      // 没关它，也就不用帮它重新打开。
+      if (gated.gate) { if (mounted.current) onInstallGate(gated.gate); return }
       if (completed && updatedTo && mounted.current && epoch()) toast.show(desktopUpdatedMessage(tool, updatedTo), 'ok')
     } catch (cause) {
       if (!mounted.current) return

@@ -140,6 +140,8 @@ import { ensureCiUserAgentMarker } from './ci-user-agent'
 import { installThirdPartyUserAgentPolicy } from './third-party-user-agent'
 import { configureRelocatedFolderAccess } from './relocated-folders'
 import { createRemoteFeatureGate } from './remote-feature-gate'
+import { createInstallAccountCheck } from './install-account-gate'
+import { setDesktopBucketObjectAccess } from './desktop-package-bucket'
 import { RuntimeLogStore } from './runtime-log'
 import { hostNotifier } from './platform/host-notification-bridge'
 import { hiddenWindowNotification, hostNotificationMessage, type PlatformHostNotification } from './platform/notifications'
@@ -2603,6 +2605,20 @@ if (!hasSingleInstanceLock) {
     const accountSessionReady = accountRestore.then(() => undefined).catch((error) => {
       runtimeLog.exception('account', 'session.restore.failed', error)
     })
+    // 装工具、从星芒存储桶下安装包之前看一眼当前账号（yoyo 2026-12-13「不让装」「要有余额能下载」）：没登录、余额为 $0
+    // 不让装；桶里的安装包和 Claude Desktop 的工作区只给确认有余额的账号下，余额一时读不到也不下（改走官方那几路）。
+    const installAccountCheck = createInstallAccountCheck({
+      accountScope: () => {
+        const state = accountService.getSessionState()
+        return state.authenticated && state.account ? `${accounts.getSiteId()}:${state.account.userId}` : null
+      },
+      supportsSubscriptions: () => accountService.capabilities.supportsSubscriptions,
+      readBalance: () => accountService.getBalance(),
+      readSubscription: () => accountService.getSubscriptionSelf(),
+      sessionSettled: () => accountSessionReady,
+      sessionPending: () => accounts.restoringAccount() !== null || accounts.stalledAccount() !== null,
+    })
+    setDesktopBucketObjectAccess(() => installAccountCheck.allowsBucketObjects())
     if (startupQuiet.active()) {
       runtimeLog.log('info', 'main', 'launch.quiet-started', '开机自动启动，检测和更新稍后再做', { durationMs: loginQuietPeriodMs })
       // 托盘在安静期里先用上次落盘的检测结果（能打开哪些工具），真扫描回来再换掉。
@@ -2654,8 +2670,9 @@ if (!hasSingleInstanceLock) {
       setTimeout(resolve, claudeDesktopModelTopUpStartupDelayMs).unref()
     })).then(() => systemService.topUpClaudeDesktopModels?.()).catch(() => undefined)
     // Claude Desktop 的 Cowork 工作区（约 1.3 GB）国内从它官网下不动：开机检测跑完再等一会儿，替已经装着的从星芒
-    // 下载站放好（external-client-route-service.ts 的 seedClaudeDesktopWorkspace）。不看登录，放过的、盘不够的不下。
-    void startupQuiet.whenOver().then(() => new Promise<void>((resolve) => {
+    // 下载站放好（external-client-route-service.ts 的 seedClaudeDesktopWorkspace）。放过的、盘不够的不下；下载站只给
+    // 确认有余额的账号下（yoyo 2026-12-13），所以等登录恢复完再看。
+    void startupQuiet.whenOver().then(() => accountSessionReady).then(() => new Promise<void>((resolve) => {
       setTimeout(resolve, claudeDesktopModelTopUpStartupDelayMs).unref()
     })).then(() => systemService.seedClaudeDesktopWorkspace?.()).catch(() => undefined)
     // 启动画面最多为账号恢复等 3 秒，明确断网就不等（yoyo 2026-09-22 拍板）。
@@ -2891,6 +2908,7 @@ if (!hasSingleInstanceLock) {
       cliModelHints: readCliModelHints,
       hiddenPaymentMethods,
       remoteFeatures,
+      installAccountCheck,
       keyReplacements: createManagedKeyReplacementStore({ filePath: path.join(managerDataDirectory, 'managed-key-replacements.json') }),
       chatKeyStore,
       chatCredentials,

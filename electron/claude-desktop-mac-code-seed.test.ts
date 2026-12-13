@@ -15,7 +15,7 @@ import {
   parseClaudeAppBundleEntryPath,
   type ClaudeDesktopMacCodeSeederOptions,
 } from './claude-desktop-mac-code-seed'
-import { desktopPackageBucketOrigin } from './desktop-package-bucket'
+import { desktopPackageBucketOrigin, setDesktopBucketObjectAccess } from './desktop-package-bucket'
 
 const temporaryRoots: string[] = []
 // The seeder only ever runs on a Mac and refuses a bundle whose program lost its executable bit. NTFS has no
@@ -29,6 +29,7 @@ function temporaryDirectory(): string {
   return directory
 }
 afterEach(() => {
+  setDesktopBucketObjectAccess(null)
   for (const directory of temporaryRoots.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
@@ -436,6 +437,21 @@ describe('claude desktop mac code seed: in the background', () => {
       expect(f.fetchMock).not.toHaveBeenCalled()
       expect(f.log).not.toHaveBeenCalled()
     }
+  })
+
+  it('downloads nothing for an account without confirmed balance, quietly in the background, and tries again once it has one', async () => {
+    let allowed = false
+    setDesktopBucketObjectAccess(async () => allowed)
+    const f = macFixture()
+    expect(await f.seeder.seed(claudeApp)).toEqual({ status: 'skipped', reason: 'account-not-eligible' })
+    expect(f.log).not.toHaveBeenCalled()
+    expect(await f.seeder.prepare(client())).toEqual({ status: 'skipped', reason: 'account-not-eligible' })
+    expect(f.log).toHaveBeenCalledWith('info', 'claude-desktop.mac-code-seed.skipped', expect.any(String), expect.objectContaining({ reason: 'account-not-eligible' }))
+    expect(f.fetchMock).not.toHaveBeenCalled()
+    // 不算失败：后台那次不等半小时，有了余额马上去下（放不放得进去要看文件权限，Windows 上放不进去，这里不管）。
+    allowed = true
+    expect(await f.seeder.seed(claudeApp)).not.toEqual({ status: 'skipped', reason: 'account-not-eligible' })
+    expect(f.fetchMock).toHaveBeenCalledTimes(1)
   })
 
   it('logs a problem that does not go away only once per run in the background', async () => {

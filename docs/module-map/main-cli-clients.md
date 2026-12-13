@@ -122,7 +122,8 @@ OpenCode 下架后代码没删：`external-client-contract.ts` 的 `retiredExter
 - `external-client-ownership.ts` — 记「这份客户端配置是替哪个账号写的」：只存地址加密钥的 sha256，是本机证据不是凭据库（I3）
 - `external-client-snapshot-cache.ts` — 上一次三家的检测结果留在本机，下次启动先拿它画首页那几行；只用来「先画个样子」，主进程里要回答装没装、配给谁的地方都不读它
 - `external-client-service.test-support.ts` — 测试专用：`external-client-service*.test.ts` 四个文件共用的夹具（经 `createSystemService` 接三家客户端真的配置读写，客户端运行时、中转请求、换线路的定时器是假的）。原来一个 138 条的文件在 Windows 上占几分钟、分片拆不开，按 describe 拆开了（#2006）；`tsconfig.electron.json` 排除 `*.test-support.ts`，不进发布包
-- `desktop-package-bucket.ts` — **星芒腾讯云存储桶的共用下载器**：Codex / Claude 桌面端、Mac 版 OpenCode 和 Antigravity 桌面端的官方包都从这里先下，插件目录、Grok 和 Antigravity 命令行也借它的取法。桶地址是常量、对象 key 形状固定、拒一切重定向（I10），清单里的大小与 SHA-256 绑住下载，调用方照样核官方签名，桶被改了最多白下一次、装不进东西；同步脚本是 `scripts/sync-*-cos.cjs`
+- `desktop-package-bucket.ts` — **星芒腾讯云存储桶的共用下载器**：Codex / Claude 桌面端、Mac 版 OpenCode 和 Antigravity 桌面端的官方包都从这里先下，插件目录、Grok 和 Antigravity 命令行也借它的取法。桶地址是常量、对象 key 形状固定、拒一切重定向（I10），清单里的大小与 SHA-256 绑住下载，调用方照样核官方签名，桶被改了最多白下一次、装不进东西；同步脚本是 `scripts/sync-*-cos.cjs`。2026-12-13 起只给确认有余额的账号下安装包（`setDesktopBucketObjectAccess`，由 `main.ts` 接到 `install-account-gate.ts`）：没登录、余额为 $0 或一时读不到余额时抛 `DesktopBucketAccessDeniedError`（`DesktopBucketUnavailableError` 的子类，调用方照旧改走官方），`.json` 清单照旧读
+- `install-account-gate.ts` / `install-account-gate-copy.ts` — **装工具前看账号**（yoyo 2026-12-13「不让装」）：没登录、余额为 $0（没有能用的订阅）时 `cli:install`、`desktop:install-codex`、`external-clients:install`、`antigravity:install` 先抛 `InstallAccountGateError`，余额读不到、开机还在恢复登录时不拦；「确认有余额」那一档也决定能不能从存储桶下。`-copy` 那份是两句报错原文，界面照整句认（I6）
 - `claude-desktop-config.ts` — Claude Desktop 的第三方推理（网关）配置：写 `configLibrary` 与 `claude_desktop_config.json`，「切回官方账号」只把 `deploymentMode` 改成 `1p`；输入里有 Key，绝不回传渲染层（I3）
 - `claude-desktop-local-transaction.ts` — 上面那几份文件的事务写入：先写临时文件、留 `.bak.<随机>` 备份（每个文件只留最近 5 份）、失败回滚（I9），只清自己起名的备份
 - `claude-desktop-paths.ts` — 定 Claude Desktop 的配置目录：由当前装着的那一份（和它的 MSIX 虚拟化设置）决定，不看遗留目录；测试用的主目录绝不继承真实 AppData
