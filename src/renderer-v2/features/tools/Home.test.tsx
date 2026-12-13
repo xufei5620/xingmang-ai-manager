@@ -2601,3 +2601,88 @@ describe('renderer-v2 home Antigravity cards', () => {
     expect(homeWeekTooltipEdge(6, 7)).toBe('right')
   })
 })
+
+// yoyo 2026-12-13 点「不让装」、字回「装前登录字」：没登录、余额为 $0 时首页工具卡的「安装」「更新」换字，点了照旧交给 App。
+describe('renderer-v2 home install gate', () => {
+  const noop = () => undefined
+  const missing = { ...cliStatus, installed: false, version: null, path: null, installDirectory: null }
+  const stale = { ...cliStatus, installSource: 'npm', updateAvailable: true, latestVersion: '9.9.9' }
+  function windows(): ToolboxSnapshot {
+    const base = snapshot({ claude: stale, codex: cliStatus, grok: missing, gemini: cliStatus })
+    return {
+      ...base,
+      platform: {
+        platform: 'windows', isMac: false, nodeRuntimeInstall: 'managed', pythonRuntimeInstall: 'managed',
+        cliInstall: { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' },
+        codexDesktop: { install: 'managed', launch: true, uninstall: true, windowsStore: true },
+      },
+    } as unknown as ToolboxSnapshot
+  }
+  const claudeDesktop = {
+    tool: 'claudeDesktop', installed: false, version: null, path: null, installDirectory: null, running: false,
+    installSupported: true, launchSupported: true, detectionError: null, installHint: null,
+  } as unknown as HomeProps['externalClients'][number]
+  const antigravity = { supported: true, cliInstalled: false, desktopInstalled: true, configured: true }
+  function row(markup: string, id: string): string {
+    const start = markup.indexOf(`data-testid="tool-row-${id}"`)
+    expect(start, `没有渲染出 ${id} 那一行`).toBeGreaterThan(-1)
+    const next = markup.indexOf('data-testid="tool-row-', start + 1)
+    return markup.slice(start, next < 0 ? undefined : next)
+  }
+  function gated(gate: HomeProps['installGate']): string {
+    return render({}, undefined, {
+      snapshot: windows(), externalClients: [claudeDesktop], antigravity, installGate: gate,
+      onInstallAntigravity: noop, onOpenAntigravity: noop,
+    })
+  }
+
+  it('asks a signed-out customer to log in on every install and update button of the tool cards', () => {
+    const markup = gated('login')
+    expect(row(markup, 'grok')).toContain('<span>登录后安装</span></button>')
+    expect(row(markup, 'claudeDesktop')).toContain('<span>登录后安装</span></button>')
+    expect(row(markup, 'antigravityCli')).toContain('<span>登录后安装</span></button>')
+    expect(row(markup, 'claude')).toMatch(/data-testid="tool-claude-update"[^>]*>(?:<[^>]+>)*登录后更新/)
+    expect(row(markup, 'claude')).not.toContain('可更新到')
+    // 打开不拦。
+    expect(row(markup, 'antigravity')).toContain('<span>打开</span></button>')
+  })
+
+  it('asks for a top-up instead when the current account has nothing to spend', () => {
+    const markup = gated('recharge')
+    expect(row(markup, 'grok')).toContain('<span>充值后安装</span></button>')
+    expect(row(markup, 'claudeDesktop')).toContain('<span>充值后安装</span></button>')
+    expect(row(markup, 'antigravityCli')).toContain('<span>充值后安装</span></button>')
+    expect(row(markup, 'claude')).toMatch(/data-testid="tool-claude-update"[^>]*>(?:<[^>]+>)*充值后更新/)
+  })
+
+  it('renames the desktop app update link the same way on a Mac', () => {
+    const codexDesktop = {
+      installed: true, version: '26.930.31730', appVersion: '26.930.31730', path: '/Applications/ChatGPT.app', installDirectory: '/Applications/ChatGPT.app',
+      running: false, detectionFailed: false, detectionError: null, mirrorVersion: '26.1003.2', mirrorUpdateAvailable: true, mirrorError: null,
+      latestVersion: '26.1003.2', updateAvailable: true, updateState: 'available', updateCheck: 'checked', updateError: null,
+      uninstall: { available: false, reason: null, manualCommand: null },
+    }
+    const base = snapshot({ claude: cliStatus, codex: cliStatus, grok: cliStatus, gemini: cliStatus })
+    const mac = {
+      ...base,
+      platform: {
+        platform: 'macos', isMac: true, nodeRuntimeInstall: 'external', pythonRuntimeInstall: 'external',
+        cliInstall: { claude: 'managed', codex: 'managed', gemini: 'managed', grok: 'managed' },
+        codexDesktop: { install: 'managed', launch: true, uninstall: false, windowsStore: false },
+      },
+      system: { ...base.system, desktopApps: { codex: codexDesktop } },
+    } as unknown as ToolboxSnapshot
+    const markup = render({}, undefined, { snapshot: mac, onUpdateDesktopApp: noop, installGate: 'recharge' })
+    expect(row(markup, 'codexDesktop')).toMatch(/data-testid="tool-codexDesktop-update"[^>]*>(?:<[^>]+>)*充值后更新/)
+    expect(row(markup, 'codexDesktop')).not.toContain('可更新到')
+  })
+
+  it('keeps the usual words when nothing stops the install', () => {
+    for (const gate of [null, undefined]) {
+      const markup = gated(gate)
+      expect(row(markup, 'grok')).toContain('<span>安装</span></button>')
+      expect(row(markup, 'claude')).toContain('可更新到 v9.9.9')
+      expect(markup).not.toMatch(/(登录|充值)后(安装|更新)/)
+    }
+  })
+})

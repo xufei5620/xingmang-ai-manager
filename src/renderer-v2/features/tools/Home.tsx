@@ -42,6 +42,7 @@ import { ToolConversationsDialog } from './ToolConversationsDialog'
 import { buildUninstallGuide, UninstallGuideDialog, type UninstallGuide, type UninstallGuideTool } from './UninstallGuide'
 import { buildSourceMenuItems, SourceMenu, sourceChipLabels } from './SourceMenu'
 import { sameWeekSpend, weekSpendHint, weekSpendLabel, type WeekSpend } from './week-spend'
+import { installAccountGateLabel, type InstallAccountGate } from './install-gate'
 import { currentWindowOs, windowOsFor } from '../app/window-os'
 import { readWindowSession, writeWindowSession } from '../../window-session'
 import './tools.css'
@@ -132,6 +133,11 @@ export interface HomeProps {
    * intent 是这一下点的是「更新」还是「回到推荐版本」：App 据此先问一句、装完说哪一句。缺省 = 安装。
    */
   onInstall(tool: ToolId, version?: string, intent?: 'update' | 'rollback'): void
+  /**
+   * 没登录、余额为 $0 时不让装（yoyo 2026-12-13「装前登录字」）：工具卡上的「安装」「更新」换成「登录后安装」「充值后更新」这类，
+   * 点了照旧交给 onInstall 这几个，由 App 说一句、去登录或充值。缺省 = 不拦。
+   */
+  installGate?: InstallAccountGate | null
   /** 中止正在进行的安装或更新。 */
   onCancelInstall(tool: ToolId): void
   /**
@@ -817,6 +823,9 @@ export function Home(props: HomeProps) {
   const runway = account ? buildBalanceRunway({ walletUsd: dollars, subscription, subscriptionUnknown, weekUsageUsd: weekUsd }) : null
   const moneyNotice = props.supportsBilling !== false ? homeMoneyNotice(dollars, subscription, runway, subscriptionUnknown) : null
   const walletEmpty = homeWalletEmpty(dollars, subscription, props.supportsBilling !== false, subscriptionUnknown)
+  // 拦着时工具卡上「安装」「更新」换的字；不拦是 null，照原来的字。
+  const gatedInstallLabel = props.installGate ? installAccountGateLabel(props.installGate, '安装') : null
+  const gatedUpdateLabel = props.installGate ? installAccountGateLabel(props.installGate, '更新') : null
   const toolRequest = homeToolRequest(Boolean(account), props.supportsKeys)
   const bootstrapResult = props.bootstrap?.result
   const bootstrapFinishedAt = props.bootstrap?.finishedAt
@@ -1002,7 +1011,7 @@ export function Home(props: HomeProps) {
     // 扫描结束后仍可能在写入和复核新线路，旧配置不能在这段时间被工具读走。
     const waitingForAccount = openable && launchWaitingForAccount(tool.provider)
     const primaryLabel = launchJob ? '打开中' : uninstallJob ? '卸载中' : installJob ? '安装中' : unrecognized ? '使用星芒安装' : configUnavailable ? '重新配置'
-      : bootstrapBusy && !tool.configured ? '配置中' : tool.error ? '重新检测' : !tool.status.installed ? installFailure ? '重试' : manualInstall ? '安装指南' : '安装'
+      : bootstrapBusy && !tool.configured ? '配置中' : tool.error ? '重新检测' : !tool.status.installed ? installFailure ? gatedInstallLabel ?? '重试' : manualInstall ? '安装指南' : gatedInstallLabel ?? '安装'
       : openable ? '打开' : status === 'notEnabled' && props.onHelp ? '联系客服' : '确认连接'
     const primary = () => unrecognized ? props.onInstall(tool.id) : configUnavailable ? props.onConfigure(tool.id) : tool.error ? props.onScan() : !tool.status.installed ? props.onInstall(tool.id)
       // 账号没开通的，「确认连接」点进去是配置框，帮不上忙：换成去找客服（主路卡点 F5）。
@@ -1167,7 +1176,7 @@ export function Home(props: HomeProps) {
     }
     if (update?.newer) {
       return <button type="button" className="xm-tool-card-link" title={updateButtonHint(tool)} onClick={() => props.onInstall(tool.id, update.version ?? update.target ?? undefined, 'update')} data-testid={`tool-${tool.id}-update`}>
-        <RefreshCw size={12} aria-hidden="true" /><span>{update.target ? `可更新到 ${versionText(update.target)}` : '更新'}</span></button>
+        <RefreshCw size={12} aria-hidden="true" /><span>{gatedUpdateLabel ?? (update.target ? `可更新到 ${versionText(update.target)}` : '更新')}</span></button>
     }
     return null
   }
@@ -1269,7 +1278,7 @@ export function Home(props: HomeProps) {
     // 不如直接把人送到官网下载页（网址由主进程给，白名单逐条收录）。
     const downloadUrl = tool.action === 'install' && tool.disabled && !manualInstall && props.onOpenExternalDownload ? tool.status.officialDownloadUrl ?? null : null
     const unsupported = tool.disabled && !manualInstall && !downloadUrl
-    const label = launchJob ? '打开中' : installJob ? '安装中' : tool.action === 'scan' ? '重新检测' : tool.action === 'install' ? manualInstall ? '安装指南' : downloadUrl ? '前往官网下载' : tool.disabled ? '暂不支持' : '安装' : tool.action === 'launch' ? '打开' : '确认连接'
+    const label = launchJob ? '打开中' : installJob ? '安装中' : tool.action === 'scan' ? '重新检测' : tool.action === 'install' ? manualInstall ? '安装指南' : downloadUrl ? '前往官网下载' : tool.disabled ? '暂不支持' : gatedInstallLabel ?? '安装' : tool.action === 'launch' ? '打开' : '确认连接'
     const run = () => manualInstall ? props.onNavigate('tutorial', macDesktopTutorialTopic) : downloadUrl ? props.onOpenExternalDownload?.(downloadUrl) : tool.action === 'scan' ? props.onScan() : tool.action === 'install' ? props.onInstallExternal(tool.id) : tool.action === 'launch' ? props.onLaunchExternal(tool.id) : props.onConfigureExternal(tool.id)
     return { installJob, launchJob, switchJob, manualInstall, downloadUrl, unsupported, label, run,
       disabled: externalBusy || unsupported || Boolean(switchJob),
@@ -1310,7 +1319,7 @@ export function Home(props: HomeProps) {
         : <Button size="sm" variant={tool.status.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={primaryDisabled} title={primaryTitle}
           icon={installs ? Download : undefined} onClick={primary} testId={tool.action === 'configure' ? `home-client-${tool.id}` : `tool-${tool.id}-primary`}>{primaryLabel}</Button>
     const link = updateTarget ? <button type="button" className="xm-tool-card-link" onClick={() => props.onUpdateDesktopApp?.(tool.id, updateTarget)} data-testid={`tool-${tool.id}-update`}>
-      <RefreshCw size={12} aria-hidden="true" /><span>{`可更新到 ${versionText(updateTarget)}`}</span></button>
+      <RefreshCw size={12} aria-hidden="true" /><span>{gatedUpdateLabel ?? `可更新到 ${versionText(updateTarget)}`}</span></button>
       : status === 'missing' && tool.id === 'workbuddy'
         ? <span className="v2-tool-external-note" data-testid="tool-workbuddy-install-note">安装后点击「重新检测」即可自动连接</span>
         : undefined
@@ -1347,7 +1356,7 @@ export function Home(props: HomeProps) {
     const switching = antigravityCards.some((other) => Boolean(jobs[`switch:${other.id}`]))
     const remembered = card.target === 'cli' ? snapshot?.config.rememberedWorkspace : undefined
     return { installJob, launchJob, switchJob, job, switching, remembered,
-      label: launchJob ? '打开中' : card.installed ? '打开' : '安装',
+      label: launchJob ? '打开中' : card.installed ? '打开' : gatedInstallLabel ?? '安装',
       run: () => card.installed ? props.onOpenAntigravity?.(card.target) : props.onInstallAntigravity?.(card.target),
       disabled: Boolean(job) || switching,
       title: card.installed && remembered ? `在 ${remembered} 打开` : undefined }

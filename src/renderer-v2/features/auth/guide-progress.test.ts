@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clearGuideProgress, guideProgressKey, readGuideProgress, writeGuideProgress } from './guide-progress'
+import { clearGuideLoginHandoff, clearGuideProgress, guideProgressKey, readGuideLoginHandoff, readGuideProgress, writeGuideLoginHandoff, writeGuideProgress } from './guide-progress'
 
 function memoryStorage() {
   const entries = new Map<string, string>()
@@ -54,5 +54,37 @@ describe('v2 guide resume ownership', () => {
     expect(readGuideProgress(null, 'site:7', 'win')).toBeNull()
     expect(writeGuideProgress(null, 'site:7', { route: 'chat', step: 'prepare' })).toBe(false)
     expect(() => clearGuideProgress(null, 'site:7')).not.toThrow()
+  })
+})
+
+// 「登录后安装」（yoyo 2026-12-13「装前登录字」）：没登录时还不知道是哪个账号，单记一份；登好以后十分钟内回到「准备工具」。
+describe('v2 guide login handoff', () => {
+  it('brings a tool route back to the prepare step within ten minutes of the login', () => {
+    const storage = memoryStorage()
+    writeGuideLoginHandoff(storage, { route: 'codexDesktop', step: 'prepare' }, 1_000)
+    expect(readGuideLoginHandoff(storage, 'win', 1_000 + 9 * 60_000)).toEqual({ route: 'codexDesktop', step: 'prepare' })
+    expect(readGuideLoginHandoff(storage, 'win', 1_000 + 11 * 60_000)).toBeNull()
+    expect(readGuideLoginHandoff(storage, 'win', 0)).toBeNull()
+    expect(readGuideLoginHandoff(storage, 'linux', 1_000)).toBeNull()
+    clearGuideLoginHandoff(storage)
+    expect(readGuideLoginHandoff(storage, 'win', 1_000)).toBeNull()
+    expect(storage.entries.size).toBe(0)
+  })
+  it('never resumes a step or route that cannot install anything', () => {
+    const storage = memoryStorage()
+    for (const progress of [{ route: 'chat', step: 'prepare' }, { route: 'create', step: 'prepare' }, { route: 'claude', step: 'connect' }, { route: 'gemini', step: 'prepare' }]) {
+      storage.setItem('xingmang-ui-v2:guide-login-handoff', JSON.stringify({ version: 1, at: 1_000, ...progress }))
+      expect(readGuideLoginHandoff(storage, 'win', 1_000)).toBeNull()
+    }
+    storage.setItem('xingmang-ui-v2:guide-login-handoff', '{invalid json')
+    expect(readGuideLoginHandoff(storage, 'win', 1_000)).toBeNull()
+  })
+  it('stays out of the per-account progress and survives having no local storage', () => {
+    const storage = memoryStorage()
+    writeGuideLoginHandoff(storage, { route: 'grok', step: 'prepare' }, 1_000)
+    expect(readGuideProgress(storage, 'site:7', 'win')).toBeNull()
+    expect(() => writeGuideLoginHandoff(null, { route: 'grok', step: 'prepare' })).not.toThrow()
+    expect(readGuideLoginHandoff(null, 'win')).toBeNull()
+    expect(() => clearGuideLoginHandoff(null)).not.toThrow()
   })
 })

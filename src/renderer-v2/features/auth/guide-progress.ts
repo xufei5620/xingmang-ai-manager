@@ -33,3 +33,33 @@ export function clearGuideProgress(storage: GuideProgressStorage | null, scope: 
   if (!storage || !scope?.trim()) return
   try { storage.removeItem(guideProgressKey(scope)) } catch { /* A completed guide may be replayed if local storage is unavailable. */ }
 }
+
+// 「准备工具」这一步点「登录后安装」（yoyo 2026-12-13「装前登录字」）：登好以后引导按新账号重开，这个账号没走过引导的
+// 接着回到这一步。没登录时还不知道是哪个账号，单记一份，十分钟内登好才算；登好的引导一打开就清掉。
+const loginHandoffKey = 'xingmang-ui-v2:guide-login-handoff'
+const loginHandoffMaxAgeMs = 10 * 60_000
+
+export function writeGuideLoginHandoff(storage: GuideProgressStorage | null, progress: GuideProgress, now: number = Date.now()): void {
+  if (!storage) return
+  try { storage.setItem(loginHandoffKey, JSON.stringify({ version: 1, at: now, ...progress })) } catch { /* 记不下只是登好以后从第一步开始。 */ }
+}
+
+export function readGuideLoginHandoff(storage: GuideProgressStorage | null, platform: 'win' | 'mac' | 'linux', now: number = Date.now()): GuideProgress | null {
+  if (!storage) return null
+  try {
+    const raw = storage.getItem(loginHandoffKey)
+    if (!raw || raw.length > 2048) return null
+    const value = JSON.parse(raw) as unknown
+    if (!value || typeof value !== 'object') return null
+    const entry = value as Record<string, unknown>
+    const at = entry.at
+    if (entry.version !== 1 || typeof at !== 'number' || !Number.isFinite(at) || now - at < 0 || now - at > loginHandoffMaxAgeMs) return null
+    if (entry.step !== 'prepare' || !routes.includes(entry.route as GuideRoute) || entry.route === 'chat' || entry.route === 'create' || (platform === 'linux' && entry.route === 'codexDesktop')) return null
+    return { route: entry.route as GuideRoute, step: 'prepare' }
+  } catch { return null }
+}
+
+export function clearGuideLoginHandoff(storage: GuideProgressStorage | null): void {
+  if (!storage) return
+  try { storage.removeItem(loginHandoffKey) } catch { /* 十分钟后自己作废。 */ }
+}

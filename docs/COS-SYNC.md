@@ -229,7 +229,7 @@ Claude Desktop 自己要从官网下两样东西，国内下不动：点进 Cowo
 - 不核安装包签名：安装包在这里只用来知道该搬哪几个官网文件。客户电脑上放之前还要拿它**自己装的那份** Claude 里写的校验值再核一遍，桶里的东西对不上就丢掉不放，所以桶出了问题最多是客户白下一次。
 - 没有 `latest.json`：客户端按自己的 Claude 版本算位置，桶里只增不改。一版工作区四个平台约 5.2 GB、换一版传一次（往上海分块约 190~300 KB/s，每份一个半小时上下，单个文件分块期限 4 小时，作业限 330 分钟）；程序包跟 Claude Code 版本走，大约一周一次。旧版不删，要清可以在桶上设生命周期规则（桶设置，负责人决定）。
 - 大文件要走分块上传，所以 `cos-sync` 环境的 `XINGMANG_COS_MULTIPART_ENABLED` 得是 `true`（Codex 桌面端那条同步已经靠它传 700 MB 以上的包）；关着时工作区那四部分会在上传那一步失败报警，程序包那部分照常。这条同步 1 MiB 及以上的文件都分块传，不等通用的 16 MiB：11-21 GitHub 的机器往上海一条连接只有 10~18 KB/s，工作区里约 15 MB 的 `vmlinuz.zst` 一次性 PUT 要传 14~20 分钟，传完 COS 回 HTTP 400（单次 PUT 不读错误正文，看不到是哪个错误码），或者 20 分钟还没传完就超时，Windows 两部分连着红（#2069）；同一时段分块并行传的 rootfs 和 Mac 程序包都传上去了。
-- 客户端那部分（0.2.25 起）带远程开关：`claude-desktop-workspace-seed` 关工作区，`claude-desktop-code-seed` 关 Mac 程序（跟 Windows 放程序共用），见 `docs/SERVICE-STATUS.md`。账单不对先关开关，同步可以照跑。客户端在装好或更新好 Claude Desktop、开机、从星芒点「打开」时就下工作区，不等客户点进 Cowork（yoyo 11-20 定），每台约 1.3 GB；同一版每台电脑 7 天内最多下一次。
+- 客户端那部分（0.2.25 起）带远程开关：`claude-desktop-workspace-seed` 关工作区，`claude-desktop-code-seed` 关 Mac 程序（跟 Windows 放程序共用），见 `docs/SERVICE-STATUS.md`。账单不对先关开关，同步可以照跑。客户端在装好或更新好 Claude Desktop、开机、从星芒点「打开」时就下工作区，不等客户点进 Cowork（yoyo 11-20 定），每台约 1.3 GB；同一版每台电脑 7 天内最多下一次。2026-12-13 起只替确认有余额的账号放（没登录、余额为 $0 或一时读不到余额时不放，开机那次先等登录恢复完），见下文「只给有余额的账号下」。
 - Mac 程序什么时候放（2026-12-06 起）：除了从星芒点「打开」前那一次，开机、装好或更新好、点「打开」以后、首页检测到 Claude Desktop 时都在后台看一眼，缺就放，Claude 开着也放；后台失败了同一版 30 分钟内不再试。以前只在点「打开」时放、Claude 开着就跳过，客户从启动台直接开或者一直开着它，就一次都放不上，开对话时报「Couldn't download Claude Code」（12-06 客户截图）。12-06 拆 18.35363.2 核过：放的位置 `<userData>/claude-code/<版本>/<校验值前 12 位>/claude.app`、认法（程序能执行、`.verified` 对得上、Mach-O 是这台机器的芯片）都没变；它每次开对话、点「Try again」都先看盘上这份在不在，在就直接用，盘上一份能用的都没有才去官网下。它新加了 Claude Code 自己升级（按远程开关、分批放），下不动就留在它程序里写的那一版，所以桶里只备程序里写的那一版就够。开着时只往全新的 `<编号>/` 里放，它自己没装完的那份不动。
 
 打开 **Actions → sync-claude-components-cos → Run workflow**，分支选 `main` 即可手动跑一次（五部分都跑，已经在桶里的跳过）。日志里搜 `"event":"plan"` 看这次读到的工作区版本、Claude Code 版本和要搬的文件，搜 `stage-failed` 看卡在哪一步。沿用现有 `xingmang/*` 的权限和 Secrets，不用新密钥。
@@ -303,6 +303,8 @@ Claude Desktop 自己要从官网下两样东西，国内下不动：点进 Cowo
 ## 星芒客户端怎么用这两份清单
 
 星芒在 Windows、Mac 上一键安装或更新 Codex 桌面端、Claude Desktop 时，先读 `chatgpt/latest.json` 或 `xingmang/offline/claude/latest.json`，从这个桶下同一个官方包；没走通才照旧走原来的路（Windows：Codex 是微软商店、OpenAI 官网，都没装上再回头用清单过期的桶；Claude 是系统自带的安装组件、Claude 官网；Mac：问官方的更新信息）。Windows 首页 Codex 桌面端的「可更新」也只看这份清单（2026-11-24 起，以前看的是第三方的国内镜像，已拿掉，见 `docs/RELEASING.md`「Codex Desktop 下载来源」）。代码在 `electron/desktop-package-bucket.ts`。
+
+**只给有余额的账号下**（yoyo 2026-12-13）：桶里的安装包、程序包只在当前账号确认有余额时下（登录着、余额大于 $0 或有能用的订阅）；没登录、余额为 $0、一时读不到余额时客户端不碰桶里的包，照旧走上面说的官方那一路，各 `.json` 清单照旧读。同时星芒里没登录、余额为 $0 时根本不让点安装（`electron/install-account-gate.ts`）。这是客户端这一侧；桶本身目前仍是公开读，绕开星芒直接下的挡不住，要等桶改私有读、客户端改用临时签名地址（另做）。
 
 - 桶的地址写死在代码里，设置、环境变量、清单内容都改不了它。清单只指对象路径：路径必须和同步脚本写的样子一模一样，下载地址必须正好是桶地址加这个路径，跳转一律不跟。
 - 客户端认的对象：Codex 是 `platforms` 下的 `windows-x64`、`windows-arm64`（MSIX）和 `macos-arm64`、`macos-x64`（完整应用 ZIP）；Claude 是 `files` 里的 `windows-x64`、`windows-arm64`（MSIX）和 `macos-pkg-universal`（通用 PKG：先用 `pkgutil --check-signature` 核安装包签名是 Anthropic 的 Developer ID Installer，再用 `pkgutil --expand-full` 只展开、不安装；DMG 不用）。每条要核的字段：路径、地址、大小、SHA-256、`contentType`/`type`、`verification`、版本号格式；Codex Windows 还要求 `windows.packageIdentity` 为 `OpenAI.Codex`、包版本不比 `windows.buildVersion` 新（另一架构先同步到新版时，这一架构还是上一版，照样从桶里装；0.2.21 及以前的客户端要求两者相等，这时不认这一条，改走原来的路）。

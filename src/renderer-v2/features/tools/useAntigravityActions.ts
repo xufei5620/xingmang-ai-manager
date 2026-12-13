@@ -5,6 +5,7 @@ import type { AuthMode } from '../auth'
 import type { AppToast, Toolbox, ToolsApi } from '../app/runtime-context'
 import { antigravityCloseFirstNotice, antigravityInstallNotice, antigravityJobKey, antigravityPreparingLabel, antigravityWorkspaceGoneNotice, openAntigravityCliIn } from './antigravity'
 import { cliLaunchWaitsOn, desktopLaunchWaitsOn, launchWaitLabel } from './launch-notice'
+import { installAccountGateOf, type InstallAccountGate } from './install-gate'
 import { jobToolName } from './tool-jobs'
 
 interface AntigravityActionsOptions {
@@ -15,6 +16,9 @@ interface AntigravityActionsOptions {
   mounted: RefObject<boolean>
   accountEpoch: LatestRequest
   setAuth: Dispatch<SetStateAction<AuthMode | null>>
+  /** 没登录、余额为 $0 时不让装（install-gate.ts），同首页别的卡。 */
+  installGate: InstallAccountGate | null
+  onInstallGate(gate: InstallAccountGate): void
 }
 
 /**
@@ -23,14 +27,23 @@ interface AntigravityActionsOptions {
  * 桌面端的安装排在别的系统安装程序后面时卡片写「排队中」。
  */
 export function useAntigravityActions(options: AntigravityActionsOptions) {
-  const { toolsApi, toolbox, toast, session, mounted, accountEpoch, setAuth } = options
+  const { toolsApi, toolbox, toast, session, mounted, accountEpoch, setAuth, installGate, onInstallGate } = options
 
   // 装好以后主进程接着按当前账号写设置；没写成（没登录、服务暂时不可用）也算装好了，那句原因随结果回来。
   async function install(target: AntigravityTarget) {
+    if (installGate) { onInstallGate(installGate); return }
     const epoch = accountEpoch.capture()
-    const outcome: { result?: AntigravityInstallResult } = {}
+    const outcome: { result?: AntigravityInstallResult; gate?: InstallAccountGate } = {}
     try {
-      const completed = await toolbox.run(antigravityJobKey(target), antigravityPreparingLabel, async () => { outcome.result = await toolsApi.installAntigravity(target) })
+      const completed = await toolbox.run(antigravityJobKey(target), antigravityPreparingLabel, async () => {
+        try { outcome.result = await toolsApi.installAntigravity(target) }
+        catch (cause) {
+          // 按钮没拦住、主进程查出没登录或余额为 $0：没装，不算失败。
+          outcome.gate = installAccountGateOf(cause) ?? undefined
+          if (!outcome.gate) throw cause
+        }
+      })
+      if (outcome.gate) { if (mounted.current) onInstallGate(outcome.gate); return }
       const result = outcome.result
       if (!completed || !result || !mounted.current) return
       toolbox.noteAntigravityStatus(result.status)

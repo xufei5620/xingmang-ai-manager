@@ -29,6 +29,7 @@ import type { AccountGroupHints } from './managed-cli-groups'
 import type { XingmangImageMcpReport } from './xingmang-ai-skill'
 import type { CliModelHints } from './cli-model-defaults'
 import type { RemoteFeatureGate } from './remote-feature-gate'
+import type { InstallAccountCheck } from './install-account-gate'
 import type { AiAssetStore } from './ai-asset-store'
 import type { AiChatService } from './ai-chat-service'
 import type { AiImageService } from './ai-image-service'
@@ -326,6 +327,9 @@ export interface IpcRegistrationOptions {
   // 服务状态文件里关掉的功能（service-status.ts 的 featuresOff，remote-feature-gate.ts）：装工具、打开工具、
   // 视频剪辑写分镜和出片之前先问一声，关着就拦下，说一句「暂时停用了」。缺省 = 什么都不关。
   remoteFeatures?: Pick<RemoteFeatureGate, 'assertOn'>
+  // 装工具之前看一眼当前账号（install-account-gate.ts，yoyo 2026-12-13「不让装」）：没登录、余额为 $0 就拦下，
+  // 说一句先登录、先充值。余额一时读不到照样放行。缺省 = 不看（测试、旧的组装）。
+  installAccountCheck?: Pick<InstallAccountCheck, 'assertCanInstall'>
   // 撤销一把设了限制、工具正在用的 Key 时记下的限制（managed-key-replacement-store.ts），
   // 换新时照抄。缺省用内存版：测试与预览不落盘。
   keyReplacements?: ManagedKeyReplacementStore

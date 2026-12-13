@@ -4,8 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  describeDesktopBucketFallback, desktopBucketIndexMaximumAgeMs, desktopBucketIndexUrl, desktopBucketResponseTime,
-  desktopPackageBucketOrigin, DesktopBucketIndexStaleError, DesktopBucketUnavailableError, downloadDesktopBucketPackage, fetchDesktopBucketResource,
+  describeDesktopBucketFallback, DesktopBucketAccessDeniedError, desktopBucketIndexMaximumAgeMs, desktopBucketIndexUrl, desktopBucketObjectsAllowed,
+  desktopBucketResponseTime, desktopPackageBucketOrigin, DesktopBucketIndexStaleError, setDesktopBucketObjectAccess, DesktopBucketUnavailableError, downloadDesktopBucketPackage, fetchDesktopBucketResource,
   isDesktopAlternativeClearlyFaster, isDesktopBucketDownloadTooSlow, isDesktopBucketIndexStale,
   measureDesktopDownloadSpeed, parseDesktopBucketIndex, readDesktopBucketPackage, validateDesktopBucketUrl,
   type DesktopAlternativeSpeed, type DesktopBucketDownloadProgress, type DesktopBucketPackage, type DesktopBucketPackageId,
@@ -122,6 +122,7 @@ async function temporaryFile(): Promise<string> {
 }
 
 afterEach(async () => {
+  setDesktopBucketObjectAccess(null)
   vi.restoreAllMocks()
   await Promise.all(temporaryDirectories.splice(0).map((directory) => fs.promises.rm(directory, { recursive: true, force: true })))
 })
@@ -313,6 +314,43 @@ describe('desktop package bucket addresses', () => {
     const redirected = vi.fn<typeof globalThis.fetch>(async () => { throw new TypeError('Redirect was cancelled') })
     const failure = await readDesktopBucketPackage('codex-windows-x64', redirected).catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(DesktopBucketUnavailableError)
+  })
+})
+
+describe('desktop package bucket access for the current account', () => {
+  it('serves packages only after the account check says yes, and asks before touching the network', async () => {
+    const payload = Buffer.alloc(4096, 0x5a)
+    const destination = await temporaryFile()
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => packageResponse(payload, { 'content-length': String(payload.byteLength) }))
+    const access = vi.fn(async () => false)
+    setDesktopBucketObjectAccess(access)
+    const item = release(payload)
+    await expect(fetchDesktopBucketResource(item.url, {}, fetch)).rejects.toBeInstanceOf(DesktopBucketAccessDeniedError)
+    const failure = await downloadDesktopBucketPackage(item, destination, { fetch }).catch((error: unknown) => error)
+    // 调用方照「桶没走通」处理，悄悄换回官方那几路。
+    expect(failure).toBeInstanceOf(DesktopBucketUnavailableError)
+    expect(fetch).not.toHaveBeenCalled()
+    expect(fs.existsSync(destination)).toBe(false)
+
+    access.mockResolvedValue(true)
+    await expect(downloadDesktopBucketPackage(item, destination, { fetch })).resolves.toMatchObject({ size: payload.byteLength })
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps reading the indexes, which stay public after the bucket is locked', async () => {
+    setDesktopBucketObjectAccess(async () => false)
+    const served = new Response('{}', { status: 200 })
+    for (const key of ['chatgpt/latest.json', 'xingmang/offline/claude/latest.json', 'xingmang/offline/antigravity-desktop/windows.json']) {
+      const fetch = vi.fn<typeof globalThis.fetch>(async () => served)
+      await expect(fetchDesktopBucketResource(objectUrl(key), {}, fetch), key).resolves.toBe(served)
+    }
+    await expect(fetchDesktopBucketResource(objectUrl('xingmang/offline/claude-components/vm/abc/win32-x64/def/rootfs.vhdx.zst'), {}, async () => served)).rejects.toBeInstanceOf(DesktopBucketAccessDeniedError)
+  })
+
+  it('treats a failing check as no and an unset one as yes', async () => {
+    expect(await desktopBucketObjectsAllowed()).toBe(true)
+    setDesktopBucketObjectAccess(async () => { throw new Error('读取账号余额超时') })
+    expect(await desktopBucketObjectsAllowed()).toBe(false)
   })
 })
 

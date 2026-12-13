@@ -623,8 +623,8 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   }
   /**
    * 开机替已经装着的 Claude Desktop 把工作区下好（升到这一版之前装的、从开始菜单直接打开从不点星芒「打开」的，
-   * 也能补上）；Mac 上先放它要的 Claude Code 程序（小，聊天和 Code 都靠它）。只看这台电脑装没装、装在哪，不看登录、
-   * 不管开没开；永不抛错，原因只进运行日志。叫过一次以后，首页每次检测到 Claude Desktop 也在后台看一眼 Claude Code。
+   * 也能补上）；Mac 上先放它要的 Claude Code 程序（小，聊天和 Code 都靠它）。看这台电脑装没装、装在哪，不管开没开；
+   * 下载站只给确认有余额的账号下（yoyo 2026-12-13，两个放的那一边各自问 desktopBucketObjectsAllowed）。永不抛错，原因只进运行日志。叫过一次以后，首页每次检测到 Claude Desktop 也在后台看一眼 Claude Code。
    */
   async function seedClaudeDesktopWorkspace(): Promise<void> {
     claudeDesktopMacCodeFollowsScans = true

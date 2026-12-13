@@ -63,7 +63,10 @@ export function registerAntigravityHandlers(ctx: IpcHandlerContext): () => void 
       if (!sender.isDestroyed()) sender.send('antigravity:install-progress', progress)
     }
     const feature = parsed === 'cli' ? 'install:antigravityCli' : 'install:antigravityDesktop'
-    return runWhenOn(options.remoteFeatures, feature, toolInstallOffMessage(antigravityNames[parsed]), () => antigravity().install(parsed, resolveKey, report))
+    return runWhenOn(options.remoteFeatures, feature, toolInstallOffMessage(antigravityNames[parsed]), async () => {
+      await ctx.assertInstallAccount(parsed === 'cli' ? 'antigravityCli' : 'antigravityDesktop')
+      return antigravity().install(parsed, resolveKey, report)
+    })
   })
 
   registerTrustedHandler('antigravity:open-desktop', () => forClickedAccount(async (accountWork) => (

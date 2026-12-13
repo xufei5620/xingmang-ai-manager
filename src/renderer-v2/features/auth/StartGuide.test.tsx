@@ -361,6 +361,66 @@ describe('renderer-v2 start guide first run', () => {
   })
 })
 
+// yoyo 2026-12-13 点「不让装」、字回「装前登录字」：没登录、余额为 $0 时「准备工具」这一步的安装、更新换字，点了去登录或去充值。
+describe('renderer-v2 start guide install gate', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  const missing = { installed: false, configured: false, source: 'none' as const, runtimeReady: true }
+  const offer = { version: '2.1.277', target: '2.1.277', newer: true, knownIssue: false, manualHint: null }
+
+  it('asks a signed-out customer to log in before installing and replaces the old account line', () => {
+    stubResumedGuide('claude', 'prepare')
+    const markup = render([guideTool(missing)], { signedIn: false, installGate: 'login' })
+    expect(markup).toMatch(/<button[^>]*data-testid="guide-install"(?![^>]*disabled)[^>]*>.*登录后安装<\/span><\/button>/)
+    expect(markup).toMatch(/data-testid="guide-install-gate-note" data-gate="login"[^>]*>.*请先登录账号，登录后即可安装。/)
+    expect(markup).not.toContain('登录后会自动连接账号。')
+  })
+
+  it('asks for a top-up before installing when the current account has nothing to spend', () => {
+    stubResumedGuide('codexDesktop', 'prepare')
+    const markup = render([guideTool({ id: 'codexDesktop', ...missing, installMode: 'managed' })], { installGate: 'recharge', walletEmpty: true })
+    expect(markup).toMatch(/data-testid="guide-install"[^>]*>.*充值后安装<\/span><\/button>/)
+    expect(markup).toMatch(/data-gate="recharge"[^>]*>.*当前账号余额为 \$0，充值后即可安装。/)
+    expect(markup).not.toContain('安装完成后前往「个人中心」充值')
+  })
+
+  it('renames the update button the same way and leaves the switch back to the recommended version as it is', () => {
+    stubResumedGuide('claude', 'prepare')
+    const update = render([guideTool({ version: '2.1.42', update: offer })], { signedIn: false, installGate: 'login' })
+    expect(update).toMatch(/data-testid="guide-update"[^>]*>.*登录后更新<\/span><\/button>/)
+    expect(update).toContain('data-testid="guide-install-gate-note"')
+    const recharge = render([guideTool({ version: '2.1.42', update: offer })], { installGate: 'recharge' })
+    expect(recharge).toMatch(/data-testid="guide-update"[^>]*>.*充值后更新<\/span><\/button>/)
+    const back = render([guideTool({ version: '2.1.300', update: { ...offer, newer: false } })], { installGate: 'recharge' })
+    expect(back).toMatch(/data-testid="guide-update"[^>]*>.*切换到推荐版本<\/span><\/button>/)
+    expect(back).not.toContain('data-testid="guide-install-gate-note"')
+  })
+
+  it('leaves the install guide, an installed tool and an ungated account alone', () => {
+    stubResumedGuide('claude', 'prepare')
+    const external = render([guideTool({ ...missing, installMode: 'external' })], { signedIn: false, installGate: 'login' })
+    expect(external).toMatch(/data-testid="guide-install"[^>]*>.*安装指南<\/span><\/button>/)
+    expect(external).not.toContain('data-testid="guide-install-gate-note"')
+    expect(external).toContain('登录后会自动连接账号。')
+    const installed = render([guideTool({ version: '2.1.277' })], { installGate: 'recharge' })
+    expect(installed).not.toContain('data-testid="guide-install-gate-note"')
+    const open = render([guideTool(missing)])
+    expect(open).toMatch(/data-testid="guide-install"[^>]*>.*安装<\/span><\/button>/)
+    expect(open).not.toMatch(/(登录|充值)后安装/)
+    expect(open).not.toContain('data-testid="guide-install-gate-note"')
+  })
+
+  it('comes back to the prepare step after logging in from 登录后安装', () => {
+    const handoff = JSON.stringify({ version: 1, at: Date.now(), route: 'grok', step: 'prepare' })
+    vi.stubGlobal('window', { localStorage: { getItem: (key: string) => key === 'xingmang-ui-v2:guide-login-handoff' ? handoff : null, setItem: () => undefined, removeItem: () => undefined } })
+    const markup = render([guideTool({ id: 'grok', ...missing })])
+    expect(markup).toContain('data-guide-step="prepare"')
+    expect(markup).toContain('Grok')
+    const signedOut = render([guideTool({ id: 'grok', ...missing })], { signedIn: false })
+    expect(signedOut).not.toContain('data-guide-step="prepare"')
+  })
+})
+
 describe('guide setup result card', () => {
   afterEach(() => { vi.unstubAllGlobals() })
 
