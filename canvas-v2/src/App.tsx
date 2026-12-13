@@ -114,6 +114,8 @@ import {
   type WorkflowNode,
   type WorkflowNodeData,
 } from './model'
+import type { TimelineStore } from './timeline/timeline-store'
+import { validateDirectorAppend } from './timeline/director-storyboard'
 import { CanvasTimelineDockHost, type PersistedTimelineSlice } from './components/timeline/CanvasTimelineDockHost'
 import { runWorkflow, type NodeInputs } from './engine/engine'
 import { createHostExecutors } from './engine/executors'
@@ -293,7 +295,7 @@ import {
   projectRunRecordToNodes,
   selectNodeCandidate,
 } from './runtime/run-projection'
-import { BookmarkPlus, Building2, ChevronDown, Magnet, Unplug, Crosshair, FolderOpen, Focus, History, Image as ImageIcon, LayoutGrid, ListChecks, Map as MapIcon, MessageSquareText, MoreHorizontal, PanelRight, Play, Plus, Redo2, Search, SlidersHorizontal, Sparkles, Trees, Undo2, Video, X } from 'lucide-react'
+import { BookmarkPlus, Building2, ChevronDown, Magnet, Unplug, Crosshair, FileInput, FolderOpen, Focus, History, Image as ImageIcon, LayoutGrid, ListChecks, Map as MapIcon, MessageSquareText, MoreHorizontal, PanelRight, Play, Plus, Redo2, Search, SlidersHorizontal, Sparkles, Trees, Undo2, Video, X } from 'lucide-react'
 import { canvasNodeDocumentRecord, useCanvasDocument } from './store/use-canvas-document'
 import type { InsertionViewportToken } from './store/insertion-viewport-history'
 import type { CanvasDocumentState, CanvasMediaGroups } from './store/canvas-state'
@@ -1056,6 +1058,13 @@ function CanvasWorkspace({
   const { CanvasAgentPanel, ProjectCollaborationPanel, CanvasWorkshopLibraryDialog, SaveCanvasWorkshopDialog, WorkshopAssetPickerDialog, WorkshopModelMappingDialog, WorkshopSetupPanel, WorkshopContentRecoveryNotice, WorkshopCreationRecoveryNotice, VideoTaskRecovery } = slots
   // 宿主少了的方法、没开的能力，对应的入口不给（#4，见 host-entry-points.ts）。
   const hostEntryPoints = canvasHostEntryPoints(hostBridge(), canvasCapabilities())
+  // The desktop has two distinct system pickers. Web hosts can route ordinary
+  // files through their own preview and have different limits.
+  const desktopFiles = canvasHostKind === 'desktop' && canvasCapabilities().host === 'desktop'
+    && typeof window !== 'undefined' && typeof window.xingmangCanvasHost?.pickFile === 'function'
+    && typeof window.xingmangCanvasHost.previewProject === 'function'
+    && typeof window.xingmangCanvasHost.importProject === 'function'
+    && !window.xingmangCanvasHost.previewWorkflowContent
   // 运行结束一次加一，余额条跟着重新问宿主（第 2b 条）。
   const [accountSummarySignal, setAccountSummarySignal] = useState(0)
   const [projectAccessState, setProjectAccessState] = useState(() => window.xingmangCanvasHost?.getProjectAccess?.() ?? null)
@@ -1089,7 +1098,8 @@ function CanvasWorkspace({
   const [agentAutomationRevision, setAgentAutomationRevision] = useState(0)
   const getAgentAutomationRevision = useCallback(() => agentEditorApproval.current.revision(), [])
   const documentController = useCanvasDocument(editorNodeToCanvasNode, {
-    canEdit: () => projectCanEditRef.current && (collaborationRef.current?.canEdit() ?? true),
+    // Keep the committed permission as well as live collaboration revocations.
+    canEdit: () => projectCanEdit && projectCanEditRef.current && (collaborationRef.current?.canEdit() ?? true),
     onMutation: () => setAgentAutomationRevision(agentEditorApproval.current.changed()),
   })
   const {
@@ -1104,6 +1114,7 @@ function CanvasWorkspace({
     undo: undoDocument,
     redo: redoDocument,
     isInsertionViewportCurrent,
+    pendingInsertion,
     cancelInsertionViewportNavigation: cancelDocumentInsertionViewportNavigation,
     getGraphSnapshot,
     onNodesChange,
@@ -1127,7 +1138,7 @@ function CanvasWorkspace({
   const [projectImportRecoveryEpoch, setProjectImportRecoveryEpoch] = useState<number | null>(null)
   const [projectImportProgress, setProjectImportProgress] = useState<ProjectImportProgress | undefined>()
   const projectImportGuard = useRef(createProjectImportGuard())
-  const pendingProjectImportRef = useRef<{ preview: ProjectImportPreview; projectEpoch: number } | null>(null)
+  const pendingProjectImportRef = useRef<{ preview: ProjectImportPreview; projectEpoch: number; consumed?: boolean } | null>(null)
   const projectImportInterruptedRef = useRef(false)
   useEffect(() => {
     projectImportGuard.current.activate()
@@ -1152,6 +1163,7 @@ function CanvasWorkspace({
   const appearanceRef = useRef({ ...initialCanvasAppearance(window.location.search), theme: initialTheme })
   const [closePhase, setClosePhase] = useState<CanvasClosePhase | null>(null)
   const closeBusyRef = useRef(false)
+  const timelineExportRef = useRef<{ abort(): void } | null>(null)
   const closeRequestRef = useRef<string | null>(null)
   const closeChoiceRef = useRef<((choice: CanvasCloseChoice) => void) | null>(null)
   const closeGuardRef = useRef<ReturnType<typeof createCanvasCloseGuard> | null>(null)
@@ -1211,6 +1223,7 @@ function CanvasWorkspace({
   const [autoSaveState, setAutoSaveState] = useState<'idle' | 'pending' | 'saving' | 'saved' | 'failed'>('idle')
   const autoSaveRevisionRef = useRef(0)
   const lastAutosaveSignatureRef = useRef<string | null>(null)
+  const lastAutosaveReceiptRef = useRef<{ epoch: number; project: CanvasStoredProjectSummary } | null>(null)
   const lastAutosaveGraphSignatureRef = useRef<string | null>(null)
   const projectHydrationRef = useRef(false)
   const projectSaveChainRef = useRef<Promise<void>>(Promise.resolve())
@@ -1265,7 +1278,7 @@ function CanvasWorkspace({
   const [draftStorageError, setDraftStorageError] = useState<string | null>(null)
   const [saveConflict, setSaveConflict] = useState<string | null>(null)
   const [draftActionBusy, setDraftActionBusy] = useState(false)
-  const [banner, setBanner] = useState<string | null>(accountChangeNotice ?? null)
+  const [banner, setBanner] = useState<string | { openError: string; projectEpoch: number } | null>(accountChangeNotice ?? null)
   // 画布已经开着时，宿主再要看素材库（桌面主窗口「看全部作品」）不重新加载页面，改发这个通知。素材库只在
   // 项目中心：打开着项目或正在打开时不弹，只提示先回项目中心，项目自己的素材在右侧「素材」页。
   useEffect(() => window.xingmangCanvasHost?.onShowAccountAssets?.(() => {
@@ -1555,6 +1568,7 @@ function CanvasWorkspace({
   const [renamingNode, setRenamingNode] = useState<{ id: string; name: string } | null>(null)
   const [arrangeMenuOpen, setArrangeMenuOpen] = useState(false)
   const [contextMenu, setContextMenu] = useState<CanvasContextMenuState | null>(null)
+  const directorTimelineRef = useRef<TimelineStore | null>(null)
   const [timelinePersisted, setTimelinePersisted] = useState<PersistedTimelineSlice>({})
   const timelinePersistedRef = useRef<PersistedTimelineSlice>({})
   const [timelineHydrationRevision, setTimelineHydrationRevision] = useState(0)
@@ -1562,6 +1576,7 @@ function CanvasWorkspace({
     const next: PersistedTimelineSlice = workflow?.sequences?.length
       ? { sequences: workflow.sequences, ...(workflow.activeSequenceId ? { activeSequenceId: workflow.activeSequenceId } : {}) }
       : {}
+    directorTimelineRef.current = null
     timelinePersistedRef.current = next
     setTimelinePersisted(next)
     setTimelineHydrationRevision((rev) => rev + 1)
@@ -2116,7 +2131,15 @@ function CanvasWorkspace({
         templateProjectSubmissionRef.current.confirmed()
       }
       draftBaseVersionRef.current = opened.project.version ?? 0
-      lastConfirmedContentRef.current = cloudContent
+      // Compare to the editor's deterministic projection of the *opened*
+      // document. Older desktop projects can omit both camera and node sizes.
+      // Never baseline from live state, which may already include a user edit.
+      lastConfirmedContentRef.current = canvasCapabilities().features.timelineDock
+        ? serializeWorkflow({
+            ...workflow, viewport: nextDocument.viewport,
+            nodes: workflow.nodes.map((node) => ({ ...node, ...canvasNodeDisplayGeometry(node) })),
+          })
+        : cloudContent
       browserDraftRef.current = null
       restoredDraftRef.current = null
       browserUnsavedRef.current = false
@@ -2792,22 +2815,26 @@ function CanvasWorkspace({
     cancelInsertionViewportFocus()
     const live = collaborationRef.current
     if (live?.needsOperationSave()) { void live.history('undo').catch((error) => setBanner(error instanceof Error ? error.message : '本人协作撤销未确认')); return }
+    const token = pendingInsertion('undo')
     const navigation = undoDocument()
+    if (token && directorTimelineRef.current?.linkedInsertion('undo') === token) directorTimelineRef.current.undo()
     graphRef.current = getGraphSnapshot()
     setDirtyNodeIds(dirtyCanvasNodeIds(graphRef.current.nodes))
     if (navigation?.kind === 'restore') restoreCanvasViewport(navigation.viewport)
-  }, [undoDocument, getGraphSnapshot, cancelInsertionViewportFocus, restoreCanvasViewport])
+  }, [undoDocument, pendingInsertion, getGraphSnapshot, cancelInsertionViewportFocus, restoreCanvasViewport])
 
   const redo = useCallback(() => {
     if (!projectCanEditRef.current) return
     cancelInsertionViewportFocus()
     const live = collaborationRef.current
     if (live?.needsOperationSave()) { void live.history('redo').catch((error) => setBanner(error instanceof Error ? error.message : '本人协作重做未确认')); return }
+    const token = pendingInsertion('redo')
     const navigation = redoDocument()
+    if (token && directorTimelineRef.current?.linkedInsertion('redo') === token) directorTimelineRef.current.redo()
     graphRef.current = getGraphSnapshot()
     setDirtyNodeIds(dirtyCanvasNodeIds(graphRef.current.nodes))
     if (navigation?.kind === 'focus') focusInsertedNodes(navigation.token, navigation.nodeIds)
-  }, [redoDocument, getGraphSnapshot, cancelInsertionViewportFocus, focusInsertedNodes])
+  }, [redoDocument, pendingInsertion, getGraphSnapshot, cancelInsertionViewportFocus, focusInsertedNodes])
 
   const applyPromptDraft = useCallback((nodeId: string, prompt: string, discrete = false, promptReferences?: PromptReference[], editorScope?: string) => {
     if (!draftActionsEnabledRef.current || projectTransitionRef.current || editorScope !== undefined && editorScope !== layerEditorScopeToken({ ...layerEditorOwnerRef.current, projectId: activeProjectIdRef.current, projectEpoch: projectEpochRef.current, enabled: draftActionsEnabledRef.current })) return
@@ -7067,10 +7094,7 @@ function CanvasWorkspace({
     nodes: nodes.map(toWorkflowNode),
     edges: edges.map(toWorkflowEdge),
     viewport: { ...viewport },
-    ...(typeof timelinePersisted !== 'undefined' && timelinePersisted.sequences?.length ? {
-      sequences: timelinePersisted.sequences,
-      ...(timelinePersisted.activeSequenceId ? { activeSequenceId: timelinePersisted.activeSequenceId } : {}),
-    } : {}),
+    ...timelinePersisted,
   })
 
   const workflowSerialization = useMemo(() => inspectCanvasWorkflowSnapshot(workflowSnapshot(), canvasCapabilities().project), [activeProject?.id, activeProject?.name, nodes, edges, viewport, mediaGroups, timelinePersisted])
@@ -7093,10 +7117,7 @@ function CanvasWorkspace({
         nodes: graph.nodes.map(toWorkflowNode),
         edges: graph.edges.map(toWorkflowEdge),
         viewport: { ...currentReactFlowRef.current.getViewport() },
-        ...(timelinePersistedRef.current.sequences?.length ? {
-          sequences: timelinePersistedRef.current.sequences,
-          ...(timelinePersistedRef.current.activeSequenceId ? { activeSequenceId: timelinePersistedRef.current.activeSequenceId } : {}),
-        } : {}),
+        ...timelinePersistedRef.current,
       })
     },
     selectedNodeIds: () => getGraphSnapshot().nodes.filter((node) => node.selected).map((node) => node.id),
@@ -7198,7 +7219,8 @@ function CanvasWorkspace({
     }
   }, [draftOwnerId, persistBrowserDraft])
 
-  const queueProjectSave = useCallback((project: CanvasStoredProjectSummary, content: string, revision: number, options?: { retainRevisionId?: string }) => {
+  const queueProjectSave = useCallback((project: CanvasStoredProjectSummary, content: string, revision: number, request?: { retainRevisionId?: string } | 'autosave') => {
+    const options = request === 'autosave' ? undefined : request
     const epoch = projectEpochRef.current
     const collaborationAtStart = collaborationRef.current
     const savedDraft = browserDraftRef.current?.projectId === project.id && browserDraftRef.current.content === content ? browserDraftRef.current : null
@@ -7218,7 +7240,21 @@ function CanvasWorkspace({
           if (collaborationRef.current !== collaborationAtStart || projectEpochRef.current !== epoch || activeProjectIdRef.current !== project.id || !draftActionsEnabledRef.current) throw new Error('原协作已确认，但当前账号或工程已切换；当前图未采用旧回执。')
           saved = actual.project
           acknowledgedContent = actual.content
-        } else saved = await hostBridge().saveProject(project.id, content, options)
+        } else {
+          // The previous write can finish while this debounce waits in the queue.
+          // Only reuse an acknowledged autosave of exactly this project revision.
+          const localAutosave = request === 'autosave' && !collaborationAtStart && !collaborationRef.current
+            && canvasCapabilities().features.timelineDock && activeProjectIdRef.current === project.id
+          const receipt = localAutosave ? lastAutosaveReceiptRef.current : null
+          if (receipt?.epoch === epoch && receipt.project.id === project.id && !sourceDraft
+            && receipt.project.version === draftBaseVersionRef.current && content === lastConfirmedContentRef.current) {
+            saved = receipt.project
+          } else {
+            if (localAutosave) lastAutosaveReceiptRef.current = null
+            saved = await hostBridge().saveProject(project.id, content, options)
+            if (localAutosave && projectEpochRef.current === epoch) lastAutosaveReceiptRef.current = { epoch, project: saved }
+          }
+        }
       }
       catch (error) {
         if (!collaborationAtStart?.needsOperationSave() && error !== null && typeof error === 'object' && 'code' in error && error.code === 'COLLABORATION_ACTIVE' && collaborationAtStart) {
@@ -7278,7 +7314,7 @@ function CanvasWorkspace({
     const snapshot = latestBrowserSnapshotRef.current
     if (!snapshot || snapshot.content === null || snapshot.project.id !== activeProjectIdRef.current) throw new Error(snapshot?.errorMessage ?? '当前工程无法保存，请先处理画布格式问题')
     const graph = getGraphSnapshot()
-    return { ...createEmptyWorkflow(snapshot.project.name), mediaGroups: { ...mediaGroupsRef.current }, nodes: graph.nodes.map(toWorkflowNode), edges: graph.edges.map(toWorkflowEdge), viewport: { ...reactFlow.getViewport() } }
+    return { ...createEmptyWorkflow(snapshot.project.name), ...timelinePersistedRef.current, mediaGroups: { ...mediaGroupsRef.current }, nodes: graph.nodes.map(toWorkflowNode), edges: graph.edges.map(toWorkflowEdge), viewport: { ...reactFlow.getViewport() } }
   }
 
   async function withAgentProjectTransaction<T>(action: () => Promise<T>): Promise<T> {
@@ -7307,7 +7343,7 @@ function CanvasWorkspace({
     }
     if (!agentScope.active() || !Number.isSafeInteger(draftBaseVersionRef.current) || draftBaseVersionRef.current < 1) throw new Error('工程版本尚未确认，请保存后重试')
     if (latestBrowserSnapshotRef.current?.content === content) {
-      const parts = { mediaGroups: workflow.mediaGroups ?? {}, nodes: workflow.nodes, edges: workflow.edges }
+      const parts = workflow
       lastAutosaveSignatureRef.current = JSON.stringify([canvasAutosaveSignature(parts), workflow.viewport])
       lastAutosaveGraphSignatureRef.current = canvasAutosaveGraphSignature(parts)
       setAutoSaveState('saved')
@@ -7562,7 +7598,7 @@ function CanvasWorkspace({
           const snapshot = latestBrowserSnapshotRef.current
           if (!snapshot || snapshot.project.id !== projectId || snapshot.content === null) throw new Error(snapshot?.errorMessage ?? '当前工程无法保存，请先处理画布格式问题')
           const graph = getGraphSnapshot()
-          const parts = { mediaGroups: { ...mediaGroupsRef.current }, nodes: graph.nodes.map(toWorkflowNode), edges: graph.edges.map(toWorkflowEdge) }
+          const parts = { ...timelinePersistedRef.current, mediaGroups: { ...mediaGroupsRef.current }, nodes: graph.nodes.map(toWorkflowNode), edges: graph.edges.map(toWorkflowEdge) }
           const savedViewport = parseWorkflowFile(snapshot.content)?.viewport
           return { project: snapshot.project, content: snapshot.content, signature: JSON.stringify([canvasAutosaveSignature(parts), savedViewport]), graphSignature: canvasAutosaveGraphSignature(parts) }
         },
@@ -8016,7 +8052,7 @@ function CanvasWorkspace({
       setBanner('已另存为新工程，原工程的本地草稿仍保留')
     } catch (error) { setBanner(error instanceof Error ? error.message : '另存工程未完成，请保留当前编辑后重试') }
     finally { setDraftActionBusy(false) }
-  }, [activeProject, draftActionBusy, nodes, edges, viewport, mediaGroups, persistBrowserDraft, openStoredProject, storageMode])
+  }, [activeProject, draftActionBusy, nodes, edges, viewport, mediaGroups, timelinePersisted, persistBrowserDraft, openStoredProject, storageMode])
 
   const reloadCloudProject = useCallback(async (resolveHistory = false) => {
     if (!activeProject || draftActionBusy) return
@@ -8055,7 +8091,7 @@ function CanvasWorkspace({
       if (draftActionsEnabledRef.current && historyRecoveryOwnerRef.current === ownerId && renameScopeRef.current === mountedScope && activeProjectIdRef.current === projectId) setBanner(error instanceof Error ? error.message : '云端工程读取失败，当前编辑仍保留')
     }
     finally { if (historyRecoveryOwnerRef.current === ownerId && renameScopeRef.current === mountedScope) setDraftActionBusy(false) }
-  }, [activeProject, draftActionBusy, draftOwnerId, creationOwnerId, nodes, edges, viewport, mediaGroups, persistBrowserDraft, openStoredProject])
+  }, [activeProject, draftActionBusy, draftOwnerId, creationOwnerId, nodes, edges, viewport, mediaGroups, timelinePersisted, persistBrowserDraft, openStoredProject])
 
   const returnToProjectCenter = useCallback(async () => {
     if (!activeProject || projectTransitionRef.current) return
@@ -8078,7 +8114,10 @@ function CanvasWorkspace({
     setProjectTransition(true)
     setAutoSaveState('saving')
     try {
-      await queueProjectSave(activeProject, serializeWorkflow(workflowSnapshot()), revision)
+      // Use the close guard's live snapshot after cancelling the debounce. A
+      // timeline-only edit need not have changed any React Flow graph objects.
+      if (canvasCapabilities().features.timelineDock) await closeOperationsRef.current.saveLatest()
+      else await queueProjectSave(activeProject, serializeWorkflow(workflowSnapshot()), revision)
       // Before the project center shows: the desktop host serves its read-only library only once it knows no project is open.
       await closeProjectForHost(hostBridge(), activeProject.id)
       runsRequestRevisionRef.current += 1
@@ -8106,7 +8145,7 @@ function CanvasWorkspace({
       projectTransitionRef.current = false
       setProjectTransition(false)
     }
-  }, [activeProject, applyProjectUiPreferences, nodes, edges, viewport, mediaGroups, queueProjectSave, running, resumingTaskIds, projectPaginationEnabled, refreshProjects])
+  }, [activeProject, applyProjectUiPreferences, nodes, edges, viewport, mediaGroups, timelinePersisted, queueProjectSave, running, resumingTaskIds, projectPaginationEnabled, refreshProjects])
 
   const prepareWorkflowDocument = async (workflow: WorkflowFile): Promise<{
     document: CanvasDocumentState
@@ -8266,6 +8305,7 @@ function CanvasWorkspace({
     const snapshot = latestBrowserSnapshotRef.current
     if (snapshot?.content === null) throw new Error(snapshot.errorMessage)
     if (!snapshot || (snapshot.content === lastConfirmedContentRef.current && !saveConflictRef.current)) return
+    if (desktopFiles && !draftOwnerId) throw new Error('当前编辑还未保存。请先退出文件选择，等自动保存完成后再选文件。保存失败时，请先导出工作流备份。当前画布仍保留。')
     if (!draftOwnerId || !persistBrowserDraft(snapshot.project, snapshot.content)) throw new Error('当前编辑还未保存在本地，请先导出当前工作流，再导入文件；当前画布仍保留')
   }
 
@@ -8326,7 +8366,7 @@ function CanvasWorkspace({
 
   async function confirmProjectImport(): Promise<void> {
     const candidate = pendingProjectImportRef.current
-    if (!candidate || projectImportBlocked) return
+    if (!candidate || candidate.consumed || projectImportBlocked) return
     const pending = candidate
     const requestToken = projectImportGuard.current.begin()
     if (requestToken === null) return
@@ -8338,8 +8378,14 @@ function CanvasWorkspace({
     setProjectImportBusy(true)
     setProjectImportError(null)
     try {
-      if (!current()) throw new Error('工程已经重新读取，旧导入已停止。请从项目中心核对原导入结果；当前画布仍保留。')
+      // A pending write (including a change undone while it was saving)
+      // may still replace the last confirmed snapshot. Recheck on receipt.
+      if (desktopFiles) await projectSaveChainRef.current
+      if (!current() || !projectCanEditRef.current || draftRecoveryPendingRef.current) throw new Error('工程已经重新读取，旧导入已停止。请从项目中心核对原导入结果；当前画布仍保留。')
       retainCurrentImportDraft()
+      // Desktop consumes a preview before writing. A retry needs a fresh
+      // selection even if its first acknowledgement failed. Web can resume.
+      if (desktopFiles) pending.consumed = true
       const result = await hostBridge().importProject(preview.previewId, { missingAssets: preview.originalImportPolicy ?? (missing ? 'drop' : 'reject') }, (progress) => { if (current()) setProjectImportProgress(progress) })
       if (!current()) return
       if (cloud) {
@@ -8382,7 +8428,7 @@ function CanvasWorkspace({
           pendingProjectImportRef.current = null; setProjectImportPreview(null); setProjectImportRecoveryEpoch(projectEpochRef.current)
         }
         setProjectImportError(projectImportFailureMessage(error))
-        setProjectImportBlocked(projectImportAccountChanged(error) || projectEpochRef.current !== pending.projectEpoch)
+        setProjectImportBlocked(Boolean(pending.consumed) || projectImportAccountChanged(error) || projectEpochRef.current !== pending.projectEpoch)
       }
     } finally {
       projectImportGuard.current.finish(token)
@@ -8421,8 +8467,19 @@ function CanvasWorkspace({
     setProjectTransition(true)
     try {
       const bridge = hostBridge()
-      const picked = await bridge.pickFile()
-      if (!picked) return
+      // An exception has no structured file identity. Never guess from its
+      // wording or pass a path to the other picker.
+      let picked
+      try {
+        picked = await bridge.pickFile()
+      } catch (error) {
+        if (!desktopFiles) throw error
+        if (projectImportGuard.current.current(token) && projectEpochRef.current === projectEpoch) {
+          setBanner({ openError: error instanceof Error ? error.message : '未能打开工作流', projectEpoch })
+        }
+        return
+      }
+      if (!picked || !projectImportGuard.current.current(token) || projectEpochRef.current !== projectEpoch) return
       if (bridge.previewWorkflowContent) {
         const preview = await bridge.previewWorkflowContent(picked.content, picked.name)
         if (projectImportGuard.current.current(token)) previewProjectImport(preview, projectEpoch)
@@ -8432,7 +8489,8 @@ function CanvasWorkspace({
       const workflow = project?.workflow ?? parseWorkflowFile(picked.content)
       if (!workflow) throw new Error('无法读取该文件：不是有效的星芒工作流')
       const prepared = await prepareWorkflowDocument(workflow)
-      if (!prepared) return
+      if (desktopFiles) await projectSaveChainRef.current
+      if (!prepared || !projectImportGuard.current.current(token) || projectEpochRef.current !== projectEpoch || !projectCanEditRef.current || draftRecoveryPendingRef.current) return
       retainCurrentImportDraft()
       execute({ type: 'replace-document', document: prepared.document })
       hydrateWorkflowTimeline(workflow)
@@ -8598,6 +8656,7 @@ function CanvasWorkspace({
     if (workflowSerialization.content === null) return
     const content = workflowSerialization.content
     const parts = {
+      ...timelinePersisted,
       mediaGroups: { ...mediaGroups },
       nodes: nodes.map(toWorkflowNode),
       edges: edges.map(toWorkflowEdge),
@@ -8632,8 +8691,11 @@ function CanvasWorkspace({
       if (closeBusyRef.current || projectTransitionRef.current) return
       const latest = latestBrowserSnapshotRef.current
       if (!latest || latest.project.id !== activeProject.id || latest.content !== content) return
+      // Undo after a write starts needs a compensating save. Cancelling an unsent
+      // timer still leaves the confirmed signature alone.
+      lastAutosaveSignatureRef.current = null
       if (showProgress) setAutoSaveState('saving')
-      void queueProjectSave(activeProject, content, revision)
+      void queueProjectSave(activeProject, content, revision, 'autosave')
         .then(() => {
           if (autoSaveRevisionRef.current !== revision) return
           lastAutosaveSignatureRef.current = signature
@@ -8650,7 +8712,7 @@ function CanvasWorkspace({
       window.clearTimeout(timeout)
       if (autosaveTimerRef.current === timeout) autosaveTimerRef.current = null
     }
-  }, [projectCanEdit, collaborationState?.phase, activeProject?.id, activeProject?.name, nodes, edges, viewport, mediaGroups, workflowSerialization, queueProjectSave, closePhase, projectTransition, draftRecovery, saveConflict])
+  }, [projectCanEdit, collaborationState?.phase, activeProject?.id, activeProject?.name, nodes, edges, viewport, mediaGroups, timelinePersisted, workflowSerialization, queueProjectSave, closePhase, projectTransition, draftRecovery, saveConflict])
 
   const closeOperationsRef = useRef<{ hasPendingWork(): boolean; saveLatest(): Promise<void> }>({
     hasPendingWork: () => false,
@@ -8660,11 +8722,24 @@ function CanvasWorkspace({
     hasPendingWork: () => running || startingRuns > 0 || pendingRunProjectionIdsRef.current.size > 0 || projectTransition || resumingTaskIdsRef.current.size > 0 || projectLoading || runsLoading,
     saveLatest: async () => {
       if (!activeProject || !projectCanEditRef.current) { await projectSaveChainRef.current; return }
+      let content: string | undefined
+      if (canvasCapabilities().features.timelineDock) {
+        const epoch = projectEpochRef.current
+        await projectSaveChainRef.current
+        if (projectEpochRef.current !== epoch || activeProjectIdRef.current !== activeProject.id || !projectCanEditRef.current) {
+          throw new Error('工程或编辑权限已变化，请重新核对后关闭')
+        }
+        const latest = latestBrowserSnapshotRef.current
+        if (!latest || latest.project.id !== activeProject.id || latest.content === null) throw new Error('当前剪辑未能完整保存，请检查工程')
+        content = latest.content
+        if (!saveConflictRef.current && !draftRecoveryPendingRef.current && content === lastConfirmedContentRef.current) return
+      }
       const revision = autoSaveRevisionRef.current + 1
       autoSaveRevisionRef.current = revision
       setAutoSaveState('saving')
       try {
-        await queueProjectSave(activeProject, serializeWorkflow(workflowSnapshot()), revision)
+        await queueProjectSave(activeProject, content ?? serializeWorkflow(workflowSnapshot()), revision)
+        if (content !== undefined && latestBrowserSnapshotRef.current?.content !== content) throw new Error('保存时剪辑有变化，请核对后再关闭')
       } catch (error) {
         setAutoSaveState('failed')
         throw error
@@ -8699,6 +8774,7 @@ function CanvasWorkspace({
     })
     closeGuardRef.current = guard
     const unsubscribeRequest = host.onCloseRequested(({ requestId }) => {
+      timelineExportRef.current?.abort()
       const request = guard.request(requestId)
       closeRequestRef.current = requestId
       void request
@@ -9147,6 +9223,17 @@ function CanvasWorkspace({
             <button ref={moreActionsTriggerRef} type="button" className="canvas-icon-command" title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded={moreActionsOpen} onClick={() => { setMediaConfigOpen(false); setRunMenuOpen(false); setQuickInsert(null); setMoreActionsOpen((open) => !open) }}><MoreHorizontal size={16} /></button>
             {moreActionsOpen && (
               <div className="canvas-more-menu">
+                {desktopFiles && <>
+                  <button type="button" className="canvas-file-action" aria-label="打开工作流" aria-describedby="open-workflow-hint"
+                    disabled={!projectCanEdit || projectTransition} onClick={() => { setMoreActionsOpen(false); void load() }}>
+                    <FolderOpen size={16} /><span>打开工作流<small id="open-workflow-hint">普通工作流文件 · 最大 20 MB · 会替换当前画布</small></span>
+                  </button>
+                  <button type="button" className="canvas-file-action" aria-label="导入项目包" aria-describedby="import-workflow-hint"
+                    disabled={!projectCanEdit || projectTransition} onClick={() => { setMoreActionsOpen(false); void importProject() }}>
+                    <FileInput size={16} /><span>导入项目包（含素材）<small id="import-workflow-hint">最大 96 MB<br />导入前可预览，确认是新建项目还是替换当前画布</small></span>
+                  </button>
+                  <span className="canvas-more-divider" />
+                </>}
                 <div className="canvas-more-mobile-tools">
                   <button type="button" disabled={!canUndo} onClick={() => { setMoreActionsOpen(false); undo() }}><Undo2 size={14} />撤销</button>
                   <button type="button" disabled={!canRedo} onClick={() => { setMoreActionsOpen(false); redo() }}><Redo2 size={14} />重做</button>
@@ -9175,9 +9262,9 @@ function CanvasWorkspace({
                     so narrow windows would otherwise lose every entry point. */}
                 <button type="button" disabled={!projectCanRun} onClick={() => { setMoreActionsOpen(false); openInspectorTab('runs') }}><History size={14} />打开运行历史</button>
                 <span className="canvas-more-divider" />
-                <button type="button" disabled={!projectCanEdit} onClick={() => { setMoreActionsOpen(false); void load() }}>打开工作流</button>
+                {!desktopFiles && <button type="button" disabled={!projectCanEdit} onClick={() => { setMoreActionsOpen(false); void load() }}>打开工作流</button>}
                 <button type="button" onClick={() => { setMoreActionsOpen(false); void save() }}>保存工作流</button>
-                <button type="button" disabled={!projectCanEdit} onClick={() => { setMoreActionsOpen(false); void importProject() }}>导入工作流</button>
+                {!desktopFiles && <button type="button" disabled={!projectCanEdit} onClick={() => { setMoreActionsOpen(false); void importProject() }}>导入工作流</button>}
                 {hostBridge().projectImportRecovery && <button type="button" disabled={!draftActionsEnabled || projectTransition || draftActionBusy} onClick={openImportRecovery}>恢复未完成导入</button>}
                 <button type="button" onClick={() => { setMoreActionsOpen(false); void exportProject() }}>导出工作流</button>
                 {hostEntryPoints.projectHistory && <button type="button" disabled={Boolean(projectAccessState?.denied) || !draftActionsEnabled || !activeProject} title={projectCanRestore ? "查看已保存的云端版本，预览并恢复画布" : "查看共享期间的云端版本；只有项目拥有者可以恢复"} onClick={openProjectHistory}>版本历史</button>}
@@ -9463,6 +9550,14 @@ function CanvasWorkspace({
           {storageMode === 'cloud' && <button type="button" onClick={() => addNode('prompt')}><Plus size={16} />写下提示词</button>}
           <button type="button" onClick={() => addNode('image-generate')}><Plus size={16} />新建生成节点</button>
           </div>
+          {desktopFiles && <div className="canvas-empty-files">
+            <button type="button" aria-label="打开工作流" title="打开普通工作流文件，会替换当前画布（最大 20 MB）" disabled={projectTransition} onClick={() => void load()}>
+              <FolderOpen size={15} /><span>打开工作流<small>普通工作流文件 · 最大 20 MB</small></span>
+            </button>
+            <button type="button" aria-label="导入项目包" title="选择含素材的项目包并预览（最大 96 MB）" disabled={projectTransition} onClick={() => void importProject()}>
+              <FileInput size={15} /><span>导入项目包<small>含素材 · 最大 96 MB</small></span>
+            </button>
+          </div>}
           {storageMode === 'cloud' && <div className="canvas-web-empty-help">
             <span>先编辑和连接内容，准备好后再运行。</span>
             <button type="button" onClick={() => setMediaConfigOpen(true)}>选择生成模型</button>
@@ -9499,7 +9594,21 @@ function CanvasWorkspace({
           onLocateNode={locateNode}
           onClose={() => setQuickInsert(null)}
         />
-        {banner && <div className="canvas-toast" role="status" aria-live="polite"><span>{banner}</span><button type="button" aria-label="关闭提示" onClick={() => setBanner(null)}><X size={13} /></button></div>}
+        {banner && (typeof banner === 'string' || banner.projectEpoch === currentDraftProjectEpoch) && (
+          <div className={typeof banner === 'string' ? 'canvas-toast' : 'canvas-toast canvas-open-failure'} role="status" aria-live="polite">
+            <span>{typeof banner === 'string' ? banner : banner.openError}</span>
+            {typeof banner !== 'string' && desktopFiles && projectCanEdit && (
+              <button type="button" className="canvas-reselect-package" aria-label="重选项目包并预览" title="系统会再次打开文件选择框，请重新选择原文件"
+                disabled={projectTransition || draftActionBusy || !draftActionsEnabled || Boolean(draftRecovery)}
+                onClick={() => {
+                  if (projectEpochRef.current !== banner.projectEpoch) return
+                  setBanner(null)
+                  void importProject()
+                }}>如果选的是含素材的项目包，请点这里重新选择并预览</button>
+            )}
+            <button type="button" aria-label="关闭提示" onClick={() => setBanner(null)}><X size={13} /></button>
+          </div>
+        )}
         {(saveConflict || draftStorageError) && <div className="canvas-draft-notices">
           {saveConflict && <section className="canvas-draft-notice" role="alert" aria-label="保存冲突">
             <strong>{historyPendingRef.current || historyRecoveryErrorRef.current ? '版本恢复需要核对，自动保存已暂停' : '保存冲突，自动保存已暂停'}</strong>
@@ -9688,6 +9797,12 @@ function CanvasWorkspace({
       {canvasCapabilities().features.timelineDock && (
         <CanvasTimelineDockHost
           projectKey={layerEditorScope}
+          exportController={timelineExportRef}
+          exportBlocked={Boolean(closePhase || projectTransition || !projectCanEdit || !draftActionsEnabled || draftRecovery || saveConflict)}
+          isProjectCurrent={() => Boolean(activeProject && activeProjectIdRef.current === activeProject.id
+            && projectEpochRef.current === currentDraftProjectEpoch && draftActionsEnabledRef.current && projectCanEditRef.current
+            && layerEditorOwnerRef.current.accountId === (creationOwnerId ?? null) && layerEditorOwnerRef.current.ownerId === (draftOwnerId ?? null)
+            && !closeBusyRef.current && !projectTransitionRef.current && !draftRecoveryPendingRef.current && !saveConflictRef.current)}
           persisted={timelinePersisted}
           hydrationRevision={timelineHydrationRevision}
           nodes={nodes}
@@ -9696,13 +9811,29 @@ function CanvasWorkspace({
           videoModel={mediaGroups.videoModel}
           onPersistedChange={handleTimelinePersistedChange}
           onLocateNode={locateNode}
-          onAppendDirectorGraph={(directorNodes, directorEdges) => {
-            execute({
+          edgeIds={edges.map((edge) => edge.id)}
+          onAppendDirectorGraph={(directorNodes, directorEdges, next, store) => {
+            if (!projectCanEditRef.current || projectTransitionRef.current || closeBusyRef.current || collaborationRef.current?.needsOperationSave()) {
+              throw new Error('当前工程暂时不能添加分镜')
+            }
+            const graph = getGraphSnapshot()
+            validateDirectorAppend({ ...workflowSnapshot(), nodes: graph.nodes.map(toWorkflowNode), edges: graph.edges.map(toWorkflowEdge) }, directorNodes, directorEdges, next)
+            const navigation = execute({
               type: 'add-nodes',
               nodes: directorNodes.map((entry) => canvasNodeDocumentRecord(toCanvasNode(entry))),
               edges: directorEdges,
-            })
-            void reactFlow.fitView({ nodes: directorNodes.map((entry) => ({ id: entry.id })), padding: 0.2, duration: 220 })
+            }, { insertionViewport: reactFlow.getViewport() })
+            if (!navigation) throw new Error('当前工程无法添加分镜')
+            directorTimelineRef.current = store
+            focusInsertedNodes(navigation, directorNodes.map((entry) => entry.id))
+            return navigation
+          }}
+          onLinkedHistory={(direction, token) => {
+            // Pair only the very same insertion. Never undo an unrelated graph edit.
+            if (pendingInsertion(direction) !== token) return false
+            if (direction === 'undo') undo()
+            else redo()
+            return true
           }}
           onBanner={setBanner}
         />

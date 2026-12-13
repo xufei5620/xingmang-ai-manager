@@ -1,3 +1,6 @@
+import { resolveCanvasAssetDisplayUrl } from '../asset-display-url'
+import type { PersistedWorkflowSequence } from '../model'
+import { parsePersistedWorkflowSequence } from '../persistence/timeline-schema'
 import type { CanvasGeneratedVideoAsset, CanvasHostBridge } from '../host'
 import { canvasCapabilities, type CanvasCapabilityProfile } from '../host-capabilities'
 
@@ -36,6 +39,7 @@ export interface CanvasLocalStreamingExportOptions {
   bridge?: CanvasLocalExportHostBridge
   capabilities?: CanvasCapabilityProfile
   signal?: AbortSignal
+  isCurrent?: () => boolean
   onProgress?: (progress: CanvasLocalStreamingExportProgress) => void
   /**
    * Producer callback (e.g. mediabunny StreamTarget writer) that feeds
@@ -128,45 +132,46 @@ export function createHostMediaRangeReader(
       }
       const totalRequested = end - start
       if (totalRequested === 0) return new Uint8Array(0)
-      if (totalRequested <= maxChunkBytes) {
-        const chunk = await host.readMediaRange({ mediaType, assetId, start, end })
+      const metadata = await probeMetadata()
+      if (!Number.isSafeInteger(metadata.totalBytes) || metadata.totalBytes < end) throw new Error('素材大小异常，请核对原片')
+      async function readChunk(offset: number, limit: number) {
+        const chunk = await host.readMediaRange({ mediaType, assetId, start: offset, end: limit })
+        if (chunk.totalBytes !== metadata.totalBytes || chunk.mimeType !== metadata.mimeType
+          || !ArrayBuffer.isView(chunk.bytes) || chunk.bytes.byteLength !== limit - offset || chunk.bytes.length !== limit - offset) {
+          throw new Error('素材读取不完整，未能保存')
+        }
         return chunk.bytes
       }
+      if (totalRequested <= maxChunkBytes) return readChunk(start, end)
       const combined = new Uint8Array(totalRequested)
-      let offset = 0
-      while (offset < totalRequested) {
-        const chunkStart = start + offset
-        const chunkEnd = Math.min(end, chunkStart + maxChunkBytes)
-        const result = await host.readMediaRange({ mediaType, assetId, start: chunkStart, end: chunkEnd })
-        combined.set(result.bytes, offset)
-        offset += result.bytes.byteLength
-        if (result.bytes.byteLength === 0) break
+      for (let offset = start; offset < end; offset += maxChunkBytes) {
+        combined.set(await readChunk(offset, Math.min(end, offset + maxChunkBytes)), offset - start)
       }
-      return offset === totalRequested ? combined : combined.subarray(0, offset)
+      return combined
     },
   }
 }
 
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) {
-    throw new Error('已取消导出')
-  }
+function checkExport({ signal, isCurrent }: Pick<CanvasLocalStreamingExportOptions, 'signal' | 'isCurrent'>): void {
+  if (signal?.aborted) throw new Error('已取消导出')
+  if (isCurrent && !isCurrent()) throw new Error('当前工程或剪辑已变化，请重新导出')
 }
 
 /**
- * Runs a full atomic streaming local export session over the Contract 2 host
+ * Runs a full atomic streaming local export session over the existing host
  * bridge (`beginLocalExport` -> chunked `writeLocalExportChunk` ->
- * `finishLocalExport`). Any error or abort unconditionally invokes
- * `abortLocalExport` so no orphan temp files survive.
+ * `finishLocalExport`). Abort an uncommitted session on error or cancellation.
+ * Once finish is in flight, only its rejection can trigger cleanup.
  */
 export async function runCanvasLocalStreamingExport(
   options: CanvasLocalStreamingExportOptions,
 ): Promise<CanvasGeneratedVideoAsset> {
   const capabilities = options.capabilities ?? canvasCapabilities()
   const host = assertLocalExportBridge(options.bridge, capabilities)
-  throwIfAborted(options.signal)
+  checkExport(options)
 
   options.onProgress?.({ stage: 'preparing', writtenBytes: 0 })
+  checkExport(options)
   const session = await host.beginLocalExport()
   const chunkLimit = Math.max(
     1,
@@ -185,12 +190,20 @@ export async function runCanvasLocalStreamingExport(
     }
   }
 
+  // A decoder or range read can stall. Release the host session on cancellation
+  // immediately, and never race an abort against an already submitted finish.
+  let aborting: Promise<void> | undefined
+  function cancel() {
+    aborting ??= abortSafely()
+  }
+  options.signal?.addEventListener('abort', cancel, { once: true })
+
   const writer: CanvasLocalStreamingExportWriter = {
     sessionId: session.sessionId,
     maximumBytes: session.maximumBytes,
     maximumChunkBytes: chunkLimit,
     async writeChunk(position, bytes) {
-      throwIfAborted(options.signal)
+      checkExport(options)
       if (!Number.isSafeInteger(position) || position < 0) {
         throw new Error('导出失败，请重试')
       }
@@ -203,7 +216,7 @@ export async function runCanvasLocalStreamingExport(
       let localOffset = 0
       let latestTotal = totalWritten
       while (localOffset < bytes.byteLength) {
-        throwIfAborted(options.signal)
+        checkExport(options)
         const sliceEnd = Math.min(bytes.byteLength, localOffset + chunkLimit)
         const slice = bytes.subarray(localOffset, sliceEnd)
         const receipt = await host.writeLocalExportChunk({
@@ -211,6 +224,9 @@ export async function runCanvasLocalStreamingExport(
           position: position + localOffset,
           bytes: slice,
         })
+        if (receipt.writtenBytes !== slice.byteLength || receipt.totalBytes !== Math.max(totalWritten, position + sliceEnd)) {
+          throw new Error('素材写入不完整，已停止保存')
+        }
         latestTotal = receipt.totalBytes
         totalWritten = latestTotal
         localOffset += slice.byteLength
@@ -221,14 +237,113 @@ export async function runCanvasLocalStreamingExport(
   }
 
   try {
+    if (!session.sessionId || !Number.isSafeInteger(session.maximumBytes) || session.maximumBytes < 1
+      || !Number.isSafeInteger(session.maximumChunkBytes) || session.maximumChunkBytes < 1) throw new Error('保存未能开始，请重试')
+    checkExport(options)
     await options.produce(writer)
-    throwIfAborted(options.signal)
+    checkExport(options)
+    if (totalWritten === 0) throw new Error('未写入有效的视频内容')
     options.onProgress?.({ stage: 'finalizing', writtenBytes: totalWritten })
+    checkExport(options)
+    options.signal?.removeEventListener('abort', cancel)
     const asset = await host.finishLocalExport(session.sessionId)
     finished = true
+    if (!asset || !stableAssetIdPattern.test(asset.assetId) || asset.mimeType !== 'video/mp4') {
+      throw new Error('保存结果未确认，请先在作品库中核对')
+    }
     return asset
   } catch (error) {
-    await abortSafely()
+    cancel()
+    await aborting
     throw error
+  } finally {
+    options.signal?.removeEventListener('abort', cancel)
   }
+}
+
+export type TimelineExportPlan =
+  | { kind: 'original'; assetId: string; durationSeconds: number }
+  | { kind: 'blocked'; message: string }
+
+export function planTimelineExport(sequence: PersistedWorkflowSequence): TimelineExportPlan {
+  const missing = sequence.clips.findIndex((clip) => !clip.assetId || !stableAssetIdPattern.test(clip.assetId))
+  if (missing >= 0) {
+    return { kind: 'blocked', message: `第 ${missing + 1} 个镜头缺少可用素材，请先在时间轴选择已有镜次，或回到源节点核对结果。` }
+  }
+  const clip = sequence.clips[0]
+  if (sequence.clips.length !== 1 || clip.mediaKind !== 'video' || sequence.subtitles?.length || sequence.audioClips?.length
+    || clip.startSeconds !== 0 || clip.trimInSeconds !== 0 || clip.trimOutSeconds !== clip.durationSeconds
+    || (clip.sourceDurationSeconds !== undefined && clip.sourceDurationSeconds !== clip.durationSeconds)
+    || clip.muted || (clip.gain ?? 1) !== 1 || clip.unconfirmed || clip.unrecorded
+    || (clip.transitionOut && (clip.transitionOut.kind !== 'cut' || clip.transitionOut.durationSeconds !== 0))
+    || !parsePersistedWorkflowSequence(sequence)) {
+    return { kind: 'blocked', message: '画布目前只能保存单段未剪辑的视频原片。多镜头、裁剪、转场、字幕或音轨需要合成，请在创作页「视频」中使用已有素材剪辑。' }
+  }
+  return { kind: 'original', assetId: clip.assetId!, durationSeconds: clip.durationSeconds }
+}
+
+// Slot lengths may be estimated, so the stored duration alone cannot prove
+// that a byte-for-byte copy will contain exactly the selected footage.
+function verifyOriginalDuration(assetId: string, seconds: number, signal?: AbortSignal): Promise<void> {
+  const source = `xingmang-asset://video/${assetId}`
+  const url = resolveCanvasAssetDisplayUrl(source)
+  if (!url || (url !== source && !url.startsWith('blob:'))) throw new Error('无法核对已有视频，请检查源节点')
+  const video = document.createElement('video')
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(failed, 10_000)
+    function finish(message?: string) {
+      clearTimeout(timer)
+      video.removeEventListener('loadedmetadata', ready)
+      video.removeEventListener('error', failed)
+      signal?.removeEventListener('abort', cancel)
+      video.removeAttribute('src')
+      video.load()
+      if (message) reject(new Error(message))
+      else resolve()
+    }
+    function failed() { finish('无法核对原片时长，请检查已有视频') }
+    function cancel() { finish('已取消导出') }
+    function ready() {
+      const duration = video.duration
+      if (!video.videoWidth || !video.videoHeight || !Number.isFinite(duration) || duration <= 0) failed()
+      else if (Math.abs(duration - seconds) > 0.001) finish('时间槽与原片时长不同，请在创作页「视频」中剪辑后导出。')
+      else finish()
+    }
+    signal?.addEventListener('abort', cancel, { once: true })
+    video.addEventListener('loadedmetadata', ready)
+    video.addEventListener('error', failed)
+    video.preload = 'metadata'
+    video.muted = true
+    video.src = url
+  })
+}
+
+/** This is an original-file copy, never a render of a timeline. */
+export async function saveTimelineOriginal(
+  sequence: PersistedWorkflowSequence,
+  options: Omit<CanvasLocalStreamingExportOptions, 'produce'>,
+): Promise<CanvasGeneratedVideoAsset> {
+  const plan = planTimelineExport(sequence)
+  if (plan.kind === 'blocked') throw new Error(plan.message)
+  checkExport(options)
+  const reader = createHostMediaRangeReader('video', plan.assetId, options)
+  const size = await reader.getSize()
+  if (!Number.isSafeInteger(size) || size <= 0 || await reader.getMimeType() !== 'video/mp4') {
+    throw new Error('仅能保存有效的 MP4 原片，请核对已有视频')
+  }
+  checkExport(options)
+  await verifyOriginalDuration(plan.assetId, plan.durationSeconds, options.signal)
+  return runCanvasLocalStreamingExport({
+    ...options,
+    onProgress: (progress) => options.onProgress?.({ ...progress, totalBytes: size }),
+    async produce(writer) {
+      if (size > writer.maximumBytes) throw new Error('原片超过作品库可保存的大小上限')
+      const step = Math.min(2 * 1024 * 1024, writer.maximumChunkBytes)
+      for (let start = 0; start < size; start += step) {
+        checkExport(options)
+        const bytes = await reader.read(start, Math.min(size, start + step))
+        await writer.writeChunk(start, bytes)
+      }
+    },
+  })
 }
