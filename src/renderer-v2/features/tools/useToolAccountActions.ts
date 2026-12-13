@@ -9,6 +9,7 @@ import { markDiagnosticsStale } from '../app/environment-status'
 import type { AppToast, Toolbox, ToolsApi } from '../app/runtime-context'
 import { commandConfirmationAskedNotice } from './CommandConfirmationDialog'
 import type { ConfigSaveOutcome } from './ConfigDialog'
+import { remindsAfterCcSwitchRestore } from './cc-switch-restore'
 import { brokenConfigDetails, brokenConfigOf, brokenConfigRepairTarget, providerFor, spacedName, type ToolId } from './model'
 import { applyManualSourceMarker, getSourceMarkerStorage } from './source-marker'
 import { jobToolName } from './tool-jobs'
@@ -56,14 +57,13 @@ export function useToolAccountActions({ toolsApi, toolbox, toast, session, mount
    * 首页「切到当前账号 / 切回官方账号」。主进程一次做完备份、写入、自检和失败
    * 回滚，成功与失败都只说一句话；失败的那句走统一的错误条（perform）。
    */
-  const switchToolAccount = useCallback(async (tool: ToolId, target: AccountSourceTarget): Promise<AccountSourceSwitchResult | null> => {
+  const switchToolAccount = useCallback(async (tool: ToolId, target: AccountSourceTarget, options: { afterCcSwitchExit?: boolean } = {}): Promise<AccountSourceSwitchResult | null> => {
     if (target === 'account' && (!session.authenticated || !session.account)) { setAuth('login'); return null }
     const sameAccount = accountEpoch.capture()
     const provider = providerFor(tool)
-    // CC Switch 还开着的话，它切供应商、退出时写回接管前的备份，都会把刚写好的配置
-    // 改回去。一闪而过的提示容易看漏，改完用一个要点「知道了」的框说（方案盘查第 5 条）；
-    // 退不退由用户定。
-    const ccSwitchLeftover = target === 'account' && Boolean(toolbox.snapshot?.config.providers[provider].ccSwitchLeftover)
+    // CC Switch 普通方式接管的，客户在它里面再切一次就又改掉了。一闪而过的提示容易看漏，改完用一个
+    // 要点「知道了」的框说（方案盘查第 5 条）；退不退由用户定。转发方式的点之前已经请客户退出过（先退再恢复）。
+    const ccSwitchLeftover = target === 'account' && remindsAfterCcSwitchRestore(toolbox.snapshot?.config.providers[provider], options.afterCcSwitchExit === true)
     const baseUrl = toolbox.snapshot?.config.providers[provider].baseUrl
     // 引导要按这次的结果决定第 4 步怎么说（自检没通过时不能写「已准备好」）。
     const outcome: { result?: AccountSourceSwitchResult } = {}

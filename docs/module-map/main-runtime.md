@@ -56,7 +56,7 @@
 - `feedback-self-check.ts` — 反馈报告里「最近一次自检」那段的纯函数：只读内存里上一次「检查」页结果和连接自检，不重跑、不发请求，刻意不带 endpoint / siteId（I13）；三个状态词与检查页一致
 - `broken-config-advice.ts` — 读不懂原配置、星芒没敢改时给客户的那句（哪里坏了、星芒没改、去配置窗口「高级」点「重置为初始状态」，会先备份）；`config-files.ts` 与 `codex-extensions.ts` 用
 - `toml-error-location.ts` — TOML 解析错误只留「第 N 行附近」：`@iarna/toml` 的原文会引用 `api_key = "…"` 那几行，而错误会上屏、进日志和反馈导出（I13）；写 Key 与管 Codex 技能/MCP 两处共用这一条规则
-- `cc-switch-leftover.ts` — 认出 CC Switch 留在 CLI 配置里的痕迹（密钥占位 `PROXY_MANAGED` 的本地代理接管，或装过它且配置里有来源未确认的 Key），只判断不改，改不改由用户在首页点；只看 `~/.cc-switch` 在不在，链接不算（I8）；`system-service.ts` 用
+- `cc-switch-leftover.ts` — 认出 CC Switch 留在 CLI 配置里的痕迹（密钥占位 `PROXY_MANAGED` 的本地代理接管，或装过它且配置里有来源未确认的 Key），只判断不改，改不改由用户在首页点；只看 `~/.cc-switch` 在不在，链接不算（I8）；`config-save-service.ts` 读配置时用它给每家标 `ccSwitchLeftover`。另记着 CC Switch 给 Claude Desktop 那份配置的固定编号：`claude-desktop-config.ts` 据此标 `ccSwitchProfile`，一键恢复时把 appliedId 指回星芒那份。
 
 ## Windows 提权与可信路径（本项目真正的复杂度所在，见 AGENTS.md 第 4 节）
 - `windows-elevation.ts` — **提权边界的核心之一**（I2、I14）：判定执行模式 `trusted-only` / `same-user`（完整性级别低于 High 直接 same-user；探测失败且标签也读不出时按 same-user，是 2026-09-23 的产品取舍）；由固定解析器给出 PowerShell 绝对路径（不查 PATH、不读 COMSPEC）；PowerShell 字面量转义（连弯单引号一起转，防路径提前闭合字面量）与 `-EncodedCommand` 编码；终端里启动 CLI 的启动计划、错误翻译、以普通权限开命令窗口。被二十多个模块引用

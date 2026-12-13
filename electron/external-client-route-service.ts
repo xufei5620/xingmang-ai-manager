@@ -740,7 +740,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       const moved = result.outcome === 'switched' ? result.moved : undefined
       // 换过线路的记一笔原来是哪条线路，日志里不记地址（同 external-client.route.*）。
       runtimeLog?.log('info', 'config', 'external-client.source-switched', result.outcome === 'switched' ? 'Claude Desktop 已改用当前账号' : 'Claude Desktop 原来那份配置用不上，要重新连接', {
-        target, outcome: result.outcome, running: status.running,
+        target, outcome: result.outcome, running: status.running, ...(result.outcome === 'switched' && result.fromCcSwitch ? { fromCcSwitch: true } : {}),
         ...(moved ? { from: routes.find((route) => route.baseUrl === moved.from)?.endpointId ?? null } : {}),
       })
       if (result.outcome === 'reconnect') return { tool, target, outcome: 'reconnect' }
@@ -756,7 +756,9 @@ export function createExternalClientRouteService(context: ServiceContext, depend
         }
       }
       return { tool, target, outcome: 'switched', backups: result.backups,
-        message: '已改用当前账号，原配置已备份。如 Claude Desktop 正在运行，请完全退出后重新打开以生效。' }
+        // 从 CC Switch 那份换回星芒那份（一键恢复，yoyo 2026-12-13「桌面端接管」原字）。
+        message: result.fromCcSwitch ? '已恢复为当前账号，请完全退出 Claude Desktop 后重新打开。'
+          : '已改用当前账号，原配置已备份。如 Claude Desktop 正在运行，请完全退出后重新打开以生效。' }
     }
     return queueExternalConfigWork(work)
   }

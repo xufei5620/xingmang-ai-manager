@@ -84,6 +84,7 @@
 - `features/tools/model-check.ts` — 打开前主进程核过的模型：默认型号用不了且挑得出替代时问一句换不换，挑不出就照常打开让工具自己报错。
 - `features/tools/model-filter.ts` — Codex 型号列表的显示过滤（藏掉写不对补丁格式的别家型号，已配上的不动）和「换用别家模型」的候选、保存检查。
 - `features/tools/external-client-defaults.ts` / `features/tools/external-client-notice.ts` / `features/tools/external-model.ts` — 外接客户端：默认借哪把密钥、哪个型号放进哪家拿得准（Claude Desktop 只认 Claude 型号）、保存结果用什么颜色、Linux 上整行不列、「连好了没有」的统一认法。
+- `features/tools/cc-switch-restore.tsx` — 被 CC Switch 接管的工具点「一键恢复」前后那两个框：转发方式先请客户退出 CC Switch（「继续恢复」才动手），普通方式恢复完说一句它再切换还会改掉；Claude Desktop 被接管的认法和「保留当前配置」记号在 `external-model.ts`。
 - `features/tools/route-label.ts` — 首页工具行开头的线路标签（界面只叫线路1、线路2，不说在哪）和服务端切换、网络把线路2 劫持后改走线路1 的提示。
 - `features/tools/chinese-runtime-choice.ts` / `features/tools/locale-status.ts` / `features/tools/codex-desktop-open.ts` — Codex 桌面端：打开前要不要问中文补丁、中文界面与文件夹权限的说明（Mac 版另写，星芒在 Mac 上不替人重开 Codex）、已开着时要不要给「重启 Codex」（只 Windows）。
 

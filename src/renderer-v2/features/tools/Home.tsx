@@ -179,6 +179,12 @@ export interface HomeProps {
    * 缺省 = 来源牌照旧不可点（旧行为）。
    */
   onSwitchExternalSource?(tool: ExternalToolId, target: AccountSourceTarget): void
+  /**
+   * Claude Desktop 被 CC Switch 接管时「…」里的「保留当前配置」：认下 CC Switch 那份，以后不再提醒；
+   * 缺省 = 不给这个菜单项。externalCcSwitchKept 是客户以前认下过（见 external-model.ts）。
+   */
+  onKeepExternalConfig?(tool: ExternalToolId): void
+  externalCcSwitchKept?: boolean
   /** Antigravity 命令行和桌面端的检测结果；缺省 / null = 首页不摆这两张卡（旧行为）。 */
   antigravity?: AntigravityStatus | null
   onInstallAntigravity?(target: AntigravityTarget): void
@@ -360,6 +366,25 @@ const homeNoticeLimit = 2
 
 // 卡片「改用…」统一不带用户名（批 04 字表）：长邮箱会把按钮撑出卡片。
 const useAccountLabel = '改用当前账号'
+/**
+ * 被 CC Switch 接管的那张卡上的按钮（yoyo 2026-12-13「CC四件全做」的「恢复按钮改」）：客户找的是
+ * 「改回来」，按钮就这么叫。点下去跟「改用当前账号」同一条路：先备份、写回当前账号、自检，连不上就还原。
+ */
+const restoreLabel = '一键恢复'
+const restoreTitle = '恢复为当前账号的设置，原设置将自动备份'
+
+const ccSwitchHeaderText = '已被 CC Switch 接管'
+/**
+ * 页头那句里每种要客户处理的状态怎么说（「接管页头」）：卡片上黄着、页头还说「均已配置」就打架了。
+ * 被 CC Switch 接管、用着别家地址的密钥都算；其余状态不进页头。名字后面直接接这一截。
+ */
+function headerIssueText(status: string): string | null {
+  return status === 'configBroken' ? '的配置文件已损坏'
+    : status === 'configChanged' ? '的配置已被修改'
+    : status === 'ccSwitch' ? ccSwitchHeaderText
+    : status === 'otherSiteKey' ? '未使用当前账号'
+    : null
+}
 /** 首页 Codex CLI 卡片「…」菜单里去手机遥控那张卡的那一项（YF-6）。 */
 export const remoteMenuLabel = '遥控'
 
@@ -803,7 +828,7 @@ export function Home(props: HomeProps) {
   const installed = tools.filter((tool) => tool.status.installed || jobs[tool.id])
   // 检测失败的不当成没装：那张卡写「检测失败」、给「重新检测」，不当成没装的灰卡。
   const undetected = (tool: ToolPresentation) => !tool.status.installed && !jobs[tool.id] && Boolean(tool.error)
-  const external = presentExternalClients(props.externalClients)
+  const external = presentExternalClients(props.externalClients, { ccSwitchKept: props.externalCcSwitchKept })
   // 开机先摆的是上次落盘的客户端检测结果（cachedAt），真的那轮排在首屏扫描之后才开始（已知13）。
   // 这时同正在重新检测：那几张卡的按钮先等着，「正在检测」那一句照旧挂着。
   const externalCached = external.some((tool) => Boolean(tool.status.cachedAt))
@@ -1195,7 +1220,7 @@ export function Home(props: HomeProps) {
         // 写密钥那一轮在跑（点了这颗、或别处触发的）时转圈，不让再点。
         ? <Button variant="secondary" size="sm" loading={bootstrapBusy} disabled={bootstrapBusy} onClick={() => props.onRewriteKey?.(tool.id)} testId={`tool-${tool.id}-rewrite-key`}>{bootstrapBusy ? '正在写入' : '重新写入密钥'}</Button>
       : status === 'ccSwitch' && props.onSwitchAccount
-        ? <Button variant="secondary" size="sm" onClick={() => props.onSwitchAccount?.(tool.id, 'account')} testId={`tool-${tool.id}-replace-cc-switch`}>{useAccountLabel}</Button>
+        ? <Button variant="secondary" size="sm" title={restoreTitle} onClick={() => props.onSwitchAccount?.(tool.id, 'account')} testId={`tool-${tool.id}-replace-cc-switch`}>{restoreLabel}</Button>
       : status === 'otherSiteKey' && props.onSwitchAccount
         ? <Button variant="secondary" size="sm" onClick={() => props.onSwitchAccount?.(tool.id, 'account')} testId={`tool-${tool.id}-use-account`}>{useAccountLabel}</Button>
         : null
@@ -1316,6 +1341,9 @@ export function Home(props: HomeProps) {
     const actions = installJob?.cancellable && props.onCancelInstallExternal
       ? <Button variant="ghost" size="sm" icon={X} loading={installJob.cancelling} onClick={() => props.onCancelInstallExternal?.(tool.id)} testId={`tool-${tool.id}-cancel`}>{installJob.cancelling ? '正在停止' : '取消'}</Button>
       : installJob ? null
+        // 被 CC Switch 接管的（桌面端接管）：同命令行工具，卡上只放「一键恢复」，「打开」挪进「…」第一项。
+        : status === 'ccSwitch' && props.onSwitchExternalSource
+          ? <Button variant="secondary" size="sm" title={restoreTitle} loading={Boolean(switchJob)} onClick={() => props.onSwitchExternalSource?.(tool.id, 'account')} testId={`tool-${tool.id}-replace-cc-switch`}>{restoreLabel}</Button>
         : <Button size="sm" variant={tool.status.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={primaryDisabled} title={primaryTitle}
           icon={installs ? Download : undefined} onClick={primary} testId={tool.action === 'configure' ? `home-client-${tool.id}` : `tool-${tool.id}-primary`}>{primaryLabel}</Button>
     const link = updateTarget ? <button type="button" className="xm-tool-card-link" onClick={() => props.onUpdateDesktopApp?.(tool.id, updateTarget)} data-testid={`tool-${tool.id}-update`}>
@@ -1326,10 +1354,14 @@ export function Home(props: HomeProps) {
     return <ToolCard key={tool.id} tool={tool.id} off={!tool.status.installed && !installJob && !tool.status.detectionError} meta={meta} metaTone={metaTone} metaTitle={meta}
       link={link} badge={badge} actions={actions} progress={typeof installJob?.percent === 'number' ? installJob.percent : undefined}
       menu={tool.status.installed && !job ? [
+        // 认下 CC Switch 那份的出路，同命令行工具：不然那颗黄牌会一直挂着。
+        ...(status === 'ccSwitch' && props.onKeepExternalConfig
+          ? [{ label: '保留当前配置', testId: `tool-${tool.id}-keep-config`, onSelect: () => props.onKeepExternalConfig?.(tool.id) }, 'divider' as const] : []),
         // 配置入口只留「…」菜单这一处；主按钮已经是「确认连接」时菜单里不再重复，换成「打开」（还没连上也能先打开看看）。
-        ...(tool.action === 'configure'
-          ? [{ label: '打开', disabled: !tool.status.launchSupported || externalCached, testId: `tool-${tool.id}-open`, onSelect: () => props.onLaunchExternal(tool.id) }]
-          : [{ label: '配置…', disabled: externalCached, testId: `home-client-${tool.id}`, onSelect: () => props.onConfigureExternal(tool.id) }]),
+        // 卡上放的是「一键恢复」时，「打开」也在这里。
+        ...(tool.action === 'configure' || status === 'ccSwitch'
+          ? [{ label: '打开', disabled: !tool.status.launchSupported || externalCached, testId: `tool-${tool.id}-open`, onSelect: () => props.onLaunchExternal(tool.id) }] : []),
+        ...(tool.action === 'configure' ? [] : [{ label: '配置…', disabled: externalCached, testId: `home-client-${tool.id}`, onSelect: () => props.onConfigureExternal(tool.id) }]),
         ...(switchable ? [status === 'official'
           ? { label: useAccountLabel, disabled: externalCached, testId: `tool-${tool.id}-switch-account`, onSelect: () => props.onSwitchExternalSource?.(tool.id, 'account') }
           : { label: '切回官方账号', disabled: externalCached, testId: `tool-${tool.id}-switch-official`, onSelect: () => props.onSwitchExternalSource?.(tool.id, 'official') }] : []),
@@ -1617,8 +1649,12 @@ export function Home(props: HomeProps) {
 
   // 页头那句按状态说（v4）：在检测、没网、有要处理的、还没连上、还没装、都好了。
   const cliStates = tools.filter((tool) => tool.status.installed && !jobs[tool.id]).map((tool) => ({ tool, status: toolState(tool).status }))
-  const issueNames = [...new Map(cliStates.filter((entry) => entry.status === 'configBroken' || entry.status === 'configChanged')
-    .map((entry) => [entry.tool.provider, `${spacedName(entry.tool.provider === 'codex' ? 'Codex' : entry.tool.name)}${entry.status === 'configBroken' ? '的配置文件已损坏' : '的配置已被修改'}`] as const)).values()]
+  const issueNames = [...new Map(cliStates.flatMap((entry) => {
+    const text = headerIssueText(entry.status)
+    return text ? [[entry.tool.provider as string, `${spacedName(entry.tool.provider === 'codex' ? 'Codex' : entry.tool.name)}${text}`] as const] : []
+  })).values(),
+  // 外接的桌面客户端只有 Claude Desktop 会被 CC Switch 换掉正在用的那份（「桌面端接管」）。
+  ...installedExternal.filter((tool) => tool.status.installed && tool.configurationStatus === 'ccSwitch').map((tool) => `${spacedName(tool.name)}${ccSwitchHeaderText}`)]
   // 认不出来路的那份（R1）打不开：页头不能还说「都配好了」。
   const unrecognizedNames = tools.filter((tool) => !jobs[tool.id] && !tool.error && isUnrecognizedInstall(tool.status)).map((tool) => tool.name)
   const unconnected = [...cliStates.filter((entry) => entry.status === 'unconfigured').map((entry) => entry.tool.name),
