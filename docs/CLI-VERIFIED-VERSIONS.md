@@ -185,7 +185,7 @@ Claude Code 的 `fallbackModel`（settings.json，型号数组，最多认三个
 | Gemini 后台功能用的型号 | `modelConfigs.customOverrides` | 联网搜索、读网页、压缩、子代理、会话摘要、Auto 各自写死 Google 官方型号名 | 这批官方型号名统一改写成当前配的中转型号（只在星芒来源下写，切回官方删掉） | 中转没有这些型号时，这些功能默默重试几分钟后失败 |
 | Grok 画图与视频工具的地址 | `~/.grok/config.toml` 的 `[endpoints] xai_api_base_url` | `https://api.x.ai/v1` | 与对话同一个中转地址 | 这几个工具带的是同一把 `api_key`，不改就把中转 Key 发给 xAI 官方，国内还要卡 120 秒 |
 | Grok 的做视频工具（K5） | `~/.grok/config.toml` 的 `[features] video_gen` | 开（`image_to_video`、`reference_to_video`） | `false`（用户写过就不动；切回官方不收回，认不出是不是我们写的；2026-11-17 起） | 中转做好以后回的是 xAI 自己的视频地址（`vidgen.x.ai`），Grok 在客户电脑上直连它下载；`x.ai` 在国内连不上，默认一条视频扣约 3.84 美元却拿不到片，中转算成功、不退钱。yoyo 定「关视频」，等服务端能把结果地址换成 xm 的再打开 |
-| Codex 的使用统计 | `~/.codex/config.toml` 的 `[analytics] enabled` | 开（发往 `ab.chatgpt.com`） | `false`（用户写过就不动；切回 ChatGPT 且没有官方快照时收回） | 国内连不上，`codex exec` 每次退出前要等约 10 秒 |
+| Codex 的使用统计 | `~/.codex/config.toml` 的 `[otel] metrics_exporter`；`[analytics] enabled` 不写 | 发指标（往 `ab.chatgpt.com`）；统计开关开 | `"none"`（用户写过就不动；切回 ChatGPT 且没有官方快照时，整张表恰好是这一行才收回）。0.2.26 及以前写的是 `[analytics] enabled = false`，2026-12-13 起改掉：整张表恰好是那一行的，保存配置和开机补设置（模板第 9 版）时收回 | 国内连不上，`codex exec` 每次退出前要等约 10 秒；关整个统计开关会让 Codex 桌面端不记中文开关，从开始菜单打开是英文（见下方「Codex 0.177.3 的使用统计」） |
 | Codex 干活时不让电脑睡 | `~/.codex/config.toml` 的 `[features] prevent_idle_sleep` | 关（0.156.1 实验功能） | `true`（用户写过就不动；切回 ChatGPT 不收回） | 只在一轮进行中生效；笔记本跑长任务睡着，连接断了这一轮就白扣 |
 | Codex 的后台服务 | `~/.codex/config.toml` 的 `[features] daemon_auto_start`；从本软件打开时另带 `--no-daemon`（已装 ≥ 0.156.0） | 0.157.0 起开：交互会话自动拉起多窗口共享用的后台服务，退出 Codex 后仍常驻 | `false`（用户写过就不动；切回 ChatGPT 不收回） | 低配电脑上是没人要的常驻开销；Windows 上外层 Job Object 不许脱离时直接报错退出。`codex agents` 自己会按需拉起服务，不受影响；0.155.x 只在日志记一行未知键 |
 | Codex 的型号名单 | `~/.codex/config.toml` 顶层的 `model_catalog_json`，指向同目录的 `xingmang-models.json` | 只用二进制自带的名单（桌面端自带的 Codex 常比命令行旧，26.930 那批没有 GPT-6.1 Sol） | 随包官方名单里当前 Key 能用的那几项，原样照抄（用户自己设过就不动；命令行低于名单要求的版本、桌面端早于 26.917 那批不写；切回 ChatGPT 收回） | 不写的话中转开了新型号，桌面端菜单里也选不到；见 `docs/CODEX-ACCOUNT-CONFIG.md`「型号名单」 |
@@ -284,6 +284,16 @@ Claude Code 的 `fallbackModel`（settings.json，型号数组，最多认三个
   连 `ab.chatgpt.com`。TUI 退出从约 1.3 秒降到约 0.9 秒。app-server 默认不开统计，只有桌面端这类
   第一方客户端用 `--analytics-default-enabled` 拉起时才开，而 `enabled = false` 能压过这个参数。
   请求体不受影响。
+- **Codex 0.177.3 的使用统计、桌面端记不记中文开关 —— 跑起来看到了**（2026-12-13）。沙箱里出网代理把外网全部
+  黑洞，跑 `codex exec`：统计开着（不写 `[analytics]` 或写 `true`）回完话后还要卡 10.0 秒；`enabled = false` 0.03 秒；
+  统计开着但加上 `[otel] metrics_exporter = "none"` 0.02～0.03 秒，而且一条外网连接都没有。0.169.0、0.175.0 加
+  `"none"` 也都是 0.03 秒。`"none"` 从 0.100 起就认（`OtelExporterKind` 的 `None`，kebab-case）；0.90 及更早的
+  `[otel]` 表里没有 `metrics_exporter` 这个键，只当没写。桌面端 26.1209 的 webview 只看
+  `config.analytics?.enabled !== false`：关着就给 Statsig 设 `disableStorage`，启动那一下读到的界面开关
+  （72216192 `enable_i18n`）不记在本机。GitHub `windows-latest` 真装 26.1209 对照：联网打开一次后挡掉
+  `ab.chatgpt.com`、像开始菜单那样不带参数打开，统计开着的是中文，关着的是英文。所以模板只关发指标、不关统计开关。
+  **抬 Codex 版本或桌面端出新版时要重新核**：webview 里 `disableStorage:!0,loggingEnabled:"disabled"` 那段还在不在、
+  `codex exec` 加 `"none"` 还卡不卡。
 - **Grok 1.0.44 Windows 版跑钩子用哪个 shell —— 只读了程序里的字符串，没在真机跑过**。源码路径
   `crates/codegen/xai-grok-config/src/shell.rs`：环境变量 `GROK_SHELL`（`pwsh|powershell|bash|cmd`，
   认不出的值忽略）优先；否则 PATH 上有 `pwsh` 用它，再否则看 `%ProgramFiles%\Git\bin\bash.exe`、
