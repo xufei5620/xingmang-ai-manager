@@ -12,6 +12,7 @@ import {
 } from '../../account-key-quota'
 import { createMemoryManagedKeyReplacementStore, type ManagedKeyReplacementStore } from '../../managed-key-replacement-store'
 import { configureManagedClis, type ManagedCliConfigurationOutcome, type ManagedCliKeyStoreLike } from '../../account-cli-provisioner'
+import { InstallAccountGateError } from '../../install-account-gate'
 import { requestDiagnosticsOf } from '../../request-diagnostics'
 import { redactHomeDirectory } from '../../startup-log'
 import type { SystemService } from '../../system-service'
@@ -70,6 +71,11 @@ export interface IpcHandlerContext {
   revealAccountKeySecret(id: unknown, expectedUserId?: number): Promise<string>
   /** 手机遥控的底座；main.ts 还没建好（或测试没给）时抛一句能上屏的话。飞书、微信两边的处理器共用。 */
   codexRemote(): CodexRemoteService
+  /**
+   * 装工具之前看一眼当前账号（install-account-gate.ts，yoyo 2026-12-13「不让装」）：没登录、余额为 $0 时抛那两句之一，
+   * 记一行是装哪个被拦下的。余额一时读不到照样放行。命令行工具、Codex 桌面端、外部客户端、Antigravity 的安装共用。
+   */
+  assertInstallAccount(target: string): Promise<void>
 }
 
 /**
@@ -289,9 +295,22 @@ export function createIpcHandlerContext(
     if (!options.codexRemote) throw new Error('遥控暂未准备好，请稍后再试。')
     return options.codexRemote
   }
+  const assertInstallAccount = async (target: string): Promise<void> => {
+    const check = options.installAccountCheck
+    if (!check) return
+    try {
+      await check.assertCanInstall()
+    } catch (error) {
+      if (error instanceof InstallAccountGateError) {
+        options.runtimeLog.log('info', 'maintenance', 'install.account-gate.refused', error.gate === 'login' ? '没有登录，这次没装' : '当前账号余额为 $0，这次没装', { target, gate: error.gate })
+      }
+      throw error
+    }
+  }
   return {
     ...base,
     codexRemote,
+    assertInstallAccount,
     externalShell,
     sensitiveClipboard,
     exportedFiles,

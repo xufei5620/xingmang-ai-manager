@@ -102,6 +102,7 @@ import { useToolLaunch } from './features/tools/useToolLaunch'
 import { useDesktopAppUpdate } from './features/tools/useDesktopAppUpdate'
 import { isMacDesktopUpdate } from './features/tools/desktop-update'
 import { useToolInstall } from './features/tools/useToolInstall'
+import { installAccountGateNotice, resolveInstallAccountGate, type InstallAccountGate } from './features/tools/install-gate'
 import { useAntigravityActions } from './features/tools/useAntigravityActions'
 import { jobToolName } from './features/tools/tool-jobs'
 import { resolveToolKeySyncFailure } from './features/tools/key-sync-failure'
@@ -329,6 +330,16 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     native, app, toolsApi, toolbox, toast, balanceStore, session, setSession, scope, restoring, sessionEvents, accountEpoch, mounted,
     cancelPendingLaunchDialogs, followSessionChange, refreshRecent, noteStartupCheck, closeAccountDialogs, leaveWorkspace, setUnread, setPaymentReturn,
   })
+  const billing = accountSupports(session, 'supportsBilling')
+  const guideWalletEmpty = useAccountBalanceSelector(balanceStore, (state) => session.authenticated && state.scope === balanceScope
+    && homeWalletEmpty(balanceDollars(state.balance), subscription, billing, subscriptionUnknown))
+  // 没登录、余额为 $0 时不让装（yoyo 2026-12-13「装前登录字」）：首页、新手引导的按钮换字，点了说一句、去登录或充值。
+  const installGate = resolveInstallAccountGate({ authenticated: session.authenticated, restoring, walletEmpty: guideWalletEmpty })
+  function stopForInstallGate(gate: InstallAccountGate) {
+    toast.show(installAccountGateNotice(gate), 'warn')
+    if (gate === 'login') setAuth('login')
+    else navigate('account', 'recharge')
+  }
   const {
     installIntents, installFailures, storeNewerVersion, setStoreNewerVersion, manualUninstall, setManualUninstall, runtimeRestart, setRuntimeRestart, managedSwitch,
     install, cancelInstall, installRuntime, replaceNode, installExternal, launchExternal, switchExternalSource, finishExternalConfigSave,
@@ -336,12 +347,12 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   } = useToolInstall({
     app, toolsApi, toolbox, toast, perform, platform, session, scope, latestScope, offline, offlineNow, mounted, accountEpoch,
     accountKeysReady: accountBootstrap?.scope === scope && accountBootstrap.result !== undefined,
-    runAccountBootstrap, refreshRecent, navigate, setAuth, setConfirmation, setOperationError, setExternalClient,
+    runAccountBootstrap, refreshRecent, navigate, setAuth, setConfirmation, setOperationError, setExternalClient, installGate, onInstallGate: stopForInstallGate,
   })
-  const { installAntigravity, openAntigravity, switchAntigravitySource } = useAntigravityActions({ toolsApi, toolbox, toast, session, mounted, accountEpoch, setAuth })
+  const { installAntigravity, openAntigravity, switchAntigravitySource } = useAntigravityActions({ toolsApi, toolbox, toast, session, mounted, accountEpoch, setAuth, installGate, onInstallGate: stopForInstallGate })
   // Mac 上桌面端的「可更新到 v…」（yoyo 2026-10-27「桌面端更新改」）：星芒关掉的那一份更新完走首页同一个「打开」。
   const { desktopUpdateTargets, desktopUpdateFailures, requestDesktopUpdate, showDesktopUpdateFailure } = useDesktopAppUpdate({
-    toolsApi, toolbox, toast, offline, mounted, accountEpoch, setConfirmation, setOperationError,
+    toolsApi, toolbox, toast, offline, mounted, accountEpoch, setConfirmation, setOperationError, installGate, onInstallGate: stopForInstallGate,
     reopen: (tool) => { if (tool === 'codexDesktop') requestLaunchWhenFree('codexDesktop'); else void perform('打开客户端', () => launchExternal(tool)) },
   })
   // 「配置文件坏了」的「立即修复」：首页卡片、配置窗口和打开工具时的错误框都走这里。retry 是错误框里那次
@@ -416,9 +427,6 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   const externalUpdatesPending = toolbox.snapshot?.platform.isMac === true && !toolbox.externalError
     && (shownUpdateClients.length === 0 || shownUpdateClients.some((client) => client.cachedAt !== undefined))
   const toolUpdates = useToolUpdateNotice(toolbox.snapshot, shownUpdateClients, externalUpdatesPending)
-  const billing = accountSupports(session, 'supportsBilling')
-  const guideWalletEmpty = useAccountBalanceSelector(balanceStore, (state) => session.authenticated && state.scope === balanceScope
-    && homeWalletEmpty(balanceDollars(state.balance), subscription, billing, subscriptionUnknown))
   // 顶部搜索的「工具」组，按首页卡片的顺序；还没检测完时不列。
   const presentedTools = toolbox.snapshot ? presentTools(toolbox.snapshot) : []
   const shownClients = visibleExternalClients(os, toolbox.externalClients)
@@ -521,7 +529,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     {renderedChatScope === scope && <div key={chatMount} className="v2-chat-host" hidden={page !== 'chat'}><Suspense fallback={pageLoading}><CreatePage bridge={native} accountScope={scope} active={page === 'chat'} openParameters={chatParametersPending} onParametersOpened={() => setChatParametersPending(false)} onOpenAccount={(tab) => navigate('account', visibleAccountTab(tab, session) ? tab : 'overview')}
       site={siteId} videoAccess={siteId === 'solov-api' ? 'unsupported' : featuresOff.includes('video-studio') ? 'suspended' : 'ready'} openVideo={createVideoPending} onVideoOpened={() => setCreateVideoPending(false)} openLibrary={createLibraryPending} onLibraryOpened={() => setCreateLibraryPending(false)}
       onOpenCanvas={() => void perform('打开画布', app.openCanvas)} onOpenCanvasProject={(projectId) => { let opened = false; return perform('打开画布', async () => { opened = await native.openCanvasProject(projectId) }).then(() => opened) }} /></Suspense></div>}
-    {page === 'home' ? <AccountBalanceSelect select={(state) => state.scope === balanceScope ? state.balance : null}>{(balance) => <Home api={toolsApi} accountScope={scope} supportsUsage={accountSupports(session, 'supportsUsage')} supportsUsageTrend={accountSupports(session, 'supportsDashboardTrends')} supportsBilling={accountSupports(session, 'supportsBilling')} supportsKeys={session.authenticated && visibleAccountTab('keys', session)} snapshot={toolbox.snapshot} loading={toolbox.loading} error={toolbox.error} failures={toolbox.failures} account={session.account} accountRestoring={restoring} balance={balance} subscription={subscription} subscriptionUnknown={subscriptionUnknown} jobs={toolbox.jobs} bootstrap={accountBootstrap?.scope === scope ? accountBootstrap : null}
+    {page === 'home' ? <AccountBalanceSelect select={(state) => state.scope === balanceScope ? state.balance : null}>{(balance) => <Home api={toolsApi} accountScope={scope} supportsUsage={accountSupports(session, 'supportsUsage')} supportsUsageTrend={accountSupports(session, 'supportsDashboardTrends')} supportsBilling={accountSupports(session, 'supportsBilling')} supportsKeys={session.authenticated && visibleAccountTab('keys', session)} snapshot={toolbox.snapshot} loading={toolbox.loading} error={toolbox.error} failures={toolbox.failures} account={session.account} accountRestoring={restoring} balance={balance} subscription={subscription} subscriptionUnknown={subscriptionUnknown} installGate={installGate} jobs={toolbox.jobs} bootstrap={accountBootstrap?.scope === scope ? accountBootstrap : null}
       externalClients={visibleExternalClients(os, toolbox.externalClients)} externalLoading={toolbox.externalLoading} externalError={toolbox.externalError} recentRevision={recentRevision}
       toolRouteStatus={session.authenticated && siteId === 'solov' ? settings?.relayToolRouteStatus : undefined}
       onScan={() => {
@@ -658,7 +666,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
         const outcome = await runAccountBootstrap(session.account.userId, 'login', true, [provider])
         return Boolean(outcome?.result?.configured.includes(provider))
       }} onFailureAction={runGuideFailureAction} support={supportInput} onFailure={setLastFailure} canReplaceNode={canReplaceNode({ platform: platform?.platform, nodeRuntimeInstall: platform?.nodeRuntimeInstall })}
-      walletEmpty={guideWalletEmpty}
+      walletEmpty={guideWalletEmpty} installGate={installGate}
       onLaunch={async (id, chooseFolder) => {
         if (!isGuideToolRoute(id)) return true
         // 跟首页那颗「打开」同一套（D46）：没用过的替他新建项目文件夹，用过的在上次的文件夹里开（不在了提示一句再弹选择窗口）；

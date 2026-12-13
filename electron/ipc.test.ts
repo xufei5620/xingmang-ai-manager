@@ -76,6 +76,8 @@ import { parseRunningToolsProviders } from './ipc/parsers/tools'
 import { videoStudioMusicName } from './ipc/handlers/ai-video'
 import { describeImageSkillUpdate, staleImageSkillMark } from './ipc/handlers/account-keys'
 import { createRemoteFeatureGate } from './remote-feature-gate'
+import { InstallAccountGateError } from './install-account-gate'
+import type { InstallAccountGate } from './install-account-gate-copy'
 import type { AntigravityKeyResolver, AntigravityService } from './antigravity-service'
 import { parseAntigravitySourceTarget, parseAntigravityTarget } from './ipc/handlers/antigravity'
 
@@ -5433,6 +5435,37 @@ describe('registerIpcHandlers', () => {
     await electronMocks.handlers.get('cli:install')!(event, 'codex')
     expect(vi.mocked(service.installCli).mock.calls.map(([provider]) => provider)).toEqual(['claude', 'codex'])
     expect(service.launchExternalClient).toHaveBeenCalledWith('claudeDesktop', event.sender)
+  })
+
+  it('refuses installs for a signed-out or empty account before the service hears of them, and logs which one', async () => {
+    const service = serviceStub()
+    let gate: InstallAccountGate | null = 'login'
+    const installAccountCheck = { assertCanInstall: vi.fn(async () => { if (gate) throw new InstallAccountGateError(gate) }) }
+    const { runtimeLog } = register(service, undefined, undefined, undefined, undefined, undefined, {}, { installAccountCheck })
+    const event = trustedEvent()
+
+    await expect(async () => electronMocks.handlers.get('cli:install')!(event, 'codex')).rejects.toThrow(/^请先登录账号，登录后即可安装。$/)
+    await expect(async () => electronMocks.handlers.get('desktop:install-codex')!(event)).rejects.toThrow(/^请先登录账号，登录后即可安装。$/)
+    gate = 'recharge'
+    await expect(async () => electronMocks.handlers.get('external-clients:install')!(event, 'claudeDesktop')).rejects.toThrow(/^当前账号余额为 \$0，充值后即可安装。$/)
+    // 「改用星芒安装」先卸后装：装不了就连卸也不做。
+    await expect(async () => electronMocks.handlers.get('cli:uninstall')!(event, 'claude', { reinstall: true })).rejects.toThrow(/^当前账号余额为 \$0/)
+    expect(service.installCli).not.toHaveBeenCalled()
+    expect(service.uninstallCli).not.toHaveBeenCalled()
+    expect(service.installCodexDesktop).not.toHaveBeenCalled()
+    expect(service.installExternalClient).not.toHaveBeenCalled()
+    expect(runtimeLog.log).toHaveBeenCalledWith('info', 'maintenance', 'install.account-gate.refused', expect.any(String), { target: 'codex', gate: 'login' })
+    expect(runtimeLog.log).toHaveBeenCalledWith('info', 'maintenance', 'install.account-gate.refused', expect.any(String), { target: 'claudeDesktop', gate: 'recharge' })
+
+    // 卸载不拦；有余额（或一时读不到）照常装。
+    vi.mocked(service.uninstallCli).mockResolvedValueOnce({ outcome: 'uninstalled', previousVersion: '2.1.276' })
+    await electronMocks.handlers.get('cli:uninstall')!(event, 'claude')
+    expect(service.uninstallCli).toHaveBeenCalledTimes(1)
+    gate = null
+    await electronMocks.handlers.get('cli:install')!(event, 'codex')
+    await electronMocks.handlers.get('desktop:install-codex')!(event)
+    expect(service.installCli).toHaveBeenCalledWith('codex', event.sender, undefined)
+    expect(service.installCodexDesktop).toHaveBeenCalledTimes(1)
   })
 
   it('records failed maintenance calls without logging their arguments', async () => {
@@ -12006,5 +12039,16 @@ describe('Antigravity channels', () => {
     expect(antigravity.install).not.toHaveBeenCalled()
     expect(antigravity.openDesktop).not.toHaveBeenCalled()
     expect(antigravity.openCli).not.toHaveBeenCalled()
+  })
+
+  it('refuses the installs for a signed-out account but still opens what is installed', async () => {
+    const { service, antigravity } = withAntigravity()
+    const installAccountCheck = { assertCanInstall: vi.fn(async () => { throw new InstallAccountGateError('login') }) }
+    register(service, undefined, undefined, undefined, undefined, undefined, {}, { installAccountCheck })
+    const event = trustedEvent()
+    await expect(async () => electronMocks.handlers.get('antigravity:install')!(event, 'cli')).rejects.toThrow(/^请先登录账号，登录后即可安装。$/)
+    await expect(async () => electronMocks.handlers.get('antigravity:install')!(event, 'desktop')).rejects.toThrow(/^请先登录账号/)
+    expect(antigravity.install).not.toHaveBeenCalled()
+    expect(installAccountCheck.assertCanInstall).toHaveBeenCalledTimes(2)
   })
 })

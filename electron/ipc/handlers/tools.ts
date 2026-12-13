@@ -10,7 +10,7 @@ import { parseCliInstallVersion, parseCliUninstallOptions, parseCodexDesktopLoca
 import type { IpcHandlerContext } from './context'
 
 export function registerToolHandlers(ctx: IpcHandlerContext): void {
-  const { options, registerTrustedHandler, service } = ctx
+  const { options, registerTrustedHandler, service, assertInstallAccount } = ctx
   registerTrustedHandler('runtime:install-node', async (event, rawRequest: unknown) => {
     const request = parseNodeRuntimeInstallRequest(rawRequest)
     options.runtimeLog.log('info', 'maintenance', 'runtime.node.install.started', '开始自动安装 Node.js LTS', request.reason ? { reason: request.reason } : undefined)
@@ -75,6 +75,7 @@ export function registerToolHandlers(ctx: IpcHandlerContext): void {
     const requestedVersion = parseCliInstallVersion(version)
     const providerName = cliCatalog[provider].name
     await options.remoteFeatures?.assertOn(`install:${provider}`, toolInstallOffMessage(providerName))
+    await assertInstallAccount(provider)
     options.runtimeLog.log('info', 'maintenance', 'cli.install.started', `开始安装或更新 ${providerName}`, {
       provider,
       ...(requestedVersion ? { requestedVersion } : {}),
@@ -107,7 +108,11 @@ export function registerToolHandlers(ctx: IpcHandlerContext): void {
     const uninstallOptions = parseCliUninstallOptions(input)
     const providerName = cliCatalog[provider].name
     // 「改用星芒安装」是先卸后装：装那一半关着时连卸也不做，不然客户手上的那份没了、新的又装不上。
-    if (uninstallOptions.reinstall) await options.remoteFeatures?.assertOn(`install:${provider}`, toolInstallOffMessage(providerName))
+    if (uninstallOptions.reinstall) {
+      await options.remoteFeatures?.assertOn(`install:${provider}`, toolInstallOffMessage(providerName))
+      // 同上：装不了的话连卸也不做，不然客户手上的那份卸了、星芒的又不让装。
+      await assertInstallAccount(provider)
+    }
     options.runtimeLog.log('info', 'maintenance', 'cli.uninstall.started', `开始卸载 ${providerName}`, {
       provider,
       ...(uninstallOptions.reinstall ? { reinstall: true } : {}),
@@ -139,9 +144,10 @@ export function registerToolHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('setup:codex-status', () => service.inspectCodexSetupStatus())
   registerTrustedHandler('desktop:install-codex', (event, request: unknown) => {
     const update = parseDesktopAppUpdateRequest(request)
-    return runWhenOn(options.remoteFeatures, 'install:codexDesktop', toolInstallOffMessage('Codex 桌面端'), () => (
-      update ? service.installCodexDesktop(event.sender, update) : service.installCodexDesktop(event.sender)
-    ))
+    return runWhenOn(options.remoteFeatures, 'install:codexDesktop', toolInstallOffMessage('Codex 桌面端'), async () => {
+      await assertInstallAccount('codexDesktop')
+      return update ? service.installCodexDesktop(event.sender, update) : service.installCodexDesktop(event.sender)
+    })
   })
   registerTrustedHandler('desktop:open-app-management-settings', async () => await options.openAppManagementSettings?.() ?? false)
   registerTrustedHandler('desktop:cancel-install-codex', () => {

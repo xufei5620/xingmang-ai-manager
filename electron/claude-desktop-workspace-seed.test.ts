@@ -15,7 +15,7 @@ import {
   parseDeliveredState,
   type ClaudeDesktopWorkspaceSeederOptions,
 } from './claude-desktop-workspace-seed'
-import { desktopPackageBucketOrigin } from './desktop-package-bucket'
+import { desktopPackageBucketOrigin, setDesktopBucketObjectAccess } from './desktop-package-bucket'
 
 // The VM version Claude Desktop 4.4212.0 pins (probe run 41623510171, 2026-11-03).
 const sha = '072b6cbfe74f428a98bd86035f83b322b369d1f1'
@@ -28,6 +28,7 @@ function temporaryDirectory(): string {
   return directory
 }
 afterEach(() => {
+  setDesktopBucketObjectAccess(null)
   for (const directory of temporaryRoots.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
@@ -258,6 +259,28 @@ describe('claude desktop workspace seed: putting it in place', () => {
     f.advance(claudeDesktopWorkspaceRedeliverMs)
     expect((await f.seeder.seed('/Applications/Claude.app')).status).toBe('placed')
     expect(f.fetchMock).toHaveBeenCalledTimes(4)
+  })
+
+  it('downloads nothing for an account without confirmed balance and tries again as soon as it has one', async () => {
+    let allowed = false
+    setDesktopBucketObjectAccess(async () => allowed)
+    const f = workspaceFixture()
+    expect(await f.seeder.seed('/Applications/Claude.app')).toEqual({ status: 'skipped', reason: 'account-not-eligible' })
+    expect(f.fetchMock).not.toHaveBeenCalled()
+    expect(f.log).toHaveBeenCalledWith('info', 'claude-desktop.workspace-seed.skipped', expect.any(String), expect.objectContaining({ reason: 'account-not-eligible' }))
+    // 不算失败：登好、充好，不用等半小时。
+    allowed = true
+    f.advance(60_000)
+    expect((await f.seeder.seed('/Applications/Claude.app')).status).toBe('placed')
+  })
+
+  it('does not ask about the account when the workspace is already in place', async () => {
+    const f = workspaceFixture()
+    expect((await f.seeder.seed('/Applications/Claude.app')).status).toBe('placed')
+    const access = vi.fn(async () => false)
+    setDesktopBucketObjectAccess(access)
+    expect(await f.seeder.seed('/Applications/Claude.app')).toEqual({ status: 'ready', sha })
+    expect(access).not.toHaveBeenCalled()
   })
 
   it('skips without downloading when the disk cannot hold the archive and what Claude unpacks from it', async () => {
