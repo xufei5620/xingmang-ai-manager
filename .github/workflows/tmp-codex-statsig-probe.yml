@@ -17,14 +17,12 @@ jobs:
           curl -fsSL "$base/chatgpt/latest.json" -o latest.json
           jq '{windows: .windows, win: .platforms["windows-x64"].packageVersion, mac: .platforms["macos-arm64"].appVersion}' latest.json
           curl -fsSL "$(jq -r '.platforms["windows-x64"].artifact.url' latest.json)" -o codex.msix
-          curl -fsSL "$(jq -r '.platforms["macos-arm64"].artifact.url' latest.json)" -o codex-mac.zip
-          ls -la codex.msix codex-mac.zip
+          ls -la codex.msix
       - name: Extract JS files from asar archives
         run: |
           set -u
           mkdir -p win mac tool
           unzip -q -o codex.msix 'app/resources/*.asar' -d win || true
-          unzip -q -o codex-mac.zip '*/Contents/Resources/*.asar' -d mac || true
           find win mac -name '*.asar' -exec ls -la {} \;
           (cd tool && npm init -y >/dev/null && npm i --silent @electron/asar@3 >/dev/null)
           cat > tool/x.cjs <<'JS'
@@ -46,46 +44,38 @@ jobs:
           console.log(archive, 'js files:', n)
           JS
           for f in $(find win mac -name '*.asar'); do node tool/x.cjs "$f" "$f.x"; done
-      - name: Search Statsig storage and analytics wiring
+      - name: Slice the Statsig provider component
         run: |
           set -u
-          cat > tool/g.cjs <<'JS'
+          cat > tool/s.cjs <<'JS'
           const fs = require('fs')
           const path = require('path')
           const root = process.argv[2]
-          const needles = [
-            ['disableStorage', 500, 400, 8],
-            ['client-sYWqzCYMRkUg4DqqiZcR5DGTNl2iD7zNJY0HoeDLzxR', 800, 800, 3],
-            ['cached.evaluations', 200, 200, 3],
-            ['analytics', 150, 150, 0],
-          ]
           function walk(d) { return fs.readdirSync(d, { withFileTypes: true }).flatMap(e => e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]) }
-          const files = walk(root).filter(f => /\.(m?js|cjs)$/.test(f))
-          let i18n = 0
-          const analyticsHits = []
-          for (const f of files) {
+          for (const f of walk(root).filter(f => /\.js$/.test(f))) {
             const t = fs.readFileSync(f, 'utf8')
-            i18n += t.split('enable_i18n').length - 1
-            for (const [n, before, after, limit] of needles) {
-              let at = t.indexOf(n), shown = 0
-              while (at >= 0) {
-                if (n === 'analytics') {
-                  const ctx = t.slice(Math.max(0, at - before), at + after)
-                  if (/enabled/.test(ctx) && /(statsig|Statsig|disableStorage|storage)/i.test(ctx)) analyticsHits.push(path.relative(root, f) + ' :: ' + ctx.replace(/\s+/g, ' '))
-                } else if (shown < limit) {
-                  console.log('### ' + n + ' @ ' + path.relative(root, f) + ':' + at)
-                  console.log(t.slice(Math.max(0, at - before), at + after).replace(/\s+/g, ' '))
-                  shown++
-                }
-                at = t.indexOf(n, at + n.length)
-              }
+            const at = t.indexOf('if(!r.disableStorage){let e=new ')
+            if (at >= 0) {
+              console.log('### provider slice @ ' + path.relative(root, f) + ':' + at)
+              console.log(t.slice(Math.max(0, at - 6000), at + 300))
+            }
+            const rv = t.indexOf('enableLiveValuesAutoRefresh:!0,...!0===e&&')
+            if (rv >= 0) {
+              console.log('### rv slice @ ' + path.relative(root, f) + ':' + rv)
+              console.log(t.slice(Math.max(0, rv - 300), rv + 600))
+            }
+            let i = t.indexOf('analytics'), n = 0
+            while (i >= 0 && n < 400) {
+              const ctx = t.slice(Math.max(0, i - 160), i + 200)
+              if (/analytics[\w$]*\??\.enabled|"analytics"|analyticsEnabled|analytics_enabled/.test(ctx)) { console.log('### analytics ctx @ ' + path.relative(root, f) + ':' + i); console.log(ctx.replace(/\s+/g, ' ')); n++ }
+              i = t.indexOf('analytics', i + 9)
+              if (n >= 25) break
             }
           }
-          console.log('### analytics+enabled near storage/statsig: ' + analyticsHits.length)
-          for (const h of analyticsHits.slice(0, 10)) console.log(h)
-          console.log('### enable_i18n occurrences: ' + i18n)
           JS
-          for d in $(find win mac -maxdepth 6 -type d -name '*.asar.x'); do
-            echo "================ $d"
-            timeout 300 node tool/g.cjs "$d"
-          done
+          d=$(find win -maxdepth 6 -type d -name 'webview.asar.x' | head -1)
+          echo "================ $d"
+          timeout 300 node tool/s.cjs "$d"
+          d=$(find win -maxdepth 6 -type d -name 'app.asar.x' | head -1)
+          echo "================ $d"
+          timeout 300 node tool/s.cjs "$d"
