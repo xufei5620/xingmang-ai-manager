@@ -1,0 +1,162 @@
+# One-off read-only probe (thread: does Codex remember the Chinese switch). Delete after use.
+name: tmp-codex-remember-chinese
+on:
+  push:
+    branches: [claude/project-thread-z3brw9]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        analytics: ['true', 'false']
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/tmp-probe
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Codex desktop from the Xingmang bucket
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $base = 'https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com'
+          $index = Invoke-RestMethod "$base/chatgpt/latest.json"
+          $entry = $index.platforms.'windows-x64'
+          "package $($entry.packageVersion)"
+          Invoke-WebRequest $entry.artifact.url -OutFile codex.msix
+          Add-AppxPackage -Path codex.msix
+          $pkg = Get-AppxPackage OpenAI.Codex
+          "$($pkg.PackageFullName) | $($pkg.InstallLocation)"
+          "APPID=$($pkg.PackageFamilyName)!App" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "PKGFAMILY=$($pkg.PackageFamilyName)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "INSTALLDIR=$($pkg.InstallLocation)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Write a Xingmang-like Codex config (analytics=${{ matrix.analytics }})
+        run: |
+          $codex = Join-Path $env:USERPROFILE '.codex'
+          New-Item -ItemType Directory -Force $codex | Out-Null
+          $toml = @"
+          model_provider = "xingmang"
+          model = "gpt-5.5"
+          approval_policy = "on-request"
+          sandbox_mode = "workspace-write"
+          check_for_update_on_startup = false
+
+          [model_providers.xingmang]
+          name = "XingmangAI"
+          base_url = "http://127.0.0.1:9/v1"
+          wire_api = "responses"
+          requires_openai_auth = true
+
+          [windows]
+          sandbox = "unelevated"
+
+          [desktop]
+          localeOverride = "zh-CN"
+
+          [analytics]
+          enabled = ${{ matrix.analytics }}
+          "@ -replace '(?m)^          ', ''
+          [IO.File]::WriteAllText("$codex\config.toml", $toml, [Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText("$codex\auth.json", '{"OPENAI_API_KEY":"sk-probe-not-a-real-key"}', [Text.UTF8Encoding]::new($false))
+          Get-Content "$codex\config.toml"
+      - name: Probe
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class ProbeActivation {
+            [ComImport, Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C")] private class ApplicationActivationManager {}
+            [ComImport, Guid("2e941141-7f97-4756-ba1d-9decde894a3d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+            private interface IApplicationActivationManager {
+              [PreserveSig] int ActivateApplication([MarshalAs(UnmanagedType.LPWStr)] string appUserModelId, [MarshalAs(UnmanagedType.LPWStr)] string arguments, uint options, out uint processId);
+            }
+            public static uint Activate(string id, string args) {
+              var m = (IApplicationActivationManager)Activator.CreateInstance(typeof(ApplicationActivationManager));
+              uint pid; int hr = m.ActivateApplication(id, args, 0, out pid);
+              if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+              return pid;
+            }
+          }
+          '@
+          function Get-CodexProcs { Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($env:INSTALLDIR, [StringComparison]::OrdinalIgnoreCase) } }
+          function Stop-Codex {
+            for ($i = 0; $i -lt 20; $i++) { if (-not (Get-CodexProcs)) { break }; Start-Sleep 1 }
+            Get-CodexProcs | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep 3
+            "codex processes left: $(@(Get-CodexProcs).Count)"
+          }
+          function Show-Jpeg($bytes, $label) {
+            $b64 = [Convert]::ToBase64String($bytes)
+            "SHOT-BEGIN $label $($b64.Length)"
+            for ($i = 0; $i -lt $b64.Length; $i += 4000) { 'SHOT ' + $b64.Substring($i, [Math]::Min(4000, $b64.Length - $i)) }
+            'SHOT-END'
+          }
+          function Screen-Shot($label) {
+            try {
+              $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $bmp = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
+              $g = [System.Drawing.Graphics]::FromImage($bmp)
+              $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+              $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'
+              $p = [System.Drawing.Imaging.EncoderParameters]::new(1)
+              $p.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, [long]45)
+              $ms = [IO.MemoryStream]::new(); $bmp.Save($ms, $codec, $p)
+              Show-Jpeg $ms.ToArray() $label
+            } catch { "screenshot failed: $($_.Exception.Message)" }
+          }
+          function Show-Cache($label) {
+            $lc = Join-Path $env:LOCALAPPDATA "Packages\$env:PKGFAMILY\LocalCache"
+            "---- local storage after $label"
+            Get-ChildItem $lc -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Local Storage' } | ForEach-Object {
+              try {
+                $s = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($_.FullName))
+                "$($_.FullName.Substring($lc.Length)) bytes=$($_.Length) cachedEvaluations=$(([regex]::Matches($s, 'statsig\.cached\.evaluations')).Count) enable_i18n=$(([regex]::Matches($s, 'enable_i18n')).Count)"
+              } catch { "$($_.FullName.Substring($lc.Length)) unreadable: $($_.Exception.Message)" }
+            }
+          }
+          $debugArgs = '--remote-debugging-port={0} --remote-debugging-address=127.0.0.1 --remote-allow-origins=*'
+
+          "===== 1. open with network (gate reachable), no patch"
+          curl.exe -s -m 10 -o NUL -w "ab.chatgpt.com reachable http=%{http_code}`n" -X POST https://ab.chatgpt.com/v1/initialize
+          [ProbeActivation]::Activate($env:APPID, ($debugArgs -f 9333)) | Out-Null
+          node .github/tmp-probe/cdp.mjs 9333 text 1-online
+          Start-Sleep 15
+          node .github/tmp-probe/cdp.mjs 9333 close
+          Stop-Codex
+          Show-Cache '1-online'
+
+          "===== block ab.chatgpt.com"
+          $ips = @((Resolve-DnsName ab.chatgpt.com -Type A -ErrorAction SilentlyContinue | Where-Object IPAddress).IPAddress)
+          "ab.chatgpt.com A: $($ips -join ',')"
+          Add-Content -Path C:\Windows\System32\drivers\etc\hosts -Value "`r`n0.0.0.0 ab.chatgpt.com`r`n:: ab.chatgpt.com"
+          if ($ips.Count) { New-NetFirewallRule -DisplayName probe-block-ab -Direction Outbound -Action Block -RemoteAddress $ips | Out-Null }
+          ipconfig /flushdns | Out-Null
+          curl.exe -s -m 10 -o NUL -w "after block http=%{http_code}`n" -X POST https://ab.chatgpt.com/v1/initialize; "curl exit $LASTEXITCODE"
+
+          "===== 2. open like the Start menu (explorer shell:AppsFolder), gate blocked"
+          Start-Process explorer.exe "shell:AppsFolder\$env:APPID"
+          Start-Sleep 60
+          Screen-Shot '2-startmenu'
+          Stop-Codex
+
+          "===== 3. open again with debug port only to read the text, gate blocked, no patch"
+          [ProbeActivation]::Activate($env:APPID, ($debugArgs -f 9334)) | Out-Null
+          node .github/tmp-probe/cdp.mjs 9334 text 3-offline
+          if (Test-Path shot-3-offline.jpg) { Show-Jpeg ([IO.File]::ReadAllBytes((Resolve-Path shot-3-offline.jpg))) '3-offline-cdp' }
+          node .github/tmp-probe/cdp.mjs 9334 close
+          Stop-Codex
+          Show-Cache '3-offline'
+
+          "===== Codex log lines about statsig / i18n"
+          $logs = Join-Path $env:LOCALAPPDATA "Packages\$env:PKGFAMILY\LocalCache\Local\Codex\Logs"
+          Get-ChildItem $logs -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { Select-String -Path $_.FullName -Pattern 'statsig|i18n|ab\.chatgpt|initialize' -ErrorAction SilentlyContinue } | Select-Object -Last 40 | ForEach-Object { $_.Line.Substring(0, [Math]::Min(300, $_.Line.Length)) }
