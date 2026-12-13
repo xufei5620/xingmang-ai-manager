@@ -1,0 +1,45 @@
+# One-off read-only probe (thread: CC Switch / Codex++ start-menu Chinese). Delete after use.
+name: tmp-codex-statsig-probe
+on:
+  push:
+    branches: [claude/project-thread-z3brw9]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download Codex desktop packages from the Xingmang bucket
+        run: |
+          set -eu
+          base=https://xingmang-downloads-1342302199.cos.ap-shanghai.myqcloud.com
+          curl -fsSL "$base/chatgpt/latest.json" -o latest.json
+          jq '{windows: .windows, win: .platforms["windows-x64"].packageVersion, mac: .platforms["macos-arm64"].appVersion}' latest.json
+          curl -fsSL "$(jq -r '.platforms["windows-x64"].artifact.url' latest.json)" -o codex.msix
+          curl -fsSL "$(jq -r '.platforms["macos-arm64"].artifact.url' latest.json)" -o codex-mac.zip
+          ls -la codex.msix codex-mac.zip
+      - name: Extract asar archives
+        run: |
+          set -eu
+          mkdir -p win mac
+          unzip -l codex.msix | grep -i '\.asar' || true
+          unzip -q -o codex.msix 'app/resources/*.asar' -d win || true
+          unzip -l codex-mac.zip | grep -i 'Resources/[a-z]*\.asar$' || true
+          unzip -q -o codex-mac.zip '*/Contents/Resources/*.asar' -d mac || true
+          find win mac -name '*.asar' -exec ls -la {} \;
+          for f in $(find win mac -name '*.asar'); do npx --yes @electron/asar@3 extract "$f" "$f.x"; done
+      - name: Grep Statsig storage and analytics wiring
+        run: |
+          set -u
+          for d in $(find win mac -maxdepth 6 -type d -name '*.asar.x'); do
+            echo "================ $d"
+            grep -rl --include='*.js' 'disableStorage' "$d" | head -20
+            grep -rho --include='*.js' -E '.{0,500}disableStorage.{0,300}' "$d" | head -8
+            echo "---- analytics config reads"
+            grep -rho --include='*.js' -E '.{0,200}analytics\??\.enabled.{0,200}' "$d" | head -12
+            echo "---- statsig cached evaluations key"
+            grep -rho --include='*.js' -E '.{0,160}cached\.evaluations.{0,160}' "$d" | head -4
+            echo "---- enable_i18n count"
+            grep -rho --include='*.js' 'enable_i18n' "$d" | wc -l
+          done
