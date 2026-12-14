@@ -2017,6 +2017,8 @@ const renderFixture = (paymentReturn?: {
           onBackupRestored={(provider) => record('backup-restored', provider)}
           // installedProviders=claude,codex：扩展几页认得哪些工具没装；不带 = 还没检测完（旧行为）。
           installedProviders={query.get('installedProviders')?.split(',').filter(Boolean)}
+          // codexDesktop：装了 Codex 桌面端（不管命令行装没装）；扩展页靠它认 Codex 连接能不能加。
+          codexDesktopInstalled={query.has('codexDesktop')}
           installTool={query.has('installedProviders') ? async (tool) => {
             record('install-tool', tool)
             return 'installed' as const

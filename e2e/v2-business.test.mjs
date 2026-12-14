@@ -5038,6 +5038,29 @@ test('without the Codex CLI the GPT official group asks for it and offers the ho
   }
 })
 
+// B25：只装了 Codex 桌面端时，连接能加到 Codex，插件不行（插件要 Codex CLI）。「全部」那条路在选工具时灰着，
+// 筛到 GPT 再点「添加插件」也不能打开 Codex 的插件表单。
+test('with only the Codex desktop app the GPT filter does not offer adding a plugin', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude&codexDesktop')
+  try {
+    await page.getByTestId('hub-filter').click()
+    await page.getByTestId('hub-filter-codex').click()
+    await expect(page.getByTestId('hub-filter')).toHaveText('装到：GPT')
+    await page.getByTestId('hub-add').click()
+    await expect(page.getByTestId('hub-add-mcp')).toBeEnabled()
+    await expect(page.getByTestId('hub-add-plugin')).toBeDisabled()
+    await expect(page.getByTestId('hub-add-market')).toBeDisabled()
+    await page.keyboard.press('Escape')
+    await page.getByTestId('hub-filter').click()
+    await page.getByTestId('hub-filter-all').click()
+    await openHubAdd(page, 'plugin')
+    await expect(page.getByTestId('hub-tool-chooser-codex')).toBeDisabled()
+    await expect(page.getByTestId('hub-tool-chooser-claude')).toBeEnabled()
+  } finally {
+    await page.close()
+  }
+})
+
 test('a skill can come from a zip picked in the system window, then goes into each ticked tool', async () => {
   const page = await fixture(`${hub}&extensionOk=1`)
   const directory = 'C:/Users/test/AppData/Roaming/xingmang/skill-archives/a1/pdf-helper'
