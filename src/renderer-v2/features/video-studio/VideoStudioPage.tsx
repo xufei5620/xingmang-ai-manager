@@ -138,7 +138,6 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
   const { settings, shots, exported } = project
   const hasShots = shots.length > 0
   const [ideaCollapsed, setIdeaCollapsed] = useState(() => Boolean(defaultCollapseIdea && hasShots))
-  const ideaBodyRef = useRef<HTMLDivElement>(null)
   const prevShotsRef = useRef(shots.length)
   const prevPlanningRef = useRef(studio.planning)
   useEffect(() => {
@@ -150,9 +149,6 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
     prevPlanningRef.current = studio.planning
   }, [defaultCollapseIdea, shots.length, studio.planning])
   const collapsed = hasShots && ideaCollapsed && !studio.planning
-  useEffect(() => {
-    if (ideaBodyRef.current) ideaBodyRef.current.inert = collapsed
-  }, [collapsed])
   // 几条视频同时挂着时，不在前面的那几条不画出来；放在所有 hook 之后，切换时 hook 个数才不变。
   if (!visible) return null
   const ideaSummaryText = [
@@ -204,7 +200,8 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
       actions={hasShots ? <Button size="sm" variant="ghost" icon={ChevronDown} aria-expanded={!collapsed} disabled={studio.planning} onClick={() => setIdeaCollapsed((value) => !value)} testId="video-idea-toggle">{collapsed ? '展开编辑想法' : '收起想法'}</Button> : undefined}
       testId="video-idea"
     >
-      <div ref={ideaBodyRef} className={collapsed ? 'video-studio-idea-collapse is-collapsed' : 'video-studio-idea-collapse'} aria-hidden={collapsed || undefined}>
+      {/* 收起时整块 inert：写成属性而不是在 effect 里补，生成中的视频切走再切回来、这块重新挂上时也带着。 */}
+      <div className={collapsed ? 'video-studio-idea-collapse is-collapsed' : 'video-studio-idea-collapse'} aria-hidden={collapsed || undefined} inert={collapsed}>
         <div className="video-studio-idea-collapse-inner">
           <div className="video-studio-idea">
             <Textarea label="想拍什么" value={settings.idea} maxLength={videoStudioPlanLimits.maximumIdeaLength} rows={3} disabled={studio.planning}
