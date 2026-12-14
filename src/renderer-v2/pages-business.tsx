@@ -129,7 +129,7 @@ export function BusinessPage({
     return <PluginsHub api={api} installedProviders={installedProviders} codexDesktopInstalled={codexDesktopInstalled} onRecommend={actions.navigate ? () => actions.navigate?.('feedback', 'form') : undefined} onOpenHelp={actions.openHelp} onSystemChanged={actions.onSystemChanged} onOpenHome={actions.navigate ? () => actions.navigate?.('home') : undefined} active={actions.active} />
   if (page === 'health') return <HealthPage api={api} accountSession={accountSession} {...actions} />
   if (page === 'feedback') return <FeedbackPage api={api} {...actions} />
-  if (page === 'remote') return <CodexRemotePage api={api} navigate={actions.navigate} onOpenHelp={actions.openHelp} />
+  if (page === 'remote') return <CodexRemotePage api={api} navigate={actions.navigate} onOpenHelp={actions.openHelp} active={actions.active} />
   if (page === 'settings') {
     // Codex 桌面端和命令行共用一份配置：只装了桌面端也要能「全部工具」备份，两样都装时也只备份一次。
     const backups = codexDesktopInstalled && installedProviders && !installedProviders.includes('codex') ? [...installedProviders, 'codex'] : installedProviders
