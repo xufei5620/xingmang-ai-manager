@@ -22,6 +22,14 @@ npm run build      # tsc + vite，产物在 dist/
 node e2e/canvas-kernel-smoke.mjs
 ```
 
+## 桌面时间轴成片
+
+桌面构建（`XINGMANG_RENDERER=v2`）里，内核时间轴宿主 `CanvasTimelineDockHost.tsx` 引的 `../../timeline/composition-binding` 由 `vite.config.ts` 换成桌面自有的[按需加载入口](../src/renderer-v2/features/video-studio/canvas-timeline/load.ts)，「导出成片」才真按时间轴合成；只换这一处固定导入，内核同步副本不改，网页构建和旧界面不接。
+
+- 编解码复用创作页「视频」拼片那套（Mediabunny、字幕排版、分块读写、按本机实际能力挑编码），只接画布交来的字节读取函数、画布和按位置写入的函数，不收路径和网址，不加宿主通道。
+- 成片固定 MP4：画面依次试 H.264、VP9、AV1，有声音时依次试 AAC、Opus；本机一个都用不了就停下说明，不出无声版。
+- Mediabunny 跟根目录同一版本，登记在 `docs/canvas-third-party.json`；`scripts/verify-canvas-renderer-boundary.test.cjs` 核对这次替换只对时间轴宿主生效，并拿内核的接口类型检查加载入口。
+
 ## 当前状态（生态增强 v1）
 
 - 10 类核心媒体节点、类型化端口、节点注册表和未知节点降级占位。

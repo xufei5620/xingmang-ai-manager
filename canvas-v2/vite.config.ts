@@ -1,7 +1,10 @@
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
+import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
+const timelineHost = fileURLToPath(new URL('./src/components/timeline/CanvasTimelineDockHost.tsx', import.meta.url)).replaceAll('\\', '/')
+const timelineLoader = fileURLToPath(new URL('../src/renderer-v2/features/video-studio/canvas-timeline/load.ts', import.meta.url))
 const rendererTokens = fileURLToPath(new URL('../src/renderer-v2/styles/tokens.css', import.meta.url))
 
 // base './' 是宿主约束:产物经 xingmang-canvas:// 自定义协议加载,
@@ -12,6 +15,9 @@ export default defineConfig({
     enforce: 'pre',
     resolveId(source, importer) {
       if (process.env.XINGMANG_RENDERER !== 'v2') return
+      // 工坊「导出成片」的编解码：只换内核时间轴宿主那一处固定导入，交给桌面按需加载的入口。
+      // xingmang-canvas 照抄这份配置构建内核时没有这个入口，不换，内核照旧只给「保存原片」。
+      if (source === '../../timeline/composition-binding' && importer?.replaceAll('\\', '/') === timelineHost && existsSync(timelineLoader)) return timelineLoader
       // 内核（xingmang-canvas）的入口引的是它自带的那份配色；桌面上换成 UI v4 的，画布才跟主窗口同色。
       // 只换入口这一处，内核别的文件照原样引用。
       if (source === '../shared/ui-tokens.css' && importer?.replaceAll('\\', '/').endsWith('/canvas-v2/src/main.tsx')) return rendererTokens

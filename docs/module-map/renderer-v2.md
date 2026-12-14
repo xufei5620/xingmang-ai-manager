@@ -231,6 +231,7 @@
 - `features/video-studio/music.ts` — 配乐：顺着声音块往下解一首歌、放完从头接、结尾淡出，按音量混进原声并截到 [-1, 1]。
 - `features/video-studio/encoding.ts` — 挑编码器：画面 H.264 → VP9 → AV1，声音 AAC → Opus。
 - `features/video-studio/errors.ts` — 报错上屏一律中文，浏览器的英文错误换成能照着做的话。
+- `features/video-studio/canvas-timeline/load.ts` / `codecs.ts` — 创作工坊（画布内核）时间轴「导出成片」的解码、编码和字幕：桌面构建由 `canvas-v2/vite.config.ts` 把内核的 `timeline/composition-binding` 换成 `load.ts`，按需加载 `codecs.ts`。复用这里的 mediabunny、字幕排版和挑编码；画布读写函数自己的报错原样交回，浏览器的英文报错换成中文一句。
 
 ## features/shell/ 外壳：侧栏、顶栏、状态栏、公告与断网
 - `features/shell/Shell.tsx` — **外壳**：侧栏（账号卡、余额与还能用几天、导航）、顶栏（面包屑、顶部搜索、铃铛）、状态栏（环境、网络、余额、版本）、侧栏收起。
