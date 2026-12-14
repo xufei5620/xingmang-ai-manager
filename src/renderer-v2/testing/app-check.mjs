@@ -13873,3 +13873,42 @@ test('importing while the chat is still replying waits for the reply instead of 
     await clean(page)
   } finally { await page.close() }
 })
+
+// #2375 B23：删掉第三页唯一的一条，主进程退回第二页，翻页器跟着回到「2 / 2」，搜索和工具筛选不丢。
+test('remote records keep the search and tool after deleting the last row of page three', async () => {
+  const page = await open('allInstalled=1&recentWorkspaces=1&sessionDelete=1')
+  try {
+    await page.evaluate(async () => {
+      const base = await window.xingmang.listProviderSessions()
+      const item = base.items[0]
+      const rows = Array.from({ length: 41 }, (_, i) => ({ ...item, id: 'claude:' + (41 - i), title: '会话 ' + (41 - i) }))
+      window.xingmang.listProviderSessions = async (query) => {
+        const deleted = window.v2Test.calls.some((call) => call.method === 'deleteProviderSession')
+        const total = deleted ? 40 : 41
+        const pages = Math.ceil(total / query.pageSize)
+        const page = Math.min(query.page, pages)
+        return { ...base, total, pages, page, items: rows.slice((page - 1) * query.pageSize, Math.min(total, page * query.pageSize)) }
+      }
+    })
+    await page.getByTestId('nav-sessions').click()
+    const sessions = page.getByTestId('page-sessions')
+    await sessions.getByTestId('sessions-tool-claude').click()
+    await sessions.getByTestId('sessions-search').fill('会话')
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'listProviderSessions' && entry.args[0]?.search === '会话'))
+    const next = sessions.getByRole('button', { name: '下一页' })
+    await next.click()
+    await expect(sessions.getByTestId('sessions-row-claude:21')).toBeVisible()
+    await next.click()
+    await sessions.getByTestId('sessions-view-claude:1').click()
+    await page.getByTestId('session-detail-delete').click()
+    await page.getByTestId('session-delete-confirm').getByRole('button', { name: '彻底删除' }).click()
+    await expect(sessions.getByTestId('sessions-row-claude:21')).toBeVisible()
+    await expect(sessions.locator('.v2-business-pagination')).toContainText('2 / 2')
+    await expect(next).toBeDisabled()
+    await sessions.getByRole('button', { name: '上一页' }).click()
+    await expect(sessions.getByTestId('sessions-row-claude:41')).toBeVisible()
+    const last = await page.evaluate(() => window.v2Test.calls.filter((call) => call.method === 'listProviderSessions' && call.args[0]?.pageSize === 20).at(-1).args[0])
+    assert.deepEqual([last.page, last.search, last.provider], [1, '会话', 'claude'])
+    await clean(page)
+  } finally { await page.close() }
+})
