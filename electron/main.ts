@@ -2676,12 +2676,8 @@ if (!hasSingleInstanceLock) {
     void startupQuiet.whenOver().then(() => systemService.reclaimRetiredToolIntegrations?.()).catch(() => undefined)
     // 卸了星芒再装回来：卸载时收回的做完提醒、防睡和状态栏，按卸载时留下的记录补回。没登录的也补。
     void startupQuiet.whenOver().then(() => systemService.restoreCliHooksRemovedByUninstall?.()).catch(() => undefined)
-    // Claude Desktop 的型号菜单只在客户保存配置那一刻写，账号新上的型号它看不到：开机替他补进去，只加不减、默认的不动，
-    // 它开着就这次不补（external-client-route-service.ts 的 topUpClaudeDesktopModels）。要按当前账号查型号，等登录恢复完；
-    // 再等开机那一阵检测跑完。要联网一个个试，放后台，不等它。
-    void startupQuiet.whenOver().then(() => accountSessionReady).then(() => new Promise<void>((resolve) => {
-      setTimeout(resolve, claudeDesktopModelTopUpStartupDelayMs).unref()
-    })).then(() => systemService.topUpClaudeDesktopModels?.()).catch(() => undefined)
+    // Claude Desktop 的型号菜单只在客户保存配置时试过再写。开机不再替他补新型号：那要拿当前账号的密钥一个个发消息试，
+    // 没人点就扣钱（yoyo 2026-12-14「只停开机那条」）。
     // Claude Desktop 的 Cowork 工作区（约 1.3 GB）国内从它官网下不动：开机检测跑完再等一会儿，替已经装着的从星芒
     // 下载站放好（external-client-route-service.ts 的 seedClaudeDesktopWorkspace）。放过的、盘不够的不下；下载站只给
     // 确认有余额的账号下（yoyo 2026-12-13），所以等登录恢复完再看。

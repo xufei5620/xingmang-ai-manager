@@ -170,6 +170,16 @@ function quitCleanupSteps() {
   return steps
 }
 
+describe('main process Claude Desktop startup', () => {
+  // yoyo 2026-12-14「只停开机那条」：开机没人点就拿客户的密钥一个个试型号，会悄悄扣钱。
+  // 型号菜单照旧在客户保存配置时试过再写；工作区预放不发模型请求，照旧开机后做。
+  it('never tries Claude Desktop models with a live request on startup', () => {
+    const wiring = readMainWiringSource()
+    expect(wiring).not.toMatch(/\btopUpClaudeDesktopModels\b/)
+    expect(wiring).toMatch(/\bseedClaudeDesktopWorkspace\b/)
+  })
+})
+
 describe('main process config rewrite log', () => {
   // D78：配置原来不是 UTF-8、写回后成了乱码，只记运行日志。要在运行日志建好后、头一次写配置之前接上，晚了就漏记。
   it('hands not-UTF-8 config rewrites to the runtime log before any service can write a config', () => {
