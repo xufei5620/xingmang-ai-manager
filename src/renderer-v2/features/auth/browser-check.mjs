@@ -77,6 +77,40 @@ test('bootstrap diagnostics capture failed modules without fixture secrets or fi
   assert.equal(page.listenerCount('response'), 0)
   assert.equal(socket.listenerCount('framereceived'), 0)
 })
+// Windows「对比度主题」（forced colors）会把作者写的 transparent 换成系统字色：底下那个原生输入框的字和占位字
+// 就压在 6 个格子上重影。原生框要退出强制配色保持透明，当前格的金边和光标也得换成系统色画出来。
+test('6-slot OTP keeps the native field invisible under Windows high contrast and still marks the current slot', async () => {
+  const page = await open('scenario=register')
+  try {
+    await page.emulateMedia({ forcedColors: 'active' })
+    const otp = page.getByTestId('register-code-otp')
+    const input = page.getByTestId('register-code')
+    await otp.waitFor()
+    const paint = (pseudo) => input.evaluate((el, which) => getComputedStyle(el, which).color, pseudo)
+    assert.equal(await paint('::placeholder'), 'rgba(0, 0, 0, 0)', 'the placeholder must not draw over the empty slots')
+    await input.click()
+    await page.keyboard.type('3fa')
+    assert.equal(await paint(null), 'rgba(0, 0, 0, 0)', 'typed characters show only in the slots')
+    await input.selectText()
+    assert.equal(await paint('::selection'), 'rgba(0, 0, 0, 0)')
+    await page.keyboard.press('End')
+    const active = await otp.locator('.auth-otp-slot[data-active="true"]').evaluate((el) => {
+      const style = getComputedStyle(el)
+      const caret = el.querySelector('.auth-otp-caret')
+      return { outline: style.outlineStyle, caret: caret ? getComputedStyle(caret).backgroundColor : null }
+    })
+    assert.equal(active.outline, 'solid', 'the current slot is marked without the box-shadow ring forced colors drops')
+    const canvasText = await page.evaluate(() => {
+      const probe = document.createElement('i')
+      probe.style.color = 'CanvasText'
+      document.body.append(probe)
+      const value = getComputedStyle(probe).color
+      probe.remove()
+      return value
+    })
+    assert.equal(active.caret, canvasText, 'the blinking caret stays visible')
+  } finally { await page.close() }
+})
 // 两套包各认一种账号、互不提对方（yoyo 2026-12-04）：历史账号的用例开历史站那套（packageSite=api），登录框里没有账号来源可选。
 async function calls(page) { return page.evaluate(() => JSON.parse(document.documentElement.dataset.calls || '[]')) }
 

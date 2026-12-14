@@ -556,6 +556,30 @@
   outline-offset: 1px;
 }
 
+/* Windows「对比度主题」：系统会把 transparent 换成系统字色，底下的原生框连字带占位字压在格子上重影。
+   原生框退出强制配色、保持透明；当前格原来靠阴影画的金圈会被丢掉，改用系统高亮色的描边，光标用系统字色。 */
+@media (forced-colors: active) {
+  .auth-otp-input,
+  .auth-otp-input::placeholder,
+  .auth-otp-input::selection {
+    forced-color-adjust: none;
+    background: transparent;
+    color: transparent;
+  }
+  .auth-otp-input {
+    caret-color: transparent;
+  }
+  .auth-otp-slot.is-active,
+  .auth-otp-slot.is-selected {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+  .auth-otp-caret {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+}
+
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-form .xm-field-addon > .xm-btn,
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-otp-slot,
 :is([data-reduce-motion='1'], [data-reduced-motion='true'], [data-system-reduced-motion='true']) .auth-install-ring-fill,
