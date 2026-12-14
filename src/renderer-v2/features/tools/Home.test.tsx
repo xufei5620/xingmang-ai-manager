@@ -2404,6 +2404,19 @@ describe('renderer-v2 home v4 top cards', () => {
     expect(markup).toMatch(/data-testid="home-hero-install"[^>]*>(?:<[^>]+>)*安装 Codex 桌面端/)
   })
 
+  it('words the big card\'s install button the same way as the tool cards', () => {
+    const missing = { ...cliStatus, installed: false, version: null, path: null, installDirectory: null }
+    const base = managed({ claude: missing, codex: missing, grok: missing, gemini: missing })
+    const allMissing = { ...base, system: { ...base.system, desktopApps: { codex: { ...missing, appVersion: null } } } } as unknown as ToolboxSnapshot
+    const hero = (gate: HomeProps['installGate']) => {
+      const markup = render({}, undefined, { snapshot: allMissing, installGate: gate })
+      return markup.slice(markup.indexOf('data-testid="home-hero"'), markup.indexOf('data-testid="home-recent-card"'))
+    }
+    expect(hero('login')).toMatch(/data-testid="home-hero-install"[^>]*>(?:<[^>]+>)*登录后安装</)
+    expect(hero('recharge')).toMatch(/data-testid="home-hero-install"[^>]*>(?:<[^>]+>)*充值后安装</)
+    expect(hero(null)).toMatch(/data-testid="home-hero-install"[^>]*>(?:<[^>]+>)*安装 Codex 桌面端/)
+  })
+
   it('groups installed tools first and missing tools under available section while preserving vendor order', () => {
     const claudeDesktop = {
       tool: 'claudeDesktop', installed: false, version: null, path: null, installDirectory: null, running: false,
