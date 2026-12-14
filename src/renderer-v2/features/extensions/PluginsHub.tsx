@@ -368,6 +368,8 @@ export function PluginsHub({
     setInstalling((current) => ({ entry, initial, key: (current?.key ?? 0) + 1 }))
   }
   const openAdd = (form: ExtensionAddRequest['form'], kind: 'mcp' | 'plugin', provider: Provider) => {
+    // 插件要装好的命令行工具；只有 Codex 桌面端时 Codex 能加连接，加不了插件（B25）。
+    if (kind === 'plugin' && pluginTools && !pluginTools.includes(provider)) return
     operation.clear()
     setAddRequest((current) => ({ form, kind, provider, key: (current?.key ?? 0) + 1 }))
   }
@@ -1030,6 +1032,7 @@ export function PluginsHub({
             label: '添加插件',
             icon: Package,
             testId: 'hub-add-plugin',
+            disabled: Boolean(filter !== 'all' && pluginTools && !pluginTools.includes(filter)),
             onSelect: () => {
               if (filter === 'all') setChoosingTool(true)
               else openAdd('add', 'plugin', filter)
