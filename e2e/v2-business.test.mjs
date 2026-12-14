@@ -639,6 +639,35 @@ test('account lists that could not be read say so with the reason and read again
   }
 })
 
+// M5：星芒账号没填起止时间时，调用明细跟着上面「24 小时 / 7 天 / 30 天」查。只按模型筛、或点「重置筛选」，
+// 框里空着的两格不能把这段时间抹掉，不然查的是服务端默认的那一段，跟上面的看板对不上。
+test('filtering usage by model or resetting keeps the chosen time range', async () => {
+  const page = await fixture('page=account&system=1&taskTransition=1')
+  try {
+    await page.getByRole('tab', { name: '用量账单', exact: true }).click()
+    const usage = page.getByTestId('account-usage-section')
+    await usage.getByTestId('account-filters-toggle').click()
+    const usageQueries = async () => (await calls(page)).filter((call) => call.name === 'query-usage').map((call) => call.args)
+    // 「7 天」从 6 天前的本地零点算到读的这一刻：开头那一刻每次都一样，结尾跟着读的时候走。
+    const first = (await usageQueries()).at(-1)
+    assert.equal(typeof first.startTimestamp, 'number')
+    const ranged = (query) => query.startTimestamp === first.startTimestamp && typeof query.endTimestamp === 'number'
+    const before = (await usageQueries()).length
+    await usage.getByLabel('模型名称', { exact: true }).fill('gpt-fixture')
+    await usage.getByRole('button', { name: '查询', exact: true }).click()
+    await page.waitForFunction((count) => JSON.parse(document.documentElement.dataset.calls || '[]').filter((call) => call.name === 'query-usage').length > count, before)
+    const filtered = (await usageQueries()).at(-1)
+    assert.equal(filtered.modelName, 'gpt-fixture')
+    assert.ok(ranged(filtered), 'a model filter keeps the 7-day range')
+    const applied = (await usageQueries()).length
+    await usage.getByRole('button', { name: '重置筛选', exact: true }).click()
+    await page.waitForFunction((count) => JSON.parse(document.documentElement.dataset.calls || '[]').filter((call) => call.name === 'query-usage').length > count, applied)
+    const reset = (await usageQueries()).at(-1)
+    assert.equal(reset.modelName, undefined)
+    assert.ok(ranged(reset), 'resetting goes back to the 7-day range')
+  } finally { await page.close() }
+})
+
 test('the usage and task filters fold behind one button on the toolbar and count what was applied', async () => {
   const page = await fixture('page=account&system=1&taskTransition=1')
   try {
