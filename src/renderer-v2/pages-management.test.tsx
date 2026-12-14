@@ -718,10 +718,21 @@ describe('the update state of a connection', () => {
     expect(extensionUpdateStatus(git)).toMatch(/^有新版本。此项不在此处更新/)
   })
 
-  it('keeps the main process wording everywhere else', () => {
+  it('keeps the main process wording for a newer plugin version', () => {
     expect(extensionUpdateStatus(listItem({ kind: 'plugin', update }))).toBe('检测到更高的远端版本')
-    expect(extensionUpdateStatus(listItem({ kind: 'mcp', update: { state: 'up-to-date', reason: '已是最新', checkedAt: null } }))).toBe('已是最新')
-    expect(extensionUpdateStatus(listItem({ kind: 'mcp' }))).toBe('尚未检查')
+  })
+
+  // 0.2.27 发版前复查 C4-15「更新状态改字」（yoyo 12-14「第四块字全按推荐」）：别的状态按状态说固定的话，
+  // 不再摆主进程的原话（Skill、MCP、npm、PyPI、Git、查询失败的英文报错）。
+  it('says every other check result in fixed plain words instead of the main process wording', () => {
+    const shown = (kind: 'mcp' | 'skill' | 'plugin', state: 'unsupported' | 'source-unknown' | 'up-to-date' | 'check-failed', reason: string) =>
+      extensionUpdateStatus(listItem({ kind, update: { state, reason, checkedAt: '2026-12-14T00:00:00Z' } }))
+    expect(shown('mcp', 'source-unknown', '无法从 MCP 启动命令识别 npm、PyPI 或 Git 来源')).toBe('无法自动检查更新')
+    expect(shown('skill', 'unsupported', '本地 Skill 没有可验证的 Git 来源')).toBe('暂不支持自动检查更新')
+    expect(shown('mcp', 'unsupported', '远端版本查询失败：npm view exited with 1')).toBe('暂不支持自动检查更新')
+    expect(shown('plugin', 'up-to-date', '当前版本与远端版本一致')).toBe('已是最新版本')
+    expect(shown('mcp', 'check-failed', '远端版本查询失败：getaddrinfo ENOTFOUND registry.npmjs.org')).toBe('暂时无法检查更新，请稍后重试')
+    expect(extensionUpdateStatus(listItem({ kind: 'mcp' }))).toBe('暂不支持自动检查更新')
   })
 })
 
