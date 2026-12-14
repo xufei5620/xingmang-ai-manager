@@ -1986,6 +1986,23 @@ test('the arrow of a home suggestion still opens the row', async () => {
   } finally { await fresh.close() }
 })
 
+// B14：首页「Codex 入门：4 步快速上手」直接打开那一篇，不落在教程列表，也不重新打开上回读的别的文章。
+test('the home Codex getting-started suggestion opens that article even after reading another one', async () => {
+  const page = await open('allInstalled=1')
+  try {
+    await page.getByTestId('home-suggestion-codex').click()
+    const tutorial = page.getByTestId('page-tutorial')
+    await expect(tutorial.getByTestId('tutorial-article').locator('h2')).toHaveText('首次使用？请按以下 4 步操作')
+    await tutorial.getByTestId('tutorial-back').click()
+    await tutorial.getByTestId('tutorial-topic-config').click()
+    await expect(tutorial.getByTestId('tutorial-article').locator('h2')).not.toHaveText('首次使用？请按以下 4 步操作')
+    await page.getByTestId('nav-home').click()
+    await page.getByTestId('home-suggestion-codex').click()
+    await expect(tutorial.getByTestId('tutorial-article').locator('h2')).toHaveText('首次使用？请按以下 4 步操作')
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // v4 记录页是一张表：标题、工具、项目文件夹、最后活动四列；标题下面那行小字只剩模型和几条消息，时间在自己那一列。
 test('the records table puts each record on one row with tool chips that count', async () => {
   const page = await open('allInstalled=1&recentWorkspaces=1')
