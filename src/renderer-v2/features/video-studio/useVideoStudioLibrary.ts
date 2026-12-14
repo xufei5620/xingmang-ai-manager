@@ -47,6 +47,8 @@ export interface VideoStudioLibrary {
   /** 这一条被 replace 写过几次。 */
   revision(id: string): number
   rename(id: string, name: string): void
+  /** 记下这一条转进创作工坊后的那个画布项目（C4-13），下次「在创作工坊中打开」直接开它。不动时间。 */
+  rememberCanvasProject(id: string, projectId: string): void
   remove(id: string): void
   /** 手上没交出去的马上交，连同还在路上的都落定了才交回；不抛错。 */
   flush(): Promise<void>
@@ -201,6 +203,14 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
     if (entry.listed) mark(id, false)
     redraw()
   }
+  const rememberCanvasProject = (id: string, projectId: string) => {
+    const entry = entries.current.get(id)
+    if (!entry || entry.item.canvasProjectId === projectId) return
+    // 同改名：记一笔转到哪儿了不算动过这条视频，不挪到「今天」里去；也不换版本号，开着的工作台照旧。
+    entry.item = { ...entry.item, canvasProjectId: projectId }
+    if (entry.listed) mark(id, false)
+    redraw()
+  }
   const remove = (id: string) => {
     const entry = entries.current.get(id)
     if (!entry) return
@@ -212,7 +222,7 @@ export function useVideoStudioLibrary(bridge: VideoStudioLibraryBridge, scope: s
     redraw()
   }
 
-  return { status, items: listed, warning, reload: () => setAttempt((value) => value + 1), create, get: (id: string) => entries.current.get(id)?.item ?? null, source, replace, revision, rename, remove, flush }
+  return { status, items: listed, warning, reload: () => setAttempt((value) => value + 1), create, get: (id: string) => entries.current.get(id)?.item ?? null, source, replace, revision, rename, rememberCanvasProject, remove, flush }
 }
 
 export interface VideoStudioSessionState {

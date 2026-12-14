@@ -4857,6 +4857,39 @@ test('a film still being generated cannot be opened in the canvas studio until i
   } finally { await page.close() }
 })
 
+// 0.2.27 发版前复查 C4-13（yoyo 12-14「第四块字全按推荐」，按「工坊开旧份」做）：以前每点一次「在创作工坊中打开」就新建一份同名副本，
+// 在工坊里刚改的像是没了。再点打开上次转过去的那一份；那一份归档、删掉了才再转一份。
+test('opening a film in the canvas studio again opens the copy made the first time, and makes a new copy only once that one is gone', async () => {
+  const page = await openCreate('videoFilms=library&canvasProjects=1')
+  try {
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('create-item-video-fixture-film-cat').click()
+    const openInStudio = page.getByTestId('create-video-open-canvas')
+    await expect(openInStudio).toBeEnabled()
+    await openInStudio.click()
+    const copyRow = page.locator('[data-testid^="create-item-canvas-fixture-canvas-video-"]')
+    await copyRow.waitFor()
+    const copyId = (await copyRow.getAttribute('data-testid')).replace('create-item-canvas-', '')
+    await expect(openInStudio).toBeEnabled()
+
+    const opened = (await fixtureCalls(page, 'openCanvasProject')).length
+    await openInStudio.click()
+    await page.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'openCanvasProject').length > count, opened)
+    assert.equal((await fixtureCalls(page, 'openCanvasProject')).at(-1)[0], copyId)
+    await expect(openInStudio).toBeEnabled()
+    assert.equal((await fixtureCalls(page, 'openVideoProjectInCanvas')).length, 1)
+    assert.equal(await page.locator('[data-testid^="create-item-canvas-fixture-canvas-video-"]').count(), 1)
+
+    // 那一份在画布窗口里归档了：清单里没有它，再点照旧转一份新的。
+    await page.evaluate(() => window.v2Test.setCanvasProjects([{ id: 'fixture-canvas-poster', name: '双 11 主图', updatedAt: Date.now() }]))
+    await openInStudio.click()
+    await page.waitForFunction(() => window.v2Test.calls.filter((entry) => entry.method === 'openVideoProjectInCanvas').length === 2)
+    await expect(openInStudio).toBeEnabled()
+    assert.equal((await fixtureCalls(page, 'openCanvasProject')).filter(([id]) => id === copyId).length, 1)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // 创作页复查第 8 条（yoyo 11-26 回「成片放前面」）：合成过的先说合成了，224 宽的那一列里不再被截成「…」。
 test('a joined film says so first in the column, where the narrow column no longer cuts it off', async () => {
   const page = await openCreate('library=1&videoFilms=library')
