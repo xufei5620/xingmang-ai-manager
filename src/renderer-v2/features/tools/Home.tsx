@@ -1156,7 +1156,13 @@ export function Home(props: HomeProps) {
         ...(revert && revert !== rollback && props.onRevert ? [{ label: `回退到更新前的 ${versionText(revert)}…`, testId: `tool-${tool.id}-revert`, onSelect: () => props.onRevert?.(tool.id, revert) }] : []),
         // 「安装卸载」页拆掉以后重装从这里点（问2）：同那一页的「重新安装」，版本由主进程按已验证名单定。
         // 别的软件管着的、星芒装不了的不给，同那一页。
-        ...(!externalManaged && !tool.error && !state.unrecognized && managedInstall(tool.id) ? [{ label: '重新安装', testId: `tool-${tool.id}-reinstall`, onSelect: () => props.onInstall(tool.id) }] : []),
+        // Mac 上的 Codex 桌面端主进程查到装着就直接返回，「重新安装」点了没用（#2375 B06，yoyo 12-14「Mac检查更新」）：
+        // 换成「检查更新」，重新检测一遍；已经有新版时上面就有「更新到…」，不再给这一项。
+        ...(!externalManaged && !tool.error && !state.unrecognized && managedInstall(tool.id)
+          ? tool.id === 'codexDesktop' && snapshot?.platform.isMac
+            ? update?.newer ? [] : [{ label: '检查更新', testId: 'tool-codexDesktop-check-update', onSelect: props.onScan }]
+            : [{ label: '重新安装', testId: `tool-${tool.id}-reinstall`, onSelect: () => props.onInstall(tool.id) }]
+          : []),
         // 界面上一直只把配置路径写成一行灰字，而 `.` 开头的目录在资源管理器和
         // 访达里默认都看不见，用户和客服只能手敲路径。
         ...(props.onOpenConfigDirectory ? [{
