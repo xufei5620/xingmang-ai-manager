@@ -286,9 +286,17 @@ export function SessionsPage({
       page,
       pageSize: 20,
       ...(reuseRecentScan ? { reuseRecentScan } : {}),
-    }).then(withoutRetiredSessions)
+    }).then((result) => ({ ...withoutRetiredSessions(result), requestedPage: page }))
   }, [api, provider, keyword, searchContent, page])
   const resource = useResource(load)
+  // 删掉末页唯一一条以后，主进程按剩下的页数把页码退回上一页（provider-sessions.ts 的 Math.min）。
+  // 这里跟着改成那一页，翻页器才不会停在「3 / 2」；只改这一次读的那个页码，读回来前客户又翻了页就不动。
+  useEffect(() => {
+    const result = resource.data
+    if (result && result.page < result.requestedPage) {
+      setPage((current) => current === result.requestedPage ? result.page : current)
+    }
+  }, [resource.data])
   function reloadList() {
     listScanned.current = false
     return resource.reload()
@@ -731,7 +739,7 @@ export function SessionsPage({
         </ListState>
       </Card>
       <Pagination
-        page={page}
+        page={resource.data?.page ?? page}
         total={resource.data?.total ?? 0}
         failed={Boolean(resource.error)}
         onChange={setPage}
