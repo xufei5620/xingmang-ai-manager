@@ -15,7 +15,7 @@ import { createRouteStatusReader, type RouteStatus } from '../route-status-file'
 import type { RuntimeLogStore } from '../runtime-log'
 import { readWindowsProxyScopes } from '../stale-proxy-environment'
 import type { SystemService } from '../system-service'
-import { environmentProxyCandidates, probeToolPathDirect, probeToolPathThroughFetch } from '../tool-path-probe'
+import { environmentProxyCandidates, probeToolPathDirect, probeToolPathThroughFetch, withinToolPathBudget } from '../tool-path-probe'
 import { createToolRouteController, createToolRouteStateStore, type ToolRouteProbeResult } from '../tool-route-controller'
 import { createToolRouteProbe } from '../tool-route-probe'
 import { createToolRouteStatusBoard, type ToolRouteProbeRecord } from '../tool-route-status'
@@ -79,14 +79,17 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
   const systemProxySessionFetch = chromiumSessionFetch(systemProxySession)
   let systemProxyMode: Promise<void> | null = null
   function ensureSystemProxyMode(): Promise<void> {
-    systemProxyMode ??= systemProxySession.setProxy({ mode: 'system' }).catch((error: unknown) => {
+    systemProxyMode ??= withinToolPathBudget(() => systemProxySession.setProxy({ mode: 'system' })).catch((error: unknown) => {
       systemProxyMode = null
       throw error
     })
     return systemProxyMode
   }
   const systemProxyFetch: typeof fetch = (input, init) => (
-    ensureSystemProxyMode().then(() => systemProxySessionFetch(input, init))
+    ensureSystemProxyMode().then(() => {
+      init?.signal?.throwIfAborted()
+      return systemProxySessionFetch(input, init)
+    })
   )
   // 工具线路探测问「系统代理对星芒这个地址生不生效」（PAC、绕过列表都算在内），问的是同一个会话。
   function resolveSystemProxy(url: string): Promise<string> {
@@ -179,13 +182,16 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
     if (!entry) {
       if (toolProxySessions.size >= 6) toolProxySessions.clear()
       const target = session.fromPartition(`xingmang-tool-proxy-${toolProxyPartitions++}`)
-      const created = { fetch: chromiumSessionFetch(target), ready: target.setProxy({ proxyRules: proxy }) }
+      const created = { fetch: chromiumSessionFetch(target), ready: withinToolPathBudget(() => target.setProxy({ proxyRules: proxy })) }
       created.ready.catch(() => { if (toolProxySessions.get(proxy) === created) toolProxySessions.delete(proxy) })
       toolProxySessions.set(proxy, created)
       entry = created
     }
     const { fetch: proxied, ready } = entry
-    return (input, init) => ready.then(() => proxied(input, init))
+    return (input, init) => ready.then(() => {
+      init?.signal?.throwIfAborted()
+      return proxied(input, init)
+    })
   }
   // 开发构建可以把工具线路的各个计时缩短 60 倍（需求 5.8，给 V14 这种 24 小时的测试用），打包版不认。
   const toolRouteTimeScale = !app.isPackaged && process.env.XINGMANG_TOOL_ROUTE_FAST === '1' ? 60 : 1
@@ -199,9 +205,9 @@ export function createNetworkRoutes(options: NetworkRoutesOptions) {
       direct: (origin) => probeToolPathDirect(origin),
       ...(process.platform === 'linux' ? {} : {
         systemProxyActive: async (origin: string) => parseChromiumProxyResult(await resolveSystemProxy(origin)) !== null,
-        throughSystemProxy: (origin: string) => probeToolPathThroughFetch(systemProxyFetch, origin),
+        throughSystemProxy: (origin: string, ms: number) => probeToolPathThroughFetch(systemProxyFetch, origin, ms),
         environmentProxies: readToolEnvironmentProxies,
-        throughProxy: (proxy: string, origin: string) => probeToolPathThroughFetch(toolProxyFetch(proxy), origin),
+        throughProxy: (proxy: string, origin: string, ms: number) => probeToolPathThroughFetch(toolProxyFetch(proxy), origin, ms),
       }),
     })),
     readStatus: ({ fresh }) => {
