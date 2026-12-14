@@ -6,6 +6,7 @@ import {
   buildCodexStartupTunnelUrl,
   chromiumProxyResultIsDirect,
   codexDesktopReadsStartupGateSafely,
+  codexStartupTunnelUrlsFor,
   createCodexDesktopStartupRouteCoordinator,
   formatCodexStartupMacArgument,
   formatCodexStartupWindowsArgument,
@@ -141,6 +142,18 @@ describe('codex startup launch arguments', () => {
     expect(buildCodexStartupTunnelUrl('https://xm.solov.cc/sub')).toBeNull()
     expect(buildCodexStartupTunnelUrl('https://user:pass@xm.solov.cc')).toBeNull()
     expect(buildCodexStartupTunnelUrl('not a url')).toBeNull()
+  })
+
+  it('builds tunnel addresses only on the site that issued the ticket, current line first', () => {
+    const star = ['wss://xm.solov.cc/api/xingmang-tunnel/v1/ab-chatgpt', 'wss://xm-direct.solov.cc/api/xingmang-tunnel/v1/ab-chatgpt']
+    const history = ['wss://api.solov.cc/api/xingmang-tunnel/v1/ab-chatgpt', 'wss://api-direct.solov.cc/api/xingmang-tunnel/v1/ab-chatgpt']
+    expect(codexStartupTunnelUrlsFor('solov', 'primary')).toEqual(star)
+    expect(codexStartupTunnelUrlsFor('solov', 'direct')).toEqual([...star].reverse())
+    expect(codexStartupTunnelUrlsFor('solov-api', 'primary')).toEqual(history)
+    expect(codexStartupTunnelUrlsFor('solov-api', 'direct')).toEqual([...history].reverse())
+    // The two sites never reach each other's service ("拆过桥", 2026-12-04).
+    expect(codexStartupTunnelUrlsFor('solov-api', 'primary').join(' ')).not.toMatch(/\/\/xm[.-]/)
+    expect(codexStartupTunnelUrlsFor('solov', 'primary').join(' ')).not.toMatch(/\/\/api[.-]/)
   })
 
   it('treats only an unproxied first hop as direct', () => {
@@ -404,6 +417,17 @@ describe('createCodexDesktopStartupRouteCoordinator', () => {
     expect(f.log).toHaveBeenCalledWith('info', 'codex-desktop.startup-route.fallback', expect.any(String), { cause: '激活超时' })
     route.release()
     expect(f.tunnelClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks for tunnel addresses with the ticket that was issued', async () => {
+    const issued = { ticket, expiresInSeconds: 120, siteId: 'solov-api' as const }
+    const tunnelUrls = vi.fn(() => [primaryUrl])
+    const f = coordinatorFixture({ issueTicket: vi.fn(async () => issued), tunnelUrls })
+
+    await f.coordinator.prepare({ launchArgumentsUsable: true })
+
+    expect(tunnelUrls).toHaveBeenCalledWith(issued)
+    expect(f.openTunnel).toHaveBeenCalledWith(expect.objectContaining({ urls: [primaryUrl], ticket }))
   })
 
   it('puts the line that passed the preflight first', async () => {

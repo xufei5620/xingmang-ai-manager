@@ -9,6 +9,8 @@ import type { MacosCodexAppInspection } from './macos-codex-app'
 import { scanPowerShell, unbalancedBracket } from './powershell-script-scan.test-support'
 import { buildPowerShellJsonOutputStatements, powerShellUtf8OutputStatement } from './powershell-constrained-language'
 import { AppSettingsStore } from './app-settings'
+import type { DesktopBucketPackageId } from './desktop-package-bucket'
+import { createMacosDesktopLatestVersionLookup } from './macos-desktop-app-update'
 import { InstallationQueue } from './installation-queue'
 import { installationQueueWaitingMessage } from './installation-queue-copy'
 import { createAccountWorkGate } from './account-work-gate'
@@ -2560,6 +2562,22 @@ describe('Codex Desktop updates on macOS', () => {
     const error = await cancelled.service.installCodexDesktop(cancelled.target, { update: true, closeRunning: true }).catch((cause: unknown) => cause)
     expect(isInstallCancelledError(error)).toBe(true)
     expect(cancelled.signals).toEqual([])
+  })
+
+  // B06: on a Mac the card menu offers 检查更新, which runs a forced scan. The bucket answer is kept for six
+  // hours, so without forgetting it the click would only re-read the installed version.
+  it('reads the bucket again for a forced update check', async () => {
+    const readPackage = vi.fn(async (id: DesktopBucketPackageId) => ({
+      id, version: '26.1003.2', url: `https://bucket.example/${id}`, bytes: 1, sha256: '0'.repeat(64), contentType: 'application/zip',
+    }))
+    const f = updateFixture(installed('26.930.31730'), {
+      latestMacosDesktopVersions: createMacosDesktopLatestVersionLookup({ fetch: vi.fn<typeof fetch>(), readPackage }),
+    })
+    await f.service.inspectCodexDesktopUpdate()
+    await f.service.inspectCodexDesktopUpdate()
+    expect(readPackage).toHaveBeenCalledTimes(1)
+    await expect(f.service.inspectCodexDesktopUpdate(true)).resolves.toMatchObject({ latestVersion: '26.1003.2', updateState: 'available' })
+    expect(readPackage).toHaveBeenCalledTimes(2)
   })
 
   it('reports an update that found nothing newer as unchanged', async () => {
