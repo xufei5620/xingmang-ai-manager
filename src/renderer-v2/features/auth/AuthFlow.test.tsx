@@ -4,6 +4,7 @@ import { AuthFlow, type AuthFlowProps } from './AuthFlow'
 import { OtpCodeInput, extractPastedOtpCode, mergeOtpInput, otpActiveSlotIndex, otpSlotCharacters, sanitizeOtpCode } from './OtpCodeInput'
 import { createAuthApi, type AuthBridge } from './api'
 import { sessionOnlyLoginNotice } from '../app/remembered-login'
+import { parseTwoFactorCode } from './state'
 
 // renderToStaticMarkup 不跑 effect，桥上的方法一个都不会被调到。
 const api = createAuthApi({} as unknown as AuthBridge)
@@ -160,6 +161,15 @@ describe('renderer-v2 alphanumeric 6-slot OTP input (#2334 F8)', () => {
     expect(extractPastedOtpCode('K8m2X9')).toBe('K8m2X9')
     expect(extractPastedOtpCode('3fa')).toBeNull()
     expect(extractPastedOtpCode('a1b2c3d4')).toBeNull()
+  })
+
+  it('drops the dash an authenticator or password manager copies into the middle of the code', () => {
+    expect(extractPastedOtpCode('123-456')).toBe('123456')
+    expect(extractPastedOtpCode('验证码：123-456，10 分钟内有效')).toBe('123456')
+    expect(mergeOtpInput('', '123-456', 7)).toEqual({ value: '123456', caret: 6 })
+    expect(mergeOtpInput('', '１２３－４５６', 7)).toEqual({ value: '123456', caret: 6 })
+    expect(sanitizeOtpCode('123-456')).toBe('123456')
+    expect(parseTwoFactorCode(mergeOtpInput('', '123-456', 7).value, false)).toEqual({ ok: true, code: '123456' })
   })
 
   it('renders 6 visual character slots with invalid state and alert feedback SSR-safely', () => {
