@@ -407,7 +407,7 @@ Key 走的型号菜单）不用抬。
 - 2026-12-12 抬到 Codex 0.177.3：`cli-relay-probe` 在 `solov` 上默认型号一轮、新加的「持续」一轮（`gpt-6.3-astra`）都通过，`verifiedSites` 是 `['solov']`；Claude Code 同一次照旧通过。
 - 2026-12-14 #2370 给探测加了「GPT-6.x 的网页搜索」一节：头一次在 `solov` 上真搜回了 200 和一段 `encrypted_output`（渠道接得住、扣了一次搜索钱），但脚本只读前 64KB、判成「没测出」；随后改成读完整回话（8MB 为限），按 Codex 0.177.3 必填的明文 `output` 判（`codex-api/src/search.rs` 的 `SearchResponse`，`encrypted_output`、`results` 可选）。
 - 2026-12-14 抬 Grok 到 1.0.112（接手 2026-12-07 巡检开的 #2318，它原定 1.0.104，等到合并时 npm `latest` 已是 1.0.112）：Grok 不在探测范围里，照旧空数组。
-- 2026-12-14 每周巡检抬 Codex 到 0.177.4：`verifiedSites` 先空着，本 PR 的 `cli-relay-probe` 在 `solov` 上通过后填回 `['solov']`。
+- 2026-12-14 每周巡检抬 Codex 到 0.177.4：`cli-relay-probe` 在 `solov` 上默认型号、`gpt-6.3-astra` 的「持续」与 Max 档都通过，网页搜索也接得住，`verifiedSites` 是 `['solov']`；`solov-api` 照旧不测。
 - Claude Code 第一次用共用那把 Key（GPT 分组），中转答「分组 GPT 下模型 claude-opus-5-5 无可用渠道」；换成 Claude 分组的 `XINGMANG_CLI_PATROL_KEY_CLAUDE` 后通过。
 - `solov-api` 上两家都是 401（Codex 看到的是 `INVALID_API_KEY`）。那是历史账号站 `api.solov.cc`，星芒账号签的 Key 在那边本来就认不了。yoyo 同日定「历史站不测」：探测跳过它（`scripts/probe-cli-relay.cjs` 的 `UNPROBED_SITES`），summary 里写明「未在中转实测」。
 - Grok 不在探测范围里。
@@ -1050,6 +1050,8 @@ for composer predictions*）：输入框的预测建议不再沿用上一轮的�
 `codex exec` 与 `codex --no-daemon exec` 用 `gpt-6.2-sol`、`gpt-6.1-sol` 都拿到回复，请求头名、`x-codex-exclude` 与
 `x-codex-exclude-stream-fields` 的值、请求体字段两版逐项相同；手机遥控那一路（`app-server`）走到 `turn/completed`；「接对话」两路
 （collaborationMode 再 resume 报回、turn/start 的 additionalContext 送到模型）在 `gpt-6.2-sol`、`gpt-5.5` 上和 0.177.3 一样；tmux 第一屏相同。
+
+中转实测：2026-12-14 `cli-relay-probe` 在 `solov` 上默认型号、`gpt-6.3-astra` 的「持续」与 Max 档都真跑通过，网页搜索那一节报「接得住」；`solov-api` 照 11-09 的决定不测。
 
 **Grok 1.0.92 → 1.0.112（2026-12-14，接手 2026-12-07 每周巡检的 #2318）。**
 
