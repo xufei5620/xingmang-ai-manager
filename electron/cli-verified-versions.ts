@@ -95,7 +95,7 @@ export const cliVerifiedVersions: Record<ProviderId, CliVersionCompatibility> = 
       verifiedAt: '2026-12-14',
       verifiedSites: ['solov'],
       note: '当前 npm latest(2026-12-12 发布),是 0.177.3 的补丁版,只多一个提交(#67501):输入框预测建议不再沿用上一轮的访问资格、去掉 thread/sample 与请求前的那道核对,改的是 ChatGPT 登录的桌面端那一路;随包型号名单 rust-v0.177.4 与 rust-v0.177.3 逐字相同(sha256 46a084eb… 不变),openai_models.rs 没动,只换 tag 与提交号;没有一条改自定义 model_providers 的 base_url / wire_api / requires_openai_auth / auth.json 的读法;沙箱本地假接口(0.177.3 一起重跑当对照):debug models 两版都是 15 个型号、逐字相同,exec 与 --no-daemon exec 用 gpt-6.2-sol、gpt-6.1-sol 拿到回复,请求头名、x-codex-exclude 两个头的值、请求体字段两版相同;app-server 走到 turn/completed;手机遥控的 collaborationMode 回显与 turn/start additionalContext 在 gpt-6.2-sol、gpt-5.5 上照旧;tmux 第一屏相同;2026-12-14 cli-relay-probe 在 solov(xm.solov.cc)上默认型号、gpt-6.3-astra「持续」与 Max 档都真跑通过,网页搜索也接得住,solov-api 按 11-09 的决定不测',
-      userNote: '已更新至官方最新版，修复了部分情况下输入建议无法生成的问题',
+      userNote: '新增 GPT-6.3 Astra 型号，可选用「持续」推理强度处理长时间运行的任务',
     },
     blocked: [
       {
