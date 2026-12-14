@@ -131,7 +131,8 @@
 .v2-sessions-table th:nth-child(2) { width: 138px; }
 .v2-sessions-table th:nth-child(3) { width: 23%; }
 .v2-sessions-table th:nth-child(4) { width: 104px; }
-.v2-sessions-table th:nth-child(5) { width: 126px; }
+/* 操作列放「继续对话」和「…」两个按钮：按钮宽度跟着小字字号走（设置里开「大字」会变宽），写死的宽度会把「…」切掉一截。 */
+.v2-sessions-table th:nth-child(5) { width: calc(98px + 4 * var(--font-small)); }
 .v2-sessions-table td { height: 58px; padding: 0 12px; box-shadow: inset 0 -1px 0 var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .v2-sessions-table tbody tr:last-child td { box-shadow: none; }
 .v2-sessions-table tbody tr:hover { background: var(--panel-hover); }

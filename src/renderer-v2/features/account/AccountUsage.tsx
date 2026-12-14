@@ -616,7 +616,9 @@ function AccountCalls({
     const ranged = today ?? (trends && !calendar && filter.startTimestamp === undefined && filter.endTimestamp === undefined
       ? { startTimestamp: usageRangeStart(range, new Date()), endTimestamp: Math.floor(Date.now() / 1000) }
       : {})
-    return api.getAccountUsage({ ...ranged, ...filter, ...quickFilterQuery(quick), page, pageSize })
+    // 筛选框里起止时间空着时 filter 带的是两个 undefined：默认那段时间放在后面，免得按模型筛、点「重置筛选」把它抹掉（M5）。
+    // 默认那段只在 filter 自己没有起止时间时才有，所以不会盖掉客户填的。
+    return api.getAccountUsage({ ...filter, ...ranged, ...quickFilterQuery(quick), page, pageSize })
   }, [api, page, pageSize, filter, quick, trends, calendar, range, timezone])
   const resource = useResource(load)
   useRefreshRequest(refreshRequest, () => void resource.reload())
