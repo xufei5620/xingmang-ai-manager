@@ -91,11 +91,11 @@ export const cliVerifiedVersions: Record<ProviderId, CliVersionCompatibility> = 
   },
   codex: {
     recommended: {
-      version: '0.177.3',
-      verifiedAt: '2026-12-12',
+      version: '0.177.4',
+      verifiedAt: '2026-12-14',
       verifiedSites: ['solov'],
-      note: '当前 npm latest(2026-12-11 发布),随包型号名单换成同一 tag rust-v0.177.3:比 rust-v0.171.0 只多 gpt-6.3-astra(七档推理 low…ultra 加 persistent「持续」,官方标 minimal_client_version 0.177.0,输入可带 audio),其余型号只改了 priority,openai_models.rs 的必填字段与固定取值不变;命令行还没升到 0.177.0 的客户由 fitCodexModelCatalogToCli 借 gpt-6.2-astra 的资料照样列出 6.3 Astra(没有「持续」),不再整项去掉;0.172.0～0.177.3 的 release note 没有一条改自定义 model_providers 的 base_url / wire_api / requires_openai_auth / auth.json 的读法,新加的 installation ID 头(#65183)、服务商可选 usage_url(#65168)、网关地址允许本机 HTTP(#66319)对星芒写的配置无影响;「持续」在请求里写成 reasoning.effort = "disabled",另加 <persistent_mode> 开发者消息,0.177.0 起再加 24 小时预算;沙箱本地假接口(0.171.0 一起重跑当对照):npm run smoke:cli-config 三家双站都过,Codex 只多 x-codex-exclude、x-codex-exclude-stream-fields 两个请求头;debug models 与 app-server model/list 里 gpt-6.3-astra 带 persistent 且为默认,exec 选 persistent 发出 effort "disabled" 拿到回复;0.155～0.176 的八个版本读新名单都能列出并用 6.3 Astra;手机遥控的 resume / collaborationMode 回显 / turn/start additionalContext 在 gpt-6.2-sol、gpt-5.5、gpt-6.3-astra 上都过;2026-12-12 cli-relay-probe 在 solov(xm.solov.cc)上默认型号一轮、gpt-6.3-astra「持续」一轮都真跑通过,solov-api 按 11-09 的决定不测',
-      userNote: '新增 GPT-6.3 Astra 型号，可选用「持续」推理强度处理长时间运行的任务',
+      note: '当前 npm latest(2026-12-12 发布),是 0.177.3 的补丁版,只多一个提交(#67501):输入框预测建议不再沿用上一轮的访问资格、去掉 thread/sample 与请求前的那道核对,改的是 ChatGPT 登录的桌面端那一路;随包型号名单 rust-v0.177.4 与 rust-v0.177.3 逐字相同(sha256 46a084eb… 不变),openai_models.rs 没动,只换 tag 与提交号;没有一条改自定义 model_providers 的 base_url / wire_api / requires_openai_auth / auth.json 的读法;沙箱本地假接口(0.177.3 一起重跑当对照):debug models 两版都是 15 个型号、逐字相同,exec 与 --no-daemon exec 用 gpt-6.2-sol、gpt-6.1-sol 拿到回复,请求头名、x-codex-exclude 两个头的值、请求体字段两版相同;app-server 走到 turn/completed;手机遥控的 collaborationMode 回显与 turn/start additionalContext 在 gpt-6.2-sol、gpt-5.5 上照旧;tmux 第一屏相同;2026-12-14 cli-relay-probe 在 solov(xm.solov.cc)上默认型号、gpt-6.3-astra「持续」与 Max 档都真跑通过,网页搜索也接得住,solov-api 按 11-09 的决定不测',
+      userNote: '已更新至官方最新版，修复了部分情况下输入建议无法生成的问题',
     },
     blocked: [
       {

@@ -63,7 +63,7 @@ export function isManagedCodexDeepSeekModelCatalogSetting(value: unknown): boole
 /** 随包那份官方名单从哪来。换版本时整份照拷、三项一起改，测试按 sha256 钉住。 */
 export const bundledCodexModelCatalogSource = Object.freeze({
   repository: 'openai/codex',
-  tag: 'rust-v0.177.3',
+  tag: 'rust-v0.177.4',
   path: 'codex-rs/models-manager/models.json',
   sha256: '46a084eb29fd60c0c70794695f30cf0a427f02622e5c5888001bd010de64d8cb',
 })
@@ -158,7 +158,7 @@ function hasInstructions(entry: Record<string, unknown>): boolean {
 
 /**
  * 这一项能不能被 Codex 读进去；能返回 null，不能返回原因。规则来自 openai_models.rs 的
- * 必填字段与固定取值（rust-v0.147.0～rust-v0.177.3 一致）。
+ * 必填字段与固定取值（rust-v0.147.0～rust-v0.177.4 一致）。
  */
 export function codexModelCatalogEntryProblem(entry: unknown): string | null {
   if (!isRecord(entry)) return '不是对象'

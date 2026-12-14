@@ -397,7 +397,7 @@ Key 走的型号菜单）不用抬。
 | 工具 | `recommended` | `blocked` | 依据 |
 |---|---|---|---|
 | Claude Code | `2.1.330`（2026-11-23） | `[2.1.265, 2.1.268)`、`[2.1.275, 2.1.277)`、`[2.1.304, 2.1.305)` | 上游 changelog 三条网关回归；抬到 2.1.281、2.1.289、2.1.291、2.1.296、2.1.302、2.1.310、2.1.319、2.1.326、2.1.330 的依据见下文（2.1.303、2.1.316 那两次核过、没合，分别并进 2.1.310、2.1.319） |
-| Codex CLI | `0.177.3`（2026-12-12） | `[0.155.0, 0.155.1)` | 上游 release note 与 PR #46467（见上一节）；抬到 0.156.1、0.160.0、0.160.1、0.162.1、0.164.0、0.167.0、0.169.0、0.171.0、0.177.3 的依据见下文（0.163.0、0.166.0 核过、没合；0.172.0、0.174.0 在 #2237 里核过、没合） |
+| Codex CLI | `0.177.4`（2026-12-14） | `[0.155.0, 0.155.1)` | 上游 release note 与 PR #46467（见上一节）；抬到 0.156.1、0.160.0、0.160.1、0.162.1、0.164.0、0.167.0、0.169.0、0.171.0、0.177.3、0.177.4 的依据见下文（0.163.0、0.166.0 核过、没合；0.172.0、0.174.0 在 #2237 里核过、没合） |
 | Gemini CLI | `0.62.0`（2026-10-05） | 无 | 当前 npm `latest`；抬到 0.61.0、0.62.0 的依据见下文。**2026-10-14 下线**：星芒不再装、不再显示它，这一条留着只因为名单要覆盖全部 `ProviderId`（`catalog.ts` 的退役名单），不再抬 |
 | Grok CLI | `1.0.112`（2026-12-14） | 无 | 当前 npm `latest` 且是 xAI stable；本地假接口核过接当前账号的四项配置（1.0.44、1.0.46、1.0.52、1.0.62、1.0.70、1.0.77、1.0.92、1.0.104、1.0.112 各一遍，见下文；1.0.62、1.0.104 核过、没合） |
 
@@ -407,6 +407,7 @@ Key 走的型号菜单）不用抬。
 - 2026-12-12 抬到 Codex 0.177.3：`cli-relay-probe` 在 `solov` 上默认型号一轮、新加的「持续」一轮（`gpt-6.3-astra`）都通过，`verifiedSites` 是 `['solov']`；Claude Code 同一次照旧通过。
 - 2026-12-14 #2370 给探测加了「GPT-6.x 的网页搜索」一节：头一次在 `solov` 上真搜回了 200 和一段 `encrypted_output`（渠道接得住、扣了一次搜索钱），但脚本只读前 64KB、判成「没测出」；随后改成读完整回话（8MB 为限），按 Codex 0.177.3 必填的明文 `output` 判（`codex-api/src/search.rs` 的 `SearchResponse`，`encrypted_output`、`results` 可选）。
 - 2026-12-14 抬 Grok 到 1.0.112（接手 2026-12-07 巡检开的 #2318，它原定 1.0.104，等到合并时 npm `latest` 已是 1.0.112）：Grok 不在探测范围里，照旧空数组。
+- 2026-12-14 每周巡检抬 Codex 到 0.177.4：`cli-relay-probe` 在 `solov` 上默认型号、`gpt-6.3-astra` 的「持续」与 Max 档都通过，网页搜索也接得住，`verifiedSites` 是 `['solov']`；`solov-api` 照旧不测。
 - Claude Code 第一次用共用那把 Key（GPT 分组），中转答「分组 GPT 下模型 claude-opus-5-5 无可用渠道」；换成 Claude 分组的 `XINGMANG_CLI_PATROL_KEY_CLAUDE` 后通过。
 - `solov-api` 上两家都是 401（Codex 看到的是 `INVALID_API_KEY`）。那是历史账号站 `api.solov.cc`，星芒账号签的 Key 在那边本来就认不了。yoyo 同日定「历史站不测」：探测跳过它（`scripts/probe-cli-relay.cjs` 的 `UNPROBED_SITES`），summary 里写明「未在中转实测」。
 - Grok 不在探测范围里。
@@ -1035,6 +1036,22 @@ GPT-6.3 Astra 12-11 发布，中转的 GPT 分组当天就上了（公开价目�
   Max、Ultra 照旧收在「More reasoning…」里。
 
 中转实测（#2359）：2026-12-12 `cli-relay-probe` 在 `solov` 上默认型号一轮、`gpt-6.3-astra`「持续」一轮都真跑通过，中转收 `reasoning.effort = "disabled"`；`solov-api` 照 11-09 的决定不测。
+
+**Codex 0.177.3 → 0.177.4（2026-12-14 每周巡检）。**
+
+0.177.4 是补丁版，tag 的发布提交里只有「Full Changelog」一行，区间内只多一个提交 #67501（*Stop inheriting the source turn’s access program
+for composer predictions*）：输入框的预测建议不再沿用上一轮的访问资格，删掉 `thread/sample` 里和 HTTP / WebSocket 请求前那道核对。
+那是 ChatGPT 登录、桌面端那一路的东西，没有改自定义 `model_providers` 的 `base_url` / `wire_api` / `requires_openai_auth` / `auth.json` 的读法。
+
+随包型号名单：`rust-v0.177.4` 的 `models.json` 与 `rust-v0.177.3` 逐字相同（sha256 `46a084eb…d8cb` 不变），`openai_models.rs` 与
+仓库根的 `LICENSE`、`NOTICE` 没动，只换 tag 与提交号（`50c90d2e9294930c2a5ee77eb106498f1e2a096e`）。
+
+沙箱（本机假 Responses 接口，`supports_websockets = false`，0.177.3 一起重跑当对照）：两版 `codex debug models` 都是 15 个型号、逐字相同；
+`codex exec` 与 `codex --no-daemon exec` 用 `gpt-6.2-sol`、`gpt-6.1-sol` 都拿到回复，请求头名、`x-codex-exclude` 与
+`x-codex-exclude-stream-fields` 的值、请求体字段两版逐项相同；手机遥控那一路（`app-server`）走到 `turn/completed`；「接对话」两路
+（collaborationMode 再 resume 报回、turn/start 的 additionalContext 送到模型）在 `gpt-6.2-sol`、`gpt-5.5` 上和 0.177.3 一样；tmux 第一屏相同。
+
+中转实测：2026-12-14 `cli-relay-probe` 在 `solov` 上默认型号、`gpt-6.3-astra` 的「持续」与 Max 档都真跑通过，网页搜索那一节报「接得住」；`solov-api` 照 11-09 的决定不测。
 
 **Grok 1.0.92 → 1.0.112（2026-12-14，接手 2026-12-07 每周巡检的 #2318）。**
 
