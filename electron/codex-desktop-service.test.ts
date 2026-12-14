@@ -37,6 +37,7 @@ import {
   buildCodexDesktopWindowsProbes,
   buildDesktopUpdateStatus,
   canAttemptCodexDesktopFirstInstallFallback,
+  codexDesktopChineseLocaleAfterPlainFallback,
   initialCodexDesktopChineseLocale,
   buildCodexDesktopActivationFailureSummary,
   describeCodexDesktopLaunchFailure,
@@ -1955,6 +1956,24 @@ describe('initialCodexDesktopChineseLocale', () => {
     // Most often 星芒 patched it on the previous open; a reminder on every click would only nag.
     expect(initialCodexDesktopChineseLocale({ injectChinese: true, chineseByDefault: true }, false)).toBeUndefined()
     expect(initialCodexDesktopChineseLocale({ injectChinese: true, chineseByDefault: true }, true)?.status).toBe('failed')
+  })
+})
+
+describe('codexDesktopChineseLocaleAfterPlainFallback', () => {
+  it('stays quiet when a default patch could not start Codex with the debugging port and it opened plainly instead', () => {
+    // A PowerShell held to ConstrainedLanguage refuses the activation script every time, so 「重开 Codex 重试」
+    // can never help; 0.2.26 showed these customers nothing because the patch was opt-in.
+    const pending = initialCodexDesktopChineseLocale({ injectChinese: true, chineseByDefault: true }, true)
+    expect(pending?.status).toBe('failed')
+    expect(codexDesktopChineseLocaleAfterPlainFallback({ chineseByDefault: true }, pending)).toBeUndefined()
+  })
+
+  it('still tells a customer who asked for Chinese that this open is not Chinese', () => {
+    const asked = initialCodexDesktopChineseLocale({ injectChinese: true }, true)
+    expect(codexDesktopChineseLocaleAfterPlainFallback({}, asked)).toEqual(asked)
+    const off = initialCodexDesktopChineseLocale({ chineseSuspended: true }, true)
+    expect(codexDesktopChineseLocaleAfterPlainFallback({}, off)).toEqual(off)
+    expect(codexDesktopChineseLocaleAfterPlainFallback({}, undefined)).toBeUndefined()
   })
 })
 
