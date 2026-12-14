@@ -19,7 +19,7 @@ import { macDesktopTutorialTopic, macRuntimeTutorialTopic, otherAppsAnchor } fro
 import { antigravityInstalledMeta, antigravityOfficialMeta, guideRecommendedToolFor, homeToolBlurbs, homeToolOrder, officialAccountNames, shortcutTools, tools as toolRegistry, type HomeToolId } from '../../registry/tools'
 import { statuses } from '../../registry/status'
 import { FirstRunSteps } from './FirstRun'
-import { bootstrapErrorText, isAccountNotEnabledFailure, keySyncFailureText, networkBlockedNotice } from './key-sync-failure'
+import { bootstrapErrorText, isAccountNotEnabledFailure, isKeyExpiryConfirmationFailure, keySyncFailureText, networkBlockedNotice } from './key-sync-failure'
 import { dismissFirstRun, getFirstRunStorage, readFirstRunDismissals } from './first-run-dismissal'
 import { dismissImageSkillStale, getImageSkillStaleStorage, imageSkillStaleNoticeMark, imageSkillStaleText, imageSkillUpdateFailedText, imageSkillUpdatedText, readImageSkillStaleDismissal } from './image-skill-stale'
 import { dismissImageToolInstalled, getImageToolInstalledStorage, imageToolInstalledShown, imageToolInstalledText, noteImageToolInstalled, readImageToolInstalledNote } from './image-tool-installed'
@@ -1590,11 +1590,15 @@ export function Home(props: HomeProps) {
     const configuredText = bootstrapResult.configured.length ? `${configuredKeysText(keyTargetsLabel(bootstrapResult.configured))}。` : ''
     // 账号没开通的工具点多少次「重新同步」都一样，只剩这种失败时不给这个按钮。证书被换掉的那句叫客户点它，
     // 没写成的只是没装的工具时 failed、warnings 都是空的，按钮照样要给。
-    const retryWanted = Boolean(props.onBootstrapRetry) && (bootstrapFailed.some((entry) => !isAccountNotEnabledFailure(entry.message)) || bootstrapWarnings.length > 0 || (bootstrapResult.networkBlocked && bootstrapResult.networkBlockedByCertificate))
+    // 撤销的那把已过有效期、等客户确认的（KEY-04）也一样：「重新同步」不会换，给「前往确认」去密钥页点「确认更换」。
+    const retryWanted = Boolean(props.onBootstrapRetry) && (bootstrapFailed.some((entry) => !isAccountNotEnabledFailure(entry.message) && !isKeyExpiryConfirmationFailure(entry.message))
+      || bootstrapWarnings.some((warning) => !isKeyExpiryConfirmationFailure(warning)) || (bootstrapResult.networkBlocked && bootstrapResult.networkBlockedByCertificate))
     // 账号没开通的只有客服能开（主路卡点 F5）：那句后面给「联系客服」，开帮助框里的客服二维码；两种失败都有就两颗都给。
     const supportWanted = Boolean(props.onHelp) && bootstrapFailed.some((entry) => isAccountNotEnabledFailure(entry.message))
+    const expiryWanted = props.supportsKeys === true && Boolean(bootstrapResult.expiryConfirmations?.length)
     alerts.push(<HomeNotice key="bootstrap-result" tone="warn" role="status" testId="home-bootstrap-result" icon={<TriangleAlert size={15} aria-hidden="true" />}
-      action={retryWanted || supportWanted ? <>
+      action={retryWanted || supportWanted || expiryWanted ? <>
+        {expiryWanted && <Button size="xs" variant="secondary" onClick={() => props.onNavigate('account', 'keys')} testId="home-bootstrap-confirm-expiry">前往确认</Button>}
         {retryWanted && <Button size="xs" variant="secondary" onClick={props.onBootstrapRetry}>重新同步</Button>}
         {supportWanted && <Button size="xs" variant="secondary" onClick={props.onHelp} testId="home-bootstrap-support">联系客服</Button>}
       </> : undefined}>

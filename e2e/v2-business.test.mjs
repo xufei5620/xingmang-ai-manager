@@ -1357,6 +1357,38 @@ test('a failed key replacement after revoking says what to press and retries on 
   } finally { await page.close() }
 })
 
+// KEY-04（「到期确认改」）：在用的那把已过有效期，撤销后不悄悄换成不设有效期的，等客户点「确认更换」。
+test('revoking a tool key that had already expired waits for the customer to confirm before replacing it', async () => {
+  const page = await fixture('page=account&keyInUse=1&replaceExpired=1')
+  try {
+    const dialog = await revokeTestKey(page)
+    assert.match(await dialog.innerText(), /Claude Code 正在使用该密钥，且该密钥已过有效期。撤销后需要您确认，才会更换为不设有效期的新密钥。/)
+    assert.doesNotMatch(await dialog.innerText(), /将立即写入新密钥/)
+    await dialog.getByRole('button', { name: '撤销', exact: true }).click()
+    const notice = page.getByTestId('account-key-expiry-confirm-claude')
+    await notice.getByText('Claude Code 暂时无法使用', { exact: true }).waitFor()
+    await notice.getByText('原密钥已过有效期，本次未自动更换。确认后将更换为新密钥：沿用原有额度上限，不设有效期。', { exact: true }).waitFor()
+    await waitForToast(page, '已撤销「Test key」')
+    assert.equal(await page.getByTestId('account-key-replace-retry').count(), 0)
+    await page.getByTestId('account-key-expiry-confirm-claude-button').filter({ hasText: '确认更换' }).click()
+    await waitForToast(page, 'Claude Code 已更换为新密钥')
+    assert.equal(await notice.count(), 0)
+    assert.deepEqual((await calls(page)).filter((call) => call.name === 'rewriteKey').map((call) => call.args), ['claude', ['claude', 'confirm']])
+  } finally { await page.close() }
+})
+
+test('the keys page offers the expiry confirmation the home page sent the customer to', async () => {
+  const page = await fixture('page=account&keyInUse=1&replaceExpired=1&expiredKeyTools=1')
+  try {
+    await page.getByRole('tab', { name: '密钥管理', exact: true }).click()
+    const notice = page.getByTestId('account-key-expiry-confirm-claude')
+    await notice.getByText('原密钥已过有效期，本次未自动更换。确认后将更换为新密钥：沿用原有额度上限，不设有效期。', { exact: true }).waitFor()
+    await page.getByTestId('account-key-expiry-confirm-claude-button').click()
+    await waitForToast(page, 'Claude Code 已更换为新密钥')
+    assert.deepEqual((await calls(page)).filter((call) => call.name === 'rewriteKey').map((call) => call.args), [['claude', 'confirm']])
+  } finally { await page.close() }
+})
+
 test('revoking a key a hand-configured tool is using never claims a fresh key and points at its settings', async () => {
   const page = await fixture('page=account&keyInUse=1&replaceSkipped=1')
   try {

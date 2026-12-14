@@ -94,6 +94,8 @@ import {
 import type { LoginTarget } from './features/auth/api'
 import { accountSources } from './features/auth/state'
 import { KeyRewriteSkippedError } from './features/tools/account-bootstrap'
+import { isKeyExpiryConfirmationFailure } from './features/tools/key-sync-failure'
+import type { KeyRewriteOptions } from './business-actions'
 import { requestRowFocus, useRowFocus } from './features/app/row-focus'
 import {
   getSourceMarkerStorage,
@@ -121,6 +123,13 @@ function keyToolName(provider: Provider): string {
 // 主进程按本机缓存给密钥标的「在用」若是它，也不显示、撤销后不替它换新。
 function isProvider(id: unknown): id is ActiveProviderId {
   return isActiveProviderId(id)
+}
+// 撤销确认框里那句要不要换成「已过有效期、撤销后需要您确认」（KEY-04）：跟主进程换新时同一个判法，
+// 到期时间不晚于现在就算过了；认不出的时间不算（主进程那边会照原样报错，不会悄悄换）。
+export function keyPastExpiry(key: Pick<AccountKey, 'expiredAt'> | null, nowMs: number): boolean {
+  if (!key?.expiredAt) return false
+  const expiresAt = Date.parse(key.expiredAt)
+  return Number.isFinite(expiresAt) && expiresAt <= nowMs
 }
 
 export { passwordFormDirty, type PasswordFormState } from './features/account/AccountSecurity'
@@ -306,6 +315,7 @@ export function AccountPage({
   paymentReturn,
   accountSession,
   keyTools,
+  expiredKeyTools,
   onLogin,
   onAccountChanged,
   onBack,
@@ -337,6 +347,8 @@ export function AccountPage({
   accountSession?: AccountSessionState
   /** 「配置到工具」下拉里的工具，带装没装、是不是官方登录；缺省 = 只列名字，都能点。 */
   keyTools?: readonly KeyToolTarget[]
+  /** 撤销的那把已过有效期、等客户确认才换的工具（KEY-04）：密钥页给「确认更换」。缺省 = 没有。 */
+  expiredKeyTools?: readonly Provider[]
   onLogin?: (target?: LoginTarget) => void
   onAccountChanged?: () => void
   onBack?: () => void
@@ -345,7 +357,7 @@ export function AccountPage({
   /** 打开「切换账号」框；缺省 = 概览「当前登录」那颗按钮灰着。 */
   onSwitchAccount?: () => void
   /** 撤销了工具正在用的 Key 之后，给那个工具换一把新的；缺省 = 不自动换（旧行为）。 */
-  onRewriteKey?: (provider: Provider) => Promise<boolean>
+  onRewriteKey?: (provider: Provider, options?: KeyRewriteOptions) => Promise<boolean>
   /** 打开某个工具的设置；自动换新不适用时（手填等），这是用户的下一步。缺省 = 不给按钮。 */
   onConfigureTool?: (provider: Provider) => void
   /** 「配置到工具」写成功后让首页重读配置；缺省 = 不通知（旧行为）。 */
@@ -585,6 +597,7 @@ export function AccountPage({
             siteId={accountSiteId(session)}
             username={session.account?.username}
             keyTools={keyTools}
+            expiredKeyTools={expiredKeyTools}
             onRewriteKey={onRewriteKey}
             onConfigureTool={onConfigureTool}
             onToolConfigSaved={onToolConfigSaved}
@@ -803,6 +816,7 @@ function AccountKeys({
   siteId,
   username,
   keyTools,
+  expiredKeyTools,
   onRewriteKey,
   onConfigureTool,
   onToolConfigSaved,
@@ -817,7 +831,8 @@ function AccountKeys({
   /** 当前账号的用户名，「每个工具的额度上限」靠它认星芒新签的「用户名-分组」那几把。 */
   username?: string
   keyTools?: readonly KeyToolTarget[]
-  onRewriteKey?: (provider: Provider) => Promise<boolean>
+  expiredKeyTools?: readonly Provider[]
+  onRewriteKey?: (provider: Provider, options?: KeyRewriteOptions) => Promise<boolean>
   onConfigureTool?: (provider: Provider) => void
   onToolConfigSaved?: () => void
   toolConfigConfirmed?: ToolConfigConfirmation | null
@@ -887,8 +902,8 @@ function AccountKeys({
   const [removing, setRemoving] = useState<AccountKey | null>(null)
   // 撤销了工具在用的 Key、自动换新却没成：记下是哪个工具，好给一颗「重新更换」。
   // skipped = 这个工具的配置不归自动流程管（手填、来源没确认等），再换一次也还是跳过，
-  // 要给的是「前往配置」（#478）。
-  const [replaceFailed, setReplaceFailed] = useState<{ provider: Provider; skipped: boolean } | null>(null)
+  // 要给的是「前往配置」（#478）。expired = 撤销的那把已过有效期，要客户点「确认更换」才换（KEY-04）。
+  const [replaceFailed, setReplaceFailed] = useState<{ provider: Provider; skipped: boolean; expired?: boolean } | null>(null)
   // 点「前往配置」只是打开了设置窗口，用户可能取消，也可能保存失败，工具手里还是那把撤销掉的
   // Key。所以警告要等那个工具的设置真的保存、并读回之后才收起（#546）。只认点开之后
   // 新来的信号，之前留下的那次不算。
@@ -1042,24 +1057,32 @@ function AccountKeys({
       (saved) => saved && editing && editing !== 'new' ? `已保存「${saved}」` : '',
     )
   // 失败只记下工具，不把主进程的原话摆出来：这里要告诉用户的只有「点哪里」。
-  const replaceKey = async (provider: Provider): Promise<boolean> => {
+  // confirm：「确认更换」那一下。没换成时照旧停在「确认更换」，不退回「重新更换」（那颗换不了）。
+  const replaceKey = async (provider: Provider, confirm = false): Promise<boolean> => {
     let skipped = false
-    const replaced = await onRewriteKey?.(provider).catch((error: unknown) => {
+    let expired = confirm
+    const replaced = await onRewriteKey?.(provider, confirm ? { confirmExpiredReplacement: true } : undefined).catch((error: unknown) => {
       skipped = error instanceof KeyRewriteSkippedError
+      if (error instanceof Error && isKeyExpiryConfirmationFailure(error.message)) expired = true
       return false
     }) ?? false
-    setReplaceFailed(replaced ? null : { provider, skipped })
+    setReplaceFailed(replaced ? null : { provider, skipped, ...(expired && !skipped ? { expired } : {}) })
     return replaced
   }
-  const retryReplaceKey = (provider: Provider) =>
+  const retryReplaceKey = (provider: Provider, confirm = false) =>
     operation.execute(
       'replace',
       async () => {
-        if (!(await replaceKey(provider))) throw new Error(`${keyToolName(provider)} 仍未更换为新密钥，请检查网络后重试。`)
+        if (!(await replaceKey(provider, confirm))) throw new Error(`${keyToolName(provider)} 仍未更换为新密钥，请检查网络后重试。`)
         await reloadAfterWrite()
       },
       `${keyToolName(provider)} 已更换为新密钥`,
     )
+  // 撤销的那把已过有效期、等客户确认的工具（KEY-04）：这一页刚撤销的，和首页「前往确认」带过来的（上一轮写密钥停在那句）。
+  const expiryPending = onRewriteKey ? [...new Set([
+    ...(replaceFailed?.expired ? [replaceFailed.provider] : []),
+    ...(expiredKeyTools ?? []).filter((provider) => provider !== replaceFailed?.provider),
+  ])] : []
   // 一页可能好几把都停着：记下点的是哪一把，转圈只转那一颗。
   const enabling = useRef<number | null>(null)
   function enableKey(key: AccountKey) {
@@ -1181,7 +1204,28 @@ function AccountKeys({
         onSaved={() => void resource.reload()}
       />
       <ResultNotice {...operation} target={configureFailureTarget} />
-      {replaceFailed && onRewriteKey && (replaceFailed.skipped ? (
+      {expiryPending.map((provider) => (
+        <Notice
+          key={provider}
+          tone="warn"
+          title={`${keyToolName(provider)} 暂时无法使用`}
+          body="原密钥已过有效期，本次未自动更换。确认后将更换为新密钥：沿用原有额度上限，不设有效期。"
+          testId={`account-key-expiry-confirm-${provider}`}
+          actions={
+            <Button
+              size="sm"
+              icon={KeyRound}
+              loading={operation.busy === 'replace'}
+              disabled={Boolean(operation.busy)}
+              testId={`account-key-expiry-confirm-${provider}-button`}
+              onClick={() => void retryReplaceKey(provider, true)}
+            >
+              确认更换
+            </Button>
+          }
+        />
+      ))}
+      {replaceFailed && !replaceFailed.expired && onRewriteKey && (replaceFailed.skipped ? (
         <Notice
           tone="warn"
           title={`${keyToolName(replaceFailed.provider)} 仍在使用已撤销的密钥`}
@@ -1518,9 +1562,11 @@ function AccountKeys({
         <p>撤销后该密钥将立即失效且无法恢复。</p>
         {isProvider(removing?.managedProvider) && (
           <p>
-            {onRewriteKey
-              ? `${keyToolName(removing.managedProvider)} 正在使用该密钥，将立即写入新密钥，不影响使用。`
-              : `${keyToolName(removing.managedProvider)} 正在使用该密钥，撤销后将无法连接。`}
+            {!onRewriteKey
+              ? `${keyToolName(removing.managedProvider)} 正在使用该密钥，撤销后将无法连接。`
+              : keyPastExpiry(removing, Date.now())
+                ? `${keyToolName(removing.managedProvider)} 正在使用该密钥，且该密钥已过有效期。撤销后需要您确认，才会更换为不设有效期的新密钥。`
+                : `${keyToolName(removing.managedProvider)} 正在使用该密钥，将立即写入新密钥，不影响使用。`}
           </p>
         )}
         <ResultNotice error={operation.error} detail={operation.detail} />

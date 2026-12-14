@@ -2,6 +2,7 @@ import { speaksChinese, userFacingErrorMessage } from '../../business-common'
 import { presentOperationError } from '../../operation-error'
 import { tools } from '../../registry/tools'
 import { redactSecretPatterns } from '../../../../electron/redaction-patterns'
+import { inheritedKeyExpiredMessage } from '../../../../electron/account-key-quota'
 import type { ProviderId } from '../../../../electron/ipc-contract'
 import type { AccountBootstrapResult } from './account-bootstrap'
 import { isCertificateFailureText, isNetworkFailureText } from './online-resync'
@@ -33,6 +34,17 @@ export function keySyncFailureReason(message: string): string {
 /** 这条失败是不是「账号没开通这个工具」：重新同步、重新写入都救不了，只能找客服。 */
 export function isAccountNotEnabledFailure(message: string): boolean {
   return unavailableGroupPatterns.some((pattern) => pattern.test(message))
+}
+
+// 比的时候去掉句末标点：首页那句拼进横幅前会把句号去掉。
+const keyExpiryConfirmationText = inheritedKeyExpiredMessage.replace(/[。.\s]+$/, '')
+
+/**
+ * 这条失败是不是「撤销的那把已过有效期，等客户确认才换」（KEY-04）：「重新同步」「重新写入密钥」都不会换，
+ * 首页给「前往确认」，密钥页给「确认更换」。
+ */
+export function isKeyExpiryConfirmationFailure(message: string): boolean {
+  return message.includes(keyExpiryConfirmationText)
 }
 
 /**
@@ -91,6 +103,6 @@ export function resolveToolKeySyncFailure(
   if (!entry) return null
   return {
     text: result.networkBlocked ? networkBlockedNotice(result) : keySyncFailureText(toolId, entry.message),
-    retry: !isAccountNotEnabledFailure(entry.message),
+    retry: !isAccountNotEnabledFailure(entry.message) && !isKeyExpiryConfirmationFailure(entry.message),
   }
 }

@@ -18,7 +18,7 @@ import { savedAccountId } from './saved-accounts'
 import { createAccountWorkGate, type QueuedAccountWork } from './account-work-gate'
 import { accelerationBonusCode } from './acceleration-contract'
 import { managedCliKeyProfiles, providerIds } from './catalog'
-import { managedKeyQuotaExhaustedMessage } from './account-key-quota'
+import { inheritedKeyExpiredMessage, managedKeyQuotaExhaustedMessage, revokedAccountKeyMessage } from './account-key-quota'
 import { DEFAULT_CODEX_MODEL } from './cli-model-defaults'
 import { createManagedKeyReplacementStore, managedKeyReplacementUnreadableRevokeMessage, type ManagedKeyReplacementStore } from './managed-key-replacement-store'
 import { externalUrlBlockedErrorName, isExternalUrlBlockedError } from './external-url-blocked'
@@ -9207,10 +9207,63 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
         const { accountService, service } = setup(accountKey({ expiredAt: '2020-01-01T00:00:00.000Z' }), undefined, true, sourceSwitchOptions())
         await electronMocks.handlers.get('account:revoke-key')!(trustedEvent(), 7)
 
-        await expect(switchCodexToAccount()).rejects.toThrow('原密钥已到期')
+        await expect(switchCodexToAccount()).rejects.toThrow(inheritedKeyExpiredMessage)
 
         expect(accountService.provisionCliKey).not.toHaveBeenCalledWith(expect.objectContaining({ name: codex.keyName }))
         expect(service.saveConfig).not.toHaveBeenCalled()
+      })
+
+      // KEY-04（yoyo 2026-12-14「到期确认改」）：以前第一次停下就把记下的额度设置删了，再点一次「重新更换」、
+      // 首页「重新同步」或开机那一轮同步，都会悄悄签一把不限额、不设有效期的。
+      it('keeps stopping at an expired key until the customer confirms, however often it is retried', async () => {
+        const { accountService, service } = setup(accountKey({ expiredAt: '2020-01-01T00:00:00.000Z' }))
+        await electronMocks.handlers.get('account:revoke-key')!(trustedEvent(), 7)
+
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          await expect(configureCodex()).resolves.toEqual({
+            configured: [], failed: [expect.objectContaining({ provider: 'codex', message: inheritedKeyExpiredMessage })],
+          })
+        }
+        await expect(electronMocks.handlers.get('account:sync-managed-cli-keys')!(trustedEvent()))
+          .resolves.toMatchObject({ failed: [expect.objectContaining({ provider: 'codex', message: inheritedKeyExpiredMessage })] })
+
+        expect(accountService.provisionCliKey).not.toHaveBeenCalledWith(expect.objectContaining({ name: codex.keyName }))
+        expect(service.saveConfig).not.toHaveBeenCalled()
+      })
+
+      it('replaces an expired key once confirmed, keeping its cap and dropping only the expiry', async () => {
+        const { accountService, service } = setup(accountKey({ expiredAt: '2020-01-01T00:00:00.000Z' }))
+        await electronMocks.handlers.get('account:revoke-key')!(trustedEvent(), 7)
+        await expect(configureCodex()).resolves.toMatchObject({ configured: [] })
+
+        await expect(electronMocks.handlers.get('account:configure-managed-clis')!(trustedEvent(), {
+          providers: ['codex'], preferredModels: {}, intent: 'explicit', mode: 'merge', confirmExpiredReplacement: true,
+        })).resolves.toEqual({ configured: ['codex'], failed: [] })
+
+        expect(accountService.provisionCliKey).toHaveBeenCalledWith({
+          name: codex.keyName, group: codex.group, remainQuota: 5_000, unlimitedQuota: false, expiredTime: -1, fresh: true,
+        })
+        expect(service.saveConfig).toHaveBeenCalledWith(
+          expect.objectContaining({ provider: 'codex', apiKey: `sk-new-${codex.keyName}` }), false, expect.any(Function), expect.any(Object),
+        )
+        // 换好了：记下的那份删掉，之后照常签，不再停。
+        vi.mocked(accountService.provisionCliKey).mockClear()
+        await expect(configureCodex()).resolves.toEqual({ configured: ['codex'], failed: [] })
+        expect(accountService.provisionCliKey).toHaveBeenCalledWith({ name: codex.keyName, group: codex.group })
+      })
+
+      it('accepts the expiry confirmation only for one explicitly named tool in merge mode', async () => {
+        setup(accountKey({}))
+        const configure = electronMocks.handlers.get('account:configure-managed-clis')!
+        for (const input of [
+          { providers: ['codex'], preferredModels: {}, confirmExpiredReplacement: true },
+          { providers: ['codex'], preferredModels: {}, intent: 'automatic', confirmExpiredReplacement: true },
+          { providers: ['codex'], preferredModels: {}, intent: 'explicit', mode: 'reset', confirmExpiredReplacement: true },
+          { providers: ['codex'], preferredModels: {}, intent: 'explicit', confirmExpiredReplacement: 'yes' },
+          { providers: ['codex', 'claude'], preferredModels: {}, intent: 'explicit', confirmExpiredReplacement: true },
+        ]) {
+          expect(() => configure(trustedEvent(), input)).toThrow()
+        }
       })
 
       it('keeps pending key limits across a restart before switching account source', async () => {
@@ -10884,6 +10937,38 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       create.mockImplementationOnce(() => { throw new Error('配置文件超过 2048 KB 备份安全上限') })
       await expect(handler(trustedEvent(), { ...input, mode: 'reset' })).rejects.toThrow('未能先备份当前配置，本次未重置')
       expect(service.saveConfig).not.toHaveBeenCalled()
+    })
+
+    // KEY-03：「写进工具」要先取明文、再查型号，中间客户把这把撤销了，以前照样写进去。
+    it('refuses to write or list a key that was revoked while the request was still running', async () => {
+      const service = serviceStub()
+      const accountService = accountServiceStub()
+      vi.mocked(accountService.getSessionState).mockReturnValue({
+        authenticated: true,
+        account: { userId: 42, username: 'tester', group: 'default', role: 1, quota: 1_000, usedQuota: 0 },
+      })
+      vi.mocked(accountService.revealKey).mockResolvedValue('sk-selected-account-key')
+      vi.mocked(accountService.revokeKey).mockResolvedValue(undefined)
+      register(service, 'C:\\app-data\\logs', undefined, accountService)
+      const revoke = electronMocks.handlers.get('account:revoke-key')!
+      for (const channel of ['account:configure-cli-with-key', 'account:list-key-models'] as const) {
+        const keyId = channel === 'account:list-key-models' ? 89 : 88
+        vi.mocked(service.fetchAvailableModels).mockImplementationOnce(async () => {
+          await revoke(trustedEvent(), keyId)
+          return ['gpt-5.6-sol']
+        })
+        const input = channel === 'account:list-key-models' ? keyId : { provider: 'codex', keyId, model: 'gpt-5.6-sol', mode: 'merge' }
+        await expect(electronMocks.handlers.get(channel)!(trustedEvent(), input)).rejects.toThrow(revokedAccountKeyMessage)
+        // 之后再拿它来，取明文那一步就停下。
+        await expect(electronMocks.handlers.get('account:reveal-key')!(trustedEvent(), keyId)).rejects.toThrow(revokedAccountKeyMessage)
+      }
+      expect(service.saveConfig).not.toHaveBeenCalled()
+      expect(accountService.revealKey).toHaveBeenCalledTimes(2)
+      // 别的 Key 照常。
+      vi.mocked(service.fetchAvailableModels).mockResolvedValue(['gpt-5.6-sol'])
+      await expect(electronMocks.handlers.get('account:configure-cli-with-key')!(trustedEvent(), {
+        provider: 'codex', keyId: 90, model: 'gpt-5.6-sol', mode: 'merge',
+      })).resolves.toEqual({ backups: [], files: [] })
     })
 
     it('rejects stale or malformed account-key CLI configuration before writing', async () => {
