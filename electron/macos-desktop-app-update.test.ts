@@ -74,6 +74,23 @@ describe('macOS desktop app updates', () => {
     expect(readPackage).toHaveBeenCalledTimes(5)
   })
 
+  it('forgets one app when asked, so its next lookup reads the bucket again and the others stay kept', async () => {
+    const readPackage = vi.fn(async (id: DesktopBucketPackageId) => release(id, id === 'claude-macos-universal' ? '3.6556.2' : '26.1003.2'))
+    const lookup = createMacosDesktopLatestVersionLookup({ fetch: vi.fn<typeof fetch>(), now: () => 0, readPackage })
+    await lookup.latest('codexDesktop', 'arm64')
+    await lookup.latest('codexDesktop', 'x64')
+    await lookup.latest('claudeDesktop', 'arm64')
+    expect(readPackage).toHaveBeenCalledTimes(3)
+
+    lookup.forget('codexDesktop')
+    expect(await lookup.latest('codexDesktop', 'arm64')).toBe('26.1003.2')
+    expect(await lookup.latest('codexDesktop', 'x64')).toBe('26.1003.2')
+    await lookup.latest('claudeDesktop', 'arm64')
+    expect(readPackage.mock.calls.map(([id]) => id)).toEqual([
+      'codex-macos-arm64', 'codex-macos-x64', 'claude-macos-universal', 'codex-macos-arm64', 'codex-macos-x64',
+    ])
+  })
+
   it('waits for the latest version only within its budget and never fails the scan', async () => {
     await expect(withinMacosDesktopLatestVersionBudget(Promise.resolve('1.2.3'), 50)).resolves.toBe('1.2.3')
     await expect(withinMacosDesktopLatestVersionBudget(new Promise<string | null>(() => undefined), 5)).resolves.toBeNull()

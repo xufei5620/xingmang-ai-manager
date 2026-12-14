@@ -3716,6 +3716,43 @@ test('an empty wallet whose subscription could not be read is not called empty a
     await clean(page)
   } finally { await page.close() }
 })
+// #2375 B06（yoyo 12-14「Mac检查更新」）：Mac 上主进程查到 Codex 桌面端装着就直接返回，「重新安装」点了没用。
+// 那一项换成「检查更新」，点了重新检测一遍；已经有新版时卡片上就有「更新到…」，不再给这一项。Windows 不变。
+test('macOS offers 检查更新 instead of 重新安装 on the Codex desktop card', async () => {
+  const mac = await open('os=mac&allInstalled=1')
+  try {
+    await mac.getByTestId('tool-row-codexDesktop').getByRole('button', { name: '更多操作' }).click()
+    const check = mac.getByTestId('tool-codexDesktop-check-update')
+    await check.waitFor()
+    assert.equal(await check.innerText(), '检查更新')
+    assert.equal(await mac.getByTestId('tool-codexDesktop-reinstall').count(), 0)
+    const forcedScans = () => mac.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'scanSystem' && entry.args[0] === true).length)
+    const before = await forcedScans()
+    await check.click()
+    await mac.waitForFunction((count) => window.v2Test.calls.filter((entry) => entry.method === 'scanSystem' && entry.args[0] === true).length > count, before)
+    assert.equal(await mac.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'installCodexDesktop')), false)
+    await clean(mac)
+  } finally { await mac.close() }
+
+  const newer = await open('os=mac&codexMacUpdate=1')
+  try {
+    await newer.getByTestId('tool-row-codexDesktop').getByRole('button', { name: '更多操作' }).click()
+    await newer.getByTestId('tool-codexDesktop-update-menu').waitFor()
+    assert.equal(await newer.getByTestId('tool-codexDesktop-check-update').count(), 0)
+    assert.equal(await newer.getByTestId('tool-codexDesktop-reinstall').count(), 0)
+    await newer.keyboard.press('Escape')
+    await clean(newer)
+  } finally { await newer.close() }
+
+  const windows = await open('allInstalled=1')
+  try {
+    await windows.getByTestId('tool-row-codexDesktop').getByRole('button', { name: '更多操作' }).click()
+    await windows.getByTestId('tool-codexDesktop-reinstall').waitFor()
+    assert.equal(await windows.getByTestId('tool-codexDesktop-check-update').count(), 0)
+    await windows.keyboard.press('Escape')
+    await clean(windows)
+  } finally { await windows.close() }
+})
 // 第二十六批 D：系统给的英文原话（EPERM……）不再上屏，换成一句中文。
 test('an English probe failure reads as a plain Chinese sentence on the home row', async () => {
   const page = await open('detectionFailed=eperm')

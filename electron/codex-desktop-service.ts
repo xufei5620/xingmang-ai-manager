@@ -3532,6 +3532,8 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
   async function inspectCodexDesktopUpdate(forceRefresh = false): Promise<DesktopAppStatus> {
     if (forceRefresh) {
       invalidateCodexDesktopManifestCache()
+      // Mac 上新版看存储桶，那份答案记 6 小时；客户点「检查更新」（#2375 B06）就该真去问一次。
+      latestMacosDesktopVersions?.forget?.('codexDesktop')
     }
     return inspectCodexDesktop()
   }

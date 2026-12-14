@@ -761,6 +761,8 @@ window.changeKeyElsewhere = (id, patch) => {
 let activeUserId = 7
 let taskReads = 0
 let detailReads = 0
+// ?sessionsReadFailed：进页那一次（列表和上面那排数量各读一次）Claude Code 有记录没读出来，「重新读取」之后读全了。
+let sessionListReads = 0
 const nativeConfig = {
   exists: true,
   hasApiKey: true,
@@ -1391,6 +1393,8 @@ const apiMethods = {
     // 「同时搜索对话内容」：只在勾上时记一笔，别的用例看到的调用照旧；搜「没说过」时一条都不给。
     if (input?.searchContent) record('list-sessions-content', { search: input.search, searchContent: input.searchContent })
     const none = empty || Boolean(input?.searchContent && input.search === '没说过')
+    sessionListReads += 1
+    const readFailed = query.has('sessionsReadFailed') && sessionListReads <= 2
     return {
     items: none ? [] : query.has('sameFolder') ? [session, olderSameFolderSession]
       : query.has('missingFolder') ? [missingFolderSession] : [session],
@@ -1404,7 +1408,7 @@ const apiMethods = {
     },
     capabilities: {
       codex: { ...capabilities, provider: 'codex' as const },
-      claude: { ...capabilities, provider: 'claude' as const },
+      claude: { ...capabilities, provider: 'claude' as const, ...(readFailed ? { readFailed: true } : {}) },
       gemini: { ...capabilities, provider: 'gemini' as const },
       grok: { ...capabilities, provider: 'grok' as const },
     },
