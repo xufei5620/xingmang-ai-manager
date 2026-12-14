@@ -10205,6 +10205,37 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
         fs.rmSync(userHome, { recursive: true, force: true })
       }
     })
+
+    // 历史账号也能在 AI 工具里画图（#2364）以后，它的技能密钥是这个账号自己的：改密码没改成、人还登着，
+    // 不该把三个工具里的画图密钥清掉（清了没人再补，要等重启或重新登录）。
+    it('keeps a history account\'s own image Skill secret when its password change fails', async () => {
+      const userHome = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-history-password-skill-'))
+      const skillDirectory = path.join(userHome, '.agents', 'skills', 'images')
+      fs.mkdirSync(skillDirectory, { recursive: true })
+      fs.writeFileSync(path.join(skillDirectory, '.xingmang-managed.json'), '{"version":1,"files":{}}\n', 'utf8')
+      fs.writeFileSync(path.join(skillDirectory, 'SKILL.md'), '---\nname: images\n---\n', 'utf8')
+      fs.writeFileSync(path.join(skillDirectory, 'config.json'), JSON.stringify({
+        baseUrl: 'https://api.solov.cc',
+        group: 'GPT-image2',
+        apiKey: 'sk-history-image-secret-123456',
+      }, null, 2), 'utf8')
+      const sessionState = { authenticated: true, siteId: 'solov-api' as const, account: { userId: 9 } }
+      const accountService = accountServiceStub()
+      vi.mocked(accountService.getSessionState).mockImplementation(() => sessionState as never)
+      accountService.getActiveSiteId = () => 'solov-api'
+      vi.mocked(accountService.changePassword).mockRejectedValue(new Error('原密码错误'))
+      register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, undefined, {
+        xingmangAiSkill: { bundledRoot: resolveXingmangAiBundledSkillRoot(path.resolve(__dirname, '..')), userHome },
+      })
+
+      try {
+        await expect(electronMocks.handlers.get('account:change-password')!(trustedEvent(), { originalPassword: 'old-password-1', newPassword: 'new-password-2' }))
+          .rejects.toThrow('原密码错误')
+        expect(fs.readFileSync(path.join(skillDirectory, 'config.json'), 'utf8')).toContain('sk-history-image-secret-123456')
+      } finally {
+        fs.rmSync(userHome, { recursive: true, force: true })
+      }
+    })
   })
 
   describe('parseAccountChangePasswordInput (account:change-password)', () => {
