@@ -1,7 +1,6 @@
 ## 用户
 
-- 创作页与分镜视频的模型菜单不再显示分组，每个模型前显示厂商图标；谷歌的出图模型按官方名称显示为 Nano Banana 系列（如 Nano Banana 2、Nano Banana Pro）。
-- 图片生成支持谷歌新推出的 Nano Banana 3 与 Nano Banana 2.1。
+- 创作页与分镜视频的模型菜单不再显示分组，每个模型前显示厂商图标，谷歌的出图模型按官方名称显示为 Nano Banana 系列（如 Nano Banana 2、Nano Banana Pro）；创作页、画布和 AI 工具画图均可使用谷歌新推出的 Nano Banana 3 与 Nano Banana 2.1。
 
 ## 开发
 
