@@ -1512,7 +1512,7 @@ export function Home(props: HomeProps) {
           <div className="v2-home-hero-actions">{state.installJob
             ? <>{typeof state.installJob.percent === 'number' ? <div className="v2-home-hero-progress"><Progress value={state.installJob.percent} /><span>{`${Math.round(state.installJob.percent)}%`}</span></div> : <Spinner label={state.installJob.label} />}
               {state.installJob.cancellable && <Button variant="ghost" size="sm" icon={X} loading={state.installJob.cancelling} onClick={singleActivation(() => props.onCancelInstall(heroTool.id))} testId="home-hero-cancel">{state.installJob.cancelling ? '正在停止' : '取消'}</Button>}</>
-            : <Button variant="primary" icon={Download} disabled={firstScan || loading} onClick={singleActivation(() => props.onInstall(heroTool.id))} testId="home-hero-install">{`安装 ${name}`}</Button>}</div></div>
+            : <Button variant="primary" icon={Download} disabled={firstScan || loading} onClick={singleActivation(() => props.onInstall(heroTool.id))} testId="home-hero-install">{!state.manualInstall && gatedInstallLabel ? gatedInstallLabel : `安装 ${name}`}</Button>}</div></div>
       </div>
     }
     const last = (recent?.items ?? []).find((session) => session.provider === heroTool.provider && !session.archived)
