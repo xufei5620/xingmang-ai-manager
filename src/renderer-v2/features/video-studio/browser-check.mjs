@@ -937,6 +937,7 @@ test('retrying a clip that failed while the server may still be working picks th
   const { page, errors } = await openStudio()
   await writeStoryboard(page, '咖啡馆', { title: '咖啡', shots: [{ prompt: '拉花' }, { prompt: '窗外' }] })
   await page.getByTestId('video-generate-all').click()
+  assert.equal(await page.getByTestId('video-confirm-resume').count(), 0, 'nothing to pick up on a first round')
   await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
   await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 2)
   const [first, second] = await page.evaluate(() => window.videoStudioPage.pendingClips())
@@ -944,8 +945,16 @@ test('retrying a clip that failed while the server may still be working picks th
   await page.evaluate((requestId) => window.videoStudioPage.failClip(requestId, '这次的描述没通过安全审核，换个说法再试'), second.requestId)
   for (const index of [0, 1]) await page.getByTestId(`video-shot-${index}`).getByText('生成失败').waitFor()
 
+  // 两镜都还记着上一单：确认框说清会先接回、接回了不再扣费，不让人以为一律再付一次。
+  await page.getByTestId('video-generate-all').click()
+  const both = page.getByTestId('video-confirm')
+  assert.equal(await both.getByTestId('video-confirm-resume').textContent(), '其中 2 段将先接回上次已提交的任务，接回成功不再扣费。')
+  assert.equal(await both.locator('p').last().getAttribute('data-testid'), 'video-confirm-resume', 'it closes the dialog text')
+  await both.getByRole('button', { name: '取消' }).click()
+
   // 第一镜：服务端其实出好了，接回来就是，不再提交。
   await page.getByTestId('video-shot-generate-0').click()
+  assert.equal(await page.getByTestId('video-confirm-resume').textContent(), '其中 1 段将先接回上次已提交的任务，接回成功不再扣费。')
   await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
   await page.waitForFunction(() => window.videoStudioPage.pendingResumes().length === 1)
   assert.deepEqual(await studioCalls(page, 'resume'), [first.requestId])

@@ -3,7 +3,7 @@ import { assetThumbnailUrl } from '../../../../electron/asset-thumbnail'
 import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { aiVideoUnconfirmedSubmissionMessage } from '../../../../electron/ai-video-submission'
 import type { AiVideoClip } from '../../../../electron/ipc-contract'
-import { appendVideoStudioClip, assignVideoStudioShotClip, buildVideoClipRequest, canAddVideoStudioShot, createVideoStudioProjectFromClip, createVideoStudioProjectFromClips, removeVideoStudioShotClip, videoStudioUnconfirmedWarning, withoutVideoStudioBorrowed } from './project'
+import { appendVideoStudioClip, assignVideoStudioShotClip, buildVideoClipRequest, canAddVideoStudioShot, createVideoStudioProjectFromClip, createVideoStudioProjectFromClips, removeVideoStudioShotClip, videoStudioResumeCount, videoStudioResumeNote, videoStudioUnconfirmedWarning, withoutVideoStudioBorrowed } from './project'
 import { videoStudioPlanLimits } from '../../../../electron/video-studio-plan'
 import {
   addVideoStudioShot,
@@ -787,6 +787,24 @@ describe('a clip handed over from a conversation', () => {
     expect(videoStudioUnconfirmedWarning([0, 1], 2)).toMatch(/^这几段上次提交时未收到/)
     expect(videoStudioUnconfirmedWarning([1, 3], 4)).toMatch(/^其中第 2、4 段上次提交时未收到/)
     expect(videoStudioUnconfirmedWarning([0], 1)).toContain('重新生成将再次计费，可能产生重复扣费。')
+  })
+
+  it('counts the clips that will be picked back up before paying, and says so only when there are some', () => {
+    const project = planned()
+    const mixed: VideoStudioProject = {
+      ...project,
+      shots: [
+        { ...project.shots[0], status: 'failed', requestId: 'slow', error: '暂时查不到生成进度' },
+        { ...project.shots[1], clip: clip('b'), status: 'failed', requestId: 'lost', unconfirmed: true, error: aiVideoUnconfirmedSubmissionMessage },
+        { ...project.shots[2], clip: clip('c'), status: 'failed', requestId: 'slow-again', error: '暂时查不到生成进度' },
+        { id: 'shot-4', prompt: '橘猫睡着了', caption: '', status: 'idle' },
+      ],
+    }
+    // The unanswered one has no task to fetch, so it is paid for again; the idle one is new.
+    expect(videoStudioResumeCount(mixed, ['shot-1', 'shot-2', 'shot-3', 'shot-4'])).toBe(2)
+    expect(videoStudioResumeCount(mixed, ['shot-2', 'shot-4'])).toBe(0)
+    expect(videoStudioResumeNote(2)).toBe('其中 2 段将先接回上次已提交的任务，接回成功不再扣费。')
+    expect(videoStudioResumeNote(0)).toBe('')
   })
 })
 
