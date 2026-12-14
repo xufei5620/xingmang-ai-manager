@@ -1,5 +1,5 @@
 import { buildAntigravityCliArtifactUrl, type AntigravityCliPlatform, type AntigravityCliRelease } from './antigravity-cli-release'
-import { readBoundedResponseText } from './bounded-response'
+import { discardResponseBody, readBoundedResponseText } from './bounded-response'
 import {
   describeStaleDesktopBucketIndex, desktopBucketResponseTime, DesktopBucketUnavailableError, desktopPackageBucketOrigin,
   fetchDesktopBucketResource, isDesktopBucketIndexStale,
@@ -129,16 +129,17 @@ export async function readAntigravityCliBucketRelease(
   signal?: AbortSignal,
 ): Promise<AntigravityCliBucketRelease> {
   const timeout = AbortSignal.timeout(indexTimeoutMs)
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
   try {
     const response = await fetchDesktopBucketResource(antigravityCliBucketIndexUrl(platform), {
       headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal: requestSignal,
     }, fetchImplementation)
     if (response.status !== 200) {
-      await response.body?.cancel().catch(() => undefined)
+      discardResponseBody(response.body)
       throw new Error(`Antigravity 命令行清单返回 HTTP ${response.status}`)
     }
-    const release = parseAntigravityCliBucketIndex(await readBoundedResponseText(response, maximumIndexBytes, 'Antigravity 命令行清单'), platform)
+    const release = parseAntigravityCliBucketIndex(await readBoundedResponseText(response, maximumIndexBytes, 'Antigravity 命令行清单', { guard: { signal: requestSignal } }), platform)
     if (!release) throw new Error('存储桶里没有这台电脑能装的 Antigravity 命令行，或清单格式对不上')
     if (isDesktopBucketIndexStale(release.checkedAt, desktopBucketResponseTime(response))) throw new Error(describeStaleDesktopBucketIndex(release.checkedAt))
     return release

@@ -1,3 +1,5 @@
+import { discardResponseBody, requestWithAbort } from './bounded-response'
+
 export interface RedirectAllowlist {
   /**
    * Parses one URL the download is about to touch and throws unless it may: the first URL,
@@ -42,10 +44,6 @@ export interface RedirectAllowlistLanding {
 
 const redirectStatuses = new Set([301, 302, 303, 307, 308])
 
-async function discardBody(response: Response): Promise<void> {
-  await response.body?.cancel().catch(() => undefined)
-}
-
 /**
  * Follows redirects one hop at a time so that every hop is held to the allow-list (I10), and
  * says which hop answered.
@@ -73,7 +71,7 @@ export async function fetchLandingWithRedirectAllowlist(
   for (let redirects = 0; ; redirects += 1) {
     if (visited.has(current.href)) throw new Error(messages.loop ?? `${label}发生了循环重定向`)
     visited.add(current.href)
-    const response = await fetchImplementation(current.href, { ...init, redirect: 'manual' })
+    const response = await requestWithAbort(init.signal, () => fetchImplementation(current.href, { ...init, redirect: 'manual' }))
     let next: URL
     try {
       if (response.url && validate(response.url).href !== current.href) {
@@ -88,10 +86,10 @@ export async function fetchLandingWithRedirectAllowlist(
       if (!location) throw new Error(messages.missingLocation ?? `${label}重定向缺少 Location`)
       next = validate(new URL(location, current).href)
     } catch (error) {
-      await discardBody(response)
+      discardResponseBody(response.body)
       throw error
     }
-    await discardBody(response)
+    discardResponseBody(response.body)
     current = next
   }
 }

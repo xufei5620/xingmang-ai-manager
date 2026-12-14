@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { InstallationQueue, resolveInstallationQueueClaims } from './installation-queue'
 import {
   buildResumeHeaders,
   createDownloadDeadline,
@@ -361,6 +362,225 @@ describe('downloadWithResume', () => {
 
     expect(error).toBe(breakError)
     expect(requests).toHaveLength(1)
+  })
+})
+
+describe('download handoff and ownership', () => {
+  it('does not dispatch a cancelled request or a resume after a wait that ignored cancellation', async () => {
+    for (const when of ['before', 'wait']) {
+      const target = temporaryTarget()
+      const controller = new AbortController()
+      const reason = new Error('cancelled')
+      const calls: RecordedRequest[] = []
+      if (when === 'before') controller.abort(reason)
+      const result = downloadWithResume(options(target, [
+        () => fullResponse(streamOf(Buffer.from('ab')), 4),
+        () => rangeResponse(Buffer.from('abcd'), 2),
+      ], calls, {
+        signal: controller.signal,
+        wait: async () => { controller.abort(reason) },
+      }))
+      await expect(result).rejects.toBe(reason)
+      expect(calls).toHaveLength(when === 'before' ? 0 : 1)
+      expect(fs.existsSync(target)).toBe(false)
+    }
+  })
+
+  it('does not start a wait when the resume notice cancels the download', async () => {
+    const controller = new AbortController()
+    const reason = new Error('cancelled')
+    const wait = vi.fn(async () => undefined)
+    const calls: RecordedRequest[] = []
+    await expect(downloadWithResume(options(temporaryTarget(), [
+      () => fullResponse(streamOf(Buffer.from('ab')), 4),
+    ], calls, { signal: controller.signal, wait, onResume: () => controller.abort(reason) }))).rejects.toBe(reason)
+    expect(wait).not.toHaveBeenCalled()
+    expect(calls).toHaveLength(1)
+  })
+
+  it.each(['abort', 'timeout', 'late failure'])('discards a late response or failure without touching a newer file after %s', async (when) => {
+    const target = temporaryTarget()
+    const controller = new AbortController()
+    const reason = new Error('cancelled')
+    const cancel = vi.fn(async () => { throw new Error('cleanup failed') })
+    const acceptResponse = vi.fn(() => 4)
+    const onProgress = vi.fn()
+    let complete!: (response: Response) => void
+    let fail!: (error: Error) => void
+    const pending = new Promise<Response>((resolve, reject) => { complete = resolve; fail = reject })
+    const calls: RecordedRequest[] = []
+    const job = downloadWithResume(options(target, [() => pending], calls, {
+      signal: controller.signal, responseTimeoutMs: 40, acceptResponse, onProgress,
+    }))
+    if (when === 'timeout') await expect(job).rejects.toBeInstanceOf(DownloadStalledError)
+    else {
+      controller.abort(reason)
+      await expect(job).rejects.toBe(reason)
+    }
+    fs.writeFileSync(target, 'new job')
+    if (when === 'late failure') fail(new Error('too late'))
+    else complete(new Response(new ReadableStream({ cancel })))
+    await new Promise(resolve => setImmediate(resolve))
+    expect(cancel).toHaveBeenCalledTimes(when === 'late failure' ? 0 : 1)
+    expect(acceptResponse).not.toHaveBeenCalled()
+    expect(onProgress).not.toHaveBeenCalled()
+    expect(calls).toHaveLength(1)
+    expect(fs.readFileSync(target, 'utf8')).toBe('new job')
+  })
+
+  it.each(['request', 'rejected', 'declared', 'exists', 'cancelled'])('preserves an existing file and closes any unused response on %s', async (at) => {
+    const target = temporaryTarget()
+    fs.writeFileSync(target, 'TEST_CACHED')
+    const controller = new AbortController()
+    const reason = new Error('original error')
+    const cancel = vi.fn(() => { throw new Error('cleanup failed') })
+    const response = new Response(new ReadableStream({ cancel }))
+    const acceptResponse = vi.fn(() => {
+      if (at === 'rejected') throw reason
+      return at === 'declared' ? 6 : 4
+    })
+    const job = downloadWithResume(options(target, [() => {
+      if (at === 'request') throw reason
+      if (at === 'cancelled') controller.abort(reason)
+      return response
+    }], [], { signal: controller.signal, maximumBytes: 4, acceptResponse }))
+    if (at === 'exists') await expect(job).rejects.toMatchObject({ code: 'EEXIST' })
+    else if (at === 'declared') await expect(job).rejects.toThrow('安装包超过安全上限')
+    else await expect(job).rejects.toBe(reason)
+    await new Promise(resolve => setImmediate(resolve))
+    expect(fs.readFileSync(target, 'utf8')).toBe('TEST_CACHED')
+    expect(cancel).toHaveBeenCalledTimes(at === 'request' ? 0 : 1)
+    expect(acceptResponse).toHaveBeenCalledTimes(at === 'request' || at === 'cancelled' ? 0 : 1)
+    expect(response.body?.locked).toBe(false)
+  })
+
+  it.each(['cancel', 'idle', 'oversize', 'ignored range'])('frees the next queued installation before a stuck %s cleanup settles', async (scenario) => {
+    const queue = new InstallationQueue({ claimsOf: resolveInstallationQueueClaims })
+    const target = temporaryTarget()
+    const controller = new AbortController()
+    const reason = new Error('cancelled')
+    const broken = new TypeError('connection lost')
+    let release!: () => void
+    const cancel = vi.fn(() => new Promise<void>(resolve => { release = resolve }))
+    const body = new ReadableStream<Uint8Array>({
+      start(stream) {
+        if (scenario === 'oversize') stream.enqueue(Buffer.from('abcdef'))
+        if (scenario === 'cancel') stream.enqueue(Buffer.from('ab'))
+      },
+      cancel,
+    })
+    const calls: RecordedRequest[] = []
+    const request = () => fullResponse(body, 4)
+    const responses = scenario === 'ignored range'
+      ? [() => fullResponse(streamOf(Buffer.from('ab'), broken), 4), request]
+      : [request]
+    const opts = options(target, responses, calls, {
+      signal: controller.signal, maximumBytes: 4, idleTimeoutMs: 40,
+      onProgress: () => {
+        if (scenario === 'cancel') { controller.abort(reason); controller.abort(new Error('again')) }
+      },
+    })
+    const first = queue.enqueue('runtime:node', () => downloadWithResume(opts))
+    expect(queue.enqueue('runtime:node', () => downloadWithResume(opts))).toBe(first)
+    const failure = first.catch((error: unknown) => error)
+    const next = vi.fn(() => fs.writeFileSync(target, 'next', { flag: 'wx' }))
+    const second = queue.enqueue('runtime:git', next)
+    expect(queue.snapshot().pendingKeys).toEqual(['runtime:git'])
+    try {
+      await vi.waitFor(() => expect(next).toHaveBeenCalledOnce(), { interval: 5 })
+      const error = await failure
+      if (scenario === 'idle') expect(error).toBeInstanceOf(DownloadStalledError)
+      else if (scenario === 'oversize') expect(error).toEqual(new Error(opts.oversizeMessage))
+      else expect(error).toBe(scenario === 'cancel' ? reason : broken)
+      expect(body.locked).toBe(false)
+      expect(cancel).toHaveBeenCalledOnce()
+      expect(calls).toHaveLength(scenario === 'ignored range' ? 2 : 1)
+    } finally {
+      release?.()
+      await Promise.all([failure, second])
+    }
+    expect(fs.readFileSync(target, 'utf8')).toBe('next')
+  })
+
+  it('counts idle time across empty chunks without reporting progress', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const target = temporaryTarget()
+      const onProgress = vi.fn()
+      let stream!: ReadableStreamDefaultController<Uint8Array>
+      let reading!: () => void
+      const started = new Promise<void>(resolve => { reading = resolve })
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) { stream = controller },
+        pull() { reading() },
+      }, { highWaterMark: 0 })
+      const result = downloadWithResume(options(target, [() => fullResponse(body, 4)], [], {
+        idleTimeoutMs: 40, onProgress,
+      })).catch((error: unknown) => error)
+      await started
+      await vi.advanceTimersByTimeAsync(25)
+      stream.enqueue(new Uint8Array())
+      await vi.advanceTimersByTimeAsync(25)
+      if (body.locked) stream.close()
+      expect(await result).toBeInstanceOf(DownloadStalledError)
+      expect(onProgress).not.toHaveBeenCalled()
+      expect(body.locked).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('leaves a target rewritten with a different size in place on cancellation', async () => {
+    const target = temporaryTarget()
+    const controller = new AbortController()
+    const reason = new Error('cancelled')
+    const job = downloadWithResume(options(target, [() => fullResponse(streamOf(Buffer.from('abcd')), 4)], [], {
+      signal: controller.signal,
+      onProgress: () => {
+        fs.writeFileSync(target, 'next-download')
+        controller.abort(reason)
+      },
+    }))
+    await expect(job).rejects.toBe(reason)
+    expect(fs.readFileSync(target, 'utf8')).toBe('next-download')
+  })
+
+  it.each([true, false])('does not remove or report success for a replaced download path (cancelled: %s)', async (abort) => {
+    const target = temporaryTarget()
+    const controller = new AbortController()
+    const reason = new Error('cancelled')
+    const job = downloadWithResume(options(target, [() => fullResponse(streamOf(Buffer.from('abcd')), 4)], [], {
+      signal: controller.signal,
+      onProgress: () => {
+        fs.renameSync(target, target + '.old')
+        fs.writeFileSync(target, 'next')
+        if (abort) controller.abort(reason)
+      },
+    }))
+    if (abort) await expect(job).rejects.toBe(reason)
+    else await expect(job).rejects.toThrow('下载文件')
+    expect(fs.readFileSync(target, 'utf8')).toBe('next')
+  })
+
+  it.each(['direct', 'etag', 'date'])('releases every reader and reports just the bytes on disk for %s', async (mode) => {
+    const bytes = Buffer.from('abcd')
+    const target = temporaryTarget()
+    const date = 'Mon, 02 Dec 2024 22:15:00 GMT'
+    const direct = mode === 'direct'
+    const first = fullResponse(streamOf(direct ? bytes : bytes.subarray(0, 2)), 4,
+      { ETag: mode === 'date' ? 'W/"abc"' : '"abc"', 'Last-Modified': date })
+    const last = rangeResponse(bytes, 2)
+    const calls: RecordedRequest[] = []
+    const progress: number[] = []
+    const result = await downloadWithResume(options(target, [() => first, () => last], calls, {
+      maximumBytes: 4, onProgress: count => progress.push(count),
+    }))
+    expect(calls).toHaveLength(direct ? 1 : 2)
+    if (!direct) expect(calls[1].headers).toEqual({ Range: 'bytes=2-', 'If-Range': mode === 'date' ? date : '"abc"' })
+    expect(result.sha256.toString('hex')).toBe(sha256(bytes))
+    expect(progress).toEqual(direct ? [4] : [2, 4])
+    expect(fs.readFileSync(target)).toEqual(bytes)
+    expect([first.body?.locked, last.body?.locked]).toEqual([false, false])
   })
 })
 

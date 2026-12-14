@@ -271,9 +271,6 @@ async function downloadInstaller(
     if (download.size < minimumInstallerBytes) throw new Error('下载的安装包内容过小')
     if (download.total !== null && download.size !== download.total) throw new Error('安装包下载不完整')
     return { sha256: download.sha256.toString('hex'), size: download.size }
-  } catch (error) {
-    await fs.promises.rm(targetPath, { force: true }).catch(() => undefined)
-    throw error
   } finally {
     deadline.stop()
     options.signal?.removeEventListener('abort', abort)

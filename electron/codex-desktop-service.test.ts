@@ -2676,6 +2676,34 @@ describe('Codex Desktop official offline package', () => {
     return path.join(directory, 'ChatGPT-x64.msix')
   }
 
+  it('keeps a replacement placed during a failed signature inspection', async () => {
+    const destination = officialDestination()
+    const { fetchMock, requested } = officialFetch()
+    const failure = new Error('signature rejected')
+    await expect(downloadCodexDesktopOfficialPackage({
+      architecture: 'x64', destination, installedVersion: null, knownVersion: '26.930.1.0', fetchImplementation: fetchMock,
+      inspectPackage: async () => {
+        fs.renameSync(destination, destination + '.old')
+        fs.writeFileSync(destination, 'new job')
+        throw failure
+      },
+    })).rejects.toBe(failure)
+    expect(requested).toEqual([packageUrl])
+    expect(fs.readFileSync(destination, 'utf8')).toBe('new job')
+  })
+
+  it('preserves a previous file when the official download did not acquire its destination', async () => {
+    const destination = officialDestination()
+    fs.writeFileSync(destination, 'TEST_CACHED')
+    const { fetchMock, requested } = officialFetch()
+    await expect(downloadCodexDesktopOfficialPackage({
+      architecture: 'x64', destination, installedVersion: null, knownVersion: null, fetchImplementation: fetchMock,
+      inspectPackage: async () => officialMetadata('26.930.1.0'),
+    })).rejects.toMatchObject({ code: 'EEXIST' })
+    expect(requested).toEqual([manifestUrl, packageUrl])
+    expect(fs.readFileSync(destination, 'utf8')).toBe('TEST_CACHED')
+  })
+
   it('words the official download step the way the customer was told', () => {
     const storeFailed = { storeFailure: '无法连接微软商店' }
     expect(describeCodexDesktopOfficialDownload(storeFailed, '26.930.1.0', { percent: 12 }))

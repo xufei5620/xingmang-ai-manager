@@ -1,4 +1,4 @@
-import { readBoundedResponseText } from './bounded-response'
+import { discardResponseBody, readBoundedResponseText } from './bounded-response'
 import {
   describeStaleDesktopBucketIndex, desktopBucketResponseTime, DesktopBucketUnavailableError, desktopPackageBucketOrigin,
   fetchDesktopBucketResource, isDesktopBucketIndexStale,
@@ -111,16 +111,17 @@ export async function readGrokBucketRelease(
   signal?: AbortSignal,
 ): Promise<GrokBucketRelease> {
   const timeout = AbortSignal.timeout(indexTimeoutMs)
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
   try {
     const response = await fetchDesktopBucketResource(grokBucketIndexUrl(), {
       headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal: requestSignal,
     }, fetchImplementation)
     if (response.status !== 200) {
-      await response.body?.cancel().catch(() => undefined)
+      discardResponseBody(response.body)
       throw new Error(`Grok 清单返回 HTTP ${response.status}`)
     }
-    const release = parseGrokBucketIndex(await readBoundedResponseText(response, maximumIndexBytes, 'Grok 清单'), architecture, requestedVersion)
+    const release = parseGrokBucketIndex(await readBoundedResponseText(response, maximumIndexBytes, 'Grok 清单', { guard: { signal: requestSignal } }), architecture, requestedVersion)
     if (!release) throw new Error('存储桶里没有要装的这一版 Grok，或清单格式对不上')
     // 点了名的版本，桶里那一份和 xAI 的是同一个文件，清单旧了也照样能用；装最新的才看清单新不新。
     const wanted = requestedVersion?.trim()
