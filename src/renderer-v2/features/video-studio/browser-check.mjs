@@ -1571,6 +1571,28 @@ test('keeps several films side by side, switches between them and picks a waitin
 })
 
 // Phase 3 死结 ① 并发验收：A 项目出片中可自由切换到 B 项目编辑并新建 C 项目，A 在隐藏保活容器中照常收进度和结果，切回 A 毫发无损。
+// 收起的「想法」不能再被 Tab 进去：还在生成的那条视频切走时不卸下、只是不画，切回来这一块是重新挂上的，
+// 原来在 effect 里补的 inert 不会再跑。
+test('keeps a folded idea out of reach after switching away from a generating film and back', async () => {
+  const { page, errors } = await openStudio()
+  const folded = () => page.getByTestId('video-idea').locator('.video-studio-idea-collapse').evaluate((el) => el.inert)
+  await writeStoryboard(page, '咖啡馆', { title: '咖啡', shots: [{ prompt: '拉花' }] })
+  await page.getByTestId('video-generate-all').click()
+  await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
+  await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 1)
+  await page.getByTestId('video-idea-toggle').click()
+  await page.getByTestId('video-idea-summary').waitFor()
+  assert.equal(await folded(), true)
+  const [coffee] = await page.evaluate(() => window.videoStudioPage.films())
+  await page.evaluate(() => window.videoStudioPage.newFilm())
+  await page.waitForFunction(() => document.querySelector('[data-testid="video-idea-input"]')?.value === '')
+  assert.equal(await page.evaluate((id) => window.videoStudioPage.openFilm(id), coffee.id), 'opened')
+  await page.getByTestId('video-idea-summary').waitFor()
+  assert.equal(await folded(), true)
+  assert.deepEqual(errors, [])
+  await page.close()
+})
+
 test('lets you open another film or start a new one while film A generates in the background without losing A\'s progress or result', async () => {
   const { page, errors } = await openStudio()
   const films = () => page.evaluate(() => window.videoStudioPage.films())
