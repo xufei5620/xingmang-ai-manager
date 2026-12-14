@@ -621,7 +621,11 @@ export function AccountRecharge({
     setPurchase({ ...plan, renewing })
     setPurchaseMethod(purchaseMethodFor(plan, channels, short))
   }
-  const purchaseShortfall = purchase ? balancePurchaseShortfallUsd(balanceUsd, purchase) : null
+  // 「去充值差额」只给能用余额买的套餐：历史账号的套餐都不能用余额买（后台不许用余额买的套餐同理），叫客户先充值
+  // 再「用余额支付」，充完回来框里照样没有余额那一项，只能再在线付一次。
+  const purchaseShortfall = purchase && purchase.allowBalancePay && accountSupports(session, 'supportsSubscriptionBalancePurchase')
+    ? balancePurchaseShortfallUsd(balanceUsd, purchase)
+    : null
   function topupForShortfall(shortfall: number) {
     const target = shortfallTopupAmount(shortfall, topupMinimum, multiplier)
     setPurchase(null)

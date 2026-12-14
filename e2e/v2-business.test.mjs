@@ -3351,6 +3351,32 @@ test('a purchase dialog left open follows a reread plan list instead of charging
   }
 })
 
+// 余额不够买套餐时那句「可先充值至少 $x 后再用余额支付」只给能用余额买的套餐：历史账号的套餐都不能用余额买，
+// 照着充完回来框里照样没有「账号余额」那一项，只能再在线付一次（0.2.27 发版前复查）。
+test('a plan that cannot be paid from the balance never offers to top up the shortfall first', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&planShortfall=1')
+  try {
+    await page.getByRole('button', { name: '购买', exact: true }).click()
+    const purchase = page.getByRole('dialog', { name: '购买外部订阅' })
+    await purchase.getByRole('button', { name: '打开支付窗口', exact: true }).waitFor()
+    assert.equal(await purchase.getByText('账号余额', { exact: true }).count(), 0)
+    assert.equal(await purchase.getByTestId('account-subscription-topup-shortfall').count(), 0)
+    assert.equal(await purchase.getByText(/后再用余额支付/).count(), 0)
+  } finally {
+    await page.close()
+  }
+
+  const payable = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&planShortfall=1&planBalancePay=1')
+  try {
+    await payable.getByRole('button', { name: '购买', exact: true }).click()
+    const purchase = payable.getByRole('dialog', { name: '购买外部订阅' })
+    await purchase.getByText('当前余额不足，可先充值至少 $10 后再用余额支付', { exact: true }).waitFor()
+    assert.equal(await purchase.getByTestId('account-subscription-topup-shortfall').count(), 1)
+  } finally {
+    await payable.close()
+  }
+})
+
 test('a plan taken down while its purchase dialog is open cannot be bought from the stale dialog', async () => {
   const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&planBalancePay=1', (next) => next.clock.install())
   try {

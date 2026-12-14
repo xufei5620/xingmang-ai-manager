@@ -127,9 +127,11 @@ const record = (name: string, args?: unknown) => {
 const failOnce = new Set<string>()
 window.failNextRead = (read) => { failOnce.add(read) }
 // planBalancePay：那个套餐按美元标价、能用余额买（$5，余额 $10 够付）。
-let externalPlanPatch: Partial<AccountSubscriptionPlan> = query.has('planBalancePay')
-  ? { currency: 'USD', priceAmount: 5, allowBalancePay: true }
-  : {}
+// planShortfall：那个套餐按美元标价 $20，比余额 $10 贵；能不能用余额买照旧看 planBalancePay（历史账号的套餐都不能）。
+let externalPlanPatch: Partial<AccountSubscriptionPlan> = {
+  ...(query.has('planBalancePay') ? { currency: 'USD', priceAmount: 5, allowBalancePay: true } : {}),
+  ...(query.has('planShortfall') ? { currency: 'USD', priceAmount: 20 } : {}),
+}
 let externalPlanRemoved = false
 window.subscriptionPlanHarness = {
   set(patch) { externalPlanPatch = { ...externalPlanPatch, ...patch } },
