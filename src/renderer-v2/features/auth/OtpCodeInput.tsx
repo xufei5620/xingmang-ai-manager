@@ -3,6 +3,9 @@ import { normalizeEmailVerificationCode } from '../../../../electron/email-verif
 
 const otpInvisible = /[\s\u200b-\u200d\u2060\ufeff]/g
 const otpZeroWidth = /[\u200b-\u200d\u2060\ufeff]/g
+// 验证器、密码管理器复制出来的常是「123-456」：带着横杠先截 6 位就成了「123-45」，两步验证再报「请输入验证器里的 6 位数字」。
+// 两种验证码里都没有横杠，跟空白一样去掉（parseTwoFactorCode 本来也认这个写法）。
+const otpSeparators = /[-－]/g
 const otpFullWidth = /[０-９Ａ-Ｚａ-ｚ]/g
 const otpNonAlphanumeric = /[^A-Za-z0-9]+/
 
@@ -11,11 +14,11 @@ function toHalfWidth(value: string): string {
 }
 
 function cleanOtpCharacters(value: string): string {
-  return toHalfWidth(value.replace(otpInvisible, ''))
+  return toHalfWidth(value.replace(otpInvisible, '').replace(otpSeparators, ''))
 }
 
 /**
- * 清洗 6 格 OTP 输入：去掉空白（含全角空格）与零宽字符、全角字母数字换半角，
+ * 清洗 6 格 OTP 输入：去掉空白（含全角空格）、零宽字符与横杠、全角字母数字换半角，
  * 保留全部字母与数字（严守 #2334 表单 F8：绝不限制为纯数字），截断到目标长度，
  * 并在符合 6 位十六进制形态时与 normalizeEmailVerificationCode 保持同一小写规范。
  */
@@ -32,12 +35,12 @@ function pickOtpToken(text: string, length: number): string | null {
 /**
  * 从粘贴进来的整段文字里找出验证码：客户常把邮件里「验证码：3fa9c1，10 分钟内有效」整句复制过来，
  * 逐字清洗只会留下「验证码：3f」。先按标点和空白切开找正好 length 位的字母数字串（带数字的优先，
- * 免得把「Please」这种 6 个字母的词当成验证码），找不到再把空白去掉找一次（「3fa 9c1」）。
+ * 免得把「Please」这种 6 个字母的词当成验证码），找不到再把空白和横杠去掉找一次（「3fa 9c1」「123-456」）。
  * 找不到就返回 null，交给原来的逐字输入处理。
  */
 export function extractPastedOtpCode(text: string, length = 6): string | null {
   const separated = toHalfWidth(text.replace(otpZeroWidth, ''))
-  const picked = pickOtpToken(separated, length) ?? pickOtpToken(separated.replace(/\s+/g, ''), length)
+  const picked = pickOtpToken(separated, length) ?? pickOtpToken(separated.replace(/\s+/g, '').replace(otpSeparators, ''), length)
   return picked === null ? null : sanitizeOtpCode(picked, length)
 }
 
