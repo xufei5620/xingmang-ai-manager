@@ -1411,6 +1411,23 @@ test('the home Codex CLI menu leads to the phone remote page', async () => {
   } finally { await page.close() }
 })
 
+// B24：遥控页离开时不卸载，「与电脑端相同（…）」里的型号只在第一次进来时读过。在别处改了 Codex 的默认模型
+// 再回来，要显示改过的那个，不能还是旧的。
+test('the phone remote page shows the computer Codex model changed while it was hidden', async () => {
+  const page = await open()
+  try {
+    await page.getByTestId('nav-remote').click()
+    const choice = page.getByTestId('page-remote').getByTestId('settings-remote-model-choice')
+    await expect(choice.locator('option').first()).toHaveText('与电脑端相同（fixture-model）')
+    await page.getByTestId('nav-home').click()
+    await page.getByTestId('tool-row-codex').waitFor()
+    await page.evaluate(() => window.xingmang.saveConfig({ provider: 'codex', model: 'gpt-fixture-new' }))
+    await page.getByTestId('nav-remote').click()
+    await expect(choice.locator('option').first()).toHaveText('与电脑端相同（gpt-fixture-new）')
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('Codex non-GPT menu requires a detected non-GPT model before saving', async () => {
   const page = await open('clientModels=1')
   try {
