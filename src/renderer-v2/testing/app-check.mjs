@@ -4084,6 +4084,30 @@ test('the home card being installed shows plain progress, a bar once there is a 
     await clean(page)
   } finally { await page.close() }
 })
+// #2375：连点「安装」，第一下就换成了「取消」，后面几下不能落到「取消」上；单独再点一下才停。
+test('a burst of clicks on install starts it once and does not hit the cancel button that replaced it', async () => {
+  const page = await open()
+  try {
+    const row = page.getByTestId('tool-row-grok')
+    await row.getByText('未安装').waitFor()
+    const calls = () => page.evaluate(() => window.v2Test.calls
+      .filter((entry) => ['installCli', 'cancelCliInstall'].includes(entry.method)).map((entry) => [entry.method, entry.args[0]]))
+    await page.evaluate(() => window.v2Test.holdNextInstall())
+    await page.getByTestId('tool-grok-primary').click({ clickCount: 3 })
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
+    const cancel = row.getByTestId('tool-grok-cancel')
+    await cancel.dispatchEvent('click', { detail: 2 })
+    await cancel.dispatchEvent('click', { detail: 3 })
+    await expect(cancel).toHaveText('取消')
+    assert.deepEqual(await calls(), [['installCli', 'grok']])
+    await cancel.click()
+    await expect(cancel).toHaveText('正在停止')
+    assert.deepEqual(await calls(), [['installCli', 'grok'], ['cancelCliInstall', 'grok']])
+    await page.evaluate(() => window.v2Test.releaseInstall('安装已取消'))
+    await cancel.waitFor({ state: 'detached' })
+    await clean(page)
+  } finally { await page.close() }
+})
 // #1097：装到一半退出登录，主进程那边照样装完。欢迎页不能被换成未登录的首页；再登录回来，
 // 那张卡不能还停在「正在安装」、按钮全灰。
 test('an install that finishes while signed out keeps the welcome page and leaves nothing installing', async () => {
