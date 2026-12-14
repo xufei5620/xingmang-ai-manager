@@ -153,18 +153,21 @@ describe('issueCodexStartupTicketFor', () => {
 
   it('lets the sign-in loan renew once on 401 and retry', async () => {
     const answers = [jsonResponse(401, { code: 401 }), jsonResponse(200, issuedBody())]
-    const fetch = vi.fn(async () => {
+    const sentAuthorization: string[] = []
+    const renewingFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = init?.headers
+      if (headers && !Array.isArray(headers) && !(headers instanceof Headers)) sentAuthorization.push(String(headers.Authorization))
       const next = answers.shift()
       if (!next) throw new Error('unexpected request')
       return next
     })
-    const authorize = vi.fn(async <T>(call: (headers: Readonly<Record<string, string>>) => Promise<T>, rejected: (result: T) => boolean): Promise<T> => {
+    async function authorize<T>(call: (headers: Readonly<Record<string, string>>) => Promise<T>, rejected: (result: T) => boolean): Promise<T> {
       const first = await call({ Authorization: 'Bearer old' })
       return rejected(first) ? call({ Authorization: 'Bearer renewed' }) : first
-    })
+    }
 
-    await expect(issueCodexStartupTicketFor('solov-api', options({ fetch, authorize }))).resolves.toMatchObject({ siteId: 'solov-api' })
-    expect(fetch).toHaveBeenCalledTimes(2)
+    await expect(issueCodexStartupTicketFor('solov-api', options({ fetch: renewingFetch, authorize }))).resolves.toMatchObject({ siteId: 'solov-api' })
+    expect(sentAuthorization).toEqual(['Bearer old', 'Bearer renewed'])
   })
 
   it('throws a plain reason, without the sign-in or the server text, when the history service is not live', async () => {
