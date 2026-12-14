@@ -159,18 +159,27 @@ export interface CreateLibraryPaneProps {
   onBack?: () => void
 }
 
+/** 只记选中编号。改名后详情与格子读同一份数据，移出当前集合的作品不再保留旧操作入口。 */
+function useOpenedWork(items: readonly LibraryDisplayEntry[]) {
+  const [id, setId] = useState<string | null>(null)
+  const opened = id ? items.find((item) => item.assetId === id) : undefined
+  const select = useMemo(() => (item: LibraryDisplayEntry) => setId(item.assetId), [])
+  useEffect(() => { if (id && !opened) setId(null) }, [id, opened])
+  return { opened, select, close: () => setId(null) }
+}
+
 /** 右边的作品库：对话里出的图和视频、视频里的片段和成片、画布项目里生成的图和视频，按时间新的在前。 */
 export function CreateLibraryPane({ library, conversations, films, videoReady, videoFilms, canvasProjects, actions, headerLeading, onBack }: CreateLibraryPaneProps) {
   const origins = useMemo(() => buildLibraryOrigins(conversations, films), [conversations, films])
   const filmIds = useMemo(() => new Set(libraryFilmAssetIds(films)), [films])
-  const [opened, setOpened] = useState<LibraryDisplayEntry | null>(null)
+  const { opened, select, close } = useOpenedWork(library.items)
   return <div className="chat-conversation create-pane" data-testid="create-library-pane">
     <header className="chat-bar">{headerLeading}{onBack && <span className="chat-bar-back"><Button icon={ArrowLeft} variant="ghost" size="sm" aria-label="返回创作起始页" title="返回创作起始页" onClick={onBack} testId="create-library-back">返回创作</Button></span>}<strong>作品库</strong><div className="chat-bar-actions"><Button icon={FolderOpen} variant="ghost" size="sm" onClick={actions.openFolder} testId="create-library-folder">打开文件夹</Button></div></header>
     <div className="create-library">
-      <LibraryBrowser library={library} origins={origins} films={filmIds} kinds onSelect={setOpened} testId="create-library" />
+      <LibraryBrowser library={library} origins={origins} films={filmIds} kinds onSelect={select} testId="create-library" />
       <p className="create-quiet">对话、视频和画布中生成的图片、片段和成片均显示在此处。对话和视频的文件位于本机的 AI 作品文件夹，画布的文件位于各项目的工作文件夹。</p>
     </div>
-    {opened && <LibraryDetail entry={opened} origin={opened.mediaType === 'audio' ? origins.get(opened.assetId) : libraryEntryOrigin(opened, origins)} film={filmIds.has(opened.assetId)} videoReady={videoReady} videoFilms={videoFilms} canvasProjects={canvasProjects} actions={actions} onClose={() => setOpened(null)} />}
+    {opened && <LibraryDetail entry={opened} origin={opened.mediaType === 'audio' ? origins.get(opened.assetId) : libraryEntryOrigin(opened, origins)} film={filmIds.has(opened.assetId)} videoReady={videoReady} videoFilms={videoFilms} canvasProjects={canvasProjects} actions={actions} onClose={close} />}
   </div>
 }
 
@@ -269,8 +278,7 @@ export function CanvasProjectWorks({ bridge, active, projectId, conversations, f
 export function CanvasProjectWorksView({ library, conversations, films, videoReady, videoFilms, canvasProjects, actions }: Omit<CanvasProjectWorksProps, 'bridge' | 'active' | 'projectId'> & { library: CreateLibrary }) {
   const origins = useMemo(() => buildLibraryOrigins(conversations, films), [conversations, films])
   const filmIds = useMemo(() => new Set(libraryFilmAssetIds(films)), [films])
-  const [opened, setOpened] = useState<LibraryDisplayEntry | null>(null)
-  const select = useMemo(() => (entry: LibraryDisplayEntry) => setOpened(entry), [])
+  const { opened, select, close } = useOpenedWork(library.items)
   return <section className="create-canvas-works" aria-label="此项目中的作品" data-testid="create-canvas-works">
     <header><strong>此项目中的作品</strong>{library.status === 'ready' && library.total > 0 && <span data-testid="create-canvas-works-count">{library.total} 个</span>}</header>
     {library.status === 'loading' ? <Skeleton rows={2} testId="create-canvas-works-loading" />
@@ -282,7 +290,7 @@ export function CanvasProjectWorksView({ library, conversations, films, videoRea
         </div>
         {library.hasMore && <div className="create-library-more"><Button size="sm" loading={library.loadingMore} onClick={library.loadMore} testId="create-canvas-works-more">加载更多</Button></div>}
       </>}
-    {opened && <LibraryDetail entry={opened} origin={opened.mediaType === 'audio' ? origins.get(opened.assetId) : libraryEntryOrigin(opened, origins)} film={filmIds.has(opened.assetId)} originLink={false} videoReady={videoReady} videoFilms={videoFilms} canvasProjects={canvasProjects} actions={actions} onClose={() => setOpened(null)} />}
+    {opened && <LibraryDetail entry={opened} origin={opened.mediaType === 'audio' ? origins.get(opened.assetId) : libraryEntryOrigin(opened, origins)} film={filmIds.has(opened.assetId)} originLink={false} videoReady={videoReady} videoFilms={videoFilms} canvasProjects={canvasProjects} actions={actions} onClose={close} />}
   </section>
 }
 
@@ -323,7 +331,13 @@ export function LibraryPicker({ bridge, kind, limit, conversations, films, onPic
   const confirm = async () => {
     if (!selected.length || confirming) return
     setConfirming(true)
-    try { await onPick(selected.map((entry) => { const origin = libraryEntryOrigin(entry, origins); return { entry, ...(origin ? { origin } : {}) } })) }
+    try {
+      await onPick(selected.map((picked) => {
+        const entry = library.items.find((item) => item.assetId === picked.assetId) ?? picked
+        const origin = libraryEntryOrigin(entry, origins)
+        return { entry, ...(origin ? { origin } : {}) }
+      }))
+    }
     finally { if (mounted.current) setConfirming(false) }
   }
   return <Dialog open title={kind === 'image' ? '选择图片' : '选择片段'} subtitle={limit > 1 ? `最多选择 ${limit} 段，按选择顺序排列。` : undefined} width={640} onClose={onClose} busy={confirming} testId="create-library-picker"
