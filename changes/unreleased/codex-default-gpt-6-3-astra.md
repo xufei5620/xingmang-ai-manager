@@ -1,7 +1,3 @@
-## 用户
-
-- Codex 与 Codex 桌面端的默认模型更新为 GPT-6.3 Astra。
-
 ## 开发
 
 - Codex 默认型号 `gpt-6-astra` → `gpt-6.3-astra`（`cli-model-defaults.ts` 的 `DEFAULT_CODEX_MODEL`，yoyo 12-12 要的）。只管新配：
@@ -16,3 +12,4 @@
   桌面端老内核读 6.3 官方那一项不会出错。#2359 已在 0.155.0-alpha.16.3～0.177.3 八个版本上核过读名单、`codex exec` 用它拿到回复。
 - Claude Code、Claude 桌面端默认本来就是 `claude-opus-5-5`（12-12 cli-relay-probe 在 solov 用它真请求通过），Antigravity 默认本来就是
   `gemini-4-neon`（#2288），这两家没改。服务状态文件 12-04 起没写型号表，这次不用动线上。
+- 给客户看的那句并进 `cli-verified-2026-12-14.md` 的「## 用户」（0.2.27 更新说明超 60 句，yoyo 2026-12-14 回「说明并句照办」）。
