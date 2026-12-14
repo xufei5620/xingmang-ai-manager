@@ -44,6 +44,33 @@ export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<
   })
 }
 
+/** Cancellation starts synchronously. A transport's cleanup promise may never settle. */
+export function discardResponseBody(body: Pick<ReadableStream<Uint8Array>, 'cancel'> | null): void {
+  try {
+    void body?.cancel().catch(() => undefined)
+  } catch {
+    // A broken stream must not replace the original error.
+  }
+}
+
+/** Refuse work before dispatch and close a response that arrives after cancellation. */
+export async function requestWithAbort(signal: AbortSignal | null | undefined, request: () => Promise<Response>): Promise<Response> {
+  if (!signal) return request()
+  signal.throwIfAborted()
+  const pending = request()
+  try {
+    const response = await raceAbort(pending, signal)
+    signal.throwIfAborted()
+    return response
+  } catch (error) {
+    if (signal.aborted) {
+      void pending.then(late => discardResponseBody(late.body), () => undefined)
+      throw signal.reason
+    }
+    throw error
+  }
+}
+
 export async function readBoundedResponseText(
   response: Response,
   maximumBytes: number,
@@ -70,7 +97,7 @@ export async function readBoundedResponseBytes(
   const declaredLength = Number(response.headers.get('content-length'))
   if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) {
     // 不读也要关掉，不留着一条没人读的连接。
-    await response.body?.cancel().catch(() => undefined)
+    discardResponseBody(response.body)
     throw oversize()
   }
   if (!response.body) {
@@ -84,7 +111,9 @@ export async function readBoundedResponseBytes(
   let received = 0
   try {
     while (true) {
+      guard?.signal.throwIfAborted()
       const chunk = guard ? await raceAbort(reader.read(), guard.signal) : await reader.read()
+      guard?.signal.throwIfAborted()
       if (chunk.done) break
       guard?.onChunk?.()
       if (!chunk.value?.byteLength) continue
@@ -93,7 +122,7 @@ export async function readBoundedResponseBytes(
       chunks.push(Buffer.from(chunk.value))
     }
   } catch (error) {
-    await reader.cancel().catch(() => undefined)
+    discardResponseBody(reader)
     throw error
   } finally {
     reader.releaseLock()

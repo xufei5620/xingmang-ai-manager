@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { readBoundedResponseText } from './bounded-response'
+import { discardResponseBody, readBoundedResponseText, requestWithAbort } from './bounded-response'
 import {
   runCommand,
   trustedCommandEnvironment,
@@ -366,19 +366,23 @@ async function fetchJsonText(
   signal?: AbortSignal,
 ): Promise<string> {
   const controller = new AbortController()
+  signal?.throwIfAborted()
   const timeout = setTimeout(() => controller.abort(new Error('Python 发布信息查询超时')), metadataTimeoutMs)
   const abort = () => controller.abort(signal?.reason)
   signal?.addEventListener('abort', abort, { once: true })
   try {
-    const response = await fetchImplementation(url, {
+    const response = await requestWithAbort(controller.signal, () => fetchImplementation(url, {
       headers: { Accept: 'application/json' },
       redirect: 'error',
       signal: controller.signal,
-    })
-    if (!response.ok) throw new Error(`Python 官方发布接口 HTTP ${response.status}`)
-    if (response.url && response.url !== url) throw new Error('Python 发布信息重定向到了未经批准的地址')
+    }))
+    if (!response.ok || (response.url && response.url !== url)) {
+      discardResponseBody(response.body)
+      if (!response.ok) throw new Error(`Python 官方发布接口 HTTP ${response.status}`)
+      throw new Error('Python 发布信息重定向到了未经批准的地址')
+    }
     return await readBoundedResponseText(response, maximumBytes, 'Python 发布信息', {
-      oversizeMessage: 'Python 发布信息响应过大',
+      oversizeMessage: 'Python 发布信息响应过大', guard: { signal: controller.signal },
     })
   } finally {
     clearTimeout(timeout)
@@ -433,6 +437,7 @@ async function downloadInstaller(
     totalBytes: asset.fileSize,
   })
   try {
+    options.signal?.throwIfAborted()
     const download = await downloadWithResume({
       targetPath: filePath,
       maximumBytes: Math.min(asset.fileSize, maximumInstallerBytes),
@@ -442,7 +447,12 @@ async function downloadInstaller(
       request: async (headers, signal) => {
         const response = await dependencies.fetch(asset.url, { redirect: 'error', signal, headers })
         // 接着下的那一次也要落在同一个官方地址上，不接受被带去别处的续传。
-        validatePythonResponseUrl(response.url || asset.url, asset.url)
+        try {
+          validatePythonResponseUrl(response.url || asset.url, asset.url)
+        } catch (error) {
+          discardResponseBody(response.body)
+          throw error
+        }
         return response
       },
       acceptResponse: (response) => {
@@ -467,9 +477,6 @@ async function downloadInstaller(
     })
     if (download.size !== asset.fileSize) throw new Error('Python 安装包下载不完整')
     return { filePath, sha256: download.sha256.toString('hex') }
-  } catch (error) {
-    await fs.promises.rm(filePath, { force: true }).catch(() => undefined)
-    throw error
   } finally {
     deadline.stop()
     options.signal?.removeEventListener('abort', abort)
@@ -641,6 +648,7 @@ export async function installPythonRuntime(
     }
   }
 
+  options.signal?.throwIfAborted()
   const temporaryDirectory = await dependencies.createTemporaryDirectory()
   try {
     report(options, {
@@ -699,6 +707,7 @@ export async function installPythonRuntime(
       pathRefreshRequired: true,
     }
   } catch (error) {
+    options.signal?.throwIfAborted()
     failures.push(`Python 官方安装包：${errorText(error)}`)
     report(options, {
       phase: 'error',

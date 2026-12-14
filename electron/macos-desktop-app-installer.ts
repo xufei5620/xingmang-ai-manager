@@ -8,7 +8,7 @@ import {
   maximumAntigravityDesktopArtifactBytes,
   parseAntigravityDesktopFeed,
 } from './antigravity-desktop-release'
-import { readBoundedResponseText } from './bounded-response'
+import { discardResponseBody, readBoundedResponseText } from './bounded-response'
 import { CommandRunnerError, type CommandResult } from './command-runner'
 import {
   describeDesktopBucketFallback,
@@ -526,17 +526,18 @@ async function fetchRelease(
   signal: AbortSignal | undefined,
 ): Promise<MacosDesktopRelease | null> {
   const timeout = AbortSignal.timeout(feedTimeoutMs)
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
   const hops: URL[] = []
   const response = await fetchMacosDesktopResource(tool, source.feedUrl(context), {
     // GitHub 给发布页附件（SHA256SUMS 这类）的是 application/octet-stream，不按 Accept 换内容。
     headers: { Accept: source.feedFormat === 'json' ? 'application/json' : source.feedFormat === 'xml' ? 'application/xml' : '*/*' },
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    signal: requestSignal,
   }, fetchImplementation, (hop) => hops.push(hop))
   if (response.status !== 200) {
-    await response.body?.cancel().catch(() => undefined)
+    discardResponseBody(response.body)
     throw new Error(`版本信息返回 HTTP ${response.status}`)
   }
-  const text = await readBoundedResponseText(response, maximumFeedBytes, '版本信息')
+  const text = await readBoundedResponseText(response, maximumFeedBytes, '版本信息', { guard: { signal: requestSignal } })
   if (source.feedFormat !== 'json') return source.selectRelease(text, context, hops)
   let feed: unknown
   try {
@@ -1213,7 +1214,6 @@ export async function installMacosDesktopApp(options: InstallMacosDesktopAppOpti
       request: (headers, signal) => fetchMacosDesktopResource(options.tool, release.url, { headers, signal }, options.fetch),
       acceptResponse: (response) => {
         if (response.status !== 200) {
-          void response.body?.cancel().catch(() => undefined)
           throw new Error(`安装包下载返回 HTTP ${response.status}`)
         }
         const declared = Number(response.headers.get('content-length'))

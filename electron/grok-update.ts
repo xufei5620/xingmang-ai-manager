@@ -1,4 +1,4 @@
-import { readBoundedResponseBytes } from './bounded-response'
+import { discardResponseBody, readBoundedResponseBytes } from './bounded-response'
 import { fetchLandingWithRedirectAllowlist } from './redirect-allowlist-fetch'
 import { isNewerVersion } from './versions'
 
@@ -24,6 +24,8 @@ export interface GrokStableVersionResult {
 export interface GrokStableVersionFetchOptions {
   fetchImpl?: GrokVersionFetch
   timeoutMs?: number
+  /** 安装取消时终止当前请求。开机探测放弃结果用 abandonedSignal，仍允许当前请求完成。 */
+  signal?: AbortSignal
   /**
    * 置位表示这次查询的结果已经没人要了（例如整批最新版探测的预算到点了）。手里那次
    * 请求照旧跑完，它还可能给缓存留下有用的结果；但不再往备用源发新的请求——否则一次
@@ -81,13 +83,17 @@ export function resolveGrokNamedVersion(requested: string | null | undefined): s
   return wanted
 }
 
-async function readBoundedText(response: Response): Promise<string> {
+async function readBoundedText(response: Response, signal: AbortSignal): Promise<string> {
   const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
-  if (contentType !== 'text/plain') throw new Error('Grok 版本服务未返回纯文本')
   const declaredLength = response.headers.get('content-length')
-  if (declaredLength !== null && !/^\d+$/.test(declaredLength)) throw new Error('Grok 版本响应 Content-Length 无效')
+  if (!response.ok || contentType !== 'text/plain' || (declaredLength !== null && !/^\d+$/.test(declaredLength))) {
+    discardResponseBody(response.body)
+    if (!response.ok) throw new Error(`Grok 版本服务返回 HTTP ${response.status}`)
+    if (contentType !== 'text/plain') throw new Error('Grok 版本服务未返回纯文本')
+    throw new Error('Grok 版本响应 Content-Length 无效')
+  }
   const bytes = await readBoundedResponseBytes(response, maximumResponseBytes, 'Grok 版本', {
-    oversizeMessage: 'Grok 版本响应超过 1 KiB 安全上限',
+    oversizeMessage: 'Grok 版本响应超过 1 KiB 安全上限', guard: { signal },
   })
   return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
 }
@@ -103,8 +109,10 @@ async function fetchSource(
   sourceUrl: string,
   fetchImpl: GrokVersionFetch,
   timeoutMs: number,
+  cancel?: AbortSignal,
 ): Promise<GrokStableVersionResult> {
   const controller = new AbortController()
+  const signal = cancel ? AbortSignal.any([controller.signal, cancel]) : controller.signal
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
   timeout.unref?.()
   try {
@@ -113,7 +121,7 @@ async function fetchSource(
     const { response, url } = await fetchLandingWithRedirectAllowlist(sourceUrl, {
       method: 'GET',
       headers: { Accept: 'text/plain' },
-      signal: controller.signal,
+      signal,
     }, fetchImpl, {
       label: 'Grok 版本服务',
       maximumRedirects,
@@ -123,8 +131,7 @@ async function fetchSource(
         bypass: 'Grok 版本服务绕过了受限重定向策略',
       },
     })
-    if (!response.ok) throw new Error(`Grok 版本服务返回 HTTP ${response.status}`)
-    const version = parseGrokStableVersion(await readBoundedText(response))
+    const version = parseGrokStableVersion(await readBoundedText(response, signal))
     if (!version) throw new Error('Grok 版本服务返回了无效版本文本')
     return { version, sourceUrl: url.href }
   } finally {
@@ -143,8 +150,9 @@ export async function fetchGrokStableVersion(
   const errors: string[] = []
   for (const sourceUrl of grokStableVersionUrls) {
     try {
-      return await fetchSource(sourceUrl, fetchImpl, timeoutMs)
+      return await fetchSource(sourceUrl, fetchImpl, timeoutMs, options.signal)
     } catch (error) {
+      options.signal?.throwIfAborted()
       errors.push(`${new URL(sourceUrl).hostname}：${fetchErrorMessage(error)}`)
     }
     if (options.abandonedSignal?.aborted) break
