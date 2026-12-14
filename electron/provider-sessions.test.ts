@@ -1063,6 +1063,129 @@ describe('ProviderSessionsService', () => {
   })
 })
 
+// #2375 B22（yoyo 12-14「那不是应该修复这些原因吗」）：读记录时一时读不了的先自己再读，读的时候被删掉的
+// 不算出错，超过上限照常列出读到的；真读不了的才标 readFailed，交给记录页说一句。
+describe('ProviderSessionsService.list when a records folder cannot be read', () => {
+  function errnoError(code: string): NodeJS.ErrnoException {
+    return Object.assign(new Error(`${code}: fixture`), { code })
+  }
+
+  function failOpening(directory: string, code: string, times = Number.POSITIVE_INFINITY) {
+    const original = fsPromises.opendir.bind(fsPromises)
+    let left = times
+    return vi.spyOn(fsPromises, 'opendir').mockImplementation(async (target, options) => {
+      if (path.resolve(String(target)) === path.resolve(directory) && left > 0) {
+        left -= 1
+        throw errnoError(code)
+      }
+      return original(target, options)
+    })
+  }
+
+  function seedClaudeProjects(data: Fixture): void {
+    for (const project of ['project-a', 'project-b']) {
+      writeJsonLines(path.join(data.claude, project, `${project}-session.jsonl`), [{
+        type: 'user', sessionId: project, cwd: `C:/${project}`, timestamp: '2026-07-24T01:00:00.000Z',
+        message: { role: 'user', content: `${project} 的问题` },
+      }])
+    }
+  }
+
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('reads a folder again when it was busy for a moment instead of leaving its records out', async () => {
+    const data = fixture()
+    seedClaudeProjects(data)
+    const opened = failOpening(fs.realpathSync.native(path.join(data.claude, 'project-b')), 'EBUSY', 1)
+
+    const page = await service(data, codexReader([])).list({ provider: 'claude', pageSize: 100 })
+
+    expect(page.items.map((item) => item.nativeId).sort()).toEqual(['project-a', 'project-b'])
+    expect(page.capabilities.claude.readFailed).toBeFalsy()
+    expect(opened.mock.calls.filter(([target]) => String(target).endsWith('project-b')).length).toBe(2)
+  })
+
+  it('does not count a folder removed while the records are read as a failure', async () => {
+    const data = fixture()
+    seedClaudeProjects(data)
+    failOpening(fs.realpathSync.native(path.join(data.claude, 'project-b')), 'ENOENT')
+
+    const page = await service(data, codexReader([])).list({ provider: 'claude', pageSize: 100 })
+
+    expect(page.items.map((item) => item.nativeId)).toEqual(['project-a'])
+    expect(page.capabilities.claude.readFailed).toBeFalsy()
+  })
+
+  it('marks the listing incomplete when a folder stays unreadable and keeps the records it could read', async () => {
+    const data = fixture()
+    seedClaudeProjects(data)
+    failOpening(fs.realpathSync.native(path.join(data.claude, 'project-b')), 'EACCES')
+
+    const sessions = service(data, codexReader([]))
+    const page = await sessions.list({ provider: 'claude', pageSize: 100 })
+
+    expect(page.items.map((item) => item.nativeId)).toEqual(['project-a'])
+    expect(page.capabilities.claude).toMatchObject({ readable: true, readFailed: true })
+    // An incomplete sweep is not kept: 重新读取 right after reads the folders again.
+    vi.restoreAllMocks()
+    const again = await sessions.list({ provider: 'claude', pageSize: 100, reuseRecentScan: true })
+    expect(again.items).toHaveLength(2)
+    expect(again.capabilities.claude.readFailed).toBeFalsy()
+  })
+
+  it('lists the records it found when there are more files than the limit, and says the list is incomplete', async () => {
+    const data = fixture()
+    seedClaudeProjects(data)
+
+    const page = await service(data, codexReader([]), { maxFilesPerProvider: 1 }).list({ provider: 'claude', pageSize: 100 })
+
+    expect(page.items).toHaveLength(1)
+    expect(page.capabilities.claude).toMatchObject({ readable: true, readFailed: true })
+  })
+
+  it('reports a records folder the system will not open as unreadable rather than missing', async () => {
+    const data = fixture()
+    seedClaudeProjects(data)
+    const original = fsPromises.lstat.bind(fsPromises)
+    vi.spyOn(fsPromises, 'lstat').mockImplementation(async (target, options) => {
+      if (path.resolve(String(target)) === path.resolve(data.claude)) throw errnoError('EPERM')
+      return original(target, options)
+    })
+
+    const page = await service(data, codexReader([])).list({ provider: 'claude', pageSize: 100 })
+
+    expect(page.items).toEqual([])
+    expect(page.capabilities.claude.readFailed).toBe(true)
+  })
+
+  it('says nothing for a tool that simply has no records folder', async () => {
+    const data = fixture()
+    fs.rmSync(data.grok, { recursive: true, force: true })
+
+    const page = await service(data, codexReader([])).list({ provider: 'grok' })
+
+    expect(page.capabilities.grok).toMatchObject({ available: false })
+    expect(page.capabilities.grok.readFailed).toBeFalsy()
+  })
+
+  it('marks Codex records unreadable when its record list fails or its format is not understood', async () => {
+    const data = fixture()
+    const failing = codexReader()
+    vi.mocked(failing.list).mockRejectedValue(new Error('数据库已损坏'))
+    expect((await service(data, failing).list({ provider: 'codex' })).capabilities.codex.readFailed).toBe(true)
+
+    const unknown = codexReader()
+    const schema = { kind: 'codex-threads' as const, readable: false, mutationsAllowed: false, reason: '无法识别的记录格式', columns: [] }
+    vi.mocked(unknown.capabilities).mockReturnValue({ ...unknown.capabilities(), schema })
+    vi.mocked(unknown.list).mockImplementation(async () => ({
+      items: [], total: 0, page: 1, pageSize: 100, pages: 0,
+      stats: { total: 0, active: 0, archived: 0, projects: 0, tokensUsed: 0 }, schema,
+    }))
+    const page = await service(data, unknown).list({ provider: 'codex' })
+    expect(page.capabilities.codex).toMatchObject({ available: true, readable: false, readFailed: true })
+  })
+})
+
 describe('ProviderSessionsService.list recent-scan reuse (R-3)', () => {
   // One Codex sweep of up to 100 threads reads page 1 and then the total once more.
   const codexListCallsPerSweep = 2
