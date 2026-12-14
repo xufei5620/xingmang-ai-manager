@@ -832,7 +832,8 @@ export function createCanvasWindowController(
     const requestId = requiredCanvasString(requestIdInput, '画布关闭请求标识', 64)
     if (!pendingClose || pendingClose.requestId !== requestId || pendingClose.window.webContents !== event.sender || pendingClose.authorized) return false
     options.imageService.cancelSender(event.sender.id)
-    options.videoService.cancelSender(event.sender.id)
+    // 关窗框里选了停止：已经交给服务端的视频接着取回、存进本项目素材库（C4-09），跟那里的提示说的一样。
+    options.videoService.cancelSender(event.sender.id, { finishDispatched: true })
     options.canvasRuns.cancelOwner(event.sender.id)
     abortLocalExportsForSender(event.sender.id)
     return true
@@ -2142,7 +2143,7 @@ export function createCanvasWindowController(
       canvasSession.removeListener('will-download', refuseCanvasDownload)
       if (pendingClose?.window === window) finishPendingClose(pendingClose.authorized)
       options.imageService.cancelSender(senderId)
-      options.videoService.cancelSender(senderId)
+      options.videoService.cancelSender(senderId, { finishDispatched: true })
       options.canvasRuns.cancelOwner(senderId)
       abortLocalExportsForSender(senderId)
       generationAdmission.releaseOwner(senderId)

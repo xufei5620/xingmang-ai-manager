@@ -3124,7 +3124,8 @@ describe('canvas close confirmation', () => {
   })
 
   it('does not resolve success until the native window actually emits closed', async () => {
-    const controller = createCanvasWindowController(controllerOptions())
+    const options = controllerOptions()
+    const controller = createCanvasWindowController(options)
     await controller.open()
     const window = electronMocks.latestBrowserWindow!
     ;(window.close as ReturnType<typeof vi.fn>).mockImplementation(() => {})
@@ -3137,6 +3138,8 @@ describe('canvas close confirmation', () => {
     const on = window.on as ReturnType<typeof vi.fn>
     on.mock.calls.find(([event]) => event === 'closed')![1]()
     expect(await closing).toBe(true)
+    // Closing the canvas is the person's stop: paid clips go on into the project library (C4-09).
+    expect(options.videoService.cancelSender).toHaveBeenCalledWith(41, { finishDispatched: true })
   })
 
   it('routes the native X button through confirmation instead of destroying the renderer', async () => {
@@ -3186,7 +3189,7 @@ describe('canvas close confirmation', () => {
     expect(cancelTasks(trustedEvent(), requestId)).toBe(true)
     expect(options.canvasRuns.cancelOwner).toHaveBeenCalledExactlyOnceWith(41)
     expect(options.imageService.cancelSender).toHaveBeenCalledExactlyOnceWith(41)
-    expect(options.videoService.cancelSender).toHaveBeenCalledExactlyOnceWith(41)
+    expect(options.videoService.cancelSender).toHaveBeenCalledExactlyOnceWith(41, { finishDispatched: true })
     finish(trustedEvent(), requestId, false)
     expect(await closing).toBe(false)
     expect(cancelTasks(trustedEvent(), requestId)).toBe(false)
