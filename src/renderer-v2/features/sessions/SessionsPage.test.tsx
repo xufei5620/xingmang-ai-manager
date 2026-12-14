@@ -2,7 +2,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { V2Bridge } from '../../types'
-import { groupSessionsByDay, isRowInteractiveTarget, sessionDayBucket, sessionRoleLabel, SessionsPage, shouldShowSessionsFilterBar } from './SessionsPage'
+import { groupSessionsByDay, isRowInteractiveTarget, sessionDayBucket, sessionRoleLabel, SessionsPage, sessionsReadFailed, shouldShowSessionsFilterBar } from './SessionsPage'
 
 describe('SessionsPage refinements', () => {
   it('uses the shared .xm-checkbox class on the search-content toggle', () => {
@@ -79,5 +79,24 @@ describe('SessionsPage refinements', () => {
     expect(isRowInteractiveTarget(plainCell, row)).toBe(false)
     expect(isRowInteractiveTarget(row, row)).toBe(false)
     expect(isRowInteractiveTarget(null, row)).toBe(false)
+  })
+})
+
+describe('sessionsReadFailed', () => {
+  function capability(provider: 'claude' | 'codex' | 'gemini' | 'grok', readFailed?: boolean) {
+    return {
+      provider, available: true, readable: true, readonly: true, source: 'jsonl' as const, reason: '',
+      operations: { list: true, detail: true, exportMarkdown: true, archive: false, restore: false },
+      ...(readFailed === undefined ? {} : { readFailed }),
+    }
+  }
+
+  it('speaks up only when a listed tool left records unread, never for the retired Gemini', () => {
+    const all = { claude: capability('claude'), codex: capability('codex'), gemini: capability('gemini'), grok: capability('grok') }
+    expect(sessionsReadFailed(undefined)).toBe(false)
+    expect(sessionsReadFailed(all)).toBe(false)
+    expect(sessionsReadFailed({ ...all, gemini: capability('gemini', true) })).toBe(false)
+    expect(sessionsReadFailed({ ...all, claude: capability('claude', true) })).toBe(true)
+    expect(sessionsReadFailed({ ...all, codex: capability('codex', false) })).toBe(false)
   })
 })

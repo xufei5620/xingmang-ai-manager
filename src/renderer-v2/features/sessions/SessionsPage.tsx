@@ -43,7 +43,7 @@ import { calendarDaysBefore } from '../../calendar-time'
 import { isMissingWorkspace, recordResumable, recordResumeChoice, withoutRetiredSessions } from '../tools/recent-workspaces'
 import { launchDeclined, resumeSessionNotice } from '../tools/launch-notice'
 import type { V2Bridge } from '../../types'
-import type { ActiveProviderId } from '../../../../electron/catalog'
+import { isActiveProviderId, type ActiveProviderId } from '../../../../electron/catalog'
 import { isProvider, providerName, providerOptions } from '../tools/provider-options'
 import { turnActivityFiles, turnActivityHasNames, turnActivitySummary, type TurnActivity } from './turn-activity'
 import './sessions.css'
@@ -53,6 +53,7 @@ type Provider = ActiveProviderId
 type Session = Awaited<
   ReturnType<V2Bridge['listProviderSessions']>
 >['items'][number]
+type SessionCapabilities = Awaited<ReturnType<V2Bridge['listProviderSessions']>>['capabilities']
 // 记录页显示着、窗口回到前面时，离上次读不到这么久就不再读（同 useNetworkLocation 的 focusRefreshIntervalMs）。
 const recordsForegroundReloadMs = 30_000
 // 搜索框停手这么久才拿去搜（R-3，同密钥页、订单页）。
@@ -103,6 +104,14 @@ export function sessionRowMeta(session: Pick<Session, 'model' | 'messageCount' |
   ].filter(Boolean).join(' · ')
 }
 /** 列表已加载完成且确认本机一条记录也没有（未在搜索、未按工具筛选）时，收起无意义的筛选栏，避免空态显得空旷。 */
+/**
+ * 这一页列的工具里有没有记录没读出来（#2375 B22）。一时读不了的主进程已经自己再读过，到这里的是安全软件、
+ * 权限挡着，超过上限没列全，或者 Codex 的记录格式认不出来。已下线的工具不算，跟列表一样。
+ */
+export function sessionsReadFailed(capabilities: SessionCapabilities | undefined): boolean {
+  return Object.values(capabilities ?? {}).some((capability) => capability.readFailed === true && isActiveProviderId(capability.provider))
+}
+
 export function shouldShowSessionsFilterBar(state: {
   loading: boolean
   error: string
@@ -616,6 +625,25 @@ export function SessionsPage({
         onReveal={(path) => api.revealExportedFile(path)}
         target={exportTarget}
       />
+      {sessionsReadFailed(resource.data?.capabilities) && (
+        <Notice
+          tone="warn"
+          title="部分记录未能读取"
+          body={null}
+          testId="sessions-read-failed"
+          actions={
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={resource.loading}
+              onClick={() => void Promise.all([reloadList(), latestResource.reload()])}
+              testId="sessions-read-failed-retry"
+            >
+              重新读取
+            </Button>
+          }
+        />
+      )}
       <Card padding="none">
         <ListState
           page="sessions"

@@ -1694,6 +1694,31 @@ test('settings failure restores the persisted control and never announces succes
   }
 })
 
+// #2375 B22（yoyo 12-14「记录短提示」）：有记录没读出来时只说一句、给「重新读取」，读全了就不说。
+test('the records page says some records could not be read and reads them again on request', async () => {
+  const normal = await fixture('page=sessions')
+  try {
+    await normal.getByTestId('sessions-row-codex:session-1').waitFor()
+    assert.equal(await normal.getByTestId('sessions-read-failed').count(), 0)
+  } finally {
+    await normal.close()
+  }
+  const page = await fixture('page=sessions&sessionsReadFailed=1')
+  try {
+    const notice = page.getByTestId('sessions-read-failed')
+    await notice.waitFor()
+    assert.equal(await notice.locator('strong').innerText(), '部分记录未能读取')
+    // 读到的照常列出来。
+    await page.getByTestId('sessions-row-codex:session-1').waitFor()
+    const retry = page.getByTestId('sessions-read-failed-retry')
+    assert.equal(await retry.innerText(), '重新读取')
+    await retry.click()
+    await notice.waitFor({ state: 'detached' })
+  } finally {
+    await page.close()
+  }
+})
+
 test('session detail shows transcript and archives the native id after a user action', async () => {
   const page = await fixture('page=sessions')
   try {
