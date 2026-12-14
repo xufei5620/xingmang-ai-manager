@@ -1184,6 +1184,65 @@ test('draws a shot picture with AI in the shared picture dialog before paying fo
   await page.close()
 })
 
+// 分镜图画好了、扣过费、只是没下下来（C4-10「分镜图重下」）：红字下面放「重新下载」，按请求号再下一次，不再画、不再扣费。
+test('downloads a paid storyboard picture again instead of drawing and paying for it twice', async () => {
+  const { page, errors } = await openStudio()
+  await writeStoryboard(page, '新款水杯', { title: '水杯', shots: [{ prompt: '水杯在桌上' }, { prompt: '倒水' }] })
+  const dialog = page.getByTestId('video-draw-dialog')
+  await page.getByTestId('video-shot-draw-0').click()
+  await dialog.getByTestId('video-draw-ok').click()
+  await page.waitForFunction(() => window.videoStudioPage.pendingDrawings().length === 1)
+  const [drawing] = await page.evaluate(() => window.videoStudioPage.pendingDrawings())
+  await page.evaluate((requestId) => window.videoStudioPage.failDrawing(requestId, '图片已生成但下载失败，本次可能已扣费，请勿立即重复提交；请先检查网络，稍后再重新生成'), drawing.requestId)
+
+  const retry = page.getByTestId('video-shot-redownload-0')
+  const note = page.getByTestId('video-shot-redownload-note-0')
+  assert.match(await page.getByTestId('video-shot-draw-error-0').textContent(), /^图片已生成但下载失败/)
+  assert.equal(await retry.textContent(), '重新下载')
+  assert.equal(await note.textContent(), '图片仍可重新下载，不会再次产生扣费')
+
+  // 下着的时候转圈、不让再点；交出去的是画图那一次的请求号，没有再画一张。
+  await retry.click()
+  assert.equal(await retry.textContent(), '正在重新下载…')
+  assert.equal(await retry.isDisabled(), true)
+  assert.deepEqual(await studioCalls(page, 'redownload'), [drawing.requestId])
+  assert.equal((await studioCalls(page, 'image')).length, 1)
+
+  // 又没下下来：说明换成主进程那句，按钮还在。
+  await page.evaluate((requestId) => window.videoStudioPage.failRedownload(requestId, '重新下载未成功，请检查网络后重试'), drawing.requestId)
+  await page.waitForFunction(() => document.querySelector('[data-testid="video-shot-redownload-0"]')?.textContent === '重新下载')
+  assert.equal(await note.textContent(), '重新下载未成功，请检查网络后重试')
+
+  // 下成了：跟当时就下成了一样，换上这张图，红字、按钮、说明都没了。
+  await retry.click()
+  await page.evaluate(([requestId, assetId]) => window.videoStudioPage.finishRedownload(requestId, assetId), [drawing.requestId, 'd'.repeat(43)])
+  await page.getByTestId('video-shot-image-thumb-0').waitFor()
+  for (const id of ['video-shot-draw-error-0', 'video-shot-redownload-0', 'video-shot-redownload-note-0']) assert.equal(await page.getByTestId(id).count(), 0, id)
+
+  // 链接没了（超过 24 小时、换过账号）：按钮去掉，只说取不回来。
+  await page.getByTestId('video-shot-draw-1').click()
+  await dialog.getByTestId('video-draw-ok').click()
+  await page.waitForFunction(() => window.videoStudioPage.pendingDrawings().length === 1)
+  const [otherDrawing] = await page.evaluate(() => window.videoStudioPage.pendingDrawings())
+  await page.evaluate((requestId) => window.videoStudioPage.failDrawing(requestId, '图片已生成但下载失败，本次可能已扣费，请勿立即重复提交；请先检查网络，稍后再重新生成'), otherDrawing.requestId)
+  await page.getByTestId('video-shot-redownload-1').click()
+  await page.evaluate((requestId) => window.videoStudioPage.failRedownload(requestId, '下载链接已失效，无法取回该图片。如已扣费，请联系客服核对'), otherDrawing.requestId)
+  await page.waitForFunction(() => !document.querySelector('[data-testid="video-shot-redownload-1"]'))
+  assert.equal(await page.getByTestId('video-shot-redownload-note-1').textContent(), '下载链接已失效，无法取回该图片。如已扣费，请联系客服核对')
+
+  // 没画出来的别的原因，没有东西可下，不放按钮。
+  await page.getByTestId('video-shot-draw-1').click()
+  await dialog.getByTestId('video-draw-ok').click()
+  await page.waitForFunction(() => window.videoStudioPage.pendingDrawings().length === 1)
+  const [third] = await page.evaluate(() => window.videoStudioPage.pendingDrawings())
+  await page.evaluate((requestId) => window.videoStudioPage.failDrawing(requestId, '图片没画出来：描述里有不能画的内容'), third.requestId)
+  await page.getByTestId('video-shot-draw-error-1').waitFor()
+  assert.equal(await page.getByTestId('video-shot-redownload-1').count(), 0)
+  assert.equal(await page.getByTestId('video-shot-redownload-note-1').count(), 0)
+  assert.deepEqual(errors, [])
+  await page.close()
+})
+
 // 出图框里改的东西各归各处：画面只管这一张图，不写回镜头；型号、画质、分辨率和手选的尺寸记进跟对话共用的那一份，
 // 下次打开（别的镜头、重开页面）还是它；按视频画面自动挑的尺寸不记。参考图跟着请求走，换到不会改图的型号时拦住。
 test('remembers what the picture dialog chose in the settings shared with chat, sends reference pictures, and leaves the shot description alone', async () => {

@@ -273,7 +273,7 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
           onPickImage={() => void studio.pickShotImage(shot.id)} onRemoveImage={() => studio.removeShotImage(shot.id)}
           onPickLibraryImage={library ? () => void studio.pickLibraryImage(shot.id, library.pickImage) : undefined}
           onPickLibraryClip={library ? () => void studio.pickLibraryClip(shot.id, library.pickClip) : undefined} onRemoveClip={() => studio.removeShotClip(shot.id)}
-          onDraw={() => openDraw(shot.id)} onStopDrawing={() => void studio.stopDrawing(shot.id)}
+          onDraw={() => openDraw(shot.id)} onStopDrawing={() => void studio.stopDrawing(shot.id)} onRetryDownload={() => void studio.retryShotImageDownload(shot.id)}
           onTrim={(side, seconds) => studio.setShotTrim(shot.id, side, seconds)} onSeconds={(seconds) => studio.setShotSeconds(shot.id, seconds)} />)}
       </ol>
       {canAddVideoStudioShot(project) && <Button variant="ghost" icon={Plus} disabled={studio.planning || composing} onClick={studio.addShot} testId="video-shot-add">加一个镜头</Button>}
@@ -394,10 +394,10 @@ const stageNames: Record<NonNullable<VideoStudioShot['stage']>, string> = { proc
 // yoyo 2026-11-09 批的字（「画图改」）。
 const drawTip = '根据此镜头的画面描述先生成一张图片，确认后再用于生成视频；生成图片单独计费'
 
-function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, onEdit, onMove, onRemove, onGenerate, onOpen, onPickImage, onRemoveImage, onPickLibraryImage, onPickLibraryClip, onRemoveClip, onDraw, onStopDrawing, onTrim, onSeconds }: {
+function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, onEdit, onMove, onRemove, onGenerate, onOpen, onPickImage, onRemoveImage, onPickLibraryImage, onPickLibraryClip, onRemoveClip, onDraw, onStopDrawing, onRetryDownload, onTrim, onSeconds }: {
   shot: VideoStudioShot, index: number, total: number, captions: boolean, seconds: number, videoModel: string, locked: boolean
   onEdit(patch: Partial<Pick<VideoStudioShot, 'prompt' | 'caption'>>): void, onMove(offset: -1 | 1): void, onRemove(): void, onGenerate(): void, onOpen(): void
-  onPickImage(): void, onRemoveImage(): void, onDraw(): void, onStopDrawing(): void, onTrim(side: VideoStudioTrimSide, seconds: number): void, onSeconds(seconds: number): void
+  onPickImage(): void, onRemoveImage(): void, onDraw(): void, onStopDrawing(): void, onRetryDownload(): void, onTrim(side: VideoStudioTrimSide, seconds: number): void, onSeconds(seconds: number): void
   /** 「从作品库选图」「使用已有片段」：「创作」页给了作品库才有。 */
   onPickLibraryImage?: () => void, onPickLibraryClip?: () => void, onRemoveClip(): void
 }) {
@@ -407,6 +407,7 @@ function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, on
   // 这一镜用的是作品库里现成的一段（融合第 3 步）：不用生成，那一排换成「更换片段」「不使用此片段」。
   const borrowed = Boolean(shot.clip && shot.borrowed)
   const hasLibrary = Boolean(onPickLibraryImage || onPickLibraryClip)
+  const download = shot.drawDownload
   const status = shot.status === 'queued' ? <Pill tone="neutral">排队中</Pill>
     : shot.status === 'generating' ? <Pill tone="accent" dot><span className="video-studio-shiny-text">{shot.delayed ? '排队较久' : stageNames[shot.stage ?? 'processing']}{shot.progress !== undefined && shot.stage !== 'saving' ? ` ${shot.progress}%` : ''}</span></Pill>
     : shot.status === 'failed' ? <Pill tone="bad">生成失败</Pill>
@@ -469,7 +470,9 @@ function ShotRow({ shot, index, total, captions, seconds, videoModel, locked, on
           options={videoStudioTrimOptions(shot, side, seconds).map((trim) => ({ value: String(trim), label: trim ? `${trim} 秒` : '不剪' }))}
           onChange={(event) => onTrim(side, Number(event.target.value))} testId={`video-shot-trim-${side}-${index}`} />)}
       </div>
-      {shot.drawError && !drawing && <p className="video-studio-shot-error" role="alert" data-testid={`video-shot-draw-error-${index}`}>{shot.drawError}</p>}
+      {shot.drawError && !drawing && <p className="video-studio-shot-error" role="alert" data-testid={`video-shot-draw-error-${index}`}>{shot.drawError}{download?.offered && <Button size="xs" variant="ghost" icon={Download} loading={download.busy} disabled={download.busy || busy || locked} onClick={onRetryDownload} testId={`video-shot-redownload-${index}`}>{download.busy ? '正在重新下载…' : '重新下载'}</Button>}</p>}
+      {/* 字同对话页那颗「重新下载」旁边那句（C4-10「分镜图重下」）。 */}
+      {shot.drawError && !drawing && download && <p className="video-studio-shot-note" role="status" data-testid={`video-shot-redownload-note-${index}`}>{download.note ?? '图片仍可重新下载，不会再次产生扣费'}</p>}
       {shot.status === 'failed' && shot.error && <p className="video-studio-shot-error" role="alert">{shot.error}</p>}
       {shot.status === 'generating' && shot.progress !== undefined && <Progress value={shot.progress} label={`第 ${index + 1} 段生成进度`} />}
     </div>

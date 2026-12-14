@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { aiVideoUnconfirmedSubmissionMessage, isAiVideoUnconfirmedSubmission } from '../../../../electron/ai-video-submission'
 import { AI_CHAT_LIMITS } from '../../../../electron/ai-chat-protocol'
+import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { resolveMissingAiAssetMessage } from '../../../../electron/ai-asset-missing'
 import type { AiChatGroupSummary, AiVideoClip, XingmangApi } from '../../../../electron/ipc-contract'
 import { matchRelayQuotaFailureMessage, relayQuotaFailureMessages } from '../../../../electron/relay-quota-failure'
@@ -13,7 +14,7 @@ import { platformApi } from '../../platform-api'
 import { diagnosticFolderUnavailableMessage } from '../app/diagnostic-folder'
 import { inspectModel } from '../chat/api'
 import { isWindowInFront } from '../tools/install-notice'
-import { pendingChatGroups, type ChatGroupPreparation, type ChatSite } from '../chat/state'
+import { chatImageDownloadRetryFailure, pendingChatGroups, type ChatGroupPreparation, type ChatSite } from '../chat/state'
 import type { VideoStudioCatalogCache } from './catalog-cache'
 import {
   composeInVideoStudioWorker,
@@ -47,6 +48,7 @@ import {
   changeVideoStudioSettings,
   createVideoStudioId,
   finishVideoStudioShotDrawing,
+  recoverVideoStudioShotDrawing,
   isVideoStudioShotBusy,
   isVideoStudioShotDrawing,
   moveVideoStudioShot,
@@ -60,6 +62,7 @@ import {
   setVideoStudioShotSeconds,
   setVideoStudioShotTrim,
   settleVideoStudioModels,
+  setVideoStudioShotDrawDownload,
   startVideoStudioShotDrawing,
   updateVideoStudioShot,
   videoStudioComposeCaptions,
@@ -115,6 +118,7 @@ export type VideoStudioBridge = Pick<
   | 'pickVideoStudioMusic'
   | 'readVideoStudioMusic'
   | 'generateAiImage'
+  | 'retryAiImageDownload'
   | 'cancelAiChat'
 > & VideoStudioStreamBridge
 
@@ -913,6 +917,23 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
       stoppedDrawings.current.delete(requestId)
     }
   }
+  // 「重新下载」：画好了、扣过费、只是没下下来的那张，主进程照留着的链接再下一次，不发生图请求、不扣费
+  // （同对话页那颗，C4-10）。成了跟当时就下成了一样换上这张图，没成按原因换说明。
+  const retryShotImageDownload = async (id: string) => {
+    const download = projectRef.current.shots.find((item) => item.id === id)?.drawDownload
+    if (!download?.offered || download.busy) return
+    const { requestId } = download, alive = owner.capture()
+    commit((current) => setVideoStudioShotDrawDownload(current, id, requestId, { offered: true, busy: true }))
+    try {
+      const [asset] = await bridge.retryAiImageDownload(requestId)
+      if (!alive()) return
+      if (!asset) throw new Error(aiImageDownloadMessages.retryFailed)
+      commit((current) => recoverVideoStudioShotDrawing(current, id, requestId, asset.assetId), { urgent: true })
+    } catch (reason) {
+      if (!alive()) return
+      commit((current) => setVideoStudioShotDrawDownload(current, id, requestId, chatImageDownloadRetryFailure(reason)))
+    }
+  }
   // 「停止生成图片」：已经交给服务端的这一张照样扣费（出图框里说过）。主进程说已经画完、正在回的，就等它回来照常换上。
   const stopDrawing = async (id: string) => {
     const requestId = projectRef.current.shots.find((item) => item.id === id)?.drawing
@@ -966,6 +987,7 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
     selectTextModel: (model: string, group: string) => changeSettings({ textModel: model, textGroup: group }),
     setShotTrim: (id: string, side: VideoStudioTrimSide, seconds: number) => commit((current) => setVideoStudioShotTrim(current, id, side, seconds)),
     drawShotImage,
+    retryShotImageDownload,
     stopDrawing,
     editShot: (id: string, patch: Partial<Pick<VideoStudioShot, 'prompt' | 'caption'>>) => commit((current) => ({ ...updateVideoStudioShot(current, id, (shot) => ({ ...shot, ...patch })), ...(patch.caption === undefined ? {} : { exported: undefined }) })),
     moveShot: (id: string, offset: -1 | 1) => commit((current) => ({ ...moveVideoStudioShot(current, id, offset), exported: undefined })),
