@@ -18,4 +18,4 @@
 // scripts/renderer-single-copy.test.cjs 会红，提醒把它加进来。
 // 冻结的 legacy 回滚版不用这张表：它在 vite.config.ts / vitest.config.ts 里把 React 明确指到
 // tooling/legacy-renderer 那份 React 18，别往那边套。
-export const rendererSingleCopyPackages = Object.freeze(['react', 'react-dom', 'lucide-react', '@xyflow/react'])
+export const rendererSingleCopyPackages = Object.freeze(['react', 'react-dom', 'lucide-react', '@xyflow/react', 'mediabunny'])

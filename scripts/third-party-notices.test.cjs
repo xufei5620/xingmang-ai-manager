@@ -189,7 +189,7 @@ test('refuses a package list that does not match the build that will be packaged
 })
 
 test('fails when the worker or canvas half of the list was not collected', (t) => {
-  // mediabunny only lives in the video compose worker, the part Vite's own
+  // The main renderer uses mediabunny in its video worker, the part Vite's own
   // build.license does not see.
   const withoutWorker = createFixtureProject(t, { rendererPackages: ['react'] })
   assert.throws(() => collectThirdPartyEntries(withoutWorker), /视频拼片后台线程的 mediabunny 不在第三方包名单里/)
@@ -199,6 +199,16 @@ test('fails when the worker or canvas half of the list was not collected', (t) =
   const legacy = createFixtureProject(t, { rendererPackages: ['react'], renderer: 'legacy' })
   assert.doesNotThrow(() => collectThirdPartyEntries(legacy))
   assert.deepEqual(EXPECTED_PACKAGES.renderer.map((entry) => entry.name), ['react', 'mediabunny'])
+})
+
+test('credits the shared codec once for both the video worker and desktop timeline', (t) => {
+  const root = createFixtureProject(t, { canvasPackages: ['@xyflow/react', 'mediabunny'] })
+  const packages = collectThirdPartyEntries(root)
+  const entries = packages.filter(entry => entry.name === 'mediabunny')
+  assert.equal(entries.length, 1)
+  assert.deepEqual([...entries[0].usedIn].sort(), ['canvas', 'interface'])
+  const notices = buildThirdPartyNotices({ packages, extras: [] })
+  assert.match(notices, /Used in: canvas, interface\nDistributed unmodified\. Source of this exact version: https:\/\/www\.npmjs\.com\/package\/mediabunny\/v\/1\.61\.4/)
 })
 
 test('writes every entry with its version, license, source and full license text, and tells MPL recipients where the exact source is', (t) => {

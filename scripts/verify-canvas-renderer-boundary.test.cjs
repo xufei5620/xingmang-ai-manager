@@ -27,11 +27,13 @@ function sourceFiles(directory) {
 // canvas renderer source like canvas-v2/src/.
 const sourceRoots = ['src', 'shared']
   .map((name) => path.join(projectRoot, 'canvas-v2', name))
+  .concat(path.join(projectRoot, 'src/renderer-v2/features/video-studio/canvas-timeline'))
   .filter((root) => fs.existsSync(root))
 
 test('keeps the canvas renderer source free of credential-bearing request paths', () => {
   const files = sourceRoots.flatMap((root) => sourceFiles(root))
-  assert.ok(files.length > 0, 'canvas-v2/src must contain source files')
+  assert.ok(files.some(file => file.startsWith(path.join(projectRoot, 'canvas-v2', 'src') + path.sep)), 'canvas-v2/src must contain source files')
+  assert.ok(files.some(file => file.endsWith(path.join('canvas-timeline', 'codecs.ts'))), 'the desktop timeline adapter must be scanned')
   for (const file of files) {
     const content = fs.readFileSync(file, 'utf8')
     for (const pattern of forbidden) assert.doesNotMatch(content, pattern, `${path.relative(projectRoot, file)} violates the renderer boundary`)
@@ -62,4 +64,48 @@ test('keeps the built canvas renderer free of credential-bearing request paths',
     const content = fs.readFileSync(file, 'utf8')
     for (const pattern of forbidden) assert.doesNotMatch(content, pattern, `${path.relative(projectRoot, file)} violates the renderer boundary`)
   }
+})
+
+test('only the v2 timeline host can resolve the fixed desktop codec loader', async () => {
+  const { loadConfigFromFile } = await import('vite')
+  const root = path.join(projectRoot, 'canvas-v2')
+  const { config } = await loadConfigFromFile({ command: 'build', mode: 'production' }, path.join(root, 'vite.config.ts'), root, 'silent')
+  const plugin = config.plugins.find((p) => p.name === 'xingmang-canvas-v2-tokens')
+  const host = path.join(root, 'src/components/timeline/CanvasTimelineDockHost.tsx')
+  const loader = path.join(projectRoot, 'src/renderer-v2/features/video-studio/canvas-timeline/load.ts')
+  const specifier = '../../timeline/composition-binding'
+  const previous = process.env.XINGMANG_RENDERER
+  try {
+    process.env.XINGMANG_RENDERER = 'v2'
+    assert.equal(plugin.resolveId(specifier, host), loader)
+    assert.equal(plugin.resolveId(specifier, host.replaceAll('/', '\\')), loader)
+    assert.equal(plugin.resolveId(specifier, host + '?raw'), undefined)
+    assert.equal(plugin.resolveId(specifier, path.join(root, 'src/main.tsx')), undefined)
+    assert.equal(plugin.resolveId(specifier + '?raw', host), undefined)
+    process.env.XINGMANG_RENDERER = 'legacy'
+    assert.equal(plugin.resolveId(specifier, host), undefined)
+  } finally {
+    if (previous === undefined) delete process.env.XINGMANG_RENDERER
+    else process.env.XINGMANG_RENDERER = previous
+  }
+
+  // Check against the actual synced interface as soon as the kernel provides the slot.
+  // A virtual consumer keeps the synchronized tree untouched and old tags buildable.
+  if (!fs.existsSync(path.join(root, 'src/timeline/composition-binding.ts'))) return
+  const ts = require('typescript')
+  const options = {
+    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
+    noEmit: true, strict: true, skipLibCheck: true, jsx: ts.JsxEmit.ReactJSX, types: [],
+  }
+  const consumer = path.join(projectRoot, 'canvas-timeline-contract.ts')
+  const compiler = ts.createCompilerHost(options)
+  const read = compiler.readFile
+  compiler.readFile = (file) => path.resolve(file) === consumer ? [
+    "import type { LoadTimelineCodecs } from './canvas-v2/src/timeline/composition-codecs'",
+    "import { loadTimelineCodecs } from './src/renderer-v2/features/video-studio/canvas-timeline/load'",
+    'const check: LoadTimelineCodecs = loadTimelineCodecs',
+  ].join('\n') : read(file)
+  const program = ts.createProgram([consumer], options, compiler)
+  const diagnostics = ts.getPreEmitDiagnostics(program)
+  assert.equal(diagnostics.length, 0, ts.formatDiagnostics(diagnostics, compiler))
 })

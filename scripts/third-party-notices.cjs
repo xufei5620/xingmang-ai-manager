@@ -39,8 +39,8 @@ const BUNDLES = {
   canvas: { label: 'canvas', outDir: path.join('canvas-v2', 'dist'), packagedDir: 'dist-canvas' },
 }
 
-// 这几个包要是不在名单里，说明收名单那一步漏了一块，而不是它们不用了：mediabunny 只在
-// 视频拼片的后台线程里，@xyflow/react 只在画布里。真不用了就从这里删掉对应那一行。
+// 这几个包要是不在名单里，说明收名单那一步漏了一块，而不是它们不用了：主界面的 mediabunny 在视频拼片后台线程里，
+// 另有桌面画布按实际内核入口按需引入它。@xyflow/react 只在画布里。真不用了就从这里删掉对应那一行。
 const EXPECTED_PACKAGES = {
   renderer: [
     { name: 'react', why: '界面' },

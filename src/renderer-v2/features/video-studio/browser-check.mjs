@@ -1685,3 +1685,91 @@ test('saves typing in batches, and writes a clip request down at once before it 
   assert.deepEqual(errors, [])
   await page.close()
 })
+
+// 创作工坊时间轴的「导出成片」借这里同一套编解码：画布内核的合成流程加上桌面接上的那个入口，
+// 在真浏览器里剪两段、带字幕和配乐合成一遍，再解开成片量颜色、字幕和声音。
+async function openTimelineExport() {
+  const page = await browser.newPage({ viewport: { width: 800, height: 600 } })
+  const errors = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  await page.route('**/*', async (route) => { if (new URL(route.request().url()).hostname !== '127.0.0.1') return route.abort(); await route.continue() })
+  await openFixturePage(page, `${base}/e2e/canvas-timeline-export-fixture.html`,
+    (timeout) => page.waitForFunction(() => Boolean(window.timelineExportHarness && window.videoStudioHarness), null, { timeout }), { label: 'canvas timeline export fixture' })
+  return { page, errors }
+}
+
+function timelineExportScript() {
+  return async (overrides) => {
+    const studio = window.videoStudioHarness
+    const red = 'R'.repeat(43)
+    const blue = 'B'.repeat(43)
+    const music = 'M'.repeat(43)
+    const assets = [
+      { kind: 'video', assetId: red, mimeType: 'video/mp4', data: await studio.makeClip({ width: 320, height: 240, frameRate: 24, seconds: 2, color: '#ff0000', tone: { frequency: 440, channels: 2 } }) },
+      { kind: 'video', assetId: blue, mimeType: 'video/mp4', data: await studio.makeClip({ width: 240, height: 320, frameRate: 30, seconds: 1.5, color: '#0000ff' }) },
+      { kind: 'audio', assetId: music, mimeType: 'audio/wav', data: await studio.makeSong(3) },
+    ]
+    const sequence = {
+      id: 'cut', name: '剪辑', aspectRatio: '16:9', fps: 24,
+      clips: [
+        { id: 'one', label: '红色镜头', assetId: red, mediaKind: 'video', startSeconds: 0, durationSeconds: 1, trimInSeconds: 0.5, trimOutSeconds: 1.5, sourceDurationSeconds: 2, gain: 1 },
+        { id: 'two', label: '蓝色镜头', assetId: blue, mediaKind: 'video', startSeconds: 1, durationSeconds: 1, trimInSeconds: 0, trimOutSeconds: 1, sourceDurationSeconds: 1.5 },
+      ],
+      subtitles: [{ id: 'cap', text: overrides.caption ?? '星芒字幕', startSeconds: 0.25, durationSeconds: 0.5, position: 'bottom', size: 'md' }],
+      audioClips: overrides.withoutMusic ? [] : [{ id: 'music', label: '配乐', track: 'a2-music', assetId: music, startSeconds: 1, durationSeconds: 1, gain: 0.8 }],
+    }
+    const result = await window.timelineExportHarness.runExport({ sequence, assets, ...overrides.request })
+    if (!result.ok) return { ...result, inspected: null }
+    const inspected = await studio.inspect(result.data, {
+      colors: [{ time: 0.5, x: 427, y: 120 }, { time: 1.5, x: 427, y: 120 }],
+      bright: [{ time: 0.5, top: 380, bottom: 470 }, { time: 1.5, top: 380, bottom: 470 }],
+      loudness: [{ from: 0.2, to: 0.8 }, { from: 1.2, to: 1.8 }],
+    })
+    return { ...result, data: result.data.byteLength, inspected }
+  }
+}
+
+test('the workshop timeline exports trimmed shots, a caption and music as one MP4', async () => {
+  const { page, errors } = await openTimelineExport()
+  const summary = await page.evaluate(timelineExportScript(), {})
+  assert.deepEqual(errors, [])
+  assert.equal(summary.ok, true, summary.message)
+  assert.equal(summary.assetId, 'E'.repeat(43))
+  assert.deepEqual(summary.aborted, [])
+  assert.ok(['avc', 'vp9', 'av1'].includes(summary.encoding.video), summary.encoding.video)
+  assert.ok(['aac', 'opus'].includes(summary.encoding.audio), summary.encoding.audio)
+  const { inspected } = summary
+  assert.equal(inspected.width, 854)
+  assert.equal(inspected.height, 480)
+  near(inspected.videoDuration, 2, 0.1, 'video duration')
+  near(inspected.packetCount, 48, 1, 'frame count')
+  assert.ok(['aac', 'opus'].includes(inspected.audioCodec), inspected.audioCodec)
+  closeColor(inspected.colors[0], [255, 0, 0], 'the trimmed red shot')
+  closeColor(inspected.colors[1], [0, 0, 255], 'the blue shot')
+  assert.ok(inspected.bright[0] > 50, `the caption is burnt into the red shot: ${inspected.bright[0]}`)
+  assert.equal(inspected.bright[1], 0, 'the caption ends with its cue')
+  assert.ok(inspected.loudness[0] > 0.05, `the red shot keeps its own sound: ${inspected.loudness[0]}`)
+  assert.ok(inspected.loudness[1] > 0.05, `the music plays under the silent blue shot: ${inspected.loudness[1]}`)
+  for (const stage of ['准备合成', '准备写入', '确认保存']) assert.ok(summary.stages.includes(stage), `${stage} in ${summary.stages.join(', ')}`)
+  await page.close()
+})
+
+test('the workshop export shows the host message and releases the session when saving stops midway', async () => {
+  const { page, errors } = await openTimelineExport()
+  const summary = await page.evaluate(timelineExportScript(), { withoutMusic: true, request: { failWriteAt: { call: 1, message: '当前账号或画布项目已切换，请重新导出' } } })
+  assert.deepEqual(errors, [])
+  assert.equal(summary.ok, false)
+  assert.equal(summary.message, '当前账号或画布项目已切换，请重新导出')
+  assert.deepEqual(summary.aborted, ['fixture-session'])
+  await page.close()
+})
+
+test('the workshop export refuses a caption it cannot show in full before saving anything', async () => {
+  const { page, errors } = await openTimelineExport()
+  const summary = await page.evaluate(timelineExportScript(), { withoutMusic: true, caption: '星'.repeat(400) })
+  assert.deepEqual(errors, [])
+  assert.equal(summary.ok, false)
+  assert.equal(summary.message, '字幕过长，无法完整显示，请拆分字幕或缩小字号')
+  assert.ok(!summary.stages.includes('准备写入'), summary.stages.join(', '))
+  await page.close()
+})

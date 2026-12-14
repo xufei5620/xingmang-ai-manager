@@ -8,6 +8,7 @@
 |---|---|---|---|---|---|
 | React Flow | `@xyflow/react@12.11.3` | `https://github.com/xyflow/xyflow`，`packages/react` | MIT | 画布视口、节点、连线和控件 | 无上游源码复制；通过公开 API 使用 |
 | Lucide React | `lucide-react@0.468.0` | `https://github.com/lucide-icons/lucide`，`packages/lucide-react` | ISC | 画布工具栏、历史和候选操作图标 | 无上游源码复制；通过公开 API 使用 |
+| Mediabunny | `mediabunny@1.61.4` | `https://github.com/Vanilagy/mediabunny` | MPL-2.0 | 桌面时间轴按需解码、编码和分块封装 MP4，与视频工作台共用根目录依赖 | 仅用公开 API，未修改库源码，构建时随所用模块附带许可与对应源码链接 |
 | React | `react@19.2.8` / `react-dom@19.2.8` | `https://github.com/facebook/react` | MIT | 渲染器 | 无上游源码复制 |
 
 后续新增运行时依赖必须补充精确版本、仓库、子目录许可证例外和用途。直接迁移或改编上游文件时，必须额外记录 commit SHA、原路径、目标路径、版权声明和修改摘要。
