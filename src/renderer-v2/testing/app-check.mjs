@@ -5764,6 +5764,46 @@ test('a shot takes its start picture or a ready-made clip from the library', asy
   } finally { await page.close() }
 })
 
+for (const project of [false, true]) {
+  test(`library renames refresh the loaded pages and open detail in ${project ? 'a project' : 'the account'}`, async () => {
+    const page = await openCreate('library=many&canvasProjects=1&canvasWorks=many')
+    try {
+      await serveLibraryPictures(page)
+      await page.getByTestId('nav-chat').click()
+      await page.getByTestId(project ? 'create-item-canvas-fixture-canvas-poster' : 'create-library-open').click()
+      const prefix = project ? 'create-canvas-works' : 'create-library'
+      const pane = page.getByTestId(project ? prefix : 'create-library-pane')
+      await pane.getByTestId(`${prefix}-grid`).waitFor()
+      for (const wanted of project ? [33] : [48, 68]) {
+        await pane.getByTestId(`${prefix}-more`).click()
+        await pane.locator('[data-testid^="create-library-item-"]').nth(wanted - 1).waitFor()
+      }
+      const ids = await libraryTiles(pane)
+      const selected = ids.at(-1)
+      const tile = (id) => pane.getByTestId(`create-library-item-${id}`)
+      await tile(selected).click()
+      const detail = page.getByTestId('create-library-detail')
+      await detail.waitFor()
+      const rename = (id, name) => page.evaluate(([assetId, name]) => window.v2Test.renameLibraryAsset(assetId, name), [id, name])
+      // 首屏完全没变，末页原地改名，数量也没变。
+      await rename(selected, '末页新名')
+      await detail.getByRole('heading', { name: '末页新名', exact: true }).waitFor({ timeout: 4000 })
+      assert.equal(await tile(selected).getAttribute('title'), '末页新名')
+      // 连续事件涉及首屏、中间和末尾。重读后不能收掉已经展开的分页或显示旧详情。
+      await rename(ids[0], '首件新名')
+      await rename(ids[24], '中间新名')
+      await rename(selected, '末页定稿')
+      await detail.getByRole('heading', { name: '末页定稿', exact: true }).waitFor({ timeout: 4000 })
+      assert.deepEqual(await libraryTiles(pane), ids)
+      for (const [id, title] of [[ids[0], '首件新名'], [ids[24], '中间新名'], [selected, '末页定稿']]) {
+        assert.equal(await tile(id).getAttribute('aria-label'), title)
+      }
+      assert.ok((await fixtureCalls(page, 'listAiLibrary')).every(([arg]) => arg.limit <= 60))
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
 test('the library pages through a long list and keeps what was loaded when it is read again', async () => {
   const page = await openCreate('library=many&videoFilms=library&chatVideo=1')
   try {
