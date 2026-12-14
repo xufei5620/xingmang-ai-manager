@@ -836,6 +836,27 @@ test('Antigravity switches both cards to the official account from the source ch
   } finally { await page.close() }
 })
 
+// B08：首页「重新检测」要等 Antigravity 两张卡也检查完再比，比的时候也算上它们；它们变了就不能说「无变化」。
+test('the home rescan does not say nothing changed when only an Antigravity card changed', async () => {
+  const page = await open('antigravity=installed')
+  const notice = '检测完成，工具和运行环境无变化'
+  try {
+    const source = page.getByTestId('tool-row-antigravity').getByTestId('tool-antigravity-source')
+    await expect(source).toHaveText('当前账号')
+    await page.waitForFunction(() => !document.querySelector('[data-testid="home-rescan"]')?.hasAttribute('aria-busy'))
+    await page.evaluate(() => window.v2Test.setAntigravityConfigured(false))
+    await page.getByTestId('home-rescan').click()
+    await expect(source).toHaveCount(0)
+    await page.waitForFunction(() => !document.querySelector('[data-testid="home-rescan"]')?.hasAttribute('aria-busy'))
+    await page.waitForTimeout(200)
+    await assertNoToast(page, notice)
+    // 什么都没变的再点一次照样说一句，免得客户以为没点上。
+    await page.getByTestId('home-rescan').click()
+    await waitForToast(page, notice)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('opening Claude Desktop says it is preparing the program while it downloads, then opens', async () => {
   const page = await open('externalInstalled=1&externalReady=claudeDesktop&externalLaunchPending=1')
   try {

@@ -1,8 +1,18 @@
-import { useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { normalizeEmailVerificationCode } from '../../../../electron/email-verification-code'
 
 const otpInvisible = /[\s\u200b-\u200d\u2060\ufeff]/g
+const otpZeroWidth = /[\u200b-\u200d\u2060\ufeff]/g
 const otpFullWidth = /[０-９Ａ-Ｚａ-ｚ]/g
+const otpNonAlphanumeric = /[^A-Za-z0-9]+/
+
+function toHalfWidth(value: string): string {
+  return value.replace(otpFullWidth, (character) => String.fromCharCode(character.charCodeAt(0) - 0xfee0))
+}
+
+function cleanOtpCharacters(value: string): string {
+  return toHalfWidth(value.replace(otpInvisible, ''))
+}
 
 /**
  * 清洗 6 格 OTP 输入：去掉空白（含全角空格）与零宽字符、全角字母数字换半角，
@@ -10,11 +20,46 @@ const otpFullWidth = /[０-９Ａ-Ｚａ-ｚ]/g
  * 并在符合 6 位十六进制形态时与 normalizeEmailVerificationCode 保持同一小写规范。
  */
 export function sanitizeOtpCode(value: string, length = 6): string {
-  const halfWidth = value
-    .replace(otpInvisible, '')
-    .replace(otpFullWidth, (character) => String.fromCharCode(character.charCodeAt(0) - 0xfee0))
-  const trimmed = Array.from(halfWidth).slice(0, length).join('')
+  const trimmed = Array.from(cleanOtpCharacters(value)).slice(0, length).join('')
   return length === 6 ? normalizeEmailVerificationCode(trimmed) : trimmed
+}
+
+function pickOtpToken(text: string, length: number): string | null {
+  const exact = text.split(otpNonAlphanumeric).filter((token) => token.length === length)
+  return exact.find((token) => /\d/.test(token)) ?? exact[0] ?? null
+}
+
+/**
+ * 从粘贴进来的整段文字里找出验证码：客户常把邮件里「验证码：3fa9c1，10 分钟内有效」整句复制过来，
+ * 逐字清洗只会留下「验证码：3f」。先按标点和空白切开找正好 length 位的字母数字串（带数字的优先，
+ * 免得把「Please」这种 6 个字母的词当成验证码），找不到再把空白去掉找一次（「3fa 9c1」）。
+ * 找不到就返回 null，交给原来的逐字输入处理。
+ */
+export function extractPastedOtpCode(text: string, length = 6): string | null {
+  const separated = toHalfWidth(text.replace(otpZeroWidth, ''))
+  const picked = pickOtpToken(separated, length) ?? pickOtpToken(separated.replace(/\s+/g, ''), length)
+  return picked === null ? null : sanitizeOtpCode(picked, length)
+}
+
+export interface OtpInputChange {
+  value: string
+  caret: number
+}
+
+/**
+ * 算出一次输入之后框里该是什么、光标停在哪。6 格都填满时在中间再打字，原生输入框会插进去、
+ * 把最后一位挤掉（填好 3fa9c1 点第 2 格打 e 得到 3efa9c）；这时按「改这一格」处理，
+ * 把光标后面多出来的那几位换掉。没填满时照旧插入，漏打的一位还能补进去。
+ */
+export function mergeOtpInput(previous: string, raw: string, caret: number | null, length = 6): OtpInputChange {
+  const characters = Array.from(cleanOtpCharacters(raw))
+  const typedCaret = caret === null ? characters.length : Array.from(cleanOtpCharacters(raw.slice(0, caret))).length
+  const overflow = characters.length - length
+  const kept = overflow > 0 && Array.from(previous).length >= length
+    ? [...characters.slice(0, typedCaret), ...characters.slice(typedCaret + overflow)]
+    : characters
+  const value = sanitizeOtpCode(kept.join(''), length)
+  return { value, caret: Math.min(typedCaret, Array.from(value).length) }
 }
 
 /** 将验证码拆为固定长度的字符槽位数组（空槽为 ''），供 6 格独立视觉卡片渲染。 */
@@ -70,6 +115,8 @@ export function OtpCodeInput({
   const inputRef = useRef<HTMLInputElement>(null)
   const [focused, setFocused] = useState(false)
   const [selection, setSelection] = useState<{ start: number | null; end: number | null }>({ start: null, end: null })
+  // React 把新值写回输入框时光标会跳到最后；改完中间那一格要把光标放回下一格。
+  const pendingCaret = useRef<number | null>(null)
   const resolvedTestId = testId ?? id
   const slots = otpSlotCharacters(value, length)
   const activeIndex = otpActiveSlotIndex(value, selection.start, length)
@@ -77,8 +124,22 @@ export function OtpCodeInput({
   const rangeEnd = selection.end ?? rangeStart
   const hasRangeSelection = focused && !disabled && rangeEnd > rangeStart
 
+  useLayoutEffect(() => {
+    const caret = pendingCaret.current
+    pendingCaret.current = null
+    const input = inputRef.current
+    if (caret === null || !input || input.ownerDocument.activeElement !== input) return
+    if (input.selectionStart !== caret || input.selectionEnd !== caret) input.setSelectionRange(caret, caret)
+  })
+
   function syncSelection(input: HTMLInputElement) {
     setSelection({ start: input.selectionStart, end: input.selectionEnd })
+  }
+
+  function applyChange(change: OtpInputChange) {
+    onChange(change.value)
+    pendingCaret.current = change.caret
+    setSelection({ start: change.caret, end: change.caret })
   }
 
   return (
@@ -151,14 +212,13 @@ export function OtpCodeInput({
               window.requestAnimationFrame(() => syncSelection(input))
             }
           }}
-          onChange={(event) => {
-            const next = sanitizeOtpCode(event.target.value, length)
-            onChange(next)
-            const nextLength = Array.from(next).length
-            const rawCaret = event.target.selectionStart ?? nextLength
-            const nextCaret = next === event.target.value ? Math.min(rawCaret, nextLength) : nextLength
-            setSelection({ start: nextCaret, end: nextCaret })
+          onPaste={(event) => {
+            const code = extractPastedOtpCode(event.clipboardData.getData('text'), length)
+            if (code === null) return
+            event.preventDefault()
+            applyChange({ value: code, caret: Array.from(code).length })
           }}
+          onChange={(event) => applyChange(mergeOtpInput(value, event.target.value, event.target.selectionStart, length))}
         />
       </div>
       {error && <em id={`${id}-error`} className="auth-otp-error" role="alert">{error}</em>}

@@ -213,7 +213,8 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   const [homeNoticeSlot, setHomeNoticeSlot] = useState<HTMLElement | null>(null)
   const [homeNoticeRoom, setHomeNoticeRoom] = useState(2)
   // 首页「重新检测」点下去那一刻的工具和运行环境（rescanFingerprint）；null = 没在等这一轮检测。
-  const [rescanBefore, setRescanBefore] = useState<string | null>(null)
+  // antigravity：Antigravity 两张卡这一轮读完没有（pending）、读到没有（read / failed），读完才比（B08）。
+  const [rescanBefore, setRescanBefore] = useState<{ fingerprint: string | null; antigravity: 'pending' | 'read' | 'failed' } | null>(null)
   // 错误框里点了「更新 Node.js」：先问一次，确认后换完接着重做刚才失败的那一步。
   const [nodeReplace, setNodeReplace] = useState<{ retry?: () => void } | null>(null)
   const scope = sessionScope(session)
@@ -289,11 +290,11 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   })
   // 首页「重新检测」两边都检测完、都没出错，结果和点之前一样：说一句，免得以为没点上。
   useEffect(() => {
-    if (rescanBefore === null || toolbox.loading || toolbox.externalLoading) return
+    if (rescanBefore === null || rescanBefore.antigravity === 'pending' || toolbox.loading || toolbox.externalLoading) return
     setRescanBefore(null)
-    if (toolbox.error || toolbox.externalError) return
-    if (rescanFingerprint(toolbox.snapshot, toolbox.externalClients) === rescanBefore) toast.show('检测完成，工具和运行环境无变化', 'neutral')
-  }, [rescanBefore, toast, toolbox.error, toolbox.externalClients, toolbox.externalError, toolbox.externalLoading, toolbox.loading, toolbox.snapshot])
+    if (toolbox.error || toolbox.externalError || rescanBefore.antigravity === 'failed') return
+    if (rescanFingerprint(toolbox.snapshot, toolbox.externalClients, toolbox.antigravity) === rescanBefore.fingerprint) toast.show('检测完成，工具和运行环境无变化', 'neutral')
+  }, [rescanBefore, toast, toolbox.antigravity, toolbox.error, toolbox.externalClients, toolbox.externalError, toolbox.externalLoading, toolbox.loading, toolbox.snapshot])
   const {
     page, setPage, chatScope, setChatScope, chatParametersPending, setChatParametersPending, createVideoPending, setCreateVideoPending, createLibraryPending, setCreateLibraryPending, visitedPages, settingsGroup, setSettingsGroup,
     accountTab, shownAccountTab, setShownAccountTab, tutorialTopic, settingsRequest, healthRequest, feedbackRequest,
@@ -533,9 +534,11 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       externalClients={visibleExternalClients(os, toolbox.externalClients)} externalLoading={toolbox.externalLoading} externalError={toolbox.externalError} recentRevision={recentRevision}
       toolRouteStatus={session.authenticated && siteId === 'solov' ? settings?.relayToolRouteStatus : undefined}
       onScan={() => {
-        setRescanBefore(rescanFingerprint(toolbox.snapshot, toolbox.externalClients))
+        const rescan = { fingerprint: rescanFingerprint(toolbox.snapshot, toolbox.externalClients, toolbox.antigravity), antigravity: 'pending' as const }
+        setRescanBefore(rescan)
         refreshRecent(); void toolbox.refresh(true, { recheckRoutes: true }).catch(() => undefined); void toolbox.refreshExternal(true).catch(() => undefined)
-        void toolbox.refreshAntigravity()
+        // 只改这一轮的：读完之前又点了一次，那一次自己等自己的。
+        void toolbox.refreshAntigravity().then((read) => setRescanBefore((current) => current === rescan ? { ...rescan, antigravity: read ? 'read' : 'failed' } : current))
       }} onInstall={(id, version, intent) => {
         if (isMacDesktopUpdate(toolbox.snapshot, id, intent) && version) { void requestDesktopUpdate(id, version); return }
         installFromHome(id, version, intent)

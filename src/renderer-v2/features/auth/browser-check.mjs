@@ -2087,3 +2087,39 @@ test('alphanumeric 6-slot OTP supports typing, backspace, arrow navigation, past
     )
   } finally { await page.close() }
 })
+
+test('6-slot OTP overwrites the clicked slot when full and pulls the code out of a pasted sentence', async () => {
+  const page = await open('scenario=register')
+  try {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: base })
+    const otp = page.getByTestId('register-code-otp')
+    const input = page.getByTestId('register-code')
+    await otp.waitFor()
+    const slots = () => otp.locator('.auth-otp-slot').evaluateAll((nodes) => nodes.map((node) => node.textContent))
+
+    // 填满以后点第 2 格改字：换掉这一格，最后一位不能被挤掉，光标停到下一格。
+    await input.click()
+    await page.keyboard.type('3fa9c1')
+    const second = await otp.locator('.auth-otp-slot[data-slot-index="1"]').boundingBox()
+    await page.mouse.click(second.x + second.width / 2, second.y + second.height / 2)
+    await page.keyboard.type('e')
+    assert.deepEqual(await slots(), ['3', 'e', 'a', '9', 'c', '1'])
+    assert.equal(await input.inputValue(), '3ea9c1')
+    assert.equal(await otp.locator('.auth-otp-slot[data-active="true"]').getAttribute('data-slot-index'), '2')
+    await page.keyboard.type('b')
+    assert.equal(await input.inputValue(), '3eb9c1')
+
+    // 从邮件里整句复制：只取出那 6 位，原来框里的字整个换掉。
+    await page.evaluate((text) => navigator.clipboard.writeText(text), '验证码：7D2E4F，10 分钟内有效')
+    await input.focus()
+    await page.keyboard.press('ControlOrMeta+V')
+    assert.equal(await input.inputValue(), '7d2e4f')
+    assert.deepEqual(await slots(), ['7', 'd', '2', 'e', '4', 'f'])
+
+    // 不像验证码的一小段照旧逐字放进去。
+    await input.fill('')
+    await page.evaluate((text) => navigator.clipboard.writeText(text), '3fa')
+    await page.keyboard.press('ControlOrMeta+V')
+    assert.equal(await input.inputValue(), '3fa')
+  } finally { await page.close() }
+})
