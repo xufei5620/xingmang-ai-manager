@@ -93,6 +93,26 @@ describe('desktop bucket ticket requests', () => {
     expect(reply.kind).toBe('unavailable')
   })
 
+  it('judges the expiry by the service clock when the computer clock runs hours ahead', async () => {
+    // 客户电脑的钟快了 8 小时，服务发的是 6 小时的地址：按服务回答里的时间算还剩 6 小时，折成本机的钟记下。
+    const skewed = now + 8 * 3600_000
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(
+      JSON.stringify({ expiresAt: later, urls: { [key]: signedUrl(key) } }),
+      { status: 200, headers: { 'content-type': 'application/json', date: new Date(now).toUTCString() } },
+    ))
+    const reply = await requestDesktopBucketTicket({ url: desktopBucketTicketServiceUrls.xm, headers: {}, keys: [key], fetch, now: () => skewed })
+    expect(reply).toEqual({ kind: 'issued', expiresAt: skewed + 6 * 3600_000, urls: new Map([[key, signedUrl(key)]]) })
+  })
+
+  it('still refuses an expiry the service clock already passed, whatever the computer clock says', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(
+      JSON.stringify({ expiresAt: later, urls: { [key]: signedUrl(key) } }),
+      { status: 200, headers: { 'content-type': 'application/json', date: new Date(now + 7 * 3600_000).toUTCString() } },
+    ))
+    const reply = await requestDesktopBucketTicket({ url: desktopBucketTicketServiceUrls.xm, headers: {}, keys: [key], fetch, now: () => now })
+    expect(reply.kind).toBe('unavailable')
+  })
+
   it('gives up after the time limit', async () => {
     const fetch = vi.fn<typeof globalThis.fetch>((_input, init) => new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
@@ -162,6 +182,22 @@ describe('desktop bucket ticket signer', () => {
     harness.clock.current = now + 5.6 * 3600_000
     await expect(harness.signer.signedUrlFor(key, { renew: false })).resolves.toBe(signedUrl(key, 'sig-2'))
     expect(harness.fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps using the bucket on a computer whose clock runs hours ahead', async () => {
+    // 服务的钟是 now，客户电脑的钟快了 8 小时；服务发的是 6 小时的地址。
+    const harness = signerHarness((keys) => {
+      const response = issued(keys)
+      response.headers.set('date', new Date(now).toUTCString())
+      return response
+    })
+    harness.clock.current = now + 8 * 3600_000
+    await expect(harness.signer.signedUrlFor(key, { renew: false })).resolves.toBe(signedUrl(key))
+    // 本机的钟又走了 5 小时：服务那边还剩 1 小时，比 30 分钟的余量多，照旧用记着的那个。
+    harness.clock.current += 5 * 3600_000
+    await expect(harness.signer.signedUrlFor(key, { renew: false })).resolves.toBe(signedUrl(key))
+    expect(harness.fetch).toHaveBeenCalledTimes(1)
+    expect(harness.unavailable).toEqual([])
   })
 
   it('asks the history site for the history package', async () => {
