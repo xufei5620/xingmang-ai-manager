@@ -1096,7 +1096,7 @@ describe('ProviderSessionsService.list when a records folder cannot be read', ()
   it('reads a folder again when it was busy for a moment instead of leaving its records out', async () => {
     const data = fixture()
     seedClaudeProjects(data)
-    const opened = failOpening(fs.realpathSync(path.join(data.claude, 'project-b')), 'EBUSY', 1)
+    const opened = failOpening(fs.realpathSync.native(path.join(data.claude, 'project-b')), 'EBUSY', 1)
 
     const page = await service(data, codexReader([])).list({ provider: 'claude', pageSize: 100 })
 
@@ -1108,7 +1108,7 @@ describe('ProviderSessionsService.list when a records folder cannot be read', ()
   it('does not count a folder removed while the records are read as a failure', async () => {
     const data = fixture()
     seedClaudeProjects(data)
-    failOpening(fs.realpathSync(path.join(data.claude, 'project-b')), 'ENOENT')
+    failOpening(fs.realpathSync.native(path.join(data.claude, 'project-b')), 'ENOENT')
 
     const page = await service(data, codexReader([])).list({ provider: 'claude', pageSize: 100 })
 
@@ -1119,7 +1119,7 @@ describe('ProviderSessionsService.list when a records folder cannot be read', ()
   it('marks the listing incomplete when a folder stays unreadable and keeps the records it could read', async () => {
     const data = fixture()
     seedClaudeProjects(data)
-    failOpening(fs.realpathSync(path.join(data.claude, 'project-b')), 'EACCES')
+    failOpening(fs.realpathSync.native(path.join(data.claude, 'project-b')), 'EACCES')
 
     const sessions = service(data, codexReader([]))
     const page = await sessions.list({ provider: 'claude', pageSize: 100 })
