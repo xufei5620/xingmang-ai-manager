@@ -2013,6 +2013,16 @@ test('the records table puts each record on one row with tool chips that count',
     assert.deepEqual(await sessions.locator('thead th').evaluateAll((cells) => cells.map((cell) => cell.textContent)), ['标题', '工具', '项目文件夹', '最后活动', '操作'])
     const row = sessions.getByTestId('sessions-row-claude:1')
     assert.equal(await row.locator('.v2-sessions-open small').innerText(), 'fixture-model · 2 条消息')
+    // 有「继续对话」的那一行，最右边的「…」要整个露出来，表格也不该因为这一列出横向滚动条。
+    const fit = await sessions.locator('td.v2-sessions-actions').evaluateAll((cells) => cells.map((cell) => {
+      const box = cell.getBoundingClientRect()
+      const right = Math.max(...Array.from(cell.querySelectorAll('button')).map((button) => button.getBoundingClientRect().right))
+      return { resume: Boolean(cell.querySelector('[data-testid^="sessions-resume-"]')), clipped: cell.scrollWidth > cell.clientWidth || right > box.right - 1 }
+    }))
+    assert.ok(fit.some((cell) => cell.resume), 'the fixture has a row that can resume')
+    assert.deepEqual(fit.filter((cell) => cell.clipped), [])
+    const wrap = await sessions.locator('.xm-table-wrap').evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth }))
+    assert.ok(wrap.scroll <= wrap.client, `the records table fits without a sideways scrollbar (${wrap.scroll} > ${wrap.client})`)
     assert.equal(await row.locator('td').nth(1).innerText(), 'Claude Code')
     // 工具按钮带数：全部 = Claude Code 3 + Codex 1；下线的 Gemini CLI 不算、也不出按钮。
     await page.waitForFunction(() => document.querySelector('[data-testid="sessions-tool-all"] .xm-chip-count')?.textContent === '4')
