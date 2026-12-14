@@ -17,6 +17,7 @@
  */
 import path from 'node:path'
 import { isRecord } from './input-guards'
+import type { PackageSite } from './package-site'
 import { ensureSafeDataDirectory, readSafeUtf8FileSync, writeAtomicSafeUtf8File } from './safe-local-data'
 import { parseReleaseGuard, type ReleaseGuard } from './service-status'
 
@@ -30,26 +31,38 @@ export interface ReleaseGuardStore {
   write(guard: ReleaseGuard): Promise<void>
 }
 
-export function parseStoredReleaseGuard(content: string): ReleaseGuard | null {
+/**
+ * 两套包（package-site.ts）各读各站的状态文件，撤回名单和放量也各发各的，可本机这份记录两套共用一个文件。
+ * 历史账号的客户先被自动升到星芒站那套、再换装历史站那套，开机读到的是星芒站那份：比自己站的新（星芒站后来
+ * 单独放量、单独撤回过），历史站那套就一直拿星芒站的撤回名单和放量用。所以记下是哪一站的，不是本站的当没记过。
+ * 0.2.27 以前只有星芒站那套，没写的算星芒站；星芒站那套照旧不写这一项，文件跟以前逐字一样。
+ */
+function storedSite(value: Record<string, unknown>): PackageSite | null {
+  if (value.site === undefined) return 'xm'
+  return value.site === 'xm' || value.site === 'api' ? value.site : null
+}
+
+export function parseStoredReleaseGuard(content: string, site: PackageSite = 'xm'): ReleaseGuard | null {
   let value: unknown
   try {
     value = JSON.parse(content)
   } catch {
     return null
   }
-  if (!isRecord(value) || value.version !== 1) return null
+  if (!isRecord(value) || value.version !== 1 || storedSite(value) !== site) return null
   return parseReleaseGuard(value)
 }
 
-export function createReleaseGuardStore(options: { filePath: string }): ReleaseGuardStore {
+export function createReleaseGuardStore(options: { filePath: string; site?: PackageSite }): ReleaseGuardStore {
   if (!path.isAbsolute(options.filePath)) throw new Error('撤回与放量记录必须使用绝对路径。')
+  const site = options.site ?? 'xm'
   // 写入串行化：前后两次读成功挨得很近时，落盘的必须是后读到的那份。
   let queue: Promise<void> = Promise.resolve()
   return {
     read() {
       try {
         const content = readSafeUtf8FileSync(options.filePath, storeLabel, maxStoreBytes)
-        return content === null ? null : parseStoredReleaseGuard(content)
+        return content === null ? null : parseStoredReleaseGuard(content, site)
       } catch {
         return null
       }
@@ -60,6 +73,7 @@ export function createReleaseGuardStore(options: { filePath: string }): ReleaseG
       // 撤哪几种另记一项（#1155 第 5 条），没有就不写，文件跟以前逐字一样。
       const content = `${JSON.stringify({
         version: 1,
+        ...(site === 'xm' ? {} : { site }),
         badVersions: guard.badVersions,
         ...(guard.badVersionPlatforms ? { badVersionPlatforms: guard.badVersionPlatforms } : {}),
         rollout: guard.rollout,
