@@ -122,7 +122,6 @@ import { claudeDesktopModelTopUpStartupDelayMs } from './claude-desktop-model-to
 import { findExecutable, isTrustedHighIntegrityExecutable, trustedCommandEnvironment } from './command-runner'
 import { CodexExtensionService, isCodexCliInstalled, sumSkillImportLeftoverSweeps } from './codex-extensions'
 import { CodexSessionsService } from './codex-sessions'
-import type { NewApiCodexStartupTicket } from './new-api-client'
 import { buildAccountIdentity, createAccountIdentityTracker } from './account-identity-tracker'
 import { createRealmAccountService } from './realm-account-service'
 import { isRegularFile, resolveLinuxPasswordStore } from './linux-password-store'
@@ -143,6 +142,8 @@ import { createRemoteFeatureGate } from './remote-feature-gate'
 import { createInstallAccountCheck } from './install-account-gate'
 import { setDesktopBucketObjectAccess, setDesktopBucketObjectSigner } from './desktop-package-bucket'
 import { createDesktopBucketTicketSigner } from './desktop-bucket-ticket'
+import { issueCodexStartupTicketFor } from './codex-startup-ticket'
+import type { CodexStartupTicket } from './codex-desktop-startup-route'
 import { RuntimeLogStore } from './runtime-log'
 import { hostNotifier } from './platform/host-notification-bridge'
 import { hiddenWindowNotification, hostNotificationMessage, type PlatformHostNotification } from './platform/notifications'
@@ -1382,7 +1383,7 @@ if (!hasSingleInstanceLock) {
     let accelerationDownloadRoutes: Pick<AccelerationDevelopmentHost, 'startDownloadRoute' | 'stopDownloadRoute'> | null = null
     // Codex 启动时读中文开关的那一下先试着经星芒服务器代取，走不通才照旧连加速（issue #977，
     // codex-desktop-startup-route.ts）。账号服务建得比这里晚，建好以后才换成真的换票。
-    let issueCodexStartupTicket: () => Promise<NewApiCodexStartupTicket> = () => Promise.reject(new Error('账号服务尚未就绪'))
+    let issueCodexStartupTicket: () => Promise<CodexStartupTicket> = () => Promise.reject(new Error('账号服务尚未就绪'))
     // Windows 上装、卸 Codex 前让手机遥控放开它那份 Codex（#1407 P3-3）。遥控建得比系统服务晚，建好以后换成真的；
     // 在那之前遥控还没起过 Codex，没什么要放开。
     let releaseCodexRemote: (action: CodexRemoteReleaseAction) => Promise<void> = async () => undefined
@@ -2155,13 +2156,12 @@ if (!hasSingleInstanceLock) {
       },
     })
     readAccountSiteId = () => accounts.getSiteId()
-    // 只有星芒账号的站有代取服务；历史账号的客户端没有这个方法。票只在主进程里用。
-    issueCodexStartupTicket = async () => {
-      if (accounts.getSiteId() !== 'solov') throw new Error('当前账号没有 Codex 中文启动通道')
-      const issue = accounts.client.issueCodexStartupTicket
-      if (!issue) throw new Error('当前账号没有 Codex 中文启动通道')
-      return issue()
-    }
+    // 星芒站、历史站各有一套代取服务，按当前账号的站去要；票上记着是哪个站发的，通道跟着它走。票只在主进程里用。
+    issueCodexStartupTicket = () => issueCodexStartupTicketFor(accounts.getSiteId(), {
+      star: accounts.client.issueCodexStartupTicket,
+      authorize: (call, rejected) => accounts.withServiceAuthorization(call, rejected),
+      fetch: networkRoutes.codexStartupTicketFetch,
+    })
     const accountService = accounts.client
     // 余额跌破 5 美元、余额到了 $0、花费突然变多这几条提醒由主进程判断（balance-alerts.ts），界面关着时也照样提醒。
     const balanceAlerts = createBalanceAlerts({

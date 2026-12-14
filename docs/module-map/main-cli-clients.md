@@ -88,6 +88,7 @@
 - `codex-desktop-cdp.ts` — 打开桌面端时经本机回环端口的 CDP，把官方已经带着的中文资源显示出来（只打机制层的补丁，不替换 Codex 的资源）；端口只认回环、核对端口归属，防别的进程冒充
 - `codex-desktop-locale.ts` — 读写 `config.toml` 里 `[desktop] localeOverride`（中文 / 跟随系统），并检查本机桌面端带没带全官方中文资源；客户自己设过的语言从不覆盖
 - `codex-desktop-startup-route.ts` — 桌面端冷启动要向 `ab.chatgpt.com` 读一次界面开关，国内读不到就是英文加白屏半分钟（#977）：按「星芒服务器代取（两分钟通行票 + 本机端口 + 只改这一个主机的解析）→ 退回加速 → 当场失败不白屏」依次试；票只在主进程换、不交给 Codex、不进日志（I3、I13、I15）
+- `codex-startup-ticket.ts` — 上面那张通行票按当前账号的站去要：星芒账号走账号客户端，历史账号借它的登录（`withServiceAuthorization`）问历史站那套同样的代取服务（2026-12-14 起）；票上记着哪个站发的，通道只连同一个站。历史站服务没上线时回的网页不读、不报线路，照旧走「当场失败」
 - `codex-desktop-acceleration.ts` — 打开桌面端前悄悄替用户连上加速（桌面端只认系统代理）：不扣免费时长、用完就断、用户自己连的线路一律不碰、不在加速页和托盘上露面，连不上照常打开。不含 Electron 依赖
 - `codex-desktop-state.ts` — 修 `.codex-global-state.json` 里权限选择器那一项：旧版写的是布尔值，新版界面拿到它就把权限选择禁掉；只改这一项，别的状态不动
 - `codex-desktop-install-failure.ts` — 桌面端装不上 / 更新不了时客户看到的那句话（按原因分几类，原话只进日志），外加微软商店链接（外链白名单全等收录，I12）；主进程与渲染层共用，不许引 Node（I6）
