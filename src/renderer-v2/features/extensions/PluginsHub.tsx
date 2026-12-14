@@ -301,6 +301,11 @@ export function PluginsHub({
   const reload = async () => {
     await resource.reload()
   }
+  // 市场加给的是 Codex CLI（C4-14）：加好后筛选换到 GPT，新加的市场和它的插件就在眼前。
+  const reloadAfterMarket = async () => {
+    setFilter('codex')
+    await reload()
+  }
   const reloadAll = () => {
     setDismissedWarnings([])
     healthPending.current = true
@@ -1042,7 +1047,8 @@ export function PluginsHub({
             label: '添加插件市场',
             icon: Store,
             testId: 'hub-add-market',
-            disabled: Boolean(pluginTools && !pluginTools.includes('codex')),
+            // 插件市场只加给 Codex CLI（C4-14）：筛到 Claude、Grok 时跟「添加插件」一样灰着（#2387），免得加完在这一家的列表里看不到变化。
+            disabled: Boolean(pluginTools && !pluginTools.includes('codex')) || (filter !== 'all' && filter !== 'codex'),
             onSelect: () => openAdd('market', 'plugin', 'codex'),
           },
         ]
@@ -1257,7 +1263,7 @@ export function PluginsHub({
           operation={operation}
           runtimeNoticeActions={runtimeNoticeActions}
           onClose={() => setAddRequest(null)}
-          onChanged={reload}
+          onChanged={addRequest.form === 'market' ? reloadAfterMarket : reload}
         />
       )}
       <Dialog
