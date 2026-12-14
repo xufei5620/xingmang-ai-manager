@@ -4,7 +4,7 @@ import type { IncomingMessage } from 'node:http'
 import tls, { type PeerCertificate, type TLSSocket } from 'node:tls'
 import { X509Certificate } from 'node:crypto'
 import { Worker } from 'node:worker_threads'
-import { readBoundedResponseText } from './bounded-response'
+import { raceAbort, readBoundedResponseText } from './bounded-response'
 import { classifyNetworkFailure, isTlsHandshakeFailure } from './network-failure'
 import { relayEndpointOrigin } from './relay-sites'
 import type { StaleProxyVariableName } from './stale-proxy-environment'
@@ -68,6 +68,17 @@ export interface ToolPathResult {
 }
 
 export const toolPathTimeoutMs = 10_000
+
+/** Chromium 的代理配置和 PAC 查询不接受 signal，迟到的完成或拒绝均不能影响下一轮。 */
+export async function withinToolPathBudget<T>(work: () => Promise<T>, timeoutMs = toolPathTimeoutMs): Promise<T> {
+  const controller = new AbortController()
+  const task = work()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await raceAbort(task, controller.signal)
+  } finally { clearTimeout(timer) }
+}
+
 const toolPathStaggerMs = 250
 const maximumStatusBytes = 16 * 1024
 /** 证书没过以后另起一次握手读证书，最多等这么久。 */
@@ -174,24 +185,6 @@ function caCertificates(): Promise<string[]> {
   return trustedCertificates
 }
 
-// 解析和读证书也算在总时限里：时限到了就给 fallback，不等它们回来。
-function beforeDeadline<T>(task: Promise<T>, signal: AbortSignal, fallback: () => T): Promise<T> {
-  if (signal.aborted) return Promise.resolve(fallback())
-  return new Promise<T>((resolve, reject) => {
-    function onAbort(): void {
-      resolve(fallback())
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    task.then((value) => {
-      signal.removeEventListener('abort', onAbort)
-      resolve(value)
-    }, (error: unknown) => {
-      signal.removeEventListener('abort', onAbort)
-      reject(error)
-    })
-  })
-}
-
 function bundledFingerprints(): Set<string> {
   if (bundledRootFingerprints) return bundledRootFingerprints
   const fingerprints = new Set<string>()
@@ -265,16 +258,19 @@ export interface ToolPathCertificateTarget {
  * connection this check did not verify. The verdict is recorded from
  * socket.authorized against the same CA list the probe used.
  */
-function inspectPeerCertificate(target: ToolPathCertificateTarget, timeoutMs: number): Promise<ToolPathCertificate | null> {
+function inspectPeerCertificate(target: ToolPathCertificateTarget, timeoutMs: number, signal: AbortSignal): Promise<ToolPathCertificate | null> {
   return new Promise((resolve) => {
     let settled = false
     let socket: TLSSocket | null = null
     const timer = setTimeout(() => finish(null), timeoutMs)
     timer.unref?.()
+    const abort = () => finish(null)
+    signal.addEventListener('abort', abort, { once: true })
     function finish(value: ToolPathCertificate | null): void {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      signal.removeEventListener('abort', abort)
       socket?.destroy()
       resolve(value)
     }
@@ -304,6 +300,7 @@ export interface ToolPathProbeDependencies {
   inspectCertificate?(target: ToolPathCertificateTarget): Promise<ToolPathCertificate | null>
   timeoutMs?: number
   staggerMs?: number
+  signal?: AbortSignal
 }
 
 function statusBodySucceeded(text: string): boolean {
@@ -317,72 +314,92 @@ function statusBodySucceeded(text: string): boolean {
 
 // 直接读 Node 的响应流，不转成 Web 流：中途被总时限掐断时，转换层会在流关掉之后还往里塞数据、
 // 抛出没人接的异常。超过上限立刻断开。
-function readBoundedBody(response: IncomingMessage, maximumBytes: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = []
-    let received = 0
-    response.on('data', (chunk: Buffer) => {
-      received += chunk.byteLength
-      if (received > maximumBytes) {
-        response.destroy(new Error(`线路探测响应超过 ${Math.floor(maximumBytes / 1024)} KB 安全上限`))
-        return
-      }
-      chunks.push(chunk)
-    })
-    response.once('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-    response.on('error', reject)
-    response.once('close', () => {
-      if (!response.readableEnded) reject(new Error('线路探测响应没收完'))
-    })
-  })
-}
-
 interface AttemptContext {
   url: URL
   request: typeof https.request
   signal: AbortSignal
   ca: string[]
+  pending: Set<() => void>
+}
+
+// destroy 后底层仍可能异步报错。只留不捕获探测状态的错误处理，关闭时移除。
+function discardLateError() {}
+function retire(stream: IncomingMessage | ReturnType<typeof https.request>) {
+  if (stream.closed) return
+  stream.on('error', discardLateError)
+  stream.once?.('close', () => stream.off?.('error', discardLateError))
+  stream.destroy?.()
 }
 
 function attempt(context: AttemptContext, address: string, family: 4 | 6): Promise<ToolPathAttempt> {
   const started = Date.now()
-  return new Promise((resolve) => {
-    let headers = false
-    let settled = false
-    function finish(result: Omit<ToolPathAttempt, 'address' | 'family' | 'durationMs'>): void {
-      if (settled) return
-      settled = true
-      resolve({ address, family, durationMs: Date.now() - started, ...result })
+  return new Promise(resolve => {
+    let request: ReturnType<typeof https.request> | undefined
+    let response: IncomingMessage | undefined
+    let intercepted = false
+    let received = 0
+    const chunks: Buffer[] = []
+    const transport = new AbortController()
+    function abort() {
+      finish({ ok: false, kind: response ? 'slow' : 'timeout' })
+      transport.abort()
     }
-    const request = context.request({
-      host: address,
-      family,
-      port: Number(context.url.port || 443),
-      path: '/api/status',
-      method: 'GET',
-      servername: context.url.hostname,
-      headers: { Host: context.url.host, Accept: 'application/json', Connection: 'close' },
-      agent: false,
-      ca: context.ca,
-      signal: context.signal,
-    }, (response: IncomingMessage) => {
-      headers = true
-      const status = response.statusCode ?? 0
-      const intercepted = chainEndsOutsideBundledRoots((response.socket as TLSSocket).getPeerCertificate?.(true))
-      if (status !== 200) {
-        response.on('error', () => undefined)
-        response.destroy()
-        finish({ ok: false, kind: 'http' })
-        return
+    function finish(result: Omit<ToolPathAttempt, 'address' | 'family' | 'durationMs'>) {
+      if (!context.pending.delete(abort)) return
+      resolve({ address, family, durationMs: Date.now() - started, ...result })
+      if (request) {
+        request.off?.('error', fail)
+        request.off?.('response', onResponse)
+        retire(request)
       }
-      void readBoundedBody(response, maximumStatusBytes).then((text) => {
-        finish(statusBodySucceeded(text) ? { ok: true, ...(intercepted ? { intercepted: true } : {}) } : { ok: false, kind: 'http' })
-      }, () => finish({ ok: false, kind: context.signal.aborted ? 'slow' : 'http' }))
-    })
-    request.on('error', (error) => {
-      finish({ ok: false, kind: context.signal.aborted ? headers ? 'slow' : 'timeout' : toolPathFailureKind(error) })
-    })
-    request.end()
+      if (response) {
+        response.off('data', onData)
+        response.off('end', onEnd)
+        response.off('error', bodyFailed)
+        response.off('close', bodyFailed)
+        retire(response)
+      }
+    }
+    function fail(error: unknown) {
+      if (context.signal.aborted) abort()
+      else finish({ ok: false, kind: toolPathFailureKind(error) })
+    }
+    function bodyFailed() {
+      finish({ ok: false, kind: context.signal.aborted ? 'slow' : 'http' })
+    }
+    function onData(chunk: Buffer) {
+      received += chunk.byteLength
+      if (received > maximumStatusBytes) bodyFailed()
+      else chunks.push(chunk)
+    }
+    function onEnd() {
+      finish(statusBodySucceeded(Buffer.concat(chunks).toString('utf8'))
+        ? { ok: true, ...(intercepted ? { intercepted: true } : {}) } : { ok: false, kind: 'http' })
+    }
+    function onResponse(incoming: IncomingMessage) {
+      if (!context.pending.has(abort)) return retire(incoming)
+      response = incoming
+      if (incoming.statusCode !== 200) return bodyFailed()
+      try {
+        intercepted = chainEndsOutsideBundledRoots((incoming.socket as TLSSocket)?.getPeerCertificate?.(true))
+        incoming.once('error', bodyFailed)
+        incoming.once('close', bodyFailed)
+        incoming.once('end', onEnd)
+        incoming.on('data', onData)
+      } catch (error) { fail(error) }
+    }
+    context.pending.add(abort)
+    try {
+      request = context.request({
+        host: address, family, port: Number(context.url.port || 443),
+        path: '/api/status', method: 'GET', servername: context.url.hostname,
+        headers: { Host: context.url.host, Accept: 'application/json', Connection: 'close' },
+        agent: false, ca: context.ca, signal: transport.signal,
+      }, onResponse)
+      if (!context.pending.has(abort)) return retire(request)
+      request.on('error', fail)
+      request.end()
+    } catch (error) { fail(error) }
   })
 }
 
@@ -395,75 +412,95 @@ export async function probeToolPathDirect(origin: string, dependencies: ToolPath
   const timeoutMs = dependencies.timeoutMs ?? toolPathTimeoutMs
   const staggerMs = dependencies.staggerMs ?? toolPathStaggerMs
   const controller = new AbortController()
+  const abort = () => controller.abort()
+  if (dependencies.signal?.aborted) return { ok: false, kind: 'timeout', addresses: [], attempts: [] }
+  dependencies.signal?.addEventListener('abort', abort, { once: true })
   const deadline = setTimeout(() => controller.abort(), timeoutMs)
-  deadline.unref?.()
   try {
-    let resolved: { address: string; family: number }[] | null
+    let resolved: { address: string; family: number }[]
     try {
       const lookup = dependencies.lookup ?? ((hostname: string) => dns.promises.lookup(hostname, { all: true, verbatim: true }))
-      resolved = await beforeDeadline(lookup(url.hostname), controller.signal, () => null)
+      resolved = await raceAbort(lookup(url.hostname), controller.signal)
     } catch (error) {
-      return { ok: false, kind: toolPathFailureKind(error) === 'timeout' ? 'timeout' : 'dns', addresses: [], attempts: [] }
+      return { ok: false, kind: controller.signal.aborted || toolPathFailureKind(error) === 'timeout' ? 'timeout' : 'dns', addresses: [], attempts: [] }
     }
-    if (resolved === null) return { ok: false, kind: 'timeout', addresses: [], attempts: [] }
+    if (controller.signal.aborted) return { ok: false, kind: 'timeout', addresses: [], attempts: [] }
     const candidates = resolved.filter((entry) => entry.family === 4 || entry.family === 6)
     const addresses = candidates.map((entry) => entry.address)
     if (!candidates.length) return { ok: false, kind: 'dns', addresses, attempts: [] }
-    const context = { url, request: dependencies.request ?? https.request, signal: controller.signal,
-      ca: await beforeDeadline(caCertificates(), controller.signal, () => [...tls.rootCertificates]) }
+    const signal = controller.signal
+    const ca = await raceAbort(caCertificates(), signal).catch(() => [...tls.rootCertificates])
+    if (signal.aborted) return { ok: false, kind: 'timeout', addresses, attempts: [] }
+    const context: AttemptContext = { url, request: dependencies.request ?? https.request, signal, ca, pending: new Set() }
     const attempts: ToolPathAttempt[] = []
-    const winner = await new Promise<ToolPathAttempt | null>((resolve) => {
+    const winner = await new Promise<ToolPathAttempt | null>(resolve => {
       let started = 0
-      let finished = 0
-      let staggerTimer: ReturnType<typeof setTimeout> | null = null
-      function startNext(): void {
-        if (staggerTimer) clearTimeout(staggerTimer)
-        staggerTimer = null
-        if (started >= candidates.length) return
-        const candidate = candidates[started]
-        started += 1
-        void attempt(context, candidate.address, candidate.family === 6 ? 6 : 4).then((result) => {
-          attempts.push(result)
-          finished += 1
-          if (result.ok) {
-            resolve(result)
-            return
-          }
-          if (finished === candidates.length) resolve(null)
-          else if (finished === started) startNext()
-        })
-        if (started < candidates.length) staggerTimer = setTimeout(startNext, staggerMs)
+      let done = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      function complete(result: ToolPathAttempt | null) {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        signal.removeEventListener('abort', stop)
+        resolve(result)
       }
+      function stop() {
+        clearTimeout(timer)
+        // 请求可以完全不理会 abort。主动结算每个已启动的候选，不等待尚未发出的地址。
+        for (const cancel of context.pending) cancel()
+        if (attempts.length === started) complete(null)
+      }
+      function record(result: ToolPathAttempt) {
+        if (done) return
+        attempts.push(result)
+        if (result.ok) return complete(result)
+        if (attempts.length === started) {
+          if (signal.aborted || started === candidates.length) complete(null)
+          else startNext()
+        }
+      }
+      function startNext() {
+        clearTimeout(timer)
+        if (done || signal.aborted) return
+        const { address, family } = candidates[started++]
+        const ipFamily = family === 6 ? 6 : 4
+        void attempt(context, address, ipFamily).then(record, error => record({
+          address, family: ipFamily, ok: false, kind: toolPathFailureKind(error), durationMs: 0,
+        }))
+        if (!signal.aborted && started < candidates.length) timer = setTimeout(startNext, staggerMs)
+      }
+      signal.addEventListener('abort', stop, { once: true })
       startNext()
-      controller.signal.addEventListener('abort', () => { if (staggerTimer) clearTimeout(staggerTimer) }, { once: true })
     })
     if (winner) {
       controller.abort()
+      for (const cancel of context.pending) cancel()
       return { ok: true, ...(winner.intercepted ? { intercepted: true } : {}), addresses, attempts }
     }
     const kind = kindPriority.find((entry) => attempts.some((item) => item.kind === entry)) ?? 'timeout'
-    if (kind !== 'certificate') return { ok: false, kind, addresses, attempts }
+    if (kind !== 'certificate' || signal.aborted) return { ok: false, kind, addresses, attempts }
     const certificates = await inspectRejectedCertificates(attempts, { ...context, inspect: dependencies.inspectCertificate })
     return { ok: false, kind, addresses, attempts, ...(certificates.length ? { certificates } : {}) }
   } finally {
     clearTimeout(deadline)
+    dependencies.signal?.removeEventListener('abort', abort)
   }
 }
 
 // 证书没过的那几个地址各读一次对面给的证书。读不到、超时都不影响探测结论。
-async function inspectRejectedCertificates(attempts: readonly ToolPathAttempt[], context: Pick<AttemptContext, 'url' | 'ca'> & {
+async function inspectRejectedCertificates(attempts: readonly ToolPathAttempt[], context: Pick<AttemptContext, 'url' | 'ca' | 'signal'> & {
   inspect?: ToolPathProbeDependencies['inspectCertificate']
 }): Promise<ToolPathCertificate[]> {
   const rejected = attempts.filter((attempt) => attempt.kind === 'certificate')
     .filter((attempt, index, all) => all.findIndex((other) => other.address === attempt.address) === index)
     .slice(0, maximumInspectedAddresses)
-  const inspect = context.inspect ?? ((target: ToolPathCertificateTarget) => inspectPeerCertificate(target, toolPathCertificateInspectionTimeoutMs))
+  const inspect = context.inspect ?? ((target: ToolPathCertificateTarget) => inspectPeerCertificate(target, toolPathCertificateInspectionTimeoutMs, context.signal))
   const results = await Promise.all(rejected.map(async (attempt) => {
     try {
-      return await inspect({
+      return await raceAbort(inspect({
         address: attempt.address, port: Number(context.url.port || 443),
         servername: context.url.hostname, ca: context.ca,
-      })
+      }), context.signal)
     } catch {
       return null
     }
@@ -477,18 +514,26 @@ async function inspectRejectedCertificates(attempts: readonly ToolPathAttempt[],
  */
 export async function probeToolPathThroughFetch(fetchImpl: typeof fetch, origin: string, timeoutMs = toolPathTimeoutMs): Promise<ToolPathResult> {
   const url = assertToolPathOrigin(origin)
-  const signal = AbortSignal.timeout(timeoutMs)
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetchStatus(fetchImpl, url, controller.signal)
+  } finally { clearTimeout(timer) }
+}
+
+async function fetchStatus(fetchImpl: typeof fetch, url: URL, signal: AbortSignal): Promise<ToolPathResult> {
   let response: Response
   try {
-    response = await fetchImpl(new URL('/api/status', url).href, {
+    response = await raceAbort(fetchImpl(new URL('/api/status', url).href, {
       method: 'GET',
       credentials: 'omit',
       redirect: 'manual',
       cache: 'no-store',
       headers: { Accept: 'application/json' },
       signal,
-    })
+    }), signal)
   } catch (error) {
+    if (signal.aborted) return { ok: false, kind: 'timeout', addresses: [], attempts: [] }
     const reason = classifyNetworkFailure(error)
     // 握手被掐断和不经代理那条一样算 tls（toolPathFailureKind），不算证书错误：不然经代理时会把它
     // 说成「安全软件接管」（#1060）。
@@ -498,11 +543,11 @@ export async function probeToolPathThroughFetch(fetchImpl: typeof fetch, origin:
     return { ok: false, kind, addresses: [], attempts: [] }
   }
   if (response.status !== 200 || response.type === 'opaqueredirect') {
-    await response.body?.cancel().catch(() => undefined)
+    void response.body?.cancel().catch(() => undefined)
     return { ok: false, kind: 'http', addresses: [], attempts: [] }
   }
   try {
-    const text = await readBoundedResponseText(response, maximumStatusBytes, '线路探测')
+    const text = await raceAbort(readBoundedResponseText(response, maximumStatusBytes, '线路探测', { guard: { signal } }), signal)
     return statusBodySucceeded(text) ? { ok: true, addresses: [], attempts: [] } : { ok: false, kind: 'http', addresses: [], attempts: [] }
   } catch {
     // 时限到了正文还在来才算「慢」；超过上限（门户、拦截页回的大网页）、读到一半断了都算回的不对。
