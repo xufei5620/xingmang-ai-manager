@@ -63,6 +63,8 @@ export interface VideoPaneHeaderProps {
   canOpenInCanvas: boolean
   openingInCanvas: boolean
   removeDisabled: boolean
+  /** 这一条正在编写分镜、生成或合成：转进工坊会带走还没出来的空镜头（C4-12），按钮灰着。 */
+  openInCanvasDisabled?: boolean
   /** 还没填想法的新视频：没有可改的名字，也没有要删的东西，两个按钮灰着。 */
   blankDraft?: boolean
   onBack: () => void
@@ -72,9 +74,9 @@ export interface VideoPaneHeaderProps {
 }
 
 /** 视频项目顶栏：提供无损转入统一创作工坊的轻量入口，同时保留原视频工作台重命名与删除控制（5A 兜底）。 */
-export function VideoPaneHeader({ name, headerLeading, canOpenInCanvas, openingInCanvas, removeDisabled, blankDraft = false, onBack, onOpenInCanvas, onRename, onRemove }: VideoPaneHeaderProps) {
+export function VideoPaneHeader({ name, headerLeading, canOpenInCanvas, openingInCanvas, removeDisabled, openInCanvasDisabled = false, blankDraft = false, onBack, onOpenInCanvas, onRename, onRemove }: VideoPaneHeaderProps) {
   return <header className="chat-bar">{headerLeading}<span className="chat-bar-back"><Button icon={ArrowLeft} variant="ghost" size="sm" aria-label="返回创作起始页" title="返回创作起始页" onClick={onBack} testId="create-video-back">返回创作</Button></span><span className="chat-bar-badge"><Pill tone="neutral">视频</Pill></span><strong title={name} data-testid="create-video-name">{name}</strong><div className="chat-bar-actions">
-    {canOpenInCanvas && <Button icon={InfinityIcon} variant="ghost" size="sm" loading={openingInCanvas} title="无损转入创作工坊继续剪辑与创作，原视频工程保持不变" onClick={onOpenInCanvas} testId="create-video-open-canvas">在创作工坊中打开</Button>}
+    {canOpenInCanvas && <Button icon={InfinityIcon} variant="ghost" size="sm" loading={openingInCanvas} title={openInCanvasDisabled ? '视频正在生成或合成，完成后可在创作工坊中打开' : '无损转入创作工坊继续剪辑与创作，原视频工程保持不变'} disabled={openInCanvasDisabled} onClick={() => { if (!openInCanvasDisabled) onOpenInCanvas() }} testId="create-video-open-canvas">在创作工坊中打开</Button>}
     <Button icon={Pencil} variant="ghost" size="sm" aria-label="重命名" title={blankDraft ? '填写想法后可重命名' : '重命名'} disabled={blankDraft} onClick={() => { if (!blankDraft) onRename() }} testId="create-video-rename" />
     <Button icon={Trash2} variant="ghost" size="sm" aria-label="删除此视频" title={blankDraft ? '尚未保存的新视频无需删除' : removeDisabled ? '视频正在处理中，暂不可删除' : '删除此视频'} disabled={removeDisabled || blankDraft} onClick={() => { if (!blankDraft) onRemove() }} testId="create-video-remove" />
   </div></header>
@@ -355,7 +357,8 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   // 原视频工作台工程与本地存储保持原样，不删不改，确保随时可回原表单页继续操作。
   const openVideoInCanvas = (id: string) => {
     const opener = videoToCanvasBridge.openVideoProjectInCanvas
-    if (!opener || openingVideoInCanvasRef.current) return
+    // 还在编写分镜、出片或合成的不转（C4-12）：没出来的镜头只带着请求号过去，工坊不会去取，那几格是空的，片子出完只回这边。
+    if (!opener || openingVideoInCanvasRef.current || session.isBusy(id)) return
     const initial = library.get(id)
     if (!initial) return
     openingVideoInCanvasRef.current = true
@@ -474,6 +477,7 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
         canOpenInCanvas={canOpenVideoInCanvas && !openItemBlankDraft}
         openingInCanvas={openingVideoInCanvas === openItem.id}
         removeDisabled={session.busyIds.has(openItem.id)}
+        openInCanvasDisabled={session.busyIds.has(openItem.id)}
         blankDraft={openItemBlankDraft}
         onBack={onBack ?? leave}
         onOpenInCanvas={() => openVideoInCanvas(openItem.id)}
