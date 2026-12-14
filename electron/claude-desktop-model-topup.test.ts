@@ -78,8 +78,8 @@ describe('Claude Desktop model menu top-up', () => {
   it('fills a nearly full menu up to twelve and remembers the rest so it does not try them again', async () => {
     const existing = Array.from({ length: 11 }, (_value, index) => `claude-sonnet-4-${index}`)
     const f = fixture({ menu: { id: configId, models: existing, apiKey } })
-    const offered = [...existing, 'claude-opus-5-5', 'claude-opus-5']
-    expect(await f.run({ offered })).toEqual({ added: ['claude-opus-5-5'], rejected: [], overflow: ['claude-opus-5'] })
+    const offered = [...existing, 'claude-opus-5-5', 'claude-fable-5']
+    expect(await f.run({ offered })).toEqual({ added: ['claude-opus-5-5'], rejected: [], overflow: ['claude-fable-5'] })
     expect(f.add).toHaveBeenCalledWith(['claude-opus-5-5'])
     expect(f.menu).toHaveLength(12)
     f.probe.mockClear()
@@ -107,7 +107,7 @@ describe('Claude Desktop model menu top-up', () => {
       current = false
       return false
     })
-    const offered = ['claude-opus-5', 'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-haiku-5', 'claude-opus-5-5', 'claude-haiku-4-5']
+    const offered = ['claude-opus-5', 'claude-sonnet-5', 'claude-haiku-5', 'claude-opus-5-5', 'claude-fable-5', 'claude-mythos-4']
     await expect(f.run({ offered, assertCurrent })).rejects.toThrow('账号已变化')
     expect(f.probe.mock.calls.length).toBeLessThanOrEqual(3)
     expect(f.add).not.toHaveBeenCalled()
