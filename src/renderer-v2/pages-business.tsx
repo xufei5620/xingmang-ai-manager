@@ -51,7 +51,7 @@ export type BusinessPageProps = Omit<BusinessActions, 'navigate'> & {
   toolConfigConfirmed?: Parameters<typeof AccountPage>[0]['toolConfigConfirmed']
   /** 装好的命令行工具：扩展三页用它挑默认显示哪个，记录页用它把没装的那家「继续对话」按灰；缺省 = 默认 Claude、不按灰（旧行为）。 */
   installedProviders?: readonly string[]
-  /** 装没装 Codex 桌面端：只装了它时，扩展几页和精选照样替 Codex 加外接工具和技能；缺省 = 当没装（旧行为）。 */
+  /** 装没装 Codex 桌面端：只装了它时，扩展几页和精选照样替 Codex 加外接工具和技能，设置里「全部工具」备份也算上 Codex；缺省 = 当没装（旧行为）。 */
   codexDesktopInstalled?: boolean
   /** 订阅开通后把用得上它的工具换过去；缺省 = 不换（旧行为）。 */
   onSubscriptionActivated?: Parameters<typeof AccountPage>[0]['onSubscriptionActivated']
@@ -130,7 +130,11 @@ export function BusinessPage({
   if (page === 'health') return <HealthPage api={api} accountSession={accountSession} {...actions} />
   if (page === 'feedback') return <FeedbackPage api={api} {...actions} />
   if (page === 'remote') return <CodexRemotePage api={api} navigate={actions.navigate} onOpenHelp={actions.openHelp} />
-  if (page === 'settings') return <SettingsPage api={api} {...actions} onBackupRestored={onBackupRestored} installedProviders={installedProviders} />
+  if (page === 'settings') {
+    // Codex 桌面端和命令行共用一份配置：只装了桌面端也要能「全部工具」备份，两样都装时也只备份一次。
+    const backups = codexDesktopInstalled && installedProviders && !installedProviders.includes('codex') ? [...installedProviders, 'codex'] : installedProviders
+    return <SettingsPage api={api} {...actions} onBackupRestored={onBackupRestored} installedProviders={backups} />
+  }
   if (page === 'tutorial') return <TutorialPage {...actions} topic={tutorialTopic} packageSite={packageSite} />
   // 聊天、画布、视频剪辑合成了「创作」（融合第 1 步）：视频工作台在 features/create 里，跟对话同一页，不在这里画。
   return null

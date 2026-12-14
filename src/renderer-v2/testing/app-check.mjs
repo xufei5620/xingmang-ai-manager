@@ -12904,6 +12904,29 @@ test('the feedback page reads the run log again when it is shown again', async (
 })
 
 // 改用失败的错误框叫人「到「设置 › 备份迁移」里恢复改用之前的那一份」：去过的备份卡回来时，列表里得有这一份。
+for (const [fixture, expected] of [['desktopOnly=1', ['codex']], ['', ['claude', 'codex']]]) {
+  test('the backup menu backs up the shared Codex config exactly once with ' + expected.join(' and '), async () => {
+    const page = await open(fixture)
+    try {
+      await page.getByTestId('tool-codexDesktop-primary').waitFor()
+      await page.evaluate(() => { window.xingmang.createBackup = async () => ({}) })
+      const card = await openBackupCard(page)
+      await card.getByTestId('backups-create').click()
+      const all = page.getByTestId('backups-create-all')
+      await expect(all).toBeEnabled({ timeout: 1500 })
+      await all.click()
+      await waitForToast(page, '备份完成')
+      const targets = () => page.evaluate(() => window.v2Test.calls.filter(entry => entry.method === 'createBackup').map(entry => entry.args[0]))
+      assert.deepEqual((await targets()).sort(), expected)
+      await card.getByTestId('backups-create').click()
+      await page.getByTestId('backups-create-codex').click()
+      await expect.poll(async () => (await targets()).length).toBe(expected.length + 1)
+      assert.equal((await targets()).at(-1), 'codex')
+      await clean(page)
+    } finally { await page.close() }
+  })
+}
+
 test('the backup card in settings lists a backup made while it was hidden once it is shown again', async () => {
   const page = await open()
   try {
