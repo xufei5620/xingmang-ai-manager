@@ -12270,6 +12270,66 @@ test('tutorial pins the step being read on top and puts help at the end of the a
 })
 
 // v4 问8：卡片上记着读完了几步，「继续」翻到没读完的那一步；滚到文章底才算整篇读完；记在这台电脑上，重开还在。
+async function afterTutorialLayout(page) {
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+}
+
+test('startup paths keep a hidden or unmeasurable tutorial out of reading progress', async () => {
+  const page = await open()
+  try {
+    const article = page.getByTestId('tutorial-article')
+    const done = () => page.evaluate(() => JSON.parse(localStorage.getItem('xingmang-ui-v2:tutorial-progress') || '{}').start ?? 0)
+    const pane = page.getByTestId('page-viewport')
+    await page.getByTestId('nav-tutorial').click()
+    await page.getByTestId('tutorial-topic-start').click()
+    await expect(article).toBeVisible()
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    await page.getByTestId('nav-home').click()
+    await expect(article).toBeHidden()
+    await pane.evaluate((element) => {
+      element.scrollTop = element.scrollHeight
+      element.dispatchEvent(new Event('scroll'))
+      window.dispatchEvent(new Event('resize'))
+    })
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    await page.getByTestId('nav-tutorial').click()
+    await expect(article).toBeVisible()
+    await article.evaluate((element) => {
+      element.style.display = 'none'
+      window.dispatchEvent(new Event('resize'))
+    })
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    await article.evaluate((element) => {
+      element.style.removeProperty('display')
+      window.dispatchEvent(new Event('resize'))
+    })
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    const visibility = (state) => page.evaluate((value) => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value })
+      document.dispatchEvent(new Event('visibilitychange'))
+    }, state)
+    await visibility('hidden')
+    await pane.evaluate((element) => { element.scrollTop = element.scrollHeight })
+    await afterTutorialLayout(page)
+    await visibility('visible')
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 0)
+    await pane.evaluate((element) => { element.scrollTop = 0 })
+    await afterTutorialLayout(page)
+    await article.locator('.v2-tutorial-step-links a').nth(2).click()
+    await expect.poll(done).toBe(2)
+    await page.getByTestId('nav-home').click()
+    await pane.evaluate((element) => { element.scrollTop = element.scrollHeight })
+    await afterTutorialLayout(page)
+    assert.equal(await done(), 2)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('tutorial cards remember how far each chapter was read and continue from there', async () => {
   const page = await open()
   try {
