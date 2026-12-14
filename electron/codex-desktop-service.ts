@@ -2548,6 +2548,19 @@ export function initialCodexDesktopChineseLocale(
   return launchOptions.chineseSuspended && needsFreshActivation ? { status: 'failed', message: codexDesktopChineseOffMessage } : undefined
 }
 
+/**
+ * 带调试口那一下没起来、退回普通打开以后，这次的中文界面结果怎么说。补丁是默认给的（客户没点过「启用中文界面」）就
+ * 不说「未能切换为中文界面…重开 Codex 重试」：起不来多半是电脑本身的原因（PowerShell 受限模式下那段启动脚本必定
+ * 起不来、应用注册坏了），重开一百次也一样，0.2.26 这类客户本来什么都不弹（同 #2268 状态文件关掉补丁时悄悄回到
+ * 以前的做法）。客户自己要过中文的照旧说，他是要中文的。
+ */
+export function codexDesktopChineseLocaleAfterPlainFallback(
+  launchOptions: Pick<CodexDesktopLaunchOptions, 'chineseByDefault'>,
+  current: CodexDesktopLaunchResult['chineseLocale'],
+): CodexDesktopLaunchResult['chineseLocale'] {
+  return launchOptions.chineseByDefault ? undefined : current
+}
+
 export interface CodexDesktopService {
   inspectCodexDesktop(): Promise<DesktopAppStatus>
   inspectCodexDesktopUpdate(forceRefresh?: boolean): Promise<DesktopAppStatus>
@@ -3900,6 +3913,7 @@ export function createCodexDesktopService(options: CodexDesktopServiceOptions): 
         console.warn(`[codex-launch] 增强启动不可用，回退普通启动：${message}`)
         cdpPort = null
         cdpActivationProcessId = null
+        chineseLocale = codexDesktopChineseLocaleAfterPlainFallback(launchOptions, chineseLocale)
         // 下面的普通打开带不上启动参数：补连加速，中文不因为这一下丢掉（报错之前进程可能已经带着参数
         // 起来了，所以通道留着，到期自己关）。
         if (startupRoute.kind === 'tunnel') await startupRoute.fallback(error)
