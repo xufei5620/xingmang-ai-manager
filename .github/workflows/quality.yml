@@ -1065,11 +1065,14 @@ jobs:
         # left out because they are fonts, and the launch does not read them.
         # Each apt call has its own bound and runs under sudo so the timeout
         # can reach it (#695: a timeout outside sudo left apt holding the
-        # dpkg lock); the step bound is the backstop.
+        # dpkg lock); the step bound is the backstop. The runner image's
+        # packages.microsoft.com source is set aside first: a customer has none,
+        # and its index answering 403 fails `apt-get update` outright (#2472).
         timeout-minutes: 10
         run: |
           printf '%s\n' 'Acquire::Retries "3";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' \
             | sudo tee /etc/apt/apt.conf.d/99ci-network-timeouts > /dev/null
+          bash scripts/ci-apt-set-aside-microsoft-sources.sh
           # Absolute, because apt reads a relative "dir/name" as a package name.
           deb="$(node -p "require('node:path').resolve(require('./scripts/verify-linux-deb.cjs').resolveDebPath('release', require('./package.json').version, process.env.PACKAGE_ARCH))")"
           sudo timeout --kill-after=20s 240 apt-get update
