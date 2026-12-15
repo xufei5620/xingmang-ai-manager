@@ -857,6 +857,8 @@ describe('the Codex model catalog Xingmang writes', () => {
     const [configPath] = providerConfigPaths('codex', roots)
     fs.mkdirSync(roots.codexHome, { recursive: true })
     fs.writeFileSync(configPath, 'model_catalog_json = "my-models.json"\n', 'utf8')
+    // 名单文件得在、Codex 读得进：读不进的那种星芒不写，说「设置冲突」（config-files.conflict.test.ts，#2375 CX3）。
+    fs.writeFileSync(path.join(roots.codexHome, 'my-models.json'), '{"models": [{"slug": "mine"}]}', 'utf8')
 
     saveCodex(roots, 'merge', catalog)
     expect(readConfig(roots).model_catalog_json).toBe('my-models.json')

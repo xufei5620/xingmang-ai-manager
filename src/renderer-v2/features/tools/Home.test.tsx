@@ -1667,6 +1667,16 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
       expect(markup).toContain('Claude Code 设置冲突，请在下方卡片中处理。')
     })
 
+    it('says the same for Codex settings the user wrote that Xingmang cannot take over', () => {
+      const base = snapshot({ claude: cliStatus, codex: cliStatus, grok: cliStatus, gemini: cliStatus })
+      const codexConflict = { ...base, config: { ...base.config, providers: { ...base.config.providers, codex: {
+        ...providerConfig, configurationConflict: 'codexLegacyProfile',
+      } } } } as unknown as ToolboxSnapshot
+      const markup = render({}, undefined, { snapshot: codexConflict, onOpenConfigDirectory: () => undefined })
+      expect(markup).toContain(describeConfigurationConflict('Codex CLI'))
+      expect(markup).toContain('Codex 设置冲突，请在下方卡片中处理。')
+    })
+
     it('leaves the other tools as they are', () => {
       const markup = render({}, undefined, { snapshot: conflictSnapshot(), onOpenConfigDirectory: () => undefined })
       expect(markup).not.toContain('data-testid="tool-codex-conflict-open-config-directory"')
