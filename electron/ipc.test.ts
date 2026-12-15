@@ -266,6 +266,7 @@ function trustedEvent(url = 'http://localhost:5173/', senderId = 101) {
       isDestroyed: () => false,
       send: vi.fn(),
       once: vi.fn(),
+      on: vi.fn(),
     },
   }
 }
