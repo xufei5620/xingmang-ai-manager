@@ -755,14 +755,18 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
    * 客户自己接的别的网关、没写过的都不碰，答 unchanged；设置文件里别的键原样留着。以前的版本写的那份一并撤掉，
    * 撤不掉报错（不然从开始菜单打开的还连着中转）。Windows 上撤了也记一笔改写时刻：开着的那一份还连着中转，
    * 点「打开」时请客户先关掉（同写设置）。
+   * 先撤设置文件、再撤以前那份（0.2.27 发版前复查 A1）：以前那份撤不掉（Windows 上 PowerShell 被拦、Mac 上旧文件
+   * 删不掉）时照样报错，可设置文件里星芒那份已经撤了，从程序坞、开始菜单打开的不会因为这一步没做而一直连着中转。
+   * 以前反过来，旧的一撤不掉就直接报错，设置文件一次都没撤。
    */
   async function clearManagedSettings(): Promise<AntigravityEnvironmentClearOutcome> {
-    await retireLegacySettings()
-    return deps.serializeSettingsWrite(async (): Promise<AntigravityEnvironmentClearOutcome> => {
-      const outcome = await (deps.clearSettingsFile ?? clearAntigravityConfigFile)({ homeDirectory: userHome, platform }, (values) => antigravityEnvironmentLine(values) !== null)
-      if (outcome === 'removed') noteWindowsSettingsWritten()
-      return outcome
+    const outcome = await deps.serializeSettingsWrite(async (): Promise<AntigravityEnvironmentClearOutcome> => {
+      const cleared = await (deps.clearSettingsFile ?? clearAntigravityConfigFile)({ homeDirectory: userHome, platform }, (values) => antigravityEnvironmentLine(values) !== null)
+      if (cleared === 'removed') noteWindowsSettingsWritten()
+      return cleared
     })
+    await retireLegacySettings()
+    return outcome
   }
 
   /** 签一把密钥、按当时的型号算出设置、写下去。地址只读一次，整次只用这一个（线路「自动」时可能半路换）。 */
@@ -898,15 +902,35 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     assertSupported()
     assertSameUser()
     if (!deps.saveAccountSource) throw new Error(switchUnavailableMessage)
+    const previous: AccountSourceTarget = officialSelected() ? 'official' : 'account'
+    // 先记下再撤：排着队的写设置（打开、装好、后台跟各自要先签密钥）轮到时看到的就是官方账号，不再写。
     await deps.saveAccountSource(target)
     if (target === 'official') {
-      const outcome = await clearManagedSettings()
+      let outcome: AntigravityEnvironmentClearOutcome
+      try {
+        outcome = await clearManagedSettings()
+      } catch (error) {
+        // 没撤干净（设置文件读不懂、写不进，以前那份撤不掉）：Antigravity 可能还连着中转，卡上不能写「官方账号」
+        // （#2375 O2）。退回原来选的，卡片照实显示，客户看到报错再点一次。改用当前账号那一头不退：签不到照样算选好了，
+        // 卡上写「待连接」本来就是实情。
+        if (previous !== target) await restoreAccountSource(previous)
+        throw error
+      }
       log('info', 'antigravity.settings.official', 'Antigravity 已切回官方账号', { outcome })
       return { status: await inspect(), message: switchedToOfficialMessage }
     }
     const { outcome } = await configureNow(resolveKey)
     log('info', 'antigravity.settings.account', 'Antigravity 已改用当前账号', { outcome })
     return { status: await inspect(), message: switchedToAccountMessage }
+  }
+
+  /** 切换没做完时退回原来选的那一个；退不回只记一笔，报给客户的还是切换那一步的原因。 */
+  async function restoreAccountSource(source: AccountSourceTarget): Promise<void> {
+    try {
+      await deps.saveAccountSource?.(source)
+    } catch (error) {
+      log('warn', 'antigravity.settings.source-restore-failed', '切回官方账号没做完，原来选的账号也没记回去', { error: errorText(error) })
+    }
   }
 
   /** IPC 那一层注册通道时交来自动签发那一档的取密钥，撤通道时交 null（同 bindToolRouteAccount）。 */

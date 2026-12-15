@@ -1592,6 +1592,67 @@ describe('createAntigravityService on the official account', () => {
     }
   })
 
+  it('takes its own block out of the config file first, even when what an older version left cannot be taken away', async () => {
+    const h = officialHarness({
+      files: [windowsDesktop],
+      source: 'account',
+      stored: writtenEnvironment,
+      legacy: writtenEnvironment,
+      overrides: { clearWindowsEnvironment: async () => { throw new Error('无法确认 Antigravity 的连接设置是否已撤除，请重试') } },
+    })
+    await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow('无法确认 Antigravity 的连接设置是否已撤除，请重试')
+    // The config file no longer points at the relay, so an app opened from the Dock or Start menu stops using it.
+    expect(h.clears).toEqual([writtenEnvironment])
+    expect(h.stored()).toEqual({})
+  })
+
+  it('does not keep the official choice when taking the settings away did not finish', async () => {
+    for (const failure of ['config-file', 'older-version'] as const) {
+      const h = officialHarness({
+        files: [windowsDesktop],
+        source: 'account',
+        stored: writtenEnvironment,
+        legacy: failure === 'older-version' ? writtenEnvironment : {},
+        overrides: failure === 'config-file'
+          ? { clearSettingsFile: async () => { throw new Error('无法读取 Antigravity 的设置') } }
+          : { clearWindowsEnvironment: async () => { throw new Error('无法确认 Antigravity 的连接设置是否已撤除，请重试') } },
+      })
+      await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow()
+      // Writes waiting in the queue saw the official choice while it was being taken away; then it goes back.
+      expect(h.saved).toEqual(['official', 'account'])
+      await expect(h.service.inspect()).resolves.not.toHaveProperty('official')
+    }
+  })
+
+  it('stays on the official account when a repeated switch back cannot finish', async () => {
+    const h = officialHarness({
+      files: [windowsDesktop],
+      source: 'official',
+      stored: writtenEnvironment,
+      overrides: { clearSettingsFile: async () => { throw new Error('无法读取 Antigravity 的设置') } },
+    })
+    await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow('无法读取 Antigravity 的设置')
+    expect(h.saved).toEqual(['official'])
+  })
+
+  it('reports the failed switch, not the failed restore of the earlier choice', async () => {
+    let calls = 0
+    const h = officialHarness({
+      files: [windowsDesktop],
+      source: 'account',
+      stored: writtenEnvironment,
+      overrides: {
+        clearSettingsFile: async () => { throw new Error('无法读取 Antigravity 的设置') },
+        saveAccountSource: async () => {
+          calls += 1
+          if (calls > 1) throw new Error('settings.json is read-only')
+        },
+      },
+    })
+    await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow('无法读取 Antigravity 的设置')
+    expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.source-restore-failed')
+  })
+
   it('switches to the current account by signing a key and writing it', async () => {
     const h = officialHarness({ files: [windowsDesktop], source: 'official' })
     const result = await h.service.switchSource('account', resolveKey)

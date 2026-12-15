@@ -80,6 +80,8 @@ export function useToolInstall(options: ToolInstallOptions) {
   const pendingManagedSwitch = useRef<((confirmed: boolean) => void) | null>(null)
   // 换装时官方那份已经卸掉、正在装星芒那份的工具（L1）：这时点「取消」，原来那个版本已经不在了。
   const switchUninstalled = useRef(new Set<ToolId>())
+  // 正在跑的那次安装（toolbox.run 的结果）：取消收下以后，等它真结束了再说结果（接手 #2375 的 A01）。
+  const installRuns = useRef(new Map<ToolId, Promise<boolean>>())
   /** done 传了就把「装完以后账号密钥写没写进去」记进去：首页装好时那句话要按它说（v4 批 04）。 */
   async function install(id: ToolId, version?: string, done?: { keyWritten?: boolean }): Promise<ToolInstallOutcome> {
     const state = toolbox.snapshot
@@ -118,6 +120,8 @@ export function useToolInstall(options: ToolInstallOptions) {
     let uninstalling = false
     let finishing = false
     let outcome: ToolInstallOutcome = 'installed'
+    // 主进程收下了取消（接手 #2375 的 A01）：要是安装照样做完了，这次不替它配账号。
+    const cancel = { accepted: false }
     // 按钮没拦住、主进程查出来没登录或余额为 $0（install-account-gate.ts）：没装，也不算失败，任务结束后说一句、去登录或充值。
     const gated: { gate?: InstallAccountGate } = {}
     // 装好了、收尾那一轮检测没成（接手 #2375 的 B02）：不当成安装失败往外抛，任务照装好结束，再单说检测没完成。
@@ -128,7 +132,7 @@ export function useToolInstall(options: ToolInstallOptions) {
     // 同步 Key 和重新检测还没跑完，版本号已经退回旧值、「更新」按钮跟着回弹，
     // 用户看到的是「装完了又要装一次」（yoyo 2026-09-20 真机反馈①）。
     // 用户中途取消时安装那一步抛出，收尾自然不会跑：本来就没装上，不用写 Key。
-    const finished = await toolbox.run(id, switchVersion && !preparing ? '正在卸载' : version ? `正在安装 ${version}` : preparing ? cliInstallStageLabel(plan.prepare[0], 0, total, toolName) : '正在安装', async (report) => {
+    const running = toolbox.run(id, switchVersion && !preparing ? '正在卸载' : version ? `正在安装 ${version}` : preparing ? cliInstallStageLabel(plan.prepare[0], 0, total, toolName) : '正在安装', async (report) => {
       switchUninstalled.current.delete(id)
       for (const [index, runtime] of plan.prepare.entries()) {
         report(cliInstallStageLabel(runtime, index, total, toolName))
@@ -181,10 +185,22 @@ export function useToolInstall(options: ToolInstallOptions) {
         throw cause
       }
       finishing = true
+      // 取消已经收下、主进程却装完了：以前照样同步密钥、写进这个工具，跟客户点的「取消」对不上。现在只重新检测，
+      // 照实说装好了，账号留给他自己连（接手 #2375 的 A01）。
+      if (cancel.accepted) { await toolbox.refresh(true).catch(() => undefined); return }
       report(installedToolSyncLabel)
       const keyWritten = await syncAfterToolInstalled(id, finalScan)
       if (done) done.keyWritten = keyWritten
-    }, { cancel: async () => preparing ? { cancelled: false, reason: '正在准备运行环境，此步骤无法取消；准备完成后将继续安装工具。' } : uninstalling || finishing ? { cancelled: false, reason: '此步骤已无法取消。' } : toolsApi.cancelInstall(id), notice: { updating, unfinished: () => outcome !== 'installed' } })
+    }, { cancel: async () => {
+      if (preparing) return { cancelled: false, reason: '正在准备运行环境，此步骤无法取消；准备完成后将继续安装工具。' }
+      if (uninstalling || finishing) return { cancelled: false, reason: '此步骤已无法取消。' }
+      const result = await toolsApi.cancelInstall(id)
+      if (result.cancelled) cancel.accepted = true
+      return result
+    }, notice: { updating, unfinished: () => outcome !== 'installed' } })
+    // 同一个工具已经在装时 run 当场回 false：别拿它盖掉正在跑的那一次。
+    if (!installRuns.current.has(id)) installRuns.current.set(id, running)
+    const finished = await running.finally(() => { if (installRuns.current.get(id) === running) installRuns.current.delete(id) })
     if (gated.gate && mounted.current) onInstallGate(gated.gate)
     if (finished && finalScan.failed && mounted.current) showFinalScanFailure(id, finalScan.cause)
     // run 返回 false 只有两种：用户取消了，或同一个工具已经有一次安装在跑。
@@ -557,8 +573,11 @@ export function useToolInstall(options: ToolInstallOptions) {
     const name = tools.find((tool) => tool.id === id)?.name ?? current?.name ?? '工具'
     // 换装卸完官方那份以后取消：检测结果还是卸之前那份，不能再说「仍为 v…」，卡片刷新后是「未安装」（接手 #2375 的 L1）。
     const switched = switchUninstalled.current.has(id)
+    const running = installRuns.current.get(id)
     const outcome = await toolbox.cancel(id)
     if (!outcome.cancelled) { if (outcome.reason) toast.show(outcome.reason, 'warn'); return }
+    // 取消收下了，安装却照样做完了（接手 #2375 的 A01）：不说「已取消」，由安装那头照实说装好了。
+    if (running && await running.then((completed) => completed, () => false)) return
     if (!mounted.current) return
     if (switched || !current?.status.installed) toast.show(`已取消安装 ${name}，未残留文件`, 'neutral')
     else if (current.currentVersion) toast.show(`已取消，${spacedName(name)}仍为 v${current.currentVersion.replace(/^v/, '')}`, 'neutral')
