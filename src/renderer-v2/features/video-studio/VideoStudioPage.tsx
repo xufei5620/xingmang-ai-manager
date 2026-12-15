@@ -164,7 +164,8 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
   const composing = studio.composeState.phase !== 'idle'
   const missing = shots.filter((shot) => !shot.clip).length
   const quotaAction = /余额|额度/.test(studio.error) && onOpenAccount
-  const folderAction = /作品库|AI 作品文件夹/.test(studio.notice)
+  // 说了东西存到哪儿的才挂「打开文件夹」（成片存好了那两句）；停下后「请在作品库和用量账单核对结果」那句只是请客户去核对，片段还没回来，不挂。
+  const folderAction = /保存至作品库|AI 作品文件夹/.test(studio.notice)
   const confirmGenerate = (ids: string[]) => { prices.refresh(); setConfirmation({ kind: 'generate', ids }) }
   const openDraw = (id: string) => { prices.refresh(); setDrawTarget(id) }
   const runConfirmation = () => {

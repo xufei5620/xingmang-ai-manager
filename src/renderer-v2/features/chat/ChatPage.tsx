@@ -662,7 +662,7 @@ type ExtraActions = Omit<ChatPageCreateActions, 'leave'>
 interface ExtraListItemProps { item: CreateExtraItem; current: boolean; locked: boolean; pageActive: boolean; actions: ExtraActions }
 const unreadableHistoryNote = '历史对话读取失败'
 // 出视频的两处确认框（新发的、重新生成的）都带这一句，同视频工作台的确认框（那边说「那几段」）。
-const videoWaitNote = '生成一段需要几分钟。中途停止时，已提交至服务端的片段仍会继续生成并扣费。'
+const videoWaitNote = '生成一段需要几分钟。中途停止后，服务端仍可能继续生成并计费。'
 const noExtraKinds: readonly CreateExtraKind[] = []
 const noExtraItems: readonly CreateExtraItem[] = []
 // 每一行前面的小图标：一眼分得出是对话、视频还是画布。

@@ -812,7 +812,8 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
         if (alive() && stoppingCount.current === 0) setStopping(false)
       }
     }
-    if (alive() && stillRunning) setNotice(`已停止。其中 ${stillRunning} 段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后自动放回对应镜头。`)
+    // 停不下来的那几段：扣没扣钱这时并不知道，只说还在按原请求号补查（resumeClip），回来了照样放回原来的镜头。
+    if (alive() && stillRunning) setNotice(`已停止。其中 ${stillRunning} 段仍在补查，服务端可能继续生成并计费。请勿重复提交，请在作品库和用量账单核对结果。`)
   }
 
   const compose = async () => {
