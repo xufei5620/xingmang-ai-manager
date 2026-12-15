@@ -166,7 +166,7 @@ import {
 } from './macos-install-location'
 import { privacyPolicyUrl, relaySiteExternalUrls, relaySites, sub2ApiSupportServiceUrl, supportServiceUrl, userAgreementUrl } from './relay-sites'
 import { createManualRedirectFetch } from './manual-redirect-fetch'
-import { createPaymentWindowController, resolvePaymentAppLaunchScheme, type PaymentWindowProxyMode } from './payment-window'
+import { createPaymentWindowController, resolvePaymentAccountOwner, resolvePaymentAppLaunchScheme, type PaymentWindowProxyMode } from './payment-window'
 import { createInvoicePortalWindowController, type InvoicePortalIdentity } from './invoice-portal-window'
 import { createPaymentOrderStatusReader } from './payment-status-reader'
 import { registerIpcHandlers, type AppWindowMode, type IpcRegistrationOptions } from './ipc'
@@ -2062,6 +2062,9 @@ if (!hasSingleInstanceLock) {
       legacy: credentialPersistence === 'durable' ? { list: () => savedAccounts.list(), getSession: (id, origin) => savedAccounts.getSession(id, origin),
         readActive: () => accountSessionStore.read() } : undefined,
       quiesce: async () => {
+        // 付款窗口最先关：下面等加速停下要是等过了期限，账号这一次已经做完（没换成），窗口却晚一步才关，
+        // 界面又停在「等待支付结果」。记下是谁的，没换成时由 onTransitionSettled 补报一次「已关闭」。
+        paymentWindow.suspend(resolvePaymentAccountOwner(accounts.getSiteId(), accounts.client.getSessionState()))
         // 排在安装后面还没轮到的「打开」当场出队，不陪前面的安装等到超时（#1085）。
         accountWork.abortQueued()
         // 主窗口点开另一个画布项目时，画布在问「要不要关掉当前项目」，这次点击占着账号工作（canvas:open-project）。
@@ -2075,7 +2078,6 @@ if (!hasSingleInstanceLock) {
         previous?.videoService.cancelAll()
         previous?.chatVideoService.cancelAll()
         previous?.canvasRuns.shutdown()
-        paymentWindow.destroy()
         invoicePortalWindow.destroy()
         // 补设置那次还在本机看工具开没开的，不陪它等 PowerShell 跑完；叫停管到下面这段等完，
         // 晚一步才开始的那次也不等（system-service.ts 的 stopTemplateFillWaits）。
@@ -2089,6 +2091,8 @@ if (!hasSingleInstanceLock) {
           resumeTemplateFill?.()
         }
       },
+      // 输错密码、两步验证、切换失败、点的就是当前账号：账号没换成，付款窗口那一笔照客户自己关窗那样报一次（复查第 2 块第 7 条）。
+      onTransitionSettled: () => paymentWindow.resume(resolvePaymentAccountOwner(accounts.getSiteId(), accounts.client.getSessionState())),
       onChanged: (siteId, state) => {
         // 历史账号的线路用上了才开始查（性能体检第 11 条，relay-route-controller.ts 文件头）：登上了，或者开机恢复它
         // 没连上、正等着重试（这时当前的站还是开机时那个没登录的星芒账号）。

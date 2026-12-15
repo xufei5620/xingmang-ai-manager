@@ -11,11 +11,19 @@ import { chatVideoAspect, chatVideoSeconds, type ChatMessage, type ChatSettings,
 export const maxParallelChatVideos = 3
 export const chatVideoFailedMessage = '此片段生成失败，请稍后重新生成'
 export const chatVideoBusyMessage = `已有 ${maxParallelChatVideos} 段视频正在生成，请等待其中一段完成后再发送`
-/** 点了「停止」，可这一单已经交给服务端：说清钱已经扣了、这里接着等。 */
-export const chatVideoBilledNotice = '该片段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后保留在此处。'
+/**
+ * 点了「停止」，主进程说这一单可能照样出（mayStillComplete，或取消报错）：扣没扣钱这时并不知道，不说「已完成扣费」。
+ * 这里接着拿原请求号去查（useChatController 的 resumeVideo），请客户别再交一单，结果以作品库和用量账单为准。
+ */
+export const chatVideoBilledNotice = '服务端可能仍在生成视频并计费。正在查询原任务，请勿重复提交。请在作品库和用量账单核对结果。'
 
 /** 这一单出到哪一步；只在这一次打开页面时有，不存。 */
 export interface ChatVideoProgress { stage: AiVideoProgressEvent['stage']; value?: number; delayed?: boolean }
+
+/** 交视频之前聊天记录没存下：这一单没交（交了重开以后就接不回来，钱白花）。横条上配「仅重试保存」。 */
+export const chatVideoUnsavedMessage = '聊天记录未能保存到本机，本次视频请求未提交。请保留窗口，重试保存后再确认生成。'
+/** 「仅重试保存」存好了：只存了记录，没有替客户再交一单。 */
+export const chatSavedOnlyNotice = '聊天记录已保存。本次只保存记录，未发起新请求。'
 
 /** 这个视频模型能选的几档时长里，离记着的那一档最近的；模型还没定时照记着的。 */
 export function chatVideoSecondsFor(settings: Pick<ChatSettings, 'model' | 'videoSeconds'>): number {

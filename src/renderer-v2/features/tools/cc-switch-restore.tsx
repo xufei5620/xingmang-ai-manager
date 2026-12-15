@@ -1,4 +1,4 @@
-import type { ProviderConfigSummary } from '../../../../electron/ipc-contract'
+import type { AccountSourceTarget, ExternalClientSourceSwitchResult, ExternalClientStatus, ProviderConfigSummary } from '../../../../electron/ipc-contract'
 import { Button, Dialog } from '../../ui'
 import { spacedName } from './model'
 
@@ -19,6 +19,16 @@ export function needsCcSwitchExitFirst(config: CcSwitchMark): boolean {
  */
 export function remindsAfterCcSwitchRestore(config: CcSwitchMark, afterCcSwitchExit: boolean): boolean {
   return !afterCcSwitchExit && config?.ccSwitchLeftover === 'provider'
+}
+
+/**
+ * Claude Desktop 正在用 CC Switch 加的那份（主进程只认它固定的编号，ccSwitchProfile）时点「一键恢复」：恢复成了也弹
+ * 同一个「已恢复为当前账号」框（0.2.27 复查 L3）。客户在 CC Switch 里再点一次就又被接管，跟命令行工具一样要提醒。
+ * 没有「请先退出 CC Switch」那一问：CC Switch 退出时写回的那一套不含 Claude Desktop（读 CC Switch 4.0.54 源码，#2366）。
+ * 星芒那份用不上了、要客户在配置框里重新保存一次的（reconnect）这一回还没恢复，不弹。
+ */
+export function remindsAfterExternalCcSwitchRestore(status: Pick<ExternalClientStatus, 'ccSwitchProfile'> | undefined, target: AccountSourceTarget, outcome: ExternalClientSourceSwitchResult['outcome'] | undefined): boolean {
+  return target === 'account' && status?.ccSwitchProfile === true && outcome === 'switched'
 }
 
 export function ccSwitchExitFirstText(name: string): string {

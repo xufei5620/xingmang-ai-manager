@@ -356,6 +356,8 @@ let releaseUninstall: () => void = () => undefined
 let leftoverCleanups = 0
 let nextInstallHeld = false
 let releaseInstall: (error?: string) => void = () => undefined
+// ?finalScanFail=1：装好以后收尾那一轮检测（强制重扫）失败一次，之后照常（接手 #2375 的 B02）。
+let failNextForcedScan = false
 // 同主进程：Node.js 按 runtime:node 一个键排队，没装完时再要一次拿到的是同一次（installation-queue.ts）。
 let nodeInstallInFlight: ReturnType<XingmangApi['installNodeRuntime']> | null = null
 let imageSkillUpdated = false
@@ -693,6 +695,7 @@ const methods = {
       detail: null, status: 200, durationMs: 15, checkedAt: new Date().toISOString() }
   },
   scanSystem: async (_force, options) => {
+    if (_force && failNextForcedScan) { failNextForcedScan = false; throw new Error('本地探针暂时不可用') }
     // 同主进程：开机首屏先拿上次落盘的结果（Grok 那时还没装），真扫描随后才回来。
     if (options?.acceptCached && query.has('cachedScan')) {
       const cached = structuredClone(system)
@@ -964,6 +967,7 @@ const methods = {
     }
     if (query.has('installPermissionDenied')) throw new Error(`Grok CLI 安装失败：npm 官方源：EPERM: operation not permitted, mkdir`)
     system.clis[provider] = { ...system.clis[provider], installed: true, version: '2.0.0', latestVersion: '2.0.0', updateAvailable: false }
+    if (query.has('finalScanFail')) failNextForcedScan = true
   },
   // 同主进程：取消只是递个话，那次安装自己报错结束（测试里用 releaseInstall 放行）。
   cancelCliInstall: async () => ({ cancelled: true, reason: null }),

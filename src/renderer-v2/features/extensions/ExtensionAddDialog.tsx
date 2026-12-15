@@ -215,8 +215,9 @@ export function ExtensionAddDialog({
       ...(oauthClient && !oauthUnavailable ? { oauthClientId: oauthClient.trim() } : {}),
       ...(oauthResource && !oauthUnavailable ? { oauthResource: oauthResource.trim() } : {}),
     }
-    // 当前这个工具的同名在上面 customMcpProblem 里已经拦过；勾上的别的工具要现问一遍，免得把那边原来那条换掉。
-    const taken = await mcpNameTakenIn(api, formTargets.filter((target) => target !== provider), name, shownScope)
+    // 上面 customMcpProblem 拿的是打开页面时读的那份，可能是旧的、可能没读出来；勾上的每个工具（连同当前这个）都现问一遍，
+    // 免得把那边原来那条换掉。
+    const taken = await mcpNameTakenIn(api, formTargets, name, shownScope, codexViaDesktop)
     if (taken.length) {
       const names = extensionToolNames(taken, codexViaDesktop)
       throw new Error(`${names} 中已存在名为「${name}」的连接，为保留原连接，本次未添加。请更换名称，或取消勾选 ${names}。`)

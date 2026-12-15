@@ -1,4 +1,4 @@
-import type { PlatformCapabilities, ProviderId, SystemSnapshot } from '../../../../electron/ipc-contract'
+import type { PlatformCapabilities, ProviderId, SystemSnapshot, ToolStatus } from '../../../../electron/ipc-contract'
 import { minimumSupportedNodeVersion } from '../../../../electron/versions'
 import { rawErrorMessage } from '../../business-common'
 
@@ -46,6 +46,17 @@ const installRuntimeNames: Record<InstallRuntimeId, string> = { node: 'Node.js' 
  */
 export function cliNeedsNodeRuntime(platform: Pick<PlatformCapabilities, 'cliNeedsNodeRuntime'> | null | undefined, provider: ProviderId): boolean {
   return platform?.cliNeedsNodeRuntime?.[provider] ?? true
+}
+
+/**
+ * 已经装好的工具现在能不能直接用、要不要先有 Node.js：官方安装器装的 Claude Code、Codex CLI 是独立程序，首页照样能打开，
+ * 以前引导里还按「装它要不要 Node.js」那张表判，没有 Node.js 就停在「准备工具」、要客户先装一遍运行环境（接手 #2375 的 F3）。
+ * 只管「现在能不能用」；装、重装、更新照旧按 cliNeedsNodeRuntime 准备。别处装的（path）认不出是哪种，照旧按要处理。
+ */
+export function cliNeedsNodeToRun(platform: Pick<PlatformCapabilities, 'cliNeedsNodeRuntime'> | null | undefined, provider: ProviderId,
+  status: Pick<ToolStatus, 'installed' | 'installSource'> | null | undefined): boolean {
+  if (status?.installed === true && status.installSource === 'native' && (provider === 'claude' || provider === 'codex')) return false
+  return cliNeedsNodeRuntime(platform, provider)
 }
 
 export interface CliInstallPlan {
