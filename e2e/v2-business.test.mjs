@@ -2413,6 +2413,35 @@ test('removing a custom plugin market asks first and only removes it after confi
   }
 })
 
+// 0.2.27 发版前复查 C4-14（yoyo 12-14「第四块字全按推荐」）：插件市场只加给 Codex CLI。筛到 Claude、Grok 时这一项灰着，
+// 表单标题写明给谁加；加好后筛选换到 GPT，不再在 Claude 的列表里报「已添加」却看不到变化。
+test('a plugin market goes to the Codex CLI only: other filters grey it out and adding one turns the filter to GPT', async () => {
+  const page = await fixture(`${hubAllTools}&customMarket`)
+  try {
+    await hubCatalogReady(page)
+    for (const [tool, name] of [['claude', 'Claude'], ['grok', 'Grok']]) {
+      await page.getByTestId('hub-filter').click()
+      await page.getByTestId(`hub-filter-${tool}`).click()
+      await expect(page.getByTestId('hub-filter')).toHaveText(`装到：${name}`)
+      await page.getByTestId('hub-add').click()
+      await expect(page.getByTestId('hub-add-market')).toBeDisabled()
+      await page.keyboard.press('Escape')
+    }
+    await page.getByTestId('hub-filter').click()
+    await page.getByTestId('hub-filter-all').click()
+    await openHubAdd(page, 'market')
+    const form = page.getByRole('dialog', { name: '给 Codex CLI 添加插件市场', exact: true })
+    await form.getByTestId('plugins-source').fill('owner/market')
+    await form.getByTestId('plugins-form-submit').click()
+    await form.waitFor({ state: 'detached' })
+    await waitForToast(page, '已添加，列表已更新')
+    assert.deepEqual((await callsNamed(page, 'add-marketplace')).map((call) => call.args), [{ source: 'owner/market' }])
+    await expect(page.getByTestId('hub-filter')).toHaveText('装到：GPT')
+  } finally {
+    await page.close()
+  }
+})
+
 test('a custom connection checks its name first and then goes to every tool picked', async () => {
   const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
   try {

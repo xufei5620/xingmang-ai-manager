@@ -533,6 +533,12 @@ const customMarketMethods = {
     customMarkets = customMarkets.filter((market) => market.name !== name)
     return { plugins: [], marketplaces: customMarkets }
   },
+  // 「添加插件市场」那张表单交上来的：照主进程加给 Codex CLI，清单里多一个。
+  addMarketplace: async (input: Parameters<V2Bridge['addMarketplace']>[0]) => {
+    record('add-marketplace', input)
+    customMarkets = [...customMarkets, { name: 'new-market', root: '/Users/me/new-market' }]
+    return { plugins: [], marketplaces: customMarkets }
+  },
 } satisfies Partial<V2Bridge>
 const codexCatalogPlugin = {
   provider: 'codex' as const,

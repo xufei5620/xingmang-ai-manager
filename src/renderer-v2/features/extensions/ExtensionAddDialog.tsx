@@ -287,7 +287,7 @@ export function ExtensionAddDialog({
         open
         title={
           form === 'market'
-            ? '添加插件市场'
+            ? '给 Codex CLI 添加插件市场'
             : kind === 'mcp'
               ? '自定义连接'
               : kind === 'skill'
