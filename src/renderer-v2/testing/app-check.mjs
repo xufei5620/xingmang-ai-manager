@@ -5291,7 +5291,7 @@ test('the start page offers a film and the canvas under the examples, and says o
     assert.deepEqual(await empty.getByTestId('chat-start-modes').getByRole('button').allTextContents(), ['图片生成描述生成 · 参考图编辑', '视频生成描述生成 · 图片转视频', '智能对话问答 · 写作 · 翻译 · 编程'])
     await page.getByTestId('create-start').getByText('进阶创作', { exact: true }).waitFor()
     assert.equal(await page.getByTestId('create-card-video').textContent(), '分镜视频分镜编写 · 分段生成 · 字幕合成')
-    assert.equal(await page.getByTestId('create-card-canvas').textContent(), '无限画布多图组合 · 精修 · 模板 · 角色一致独立窗口')
+    assert.equal(await page.getByTestId('create-card-canvas').textContent(), '创作工坊多图组合 · 精修 · 模板 · 角色一致独立窗口')
 
     // 画布那张卡开的是画布窗口。
     await page.getByTestId('create-card-canvas').click()
