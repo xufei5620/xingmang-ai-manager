@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ProviderConfigSummary, ProviderId } from '../../../../electron/ipc-contract'
 import { relayProviderBaseUrls } from '../../../../electron/relay-sites'
-import { accountSwitchTarget, brokenConfigRepairTarget, canSwitchToManagedInstall, canUninstallTool, ccSwitchLeftoverFor, brokenConfigOf, codexNeedsRepair, readyOnceRepaired, foreignKeyKind, switchAccountLabel, codexDesktopUpdateKind, codexDesktopVersionAdvice, configDirectoryMenuItem, connectionReady, externalInstallHint, greeting, isExternallyManagedInstall, isUnrecognizedInstall, officialAccountSubtitle, presentTools, providerFor, recommendedVersionVerb, revertVersion, rollbackVersion, sourceFor, spacedName, subscriptionWarning, toolAvailability, toolInstallDirectory, toolUpdateOffer, updateCheckFailure, updateButtonHint, updatesOutsideApp, versionSubtitle, type ToolboxSnapshot, type ToolPresentation } from './model'
+import { accountSwitchTarget, brokenConfigRepairTarget, canSwitchToManagedInstall, canUninstallTool, ccSwitchLeftoverFor, brokenConfigOf, codexNeedsRepair, readyOnceRepaired, foreignKeyKind, switchAccountLabel, codexDesktopUpdateKind, codexDesktopVersionAdvice, configDirectoryMenuItem, connectionReady, externalInstallHint, greeting, isExternallyManagedInstall, isUnrecognizedInstall, officialAccountSubtitle, officialLoginState, presentTools, providerFor, recommendedVersionVerb, revertVersion, rollbackVersion, sourceFor, spacedName, subscriptionWarning, toolAvailability, toolInstallDirectory, toolUpdateOffer, updateCheckFailure, updateButtonHint, updatesOutsideApp, versionSubtitle, type ToolboxSnapshot, type ToolPresentation } from './model'
 import {
   writeManualSourceMarker,
   type SourceMarkerStorage,
@@ -826,6 +826,22 @@ describe('renderer subscription warning', () => {
     expect(subscriptionWarning({ ...resets, subscriptionOnly: true }, 100)).toBeNull()
     expect(subscriptionWarning({ ...resets, expiringSoon: true }, 1)).toBe('订阅 10月3日到期，到期后将从余额扣费。')
     expect(subscriptionWarning({ ...resets, resetsAt: null }, 1)).toBe('订阅仅剩 $3.00，用尽后将从余额扣费。')
+  })
+})
+
+describe('renderer official login state', () => {
+  it('takes an email or the Claude login record as signed in', () => {
+    expect(officialLoginState({ officialAccountEmail: 'chatgpt@example.test' })).toBe('signedIn')
+    expect(officialLoginState({ officialAccountEmail: null, officialLoginPresent: true })).toBe('signedIn')
+  })
+
+  it('admits it cannot tell when the Claude login record could not be read', () => {
+    expect(officialLoginState({ officialAccountEmail: null, officialLoginPresent: null })).toBe('unknown')
+  })
+
+  it('keeps the old answer when there is no email and no login record was read', () => {
+    expect(officialLoginState({ officialAccountEmail: null, officialLoginPresent: false })).toBe('absent')
+    expect(officialLoginState({ officialAccountEmail: null })).toBe('absent')
   })
 })
 

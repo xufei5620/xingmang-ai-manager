@@ -508,6 +508,18 @@ export function officialAccountSubtitle(
   return { text: parts.join(' · '), renewal: `${renewsAt.getFullYear()}年${renewsAt.getMonth() + 1}月${renewsAt.getDate()}日续期` }
 }
 
+/**
+ * 官方账号那一栏登没登录：读得出邮箱的（ChatGPT、Grok 登录）就是登录了。Claude Code 的邮箱不在
+ * 读得到的配置里，按主进程读的登录记录（officialLoginPresent）说；记录读不出来是 unknown，写「登录
+ * 状态未确认」，不说成待登录（#2375 B09）。别的工具没有这一项，照旧按邮箱。
+ */
+export function officialLoginState(
+  config: Pick<ProviderConfigSummary, 'officialAccountEmail' | 'officialLoginPresent'>,
+): 'signedIn' | 'unknown' | 'absent' {
+  if (config.officialAccountEmail || config.officialLoginPresent === true) return 'signedIn'
+  return config.officialLoginPresent === null ? 'unknown' : 'absent'
+}
+
 // 与旧界面 formatOfficialRelative 的分档一致，客户在两个版本之间看到的说法不变。
 function renewalDistance(ms: number): string {
   if (ms < 90_000) return '即将'

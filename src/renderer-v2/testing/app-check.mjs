@@ -11216,6 +11216,27 @@ test('official source saving does not prepare or replace an account key', async 
   } finally { await page.close() }
 })
 
+// #2375 B09：Claude Code 读不到邮箱，配置里官方账号那一栏按登录记录说登没登录，读不出来说未确认，不再一律「待登录」。
+test('the Claude configuration says whether its official login was found', async () => {
+  for (const [mode, description, pill, line] of [
+    ['present', '已登录', '已登录', '不扣当前账号余额'],
+    ['unknown', '登录状态未确认', '登录状态未确认', '请在 Claude Code 中核对官方账号后重新检测。'],
+    ['absent', '使用您的官方订阅', '待登录', '尚未登录。保存后请打开 Claude Code，按提示登录官方账号'],
+  ]) {
+    const page = await open(`claudeLogin=${mode}`)
+    try {
+      await openToolConfiguration(page, 'claude')
+      const dialog = page.getByTestId('config-dialog')
+      const official = page.getByTestId('tool-source-official')
+      assert.equal(await official.getAttribute('aria-checked'), 'true')
+      await official.getByText(description, { exact: true }).waitFor()
+      assert.equal(await page.getByTestId('tool-official-login').textContent(), pill)
+      await dialog.getByText(line, { exact: true }).waitFor()
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
 // v4：配置里官方账号那一栏能直接看额度。同一时间只开一个弹窗，所以先关配置再开额度（原型也是这样换过去的）。
 test('the official account in the configuration opens the ChatGPT quota in place of the configuration', async () => {
   const page = await open('official=1&officialEmail=1')
