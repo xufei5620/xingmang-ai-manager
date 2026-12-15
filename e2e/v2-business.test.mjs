@@ -3518,6 +3518,32 @@ test('a plan that cannot be paid from the balance never offers to top up the sho
   }
 })
 
+// M2「余额支付撤下」（yoyo 12-15 回）：框开着时后台把套餐改成不能用余额付，价格没变。以前框里支付方式悄悄换成在线支付，
+// 点下去却仍按余额下单，被后台拒掉。现在这次不下单，框顶说清楚；换好的在线支付再点照常开支付窗口。
+test('a plan that stops taking the balance while its dialog is open is not bought from the balance', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&planBalancePay=1')
+  try {
+    await page.getByRole('button', { name: '购买', exact: true }).click()
+    const purchase = page.getByRole('dialog', { name: '购买外部订阅' })
+    const pay = purchase.getByRole('button', { name: '使用余额支付 $5', exact: true })
+    await pay.waitFor()
+    await page.evaluate(() => window.subscriptionPlanHarness.set({ allowBalancePay: false }))
+
+    await pay.click()
+    const notice = purchase.getByTestId('account-subscription-plan-changed')
+    await notice.getByText('支付方式已更新', { exact: true }).waitFor()
+    assert.equal(await notice.getByText('该套餐已不支持使用余额支付，请选择其他支付方式后重新支付。', { exact: true }).count(), 1)
+    assert.deepEqual(await subscriptionCalls(page), [])
+    assert.equal(await purchase.getByText('账号余额', { exact: true }).count(), 0)
+
+    await purchase.getByRole('button', { name: '打开支付窗口', exact: true }).click()
+    await page.getByTestId('account-payment-notice').getByText('XM-VISUAL-SUBSCRIPTION', { exact: true }).waitFor()
+    assert.deepEqual((await subscriptionCalls(page)).map((call) => call.name), ['create-subscription-payment'])
+  } finally {
+    await page.close()
+  }
+})
+
 test('a plan taken down while its purchase dialog is open cannot be bought from the stale dialog', async () => {
   const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&planBalancePay=1', (next) => next.clock.install())
   try {
