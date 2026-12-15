@@ -161,6 +161,45 @@ describe('safe local data files', () => {
     expect(fs.readFileSync(filePath, 'utf8')).toBe('second')
   })
 
+  it('asks the caller right before the replace, with the new content already next to the file, and keeps the file when it says no', async () => {
+    const directory = temporaryDirectory()
+    const filePath = path.join(directory, 'report.txt')
+    await writeAtomicSafeUtf8File(filePath, 'first', '测试导出')
+    const seen: string[][] = []
+    await expect(writeAtomicSafeUtf8File(filePath, 'second', '测试导出', {
+      beforeReplace() {
+        seen.push(fs.readdirSync(directory).sort())
+        throw new Error('changed meanwhile')
+      },
+    })).rejects.toThrow('changed meanwhile')
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toHaveLength(2)
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('first')
+    expect(fs.readdirSync(directory)).toEqual(['report.txt'])
+
+    await writeAtomicSafeUtf8File(filePath, 'third', '测试导出', { beforeReplace() { seen.push([]) } })
+    expect(seen).toHaveLength(2)
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('third')
+  })
+
+  it('asks the caller again before a retried replace', async () => {
+    const filePath = path.join(temporaryDirectory(), 'report.txt')
+    await writeAtomicSafeUtf8File(filePath, 'first', '测试导出')
+    const original = fs.promises.rename.bind(fs.promises)
+    let locked = 1
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to, ...rest) => {
+      if (locked > 0 && path.resolve(String(to)) === path.resolve(filePath)) {
+        locked -= 1
+        throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' })
+      }
+      return original(from, to, ...rest)
+    })
+    let asked = 0
+    await writeAtomicSafeUtf8File(filePath, 'second', '测试导出', { beforeReplace() { asked += 1 } })
+    expect(asked).toBe(2)
+    expect(fs.readFileSync(filePath, 'utf8')).toBe('second')
+  })
+
   it('refuses a non-atomic in-place overwrite when rename stays locked', async () => {
     const filePath = path.join(temporaryDirectory(), 'report.txt')
     await writeAtomicSafeUtf8File(filePath, 'first', '测试导出')
