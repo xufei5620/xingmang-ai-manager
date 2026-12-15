@@ -194,8 +194,44 @@ describe('moving saved phrases to a new computer', () => {
     const storage = memoryStorage()
     await createHistoryWriter(files.api, null).save({ ...createWorkspace(scope), conversations: [conversation('here')], phrases: ['本机的一句', '两边都有'] })
     const transfer = createChatTransfer(files.bridge, storage, scope, () => undefined)
-    expect(await transfer.importConversations([conversation('here')], ['两边都有', '旧电脑的一句'])).toEqual({ added: 0, updated: 0, skipped: 0, videosAdded: 0, videosSkipped: 0 })
+    expect(await transfer.importConversations([conversation('here')], ['两边都有', '旧电脑的一句'])).toEqual({
+      added: 0, updated: 0, skipped: 0, phrases: { added: 1, existing: 1, skipped: 0 }, videosAdded: 0, videosSkipped: 0,
+    })
     expect((await loadChatHistory(files.api, storage, scope)).state.phrases).toEqual(['本机的一句', '两边都有', '旧电脑的一句'])
+  })
+
+  // B29：只导常用语时，以前写进去了却说「文件中的设置与本机一致，无需修改。」。设置页按这几个数说话。
+  it('counts phrases added, already here and left out, counting a phrase repeated in the file once', async () => {
+    const files = memoryFiles()
+    const storage = memoryStorage()
+    const present = Array.from({ length: 29 }, (_, index) => `本机第 ${index} 句`)
+    await createHistoryWriter(files.api, null).save({ ...createWorkspace(scope), phrases: present })
+    const transfer = createChatTransfer(files.bridge, storage, scope, () => undefined)
+    expect((await transfer.importConversations([], ['旧电脑甲', '旧电脑乙', '旧电脑乙', present[0]!])).phrases).toEqual({ added: 1, existing: 1, skipped: 1 })
+    files.bridge.writeAiChatHistory.mockClear()
+    // 再导一次：甲已经在了，乙还是放不下，什么都不写。
+    expect((await transfer.importConversations([], ['旧电脑甲', '旧电脑乙'])).phrases).toEqual({ added: 0, existing: 1, skipped: 1 })
+    expect(files.bridge.writeAiChatHistory).not.toHaveBeenCalled()
+  })
+
+  it('compares imported phrases the way they are saved, so a key in one is not imported twice', async () => {
+    const files = memoryFiles()
+    const storage = memoryStorage()
+    const transfer = createChatTransfer(files.bridge, storage, scope, () => undefined)
+    const withKey = '用这个密钥 sk-live-0123456789abcdef 试一下'
+    expect((await transfer.importConversations([], [withKey])).phrases).toEqual({ added: 1, existing: 0, skipped: 0 })
+    files.bridge.writeAiChatHistory.mockClear()
+    expect((await transfer.importConversations([], [withKey])).phrases).toEqual({ added: 0, existing: 1, skipped: 0 })
+    expect(files.bridge.writeAiChatHistory).not.toHaveBeenCalled()
+    const saved = (await loadChatHistory(files.api, storage, scope)).state.phrases
+    expect(saved).toHaveLength(1)
+    expect(saved?.join('')).not.toContain('0123456789abcdef')
+  })
+
+  it('leaves the phrase counts out when the file has no phrases', async () => {
+    const files = memoryFiles()
+    const transfer = createChatTransfer(files.bridge, memoryStorage(), scope, () => undefined)
+    expect(await transfer.importConversations([conversation('from-old-computer')])).not.toHaveProperty('phrases')
   })
 
   it('writes nothing when the file brings no new conversation and no new phrase', async () => {
