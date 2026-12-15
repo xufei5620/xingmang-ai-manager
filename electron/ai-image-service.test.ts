@@ -1251,7 +1251,7 @@ describe('canvas image service after a stop', () => {
 
     requests[0].resolve(response({ data: [{ url: 'https://download.example/a.png' }] }))
     await vi.waitFor(() => expect(onFinishedAfterStop).toHaveBeenCalledWith({
-      requestId: 'chat-image-stopped', error: aiImageDownloadMessages.failed, downloadHeld: { senderId: 4 },
+      requestId: 'chat-image-stopped', error: aiImageDownloadMessages.failed, downloadHeld: { senderId: 4, userId: 7 },
     }))
     expect(service.hasHeldDownload(7, 'chat-image-stopped')).toBe(true)
     expect(addTag).not.toHaveBeenCalled()
@@ -1262,7 +1262,7 @@ describe('canvas image service after a stop', () => {
   })
 
   it('builds the page notice only for a stop whose picture is waiting to be downloaded again', () => {
-    expect(buildImageDownloadHeldNotice({ requestId: 'r1', error: aiImageDownloadMessages.failed, downloadHeld: { senderId: 4 } }))
+    expect(buildImageDownloadHeldNotice({ requestId: 'r1', error: aiImageDownloadMessages.failed, downloadHeld: { senderId: 4, userId: 7 } }))
       .toEqual({ senderId: 4, event: { requestId: 'r1', type: 'image-download-held' } })
     expect(buildImageDownloadHeldNotice({ requestId: 'r1', error: aiImageDownloadMessages.failed })).toBeNull()
     expect(buildImageDownloadHeldNotice({ requestId: 'r1', stored: 1 })).toBeNull()

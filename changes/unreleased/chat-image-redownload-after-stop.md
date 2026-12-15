@@ -7,3 +7,9 @@
   原来那句「图片已生成但下载失败，本次可能已扣费，请勿立即重复提交；请先检查网络，稍后再重新生成」，下面放
   「重新下载」，点了走原有的 `chat:retry-image-download`。重新下载回来的图跟停止后直接收到的一样记上「已停止，
   但已扣费」。发版前复查第 4 块 C4-28 对话这一半。
+- 画布那一半：停止后接着收的那张图没下下来、链接还记着时，`canvas-run-service.ts` 的 `noteHeldImageDownload`
+  按请求号找出是哪次运行哪个节点（停止刚按下、记录还没写完的先等它写完），推一次新的运行事件 `run-download-held`
+  （`CanvasRunDownloadHeldEvent`，跟 `run-charge` 一样不进 `events`，老内核收到不认）；`canvas-run-download-recovery.ts`
+  的认法从「失败」放宽到「失败或停止」：停止的节点也标 `recoverableDownload`，自己没报错时读出去的副本配上
+  「已生成但下载失败」那句，补回来按引擎规矩重算（一组几张没补全的照旧停止、不写张数那句）。画布页面那半在
+  xingmang-canvas 内核里，同步新 tag 后生效。没加新的宿主通道。

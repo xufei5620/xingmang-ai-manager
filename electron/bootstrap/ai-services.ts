@@ -617,6 +617,16 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       onFinishedAfterStop: (outcome) => {
         if ('error' in outcome) runtimeLog.log('warn', 'canvas', 'image.after-stop.failed', '停止后继续收的图没收到', outcome)
         else runtimeLog.log('info', 'canvas', 'image.after-stop.stored', '停止后继续收的图已放进素材库', outcome)
+        // 生成了、扣了费、没下下来：告诉画布是哪个节点，那个节点下放「重新下载」（C4-28）。canvasRuns 在下面建，
+        // 这里只在停止以后才会被叫到。
+        if ('error' in outcome && outcome.downloadHeld) {
+          void canvasRuns.noteHeldImageDownload(outcome.downloadHeld.userId, outcome.requestId).catch((error: unknown) => {
+            runtimeLog.log('warn', 'canvas', 'image.after-stop.notice.failed', '没能告诉画布哪张图可以重新下载', {
+              requestId: outcome.requestId,
+              reason: error instanceof Error ? error.message : String(error),
+            })
+          })
+        }
       },
       onRemoteDownloadFailed: (entry) => runtimeLog.log('warn', 'canvas', 'image.download.failed', '图片已生成但下载失败', entry),
       prepareReference: (bytes) => prepareImageReference(bytes, nativeChatImageCodec),

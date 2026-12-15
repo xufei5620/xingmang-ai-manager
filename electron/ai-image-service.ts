@@ -149,11 +149,11 @@ type AiImageStoreMetadata = { revisedPrompt?: string; projectId?: string; prompt
 
 /**
  * 停止后还在收的那张图最后怎样了，进日志。downloadHeld：图生成了、钱扣了、照链接没下下来，链接记着能「重新下载」；
- * 只在客户自己点停止时带上点停止的那个页面，换账号、关窗时不带，别的账号的页面永远听不到这一单（C4-28）。
+ * 只在客户自己点停止时带上点停止的那个页面和付钱的账号，换账号、关窗时不带，别的账号的页面永远听不到这一单（C4-28）。
  */
 export type AiImageAfterStopOutcome =
   | { requestId: string; stored: number }
-  | { requestId: string; error: string; downloadHeld?: { senderId: number } }
+  | { requestId: string; error: string; downloadHeld?: { senderId: number; userId: number } }
 
 /**
  * 停了以后没下下来、链接还记着的那一单（outcome.downloadHeld）要告诉哪个页面、告诉什么：对话页据此把那条回复换成
@@ -842,12 +842,12 @@ export function createAiImageService(options: {
     } catch (error) {
       const message = safeUpstreamMessage(error instanceof Error ? error.message : String(error))
       const held = heldDownload(operation.requestId)
-      const kept = held !== undefined && held.userId === operation.userId && held.entries.length > 0
-      if (kept) held.afterStop = true
+      const kept = held !== undefined && held.userId === operation.userId && held.entries.length > 0 ? held : undefined
+      if (kept) kept.afterStop = true
       outcome = {
         requestId: operation.requestId,
         error: message,
-        ...(kept && operation.cancelReason === 'user' ? { downloadHeld: { senderId: operation.senderId } } : {}),
+        ...(kept && operation.cancelReason === 'user' ? { downloadHeld: { senderId: operation.senderId, userId: kept.userId } } : {}),
       }
     }
     try { options.onFinishedAfterStop?.(outcome) } catch { /* logging is best effort */ }
