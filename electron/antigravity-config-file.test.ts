@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   antigravityConfigFilePath,
   antigravityConfigGatewayValues,
+  antigravityConfigLinkedMessage,
   buildAntigravityConfigBlocks,
   clearAntigravityConfigFile,
   parseAntigravityConfig,
@@ -222,15 +223,41 @@ describe.runIf(process.platform !== 'win32')('the Antigravity config file on dis
     fs.writeFileSync(elsewhere, '{}')
     fs.mkdirSync(path.dirname(configPath(home)), { recursive: true })
     fs.symlinkSync(elsewhere, configPath(home))
-    await expect(writeAntigravityConfigFile(environment, { homeDirectory: home })).rejects.toThrow('Antigravity 的设置')
+    await expect(writeAntigravityConfigFile(environment, { homeDirectory: home })).rejects.toThrow(/^Antigravity 的设置文件夹指向了其他位置，为安全起见未写入。请联系客服处理。$/)
     expect(fs.readFileSync(elsewhere, 'utf8')).toBe('{}')
 
     const linkedHome = homeDirectory()
     const target = path.join(linkedHome, 'dotfiles-gemini')
     fs.mkdirSync(target)
     fs.symlinkSync(target, path.join(linkedHome, '.gemini'))
-    await expect(writeAntigravityConfigFile(environment, { homeDirectory: linkedHome })).rejects.toThrow('Antigravity 的设置')
+    await expect(writeAntigravityConfigFile(environment, { homeDirectory: linkedHome })).rejects.toThrow(/^Antigravity 的设置文件夹指向了其他位置，为安全起见未写入。请联系客服处理。$/)
     expect(fs.readdirSync(target)).toEqual([])
+  })
+
+  it('says the folder points elsewhere when reading or clearing through a link, and keeps the original reason for the log', async () => {
+    const linkedHome = homeDirectory()
+    const target = path.join(linkedHome, 'dotfiles-gemini')
+    fs.mkdirSync(path.join(target, 'config'), { recursive: true })
+    const content = JSON.stringify(buildAntigravityConfigBlocks(environment))
+    fs.writeFileSync(path.join(target, 'config', 'config.json'), content)
+    fs.symlinkSync(target, path.join(linkedHome, '.gemini'))
+    for (const attempt of [
+      () => readAntigravityConfigFile({ homeDirectory: linkedHome }),
+      () => clearAntigravityConfigFile({ homeDirectory: linkedHome }, managed),
+    ]) {
+      const rejection = attempt()
+      await expect(rejection).rejects.toThrow(antigravityConfigLinkedMessage)
+      await expect(rejection).rejects.toHaveProperty('cause.message', 'Antigravity 的设置不能经过符号链接或目录联接')
+    }
+    expect(fs.readFileSync(path.join(target, 'config', 'config.json'), 'utf8')).toBe(content)
+  })
+
+  it('keeps the original reason when nothing on the way is a link', async () => {
+    const home = homeDirectory()
+    fs.mkdirSync(path.dirname(configPath(home)), { recursive: true })
+    fs.writeFileSync(configPath(home), '{}')
+    fs.linkSync(configPath(home), path.join(home, 'second-name.json'))
+    await expect(writeAntigravityConfigFile(environment, { homeDirectory: home })).rejects.toThrow('Antigravity 的设置必须是单链接普通文件')
   })
 
   it('refuses half a set of settings and writes nothing', async () => {

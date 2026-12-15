@@ -7,7 +7,8 @@ import {
   type AntigravityGatewayEnvironment,
 } from './antigravity-gateway'
 import { isRecord } from './input-guards'
-import { ensureSafeDataDirectory, readSafeUtf8File, writeAtomicSafeUtf8File } from './safe-local-data'
+import { resolveRelocatedPath } from './relocated-folders'
+import { ensureSafeDataDirectory, findReparseComponent, readSafeUtf8File, writeAtomicSafeUtf8File } from './safe-local-data'
 
 // Antigravity 自己的设置文件 ~/.gemini/config/config.json（Windows 是 %USERPROFILE%\.gemini\config\config.json）：
 // 顶层的 gateway、models 两项就是「企业网关」那一套，命令行 agy 和桌面端都读它（CC Switch 4.0.45 先发现的）。
@@ -147,8 +148,33 @@ export interface AntigravityConfigFileOptions {
   platform?: NodeJS.Platform
 }
 
+// 设置文件或它上面的文件夹（多半是 .gemini，同步配置的工具会把它换成链接）指向了别处：照 I8 照样不读不写，
+// 只把 safe-local-data 那句「不能经过符号链接或目录联接」换成客户看得懂、有下一步的话（yoyo 12-15「反重力链接提示」，
+// 0.2.27 发版前复查 A6）。原来那句挂在 cause 上进日志。
+export const antigravityConfigLinkedMessage = 'Antigravity 的设置文件夹指向了其他位置，为安全起见未写入。请联系客服处理。'
+
+/**
+ * 跑一步读或写，出错时看路上是不是有链接：C 盘搬家那种认可的联接先换成实际位置（同 safe-local-data 自己的做法），
+ * 还剩链接的就是被拒的原因，换成上面那句；别的错（读不懂、写不进、太大）原样往外抛。
+ */
+async function refusingLinks<T>(filePath: string, operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation()
+  } catch (error) {
+    if (findReparseComponent(resolveRelocatedPath(filePath)) !== null) throw new Error(antigravityConfigLinkedMessage, { cause: error })
+    throw error
+  }
+}
+
 async function readConfigText(filePath: string): Promise<string | null> {
-  return readSafeUtf8File(filePath, label, maximumConfigBytes)
+  return refusingLinks(filePath, () => readSafeUtf8File(filePath, label, maximumConfigBytes))
+}
+
+async function replaceConfigText(filePath: string, content: string): Promise<void> {
+  await refusingLinks(filePath, async () => {
+    ensureSafeDataDirectory(path.dirname(filePath), label)
+    await writeAtomicSafeUtf8File(filePath, content, label)
+  })
 }
 
 /** 文件里的网关设置（见 antigravityConfigGatewayValues）；没有文件、没有网关都是空的。 */
@@ -168,10 +194,10 @@ export async function writeAntigravityConfigFile(
 ): Promise<AntigravityEnvironmentWriteOutcome> {
   assertCompleteAntigravityEnvironment(environment)
   const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
-  ensureSafeDataDirectory(path.dirname(filePath), label)
+  await refusingLinks(filePath, async () => ensureSafeDataDirectory(path.dirname(filePath), label))
   const content = planAntigravityConfigWrite(await readConfigText(filePath), environment)
   if (content === null) return 'unchanged'
-  await writeAtomicSafeUtf8File(filePath, content, label)
+  await replaceConfigText(filePath, content)
   return 'written'
 }
 
@@ -183,6 +209,6 @@ export async function clearAntigravityConfigFile(
   const filePath = antigravityConfigFilePath(options.homeDirectory, options.platform)
   const content = planAntigravityConfigClear(await readConfigText(filePath), isManaged)
   if (content === null) return 'unchanged'
-  await writeAtomicSafeUtf8File(filePath, content, label)
+  await replaceConfigText(filePath, content)
   return 'removed'
 }
