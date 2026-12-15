@@ -7215,6 +7215,50 @@ test('a renderer reloaded after the tray released it skips the startup round and
   } finally { await page.close() }
 })
 
+// 界面进程中断后主进程自动重新加载（electron/renderer-crash-recovery.ts），一分钟里第一次的地址带 recovered=原因：
+// 回到中断前那一页，开机那几句、开机检查不再来一遍，角落说一句「界面已自动恢复」（yoyo 12-15「崩溃回原页」）。
+test('a renderer reloaded after a crash returns to its page and says the interface recovered', async () => {
+  const page = await open('startupUpdate=1&diagnostics=1&recovered=oom', false, () => {
+    sessionStorage.setItem('xingmang-v2-release-page', JSON.stringify({ page: 'chat' }))
+    window.__supportClipboard = []
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.__supportClipboard.push(text) } } })
+  })
+  try {
+    await page.waitForFunction(() => document.querySelector('[data-testid="nav-chat"]')?.getAttribute('aria-current') === 'page')
+    const notice = page.getByTestId('startup-notice-renderer-recovered')
+    await notice.waitFor()
+    await expect(notice).toContainText('界面已自动恢复')
+    await expect(notice).toContainText('星芒界面意外中断，已自动重新加载并返回原页面。已保存的对话和作品不受影响；中断时正在生成的图片完成后将存入作品库。')
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'runDiagnostics' || entry.method === 'runStartupUpdate')), false)
+    assert.equal(await page.getByTestId('startup-notice-update').count(), 0)
+    // 读完就从地址里去掉：之后哪里按这个地址重新加载都当普通开机。
+    assert.equal(await page.evaluate(() => new URLSearchParams(location.search).has('recovered')), false)
+    assert.equal(await page.evaluate(() => new URLSearchParams(location.search).has('startupUpdate')), true)
+    await page.getByTestId('startup-notice-renderer-recovered-primary').click()
+    await expect.poll(() => page.getByTestId('startup-notice-renderer-recovered').count()).toBe(0)
+    const copied = await page.evaluate(() => window.__supportClipboard)
+    assert.equal(copied.length, 1)
+    assert.match(copied[0], /做什么：星芒界面意外中断/)
+    assert.match(copied[0], /结果：已自动重新加载并返回原页面/)
+    assert.match(copied[0], /原话：oom/)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the recovered notice closes with its second button', async () => {
+  const page = await open('recovered=crashed', false, () => {
+    sessionStorage.setItem('xingmang-v2-release-page', JSON.stringify({ page: 'settings', section: 'about' }))
+  })
+  try {
+    await page.getByTestId('page-settings').waitFor()
+    const notice = page.getByTestId('startup-notice-renderer-recovered')
+    await notice.waitFor()
+    await page.getByTestId('startup-notice-renderer-recovered-secondary').click()
+    await expect.poll(() => page.getByTestId('startup-notice-renderer-recovered').count()).toBe(0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('the renderer remembers its page for a reload and tells the host it is busy while a dialog is open', async () => {
   const page = await open()
   try {
