@@ -8812,6 +8812,10 @@ function CanvasWorkspace({
     })
     closeGuardRef.current = guard
     const unsubscribeRequest = host.onCloseRequested(({ requestId }) => {
+      // 工坊里的名称、字幕失焦才交给时间轴（C4-19）。点窗口的关闭按钮、按快捷键关窗都不会让输入框失焦，
+      // 先让它交上来，再判断有没有没存的改动，免得刚改的名字没存就关了。
+      const focused = document.activeElement
+      if (focused instanceof HTMLElement && focused.closest('.tl-dock')) focused.blur()
       timelineExportRef.current?.abort()
       const request = guard.request(requestId)
       closeRequestRef.current = requestId

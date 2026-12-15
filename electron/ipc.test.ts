@@ -9631,6 +9631,35 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(accountService.getSessionState).toHaveBeenCalledOnce()
     })
 
+    // KEY-02：只改额度、到期时间时工具用的还是这一把，本机工具密钥记录里那条不能清，不然密钥页的「在用」标记就没了。
+    it.each([
+      ['keeps the tool key record when only the limits change', 'managed-codex-key', 'codex-pro', false],
+      ['drops the tool key record when the group changes', 'managed-codex-key', 'codex-max', true],
+      ['drops the tool key record when the name changes', 'renamed-key', 'codex-pro', true],
+    ] as const)('%s', async (_name, name, group, dropped) => {
+      const accountService = accountServiceStub()
+      vi.mocked(accountService.getSessionState).mockReturnValue({
+        authenticated: true,
+        account: { userId: 42, username: 'tester', group: 'default', role: 1, quota: 1_000, usedQuota: 0 },
+      })
+      vi.mocked(accountService.updateKey).mockResolvedValue(undefined)
+      const managedCliKeys: NonNullable<Parameters<typeof registerIpcHandlers>[0]['managedCliKeys']> = {
+        read: vi.fn(async () => [{ id: 7, provider: 'codex' as const, group: 'codex-pro', name: 'managed-codex-key', key: 'sk-cached-secret' }]),
+        save: vi.fn(async () => undefined),
+        remove: vi.fn(async () => undefined),
+      }
+      const chatKeyStore = { removeByKeyId: vi.fn(async () => undefined) }
+      register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, managedCliKeys, { chatKeyStore })
+
+      await expect(electronMocks.handlers.get('account:update-key')!(trustedEvent(), {
+        id: 7, name, group, remainQuota: 500, unlimitedQuota: false, expiredTime: -1,
+      })).resolves.toBeUndefined()
+
+      if (dropped) expect(managedCliKeys.remove).toHaveBeenCalledWith(42, 7)
+      else expect(managedCliKeys.remove).not.toHaveBeenCalled()
+      expect(chatKeyStore.removeByKeyId).toHaveBeenCalledWith(42, 7)
+    })
+
     it('keeps a successful remote update successful when one local cache cannot be cleared', async () => {
       const accountService = accountServiceStub()
       vi.mocked(accountService.getSessionState).mockReturnValue({
@@ -12137,6 +12166,62 @@ describe('Antigravity channels', () => {
     expect(antigravity.openCli).toHaveBeenLastCalledWith(service.readStoredConfig().workspace, expect.any(Function), undefined)
     expect(() => electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), { path: folder })).toThrow('项目文件夹路径格式错误')
     expect(antigravity.openCli).toHaveBeenCalledTimes(2)
+  })
+
+  // #2375 B05：Antigravity 命令行以前不问这一句，主目录、桌面这一类照开。
+  it('asks before opening agy in the home folder, like the other command line tools', async () => {
+    const { service, antigravity } = withAntigravity()
+    const { runtimeLog } = register(service)
+    const home = os.homedir()
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), home)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(1)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledWith(expect.objectContaining({
+      title: '该文件夹范围过大',
+      buttons: ['新建项目文件夹', '更换文件夹', '仍然打开'],
+    }))
+    expect(antigravity.openCli).toHaveBeenLastCalledWith(home, expect.any(Function), undefined)
+    expect(runtimeLog.log).toHaveBeenCalledWith('warn', 'config', 'workspace.guard.accepted', expect.any(String), { kind: 'home', policy: 'once' })
+
+    // Asked again the next time, and a project folder is opened without asking.
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), home)
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), path.join(home, 'project'))
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(2)
+    expect(antigravity.openCli).toHaveBeenCalledTimes(3)
+  })
+
+  it('does not open agy when the home folder question ends without a folder, and opens the one picked instead', async () => {
+    const { service, antigravity } = withAntigravity()
+    const { runtimeLog } = register(service)
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 1 })
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] })
+    await expect(electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), os.homedir())).resolves.toBeUndefined()
+    expect(antigravity.openCli).not.toHaveBeenCalled()
+    expect(runtimeLog.log).toHaveBeenCalledWith('info', 'config', 'workspace.guard.declined', expect.any(String), { kind: 'home' })
+
+    const project = path.join(os.homedir(), 'project')
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 1 })
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [project] })
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), os.homedir())
+    expect(antigravity.openCli).toHaveBeenCalledWith(project, expect.any(Function), undefined)
+    expect(service.updateStoredConfig).toHaveBeenCalledWith({ version: 2, workspace: project })
+  })
+
+  it('does not ask twice for the folder the picker just confirmed for agy', async () => {
+    const { service, antigravity } = withAntigravity()
+    register(service)
+    const desktop = path.join(os.homedir(), 'Desktop')
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [desktop] })
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('workspace:choose')!(trustedEvent())
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), desktop)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(1)
+    expect(antigravity.openCli).toHaveBeenCalledWith(desktop, expect.any(Function), undefined)
+    // The confirmation was used up by agy: another tool opened there right after still asks.
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('cli:launch')!(trustedEvent(), 'claude', desktop)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(2)
   })
 
   it('hands both opens queued account work instead of holding an account change while they wait', async () => {

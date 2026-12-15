@@ -109,6 +109,16 @@ describe('external client system-service integration', () => {
     expect(await read()).toMatchObject({ configured: false, configurationSource: 'other' })
   })
 
+  it('checks the WorkBuddy model just added, not the one saved before it', async () => {
+    // #2375 O3：已经有星芒的 gpt-5.4，再新增一条，保存后的自检要测新加的那条。
+    const f = fixture()
+    f.runtimeStatuses.find((status) => status.tool === 'workbuddy')!.installed = true
+    await f.service.configureExternalTool('workbuddy', { apiKey: selectedKey, model: 'gpt-5.4' })
+    const result = await f.service.configureExternalTool('workbuddy', { apiKey: selectedKey, model: selectedModel })
+    expect(result.connection).toMatchObject({ ok: true, model: selectedModel })
+    expect(result.connectionVerified).toBe(true)
+  })
+
   it('does not associate a saved configuration after switching users during model validation', async () => {
     const f = fixture()
     f.relayFetch.mockImplementationOnce(async () => {

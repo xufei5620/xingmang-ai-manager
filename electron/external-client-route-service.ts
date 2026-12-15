@@ -393,6 +393,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     status: ExternalClientRuntimeStatus,
     baseUrl: string,
     belongsToCurrentAccount: (apiKey: string) => boolean,
+    savedModel?: string,
   ): Promise<ExternalToolProbeCredential | null> {
     try {
       if (status.tool === 'claudeDesktop') {
@@ -401,7 +402,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       const xdgConfig = providerRoots.userHome === os.homedir() ? process.env.XDG_CONFIG_HOME : undefined
       if (xdgConfig && !path.isAbsolute(xdgConfig)) return null
       const externalPlatform = platform === 'win32' || platform === 'darwin' ? platform : 'linux'
-      return resolveExternalToolProbeCredential(status.tool, externalPlatform, externalToolRoots(status), baseUrl, belongsToCurrentAccount)
+      return resolveExternalToolProbeCredential(status.tool, externalPlatform, externalToolRoots(status), baseUrl, belongsToCurrentAccount, savedModel)
     } catch {
       // 读不出来不是自检失败，是「本地配置」层的结论，由 describeExternalClient
       // 那一份已经算出来的 configurationSource 去说。
@@ -415,6 +416,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   async function checkExternalClientConnection(
     tool: ExternalToolId,
     knownStatus?: ExternalClientRuntimeStatus | null,
+    savedModel?: string,
   ): Promise<ExternalClientCheckResult> {
     const { activeSite, baseUrl, belongsToCurrentAccount } = externalClientContext(tool)
     // 装没装这件事只在 Windows 上要跑一轮 PowerShell 盘点。调用方手里已经有一份
@@ -422,7 +424,7 @@ export function createExternalClientRouteService(context: ServiceContext, depend
     const status = knownStatus ?? (await externalClientRuntime.scan()).find((entry) => entry.tool === tool) ?? null
     const described = status ? await describeExternalClient(status) : null
     const credential = status && described?.configurationSource === 'xingmang'
-      ? await externalClientProbeCredential(status, baseUrl, belongsToCurrentAccount)
+      ? await externalClientProbeCredential(status, baseUrl, belongsToCurrentAccount, savedModel)
       : null
     return runExternalClientCheck({
       tool,
@@ -526,9 +528,10 @@ export function createExternalClientRouteService(context: ServiceContext, depend
   async function verifySavedExternalClient(
     tool: ExternalToolId,
     knownStatus?: ExternalClientRuntimeStatus | null,
+    savedModel?: string,
   ): Promise<ExternalClientCheckResult | null> {
     try {
-      return await checkExternalClientConnection(tool, knownStatus)
+      return await checkExternalClientConnection(tool, knownStatus, savedModel)
     } catch {
       return null
     }
@@ -617,7 +620,8 @@ export function createExternalClientRouteService(context: ServiceContext, depend
       }, { beforeReplace: assertContext })
       assertContext()
       if (owner) await externalOwnership.write(tool, owner, activeSite.providerBaseUrls.codex, apiKey, keySource)
-      const connection = await verifySavedExternalClient(tool, latestExternalClients?.find((entry) => entry.tool === tool))
+      // WorkBuddy 里星芒的模型可以有好几条：测刚保存的这一条，不测以前存的第一条（#2375 O3）。
+      const connection = await verifySavedExternalClient(tool, latestExternalClients?.find((entry) => entry.tool === tool), tool === 'workbuddy' ? model : undefined)
       return { tool, model, path: result.path, files: result.files, backups: result.backups, outcome: 'configured',
         message: tool === 'workbuddy' ? '配置已写入 WorkBuddy 桌面端。请重新进入「设置 → 模型」选择该模型；如列表未刷新，请重启 WorkBuddy。'
           : '已连接完成。请关闭 OpenCode 后重新打开即可使用；如您在某个项目中单独为 OpenCode 配置过模型，该项目以您自己的配置为准。',

@@ -518,7 +518,7 @@ export const tutorialTopics: readonly TutorialTopic[] = [
     steps: [
       {
         title: '打开画布，创建一个练习项目',
-        where: '左侧创作 › 无限画布 › 项目中心',
+        where: '左侧创作 › 创作工坊 › 项目中心',
         detail: '请先为本次创作新建一个项目，已有项目可直接打开。',
         bullets: ['点击「新建项目」，输入名称。', '点击「创建」，无需选择文件夹。如需保存到其他位置，请点击「换个位置创建…」。'],
         expected: '进入带项目名称的画布。',

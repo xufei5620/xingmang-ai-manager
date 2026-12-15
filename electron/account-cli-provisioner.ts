@@ -272,6 +272,8 @@ interface PendingKeyRetirement {
 // 按缓存那个对象记：同步和写配置是两次调用、各自的账号包装也不一定是同一个，缓存是同一个。缓存会落盘的
 // （readGroupCheck / saveGroupCheck）也记一份在这里：同一次启动里不用每轮都去解一遍缓存文件。
 const cachedGroupChecks = new WeakMap<ManagedCliKeyStoreLike, Map<string, CachedGroupCheck>>()
+// Antigravity 那把（Gemini 分组）上一次问分组是什么时候，只记在内存里：开一次软件最多先问一次（#2375 S4）。
+const antigravityGroupChecks = new WeakMap<ManagedCliKeyStoreLike, Map<string, CachedGroupCheck>>()
 // 等新 Key 写进工具再删的旧 Key，只记在内存里：软件关了就忘，旧那把留在账号里，宁可不删（失败不删）。
 const pendingKeyRetirements = new WeakMap<ManagedCliKeyStoreLike, Map<string, PendingKeyRetirement>>()
 
@@ -858,6 +860,47 @@ export async function resolveAntigravityManagedKey(
   return withKeyCacheTurn(keyStore, capture.userId, () => resolveAntigravityManagedKeyInTurn(accountService, modelService, capture, keyStore))
 }
 
+/**
+ * 缓存里那把还能用时，隔一阵问一次服务端分组（#2375 S4）：客户买了订阅、发布者改了分组对照，命令行三家按
+ * movesFullyCachedKey 换过去，Antigravity 以前一直用旧组那把、照旧扣余额。规矩照三家：历史账号每次问（订阅是在服务端
+ * 买、在服务端到期的），星芒账号一天一次、没问成十分钟后再问；订阅、分组对照、出厂名明说的才换，换组照抄旧那把的限制，
+ * 新那把列得出型号才换上。没换成（问不到、签不出、新组没型号）返回 null，接着用旧那把：它还能用。
+ */
+async function movedAntigravityKey(
+  accountService: ManagedKeyAccountService,
+  modelService: Pick<SystemService, 'fetchAvailableModels'>,
+  keyStore: ManagedCliKeyStoreLike,
+  userId: number,
+  siteId: string | undefined,
+  previous: StoredManagedCliKey,
+  assertSession: () => void,
+): Promise<AntigravityManagedKey | null> {
+  const checks = storeScopedMap(antigravityGroupChecks, keyStore)
+  const scope = `${siteId ?? ''}:${userId}`
+  if (!subscriptionsBindKeyGroups(accountService) && !isCachedGroupCheckDue(checks.get(scope), undefined, Date.now())) return null
+  try {
+    const listing = await loadManagedCliGroupListing(accountService)
+    assertSession()
+    checks.set(scope, { at: Date.now(), succeeded: listing !== null, hints: '' })
+    const resolved = listing?.resolved.gemini
+    if (!listing || !resolved || resolved.group === previous.group || !movesFullyCachedKey(resolved, previous.group, listing.names)) return null
+    const limits = await regroupedKeyLimits(accountService, previous, siteId)
+    assertSession()
+    const profile = resolveManagedCliKeyProfiles(siteId).gemini
+    const result = await accountService.provisionCliKey({ name: profile.keyName, group: resolved.group, ...regroupedKeyInput(limits) })
+    assertSession()
+    const entry: StoredManagedCliKey = { id: result.id, provider: 'gemini', group: resolved.group, name: result.name, key: result.key }
+    const models = await modelService.fetchAvailableModels(entry.key, { bypassCache: true })
+    assertSession()
+    if (models.length === 0) return null
+    await cacheReplacementKey(keyStore, userId, entry, assertSession)
+    return antigravityKey(entry, models)
+  } catch (error) {
+    rethrowAccountSessionChange(error)
+    return null
+  }
+}
+
 async function resolveAntigravityManagedKeyInTurn(
   accountService: ManagedKeyAccountService,
   modelService: Pick<SystemService, 'fetchAvailableModels'>,
@@ -891,7 +934,11 @@ async function resolveAntigravityManagedKeyInTurn(
       rejection = { error, groupRejected }
     }
     assertSession()
-    if (models) return antigravityKey(previous, models)
+    if (models) {
+      if (!keyStore) return antigravityKey(previous, models)
+      const moved = await movedAntigravityKey(accountService, modelService, keyStore, userId, siteId, previous, assertSession)
+      return moved ?? antigravityKey(previous, models)
+    }
   }
 
   // 失效也可能是分组改名，签之前先问服务端。组列表暂不可用时沿用旧那把已确认过的组名，再没有才用出厂名。

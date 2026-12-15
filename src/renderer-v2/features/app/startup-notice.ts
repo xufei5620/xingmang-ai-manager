@@ -3,6 +3,7 @@ import type { AppSettingsV2, InstalledRelease, PlatformCapabilities, ProviderId,
 import type { PageId } from '../../registry/pages'
 import { tools } from '../../registry/tools'
 import type { Tone } from '../../ui'
+import type { RendererRecovery } from './renderer-recovery'
 import type { SupportFailure } from './SupportIdentity'
 import { firstProblemAnchor } from './row-focus'
 
@@ -12,12 +13,12 @@ import { firstProblemAnchor } from './row-focus'
  * （CI 的原生冒烟正是这样被挡住的）。用户自己点「检查更新」「运行检查」时
  * 走的是各页面自己的失败提示，不经过这里，照常报错。
  */
-export type StartupCheckId = 'update' | 'diagnostics' | 'appearance' | 'vault-recovered' | 'updated' | 'settings-save' | 'display-compat' | 'display-relaunch' | 'crash-reporting' | 'usage-stats' | 'unexpected-exit' | 'template-filled' | 'claude-desktop-repaired' | 'route-restart' | 'codex-payload' | 'closed-proxy'
+export type StartupCheckId = 'update' | 'diagnostics' | 'appearance' | 'vault-recovered' | 'updated' | 'settings-save' | 'display-compat' | 'display-relaunch' | 'crash-reporting' | 'usage-stats' | 'unexpected-exit' | 'template-filled' | 'claude-desktop-repaired' | 'route-restart' | 'codex-payload' | 'closed-proxy' | 'renderer-recovered'
 /**
  * `vault-recovered`、`updated`、`settings-save`、两条显示方式的提示与错误报告告知不是应用
  * 跑出来的检查，是一次性要告诉用户的事，没有「失败」这一面。
  */
-export type StartupCheckFailureId = Exclude<StartupCheckId, 'vault-recovered' | 'updated' | 'settings-save' | 'display-compat' | 'display-relaunch' | 'crash-reporting' | 'usage-stats' | 'unexpected-exit' | 'template-filled' | 'claude-desktop-repaired' | 'route-restart' | 'codex-payload' | 'closed-proxy'>
+export type StartupCheckFailureId = Exclude<StartupCheckId, 'vault-recovered' | 'updated' | 'settings-save' | 'display-compat' | 'display-relaunch' | 'crash-reporting' | 'usage-stats' | 'unexpected-exit' | 'template-filled' | 'claude-desktop-repaired' | 'route-restart' | 'codex-payload' | 'closed-proxy' | 'renderer-recovered'>
 
 /**
  * 有的提示要把人带到某一页，有的要直接把登录弹出来（账号页在未登录时才等价于登录），
@@ -321,6 +322,29 @@ export function unexpectedExitNotice(capabilities: Pick<WindowCapabilities, 'une
     body: notice.relaunched
       ? '星芒意外退出，已自动重新打开。错误信息已记录，请点击「复制给客服」并发送给客服。'
       : '星芒再次意外退出，未自动重新打开。请点击「复制给客服」，将相关信息发送给客服。',
+    action: { label: '复制给客服', supportFailure },
+    secondaryAction: { label: '知道了', dismiss: true },
+  }
+}
+
+/**
+ * 界面进程中断、自动重新加载回到原页面的这一次（renderer-recovery.ts）。客户只看见界面闪了一下、
+ * 页面换了，得说一句发生了什么、东西没丢；「复制给客服」带上中断的原因。字是 yoyo 2026-12-15
+ * 回「崩溃回原页」定的。
+ */
+export function rendererRecoveredNotice(recovery: RendererRecovery): StartupNotice {
+  const supportFailure: SupportFailure = {
+    at: recovery.at,
+    action: '星芒界面意外中断',
+    message: '已自动重新加载并返回原页面',
+    detail: recovery.reason,
+  }
+  return {
+    id: 'renderer-recovered',
+    failure: false,
+    tone: 'warn',
+    title: '界面已自动恢复',
+    body: '星芒界面意外中断，已自动重新加载并返回原页面。已保存的对话和作品不受影响；中断时正在生成的图片完成后将存入作品库。',
     action: { label: '复制给客服', supportFailure },
     secondaryAction: { label: '知道了', dismiss: true },
   }
