@@ -263,6 +263,11 @@ export interface CodexRemoteServiceOptions {
    */
   readBalanceUsd?(): Promise<number | null>
   /**
+   * 现在登着哪个账号（`站点:用户编号`，没登录是 `站点:guest`）。「手机端的对话」选的那段记着是哪个账号选的，
+   * 换了账号就不接它（#2375 R1）。缺省 = 不分账号（测试）。
+   */
+  currentAccount?(): string | null
+  /**
    * 手机上发来的图存哪儿（YF-14）。缺省 = 不收图，收到图片照旧回只支持文字和图片那句。
    */
   imageStore?: RemoteImageStore
@@ -576,10 +581,17 @@ export function buildRemoteRulesContext(): Record<string, { value: string; kind:
   return { [remoteRulesContextKey]: { value: developerInstructions, kind: 'application' } }
 }
 
-/** 「手机端的对话」选的那段还算不算数：它所在的文件夹得是正在用的那个，换了文件夹就回到新对话。 */
-export function resolveChosenConversation(settings: Pick<CodexRemoteSettings, 'conversation' | 'workspaceDirectory'>): CodexRemoteChosenConversation | null {
+/**
+ * 「手机端的对话」选的那段还算不算数：它所在的文件夹得是正在用的那个，换了文件夹就回到新对话；选的时候记着账号、
+ * 现在登着的是另一个，也不算（#2375 R1）。没记账号的（0.2.27 以前选的）和读不出现在是谁的照旧算。
+ */
+export function resolveChosenConversation(
+  settings: Pick<CodexRemoteSettings, 'conversation' | 'workspaceDirectory'>,
+  account: string | null = null,
+): CodexRemoteChosenConversation | null {
   const chosen = settings.conversation
-  return chosen && chosen.folder === settings.workspaceDirectory ? chosen : null
+  if (!chosen || chosen.folder !== settings.workspaceDirectory) return null
+  return chosen.account && account && chosen.account !== account ? null : chosen
 }
 
 /** 文件夹的名字（最后一段），手机上「对话」列表里用。 */
@@ -1506,7 +1518,7 @@ export class CodexRemoteService {
     this.revision += 1
     const revision = this.revision
     const settings = await this.options.store.readSettings()
-    const chosen = resolveChosenConversation(settings)
+    const chosen = this.chosenConversation(settings)
     const unavailableReason = this.options.inspectAvailability()
     const channels: Partial<Record<RemoteChannelId, CodexRemoteChannelSnapshot>> = {}
     let pendingApprovals = 0
@@ -1874,7 +1886,7 @@ export class CodexRemoteService {
   private async switchConversation(threadId: string | null): Promise<string | null> {
     if (remoteChannelIds.some((id) => this.runtimes[id].turn)) throw new Error(remoteConversationErrors.busy)
     const before = await this.options.store.readSettings()
-    const current = resolveChosenConversation(before)
+    const current = this.chosenConversation(before)
     if (threadId === null) {
       if (!current) return null
       await this.forgetChosenConversation()
@@ -1901,7 +1913,7 @@ export class CodexRemoteService {
         settings.workspaceDirectories = list
       }
       settings.workspaceDirectory = folder
-      settings.conversation = { threadId: entry.threadId, title: entry.title, folder, updatedAt: entry.updatedAt }
+      settings.conversation = { threadId: entry.threadId, title: entry.title, folder, updatedAt: entry.updatedAt, ...this.chosenAccount() }
     })
     // 不算「丢了」：下一句接着选的这段，不用再说「这是新对话」。
     for (const id of remoteChannelIds) {
@@ -1911,6 +1923,26 @@ export class CodexRemoteService {
     }
     this.options.log('info', 'remote.conversation-chosen', { from: 'computer', conversation: 'existing' })
     return conversationSwitchedFromComputerMessage(entry.title)
+  }
+
+  /** 「手机端的对话」选的那段对现在登着的账号还算不算数（#2375 R1）。 */
+  private chosenConversation(settings: Pick<CodexRemoteSettings, 'conversation' | 'workspaceDirectory'>): CodexRemoteChosenConversation | null {
+    return resolveChosenConversation(settings, this.options.currentAccount?.() ?? null)
+  }
+
+  /** 选对话时记下现在登着的账号；读不出来就不记，跟 0.2.27 以前选的一样。 */
+  private chosenAccount(): { account?: string } {
+    const account = this.options.currentAccount?.() ?? null
+    return account ? { account } : {}
+  }
+
+  /** 0.2.27 以前选的那段没记账号：在现在这个账号下接上了，就记成它选的，以后换了账号不再接它（#2375 R1）。 */
+  private async stampChosenAccount(threadId: string): Promise<void> {
+    const account = this.options.currentAccount?.() ?? null
+    if (!account) return
+    await this.options.store.updateSettings((next) => {
+      if (next.conversation?.threadId === threadId && !next.conversation.account) next.conversation.account = account
+    }).catch(() => this.options.log('warn', 'remote.conversation-account-unsaved'))
   }
 
   /**
@@ -3416,7 +3448,7 @@ export class CodexRemoteService {
   /** 这个渠道现在在哪段对话里：开着的那份，没开就是电脑页上选的那段；都没有（新对话）是 null。 */
   private async currentConversationId(runtime: ChannelRuntime): Promise<string | null> {
     if (runtime.threadId) return runtime.threadId
-    return resolveChosenConversation(await this.options.store.readSettings())?.threadId ?? null
+    return this.chosenConversation(await this.options.store.readSettings())?.threadId ?? null
   }
 
   /**
@@ -3485,7 +3517,7 @@ export class CodexRemoteService {
     await this.options.store.updateSettings((next) => {
       next.workspaceDirectories = remoteWorkspaceList(next)
       next.workspaceDirectory = folder
-      next.conversation = { threadId: target.threadId, title: target.title, folder, updatedAt: target.updatedAt }
+      next.conversation = { threadId: target.threadId, title: target.title, folder, updatedAt: target.updatedAt, ...this.chosenAccount() }
     })
     // 这段对话在别的文件夹里，就是换了文件夹（M06）：跟手机上「文件夹 N」一样清掉没用上的图，说一声。
     const folderChanged = folder !== settings.workspaceDirectory
@@ -3783,7 +3815,7 @@ export class CodexRemoteService {
     this.emitSoon()
     // 原来的对话丢了（不是他自己发的「新对话」），这一条会从新对话开始：收到那句前面先说一声（D66 / YKS-16）。
     // 电脑页上选了已有对话的会接回那段，不是新对话。
-    const startsOver = runtime.threadId === null && runtime.threadLost && !resolveChosenConversation(settings)
+    const startsOver = runtime.threadId === null && runtime.threadLost && !this.chosenConversation(settings)
     const received = [
       ...(retry ? [retryMessage(text)] : []),
       ...(startsOver ? [remoteMessages.threadReset] : []),
@@ -3838,7 +3870,7 @@ export class CodexRemoteService {
       const settings = await this.options.store.readSettings()
       const wantedModel = settings.model ?? null
       const wantedPermission: RemotePermission = settings.permission ?? 'default'
-      const chosen = runtime.threadId ? null : resolveChosenConversation(settings)
+      const chosen = runtime.threadId ? null : this.chosenConversation(settings)
       let sourceChanged = false
       if (chosen) {
         // 电脑页上选了接着已有的那段（或 Codex 停过、这份对话丢了）：先接上它，接不上这一条就不做，不悄悄换成新对话。
@@ -3858,6 +3890,7 @@ export class CodexRemoteService {
           this.options.log('warn', 'remote.conversation-source-changed', { channel: runtime.id })
           await this.forgetChosenConversation(chosen.threadId)
         }
+        if (!sourceChanged && !chosen.account) await this.stampChosenAccount(chosen.threadId)
         if (!this.turnStillWanted(runtime, turn)) return
       }
       if (!runtime.threadId) {

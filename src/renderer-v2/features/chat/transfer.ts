@@ -11,6 +11,10 @@ import { chatHistoryLogger, exportableConversations, exportablePhrases, flushCha
  */
 export const chatReplyingImportMessage = '聊天正在回复，请待回复完成后再导入。'
 
+// B26「合成时不导入」（yoyo 2026-12-15 批的字）：分镜页也挂在「创作」上，导入一卸下，合成、出分镜图就断了。
+export const storyboardComposingImportMessage = '视频正在合成，请待合成结束后再导入。'
+export const storyboardDrawingImportMessage = '正在生成分镜图片，请待生成结束后再导入。'
+
 /** 导入的结果：对话那几个数，加上「创作」里的视频导进来几条、放不下几条。 */
 export interface ChatTransferImportResult extends ChatImportResult {
   videosAdded: number
@@ -25,19 +29,34 @@ export interface ChatTransferImportResult extends ChatImportResult {
 export interface ChatTransfer {
   /** withWorks：作品库一起导出，对话里的图片、视频原样带上（chat/storage.ts 的 ChatTransferOptions）。 */
   exportChat: (options?: ChatTransferOptions) => Promise<{ conversations: unknown[]; phrases: string[]; videoProjects: VideoStudioProjectFile[] }>
-  /** 聊天在回复或出图时抛错（D41）。设置页选文件之前先问一次，什么都还没动。 */
+  /**
+   * 「创作」页上有卸下就会断的事时抛错：聊天在回复或出图（D41），分镜页在合成视频或出分镜图（B26）。
+   * 设置页选文件之前先问一次，什么都还没动。
+   */
   assertChatIdle: () => void
   importConversations: (conversations: Conversation[], phrases?: readonly string[], videoProjects?: readonly VideoStudioProjectFile[]) => Promise<ChatTransferImportResult>
   /**
    * 作品导进来以后把「创作」重新挂一次，对话里原来显示不出来的图、作品库里的作品当场换成导进来的。
-   * 聊天正在回复、出图时不动（D41），那时客户切过去时自己会读到新的。
+   * 聊天正在回复、出图，分镜页在合成、出图时不动（D41、B26），那时客户切过去时自己会读到新的。
    */
   reloadCreate: () => void
 }
 
-// 聊天页回复或出图时登记的是 'chat'（ChatPage.tsx 的 useBackgroundWork）。聊天页藏在别的页面后面时照样登记着。
+/**
+ * 卸下「创作」页会断掉的事，有就返回那一句。聊天页回复或出图登记的是 'chat'（ChatPage.tsx 的 useBackgroundWork），
+ * 分镜页合成视频、出分镜图登记的是 'video-compose'、'video-image'（useVideoStudio.ts）。页面藏在别的页面后面时照样登记着。
+ * 先说视频的：跟退出提示（Shell.tsx）一样，合成最费时，断了最可惜。
+ */
+function importBlocker(): string | null {
+  const pending = activeRestartWork()
+  if (pending.includes('video-compose')) return storyboardComposingImportMessage
+  if (pending.includes('video-image')) return storyboardDrawingImportMessage
+  return pending.includes('chat') ? chatReplyingImportMessage : null
+}
+
 function assertChatIdle(): void {
-  if (activeRestartWork().includes('chat')) throw new Error(chatReplyingImportMessage)
+  const message = importBlocker()
+  if (message) throw new Error(message)
 }
 
 export type ChatTransferBridge = Pick<XingmangApi, 'readAiChatHistory' | 'writeAiChatHistory' | 'readVideoStudioProjects' | 'writeVideoStudioProjects'> & Partial<Pick<XingmangApi, 'reportRendererError'>>
@@ -70,11 +89,14 @@ export function createChatTransfer(bridge: ChatTransferBridge, storage: ChatStor
     },
     assertChatIdle,
     async importConversations(conversations, phrases = [], videoProjects = []) {
-      if (!conversations.length && !phrases.length && !videoProjects.length) return { added: 0, updated: 0, skipped: 0, videosAdded: 0, videosSkipped: 0 }
-      // 卸下聊天页前再看一次：设置页先问的那次跟这里隔着选文件、问要不要换掉设置，都要等人。
+      // 卸下聊天页前再看一次：设置页先问的那次跟这里隔着选文件、问要不要换掉设置，都要等人。只带作品的文件也看：
+      // 作品导完「创作」要重新挂一次，这时拦下来，设置、作品都还没动。
       assertChatIdle()
+      if (!conversations.length && !phrases.length && !videoProjects.length) return { added: 0, updated: 0, skipped: 0, videosAdded: 0, videosSkipped: 0 }
       // 视频那一边的登记要在卸下之前：重新挂上的「创作」一挂上就读视频，得等这边写完。
       return runVideoStudioImport(scope, () => runHistoryImport(scope, async () => {
+        // 两道队都可能排过队，这期间人可能又在分镜页点了合成：卸下前紧挨着再看一次，中间不让出。
+        assertChatIdle()
         unmountChat()
         await settleHistoryWrites()
         const chat = await importConversationsIntoHistory(api, storage, scope, conversations, phrases)
@@ -83,7 +105,7 @@ export function createChatTransfer(bridge: ChatTransferBridge, storage: ChatStor
       }))
     },
     reloadCreate() {
-      if (!activeRestartWork().includes('chat')) unmountChat()
+      if (!importBlocker()) unmountChat()
     },
   }
 }

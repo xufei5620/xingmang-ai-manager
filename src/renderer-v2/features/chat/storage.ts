@@ -651,16 +651,32 @@ export function exportablePhrases(state: ChatWorkspace): string[] {
 }
 
 /**
- * 导进来的常用的话接在这台电脑上原有的后面：本机的顺序不动，一样的不重复，存满了就不再加。
- * 返回 null 表示什么都没多。
+ * 导入常用的话那一步（B29）：added 是这次新加的，existing 是这台电脑上已经有的，skipped 是存满了放不下的。
+ * 文件里同一句出现几次只算一次。设置页照这几个数说，不再只导了常用语却说「无需修改」。
  */
-export function mergeImportedPhrases(present: readonly string[] | undefined, imported: readonly string[]): string[] | null {
+export interface PhraseImportCounts { added: number; existing: number; skipped: number }
+
+/**
+ * 导进来的常用的话接在这台电脑上原有的后面：本机的顺序不动，一样的不重复，存满了就不再加。
+ * phrases 为 null 表示什么都没多。比的是存盘的样子：存的时候夹着的密钥会被遮掉，不这样比，
+ * 带密钥的一句每导一次就多存一条。
+ */
+export function mergeImportedPhrases(present: readonly string[] | undefined, imported: readonly string[]): { phrases: string[] | null } & PhraseImportCounts {
   const list = [...(present ?? [])]
-  for (const phrase of imported) {
-    if (list.length >= MAX_CHAT_PHRASES) break
-    if (!list.includes(phrase)) list.push(phrase)
+  const seen = new Set<string>()
+  const counts: PhraseImportCounts = { added: 0, existing: 0, skipped: 0 }
+  for (const original of imported) {
+    const phrase = redactPersistentChatText(original)
+    if (seen.has(phrase)) continue
+    seen.add(phrase)
+    if (list.includes(phrase)) counts.existing += 1
+    else if (list.length >= MAX_CHAT_PHRASES) counts.skipped += 1
+    else {
+      list.push(phrase)
+      counts.added += 1
+    }
   }
-  return list.length === (present?.length ?? 0) ? null : list
+  return { phrases: counts.added ? list : null, ...counts }
 }
 
 /** 导出给新电脑的对话：和存盘时一样去掉密钥样的文字，再去掉运行时字段；不带作品时图片、视频换成一句说明。 */
@@ -704,7 +720,13 @@ export function parseImportedConversations(values: unknown[], options: ChatTrans
  * 导入对话的结果：added 是导进来的新对话（含两边各聊过、另存的那一份），updated 是这台电脑上已有、
  * 换成了文件里更新那份的对话，skipped 是这台电脑存满 MAX_CONVERSATIONS 个、这次放不下的新对话。
  */
-export interface ChatImportResult { added: number; updated: number; skipped: number }
+export interface ChatImportResult {
+  added: number
+  updated: number
+  skipped: number
+  /** 文件里带了常用的话才有。 */
+  phrases?: PhraseImportCounts
+}
 
 // 不带作品的导出（0.2.25 以前每一次都是）把图片、视频换成了接在正文后面的那一两句说明。比两边是不是同一条时
 // 去掉它：那样导过一次、现在带着作品再导，同一条消息一边是说明、一边是图，不去掉就被当成两边各聊各的，另存一份。
@@ -876,13 +898,14 @@ export async function importConversationsIntoHistory(
   const loaded = await readChatHistory(api, storage, scope)
   if (loaded.warning) throw new ChatStorageError('本机聊天记录当前无法读取，为避免数据丢失，本次未导入对话')
   const { state: merged, added, updated, skipped } = mergeImportedConversations(loaded.state, imported)
-  const phrases = mergeImportedPhrases(merged.phrases, importedPhrases)
-  if (!added && !updated && !phrases) return { added, updated, skipped }
+  const { phrases, ...phraseCounts } = mergeImportedPhrases(merged.phrases, importedPhrases)
+  const result: ChatImportResult = { added, updated, skipped, ...(importedPhrases.length ? { phrases: phraseCounts } : {}) }
+  if (!added && !updated && !phrases) return result
   const state = phrases ? { ...merged, phrases } : merged
   const plan = planHistoryWrite(state, loaded.saved)
   if (plan) await api.writeHistory(plan.write)
   loaded.afterFirstSave?.()
-  return { added, updated, skipped }
+  return result
 }
 
 function timeText(value: number): string {

@@ -166,7 +166,7 @@ import {
 } from './macos-install-location'
 import { privacyPolicyUrl, relaySiteExternalUrls, relaySites, sub2ApiSupportServiceUrl, supportServiceUrl, userAgreementUrl } from './relay-sites'
 import { createManualRedirectFetch } from './manual-redirect-fetch'
-import { createPaymentWindowController, resolvePaymentAppLaunchScheme, type PaymentWindowProxyMode } from './payment-window'
+import { createPaymentWindowController, resolvePaymentAccountOwner, resolvePaymentAppLaunchScheme, type PaymentWindowProxyMode } from './payment-window'
 import { createInvoicePortalWindowController, type InvoicePortalIdentity } from './invoice-portal-window'
 import { createPaymentOrderStatusReader } from './payment-status-reader'
 import { registerIpcHandlers, type AppWindowMode, type IpcRegistrationOptions } from './ipc'
@@ -2062,6 +2062,9 @@ if (!hasSingleInstanceLock) {
       legacy: credentialPersistence === 'durable' ? { list: () => savedAccounts.list(), getSession: (id, origin) => savedAccounts.getSession(id, origin),
         readActive: () => accountSessionStore.read() } : undefined,
       quiesce: async () => {
+        // 付款窗口最先关：下面等加速停下要是等过了期限，账号这一次已经做完（没换成），窗口却晚一步才关，
+        // 界面又停在「等待支付结果」。记下是谁的，没换成时由 onTransitionSettled 补报一次「已关闭」。
+        paymentWindow.suspend(resolvePaymentAccountOwner(accounts.getSiteId(), accounts.client.getSessionState()))
         // 排在安装后面还没轮到的「打开」当场出队，不陪前面的安装等到超时（#1085）。
         accountWork.abortQueued()
         // 主窗口点开另一个画布项目时，画布在问「要不要关掉当前项目」，这次点击占着账号工作（canvas:open-project）。
@@ -2075,7 +2078,6 @@ if (!hasSingleInstanceLock) {
         previous?.videoService.cancelAll()
         previous?.chatVideoService.cancelAll()
         previous?.canvasRuns.shutdown()
-        paymentWindow.destroy()
         invoicePortalWindow.destroy()
         // 补设置那次还在本机看工具开没开的，不陪它等 PowerShell 跑完；叫停管到下面这段等完，
         // 晚一步才开始的那次也不等（system-service.ts 的 stopTemplateFillWaits）。
@@ -2089,6 +2091,8 @@ if (!hasSingleInstanceLock) {
           resumeTemplateFill?.()
         }
       },
+      // 输错密码、两步验证、切换失败、点的就是当前账号：账号没换成，付款窗口那一笔照客户自己关窗那样报一次（复查第 2 块第 7 条）。
+      onTransitionSettled: () => paymentWindow.resume(resolvePaymentAccountOwner(accounts.getSiteId(), accounts.client.getSessionState())),
       onChanged: (siteId, state) => {
         // 历史账号的线路用上了才开始查（性能体检第 11 条，relay-route-controller.ts 文件头）：登上了，或者开机恢复它
         // 没连上、正等着重试（这时当前的站还是开机时那个没登录的星芒账号）。
@@ -2840,6 +2844,15 @@ if (!hasSingleInstanceLock) {
       // 手机上「状态」里的余额（YF-18）：跟画布余额条同一份，用托盘、余额提醒读过的，太旧了才读一次，读回来时换了账号就不要。
       // 那一次读失败交回的是旧数，手机上不带时间，旧数就不给（M19）。
       readBalanceUsd: async () => freshCanvasBalanceUsd(await readCanvasAccountSummary(), Date.now()),
+      // 「手机端的对话」选的那段只在选它的那个账号下接（#2375 R1）。开机恢复登录、登录卡住重试时按要恢复的那个账号算，
+      // 不然开机那几秒手机上发的话会当成换了账号。
+      currentAccount: () => {
+        const pending = accounts.restoringAccount() ?? accounts.stalledAccount()
+        if (pending) return `${pending.siteId}:${pending.userId}`
+        const state = accounts.client.getSessionState()
+        const siteId = accounts.client.getActiveSiteId?.() ?? 'solov'
+        return state.authenticated && state.account ? `${siteId}:${state.account.userId}` : `${siteId}:guest`
+      },
     })
     // 开机时遥控一个都没开、也还没推过快照：先读一份，托盘才知道该不该出「打开手机遥控」。
     void codexRemote.snapshot().then(followRemoteForTray).catch((cause: unknown) => runtimeLog.exception('codex-remote', 'remote.tray-state.failed', cause))

@@ -142,7 +142,7 @@ export interface ProviderSessionPage {
 export interface ProviderSessionResumeTarget {
   /** 这条对话当时在哪个文件夹里跑的。 */
   workspace: string
-  /** 交给命令行的对话编号（裸 UUID）；认不出时为 null，打开时退回按文件夹接最近一条。 */
+  /** 交给命令行的对话编号（裸 UUID）；认不出时为 null，「继续对话」就不打开（#2375 R8）。 */
   sessionId: string | null
 }
 
@@ -1303,7 +1303,7 @@ export class ProviderSessionsService {
    * 那个 id。三家都只认标准 UUID 格式的编号；Claude Code 的编号就是记录文件名（`--resume`
    * 按它找文件，老版本续聊时另起的文件里开头几行还带着上一段的 sessionId，所以文件名优先），
    * Grok CLI 是 summary.json 里的 info.id（没有就是会话文件夹名）。认不出就给 null，
-   * 启动那边退回按文件夹接最近一条，跟以前一样。
+   * 启动那边不打开、说找不到这条（#2375 R8），不再退回按文件夹接最近一条。
    */
   async resolveResumeTarget(id: string): Promise<ProviderSessionResumeTarget> {
     const provider = providerFromId(id)

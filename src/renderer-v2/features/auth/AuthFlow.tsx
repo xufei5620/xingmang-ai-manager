@@ -419,7 +419,18 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
         }
         return
       }
-      if (current()) { setRegistration((previous) => ({ ...previous, password: '', code: '' })); onAuthenticated(result, { notice: '注册成功，已自动登录' }) }
+      if (!current()) return
+      // 自动登录回了成功，主进程那边却没登着或登的不是这个号（M1）：同登录那条，不报「注册成功」、不进软件，
+      // 账号和密码替他填回登录框，再点一次「登录」。
+      const live = await api.session().catch(() => null)
+      if (!current()) return
+      if (!sessionMatchesLogin(live, result, 'solov')) {
+        returnToLogin(draft.username.trim(), draft.password); setAgreed(draft.agreed)
+        setRegistration((previous) => ({ ...previous, password: '', code: '' }))
+        setMessage(sessionLostMessage)
+        return
+      }
+      setRegistration((previous) => ({ ...previous, password: '', code: '' })); onAuthenticated(result, { notice: '注册成功，已自动登录' })
     })
   }
   const agreeAndLogin = () => {
@@ -571,7 +582,8 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
   function link(label: string, testId: string, onClick: () => void, disabled = busy) {
     return <button type="button" className="auth-link" disabled={disabled} onClick={onClick} data-testid={testId}>{label}</button>
   }
-  const agreement = (checked: boolean, onChange: (checked: boolean) => void) => <div className="auth-agreement"><label><input type="checkbox" className="xm-checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} data-testid="auth-agree" disabled={busy} />我已阅读并同意</label>{link('《用户协议》', 'auth-terms', () => setLegal('user-agreement'))}和{link('《隐私政策》', 'auth-privacy', () => setLegal('privacy-policy'))}</div>
+  // errorId：勾选框下面那行「请阅读并勾选同意…」红字的 id。读屏软件 Tab 回到勾选框时连同红字一起念，跟别的输入框说错的办法一样（C4-36）。
+  const agreement = (checked: boolean, onChange: (checked: boolean) => void, errorId?: string) => <div className="auth-agreement"><label><input type="checkbox" className="xm-checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} data-testid="auth-agree" disabled={busy} aria-invalid={errorId ? true : undefined} aria-describedby={errorId} />我已阅读并同意</label>{link('《用户协议》', 'auth-terms', () => setLegal('user-agreement'))}和{link('《隐私政策》', 'auth-privacy', () => setLegal('privacy-policy'))}</div>
   const rememberBox = (testId: string) => <label className="auth-checkbox"><input type="checkbox" className="xm-checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} disabled={busy} data-testid={testId} />记住密码</label>
   const emailSuggestion = emailChecked ? suggestEmailCorrection(registration.email) : null
   const field = (label: string, id: string, value: string, onChange: (value: string) => void, { optional, ...options }: { type?: string; autoComplete?: string; placeholder?: string; error?: string; password?: boolean; maxLength?: number; mono?: boolean; addon?: ReactNode; optional?: boolean; onBlur?: (event: FocusEvent<HTMLInputElement>) => void } = {}) => <div className="auth-field" key={id}><Input id={id} label={optional ? <>{label}<span className="auth-field-optional">选填</span></> : label} testId={id} value={value} onChange={(event) => onChange(event.target.value)} disabled={busy} aria-label={label} {...options} /></div>
@@ -645,8 +657,8 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
         {field('密码', 'register-password', registration.password, (value) => updateRegistration('password', value), { password: true, autoComplete: 'new-password', placeholder: '8 至 20 位', error: fieldErrors.password })}
         {inviteOpen ? field('邀请码', 'register-invite', registration.invite, (value) => updateRegistration('invite', value), { placeholder: '邀请码或邀请链接', error: fieldErrors.invite, optional: true })
           : <div className="auth-more">{link('有邀请码？', 'register-invite-toggle', () => { setInviteOpen(true); setFocusTarget('register-invite') })}</div>}
-        {agreement(registration.agreed, (value) => updateRegistration('agreed', value))}
-        {agreeError && <em className="auth-agree-error" role="alert" data-testid="register-agree-error">{agreeError}</em>}
+        {agreement(registration.agreed, (value) => updateRegistration('agreed', value), agreeError ? 'register-agree-error' : undefined)}
+        {agreeError && <em id="register-agree-error" className="auth-agree-error" role="alert" data-testid="register-agree-error">{agreeError}</em>}
       </>}
       {mode === 'recovery' && !source.supportsPasswordReset && <p className="auth-note" data-testid="forgot-official-help"><Info size={15} aria-hidden="true" /><span>历史账号需前往官网找回密码。如无法找回，请{onHelp ? link('联系客服', 'forgot-help', onHelp) : '联系客服'}。</span></p>}
       {recoveryResetStep && !twoFactor && <>
