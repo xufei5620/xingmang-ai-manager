@@ -116,8 +116,11 @@ describe('cliVerifiedVersions coverage', () => {
     // display_name, and against the same fake endpoint 2.1.337 sends what 2.1.333 does;
     // 2.1.339-2.1.346 add cc_entrypoint to metadata.user_id behind a gateway and fix
     // resumed gateway sessions losing their model ID, thinking and cache, and against
-    // the same fake endpoint 2.1.346 sends what 2.1.337 does.
-    expect(cliVerifiedVersions.claude.recommended?.version).toBe('2.1.346')
+    // the same fake endpoint 2.1.346 sends what 2.1.337 does; 2.1.347 stops telling
+    // people to /login when a relay answers 403, gives up on an unexplained 400 after
+    // fewer resends, and against the same fake endpoint sends what 2.1.346 does.
+    expect(cliVerifiedVersions.claude.recommended?.version).toBe('2.1.347')
+    expect(findBlockedCliVersion('claude', '2.1.347')).toBeNull()
     expect(findBlockedCliVersion('claude', '2.1.346')).toBeNull()
     expect(findBlockedCliVersion('claude', '2.1.276')?.fixed).toBe('2.1.277')
     expect(findBlockedCliVersion('claude', '2.1.304')?.fixed).toBe('2.1.305')
