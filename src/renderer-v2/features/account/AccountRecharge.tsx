@@ -88,6 +88,7 @@ import {
   topupAmountError,
   topupCreditedUsd,
   topupGift,
+  topupPaymentMethods,
   validateTopupAmount,
   type PaymentKind,
 } from './recharge'
@@ -423,8 +424,10 @@ export function AccountRecharge({
     [api],
   )
   const methods = info.data?.paymentMethods ?? []
+  // 充值表单只摆能按易支付下单的渠道，订阅专用的结账渠道只在买套餐时出现（B30）。
+  const topupMethods = topupPaymentMethods(methods)
   const paymentMethod =
-    methods.find((item) => item.type === method) ?? methods[0]
+    topupMethods.find((item) => item.type === method) ?? topupMethods[0]
   const topupMinimum = Math.max(
     info.data?.minTopup ?? 1,
     paymentMethod?.minTopup ?? 0,
@@ -473,6 +476,7 @@ export function AccountRecharge({
     walletUsd: afterUsd,
     subscription: summary?.subscription ?? null,
     subscriptionUnknown: summary?.subscriptionUnknown,
+    subscriptionOnly: summary?.subscriptionOnly,
     weekUsageUsd: summary?.weekUsageUsd ?? null,
   })
   const quoteCredited = quote ? topupCreditedUsd(quote.amount, quote.offer?.creditMultiplier ?? multiplier) : null
@@ -524,7 +528,7 @@ export function AccountRecharge({
         // 金额在问价途中换了：既不下单也不弹确认框，按钮回到「充值」，客户照新金额再点一次。
         if (!request()) return false
         const activeMethod = fresh
-          ? fresh.paymentMethods.find((item) => item.type === paymentMethod.type) ?? null
+          ? topupPaymentMethods(fresh.paymentMethods).find((item) => item.type === paymentMethod.type) ?? null
           : paymentMethod
         if (!activeMethod) throw new Error('当前支付方式暂不可用，请重新选择。')
         // 页面摆着的这段时间后台可能调高了最低充值额：按刚读到的那份再核一遍，不再按旧额度下单（M4，接手 #2375）。
@@ -711,7 +715,7 @@ export function AccountRecharge({
   }
   // 读不到就说读不到，手上有旧的一份也一样（同各页列表）：付完款再读订阅没成，不能还摆着「还没有订阅」。
   const infoFailed = Boolean(info.error) && !info.loading
-  const noMethods = Boolean(info.data) && methods.length === 0
+  const noMethods = Boolean(info.data) && topupMethods.length === 0
   const subscriptionsFailed = Boolean(subscriptions.error) && !subscriptions.loading
   const plans = subscriptions.data?.plans ?? []
   const ownSubscriptions = subscriptions.data?.subscriptions.allSubscriptions ?? []
@@ -885,16 +889,16 @@ export function AccountRecharge({
                   />
                 </div>
                 {/* 一个渠道都没有时上面那条提示已经说了，这里不留一块空的选择区。 */}
-                {methods.length > 0 && (
+                {topupMethods.length > 0 && (
                   <>
                     <hr className="v2-recharge-divider" />
                     <h3 className="v2-recharge-heading">支付方式</h3>
                     <PayChoices
                       name="account-payment"
-                      choices={methods.map(channelChoice)}
+                      choices={topupMethods.map(channelChoice)}
                       value={paymentMethod?.type ?? ''}
                       onChange={(next) => {
-                        const nextMethod = methods.find((item) => item.type === next)
+                        const nextMethod = topupMethods.find((item) => item.type === next)
                         setMethod(next)
                         dropQuote()
                         if (!nextMethod) return
@@ -1126,13 +1130,16 @@ export function AccountRecharge({
           <p className="v2-recharge-preference-note"><Info size={14} aria-hidden="true" />{billingPreferenceNote(preference)}</p>
         </section>
       )}
+      {/* 点了「打开支付窗口」以后订单就在后台创建了：这几秒里关了框，订单照样建好、支付窗口照样弹出来，
+          所以取消、右上角关闭和 Esc 都先锁住，框里说清楚（B31「充值下单锁框」，yoyo 12-15「全部按照推荐」）。 */}
       <Dialog
         open={Boolean(quote)}
         title="确认充值报价"
         onClose={() => setQuote(null)}
+        busy={operation.busy === 'payment'}
         footer={
           <>
-            <Button onClick={() => setQuote(null)}>取消</Button>
+            <Button onClick={() => setQuote(null)} disabled={operation.busy === 'payment'}>取消</Button>
             <Button
               variant="primary"
               icon={CreditCard}
@@ -1162,6 +1169,7 @@ export function AccountRecharge({
           </div>
         )}
         <p className="v2-acct-note">实际扣款以支付页面为准。支付完成后，支付窗口将自动关闭并刷新余额。</p>
+        {operation.busy === 'payment' && <p className="v2-acct-note" role="status">正在创建订单，已提交的订单无法在此撤回。</p>}
         <ResultNotice {...dialogFailure('payment')} />
       </Dialog>
       <Dialog
@@ -1244,6 +1252,7 @@ export function AccountRecharge({
             </Button>
           </div>
         )}
+        {operation.busy === 'subscribe' && <p className="v2-acct-note" role="status">正在提交，已提交的订单无法在此撤回。</p>}
         <ResultNotice {...dialogFailure('subscribe')} />
       </Dialog>
     </>

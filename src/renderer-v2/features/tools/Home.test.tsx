@@ -1637,6 +1637,18 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
         expect(markup).not.toContain('Claude Desktop 已被 CC Switch 接管')
       })
 
+      // 0.2.27 复查 L1：开机核出型号菜单该重新保存一次，卡下面给「立即同步」。
+      it('offers a sync link when the model list is out of date', () => {
+        const owned = { ...desktop, configured: true, configurationSource: 'xingmang', ccSwitchProfile: undefined, modelsOutdated: true } as typeof desktop
+        const row = desktopRow(render({}, undefined, { externalClients: [owned], onSyncExternalModels: () => undefined }))
+        expect(row).toContain('可用模型已更新，模型列表尚未同步')
+        expect(buttonTag(row, 'tool-claudeDesktop-sync-models')).toContain('class="xm-tool-card-link"')
+        expect(row).toContain('>立即同步<')
+        expect(desktopRow(render({}, undefined, { externalClients: [owned] }))).not.toContain('立即同步')
+        const current = { ...owned, modelsOutdated: undefined } as typeof desktop
+        expect(desktopRow(render({}, undefined, { externalClients: [current], onSyncExternalModels: () => undefined }))).not.toContain('立即同步')
+      })
+
       it('does not call a profile the current account owns taken over', () => {
         const owned = { ...desktop, configured: true, configurationSource: 'xingmang' } as typeof desktop
         const markup = render({}, undefined, { externalClients: [owned], onSwitchExternalSource: () => undefined })
@@ -2382,6 +2394,13 @@ describe('renderer-v2 home v4 top cards', () => {
     expect(markup).toContain('最多的一天 $4.00，今天到现在 $2.00')
     expect(markup).toContain('<span>今天</span>')
     expect(markup).not.toContain('data-testid="home-low-balance"')
+  })
+
+  it('draws no day count from the balance for an account that only spends a subscription it no longer has (S5)', () => {
+    const markup = render({}, undefined, { account, accountScope: scope, balance: balance(21), api: api(14), subscriptionOnly: true })
+    expect(markup).toContain('data-testid="home-balance"><span class="xm-tabular-nums">$21.00</span></strong>')
+    expect(markup).not.toContain('data-testid="home-balance-days"')
+    expect(markup).not.toContain('预计可用 10 天')
   })
 
   it('keeps the week total but draws no bars for an account that cannot read daily spend', () => {

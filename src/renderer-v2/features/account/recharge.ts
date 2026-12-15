@@ -26,6 +26,15 @@ type QuotaPeriod = NonNullable<Subscription['quotaPeriods']>[number]
 type Order = AccountTopupOrdersPage['orders'][number]
 export type PaymentKind = 'topup' | 'subscription'
 
+/**
+ * 余额充值这张表单只会按易支付下单、按易支付问「实付」（星芒账号下单走易支付那个接口，历史账号的
+ * 渠道本来都记成易支付）。Stripe、Creem 这些只在订阅里用得上的结账渠道要是摆进来，客户选了它，
+ * 报价和订单都还是易支付那一套，付款页对不上（B30）。所以充值表单只摆易支付的渠道，订阅照旧用全部。
+ */
+export function topupPaymentMethods(methods: readonly PaymentMethod[]): PaymentMethod[] {
+  return methods.filter((method) => method.provider === 'epay')
+}
+
 export function subscriptionPaymentMethods(
   plan: AccountSubscriptionPlan,
   methods: PaymentMethod[],

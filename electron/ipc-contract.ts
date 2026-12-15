@@ -2018,6 +2018,11 @@ export interface XingmangEventContract {
    * 那两张卡，不借线路那一声，免得把三个外部客户端再检测一遍（复查 A 第 2 轮第 2 条）。
    */
   onAntigravitySettingsFollowed: IpcEventDefinition<'antigravity:settings-followed', undefined>
+  /**
+   * 主进程在后台核完外部客户端、有话要首页说或者改了它的配置（开机核 Claude Desktop 的型号菜单，0.2.27 复查 L1）。
+   * 载荷为空：界面只重读客户端那一栏，不强制重新盘点本机。
+   */
+  onExternalClientsChanged: IpcEventDefinition<'external-clients:changed', undefined>
   onAccountSessionChanged: IpcEventDefinition<'account:session-changed', AccountSessionState>
   onAccountUsageChanged: IpcEventDefinition<'account:usage-changed', AccountUsageChangedEvent>
   /** 本机账号存储被重建。载荷为空：备份文件名与账号内容都不跨 IPC。 */
@@ -2368,6 +2373,7 @@ export const ipcEventChannels = {
   onExternalClientLaunchProgress: 'external-clients:launch-progress',
   onAntigravityInstallProgress: 'antigravity:install-progress',
   onAntigravitySettingsFollowed: 'antigravity:settings-followed',
+  onExternalClientsChanged: 'external-clients:changed',
   onAccountSessionChanged: 'account:session-changed',
   onAccountUsageChanged: 'account:usage-changed',
   onAccountVaultRecovered: 'account:vault-recovered',
