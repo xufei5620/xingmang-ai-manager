@@ -947,6 +947,16 @@ describe('renderer-v2 start guide while a tool is being installed', () => {
     expect(markup).not.toContain('data-testid="guide-install-stepper"')
   })
 
+  // 接手 #2375 的 F2：百分比是装这一个工具到了多少，「安装完成，正在…」说的是下一步，都不该把阶段往后推。
+  it('keeps a download near its end and the final install check in the install phase', () => {
+    const phases = (label: string, percent?: number) => resolveGuideInstallPhases({ activity: 'install', label, ...(percent === undefined ? {} : { percent }) }).map((p) => p.status)
+    expect(phases('正在下载，首次下载可能需要几分钟，请勿关闭窗口…', 98)).toEqual(['done', 'active', 'pending', 'pending'])
+    expect(phases('正在装到电脑上…', 90)).toEqual(['done', 'active', 'pending', 'pending'])
+    expect(phases('安装完成，正在进行最终检查…', 99)).toEqual(['done', 'active', 'pending', 'pending'])
+    expect(phases('安装完成，正在同步账号密钥并刷新状态')).toEqual(['done', 'done', 'active', 'pending'])
+    expect(phases('正在复核密钥、服务地址和模型', 88)).toEqual(['done', 'done', 'done', 'active'])
+  })
+
   it('maps live install progress across the 4 visual onboarding phases', () => {
     expect(resolveGuideInstallPhases({ activity: 'runtime', label: '正在准备运行环境' }).map((p) => p.status)).toEqual(['active', 'pending', 'pending', 'pending'])
     expect(resolveGuideInstallPhases({ activity: 'install', label: '正在从国内镜像下载（35%）', percent: 35 }).map((p) => p.status)).toEqual(['done', 'active', 'pending', 'pending'])
