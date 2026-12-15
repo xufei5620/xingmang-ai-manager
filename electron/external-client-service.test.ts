@@ -735,6 +735,25 @@ describe('external client system-service integration', () => {
     expect(targetFiles(f.directory)).toEqual([])
   })
 
+  it('stops trying more Claude Desktop models with the old key once the account has changed', async () => {
+    // #2375 C2：试到一半换了账号，还没派出去的那几个不再拿上一个账号的密钥去发。
+    const f = fixture()
+    const listed = ['claude-opus-5-5', 'claude-opus-5-1', 'claude-sonnet-5-5', 'claude-sonnet-5-1', 'claude-haiku-5-5', 'claude-haiku-4-5', 'claude-fable-5']
+    const probed: string[] = []
+    f.relayFetch.mockImplementation(async (url, init) => {
+      if (!String(url).endsWith('/v1/messages')) return Response.json({ data: [{ id: selectedModel }, ...listed.map((id) => ({ id }))] })
+      const model = (JSON.parse(String(init?.body)) as { model: string }).model
+      probed.push(model)
+      f.setUser(18)
+      return Response.json({ id: 'msg_fixture', type: 'message', role: 'assistant', model, content: [{ type: 'text', text: 'H' }], stop_reason: 'max_tokens' })
+    })
+    await expect(f.service.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel })).rejects.toThrow('账号已变化')
+    // 同时最多试三个：换账号时已经发出去的那几个收不回来，后面的一个都不发。
+    expect(probed.length).toBeGreaterThan(0)
+    expect(probed.length).toBeLessThanOrEqual(3)
+    expect(targetFiles(f.directory)).toEqual([])
+  })
+
   // yoyo 2026-11-12「1 2 3 做」第 1 条：开机替客户把账号新上的型号补进 Claude Desktop 的菜单，只加不减，默认那个不动。
   // 每次开机是一个新的服务（restart），型号清单不带上一次的缓存。
   function claudeDesktopMenu(f: ReturnType<typeof fixture>, configPath: string): unknown {
