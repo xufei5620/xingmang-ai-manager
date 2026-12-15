@@ -58,6 +58,7 @@ export function fixture(options: { site?: 'solov' | 'solov-api'; platform?: Node
   const routeTimers: { callback: () => void; delayMs: number }[] = []
   const routeClock = { now: 1_000_000_000_000 }
   const routeFollowed = vi.fn()
+  const externalClientsChanged = vi.fn()
   const runtimeLog = { log: vi.fn<NonNullable<SystemServiceOptions['runtimeLog']>['log']>() }
   // 托管 Key 缓存照真的那份加密存（#1113 要它记着的「被换掉的那几把」）；加密换成看得懂的假的。
   const keyStore = options.managedKeys ? new ManagedCliKeyStore(path.join(managerDataDirectory, 'managed-cli-keys.dat'), {
@@ -81,6 +82,7 @@ export function fixture(options: { site?: 'solov' | 'solov-api'; platform?: Node
     },
     toolRouteNow: () => routeClock.now,
     onToolRouteFollowed: routeFollowed,
+    onExternalClientsChanged: externalClientsChanged,
     ...(options.snapshotCache ? { externalClientSnapshotCacheFile: path.join(managerDataDirectory, 'external-client-snapshot.json') } : {}),
     ...(keyStore ? {
       readCurrentManagedCliKeys: async () => userId === null ? [] : keyStore.read(userId),
@@ -90,7 +92,7 @@ export function fixture(options: { site?: 'solov' | 'solov-api'; platform?: Node
   }
   return {
     directory, userHome, managerDataDirectory, claudeProfileDirectory, store, relayFetch, assertClaudeDesktopUnmanaged, inspectClaudeDesktopStoreVirtualization, runtime, runtimeStatuses, runtimeLog,
-    routeTimers, routeClock, routeFollowed, keyStore,
+    routeTimers, routeClock, routeFollowed, externalClientsChanged, keyStore,
     service: createSystemService(store, serviceOptions),
     restart: () => createSystemService(store, serviceOptions),
     setSite(next: string) { site = next },

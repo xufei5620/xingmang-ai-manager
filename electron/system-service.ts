@@ -667,10 +667,10 @@ export interface SystemService {
   /** 首页 Claude Desktop 卡上的一键切换：只改它登录页那个选择，星芒那份配置留着。 */
   switchExternalClientSource(tool: ExternalToolId, target: 'account' | 'official', assertBeforeWrite?: () => void): Promise<ExternalClientSourceSwitchResult>
   /**
-   * 开机后台替 Claude Desktop 把当前账号新上的 Claude 型号补进菜单：只补星芒替当前账号写的那一份，只加不减、
-   * 默认那个不动，它开着就这次不补。从不抛错。可选 = 旧实现不提供。
+   * 开机后台核一次 Claude Desktop 的型号菜单：只读当前账号列着的型号、不发消息；服务端停用的、它关着时从星芒替当前账号
+   * 写的那份里拿掉，有新上的就让首页提示客户保存一次（external-client-route-service.ts）。从不抛错。可选 = 旧实现不提供。
    */
-  topUpClaudeDesktopModels?(): Promise<void>
+  checkClaudeDesktopModels?(): Promise<void>
   /**
    * 开机后台替已经装着的 Claude Desktop 从星芒下载站放好 Cowork 工作区（claude-desktop-workspace-seed.ts）。
    * 没装、放过了、盘不够、远程关了都不下；从不抛错。可选 = 旧实现不提供。
@@ -791,6 +791,8 @@ export interface SystemServiceOptions {
   onToolRouteFollowed?: () => void
   /** 换账号、换线路以后替 Antigravity 改完了设置：叫一声，界面只重读那两张卡（main.ts 发 antigravity:settings-followed）。 */
   onAntigravityFollowed?: () => void
+  /** 主进程在后台改了外部客户端的配置、或者首页那一栏有新话要说（开机核 Claude Desktop 型号）：叫一声，界面重读那一栏（main.ts 发 external-clients:changed）。 */
+  onExternalClientsChanged?: () => void
   /** Codex 有个对话太大、换到线路 2 的重开提示出了：叫一声，main.ts 再发一条系统通知（客户这会儿多半在 Codex 里）。 */
   onCodexPayloadRestart?: () => void
   /** 设置快照里那条「新开 Codex 对话」的提示（codex-payload-limit.ts）；没有给 undefined。缺省 = 没有。 */
@@ -1219,7 +1221,7 @@ export function createSystemService(
     recheckPendingExternalRoutes,
     followManagedKeysNow,
     cancelPendingExternalRouteRecheck,
-    topUpClaudeDesktopModels,
+    checkClaudeDesktopModels,
     seedClaudeDesktopWorkspace,
   } = createExternalClientRouteService(context, {
     fetchAvailableModels,
@@ -1583,7 +1585,7 @@ export function createSystemService(
     cancelExternalClientInstall,
     launchExternalClient,
     switchExternalClientSource,
-    topUpClaudeDesktopModels,
+    checkClaudeDesktopModels,
     seedClaudeDesktopWorkspace,
     antigravity,
     inspectInstallationQueue: () => installationQueue.snapshot(),
