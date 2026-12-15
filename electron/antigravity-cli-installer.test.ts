@@ -275,6 +275,23 @@ describe('Antigravity CLI install on Windows', () => {
     expect(leftovers()).toEqual([])
   })
 
+  it('keeps the verified agy and still succeeds when Windows will not add its folder to the user PATH', async () => {
+    const item = artifact('windows_amd64')
+    const winTarget = { directory: target.directory, executablePath: path.join(target.directory, 'agy.exe') }
+    const refusal = new Error('registry write refused')
+    const onUserPathFailed = vi.fn()
+    const options = windowsOptions(item, {
+      target: winTarget,
+      ensureWindowsUserPath: vi.fn(async () => { throw refusal }),
+      onUserPathFailed,
+    })
+    await expect(installAntigravityCli(options)).resolves.toEqual({ version: '1.5.15', executablePath: winTarget.executablePath, source: 'bucket', userPath: 'failed' })
+    expect(fs.readFileSync(winTarget.executablePath).equals(item.installed)).toBe(true)
+    expect(onUserPathFailed).toHaveBeenCalledWith(refusal)
+    expect(fs.existsSync(temporaryDirectory)).toBe(false)
+    expect(leftovers()).toEqual([])
+  })
+
   it('reads the arm64 build for an arm64 PC', async () => {
     const item = artifact('windows_arm64')
     const options = windowsOptions(item)

@@ -67,7 +67,7 @@ import { buildChatReplyQuitPrompt, buildUnfinishedRestartWorkPrompt, confirmQuit
 import { createUpdateInstallPrompter } from './update-install-prompt'
 import { LAUNCH_INSTALL_NOTICE_MS, QUIT_INSTALL_NOTICE_MS, buildAutoInstallNotice, canInstallUnattended, createPendingUpdateStore, decideLaunchInstall, decideQuitInstall, isBackgroundInstallFailed, isRelaunchAfterBackgroundInstall, memoizeUnattendedInstall, quitInstallPrompt, resolveDownloadedVersionToRecord, resolveLaunchInstallMode, resolveRecordToWriteAtLaunch, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, undoQuitInstallAttempt, type LaunchInstallAttempt, type LaunchInstallMode, type QuitInstallAttempt } from './auto-update-install'
 import { createWindowResponsivenessGuard } from './window-responsiveness'
-import { createRendererCrashRecovery, type RendererCrashRecovery } from './renderer-crash-recovery'
+import { createRendererCrashRecovery, rendererRecoveryReason, type RendererCrashRecovery } from './renderer-crash-recovery'
 import { createRendererRelease, type RendererRelease, type RendererReleaseLogEvent } from './renderer-release'
 import { createReleasedRendererWatch, noticeFingerprint } from './released-renderer-watch'
 import { createBalanceAlerts, createSpendSpikeRecordStore, readSpendBaseline } from './balance-alerts'
@@ -118,7 +118,7 @@ import { createCanvasWindowController } from './canvas-window'
 import { resolveCodexHomeContext } from './codex-home'
 import { runCodexContextLimitsMigration } from './codex-config-migration'
 import { runClaudeDesktopModelRepair } from './claude-desktop-model-repair'
-import { claudeDesktopModelTopUpStartupDelayMs } from './claude-desktop-model-topup'
+import { claudeDesktopStartupWorkDelayMs } from './claude-desktop-model-check'
 import { findExecutable, isTrustedHighIntegrityExecutable, trustedCommandEnvironment } from './command-runner'
 import { CodexExtensionService, isCodexCliInstalled, sumSkillImportLeftoverSweeps } from './codex-extensions'
 import { CodexSessionsService } from './codex-sessions'
@@ -526,13 +526,20 @@ function createWindow(
   })
   // 重新加载也按此刻存的深浅色拼地址：webContents.reload() 带的是开窗那一刻的 ?theme=，
   // 中途换过深浅色的，重新加载出来第一帧又是旧的那套。缩到托盘后重新加载早就这么做了。
-  const reloadPage = () => {
-    void window.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme)).catch((error) => {
+  const reloadPage = (recovered?: string) => {
+    void window.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme, recovered)).catch((error) => {
       runtimeLog.exception('renderer', 'page.load.failed', error)
     })
   }
   const crashRecovery = createRendererCrashRecovery({
-    reload: reloadPage,
+    // 一分钟里第一次中断：带上原因重新加载，界面据此回到中断前那一页、说一句「界面已自动恢复」
+    // （以前回首页、开机那几句再来一遍，客户以为聊天记录没了）。
+    reload: (restore) => {
+      if (!restore) { reloadPage(); return }
+      const reason = rendererRecoveryReason(restore.reason)
+      runtimeLog.log('info', 'renderer', 'process.gone.restore-page', '重新加载后回到中断前的页面', { reason })
+      reloadPage(reason)
+    },
     prompt: async () => {
       const result = await dialog.showMessageBox(window, {
         type: 'warning', title: '界面异常', message: '星芒AI管理工具的界面多次出错，自动重新加载未能恢复。',
@@ -594,7 +601,7 @@ function createWindow(
       })
       return result.response === 1 ? 'reload' : 'wait'
     },
-    reload: reloadPage,
+    reload: () => { reloadPage() },
     log: (event) => {
       if (event === 'prompt.shown') { runtimeLog.log('warn', 'renderer', 'window.unresponsive.prompted', '已提示用户界面无响应'); return }
       if (event === 'prompt.reload') { runtimeLog.log('warn', 'renderer', 'window.unresponsive.reload', '用户选择重新加载界面'); return }
@@ -649,7 +656,9 @@ const rendererReleaseLogMessages: Record<RendererReleaseLogEvent, string> = {
 
 // 主窗口界面的地址：开发时连 Vite，打包后走 xingmang://。缩到托盘关掉界面以后重新加载也用它，
 // 主题按那一刻的设置，免得先闪一下旧主题。
-function resolveMainWindowUrl(theme: AppTheme): string {
+// recovered：界面进程中断后自动重新加载的这一次，值是退出原因（已过 rendererRecoveryReason）。
+// 界面读到就回到中断前那一页并说一句，读完从地址里去掉（renderer-v2 features/app/renderer-recovery.ts）。
+function resolveMainWindowUrl(theme: AppTheme, recovered?: string): string {
   const previewOnboarding = !app.isPackaged && process.env.XINGMANG_ONBOARDING_PREVIEW === '1'
   const previewDashboard = !app.isPackaged && process.env.XINGMANG_DASHBOARD_PREVIEW === '1'
   const devServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
@@ -661,6 +670,7 @@ function resolveMainWindowUrl(theme: AppTheme): string {
   if (initial.reducedMotion) url.searchParams.set('reducedMotion', '1')
   if (previewOnboarding) url.searchParams.set('onboardingPreview', '1')
   if (previewDashboard) url.searchParams.set('dashboardPreview', '1')
+  if (recovered) url.searchParams.set('recovered', recovered)
   return url.toString()
 }
 
@@ -1372,6 +1382,12 @@ if (!hasSingleInstanceLock) {
       if (!main || main.isDestroyed() || main.webContents.isDestroyed()) return
       main.webContents.send(ipcEventChannels.onAntigravitySettingsFollowed, undefined)
     }
+    // 开机核完 Claude Desktop 的型号菜单有话要说、或者拿掉了停用的型号：界面只重读客户端那一栏（不强制重新盘点）。
+    function notifyExternalClientsChanged(): void {
+      const main = managedMainWindow
+      if (!main || main.isDestroyed() || main.webContents.isDestroyed()) return
+      main.webContents.send(ipcEventChannels.onExternalClientsChanged, undefined)
+    }
     let readCurrentManagedCliKeys: () => Promise<readonly StoredManagedCliKey[]> = async () => []
     let readOtherManagedCliKeyAccounts: () => Promise<readonly { owner: string; keys: readonly StoredManagedCliKey[] }[]> = async () => []
     let readBillingAccountScope: () => string = () => 'xm-account:guest'
@@ -1428,6 +1444,7 @@ if (!hasSingleInstanceLock) {
       // 改完界面重读设置和配置：首页的线路标签、重开提示都在那里面。
       onToolRouteFollowed: () => notifyRelayRouteChanged(),
       onAntigravityFollowed: () => notifyAntigravitySettingsFollowed(),
+      onExternalClientsChanged: () => notifyExternalClientsChanged(),
       onCodexPayloadRestart: () => notifyCodexPayload('codexPayloadSwitched', String(Date.now())),
       codexPayloadNotice: () => codexPayloadNotices.current(),
       windowsExecutionMode: windowsCliExecutionMode,
@@ -2683,14 +2700,15 @@ if (!hasSingleInstanceLock) {
     void startupQuiet.whenOver().then(() => systemService.reclaimRetiredToolIntegrations?.()).catch(() => undefined)
     // 卸了星芒再装回来：卸载时收回的做完提醒、防睡和状态栏，按卸载时留下的记录补回。没登录的也补。
     void startupQuiet.whenOver().then(() => systemService.restoreCliHooksRemovedByUninstall?.()).catch(() => undefined)
-    // Claude Desktop 的型号菜单只在客户保存配置时试过再写。开机不再替他补新型号：那要拿当前账号的密钥一个个发消息试，
-    // 没人点就扣钱（yoyo 2026-12-14「只停开机那条」）。
+    // Claude Desktop 的型号菜单只在客户保存配置时试过再写。开机不再替他试新型号：那要拿当前账号的密钥一个个发消息试，
+    // 没人点就扣钱（yoyo 2026-12-14「只停开机那条」）。开机只读一次当前账号列着的型号（不扣钱）：停用的拿掉，有新上的
+    // 首页提示保存一次（0.2.27 复查 L1，external-client-route-service.ts 的 checkClaudeDesktopModels）。
     // Claude Desktop 的 Cowork 工作区（约 1.3 GB）国内从它官网下不动：开机检测跑完再等一会儿，替已经装着的从星芒
     // 下载站放好（external-client-route-service.ts 的 seedClaudeDesktopWorkspace）。放过的、盘不够的不下；下载站只给
-    // 确认有余额的账号下（yoyo 2026-12-13），所以等登录恢复完再看。
+    // 确认有余额的账号下（yoyo 2026-12-13），所以等登录恢复完再看。两件都要读 Claude Desktop 的配置、联网，排在一起。
     void startupQuiet.whenOver().then(() => accountSessionReady).then(() => new Promise<void>((resolve) => {
-      setTimeout(resolve, claudeDesktopModelTopUpStartupDelayMs).unref()
-    })).then(() => systemService.seedClaudeDesktopWorkspace?.()).catch(() => undefined)
+      setTimeout(resolve, claudeDesktopStartupWorkDelayMs).unref()
+    })).then(() => systemService.checkClaudeDesktopModels?.()).then(() => systemService.seedClaudeDesktopWorkspace?.()).catch(() => undefined)
     // 启动画面最多为账号恢复等 3 秒，明确断网就不等（yoyo 2026-09-22 拍板）。
     const accountStartupGate = createAccountStartupGate({
       settled: accountSessionReady,

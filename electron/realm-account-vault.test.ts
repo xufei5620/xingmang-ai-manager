@@ -170,9 +170,11 @@ describe('realm account contracts and encrypted vault', () => {
       assert.equal(example.content(), corrupt); assert.equal(example.writes(), 0)
     })
   }
-  it('rejects duplicate accounts and dangling active pointers on read', async () => {
+  it('rejects duplicate accounts, dangling active pointers and more than 16 of one kind on read', async () => {
+    const seventeen = Array.from({ length: 17 }, (_unused, index) => account('xm-account', String(index + 1)))
     for (const document of [{ version: 2, activeId: null, accounts: [account(), account()] },
-      { version: 2, activeId: 'unknown', accounts: [account()] }]) {
+      { version: 2, activeId: 'unknown', accounts: [account()] },
+      { version: 2, activeId: null, accounts: seventeen }]) {
       const example = storageFixture()
       example.corrupt(Buffer.from(example.storage.encryptString(JSON.stringify(document))).toString('base64'))
       await assert.rejects(example.vault.list(), hasCode('STORAGE'))
@@ -181,10 +183,26 @@ describe('realm account contracts and encrypted vault', () => {
   it('does not exceed the saved-account limit or evict an old account', async () => {
     const example = storageFixture()
     for (let i = 1; i <= 16; i += 1) await example.vault.activate(account('xm-account', String(i)))
-    await assert.rejects(example.vault.activate(account('api-account')), hasCode('ACCOUNT_LIMIT'))
+    await assert.rejects(example.vault.activate(account('xm-account', '17')), hasCode('ACCOUNT_LIMIT'))
     assert.equal((await example.vault.list()).length, 16)
     // 已经存着的账号再登录一次不算新增，满了也照样能登。
     await example.vault.activate(account('xm-account', '3'))
+  })
+  it('counts the limit for each kind of account separately, since each package lists only its own kind', async () => {
+    const example = storageFixture()
+    for (let i = 1; i <= 16; i += 1) await example.vault.activate(account('xm-account', String(i)))
+    // 星芒站那套存满了，历史站那套照样能登，反过来也一样（0.2.27 发版前复查第 2 块第 8 条）。
+    for (let i = 1; i <= 16; i += 1) await example.vault.activate(account('api-account', String(i)))
+    await assert.rejects(example.vault.activate(account('api-account', '17')), hasCode('ACCOUNT_LIMIT'))
+    await assert.rejects(example.vault.activate(account('xm-account', '17')), hasCode('ACCOUNT_LIMIT'))
+    // 写下去的 32 个，下次开机读得回来。
+    const reopened = createRealmAccountVault(example.storage)
+    assert.equal((await reopened.list()).length, 32)
+    assert.equal((await reopened.active())?.realmId, 'api-account')
+    // 移除一个，那一种就又能登一个新的。
+    await reopened.forget(account('xm-account', '5'))
+    await reopened.activate(account('xm-account', '17'))
+    await assert.rejects(reopened.activate(account('xm-account', '18')), hasCode('ACCOUNT_LIMIT'))
   })
   it('migrates legacy xm records idempotently without overwriting a newer credential', async () => {
     const example = storageFixture()
@@ -297,7 +315,9 @@ describe('session-only realm account vault (Linux without a keyring)', () => {
   it('enforces the same account limit as the durable vault', async () => {
     const vault = createSessionRealmAccountVault()
     for (let i = 1; i <= 16; i += 1) await vault.activate(account('xm-account', String(i)))
-    await assert.rejects(vault.activate(account('api-account')), hasCode('ACCOUNT_LIMIT'))
+    await assert.rejects(vault.activate(account('xm-account', '17')), hasCode('ACCOUNT_LIMIT'))
+    await vault.activate(account('api-account'))
+    assert.equal((await vault.list()).length, 17)
   })
   it('starts empty on every launch, so nothing outlives the process', async () => {
     const first = createSessionRealmAccountVault()

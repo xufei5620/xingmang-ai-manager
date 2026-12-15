@@ -405,6 +405,26 @@ describe('createAntigravityService install', () => {
     expect(result).toEqual({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })
   })
 
+  it('still writes the settings when agy is placed but Windows will not add it to the user PATH', async () => {
+    const refusal = new Error('registry write refused')
+    const h = harness({
+      files: [windowsCli],
+      stored: writtenEnvironment,
+      overrides: {
+        installCli: vi.fn(async (install) => {
+          install.onUserPathFailed?.(refusal)
+          return { version: '1.5.15', executablePath: windowsCli, source: 'bucket' as const, userPath: 'failed' as const }
+        }),
+      },
+    })
+    const result = await h.service.install('cli', resolveKey)
+    expect(h.writes).toEqual([writtenEnvironment])
+    expect(result).toEqual({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })
+    const warning = h.logs.find((entry) => entry.event === 'antigravity.cli.user-path-failed')
+    expect(warning).toMatchObject({ level: 'warn', detail: { error: refusal } })
+    expect(h.logs.find((entry) => entry.event === 'antigravity.cli.installed')?.detail).toMatchObject({ userPath: 'failed' })
+  })
+
   it('says the install is queued while another installer runs, and goes back to preparing once its turn comes', async () => {
     // yoyo 2026-12-04「排队字改」：桌面端要跑谷歌的安装程序，同一时刻只能有一个系统安装程序在跑。
     const progress: AntigravityProgress[] = []
@@ -446,6 +466,29 @@ describe('createAntigravityService install', () => {
     // reg.exe said an older version left nothing behind, so the PowerShell read never ran.
     expect(readWindowsEnvironment).not.toHaveBeenCalled()
     expect(h.commands.filter((entry) => entry.spec.executable.endsWith('powershell.exe'))).toEqual([])
+  })
+
+  it('does not write the key it got for one account after the account changed during the install', async () => {
+    // #2375 B01：签好上一个账号的密钥以后、真要写之前换了账号，那把不写；客户重试时按新账号签、写。
+    let owner = 'solov:7'
+    const keys: string[] = []
+    const h = harness({ files: [windowsDesktop], overrides: { accountOwner: () => owner } })
+    const resolveForOwner = async () => {
+      keys.push(owner)
+      const key = await resolveKey()
+      owner = 'solov:8'
+      return key
+    }
+    const result = await h.service.install('desktop', resolveForOwner)
+    expect(h.writes).toEqual([])
+    expect(result.configureError).toBe(staleAccountMessage)
+    const retried = await h.service.install('desktop', async () => {
+      keys.push(owner)
+      return resolveKey()
+    })
+    expect(keys).toEqual(['solov:7', 'solov:8'])
+    expect(h.writes).toEqual([writtenEnvironment])
+    expect(retried.configureError).toBeUndefined()
   })
 
   it('logs the whole failure, cause included, when the settings were not written', async () => {

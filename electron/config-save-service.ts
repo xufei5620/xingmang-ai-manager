@@ -12,6 +12,7 @@ import { offeredModelUpgradeKey, type SeededToolDefault } from './app-settings'
 import { activeProviderIds, type ProviderId, providerIds } from './catalog'
 import { type CcSwitchLeftover, inspectCcSwitchInstalled, resolveCcSwitchLeftover } from './cc-switch-leftover'
 import { buildClaudeStatusLineCommand } from './claude-status-line'
+import { providerConfigRoot } from './codex-home'
 import { createConfigReadCache } from './config-read-cache'
 import {
   buildCliHookInvocation,
@@ -61,6 +62,7 @@ import {
   inspectCodexModelCatalogOnDisk,
   inspectManagedCliHookParts,
   inspectManagedCliHookTargets,
+  inspectOfficialLogin,
   inspectRetiredGeminiIntegrations,
   managedGlobalResponseLanguagePresent,
   type NativeConfigInspection,
@@ -314,6 +316,7 @@ interface ConfigFileReads {
   routeRecords: ToolRouteFollowState['providers']
   providers: Record<ProviderId, {
     current: NativeConfigInspection
+    officialLoginPresent?: boolean | null
     hooks: { stale: boolean; shellChanged: boolean; missing: boolean } | null
     ownership: ToolConfigOwnership
   }>
@@ -452,9 +455,10 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       ...(rememberedWorkspace && stored.workspaceChosenAt !== undefined ? { rememberedWorkspaceChosenAt: stored.workspaceChosenAt } : {}),
       providers: Object.fromEntries(
         providerIds.map((id) => {
-          const { current, hooks, ownership } = providers[id]
+          const { current, hooks, ownership, officialLoginPresent } = providers[id]
           return [id, {
             ...toNativeConfigSummary(current),
+            ...(officialLoginPresent !== undefined ? { officialLoginPresent } : {}),
             configurationOwnership: ownership,
             configurationAccountMatched: Boolean(owner) && current.hasApiKey && current.matchesRelay
               && cachedKeys.some((entry) => entry.provider === id && entry.key === current.apiKey),
@@ -501,6 +505,8 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       const paths = providerConfigPaths(id, providerRoots)
       return [path.dirname(paths[0]), ...paths]
     })
+    // Claude Code 的两份登录记录不经下面那套记录读过哪几份的读法，这里自己盯着：登录、/logout 改的就是它们。
+    if (!previewOnboarding) watched.push(...claudeLoginRecordPaths())
     // 看配置和看钩子读的是同一份文件，这一整遍只读一遍。
     return configReads.read(key, watched, () => withRecordedConfigReads(() => ({
       routeRecords: toolRouteFollow.read().providers,
@@ -508,11 +514,26 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
         const current = inspectNativeProviderConfig(id)
         return [id, {
           current,
+          // 填了密钥或地址的不会是官方来源，不去读那份可能很大的 ~/.claude.json（#2375 B09）。
+          ...(id === 'claude' && !previewOnboarding && !current.hasApiKey && !current.actualBaseUrl ? { officialLoginPresent: inspectClaudeLogin() } : {}),
           hooks: previewOnboarding ? null : managedCliHooksState(id),
           ownership: configOwnership.read(id, current, owner),
         }]
       })) as ConfigFileReads['providers'],
     })))
+  }
+
+  function claudeLoginRecordPaths(): string[] {
+    return [path.join(providerRoots.userHome, '.claude.json'), path.join(providerConfigRoot('claude', providerRoots), '.credentials.json')]
+  }
+
+  /** 登录记录所在的位置被换成链接之类、查不了的，同样说不准。 */
+  function inspectClaudeLogin(): boolean | null {
+    try {
+      return inspectOfficialLogin('claude', providerRoots)
+    } catch {
+      return null
+    }
   }
 
   function inspectCodexReadiness(previewOnboarding: boolean): CodexReadinessStatus {

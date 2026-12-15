@@ -663,7 +663,7 @@ export function CreateStartCards({ video, clips = false, onVideo, onCanvas, onCl
     <div className="create-start-label">进阶创作</div>
     <div className="create-cards">
       {video && <StartCard icon={Clapperboard} title="分镜视频" body="分镜编写 · 分段生成 · 字幕合成" onClick={onVideo} testId="create-card-video" />}
-      <StartCard icon={InfinityIcon} title="无限画布" body="多图组合 · 精修 · 模板 · 角色一致" note="独立窗口" opens onClick={onCanvas} testId="create-card-canvas" />
+      <StartCard icon={InfinityIcon} title="创作工坊" body="多图组合 · 精修 · 模板 · 角色一致" note="独立窗口" opens onClick={onCanvas} testId="create-card-canvas" />
       {clips && onClips && <StartCard icon={Film} title="片段合成" body="作品库片段 · 字幕 · 配乐" note="本机合成，不产生费用" onClick={onClips} testId="create-card-clips" />}
     </div>
   </div>

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { before, after, test } from 'node:test'
+import { before, after } from 'node:test'
+// Windows CI deals this file's tests across runners; see e2e/shard-tests.mjs.
+import { test } from './shard-tests.mjs'
 import { expect } from '@playwright/test'
 import { openFixturePage } from './fixture-readiness.mjs'
 import { actionTimeoutMs, createBrowserFixture, navigationTimeoutMs } from './harness.mjs'
@@ -2541,6 +2543,36 @@ test('the custom connection form uses formal examples and stops a login name Cod
   }
 })
 
+// #2375 R7「认证分开加」（yoyo 12-15）：高级认证设置只交给 Codex CLI，同时勾了别的工具先拦下，别让那几家加上一条没有登录信息的连接。
+test('a custom connection with Codex-only login details is not added to other tools at the same time', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    await dialog.getByRole('button', { name: '网络服务', exact: true }).click()
+    await dialog.getByTestId('mcp-name').fill('docs')
+    await dialog.getByTestId('mcp-source').fill('https://docs.example.test/mcp')
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByText('高级认证设置', { exact: true }).click()
+    await dialog.getByLabel('登录信息的名称', { exact: true }).fill('DOCS_TOKEN')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('高级认证设置仅适用于 Codex CLI。如需添加到 Claude Code，请取消勾选后单独添加，并按提供方说明填写请求头。', { exact: true }).waitFor()
+    assert.deepEqual(await callsNamed(page, 'extension'), [])
+    assert.deepEqual(await callsNamed(page, 'add-mcp'), [])
+
+    await dialog.getByTestId('mcp-form-tools-claude').click()
+    await dialog.getByTestId('mcp-form-submit').click()
+    await page.getByText('已添加「docs」，给 Codex CLI 使用，下次打开工具时生效', { exact: true }).waitFor()
+    assert.deepEqual(await callsNamed(page, 'extension'), [])
+    assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args), [
+      { name: 'docs', type: 'http', url: 'https://docs.example.test/mcp', bearerTokenEnvVar: 'DOCS_TOKEN' },
+    ])
+  } finally {
+    await page.close()
+  }
+})
+
 // 同类对比第 1 条：提供方给的一整段配置直接粘贴，替他填好表单；带密钥的网络服务连请求头一起给到每个勾上的工具。
 test('a pasted provider config fills the custom connection and carries its headers to every tool', async () => {
   const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
@@ -3966,6 +3998,43 @@ test('the recharge button says it is confirming the price first, and opening the
   }
 })
 
+// M3（接手 #2375）：关了支付窗口、还在后台确认的上一笔，结果赶在下一笔订单创建的那几秒里回来。以前这一条被吞掉：
+// 下一笔开成了，按「不是手上这一笔」扔掉；下一笔没开成，缓着的结果直接丢了。客户付了钱却看不到到账。
+async function closeSubscriptionPaymentThenHoldTopup(page) {
+  await page.getByRole('button', { name: '购买', exact: true }).click()
+  await page.getByRole('dialog', { name: '购买外部订阅' }).getByRole('button', { name: '打开支付窗口', exact: true }).click()
+  await page.getByTestId('account-payment-notice').getByText('XM-VISUAL-SUBSCRIPTION', { exact: true }).waitFor()
+  await page.getByRole('button', { name: '关闭支付窗口', exact: true }).click()
+  await page.getByText('正在确认订单 XM-VISUAL-SUBSCRIPTION 是否到账…', { exact: true }).waitFor()
+  await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+  await submitTopupDirectly(page)
+  await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls ?? '[]').some((call) => call.name === 'create-topup-payment'))
+  await page.evaluate(() => window.emitPaymentWindowTerminal({ status: 'success', tradeNo: 'XM-VISUAL-SUBSCRIPTION' }))
+  await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+}
+
+test('a closed order confirmed while the next order is being opened still reports its result', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1')
+  try {
+    await closeSubscriptionPaymentThenHoldTopup(page)
+    await page.getByText('等待支付结果', { exact: true }).waitFor()
+    await page.getByText('订单 XM-VISUAL-SUBSCRIPTION 已付款，外部订阅已开通。', { exact: true }).waitFor()
+  } finally {
+    await page.close()
+  }
+})
+
+test('a closed order confirmed while the next order fails to open still reports its result', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&fail=topupPayment')
+  try {
+    await closeSubscriptionPaymentThenHoldTopup(page)
+    await page.getByText('订单 XM-VISUAL-SUBSCRIPTION 已付款，外部订阅已开通。', { exact: true }).waitFor()
+    assert.equal(await page.getByText('等待支付结果', { exact: true }).count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
 test('a tier picked on the home activity card while the price is being confirmed drops the stale quote', async () => {
   const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
   try {
@@ -3987,6 +4056,60 @@ test('a tier picked on the home activity card while the price is being confirmed
     await page.getByText('等待支付结果', { exact: true }).waitFor()
     assert.equal(await page.getByRole('dialog', { name: '确认充值报价' }).count(), 0)
     assert.deepEqual(await topupPaymentAmounts(page), [10])
+  } finally {
+    await page.close()
+  }
+})
+
+// B31「充值下单锁框」（yoyo 12-15「全部按照推荐」）：报价框里点了「打开支付窗口」，订单就在后台创建了；
+// 这几秒里关掉框，订单照样建好、支付窗口照样弹出来。所以取消、关闭和 Esc 都先锁住，框里说清楚。
+test('the quote dialog cannot be dismissed while its order is being created', async () => {
+  const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
+  try {
+    await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).click()
+    await page.evaluate(() => window.endTopupPromotion())
+    await page.getByTestId('account-recharge-submit').click()
+    const quote = page.getByRole('dialog', { name: '确认充值报价' })
+    await quote.getByTestId('account-recharge-quote-changed').waitFor()
+    const committing = quote.getByText('正在创建订单，已提交的订单无法在此撤回。', { exact: true })
+    assert.equal(await committing.count(), 0)
+    assert.equal(await quote.getByRole('button', { name: '取消', exact: true }).isDisabled(), false)
+
+    await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+    await quote.getByRole('button', { name: '打开支付窗口', exact: true }).click()
+    await committing.waitFor()
+    assert.equal(await quote.getByRole('button', { name: '取消', exact: true }).isDisabled(), true)
+    assert.equal(await quote.getByRole('button', { name: '关闭', exact: true }).isDisabled(), true)
+    await page.keyboard.press('Escape')
+    assert.equal(await quote.count(), 1)
+
+    await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+    await page.getByText('等待支付结果', { exact: true }).waitFor()
+    await quote.waitFor({ state: 'detached' })
+    assert.deepEqual(await topupPaymentAmounts(page), [20])
+  } finally {
+    await page.close()
+  }
+})
+
+test('the plan purchase dialog says a submitted order cannot be withdrawn while it is placed', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1')
+  try {
+    await page.getByRole('button', { name: '购买', exact: true }).click()
+    const purchase = page.getByRole('dialog', { name: '购买外部订阅' })
+    const submitting = purchase.getByText('正在提交，已提交的订单无法在此撤回。', { exact: true })
+    await purchase.getByRole('button', { name: '打开支付窗口', exact: true }).waitFor()
+    assert.equal(await submitting.count(), 0)
+
+    await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+    await purchase.getByRole('button', { name: '打开支付窗口', exact: true }).click()
+    await submitting.waitFor()
+    assert.equal(await purchase.getByRole('button', { name: '取消', exact: true }).isDisabled(), true)
+    assert.equal(await purchase.getByRole('button', { name: '关闭', exact: true }).isDisabled(), true)
+
+    await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+    await page.getByTestId('account-payment-notice').getByText('XM-VISUAL-SUBSCRIPTION', { exact: true }).waitFor()
+    await purchase.waitFor({ state: 'detached' })
   } finally {
     await page.close()
   }
