@@ -1109,6 +1109,8 @@ jobs:
           set -euo pipefail
           printf '%s\n' 'Acquire::Retries "3";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' \
             | sudo tee /etc/apt/apt.conf.d/99ci-network-timeouts > /dev/null
+          # 镜像自带的微软软件源先挪开：客户电脑上没有它，它的索引回 403 时 apt-get update 整个失败（#2472）。
+          bash scripts/ci-apt-set-aside-microsoft-sources.sh
           # 绝对路径：apt 会把相对的「目录/文件名」当成包名。
           deb="$(node -p "require('node:path').resolve('release-' + process.env.PACKAGE_VERSION, require('./scripts/linux-artifact-names.cjs').debFileName(process.env.PACKAGE_VERSION, process.env.PACKAGE_ARCH))")"
           sudo timeout --kill-after=20s 240 apt-get update

@@ -764,157 +764,160 @@ describe('external client system-service integration', () => {
     expect(targetFiles(f.directory)).toEqual([])
   })
 
-  // yoyo 2026-11-12「1 2 3 做」第 1 条：开机替客户把账号新上的型号补进 Claude Desktop 的菜单，只加不减，默认那个不动。
-  // 每次开机是一个新的服务（restart），型号清单不带上一次的缓存。
-  function claudeDesktopMenu(f: ReturnType<typeof fixture>, configPath: string): unknown {
+  // 0.2.27 复查 L1：开机只读这把密钥列着的型号核一次 Claude Desktop 的型号菜单，一条消息都不发（yoyo 2026-12-14「只停开机那条」
+  // 停的就是开机拿客户的密钥发消息试型号）。停用的拿掉；有新上的，首页提示客户保存一次。每次开机是一个新的服务（restart）。
+  function claudeDesktopMenu(configPath: string): unknown {
     return (JSON.parse(fs.readFileSync(configPath, 'utf8')) as { inferenceModels?: unknown }).inferenceModels
   }
   function messagesProbed(f: ReturnType<typeof fixture>): string[] {
     return f.relayFetch.mock.calls.filter(([url]) => String(url).endsWith('/v1/messages'))
       .map(([, init]) => (JSON.parse(String(init?.body)) as { model: string }).model)
   }
+  function listModels(f: ReturnType<typeof fixture>, models: readonly string[]) {
+    f.relayFetch.mockImplementation(async (url, init) => {
+      if (!String(url).endsWith('/v1/messages')) return Response.json({ data: models.map((id) => ({ id })) })
+      const model = (JSON.parse(String(init?.body)) as { model: string }).model
+      return Response.json({ id: 'msg_fixture', type: 'message', role: 'assistant', model, content: [{ type: 'text', text: 'H' }], stop_reason: 'max_tokens' })
+    })
+  }
+  async function claudeDesktopRow(service: ReturnType<typeof fixture>['service']) {
+    return (await service.scanExternalClients()).find((status) => status.tool === 'claudeDesktop')
+  }
 
-  it('adds the Claude models the account lists to the menu at startup, after the default and only the ones that answer', async () => {
+  it('asks for a save on startup when the account lists a new model, without sending a single message', async () => {
     const f = fixture()
     messagesFetch(f, ['claude-opus-5-5', 'claude-fable-5', 'claude-haiku-4-5'])
     const saved = await f.service.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel })
-    expect(claudeDesktopMenu(f, saved.path)).toEqual([selectedModel])
+    expect(claudeDesktopMenu(saved.path)).toEqual([selectedModel])
 
-    messagesFetch(f, ['claude-fable-5'])
+    // 上次保存时就列着、没试通的那几个不催；账号新上了 Opus 6 才催。
+    listModels(f, ['claude-opus-6', 'claude-opus-5-5', selectedModel, 'gpt-5.4', 'claude-fable-5', 'claude-haiku-4-5'])
     f.relayFetch.mockClear()
-    await f.restart().topUpClaudeDesktopModels?.()
-    expect(claudeDesktopMenu(f, saved.path)).toEqual([{ name: selectedModel }, { name: 'claude-opus-5-5' }, { name: 'claude-haiku-4-5' }])
-    expect(messagesProbed(f).sort()).toEqual(['claude-fable-5', 'claude-haiku-4-5', 'claude-opus-5-5'])
-    for (const [url, init] of f.relayFetch.mock.calls.filter(([url]) => String(url).endsWith('/v1/messages'))) {
-      expect(url).toBe('https://xm.solov.cc/v1/messages')
-      expect(JSON.parse(String(init?.body))).toMatchObject({ max_tokens: 1, messages: [{ role: 'user', content: '.' }] })
-    }
-    expect(f.runtimeLog.log).toHaveBeenCalledWith('info', 'config', 'external-client.claude-desktop.models.topped-up', expect.any(String), {
-      added: ['claude-opus-5-5', 'claude-haiku-4-5'], rejected: ['claude-fable-5'], overflow: [],
-    })
-    expect((await f.service.scanExternalClients()).find((status) => status.tool === 'claudeDesktop')).toMatchObject({
-      configured: true, configurationSource: 'xingmang', model: selectedModel,
+    const started = f.restart()
+    expect((await claudeDesktopRow(started))?.modelsOutdated).toBeUndefined()
+    await started.checkClaudeDesktopModels?.()
+    expect(messagesProbed(f)).toEqual([])
+    expect(claudeDesktopMenu(saved.path)).toEqual([selectedModel])
+    expect(f.externalClientsChanged).toHaveBeenCalledTimes(1)
+    expect(await claudeDesktopRow(started)).toMatchObject({ configured: true, configurationSource: 'xingmang', model: selectedModel, modelsOutdated: true })
+    expect(f.runtimeLog.log).toHaveBeenCalledWith('info', 'config', 'external-client.claude-desktop.models.checked', expect.any(String), {
+      removed: [], fresh: ['claude-opus-6'], outdated: true,
     })
 
-    // 下次开机账号上了 Opus 6：只试它和上次没通的那个，已经在菜单里、试过的都不再试。
-    f.relayFetch.mockImplementation(async (url, init) => {
-      if (!String(url).endsWith('/v1/messages')) {
-        return Response.json({ data: [{ id: 'claude-opus-6' }, { id: 'claude-opus-5-5' }, { id: selectedModel }, { id: 'claude-fable-5' }, { id: 'claude-haiku-4-5' }] })
-      }
-      const model = (JSON.parse(String(init?.body)) as { model: string }).model
-      return model === 'claude-fable-5'
-        ? Response.json({ error: { message: `当前分组 default 下对于模型 ${model} 无可用渠道` } }, { status: 503 })
-        : Response.json({ id: 'msg_fixture', type: 'message', role: 'assistant', model, content: [{ type: 'text', text: 'H' }], stop_reason: 'max_tokens' })
-    })
-    f.relayFetch.mockClear()
-    await f.restart().topUpClaudeDesktopModels?.()
-    expect(messagesProbed(f).sort()).toEqual(['claude-fable-5', 'claude-opus-6'])
-    expect(claudeDesktopMenu(f, saved.path)).toEqual([
-      { name: selectedModel }, { name: 'claude-opus-6' }, { name: 'claude-opus-5-5' }, { name: 'claude-haiku-4-5' },
-    ])
+    // 客户点「立即同步」保存一次：提示收起，下次开机也不再催（新上的这次都看过了）。
+    await started.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel })
+    expect((await claudeDesktopRow(started))?.modelsOutdated).toBeUndefined()
+    f.externalClientsChanged.mockClear()
+    const next = f.restart()
+    await next.checkClaudeDesktopModels?.()
+    expect(f.externalClientsChanged).not.toHaveBeenCalled()
+    expect((await claudeDesktopRow(next))?.modelsOutdated).toBeUndefined()
     expect(JSON.stringify(f.runtimeLog.log.mock.calls)).not.toContain(selectedKey)
     for (const file of targetFiles(f.managerDataDirectory)) expect(fs.readFileSync(file, 'utf8')).not.toContain(selectedKey)
   })
 
-  it('leaves the menu alone and tries nothing while Claude Desktop is open', async () => {
+  it('takes the models the account no longer lists out of the menu while Claude Desktop is closed', async () => {
     const f = fixture()
-    messagesFetch(f, ['claude-opus-5-5', 'claude-fable-5', 'claude-haiku-4-5'])
+    messagesFetch(f, [])
+    const saved = await f.service.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel })
+    expect(claudeDesktopMenu(saved.path)).toEqual([{ name: selectedModel }, { name: 'claude-opus-5-5' }, { name: 'claude-fable-5' }, { name: 'claude-haiku-4-5' }])
+
+    listModels(f, [selectedModel, 'claude-opus-5-5', 'claude-haiku-4-5'])
+    f.relayFetch.mockClear()
+    const started = f.restart()
+    await started.checkClaudeDesktopModels?.()
+    expect(messagesProbed(f)).toEqual([])
+    expect(claudeDesktopMenu(saved.path)).toEqual([{ name: selectedModel }, { name: 'claude-opus-5-5' }, { name: 'claude-haiku-4-5' }])
+    expect(f.externalClientsChanged).toHaveBeenCalledTimes(1)
+    expect((await claudeDesktopRow(started))?.modelsOutdated).toBeUndefined()
+    expect(f.runtimeLog.log).toHaveBeenCalledWith('info', 'config', 'external-client.claude-desktop.models.checked', expect.any(String), {
+      removed: ['claude-fable-5'], fresh: [], outdated: false,
+    })
+  })
+
+  it('leaves the menu alone while Claude Desktop is open but still asks for a save', async () => {
+    const f = fixture()
+    messagesFetch(f, [])
     const saved = await f.service.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel })
     const before = fs.readFileSync(saved.path, 'utf8')
     f.runtimeStatuses.find((status) => status.tool === 'claudeDesktop')!.running = true
-    messagesFetch(f, [])
+    listModels(f, ['claude-opus-6', selectedModel, 'claude-opus-5-5', 'claude-haiku-4-5'])
     f.relayFetch.mockClear()
-    await f.restart().topUpClaudeDesktopModels?.()
-    expect(f.relayFetch).not.toHaveBeenCalled()
+    const started = f.restart()
+    await started.checkClaudeDesktopModels?.()
+    expect(messagesProbed(f)).toEqual([])
     expect(fs.readFileSync(saved.path, 'utf8')).toBe(before)
-    expect(f.runtimeLog.log).toHaveBeenCalledWith('info', 'config', 'external-client.claude-desktop.models.top-up-skipped', expect.any(String), { reason: 'running' })
+    expect(f.runtimeLog.log).toHaveBeenCalledWith('info', 'config', 'external-client.claude-desktop.models.prune-skipped', expect.any(String), {
+      reason: 'running', stale: ['claude-fable-5'],
+    })
+    expect((await claudeDesktopRow(started))?.modelsOutdated).toBe(true)
   })
 
-  it('writes nothing when Claude Desktop is opened while the models are being tried, and tries again next start', async () => {
+  it('writes nothing when Claude Desktop is opened while the list is being read', async () => {
     const f = fixture()
-    messagesFetch(f, ['claude-opus-5-5', 'claude-fable-5', 'claude-haiku-4-5'])
+    messagesFetch(f, [])
     const saved = await f.service.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel })
     const before = fs.readFileSync(saved.path, 'utf8')
     const desktop = f.runtimeStatuses.find((status) => status.tool === 'claudeDesktop')!
-    messagesFetch(f, [], () => { desktop.running = true })
-    await f.restart().topUpClaudeDesktopModels?.()
-    expect(fs.readFileSync(saved.path, 'utf8')).toBe(before)
-    expect(f.runtimeLog.log).toHaveBeenCalledWith('warn', 'config', 'external-client.claude-desktop.models.top-up-failed', expect.any(String), {
-      reason: 'Claude Desktop 已经打开了，这次不补型号',
+    f.relayFetch.mockImplementation(async () => {
+      desktop.running = true
+      return Response.json({ data: [{ id: selectedModel }, { id: 'claude-opus-5-5' }] })
     })
-
-    desktop.running = false
-    messagesFetch(f, [])
-    await f.restart().topUpClaudeDesktopModels?.()
-    expect(claudeDesktopMenu(f, saved.path)).toEqual([{ name: selectedModel }, { name: 'claude-opus-5-5' }, { name: 'claude-fable-5' }, { name: 'claude-haiku-4-5' }])
-  })
-
-  it('writes nothing when the account changes while the models are being tried', async () => {
-    const f = fixture()
-    messagesFetch(f, ['claude-opus-5-5', 'claude-fable-5', 'claude-haiku-4-5'])
-    const saved = await f.service.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel })
-    const before = fs.readFileSync(saved.path, 'utf8')
-    messagesFetch(f, [], () => f.setUser(18))
-    await f.restart().topUpClaudeDesktopModels?.()
+    await f.restart().checkClaudeDesktopModels?.()
     expect(fs.readFileSync(saved.path, 'utf8')).toBe(before)
-    expect(f.runtimeLog.log).toHaveBeenCalledWith('warn', 'config', 'external-client.claude-desktop.models.top-up-failed', expect.any(String), {
-      reason: '账号已变化，这次不补型号',
+    expect(f.runtimeLog.log).toHaveBeenCalledWith('warn', 'config', 'external-client.claude-desktop.models.check-failed', expect.any(String), {
+      reason: 'Claude Desktop 已经打开了，这次不拿掉型号',
     })
   })
 
-  // 总单 #67（11-18 A03）：试型号那一阵换了账号或退出登录，剩下的不再拿上一个账号的密钥接着试，这次也不记；
-  // 切回原来那个账号，下次开机照常补。
+  // 总单 #67（11-18 A03）：读型号那一阵换了账号或退出登录，上一个账号那份不动，也不替新账号催。
   it.each([['switches to another account', 18], ['signs out', null]] as const)(
-    'stops trying models with the previous account key once the customer %s, and catches up after switching back',
+    'neither writes nor asks once the customer %s while the list is being read',
     async (_case, next) => {
       const f = fixture()
-      messagesFetch(f, ['claude-opus-5-5', 'claude-fable-5', 'claude-haiku-4-5'])
+      messagesFetch(f, [])
       const saved = await f.service.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel })
       const before = fs.readFileSync(saved.path, 'utf8')
-      // 账号上了 6 个新型号，比同时试的个数（3）多：换账号以后才轮到的那几个不该再发出去。
-      const listed = ['claude-opus-5-5', 'claude-fable-5', 'claude-sonnet-5-5', 'claude-haiku-4-5', 'claude-opus-4-8', 'claude-haiku-4-6']
-      let switched = false
-      f.relayFetch.mockImplementation(async (url, init) => {
-        if (!String(url).endsWith('/v1/messages')) return Response.json({ data: [selectedModel, ...listed].map((id) => ({ id })) })
-        if (!switched) {
-          switched = true
-          f.setUser(next)
-        }
-        const model = (JSON.parse(String(init?.body)) as { model: string }).model
-        return Response.json({ id: 'msg_fixture', type: 'message', role: 'assistant', model, content: [{ type: 'text', text: 'H' }], stop_reason: 'max_tokens' })
+      f.relayFetch.mockImplementation(async () => {
+        f.setUser(next)
+        return Response.json({ data: [{ id: selectedModel }, { id: 'claude-opus-6' }] })
       })
-      f.relayFetch.mockClear()
-      await f.restart().topUpClaudeDesktopModels?.()
-
-      expect(messagesProbed(f).length).toBeLessThanOrEqual(3)
+      const started = f.restart()
+      await started.checkClaudeDesktopModels?.()
       expect(fs.readFileSync(saved.path, 'utf8')).toBe(before)
-      expect(targetFiles(f.managerDataDirectory).filter((file) => file.includes('claude-desktop-models'))).toEqual([])
-      expect(f.runtimeLog.log).toHaveBeenCalledWith('warn', 'config', 'external-client.claude-desktop.models.top-up-failed', expect.any(String), {
-        reason: '账号已变化，这次不补型号',
+      expect(f.externalClientsChanged).not.toHaveBeenCalled()
+      expect(f.runtimeLog.log).toHaveBeenCalledWith('warn', 'config', 'external-client.claude-desktop.models.check-failed', expect.any(String), {
+        reason: '账号已变化，这次不核型号',
       })
-
-      f.setUser(17)
-      switched = true
-      f.relayFetch.mockClear()
-      await f.restart().topUpClaudeDesktopModels?.()
-      expect(messagesProbed(f).sort()).toEqual([...listed].sort())
-      expect((claudeDesktopMenu(f, saved.path) as { name: string }[]).map((entry) => entry.name)).toEqual(expect.arrayContaining([selectedModel, ...listed]))
     },
   )
 
-  it('does not touch a Claude Desktop profile that is not the current account, nor run without one', async () => {
+  it('does not look at a Claude Desktop profile that is not the current account, nor run without one', async () => {
     const f = fixture()
-    messagesFetch(f, ['claude-opus-5-5', 'claude-fable-5', 'claude-haiku-4-5'])
+    messagesFetch(f, [])
     const saved = await f.service.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel })
     const before = fs.readFileSync(saved.path, 'utf8')
-    messagesFetch(f, [])
+    listModels(f, ['claude-opus-6', selectedModel])
     f.relayFetch.mockClear()
     f.setUser(18)
-    await f.restart().topUpClaudeDesktopModels?.()
+    await f.restart().checkClaudeDesktopModels?.()
     f.setUser(null)
-    await f.restart().topUpClaudeDesktopModels?.()
+    await f.restart().checkClaudeDesktopModels?.()
     expect(f.relayFetch).not.toHaveBeenCalled()
+    expect(f.externalClientsChanged).not.toHaveBeenCalled()
     expect(fs.readFileSync(saved.path, 'utf8')).toBe(before)
+  })
+
+  it('does not carry the save prompt over to another account in the same run', async () => {
+    const f = fixture()
+    messagesFetch(f, ['claude-opus-5-5', 'claude-fable-5', 'claude-haiku-4-5'])
+    await f.service.configureExternalTool('claudeDesktop', { apiKey: selectedKey, model: selectedModel })
+    listModels(f, ['claude-opus-6', selectedModel])
+    const started = f.restart()
+    await started.checkClaudeDesktopModels?.()
+    expect((await claudeDesktopRow(started))?.modelsOutdated).toBe(true)
+    f.setUser(18)
+    expect((await claudeDesktopRow(started))?.modelsOutdated).toBeUndefined()
   })
 
   for (const platform of ['win32', 'darwin', 'linux'] as const) {
