@@ -132,6 +132,8 @@ export interface DataTransferImportOutcome {
   fileVideos?: number
   fileWorks?: number
   fileCanvasProjects?: number
+  /** 文件里有几条常用语（没登录时那句话要报）。旧文件没有，当 0。 */
+  filePhrases?: number
   /** 常用语导进来几条、本机已有几条、存满了放不下几条：文件里带了常用语、而且登录了才有。 */
   phrases?: PhraseImportCounts
   /** 视频导进来几条（另存的也算）、这台电脑存满了放不下几条。 */
@@ -209,11 +211,13 @@ function canvasProjectsImportMessage(projects: DataTransferCanvasProjectsOutcome
 }
 
 export function dataTransferImportMessage(outcome: DataTransferImportOutcome): string {
-  const { fileConversations, fileVideos = 0, fileWorks = 0, fileCanvasProjects = 0, signedIn, settingsChanged } = outcome
+  const { fileConversations, filePhrases = 0, fileVideos = 0, fileWorks = 0, fileCanvasProjects = 0, signedIn, settingsChanged } = outcome
   const instructionsNote = outcome.standingInstructionsMissed ? standingInstructionsMissedText : ''
-  if (!signedIn && (fileConversations || fileVideos || fileWorks || fileCanvasProjects)) {
+  // 常用语跟聊天记录一起按账号存，没登录时也没导（「登录再导常用语」）。
+  if (!signedIn && (fileConversations || filePhrases || fileVideos || fileWorks || fileCanvasProjects)) {
     const parts = [
       fileConversations ? `${fileConversations} 个对话` : '',
+      filePhrases ? `${filePhrases} 条常用语` : '',
       fileVideos ? `${fileVideos} 条视频` : '',
       fileWorks ? `${fileWorks} 件作品` : '',
       fileCanvasProjects ? `${fileCanvasProjects} 个画布项目` : '',
