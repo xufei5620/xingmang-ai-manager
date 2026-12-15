@@ -74,6 +74,13 @@ describe('bringing an older account config up to the current template', () => {
     filled.analytics = { enabled: false, note: 'mine' }
     fs.writeFileSync(configPath, TOML.stringify(filled as Parameters<typeof TOML.stringify>[0]), 'utf8')
     expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls)).toBe(false)
+
+    // So does one who writes exactly the old table after the move: metrics are already off, so it is theirs.
+    filled.analytics = { enabled: false }
+    fs.writeFileSync(configPath, TOML.stringify(filled as Parameters<typeof TOML.stringify>[0]), 'utf8')
+    expect(relayTemplateDefaultsPending('codex', roots, providerBaseUrls)).toBe(false)
+    fillRelayTemplateDefaults('codex', roots, providerBaseUrls, {})
+    expect(TOML.parse(fs.readFileSync(configPath, 'utf8')).analytics).toEqual({ enabled: false })
   })
 
   it('fills only the Codex keys an older template never wrote and keeps what the user set', () => {

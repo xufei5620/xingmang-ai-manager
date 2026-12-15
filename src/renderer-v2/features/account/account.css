@@ -263,12 +263,6 @@
   align-items: stretch;
 }
 
-@media (max-width: 860px) {
-  .v2-business-account .v2-usage-charts {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
 .v2-business-account .v2-usage-models {
   display: flex;
   flex-direction: column;
