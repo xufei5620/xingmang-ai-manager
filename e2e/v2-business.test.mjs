@@ -2541,6 +2541,36 @@ test('the custom connection form uses formal examples and stops a login name Cod
   }
 })
 
+// #2375 R7「认证分开加」（yoyo 12-15）：高级认证设置只交给 Codex CLI，同时勾了别的工具先拦下，别让那几家加上一条没有登录信息的连接。
+test('a custom connection with Codex-only login details is not added to other tools at the same time', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    await dialog.getByRole('button', { name: '网络服务', exact: true }).click()
+    await dialog.getByTestId('mcp-name').fill('docs')
+    await dialog.getByTestId('mcp-source').fill('https://docs.example.test/mcp')
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByText('高级认证设置', { exact: true }).click()
+    await dialog.getByLabel('登录信息的名称', { exact: true }).fill('DOCS_TOKEN')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('高级认证设置仅适用于 Codex CLI。如需添加到 Claude Code，请取消勾选后单独添加，并按提供方说明填写请求头。', { exact: true }).waitFor()
+    assert.deepEqual(await callsNamed(page, 'extension'), [])
+    assert.deepEqual(await callsNamed(page, 'add-mcp'), [])
+
+    await dialog.getByTestId('mcp-form-tools-claude').click()
+    await dialog.getByTestId('mcp-form-submit').click()
+    await page.getByText('已添加「docs」，给 Codex CLI 使用，下次打开工具时生效', { exact: true }).waitFor()
+    assert.deepEqual(await callsNamed(page, 'extension'), [])
+    assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args), [
+      { name: 'docs', type: 'http', url: 'https://docs.example.test/mcp', bearerTokenEnvVar: 'DOCS_TOKEN' },
+    ])
+  } finally {
+    await page.close()
+  }
+})
+
 // 同类对比第 1 条：提供方给的一整段配置直接粘贴，替他填好表单；带密钥的网络服务连请求头一起给到每个勾上的工具。
 test('a pasted provider config fills the custom connection and carries its headers to every tool', async () => {
   const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
@@ -2581,36 +2611,6 @@ test('a pasted provider config fills the custom connection and carries its heade
     ])
     assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args), [
       { name: 'my-docs', type: 'http', url: 'https://docs.example.test/mcp', headers },
-    ])
-  } finally {
-    await page.close()
-  }
-})
-
-// #2375 R7「认证分开加」（yoyo 12-15）：高级认证设置只交给 Codex CLI，同时勾了别的工具先拦下，别让那几家加上一条没有登录信息的连接。
-test('a custom connection with Codex-only login details is not added to other tools at the same time', async () => {
-  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
-  try {
-    await hubCatalogReady(page)
-    await openHubAdd(page, 'mcp')
-    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
-    await dialog.getByRole('button', { name: '网络服务', exact: true }).click()
-    await dialog.getByTestId('mcp-name').fill('docs')
-    await dialog.getByTestId('mcp-source').fill('https://docs.example.test/mcp')
-    await dialog.getByTestId('mcp-form-tools-codex').click()
-    await dialog.getByText('高级认证设置', { exact: true }).click()
-    await dialog.getByLabel('登录信息的名称', { exact: true }).fill('DOCS_TOKEN')
-    await dialog.getByTestId('mcp-form-submit').click()
-    await dialog.getByText('高级认证设置仅适用于 Codex CLI。如需添加到 Claude Code，请取消勾选后单独添加，并按提供方说明填写请求头。', { exact: true }).waitFor()
-    assert.deepEqual(await callsNamed(page, 'extension'), [])
-    assert.deepEqual(await callsNamed(page, 'add-mcp'), [])
-
-    await dialog.getByTestId('mcp-form-tools-claude').click()
-    await dialog.getByTestId('mcp-form-submit').click()
-    await page.getByText('已添加「docs」，给 Codex CLI 使用，下次打开工具时生效', { exact: true }).waitFor()
-    assert.deepEqual(await callsNamed(page, 'extension'), [])
-    assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args), [
-      { name: 'docs', type: 'http', url: 'https://docs.example.test/mcp', bearerTokenEnvVar: 'DOCS_TOKEN' },
     ])
   } finally {
     await page.close()
