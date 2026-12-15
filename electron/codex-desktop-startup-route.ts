@@ -562,11 +562,15 @@ export function createCodexDesktopStartupRouteCoordinator(
     }
   }
 
+  /** 系统代理会把开关请求交给别处（多半是客户自己的梯子）。拿不准按「会」。 */
+  async function proxiedToGate(): Promise<boolean> {
+    try { return !chromiumProxyResultIsDirect(await options.resolveSystemProxy(`https://${codexStartupConfigHost}/`)) }
+    catch { return true }
+  }
+
   /** 拿不准就按「连得上」：宁可照旧白屏，也不能把本来拿得到中文的人弄成英文。 */
   async function reachableWithoutUs(): Promise<boolean> {
-    try {
-      if (!chromiumProxyResultIsDirect(await options.resolveSystemProxy(`https://${codexStartupConfigHost}/`))) return true
-    } catch { return true }
+    if (await proxiedToGate()) return true
     try { return await probeDirect() }
     catch { return true }
   }
@@ -596,8 +600,13 @@ export function createCodexDesktopStartupRouteCoordinator(
     if (!options.fastFailSupported || outcome?.status !== 'skipped' || outcome.reason === 'timeout') {
       return noCodexDesktopStartupRoute
     }
-    if (await reachableWithoutUs()) return noCodexDesktopStartupRoute
-    log('info', 'codex-desktop.startup-route.fast-fail', '这台电脑连不到 Codex 的中文开关，让它立刻失败，免得白屏等半分钟')
+    // 走到这里还打补丁的，只有读开关不卡的新版 Codex（26.1201 起）：中文已由补丁负责，直连握手探测只为让开着
+    // 全局梯子、没设系统代理的客户顺带把开关记下来，却让连不上的客户每次多等最多 5 秒（复查 D2）。这时只看系统代理，
+    // 不握手；没设代理的照 26.1201 以前那样让开关请求立刻失败。
+    const reachable = context.chineseByRuntimePatch === true ? await proxiedToGate() : await reachableWithoutUs()
+    if (reachable) return noCodexDesktopStartupRoute
+    log('info', 'codex-desktop.startup-route.fast-fail', '这台电脑连不到 Codex 的中文开关，让它立刻失败，免得白屏等半分钟',
+      context.chineseByRuntimePatch === true ? { probed: false } : undefined)
     return { kind: 'fast-fail', hostResolverRules: buildCodexStartupHostResolverRules(fastFailPort) }
   }
 

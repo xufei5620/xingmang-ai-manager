@@ -343,6 +343,19 @@ describe('AI image service', () => {
     expect(JSON.stringify(logged)).not.toContain('a.png')
   })
 
+  it('lets go of a link the storage refuses with 403, which is how a signed link past its expiry answers', async () => {
+    const fetchImpl = vi.fn(async () => response({ data: [{ url: 'https://download.example/a.png?X-Amz-Expires=600' }] })) as unknown as typeof fetch
+    const { service, assets } = setup(fetchImpl)
+    vi.mocked(assets.storeRemoteUrl).mockRejectedValueOnce(linkDownloadFailure())
+    await expect(service.generate(4, { requestId: 'r-signed', group: '图片模型', model: 'gpt-image-2', prompt: '图' })).rejects.toThrow(aiImageDownloadMessages.failed)
+
+    vi.mocked(assets.storeRemoteUrl).mockRejectedValueOnce(linkDownloadFailure(403))
+    await expect(service.retryDownload(7, 'r-signed')).rejects.toThrow(aiImageDownloadMessages.expired)
+    // The button goes with it: another click would only be refused the same way.
+    expect(service.hasHeldDownload(7, 'r-signed')).toBe(false)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
   it('refuses another account and shares one download between two clicks', async () => {
     const fetchImpl = vi.fn(async () => response({ data: [{ url: 'https://download.example/a.png' }] })) as unknown as typeof fetch
     const { service, assets } = setup(fetchImpl)

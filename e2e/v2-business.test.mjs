@@ -2605,6 +2605,26 @@ test('a custom connection leaves alone a same-named one another picked tool alre
   }
 })
 
+// #2375 B21「连接读不到不加」（yoyo 12-15 回「全部按照推荐」）：勾上的工具里有一个的连接列表没读全，整个不加，
+// 免得把读不到的那条同名连接换掉。
+test('a custom connection is not added while a picked tool could not read its connection list', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk&claudeMcpUnread')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    await dialog.getByTestId('mcp-name').fill('my-db')
+    await dialog.getByTestId('mcp-source').fill('npx')
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('Claude Code 的连接列表未能完整读取，本次未添加。请重新加载后重试。', { exact: true }).waitFor()
+    assert.equal((await callsNamed(page, 'extension')).length, 0)
+    assert.equal((await callsNamed(page, 'add-mcp')).length, 0)
+  } finally {
+    await page.close()
+  }
+})
+
 // 同类对比 备选 5：Claude Code 全局里自己加的一条连接，「+」装到别的工具。界面只把名字交给主进程，已经有的不给勾。
 test('a connection added in Claude Code is copied to the tools that do not have it yet', async () => {
   const page = await fixture(`${hubAllTools}&extensionOk&claudeMcp=docs&codexMcp=docs`)
@@ -5165,6 +5185,24 @@ test('installing from the plugins page puts a recommended connection into every 
     await waitForToast(page, '已安装「逐步思考」，给 Claude Code、Codex CLI 使用，下次打开工具时生效')
     assert.deepEqual((await callsNamed(page, 'extension')).map((call) => [call.args.provider, call.args.kind, call.args.action, call.args.id]), [['claude', 'mcp', 'install', 'sequential-thinking']])
     assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args.name), ['sequential-thinking'])
+  } finally {
+    await page.close()
+  }
+})
+
+// 0.2.27 发版前复查 C4-43：装到一半「前往首页安装」跟别的选项一起灰着，不能借它把正在装的框关掉、绕过「忙时不让关」。
+test('the home page shortcut in the install dialog stays greyed until the install finishes', async () => {
+  const page = await fixture(`${hub}&extensionOk&extensionHold`)
+  try {
+    await page.getByTestId('hub-add-mcp-sequential-thinking').click()
+    const dialog = page.getByRole('dialog', { name: '安装「逐步思考」', exact: true })
+    const home = dialog.getByTestId('hub-install-tools-grok-home')
+    await expect(home).toBeEnabled()
+    await dialog.getByTestId('hub-install-submit').click()
+    await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls || '[]').some((call) => call.name === 'extension'))
+    await expect(home).toBeDisabled()
+    await page.evaluate(() => window.releaseExtension())
+    await waitForToast(page, '已安装「逐步思考」，给 Claude Code、Codex CLI 使用，下次打开工具时生效')
   } finally {
     await page.close()
   }
