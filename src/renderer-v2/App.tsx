@@ -27,7 +27,7 @@ import { installedToolCount } from './features/tools/installed-count'
 import { createToolsApi } from './features/tools/api'
 import { logoutJobsNote } from './features/tools/launch-notice'
 import { modelSwapConfirmLabel, modelSwapKeepLabel, modelSwapQuestion, modelSwapTitle } from './features/tools/model-check'
-import { cliNeedsNodeRuntime, nodeRuntimeReady } from './features/tools/runtime-readiness'
+import { cliNeedsNodeToRun, nodeRuntimeReady } from './features/tools/runtime-readiness'
 import { foreignKeyKind, isToolId, presentTools, providerFor, spacedName, toolInstallDirectory, toolUpdateOffer, type ToolId, type ToolSource } from './features/tools/model'
 import { managedSwitchConfirmation } from './features/tools/managed-switch'
 import { RestartReminder, RuntimeRestartDialog } from './features/tools/RuntimeRestartDialog'
@@ -408,7 +408,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     id: tool.id, installed: tool.status.installed, configured: tool.configured, source: guideSource(tool.source),
     version: tool.currentVersion ?? undefined, model: tool.model, detectionError: Boolean(tool.error),
     runtimeReady: nodeRuntimeReady(toolbox.snapshot!.system.runtime),
-    runtimeNotNeeded: tool.id !== 'codexDesktop' && !cliNeedsNodeRuntime(toolbox.snapshot!.platform, tool.provider),
+    runtimeNotNeeded: tool.id !== 'codexDesktop' && !cliNeedsNodeToRun(toolbox.snapshot!.platform, tool.provider, tool.status),
     runtimeAutoPrepare: platform?.nodeRuntimeInstall === 'managed',
     supported: tool.id !== 'codexDesktop' || platform?.codexDesktop.launch,
     officialLoginRequired: guideOfficialLoginRequired(tool.provider, guideSource(tool.source), toolbox.snapshot!.config.providers[tool.provider]),

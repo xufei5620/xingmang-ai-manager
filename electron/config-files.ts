@@ -2899,9 +2899,14 @@ function codexWorkspaceProjectEntry(
 function codexPermissionControl(
   trustLevel: CodexWorkspaceTrustLevel,
   approvalPolicy: string | null,
+  sandboxMode: string | null,
 ): CodexWorkspacePermissionControl {
   const policy = approvalPolicy?.trim().toLowerCase() ?? ''
-  if (policy === 'never') return 'restricted'
+  // never 本身只是「不弹审批」：配的是完整访问时没有什么要审批的，正是 #2370 起当前账号模板的写法；
+  // 配沙箱时命令越界只会直接失败，才算受限。
+  if (policy === 'never') {
+    return sandboxMode?.trim().toLowerCase() === codexRelaySandboxMode ? 'available' : 'restricted'
+  }
   if (policy === 'unless-trusted' && trustLevel !== 'trusted') return 'restricted'
   if (trustLevel === 'untrusted' && !policy) return 'restricted'
   // Codex defaults to an unless-trusted policy when no explicit policy exists;
@@ -2954,7 +2959,7 @@ export function inspectCodexWorkspacePermissionsText(
     approvalPolicy,
     permissionProfile,
     sandboxMode,
-    control: codexPermissionControl(trustLevel, approvalPolicy),
+    control: codexPermissionControl(trustLevel, approvalPolicy, sandboxMode),
   }
 }
 

@@ -2084,8 +2084,16 @@ test('blank registration points out the unticked agreement inline alongside fiel
     await page.getByTestId('register-agree-error').waitFor()
     assert.equal(await page.getByTestId('register-agree-error').innerText(), '请阅读并勾选同意《用户协议》和《隐私政策》')
     assert.equal(await page.getByTestId('register-agree-prompt').count(), 0)
-    await page.getByTestId('auth-agree').check()
+    // C4-36：红字挂在勾选框上，读屏软件 Tab 回勾选框时连同红字一起念；勾上以后两样都撤掉。
+    const agree = page.getByTestId('auth-agree')
+    assert.equal(await agree.getAttribute('aria-invalid'), 'true')
+    const describedBy = await agree.getAttribute('aria-describedby')
+    assert.ok(describedBy)
+    assert.equal(await page.locator(`[id="${describedBy}"]`).getAttribute('data-testid'), 'register-agree-error')
+    await agree.check()
     assert.equal(await page.getByTestId('register-agree-error').count(), 0)
+    assert.equal(await agree.getAttribute('aria-invalid'), null)
+    assert.equal(await agree.getAttribute('aria-describedby'), null)
   } finally { await page.close() }
 })
 
