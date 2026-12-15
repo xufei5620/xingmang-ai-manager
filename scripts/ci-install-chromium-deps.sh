@@ -24,7 +24,13 @@
 # `apt-get update`，索引新了，能放进去的就多了。缓存没命中时还是要下，所以多给
 # 一次尝试，每次都接着前一次下完的包往下下。
 #
-# 下面几个环境变量只给 scripts/ci-install-chromium-deps.test.cjs 用假 apt 演练。
+# 2026-12-11（#2354）、2026-12-15（#2472）：Playwright 先跑的 `apt-get update` 被镜像
+# 自带的微软软件源拖垮（它的 InRelease 回 403，apt 以 100 退出），三次尝试一样，重试
+# 赶不走。装这些库用不到那个源，所以开装前先把它挪开，原因写在
+# scripts/ci-apt-set-aside-microsoft-sources.sh 开头。
+#
+# 下面几个环境变量只给 scripts/ci-install-chromium-deps.test.cjs 用假 apt 演练；挪源
+# 那一步读的 CI_APT_SOURCES_DIR、CI_APT_SET_ASIDE_DIR 也原样传给它。
 set -uo pipefail
 shopt -s nullglob
 
@@ -148,6 +154,10 @@ function keep_installed_debs() {
     echo "cache-ready=true" >> "$GITHUB_OUTPUT"
   fi
 }
+
+# 挪不动也接着装：那个源这次可能答得好好的，装不上的话下面照样报错。
+bash "$(dirname -- "${BASH_SOURCE[0]}")/ci-apt-set-aside-microsoft-sources.sh" \
+  || echo "::warning::could not set aside the packages.microsoft.com apt source, apt still reads it"
 
 attempt=0
 for limit in "${attempt_limits[@]}"; do

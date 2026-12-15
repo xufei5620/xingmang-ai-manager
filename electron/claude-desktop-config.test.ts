@@ -942,8 +942,8 @@ describe('Claude Desktop key follow (#1113)', () => {
   })
 })
 
-// yoyo 2026-11-12「1 2 3 做」第 1 条：开机替客户把账号新上的型号补进菜单，只加不减，默认那个不动。
-describe('Claude Desktop model menu top-up', () => {
+// 0.2.27 复查 L1：开机只读型号列表，服务端停用的从菜单里拿掉（不发消息）；新上的等客户保存一次。
+describe('Claude Desktop model menu check', () => {
   const baseUrl = 'https://xm.solov.cc'
   const expected = { baseUrl, apiKey: input.apiKey }
 
@@ -981,71 +981,59 @@ describe('Claude Desktop model menu top-up', () => {
     expect(await f.service.inspectOwnedModelMenu()).toBeNull()
   })
 
-  it('puts the new models right after the default and keeps every entry and field the customer had', async () => {
+  it('takes the retired models out and keeps every other entry and field the customer had', async () => {
     const f = fixture()
     const saved = await f.service.saveGateway(input)
-    write(saved.path, { ...read(saved.path), inferenceModels: ['claude-opus-5', { name: 'claude-sonnet-5', displayName: 'Sonnet' }], custom: { preserved: true } })
+    write(saved.path, { ...read(saved.path), inferenceModels: ['claude-opus-5', { name: 'claude-sonnet-4', displayName: 'Old' }, { name: 'claude-sonnet-5', displayName: 'Sonnet' }, 'claude-haiku-5'], custom: { preserved: true } })
     const original = read(saved.path)
     const before = fs.readFileSync(saved.path, 'utf8')
     const others = snapshot([f.metadataPath, f.configPath, markerPath(f)])
 
-    const result = await f.service.addModels({ baseUrl: `${baseUrl}/`, apiKey: input.apiKey }, ['claude-opus-5-5', 'claude-sonnet-5', 'claude-haiku-5'])
-    expect(result.added).toEqual(['claude-opus-5-5', 'claude-haiku-5'])
+    const result = await f.service.removeModels({ baseUrl: `${baseUrl}/`, apiKey: input.apiKey }, ['claude-sonnet-4', 'claude-opus-4'])
+    expect(result.removed).toEqual(['claude-sonnet-4'])
     expect(read(saved.path)).toEqual({ ...original, inferenceModels: [
-      { name: 'claude-opus-5' }, { name: 'claude-opus-5-5' }, { name: 'claude-haiku-5' }, { name: 'claude-sonnet-5', displayName: 'Sonnet' },
+      { name: 'claude-opus-5' }, { name: 'claude-sonnet-5', displayName: 'Sonnet' }, { name: 'claude-haiku-5' },
     ] })
     expect(result.backups).toHaveLength(1)
     expect(fs.readFileSync(result.backups[0], 'utf8')).toBe(before)
     expectSnapshot(others)
     expect(JSON.stringify(result)).not.toContain(input.apiKey)
-    // 默认还是原来那个；开机修复不会把它当成 0.2.12 那串。
+    // 默认还是原来那个；剩下几个时写成对象，开机修复不会把它当成 0.2.12 那串。
     expect(await f.service.inspectOwnedRoute()).toEqual({ baseUrl, apiKey: input.apiKey, model: 'claude-opus-5' })
     expect(legacyClaudeDesktopSelectedModel((read(saved.path) as { inferenceModels: unknown }).inferenceModels)).toBeNull()
     expect(await f.service.repairLegacyModelList([baseUrl])).toEqual({ status: 'unrecognized', reason: 'model-list' })
   })
 
-  it('turns a single-model menu into name objects like a save of several models writes', async () => {
+  it('lets the next model in the menu become the default when the default is retired', async () => {
     const f = fixture()
-    const saved = await f.service.saveGateway(input)
-    expect((read(saved.path) as { inferenceModels: unknown }).inferenceModels).toEqual(['claude-opus-5'])
-    const result = await f.service.addModels(expected, ['claude-sonnet-5'])
-    expect(result.added).toEqual(['claude-sonnet-5'])
-    expect((read(saved.path) as { inferenceModels: unknown }).inferenceModels).toEqual([{ name: 'claude-opus-5' }, { name: 'claude-sonnet-5' }])
+    const saved = await f.service.saveGateway({ ...input, models: ['claude-opus-5', 'claude-sonnet-5'] })
+    const result = await f.service.removeModels(expected, ['claude-opus-5'])
+    expect(result.removed).toEqual(['claude-opus-5'])
+    expect((read(saved.path) as { inferenceModels: unknown }).inferenceModels).toEqual([{ name: 'claude-sonnet-5' }])
+    expect(await f.service.inspectOwnedRoute()).toEqual({ baseUrl, apiKey: input.apiKey, model: 'claude-sonnet-5' })
   })
 
-  it('leaves the file alone when every model is already in the menu', async () => {
+  it('never empties the menu and leaves the file alone when nothing in it is retired', async () => {
     const f = fixture()
     const saved = await f.service.saveGateway({ ...input, models: ['claude-opus-5', 'claude-sonnet-5'] })
     const previous = snapshot([saved.path])
     commit.mockClear()
-    const result = await f.service.addModels(expected, ['claude-sonnet-5', 'claude-opus-5'])
-    expect(result).toEqual({ path: saved.path, backups: [], added: [] })
+    expect(await f.service.removeModels(expected, ['claude-opus-5', 'claude-sonnet-5'])).toEqual({ path: saved.path, backups: [], removed: [] })
+    expect(await f.service.removeModels(expected, ['claude-haiku-5'])).toEqual({ path: saved.path, backups: [], removed: [] })
     expect(commit).not.toHaveBeenCalled()
     expectSnapshot(previous)
-  })
-
-  it('stops adding once the menu holds twelve models', async () => {
-    const f = fixture()
-    const existing = Array.from({ length: 10 }, (_value, index) => `claude-sonnet-4-${index}`)
-    const saved = await f.service.saveGateway({ ...input, models: existing })
-    const result = await f.service.addModels(expected, ['claude-opus-5-5', 'claude-opus-5', 'claude-haiku-5'])
-    expect(result.added).toEqual(['claude-opus-5-5', 'claude-opus-5'])
-    expect((read(saved.path) as { inferenceModels: unknown[] }).inferenceModels).toHaveLength(12)
-    const full = snapshot([saved.path])
-    expect((await f.service.addModels(expected, ['claude-haiku-5'])).added).toEqual([])
-    expectSnapshot(full)
   })
 
   it('checks the policy, then lets the caller look at the client a last time, and writes nothing when that look says no', async () => {
     const order: string[] = []
     const assertUnmanaged = vi.fn(async () => { order.push('policy') })
     const f = fixture({ assertUnmanaged })
-    const saved = await f.service.saveGateway(input)
+    const saved = await f.service.saveGateway({ ...input, models: ['claude-opus-5', 'claude-sonnet-4'] })
     order.length = 0
     const previous = snapshot([saved.path])
-    await expect(f.service.addModels(expected, ['claude-sonnet-5'], async () => {
+    await expect(f.service.removeModels(expected, ['claude-sonnet-4'], async () => {
       order.push('recheck')
-      throw new Error('Claude Desktop 已经打开了，这次不补型号')
+      throw new Error('Claude Desktop 已经打开了，这次不拿掉型号')
     })).rejects.toThrow('已经打开了')
     expect(order).toEqual(['policy', 'recheck'])
     expectSnapshot(previous)
@@ -1056,10 +1044,10 @@ describe('Claude Desktop model menu top-up', () => {
     ['uses another key', { inferenceGatewayApiKey: 'sk-hand-edited' }],
   ])('writes nothing when the toolbox profile now %s', async (_case, edit) => {
     const f = fixture()
-    const saved = await f.service.saveGateway(input)
+    const saved = await f.service.saveGateway({ ...input, models: ['claude-opus-5', 'claude-sonnet-4'] })
     write(saved.path, { ...read(saved.path), ...edit })
     const previous = snapshot([saved.path, f.metadataPath, f.configPath, markerPath(f)])
-    await expect(f.service.addModels(expected, ['claude-sonnet-5'])).rejects.toThrow('在补型号前已变化')
+    await expect(f.service.removeModels(expected, ['claude-sonnet-4'])).rejects.toThrow('在拿掉停用的型号前已变化')
     expectSnapshot(previous)
   })
 
@@ -1067,11 +1055,11 @@ describe('Claude Desktop model menu top-up', () => {
     const f = fixture()
     const saved = await f.service.saveGateway({ ...input, models: undefined })
     const discovered = snapshot([saved.path])
-    expect((await f.service.addModels(expected, ['claude-sonnet-5'])).added).toEqual([])
+    expect((await f.service.removeModels(expected, ['claude-opus-5'])).removed).toEqual([])
     expectSnapshot(discovered)
     await saveLegacyList(f, ['claude-opus-5', 'claude-haiku-5'])
     const legacy = snapshot([saved.path])
-    expect((await f.service.addModels(expected, ['claude-sonnet-5'])).added).toEqual([])
+    expect((await f.service.removeModels(expected, ['claude-haiku-5'])).removed).toEqual([])
     expectSnapshot(legacy)
   })
 })

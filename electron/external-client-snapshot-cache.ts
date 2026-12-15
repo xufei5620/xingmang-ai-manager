@@ -105,7 +105,7 @@ interface PinnedExternalClientStatus {
   configurationError: string | null
 }
 
-type ExternalClientOptionalFields = 'officialDownloadUrl' | 'latestVersion' | 'updateAvailable' | 'workBuddyEditions' | 'configurationReady' | 'routePending' | 'routeRecheck' | 'keyPending' | 'officialAccount' | 'ccSwitchProfile' | 'pristine' | 'cachedAt'
+type ExternalClientOptionalFields = 'officialDownloadUrl' | 'latestVersion' | 'updateAvailable' | 'workBuddyEditions' | 'configurationReady' | 'routePending' | 'routeRecheck' | 'keyPending' | 'officialAccount' | 'ccSwitchProfile' | 'modelsOutdated' | 'pristine' | 'cachedAt'
 
 function scrub(value: string | null): string | null {
   return value === null ? null : redactCommandText(value).slice(0, maximumStringLength)
@@ -118,6 +118,7 @@ function scrub(value: string | null): string | null {
  * 「可更新到 v…」（latestVersion、updateAvailable）也不留：上次以后客户可能自己升级过，点了才发现不用更新。
  * 「从没配置过」（pristine）也不留：自动连（决定单 D7）只认这一刻现看的，上次没配置不代表现在还没有。
  * 「被 CC Switch 接管」（ccSwitchProfile）也不留：同命令行工具，开机先摆的上次结果不下这个结论，真的检测回来再说。
+ * 「型号菜单该重新保存」（modelsOutdated）也不留：它本来就只在这次运行的内存里，每次开机重核。
  * WorkBuddy 装的是哪几版（workBuddyEditions）也不留：只有写配置要用，写配置从不拿上次的结果。报错里可能夹着命令输出，统一过一遍脱敏（这几行本来就
  * 不含 Key，Key 只在主进程现读）。
  */

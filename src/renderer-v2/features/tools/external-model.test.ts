@@ -157,6 +157,29 @@ describe('Claude Desktop taken over by CC Switch', () => {
   })
 })
 
+// 0.2.27 复查 L1：开机只读型号列表核出 Claude Desktop 的型号菜单该重新保存一次。
+describe('Claude Desktop model menu out of date', () => {
+  const owned: Partial<ExternalClientStatus> = { tool: 'claudeDesktop', installed: true, version: '1.2.3', configured: true, configurationReady: true, configurationSource: 'xingmang', model: 'claude-opus-5-5', modelsOutdated: true }
+
+  it('says the model list needs a sync instead of the version and model', () => {
+    expect(present(owned)).toMatchObject({ configurationStatus: 'ready', modelsOutdated: true, detail: '可用模型已更新，模型列表尚未同步' })
+    expect(present({ ...owned, modelsOutdated: undefined })).toMatchObject({ modelsOutdated: false, detail: 'v1.2.3 · claude-opus-5-5' })
+  })
+
+  it('lets a pending line or key change speak first while Claude Desktop is open', () => {
+    expect(present({ ...owned, running: true, routePending: true, routeRecheck: true })).toMatchObject({ modelsOutdated: false, detail: 'v1.2.3 · 运行中 · 正在运行，完全退出后将自动切换到当前线路' })
+    expect(present({ ...owned, running: true, keyPending: true })).toMatchObject({ modelsOutdated: false, detail: 'v1.2.3 · 运行中 · 正在运行，完全退出后将自动更换为新密钥' })
+    expect(present({ ...owned, running: true })).toMatchObject({ modelsOutdated: true, detail: '可用模型已更新，模型列表尚未同步' })
+  })
+
+  it('does not ask while another profile, CC Switch or the official login is in use', () => {
+    expect(present({ ...owned, configured: false, configurationSource: 'other' }).modelsOutdated).toBe(false)
+    expect(present({ ...owned, configured: false, configurationSource: 'other', ccSwitchProfile: true }).modelsOutdated).toBe(false)
+    expect(present({ ...owned, officialAccount: true }).modelsOutdated).toBe(false)
+    expect(present({ ...owned, configurationError: 'config denied' }).modelsOutdated).toBe(false)
+  })
+})
+
 describe('visibleExternalClients', () => {
   it('drops the desktop-client rows on Linux, where none of them can be installed or opened', () => {
     const statuses = [status, { ...status, tool: 'claudeDesktop' as const }]
