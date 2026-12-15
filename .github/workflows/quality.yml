@@ -139,6 +139,14 @@ jobs:
           # 10. When one drifts well past its siblings, re-measure the table;
           # when they all near 15 together, deal to a fifth instead of raising
           # this.
+          #
+          # Dealt to a fifth on 2026-12-15, when they all did: the suite had
+          # grown to some 41 runner-minutes, the four quarters of twelve
+          # runs that day ran 6.5 to 14.2 minutes with every one of the four
+          # past 12 in some run, #2503's fourth ran 14.5 and #2506's second
+          # was killed at 15 with every test it reached passing. Dealt from
+          # the table re-measured on those twelve runs, each fifth plans at
+          # 8.4 minutes and the same runs come to 6.5 to 10.6.
           - shard: vitest-1
             command: npm run test:vitest:1
             timeout: 15
@@ -155,6 +163,10 @@ jobs:
             command: npm run test:vitest:4
             timeout: 15
             electron: true
+          - shard: vitest-5
+            command: npm run test:vitest:5
+            timeout: 15
+            electron: true
           # The node --test half of `npm test`: the build and release script
           # suites, then the two browser suites that ride along with them. Under
           # a minute together, so they share one runner rather than a shard each.
@@ -167,7 +179,7 @@ jobs:
           # test:v2's vitest half and test:canvas need no runner of their own:
           # vitest keeps every file whose path contains one of its arguments,
           # so the `src` in test:vitest already takes in src/renderer-v2 and
-          # canvas-v2/src, and the four shards above run all of them. A
+          # canvas-v2/src, and the five shards above run all of them. A
           # renderer-v2 shard here ran its 152 files a second time until #1066.
           #
           # The fixture browser-checks, cut in three. app-check.mjs is two
