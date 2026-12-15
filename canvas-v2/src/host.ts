@@ -434,6 +434,15 @@ export interface CanvasRunChargeEvent extends CanvasRunEventBase {
   attempts: Array<{ nodeId: string; attemptId: string; charge: CanvasRunAttemptCharge }>
 }
 
+/**
+ * 停止后宿主接着收的那张图回来了却没下下来、链接还记着（桌面复查第 4 块 C4-28）：宿主推一次，画布只读这一次运行、
+ * 只看这一个节点，输入没变时在它下面放「重新下载」。不进 `events`，老宿主不推，老内核收到也不认（运行早已结束）。
+ */
+export interface CanvasRunDownloadHeldEvent extends CanvasRunEventBase {
+  type: 'run-download-held'
+  nodeId: string
+}
+
 export type CanvasRunNodeState =
   | 'queued' | 'running' | 'cancelling' | 'succeeded' | 'failed'
   | 'skipped' | 'cancelled' | 'cached' | 'interrupted'
@@ -931,7 +940,7 @@ export interface CanvasHostBridge {
    */
   closeProject?(projectId: string): Promise<boolean>
   onAccountChange(listener: (change: CanvasAccountChange) => void): () => void
-  onRunEvent(listener: (event: CanvasRunEvent | CanvasRunChargeEvent) => void): () => void
+  onRunEvent(listener: (event: CanvasRunEvent | CanvasRunChargeEvent | CanvasRunDownloadHeldEvent) => void): () => void
   onThemeChange(listener: (theme: 'light' | 'dark') => void): () => void
   onAppearanceChange(listener: (appearance: CanvasAppearance) => void): () => void
   onCloseRequested(listener: (request: { requestId: string }) => void): () => void

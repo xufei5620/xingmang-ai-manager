@@ -515,10 +515,14 @@ export function TimelineDock({
     ? planTimelineExport(activeSequence) : undefined, [localComposeEnabled, activeSequence, canRender])
   const size = activeSequence && compositionSize(activeSequence.aspectRatio, resolution)
   const saveOriginal = exportPlan?.kind === 'original'
-  const exportLabel = saveOriginal ? '保存原片' : '导出成片'
+  // Without a renderer the button can only copy one original file, so it never
+  // promises a finished film; when even that is impossible it is greyed out
+  // with the reason beside it instead of refusing after the click.
+  const exportLabel = localComposeEnabled && !canRender ? '保存原片' : '导出成片'
+  const exportLimit = exportPlan?.kind === 'blocked' && sortedClips.length > 0 ? exportPlan.message : undefined
   const exportTitle = canRender && size
     ? `MP4 视频 · ${size.width} × ${size.height} · 每秒 ${activeSequence?.fps} 帧 · 画面完整显示`
-    : saveOriginal ? '保存未经剪辑的 MP4，保留原片画幅和帧率' : undefined
+    : saveOriginal ? '保存未经剪辑的 MP4，保留原片画幅和帧率' : exportLimit
 
   function edit(action: () => void) {
     try {
@@ -655,7 +659,7 @@ export function TimelineDock({
                 <select
                   className="tl-seq-select"
                   aria-label="切换时间轴序列"
-                  title={activeSequence && `${activeSequence.name} · ${activeSequence.aspectRatio} · ${activeSequence.fps} fps`}
+                  title={activeSequence && `${activeSequence.name} · ${activeSequence.aspectRatio} · 每秒 ${activeSequence.fps} 帧`}
                   value={activeSequence?.id ?? ''}
                   onChange={(event) => onSelectSequence?.(event.target.value)}
                 >
@@ -766,7 +770,7 @@ export function TimelineDock({
                   className="tl-primary-btn"
                   data-testid="timeline-export-btn"
                   title={exportTitle}
-                  disabled={exportBlocked || !activeSequence || sortedClips.length === 0 || (isExporting && !onCancelExport)}
+                  disabled={exportBlocked || !activeSequence || sortedClips.length === 0 || (isExporting ? !onCancelExport : Boolean(exportLimit))}
                   onClick={isExporting ? onCancelExport : handleExportClick}
                 >
                   <Download size={13} />
@@ -795,13 +799,13 @@ export function TimelineDock({
                 <select
                   className="tl-seq-select"
                   aria-label="切换时间轴序列"
-                  title={activeSequence && `${activeSequence.name} · ${activeSequence.aspectRatio} · ${activeSequence.fps} fps`}
+                  title={activeSequence && `${activeSequence.name} · ${activeSequence.aspectRatio} · 每秒 ${activeSequence.fps} 帧`}
                   value={activeSequence?.id ?? ''}
                   onChange={(event) => onSelectSequence?.(event.target.value)}
                 >
                   {sequences.map((seq) => (
                     <option key={seq.id} value={seq.id}>
-                      {seq.name} · {seq.aspectRatio} · {seq.fps}fps
+                      {seq.name} · {seq.aspectRatio} · 每秒 {seq.fps} 帧
                     </option>
                   ))}
                 </select>
@@ -968,7 +972,7 @@ export function TimelineDock({
                     className="tl-primary-btn"
                     data-testid="timeline-export-btn"
                     title={exportTitle}
-                    disabled={exportBlocked || !activeSequence || sortedClips.length === 0}
+                    disabled={exportBlocked || !activeSequence || sortedClips.length === 0 || Boolean(exportLimit)}
                     onClick={handleExportClick}
                   >
                     <Download size={13} />
@@ -979,6 +983,9 @@ export function TimelineDock({
             </header>
 
             {exportBanner}
+            {exportLimit && !isExporting && (
+              <div className="tl-encoding-note" role="note" data-testid="timeline-export-limit">{exportLimit}</div>
+            )}
             {hold && (
               <div className="tl-hold" data-testid="timeline-short-take">
                 <span>素材较短</span>

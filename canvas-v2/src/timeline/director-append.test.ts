@@ -10,7 +10,8 @@ function sequences(count: number): PersistedWorkflowSequence[] {
   return Array.from({ length: count }, (_, i) => ({ id: 'seq-' + i, name: '已有序列', aspectRatio: '16:9', fps: 24, clips: [] }))
 }
 
-const first = buildDirectorStoryboardPlan({ idea: '归途' })
+// Four written sentences give every shot its own subtitle, so each layer's IDs are all exercised.
+const first = buildDirectorStoryboardPlan({ idea: '归途。雨停了。窗里亮着灯。门开了。' })
 const blank = createEmptyWorkflow('保留项目')
 
 describe('storyboard append is a single edit, never a project hydration', () => {
@@ -50,7 +51,7 @@ describe('storyboard append is a single edit, never a project hydration', () => 
   })
 
   it('keeps every earlier sequence, edge, orphaned source and media-layer ID reserved', () => {
-    const second = buildDirectorStoryboardPlan({ idea: '同画幅', aspectRatio: first.sequence.aspectRatio,
+    const second = buildDirectorStoryboardPlan({ idea: '同画幅。再走一段。转过街角。停在门前。', aspectRatio: first.sequence.aspectRatio,
       existingSequences: [first.sequence], existingEdgeIds: first.edges.map((edge) => edge.id) })
     function ids(plan: typeof first) {
       return [plan.sequence.id, ...plan.sequence.clips.flatMap((clip) => [clip.sourceNodeId, clip.id]),

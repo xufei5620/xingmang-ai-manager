@@ -620,7 +620,7 @@ export function TimelineInspector({
                   onChange={(event) => onUpdateSequenceMeta?.({ fps: Number(event.target.value) })}
                 >
                   {timelineFpsOptions.map((fps) => (
-                    <option key={fps} value={fps}>{fps} fps</option>
+                    <option key={fps} value={fps}>每秒 {fps} 帧</option>
                   ))}
                 </select>
               </label>
