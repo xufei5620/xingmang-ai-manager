@@ -132,6 +132,7 @@
 
 开机提示与更新：
 - `features/app/useRendererRelease.ts` — 窗口缩托盘久了界面被关掉、再叫出来重新加载时界面这边的三件事：向主进程报告忙闲（登记的事加上开着的对话框，对话框一开就报，不等窗口藏起来），记下停在哪一页并在重新加载后回去（要登录的页账号没恢复就不回），重新加载这一次开机提示和开机检查不再来一遍（`useAppBoot` 给出 `restoredBoot`）。
+- `features/app/renderer-recovery.ts` — 界面进程中断后主进程自动重新加载的那一次：读地址上的 `recovered=<原因>`（只认一次，读完从地址里去掉），`useAppBoot` 据此按 `restoredBoot` 回原页面、不再来开机那一轮，并挂「界面已自动恢复」（`startup-notice.ts` 的 `rendererRecoveredNotice`）。
 - `features/app/startup-notice.ts` / `features/app/StartupNotices.tsx` — 开机时应用自己跑的后台检查（更新、诊断、外观……）与一次性告知的角落卡片：坏消息不许挡路（不弹模态），最多摊开两张、按「要你选 > 出事了 > 有空看 > 纯告知」排，其余折成一行；排序表是无缺省的 `Record`，加新提示必须给位置。
 - `features/app/RequiredUpdateGate.tsx` / `features/app/required-update.ts` — 状态文件定了最低版本、本机低于它时盖住整个界面的那层：故意关不掉，只能更新或找客服，自动更新走不通时多一个「打开下载页」，磁盘不够时换成清理说明。
 - `features/app/update-retry.ts` — 更新失败后「再来一次」的唯一走法（检查失败重查、下载失败先查再下、安装失败回到重启确认），版本卡与首页气泡共用。

@@ -405,6 +405,26 @@ describe('createAntigravityService install', () => {
     expect(result).toEqual({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })
   })
 
+  it('still writes the settings when agy is placed but Windows will not add it to the user PATH', async () => {
+    const refusal = new Error('registry write refused')
+    const h = harness({
+      files: [windowsCli],
+      stored: writtenEnvironment,
+      overrides: {
+        installCli: vi.fn(async (install) => {
+          install.onUserPathFailed?.(refusal)
+          return { version: '1.5.15', executablePath: windowsCli, source: 'bucket' as const, userPath: 'failed' as const }
+        }),
+      },
+    })
+    const result = await h.service.install('cli', resolveKey)
+    expect(h.writes).toEqual([writtenEnvironment])
+    expect(result).toEqual({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })
+    const warning = h.logs.find((entry) => entry.event === 'antigravity.cli.user-path-failed')
+    expect(warning).toMatchObject({ level: 'warn', detail: { error: refusal } })
+    expect(h.logs.find((entry) => entry.event === 'antigravity.cli.installed')?.detail).toMatchObject({ userPath: 'failed' })
+  })
+
   it('says the install is queued while another installer runs, and goes back to preparing once its turn comes', async () => {
     // yoyo 2026-12-04「排队字改」：桌面端要跑谷歌的安装程序，同一时刻只能有一个系统安装程序在跑。
     const progress: AntigravityProgress[] = []
@@ -446,6 +466,29 @@ describe('createAntigravityService install', () => {
     // reg.exe said an older version left nothing behind, so the PowerShell read never ran.
     expect(readWindowsEnvironment).not.toHaveBeenCalled()
     expect(h.commands.filter((entry) => entry.spec.executable.endsWith('powershell.exe'))).toEqual([])
+  })
+
+  it('does not write the key it got for one account after the account changed during the install', async () => {
+    // #2375 B01：签好上一个账号的密钥以后、真要写之前换了账号，那把不写；客户重试时按新账号签、写。
+    let owner = 'solov:7'
+    const keys: string[] = []
+    const h = harness({ files: [windowsDesktop], overrides: { accountOwner: () => owner } })
+    const resolveForOwner = async () => {
+      keys.push(owner)
+      const key = await resolveKey()
+      owner = 'solov:8'
+      return key
+    }
+    const result = await h.service.install('desktop', resolveForOwner)
+    expect(h.writes).toEqual([])
+    expect(result.configureError).toBe(staleAccountMessage)
+    const retried = await h.service.install('desktop', async () => {
+      keys.push(owner)
+      return resolveKey()
+    })
+    expect(keys).toEqual(['solov:7', 'solov:8'])
+    expect(h.writes).toEqual([writtenEnvironment])
+    expect(retried.configureError).toBeUndefined()
   })
 
   it('logs the whole failure, cause included, when the settings were not written', async () => {
@@ -601,7 +644,8 @@ describe('createAntigravityService openDesktop on Windows', () => {
     }
   })
 
-  it('waits for an announcement still going out after taking away the old environment values before starting the app', async () => {
+  // 复查第 3 块 A7：以前要等补发的系统通知发完（最长两分钟）才起，升级后第一次打开干等。设置是直接交给它的，不靠这声通知。
+  it('starts the app at once while an announcement is still going out after taking away the old environment values', async () => {
     let finish: () => void = () => undefined
     const announceWindowsEnvironment = vi.fn(() => new Promise<void>((resolve) => { finish = resolve }))
     const h = harness({
@@ -615,12 +659,67 @@ describe('createAntigravityService openDesktop on Windows', () => {
         },
       },
     })
-    const opening = h.service.openDesktop(resolveKey)
-    await vi.waitFor(() => expect(announceWindowsEnvironment).toHaveBeenCalledOnce())
-    await new Promise((resolve) => setTimeout(resolve, 10))
-    expect(h.launches).toEqual([])
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(announceWindowsEnvironment).toHaveBeenCalledOnce()
+    expect(h.launches).toHaveLength(1)
+    expect(h.launches[0].env).toEqual(expect.objectContaining(writtenEnvironment))
     finish()
-    await expect(opening).resolves.toEqual({ opened: true })
+  })
+
+  it('does not later ask to close the app it started itself while that announcement was still going out', async () => {
+    let now = 1_000
+    let finish: () => void = () => undefined
+    const options: HarnessOptions = {
+      files: [windowsDesktop],
+      legacy: writtenEnvironment,
+      runningWindows: [],
+      overrides: {
+        now: () => now,
+        announceWindowsEnvironment: () => new Promise<void>((resolve) => { finish = resolve }),
+        clearWindowsEnvironment: async (_expected, clearOptions) => {
+          clearOptions?.unannounced?.(new Error('stopped'))
+          return 'removed'
+        },
+      },
+    }
+    const h = harness(options)
+    now = 2_000
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    options.runningWindows = [windowsProcess(windowsDesktop, 2_001)]
+    now = 90_000
+    finish()
+    await vi.waitFor(() => expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.announced'))
+    h.deps.writeSettingsFile = async () => 'unchanged'
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(h.launches).toHaveLength(2)
+  })
+
+  it('still asks to close an app opened from the Start menu before the one it started while the announcement was going out', async () => {
+    let now = 1_000
+    let finish: () => void = () => undefined
+    const h = harness({
+      files: [windowsDesktop],
+      legacy: writtenEnvironment,
+      // 撤掉旧环境变量后、补发的通知还没发完时从开始菜单打开的那一份：资源管理器还给着旧的，它盖过设置文件。
+      runningWindows: [windowsProcess(windowsDesktop, 1_500)],
+      overrides: {
+        now: () => now,
+        announceWindowsEnvironment: () => new Promise<void>((resolve) => { finish = resolve }),
+        clearWindowsEnvironment: async (_expected, options) => {
+          options?.unannounced?.(new Error('stopped'))
+          return 'removed'
+        },
+      },
+    })
+    await h.service.configure(resolveKey)
+    h.deps.writeSettingsFile = async () => 'unchanged'
+    now = 2_000
+    // 补发还没发完，那一份起得比撤设置晚，这一下认不出它是旧的，照常打开（开着的那一份被叫到前面）。
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    now = 90_000
+    finish()
+    await vi.waitFor(() => expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.announced'))
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
     expect(h.launches).toHaveLength(1)
   })
 

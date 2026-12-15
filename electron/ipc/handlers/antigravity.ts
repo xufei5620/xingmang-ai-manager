@@ -8,6 +8,7 @@ import { runWhenOn } from '../../remote-feature-gate'
 import { toolInstallOffMessage, toolLaunchOffMessage } from '../../remote-features'
 import { parseWorkspace } from '../parsers/tools'
 import type { IpcHandlerContext } from './context'
+import type { LaunchWorkspaceGuard } from './launch'
 
 const antigravityNames = { cli: 'Antigravity 命令行', desktop: 'Antigravity' } as const
 const signInFirstMessage = '请先登录账号，再设置 Antigravity'
@@ -22,7 +23,7 @@ export function parseAntigravitySourceTarget(value: unknown): AccountSourceTarge
   return value
 }
 
-export function registerAntigravityHandlers(ctx: IpcHandlerContext): () => void {
+export function registerAntigravityHandlers(ctx: IpcHandlerContext, workspaceGuard: LaunchWorkspaceGuard): () => void {
   const { options, registerTrustedHandler, service, accountService, automaticProvisioning, explicitProvisioning } = ctx
 
   function antigravity(): AntigravityService {
@@ -80,10 +81,16 @@ export function registerAntigravityHandlers(ctx: IpcHandlerContext): () => void 
     return antigravity().switchSource(parsed, resolveKey)
   })
 
-  registerTrustedHandler('antigravity:open-cli', (_event, workspace: unknown) => {
+  // 开之前跟别的命令行工具一样，主目录、桌面这一类先问一句（#2375 B05）；关着的工具不先弹文件夹的问题，所以排在开关后面。
+  // 客户最后没选文件夹就不打开，什么也不签、不写。
+  registerTrustedHandler('antigravity:open-cli', (event, workspace: unknown) => {
     const target = parseWorkspace(workspace, service.readStoredConfig().workspace, process.platform)
     return forClickedAccount(async (accountWork) => (
-      runWhenOn(options.remoteFeatures, 'launch:antigravityCli', toolLaunchOffMessage(antigravityNames.cli), () => antigravity().openCli(target, resolveKey, accountWork))
+      runWhenOn(options.remoteFeatures, 'launch:antigravityCli', toolLaunchOffMessage(antigravityNames.cli), async () => {
+        const folder = await workspaceGuard.confirmNewLaunchWorkspace(event, target)
+        if (folder === null) return
+        return antigravity().openCli(folder, resolveKey, accountWork)
+      })
     ))
   })
 

@@ -197,6 +197,8 @@ for (const provider of Object.keys(config.providers) as ProviderId[]) if (query.
 if (query.has('codexAuthBroken')) { config.providers.codex.codexAuthBroken = true; config.providers.codex.hasApiKey = false }
 // ?claudeBroken：Claude Code 读不了 settings.json，星芒也读不出 Key，来源会被认成官方账号（已知44）。
 if (query.has('claudeBroken')) config.providers.claude = { ...config.providers.claude, configBroken: true, hasApiKey: false, matchesRelay: false, actualBaseUrl: '', model: '', configurationOwnership: 'missing' }
+// ?claudeLogin=present|unknown|absent：Claude Code 在用官方账号，主进程读它的登录记录读出登录了、读不出来、没登录（#2375 B09）。
+if (query.has('claudeLogin')) config.providers.claude = { ...config.providers.claude, exists: true, hasApiKey: false, matchesRelay: false, actualBaseUrl: '', apiKeyPreview: null, officialAccountEmail: null, officialLoginPresent: query.get('claudeLogin') === 'unknown' ? null : query.get('claudeLogin') === 'present' }
 // ?claudeUnconfigured：Claude Code 装好了、还没写上当前账号的密钥（刚装完，开机那一轮同步还没做完）。
 if (query.has('claudeUnconfigured')) config.providers.claude = { ...config.providers.claude, exists: false, hasApiKey: false, matchesRelay: false, actualBaseUrl: '', model: '', configurationOwnership: 'missing' }
 // ?notEnabled=grok：这个工具装好了还没写密钥，开机那一轮给它签密钥时服务端说账号没开通它（分组不可用）。

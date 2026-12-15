@@ -35,7 +35,7 @@ describe('the pieces of the create page that are its own', () => {
     expect(html).toContain('data-testid="create-start"')
     expect(text(html)).toBe('进阶创作'
       + '分镜视频分镜编写 · 分段生成 · 字幕合成'
-      + '无限画布多图组合 · 精修 · 模板 · 角色一致独立窗口')
+      + '创作工坊多图组合 · 精修 · 模板 · 角色一致独立窗口')
     expect(html.indexOf('data-testid="create-card-video"')).toBeLessThan(html.indexOf('data-testid="create-card-canvas"'))
     // 两张卡都是按钮：键盘走得到、读屏念得出。
     expect(html.match(/<button type="button" class="create-card"/g)).toHaveLength(2)
@@ -147,10 +147,11 @@ describe('the pieces of the create page that are its own', () => {
     expect(words).toContain('「创作」中没有「分镜视频」？')
     expect(html).toContain('<strong>分镜视频</strong>')
     expect(words).not.toContain('左侧视频剪辑')
-    expect(tutorialWords('canvas')).toContain('左侧创作 › 无限画布 › 项目中心')
-    expect(html).toContain('<strong>无限画布</strong>')
+    // 画布窗口统一叫「创作工坊」，跟视频页「在创作工坊中打开」同一个名字（yoyo 12-15 回「创作工坊」，复查 J-3）。
+    expect(tutorialWords('canvas')).toContain('左侧创作 › 创作工坊 › 项目中心')
+    expect(html).toContain('<strong>创作工坊</strong>')
     // 改名以前的卡名一处都不留，不然教程让客户去点一张页面上没有的卡。
-    for (const old of ['做一条带字幕的短视频', '在画布中分步创作', '用已有片段合成视频']) {
+    for (const old of ['做一条带字幕的短视频', '在画布中分步创作', '用已有片段合成视频', '无限画布']) {
       expect(tutorialWords('video')).not.toContain(old)
       expect(tutorialWords('canvas')).not.toContain(old)
     }

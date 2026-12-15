@@ -2541,6 +2541,36 @@ test('the custom connection form uses formal examples and stops a login name Cod
   }
 })
 
+// #2375 R7「认证分开加」（yoyo 12-15）：高级认证设置只交给 Codex CLI，同时勾了别的工具先拦下，别让那几家加上一条没有登录信息的连接。
+test('a custom connection with Codex-only login details is not added to other tools at the same time', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    await dialog.getByRole('button', { name: '网络服务', exact: true }).click()
+    await dialog.getByTestId('mcp-name').fill('docs')
+    await dialog.getByTestId('mcp-source').fill('https://docs.example.test/mcp')
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByText('高级认证设置', { exact: true }).click()
+    await dialog.getByLabel('登录信息的名称', { exact: true }).fill('DOCS_TOKEN')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('高级认证设置仅适用于 Codex CLI。如需添加到 Claude Code，请取消勾选后单独添加，并按提供方说明填写请求头。', { exact: true }).waitFor()
+    assert.deepEqual(await callsNamed(page, 'extension'), [])
+    assert.deepEqual(await callsNamed(page, 'add-mcp'), [])
+
+    await dialog.getByTestId('mcp-form-tools-claude').click()
+    await dialog.getByTestId('mcp-form-submit').click()
+    await page.getByText('已添加「docs」，给 Codex CLI 使用，下次打开工具时生效', { exact: true }).waitFor()
+    assert.deepEqual(await callsNamed(page, 'extension'), [])
+    assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args), [
+      { name: 'docs', type: 'http', url: 'https://docs.example.test/mcp', bearerTokenEnvVar: 'DOCS_TOKEN' },
+    ])
+  } finally {
+    await page.close()
+  }
+})
+
 // 同类对比第 1 条：提供方给的一整段配置直接粘贴，替他填好表单；带密钥的网络服务连请求头一起给到每个勾上的工具。
 test('a pasted provider config fills the custom connection and carries its headers to every tool', async () => {
   const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
@@ -2582,6 +2612,72 @@ test('a pasted provider config fills the custom connection and carries its heade
     assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args), [
       { name: 'my-docs', type: 'http', url: 'https://docs.example.test/mcp', headers },
     ])
+  } finally {
+    await page.close()
+  }
+})
+
+// #2375 B20（yoyo 12-15 回「全部按照推荐」）：粘贴的一段里有几条，先选带登录信息的、再改选不带的，
+// 上一条的登录信息不能跟着写进这一条。
+test('switching to another pasted connection drops the login details the previous one brought', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByTestId('mcp-paste').fill([
+      '[mcp_servers.docs]', 'url = "https://docs.example.test/mcp"', 'bearer_token_env_var = "DOCS_TOKEN"', '',
+      '[mcp_servers.plain]', 'url = "https://plain.example.test/mcp"', '',
+    ].join('\n'))
+    await dialog.getByText('已识别：网络服务「docs」', { exact: true }).waitFor()
+    await dialog.getByText('高级认证设置', { exact: true }).click()
+    const login = dialog.getByLabel('登录信息的名称', { exact: true })
+    assert.equal(await login.inputValue(), 'DOCS_TOKEN')
+    await dialog.getByTestId('mcp-paste-choice').selectOption('1')
+    await dialog.getByText('已识别：网络服务「plain」', { exact: true }).waitFor()
+    assert.equal(await login.inputValue(), '')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await page.getByText('已添加「plain」，给 Claude Code、Codex CLI 使用，下次打开工具时生效', { exact: true }).waitFor()
+    assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args), [
+      { name: 'plain', type: 'http', url: 'https://plain.example.test/mcp' },
+    ])
+  } finally {
+    await page.close()
+  }
+})
+
+// #2375 R6：改选到一条加不了的（旧版 SSE），或者换成一段认不出的，上一条填进去的撤掉，点「添加」不会把上一条加进去。
+test('switching to a pasted connection that cannot be added clears what the previous one filled in', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    const paste = dialog.getByTestId('mcp-paste')
+    await paste.fill(JSON.stringify({
+      mcpServers: {
+        docs: { type: 'http', url: 'https://docs.example.test/mcp', headers: { Authorization: 'Bearer sk-docs' } },
+        legacy: { type: 'sse', url: 'https://legacy.example.test/sse' },
+      },
+    }))
+    await dialog.getByText('已识别：网络服务「docs」', { exact: true }).waitFor()
+    await dialog.getByTestId('mcp-paste-choice').selectOption('1')
+    await dialog.getByText('「legacy」无法添加', { exact: true }).waitFor()
+    assert.equal(await dialog.getByTestId('mcp-name').inputValue(), '')
+    assert.equal(await dialog.getByTestId('mcp-source').inputValue(), '')
+    assert.equal(await dialog.getByTestId('mcp-headers').inputValue(), '')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('请为此连接命名', { exact: true }).waitFor()
+
+    await dialog.getByTestId('mcp-paste-choice').selectOption('0')
+    assert.equal(await dialog.getByTestId('mcp-source').inputValue(), 'https://docs.example.test/mcp')
+    await paste.fill('随便写的一句话')
+    await dialog.getByTestId('mcp-paste-result').getByText('无法识别此配置', { exact: true }).waitFor()
+    assert.equal(await dialog.getByTestId('mcp-name').inputValue(), '')
+    assert.equal(await dialog.getByTestId('mcp-source').inputValue(), '')
+    assert.equal((await callsNamed(page, 'extension')).length, 0)
+    assert.equal((await callsNamed(page, 'add-mcp')).length, 0)
   } finally {
     await page.close()
   }
@@ -3538,6 +3634,32 @@ test('a plan that cannot be paid from the balance never offers to top up the sho
   }
 })
 
+// M2「余额支付撤下」（yoyo 12-15 回）：框开着时后台把套餐改成不能用余额付，价格没变。以前框里支付方式悄悄换成在线支付，
+// 点下去却仍按余额下单，被后台拒掉。现在这次不下单，框顶说清楚；换好的在线支付再点照常开支付窗口。
+test('a plan that stops taking the balance while its dialog is open is not bought from the balance', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&planBalancePay=1')
+  try {
+    await page.getByRole('button', { name: '购买', exact: true }).click()
+    const purchase = page.getByRole('dialog', { name: '购买外部订阅' })
+    const pay = purchase.getByRole('button', { name: '使用余额支付 $5', exact: true })
+    await pay.waitFor()
+    await page.evaluate(() => window.subscriptionPlanHarness.set({ allowBalancePay: false }))
+
+    await pay.click()
+    const notice = purchase.getByTestId('account-subscription-plan-changed')
+    await notice.getByText('支付方式已更新', { exact: true }).waitFor()
+    assert.equal(await notice.getByText('该套餐已不支持使用余额支付，请选择其他支付方式后重新支付。', { exact: true }).count(), 1)
+    assert.deepEqual(await subscriptionCalls(page), [])
+    assert.equal(await purchase.getByText('账号余额', { exact: true }).count(), 0)
+
+    await purchase.getByRole('button', { name: '打开支付窗口', exact: true }).click()
+    await page.getByTestId('account-payment-notice').getByText('XM-VISUAL-SUBSCRIPTION', { exact: true }).waitFor()
+    assert.deepEqual((await subscriptionCalls(page)).map((call) => call.name), ['create-subscription-payment'])
+  } finally {
+    await page.close()
+  }
+})
+
 test('a plan taken down while its purchase dialog is open cannot be bought from the stale dialog', async () => {
   const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&planBalancePay=1', (next) => next.clock.install())
   try {
@@ -3773,6 +3895,24 @@ test('a default amount below the minimum says why recharging is unavailable', as
   }
 })
 
+// M4（接手 #2375）：页面摆着时后台把最低充值额调高了，按旧额度点「充值」以前照样下单；
+// 现在按点下去那一刻重读的那份再核一遍，金额不够就停下，不下单。
+test('a recharge below a minimum raised since the page loaded is stopped before ordering', async () => {
+  const page = await fixture('page=account&accountTab=recharge')
+  try {
+    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
+    await page.evaluate(() => window.raiseTopupMinimum())
+    await submitTopupDirectly(page)
+    await page.getByText('充值金额不能低于 20，请输入整数', { exact: true }).first().waitFor()
+    await page.locator('[data-testid="account-recharge-submit"]:not([aria-busy])').waitFor()
+    assert.deepEqual(await topupPaymentAmounts(page), [])
+    assert.equal(await page.getByRole('dialog', { name: '确认充值报价' }).count(), 0)
+    assert.equal(await page.getByText('等待支付结果', { exact: true }).count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
 test('changing the recharge channel invalidates the previous quote', async () => {
   const page = await fixture('page=account&multiPayment=1')
   try {
@@ -3851,6 +3991,43 @@ test('the recharge button says it is confirming the price first, and opening the
 
     await page.evaluate(() => window.topupQuoteHarness.releasePayment())
     await page.getByText('等待支付结果', { exact: true }).waitFor()
+  } finally {
+    await page.close()
+  }
+})
+
+// M3（接手 #2375）：关了支付窗口、还在后台确认的上一笔，结果赶在下一笔订单创建的那几秒里回来。以前这一条被吞掉：
+// 下一笔开成了，按「不是手上这一笔」扔掉；下一笔没开成，缓着的结果直接丢了。客户付了钱却看不到到账。
+async function closeSubscriptionPaymentThenHoldTopup(page) {
+  await page.getByRole('button', { name: '购买', exact: true }).click()
+  await page.getByRole('dialog', { name: '购买外部订阅' }).getByRole('button', { name: '打开支付窗口', exact: true }).click()
+  await page.getByTestId('account-payment-notice').getByText('XM-VISUAL-SUBSCRIPTION', { exact: true }).waitFor()
+  await page.getByRole('button', { name: '关闭支付窗口', exact: true }).click()
+  await page.getByText('正在确认订单 XM-VISUAL-SUBSCRIPTION 是否到账…', { exact: true }).waitFor()
+  await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+  await submitTopupDirectly(page)
+  await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls ?? '[]').some((call) => call.name === 'create-topup-payment'))
+  await page.evaluate(() => window.emitPaymentWindowTerminal({ status: 'success', tradeNo: 'XM-VISUAL-SUBSCRIPTION' }))
+  await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+}
+
+test('a closed order confirmed while the next order is being opened still reports its result', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1')
+  try {
+    await closeSubscriptionPaymentThenHoldTopup(page)
+    await page.getByText('等待支付结果', { exact: true }).waitFor()
+    await page.getByText('订单 XM-VISUAL-SUBSCRIPTION 已付款，外部订阅已开通。', { exact: true }).waitFor()
+  } finally {
+    await page.close()
+  }
+})
+
+test('a closed order confirmed while the next order fails to open still reports its result', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&fail=topupPayment')
+  try {
+    await closeSubscriptionPaymentThenHoldTopup(page)
+    await page.getByText('订单 XM-VISUAL-SUBSCRIPTION 已付款，外部订阅已开通。', { exact: true }).waitFor()
+    assert.equal(await page.getByText('等待支付结果', { exact: true }).count(), 0)
   } finally {
     await page.close()
   }

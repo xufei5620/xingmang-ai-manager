@@ -67,7 +67,7 @@ import { buildChatReplyQuitPrompt, buildUnfinishedRestartWorkPrompt, confirmQuit
 import { createUpdateInstallPrompter } from './update-install-prompt'
 import { LAUNCH_INSTALL_NOTICE_MS, QUIT_INSTALL_NOTICE_MS, buildAutoInstallNotice, canInstallUnattended, createPendingUpdateStore, decideLaunchInstall, decideQuitInstall, isBackgroundInstallFailed, isRelaunchAfterBackgroundInstall, memoizeUnattendedInstall, quitInstallPrompt, resolveDownloadedVersionToRecord, resolveLaunchInstallMode, resolveRecordToWriteAtLaunch, shouldStillInstallAtLaunch, undoLaunchInstallAttempt, undoQuitInstallAttempt, type LaunchInstallAttempt, type LaunchInstallMode, type QuitInstallAttempt } from './auto-update-install'
 import { createWindowResponsivenessGuard } from './window-responsiveness'
-import { createRendererCrashRecovery, type RendererCrashRecovery } from './renderer-crash-recovery'
+import { createRendererCrashRecovery, rendererRecoveryReason, type RendererCrashRecovery } from './renderer-crash-recovery'
 import { createRendererRelease, type RendererRelease, type RendererReleaseLogEvent } from './renderer-release'
 import { createReleasedRendererWatch, noticeFingerprint } from './released-renderer-watch'
 import { createBalanceAlerts, createSpendSpikeRecordStore, readSpendBaseline } from './balance-alerts'
@@ -526,13 +526,20 @@ function createWindow(
   })
   // 重新加载也按此刻存的深浅色拼地址：webContents.reload() 带的是开窗那一刻的 ?theme=，
   // 中途换过深浅色的，重新加载出来第一帧又是旧的那套。缩到托盘后重新加载早就这么做了。
-  const reloadPage = () => {
-    void window.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme)).catch((error) => {
+  const reloadPage = (recovered?: string) => {
+    void window.loadURL(resolveMainWindowUrl(systemService.readStoredConfig().theme, recovered)).catch((error) => {
       runtimeLog.exception('renderer', 'page.load.failed', error)
     })
   }
   const crashRecovery = createRendererCrashRecovery({
-    reload: reloadPage,
+    // 一分钟里第一次中断：带上原因重新加载，界面据此回到中断前那一页、说一句「界面已自动恢复」
+    // （以前回首页、开机那几句再来一遍，客户以为聊天记录没了）。
+    reload: (restore) => {
+      if (!restore) { reloadPage(); return }
+      const reason = rendererRecoveryReason(restore.reason)
+      runtimeLog.log('info', 'renderer', 'process.gone.restore-page', '重新加载后回到中断前的页面', { reason })
+      reloadPage(reason)
+    },
     prompt: async () => {
       const result = await dialog.showMessageBox(window, {
         type: 'warning', title: '界面异常', message: '星芒AI管理工具的界面多次出错，自动重新加载未能恢复。',
@@ -594,7 +601,7 @@ function createWindow(
       })
       return result.response === 1 ? 'reload' : 'wait'
     },
-    reload: reloadPage,
+    reload: () => { reloadPage() },
     log: (event) => {
       if (event === 'prompt.shown') { runtimeLog.log('warn', 'renderer', 'window.unresponsive.prompted', '已提示用户界面无响应'); return }
       if (event === 'prompt.reload') { runtimeLog.log('warn', 'renderer', 'window.unresponsive.reload', '用户选择重新加载界面'); return }
@@ -649,7 +656,9 @@ const rendererReleaseLogMessages: Record<RendererReleaseLogEvent, string> = {
 
 // 主窗口界面的地址：开发时连 Vite，打包后走 xingmang://。缩到托盘关掉界面以后重新加载也用它，
 // 主题按那一刻的设置，免得先闪一下旧主题。
-function resolveMainWindowUrl(theme: AppTheme): string {
+// recovered：界面进程中断后自动重新加载的这一次，值是退出原因（已过 rendererRecoveryReason）。
+// 界面读到就回到中断前那一页并说一句，读完从地址里去掉（renderer-v2 features/app/renderer-recovery.ts）。
+function resolveMainWindowUrl(theme: AppTheme, recovered?: string): string {
   const previewOnboarding = !app.isPackaged && process.env.XINGMANG_ONBOARDING_PREVIEW === '1'
   const previewDashboard = !app.isPackaged && process.env.XINGMANG_DASHBOARD_PREVIEW === '1'
   const devServerUrl = !app.isPackaged ? process.env.VITE_DEV_SERVER_URL : undefined
@@ -661,6 +670,7 @@ function resolveMainWindowUrl(theme: AppTheme): string {
   if (initial.reducedMotion) url.searchParams.set('reducedMotion', '1')
   if (previewOnboarding) url.searchParams.set('onboardingPreview', '1')
   if (previewDashboard) url.searchParams.set('dashboardPreview', '1')
+  if (recovered) url.searchParams.set('recovered', recovered)
   return url.toString()
 }
 
@@ -2147,8 +2157,9 @@ if (!hasSingleInstanceLock) {
           }
           // 没登录时双击的画布项目文件，登录好了接着打开。
           openPendingCanvasProjectFile()
-          // Antigravity 的设置写在用户环境变量（Mac 是终端启动文件读的那份）里，客户从开始菜单打开它也用：星芒替
-          // 上一个账号写的那份换成这个账号的（复查 A 第 1 轮第 3 条）。开机恢复登录那一次等安静期过了再看。
+          // Antigravity 的设置写在它自己的设置文件（~/.gemini/config/config.json，0.2.27 起；以前是用户环境变量）里，
+          // 客户从开始菜单、程序坞打开它也读：星芒替上一个账号写的那份换成这个账号的（复查 A 第 1 轮第 3 条）。
+          // 开机恢复登录那一次等安静期过了再看。
           void startupQuiet.whenOver().then(() => systemService.antigravity?.follow('account-changed'))
             .catch((error) => runtimeLog.exception('config', 'antigravity.follow.failed', error))
         } else if (!state.restoring) {

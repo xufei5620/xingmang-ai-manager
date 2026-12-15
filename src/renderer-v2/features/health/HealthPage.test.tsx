@@ -21,7 +21,7 @@ vi.mock('react', async (importOriginal) => {
   }
 })
 
-const { HealthPage, collectConnectionRows, createConnectionsLoader, healthCheckSteps } = await import('./HealthPage')
+const { HealthPage, collectConnectionRows, createConnectionsLoader, healthCheckSteps, healthSupportDraft } = await import('./HealthPage')
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -145,6 +145,58 @@ describe('HealthPage connection check request guard and background work', () => 
 
     for (const cleanup of cleanups) cleanup()
     expect(unsubscribed).toBe(true)
+  })
+})
+
+// #2375 B28：「带着检查结果找客服」以前把「可选」那组（没装的可选工具）和「未配置」的连接都列成异常，
+// 只用 Claude Code 的客户一点，草稿里就是一串「Grok CLI（需留意）」「Python（需留意）」「Grok CLI：尚未…」。
+describe('HealthPage support draft', () => {
+  const probe = {
+    provider: 'claude' as const,
+    siteId: 'solov',
+    endpoint: null,
+    model: null,
+    detail: null,
+    status: null,
+    durationMs: 5,
+    checkedAt: '2026-12-15T00:00:00Z',
+    nextStep: '',
+  }
+  const optional = [
+    { code: 'CLI_CLAUDE', title: 'Claude Code', state: 'pass', details: { installed: true } },
+    { code: 'CLI_GROK', title: 'Grok CLI', state: 'warn', details: { installed: false } },
+    { code: 'PROVIDER_GROK', title: 'Grok CLI 连接设置', state: 'warn', details: { exists: false } },
+    { code: 'RUNTIME_PYTHON', title: 'Python', state: 'warn', details: { installed: false } },
+  ]
+  const unconfigured = { name: 'Codex CLI', error: null, result: { ...probe, provider: 'codex' as const, ok: false, layer: 'unconfigured' as const, summary: '尚未为 Codex CLI 写入星芒配置' } }
+  const working = { name: 'Claude Code', error: null, result: { ...probe, ok: true, layer: 'network' as const, summary: '连接正常' } }
+
+  it('leaves optional tools that are not installed and connections never set up out of the faults', () => {
+    expect(healthSupportDraft(optional, [working, unconfigured])).toBe('我刚在「检查」页完成检查，需要协助排查以下情况：\n完整检查项目均显示正常。')
+  })
+
+  it('keeps what needs handling, failed connections and checks that did not finish', () => {
+    const draft = healthSupportDraft([
+      ...optional,
+      { code: 'RUNTIME_NODE', title: 'Node.js', state: 'fail', details: { installed: false } },
+      { code: 'PROVIDER_CLAUDE', title: 'Claude Code 连接设置', state: 'warn', details: { exists: false } },
+    ], [
+      working,
+      unconfigured,
+      { name: 'Claude Code', error: null, result: { ...probe, ok: false, layer: 'credential' as const, summary: '密钥已失效' } },
+      { name: 'WorkBuddy', error: null, result: null },
+      { name: 'Grok CLI', error: '检测超时', result: null },
+    ])
+    expect(draft).toBe([
+      '我刚在「检查」页完成检查，需要协助排查以下情况：',
+      '异常或待处理检查项：',
+      '· Node.js（待处理）',
+      '· Claude Code 连接设置（需留意）',
+      '连接自检异常：',
+      '· Claude Code：密钥已失效',
+      '· WorkBuddy：自检未完成',
+      '· Grok CLI：检测超时',
+    ].join('\n'))
   })
 })
 

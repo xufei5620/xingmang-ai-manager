@@ -1169,6 +1169,11 @@ interface ChannelRuntime {
   undeliveredAnswer: UndeliveredAnswer | null
   /** 正在补发的那一次（M03）：连上了和手机来消息碰在一起时，后到的等这一次的结果，不再发一遍。 */
   answerResend: Promise<AnswerResendResult | null> | null
+  /**
+   * 刚做完的那条回答头一次正在发（还没送到，也还没算发不出去）：送到了是 true。手机这时发来的话等它有了结果再处理，
+   * 「重试」才分得清上一句是不是已经做完了（#2375 R4）。
+   */
+  answerSend: Promise<boolean> | null
 }
 
 /** 补发了一次（M03）：送没送到，补发的是不是最后一句的回答（UndeliveredAnswer.latest）。 */
@@ -1241,6 +1246,7 @@ function emptyRuntime(id: RemoteChannelId): ChannelRuntime {
     pendingImages: [],
     undeliveredAnswer: null,
     answerResend: null,
+    answerSend: null,
   }
 }
 
@@ -2463,6 +2469,7 @@ export class CodexRemoteService {
     runtime.replyContext = undefined
     runtime.undeliveredAnswer = null
     runtime.answerResend = null
+    runtime.answerSend = null
     this.dropThread(runtime)
     this.dropImages(runtime)
     if (adapter && farewell && peer) {
@@ -2513,6 +2520,7 @@ export class CodexRemoteService {
     runtime.folderChoices = null
     runtime.undeliveredAnswer = null
     runtime.answerResend = null
+    runtime.answerSend = null
     this.dropImages(runtime)
     // 换了人就是新的人，没有「前面的」可言。
     runtime.threadLost = false
@@ -2896,13 +2904,22 @@ export class CodexRemoteService {
    * 这一轮做完了的回答（M03）：没送到手机就留一份，等手机那头通了补发。不留的话电脑上记着做完了，手机上什么都
    * 没收到，发「状态」取不回，发「重试」又让 Codex 从头做一遍、再扣一次钱。
    */
-  private async sendAnswer(runtime: ChannelRuntime, text: string): Promise<void> {
+  private sendAnswer(runtime: ChannelRuntime, text: string): Promise<boolean> {
+    const sending: Promise<boolean> = this.deliverAnswer(runtime, text).finally(() => {
+      if (runtime.answerSend === sending) runtime.answerSend = null
+    })
+    runtime.answerSend = sending
+    return sending
+  }
+
+  private async deliverAnswer(runtime: ChannelRuntime, text: string): Promise<boolean> {
     const peer = runtime.peer
-    if (await this.sendText(runtime, text)) return
+    if (await this.sendText(runtime, text)) return true
     // 发的这一会儿关了遥控、换了人：不用留了，disableChannel、forgetPeer 已经扔过一次。
-    if (!peer || !runtime.enabled || runtime.peer?.userId !== peer.userId) return
+    if (!peer || !runtime.enabled || runtime.peer?.userId !== peer.userId) return false
     runtime.undeliveredAnswer = { text, peerUserId: peer.userId, at: this.now(), latest: true }
     this.options.log('warn', 'remote.answer-undelivered', { channel: runtime.id })
+    return false
   }
 
   /**
@@ -2979,8 +2996,12 @@ export class CodexRemoteService {
     this.touch(runtime)
     // 他发来了消息，手机那头是通的：做完了没送到的回答先补上，再处理这一条（M03）。这时还有一轮在做的话，要补的是
     // 更早那轮的，「重试」用不上它；不等它发完，「停止」「同意」不往后排。
+    // 回答头一次还在发（平台那头慢、在重发）时手机又来了话（#2375 R4）：先等它有了结果。送到了，「重试」跟补发一样
+    // 回「已处理完成」、不让 Codex 再做一遍；没送到的已经留成 undeliveredAnswer，下面照补发那一套走。
+    const answering = runtime.turn ? null : runtime.answerSend
+    const answered = answering ? await answering.catch(() => false) : false
     const resending = this.resendUndeliveredAnswer(runtime)
-    const resent = runtime.turn ? null : await resending
+    const resent = runtime.turn ? null : (await resending) ?? (answered ? { sent: true, latest: true } : null)
     if (message.kind === 'unsupported') {
       await this.sendText(runtime, remoteMessages.unsupported)
       return
@@ -3875,6 +3896,12 @@ export class CodexRemoteService {
       if (chosen) {
         // 电脑页上选了接着已有的那段（或 Codex 停过、这份对话丢了）：先接上它，接不上这一条就不做，不悄悄换成新对话。
         if (!this.resumeAvailable(this.codexVersion)) throw new RemoteConversationError(remoteMessages.conversationUnsupported)
+        // 选的那段是两个渠道共用的（飞书、微信都开着时）：一份对话同一时间只归一个渠道，Codex 的回执、审批按对话编号
+        // 找渠道，两个渠道都记着同一个编号时会送到先列的那个，另一个一直停在「正在处理」（#2375 R3）。
+        // 别的渠道正在这段对话里做（或正在接它）就不接，闲着的让出来，它下次发话再接回去。
+        const sharing = this.runtimesSharingChosen(runtime, chosen.threadId)
+        if (sharing.some((other) => other.turn)) throw new RemoteConversationError(remoteMessages.busy)
+        for (const other of sharing) this.startOverThread(other)
         try {
           await this.resumeConversation(client, runtime, chosen.threadId, workspace, wantedPermission)
         } catch (error) {
@@ -4080,7 +4107,19 @@ export class CodexRemoteService {
 
   private runtimeByThread(threadId: unknown): ChannelRuntime | null {
     if (typeof threadId !== 'string') return null
-    return remoteChannelIds.map((id) => this.runtimes[id]).find((runtime) => runtime.threadId === threadId) ?? null
+    const holders = remoteChannelIds.map((id) => this.runtimes[id]).filter((runtime) => runtime.threadId === threadId)
+    // 正常一份对话只归一个渠道（runtimesSharingChosen）；万一两个都记着，回执给正在这段对话里做事的那个（#2375 R3）。
+    return holders.find((runtime) => runtime.turn) ?? holders[0] ?? null
+  }
+
+  /**
+   * 别的渠道里跟这一个共用「手机端的对话」选的那段的：记着同一个对话编号的，和这会儿正开始一轮、还没拿到编号的
+   * （选的对话是一份，它也正在接这一段）。
+   */
+  private runtimesSharingChosen(runtime: ChannelRuntime, threadId: string): ChannelRuntime[] {
+    return remoteChannelIds
+      .map((id) => this.runtimes[id])
+      .filter((other) => other !== runtime && (other.threadId === threadId || (other.threadId === null && other.turn !== null)))
   }
 
   private onNotification(method: string, params: unknown): void {

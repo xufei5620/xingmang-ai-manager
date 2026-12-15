@@ -2495,6 +2495,36 @@ describe('codex-remote-service turns', () => {
       expect(codex.requests('turn/start')).toHaveLength(1)
     })
 
+    // #2375 R4：回答头一次还在发（平台那头慢）时手机发「重试」，原来看不到这条回答、当成没做完，Codex 又做一遍、再扣一次钱。
+    it('does not run the task again when retry arrives while the answer is still on its way the first time', async () => {
+      const s = await setup()
+      const channel = await enabledAndPaired(s)
+      const codex = await prompted(s, channel, '跑一下测试')
+      let release!: () => void
+      channel.holds.push(new Promise((resolve) => { release = resolve }))
+      codex.notify('item/completed', { threadId: 'th-1', turnId: 'tu-1', item: { type: 'agentMessage', id: 'a1', text: '测试都过了。', phase: 'final_answer' } })
+      codex.notify('turn/completed', { threadId: 'th-1', turn: { id: 'tu-1', status: 'completed' } })
+      await vi.waitFor(async () => expect((await s.service.snapshot()).task).toBe('idle'))
+      // 「重试」记下消息编号（YR-2）以后才放行那条回答：它确实是在回答还没送到时到的。
+      const updateSettings = s.store.updateSettings.bind(s.store)
+      vi.spyOn(s.store, 'updateSettings').mockImplementationOnce(async (mutate) => {
+        const settings = await updateSettings(mutate)
+        setTimeout(() => release(), 0)
+        return settings
+      })
+      channel.handlers?.onInbound(text(alice, '重试'))
+      await channel.sentUntil(() => channel.texts().some((entry) => entry === retryNote || entry.startsWith('重新发送上一条')))
+      expect(channel.texts().some((entry) => entry.startsWith('重新发送上一条'))).toBe(false)
+      expect(channel.texts().at(-1)).toBe(retryNote)
+      expect(channel.texts().filter((entry) => entry.startsWith('测试都过了。'))).toHaveLength(1)
+      expect(codex.requests('turn/start')).toHaveLength(1)
+      expect(channel.texts().some((entry) => entry.startsWith(resentPrefix))).toBe(false)
+
+      // 再发一次「重试」照常重做。
+      channel.handlers?.onInbound(text(alice, '重试'))
+      await codex.requestedUntil('turn/start', 2)
+    })
+
     it('keeps the answer when sending it again fails too, and tries once more on the next message', async () => {
       const s = await setup()
       const channel = await enabledAndPaired(s)
@@ -4936,6 +4966,19 @@ async function conversationSetup(options: {
   return { s, workspace, other }
 }
 
+const weixinOwner: RemotePeer = { channel: 'weixin', userId: 'owner@im.wechat' }
+
+/** 微信扫码时手机上过了那串数字的人直接绑上（YF-5），开着。 */
+async function weixinBound(s: Setup): Promise<FakeChannel> {
+  const credential = encodeWeixinCredential({ version: 1, token: 'tok', botId: 'b1@im.bot', origin: 'https://ilinkai.weixin.qq.com', ownerUserId: weixinOwner.userId })
+  await s.service.saveChannelCredential('weixin', credential, 'ClawBot 1bot', { verifiedPeerUserId: weixinOwner.userId })
+  if (!(await s.service.snapshot()).channels.weixin.enabled) await s.service.setChannelEnabled('weixin', true)
+  const weixin = s.channels.at(-1)
+  if (!weixin) throw new Error('weixin channel not started')
+  weixin.sent.length = 0
+  return weixin
+}
+
 async function phoneReply(channel: FakeChannel, body: string): Promise<string> {
   const before = channel.sent.length
   channel.handlers?.onInbound(text(alice, body))
@@ -5101,6 +5144,60 @@ describe('codex-remote-service continuing a Codex conversation from the phone', 
       approvalsReviewer: 'user',
       sandboxPolicy: { type: 'workspaceWrite', networkAccess: false },
     })
+  })
+
+  // #2375 R3：飞书、微信都开着，选的是同一段对话。飞书做完一轮以后换到微信接着说，Codex 的回执按对话编号找渠道，
+  // 原来送到先列的飞书那份（它已经闲着），微信一直停在「正在处理」。
+  it('hands the chosen conversation to the channel now using it so its turn finishes there', async () => {
+    const { s } = await conversationSetup()
+    const feishu = await enabledAndPaired(s)
+    const weixin = await weixinBound(s)
+    await phoneReply(feishu, '对话')
+    expect(await phoneReply(feishu, '对话 2')).toBe(switchedToB)
+    feishu.handlers?.onInbound(text(alice, '跑一下测试'))
+    const codex = s.codex[0]
+    await codex.requestedUntil('turn/start', 1)
+    codex.notify('item/completed', { threadId: threadB, turnId: 'tu-1', item: { type: 'agentMessage', id: 'm-1', text: '飞书这轮做完了', phase: 'final_answer' } })
+    codex.notify('turn/completed', { threadId: threadB, turn: { id: 'tu-1', status: 'completed' } })
+    await feishu.sentUntil(() => feishu.texts().some((line) => line.startsWith('飞书这轮做完了')))
+    await vi.waitFor(async () => expect((await s.service.snapshot()).task).toBe('idle'))
+
+    weixin.handlers?.onInbound(text(weixinOwner, '换微信接着改'))
+    await codex.requestedUntil('turn/start', 2)
+    expect(codex.requests('turn/start')[1].params).toMatchObject({ threadId: threadB })
+    codex.notify('item/completed', { threadId: threadB, turnId: 'tu-2', item: { type: 'agentMessage', id: 'm-2', text: '微信这轮做完了', phase: 'final_answer' } })
+    codex.notify('turn/completed', { threadId: threadB, turn: { id: 'tu-2', status: 'completed' } })
+    await weixin.sentUntil(() => weixin.texts().some((line) => line.startsWith('微信这轮做完了')))
+    await vi.waitFor(async () => expect((await s.service.snapshot()).task).toBe('idle'))
+    expect(feishu.texts().some((line) => line.startsWith('微信这轮做完了'))).toBe(false)
+
+    // 飞书再说话就把这段对话接回去，回答回到飞书。
+    const resumesBefore = codex.requests('thread/resume').length
+    feishu.handlers?.onInbound(text(alice, '回飞书再看一眼'))
+    await codex.requestedUntil('turn/start', 3)
+    expect(codex.requests('thread/resume').length).toBeGreaterThan(resumesBefore)
+    codex.notify('item/completed', { threadId: threadB, turnId: 'tu-3', item: { type: 'agentMessage', id: 'm-3', text: '飞书又做完了', phase: 'final_answer' } })
+    codex.notify('turn/completed', { threadId: threadB, turn: { id: 'tu-3', status: 'completed' } })
+    await feishu.sentUntil(() => feishu.texts().some((line) => line.startsWith('飞书又做完了')))
+    await vi.waitFor(async () => expect((await s.service.snapshot()).task).toBe('idle'))
+  })
+
+  // 同一段对话正在飞书那边做，微信这时发话：不接到它底下同时做，照「还在处理上一条」回，这一句不交给 Codex。
+  it('does not start a second turn in the chosen conversation while another channel is working in it', async () => {
+    const { s } = await conversationSetup()
+    const feishu = await enabledAndPaired(s)
+    const weixin = await weixinBound(s)
+    await phoneReply(feishu, '对话')
+    await phoneReply(feishu, '对话 2')
+    feishu.handlers?.onInbound(text(alice, '跑一下测试'))
+    const codex = s.codex[0]
+    await codex.requestedUntil('turn/start', 1)
+    weixin.handlers?.onInbound(text(weixinOwner, '微信也来一句'))
+    await weixin.sentUntil(() => weixin.texts().includes('Codex 正在处理上一条消息，请待其完成后再发送，或发送「停止」中断。'))
+    expect(codex.requests('turn/start')).toHaveLength(1)
+    // 飞书那一轮照常收尾，回执还是它的。
+    codex.notify('turn/completed', { threadId: threadB, turn: { id: 'tu-1', status: 'completed' } })
+    await feishu.sentUntil(() => feishu.texts().some((line) => line.startsWith('本轮已完成')))
   })
 
   it('names the read-only level when the phone is set to read-only', async () => {
