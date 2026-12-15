@@ -28,6 +28,7 @@ const bridge: VideoStudioBridge & VideoStudioPriceBridge = {
   pickVideoStudioMusic: unused,
   readVideoStudioMusic: unused,
   generateAiImage: unused,
+  retryAiImageDownload: unused,
   cancelAiChat: unused,
 }
 

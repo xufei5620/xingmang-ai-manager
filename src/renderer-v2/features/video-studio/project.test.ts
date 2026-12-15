@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { assetThumbnailUrl } from '../../../../electron/asset-thumbnail'
+import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { aiVideoUnconfirmedSubmissionMessage } from '../../../../electron/ai-video-submission'
 import type { AiVideoClip } from '../../../../electron/ipc-contract'
 import { appendVideoStudioClip, assignVideoStudioShotClip, buildVideoClipRequest, canAddVideoStudioShot, createVideoStudioProjectFromClip, createVideoStudioProjectFromClips, removeVideoStudioShotClip, videoStudioUnconfirmedWarning, withoutVideoStudioBorrowed } from './project'
@@ -15,6 +16,8 @@ import {
   createVideoStudioProject,
   defaultVideoStudioSettings,
   finishVideoStudioShotDrawing,
+  recoverVideoStudioShotDrawing,
+  setVideoStudioShotDrawDownload,
   isVideoStudioShotDrawing,
   isVideoStudioProjectEmpty,
   maxVideoStudioDrafts,
@@ -283,6 +286,38 @@ describe('video studio project', () => {
     // Drawing state lives only while the page is open.
     const stored = serializeVideoStudioProject(startVideoStudioShotDrawing(failed, 'shot-1', 'd7'))
     expect(JSON.stringify(stored)).not.toMatch(/d7|drawError|未收到生成的图片/)
+  })
+
+  it('offers to download again a drawn picture that was paid for but never arrived, without drawing it again', () => {
+    const project = planned()
+    const failed = finishVideoStudioShotDrawing(startVideoStudioShotDrawing(project, 'shot-1', 'd1'), 'shot-1', 'd1', { error: aiImageDownloadMessages.failed })
+    expect(failed.shots[0]).toMatchObject({ drawError: aiImageDownloadMessages.failed, drawDownload: { requestId: 'd1', offered: true } })
+    // Any other reason has nothing to download.
+    const refused = finishVideoStudioShotDrawing(startVideoStudioShotDrawing(project, 'shot-1', 'd2'), 'shot-1', 'd2', { error: '图片没画出来：描述里有不能画的内容' })
+    expect(refused.shots[0]).not.toHaveProperty('drawDownload')
+
+    // Progress lands only on the shot that still remembers this request.
+    const busy = setVideoStudioShotDrawDownload(failed, 'shot-1', 'd1', { offered: true, busy: true })
+    expect(busy.shots[0].drawDownload).toEqual({ requestId: 'd1', offered: true, busy: true })
+    expect(setVideoStudioShotDrawDownload(busy, 'shot-1', 'old', null)).toBe(busy)
+    expect(setVideoStudioShotDrawDownload(busy, 'shot-1', 'd1', null).shots[0]).not.toHaveProperty('drawDownload')
+
+    // Downloaded: the picture goes on as if it had arrived the first time.
+    const picture = 'c'.repeat(43)
+    const recovered = recoverVideoStudioShotDrawing(busy, 'shot-1', 'd1', picture)
+    expect(recovered.shots[0].image).toEqual(videoStudioShotImage(picture))
+    expect(recovered.shots[0]).not.toHaveProperty('drawError')
+    expect(recovered.shots[0]).not.toHaveProperty('drawDownload')
+    expect(recoverVideoStudioShotDrawing(busy, 'shot-1', 'old', picture)).toBe(busy)
+    // A shot now making its clip keeps its picture; the download only drops the button.
+    const generating = { ...busy, shots: [{ ...busy.shots[0], status: 'generating' as const, requestId: 'r' }, ...busy.shots.slice(1)] }
+    const kept = recoverVideoStudioShotDrawing(generating, 'shot-1', 'd1', picture)
+    expect(kept.shots[0].image).toBeUndefined()
+    expect(kept.shots[0]).not.toHaveProperty('drawDownload')
+
+    // Drawing again forgets the old link; nothing about it is ever stored.
+    expect(startVideoStudioShotDrawing(failed, 'shot-1', 'd3').shots[0]).not.toHaveProperty('drawDownload')
+    expect(JSON.stringify(serializeVideoStudioProject(busy))).not.toMatch(/drawDownload|d1/)
   })
 
   it('gives a shot its own length, lets the rest follow the shot length and moves both to what a new video model can make', () => {
