@@ -459,6 +459,7 @@ export function AccountRecharge({
     walletUsd: afterUsd,
     subscription: summary?.subscription ?? null,
     subscriptionUnknown: summary?.subscriptionUnknown,
+    subscriptionOnly: summary?.subscriptionOnly,
     weekUsageUsd: summary?.weekUsageUsd ?? null,
   })
   const quoteCredited = quote ? topupCreditedUsd(quote.amount, quote.offer?.creditMultiplier ?? multiplier) : null
