@@ -6,6 +6,7 @@ import * as TOML from '@iarna/toml'
 import { describe, expect, it } from 'vitest'
 import {
   codexDesktopLocaleNeedsChange,
+  codexDesktopShipsChineseByVersion,
   inspectCodexDesktopLocale,
   shouldAutoConfigureCodexDesktopChineseLocale,
   shouldDefaultToCodexDesktopChineseRuntimePatch,
@@ -359,14 +360,90 @@ describe('Codex Desktop locale content', () => {
   it.each([
     ['with only other languages', ['webview/assets/index-0f1e2d3c.js', 'webview/assets/locales/en-US.keys.0a1b.2c3d.json.codex-gzip', 'webview/assets/locales/zh-TW.keys.0a1b.2c3d.json.codex-gzip', 'webview/assets/locales/zh-HK.keys.0a1b.2c3d.json.codex-gzip']],
     ['with the Chinese strings outside the folder Codex reads', ['assets/locales/zh-CN.keys.0a1b.2c3d.json.codex-gzip', 'other/webview/assets/locales/zh-CN.keys.0a1b.2c3d.json.codex-gzip']],
-  ])('does not report Chinese from a separate webview.asar %s', async (_case, webviewFiles) => {
+  ])('does not detect Chinese from a separate webview.asar %s', async (_case, webviewFiles) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-codex-locale-split-webview-missing-'))
     const { install } = await makeSplitWebviewInstall(root, 'win32', webviewFiles)
     const status = inspectCodexDesktopLocale({
       codexHome: path.join(root, '.codex'), installed: true, version: '26.1201.5006.0',
       installDirectory: install, running: false, platform: 'win32',
     })
-    expect(status.chineseResources).toMatchObject({ available: false, frontendChunk: false, menuLocale: true, pakLocale: true })
+    // The files say no Chinese; only the version rule below turns that into an assumed yes.
+    expect(status.chineseResources).toMatchObject({ frontendChunk: false, menuLocale: true, pakLocale: true, inferredFromVersion: true })
+  })
+
+  // Windows MSIX 26.1212.4238.0 as unpacked on a customer machine on 2026-12-15: the app now runs on OpenAI's own
+  // Chromium shell (app/ChatGPT.exe + chrome.dll, owl-electron-app.json says runtimeName "owl"), but the three
+  // Chinese pieces sit exactly where 26.1201 put them.
+  it('detects Chinese in the 26.1212 Windows package without falling back to the version rule', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-codex-locale-1212-'))
+    const { install, appArchive } = await makeSplitWebviewInstall(root, 'win32', [
+      'webview/assets/async/785732.dc176e03e0.js',
+      'webview/assets/locales/en-US.keys.71a9de011b4456bd.0d5f4c2a9e8b7a61.json.codex-gzip',
+      'webview/assets/locales/zh-CN.keys.71a9de011b4456bd.81a8056e6f7e1b99.json.codex-gzip',
+      'webview/assets/locales/zh-HK.keys.71a9de011b4456bd.a8dd41877f434244.json.codex-gzip',
+      'webview/assets/locales/zh-TW.keys.71a9de011b4456bd.ee072b74a5670b03.json.codex-gzip',
+    ])
+    const status = inspectCodexDesktopLocale({
+      codexHome: path.join(root, '.codex'), installed: true, version: '26.1212.4238.0',
+      installDirectory: install, running: false, platform: 'win32',
+    })
+    expect(status.chineseResources).toEqual({ available: true, frontendChunk: true, menuLocale: true, pakLocale: true, resourceRoot: appArchive })
+  })
+
+  it.each([
+    ['win32', '26.1215.1000.0'],
+    ['darwin', '26.1215.41000'],
+    ['win32', '27.105.3000.0'],
+  ] as const)('keeps Chinese on for a %s %s build whose Chinese files moved somewhere unknown', async (platform, version) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-codex-locale-moved-'))
+    const { install } = await makeSplitWebviewInstall(root, platform, [
+      'webview/assets/index-0f1e2d3c.js',
+      'webview/i18n/zh-CN.0a1b2c3d.bin',
+    ])
+    const status = inspectCodexDesktopLocale({
+      codexHome: path.join(root, '.codex'), installed: true, version,
+      installDirectory: install, running: false, platform,
+    })
+    expect(status.chineseResources).toMatchObject({ available: true, frontendChunk: false, inferredFromVersion: true })
+    expect(shouldDefaultToCodexDesktopChineseRuntimePatch(status)).toBe(true)
+    expect(shouldAutoConfigureCodexDesktopChineseLocale(status)).toBe(true)
+  })
+
+  it.each([
+    ['an older build', '26.1120.6357.0'],
+    ['an unreadable version', 'unknown'],
+    ['no version', null],
+  ] as const)('still reports missing Chinese for %s', async (_case, version) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-codex-locale-old-missing-'))
+    const { install } = await makeSplitWebviewInstall(root, 'win32', ['webview/assets/index-0f1e2d3c.js'])
+    const status = inspectCodexDesktopLocale({
+      codexHome: path.join(root, '.codex'), installed: true, version,
+      installDirectory: install, running: false, platform: 'win32',
+    })
+    expect(status.chineseResources.available).toBe(false)
+    expect(status.chineseResources.inferredFromVersion).toBeUndefined()
+    expect(shouldDefaultToCodexDesktopChineseRuntimePatch(status)).toBe(false)
+  })
+
+  it('does not assume Chinese for a Codex that is not installed', () => {
+    const status = inspectCodexDesktopLocale({
+      codexHome: path.join(os.tmpdir(), 'xingmang-codex-locale-absent', '.codex'), installed: false, version: '26.1212.4238.0',
+      installDirectory: null, running: false, platform: 'win32',
+    })
+    expect(status.chineseResources.available).toBe(false)
+  })
+
+  it('reads the Chinese-shipping cutoff from the first two parts of both version styles', () => {
+    expect(codexDesktopShipsChineseByVersion('26.1201.5006.0')).toBe(true)
+    expect(codexDesktopShipsChineseByVersion(' 26.1212.41427 ')).toBe(true)
+    expect(codexDesktopShipsChineseByVersion('27.101')).toBe(true)
+    expect(codexDesktopShipsChineseByVersion('26.1123.13983.0')).toBe(false)
+    expect(codexDesktopShipsChineseByVersion('26.930.21537')).toBe(false)
+    expect(codexDesktopShipsChineseByVersion('25.1231.1.0')).toBe(false)
+    expect(codexDesktopShipsChineseByVersion('26.1212.4238.0.1')).toBe(false)
+    expect(codexDesktopShipsChineseByVersion('')).toBe(false)
+    expect(codexDesktopShipsChineseByVersion(null)).toBe(false)
+    expect(codexDesktopShipsChineseByVersion(undefined)).toBe(false)
   })
 
   it('keeps requiring the Chromium locale pack on Windows', () => {

@@ -21,6 +21,32 @@ export interface CodexDesktopChineseResources {
   menuLocale: boolean
   pakLocale: boolean
   resourceRoot: string | null
+  /**
+   * 文件里没认出中文，是按版本号当它有的（codexDesktopShipsChineseByVersion）。缺省 = 认出来了或者没有。
+   */
+  inferredFromVersion?: boolean
+}
+
+/**
+ * 26.1201 起中文挪进了 webview.asar，之前每一种排法这里都认得；那以后的每一版也都带着简体中文（26.1212 的 Windows
+ * 版换成新外壳，中文三样照旧在老地方，2026-12-15 在客户机上拆包核过）。
+ */
+const chineseShippedSince = { year: 26, monthDay: 1201 }
+
+/**
+ * 这一版 Codex 是不是本来就带简体中文。OpenAI 每次挪中文文件的位置（26.1201 那次就是），旧的认法就认不出，
+ * 0.2.26 因此对已经是最新版的客户说「缺少中文资源，请更新」，中文补丁也不打。这一版及以后认不出时照有中文办：
+ * 补丁照打、「启用中文界面」照常能点；真没有时补丁换不出中文，打开以后照旧说「未确认中文界面生效」，
+ * 客户点「启用中文界面」重试，不会叫他去更新一个已经是最新的版本。版本号是「年.月日.…」，Windows 四段、Mac 三段，
+ * 只看前两段；认不出版本号的不算。
+ */
+export function codexDesktopShipsChineseByVersion(version: string | null | undefined): boolean {
+  const match = /^(\d{1,4})\.(\d{1,4})(?:\.\d{1,9}){0,2}$/.exec(typeof version === 'string' ? version.trim() : '')
+  if (!match) return false
+  const year = Number(match[1])
+  const monthDay = Number(match[2])
+  return year > chineseShippedSince.year
+    || (year === chineseShippedSince.year && monthDay >= chineseShippedSince.monthDay)
 }
 
 export interface CodexDesktopLocaleProbeInput {
@@ -365,7 +391,10 @@ export function inspectCodexDesktopLocale(
     safetyError = error instanceof Error ? error.message : 'Codex 配置路径安全检查失败'
   }
   const locale = safetyError ? { configuredLocale: null, error: safetyError } : configLocale(configPath)
-  const resources = input.installed ? detectChineseResources(input.installDirectory) : detectChineseResources(null)
+  const detected = input.installed ? detectChineseResources(input.installDirectory) : detectChineseResources(null)
+  const resources = input.installed && !detected.available && codexDesktopShipsChineseByVersion(input.version)
+    ? { ...detected, available: true, inferredFromVersion: true }
+    : detected
   return {
     ...base,
     configuredLocale: locale.configuredLocale,

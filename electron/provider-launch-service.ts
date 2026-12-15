@@ -784,9 +784,12 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
     )
   }
 
+  // 每个版本只记一次：首页、配置框、打开前都会查语言状态。
+  let inferredChineseLoggedFor: string | null = null
+
   async function inspectCodexDesktopLocale(): Promise<CodexDesktopLocaleStatus> {
     const desktop = await inspectCodexDesktop()
-    return inspectCodexDesktopLocaleStatus({
+    const status = inspectCodexDesktopLocaleStatus({
       codexHome: providerRoots.codexHome,
       installed: desktop.installed,
       version: desktop.version,
@@ -794,6 +797,14 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
       running: desktop.running,
       platform,
     })
+    // OpenAI 又挪了中文文件的位置：照有中文办（codexDesktopShipsChineseByVersion），日志里留一句，好知道该补认法了。
+    if (status.chineseResources.inferredFromVersion && desktop.version !== inferredChineseLoggedFor) {
+      inferredChineseLoggedFor = desktop.version
+      runtimeLog?.log('info', 'config', 'codex-desktop.locale.inferred', `Codex 桌面端 ${desktop.version ?? ''} 未认出中文资源文件，按版本当作自带中文`, {
+        version: desktop.version,
+      })
+    }
+    return status
   }
 
   function inspectCodexWorkspacePermissionsForService(): CodexWorkspacePermissionStatus {
