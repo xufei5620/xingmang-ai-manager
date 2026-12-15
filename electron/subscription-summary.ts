@@ -26,6 +26,8 @@ export interface UsableSubscription {
   lowRemaining: boolean
   /** 扣费偏好是「只用订阅」：到期或用完后不会转去扣余额。 */
   subscriptionOnly: boolean
+  /** 扣费偏好是「优先用余额」：先扣钱包，订阅只在钱包用完后、到期前才扣得到。缺省 = 不是。 */
+  walletFirst?: boolean
   /** 剩余额度下次恢复的时间；不限额、不会再恢复或读不到时为 null，缺省同 null。 */
   resetsAt?: string | null
 }
@@ -143,6 +145,7 @@ export function resolveUsableSubscription(
       expiringSoon: ends - now <= subscriptionExpiringDays * 86_400_000,
       lowRemaining: remainingUsd !== null && remainingUsd < subscriptionLowUsd,
       subscriptionOnly: preference === 'subscription_only',
+      ...(preference === 'wallet_first' ? { walletFirst: true } : {}),
       resetsAt: remainingUsd === null ? null : subscriptionResetAt(subscription, now),
     }
   }
