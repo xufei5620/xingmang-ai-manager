@@ -307,7 +307,10 @@ export function AccountRecharge({
     quoteRequest.invalidate()
     setQuote(null)
   }
-  const [purchase, setPurchase] = useState<(Plan & { renewing?: boolean }) | null>(null)
+  const [purchase, setPurchase] = useState<Plan | null>(null)
+  // 从「续费」点进来的，框的标题写「续费」。单独记：套餐列表重读后框里换成后台那份（followPlans），
+  // 原来记在套餐上的这一笔跟着丢了，标题变成「购买」（B33，接手 #2375）。
+  const [purchaseRenewing, setPurchaseRenewing] = useState(false)
   const [purchaseMethod, setPurchaseMethod] = useState('balance')
   const rechargeCardRef = useRef<HTMLDivElement>(null)
   // 框开着时后台改了这个套餐（价格、内容）或者下架了：框顶那条说清楚；下架了付款按钮灰着（N3）。
@@ -623,7 +626,8 @@ export function AccountRecharge({
     const short = balancePurchaseLine(balanceUsd, plan).short
     operation.clear()
     setPurchaseNotice(null)
-    setPurchase({ ...plan, renewing })
+    setPurchase(plan)
+    setPurchaseRenewing(renewing)
     setPurchaseMethod(purchaseMethodFor(plan, channels, short))
   }
   // 「去充值差额」只给能用余额买的套餐：历史账号的套餐都不能用余额买（后台不许用余额买的套餐同理），叫客户先充值
@@ -1186,7 +1190,7 @@ export function AccountRecharge({
       </Dialog>
       <Dialog
         open={Boolean(purchase)}
-        title={`${purchase?.renewing ? '续费' : '购买'}${purchase?.title ?? '订阅'}`}
+        title={`${purchaseRenewing ? '续费' : '购买'}${purchase?.title ?? '订阅'}`}
         onClose={() => setPurchase(null)}
         busy={operation.busy === 'subscribe'}
         footer={
