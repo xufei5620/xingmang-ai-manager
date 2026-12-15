@@ -17,7 +17,7 @@ export function registerAiLibraryHandlers(ctx: IpcHandlerContext): void {
     const query = parseAiLibraryListInput(input)
     const session = accountService.getSessionState()
     const userId = session.authenticated ? session.account?.userId : undefined
-    if (!userId) throw new Error('请先登录星芒账号')
+    if (!userId) throw new Error('请先登录账号')
     if (options.accountAssets) return options.accountAssets.listLibrary(userId, query)
     // 没接画布项目的那一层（测试、预览）：只有 AI 作品文件夹，按项目看的那一种列不了。
     const { canvasProjectId, ...global } = query
@@ -29,7 +29,7 @@ export function registerAiLibraryHandlers(ctx: IpcHandlerContext): void {
     const parsed = parseCanvasProjectImageInput(input)
     const session = accountService.getSessionState()
     const userId = session.authenticated ? session.account?.userId : undefined
-    if (!userId) throw new Error('请先登录星芒账号')
+    if (!userId) throw new Error('请先登录账号')
     return options.addImageToCanvasProject(userId, parsed)
   })
   registerTrustedHandler('canvas:add-project-media', (_event, input: unknown) => {
@@ -37,7 +37,7 @@ export function registerAiLibraryHandlers(ctx: IpcHandlerContext): void {
     const parsed = parseCanvasProjectMediaInput(input)
     const session = accountService.getSessionState()
     const userId = session.authenticated ? session.account?.userId : undefined
-    if (!userId) throw new Error('请先登录星芒账号')
+    if (!userId) throw new Error('请先登录账号')
     return options.addMediaToCanvasProject(userId, parsed)
   })
   registerTrustedHandler('canvas:open-video-project', (_event, input: unknown) => {
@@ -45,7 +45,7 @@ export function registerAiLibraryHandlers(ctx: IpcHandlerContext): void {
     const parsed = parseOpenVideoProjectInCanvasInput(input)
     const session = accountService.getSessionState()
     const userId = session.authenticated ? session.account?.userId : undefined
-    if (!userId) throw new Error('请先登录星芒账号')
+    if (!userId) throw new Error('请先登录账号')
     return options.openVideoProjectInCanvas(userId, parsed)
   })
 }

@@ -104,7 +104,7 @@ export function VideoStudioPage({ bridge, accountScope, site, access, active = t
     if (!visible) return null
     return <section className="v2-page video-studio" data-page-id="video" data-testid="page-video">
       {access === 'guest'
-        ? <Empty icon={Clapperboard} title="登录后可用" description="生成视频将使用星芒账号的额度，请先登录。" action={onLogin && <Button variant="primary" onClick={onLogin} testId="video-login">登录</Button>} testId="video-guest" />
+        ? <Empty icon={Clapperboard} title="登录后可用" description="生成视频将使用账号额度，请先登录。" action={onLogin && <Button variant="primary" onClick={onLogin} testId="video-login">登录</Button>} testId="video-guest" />
         : access === 'suspended'
           // yoyo 2026-10-28 批的字（「停用改」）。
           ? <Empty icon={Clapperboard} title="视频剪辑暂时停用" description="您的工程均已保留，修复后将自动恢复。" testId="video-suspended" />

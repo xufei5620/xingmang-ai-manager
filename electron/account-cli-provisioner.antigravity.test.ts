@@ -296,7 +296,7 @@ describe('resolveAntigravityManagedKey', () => {
     session.authenticated = false
     const lister = modelService(async () => models)
 
-    await expect(resolveAntigravityManagedKey(service, lister, memoryStore())).rejects.toThrow('请先登录星芒账号')
+    await expect(resolveAntigravityManagedKey(service, lister, memoryStore())).rejects.toThrow('请先登录账号')
     expect(provisionCliKey).not.toHaveBeenCalled()
   })
 
@@ -309,7 +309,7 @@ describe('resolveAntigravityManagedKey', () => {
     const store = memoryStore()
     const lister = modelService(async () => models)
 
-    await expect(resolveAntigravityManagedKey(service, lister, store)).rejects.toThrow('星芒账号已切换')
+    await expect(resolveAntigravityManagedKey(service, lister, store)).rejects.toThrow('账号已切换')
     expect(store.save).not.toHaveBeenCalled()
     expect(lister.fetchAvailableModels).not.toHaveBeenCalled()
   })

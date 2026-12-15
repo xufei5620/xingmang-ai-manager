@@ -260,7 +260,7 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:reveal-key', (_event, id: unknown) => revealAccountKeySecret(id))
   registerTrustedHandler('account:list-key-models', async (_event, id: unknown) => {
     const userId = accountService.getSessionState().account?.userId
-    if (!userId) throw new Error('请先登录星芒账号')
+    if (!userId) throw new Error('请先登录账号')
     const keyId = parseAccountRevokeKeyId(id)
     const apiKey = await revealAccountKeySecret(keyId, userId)
     assertAccountSessionUser(userId)
@@ -272,7 +272,7 @@ export function registerAccountKeyHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('account:configure-cli-with-key', async (_event, input: unknown) => {
     const parsed = parseAccountKeyCliConfigurationInput(input)
     const userId = accountService.getSessionState().account?.userId
-    if (!userId) throw new Error('请先登录星芒账号')
+    if (!userId) throw new Error('请先登录账号')
     const apiKey = await revealAccountKeySecret(parsed.keyId, userId)
     // 取明文、查型号、备份都要等一会儿，客户可能在这中间撤销了这把（KEY-03）：每一步之后、真写之前都再看一眼。
     const assertKeyStillUsable = () => {

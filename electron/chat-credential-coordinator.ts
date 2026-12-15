@@ -39,7 +39,7 @@ export interface ChatCredentialCoordinator {
 
 class ChatAccountChangedError extends Error {
   constructor() {
-    super('星芒账号已切换，已停止本次 AI聊天初始化')
+    super('账号已切换，已停止本次 AI 聊天初始化')
     this.name = 'ChatAccountChangedError'
   }
 }
@@ -62,7 +62,7 @@ function sessionRevision(accountService: Pick<RelayBackendClient, 'getSessionRev
 function authenticatedSession(accountService: ChatAccountService): { userId: number; revision: number } {
   const session = accountService.getSessionState()
   const userId = session.account?.userId
-  if (!session.authenticated || !userId) throw new Error('请先登录星芒账号')
+  if (!session.authenticated || !userId) throw new Error('请先登录账号')
   return { userId, revision: sessionRevision(accountService) }
 }
 
