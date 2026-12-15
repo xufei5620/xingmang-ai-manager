@@ -118,7 +118,7 @@ import { createCanvasWindowController } from './canvas-window'
 import { resolveCodexHomeContext } from './codex-home'
 import { runCodexContextLimitsMigration } from './codex-config-migration'
 import { runClaudeDesktopModelRepair } from './claude-desktop-model-repair'
-import { claudeDesktopModelTopUpStartupDelayMs } from './claude-desktop-model-topup'
+import { claudeDesktopStartupWorkDelayMs } from './claude-desktop-model-check'
 import { findExecutable, isTrustedHighIntegrityExecutable, trustedCommandEnvironment } from './command-runner'
 import { CodexExtensionService, isCodexCliInstalled, sumSkillImportLeftoverSweeps } from './codex-extensions'
 import { CodexSessionsService } from './codex-sessions'
@@ -1372,6 +1372,12 @@ if (!hasSingleInstanceLock) {
       if (!main || main.isDestroyed() || main.webContents.isDestroyed()) return
       main.webContents.send(ipcEventChannels.onAntigravitySettingsFollowed, undefined)
     }
+    // 开机核完 Claude Desktop 的型号菜单有话要说、或者拿掉了停用的型号：界面只重读客户端那一栏（不强制重新盘点）。
+    function notifyExternalClientsChanged(): void {
+      const main = managedMainWindow
+      if (!main || main.isDestroyed() || main.webContents.isDestroyed()) return
+      main.webContents.send(ipcEventChannels.onExternalClientsChanged, undefined)
+    }
     let readCurrentManagedCliKeys: () => Promise<readonly StoredManagedCliKey[]> = async () => []
     let readOtherManagedCliKeyAccounts: () => Promise<readonly { owner: string; keys: readonly StoredManagedCliKey[] }[]> = async () => []
     let readBillingAccountScope: () => string = () => 'xm-account:guest'
@@ -1428,6 +1434,7 @@ if (!hasSingleInstanceLock) {
       // 改完界面重读设置和配置：首页的线路标签、重开提示都在那里面。
       onToolRouteFollowed: () => notifyRelayRouteChanged(),
       onAntigravityFollowed: () => notifyAntigravitySettingsFollowed(),
+      onExternalClientsChanged: () => notifyExternalClientsChanged(),
       onCodexPayloadRestart: () => notifyCodexPayload('codexPayloadSwitched', String(Date.now())),
       codexPayloadNotice: () => codexPayloadNotices.current(),
       windowsExecutionMode: windowsCliExecutionMode,
@@ -2676,14 +2683,15 @@ if (!hasSingleInstanceLock) {
     void startupQuiet.whenOver().then(() => systemService.reclaimRetiredToolIntegrations?.()).catch(() => undefined)
     // 卸了星芒再装回来：卸载时收回的做完提醒、防睡和状态栏，按卸载时留下的记录补回。没登录的也补。
     void startupQuiet.whenOver().then(() => systemService.restoreCliHooksRemovedByUninstall?.()).catch(() => undefined)
-    // Claude Desktop 的型号菜单只在客户保存配置时试过再写。开机不再替他补新型号：那要拿当前账号的密钥一个个发消息试，
-    // 没人点就扣钱（yoyo 2026-12-14「只停开机那条」）。
+    // Claude Desktop 的型号菜单只在客户保存配置时试过再写。开机不再替他试新型号：那要拿当前账号的密钥一个个发消息试，
+    // 没人点就扣钱（yoyo 2026-12-14「只停开机那条」）。开机只读一次当前账号列着的型号（不扣钱）：停用的拿掉，有新上的
+    // 首页提示保存一次（0.2.27 复查 L1，external-client-route-service.ts 的 checkClaudeDesktopModels）。
     // Claude Desktop 的 Cowork 工作区（约 1.3 GB）国内从它官网下不动：开机检测跑完再等一会儿，替已经装着的从星芒
     // 下载站放好（external-client-route-service.ts 的 seedClaudeDesktopWorkspace）。放过的、盘不够的不下；下载站只给
-    // 确认有余额的账号下（yoyo 2026-12-13），所以等登录恢复完再看。
+    // 确认有余额的账号下（yoyo 2026-12-13），所以等登录恢复完再看。两件都要读 Claude Desktop 的配置、联网，排在一起。
     void startupQuiet.whenOver().then(() => accountSessionReady).then(() => new Promise<void>((resolve) => {
-      setTimeout(resolve, claudeDesktopModelTopUpStartupDelayMs).unref()
-    })).then(() => systemService.seedClaudeDesktopWorkspace?.()).catch(() => undefined)
+      setTimeout(resolve, claudeDesktopStartupWorkDelayMs).unref()
+    })).then(() => systemService.checkClaudeDesktopModels?.()).then(() => systemService.seedClaudeDesktopWorkspace?.()).catch(() => undefined)
     // 启动画面最多为账号恢复等 3 秒，明确断网就不等（yoyo 2026-09-22 拍板）。
     const accountStartupGate = createAccountStartupGate({
       settled: accountSessionReady,

@@ -1637,6 +1637,18 @@ describe('renderer-v2 home missing runtime guidance on macOS', () => {
         expect(markup).not.toContain('Claude Desktop 已被 CC Switch 接管')
       })
 
+      // 0.2.27 复查 L1：开机核出型号菜单该重新保存一次，卡下面给「立即同步」。
+      it('offers a sync link when the model list is out of date', () => {
+        const owned = { ...desktop, configured: true, configurationSource: 'xingmang', ccSwitchProfile: undefined, modelsOutdated: true } as typeof desktop
+        const row = desktopRow(render({}, undefined, { externalClients: [owned], onSyncExternalModels: () => undefined }))
+        expect(row).toContain('可用模型已更新，模型列表尚未同步')
+        expect(buttonTag(row, 'tool-claudeDesktop-sync-models')).toContain('class="xm-tool-card-link"')
+        expect(row).toContain('>立即同步<')
+        expect(desktopRow(render({}, undefined, { externalClients: [owned] }))).not.toContain('立即同步')
+        const current = { ...owned, modelsOutdated: undefined } as typeof desktop
+        expect(desktopRow(render({}, undefined, { externalClients: [current], onSyncExternalModels: () => undefined }))).not.toContain('立即同步')
+      })
+
       it('does not call a profile the current account owns taken over', () => {
         const owned = { ...desktop, configured: true, configurationSource: 'xingmang' } as typeof desktop
         const markup = render({}, undefined, { externalClients: [owned], onSwitchExternalSource: () => undefined })
