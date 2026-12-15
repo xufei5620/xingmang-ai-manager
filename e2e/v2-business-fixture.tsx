@@ -927,13 +927,17 @@ function hubItems(provider: Parameters<V2Bridge['listProviderExtensions']>[0]) {
         : extra('grok', 'grokMcp')
   return items.filter((item) => !hubRemoved.has(`${provider}:${item.kind}:${item.id}`))
 }
+// claudeMcpUnread：Claude Code 的 ~/.claude.json 读坏了，连接照列、全局那层说不准有没有同名（看加连接时停下）。
+const claudeMcpUnreadScopes: Array<'user' | 'local'> = ['user', 'local']
 // 「插件」页读的列表；listProviderExtensions 先记一笔再交给它，用例数得出读了几次。
 function extensionList(provider: Parameters<V2Bridge['listProviderExtensions']>[0]) {
   return {
     provider,
     checkedAt: time,
     capabilities: {
-      mcp: { list: true, reason: null },
+      mcp: provider === 'claude' && query.has('claudeMcpUnread')
+        ? { list: true, reason: null, unreadScopes: claudeMcpUnreadScopes }
+        : { list: true, reason: null },
       skill: { list: true, reason: null },
       plugin: { list: true, reason: null },
     },

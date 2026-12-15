@@ -5,6 +5,7 @@ import fc from 'fast-check'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   antigravityConfigFilePath,
+  antigravityConfigMalformedMessage,
   antigravityConfigGatewayValues,
   buildAntigravityConfigBlocks,
   clearAntigravityConfigFile,
@@ -77,8 +78,14 @@ describe('parseAntigravityConfig and antigravityConfigGatewayValues', () => {
   it('reads no file as nothing, a byte order mark as nothing special, and refuses what is not one JSON object', () => {
     expect(parseAntigravityConfig(null)).toBeNull()
     expect(parseAntigravityConfig('\uFEFF{"a":1}')).toEqual({ a: 1 })
-    for (const content of ['', 'not json', '[]', 'null', '"text"', '{"a":']) {
-      expect(() => parseAntigravityConfig(content)).toThrow(/^无法读取 Antigravity 的设置$/)
+    for (const content of ['not json', '[]', 'null', '"text"', '{"a":']) {
+      expect(() => parseAntigravityConfig(content)).toThrow(/^Antigravity 的设置文件格式有误，星芒未做改动。请在 Antigravity 中重新保存一次设置后重试。$/)
+    }
+  })
+
+  it('reads an empty file, or one with only blanks or a byte order mark, as no file', () => {
+    for (const content of ['', '   ', '\r\n\t\n', '\uFEFF', '\uFEFF \n']) {
+      expect(parseAntigravityConfig(content)).toBeNull()
     }
   })
 
@@ -156,7 +163,12 @@ describe('planAntigravityConfigWrite', () => {
   })
 
   it('refuses a file it cannot read instead of writing over it', () => {
-    expect(() => planAntigravityConfigWrite('{ "plugins": ', environment)).toThrow('无法读取 Antigravity 的设置')
+    expect(() => planAntigravityConfigWrite('{ "plugins": ', environment)).toThrow(antigravityConfigMalformedMessage)
+  })
+
+  it('writes into an empty file as into no file', () => {
+    expect(JSON.parse(planAntigravityConfigWrite('\n', environment) ?? '')).toEqual(buildAntigravityConfigBlocks(environment))
+    expect(planAntigravityConfigClear(' ', managed)).toBeNull()
   })
 })
 
@@ -211,9 +223,20 @@ describe.runIf(process.platform !== 'win32')('the Antigravity config file on dis
     const home = homeDirectory()
     fs.mkdirSync(path.dirname(configPath(home)), { recursive: true })
     fs.writeFileSync(configPath(home), '{ "plugins": ')
-    await expect(writeAntigravityConfigFile(environment, { homeDirectory: home })).rejects.toThrow('无法读取 Antigravity 的设置')
-    await expect(clearAntigravityConfigFile({ homeDirectory: home }, managed)).rejects.toThrow('无法读取 Antigravity 的设置')
+    await expect(writeAntigravityConfigFile(environment, { homeDirectory: home })).rejects.toThrow(antigravityConfigMalformedMessage)
+    await expect(clearAntigravityConfigFile({ homeDirectory: home }, managed)).rejects.toThrow(antigravityConfigMalformedMessage)
     expect(fs.readFileSync(configPath(home), 'utf8')).toBe('{ "plugins": ')
+  })
+
+  it('writes the settings into an empty file, and clears nothing from it', async () => {
+    const home = homeDirectory()
+    fs.mkdirSync(path.dirname(configPath(home)), { recursive: true })
+    fs.writeFileSync(configPath(home), '')
+    await expect(readAntigravityConfigFile({ homeDirectory: home })).resolves.toEqual({})
+    await expect(clearAntigravityConfigFile({ homeDirectory: home }, managed)).resolves.toBe('unchanged')
+    expect(fs.readFileSync(configPath(home), 'utf8')).toBe('')
+    await expect(writeAntigravityConfigFile(environment, { homeDirectory: home })).resolves.toBe('written')
+    await expect(readAntigravityConfigFile({ homeDirectory: home })).resolves.toEqual(environment)
   })
 
   it('refuses a config file that is a link, and a folder on the way that is one, instead of writing where they point', async () => {

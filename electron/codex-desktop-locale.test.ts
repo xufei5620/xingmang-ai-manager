@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import * as asar from '@electron/asar'
 import * as TOML from '@iarna/toml'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   codexDesktopLocaleNeedsChange,
   inspectCodexDesktopLocale,
@@ -367,6 +367,68 @@ describe('Codex Desktop locale content', () => {
       installDirectory: install, running: false, platform: 'win32',
     })
     expect(status.chineseResources).toMatchObject({ available: false, frontendChunk: false, menuLocale: true, pakLocale: true })
+  })
+
+  // 复查 D6：每次点「打开」都要认一遍，3.9 MB 的目录头不该每次在主进程上同步重读。
+  describe('reading archive headers on the main process', () => {
+    afterEach(() => { vi.restoreAllMocks() })
+
+    function inspectSplit(install: string, root: string, onAsarHeaderTooLarge?: (archive: string, headerBytes: number, limit: number) => void) {
+      return inspectCodexDesktopLocale({
+        codexHome: path.join(root, '.codex'), installed: true, version: '26.1201.5006.0',
+        installDirectory: install, running: false, platform: 'win32', onAsarHeaderTooLarge,
+      })
+    }
+
+    it('reads an unchanged archive once and again only after Codex replaces it', async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-codex-locale-cache-'))
+      const { install } = await makeSplitWebviewInstall(root, 'win32', [
+        'webview/assets/locales/zh-CN.keys.4b3fe023b4a1cd76.568fc325f482a18b.json.codex-gzip',
+      ])
+      const webview = path.join(install, 'app', 'resources', 'webview.asar')
+      const opened = vi.spyOn(fs, 'openSync')
+      expect(inspectSplit(install, root).chineseResources.available).toBe(true)
+      const firstOpens = opened.mock.calls.filter(([file]) => file === webview).length
+      expect(firstOpens).toBe(1)
+
+      expect(inspectSplit(install, root).chineseResources.available).toBe(true)
+      expect(opened.mock.calls.filter(([file]) => file === webview)).toHaveLength(firstOpens)
+
+      // An update swaps the file: different size or time, so it is read again.
+      const replacement = path.join(root, 'replacement-source')
+      fs.mkdirSync(path.join(replacement, 'webview', 'assets', 'locales'), { recursive: true })
+      fs.writeFileSync(path.join(replacement, 'webview', 'index.html'), '', 'utf8')
+      fs.writeFileSync(path.join(replacement, 'webview', 'assets', 'locales', 'en-US.keys.0a1b.2c3d.json.codex-gzip'), '', 'utf8')
+      await asar.createPackage(replacement, webview)
+      const later = new Date(Date.now() + 60_000)
+      fs.utimesSync(webview, later, later)
+      expect(inspectSplit(install, root).chineseResources).toMatchObject({ available: false, frontendChunk: false })
+      expect(opened.mock.calls.filter(([file]) => file === webview)).toHaveLength(firstOpens + 1)
+    })
+
+    it('still treats an oversized header as no Chinese, and reports it once per file', async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-codex-locale-oversized-'))
+      const { install } = await makeSplitWebviewInstall(root, 'win32', [])
+      const webview = path.join(install, 'app', 'resources', 'webview.asar')
+      const prefix = Buffer.alloc(32)
+      prefix.writeUInt32LE(9 * 1024 * 1024, 12)
+      fs.writeFileSync(webview, prefix)
+      const reported = vi.fn()
+
+      expect(inspectSplit(install, root, reported).chineseResources).toMatchObject({ available: false, frontendChunk: false, menuLocale: true })
+      expect(reported).toHaveBeenCalledOnce()
+      expect(reported).toHaveBeenCalledWith(webview, 9 * 1024 * 1024, 8 * 1024 * 1024)
+
+      inspectSplit(install, root, reported)
+      expect(reported).toHaveBeenCalledOnce()
+
+      // A logger that throws must not turn into a failed detection.
+      const throwing = vi.fn(() => { throw new Error('log down') })
+      const later = new Date(Date.now() + 60_000)
+      fs.utimesSync(webview, later, later)
+      expect(inspectSplit(install, root, throwing).chineseResources.available).toBe(false)
+      expect(throwing).toHaveBeenCalledOnce()
+    })
   })
 
   it('keeps requiring the Chromium locale pack on Windows', () => {
