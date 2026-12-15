@@ -49,6 +49,12 @@ describe('resolveUsableSubscription', () => {
     expect(resolveUsableSubscription(self([subscription()], 'subscription_only'), options)?.subscriptionOnly).toBe(true)
   })
 
+  it('marks a wallet-first preference so the runway spends the wallet before the subscription (F4)', () => {
+    expect(resolveUsableSubscription(self([subscription()], 'wallet_first'), options)?.walletFirst).toBe(true)
+    expect(resolveUsableSubscription(self([subscription()], 'subscription_first'), options)?.walletFirst).toBeUndefined()
+    expect(resolveUsableSubscription(self([subscription()], 'subscription_only'), options)?.walletFirst).toBeUndefined()
+  })
+
   it('treats a zero total as an uncapped plan', () => {
     expect(resolveUsableSubscription(self([subscription({ amountTotal: 0, amountUsed: 123 })]), options)).toMatchObject({ remainingUsd: null, lowRemaining: false })
   })
