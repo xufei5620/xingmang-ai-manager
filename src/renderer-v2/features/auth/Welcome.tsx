@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react'
 import { ArrowUpRight, Clapperboard, KeyRound, MessageCircle, Moon, Sun, Zap } from 'lucide-react'
 import type { LegalDocumentKind } from '../../../../electron/ipc-contract'
+import type { PackageSite } from '../../../../electron/package-site'
 import { BrandIcon, Button, Logo } from '../../ui'
 import { welcomeOrbitItems } from '../../registry/tools'
 import type { WindowOs } from '../app/window-os'
 import { AuthWindow } from './AuthWindow'
+import { packageAccountCopy } from './package-accounts'
 import { WelcomeStarfield } from './WelcomeStarfield'
 import './auth.css'
 
@@ -22,6 +24,8 @@ export interface WelcomeProps {
   onThemeToggle?: () => void
   supportQrUrl?: string
   platform?: WindowOs
+  /** 哪一套包；缺省是星芒站那套。历史站那套的账号不能做视频，第三张小卡片不提视频剪辑。 */
+  packageSite?: PackageSite
 }
 
 /**
@@ -62,7 +66,8 @@ function useWindowActive(): boolean {
   return active
 }
 
-export function Welcome({ onLogin, onRegister, onSteps, onHelp, onLegal, reducedMotion = false, onReducedMotionChange, theme, onThemeToggle, supportQrUrl, platform }: WelcomeProps) {
+export function Welcome({ onLogin, onRegister, onSteps, onHelp, onLegal, reducedMotion = false, onReducedMotionChange, theme, onThemeToggle, supportQrUrl, platform, packageSite }: WelcomeProps) {
+  const video = packageAccountCopy(packageSite).video
   const [systemReduced, setSystemReduced] = useState(() => typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches)
   useEffect(() => {
     const media = matchMedia('(prefers-reduced-motion: reduce)')
@@ -105,7 +110,7 @@ export function Welcome({ onLogin, onRegister, onSteps, onHelp, onLegal, reduced
     <div className="auth-welcome-foot">
       <div className="auth-welcome-feature"><Zap size={16} aria-hidden="true" /><div><strong>无需输入命令</strong><p>一键完成安装，失败时自动还原。</p></div></div>
       <div className="auth-welcome-feature"><KeyRound size={16} aria-hidden="true" /><div><strong>一个账号就够</strong><p>每个工具的密钥自动配好，额度共用。</p></div></div>
-      <div className="auth-welcome-feature"><Clapperboard size={16} aria-hidden="true" /><div><strong>不止写代码</strong><p>聊天、出图、画布、视频剪辑，用的是同一个账号。</p></div></div>
+      <div className="auth-welcome-feature"><Clapperboard size={16} aria-hidden="true" /><div><strong>不止写代码</strong><p>{video ? '聊天、出图、画布、视频剪辑，用的是同一个账号。' : '聊天、出图、画布，用的是同一个账号。'}</p></div></div>
       <div className="auth-welcome-support" data-testid="welcome-support">{supportQrUrl ? <img src={supportQrUrl} alt="微信客服二维码" /> : <MessageCircle size={28} aria-hidden="true" />}<div><strong>安装遇到问题？联系客服</strong><p>微信扫码咨询，安装、充值到账等问题均可联系。</p><Button variant="ghost" size="xs" iconRight={ArrowUpRight} onClick={onHelp} testId="welcome-help">打开客服</Button></div></div>
     </div>
   </main></AuthWindow>

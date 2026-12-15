@@ -1609,6 +1609,16 @@ test('welcome tells people it does more than code in the third card', async () =
   } finally { await page.close() }
 })
 
+// 0.2.27 发版前复查 C4-39「历史欢迎去视频」（yoyo 12-14「这些都要放进0.2.27」）：历史站那套包的账号不能做视频，
+// 第三张小卡片不提视频剪辑；星芒站那套照旧。
+test('the history package welcome does not promise video editing in the third card', async () => {
+  const page = await open('scenario=welcome&packageSite=api')
+  try {
+    assert.deepEqual(await page.locator('.auth-welcome-feature strong').allInnerTexts(), ['无需输入命令', '一个账号就够', '不止写代码'])
+    assert.equal(await page.locator('.auth-welcome-feature').nth(2).locator('p').innerText(), '聊天、出图、画布，用的是同一个账号。')
+  } finally { await page.close() }
+})
+
 // 品牌和侧栏同一套（标志加「星芒 AI」字样），标志下面不再有一排和星轨重复的工具。
 test('welcome shows the sidebar brand without the row of tools under it', async () => {
   const page = await open('scenario=welcome')
