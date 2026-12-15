@@ -40,7 +40,7 @@ describe('plugins hub', () => {
   it('says why a family cannot be ticked in the approved words', () => {
     expect(hubChoiceNote({ state: 'installed', installs: [] }, 'claude')).toBe('已安装')
     expect(hubChoiceNote({ state: 'tool-missing' }, 'grok')).toBe('本机尚未安装 Grok CLI')
-    expect(hubChoiceNote({ state: 'vendor-only', vendor: 'claude' }, 'codex')).toBe('插件各家格式不通用，这一条只有 Claude 版')
+    expect(hubChoiceNote({ state: 'vendor-only', vendor: 'claude' }, 'codex')).toBe('插件格式因工具而异，此项仅提供 Claude 版本')
     expect(hubChoiceNote({ state: 'addable' }, 'codex')).toBeNull()
   })
 

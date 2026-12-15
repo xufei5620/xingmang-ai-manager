@@ -149,7 +149,7 @@ function Diagram({ kind }: { kind: TutorialIllustrationId }) {
       return <div className="tutorial-illustration-extensions">
         <div className="tutorial-illustration-row"><Package size={19} /><strong>插件</strong><Control>添加插件</Control><Marker>2</Marker></div>
         <div className="tutorial-illustration-options"><Marker>1</Marker><Control primary>Claude 官方</Control><Control>GPT 官方</Control></div>
-        <div className="tutorial-illustration-options"><span className="tutorial-illustration-muted">插件各家格式不通用</span></div>
+        <div className="tutorial-illustration-options"><span className="tutorial-illustration-muted">插件格式因工具而异</span></div>
       </div>
     case 'backup':
       return <div className="tutorial-illustration-backup">
