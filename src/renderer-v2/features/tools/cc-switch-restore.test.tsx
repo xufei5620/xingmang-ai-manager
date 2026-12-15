@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { CcSwitchExitFirstDialog, CcSwitchRestoredDialog, ccSwitchExitFirstText, needsCcSwitchExitFirst, remindsAfterCcSwitchRestore } from './cc-switch-restore'
+import { CcSwitchExitFirstDialog, CcSwitchRestoredDialog, ccSwitchExitFirstText, needsCcSwitchExitFirst, remindsAfterCcSwitchRestore, remindsAfterExternalCcSwitchRestore } from './cc-switch-restore'
 
 // yoyo 2026-12-13「CC四件全做」的「先退再恢复」：字照方案原文。
 describe('restoring a tool CC Switch took over', () => {
@@ -16,6 +16,21 @@ describe('restoring a tool CC Switch took over', () => {
     expect(remindsAfterCcSwitchRestore({ ccSwitchLeftover: 'provider' }, true)).toBe(false)
     expect(remindsAfterCcSwitchRestore({ ccSwitchLeftover: 'proxy' }, false)).toBe(false)
     expect(remindsAfterCcSwitchRestore(undefined, false)).toBe(false)
+  })
+
+  // 0.2.27 复查 L3：Claude Desktop「一键恢复」成了也弹同一个框，以前只有一闪而过的提示。
+  it('reminds after Claude Desktop is restored from the CC Switch profile', () => {
+    expect(remindsAfterExternalCcSwitchRestore({ ccSwitchProfile: true }, 'account', 'switched')).toBe(true)
+  })
+
+  it('does not remind when Claude Desktop was not on the CC Switch profile or was not restored yet', () => {
+    expect(remindsAfterExternalCcSwitchRestore({}, 'account', 'switched')).toBe(false)
+    expect(remindsAfterExternalCcSwitchRestore({ ccSwitchProfile: false }, 'account', 'switched')).toBe(false)
+    expect(remindsAfterExternalCcSwitchRestore(undefined, 'account', 'switched')).toBe(false)
+    // 要在配置框里重新保存一次的那一回还没恢复。
+    expect(remindsAfterExternalCcSwitchRestore({ ccSwitchProfile: true }, 'account', 'reconnect')).toBe(false)
+    expect(remindsAfterExternalCcSwitchRestore({ ccSwitchProfile: true }, 'account', undefined)).toBe(false)
+    expect(remindsAfterExternalCcSwitchRestore({ ccSwitchProfile: true }, 'official', 'switched')).toBe(false)
   })
 
   it('names the tool in the quit-first dialog and offers cancel or continue', () => {
