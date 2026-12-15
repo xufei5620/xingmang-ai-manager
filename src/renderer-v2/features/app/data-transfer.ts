@@ -157,13 +157,15 @@ export interface DataTransferImportOutcome {
 
 const deleteThenRetry = '请在「创作」中删除部分不需要的记录，再次点击「导入」。'
 
-// B29「迁移常用语计数」（yoyo 2026-12-15 批的字，批的是「只导常用语时」）：文件里没有对话时才说常用语。
-// 带着对话的文件照旧只说对话，说法跟以前一样。
-function phrasesImportMessage(phrases: PhraseImportCounts | undefined): string {
+// B29「迁移常用语计数」（yoyo 2026-12-15 批的字，批的是「只导常用语时」）：文件里没有对话时才说导了几条、是不是都已有。
+// 带着对话的文件照旧只说对话，只有存满了放不下的那句接在后面（「常用语满了也说」）。
+function phrasesImportMessage(phrases: PhraseImportCounts | undefined, withConversations: boolean): string {
   if (!phrases) return ''
   const { added, existing, skipped } = phrases
+  const notFitting = skipped ? `另有 ${skipped} 条常用语未导入，本机最多保存 ${MAX_CHAT_PHRASES} 条。请在聊天页整理后重试。` : ''
+  if (withConversations) return notFitting
   const allHere = existing && !added && !skipped ? '文件中的常用语均已存在于本机。' : ''
-  return `${added ? `已导入 ${added} 条常用语。` : ''}${skipped ? `另有 ${skipped} 条常用语未导入，本机最多保存 ${MAX_CHAT_PHRASES} 条。请在聊天页整理后重试。` : ''}${allHere}`
+  return `${added ? `已导入 ${added} 条常用语。` : ''}${notFitting}${allHere}`
 }
 
 function videosImportMessage(added: number, skipped: number): string {
@@ -225,7 +227,7 @@ export function dataTransferImportMessage(outcome: DataTransferImportOutcome): s
     return `${settingsChanged ? '设置已导入。' : ''}${instructionsNote}文件中的 ${joinWithAnd(parts)}需登录后再次点击「导入」。`
   }
   const rest = [
-    fileConversations ? '' : phrasesImportMessage(outcome.phrases),
+    phrasesImportMessage(outcome.phrases, fileConversations > 0),
     videosImportMessage(outcome.videosAdded ?? 0, outcome.videosSkipped ?? 0),
     worksImportMessage(outcome.works, outcome.canvasProjects),
     canvasProjectsImportMessage(outcome.canvasProjects, outcome.works),
