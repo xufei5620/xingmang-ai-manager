@@ -2164,6 +2164,8 @@ test('regenerating a video whose submission got no answer reuses its request id 
     await failed.getByRole('button', { name: '重新生成', exact: true }).click()
     await dialog.waitFor()
     assert.equal(await page.getByTestId('chat-confirm-unconfirmed').count(), 0)
+    // 会先接回那一单，确认框不说「会发起新的付费请求」，说清查到了不再扣费。
+    assert.equal(await dialog.locator('p').first().textContent(), '将先查询上次已提交的任务，查到即取回、不再扣费；查不到才会发起新的付费请求。此条及之后的回复将被替换。')
     await dialog.getByRole('button', { name: '重新生成', exact: true }).click()
     assert.equal(await nextCall(page, 'video-resume', 0), slow.requestId)
     assert.equal((await calls(page, 'video')).length, 2, 'asks for the old job first')

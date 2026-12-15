@@ -697,6 +697,19 @@ export function videoStudioUnconfirmedWarning(indexes: readonly number[], total:
   return `${subject}上次提交时未收到星芒的响应：费用可能已扣除，但片段无法取回。重新生成将再次计费，可能产生重复扣费。`
 }
 
+/**
+ * 这次要生成的里面，上一单没等到结果就失败了、还记着请求号的那几段：轮到它们时先拿请求号接回（useVideoStudio 的 runShot），
+ * 接得回来不再扣费。结果不明的那几段没有任务号、接不回来，照旧算再付一次（另有「可能多扣一次」那句）。
+ */
+export function videoStudioResumeCount(project: VideoStudioProject, ids: readonly string[]): number {
+  return project.shots.filter((shot) => ids.includes(shot.id) && shot.requestId && !shot.unconfirmed && !isVideoStudioShotBusy(shot)).length
+}
+
+/** 确认框末尾那句：有要先接回的才说。 */
+export function videoStudioResumeNote(count: number): string {
+  return count > 0 ? `其中 ${count} 段将先接回上次已提交的任务，接回成功不再扣费。` : ''
+}
+
 /** 能拼了：至少一个镜头，每个镜头都有片段、没有正在生成的。 */
 export function videoStudioReadyToCompose(project: VideoStudioProject): boolean {
   return project.shots.length > 0 && project.shots.every((shot) => shot.clip && !isVideoStudioShotBusy(shot))
