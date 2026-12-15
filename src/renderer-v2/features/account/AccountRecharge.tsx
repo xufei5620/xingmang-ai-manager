@@ -513,6 +513,9 @@ export function AccountRecharge({
           ? fresh.paymentMethods.find((item) => item.type === paymentMethod.type) ?? null
           : paymentMethod
         if (!activeMethod) throw new Error('当前支付方式暂不可用，请重新选择。')
+        // 页面摆着的这段时间后台可能调高了最低充值额：按刚读到的那份再核一遍，不再按旧额度下单（M4，接手 #2375）。
+        // 上面已经把新的一份换进页面，金额框下面同时写出这一句。
+        if (fresh) validateTopupAmount(value, Math.max(fresh.minTopup ?? 1, activeMethod.minTopup ?? 0))
         const freshOffer = fresh ? { discounts: fresh.discounts, creditMultiplier: fresh.creditMultiplier } : null
         const freshCredited = topupCreditedUsd(next.amount, fresh?.creditMultiplier ?? info.data?.creditMultiplier)
         const freshGift = fresh ? topupGift(next.amount, fresh) : null

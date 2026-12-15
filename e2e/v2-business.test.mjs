@@ -3732,6 +3732,24 @@ test('a default amount below the minimum says why recharging is unavailable', as
   }
 })
 
+// M4（接手 #2375）：页面摆着时后台把最低充值额调高了，按旧额度点「充值」以前照样下单；
+// 现在按点下去那一刻重读的那份再核一遍，金额不够就停下，不下单。
+test('a recharge below a minimum raised since the page loaded is stopped before ordering', async () => {
+  const page = await fixture('page=account&accountTab=recharge')
+  try {
+    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
+    await page.evaluate(() => window.raiseTopupMinimum())
+    await submitTopupDirectly(page)
+    await page.getByText('充值金额不能低于 20，请输入整数', { exact: true }).first().waitFor()
+    await page.locator('[data-testid="account-recharge-submit"]:not([aria-busy])').waitFor()
+    assert.deepEqual(await topupPaymentAmounts(page), [])
+    assert.equal(await page.getByRole('dialog', { name: '确认充值报价' }).count(), 0)
+    assert.equal(await page.getByText('等待支付结果', { exact: true }).count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
 test('changing the recharge channel invalidates the previous quote', async () => {
   const page = await fixture('page=account&multiPayment=1')
   try {
