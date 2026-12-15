@@ -11800,6 +11800,27 @@ test('an unreadable Node version still blocks the CLI install where the app cann
   } finally { await page.close() }
 })
 
+// 接手 #2375 的 B02：装好了、收尾那一轮检测没成，以前卡片写「安装失败：…，已还原」，点「重试」又装一遍。
+test('a tool that installed but whose last check failed is not called a failed install, and retry only checks again', async () => {
+  const page = await open('finalScanFail=1')
+  try {
+    const row = page.getByTestId('tool-row-grok')
+    await row.getByText('未安装').waitFor()
+    await page.getByTestId('tool-grok-primary').click()
+    const dialog = page.getByTestId('operation-error')
+    await dialog.waitFor()
+    await expect(page.getByTestId('operation-error-detail')).toHaveText('本地探针暂时不可用')
+    assert.equal(await row.getByText(/安装失败/).count(), 0)
+    const installs = () => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'installCli').length)
+    assert.equal(await installs(), 1)
+    await dialog.getByRole('button', { name: '重试', exact: true }).click()
+    await row.getByText('v2.0.0', { exact: false }).waitFor()
+    assert.equal(await installs(), 1)
+    assert.equal(await page.getByTestId('operation-error').count(), 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('a permission failure hands over the install directory instead of offering to elevate (A2)', async () => {
   const page = await open('installPermissionDenied=1')
   try {

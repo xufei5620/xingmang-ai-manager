@@ -115,6 +115,8 @@ export function useToolInstall(options: ToolInstallOptions) {
     let outcome: ToolInstallOutcome = 'installed'
     // 按钮没拦住、主进程查出来没登录或余额为 $0（install-account-gate.ts）：没装，也不算失败，任务结束后说一句、去登录或充值。
     const gated: { gate?: InstallAccountGate } = {}
+    // 装好了、收尾那一轮检测没成（接手 #2375 的 B02）：不当成安装失败往外抛，任务照装好结束，再单说检测没完成。
+    const finalScan: { failed?: boolean; cause?: unknown } = {}
     // 认不出来路的那份旁边另装一份（R1）是第一次装星芒自己的，不说成「已更新」。
     const updating = Boolean(current?.status.installed) && !isUnrecognizedInstall(current?.status)
     // 收尾必须留在同一个安装任务里。任务一结束工具行就回落到安装前的快照：
@@ -173,10 +175,11 @@ export function useToolInstall(options: ToolInstallOptions) {
       }
       finishing = true
       report(installedToolSyncLabel)
-      const keyWritten = await syncAfterToolInstalled(id)
+      const keyWritten = await syncAfterToolInstalled(id, finalScan)
       if (done) done.keyWritten = keyWritten
     }, { cancel: async () => preparing ? { cancelled: false, reason: '正在准备运行环境，此步骤无法取消；准备完成后将继续安装工具。' } : uninstalling || finishing ? { cancelled: false, reason: '此步骤已无法取消。' } : toolsApi.cancelInstall(id), notice: { updating, unfinished: () => outcome !== 'installed' } })
     if (gated.gate && mounted.current) onInstallGate(gated.gate)
+    if (finished && finalScan.failed && mounted.current) showFinalScanFailure(id, finalScan.cause)
     // run 返回 false 只有两种：用户取消了，或同一个工具已经有一次安装在跑。
     return finished ? outcome : 'skipped'
   }
@@ -235,7 +238,16 @@ export function useToolInstall(options: ToolInstallOptions) {
    * 装工具的入口都必须共用这一段，否则装完只提示「工具状态已更新」，首页还停在「未安装」、
    * Key 也没写（R-G3）。
    */
-  async function syncAfterToolInstalled(id: ToolId): Promise<boolean> {
+  /**
+   * 装好了、最后那一轮检测没成：以前整次安装当失败，卡片写「安装失败：检测未完成…，已还原」，点「重试」又装一遍。
+   * 现在错误框说检测没完成，「重试」只重新检测；卡片不留安装失败那一句（接手 #2375 的 B02）。
+   */
+  function showFinalScanFailure(id: ToolId, cause: unknown) {
+    const action = '检测工具'
+    setOperationError({ ...operationFailureFrom(cause, action), action, tool: id,
+      retry: () => { void toolbox.refresh(true).catch((next: unknown) => { if (mounted.current) showFinalScanFailure(id, next) }) } })
+  }
+  async function syncAfterToolInstalled(id: ToolId, scan: { failed?: boolean; cause?: unknown }): Promise<boolean> {
     let keyWritten = false
     // 装到一半退出登录或换了账号：这一轮只会被「账号已变化」拦下，失败那条路还会把
     // 欢迎页换成未登录的首页。不跑；再登录时那一轮会给装好的工具写 Key（#1097）。
@@ -246,7 +258,7 @@ export function useToolInstall(options: ToolInstallOptions) {
     // 以前「安装卸载」页装完走的是它自己的 bridge 调用，绕开了 toolsApi 那侧的作废，才补了这一刀；那一页拆掉了
     // （第 10 批），留着它不碍事：刷新「最近」只是多读一次，哪条安装入口以后再绕开 toolsApi 也不会漏。
     refreshRecent()
-    await toolbox.refresh(true)
+    await toolbox.refresh(true).catch((cause: unknown) => { scan.failed = true; scan.cause = cause })
     return keyWritten
   }
   async function installRuntime(runtime: 'node' | 'python' | 'git') {
