@@ -10,10 +10,15 @@ export interface PackageAccountCopy {
   accountSite: AccountSiteId
   /** 这套包能不能注册：只有星芒站那套能（历史站那套只登录，yoyo 2026-12-04「那就历史站还是只有登录吧」）。 */
   registration: boolean
+  /**
+   * 这套包的账号能不能做视频剪辑：历史账号没有视频模型（创作页对它是 unsupported），欢迎页就不提视频剪辑
+   * （C4-39「历史欢迎去视频」，yoyo 12-14「这些都要放进0.2.27」）。
+   */
+  video: boolean
 }
 
 export function packageAccountCopy(site: PackageSite | undefined): PackageAccountCopy {
   const accountSite = accountSiteFor(site)
-  return { accountSite, registration: accountSite === 'solov' }
+  return { accountSite, registration: accountSite === 'solov', video: accountSite === 'solov' }
 }
 
