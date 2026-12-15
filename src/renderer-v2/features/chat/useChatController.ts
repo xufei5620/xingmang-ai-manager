@@ -8,7 +8,7 @@ import { autosaveDelay, ChatStorageError, conversationLimitMessage, createHistor
 import { useLatestRequest } from '../../latest-request'
 import { aiImageDownloadMessages } from '../../../../electron/ai-image-download-messages'
 import { videoStudioErrorMessage } from '../video-studio/useVideoStudio'
-import { buildChatVideoRequest, chatVideoBilledNotice, chatVideoBusyMessage, chatVideoFailedMessage, chatVideoRetry, chatVideoSecondsFor, completeChatVideo, maxParallelChatVideos, pendingChatVideos, settleChatVideo, type ChatVideoProgress } from './video'
+import { buildChatVideoRequest, chatSavedOnlyNotice, chatVideoBilledNotice, chatVideoBusyMessage, chatVideoFailedMessage, chatVideoRetry, chatVideoSecondsFor, chatVideoUnsavedMessage, completeChatVideo, maxParallelChatVideos, pendingChatVideos, settleChatVideo, type ChatVideoProgress } from './video'
 import { useOnlineStatus } from '../shell/useOnlineStatus'
 import { applySharedImageSettings, fitImageOptions, readSharedImageSettings, sharedImageSettingsOf, subscribeSharedImageSettings, writeSharedImageSettings } from './image-settings'
 import { isWindowInFront } from '../tools/install-notice'
@@ -43,6 +43,12 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
   // 只有几段对话读不出来时其余照常读写，说一句就行（D40）；整份读不出来的走下面那条红条。
   const [notice, setNotice] = useState(initial.unreadable ? unreadableConversationsNotice(initial.unreadable) : '')
   const [storageError, setStorageError] = useState(initial.warning ? `${initial.warning}。当前对话内容不会保存，关闭软件后将丢失。` : '')
+  // 交视频之前没存下、这一单没交（submitVideo）：横条换成 chatVideoUnsavedMessage、配「仅重试保存」，
+  // 之后自动保存再失败也还是这一句，存下了才放下。ref 给自动保存那一路的回调读。
+  const [videoSaveBlocked, setVideoSaveBlocked] = useState(false)
+  const videoSaveBlockedRef = useRef(false)
+  const [retryingSave, setRetryingSave] = useState(false)
+  const retryingSaveRef = useRef(false)
   const [attaching, setAttaching] = useState(false)
   // 尺寸框下那句规矩等客户离开尺寸框、或者点了发送才露出来，免得一边打字它一边跳；填对了就收起（表单 F5）。
   const [sizeRuleRevealed, setSizeRuleRevealed] = useState(false)
@@ -240,8 +246,30 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
       if (alive.current) void refreshActions.current.refreshGroups()
     }, 0)
   }
-  // 付了钱的片段、等着的请求号都马上存，不等自动保存攒那一会儿。存失败了窗口里的内容还在，红条由自动保存那一路报。
-  const saveNow = (): Promise<void> => persist.current ? writer.save(stateRef.current).then(() => undefined, () => undefined) : Promise.resolve()
+  // 付了钱的片段、等着的请求号都马上存，不等自动保存攒那一会儿。存失败了窗口里的内容还在，红条由自动保存那一路报；
+  // 交视频的那一次看结果，没存下就不交（submitVideo）。历史记录整份读不出来（不存盘）时照旧算存好，那条红条早就在了。
+  const saveNow = (): Promise<boolean> => persist.current ? writer.save(stateRef.current).then(() => true, () => false) : Promise.resolve(true)
+  const blockVideoSave = (blocked: boolean) => {
+    videoSaveBlockedRef.current = blocked
+    setVideoSaveBlocked(blocked)
+  }
+  const saveFailedMessage = (reason: unknown) => videoSaveBlockedRef.current ? chatVideoUnsavedMessage : `${reason instanceof ChatStorageError ? reason.message : '聊天记录未能保存到本机'}。当前内容仍保留在窗口中，请勿关闭窗口。`
+  // 横条上的「仅重试保存」：只存一遍，不替客户把没交的那一单交出去，要生成还是由客户自己再点、再确认。
+  const retrySave = async () => {
+    if (retryingSaveRef.current || !persist.current) return
+    const owner = epoch.capture()
+    retryingSaveRef.current = true
+    setRetryingSave(true)
+    const saved = await saveNow()
+    retryingSaveRef.current = false
+    if (!alive.current) return
+    setRetryingSave(false)
+    if (!owner()) return
+    if (!saved) { setStorageError(saveFailedMessage(undefined)); return }
+    blockVideoSave(false)
+    setStorageError('')
+    setNotice(chatSavedOnlyNotice)
+  }
   const endVideoRun = (requestId: string, run: VideoRun) => {
     if (videoRuns.current.get(requestId) !== run) return
     videoRuns.current.delete(requestId)
@@ -299,11 +327,14 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
     const owner = epoch.capture()
     const run: VideoRun = { phase: 'saving' }
     videoRuns.current.set(input.requestId, run)
-    await saveNow()
+    const saved = await saveNow()
     if (!alive.current || !owner() || videoRuns.current.get(input.requestId) !== run) return
-    if (run.stopRequested) {
+    // 没存下就不交：交了以后关掉软件，请求号没落盘，这一段接不回来、钱白花。这一条照「已停止」收起，
+    // 客户重试保存以后自己点「重新生成」再确认一次。
+    if (run.stopRequested || !saved) {
       settleVideo(input.requestId, (message) => settleChatVideo(message))
       endVideoRun(input.requestId, run)
+      if (!saved) { blockVideoSave(true); setStorageError(chatVideoUnsavedMessage) }
       return
     }
     run.phase = 'submitted'
@@ -383,8 +414,8 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
     unsavedSince.current = since
     const timer = window.setTimeout(() => {
       unsavedSince.current = null
-      writer.save(stateRef.current).then(() => { if (alive.current) setStorageError('') }, (reason: unknown) => {
-        if (alive.current) setStorageError(`${reason instanceof ChatStorageError ? reason.message : '聊天记录未能保存到本机'}。当前内容仍保留在窗口中，请勿关闭窗口。`)
+      writer.save(stateRef.current).then(() => { if (alive.current) { blockVideoSave(false); setStorageError('') } }, (reason: unknown) => {
+        if (alive.current) setStorageError(saveFailedMessage(reason))
       })
     }, autosaveDelay(since, now))
     return () => window.clearTimeout(timer)
@@ -668,7 +699,7 @@ export function useChatController(api: ChatApi, scope: string, initial: LoadedCh
   const deleteFrom = (id: string) => { if (!isGenerating(activeConversation(stateRef.current))) updateActive((item) => { const index = item.messages.findIndex((message) => message.id === id); return index < 0 ? item : { ...item, messages: item.messages.slice(0, index) } }) }
   // 以前的记录没读出来：这一回不往本机写，免得空记录盖掉原文件；页面上给「重新读取」。
   const historyUnreadable = Boolean(initial.warning)
-  return { site, attaching, sizeRule, sizeRuleRevealed, revealSizeRule: () => setSizeRuleRevealed(true), pickImages, pasteImage, reuseImage, animateImage, removeImage, videoProgress, imageDownloads, retryImageDownload, state, conversation, groups, groupsLoaded, groupLoading, groupError, preparations, error, notice, storageError, historyUnreadable, setError, setNotice, changeSettings, selectModel, selectMode, refreshGroups, refreshModels, refreshOnInteraction, newConversation, continueInNew, retryOfflineSend, clearAllConversations, dismissLengthNotice, openConversation, removeConversation, renameConversation: renameSavedConversation, pinConversation, clearConversation, deleteFrom, send, stop, setDraft: (draft: string) => updateActive((item) => ({ ...item, draft })), updateConversation: updateActive, pickFiles, removeFile, savePhrase, removePhrase }
+  return { site, attaching, sizeRule, sizeRuleRevealed, revealSizeRule: () => setSizeRuleRevealed(true), pickImages, pasteImage, reuseImage, animateImage, removeImage, videoProgress, imageDownloads, retryImageDownload, state, conversation, groups, groupsLoaded, groupLoading, groupError, preparations, error, notice, storageError, historyUnreadable, videoSaveBlocked, retryingSave, retrySave, setError, setNotice, changeSettings, selectModel, selectMode, refreshGroups, refreshModels, refreshOnInteraction, newConversation, continueInNew, retryOfflineSend, clearAllConversations, dismissLengthNotice, openConversation, removeConversation, renameConversation: renameSavedConversation, pinConversation, clearConversation, deleteFrom, send, stop, setDraft: (draft: string) => updateActive((item) => ({ ...item, draft })), updateConversation: updateActive, pickFiles, removeFile, savePhrase, removePhrase }
 }
 
 function normalizeModel(settings: ChatSettings): ChatSettings {

@@ -7531,16 +7531,18 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(service.launchProvider).toHaveBeenCalledWith('codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
     })
 
-    it('falls back to the latest one in the folder when the record is gone or elsewhere', async () => {
+    // #2375 R8：以前核对不上就退回按目录接最近一条，接上的不是点的那条。
+    it('opens nothing instead of the latest one in the folder when the record is gone or elsewhere', async () => {
       const { service, providerSessionsService } = register()
       const handler = electronMocks.handlers.get('cli:launch')!
       providerSessionsService.resolveResumeTarget.mockRejectedValueOnce(new Error('未找到这条记录'))
-      await handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
-      expect(service.launchProvider).toHaveBeenLastCalledWith('codex', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b'))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\other'), sessionId: '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b' })
-      await handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
-      expect(service.launchProvider).toHaveBeenLastCalledWith('codex', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'codex', nativeFolder('C:\\projects\\demo'), 'resumeLast', 'codex:0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b'))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
+      expect(service.launchProvider).not.toHaveBeenCalled()
     })
 
     it('rejects a record id for another tool, a new conversation or a malformed id', () => {
@@ -7576,24 +7578,26 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(service.launchProvider).toHaveBeenLastCalledWith('grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b')
     })
 
-    it('falls back to the latest one in the folder when the record is gone, elsewhere or has no usable id', async () => {
+    // #2375 R8：读记录的报错（里面可能有本机路径）不交给界面，换成同一句。
+    it('opens nothing instead of the latest one in the folder when the record is gone, elsewhere or has no usable id', async () => {
       const { service, providerSessionsService } = register()
       const handler = electronMocks.handlers.get('cli:launch')!
-      providerSessionsService.resolveResumeTarget.mockRejectedValueOnce(new Error('未找到 claude 会话'))
-      await handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('claude', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      providerSessionsService.resolveResumeTarget.mockRejectedValueOnce(new Error('未找到 claude 会话：C:\\Users\\demo\\.claude'))
+      await expect(handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord))
+        .rejects.toThrow(/^未能找到所选对话，请重新加载后重试。$/)
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\other'), sessionId: '6b1f3c2a-0d4e-4f5a-9b8c-7d6e5f4a3b2c' })
-      await handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('claude', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'claude', nativeFolder('C:\\projects\\demo'), 'resumeLast', claudeRecord))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: nativeFolder('C:\\projects\\demo'), sessionId: null })
-      await handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('grok', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
 
       providerSessionsService.resolveResumeTarget.mockResolvedValueOnce({ workspace: '', sessionId: '0199a3c2-7b1e-7d40-9f5a-2c3d4e5f6a7b' })
-      await handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord)
-      expect(service.launchProvider).toHaveBeenLastCalledWith('grok', nativeFolder('C:\\projects\\demo'), 'resumeLast')
+      await expect(handler(trustedEvent(), 'grok', nativeFolder('C:\\projects\\demo'), 'resumeLast', grokRecord))
+        .rejects.toThrow('未能找到所选对话，请重新加载后重试。')
+      expect(service.launchProvider).not.toHaveBeenCalled()
     })
 
     it('rejects a record of another tool or a record id that is not the record hash', () => {
@@ -9625,6 +9629,35 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(chatKeyStore.removeByKeyId).toHaveBeenCalledWith(101, 42)
       expect(chatKeyStore.removeByKeyId).not.toHaveBeenCalledWith(202, 42)
       expect(accountService.getSessionState).toHaveBeenCalledOnce()
+    })
+
+    // KEY-02：只改额度、到期时间时工具用的还是这一把，本机工具密钥记录里那条不能清，不然密钥页的「在用」标记就没了。
+    it.each([
+      ['keeps the tool key record when only the limits change', 'managed-codex-key', 'codex-pro', false],
+      ['drops the tool key record when the group changes', 'managed-codex-key', 'codex-max', true],
+      ['drops the tool key record when the name changes', 'renamed-key', 'codex-pro', true],
+    ] as const)('%s', async (_name, name, group, dropped) => {
+      const accountService = accountServiceStub()
+      vi.mocked(accountService.getSessionState).mockReturnValue({
+        authenticated: true,
+        account: { userId: 42, username: 'tester', group: 'default', role: 1, quota: 1_000, usedQuota: 0 },
+      })
+      vi.mocked(accountService.updateKey).mockResolvedValue(undefined)
+      const managedCliKeys: NonNullable<Parameters<typeof registerIpcHandlers>[0]['managedCliKeys']> = {
+        read: vi.fn(async () => [{ id: 7, provider: 'codex' as const, group: 'codex-pro', name: 'managed-codex-key', key: 'sk-cached-secret' }]),
+        save: vi.fn(async () => undefined),
+        remove: vi.fn(async () => undefined),
+      }
+      const chatKeyStore = { removeByKeyId: vi.fn(async () => undefined) }
+      register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, managedCliKeys, { chatKeyStore })
+
+      await expect(electronMocks.handlers.get('account:update-key')!(trustedEvent(), {
+        id: 7, name, group, remainQuota: 500, unlimitedQuota: false, expiredTime: -1,
+      })).resolves.toBeUndefined()
+
+      if (dropped) expect(managedCliKeys.remove).toHaveBeenCalledWith(42, 7)
+      else expect(managedCliKeys.remove).not.toHaveBeenCalled()
+      expect(chatKeyStore.removeByKeyId).toHaveBeenCalledWith(42, 7)
     })
 
     it('keeps a successful remote update successful when one local cache cannot be cleared', async () => {

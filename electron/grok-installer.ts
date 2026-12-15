@@ -105,6 +105,11 @@ export interface InstallDownloadedGrokOptions {
   applyWindowsAcl?: ApplyWindowsAcl
   verifyBinary?: typeof verifyOfficialNativeCliFile
   fileOperations?: GrokFileOperations
+  /**
+   * Runs once all three files are in place, inside the same transaction: if it
+   * throws, the previous grok.exe, agent.exe and version.json are put back.
+   */
+  verifyInstalled?: (installed: InstalledGrokBinary) => Promise<void>
 }
 
 export interface GrokFileOperations {
@@ -660,6 +665,7 @@ async function commitManagedReplacements(
   replacements: StagedManagedReplacement[],
   transactionDirectory: string,
   operations: GrokFileOperations,
+  verifyInstalled: () => Promise<void>,
 ): Promise<void> {
   let preserveTransaction = false
   try {
@@ -681,6 +687,8 @@ async function commitManagedReplacements(
       replacement.installed = true
     }
     for (const replacement of replacements) await replacement.validateInstalled()
+    // 装好的这份认不出来、版本对不上，跟写坏了一样退回原来那三个文件，不留一个跑不起来的新版。
+    await verifyInstalled()
   } catch (error) {
     const rollbackErrors: string[] = []
     for (const replacement of [...replacements].reverse()) {
@@ -791,6 +799,9 @@ export async function installDownloadedGrokBinary(
       replacements,
       transactionDirectory,
       options.fileOperations ?? fs.promises,
+      async () => {
+        await options.verifyInstalled?.({ version: download.version, executablePath, agentPath, installDirectory })
+      },
     )
   } catch (error) {
     preserveTransaction = error instanceof GrokRollbackError && error.preserveTransaction

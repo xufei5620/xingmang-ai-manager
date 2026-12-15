@@ -164,7 +164,8 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
   const composing = studio.composeState.phase !== 'idle'
   const missing = shots.filter((shot) => !shot.clip).length
   const quotaAction = /余额|额度/.test(studio.error) && onOpenAccount
-  const folderAction = /作品库|AI 作品文件夹/.test(studio.notice)
+  // 说了东西存到哪儿的才挂「打开文件夹」（成片存好了那两句）；停下后「请在作品库和用量账单核对结果」那句只是请客户去核对，片段还没回来，不挂。
+  const folderAction = /保存至作品库|AI 作品文件夹/.test(studio.notice)
   const confirmGenerate = (ids: string[]) => { prices.refresh(); setConfirmation({ kind: 'generate', ids }) }
   const openDraw = (id: string) => { prices.refresh(); setDrawTarget(id) }
   const runConfirmation = () => {
@@ -196,7 +197,8 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
       actions={quotaAction ? <Button size="sm" variant="primary" onClick={() => onOpenAccount?.(/额度上限/.test(studio.error) ? 'keys' : 'recharge')}>{/额度上限/.test(studio.error) ? '前往调整额度' : '前往充值'}</Button> : undefined} testId="video-error" />}
     {studio.notice && <Notice tone="accent" title="提示" body={studio.notice} onDismiss={() => studio.setNotice('')}
       actions={folderAction ? <Button size="sm" icon={FolderOpen} onClick={() => void studio.openFolder()} testId="video-notice-folder">打开文件夹</Button> : undefined} testId="video-notice" />}
-    {studio.storageWarning && <Notice tone="warn" title="无法保存此分镜" body={studio.storageWarning} testId="video-storage-warning" />}
+    {studio.storageWarning && <Notice tone="warn" title="无法保存此分镜" body={studio.storageWarning}
+      actions={<Button size="sm" loading={studio.retryingSave} disabled={studio.retryingSave} onClick={() => void studio.retrySave()} testId="video-retry-save">仅重试保存</Button>} testId="video-storage-warning" />}
 
     <Card
       title="想法"

@@ -133,6 +133,15 @@ describe('AiDirectorBar', () => {
     }
   })
 
+  it('takes the offsets the dock measured and otherwise keeps its stylesheet place', () => {
+    const placed = renderToStaticMarkup(createElement(AiDirectorBar, { open: true, inset: { top: 104, bottom: 14 }, onClose: vi.fn(), onConfirmPlan: vi.fn() }))
+    expect(placed).toContain('style="top:104px;bottom:14px"')
+    const split = renderToStaticMarkup(createElement(AiDirectorBar, { open: true, inset: { bottom: 313 }, onClose: vi.fn(), onConfirmPlan: vi.fn() }))
+    expect(split).toContain('style="bottom:313px"')
+    const plain = renderToStaticMarkup(createElement(AiDirectorBar, { open: true, onClose: vi.fn(), onConfirmPlan: vi.fn() }))
+    expect(plain).not.toContain('style=')
+  })
+
   it('renders nothing when collapsed', () => {
     const html = renderToStaticMarkup(createElement(AiDirectorBar, {
       open: false,

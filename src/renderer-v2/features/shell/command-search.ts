@@ -115,7 +115,7 @@ function actionEntries(options: CommandSearchOptions): Entry[] {
     actionEntry('help', '帮助与客服', { page: 'feedback', action: 'help' }, ['客服', '帮助', '联系', '二维码', '人工']),
     actionEntry('log', '运行日志', { page: 'feedback', section: 'log' }, ['日志', '报错', '错误记录', '出错记录', '安装日志', '安装记录']),
     // 侧栏的「画布 ↗」并进「创作」以后，从这里还是一步就开画布窗口（落在它的项目中心）。
-    ...((options.pageVisible?.('canvas') ?? true) ? [actionEntry('open-canvas', '打开画布窗口', { page: 'canvas' }, ['画布', '无限画布', '工作流', '节点', '项目中心'])] : []),
+    ...((options.pageVisible?.('canvas') ?? true) ? [actionEntry('open-canvas', '打开画布窗口', { page: 'canvas' }, ['画布', '创作工坊', '工坊', '无限画布', '工作流', '节点', '项目中心'])] : []),
     // 参数按对话保存：落到聊天页当前那段对话，打开它的参数对话框。
     // 聊天顶上的「看做过的图」挪成了「创作」左下角的「作品库」（融合第 3 步），从这里也找得到。
     ...((options.pageVisible?.('chat') ?? true) ? [actionEntry('create-library', '作品库', { page: 'chat', section: createLibrarySection }, ['作品', '素材', '素材库', '做过的图', '图片', '视频', '成片', '片段'])] : []),

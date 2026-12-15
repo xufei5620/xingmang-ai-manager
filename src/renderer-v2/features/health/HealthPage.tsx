@@ -209,6 +209,31 @@ export function sortDiagnosticsBySeverity<T extends { state: string }>(items: re
   return [...items].sort((left, right) => diagnosticRank(left.state) - diagnosticRank(right.state))
 }
 
+interface SupportDraftItem {
+  code: string
+  title: string
+  state: string
+  details?: Record<string, unknown> | null
+}
+
+/**
+ * 「带着检查结果找客服」交给「反馈与客服」页的草稿：只列这一页上算问题的，即「需要处理」那一组、出了问题和没测完的连接。
+ * 「可选」那组（没装、也不是非装不可的工具）和「未配置」的连接这一页上本来就不算问题（diagnostic-group.ts、
+ * connectionRowStatus），以前也列成「异常」，只用 Claude Code 的客户一点，草稿里一串没装的工具（#2375 B28）。
+ */
+export function healthSupportDraft(
+  items: readonly SupportDraftItem[],
+  connections: readonly Pick<ConnectionRow, 'name' | 'result' | 'error'>[],
+): string {
+  const issues = groupDiagnostics(items).problem.map((item) => `· ${item.title}（${diagnosticStateLabel(item.state)}）`)
+  const brokenConnections = connections.filter((row) => !row.result || (!row.result.ok && row.result.layer !== 'unconfigured')).map((row) => `· ${row.name}：${row.result ? connectionCheckView(row.result).title : (row.error ?? '自检未完成')}`)
+  return [
+    '我刚在「检查」页完成检查，需要协助排查以下情况：',
+    ...(issues.length ? ['异常或待处理检查项：', ...issues] : ['完整检查项目均显示正常。']),
+    ...(brokenConnections.length ? ['连接自检异常：', ...brokenConnections] : []),
+  ].join('\n')
+}
+
 function diagnosticRank(state: string) {
   return state === 'pass' ? 2 : state === 'warn' ? 1 : 0
 }
@@ -708,14 +733,7 @@ export function HealthPage({
     )
   function contactSupportWithResults() {
     if (!navigate) return
-    const issues = [...groups.problem, ...groups.optional].map((item) => `· ${item.title}（${diagnosticStateLabel(item.state)}）`)
-    const brokenConnections = (connections ?? []).filter((row) => !row.result || !row.result.ok).map((row) => `· ${row.name}：${row.result ? connectionCheckView(row.result).title : (row.error ?? '自检未完成')}`)
-    const lines = [
-      '我刚在「检查」页完成检查，需要协助排查以下情况：',
-      ...(issues.length ? ['异常或待处理检查项：', ...issues] : ['完整检查项目均显示正常。']),
-      ...(brokenConnections.length ? ['连接自检异常：', ...brokenConnections] : []),
-    ]
-    setFeedbackDraftIntent(lines.join('\n'))
+    setFeedbackDraftIntent(healthSupportDraft(diagnostics, connections ?? []))
     navigate('feedback', 'form')
   }
   const diagnosticRow = (item: Diagnostic, group: DiagnosticGroup) => {
