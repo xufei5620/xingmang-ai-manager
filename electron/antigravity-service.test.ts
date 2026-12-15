@@ -448,6 +448,29 @@ describe('createAntigravityService install', () => {
     expect(h.commands.filter((entry) => entry.spec.executable.endsWith('powershell.exe'))).toEqual([])
   })
 
+  it('does not write the key it got for one account after the account changed during the install', async () => {
+    // #2375 B01：签好上一个账号的密钥以后、真要写之前换了账号，那把不写；客户重试时按新账号签、写。
+    let owner = 'solov:7'
+    const keys: string[] = []
+    const h = harness({ files: [windowsDesktop], overrides: { accountOwner: () => owner } })
+    const resolveForOwner = async () => {
+      keys.push(owner)
+      const key = await resolveKey()
+      owner = 'solov:8'
+      return key
+    }
+    const result = await h.service.install('desktop', resolveForOwner)
+    expect(h.writes).toEqual([])
+    expect(result.configureError).toBe(staleAccountMessage)
+    const retried = await h.service.install('desktop', async () => {
+      keys.push(owner)
+      return resolveKey()
+    })
+    expect(keys).toEqual(['solov:7', 'solov:8'])
+    expect(h.writes).toEqual([writtenEnvironment])
+    expect(retried.configureError).toBeUndefined()
+  })
+
   it('logs the whole failure, cause included, when the settings were not written', async () => {
     const cause = Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
     const failure = new Error('Antigravity 的设置在读取过程中发生变化', { cause })
