@@ -1484,6 +1484,23 @@ test('registration authenticates through a separate login request before reporti
   } finally { await page.close() }
 })
 
+test('registration does not report success when the main process is not signed in after the automatic login', async () => {
+  const page = await open('scenario=register&sessionLost=1')
+  try {
+    await page.getByTestId('register-email').fill('fixture@example.test')
+    await page.getByTestId('register-code').fill('123456')
+    await page.getByTestId('register-user').fill('fixture-member')
+    await page.getByTestId('register-password').fill('fixture-password')
+    await page.getByTestId('auth-agree').check()
+    await page.getByTestId('register-submit').click()
+    await page.getByTestId('login-dialog').waitFor()
+    await page.getByTestId('auth-message').filter({ hasText: '登录状态未能保持' }).waitFor()
+    assert.equal(await page.getByTestId('login-account').inputValue(), 'fixture-member')
+    assert.equal(await page.getByTestId('login-password').inputValue(), 'fixture-password')
+    assert.deepEqual((await calls(page)).map((item) => item.method), ['register', 'login'])
+  } finally { await page.close() }
+})
+
 test('registering without ticking the agreement asks once in a prompt and goes on from 同意并注册', async () => {
   const page = await open('scenario=register')
   try {
