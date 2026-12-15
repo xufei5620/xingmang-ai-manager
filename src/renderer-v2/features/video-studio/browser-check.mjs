@@ -1734,6 +1734,43 @@ test('says so when a film cannot be saved on this computer, and saves it once wr
 })
 
 // 打字时一个字一次改动，不必每个字都过一次主进程；发付费请求之前那一笔不等。
+// 请求号存不下就不交片段：交了以后关掉软件，这一段接不回来、钱白花。「仅重试保存」只存，不替客户交。
+test('does not send clips while the film cannot be saved, and 仅重试保存 only saves it', async () => {
+  const { page, errors } = await openStudio()
+  await writeStoryboard(page, '山间小路', { title: '小路', shots: [{ prompt: '晨雾' }, { prompt: '溪水' }] })
+  await page.evaluate(() => window.videoStudioPage.flush())
+  await page.evaluate(() => window.videoStudioPage.failProjectWrites(true))
+  await page.getByTestId('video-generate-all').click()
+  await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
+  await page.getByTestId('video-error').getByText('分镜未能保存，本次片段请求未提交。请先重试保存，再确认生成。', { exact: true }).waitFor()
+  await page.locator('[data-testid="video-shot-0"][data-status="idle"]').waitFor()
+  await page.locator('[data-testid="video-shot-1"][data-status="idle"]').waitFor()
+  assert.equal((await studioCalls(page, 'generate')).length, 0)
+  const warning = page.getByTestId('video-storage-warning')
+  await warning.getByText('本机无法保存此分镜，关闭软件后需重新编写。已生成的片段仍保留在作品库中。').waitFor()
+  // 还是存不下：提醒照旧，不报「已保存」。
+  await warning.getByTestId('video-retry-save').click()
+  await page.waitForFunction(() => document.querySelector('[data-testid="video-retry-save"]')?.disabled === false)
+  assert.equal(await warning.count(), 1)
+  assert.equal(await page.getByTestId('video-notice').count(), 0)
+  // 存下了：只存草稿，提醒和那句报错都收掉，片段一段都没交。
+  await page.evaluate(() => window.videoStudioPage.failProjectWrites(false))
+  await warning.getByTestId('video-retry-save').click()
+  await page.getByTestId('video-notice').getByText('分镜已保存。本次只保存草稿，未发起新请求。', { exact: true }).waitFor()
+  await page.waitForFunction(() => !document.querySelector('[data-testid="video-storage-warning"]'))
+  assert.equal(await page.getByTestId('video-error').count(), 0)
+  assert.equal((await studioCalls(page, 'generate')).length, 0)
+  const stored = await page.evaluate(() => Object.values(JSON.parse(localStorage.getItem('fixture:video-studio-projects:xm-account:7')).projects).map((content) => JSON.parse(content).project.shots.map((shot) => shot.requestId ?? null)))
+  assert.deepEqual(stored, [[null, null]])
+  // 客户自己再点生成、再确认一次，才交。
+  await page.getByTestId('video-generate-all').click()
+  await page.getByTestId('video-confirm').getByRole('button', { name: '开始生成' }).click()
+  await page.waitForFunction(() => window.videoStudioPage.pendingClips().length === 2)
+  assert.equal((await studioCalls(page, 'generate')).length, 2)
+  assert.deepEqual(errors, [])
+  await page.close()
+})
+
 test('saves typing in batches, and writes a clip request down at once before it is sent', async () => {
   const { page, errors } = await openStudio()
   const before = await page.evaluate(() => window.videoStudioPage.projectWrites())

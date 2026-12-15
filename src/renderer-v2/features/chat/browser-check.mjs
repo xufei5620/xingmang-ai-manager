@@ -2122,6 +2122,48 @@ test('stopping a video before it reaches the server costs nothing, and after tha
   } finally { await page.close() }
 })
 
+test('a video is not sent while the conversation cannot be saved, and 仅重试保存 only saves it', async () => {
+  const page = await open('video=1')
+  try {
+    await enterVideoMode(page)
+    const unsaved = '聊天记录未能保存到本机，本次视频请求未提交。请保留窗口，重试保存后再确认生成。'
+    await page.evaluate(() => window.chatHarness.failHistoryWrites(true))
+    const dialog = await askVideo(page, '一只橘猫在雨里慢慢走')
+    await dialog.getByRole('button', { name: '开始生成', exact: true }).click()
+    // 请求号存不下就不交：交了以后关掉软件，这一段接不回来、钱白花。这一条照「已停止」收起。
+    const banner = page.getByRole('alert').filter({ hasText: unsaved })
+    await banner.waitFor()
+    await page.locator('.chat-message[data-role=assistant][data-status=canceled]').waitFor()
+    assert.equal((await calls(page, 'video')).length, 0)
+    assert.equal(await page.getByTestId('chat-video-pending').count(), 0)
+    // 之后自动保存再失败，横条也还是这一句，不换回一般那句（那句没说这一单没交）。
+    await page.getByTestId('chat-composer-input').fill('先存一下')
+    // 自动保存停 250 毫秒就存（storage.ts 的 autosaveQuietMs），等它四倍。
+    await page.waitForTimeout(1_000)
+    assert.equal(await banner.count(), 1)
+    // 还是存不下：照旧那一句，按钮能再点。
+    await banner.getByTestId('chat-history-retry-save').click()
+    await page.waitForFunction(() => !document.querySelector('[data-testid=chat-history-retry-save]')?.disabled)
+    assert.equal(await banner.count(), 1)
+    // 存下了：只存记录，不替客户再交一单。
+    await page.evaluate(() => window.chatHarness.failHistoryWrites(false))
+    await banner.getByTestId('chat-history-retry-save').click()
+    await page.locator('.chat-banner[data-tone=neutral]').getByText('聊天记录已保存。本次只保存记录，未发起新请求。', { exact: true }).waitFor()
+    assert.equal(await banner.count(), 0)
+    assert.equal((await calls(page, 'video')).length, 0)
+    const stored = await lastSavedMessage(page)
+    assert.equal(stored.status, 'canceled')
+    assert.deepEqual(stored.video, {})
+    // 客户自己再点「重新生成」、再确认一次，才交。
+    await page.locator('.chat-message[data-role=assistant][data-status=canceled]').getByRole('button', { name: '重新生成', exact: true }).click()
+    const again = page.getByTestId('chat-confirm')
+    await again.waitFor()
+    await again.getByRole('button', { name: '重新生成', exact: true }).click()
+    const request = await nextCall(page, 'video', 0)
+    assert.equal(request.prompt, '一只橘猫在雨里慢慢走')
+  } finally { await page.close() }
+})
+
 test('a video still being made when the app closed is picked back up by its request id instead of being paid for twice', async () => {
   const page = await open('video=1')
   try {

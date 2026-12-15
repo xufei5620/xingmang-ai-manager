@@ -197,7 +197,8 @@ function VideoStudioWorkspace({ bridge, accountScope, site, active, visible, onO
       actions={quotaAction ? <Button size="sm" variant="primary" onClick={() => onOpenAccount?.(/额度上限/.test(studio.error) ? 'keys' : 'recharge')}>{/额度上限/.test(studio.error) ? '前往调整额度' : '前往充值'}</Button> : undefined} testId="video-error" />}
     {studio.notice && <Notice tone="accent" title="提示" body={studio.notice} onDismiss={() => studio.setNotice('')}
       actions={folderAction ? <Button size="sm" icon={FolderOpen} onClick={() => void studio.openFolder()} testId="video-notice-folder">打开文件夹</Button> : undefined} testId="video-notice" />}
-    {studio.storageWarning && <Notice tone="warn" title="无法保存此分镜" body={studio.storageWarning} testId="video-storage-warning" />}
+    {studio.storageWarning && <Notice tone="warn" title="无法保存此分镜" body={studio.storageWarning}
+      actions={<Button size="sm" loading={studio.retryingSave} disabled={studio.retryingSave} onClick={() => void studio.retrySave()} testId="video-retry-save">仅重试保存</Button>} testId="video-storage-warning" />}
 
     <Card
       title="想法"

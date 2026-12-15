@@ -20,6 +20,11 @@ export const chatVideoBilledNotice = '服务端可能仍在生成视频并计费
 /** 这一单出到哪一步；只在这一次打开页面时有，不存。 */
 export interface ChatVideoProgress { stage: AiVideoProgressEvent['stage']; value?: number; delayed?: boolean }
 
+/** 交视频之前聊天记录没存下：这一单没交（交了重开以后就接不回来，钱白花）。横条上配「仅重试保存」。 */
+export const chatVideoUnsavedMessage = '聊天记录未能保存到本机，本次视频请求未提交。请保留窗口，重试保存后再确认生成。'
+/** 「仅重试保存」存好了：只存了记录，没有替客户再交一单。 */
+export const chatSavedOnlyNotice = '聊天记录已保存。本次只保存记录，未发起新请求。'
+
 /** 这个视频模型能选的几档时长里，离记着的那一档最近的；模型还没定时照记着的。 */
 export function chatVideoSecondsFor(settings: Pick<ChatSettings, 'model' | 'videoSeconds'>): number {
   const seconds = chatVideoSeconds(settings)
