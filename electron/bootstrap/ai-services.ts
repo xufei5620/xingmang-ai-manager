@@ -631,6 +631,13 @@ export function createRealmBusinesses(options: RealmBusinessesOptions) {
       baseUrl: definition.aiBaseUrl,
       credentials: chatCredentials,
       tasks: videoTasks,
+      // 画布点停止、关画布时，已经交给服务端的视频当场接着取回、存进付钱那个账号的本项目素材库，不等下次登录
+      // （复查第 4 块 C4-09「视频停止改」，同出图 #1394 第 6 条）。换账号、退出照旧停下，下次登录 resumeUser 接着取回。
+      finishDispatchedAfterStop: true,
+      onFinishedAfterStop: (outcome) => {
+        if ('error' in outcome) runtimeLog.log('warn', 'canvas', 'video.after-stop.failed', '停止后继续取回的视频没收到', outcome)
+        else runtimeLog.log('info', 'canvas', 'video.after-stop.stored', '停止后继续取回的视频已放进素材库', outcome)
+      },
       assets: {
         prepareProject: (userId, projectId) => canvasProjectAssets.prepareProject(userId, projectId),
         assertWritable: (userId, projectId) => canvasProjectAssets.assertWritable(userId, projectId),

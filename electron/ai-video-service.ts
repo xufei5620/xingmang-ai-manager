@@ -119,7 +119,16 @@ interface ActiveVideoRequest {
   expectedUserId?: number
   taskId?: string
   dispatched: boolean
+  // Set when the person stopped it (stop, closing the canvas) rather than the
+  // account changing or the app quitting: only then does a service built with
+  // finishDispatchedAfterStop go on to fetch the paid clip.
+  finishAfterStop?: boolean
 }
+
+/** 停下以后接着取回的那一单最后怎样了，只记日志用。 */
+export type AiVideoAfterStopOutcome =
+  | { taskId: string; assetId: string }
+  | { taskId: string; error: string }
 
 interface MiniMaxMediaPart {
   field: 'images' | 'videos' | 'audios'
@@ -360,6 +369,13 @@ export function createAiVideoService(options: {
    * 没交出去的没扣钱，不提醒；开机续取、页面接回的那一单等完也提醒。
    */
   onRequestStarted?: AiOperationStartedObserver
+  /**
+   * 画布那份打开（复查第 4 块 C4-09「视频停止改」）：客户点停止、关画布时，已经交给服务端、拿到任务号的视频不等下次
+   * 登录，当场接着等完、存进付钱那个账号的本项目素材库，同出图 #1394 第 6 条。换账号、退出照旧停下，任务记录留着，
+   * 下次登录 resumeUser 接着取回。视频剪辑页那份不开。
+   */
+  finishDispatchedAfterStop?: boolean
+  onFinishedAfterStop?(outcome: AiVideoAfterStopOutcome): void
 }) {
   const baseUrl = new URL(options.baseUrl)
   if (baseUrl.protocol !== 'https:' || baseUrl.username || baseUrl.password) throw new Error('视频服务地址必须使用 HTTPS')
@@ -718,6 +734,9 @@ export function createAiVideoService(options: {
     let reservationId: string | undefined
     // 交出去前那条「结果不明」的记录没写进去（见下面 markUnconfirmed）。
     let unrecorded = false
+    // 拿到任务号以后在等的那一份：停下后接着取回时要先等它松手（见 finishAfterStop）。
+    let submittedTask: StoredAiVideoTask | undefined
+    let waiting: Promise<GeneratedAiVideoAsset> | undefined
     const unclearSubmission = async (): Promise<Error> => {
       // 磁盘满、文件被占这类多半一会儿就过去：这时补写进去，重开以后主进程自己就能照实说「结果不明」。
       if (unrecorded && operation.userId) await options.tasks.markUnconfirmed(operation.userId, requestId).catch(() => undefined)
@@ -882,11 +901,12 @@ export function createAiVideoService(options: {
         await options.tasks.commitReservation(reservationId, task)
         reservationId = undefined
         operation.taskId = task.taskId
+        submittedTask = task
       } catch {
         throw new Error(`${aiVideoTaskRecordLostPrefix}（任务 ${task.taskId}），请勿重复提交`)
       }
       await progress?.onStage('processing')
-      return await raceAbort(finishOnce(task, async () => {
+      waiting = finishOnce(task, async () => {
         const completed = await pollTask(task, credential.apiKey, operation.controller.signal, progress)
         return downloadTask(task, credential.apiKey, operation.controller.signal, {
           url: typeof completed.url === 'string' ? completed.url : undefined,
@@ -895,10 +915,14 @@ export function createAiVideoService(options: {
           sizeBytes: typeof completed.size_bytes === 'number' ? completed.size_bytes : undefined,
           sha256: typeof completed.sha256 === 'string' ? completed.sha256 : undefined,
         }, progress)
-      }), operation.controller.signal)
+      })
+      return await raceAbort(waiting, operation.controller.signal)
     } catch (error) {
       if (operation.controller.signal.aborted) {
-        if (operation.taskId) throw new Error('已停止等待；服务端可能仍在生成视频，下次启动时将继续查询')
+        if (operation.taskId) {
+          if (options.finishDispatchedAfterStop && operation.finishAfterStop && submittedTask) finishAfterStop(submittedTask, waiting)
+          throw new Error('已停止等待；服务端可能仍在生成视频，下次启动时将继续查询')
+        }
         if (operation.dispatched) throw await unclearSubmission()
         throw new Error('已取消视频请求')
       }
@@ -912,6 +936,37 @@ export function createAiVideoService(options: {
     }
   }
 
+  // 停下的只是那个窗口的等待，这一单已经付过钱：另起一份按账号记的等待（跟 resumeUser 同一个键，开机续查不会再查
+  // 一遍），等完存进付钱那个账号的本项目素材库，画布素材库跟着刷新。不再回报给原来那个节点。换账号、退出时
+  // cancelUser、cancelAll 照样把它停下，任务记录留着，下次登录接着取回。
+  function finishAfterStop(task: StoredAiVideoTask, stopped: Promise<GeneratedAiVideoAsset> | undefined): void {
+    const key = requestKey(-task.userId, task.taskId)
+    if (active.has(key)) return
+    const operation: ActiveVideoRequest = {
+      senderId: -task.userId, requestId: task.taskId, userId: task.userId, taskId: task.taskId,
+      controller: new AbortController(), dispatched: true,
+    }
+    active.set(key, operation)
+    const settled = observeAiOperation(options.onRequestStarted)
+    void track((async () => {
+      let outcome: AiVideoAfterStopOutcome
+      try {
+        // The stopped wait has to let go of the task first, or finishOnce
+        // would hand back its rejection; if it got the clip just before the
+        // stop, that clip is the answer and nothing is fetched twice.
+        const fetched = await stopped?.catch(() => undefined)
+        const asset = fetched ?? await raceAbort(finishOnce(task, () => finishExisting(task, operation.controller.signal)), operation.controller.signal)
+        outcome = { taskId: task.taskId, assetId: asset.assetId }
+      } catch (error) {
+        outcome = { taskId: task.taskId, error: safeUpstreamMessage(error instanceof Error ? error.message : String(error)) }
+      } finally {
+        if (active.get(key) === operation) active.delete(key)
+        settled()
+      }
+      try { options.onFinishedAfterStop?.(outcome) } catch { /* logging is best effort */ }
+    })())
+  }
+
   // 「停止」只停本机这边的等待，不去服务端取消：new-api 没有 /v1/videos/{id}/cancel 这条
   // 路由，默认线路和直连都回 404「Invalid URL」（服务端 2026-10-06 确认）。已提交的任务照常
   // 生成、照常扣费，本地任务记录留着，下次启动接着把视频取回来。
@@ -919,14 +974,16 @@ export function createAiVideoService(options: {
     const requestId = requiredIdentifier(requestIdInput, '视频请求标识', 160)
     const operation = active.get(requestKey(senderId, requestId))
     if (!operation || !ownedBy(operation, expectedUserId) || operation.controller.signal.aborted) return { canceled: false, mayStillComplete: false }
+    operation.finishAfterStop = true
     operation.controller.abort(new Error('用户停止等待视频生成'))
     return { canceled: true, mayStillComplete: operation.dispatched }
   }
 
-  function cancelMatching(predicate: (operation: ActiveVideoRequest) => boolean): number {
+  function cancelMatching(predicate: (operation: ActiveVideoRequest) => boolean, finishAfterStop = false): number {
     let canceled = 0
     for (const operation of active.values()) {
       if (!predicate(operation) || operation.controller.signal.aborted) continue
+      operation.finishAfterStop = finishAfterStop
       operation.controller.abort(new Error('已停止等待视频生成'))
       canceled += 1
     }
@@ -1054,7 +1111,8 @@ export function createAiVideoService(options: {
       return live.get(key) ?? remember(key, track(resumeRequest(...args)))
     },
     cancel,
-    cancelSender: (senderId: number) => cancelMatching((operation) => operation.senderId === senderId),
+    /** finishDispatched：客户关画布、在关窗框里选停止时给 true，已付钱的那几单接着取回（见 finishAfterStop）；切换账号不给。 */
+    cancelSender: (senderId: number, stop: { finishDispatched?: boolean } = {}) => cancelMatching((operation) => operation.senderId === senderId, stop.finishDispatched === true),
     cancelUser: (userId: number) => cancelMatching((operation) => operation.userId === userId),
     cancelAll: () => cancelMatching(() => true),
     /** 还有视频在出或在取回（闲时自动装更新要等它们做完）。 */
