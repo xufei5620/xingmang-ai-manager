@@ -612,6 +612,8 @@ describe('ProviderExtensionService list facade', () => {
     expect(snapshot.capabilities.mcp.list).toBe(true)
     expect(snapshot.warnings.some((warning) => warning.includes('2048 KB 安全上限'))).toBe(true)
     expect(snapshot.items.some((item) => item.kind === 'mcp' && item.name === 'alive')).toBe(true)
+    // 加连接前查同名时，项目那层不能当成没有；全局那层读全了，照常。
+    expect(snapshot.capabilities.mcp.unreadScopes).toEqual(['project'])
   })
 
   it('reads MCP config and scans Skills without synchronous filesystem calls', async () => {
@@ -655,6 +657,7 @@ describe('ProviderExtensionService list facade', () => {
     expect(snapshot.capabilities.mcp.list).toBe(true)
     expect(snapshot.warnings.some((warning) => warning.includes('MCP'))).toBe(false)
     expect(snapshot.items.some((item) => item.kind === 'mcp' && item.name === 'big')).toBe(true)
+    expect(snapshot.capabilities.mcp).toEqual({ list: true, reason: null })
   })
 
   it('reports malformed local MCP config instead of silently returning an empty list', async () => {
@@ -666,6 +669,8 @@ describe('ProviderExtensionService list facade', () => {
 
     expect(snapshot.capabilities.mcp.list).toBe(true)
     expect(snapshot.warnings.some((warning) => warning.includes('MCP 配置读取失败'))).toBe(true)
+    // ~/.claude.json 同时管全局和本机这个项目两层。
+    expect(snapshot.capabilities.mcp.unreadScopes).toEqual(['user', 'local'])
   })
 
   it('skips Skill roots that are directory junctions', async () => {
@@ -1163,7 +1168,7 @@ describe('ProviderExtensionService native mutations', () => {
       const calls: string[][] = []
       const invoke: ProviderCliInvoker = vi.fn(async (_provider, argv) => {
         calls.push([...argv])
-        if (argv[0] === 'extensions') return '[]'
+        if (argv[0] === 'extensions' || argv.join(' ') === 'mcp list --json') return '[]'
         return ''
       })
       const service = new ProviderExtensionService({
@@ -1180,7 +1185,8 @@ describe('ProviderExtensionService native mutations', () => {
         mcp: { type: 'stdio', command: 'npx', args: userArgs },
       })
 
-      const argv = calls[0]!
+      // Grok 加之前先列一遍查同名，看的是添加那一条。
+      const argv = calls.find((call) => call[1] === 'add')!
       const separator = argv.indexOf('--')
       expect(separator).toBeGreaterThan(-1)
       const tail = argv.slice(separator + 1)
@@ -1204,7 +1210,7 @@ describe('ProviderExtensionService native mutations', () => {
       const calls: string[][] = []
       const invoke: ProviderCliInvoker = vi.fn(async (_provider, argv) => {
         calls.push([...argv])
-        if (argv[0] === 'extensions') return '[]'
+        if (argv[0] === 'extensions' || argv.join(' ') === 'mcp list --json') return '[]'
         return ''
       })
       const service = new ProviderExtensionService({
@@ -1221,7 +1227,7 @@ describe('ProviderExtensionService native mutations', () => {
         mcp: { type: 'stdio', command: 'npx', args: ['-y', '@acme/server@1.2.3'] },
       })
 
-      const argv = calls[0]!
+      const argv = calls.find((call) => call[1] === 'add')!
       expect(argv.filter((entry) => entry === 'npx')).toHaveLength(1)
       for (const entry of argv) {
         expect(entry.toLowerCase()).not.toMatch(/^(?:cmd|cmd\.exe|powershell|powershell\.exe|\/c|\/k)$/)
@@ -2298,6 +2304,39 @@ describe('ProviderExtensionService scope-preserving mutations', () => {
       expect(remove.argv).toEqual(['mcp', 'remove', '--scope', item.scope, item.id])
       expect(remove.cwd).toBe(repository)
     }
+  })
+
+  it('asks Grok right before adding and leaves a same-named server in that layer alone', async () => {
+    const repository = temporaryDirectory()
+    const { calls, invoke } = recordingInvoke((argv) => (argv.join(' ') === 'mcp list --json' ? grokMcpList : undefined))
+    const service = new ProviderExtensionService({ homeDirectory: temporaryDirectory(), repositoryRoot: repository, invoke })
+    const add = (id: string, scope: 'user' | 'project') => service.mutate({
+      provider: 'grok', kind: 'mcp', action: 'install', id, scope, mcp: { type: 'stdio', command: 'npx', args: ['-y', 'server'] },
+    })
+
+    // `grok mcp add` 遇到同名会把那一层原来那条整条换掉；没带层的条目按 Grok 自己的缺省 user 算。
+    for (const [id, scope] of [['mine', 'user'], ['legacy', 'user'], ['shared', 'project']] as const) {
+      await expect(add(id, scope)).rejects.toThrow('已有同名连接，未覆盖。请重新加载后核对。')
+    }
+    expect(calls.filter((call) => call.argv[1] === 'add')).toEqual([])
+    // 问的跟加的在同一个目录里，看得见同一份项目配置。
+    expect(calls.every((call) => call.cwd === repository)).toBe(true)
+
+    // 别的那一层有同名不算：写进的是另一个文件。
+    await add('shared', 'user')
+    expect(calls.filter((call) => call.argv[1] === 'add').map((call) => call.argv)).toEqual([
+      ['mcp', 'add', '--scope', 'user', 'shared', '--', 'npx', '-y', 'server'],
+    ])
+  })
+
+  it('does not add to Grok when it cannot tell whether the name is taken', async () => {
+    const { calls, invoke } = recordingInvoke((argv) => (argv.join(' ') === 'mcp list --json' ? 'not json' : undefined))
+    const service = new ProviderExtensionService({ homeDirectory: temporaryDirectory(), invoke })
+
+    await expect(service.mutate({
+      provider: 'grok', kind: 'mcp', action: 'install', id: 'docs', scope: 'user', mcp: { type: 'stdio', command: 'npx' },
+    })).rejects.toThrow('Grok CLI 的连接列表未能完整读取，本次未添加。请重新加载后重试。')
+    expect(calls.filter((call) => call.argv[1] === 'add')).toEqual([])
   })
 
   // 1.0.52 and 1.0.70: `grok mcp enable|disable <name>` takes no --scope and finds a project server from the

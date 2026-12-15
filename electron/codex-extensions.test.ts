@@ -237,6 +237,26 @@ describe('Codex MCP contract and secret boundary', () => {
     expect(JSON.stringify(servers)).not.toContain('sk-header-secret')
   })
 
+  it('checks config.toml right before running `codex mcp add`, which would replace a same-named server', async () => {
+    const home = temporaryDirectory()
+    const calls: string[][] = []
+    const invoke: CodexInvoker = async (argv) => {
+      calls.push([...argv])
+      if (argv[0] === 'plugin') return pluginCatalog()
+      if (argv[1] === 'add') return ''
+      return mcpList([stdioMcp('memory')])
+    }
+    const service = new CodexExtensionService({ homeDirectory: home, invoke })
+    write(path.join(home, '.codex', 'config.toml'), '[mcp_servers.docs]\ncommand = "npx"\n\n[mcp_servers.docs.env]\nTOKEN = "sk-mine"\n')
+
+    await expect(service.addMcpServer({ type: 'stdio', name: 'docs', command: 'node', args: ['other.mjs'] }))
+      .rejects.toThrow('已有同名连接，未覆盖。请重新加载后核对。')
+    expect(calls.filter((argv) => argv[1] === 'add')).toEqual([])
+
+    await service.addMcpServer({ type: 'stdio', name: 'memory', command: 'node', args: ['server.mjs'] })
+    expect(calls.filter((argv) => argv[1] === 'add').map((argv) => argv[2])).toEqual(['memory'])
+  })
+
   it('accepts an HTTP add that persisted before an OAuth command failure', async () => {
     const home = temporaryDirectory()
     let calls = 0
@@ -587,19 +607,18 @@ describe('Codex MCP without the Codex CLI', () => {
     expect(Object.keys(asRecord(TOML.parse(fs.readFileSync(configPath, 'utf8')).mcp_servers) ?? {})).toEqual(['docs'])
   })
 
-  it('replaces a same-named server whole and leaves its neighbours and their comments alone', async () => {
+  it('leaves a same-named server and the whole file alone instead of replacing it', async () => {
     const home = temporaryDirectory()
     const { service, configPath } = desktopOnly(home)
-    write(configPath, '[mcp_servers.docs]\ncommand = "old"\nstartup_timeout_sec = 5\n\n[mcp_servers.docs.env]\nTOKEN = "t"\n\n# 下面是 files\n[mcp_servers.files]\ncommand = "npx"\n')
+    const original = '[mcp_servers.docs]\ncommand = "old"\nstartup_timeout_sec = 5\n\n[mcp_servers.docs.env]\nTOKEN = "t"\n\n# 下面是 files\n[mcp_servers.files]\ncommand = "npx"\n'
+    write(configPath, original)
 
-    await service.addMcpServer({ type: 'http', name: 'docs', url: 'https://docs.example.test/mcp' })
-
-    const written = fs.readFileSync(configPath, 'utf8')
-    expect(written).toContain('# 下面是 files\n[mcp_servers.files]\ncommand = "npx"\n')
-    expect(asRecord(TOML.parse(written).mcp_servers)).toEqual({
-      docs: { url: 'https://docs.example.test/mcp' },
-      files: { command: 'npx' },
-    })
+    // 页面上那份列表是旧的、没读出这条时，也不能把客户原来那条连同密钥换掉。
+    await expect(service.addMcpServer({ type: 'http', name: 'docs', url: 'https://docs.example.test/mcp' }))
+      .rejects.toThrow('已有同名连接，未覆盖。请重新加载后核对。')
+    await expect(service.addMcpServer({ type: 'stdio', name: 'docs', command: 'old' }))
+      .rejects.toThrow('已有同名连接，未覆盖。请重新加载后核对。')
+    expect(fs.readFileSync(configPath, 'utf8')).toBe(original)
   })
 
   it('refuses the OAuth fields it has nowhere to write, before touching the file', async () => {

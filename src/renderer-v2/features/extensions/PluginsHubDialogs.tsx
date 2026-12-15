@@ -229,7 +229,7 @@ export function HubInstallDialog({
         // 自己加的连接复制过去之前先问一遍那边有没有同名的：Codex、Grok 加同名的会把原来那条整条换掉。
         if (!curated && entry.kind === 'mcp') {
           const name = mcpCopySource(entry)?.item.id ?? ''
-          const taken = await mcpNameTakenIn(api, targets, name, 'user')
+          const taken = await mcpNameTakenIn(api, targets, name, 'user', codexViaDesktop)
           if (taken.length) {
             const names = familyNames(taken)
             throw new Error(`${names} 中已存在名为「${name}」的连接，为保留原连接，本次未安装。请取消勾选 ${names} 后重试。`)
