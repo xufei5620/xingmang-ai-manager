@@ -3834,6 +3834,12 @@ export class CodexRemoteService {
       if (chosen) {
         // 电脑页上选了接着已有的那段（或 Codex 停过、这份对话丢了）：先接上它，接不上这一条就不做，不悄悄换成新对话。
         if (!this.resumeAvailable(this.codexVersion)) throw new RemoteConversationError(remoteMessages.conversationUnsupported)
+        // 选的那段是两个渠道共用的（飞书、微信都开着时）：一份对话同一时间只归一个渠道，Codex 的回执、审批按对话编号
+        // 找渠道，两个渠道都记着同一个编号时会送到先列的那个，另一个一直停在「正在处理」（#2375 R3）。
+        // 别的渠道正在这段对话里做（或正在接它）就不接，闲着的让出来，它下次发话再接回去。
+        const sharing = this.runtimesSharingChosen(runtime, chosen.threadId)
+        if (sharing.some((other) => other.turn)) throw new RemoteConversationError(remoteMessages.busy)
+        for (const other of sharing) this.startOverThread(other)
         try {
           await this.resumeConversation(client, runtime, chosen.threadId, workspace, wantedPermission)
         } catch (error) {
@@ -4027,7 +4033,19 @@ export class CodexRemoteService {
 
   private runtimeByThread(threadId: unknown): ChannelRuntime | null {
     if (typeof threadId !== 'string') return null
-    return remoteChannelIds.map((id) => this.runtimes[id]).find((runtime) => runtime.threadId === threadId) ?? null
+    const holders = remoteChannelIds.map((id) => this.runtimes[id]).filter((runtime) => runtime.threadId === threadId)
+    // 正常一份对话只归一个渠道（runtimesSharingChosen）；万一两个都记着，回执给正在这段对话里做事的那个（#2375 R3）。
+    return holders.find((runtime) => runtime.turn) ?? holders[0] ?? null
+  }
+
+  /**
+   * 别的渠道里跟这一个共用「手机端的对话」选的那段的：记着同一个对话编号的，和这会儿正开始一轮、还没拿到编号的
+   * （选的对话是一份，它也正在接这一段）。
+   */
+  private runtimesSharingChosen(runtime: ChannelRuntime, threadId: string): ChannelRuntime[] {
+    return remoteChannelIds
+      .map((id) => this.runtimes[id])
+      .filter((other) => other !== runtime && (other.threadId === threadId || (other.threadId === null && other.turn !== null)))
   }
 
   private onNotification(method: string, params: unknown): void {
