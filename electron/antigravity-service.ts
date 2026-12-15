@@ -799,6 +799,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       fetchImpl: deps.fetch,
       onProgress: (progress) => onProgress?.({ target: 'cli', phase: 'downloading', percent: progress.percent }),
       bucket: { onFallback: (reason) => log('warn', 'antigravity.cli.bucket-fallback', 'Antigravity 命令行存储桶这一路没走通，改去谷歌下载', { reason }) },
+      onUserPathFailed: (error) => log('warn', 'antigravity.cli.user-path-failed', 'Antigravity 命令行已装好，没能加进用户 PATH，客户自己开的终端可能找不到 agy', { error }),
       ...(deps.withVendorDownloadRoute ? { withVendorDownloadRoute: deps.withVendorDownloadRoute } : {}),
     })
     log('info', 'antigravity.cli.installed', 'Antigravity 命令行已装好', {
