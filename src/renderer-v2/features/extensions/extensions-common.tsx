@@ -209,9 +209,20 @@ export function extensionRowState(
   }
 }
 
-/** 详情里的「更新状态」。Git 来源的「版本」是一串提交号，不往句子里放。 */
+/**
+ * 详情里的「更新状态」。按状态说固定的中文，不摆主进程的原话（C4-15「更新状态改字」，yoyo 12-14「第四块字全按推荐」）：
+ * 原话里有 Skill、MCP、npm、PyPI、Git 和查询失败的英文报错，几乎每个自己导入的技能都写「本地 Skill 没有可验证的 Git 来源」。
+ * 有新版本的照旧。Git 来源的「版本」是一串提交号，不往句子里放。
+ */
 export function extensionUpdateStatus(item: ExtensionItem): string {
-  if (item.kind !== 'mcp' || item.update.state !== 'update-available') return item.update.reason || '尚未检查'
+  switch (item.update.state) {
+    case 'source-unknown': return '无法自动检查更新'
+    case 'unsupported': return '暂不支持自动检查更新'
+    case 'up-to-date': return '已是最新版本'
+    case 'check-failed': return '暂时无法检查更新，请稍后重试'
+    case 'update-available': break
+  }
+  if (item.kind !== 'mcp') return item.update.reason || '尚未检查'
   const latest = item.source.kind === 'git' ? null : item.latestVersion
   return `有新版本${latest ? ` ${latest}` : ''}。此项不在此处更新：推荐项使用经星芒核验的版本，无需处理；自行添加的如需更新，请先移除，再按新版本号重新添加。`
 }
