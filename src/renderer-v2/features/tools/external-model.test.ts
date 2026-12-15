@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ExternalClientStatus } from '../../../../electron/ipc-contract'
-import { externalCcSwitchKeptExpired, presentExternalClients, readExternalCcSwitchKept, visibleExternalClients, writeExternalCcSwitchKept } from './external-model'
+import { externalCcSwitchKeptExpired, externalPaletteInstall, presentExternalClients, readExternalCcSwitchKept, visibleExternalClients, writeExternalCcSwitchKept } from './external-model'
 import { isToolId } from './model'
 
 const status: ExternalClientStatus = { tool: 'workbuddy', installed: false, version: null, path: null, installDirectory: null, running: false, installSupported: true, launchSupported: true, detectionError: null, installHint: null, configured: false, model: null, configurationSource: 'missing', configurationError: null }
@@ -157,6 +157,29 @@ describe('Claude Desktop taken over by CC Switch', () => {
   })
 })
 
+// 0.2.27 复查 L1：开机只读型号列表核出 Claude Desktop 的型号菜单该重新保存一次。
+describe('Claude Desktop model menu out of date', () => {
+  const owned: Partial<ExternalClientStatus> = { tool: 'claudeDesktop', installed: true, version: '1.2.3', configured: true, configurationReady: true, configurationSource: 'xingmang', model: 'claude-opus-5-5', modelsOutdated: true }
+
+  it('says the model list needs a sync instead of the version and model', () => {
+    expect(present(owned)).toMatchObject({ configurationStatus: 'ready', modelsOutdated: true, detail: '可用模型已更新，模型列表尚未同步' })
+    expect(present({ ...owned, modelsOutdated: undefined })).toMatchObject({ modelsOutdated: false, detail: 'v1.2.3 · claude-opus-5-5' })
+  })
+
+  it('lets a pending line or key change speak first while Claude Desktop is open', () => {
+    expect(present({ ...owned, running: true, routePending: true, routeRecheck: true })).toMatchObject({ modelsOutdated: false, detail: 'v1.2.3 · 运行中 · 正在运行，完全退出后将自动切换到当前线路' })
+    expect(present({ ...owned, running: true, keyPending: true })).toMatchObject({ modelsOutdated: false, detail: 'v1.2.3 · 运行中 · 正在运行，完全退出后将自动更换为新密钥' })
+    expect(present({ ...owned, running: true })).toMatchObject({ modelsOutdated: true, detail: '可用模型已更新，模型列表尚未同步' })
+  })
+
+  it('does not ask while another profile, CC Switch or the official login is in use', () => {
+    expect(present({ ...owned, configured: false, configurationSource: 'other' }).modelsOutdated).toBe(false)
+    expect(present({ ...owned, configured: false, configurationSource: 'other', ccSwitchProfile: true }).modelsOutdated).toBe(false)
+    expect(present({ ...owned, officialAccount: true }).modelsOutdated).toBe(false)
+    expect(present({ ...owned, configurationError: 'config denied' }).modelsOutdated).toBe(false)
+  })
+})
+
 describe('visibleExternalClients', () => {
   it('drops the desktop-client rows on Linux, where none of them can be installed or opened', () => {
     const statuses = [status, { ...status, tool: 'claudeDesktop' as const }]
@@ -168,5 +191,29 @@ describe('visibleExternalClients', () => {
     const statuses = [status]
     expect(visibleExternalClients('win', statuses)).toBe(statuses)
     expect(visibleExternalClients('mac', statuses)).toBe(statuses)
+  })
+})
+
+// B11：顶部搜索以前对没装的 WorkBuddy、装不了的客户端也列「安装 X」，点了主进程只回「当前系统不支持一键安装」。
+describe('externalPaletteInstall', () => {
+  const desktop = { ...status, tool: 'claudeDesktop' as const }
+  it('offers no install for WorkBuddy, an installed client or one whose detection failed', () => {
+    expect(externalPaletteInstall(status, false)).toBeNull()
+    expect(externalPaletteInstall({ ...status, installSupported: false }, true)).toBeNull()
+    expect(externalPaletteInstall({ ...desktop, installed: true }, false)).toBeNull()
+    expect(externalPaletteInstall({ ...desktop, detectionError: '检测超时' }, false)).toBeNull()
+  })
+  it('takes the same way as the home card button when a one-click install is not possible', () => {
+    expect(externalPaletteInstall(desktop, false)).toBe('install')
+    expect(externalPaletteInstall({ ...desktop, installSupported: false }, true)).toBe('tutorial')
+    expect(externalPaletteInstall({ ...desktop, installSupported: false, officialDownloadUrl: 'https://claude.ai/download' }, false)).toBe('download')
+    expect(externalPaletteInstall({ ...desktop, installSupported: false }, false)).toBeNull()
+  })
+  it('only offers an install where the home card offers one', () => {
+    for (const patch of [{}, { tool: 'claudeDesktop' as const }, { detectionError: '检测超时' }, { tool: 'claudeDesktop' as const, installSupported: false }]) {
+      const value = present(patch)
+      const way = externalPaletteInstall(value.status, false)
+      expect(way === 'install', JSON.stringify(patch)).toBe(value.action === 'install' && !value.disabled)
+    }
   })
 })

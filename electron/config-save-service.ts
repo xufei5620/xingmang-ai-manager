@@ -12,6 +12,7 @@ import { offeredModelUpgradeKey, type SeededToolDefault } from './app-settings'
 import { activeProviderIds, type ProviderId, providerIds } from './catalog'
 import { type CcSwitchLeftover, inspectCcSwitchInstalled, resolveCcSwitchLeftover } from './cc-switch-leftover'
 import { buildClaudeStatusLineCommand } from './claude-status-line'
+import { providerConfigRoot } from './codex-home'
 import { createConfigReadCache } from './config-read-cache'
 import {
   buildCliHookInvocation,
@@ -61,6 +62,7 @@ import {
   inspectCodexModelCatalogOnDisk,
   inspectManagedCliHookParts,
   inspectManagedCliHookTargets,
+  inspectOfficialLogin,
   inspectRetiredGeminiIntegrations,
   managedGlobalResponseLanguagePresent,
   type NativeConfigInspection,
@@ -314,6 +316,7 @@ interface ConfigFileReads {
   routeRecords: ToolRouteFollowState['providers']
   providers: Record<ProviderId, {
     current: NativeConfigInspection
+    officialLoginPresent?: boolean | null
     hooks: { stale: boolean; shellChanged: boolean; missing: boolean } | null
     ownership: ToolConfigOwnership
   }>
@@ -452,9 +455,10 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       ...(rememberedWorkspace && stored.workspaceChosenAt !== undefined ? { rememberedWorkspaceChosenAt: stored.workspaceChosenAt } : {}),
       providers: Object.fromEntries(
         providerIds.map((id) => {
-          const { current, hooks, ownership } = providers[id]
+          const { current, hooks, ownership, officialLoginPresent } = providers[id]
           return [id, {
             ...toNativeConfigSummary(current),
+            ...(officialLoginPresent !== undefined ? { officialLoginPresent } : {}),
             configurationOwnership: ownership,
             configurationAccountMatched: Boolean(owner) && current.hasApiKey && current.matchesRelay
               && cachedKeys.some((entry) => entry.provider === id && entry.key === current.apiKey),
@@ -501,6 +505,8 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       const paths = providerConfigPaths(id, providerRoots)
       return [path.dirname(paths[0]), ...paths]
     })
+    // Claude Code 的两份登录记录不经下面那套记录读过哪几份的读法，这里自己盯着：登录、/logout 改的就是它们。
+    if (!previewOnboarding) watched.push(...claudeLoginRecordPaths())
     // 看配置和看钩子读的是同一份文件，这一整遍只读一遍。
     return configReads.read(key, watched, () => withRecordedConfigReads(() => ({
       routeRecords: toolRouteFollow.read().providers,
@@ -508,11 +514,26 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
         const current = inspectNativeProviderConfig(id)
         return [id, {
           current,
+          // 填了密钥或地址的不会是官方来源，不去读那份可能很大的 ~/.claude.json（#2375 B09）。
+          ...(id === 'claude' && !previewOnboarding && !current.hasApiKey && !current.actualBaseUrl ? { officialLoginPresent: inspectClaudeLogin() } : {}),
           hooks: previewOnboarding ? null : managedCliHooksState(id),
           ownership: configOwnership.read(id, current, owner),
         }]
       })) as ConfigFileReads['providers'],
     })))
+  }
+
+  function claudeLoginRecordPaths(): string[] {
+    return [path.join(providerRoots.userHome, '.claude.json'), path.join(providerConfigRoot('claude', providerRoots), '.credentials.json')]
+  }
+
+  /** 登录记录所在的位置被换成链接之类、查不了的，同样说不准。 */
+  function inspectClaudeLogin(): boolean | null {
+    try {
+      return inspectOfficialLogin('claude', providerRoots)
+    } catch {
+      return null
+    }
   }
 
   function inspectCodexReadiness(previewOnboarding: boolean): CodexReadinessStatus {
@@ -1818,7 +1839,10 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
       }
       assertUnchanged()
       const restoreOwnership = configOwnership.remember('codex', before)
-      await configOwnership.write('codex', before, 'manual', owner)
+      // 来源记录上的模板版本说的是当前账号那份有多旧，切到 DeepSeek 时那份正好存成快照。记成「手动」时照抄过去：
+      // 不抄就读成 0，换回当前账号时客户在第 10 版以后自己改回的「按请求」会被当成老模板再换一次（复查 K3）。
+      const templateRevision = configOwnership.templateRevision('codex', before) ?? undefined
+      await configOwnership.write('codex', before, 'manual', owner, templateRevision)
       let result: NativeConfigSaveResult
       try {
         assertUnchanged()
@@ -1836,7 +1860,7 @@ export function createConfigSaveService(context: ServiceContext, dependencies: C
         }
         throw error
       }
-      await configOwnership.write('codex', inspectNativeProviderConfig('codex'), 'manual', owner)
+      await configOwnership.write('codex', inspectNativeProviderConfig('codex'), 'manual', owner, templateRevision)
       await noteSeededToolDefaults('codex')
       accountRouteFollowed.delete('codex')
       runtimeLog?.log('info', 'config', 'deepseek.saved', 'Codex 已改用 DeepSeek 开放平台', { model, mode: payload.mode, catalog: typeof codexModelCatalog === 'string' })

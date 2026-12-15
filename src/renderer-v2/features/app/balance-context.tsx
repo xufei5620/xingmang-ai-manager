@@ -90,6 +90,8 @@ export function useUsableSubscription(api: XingmangApi, scope: string | null, ba
    * 钱包 $0、靠订阅用的客户这时不能被说成「余额是 $0，去充值」（F1）。账号不支持订阅、没登录时为 false。
    */
   subscriptionUnknown: boolean
+  /** 读到的扣费顺序是「只用订阅」，不管手上有没有能扣的订阅（S5）；没读到、账号不支持订阅时为 false。 */
+  subscriptionOnly: boolean
   /** 付款到账、兑换成订阅之后调：首页那行订阅马上跟着变，不等几分钟。 */
   refresh: () => Promise<void>
 } {
@@ -121,11 +123,12 @@ export function useUsableSubscription(api: XingmangApi, scope: string | null, ba
     return subscribeBalanceReads(balanceStore, look)
   }, [cache, scope, balanceStore])
   const refresh = useCallback(() => cache.refreshNow(scope), [cache, scope])
-  if (!scope) return { subscription: null, subscriptionUnknown: false, refresh }
-  if (snapshot.scope !== scope || snapshot.readAt === null) return { subscription: null, subscriptionUnknown: true, refresh }
+  if (!scope) return { subscription: null, subscriptionUnknown: false, subscriptionOnly: false, refresh }
+  if (snapshot.scope !== scope || snapshot.readAt === null) return { subscription: null, subscriptionUnknown: true, subscriptionOnly: false, refresh }
   return {
     subscription: resolveUsableSubscription(snapshot.self, { now: Date.now(), quotaPerUnit, planNames: snapshot.planNames }),
     subscriptionUnknown: false,
+    subscriptionOnly: snapshot.self?.billingPreference === 'subscription_only',
     refresh,
   }
 }

@@ -57,6 +57,16 @@ describe('external tool configuration', () => {
     expect(inspect()).toMatchObject({ configured: false, configurationSource: 'other' })
   })
 
+  it('hands the post-save check the WorkBuddy model just saved, and none in its place when that one is not there', async () => {
+    const home = temporaryHome()
+    const relay = 'https://xm.solov.cc/v1'
+    await saveExternalToolConfig('workbuddy', platform, { userHome: home }, { model: 'gpt-5.4', apiKey: 'sk-first-test', baseUrl: relay })
+    await saveExternalToolConfig('workbuddy', platform, { userHome: home }, { model: 'gpt-5.5', apiKey: 'sk-second-test', baseUrl: relay })
+    expect(resolveExternalToolProbeCredential('workbuddy', platform, { userHome: home }, relay)).toEqual({ apiKey: 'sk-first-test', model: 'gpt-5.4' })
+    expect(resolveExternalToolProbeCredential('workbuddy', platform, { userHome: home }, relay, undefined, 'gpt-5.5')).toEqual({ apiKey: 'sk-second-test', model: 'gpt-5.5' })
+    expect(resolveExternalToolProbeCredential('workbuddy', platform, { userHome: home }, relay, undefined, 'gpt-5.6')).toBeNull()
+  })
+
   it('inspects the effective OpenCode JSONC default and distinguishes another account site', async () => {
     const { home, target } = existingConfig('opencode', '{\n// preserved\n"model":"other/model"\n}', 'opencode.jsonc')
     await saveExternalToolConfig('opencode', platform, { userHome: home }, { model: 'deepseek-test', apiKey: 'sk-private-test', protocol: 'responses' })

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode } from 'react'
 import { ArrowRight, BookOpen, Check, ChevronRight, Download, FolderOpen, Info, MessageSquare, Play, Plug, Plus, RefreshCw, RotateCcw, TriangleAlert, X, Zap } from 'lucide-react'
 import type { AccountBalance, AccountProfile, AccountSourceTarget, AntigravityStatus, AntigravityTarget, ExternalClientStatus, ExternalToolId, MultiProviderSessionPage, OfficialChatGptAccount, ProviderId, WindowsRestartResult } from '../../../../electron/ipc-contract'
-import { presentExternalClients } from './external-model'
+import { externalModelsSyncLabel, presentExternalClients } from './external-model'
 import { presentAntigravity, type AntigravityPresentation } from './antigravity'
 import { installedToolCount } from './installed-count'
 import { desktopUpdateFailedLine, externalUpdateTarget, type DesktopUpdateTool } from './desktop-update'
@@ -125,6 +125,8 @@ export interface HomeProps {
   subscription?: UsableSubscription | null
   /** 订阅还没读到（刚登录、读失败）：不知道有没有，钱的提醒和「余额为零」都先不说（F1）。缺省 = 读到了。 */
   subscriptionUnknown?: boolean
+  /** 扣费顺序是「只用订阅」：没有能扣的订阅时不拿钱包算还能用几天（S5）。缺省 = 不是。 */
+  subscriptionOnly?: boolean
   jobs: Record<string, ToolJob>
   externalClients: ExternalClientStatus[]
   externalLoading: boolean
@@ -178,6 +180,11 @@ export interface HomeProps {
   /** 在资源管理器 / 访达里打开这个工具的配置文件夹；缺省 = 不给这个菜单项（旧行为）。 */
   onOpenConfigDirectory?(tool: ToolId): void
   onConfigureExternal(tool: ExternalToolId): void
+  /**
+   * Claude Desktop 卡下面的「立即同步」：开机核出型号菜单该重新保存一次（0.2.27 复查 L1），说一句再打开它的配置窗口；
+   * 缺省 = 不给这个链接（旧行为）。
+   */
+  onSyncExternalModels?(tool: ExternalToolId): void
   onInstallExternal(tool: ExternalToolId): void
   /** 中止正在进行的客户端安装；缺省 = 不给这颗按钮（旧行为）。 */
   onCancelInstallExternal?(tool: ExternalToolId): void
@@ -853,7 +860,7 @@ export function Home(props: HomeProps) {
   const subscriptionUnknown = props.subscriptionUnknown === true
   const usageDollars = (quota: number) => balance && balance.quotaPerUnit > 0 ? quota / balance.quotaPerUnit : null
   const weekUsd = usage ? usageDollars(usage.weekQuota) : null
-  const runway = account ? buildBalanceRunway({ walletUsd: dollars, subscription, subscriptionUnknown, weekUsageUsd: weekUsd }) : null
+  const runway = account ? buildBalanceRunway({ walletUsd: dollars, subscription, subscriptionUnknown, subscriptionOnly: props.subscriptionOnly, weekUsageUsd: weekUsd }) : null
   const moneyNotice = props.supportsBilling !== false ? homeMoneyNotice(dollars, subscription, runway, subscriptionUnknown) : null
   const walletEmpty = homeWalletEmpty(dollars, subscription, props.supportsBilling !== false, subscriptionUnknown)
   // 拦着时工具卡上「安装」「更新」换的字；不拦是 null，照原来的字。
@@ -1360,7 +1367,10 @@ export function Home(props: HomeProps) {
           ? <Button variant="secondary" size="sm" title={restoreTitle} loading={Boolean(switchJob)} onClick={() => props.onSwitchExternalSource?.(tool.id, 'account')} testId={`tool-${tool.id}-replace-cc-switch`}>{restoreLabel}</Button>
         : <Button size="sm" variant={tool.status.installed ? 'primary' : 'secondary'} loading={Boolean(launchJob)} disabled={primaryDisabled} title={primaryTitle}
           icon={installs ? Download : undefined} onClick={singleActivation(primary)} testId={tool.action === 'configure' ? `home-client-${tool.id}` : `tool-${tool.id}-primary`}>{primaryLabel}</Button>
-    const link = updateTarget ? <button type="button" className="xm-tool-card-link" onClick={() => props.onUpdateDesktopApp?.(tool.id, updateTarget)} data-testid={`tool-${tool.id}-update`}>
+    // 同命令行工具：先给修的，再给「可更新到 v…」。
+    const link = !job && tool.modelsOutdated && props.onSyncExternalModels
+      ? <button type="button" className="xm-tool-card-link" disabled={externalCached} onClick={() => props.onSyncExternalModels?.(tool.id)} data-testid={`tool-${tool.id}-sync-models`}><span>{externalModelsSyncLabel}</span></button>
+      : updateTarget ? <button type="button" className="xm-tool-card-link" onClick={() => props.onUpdateDesktopApp?.(tool.id, updateTarget)} data-testid={`tool-${tool.id}-update`}>
       <RefreshCw size={12} aria-hidden="true" /><span>{gatedUpdateLabel ?? `可更新到 ${versionText(updateTarget)}`}</span></button>
       : status === 'missing' && tool.id === 'workbuddy'
         ? <span className="v2-tool-external-note" data-testid="tool-workbuddy-install-note">安装后点击「重新检测」即可自动连接</span>

@@ -194,6 +194,15 @@ function clipDuration(seconds: number): number {
   return clamp(roundSeconds(seconds), minimumTimelineClipDurationSeconds, maximumTimelineSeconds)
 }
 
+/**
+ * An edit that leaves every field as it was (a blurred field nobody changed, a name
+ * whose only change was trimmed away) must not add an undo step or drop the export.
+ */
+function sameFields<T extends object>(a: T, b: T): boolean {
+  const keys = Object.keys(a) as (keyof T)[]
+  return keys.length === Object.keys(b).length && keys.every((key) => Object.is(a[key], b[key]))
+}
+
 /** Verify the whole selection before a store event can invalidate an export or redo stack. */
 export function checkTimelineAppend(clips: readonly PersistedTimelineClip[], durations: readonly number[]): number {
   if (clips.length + durations.length > maximumSequenceClips) {
@@ -478,7 +487,10 @@ export function createTimelineStore(
     },
     renameSequence(sequenceId, name) {
       const trimmed = name.trim().slice(0, 160)
-      if (!trimmed || !present.sequences.some((item) => item.id === sequenceId)) return false
+      const current = present.sequences.find((item) => item.id === sequenceId)
+      if (!trimmed || !current) return false
+      // The same name (or only spaces around it) is not an edit: no undo step, keep the export.
+      if (current.name === trimmed) return true
       applyChange({
         sequences: present.sequences.map((item) => (item.id === sequenceId ? { ...cloneSequence(item), name: trimmed } : cloneSequence(item))),
         activeSequenceId: present.activeSequenceId,
@@ -918,6 +930,7 @@ export function createTimelineStore(
           ...(patch.size !== undefined ? { size: patch.size } : {}),
         }
         updated = next
+        if (sameFields(current, next)) return null
         return {
           ...sequence,
           subtitles: list.map((item, idx) => (idx === index ? next : item)),
@@ -976,6 +989,7 @@ export function createTimelineStore(
           ...(patch.fadeOutSeconds !== undefined ? { fadeOutSeconds: clamp(roundSeconds(patch.fadeOutSeconds), 0, maximumFadeOutSeconds) } : {}),
         }
         updated = next
+        if (sameFields(current, next)) return null
         return {
           ...sequence,
           audioClips: list.map((item, idx) => (idx === index ? next : item)),

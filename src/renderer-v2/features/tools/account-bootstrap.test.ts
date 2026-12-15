@@ -283,15 +283,49 @@ describe('account managed Key bootstrap', () => {
           { provider: 'codex' as ProviderId, group: 'group', message: '当前分组未返回可用模型' },
         ],
       })),
-      scanSystem: vi.fn(async () => system(['claude'])),
+      scanSystem: vi.fn(async () => system(['claude', 'codex'])),
       getSettings: vi.fn(async () => settings),
       getConfig: vi.fn(async () => structuredClone(current)),
-      configureManagedCliKeys: vi.fn(async () => ({ configured: [], failed: [{ provider: 'claude' as ProviderId, message: networkFailureMessages.dns }] })),
+      configureManagedCliKeys: vi.fn(async () => ({ configured: [], failed: [
+        { provider: 'claude' as ProviderId, message: networkFailureMessages.dns },
+        { provider: 'codex' as ProviderId, message: '当前分组未返回可用模型' },
+      ] })),
     }
 
     await expect(
       bootstrapAccountTools(api, 17, undefined, 'restore', undefined, memoryStorage()),
     ).resolves.toMatchObject({ networkBlocked: false })
+  })
+
+  // S2：没装的 Grok 签不下 Key（不管为什么）不该挡住已装 Codex 联网以后补写，也不该让已写好的那一轮白白再补一次。
+  it.each([
+    ['a non-network reason keeps an installed tool waiting for the network', '当前分组未返回可用模型', networkFailureMessages.offline, true],
+    ['a network failure alone triggers no retry once the installed tool is written', networkFailureMessages.offline, null, false],
+  ] as const)('ignores the key result of a tool that is not installed: %s', async (_name, grokMessage, codexMessage, expected) => {
+    const current = config()
+    const api: AccountBootstrapBridge = {
+      getAccountSession: vi.fn(async () => ({ authenticated: true, account: { userId: 17, username: 'member', quota: 0, usedQuota: 0, group: 'default', role: 1 } })),
+      syncManagedCliKeys: vi.fn(async () => ({
+        ready: codexMessage ? [] : [{ provider: 'codex' as ProviderId, group: 'group', name: 'codex' }],
+        failed: [
+          { provider: 'grok' as ProviderId, group: 'group', message: grokMessage },
+          ...(codexMessage ? [{ provider: 'codex' as ProviderId, group: 'group', message: codexMessage }] : []),
+        ],
+      })),
+      scanSystem: vi.fn(async () => system(['codex'])),
+      getSettings: vi.fn(async () => settings),
+      getConfig: vi.fn(async () => structuredClone(current)),
+      configureManagedCliKeys: vi.fn(async (input: Parameters<AccountBootstrapBridge['configureManagedCliKeys']>[0]) => {
+        if (codexMessage) return { configured: [], failed: [{ provider: 'codex' as ProviderId, message: codexMessage }] }
+        for (const provider of input.providers) current.providers[provider] = { ...current.providers[provider], exists: true, hasApiKey: true, matchesRelay: true, actualBaseUrl: current.providers[provider].baseUrl, model: 'model', configurationOwnership: 'account' }
+        return { configured: [...input.providers], failed: [] }
+      }),
+    }
+
+    const result = await bootstrapAccountTools(api, 17, undefined, 'login', undefined, memoryStorage())
+
+    expect(api.configureManagedCliKeys).toHaveBeenCalledWith(expect.objectContaining({ providers: ['codex'] }))
+    expect(result.networkBlocked).toBe(expected)
   })
 
   // 主进程不再替已下线的 Gemini CLI 签 Key；万一回来的结果里还带着它，首页横幅不提它，也不拿它当断网的证据。

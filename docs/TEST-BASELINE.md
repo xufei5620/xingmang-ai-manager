@@ -63,6 +63,9 @@ after 18 minutes.`，前面的用例全过。那是机器慢（#873 那三次，
 `XINGMANG_TEST_SHARD` 的分母跟着改、`quality.yml` 的矩阵多派发一片，不是调大上限，也不是重跑了事。
 Linux 的 `linux-renderer-v2-browser` 也是这样拆的（`test:v2:browser:fixture:linux:N`，按 Linux 上的实测耗时分文件），
 它没有单设步骤上限，作业上限 30 分钟；逼近了同样多加一份。
+`renderer-v2-e2e-N` 两片同理（步骤上限 10 分钟，2026-12-15 从一片拆成两片）：`e2e/v2-business.test.mjs`
+按 `XINGMANG_TEST_SHARD` 把用例轮流发给各片，`v2-local-avatar` 整个放在第 2 片；逼近 10 分钟就加
+`test:v2:browser:e2e:3`、分母改成 3、矩阵多派发一片，`scripts/ci-workflow-config.test.cjs` 会核对各片加起来正好是整份。
 
 ### 顺带纠正一条流传已久的说法：CI 上的 Defender 与此无关
 
@@ -393,6 +396,7 @@ click stall evidence, taken 7004ms after the click started (each probe waits at 
 这两种跟 PR 的改动无关，但照记账规矩第 6 条一样要记：同一步两周内第二次，就该查缓存或重试是不是坏了。
 
 - **Linux 作业的「Install Chromium's system libraries」**，报 `apt could not install Chromium's system libraries after 3 bounded attempts`（沿用 10-26、11-20）。两种原因都见过：那台 runner 下包只有几十 KB/s；那台 runner 的 apt 没刷到 Ubuntu 的源（`E: Unable to locate package …`）。#1448 起这些 .deb 存在 Actions 缓存里，日志里看四句就知道缓存起没起作用：`Cache restored from key: chromium-apt-…`、`Seeded apt's download folder with N of M cached .deb files`、apt 自己的 `Need to get …`、`Kept N .deb files`（缓存键和 `Seeded…`、`Kept…` 两句 12-01 对过 `quality.yml` 和 `scripts/ci-install-chromium-deps.sh`，还在）。没命中多半是 runner 镜像或 Playwright 刚升级、main 还没存上新的一份：只有推到 main 的那一轮 linux-test 才存，PR 只读。脚本三次尝试各限 360、240、180 秒。
+  第三种已经修掉（12-15）：`E: Failed to fetch https://packages.microsoft.com/ubuntu/26.04/prod/dists/resolute/InRelease  403  Forbidden` 加 `… is no longer signed`，三次一样（#2354 run 48810085600、#2472 run 49558631745）。Ubuntu 的源都通，是镜像自带的微软源在部分出口回 403，apt 只要一个源取不下来就整个退出。现在开装前 `scripts/ci-apt-set-aside-microsoft-sources.sh` 先把它挪进 `/etc/apt/ci-set-aside-sources`，日志里有一句 `Set aside N apt source file(s) …`；三份工作流里像客户那样装 deb 的那一步也是。再见到微软源的报错，先看这句在不在。
 - **`linux-package` 打包那一步**，报 `Response code 504 (Gateway Time-out) for https://github.com/electron/electron/releases/download/…/electron-…-linux-<arch>.zip`（沿用 11-09，#1587 两个架构各一次）。electron-builder 从 GitHub 下 Electron 的压缩包没下到，还没碰到改动的代码。
 
 ### 记账以前修掉的：指纹 → 修在哪

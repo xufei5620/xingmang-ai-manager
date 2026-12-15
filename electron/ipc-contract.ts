@@ -1453,7 +1453,7 @@ export interface XingmangInvokeContract {
    * mode 省略 = 开新对话(旧行为);resumeLast 由主进程按工具映射成固定参数。
    * sessionId 只给 Codex、Claude Code、Grok CLI 的 resumeLast:那条记录自己的 id(`codex:<UUID>`,
    * `claude:` / `grok:` 加 64 位十六进制),主进程在记录里核对过、且就在 workspace 里,才按
-   * 记录里读出的编号接,否则照旧按目录找最近一条。
+   * 记录里读出的编号接;核对不上就不打开,报「未能找到所选对话」(#2375 R8),不再退回按目录找最近一条。
    */
   launchCli: IpcInvokeDefinition<
     'cli:launch',
@@ -2018,6 +2018,11 @@ export interface XingmangEventContract {
    * 那两张卡，不借线路那一声，免得把三个外部客户端再检测一遍（复查 A 第 2 轮第 2 条）。
    */
   onAntigravitySettingsFollowed: IpcEventDefinition<'antigravity:settings-followed', undefined>
+  /**
+   * 主进程在后台核完外部客户端、有话要首页说或者改了它的配置（开机核 Claude Desktop 的型号菜单，0.2.27 复查 L1）。
+   * 载荷为空：界面只重读客户端那一栏，不强制重新盘点本机。
+   */
+  onExternalClientsChanged: IpcEventDefinition<'external-clients:changed', undefined>
   onAccountSessionChanged: IpcEventDefinition<'account:session-changed', AccountSessionState>
   onAccountUsageChanged: IpcEventDefinition<'account:usage-changed', AccountUsageChangedEvent>
   /** 本机账号存储被重建。载荷为空：备份文件名与账号内容都不跨 IPC。 */
@@ -2368,6 +2373,7 @@ export const ipcEventChannels = {
   onExternalClientLaunchProgress: 'external-clients:launch-progress',
   onAntigravityInstallProgress: 'antigravity:install-progress',
   onAntigravitySettingsFollowed: 'antigravity:settings-followed',
+  onExternalClientsChanged: 'external-clients:changed',
   onAccountSessionChanged: 'account:session-changed',
   onAccountUsageChanged: 'account:usage-changed',
   onAccountVaultRecovered: 'account:vault-recovered',

@@ -64,6 +64,21 @@ describe('plugins hub', () => {
     expect(html).toContain('data-testid="picker-grok-home"')
   })
 
+  // C4-43：装到一半「前往首页安装」跟别的选项一起灰着，不能借它把正在装的框关掉。
+  it('greys the home page shortcut with the rest of the picker while an install is running', () => {
+    const html = renderToStaticMarkup(createElement(HubToolPicker, {
+      entry: { ...browser, installs: [installed('claude')], curated: undefined },
+      context: { tools: ['claude', 'codex'] },
+      selected: ['codex'],
+      onToggle: () => undefined,
+      onOpenHome: () => undefined,
+      disabled: true,
+      testId: 'picker',
+    }))
+    expect(html).toMatch(/aria-pressed="true" disabled="" data-testid="picker-codex"/)
+    expect(html.match(/<button[^>]*data-testid="picker-grok-home"[^>]*>/)?.[0]).toContain('disabled=""')
+  })
+
   it('passes busy to the uninstall and marketplace removal confirmation dialogs so Esc and 取消 stay locked mid-operation', () => {
     const deleteBusyHtml = renderToStaticMarkup(createElement(HubDeleteConfirmDialog, {
       deletion: { entry: browser, install: installed('claude') },

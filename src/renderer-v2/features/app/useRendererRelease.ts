@@ -12,6 +12,8 @@ import { readWindowSession, writeWindowSession } from '../../window-session'
  *   第一次报告也是「准备好了」：重新加载那一会儿托盘、系统通知要的跳页先存在主进程，收到它才发过来。
  * - 记下现在停在哪一页（sessionStorage，同一个窗口重新加载还在），重新加载以后回到那一页。
  * - 重新加载的这一次，开机那几句提示、开机检查不再来一遍（useAppBoot、useStartupChecks 看 restoredBoot）。
+ *
+ * 界面中断后主进程自动重新加载的那一次（renderer-recovery.ts）也走这里的「回到那一页」。
  */
 
 const pageKey = 'xingmang-v2-release-page'
