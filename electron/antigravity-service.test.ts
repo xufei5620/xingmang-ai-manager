@@ -601,7 +601,8 @@ describe('createAntigravityService openDesktop on Windows', () => {
     }
   })
 
-  it('waits for an announcement still going out after taking away the old environment values before starting the app', async () => {
+  // 复查第 3 块 A7：以前要等补发的系统通知发完（最长两分钟）才起，升级后第一次打开干等。设置是直接交给它的，不靠这声通知。
+  it('starts the app at once while an announcement is still going out after taking away the old environment values', async () => {
     let finish: () => void = () => undefined
     const announceWindowsEnvironment = vi.fn(() => new Promise<void>((resolve) => { finish = resolve }))
     const h = harness({
@@ -615,12 +616,67 @@ describe('createAntigravityService openDesktop on Windows', () => {
         },
       },
     })
-    const opening = h.service.openDesktop(resolveKey)
-    await vi.waitFor(() => expect(announceWindowsEnvironment).toHaveBeenCalledOnce())
-    await new Promise((resolve) => setTimeout(resolve, 10))
-    expect(h.launches).toEqual([])
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(announceWindowsEnvironment).toHaveBeenCalledOnce()
+    expect(h.launches).toHaveLength(1)
+    expect(h.launches[0].env).toEqual(expect.objectContaining(writtenEnvironment))
     finish()
-    await expect(opening).resolves.toEqual({ opened: true })
+  })
+
+  it('does not later ask to close the app it started itself while that announcement was still going out', async () => {
+    let now = 1_000
+    let finish: () => void = () => undefined
+    const options: HarnessOptions = {
+      files: [windowsDesktop],
+      legacy: writtenEnvironment,
+      runningWindows: [],
+      overrides: {
+        now: () => now,
+        announceWindowsEnvironment: () => new Promise<void>((resolve) => { finish = resolve }),
+        clearWindowsEnvironment: async (_expected, clearOptions) => {
+          clearOptions?.unannounced?.(new Error('stopped'))
+          return 'removed'
+        },
+      },
+    }
+    const h = harness(options)
+    now = 2_000
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    options.runningWindows = [windowsProcess(windowsDesktop, 2_001)]
+    now = 90_000
+    finish()
+    await vi.waitFor(() => expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.announced'))
+    h.deps.writeSettingsFile = async () => 'unchanged'
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(h.launches).toHaveLength(2)
+  })
+
+  it('still asks to close an app opened from the Start menu before the one it started while the announcement was going out', async () => {
+    let now = 1_000
+    let finish: () => void = () => undefined
+    const h = harness({
+      files: [windowsDesktop],
+      legacy: writtenEnvironment,
+      // 撤掉旧环境变量后、补发的通知还没发完时从开始菜单打开的那一份：资源管理器还给着旧的，它盖过设置文件。
+      runningWindows: [windowsProcess(windowsDesktop, 1_500)],
+      overrides: {
+        now: () => now,
+        announceWindowsEnvironment: () => new Promise<void>((resolve) => { finish = resolve }),
+        clearWindowsEnvironment: async (_expected, options) => {
+          options?.unannounced?.(new Error('stopped'))
+          return 'removed'
+        },
+      },
+    })
+    await h.service.configure(resolveKey)
+    h.deps.writeSettingsFile = async () => 'unchanged'
+    now = 2_000
+    // 补发还没发完，那一份起得比撤设置晚，这一下认不出它是旧的，照常打开（开着的那一份被叫到前面）。
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    now = 90_000
+    finish()
+    await vi.waitFor(() => expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.announced'))
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
     expect(h.launches).toHaveLength(1)
   })
 

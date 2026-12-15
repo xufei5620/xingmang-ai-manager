@@ -536,8 +536,10 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   // 资源管理器已经换上新设置，不再请他关（复查 A 第 2 轮第 2 条）。开着的都比它晚（或都没开）以后清掉。
   // 只记在这次运行里：星芒重启后没有这一笔，改写时开着、一直没关的那一份点「打开」会被直接叫到前面（同 #2156 以前）。
   let windowsSettingsWrittenAt: number | null = null
-  // Windows 上撤以前那份环境变量时，通知被时限掐断以后补发的那一声（announceWindowsSettingsAgain）；发完清掉。打开桌面端前等它。
+  // Windows 上撤以前那份环境变量时，通知被时限掐断以后补发的那一声（announceWindowsSettingsAgain）；发完清掉。
   let windowsAnnouncement: Promise<void> | null = null
+  // 补发还没发完时星芒自己起过桌面端：第一次是在什么时候（起之前那一刻）。补发完清掉。
+  let windowsLaunchedWhileAnnouncing: number | null = null
   // 以前的版本写下的那份（retireLegacySettings）：撤成了（或者本来就没有）这次运行里不再看；检测那一步只试一次，
   // 没撤成的由写、撤、跟的那几步再试。同一时刻只跑一轮。
   let legacyRetired = false
@@ -1001,17 +1003,33 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   /**
    * Windows 上撤以前那份环境变量报错，再读一遍值其实已经撤掉（antigravity-windows-environment.ts 的 unannounced）：值算撤了，
    * 可那声通知被时限掐断，后面的窗口没收到，资源管理器可能还带着旧的，经它打开的 Antigravity 还用那份（它盖过设置文件）。
-   * 另起一次只通知、不改值的，时限放宽到两分钟，不挡客户点的这一步往下走；打开桌面端之前等它（openDesktopOnWindows）。
+   * 另起一次只通知、不改值的，时限放宽到两分钟，不挡客户点的这一步往下走；打开桌面端也不等它（复查第 3 块 A7）。
    * 补发完再记一次改写时刻：在它之前从开始菜单打开的那一份拿的还是旧的，点「打开」时请客户先关掉。
    * 前一次还没发完又来一次：排在它后面再发一遍（这次改的值，前一次可能没赶上）。补发也没发完只记日志。
    */
   function announceWindowsSettingsAgain(error: unknown): void {
     log('warn', 'antigravity.settings.unannounced', '以前写的 Antigravity 设置已撤掉，系统通知没发完，在后台补发', { error })
     const round: Promise<void> = announceWindowsSettingsAfter(windowsAnnouncement).finally(() => {
-      noteWindowsSettingsWritten()
-      if (windowsAnnouncement === round) windowsAnnouncement = null
+      noteWindowsSettingsAnnounced()
+      if (windowsAnnouncement === round) {
+        windowsAnnouncement = null
+        windowsLaunchedWhileAnnouncing = null
+      }
     })
     windowsAnnouncement = round
+  }
+
+  /**
+   * 补发完记的改写时刻。补发期间星芒自己起过桌面端的，记到那次起之前为止：设置是直接交给那一份的，不靠这声通知，
+   * 补发完不能把它当成旧的、下次点「打开」请客户关掉它。那次起之前从开始菜单打开的照旧算旧；起之后、补发完之前
+   * 从开始菜单打开的认不出来，跟以前一样最坏是那一份还用旧设置。比这晚的改写（写设置、撤设置）照旧算数。
+   */
+  function noteWindowsSettingsAnnounced(): void {
+    if (platform !== 'win32') return
+    const announcedAt = (deps.now ?? Date.now)()
+    const launchedAt = windowsLaunchedWhileAnnouncing
+    const settledAt = launchedAt === null ? announcedAt : Math.min(announcedAt, launchedAt)
+    windowsSettingsWrittenAt = Math.max(windowsSettingsWrittenAt ?? settledAt, settledAt)
   }
 
   /** 等前一次补发发完再发这一次；发不完只记日志，不往外抛（打开桌面端那一步在等它）。 */
@@ -1097,9 +1115,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       environment = configured.environment
       outcome = configured.outcome
     }
-    // 撤以前那份环境变量的那声通知没发完、正在补发：等它发完再打开。打开的这一份设置是直接交给它的，不靠这声通知；等它是为了
-    // 补发完记下的改写时刻落在这次打开之前，不然下次点「打开」会把这一份当成旧的、请客户先关掉（补发自己有时限，发不完也往下走）。
-    if (windowsAnnouncement) await windowsAnnouncement
+    // 撤以前那份环境变量的那声通知没发完、正在补发时不等它（复查第 3 块 A7：升级后第一次打开，以前要干等最长两分钟）。
+    // 打开的这一份设置是直接交给它的，不靠这声通知；下面记下这次起的时刻，补发完记改写时刻时不把它当成旧的。
     const processes = await windowsDesktopProcesses(executable)
     const running = processes === null ? null : processes.length > 0
     // 开着的里头有起得比最近一次改写早的（这次刚改的，或者之前装、打开命令行、后台跟时改的）：它拿的是旧的（或没有），请客户先关掉。
@@ -1119,6 +1136,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // 已经开着时不带口：第二个自己退出、把原来的叫到前面，口开不起来。原来那个要是星芒这次运行里带口起的，
     // 送脚本的连接还挂着，照旧是中文；客户自己开的那个照旧英文，关掉再从星芒打开才换。
     const chinese = running === true ? null : await prepareDesktopChinese()
+    const launchedAt = (deps.now ?? Date.now)()
     const pid = await launchProcess({
       executable,
       argv: chinese ? buildAntigravityDesktopDebugArguments(chinese.port) : [],
@@ -1127,6 +1145,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       windowsHide: false,
     })
     if (processes !== null) windowsSettingsWrittenAt = null
+    if (windowsAnnouncement) windowsLaunchedWhileAnnouncing ??= launchedAt
     log('info', 'antigravity.desktop.opened', '已打开 Antigravity', { running, outcome, official, chinese: chinese !== null })
     if (chinese) {
       watchChinese(chinese, pid, (port) => resolveWindowsAntigravityDebugPortListeners(port, { env, netstatExecutable: windowsNetstat(), run: execute }), isPortOpen)
