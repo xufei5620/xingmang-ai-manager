@@ -37,10 +37,10 @@ describe('data transfer wording', () => {
     expect(phrasesOnly(1, 0, 2)).toBe('已导入 1 条常用语。另有 2 条常用语未导入，本机最多保存 30 条。请在聊天页整理后重试。')
     expect(phrasesOnly(0, 1, 2)).toBe('另有 2 条常用语未导入，本机最多保存 30 条。请在聊天页整理后重试。')
     expect(phrasesOnly(2, 0, 0, true)).toBe('已导入设置。已导入 2 条常用语。')
-    // 跟对话一起导：对话那句照旧，导进来、放不下的常用语接在后面；全都已有不另说。
+    // 批的是「只导常用语时」：带着对话的文件照旧只说对话。
     const withConversations = (phrases: { added: number; existing: number; skipped: number }) =>
       dataTransferImportMessage({ fileConversations: 3, added: 3, updated: 0, skipped: 0, signedIn: true, settingsChanged: false, phrases })
-    expect(withConversations({ added: 2, existing: 0, skipped: 0 })).toBe('已导入 3 个对话。已导入 2 条常用语。')
+    expect(withConversations({ added: 2, existing: 0, skipped: 0 })).toBe('已导入 3 个对话。')
     expect(withConversations({ added: 0, existing: 2, skipped: 0 })).toBe('已导入 3 个对话。')
     // 没登录时常用语没导（聊天记录按账号存），照旧只说设置。
     expect(dataTransferImportMessage({ fileConversations: 0, added: 0, updated: 0, skipped: 0, signedIn: false, settingsChanged: false })).toBe('文件中的设置与本机一致，无需修改。')

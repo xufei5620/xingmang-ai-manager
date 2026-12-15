@@ -1344,8 +1344,10 @@ const methods = {
     // ?transferInstructions：文件里带了「给 AI 的长期嘱咐」，这台电脑上没写过；=conflict 时这台写过另一段，要先问。
     const instructions = query.get('transferInstructions')
     const conflictLabels = instructions === 'conflict' ? ['给 AI 的长期嘱咐'] : []
+    // ?transferPhrasesOnly：文件里没有对话，只有常用语，设置跟本机一样（#2375 B29）。
+    const conversations = query.has('transferPhrasesOnly') ? [] : [conversation]
     return {
-      conversations: exportableConversations({ ...createWorkspace('old-computer'), conversations: [conversation] }, { withWorks: query.has('transferWorks') }), phrases: ['旧电脑上存的一句'], settings: { version: 2 }, conflictingSettings: { version: 2 }, conflictLabels,
+      conversations: exportableConversations({ ...createWorkspace('old-computer'), conversations }, { withWorks: query.has('transferWorks') }), phrases: ['旧电脑上存的一句'], settings: { version: 2 }, conflictingSettings: { version: 2 }, conflictLabels,
       ...(query.has('transferWorks') ? { works } : {}),
       ...(query.has('transferWorks') && query.has('transferCanvasProjects') ? { canvasProjects } : {}),
       ...(instructions === null ? {} : instructions === 'conflict' ? { conflictingStandingInstructions: '回答请尽量简洁。' } : { standingInstructions: '回答请尽量简洁。' }),
