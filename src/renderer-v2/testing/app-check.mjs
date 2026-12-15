@@ -14129,6 +14129,23 @@ test('the chat page on screen when an import lands reads it again instead of sav
   } finally { await page.close() }
 })
 
+// #2375 B29：文件里只有常用语时，以前写进去了却说「文件中的设置与本机一致，无需修改。」。
+test('importing a file with only saved phrases says how many came over, then that they are all here', async () => {
+  const page = await open('chatImport&transferPhrasesOnly')
+  try {
+    await page.getByTestId('tool-row-claude').waitFor()
+    const settings = await openSettingsGroup(page, '备份迁移')
+    await settings.getByTestId('settings-transfer-import').click()
+    await waitForToast(page, '已导入 1 条常用语。')
+    await settings.getByTestId('settings-transfer-import').click()
+    await waitForToast(page, '文件中的常用语均已存在于本机。')
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('chat-phrases-open').click()
+    assert.deepEqual(await page.getByTestId('chat-phrases-dialog').locator('.chat-phrase-text').allTextContents(), ['旧电脑上存的一句'])
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // 设置 X-4：先导一次、旧电脑接着聊几天再导一次，以前后来聊的一条都过不来，还说「都有了」。
 test('a second import brings over what the old computer said after the first one', async () => {
   const page = await open('chatImport&chatImportContinued')
