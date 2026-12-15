@@ -446,6 +446,8 @@ async function setup(options: {
   codexVersion?: string
   /** 起出来的每份 Codex 对这些方法怎么回（FakeCodex.replies2）。 */
   codexReplies?: Record<string, (params: Record<string, unknown>) => Record<string, unknown>>
+  /** 现在登着哪个账号（CodexRemoteServiceOptions.currentAccount）；缺省不分账号。 */
+  currentAccount?: () => string | null
 } = {}): Promise<Setup> {
   const root = options.root ?? tempRoot()
   const home = path.join(root, 'home')
@@ -536,6 +538,7 @@ async function setup(options: {
     },
     randomInt: () => 42,
     ...(options.now ? { now: options.now } : {}),
+    ...(options.currentAccount ? { currentAccount: options.currentAccount } : {}),
     spawnCodex: async () => {
       spawnAskedCount += 1
       spawnAskWaiters.wake()
@@ -4893,6 +4896,7 @@ async function conversationSetup(options: {
   settingsUpdate?: (params: Record<string, unknown>) => Record<string, unknown>
   codexVersion?: string | null
   images?: boolean
+  currentAccount?: () => string | null
 } = {}): Promise<ConversationSetup> {
   const root = tempRoot()
   const workspace = path.join(root, 'home', 'projects', 'demo')
@@ -4910,6 +4914,7 @@ async function conversationSetup(options: {
     root,
     platform: process.platform,
     ...(options.images ? { images: true } : {}),
+    ...(options.currentAccount ? { currentAccount: options.currentAccount } : {}),
     ...(options.codexVersion === null ? {} : { codexVersion: options.codexVersion ?? '0.169.0' }),
     codexReplies: {
       'thread/list': () => ({ result: { data: list(folders), nextCursor: null, backwardsCursor: null } }),
@@ -5101,6 +5106,58 @@ describe('codex-remote-service continuing a Codex conversation from the phone', 
     const channel = await enabledAndPaired(s)
     await phoneReply(channel, '对话')
     expect(await phoneReply(channel, '对话 2')).toContain('已调整为「只读」，在电脑端继续时也将保持「只读」。')
+  })
+
+  // #2375 R1：选的对话记着是哪个账号选的。换了账号（切换、退出）不接它，回到新对话并说一声；换回来又接得上。
+  it('does not continue the chosen conversation under another account, and picks it up again after switching back', async () => {
+    let account = 'solov:42'
+    const { s } = await conversationSetup({ currentAccount: () => account })
+    const channel = await enabledAndPaired(s)
+    await phoneReply(channel, '对话')
+    expect(await phoneReply(channel, '对话 2')).toBe(switchedToB)
+    channel.handlers?.onInbound(text(alice, '跑一下测试'))
+    const first = s.codex[0]
+    await first.requestedUntil('turn/start', 1)
+    expect(first.requests('turn/start')[0].params).toMatchObject({ threadId: threadB })
+    first.notify('turn/completed', { threadId: threadB, turn: { id: 'tu-1', status: 'completed' } })
+    await vi.waitFor(async () => expect((await s.service.snapshot()).task).toBe('idle'))
+
+    account = 'solov:43'
+    await s.service.resetCodexSession('account-changed')
+    expect((await s.service.snapshot()).conversation).toBeUndefined()
+    channel.sent.length = 0
+    channel.handlers?.onInbound(text(alice, '换了账号再说一句'))
+    const second = await turnStarted(s, 1, 1)
+    expect(second.requests('thread/resume')).toHaveLength(0)
+    expect(second.requests('thread/start')).toHaveLength(1)
+    expect(second.requests('turn/start')[0].params).toMatchObject({ threadId: 'th-1' })
+    expect(channel.texts()[0]).toBe('当前为新对话，Codex 无法读取此前的对话内容。\n已收到，Codex 开始处理。')
+    // 选的那段还记着，换回原来的账号照样接。
+    expect((await s.store.readSettings()).conversation).toMatchObject({ threadId: threadB, account: 'solov:42' })
+    second.notify('turn/completed', { threadId: 'th-1', turn: { id: 'tu-1', status: 'completed' } })
+    await vi.waitFor(async () => expect((await s.service.snapshot()).task).toBe('idle'))
+    account = 'solov:42'
+    await s.service.resetCodexSession('account-changed')
+    expect((await s.service.snapshot()).conversation).toMatchObject({ id: threadB })
+  })
+
+  // 0.2.27 以前选的没记账号：头一次在登着的账号下接上就记下，之后换了账号同样不接。
+  it('stamps a conversation chosen before accounts were recorded with the account that first continues it', async () => {
+    let account = 'solov:42'
+    const { s, other } = await conversationSetup({ currentAccount: () => account })
+    await s.store.updateSettings((settings) => {
+      settings.workspaceDirectory = other
+      settings.conversation = { threadId: threadB, title: '整理接口文档', folder: other, updatedAt: codexSeconds(20, 9, 12) * 1000 }
+    })
+    expect((await s.service.snapshot()).conversation).toMatchObject({ id: threadB })
+    const channel = await enabledAndPaired(s)
+    channel.handlers?.onInbound(text(alice, '接着改'))
+    const first = await turnStarted(s, 1)
+    expect(first.requests('turn/start')[0].params).toMatchObject({ threadId: threadB })
+    expect((await s.store.readSettings()).conversation).toMatchObject({ threadId: threadB, account: 'solov:42' })
+    account = 'solov-api:7'
+    await s.service.resetCodexSession('account-changed')
+    expect((await s.service.snapshot()).conversation).toBeUndefined()
   })
 
   it('refuses a number that is not on the list, the conversation already in use and a switch while Codex is busy', async () => {
