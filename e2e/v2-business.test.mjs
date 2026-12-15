@@ -3567,6 +3567,27 @@ test('a plan taken down while its purchase dialog is open cannot be bought from 
   }
 })
 
+// B33（接手 #2375）：已有的套餐点「续费」，框的标题是「续费…」。框一打开就按套餐列表换成后台那份，
+// 以前「续费」记在框里那份套餐上，一换就丢了，标题变成「购买…」；后台改了价、重读以后也一样。
+test('a renewal dialog stays a renewal when the plan list is reread', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&subscriptionStates=1', (next) => next.clock.install())
+  try {
+    await page.getByTestId('account-recharge-plans').getByRole('button', { name: '续费', exact: true }).click()
+    const renewal = page.getByRole('dialog', { name: '续费外部订阅' })
+    await renewal.getByRole('button', { name: '打开支付窗口', exact: true }).waitFor()
+    assert.equal(await page.getByRole('dialog', { name: '购买外部订阅' }).count(), 0)
+
+    // 后台改了价，窗口回到前台重读：框里换成新价，标题还是「续费」。
+    await page.evaluate(() => window.subscriptionPlanHarness.set({ priceAmount: 39 }))
+    await page.clock.fastForward(61_000)
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await renewal.getByText('¥39', { exact: true }).waitFor()
+    assert.equal(await page.getByRole('dialog', { name: '购买外部订阅' }).count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
 test('the payment terminal listener survives re-renders and still resolves a pending order', async () => {
   const page = await fixture('page=account&subscriptionExternal=1')
   try {
