@@ -4838,6 +4838,25 @@ test('the column says a film is being worked on while its workbench is busy, and
   } finally { await page.close() }
 })
 
+// 0.2.27 发版前复查 C4-12（yoyo 12-14「第四块字全按推荐」）：还在出的视频转进工坊，没出来的那几格是空的，片子出完只回原视频工程。
+// 忙时「在创作工坊中打开」跟删除一样灰着，悬停说原因；忙完照旧能点。
+test('a film still being generated cannot be opened in the canvas studio until it is done', async () => {
+  const page = await openCreate('videoFilms=pending&chatVideo=1')
+  try {
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('create-item-video-fixture-film-cat').click()
+    const openInStudio = page.getByTestId('create-video-open-canvas')
+    await expect(openInStudio).toBeDisabled()
+    assert.equal(await openInStudio.getAttribute('title'), '视频正在生成或合成，完成后可在创作工坊中打开')
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'resumeAiVideo'))
+    await page.evaluate(() => window.v2Test.releaseChatVideo())
+    await expect(openInStudio).toBeEnabled()
+    assert.equal(await openInStudio.getAttribute('title'), '无损转入创作工坊继续剪辑与创作，原视频工程保持不变')
+    assert.equal((await fixtureCalls(page, 'openVideoProjectInCanvas')).length, 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // 创作页复查第 8 条（yoyo 11-26 回「成片放前面」）：合成过的先说合成了，224 宽的那一列里不再被截成「…」。
 test('a joined film says so first in the column, where the narrow column no longer cuts it off', async () => {
   const page = await openCreate('library=1&videoFilms=library')

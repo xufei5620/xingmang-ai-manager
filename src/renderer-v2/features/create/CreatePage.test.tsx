@@ -207,6 +207,18 @@ describe('opening a video project in the unified canvas studio (5A fallback)', (
     expect(fallback).toContain('data-testid="create-video-remove"')
   })
 
+  // 0.2.27 发版前复查 C4-12：编写分镜、生成或合成时转进工坊，没出来的镜头只是空格子；跟删除一样灰着，悬停说原因。
+  it('greys out 在创作工坊中打开 while the video is being generated or joined', () => {
+    const html = renderToStaticMarkup(<VideoPaneHeader name="橘猫回家" canOpenInCanvas openingInCanvas={false} removeDisabled openInCanvasDisabled onBack={nothing} onOpenInCanvas={nothing} onRename={nothing} onRemove={nothing} />)
+    const busy = html.match(/<button[^>]*data-testid="create-video-open-canvas"[^>]*>/)?.[0] ?? ''
+    expect(busy).toContain('title="视频正在生成或合成，完成后可在创作工坊中打开"')
+    expect(busy).toContain('disabled=""')
+    const idle = renderToStaticMarkup(<VideoPaneHeader name="橘猫回家" canOpenInCanvas openingInCanvas={false} removeDisabled={false} onBack={nothing} onOpenInCanvas={nothing} onRename={nothing} onRemove={nothing} />)
+    const ready = idle.match(/<button[^>]*data-testid="create-video-open-canvas"[^>]*>/)?.[0] ?? ''
+    expect(ready).toContain('title="无损转入创作工坊继续剪辑与创作，原视频工程保持不变"')
+    expect(ready).not.toContain('disabled')
+  })
+
   it('keeps the back button and greys out rename and remove for a blank new video', () => {
     const html = renderToStaticMarkup(<VideoPaneHeader name="新视频" canOpenInCanvas={false} openingInCanvas={false} removeDisabled={false} blankDraft onBack={nothing} onOpenInCanvas={nothing} onRename={nothing} onRemove={nothing} />)
     expect(html).toContain('data-testid="create-video-back"')
