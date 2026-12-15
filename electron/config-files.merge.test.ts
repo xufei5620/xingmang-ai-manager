@@ -55,7 +55,10 @@ describe('native CLI configuration files', () => {
     fs.writeFileSync(settingsPath, `${JSON.stringify(existing, null, 2)}\n`, 'utf8')
 
     const result = saveProviderConfig('claude', 'new-key', 'claude-sonnet-4-6', 'merge', providerRoots(home), {}, providerBaseUrls)
-    expect(result.backups).toHaveLength(1)
+    // 地址已经不是星芒的：原来的地址和令牌记进旁边的快照（#2375 C1），切回官方账号时放回，快照也跟着备份一份。
+    expect(result.backups).toHaveLength(2)
+    const snapshot = JSON.parse(fs.readFileSync(path.join(path.dirname(settingsPath), 'xingmang-claude-foreign-settings.json'), 'utf8'))
+    expect(snapshot.env).toMatchObject({ ANTHROPIC_BASE_URL: 'https://legacy.example.com', ANTHROPIC_AUTH_TOKEN: 'old-key' })
     const merged = JSON.parse(fs.readFileSync(settingsPath, 'utf8'))
     expect(merged.env.ANTHROPIC_AUTH_TOKEN).toBe('new-key')
     expect(merged.env.ANTHROPIC_BASE_URL).toBe('https://xm.solov.cc')
