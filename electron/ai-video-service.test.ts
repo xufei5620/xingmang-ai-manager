@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { awakeVideoPollSpan, createAiVideoService, delayVideoPoll, isAllowedVideoDownloadAddress, type AiVideoAfterStopOutcome } from './ai-video-service'
 import { aiVideoDiskFullMessage, aiVideoUnconfirmedSubmissionMessage } from './ai-video-submission'
 import { networkFailureMessages } from './network-failure'
+import { isAiVideoUnconfirmedSubmission } from './ai-video-submission'
 import { AI_VIDEO_TASK_VERSION, AiVideoTaskStore, MAXIMUM_VIDEO_TASKS, type FinishedAiVideoAsset, type FinishedAiVideoTask, type StoredAiVideoTask } from './ai-video-task-store'
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
@@ -1105,15 +1106,89 @@ describe('createAiVideoService', () => {
     }
   })
 
-  it('warns not to resubmit when task persistence fails after a known paid id', async () => {
+  // 0.2.27 复查 C4-26：服务端收下了、本机任务记录写不进去，片段照样去取；只有等不下去时才要靠那条记录。
+  it('goes on to fetch a paid clip when its task record cannot be written after the server took it', async () => {
+    const fetchImpl = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+      if (init?.method === 'POST') return jsonResponse({ id: 'video_known', status: 'queued' })
+      return String(input).endsWith('/content') ? mp4Response() : jsonResponse({ id: 'video_known', status: 'completed' })
+    }) as unknown as typeof fetch
+    const { service, tasks, assets } = setup(fetchImpl)
+    vi.mocked(tasks.upsert).mockRejectedValue(new Error('disk full'))
+
+    await expect(service.generate(41, {
+      requestId: 'request-persist-fail', group: '生图分组', model: 'grok-imagine-video', prompt: '海浪', seconds: '5',
+    })).resolves.toMatchObject({ taskId: 'video_known' })
+    expect(vi.mocked(fetchImpl).mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
+    expect(assets.storeMp4).toHaveBeenCalledOnce()
+    expect(tasks.finish).toHaveBeenCalledOnce()
+    // Nothing waited on the record, so it was not written again; the slot it held is given back.
+    expect(tasks.commitReservation).toHaveBeenCalledOnce()
+    expect(tasks.releaseReservation).toHaveBeenCalledOnce()
+  })
+
+  it('says the record is lost only once it stops waiting and the record still cannot be written', async () => {
     const fetchImpl = vi.fn(async () => jsonResponse({ id: 'video_known', status: 'queued' })) as unknown as typeof fetch
     const { service, tasks } = setup(fetchImpl)
     vi.mocked(tasks.upsert).mockRejectedValue(new Error('disk full'))
-    await expect(service.generate(41, {
-      requestId: 'request-persist-fail', group: '生图分组', model: 'grok-imagine-video', prompt: '海浪', seconds: '5',
-    })).rejects.toThrow(/video_known.*请勿重复提交/)
-    expect(fetchImpl).toHaveBeenCalledOnce()
+
+    const error = await service.generate(41, {
+      requestId: 'request-persist-lost', group: '生图分组', model: 'grok-imagine-video', prompt: '海浪', seconds: '5',
+    }).then(() => null, (reason: unknown) => reason)
+
+    // 「下次启动时将继续查询」兑现不了：照实说记录丢了、别再提交。
+    expect((error as Error).message).toBe('视频任务已创建但本地恢复记录保存失败（任务 video_known），请勿重复提交')
+    expect(isAiVideoUnconfirmedSubmission((error as Error).message)).toBe(true)
+    expect(vi.mocked(fetchImpl).mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
+    expect(tasks.commitReservation).toHaveBeenCalledTimes(2)
     expect(tasks.releaseReservation).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the next-launch promise when the record goes in on the second try', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ id: 'video_known', status: 'queued' })) as unknown as typeof fetch
+    const { service, tasks } = setup(fetchImpl)
+    vi.mocked(tasks.upsert).mockRejectedValueOnce(Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' }))
+
+    await expect(service.generate(41, {
+      requestId: 'request-persist-late', group: '生图分组', model: 'grok-imagine-video', prompt: '海浪', seconds: '5',
+    })).rejects.toThrow(/下次启动时将继续查询（任务 video_known）/)
+    expect(tasks.upsert).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(tasks.upsert).mock.calls[1][0]).toMatchObject({ taskId: 'video_known', requestId: 'request-persist-late' })
+    expect(tasks.releaseReservation).not.toHaveBeenCalled()
+  })
+
+  it('says the record is lost when the person stops the wait and it still cannot be written', async () => {
+    let polled!: () => void
+    const polling = new Promise<void>((resolve) => { polled = resolve })
+    const fetchImpl = vi.fn((_input: URL | RequestInfo, init?: RequestInit) => {
+      if (init?.method === 'POST') return Promise.resolve(jsonResponse({ id: 'video_known', status: 'queued' }))
+      polled()
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+      })
+    }) as unknown as typeof fetch
+    const { service, tasks } = setup(fetchImpl)
+    vi.mocked(tasks.upsert).mockRejectedValue(new Error('disk full'))
+
+    const generation = service.generate(41, {
+      requestId: 'request-persist-stop', group: '生图分组', model: 'grok-imagine-video', prompt: '海浪', seconds: '5',
+    })
+    await polling
+    expect(service.cancel(41, 'request-persist-stop')).toEqual({ canceled: true, mayStillComplete: true })
+    await expect(generation).rejects.toThrow('视频任务已创建但本地恢复记录保存失败（任务 video_known），请勿重复提交')
+  })
+
+  it('hands over a clip it has saved even when the task record cannot be updated afterwards', async () => {
+    const fetchImpl = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+      if (init?.method === 'POST') return jsonResponse({ id: 'video_saved', status: 'queued' })
+      return String(input).endsWith('/content') ? mp4Response() : jsonResponse({ id: 'video_saved', status: 'completed' })
+    }) as unknown as typeof fetch
+    const { service, tasks, assets } = setup(fetchImpl)
+    vi.mocked(tasks.finish).mockRejectedValue(Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' }))
+
+    await expect(service.generate(41, {
+      requestId: 'request-finish-fail', group: '生图分组', model: 'grok-imagine-video', prompt: '海浪', seconds: '5',
+    })).resolves.toMatchObject({ taskId: 'video_saved', assetId: 'a'.repeat(43) })
+    expect(assets.storeMp4).toHaveBeenCalledOnce()
   })
 
   it('cancels waiting without deleting an already persisted server task', async () => {
