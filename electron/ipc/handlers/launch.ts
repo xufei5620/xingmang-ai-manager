@@ -27,6 +27,7 @@ import { runWhenOn } from '../../remote-feature-gate'
 import { toolLaunchOffMessage } from '../../remote-features'
 import type { CliLaunchMode, CliLaunchResult } from '../../system-service'
 import { staleAccountMessage, type AccountWorkGate } from '../../account-work-gate'
+import type { ProviderSessionResumeTarget } from '../../provider-sessions'
 import {
   parseChooseWorkspaceOptions,
   parseCliLaunchMode,
@@ -37,6 +38,9 @@ import {
 import type { IpcHandlerContext } from './context'
 
 type LaunchAccountWork = ReturnType<AccountWorkGate['queue']>
+
+/** 记录页、首页「继续对话」点的那条核对不上时说的（#2375 R8，yoyo 2026-12-15「续接找不到改」）。 */
+export const resumeRecordMissingMessage = '未能找到所选对话，请重新加载后重试。'
 
 // 点「打开」时记下的账号，在试写、查记录这些等待以后换过或正在换（N5）：后面的提问框不再弹，跟排队时换了
 // 账号一样回「账号刚刚切换，请重试」，让用户在现在这个账号下重新点。真正挡住打开的是队列里那道 run。
@@ -223,17 +227,22 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): void {
   registerTrustedHandler('repository:get-context', () => options.extensionService.getRepositoryContext())
   /**
    * 记录这边核对一遍再交给命令行:记录还在、而且就在要打开的这个文件夹里,才按
-   * 记录里读出的编号接;查不到(刚被删、数据库暂时读不了)、文件夹对不上或认不出
-   * 编号,就退回按目录找最近一条 —— 也就是加这个参数之前的行为,不会因此打不开。
+   * 记录里读出的编号接。查不到(刚被删、数据库暂时读不了)、文件夹对不上或认不出
+   * 编号就不打开(#2375 R8,yoyo 2026-12-15「续接找不到改」):以前退回按目录接最近
+   * 一条,客户以为接的是自己点的那条,实际是同一文件夹里的另一段。读记录的报错
+   * 里有本机路径,不交给界面。
    */
-  async function verifiedResumeSessionId(recordId: string, workspace: string): Promise<string | null> {
+  async function verifiedResumeSessionId(recordId: string, workspace: string): Promise<string> {
+    let recorded: ProviderSessionResumeTarget
     try {
-      const recorded = await options.providerSessionsService.resolveResumeTarget(recordId)
-      if (!recorded.workspace || !sameLaunchWorkspace(recorded.workspace, workspace)) return null
-      return recorded.sessionId
+      recorded = await options.providerSessionsService.resolveResumeTarget(recordId)
     } catch {
-      return null
+      throw new Error(resumeRecordMissingMessage)
     }
+    if (!recorded.workspace || !sameLaunchWorkspace(recorded.workspace, workspace) || !recorded.sessionId) {
+      throw new Error(resumeRecordMissingMessage)
+    }
+    return recorded.sessionId
   }
   function launchProviderWith(
     provider: ProviderId,
