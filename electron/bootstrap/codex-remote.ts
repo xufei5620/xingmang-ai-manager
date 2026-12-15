@@ -44,6 +44,8 @@ export interface CodexRemoteBootstrapOptions {
   suspended?(): boolean
   /** 手机上发「状态」时报的余额（美元，YF-18）；没登录、读不到回 null。 */
   readBalanceUsd?(): Promise<number | null>
+  /** 现在登着哪个账号（`站点:用户编号`，没登录是 `站点:guest`）：「手机端的对话」选的那段只在同一个账号下接（#2375 R1）。 */
+  currentAccount?(): string | null
   /** 测试接缝：缺省取 process.platform。 */
   platform?: NodeJS.Platform
   /** 测试接缝：非 Windows 上核对当前进程是否为 root（uid 0），缺省取 process.getuid。 */
@@ -134,5 +136,6 @@ export function createCodexRemote(options: CodexRemoteBootstrapOptions): CodexRe
       : '本机尚未安装 Codex CLI，请先在首页完成安装。'),
     onStateChanged: options.onStateChanged,
     ...(options.readBalanceUsd ? { readBalanceUsd: options.readBalanceUsd } : {}),
+    ...(options.currentAccount ? { currentAccount: options.currentAccount } : {}),
   })
 }
