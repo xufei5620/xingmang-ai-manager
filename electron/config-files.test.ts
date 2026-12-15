@@ -133,6 +133,24 @@ describe('native CLI configuration files', () => {
     expect(inspectCodexWorkspacePermissionsText(result.content, 'C:\\Work').control).toBe('restricted')
   })
 
+  it('treats never with full access as available, as the current-account template writes it', () => {
+    // #2370 起当前账号模板写的就是这一对，之前这里把每个客户都判成受限。
+    const template = 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n'
+    expect(inspectCodexWorkspacePermissionsText(template, 'C:\\Work').control).toBe('available')
+    const filled = ensureCodexPermissionDefaultsInConfigText('model = "gpt-5"\n').content
+    expect(inspectCodexWorkspacePermissionsText(filled, 'C:\\Work').control).toBe('available')
+
+    // never with a sandbox still means an out-of-bounds command just fails.
+    for (const sandbox of ['workspace-write', 'read-only']) {
+      expect(inspectCodexWorkspacePermissionsText(
+        `approval_policy = "never"\nsandbox_mode = "${sandbox}"\n`,
+        'C:\\Work',
+      ).control).toBe('restricted')
+    }
+    expect(inspectCodexWorkspacePermissionsText('approval_policy = "never"\n', 'C:\\Work').control)
+      .toBe('restricted')
+  })
+
   it('adds permission defaults without rewriting an already complete config', () => {
     // The caller only passes a current-account config; it gets the template's values.
     const missing = ensureCodexPermissionDefaultsInConfigText('model = "gpt-5"\n')

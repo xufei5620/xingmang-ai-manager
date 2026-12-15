@@ -129,6 +129,40 @@ describe('createTimelineStore (OpenCut structural store)', () => {
     expect(snapTimelineTime(4.5, [0, 4, 6.5], 0.15)).toEqual({ timeSeconds: 4.5, snapped: false, snappedTargetSeconds: null })
   })
 
+  // 桌面复查 C4-19：工坊的名称、字幕改成失焦才交。交回来的跟原来一样（没改、或只多了首尾空格）时不能占撤销、不能丢掉导出。
+  it('records no undo step and keeps the export when a rename or text edit changes nothing', () => {
+    const store = createTimelineStore()
+    store.createSequence({ id: 'seq-1', name: '雨夜 归家' })
+    const sub = store.addSubtitle({ text: '字幕', startSeconds: 0, durationSeconds: 2 })
+    const bgm = store.addAudioClip({ track: 'a2-music', label: '背景 配乐', durationSeconds: 4 })
+    store.setSequenceExportedAsset('seq-1', assetA)
+    const depth = store.getSnapshot().historyDepth
+    const listener = vi.fn()
+    const unsubscribe = store.subscribe(listener)
+
+    expect(store.renameSequence('seq-1', '雨夜 归家')).toBe(true)
+    expect(store.renameSequence('seq-1', '  雨夜 归家 ')).toBe(true)
+    expect(store.updateSubtitle(sub.id, { text: '字幕' })).toMatchObject({ text: '字幕' })
+    expect(store.updateAudioClip(bgm.id, { label: '背景 配乐 ' })).toMatchObject({ label: '背景 配乐' })
+    expect(listener).not.toHaveBeenCalled()
+    expect(store.getSnapshot().historyDepth).toBe(depth)
+    expect(store.getSnapshot().activeSequence?.exportedAssetId).toBe(assetA)
+
+    // An empty name is refused as before. A real rename is one step (the film is unchanged, so its
+    // export stays); a real subtitle change is one more and drops the export it made stale.
+    expect(store.renameSequence('seq-1', '   ')).toBe(false)
+    expect(store.renameSequence('seq-1', '雨夜 归家 · 终版')).toBe(true)
+    expect(store.getSnapshot().historyDepth).toBe(depth + 1)
+    expect(store.getSnapshot().activeSequence).toMatchObject({ name: '雨夜 归家 · 终版', exportedAssetId: assetA })
+    store.updateSubtitle(sub.id, { text: '字幕 定稿' })
+    unsubscribe()
+    expect(store.getSnapshot().historyDepth).toBe(depth + 2)
+    expect(store.getSnapshot().activeSequence?.exportedAssetId).toBeUndefined()
+    expect(store.undo()).toBe(true)
+    expect(store.undo()).toBe(true)
+    expect(store.getSnapshot().activeSequence).toMatchObject({ name: '雨夜 归家', exportedAssetId: assetA })
+  })
+
   it('enforces a bounded 40-step immutable undo/redo stack and collapses drag transactions into one step', () => {
     const store = createTimelineStore()
     store.createSequence({ id: 'seq-1', name: '历史栈' })

@@ -123,6 +123,51 @@ describe('switching a provider back to the official subscription account', () =>
     expect(fs.readFileSync(snapshotPath, 'utf8')).toBe('')
   })
 
+  // #2375 C1：别家中转教程连地址一起写。接当前账号时地址和令牌被换成星芒的，以前切回官方只放回 Key 和型号，
+  // 别家的 Key 就配着官方地址发出去。地址和令牌跟着一起记下、一起放回，原样回到接当前账号之前。
+  it('puts another relay\'s address and token back together with its key and models for the official account', () => {
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const [configPath] = providerConfigPaths('claude', roots)
+    fs.mkdirSync(path.dirname(configPath), { recursive: true })
+    const original = {
+      env: {
+        ANTHROPIC_BASE_URL: 'https://open.bigmodel.example/api/anthropic',
+        ANTHROPIC_AUTH_TOKEN: 'glm-token',
+        ANTHROPIC_MODEL: 'glm-4.6',
+        MY_OWN_VARIABLE: 'keep-me',
+      },
+      theme: 'dark',
+    }
+    fs.writeFileSync(configPath, JSON.stringify(original, null, 2))
+
+    saveProviderConfig('claude', 'sk-relay', testModels.claude, 'merge', roots, {}, providerBaseUrls)
+    // A second save sees its own address and must not take that for the other relay's.
+    saveProviderConfig('claude', 'sk-relay-2', testModels.claude, 'merge', roots, {}, providerBaseUrls)
+    expect(inspectProviderConfig('claude', roots).matchesRelay).toBe(true)
+
+    switchProviderToOfficialAccount('claude', roots, {}, providerBaseUrls)
+    const official = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>
+    expect(official.env).toEqual(expect.objectContaining(original.env))
+    expect(official.theme).toBe('dark')
+  })
+
+  it('keeps the address of a settings file that already used the official address', () => {
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const [configPath] = providerConfigPaths('claude', roots)
+    fs.mkdirSync(path.dirname(configPath), { recursive: true })
+    fs.writeFileSync(configPath, JSON.stringify({ env: { ANTHROPIC_MODEL: 'opus' } }, null, 2))
+
+    saveProviderConfig('claude', 'sk-relay', testModels.claude, 'merge', roots, {}, providerBaseUrls)
+    switchProviderToOfficialAccount('claude', roots, {}, providerBaseUrls)
+
+    const official = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>
+    expect(asRecord(official.env)?.ANTHROPIC_MODEL).toBe('opus')
+    expect(asRecord(official.env)).not.toHaveProperty('ANTHROPIC_BASE_URL')
+    expect(asRecord(official.env)).not.toHaveProperty('ANTHROPIC_AUTH_TOKEN')
+  })
+
   // CC Switch 写的样子照抄它的源码（services/proxy.rs 的接管、codexProviderPresets.ts 的模板）。
   // 首页「改用当前账号」走的就是这条 merge，写完必须认得出是当前中转。
   it('takes over files written by CC Switch, including its local proxy takeover', () => {
@@ -659,6 +704,31 @@ describe('switching a provider back to the official subscription account', () =>
     const official = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>
     expect(official).not.toHaveProperty('skipWebFetchPreflight')
     expect(official.theme).toBe('dark')
+  })
+
+  // #2375 C4：客户接当前账号之前自己就写着的「跳过网页预检」和 deny 里的那两项，切回官方时不撤。
+  it('leaves the WebFetch preflight switch and deny entries the user had before the account for the official account', () => {
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const [configPath] = providerConfigPaths('claude', roots)
+    fs.mkdirSync(path.dirname(configPath), { recursive: true })
+    fs.writeFileSync(configPath, JSON.stringify({ skipWebFetchPreflight: true, permissions: { deny: ['Artifact', 'Bash(rm:*)'] } }, null, 2))
+
+    saveProviderConfig('claude', 'sk-relay', testModels.claude, 'merge', roots, {}, providerBaseUrls)
+    saveProviderConfig('claude', 'sk-relay', testModels.claude, 'merge', roots, {}, providerBaseUrls)
+    switchProviderToOfficialAccount('claude', roots, {}, providerBaseUrls)
+
+    const official = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>
+    expect(official.skipWebFetchPreflight).toBe(true)
+    // DesignSync 是星芒加的，撤；Artifact 原来就有，留着。
+    expect(asRecord(official.permissions)?.deny).toEqual(['Artifact', 'Bash(rm:*)'])
+
+    // 再接一次当前账号、再切回官方：这回原来是官方账号的样子，留着的照旧算客户的。
+    saveProviderConfig('claude', 'sk-relay', testModels.claude, 'merge', roots, {}, providerBaseUrls)
+    switchProviderToOfficialAccount('claude', roots, {}, providerBaseUrls)
+    const again = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>
+    expect(again.skipWebFetchPreflight).toBe(true)
+    expect(asRecord(again.permissions)?.deny).toEqual(['Artifact', 'Bash(rm:*)'])
   })
 
   it('replaces the Claude model menu with the models the key can use and takes it back for the official account', () => {

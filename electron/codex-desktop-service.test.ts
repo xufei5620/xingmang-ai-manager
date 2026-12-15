@@ -1951,11 +1951,12 @@ describe('initialCodexDesktopChineseLocale', () => {
     expect(initialCodexDesktopChineseLocale({ chineseSuspended: true }, false)).toBeUndefined()
     expect(initialCodexDesktopChineseLocale({}, true)).toBeUndefined()
     expect(initialCodexDesktopChineseLocale({ injectChinese: true }, true)?.status).toBe('failed')
-    expect(initialCodexDesktopChineseLocale({ injectChinese: true }, false)?.status).toBe('restart-required')
   })
 
-  it('does not ask to restart an already open Codex when the patch was only given by default', () => {
-    // Most often 星芒 patched it on the previous open; a reminder on every click would only nag.
+  it('does not ask to restart an already open Codex, whether the customer asked for Chinese or it was given by default', () => {
+    // Most often 星芒 patched it on the previous open; a reminder on every click would only nag (复查 D3).
+    // Enabling Chinese in the config dialog restarts Codex by itself, so that stays the retry path.
+    expect(initialCodexDesktopChineseLocale({ injectChinese: true }, false)).toBeUndefined()
     expect(initialCodexDesktopChineseLocale({ injectChinese: true, chineseByDefault: true }, false)).toBeUndefined()
     expect(initialCodexDesktopChineseLocale({ injectChinese: true, chineseByDefault: true }, true)?.status).toBe('failed')
   })

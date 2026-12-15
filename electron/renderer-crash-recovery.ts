@@ -1,8 +1,18 @@
 export type RendererCrashChoice = 'reload' | 'dismiss'
 export type RendererCrashEvent = 'reload.auto' | 'reload.reopen' | 'reload.limit' | 'prompt.shown' | 'prompt.reload' | 'prompt.dismiss'
 
+/**
+ * 自动重载这一次要不要回到中断前那一页：一分钟里第一次中断才回去。第二次说明可能就是那一页
+ * 让它崩的，回首页免得反复崩在同一页（yoyo 2026-12-15「崩溃回原页」）。
+ */
+export interface RendererCrashRestore {
+  /** Electron 报的退出原因，原样（oom、crashed、killed……）；进地址前要过 rendererRecoveryReason。 */
+  reason: string
+}
+
 export interface RendererCrashRecoveryOptions {
-  reload(): void
+  // 不带 restore 的（用户在询问框里点的、重新打开窗口时补的、一分钟里第二次自动的）照开机那样回首页。
+  reload(restore?: RendererCrashRestore): void
   // 不给的窗口（画布）到了次数就停在空白页，等用户自己再打开它时由 handleReopen 接着救。
   prompt?(): Promise<RendererCrashChoice>
   log(event: RendererCrashEvent): void
@@ -22,6 +32,14 @@ export interface RendererCrashRecovery {
 const automaticReloadLimit = 2
 const automaticReloadWindowMs = 60_000
 
+/**
+ * 退出原因要拼进主窗口地址交给界面（复制给客服时带上），只留 Electron 那种小写单词，
+ * 别的一律记成 crashed：地址里不该出现任何没见过的东西。
+ */
+export function rendererRecoveryReason(reason: string): string {
+  return /^[a-z][a-z-]{0,31}$/.test(reason) ? reason : 'crashed'
+}
+
 export function createRendererCrashRecovery(options: RendererCrashRecoveryOptions): RendererCrashRecovery {
   const now = options.now ?? Date.now
   const reloads: number[] = []
@@ -34,9 +52,9 @@ export function createRendererCrashRecovery(options: RendererCrashRecoveryOption
   const write = (event: RendererCrashEvent) => {
     try { options.log(event) } catch (error) { report(error) }
   }
-  const reload = () => {
+  const reload = (restore?: RendererCrashRestore) => {
     if (disposed) return
-    try { options.reload() } catch (error) { report(error) }
+    try { options.reload(restore) } catch (error) { report(error) }
   }
 
   return {
@@ -49,7 +67,7 @@ export function createRendererCrashRecovery(options: RendererCrashRecoveryOption
       if (reloads.length < automaticReloadLimit) {
         reloads.push(at)
         write('reload.auto')
-        reload()
+        reload(reloads.length === 1 ? { reason } : undefined)
         return
       }
       const prompt = options.prompt

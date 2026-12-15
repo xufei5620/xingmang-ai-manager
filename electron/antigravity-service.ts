@@ -11,7 +11,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { AntigravityManagedKey } from './account-cli-provisioner'
 import type { AccountSourceTarget } from './account-source-switch'
-import type { QueuedAccountWork } from './account-work-gate'
+import { staleAccountMessage, type QueuedAccountWork } from './account-work-gate'
 import {
   inspectAntigravityCliInstallation,
   installAntigravityCli,
@@ -536,8 +536,10 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   // 资源管理器已经换上新设置，不再请他关（复查 A 第 2 轮第 2 条）。开着的都比它晚（或都没开）以后清掉。
   // 只记在这次运行里：星芒重启后没有这一笔，改写时开着、一直没关的那一份点「打开」会被直接叫到前面（同 #2156 以前）。
   let windowsSettingsWrittenAt: number | null = null
-  // Windows 上撤以前那份环境变量时，通知被时限掐断以后补发的那一声（announceWindowsSettingsAgain）；发完清掉。打开桌面端前等它。
+  // Windows 上撤以前那份环境变量时，通知被时限掐断以后补发的那一声（announceWindowsSettingsAgain）；发完清掉。
   let windowsAnnouncement: Promise<void> | null = null
+  // 补发还没发完时星芒自己起过桌面端：第一次是在什么时候（起之前那一刻）。补发完清掉。
+  let windowsLaunchedWhileAnnouncing: number | null = null
   // 以前的版本写下的那份（retireLegacySettings）：撤成了（或者本来就没有）这次运行里不再看；检测那一步只试一次，
   // 没撤成的由写、撤、跟的那几步再试。同一时刻只跑一轮。
   let legacyRetired = false
@@ -755,14 +757,18 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
    * 客户自己接的别的网关、没写过的都不碰，答 unchanged；设置文件里别的键原样留着。以前的版本写的那份一并撤掉，
    * 撤不掉报错（不然从开始菜单打开的还连着中转）。Windows 上撤了也记一笔改写时刻：开着的那一份还连着中转，
    * 点「打开」时请客户先关掉（同写设置）。
+   * 先撤设置文件、再撤以前那份（0.2.27 发版前复查 A1）：以前那份撤不掉（Windows 上 PowerShell 被拦、Mac 上旧文件
+   * 删不掉）时照样报错，可设置文件里星芒那份已经撤了，从程序坞、开始菜单打开的不会因为这一步没做而一直连着中转。
+   * 以前反过来，旧的一撤不掉就直接报错，设置文件一次都没撤。
    */
   async function clearManagedSettings(): Promise<AntigravityEnvironmentClearOutcome> {
-    await retireLegacySettings()
-    return deps.serializeSettingsWrite(async (): Promise<AntigravityEnvironmentClearOutcome> => {
-      const outcome = await (deps.clearSettingsFile ?? clearAntigravityConfigFile)({ homeDirectory: userHome, platform }, (values) => antigravityEnvironmentLine(values) !== null)
-      if (outcome === 'removed') noteWindowsSettingsWritten()
-      return outcome
+    const outcome = await deps.serializeSettingsWrite(async (): Promise<AntigravityEnvironmentClearOutcome> => {
+      const cleared = await (deps.clearSettingsFile ?? clearAntigravityConfigFile)({ homeDirectory: userHome, platform }, (values) => antigravityEnvironmentLine(values) !== null)
+      if (cleared === 'removed') noteWindowsSettingsWritten()
+      return cleared
     })
+    await retireLegacySettings()
+    return outcome
   }
 
   /** 签一把密钥、按当时的型号算出设置、写下去。地址只读一次，整次只用这一个（线路「自动」时可能半路换）。 */
@@ -793,6 +799,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       fetchImpl: deps.fetch,
       onProgress: (progress) => onProgress?.({ target: 'cli', phase: 'downloading', percent: progress.percent }),
       bucket: { onFallback: (reason) => log('warn', 'antigravity.cli.bucket-fallback', 'Antigravity 命令行存储桶这一路没走通，改去谷歌下载', { reason }) },
+      onUserPathFailed: (error) => log('warn', 'antigravity.cli.user-path-failed', 'Antigravity 命令行已装好，没能加进用户 PATH，客户自己开的终端可能找不到 agy', { error }),
       ...(deps.withVendorDownloadRoute ? { withVendorDownloadRoute: deps.withVendorDownloadRoute } : {}),
     })
     log('info', 'antigravity.cli.installed', 'Antigravity 命令行已装好', {
@@ -866,9 +873,14 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     if (officialSelected()) return { status: await inspect() }
     onProgress?.({ target, phase: 'configuring', percent: null })
     let configureError: string | undefined
+    // 签密钥要等网络，写又要排在别的写后面：这中间换了账号，上一个账号的那把不写（#2375 B01），同后台跟的那一步。
+    const owner = deps.accountOwner?.() ?? null
+    const assertOwner = () => {
+      if ((deps.accountOwner?.() ?? null) !== owner) throw new Error(staleAccountMessage)
+    }
     try {
       assertSameUser()
-      await configureNow(resolveKey)
+      await configureNow(resolveKey, { assertBeforeWrite: assertOwner })
     } catch (error) {
       configureError = errorText(error)
       // 记整个错（运行日志会带上 cause）：上屏的是中文那句，被掐断还是报错退出、stderr 写了什么在 cause 里。
@@ -898,15 +910,35 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     assertSupported()
     assertSameUser()
     if (!deps.saveAccountSource) throw new Error(switchUnavailableMessage)
+    const previous: AccountSourceTarget = officialSelected() ? 'official' : 'account'
+    // 先记下再撤：排着队的写设置（打开、装好、后台跟各自要先签密钥）轮到时看到的就是官方账号，不再写。
     await deps.saveAccountSource(target)
     if (target === 'official') {
-      const outcome = await clearManagedSettings()
+      let outcome: AntigravityEnvironmentClearOutcome
+      try {
+        outcome = await clearManagedSettings()
+      } catch (error) {
+        // 没撤干净（设置文件读不懂、写不进，以前那份撤不掉）：Antigravity 可能还连着中转，卡上不能写「官方账号」
+        // （#2375 O2）。退回原来选的，卡片照实显示，客户看到报错再点一次。改用当前账号那一头不退：签不到照样算选好了，
+        // 卡上写「待连接」本来就是实情。
+        if (previous !== target) await restoreAccountSource(previous)
+        throw error
+      }
       log('info', 'antigravity.settings.official', 'Antigravity 已切回官方账号', { outcome })
       return { status: await inspect(), message: switchedToOfficialMessage }
     }
     const { outcome } = await configureNow(resolveKey)
     log('info', 'antigravity.settings.account', 'Antigravity 已改用当前账号', { outcome })
     return { status: await inspect(), message: switchedToAccountMessage }
+  }
+
+  /** 切换没做完时退回原来选的那一个；退不回只记一笔，报给客户的还是切换那一步的原因。 */
+  async function restoreAccountSource(source: AccountSourceTarget): Promise<void> {
+    try {
+      await deps.saveAccountSource?.(source)
+    } catch (error) {
+      log('warn', 'antigravity.settings.source-restore-failed', '切回官方账号没做完，原来选的账号也没记回去', { error: errorText(error) })
+    }
   }
 
   /** IPC 那一层注册通道时交来自动签发那一档的取密钥，撤通道时交 null（同 bindToolRouteAccount）。 */
@@ -1001,17 +1033,33 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
   /**
    * Windows 上撤以前那份环境变量报错，再读一遍值其实已经撤掉（antigravity-windows-environment.ts 的 unannounced）：值算撤了，
    * 可那声通知被时限掐断，后面的窗口没收到，资源管理器可能还带着旧的，经它打开的 Antigravity 还用那份（它盖过设置文件）。
-   * 另起一次只通知、不改值的，时限放宽到两分钟，不挡客户点的这一步往下走；打开桌面端之前等它（openDesktopOnWindows）。
+   * 另起一次只通知、不改值的，时限放宽到两分钟，不挡客户点的这一步往下走；打开桌面端也不等它（复查第 3 块 A7）。
    * 补发完再记一次改写时刻：在它之前从开始菜单打开的那一份拿的还是旧的，点「打开」时请客户先关掉。
    * 前一次还没发完又来一次：排在它后面再发一遍（这次改的值，前一次可能没赶上）。补发也没发完只记日志。
    */
   function announceWindowsSettingsAgain(error: unknown): void {
     log('warn', 'antigravity.settings.unannounced', '以前写的 Antigravity 设置已撤掉，系统通知没发完，在后台补发', { error })
     const round: Promise<void> = announceWindowsSettingsAfter(windowsAnnouncement).finally(() => {
-      noteWindowsSettingsWritten()
-      if (windowsAnnouncement === round) windowsAnnouncement = null
+      noteWindowsSettingsAnnounced()
+      if (windowsAnnouncement === round) {
+        windowsAnnouncement = null
+        windowsLaunchedWhileAnnouncing = null
+      }
     })
     windowsAnnouncement = round
+  }
+
+  /**
+   * 补发完记的改写时刻。补发期间星芒自己起过桌面端的，记到那次起之前为止：设置是直接交给那一份的，不靠这声通知，
+   * 补发完不能把它当成旧的、下次点「打开」请客户关掉它。那次起之前从开始菜单打开的照旧算旧；起之后、补发完之前
+   * 从开始菜单打开的认不出来，跟以前一样最坏是那一份还用旧设置。比这晚的改写（写设置、撤设置）照旧算数。
+   */
+  function noteWindowsSettingsAnnounced(): void {
+    if (platform !== 'win32') return
+    const announcedAt = (deps.now ?? Date.now)()
+    const launchedAt = windowsLaunchedWhileAnnouncing
+    const settledAt = launchedAt === null ? announcedAt : Math.min(announcedAt, launchedAt)
+    windowsSettingsWrittenAt = Math.max(windowsSettingsWrittenAt ?? settledAt, settledAt)
   }
 
   /** 等前一次补发发完再发这一次；发不完只记日志，不往外抛（打开桌面端那一步在等它）。 */
@@ -1097,9 +1145,8 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       environment = configured.environment
       outcome = configured.outcome
     }
-    // 撤以前那份环境变量的那声通知没发完、正在补发：等它发完再打开。打开的这一份设置是直接交给它的，不靠这声通知；等它是为了
-    // 补发完记下的改写时刻落在这次打开之前，不然下次点「打开」会把这一份当成旧的、请客户先关掉（补发自己有时限，发不完也往下走）。
-    if (windowsAnnouncement) await windowsAnnouncement
+    // 撤以前那份环境变量的那声通知没发完、正在补发时不等它（复查第 3 块 A7：升级后第一次打开，以前要干等最长两分钟）。
+    // 打开的这一份设置是直接交给它的，不靠这声通知；下面记下这次起的时刻，补发完记改写时刻时不把它当成旧的。
     const processes = await windowsDesktopProcesses(executable)
     const running = processes === null ? null : processes.length > 0
     // 开着的里头有起得比最近一次改写早的（这次刚改的，或者之前装、打开命令行、后台跟时改的）：它拿的是旧的（或没有），请客户先关掉。
@@ -1119,6 +1166,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     // 已经开着时不带口：第二个自己退出、把原来的叫到前面，口开不起来。原来那个要是星芒这次运行里带口起的，
     // 送脚本的连接还挂着，照旧是中文；客户自己开的那个照旧英文，关掉再从星芒打开才换。
     const chinese = running === true ? null : await prepareDesktopChinese()
+    const launchedAt = (deps.now ?? Date.now)()
     const pid = await launchProcess({
       executable,
       argv: chinese ? buildAntigravityDesktopDebugArguments(chinese.port) : [],
@@ -1127,6 +1175,7 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
       windowsHide: false,
     })
     if (processes !== null) windowsSettingsWrittenAt = null
+    if (windowsAnnouncement) windowsLaunchedWhileAnnouncing ??= launchedAt
     log('info', 'antigravity.desktop.opened', '已打开 Antigravity', { running, outcome, official, chinese: chinese !== null })
     if (chinese) {
       watchChinese(chinese, pid, (port) => resolveWindowsAntigravityDebugPortListeners(port, { env, netstatExecutable: windowsNetstat(), run: execute }), isPortOpen)

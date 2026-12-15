@@ -46,6 +46,7 @@ npm run selfcheck                                # 提 PR 前的四道自查，�
 - 不要为了让它过而改测试。门槛和别处一样：0 失败。
 - **11-24 的容器带的是 Chrome for Testing 158.0.8127.36，有三条浏览器用例在 main（`69455f4`）上同样红**，不是改动弄的：`e2e/maintenance-layout.test.mjs` 的 `Maintenance actions use the content column and wrap at narrow widths` 和 `src/renderer-v2/testing/app-check.mjs` 的 `full App preserves the fixed desktop columns…`（都是取到的对齐值是 `flow-start`、断言要 `flex-start`），以及 app-check 的 `a video opened from the library is laid out at its own shape…`（放视频时页面崩了，`Target crashed`）。拿 main 的 worktree 单跑同样三条红就是这个环境问题，PR 里注明、以 CI 上 Playwright 自己那份 Chromium 的结果为准；别的用例红照旧当回归查。12-03 的容器还是这一版，这三条照样红、红法一样；12-05 的容器换成 158.0.8127.88，main（`00112db`）上单跑这三条还是一样红。
 - **12-13 的容器（158.0.8127.88）上，`src/renderer-v2/features/auth/browser-check.mjs` 的 `Esc pressed while a login is pending keeps the dialog…` 时红时绿**，红在「焦点已经离开登录框」那句（实际 `true`）。main（`94ba50a`）的 worktree 单跑 15 次红 10 次，不是改动弄的。原因已核：点「登录」后按钮变灰，Chromium 要等下一次重绘才把焦点从这个灰掉的按钮上挪走，用例紧接着去读焦点时有时还没重绘（同一页面等两帧再读，12 次都已落在页面上）。真红假红的分法：拿 main 的 worktree 单跑这一条，红在同一句就是这个；CI 上 Playwright 自己那份 Chromium 没记过这条。
+- **12-15 的容器（同一版 Chromium）上，`src/renderer-v2/testing/app-check.mjs` 的 `a rail icon names itself beside the rail, so moving down to the next icon clicks that icon` 也时红时绿**，红在「the tip sits beside the rail (58 / 60)」或「(59.75… / 60)」（推测是提示框还在滑进来时就量了位置，没核）。main（`e22618a`）上单跑 4 次红 2 次，不是改动弄的；分法同上，拿 main 单跑这一条，红在同一句就是这个。
 
 ## 3. 跑测试时别踩的
 

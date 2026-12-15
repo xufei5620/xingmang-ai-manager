@@ -17,6 +17,10 @@ const MAXIMUM_PROMPT_LENGTH = 2_000
 const TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/
 const ASSET_ID_PATTERN = /^[A-Za-z0-9_-]{43}$/
 const secretOrEndpoint = /\b(?:apiKey|accessToken|refreshToken)\b|https?:\/\//i
+// 打不开文件的这几种多半过一会儿就好：Windows 上杀毒、备份、索引程序正开着这个文件，一时打开的文件太多。
+// 先隔一小会儿再读两次，读到了客户什么都不会察觉。
+const RETRIED_READ_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EAGAIN', 'EMFILE', 'ENFILE'])
+const READ_RETRY_DELAYS_MS = [100, 400]
 
 export interface StoredAiVideoTask {
   version: typeof AI_VIDEO_TASK_VERSION
@@ -224,6 +228,16 @@ function emptyState(userId: number): AiVideoTaskState {
   return { version: AI_VIDEO_TASK_VERSION, userId, tasks: [], finished: [], unconfirmed: [] }
 }
 
+/** The errno-style code Node puts on a failure from the file system itself, as opposed to our own checks. */
+function fileSystemErrorCode(error: unknown): string | undefined {
+  const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined
+  return typeof code === 'string' && /^E[A-Z0-9]+$/.test(code) ? code : undefined
+}
+
+function waitBeforeReadRetry(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds))
+}
+
 export class AiVideoTaskStore {
   private readonly rootDirectory: string
   private readonly now: () => Date
@@ -389,16 +403,35 @@ export class AiVideoTaskStore {
   private async read(userId: number): Promise<AiVideoTaskState> {
     const filePath = this.filePath(userId)
     try {
-      const content = await readSafeUtf8File(filePath, FILE_LABEL, MAXIMUM_FILE_BYTES)
+      const content = await this.readContent(filePath)
       return content === null ? emptyState(userId) : parseState(content, userId)
-    } catch {
+    } catch (error) {
+      // 文件系统这一层打不开、读不出（被占着、没权限、盘出错）不等于文件坏了：原样留着、照实报错。
+      // 以前读失败一次就改名、按空的往下走，下一次写入把空列表写回去，还没取回的已付费视频就全找不回了
+      // （0.2.27 复查 C4-27）。这时拒绝只拦得住还没付钱的新提交；已经交出去的那一单另有本机内存里的那份接着等。
+      if (fileSystemErrorCode(error)) throw error
+      // Read in full but unparseable, or refused by the safety checks (a link,
+      // a second hard link, over the size cap): it is set aside, never deleted,
+      // and the account starts over.
       try {
         const backup = `${filePath}.corrupt-${this.now().getTime()}-${this.randomUUID()}.bak`
         await fs.promises.rename(filePath, backup)
       } catch {
-        // Unsafe or missing state is left untouched and ignored.
+        // State that cannot be moved aside is left where it is and ignored.
       }
       return emptyState(userId)
+    }
+  }
+
+  private async readContent(filePath: string): Promise<string | null> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await readSafeUtf8File(filePath, FILE_LABEL, MAXIMUM_FILE_BYTES)
+      } catch (error) {
+        const code = fileSystemErrorCode(error)
+        if (!code || !RETRIED_READ_CODES.has(code) || attempt >= READ_RETRY_DELAYS_MS.length) throw error
+        await waitBeforeReadRetry(READ_RETRY_DELAYS_MS[attempt])
+      }
     }
   }
 

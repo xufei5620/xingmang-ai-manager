@@ -112,14 +112,16 @@ export interface InstallAntigravityCliOptions {
   verifyWindowsExecutable?(filePath: string): Promise<{ size: number; sha256Hex: string }>
   runDarwinProcess?(plan: AntigravityCliDarwinProcess): Promise<CommandResult>
   ensureWindowsUserPath?(directory: string): Promise<UserPathOutcome>
+  /** 只有 Windows：用户 PATH 没加上时把原因交给调用方记日志，安装照样算成。 */
+  onUserPathFailed?(error: unknown): void
 }
 
 export interface InstalledAntigravityCli {
   version: string
   executablePath: string
   source: 'bucket' | 'google'
-  /** 只有 Windows 有：用户 PATH 这次加上了，还是本来就有。 */
-  userPath?: UserPathOutcome
+  /** 只有 Windows 有：用户 PATH 这次加上了、本来就有，还是没加上（程序已经放好，星芒按完整路径打开它）。 */
+  userPath?: UserPathOutcome | 'failed'
 }
 
 interface StagedAntigravityCli {
@@ -370,7 +372,14 @@ export async function installAntigravityCli(options: InstallAntigravityCliOption
     await placeVerifiedExecutable(staged, target, platform)
     const installed: InstalledAntigravityCli = { version: staged.version, executablePath: target.executablePath, source: staged.source }
     if (platform === 'win32') {
-      installed.userPath = await (options.ensureWindowsUserPath ?? ensureDirectoryOnWindowsUserPath)(target.directory)
+      // 程序已经核过签名放好了。PATH 没加上只影响客户自己开的终端敲 agy，星芒打开它走完整路径；
+      // 以前这里一抛整次安装算失败，后面写设置也跳过了（B04）。
+      try {
+        installed.userPath = await (options.ensureWindowsUserPath ?? ensureDirectoryOnWindowsUserPath)(target.directory)
+      } catch (error) {
+        installed.userPath = 'failed'
+        options.onUserPathFailed?.(error)
+      }
     }
     return installed
   } finally {
