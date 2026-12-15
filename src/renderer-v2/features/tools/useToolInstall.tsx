@@ -78,6 +78,8 @@ export function useToolInstall(options: ToolInstallOptions) {
   // 官方安装器装的 Claude Code 换成星芒装的之前那一问（第三十一批 B）；answer(false) = 不换。
   const [managedSwitch, setManagedSwitch] = useState<{ version: string; answer: (confirmed: boolean) => void } | null>(null)
   const pendingManagedSwitch = useRef<((confirmed: boolean) => void) | null>(null)
+  // 换装时官方那份已经卸掉、正在装星芒那份的工具（L1）：这时点「取消」，原来那个版本已经不在了。
+  const switchUninstalled = useRef(new Set<ToolId>())
   // 正在跑的那次安装（toolbox.run 的结果）：取消收下以后，等它真结束了再说结果（接手 #2375 的 A01）。
   const installRuns = useRef(new Map<ToolId, Promise<boolean>>())
   /** done 传了就把「装完以后账号密钥写没写进去」记进去：首页装好时那句话要按它说（v4 批 04）。 */
@@ -131,6 +133,7 @@ export function useToolInstall(options: ToolInstallOptions) {
     // 用户看到的是「装完了又要装一次」（yoyo 2026-09-20 真机反馈①）。
     // 用户中途取消时安装那一步抛出，收尾自然不会跑：本来就没装上，不用写 Key。
     const running = toolbox.run(id, switchVersion && !preparing ? '正在卸载' : version ? `正在安装 ${version}` : preparing ? cliInstallStageLabel(plan.prepare[0], 0, total, toolName) : '正在安装', async (report) => {
+      switchUninstalled.current.delete(id)
       for (const [index, runtime] of plan.prepare.entries()) {
         report(cliInstallStageLabel(runtime, index, total, toolName))
         // MSI 回 3010 时 Windows 要重启才算装完，接着装工具多半失败（第七批 5）：
@@ -156,6 +159,7 @@ export function useToolInstall(options: ToolInstallOptions) {
         report('正在卸载')
         try {
           if (!await uninstallBeforeSwitch(id, toolName)) { outcome = 'skipped'; return }
+          switchUninstalled.current.add(id)
         }
         catch (cause) {
           // 主进程先看账号再卸：拦下时官方那份还在，不用刷新。
@@ -567,13 +571,15 @@ export function useToolInstall(options: ToolInstallOptions) {
   async function cancelHomeInstall(id: ToolId) {
     const current = toolbox.snapshot ? presentTools(toolbox.snapshot).find((tool) => tool.id === id) : undefined
     const name = tools.find((tool) => tool.id === id)?.name ?? current?.name ?? '工具'
+    // 换装卸完官方那份以后取消：检测结果还是卸之前那份，不能再说「仍为 v…」，卡片刷新后是「未安装」（接手 #2375 的 L1）。
+    const switched = switchUninstalled.current.has(id)
     const running = installRuns.current.get(id)
     const outcome = await toolbox.cancel(id)
     if (!outcome.cancelled) { if (outcome.reason) toast.show(outcome.reason, 'warn'); return }
     // 取消收下了，安装却照样做完了（接手 #2375 的 A01）：不说「已取消」，由安装那头照实说装好了。
     if (running && await running.then((completed) => completed, () => false)) return
     if (!mounted.current) return
-    if (!current?.status.installed) toast.show(`已取消安装 ${name}，未残留文件`, 'neutral')
+    if (switched || !current?.status.installed) toast.show(`已取消安装 ${name}，未残留文件`, 'neutral')
     else if (current.currentVersion) toast.show(`已取消，${spacedName(name)}仍为 v${current.currentVersion.replace(/^v/, '')}`, 'neutral')
   }
   return {
