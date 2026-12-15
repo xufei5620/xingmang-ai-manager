@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Clapperboard, Film, ShieldAlert, Sparkles, X } from 'lucide-react'
 import { DIRECTOR_SCRIPT_TEMPLATES } from '../../timeline/director-storyboard'
-import { formatCanvasDateTime, type TimelineAspectRatio } from './timeline-dock-types'
+import { formatCanvasDateTime, type DirectorPanelInset, type TimelineAspectRatio } from './timeline-dock-types'
 
 export interface AiDirectorTemplate {
   id: string
@@ -36,6 +36,8 @@ export interface AiDirectorBarProps {
   onClose: () => void
   onConfirmPlan: (request: AiDirectorPlanRequest) => void
   onApplyToCanvas?: (shots: readonly AiDirectorPlannedShot[]) => void
+  /** Set by the dock so the panel never covers its toolbar; see resolveDirectorPanelInset. */
+  inset?: DirectorPanelInset
 }
 
 // 面板上列的模板就是 buildDirectorStoryboardPlan 认得的那几套：以前这里另写了四个编号对不上的「快捷模板」，
@@ -65,6 +67,7 @@ export function AiDirectorBar({
   onClose,
   onConfirmPlan,
   onApplyToCanvas,
+  inset,
 }: AiDirectorBarProps) {
   const [idea, setIdea] = useState('')
   const [aspectRatio, setAspectRatio] = useState<TimelineAspectRatio>('16:9')
@@ -93,6 +96,7 @@ export function AiDirectorBar({
   return (
     <aside
       className="tl-director-bar"
+      style={inset && { top: inset.top, bottom: inset.bottom }}
       data-testid="ai-director-bar"
       aria-label="分镜模板"
       onKeyDown={(event) => event.stopPropagation()}

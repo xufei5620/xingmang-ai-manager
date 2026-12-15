@@ -477,6 +477,33 @@ test('a never-configured client installed while signed in connects itself once w
   } finally { await page.close() }
 })
 
+// B11：顶部搜索的「安装 X」跟首页那张卡的主按钮走同一条路。以前没装的 WorkBuddy 也列「安装 WorkBuddy」，
+// Mac 上星芒装不了的 Claude Desktop 也直接叫主进程安装，点了只回一句「当前系统不支持一键安装」。
+test('the top search only offers installing a desktop client the way its home card does', async () => {
+  const windows = await open('')
+  try {
+    await windows.getByTestId('tool-workbuddy-primary').waitFor()
+    await windows.keyboard.press('Control+k')
+    const box = windows.getByRole('searchbox', { name: '搜索或跳转' })
+    await box.fill('安装')
+    await windows.getByTestId('command-result-tool:installTool:claudeDesktop').waitFor()
+    assert.equal(await windows.getByTestId('command-result-tool:installTool:workbuddy').count(), 0)
+    await windows.getByTestId('command-result-tool:installTool:claudeDesktop').click()
+    await expect.poll(() => windows.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'installExternalClient').map((entry) => entry.args[0]))).toEqual(['claudeDesktop'])
+    await clean(windows)
+  } finally { await windows.close() }
+  const mac = await open('os=mac&externalUnsupported=claudeDesktop')
+  try {
+    await expect(mac.getByTestId('tool-claudeDesktop-primary')).toHaveText('安装指南')
+    await mac.keyboard.press('Control+k')
+    await mac.getByRole('searchbox', { name: '搜索或跳转' }).fill('Claude Desktop')
+    await mac.getByTestId('command-result-tool:installTool:claudeDesktop').click()
+    await expect(mac.getByTestId('page-tutorial').getByTestId('tutorial-article').getByRole('heading', { level: 2 })).toHaveText('Mac 上装桌面端')
+    assert.equal(await mac.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'installExternalClient')), false)
+    await clean(mac)
+  } finally { await mac.close() }
+})
+
 // yoyo 2026-11-18「改」「下线」「留着」：WorkBuddy 星芒不装也不给下载，没装时卡片说装好后会自动连上、按钮是「重新检测」；
 // 客户自己装好以后点一下（或开机检测）认出来，就替他连一次，角落说去它那里选哪个型号。每个账号每份安装只试一次。
 test('a WorkBuddy the customer installed themselves connects itself once it is detected', async () => {
@@ -3917,6 +3944,27 @@ async function startManagedSwitch(page, { hold = false } = {}) {
   const switched = () => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'uninstallCli' || entry.method === 'installCli'))
   return { row, switched }
 }
+// 接手 #2375 的 A01：主进程收下了取消、安装却照样做完了。以前先说「已取消安装…未残留文件」，接着又替它同步密钥、写进配置。
+test('an install that finished although its cancel was accepted is reported as installed and left unconfigured', async () => {
+  const page = await open('')
+  try {
+    const row = page.getByTestId('tool-row-grok')
+    await row.getByText('未安装').waitFor()
+    await page.evaluate(() => window.v2Test.holdNextInstall())
+    await page.getByTestId('tool-grok-primary').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
+    const writesBefore = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureManagedCliKeys').length)
+    await row.getByTestId('tool-grok-cancel').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'cancelCliInstall'))
+    await page.evaluate(() => window.v2Test.releaseInstall())
+    await waitForToast(page, 'Grok CLI 已安装')
+    await row.getByText('v2.0.0', { exact: false }).waitFor()
+    await assertNoToast(page, '已取消安装 Grok CLI，未残留文件')
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureManagedCliKeys').length), writesBefore)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('the uninstall step of a switch to the app cannot be cancelled, and asking again while it runs does not ask twice', async () => {
   const page = await open('cliUpdate=1&nativeInstall=1')
   try {
@@ -5243,7 +5291,7 @@ test('the start page offers a film and the canvas under the examples, and says o
     assert.deepEqual(await empty.getByTestId('chat-start-modes').getByRole('button').allTextContents(), ['图片生成描述生成 · 参考图编辑', '视频生成描述生成 · 图片转视频', '智能对话问答 · 写作 · 翻译 · 编程'])
     await page.getByTestId('create-start').getByText('进阶创作', { exact: true }).waitFor()
     assert.equal(await page.getByTestId('create-card-video').textContent(), '分镜视频分镜编写 · 分段生成 · 字幕合成')
-    assert.equal(await page.getByTestId('create-card-canvas').textContent(), '无限画布多图组合 · 精修 · 模板 · 角色一致独立窗口')
+    assert.equal(await page.getByTestId('create-card-canvas').textContent(), '创作工坊多图组合 · 精修 · 模板 · 角色一致独立窗口')
 
     // 画布那张卡开的是画布窗口。
     await page.getByTestId('create-card-canvas').click()
@@ -7649,6 +7697,29 @@ test('an unsigned first-run guide reaches connection routes before it can config
     await expect(page.getByTestId('start-guide')).toHaveAttribute('data-guide-step', 'connect')
     const calls = await page.evaluate(() => window.v2Test.calls.map((entry) => entry.method))
     assert.equal(calls.includes('loginAccount') || calls.includes('configureManagedCliKeys') || calls.includes('relaunchApp'), false)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 接手 #2375 的 F1：游客在「确认连接」这一步点「登录账号」，登好以后引导按新账号重开，以前回到第一步、选的工具也丢了。
+test('a guest who logs in from the connect step comes back to the same tool and step', async () => {
+  const page = await open('guest=1&missingConfig=1')
+  try {
+    await page.getByTestId('welcome-steps').click()
+    await page.getByTestId('guide-route-codex').check()
+    await page.getByTestId('guide-next').click()
+    const guide = page.getByTestId('start-guide')
+    await expect(guide).toHaveAttribute('data-guide-step', 'prepare')
+    await page.getByTestId('guide-next').click()
+    await expect(guide).toHaveAttribute('data-guide-step', 'connect')
+    await page.getByTestId('guide-login').click()
+    await page.getByTestId('login-account').fill('fixture-user')
+    await page.getByTestId('login-password').fill('fixture-password')
+    await page.getByTestId('auth-agree').check()
+    await page.getByTestId('login-submit').click()
+    await page.getByTestId('login-submit').waitFor({ state: 'detached' })
+    await expect(guide).toHaveAttribute('data-guide-route', 'codex')
+    await expect(guide).toHaveAttribute('data-guide-step', 'connect')
     await clean(page)
   } finally { await page.close() }
 })
@@ -11145,6 +11216,27 @@ test('official source saving does not prepare or replace an account key', async 
   } finally { await page.close() }
 })
 
+// #2375 B09：Claude Code 读不到邮箱，配置里官方账号那一栏按登录记录说登没登录，读不出来说未确认，不再一律「待登录」。
+test('the Claude configuration says whether its official login was found', async () => {
+  for (const [mode, description, pill, line] of [
+    ['present', '已登录', '已登录', '不扣当前账号余额'],
+    ['unknown', '登录状态未确认', '登录状态未确认', '请在 Claude Code 中核对官方账号后重新检测。'],
+    ['absent', '使用您的官方订阅', '待登录', '尚未登录。保存后请打开 Claude Code，按提示登录官方账号'],
+  ]) {
+    const page = await open(`claudeLogin=${mode}`)
+    try {
+      await openToolConfiguration(page, 'claude')
+      const dialog = page.getByTestId('config-dialog')
+      const official = page.getByTestId('tool-source-official')
+      assert.equal(await official.getAttribute('aria-checked'), 'true')
+      await official.getByText(description, { exact: true }).waitFor()
+      assert.equal(await page.getByTestId('tool-official-login').textContent(), pill)
+      await dialog.getByText(line, { exact: true }).waitFor()
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
 // v4：配置里官方账号那一栏能直接看额度。同一时间只开一个弹窗，所以先关配置再开额度（原型也是这样换过去的）。
 test('the official account in the configuration opens the ChatGPT quota in place of the configuration', async () => {
   const page = await open('official=1&officialEmail=1')
@@ -11800,6 +11892,27 @@ test('an unreadable Node version still blocks the CLI install where the app cann
   } finally { await page.close() }
 })
 
+// 接手 #2375 的 B02：装好了、收尾那一轮检测没成，以前卡片写「安装失败：…，已还原」，点「重试」又装一遍。
+test('a tool that installed but whose last check failed is not called a failed install, and retry only checks again', async () => {
+  const page = await open('finalScanFail=1')
+  try {
+    const row = page.getByTestId('tool-row-grok')
+    await row.getByText('未安装').waitFor()
+    await page.getByTestId('tool-grok-primary').click()
+    const dialog = page.getByTestId('operation-error')
+    await dialog.waitFor()
+    await expect(page.getByTestId('operation-error-detail')).toHaveText('本地探针暂时不可用')
+    assert.equal(await row.getByText(/安装失败/).count(), 0)
+    const installs = () => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'installCli').length)
+    assert.equal(await installs(), 1)
+    await dialog.getByRole('button', { name: '重试', exact: true }).click()
+    await row.getByText('v2.0.0', { exact: false }).waitFor()
+    assert.equal(await installs(), 1)
+    assert.equal(await page.getByTestId('operation-error').count(), 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('a permission failure hands over the install directory instead of offering to elevate (A2)', async () => {
   const page = await open('installPermissionDenied=1')
   try {
@@ -11855,6 +11968,22 @@ test('an unreadable Node version leaves the guide runtime step unfinished where 
     const guide = page.getByTestId('start-guide')
     await guide.getByText('命令行工具需要运行环境', { exact: true }).waitFor()
     await expect(page.getByTestId('guide-node')).toBeEnabled()
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 接手 #2375 的 F3：官方安装器装的 Claude Code 是独立程序，首页照样能打开；引导里以前还按「装它要不要 Node.js」判，
+// 没有能用的 Node.js 就停在「准备工具」，要客户先装一遍运行环境。
+test('the guide lets a Claude Code from the official installer through without asking for Node first', async () => {
+  const page = await open('nodeVersionUnknown=1&guest=1&missingConfig=1&runtimeExternal=1&nativeInstall=1')
+  try {
+    await page.getByTestId('welcome-steps').click()
+    await page.getByTestId('guide-route-claude').check()
+    await page.getByTestId('guide-next').click()
+    const guide = page.getByTestId('start-guide')
+    await guide.getByText('已安装 v1.2.3，可直接使用', { exact: true }).waitFor()
+    assert.equal(await guide.getByText('命令行工具需要运行环境', { exact: true }).count(), 0)
+    assert.equal(await page.getByTestId('guide-node').count(), 0)
     await clean(page)
   } finally { await page.close() }
 })
@@ -12101,6 +12230,22 @@ test('the paid Codex check waits for startup account restore instead of reportin
     await page.getByTestId('health-codex-responses-run').click()
     await page.getByTestId('health-codex-responses-error').getByText('Codex 检测未完成：账号还在登录中，请等几秒再检查', { exact: true }).waitFor()
     assert.equal(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'probeCodexResponses').length), 0)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 接手 #2375 第 4 件：按需加载的一页这份代码没读进来，出错页点「重新开始」以前只是再渲染一遍，还是同一个失败。
+test('a page whose code failed to load opens after a restart from the failure screen', async () => {
+  const page = await open('')
+  try {
+    let blocked = true
+    await page.route(/pages-business/, (route) => blocked ? route.abort() : route.continue())
+    await page.getByTestId('nav-settings').click()
+    await page.getByTestId('startup-splash-retry').waitFor()
+    blocked = false
+    await page.getByTestId('startup-splash-retry').click()
+    await page.getByTestId('nav-settings').click()
+    await page.getByTestId('page-settings').waitFor()
     await clean(page)
   } finally { await page.close() }
 })
@@ -14001,6 +14146,23 @@ test('the chat page on screen when an import lands reads it again instead of sav
     await input.fill('导入后接着打')
     await expect.poll(() => page.evaluate(() => window.v2Test.chatHistory().index)).toContain('导入后接着打')
     assert.deepEqual(await page.evaluate(() => window.v2Test.chatHistory().ids), ['from-old-computer'])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// #2375 B29：文件里只有常用语时，以前写进去了却说「文件中的设置与本机一致，无需修改。」。
+test('importing a file with only saved phrases says how many came over, then that they are all here', async () => {
+  const page = await open('chatImport&transferPhrasesOnly')
+  try {
+    await page.getByTestId('tool-row-claude').waitFor()
+    const settings = await openSettingsGroup(page, '备份迁移')
+    await settings.getByTestId('settings-transfer-import').click()
+    await waitForToast(page, '已导入 1 条常用语。')
+    await settings.getByTestId('settings-transfer-import').click()
+    await waitForToast(page, '文件中的常用语均已存在于本机。')
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('chat-phrases-open').click()
+    assert.deepEqual(await page.getByTestId('chat-phrases-dialog').locator('.chat-phrase-text').allTextContents(), ['旧电脑上存的一句'])
     await clean(page)
   } finally { await page.close() }
 })

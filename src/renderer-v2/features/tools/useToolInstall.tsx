@@ -78,6 +78,8 @@ export function useToolInstall(options: ToolInstallOptions) {
   // 官方安装器装的 Claude Code 换成星芒装的之前那一问（第三十一批 B）；answer(false) = 不换。
   const [managedSwitch, setManagedSwitch] = useState<{ version: string; answer: (confirmed: boolean) => void } | null>(null)
   const pendingManagedSwitch = useRef<((confirmed: boolean) => void) | null>(null)
+  // 正在跑的那次安装（toolbox.run 的结果）：取消收下以后，等它真结束了再说结果（接手 #2375 的 A01）。
+  const installRuns = useRef(new Map<ToolId, Promise<boolean>>())
   /** done 传了就把「装完以后账号密钥写没写进去」记进去：首页装好时那句话要按它说（v4 批 04）。 */
   async function install(id: ToolId, version?: string, done?: { keyWritten?: boolean }): Promise<ToolInstallOutcome> {
     const state = toolbox.snapshot
@@ -116,15 +118,19 @@ export function useToolInstall(options: ToolInstallOptions) {
     let uninstalling = false
     let finishing = false
     let outcome: ToolInstallOutcome = 'installed'
+    // 主进程收下了取消（接手 #2375 的 A01）：要是安装照样做完了，这次不替它配账号。
+    const cancel = { accepted: false }
     // 按钮没拦住、主进程查出来没登录或余额为 $0（install-account-gate.ts）：没装，也不算失败，任务结束后说一句、去登录或充值。
     const gated: { gate?: InstallAccountGate } = {}
+    // 装好了、收尾那一轮检测没成（接手 #2375 的 B02）：不当成安装失败往外抛，任务照装好结束，再单说检测没完成。
+    const finalScan: { failed?: boolean; cause?: unknown } = {}
     // 认不出来路的那份旁边另装一份（R1）是第一次装星芒自己的，不说成「已更新」。
     const updating = Boolean(current?.status.installed) && !isUnrecognizedInstall(current?.status)
     // 收尾必须留在同一个安装任务里。任务一结束工具行就回落到安装前的快照：
     // 同步 Key 和重新检测还没跑完，版本号已经退回旧值、「更新」按钮跟着回弹，
     // 用户看到的是「装完了又要装一次」（yoyo 2026-09-20 真机反馈①）。
     // 用户中途取消时安装那一步抛出，收尾自然不会跑：本来就没装上，不用写 Key。
-    const finished = await toolbox.run(id, switchVersion && !preparing ? '正在卸载' : version ? `正在安装 ${version}` : preparing ? cliInstallStageLabel(plan.prepare[0], 0, total, toolName) : '正在安装', async (report) => {
+    const running = toolbox.run(id, switchVersion && !preparing ? '正在卸载' : version ? `正在安装 ${version}` : preparing ? cliInstallStageLabel(plan.prepare[0], 0, total, toolName) : '正在安装', async (report) => {
       for (const [index, runtime] of plan.prepare.entries()) {
         report(cliInstallStageLabel(runtime, index, total, toolName))
         // MSI 回 3010 时 Windows 要重启才算装完，接着装工具多半失败（第七批 5）：
@@ -175,11 +181,24 @@ export function useToolInstall(options: ToolInstallOptions) {
         throw cause
       }
       finishing = true
+      // 取消已经收下、主进程却装完了：以前照样同步密钥、写进这个工具，跟客户点的「取消」对不上。现在只重新检测，
+      // 照实说装好了，账号留给他自己连（接手 #2375 的 A01）。
+      if (cancel.accepted) { await toolbox.refresh(true).catch(() => undefined); return }
       report(installedToolSyncLabel)
-      const keyWritten = await syncAfterToolInstalled(id)
+      const keyWritten = await syncAfterToolInstalled(id, finalScan)
       if (done) done.keyWritten = keyWritten
-    }, { cancel: async () => preparing ? { cancelled: false, reason: '正在准备运行环境，此步骤无法取消；准备完成后将继续安装工具。' } : uninstalling || finishing ? { cancelled: false, reason: '此步骤已无法取消。' } : toolsApi.cancelInstall(id), notice: { updating, unfinished: () => outcome !== 'installed' } })
+    }, { cancel: async () => {
+      if (preparing) return { cancelled: false, reason: '正在准备运行环境，此步骤无法取消；准备完成后将继续安装工具。' }
+      if (uninstalling || finishing) return { cancelled: false, reason: '此步骤已无法取消。' }
+      const result = await toolsApi.cancelInstall(id)
+      if (result.cancelled) cancel.accepted = true
+      return result
+    }, notice: { updating, unfinished: () => outcome !== 'installed' } })
+    // 同一个工具已经在装时 run 当场回 false：别拿它盖掉正在跑的那一次。
+    if (!installRuns.current.has(id)) installRuns.current.set(id, running)
+    const finished = await running.finally(() => { if (installRuns.current.get(id) === running) installRuns.current.delete(id) })
     if (gated.gate && mounted.current) onInstallGate(gated.gate)
+    if (finished && finalScan.failed && mounted.current) showFinalScanFailure(id, finalScan.cause)
     // run 返回 false 只有两种：用户取消了，或同一个工具已经有一次安装在跑。
     return finished ? outcome : 'skipped'
   }
@@ -238,7 +257,16 @@ export function useToolInstall(options: ToolInstallOptions) {
    * 装工具的入口都必须共用这一段，否则装完只提示「工具状态已更新」，首页还停在「未安装」、
    * Key 也没写（R-G3）。
    */
-  async function syncAfterToolInstalled(id: ToolId): Promise<boolean> {
+  /**
+   * 装好了、最后那一轮检测没成：以前整次安装当失败，卡片写「安装失败：检测未完成…，已还原」，点「重试」又装一遍。
+   * 现在错误框说检测没完成，「重试」只重新检测；卡片不留安装失败那一句（接手 #2375 的 B02）。
+   */
+  function showFinalScanFailure(id: ToolId, cause: unknown) {
+    const action = '检测工具'
+    setOperationError({ ...operationFailureFrom(cause, action), action, tool: id,
+      retry: () => { void toolbox.refresh(true).catch((next: unknown) => { if (mounted.current) showFinalScanFailure(id, next) }) } })
+  }
+  async function syncAfterToolInstalled(id: ToolId, scan: { failed?: boolean; cause?: unknown }): Promise<boolean> {
     let keyWritten = false
     // 装到一半退出登录或换了账号：这一轮只会被「账号已变化」拦下，失败那条路还会把
     // 欢迎页换成未登录的首页。不跑；再登录时那一轮会给装好的工具写 Key（#1097）。
@@ -249,7 +277,7 @@ export function useToolInstall(options: ToolInstallOptions) {
     // 以前「安装卸载」页装完走的是它自己的 bridge 调用，绕开了 toolsApi 那侧的作废，才补了这一刀；那一页拆掉了
     // （第 10 批），留着它不碍事：刷新「最近」只是多读一次，哪条安装入口以后再绕开 toolsApi 也不会漏。
     refreshRecent()
-    await toolbox.refresh(true)
+    await toolbox.refresh(true).catch((cause: unknown) => { scan.failed = true; scan.cause = cause })
     return keyWritten
   }
   async function installRuntime(runtime: 'node' | 'python' | 'git') {
@@ -539,8 +567,11 @@ export function useToolInstall(options: ToolInstallOptions) {
   async function cancelHomeInstall(id: ToolId) {
     const current = toolbox.snapshot ? presentTools(toolbox.snapshot).find((tool) => tool.id === id) : undefined
     const name = tools.find((tool) => tool.id === id)?.name ?? current?.name ?? '工具'
+    const running = installRuns.current.get(id)
     const outcome = await toolbox.cancel(id)
     if (!outcome.cancelled) { if (outcome.reason) toast.show(outcome.reason, 'warn'); return }
+    // 取消收下了，安装却照样做完了（接手 #2375 的 A01）：不说「已取消」，由安装那头照实说装好了。
+    if (running && await running.then((completed) => completed, () => false)) return
     if (!mounted.current) return
     if (!current?.status.installed) toast.show(`已取消安装 ${name}，未残留文件`, 'neutral')
     else if (current.currentVersion) toast.show(`已取消，${spacedName(name)}仍为 v${current.currentVersion.replace(/^v/, '')}`, 'neutral')

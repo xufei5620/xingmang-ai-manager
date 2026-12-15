@@ -796,6 +796,9 @@ export function createProviderLaunchService(context: ServiceContext, dependencie
       installDirectory: desktop.installDirectory,
       running: desktop.running,
       platform,
+      // 只记文件名和大小：完整路径里有用户名（I13）。
+      onAsarHeaderTooLarge: (archive, headerBytes, limit) => runtimeLog?.log('warn', 'config', 'codex-desktop.locale.asar-header-too-large',
+        'Codex 桌面端界面资源的目录头超过读取上限，未能从文件认出中文资源', { archive: path.basename(archive), version: desktop.version, headerBytes, limit }),
     })
     // OpenAI 又挪了中文文件的位置：照有中文办（codexDesktopShipsChineseByVersion），日志里留一句，好知道该补认法了。
     if (status.chineseResources.inferredFromVersion && desktop.version !== inferredChineseLoggedFor) {

@@ -90,6 +90,11 @@ function announceVideo(key: string) {
   void platformApi()?.notifyActivity('task', `video:${key}`).catch(() => undefined)
 }
 
+/** 交片段之前分镜没存下：这一段没交（交了以后关掉软件，请求号没落盘、接不回来，钱白花）。 */
+export const videoStudioUnsavedMessage = '分镜未能保存，本次片段请求未提交。请先重试保存，再确认生成。'
+/** 「仅重试保存」存好了：只存了草稿，没有替客户再交片段。 */
+export const videoStudioSavedOnlyNotice = '分镜已保存。本次只保存草稿，未发起新请求。'
+
 type VideoStudioStreamBridge = Partial<Pick<
   XingmangApi,
   | 'readAiVideoClipRange'
@@ -511,6 +516,8 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
   const [composeState, setComposeState] = useState<VideoStudioComposeState>({ phase: 'idle' })
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [retryingSave, setRetryingSave] = useState(false)
+  const retryingSaveRef = useRef(false)
   const owner = useLatestRequest()
   const catalogAttempt = useLatestRequest()
   // 每点一次「停止生成」翻一页：之前排定的「接不回来就重新提交」都不再提交。
@@ -729,7 +736,23 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
     // 请求号先交给主进程存下，再提交这一单：主进程等这一笔写完才往外发（video:generate 里等 videoStudioProjects.idle()），
     // 提交完就崩了，重开以后也拿得回这一段。
     commit((current) => updateVideoStudioShot(current, shotId, (item) => ({ ...shotWithoutRun(item), status: 'generating', requestId, ...(unconfirmed ? { unconfirmed } : {}) })), { urgent: true })
-    void awaitClip(shotId, requestId, () => bridge.generateAiVideo(buildVideoStudioClipRequest(settings, shot, requestId)))
+    // 等这一笔存下了才交：没存下的不交，存的这一小会儿里点了「停止生成」的也不交（都还没花钱，回到没在生成的样子）。
+    const going = stops.capture()
+    let unsaved = false
+    void awaitClip(shotId, requestId, async () => {
+      const saved = await sourceRef.current.save()
+      if (!saved || !going()) { unsaved = !saved; return null }
+      return bridge.generateAiVideo(buildVideoStudioClipRequest(settings, shot, requestId))
+    }, () => {
+      commit((current) => updateVideoStudioShot(current, shotId, (item) => item.requestId === requestId ? settleShot(item) : item), { urgent: true })
+      if (unsaved) {
+        // 这一笔存不下，排在后面的多半也存不下：一起放回去，等客户重试保存以后自己再点生成。
+        const queued = queue.current.splice(0)
+        commit((current) => queued.reduce((next, { id }) => updateVideoStudioShot(next, id, (item) => item.status === 'queued' ? unqueueShot(item) : item), current))
+        setError(videoStudioUnsavedMessage)
+      }
+      pump()
+    })
   }
   /**
    * 轮到这一镜。上一单没等到结果就失败了的（「暂时查不到进度」这类，服务端多半还在出），先拿记着的请求号接回：
@@ -812,7 +835,8 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
         if (alive() && stoppingCount.current === 0) setStopping(false)
       }
     }
-    if (alive() && stillRunning) setNotice(`已停止。其中 ${stillRunning} 段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后自动放回对应镜头。`)
+    // 停不下来的那几段：扣没扣钱这时并不知道，只说还在按原请求号补查（resumeClip），回来了照样放回原来的镜头。
+    if (alive() && stillRunning) setNotice(`已停止。其中 ${stillRunning} 段仍在补查，服务端可能继续生成并计费。请勿重复提交，请在作品库和用量账单核对结果。`)
   }
 
   const compose = async () => {
@@ -954,6 +978,20 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
     try { await bridge.openAiVideo(assetId) } catch (reason) { setError(videoStudioErrorMessage(reason, '视频打开失败，请稍后重试')) }
   }
   // 另存时对话框里默认用片名当文件名（主进程洗成干净的文件名），没有片名就用作品库原来的名字。
+  // 「无法保存此分镜」那条提示上的「仅重试保存」：只存一遍，没交的片段不替客户交，要生成还是客户自己再点、再确认。
+  const retrySave = async () => {
+    if (retryingSaveRef.current) return
+    const alive = owner.capture()
+    retryingSaveRef.current = true
+    setRetryingSave(true)
+    const saved = await sourceRef.current.save()
+    retryingSaveRef.current = false
+    if (!alive()) return
+    setRetryingSave(false)
+    if (!saved) return
+    setError((current) => current === videoStudioUnsavedMessage ? '' : current)
+    setNotice(videoStudioSavedOnlyNotice)
+  }
   const saveClip = async (assetId: string, name?: string): Promise<boolean> => {
     try { return (await bridge.saveAiVideo(assetId, name?.trim() || undefined)).saved } catch (reason) { setError(videoStudioErrorMessage(reason, '保存失败，请更换位置后重试')); return false }
   }
@@ -979,9 +1017,9 @@ export function useVideoStudio(bridge: VideoStudioBridge, source: VideoStudioSou
   useBackgroundWork('video-image', drawing, 'video-image')
   useChatImageWork(drawing)
   return {
-    site, project, groups, preparations, catalogLoading, catalogError, planning: Boolean(planning), stopping, composeState, error, notice, storageWarning: source.warning, busy,
+    site, project, groups, preparations, catalogLoading, catalogError, planning: Boolean(planning), stopping, composeState, error, notice, storageWarning: source.warning, retryingSave, busy,
     catalogs: buildVideoStudioCatalogs(groups, preparations),
-    setError, setNotice, changeSettings, refreshModels, writePlan, stopPlan, generate, stopGenerating, compose, stopCompose, openClip, saveClip, openFolder,
+    setError, setNotice, changeSettings, refreshModels, writePlan, stopPlan, generate, stopGenerating, compose, stopCompose, openClip, saveClip, openFolder, retrySave,
     selectVideoModel: (model: string, group: string) => commit((current) => selectVideoStudioVideoModel(current, model, group)),
     setShotSeconds: (id: string, seconds: number) => commit((current) => setVideoStudioShotSeconds(current, id, seconds)),
     selectTextModel: (model: string, group: string) => changeSettings({ textModel: model, textGroup: group }),

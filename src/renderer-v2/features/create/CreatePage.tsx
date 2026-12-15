@@ -25,10 +25,11 @@ import { createTimeText, type CreateExtraItem, type CreateExtraKind, type Create
 import { useCreateLibrary } from './useCreateLibrary'
 import { canvasIntakeDoneMessage, canvasIntakeErrorMessage, canvasIntakeProjects, sameCanvasIntakeProjects, submitCanvasMediaIntake, type CanvasIntakeMediaType, type CanvasIntakeProject } from './canvas-intake'
 import { newCanvasErrorMessage, newCanvasNotOpenedMessage } from './new-canvas'
+import { loadPage } from '../app/page-load'
 import './create.css'
 
 // 视频工作台连着拼片那一套（WebCodecs、后台线程）比较重，打开第一条视频时才读。
-const VideoStudioPage = lazy(() => import('../video-studio/VideoStudioPage').then((module) => ({ default: module.VideoStudioPage })))
+const VideoStudioPage = lazy(loadPage(() => import('../video-studio/VideoStudioPage').then((module) => ({ default: module.VideoStudioPage }))))
 
 export interface OpenVideoProjectInCanvasPayload {
   projectKey: string
@@ -662,7 +663,7 @@ export function CreateStartCards({ video, clips = false, onVideo, onCanvas, onCl
     <div className="create-start-label">进阶创作</div>
     <div className="create-cards">
       {video && <StartCard icon={Clapperboard} title="分镜视频" body="分镜编写 · 分段生成 · 字幕合成" onClick={onVideo} testId="create-card-video" />}
-      <StartCard icon={InfinityIcon} title="无限画布" body="多图组合 · 精修 · 模板 · 角色一致" note="独立窗口" opens onClick={onCanvas} testId="create-card-canvas" />
+      <StartCard icon={InfinityIcon} title="创作工坊" body="多图组合 · 精修 · 模板 · 角色一致" note="独立窗口" opens onClick={onCanvas} testId="create-card-canvas" />
       {clips && onClips && <StartCard icon={Film} title="片段合成" body="作品库片段 · 字幕 · 配乐" note="本机合成，不产生费用" onClick={onClips} testId="create-card-clips" />}
     </div>
   </div>

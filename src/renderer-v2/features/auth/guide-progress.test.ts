@@ -72,12 +72,20 @@ describe('v2 guide login handoff', () => {
   })
   it('never resumes a step or route that cannot install anything', () => {
     const storage = memoryStorage()
-    for (const progress of [{ route: 'chat', step: 'prepare' }, { route: 'create', step: 'prepare' }, { route: 'claude', step: 'connect' }, { route: 'gemini', step: 'prepare' }]) {
+    for (const progress of [{ route: 'chat', step: 'prepare' }, { route: 'create', step: 'prepare' }, { route: 'claude', step: 'choose' }, { route: 'chat', step: 'connect' }, { route: 'gemini', step: 'prepare' }]) {
       storage.setItem('xingmang-ui-v2:guide-login-handoff', JSON.stringify({ version: 1, at: 1_000, ...progress }))
       expect(readGuideLoginHandoff(storage, 'win', 1_000)).toBeNull()
     }
     storage.setItem('xingmang-ui-v2:guide-login-handoff', '{invalid json')
     expect(readGuideLoginHandoff(storage, 'win', 1_000)).toBeNull()
+  })
+  // 接手 #2375 的 F1：后两步上的「登录账号」「前往登录」登好以后也回到那个工具、那一步，不再回第一步。
+  it('brings a tool route back to the connect or ready step it logged in from', () => {
+    const storage = memoryStorage()
+    for (const step of ['connect', 'ready'] as const) {
+      writeGuideLoginHandoff(storage, { route: 'codex', step }, 1_000)
+      expect(readGuideLoginHandoff(storage, 'win', 1_000)).toEqual({ route: 'codex', step })
+    }
   })
   it('stays out of the per-account progress and survives having no local storage', () => {
     const storage = memoryStorage()

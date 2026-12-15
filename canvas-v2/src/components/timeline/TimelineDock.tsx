@@ -57,6 +57,7 @@ import {
   nextTimelineDockMode,
   nextTransitionKind,
   parseTimelinePlaybackState,
+  resolveDirectorPanelInset,
   resolveTimelineKeyboardAction,
   serializeTimelinePlaybackState,
   timelineDockModeLabels,
@@ -67,6 +68,7 @@ import {
   type PersistedTimelineClip,
   type PersistedTimelineSubtitle,
   type PersistedWorkflowSequence,
+  type DirectorPanelInset,
   type TimelineAspectRatio,
   type TimelineDockMode,
   type TimelineExportState,
@@ -102,7 +104,7 @@ export interface TimelineDockProps {
   canRedo?: boolean
   exportState?: TimelineExportState
   resolveMediaUrl?: (assetId: string, mediaKind: 'video' | 'image') => string | undefined
-  directorProps?: Omit<AiDirectorBarProps, 'open' | 'onClose'>
+  directorProps?: Omit<AiDirectorBarProps, 'open' | 'onClose' | 'inset'>
   onSelectSequence?: (sequenceId: string) => void
   onCreateSequence?: () => void
   onUpdateSequenceMeta?: (sequenceId: string, patch: { name?: string; aspectRatio?: TimelineAspectRatio; fps?: number }) => void
@@ -203,6 +205,7 @@ export function TimelineDock({
   const frames = useMemo(() => createTimelineFrames(lowEnd), [lowEnd])
   const tracksRef = useRef<HTMLDivElement>(null)
   const [showDirector, setShowDirector] = useState(false)
+  const [directorInset, setDirectorInset] = useState<DirectorPanelInset | undefined>(undefined)
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
 
@@ -276,6 +279,32 @@ export function TimelineDock({
     if (controlledMode === undefined) setUncontrolledMode(next)
     onModeChange?.(next)
   }, [controlledMode, onModeChange])
+
+  // The storyboard panel is fixed to the window, the dock is not: follow the dock's
+  // edge through drags, window resizes and a wrapping toolbar while the panel is open.
+  useLayoutEffect(() => {
+    const dock = dockRootRef.current
+    if (!showDirector || dockMode === 0 || !dock) {
+      setDirectorInset(undefined)
+      return
+    }
+    const toolbar = dock.querySelector<HTMLElement>('.tl-toolbar')
+    function place() {
+      if (!dock) return
+      const dockTop = dock.getBoundingClientRect().top
+      const next = resolveDirectorPanelInset(dockMode, window.innerHeight, dockTop, toolbar?.getBoundingClientRect().bottom ?? dockTop)
+      setDirectorInset((current) => (current?.top === next?.top && current?.bottom === next?.bottom ? current : next))
+    }
+    place()
+    const observer = new ResizeObserver(place)
+    observer.observe(dock)
+    if (toolbar) observer.observe(toolbar)
+    window.addEventListener('resize', place)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', place)
+    }
+  }, [showDirector, dockMode])
 
   // A menu belongs to its trigger. Never leave an old list over a different edit or viewport.
   useLayoutEffect(() => {
@@ -609,6 +638,7 @@ export function TimelineDock({
       {directorProps && (
         <AiDirectorBar
           {...directorProps}
+          inset={directorInset}
           open={showDirector}
           onClose={() => setShowDirector(false)}
         />

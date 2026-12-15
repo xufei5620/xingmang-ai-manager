@@ -11,7 +11,7 @@ import { answerHistoryFlushRequests } from './features/chat/storage'
 import { OnlineStatusContext } from './features/shell/useOnlineStatus'
 import { buildEnvironmentStatus, environmentJobsFinished, markDiagnosticsStale, useDiagnosticsCounts } from './features/app/environment-status'
 import { createAppApi } from './features/app/api'
-import { AuthFlow, LegalDocument, Splash, StartGuide, Welcome, createAuthApi, packageAccountCopy, guideFolderFields, guideOfficialLoginRequired, isGuideToolRoute, type AuthMode, type GuideLanding, type GuideRoute, type GuideToolState, type LoginTarget, useGuideLaunch } from './features/auth'
+import { AuthFlow, LegalDocument, Splash, StartGuide, Welcome, createAuthApi, packageAccountCopy, guideFolderFields, guideOfficialLoginRequired, guideOfficialLoginUnknown, isGuideToolRoute, type AuthMode, type GuideLanding, type GuideRoute, type GuideToolState, type LoginTarget, useGuideLaunch } from './features/auth'
 import { AuthConnectionRoutes } from './features/app/AuthConnectionRoutes'
 import { CommandConfirmationDialog } from './features/tools/CommandConfirmationDialog'
 import { ConfigDialog } from './features/tools/ConfigDialog'
@@ -20,14 +20,14 @@ import { OfficialQuotaDialog } from './features/tools/OfficialQuotaDialog'
 import { Home, homeWalletEmpty } from './features/tools/Home'
 import { rescanFingerprint } from './features/tools/rescan-change'
 import { workspaceChoiceChanged } from './features/tools/recent-workspaces'
-import { externalCcSwitchKeptExpired, externalClientReady, presentExternalClients, readExternalCcSwitchKept, visibleExternalClients, writeExternalCcSwitchKept } from './features/tools/external-model'
+import { externalCcSwitchKeptExpired, externalClientReady, externalPaletteInstall, presentExternalClients, readExternalCcSwitchKept, visibleExternalClients, writeExternalCcSwitchKept } from './features/tools/external-model'
 import { getSourceMarkerStorage } from './features/tools/source-marker'
 import { presentAntigravity } from './features/tools/antigravity'
 import { installedToolCount } from './features/tools/installed-count'
 import { createToolsApi } from './features/tools/api'
 import { logoutJobsNote } from './features/tools/launch-notice'
 import { modelSwapConfirmLabel, modelSwapKeepLabel, modelSwapQuestion, modelSwapTitle } from './features/tools/model-check'
-import { cliNeedsNodeRuntime, nodeRuntimeReady } from './features/tools/runtime-readiness'
+import { cliNeedsNodeToRun, nodeRuntimeReady } from './features/tools/runtime-readiness'
 import { foreignKeyKind, isToolId, presentTools, providerFor, spacedName, toolInstallDirectory, toolUpdateOffer, type ToolId, type ToolSource } from './features/tools/model'
 import { managedSwitchConfirmation } from './features/tools/managed-switch'
 import { RestartReminder, RuntimeRestartDialog } from './features/tools/RuntimeRestartDialog'
@@ -36,7 +36,7 @@ import { ManualUninstallDialog } from './features/tools/ManualUninstall'
 import { CcSwitchExitFirstDialog, CcSwitchRestoredDialog, needsCcSwitchExitFirst } from './features/tools/cc-switch-restore'
 import { operationFailureFrom, dollars, userFacingErrorMessage } from './business-common'
 import { rewriteKeyAction, operationTargetOf } from './operation-error'
-import { autoUpdateBubbleBody, settingsItemAvailable, updateBubbleTitle, updateFailureLabel, updateInstallActionLabel, updateSidebarEntry, updatesTutorialTopic, type SettingsItem } from './registry/business'
+import { autoUpdateBubbleBody, macDesktopTutorialTopic, settingsItemAvailable, updateBubbleTitle, updateFailureLabel, updateInstallActionLabel, updateSidebarEntry, updatesTutorialTopic, type SettingsItem } from './registry/business'
 import { homeToolOrder, tools } from './registry/tools'
 import { activeProviderIds } from '../../electron/catalog'
 import { clientConnections } from './registry/clients'
@@ -56,6 +56,7 @@ import { useNetworkLocation } from './features/shell/useNetworkLocation'
 import { latestNetworkLocation } from './features/shell/network'
 import { platformApi } from './platform-api'
 import { FailureBoundary } from './features/app/FailureBoundary'
+import { loadPage } from './features/app/page-load'
 import { PageLoading } from './features/app/PageLoading'
 import { OperationErrorDialog, type OperationFailure } from './features/app/OperationErrorDialog'
 import { NodeReplaceDialog } from './features/tools/NodeReplaceDialog'
@@ -108,10 +109,10 @@ import { jobToolName } from './features/tools/tool-jobs'
 import { resolveToolKeySyncFailure } from './features/tools/key-sync-failure'
 import './business.css'
 
-const BusinessPage = lazy(() => import('./pages-business').then((module) => ({ default: module.BusinessPage })))
+const BusinessPage = lazy(loadPage(() => import('./pages-business').then((module) => ({ default: module.BusinessPage }))))
 // 「创作」：聊天、画布、视频剪辑合成的一页（融合第 1 步），对话那一半还是 features/chat。
-const CreatePage = lazy(() => import('./features/create').then((module) => ({ default: module.CreatePage })))
-const AccelerationPage = lazy(() => import('./features/acceleration/AccelerationPage').then((module) => ({ default: module.AccelerationPage })))
+const CreatePage = lazy(loadPage(() => import('./features/create').then((module) => ({ default: module.CreatePage }))))
+const AccelerationPage = lazy(loadPage(() => import('./features/acceleration/AccelerationPage').then((module) => ({ default: module.AccelerationPage }))))
 const pageLoading = <PageLoading />
 
 /**
@@ -408,10 +409,11 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     id: tool.id, installed: tool.status.installed, configured: tool.configured, source: guideSource(tool.source),
     version: tool.currentVersion ?? undefined, model: tool.model, detectionError: Boolean(tool.error),
     runtimeReady: nodeRuntimeReady(toolbox.snapshot!.system.runtime),
-    runtimeNotNeeded: tool.id !== 'codexDesktop' && !cliNeedsNodeRuntime(toolbox.snapshot!.platform, tool.provider),
+    runtimeNotNeeded: tool.id !== 'codexDesktop' && !cliNeedsNodeToRun(toolbox.snapshot!.platform, tool.provider, tool.status),
     runtimeAutoPrepare: platform?.nodeRuntimeInstall === 'managed',
     supported: tool.id !== 'codexDesktop' || platform?.codexDesktop.launch,
     officialLoginRequired: guideOfficialLoginRequired(tool.provider, guideSource(tool.source), toolbox.snapshot!.config.providers[tool.provider]),
+    officialLoginUnknown: guideOfficialLoginUnknown(guideSource(tool.source), toolbox.snapshot!.config.providers[tool.provider]),
     // Mac 上 Codex 桌面端的更新要先看开没开着、换完再帮它打开，引导里那颗「更新」走不了这一套：只在首页卡片上给。
     update: tool.id === 'codexDesktop' && toolbox.snapshot!.platform.isMac ? null : toolUpdateOffer(tool),
     installMode: tool.id === 'codexDesktop' ? platform?.codexDesktop.install : platform?.cliInstall[tool.id], workspace: toolbox.snapshot!.config.workspace,
@@ -436,6 +438,8 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     const cli = presentedTools.find((tool) => tool.id === id)
     if (cli) return [{ id, name: tools.find((tool) => tool.id === id)?.name ?? cli.name, installed: cli.status.installed }]
     const client = shownClients.find((tool) => tool.tool === id)
+    // 没装的客户端只在首页那颗主按钮有去处时才列「安装」（B11）。
+    if (client && !client.installed && !externalPaletteInstall(client, toolbox.snapshot?.platform.isMac === true)) return []
     if (client) return [{ id, name: clientConnections.find((tool) => tool.id === id)?.name ?? id, installed: client.installed }]
     const antigravityCard = antigravityTools.find((card) => card.id === id)
     return antigravityCard ? [{ id, name: antigravityCard.name, installed: antigravityCard.installed, configurable: false }] : []
@@ -643,8 +647,14 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
               navigate('home')
               if (isToolId(id)) { installFromHome(id); return }
               if (id === 'antigravity' || id === 'antigravityCli') { void perform(id === 'antigravityCli' ? '安装工具' : '安装客户端', () => installAntigravity(id === 'antigravityCli' ? 'cli' : 'desktop')); return }
-              const client = clientConnections.find((tool) => tool.id === id)
-              if (client) void perform('安装客户端', () => installExternal(client.id))
+              const client = shownClients.find((tool) => tool.tool === id)
+              // 跟首页那张卡的主按钮一样：Mac 上星芒装不了的去教程，Windows 上一键装不了的打开官网下载页（B11）。
+              const way = client ? externalPaletteInstall(client, toolbox.snapshot?.platform.isMac === true) : null
+              if (!client || !way) return
+              const url = client.officialDownloadUrl
+              if (way === 'tutorial') navigate('tutorial', macDesktopTutorialTopic)
+              else if (way === 'download' && url) void perform('打开下载页', () => app.openExternal(url))
+              else if (way === 'install') void perform('安装客户端', () => installExternal(client.tool))
             },
             configureTool: (id: string) => {
               if (isToolId(id)) { openToolConfig(id); return }

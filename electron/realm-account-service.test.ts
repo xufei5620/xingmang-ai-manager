@@ -433,6 +433,39 @@ describe('realm account service', () => {
     expect((await f.vault.active())?.userId).toBe('7')
     expect(f.service.client.getSessionState().authenticated).toBe(true)
   })
+  it('tells the host when every transition has ended, after the change notice and once ready, but not for a busy rejection', async () => {
+    const events: string[] = []
+    let assertReady = () => undefined as void
+    const gate = deferred<void>()
+    let held = false
+    const f = fixture({
+      quiesce: () => held ? gate.promise : Promise.resolve(),
+      onChanged: () => { events.push('changed') },
+      onTransitionSettled: () => {
+        try { assertReady(); events.push('settled') } catch { events.push('settled-busy') }
+      },
+    })
+    assertReady = f.service.assertReady
+    await f.service.login(login)
+    expect(events).toEqual(['changed', 'settled'])
+    events.length = 0
+    await expect(f.service.login({ ...login, password: 'bad' })).rejects.toMatchObject({ code: 'UNAUTHORIZED' })
+    expect(events).toEqual(['settled'])
+    events.length = 0
+    held = true
+    const pending = f.service.logout()
+    await expect(f.service.login(login)).rejects.toMatchObject({ code: 'BUSY' })
+    expect(events).toEqual([])
+    gate.resolve()
+    await pending
+    expect(events).toEqual(['changed', 'settled'])
+  })
+  it('does not let a settle-listener error turn a finished transition into failure', async () => {
+    const f = fixture({ onTransitionSettled: () => { throw new Error('window already destroyed') } })
+    await expect(f.service.login(login)).resolves.toMatchObject({ siteId: 'solov' })
+    await expect(f.service.login({ ...login, password: 'bad' })).rejects.toMatchObject({ code: 'UNAUTHORIZED' })
+    expect(f.service.client.getSessionState().authenticated).toBe(true)
+  })
   it('notifies committed identity changes only after business operations are ready', async () => {
     const observed: boolean[] = []
     let assertReady = () => undefined as void

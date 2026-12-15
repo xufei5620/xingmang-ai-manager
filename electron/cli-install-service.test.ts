@@ -1,9 +1,12 @@
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppSettingsStore } from './app-settings'
 import { createCliInstallService, type CliInstallServiceDependencies } from './cli-install-service'
+import * as grokInstaller from './grok-installer'
+import type { InstallProgress } from './ipc-contract'
 import type { RendererMessageTarget, SystemServiceOptions, ToolStatus } from './system-service'
 import { createServiceContext } from './system-service-context'
 
@@ -115,5 +118,111 @@ describe('cli install service', () => {
     const { service } = createService()
 
     expect(service.cancelCliInstall('codex')).toMatchObject({ cancelled: false })
+  })
+})
+
+// B03：Windows 上 Grok 是换三个文件（grok.exe、agent.exe、version.json）再核对装好的那份。换文件到核对完一直不许取消，
+// 核对不过退回原来那三个文件；下载时已经回了「已取消」的，下载器就算把文件交回来也不再往下装。
+describe('Windows Grok install commit', () => {
+  const grokFiles = ['grok.exe', 'agent.exe', 'version.json']
+
+  function grokFixture() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xingmang-grok-commit-'))
+    temporaryDirectories.push(root)
+    const directory = path.join(root, 'download')
+    const bin = path.join(root, 'bin')
+    fs.mkdirSync(directory)
+    fs.mkdirSync(bin)
+    const binaryPath = path.join(directory, 'grok.exe')
+    fs.writeFileSync(binaryPath, 'new')
+    for (const file of grokFiles) fs.writeFileSync(path.join(bin, file), 'old')
+    const sha256Hex = createHash('sha256').update('new').digest('hex')
+    const download: grokInstaller.DownloadedGrokBinary = {
+      directory, binaryPath, version: '0.2.112', sourceUrl: 'https://example.invalid/grok.exe', size: 3, sha256Hex,
+    }
+    return { bin, download }
+  }
+
+  function startGrokInstall(options: {
+    reportedVersion: string
+    cancelAt?: 'download' | 'final-check'
+  }) {
+    const { bin, download } = grokFixture()
+    const realInstall = grokInstaller.installDownloadedGrokBinary
+    const handle: { service?: ReturnType<typeof createService>['service'] } = {}
+    const cancelAnswers: boolean[] = []
+    const downloadSpy = vi.spyOn(grokInstaller, 'downloadLatestGrokBinary').mockImplementation(async () => {
+      // 客户在下载快完时点了取消，下载器还是在同一轮把文件交了回来。
+      if (options.cancelAt === 'download') cancelAnswers.push(handle.service?.cancelCliInstall('grok').cancelled ?? false)
+      return download
+    })
+    const installSpy = vi.spyOn(grokInstaller, 'installDownloadedGrokBinary').mockImplementation((item, installOptions) => realInstall(item, {
+      ...installOptions,
+      platform: 'win32',
+      managedRoot: bin,
+      protectInstallDirectory: false,
+      verifyBinary: async (_provider, file) => ({ path: file, size: 3, sha256Hex: download.sha256Hex }),
+    }))
+    const { service } = createService({
+      inspectCliTool: async (_provider, _npm, _global, executable) => ({
+        status: { installed: true, path: executable ?? null, installDirectory: bin, version: executable ? options.reportedVersion : '0.2.111' },
+        installation: executable ? { commandPath: executable, installDirectory: bin, packageRoot: null, npmPrefix: null, source: 'native' } : null,
+      }),
+    }, { platform: 'win32' })
+    handle.service = service
+    const events: InstallProgress[] = []
+    const target: RendererMessageTarget = {
+      isDestroyed: () => false,
+      send: (_channel, payload) => {
+        const progress = payload as InstallProgress
+        events.push(progress)
+        if (options.cancelAt === 'final-check' && progress.stage === 'final-check') {
+          cancelAnswers.push(service.cancelCliInstall('grok').cancelled)
+        }
+      },
+    }
+    const job = service.installCli('grok', target)
+    function oldFilesKept() {
+      return grokFiles.every((file) => fs.readFileSync(path.join(bin, file), 'utf8') === 'old')
+    }
+    function restore() {
+      downloadSpy.mockRestore()
+      installSpy.mockRestore()
+    }
+    return { job, events, cancelAnswers, installSpy, oldFilesKept, restore }
+  }
+
+  it('refuses a cancel during the final check and finishes the install it already swapped in', async () => {
+    const run = startGrokInstall({ reportedVersion: '0.2.112', cancelAt: 'final-check' })
+    try {
+      await run.job
+      expect(run.cancelAnswers).toEqual([false])
+      expect(run.oldFilesKept()).toBe(false)
+      expect(run.events.filter((event) => event.state === 'success' || event.state === 'error').map((event) => event.state)).toEqual(['success'])
+    } finally {
+      run.restore()
+    }
+  })
+
+  it('puts the previous three files back when the swapped-in copy fails the final check', async () => {
+    const run = startGrokInstall({ reportedVersion: '0.2.111' })
+    try {
+      await expect(run.job).rejects.toThrow('验证失败')
+      expect(run.oldFilesKept()).toBe(true)
+    } finally {
+      run.restore()
+    }
+  })
+
+  it('stops before swapping when the cancel was accepted while the download handed its file back', async () => {
+    const run = startGrokInstall({ reportedVersion: '0.2.112', cancelAt: 'download' })
+    try {
+      await expect(run.job).rejects.toThrow('已取消')
+      expect(run.cancelAnswers).toEqual([true])
+      expect(run.installSpy).not.toHaveBeenCalled()
+      expect(run.oldFilesKept()).toBe(true)
+    } finally {
+      run.restore()
+    }
   })
 })
