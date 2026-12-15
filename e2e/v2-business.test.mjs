@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { before, after, test } from 'node:test'
+import { before, after } from 'node:test'
+// Windows CI deals this file's tests across runners; see e2e/shard-tests.mjs.
+import { test } from './shard-tests.mjs'
 import { expect } from '@playwright/test'
 import { openFixturePage } from './fixture-readiness.mjs'
 import { actionTimeoutMs, createBrowserFixture, navigationTimeoutMs } from './harness.mjs'

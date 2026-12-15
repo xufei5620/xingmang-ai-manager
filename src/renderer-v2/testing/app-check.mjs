@@ -3985,6 +3985,23 @@ test('the uninstall step of a switch to the app cannot be cancelled, and asking 
     await clean(page)
   } finally { await page.close() }
 })
+// 接手 #2375 的 L1：换装卸完官方那份、星芒那份装到一半时取消，以前提示「已取消，Claude Code 仍为 v1.2.3」，
+// 卡片刷新后却是「未安装」。原来那个版本已经不在了，照没装过时那句说。
+test('cancelling a switch after the official copy is gone does not say the old version is still there', async () => {
+  const page = await open('cliUpdate=1&nativeInstall=1')
+  try {
+    await page.evaluate(() => window.v2Test.holdNextInstall())
+    const { row, switched } = await startManagedSwitch(page)
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
+    assert.deepEqual((await switched()).map((entry) => entry.method), ['uninstallCli', 'installCli'])
+    await row.getByTestId('tool-claude-cancel').click()
+    await page.evaluate(() => window.v2Test.releaseInstall('已取消安装'))
+    await waitForToast(page, '已取消安装 Claude Code，未残留文件')
+    await assertNoToast(page, '已取消，Claude Code 仍为 v1.2.3')
+    await row.getByRole('button', { name: '安装', exact: true }).waitFor()
+    await clean(page)
+  } finally { await page.close() }
+})
 test('a switch whose install fails after the uninstall reports the failure and offers a fresh install', async () => {
   const page = await open('cliUpdate=1&nativeInstall=1')
   try {

@@ -49,6 +49,17 @@ describe('balance runway', () => {
       .toEqual({ usableUsd: 57, days: 4, low: true })
   })
 
+  it('does not fall back to the wallet when the account only spends a subscription it has run out of (S5)', () => {
+    // 「只用订阅」、订阅用完了：钱包 $100 不会被扣，不能说「预计可用 100 天」。
+    const spent = buildBalanceRunway({ walletUsd: 100, subscription: null, subscriptionOnly: true, weekUsageUsd: 7 })
+    expect(spent).toEqual({ usableUsd: null, days: null, low: false })
+    expect(balanceRunwayText(spent)).toBeNull()
+    // 还有能扣的订阅时照旧只算订阅那份。
+    expect(buildBalanceRunway({ walletUsd: 100, subscription: plan({ remainingUsd: 3, subscriptionOnly: true }), subscriptionOnly: true, weekUsageUsd: 7 })?.days).toBe(3)
+    // 别的扣费顺序没有订阅时照旧按钱包算。
+    expect(buildBalanceRunway({ walletUsd: 100, subscription: null, subscriptionOnly: false, weekUsageUsd: 7 })?.days).toBe(100)
+  })
+
   it('calls it low below seven days, whatever the amount', () => {
     expect(buildBalanceRunway({ walletUsd: 60, subscription: null, weekUsageUsd: 70 })).toMatchObject({ days: 6, low: true })
     expect(buildBalanceRunway({ walletUsd: 3, subscription: null, weekUsageUsd: 0.7 })).toMatchObject({ days: 30, low: false })

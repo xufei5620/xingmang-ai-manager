@@ -11,7 +11,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { AntigravityManagedKey } from './account-cli-provisioner'
 import type { AccountSourceTarget } from './account-source-switch'
-import type { QueuedAccountWork } from './account-work-gate'
+import { staleAccountMessage, type QueuedAccountWork } from './account-work-gate'
 import {
   inspectAntigravityCliInstallation,
   installAntigravityCli,
@@ -873,9 +873,14 @@ export function createAntigravityService(deps: AntigravityServiceDependencies) {
     if (officialSelected()) return { status: await inspect() }
     onProgress?.({ target, phase: 'configuring', percent: null })
     let configureError: string | undefined
+    // 签密钥要等网络，写又要排在别的写后面：这中间换了账号，上一个账号的那把不写（#2375 B01），同后台跟的那一步。
+    const owner = deps.accountOwner?.() ?? null
+    const assertOwner = () => {
+      if ((deps.accountOwner?.() ?? null) !== owner) throw new Error(staleAccountMessage)
+    }
     try {
       assertSameUser()
-      await configureNow(resolveKey)
+      await configureNow(resolveKey, { assertBeforeWrite: assertOwner })
     } catch (error) {
       configureError = errorText(error)
       // 记整个错（运行日志会带上 cause）：上屏的是中文那句，被掐断还是报错退出、stderr 写了什么在 cause 里。
