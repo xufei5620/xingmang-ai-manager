@@ -15,6 +15,7 @@ import type { AccountBootstrap } from '../app/useAccountBootstrap'
 import { offlineActionMessage } from '../shell/online-status'
 import type { ToolInstallIntent } from './Home'
 import { manualUninstallState, type ManualUninstallState } from './ManualUninstall'
+import { remindsAfterExternalCcSwitchRestore } from './cc-switch-restore'
 import { managedSwitchVersion } from './managed-switch'
 import { canSwitchToManagedInstall, isUnrecognizedInstall, presentTools, providerFor, recommendedVersionVerb, spacedName, type ToolId } from './model'
 import { describeNodeReplaceOutcome } from './node-replace'
@@ -52,6 +53,8 @@ interface ToolInstallOptions {
   setConfirmation: Dispatch<SetStateAction<PendingConfirmation | null>>
   setOperationError: Dispatch<SetStateAction<OperationFailure | null>>
   setExternalClient: Dispatch<SetStateAction<ExternalToolId | null>>
+  /** Claude Desktop 从 CC Switch 那份一键恢复成了：弹命令行工具那边同一个「已恢复为当前账号」框。 */
+  setCcSwitchReminder: Dispatch<SetStateAction<boolean>>
   /** 没登录、余额为 $0 时不让装（install-gate.ts）：这时点安装、更新就交给 onInstallGate，不往下装。 */
   installGate: InstallAccountGate | null
   /** 说一句先登录、先充值，并打开登录框或充值页；主进程拦下的那一次也走这里。 */
@@ -63,7 +66,7 @@ interface ToolInstallOptions {
  * 工具卡上（toolbox.run）；装完把账号密钥写进去再重新检测，这一段也算在同一个任务里。
  */
 export function useToolInstall(options: ToolInstallOptions) {
-  const { app, toolsApi, toolbox, toast, perform, platform, session, scope, latestScope, offline, offlineNow, mounted, accountEpoch, accountKeysReady, runAccountBootstrap, refreshRecent, navigate, setAuth, setConfirmation, setOperationError, setExternalClient, installGate, onInstallGate } = options
+  const { app, toolsApi, toolbox, toast, perform, platform, session, scope, latestScope, offline, offlineNow, mounted, accountEpoch, accountKeysReady, runAccountBootstrap, refreshRecent, navigate, setAuth, setConfirmation, setOperationError, setExternalClient, setCcSwitchReminder, installGate, onInstallGate } = options
   // 首页卡片上正在装的是更新、回到推荐版本还是退回（v4 批 04）：进度那一行开头说清楚。
   const [installIntents, setInstallIntents] = useState<Partial<Record<ToolId, ToolInstallIntent>>>({})
   // 首页卡片上第一次装没装上的原因：卡片写「没装上：…，已撤回」，「看原因」再弹一次同一个错误框。
@@ -407,6 +410,8 @@ export function useToolInstall(options: ToolInstallOptions) {
   async function switchExternalSource(id: ExternalToolId, target: AccountSourceTarget) {
     if (target === 'account' && (!session.authenticated || !session.account)) { setAuth('login'); return }
     const epoch = accountEpoch.capture()
+    // 点之前那一刻用的是不是 CC Switch 那份：切完会重新检测，那时它已经不是了。
+    const before = toolbox.externalClients.find((client) => client.tool === id)
     const outcome: { result?: Awaited<ReturnType<typeof toolsApi.switchExternalSource>> } = {}
     try {
       await toolbox.run(`switch:${id}`, target === 'account' ? '正在改用当前账号' : '正在切回官方账号', async () => {
@@ -424,7 +429,10 @@ export function useToolInstall(options: ToolInstallOptions) {
       // 不点按钮名：配置框的主按钮会跟着检测结果在「检测并保存」「保存配置」之间变。
       toast.show('原连接已不可用，请在弹出的窗口中保存一次，即可改用当前账号', 'neutral')
       setExternalClient(id)
-    } else toast.show(result.message, 'ok')
+    } else {
+      toast.show(result.message, 'ok')
+      if (remindsAfterExternalCcSwitchRestore(before, target, result.outcome)) setCcSwitchReminder(true)
+    }
   }
   function finishExternalConfigSave() {
     const epoch = accountEpoch.capture()
