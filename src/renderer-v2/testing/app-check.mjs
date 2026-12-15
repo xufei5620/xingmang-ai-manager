@@ -7653,6 +7653,29 @@ test('an unsigned first-run guide reaches connection routes before it can config
   } finally { await page.close() }
 })
 
+// 接手 #2375 的 F1：游客在「确认连接」这一步点「登录账号」，登好以后引导按新账号重开，以前回到第一步、选的工具也丢了。
+test('a guest who logs in from the connect step comes back to the same tool and step', async () => {
+  const page = await open('guest=1&missingConfig=1')
+  try {
+    await page.getByTestId('welcome-steps').click()
+    await page.getByTestId('guide-route-codex').check()
+    await page.getByTestId('guide-next').click()
+    const guide = page.getByTestId('start-guide')
+    await expect(guide).toHaveAttribute('data-guide-step', 'prepare')
+    await page.getByTestId('guide-next').click()
+    await expect(guide).toHaveAttribute('data-guide-step', 'connect')
+    await page.getByTestId('guide-login').click()
+    await page.getByTestId('login-account').fill('fixture-user')
+    await page.getByTestId('login-password').fill('fixture-password')
+    await page.getByTestId('auth-agree').check()
+    await page.getByTestId('login-submit').click()
+    await page.getByTestId('login-submit').waitFor({ state: 'detached' })
+    await expect(guide).toHaveAttribute('data-guide-route', 'codex')
+    await expect(guide).toHaveAttribute('data-guide-step', 'connect')
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('relay route settings stay confirmed while saving and keep the restart notice across page visits', async () => {
   const page = await open()
   try {

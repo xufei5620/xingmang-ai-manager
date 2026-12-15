@@ -36,8 +36,10 @@ export function clearGuideProgress(storage: GuideProgressStorage | null, scope: 
 
 // 「准备工具」这一步点「登录后安装」（yoyo 2026-12-13「装前登录字」）：登好以后引导按新账号重开，这个账号没走过引导的
 // 接着回到这一步。没登录时还不知道是哪个账号，单记一份，十分钟内登好才算；登好的引导一打开就清掉。
+// 后两步（确认连接、开始使用）上的「登录账号」「前往登录」同样记着停在哪个工具、哪一步（接手 #2375 的 F1）。
 const loginHandoffKey = 'xingmang-ui-v2:guide-login-handoff'
 const loginHandoffMaxAgeMs = 10 * 60_000
+const handoffSteps: readonly GuideStep[] = ['prepare', 'connect', 'ready']
 
 export function writeGuideLoginHandoff(storage: GuideProgressStorage | null, progress: GuideProgress, now: number = Date.now()): void {
   if (!storage) return
@@ -54,8 +56,8 @@ export function readGuideLoginHandoff(storage: GuideProgressStorage | null, plat
     const entry = value as Record<string, unknown>
     const at = entry.at
     if (entry.version !== 1 || typeof at !== 'number' || !Number.isFinite(at) || now - at < 0 || now - at > loginHandoffMaxAgeMs) return null
-    if (entry.step !== 'prepare' || !routes.includes(entry.route as GuideRoute) || entry.route === 'chat' || entry.route === 'create' || (platform === 'linux' && entry.route === 'codexDesktop')) return null
-    return { route: entry.route as GuideRoute, step: 'prepare' }
+    if (!handoffSteps.includes(entry.step as GuideStep) || !routes.includes(entry.route as GuideRoute) || entry.route === 'chat' || entry.route === 'create' || (platform === 'linux' && entry.route === 'codexDesktop')) return null
+    return { route: entry.route as GuideRoute, step: entry.step as GuideStep }
   } catch { return null }
 }
 
