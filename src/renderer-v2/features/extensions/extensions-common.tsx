@@ -758,12 +758,12 @@ export function CuratedDetails({ item, hideScope }: { item: CuratedExtension; hi
       <dl className="v2-business-kv v2-curated-kv">
         <dt>提供方</dt>
         <dd>{item.publisher}</dd>
-        <dt>怎么运行</dt>
+        <dt>运行方式</dt>
         <dd>
           {curatedRuntimeLabels[item.runtime]}
           {network ? `，${network}` : ''}
         </dd>
-        <dt>装的是哪一版</dt>
+        <dt>版本</dt>
         <dd>{curatedVersionText(item)}</dd>
         {!hideScope && (
           <>

@@ -2114,9 +2114,9 @@ test('a recommended Claude plugin lists both commands, says which version lands 
     // 官方市场装到的是它当下那一份，钉不住版本这件事要在点「安装」之前说出来。
     await dialog.getByText(/将安装官方市场的当前版本/).waitFor()
     await dialog.getByText(/第三方软件/).first().waitFor()
-    // 插件各家格式不通用：另两家灰着说为什么。
+    // 插件格式因工具而异：另两家灰着说为什么。
     await expect(dialog.getByTestId('hub-install-tools-codex')).toBeDisabled()
-    await expect(dialog.getByTestId('hub-install-tools-codex')).toContainText('插件各家格式不通用，这一条只有 Claude 版')
+    await expect(dialog.getByTestId('hub-install-tools-codex')).toContainText('插件格式因工具而异，此项仅提供 Claude 版本')
     assert.equal((await callsNamed(page, 'extension')).length, 0)
     await dialog.getByTestId('hub-install-submit').click()
     await dialog.getByText('扩展操作失败，已有配置保留').first().waitFor()
@@ -2358,7 +2358,7 @@ test('removing a connection from one tool says which tool it leaves and that the
     await custom.getByTestId('hub-where-claude').getByRole('button', { name: '测试连接 更多操作', exact: true }).click()
     await page.getByRole('menuitem', { name: '从 Claude Code 移除…', exact: true }).click()
     await page.getByRole('dialog', { name: '从 Claude Code 移除「测试连接」？', exact: true })
-      .getByText('其他工具里的不受影响。自己加的要重新填一遍。', { exact: true }).waitFor()
+      .getByText('其他工具中的不受影响。自定义连接如需使用，需重新填写。', { exact: true }).waitFor()
   } finally {
     await page.close()
   }
@@ -5150,7 +5150,7 @@ test('a GPT official plugin installs only into GPT and the Claude row says why n
     await page.getByTestId('hub-add-plugin-linear-openai-api-curated').click()
     const dialog = page.getByRole('dialog', { name: '安装「Linear」', exact: true })
     await expect(dialog.getByTestId('hub-install-tools-claude')).toBeDisabled()
-    await expect(dialog.getByTestId('hub-install-tools-claude')).toContainText('插件各家格式不通用，这一条只有 GPT 版')
+    await expect(dialog.getByTestId('hub-install-tools-claude')).toContainText('插件格式因工具而异，此项仅提供 GPT 版本')
     await dialog.getByTestId('hub-install-submit').click()
     await waitForToast(page, '已安装「Linear」，给 Codex CLI 使用，下次打开工具时生效')
     assert.deepEqual((await callsNamed(page, 'extension')).at(-1).args, { provider: 'codex', kind: 'plugin', action: 'install', id: 'linear@openai-api-curated' })
@@ -5171,6 +5171,10 @@ test('an entry opens to where it is installed and what it does, and comes out of
     await expect(detail.getByTestId('hub-where-grok')).toContainText('本机尚未安装 Grok CLI')
     await expect(detail.getByTestId('hub-detail-add')).toHaveText('装到 GPT')
     await expect(detail.getByTestId('hub-detail-about')).toContainText('MCP 服务器')
+    // 0.2.27 发版前复查 C4-45「插件页书面」：两块的标题和几行的名字用书面说法。
+    await expect(detail.getByTestId('hub-detail-where').getByRole('heading', { level: 3 })).toHaveText('安装位置')
+    await expect(detail.getByTestId('hub-detail-about').getByRole('heading', { level: 3 })).toHaveText('功能说明')
+    assert.deepEqual(await detail.getByTestId('hub-detail-about').locator('dt').allInnerTexts(), ['提供方', '运行方式', '版本', '官方名称'])
     await detail.getByTestId('hub-remove-all').click()
     const confirm = page.getByRole('dialog', { name: '从所有工具里移除「本地文件」？', exact: true })
     await expect(confirm).toContainText('将同时从 Claude Code 中移除。如需使用，可重新安装。')

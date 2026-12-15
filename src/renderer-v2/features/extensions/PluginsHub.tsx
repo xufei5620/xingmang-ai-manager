@@ -783,13 +783,13 @@ export function PluginsHub({
           <section className="v2-hub-section" data-testid="hub-section-builtin">
             <h2>
               <span>Codex 自带</span>
-              <small>随 Codex 一起更新，不能删</small>
+              <small>随 Codex 一同更新，不可删除</small>
             </h2>
             <div className="v2-hub-grid">{builtin.map(renderRow)}</div>
           </section>
         )}
         <p className="v2-hub-note" data-testid="skills-codex-official">
-          OpenAI 的官方技能现在放在插件里，去「插件」页的「
+          OpenAI 官方技能已并入插件，请在「插件」页的「
           <button
             type="button"
             className="v2-hub-inline-link"
@@ -806,7 +806,7 @@ export function PluginsHub({
           >
             GPT 官方
           </button>
-          」里找。
+          」中查看。
         </p>
       </>
     )
@@ -910,7 +910,7 @@ export function PluginsHub({
       state.state === 'tool-missing'
         ? `本机尚未安装 ${extensionToolName(provider)}`
         : state.state === 'vendor-only'
-          ? `插件各家格式不通用，这一条只有 ${extensionFamilies[state.vendor].name} 版`
+          ? `插件格式因工具而异，此项仅提供 ${extensionFamilies[state.vendor].name} 版本`
           : '未安装'
     return (
       <div key={provider} className={`v2-hub-where${state.state === 'tool-missing' || state.state === 'vendor-only' ? ' is-off' : ''}`} data-testid={`hub-where-${provider}`}>
@@ -961,11 +961,11 @@ export function PluginsHub({
           )}
         </div>
         <section className="v2-hub-card" data-testid="hub-detail-where">
-          <h3>装在哪里</h3>
+          <h3>安装位置</h3>
           {activeProviderIds.map((provider) => renderInstallRow(entry, provider))}
         </section>
         <section className="v2-hub-card" data-testid="hub-detail-about">
-          <h3>它会做什么</h3>
+          <h3>功能说明</h3>
           {/* resource-detail-drawer 是旧外接工具页详情框留下的 testid（再往前是旧界面的 ResourceDetails），旧页删了以后挂在
               新页详情的这一块上：同样是说明加提供方、来源那几行，check:v2 要求旧 testid 不丢。 */}
           <div className="v2-hub-about" data-testid="resource-detail-drawer">
@@ -979,7 +979,7 @@ export function PluginsHub({
               )}
               {curated && (
                 <>
-                  <dt>怎么运行</dt>
+                  <dt>运行方式</dt>
                   <dd>
                     {curatedRuntimeLabels[curated.runtime]}
                     {network ? `，${network}` : ''}
@@ -992,7 +992,7 @@ export function PluginsHub({
                   <dd className="v2-business-path">{firstInstall.item.source.locator || '未提供'}</dd>
                 </>
               )}
-              <dt>装的是哪一版</dt>
+              <dt>版本</dt>
               <dd>{curated ? curatedVersionText(curated) : firstInstall?.item.currentVersion || entry.available[termProvider]?.latestVersion || '未提供'}</dd>
               {!curated && firstInstall && (
                 <>
@@ -1000,7 +1000,7 @@ export function PluginsHub({
                   <dd>{extensionUpdateStatus(firstInstall.item)}</dd>
                 </>
               )}
-              <dt>官方叫法</dt>
+              <dt>官方名称</dt>
               <dd>{extensionOfficialTerms[entry.kind][termProvider]}</dd>
             </dl>
             {curated && <p>{curated.riskNote}</p>}
@@ -1157,7 +1157,7 @@ export function PluginsHub({
               <header className="v2-hub-head">
                 <div className="v2-hub-head-copy">
                   <h1>{view === 'skills' ? '技能' : '插件'}</h1>
-                  <p>{view === 'skills' ? '教 AI 做好某类事的说明书，几家 AI 通用。' : '安装插件，扩展 Claude 和 GPT 的能力。'}</p>
+                  <p>{view === 'skills' ? '为 AI 提供特定任务的操作说明，各工具通用。' : '安装插件，扩展 Claude 和 GPT 的能力。'}</p>
                 </div>
                 <div className="v2-hub-tools">
                   <SearchInput value={query} onChange={setQuery} placeholder={view === 'skills' ? '搜索技能' : '搜索插件'} testId="hub-search" />
@@ -1401,9 +1401,9 @@ export function HubDeleteConfirmDialog({
         {deletion?.install.item.kind === 'plugin'
           ? '插件中的技能、命令和连接将一并移除。'
           : deletion?.install.item.kind === 'skill'
-            ? '其他工具里的不受影响。以后要用，再「从文件夹导入」一次。'
+            ? '其他工具中的不受影响。如需使用，可再次「从文件夹导入」。'
             : deletion?.entry.group === 'custom'
-              ? '其他工具里的不受影响。自己加的要重新填一遍。'
+              ? '其他工具中的不受影响。自定义连接如需使用，需重新填写。'
               : '其他工具中的不受影响。如需使用，可重新安装。'}
       </p>
       {otherBusy && (
