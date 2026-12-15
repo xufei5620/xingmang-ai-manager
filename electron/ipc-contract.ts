@@ -736,6 +736,11 @@ export type AiChatStreamEvent =
   | { requestId: string; type: 'complete'; cutOff?: AiChatCutOff }
   | { requestId: string; type: 'canceled'; mayStillComplete?: boolean }
   | { requestId: string; type: 'error'; code?: AiChatErrorCode; message: string }
+  /**
+   * 点了停止以后主进程接着收的那张图生成了、扣了费，照链接却没下下来，链接还记着（C4-28）。只发给点停止的那个页面，
+   * 页面把那条「已停止等待」换成「已生成但下载失败」，下面放「重新下载」。
+   */
+  | { requestId: string; type: 'image-download-held' }
 
 /** 一个对话一份文件；key 由渲染层分配，只含字母、数字、_ 和 -。 */
 export interface AiChatHistoryFile {

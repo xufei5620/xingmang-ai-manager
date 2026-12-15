@@ -16,6 +16,7 @@ import { imageEditMaskUnsupportedMessage } from './ai-image-model-catalog'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
 import { readBoundedResponseBytes } from './bounded-response'
 import type { ChatCredentialCoordinator } from './chat-credential-coordinator'
+import type { AiChatStreamEvent } from './ipc-contract'
 import type { AiOperationProgressObserver, AiOperationProgressStage } from './ai-operation-progress'
 import { readRelayRequestId, reportRelayAnswer, reportRelayDispatch } from './relay-request-id'
 import { observeAiOperation, type AiOperationStartedObserver } from './ai-operation-lifecycle'
@@ -140,14 +141,28 @@ interface HeldImageDownload {
   heldUntil: number
   /** 正在重新下载的那一次：连点两下共用它，不会同时下两遍。 */
   retrying?: Promise<GeneratedAiAsset[]>
+  /** 点了停止以后接着收、没下下来的那一单：重新下载回来的图跟停了以后收完的一样打「已停止，但已扣费」。 */
+  afterStop?: true
 }
 
 type AiImageStoreMetadata = { revisedPrompt?: string; projectId?: string; prompt?: string }
 
-/** 停止后还在收的那张图最后怎样了，只进日志。 */
+/**
+ * 停止后还在收的那张图最后怎样了，进日志。downloadHeld：图生成了、钱扣了、照链接没下下来，链接记着能「重新下载」；
+ * 只在客户自己点停止时带上点停止的那个页面，换账号、关窗时不带，别的账号的页面永远听不到这一单（C4-28）。
+ */
 export type AiImageAfterStopOutcome =
   | { requestId: string; stored: number }
-  | { requestId: string; error: string }
+  | { requestId: string; error: string; downloadHeld?: { senderId: number } }
+
+/**
+ * 停了以后没下下来、链接还记着的那一单（outcome.downloadHeld）要告诉哪个页面、告诉什么：对话页据此把那条回复换成
+ * 「已生成但下载失败」并放「重新下载」（C4-28）。别的结局什么都不发。
+ */
+export function buildImageDownloadHeldNotice(outcome: AiImageAfterStopOutcome): { senderId: number; event: AiChatStreamEvent } | null {
+  if (!('error' in outcome) || !outcome.downloadHeld) return null
+  return { senderId: outcome.downloadHeld.senderId, event: { requestId: outcome.requestId, type: 'image-download-held' } }
+}
 
 interface ActiveImageRequest {
   senderId: number
@@ -760,6 +775,16 @@ export function createAiImageService(options: {
     return held.retrying
   }
 
+  // The picture is stored either way; only the label can be missing.
+  async function tagChargedAfterStop(userId: number, assets: readonly GeneratedAiAsset[], projectId?: string): Promise<void> {
+    if (assets.length === 0 || !options.assets.addTag) return
+    try {
+      await options.assets.addTag(userId, assets.map((asset) => asset.assetId), chargedAfterStopAssetTag, projectId)
+    } catch {
+      // Best effort, as above.
+    }
+  }
+
   async function downloadHeld(held: HeldImageDownload): Promise<GeneratedAiAsset[]> {
     while (held.entries.length > 0) {
       const [entry] = held.entries
@@ -787,7 +812,9 @@ export function createAiImageService(options: {
         if (held.entries.length === 0) heldDownloads.delete(held.requestId)
       }
     }
-    return [...held.recovered]
+    const recovered = [...held.recovered]
+    if (held.afterStop) await tagChargedAfterStop(held.userId, recovered, held.projectId)
+    return recovered
   }
 
   // The request is already out and paid for, so the stop only releases the
@@ -810,16 +837,18 @@ export function createAiImageService(options: {
     let outcome: AiImageAfterStopOutcome
     try {
       const assets = await operation.handle.promise
-      if (operation.userId !== undefined && assets.length > 0 && options.assets.addTag) {
-        try {
-          await options.assets.addTag(operation.userId, assets.map((asset) => asset.assetId), chargedAfterStopAssetTag, operation.projectId)
-        } catch {
-          // The picture is stored either way; only the label is missing.
-        }
-      }
+      if (operation.userId !== undefined) await tagChargedAfterStop(operation.userId, assets, operation.projectId)
       outcome = { requestId: operation.requestId, stored: assets.length }
     } catch (error) {
-      outcome = { requestId: operation.requestId, error: safeUpstreamMessage(error instanceof Error ? error.message : String(error)) }
+      const message = safeUpstreamMessage(error instanceof Error ? error.message : String(error))
+      const held = heldDownload(operation.requestId)
+      const kept = held !== undefined && held.userId === operation.userId && held.entries.length > 0
+      if (kept) held.afterStop = true
+      outcome = {
+        requestId: operation.requestId,
+        error: message,
+        ...(kept && operation.cancelReason === 'user' ? { downloadHeld: { senderId: operation.senderId } } : {}),
+      }
     }
     try { options.onFinishedAfterStop?.(outcome) } catch { /* logging is best effort */ }
     operation.onSettled()

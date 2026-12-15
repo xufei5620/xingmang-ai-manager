@@ -680,6 +680,8 @@ export function applyStreamEvent(state: ChatWorkspace, event: AiChatStreamEvent)
     if (event.type === 'reasoning') return { ...message, status: 'streaming', reasoning: message.reasoning + event.content }
     if (event.type === 'complete') return { ...message, status: 'complete', ...(event.cutOff ? { cutOff: event.cutOff } : {}) }
     if (event.type === 'canceled') return { ...message, status: 'canceled', mayStillComplete: event.mayStillComplete }
+    // 停了以后的那一单另有 holdStoppedImageDownload，正在出的回复不会收到它。
+    if (event.type === 'image-download-held') return message
     return { ...message, status: 'error', error: chatErrorMessage(event.message, event.code) }
   })
 }
@@ -711,6 +713,24 @@ export function chatImageDownloadRetryFailure(error: unknown): ChatImageDownload
 }
 
 /** 重新下载成了：那条回复跟当时就下成了一样，红字去掉，图放进去。 */
+/** 停止时说过服务端可能仍会完成的那条图片回复：主进程接着收的图要是没下下来，就是它。 */
+export function isAwaitingStoppedImage(state: ChatWorkspace, requestId: string): boolean {
+  return state.conversations.some((conversation) => conversation.messages.some((message) => message.requestId === requestId
+    && message.status === 'canceled' && message.mayStillComplete === true && message.settings?.mode === 'image'))
+}
+
+/**
+ * 点了停止以后主进程接着收的那张图生成了、扣了费，照链接却没下下来（发版前复查 C4-28）。那条「已停止等待」换成跟当场
+ * 没下下来一样的「已生成但下载失败」，下面就有「重新下载」，点了照留着的链接再下一次，不再扣费。
+ */
+export function holdStoppedImageDownload(state: ChatWorkspace, requestId: string): ChatWorkspace {
+  if (!isAwaitingStoppedImage(state, requestId)) return state
+  return updateRequest(state, requestId, (message) => {
+    const { mayStillComplete: _waiting, ...rest } = message
+    return { ...rest, status: 'error', error: aiImageDownloadMessages.failed }
+  })
+}
+
 export function recoverImages(state: ChatWorkspace, requestId: string, assets: AiChatAsset[]): ChatWorkspace {
   if (!assets.length) return state
   return updateRequest(state, requestId, (message) => {
