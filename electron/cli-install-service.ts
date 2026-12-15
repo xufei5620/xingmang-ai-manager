@@ -40,6 +40,7 @@ import {
   cleanupDownloadedGrokBinary,
   type DownloadedGrokBinary,
   downloadLatestGrokBinary,
+  GrokDownloadFailedError,
   installDownloadedGrokBinary,
 } from './grok-installer'
 import {
@@ -1194,6 +1195,12 @@ export function createCliInstallService(context: ServiceContext, dependencies: C
                 )
               },
             })
+          } catch (error) {
+            // 客户只看到「无法下载 Grok 安装包…」那一句（复查第 3 块 G1），各地址为什么没下下来只记在这里。
+            if (error instanceof GrokDownloadFailedError) {
+              runtimeLog?.log('warn', 'install', 'grok-download.failed', 'Grok 安装包没有下载下来', { detail: error.detail })
+            }
+            throw error
           } finally {
             clearInterval(stallTicker)
           }

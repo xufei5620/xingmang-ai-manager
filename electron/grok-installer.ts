@@ -183,6 +183,20 @@ export function validateGrokArtifactResponseUrl(responseUrl: string, expectedUrl
   if (actual.href !== expected.href) throw new Error('Grok 二进制下载发生了不受信任的重定向')
 }
 
+/**
+ * Grok 从 xAI 下不下来时给客户看的那一句（0.2.27 发版前复查第 3 块 G1，yoyo 回「Grok下载换句」）。以前原样上屏的是
+ * 「Grok 官方二进制下载或签名校验失败：x.ai：返回 HTTP 403；…」这种技术原话；它现在放在 detail 里，由装工具那一侧记进日志。
+ * 签名对不上的那种（xAI 换签名证书才会有）也说这句：客户能做的同样只有重试、找客服，原因在日志里。
+ */
+export const grokDownloadFailedMessage = '无法下载 Grok 安装包，请检查网络后重试。'
+
+export class GrokDownloadFailedError extends Error {
+  constructor(readonly detail: string) {
+    super(grokDownloadFailedMessage)
+    this.name = 'GrokDownloadFailedError'
+  }
+}
+
 function compactError(error: unknown): string {
   const candidate = error as { name?: unknown; message?: unknown }
   if (candidate?.name === 'AbortError' || error instanceof DownloadStalledError) return '连接或下载超时'
@@ -352,7 +366,7 @@ async function resolveXaiDownloadVersion(
   } catch (error) {
     options.signal?.throwIfAborted()
     const named = resolveGrokNamedVersion(options.version)
-    if (!named) throw error
+    if (!named) throw new GrokDownloadFailedError(error instanceof Error ? error.message : String(error))
     options.onStableUnavailable?.(`按指定的 ${named} 直接下载；${compactError(error)}`)
     return { version: named }
   }
@@ -406,7 +420,7 @@ async function downloadFromXai(
       if (error instanceof NativeCliPublisherMismatchError) break
     }
   }
-  throw new Error(`Grok 官方二进制下载或签名校验失败：${errors.join('；')}`)
+  throw new GrokDownloadFailedError(`Grok 官方二进制下载或签名校验失败：${errors.join('；')}`)
 }
 
 export async function downloadLatestGrokBinary(
