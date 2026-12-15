@@ -1,5 +1,6 @@
 import type { AccountSourceSwitchResult } from '../../../../electron/ipc-contract'
 import type { GuideRoute, GuideToolState } from './StartGuide'
+import { statuses } from '../../registry/status'
 
 interface GuideResultRow {
   value: string
@@ -74,6 +75,9 @@ function connectionResult(input: GuideSetupInput): { row: GuideResultRow; billin
     ? { row: { value: current, detail: '进入对话即可提问。', tone: 'ok' }, billing: '从当前账号余额扣除。', usesAccountBalance: true }
     : { row: { value: '未登录', detail: '登录后即可对话。', tone: 'warn' }, billing: '尚未使用，不产生费用。' }
   if (!tool || tool.detectionError) return { row: { value: '暂未获取', detail: '请点击「重新检测」。', tone: 'warn' }, billing: '读取设置后显示。' }
+  // 客户自己的设置跟当前账号冲突（#2375 C3、G1）：那句话第 3 步上面已经说了，这一行只给结论和下一步。
+  // 工具这时可能在别处计费（云平台、自己的型号），扣费那一行不说「不产生费用」，只说当前账号还没开始扣。
+  if (tool.configurationConflict && !switched) return { row: { value: statuses.tool.configConflict[0], detail: '请点击「重新检测」。', tone: 'warn' }, billing: '设置完成后开始从当前账号余额扣除。' }
   // 刚在引导里切过来源时，以这次切换的结果为准：检测快照可能还没跟上，
   // 不能让刚点完的人看不到任何回执。
   const source = switched ? switched.target : tool.source

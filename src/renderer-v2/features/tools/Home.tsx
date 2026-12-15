@@ -28,6 +28,7 @@ import { chooseWorkspaceLabel, conversationsMenuLabel, latestSessionIdsByWorkspa
 import { dollars as money, errorMessage } from '../../business-common'
 import { subscriptionEndDate, type UsableSubscription } from '../../../../electron/subscription-summary'
 import { isActiveProviderId, isProviderId } from '../../../../electron/catalog'
+import { describeConfigurationConflict } from '../../../../electron/configuration-conflict'
 import { gitHostPlatform, gitMacInstallWaitingHint, gitMissingFirstRunHint, gitMissingHomeNotice } from '../../../../electron/git-runtime'
 import { managedRuntimeNotice, runtimeButtonLabel, runtimeInstallButtonShown, runtimeInstallGuide } from './runtime-install-guide'
 import { RuntimeInstallHint } from './RuntimeInstallHint'
@@ -384,13 +385,14 @@ const restoreTitle = '恢复为当前账号的设置，原设置将自动备份'
 const ccSwitchHeaderText = '已被 CC Switch 接管'
 /**
  * 页头那句里每种要客户处理的状态怎么说（「接管页头」）：卡片上黄着、页头还说「均已配置」就打架了。
- * 被 CC Switch 接管、用着别家地址的密钥都算；其余状态不进页头。名字后面直接接这一截。
+ * 被 CC Switch 接管、用着别家地址的密钥、自己改过的设置跟当前账号冲突都算；其余状态不进页头。名字后面直接接这一截。
  */
 function headerIssueText(status: string): string | null {
   return status === 'configBroken' ? '的配置文件已损坏'
     : status === 'configChanged' ? '的配置已被修改'
     : status === 'ccSwitch' ? ccSwitchHeaderText
     : status === 'otherSiteKey' ? '未使用当前账号'
+    : status === 'configConflict' ? statuses.tool.configConflict[0]
     : null
 }
 /** 首页 Codex CLI 卡片「…」菜单里去手机遥控那张卡的那一项（YF-6）。 */
@@ -1004,11 +1006,14 @@ export function Home(props: HomeProps) {
     const hooksMissing = Boolean(config) && settled && cliHooksMissing(config!)
     // 工具自己都读不了的文件，里面读出来的 Key、来源都不作数，排在那些判断前面先说。
     const broken = config && settled ? brokenConfigOf(config, tool.provider) : null
+    // 写着当前账号、客户自己改过的设置却跟它冲突（#2375 C3、G1）：工具实际不走当前账号，不能说「已配置」。
+    const conflict = Boolean(config?.configurationConflict) && settled
     const installFailure = !tool.status.installed && !installJob && !tool.error ? props.installFailures?.[tool.id] ?? null : null
     const updateFailure = tool.id === 'codexDesktop' && tool.status.installed && !installJob && !tool.error && props.desktopUpdateFailures?.codexDesktop !== undefined
     const status = uninstallJob ? 'uninstalling' as const : installJob ? 'installing' as const : tool.error ? 'detectionFailed' as const : !tool.status.installed ? 'missing' as const
       : configUnavailable ? 'configUnavailable' as const
       : broken ? 'configBroken' as const
+      : conflict ? 'configConflict' as const
       : ccSwitch ? 'ccSwitch' as const
       : shadowed ? 'codexShadowed' as const
       : tool.source === 'changed' && !ownershipPending ? 'configChanged' as const
@@ -1121,7 +1126,7 @@ export function Home(props: HomeProps) {
     // Codex 读不了的文件，切换只会在合并那一步报错，出路是卡上的「立即修复」。
     const switchTarget = state.configUnavailable || state.broken || tool.error || state.ownershipPending ? null : accountSwitchTarget(tool)
     // 被拦着的那几种（配置坏了、被改过……）和余额为零，卡上只放修的那颗按钮，还能用的话「打开」挪进这里。
-    const blockedOpen = state.openable && (state.zeroBalance || ['configBroken', 'configChanged', 'ccSwitch', 'otherSiteKey'].includes(state.status))
+    const blockedOpen = state.openable && (state.zeroBalance || ['configBroken', 'configConflict', 'configChanged', 'ccSwitch', 'otherSiteKey'].includes(state.status))
     // 这个工具聊过（记录还没读到时说不准，照旧给）才有「接着之前的对话…」。以前这里列的是最近几个文件夹的
     // 整条路径，点了是在那里开新对话，客户看着像对话记录又看不懂（yoyo 10-16）；v4 原型这里也没有那一串。
     const conversationsOffered = state.opensWorkspace && (recent === null || recent.stats.byProvider[tool.provider] > 0)
@@ -1237,6 +1242,9 @@ export function Home(props: HomeProps) {
         ? <Button variant="secondary" size="sm" title={restoreTitle} onClick={() => props.onSwitchAccount?.(tool.id, 'account')} testId={`tool-${tool.id}-replace-cc-switch`}>{restoreLabel}</Button>
       : status === 'otherSiteKey' && props.onSwitchAccount
         ? <Button variant="secondary" size="sm" onClick={() => props.onSwitchAccount?.(tool.id, 'account')} testId={`tool-${tool.id}-use-account`}>{useAccountLabel}</Button>
+      // 设置冲突的出路就是那句话里说的「打开配置文件夹」：客户自己的设置星芒不替他改。
+      : status === 'configConflict' && props.onOpenConfigDirectory && tool.configDirectoryReady
+        ? <Button variant="secondary" size="sm" onClick={() => props.onOpenConfigDirectory?.(tool.id)} testId={`tool-${tool.id}-conflict-open-config-directory`}>打开配置文件夹</Button>
         : null
     // 中间那行：进行中的写进度；出了问题写原因；没装写一句介绍；装好写线路、模型和版本。
     const line = tool.status.installed ? versionLine(tool, state) : null
@@ -1248,6 +1256,7 @@ export function Home(props: HomeProps) {
         : state.updateFailure ? desktopUpdateFailedLine
         : state.unrecognized ? unrecognizedInstallDetail
         : status === 'configBroken' && state.broken ? brokenConfigDetails[state.broken]
+        : status === 'configConflict' ? describeConfigurationConflict(name)
         : status === 'configChanged' ? configChangedDetail
         : status === 'codexShadowed' ? codexShadowedDetail
         : status === 'cliHooksStale' ? state.hooksDetail
@@ -1258,7 +1267,7 @@ export function Home(props: HomeProps) {
         : !tool.status.installed ? state.elevationHint ?? homeToolBlurbs[tool.id]
         : tool.id === 'codexDesktop' ? tool.versionAdvice?.blockedReason ?? null : null)
     const metaTone = state.installFailure || state.updateFailure || status === 'detectionFailed' || status === 'configBroken' ? 'bad' as const
-      : state.unrecognized || ['configChanged', 'ccSwitch', 'codexShadowed', 'cliHooksStale', 'otherSiteKey', 'otherAccountKey'].includes(status) ? 'warn' as const : undefined
+      : state.unrecognized || ['configConflict', 'configChanged', 'ccSwitch', 'codexShadowed', 'cliHooksStale', 'otherSiteKey', 'otherAccountKey'].includes(status) ? 'warn' as const : undefined
     const meta = detail ?? line?.text ?? ''
     // 底下左边：切换中写在做什么；正常的是来源牌；出问题的是彩色小牌；没装的是灰字「未安装」。
     const badge = state.switchJob ? <span className="v2-tool-card-busy" role="status"><Spinner />{`${state.switchJob.label}…`}</span>

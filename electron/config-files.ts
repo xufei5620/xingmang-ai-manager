@@ -113,6 +113,8 @@ import {
   type XingmangImageMcpInvocation,
 } from './xingmang-ai-mcp'
 import { readCodexImagegenOffRecordSync, removeCodexImagegenOff } from './codex-builtin-imagegen'
+import { describeConfigurationConflict, type ConfigurationConflict } from './configuration-conflict'
+import { claudePlatformSwitches, truthySwitch } from './workspace-config-overrides'
 
 // ~/.claude.json 会随会话历史一起长，2MB 上限会误伤正常用户。
 // 与 provider-extensions.ts 读同一份文件时用的上限保持一致。
@@ -187,6 +189,12 @@ export interface NativeConfigInspection {
    * （总单 17）。只给 Grok；缺省 = 不是这种文件。
    */
   grokInstallerOnly?: boolean
+  /**
+   * 写着当前账号，可客户自己改过的设置跟它冲突（configuration-conflict.ts，#2375 C3、G1）：工具实际不走当前账号。
+   * 只在 matchesRelay 时给（别的来源星芒本来就不替它做主）；首页、引导据此显示「设置冲突」，保存时同样拦下不写。
+   * 缺省 = 没发现。
+   */
+  configurationConflict?: ConfigurationConflict
   dataDirectory: string
   dataDirectoryExists: boolean
   files: NativeConfigFile[]
@@ -1014,6 +1022,36 @@ function readProviderApiKey(provider: ProviderId, paths: string[]): string {
       return defaultModel ? nestedString(parsed, ['model', defaultModel, 'api_key']) : ''
     }
   }
+}
+
+/**
+ * Claude Code 的 settings.json 里 env 开着改走云厂商的开关（claudePlatformSwitches，口径同 workspace-config-overrides.ts 的
+ * 检查页那条）。键名不分大小写：Windows 上 Claude Code 把 env 放进进程环境变量，大小写不同也是同一个。
+ */
+export function claudeCloudBackendSwitchedOn(settings: Record<string, unknown> | null): boolean {
+  const env = settings && isJsonRecord(settings.env) ? settings.env : null
+  if (!env) return false
+  const switches: readonly string[] = claudePlatformSwitches
+  return Object.entries(env).some(([key, value]) => switches.includes(key.toUpperCase()) && truthySwitch(value))
+}
+
+/**
+ * Grok 的 models.allowed_models 写着、却没有默认那一项（还没有默认时是星芒要加的 grok，见 addManagedGrokModel）：
+ * Grok 只用名单里的型号，名单按 [model.<名>] 的名字认（pinGrokModelsToRelay）。名单写成别的样子 Grok 也不会用
+ * 星芒那一项，一样算。没写名单的不算：星芒接当前账号时补上只有默认那一项的名单。
+ */
+export function grokModelListLeavesOutDefault(config: Record<string, unknown> | null): boolean {
+  const models = config && isJsonRecord(config.models) ? config.models : null
+  if (!models || models.allowed_models === undefined) return false
+  const alias = nestedString(config, ['models', 'default']) || 'grok'
+  return !Array.isArray(models.allowed_models) || !models.allowed_models.includes(alias)
+}
+
+/** 客户自己改过的设置跟当前账号的连接冲突的那一种（configuration-conflict.ts）；没有、读不出来都是 null。 */
+function readConfigurationConflict(provider: ProviderId, paths: string[]): ConfigurationConflict | null {
+  if (provider === 'claude') return claudeCloudBackendSwitchedOn(readJson(paths[0])) ? 'claudeCloudBackend' : null
+  if (provider === 'grok') return grokModelListLeavesOutDefault(readToml(paths[0])) ? 'grokModelList' : null
+  return null
 }
 
 function readProviderBaseUrl(provider: ProviderId, paths: string[]): string {
@@ -2554,12 +2592,14 @@ function inspectProviderConfigFiles(
   // 这不是星芒写的中转配置（和 codexProviderShadowed 那种整张都是星芒的表不同），当不匹配：首页给
   // 「改用当前账号」，换型号、刷型号菜单、补缺省项这些自动改写也不碰它。
   const foreignCredentials = provider === 'codex' && readCodexActiveProviderCarriesCredentials(paths[0])
+  const matchesRelay = Boolean(apiKey && actualBaseUrl && relayProviderBaseUrlMatches(provider, actualBaseUrl, baseUrl)) && !foreignCredentials
+  const configurationConflict = matchesRelay ? readConfigurationConflict(provider, paths) : null
   return {
     baseUrl,
     actualBaseUrl,
     exists: files.some((file) => file.exists),
     hasApiKey: Boolean(apiKey),
-    matchesRelay: Boolean(apiKey && actualBaseUrl && relayProviderBaseUrlMatches(provider, actualBaseUrl, baseUrl)) && !foreignCredentials,
+    matchesRelay,
     apiKey,
     model,
     ...(authType !== undefined ? { authType } : {}),
@@ -2575,6 +2615,7 @@ function inspectProviderConfigFiles(
       grokLoginMode: readGrokLogin(path.dirname(paths[0]))?.mode ?? null,
       ...(readGrokInstallerOnly(files[0]) ? { grokInstallerOnly: true } : {}),
     } : {}),
+    ...(configurationConflict ? { configurationConflict } : {}),
     dataDirectory,
     dataDirectoryExists: (() => {
       try {
@@ -3763,6 +3804,11 @@ export function saveProviderConfig(
 
   const statusLineCommand = claudeStatusLineCommand?.trim() || undefined
   if (statusLineCommand && /\r|\n/.test(statusLineCommand)) throw new Error('状态行命令不能包含换行符')
+  // 客户自己的设置跟当前账号冲突时一个字不写（#2375 C3、G1）：那几项是客户设的，不替他改；写了也不走当前账号。
+  // 只拦合并：重置、立即修复是客户点了按模板重建，原来那几项不会留下。
+  if (mode === 'merge' && readConfigurationConflict(provider, configuredPaths)) {
+    throw new Error(describeConfigurationConflict(brokenConfigToolNames[provider]))
+  }
   // 「立即修复」只在 Codex 的 config.toml 读得懂、坏的只有 auth.json 时跟重置不一样（X-1）；config.toml 读不了但
   // 只坏了几行的，去掉那几行照合并修（salvagedCodexConfigForRepair）。
   const codexAuthOnlyRepair = mode === 'repair' && provider === 'codex' && codexConfigRepairMode(roots) === 'merge'

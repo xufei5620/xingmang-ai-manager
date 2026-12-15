@@ -74,6 +74,18 @@ describe('guide setup result', () => {
     expect(result.next.value).toBe('请先设置账号')
   })
 
+  it('reports conflicting settings of the customer\'s own instead of a connected account', () => {
+    const tool: GuideToolState = { id: 'claude', installed: true, configured: true, source: 'account', configurationConflict: true }
+    const result = buildGuideSetupResult({ route: 'claude', tool, signedIn: true, readiness: { prepared: true, connected: false }, name: 'Claude Code', officialName: 'Claude 账号', accountName: 'peaker' })
+    expect(result.connection.value).toBe('设置冲突')
+    expect(result.connection.tone).toBe('warn')
+    expect(result.billing).toBe('设置完成后开始从当前账号余额扣除。')
+    expect(result.usesAccountBalance).toBeFalsy()
+    // 刚在引导里切换成功时以那次结果为准，跟没冲突时一样。
+    const after = buildGuideSetupResult({ route: 'claude', tool, signedIn: true, readiness: ready, name: 'Claude Code', officialName: 'Claude 账号', accountName: 'peaker', switched: { ...switched, provider: 'claude' } })
+    expect(after.connection.value).toBe('当前账号 peaker')
+  })
+
   it('offers a first prompt while making clear opening is not a completed task', () => {
     const desktop = buildGuideSetupResult({ route: 'codexDesktop', tool: codex, signedIn: true, readiness: ready, name: 'Codex 桌面端', officialName: 'ChatGPT 账号' })
     expect(desktop.prompt).toBe('帮我看看这个文件夹里都有什么，每个文件用一句话说明它是做什么的。')
