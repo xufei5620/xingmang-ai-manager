@@ -180,6 +180,7 @@ export function ExtensionAddDialog({
       name,
       transport,
       source,
+      bearerEnv,
       existing: formTargets.includes(provider)
         ? mcpNamesInScope(items, shownScope)
         : [],
@@ -391,8 +392,8 @@ export function ExtensionAddDialog({
               label="名称"
               value={formName}
               onChange={(event) => setFormName(event.target.value)}
-              placeholder="比如：my-database"
-              hint="只能用字母、数字和 - _"
+              placeholder="例如：my-database"
+              hint="仅限英文字母、数字、短横线（-）和下划线（_）"
               testId="mcp-name"
             />
             <div className="xm-field">
@@ -430,7 +431,7 @@ export function ExtensionAddDialog({
               : kind === 'mcp' && form === 'add'
                 ? transport === 'http'
                   ? 'https://example.com/mcp'
-                  : '比如：从提供方说明里复制的启动命令'
+                  : '例如：提供方说明中的启动命令'
                 : kind === 'plugin' && form === 'add'
                   ? '例如：owner/repo 或插件名@市场名'
                   : undefined

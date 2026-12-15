@@ -782,11 +782,23 @@ describe('custom connection checks', () => {
   })
   it('reports the first problem from the top of the form', () => {
     expect(customMcpProblem({ ...valid, name: '  ' })).toBe('请为此连接命名')
-    expect(customMcpProblem({ ...valid, name: '我的数据库' })).toBe('名称只能用字母、数字和 - _，最多 40 位')
-    expect(customMcpProblem({ ...valid, name: 'a'.repeat(41) })).toBe('名称只能用字母、数字和 - _，最多 40 位')
+    expect(customMcpProblem({ ...valid, name: '我的数据库' })).toBe('名称仅限英文字母、数字、短横线和下划线，最多 40 个字符')
+    expect(customMcpProblem({ ...valid, name: 'a'.repeat(41) })).toBe('名称仅限英文字母、数字、短横线和下划线，最多 40 个字符')
     expect(customMcpProblem({ ...valid, existing: ['my-database'] })).toBe('已存在名为「my-database」的连接，请更换名称')
     expect(customMcpProblem({ ...valid, source: ' ' })).toBe('请填写启动命令')
     expect(customMcpProblem({ ...valid, transport: 'http', source: 'example.com/mcp' })).toBe('服务地址需以 http:// 或 https:// 开头')
+  })
+  // C4-46「连接表单书面」：登录信息的名称在表单里先挡住，不再到主进程报「Bearer Token 环境变量名无效」。
+  it('stops a login name Codex would refuse before anything is sent', () => {
+    const http = { ...valid, transport: 'http', source: 'https://example.com/mcp' }
+    const message = '登录信息的名称仅限英文字母、数字和下划线，且不能以数字开头'
+    expect(customMcpProblem({ ...http, bearerEnv: '我的密钥' })).toBe(message)
+    expect(customMcpProblem({ ...http, bearerEnv: '1_TOKEN' })).toBe(message)
+    expect(customMcpProblem({ ...http, bearerEnv: 'MY-TOKEN' })).toBe(message)
+    expect(customMcpProblem({ ...http, bearerEnv: ' MY_TOKEN ' })).toBeNull()
+    expect(customMcpProblem({ ...http, bearerEnv: '' })).toBeNull()
+    // 本地程序没有这一栏。
+    expect(customMcpProblem({ ...valid, bearerEnv: '我的密钥' })).toBeNull()
   })
 })
 

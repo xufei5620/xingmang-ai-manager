@@ -489,4 +489,12 @@ describe('v2 business boundaries', () => {
     )
     expect(() => parseEnvironmentVariables('{"NAME":12}')).toThrow('附加设置')
   })
+  // C4-46：报错里给的例子自己得过得了校验（以前写的 {"名称": "值"} 本身就不收）。
+  it('gives an example in the error that itself passes the check', () => {
+    let message = ''
+    try { parseEnvironmentVariables('{"BAD-NAME":"value"}') } catch (error) { message = error instanceof Error ? error.message : '' }
+    const example = /例如 (\{.*\})。/.exec(message)?.[1]
+    expect(example).toBe('{"TOKEN": "值"}')
+    expect(parseEnvironmentVariables(example ?? '')).toEqual({ TOKEN: '值' })
+  })
 })

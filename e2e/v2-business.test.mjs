@@ -2452,7 +2452,7 @@ test('a custom connection checks its name first and then goes to every tool pick
     await page.getByTestId('mcp-source').fill('npx')
     await page.getByTestId('mcp-name').fill('我的数据库')
     await submit.click()
-    await dialog.getByText('名称只能用字母、数字和 - _，最多 40 位', { exact: true }).waitFor()
+    await dialog.getByText('名称仅限英文字母、数字、短横线和下划线，最多 40 个字符', { exact: true }).waitFor()
     await page.getByTestId('mcp-name').fill('test-extension')
     await submit.click()
     await dialog.getByText('已存在名为「test-extension」的连接，请更换名称', { exact: true }).waitFor()
@@ -2510,6 +2510,32 @@ test('a whole command line in the launch box goes to the tool as the program and
     assert.deepEqual((await callsNamed(page, 'extension')).map((call) => call.args.mcp).slice(1), [
       { type: 'stdio', command: 'C:\\Program Files\\My Tool\\tool.exe', args: ['--stdio'], env: {} },
     ])
+  } finally {
+    await page.close()
+  }
+})
+
+// 0.2.27 发版前复查 C4-46「连接表单书面」（yoyo 12-14「这些都要放进0.2.27」）：表单里的例子和提示用书面说法；
+// 「登录信息的名称」填了 Codex 不收的写法，在表单里就挡住，不再交给工具后报「Bearer Token 环境变量名无效」。
+test('the custom connection form uses formal examples and stops a login name Codex would refuse', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    assert.equal(await dialog.getByTestId('mcp-name').getAttribute('placeholder'), '例如：my-database')
+    await dialog.getByText('仅限英文字母、数字、短横线（-）和下划线（_）', { exact: true }).waitFor()
+    assert.equal(await dialog.getByTestId('mcp-source').getAttribute('placeholder'), '例如：提供方说明中的启动命令')
+    await dialog.getByRole('button', { name: '网络服务', exact: true }).click()
+    await dialog.getByTestId('mcp-name').fill('docs')
+    await dialog.getByTestId('mcp-source').fill('https://docs.example.test/mcp')
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByText('高级认证设置', { exact: true }).click()
+    await dialog.getByLabel('登录信息的名称', { exact: true }).fill('我的密钥')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('登录信息的名称仅限英文字母、数字和下划线，且不能以数字开头', { exact: true }).waitFor()
+    assert.deepEqual(await callsNamed(page, 'extension'), [])
+    assert.deepEqual(await callsNamed(page, 'add-mcp'), [])
   } finally {
     await page.close()
   }
