@@ -38,6 +38,9 @@ declare global {
       holdNext(): void
       release(): void
       fail(message: string): void
+      // 下一次下单（开支付窗口）也挂着，等 releasePayment() 才回：看「正在打开支付窗口…」那段（C4-40）。
+      holdNextPayment(): void
+      releasePayment(): void
     }
     // 后台改了 subscriptionExternal 那个套餐（patch）、下架了它（remove）或者又上架了（restore）：
     // 只改夹具里存着的，页面下一次读套餐列表才看得到（N3）。
@@ -115,10 +118,14 @@ function fixtureTopupDiscounts(): Record<string, number> {
 }
 let holdNextTopupQuote = false
 let heldTopupQuote: { release: () => void; fail: (message: string) => void } | null = null
+let holdNextTopupPayment = false
+let heldTopupPayment: (() => void) | null = null
 window.topupQuoteHarness = {
   holdNext() { holdNextTopupQuote = true },
   release() { heldTopupQuote?.release(); heldTopupQuote = null },
   fail(message) { heldTopupQuote?.fail(message); heldTopupQuote = null },
+  holdNextPayment() { holdNextTopupPayment = true },
+  releasePayment() { heldTopupPayment?.(); heldTopupPayment = null },
 }
 const calls: Array<{ name: string; args: unknown }> = []
 const record = (name: string, args?: unknown) => {
@@ -1278,6 +1285,10 @@ const apiMethods = {
     input: Parameters<V2Bridge['createAccountTopupPayment']>[0],
   ) => {
     record('create-topup-payment', input)
+    if (holdNextTopupPayment) {
+      holdNextTopupPayment = false
+      await new Promise<void>((resolve) => { heldTopupPayment = resolve })
+    }
     if (query.has('fastPayment')) window.emitPaymentWindowTerminal({ status: 'success', tradeNo: 'XM-VISUAL-TOPUP' })
     openPaymentTradeNo = 'XM-VISUAL-TOPUP'
     return { opened: true as const, tradeNo: 'XM-VISUAL-TOPUP' }
