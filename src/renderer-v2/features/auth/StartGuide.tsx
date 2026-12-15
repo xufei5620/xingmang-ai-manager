@@ -431,9 +431,12 @@ export function resolveGuideInstallPhases(input: {
   let activeIndex = 0
   if (input.activity === 'runtime' || (/运行环境|Node\.js|准备环境/i.test(text) && !/下载|安装.*工具|写入密钥/i.test(text))) {
     activeIndex = 0
-  } else if (/验通|验证|复核|完成|就绪/i.test(text) || (percent !== null && percent >= 96)) {
+  // 只按这句话说的是哪一步分：主进程报的百分比是装这一个工具到了多少，下到 98% 还在第二步；「安装完成，正在…」
+  // 说的是下一步在做什么，不算验通。以前按百分比和「完成」两个字分，游客下载到 98% 就亮「写入密钥」打勾、「验证连接」进行中
+  //（接手 #2375 的 F2）。
+  } else if (/验通|验证|复核|就绪/i.test(text)) {
     activeIndex = 3
-  } else if (/密钥|配置|写入|同步|关联/i.test(text) || (percent !== null && percent >= 84)) {
+  } else if (/密钥|配置|写入|同步|关联/i.test(text)) {
     activeIndex = 2
   } else if (input.activity === 'install' || input.activity === 'update' || percent !== null || /下载|安装|解压|更新|镜像|授权|PowerShell/i.test(text)) {
     const waitingEnv = !input.runtimeNotNeeded && input.runtimeReady === false && /检测|环境/i.test(text) && (percent === null || percent < 15)
