@@ -203,6 +203,16 @@ function classifyStructuredOutputProbe(debugLog) {
     }
     return { verdict: 'unknown', detail: `钩子的请求没成功,但不是被拒(${message}),这次判定不了` }
   }
+  // 钩子 30 秒内没拿到回答时 CLI 只记这一行(2.1.333、2.1.337 在本地假接口上一样):中转慢或上游 5xx 在重试,不是改了日志写法。
+  const timedOut = /Hooks: prompt hook \([^)]*\) got no verdict in time[^\n]*/.exec(text)
+  if (timedOut) {
+    return { verdict: 'unknown', detail: `钩子在时限内没等到回答(${timedOut[0].trim().slice(0, 200)}),这次判定不了` }
+  }
+  // 把最后一行钩子日志带进 summary,下回不用猜是没发出去、没等到还是 CLI 换了写法。
+  const lastHookLine = text.split('\n').filter((line) => /Hooks: /.test(line) && !/checkForNewResponses/.test(line)).pop()
+  if (lastHookLine) {
+    return { verdict: 'unknown', detail: `调试日志里没有钩子请求的结果,最后一行钩子日志是「${lastHookLine.replace(/^\S+\s+/, '').trim().slice(0, 200)}」,这次判定不了` }
+  }
   return { verdict: 'unknown', detail: '调试日志里没有钩子请求的结果,可能是 CLI 改了日志写法,这次判定不了' }
 }
 
