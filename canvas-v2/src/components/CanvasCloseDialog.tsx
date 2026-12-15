@@ -30,7 +30,7 @@ export function CanvasCloseDialog({ phase, onChoose, onCancel }: {
       }}>
         <h2 id="canvas-close-title">{phase === 'draft' ? '还有未完成的项目操作' : phase === 'confirm' ? '画布还有进行中的任务' : phase === 'waiting' ? '正在等待任务结束' : '正在保存画布'}</h2>
         {phase === 'draft' ? <p>尚未提交的项目名称或操作会被放弃，已保存的项目文件会继续保留。</p> : phase === 'confirm'
-          ? <p>停止本地任务不会保证取消远端生成或退款。已提交的视频可凭任务记录继续查询。</p>
+          ? <p>停止本地任务不会取消已提交的视频，服务端仍会生成并扣费。已提交的视频会自动取回，存入本项目素材库。</p>
           : <p role="status"><LoaderCircle size={16} className="spin" aria-hidden="true" />{phase === 'waiting' ? '任务结束后保存项目并关闭。' : '项目保存成功后才会关闭窗口。'}</p>}
         <div className="canvas-close-actions">
           <button type="button" onClick={onCancel}><X size={15} aria-hidden="true" />返回画布</button>

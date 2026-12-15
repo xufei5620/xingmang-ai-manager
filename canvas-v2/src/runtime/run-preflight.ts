@@ -169,8 +169,8 @@ export function sameCanvasRunGraphSnapshot(left: CanvasRunGraph, right: CanvasRu
 
 function scopeLabel(scope: CanvasRunScope): string {
   if (scope.kind === 'all') return '全部节点'
-  if (scope.kind === 'dirty') return `改过的 ${scope.nodeIds.length} 个节点，连同前面要用到的节点`
-  if (scope.kind === 'selection') return `选中的 ${scope.nodeIds.length} 个节点，连同前面要用到的节点`
+  if (scope.kind === 'dirty') return `已修改的 ${scope.nodeIds.length} 个节点及其前面所需的节点`
+  if (scope.kind === 'selection') return `选中的 ${scope.nodeIds.length} 个节点及其前面所需的节点`
   if (scope.kind === 'from-node') return '从选中节点向后运行'
   return '运行到选中节点'
 }
@@ -244,7 +244,7 @@ export function buildCanvasRunPreflight(input: CanvasRunPreflightInput): CanvasR
       .filter((sourceId) => selected.has(sourceId))
       .some((sourceId) => planNode(sourceId).action === 'skip')) {
       action = 'skip'
-      reason = '前面连着的节点跳过了，这个也跟着跳过'
+      reason = '前面连接的节点已跳过，此节点随之跳过'
       reasonCode = 'upstream-skip'
     } else if (input.capabilities && hostUnsupportedReason(node, input.capabilities)) {
       action = 'blocked'
@@ -290,7 +290,7 @@ export function buildCanvasRunPreflight(input: CanvasRunPreflightInput): CanvasR
     if (action !== 'blocked' && action !== 'skip' && paid && !node.data.commerceTask && !node.data.interiorTask && !node.data.exteriorTask && !node.data.storyboardTask
       && !node.data.prompt.trim() && !input.graph.edges.some((edge) => edge.target === node.id && edge.targetHandle === 'in:text')) {
       action = 'blocked'
-      reason = '生成节点没有提示词，请填写提示词，或者连一个文字节点进来'
+      reason = '生成节点缺少提示词，请填写提示词或连接文字节点'
       reasonCode = 'invalid-parameters'
     }
     if (action !== 'blocked' && action !== 'skip' && imageRunNodeKinds.has(node.kind)) {
@@ -323,7 +323,7 @@ export function buildCanvasRunPreflight(input: CanvasRunPreflightInput): CanvasR
       try {
         const count = inspectCanvasVideoInputs(node, sources, nodesById)
         assertCanvasVideoInputCardinality(count)
-        if (availability.videoProtocol && node.data.videoProtocol && node.data.videoProtocol !== availability.videoProtocol) throw new Error('节点视频协议与当前来源不一致，请重新预检')
+        if (availability.videoProtocol && node.data.videoProtocol && node.data.videoProtocol !== availability.videoProtocol) throw new Error('此节点的视频生成方式与当前来源不一致，请重新检查')
         videoRequestParameters({ ...node.data, videoProtocol: availability.videoProtocol ?? node.data.videoProtocol, ...count, prompt: node.data.prompt.trim() || '预检提示词' })
       }
       catch (error) {

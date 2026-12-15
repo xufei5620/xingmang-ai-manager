@@ -265,26 +265,44 @@ export type TimelineExportPlan =
   | { kind: 'original'; assetId: string; durationSeconds: number }
   | { kind: 'blocked'; message: string }
 
+const originalOnlyMessage = '画布只能保存单段未剪辑的原片；剪辑后的成片请到创作页「视频」导出。'
+
 export function planTimelineExport(sequence: PersistedWorkflowSequence): TimelineExportPlan {
-  const missing = sequence.clips.findIndex((clip) => !clip.assetId || !stableAssetIdPattern.test(clip.assetId))
-  if (missing >= 0) {
-    return { kind: 'blocked', message: `第 ${missing + 1} 个镜头缺少可用素材，请先在时间轴选择已有镜次，或回到源节点核对结果。` }
-  }
+  // An edited sequence cannot be saved even once every shot has footage, so
+  // that reason comes before a missing shot: the dock shows it beside a greyed
+  // button, and naming a missing shot first would send people to fill it in
+  // for nothing.
   const clip = sequence.clips[0]
   if (sequence.clips.length !== 1 || clip.mediaKind !== 'video' || sequence.subtitles?.length || sequence.audioClips?.length
     || clip.startSeconds !== 0 || clip.trimInSeconds !== 0 || clip.trimOutSeconds !== clip.durationSeconds
     || (clip.sourceDurationSeconds !== undefined && clip.sourceDurationSeconds !== clip.durationSeconds)
     || clip.muted || (clip.gain ?? 1) !== 1 || clip.unconfirmed || clip.unrecorded
-    || (clip.transitionOut && (clip.transitionOut.kind !== 'cut' || clip.transitionOut.durationSeconds !== 0))
-    || !parsePersistedWorkflowSequence(sequence)) {
-    return { kind: 'blocked', message: '画布目前只能保存单段未剪辑的视频原片。多镜头、裁剪、转场、字幕或音轨需要合成，请在创作页「视频」中使用已有素材剪辑。' }
+    || (clip.transitionOut && (clip.transitionOut.kind !== 'cut' || clip.transitionOut.durationSeconds !== 0))) {
+    return { kind: 'blocked', message: originalOnlyMessage }
   }
-  return { kind: 'original', assetId: clip.assetId!, durationSeconds: clip.durationSeconds }
+  if (!clip.assetId || !stableAssetIdPattern.test(clip.assetId)) {
+    return { kind: 'blocked', message: '第 1 个镜头缺少可用素材，请先在时间轴选择已有镜次，或回到源节点核对结果。' }
+  }
+  if (!parsePersistedWorkflowSequence(sequence)) return { kind: 'blocked', message: originalOnlyMessage }
+  return { kind: 'original', assetId: clip.assetId, durationSeconds: clip.durationSeconds }
+}
+
+/**
+ * Whether a byte-for-byte copy holds the footage the slot selects. The pool
+ * stores measured lengths rounded to 0.01 s, while a generated MP4 often runs
+ * 5.0417 s (121 frames at 24 per second); a fixed 0.001 s check refused every
+ * such clip. Within half a frame the copy has exactly the selected frames, and
+ * half a frame (at most 60 per second) is wider than that rounding.
+ */
+export function originalDurationMatchesSlot(actualSeconds: number, slotSeconds: number, fps: number): boolean {
+  if (!Number.isFinite(actualSeconds) || actualSeconds <= 0 || !Number.isFinite(slotSeconds) || slotSeconds <= 0) return false
+  const rate = Number.isFinite(fps) && fps > 0 ? fps : 30
+  return Math.abs(actualSeconds - slotSeconds) <= 0.5 / rate
 }
 
 // Slot lengths may be estimated, so the stored duration alone cannot prove
 // that a byte-for-byte copy will contain exactly the selected footage.
-function verifyOriginalDuration(assetId: string, seconds: number, signal?: AbortSignal): Promise<void> {
+function verifyOriginalDuration(assetId: string, seconds: number, fps: number, signal?: AbortSignal): Promise<void> {
   const source = `xingmang-asset://video/${assetId}`
   const url = resolveCanvasAssetDisplayUrl(source)
   if (!url || (url !== source && !url.startsWith('blob:'))) throw new Error('无法核对已有视频，请检查源节点')
@@ -306,7 +324,7 @@ function verifyOriginalDuration(assetId: string, seconds: number, signal?: Abort
     function ready() {
       const duration = video.duration
       if (!video.videoWidth || !video.videoHeight || !Number.isFinite(duration) || duration <= 0) failed()
-      else if (Math.abs(duration - seconds) > 0.001) finish('时间槽与原片时长不同，请在创作页「视频」中剪辑后导出。')
+      else if (!originalDurationMatchesSlot(duration, seconds, fps)) finish('时间槽与原片时长不同，请在创作页「视频」中剪辑后导出。')
       else finish()
     }
     signal?.addEventListener('abort', cancel, { once: true })
@@ -332,7 +350,7 @@ export async function saveTimelineOriginal(
     throw new Error('仅能保存有效的 MP4 原片，请核对已有视频')
   }
   checkExport(options)
-  await verifyOriginalDuration(plan.assetId, plan.durationSeconds, options.signal)
+  await verifyOriginalDuration(plan.assetId, plan.durationSeconds, sequence.fps, options.signal)
   return runCanvasLocalStreamingExport({
     ...options,
     onProgress: (progress) => options.onProgress?.({ ...progress, totalBytes: size }),

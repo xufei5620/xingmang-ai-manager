@@ -32,7 +32,7 @@ describe('run preflight wording', () => {
   it('names a blocked node by its kind rather than its internal id', () => {
     const result = inspect({ kind: 'all' })
     const blocked = result.warnings.filter((warning) => warning.includes('：'))
-    expect(blocked).toEqual(['图像节点：生成节点没有提示词，请填写提示词，或者连一个文字节点进来'])
+    expect(blocked).toEqual(['图像节点：生成节点缺少提示词，请填写提示词或连接文字节点'])
   })
 
   it('describes each scope, reason and warning without the old jargon', () => {
@@ -46,8 +46,8 @@ describe('run preflight wording', () => {
     for (const scope of scopes) {
       for (const text of texts(inspect(scope))) expect(text).not.toMatch(jargon)
     }
-    expect(inspect({ kind: 'selection', nodeIds: ['cup'] }).warnings[0]).toBe('选中的 1 个节点，连同前面要用到的节点')
-    expect(inspect({ kind: 'dirty', nodeIds: ['cup'] }).warnings[0]).toBe('改过的 1 个节点，连同前面要用到的节点')
+    expect(inspect({ kind: 'selection', nodeIds: ['cup'] }).warnings[0]).toBe('选中的 1 个节点及其前面所需的节点')
+    expect(inspect({ kind: 'dirty', nodeIds: ['cup'] }).warnings[0]).toBe('已修改的 1 个节点及其前面所需的节点')
     expect(inspect({ kind: 'to-node', nodeId: 'cup' }).items.find((item) => item.nodeId === 'cup')?.reason).toBe('此节点将重新生成，会产生扣费')
     expect(inspect({ kind: 'selection', nodeIds: ['cup'] }).warnings).toContain('本次最多产生 1 次付费生成；已发出但未返回结果的请求不会自动重发')
   })
@@ -61,7 +61,7 @@ describe('run preflight wording', () => {
       edges: [{ id: 'words-edge', source: 'words', sourceHandle: 'out:text', target: 'image', targetHandle: 'in:text' }],
     }
     const skip = buildCanvasRunPreflight({ graph: skipped, scope: { kind: 'all' }, imageModels: ['gpt-image-2'], videoModels: [] })
-    expect(skip.items.find((item) => item.nodeId === 'image')).toMatchObject({ action: 'skip', reasonCode: 'upstream-skip', reason: '前面连着的节点跳过了，这个也跟着跳过' })
+    expect(skip.items.find((item) => item.nodeId === 'image')).toMatchObject({ action: 'skip', reasonCode: 'upstream-skip', reason: '前面连接的节点已跳过，此节点随之跳过' })
 
     const unsupported: CanvasRunGraph = {
       nodes: [

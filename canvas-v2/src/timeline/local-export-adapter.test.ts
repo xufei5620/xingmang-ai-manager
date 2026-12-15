@@ -5,6 +5,7 @@ import type { PersistedWorkflowSequence } from '../model'
 import type { TimelineCodecs } from './composition-codecs'
 import { exportTimelineComposition } from './composition-export'
 import { buildDirectorStoryboardPlan } from './director-storyboard'
+import { resolveTimelineNodeDurationSeconds } from '../components/timeline/canvas-timeline-bridge'
 import { fullCanvasCapabilities } from '../host-capabilities.test-fixture'
 import { resolveCanvasCapabilities, v2EquivalentCapabilities } from '../host-capabilities'
 import {
@@ -13,6 +14,7 @@ import {
   saveTimelineOriginal,
   canUseCanvasLocalExport,
   createHostMediaRangeReader,
+  originalDurationMatchesSlot,
   runCanvasLocalStreamingExport,
   type CanvasLocalExportHostBridge,
 } from './local-export-adapter'
@@ -218,6 +220,33 @@ describe('original-only export safety', () => {
     expect(bridge.readMediaRange).not.toHaveBeenCalled()
     expect(bridge.beginLocalExport).not.toHaveBeenCalled()
     expect(bridge.finishLocalExport).not.toHaveBeenCalled()
+  })
+
+  it('gives the original-only reason before a missing shot, so nobody fills in footage that still cannot be saved', () => {
+    const originalOnly = '画布只能保存单段未剪辑的原片；剪辑后的成片请到创作页「视频」导出。'
+    const template = buildDirectorStoryboardPlan({ idea: '四个镜头' }).sequence
+    expect(template.clips.some((clip) => !clip.assetId)).toBe(true)
+    expect(planTimelineExport(template)).toEqual({ kind: 'blocked', message: originalOnly })
+    const source = unedited().clips[0]
+    expect(planTimelineExport({ ...unedited(), clips: [{ ...source, trimInSeconds: 0.2 }] })).toEqual({ kind: 'blocked', message: originalOnly })
+    expect(planTimelineExport({ ...unedited(), clips: [{ ...source, assetId: undefined }] })).toEqual({
+      kind: 'blocked', message: '第 1 个镜头缺少可用素材，请先在时间轴选择已有镜次，或回到源节点核对结果。',
+    })
+  })
+
+  it('accepts a generated clip whose measured length the pool rounded, and still refuses a different clip', () => {
+    // 121 frames at 24 per second, as a generated MP4 reports it in its header.
+    const measured = 121 / 24
+    const slot = resolveTimelineNodeDurationSeconds({ id: 'v', data: { result: { kind: 'video', durationSeconds: measured } } } as never, 'video')
+    expect(slot).toBe(5.04)
+    expect(originalDurationMatchesSlot(measured, slot, 24)).toBe(true)
+    expect(originalDurationMatchesSlot(5.005, 5, 60)).toBe(true)
+    expect(originalDurationMatchesSlot(5, 6, 24)).toBe(false)
+    expect(originalDurationMatchesSlot(5.03, 5, 24)).toBe(false)
+    expect(originalDurationMatchesSlot(5.01, 5, 60)).toBe(false)
+    expect(originalDurationMatchesSlot(Number.NaN, 5, 24)).toBe(false)
+    expect(originalDurationMatchesSlot(5, 0, 24)).toBe(false)
+    expect(originalDurationMatchesSlot(5.01, 5, Number.NaN)).toBe(true)
   })
 
   it('rejects incomplete and inconsistent ranges', async () => {

@@ -103,7 +103,7 @@ function moneyText(usd: number): string {
 
 /** The words after 「本次最多产生 N 次付费生成，」. */
 export function canvasRunQuoteText(view: CanvasRunQuoteView): string {
-  if (view.state === 'loading') return '正在算预计多少钱'
+  if (view.state === 'loading') return '正在计算预计费用'
   const { quote } = view
   if (quote.pricedRequests === 0) return '价格暂未获取'
   const estimate = `预计${moneyText(quote.estimateUsd)}${quote.approximate ? '（估算）' : ''}`

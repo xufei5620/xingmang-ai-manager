@@ -216,7 +216,57 @@ describe('TimelineDock & TimelineMonitor three-state rendering', () => {
     expect(html).toContain('data-testid="timeline-resize-handle"')
     expect(html).toContain('主成片序列')
     expect(html).toContain('镜 1 · 咖啡开场')
-    expect(html).toContain('导出成片')
+    expect(html).toContain('保存原片')
+  })
+
+  it('names the button 保存原片 whenever the host cannot compose, and greys it out beside the reason for an edited sequence', () => {
+    const reason = '画布只能保存单段未剪辑的原片；剪辑后的成片请到创作页「视频」导出。'
+    const exportButton = /<button[^>]*data-testid="timeline-export-btn"[^>]*>/
+    for (const initialMode of [0, 1, 2] as const) {
+      const html = renderToStaticMarkup(createElement(TimelineDock, {
+        sequences: [sampleSequence()],
+        activeSequenceId: 'seq-main',
+        initialMode,
+        localComposeEnabled: true,
+        resolveMediaUrl: (id) => `xingmang-asset://video/${id}`,
+      }))
+      expect(html).not.toContain('导出成片')
+      expect(html).toContain('保存原片')
+      const button = html.match(exportButton)?.[0] ?? ''
+      expect(button).toContain('disabled=""')
+      expect(button).toContain(`title="${reason}"`)
+      if (initialMode === 0) expect(html).not.toContain('data-testid="timeline-export-limit"')
+      else expect(html).toContain(`data-testid="timeline-export-limit">${reason}</div>`)
+    }
+
+    const source = sampleSequence().clips[0]
+    const original: PersistedWorkflowSequence = {
+      ...sampleSequence(),
+      clips: [{ ...source, durationSeconds: 3.5, sourceDurationSeconds: 3.5, transitionOut: { kind: 'cut', durationSeconds: 0 } }],
+      subtitles: [],
+      audioClips: [],
+    }
+    const saving = renderToStaticMarkup(createElement(TimelineDock, {
+      sequences: [original],
+      activeSequenceId: 'seq-main',
+      initialMode: 1,
+      localComposeEnabled: true,
+      resolveMediaUrl: (id) => `xingmang-asset://video/${id}`,
+    }))
+    expect(saving.match(exportButton)?.[0]).not.toContain('disabled')
+    expect(saving).not.toContain('data-testid="timeline-export-limit"')
+
+    const composing = renderToStaticMarkup(createElement(TimelineDock, {
+      sequences: [sampleSequence()],
+      activeSequenceId: 'seq-main',
+      initialMode: 1,
+      localComposeEnabled: true,
+      canRender: true,
+      resolveMediaUrl: (id) => `xingmang-asset://video/${id}`,
+    }))
+    expect(composing).toContain('导出成片')
+    expect(composing.match(exportButton)?.[0]).not.toContain('disabled')
+    expect(composing).not.toContain('data-testid="timeline-export-limit"')
   })
 
   it('keeps the floating monitor closed by default while the sequence has no clips', () => {
@@ -255,6 +305,27 @@ describe('TimelineDock & TimelineMonitor three-state rendering', () => {
     expect(html).toContain('吸附补齐')
     expect(html).toContain('顺延')
     expect(html).toContain('清晨的第一缕阳光洒进窗台')
+  })
+
+  it('writes the frame rate as 每秒 N 帧 in the sequence picker, never fps', () => {
+    for (const initialMode of [0, 1, 2] as const) {
+      const html = renderToStaticMarkup(createElement(TimelineDock, {
+        sequences: [sampleSequence()],
+        activeSequenceId: 'seq-main',
+        initialMode,
+        takesByClipId: sampleTakes,
+        localComposeEnabled: true,
+        resolveMediaUrl: (id) => `xingmang-asset://video/${id}`,
+      }))
+      expect(html).not.toMatch(/fps/i)
+    }
+    const split = renderToStaticMarkup(createElement(TimelineDock, {
+      sequences: [sampleSequence()],
+      activeSequenceId: 'seq-main',
+      initialMode: 1,
+      localComposeEnabled: true,
+    }))
+    expect(split).toContain('· 每秒 30 帧')
   })
 
   it('renders mode 2 full editor with shot pool and scrubbable inspector', () => {
