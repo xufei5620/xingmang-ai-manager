@@ -148,8 +148,8 @@ interface CanvasProjects {
 function useCanvasProjects(bridge: Pick<XingmangApi, 'listCanvasProjects'>, active: boolean) {
   const latest = useLatestRequest()
   const [state, setState] = useState<CanvasProjects>({ status: 'loading', projects: [] })
-  // 回的是这一次读到、已经记下的清单；被更新的一次读顶掉了、或者没读出来，回 null。
-  const refresh = (): Promise<CanvasProjectListEntry[] | null> => {
+  // 读一遍：回这一次读到、已经记下的清单；没读出来回 'failed'；被更新的一次读顶掉了回 null。
+  const read = (): Promise<CanvasProjectListEntry[] | 'failed' | null> => {
     const current = latest.begin()
     return bridge.listCanvasProjects().then(
       (projects) => {
@@ -158,11 +158,14 @@ function useCanvasProjects(bridge: Pick<XingmangApi, 'listCanvasProjects'>, acti
         return projects
       },
       () => {
-        if (current()) setState((previous) => previous.status === 'ready' ? previous : { status: 'unreadable', projects: [] })
-        return null
+        if (!current()) return null
+        setState((previous) => previous.status === 'ready' ? previous : { status: 'unreadable', projects: [] })
+        return 'failed'
       },
     )
   }
+  // 回的是这一次读到、已经记下的清单；被更新的一次读顶掉了、或者没读出来，回 null。
+  const refresh = (): Promise<CanvasProjectListEntry[] | null> => read().then((outcome) => outcome === 'failed' ? null : outcome)
   const refreshRef = useRef(refresh)
   refreshRef.current = refresh
   useEffect(() => {
@@ -172,7 +175,7 @@ function useCanvasProjects(bridge: Pick<XingmangApi, 'listCanvasProjects'>, acti
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
   }, [active, bridge])
-  return { ...state, refresh }
+  return { ...state, refresh, read }
 }
 
 function CreateScope({ bridge, accountScope, active = true, site, videoAccess, openVideo, onVideoOpened, openLibrary, onLibraryOpened, onOpenCanvas, onOpenCanvasProject, ...chat }: CreatePageProps) {
@@ -521,7 +524,11 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   }
 
   // 「画布项目读取失败」后面的「重新读取」（创作页深查第 5 条，yoyo 2026-12-09 同意「画布重读按钮」）：以前只有切走再切回窗口才会再读，客户不知道。
-  const rereadCanvasProjects = () => { void canvas.refresh() }
+  // 点了还是没读出来说一句（C4-32「重读失败提示」，yoyo 12-14「这些都要放进0.2.27」）：以前界面没反应，像是没点上。
+  const rereadCanvasProjects = () => {
+    const ticket = owner.capture()
+    void canvas.read().then((outcome) => { if (ticket() && outcome === 'failed') toast.show('画布项目仍无法读取，请稍后重试。', 'bad') })
+  }
 
   const create: ChatPageCreate = {
     items: stableItems,
