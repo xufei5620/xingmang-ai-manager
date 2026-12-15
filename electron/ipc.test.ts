@@ -12135,6 +12135,62 @@ describe('Antigravity channels', () => {
     expect(antigravity.openCli).toHaveBeenCalledTimes(2)
   })
 
+  // #2375 B05：Antigravity 命令行以前不问这一句，主目录、桌面这一类照开。
+  it('asks before opening agy in the home folder, like the other command line tools', async () => {
+    const { service, antigravity } = withAntigravity()
+    const { runtimeLog } = register(service)
+    const home = os.homedir()
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), home)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(1)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledWith(expect.objectContaining({
+      title: '该文件夹范围过大',
+      buttons: ['新建项目文件夹', '更换文件夹', '仍然打开'],
+    }))
+    expect(antigravity.openCli).toHaveBeenLastCalledWith(home, expect.any(Function), undefined)
+    expect(runtimeLog.log).toHaveBeenCalledWith('warn', 'config', 'workspace.guard.accepted', expect.any(String), { kind: 'home', policy: 'once' })
+
+    // Asked again the next time, and a project folder is opened without asking.
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), home)
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), path.join(home, 'project'))
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(2)
+    expect(antigravity.openCli).toHaveBeenCalledTimes(3)
+  })
+
+  it('does not open agy when the home folder question ends without a folder, and opens the one picked instead', async () => {
+    const { service, antigravity } = withAntigravity()
+    const { runtimeLog } = register(service)
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 1 })
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: true, filePaths: [] })
+    await expect(electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), os.homedir())).resolves.toBeUndefined()
+    expect(antigravity.openCli).not.toHaveBeenCalled()
+    expect(runtimeLog.log).toHaveBeenCalledWith('info', 'config', 'workspace.guard.declined', expect.any(String), { kind: 'home' })
+
+    const project = path.join(os.homedir(), 'project')
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 1 })
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [project] })
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), os.homedir())
+    expect(antigravity.openCli).toHaveBeenCalledWith(project, expect.any(Function), undefined)
+    expect(service.updateStoredConfig).toHaveBeenCalledWith({ version: 2, workspace: project })
+  })
+
+  it('does not ask twice for the folder the picker just confirmed for agy', async () => {
+    const { service, antigravity } = withAntigravity()
+    register(service)
+    const desktop = path.join(os.homedir(), 'Desktop')
+    electronMocks.showOpenDialog.mockResolvedValueOnce({ canceled: false, filePaths: [desktop] })
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('workspace:choose')!(trustedEvent())
+    await electronMocks.handlers.get('antigravity:open-cli')!(trustedEvent(), desktop)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(1)
+    expect(antigravity.openCli).toHaveBeenCalledWith(desktop, expect.any(Function), undefined)
+    // The confirmation was used up by agy: another tool opened there right after still asks.
+    electronMocks.showMessageBox.mockResolvedValueOnce({ response: 2 })
+    await electronMocks.handlers.get('cli:launch')!(trustedEvent(), 'claude', desktop)
+    expect(electronMocks.showMessageBox).toHaveBeenCalledTimes(2)
+  })
+
   it('hands both opens queued account work instead of holding an account change while they wait', async () => {
     const accountWork = createAccountWorkGate({ revision: () => 0, assertReady: () => undefined })
     const { service, antigravity } = withAntigravity()

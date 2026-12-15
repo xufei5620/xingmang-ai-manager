@@ -52,7 +52,16 @@ function sameLaunchWorkspace(left: string, right: string): boolean {
     : a === b
 }
 
-export function registerLaunchHandlers(ctx: IpcHandlerContext): void {
+/** 别的域借用的那一问（registerLaunchHandlers 的返回值）。 */
+export interface LaunchWorkspaceGuard {
+  /**
+   * 开新对话之前，目录要是用户主目录、磁盘根目录、桌面这一类，先问「该文件夹范围过大」那一句（同命令行工具的 cli:launch）。
+   * 答回最后在哪个文件夹里开：原样、新建的、另选的；客户最后没选文件夹答 null，这次不打开。
+   */
+  confirmNewLaunchWorkspace(event: IpcMainInvokeEvent, workspace: string): Promise<string | null>
+}
+
+export function registerLaunchHandlers(ctx: IpcHandlerContext): LaunchWorkspaceGuard {
   const { options, registerTrustedHandler, service, externalShell } = ctx
   function documentsDirectory(): string | null {
     if (!options.documentsDirectory) return path.join(os.homedir(), 'Documents')
@@ -402,4 +411,31 @@ export function registerLaunchHandlers(ctx: IpcHandlerContext): void {
       ? service.launchCodexDesktop(launchMode, event.sender, { accountWork })
       : service.launchCodexDesktop(launchMode, event.sender)))
   })
+  /**
+   * 给 Antigravity 命令行用（#2375 B05）：它不是 ProviderId，打开走自己的通道，以前少了 launchCliInWorkspace 里这一问。
+   * 跟开新对话那一支一样：选择器里刚答过「仍然打开」的那个文件夹不再问；「新建项目文件夹」替客户建好；「更换文件夹」再开一次选择器；
+   * 换来的文件夹照样记住。打开前试写那一步不在这里，Antigravity 照旧不做。
+   */
+  async function confirmNewLaunchWorkspace(event: IpcMainInvokeEvent, workspace: string): Promise<string | null> {
+    const sensitivity = classifyLocalWorkspace(workspace)
+    if (!sensitivity || consumeConfirmedSensitiveWorkspace(workspace)) return workspace
+    const parentWindow = BrowserWindow.fromWebContents(event.sender) ?? undefined
+    const decision = await askAboutSensitiveWorkspace(parentWindow, sensitivity, true)
+    if (decision === 'continue') return workspace
+    let replacement: string | null = null
+    if (decision === 'create') {
+      replacement = await createStarterWorkspaceOrExplain(parentWindow, '接下来会重新打开文件夹选择窗口，可以在里面自己新建一个文件夹再选它。')
+    }
+    if (replacement === null) replacement = await pickWorkspace(parentWindow)
+    if (replacement === null) {
+      options.runtimeLog.log('info', 'config', 'workspace.guard.declined', `用户没有在${sensitiveWorkspaceLabel(sensitivity)}里打开工具`, {
+        kind: sensitivity,
+      })
+      return null
+    }
+    consumeConfirmedSensitiveWorkspace(replacement)
+    await rememberWorkspace(replacement)
+    return replacement
+  }
+  return { confirmNewLaunchWorkspace }
 }
