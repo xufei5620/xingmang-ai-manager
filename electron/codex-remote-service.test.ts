@@ -4927,6 +4927,8 @@ async function conversationSetup(options: {
   codexVersion?: string | null
   images?: boolean
   currentAccount?: () => string | null
+  /** 起出来的每份 Codex 回 config/read 用的（电脑上 Codex 现在的设置）。 */
+  configRead?: Record<string, unknown>
 } = {}): Promise<ConversationSetup> {
   const root = tempRoot()
   const workspace = path.join(root, 'home', 'projects', 'demo')
@@ -4945,6 +4947,7 @@ async function conversationSetup(options: {
     platform: process.platform,
     ...(options.images ? { images: true } : {}),
     ...(options.currentAccount ? { currentAccount: options.currentAccount } : {}),
+    ...(options.configRead ? { configRead: options.configRead } : {}),
     ...(options.codexVersion === null ? {} : { codexVersion: options.codexVersion ?? '0.169.0' }),
     codexReplies: {
       'thread/list': () => ({ result: { data: list(folders), nextCursor: null, backwardsCursor: null } }),
@@ -5339,6 +5342,56 @@ describe('codex-remote-service choosing the phone conversation on the computer',
     expect(codex.requests('turn/start')[0].params).not.toHaveProperty('collaborationMode')
     expect(turnRules(codex.requests('turn/start')[0].params)).toBe(String(buildThreadStartParams(other).developerInstructions))
     expect(channel.texts()).toContain('已收到，Codex 开始处理。')
+  })
+
+  // #2375 CX5：选的那段是在别的连接下开的（换过账号来源）。Codex 按编号接对话用这段对话自己记着的连接（0.177.3 实测），
+  // 接上就走旧连接；连接表没了就报 modelProviderNotConfigured。两种都不接它：回到新对话，开好以后说一声，这句照常做。
+  for (const [label, resume] of [
+    ['still on its old connection', (params: Record<string, unknown>, folders: { other: string }) => {
+      const reply = resumeReply(String(params.threadId), folders.other) as { result: Record<string, unknown> }
+      return { result: { ...reply.result, modelProvider: 'XingmangAI' } }
+    }],
+    ['whose old connection is gone', () => ({
+      error: { code: -32600, message: 'This chat uses model provider “XingmangAI”, which is no longer configured.', data: { type: 'modelProviderNotConfigured', modelProvider: 'XingmangAI' } },
+    })],
+  ] as const) {
+    it(`starts a new conversation instead of continuing a chosen one ${label}`, async () => {
+      const { s } = await conversationSetup({ configRead: { result: { config: {} } }, resume })
+      const channel = await enabledAndPaired(s)
+      await s.service.listConversations()
+      await s.service.chooseConversation(threadB)
+      channel.handlers?.onInbound(text(alice, '接着做'))
+      const codex = s.codex.at(-1) as FakeCodex
+      await codex.requestedUntil('turn/start', 1)
+      expect(codex.requests('thread/resume')[0].params).toMatchObject({ threadId: threadB })
+      expect(codex.requests('thread/settings/update')).toHaveLength(0)
+      expect(codex.requests('thread/start')).toHaveLength(1)
+      expect(codex.requests('turn/start')[0].params).toMatchObject({ threadId: 'th-1' })
+      await channel.sentUntil(() => channel.texts().includes('当前为新对话，Codex 无法读取此前的对话内容。'))
+      expect(channel.texts()).not.toContain('无法继续该对话，请稍后重试，或发送「新对话」开始新对话。')
+      expect((await s.store.readSettings()).conversation).toBeUndefined()
+      expect((await s.service.snapshot()).conversation).toBeUndefined()
+      expect(s.logs).toContain('remote.conversation-source-changed')
+    })
+  }
+
+  it('continues a chosen conversation that runs on the same connection the computer uses now', async () => {
+    const { s } = await conversationSetup({
+      configRead: { result: { config: { model_provider: 'XingmangAI' } } },
+      resume: (params, folders, rules) => {
+        const reply = resumeReply(String(params.threadId), folders.other, fitsDefault, rules) as { result: Record<string, unknown> }
+        return { result: { ...reply.result, modelProvider: 'XingmangAI' } }
+      },
+    })
+    const channel = await enabledAndPaired(s)
+    await s.service.listConversations()
+    await s.service.chooseConversation(threadB)
+    channel.handlers?.onInbound(text(alice, '接着做'))
+    const codex = s.codex.at(-1) as FakeCodex
+    await codex.requestedUntil('turn/start', 1)
+    expect(codex.requests('thread/start')).toHaveLength(0)
+    expect(codex.requests('turn/start')[0].params).toMatchObject({ threadId: threadB })
+    expect((await s.store.readSettings()).conversation).toMatchObject({ threadId: threadB })
   })
 
   it('adds the folder of a conversation chosen outside the added folders, and refuses one whose folder is gone', async () => {
