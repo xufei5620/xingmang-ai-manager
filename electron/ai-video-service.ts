@@ -245,6 +245,9 @@ function ambiguousVideoSubmission(): Error {
  */
 class VideoPollRejected extends Error {}
 
+/** 不再等这一单了，但跟客户说好了「下次启动时将继续查询」：这句话靠本机那条任务记录兑现。 */
+class VideoPollStopped extends Error {}
+
 function readBoundedBytes(response: Response, maximumBytes: number, label: string, guard?: ResponseBodyGuard): Promise<Buffer> {
   return readBoundedResponseBytes(response, maximumBytes, label, {
     oversizeMessage: `${label}超过安全上限`,
@@ -340,7 +343,12 @@ export function awakeVideoPollSpan(previousAt: number, at: number, expectedMs: n
 
 /** 等满了也停下时上屏的那句：和查不到进度那条同一句，这单已经扣了钱、服务端多半还在出，不能叫人重来。 */
 function videoPollStoppedError(taskId: string, cause?: unknown): Error {
-  return new Error(`暂时无法查询视频进度，服务端可能仍在生成，请勿重复提交；下次启动时将继续查询（任务 ${taskId}）。`, cause === undefined ? undefined : { cause })
+  return new VideoPollStopped(`暂时无法查询视频进度，服务端可能仍在生成，请勿重复提交；下次启动时将继续查询（任务 ${taskId}）。`, cause === undefined ? undefined : { cause })
+}
+
+/** 服务端回了任务号、本机却没能记下这一单时说的那句（钱扣了，关掉星芒以后接不回来）。 */
+function videoTaskRecordLostError(taskId: string, cause?: unknown): Error {
+  return new Error(`${aiVideoTaskRecordLostPrefix}（任务 ${taskId}），请勿重复提交`, cause === undefined ? undefined : { cause })
 }
 
 export function delayVideoPoll(milliseconds: number, signal: AbortSignal): Promise<void> {
@@ -702,12 +710,17 @@ export function createAiVideoService(options: {
       if (classifyStorageFailure(error) === 'disk-full') throw new Error(aiVideoDiskFullMessage, { cause: error })
       throw error
     }
-    await options.tasks.finish(task, {
-      assetId: asset.assetId,
-      ...(asset.width ? { width: asset.width } : {}),
-      ...(asset.height ? { height: asset.height } : {}),
-      ...(asset.durationSeconds ? { durationSeconds: asset.durationSeconds } : {}),
-    })
+    try {
+      await options.tasks.finish(task, {
+        assetId: asset.assetId,
+        ...(asset.width ? { width: asset.width } : {}),
+        ...(asset.height ? { height: asset.height } : {}),
+        ...(asset.durationSeconds ? { durationSeconds: asset.durationSeconds } : {}),
+      })
+    } catch {
+      // 片段已经存进去了，只是任务记录没改过来（文件被占着、盘满）：照样交出片段。报失败的话客户只当没出来，
+      // 再点一次就再扣一次钱（0.2.27 复查 C4-26）。记录还留着，下次启动最多再取一份同样的片段。
+    }
     return { ...asset, taskId: task.taskId }
   }
 
@@ -757,6 +770,20 @@ export function createAiVideoService(options: {
     // 拿到任务号以后在等的那一份：停下后接着取回时要先等它松手（见 finishAfterStop）。
     let submittedTask: StoredAiVideoTask | undefined
     let waiting: Promise<GeneratedAiVideoAsset> | undefined
+    // 服务端回了任务号，本机那条任务记录却没写进去（见下面 commitReservation）。
+    let recordMissing = false
+    // 等不下去了、要跟客户说「下次启动时将继续查询」之前再写一次记录；写进去了那句话才作数。
+    const recordedLate = async (task: StoredAiVideoTask): Promise<boolean> => {
+      if (!reservationId) return false
+      try {
+        await options.tasks.commitReservation(reservationId, task)
+        reservationId = undefined
+        recordMissing = false
+        return true
+      } catch {
+        return false
+      }
+    }
     const unclearSubmission = async (): Promise<Error> => {
       // 磁盘满、文件被占这类多半一会儿就过去：这时补写进去，重开以后主进程自己就能照实说「结果不明」。
       if (unrecorded && operation.userId) await options.tasks.markUnconfirmed(operation.userId, requestId).catch(() => undefined)
@@ -924,11 +951,14 @@ export function createAiVideoService(options: {
       try {
         await options.tasks.commitReservation(reservationId, task)
         reservationId = undefined
-        operation.taskId = task.taskId
-        submittedTask = task
       } catch {
-        throw new Error(`${aiVideoTaskRecordLostPrefix}（任务 ${task.taskId}），请勿重复提交`)
+        // 服务端已经收下、扣了钱，只是本机这条记录没写进去（磁盘满、文件被杀毒软件占着）。以前就此报错放弃，
+        // 片段明明还在生成也不去取（0.2.27 复查 C4-26）。照常查进度、下载；只有等不下去时才要靠这条记录，
+        // 到那时再写一次（recordedLate），还写不进去才照实说记录丢了。预留不放：这一单还占着一个位置。
+        recordMissing = true
       }
+      operation.taskId = task.taskId
+      submittedTask = task
       await progress?.onStage('processing')
       waiting = finishOnce(task, async () => {
         const completed = await pollTask(task, credential.apiKey, operation.controller.signal, progress)
@@ -945,10 +975,17 @@ export function createAiVideoService(options: {
       if (operation.controller.signal.aborted) {
         if (operation.taskId) {
           if (options.finishDispatchedAfterStop && operation.finishAfterStop && submittedTask) finishAfterStop(submittedTask, waiting)
+          if (recordMissing && submittedTask && !await recordedLate(submittedTask)) throw videoTaskRecordLostError(submittedTask.taskId, error)
           throw new Error('已停止等待；服务端可能仍在生成视频，下次启动时将继续查询')
         }
         if (operation.dispatched) throw await unclearSubmission()
         throw new Error('已取消视频请求')
+      }
+      // 这两句跟客户说好了下次启动接着取回，记录没写进去就兑现不了。
+      const promisesNextLaunch = error instanceof VideoPollStopped
+        || (error instanceof Error && error.message === aiVideoDiskFullMessage)
+      if (recordMissing && submittedTask && promisesNextLaunch && !await recordedLate(submittedTask)) {
+        throw videoTaskRecordLostError(submittedTask.taskId, error)
       }
       throw error
     } finally {
