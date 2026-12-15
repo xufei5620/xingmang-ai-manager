@@ -47,7 +47,8 @@ export class AppServerMethodError extends Error {
 }
 
 export class AppServerRequestError extends Error {
-  constructor(message: string, readonly code: number | null) {
+  /** kind：Codex 报错里 data.type 那一项（比如 modelProviderNotConfigured），认得出是哪一种才看它；没带是 null。 */
+  constructor(message: string, readonly code: number | null, readonly kind: string | null = null) {
     super(message)
     this.name = 'AppServerRequestError'
   }
@@ -282,7 +283,8 @@ export class CodexAppServerClient {
     if (isRecord(message.error)) {
       const code = typeof message.error.code === 'number' ? message.error.code : null
       const text = typeof message.error.message === 'string' ? message.error.message : ''
-      pending.reject(new AppServerRequestError(text || `Codex 拒绝了请求（${pending.method}）`, code))
+      const kind = isRecord(message.error.data) && typeof message.error.data.type === 'string' ? message.error.data.type.slice(0, 80) : null
+      pending.reject(new AppServerRequestError(text || `Codex 拒绝了请求（${pending.method}）`, code, kind))
       return
     }
     pending.resolve(message.result)
