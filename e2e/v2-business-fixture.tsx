@@ -1290,6 +1290,8 @@ const apiMethods = {
       await new Promise<void>((resolve) => { heldTopupPayment = resolve })
     }
     if (query.has('fastPayment')) window.emitPaymentWindowTerminal({ status: 'success', tradeNo: 'XM-VISUAL-TOPUP' })
+    // fail=topupPayment：后台没建成这笔充值订单（M3）。
+    if (fail === 'topupPayment') throw new Error('充值服务暂时不可用')
     openPaymentTradeNo = 'XM-VISUAL-TOPUP'
     return { opened: true as const, tradeNo: 'XM-VISUAL-TOPUP' }
   },

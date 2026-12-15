@@ -3815,6 +3815,43 @@ test('the recharge button says it is confirming the price first, and opening the
   }
 })
 
+// M3（接手 #2375）：关了支付窗口、还在后台确认的上一笔，结果赶在下一笔订单创建的那几秒里回来。以前这一条被吞掉：
+// 下一笔开成了，按「不是手上这一笔」扔掉；下一笔没开成，缓着的结果直接丢了。客户付了钱却看不到到账。
+async function closeSubscriptionPaymentThenHoldTopup(page) {
+  await page.getByRole('button', { name: '购买', exact: true }).click()
+  await page.getByRole('dialog', { name: '购买外部订阅' }).getByRole('button', { name: '打开支付窗口', exact: true }).click()
+  await page.getByTestId('account-payment-notice').getByText('XM-VISUAL-SUBSCRIPTION', { exact: true }).waitFor()
+  await page.getByRole('button', { name: '关闭支付窗口', exact: true }).click()
+  await page.getByText('正在确认订单 XM-VISUAL-SUBSCRIPTION 是否到账…', { exact: true }).waitFor()
+  await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+  await submitTopupDirectly(page)
+  await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls ?? '[]').some((call) => call.name === 'create-topup-payment'))
+  await page.evaluate(() => window.emitPaymentWindowTerminal({ status: 'success', tradeNo: 'XM-VISUAL-SUBSCRIPTION' }))
+  await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+}
+
+test('a closed order confirmed while the next order is being opened still reports its result', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1')
+  try {
+    await closeSubscriptionPaymentThenHoldTopup(page)
+    await page.getByText('等待支付结果', { exact: true }).waitFor()
+    await page.getByText('订单 XM-VISUAL-SUBSCRIPTION 已付款，外部订阅已开通。', { exact: true }).waitFor()
+  } finally {
+    await page.close()
+  }
+})
+
+test('a closed order confirmed while the next order fails to open still reports its result', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&fail=topupPayment')
+  try {
+    await closeSubscriptionPaymentThenHoldTopup(page)
+    await page.getByText('订单 XM-VISUAL-SUBSCRIPTION 已付款，外部订阅已开通。', { exact: true }).waitFor()
+    assert.equal(await page.getByText('等待支付结果', { exact: true }).count(), 0)
+  } finally {
+    await page.close()
+  }
+})
+
 test('a tier picked on the home activity card while the price is being confirmed drops the stale quote', async () => {
   const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
   try {

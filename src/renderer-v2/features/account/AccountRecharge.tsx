@@ -349,10 +349,10 @@ export function AccountRecharge({
   // 窗口关了、主进程还在后台确认的那笔订单号。结果晚到时即使提示已经收起，也要把结果摆出来。
   const followUp = useRef<{ tradeNo: string; kind: PaymentKind; planName: string | null } | null>(null)
   const acceptPaymentTerminal = (event: AccountPaymentWindowTerminalEvent) => {
-    const current = paymentRef.current
-    if (!current) {
-      const pending = followUp.current
-      if (!pending || !event.tradeNo || event.tradeNo !== pending.tradeNo || event.status === 'closed') return
+    // 先认关了窗、还在后台确认的那一笔：它的结果可能赶在下一笔订单创建的那几秒里到，这时手上已经
+    // 换成新的一笔（或者新的一笔没开成），也照样把结果摆出来（M3，接手 #2375）。
+    const pending = followUp.current
+    if (pending && event.tradeNo && event.tradeNo === pending.tradeNo && event.status !== 'closed') {
       followUp.current = null
       setPaymentTerminal({ ...event, kind: pending.kind, planName: pending.planName })
       changed()
@@ -360,6 +360,8 @@ export function AccountRecharge({
       if (event.status === 'success' && pending.kind === 'subscription') applySubscriptionRef.current()
       return
     }
+    const current = paymentRef.current
+    if (!current) return
     if (event.status === 'success' && (!event.tradeNo || event.tradeNo !== current.tradeNo)) return
     if (event.tradeNo && current.tradeNo && event.tradeNo !== current.tradeNo) return
     paymentRef.current = null
@@ -383,10 +385,18 @@ export function AccountRecharge({
     const buffered = openingPayment.current ?? []
     openingPayment.current = null
     paymentRef.current = result
-    followUp.current = null
     setPaymentTerminal(null)
     setSubscriptionTools(null)
     setPayment(result)
+    for (const event of buffered) acceptPaymentTerminal(event)
+    // 新的一笔开了窗，主进程就不再替上一笔在后台问了（payment-window 的 stopFollowUp），上一笔交给「我的订单」。
+    followUp.current = null
+  }
+  // 下单没成（报错、账号刚换）：创建那几秒里缓下来的结果没有新的一笔可对，照常过一遍，
+  // 不然关了窗、还在后台确认的上一笔到账了也没人说（M3）。
+  function releaseBufferedTerminals() {
+    const buffered = openingPayment.current ?? []
+    openingPayment.current = null
     for (const event of buffered) acceptPaymentTerminal(event)
   }
   useEffect(() => {
@@ -484,7 +494,7 @@ export function AccountRecharge({
         paymentMethod: targetMethod.type,
       })
       paymentOpened({ ...opened, tradeNo: result.tradeNo })
-    } finally { openingPayment.current = null }
+    } finally { releaseBufferedTerminals() }
   }
   const quoteTopup = () => {
     const request = quoteRequest.begin()
@@ -602,7 +612,7 @@ export function AccountRecharge({
               method: paymentMethodLabel(payMethod),
               planName: plan.title,
             })
-          } finally { openingPayment.current = null }
+          } finally { releaseBufferedTerminals() }
         }
         setPurchase(null)
         await subscriptions.reload()
