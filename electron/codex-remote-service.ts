@@ -3828,8 +3828,12 @@ export class CodexRemoteService {
         runtime.threadLost = false
       }
       const threadId = runtime.threadId
-      const model = await this.turnModel(client, runtime, workspace, wantedModel)
+      const { model, synced } = await this.turnModel(client, runtime, workspace, wantedModel)
       if (!this.turnStillWanted(runtime, turn)) return
+      if (!synced) {
+        await this.sendText(runtime, remoteMessages.modelFollowUnread)
+        if (!this.turnStillWanted(runtime, turn)) return
+      }
       // 开着的对话中途换了「权限」、接着的已有对话原来超出这一档、新开的对话比这一档宽：这一句起照手机这档，Codex 会一直用到这份对话结束。
       const permissionChanged = wantedPermission !== runtime.threadPermission
       awaitingTurnStart = threadId
@@ -3844,7 +3848,8 @@ export class CodexRemoteService {
       })
       awaitingTurnStart = null
       if (runtime.threadId === threadId) {
-        runtime.threadModel = wantedModel
+        // 没读出电脑上的型号：这一句还用着之前单独选的，不记成已经改回，下一句再读（#2375 R5）。
+        if (synced) runtime.threadModel = wantedModel
         runtime.threadPermission = wantedPermission
       }
       const turnId = isRecord(result) && isRecord(result.turn) ? stringField(result.turn.id) : null
@@ -3877,14 +3882,22 @@ export class CodexRemoteService {
   /**
    * 开着的对话中途改了「手机端使用的模型」：这一句的 turn/start 要带的 model；不用改是 null。
    * Codex 把 turn/start 里的 model 一直用到这份对话结束，所以改回「与电脑端相同」时也得明着带上电脑上那个
-   * （config/read 读生效配置），不然还用着之前单独选的。读不出来就先接着用，记一笔，下次开新对话时自然回到电脑上的。
+   * （config/read 读生效配置），不然还用着之前单独选的。
+   * synced 为 false = 读 config/read 失败：这一句先接着用之前的，手机上说一声，下一句再读（#2375 R5）。
+   * 读到了但电脑上没写型号（比如官方账号没设过）没有可带的，跟以前一样不带，算改好，等开新对话时用 Codex 自己的默认；
+   * 这种每句再读也读不出来，不能每句都提示一遍。
    */
-  private async turnModel(client: CodexAppServerClient, runtime: ChannelRuntime, workspace: string, wanted: string | null): Promise<string | null> {
-    if (wanted === runtime.threadModel) return null
-    if (wanted) return wanted
-    const computer = configuredCodexModel(await client.request('config/read', { cwd: workspace }).catch(() => null))
-    if (!computer) this.options.log('warn', 'remote.model-follow-unread', { channel: runtime.id })
-    return computer
+  private async turnModel(client: CodexAppServerClient, runtime: ChannelRuntime, workspace: string, wanted: string | null): Promise<{ model: string | null; synced: boolean }> {
+    if (wanted === runtime.threadModel) return { model: null, synced: true }
+    if (wanted) return { model: wanted, synced: true }
+    const read = await client.request('config/read', { cwd: workspace }).catch(() => null)
+    if (!isRecord(read) || !isRecord(read.config)) {
+      this.options.log('warn', 'remote.model-follow-unread', { channel: runtime.id })
+      return { model: null, synced: false }
+    }
+    const computer = configuredCodexModel(read)
+    if (!computer) this.options.log('warn', 'remote.model-follow-unset', { channel: runtime.id })
+    return { model: computer, synced: true }
   }
 
   /**

@@ -65,6 +65,9 @@ export const remoteMessages = {
   conversationResumeFailed: '无法继续该对话，请稍后重试，或发送「新对话」开始新对话。',
   conversationUnsupported: '当前 Codex 版本暂不支持继续已有对话，请发送「新对话」开始新对话。',
   conversationNewFromComputer: '电脑端已切换为新对话。',
+  // 开着的对话改回「与电脑端相同」，却读不出电脑上的默认型号（#2375 R5，yoyo 2026-12-15「全部按照推荐」，确认词「遥控型号沿用提示」）：
+  // 这一句还用着之前单独选的，下一句再读。
+  modelFollowUnread: '未能读取电脑端的默认模型，本轮沿用上一轮的模型，下次再尝试同步。',
   // 一条消息里带的图一张都没收下（M04）：字不交给 Codex，免得它没看到图就开始做。
   imagesMissedPromptHeld: '图片均未接收成功，本条消息中的文字未发送给 Codex，请重新发送图片和文字。',
   // 换了干活的文件夹（M06）：攒着还没用的图跟「新对话」一样清掉，手机上换的接在「已切到…」后面说一声。
