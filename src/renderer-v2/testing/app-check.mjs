@@ -4761,6 +4761,8 @@ test('the unread films note offers a reread that lists them once they can be rea
     await retry.click()
     await canvas.waitForFunction((count) => window.v2Test.calls.filter((call) => call.method === 'listCanvasProjects').length > count && document.querySelector('[data-testid="create-list-note-retry"]'), before)
     assert.deepEqual(await canvas.getByTestId('create-list-note').allTextContents(), ['画布项目读取失败'])
+    // 0.2.27 发版前复查 C4-32「重读失败提示」：点了还是没读出来，说一句，不再像没点上。
+    await canvas.locator('.xm-toasts').getByRole('status').getByText('画布项目仍无法读取，请稍后重试。', { exact: true }).waitFor()
     assert.equal(await canvas.getByTestId('create-item-canvas-fixture-canvas-poster').count(), 0)
     await canvas.evaluate(() => { window.v2Test.fail = '' })
     await canvas.getByTestId('create-list-note-retry').click()
