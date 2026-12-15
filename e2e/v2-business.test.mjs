@@ -4097,7 +4097,7 @@ test('a tier picked on the home activity card while the price is being confirmed
 test('the quote dialog cannot be dismissed while its order is being created', async () => {
   const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
   try {
-    await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).click()
+    await page.getByRole('button', { name: '到账 $20，实付 ¥16.00，送 25%', exact: true }).click()
     await page.evaluate(() => window.endTopupPromotion())
     await page.getByTestId('account-recharge-submit').click()
     const quote = page.getByRole('dialog', { name: '确认充值报价' })
