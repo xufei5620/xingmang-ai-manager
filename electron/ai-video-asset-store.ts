@@ -13,6 +13,23 @@ import type { ByteRange } from './byte-range'
 
 const FILE_LABEL = 'AI 视频资产'
 const MISSING_ASSET_MESSAGE = missingAiAssetMessages.video
+const READ_FAILED_MESSAGE = '视频文件读取失败，请重试'
+
+/**
+ * 文件成了链接、多出一个硬链接、读的时候被换掉这几种极少见的情况，客户看技术原因也无从下手，
+ * 界面统一说读取失败；是哪道检查没过留在 cause 里，日志和测试照样看得到。检查本身一道没少。
+ */
+function videoReadFailed(reason: unknown): Error {
+  return new Error(READ_FAILED_MESSAGE, { cause: reason instanceof Error ? reason : new Error(String(reason)) })
+}
+
+function assertPlainVideoPath(targetPath: string): void {
+  try {
+    assertNoReparseComponents(targetPath, FILE_LABEL)
+  } catch (error) {
+    throw videoReadFailed(error)
+  }
+}
 // 另存出去的是用户自己的文件，不是本程序的私有数据：权限位照原来 writeFile 在常见 umask
 // 下的结果给 0o644，不用原子写默认的 0o600。
 const SAVED_COPY_FILE_MODE = 0o644
@@ -292,23 +309,23 @@ async function writeExactly(handle: fs.promises.FileHandle, position: number, bu
 async function withVerifiedVideo<T>(requestedPath: string, maximumBytes: number, read: (handle: fs.promises.FileHandle, size: number) => Promise<T>): Promise<T> {
   // 「文档」被搬到别的盘时按实际位置核对，否则 realpath 与原路径永远对不上（relocated-folders.ts）。
   const filePath = resolveRelocatedPath(requestedPath)
-  assertNoReparseComponents(filePath, FILE_LABEL)
+  assertPlainVideoPath(filePath)
   const handle = await fs.promises.open(filePath, 'r')
   try {
     const before = await handle.stat({ bigint: true })
     if (!before.isFile() || before.nlink !== 1n || before.size <= 0n || before.size > BigInt(maximumBytes)) {
-      throw new Error('AI 视频资产文件无效或超过安全上限')
+      throw videoReadFailed('AI 视频资产文件无效或超过安全上限')
     }
     const current = await fs.promises.lstat(filePath, { bigint: true })
     const canonical = await fs.promises.realpath(filePath)
     if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1n
       || current.dev !== before.dev || current.ino !== before.ino || !sameLocalPathIdentity(canonical, filePath)) {
-      throw new Error('AI 视频资产文件在读取前发生变化')
+      throw videoReadFailed('AI 视频资产文件在读取前发生变化')
     }
     const result = await read(handle, Number(before.size))
     const after = await handle.stat({ bigint: true })
     if (after.size !== before.size || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs) {
-      throw new Error('AI 视频资产文件在读取过程中发生变化')
+      throw videoReadFailed('AI 视频资产文件在读取过程中发生变化')
     }
     return result
   } finally {
@@ -326,7 +343,7 @@ async function readExactly(handle: fs.promises.FileHandle, position: number, len
   let filled = 0
   while (filled < length) {
     const { bytesRead } = await handle.read(buffer, filled, length - filled, position + filled)
-    if (bytesRead === 0) throw new Error('AI 视频资产文件在读取过程中发生变化')
+    if (bytesRead === 0) throw videoReadFailed('AI 视频资产文件在读取过程中发生变化')
     filled += bytesRead
   }
   return buffer
@@ -640,16 +657,16 @@ export class AiVideoAssetStore {
     const filePath = await this.locateOwned(userId, assetId)
     let stats: fs.Stats
     try {
-      assertNoReparseComponents(path.dirname(filePath), FILE_LABEL)
+      assertPlainVideoPath(path.dirname(filePath))
       stats = await fs.promises.lstat(filePath)
     } catch (error) {
       throw this.missingIfGone(assetId, error)
     }
     if (!stats.isFile() || stats.isSymbolicLink() || stats.nlink !== 1) {
-      throw new Error('AI 视频资产必须是单链接普通文件')
+      throw videoReadFailed('AI 视频资产必须是单链接普通文件')
     }
     if (!sameLocalPathIdentity(await fs.promises.realpath(filePath), resolveRelocatedPath(filePath))) {
-      throw new Error('AI 视频资产不能经过符号链接或目录联接')
+      throw videoReadFailed('AI 视频资产不能经过符号链接或目录联接')
     }
     return filePath
   }
