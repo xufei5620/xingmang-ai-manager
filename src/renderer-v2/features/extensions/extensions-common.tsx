@@ -449,20 +449,25 @@ export function ExtensionToolPicker({
  * 「自定义连接」点「添加」时先查的几样，按表单从上往下报第一处不对。名称照 Codex 的规矩只收字母、数字和 - _
  * （Claude Code 那边主进程放得更宽，这里取几个工具都认的那部分，一个名字才能同时给几个工具用）。
  * existing 是当前工具已经有的连接名：重名时 CLI 只回一句英文报错。
+ * bearerEnv 是网络服务「高级认证设置」里的「登录信息的名称」：Codex 只收环境变量名那样的写法，以前填了中文要到主进程
+ * 才报「Bearer Token 环境变量名无效」，这里先挡住（C4-46「连接表单书面」，yoyo 12-14「这些都要放进0.2.27」）。
  */
 export function customMcpProblem(input: {
   name: string
   transport: string
   source: string
+  bearerEnv?: string
   existing?: readonly string[]
 }): string | null {
   const name = input.name.trim()
   if (!name) return '请为此连接命名'
-  if (!/^[A-Za-z0-9_-]{1,40}$/.test(name)) return '名称只能用字母、数字和 - _，最多 40 位'
+  if (!/^[A-Za-z0-9_-]{1,40}$/.test(name)) return '名称仅限英文字母、数字、短横线和下划线，最多 40 个字符'
   if (input.existing?.includes(name)) return `已存在名为「${name}」的连接，请更换名称`
   const source = input.source.trim()
   if (input.transport === 'stdio') return source ? null : '请填写启动命令'
-  return /^https?:\/\/\S/i.test(source) ? null : '服务地址需以 http:// 或 https:// 开头'
+  if (!/^https?:\/\/\S/i.test(source)) return '服务地址需以 http:// 或 https:// 开头'
+  const bearerEnv = input.bearerEnv?.trim()
+  return bearerEnv && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(bearerEnv) ? '登录信息的名称仅限英文字母、数字和下划线，且不能以数字开头' : null
 }
 // Codex 的 `mcp list --json` 只报 unknown、unsupported、not_logged_in、bearer_token、o_auth 这几个词（0.46.0 到
 // 0.163.0 都一样）。以前认的是 authenticated、logged_in，Codex 从来不报，登录过的、带令牌的也一直挂着「需要登录授权」。
@@ -591,7 +596,7 @@ export function parseEnvironmentVariables(
         /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && typeof entry === 'string',
     )
   )
-    throw new Error('附加设置请按提供方说明原样粘贴，例如 {"名称": "值"}。')
+    throw new Error('附加设置请按提供方说明原样粘贴，例如 {"TOKEN": "值"}。')
   return result as Record<string, string>
 }
 const headerFormatError = '请求头每行一个，格式为「名称: 值」，例如 Authorization: Bearer 您的密钥。'
