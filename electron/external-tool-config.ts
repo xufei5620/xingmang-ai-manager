@@ -355,10 +355,15 @@ export function resolveExternalToolProbeCredential(
   rootsInput: ExternalToolPathRoots,
   expectedBaseUrl: string,
   belongsToCurrentAccount?: (apiKey: string) => boolean,
+  /**
+   * 刚保存的那个模型（只看 WorkBuddy）：WorkBuddy 里星芒的模型可以有好几条，保存后的自检只认这一条，
+   * 读不到它就不交，不拿以前存的那条顶替（#2375 O3）。缺省 = 照首页那样取第一条。
+   */
+  savedModel?: string,
 ): ExternalToolProbeCredential | null {
   // 两版 WorkBuddy 都装着时，哪一份是星芒替这个账号写的就交哪一份（国内版在前）。
   for (const roots of tool === 'workbuddy' ? workBuddyEditionRoots(rootsInput) : [rootsInput]) {
-    const result = inspectExternalToolFile(tool, platform, roots, expectedBaseUrl, belongsToCurrentAccount)
+    const result = inspectExternalToolFile(tool, platform, roots, expectedBaseUrl, belongsToCurrentAccount, savedModel)
     if (result.configured && result.apiKey && result.model) return { apiKey: result.apiKey, model: result.model }
   }
   return null
@@ -402,6 +407,7 @@ function inspectExternalToolFile(
   rootsInput: ExternalToolPathRoots,
   expectedBaseUrl: string,
   belongsToCurrentAccount?: (apiKey: string) => boolean,
+  savedModel?: string,
 ): ExternalToolInspection {
   const missing: ExternalToolInspection = { configured: false, model: null, configurationSource: 'missing', configurationError: null, apiKey: null }
   try {
@@ -414,7 +420,8 @@ function inspectExternalToolFile(
       const current = parseConfig(tool, content)
       const allowed = Array.isArray(current) ? undefined : stringArray(current.availableModels, 'availableModels')
       const models = workBuddyModels(current)
-      const selected = models.find((entry) => (!allowed?.length || allowed.includes(String(entry.id))) && isKey(entry.apiKey)
+      const selected = models.find((entry) => (savedModel === undefined || String(entry.id) === savedModel)
+        && (!allowed?.length || allowed.includes(String(entry.id))) && isKey(entry.apiKey)
         && typeof entry.url === 'string' && entry.url.replace(/\/+$/, '') === `${endpoint}/chat/completions`
         && (!belongsToCurrentAccount || belongsToCurrentAccount(entry.apiKey as string)))
       // 一条指着星芒的模型都没有才算没接过星芒（D7，2026-11-18 起）：客户自己加的别家模型不算，WorkBuddy 自己建的
