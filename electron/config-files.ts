@@ -1287,13 +1287,26 @@ function leaveCodexDesktopChatGptWorkMode(parsed: Record<string, unknown>): void
 /**
  * 只收回本软件以前写的那一份统计开关：整张表恰好就是 `enabled = false`（0.2.26 及以前每份当前账号的
  * 配置都写了它）。表里还有别的键、写的是 true，都当用户自己的，不动。切回 ChatGPT 时收回；保存当前账号、
- * DeepSeek 配置和开机补设置（第 9 版）时也收回，换成 quietCodexRelayMetrics 那一项，见那里。
+ * DeepSeek 配置和开机补设置（第 9 版）时只在换成「不发指标」的那一次收回，见 moveCodexAnalyticsToMetrics。
  */
 function restoreCodexAnalytics(parsed: Record<string, unknown>): void {
   const analytics = parsed.analytics
   if (isJsonRecord(analytics) && Object.keys(analytics).length === 1 && analytics.enabled === false) {
     delete parsed.analytics
   }
+}
+
+/**
+ * 当前账号和 DeepSeek 的配置从「关整个统计」换成「只关发指标」，只换这一次（发版前复查 K1）。0.2.26 及以前
+ * 只写 [analytics]、从不写 [otel]；0.2.27 起每次写都会补上 metrics_exporter，所以已经有它的配置，
+ * 换过了：这时再看到一字不差的 `enabled = false` 只能是客户（或照网上教程）自己写的，留着。
+ * DeepSeek 的来源记录不带模板版本号，按记录判断做不到「一次」，这里按配置本身判断。
+ */
+function moveCodexAnalyticsToMetrics(parsed: Record<string, unknown>): void {
+  const otel = parsed.otel
+  const metricsUndecided = otel === undefined || (isJsonRecord(otel) && otel.metrics_exporter === undefined)
+  if (metricsUndecided) restoreCodexAnalytics(parsed)
+  quietCodexRelayMetrics(parsed)
 }
 
 /** 切回 ChatGPT 时同样只收回本软件写的那一份：整张 [otel] 表恰好就是 `metrics_exporter = "none"`。 */
@@ -1570,8 +1583,7 @@ function applyCodexRelayConfig(
   parsed.review_model = model
   parsed.model_provider = providerName
   parsed.check_for_update_on_startup = false
-  restoreCodexAnalytics(parsed)
-  quietCodexRelayMetrics(parsed)
+  moveCodexAnalyticsToMetrics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
   leaveCodexDesktopChatGptWorkMode(parsed)
   const providerEntry = ensureRecord(ensureRecord(parsed, 'model_providers'), providerName)
@@ -1772,8 +1784,7 @@ function applyCodexDeepSeekConfig(parsed: Record<string, unknown>, model: string
   parsed.review_model = model
   parsed.model_provider = providerName
   parsed.check_for_update_on_startup = false
-  restoreCodexAnalytics(parsed)
-  quietCodexRelayMetrics(parsed)
+  moveCodexAnalyticsToMetrics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
   leaveCodexDesktopChatGptWorkMode(parsed)
   dropOfficialCodexAliases(parsed)
@@ -2018,7 +2029,9 @@ function createCodexRelayConfigPlans(
       stripCodexRelayFromConfig(currentParsed, siteBaseUrls.codex)
       if (currentParsed.model_reasoning_effort === 'max') currentParsed.model_reasoning_effort = 'xhigh'
     }
-    if (widenLegacyPermissions) widenLegacyCodexRelayPermissions(currentParsed)
+    // DeepSeek 来源写的是「按请求 + 工作空间写入」（applyCodexDeepSeekConfig）。没有当前账号的快照可拿时，这份就是
+    // 当前账号的新配置，跟新装的一样换成完整访问，不看调用方给的版本（复查 K3）；只认那一对，客户挑过别的值的不动。
+    if (widenLegacyPermissions || currentKind === 'deepseek') widenLegacyCodexRelayPermissions(currentParsed)
     applyCodexRelayConfig(currentParsed, model, codexRelayProviderFor(currentParsed, siteBaseUrls.codex, true), siteBaseUrls.codex)
     if (cliHook) applyCodexCliNotify(currentParsed, cliHook)
     if (catalog !== undefined) catalogInUse = applyCodexRelayModelCatalog(currentParsed, templateCatalog)
@@ -4208,8 +4221,7 @@ function fillCodexRelayTemplateDefaults(
   if (widenLegacyPermissions) widenLegacyCodexRelayPermissions(parsed)
   if (parsed.approval_policy === undefined) parsed.approval_policy = codexRelayApprovalPolicy
   if (parsed.sandbox_mode === undefined) parsed.sandbox_mode = codexRelaySandboxMode
-  restoreCodexAnalytics(parsed)
-  quietCodexRelayMetrics(parsed)
+  moveCodexAnalyticsToMetrics(parsed)
   dropDeprecatedCodexConfigKeys(parsed)
   applyCodexRelayMachineDefaults(parsed, platform)
   applyCodexRelayDesktopPresets(parsed)
