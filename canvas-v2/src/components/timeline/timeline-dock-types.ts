@@ -245,6 +245,37 @@ export function dockModeFromHeightPx(heightPx: number, viewportHeightPx: number)
   return 1
 }
 
+/** Inline offsets for the storyboard panel; undefined keeps its CSS place. */
+export interface DirectorPanelInset {
+  top?: number
+  bottom?: number
+}
+
+// Mirrors `.tl-director-bar { top: 56px }` in timeline-dock.css.
+const directorPanelCssTop = 56
+const directorPanelGap = 8
+const directorPanelEdge = 14
+// Below this the panel only shows its header and part of the template list.
+const directorPanelMinimumHeight = 240
+
+/**
+ * 桌面复查 C4-34：分镜模板面板贴着窗口右边，原来上下固定在 56px 和 62px，
+ * 只让开了极简条；共屏和全屏时正好压住时间轴工具栏右边那排按钮（缩放、分镜模板本身、全屏、保存原片）。
+ * 共屏时放在时间轴上方；上方放不下或者全屏时，从工具栏下面开始。
+ */
+export function resolveDirectorPanelInset(
+  mode: TimelineDockMode,
+  viewportHeight: number,
+  dockTop: number,
+  toolbarBottom: number,
+): DirectorPanelInset | undefined {
+  if (mode === 0) return undefined
+  if (mode === 1 && dockTop - directorPanelGap - directorPanelCssTop >= directorPanelMinimumHeight) {
+    return { bottom: Math.round(viewportHeight - dockTop) + directorPanelGap }
+  }
+  return { top: Math.round(toolbarBottom) + directorPanelGap, bottom: directorPanelEdge }
+}
+
 export function clampDockSplitHeightPercent(percent: number): number {
   if (!Number.isFinite(percent)) return 36
   return Math.min(64, Math.max(22, Math.round(percent)))

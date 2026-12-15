@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { networkFailureMessages, proxyAuthRequiredMessage } from '../../../../electron/network-failure'
 import { passwordChangeUnconfirmedMessage } from '../../../../electron/password-change-unconfirmed'
 import { authDiskFullMessage, authErrorMessage, authFailure, authOfflineMessage, authUnreachableMessage, isTwoFactorChallenge, isTwoFactorExpired, macKeychainRefusedMessage, normalizeEmail, normalizeLoginAccount, parseInviteCode, passwordChangeOutcomeUnknown, parseRecoveryCode, parseTwoFactorCode, registrationOfflineMessage, registrationStatusFailure, registrationUnreachableMessage, remainingCooldown, requiresBrowserAuthentication, sessionMatchesLogin, suggestEmailCorrection, usernameFromEmail, validateNewPassword, validateRegistration, verificationMailboxMissingMessage, verificationMailNotSentMessage, verificationNotSentMessage, type RegistrationDraft } from './state'
-import { guideOfficialLoginRequired, resolveGuideReadiness } from './StartGuide'
+import { guideOfficialLoginRequired, guideOfficialLoginUnknown, resolveGuideReadiness } from './StartGuide'
 
 describe('v2 two-step verification', () => {
   it('recognises the challenge and expiry that come back through IPC', () => {
@@ -333,6 +333,16 @@ describe('v2 onboarding readiness', () => {
     expect(guideOfficialLoginRequired('codex', 'official', { codexAuthMode: 'chatgpt' })).toBe(false)
     expect(guideOfficialLoginRequired('codex', 'account', { codexAuthMode: null })).toBe(false)
     for (const provider of ['claude', 'grok'] as const) expect(guideOfficialLoginRequired(provider, 'official', { codexAuthMode: null })).toBe(false)
+  })
+  it('flags an official login it could not read, without treating it as missing', () => {
+    expect(guideOfficialLoginUnknown('official', { officialLoginPresent: null })).toBe(true)
+    expect(guideOfficialLoginUnknown('official', { officialLoginPresent: true })).toBe(false)
+    expect(guideOfficialLoginUnknown('official', { officialLoginPresent: false })).toBe(false)
+    expect(guideOfficialLoginUnknown('official', {})).toBe(false)
+    expect(guideOfficialLoginUnknown('official', undefined)).toBe(false)
+    expect(guideOfficialLoginUnknown('account', { officialLoginPresent: null })).toBe(false)
+    const claude = { id: 'claude' as const, installed: true, configured: true, source: 'official' as const, runtimeReady: true, officialLoginUnknown: true }
+    expect(resolveGuideReadiness('claude', claude, true)).toEqual({ prepared: true, connected: true })
   })
   it('requires Node and the installed CLI, never Python, for a command-line route', () => {
     for (const id of ['claude', 'codex', 'grok'] as const) {

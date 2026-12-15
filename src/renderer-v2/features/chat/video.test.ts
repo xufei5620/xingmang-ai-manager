@@ -207,8 +207,8 @@ describe('v2 chat video settling', () => {
     ])
   })
 
-  it('says plainly that a submitted clip cannot be stopped', () => {
-    expect(chatVideoBilledNotice).toBe('该片段已提交至服务端并完成扣费，无法中止；将继续等待生成完成，完成后保留在此处。')
+  it('says a stopped clip may still be made and billed while the original task is checked', () => {
+    expect(chatVideoBilledNotice).toBe('服务端可能仍在生成视频并计费。正在查询原任务，请勿重复提交。请在作品库和用量账单核对结果。')
   })
 })
 

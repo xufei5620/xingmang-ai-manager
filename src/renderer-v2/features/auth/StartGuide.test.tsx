@@ -447,6 +447,17 @@ describe('guide setup result card', () => {
     expect(markup).not.toContain('data-testid="guide-first-task-copy"')
   })
 
+  it('does not say an official Claude login is connected when its record could not be read', () => {
+    stubResumedGuide('claude', 'connect')
+    const markup = render([guideTool({ source: 'official', officialLoginUnknown: true })])
+    expect(markup).toContain('data-testid="guide-official-login-unknown"')
+    expect(markup).toContain('登录状态未确认。请在 Claude Code 中核对官方账号后重新检测。')
+    expect(markup).toContain('请在 Claude Code 中核对官方账号后重新检测。')
+    expect(markup).not.toContain('连好 Claude Code')
+    stubResumedGuide('claude', 'connect')
+    expect(render([guideTool({ source: 'official' })])).toContain('连好 Claude Code')
+  })
+
   // D46（新手流程 N5）：一切正常时结果卡收成一行，有一行要人看一眼才整张摊开。
   it('folds an all-clear result into one line and spreads it out when something needs a look', () => {
     stubResumedGuide('claude', 'ready')
@@ -945,6 +956,16 @@ describe('renderer-v2 start guide while a tool is being installed', () => {
     const markup = render([guideTool({ id: 'codexDesktop', installed: false, configured: false })], { progress: { label: '正在安装 Codex 桌面端' } })
     expect(markup).not.toContain('data-testid="guide-progress-text"')
     expect(markup).not.toContain('data-testid="guide-install-stepper"')
+  })
+
+  // 接手 #2375 的 F2：百分比是装这一个工具到了多少，「安装完成，正在…」说的是下一步，都不该把阶段往后推。
+  it('keeps a download near its end and the final install check in the install phase', () => {
+    const phases = (label: string, percent?: number) => resolveGuideInstallPhases({ activity: 'install', label, ...(percent === undefined ? {} : { percent }) }).map((p) => p.status)
+    expect(phases('正在下载，首次下载可能需要几分钟，请勿关闭窗口…', 98)).toEqual(['done', 'active', 'pending', 'pending'])
+    expect(phases('正在装到电脑上…', 90)).toEqual(['done', 'active', 'pending', 'pending'])
+    expect(phases('安装完成，正在进行最终检查…', 99)).toEqual(['done', 'active', 'pending', 'pending'])
+    expect(phases('安装完成，正在同步账号密钥并刷新状态')).toEqual(['done', 'done', 'active', 'pending'])
+    expect(phases('正在复核密钥、服务地址和模型', 88)).toEqual(['done', 'done', 'done', 'active'])
   })
 
   it('maps live install progress across the 4 visual onboarding phases', () => {

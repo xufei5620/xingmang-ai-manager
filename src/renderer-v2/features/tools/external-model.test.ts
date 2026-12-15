@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ExternalClientStatus } from '../../../../electron/ipc-contract'
-import { externalCcSwitchKeptExpired, presentExternalClients, readExternalCcSwitchKept, visibleExternalClients, writeExternalCcSwitchKept } from './external-model'
+import { externalCcSwitchKeptExpired, externalPaletteInstall, presentExternalClients, readExternalCcSwitchKept, visibleExternalClients, writeExternalCcSwitchKept } from './external-model'
 import { isToolId } from './model'
 
 const status: ExternalClientStatus = { tool: 'workbuddy', installed: false, version: null, path: null, installDirectory: null, running: false, installSupported: true, launchSupported: true, detectionError: null, installHint: null, configured: false, model: null, configurationSource: 'missing', configurationError: null }
@@ -168,5 +168,29 @@ describe('visibleExternalClients', () => {
     const statuses = [status]
     expect(visibleExternalClients('win', statuses)).toBe(statuses)
     expect(visibleExternalClients('mac', statuses)).toBe(statuses)
+  })
+})
+
+// B11：顶部搜索以前对没装的 WorkBuddy、装不了的客户端也列「安装 X」，点了主进程只回「当前系统不支持一键安装」。
+describe('externalPaletteInstall', () => {
+  const desktop = { ...status, tool: 'claudeDesktop' as const }
+  it('offers no install for WorkBuddy, an installed client or one whose detection failed', () => {
+    expect(externalPaletteInstall(status, false)).toBeNull()
+    expect(externalPaletteInstall({ ...status, installSupported: false }, true)).toBeNull()
+    expect(externalPaletteInstall({ ...desktop, installed: true }, false)).toBeNull()
+    expect(externalPaletteInstall({ ...desktop, detectionError: '检测超时' }, false)).toBeNull()
+  })
+  it('takes the same way as the home card button when a one-click install is not possible', () => {
+    expect(externalPaletteInstall(desktop, false)).toBe('install')
+    expect(externalPaletteInstall({ ...desktop, installSupported: false }, true)).toBe('tutorial')
+    expect(externalPaletteInstall({ ...desktop, installSupported: false, officialDownloadUrl: 'https://claude.ai/download' }, false)).toBe('download')
+    expect(externalPaletteInstall({ ...desktop, installSupported: false }, false)).toBeNull()
+  })
+  it('only offers an install where the home card offers one', () => {
+    for (const patch of [{}, { tool: 'claudeDesktop' as const }, { detectionError: '检测超时' }, { tool: 'claudeDesktop' as const, installSupported: false }]) {
+      const value = present(patch)
+      const way = externalPaletteInstall(value.status, false)
+      expect(way === 'install', JSON.stringify(patch)).toBe(value.action === 'install' && !value.disabled)
+    }
   })
 })
