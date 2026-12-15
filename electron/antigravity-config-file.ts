@@ -29,7 +29,9 @@ const modelsKey = 'models'
 const maximumConfigBytes = 2 * 1024 * 1024
 // 同 Mac 以前那两个设置文件的名字：报错里的「Antigravity 的设置…」不出新字。
 const label = 'Antigravity 的设置'
-const unreadableMessage = '无法读取 Antigravity 的设置'
+// 文件在、读得出，可不是一个 JSON 对象：星芒不替它重写，请客户让 Antigravity 自己再存一次（yoyo 12-15「反重力设置提示」）。
+// 以前跟读不出文件是同一句「无法读取 Antigravity 的设置」，客户没有下一步，客服也分不出是哪一种（0.2.27 发版前复查 A2）。
+export const antigravityConfigMalformedMessage = 'Antigravity 的设置文件格式有误，星芒未做改动。请在 Antigravity 中重新保存一次设置后重试。'
 
 /** 设置文件在哪：用户主目录下 .gemini/config/config.json，按平台拼。 */
 export function antigravityConfigFilePath(homeDirectory: string, platform: NodeJS.Platform = process.platform): string {
@@ -37,16 +39,21 @@ export function antigravityConfigFilePath(homeDirectory: string, platform: NodeJ
   return join(homeDirectory, '.gemini', 'config', 'config.json')
 }
 
-/** 读回来的整份：没有文件是 null；读得出但不是一个 JSON 对象的报错，不替它猜。 */
+/**
+ * 读回来的整份：没有文件是 null；空文件（或只有空白、只有 BOM）也是 null，里面没有东西可丢，照没有文件写
+ * （0.2.27 发版前复查 A2：以前空文件也报错，打开、装好后写设置、切换全失败）。读得出但不是一个 JSON 对象的报错，不替它猜。
+ */
 export function parseAntigravityConfig(content: string | null): Record<string, unknown> | null {
   if (content === null) return null
+  const text = content.replace(/^\uFEFF/, '')
+  if (!text.trim()) return null
   let parsed: unknown
   try {
-    parsed = JSON.parse(content.replace(/^﻿/, ''))
+    parsed = JSON.parse(text)
   } catch {
-    throw new Error(unreadableMessage)
+    throw new Error(antigravityConfigMalformedMessage)
   }
-  if (!isRecord(parsed)) throw new Error(unreadableMessage)
+  if (!isRecord(parsed)) throw new Error(antigravityConfigMalformedMessage)
   return parsed
 }
 

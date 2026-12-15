@@ -181,7 +181,7 @@ describe('parseReadAntigravityEnvironmentOutput', () => {
   })
 
   it.each(['', 'not json', '[]', 'null'])('refuses %j', (stdout) => {
-    expect(() => parseReadAntigravityEnvironmentOutput(stdout)).toThrow('无法读取 Antigravity 的设置')
+    expect(() => parseReadAntigravityEnvironmentOutput(stdout)).toThrow('无法读取 Antigravity 以前的设置，请稍后重试；如仍失败，请联系客服。')
   })
 })
 
@@ -235,7 +235,7 @@ describe('readWindowsAntigravityEnvironment', () => {
   it('says it could not read the settings, in Chinese, when PowerShell fails', async () => {
     const failure = killedByTimeout()
     const rejection = readWindowsAntigravityEnvironment({ platform: 'win32', run: () => Promise.reject(failure) })
-    await expect(rejection).rejects.toThrow(/^无法读取 Antigravity 的设置$/)
+    await expect(rejection).rejects.toThrow(/^无法读取 Antigravity 以前的设置，请稍后重试；如仍失败，请联系客服。$/)
     await expect(rejection).rejects.toHaveProperty('cause', failure)
   })
 })
