@@ -116,6 +116,27 @@ describe('the DeepSeek platform source for Codex', () => {
     expect(deepSeekAgain.model_provider).toBe('deepseek')
   })
 
+  it('takes an older DeepSeek config’s analytics switch back once and keeps one the user writes afterwards', () => {
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const configPath = codexConfigSnapshotPaths(roots).active
+    saveCodexDeepSeekConfig(deepSeekKey, 'deepseek-flash', 'reset', roots, {}, providerBaseUrls)
+    // What 0.2.25/0.2.26 left: the analytics switch and no metrics setting.
+    const older = readConfig(home)
+    delete older.otel
+    older.analytics = { enabled: false }
+    fs.writeFileSync(configPath, TOML.stringify(older as Parameters<typeof TOML.stringify>[0]))
+
+    saveCodexDeepSeekConfig(deepSeekKey, 'deepseek-flash', 'merge', roots, {}, providerBaseUrls)
+    const migrated = readConfig(home)
+    expect(migrated).not.toHaveProperty('analytics')
+    expect(migrated.otel).toEqual({ metrics_exporter: 'none' })
+
+    fs.appendFileSync(configPath, '\n[analytics]\nenabled = false\n')
+    saveCodexDeepSeekConfig(deepSeekKey, 'deepseek-v4-pro', 'merge', roots, {}, providerBaseUrls)
+    expect(readConfig(home).analytics).toEqual({ enabled: false })
+  })
+
   it('keeps a DeepSeek-supported reasoning level and maps the account ones both ways', () => {
     const home = temporaryHome()
     const roots = providerRoots(home)
