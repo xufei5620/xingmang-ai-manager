@@ -1,0 +1,112 @@
+# 临时：核 Codex 桌面端（最新 Mac 包）的「电脑控制」和 Skydive 对密钥登录开不开，核完就删
+name: tmp-codex-computer-use
+
+on:
+  push:
+    branches: [claude/project-thread-avap94]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download newest Codex desktop (Apple Silicon) from the official appcast
+        run: |
+          set -euo pipefail
+          mkdir -p work && cd work
+          curl -fsSL https://persistent.oaistatic.com/codex-app-prod/appcast.xml -o appcast.xml
+          python3 - <<'PY'
+          import re
+          xml = open('appcast.xml', encoding='utf-8').read()
+          items = re.findall(r'<item>(.*?)</item>', xml, re.S)
+          best = None
+          for it in items:
+              ver = re.search(r'<sparkle:version>([^<]+)</sparkle:version>', it)
+              short = re.search(r'<sparkle:shortVersionString>([^<]+)</sparkle:shortVersionString>', it)
+              url = re.search(r'<enclosure[^>]*url="([^"]+)"', it)
+              date = re.search(r'<pubDate>([^<]+)</pubDate>', it)
+              if not (ver and url):
+                  continue
+              key = int(re.sub(r'\D', '', ver.group(1)) or 0)
+              row = (key, ver.group(1), short.group(1) if short else '', url.group(1), date.group(1) if date else '')
+              if best is None or row[0] > best[0]:
+                  best = row
+          print('newest', best[1:])
+          open('url.txt', 'w').write(best[3])
+          PY
+          curl -fsSL "$(cat url.txt)" -o app.zip
+          unzip -q app.zip -d app
+          find app -name '*.asar' -not -path '*/node_modules/*' | head -20
+          find app -maxdepth 6 -iname '*sky*' | head -20
+          find app -maxdepth 6 -iname '*computer*' | head -20
+          find app -path '*plugins/openai-bundled*' -name 'plugin.json' | head -20
+      - name: Extract asar archives
+        run: |
+          set -euo pipefail
+          cd work
+          find app -name '*.asar' -not -path '*/node_modules/*' | while read -r a; do
+            out="x/$(basename "$a" .asar)"
+            mkdir -p "$out"
+            npx --yes @electron/asar extract "$a" "$out" || echo "extract failed: $a"
+          done
+          du -sh x/* || true
+      - name: Scan computer use and Skydive gating
+        run: |
+          set -euo pipefail
+          cd work
+          cat > scan.py <<'PY'
+          import os, re, sys
+          roots = sys.argv[1:]
+          near = re.compile(r'apikey|apiKey|ApiKey|authMethod|auth_method|authMode|isChatGPT|chatgptAuth|planType|plan_type|isPro|eligib|region|Region|statsig|gate', re.S)
+          targets = [
+            ('unsupported Codex auth method', 700, 4, False),
+            ('computerUseAutoInstall', 700, 4, False),
+            ('computer_use', 450, 40, True),
+            ('computerUse', 450, 60, True),
+            ('computer-use', 350, 30, True),
+            ('skydive', 450, 40, True),
+            ('Skydive', 450, 40, True),
+            ('supported region', 400, 6, False),
+          ]
+          counts = {}
+          for root in roots:
+              for dp, dn, fn in os.walk(root):
+                  for n in fn:
+                      if not n.endswith(('.js', '.mjs', '.cjs', '.json')):
+                          continue
+                      path = os.path.join(dp, n)
+                      try:
+                          data = open(path, 'rb').read().decode('utf-8', 'replace')
+                      except Exception:
+                          continue
+                      rel = os.path.relpath(path)
+                      for p, w, lim, need_near in targets:
+                          k = 0
+                          for m in re.finditer(re.escape(p), data):
+                              counts.setdefault(p, {}).setdefault(rel, 0)
+                              counts[p][rel] += 1
+                              s = max(0, m.start() - w); e = min(len(data), m.end() + w)
+                              snip = data[s:e].replace('\n', ' ')
+                              if need_near and not near.search(snip):
+                                  continue
+                              k += 1
+                              if k > lim:
+                                  break
+                              print(f'=== [{p}] {rel} @{m.start()}')
+                              print(snip)
+          print('##### SUMMARY')
+          for p, files in counts.items():
+              top = sorted(files.items(), key=lambda kv: -kv[1])[:8]
+              print(p, sum(files.values()), top)
+          PY
+          python3 scan.py x $(find app -path '*plugins/openai-bundled*' -maxdepth 12 -type d -name 'openai-bundled' | head -2)
+      - name: Bundled plugin manifests
+        run: |
+          set -euo pipefail
+          cd work
+          for f in $(find app -path '*openai-bundled*' \( -name 'plugin.json' -o -name '.mcp.json' -o -name 'marketplace.json' \) | head -20); do
+            echo "== $f"; head -c 1500 "$f"; echo
+          done
