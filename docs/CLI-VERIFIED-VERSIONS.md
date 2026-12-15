@@ -412,7 +412,7 @@ Key 走的型号菜单）不用抬。
 - 2026-12-14 #2370 给探测加了「GPT-6.x 的网页搜索」一节：头一次在 `solov` 上真搜回了 200 和一段 `encrypted_output`（渠道接得住、扣了一次搜索钱），但脚本只读前 64KB、判成「没测出」；随后改成读完整回话（8MB 为限），按 Codex 0.177.3 必填的明文 `output` 判（`codex-api/src/search.rs` 的 `SearchResponse`，`encrypted_output`、`results` 可选）。
 - 2026-12-14 抬 Grok 到 1.0.112（接手 2026-12-07 巡检开的 #2318，它原定 1.0.104，等到合并时 npm `latest` 已是 1.0.112）：Grok 不在探测范围里，照旧空数组。
 - 2026-12-14 每周巡检抬 Codex 到 0.177.4：`cli-relay-probe` 在 `solov` 上默认型号、`gpt-6.3-astra` 的「持续」与 Max 档都通过，网页搜索也接得住，`verifiedSites` 是 `['solov']`；`solov-api` 照旧不测。
-- 2026-12-15 要合时 npm `latest` 已从 2.1.346 走到 2.1.347（12-14 发布），同一个 PR 改钉；`verifiedSites` 先写空数组，等 `cli-relay-probe` 在 `solov` 上跑过 2.1.347 再填；`solov-api` 照旧不测。
+- 2026-12-15 要合时 npm `latest` 已从 2.1.346 走到 2.1.347（12-14 发布），同一个 PR 改钉；`verifiedSites` 先写空数组，`cli-relay-probe` 在 `solov` 上 Claude Code 2.1.347 通过、「中转收不收结构化输出」报「收」后填回 `['solov']`（同一次 Codex 0.177.4 默认型号、「持续」、Max 三轮也通过）；`solov-api` 照旧不测。
 - Claude Code 第一次用共用那把 Key（GPT 分组），中转答「分组 GPT 下模型 claude-opus-5-5 无可用渠道」；换成 Claude 分组的 `XINGMANG_CLI_PATROL_KEY_CLAUDE` 后通过。
 - `solov-api` 上两家都是 401（Codex 看到的是 `INVALID_API_KEY`）。那是历史账号站 `api.solov.cc`，星芒账号签的 Key 在那边本来就认不了。yoyo 同日定「历史站不测」：探测跳过它（`scripts/probe-cli-relay.cjs` 的 `UNPROBED_SITES`），summary 里写明「未在中转实测」。
 - Grok 不在探测范围里。
@@ -872,7 +872,7 @@ tmux 里开交互模式，五屏两版相同。`claude plugin list --json`（含
 两版一样；换一把密钥后 `-p --continue` 照常接着聊；`-p /context` 两版分母都是 `400k`。tmux 里开交互模式，五屏两版相同，只差信任文件夹那屏
 多一句 *Files here can run code and change settings without asking.* 和答完后随机的结束语。`claude plugin list --json`（含 `--available`）两版
 字段一样，还是那 5 个 `@builtin` 自带插件。
-中转实测：等 `cli-relay-probe` 在 `solov` 上跑过 2.1.347 补上；`solov-api` 照 11-09 的决定不测。
+中转实测：2026-12-15 `cli-relay-probe` 在 `solov` 上真跑 2.1.347 通过，「中转收不收结构化输出」报「收」；`solov-api` 照 11-09 的决定不测。
 
 **Codex 0.155.1 → 0.156.1（2026-09-23）：为了 GPT-6 Sol / Luna。** OpenAI 9 月 22 日发布
 `gpt-6-sol` 与 `gpt-6-luna`。Codex 按自带的模型目录（`codex-rs/models-manager/models.json`）决定
