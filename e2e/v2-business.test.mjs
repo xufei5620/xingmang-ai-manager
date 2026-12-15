@@ -5190,6 +5190,24 @@ test('installing from the plugins page puts a recommended connection into every 
   }
 })
 
+// 0.2.27 发版前复查 C4-43：装到一半「前往首页安装」跟别的选项一起灰着，不能借它把正在装的框关掉、绕过「忙时不让关」。
+test('the home page shortcut in the install dialog stays greyed until the install finishes', async () => {
+  const page = await fixture(`${hub}&extensionOk&extensionHold`)
+  try {
+    await page.getByTestId('hub-add-mcp-sequential-thinking').click()
+    const dialog = page.getByRole('dialog', { name: '安装「逐步思考」', exact: true })
+    const home = dialog.getByTestId('hub-install-tools-grok-home')
+    await expect(home).toBeEnabled()
+    await dialog.getByTestId('hub-install-submit').click()
+    await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls || '[]').some((call) => call.name === 'extension'))
+    await expect(home).toBeDisabled()
+    await page.evaluate(() => window.releaseExtension())
+    await waitForToast(page, '已安装「逐步思考」，给 Claude Code、Codex CLI 使用，下次打开工具时生效')
+  } finally {
+    await page.close()
+  }
+})
+
 test('a GPT official plugin installs only into GPT and the Claude row says why not', async () => {
   const page = await fixture(`${hub}&extensionOk`)
   try {
