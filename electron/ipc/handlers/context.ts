@@ -57,7 +57,11 @@ export interface IpcHandlerContext {
   exportedFiles: readonly string[]
   rememberExportedFile(filePath: string): void
   logDetectionFailures(lines: DetectionFailureLogLine[]): void
-  invalidateAccountKeyCaches(userId: number, keyId: number): Promise<void>
+  /**
+   * edited：这把是改了额度、到期时间这类，名字和分组给的是改后的样子。跟本机工具密钥记录里那条名字、分组都一样时，
+   * 工具用的还是这一把（明文没变），那条留着，密钥页「在用」的标记和下次登录都照旧认得它（KEY-02）。缺省 = 撤销，一律清掉。
+   */
+  invalidateAccountKeyCaches(userId: number, keyId: number, edited?: { name: string; group: string }): Promise<void>
   /** 这把刚被撤销（KEY-03）：之后还没跑完的旧操作再拿它写工具、查型号、取明文，一律停下。 */
   noteKeyRevoked(userId: number, keyId: number): void
   assertKeyNotRevoked(userId: number, keyId: number): void
@@ -118,11 +122,19 @@ export function createIpcHandlerContext(
   function assertKeyNotRevoked(userId: number, keyId: number): void {
     if (revokedKeys.has(revokedKeySlot(userId, keyId))) throw new Error(revokedAccountKeyMessage)
   }
-  const invalidateAccountKeyCaches = async (userId: number, keyId: number): Promise<void> => {
+  const invalidateAccountKeyCaches = async (userId: number, keyId: number, edited?: { name: string; group: string }): Promise<void> => {
     const invalidations = [
       ...(options.managedCliKeys ? [{
         cache: 'managed-cli',
-        run: () => options.managedCliKeys!.remove(userId, keyId),
+        run: async () => {
+          const store = options.managedCliKeys!
+          if (edited) {
+            // 读不到就照旧清掉：宁可下次登录再认一遍，也不留一条说不准的。
+            const cached = (await store.read(userId).catch(() => null))?.find((entry) => entry.id === keyId)
+            if (cached && cached.name === edited.name && cached.group === edited.group) return
+          }
+          await store.remove(userId, keyId)
+        },
       }] : []),
       ...(options.chatKeyStore ? [{
         cache: 'ai-chat',

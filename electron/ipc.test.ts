@@ -9631,6 +9631,35 @@ describe('hand-written parse validators in ipc.ts (issue #15)', () => {
       expect(accountService.getSessionState).toHaveBeenCalledOnce()
     })
 
+    // KEY-02：只改额度、到期时间时工具用的还是这一把，本机工具密钥记录里那条不能清，不然密钥页的「在用」标记就没了。
+    it.each([
+      ['keeps the tool key record when only the limits change', 'managed-codex-key', 'codex-pro', false],
+      ['drops the tool key record when the group changes', 'managed-codex-key', 'codex-max', true],
+      ['drops the tool key record when the name changes', 'renamed-key', 'codex-pro', true],
+    ] as const)('%s', async (_name, name, group, dropped) => {
+      const accountService = accountServiceStub()
+      vi.mocked(accountService.getSessionState).mockReturnValue({
+        authenticated: true,
+        account: { userId: 42, username: 'tester', group: 'default', role: 1, quota: 1_000, usedQuota: 0 },
+      })
+      vi.mocked(accountService.updateKey).mockResolvedValue(undefined)
+      const managedCliKeys: NonNullable<Parameters<typeof registerIpcHandlers>[0]['managedCliKeys']> = {
+        read: vi.fn(async () => [{ id: 7, provider: 'codex' as const, group: 'codex-pro', name: 'managed-codex-key', key: 'sk-cached-secret' }]),
+        save: vi.fn(async () => undefined),
+        remove: vi.fn(async () => undefined),
+      }
+      const chatKeyStore = { removeByKeyId: vi.fn(async () => undefined) }
+      register(serviceStub(), 'C:\\app-data\\logs', undefined, accountService, undefined, managedCliKeys, { chatKeyStore })
+
+      await expect(electronMocks.handlers.get('account:update-key')!(trustedEvent(), {
+        id: 7, name, group, remainQuota: 500, unlimitedQuota: false, expiredTime: -1,
+      })).resolves.toBeUndefined()
+
+      if (dropped) expect(managedCliKeys.remove).toHaveBeenCalledWith(42, 7)
+      else expect(managedCliKeys.remove).not.toHaveBeenCalled()
+      expect(chatKeyStore.removeByKeyId).toHaveBeenCalledWith(42, 7)
+    })
+
     it('keeps a successful remote update successful when one local cache cannot be cleared', async () => {
       const accountService = accountServiceStub()
       vi.mocked(accountService.getSessionState).mockReturnValue({
