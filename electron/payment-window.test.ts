@@ -25,6 +25,7 @@ import {
   paymentFormLimits,
   paymentPageOpenTimeoutMs,
   paymentWindowShowFallbackMs,
+  resolvePaymentAccountOwner,
   resolvePaymentAppLaunchScheme,
   validatePaymentForm,
   validatePaymentUrl,
@@ -1252,6 +1253,114 @@ describe('background order confirmation after the payment window closes', () => 
     await harness.controller.open(paymentForm())
     harness.controller.close()
     harness.window.close()
+    expect(harness.onTerminalState).not.toHaveBeenCalled()
+  })
+})
+
+describe('payment window across an account switch that may not happen', () => {
+  beforeEach(() => vi.useFakeTimers())
+  const accountSwitch = { afterClose: false, autoClosed: 'account-switch' }
+
+  it('names the owner by site and user, and nobody when signed out', () => {
+    expect(resolvePaymentAccountOwner('solov', { authenticated: true, account: { userId: 7 } })).toBe('solov:7')
+    expect(resolvePaymentAccountOwner('solov-api', { authenticated: true, account: { userId: 7 } })).toBe('solov-api:7')
+    expect(resolvePaymentAccountOwner('solov', { authenticated: false, account: { userId: 7 } })).toBeNull()
+    expect(resolvePaymentAccountOwner('solov', { authenticated: true, account: null })).toBeNull()
+  })
+
+  it('reports an open window as closed and keeps confirming with a fresh reader when the account stayed the same', async () => {
+    const windowReader = vi.fn<() => Promise<NewApiTopupOrderStatus>>().mockResolvedValue('pending')
+    const freshReader = vi.fn<() => Promise<NewApiTopupOrderStatus>>().mockResolvedValue('pending')
+    const createOrderStatusReader = vi.fn().mockReturnValueOnce(windowReader).mockReturnValue(freshReader)
+    const harness = createHarness(undefined, '', { createOrderStatusReader })
+    await harness.controller.openQrCode(qrPayment())
+    harness.controller.suspend('solov:7')
+    expect(harness.window.destroy).toHaveBeenCalledOnce()
+    expect(harness.controller.isOpen()).toBe(false)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(harness.onTerminalState).not.toHaveBeenCalled()
+    expect(windowReader).not.toHaveBeenCalled()
+
+    harness.controller.resume('solov:7')
+    expect(createOrderStatusReader).toHaveBeenLastCalledWith('sub2-qr-1')
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith({ status: 'closed', tradeNo: 'sub2-qr-1', confirming: true }, accountSwitch)
+    freshReader.mockResolvedValue('success')
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(windowReader).not.toHaveBeenCalled()
+    expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'success', tradeNo: 'sub2-qr-1' }, afterClose)
+  })
+
+  it('reports a window without a confirmable order as closed only', async () => {
+    const harness = createHarness()
+    await harness.controller.open(paymentForm())
+    harness.controller.suspend('solov:7')
+    harness.controller.resume('solov:7')
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith({ status: 'closed', tradeNo: 'XM-20260815-1' }, accountSwitch)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(harness.onTerminalState).toHaveBeenCalledOnce()
+  })
+
+  it.each([['another account', 'solov:8'], ['the other site', 'solov-api:7'], ['nobody', null]] as const)(
+    'stays silent and confirms nothing when %s is signed in afterwards', async (_label, owner) => {
+      const reader = vi.fn<() => Promise<NewApiTopupOrderStatus>>().mockResolvedValue('success')
+      const createOrderStatusReader = vi.fn(() => reader)
+      const harness = createHarness(undefined, '', { createOrderStatusReader })
+      await harness.controller.openQrCode(qrPayment())
+      harness.controller.suspend('solov:7')
+      harness.controller.resume(owner)
+      await vi.advanceTimersByTimeAsync(paymentFollowUpMaxMs)
+      expect(createOrderStatusReader).toHaveBeenCalledOnce()
+      expect(reader).not.toHaveBeenCalled()
+      expect(harness.onTerminalState).not.toHaveBeenCalled()
+    })
+
+  it('quietly resumes a background confirmation on its original 15-minute clock', async () => {
+    const reader = vi.fn<() => Promise<NewApiTopupOrderStatus>>().mockResolvedValue('pending')
+    const createOrderStatusReader = vi.fn(() => reader)
+    const harness = createHarness(undefined, '', { createOrderStatusReader })
+    await harness.controller.openQrCode(qrPayment())
+    harness.window.close()
+    expect(harness.onTerminalState).toHaveBeenCalledExactlyOnceWith({ status: 'closed', tradeNo: 'sub2-qr-1', confirming: true }, inWindow)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    harness.controller.suspend('solov:7')
+    const asked = reader.mock.calls.length
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(reader).toHaveBeenCalledTimes(asked)
+    harness.controller.resume('solov:7')
+    expect(createOrderStatusReader).toHaveBeenCalledTimes(2)
+    expect(harness.onTerminalState).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(4 * 60_000 - 1)
+    expect(reader.mock.calls.length).toBeGreaterThan(asked)
+    expect(harness.onTerminalState).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(harness.onTerminalState).toHaveBeenLastCalledWith({ status: 'unconfirmed', tradeNo: 'sub2-qr-1' }, afterClose)
+  })
+
+  it('forgets a suspended order once the controller is destroyed or a new payment opens', async () => {
+    const destroyed = createHarness(undefined, '', { createOrderStatusReader: () => async () => 'success' })
+    await destroyed.controller.openQrCode(qrPayment())
+    destroyed.controller.suspend('solov:7')
+    destroyed.controller.destroy()
+    destroyed.controller.resume('solov:7')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(destroyed.onTerminalState).not.toHaveBeenCalled()
+
+    const replaced = createHarness(undefined, '', { createOrderStatusReader: () => async () => 'pending' })
+    await replaced.controller.openQrCode(qrPayment())
+    replaced.controller.suspend('solov:7')
+    await replaced.controller.open(paymentForm())
+    replaced.controller.resume('solov:7')
+    expect(replaced.createWindow).toHaveBeenCalledTimes(2)
+    expect(replaced.onTerminalState).not.toHaveBeenCalled()
+    replaced.controller.destroy()
+  })
+
+  it('does not remember anything for a signed-out owner', async () => {
+    const harness = createHarness(undefined, '', { createOrderStatusReader: () => async () => 'pending' })
+    await harness.controller.openQrCode(qrPayment())
+    harness.controller.suspend(null)
+    harness.controller.resume(null)
+    expect(harness.window.destroy).toHaveBeenCalledOnce()
     expect(harness.onTerminalState).not.toHaveBeenCalled()
   })
 })

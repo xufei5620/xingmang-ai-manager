@@ -19,6 +19,7 @@ import {
   nextTransitionKind,
   resolveActiveClipAtTime,
   resolveActiveSubtitleAtTime,
+  resolveDirectorPanelInset,
   resolveTimelineKeyboardAction,
   type PersistedWorkflowSequence,
   type TimelineTakeOption,
@@ -145,6 +146,19 @@ describe('timeline dock pure helpers and keyboard routing', () => {
     expect(resolveActiveClipAtTime(seq, 6.5)?.id).toBe('clip-2')
     expect(resolveActiveSubtitleAtTime(seq, 1.2)?.id).toBe('sub-1')
     expect(resolveActiveSubtitleAtTime(seq, 8)).toBeNull()
+  })
+
+  // 桌面复查 C4-34：分镜模板面板原来上下固定在 56px / 62px，共屏和全屏时压住时间轴工具栏右边那排按钮。
+  it('keeps the storyboard panel off the expanded dock toolbar', () => {
+    expect(resolveDirectorPanelInset(0, 768, 720, 720)).toBeUndefined()
+    // Split view at 1024×768: the panel ends 8px above the dock.
+    expect(resolveDirectorPanelInset(1, 768, 463, 511)).toEqual({ bottom: 313 })
+    // Split view dragged so high that less than 240px is left above it: start under the toolbar instead.
+    expect(resolveDirectorPanelInset(1, 768, 304, 352)).toEqual({ bottom: 472 })
+    expect(resolveDirectorPanelInset(1, 768, 303, 351)).toEqual({ top: 359, bottom: 14 })
+    // Full view: start under the toolbar, wherever a wrapping toolbar ends.
+    expect(resolveDirectorPanelInset(2, 768, 48, 96)).toEqual({ top: 104, bottom: 14 })
+    expect(resolveDirectorPanelInset(2, 768, 48, 140.6)).toEqual({ top: 149, bottom: 14 })
   })
 
   it('routes all timeline keyboard shortcuts and ignores text input elements', () => {

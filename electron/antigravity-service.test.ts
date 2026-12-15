@@ -405,6 +405,26 @@ describe('createAntigravityService install', () => {
     expect(result).toEqual({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })
   })
 
+  it('still writes the settings when agy is placed but Windows will not add it to the user PATH', async () => {
+    const refusal = new Error('registry write refused')
+    const h = harness({
+      files: [windowsCli],
+      stored: writtenEnvironment,
+      overrides: {
+        installCli: vi.fn(async (install) => {
+          install.onUserPathFailed?.(refusal)
+          return { version: '1.5.15', executablePath: windowsCli, source: 'bucket' as const, userPath: 'failed' as const }
+        }),
+      },
+    })
+    const result = await h.service.install('cli', resolveKey)
+    expect(h.writes).toEqual([writtenEnvironment])
+    expect(result).toEqual({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })
+    const warning = h.logs.find((entry) => entry.event === 'antigravity.cli.user-path-failed')
+    expect(warning).toMatchObject({ level: 'warn', detail: { error: refusal } })
+    expect(h.logs.find((entry) => entry.event === 'antigravity.cli.installed')?.detail).toMatchObject({ userPath: 'failed' })
+  })
+
   it('says the install is queued while another installer runs, and goes back to preparing once its turn comes', async () => {
     // yoyo 2026-12-04「排队字改」：桌面端要跑谷歌的安装程序，同一时刻只能有一个系统安装程序在跑。
     const progress: AntigravityProgress[] = []
@@ -601,7 +621,8 @@ describe('createAntigravityService openDesktop on Windows', () => {
     }
   })
 
-  it('waits for an announcement still going out after taking away the old environment values before starting the app', async () => {
+  // 复查第 3 块 A7：以前要等补发的系统通知发完（最长两分钟）才起，升级后第一次打开干等。设置是直接交给它的，不靠这声通知。
+  it('starts the app at once while an announcement is still going out after taking away the old environment values', async () => {
     let finish: () => void = () => undefined
     const announceWindowsEnvironment = vi.fn(() => new Promise<void>((resolve) => { finish = resolve }))
     const h = harness({
@@ -615,12 +636,67 @@ describe('createAntigravityService openDesktop on Windows', () => {
         },
       },
     })
-    const opening = h.service.openDesktop(resolveKey)
-    await vi.waitFor(() => expect(announceWindowsEnvironment).toHaveBeenCalledOnce())
-    await new Promise((resolve) => setTimeout(resolve, 10))
-    expect(h.launches).toEqual([])
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(announceWindowsEnvironment).toHaveBeenCalledOnce()
+    expect(h.launches).toHaveLength(1)
+    expect(h.launches[0].env).toEqual(expect.objectContaining(writtenEnvironment))
     finish()
-    await expect(opening).resolves.toEqual({ opened: true })
+  })
+
+  it('does not later ask to close the app it started itself while that announcement was still going out', async () => {
+    let now = 1_000
+    let finish: () => void = () => undefined
+    const options: HarnessOptions = {
+      files: [windowsDesktop],
+      legacy: writtenEnvironment,
+      runningWindows: [],
+      overrides: {
+        now: () => now,
+        announceWindowsEnvironment: () => new Promise<void>((resolve) => { finish = resolve }),
+        clearWindowsEnvironment: async (_expected, clearOptions) => {
+          clearOptions?.unannounced?.(new Error('stopped'))
+          return 'removed'
+        },
+      },
+    }
+    const h = harness(options)
+    now = 2_000
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    options.runningWindows = [windowsProcess(windowsDesktop, 2_001)]
+    now = 90_000
+    finish()
+    await vi.waitFor(() => expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.announced'))
+    h.deps.writeSettingsFile = async () => 'unchanged'
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    expect(h.launches).toHaveLength(2)
+  })
+
+  it('still asks to close an app opened from the Start menu before the one it started while the announcement was going out', async () => {
+    let now = 1_000
+    let finish: () => void = () => undefined
+    const h = harness({
+      files: [windowsDesktop],
+      legacy: writtenEnvironment,
+      // 撤掉旧环境变量后、补发的通知还没发完时从开始菜单打开的那一份：资源管理器还给着旧的，它盖过设置文件。
+      runningWindows: [windowsProcess(windowsDesktop, 1_500)],
+      overrides: {
+        now: () => now,
+        announceWindowsEnvironment: () => new Promise<void>((resolve) => { finish = resolve }),
+        clearWindowsEnvironment: async (_expected, options) => {
+          options?.unannounced?.(new Error('stopped'))
+          return 'removed'
+        },
+      },
+    })
+    await h.service.configure(resolveKey)
+    h.deps.writeSettingsFile = async () => 'unchanged'
+    now = 2_000
+    // 补发还没发完，那一份起得比撤设置晚，这一下认不出它是旧的，照常打开（开着的那一份被叫到前面）。
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: true })
+    now = 90_000
+    finish()
+    await vi.waitFor(() => expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.announced'))
+    await expect(h.service.openDesktop(resolveKey)).resolves.toEqual({ opened: false, closeFirst: true })
     expect(h.launches).toHaveLength(1)
   })
 
@@ -1590,6 +1666,67 @@ describe('createAntigravityService on the official account', () => {
       expect(h.clears).toEqual([])
       expect(h.stored()).toEqual(stored)
     }
+  })
+
+  it('takes its own block out of the config file first, even when what an older version left cannot be taken away', async () => {
+    const h = officialHarness({
+      files: [windowsDesktop],
+      source: 'account',
+      stored: writtenEnvironment,
+      legacy: writtenEnvironment,
+      overrides: { clearWindowsEnvironment: async () => { throw new Error('无法确认 Antigravity 的连接设置是否已撤除，请重试') } },
+    })
+    await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow('无法确认 Antigravity 的连接设置是否已撤除，请重试')
+    // The config file no longer points at the relay, so an app opened from the Dock or Start menu stops using it.
+    expect(h.clears).toEqual([writtenEnvironment])
+    expect(h.stored()).toEqual({})
+  })
+
+  it('does not keep the official choice when taking the settings away did not finish', async () => {
+    for (const failure of ['config-file', 'older-version'] as const) {
+      const h = officialHarness({
+        files: [windowsDesktop],
+        source: 'account',
+        stored: writtenEnvironment,
+        legacy: failure === 'older-version' ? writtenEnvironment : {},
+        overrides: failure === 'config-file'
+          ? { clearSettingsFile: async () => { throw new Error('无法读取 Antigravity 的设置') } }
+          : { clearWindowsEnvironment: async () => { throw new Error('无法确认 Antigravity 的连接设置是否已撤除，请重试') } },
+      })
+      await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow()
+      // Writes waiting in the queue saw the official choice while it was being taken away; then it goes back.
+      expect(h.saved).toEqual(['official', 'account'])
+      await expect(h.service.inspect()).resolves.not.toHaveProperty('official')
+    }
+  })
+
+  it('stays on the official account when a repeated switch back cannot finish', async () => {
+    const h = officialHarness({
+      files: [windowsDesktop],
+      source: 'official',
+      stored: writtenEnvironment,
+      overrides: { clearSettingsFile: async () => { throw new Error('无法读取 Antigravity 的设置') } },
+    })
+    await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow('无法读取 Antigravity 的设置')
+    expect(h.saved).toEqual(['official'])
+  })
+
+  it('reports the failed switch, not the failed restore of the earlier choice', async () => {
+    let calls = 0
+    const h = officialHarness({
+      files: [windowsDesktop],
+      source: 'account',
+      stored: writtenEnvironment,
+      overrides: {
+        clearSettingsFile: async () => { throw new Error('无法读取 Antigravity 的设置') },
+        saveAccountSource: async () => {
+          calls += 1
+          if (calls > 1) throw new Error('settings.json is read-only')
+        },
+      },
+    })
+    await expect(h.service.switchSource('official', resolveKey)).rejects.toThrow('无法读取 Antigravity 的设置')
+    expect(h.logs.map((entry) => entry.event)).toContain('antigravity.settings.source-restore-failed')
   })
 
   it('switches to the current account by signing a key and writing it', async () => {

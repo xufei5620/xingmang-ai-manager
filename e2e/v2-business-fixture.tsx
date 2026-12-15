@@ -29,6 +29,8 @@ declare global {
     rerenderFixture: () => void
     // 后台把充值活动撤了：之后读到的充值信息不带折扣，试算按原价。
     endTopupPromotion: () => void
+    // 后台把最低充值额调到 20：之后读到的充值信息按 20 算（M4）。
+    raiseTopupMinimum: () => void
     // 外壳切走 / 切回个人中心（App.tsx 的 active）；不调就不传，同旧夹具。
     setPageActive: (active: boolean) => void
     // 停在充值页时从首页活动卡片又点了一档（App.tsx 的 accountRechargeAmount + accountTabRequest）。
@@ -110,6 +112,8 @@ let storageBackupsCleaned = false
 // 只有带 topupBonus 的用例给「20」这一档配 8 折，其余用例的充值页保持原样。
 let topupPromotionEnded = false
 window.endTopupPromotion = () => { topupPromotionEnded = true }
+let topupMinimumRaised = false
+window.raiseTopupMinimum = () => { topupMinimumRaised = true }
 function topupPromotionRunning(): boolean {
   return query.has('topupBonus') && !topupPromotionEnded
 }
@@ -927,13 +931,17 @@ function hubItems(provider: Parameters<V2Bridge['listProviderExtensions']>[0]) {
         : extra('grok', 'grokMcp')
   return items.filter((item) => !hubRemoved.has(`${provider}:${item.kind}:${item.id}`))
 }
+// claudeMcpUnread：Claude Code 的 ~/.claude.json 读坏了，连接照列、全局那层说不准有没有同名（看加连接时停下）。
+const claudeMcpUnreadScopes: Array<'user' | 'local'> = ['user', 'local']
 // 「插件」页读的列表；listProviderExtensions 先记一笔再交给它，用例数得出读了几次。
 function extensionList(provider: Parameters<V2Bridge['listProviderExtensions']>[0]) {
   return {
     provider,
     checkedAt: time,
     capabilities: {
-      mcp: { list: true, reason: null },
+      mcp: provider === 'claude' && query.has('claudeMcpUnread')
+        ? { list: true, reason: null, unreadScopes: claudeMcpUnreadScopes }
+        : { list: true, reason: null },
       skill: { list: true, reason: null },
       plugin: { list: true, reason: null },
     },
@@ -1261,7 +1269,7 @@ const apiMethods = {
           },
         ],
     // highMinimum：最低充值额比默认那档 10 还高。
-    minTopup: query.has('highMinimum') ? 20 : 1,
+    minTopup: query.has('highMinimum') || topupMinimumRaised ? 20 : 1,
     amountOptions: [10, 20],
     discounts: fixtureTopupDiscounts(),
     topupLink: null,
@@ -1290,6 +1298,8 @@ const apiMethods = {
       await new Promise<void>((resolve) => { heldTopupPayment = resolve })
     }
     if (query.has('fastPayment')) window.emitPaymentWindowTerminal({ status: 'success', tradeNo: 'XM-VISUAL-TOPUP' })
+    // fail=topupPayment：后台没建成这笔充值订单（M3）。
+    if (fail === 'topupPayment') throw new Error('充值服务暂时不可用')
     openPaymentTradeNo = 'XM-VISUAL-TOPUP'
     return { opened: true as const, tradeNo: 'XM-VISUAL-TOPUP' }
   },

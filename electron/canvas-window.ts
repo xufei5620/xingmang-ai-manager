@@ -2037,7 +2037,7 @@ export function createCanvasWindowController(
       minHeight: 620,
       backgroundColor: canvasWindowBackgroundForAppearance(currentAppearance),
       show: false,
-      title: '无限画布 - 星芒AI管理工具',
+      title: '创作工坊 - 星芒AI管理工具',
       icon: path.join(app.getAppPath(), 'assets', 'brand', 'v3', 'app-icon.png'),
       webPreferences: {
         preload: path.join(__dirname, 'canvas-preload.js'),
@@ -2075,7 +2075,7 @@ export function createCanvasWindowController(
     const responsiveness = createWindowResponsivenessGuard({
       prompt: async (signal) => {
         const result = await dialog.showMessageBox(window, {
-          type: 'warning', title: '界面无响应', message: '无限画布暂时无响应。',
+          type: 'warning', title: '界面无响应', message: '创作工坊暂时无响应。',
           detail: '可稍候片刻，画布通常会自动恢复。重新加载仅会重启画布，正在进行的安装、下载和已保存的设置均不受影响，但画布上尚未保存的改动将丢失。',
           buttons: ['继续等待', '重新加载'], defaultId: 0, cancelId: 0, signal,
         })
