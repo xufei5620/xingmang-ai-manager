@@ -3917,6 +3917,27 @@ async function startManagedSwitch(page, { hold = false } = {}) {
   const switched = () => page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'uninstallCli' || entry.method === 'installCli'))
   return { row, switched }
 }
+// 接手 #2375 的 A01：主进程收下了取消、安装却照样做完了。以前先说「已取消安装…未残留文件」，接着又替它同步密钥、写进配置。
+test('an install that finished although its cancel was accepted is reported as installed and left unconfigured', async () => {
+  const page = await open('')
+  try {
+    const row = page.getByTestId('tool-row-grok')
+    await row.getByText('未安装').waitFor()
+    await page.evaluate(() => window.v2Test.holdNextInstall())
+    await page.getByTestId('tool-grok-primary').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
+    const writesBefore = await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureManagedCliKeys').length)
+    await row.getByTestId('tool-grok-cancel').click()
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'cancelCliInstall'))
+    await page.evaluate(() => window.v2Test.releaseInstall())
+    await waitForToast(page, 'Grok CLI 已安装')
+    await row.getByText('v2.0.0', { exact: false }).waitFor()
+    await assertNoToast(page, '已取消安装 Grok CLI，未残留文件')
+    assert.equal(await page.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'configureManagedCliKeys').length), writesBefore)
+    await clean(page)
+  } finally { await page.close() }
+})
+
 test('the uninstall step of a switch to the app cannot be cancelled, and asking again while it runs does not ask twice', async () => {
   const page = await open('cliUpdate=1&nativeInstall=1')
   try {
