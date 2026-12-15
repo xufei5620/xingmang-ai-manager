@@ -343,6 +343,9 @@ export function AccountRecharge({
   applySubscriptionRef.current = applySubscriptionToTools
   const paymentRef = useRef(payment)
   const openingPayment = useRef<AccountPaymentWindowTerminalEvent[] | null>(null)
+  // 「充值」按下以后先问价，问完才可能去开支付窗口（价格有变动的弹确认框，不开）：按钮问价时写「正在确认价格…」，
+  // 真开始开窗了才写「正在打开支付窗口…」（C4-40「问价字」，yoyo 12-14「这些都要放进0.2.27」）。每次按下重新从问价算起。
+  const [topupOpening, setTopupOpening] = useState(false)
   // 窗口关了、主进程还在后台确认的那笔订单号。结果晚到时即使提示已经收起，也要把结果摆出来。
   const followUp = useRef<{ tradeNo: string; kind: PaymentKind; planName: string | null } | null>(null)
   const acceptPaymentTerminal = (event: AccountPaymentWindowTerminalEvent) => {
@@ -474,6 +477,7 @@ export function AccountRecharge({
       planName: null,
     }
     openingPayment.current = []
+    setTopupOpening(true)
     try {
       const result = await api.createAccountTopupPayment({
         amount: targetQuote.amount,
@@ -484,6 +488,7 @@ export function AccountRecharge({
   }
   const quoteTopup = () => {
     const request = quoteRequest.begin()
+    setTopupOpening(false)
     void operation.execute(
       'quote',
       async () => {
@@ -1001,7 +1006,7 @@ export function AccountRecharge({
               onClick={quoteTopup}
               testId="account-recharge-submit"
             >
-              {operation.busy === 'quote' || operation.busy === 'payment' ? '正在打开支付窗口…' : '充值'}
+              {operation.busy === 'payment' || (operation.busy === 'quote' && topupOpening) ? '正在打开支付窗口…' : operation.busy === 'quote' ? '正在确认价格…' : '充值'}
             </Button>
             {info.data?.redemptionEnabled !== false && (
               <button type="button" className="v2-acct-more v2-recharge-redeem-link" onClick={openRedeem} data-testid="account-recharge-redeem-open">

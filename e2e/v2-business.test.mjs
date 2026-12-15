@@ -3766,6 +3766,29 @@ test('the recharge form is locked while the price is being confirmed, so the quo
   }
 })
 
+// 0.2.27 发版前复查 C4-40「问价字」（yoyo 12-14「这些都要放进0.2.27」）：按下「充值」先问价，这时按钮写「正在确认价格…」；
+// 价格没变、真去开支付窗口了才写「正在打开支付窗口…」。以前问价时就写开窗，结果弹的可能是价格确认框。
+test('the recharge button says it is confirming the price first, and opening the payment window only once it does', async () => {
+  const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
+  try {
+    await page.getByRole('button', { name: '到账 $10，实付 10.00', exact: true }).waitFor()
+    await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).click()
+    const submit = page.getByTestId('account-recharge-submit')
+    await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+    await holdTopupQuote(page)
+    assert.equal((await submit.innerText()).trim(), '正在确认价格…')
+
+    await page.evaluate(() => window.topupQuoteHarness.release())
+    await page.waitForFunction(() => JSON.parse(document.documentElement.dataset.calls ?? '[]').some((call) => call.name === 'create-topup-payment'))
+    await page.locator('[data-testid="account-recharge-submit"]', { hasText: '正在打开支付窗口…' }).waitFor()
+
+    await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+    await page.getByText('等待支付结果', { exact: true }).waitFor()
+  } finally {
+    await page.close()
+  }
+})
+
 test('a tier picked on the home activity card while the price is being confirmed drops the stale quote', async () => {
   const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
   try {
