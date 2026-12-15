@@ -138,7 +138,7 @@ describe('exporting right after a reply finished', () => {
 // D41：聊天页藏在设置页后面照样收回复。以前「导入」一点就把聊天页卸下，正在回复、出图的那条被掐断，出图那条可能照样扣了费。
 describe('importing conversations while the chat is replying', () => {
   const tokens: symbol[] = []
-  function busy(label: string, restartWork?: 'chat' | 'video-compose') {
+  function busy(label: string, restartWork?: 'chat' | 'video-compose' | 'video-image') {
     const token = Symbol(label)
     tokens.push(token)
     markBackgroundWork(token, true, restartWork)
@@ -164,11 +164,48 @@ describe('importing conversations while the chat is replying', () => {
     expect(unmountChat).toHaveBeenCalledOnce()
   })
 
+  // B26：分镜页合成视频、出分镜图也在「创作」页上，导入一卸下就断了，合成的白合成，出图的可能照样扣了费。
+  it.each([
+    ['video-compose', '视频正在合成，请待合成结束后再导入。'],
+    ['video-image', '正在生成分镜图片，请待生成结束后再导入。'],
+  ] as const)('refuses while the storyboard is busy with %s, before choosing a file and again right before taking the page down', async (kind, message) => {
+    const files = memoryFiles()
+    const unmountChat = vi.fn()
+    const transfer = createChatTransfer(files.bridge, memoryStorage(), scope, unmountChat)
+    const work = busy(kind, kind)
+    expect(() => transfer.assertChatIdle()).toThrow(message)
+    await expect(transfer.importConversations([conversation('from-old-computer')])).rejects.toThrow(message)
+    // 只带作品的文件也一样：后面「创作」要重新挂一次。
+    await expect(transfer.importConversations([])).rejects.toThrow(message)
+    transfer.reloadCreate()
+    expect(unmountChat).not.toHaveBeenCalled()
+    expect(files.bridge.readAiChatHistory).not.toHaveBeenCalled()
+    expect(files.bridge.writeAiChatHistory).not.toHaveBeenCalled()
+    expect(files.bridge.writeVideoStudioProjects).not.toHaveBeenCalled()
+    markBackgroundWork(work, false)
+    expect(await transfer.importConversations([conversation('from-old-computer')])).toMatchObject({ added: 1 })
+    expect(unmountChat).toHaveBeenCalledOnce()
+    transfer.reloadCreate()
+    expect(unmountChat).toHaveBeenCalledTimes(2)
+  })
+
+  it('checks once more after waiting in the import queue, in case the storyboard started meanwhile', async () => {
+    const files = memoryFiles()
+    const unmountChat = vi.fn()
+    const transfer = createChatTransfer(files.bridge, memoryStorage(), scope, unmountChat)
+    // 设置页选文件、问要不要换设置时，人可能切回分镜页点了合成；导入排在队里还没轮到。
+    const queued = transfer.importConversations([conversation('from-old-computer')])
+    busy('video-compose', 'video-compose')
+    await expect(queued).rejects.toThrow('视频正在合成，请待合成结束后再导入。')
+    expect(unmountChat).not.toHaveBeenCalled()
+    expect(files.bridge.writeAiChatHistory).not.toHaveBeenCalled()
+  })
+
   it('is not held up by other work that the chat page does not do', async () => {
     const files = memoryFiles()
     const transfer = createChatTransfer(files.bridge, memoryStorage(), scope, () => undefined)
     busy('tool-jobs')
-    busy('video-compose', 'video-compose')
+    busy('account-bootstrap')
     expect(() => transfer.assertChatIdle()).not.toThrow()
     expect(await transfer.importConversations([conversation('from-old-computer')])).toEqual({ added: 1, updated: 0, skipped: 0, videosAdded: 0, videosSkipped: 0 })
   })
