@@ -2384,6 +2384,13 @@ describe('renderer-v2 home v4 top cards', () => {
     expect(markup).not.toContain('data-testid="home-low-balance"')
   })
 
+  it('draws no day count from the balance for an account that only spends a subscription it no longer has (S5)', () => {
+    const markup = render({}, undefined, { account, accountScope: scope, balance: balance(21), api: api(14), subscriptionOnly: true })
+    expect(markup).toContain('data-testid="home-balance"><span class="xm-tabular-nums">$21.00</span></strong>')
+    expect(markup).not.toContain('data-testid="home-balance-days"')
+    expect(markup).not.toContain('预计可用 10 天')
+  })
+
   it('keeps the week total but draws no bars for an account that cannot read daily spend', () => {
     const markup = render({}, undefined, { account, accountScope: scope, balance: balance(21), supportsUsageTrend: false, api: api(14, [1, 2, 0, 3, 2, 4, 2]) })
     expect(markup).toContain('<b>$14.00</b>')

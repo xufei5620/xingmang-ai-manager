@@ -208,7 +208,15 @@ jobs:
           # rather than raising the number.
           #
           # The two e2e suites load vite.config.ts with a cacheDir of their
-          # own and run on their own runner.
+          # own and run on runners of their own, cut in two on 2026-12-15.
+          # v2-business.test.mjs is nearly all of their time (202 of 208 tests,
+          # 492 of 504 seconds on main 254300b's run 49543704104) and gains
+          # tests the way app-check does, so it deals its tests to both halves
+          # through e2e/shard-tests.mjs; v2-local-avatar's dozen seconds go
+          # whole to the half that would otherwise run short. Whole, the suite
+          # had reached 8.4 minutes of its 10, and #2449 ran out the 10 after
+          # 200 tests with every one of them passing. When a half nears 10,
+          # deal to a third rather than raising the number.
           - shard: renderer-v2-browser-1
             command: npm run test:v2:browser:fixture:1
             timeout: 18
@@ -218,8 +226,11 @@ jobs:
           - shard: renderer-v2-browser-3
             command: npm run test:v2:browser:fixture:3
             timeout: 18
-          - shard: renderer-v2-e2e
-            command: npm run test:v2:browser:e2e
+          - shard: renderer-v2-e2e-1
+            command: npm run test:v2:browser:e2e:1
+            timeout: 10
+          - shard: renderer-v2-e2e-2
+            command: npm run test:v2:browser:e2e:2
             timeout: 10
     name: windows-test (${{ matrix.shard }})
     steps:

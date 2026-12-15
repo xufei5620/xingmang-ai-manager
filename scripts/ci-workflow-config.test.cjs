@@ -421,17 +421,16 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
   assert.equal(scripts['test:vitest:5'], 'npm run test:vitest -- --shard=5/5')
 
   // quality.yml runs test:v2:browser whole nowhere (the release gates run it
-  // whole after npm test). The two suites that bring a Vite cacheDir of their own get a
-  // runner of their own; the configFile:false browser-checks are
-  // test:v2:browser:fixture, which Windows and Linux each cut into numbered
-  // shares of their own below.
+  // whole after npm test). The two suites that bring a Vite cacheDir of their own get
+  // runners of their own; the configFile:false browser-checks are
+  // test:v2:browser:fixture. Windows cuts both into numbered shares, and Linux
+  // cuts the fixture half into shares of its own, below.
   const suites = (script) => scripts[script].split(/\s+/).filter((token) => /\.mjs$/.test(token))
   for (const script of ['test:v2:browser', 'test:v2:browser:fixture', 'test:v2:browser:e2e']) {
     assert.match(scripts[script], /^node --test --test-concurrency=1 /, `${script} must stay serialised`)
     assert.ok(suites(script).length > 0, `${script} must still name its suites`)
   }
-  assert.ok(shardCommands.includes('npm run test:v2:browser:e2e'), 'the matrix must dispatch test:v2:browser:e2e')
-  for (const whole of ['npm run test:v2:browser', 'npm run test:v2:browser:fixture']) {
+  for (const whole of ['npm run test:v2:browser', 'npm run test:v2:browser:fixture', 'npm run test:v2:browser:e2e']) {
     assert.ok(!shardCommands.includes(whole), `${whole} must not also run whole on Windows`)
   }
   const whole = suites('test:v2:browser')
@@ -443,22 +442,29 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
       `${file} may only leave the fixture runners because it brings its own Vite cacheDir`)
   }
 
-  // The Windows fixture shares. app-check.mjs alone is two thirds of the
-  // fixture time, so it deals its tests to every share through
-  // e2e/shard-tests.mjs and runs in all of them; every other file runs in
-  // exactly one. Each runner names its own share, and every share must be
-  // dispatched, or the tests dealt to a missing one would run nowhere.
-  const fixtureShards = Object.keys(scripts)
-    .filter((name) => /^test:v2:browser:fixture:\d+$/.test(name))
+  // app-check.mjs alone is two thirds of the fixture time, and
+  // v2-business.test.mjs nearly all of the e2e time, so each deals its tests
+  // to every share of its runners through e2e/shard-tests.mjs and runs in all
+  // of them; every other file runs in exactly one. Each runner names its own
+  // share, and every share must be dispatched, or the tests dealt to a missing
+  // one would run nowhere.
+  const numberedShares = (pattern) => Object.keys(scripts)
+    .filter((name) => pattern.test(name))
     .sort((left, right) => Number(left.split(':').at(-1)) - Number(right.split(':').at(-1)))
+  const fixtureShards = numberedShares(/^test:v2:browser:fixture:\d+$/)
   assert.ok(fixtureShards.length >= 2, 'the fixture browser-checks must be cut into at least two Windows runners')
-  const dealtImport = /import \{ test \} from '(?:\.\.\/)+e2e\/shard-tests\.mjs'/
-  const dealt = fixture.filter((file) => dealtImport.test(fs.readFileSync(path.join(root, file), 'utf8')))
+  const e2eShards = numberedShares(/^test:v2:browser:e2e:\d+$/)
+  assert.ok(e2eShards.length >= 2, 'the e2e suites must be cut into at least two Windows runners')
+  const dealtImport = /import \{ test \} from '(?:(?:\.\.\/)+e2e\/|\.\/)shard-tests\.mjs'/
+  const dealtOf = (files) => files.filter((file) => dealtImport.test(fs.readFileSync(path.join(root, file), 'utf8')))
+  const dealt = dealtOf(fixture)
+  const e2eDealt = dealtOf(e2e)
   assert.ok(dealt.includes('src/renderer-v2/testing/app-check.mjs'), 'app-check.mjs must deal its tests across the fixture runners')
+  assert.ok(e2eDealt.includes('e2e/v2-business.test.mjs'), 'v2-business.test.mjs must deal its tests across the e2e runners')
   // Only hooks may come from node:test in a dealt file: test, it, describe or a
   // default import would register tests past the deal, in every half.
   const hooks = ['before', 'after', 'beforeEach', 'afterEach', 'mock']
-  for (const file of dealt) {
+  for (const file of [...dealt, ...e2eDealt]) {
     const source = fs.readFileSync(path.join(root, file), 'utf8')
     for (const { index } of source.matchAll(/\bfrom\s+'node:test'/g)) {
       const clause = source.slice(source.lastIndexOf('import', index) + 'import'.length, index).trim()
@@ -469,32 +475,34 @@ test('splitting the Windows job did not drop a suite it used to run', () => {
   }
   // A file listed twice in one share still runs there once (node --test drops
   // the repeat), so each share counts once per file. The Linux job deals the
-  // same files into shares of its own, cut by Linux's timings, under the same
-  // rules.
-  function assertFixtureShares(prefix, names, dispatched, where) {
+  // same fixture files into shares of its own, cut by Linux's timings, under
+  // the same rules.
+  function assertShares({ prefix, names, dispatched, platform, kind, whole: wholeScript, dealt: dealtFiles }) {
     const count = names.length
-    const placed = new Map(fixture.map((file) => [file, 0]))
+    const placed = new Map(suites(wholeScript).map((file) => [file, 0]))
     names.forEach((name, index) => {
-      assert.equal(name, `${prefix}${index + 1}`, `${where} fixture shares must be numbered from 1 without gaps`)
-      assert.ok(dispatched.includes(`npm run ${name}`), `${where} must dispatch ${name}`)
+      assert.equal(name, `${prefix}${index + 1}`, `${platform} ${kind} shares must be numbered from 1 without gaps`)
+      assert.ok(dispatched.includes(`npm run ${name}`), `${platform} must dispatch ${name}`)
       assert.ok(scripts[name].startsWith(`cross-env XINGMANG_TEST_SHARD=${index + 1}/${count} node --test --test-concurrency=1 `),
         `${name} must stay serialised and select share ${index + 1} of ${count}`)
       for (const file of new Set(suites(name))) {
-        assert.ok(placed.has(file), `${name} runs ${file}, which test:v2:browser:fixture does not`)
+        assert.ok(placed.has(file), `${name} runs ${file}, which ${wholeScript} does not`)
         placed.set(file, placed.get(file) + 1)
       }
     })
     for (const [file, runs] of placed) {
-      assert.equal(runs, dealt.includes(file) ? count : 1,
-        dealt.includes(file) ? `${file} deals its tests, so every ${where} fixture share must run it` : `${file} must run in exactly one ${where} fixture share`)
+      assert.equal(runs, dealtFiles.includes(file) ? count : 1,
+        dealtFiles.includes(file) ? `${file} deals its tests, so every ${platform} ${kind} share must run it` : `${file} must run in exactly one ${platform} ${kind} share`)
     }
   }
-  assertFixtureShares('test:v2:browser:fixture:', fixtureShards, shardCommands, 'Windows')
-  const linuxShares = Object.keys(scripts)
-    .filter((name) => /^test:v2:browser:fixture:linux:\d+$/.test(name))
-    .sort((left, right) => Number(left.split(':').at(-1)) - Number(right.split(':').at(-1)))
+  assertShares({ prefix: 'test:v2:browser:fixture:', names: fixtureShards, dispatched: shardCommands,
+    platform: 'Windows', kind: 'fixture', whole: 'test:v2:browser:fixture', dealt })
+  assertShares({ prefix: 'test:v2:browser:e2e:', names: e2eShards, dispatched: shardCommands,
+    platform: 'Windows', kind: 'e2e', whole: 'test:v2:browser:e2e', dealt: e2eDealt })
+  const linuxShares = numberedShares(/^test:v2:browser:fixture:linux:\d+$/)
   assert.ok(linuxShares.length >= 2, 'the Linux fixture browser job must be cut into at least two runners')
-  assertFixtureShares('test:v2:browser:fixture:linux:', linuxShares, linuxFixtureShardCommands(), 'Linux')
+  assertShares({ prefix: 'test:v2:browser:fixture:linux:', names: linuxShares, dispatched: linuxFixtureShardCommands(),
+    platform: 'Linux', kind: 'fixture', whole: 'test:v2:browser:fixture', dealt })
   assert.equal(linuxFixtureShardCommands().length, linuxShares.length, 'the Linux matrix must dispatch each of its shares once')
 
   // T-B6: the matrix has to cover exactly the leaves `npm test` runs, so a
