@@ -2587,6 +2587,72 @@ test('a pasted provider config fills the custom connection and carries its heade
   }
 })
 
+// #2375 B20（yoyo 12-15 回「全部按照推荐」）：粘贴的一段里有几条，先选带登录信息的、再改选不带的，
+// 上一条的登录信息不能跟着写进这一条。
+test('switching to another pasted connection drops the login details the previous one brought', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    await dialog.getByTestId('mcp-form-tools-codex').click()
+    await dialog.getByTestId('mcp-paste').fill([
+      '[mcp_servers.docs]', 'url = "https://docs.example.test/mcp"', 'bearer_token_env_var = "DOCS_TOKEN"', '',
+      '[mcp_servers.plain]', 'url = "https://plain.example.test/mcp"', '',
+    ].join('\n'))
+    await dialog.getByText('已识别：网络服务「docs」', { exact: true }).waitFor()
+    await dialog.getByText('高级认证设置', { exact: true }).click()
+    const login = dialog.getByLabel('登录信息的名称', { exact: true })
+    assert.equal(await login.inputValue(), 'DOCS_TOKEN')
+    await dialog.getByTestId('mcp-paste-choice').selectOption('1')
+    await dialog.getByText('已识别：网络服务「plain」', { exact: true }).waitFor()
+    assert.equal(await login.inputValue(), '')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await page.getByText('已添加「plain」，给 Claude Code、Codex CLI 使用，下次打开工具时生效', { exact: true }).waitFor()
+    assert.deepEqual((await callsNamed(page, 'add-mcp')).map((call) => call.args), [
+      { name: 'plain', type: 'http', url: 'https://plain.example.test/mcp' },
+    ])
+  } finally {
+    await page.close()
+  }
+})
+
+// #2375 R6：改选到一条加不了的（旧版 SSE），或者换成一段认不出的，上一条填进去的撤掉，点「添加」不会把上一条加进去。
+test('switching to a pasted connection that cannot be added clears what the previous one filled in', async () => {
+  const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk')
+  try {
+    await hubCatalogReady(page)
+    await openHubAdd(page, 'mcp')
+    const dialog = page.getByRole('dialog', { name: '自定义连接', exact: true })
+    const paste = dialog.getByTestId('mcp-paste')
+    await paste.fill(JSON.stringify({
+      mcpServers: {
+        docs: { type: 'http', url: 'https://docs.example.test/mcp', headers: { Authorization: 'Bearer sk-docs' } },
+        legacy: { type: 'sse', url: 'https://legacy.example.test/sse' },
+      },
+    }))
+    await dialog.getByText('已识别：网络服务「docs」', { exact: true }).waitFor()
+    await dialog.getByTestId('mcp-paste-choice').selectOption('1')
+    await dialog.getByText('「legacy」无法添加', { exact: true }).waitFor()
+    assert.equal(await dialog.getByTestId('mcp-name').inputValue(), '')
+    assert.equal(await dialog.getByTestId('mcp-source').inputValue(), '')
+    assert.equal(await dialog.getByTestId('mcp-headers').inputValue(), '')
+    await dialog.getByTestId('mcp-form-submit').click()
+    await dialog.getByText('请为此连接命名', { exact: true }).waitFor()
+
+    await dialog.getByTestId('mcp-paste-choice').selectOption('0')
+    assert.equal(await dialog.getByTestId('mcp-source').inputValue(), 'https://docs.example.test/mcp')
+    await paste.fill('随便写的一句话')
+    await dialog.getByTestId('mcp-paste-result').getByText('无法识别此配置', { exact: true }).waitFor()
+    assert.equal(await dialog.getByTestId('mcp-name').inputValue(), '')
+    assert.equal(await dialog.getByTestId('mcp-source').inputValue(), '')
+    assert.equal((await callsNamed(page, 'extension')).length, 0)
+    assert.equal((await callsNamed(page, 'add-mcp')).length, 0)
+  } finally {
+    await page.close()
+  }
+})
+
 test('a custom connection leaves alone a same-named one another picked tool already has', async () => {
   const page = await fixture('page=extensions&installedProviders=claude,codex&extensionOk&codexMcp=github')
   try {
