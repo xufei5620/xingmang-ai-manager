@@ -477,6 +477,33 @@ test('a never-configured client installed while signed in connects itself once w
   } finally { await page.close() }
 })
 
+// B11：顶部搜索的「安装 X」跟首页那张卡的主按钮走同一条路。以前没装的 WorkBuddy 也列「安装 WorkBuddy」，
+// Mac 上星芒装不了的 Claude Desktop 也直接叫主进程安装，点了只回一句「当前系统不支持一键安装」。
+test('the top search only offers installing a desktop client the way its home card does', async () => {
+  const windows = await open('')
+  try {
+    await windows.getByTestId('tool-workbuddy-primary').waitFor()
+    await windows.keyboard.press('Control+k')
+    const box = windows.getByRole('searchbox', { name: '搜索或跳转' })
+    await box.fill('安装')
+    await windows.getByTestId('command-result-tool:installTool:claudeDesktop').waitFor()
+    assert.equal(await windows.getByTestId('command-result-tool:installTool:workbuddy').count(), 0)
+    await windows.getByTestId('command-result-tool:installTool:claudeDesktop').click()
+    await expect.poll(() => windows.evaluate(() => window.v2Test.calls.filter((entry) => entry.method === 'installExternalClient').map((entry) => entry.args[0]))).toEqual(['claudeDesktop'])
+    await clean(windows)
+  } finally { await windows.close() }
+  const mac = await open('os=mac&externalUnsupported=claudeDesktop')
+  try {
+    await expect(mac.getByTestId('tool-claudeDesktop-primary')).toHaveText('安装指南')
+    await mac.keyboard.press('Control+k')
+    await mac.getByRole('searchbox', { name: '搜索或跳转' }).fill('Claude Desktop')
+    await mac.getByTestId('command-result-tool:installTool:claudeDesktop').click()
+    await expect(mac.getByTestId('page-tutorial').getByTestId('tutorial-article').getByRole('heading', { level: 2 })).toHaveText('Mac 上装桌面端')
+    assert.equal(await mac.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'installExternalClient')), false)
+    await clean(mac)
+  } finally { await mac.close() }
+})
+
 // yoyo 2026-11-18「改」「下线」「留着」：WorkBuddy 星芒不装也不给下载，没装时卡片说装好后会自动连上、按钮是「重新检测」；
 // 客户自己装好以后点一下（或开机检测）认出来，就替他连一次，角落说去它那里选哪个型号。每个账号每份安装只试一次。
 test('a WorkBuddy the customer installed themselves connects itself once it is detected', async () => {

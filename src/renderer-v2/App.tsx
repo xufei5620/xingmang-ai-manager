@@ -20,7 +20,7 @@ import { OfficialQuotaDialog } from './features/tools/OfficialQuotaDialog'
 import { Home, homeWalletEmpty } from './features/tools/Home'
 import { rescanFingerprint } from './features/tools/rescan-change'
 import { workspaceChoiceChanged } from './features/tools/recent-workspaces'
-import { externalCcSwitchKeptExpired, externalClientReady, presentExternalClients, readExternalCcSwitchKept, visibleExternalClients, writeExternalCcSwitchKept } from './features/tools/external-model'
+import { externalCcSwitchKeptExpired, externalClientReady, externalPaletteInstall, presentExternalClients, readExternalCcSwitchKept, visibleExternalClients, writeExternalCcSwitchKept } from './features/tools/external-model'
 import { getSourceMarkerStorage } from './features/tools/source-marker'
 import { presentAntigravity } from './features/tools/antigravity'
 import { installedToolCount } from './features/tools/installed-count'
@@ -36,7 +36,7 @@ import { ManualUninstallDialog } from './features/tools/ManualUninstall'
 import { CcSwitchExitFirstDialog, CcSwitchRestoredDialog, needsCcSwitchExitFirst } from './features/tools/cc-switch-restore'
 import { operationFailureFrom, dollars, userFacingErrorMessage } from './business-common'
 import { rewriteKeyAction, operationTargetOf } from './operation-error'
-import { autoUpdateBubbleBody, settingsItemAvailable, updateBubbleTitle, updateFailureLabel, updateInstallActionLabel, updateSidebarEntry, updatesTutorialTopic, type SettingsItem } from './registry/business'
+import { autoUpdateBubbleBody, macDesktopTutorialTopic, settingsItemAvailable, updateBubbleTitle, updateFailureLabel, updateInstallActionLabel, updateSidebarEntry, updatesTutorialTopic, type SettingsItem } from './registry/business'
 import { homeToolOrder, tools } from './registry/tools'
 import { activeProviderIds } from '../../electron/catalog'
 import { clientConnections } from './registry/clients'
@@ -436,6 +436,8 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     const cli = presentedTools.find((tool) => tool.id === id)
     if (cli) return [{ id, name: tools.find((tool) => tool.id === id)?.name ?? cli.name, installed: cli.status.installed }]
     const client = shownClients.find((tool) => tool.tool === id)
+    // 没装的客户端只在首页那颗主按钮有去处时才列「安装」（B11）。
+    if (client && !client.installed && !externalPaletteInstall(client, toolbox.snapshot?.platform.isMac === true)) return []
     if (client) return [{ id, name: clientConnections.find((tool) => tool.id === id)?.name ?? id, installed: client.installed }]
     const antigravityCard = antigravityTools.find((card) => card.id === id)
     return antigravityCard ? [{ id, name: antigravityCard.name, installed: antigravityCard.installed, configurable: false }] : []
@@ -643,8 +645,14 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
               navigate('home')
               if (isToolId(id)) { installFromHome(id); return }
               if (id === 'antigravity' || id === 'antigravityCli') { void perform(id === 'antigravityCli' ? '安装工具' : '安装客户端', () => installAntigravity(id === 'antigravityCli' ? 'cli' : 'desktop')); return }
-              const client = clientConnections.find((tool) => tool.id === id)
-              if (client) void perform('安装客户端', () => installExternal(client.id))
+              const client = shownClients.find((tool) => tool.tool === id)
+              // 跟首页那张卡的主按钮一样：Mac 上星芒装不了的去教程，Windows 上一键装不了的打开官网下载页（B11）。
+              const way = client ? externalPaletteInstall(client, toolbox.snapshot?.platform.isMac === true) : null
+              if (!client || !way) return
+              const url = client.officialDownloadUrl
+              if (way === 'tutorial') navigate('tutorial', macDesktopTutorialTopic)
+              else if (way === 'download' && url) void perform('打开下载页', () => app.openExternal(url))
+              else if (way === 'install') void perform('安装客户端', () => installExternal(client.tool))
             },
             configureTool: (id: string) => {
               if (isToolId(id)) { openToolConfig(id); return }
