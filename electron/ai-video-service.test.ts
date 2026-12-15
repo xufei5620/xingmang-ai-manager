@@ -284,6 +284,81 @@ describe('createAiVideoService', () => {
     expect(vi.mocked(fetchImpl).mock.calls.some(([input]) => String(input).includes('127.0.0.1'))).toBe(false)
   })
 
+  it.each([
+    ['refuses it (403, an expired signature)', () => jsonResponse({ error: { message: 'Request has expired' } }, 403)],
+    ['cannot be reached', () => { throw new TypeError('fetch failed') }],
+    ['hands back something that is not the clip', () => new Response('<html>blocked</html>', { headers: { 'Content-Type': 'text/html' } })],
+  ])('fetches a paid clip through the relay when its signed URL %s (C4-29)', async (_label, signedAnswer) => {
+    const signedUrl = 'https://storage.example.com/videos/video_retry.mp4?X-Amz-Signature=test'
+    const fetchImpl = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST') return jsonResponse({ id: 'video_retry', status: 'queued' })
+      if (url === signedUrl) return signedAnswer()
+      if (url.endsWith('/content')) return mp4Response()
+      return jsonResponse({ id: 'video_retry', status: 'completed', url: signedUrl, content_type: 'video/mp4' })
+    }) as unknown as typeof fetch
+    const { service, assets, tasks } = setup(fetchImpl)
+
+    await expect(service.generate(41, {
+      requestId: 'signed-retry', group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5',
+    })).resolves.toMatchObject({ taskId: 'video_retry' })
+    const calls = vi.mocked(fetchImpl).mock.calls
+    const signedCall = calls.find(([input]) => String(input) === signedUrl)
+    const contentCall = calls.find(([input]) => String(input).endsWith('/content'))
+    expect(signedCall?.[1]?.headers).not.toHaveProperty('Authorization')
+    expect(contentCall?.[1]?.headers).toMatchObject({ Authorization: 'Bearer sk-secret-never-return' })
+    expect(calls.findIndex(([input]) => String(input) === signedUrl)).toBeLessThan(calls.findIndex(([input]) => String(input).endsWith('/content')))
+    expect(assets.storeMp4).toHaveBeenCalledOnce()
+    expect(tasks.finish).toHaveBeenCalledOnce()
+  })
+
+  it('reports the relay\'s reason and keeps the task when neither the signed URL nor the relay delivers', async () => {
+    const signedUrl = 'https://storage.example.com/videos/video_both.mp4?X-Amz-Signature=test'
+    const fetchImpl = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST') return jsonResponse({ id: 'video_both', status: 'queued' })
+      if (url === signedUrl) return jsonResponse({}, 403)
+      if (url.endsWith('/content')) return jsonResponse({ error: { message: 'upstream unavailable' } }, 503)
+      return jsonResponse({ id: 'video_both', status: 'completed', url: signedUrl })
+    }) as unknown as typeof fetch
+    const { service, assets, tasks } = setup(fetchImpl)
+
+    await expect(service.generate(41, {
+      requestId: 'signed-both', group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5',
+    })).rejects.toThrow('视频服务暂时不可用')
+    expect(assets.storeMp4).not.toHaveBeenCalled()
+    // The paid task stays on record, so the next launch tries again instead of anyone paying twice.
+    expect(tasks.finish).not.toHaveBeenCalled()
+    expect(tasks.remove).not.toHaveBeenCalled()
+  })
+
+  it('does not go on to the relay once the person stops the wait during the signed download', async () => {
+    const signedUrl = 'https://storage.example.com/videos/video_stop.mp4?X-Amz-Signature=test'
+    let signedStarted!: () => void
+    const started = new Promise<void>((resolve) => { signedStarted = resolve })
+    const fetchImpl = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST') return jsonResponse({ id: 'video_stop', status: 'queued' })
+      if (url === signedUrl) {
+        signedStarted()
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+        })
+      }
+      if (url.endsWith('/content')) return mp4Response()
+      return jsonResponse({ id: 'video_stop', status: 'completed', url: signedUrl })
+    }) as unknown as typeof fetch
+    const { service } = setup(fetchImpl)
+
+    const generation = service.generate(41, {
+      requestId: 'signed-stop', group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5',
+    })
+    await started
+    service.cancel(41, 'signed-stop')
+    await expect(generation).rejects.toThrow('已停止等待')
+    expect(vi.mocked(fetchImpl).mock.calls.some(([input]) => String(input).endsWith('/content'))).toBe(false)
+  })
+
   it('follows a bounded HTTPS content redirect without forwarding the API key', async () => {
     const contentUrl = 'https://xm.solov.cc/v1/videos/video_redirect/content'
     const storageUrl = 'https://storage.example.com/videos/video_redirect.mp4?sig=test'

@@ -624,46 +624,58 @@ export function createAiVideoService(options: {
     // treated like an expired one: the relay's own content endpoint still
     // delivers the clip, so the user loses nothing.
     const urlUsable = Boolean(signedUrl && signedUrlFresh && await raceAbort(downloadHostAllowed(signedUrl), signal))
-    const downloadUrl = urlUsable && signedUrl
-      ? signedUrl
-      : new URL(`${AI_CHAT_ENDPOINTS.videos}/${encodeURIComponent(task.taskId)}/content`, baseUrl)
-    const { contentType, bytes } = await fetchAndRead(downloadUrl, {
-      method: 'GET',
-      headers: {
-        Accept: 'video/mp4',
-        // TOS signed URLs authenticate via their query string. Never leak the API key there.
-        ...(urlUsable ? {} : { Authorization: `Bearer ${apiKey}` }),
-      },
-    }, signal, async (response, guard) => {
-      if (!response.ok) {
-        const payload = await responseJson(response, { signal: guard.signal }).catch((error: unknown) => {
-          if (guard.signal.aborted) throw error
-          return {}
-        })
-        throw videoRequestFailure(response.status, errorDetail(payload), response.headers.get('retry-after'))
+    const relayContentUrl = new URL(`${AI_CHAT_ENDPOINTS.videos}/${encodeURIComponent(task.taskId)}/content`, baseUrl)
+    async function fetchVerified(downloadUrl: URL, signed: boolean): Promise<Buffer> {
+      const { contentType, bytes } = await fetchAndRead(downloadUrl, {
+        method: 'GET',
+        headers: {
+          Accept: 'video/mp4',
+          // TOS signed URLs authenticate via their query string. Never leak the API key there.
+          ...(signed ? {} : { Authorization: `Bearer ${apiKey}` }),
+        },
+      }, signal, async (response, guard) => {
+        if (!response.ok) {
+          const payload = await responseJson(response, { signal: guard.signal }).catch((error: unknown) => {
+            if (guard.signal.aborted) throw error
+            return {}
+          })
+          throw videoRequestFailure(response.status, errorDetail(payload), response.headers.get('retry-after'))
+        }
+        const declaredType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
+        if (declaredType && declaredType !== 'video/mp4' && declaredType !== 'application/octet-stream') {
+          await response.body?.cancel().catch(() => undefined)
+          throw new Error('视频下载响应类型不受支持')
+        }
+        return { contentType: declaredType, bytes: await readBoundedBytes(response, MAXIMUM_VIDEO_BYTES, '视频文件', guard) }
+      }, downloadUrl.origin === baseUrl.origin && !signed)
+      if (descriptor.contentType) {
+        const expectedType = descriptor.contentType.split(';', 1)[0].trim().toLowerCase()
+        if (expectedType !== 'video/mp4' && expectedType !== 'application/octet-stream') throw new Error('视频文件类型不受支持')
+        if (contentType && contentType !== expectedType) throw new Error('视频下载响应类型与任务不匹配')
       }
-      const declaredType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
-      if (declaredType && declaredType !== 'video/mp4' && declaredType !== 'application/octet-stream') {
-        await response.body?.cancel().catch(() => undefined)
-        throw new Error('视频下载响应类型不受支持')
+      if (descriptor.sizeBytes !== undefined
+        && (!Number.isSafeInteger(descriptor.sizeBytes) || descriptor.sizeBytes < 1 || bytes.byteLength !== descriptor.sizeBytes)) {
+        throw new Error('视频文件大小校验失败')
       }
-      return { contentType: declaredType, bytes: await readBoundedBytes(response, MAXIMUM_VIDEO_BYTES, '视频文件', guard) }
-    }, downloadUrl.origin === baseUrl.origin && !urlUsable)
-    if (descriptor.contentType) {
-      const expectedType = descriptor.contentType.split(';', 1)[0].trim().toLowerCase()
-      if (expectedType !== 'video/mp4' && expectedType !== 'application/octet-stream') throw new Error('视频文件类型不受支持')
-      if (contentType && contentType !== expectedType) throw new Error('视频下载响应类型与任务不匹配')
+      if (descriptor.sha256 !== undefined) {
+        if (!/^[a-f0-9]{64}$/i.test(descriptor.sha256)
+          || createHash('sha256').update(bytes).digest('hex').toLowerCase() !== descriptor.sha256.toLowerCase()) {
+          throw new Error('视频文件完整性校验失败')
+        }
+      }
+      return bytes
     }
-    if (descriptor.sizeBytes !== undefined
-      && (!Number.isSafeInteger(descriptor.sizeBytes) || descriptor.sizeBytes < 1 || bytes.byteLength !== descriptor.sizeBytes)) {
-      throw new Error('视频文件大小校验失败')
-    }
-    if (descriptor.sha256 !== undefined) {
-      if (!/^[a-f0-9]{64}$/i.test(descriptor.sha256)
-        || createHash('sha256').update(bytes).digest('hex').toLowerCase() !== descriptor.sha256.toLowerCase()) {
-        throw new Error('视频文件完整性校验失败')
+    async function fetchFromSignedThenRelay(url: URL): Promise<Buffer> {
+      try {
+        return await fetchVerified(url, true)
+      } catch (error) {
+        if (signal.aborted) throw error
+        // 签名地址下不动（存储那边连不上、拒了、超时、交来的文件对不上）：中转自己的下载口还能把同一段视频交出来，
+        // 这一单已经付过钱，不能就此作罢、等下次启动再试（0.2.27 复查 C4-29）。中转那边也没下下来才报它的原因。
+        return fetchVerified(relayContentUrl, false)
       }
     }
+    const bytes = urlUsable && signedUrl ? await fetchFromSignedThenRelay(signedUrl) : await fetchVerified(relayContentUrl, false)
     await progress?.onStage('saving')
     let asset: AiStoredVideoAsset
     try {
