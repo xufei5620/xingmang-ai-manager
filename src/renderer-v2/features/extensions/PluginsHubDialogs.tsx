@@ -107,7 +107,7 @@ export function HubToolPicker({
                 </span>
               </button>
               {state.state === 'tool-missing' && onOpenHome && (
-                <Button size="sm" icon={Download} onClick={onOpenHome} testId={`${testId}-${id}-home`}>
+                <Button size="sm" icon={Download} disabled={disabled} onClick={onOpenHome} testId={`${testId}-${id}-home`}>
                   前往首页安装
                 </Button>
               )}
@@ -347,9 +347,11 @@ export function HubInstallDialog({
         selected={selected}
         disabled={Boolean(operation.busy)}
         onToggle={(id) => setSelected((current) => (current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id]))}
+        // 装到一半去首页等于把这个框关掉：跟「取消」一样等这一步做完（C4-43）。
         onOpenHome={
           onOpenHome
             ? () => {
+                if (operation.busy) return
                 onClose()
                 onOpenHome()
               }
