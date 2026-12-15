@@ -2492,6 +2492,36 @@ describe('codex-remote-service turns', () => {
       expect(codex.requests('turn/start')).toHaveLength(1)
     })
 
+    // #2375 R4：回答头一次还在发（平台那头慢）时手机发「重试」，原来看不到这条回答、当成没做完，Codex 又做一遍、再扣一次钱。
+    it('does not run the task again when retry arrives while the answer is still on its way the first time', async () => {
+      const s = await setup()
+      const channel = await enabledAndPaired(s)
+      const codex = await prompted(s, channel, '跑一下测试')
+      let release!: () => void
+      channel.holds.push(new Promise((resolve) => { release = resolve }))
+      codex.notify('item/completed', { threadId: 'th-1', turnId: 'tu-1', item: { type: 'agentMessage', id: 'a1', text: '测试都过了。', phase: 'final_answer' } })
+      codex.notify('turn/completed', { threadId: 'th-1', turn: { id: 'tu-1', status: 'completed' } })
+      await vi.waitFor(async () => expect((await s.service.snapshot()).task).toBe('idle'))
+      // 「重试」记下消息编号（YR-2）以后才放行那条回答：它确实是在回答还没送到时到的。
+      const updateSettings = s.store.updateSettings.bind(s.store)
+      vi.spyOn(s.store, 'updateSettings').mockImplementationOnce(async (mutate) => {
+        const settings = await updateSettings(mutate)
+        setTimeout(() => release(), 0)
+        return settings
+      })
+      channel.handlers?.onInbound(text(alice, '重试'))
+      await channel.sentUntil(() => channel.texts().some((entry) => entry === retryNote || entry.startsWith('重新发送上一条')))
+      expect(channel.texts().some((entry) => entry.startsWith('重新发送上一条'))).toBe(false)
+      expect(channel.texts().at(-1)).toBe(retryNote)
+      expect(channel.texts().filter((entry) => entry.startsWith('测试都过了。'))).toHaveLength(1)
+      expect(codex.requests('turn/start')).toHaveLength(1)
+      expect(channel.texts().some((entry) => entry.startsWith(resentPrefix))).toBe(false)
+
+      // 再发一次「重试」照常重做。
+      channel.handlers?.onInbound(text(alice, '重试'))
+      await codex.requestedUntil('turn/start', 2)
+    })
+
     it('keeps the answer when sending it again fails too, and tries once more on the next message', async () => {
       const s = await setup()
       const channel = await enabledAndPaired(s)
