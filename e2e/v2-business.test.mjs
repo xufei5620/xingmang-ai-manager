@@ -5217,6 +5217,34 @@ test('an entry opens to where it is installed and what it does, and comes out of
   }
 })
 
+// 0.2.27 发版前复查 C4-42：「从所有工具里移除」没卸掉的那一家，原因写在那一行下面；跟页头红字一样只说上一次，
+// 再打开对话框、开始下一件事就清掉，不再一直挂着。
+test('a failed remove-all keeps its reason under that row only until the next action', async () => {
+  const page = await fixture(hub)
+  try {
+    await page.getByTestId('hub-installed').getByRole('button', { name: /本地文件/ }).click()
+    const detail = page.getByTestId('hub-detail')
+    const confirm = page.getByRole('dialog', { name: '从所有工具里移除「本地文件」？', exact: true })
+    const reason = detail.getByTestId('hub-where-claude').locator('.v2-hub-where-error')
+    await detail.getByTestId('hub-remove-all').click()
+    await confirm.getByTestId('hub-remove-confirm').click()
+    await expect(reason).toHaveText('扩展操作失败，已有配置保留')
+    // 再点「从所有工具里移除」又取消：上一次那句已经清掉。
+    await detail.getByTestId('hub-remove-all').click()
+    await confirm.getByRole('button', { name: '取消', exact: true }).click()
+    await confirm.waitFor({ state: 'detached' })
+    assert.equal(await reason.count(), 0)
+    // 再移除失败一次，接着去停用它：这一下一开始，上一次移除留下的那句就撤掉。
+    await detail.getByTestId('hub-remove-all').click()
+    await confirm.getByTestId('hub-remove-confirm').click()
+    await expect(reason).toHaveText('扩展操作失败，已有配置保留')
+    await detail.getByTestId('hub-toggle-claude').getByRole('switch').click()
+    await page.waitForFunction(() => document.querySelector('[data-testid="hub-where-claude"] .v2-hub-where-error') === null)
+  } finally {
+    await page.close()
+  }
+})
+
 test('the plugins page searches across groups, filters by family and says when nothing matches', async () => {
   const page = await fixture(hub)
   try {
