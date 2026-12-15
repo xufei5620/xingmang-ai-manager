@@ -4,7 +4,7 @@ import path from 'node:path'
 import { discardResponseBody } from './bounded-response'
 import { readBoundedUtf8File } from './bounded-file'
 import { downloadDesktopBucketPackage, type DesktopBucketOptions } from './desktop-package-bucket'
-import { downloadWithResume, DownloadStalledError, verifyDownloadedFile, type ResumableDownloadOptions } from './download-retry'
+import { createDownloadDeadline, downloadWithResume, DownloadStalledError, verifyDownloadedFile, type ResumableDownloadOptions } from './download-retry'
 import { readGrokBucketRelease } from './grok-bucket'
 import { sameLocalPathIdentity } from './path-identity'
 import { isNewerVersion } from './versions'
@@ -215,6 +215,8 @@ function assertPlainSingleLinkFile(filePath: string): void {
  * 以前这里自己写单次下载：45 秒没数据就换下一个地址从 0 开始。桶过期或没走通时 xAI 是唯一的路，
  * 弱网客户 170 MB 的包轮几个地址都可能下不完（#1061 第 3 条）。现在先在同一个地址从断开处接着下；
  * 地址不支持续传、连着几次接不上，照旧交回去换下一个地址。地址、类型、大小、SHA-256 和签名核对一条没少。
+ * 每个地址另有一道整份下载的时限（复查第 3 块 G2，同 Node.js、Git、Python）：3 分钟没进展才停，30 分钟兜底。
+ * 以前网很慢但一直有数据时会一直下下去；到点算这个地址失败，照旧换下一个。
  */
 async function downloadArtifact(
   url: string,
@@ -226,12 +228,14 @@ async function downloadArtifact(
 ): Promise<{ size: number; sha256Hex: string }> {
   let total = 0
   let lastPercent = -1
+  const expired = new AbortController()
+  const deadline = createDownloadDeadline('下载超时', (reason) => expired.abort(reason))
   const download = await downloadWithResume({
     targetPath: destination,
     fileMode: 0o600,
     maximumBytes: maximumBinaryBytes,
     oversizeMessage: '下载数据超过声明的文件大小',
-    ...(cancelSignal ? { signal: cancelSignal } : {}),
+    signal: cancelSignal ? AbortSignal.any([cancelSignal, expired.signal]) : expired.signal,
     responseTimeoutMs: connectionTimeoutMs,
     idleTimeoutMs,
     ...resumeOptions,
@@ -271,12 +275,13 @@ async function downloadArtifact(
       return declared
     },
     onProgress: (transferred) => {
+      deadline.progressed(transferred)
       const percent = Math.min(100, Math.floor((transferred / total) * 100))
       if (percent === lastPercent) return
       lastPercent = percent
       onProgress({ transferred, total, percent })
     },
-  })
+  }).finally(() => deadline.stop())
   if (download.size !== total) {
     throw new Error(`下载不完整：应为 ${total} 字节，实际 ${download.size} 字节`)
   }
