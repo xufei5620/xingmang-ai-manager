@@ -58,7 +58,7 @@ type SessionCapabilities = Awaited<ReturnType<V2Bridge['listProviderSessions']>>
 const recordsForegroundReloadMs = 30_000
 // 搜索框停手这么久才拿去搜（R-3，同密钥页、订单页）。
 const searchSettleMs = 300
-// 详情里「对话开头」先给几条；多出来的点「看全部」再展开，整段对话照旧都在。
+// 详情里「对话开头」先给几条；多出来的点「查看全部」再展开，整段对话照旧都在。
 const transcriptPreviewCount = 2
 type SessionToolFilter = Provider | 'all'
 /**
@@ -217,13 +217,13 @@ export function SessionTurnActivity({ activity }: { activity: TurnActivity }) {
       <dl>
         {activity.files.length > 0 && (
           <div>
-            <dt>改过的文件</dt>
+            <dt>修改过的文件</dt>
             <dd>{turnActivityFiles(activity)}</dd>
           </div>
         )}
         {activity.commandNames.length > 0 && (
           <div>
-            <dt>跑过的命令（只列名字）</dt>
+            <dt>执行过的命令（仅显示名称）</dt>
             <dd>{activity.commandNames.join('、')}</dd>
           </div>
         )}
@@ -512,7 +512,7 @@ export function SessionsPage({
   }
   const copySessionId = (session: Session) => {
     void navigator.clipboard.writeText(session.nativeId).then(
-      () => toast.show('会话 ID 已复制', 'ok'),
+      () => toast.show('对话编号已复制', 'ok'),
       () => toast.show('复制失败，请手动选中此行文字复制。', 'warn'),
     )
   }
@@ -896,7 +896,7 @@ export function SessionsPage({
           detail={detailResource.detail}
           retry={detailResource.error ? { label: '重试读取', onClick: () => void detailResource.reload() } : undefined}
         />
-        {/* 回到窗口时连详情一起重读：正读着的对话先摆着、读回来再换，不闪成「正在读取」，展开的「看全部」也不收回去。 */}
+        {/* 回到窗口时连详情一起重读：正读着的对话先摆着、读回来再换，不闪成「正在读取」，展开的「查看全部」也不收回去。 */}
         {detailResource.loading && !detail ? (
           <p role="status">正在读取对话…</p>
         ) : shownMessages.length > 0 ? (
@@ -932,7 +932,7 @@ export function SessionsPage({
                 <p className="v2-transcript-more">
                   后面还有 {hiddenMessages} 条消息
                   <Button size="xs" variant="ghost" onClick={() => setShowAllMessages(true)} testId="session-detail-show-all">
-                    看全部
+                    查看全部
                   </Button>
                 </p>
               )}
@@ -946,8 +946,8 @@ export function SessionsPage({
         {detail?.messagesTruncated && (
           <Notice
             tone="warn"
-            title="只显示了前面一部分"
-            body="要看全部，点「导出对话」。"
+            title="仅显示部分对话"
+            body="如需查看完整对话，请点击「导出对话」。"
           />
         )}
       </Dialog>

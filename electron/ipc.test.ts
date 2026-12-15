@@ -11316,6 +11316,17 @@ describe('provider-sessions:open-directory', () => {
   })
 })
 
+describe('provider-sessions:export', () => {
+  it('names the save dialog 导出对话, the same words as the button that opened it', async () => {
+    register()
+    electronMocks.showSaveDialog.mockResolvedValueOnce({ canceled: true, filePath: '' })
+
+    await expect(electronMocks.handlers.get('provider-sessions:export')!(trustedEvent(), 'claude:1')).resolves.toBeNull()
+
+    expect(electronMocks.showSaveDialog).toHaveBeenCalledWith(expect.objectContaining({ title: '导出对话' }))
+  })
+})
+
 describe('exports:reveal-file', () => {
   const temporary: string[] = []
 
