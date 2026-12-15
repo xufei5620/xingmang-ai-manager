@@ -27,6 +27,7 @@ import {
   type AccountBootstrapResult,
 } from './account-bootstrap'
 import { networkFailureMessages } from '../../../../electron/network-failure'
+import { inheritedKeyExpiredMessage } from '../../../../electron/account-key-quota'
 import { relayProviderBaseUrls } from '../../../../electron/relay-sites'
 import type { ActiveProviderId } from '../../../../electron/catalog'
 import type { RunningToolsReport } from '../../../../electron/running-tools'
@@ -147,6 +148,45 @@ describe('account managed Key bootstrap', () => {
     const result = await bootstrapAccountTools(api, 17, () => undefined, 'rewrite', ['claude'], storage)
     expect(result.configured).toEqual(['claude'])
     expect(configure).toHaveBeenCalledWith(expect.objectContaining({ providers: ['claude'], intent: 'explicit' }))
+  })
+
+  // KEY-04（「到期确认改」）：去掉有效期只跟着密钥页点名的那一次「确认更换」走；还在等确认的工具交给首页和密钥页。
+  it('passes the expiry confirmation only with a named rewrite and reports the tools still waiting for it', async () => {
+    const current = config()
+    const storage = memoryStorage()
+    current.providers.claude = {
+      ...current.providers.claude, exists: true, hasApiKey: true, matchesRelay: true,
+      actualBaseUrl: current.providers.claude.baseUrl, model: 'kept-model',
+      configurationOwnership: 'changed',
+    }
+    const expired = { provider: 'claude' as ProviderId, message: inheritedKeyExpiredMessage }
+    const configure = vi.fn(async (input: Parameters<AccountBootstrapBridge['configureManagedCliKeys']>[0]) => {
+      if (!input.confirmExpiredReplacement) return { configured: [], failed: [expired] }
+      for (const provider of input.providers) current.providers[provider] = { ...current.providers[provider], configurationOwnership: 'account' as const }
+      return { configured: [...input.providers], failed: [] }
+    })
+    const api: AccountBootstrapBridge = {
+      getAccountSession: vi.fn(async () => ({ authenticated: true, account: { userId: 17, username: 'member', quota: 0, usedQuota: 0, group: 'default', role: 1 } })),
+      // 签 Key 那一步（自动）同样停在这句。
+      syncManagedCliKeys: vi.fn(async () => ({ ready: [], failed: [{ ...expired, group: 'Claude-MAX' }] })),
+      scanSystem: vi.fn(async () => system(['claude'])),
+      getSettings: vi.fn(async () => settings),
+      getConfig: vi.fn(async () => structuredClone(current)),
+      configureManagedCliKeys: configure,
+    }
+
+    const waiting = await bootstrapAccountTools(api, 17, () => undefined, 'rewrite', ['claude'], storage)
+    expect(waiting.failed).toEqual([expired])
+    expect(waiting.expiryConfirmations).toEqual(['claude'])
+    // A login round never carries the confirmation, even if asked to; the tool skipped there still waits.
+    const login = await bootstrapAccountTools(api, 17, () => undefined, 'login', undefined, storage, true)
+    expect(login.expiryConfirmations).toEqual(['claude'])
+    expect(configure.mock.calls.every(([input]) => input.confirmExpiredReplacement === undefined)).toBe(true)
+
+    const confirmed = await bootstrapAccountTools(api, 17, () => undefined, 'rewrite', ['claude'], storage, true)
+    expect(configure).toHaveBeenLastCalledWith(expect.objectContaining({ providers: ['claude'], intent: 'explicit', confirmExpiredReplacement: true }))
+    expect(confirmed.configured).toEqual(['claude'])
+    expect(confirmed).not.toHaveProperty('expiryConfirmations')
   })
 
   it('syncs first, writes every installed missing provider except the retired Gemini CLI, and verifies the readback', async () => {

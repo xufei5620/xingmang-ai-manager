@@ -14,7 +14,8 @@ import type {
 import type { AccountPaymentWindowTerminalEvent, AccountSubscriptionPlan, FeedbackMessageCopyRequest, ProviderId } from '../electron/ipc-contract'
 import { usageDetailFixture } from '../src/renderer-v2/testing/usage-fixture'
 import { platformCapabilitiesFor } from '../electron/platform-capabilities'
-import { accountKeyEnableExpiredMessage } from '../electron/account-key-quota'
+import { accountKeyEnableExpiredMessage, inheritedKeyExpiredMessage } from '../electron/account-key-quota'
+import type { KeyRewriteOptions } from '../src/renderer-v2/business-actions'
 import { KeyRewriteSkippedError } from '../src/renderer-v2/features/tools/account-bootstrap'
 import { settingsPageAlias } from '../src/renderer-v2/registry/pages'
 import { settingsItems } from '../src/renderer-v2/registry/business'
@@ -725,12 +726,15 @@ const keyInUse = query.has('keyInUse')
 let replaceFailures = Number(query.get('replaceFails') ?? 0)
 // replaceSkipped：那个工具的配置是手填的，自动换新把它跳过（#478）。
 const replaceSkipped = query.has('replaceSkipped')
+// replaceExpired：在用的那把已过有效期（KEY-04），不点「确认更换」就停在主进程那句；expiredKeyTools：从首页「前往确认」进来。
+const replaceExpired = query.has('replaceExpired')
 // revokeHold：撤销密钥的请求挂着不回，好看执行中这几秒弹窗还能不能关（#1099 第 2 条）。
 let releaseHeldRevoke: (() => void) | undefined
 window.releaseRevoke = () => { releaseHeldRevoke?.(); releaseHeldRevoke = undefined }
-async function rewriteKey(provider: ProviderId) {
-  record('rewriteKey', provider)
+async function rewriteKey(provider: ProviderId, options?: KeyRewriteOptions) {
+  record('rewriteKey', options?.confirmExpiredReplacement ? [provider, 'confirm'] : provider)
   if (replaceSkipped) throw new KeyRewriteSkippedError([{ provider, reason: 'manual', message: 'Claude Code 保留手动填写的密钥' }])
+  if (replaceExpired && !options?.confirmExpiredReplacement) throw new Error(inheritedKeyExpiredMessage)
   if (replaceFailures <= 0) return true
   replaceFailures--
   return false
@@ -1066,7 +1070,7 @@ const apiMethods = {
       pageSize: 20,
       total: empty ? 0 : (stoppedKeys ?? managedKeys)?.length ?? 1,
       // 每次读都给一份新的，跟真的跨进程一样：页面手里那份不会跟着夹具里存的悄悄变。
-      keys: empty ? [] : (stoppedKeys ?? managedKeys)?.map((entry) => ({ ...entry })) ?? [keyInUse ? { ...key, managedProvider: 'claude' as const } : key],
+      keys: empty ? [] : (stoppedKeys ?? managedKeys)?.map((entry) => ({ ...entry })) ?? [keyInUse ? { ...key, managedProvider: 'claude' as const, ...(replaceExpired ? { expiredAt: '2020-01-01T00:00:00.000Z' } : {}) } : key],
     }
   },
   updateAccountKey: async (input: Parameters<V2Bridge['updateAccountKey']>[0]) => {
@@ -2017,6 +2021,7 @@ const renderFixture = (paymentReturn?: {
           // 设置 › 隐私数据的协议交给外壳那个弹窗：这里只记下要开哪一份。
           openLegal={(kind) => record('open-legal', kind)}
           onRewriteKey={rewriteKey}
+          accountExpiredKeyTools={query.has('expiredKeyTools') ? ['claude'] : undefined}
           openConfig={(provider) => record('openConfig', provider)}
           toolConfigConfirmed={toolConfigConfirmed}
           // 设置 › 备份迁移恢复成功后，外壳要让首页重读这个工具的配置。

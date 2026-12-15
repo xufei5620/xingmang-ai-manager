@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { managedKeyStoppedMessage, sub2ApiManagedKeyStoppedMessage } from '../../../../electron/account-key-quota'
+import { inheritedKeyExpiredMessage, managedKeyStoppedMessage, sub2ApiManagedKeyStoppedMessage } from '../../../../electron/account-key-quota'
 import { networkFailureMessages } from '../../../../electron/network-failure'
-import { keySyncFailureReason, keySyncFailureText, resolveToolKeySyncFailure } from './key-sync-failure'
+import { isKeyExpiryConfirmationFailure, keySyncFailureReason, keySyncFailureText, resolveToolKeySyncFailure } from './key-sync-failure'
 
 describe('key sync failure wording', () => {
   it('names the tool and translates raw English failures', () => {
@@ -103,5 +103,26 @@ describe('key sync failure for one tool', () => {
   it('offers no resync for a tool the account has not enabled, as the home banner does', () => {
     expect(resolveToolKeySyncFailure(result({ failed: [{ provider: 'grok', message: '分组不存在、不可用或名称重复，请确认账号可用分组' }] }), 'grok'))
       .toEqual({ text: 'Grok CLI：当前账号尚未开通，如需使用请联系客服', retry: false })
+  })
+})
+
+// KEY-04（「到期确认改」）：撤销的那把已过有效期，只有密钥页的「确认更换」能换，「重新同步」点了也一样停着。
+describe('expired key waiting for confirmation', () => {
+  it('reads the approved sentence and is recognised wherever it is shown', () => {
+    const text = keySyncFailureText('claude', inheritedKeyExpiredMessage)
+    expect(text).toBe('Claude Code：原密钥已过有效期，本次未自动更换。如需继续使用，请前往「个人中心 › 密钥」确认更换')
+    expect(isKeyExpiryConfirmationFailure(inheritedKeyExpiredMessage)).toBe(true)
+    expect(isKeyExpiryConfirmationFailure(text)).toBe(true)
+    expect(isKeyExpiryConfirmationFailure(managedKeyStoppedMessage)).toBe(false)
+    expect(isKeyExpiryConfirmationFailure('当前分组未返回可用模型')).toBe(false)
+  })
+
+  it('does not offer a resync that cannot replace the key', () => {
+    expect(resolveToolKeySyncFailure({
+      result: { failed: [{ provider: 'claude', message: inheritedKeyExpiredMessage }], networkBlocked: false },
+    }, 'claude')).toEqual({
+      text: 'Claude Code：原密钥已过有效期，本次未自动更换。如需继续使用，请前往「个人中心 › 密钥」确认更换',
+      retry: false,
+    })
   })
 })

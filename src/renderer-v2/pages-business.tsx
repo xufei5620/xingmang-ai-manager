@@ -29,6 +29,8 @@ export type BusinessPageProps = Omit<BusinessActions, 'navigate'> & {
   accountRechargeAmount?: number
   /** 密钥管理「配置到工具」下拉里的工具和它们的状态；缺省 = 只列名字。 */
   accountKeyTools?: Parameters<typeof AccountPage>[0]['keyTools']
+  /** 撤销的那把已过有效期、等客户确认才换的工具（KEY-04），密钥页给「确认更换」；缺省 = 没有。 */
+  accountExpiredKeyTools?: Parameters<typeof AccountPage>[0]['expiredKeyTools']
   /**
    * 外壳手上的登录状态，个人中心自己读回来之前先拿它摆出页签；检查页拿它认「星芒 AI 网络」
    * 给不给「去处理」。缺省 = 等个人中心自己读，检查页按访客算。
@@ -74,6 +76,7 @@ export function BusinessPage({
   accountRechargeAmount,
   accountSession,
   accountKeyTools,
+  accountExpiredKeyTools,
   tutorialTopic,
   packageSite,
   paymentReturn,
@@ -103,6 +106,7 @@ export function BusinessPage({
         paymentReturn={paymentReturn}
         accountSession={accountSession}
         keyTools={accountKeyTools}
+        expiredKeyTools={accountExpiredKeyTools}
         onLogin={actions.openLogin}
         onAccountChanged={actions.onAccountChanged ?? actions.refresh}
         onBack={onAccountBack ?? (actions.navigate ? () => actions.navigate?.('home') : undefined)}
