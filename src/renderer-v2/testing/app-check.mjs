@@ -2769,6 +2769,33 @@ test('the records page reads again when the window comes back after half a minut
   } finally { await page.close() }
 })
 
+// 0.2.27 发版前复查 C4-44「记录页书面」（yoyo 12-14「这些都要放进0.2.27」）：详情里的几句改成书面的说法。
+test('the record detail speaks in formal words: 查看全部, the partial-transcript notice and the copied number', async () => {
+  const page = await open('allInstalled=1&recentWorkspaces=1')
+  try {
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => {} } })
+      window.xingmang.getProviderSessionDetail = async (id) => ({
+        session: { id, provider: 'claude', nativeId: '1', title: '会话 1', cwd: 'C:\\work\\my-app', model: 'fixture-model', archived: false, readonly: true,
+          createdAt: 400, updatedAt: 400, messageCount: 3, sourcePath: 'C:\\Fixture\\1.jsonl', detailAvailable: true, cwdExists: true },
+        messages: [{ role: 'user', text: '第一句' }, { role: 'assistant', text: '第二句' }, { role: 'user', text: '第三句' }],
+        messageStats: { total: 3, user: 2, assistant: 1, system: 0, other: 0, invalidLines: 0 },
+        messagesTruncated: true, sourceTruncated: false,
+      })
+    })
+    await page.getByTestId('nav-sessions').click()
+    await page.getByTestId('sessions-view-claude:1').click()
+    const drawer = page.getByTestId('session-detail-drawer')
+    await drawer.getByText('第一句').waitFor()
+    assert.equal((await drawer.getByTestId('session-detail-show-all').innerText()).trim(), '查看全部')
+    await drawer.getByText('仅显示部分对话', { exact: true }).waitFor()
+    await drawer.getByText('如需查看完整对话，请点击「导出对话」。', { exact: true }).waitFor()
+    await drawer.getByTestId('session-detail-copy-id').click()
+    await waitForToast(page, '对话编号已复制')
+    await clean(page)
+  } finally { await page.close() }
+})
+
 // 在记录页点「继续对话」，在终端里聊完切回来：不用等半分钟，回到窗口那一下就重读，开着的详情里也是新的对话，
 // 读的时候不闪成「正在读取对话…」。
 test('after 接着聊 on the records page the next return to the window reads again at once, open record included', async () => {
