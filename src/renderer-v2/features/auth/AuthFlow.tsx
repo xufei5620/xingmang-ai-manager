@@ -419,7 +419,18 @@ export function AuthFlow({ api: providedApi, initialMode = 'login', initialIdent
         }
         return
       }
-      if (current()) { setRegistration((previous) => ({ ...previous, password: '', code: '' })); onAuthenticated(result, { notice: '注册成功，已自动登录' }) }
+      if (!current()) return
+      // 自动登录回了成功，主进程那边却没登着或登的不是这个号（M1）：同登录那条，不报「注册成功」、不进软件，
+      // 账号和密码替他填回登录框，再点一次「登录」。
+      const live = await api.session().catch(() => null)
+      if (!current()) return
+      if (!sessionMatchesLogin(live, result, 'solov')) {
+        returnToLogin(draft.username.trim(), draft.password); setAgreed(draft.agreed)
+        setRegistration((previous) => ({ ...previous, password: '', code: '' }))
+        setMessage(sessionLostMessage)
+        return
+      }
+      setRegistration((previous) => ({ ...previous, password: '', code: '' })); onAuthenticated(result, { notice: '注册成功，已自动登录' })
     })
   }
   const agreeAndLogin = () => {
