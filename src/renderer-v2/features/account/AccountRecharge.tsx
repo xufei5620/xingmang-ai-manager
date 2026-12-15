@@ -1127,13 +1127,16 @@ export function AccountRecharge({
           <p className="v2-recharge-preference-note"><Info size={14} aria-hidden="true" />{billingPreferenceNote(preference)}</p>
         </section>
       )}
+      {/* 点了「打开支付窗口」以后订单就在后台创建了：这几秒里关了框，订单照样建好、支付窗口照样弹出来，
+          所以取消、右上角关闭和 Esc 都先锁住，框里说清楚（B31「充值下单锁框」，yoyo 12-15「全部按照推荐」）。 */}
       <Dialog
         open={Boolean(quote)}
         title="确认充值报价"
         onClose={() => setQuote(null)}
+        busy={operation.busy === 'payment'}
         footer={
           <>
-            <Button onClick={() => setQuote(null)}>取消</Button>
+            <Button onClick={() => setQuote(null)} disabled={operation.busy === 'payment'}>取消</Button>
             <Button
               variant="primary"
               icon={CreditCard}
@@ -1163,6 +1166,7 @@ export function AccountRecharge({
           </div>
         )}
         <p className="v2-acct-note">实际扣款以支付页面为准。支付完成后，支付窗口将自动关闭并刷新余额。</p>
+        {operation.busy === 'payment' && <p className="v2-acct-note" role="status">正在创建订单，已提交的订单无法在此撤回。</p>}
         <ResultNotice {...dialogFailure('payment')} />
       </Dialog>
       <Dialog
@@ -1245,6 +1249,7 @@ export function AccountRecharge({
             </Button>
           </div>
         )}
+        {operation.busy === 'subscribe' && <p className="v2-acct-note" role="status">正在提交，已提交的订单无法在此撤回。</p>}
         <ResultNotice {...dialogFailure('subscribe')} />
       </Dialog>
     </>
