@@ -114,8 +114,8 @@ export interface CodexRemoteChosenConversation {
   /** 毫秒。 */
   updatedAt: number
   /**
-   * 选的时候登着哪个账号（`站点:用户编号`，没登录是 `站点:guest`，见 main.ts 的 codexRemoteAccount）。换了账号这段就
-   * 不再算数，回到新对话，换回来又接得上（#2375 R1）：0.2.27 起说了换账号后「不再沿用原账号的对话」。
+   * 选的时候登着哪个账号（`站点:用户编号`，没登录是 `站点:guest`，见 main.ts 里 createCodexRemote 的 currentAccount）。
+   * 换了账号这段就不再算数，手机上照换账号重来的老规矩回新对话（先说一句 threadReset），换回来又接得上（#2375 R1）。
    * 0.2.27 以前选的没有这一项，头一次在登着的账号下接上时记下（handTurnToCodex）。
    */
   account?: string
