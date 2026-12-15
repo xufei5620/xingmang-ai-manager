@@ -3985,6 +3985,23 @@ test('the uninstall step of a switch to the app cannot be cancelled, and asking 
     await clean(page)
   } finally { await page.close() }
 })
+// 接手 #2375 的 L1：换装卸完官方那份、星芒那份装到一半时取消，以前提示「已取消，Claude Code 仍为 v1.2.3」，
+// 卡片刷新后却是「未安装」。原来那个版本已经不在了，照没装过时那句说。
+test('cancelling a switch after the official copy is gone does not say the old version is still there', async () => {
+  const page = await open('cliUpdate=1&nativeInstall=1')
+  try {
+    await page.evaluate(() => window.v2Test.holdNextInstall())
+    const { row, switched } = await startManagedSwitch(page)
+    await page.waitForFunction(() => window.v2Test.calls.some((entry) => entry.method === 'installCli'))
+    assert.deepEqual((await switched()).map((entry) => entry.method), ['uninstallCli', 'installCli'])
+    await row.getByTestId('tool-claude-cancel').click()
+    await page.evaluate(() => window.v2Test.releaseInstall('已取消安装'))
+    await waitForToast(page, '已取消安装 Claude Code，未残留文件')
+    await assertNoToast(page, '已取消，Claude Code 仍为 v1.2.3')
+    await row.getByRole('button', { name: '安装', exact: true }).waitFor()
+    await clean(page)
+  } finally { await page.close() }
+})
 test('a switch whose install fails after the uninstall reports the failure and offers a fresh install', async () => {
   const page = await open('cliUpdate=1&nativeInstall=1')
   try {
@@ -5291,7 +5308,7 @@ test('the start page offers a film and the canvas under the examples, and says o
     assert.deepEqual(await empty.getByTestId('chat-start-modes').getByRole('button').allTextContents(), ['图片生成描述生成 · 参考图编辑', '视频生成描述生成 · 图片转视频', '智能对话问答 · 写作 · 翻译 · 编程'])
     await page.getByTestId('create-start').getByText('进阶创作', { exact: true }).waitFor()
     assert.equal(await page.getByTestId('create-card-video').textContent(), '分镜视频分镜编写 · 分段生成 · 字幕合成')
-    assert.equal(await page.getByTestId('create-card-canvas').textContent(), '无限画布多图组合 · 精修 · 模板 · 角色一致独立窗口')
+    assert.equal(await page.getByTestId('create-card-canvas').textContent(), '创作工坊多图组合 · 精修 · 模板 · 角色一致独立窗口')
 
     // 画布那张卡开的是画布窗口。
     await page.getByTestId('create-card-canvas').click()
@@ -7259,6 +7276,50 @@ test('a renderer reloaded after the tray released it skips the startup round and
     assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'runDiagnostics' || entry.method === 'runStartupUpdate')), false)
     assert.equal(await page.getByTestId('startup-notice-update').count(), 0)
     assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem('xingmang-v2-release-page'))), { page: 'settings', section: 'about' })
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// 界面进程中断后主进程自动重新加载（electron/renderer-crash-recovery.ts），一分钟里第一次的地址带 recovered=原因：
+// 回到中断前那一页，开机那几句、开机检查不再来一遍，角落说一句「界面已自动恢复」（yoyo 12-15「崩溃回原页」）。
+test('a renderer reloaded after a crash returns to its page and says the interface recovered', async () => {
+  const page = await open('startupUpdate=1&diagnostics=1&recovered=oom', false, () => {
+    sessionStorage.setItem('xingmang-v2-release-page', JSON.stringify({ page: 'chat' }))
+    window.__supportClipboard = []
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.__supportClipboard.push(text) } } })
+  })
+  try {
+    await page.waitForFunction(() => document.querySelector('[data-testid="nav-chat"]')?.getAttribute('aria-current') === 'page')
+    const notice = page.getByTestId('startup-notice-renderer-recovered')
+    await notice.waitFor()
+    await expect(notice).toContainText('界面已自动恢复')
+    await expect(notice).toContainText('星芒界面意外中断，已自动重新加载并返回原页面。已保存的对话和作品不受影响；中断时正在生成的图片完成后将存入作品库。')
+    assert.equal(await page.evaluate(() => window.v2Test.calls.some((entry) => entry.method === 'runDiagnostics' || entry.method === 'runStartupUpdate')), false)
+    assert.equal(await page.getByTestId('startup-notice-update').count(), 0)
+    // 读完就从地址里去掉：之后哪里按这个地址重新加载都当普通开机。
+    assert.equal(await page.evaluate(() => new URLSearchParams(location.search).has('recovered')), false)
+    assert.equal(await page.evaluate(() => new URLSearchParams(location.search).has('startupUpdate')), true)
+    await page.getByTestId('startup-notice-renderer-recovered-primary').click()
+    await expect.poll(() => page.getByTestId('startup-notice-renderer-recovered').count()).toBe(0)
+    const copied = await page.evaluate(() => window.__supportClipboard)
+    assert.equal(copied.length, 1)
+    assert.match(copied[0], /做什么：星芒界面意外中断/)
+    assert.match(copied[0], /结果：已自动重新加载并返回原页面/)
+    assert.match(copied[0], /原话：oom/)
+    await clean(page)
+  } finally { await page.close() }
+})
+
+test('the recovered notice closes with its second button', async () => {
+  const page = await open('recovered=crashed', false, () => {
+    sessionStorage.setItem('xingmang-v2-release-page', JSON.stringify({ page: 'settings', section: 'about' }))
+  })
+  try {
+    await page.getByTestId('page-settings').waitFor()
+    const notice = page.getByTestId('startup-notice-renderer-recovered')
+    await notice.waitFor()
+    await page.getByTestId('startup-notice-renderer-recovered-secondary').click()
+    await expect.poll(() => page.getByTestId('startup-notice-renderer-recovered').count()).toBe(0)
     await clean(page)
   } finally { await page.close() }
 })
@@ -11216,6 +11277,27 @@ test('official source saving does not prepare or replace an account key', async 
   } finally { await page.close() }
 })
 
+// #2375 B09：Claude Code 读不到邮箱，配置里官方账号那一栏按登录记录说登没登录，读不出来说未确认，不再一律「待登录」。
+test('the Claude configuration says whether its official login was found', async () => {
+  for (const [mode, description, pill, line] of [
+    ['present', '已登录', '已登录', '不扣当前账号余额'],
+    ['unknown', '登录状态未确认', '登录状态未确认', '请在 Claude Code 中核对官方账号后重新检测。'],
+    ['absent', '使用您的官方订阅', '待登录', '尚未登录。保存后请打开 Claude Code，按提示登录官方账号'],
+  ]) {
+    const page = await open(`claudeLogin=${mode}`)
+    try {
+      await openToolConfiguration(page, 'claude')
+      const dialog = page.getByTestId('config-dialog')
+      const official = page.getByTestId('tool-source-official')
+      assert.equal(await official.getAttribute('aria-checked'), 'true')
+      await official.getByText(description, { exact: true }).waitFor()
+      assert.equal(await page.getByTestId('tool-official-login').textContent(), pill)
+      await dialog.getByText(line, { exact: true }).waitFor()
+      await clean(page)
+    } finally { await page.close() }
+  }
+})
+
 // v4：配置里官方账号那一栏能直接看额度。同一时间只开一个弹窗，所以先关配置再开额度（原型也是这样换过去的）。
 test('the official account in the configuration opens the ChatGPT quota in place of the configuration', async () => {
   const page = await open('official=1&officialEmail=1')
@@ -14125,6 +14207,23 @@ test('the chat page on screen when an import lands reads it again instead of sav
     await input.fill('导入后接着打')
     await expect.poll(() => page.evaluate(() => window.v2Test.chatHistory().index)).toContain('导入后接着打')
     assert.deepEqual(await page.evaluate(() => window.v2Test.chatHistory().ids), ['from-old-computer'])
+    await clean(page)
+  } finally { await page.close() }
+})
+
+// #2375 B29：文件里只有常用语时，以前写进去了却说「文件中的设置与本机一致，无需修改。」。
+test('importing a file with only saved phrases says how many came over, then that they are all here', async () => {
+  const page = await open('chatImport&transferPhrasesOnly')
+  try {
+    await page.getByTestId('tool-row-claude').waitFor()
+    const settings = await openSettingsGroup(page, '备份迁移')
+    await settings.getByTestId('settings-transfer-import').click()
+    await waitForToast(page, '已导入 1 条常用语。')
+    await settings.getByTestId('settings-transfer-import').click()
+    await waitForToast(page, '文件中的常用语均已存在于本机。')
+    await page.getByTestId('nav-chat').click()
+    await page.getByTestId('chat-phrases-open').click()
+    assert.deepEqual(await page.getByTestId('chat-phrases-dialog').locator('.chat-phrase-text').allTextContents(), ['旧电脑上存的一句'])
     await clean(page)
   } finally { await page.close() }
 })

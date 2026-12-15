@@ -11,7 +11,7 @@ import { answerHistoryFlushRequests } from './features/chat/storage'
 import { OnlineStatusContext } from './features/shell/useOnlineStatus'
 import { buildEnvironmentStatus, environmentJobsFinished, markDiagnosticsStale, useDiagnosticsCounts } from './features/app/environment-status'
 import { createAppApi } from './features/app/api'
-import { AuthFlow, LegalDocument, Splash, StartGuide, Welcome, createAuthApi, packageAccountCopy, guideFolderFields, guideOfficialLoginRequired, isGuideToolRoute, type AuthMode, type GuideLanding, type GuideRoute, type GuideToolState, type LoginTarget, useGuideLaunch } from './features/auth'
+import { AuthFlow, LegalDocument, Splash, StartGuide, Welcome, createAuthApi, packageAccountCopy, guideFolderFields, guideOfficialLoginRequired, guideOfficialLoginUnknown, isGuideToolRoute, type AuthMode, type GuideLanding, type GuideRoute, type GuideToolState, type LoginTarget, useGuideLaunch } from './features/auth'
 import { AuthConnectionRoutes } from './features/app/AuthConnectionRoutes'
 import { CommandConfirmationDialog } from './features/tools/CommandConfirmationDialog'
 import { ConfigDialog } from './features/tools/ConfigDialog'
@@ -247,7 +247,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
   const balanceScope = session.authenticated ? scope : null
   const balanceStore = useAccountBalanceStore(native, balanceScope)
   // 买了订阅的客户钱包常是 0，请求扣的却是订阅：有能用的订阅时不再按钱包喊「余额不足」。
-  const { subscription, subscriptionUnknown, refresh: refreshSubscription } = useUsableSubscription(native, session.authenticated && accountSupports(session, 'supportsSubscriptions') ? scope : null, balanceStore)
+  const { subscription, subscriptionUnknown, subscriptionOnly, refresh: refreshSubscription } = useUsableSubscription(native, session.authenticated && accountSupports(session, 'supportsSubscriptions') ? scope : null, balanceStore)
   const diagnosticsCounts = useDiagnosticsCounts()
   // 工具行上装、卸、换来源这类任务一收尾，状态栏那份检查结果就说不准了（已知6）。
   const previousJobs = useRef<readonly string[]>([])
@@ -413,6 +413,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     runtimeAutoPrepare: platform?.nodeRuntimeInstall === 'managed',
     supported: tool.id !== 'codexDesktop' || platform?.codexDesktop.launch,
     officialLoginRequired: guideOfficialLoginRequired(tool.provider, guideSource(tool.source), toolbox.snapshot!.config.providers[tool.provider]),
+    officialLoginUnknown: guideOfficialLoginUnknown(guideSource(tool.source), toolbox.snapshot!.config.providers[tool.provider]),
     // Mac 上 Codex 桌面端的更新要先看开没开着、换完再帮它打开，引导里那颗「更新」走不了这一套：只在首页卡片上给。
     update: tool.id === 'codexDesktop' && toolbox.snapshot!.platform.isMac ? null : toolUpdateOffer(tool),
     installMode: tool.id === 'codexDesktop' ? platform?.codexDesktop.install : platform?.cliInstall[tool.id], workspace: toolbox.snapshot!.config.workspace,
@@ -533,7 +534,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
     {renderedChatScope === scope && <div key={chatMount} className="v2-chat-host" hidden={page !== 'chat'}><Suspense fallback={pageLoading}><CreatePage bridge={native} accountScope={scope} active={page === 'chat'} openParameters={chatParametersPending} onParametersOpened={() => setChatParametersPending(false)} onOpenAccount={(tab) => navigate('account', visibleAccountTab(tab, session) ? tab : 'overview')}
       site={siteId} videoAccess={siteId === 'solov-api' ? 'unsupported' : featuresOff.includes('video-studio') ? 'suspended' : 'ready'} openVideo={createVideoPending} onVideoOpened={() => setCreateVideoPending(false)} openLibrary={createLibraryPending} onLibraryOpened={() => setCreateLibraryPending(false)}
       onOpenCanvas={() => void perform('打开画布', app.openCanvas)} onOpenCanvasProject={(projectId) => { let opened = false; return perform('打开画布', async () => { opened = await native.openCanvasProject(projectId) }).then(() => opened) }} /></Suspense></div>}
-    {page === 'home' ? <AccountBalanceSelect select={(state) => state.scope === balanceScope ? state.balance : null}>{(balance) => <Home api={toolsApi} accountScope={scope} supportsUsage={accountSupports(session, 'supportsUsage')} supportsUsageTrend={accountSupports(session, 'supportsDashboardTrends')} supportsBilling={accountSupports(session, 'supportsBilling')} supportsKeys={session.authenticated && visibleAccountTab('keys', session)} snapshot={toolbox.snapshot} loading={toolbox.loading} error={toolbox.error} failures={toolbox.failures} account={session.account} accountRestoring={restoring} balance={balance} subscription={subscription} subscriptionUnknown={subscriptionUnknown} installGate={installGate} jobs={toolbox.jobs} bootstrap={accountBootstrap?.scope === scope ? accountBootstrap : null}
+    {page === 'home' ? <AccountBalanceSelect select={(state) => state.scope === balanceScope ? state.balance : null}>{(balance) => <Home api={toolsApi} accountScope={scope} supportsUsage={accountSupports(session, 'supportsUsage')} supportsUsageTrend={accountSupports(session, 'supportsDashboardTrends')} supportsBilling={accountSupports(session, 'supportsBilling')} supportsKeys={session.authenticated && visibleAccountTab('keys', session)} snapshot={toolbox.snapshot} loading={toolbox.loading} error={toolbox.error} failures={toolbox.failures} account={session.account} accountRestoring={restoring} balance={balance} subscription={subscription} subscriptionUnknown={subscriptionUnknown} subscriptionOnly={subscriptionOnly} installGate={installGate} jobs={toolbox.jobs} bootstrap={accountBootstrap?.scope === scope ? accountBootstrap : null}
       externalClients={visibleExternalClients(os, toolbox.externalClients)} externalLoading={toolbox.externalLoading} externalError={toolbox.externalError} recentRevision={recentRevision}
       toolRouteStatus={session.authenticated && siteId === 'solov' ? settings?.relayToolRouteStatus : undefined}
       onScan={() => {
@@ -608,7 +609,7 @@ function RuntimeApp({ native, accelerationPreview = false }: { native: XingmangA
       </Suspense>
     </div>)}
   </div>
-  return <AccountBalanceContext.Provider value={balanceStore}><OnlineStatusContext.Provider value={onlineStatus}><AccountMoneyProvider store={balanceStore} toolsApi={toolsApi} session={session} scope={scope} subscription={subscription} subscriptionUnknown={subscriptionUnknown}>
+  return <AccountBalanceContext.Provider value={balanceStore}><OnlineStatusContext.Provider value={onlineStatus}><AccountMoneyProvider store={balanceStore} toolsApi={toolsApi} session={session} scope={scope} subscription={subscription} subscriptionUnknown={subscriptionUnknown} subscriptionOnly={subscriptionOnly}>
     {!session.authenticated && !restoring && !workspaceEntered ? <Welcome platform={os} packageSite={platform?.packageSite} onLogin={() => setAuth('login')} onRegister={packageAccounts.registration ? () => setAuth('register') : undefined} onSteps={() => setGuide(true)} onHelp={() => setHelp(true)} onLegal={setLegal}
         theme={settings?.theme} onThemeToggle={toggleTheme}
         reducedMotion={settings?.reducedMotion} supportQrUrl={qr} onReducedMotionChange={(reducedMotion) => void perform('保存外观', async () => setSettings(await app.savePreferences({ version: 2, reducedMotion })))} />

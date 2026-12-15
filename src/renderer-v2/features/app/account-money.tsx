@@ -27,6 +27,8 @@ interface AccountMoneyProviderProps {
   scope: string
   subscription: UsableSubscription | null
   subscriptionUnknown: boolean
+  /** 扣费顺序是「只用订阅」（S5）；缺省 = 不是。 */
+  subscriptionOnly?: boolean
   children: ReactNode
 }
 
@@ -35,13 +37,13 @@ interface AccountMoneyProviderProps {
  * 一百多个组件重画三遍，停在别的页面也一样。现在根组件把它套在外面：刷新时只有读这份钱数的地方重画，
  * children 是根组件那一次就画好的，原样留着。
  */
-export function AccountMoneyProvider({ store, toolsApi, session, scope, subscription, subscriptionUnknown, children }: AccountMoneyProviderProps) {
+export function AccountMoneyProvider({ store, toolsApi, session, scope, subscription, subscriptionUnknown, subscriptionOnly, children }: AccountMoneyProviderProps) {
   const balanceScope = session.authenticated ? scope : null
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
   const balanceState: AccountBalanceSnapshot = snapshot.scope === balanceScope
     ? snapshot
     : { scope: balanceScope, balance: null, loading: false, updatedAt: null, error: null, reads: 0, networkFailures: 0 }
-  const { balanceAmount, runway, accountSummary } = useBalanceWatch({ toolsApi, session, scope, balanceState, subscription, subscriptionUnknown })
+  const { balanceAmount, runway, accountSummary } = useBalanceWatch({ toolsApi, session, scope, balanceState, subscription, subscriptionUnknown, subscriptionOnly })
   return <AccountMoneyContext.Provider value={{ balanceState, balanceAmount, runway, accountSummary }}>
     <BalanceTierProvider value={balanceTier(balanceAmount, subscription, subscriptionUnknown)}>{children}</BalanceTierProvider>
   </AccountMoneyContext.Provider>

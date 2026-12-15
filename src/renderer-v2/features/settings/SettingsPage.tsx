@@ -580,9 +580,9 @@ export function SettingsPage({
     overwrite: boolean,
   ) => {
     const videoProjects = preview.videoProjects ?? []
-    const { added, updated, skipped, videosAdded, videosSkipped } = chatTransfer
+    const { added, updated, skipped, phrases, videosAdded, videosSkipped } = chatTransfer
       ? await chatTransfer.importConversations(conversations, readChatPhrases(preview.phrases), videoProjects)
-      : { added: 0, updated: 0, skipped: 0, videosAdded: 0, videosSkipped: 0 }
+      : { added: 0, updated: 0, skipped: 0, phrases: undefined, videosAdded: 0, videosSkipped: 0 }
     const patch = overwrite
       ? settingsPatchFrom(preview.settings, preview.conflictingSettings)
       : settingsPatchFrom(preview.settings)
@@ -639,6 +639,7 @@ export function SettingsPage({
       added,
       updated,
       skipped,
+      ...(phrases ? { phrases } : {}),
       videosAdded,
       videosSkipped,
       ...(works ? { works } : {}),
