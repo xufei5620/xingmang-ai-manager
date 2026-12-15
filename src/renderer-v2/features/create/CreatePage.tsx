@@ -355,6 +355,8 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
   const addImageToCanvas = (projectId: string | null, assetId: string, description: string) => addMediaToCanvas(projectId, assetId, 'image', description)
   // 「在创作工坊中打开」（Phase 4 决策 5A）：先将当前视频改动落盘，再交主进程无损转存并在独立创作工坊窗口打开；
   // 原视频工作台工程与本地存储保持原样，不删不改，确保随时可回原表单页继续操作。
+  // 转过一次的再点就打开转过去的那一份（C4-13「工坊开旧份」，yoyo 12-14「第四块字全按推荐」）：以前每点一次都新建一份同名副本，
+  // 在工坊里刚改的像是没了。那一份归档、删掉了才再转一份；先重读一遍清单，它可能刚在画布窗口里归档、删掉。
   const openVideoInCanvas = (id: string) => {
     const opener = videoToCanvasBridge.openVideoProjectInCanvas
     // 还在编写分镜、出片或合成的不转（C4-12）：没出来的镜头只带着请求号过去，工坊不会去取，那几格是空的，片子出完只回这边。
@@ -364,12 +366,23 @@ function CreateScope({ bridge, accountScope, active = true, site, videoAccess, o
     openingVideoInCanvasRef.current = true
     setOpeningVideoInCanvas(id)
     const ticket = owner.capture()
-    void library.flush().then(() => {
+    void library.flush().then(async () => {
       if (!ticket()) return null
       const latest = library.get(id) ?? initial
+      const linked = latest.canvasProjectId
+      if (linked) {
+        const listed = await canvas.refresh()
+        if (!ticket()) return null
+        if ((listed ?? canvasProjectsRef.current).some((entry) => entry.id === linked)) {
+          await onOpenCanvasProject(linked)
+          if (ticket()) void canvas.refresh()
+          return null
+        }
+      }
       return opener({ projectKey: latest.id, name: videoStudioItemName(latest), project: latest.project })
     }).then((result) => {
       if (!ticket() || !result) return
+      library.rememberCanvasProject(id, result.projectId)
       void canvas.refresh()
       if (!result.opened) toast.show(videoToCanvasNotOpenedMessage(result.projectName), 'ok')
     }, (reason) => {
