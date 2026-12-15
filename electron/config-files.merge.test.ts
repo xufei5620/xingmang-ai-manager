@@ -520,6 +520,23 @@ describe('native CLI configuration files', () => {
     expect(saveOver({ otel: 'not a table' }).otel).toBe('not a table')
   })
 
+  it('takes the old analytics switch back only once and keeps one the user writes after the move to metrics', () => {
+    // 0.2.26 and earlier wrote [analytics] enabled = false and never [otel]; every relay write since adds
+    // metrics_exporter = "none". Once that is there, an identical analytics table can only be the user's own.
+    const home = temporaryHome()
+    const roots = providerRoots(home)
+    const configPath = codexConfigSnapshotPaths(roots).active
+    saveProviderConfig('codex', 'sk-relay', testModels.codex, 'reset', roots, {}, providerBaseUrls)
+    fs.appendFileSync(configPath, '\n[analytics]\nenabled = false\n')
+
+    saveProviderConfig('codex', 'sk-relay', testModels.codex, 'merge', roots, {}, providerBaseUrls)
+    saveProviderConfig('codex', 'sk-relay', testModels.codex, 'merge', roots, {}, providerBaseUrls)
+
+    const saved = TOML.parse(fs.readFileSync(configPath, 'utf8'))
+    expect(saved.analytics).toEqual({ enabled: false })
+    expect(saved.otel).toEqual({ metrics_exporter: 'none' })
+  })
+
   it('takes back only its own analytics and metrics settings when Codex leaves the relay without a ChatGPT snapshot', () => {
     const home = temporaryHome()
     const roots = providerRoots(home)
