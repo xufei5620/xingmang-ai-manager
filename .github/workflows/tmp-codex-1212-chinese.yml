@@ -36,10 +36,10 @@ jobs:
       - name: Seed key config
         shell: pwsh
         run: |
-          $home = Join-Path $env:USERPROFILE '.codex'
-          New-Item -ItemType Directory -Force -Path $home | Out-Null
-          '{"OPENAI_API_KEY":"probe-not-a-real-key"}' | Set-Content -Encoding ascii (Join-Path $home 'auth.json')
-          @('model_provider = "XingmangAI"','model = "gpt-5.5"','','[model_providers.XingmangAI]','name = "XingmangAI"','base_url = "http://127.0.0.1:18080/v1"','wire_api = "responses"','requires_openai_auth = true','','[desktop]','localeOverride = "zh-CN"','') | Set-Content -Encoding ascii (Join-Path $home 'config.toml')
+          $codexHome = Join-Path $env:USERPROFILE '.codex'
+          New-Item -ItemType Directory -Force -Path $codexHome | Out-Null
+          '{"OPENAI_API_KEY":"probe-not-a-real-key"}' | Set-Content -Encoding ascii (Join-Path $codexHome 'auth.json')
+          @('model_provider = "XingmangAI"','model = "gpt-5.5"','','[model_providers.XingmangAI]','name = "XingmangAI"','base_url = "http://127.0.0.1:18080/v1"','wire_api = "responses"','requires_openai_auth = true','','[desktop]','localeOverride = "zh-CN"','') | Set-Content -Encoding ascii (Join-Path $codexHome 'config.toml')
       - name: Patched launch through main's code
         shell: pwsh
         run: node .github/tmp-codex-1212/probe.cjs patch
