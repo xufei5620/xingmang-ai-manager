@@ -19,7 +19,7 @@ export const externalCcSwitchDetail = '正在使用 CC Switch 中的设置，未
 
 /**
  * 开机只读型号列表核出 Claude Desktop 的型号菜单该重新保存一次（账号上了新型号，或者菜单里的一个都对不上了，0.2.27
- * 复查 L1）：卡上中间那行、下面那个链接、点了以后右下角那句（字待 yoyo 回「模型同步句」）。
+ * 复查 L1）：卡上中间那行、下面那个链接、点了以后右下角那句（字 yoyo 2026-12-15 回「模型同步句」定）。
  */
 export const externalModelsOutdatedDetail = '可用模型已更新，模型列表尚未同步'
 export const externalModelsSyncLabel = '立即同步'
