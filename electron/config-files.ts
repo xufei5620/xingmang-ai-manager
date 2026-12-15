@@ -543,13 +543,14 @@ function denyClaudeRelayTool(permissions: Record<string, unknown>): void {
  * 切回官方 Claude 账号时只摘掉这几项：它们对 claude.ai 账号用户是有用的。其他 deny 项
  * 保留，deny 变空则连键一起删掉，避免留下空数组。
  */
-function allowClaudeRelayTool(parsed: Record<string, unknown>): void {
+function allowClaudeRelayTool(parsed: Record<string, unknown>, ownTools: readonly string[] = []): void {
   const permissions = parsed.permissions
   if (!permissions || typeof permissions !== 'object' || Array.isArray(permissions)) return
   const record = permissions as Record<string, unknown>
   const current = record.deny
   if (!Array.isArray(current)) return
-  const kept = current.filter((entry) => !claudeDeniedRelayTools.includes(entry))
+  // ownTools：接当前账号之前客户自己就禁着的那几项（#2375 C4），不是星芒加的，留着。
+  const kept = current.filter((entry) => !claudeDeniedRelayTools.includes(entry) || ownTools.includes(entry))
   if (kept.length === current.length) return
   if (kept.length === 0) delete record.deny
   else record.deny = kept
@@ -3543,6 +3544,7 @@ function createPlans(
       const aside = claudeForeignSettingsAsidePlans(
         settings, existing, roots, apiKey, claudeOfficialModelToKeep(existing),
         claudeConfirmationDefaultsMissing(existing, toggles), claudeSettingsLookOfficial(existing),
+        claudeSettingsBeforeAccount(existing, siteBaseUrls.claude, apiKey),
       )
       return [...aside, { path: paths[0], content: jsonContent(settings) }]
     }
@@ -3654,6 +3656,7 @@ function createMergePlans(
       // 下面就要换掉 env 和 model，先看清原来是不是官方账号的样子。
       const officialModel = claudeOfficialModelToKeep(parsed)
       const wasOfficial = claudeSettingsLookOfficial(parsed)
+      const before = claudeSettingsBeforeAccount(parsed, siteBaseUrls.claude, apiKey)
       const env = ensureRecord(parsed, 'env')
       env.ANTHROPIC_AUTH_TOKEN = apiKey
       env.ANTHROPIC_BASE_URL = siteBaseUrls.claude
@@ -3669,7 +3672,7 @@ function createMergePlans(
       if (cliHook) applyClaudeCliHooks(parsed, cliHook)
       if (availableModels) applyClaudeRelayModelPicker(parsed, env, availableModels, model, seeded.claudeFallbackModel === true)
       parsed.model = model
-      const aside = claudeForeignSettingsAsidePlans(parsed, null, roots, apiKey, officialModel, filled, wasOfficial)
+      const aside = claudeForeignSettingsAsidePlans(parsed, null, roots, apiKey, officialModel, filled, wasOfficial, before)
       return [...aside, { path: paths[0], content: jsonContent(parsed) }]
     }
     case 'gemini': {
@@ -4807,10 +4810,12 @@ function createOfficialAccountPlans(
       } else {
         removeClaudeRelayModelPicker(parsed, null)
       }
-      allowClaudeRelayTool(parsed)
+      // 接当前账号之前客户自己就写着的那几项不撤（#2375 C4）；快照没有这一栏的（0.2.27 之前）照旧都撤。
+      const kept = readClaudeForeignSnapshot(readClaudeForeignSnapshotText(roots)).kept
+      allowClaudeRelayTool(parsed, claudeDeniedRelayTools.filter((tool) => kept.includes(`deny:${tool}`)))
       // 通知里说的是「当前账号」，官方账号出错时那些话都不对，钩子跟着收回。
       removeClaudeCliHooks(parsed)
-      delete parsed.skipWebFetchPreflight
+      if (!kept.includes('skipWebFetchPreflight')) delete parsed.skipWebFetchPreflight
       // 星芒的型号拿掉；客户原来在官方那边选的那个，下面跟着快照放回来（claudeOfficialModelKey）。
       // 「不逐条确认」也在那一步按快照里的记号撤，只撤星芒补的（ClaudeFilledDefault）。
       delete parsed.model
@@ -4979,9 +4984,25 @@ export function saveCodexDeepSeekConfig(
 //
 // 同一份快照还记着星芒补上的「不逐条确认」那几项（ClaudeFilledDefault 的 filled 一栏），
 // 切回官方账号时照着撤掉，客户自己设过的不在里面。
+//
+// 原来接着别家中转的，那家的地址和令牌也记进快照（#2375 C1），切回官方时跟 Key、型号一起
+// 放回；以前只放回 Key 和型号，别家的 Key 配着官方地址发出去。客户接当前账号之前自己就写着
+// 的「跳过网页预检」和 deny 里的那两项也记一笔（kept 一栏，#2375 C4），切回官方时不撤。
 // ---------------------------------------------------------------------------
 
 export const claudeForeignSettingsSnapshotName = 'xingmang-claude-foreign-settings.json'
+
+/**
+ * 别家中转的地址和令牌。不跟上面那张表一起挪：接当前账号时这两项本来就要换成星芒的，只在原来接的不是
+ * 星芒时把原值记下（claudeSettingsBeforeAccount），已经接着星芒的那是星芒自己写的，不记。
+ */
+const claudeForeignEndpointKeys = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN'] as const
+
+/**
+ * kept 一栏认的记号：接当前账号之前客户自己就写着、接当前账号时星芒也要写的那几项。切回官方账号时
+ * 这几项原来就有，不撤。没有这一栏的快照（0.2.27 之前写的）= 都是星芒写的，照旧撤。
+ */
+const claudeKeptMarks: readonly string[] = ['skipWebFetchPreflight', ...claudeDeniedRelayTools.map((tool) => `deny:${tool}`)]
 
 const claudeForeignEnvKeys = [
   'ANTHROPIC_API_KEY',
@@ -5021,25 +5042,31 @@ interface ClaudeForeignSettings {
    * 照它撤掉，不往回放。文件里没有这一栏（0.2.24 之前写的）= 什么都没记，切回官方时一项都不撤。
    */
   filled: ClaudeFilledDefault[]
+  /** 接当前账号之前客户自己就写着的那几项（claudeKeptMarks），切回官方账号时不撤。 */
+  kept: string[]
 }
 
 function readClaudeForeignSnapshot(content: string | null): ClaudeForeignSettings {
   const parsed = requireWorkspaceTrustJson(content, '已保存的 Claude 旧设置')
   const filled: unknown[] = Array.isArray(parsed.filled) ? parsed.filled : []
+  const kept: unknown[] = Array.isArray(parsed.kept) ? parsed.kept : []
   return {
     env: isJsonRecord(parsed.env) ? { ...parsed.env } : {},
     settings: isJsonRecord(parsed.settings) ? { ...parsed.settings } : {},
     filled: claudeFilledDefaults.filter((key) => filled.includes(key)),
+    kept: claudeKeptMarks.filter((mark) => kept.includes(mark)),
   }
 }
 
 function claudeForeignSnapshotContent(snapshot: ClaudeForeignSettings): string {
-  if (Object.keys(snapshot.env).length === 0 && Object.keys(snapshot.settings).length === 0 && snapshot.filled.length === 0) return ''
+  if (Object.keys(snapshot.env).length === 0 && Object.keys(snapshot.settings).length === 0
+    && snapshot.filled.length === 0 && snapshot.kept.length === 0) return ''
   return jsonContent({
     version: 1,
     env: snapshot.env,
     settings: snapshot.settings,
     ...(snapshot.filled.length > 0 ? { filled: snapshot.filled } : {}),
+    ...(snapshot.kept.length > 0 ? { kept: snapshot.kept } : {}),
   })
 }
 
@@ -5059,6 +5086,43 @@ function claudeOfficialModelToKeep(settings: Record<string, unknown>): string | 
   return typeof model === 'string' && model.trim() ? model : undefined
 }
 
+/** 接当前账号之前这份 settings.json 里客户自己的东西（#2375 C1、C4），由 moveClaudeForeignSettingsAside 记进快照。 */
+export interface ClaudeSettingsBeforeAccount {
+  /** 别家中转的地址和令牌（claudeForeignEndpointKeys）；官方账号的样子时是空的。 */
+  endpoint: Record<string, string>
+  /** 客户自己就写着的那几项（claudeKeptMarks）。 */
+  kept: string[]
+}
+
+/**
+ * 写之前看一眼：这份 settings.json 已经接着星芒（哪个站、哪条线路都算，口径同 isKnownCodexRelayBaseUrl）时
+ * 返回 undefined，那时的地址、令牌、跳过网页预检和 deny 里那两项都是星芒以前写的，快照里上回记下的照旧算。
+ * 别的（官方账号的样子、别家中转）交出地址、令牌和客户自己就写着的那几项。令牌就是这次要写的 Key 时不记：
+ * 放回官方那份配置等于把当前账号的 Key 塞给官方。
+ */
+export function claudeSettingsBeforeAccount(
+  settings: Record<string, unknown>,
+  siteBaseUrl: string,
+  relayApiKey: string,
+): ClaudeSettingsBeforeAccount | undefined {
+  const baseUrl = nestedString(settings, ['env', 'ANTHROPIC_BASE_URL'])
+  if (baseUrl && [siteBaseUrl, ...relaySites.map((site) => site.providerBaseUrls.claude)]
+    .some((candidate) => relayProviderBaseUrlMatches('claude', baseUrl, candidate))) return undefined
+  const endpoint: Record<string, string> = {}
+  for (const key of claudeForeignEndpointKeys) {
+    const value = nestedString(settings, ['env', key])
+    if (!value.trim() || (key === 'ANTHROPIC_AUTH_TOKEN' && value.trim() === relayApiKey)) continue
+    endpoint[key] = value
+  }
+  const permissions = settings.permissions
+  const deny: unknown[] = isJsonRecord(permissions) && Array.isArray(permissions.deny) ? permissions.deny : []
+  const kept = [
+    ...(settings.skipWebFetchPreflight === true ? ['skipWebFetchPreflight'] : []),
+    ...claudeDeniedRelayTools.filter((tool) => deny.includes(tool)).map((tool) => `deny:${tool}`),
+  ]
+  return { endpoint, kept }
+}
+
 /**
  * 纯函数：把 settings 里会顶掉当前账号的几项挪进快照（会改 settings）。返回新的
  * 快照内容；null = 没有可挪的，快照不用动。settings 里又出现了同一项（用户在这
@@ -5066,19 +5130,27 @@ function claudeOfficialModelToKeep(settings: Record<string, unknown>): string | 
  * 放回官方那份配置等于把当前账号的 Key 塞给官方。
  * officialModel：原来是官方账号时客户选的型号（claudeOfficialModelToKeep），记进快照，
  * 不动 settings；缺省 = 快照里的型号原样不动。
+ * before：写之前的地址、令牌和客户自己就写着的那几项（claudeSettingsBeforeAccount），整个换掉快照里
+ * 上回记的，不动 settings；缺省 = 快照里的原样不动（已经接着星芒）。
  */
 export function moveClaudeForeignSettingsAside(
   settings: Record<string, unknown>,
   snapshotContent: string | null,
   relayApiKey: string,
   officialModel?: string,
+  before?: ClaudeSettingsBeforeAccount,
 ): string | null {
   const env = isJsonRecord(settings.env) ? settings.env : null
   const envKeys = env ? claudeForeignEnvKeys.filter((key) => env[key] !== undefined) : []
   const topLevelKeys = claudeForeignTopLevelKeys.filter((key) => settings[key] !== undefined)
-  if (envKeys.length === 0 && topLevelKeys.length === 0 && officialModel === undefined) return null
+  if (envKeys.length === 0 && topLevelKeys.length === 0 && officialModel === undefined && before === undefined) return null
   const snapshot = readClaudeForeignSnapshot(snapshotContent)
   if (officialModel !== undefined) snapshot.settings[claudeOfficialModelKey] = officialModel
+  if (before !== undefined) {
+    for (const key of claudeForeignEndpointKeys) delete snapshot.env[key]
+    Object.assign(snapshot.env, before.endpoint)
+    snapshot.kept = claudeKeptMarks.filter((mark) => before.kept.includes(mark))
+  }
   for (const key of envKeys) {
     const value = env![key]
     delete env![key]
@@ -5104,7 +5176,8 @@ export function restoreClaudeForeignSettings(
   const snapshot = readClaudeForeignSnapshot(snapshotContent)
   let restored = false
   const envEntries = Object.entries(snapshot.env)
-    .filter(([key]) => (claudeForeignEnvKeys as readonly string[]).includes(key))
+    .filter(([key]) => (claudeForeignEnvKeys as readonly string[]).includes(key)
+      || (claudeForeignEndpointKeys as readonly string[]).includes(key))
   if (envEntries.length > 0) {
     const env = ensureRecord(settings, 'env')
     for (const [key, value] of envEntries) {
@@ -5234,7 +5307,7 @@ function readClaudeForeignSnapshotText(roots: ProviderConfigRoots): string | nul
 
 /**
  * 接当前账号时：把会顶掉当前账号的几项挪走、记下星芒补上的「不逐条确认」那几项，需要时附上快照文件的写入计划。
- * filled / wasOfficial 见 recordClaudeFilledDefaults。
+ * filled / wasOfficial 见 recordClaudeFilledDefaults，before 见 moveClaudeForeignSettingsAside。
  */
 function claudeForeignSettingsAsidePlans(
   settings: Record<string, unknown>,
@@ -5244,14 +5317,15 @@ function claudeForeignSettingsAsidePlans(
   officialModel: string | undefined,
   filled: readonly ClaudeFilledDefault[],
   wasOfficial: boolean,
+  before: ClaudeSettingsBeforeAccount | undefined,
 ): FilePlan[] {
   // reset 从模板重建，原文件里的这几项要从 existing 里取；merge 时两者是同一个对象。
   const source = existing ?? settings
   const current = readClaudeForeignSnapshotText(roots)
-  const moved = moveClaudeForeignSettingsAside(source, current, relayApiKey, officialModel)
+  const moved = moveClaudeForeignSettingsAside(source, current, relayApiKey, officialModel, before)
   const snapshot = recordClaudeFilledDefaults(moved ?? current, settings, filled, wasOfficial) ?? moved
-  // 只删掉了一把与这次相同的 Key、又本来没有快照时，不必为此建一个空文件。
-  if (snapshot === null || (snapshot === '' && current === null)) return []
+  // 只删掉了一把与这次相同的 Key、又本来没有快照时，不必为此建一个空文件；跟原来一字不差的也不重写。
+  if (snapshot === null || snapshot === current || (snapshot === '' && current === null)) return []
   return [{ path: claudeForeignSnapshotPath(roots), content: snapshot }]
 }
 
