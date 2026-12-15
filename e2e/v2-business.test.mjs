@@ -3841,6 +3841,60 @@ test('a tier picked on the home activity card while the price is being confirmed
   }
 })
 
+// B31「充值下单锁框」（yoyo 12-15「全部按照推荐」）：报价框里点了「打开支付窗口」，订单就在后台创建了；
+// 这几秒里关掉框，订单照样建好、支付窗口照样弹出来。所以取消、关闭和 Esc 都先锁住，框里说清楚。
+test('the quote dialog cannot be dismissed while its order is being created', async () => {
+  const page = await fixture('page=account&accountTab=recharge&topupBonus=1')
+  try {
+    await page.getByRole('button', { name: '到账 $20，实付 16.00，送 25%', exact: true }).click()
+    await page.evaluate(() => window.endTopupPromotion())
+    await page.getByTestId('account-recharge-submit').click()
+    const quote = page.getByRole('dialog', { name: '确认充值报价' })
+    await quote.getByTestId('account-recharge-quote-changed').waitFor()
+    const committing = quote.getByText('正在创建订单，已提交的订单无法在此撤回。', { exact: true })
+    assert.equal(await committing.count(), 0)
+    assert.equal(await quote.getByRole('button', { name: '取消', exact: true }).isDisabled(), false)
+
+    await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+    await quote.getByRole('button', { name: '打开支付窗口', exact: true }).click()
+    await committing.waitFor()
+    assert.equal(await quote.getByRole('button', { name: '取消', exact: true }).isDisabled(), true)
+    assert.equal(await quote.getByRole('button', { name: '关闭', exact: true }).isDisabled(), true)
+    await page.keyboard.press('Escape')
+    assert.equal(await quote.count(), 1)
+
+    await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+    await page.getByText('等待支付结果', { exact: true }).waitFor()
+    await quote.waitFor({ state: 'detached' })
+    assert.deepEqual(await topupPaymentAmounts(page), [20])
+  } finally {
+    await page.close()
+  }
+})
+
+test('the plan purchase dialog says a submitted order cannot be withdrawn while it is placed', async () => {
+  const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1')
+  try {
+    await page.getByRole('button', { name: '购买', exact: true }).click()
+    const purchase = page.getByRole('dialog', { name: '购买外部订阅' })
+    const submitting = purchase.getByText('正在提交，已提交的订单无法在此撤回。', { exact: true })
+    await purchase.getByRole('button', { name: '打开支付窗口', exact: true }).waitFor()
+    assert.equal(await submitting.count(), 0)
+
+    await page.evaluate(() => window.topupQuoteHarness.holdNextPayment())
+    await purchase.getByRole('button', { name: '打开支付窗口', exact: true }).click()
+    await submitting.waitFor()
+    assert.equal(await purchase.getByRole('button', { name: '取消', exact: true }).isDisabled(), true)
+    assert.equal(await purchase.getByRole('button', { name: '关闭', exact: true }).isDisabled(), true)
+
+    await page.evaluate(() => window.topupQuoteHarness.releasePayment())
+    await page.getByTestId('account-payment-notice').getByText('XM-VISUAL-SUBSCRIPTION', { exact: true }).waitFor()
+    await purchase.waitFor({ state: 'detached' })
+  } finally {
+    await page.close()
+  }
+})
+
 test('each recharge dialog opens without the error left by the previous one', async () => {
   const page = await fixture('page=account&accountTab=recharge&subscriptionExternal=1&fail=redeem')
   try {

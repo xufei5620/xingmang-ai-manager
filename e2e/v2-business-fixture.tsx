@@ -38,7 +38,8 @@ declare global {
       holdNext(): void
       release(): void
       fail(message: string): void
-      // 下一次下单（开支付窗口）也挂着，等 releasePayment() 才回：看「正在打开支付窗口…」那段（C4-40）。
+      // 下一次下单（充值开支付窗口、买套餐）也挂着，等 releasePayment() 才回：看「正在打开支付窗口…」那段（C4-40），
+      // 和订单创建中报价框、买套餐的框锁着那段（B31）。
       holdNextPayment(): void
       releasePayment(): void
     }
@@ -120,6 +121,11 @@ let holdNextTopupQuote = false
 let heldTopupQuote: { release: () => void; fail: (message: string) => void } | null = null
 let holdNextTopupPayment = false
 let heldTopupPayment: (() => void) | null = null
+async function holdPaymentIfAsked() {
+  if (!holdNextTopupPayment) return
+  holdNextTopupPayment = false
+  await new Promise<void>((resolve) => { heldTopupPayment = resolve })
+}
 window.topupQuoteHarness = {
   holdNext() { holdNextTopupQuote = true },
   release() { heldTopupQuote?.release(); heldTopupQuote = null },
@@ -1285,10 +1291,7 @@ const apiMethods = {
     input: Parameters<V2Bridge['createAccountTopupPayment']>[0],
   ) => {
     record('create-topup-payment', input)
-    if (holdNextTopupPayment) {
-      holdNextTopupPayment = false
-      await new Promise<void>((resolve) => { heldTopupPayment = resolve })
-    }
+    await holdPaymentIfAsked()
     if (query.has('fastPayment')) window.emitPaymentWindowTerminal({ status: 'success', tradeNo: 'XM-VISUAL-TOPUP' })
     openPaymentTradeNo = 'XM-VISUAL-TOPUP'
     return { opened: true as const, tradeNo: 'XM-VISUAL-TOPUP' }
@@ -1333,6 +1336,7 @@ const apiMethods = {
     input: Parameters<V2Bridge['createAccountSubscriptionPayment']>[0],
   ) => {
     record('create-subscription-payment', input)
+    await holdPaymentIfAsked()
     openPaymentTradeNo = 'XM-VISUAL-SUBSCRIPTION'
     return {
       opened: true as const,
@@ -1342,6 +1346,7 @@ const apiMethods = {
   },
   purchaseAccountSubscriptionWithBalance: async (planId: number) => {
     record('purchase-subscription-balance', planId)
+    await holdPaymentIfAsked()
     return { purchased: true as const }
   },
   getAccountSubscriptionSelf: async () => {
