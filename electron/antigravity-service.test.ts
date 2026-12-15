@@ -405,6 +405,26 @@ describe('createAntigravityService install', () => {
     expect(result).toEqual({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })
   })
 
+  it('still writes the settings when agy is placed but Windows will not add it to the user PATH', async () => {
+    const refusal = new Error('registry write refused')
+    const h = harness({
+      files: [windowsCli],
+      stored: writtenEnvironment,
+      overrides: {
+        installCli: vi.fn(async (install) => {
+          install.onUserPathFailed?.(refusal)
+          return { version: '1.5.15', executablePath: windowsCli, source: 'bucket' as const, userPath: 'failed' as const }
+        }),
+      },
+    })
+    const result = await h.service.install('cli', resolveKey)
+    expect(h.writes).toEqual([writtenEnvironment])
+    expect(result).toEqual({ status: { supported: true, cliInstalled: true, desktopInstalled: false, configured: true } })
+    const warning = h.logs.find((entry) => entry.event === 'antigravity.cli.user-path-failed')
+    expect(warning).toMatchObject({ level: 'warn', detail: { error: refusal } })
+    expect(h.logs.find((entry) => entry.event === 'antigravity.cli.installed')?.detail).toMatchObject({ userPath: 'failed' })
+  })
+
   it('says the install is queued while another installer runs, and goes back to preparing once its turn comes', async () => {
     // yoyo 2026-12-04「排队字改」：桌面端要跑谷歌的安装程序，同一时刻只能有一个系统安装程序在跑。
     const progress: AntigravityProgress[] = []
